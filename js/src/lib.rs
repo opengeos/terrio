@@ -108,6 +108,7 @@ const FEATURES: &[(&str, bool)] = &[
     ("pointcloud", cfg!(feature = "pointcloud")),
     ("sqlite", cfg!(feature = "sqlite")),
     ("tiles", cfg!(feature = "tiles")),
+    ("vector-ops", cfg!(feature = "vector-ops")),
     ("webp", cfg!(feature = "webp")),
     ("xlsx", cfg!(feature = "xlsx")),
     ("zarr", cfg!(feature = "zarr")),

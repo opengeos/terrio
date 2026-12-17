@@ -1685,16 +1685,9 @@ fn field_value(f: &Feature, i: usize) -> Option<f64> {
         Some(FieldValue::Integer(v)) => Some(*v as f64),
         Some(FieldValue::Float(v)) => Some(*v),
         Some(FieldValue::Boolean(b)) => Some(*b as i64 as f64),
-        Some(FieldValue::Text(s)) => Some(leading_number(s)),
+        Some(FieldValue::Text(s)) => Some(super::leading_number(s)),
         Some(_) => Some(0.0),
     }
-}
-
-/// The number at the start of a string, as C's `atof`; 0 when there is none.
-pub(crate) fn leading_number(s: &str) -> f64 {
-    let s = s.trim_start();
-    let ends: Vec<usize> = s.char_indices().map(|(i, _)| i).skip(1).chain(std::iter::once(s.len())).collect();
-    ends.into_iter().rev().find_map(|end| s[..end].parse::<f64>().ok()).unwrap_or(0.0)
 }
 
 /// Calls `f` with every vertex of a geometry, as GDAL's default geometry visitor (rings closed).

@@ -170,6 +170,10 @@ impl HexBinner {
         if options.smooth && !options.preserve_topology {
             return Err(Error::InvalidArgument("smoothing without preserving topology is not implemented".into()));
         }
+        #[cfg(not(feature = "vector-ops"))]
+        if options.smooth {
+            return Err(Error::disabled("vector-ops"));
+        }
         if options.hole_cull_area_tolerance.is_some_and(|a| a.is_nan() || a < 0.0) {
             return Err(Error::InvalidArgument("the hole cull area tolerance must be a non-negative number".into()));
         }
@@ -270,19 +274,22 @@ impl HexBinner {
             .collect();
         // PDAL reads the boundary back from hexer's text, with `precision` decimals. The area is
         // the hexagons', before smoothing, as PDAL's.
-        let mut boundary = round_coords(Geometry::MultiPolygon(polygons), o.precision);
+        let boundary = round_coords(Geometry::MultiPolygon(polygons), o.precision);
         let area: f64 = match &boundary {
             Geometry::MultiPolygon(ps) => ps.iter().map(|(e, hs)| ring_area(e) - hs.iter().map(ring_area).sum::<f64>()).sum(),
             _ => 0.0,
         };
-        if o.smooth && !dense.is_empty() {
+        #[cfg(feature = "vector-ops")]
+        let boundary = if o.smooth && !dense.is_empty() {
             let tolerance = 1.1 * h / 2.0;
             let cull = o.hole_cull_area_tolerance.unwrap_or(6.0 * tolerance * tolerance);
             // Simplified with the holes counter-clockwise, as hexer writes them, from the same
             // first vertex; then clockwise again.
             let hexer_holes = reverse_holes(boundary);
-            boundary = reverse_holes(cull_small(crate::ops::simplify::simplify_preserve_topology(&hexer_holes, tolerance)?, cull));
-        }
+            reverse_holes(cull_small(crate::ops::simplify::simplify_preserve_topology(&hexer_holes, tolerance)?, cull))
+        } else {
+            boundary
+        };
         let density = if area > 0.0 { self.points as f64 / area } else { 0.0 };
         let avg_pt_spacing = if density > 0.0 { (1.0 / density).sqrt() } else { 0.0 };
         Ok(Hexbin {
@@ -527,16 +534,13 @@ fn trace(dense: &HashSet<Lattice>) -> Vec<(Vec<Corner>, Vec<Vec<Corner>>)> {
     // vertex, found in an R-tree of the boxes (the lattice coordinates, within 2⁵⁰, are exact
     // in f64).
     let areas: Vec<i128> = lattice.iter().map(|r| lattice_area2(r).abs()).collect();
-    let boxes = rstar::RTree::bulk_load(
+    let boxes = crate::box_tree::BoxTree::bulk_load(
         lattice
             .iter()
             .enumerate()
             .map(|(k, r)| {
                 let b = lattice_bounds(r);
-                rstar::primitives::GeomWithData::new(
-                    rstar::primitives::Rectangle::from_corners([b[0] as f64, b[1] as f64], [b[2] as f64, b[3] as f64]),
-                    k,
-                )
+                (crate::box_tree::from_corners([b[0] as f64, b[1] as f64], [b[2] as f64, b[3] as f64]), k)
             })
             .collect(),
     );
@@ -544,8 +548,8 @@ fn trace(dense: &HashSet<Lattice>) -> Vec<(Vec<Corner>, Vec<Vec<Corner>>)> {
         .map(|i| {
             let p = lattice[i][0];
             boxes
-                .locate_all_at_point([p.0 as f64, p.1 as f64])
-                .map(|b| b.data)
+                .query(crate::box_tree::from_point([p.0 as f64, p.1 as f64]))
+                .copied()
                 .filter(|&k| k != i && areas[k] > areas[i] && inside(p, &lattice[k]))
                 .min_by_key(|&k| areas[k])
         })
@@ -880,6 +884,7 @@ mod tests {
         assert_ne!(moved.hexagons, whole.hexagons);
     }
 
+    #[cfg(feature = "vector-ops")]
     #[test]
     fn smooths_and_culls_as_pdal() {
         // A long strip of hexagons: smoothing straightens its zigzag edges and keeps it one
@@ -976,6 +981,13 @@ mod tests {
             let err = hexbin(&cloud(&[(-f64::MAX, 0.0), far]), &raw(1.0, 1)).unwrap_err();
             assert!(err.to_string().contains("too far"), "{err}");
         }
+    }
+
+    #[cfg(not(feature = "vector-ops"))]
+    #[test]
+    fn smoothing_reports_disabled_vector_ops_feature() {
+        let err = HexBinner::new(&HexbinOptions { smooth: true, ..raw(1.0, 1) }).unwrap_err();
+        assert!(err.to_string().contains("built without the `vector-ops` feature"), "{err}");
     }
 
     #[test]

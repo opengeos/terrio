@@ -64,6 +64,10 @@ pub(super) struct ZoneIndex {
 
 /// Builds the zones of `layer` on `grid`, transforming boundaries from the layer's CRS.
 pub(super) fn build(layer: &Layer, grid: &GridKey, all_touched: bool, fractional: bool) -> Result<ZoneIndex> {
+    #[cfg(not(feature = "vector-ops"))]
+    if fractional {
+        return Err(Error::disabled("vector-ops"));
+    }
     let src = SpatialRef::from_layer(layer);
     let needs_transform = match (src.is_unknown(), grid.crs.is_unknown()) {
         (true, true) => false,
@@ -119,6 +123,7 @@ fn zone(
         c.y = -row;
         Ok(())
     })?;
+    #[cfg(feature = "vector-ops")]
     if fractional {
         super::super::topology::require_valid(&geometry, f.fid)?;
     }
@@ -133,7 +138,14 @@ fn zone(
     let (cols, rows) = (end_col - col, end_row - row);
     // A pixel mask becomes spans as it is: a byte per pixel of the zone's bounding box.
     let spans = if fractional {
-        spans(&super::fractional::coverage(&geometry, col, row, cols, rows), col, row, cols)
+        #[cfg(feature = "vector-ops")]
+        {
+            spans(&super::fractional::coverage(&geometry, col, row, cols, rows), col, row, cols)
+        }
+        #[cfg(not(feature = "vector-ops"))]
+        {
+            return Err(Error::disabled("vector-ops"));
+        }
     } else {
         let mut layer = Layer::new("zone");
         layer.features.push(Feature { fid: 1, geometry: Some(geometry), attributes: Vec::new() });

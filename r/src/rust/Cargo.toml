@@ -21,7 +21,7 @@ crate-type = ["staticlib", "lib"]
 doctest = false
 
 [features]
-default = ["zarr", "flatgeobuf", "tiles", "webp", "crs-fallback"]
+default = ["zarr", "flatgeobuf", "tiles", "webp", "crs-fallback", "vector-ops"]
 # Pure-Rust Zarr v2/v3 and GeoZarr (adds only lz4_flex, WASM-safe).
 zarr = ["terrio/zarr"]
 # Hilbert spatial-indexed streaming vectors (pure Rust, WASM-safe).
@@ -32,6 +32,8 @@ tiles = ["terrio/tiles"]
 webp = ["terrio/webp"]
 # The CRS fallback (wbprojection, pure Rust): GDAL-style WKT and loose EPSG identification.
 crs-fallback = ["terrio/crs-fallback"]
+# Planar vector geometry operations (geo, rstar, spade, pure Rust): fractional zonal statistics.
+vector-ops = ["terrio/vector-ops"]
 
 [dependencies]
 savvy = "0.11.0"

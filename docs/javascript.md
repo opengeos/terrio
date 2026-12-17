@@ -112,7 +112,7 @@ The chunks are 0.45 MB larger than the table compressed whole (a local `wasm-rel
 import init, { open, features } from "terrio-js/core";
 
 await init();
-features(); // { build: "terrio-js/core", features: ["crs-fallback", "flatgeobuf", "jxl", "lerc", "lzma", "sqlite", "tiles", "webp"] }
+features(); // { build: "terrio-js/core", features: ["crs-fallback", "flatgeobuf", "jxl", "lerc", "lzma", "sqlite", "tiles", "vector-ops", "webp"] }
 ```
 
 A format the module leaves out fails with a message that says so (``built without the `jp2`

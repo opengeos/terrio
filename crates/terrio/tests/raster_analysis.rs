@@ -660,6 +660,13 @@ fn zonal_output_controls_leave_source_and_analytical_grid_unchanged() {
     assert!(zonal_stats(&l, &mut inputs, &ZonalOptions { decimal_places: Some(16), ..Default::default() }).is_err());
 }
 
+const FRACTIONAL_MODES: &[bool] = &[
+    false,
+    #[cfg(feature = "vector-ops")]
+    true,
+];
+
+#[cfg(feature = "vector-ops")]
 #[test]
 fn fractional_zonal_coverage_and_weighted_statistics() {
     use terrio::ops::zonal::ZonalWeight;
@@ -699,6 +706,7 @@ fn fractional_zonal_coverage_and_weighted_statistics() {
     assert!(zonal_stats(&l, &mut inputs, &ZonalOptions { weights: None, ..o }).is_err());
 }
 
+#[cfg(feature = "vector-ops")]
 #[test]
 fn fractional_zonal_triangle_holes_and_rotated_grids() {
     let mut r = raster(2, 1, 1, &[10., 30.], None);
@@ -771,7 +779,7 @@ fn zonal_uses_selected_band_nodata_and_rejects_weight_overflow() {
     r.band_nodata = vec![None, Some(-99.)];
     let l = zones(vec![Some(rectangle(0., 0., 2., 1.))]);
     let mut inputs = [src("v", &r, 2)];
-    for fractional in [false, true] {
+    for &fractional in FRACTIONAL_MODES {
         let out = zonal_stats(&l, &mut inputs, &ZonalOptions { fractional, ..Default::default() }).unwrap();
         assert_eq!(field(&out, 0, "v_count"), if fractional { &V::Float(1.) } else { &V::Integer(1) });
         assert_eq!(field(&out, 0, "v_mean"), &V::Float(10.));
@@ -786,6 +794,7 @@ fn zonal_uses_selected_band_nodata_and_rejects_weight_overflow() {
     assert!(error.to_string().contains("overflow"));
 }
 
+#[cfg(feature = "vector-ops")]
 #[test]
 fn fractional_geometry_errors_identify_the_source_zone() {
     let r = raster(2, 2, 1, &[1.; 4], None);
@@ -876,6 +885,7 @@ fn zonal_quantiles_use_linear_interpolation_on_center_pixels() {
     assert!((field(&out, 0, "v_quantile_10").as_f64().unwrap() - 1.3).abs() < 1e-12);
 }
 
+#[cfg(feature = "vector-ops")]
 #[test]
 fn zonal_fractional_quantiles_follow_exactextract() {
     let out = one_zone_stats(&[1., 1., 1., 5.], &["median", "quantile_50"], true);
@@ -885,7 +895,7 @@ fn zonal_fractional_quantiles_follow_exactextract() {
 
 #[test]
 fn zonal_mode_minority_variety_break_ties_like_exactextract() {
-    for fractional in [false, true] {
+    for &fractional in FRACTIONAL_MODES {
         let out = one_zone_stats(&[2., 2., 7., 7., 9.], &["mode", "minority", "variety"], fractional);
         assert_eq!(field(&out, 0, "v_mode"), &V::Float(7.));
         assert_eq!(field(&out, 0, "v_minority"), &V::Float(9.));
@@ -911,7 +921,7 @@ fn zonal_new_statistics_on_empty_zones() {
     let r = raster(2, 1, 1, &[1., 2.], None);
     let l = zones(vec![Some(rectangle(10., 10., 11., 11.)), None]);
     let names = ["variety", "quantile_50", "mode", "minority", "variance", "cv"];
-    for fractional in [false, true] {
+    for &fractional in FRACTIONAL_MODES {
         let o = ZonalOptions { stats: names.iter().map(|s| S::parse(s).unwrap()).collect(), fractional, ..Default::default() };
         let out = zonal_stats(&l, &mut [src("v", &r, 1)], &o).unwrap();
         for i in 0..2 {
@@ -946,7 +956,7 @@ fn zonal_reuses_zones_across_sources_on_one_grid() {
     let a = raster(4, 4, 1, &(0..16).map(f64::from).collect::<Vec<_>>(), None);
     let b = raster(4, 4, 1, &(0..16).map(|v| f64::from(v * v)).collect::<Vec<_>>(), None);
     let l = zones(vec![Some(rectangle(0., 0., 3., 3.)), Some(rectangle(1., 1., 4., 4.)), None]);
-    for fractional in [false, true] {
+    for &fractional in FRACTIONAL_MODES {
         let o = ZonalOptions { stats: all_stats(), fractional, ..Default::default() };
         let both = zonal_stats(&l, &mut [src("a", &a, 1), src("b", &b, 1)], &o).unwrap();
         let only_a = zonal_stats(&l, &mut [src("a", &a, 1)], &o).unwrap();
@@ -984,7 +994,7 @@ fn zonal_lazy_cog_matches_in_memory() {
     };
     let multi = G::multi_polygon(vec![(ring(700., 700., 800., 1000.), vec![]), (ring(900.5, 3.2, 1010.7, 90.9), vec![])]);
     let l = zones(vec![Some(holed), Some(multi), Some(rectangle(500., 500., 760.3, 780.2)), None]);
-    for fractional in [false, true] {
+    for &fractional in FRACTIONAL_MODES {
         let o = ZonalOptions { stats: all_stats(), fractional, ..Default::default() };
         let lazy =
             ZonalSource { raster: terrio::open_raster_lazy(path.to_str().unwrap()).unwrap().into(), bands: vec![ZonalBand::new(1, "v")] };
@@ -1114,9 +1124,26 @@ fn reduce_arrays(l: &Layer, ds: &RasterDataset, pixels: &[u16], o: &ZonalOptions
     stream.finish().unwrap()
 }
 
-fn pixel_inclusion_modes() -> [ZonalOptions; 3] {
+fn pixel_inclusion_modes() -> Vec<ZonalOptions> {
     let o = ZonalOptions { stats: reducer_stats(), ..Default::default() };
-    [o.clone(), ZonalOptions { all_touched: true, ..o.clone() }, ZonalOptions { fractional: true, ..o }]
+    vec![
+        o.clone(),
+        ZonalOptions { all_touched: true, ..o.clone() },
+        #[cfg(feature = "vector-ops")]
+        ZonalOptions { fractional: true, ..o },
+    ]
+}
+
+#[cfg(not(feature = "vector-ops"))]
+#[test]
+fn fractional_zonal_reports_disabled_vector_ops_feature() {
+    let r = raster(2, 1, 1, &[10., 30.], None);
+    let l = zones(vec![Some(rectangle(0.5, 0., 2., 1.))]);
+    let o = ZonalOptions { fractional: true, ..Default::default() };
+    let err = zonal_stats(&l, &mut [src("v", &r, 1)], &o).unwrap_err();
+    assert!(err.to_string().contains("built without the `vector-ops` feature"), "{err}");
+    let err = terrio::ops::zonal::ZonalReducer::new(&l, Grid::like(&r), &o, None).unwrap_err();
+    assert!(err.to_string().contains("built without the `vector-ops` feature"), "{err}");
 }
 
 /// `zonal_stats` of `l` on `ds`, as `[statistic][feature]`.

@@ -850,6 +850,7 @@ operations and the streams. The other drivers are features:
 | `jxl` | on | JPEG XL-compressed GeoTIFFs, read (writing needs no feature). |
 | `webp` | on | WebP: the WebP raster driver, WebP tiles of GeoPackage, MBTiles, PMTiles and tile folders, and WebP-compressed GeoTIFFs, read and written (image-webp, webp-rust). |
 | `crs-fallback` | on | The CRS fallback (wbprojection): projection methods terrio-crs does not implement, GDAL-style WKT and netCDF CF grid mappings built from a CRS's parameters, and loose EPSG identification of WKT and PROJ strings. Without it, those use terrio-crs's EPSG registry alone: the stored WKT is written, and netCDF files carry CRSs other than rotated poles as WKT (`crs_wkt`, `spatial_ref`, beside `long_name`), without CF grid-mapping parameters. Strict EPSG identification (`CrsInfo::from_wkt_strict`) then takes only the code a WKT declares. `raster::CrsInfo::from_wkt_with_policy`, which takes wbprojection's `EpsgIdentifyPolicy`, exists only with it. |
+| `vector-ops` | on | Planar vector geometry operations (`geo`, `rstar`, `spade`): `ops::topology` (buffer, overlay, dissolve, validity, repair, clean), `ops::vector_clip`, `ops::layer_algebra`, `ops::coverage`, `ops::coverage_clean`, `ops::coverage_simplify`, `ops::hull`, `ops::vector_grid`, `ops::simplify::simplify_preserve_topology`, spatial SQL functions (`ST_Area`, `ST_Centroid`, `ST_Intersects`, `ST_Buffer`), and fractional zonal statistics. Without it, those modules are omitted and calling them through `ops::vector_geom`, `ops::vector_filter`, `ops::pipeline`, `ops::sql` or `ops::zonal` fails with "built without the `vector-ops` feature". |
 | `lzma` | on | LZMA-compressed GeoTIFFs. |
 | `hecras` | on | HEC-RAS geometry and plan HDF files as vector layers, read only (the `HECRAS` driver and the `hecras` module, through the `ras-commander-fast-hdf` engine; needs `netcdf-hdf5`). See [HEC-RAS](hecras.md). |
 | `gdal` | off | The optional GDAL backend: formats terrio has no driver for, through GDAL (needs GDAL installed). See [the GDAL backend](gdal.md#the-optional-gdal-backend). |
@@ -862,7 +863,8 @@ The drivers stay in the API whatever the features (`formats::RasterDriver`,
 `formats::VectorDriver`): those a build leaves out are listed as neither read nor written, and
 opening or writing their files fails with "built without the `zarr` feature". Modules and types
 that belong to one feature (`terrio::arrow`, `terrio::pointcloud`, `terrio::http`,
-`terrio::s3`, `tiles::TileArchive`, `terrio::ndarray`, `RasterArrayExt`, `BandLayout`) exist
+`terrio::s3`, `tiles::TileArchive`, `terrio::ndarray`, `RasterArrayExt`, `BandLayout`, and the
+`vector-ops` operation modules) exist
 only with it.
 
 ## API stability

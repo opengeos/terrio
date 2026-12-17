@@ -43,8 +43,14 @@ pub mod calc;
 pub mod compare;
 pub mod concat;
 pub mod contour;
+#[cfg(feature = "vector-ops")]
+#[cfg_attr(docsrs, doc(cfg(feature = "vector-ops")))]
 pub mod coverage;
+#[cfg(feature = "vector-ops")]
+#[cfg_attr(docsrs, doc(cfg(feature = "vector-ops")))]
 pub mod coverage_clean;
+#[cfg(feature = "vector-ops")]
+#[cfg_attr(docsrs, doc(cfg(feature = "vector-ops")))]
 pub mod coverage_simplify;
 pub mod create;
 pub mod dem;
@@ -55,8 +61,12 @@ pub mod footprint;
 pub mod gcp;
 pub mod geolocation;
 pub mod geometry;
+#[cfg(feature = "vector-ops")]
+#[cfg_attr(docsrs, doc(cfg(feature = "vector-ops")))]
 pub mod hull;
+#[cfg(feature = "vector-ops")]
 pub(crate) mod jts_cdt;
+#[cfg(feature = "vector-ops")]
 pub(crate) mod jts_delaunay;
 pub mod lineref;
 pub mod make_point;
@@ -89,13 +99,19 @@ pub mod sql;
 pub(crate) mod strips;
 pub(crate) mod strtree;
 pub mod tile_index;
+#[cfg(feature = "vector-ops")]
+#[cfg_attr(docsrs, doc(cfg(feature = "vector-ops")))]
 pub mod topology;
 pub mod translate;
 pub mod update;
+#[cfg(feature = "vector-ops")]
+#[cfg_attr(docsrs, doc(cfg(feature = "vector-ops")))]
 pub mod vector_clip;
 pub mod vector_edit;
 pub mod vector_filter;
 pub mod vector_geom;
+#[cfg(feature = "vector-ops")]
+#[cfg_attr(docsrs, doc(cfg(feature = "vector-ops")))]
 pub mod vector_grid;
 pub mod vector_schema;
 pub mod viewshed;
@@ -1140,7 +1156,16 @@ mod tests {
     }
 }
 
+/// The number at the start of a string, as C's `atof`; 0 when there is none.
+pub(crate) fn leading_number(s: &str) -> f64 {
+    let s = s.trim_start();
+    let ends: Vec<usize> = s.char_indices().map(|(i, _)| i).skip(1).chain(std::iter::once(s.len())).collect();
+    ends.into_iter().rev().find_map(|end| s[..end].parse::<f64>().ok()).unwrap_or(0.0)
+}
+
 /// Attribute-preserving polygon, line and point layer algebra.
+#[cfg(feature = "vector-ops")]
+#[cfg_attr(docsrs, doc(cfg(feature = "vector-ops")))]
 pub mod layer_algebra;
 
 /// In-memory raster/vector pipelines and GDALG saved definitions.

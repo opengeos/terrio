@@ -1,7 +1,9 @@
 //! Planar spatial SQL subset, independently implemented against GDAL 3.13.3 SQLite.
+#[cfg(feature = "vector-ops")]
 use super::super::topology;
 use super::*;
 use crate::{Geometry, GeometryType};
+#[cfg(feature = "vector-ops")]
 use geo::{Area, Centroid, Intersects};
 use std::borrow::Cow;
 
@@ -31,6 +33,10 @@ pub(super) fn validate(name: &str, args: &[Expr]) -> Result<()> {
     }
     if name == "ST_BUFFER" {
         scalar(args[1].clone())?;
+    }
+    #[cfg(not(feature = "vector-ops"))]
+    if matches!(name, "ST_AREA" | "ST_CENTROID" | "ST_INTERSECTS" | "ST_BUFFER") {
+        return Err(Error::disabled("vector-ops"));
     }
     Ok(())
 }
@@ -72,16 +78,20 @@ pub(super) fn evaluate(name: &str, args: &[Expr], f: &Feature) -> Value {
         return if name == "ST_INTERSECTS" { Value::Int(-1) } else { Value::Null };
     };
     match name {
+        #[cfg(feature = "vector-ops")]
         "ST_AREA" => Value::Float(topology::to_geo(&g).unsigned_area()),
         "ST_LENGTH" => Value::Float(length(&g)),
+        #[cfg(feature = "vector-ops")]
         "ST_CENTROID" => topology::to_geo(&g)
             .centroid()
             .map(|p| Value::Geometry(Box::new(Geometry::Point(crate::vector::Coord::xy(p.x(), p.y())))))
             .unwrap_or(Value::Null),
+        #[cfg(feature = "vector-ops")]
         "ST_INTERSECTS" => match geometry(&args[1], f) {
             Some(b) => Value::Int(topology::to_geo(&g).intersects(&topology::to_geo(&b)) as i64),
             _ => Value::Int(-1),
         },
+        #[cfg(feature = "vector-ops")]
         "ST_BUFFER" => {
             let Some(distance) = eval(&args[1], f).as_f64().filter(|d| d.is_finite()) else { return Value::Null };
             let mut l = Layer::new("geometry");

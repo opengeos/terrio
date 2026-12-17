@@ -735,7 +735,7 @@ fn merged(bins: &[(f64, f64)]) -> impl Iterator<Item = (f64, f64)> + '_ {
 /// values. `ranks` are the bins' cumulative counts in binary mode.
 fn quantile(bins: &[(f64, f64)], ranks: &[f64], q: f64, fractional: bool) -> f64 {
     if fractional {
-        return super::fractional::quantile(bins, q);
+        return super::quantiles::quantile(bins, q);
     }
     let h = (ranks[ranks.len() - 1] - 1.0) * q;
     let lo = h.floor() as usize;
@@ -1087,7 +1087,12 @@ mod tests {
             let (mut counted, mut listed) = (raster(data_type), raster(DataType::F64));
             assert_eq!(counted.data_type(), data_type);
             let nodata = Some((first + 5) as f64);
-            for fractional in [false, true] {
+            let modes: &[bool] = &[
+                false,
+                #[cfg(feature = "vector-ops")]
+                true,
+            ];
+            for &fractional in modes {
                 let index = build(&layer, &GridKey::of(&listed), false, fractional).unwrap();
                 let plan = Plan::new(&stats, fractional, &fids);
                 let expected =
@@ -1199,7 +1204,12 @@ mod tests {
         let stats: Vec<Statistic> =
             ["count", "mean", "stddev", "median", "quantile_90", "mode", "variety"].iter().map(|s| Statistic::parse(s).unwrap()).collect();
         let fids = [0, 1, 2];
-        for fractional in [false, true] {
+        let modes: &[bool] = &[
+            false,
+            #[cfg(feature = "vector-ops")]
+            true,
+        ];
+        for &fractional in modes {
             let mut raster = LazyRaster::from(ds.clone());
             let index = build(&layer, &GridKey::of(&raster), false, fractional).unwrap();
             let plan = Plan::new(&stats, fractional, &fids);

@@ -99,6 +99,7 @@ mod io_hardening;
 #[cfg(feature = "jp2")]
 #[path = "../jp2_gdal_metadata_box.rs"]
 mod jp2_gdal_metadata_box;
+#[cfg(feature = "vector-ops")]
 #[path = "../jts_behavior.rs"]
 mod jts_behavior;
 #[path = "../layer_selection.rs"]
@@ -174,6 +175,7 @@ mod stac_geozarr;
 mod stacta;
 #[path = "../tiff_limits.rs"]
 mod tiff_limits;
+#[cfg(feature = "vector-ops")]
 #[path = "../topology.rs"]
 mod topology;
 #[path = "../transformer_thread_exit.rs"]

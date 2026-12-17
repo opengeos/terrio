@@ -192,6 +192,11 @@
 //!   DESIS, Wyvern), GLT orthorectification and spectral extraction ([`hyperspectral`], needs
 //!   `netcdf-hdf5`);
 //! - `pointcloud`: LAS, LAZ, COPC, EPT, PLY and E57 ([`pointcloud`]);
+//! - `vector-ops`: planar vector geometry operations through `geo`, `rstar` and `spade`: topology
+//!   (buffer, overlay, dissolve, validity, repair, clean), polygon clipping, layer algebra,
+//!   coverage validation, cleaning and simplification, convex and concave hulls,
+//!   topology-preserving simplification, point gridding, spatial SQL (`ST_Area`, `ST_Centroid`,
+//!   `ST_Intersects`, `ST_Buffer`), and fractional zonal statistics;
 //! - `lerc` and `lzma`: GeoTIFFs with those compressions.
 //!
 //! The drivers a build leaves out stay in [`formats::RasterDriver`] and
@@ -237,6 +242,7 @@
         feature = "jxl",
         feature = "webp",
         feature = "crs-fallback",
+        feature = "vector-ops",
         feature = "pointcloud",
         feature = "tiles",
         feature = "zarr",
@@ -252,6 +258,7 @@ pub mod arrow;
 #[cfg(feature = "avif")]
 mod avif;
 pub mod block_cache;
+mod box_tree;
 mod civil_time;
 mod cog;
 mod cog_validate;

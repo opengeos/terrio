@@ -2,21 +2,14 @@
 //!
 //! Coordinates are interpolated between valid array nodes. Invalid cells are never filled.
 //! An R-tree indexes cells for inverse lookup, avoiding a scan of the whole swath per pixel.
+use crate::box_tree::{self, BoxTree};
 use crate::{Error, Geolocation, RasterDataset, Result};
-use rstar::{AABB, RTree, RTreeObject};
 use std::sync::Arc;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct Cell {
     col: usize,
     row: usize,
-    envelope: AABB<[f64; 2]>,
-}
-impl RTreeObject for Cell {
-    type Envelope = AABB<[f64; 2]>;
-    fn envelope(&self) -> Self::Envelope {
-        self.envelope
-    }
 }
 
 /// Indexed forward and inverse interpolation of a dataset's geolocation arrays.
@@ -28,7 +21,7 @@ pub struct GeolocationTransformer {
     source_size: (usize, usize),
     x: Arc<[f64]>,
     y: Arc<[f64]>,
-    cells: Arc<RTree<Cell>>,
+    cells: Arc<BoxTree<Cell>>,
     longitude: bool,
     anchor: f64,
 }
@@ -129,7 +122,7 @@ impl GeolocationTransformer {
                         hi[k] = hi[k].max(p[k]);
                     }
                 }
-                cells.push(Cell { col, row, envelope: AABB::from_corners(lo, hi) });
+                cells.push((box_tree::from_corners(lo, hi), Cell { col, row }));
             }
         }
         if cells.is_empty() {
@@ -142,7 +135,7 @@ impl GeolocationTransformer {
             source_size: (width, height),
             x: xs.into(),
             y: ys.into(),
-            cells: Arc::new(RTree::bulk_load(cells)),
+            cells: Arc::new(BoxTree::bulk_load(cells)),
             longitude,
             anchor,
         })
@@ -188,7 +181,7 @@ impl GeolocationTransformer {
                 continue;
             }
             let x = x + shift;
-            for c in self.cells.locate_in_envelope_intersecting(AABB::from_point([x, y])) {
+            for c in self.cells.query(box_tree::from_point([x, y])) {
                 let ids = [
                     c.row * self.width + c.col,
                     c.row * self.width + c.col + 1,

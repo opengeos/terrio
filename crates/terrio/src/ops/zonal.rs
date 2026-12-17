@@ -4,10 +4,13 @@
 //! tolerances except for median and empty-zone sums. Zones are computed once per distinct raster
 //! grid; rasters are read lazily, strip by strip, and only where zones lie.
 
+#[cfg(feature = "vector-ops")]
 #[path = "zonal_fractional.rs"]
 mod fractional;
 #[path = "zonal_index.rs"]
 mod index;
+#[path = "zonal_weighted_median.rs"]
+mod quantiles;
 #[path = "zonal_reduce.rs"]
 mod reduce;
 
@@ -504,6 +507,10 @@ pub fn zonal_stats_with(
 ) -> Result<()> {
     if options.fractional && options.all_touched {
         return Err(Error::InvalidArgument("fractional coverage and all_touched are mutually exclusive".into()));
+    }
+    #[cfg(not(feature = "vector-ops"))]
+    if options.fractional {
+        return Err(Error::disabled("vector-ops"));
     }
     if options.stats.iter().any(|s| s.uses_weights()) && options.weights.is_none() {
         return Err(Error::InvalidArgument("weighted statistics require a weighting raster".into()));
