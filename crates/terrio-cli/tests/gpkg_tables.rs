@@ -43,6 +43,11 @@ fn tables_and_rows_keep_their_storage_classes() {
     assert_eq!(text.lines().count(), 14, "header and 13 rows");
     assert!(text.contains("6\t6\t140737488355328\t5e-324\t'0x10'\t'a'||char(0)||'b'\tNULL\n"));
     let output = run(&[&storage, "--table", "implicit", "--max-rows", "2"]);
+    let json = run(&[&storage, "--table", "implicit", "--max-rows", "2", "--json"]);
+    assert!(!json.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&json.stdout).expect("JSON closed after an error");
+    assert_eq!(parsed["rows"].as_array().unwrap().len(), 2);
+    assert!(parsed["error"].as_str().unwrap().contains("max_rows (2)"));
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("max_rows (2)"));
     let output = run(&[&storage, "--table", "wr"]);

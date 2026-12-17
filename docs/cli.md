@@ -606,8 +606,9 @@ time as they are read: the rowid, then a value for each column.
 Values keep their SQLite storage class, as SQLite's `SELECT *` gives them and `typeof()` reports
 them: NULL, 64-bit signed integers, reals, text and blobs, not converted to vector field types.
 Text output writes them as SQL literals (`NULL`, `42`, `1.0`, `'it''s'`, `X'00FF'`, an
-infinity as `9.0e+999`), a control character in text as `char(N)` (`'a'||char(10)||'b'`), so that
-each row is one line. JSON output writes integers as JSON integers, reals as JSON numbers
+infinity as `9.0e+999`), a control character, line separator or bidirectional override in text as
+`char(N)` (`'a'||char(10)||'b'`) and in a table or column name as `\u{N}`, so that each row is one
+line and database content sends no terminal escapes. JSON output writes integers as JSON integers, reals as JSON numbers
 with a fraction or an exponent (an infinity as `{"real": "inf"}`), text as strings and blobs as
 `{"blob": "<hex>"}`. As SQLite reads them:
 
@@ -626,7 +627,7 @@ is an error naming it: `--max-schema-bytes` (the schema read at open, 16 MiB),
 `--max-row-bytes` (what a decoded row allocates, 128 MiB), `--max-rows` (10,000,000) and
 `--max-total-bytes` (the stored bytes of the rows read, 1 GiB). `--limit N` prints the first `N`
 rows and stops without an error. Rows printed before an error stay printed, and the command then
-fails.
+fails; with `--json` the output is closed with an `"error"` member naming it, so it still parses.
 
 `WITHOUT ROWID` tables, virtual tables (R-tree indexes among them) and tables with generated
 columns are listed, but their rows are refused: their records are not laid out as a rowid table's.

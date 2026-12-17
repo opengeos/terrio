@@ -152,9 +152,15 @@ pub fn tables(args: TablesArgs) -> terrio::Result<()> {
                 let columns: Vec<String> = t
                     .columns
                     .iter()
-                    .map(|c| if c.declared_type.is_empty() { c.name.clone() } else { format!("{} {}", c.name, c.declared_type) })
+                    .map(|c| {
+                        if c.declared_type.is_empty() {
+                            printable(&c.name)
+                        } else {
+                            format!("{} {}", printable(&c.name), printable(&c.declared_type))
+                        }
+                    })
                     .collect();
-                writeln!(out, "{} ({}): {}", t.name, t.kind.name(), columns.join(", "))?;
+                writeln!(out, "{} ({}): {}", printable(&t.name), t.kind.name(), columns.join(", "))?;
             }
         }
         out.flush()?;
@@ -171,10 +177,19 @@ pub fn tables(args: TablesArgs) -> terrio::Result<()> {
             serde_json::to_string(&columns).map_err(json_error)?
         )?;
     } else {
-        writeln!(out, "rowid\t{}", columns.join("\t"))?;
+        writeln!(out, "rowid\t{}", columns.iter().map(|c| printable(c)).collect::<Vec<_>>().join("\t"))?;
     }
     for (i, row) in rows.take(args.limit.map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX))).enumerate() {
-        let row = row?;
+        let row = match row {
+            Ok(row) => row,
+            // The JSON written so far is closed, naming the error, so that it parses.
+            Err(error) if args.json => {
+                writeln!(out, "\n], \"error\": {}}}", serde_json::to_string(&error.to_string()).map_err(json_error)?)?;
+                out.flush()?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         if args.json {
             let values: Vec<serde_json::Value> = row.values.iter().map(json_value).collect();
             let row = serde_json::json!({"rowid": row.rowid, "values": values});
@@ -191,18 +206,18 @@ pub fn tables(args: TablesArgs) -> terrio::Result<()> {
     Ok(())
 }
 
-/// A stored value as `gpkg-tables` prints it in text: its SQL literal, with each control character
-/// of a text value written as `char(N)` concatenated to the rest (`'a'||char(10)||'b'`), so that
+/// A stored value as `gpkg-tables` prints it in text: its SQL literal, with each unsafe character
+/// ([`unsafe_char`]) of a text value written as `char(N)` concatenated to the rest (`'a'||char(10)||'b'`), so that
 /// a row stays on one line and database content sends no terminal escapes.
 fn text_cell(value: &terrio::gpkg_tables::StoredValue) -> String {
     let terrio::gpkg_tables::StoredValue::Text(text) = value else { return value.to_string() };
-    if !text.chars().any(char::is_control) {
+    if !text.chars().any(unsafe_char) {
         return value.to_string();
     }
     let mut parts = Vec::new();
     let mut run = String::new();
     for c in text.chars() {
-        if c.is_control() {
+        if unsafe_char(c) {
             if !run.is_empty() {
                 parts.push(format!("'{}'", std::mem::take(&mut run).replace('\'', "''")));
             }
@@ -215,6 +230,18 @@ fn text_cell(value: &terrio::gpkg_tables::StoredValue) -> String {
         parts.push(format!("'{}'", run.replace('\'', "''")));
     }
     parts.join("||")
+}
+
+/// Whether a character would move the cursor, start a terminal escape or reorder the text around
+/// it: a control character, a line or paragraph separator, or a bidirectional override or
+/// isolate.
+fn unsafe_char(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// A table, column or type name as text output prints it, each unsafe character as `\u{N}`.
+fn printable(name: &str) -> String {
+    name.chars().map(|c| if unsafe_char(c) { format!("\\u{{{:x}}}", u32::from(c)) } else { c.to_string() }).collect()
 }
 
 /// A stored value as `gpkg-tables --json` prints it.
@@ -344,5 +371,17 @@ mod mcp_models_tests {
         assert!(check_mcp_models(&models, true).is_err());
         assert!(check_mcp_models(&models, false).is_ok());
         assert!(check_mcp_models(&[], true).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use terrio::gpkg_tables::StoredValue;
+
+    #[test]
+    fn text_output_escapes_what_would_reach_the_terminal() {
+        assert_eq!(super::text_cell(&StoredValue::Text("it's".into())), "'it''s'");
+        assert_eq!(super::text_cell(&StoredValue::Text("\x1b[2Ja\nb\u{202e}".into())), "char(27)||'[2Ja'||char(10)||'b'||char(8238)");
+        assert_eq!(super::printable("na\x1bme\u{2028}"), "na\\u{1b}me\\u{2028}");
     }
 }
