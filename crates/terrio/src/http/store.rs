@@ -801,8 +801,11 @@ pub(crate) fn put_file(remote: &Remote, path: &Path, only_new: bool) -> Result<(
     }
     match put_parts(remote, path, only_new, PART_SIZE) {
         // A store may take the file whole only: an Azure token that may only create blobs, a bucket whose
-        // encryption key needs one more permission for parts, or a service that has no parts.
-        Err(e) if matches!(super::error_status(&e), Some(400 | 403 | 405 | 501)) => put_if(remote, file_payload(path), only_new),
+        // encryption key needs one more permission for parts, or a service that has no parts. A file that
+        // one request cannot hold would be sent in parts again.
+        Err(e) if matches!(super::error_status(&e), Some(400 | 403 | 405 | 501)) && std::fs::metadata(path)?.len() <= MAX_SINGLE_UPLOAD => {
+            put_if(remote, file_payload(path), only_new)
+        }
         sent => sent,
     }
 }
@@ -1173,6 +1176,32 @@ mod part_tests {
                 assert!(put_file(remote, file.path(), false).unwrap_err().to_string().contains("501"));
                 assert_eq!(bucket.lock().unwrap().objects[PATH], b"old");
             }
+        });
+    }
+
+    /// A file that one request cannot hold is not sent again when its parts are refused.
+    #[test]
+    fn a_file_over_the_single_limit_is_sent_once() {
+        each(|bucket, remote| {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            file.as_file().set_len(MAX_SINGLE_UPLOAD + 1).unwrap();
+            let s3 = matches!(remote, Remote::S3(_));
+            let query = if s3 { "partNumber=" } else { "comp=block&blockid=" };
+            {
+                let mut b = bucket.lock().unwrap();
+                (b.refused, b.refusal) = ([format!("{PATH}?{query}")].into(), None);
+                b.requests.clear();
+            }
+            put_file(remote, file.path(), false).unwrap_err();
+            let b = bucket.lock().unwrap();
+            // One upload: one start on S3, and on Azure blocks of one prefix, the upload's own.
+            let uploads = if s3 {
+                b.requests.iter().filter(|(_, target)| target.ends_with("?uploads")).count()
+            } else {
+                let ids = b.requests.iter().filter_map(|(_, target)| target.split_once("blockid=")).map(|(_, id)| &id[..20]);
+                ids.collect::<std::collections::HashSet<_>>().len()
+            };
+            assert_eq!(uploads, 1, "{:?}", b.requests);
         });
     }
 
