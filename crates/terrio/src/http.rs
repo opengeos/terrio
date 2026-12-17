@@ -4499,12 +4499,13 @@ impl Shared {
         self.count_held();
     }
 
-    /// Under a memory limit, once a read leaves the open files holding more blocks than the
-    /// limit's budget, takes the excess back from the files read least recently, oldest blocks
+    /// Under a memory limit, once a read (an open's too) leaves the open files holding more blocks than
+    /// the limit's budget, takes the excess back from the files read least recently, oldest blocks
     /// first, so that the files being read cache their share however many more are open (a stack
     /// of hundreds of COGs, read a few at a time). The files read most recently of all, as many as
-    /// were read at once (this one among them), keep theirs, and so does a file being read now:
-    /// its lock is only tried, never waited for.
+    /// were read at once (this one among them), keep up to their share, and give back what they
+    /// hold over it after the others. A file being read now keeps all it holds: its lock is only
+    /// tried, never waited for.
     fn reclaim(&self) {
         let (Some(budget), Some(mine)) = (self.memory_bytes, &self.budget_use) else { return };
         let over = || BUDGET_HELD.load(Ordering::Relaxed).saturating_sub(budget);
@@ -7788,6 +7789,28 @@ pub(crate) mod tests {
             assert_eq!(read_range(&mut files[4], 0, len), data[..len]);
             let all: Vec<usize> = files.iter().map(held).collect();
             assert_eq!(all, [40, 0, 8, 40, 40], "the files read least recently gave back first");
+            true
+        });
+    }
+
+    /// Under a memory limit, the blocks a file reads as it opens count too: those over the budget
+    /// are taken back from the other files at once, not when the next read ends.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn opening_a_file_takes_the_blocks_over_a_memory_limit_back() {
+        crate::par::alone(120, || {
+            let data = test_data();
+            let (url, _) = serve(data.clone(), Mode::Ranges);
+            let _limit = crate::vsi::tests::RssLimit::set(4 << 20);
+            let open = || RangeReader::open_with(&Remote::Url(url.clone()), options()).unwrap();
+            let mut files = [open(), open()];
+            for file in &mut files {
+                assert_eq!(read_range(file, 0, data.len()), data);
+            }
+            assert_eq!(BUDGET_HELD.load(Ordering::Relaxed), 512 << 10, "the budget's bytes");
+            let opened = open();
+            assert!(!opened.shared.lock().unwrap().blocks.is_empty(), "the file holds the blocks it opened with");
+            assert_eq!(BUDGET_HELD.load(Ordering::Relaxed), 512 << 10, "the budget's bytes, with the file opened");
             true
         });
     }
