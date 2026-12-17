@@ -1588,7 +1588,7 @@ def test_changed_files_choose_the_formats_to_measure():
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/geoparquet_arrow.rs"]) == ["geoparquet", "geoparquet-real"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/zarr/cube.rs", "README.md"]) == ["zarr"]
     assert perf_matrix.touched(["Cargo.lock"]) == ["geotiff", "zarr", "geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
-                                                   "geojsonseq", "csv", "geotiff-write", "zarr-write",
+                                                   "geojsonseq", "csv", "geotiff-write", "zarr-write", "zarr-convert",
                                                    "geoparquet-write", "flatgeobuf-write", "geopackage-write", "rasterize", "zonal", "warp", "terrain", "vectorize", "vector-ops",
                                                    "cli", "cli-vector", "mcp", "mcp-vector", "geotiff-real", "geoparquet-real", "osm", "geopackage-tiles", "warped-vrt", "xarray-reproject", "grib",
                                                    "netcdf", "hdf5", "jpeg2000"]
@@ -1607,7 +1607,7 @@ def test_changed_files_choose_the_formats_to_measure():
     assert perf_matrix.touched(["crates/terrio/src/drivers/grib/remote.rs"]) == ["grib"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/jp2.rs"]) == ["grib", "jpeg2000"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/jp2/tile_index.rs"]) == ["grib", "jpeg2000"]
-    assert perf_matrix.touched(["crates/terrio/src/cog.rs"]) == ["geotiff", "geotiff-write", "cli", "geotiff-real", "warped-vrt", "grib", "jpeg2000"]
+    assert perf_matrix.touched(["crates/terrio/src/cog.rs"]) == ["geotiff", "geotiff-write", "zarr-convert", "cli", "geotiff-real", "warped-vrt", "grib", "jpeg2000"]
     assert perf_matrix.touched(["crates/terrio/src/geotiff.rs"]) == ["geotiff", "cli", "geotiff-real", "warped-vrt", "grib", "jpeg2000"]
     assert perf_matrix.touched(["crates/terrio/src/formats.rs"]) == ["grib", "netcdf", "hdf5"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/netcdf.rs"]) == ["netcdf"]
@@ -1617,13 +1617,14 @@ def test_changed_files_choose_the_formats_to_measure():
     assert perf_matrix.touched(["crates/terrio/src/drivers/gpkg.rs"]) == ["geopackage-tiles"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/webp.rs"]) == ["geotiff", "cli", "geotiff-real", "geopackage-tiles"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/gtiff_write.rs"]) == ["geotiff-write", "zarr-write", "cli"]
-    assert perf_matrix.touched(["crates/terrio/src/drivers/zarr.rs"]) == ["zarr", "zarr-write"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/zarr.rs"]) == ["zarr", "zarr-write", "zarr-convert"]
+    assert perf_matrix.touched(["crates/terrio/src/ops/translate.rs"]) == ["zarr-convert"]
     assert "jpeg2000" in perf_matrix.touched(["crates/terrio/src/drivers/gdal_overview.rs"])
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/geoparquet.rs"]) == ["geoparquet", "geoparquet-write", "geoparquet-real"]
     assert perf_matrix.touched(["python/src/vector.rs"]) == ["flatgeobuf", "shapefile", "geojson", "geojsonseq", "csv", "geoparquet-write", "flatgeobuf-write",
                                                           "geopackage-write", "vectorize", "vector-ops", "osm"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/shapefile_codepages.rs"]) == ["shapefile"]
-    assert perf_matrix.touched(["python/src/ops.rs"]) == ["geopackage", "shapefile", "geojson", "geojsonseq", "csv", "geotiff-write", "zarr-write",
+    assert perf_matrix.touched(["python/src/ops.rs"]) == ["geopackage", "shapefile", "geojson", "geojsonseq", "csv", "geotiff-write", "zarr-write", "zarr-convert",
                                                        "geoparquet-write", "flatgeobuf-write", "geopackage-write", "rasterize", "warp", "vectorize",
                                                        "vector-ops", "osm", "xarray-reproject"]
     assert perf_matrix.touched(["crates/terrio-crs/src/bodies.rs"]) == ["warp", "vector-ops", "warped-vrt", "xarray-reproject"]
@@ -2562,6 +2563,31 @@ def test_zarr_write_reference_of_many_bands_gets_the_sources_crs(tmp_path):
     assert gdal.Open(str(reference)).GetSpatialRef().GetAuthorityCode(None) == "32631"
     gdal.Translate(str(tmp_path / "out.tif"), str(tmp_path / "src.tif"))
     assert perf_matrix.GeoTiffWrite.compare(tmp_path / "out.tif", reference, 0)["mismatch"] is None  # pixels and metadata only
+
+
+def test_zarr_convert_reads_each_store_from_disk_and_compares_the_output(monkeypatch, tmp_path):
+    """Both tools get the source's path, not its pixels; the outputs equal GDAL's and are removed."""
+    gdal = pytest.importorskip("osgeo.gdal")
+    pytest.importorskip("terrio")
+    if gdal.GetDriverByName("Zarr") is None:
+        pytest.skip("GDAL's Zarr driver is required")
+    c = perf_matrix.ZarrConvert
+    monkeypatch.setattr(c, "SIZE", (1024, 256))
+    monkeypatch.setattr(c, "FIXTURES", {"f32_c256": ("float32", 256), "u16_c128": ("uint16", 128)})
+    c.make(tmp_path)
+    for name in c.FIXTURES:
+        assert set(c.axes(name)) == {"codec", "dtype", "layout"}
+        for access in c.ACCESS:
+            meta = c.meta(tmp_path / f"{name}.zarr", access)
+            assert meta["n"] == 1024 * 256
+            for tool in ("terrio", "gdal"):
+                open_, [item], check, (warm_open, warm_write) = c.reader(tool, access, meta)
+                warm_write(warm_open(None))
+                assert open_(meta["src"]) == meta["src"]
+                out = item(open_(meta["src"]))
+                beyond, n, *comparison = check(out)
+                assert (beyond, n) == (0, meta["n"]) and not out.exists()
+                assert tool == "gdal" or (comparison[0]["mismatch"], comparison[0]["differing"]) == (None, 0)
 
 
 @pytest.mark.parametrize("fmt", ["ZARR_V2", "ZARR_V3"])
