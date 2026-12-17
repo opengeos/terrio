@@ -130,7 +130,7 @@ pub struct CrsSummary {
     /// The WKT definition. When the name or WKT has an embedded NUL, the WKT of the rebuilt CRS; if
     /// neither rebuild works, the file WKT (each name cut at its NUL).
     pub wkt: Option<String>,
-    /// The PROJ string; for a WKT definition with a PROJ4 extension, that extension.
+    /// The PROJ string; for a WKT definition with a PROJ4 extension, that extension. Cut at a NUL.
     pub proj4: Option<String>,
     /// The PROJJSON, for a known CRS that can be written as one.
     pub projjson: Option<String>,
@@ -433,7 +433,9 @@ impl SpatialRef {
             authority: self.authority(),
             name,
             wkt,
-            proj4: if wkt_given { self.proj4_or_extension() } else { self.proj4.clone() },
+            // A PROJ string ends at a NUL too, so that no value of the summary holds one.
+            proj4: (if wkt_given { self.proj4_or_extension() } else { self.proj4.clone() })
+                .map(|p| p.split('\0').next().unwrap_or_default().to_owned()),
             projjson: if self.is_unknown() { None } else { self.to_projjson().ok() },
             is_geographic: self.is_geographic(),
             is_unknown: self.is_unknown(),
@@ -1161,5 +1163,11 @@ mod summary_tests {
         let s = crs.summary(Some(wkt));
         assert_eq!(s.proj4, crs.proj4_or_extension());
         assert!(s.proj4.is_some_and(|p| p.contains("+pm=")));
+    }
+
+    #[test]
+    fn summary_of_proj4_with_embedded_nul_ends_at_it() {
+        let crs = SpatialRef { epsg: None, wkt: None, proj4: Some("+proj=longlat +datum=WGS84\0 +no_defs".into()), esri: None };
+        assert_eq!(crs.summary(None).proj4.as_deref(), Some("+proj=longlat +datum=WGS84"));
     }
 }
