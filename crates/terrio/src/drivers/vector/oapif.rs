@@ -1026,25 +1026,21 @@ fn apply_schema(layer: &mut Layer, declared: &[FieldDef], raw: &[Value], nested:
                             *value = FieldValue::Integer(*v as i64);
                         }
                         (FieldValue::Date(v) | FieldValue::DateTime(v), FieldType::Text) => *value = FieldValue::Text(v.clone()),
-                        // A string as its own text, unless that reads as JSON: then as its JSON,
-                        // so writers that parse the field's JSON give the string back. The
-                        // strings of a property with nested arrays or objects are already that
-                        // (see `end_collection`).
-                        (_, FieldType::Json)
-                            if let Some(s) =
-                                raw[row].get("properties").and_then(|properties| properties.get(&field.name)).and_then(Value::as_str) =>
-                        {
-                            let json = !nested.contains(&field.name) && serde_json::from_str::<Value>(s).is_ok();
-                            *value = FieldValue::Text(if json { Value::from(s).to_string() } else { s.to_string() });
-                        }
-                        // The text of an array or object (see `end_collection`).
-                        (FieldValue::Text(_), FieldType::Json) => {}
-                        // A number or a boolean as its JSON text.
-                        (_, FieldType::Json)
-                            if let Some(raw) = raw[row].get("properties").and_then(|properties| properties.get(&field.name)) =>
-                        {
-                            *value = FieldValue::Text(raw.to_string());
-                        }
+                        (current, FieldType::Json) => match raw[row].get("properties").and_then(|properties| properties.get(&field.name)) {
+                            // A string as its own text, unless that reads as JSON: then as its JSON,
+                            // so writers that parse the field's JSON give the string back. The
+                            // strings of a property with nested arrays or objects are already that
+                            // (see `end_collection`).
+                            Some(Value::String(s)) => {
+                                let json = !nested.contains(&field.name) && serde_json::from_str::<Value>(s).is_ok();
+                                *value = FieldValue::Text(if json { Value::from(s.as_str()).to_string() } else { s.clone() });
+                            }
+                            // The text of an array or object (see `end_collection`).
+                            _ if matches!(current, FieldValue::Text(_)) => {}
+                            // A number or a boolean as its JSON text.
+                            Some(raw) => *value = FieldValue::Text(raw.to_string()),
+                            None => return Err(invalid("feature property disagrees with its advertised JSON schema")),
+                        },
                         _ => return Err(invalid("feature property disagrees with its advertised JSON schema")),
                     }
                 }
