@@ -399,6 +399,58 @@ fn well_formed_chunks_of_each_codec_read_as_written() {
     }
 }
 
+/// Arrays zarr-python wrote with numcodecs' `pcodec`: each number type it takes, the codec alone, in the
+/// inner chunks of a shard, or before Zstandard.
+#[test]
+fn pcodec_chunks_read_as_written() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/zarr_codecs/pcodec.json");
+    let fixtures: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, metadata: &str, cut: usize| {
+        let path = dir.path().join(format!("{name}.zarr"));
+        for (key, hex) in fixtures["arrays"][name]["chunks"].as_object().unwrap() {
+            let hex = hex.as_str().unwrap();
+            let chunk: Vec<u8> = (0..hex.len() - 2 * cut).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+            std::fs::create_dir_all(path.join(key).parent().unwrap()).unwrap();
+            std::fs::write(path.join(key), chunk).unwrap();
+        }
+        std::fs::write(path.join("zarr.json"), metadata).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    let arrays = fixtures["arrays"].as_object().unwrap();
+    assert_eq!(arrays.len(), 27);
+    for (name, array) in arrays {
+        let written: Vec<f64> = (0..33 * 16)
+            .map(|i| match f64::from(i * i % 97) {
+                v if name.starts_with("int") => v - 40.0,
+                v if name.starts_with("float") => v / 4.0,
+                v => v,
+            })
+            .collect();
+        let path = write(name, &array["metadata"].to_string(), 0);
+        let ds = terrio::open_raster(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(ds.raster.data.to_f64_vec(), written, "{name}");
+        let mut r = terrio::open_raster_lazy(&path).unwrap();
+        let window = r.read_window(Window::new(3, 15, 9, 10), &WindowOptions { bands: vec![1], overview: None }).unwrap();
+        let want: Vec<f64> = (15..25).flat_map(|row| written[row * 16..][3..12].to_vec()).collect();
+        assert_eq!(window.raster.data.to_f64_vec(), want, "{name}");
+    }
+    // Metadata that is not that of the chunks (20 x 16 Float32 numbers), and chunks cut short.
+    let metadata = arrays["float32-alone"]["metadata"].to_string();
+    for (from, to, cut) in [
+        ("float32", "int32", 0),
+        ("float32", "float64", 0),
+        ("float32", "uint8", 0),
+        ("[20,16]", "[10,16]", 0),
+        ("[20,16]", "[40,16]", 0),
+        ("", "", 9),
+    ] {
+        assert!(metadata.contains(from), "{from}: {metadata}");
+        let error = terrio::open_raster(&write("float32-alone", &metadata.replace(from, to), cut)).map(|_| ()).unwrap_err().to_string();
+        assert!(error.contains("pcodec: ") || error.contains("expected"), "{from} to {to}: {error}");
+    }
+}
+
 /// A Zarr v2 array `name` in `dir` of 1 x 1 UInt8 (fill value 7) in chunks of `chunks` (rows,
 /// columns) coded with zlib, its one chunk `chunk` when given.
 fn declared(dir: &Path, name: &str, chunks: [u64; 2], chunk: Option<&[u8]>) -> String {

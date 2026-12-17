@@ -771,7 +771,8 @@ are read chunk by chunk, local or remote (see [Remote data](remote-data.md)), wi
 none, zlib, gzip, Zstandard, LZ4 and Blosc, byte shuffle (numcodecs' `shuffle`, as netCDF and HDF5
 files have), transposition, CRC32C checksums, v3 sharding
 (`sharding_indexed`, inner chunks read by range), and the `scale_offset` and `cast_value` codecs
-of the EOPF GeoZarr samples; `float16` arrays (NOAA's HRRR) are read as Float32. A chunk whose
+of the EOPF GeoZarr samples; `float16` arrays (NOAA's HRRR) are read as Float32. The `pcodec` codec
+of numcodecs (numbers of 16 bits or more) is read in v3. A chunk whose
 elements take more than 1 GiB as stored (for a shard read by parts, an inner chunk), or more than
 512 MiB in a v2 chunk in Fortran order (GDAL counts the copy it transposes such a chunk into), is
 refused at read, as GDAL refuses it, unless `TERRIO_ZARR_ALLOW_BIG_TILE_SIZE` (or GDAL's

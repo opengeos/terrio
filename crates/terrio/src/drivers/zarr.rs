@@ -92,6 +92,8 @@ enum Codec {
     Zstd,
     Lz4,
     Blosc,
+    /// numcodecs' `pcodec`, which compresses numbers of this type rather than bytes.
+    Pcodec(Stored),
     /// Zarr v3's CRC32C checksum: four trailing bytes.
     Crc32c,
     /// numcodecs' and HDF5's byte shuffle of elements of this size: byte 0 of every element, then
@@ -668,7 +670,7 @@ fn read_array_opt(node: &Node) -> Result<Option<Array>> {
     let usizes =
         |v: &Value| v.as_array().map(|a| a.iter().filter_map(|x| x.as_u64().map(|x| x as usize)).collect::<Vec<_>>()).unwrap_or_default();
     let shape = usizes(&m["shape"]);
-    let pipeline = v3_pipeline(&m["codecs"], shape.len(), stored)?;
+    let pipeline = v3_pipeline(&m["codecs"], shape.len(), Some(stored.unwrap_or(Stored::Type(data_type))))?;
     let encoding = &m["chunk_key_encoding"];
     let separator =
         encoding["configuration"]["separator"].as_str().unwrap_or(if encoding["name"].as_str() == Some("v2") { "." } else { "/" });
@@ -699,7 +701,7 @@ fn read_array_opt(node: &Node) -> Result<Option<Array>> {
 }
 
 /// Parses a Zarr v3 codec chain for an array of `nd` dimensions, whose elements are stored as
-/// `stored` when not as its data type.
+/// `stored`.
 fn v3_pipeline(codecs: &Value, nd: usize, stored: Option<Stored>) -> Result<Pipeline> {
     let mut p = Pipeline { stored, ..Default::default() };
     for c in codecs.as_array().into_iter().flatten() {
@@ -770,6 +772,7 @@ fn v3_pipeline(codecs: &Value, nd: usize, stored: Option<Stored>) -> Result<Pipe
             "gzip" => p.codecs.push(Codec::Gzip),
             "zstd" => p.codecs.push(Codec::Zstd),
             "blosc" => p.codecs.push(Codec::Blosc),
+            "numcodecs.pcodec" => p.codecs.push(Codec::Pcodec(p.stored.ok_or_else(|| bad("pcodec after sharding"))?)),
             "crc32c" => p.codecs.push(Codec::Crc32c),
             // As zarr-python writes the codecs of netCDF and HDF5 files.
             "numcodecs.zlib" => p.codecs.push(Codec::Zlib),
@@ -983,6 +986,7 @@ fn decompress(codec: &Codec, b: Vec<u8>, most: usize) -> Result<Vec<u8>> {
             lz4_into(block, size, "LZ4")?
         }
         Codec::Blosc => blosc_decompress(&b, most)?,
+        Codec::Pcodec(stored) => pcodec_decode(&b, *stored, most)?,
         Codec::Crc32c => {
             let mut out = b;
             out.truncate(out.len().saturating_sub(4));
@@ -1006,6 +1010,45 @@ fn decompress(codec: &Codec, b: Vec<u8>, most: usize) -> Result<Vec<u8>> {
         }
     };
     recycle(b);
+    Ok(out)
+}
+
+/// Decompresses a pcodec file of `stored` numbers (its type is checked), to at most `most` bytes.
+fn pcodec_decode(b: &[u8], stored: Stored, most: usize) -> Result<Vec<u8>> {
+    use half::slice::HalfBitsSliceExt;
+    let size = stored.size();
+    let mut out = buffer(most, "a Zarr chunk's decoded bytes")?;
+    out.resize(most / size * size, 0);
+    macro_rules! decode {
+        ($t:ty $(, $half:ident)?) => {
+            // The allocator aligns a buffer for any number.
+            bytemuck::try_cast_slice_mut::<u8, $t>(&mut out)
+                .map_err(|e| bad(format!("pcodec: {e}")))
+                .and_then(|out| pco::standalone::simple_decompress_into(b, out$(.$half::<half::f16>())?).map_err(|e| bad(format!("pcodec: {e}"))))
+        };
+    }
+    let progress = match stored {
+        Stored::F16 => decode!(u16, reinterpret_cast_mut),
+        Stored::Type(t) => match t {
+            DataType::U8 | DataType::I8 => Err(bad("pcodec: 8-bit numbers are not supported, as numcodecs does not write them")),
+            DataType::U16 => decode!(u16),
+            DataType::I16 => decode!(i16),
+            DataType::U32 => decode!(u32),
+            DataType::I32 => decode!(i32),
+            DataType::U64 => decode!(u64),
+            DataType::I64 => decode!(i64),
+            DataType::F32 => decode!(f32),
+            DataType::F64 => decode!(f64),
+        },
+    }?;
+    if !progress.finished {
+        return Err(bad(format!("pcodec: a chunk decompressing to more than {most} bytes")));
+    }
+    out.truncate(progress.n_processed * size);
+    if cfg!(target_endian = "big") {
+        // As the chunks of the other codecs.
+        out.chunks_exact_mut(size).for_each(<[u8]>::reverse);
+    }
     Ok(out)
 }
 
