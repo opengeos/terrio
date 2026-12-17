@@ -1454,7 +1454,8 @@ def open_stac(
                 resampling=_WARP_NAMES[methods[name]],
                 error_threshold=0.125,
                 dtype=_gdal_typename(dtype.name),
-                src_nodata=(nodata,),
+                # As the pixels have it: a float32 one rounded, which the warp finds only if exact.
+                src_nodata=(None if nodata is None else float(np.asarray(nodata).astype(dtype)),),
                 # No valid pixel takes the nodata value the cube has, or is written with.
                 dst_nodata=None if nodata0 is None or (masked and not packed) else float(nodata0),
                 # Set here, not where the chunks are computed, as `.terrio.reproject` does.
