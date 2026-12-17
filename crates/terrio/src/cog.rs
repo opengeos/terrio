@@ -2886,6 +2886,9 @@ impl LazyRaster {
         if self.has_mask() {
             return Err(Error::Unsupported("the overviews of a masked source are copied in rows, not with the raster read whole".into()));
         }
+        // Written as the levels copied in rows are, at the sizes the source has and clipped to an
+        // explicit `NBITS`, not checked as overviews a caller supplies.
+        options.creation_options.push(("@COPIED_OVERVIEW_DATA".into(), "YES".into()));
         options.overview_data = copy
             .sizes
             .iter()

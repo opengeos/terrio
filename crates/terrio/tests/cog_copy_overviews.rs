@@ -620,3 +620,28 @@ fn an_output_written_and_returned_is_the_file_and_the_dataset_of_each() {
         }
     }
 }
+
+/// The overviews an output written and returned copies whole are written as those copied in rows:
+/// clipped to an explicit `NBITS` narrower than a level, and at the size of a level as large as
+/// the image, which the source accepts.
+#[test]
+fn an_output_written_and_returned_copies_overviews_as_the_file_written_in_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let wide = nine_bit_source_with_a_wider_overview(dir.path());
+    // An image with an external overview as large as it.
+    let same = at("same.tif");
+    let cfg = terrio::RasterConfig { cols: 128, rows: 96, bands: 1, data_type: DataType::U16, ..Default::default() };
+    let values: Vec<f64> = (0..128 * 96).map(|i| ((i * 37) % 500) as f64).collect();
+    let image = RasterDataset::new(terrio::Raster::from_data(cfg, values).unwrap(), false);
+    terrio::write_raster_dataset(&image, &same, &RasterWriteOptions::default()).unwrap();
+    terrio::write_raster_dataset(&image, &at("ovr.tif"), &RasterWriteOptions::default()).unwrap();
+    std::fs::rename(at("ovr.tif"), format!("{same}.ovr")).unwrap();
+    for (source, options) in [(&wide, cog(&[("NBITS", "9")])), (&same, cog(&[]))] {
+        let options_t = TranslateOptions::default();
+        let mut lazy = terrio::open_raster_lazy(source).unwrap();
+        translate_lazy_to_file(&mut lazy, &options_t, OverviewSelection::Auto, &at("file.tif"), &options).unwrap();
+        translate_lazy_and_write(&mut lazy, &options_t, OverviewSelection::Auto, &at("kept.tif"), &options).unwrap();
+        assert_eq!(levels(&at("kept.tif")), levels(&at("file.tif")), "{source}");
+    }
+}

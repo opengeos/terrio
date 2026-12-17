@@ -1465,9 +1465,10 @@ pub(crate) fn finish_raster(
 ///
 /// Args:
 ///     src: The raster: a path or a `Raster`.
-///     dst: Also write the result to this path, as `terrio translate` writes it: a COG copies the
-///         overviews of a path or lazy `Raster`, and a GeoTIFF or COG keeps its dataset mask,
-///         which other formats refuse.
+///     dst: Also write the result to this path, with what `terrio translate` writes (a COG
+///         byte for byte; a GeoTIFF with the same pixels, mask, tags and profile, though not its
+///         layout of strips): a COG copies the overviews of a path or lazy `Raster`, and a
+///         GeoTIFF or COG keeps its dataset mask, which other formats refuse.
 ///     bands: The bands to keep, numbered from 1. All by default.
 ///     ot: The output data type: `"Byte"`, `"Int16"`, `"UInt16"`, `"Int32"`, `"Float32"`...
 ///     srcwin: A window in pixels, `(col_off, row_off, width, height)`.

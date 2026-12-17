@@ -788,7 +788,8 @@ pub fn translate_lazy_and_write(
     path: &str,
     options: &crate::RasterWriteOptions,
 ) -> Result<RasterDataset> {
-    Ok(write_as_translated(src, o, overview, path, options, true)?.expect("an output asked for is written whole and returned"))
+    write_as_translated(src, o, overview, path, options, true)?
+        .ok_or_else(|| crate::Error::InvalidData("the translated output was written in strips, not held to be returned".into()))
 }
 
 /// The write of [`translate_lazy_to_file`] and, with `keep`, of [`translate_lazy_and_write`].
