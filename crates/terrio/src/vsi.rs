@@ -1826,6 +1826,86 @@ fn upload_spooled(remote: &crate::http::Remote, fill: impl FnOnce(&mut dyn Sink)
     Ok(n)
 }
 
+/// A file on its way to an object store: a local temporary file that a writer fills as any local file,
+/// in any order, then sent whole. The object is replaced only by a complete file, and the temporary
+/// file is removed when this is dropped, sent or not. It is in the directory `TERRIO_TMPDIR` or
+/// `CPL_TMPDIR` names, or else in the system's.
+pub(crate) struct RemoteFile {
+    #[cfg(remote)]
+    file: tempfile::NamedTempFile,
+    #[cfg(remote)]
+    object: crate::http::Remote,
+}
+
+impl RemoteFile {
+    /// The file to write for `path`; `None` when `path` is not in an object store terrio writes to
+    /// ([`Node::writable_prefix`]).
+    ///
+    /// # Errors
+    /// When `path` names a bucket, a container or a "directory" (an upload to a bucket's own name would create
+    /// the bucket), or the temporary file cannot be created.
+    pub(crate) fn create(path: &str) -> Result<Option<Self>> {
+        let Some(node) = Node::writable_prefix(path) else { return Ok(None) };
+        #[cfg(remote)]
+        {
+            let directory = path.split(['?', '#']).next().is_some_and(|name| name.ends_with('/'));
+            let names_file = match &node {
+                Node::S3 { key, .. } => !key.is_empty(),
+                // `container/blob` after the account's endpoint.
+                Node::Url { base, .. } => {
+                    let base = base.strip_prefix(crate::http::azure_bearer_prefix()).unwrap_or(base);
+                    let endpoint = crate::vfs::custom_azure_endpoint();
+                    let path = endpoint.as_deref().and_then(|ep| base.strip_prefix(ep)?.strip_prefix('/'));
+                    path.or_else(|| base.splitn(4, '/').nth(3)).is_some_and(|path| path.contains('/'))
+                }
+                _ => false,
+            };
+            if directory || !names_file {
+                return Err(Error::InvalidArgument(format!("cannot write to '{}': it does not name a file", node.shown())));
+            }
+            let object = node.remote().ok_or_else(|| Error::InvalidArgument("not remote".into()))?;
+            let dir = crate::config::get_any(&["TERRIO_TMPDIR", "CPL_TMPDIR"]).map_or_else(std::env::temp_dir, PathBuf::from);
+            let file = tempfile::NamedTempFile::new_in(&dir).map_err(|e| io_context(e, &dir.display().to_string()))?;
+            // The writers take their path as text.
+            if file.path().to_str().is_none() {
+                return Err(Error::InvalidArgument("the temporary directory's name is not UTF-8".into()));
+            }
+            Ok(Some(Self { file, object }))
+        }
+        // No location is writable without the `remote` feature.
+        #[cfg(not(remote))]
+        {
+            let _ = node;
+            Ok(None)
+        }
+    }
+
+    /// The local file to write.
+    pub(crate) fn path(&self) -> &str {
+        #[cfg(remote)]
+        {
+            self.file.path().to_str().unwrap_or_default()
+        }
+        #[cfg(not(remote))]
+        {
+            ""
+        }
+    }
+
+    /// Sends the finished file, replacing the object, in one request.
+    pub(crate) fn send(self) -> Result<()> {
+        #[cfg(remote)]
+        {
+            use crate::http::store;
+            store::put(&self.object, store::file_payload(self.file.path()))
+        }
+        #[cfg(not(remote))]
+        {
+            Err(Error::Unsupported(remote_disabled_message()))
+        }
+    }
+}
+
 fn make_dir(node: &Node) -> Result<()> {
     match node {
         Node::Local(p) => Ok(std::fs::create_dir_all(p)?),
@@ -2089,6 +2169,21 @@ pub fn stat(path: &str) -> Result<Option<Entry>> {
     let _cache = OperationScope::new();
     let node = Node::parse(path)?;
     Ok(stat_input(path, &node, false)?.map(|s| s.entry(listing::redact_url(path).into_owned())))
+}
+
+/// Whether writing a file to `path` would replace something. An object whose store refuses to tell
+/// (credentials that write but do not read) is an error: it would be replaced without notice.
+pub(crate) fn output_exists(path: &str) -> Result<bool> {
+    #[cfg(remote)]
+    if let Some(remote) = Node::writable_prefix(path).and_then(|node| node.remote())
+        && crate::formats::RasterDriver::for_extension(path) != Some(crate::formats::RasterDriver::Zarr)
+    {
+        let hint = " (cannot tell whether the file exists: allow overwriting, or use credentials that can read)";
+        if crate::http::store::stat_or_refused(&remote, Some(hint))?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(std::fs::symlink_metadata(path).is_ok() || stat(path)?.is_some())
 }
 
 /// Where a file or directory copied to `dst` goes: into `dst` when it is an existing directory

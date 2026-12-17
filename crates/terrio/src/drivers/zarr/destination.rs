@@ -289,7 +289,7 @@ mod tests {
 }
 
 #[cfg(all(test, remote))]
-mod remote_tests {
+pub(crate) mod remote_tests {
     use super::*;
     use crate::raster::{DataType, Raster, RasterConfig, RasterData};
     use crate::{RasterDataset, RasterWriteOptions, ZarrWriter};
@@ -301,17 +301,19 @@ mod remote_tests {
 
     /// An S3 service in memory, for path-style requests without signatures.
     #[derive(Default)]
-    struct Bucket {
+    pub(crate) struct Bucket {
         /// The objects, by `/bucket/key`.
-        objects: Files,
+        pub(crate) objects: Files,
         /// The method and path of each request, in order.
-        requests: Vec<(String, String)>,
+        pub(crate) requests: Vec<(String, String)>,
         /// Paths whose next upload is answered 503.
-        busy: HashSet<String>,
+        pub(crate) busy: HashSet<String>,
         /// Paths whose uploads are answered 403.
-        refused: HashSet<String>,
+        pub(crate) refused: HashSet<String>,
         /// Whether listings are answered 403.
-        unlisted: bool,
+        pub(crate) unlisted: bool,
+        /// Whether reads of objects are answered 403, existing or not.
+        pub(crate) unreadable: bool,
         /// How long an upload takes, and how many are being received, now and at most.
         upload_time: std::time::Duration,
         uploads: (usize, usize),
@@ -375,6 +377,8 @@ mod remote_tests {
             if b.unlisted {
                 status = "403 Forbidden";
             }
+        } else if b.unreadable {
+            status = "403 Forbidden";
         } else if let Some(object) = b.objects.get(path) {
             out = object.clone();
             if let Some((from, to)) = header("range").and_then(|r| r.strip_prefix("bytes=")).and_then(|r| r.split_once('-')) {
@@ -400,7 +404,7 @@ mod remote_tests {
     }
 
     /// Runs `f` with `s3://` names answered by a [`Bucket`].
-    fn with_bucket(f: impl FnOnce(&Mutex<Bucket>)) {
+    pub(crate) fn with_bucket(f: impl FnOnce(&Mutex<Bucket>)) {
         // Writes forget what the process-wide cache holds: not while a test that relies on it runs.
         let _cache = crate::http::cache_eviction_test_guard();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -426,7 +430,7 @@ mod remote_tests {
     }
 
     /// 70 by 50 pixels in UTM 31N, nodata 0, its first 16 rows and columns all nodata.
-    fn raster(bands: usize) -> RasterDataset {
+    pub(crate) fn raster(bands: usize) -> RasterDataset {
         let (cols, rows) = (70, 50);
         let values =
             (0..bands * rows * cols).map(|i| if i / cols % rows < 16 && i % cols < 16 { 0 } else { (i * 7 % 1000 + 1) as u16 }).collect();

@@ -162,8 +162,14 @@ pub fn create_raster_file_from_template(
     options: &CreateOptions,
     write: &RasterWriteOptions,
 ) -> Result<()> {
-    if std::path::Path::new(path).exists() && !options.overwrite {
-        return Err(Error::InvalidArgument(format!("'{path}' exists: remove it first, or allow overwriting")));
+    let remote = crate::vsi::Node::writable_prefix(path).is_some();
+    let exists = |path: &str| if remote { crate::vsi::output_exists(path) } else { Ok(std::path::Path::new(path).exists()) };
+    if !options.overwrite && exists(path)? {
+        let shown = crate::vfs::shown_local_path(path);
+        return Err(Error::InvalidArgument(format!("'{shown}' exists: remove it first, or allow overwriting")));
+    }
+    if options.copy_overviews && remote {
+        return Err(Error::Unsupported("copy-overviews needs a local output, to which the overviews are added".into()));
     }
     if options.copy_overviews
         && write.driver.or_else(|| crate::formats::RasterDriver::for_extension(path)) != Some(crate::formats::RasterDriver::GTiff)
