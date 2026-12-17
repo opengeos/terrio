@@ -3819,6 +3819,7 @@ impl RequestWindow {
     /// Lets `more` requests be in flight too.
     fn widen(&self, more: usize) {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).places += more;
+        self.changed.notify_all();
     }
 
     /// Stops the fetch: no other request is taken, and the retries of those in flight end.
@@ -4911,8 +4912,10 @@ impl Shared {
         // whole is left to them. Any other run is fetched here whole, as without them, so that
         // sharing never splits a request in two (scattered reads, such as many threads' pages,
         // would otherwise send more and shorter requests, and wait between them). Only the runs
-        // whose requests go out at once (the first PARALLEL_RUNS, or one) are claimed: a reader waits
-        // only for requests under way, never for runs queued behind another reader's.
+        // whose requests surely go out at once (the first PARALLEL_RUNS, or one) are claimed: a
+        // reader waits only for requests under way, never for runs queued behind another reader's.
+        // The runs a fetch sends with places of EXTRA_RUNS are not claimed, as whether it gets any
+        // is known only once it starts: another reader may request them too.
         let mut runs = Vec::new();
         let mut start = 0;
         while start < blocks.len() {
