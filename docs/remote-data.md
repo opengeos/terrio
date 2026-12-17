@@ -597,6 +597,9 @@ compare: its chunks are read as they are on the server, whatever the cached meta
 
 Bodies fetched whole are capped: a JSON document at `CPL_JSON_MAX_SIZE` (GDAL's 100 MB), a page of
 an object store's listing (remote Zarr groups) at 64 MiB, a STAC signing token response at 64 KiB.
+A larger `.json` or `.geojson` file that shows no STAC in its first 64 KiB is copied whole to the
+temporary directory and opened from there, unless the option is set: the limit it sets then applies
+to every JSON document.
 
 ## Decoded block cache
 

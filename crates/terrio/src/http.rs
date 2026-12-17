@@ -38,7 +38,8 @@
 //! | `TERRIO_JSON_MAX_SIZE` (bytes, `K`, `M` or `G` suffixes): the largest JSON document fetched whole | `CPL_JSON_MAX_SIZE` | 100 MB |
 //!
 //! Bodies fetched whole are capped: JSON documents (STAC, a search page) at `CPL_JSON_MAX_SIZE`,
-//! as GDAL's `CPLJSONDocument::Load` caps them; a page of an object store's listing at
+//! as GDAL's `CPLJSONDocument::Load` caps them (without the option, a larger `.json` or `.geojson`
+//! file that shows no STAC is opened from a temporary copy instead); a page of an object store's listing at
 //! `MAX_LISTING_PAGE_BYTES`; a STAC signing token at `MAX_TOKEN_BYTES`. A body over its
 //! cap is an error, read no further than the cap.
 
@@ -160,10 +161,12 @@ const BODY_RESERVED: u64 = 64 << 20;
 /// 100 MB, GDAL's default for the JSON files `CPLJSONDocument::Load` reads. An unreadable or zero
 /// value is the default.
 pub(crate) fn json_max_size() -> u64 {
-    crate::config::get_any(&["TERRIO_JSON_MAX_SIZE", "CPL_JSON_MAX_SIZE"])
-        .and_then(|v| parse_memory_size(&v))
-        .filter(|n| *n > 0)
-        .unwrap_or(JSON_MAX_SIZE_DEFAULT)
+    json_max_size_set().unwrap_or(JSON_MAX_SIZE_DEFAULT)
+}
+
+/// The limit of [`json_max_size`] that an option sets, `None` when it is the default.
+pub(crate) fn json_max_size_set() -> Option<u64> {
+    crate::config::get_any(&["TERRIO_JSON_MAX_SIZE", "CPL_JSON_MAX_SIZE"]).and_then(|v| parse_memory_size(&v)).filter(|n| *n > 0)
 }
 
 /// A memory size as GDAL's `CPLParseMemorySize` reads one: a number of bytes, with an optional
@@ -1496,6 +1499,11 @@ pub(crate) fn over_cap_with_hint(url: &str, cap: u64, hint: Option<&str>) -> Err
         Some(hint) => format!("{message}; {hint}"),
         None => message,
     })
+}
+
+/// Whether `error` is [`over_cap`]'s.
+pub(crate) fn is_over_cap(error: &Error) -> bool {
+    matches!(error, Error::Http(message) if message.ends_with(" bytes allowed"))
 }
 
 thread_local! {
