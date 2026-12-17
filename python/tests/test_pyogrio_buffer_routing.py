@@ -59,8 +59,8 @@ def test_non_dataset_zip_errors_name_the_input(tmp_path, monkeypatch, count, mod
         shown = "buffer" if mode == "bytes" else path.name
         assert str(caught.value) == f"no dataset found in '{shown}'"
         chain = "".join(traceback.format_exception(caught.value))
-        # The Python prefixes only: a checkout's path can hold "terrio-", the prefix of the
-        # Rust temporary directories, so that one is not checked here.
+        # Python temp prefixes only. A checkout's path can contain "terrio-", so the bare
+        # prefix is not checked; "memfile" is set in python/python/terrio/rio/io.py.
         assert not any(f"terrio-{kind}-" in chain for kind in ("pyogrio", "memfile"))
     finally:
         if hasattr(source, "close"):
