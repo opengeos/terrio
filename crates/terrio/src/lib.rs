@@ -173,8 +173,9 @@
 //!
 //! Every driver is on by default. With `default-features = false`, terrio keeps its core: GeoTIFF
 //! and COG, the raw and ASCII rasters, PNG, JPEG, VRT, STAC, GeoJSON, TopoJSON, Shapefile,
-//! KML/KMZ, GML, GPX, CSV and MapInfo, the CRS engine, the operations and the streams. The other
-//! drivers are features:
+//! KML/KMZ, GML, GPX, CSV and MapInfo, the CRS engine, the raster operations and the streams
+//! (planar vector geometry operations require `vector-ops`). The other drivers and optional
+//! operation sets are features:
 //!
 //! - `geotiff`: GeoTIFF and COG, always built (the feature names what a build needs:
 //!   `features = ["geotiff"]` is a COG reader and writer);

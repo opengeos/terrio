@@ -32,7 +32,7 @@ tiles = ["terrio/tiles"]
 webp = ["terrio/webp"]
 # The CRS fallback (wbprojection, pure Rust): GDAL-style WKT and loose EPSG identification.
 crs-fallback = ["terrio/crs-fallback"]
-# Planar vector geometry operations (geo, rstar, spade, pure Rust): fractional zonal statistics.
+# Planar vector geometry operations (geo, rstar, spade, pure Rust): topology, clipping, coverage, hulls, layer algebra, vector gridding, spatial SQL and fractional zonal statistics.
 vector-ops = ["terrio/vector-ops"]
 
 [dependencies]

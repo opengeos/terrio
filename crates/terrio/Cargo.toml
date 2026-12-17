@@ -103,7 +103,8 @@ ndarray = { workspace = true, optional = true }
 # Every driver is on by default. A build with `default-features = false` keeps the core: GeoTIFF
 # and COG (deflate, LZW, PackBits, ZSTD, JPEG), the raw and ASCII rasters (AAIGrid,
 # EHdr, ENVI, ERS, HFA, RST, SAGA, GSBG, XYZ...), PNG, JPEG, VRT, GeoJSON, Shapefile, KML/KMZ,
-# GML, GPX, CSV, MapInfo, the CRS engine and the operations, without C (Zstandard with `zrip`).
+# GML, GPX, CSV, MapInfo, the CRS engine and the raster operations (planar vector geometry
+# operations require `vector-ops`), without C (Zstandard with `zrip`).
 # Disabled drivers stay in the API (`RasterDriver`, `VectorDriver`) and fail with "built without
 # the `...` feature".
 [features]

@@ -5,7 +5,9 @@ use crate::{Dataset, js_err, parse_options};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use terrio::formats::VectorDriver;
-use terrio::ops::{contour as lines, footprint as area, topology};
+#[cfg(feature = "vector-ops")]
+use terrio::ops::topology;
+use terrio::ops::{contour as lines, footprint as area};
 use wasm_bindgen::prelude::*;
 
 /// A fixed contour level: a number, or `"min"`/`"max"` for the raster's range.
@@ -138,11 +140,13 @@ fn vector_op(src: &JsValue, apply: impl FnMut(&terrio::Layer) -> terrio::Result<
     let out = input_layers(src)?.iter().map(apply).collect::<terrio::Result<Vec<_>>>().map_err(js_err)?;
     Ok(Dataset::from_layers(out, VectorDriver::GeoJSON))
 }
+#[cfg(feature = "vector-ops")]
 #[derive(Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 struct BufferOptions {
     quadrant_segments: usize,
 }
+#[cfg(feature = "vector-ops")]
 impl Default for BufferOptions {
     fn default() -> Self {
         Self { quadrant_segments: topology::BufferOptions::default().quadrant_segments }
@@ -151,9 +155,18 @@ impl Default for BufferOptions {
 /// Planar buffers in CRS units. Options: quadrantSegments (default 30).
 #[wasm_bindgen]
 pub fn buffer(src: &JsValue, distance: f64, options: JsValue) -> Result<Dataset, JsError> {
-    let a: BufferOptions = parse_options(&options)?;
-    vector_op(src, |layer| topology::buffer(layer, &topology::BufferOptions { distance, quadrant_segments: a.quadrant_segments }))
+    #[cfg(feature = "vector-ops")]
+    {
+        let a: BufferOptions = parse_options(&options)?;
+        vector_op(src, |layer| topology::buffer(layer, &topology::BufferOptions { distance, quadrant_segments: a.quadrant_segments }))
+    }
+    #[cfg(not(feature = "vector-ops"))]
+    {
+        let _ = (src, distance, options);
+        Err(js_err(crate::not_built("vector-ops")))
+    }
 }
+#[cfg(feature = "vector-ops")]
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 struct DissolveOptions {
@@ -162,18 +175,42 @@ struct DissolveOptions {
 /// Dissolve each input layer, optionally grouped by options.fields.
 #[wasm_bindgen]
 pub fn dissolve(src: &JsValue, options: JsValue) -> Result<Dataset, JsError> {
-    let a: DissolveOptions = parse_options(&options)?;
-    vector_op(src, |layer| topology::dissolve(layer, &a.fields))
+    #[cfg(feature = "vector-ops")]
+    {
+        let a: DissolveOptions = parse_options(&options)?;
+        vector_op(src, |layer| topology::dissolve(layer, &a.fields))
+    }
+    #[cfg(not(feature = "vector-ops"))]
+    {
+        let _ = (src, options);
+        Err(js_err(crate::not_built("vector-ops")))
+    }
 }
 /// Return layers annotated with is_valid and valid_reason, preserving source geometry.
 #[wasm_bindgen(js_name=checkGeometry)]
 pub fn check_geometry(src: &JsValue) -> Result<Dataset, JsError> {
-    vector_op(src, |layer| Ok(topology::validity(layer)))
+    #[cfg(feature = "vector-ops")]
+    {
+        vector_op(src, |layer| Ok(topology::validity(layer)))
+    }
+    #[cfg(not(feature = "vector-ops"))]
+    {
+        let _ = src;
+        Err(js_err(crate::not_built("vector-ops")))
+    }
 }
 /// Repair invalid geometries, retaining attributes, IDs and already-valid Z/M values.
 #[wasm_bindgen(js_name=makeValid)]
 pub fn make_valid(src: &JsValue) -> Result<Dataset, JsError> {
-    vector_op(src, topology::make_valid)
+    #[cfg(feature = "vector-ops")]
+    {
+        vector_op(src, topology::make_valid)
+    }
+    #[cfg(not(feature = "vector-ops"))]
+    {
+        let _ = src;
+        Err(js_err(crate::not_built("vector-ops")))
+    }
 }
 
 #[derive(Deserialize)]

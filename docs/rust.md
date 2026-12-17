@@ -828,7 +828,9 @@ terrio = { version = "0.14", default-features = false, features = ["geotiff"] }
 The core, always built, is GeoTIFF and COG (deflate, LZW, PackBits, ZSTD and JPEG), the
 raw and ASCII rasters (AAIGrid, EHdr, ENVI, ERS, HFA, RST, SAGA, GSBG, XYZ...), PNG, JPEG, VRT,
 STAC, GeoJSON, TopoJSON, Shapefile, KML/KMZ, GML, GPX, CSV, MapInfo, the CRS engine, the
-operations and the streams. The other drivers are features:
+raster operations and the streams; planar vector geometry operations (including
+`terrio::ops::topology`) require `vector-ops`. The other drivers and optional operation sets are
+features:
 
 | Feature | Default | What it adds |
 |---|---|---|
@@ -850,7 +852,7 @@ operations and the streams. The other drivers are features:
 | `jxl` | on | JPEG XL-compressed GeoTIFFs, read (writing needs no feature). |
 | `webp` | on | WebP: the WebP raster driver, WebP tiles of GeoPackage, MBTiles, PMTiles and tile folders, and WebP-compressed GeoTIFFs, read and written (image-webp, webp-rust). |
 | `crs-fallback` | on | The CRS fallback (wbprojection): projection methods terrio-crs does not implement, GDAL-style WKT and netCDF CF grid mappings built from a CRS's parameters, and loose EPSG identification of WKT and PROJ strings. Without it, those use terrio-crs's EPSG registry alone: the stored WKT is written, and netCDF files carry CRSs other than rotated poles as WKT (`crs_wkt`, `spatial_ref`, beside `long_name`), without CF grid-mapping parameters. Strict EPSG identification (`CrsInfo::from_wkt_strict`) then takes only the code a WKT declares. `raster::CrsInfo::from_wkt_with_policy`, which takes wbprojection's `EpsgIdentifyPolicy`, exists only with it. |
-| `vector-ops` | on | Planar vector geometry operations (`geo`, `rstar`, `spade`): `ops::topology` (buffer, overlay, dissolve, validity, repair, clean), `ops::vector_clip`, `ops::layer_algebra`, `ops::coverage`, `ops::coverage_clean`, `ops::coverage_simplify`, `ops::hull`, `ops::vector_grid`, `ops::simplify::simplify_preserve_topology`, spatial SQL functions (`ST_Area`, `ST_Centroid`, `ST_Intersects`, `ST_Buffer`), and fractional zonal statistics. Without it, those modules are omitted and calling them through `ops::vector_geom`, `ops::vector_filter`, `ops::pipeline`, `ops::sql` or `ops::zonal` fails with "built without the `vector-ops` feature". |
+| `vector-ops` | on | Planar vector geometry operations (`geo`, `rstar`, `spade`): `ops::topology` (buffer, overlay, dissolve, validity, repair, clean), `ops::vector_clip`, `ops::layer_algebra`, `ops::coverage`, `ops::coverage_clean`, `ops::coverage_simplify`, `ops::hull`, `ops::vector_grid`, `ops::simplify::simplify_preserve_topology`, spatial SQL functions (`ST_Area`, `ST_Centroid`, `ST_Intersects`, `ST_Buffer`), fractional zonal statistics, and smoothed point-cloud hexbin boundaries (`HexbinOptions::default()` sets `smooth: true`). Without it, those modules are omitted and calling them through `ops::vector_geom`, `ops::vector_filter`, `ops::pipeline`, `ops::sql`, `ops::zonal`, or `pointcloud::filters::hexbin` (with `smooth: true`) fails with "built without the `vector-ops` feature". |
 | `lzma` | on | LZMA-compressed GeoTIFFs. |
 | `hecras` | on | HEC-RAS geometry and plan HDF files as vector layers, read only (the `HECRAS` driver and the `hecras` module, through the `ras-commander-fast-hdf` engine; needs `netcdf-hdf5`). See [HEC-RAS](hecras.md). |
 | `gdal` | off | The optional GDAL backend: formats terrio has no driver for, through GDAL (needs GDAL installed). See [the GDAL backend](gdal.md#the-optional-gdal-backend). |
