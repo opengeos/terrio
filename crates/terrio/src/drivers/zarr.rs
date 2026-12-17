@@ -5182,12 +5182,6 @@ fn write_store(
         }
     };
     let factors = overview_factors(opt("OVERVIEW_LEVELS").unwrap_or("NONE"), r.cols, r.rows)?;
-    if path.is_remote() && !factors.is_empty() {
-        return Err(Error::Unsupported(format!(
-            "cannot write overviews (OVERVIEW_LEVELS) to '{}': they are written to local Zarr stores only",
-            path.shown()
-        )));
-    }
     let level_names = level_groups(co, r.cols, r.rows)?;
     let per_level = level_names.is_some();
     let resampling = overview_resampling(co)?;
@@ -5376,9 +5370,9 @@ thread_local! {
 /// [`remove`](ZarrWriter::remove)) reads its overviews as the fill value, and one with a block written after
 /// `finish` holds stale overviews: the drop warns of either.
 ///
-/// In an object store (`s3://`, `az://`), where overviews are refused, the store is not complete when it is created:
-/// `create` writes no metadata document, and `finish` writes them all, by which readers open the store. The objects of
-/// one whose writer is dropped before are left.
+/// In an object store (`s3://`, `az://`), the store is not complete when it is created: `create` writes no metadata
+/// document, and `finish` writes them all, after the overviews, by which readers open the store. The objects of one
+/// whose writer is dropped before are left.
 #[derive(Debug)]
 pub struct ZarrWriter {
     /// The store.
@@ -5464,7 +5458,7 @@ impl ZarrWriter {
     /// Creates the store at `path` for the raster described by `header` (its size, bands, data type, nodata, CRS and
     /// geotransform; it holds no pixels) with the creation options and compression of `options`. With
     /// `OVERVIEW_LEVELS`, call [`ZarrWriter::finish`] once every block is written: until then the overviews read as
-    /// the fill value.
+    /// the fill value. In an object store, always call it: the store does not open before.
     ///
     /// # Errors
     /// When `path` exists (it is left as it is), the raster is empty, the options are refused (as for a whole raster),
@@ -5651,8 +5645,17 @@ impl ZarrWriter {
         if *removed {
             return Err(Error::InvalidArgument("the store was removed".into()));
         }
+        self.dir.with_options(|| self.write_overviews(per_read, strip))?;
+        self.documents.iter().try_for_each(|(file, bytes)| file.write(bytes.clone()))?;
+        self.finished.store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    /// Writes the chunks of the overviews: see [`ZarrWriter::finish_reading`].
+    fn write_overviews(&self, per_read: Option<usize>, strip: Option<usize>) -> Result<()> {
         for (k, level) in self.levels.iter().enumerate() {
-            let above = read_array(&if k == 0 { &self.array_dir } else { &self.levels[k - 1].array_dir }.reader()?)?;
+            let above = if k == 0 { &self.array_dir } else { &self.levels[k - 1].array_dir };
+            let above = read_array(&above.reader(&self.documents)?)?;
             let step = &level.step;
             let ((w, h), (aw, ah)) = (step.size, step.above);
             let nd = level.shape.len();
@@ -5705,8 +5708,6 @@ impl ZarrWriter {
                 write_chunks(&level.array_dir, &array, &self.compressor, self.version, &origin)?;
             }
         }
-        self.documents.iter().try_for_each(|(file, bytes)| file.write(bytes.clone()))?;
-        self.finished.store(true, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
