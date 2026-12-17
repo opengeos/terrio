@@ -448,7 +448,6 @@ fn pcodec_chunks_read_as_written() {
         assert!(metadata.contains(from), "{from}: {metadata}");
         let error = terrio::open_raster(&write("float32-alone", &metadata.replace(from, to), cut)).map(|_| ()).unwrap_err().to_string();
         assert!(error.contains("pcodec: ") || error.contains("expected"), "{from} to {to}: {error}");
-        println!("{from} to {to}, {cut}: {error}");
     }
 }
 
