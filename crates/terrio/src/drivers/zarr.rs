@@ -2021,12 +2021,9 @@ fn each(waiting: bool, n: usize, at_once: usize, f: impl Fn(usize) -> Result<()>
 /// as the thread pool runs: all of them on the pool, as it schedules them.
 fn at_most(n: usize, at_once: usize, f: impl Fn(usize) -> Result<()> + Sync + Send) -> Result<()> {
     if at_once >= crate::par::threads() {
-        // On the pool even while another thread works on it: while the writer of a conversion did,
+        // Helped by the pool while another thread works on it: while the writer of a conversion did,
         // its reader would decode the chunks of a whole block alone.
-        if n > 1 && crate::par::scoped_thread_limit().is_none() && crate::par::pool_threads() > 1 {
-            return crate::par::install(|| crate::par::map_range_coarse(n, f)).into_iter().collect();
-        }
-        return crate::par::map_range_coarse(n, f).into_iter().collect();
+        return crate::par::map_range_helped(n, f).into_iter().collect();
     }
     let step = at_once.max(1);
     let mut first = 0;
@@ -5835,17 +5832,52 @@ impl ZarrWriter {
 mod tests {
     use super::*;
 
-    /// Chunks are decoded on the pool's threads while another thread's call works on the pool, as
-    /// the writer's does in a conversion, not all on the calling thread.
+    /// A local store is read while every thread of the pool waits for a lock the reading thread
+    /// holds (a raster shared with the pool's tasks): the read does not wait for the pool.
+    #[test]
+    #[cfg(unix)]
+    fn a_local_store_is_read_while_the_pool_waits_for_the_readers_lock() {
+        crate::par::alone(30, || {
+            crate::set_max_threads(4).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("s.zarr").to_str().unwrap().to_string();
+            let raster = crate::Raster::new(crate::RasterConfig {
+                cols: 64,
+                rows: 64,
+                bands: 1,
+                data_type: crate::DataType::U8,
+                ..Default::default()
+            });
+            let options = crate::RasterWriteOptions {
+                driver: Some(crate::formats::RasterDriver::Zarr),
+                creation_options: vec![("BLOCKSIZE".into(), "16,16".into())],
+                ..Default::default()
+            };
+            crate::write_raster_dataset(&crate::RasterDataset::new(raster, false), &path, &options).unwrap();
+            let reader = std::sync::Mutex::new(crate::open_raster_lazy(&path).unwrap());
+            let mut held = reader.lock().unwrap();
+            std::thread::scope(|scope| {
+                let waiting = scope.spawn(|| crate::par::map_range(4 * crate::par::threads(), |_| drop(reader.lock())));
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                let read = held.read();
+                drop(held);
+                waiting.join().unwrap();
+                read.unwrap().raster.cols == 64
+            })
+        });
+    }
+
+    /// Threads of the pool help a reader while another thread's call works on the pool, as the
+    /// writer's does in a conversion: the reader does not decode every chunk alone.
     #[test]
     #[cfg(not(target_family = "wasm"))]
-    fn chunks_are_decoded_on_the_pool_while_another_thread_uses_it() {
+    fn the_pool_helps_decode_chunks_while_another_thread_uses_it() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         crate::par::alone(30, || {
             crate::set_max_threads(4).unwrap();
             let (held, release) = (AtomicUsize::new(0), AtomicBool::new(false));
-            let caller = std::thread::current().id();
-            let on_caller = AtomicUsize::new(0);
+            let decoding = AtomicUsize::new(0);
+            let calls: Vec<AtomicUsize> = (0..8).map(|_| AtomicUsize::new(0)).collect();
             std::thread::scope(|s| {
                 // Two of the four threads are kept at work until the chunks are decoded.
                 s.spawn(|| {
@@ -5859,14 +5891,20 @@ mod tests {
                 while held.load(Ordering::SeqCst) < 2 {
                     std::thread::yield_now();
                 }
-                let decoded = at_most(8, 4, |_| {
-                    on_caller.fetch_add(usize::from(std::thread::current().id() == caller), Ordering::SeqCst);
-                    Ok(())
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                let decoded = at_most(8, 4, |i| {
+                    calls[i].fetch_add(1, Ordering::SeqCst);
+                    // The first three chunks are decoded at once: by the reader and the two others.
+                    decoding.fetch_add(1, Ordering::SeqCst);
+                    while decoding.load(Ordering::SeqCst) < 3 && std::time::Instant::now() < deadline {
+                        std::thread::yield_now();
+                    }
+                    if std::time::Instant::now() < deadline { Ok(()) } else { Err(bad("no thread came to help")) }
                 });
                 release.store(true, Ordering::SeqCst);
                 decoded.unwrap();
             });
-            on_caller.into_inner() == 0
+            calls.iter().all(|c| c.load(Ordering::SeqCst) == 1)
         });
     }
 

@@ -1326,6 +1326,93 @@ pub(crate) fn map_waiting<R: Send>(n: usize, at_once: usize, f: impl Fn(usize) -
     (0..n).map(f).collect()
 }
 
+/// [`map_range_coarse`], shared with the pool when another outside call works on it: the calling
+/// thread does the pieces itself, and the pool's threads that come free join it, where
+/// [`map_range_coarse`] would leave it alone to the end. It never waits for a thread of the pool to
+/// come: they may all be waiting for a lock the caller holds. `f` runs alone on a thread that joins:
+/// parallel work in it would run other jobs of the pool meanwhile, such as one waiting for that lock.
+pub(crate) fn map_range_helped<R: Send>(n: usize, f: impl Fn(usize) -> R + Sync + Send) -> Vec<R> {
+    #[cfg(all(threads, not(target_family = "wasm")))]
+    if n > 1
+        && scoped_thread_limit().is_none()
+        && explicit_thread_limit() != Some(1)
+        && rayon::current_thread_index().is_none()
+        && Pool(native::pool()).contended()
+    {
+        let _caller = OutsideCallerGuard::enter();
+        let done = std::sync::Mutex::new(Vec::with_capacity(n));
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let work = || {
+            loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= n {
+                    break;
+                }
+                let r = f(i);
+                done.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((i, r));
+            }
+        };
+        helped(pool_threads().min(n) - 1, &work);
+        return gather_indexed(n, vec![done.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner)]);
+    }
+    map_range_coarse(n, f)
+}
+
+/// Runs `work` on the calling thread, and on up to `helpers` threads of the pool, those that come
+/// before the caller's own call ends. Returns when every call that began has ended; a job that
+/// begins later does nothing. A panic in any of them is resumed here.
+#[cfg(all(threads, not(target_family = "wasm")))]
+fn helped(helpers: usize, work: &(dyn Fn() + Sync)) {
+    use std::sync::{Arc, Condvar, Mutex, PoisonError};
+    /// What the jobs share with the caller: `work` until the caller takes it back, how many of them
+    /// are in it, and the first panic.
+    struct Shared {
+        state: Mutex<(Option<&'static (dyn Fn() + Sync)>, usize, Option<Box<dyn std::any::Any + Send>>)>,
+        left: Condvar,
+    }
+    /// Takes `work` back and waits for the jobs in it, also when the caller's own call panics.
+    struct TakeBack(Arc<Shared>);
+    impl Drop for TakeBack {
+        fn drop(&mut self) {
+            let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.0 = None;
+            while state.1 > 0 {
+                state = self.0.left.wait(state).unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+    }
+    // SAFETY: only the lifetime changes. A job takes the reference from `state` and is counted there
+    // under one lock, and `TakeBack`, dropped before this function returns or unwinds, removes it
+    // and waits for the count to be zero: no job uses `work` after the borrow ends.
+    let lent = unsafe { std::mem::transmute::<&(dyn Fn() + Sync), &'static (dyn Fn() + Sync)>(work) };
+    let shared = Arc::new(Shared { state: Mutex::new((Some(lent), 0, None)), left: Condvar::new() });
+    let back = TakeBack(shared.clone());
+    for _ in 0..helpers {
+        let shared = shared.clone();
+        spawn(move || {
+            let work = {
+                let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+                let Some(work) = state.0 else { return };
+                state.1 += 1;
+                work
+            };
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| with_thread_limit(1, work)));
+            let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.1 -= 1;
+            if let Err(panic) = ended {
+                state.2.get_or_insert(panic);
+            }
+            shared.left.notify_all();
+        });
+    }
+    work();
+    drop(back);
+    let panic = shared.state.lock().unwrap_or_else(PoisonError::into_inner).2.take();
+    if let Some(panic) = panic {
+        std::panic::resume_unwind(panic);
+    }
+}
+
 /// Maps a coarse range in order with scratch owned by each Rayon work piece.
 /// The serial fallback reuses one scratch value per serial stretch; no state outlives this call.
 pub(crate) fn map_range_init_coarse<S, R: Send>(
@@ -1999,6 +2086,30 @@ mod tests {
             drop(entered);
             release.store(true, Ordering::SeqCst);
             h.join().unwrap() && serial
+        });
+    }
+
+    /// A piece that panics, on the caller's thread or on one that helps it, panics in the caller, once
+    /// no thread is in the borrowed work any more; the jobs left do nothing, and the pool goes on.
+    #[test]
+    #[cfg(all(threads, not(target_family = "wasm")))]
+    fn a_panic_in_helped_work_reaches_the_caller_after_every_helper_left() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        alone(30, || {
+            crate::set_max_threads(4).unwrap();
+            let caller = std::thread::current().id();
+            (0..200).all(|k| {
+                let (begun, ended) = (AtomicUsize::new(0), AtomicUsize::new(0));
+                let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    helped(3, &|| {
+                        let first = begun.fetch_add(1, Ordering::SeqCst) == 0;
+                        std::thread::yield_now();
+                        ended.fetch_add(1, Ordering::SeqCst);
+                        assert!(!(first || k % 2 == 0 && std::thread::current().id() == caller), "a piece failed");
+                    })
+                }));
+                panicked.is_err() && begun.load(Ordering::SeqCst) == ended.load(Ordering::SeqCst)
+            }) && map_range_coarse(8, |i| i) == (0..8).collect::<Vec<_>>()
         });
     }
 
