@@ -12,16 +12,16 @@ use crate::crs::SpatialRef;
 
 /// The WKT the raster model stores for an EPSG code (`CrsInfo::from_epsg`): wbprojection's
 /// generated WKT, or the registry's definition without the feature. `None` for a code neither knows.
-pub(crate) fn epsg_wkt(code: u32) -> Option<String> {
+pub(crate) fn model_epsg_wkt(code: u32) -> Option<String> {
     #[cfg(feature = "crs-fallback")]
     return wbprojection::to_ogc_wkt(code).ok();
     #[cfg(not(feature = "crs-fallback"))]
     return SpatialRef::from_epsg(code).ok().and_then(|s| s.wkt);
 }
 
-/// Whether an EPSG code is a CRS terrio can describe (see [`epsg_wkt`]).
+/// Whether an EPSG code is a CRS terrio can describe (see [`model_epsg_wkt`]).
 pub(crate) fn knows_epsg(code: u32) -> bool {
-    epsg_wkt(code).is_some()
+    model_epsg_wkt(code).is_some()
 }
 
 /// The EPSG code of a WKT, identified loosely (by its parameters when it declares none). Strict
@@ -138,7 +138,7 @@ mod tests {
     #[cfg(not(feature = "crs-fallback"))]
     #[test]
     fn the_registry_identifies_wkt_alone() {
-        let wkt = epsg_wkt(32611).unwrap();
+        let wkt = model_epsg_wkt(32611).unwrap();
         assert_eq!(wkt_epsg(&wkt, false), Some(32611));
         assert_eq!(wkt_epsg(&wkt, true), Some(32611));
         assert_eq!(registry_epsg(&wkt), Some(32611));
@@ -153,7 +153,7 @@ mod tests {
     #[cfg(not(feature = "crs-fallback"))]
     #[test]
     fn strict_identification_needs_the_declared_code_of_the_content() {
-        let wkt = epsg_wkt(32611).unwrap();
+        let wkt = model_epsg_wkt(32611).unwrap();
         let bare = wkt.strip_suffix(",AUTHORITY[\"EPSG\",\"32611\"]]").map(|w| format!("{w}]")).unwrap();
         assert_eq!(wkt_epsg(&bare, false), Some(32611));
         assert_eq!(wkt_epsg(&bare, true), None);

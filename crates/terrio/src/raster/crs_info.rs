@@ -28,7 +28,7 @@ impl CrsInfo {
 
     /// Create from an EPSG code alone.
     pub fn from_epsg(code: u32) -> Self {
-        Self { epsg: Some(code), wkt: crate::crs_fallback::epsg_wkt(code), ..Default::default() }
+        Self { epsg: Some(code), wkt: crate::crs_fallback::model_epsg_wkt(code), ..Default::default() }
     }
 
     /// Create from a WKT string.
@@ -41,7 +41,8 @@ impl CrsInfo {
     #[cfg(feature = "crs-fallback")]
     #[cfg_attr(docsrs, doc(cfg(feature = "crs-fallback")))]
     pub fn from_wkt_with_policy(wkt: impl Into<String>, policy: EpsgIdentifyPolicy) -> Self {
-        Self::identified(wkt.into(), policy == EpsgIdentifyPolicy::Strict)
+        let wkt = wkt.into();
+        Self { epsg: wbprojection::identify_epsg_from_wkt_with_policy(&wkt, policy), wkt: Some(wkt), ..Default::default() }
     }
 
     /// Create from WKT with strict ambiguity rejection.
@@ -57,7 +58,7 @@ impl CrsInfo {
     pub fn from_proj4(proj4: impl Into<String>) -> Self {
         let proj4 = proj4.into();
         let epsg = crate::crs_fallback::proj4_epsg(&proj4);
-        Self { epsg, wkt: epsg.and_then(crate::crs_fallback::epsg_wkt), proj4: Some(proj4) }
+        Self { epsg, wkt: epsg.and_then(crate::crs_fallback::model_epsg_wkt), proj4: Some(proj4) }
     }
 
     /// Returns `true` if no CRS information is stored.

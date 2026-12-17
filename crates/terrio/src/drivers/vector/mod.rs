@@ -452,7 +452,7 @@ pub(crate) fn trusted_epsg(layer: &Layer) -> Option<u32> {
     // in `fix_layer`): a `.prj` padded with NULs is its registry WKT.
     let code = match (layer.crs_epsg(), layer.crs_wkt().map(terrio_crs::until_nul)) {
         (code, None) => code,
-        (Some(code), Some(wkt)) if crate::crs_fallback::epsg_wkt(code).is_some_and(|w| w == wkt) => Some(code),
+        (Some(code), Some(wkt)) if crate::crs_fallback::model_epsg_wkt(code).is_some_and(|w| w == wkt) => Some(code),
         // Only CRS codes: the registry can return a datum's or prime meridian's. And only of the
         // WKT's kind: for a projected CRS without a code, it can return its geographic CRS's
         // (WGS 84 for an Albers on WGS 84), which would be written in place of the projection.
@@ -476,7 +476,7 @@ fn same_kind(wkt: &str, code: u32) -> bool {
             (p, _) => p.is_some(),
         }
     };
-    crate::crs_fallback::epsg_wkt(code).is_some_and(|c| projected(&c) == projected(wkt))
+    crate::crs_fallback::model_epsg_wkt(code).is_some_and(|c| projected(&c) == projected(wkt))
 }
 
 /// The WKT to write for a layer's CRS: GDAL-style WKT with the EPSG authority when the code is

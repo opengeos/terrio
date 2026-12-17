@@ -977,10 +977,6 @@ mod tests {
         assert!(write(&raster(DataType::I16, 1, 4326), None, &p, &Options { format: Some("NC9"), ..Default::default() }).is_err());
     }
 
-    /// A CRS on Polar Stereographic (variant C), whose false origin lies on its standard parallel,
-    /// gets CF's polar stereographic grid mapping on that parallel, with the false northing of the
-    /// pole: 200,000 m less ρF = 2,499,363.488 m for Petrels 1972 / Terre Adelie Polar
-    /// Stereographic (IOGP Guidance Note 7-2).
     /// Without the `crs-fallback` feature, a CRS is written as its WKT alone, without CF
     /// grid-mapping parameters.
     #[cfg(not(feature = "crs-fallback"))]
@@ -994,7 +990,11 @@ mod tests {
         }
     }
 
-    /// (A CF grid mapping is built from a CRS's parameters with the `crs-fallback` feature.)
+    /// A CRS on Polar Stereographic (variant C), whose false origin lies on its standard parallel,
+    /// gets CF's polar stereographic grid mapping on that parallel, with the false northing of the
+    /// pole: 200,000 m less ρF = 2,499,363.488 m for Petrels 1972 / Terre Adelie Polar
+    /// Stereographic (IOGP Guidance Note 7-2). (The grid mapping is built from the CRS's
+    /// parameters, with the `crs-fallback` feature.)
     #[cfg(feature = "crs-fallback")]
     #[test]
     fn a_variant_c_polar_stereographic_crs_gets_the_grid_mapping_of_its_pole() {

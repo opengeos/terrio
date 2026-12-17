@@ -44,7 +44,7 @@ ellipsoid are recorded in the conformance tests.
 | `grid-transport` | Off | Host-provided seekable grid transport, without an HTTP dependency |
 | `libzstd` | Off | Zstandard TIFF grids, with the zstd C library |
 
-Terrio enables `wbprojection-fallback` to retain its existing projection coverage.
+Terrio enables `wbprojection-fallback` through its `crs-fallback` feature (on by default) to retain its existing projection coverage.
 A method requiring the feature returns an error naming the feature when it is
 disabled. Canonical authority references, including versioned EPSG URNs/URLs, use the same
 parser in both configurations. Permissive legacy authority fragments remain a

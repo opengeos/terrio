@@ -39,7 +39,8 @@ fn num(v: f64) -> String {
 /// projection names rather than rebuilding a synthetic `"Custom"` datum through `wbprojection`),
 /// and converts WKT2 inputs to WKT1 via [`SpatialRef::to_wkt1_strict`] when representable.
 /// When a non-EPSG WKT2 CRS has no lossless WKT1 representation, falls through to `wbprojection`
-/// WKT1 synthesis if supported and otherwise returns the stored WKT2 verbatim (matching previous
+/// WKT1 synthesis if supported (with the `crs-fallback` feature) and otherwise returns the stored
+/// WKT2 verbatim (matching previous
 /// behavior for CRSs such as `ENGCRS`). Returns `None` when nothing is known.
 pub(crate) fn gdal_wkt(crs: &SpatialRef) -> Option<String> {
     // EPSG codes: the WKT GDAL writes, from terrio's EPSG table.

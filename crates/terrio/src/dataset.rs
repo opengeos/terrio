@@ -2203,7 +2203,7 @@ pub(crate) fn fix_layer(mut layer: Layer, path: &str, driver: VectorDriver) -> L
     }
     // Re-identify the EPSG code of stored WKT (such as a shapefile's ESRI .prj) the way GDAL does,
     // unless the WKT is the registry's own definition of the code the layer has.
-    let registry = layer.crs_epsg().and_then(crate::crs_fallback::epsg_wkt);
+    let registry = layer.crs_epsg().and_then(crate::crs_fallback::model_epsg_wkt);
     // HEC-RAS layers keep the stored projection text without an EPSG code: the engine never
     // asserts one, and the CRS of a hydraulic model is not re-identified.
     if driver != VectorDriver::HECRAS
