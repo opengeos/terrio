@@ -79,6 +79,17 @@ pub fn read_filtered(path: &str, bbox: Option<(f64, f64, f64, f64)>) -> Result<L
     parse_source(|| open_file(path), name, None, bbox, None)
 }
 
+/// The name of the layer of the local GeoParquet file at `path`, as [`read_filtered`] names it, when
+/// its footer opens. `None` for another file.
+pub(crate) fn layer_name(path: &str) -> Option<String> {
+    if crate::formats::VectorDriver::for_extension(path) != Some(crate::formats::VectorDriver::Parquet) {
+        return None;
+    }
+    crate::formats::check_driver_allowed("Parquet", path, crate::formats::Kind::Vector).ok()?;
+    let name = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
+    Some(ParquetStream::open(|| open_file(path), name, None, None, 65536, None, None).ok()?.layer.name)
+}
+
 /// A local file opened for the `parquet` crate's readers, which threads decoding row groups in
 /// parallel share (a `File`'s clones share its position; WASI has no `File::try_clone`).
 pub(crate) type LocalFile = SharedFile;
@@ -3112,6 +3123,35 @@ mod tests {
         assert_eq!(requests(slow, None), serial, "a slow link fetches rounds whole");
         assert_eq!(requests(slow, Some("PARALLEL")), split, "a set TERRIO_HTTP_MULTIRANGE decides");
         assert_eq!(requests(slow, Some("yes")), serial, "a value it does not know is as unset");
+    }
+
+    /// Listing the layer of a file reads its footer only: its data may be unreadable.
+    #[test]
+    fn the_layer_is_listed_from_the_footer() {
+        let mut l = Layer::new("t").with_epsg(4326);
+        l.add_field(FieldDef::new("a", FieldType::Integer));
+        for i in 0..1000u64 {
+            l.push(Feature {
+                fid: i,
+                geometry: Some(Geometry::point(i as f64 / 10.0, 0.0)),
+                attributes: vec![FieldValue::Integer(i as i64)],
+            });
+        }
+        let mut bytes = to_bytes(&l).unwrap();
+        let footer = u32::from_le_bytes(bytes[bytes.len() - 8..][..4].try_into().unwrap()) as usize + 8;
+        let data = bytes.len() - footer;
+        bytes[4..data].fill(0xff);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("my places.parquet");
+        std::fs::write(&path, &bytes).unwrap();
+        let path = path.to_str().unwrap();
+        assert!(crate::open_vector(path, &Default::default()).is_err());
+        assert_eq!(crate::list_layers(path).unwrap(), ["my places"]);
+        #[cfg(remote)]
+        {
+            let (base, _) = crate::http::test_server(bytes);
+            assert_eq!(crate::list_layers(&format!("{base}/listed-from-the-footer.parquet")).unwrap(), ["listed-from-the-footer"]);
+        }
     }
 
     /// Over a slow link with a small cache, a read of some columns fetches its batches unsplit,

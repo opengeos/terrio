@@ -115,6 +115,34 @@ impl std::fmt::Display for SpatialRef {
     }
 }
 
+/// A CRS described in one value: what the bindings report about it. See [`SpatialRef::summary`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CrsSummary {
+    /// The EPSG code, when known.
+    pub epsg: Option<u32>,
+    /// The ESRI code, when known.
+    pub esri: Option<u32>,
+    /// The authority and code, as [`SpatialRef::authority`] gives them.
+    pub authority: Option<(&'static str, u32)>,
+    /// The CRS's name. When the name or WKT has an embedded NUL, the name of the CRS rebuilt from
+    /// its EPSG code or WKT; if neither rebuild works, the name cut at the NUL.
+    pub name: Option<String>,
+    /// The WKT definition. When the name or WKT has an embedded NUL, the WKT of the rebuilt CRS; if
+    /// neither rebuild works, the file WKT (each name cut at its NUL).
+    pub wkt: Option<String>,
+    /// The PROJ string; for a WKT definition with a PROJ4 extension, that extension. Cut at a NUL.
+    pub proj4: Option<String>,
+    /// The PROJJSON, for a known CRS that can be written as one; of the rebuilt CRS when the name or
+    /// WKT has an embedded NUL, and `None` if neither rebuild works.
+    pub projjson: Option<String>,
+    /// Whether the CRS is geographic.
+    pub is_geographic: bool,
+    /// Whether nothing is known about the CRS.
+    pub is_unknown: bool,
+    /// The coordinate-system axes, each text cut at a NUL.
+    pub axes: Vec<AxisInfo>,
+}
+
 impl SpatialRef {
     fn as_core(&self) -> terrio_crs::SpatialRef {
         self.clone().into()
@@ -378,6 +406,58 @@ impl SpatialRef {
     pub fn axes_for_definition(&self, definition: &str) -> Vec<AxisInfo> {
         self.as_core().axes_for_definition(definition)
     }
+
+    /// Describes the CRS in one value. `definition` is the text the CRS was parsed from, if any: it
+    /// decides which PROJ string is reported (the extension of a WKT definition) and the axis
+    /// order of aliases such as `OGC:CRS84`. A name or WKT with an embedded NUL is rebuilt from
+    /// the CRS's EPSG code, else from its WKT, as the R bindings do, so that neither holds a NUL: a
+    /// name ends at it, and one outside the WKT's quoted names is dropped.
+    pub fn summary(&self, definition: Option<&str>) -> CrsSummary {
+        let (mut name, mut wkt) = (self.name(), self.to_wkt());
+        // The CRS whose name, WKT and PROJJSON are reported: a rebuilt one for a NUL, none when
+        // no rebuild works (then no PROJJSON, which would hold the whole name).
+        let mut described = Some(self.clone());
+        let has_nul = |t: &Option<String>| t.as_deref().is_some_and(|t| t.contains('\0'));
+        if !self.is_unknown() && (has_nul(&name) || has_nul(&wkt)) {
+            let info = self.to_crs_info();
+            let rebuilt = info
+                .epsg
+                .and_then(|code| Self::from_epsg(code).ok())
+                .or_else(|| info.wkt.as_deref().and_then(|w| Self::parse_literal(w).ok()));
+            if let Some(r) = rebuilt {
+                (name, wkt) = (r.name(), r.to_wkt());
+                described = Some(r);
+            } else {
+                described = None;
+                // Neither rebuild works: the file WKT (`to_file_wkt` cuts each name at its NUL).
+                wkt = info.wkt;
+            }
+            // Whichever CRS is reported, neither its name nor its WKT holds a NUL.
+            name = name.map(|n| n.split('\0').next().unwrap_or_default().to_owned());
+            wkt = wkt.map(|w| terrio_crs::wkt_for_files(&w).into_owned());
+        }
+        let mut axes = definition.map_or_else(|| self.axes(), |d| self.axes_for_definition(d));
+        // The texts of the axes end at a NUL too.
+        for text in axes.iter_mut().flat_map(|a| [&mut a.name, &mut a.abbrev, &mut a.direction, &mut a.unit_name]) {
+            text.truncate(text.find('\0').unwrap_or(text.len()));
+        }
+        let wkt_given = definition.is_some_and(|d| d.contains(['[', '(']) && !d.trim_start().starts_with('+'));
+        CrsSummary {
+            epsg: self.epsg,
+            esri: self.esri,
+            authority: self.authority(),
+            name,
+            wkt,
+            // A PROJ string ends at a NUL too, so that no value of the summary holds one.
+            proj4: (if wkt_given { self.proj4_or_extension() } else { self.proj4.clone() })
+                .map(|p| p.split('\0').next().unwrap_or_default().to_owned()),
+            projjson: if self.is_unknown() { None } else { described.and_then(|d| d.to_projjson().ok()) },
+            is_geographic: self.is_geographic(),
+            is_unknown: self.is_unknown(),
+            axes,
+        }
+    }
+
     /// The parameters of the CRS's conversion, as its PROJ string has them, with PROJ's defaults
     /// (see the standalone engine's `SpatialRef::projection_params`). `None` for a CRS terrio
     /// can't read, or reads only through wbprojection's WKT parser.
@@ -1040,5 +1120,100 @@ mod nul_tests {
         let mut layer = crate::vector::Layer::new("p");
         layer.set_crs_wkt(Some(format!("{derived}\0\0")));
         assert_eq!(super::SpatialRef::from_layer(&layer).wkt.as_deref(), Some(derived));
+    }
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::SpatialRef;
+
+    #[test]
+    fn summary_of_authority_crs_reports_codes_axes_and_projjson() {
+        let crs = SpatialRef::from_epsg(4326).unwrap();
+        let s = crs.summary(Some("EPSG:4326"));
+        assert_eq!((s.epsg, s.esri, s.authority), (Some(4326), None, Some(("EPSG", 4326))));
+        // An authority code keeps no PROJ string, as `crs_info` reported before.
+        assert_eq!(s.proj4, None);
+        assert_eq!(s.name.as_deref(), Some("WGS 84"));
+        assert!(s.wkt.is_some() && s.projjson.is_some());
+        assert!(s.is_geographic && !s.is_unknown);
+        assert_eq!(s.axes, crs.axes_for_definition("EPSG:4326"));
+        assert_eq!(crs.summary(None).axes, crs.axes());
+    }
+
+    #[test]
+    fn summary_of_unknown_crs_is_empty() {
+        let s = SpatialRef::default().summary(None);
+        assert!(s.is_unknown && s.name.is_none() && s.wkt.is_none() && s.projjson.is_none());
+        assert_eq!((s.epsg, s.esri, s.authority), (None, None, None));
+    }
+
+    #[test]
+    fn summary_of_wkt_with_embedded_nul_is_truncated() {
+        let data: serde_json::Value = serde_json::from_str(include_str!("../../terrio-crs/tests/data/wkt1_proj_reads.json")).unwrap();
+        let crs = SpatialRef::from_projjson(data["mollweide_projjson"]["projjson"].as_str().unwrap()).unwrap();
+        assert!(crs.to_wkt().is_some_and(|w| w.contains('\0')));
+        let s = crs.summary(None);
+        assert_eq!(s.name.as_deref(), Some("Moll"));
+        let wkt = s.wkt.unwrap();
+        assert!(!wkt.contains('\0'));
+        assert!(wkt.starts_with(r#"PROJCRS["Moll",BASEGEOGCRS["unknown",DATUM["World Geodetic System 1984""#), "{wkt}");
+        assert!(wkt.contains(r#"METHOD["Mollweide"]"#), "{wkt}");
+    }
+
+    #[test]
+    fn summary_without_a_rebuild_still_ends_at_the_nul() {
+        // No EPSG code, and the WKT before the NUL doesn't parse, so neither rebuild works.
+        let crs = SpatialRef { wkt: Some("not wkt\0tail".into()), ..SpatialRef::default() };
+        let s = crs.summary(None);
+        assert!(!s.is_unknown, "the CRS should keep its WKT");
+        assert!(s.name.as_deref().is_none_or(|n| !n.contains('\0')), "{:?}", s.name);
+        assert!(s.wkt.as_deref().is_none_or(|w| !w.contains('\0')), "{:?}", s.wkt);
+        assert_eq!(s.projjson, None, "a PROJJSON would hold the whole name");
+        // A NUL inside a quoted name cuts the name, not the WKT.
+        let crs = SpatialRef { wkt: Some("NOT_A_CRS[\"Moll\0weide\",1]".into()), ..SpatialRef::default() };
+        assert_eq!(crs.summary(None).wkt.as_deref(), Some(r#"NOT_A_CRS["Moll",1]"#));
+    }
+
+    #[test]
+    fn summary_opens_no_file_named_by_the_stored_wkt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("other.prj");
+        std::fs::write(&path, "EPSG:32633").unwrap();
+        let path = path.to_str().unwrap();
+        assert_eq!(SpatialRef::parse(path).unwrap().epsg, Some(32633), "a path `parse` reads");
+        let crs = SpatialRef { wkt: Some(format!("{path}\0")), ..SpatialRef::default() };
+        let s = crs.summary(None);
+        assert_eq!((s.wkt.as_deref(), s.projjson), (Some(path), None));
+    }
+
+    #[test]
+    fn summary_of_wkt_with_proj4_extension_keeps_extension() {
+        let wkt = r#"GEOGCS["unknown",DATUM["unknown",SPHEROID["clrk80ign",6378249.2,293.466021293627]],PRIMEM["Paris",2.33722917],UNIT["degree",0.0174532925199433],EXTENSION["PROJ4","+proj=longlat +ellps=clrk80ign +pm=2d20'14.025""E +no_defs +type=crs"]]"#;
+        let crs = SpatialRef::parse(wkt).unwrap();
+        let s = crs.summary(Some(wkt));
+        assert_eq!(s.proj4, crs.proj4_or_extension());
+        assert!(s.proj4.is_some_and(|p| p.contains("+pm=")));
+    }
+
+    #[test]
+    fn summary_axes_end_at_a_nul_in_their_names() {
+        let mut json: serde_json::Value = serde_json::from_str(&SpatialRef::from_epsg(4326).unwrap().to_projjson().unwrap()).unwrap();
+        json.as_object_mut().unwrap().remove("id");
+        json["name"] = "custom".into();
+        let axis = &mut json["coordinate_system"]["axis"][0];
+        (axis["name"], axis["abbreviation"]) = ("Geodetic\0 latitude".into(), "La\0t".into());
+        let text = json.to_string();
+        let crs = SpatialRef::from_projjson(&text).unwrap();
+        for definition in [None, Some(text.as_str())] {
+            let axes = crs.summary(definition).axes;
+            assert_eq!((axes.len(), axes[0].name.as_str(), axes[0].abbrev.as_str()), (2, "Geodetic", "La"));
+        }
+    }
+
+    #[test]
+    fn summary_of_proj4_with_embedded_nul_ends_at_it() {
+        let crs = SpatialRef { epsg: None, wkt: None, proj4: Some("+proj=longlat +datum=WGS84\0 +no_defs".into()), esri: None };
+        assert_eq!(crs.summary(None).proj4.as_deref(), Some("+proj=longlat +datum=WGS84"));
     }
 }

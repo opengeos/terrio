@@ -369,11 +369,8 @@ impl RasterDataset {
             return;
         }
         let (w, h) = (r.cols as f64, r.rows as f64);
-        let corners = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|(c, l)| (gt[0] + c * gt[1] + l * gt[2], gt[3] + c * gt[4] + l * gt[5]));
-        let min_x = corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
-        let max_x = corners.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
-        let min_y = corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
-        let max_y = corners.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+        let e = crate::raster::Extent::from_geo_transform(&gt, r.cols, r.rows);
+        let (min_x, min_y, max_x, max_y) = (e.x_min, e.y_min, e.x_max, e.y_max);
         r.x_min = min_x;
         r.y_min = min_y;
         r.cell_size_x = if r.cols > 0 { (max_x - min_x) / w } else { gt[1].hypot(gt[4]) };
@@ -1467,7 +1464,16 @@ fn list_layers_native(path: &str) -> Result<Vec<String>> {
     if let Some(name) = crate::drivers::vector::shapefile_remote::layer_name(path)? {
         return Ok(vec![name]);
     }
+    // Nor is a GeoParquet file read past its footer. What it cannot open is the full read's to report.
+    #[cfg(all(remote, feature = "parquet"))]
+    if let Ok(Some(stream)) = crate::drivers::vector::geoparquet::open_remote(path, None, 65536) {
+        return Ok(vec![stream.layer.name]);
+    }
     let local = vfs::resolve(path)?;
+    #[cfg(feature = "parquet")]
+    if let Some(name) = crate::drivers::vector::geoparquet::layer_name(local.as_str()) {
+        return Ok(vec![name]);
+    }
     if VectorDriver::for_extension(local.as_str()) == Some(VectorDriver::GPKG) {
         #[cfg(feature = "sqlite")]
         {
@@ -2067,6 +2073,16 @@ fn read_vector_local(path: &str, driver: VectorDriver, options: &VectorOpenOptio
     if driver == VectorDriver::GML
         && let Some(layers) = read_gml_stream(path, options).map_err(|e| crate::drivers::vector::gml::keep_native(e, &options.gml))?
     {
+        return Ok(finish_vector(layers, path, driver));
+    }
+    // A GeoJSON FeatureCollection is read from the file too. Its root type tells it from CityJSON and
+    // ESRI JSON; any other document is read whole below, which also reports the errors.
+    if driver == VectorDriver::GeoJSON
+        && crate::formats::check_driver_allowed(driver.name(), path, crate::formats::Kind::Vector).is_ok()
+        && let Some(layer) = crate::drivers::vector::geojson::read_collection(path)?
+    {
+        let mut layers = select_layers(crate::drivers::vector::keep_in_filter(vec![layer], driver, options), path, options)?;
+        layers.iter_mut().for_each(|l| options.keep_range(l));
         return Ok(finish_vector(layers, path, driver));
     }
     // `.json` is shared with GeoJSON. The root type may follow megabytes of vertices or
@@ -3260,17 +3276,14 @@ pub(crate) mod fallible {
     }
 
     /// `len` copies of `value`. Zeros come from the allocator zeroed (`calloc`), their pages
-    /// untouched until written, once a reservation of the same size has succeeded; other values
-    /// fill the reserved buffer.
-    pub(crate) fn filled<T: Clone + Default + PartialEq>(len: usize, value: T, what: &str) -> std::io::Result<Vec<T>> {
-        let mut v = Vec::new();
-        reserve(&mut v, len, what)?;
-        if value == T::default() {
-            drop(v);
-            return Ok(vec![value; len]);
+    /// untouched until written; other values fill the reserved buffer.
+    pub(crate) fn filled<T: bytemuck::NoUninit + bytemuck::Zeroable>(len: usize, value: T, what: &str) -> std::io::Result<Vec<T>> {
+        // By its bytes: -0.0 equals 0.0. Asked for once: a block reserved first and released is
+        // given back by glibc, which then clears it here, on one thread, before it is written.
+        if bytemuck::bytes_of(&value).iter().all(|&b| b == 0) {
+            return bytemuck::allocation::try_zeroed_vec(len).map_err(|()| out_of_memory(len.checked_mul(size_of::<T>()), what));
         }
-        v.resize(len, value);
-        Ok(v)
+        filled_now(len, value, what)
     }
 
     /// `len` copies of `value` written now, into a reserved buffer: for buffers decoders fill whole
@@ -3517,6 +3530,21 @@ pub(crate) mod fallible {
 
     #[cfg(test)]
     mod tests {
+        #[test]
+        fn filled_buffers_hold_the_bits_of_their_value() {
+            for value in [0.0f64, -0.0, f64::NAN, 1.5] {
+                let v = super::filled(1000, value, "a raster buffer").unwrap();
+                assert!(v.len() == 1000 && v.iter().all(|x| x.to_bits() == value.to_bits()), "{value}");
+            }
+            assert!(super::filled(0, 0u8, "a raster buffer").unwrap().is_empty());
+            // Refused by the allocator, and past the address space.
+            for len in [isize::MAX as usize / 2, usize::MAX] {
+                for value in [0u16, 1] {
+                    assert_eq!(super::filled(len, value, "a raster buffer").unwrap_err().kind(), std::io::ErrorKind::OutOfMemory);
+                }
+            }
+        }
+
         /// A cgroup's limit or `RLIMIT_RSS` below the machine's memory is a resident limit; an
         /// address-space limit is not, nor is a limit at or above the machine's memory.
         #[test]

@@ -518,7 +518,12 @@ impl Parser<'_> {
     }
 
     fn coords(&mut self, dims: Dims) -> Option<Vec<Coord>> {
-        self.list(|p| p.coord(dims))
+        let mut out = self.list(|p| p.coord(dims))?;
+        // A lone vertex is a point, taken out of its list at once.
+        if out.len() > 1 {
+            out.shrink_to_fit();
+        }
+        Some(out)
     }
 
     fn number(&mut self) -> Option<f64> {

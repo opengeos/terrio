@@ -362,7 +362,7 @@ impl TrVect {
     pub fn crs_info(&self) -> savvy::Result<Sexp> {
         let l = self.active_layer()?;
         let srs = SpatialRef::from_layer(l);
-        srs_to_sexp(&srs)
+        srs_to_sexp(&srs, None)
     }
 
     // Copy-on-modify CRS replacement returning a new `TrVect`.

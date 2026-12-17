@@ -253,8 +253,8 @@ def test_rio_writer_preserves_policy_errors_and_cleans_temporary_files(
 def test_vrt_working_memory_refusal_reaches_python(tmp_path):
     """A small Byte window fits while full-size Float64 VRT work does not.
 
-    The ComplexSource, off the raster and never opened, keeps the band composited through
-    Float64 arrays: a band of plain sources alone is copied in its own type.
+    The scaled source, off the raster and never opened, keeps the band composited through
+    Float64 arrays: a band of unscaled sources is copied in its own type.
     """
     path = tmp_path / "working.vrt"
     path.write_text(
@@ -262,7 +262,8 @@ def test_vrt_working_memory_refusal_reaches_python(tmp_path):
         '<VRTRasterBand dataType="Byte" band="1"><NoDataValue>7</NoDataValue>'
         "<ComplexSource><SourceFilename>missing.tif</SourceFilename><SourceBand>1</SourceBand>"
         '<SrcRect xOff="0" yOff="0" xSize="1" ySize="1"/>'
-        '<DstRect xOff="4000" yOff="0" xSize="1" ySize="1"/></ComplexSource>'
+        '<DstRect xOff="4000" yOff="0" xSize="1" ySize="1"/>'
+        "<ScaleRatio>1</ScaleRatio></ComplexSource>"
         "</VRTRasterBand></VRTDataset>"
     )
     script = """
@@ -287,6 +288,37 @@ else:
     result = subprocess.run(
         [sys.executable, "-c", script, str(path)],
         env=environment,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads the peak of /proc/self/status")
+def test_open_vector_streams_a_local_geojson(tmp_path):
+    """Opening a FeatureCollection does not hold the file's text: 96 MiB, mostly white space."""
+    path = tmp_path / "sparse.geojson"
+    point = (
+        '{"type":"Feature","properties":{"i":%d},"geometry":{"type":"Point","coordinates":[1,2]}}'
+    )
+    with path.open("w") as file:
+        file.write('{"type":"FeatureCollection","features":[')
+        for i in range(96):
+            file.write(("," if i else "") + " " * (1 << 20) + point % i)
+        file.write("]}")
+    script = """
+import sys
+import terrio
+def peak():
+    with open("/proc/self/status") as status:
+        return next(int(l.split()[1]) for l in status if l.startswith("VmHWM")) >> 10
+before = peak()
+assert len(terrio.open_vector(sys.argv[1])[0]) == 96
+assert peak() - before < 48, f"{peak() - before} MiB"
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(path)],
         capture_output=True,
         text=True,
         timeout=60,

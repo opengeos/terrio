@@ -287,8 +287,11 @@ pub(crate) fn source_path(path: &str, vrt_dir: Option<&Path>) -> (String, bool) 
 }
 
 fn absolute(path: &str) -> String {
+    // A URL or a `/vsi` path is no path of the working directory, and would lose a slash of its `//`.
     #[cfg(not(target_family = "wasm"))]
-    if let Ok(p) = std::path::absolute(if path.is_empty() { "." } else { path }) {
+    if !super::vrt::is_non_local_reference(path)
+        && let Ok(p) = std::path::absolute(if path.is_empty() { "." } else { path })
+    {
         return p.to_string_lossy().into_owned();
     }
     path.to_string()
@@ -1069,6 +1072,21 @@ mod tests {
         assert_eq!(bits(&crate::open_raster(out.to_str().unwrap()).unwrap()), bits(&whole));
         // A GeoTIFF source is still streamed.
         assert!(crate::open_raster_lazy(&leaf_tif).unwrap().windows_are_whole_slices());
+    }
+
+    #[test]
+    fn remote_sources_keep_their_names() {
+        let (a, b) = (tile(0.0, 4.0, 1.0), tile(4.0, 4.0, 2.0));
+        for prefix in ["http://host/a", "https://host/a//b", "/vsicurl/https://host/a", "s3://bucket/a", "/vsizip//dir/a.zip"] {
+            let names = [format!("{prefix}/1.tif"), format!("{prefix}/2.tif?x=1&y=2")];
+            let sources = [MosaicSource { path: names[0].clone(), ds: &a }, MosaicSource { path: names[1].clone(), ds: &b }];
+            for dir in [None, Some(Path::new(".")), Some(Path::new("/elsewhere"))] {
+                let vrt = build_vrt(&sources, &MosaicOptions::default(), dir).unwrap();
+                let written: Vec<_> = vrt.bands[0].sources.iter().map(|s| (s.filename.clone(), s.relative_to_vrt)).collect();
+                assert_eq!(written, [(names[0].clone(), false), (names[1].clone(), false)], "{dir:?}");
+            }
+            assert_eq!(mosaic(&sources, &MosaicOptions::default()).unwrap().raster.cols, 8);
+        }
     }
 
     #[test]
