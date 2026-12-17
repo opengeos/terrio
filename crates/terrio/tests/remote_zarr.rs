@@ -914,6 +914,25 @@ fn write_u16_shard(dir: &Path, name: &str, side: usize, inner: usize) -> impl Fn
     value
 }
 
+/// A language binding reads with clones when reads overlap: an index is fetched once for all of them.
+#[test]
+fn overlapping_reads_share_the_shard_indexes() {
+    let dir = tempfile::tempdir().unwrap();
+    let value = write_u16_shard(dir.path(), "a", 256, 64);
+    let (url, counter) = serve(dir.path().to_path_buf());
+    let mut raster = terrio::open_raster_lazy(&format!("ZARR:\"{url}/w.zarr\":/a")).unwrap();
+    let mut clone = raster.try_clone_pinned().expect("a clone of the open store");
+    counter.take();
+    let read = |r: &mut terrio::LazyRaster, x: usize| {
+        let w = r.read_window(Window::new(x, 0, 32, 32), &WindowOptions::default()).unwrap();
+        assert_eq!(w.raster.get(0, 5, 9), value(5, x + 9) as f64);
+        counter.take().0
+    };
+    assert_eq!(read(&mut raster, 0), 2, "the index, then the chunk");
+    assert_eq!(read(&mut clone, 128), 1, "the chunk alone");
+    assert_eq!(read(&mut clone, 32), 0, "the rest of a chunk the raster read a part of");
+}
+
 /// The first MiB fetched with a shard's index is used even when a run of inner chunks goes past
 /// it (9 inner chunks of 288 KiB: the second run starts inside the first MiB): only the rest of
 /// the run is fetched, so the read takes the bytes of the shard once, as without the first MiB.
