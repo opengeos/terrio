@@ -5,9 +5,9 @@
 
 //! FlatGeobuf, read and written with the flatbuffers schema of the `flatgeobuf` crate.
 //!
-//! The whole file is held in memory. Writing sorts the features along a Hilbert curve and writes
-//! the packed R-tree spatial index, as GDAL does; [`FlatGeobufOptions`] turn the index off and set
-//! the header's title and description.
+//! A file is decoded a piece at a time into a layer held in memory. Writing sorts the features
+//! along a Hilbert curve and writes the packed R-tree spatial index, as GDAL does;
+//! [`FlatGeobufOptions`] turn the index off and set the header's title and description.
 
 pub(crate) mod cursor;
 
@@ -30,9 +30,16 @@ pub(crate) use output::DeclaredEncoder;
 const MAGIC: [u8; 8] = [b'f', b'g', b'b', 3, b'f', b'g', b'b', 0];
 const NODE_SIZE: u16 = 16;
 
-/// Reads a FlatGeobuf file.
+/// Reads a FlatGeobuf file, a piece at a time: memory never holds the whole file. A pipe cannot be
+/// sought, and some mounts give a size of 0 for a file with content: those are read whole first.
 pub fn read(path: &str) -> Result<Layer> {
-    parse(&std::fs::read(path)?)
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() || meta.len() == 0 {
+        return parse(&std::fs::read(path)?);
+    }
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    Ok(read_filtered(&mut file, len, None, &|_| Ok(()))?.1)
 }
 
 thread_local! {
@@ -1548,6 +1555,46 @@ mod tests {
                 assert_eq!(layer.crs_epsg(), Some(code as u32));
                 assert_eq!(layer.crs_wkt(), text.filter(|text| *text != "not a CRS"));
                 assert!(crate::warnings::take().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_local_file_reads_as_its_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty.fgb");
+        std::fs::write(&empty, []).unwrap();
+        // A size of 0 is not trusted: the bytes are read, and refused as bytes.
+        assert_eq!(read(empty.to_str().unwrap()).unwrap_err().to_string(), parse(&[]).unwrap_err().to_string());
+        // 70,000 features take more than one of the pieces a file is decoded in.
+        for count in [0, 1, 3, 70_000] {
+            let mut layer = Layer::new("points");
+            layer.geom_type = Some(GeometryType::Point);
+            layer.add_field(FieldDef::new("text", FieldType::Text));
+            for i in 0..count {
+                let geometry = (i % 7 != 1).then(|| Geometry::Point(Coord::xy(f64::from(i), f64::from(i % 90))));
+                let text = if i % 5 == 2 { FieldValue::Null } else { FieldValue::Text("x".repeat(100)) };
+                layer.push(Feature { fid: 0, geometry, attributes: vec![text] });
+            }
+            for index in [true, false] {
+                let bytes = to_bytes(&layer, &FlatGeobufOptions { spatial_index: index, ..Default::default() }).unwrap();
+                let path = dir.path().join("points.fgb");
+                let path = path.to_str().unwrap();
+                std::fs::write(path, &bytes).unwrap();
+                let expected = format!("{:?}", parse(&bytes).unwrap());
+                assert!(format!("{:?}", read(path).unwrap()) == expected, "{count} features, index {index}");
+                #[cfg(unix)]
+                {
+                    let pipe = dir.path().join("pipe.fgb");
+                    let _ = std::fs::remove_file(&pipe);
+                    assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+                    let writer = std::thread::spawn({
+                        let pipe = pipe.clone();
+                        move || std::fs::write(pipe, bytes).unwrap()
+                    });
+                    assert!(format!("{:?}", read(pipe.to_str().unwrap()).unwrap()) == expected, "a pipe of {count} features");
+                    writer.join().unwrap();
+                }
             }
         }
     }
