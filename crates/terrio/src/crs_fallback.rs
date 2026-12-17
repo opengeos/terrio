@@ -108,8 +108,10 @@ pub(crate) fn registered_kind_matches(code: u32, projected: bool, geographic: bo
     }
     #[cfg(not(feature = "crs-fallback"))]
     {
-        // By the root node of the registry's WKT.
+        // By the root node of the registry's WKT, a compound CRS's by its horizontal CRS's, as
+        // wbprojection takes a compound CRS for its horizontal one.
         let Some(wkt) = SpatialRef::from_epsg(code).ok().and_then(|s| s.wkt) else { return false };
+        let wkt = compound_horizontal(&wkt).unwrap_or(&wkt);
         let head = wkt.split('[').next().unwrap_or_default().trim().to_ascii_uppercase();
         let is_projected = head.starts_with("PROJ");
         let is_geographic = head.starts_with("GEOG");
@@ -130,6 +132,10 @@ mod tests {
         assert!(registered_kind_matches(4326, false, true));
         assert!(!registered_kind_matches(32611, false, true));
         assert!(!registered_kind_matches(4978, false, false));
+        // A compound CRS is of its horizontal CRS's kind: EPSG:7405 (British National Grid + ODN
+        // height) projected, EPSG:5498 (NAD83 + NAVD88 height) geographic.
+        assert!(registered_kind_matches(7405, true, false) && !registered_kind_matches(7405, false, true));
+        assert!(registered_kind_matches(5498, false, true) && !registered_kind_matches(5498, true, false));
     }
 
     /// Without the CRS fallback, WKT is identified by terrio's EPSG registry; PROJ strings are
