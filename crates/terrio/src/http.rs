@@ -723,6 +723,9 @@ struct Client {
     expected_validator: Option<String>,
     /// Set when a response showed another validator than [`Client::expected_validator`].
     changed: bool,
+    /// A header (`If-Match`, `If-Unmodified-Since`) that the server answers with 412 when the file is
+    /// no longer the one it names.
+    unchanged: Option<(&'static str, String)>,
     /// The shortest time to a response's headers, in microseconds, of any request for the
     /// client's URL ([`fastest_response`]): a round trip and the server's time, plus connection
     /// setup on a new connection (see [`RangeReader::unsplit_from`]). `u64::MAX` until a response
@@ -885,6 +888,7 @@ impl Client {
             cancel: None,
             expected_validator: None,
             changed: false,
+            unchanged: None,
             fastest,
         };
         client.on_azure_endpoint = client.azure && client.resolve_on_azure_endpoint();
@@ -1097,6 +1101,9 @@ impl Client {
                     req = req.header(k, v);
                 }
             }
+            if let Some((k, v)) = &self.unchanged {
+                req = req.header(*k, v);
+            }
             // Only the object's own URL is signed, not where a redirect leads.
             let mut signed = false;
             if let Some(S3Auth { creds: Some(creds), region, .. }) = &self.s3
@@ -1198,6 +1205,10 @@ impl Client {
             match status {
                 200 | 206 | 416 => return Ok(response),
                 404 if self.missing_ok => return Ok(response),
+                412 if self.unchanged.is_some() => {
+                    record_discarded(&self.url, &self.stats_name(), response, 0);
+                    return Err(Error::Http(format!("{}: the file changed since the dataset that points to it was written", redact(&url))));
+                }
                 // S3 (and GCS) answer anonymous requests for missing keys with 403; a signed
                 // request's 403 is a denied one (expired or insufficient credentials).
                 403 if self.missing_ok && !signed => return Ok(response),
@@ -1883,6 +1894,12 @@ impl ObjectFetcher {
         }
     }
 
+    /// Whether a response came from another origin than the URL asked (a redirect).
+    #[cfg(feature = "zarr")]
+    pub(crate) fn crossed_origin(&self) -> bool {
+        self.crossed_origin.load(Ordering::Relaxed)
+    }
+
     /// The fetcher of objects this process wrote: a 403 is then an error (an Azure token may allow writing and
     /// listing but not reading), where a public store answers it for a missing object.
     pub(crate) fn of_written_objects() -> Self {
@@ -2035,6 +2052,21 @@ impl ObjectFetcher {
 
     fn get_as(&self, remote: &Remote, range: ByteRange, kind: FetchKind) -> Result<Option<Vec<u8>>> {
         self.scoped(|| self.get_with_options(remote, range, kind))
+    }
+
+    /// A part of an object, with a request of its own: an error when the object is no longer the one the
+    /// header `unchanged` names.
+    pub(crate) fn get_unchanged(
+        &self,
+        remote: &Remote,
+        range: ByteRange,
+        unchanged: Option<(&'static str, String)>,
+    ) -> Result<Option<Vec<u8>>> {
+        self.scoped(|| {
+            let mut client = self.client(remote);
+            client.unchanged = unchanged;
+            self.get_with_client(client, remote, range, FetchKind::Object)
+        })
     }
 
     /// The client of a request for `remote`, as the fetcher's settings make it.

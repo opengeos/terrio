@@ -835,9 +835,18 @@ read in place, and known by a name ending in `.icechunk` (`s3://bucket/dem.icech
 `ZARR:"s3://bucket/path"`, where a Zarr store is looked for first (a few more requests).
 
 Format versions 1 and 2 (2.1 included) are read. The next version, whose format is not settled, is
-refused with an error naming its number. Not read yet: virtual chunks (parts of netCDF, HDF5 or TIFF
-files outside the repository), which are an error when a read needs one. In version 1, where a branch
-or a tag is a file, only names of letters, digits, `-`, `_` and `.` are read.
+refused with an error naming its number. In version 1, where a branch or a tag is a file, only names of
+letters, digits, `-`, `_` and `.` are read.
+
+Virtual chunks (parts of netCDF, HDF5 or TIFF files outside the repository) are read from `s3://`,
+`gs://`, `az://` and `http(s)://` files. A chunk whose file changed since the commit is an error, when
+the repository has the file's `ETag` or date and the server checks them. Local files and names relative
+to a container of the repository's configuration (`vcc://`) are refused when a read needs one. The
+official library reads the files as the repository's configuration says; terrio uses your own settings
+(region, endpoint, keys). For a repository on a server, set `TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS=YES`
+to let it use your keys or headers for the files it names, as [for STAC](#stac): without it, such a read
+is an error. Files on the repository's own `http(s)://` server get your headers without it, as the
+repository does. Files that anyone may read need no keys (`AWS_NO_SIGN_REQUEST=YES` when you have some).
 
 The reader is terrio's own, in pure Rust, from the format's
 [specification](https://icechunk.io/en/stable/reference/spec/) and the FlatBuffers schemas of Icechunk

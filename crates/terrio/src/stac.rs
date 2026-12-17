@@ -500,6 +500,12 @@ impl AssetReadPolicy {
         }))
     }
 
+    /// Whether a read under this policy used the user's credentials.
+    #[cfg(all(remote, feature = "zarr"))]
+    pub(crate) fn is_credentialed(&self) -> bool {
+        self.credentialed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub(crate) fn check_consent(&self) -> Result<()> {
         if self.credentialed.load(std::sync::atomic::Ordering::Relaxed) && !option_on("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS") {
             return Err(Error::InvalidArgument(
@@ -591,6 +597,22 @@ impl AssetReadContext {
             None => AssetReadScope { previous: ASSET_READ_POLICY.with(|p| p.take()), _thread: std::marker::PhantomData },
         });
         Ok(scope)
+    }
+
+    /// Runs `f`, a blocking leaf, with the options of the snapshot alone.
+    #[cfg(all(remote, feature = "zarr"))]
+    pub(crate) fn as_opened<T>(&self, f: impl FnOnce() -> T) -> T {
+        crate::config::with_thread_options(self.options.clone(), f)
+    }
+
+    /// Enters the snapshot of an open for a read of the calling thread, whose consent is the one
+    /// that counts.
+    #[cfg(all(remote, feature = "zarr"))]
+    pub(crate) fn enter_for_read(&self) -> Result<AssetReadContextScope> {
+        const CONSENT: &str = "TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS";
+        let mut options = self.options.clone();
+        options.insert(CONSENT.to_string(), Some(crate::config::get(CONSENT).unwrap_or_default()));
+        Self { policy: self.policy.clone(), options }.enter()
     }
 }
 

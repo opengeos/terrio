@@ -2188,6 +2188,9 @@ fn decode_chunk(
     let place_cached = |pipeline: &Pipeline, inner: usize, origin: &[usize], cshape: &[usize]| {
         let Some(chunk) = cache_key(inner).and_then(|(s, i)| crate::block_cache::get(a.cache.0, s, i)) else { return false };
         let tiff::decoder::DecodingResult::U8(bytes) = &chunk.samples else { return false };
+        if !a.node.gives_kept_chunks() {
+            return false;
+        }
         // Its own, as it kept it; another array's only from a file as it was and settled.
         if chunk.owner != a.id && stamp_now().is_none_or(|s| chunk.stamp != s) {
             return false;
