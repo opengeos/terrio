@@ -132,7 +132,8 @@ pub struct CrsSummary {
     pub wkt: Option<String>,
     /// The PROJ string; for a WKT definition with a PROJ4 extension, that extension. Cut at a NUL.
     pub proj4: Option<String>,
-    /// The PROJJSON, for a known CRS that can be written as one.
+    /// The PROJJSON, for a known CRS that can be written as one; of the rebuilt CRS when the name or
+    /// WKT has an embedded NUL.
     pub projjson: Option<String>,
     /// Whether the CRS is geographic.
     pub is_geographic: bool,
@@ -412,6 +413,8 @@ impl SpatialRef {
     /// the CRS's EPSG code, else from its WKT, so that both end at the NUL.
     pub fn summary(&self, definition: Option<&str>) -> CrsSummary {
         let (mut name, mut wkt) = (self.name(), self.to_wkt());
+        // The CRS whose name, WKT and PROJJSON are reported: a rebuilt one for a NUL.
+        let mut described = None;
         let has_nul = |t: &Option<String>| t.as_deref().is_some_and(|t| t.contains('\0'));
         if !self.is_unknown() && (has_nul(&name) || has_nul(&wkt)) {
             let info = self.to_crs_info();
@@ -419,6 +422,7 @@ impl SpatialRef {
                 info.epsg.and_then(|code| Self::from_epsg(code).ok()).or_else(|| info.wkt.as_deref().and_then(|w| Self::parse(w).ok()));
             if let Some(r) = rebuilt {
                 (name, wkt) = (r.name(), r.to_wkt());
+                described = Some(r);
             } else {
                 // Neither rebuild works: the file WKT (each name cut at its NUL), and both end at
                 // any NUL left, as R did.
@@ -436,7 +440,7 @@ impl SpatialRef {
             // A PROJ string ends at a NUL too, so that no value of the summary holds one.
             proj4: (if wkt_given { self.proj4_or_extension() } else { self.proj4.clone() })
                 .map(|p| p.split('\0').next().unwrap_or_default().to_owned()),
-            projjson: if self.is_unknown() { None } else { self.to_projjson().ok() },
+            projjson: if self.is_unknown() { None } else { described.as_ref().unwrap_or(self).to_projjson().ok() },
             is_geographic: self.is_geographic(),
             is_unknown: self.is_unknown(),
             axes: definition.map_or_else(|| self.axes(), |d| self.axes_for_definition(d)),
