@@ -99,9 +99,14 @@ def canonical(v):
         pm = si(d['prime_meridian']['longitude'], DEG) if 'prime_meridian' in d else 0.0
         out['datum'] = [datum_name(d), round(a, 3), round(rf, 6), round(pm, 11)]
     if 'coordinate_system' in v:
-        axes = [[a['direction'], round(factor(a.get('unit')), 15)] for a in v['coordinate_system']['axis']]
-        if any('meridian' in a for a in v['coordinate_system']['axis']):  # polar CSs: east and north in terrio
-            axes[0][0], axes[1][0] = 'east', 'north'
+        raw_axes = v['coordinate_system']['axis']
+        axes = [[a['direction'], round(factor(a.get('unit')), 15)] for a in raw_axes]
+        if any('meridian' in a for a in raw_axes):  # polar CSs: east and north in the CRS's axis order in terrio
+            first_name = raw_axes[0].get('name', '').lower()
+            if first_name.startswith('northing') or '(n)' in first_name or first_name in ('n', 'y'):
+                axes[0][0], axes[1][0] = 'north', 'east'
+            else:
+                axes[0][0], axes[1][0] = 'east', 'north'
         out['cs'] = [v['coordinate_system']['subtype'], axes]
     for key in ('conversion', 'transformation'):
         if key in v:

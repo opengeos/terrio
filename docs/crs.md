@@ -1417,7 +1417,7 @@ PROJ's output:
   `IsSame` with the EPSG CRS is false; coordinates are the same);
 - parameters are in degrees and metres, whatever the CRS's units (EPSG:27572's in grads);
 - projection conversions are named `unknown`, except UTM zones (`UTM zone 32N`, EPSG:16032);
-- polar CSs have east and north axes rather than axes along meridians;
+- polar CSs have east and north axes (in the CRS's axis order) rather than axes along meridians;
 - static datums have no `anchor_epoch`.
 
 Refused rather than written wrongly: dynamic CRSs (their frame epochs; by EPSG code or a WKT 2
