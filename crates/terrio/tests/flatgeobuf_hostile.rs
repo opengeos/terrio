@@ -24,6 +24,8 @@ fn accepted_by_native_readers(bytes: &[u8]) -> bool {
     let stream = terrio::stream::open_layers(file.path().to_str().unwrap(), &Default::default(), 1);
     let stream_ok = stream.and_then(|streams| streams.into_iter().map(|s| s.read_all()).collect::<Result<Vec<_>>>()).is_ok();
     assert_eq!(range, stream_ok);
+    #[cfg(not(feature = "gdal"))]
+    assert_eq!(range, terrio::open_vector(file.path().to_str().unwrap(), &Default::default()).is_ok());
     range
 }
 

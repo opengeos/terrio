@@ -38,9 +38,10 @@
 //! | `TERRIO_JSON_MAX_SIZE` (bytes, `K`, `M` or `G` suffixes): the largest JSON document fetched whole | `CPL_JSON_MAX_SIZE` | 100 MB |
 //!
 //! Bodies fetched whole are capped: JSON documents (STAC, a search page) at `CPL_JSON_MAX_SIZE`,
-//! as GDAL's `CPLJSONDocument::Load` caps them; a page of an object store's listing at
-//! `MAX_LISTING_PAGE_BYTES`; a STAC signing token at `MAX_TOKEN_BYTES`. A body over its
-//! cap is an error, read no further than the cap.
+//! as GDAL's `CPLJSONDocument::Load` caps them (without the option, a larger `.json` or `.geojson`
+//! file that starts as a JSON object and shows no STAC is opened from a temporary copy instead); a
+//! page of an object store's listing at `MAX_LISTING_PAGE_BYTES`; a STAC signing token at
+//! `MAX_TOKEN_BYTES`. A body over its cap is an error, read no further than the cap.
 
 use crate::s3::{self, Credentials, S3Object};
 use crate::{Error, Result};
@@ -160,10 +161,12 @@ const BODY_RESERVED: u64 = 64 << 20;
 /// 100 MB, GDAL's default for the JSON files `CPLJSONDocument::Load` reads. An unreadable or zero
 /// value is the default.
 pub(crate) fn json_max_size() -> u64 {
-    crate::config::get_any(&["TERRIO_JSON_MAX_SIZE", "CPL_JSON_MAX_SIZE"])
-        .and_then(|v| parse_memory_size(&v))
-        .filter(|n| *n > 0)
-        .unwrap_or(JSON_MAX_SIZE_DEFAULT)
+    json_max_size_set().unwrap_or(JSON_MAX_SIZE_DEFAULT)
+}
+
+/// The limit of [`json_max_size`] that an option sets, `None` when it is the default.
+pub(crate) fn json_max_size_set() -> Option<u64> {
+    crate::config::get_any(&["TERRIO_JSON_MAX_SIZE", "CPL_JSON_MAX_SIZE"]).and_then(|v| parse_memory_size(&v)).filter(|n| *n > 0)
 }
 
 /// A memory size as GDAL's `CPLParseMemorySize` reads one: a number of bytes, with an optional
@@ -1496,6 +1499,11 @@ pub(crate) fn over_cap_with_hint(url: &str, cap: u64, hint: Option<&str>) -> Err
         Some(hint) => format!("{message}; {hint}"),
         None => message,
     })
+}
+
+/// Whether `error` is [`over_cap`]'s.
+pub(crate) fn is_over_cap(error: &Error) -> bool {
+    matches!(error, Error::Http(message) if message.ends_with(" bytes allowed"))
 }
 
 thread_local! {
@@ -5326,14 +5334,14 @@ impl parquet::file::reader::ChunkReader for RangeReader {
 /// ranges, and records each request's `Range` header (`None` without one). Returns its base URL.
 #[cfg(test)]
 pub(crate) fn test_server(data: Vec<u8>) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
-    test_server_with(data, Duration::ZERO, |_, _| false)
+    test_server_with(data, None, Duration::ZERO, |_, _| false)
 }
 
 /// As [`test_server`], each response sent `delay` after its request came: a link of that round
 /// trip.
 #[cfg(test)]
 pub(crate) fn test_server_delayed(data: Vec<u8>, delay: Duration) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
-    test_server_with(data, delay, |_, _| false)
+    test_server_with(data, None, delay, |_, _| false)
 }
 
 /// A [`test_server`] that answers a range request `(first, last)` with status 503 when `fail`
@@ -5343,7 +5351,15 @@ pub(crate) fn test_server_failing(
     data: Vec<u8>,
     fail: impl FnMut(usize, usize) -> bool + Send + 'static,
 ) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
-    test_server_with(data, Duration::ZERO, fail)
+    test_server_with(data, None, Duration::ZERO, fail)
+}
+
+/// A [`test_server`] that answers a range request reaching the file's end from `late`, another
+/// document of the same length: a server that shows one file and sends another.
+#[cfg(test)]
+pub(crate) fn test_server_swapping(data: Vec<u8>, late: Vec<u8>) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
+    assert_eq!(data.len(), late.len());
+    test_server_with(data, Some(late), Duration::ZERO, |_, _| false)
 }
 
 /// A [`test_server`] whose responses are sent `delay` after their request and that answers a
@@ -5351,6 +5367,7 @@ pub(crate) fn test_server_failing(
 #[cfg(test)]
 fn test_server_with(
     data: Vec<u8>,
+    late: Option<Vec<u8>>,
     delay: Duration,
     mut fail: impl FnMut(usize, usize) -> bool + Send + 'static,
 ) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
@@ -5389,7 +5406,8 @@ fn test_server_with(
                         b - a + 1,
                         data.len()
                     );
-                    [head.into_bytes(), data[a..=b].to_vec()].concat()
+                    let sent = late.as_ref().filter(|_| b == data.len() - 1).unwrap_or(&data);
+                    [head.into_bytes(), sent[a..=b].to_vec()].concat()
                 }
                 _ => [format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len()).into_bytes(), data.clone()]
                     .concat(),
