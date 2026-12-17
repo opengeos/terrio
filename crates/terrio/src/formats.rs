@@ -300,6 +300,7 @@ impl RasterDriver {
         let (feature, built) = match self {
             Self::GPKG => ("sqlite", cfg!(feature = "sqlite")),
             Self::JP2 => ("jp2", cfg!(feature = "jp2")),
+            Self::WEBP => ("webp", cfg!(feature = "webp")),
             Self::Zarr => ("zarr", cfg!(feature = "zarr")),
             Self::NetCDF | Self::HDF5 => ("netcdf-hdf5", cfg!(feature = "netcdf-hdf5")),
             Self::MBTiles | Self::PMTiles => ("tiles", cfg!(feature = "tiles")),
@@ -866,6 +867,7 @@ fn named_drivers(trimmed: &str) -> Named {
         ("STACTA:", "STACTA"),
         ("STAC:", "STAC"),
         ("ZARR:", "ZARR"),
+        ("ICECHUNK:", "ZARR"),
         ("NETCDF:", "NETCDF"),
         ("HDF5:", "HDF5"),
         ("GPKG:", "GPKG"),

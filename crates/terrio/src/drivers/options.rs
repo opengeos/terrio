@@ -137,6 +137,7 @@ mod tests {
         let cases: &[(&str, RasterDriver, &str, bool)] = &[
             ("out.png", RasterDriver::PNG, "PNG", false),
             ("out.jpg", RasterDriver::JPEG, "JPEG", false),
+            #[cfg(feature = "webp")]
             ("out.webp", RasterDriver::WEBP, "WEBP", true),
             ("out.asc", RasterDriver::AAIGrid, "AAIGrid", false),
             ("out.envi", RasterDriver::ENVI, "ENVI", false),
@@ -179,6 +180,7 @@ mod tests {
         let cases: &[DriverCase<'_>] = &[
             ("valid.png", RasterDriver::PNG, false, &[("ZLEVEL", "6"), ("GEOREFERENCED", "NO")]),
             ("valid.jpg", RasterDriver::JPEG, false, &[("QUALITY", "85"), ("GEOREFERENCED", "NO")]),
+            #[cfg(feature = "webp")]
             ("valid.webp", RasterDriver::WEBP, true, &[("QUALITY", "80"), ("LOSSLESS", "NO"), ("EXACT", "NO")]),
             ("valid.envi", RasterDriver::ENVI, false, &[("GEOREFERENCED", "NO")]),
             ("valid.asc", RasterDriver::AAIGrid, false, &[("GEOREFERENCED", "NO")]),

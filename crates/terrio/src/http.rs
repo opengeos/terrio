@@ -10103,7 +10103,8 @@ pub(crate) mod tests {
             crate::raster::Raster::from_data_native(cfg, crate::raster::RasterData::U8(data)).unwrap()
         };
         let mut files: Vec<(String, Vec<u8>)> = Vec::new();
-        for (name, bands) in [("x.asc", 1), ("x.grd", 1), ("x.gpkg", 1), ("x.nc", 1), ("x.dt1", 1), ("x.webp", 3)] {
+        let written = [("x.asc", 1), ("x.grd", 1), ("x.gpkg", 1), ("x.nc", 1), ("x.dt1", 1), ("x.webp", 3)];
+        for (name, bands) in written.into_iter().filter(|(name, _)| cfg!(feature = "webp") || !name.ends_with(".webp")) {
             let path = dir.path().join(name);
             crate::write_raster(&raster(bands), path.to_str().unwrap(), &Default::default()).unwrap();
             files.push((name.to_string(), std::fs::read(&path).unwrap()));

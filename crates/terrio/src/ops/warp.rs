@@ -3631,6 +3631,24 @@ fn square_scales(p: [(f64, f64); 4]) -> Option<(f64, f64)> {
     (x > 1e-10 && y > 1e-10).then_some((1.0 / x, 1.0 / y))
 }
 
+/// GDAL 3.12.1's kernel scale along an axis whose footprint is `width` source pixels wide: its
+/// inverse, or that of the nearest whole number of pixels within 0.05 of it, and 1 for an empty
+/// or infinite footprint.
+#[inline(always)]
+fn axis_range_scale(width: f64) -> f64 {
+    if !width.is_finite() || width <= 1e-10 {
+        return 1.0;
+    }
+    if width > 1.0 {
+        // Positive `width`: truncation of `width + 0.5` matches `round()` without libm.
+        let nearest = if width < super::TWO_52 { ((width + 0.5) as i64) as f64 } else { width };
+        if (width - nearest).abs() < 0.05 {
+            return 1.0 / nearest;
+        }
+    }
+    1.0 / width
+}
+
 /// Whether every pixel footprint between corner rows `top` and `bottom` has all four edges under
 /// 1.98 pixels, its corners transformed: then [`square_scales_above_half`] holds for it, the
 /// products of its squared opposite edges being under 1.98^4 < 15.4, and twice its area under
@@ -3726,6 +3744,10 @@ static GENERAL_ROWS_LOCK: Mutex<()> = Mutex::new(());
 /// In tests, the pixels `warp_row_with`'s lean loop sampled.
 #[cfg(test)]
 static LEAN_PIXELS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// In tests, the pixels of their own kernel scales that `warp_row_with`'s lean loop sampled.
+#[cfg(test)]
+static LEAN_RESCALED_PIXELS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// In tests, gives every pixel of a grid-invariant row its own kernel even when one kernel at
 /// scales (1, 1) serves them all, to compare with that shared kernel.
@@ -5600,18 +5622,7 @@ impl WarpContext<'_> {
             let value = |p: &(f64, f64)| if axis == 0 { p.0 } else { p.1 };
             let lo = p.iter().map(value).fold(f64::INFINITY, f64::min);
             let hi = p.iter().map(value).fold(f64::NEG_INFINITY, f64::max);
-            let width = hi - lo;
-            if !width.is_finite() || width <= 1e-10 {
-                return 1.0;
-            }
-            if width > 1.0 {
-                // Positive `width`: truncation of `width + 0.5` matches `round()` without libm.
-                let nearest = if width < super::TWO_52 { ((width + 0.5) as i64) as f64 } else { width };
-                if (width - nearest).abs() < 0.05 {
-                    return 1.0 / nearest;
-                }
-            }
-            1.0 / width
+            axis_range_scale(hi - lo)
         };
         (range(0), range(1))
     }
@@ -5651,6 +5662,9 @@ impl WarpContext<'_> {
     /// [`Self::corner_row`]s.
     fn scales_between(&self, dx: usize, dy: usize, width: usize, top: &CornerRow, bottom: &CornerRow) -> Vec<(f64, f64)> {
         let turn = self.longitude_turn();
+        if self.kernel_version == KernelVersion::Gdal312 {
+            return self.axis_range_scales_between(turn, dx, dy, width, top, bottom);
+        }
         (0..width)
             .map(|i| {
                 if !(top.ok[i] && top.ok[i + 1] && bottom.ok[i] && bottom.ok[i + 1]) {
@@ -5663,6 +5677,41 @@ impl WarpContext<'_> {
                 )
             })
             .collect()
+    }
+
+    /// [`Self::scales_between`] with GDAL 3.12.1's axis ranges: [`Self::footprint_scales`]'s
+    /// arithmetic on each pixel's corners in the same order, without a call per pixel. A footprint
+    /// spanning more than half a turn of longitude takes that call, which unwraps it.
+    fn axis_range_scales_between(
+        &self,
+        turn: Option<f64>,
+        dx: usize,
+        dy: usize,
+        width: usize,
+        top: &CornerRow,
+        bottom: &CornerRow,
+    ) -> Vec<(f64, f64)> {
+        let half_turn = turn.map_or(f64::INFINITY, |turn| turn / 2.0);
+        let mut scales = Vec::with_capacity(width);
+        let (tx, ty, bx, by) = (&top.x[..width + 1], &top.y[..width + 1], &bottom.x[..width + 1], &bottom.y[..width + 1]);
+        let (tok, bok) = (&top.ok[..width + 1], &bottom.ok[..width + 1]);
+        for i in 0..width {
+            if !(tok[i] && tok[i + 1] && bok[i] && bok[i + 1]) {
+                scales.push((1.0, 1.0));
+                continue;
+            }
+            let x_lo = f64::INFINITY.min(tx[i]).min(tx[i + 1]).min(bx[i]).min(bx[i + 1]);
+            let x_hi = f64::NEG_INFINITY.max(tx[i]).max(tx[i + 1]).max(bx[i]).max(bx[i + 1]);
+            if x_hi - x_lo > half_turn {
+                let p = [(tx[i], ty[i]), (tx[i + 1], ty[i + 1]), (bx[i], by[i]), (bx[i + 1], by[i + 1])];
+                scales.push(self.footprint_scales(turn, p, Some(((dx + i) as f64 + 0.5, dy as f64 + 0.5))));
+                continue;
+            }
+            let y_lo = f64::INFINITY.min(ty[i]).min(ty[i + 1]).min(by[i]).min(by[i + 1]);
+            let y_hi = f64::NEG_INFINITY.max(ty[i]).max(ty[i + 1]).max(by[i]).max(by[i + 1]);
+            scales.push((axis_range_scale(x_hi - x_lo), axis_range_scale(y_hi - y_lo)));
+        }
+        scales
     }
 
     /// Warps a chunk, its output rows in parallel, checking `cancel` across rows and reporting
@@ -6027,16 +6076,15 @@ impl WarpContext<'_> {
             } else {
                 0.0
             };
-            // Without masks, per-pixel scales or per-pixel outputs besides the
-            // bands, a point inside the window on the first try needs none of the general loop's
-            // checks: `source_point` would return it unchanged (no retry, no longitude shift) and
-            // no validity test applies, so it is sampled here as the general loop samples it.
+            // Without masks or per-pixel outputs besides the bands, a point inside the window on
+            // the first try needs none of the general loop's checks: `source_point` would return
+            // it unchanged (no retry, no longitude shift) and no validity test applies, so it is
+            // sampled here as the general loop samples it, with its own scales where it has them.
             // `warp_chunk` takes the validity planes from most windows without invalid pixels (not
             // from those of area-based methods, nor those with a negative zero): without planes,
             // `unified_center` tests nothing. Nearest, whose loop is short, also tests the centre's
             // validity and records the written pixels here.
-            let lean = scales.is_none()
-                && !all_bands
+            let lean = !all_bands
                 && (nearest || !self.unified_center || k.src.valid.iter().all(Option::is_none))
                 && k.src.shared_valid.is_none()
                 && k.src.alpha_valid.is_none()
@@ -6047,6 +6095,13 @@ impl WarpContext<'_> {
             #[cfg(test)]
             let lean = lean && !GENERAL_ROWS.load(Ordering::Relaxed);
             let (bx, by, bw, bh) = (bounds.0 as f64, bounds.1 as f64, bounds.2 as f64, bounds.3 as f64);
+            // The kernel of each pixel's own scales, one for the row: rescaled for each pixel.
+            let mut local = scales.as_ref().map(|_| {
+                let mut local = Kernel::new(k.src, *c, 1.0, 1.0, self.resampling);
+                (local.periodic_x, local.has_alpha, local.seq_accum) = (k.periodic_x, k.has_alpha, k.seq_accum);
+                local.gdal_lanczos = k.gdal_lanczos;
+                local
+            });
             for i in 0..c.dw {
                 if lean {
                     let (px, py) = (xs[i], ys[i]);
@@ -6067,6 +6122,12 @@ impl WarpContext<'_> {
                         if nearest && self.unified_center && !k.valid(0, ix, iy) {
                             continue;
                         }
+                        let k = if let (Some(scales), Some(local)) = (&scales, &mut local) {
+                            local.rescale(scales[i].0, scales[i].1);
+                            &*local
+                        } else {
+                            k
+                        };
                         let found = sample_pixel(k, ix, iy, px - sxo, py - syo, &mut out.bands, i);
                         if nearest
                             && found
@@ -6076,6 +6137,10 @@ impl WarpContext<'_> {
                         }
                         #[cfg(test)]
                         LEAN_PIXELS.fetch_add(1, Ordering::Relaxed);
+                        #[cfg(test)]
+                        if scales.is_some() {
+                            LEAN_RESCALED_PIXELS.fetch_add(1, Ordering::Relaxed);
+                        }
                         continue;
                     }
                 }
@@ -6108,13 +6173,9 @@ impl WarpContext<'_> {
                     continue;
                 }
                 let (fx, fy) = (xs[i] - sxo, ys[i] - syo);
-                let mut local;
-                let k = if let Some(scales) = &scales {
-                    local = Kernel::new(k.src, *c, scales[i].0, scales[i].1, self.resampling);
-                    local.periodic_x = k.periodic_x;
-                    local.has_alpha = k.has_alpha;
-                    local.seq_accum = k.seq_accum;
-                    &local
+                let k = if let (Some(scales), Some(local)) = (&scales, &mut local) {
+                    local.rescale(scales[i].0, scales[i].1);
+                    &*local
                 } else {
                     k
                 };
@@ -7905,24 +7966,33 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
     /// `xscale` and `yscale` (below 1 when the output is coarser), with [`Kernel::general`]'s
     /// reach and first-tap offset computed once for the chunk.
     fn new(src: &'a SrcData<'a, T>, win: Chunk, xscale: f64, yscale: f64, method: Resampling) -> Self {
-        let radius = method.radius();
-        let xr = if xscale < 1.0 { ceil_i(radius as f64 / xscale) } else { radius as i64 };
-        let yr = if yscale < 1.0 { ceil_i(radius as f64 / yscale) } else { radius as i64 };
-        let init = (general_init_offset(method, xr, xscale), general_init_offset(method, yr, yscale));
-        Self {
+        let mut k = Self {
             src,
             win,
             xscale,
             yscale,
             method,
-            reach: (xr, yr),
-            init,
+            reach: (0, 0),
+            init: (0, 0),
             periodic_x: false,
             has_alpha: false,
             seq_accum: false,
             tap_scales: None,
             gdal_lanczos: false,
-        }
+        };
+        k.rescale(xscale, yscale);
+        k
+    }
+
+    /// Sets the kernel's scales to `xscale` and `yscale`, and its reach and first-tap offsets
+    /// to those [`Kernel::new`] computes for them, keeping its other settings.
+    #[inline(always)]
+    fn rescale(&mut self, xscale: f64, yscale: f64) {
+        let radius = self.method.radius();
+        let xr = if xscale < 1.0 { ceil_i(radius as f64 / xscale) } else { radius as i64 };
+        let yr = if yscale < 1.0 { ceil_i(radius as f64 / yscale) } else { radius as i64 };
+        self.init = (general_init_offset(self.method, xr, xscale), general_init_offset(self.method, yr, yscale));
+        (self.xscale, self.yscale, self.reach) = (xscale, yscale, (xr, yr));
     }
 
     #[inline]
@@ -8391,6 +8461,37 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
             return false;
         }
         let wfn = |d: f64, s: f64| if s < 1.0 { weight(d * s) } else { weight(d) };
+        if !T::ALWAYS_FINITE && !self.periodic_x {
+            // A float source's footprints of bilinear and cubic below a scale of 1 (2, 4 or 6
+            // taps), and of Lanczos, their sizes known so that their loops unroll: the weights
+            // below, summed in `apply_unmasked_weights`' order.
+            macro_rules! fixed {
+                ($nx:literal, $ny:literal) => {{
+                    let (mut wxs, mut wys) = ([0.0f64; $nx], [0.0f64; $ny]);
+                    if self.method == Resampling::Lanczos && self.gdal_lanczos {
+                        LanczosTaps::fill(i0, dx, self.xscale, &mut wxs);
+                        LanczosTaps::fill(j0, dy, self.yscale, &mut wys);
+                    } else {
+                        for (n, w) in wxs.iter_mut().enumerate() {
+                            *w = wfn((i0 + n as i64) as f64 - dx, self.xscale);
+                        }
+                        for (n, w) in wys.iter_mut().enumerate() {
+                            *w = wfn((j0 + n as i64) as f64 - dy, self.yscale);
+                        }
+                    }
+                    return self.apply_float_weights(ix + i0, iy + j0, &wxs, &wys, sink, bands, out_i);
+                }};
+            }
+            match (nx, ny) {
+                (2, 4) => fixed!(2, 4),
+                (4, 2) => fixed!(4, 2),
+                (4, 4) => fixed!(4, 4),
+                (4, 6) => fixed!(4, 6),
+                (6, 4) => fixed!(6, 4),
+                (6, 6) => fixed!(6, 6),
+                _ => {}
+            }
+        }
         if !self.periodic_x && nx <= 8 && ny <= 8 {
             // Keep the common small footprint in 64-byte arrays (no 1 KB stack zeroing per pixel).
             let mut wxs = [0.0f64; 8];
@@ -8432,6 +8533,45 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
             }
         }
         found
+    }
+
+    /// [`Self::apply_unmasked_weights`] of a float source (whose taps are all kept and summed in
+    /// order) over `NX` x `NY` taps: the same sums, in the same order.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn apply_float_weights<O: WarpOut, const NX: usize, const NY: usize>(
+        &self,
+        x0: i64,
+        y0: i64,
+        wxs: &[f64; NX],
+        wys: &[f64; NY],
+        sink: &Sink,
+        bands: &mut [&mut [O]],
+        out_i: usize,
+    ) -> bool {
+        debug_assert!(!T::ALWAYS_FINITE);
+        let mut wx_sum = 0.0;
+        for &wx in wxs {
+            wx_sum += wx;
+        }
+        let mut wsum = 0.0;
+        for &wy in wys {
+            wsum += wx_sum * wy;
+        }
+        if wsum < 0.000001 {
+            return false;
+        }
+        let normalize = !(0.99999..=1.00001).contains(&wsum);
+        let stride = self.src.width;
+        let base = self.index(x0 as usize, y0 as usize);
+        let span = (NY - 1) * stride + NX;
+        let direct = sink.direct_out::<O>();
+        for (b, o) in bands.iter_mut().enumerate() {
+            let acc = convolve_2d_seq_fixed(&self.src.bands[b][base..base + span], stride, wxs, wys);
+            let v = if normalize { acc / wsum } else { acc };
+            o[out_i] = if direct { O::warp_round_from(v) } else { O::from_sink(sink.value(v, b)) };
+        }
+        true
     }
 
     /// Convolves every band of an unmasked pixel from precomputed separable weights `wxs` and `wys`
@@ -8764,6 +8904,26 @@ fn convolve_2d_seq<T: crate::pixel::Pixel>(win: &[T], stride: usize, ws_x: &[f64
         }
         acc += la * wy;
         row += stride;
+    }
+    acc
+}
+
+/// [`convolve_2d_seq`] over `NX` x `NY` taps: the same additions in the same order.
+#[inline(always)]
+fn convolve_2d_seq_fixed<T: crate::pixel::Pixel, const NX: usize, const NY: usize>(
+    win: &[T],
+    stride: usize,
+    ws_x: &[f64; NX],
+    ws_y: &[f64; NY],
+) -> f64 {
+    let mut acc = 0.0;
+    for (j, &wy) in ws_y.iter().enumerate() {
+        let row = &win[j * stride..j * stride + NX];
+        let mut la = 0.0;
+        for (t, &wx) in row.iter().zip(ws_x) {
+            la += T::to_f64(*t) * wx;
+        }
+        acc += la * wy;
     }
     acc
 }
@@ -15018,6 +15178,41 @@ mod tests {
             }
         }
         assert!(LEAN_PIXELS.load(Ordering::Relaxed) > lean_before, "the lean loop sampled pixels");
+    }
+
+    /// The lean loop samples pixels with kernel scales of their own, those of the stable sampling,
+    /// as the general loop does, bit for bit: a UTM source warped to longitudes and latitudes,
+    /// whose footprints span about 1.18 source rows (below GDAL 3.12's four-tap threshold of 0.95
+    /// in scale), for every point kernel, a Float32 and a UInt16 source and two output types.
+    #[test]
+    fn lean_rows_sample_pixels_of_their_own_scales_as_the_general_loop() {
+        let _rows = GENERAL_ROWS_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rescaled_before = LEAN_RESCALED_PIXELS.load(Ordering::Relaxed);
+        for data_type in [DataType::F32, DataType::U16] {
+            let source = typed_raster(data_type, 97, 83, [500_000.0, 30.0, 0.0, 4_650_000.0, 0.0, -30.0], 32631, |c, r| {
+                ((c * 37 + r * 91) % 251) as f64 * 1.25 + 40.0 + (c as f64 * 0.13).sin()
+            });
+            for resampling in [Resampling::Bilinear, Resampling::Cubic, Resampling::CubicSpline, Resampling::Lanczos] {
+                for output_type in [DataType::F32, DataType::U8] {
+                    let options = WarpOptions {
+                        dst_srs: Some(SpatialRef::from_epsg(4326).unwrap()),
+                        resampling,
+                        output_type: Some(output_type),
+                        grid_invariant: true,
+                        kernel_version: KernelVersion::Gdal312,
+                        memory_limit: 4096.0,
+                        ..Default::default()
+                    };
+                    let bits = |v: Vec<f64>| v.into_iter().map(f64::to_bits).collect::<Vec<_>>();
+                    GENERAL_ROWS.store(true, Ordering::Relaxed);
+                    let general = warp(&[&source], &options).unwrap().raster.data.to_f64_vec();
+                    GENERAL_ROWS.store(false, Ordering::Relaxed);
+                    let lean = warp(&[&source], &options).unwrap().raster.data.to_f64_vec();
+                    assert_eq!(bits(lean), bits(general), "{data_type:?} {resampling:?} {output_type:?}");
+                }
+            }
+        }
+        assert!(LEAN_RESCALED_PIXELS.load(Ordering::Relaxed) > rescaled_before, "the lean loop sampled pixels of their own scales");
     }
 
     /// Nearest samples a region, which records the pixels it writes, in the lean loop: the same

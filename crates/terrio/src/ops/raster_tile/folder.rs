@@ -117,7 +117,8 @@ fn format(options: &TileOptions) -> Result<(crate::formats::RasterDriver, &'stat
     use crate::formats::RasterDriver;
     match options.format.to_ascii_lowercase().as_str() {
         "png" => Ok((RasterDriver::PNG, "png")),
-        "webp" => Ok((RasterDriver::WEBP, "webp")),
+        // Fails in a build without the `webp` feature, before any tile is planned.
+        "webp" => RasterDriver::WEBP.ensure_built().map(|()| (RasterDriver::WEBP, "webp")),
         "gtiff" | "tiff" | "tif" => Ok((RasterDriver::GTiff, "tif")),
         _ => Err(Error::Unsupported("folder tiles support PNG, WEBP and GTiff".into())),
     }
@@ -913,7 +914,13 @@ fn encode_png(ds: &RasterDataset) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[cfg(not(feature = "webp"))]
+fn encode_webp(_ds: &RasterDataset) -> Result<Vec<u8>> {
+    Err(Error::disabled("webp"))
+}
+
 /// Lossless WebP; gray (and gray-alpha) tiles are stored as RGB(A), which WebP requires.
+#[cfg(feature = "webp")]
 fn encode_webp(ds: &RasterDataset) -> Result<Vec<u8>> {
     let r = &ds.raster;
     if r.bands >= 3 {
@@ -1563,6 +1570,15 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "webp"))]
+    #[test]
+    fn webp_tiles_are_refused_by_a_build_without_webp() {
+        let options = TileOptions { format: "webp".into(), ..options() };
+        let err = plan(&source().header(), &options).unwrap_err();
+        assert!(err.to_string().contains("built without the `webp` feature"), "{err}");
+    }
+
+    #[cfg(feature = "webp")]
     #[test]
     fn webp_tiles_are_lossless_and_gray_tiles_are_stored_as_rgb() {
         let options = TileOptions { format: "webp".into(), ..options() };
@@ -1779,7 +1795,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "webp", not(target_family = "wasm")))]
     fn resume_rebuilds_a_gray_webp_parent_from_rgb_children() {
         // Gray WebP tiles are stored as RGB, and opaque ones without alpha: decoding must
         // recover the gray tile layout before the parent is resampled.

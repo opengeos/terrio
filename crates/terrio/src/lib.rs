@@ -235,6 +235,7 @@
         feature = "jp2",
         feature = "lerc",
         feature = "jxl",
+        feature = "webp",
         feature = "pointcloud",
         feature = "tiles",
         feature = "zarr",

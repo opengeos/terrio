@@ -409,6 +409,15 @@ fn geotiff_compressions_match_gdal() {
     ];
     for (name, dtype, sums, nans, tolerance) in cases {
         let Some(p) = data(&format!("gtiff_codecs/{name}")) else { return };
+        // A build without the `webp` feature names it when it meets a WebP chunk, from a path
+        // and from memory alike.
+        if name.contains("webp") && !cfg!(feature = "webp") {
+            let disabled = |e: terrio::Error| assert!(e.to_string().contains("built without the `webp` feature"), "{name}: {e}");
+            disabled(terrio::open_raster(&p).unwrap_err());
+            let mut lazy = terrio::memory::open_raster_lazy_bytes(std::fs::read(&p).unwrap(), name).unwrap();
+            disabled(lazy.read().unwrap_err());
+            continue;
+        }
         let file = terrio::open_raster(&p).unwrap_or_else(|e| panic!("{name}: {e}"));
         // In memory too, read by window as in WebAssembly.
         let mut lazy = terrio::memory::open_raster_lazy_bytes(std::fs::read(&p).unwrap(), name).unwrap();

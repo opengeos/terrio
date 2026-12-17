@@ -54,8 +54,9 @@ memchr = "2"
 # GDAL's iconv recoding applied on top (drivers/vector/shapefile_cjk.rs).
 encoding_rs = "0.8.35"
 # Its Zstandard (zstd 0.13, a C library) is enabled by terrio-crs's `libzstd` feature only, for
-# terrio-crs built on its own: terrio decodes GeoTIFF Zstandard itself (zstd 0.14 or `zrip`).
-tiff = { version = "0.11", features = ["webp"] }
+# terrio-crs built on its own: terrio decodes GeoTIFF Zstandard itself (zstd 0.14 or `zrip`). Its
+# WebP (image-webp) is enabled by terrio's `webp` feature.
+tiff = "0.11"
 half = "2"
 # Typed buffers viewed as their bytes (Zarr windows decoded in place); already a dependency of `wide`.
 bytemuck = { version = "1", default-features = false }

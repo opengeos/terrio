@@ -456,7 +456,7 @@ fn invalid(msg: impl Into<String>) -> TiffError {
 }
 
 /// The error of a compression this build leaves out: terrio was built without `feature`.
-#[cfg(not(all(feature = "lerc", feature = "lzma", feature = "jxl")))]
+#[cfg(not(all(feature = "lerc", feature = "lzma", feature = "jxl", feature = "webp")))]
 fn disabled(feature: &str) -> TiffError {
     TiffError::IoError(std::io::Error::new(std::io::ErrorKind::Unsupported, format!("built without the `{feature}` feature")))
 }
@@ -855,6 +855,7 @@ impl ChunkCodec {
     /// Decodes a WebP chunk of `h` rows of `w` 8-bit pixels of 3 or 4 samples, as the `tiff`
     /// crate's `WebPReader` does (libtiff's `TWebPDecode()`): four samples are RGBA, opaque when
     /// the WebP image has no alpha.
+    #[cfg(feature = "webp")]
     fn webp(&self, raw: &[u8], w: usize, h: usize) -> TiffResult<Vec<u8>> {
         let mut d = image_webp::WebPDecoder::new(std::io::Cursor::new(raw)).map_err(|e| invalid(format!("WebP: {e}")))?;
         let alpha = d.has_alpha();
@@ -876,6 +877,11 @@ impl ChunkCodec {
             data = rgba;
         }
         Ok(data)
+    }
+
+    #[cfg(not(feature = "webp"))]
+    fn webp(&self, _raw: &[u8], _w: usize, _h: usize) -> TiffResult<Vec<u8>> {
+        Err(disabled("webp"))
     }
 
     /// Unpacks `h` rows of `w` pixels of samples of `self.bits` bits, MSB first with each row

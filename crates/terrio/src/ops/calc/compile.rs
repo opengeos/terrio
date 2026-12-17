@@ -1695,8 +1695,17 @@ fn write_out<T: Native, O: OutNative>(v: &[T], dt: DType, out: &mut [O], conv: &
                 *o = O::from_f64(x.f64());
             }
         } else {
-            for (o, x) in out.iter_mut().zip(v) {
-                *o = O::from_f64(conv.float(x.f64(), f32_src));
+            // `conv.float` with its choices made once, so that the loop vectorizes: the value
+            // rounded half away from zero (half up to an unsigned type) in the source's float
+            // type, then cast. The cast saturates at the output type's range and truncates
+            // within it, and gives 0 for NaN, as `conv.float`'s clamp and truncation do.
+            let away = |x: f64| if x > 0.0 { x + 0.5 } else { x - 0.5 };
+            let away32 = |x: f32| if x > 0.0 { x + 0.5 } else { x - 0.5 };
+            match (f32_src, conv.unsigned) {
+                (true, true) => out.iter_mut().zip(v).for_each(|(o, x)| *o = O::from_f64((x.f64() as f32 + 0.5) as f64)),
+                (true, false) => out.iter_mut().zip(v).for_each(|(o, x)| *o = O::from_f64(away32(x.f64() as f32) as f64)),
+                (false, true) => out.iter_mut().zip(v).for_each(|(o, x)| *o = O::from_f64(x.f64() + 0.5)),
+                (false, false) => out.iter_mut().zip(v).for_each(|(o, x)| *o = O::from_f64(away(x.f64()))),
             }
         }
     } else if dt.bits() <= 32 {
