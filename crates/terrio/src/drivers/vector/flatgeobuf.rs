@@ -31,10 +31,11 @@ const MAGIC: [u8; 8] = [b'f', b'g', b'b', 3, b'f', b'g', b'b', 0];
 const NODE_SIZE: u16 = 16;
 
 /// Reads a FlatGeobuf file, a piece at a time: memory never holds the whole file. A pipe cannot be
-/// sought, and some mounts give a size of 0 for a file with content: those are read whole first.
+/// sought, some mounts give a size of 0 for a file with content, and a file too short for a header
+/// is to be refused by its first bytes: those are read whole first.
 pub fn read(path: &str) -> Result<Layer> {
     let meta = std::fs::metadata(path)?;
-    if !meta.is_file() || meta.len() == 0 {
+    if !meta.is_file() || meta.len() < 12 {
         return parse(&std::fs::read(path)?);
     }
     let mut file = std::fs::File::open(path)?;
@@ -1562,10 +1563,12 @@ mod tests {
     #[test]
     fn a_local_file_reads_as_its_bytes() {
         let dir = tempfile::tempdir().unwrap();
-        let empty = dir.path().join("empty.fgb");
-        std::fs::write(&empty, []).unwrap();
-        // A size of 0 is not trusted: the bytes are read, and refused as bytes.
-        assert_eq!(read(empty.to_str().unwrap()).unwrap_err().to_string(), parse(&[]).unwrap_err().to_string());
+        // Too short for a header, whatever the size says: the bytes are read, and refused as bytes.
+        let short = dir.path().join("short.fgb");
+        for bytes in [&[][..], &[5; 5], &MAGIC, &[5; 12]] {
+            std::fs::write(&short, bytes).unwrap();
+            assert_eq!(read(short.to_str().unwrap()).unwrap_err().to_string(), parse(bytes).unwrap_err().to_string());
+        }
         // 70,000 features take more than one of the pieces a file is decoded in.
         for count in [0, 1, 3, 70_000] {
             let mut layer = Layer::new("points");
