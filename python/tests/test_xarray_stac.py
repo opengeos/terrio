@@ -1676,6 +1676,36 @@ def test_each_band_has_its_own_resampling(pyramids, resolution, merge_days):
         xr.testing.assert_identical(ds.nir, nir.nir)
 
 
+@pytest.mark.parametrize("merge_days", [False, True])
+@pytest.mark.parametrize("masked", [False, True])
+@pytest.mark.parametrize("chunks", [-1, 101])
+@pytest.mark.parametrize("down, across", [(2, 2), (3, 1), (1, 4)])
+def test_nearest_copies_pixels_that_are_whole_numbers_of_the_cubes(
+    pyramids, monkeypatch, down, across, chunks, masked, merge_days
+):
+    items = copy.deepcopy(pyramids[:3])  # they overlap
+    if merge_days:
+        for k, item in enumerate(items):
+            item["properties"]["datetime"] = f"2023-07-01T10:30:0{k}Z"
+    kw = dict(masked=masked, merge_days=merge_days)
+    cube = txr.open_stac(items, ["red"], **kw).compute()
+    t = cube.terrio.transform()
+    fine = rio.Affine(t.a / across, 0, t.c, 0, t.e / down, t.f)
+    like = _grid("EPSG:32631", fine, cube.sizes["y"] * down, cube.sizes["x"] * across)
+    part = dict(y=slice(5, -4), x=slice(3, -7))  # across pixels of the files
+
+    def no_warp(**_):
+        raise AssertionError("warped")
+
+    monkeypatch.setattr(txr._stac._terrio, "RegionWarp", no_warp)
+    ds = txr.open_stac(
+        items, ["red"], like=like.isel(part), chunks={"y": chunks, "x": chunks}, **kw
+    )
+    assert ds.sizes["time"] == (1 if merge_days else 3)
+    expected = cube.red.values.repeat(down, axis=1).repeat(across, axis=2)
+    np.testing.assert_array_equal(ds.red, expected[:, part["y"], part["x"]])
+
+
 def test_a_resampling_of_a_band_not_read_is_an_error(pyramids):
     with pytest.raises(ValueError, match=r"assets that are not read: \['scl'\]"):
         txr.open_stac(pyramids[:1], ["red", "nir"], resampling={"scl": "nearest"})

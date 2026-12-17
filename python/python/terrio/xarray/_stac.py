@@ -142,6 +142,7 @@ class _AssetReader:
         decode: list[tuple[Any, float, float]],
         warps: list[dict[str, Any] | None],
         ratios: list[tuple[float, float] | None],
+        repeats: list[tuple[int, int]],
     ) -> None:
         """Creates the reader.
 
@@ -161,6 +162,8 @@ class _AssetReader:
                 on another grid (whose part is then the box it covers), else None.
             ratios: Per item: how many of its pixels, in x and y, one of the cube's spans, to
                 choose the overview it is warped from, or None to warp its full resolution.
+            repeats: Per item that is not warped: how many (rows, cols) of the cube each of its
+                pixels fills, (1, 1) when they are the cube's.
         """
         self.steps = steps
         self.merged = merged
@@ -172,6 +175,7 @@ class _AssetReader:
         self.decode = decode
         self.warps = warps
         self.ratios = ratios
+        self.repeats = repeats
 
     def _at_nodata(self, data: np.ndarray[Any, Any], item: int) -> np.ndarray[Any, Any] | None:
         """The pixels at an item's nodata value, None when there is none."""
@@ -346,7 +350,10 @@ class _AssetReader:
         top, bottom, left, right = box
         grid = self.warps[item]
         region = (left, top, right - left, bottom - top)
-        window = (left - col, top - row, *region[2:])
+        # The item's own pixels under the box, and the box's first pixel in them once repeated.
+        down, across = self.repeats[item]
+        (y, skip_y), (x, skip_x) = divmod(top - row, down), divmod(left - col, across)
+        window = (x, y, -(-(right - col) // across) - x, -(-(bottom - row) // down) - y)
         if grid is not None:
             warper = _terrio.RegionWarp(**grid)
             window = warper.source_window(region) or (0, 0, 0, 0)
@@ -384,7 +391,14 @@ class _AssetReader:
         data = np.asarray(data)
         if grid is None and (self.masked or merged):
             invalid = self._at_nodata(data, item)
-        return (self._decoded(data, item, invalid) if self.masked else data), invalid
+        if self.masked:
+            data = self._decoded(data, item, invalid)
+        if (down, across) != (1, 1):
+            part = np.s_[:, skip_y : skip_y + region[3], skip_x : skip_x + region[2]]
+            data = data.repeat(down, axis=1).repeat(across, axis=2)[part]
+            if invalid is not None:
+                invalid = invalid.repeat(down, axis=1).repeat(across, axis=2)[part]
+        return data, invalid
 
 
 def _on_level(grid: dict[str, Any], size: tuple[int, int]) -> dict[str, Any]:
@@ -767,6 +781,25 @@ def _on_lattice(ref: _Entry, entry: _Entry) -> bool:
     except ValueError:
         return False
     return True
+
+
+def _repeats(ref: _Entry, entry: _Entry) -> tuple[int, int] | None:
+    """How many (rows, cols) of the reference's lattice each pixel of an entry in its CRS fills.
+
+    None when it is not a whole number of them, each way.
+    """
+    assert ref.transform is not None and entry.transform is not None and entry.shape is not None
+    r, t = ref.transform, entry.transform
+    down, across = round(t.e / r.e), round(t.a / r.a)
+    if down < 1 or across < 1 or t.b != 0 or t.d != 0:
+        return None
+    fine = replace(
+        entry,
+        transform=Affine(t.a / across, 0.0, t.c, 0.0, t.e / down, t.f),
+        shape=(entry.shape[0] * down, entry.shape[1] * across),
+    )
+    same = _same_size(_size(ref), _size(fine)) and _on_lattice(ref, fine)
+    return (down, across) if same else None
 
 
 def _resampled_box(ref: _Entry, entry: _Entry) -> _Box:
@@ -1374,6 +1407,7 @@ def open_stac(
         parts = []
         warps: list[dict[str, Any] | None] = []
         ratios: list[tuple[float, float] | None] = []
+        repeats: list[tuple[int, int]] = []
         for i in keep:
             entry = records[i].entries[name]
             pool = (
@@ -1389,7 +1423,18 @@ def open_stac(
             # A sum counts every pixel: it takes none from an overview.
             choose = (resampled or cube is not None) and methods[name] != Resampling.sum
             ratios.append(_ratios(ref, entry) if choose else None)
-            if (i, name) in stored:
+            repeat = (1, 1) if (i, name) in stored else None
+            nodata = _nodata(entry, dtype, src.nodata)
+            # Nearest copies larger pixels, if missing ones have the cube's nodata or are masked.
+            if (
+                repeat is None
+                and methods[name] == Resampling.nearest
+                and (i, name) in lattice
+                and (masked or nodata == nodata0)
+            ):
+                repeat = _repeats(ref, entry)
+            repeats.append(repeat or (1, 1))
+            if repeat is not None:
                 warps.append(None)
                 continue
             if dtype.name not in _WINDOW_TYPES:
@@ -1406,7 +1451,7 @@ def open_stac(
                 resampling=_WARP_NAMES[methods[name]],
                 error_threshold=0.125,
                 dtype=_gdal_typename(dtype.name),
-                src_nodata=(_nodata(entry, dtype, src.nodata),),
+                src_nodata=(nodata,),
                 # No valid pixel takes the nodata value the cube has, or is written with.
                 dst_nodata=None if nodata0 is None or (masked and not packed) else float(nodata0),
                 # Set here, not where the chunks are computed, as `.terrio.reproject` does.
@@ -1458,10 +1503,21 @@ def open_stac(
             str(dtype),
             warps,
             ratios,
+            repeats,
         )
         array = dask.array.map_blocks(  # type: ignore[no-untyped-call]
             _AssetReader(
-                order, merge_days, parts, out_dtype, fill, dtype, masked, decode, warps, ratios
+                order,
+                merge_days,
+                parts,
+                out_dtype,
+                fill,
+                dtype,
+                masked,
+                decode,
+                warps,
+                ratios,
+                repeats,
             ),
             chunks=norm,
             dtype=out_dtype,
