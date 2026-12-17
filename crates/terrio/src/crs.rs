@@ -410,7 +410,8 @@ impl SpatialRef {
     /// Describes the CRS in one value. `definition` is the text the CRS was parsed from, if any: it
     /// decides which PROJ string is reported (the extension of a WKT definition) and the axis
     /// order of aliases such as `OGC:CRS84`. A name or WKT with an embedded NUL is rebuilt from
-    /// the CRS's EPSG code, else from its WKT, so that both end at the NUL.
+    /// the CRS's EPSG code, else from its WKT, as the R bindings do, so that neither holds a NUL: a
+    /// name ends at it, and one outside the WKT's quoted names is dropped.
     pub fn summary(&self, definition: Option<&str>) -> CrsSummary {
         let (mut name, mut wkt) = (self.name(), self.to_wkt());
         // The CRS whose name, WKT and PROJJSON are reported: a rebuilt one for a NUL, none when
@@ -431,10 +432,9 @@ impl SpatialRef {
                 // Neither rebuild works: the file WKT (`to_file_wkt` cuts each name at its NUL).
                 wkt = info.wkt;
             }
-            // Whichever CRS is reported, its name and WKT end at any NUL left (outside a quoted
-            // name of the WKT), so that the summary holds none.
-            let cut = |t: Option<String>| t.map(|t| t.split('\0').next().unwrap_or_default().to_owned());
-            (name, wkt) = (cut(name), cut(wkt.map(|w| terrio_crs::wkt_for_files(&w).into_owned())));
+            // Whichever CRS is reported, neither its name nor its WKT holds a NUL.
+            name = name.map(|n| n.split('\0').next().unwrap_or_default().to_owned());
+            wkt = wkt.map(|w| terrio_crs::wkt_for_files(&w).into_owned());
         }
         let wkt_given = definition.is_some_and(|d| d.contains(['[', '(']) && !d.trim_start().starts_with('+'));
         CrsSummary {
