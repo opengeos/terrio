@@ -39,9 +39,9 @@
 //!
 //! Bodies fetched whole are capped: JSON documents (STAC, a search page) at `CPL_JSON_MAX_SIZE`,
 //! as GDAL's `CPLJSONDocument::Load` caps them (without the option, a larger `.json` or `.geojson`
-//! file that shows no STAC is opened from a temporary copy instead); a page of an object store's listing at
-//! `MAX_LISTING_PAGE_BYTES`; a STAC signing token at `MAX_TOKEN_BYTES`. A body over its
-//! cap is an error, read no further than the cap.
+//! file that starts as a JSON object and shows no STAC is opened from a temporary copy instead); a
+//! page of an object store's listing at `MAX_LISTING_PAGE_BYTES`; a STAC signing token at
+//! `MAX_TOKEN_BYTES`. A body over its cap is an error, read no further than the cap.
 
 use crate::s3::{self, Credentials, S3Object};
 use crate::{Error, Result};
