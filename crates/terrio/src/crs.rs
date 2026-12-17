@@ -139,7 +139,7 @@ pub struct CrsSummary {
     pub is_geographic: bool,
     /// Whether nothing is known about the CRS.
     pub is_unknown: bool,
-    /// The coordinate-system axes.
+    /// The coordinate-system axes, each text cut at a NUL.
     pub axes: Vec<AxisInfo>,
 }
 
@@ -436,6 +436,11 @@ impl SpatialRef {
             name = name.map(|n| n.split('\0').next().unwrap_or_default().to_owned());
             wkt = wkt.map(|w| terrio_crs::wkt_for_files(&w).into_owned());
         }
+        let mut axes = definition.map_or_else(|| self.axes(), |d| self.axes_for_definition(d));
+        // The texts of the axes end at a NUL too.
+        for text in axes.iter_mut().flat_map(|a| [&mut a.name, &mut a.abbrev, &mut a.direction, &mut a.unit_name]) {
+            text.truncate(text.find('\0').unwrap_or(text.len()));
+        }
         let wkt_given = definition.is_some_and(|d| d.contains(['[', '(']) && !d.trim_start().starts_with('+'));
         CrsSummary {
             epsg: self.epsg,
@@ -449,7 +454,7 @@ impl SpatialRef {
             projjson: if self.is_unknown() { None } else { described.and_then(|d| d.to_projjson().ok()) },
             is_geographic: self.is_geographic(),
             is_unknown: self.is_unknown(),
-            axes: definition.map_or_else(|| self.axes(), |d| self.axes_for_definition(d)),
+            axes,
         }
     }
 
@@ -1189,6 +1194,21 @@ mod summary_tests {
         let s = crs.summary(Some(wkt));
         assert_eq!(s.proj4, crs.proj4_or_extension());
         assert!(s.proj4.is_some_and(|p| p.contains("+pm=")));
+    }
+
+    #[test]
+    fn summary_axes_end_at_a_nul_in_their_names() {
+        let mut json: serde_json::Value = serde_json::from_str(&SpatialRef::from_epsg(4326).unwrap().to_projjson().unwrap()).unwrap();
+        json.as_object_mut().unwrap().remove("id");
+        json["name"] = "custom".into();
+        let axis = &mut json["coordinate_system"]["axis"][0];
+        (axis["name"], axis["abbreviation"]) = ("Geodetic\0 latitude".into(), "La\0t".into());
+        let text = json.to_string();
+        let crs = SpatialRef::from_projjson(&text).unwrap();
+        for definition in [None, Some(text.as_str())] {
+            let axes = crs.summary(definition).axes;
+            assert_eq!((axes.len(), axes[0].name.as_str(), axes[0].abbrev.as_str()), (2, "Geodetic", "La"));
+        }
     }
 
     #[test]
