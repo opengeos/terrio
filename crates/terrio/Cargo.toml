@@ -59,7 +59,7 @@ weezl.workspace = true
 png.workspace = true
 lz4_flex = { workspace = true, optional = true }
 pco = { workspace = true, optional = true }
-bytemuck = { workspace = true, optional = true }
+bytemuck.workspace = true
 zrip.workspace = true
 netcdf-reader = { workspace = true, optional = true }
 hdf5-reader = { workspace = true, optional = true }
@@ -160,7 +160,7 @@ pointcloud = ["dep:laz", "dep:e57", "dep:delaunator"]
 ## Raster and vector tiles: MBTiles, PMTiles and MVT (the `tiles` module).
 tiles = ["sqlite"]
 ## Zarr v2 and v3.
-zarr = ["dep:lz4_flex", "dep:pco", "dep:bytemuck"]
+zarr = ["dep:lz4_flex", "dep:pco"]
 ## GeoPackage (vector and raster tiles), SQLite/SpatiaLite and the SQLite store of MBTiles.
 sqlite = ["dep:memmap2"]
 ## Zstandard (GeoTIFF chunks and EPT tiles) with the zstd C library, natively: it writes levels

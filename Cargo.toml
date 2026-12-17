@@ -59,7 +59,7 @@ encoding_rs = "0.8.35"
 tiff = "0.11"
 half = "2"
 # Typed buffers viewed as their bytes (Zarr windows decoded in place); already a dependency of `wide`.
-bytemuck = { version = "1", default-features = false }
+bytemuck = { version = "1", default-features = false, features = ["extern_crate_alloc"] }
 flate2 = "1"
 fdeflate = "0.3"
 weezl = "0.2"

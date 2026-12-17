@@ -2084,7 +2084,7 @@ fn source_buffer(window: Window, retained: usize) -> Result<Vec<Option<f64>>> {
     let bytes =
         n.checked_mul(std::mem::size_of::<Option<f64>>()).filter(|&n| n <= isize::MAX as usize).and_then(|n| n.checked_add(retained));
     check_working_set(bytes)?;
-    Ok(fallible::filled(n, None, "a VRT source window")?)
+    Ok(fallible::filled_now(n, None, "a VRT source window")?)
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
