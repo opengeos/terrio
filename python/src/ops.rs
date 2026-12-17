@@ -2091,10 +2091,15 @@ fn mosaic(
     {
         return Err(invalid("creation options do not apply to a VRT output"));
     }
-    let inputs = input_rasters(py, srcs)?;
     if let Some(path) = dst.filter(|d| d.to_ascii_lowercase().ends_with(".vrt")) {
-        if inputs.iter().any(|(p, _)| p.starts_with(MEMORY_PREFIX)) {
-            return Err(invalid("a .vrt mosaic references its sources: give them as paths"));
+        // Only the headers of the sources are read, not their pixels.
+        let mut inputs = Vec::new();
+        for item in raster_items(srcs)? {
+            let Some(path) = raster_path(&item)? else {
+                return Err(invalid("a .vrt mosaic references its sources: give them as paths"));
+            };
+            let source = crate::with_warnings(py, || terrio::open_raster_lazy_or_whole(&path))?;
+            inputs.push((path, source.into_lazy().header()));
         }
         py.detach_result(|| {
             let sources: Vec<MosaicSource> = inputs.iter().map(|(p, ds)| MosaicSource { path: p.clone(), ds }).collect();
@@ -2104,6 +2109,7 @@ fn mosaic(
         .py()?;
         return Ok(None);
     }
+    let inputs = input_rasters(py, srcs)?;
     let out = py
         .detach_result(|| {
             let sources: Vec<MosaicSource> = inputs.iter().map(|(p, ds)| MosaicSource { path: p.clone(), ds }).collect();

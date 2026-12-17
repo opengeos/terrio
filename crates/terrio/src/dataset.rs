@@ -1464,7 +1464,16 @@ fn list_layers_native(path: &str) -> Result<Vec<String>> {
     if let Some(name) = crate::drivers::vector::shapefile_remote::layer_name(path)? {
         return Ok(vec![name]);
     }
+    // Nor is a GeoParquet file read past its footer. What it cannot open is the full read's to report.
+    #[cfg(all(remote, feature = "parquet"))]
+    if let Ok(Some(stream)) = crate::drivers::vector::geoparquet::open_remote(path, None, 65536) {
+        return Ok(vec![stream.layer.name]);
+    }
     let local = vfs::resolve(path)?;
+    #[cfg(feature = "parquet")]
+    if let Some(name) = crate::drivers::vector::geoparquet::layer_name(local.as_str()) {
+        return Ok(vec![name]);
+    }
     if VectorDriver::for_extension(local.as_str()) == Some(VectorDriver::GPKG) {
         #[cfg(feature = "sqlite")]
         {
@@ -3257,17 +3266,14 @@ pub(crate) mod fallible {
     }
 
     /// `len` copies of `value`. Zeros come from the allocator zeroed (`calloc`), their pages
-    /// untouched until written, once a reservation of the same size has succeeded; other values
-    /// fill the reserved buffer.
-    pub(crate) fn filled<T: Clone + Default + PartialEq>(len: usize, value: T, what: &str) -> std::io::Result<Vec<T>> {
-        let mut v = Vec::new();
-        reserve(&mut v, len, what)?;
-        if value == T::default() {
-            drop(v);
-            return Ok(vec![value; len]);
+    /// untouched until written; other values fill the reserved buffer.
+    pub(crate) fn filled<T: bytemuck::NoUninit + bytemuck::Zeroable>(len: usize, value: T, what: &str) -> std::io::Result<Vec<T>> {
+        // By its bytes: -0.0 equals 0.0. Asked for once: a block reserved first and released is
+        // given back by glibc, which then clears it here, on one thread, before it is written.
+        if bytemuck::bytes_of(&value).iter().all(|&b| b == 0) {
+            return bytemuck::allocation::try_zeroed_vec(len).map_err(|()| out_of_memory(len.checked_mul(size_of::<T>()), what));
         }
-        v.resize(len, value);
-        Ok(v)
+        filled_now(len, value, what)
     }
 
     /// `len` copies of `value` written now, into a reserved buffer: for buffers decoders fill whole
@@ -3514,6 +3520,21 @@ pub(crate) mod fallible {
 
     #[cfg(test)]
     mod tests {
+        #[test]
+        fn filled_buffers_hold_the_bits_of_their_value() {
+            for value in [0.0f64, -0.0, f64::NAN, 1.5] {
+                let v = super::filled(1000, value, "a raster buffer").unwrap();
+                assert!(v.len() == 1000 && v.iter().all(|x| x.to_bits() == value.to_bits()), "{value}");
+            }
+            assert!(super::filled(0, 0u8, "a raster buffer").unwrap().is_empty());
+            // Refused by the allocator, and past the address space.
+            for len in [isize::MAX as usize / 2, usize::MAX] {
+                for value in [0u16, 1] {
+                    assert_eq!(super::filled(len, value, "a raster buffer").unwrap_err().kind(), std::io::ErrorKind::OutOfMemory);
+                }
+            }
+        }
+
         /// A cgroup's limit or `RLIMIT_RSS` below the machine's memory is a resident limit; an
         /// address-space limit is not, nor is a limit at or above the machine's memory.
         #[test]

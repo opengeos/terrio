@@ -439,7 +439,7 @@ impl VrtDataset {
 }
 
 /// Whether a source reference is remote or uses a GDAL VSI prefix rather than a plain local path.
-fn is_non_local_reference(path: &str) -> bool {
+pub(super) fn is_non_local_reference(path: &str) -> bool {
     (path.contains("://") && !path.starts_with("file://")) || path.starts_with("/vsi")
 }
 
@@ -1497,7 +1497,7 @@ fn resampling_values(s: &SourceRead, width: usize, height: usize, retained: usiz
         return Ok(Vec::new());
     }
     check_resampling_bytes(s, n.checked_mul(std::mem::size_of::<Option<f64>>()), retained)?;
-    Ok(crate::dataset::fallible::filled(n, None, what)?)
+    Ok(crate::dataset::fallible::filled_now(n, None, what)?)
 }
 
 /// The source rows [`gdal_average_with_origin`] reads for the output rows `rows`: those of the

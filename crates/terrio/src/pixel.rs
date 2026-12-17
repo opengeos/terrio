@@ -2,7 +2,7 @@
 //! every pixel to `f64` and back.
 
 /// A sample type of `RasterData`.
-pub(crate) trait Pixel: Copy + Default + Send + Sync + PartialEq + 'static {
+pub(crate) trait Pixel: bytemuck::Pod + Default + Send + Sync + PartialEq {
     /// The size of a sample in bytes.
     const SIZE: usize;
     /// Whether every value of this type is finite (integers, not floats).

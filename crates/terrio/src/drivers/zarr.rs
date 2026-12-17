@@ -440,8 +440,8 @@ impl Array {
     /// array is open, as zarrita keeps them: a later window, or a strip of a window, in the same
     /// shard fetches only its inner chunks. It is read again when the shard has changed since
     /// (`stamp`, [`Node::stamp`]); with no stamp (a shard changed less than the store's settle
-    /// time ago) the index the array has is used as it is: indexes are each array's own, never
-    /// shared. `None` when the shard is missing.
+    /// time ago) the index the array has is used as it is: indexes are each array's own, shared
+    /// with its clones alone. `None` when the shard is missing.
     fn shard_index(&self, key: &str, count: usize, range: Range, stamp: Option<u64>) -> Result<Option<ShardIndex>> {
         let want = stamp.unwrap_or(0);
         if let Some(index) = self.cached_shard_index(key, stamp) {
@@ -823,6 +823,21 @@ pub(super) fn spare(n: usize) -> Option<Vec<u8>> {
         })
         .ok()
         .flatten()
+}
+
+/// [`spare`] for a response of `n` bytes: `None` when their number is not known (0), and for a buffer
+/// over twice as large, which is kept, as the response may be too.
+#[cfg(remote)]
+pub(crate) fn spare_near(n: usize) -> Option<Vec<u8>> {
+    if n == 0 {
+        return None;
+    }
+    let spare = spare(n)?;
+    if spare.capacity() > n.saturating_mul(2) {
+        recycle(spare);
+        return None;
+    }
+    Some(spare)
 }
 
 /// Keeps `v`'s allocation for this thread's next chunk, unless it is empty or over [`SPARE_KEPT`];
@@ -3411,8 +3426,9 @@ impl ZarrSource {
 }
 
 impl crate::cog::WindowSource for ZarrSource {
-    /// A store's reader is opened again by its name, but for an Icechunk repository, whose branch may
-    /// have moved to another commit: its clones read the commit it was opened at.
+    /// A local store's reader is opened again by its name. The clones of a store on a server share
+    /// the shard indexes and the decoded chunks it has fetched, and those of an Icechunk repository,
+    /// whose branch may have moved to another commit, read the commit it was opened at.
     fn shared_clone(&self) -> Option<Box<dyn crate::cog::WindowSource>> {
         self.clones_pin_open_file().then(|| {
             Box::new(Self { levels: self.levels.clone(), lists_subdatasets: self.lists_subdatasets, redaction: self.redaction.clone() })
@@ -3421,7 +3437,8 @@ impl crate::cog::WindowSource for ZarrSource {
     }
 
     fn clones_pin_open_file(&self) -> bool {
-        self.levels[0].array.node.in_repository()
+        let node = &self.levels[0].array.node;
+        node.in_repository() || node.is_served()
     }
 
     fn overviews(&self) -> Vec<(usize, usize)> {
@@ -5840,6 +5857,33 @@ mod tests {
         let kept = std::iter::from_fn(|| spare(0)).map(|b| b.capacity()).collect::<Vec<_>>();
         assert_eq!(kept.len(), SPARE_BUFFERS);
         assert!(kept.iter().all(|&c| c >= 3 << 10), "the smallest are dropped: {kept:?}");
+    }
+
+    /// A chunk is fetched into a buffer that the chunk before it left, of its size or up to twice as
+    /// large, else into one of its own length: not one grown by doubling, beside spares never used.
+    #[cfg(remote)]
+    #[test]
+    fn a_chunk_is_fetched_into_a_spare_buffer_of_about_its_size() {
+        let data: Vec<u8> = (0..100_000u32).map(|i| (i * 31 % 251) as u8).collect();
+        let (server, _) = crate::http::test_server(data.clone());
+        let url = crate::http::Remote::Url(format!("{server}/0.0"));
+        let fetch = || crate::http::ObjectFetcher::new().get(&url, crate::http::ByteRange::Whole).unwrap().unwrap();
+        while spare(0).is_some() {}
+        let own = fetch();
+        assert_eq!((own.capacity(), &own), (data.len(), &data));
+        for (capacity, reused) in [(100_000, true), (200_000, true), (99_999, false), (200_001, false)] {
+            while spare(0).is_some() {}
+            let before = vec![0xAA; capacity];
+            let at = before.as_ptr();
+            recycle(before);
+            let got = fetch();
+            assert_eq!(got, data);
+            assert_eq!(got.as_ptr() == at, reused, "a spare of {capacity} bytes");
+            assert_eq!(spare(0).is_none(), reused, "one that is not used is kept");
+        }
+        recycle(Vec::with_capacity(1 << 10));
+        assert!(spare_near(0).is_none(), "a response of no declared length");
+        assert!(spare(0).is_some(), "leaves the spares");
     }
 
     /// Chunks decoded and read through a thread's spare buffers give the bytes of those read
