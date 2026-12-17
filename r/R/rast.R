@@ -262,7 +262,7 @@ print.terrio_rast <- function(x, ...) {
     "  extent     : %.6g, %.6g, %.6g, %.6g  (xmin, ymin, xmax, ymax)\n",
     ext[1L], ext[3L], ext[2L], ext[4L]
   ))
-  crs_lbl <- if (nzchar(crs$name)) crs$name else if (!is.na(crs$epsg)) paste0("EPSG:", crs$epsg) else "(none)"
+  crs_lbl <- .crs_label(crs, "(none)")
   cat(sprintf("  coord. ref.: %s\n", crs_lbl))
   shown_names <- if (length(bnames) > 6L) c(bnames[1:6], "...") else bnames
   cat(sprintf("  names      : %s\n", paste(shown_names, collapse = ", ")))
@@ -528,14 +528,23 @@ tr_crs <- function(x) {
   info
 }
 
+# `EPSG:<code>` when the CRS has a code, else its name unless that is empty or "unknown".
+.crs_label <- function(crs, fallback) {
+  if (!is.na(crs$epsg)) {
+    paste0("EPSG:", crs$epsg)
+  } else if (nzchar(crs$name) && crs$name != "unknown") {
+    crs$name
+  } else {
+    fallback
+  }
+}
+
 #' @export
 print.terrio_crs <- function(x, ...) {
   if (isTRUE(x$is_empty)) {
     cat("<terrio_crs: empty>\n")
   } else {
-    lbl <- if (nzchar(x$name)) x$name else "custom CRS"
-    epsg_str <- if (!is.na(x$epsg)) sprintf(" [EPSG:%d]", x$epsg) else ""
-    cat(sprintf("<terrio_crs: %s%s>\n", lbl, epsg_str))
+    cat(sprintf("<terrio_crs: %s>\n", .crs_label(x, "custom CRS")))
   }
   invisible(x)
 }

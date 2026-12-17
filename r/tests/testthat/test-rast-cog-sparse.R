@@ -101,7 +101,8 @@ test_that("tr_ext of a rotated lazy grid covers all four corners", {
 test_that("tr_crs of EPSG:4326 reports Python's crs_info fields", {
   crs <- tr_crs("EPSG:4326")
   python_keys <- c("epsg", "esri", "authority", "wkt", "proj4", "name", "is_geographic", "axes", "projjson")
-  expect_true(all(setdiff(names(crs), "is_empty") %in% python_keys))
+  expect_setequal(setdiff(names(crs), "is_empty"), python_keys)
+  expect_identical(crs$name, "WGS 84")
   expect_identical(crs$epsg, 4326L)
   expect_identical(crs$authority, c("EPSG", "4326"))
   expect_true(crs$is_geographic)
@@ -121,4 +122,20 @@ test_that("tr_crs of an empty CRS prints as empty with NA codes", {
   expect_true(is.na(crs$authority))
   expect_identical(nrow(crs$axes), 0L)
   expect_output(print(crs), "<terrio_crs: empty>", fixed = TRUE)
+})
+
+test_that("a raster in EPSG:4326 prints its EPSG code as the CRS", {
+  r <- tr_rast(matrix(1, 2, 2), ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:4326")
+  expect_output(print(r), "coord. ref.: EPSG:4326", fixed = TRUE)
+  expect_output(print(tr_crs(r)), "<terrio_crs: EPSG:4326>", fixed = TRUE)
+})
+
+test_that("a CRS from a PROJ string does not print as unknown", {
+  crs <- tr_crs("+proj=utm +zone=33 +datum=WGS84")
+  expect_false(crs$is_empty)
+  out <- paste(capture.output(print(crs)), collapse = "\n")
+  expect_false(grepl("unknown", out, ignore.case = TRUE))
+  r <- tr_rast(matrix(1, 2, 2), ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "+proj=utm +zone=33 +datum=WGS84")
+  out_r <- paste(capture.output(print(r)), collapse = "\n")
+  expect_false(grepl("unknown", out_r, ignore.case = TRUE))
 })
