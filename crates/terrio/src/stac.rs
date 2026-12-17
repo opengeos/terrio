@@ -150,6 +150,15 @@ fn has_stac_marker(bytes: &[u8]) -> bool {
     String::from_utf8_lossy(bytes).contains("\"stac_version\"") || crate::stacta::names_tiled_assets(bytes)
 }
 
+/// Whether a document's text has what STAC metadata needs: its marker, asset templates, or an
+/// escaped ASCII character, which could spell them.
+fn may_hold_stac(bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    has_stac_marker(bytes)
+        || text.contains("\"asset_templates\"")
+        || text.match_indices("\\u00").any(|(i, _)| matches!(text.as_bytes().get(i + 4), Some(b'2'..=b'7')))
+}
+
 /// Checks declared asset credentials before any later metadata error can trigger a fallback.
 fn parse_document(bytes: &[u8], loc: &str) -> Result<Value> {
     let doc: Value = serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
@@ -2420,6 +2429,10 @@ fn probe(path: &str) -> Option<Result<Probe>> {
         Ok(b) => b,
         Err(e) => return Some(Err(e)),
     };
+    // The tree of a large GeoJSON document takes many times its size: none is built to find no STAC.
+    if !loc.is_local() && !may_hold_stac(&bytes) {
+        return Some(open_other(bytes, &loc));
+    }
     match parse_document(&bytes, &location) {
         Ok(v) if crate::stacta::is_stacta(&v) && kind(&v) == Some(Kind::Item) => {
             crate::stacta::Item::parse(&bytes, &location, path).map(|item| Ok(Probe::Stacta(Box::new(item))))
@@ -2433,22 +2446,25 @@ fn probe(path: &str) -> Option<Result<Probe>> {
             Some(Err(Error::InvalidArgument(format!("STAC: invalid remote JSON document; GDAL pointer fallback is disabled ({error})"))))
         }
         _ if loc.is_local() => None,
-        _ => {
-            // Reuse the closed-map XML inspection so long prologs, case variants and
-            // malformed roots cannot spill a remote VRT into the file-enabled GDAL opener.
-            if crate::drivers::vector::citygml::is_xml_prefix(&bytes) {
-                let inspected = crate::drivers::vector::citygml::decode_xml(&bytes)
-                    .and_then(|text| crate::catalog::virtual_bytes(text.as_bytes(), &loc.file_name()));
-                match inspected {
-                    Ok(None) => {}
-                    Ok(Some(_)) => return Some(Err(Error::InvalidArgument("STAC: remote VRT content requires a .vrt location".into()))),
-                    Err(error) if error.is_resource_refusal() => return Some(Err(error)),
-                    Err(error) => return Some(Err(Error::InvalidArgument(format!("STAC: remote XML document refused ({error})")))),
-                }
-            }
-            Some(crate::memory::open_bytes(bytes, &loc.file_name()).map(|ds| Probe::Other(Box::new(ds))))
+        _ => Some(open_other(bytes, &loc)),
+    }
+}
+
+/// Opens a remote document that is not STAC metadata by its content.
+fn open_other(bytes: Vec<u8>, loc: &crate::vfs::Location) -> Result<Probe> {
+    // Reuse the closed-map XML inspection so long prologs, case variants and
+    // malformed roots cannot spill a remote VRT into the file-enabled GDAL opener.
+    if crate::drivers::vector::citygml::is_xml_prefix(&bytes) {
+        let inspected = crate::drivers::vector::citygml::decode_xml(&bytes)
+            .and_then(|text| crate::catalog::virtual_bytes(text.as_bytes(), &loc.file_name()));
+        match inspected {
+            Ok(None) => {}
+            Ok(Some(_)) => return Err(Error::InvalidArgument("STAC: remote VRT content requires a .vrt location".into())),
+            Err(error) if error.is_resource_refusal() => return Err(error),
+            Err(error) => return Err(Error::InvalidArgument(format!("STAC: remote XML document refused ({error})"))),
         }
     }
+    crate::memory::open_bytes(bytes, &loc.file_name()).map(|ds| Probe::Other(Box::new(ds)))
 }
 
 /// The footprints layer of a STAC document.
@@ -3785,6 +3801,7 @@ mod tests {
                 escaped["assets"]["public"] = json!({"href": format!("{catalog}/public.tif")});
                 let escaped = serde_json::to_string(&escaped).unwrap().replace("stac_version", "\\u0073tac_version");
                 assert!(!has_stac_marker(escaped.as_bytes()));
+                assert!(may_hold_stac(escaped.as_bytes()));
                 assert!(matches!(parse_document(escaped.as_bytes(), &item), Err(Error::InvalidArgument(_))));
                 for asset in ["data", "vsi", "zip"] {
                     let name = format!("STAC:\"{item}\":{asset}");

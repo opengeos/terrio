@@ -440,8 +440,8 @@ impl Array {
     /// array is open, as zarrita keeps them: a later window, or a strip of a window, in the same
     /// shard fetches only its inner chunks. It is read again when the shard has changed since
     /// (`stamp`, [`Node::stamp`]); with no stamp (a shard changed less than the store's settle
-    /// time ago) the index the array has is used as it is: indexes are each array's own, never
-    /// shared. `None` when the shard is missing.
+    /// time ago) the index the array has is used as it is: indexes are each array's own, shared
+    /// with its clones alone. `None` when the shard is missing.
     fn shard_index(&self, key: &str, count: usize, range: Range, stamp: Option<u64>) -> Result<Option<ShardIndex>> {
         let want = stamp.unwrap_or(0);
         if let Some(index) = self.cached_shard_index(key, stamp) {
@@ -3426,8 +3426,9 @@ impl ZarrSource {
 }
 
 impl crate::cog::WindowSource for ZarrSource {
-    /// A store's reader is opened again by its name, but for an Icechunk repository, whose branch may
-    /// have moved to another commit: its clones read the commit it was opened at.
+    /// A local store's reader is opened again by its name. The clones of a store on a server share
+    /// the shard indexes and the decoded chunks it has fetched, and those of an Icechunk repository,
+    /// whose branch may have moved to another commit, read the commit it was opened at.
     fn shared_clone(&self) -> Option<Box<dyn crate::cog::WindowSource>> {
         self.clones_pin_open_file().then(|| {
             Box::new(Self { levels: self.levels.clone(), lists_subdatasets: self.lists_subdatasets, redaction: self.redaction.clone() })
@@ -3436,7 +3437,8 @@ impl crate::cog::WindowSource for ZarrSource {
     }
 
     fn clones_pin_open_file(&self) -> bool {
-        self.levels[0].array.node.in_repository()
+        let node = &self.levels[0].array.node;
+        node.in_repository() || node.is_served()
     }
 
     fn overviews(&self) -> Vec<(usize, usize)> {
@@ -3476,6 +3478,18 @@ impl crate::cog::WindowSource for ZarrSource {
         .copied()?;
         let rows = l.array.shape[l.yd];
         (h > 0 && (!l.south_up || rows.is_multiple_of(h))).then_some(h)
+    }
+
+    fn block_alignment(&mut self) -> Option<(usize, usize)> {
+        let h = self.row_alignment()?;
+        let l = &self.levels[0];
+        let p = &l.array.pipeline;
+        let w = match &p.shard {
+            Some(shard) if p.codecs.is_empty() => shard.chunks.get(l.xd),
+            _ => l.array.chunks.get(l.xd),
+        }
+        .copied()?;
+        (w > 0).then_some((w, h))
     }
 
     /// The directory of a local store, which an output inside it would replace; remote stores

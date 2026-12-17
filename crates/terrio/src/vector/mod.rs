@@ -572,6 +572,27 @@ mod tests {
         assert_eq!(out.crs_epsg(), Some(4326));
     }
 
+    /// Room left for vertices that never come would stay allocated as long as the layer.
+    #[test]
+    fn geojson_and_wkt_leave_no_spare_room_in_coordinate_lists() {
+        use crate::drivers::vector::{geojson, wkt};
+        // 17 vertices and the closing one: lists that double hold room for 32.
+        let points: Vec<_> = (0..18).map(|i| [i % 17, (i % 17) * (i % 17)]).collect();
+        let text = points.iter().map(|[x, y]| format!("{x} {y}")).collect::<Vec<_>>().join(",");
+        let json = |kind: &str, coordinates| geojson::geometry(&serde_json::json!({"type": kind, "coordinates": coordinates}));
+        for (format, line, polygon) in [
+            ("GeoJSON", json("LineString", serde_json::json!(points)), json("Polygon", serde_json::json!([points]))),
+            ("WKT", wkt::parse(&format!("LINESTRING ({text})")), wkt::parse(&format!("POLYGON (({text}))"))),
+        ] {
+            let (Some(Geometry::LineString(line)), Some(Geometry::Polygon { exterior, .. })) = (line, polygon) else {
+                panic!("{format}: not a line and a polygon");
+            };
+            assert_eq!((line.len(), line.capacity()), (18, 18), "{format} line");
+            // The closing vertex is dropped once the list is read.
+            assert_eq!((exterior.len(), exterior.0.capacity()), (17, 18), "{format} ring");
+        }
+    }
+
     #[test]
     fn opening_rings_keeps_consecutive_closing_vertices() {
         let a = Coord::xyz(0., 0., 0.);

@@ -61,7 +61,7 @@ macro_rules! cast {
 cast!(u8, i8, u16, i16, u32, i32, u64, i64, f32, f64);
 
 /// A type of floating-point reads: `f32` or `f64`.
-pub(crate) trait Float: Cast {
+pub(crate) trait Float: Cast + bytemuck::Pod {
     /// The value of invalid pixels.
     const NAN: Self;
     /// A sample converted to this type.

@@ -7,6 +7,7 @@ the cube's grid.
 
 import contextlib
 import copy
+import importlib
 import os
 import re
 import signal
@@ -30,6 +31,26 @@ import terrio.xarray as txr  # noqa: E402
 from terrio import _terrio  # noqa: E402
 from terrio.xarray import _io, _stac  # noqa: E402
 from terrio.xarray.exceptions import NoDataInBounds  # noqa: E402
+
+
+def _imports(module):
+    """Whether a module imports, so that xarray can use it.
+
+    Args:
+        module: The module's name.
+
+    Returns:
+        bool: True when it imports.
+    """
+    try:
+        importlib.import_module(module)
+    except Exception:  # an install that does not load counts as none
+        return False
+    return True
+
+
+# xarray writes NetCDF through one of these; none is a terrio dependency.
+HAS_NETCDF_WRITER = any(_imports(m) for m in ("netCDF4", "h5netcdf", "scipy.io"))
 
 SIZE = 200
 TILE = 64
@@ -635,6 +656,21 @@ def test_an_assets_own_crs_overrides_the_items(items):
     assert _stac._entry(item, "red", asset).crs == "EPSG:32631"
 
 
+def _written_and_read_back(ds, path):
+    """Writes a cube to NetCDF and checks the pixels read back, or skips the test without a writer.
+
+    Args:
+        ds: The cube, with a `red` variable.
+        path: The file to write.
+    """
+    if not HAS_NETCDF_WRITER:
+        # The checks before the write have run: the test is skipped from here.
+        pytest.skip("writing NetCDF needs netCDF4, h5netcdf or scipy")
+    ds.to_netcdf(path)
+    with xr.open_dataset(path) as back:
+        np.testing.assert_array_equal(back.red.values, ds.red.values)
+
+
 def test_a_masked_cube_without_nodata_keeps_its_nans_when_written(items, tmp_path):
     for name, _, col, row in ITEMS:
         path = tmp_path / f"{name}_red.tif"
@@ -648,9 +684,7 @@ def test_a_masked_cube_without_nodata_keeps_its_nans_when_written(items, tmp_pat
     ds = txr.open_stac(bare, ["red"], masked=True)
     assert "dtype" not in ds.red.encoding and "_FillValue" not in ds.red.encoding
     out = tmp_path / "out.nc"
-    ds.drop_vars("spatial_ref").to_netcdf(out)
-    with xr.open_dataset(out) as back:
-        np.testing.assert_array_equal(back.red.values, ds.red.values)
+    _written_and_read_back(ds.drop_vars("spatial_ref"), out)
 
 
 def test_datetimes_keep_nine_fraction_digits_with_any_offset():
@@ -678,22 +712,21 @@ def test_an_asset_with_a_null_crs_does_not_inherit_its_items(items):
 def test_items_with_different_nodata_or_scales_are_written_as_floats(items, tmp_path):
     _bands(items, "red", nodata=0, scale=0.25)
     items[1]["assets"]["red"]["raster:bands"] = [{"nodata": 7, "scale": 0.25}]
+    # Written last: without a NetCDF writer, the first write skips the rest of the test.
+    written = []
     for kwargs in ({"masked": True}, {"mask_and_scale": True}):
         ds = txr.open_stac(items, ["red"], **kwargs)
         assert not {"dtype", "_FillValue", "scale_factor"} & set(ds.red.encoding)
-        out = tmp_path / f"{len(kwargs)}{sorted(kwargs)[0]}.nc"
-        ds.drop_vars("spatial_ref").to_netcdf(out)
-        with xr.open_dataset(out) as back:
-            np.testing.assert_array_equal(back.red.values, ds.red.values)
+        written.append((ds, tmp_path / f"{len(kwargs)}{sorted(kwargs)[0]}.nc"))
     # A scale alone that differs: the masked cube is packed, the scaled one is not.
     _bands(items, "red", nodata=0, scale=0.25)
     items[2]["assets"]["red"]["raster:bands"] = [{"nodata": 0, "scale": 0.5}]
     assert txr.open_stac(items, ["red"], masked=True).red.encoding["_FillValue"] == 0
     ds = txr.open_stac(items, ["red"], mask_and_scale=True)
     assert not {"dtype", "_FillValue", "scale_factor"} & set(ds.red.encoding)
-    ds.drop_vars("spatial_ref").to_netcdf(tmp_path / "scale.nc")
-    with xr.open_dataset(tmp_path / "scale.nc") as back:
-        np.testing.assert_array_equal(back.red.values, ds.red.values)
+    written.append((ds, tmp_path / "scale.nc"))
+    for ds, out in written:
+        _written_and_read_back(ds.drop_vars("spatial_ref"), out)
 
 
 def test_an_asset_with_its_own_crs_takes_none_of_its_items_grid(items):
@@ -1006,9 +1039,7 @@ def test_a_masked_cube_with_reprojected_items_is_written_and_read_back(
     packed = nodata is None
     assert ("_FillValue" in ds.red.encoding) == packed
     assert bool((ds.red == 0).any()) != packed
-    ds.to_netcdf(tmp_path / "cube.nc")
-    with xr.open_dataset(tmp_path / "cube.nc") as back:
-        np.testing.assert_array_equal(back.red, ds.red)
+    _written_and_read_back(ds, tmp_path / "cube.nc")
 
 
 WORLD = ("EPSG:4326", Affine(1.8, 0.0, -180.0, 0.0, -0.9, 90.0))

@@ -114,14 +114,8 @@ fn serve(root: PathBuf) -> (String, Counter) {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(c.delay_ms.load(Ordering::SeqCst)));
                 let path = first.split_whitespace().nth(1).unwrap_or("/").split('?').next().unwrap().trim_start_matches('/').to_string();
-                // Answered (or dropped) when this guard goes.
-                struct Done(Arc<AtomicU64>);
-                impl Drop for Done {
-                    fn drop(&mut self) {
-                        self.0.fetch_sub(1, Ordering::SeqCst);
-                    }
-                }
-                let _done = Done(c.in_flight.clone());
+                // Done before any answer: a client that has one may make its next request at once.
+                c.in_flight.fetch_sub(1, Ordering::SeqCst);
                 // Ended when it is answered: a request made after the answer starts later.
                 c.spans.lock().unwrap().push((path.clone(), started, std::time::Instant::now()));
                 c.paths.lock().unwrap().push(path.clone());
@@ -488,6 +482,8 @@ fn remote_chunks_are_fetched_more_at_once_than_cores() {
     // The server answers once 24 requests are in flight (or after 10 s): on the pool's 2
     // threads, at most 2 would be.
     counter.hold_for.store(24, Ordering::SeqCst);
+    // Then 50 ms more, so that any requests past the limit of 32 are in flight too.
+    counter.delay_ms.store(50, Ordering::SeqCst);
     let bands: Vec<usize> = (1..=40).collect();
     let w = r.read_window(Window::new(0, 0, 16, 16), &WindowOptions { bands, overview: None }).unwrap();
     assert_eq!(counter.take().0, 40);
@@ -914,6 +910,25 @@ fn write_u16_shard(dir: &Path, name: &str, side: usize, inner: usize) -> impl Fn
     value
 }
 
+/// A language binding reads with clones when reads overlap: an index is fetched once for all of them.
+#[test]
+fn overlapping_reads_share_the_shard_indexes() {
+    let dir = tempfile::tempdir().unwrap();
+    let value = write_u16_shard(dir.path(), "a", 256, 64);
+    let (url, counter) = serve(dir.path().to_path_buf());
+    let mut raster = terrio::open_raster_lazy(&format!("ZARR:\"{url}/w.zarr\":/a")).unwrap();
+    let mut clone = raster.try_clone_pinned().expect("a clone of the open store");
+    counter.take();
+    let read = |r: &mut terrio::LazyRaster, x: usize| {
+        let w = r.read_window(Window::new(x, 0, 32, 32), &WindowOptions::default()).unwrap();
+        assert_eq!(w.raster.get(0, 5, 9), value(5, x + 9) as f64);
+        counter.take().0
+    };
+    assert_eq!(read(&mut raster, 0), 2, "the index, then the chunk");
+    assert_eq!(read(&mut clone, 128), 1, "the chunk alone");
+    assert_eq!(read(&mut clone, 32), 0, "the rest of a chunk the raster read a part of");
+}
+
 /// The first MiB fetched with a shard's index is used even when a run of inner chunks goes past
 /// it (9 inner chunks of 288 KiB: the second run starts inside the first MiB): only the rest of
 /// the run is fetched, so the read takes the bytes of the shard once, as without the first MiB.
@@ -954,6 +969,34 @@ fn a_failed_shard_start_request_does_not_fail_the_read() {
     // The failed request, the index and one run of all the inner chunks.
     assert_eq!(requests, 3);
     assert_eq!(bytes, (256 * 256 * 2 + 64 * 16 + 4) as u64);
+}
+
+/// A store copied to a store of smaller chunks requests each of its chunks once, where strips of
+/// 512 rows would request those of 2048 rows several times: for an array that is not a whole
+/// number of chunks, of two bands, and the copy holds its pixels and georeferencing. Only the
+/// first chunk of a band may be requested twice: the header is read from a pixel of it.
+#[test]
+fn a_store_copied_to_smaller_chunks_is_read_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let ds = raster(5000, 2500, 2);
+    write_zarr(dir.path(), "s.zarr", &ds, &[("FORMAT", "ZARR_V3"), ("BLOCKSIZE", "1,2048,2048")]);
+    let (url, counter) = serve(dir.path().to_path_buf());
+    let mut r = terrio::open_raster_lazy(&format!("{url}/s.zarr")).unwrap();
+    counter.take_paths();
+    let copy = dir.path().join("copy.zarr");
+    let options = RasterWriteOptions { creation_options: vec![("BLOCKSIZE".into(), "1,512,512".into())], ..Default::default() };
+    r.write(copy.to_str().unwrap(), &options).unwrap();
+    let (first, mut others): (Vec<_>, Vec<_>) =
+        counter.take_paths().into_iter().filter(|p| p.contains("/c/")).partition(|p| p.ends_with("/0/0"));
+    assert!((2..=4).contains(&first.len()), "{first:?}");
+    let requests = others.len();
+    others.sort();
+    others.dedup();
+    assert_eq!((others.len(), requests), (10, 10));
+    let copied = terrio::open_raster(copy.to_str().unwrap()).unwrap();
+    assert!(copied.raster.data.to_f64_vec() == ds.raster.data.to_f64_vec(), "the copy differs");
+    assert_eq!(copied.geo_transform(), ds.geo_transform());
+    assert_eq!(copied.raster.crs.epsg, ds.raster.crs.epsg);
 }
 
 /// A server that ignores `Range` and answers 200 with the whole object, asked for the first MiB

@@ -602,16 +602,8 @@ impl RasterCatalog {
         for entry in entries {
             let resampling = self.options.resampling.unwrap_or_default();
             let (tile, detected_alpha) = self.source(&entry.location)?;
-            let tile_gt = tile.geo_transform();
-            let corners =
-                [(0.0, 0.0), (tile.width() as f64, 0.0), (0.0, tile.height() as f64), (tile.width() as f64, tile.height() as f64)]
-                    .map(|(x, y)| apply_gt(&tile_gt, x, y));
-            let footprint = (
-                corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min),
-                corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min),
-                corners.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max),
-                corners.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max),
-            );
+            let e = tile.extent();
+            let footprint = (e.x_min, e.y_min, e.x_max, e.y_max);
             let same_crs = tile.crs().same_as(&srs) || tile.crs().is_unknown() || srs.is_unknown();
             // A densified envelope conservatively bounds transformed tile edges. If a
             // forward transform crosses its valid domain, keep the whole request and
