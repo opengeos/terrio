@@ -213,7 +213,7 @@ impl TrRast {
 
     pub fn crs_info(&self) -> savvy::Result<Sexp> {
         let srs = self.srs()?;
-        srs_to_sexp(&srs)
+        srs_to_sexp(&srs, None)
     }
 
     // Copy-on-modify CRS override without materializing lazy rasters.
@@ -365,8 +365,8 @@ impl TrRast {
 #[savvy]
 pub fn tr_parse_crs_impl(crs: &str) -> savvy::Result<Sexp> {
     if crs.trim().is_empty() {
-        return srs_to_sexp(&SpatialRef::default());
+        return srs_to_sexp(&SpatialRef::default(), None);
     }
     let srs = SpatialRef::parse(crs).map_err(to_err)?;
-    srs_to_sexp(&srs)
+    srs_to_sexp(&srs, Some(crs))
 }

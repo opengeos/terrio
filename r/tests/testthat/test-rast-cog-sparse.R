@@ -138,4 +138,10 @@ test_that("a CRS from a PROJ string does not print as unknown", {
   r <- tr_rast(matrix(1, 2, 2), ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "+proj=utm +zone=33 +datum=WGS84")
   out_r <- paste(capture.output(print(r)), collapse = "\n")
   expect_false(grepl("unknown", out_r, ignore.case = TRUE))
+  expect_match(out_r, "coord. ref.: custom CRS", fixed = TRUE)
+  expect_false(grepl("(none)", out_r, fixed = TRUE))
+})
+
+test_that("tr_crs of OGC:CRS84 keeps longitude first in its axes", {
+  expect_identical(tr_crs("OGC:CRS84")$axes$abbrev[1L], "Lon")
 })

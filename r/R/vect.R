@@ -425,7 +425,7 @@ print.terrio_vect <- function(x, ...) {
       ext[1L], ext[3L], ext[2L], ext[4L]
     ))
   }
-  crs_lbl <- .crs_label(crs, "(none)")
+  crs_lbl <- if (isTRUE(crs$is_empty)) "(none)" else .crs_label(crs, "custom CRS")
   cat(sprintf("  coord. ref.: %s\n", crs_lbl))
   if (length(fnames)) {
     shown <- if (length(fnames) > 8L) c(fnames[1:8], "...") else fnames

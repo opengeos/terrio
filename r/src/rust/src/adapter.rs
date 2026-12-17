@@ -89,8 +89,8 @@ fn axes_to_data_frame(axes: &[AxisInfo]) -> savvy::Result<OwnedListSexp> {
     Ok(df)
 }
 
-pub fn srs_to_sexp(srs: &SpatialRef) -> savvy::Result<Sexp> {
-    let c = srs.summary(None);
+pub fn srs_to_sexp(srs: &SpatialRef, definition: Option<&str>) -> savvy::Result<Sexp> {
+    let c = srs.summary(definition);
     let mut out = OwnedListSexp::new(10, true)?;
     out.set_name_and_value(0, "name", str_scalar(c.name.as_deref())?)?;
     out.set_name_and_value(1, "wkt", str_scalar(c.wkt.as_deref())?)?;

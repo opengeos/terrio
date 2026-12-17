@@ -262,7 +262,7 @@ print.terrio_rast <- function(x, ...) {
     "  extent     : %.6g, %.6g, %.6g, %.6g  (xmin, ymin, xmax, ymax)\n",
     ext[1L], ext[3L], ext[2L], ext[4L]
   ))
-  crs_lbl <- .crs_label(crs, "(none)")
+  crs_lbl <- if (isTRUE(crs$is_empty)) "(none)" else .crs_label(crs, "custom CRS")
   cat(sprintf("  coord. ref.: %s\n", crs_lbl))
   shown_names <- if (length(bnames) > 6L) c(bnames[1:6], "...") else bnames
   cat(sprintf("  names      : %s\n", paste(shown_names, collapse = ", ")))
