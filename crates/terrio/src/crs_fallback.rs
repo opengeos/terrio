@@ -4,8 +4,8 @@
 //! The CRS questions terrio answers with wbprojection when it is built with the `crs-fallback`
 //! feature (the default), and with terrio-crs's EPSG registry alone without it. Builds without the
 //! feature write no GDAL-style WKT generated from a CRS's parameters (the stored WKT instead) and
-//! no CF grid-mapping parameters in netCDF files, for any CRS (only its WKT, as `crs_wkt` and
-//! `spatial_ref`, beside `long_name`); they identify no EPSG code loosely from WKT or PROJ strings the registry does
+//! no CF grid-mapping parameters in netCDF files but a rotated pole's (other CRSs only as WKT,
+//! `crs_wkt` and `spatial_ref`, beside `long_name`); they identify no EPSG code loosely from WKT or PROJ strings the registry does
 //! not match, and compute no projection only wbprojection implements.
 
 use crate::crs::SpatialRef;

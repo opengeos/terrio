@@ -151,8 +151,8 @@ webp = ["dep:image-webp", "dep:webp-rust", "tiff/webp"]
 ## The CRS fallback, wbprojection: projection methods terrio-crs does not implement, GDAL-style
 ## WKT and netCDF CF grid mappings built from a CRS's parameters, and loose EPSG identification
 ## of WKT and PROJ strings. Without it, terrio-crs's EPSG registry alone: the stored WKT is
-## written, and netCDF files carry every CRS as WKT (`crs_wkt`, `spatial_ref`), without CF
-## grid-mapping parameters.
+## written, and netCDF files carry CRSs other than rotated poles as WKT (`crs_wkt`,
+## `spatial_ref`), without CF grid-mapping parameters.
 crs-fallback = ["dep:wbprojection", "terrio-crs/wbprojection-fallback"]
 ## Point clouds: LAS, LAZ, COPC, EPT, E57, PLY (the `pointcloud` module).
 pointcloud = ["dep:laz", "dep:e57", "dep:delaunator"]
