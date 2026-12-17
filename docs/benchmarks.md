@@ -1127,7 +1127,9 @@ Results from before this change are not comparable with later ones for local mul
 it changes both tools' baselines. In one process, a repeated window read through `terrio.rio`
 or `terrio.open_raster` costs 0.02 to 0.2 ms besides the reader. GeoParquet's `where` took 1.2 to
 2.6 times the Rust time, but the first `pyarrow.table()` of a process imports pandas (about 110 ms
-here); a second `pyarrow.table(terrio.sql(...))` took 57 ms against the Rust read's 68. Whole Zarr
+here); a second `pyarrow.table(terrio.sql(...))` took 57 ms against the Rust read's 68. A `where`
+case now warms up with its own read, so that import and the first SQL query fall in `init`, not in
+the read (8 million polygons, 4,000 rows: read 1.10 → 0.88 s, `init` 9 → 182 ms, medians of 6). Whole Zarr
 arrays took 0.49 to 0.77 times the Rust time in Python: for `v2_blosc_lz4_shuffle` (25 against
 51 ms), with transparent huge pages disabled for the Python process it took the Rust time (49 to
 51 ms), so there a Rust caller of `LazyRaster` gets slower page faults under the `madvise`

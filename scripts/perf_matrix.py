@@ -981,7 +981,9 @@ class GeoParquet:
             items = [lambda p: read(p, where=cls.WHERE)]
         else:
             items = [lambda p: read(p)]
-        warm = (open_, lambda p: read(p))
+        # A `where` warms up with its own read: terrio's is its SQL, whose first table (and
+        # pyarrow's import of pandas, about 110 ms) would otherwise fall in the timed read.
+        warm = (open_, items[0] if access == "where" else lambda p: read(p))
         return open_, items, table_checksum, warm
 
 
