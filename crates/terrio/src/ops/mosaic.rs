@@ -416,7 +416,9 @@ fn source_read<'a>(
 }
 
 /// Allocates a unique sibling staging path preserving `dst`'s extension so an existing GeoTIFF or
-/// COG is only replaced after the strip writer finishes cleanly.
+/// COG is only replaced after the strip writer finishes cleanly. `None` for anything but a regular
+/// file: a link, which a rename would replace rather than the file it names, is left to the
+/// strip writer, which replaces that file.
 fn sibling_stage_path(dst: &str, options: &crate::RasterWriteOptions) -> Option<String> {
     let driver = options.driver.or_else(|| crate::formats::RasterDriver::for_extension(dst));
     if !matches!(driver, Some(crate::formats::RasterDriver::GTiff | crate::formats::RasterDriver::Cog)) {
@@ -425,7 +427,7 @@ fn sibling_stage_path(dst: &str, options: &crate::RasterWriteOptions) -> Option<
     let crate::vfs::Location::Local(dst_path) = crate::vfs::Location::parse(dst) else {
         return None;
     };
-    if !dst_path.exists() {
+    if !std::fs::symlink_metadata(&dst_path).is_ok_and(|m| m.is_file()) {
         return None;
     }
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1246,19 +1248,34 @@ mod tests {
             assert_eq!(mode, 0o600, "staged replacement must preserve destination permissions");
         }
 
+        // A link to an output stays one, and the file it names, in another folder, is replaced.
+        #[cfg(unix)]
+        let linked = {
+            let real = dir.path().join("real");
+            std::fs::create_dir(&real).unwrap();
+            let (file, link) = (real.join("out.tif"), dir.path().join("link.tif"));
+            std::fs::copy(&src_path, &file).unwrap();
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            resampled_in_strips(&vrt, &sources, &mut lazy, link.to_str().unwrap(), &Default::default(), 2).unwrap();
+            assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+            assert_eq!(std::fs::read(&file).unwrap(), std::fs::read(&out_path).unwrap());
+            Some((real, link.to_string_lossy().into_owned()))
+        };
+        #[cfg(not(unix))]
+        let linked: Option<(std::path::PathBuf, String)> = None;
+
         // Trigger a deterministic source read failure after StripWriter::create and verify the
         // existing output GeoTIFF on disk is preserved unchanged with no leftover staged files.
         let existing_bytes = std::fs::read(&out_path).unwrap();
         let mut failing_vrt = vrt.clone();
         failing_vrt.bands[0].sources[0].band = 99;
-        let res = resampled_in_strips(&failing_vrt, &sources, &mut lazy, &out_path, &Default::default(), 2);
-        assert!(res.is_err(), "expected out-of-range source band read to fail");
-        assert_eq!(std::fs::read(&out_path).unwrap(), existing_bytes, "existing output must be preserved on error");
-        let staged_leftovers: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().contains(".terrio-stage-"))
-            .collect();
-        assert!(staged_leftovers.is_empty(), "staged files must be removed on failure: {staged_leftovers:?}");
+        let files = |dir: &std::path::Path| std::fs::read_dir(dir).unwrap().count();
+        for (folder, out) in linked.into_iter().chain([(dir.path().to_path_buf(), out_path)]) {
+            let before = files(&folder);
+            let res = resampled_in_strips(&failing_vrt, &sources, &mut lazy, &out, &Default::default(), 2);
+            assert!(res.is_err(), "expected out-of-range source band read to fail");
+            assert_eq!(std::fs::read(&out).unwrap(), existing_bytes, "existing output must be preserved on error");
+            assert_eq!(files(&folder), before, "staged files must be removed on failure");
+        }
     }
 }
