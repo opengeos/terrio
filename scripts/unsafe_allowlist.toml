@@ -78,9 +78,9 @@ origin = "added"
 reason = "Windows RPF frame identity: GetFileInformationByHandle on an owned live file handle into a correctly sized initialized output, with its return value checked"
 
 [files."crates/terrio/src/par.rs"]
-count = 8
+count = 9
 origin = "added"
-reason = "native module: pthread_atfork registration (1), pool publication (5, one reading the started pool without starting it, for #1302), held-back jobs (2); lines 225; 147, 154, 202, 204, 208; 265, 285"
+reason = "native module: pthread_atfork registration (1), pool publication (5, one reading the started pool without starting it, for #1302), held-back jobs (2); lines 225; 147, 154, 202, 204, 208; 265, 285; and helped (1, #2044): a borrowed closure lent to queued jobs as 'static, taken back, with the jobs in it waited for, before the call returns or unwinds"
 
 [files."crates/terrio/src/vsi/sozip.rs"]
 count = 1
