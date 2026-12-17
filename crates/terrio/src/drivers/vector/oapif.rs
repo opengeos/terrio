@@ -693,9 +693,12 @@ impl Reader {
         let bytes = serde_json::to_vec(&doc).map_err(|_| limited("cannot assemble feature pages"))?;
         let (layer, lists) = super::geojson::with_list_types(|| super::geojson::parse(&bytes, &c.id));
         let mut layer = layer?;
+        // Fields the decoder typed as lists keep their lists: a scalar beside them is already one.
+        let mut kept = nested.clone();
+        kept.extend(lists.iter().flat_map(|(_, fields)| fields.iter().map(|(name, _)| name.clone())));
         self.list_types.extend(lists.into_iter().map(|(_, fields)| (layer.name.clone(), fields)));
-        apply_schema(&mut layer, &self.fields, doc["features"].as_array().unwrap(), &nested)?;
-        normalize_inferred_json(&mut layer, &self.fields, doc["features"].as_array().unwrap(), &nested);
+        apply_schema(&mut layer, &self.fields, doc["features"].as_array().unwrap(), &kept)?;
+        normalize_inferred_json(&mut layer, &self.fields, doc["features"].as_array().unwrap(), &kept);
         c.crs.apply_to_layer(&mut layer);
         if c.swap {
             for feature in &mut layer.features {
@@ -1224,6 +1227,18 @@ mod tests {
         assert_eq!(l.schema.fields()[i].field_type, FieldType::Json);
         let texts: Vec<_> = l.features.iter().map(|f| f.attributes[i].clone()).collect();
         assert_eq!(texts, [r#""123""#, "[1,2]", r#""null""#, "x"].map(|t| FieldValue::Text(t.into())));
+        // A string beside lists of strings is a list of one string, with or without a schema.
+        for schema in [json!({"properties":{}}), json!({"properties":{"tags":{"type":["array","string"]}}})] {
+            let mut r = at_schema(schema);
+            let values = [json!(["a"]), json!("123")];
+            accept(&mut r, page(values.iter().enumerate().map(|(i, v)| feature(json!(i), json!({"tags":v}))).collect(), None));
+            let ds = r.finish().unwrap();
+            let l = &ds.layers[0];
+            let i = l.schema.field_index("tags").unwrap();
+            assert_eq!(ds.list_types[&l.name]["tags"].field_type, crate::ops::vector_schema::OgrFieldType::StringList);
+            let texts: Vec<_> = l.features.iter().map(|f| f.attributes[i].clone()).collect();
+            assert_eq!(texts, [r#"["a"]"#, r#"["123"]"#].map(|t| FieldValue::Text(t.into())));
+        }
     }
     #[test]
     fn schema_strings_preserve_mixed_text_dates_and_times_without_stringifying_numbers() {

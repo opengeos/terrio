@@ -953,7 +953,9 @@ holds each value as a JSON array of its type, converted as GDAL converts it (a s
 list of one, a boolean in a number list 0 or 1), and `VectorDataset.ogr_type` (Rust),
 the streamed layers' `ogr_type`, `export-schema`, and the `list_types` of Python's
 `VectorDataset` and `Layer` (JavaScript: the dataset's `listTypes`, by layer, then field, such as
-`{ roads: { lanes: "IntegerList", flags: "IntegerList(Boolean)" } }`) report its OGR type. The
+`{ roads: { lanes: "IntegerList", flags: "IntegerList(Boolean)" } }`) report its OGR type. In
+Python and JavaScript, the layers of a dataset read from a file and their `to_crs` keep these types;
+a layer or dataset made by another operation, such as a SQL query, can report none. The
 types and values are GDAL 3.13.2's, except that the reals of a string list are written as terrio
 formats reals, not as the file spells them. OGC API Features properties holding arrays of
 scalars are typed the same way, as GDAL's OAPIF driver types them, whether or not the
