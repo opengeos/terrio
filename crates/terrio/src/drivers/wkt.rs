@@ -10,7 +10,9 @@
 //! the EPSG names and authority codes for the common datums and GDAL's projection names.
 
 use crate::crs::SpatialRef;
+#[cfg(feature = "crs-fallback")]
 use std::fmt::Write as _;
+#[cfg(feature = "crs-fallback")]
 use wbprojection::ProjectionKind as K;
 
 /// `(registry datum name, WKT datum name, datum code, geographic CRS name, geographic CRS code,
@@ -65,14 +67,19 @@ pub(crate) fn gdal_wkt(crs: &SpatialRef) -> Option<String> {
             return Some(wkt1);
         }
     }
+    // Built from the CRS's parameters with the `crs-fallback` feature; the stored WKT without it.
+    #[cfg(feature = "crs-fallback")]
     let built = match crs.epsg {
         Some(code) => wbprojection::Crs::from_epsg(code).ok().and_then(|c| build(&c, Some(code))),
         None => crs.to_wbp().ok().and_then(|c| build(&c, None)),
     };
+    #[cfg(not(feature = "crs-fallback"))]
+    let built = None;
     built.or_else(|| crs.to_file_wkt())
 }
 
 /// Builds the WKT of a CRS from its parameters, with its EPSG code when it has one.
+#[cfg(feature = "crs-fallback")]
 fn build(c: &wbprojection::Crs, code: Option<u32>) -> Option<String> {
     let info = code.and_then(wbprojection::epsg::epsg_info);
     let name = code.and_then(|k| SpatialRef::from_epsg(k).ok()).and_then(|s| s.name()).unwrap_or_else(|| c.name.clone());

@@ -310,7 +310,7 @@ fn set_crs(db: &impl Tables, layer: &mut Layer, srs_id: i64) -> Result<()> {
     let def = t.get(row, "definition").and_then(Value::as_str).unwrap_or_default().trim();
     if org.eq_ignore_ascii_case("EPSG")
         && let Some(code) = t.get(row, "organization_coordsys_id").and_then(Value::as_i64).filter(|c| *c > 0)
-        && wbprojection::to_ogc_wkt(code as u32).is_ok()
+        && crate::crs_fallback::knows_epsg(code as u32)
     {
         layer.set_crs_epsg(Some(code as u32));
         return Ok(());

@@ -91,6 +91,7 @@ const BUILD: &str = if cfg!(feature = "threads") {
 const FEATURES: &[(&str, bool)] = &[
     ("avif", cfg!(feature = "avif")),
     ("cad", cfg!(feature = "cad")),
+    ("crs-fallback", cfg!(feature = "crs-fallback")),
     ("flatgeobuf", cfg!(feature = "flatgeobuf")),
     ("grib", cfg!(feature = "grib")),
     ("hecras", cfg!(feature = "hecras")),

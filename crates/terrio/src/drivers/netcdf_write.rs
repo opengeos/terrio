@@ -282,7 +282,6 @@ fn encode_value(t: DataType, v: f64) -> Option<Vec<u8>> {
 /// The CF grid mapping of a CRS: the variable name (GDAL names it after the mapping, `crs` for
 /// geographic CRSs and those without a CF mapping) and its attributes.
 fn grid_mapping(s: &crate::crs::SpatialRef) -> (String, Vec<(String, Attr)>) {
-    use wbprojection::ProjectionKind as K;
     let mut attrs: Vec<(String, Attr)> = Vec::new();
     let d = |k: &str, v: f64| (k.to_string(), Attr::Doubles(vec![v]));
     let mut name = "crs".to_string();
@@ -301,97 +300,109 @@ fn grid_mapping(s: &crate::crs::SpatialRef) -> (String, Vec<(String, Attr)>) {
         attrs.push(("grid_mapping_name".into(), Attr::Text("rotated_latitude_longitude".into())));
         attrs.extend([d("grid_north_pole_latitude", lat), d("grid_north_pole_longitude", lon), d("north_pole_grid_longitude", o_lon)]);
         ellipsoid(&mut attrs, a, 1.0 - (1.0 - es).sqrt());
-    } else if let Ok(crs) = s.to_wbp() {
-        let p = crs.projection.params();
-        let (fe, fnn, lat0, lon0, k) = (p.false_easting, p.false_northing, p.lat0, p.lon0, p.scale);
-        let mapping: Option<(&str, Vec<(String, Attr)>)> = match &p.kind {
-            K::Geographic => Some(("latitude_longitude", vec![])),
-            K::TransverseMercator => Some((
-                "transverse_mercator",
-                vec![
-                    d("longitude_of_central_meridian", lon0),
-                    d("false_easting", fe),
-                    d("false_northing", fnn),
-                    d("latitude_of_projection_origin", lat0),
-                    d("scale_factor_at_central_meridian", k),
-                ],
-            )),
-            K::Utm { zone, south } => Some((
-                "transverse_mercator",
-                vec![
-                    d("longitude_of_central_meridian", -183.0 + 6.0 * *zone as f64),
-                    d("false_easting", 500000.0),
-                    d("false_northing", if *south { 10_000_000.0 } else { 0.0 }),
-                    d("latitude_of_projection_origin", 0.0),
-                    d("scale_factor_at_central_meridian", 0.9996),
-                ],
-            )),
-            K::Mercator | K::WebMercator => Some((
-                "mercator",
-                vec![
-                    d("longitude_of_projection_origin", lon0),
-                    d("false_easting", fe),
-                    d("false_northing", fnn),
-                    d("scale_factor_at_projection_origin", k),
-                ],
-            )),
-            K::LambertConformalConic { lat1, lat2 } => Some((
-                "lambert_conformal_conic",
-                vec![
-                    ("standard_parallel".into(), Attr::Doubles(lat2.map_or(vec![*lat1], |l2| vec![*lat1, l2]))),
-                    d("longitude_of_central_meridian", lon0),
-                    d("latitude_of_projection_origin", lat0),
-                    d("false_easting", fe),
-                    d("false_northing", fnn),
-                ],
-            )),
-            K::AlbersEqualAreaConic { lat1, lat2 } => Some((
-                "albers_conical_equal_area",
-                vec![
-                    ("standard_parallel".into(), Attr::Doubles(vec![*lat1, *lat2])),
-                    d("longitude_of_central_meridian", lon0),
-                    d("latitude_of_projection_origin", lat0),
-                    d("false_easting", fe),
-                    d("false_northing", fnn),
-                ],
-            )),
-            K::LambertAzimuthalEqualArea => Some((
-                "lambert_azimuthal_equal_area",
-                vec![
-                    d("longitude_of_projection_origin", lon0),
-                    d("latitude_of_projection_origin", lat0),
-                    d("false_easting", fe),
-                    d("false_northing", fnn),
-                ],
-            )),
-            K::PolarStereographic { north, lat_ts } => {
-                let mut v = vec![
-                    d("straight_vertical_longitude_from_pole", lon0),
-                    d("latitude_of_projection_origin", if *north { 90.0 } else { -90.0 }),
-                ];
-                match lat_ts {
-                    Some(ts) => v.push(d("standard_parallel", *ts)),
-                    None => v.push(d("scale_factor_at_projection_origin", k)),
-                }
-                v.extend([d("false_easting", fe), d("false_northing", fnn)]);
-                Some(("polar_stereographic", v))
-            }
-            K::Sinusoidal => {
-                Some(("sinusoidal", vec![d("longitude_of_central_meridian", lon0), d("false_easting", fe), d("false_northing", fnn)]))
-            }
-            _ => None,
-        };
-        if let Some((mapping, params)) = mapping {
-            attrs.push(("grid_mapping_name".into(), Attr::Text(mapping.into())));
-            attrs.extend(params);
-            if mapping != "latitude_longitude" {
-                name = mapping.to_string();
-            }
-        }
-        let e = &crs.datum.ellipsoid;
-        ellipsoid(&mut attrs, e.a, e.f);
     } else {
-        attrs.push(("long_name".into(), Attr::Text("CRS definition".into())));
+        // The CF mapping of the CRS's parameters, with the `crs-fallback` feature; without it, only
+        // the WKT attributes below.
+        #[cfg(feature = "crs-fallback")]
+        let mapped = if let Ok(crs) = s.to_wbp() {
+            use wbprojection::ProjectionKind as K;
+            let p = crs.projection.params();
+            let (fe, fnn, lat0, lon0, k) = (p.false_easting, p.false_northing, p.lat0, p.lon0, p.scale);
+            let mapping: Option<(&str, Vec<(String, Attr)>)> = match &p.kind {
+                K::Geographic => Some(("latitude_longitude", vec![])),
+                K::TransverseMercator => Some((
+                    "transverse_mercator",
+                    vec![
+                        d("longitude_of_central_meridian", lon0),
+                        d("false_easting", fe),
+                        d("false_northing", fnn),
+                        d("latitude_of_projection_origin", lat0),
+                        d("scale_factor_at_central_meridian", k),
+                    ],
+                )),
+                K::Utm { zone, south } => Some((
+                    "transverse_mercator",
+                    vec![
+                        d("longitude_of_central_meridian", -183.0 + 6.0 * *zone as f64),
+                        d("false_easting", 500000.0),
+                        d("false_northing", if *south { 10_000_000.0 } else { 0.0 }),
+                        d("latitude_of_projection_origin", 0.0),
+                        d("scale_factor_at_central_meridian", 0.9996),
+                    ],
+                )),
+                K::Mercator | K::WebMercator => Some((
+                    "mercator",
+                    vec![
+                        d("longitude_of_projection_origin", lon0),
+                        d("false_easting", fe),
+                        d("false_northing", fnn),
+                        d("scale_factor_at_projection_origin", k),
+                    ],
+                )),
+                K::LambertConformalConic { lat1, lat2 } => Some((
+                    "lambert_conformal_conic",
+                    vec![
+                        ("standard_parallel".into(), Attr::Doubles(lat2.map_or(vec![*lat1], |l2| vec![*lat1, l2]))),
+                        d("longitude_of_central_meridian", lon0),
+                        d("latitude_of_projection_origin", lat0),
+                        d("false_easting", fe),
+                        d("false_northing", fnn),
+                    ],
+                )),
+                K::AlbersEqualAreaConic { lat1, lat2 } => Some((
+                    "albers_conical_equal_area",
+                    vec![
+                        ("standard_parallel".into(), Attr::Doubles(vec![*lat1, *lat2])),
+                        d("longitude_of_central_meridian", lon0),
+                        d("latitude_of_projection_origin", lat0),
+                        d("false_easting", fe),
+                        d("false_northing", fnn),
+                    ],
+                )),
+                K::LambertAzimuthalEqualArea => Some((
+                    "lambert_azimuthal_equal_area",
+                    vec![
+                        d("longitude_of_projection_origin", lon0),
+                        d("latitude_of_projection_origin", lat0),
+                        d("false_easting", fe),
+                        d("false_northing", fnn),
+                    ],
+                )),
+                K::PolarStereographic { north, lat_ts } => {
+                    let mut v = vec![
+                        d("straight_vertical_longitude_from_pole", lon0),
+                        d("latitude_of_projection_origin", if *north { 90.0 } else { -90.0 }),
+                    ];
+                    match lat_ts {
+                        Some(ts) => v.push(d("standard_parallel", *ts)),
+                        None => v.push(d("scale_factor_at_projection_origin", k)),
+                    }
+                    v.extend([d("false_easting", fe), d("false_northing", fnn)]);
+                    Some(("polar_stereographic", v))
+                }
+                K::Sinusoidal => {
+                    Some(("sinusoidal", vec![d("longitude_of_central_meridian", lon0), d("false_easting", fe), d("false_northing", fnn)]))
+                }
+                _ => None,
+            };
+            if let Some((mapping, params)) = mapping {
+                attrs.push(("grid_mapping_name".into(), Attr::Text(mapping.into())));
+                attrs.extend(params);
+                if mapping != "latitude_longitude" {
+                    name = mapping.to_string();
+                }
+            }
+            let e = &crs.datum.ellipsoid;
+            ellipsoid(&mut attrs, e.a, e.f);
+            true
+        } else {
+            false
+        };
+        #[cfg(not(feature = "crs-fallback"))]
+        let mapped = false;
+        if !mapped {
+            attrs.push(("long_name".into(), Attr::Text("CRS definition".into())));
+        }
     }
     if let Some(wkt) = super::wkt::gdal_wkt(s).or_else(|| s.to_file_wkt()) {
         attrs.push(("crs_wkt".into(), Attr::Text(wkt.clone())));
@@ -970,6 +981,8 @@ mod tests {
     /// gets CF's polar stereographic grid mapping on that parallel, with the false northing of the
     /// pole: 200,000 m less ρF = 2,499,363.488 m for Petrels 1972 / Terre Adelie Polar
     /// Stereographic (IOGP Guidance Note 7-2).
+    /// (A CF grid mapping is built from a CRS's parameters with the `crs-fallback` feature.)
+    #[cfg(feature = "crs-fallback")]
     #[test]
     fn a_variant_c_polar_stereographic_crs_gets_the_grid_mapping_of_its_pole() {
         let (name, attrs) = grid_mapping(&crate::crs::SpatialRef::from_epsg(2985).unwrap());

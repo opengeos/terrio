@@ -454,6 +454,7 @@ impl SpatialRef {
         let core: terrio_crs::SpatialRef = self.into();
         core.with_esri().into()
     }
+    #[cfg(feature = "crs-fallback")]
     pub(crate) fn to_wbp(&self) -> Result<wbprojection::Crs> {
         self.as_core().to_wbp().map_err(Into::into)
     }
@@ -578,7 +579,7 @@ pub(crate) fn raster_crs_wkt(c: &crate::raster::CrsInfo) -> Option<String> {
     let Some(registry) = epsg_crs_info(code).wkt else { return c.wkt.clone() };
     // As a file's text, up to its first NUL (a tag padded with NULs is still the registry's WKT).
     let wkt = terrio_crs::until_nul(wkt);
-    let same = registry == wkt || wbprojection::to_ogc_wkt(code).is_ok_and(|generated| generated == wkt);
+    let same = registry == wkt || crate::crs_fallback::epsg_wkt(code).is_some_and(|generated| generated == wkt);
     if same { Some(registry) } else { c.wkt.clone() }
 }
 

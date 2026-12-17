@@ -566,13 +566,7 @@ pub(crate) fn crs_from_text(text: &str) -> Option<CrsInfo> {
         let head = text.split('[').next().unwrap_or_default().trim().to_ascii_uppercase();
         let projected = head.starts_with("PROJ");
         let geographic = head.starts_with("GEOG");
-        let registered = SpatialRef::from_epsg(code).ok().and_then(|r| r.to_wbp().ok());
-        let ok = registered.is_some_and(|r| {
-            let kind = &r.projection.params().kind;
-            let geocentric = matches!(kind, wbprojection::ProjectionKind::Geocentric | wbprojection::ProjectionKind::Vertical);
-            !geocentric && ((projected && !r.is_geographic()) || (geographic && r.is_geographic()) || (!projected && !geographic))
-        });
-        if !ok {
+        if !crate::crs_fallback::registered_kind_matches(code, projected, geographic) {
             s.epsg = None;
         }
     }
@@ -580,7 +574,7 @@ pub(crate) fn crs_from_text(text: &str) -> Option<CrsInfo> {
 }
 
 /// The EPSG code in the identifier that closes a WKT's outermost node.
-fn root_epsg(wkt: &str) -> Option<u32> {
+pub(crate) fn root_epsg(wkt: &str) -> Option<u32> {
     let body = wkt.trim_end().strip_suffix(']')?;
     for key in ["ID[\"EPSG\",", "AUTHORITY[\"EPSG\",\""] {
         if let Some(i) = body.rfind(key) {

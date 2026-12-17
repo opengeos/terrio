@@ -21,7 +21,7 @@ crate-type = ["staticlib", "lib"]
 doctest = false
 
 [features]
-default = ["zarr", "flatgeobuf", "tiles", "webp"]
+default = ["zarr", "flatgeobuf", "tiles", "webp", "crs-fallback"]
 # Pure-Rust Zarr v2/v3 and GeoZarr (adds only lz4_flex, WASM-safe).
 zarr = ["terrio/zarr"]
 # Hilbert spatial-indexed streaming vectors (pure Rust, WASM-safe).
@@ -30,6 +30,8 @@ flatgeobuf = ["terrio/flatgeobuf"]
 tiles = ["terrio/tiles"]
 # WebP rasters, WebP tiles and WebP-compressed GeoTIFFs (pure Rust, WASM-safe).
 webp = ["terrio/webp"]
+# The CRS fallback (wbprojection, pure Rust): GDAL-style WKT and loose EPSG identification.
+crs-fallback = ["terrio/crs-fallback"]
 
 [dependencies]
 savvy = "0.11.0"

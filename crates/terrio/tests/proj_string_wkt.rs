@@ -2,6 +2,8 @@
 //! writes, describe the same CRS (#124): terrio reading them gives terrio's coordinates for the
 //! PROJ string, for every projection terrio computes, with parameters other than the defaults.
 //! PROJ's and GDAL's reading of them is checked by `python/tests/test_crs_wkt.py`.
+// The PROJ-string cases need projection methods (Hammer, ...) only the CRS fallback implements.
+#![cfg_attr(not(feature = "crs-fallback"), allow(dead_code))]
 
 use terrio::crs::{SpatialRef, Transformer};
 use terrio::raster::RasterData;
@@ -108,6 +110,8 @@ fn distance(a: &[(f64, f64)], b: &[(f64, f64)]) -> f64 {
     a.iter().zip(b).map(|(p, q)| (p.0 - q.0).hypot(p.1 - q.1)).fold(0.0, f64::max)
 }
 
+// Projection methods (Hammer, ...) that only the CRS fallback implements.
+#[cfg(feature = "crs-fallback")]
 #[test]
 fn wkt_of_a_proj_string_reads_as_the_proj_string() {
     for (case, point) in CASES {
@@ -123,6 +127,8 @@ fn wkt_of_a_proj_string_reads_as_the_proj_string() {
     }
 }
 
+// Projection methods (Hammer, ...) that only the CRS fallback implements.
+#[cfg(feature = "crs-fallback")]
 #[test]
 fn geotiff_of_a_proj_string_reads_as_the_proj_string() {
     let dir = tempfile::tempdir().unwrap();
@@ -191,6 +197,8 @@ fn geotiff_of_a_wkt_on_an_epsg_datum_keeps_its_datum() {
     assert!(d < 1e-3, "{d} m\n{:?}", read.to_wkt());
 }
 
+// Projection methods (Hammer, ...) that only the CRS fallback implements.
+#[cfg(feature = "crs-fallback")]
 #[test]
 fn wkt1_reader_accepts_custom_proj4_and_krovak_axes() {
     // GDAL's custom_proj4: the PROJ string of the extension.

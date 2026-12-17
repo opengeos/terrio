@@ -3,7 +3,7 @@
 //! terrio opens rasters, vector datasets and point clouds in many formats through one API,
 //! converts between them, reprojects, and runs GDAL-style operations, without C dependencies: it
 //! builds anywhere Rust does, WebAssembly included. Format codecs build on terrio's own pure-Rust
-//! raster and vector models (adapted from `wbraster` and `wbvector`), `wbprojection` and `laz`;
+//! raster and vector models (adapted from `wbraster` and `wbvector`), `wbprojection` (the `crs-fallback` feature) and `laz`;
 //! terrio adds format detection, remote and archived inputs, native drivers and GDAL-style
 //! operations. Results are compared with GDAL's on real-world files.
 //!
@@ -236,6 +236,7 @@
         feature = "lerc",
         feature = "jxl",
         feature = "webp",
+        feature = "crs-fallback",
         feature = "pointcloud",
         feature = "tiles",
         feature = "zarr",
@@ -256,6 +257,7 @@ mod cog;
 mod cog_validate;
 pub mod config;
 pub mod crs;
+mod crs_fallback;
 mod dataset;
 pub mod dataset_files;
 mod declared;
