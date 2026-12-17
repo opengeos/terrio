@@ -7,7 +7,7 @@ the cube's grid.
 
 import contextlib
 import copy
-import importlib.util
+import importlib
 import os
 import re
 import signal
@@ -30,10 +30,27 @@ import terrio.rio as rio  # noqa: E402
 import terrio.xarray as txr  # noqa: E402
 from terrio import _terrio  # noqa: E402
 from terrio.xarray import _io, _stac  # noqa: E402
+from terrio.xarray.exceptions import NoDataInBounds  # noqa: E402
+
+
+def _imports(module):
+    """Whether a module imports, so that xarray can use it.
+
+    Args:
+        module: The module's name.
+
+    Returns:
+        bool: True when it imports.
+    """
+    try:
+        importlib.import_module(module)
+    except Exception:  # an install that does not load counts as none
+        return False
+    return True
+
 
 # xarray writes NetCDF through one of these; none is a terrio dependency.
-HAS_NETCDF_WRITER = any(importlib.util.find_spec(m) for m in ("netCDF4", "h5netcdf", "scipy"))
-from terrio.xarray.exceptions import NoDataInBounds  # noqa: E402
+HAS_NETCDF_WRITER = any(_imports(m) for m in ("netCDF4", "h5netcdf", "scipy.io"))
 
 SIZE = 200
 TILE = 64
@@ -640,14 +657,15 @@ def test_an_assets_own_crs_overrides_the_items(items):
 
 
 def _written_and_read_back(ds, path):
-    """Writes a cube to NetCDF and checks the pixels read back, when a NetCDF writer is installed.
+    """Writes a cube to NetCDF and checks the pixels read back, or skips the test without a writer.
 
     Args:
         ds: The cube, with a `red` variable.
         path: The file to write.
     """
     if not HAS_NETCDF_WRITER:
-        return
+        # The checks before the write have run: the test is skipped from here.
+        pytest.skip("writing NetCDF needs netCDF4, h5netcdf or scipy")
     ds.to_netcdf(path)
     with xr.open_dataset(path) as back:
         np.testing.assert_array_equal(back.red.values, ds.red.values)
