@@ -1757,6 +1757,27 @@ def test_a_cube_like_a_part_of_another_is_that_part(pyramids):
     xr.align(again, part.red.isel(time=0), join="exact", exclude=["time"])
 
 
+@pytest.mark.parametrize("columns", [slice(5, 6), slice(5, 60, 3), slice(59, 5, -1)])
+@pytest.mark.parametrize("rows", [slice(7, 8), slice(10, 30, 2), slice(None, None, -1)])
+def test_each_pixel_is_the_one_at_its_coordinates(pyramids, columns, rows):
+    # Of the item without overviews: a coarser grid would take their averages.
+    cube = txr.open_stac(pyramids[2:3], ["red"]).compute()
+    part = cube.isel(x=columns, y=rows)
+    ds = txr.open_stac(pyramids[2:3], ["red"], like=part)
+    np.testing.assert_array_equal(ds.red, part.red)
+    xr.align(ds, part, join="exact")
+
+
+def test_a_grid_of_uneven_coordinates_is_an_error(pyramids):
+    like = txr.open_stac(pyramids[:1], ["red"]).red.isel(time=0)
+    nowhere = like.assign_coords(x=np.full(like.sizes["x"], np.nan))
+    for uneven in (like.isel(x=[0, 1, 3]), like.isel(y=[4, 4, 4]), nowhere):
+        with pytest.raises(ValueError, match="like needs evenly spaced x and y coordinates"):
+            txr.open_stac(pyramids[:1], ["red"], like=uneven)
+    rounded = like.assign_coords(x=like.x.astype("float32"), y=like.y.astype("float32"))
+    np.testing.assert_array_equal(txr.open_stac(pyramids[:1], ["red"], like=rounded).red[0], like)
+
+
 def test_a_day_like_another_cube(pyramids):
     pyramids = copy.deepcopy(pyramids)
     for k, item in enumerate(pyramids):

@@ -41,11 +41,12 @@ from terrio.xarray._crs import crs_from_user_input
 from terrio.xarray._io import _open_source, _RasterPool, _Source, maybe_promote
 from terrio.xarray._ops import geometry_input
 from terrio.xarray._spatial import convert_str_to_resampling, generate_spatial_coords
-from terrio.xarray.exceptions import NoDataInBounds, OneDimensionalRaster
+from terrio.xarray.exceptions import NoDataInBounds
 
 # The relative tolerance of pixel sizes, and the tolerance (in pixels) of origins off the lattice.
 _SIZE_TOLERANCE = 1e-9
 _ORIGIN_TOLERANCE = 1e-3
+_LIKE_TOLERANCE = 0.1  # of a pixel: float32 coordinates are rounded
 _OPEN_THREADS = 16
 # The methods that interpolate at a pixel's centre, which is then in the source.
 _POINT_METHODS = (
@@ -1001,27 +1002,34 @@ def _cube_like(like: xarray.DataArray | xarray.Dataset) -> tuple[_Entry, Any, An
     """The grid of an array as an entry, and its x and y coordinates.
 
     Raises:
-        ValueError: If it has no CRS, no x and y coordinates, an unknown pixel size, or a rotated
-            grid.
+        ValueError: If it has no CRS, no evenly spaced x and y coordinates, an unknown pixel size,
+            or a rotated grid.
     """
     grid = like.terrio
     if grid.crs is None:
         raise ValueError("like has no CRS: set it with .terrio.write_crs")
-    # `in`: xarray makes up the coordinates of a dimension that has none.
-    if grid.x_dim not in like.coords or grid.y_dim not in like.coords:
-        raise ValueError("like needs x and y coordinates")
-    try:
-        grid.resolution(recalc=True)
-    except OneDimensionalRaster as e:
-        raise ValueError(
-            "like is one pixel wide or high: give its pixel size with .terrio.write_transform"
-        ) from e
-    # From the coordinates: the written transform is that of the array before any selection.
-    transform = grid.transform(recalc=True)
-    if transform.b != 0 or transform.d != 0:
+    written = grid._cached_transform()
+    if written is not None and (written.b != 0 or written.d != 0):
         raise ValueError("like has a rotated grid, which is not supported")
-    entry = _Entry("like", "like", "", grid.crs, transform, grid.shape)
-    return entry, like[grid.x_dim].values, like[grid.y_dim].values
+    axes = []
+    for dim, size in ((grid.x_dim, written and written.a), (grid.y_dim, written and written.e)):
+        if dim not in like.coords:  # xarray would make them up
+            raise ValueError("like needs x and y coordinates")
+        values = like[dim].values
+        at = values.astype("float64")
+        # From the coordinates: the written transform is that of the array before any selection.
+        step = float(at[-1] - at[0]) / (at.size - 1) if at.size > 1 else size
+        if step is None:
+            raise ValueError(
+                "like is one pixel wide or high: pass its transform to .terrio.write_transform"
+            )
+        off = np.abs(at - (at[0] + step * np.arange(at.size)))
+        if step == 0 or not (off <= _LIKE_TOLERANCE * abs(step)).all():  # NaN too
+            raise ValueError("like needs evenly spaced x and y coordinates")
+        axes.append((values, step, float(at[0]) - step / 2))
+    (x, dx, left), (y, dy, top) = axes
+    transform = Affine(dx, 0.0, left, 0.0, dy, top)
+    return _Entry("like", "like", "", grid.crs, transform, (y.size, x.size)), x, y
 
 
 def _method(resampling: Resampling | str) -> Resampling:
@@ -1152,7 +1160,7 @@ def open_stac(
             `dst_crs`, an item is off the pixel lattice, the items of an asset have several pixel
             sizes and `resolution` is not given, an asset has several bands, an item
             lacks an asset or a datetime, `resampling` is not one `terrio.rio.warp` supports, or
-            `like` has no CRS, no `x` and `y` coordinates or a rotated grid, or is given with
+            `like` has no CRS, no evenly spaced coordinates or a rotated grid, or is given with
             another grid option, or an asset to resample is not of 8 to 64 bit integers, float32
             or float64.
         NoDataInBounds: If no item touches `geometry`.
@@ -1206,7 +1214,7 @@ def open_stac(
     entries = [e for r in records for e in r.entries.values()]
     first_crs = entries[0].crs
     assert first_crs is not None
-    ref = cube or _finest(entries, first_crs)
+    ref = cube if cube is not None else _finest(entries, first_crs)
     if cube is None and dst_crs is not None:
         same = _finest(entries, dst_crs)
         if same is None:  # an item the area misses sets the grid too, opened only if it must be
