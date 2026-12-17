@@ -4190,11 +4190,9 @@ class DatasetWriter(DatasetReader):
                     if source is not None:
                         del part
         except BaseException:
-            # Closing an incomplete writer fails too ("N rows written of M"): keep the first
-            # error, which says what went wrong. One that has all its rows would send an object.
-            if not _is_remote(target):
-                with contextlib.suppress(Exception):
-                    w.close()
+            # Not closed, which would send an object whose rows were all written before an
+            # interruption, nor left to the garbage collector: the traceback keeps the writer.
+            w._discard()
             raise
         w.close()
 

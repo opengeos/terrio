@@ -91,10 +91,14 @@ def test_a_failed_write_keeps_the_object(tmp_path, monkeypatch, driver, held):
         assert not puts
 
 
+@pytest.mark.parametrize("write", [_create, _copy])
 @pytest.mark.parametrize("name", ["GeoTiffWriter", "CogWriter"])
-def test_an_interrupted_write_keeps_the_object(tmp_path, monkeypatch, name):
-    """An interruption during the last rows, which are then all written, sends nothing."""
+def test_an_interrupted_write_keeps_the_object(tmp_path, monkeypatch, name, write):
+    """An interruption during the last rows, all written by then, sends and leaves nothing."""
     monkeypatch.setenv("TERRIO_RIO_IN_MEMORY_LIMIT", "1000")
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    monkeypatch.setenv("TERRIO_TMPDIR", str(spool))
     source = _source(tmp_path / "in.tif")
     writer = getattr(terrio._terrio, name)
 
@@ -113,8 +117,10 @@ def test_an_interrupted_write_keeps_the_object(tmp_path, monkeypatch, name):
     monkeypatch.setattr(terrio._terrio, name, Interrupted)
     with _bucket() as (objects, puts, _):
         objects[KEY] = b"old"
-        with pytest.raises(KeyboardInterrupt):
-            _copy(source, URL, False, driver="COG" if name == "CogWriter" else "GTiff")
+        with pytest.raises(KeyboardInterrupt) as interruption:
+            write(source, URL, False, driver="COG" if name == "CogWriter" else "GTiff")
+        assert interruption.tb is not None  # It keeps the writer.
+        assert not list(spool.iterdir())
         assert objects == {KEY: b"old"}
         assert not puts
 

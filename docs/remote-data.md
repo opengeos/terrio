@@ -287,7 +287,7 @@ file, before anything is written. An object is not updated in place. The other l
 
 In Python, `terrio.write_raster`, `terrio.convert`, `terrio.GeoTiffWriter`, `terrio.rio` and the
 `to_raster` of xarray write to these stores. A raster that `terrio.rio` does not hold in memory needs
-room for its pixels in the temporary directory too.
+room for its pixels in the temporary directory too. A mask asked in a `.msk` file is refused.
 
 ## Writing Zarr stores
 
