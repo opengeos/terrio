@@ -426,11 +426,13 @@ impl SpatialRef {
                 described = Some(r);
             } else {
                 described = None;
-                // Neither rebuild works: the file WKT (each name cut at its NUL), and both end at
-                // any NUL left, as R did.
-                let cut = |t: Option<String>| t.map(|t| t.split('\0').next().unwrap_or_default().to_owned());
-                (name, wkt) = (cut(name), cut(info.wkt));
+                // Neither rebuild works: the file WKT (`to_file_wkt` cuts each name at its NUL).
+                wkt = info.wkt;
             }
+            // Whichever CRS is reported, its name and WKT end at any NUL left (outside a quoted
+            // name of the WKT), so that the summary holds none.
+            let cut = |t: Option<String>| t.map(|t| t.split('\0').next().unwrap_or_default().to_owned());
+            (name, wkt) = (cut(name), cut(wkt.map(|w| terrio_crs::wkt_for_files(&w).into_owned())));
         }
         let wkt_given = definition.is_some_and(|d| d.contains(['[', '(']) && !d.trim_start().starts_with('+'));
         CrsSummary {
@@ -1161,6 +1163,9 @@ mod summary_tests {
         assert!(s.name.as_deref().is_none_or(|n| !n.contains('\0')), "{:?}", s.name);
         assert!(s.wkt.as_deref().is_none_or(|w| !w.contains('\0')), "{:?}", s.wkt);
         assert_eq!(s.projjson, None, "a PROJJSON would hold the whole name");
+        // A NUL inside a quoted name cuts the name, not the WKT.
+        let crs = SpatialRef { wkt: Some("NOT_A_CRS[\"Moll\0weide\",1]".into()), ..SpatialRef::default() };
+        assert_eq!(crs.summary(None).wkt.as_deref(), Some(r#"NOT_A_CRS["Moll",1]"#));
     }
 
     #[test]
