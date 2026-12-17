@@ -538,17 +538,8 @@ pub fn dataset_bounds(path: &str, crs: &crate::crs::SpatialRef) -> Result<[f64; 
     if !r.has_geo_transform() {
         return Err(Error::InvalidArgument(format!("'{path}' has no geotransform: its extent is unknown")));
     }
-    let gt = r.geo_transform();
-    let (w, h) = (r.width() as f64, r.height() as f64);
-    let corners = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|(c, l)| super::apply_gt(&gt, c, l));
-    let xs = corners.map(|c| c.0);
-    let ys = corners.map(|c| c.1);
-    let b = (
-        xs.iter().copied().fold(f64::INFINITY, f64::min),
-        ys.iter().copied().fold(f64::INFINITY, f64::min),
-        xs.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-        ys.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-    );
+    let e = r.extent();
+    let b = (e.x_min, e.y_min, e.x_max, e.y_max);
     let own = r.crs();
     if own.is_unknown() || crs.is_unknown() || own.same_as(crs) {
         return Ok([b.0, b.1, b.2, b.3]);
