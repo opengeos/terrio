@@ -3901,7 +3901,13 @@ impl Drop for SharedGuard<'_> {
         self.guard.reclaim();
         usage.busy.store(false, Ordering::Relaxed);
         // Saturating: a child of `fork` starts with none busy ([`budget_after_fork`]).
-        let _ = BUDGET_BUSY.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(1)));
+        let mut busy = BUDGET_BUSY.load(Ordering::Relaxed);
+        while busy > 0 {
+            match BUDGET_BUSY.compare_exchange_weak(busy, busy - 1, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(now) => busy = now,
+            }
+        }
     }
 }
 

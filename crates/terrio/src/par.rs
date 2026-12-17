@@ -421,6 +421,7 @@ mod native {
         super::OUTSIDE_ON_POOL.store(false, Ordering::SeqCst);
         super::OUTSIDE_CALLERS.store(0, Ordering::SeqCst);
         crate::geotiff::reset_decode_workers_after_fork();
+        #[cfg(remote)]
         crate::http::budget_after_fork();
         FORKS.fetch_add(1, Ordering::AcqRel);
     }
