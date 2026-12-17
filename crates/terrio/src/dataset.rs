@@ -369,11 +369,8 @@ impl RasterDataset {
             return;
         }
         let (w, h) = (r.cols as f64, r.rows as f64);
-        let corners = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|(c, l)| (gt[0] + c * gt[1] + l * gt[2], gt[3] + c * gt[4] + l * gt[5]));
-        let min_x = corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
-        let max_x = corners.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
-        let min_y = corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
-        let max_y = corners.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+        let e = crate::raster::Extent::from_geo_transform(&gt, r.cols, r.rows);
+        let (min_x, min_y, max_x, max_y) = (e.x_min, e.y_min, e.x_max, e.y_max);
         r.x_min = min_x;
         r.y_min = min_y;
         r.cell_size_x = if r.cols > 0 { (max_x - min_x) / w } else { gt[1].hypot(gt[4]) };

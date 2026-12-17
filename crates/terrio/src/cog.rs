@@ -29,6 +29,7 @@ use crate::crs::SpatialRef;
 use crate::formats::RasterDriver;
 use crate::geotiff::{ChunkTables, GeoTags, PatchedReader, try_read_geo_tags_from};
 use crate::raster::DataType;
+use crate::raster::Extent;
 use crate::raster::RasterData;
 use crate::vfs::{self, Location};
 use crate::{Error, RasterDataset, Result};
@@ -1883,6 +1884,11 @@ impl LazyRaster {
             Inner::Tiff(_) => RasterDriver::GTiff,
             Inner::Memory(ds) | Inner::Source(ds, _) => ds.driver,
         }
+    }
+
+    /// The extent of the full-resolution image, from all four geotransform corners.
+    pub fn extent(&self) -> Extent {
+        Extent::from_geo_transform(&self.geo_transform(), self.width(), self.height())
     }
 
     /// The GDAL-style geotransform of the full-resolution image.

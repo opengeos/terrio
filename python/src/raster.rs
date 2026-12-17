@@ -733,13 +733,8 @@ impl PyRaster {
     /// The extent `(min_x, min_y, max_x, max_y)` in CRS units.
     #[getter]
     fn bounds(&self) -> (f64, f64, f64, f64) {
-        let g = self.inner.geo_transform();
-        let (w, h) = (self.inner.width() as f64, self.inner.height() as f64);
-        let xs = [g[0], g[0] + w * g[1], g[0] + h * g[2], g[0] + w * g[1] + h * g[2]];
-        let ys = [g[3], g[3] + w * g[4], g[3] + h * g[5], g[3] + w * g[4] + h * g[5]];
-        let min = |v: [f64; 4]| v.iter().copied().fold(f64::INFINITY, f64::min);
-        let max = |v: [f64; 4]| v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        (min(xs), min(ys), max(xs), max(ys))
+        let e = self.inner.extent();
+        (e.x_min, e.y_min, e.x_max, e.y_max)
     }
 
     /// The name of the format driver that read the raster, such as `"GTiff"`.

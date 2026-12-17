@@ -314,28 +314,28 @@ fn gdal_compat() -> &'static str {
 ///
 /// Returns:
 ///     dict: `epsg` (int or None), `esri` (the ESRI code of a CRS without EPSG code, int or
-///     None), `wkt` (str or None), `proj4` (str or None), `name`
-///     (str or None) and `is_geographic` (bool).
+///     None), `authority` (`(name, code)` or None), `wkt` (str or None), `proj4` (str or None),
+///     `name` (str or None), `is_geographic` (bool), `axes` (tuples of name, abbreviation,
+///     direction, unit name and unit factor) and `projjson` (str or None).
 ///
 /// Raises:
 ///     CRSError: If the CRS cannot be parsed.
 #[pyfunction]
 fn crs_info<'py>(py: Python<'py>, crs: &str) -> PyResult<Bound<'py, PyDict>> {
     let s = SpatialRef::parse_literal(crs).py()?;
+    let c = s.summary(Some(crs));
     let d = PyDict::new(py);
-    d.set_item("epsg", s.epsg)?;
-    d.set_item("esri", s.esri)?;
-    d.set_item("authority", s.authority())?;
-    d.set_item("wkt", s.to_wkt())?;
-    // A WKT given with a PROJ4 extension: that string, as terrio reads it (the one the CRS
-    // computes on), as `proj4`. An authority code keeps none, though its WKT has one.
-    let wkt_given = crs.contains(['[', '(']) && !crs.trim_start().starts_with('+');
-    d.set_item("proj4", if wkt_given { s.proj4_or_extension() } else { s.proj4.clone() })?;
-    d.set_item("name", s.name())?;
-    d.set_item("is_geographic", s.is_geographic())?;
+    d.set_item("epsg", c.epsg)?;
+    d.set_item("esri", c.esri)?;
+    d.set_item("authority", c.authority)?;
+    d.set_item("wkt", c.wkt)?;
+    d.set_item("proj4", c.proj4)?;
+    d.set_item("name", c.name)?;
+    d.set_item("is_geographic", c.is_geographic)?;
     let axes: Vec<(String, String, String, String, f64)> =
-        s.axes_for_definition(crs).into_iter().map(|a| (a.name, a.abbrev, a.direction, a.unit_name, a.unit_conversion_factor)).collect();
+        c.axes.into_iter().map(|a| (a.name, a.abbrev, a.direction, a.unit_name, a.unit_conversion_factor)).collect();
     d.set_item("axes", axes)?;
+    d.set_item("projjson", c.projjson)?;
     Ok(d)
 }
 
