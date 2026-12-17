@@ -82,14 +82,44 @@ pub fn translate_path_to_file(
 ) -> Result<()> {
     match open_path(source, overview)? {
         OpenedRaster::Lazy(mut src) => translate_lazy_to_file(&mut src, options, overview, destination, write_options),
-        OpenedRaster::Whole(src) => {
-            let mut write_options = write_options.clone();
-            if options.assign_ullr.is_none() {
-                crate::drivers::common::keep_unreferenced(&mut write_options, destination, src.geotransform_present.unwrap_or(true));
-            }
-            crate::write_raster_dataset(&translate_with_overview(&src, options, overview)?, destination, &write_options)
-        }
+        OpenedRaster::Whole(src) => translate_whole_to_file(&src, options, overview, destination, write_options).map(drop),
     }
+}
+
+/// [`translate_path`], its output also written to `destination` as [`translate_path_to_file`]
+/// writes it. The source is read once: see [`translate_lazy_and_write`].
+///
+/// # Errors
+///
+/// As [`translate_path_to_file`].
+pub fn translate_path_and_write(
+    source: &str,
+    options: &TranslateOptions,
+    overview: OverviewSelection,
+    destination: &str,
+    write_options: &crate::RasterWriteOptions,
+) -> Result<RasterDataset> {
+    match open_path(source, overview)? {
+        OpenedRaster::Lazy(mut src) => translate_lazy_and_write(&mut src, options, overview, destination, write_options),
+        OpenedRaster::Whole(src) => translate_whole_to_file(&src, options, overview, destination, write_options),
+    }
+}
+
+/// Translates a raster decoded whole, writes the output to `path` and returns it.
+fn translate_whole_to_file(
+    src: &RasterDataset,
+    o: &TranslateOptions,
+    overview: OverviewSelection,
+    path: &str,
+    options: &crate::RasterWriteOptions,
+) -> Result<RasterDataset> {
+    let mut options = options.clone();
+    if o.assign_ullr.is_none() {
+        crate::drivers::common::keep_unreferenced(&mut options, path, src.geotransform_present.unwrap_or(true));
+    }
+    let out = translate_with_overview(src, o, overview)?;
+    crate::write_raster_dataset(&out, path, &options)?;
+    Ok(out)
 }
 
 /// Translates owned input bytes, sharing them with the lazy reader without a second input copy.
@@ -740,6 +770,37 @@ pub fn translate_lazy_to_file(
     path: &str,
     options: &crate::RasterWriteOptions,
 ) -> Result<()> {
+    write_as_translated(src, o, overview, path, options, false).map(drop)
+}
+
+/// [`translate_lazy`], its output also written to `path` as [`translate_lazy_to_file`] writes it:
+/// with the overviews, the dataset mask and the absent geotransform of the source, which the
+/// output alone does not hold. The output is held whole, so that the source is read once, and is
+/// returned as [`translate_lazy`] returns it (without the mask or overviews, which are in the file).
+///
+/// # Errors
+///
+/// As [`translate_lazy_to_file`].
+pub fn translate_lazy_and_write(
+    src: &mut LazyRaster,
+    o: &TranslateOptions,
+    overview: OverviewSelection,
+    path: &str,
+    options: &crate::RasterWriteOptions,
+) -> Result<RasterDataset> {
+    write_as_translated(src, o, overview, path, options, true)?
+        .ok_or_else(|| crate::Error::InvalidData("the translated output was written in strips, not held to be returned".into()))
+}
+
+/// The write of [`translate_lazy_to_file`] and, with `keep`, of [`translate_lazy_and_write`].
+fn write_as_translated(
+    src: &mut LazyRaster,
+    o: &TranslateOptions,
+    overview: OverviewSelection,
+    path: &str,
+    options: &crate::RasterWriteOptions,
+    keep: bool,
+) -> Result<Option<RasterDataset>> {
     // A source without a geotransform gives an output without one, unless one is assigned.
     let mut options = options.clone();
     if o.assign_ullr.is_none() {
@@ -751,9 +812,9 @@ pub fn translate_lazy_to_file(
     // A COG's writer compresses with a thread's buffers each: under a memory limit, with as many
     // threads as the limit holds (the file is the same, written more slowly).
     if options.driver.or_else(|| crate::formats::RasterDriver::for_extension(path)) == Some(crate::formats::RasterDriver::Cog) {
-        return super::strips::with_memory_threads(|| write_lazy(src, o, overview, path, &options, None));
+        return super::strips::with_memory_threads(|| write_lazy_keeping(src, o, overview, path, &options, None, keep));
     }
-    write_lazy(src, o, overview, path, &options, None)
+    write_lazy_keeping(src, o, overview, path, &options, None, keep)
 }
 
 /// The block size `gdal_translate`'s virtual dataset takes from the source, which GDAL's COG driver
@@ -782,15 +843,17 @@ fn vrt_source_block(src: &LazyRaster, o: &TranslateOptions, overview: OverviewSe
     (x % bw as f64 == 0.0 && y % bh as f64 == 0.0).then_some((bw, bh))
 }
 
-/// [`translate_lazy_to_file`], in strips of `rows_per_strip` rows (by default, about 64 MB).
-fn write_lazy(
+/// [`translate_lazy_to_file`], in strips of `rows_per_strip` rows (by default, about 64 MB). The
+/// output is returned when it was held whole, which `keep` asks for instead of strips.
+fn write_lazy_keeping(
     src: &mut LazyRaster,
     o: &TranslateOptions,
     overview: OverviewSelection,
     path: &str,
     options: &crate::RasterWriteOptions,
     rows_per_strip: Option<usize>,
-) -> Result<()> {
+    keep: bool,
+) -> Result<Option<RasterDataset>> {
     let driver = options.driver.or_else(|| crate::formats::RasterDriver::for_extension(path));
     let mask_plan = if options.mask.is_some() {
         MaskPlan::Skip
@@ -804,16 +867,19 @@ fn write_lazy(
             if let Some(mask) = mask {
                 let mut options = options.clone();
                 options.mask = Some(mask);
-                return crate::write_raster_dataset(&ds, path, &options);
+                crate::write_raster_dataset(&ds, path, &options)?;
+            } else {
+                crate::write_raster_dataset(&ds, path, options)?;
             }
-            return crate::write_raster_dataset(&ds, path, options);
+            return Ok(Some(ds));
         }
         Planned::Read(read) => read,
     };
     // A Zarr store is written a strip of rows at a time, its overviews from the levels written. A 64-bit
     // integer source or output is written whole, as `LazyRaster::write` writes it.
     #[cfg(feature = "zarr")]
-    if driver == Some(crate::formats::RasterDriver::Zarr)
+    if !keep
+        && driver == Some(crate::formats::RasterDriver::Zarr)
         && options.mask.is_none()
         && ![src.data_type(), o.output_type.unwrap_or(src.data_type())].iter().any(|t| matches!(t, DataType::U64 | DataType::I64))
         && read.by_strips
@@ -821,11 +887,12 @@ fn write_lazy(
         && !src.is_complex()
         && src.input_paths().is_ok_and(|inputs| !super::strips::overwrites(path, &inputs))
     {
-        return write_zarr_by_strips(src, &read, path, options, rows_per_strip);
+        return write_zarr_by_strips(src, &read, path, options, rows_per_strip).map(|()| None);
     }
     let (ow, oh) = read.read.size;
     let source_mask = read.has_mask;
-    let streams = matches!(driver, Some(crate::formats::RasterDriver::GTiff | crate::formats::RasterDriver::Cog))
+    let streams = !keep
+        && matches!(driver, Some(crate::formats::RasterDriver::GTiff | crate::formats::RasterDriver::Cog))
         && !src.is_complex()
         && src.input_paths().is_ok_and(|inputs| !super::strips::overwrites(path, &inputs));
     // A COG that is the whole source as it is copies the source's overviews, as GDAL's COG driver does
@@ -863,22 +930,30 @@ fn write_lazy(
     let levels = virtual_levels(src, &read, o, overview, driver, options, source_mask)?;
     if !streams || !read.by_strips {
         // Written whole, the overviews are read whole too and written with the raster (an output
-        // that replaces the source reads it before it is written).
+        // that replaces the source reads it before it is written, and one to keep is returned).
         if as_is && !src.is_complex() {
             let options = src.with_copied_overviews(path, options)?;
-            return crate::write_raster_dataset(&read.rows(src, 0, oh)?, path, &options);
+            let ds = read.rows(src, 0, oh)?;
+            crate::write_raster_dataset(&ds, path, &options)?;
+            return Ok(Some(ds));
         }
-        let ds = read.rows(src, 0, oh)?;
+        let mut ds = read.rows(src, 0, oh)?;
         if !levels.is_empty() {
-            let ds = src.copy_header(ds);
-            return crate::write_raster_dataset(&ds, path, &options_with_virtual_levels(src, &read, &levels, options)?);
+            // The sample width of the levels is the file's, not the output's.
+            let domains = ds.metadata_domains.clone();
+            ds = src.copy_header(ds);
+            crate::write_raster_dataset(&ds, path, &options_with_virtual_levels(src, &read, &levels, options)?)?;
+            ds.metadata_domains = domains;
+            return Ok(Some(ds));
         }
         if source_mask {
             let mut options = options.clone();
             options.mask = Some(read.mask_rows(src, 0, oh)?);
-            return crate::write_raster_dataset(&ds, path, &options);
+            crate::write_raster_dataset(&ds, path, &options)?;
+            return Ok(Some(ds));
         }
-        return crate::write_raster_dataset(&ds, path, options);
+        crate::write_raster_dataset(&ds, path, options)?;
+        return Ok(Some(ds));
     }
     // About 64 MB of values per strip, counted as the 8-byte values sources such as VRTs read in;
     // a copy's strips are rows of the source's blocks (a VRT's sources'), so that each is read
@@ -960,10 +1035,23 @@ fn write_lazy(
             out.write_level(i + 1, level.rows(src, y, n)?.raster.data, n, None)?;
         }
     }
-    out.finish()
+    out.finish().map(|()| None)
 }
 
-/// [`write_lazy`] of a Zarr store, a strip of rows at a time: the store's metadata is written first
+/// [`write_lazy_keeping`] of an output that is not kept.
+#[cfg(test)]
+fn write_lazy(
+    src: &mut LazyRaster,
+    o: &TranslateOptions,
+    overview: OverviewSelection,
+    path: &str,
+    options: &crate::RasterWriteOptions,
+    rows_per_strip: Option<usize>,
+) -> Result<()> {
+    write_lazy_keeping(src, o, overview, path, options, rows_per_strip, false).map(drop)
+}
+
+/// [`write_lazy_keeping`] of a Zarr store, a strip of rows at a time: the store's metadata is written first
 /// ([`crate::ZarrWriter`]), then each strip's chunks as it is read (in strips of `rows_per_strip`
 /// rows rounded up to whole chunk rows, or shard rows in a sharded store: by default about 64 MB, or
 /// one chunk or shard row when that is larger), then the overviews, each from the level above it.

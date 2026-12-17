@@ -8,7 +8,9 @@
 use terrio::formats::RasterDriver;
 use terrio::ops::Resampling;
 use terrio::ops::overview::{OverviewOptions, OverviewSelection, add_overviews};
-use terrio::ops::translate::{Size, TranslateOptions, translate_lazy_to_file};
+use terrio::ops::translate::{
+    Size, TranslateOptions, translate_lazy, translate_lazy_and_write, translate_lazy_to_file, translate_path_and_write,
+};
 use terrio::{DataType, RasterDataset, RasterWriteOptions, Window, WindowOptions};
 
 /// A UInt16 raster of `cols` x `rows`, georeferenced, whose values vary on every scale.
@@ -589,4 +591,57 @@ fn with_copied_overviews_declined_does_not_warn_about_overview_resampling() {
     let warns = terrio::warnings::take();
     assert_eq!(warns.len(), 1, "expected only the declined warning, got: {warns:?}");
     assert!(warns[0].contains("computed"), "{warns:?}");
+}
+
+/// An output written and returned is the file [`translate_lazy_to_file`] writes and the dataset
+/// [`translate_lazy`] returns, from a path, a raster read by window and a shared handle of one; the
+/// sample width of a wider overview is the file's alone.
+#[test]
+fn an_output_written_and_returned_is_the_file_and_the_dataset_of_each() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let path = nine_bit_source_with_a_wider_overview(dir.path());
+    let half = TranslateOptions { out_size: Some((Size::Pixels(128), Size::Pixels(96))), ..Default::default() };
+    for options in [TranslateOptions::default(), half] {
+        let mut lazy = terrio::open_raster_lazy(&path).unwrap();
+        let alone = translate_lazy(&mut lazy, &options, OverviewSelection::Auto).unwrap();
+        translate_lazy_to_file(&mut lazy, &options, OverviewSelection::Auto, &at("file.tif"), &cog(&[])).unwrap();
+        let kept = [
+            translate_path_and_write(&path, &options, OverviewSelection::Auto, &at("path.tif"), &cog(&[])).unwrap(),
+            translate_lazy_and_write(&mut lazy, &options, OverviewSelection::Auto, &at("lazy.tif"), &cog(&[])).unwrap(),
+            translate_lazy_and_write(&mut lazy.shared(), &options, OverviewSelection::Auto, &at("shared.tif"), &cog(&[])).unwrap(),
+        ];
+        let expected = std::fs::read(at("file.tif")).unwrap();
+        for (name, kept) in ["path.tif", "lazy.tif", "shared.tif"].into_iter().zip(kept) {
+            assert!(std::fs::read(at(name)).unwrap() == expected, "{name}: the file differs");
+            assert_eq!(kept.raster.data.to_f64_vec(), alone.raster.data.to_f64_vec(), "{name}");
+            assert_eq!(kept.metadata_domains, alone.metadata_domains, "{name}");
+            assert_eq!(kept.geo_transform(), alone.geo_transform(), "{name}");
+        }
+    }
+}
+
+/// The overviews an output written and returned copies whole are written as those copied in rows:
+/// clipped to an explicit `NBITS` narrower than a level, and at the size of a level as large as
+/// the image, which the source accepts.
+#[test]
+fn an_output_written_and_returned_copies_overviews_as_the_file_written_in_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let wide = nine_bit_source_with_a_wider_overview(dir.path());
+    // An image with an external overview as large as it.
+    let same = at("same.tif");
+    let cfg = terrio::RasterConfig { cols: 128, rows: 96, bands: 1, data_type: DataType::U16, ..Default::default() };
+    let values: Vec<f64> = (0..128 * 96).map(|i| ((i * 37) % 500) as f64).collect();
+    let image = RasterDataset::new(terrio::Raster::from_data(cfg, values).unwrap(), false);
+    terrio::write_raster_dataset(&image, &same, &RasterWriteOptions::default()).unwrap();
+    terrio::write_raster_dataset(&image, &at("ovr.tif"), &RasterWriteOptions::default()).unwrap();
+    std::fs::rename(at("ovr.tif"), format!("{same}.ovr")).unwrap();
+    for (source, options) in [(&wide, cog(&[("NBITS", "9")])), (&same, cog(&[]))] {
+        let options_t = TranslateOptions::default();
+        let mut lazy = terrio::open_raster_lazy(source).unwrap();
+        translate_lazy_to_file(&mut lazy, &options_t, OverviewSelection::Auto, &at("file.tif"), &options).unwrap();
+        translate_lazy_and_write(&mut lazy, &options_t, OverviewSelection::Auto, &at("kept.tif"), &options).unwrap();
+        assert_eq!(levels(&at("kept.tif")), levels(&at("file.tif")), "{source}");
+    }
 }

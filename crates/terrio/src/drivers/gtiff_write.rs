@@ -538,6 +538,10 @@ pub(crate) struct TiffOptions {
     pub copied_levels: Vec<(usize, usize)>,
     /// The `RESAMPLING` the copied overviews carry, which the COG records as its own.
     pub copied_resampling: Option<String>,
+    /// The supplied overviews are a source's, copied whole (`@COPIED_OVERVIEW_DATA`): written as
+    /// [`CogWriter::write_level_rows`] writes copied levels, at the sizes they have and clipped to
+    /// an explicit `NBITS`, rather than checked as overviews a caller supplies.
+    pub copied_overview_data: bool,
     /// The number of a COG's overviews (`OVERVIEW_COUNT`); by default, until one fits in a tile.
     pub overview_count: Option<usize>,
     /// The block size of the raster written, which sets the blocks GDAL computes overviews in.
@@ -670,6 +674,7 @@ fn is_known_creation_option(key: &str, cog: bool) -> bool {
         "STATISTICS",
         "@COPY_SRC_OVERVIEWS",
         "@COPY_OVERVIEW_RESAMPLING",
+        "@COPIED_OVERVIEW_DATA",
         "@COPY_SRC_OVERVIEW_LEVEL",
         "@MASK_WITHOUT_DATASET",
     ];
@@ -756,6 +761,7 @@ impl Default for TiffOptions {
             source_overview_level: None,
             copied_levels: Vec::new(),
             copied_resampling: None,
+            copied_overview_data: false,
             overview_count: None,
             source_block: None,
             block: None,
@@ -1075,6 +1081,7 @@ impl TiffOptions {
             o.source_overviews = co("@COPY_SRC_OVERVIEWS").map(str::to_string);
             // The resampling of overviews copied as supplied ones, which a COG records as its own.
             o.copied_resampling = co("@COPY_OVERVIEW_RESAMPLING").map(str::to_string);
+            o.copied_overview_data = co("@COPIED_OVERVIEW_DATA").is_some_and(yes);
             o.source_overview_level = co("@COPY_SRC_OVERVIEW_LEVEL")
                 .map(|value| value.parse().map_err(|_| Error::InvalidArgument(format!("invalid source overview level '{value}'"))))
                 .transpose()?;
@@ -2144,7 +2151,9 @@ fn copy_source_overviews(path: &str, raster: &Raster, opts: &TiffOptions, levels
 /// source's overviews at whatever sizes they have, so `gdaladdo`'s `ceil(n / factor)` sizes and
 /// the COG driver's halved, floored ones both qualify. A COG's per-dataset mask gets overviews
 /// generated from its full-resolution values, as GDAL 3.13.3 generates those of a mask given
-/// only to the destination; a GeoTIFF with supplied overviews and a mask is refused.
+/// only to the destination; a GeoTIFF with supplied overviews and a mask is refused. A source's
+/// overviews copied whole ([`TiffOptions::copied_overview_data`]) are written as the levels copied
+/// in rows are: at whatever sizes the source accepts, and clipped to an explicit `NBITS`.
 fn supplied_overviews<'a>(raster: &Raster, opts: &'a TiffOptions, levels: &mut Vec<Level<'a>>, masks: &mut Vec<Vec<u8>>) -> Result<()> {
     if !masks.is_empty() && !opts.cog {
         return Err(Error::Unsupported("a GeoTIFF mask with supplied overviews is not written: write a COG, or an alpha band".into()));
@@ -2158,7 +2167,8 @@ fn supplied_overviews<'a>(raster: &Raster, opts: &'a TiffOptions, levels: &mut V
                 ov.bands, ov.data_type, raster.bands, raster.data_type
             )));
         }
-        if ov.cols == 0 || ov.rows == 0 || ov.cols > cols || ov.rows > rows || (ov.cols, ov.rows) == (cols, rows) {
+        let smaller = ov.cols <= cols && ov.rows <= rows && (ov.cols, ov.rows) != (cols, rows);
+        if ov.cols == 0 || ov.rows == 0 || !(smaller || opts.copied_overview_data) {
             return Err(Error::InvalidArgument(format!(
                 "overview {i} is {} x {} pixels: each overview is smaller than the level before it ({cols} x {rows})",
                 ov.cols, ov.rows
@@ -2167,7 +2177,7 @@ fn supplied_overviews<'a>(raster: &Raster, opts: &'a TiffOptions, levels: &mut V
         if ov.data.len() != ov.cols * ov.rows * ov.bands {
             return Err(Error::InvalidArgument(format!("overview {i} has {} values for {} x {} pixels", ov.data.len(), ov.cols, ov.rows)));
         }
-        if let Some(bits) = opts.nbits {
+        if let Some(bits) = opts.nbits.filter(|_| !opts.copied_overview_data) {
             let max = (1u64 << bits) - 1;
             let fits = match &ov.data {
                 RasterData::U8(v) => v.iter().all(|&v| u64::from(v) <= max),

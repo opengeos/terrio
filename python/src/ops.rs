@@ -1465,7 +1465,10 @@ pub(crate) fn finish_raster(
 ///
 /// Args:
 ///     src: The raster: a path or a `Raster`.
-///     dst: Also write the result to this path.
+///     dst: Also write the result to this path, with what `terrio translate` writes (a COG
+///         byte for byte; a GeoTIFF with the same pixels, mask, tags and profile, though not its
+///         layout of strips): a COG copies the overviews of a path or lazy `Raster`, and a
+///         GeoTIFF or COG keeps its dataset mask, which other formats refuse.
 ///     bands: The bands to keep, numbered from 1. All by default.
 ///     ot: The output data type: `"Byte"`, `"Int16"`, `"UInt16"`, `"Int32"`, `"Float32"`...
 ///     srcwin: A window in pixels, `(col_off, row_off, width, height)`.
@@ -1573,19 +1576,30 @@ fn translate(
         assign_srs: srs(a_srs)?,
         assign_ullr: a_ullr,
     };
+    let write = match dst {
+        Some(path) => Some((path, crate::raster::write_options_with_creation(format, compress, tile_size, bigtiff, options)?)),
+        None => None,
+    };
     // As `terrio translate`: a raster read by window is read for the output alone (the tiles its
     // window touches, of its bands, from the overview `overview` selects), and one in memory, or
-    // that the lazy reader cannot read (GDAL may), whole at full resolution.
+    // that the lazy reader cannot read (GDAL may), whole at full resolution. The core writes
+    // `dst`, as the command does: the output alone lacks the source's overviews and mask.
     let out = match raster_path(src)? {
-        Some(path) => crate::with_warnings(py, || terrio::ops::translate::translate_path(&path, &o, overview))?,
+        Some(source) => crate::with_warnings(py, || match &write {
+            Some((path, w)) => terrio::ops::translate::translate_path_and_write(&source, &o, overview, path, w),
+            None => terrio::ops::translate::translate_path(&source, &o, overview),
+        })?,
         None => {
             // A handle sharing the Raster's reader (pixels are not copied), so that the Raster
             // is not borrowed while the GIL is released.
             let mut lazy = input_lazy_raster(py, src)?;
-            crate::with_warnings(py, || terrio::ops::translate::translate_lazy(&mut lazy, &o, overview))?
+            crate::with_warnings(py, || match &write {
+                Some((path, w)) => terrio::ops::translate::translate_lazy_and_write(&mut lazy, &o, overview, path, w),
+                None => terrio::ops::translate::translate_lazy(&mut lazy, &o, overview),
+            })?
         }
     };
-    finish_raster(py, out, dst, format, compress, tile_size, bigtiff, options)
+    Ok(PyRaster::from_dataset(out))
 }
 
 // The warp runs with the GIL released. Reattach only to invoke the callback, and
