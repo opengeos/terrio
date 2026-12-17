@@ -419,8 +419,10 @@ impl SpatialRef {
         let has_nul = |t: &Option<String>| t.as_deref().is_some_and(|t| t.contains('\0'));
         if !self.is_unknown() && (has_nul(&name) || has_nul(&wkt)) {
             let info = self.to_crs_info();
-            let rebuilt =
-                info.epsg.and_then(|code| Self::from_epsg(code).ok()).or_else(|| info.wkt.as_deref().and_then(|w| Self::parse(w).ok()));
+            let rebuilt = info
+                .epsg
+                .and_then(|code| Self::from_epsg(code).ok())
+                .or_else(|| info.wkt.as_deref().and_then(|w| Self::parse_literal(w).ok()));
             if let Some(r) = rebuilt {
                 (name, wkt) = (r.name(), r.to_wkt());
                 described = Some(r);
@@ -1166,6 +1168,18 @@ mod summary_tests {
         // A NUL inside a quoted name cuts the name, not the WKT.
         let crs = SpatialRef { wkt: Some("NOT_A_CRS[\"Moll\0weide\",1]".into()), ..SpatialRef::default() };
         assert_eq!(crs.summary(None).wkt.as_deref(), Some(r#"NOT_A_CRS["Moll",1]"#));
+    }
+
+    #[test]
+    fn summary_opens_no_file_named_by_the_stored_wkt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("other.prj");
+        std::fs::write(&path, "EPSG:32633").unwrap();
+        let path = path.to_str().unwrap();
+        assert_eq!(SpatialRef::parse(path).unwrap().epsg, Some(32633), "a path `parse` reads");
+        let crs = SpatialRef { wkt: Some(format!("{path}\0")), ..SpatialRef::default() };
+        let s = crs.summary(None);
+        assert_eq!((s.wkt.as_deref(), s.projjson), (Some(path), None));
     }
 
     #[test]
