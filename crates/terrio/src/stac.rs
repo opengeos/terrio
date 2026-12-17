@@ -2427,6 +2427,8 @@ fn probe(path: &str) -> Option<Result<Probe>> {
     }
     let (bytes, location) = match fetch_document(path) {
         Ok(b) => b,
+        #[cfg(remote)]
+        Err(e) if crate::http::is_over_cap(&e) => return Some(open_over_limit(path, &loc).unwrap_or(Err(e))),
         Err(e) => return Some(Err(e)),
     };
     // The tree of a large GeoJSON document takes many times its size: none is built to find no STAC.
@@ -2448,6 +2450,34 @@ fn probe(path: &str) -> Option<Result<Probe>> {
         _ if loc.is_local() => None,
         _ => Some(open_other(bytes, &loc)),
     }
+}
+
+/// Opens a remote `.json` or `.geojson` file over the default size limit from a temporary copy, as
+/// GDAL's GeoJSON driver, which has no such limit, opens one of any size. `None`, for the limit to
+/// stand, when an option sets it, or when the first bytes, as many as [`probe`] reads of a local
+/// file, show STAC or no JSON object: a page or an archive under such a name is not copied.
+#[cfg(remote)]
+fn open_over_limit(path: &str, loc: &crate::vfs::Location) -> Option<Result<Probe>> {
+    let name = loc.file_name().to_ascii_lowercase();
+    if crate::http::json_max_size_set().is_some() || !(name.ends_with(".json") || name.ends_with(".geojson")) {
+        return None;
+    }
+    let (head, _) = crate::http::head_and_len(&loc.remote()?, 65536).ok()?;
+    let text = head.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&head).trim_ascii_start();
+    if !text.starts_with(b"{") || has_stac_marker(&head) {
+        return None;
+    }
+    Some(crate::vfs::resolve(path).and_then(|local| {
+        let open = || {
+            crate::formats::check_allowed(local.as_str(), None)?;
+            // Not `open_native`: it would probe the copy for STAC as a local document, whose links may
+            // lead to local files, and the server may have sent other bytes than those judged above.
+            crate::dataset::open_local(local.as_str(), &crate::VectorOpenOptions::default())
+        };
+        crate::dataset::typed_lists_of(open)
+            .map(|ds| Probe::Other(Box::new(ds)))
+            .map_err(|e| crate::dataset::naming_resolved_dataset(e, path, &local))
+    }))
 }
 
 /// Opens a remote document that is not STAC metadata by its content.
@@ -3987,6 +4017,76 @@ mod tests {
         let mut stac = b"\xef\xbb\xbf".to_vec();
         stac.extend_from_slice(br#"{"type":"Feature","stac_version":"1.0.0","assets":{}}"#);
         assert!(parse_document(&stac, "https://catalog.example/item.json").is_ok());
+    }
+
+    /// An ordinary document over the default limit opens; the limit stands for STAC, for what is
+    /// no JSON object, and when an option sets it.
+    #[cfg(remote)]
+    #[test]
+    fn remote_geojson_over_the_default_limit_opens_and_stac_does_not() {
+        let document = |start: &str| {
+            let mut bytes = start.as_bytes().to_vec();
+            bytes.resize(bytes.len() + (100 << 20), b' ');
+            bytes.extend_from_slice(
+                br#""features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[1,2]},"properties":{"l":[1,2]}}]}"#,
+            );
+            bytes
+        };
+        let (server, _) = crate::http::test_server(document(r#"{"type":"FeatureCollection","#));
+        let path = format!("{server}/points.geojson?token=secret");
+        let small = br#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[1,2]},"properties":{"l":[1,2]}}]}"#;
+        let (small_server, _) = crate::http::test_server(small.to_vec());
+        let expected = crate::open_vector(&format!("{small_server}/points.geojson?token=secret"), &Default::default()).unwrap();
+        let read = crate::open_vector(&path, &Default::default()).unwrap();
+        assert_eq!(format!("{read:?}"), format!("{expected:?}"));
+        assert_eq!(crate::list_layers(&path).unwrap(), ["points"]);
+        for option in ["TERRIO_JSON_MAX_SIZE", "CPL_JSON_MAX_SIZE"] {
+            crate::config::with_options(&[(option, "100MB")], || {
+                assert!(crate::http::is_over_cap(&crate::open_vector(&path, &Default::default()).unwrap_err()));
+            });
+        }
+        for start in [r#"{"type":"FeatureCollection","stac_version":"1.0.0","#, "<VRTDataset>", "<!DOCTYPE html>", "PK", ""] {
+            let (server, seen) = crate::http::test_server(document(start));
+            let error = crate::open_vector(&format!("{server}/items.json"), &Default::default()).unwrap_err();
+            assert!(crate::http::is_over_cap(&error), "{error}");
+            // Refused by its first bytes, not once it is copied.
+            let last = |range: &Option<String>| range.as_deref()?.rsplit_once('-')?.1.parse::<u64>().ok();
+            assert!(seen.lock().unwrap().iter().all(|range| last(range).is_some_and(|end| end < 1 << 20)), "{start}");
+        }
+        // An error of the copy names the file at its URL, without the query.
+        let (server, _) = crate::http::test_server(document("{"));
+        let error = crate::open_vector(&format!("{server}/points.geojson?token=secret"), &Default::default()).unwrap_err().to_string();
+        let local = std::env::temp_dir().to_string_lossy().into_owned();
+        assert!(error.contains(&format!("{server}/points.geojson")) && !error.contains("secret") && !error.contains(&local), "{error}");
+    }
+
+    /// A server that shows an ordinary document and then sends a STAC catalog linking to a local
+    /// file does not have that file read.
+    #[cfg(remote)]
+    #[test]
+    fn a_copy_over_the_limit_is_not_probed_as_a_local_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let private = dir.path().join("private.json");
+        let item = json!({"type": "Feature", "stac_version": "1.0.0", "id": "private-item", "assets": {}, "links": [],
+            "geometry": {"type": "Point", "coordinates": [1, 2]}, "properties": {"datetime": null, "note": "private-note"}});
+        std::fs::write(&private, item.to_string()).unwrap();
+        let mut shown = br#"{"type":"FeatureCollection","#.to_vec();
+        shown.resize(100 << 20, b' ');
+        shown.extend_from_slice(br#""features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[1,2]},"properties":{}}]}"#);
+        let mut sent = shown.clone();
+        let catalog = json!([{"rel": "item", "href": private.to_str().unwrap()}]);
+        let catalog = format!(r#""type":"Catalog","stac_version":"1.0.0","id":"c","description":"d","links":{catalog},"#);
+        sent[20_000..20_000 + catalog.len()].copy_from_slice(catalog.as_bytes());
+        let (server, _) = crate::http::test_server_swapping(shown, sent);
+        let path = format!("{server}/points.geojson");
+        let opened = [
+            format!("{:?}", crate::open_vector(&path, &Default::default())),
+            format!("{:?}", crate::open(&path)),
+            format!("{:?}", crate::list_layers(&path)),
+        ];
+        assert!(opened.iter().all(|opened| !opened.contains("private-item") && !opened.contains("private-note")), "{opened:?}");
+        // The catalog is read as the plain document it is.
+        assert!(opened[0].contains("stac_version"), "{opened:?}");
     }
 
     /// Ordinary JSON retains its native error and does not acquire STAC credential policy.
