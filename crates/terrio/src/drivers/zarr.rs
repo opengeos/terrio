@@ -94,6 +94,9 @@ enum Codec {
     Blosc,
     /// Zarr v3's CRC32C checksum: four trailing bytes.
     Crc32c,
+    /// numcodecs' and HDF5's byte shuffle of elements of this size: byte 0 of every element, then
+    /// byte 1...
+    Shuffle(usize),
 }
 
 /// How elements are stored when not as the array's data type.
@@ -240,6 +243,7 @@ fn big_chunks_allowed() -> bool {
 fn encoded_bound(codec: &Codec, n: usize) -> Result<usize> {
     match codec {
         Codec::Crc32c => n.checked_add(4),
+        Codec::Shuffle(_) => Some(n),
         _ => n.checked_add(n / 3).and_then(|b| b.checked_add(64)),
     }
     .ok_or_else(too_large)
@@ -306,14 +310,16 @@ impl Pipeline {
     }
 
     /// The bytes decoding a chunk of shape `shape` (not a shard) allocates beside its stored bytes:
-    /// the codecs' output, reserved at once for the chunk's elements as stored and the slack, and
+    /// the codecs' output, reserved at once for the chunk's elements as stored and the slack (twice
+    /// when what a codec decompressed is then unshuffled), and
     /// a buffer of its elements when they are converted. Nothing else: a chunk in Fortran order,
     /// or transposed, is read in the order it is stored.
     fn decoding_bytes(&self, shape: &[usize], t: DataType) -> Result<usize> {
         let decoded =
             if self.codecs.is_empty() { 0 } else { self.stage_len(shape, t)?.checked_add(CODEC_SLACK + 1).ok_or_else(too_large)? };
+        let shuffled = if self.codecs.iter().skip(1).any(|c| matches!(c, Codec::Shuffle(_))) { decoded } else { 0 };
         let converted = if self.converts(t) { bytes_of(element_count(shape)?, t.size_bytes())? } else { 0 };
-        decoded.checked_add(converted).ok_or_else(too_large)
+        decoded.checked_add(shuffled).and_then(|n| n.checked_add(converted)).ok_or_else(too_large)
     }
 }
 
@@ -564,6 +570,13 @@ fn v2_codec(c: &Value) -> Result<Option<Codec>> {
     }))
 }
 
+/// The byte shuffle numcodecs' configuration describes, of elements of `default` bytes when it does not
+/// say.
+fn shuffle(config: &Value, default: Option<u64>) -> Result<Codec> {
+    let size = config.get("elementsize").map_or(default, Value::as_u64).and_then(|n| usize::try_from(n).ok());
+    size.filter(|&n| n > 0).map(Codec::Shuffle).ok_or_else(|| bad("shuffle: no valid element size"))
+}
+
 /// Reads an array's metadata, from a v2 `.zarray` (with `.zattrs`) or a v3 `zarr.json`.
 fn read_array(node: &Node) -> Result<Array> {
     read_array_opt(node)?.ok_or_else(|| bad(format!("{} is not a Zarr array", node.display())))
@@ -590,12 +603,14 @@ fn read_array_opt(node: &Node) -> Result<Option<Array>> {
         let attrs = node.json(".zattrs")?.unwrap_or(json!({}));
         let (data_type, little_endian, stored) = v2_dtype(m["dtype"].as_str().ok_or_else(|| bad("no dtype"))?)?;
         let mut codecs: Vec<Codec> = Vec::new();
-        if let Some(filters) = m["filters"].as_array()
-            && !filters.is_empty()
-        {
-            return Err(Error::Unsupported("Zarr filters are not supported".into()));
+        for filter in m["filters"].as_array().into_iter().flatten() {
+            codecs.push(match filter["id"].as_str().unwrap_or_default() {
+                "shuffle" => shuffle(filter, Some(4))?,
+                other => return Err(Error::Unsupported(format!("Zarr filter '{other}' is not supported"))),
+            });
         }
         codecs.extend(v2_codec(&m["compressor"])?);
+        codecs.reverse();
         let usizes = |v: &Value| {
             v.as_array().map(|a| a.iter().filter_map(|x| x.as_u64().map(|x| x as usize)).collect::<Vec<_>>()).unwrap_or_default()
         };
@@ -756,6 +771,10 @@ fn v3_pipeline(codecs: &Value, nd: usize, stored: Option<Stored>) -> Result<Pipe
             "zstd" => p.codecs.push(Codec::Zstd),
             "blosc" => p.codecs.push(Codec::Blosc),
             "crc32c" => p.codecs.push(Codec::Crc32c),
+            // As zarr-python writes the codecs of netCDF and HDF5 files.
+            "numcodecs.zlib" => p.codecs.push(Codec::Zlib),
+            // zarr-python writes the element size, which is the data type's, not numcodecs' 4, when left out.
+            "numcodecs.shuffle" => p.codecs.push(shuffle(config, None)?),
             other => return Err(Error::Unsupported(format!("Zarr codec '{other}' is not supported"))),
         }
     }
@@ -968,6 +987,22 @@ fn decompress(codec: &Codec, b: Vec<u8>, most: usize) -> Result<Vec<u8>> {
             let mut out = b;
             out.truncate(out.len().saturating_sub(4));
             return Ok(out);
+        }
+        Codec::Shuffle(size) => {
+            if b.len() > most {
+                return Err(bad(format!("shuffle: a chunk of {} bytes, more than {most}", b.len())));
+            }
+            let n = b.len() / size;
+            // One element or none is as it was, whatever size the metadata gives.
+            if *size == 1 || n <= 1 {
+                return Ok(b);
+            }
+            let mut out = buffer(b.len(), "a Zarr chunk's decoded bytes")?;
+            out.resize(b.len(), 0);
+            interleave_avx2(&b, n, 0, &mut out, *size, n);
+            // Bytes past the last whole element are left in place.
+            out[n * size..].copy_from_slice(&b[n * size..]);
+            out
         }
     };
     recycle(b);
@@ -6455,6 +6490,82 @@ mod tests {
                     assert_eq!(got, want, "{what}, by ranges of {range}");
                 }
             }
+        }
+    }
+
+    /// A chunk shuffled, then compressed, as netCDF and HDF5 files store theirs: in versions 2 and 3, for
+    /// every element size, in a shard too.
+    #[test]
+    fn shuffled_chunks_are_read() {
+        use std::io::Write;
+        let values: Vec<u8> = (0..35u8).map(|i| i.wrapping_mul(37)).collect();
+        for (data_type, v2_type, size) in [("uint8", "|u1", 1usize), ("int16", "<i2", 2), ("float32", "<f4", 4), ("float64", "<f8", 8)] {
+            let number = |v: u8| match size {
+                1 => vec![v],
+                2 => i16::from(v).to_le_bytes().to_vec(),
+                4 => f32::from(v).to_le_bytes().to_vec(),
+                _ => f64::from(v).to_le_bytes().to_vec(),
+            };
+            let plain: Vec<u8> = values.iter().flat_map(|&v| number(v)).collect();
+            // Another size than the type's too: 3 leaves bytes after the last whole element.
+            for elements in [size, 3] {
+                let whole = plain.len() / elements;
+                let mut shuffled: Vec<u8> = (0..elements * whole).map(|i| plain[i % whole * elements + i / whole]).collect();
+                shuffled.extend(&plain[elements * whole..]);
+                let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(4));
+                z.write_all(&shuffled).unwrap();
+                let chunk = z.finish().unwrap();
+                let codecs = format!(
+                    r#"{{"name": "bytes", "configuration": {{"endian": "little"}}}},
+                    {{"name": "numcodecs.shuffle", "configuration": {{"elementsize": {elements}}}}},
+                    {{"name": "numcodecs.zlib", "configuration": {{"level": 4}}}}"#
+                );
+                let sharded = format!(
+                    r#"{{"name": "sharding_indexed", "configuration": {{"chunk_shape": [5, 7], "codecs": [{codecs}],
+                    "index_codecs": [{{"name": "bytes", "configuration": {{"endian": "little"}}}}]}}}}"#
+                );
+                let index = [0, chunk.len() as u64].map(u64::to_le_bytes).concat();
+                let v2 = format!(
+                    r#"{{"zarr_format": 2, "shape": [5, 7], "chunks": [5, 7], "dtype": "{v2_type}", "fill_value": 0, "order": "C",
+                    "filters": [{{"id": "shuffle", "elementsize": {elements}}}], "compressor": {{"id": "zlib", "level": 4}}}}"#
+                );
+                let v3 = |codecs: &str| {
+                    format!(
+                        r#"{{"zarr_format": 3, "node_type": "array", "shape": [5, 7], "data_type": "{data_type}", "fill_value": 0,
+                        "chunk_grid": {{"name": "regular", "configuration": {{"chunk_shape": [5, 7]}}}},
+                        "chunk_key_encoding": {{"name": "default"}}, "codecs": [{codecs}]}}"#
+                    )
+                };
+                for (document, metadata, key, chunk) in [
+                    (".zarray", v2, "0.0", chunk.clone()),
+                    ("zarr.json", v3(&codecs), "c/0/0", chunk.clone()),
+                    ("zarr.json", v3(&sharded), "c/0/0", [chunk, index].concat()),
+                ] {
+                    let dir = tempfile::tempdir().unwrap();
+                    std::fs::create_dir_all(dir.path().join("c/0")).unwrap();
+                    std::fs::write(dir.path().join(document), metadata).unwrap();
+                    std::fs::write(dir.path().join(key), chunk).unwrap();
+                    let array = read_array(&Node::local(dir.path())).unwrap();
+                    let read = read_region(&array, &[0, 0], &[5, 7]).unwrap();
+                    assert_eq!(read, plain, "{document} {key} {data_type}, elements of {elements} bytes");
+                }
+            }
+        }
+        for size in ["0", "-1", r#""4""#] {
+            assert!(shuffle(&serde_json::from_str(&format!(r#"{{"elementsize": {size}}}"#)).unwrap(), Some(4)).is_err());
+        }
+        assert!(matches!(shuffle(&json!({"id": "shuffle"}), Some(4)), Ok(Codec::Shuffle(4))), "numcodecs' default, in version 2");
+        let codecs = json!([{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "numcodecs.shuffle", "configuration": {}}]);
+        assert!(v3_pipeline(&codecs, 2, None).unwrap_err().to_string().contains("no valid element size"));
+        for size in [4, 1 << 40, usize::MAX] {
+            assert_eq!(decompress(&Codec::Shuffle(size), vec![1, 2, 3], 3).unwrap(), [1, 2, 3], "elements of {size} bytes");
+        }
+        for size in [1, 4, 9] {
+            assert!(decompress(&Codec::Shuffle(size), vec![0; 9], 8).is_err(), "more than the chunk holds");
+        }
+        for (codecs, held) in [(vec![Codec::Zlib], 1), (vec![Codec::Shuffle(2)], 1), (vec![Codec::Zlib, Codec::Shuffle(2)], 2)] {
+            let p = Pipeline { codecs, ..Default::default() };
+            assert_eq!(p.decoding_bytes(&[5, 7], DataType::U16).unwrap(), held * (70 + CODEC_SLACK + 1), "{:?}", p.codecs);
         }
     }
 
