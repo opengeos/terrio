@@ -3816,7 +3816,10 @@ struct BudgetUse {
 /// The files open under a memory limit, each with how it uses the limit's block budget: the
 /// files [`Shared::reclaim`] takes blocks back from, least recently read first. A closed file's
 /// entry goes at the next file's open or reclaim.
-static BUDGET_FILES: Mutex<Vec<(Arc<BudgetUse>, std::sync::Weak<Mutex<Shared>>)>> = Mutex::new(Vec::new());
+static BUDGET_FILES: Mutex<Vec<BudgetFile>> = Mutex::new(Vec::new());
+
+/// A file of [`BUDGET_FILES`]: how it uses the budget, and the file while it is open.
+type BudgetFile = (Arc<BudgetUse>, std::sync::Weak<Mutex<Shared>>);
 
 /// Counts the reads of files open under a memory limit, so that [`BudgetUse::last`] orders them.
 static BUDGET_TICK: AtomicU64 = AtomicU64::new(0);
@@ -3833,7 +3836,7 @@ static BUDGET_BUSY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 static BUDGET_AT_ONCE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// [`BUDGET_FILES`], also after a panic elsewhere poisoned its lock.
-fn budget_files() -> std::sync::MutexGuard<'static, Vec<(Arc<BudgetUse>, std::sync::Weak<Mutex<Shared>>)>> {
+fn budget_files() -> std::sync::MutexGuard<'static, Vec<BudgetFile>> {
     crate::par::fork_safe();
     BUDGET_FILES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -7656,12 +7659,12 @@ pub(crate) mod tests {
             let blocks = |r: &RangeReader| r.shared.lock().unwrap().cache_blocks();
             let held = |r: &RangeReader| r.shared.lock().unwrap().blocks.len();
             assert_eq!(blocks(&files[0]), 128, "a file read alone caches the whole budget");
-            for file in &mut files {
+            for i in 0..files.len() {
                 for off in (0..data.len()).step_by(16 << 10) {
                     let len = (16 << 10).min(data.len() - off);
-                    assert_eq!(read_range(file, off as u64, len), data[off..off + len]);
+                    assert_eq!(read_range(&mut files[i], off as u64, len), data[off..off + len]);
                 }
-                assert_eq!(held(file), 74, "a file read alone keeps its blocks");
+                assert_eq!(held(&files[i]), 74, "a file read alone keeps its blocks");
                 let total: usize = files.iter().map(held).sum();
                 assert!(total <= 128, "{total} blocks held: the budget at most");
             }
@@ -7706,7 +7709,8 @@ pub(crate) mod tests {
             }
             assert_eq!([held(&files[0]), held(&files[1]), held(&files[2])], [40, 40, 40], "120 blocks: within the budget");
             // A file being read (locked) is not taken from.
-            let busy = files[0].lock().unwrap();
+            let first = files[0].clone();
+            let busy = first.lock().unwrap();
             assert_eq!(read_range(&mut files[3], 0, len), data[..len]);
             let left = [held(&files[1]), held(&files[2]), held(&files[3])];
             drop(busy);
