@@ -656,7 +656,8 @@ mod tests {
     /// `dem` has no chunk (1, 1), coordinates are kept in the manifests and `more/sharded` is sharded.
     /// The branch `old` and the tag `v1` are at the first; the tag `gone` was deleted.
     fn fixture(version: u8) -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/data/icechunk/v{version}"))
+        std::path::absolute(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("icechunk").join(format!("v{version}")))
+            .unwrap()
     }
 
     fn copy(from: &Path, to: &Path) {
@@ -729,10 +730,9 @@ mod tests {
 
     #[test]
     fn the_names_of_the_arrays_of_a_revision_keep_it() {
-        let here = std::env::current_dir().unwrap();
         for version in [1, 2] {
             let relative = format!("tests/data/icechunk/v{version}");
-            let absolute = here.join(&relative).display().to_string();
+            let absolute = std::path::absolute(&relative).unwrap().display().to_string();
             let ds = crate::LazyRaster::open(&format!("ICECHUNK:{relative}?tag=v1")).unwrap();
             let names: Vec<_> = ds.subdatasets().into_iter().map(|s| s.name).collect();
             let array = |key: &str| format!("ZARR:\"/vsiicechunk/{{{absolute}?tag=v1}}\":/{key}");
