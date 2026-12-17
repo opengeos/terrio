@@ -558,7 +558,8 @@ pub(crate) trait WindowSource: Send + Sync {
         false
     }
     /// Whether a [`WindowSource::shared_clone`] reads the file this source opened, safely in
-    /// parallel with the source (netCDF and HDF5 readers), so that language bindings give
+    /// parallel with the source (netCDF and HDF5 readers), or the store it opened on a server or in an
+    /// Icechunk repository (Zarr), so that language bindings give
     /// overlapping reads clones of it rather than readers reopened by name, which could open a
     /// file replaced since.
     fn clones_pin_open_file(&self) -> bool {

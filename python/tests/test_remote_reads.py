@@ -1078,3 +1078,37 @@ def test_translate_reads_a_remote_window_by_range(tmp_path, serve):
     assert out.transform == pytest.approx((505120.0, 10.0, 0.0, 4597440.0, 0.0, -10.0))
     # About 8.4 MB of noise; the window's tile is 1/64 of it, read in blocks of 16 KiB or more.
     assert server.bytes_sent() < size / 16, (server.bytes_sent(), size, server.log)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads the peak of /proc/self/status")
+def test_open_vector_of_a_geojson_url_builds_no_document_tree(serve, tmp_path):
+    """No tree of the whole document, 20 times its size, is built to see that it is not STAC."""
+    server = serve(tmp_path)
+    path = tmp_path / "points.geojson"
+    point = (
+        '{"type":"Feature","properties":{"i":%d,"name":"caf\\u00e9"},'
+        '"geometry":{"type":"Point","coordinates":[1,2]}}'
+    )
+    path.write_text(
+        '{"type":"FeatureCollection","features":['
+        + ",".join(point % i for i in range(100_000))
+        + "]}"
+    )
+    script = """
+import sys
+import terrio
+def peak():
+    with open("/proc/self/status") as status:
+        return next(int(l.split()[1]) for l in status if l.startswith("VmHWM")) << 10
+before = peak()
+assert len(terrio.open_vector(sys.argv[1])[0]) == 100_000
+times = (peak() - before) / int(sys.argv[2])
+assert times < 10, f"{times:.1f} times the document"
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, f"{server.url}/points.geojson", str(path.stat().st_size)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

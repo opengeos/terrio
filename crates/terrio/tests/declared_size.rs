@@ -2167,8 +2167,8 @@ fn vrt_and_source_resampling_check_their_working_arrays() {
     if COUNTED {
         assert!(largest <= 9_000_000, "a plain copy requested {largest} bytes");
     }
-    // A ComplexSource, off the raster and never opened, composites it through Float64 arrays.
-    std::fs::write(&vrt, band("<ComplexSource><SourceFilename>missing.tif</SourceFilename><SourceBand>1</SourceBand><SrcRect xOff=\"0\" yOff=\"0\" xSize=\"1\" ySize=\"1\"/><DstRect xOff=\"4000\" yOff=\"0\" xSize=\"1\" ySize=\"1\"/></ComplexSource>")).unwrap();
+    // A scaled source, off the raster and never opened, composites it through Float64 arrays.
+    std::fs::write(&vrt, band("<ComplexSource><SourceFilename>missing.tif</SourceFilename><SourceBand>1</SourceBand><SrcRect xOff=\"0\" yOff=\"0\" xSize=\"1\" ySize=\"1\"/><DstRect xOff=\"4000\" yOff=\"0\" xSize=\"1\" ySize=\"1\"/><ScaleRatio>1</ScaleRatio></ComplexSource>")).unwrap();
     let mut source = terrio::open_raster_lazy(vrt.to_str().unwrap()).unwrap();
     let small = source.read_window(terrio::Window::full(16, 16), &Default::default()).unwrap();
     assert_eq!(small.raster.data.to_f64_vec(), vec![7.; 256]);

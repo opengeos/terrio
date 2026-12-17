@@ -1467,7 +1467,16 @@ fn list_layers_native(path: &str) -> Result<Vec<String>> {
     if let Some(name) = crate::drivers::vector::shapefile_remote::layer_name(path)? {
         return Ok(vec![name]);
     }
+    // Nor is a GeoParquet file read past its footer. What it cannot open is the full read's to report.
+    #[cfg(all(remote, feature = "parquet"))]
+    if let Ok(Some(stream)) = crate::drivers::vector::geoparquet::open_remote(path, None, 65536) {
+        return Ok(vec![stream.layer.name]);
+    }
     let local = vfs::resolve(path)?;
+    #[cfg(feature = "parquet")]
+    if let Some(name) = crate::drivers::vector::geoparquet::layer_name(local.as_str()) {
+        return Ok(vec![name]);
+    }
     if VectorDriver::for_extension(local.as_str()) == Some(VectorDriver::GPKG) {
         #[cfg(feature = "sqlite")]
         {

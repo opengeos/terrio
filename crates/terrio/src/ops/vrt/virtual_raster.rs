@@ -2615,19 +2615,19 @@ impl Reader {
         }
     }
 
-    /// `bands` of `window` at full resolution, when each of their sources copies its pixels one
-    /// for one in the bands' own type: a `SimpleSource` (no kernel, mask, scaling or table) of
-    /// `data_type`, on whole pixels of the same scale ([`super::SourceRead::plain_copy`]), in
-    /// bands of `data_type` that no function derives. Their pixels are copied as they are stored,
-    /// in drawing order over the bands' nodata value (or 0), where the general path places them
-    /// through `f64`: the same values (64-bit integers, which `f64` rounds past 2^53, are left to
-    /// it, so that their values do not depend on the read). A source window that several bands
-    /// read is read once, with all its bands. `None` when a band needs the general path, under an
-    /// eager source budget, when the window overlaps more sources than the reader keeps open
-    /// (each is read as the general path opens it, not opened twice), or when the reads held
-    /// together would take more memory than it or than the working set allows (also when a
-    /// source refuses a read for it): the sources overlapping the window may have been opened
-    /// then, as the general path opens them.
+    /// `bands` of `window` at full resolution, when each of their sources copies its pixels one for
+    /// one in the bands' own type: a `SimpleSource` or `ComplexSource` (no kernel, mask, scaling or
+    /// table; a `ComplexSource`'s nodata pixels are not drawn) of `data_type`, on whole pixels of
+    /// the same scale ([`super::SourceRead::plain_copy`]), in bands of `data_type` that no function
+    /// derives. Their pixels are copied as they are stored, in drawing order over the bands' nodata
+    /// value (or 0), where the general path places them through `f64`: the same values (64-bit
+    /// integers, which `f64` rounds past 2^53, are left to it, so that their values do not depend on
+    /// the read). A source window that several bands read is read once, with all its bands. `None`
+    /// when a band needs the general path, under an eager source budget, when the window overlaps
+    /// more sources than the reader keeps open (each is read as the general path opens it, not
+    /// opened twice), or when the reads held together would take more memory than it or than the
+    /// working set allows (also when a source refuses a read for it): the sources overlapping the
+    /// window may have been opened then, as the general path opens them.
     fn read_plain_copies(
         &mut self,
         description: &VirtualRaster,
@@ -2663,7 +2663,7 @@ impl Reader {
                 return Ok(None);
             }
             for (src, xml) in layout.sources.iter().zip(element.children.iter().filter(|e| is_source_element(e))) {
-                let plain = xml.name == "SimpleSource" && !src.complex && src.scale.is_none() && src.lut.is_none();
+                let plain = matches!(xml.name.as_str(), "SimpleSource" | "ComplexSource") && src.scale.is_none() && src.lut.is_none();
                 if !plain || xml.child("Kernel").is_some() || reads_source_mask(xml) || uses_source_mask(xml) {
                     return Ok(None);
                 }
@@ -2769,11 +2769,16 @@ impl Reader {
             let plane = reads[r].2.iter().position(|&b| b == c.2.band).expect("each copy's band is read");
             let super::PlainCopy { dst_x, cols, ref dst_rows, .. } = c.3;
             let (o, rows) = (c.0 * n, dst_rows.len());
+            let nodata = c.2.nodata.filter(|_| c.2.complex);
             macro_rules! copy {($($variant:ident),*) => { match (&mut out, &data[r]) { $((RasterData::$variant(dst), RasterData::$variant(src)) => {
                 for (k, row) in dst_rows.clone().enumerate() {
                     let s = (plane * rows + k) * cols;
                     let d = o + row * window.width + dst_x;
-                    dst[d..d + cols].copy_from_slice(&src[s..s + cols]);
+                    let (dst, src) = (&mut dst[d..d + cols], &src[s..s + cols]);
+                    match nodata {
+                        None => dst.copy_from_slice(src),
+                        Some(nd) => dst.iter_mut().zip(src).filter(|(_, v)| !crate::ops::is_nodata(**v as f64, nd)).for_each(|(d, v)| *d = *v),
+                    }
                 }
             },)* _ => return Err(invalid("a plain source read in another type")) } }}
             copy!(U8, I8, U16, I16, U32, I32, U64, I64, F32, F64);
@@ -4355,6 +4360,52 @@ mod tests {
         }
     }
 
+    /// A `ComplexSource`'s nodata pixels leave what is below them, in every type and for nodata
+    /// values that the type holds or not, as compositing leaves them.
+    #[test]
+    fn plain_copies_equal_the_composited_nodata() {
+        let types = [
+            ("Byte", DataType::U8),
+            ("Int8", DataType::I8),
+            ("UInt16", DataType::U16),
+            ("Int16", DataType::I16),
+            ("UInt32", DataType::U32),
+            ("Int32", DataType::I32),
+            ("Float32", DataType::F32),
+            ("Float64", DataType::F64),
+        ];
+        let grid = Grid { width: 4, height: 2, geo_transform: [0., 1., 0., 2., 0., -1.] };
+        let raster = |data_type, values: [f64; 8]| {
+            let data = RasterData::from_f64_vec(data_type, values.iter().map(|&v| crate::ops::convert_value(v, data_type)).collect());
+            LazyRaster::from(crate::ops::build_raster_data(grid, data, 1, None, &Default::default()).unwrap())
+        };
+        let mut skipped = 0;
+        for (name, data_type) in types {
+            for nodata in ["", "0", "7", "-5", "300", "0.1", "1.5", "nan", "inf", "-3.4028234663852886e+38"] {
+                let tag = if nodata.is_empty() { String::new() } else { format!("<NODATA>{nodata}</NODATA></ComplexSource>") };
+                let source = |file, dst| {
+                    let s = rect_source("ComplexSource", file, 1, [0, 0, 4, 2], dst);
+                    if tag.is_empty() { s } else { s.replace("</ComplexSource>", &tag) }
+                };
+                for band_nodata in ["", "<NoDataValue>9</NoDataValue>"] {
+                    let sources = source("a.tif", [0, 0, 4, 2]) + &source("b.tif", [2, 1, 4, 2]);
+                    let xml = vrt(6, 3, &[format!("<VRTRasterBand dataType=\"{name}\" band=\"1\">{band_nodata}{sources}</VRTRasterBand>")]);
+                    let a = raster(data_type, [0., 7., 1., 2., 3., 4., 5., 6.]);
+                    let b = raster(data_type, [0., 7., f64::NAN, -5., 300., 0.1, 1.5, f64::from(f32::MIN)]);
+                    let (doc, mut reader) = supplied_reader(&xml, vec![("a.tif", a), ("b.tif", b)]);
+                    for window in [Window::full(6, 3), Window::new(1, 1, 4, 2)] {
+                        let (plain, composited) = plain_and_composited(&mut reader, &doc, window, &[1]);
+                        let bits = |d: &RasterData| d.to_f64_vec().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                        let plain = plain.unwrap_or_else(|| panic!("{name} {nodata:?} is copied plainly"));
+                        assert_eq!(bits(&plain), bits(&composited), "{name} {nodata:?} {band_nodata:?} {window:?}");
+                        skipped += usize::from(window.width == 6 && nodata == "7" && plain.to_f64_vec()[9] == 6.);
+                    }
+                }
+            }
+        }
+        assert_eq!(skipped, 2 * types.len(), "b's 7 leaves a's 6 in every type");
+    }
+
     /// 64-bit integer bands are left to the composited path, which places them through `f64` as
     /// every other read of them does, so a value past 2^53 reads the same whatever the window.
     #[test]
@@ -4390,8 +4441,14 @@ mod tests {
             ("another type than the source's", vec![band(1, "Int32", "", &whole)], vec![1]),
             ("bands of different types", vec![band(1, "UInt16", "", &whole), band(2, "Byte", "", &whole)], vec![1, 2]),
             (
-                "a ComplexSource",
-                vec![band(1, "UInt16", "", &rect_source("ComplexSource", "a.tif", 1, [0, 0, 4, 4], [0, 0, 4, 4]))],
+                "a scaled ComplexSource",
+                vec![band(
+                    1,
+                    "UInt16",
+                    "",
+                    &rect_source("ComplexSource", "a.tif", 1, [0, 0, 4, 4], [0, 0, 4, 4])
+                        .replace("</ComplexSource>", "<ScaleRatio>2</ScaleRatio></ComplexSource>"),
+                )],
                 vec![1],
             ),
             ("a resampled source", vec![band(1, "UInt16", "", &simple(1, [0, 0, 2, 2]))], vec![1]),
@@ -4977,7 +5034,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         let (inner_w, inner_h) = (64usize, 64usize);
         let (outer_w, outer_h) = (32usize, 32usize);
-        // ComplexSources keep the inner VRT off the direct and plain-copy paths, on the composited
+        // Scaled sources keep the inner VRT off the direct and plain-copy paths, on the composited
         // one whose working set the limits below are set against.
         let inner_xml = format!(
             "<VRTDataset rasterXSize=\"{inner_w}\" rasterYSize=\"{inner_h}\">{}</VRTDataset>",
@@ -4986,7 +5043,7 @@ mod tests {
                     "<VRTRasterBand dataType=\"Float64\" band=\"{b}\">\
                      <ComplexSource><SourceFilename>leaf.tif</SourceFilename><SourceBand>{b}</SourceBand>\
                      <SrcRect xOff=\"0\" yOff=\"0\" xSize=\"{inner_w}\" ySize=\"{inner_h}\"/>\
-                     <DstRect xOff=\"0\" yOff=\"0\" xSize=\"{inner_w}\" ySize=\"{inner_h}\"/></ComplexSource></VRTRasterBand>"
+                     <DstRect xOff=\"0\" yOff=\"0\" xSize=\"{inner_w}\" ySize=\"{inner_h}\"/><ScaleRatio>1</ScaleRatio></ComplexSource></VRTRasterBand>"
                 ))
                 .collect::<String>()
         );
