@@ -3,9 +3,10 @@
 
 //! The CRS questions terrio answers with wbprojection when it is built with the `crs-fallback`
 //! feature (the default), and with terrio-crs's EPSG registry alone without it. Builds without the
-//! feature lose information only for CRSs the registry cannot describe: GDAL-style WKT generated
-//! from a CRS's parameters, CF grid mappings of netCDF files, and EPSG codes identified loosely
-//! from WKT or PROJ strings that the registry does not match.
+//! feature write no GDAL-style WKT generated from a CRS's parameters (the stored WKT instead) and
+//! no CF grid-mapping parameters in netCDF files, for any CRS (only its WKT, as `crs_wkt` and
+//! `spatial_ref`); they identify no EPSG code loosely from WKT or PROJ strings the registry does
+//! not match, and compute no projection only wbprojection implements.
 
 use crate::crs::SpatialRef;
 
@@ -31,12 +32,13 @@ pub(crate) fn wkt_epsg(wkt: &str, strict: bool) -> Option<u32> {
         let policy = if strict { wbprojection::EpsgIdentifyPolicy::Strict } else { wbprojection::EpsgIdentifyPolicy::Lenient };
         wbprojection::identify_epsg_from_wkt_with_policy(wkt, policy)
     }
-    // Strictly, only a WKT that declares its code is identified, and only as a code its content
-    // fits (no loose match of a WKT without an authority).
+    // Strictly, only the code a WKT declares for itself (`terrio_crs::declared_epsg`: the root's
+    // `AUTHORITY` or `ID`, spaced or holding a `URI`), and only when its content is that CRS: no
+    // match of a WKT without one, nor of one whose content is another CRS.
     #[cfg(not(feature = "crs-fallback"))]
     {
         let code = terrio_crs::identify_epsg(wkt);
-        if strict { code.filter(|_| crate::drivers::common::root_epsg(wkt).is_some()) } else { code }
+        if strict { code.filter(|c| terrio_crs::declared_epsg(wkt) == Some(*c)) } else { code }
     }
 }
 
@@ -144,5 +146,29 @@ mod tests {
         let vertical = SpatialRef::from_epsg(5703).unwrap().to_wkt().unwrap();
         let compound = format!("COMPD_CS[\"WGS 84 / UTM zone 11N + NAVD88 height\",{wkt},{vertical}]");
         assert_eq!(registry_epsg(&compound), Some(32611));
+    }
+
+    /// Strict identification takes the code a WKT declares, however its identifier is spelled,
+    /// when the content is that CRS; never a code the content alone matches.
+    #[cfg(not(feature = "crs-fallback"))]
+    #[test]
+    fn strict_identification_needs_the_declared_code_of_the_content() {
+        let wkt = epsg_wkt(32611).unwrap();
+        let bare = wkt.strip_suffix(",AUTHORITY[\"EPSG\",\"32611\"]]").map(|w| format!("{w}]")).unwrap();
+        assert_eq!(wkt_epsg(&bare, false), Some(32611));
+        assert_eq!(wkt_epsg(&bare, true), None);
+        let spaced = format!("{}, AUTHORITY[\"EPSG\", \"32611\"]]", bare.strip_suffix(']').unwrap());
+        assert_eq!(wkt_epsg(&spaced, true), Some(32611));
+        // The content is UTM zone 11N, the declared code WGS 84.
+        let other = format!("{},AUTHORITY[\"EPSG\",\"4326\"]]", bare.strip_suffix(']').unwrap());
+        assert_eq!(wkt_epsg(&other, true), None);
+        let uri = concat!(
+            r#"GEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563,"#,
+            r#"LENGTHUNIT["metre",1]]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]],CS[ellipsoidal,2],"#,
+            r#"AXIS["geodetic latitude (Lat)",north,ORDER[1],ANGLEUNIT["degree",0.0174532925199433]],"#,
+            r#"AXIS["geodetic longitude (Lon)",east,ORDER[2],ANGLEUNIT["degree",0.0174532925199433]],"#,
+            r#"ID["EPSG",4326,URI["urn:ogc:def:crs:EPSG::4326"]],REMARK["a remark"]]"#
+        );
+        assert_eq!(wkt_epsg(uri, true), Some(4326));
     }
 }

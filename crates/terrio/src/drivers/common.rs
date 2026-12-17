@@ -574,7 +574,7 @@ pub(crate) fn crs_from_text(text: &str) -> Option<CrsInfo> {
 }
 
 /// The EPSG code in the identifier that closes a WKT's outermost node.
-pub(crate) fn root_epsg(wkt: &str) -> Option<u32> {
+fn root_epsg(wkt: &str) -> Option<u32> {
     let body = wkt.trim_end().strip_suffix(']')?;
     for key in ["ID[\"EPSG\",", "AUTHORITY[\"EPSG\",\""] {
         if let Some(i) = body.rfind(key) {

@@ -981,6 +981,19 @@ mod tests {
     /// gets CF's polar stereographic grid mapping on that parallel, with the false northing of the
     /// pole: 200,000 m less ρF = 2,499,363.488 m for Petrels 1972 / Terre Adelie Polar
     /// Stereographic (IOGP Guidance Note 7-2).
+    /// Without the `crs-fallback` feature, a CRS is written as its WKT alone, without CF
+    /// grid-mapping parameters.
+    #[cfg(not(feature = "crs-fallback"))]
+    #[test]
+    fn a_crs_is_written_as_wkt_alone_without_the_crs_fallback() {
+        for code in [4326, 32611] {
+            let (name, attrs) = grid_mapping(&crate::crs::SpatialRef::from_epsg(code).unwrap());
+            assert_eq!(name, "crs");
+            let keys: Vec<&str> = attrs.iter().map(|(k, _)| k.as_str()).collect();
+            assert_eq!(keys, ["long_name", "crs_wkt", "spatial_ref"], "EPSG:{code}");
+        }
+    }
+
     /// (A CF grid mapping is built from a CRS's parameters with the `crs-fallback` feature.)
     #[cfg(feature = "crs-fallback")]
     #[test]

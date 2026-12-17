@@ -2218,7 +2218,8 @@ fn strip_authorities(wkt: &str) -> String {
 /// PROJ's database; an identifier of another authority counts (`ID["IGNF","WGS84G"]` before
 /// EPSG:4326 declares no EPSG code, as in PROJ, which has IGNF:WGS84G). A single identifier is read
 /// whatever its code.
-pub(crate) fn declared_epsg(wkt: &str) -> Option<u32> {
+#[doc(hidden)]
+pub fn declared_epsg(wkt: &str) -> Option<u32> {
     declared_code(wkt, "EPSG")
 }
 
