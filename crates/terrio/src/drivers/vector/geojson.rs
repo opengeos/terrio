@@ -1305,7 +1305,10 @@ fn position(v: &Value) -> Option<Coord> {
 }
 
 fn positions(v: &Value) -> Vec<Coord> {
-    v.as_array().into_iter().flatten().filter_map(position).collect()
+    let list = v.as_array().map_or(&[][..], Vec::as_slice);
+    let mut out = Vec::with_capacity(list.len());
+    out.extend(list.iter().filter_map(position));
+    out
 }
 
 fn ring(v: &Value) -> Ring {
