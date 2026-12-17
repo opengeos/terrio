@@ -3521,9 +3521,10 @@ fn write_ahead(mut next: impl FnMut() -> Result<Option<Layer>> + Send, mut write
     #[cfg(not(target_family = "wasm"))]
     std::thread::scope(|s| {
         let (tx, rx) = std::sync::mpsc::sync_channel(0);
+        let settings = crate::par::CallerSettings::capture();
         s.spawn(move || {
             loop {
-                let c = next();
+                let c = settings.run(&mut next);
                 let end = !matches!(c, Ok(Some(_)));
                 // The receiver is gone when writing failed.
                 if tx.send(c).is_err() || end {

@@ -578,6 +578,34 @@ pub(crate) fn scoped_thread_limit() -> Option<usize> {
     (limit > 0).then_some(limit)
 }
 
+/// What a thread set for its own calls, for a thread that does part of its work: its thread limit, its
+/// configuration scopes (such as the credentials and HTTP headers of remote files), and the policy of
+/// the remote document it reads, which limits where those credentials go. All are thread-local.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) struct CallerSettings {
+    limit: Option<usize>,
+    context: crate::stac::AssetReadContext,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl CallerSettings {
+    /// Those of the calling thread.
+    pub(crate) fn capture() -> Self {
+        let policy = crate::stac::AssetReadPolicy::current();
+        Self { limit: scoped_thread_limit(), context: crate::stac::AssetReadContext::capture(policy) }
+    }
+
+    /// Runs `f`, on the thread started for the caller, with them. An error, `f` not run, when the
+    /// policy no longer allows reads.
+    pub(crate) fn run<R>(&self, f: impl FnOnce() -> crate::Result<R>) -> crate::Result<R> {
+        let _context = self.context.enter()?;
+        match self.limit {
+            Some(limit) => with_thread_limit(limit, f),
+            None => f(),
+        }
+    }
+}
+
 /// Enters a scoped thread limit on the calling thread and returns an opaque token to pass to
 /// [`exit_thread_limit`]. Shared by [`ScopedLimitGuard`] and language bindings implementing
 /// context managers.
