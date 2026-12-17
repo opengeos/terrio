@@ -381,6 +381,20 @@ impl Store {
         }
     }
 
+    /// The rule for the files that the store names outside itself, as those a STAC item names:
+    /// `None` for a local store. Its own server's get the headers the store's do, unless that server
+    /// sent the reader to another one.
+    #[cfg(remote)]
+    pub(super) fn asset_policy(&self) -> Result<Option<crate::stac::AssetReadPolicy>> {
+        let policy = crate::stac::AssetReadPolicy::for_document(&self.location())?;
+        if let (Some(policy), Backend::Remote { fetcher, .. }) = (&policy, &self.backend)
+            && fetcher.crossed_origin()
+        {
+            policy.observe_cross_origin();
+        }
+        Ok(policy)
+    }
+
     /// Drops what the process-wide cache keeps of a remote store's document, found or missing.
     pub(super) fn forget(&self, key: &str) {
         #[cfg(remote)]

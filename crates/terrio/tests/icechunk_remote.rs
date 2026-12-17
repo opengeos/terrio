@@ -142,7 +142,7 @@ fn what_cannot_be_read_is_an_error() {
 /// `web` has a weak `ETag`, which no server matches.
 fn serve_virtual(dir: &Path, web: Option<&str>) -> String {
     copy(&fixture("virtual"), &dir.join("a.icechunk"));
-    for (file, height, width) in [("bucket/files/cloud.bin", 16, 14), ("files/web.bin", 40, 35)] {
+    for (file, height, width) in [("bucket/files/cloud.bin", 16, 14), ("files/web.zip", 40, 35)] {
         let mut bytes = b"HDR".to_vec();
         for (row, column) in (0..80 / height).flat_map(|r| (0..70 / width).map(move |c| (r, c))) {
             for (y, x) in (0..height).flat_map(|y| (0..width).map(move |x| (y, x))) {
@@ -160,6 +160,10 @@ fn serve_virtual(dir: &Path, web: Option<&str>) -> String {
         let mut manifest = zrip::decompress(body).unwrap();
         while let Some(at) = manifest.windows(15).position(|w| w == b"127.0.0.1:00000") {
             manifest[at..at + 15].copy_from_slice(&host);
+        }
+        // A part of an archive's bytes is read as that of any file.
+        while let Some(at) = manifest.windows(13).position(|w| w == b"files/web.bin") {
+            manifest[at + 10..at + 13].copy_from_slice(b"zip");
         }
         std::fs::write(e.path(), [header, &zrip::compress(&manifest, 3).unwrap()].concat()).unwrap();
     }
@@ -244,10 +248,20 @@ fn credentials_are_sent_outside_a_repository_on_a_server_only_with_consent() {
         assert!(error.contains("Icechunk: ") && error.contains(consent.0) && !error.contains("SECRET"), "{error}");
         options(&url, &[credentials, &[consent]].concat());
         assert!(pixels(&format!("ZARR:\"{served}\":/{array}")).is_ok(), "{array}: with consent");
-        terrio::config::pop_scope();
-        terrio::config::pop_scope();
+        // Each read asks for it, not the open.
+        let mut opened = LazyRaster::open(&format!("ZARR:\"{served}\":/{array}")).unwrap();
+        options(&url, &[credentials, &[(consent.0, "NO")]].concat());
+        let error = opened.read().map(|_| ()).unwrap_err().to_string();
+        assert!(error.contains("Icechunk: ") && error.contains(consent.0), "{array}: {error}");
+        for _ in 0..3 {
+            terrio::config::pop_scope();
+        }
     }
     // The files of the repository's own server get the header that the repository's do.
     options(&elsewhere, &header);
     assert!(pixels(&format!("ZARR:\"{elsewhere}/a.icechunk\":/web")).is_ok());
+    // Not when that server sends the reader to a repository of another one, which chooses the files.
+    std::fs::write(other.path().join("moved-to"), format!("{url}/a.icechunk")).unwrap();
+    let error = pixels(&format!("ZARR:\"{elsewhere}/moved.icechunk\":/web")).unwrap_err().to_string();
+    assert!(error.contains(consent.0), "{error}");
 }

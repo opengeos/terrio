@@ -42,7 +42,15 @@ pub fn serve(root: PathBuf) -> (String, Arc<AtomicU64>, Arc<AtomicU64>) {
                         }
                     }
                     let name = first.split_whitespace().nth(1).unwrap_or("/").trim_start_matches('/');
-                    let path = root.join(name.split('?').next().unwrap_or(name));
+                    let name = name.split('?').next().unwrap_or(name);
+                    // What is asked in `moved.icechunk` is sent where the file `moved-to` says.
+                    if let Some(rest) = name.strip_prefix("moved.icechunk/") {
+                        let to = std::fs::read_to_string(root.join("moved-to")).unwrap();
+                        let head = format!("HTTP/1.1 302 Found\r\nLocation: {to}/{rest}\r\nContent-Length: 0\r\n\r\n");
+                        let _ = stream.write_all(head.as_bytes());
+                        continue;
+                    }
+                    let path = root.join(name);
                     let Ok(data) = std::fs::read(&path) else {
                         let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
                         continue;

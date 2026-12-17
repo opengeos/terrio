@@ -843,7 +843,8 @@ to a container of the repository's configuration (`vcc://`) are refused when a r
 official library reads the files as the repository's configuration says; terrio uses your own settings
 (region, endpoint, keys). For a repository on a server, set `TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS=YES`
 to let it use your keys or headers for the files it names, as [for STAC](#stac): without it, such a read
-is an error. Files that anyone may read need no keys (`AWS_NO_SIGN_REQUEST=YES` when you have some).
+is an error. Files on the repository's own `http(s)://` server get your headers without it, as the
+repository does. Files that anyone may read need no keys (`AWS_NO_SIGN_REQUEST=YES` when you have some).
 
 The reader is terrio's own, in pure Rust, from the format's
 [specification](https://icechunk.io/en/stable/reference/spec/) and the FlatBuffers schemas of Icechunk

@@ -592,6 +592,16 @@ impl AssetReadContext {
         });
         Ok(scope)
     }
+
+    /// Enters the snapshot of an open for a read of the calling thread, whose consent is the one
+    /// that counts.
+    #[cfg(all(remote, feature = "zarr"))]
+    pub(crate) fn enter_for_read(&self) -> Result<AssetReadContextScope> {
+        const CONSENT: &str = "TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS";
+        let mut options = self.options.clone();
+        options.insert(CONSENT.to_string(), Some(crate::config::get(CONSENT).unwrap_or_default()));
+        Self { policy: self.policy.clone(), options }.enter()
+    }
 }
 
 pub(crate) fn with_asset_read<T>(document: &str, href: &str, read: impl FnOnce() -> Result<T>) -> Result<T> {

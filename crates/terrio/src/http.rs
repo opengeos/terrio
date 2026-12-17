@@ -1891,6 +1891,12 @@ impl ObjectFetcher {
         }
     }
 
+    /// Whether a response came from another origin than the URL asked (a redirect).
+    #[cfg(feature = "zarr")]
+    pub(crate) fn crossed_origin(&self) -> bool {
+        self.crossed_origin.load(Ordering::Relaxed)
+    }
+
     /// Whether every response this fetcher fetched came from the URL's origin, and with the
     /// credentials, headers and TLS settings of the key given to [`ObjectFetcher::expect_key`]
     /// (path-specific options are read anew for each fetch, and may have changed): what it

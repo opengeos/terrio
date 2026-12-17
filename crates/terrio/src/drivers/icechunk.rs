@@ -297,8 +297,7 @@ pub(super) struct Repository {
     arrays: HashMap<String, ArrayChunks>,
     /// The manifests kept, the last one used at the end, and their sizes.
     manifests: Mutex<Vec<(FileId, Slot, usize)>>,
-    /// The options and the consent the repository was opened with: the files outside it are read by any
-    /// thread.
+    /// The options the repository was opened with: the files outside it are read by any thread.
     #[cfg(remote)]
     context: crate::stac::AssetReadContext,
     /// What requests those files, by bucket or server.
@@ -569,14 +568,17 @@ impl Repository {
         // One per bucket or server: each learns the region of its bucket.
         let host = location.splitn(4, '/').take(3).collect::<Vec<_>>().join("/");
         let read = || {
-            let Some(file) = crate::vfs::Location::parse(location).remote() else { return Ok(None) };
+            let file = crate::vfs::Location::parse_unarchived(location).remote();
+            let file = file.ok_or_else(|| bad(format!("'{}' names no file", crate::vsi::redact_diagnostic_location(location))))?;
             let fetcher = {
                 let mut fetchers = self.fetchers.lock().unwrap_or_else(PoisonError::into_inner);
                 fetchers.entry(host).or_insert_with(|| Arc::new(crate::http::ObjectFetcher::new())).clone()
             };
             fetcher.get_unchanged(&file, crate::http::ByteRange::At(offset, len), unchanged)
         };
-        let _scope = self.context.enter()?;
+        let _scope = self.context.enter_for_read()?;
+        let policy = self.files.asset_policy()?;
+        let _policy = policy.as_ref().map(crate::stac::AssetReadPolicy::enter).transpose()?;
         crate::stac::with_asset_read(&self.files.location(), location, read).map_err(|e| match e {
             Error::InvalidArgument(m) => Error::InvalidArgument(m.replacen("STAC: ", "Icechunk: ", 1)),
             e => e,
