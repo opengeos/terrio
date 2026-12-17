@@ -1716,9 +1716,11 @@ def test_pixels_copied_to_a_grid_slightly_off_are_not_shifted(pyramids, off):
     np.testing.assert_array_equal(ds.red, cube.red.values.repeat(2, axis=1).repeat(2, axis=2))
 
 
-@pytest.mark.parametrize("nodata", [-9999.9, -3.40282346638529e38])  # no float32 is either
+# No float32 is either value. NumPy 1 refuses to write the second one to a file.
+@pytest.mark.parametrize(
+    "nodata, from_item", [(-9999.9, False), (-9999.9, True), (-3.40282346638529e38, True)]
+)
 @pytest.mark.parametrize("resampling", ["nearest", "bilinear"])
-@pytest.mark.parametrize("from_item", [False, True])
 def test_a_nodata_the_data_type_rounds_masks_resampled_pixels(
     tmp_path, nodata, resampling, from_item
 ):
