@@ -4056,11 +4056,16 @@ of the classes, the `T_ILI2DB_*` system tables that describe the mapping and `T_
 opens the result: a model of one class, with no objects, was imported into it and exported. `/** */` comments before a class describe its table,
 and `!!@ ili2db.dispName` names a class or an attribute, as in ili2gpkg. The `!!@` lines before one
 element are read as one annotation, joined with `;`. With `--ili2db`, one that is not `key=value`
-pairs, such as `!!@ flag` or an unquoted value with a space, is refused before a model, topic, class,
-structure, association, view, function, constraint, attribute, role, enumeration element or domain
-name (the one after `DOMAIN`), as in ili2gpkg. Before other
-keywords (`DOMAIN`, `UNIT`, `OID`, `BASKET`, `END`) and at the end of the file it is ignored, and the
-plain import ignores it everywhere.
+pairs, such as `!!@ flag` or an unquoted value with a space, is refused, as in ili2gpkg, before the first
+token of a model, topic, class, structure, association, view, graphic, function, constraint, attribute
+(`CONTINUOUS`, `SUBDIVISION` or else its name) or `SIGN` or `REFSYSTEM` basket, before the name of a unit,
+parameter, domain or role, and before an enumeration element in the type of a domain or an attribute. It
+is not checked, although `ili2c` refuses it, before an enumeration element in the type of a model or
+class parameter or of a function argument, before the name of a line form, before a name after
+`OBJECTS OF` in a basket, or before a view attribute; nothing inside a view or a graphic is checked.
+Before other tokens (the keywords
+`DOMAIN`, `UNIT`, `PARAMETER`, `ATTRIBUTE`, `OID`, `BASKET`, `END`, the name after `CLASS`) and at the end
+of the file it is ignored, and the plain import ignores it everywhere.
 
 It is a first step: the transfer file must be empty (baskets are not recorded), and only classes with
 `TEXT` and `MTEXT` attributes are written. Anything else is an error, among it objects in the file,
