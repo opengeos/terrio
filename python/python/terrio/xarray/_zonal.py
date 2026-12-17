@@ -7,6 +7,7 @@ The result is a vector data cube: a `geometry` dimension indexed by the zones' g
 
 from __future__ import annotations
 
+import itertools
 import math
 import os
 import sys
@@ -18,8 +19,10 @@ from typing import Any
 
 import numpy as np
 import xarray
+from affine import Affine
 
 from terrio import _terrio
+from terrio.rio.crs import CRS
 from terrio.xarray import _ops
 
 # Pixels per strip: a zone's values are dropped once its last strip is reduced.
@@ -149,8 +152,8 @@ def zonal_cube(
     The zones are rasterized once per grid and strip height, then the strips holding zone
     pixels are reduced in order, for a batch of slices at a time (whole chunks of the first
     non-spatial dim, about `batch_bytes` held). A lazy array reads only those strips; a dask
-    array computes each chunk once. Arrays on the same grid, dims and chunks are read in one
-    dask computation, so what they share (a mask...) is computed once.
+    array computes each chunk near a zone once, and no other. Arrays on the same grid, dims and
+    chunks are read in one dask computation, so what they share (a mask...) is computed once.
     """
     if batch_bytes is not None and batch_bytes < 1:
         raise ValueError(f"batch_bytes must be at least 1 byte, not {batch_bytes}")
@@ -174,12 +177,14 @@ def zonal_cube(
                 strip_rows=strip_rows,
             )
         reducer = reducers[grid]
+        lazy = prepared[members[0]][0].chunks is not None
         outs = _reduce(
             [prepared[i][0] for i in members],
             list(other),
             shape,
             [prepared[i][3] for i in members],
             reducer,
+            _zone_boxes(zones, grid[2], grid[3]) if lazy else None,
             BATCH_BYTES if batch_bytes is None else batch_bytes,
         )
         for i, out in zip(members, outs, strict=True):
@@ -273,10 +278,68 @@ def _blocks(array: xarray.DataArray, windows: list) -> list[tuple]:
     return out
 
 
-def _reduce(arrays, other, shape, fills, reducer, budget) -> list[np.ndarray]:
+def _zone_boxes(zones: _terrio.Layer, transform: Sequence[float], crs: str | None) -> np.ndarray:
+    """The (col0, row0, col1, row1) box of every zone on a grid, a pixel larger on each side.
+
+    One of everything in a geocentric CRS.
+    """
+    if crs is not None:
+        both = (CRS.from_user_input(zones.crs_wkt), CRS.from_user_input(crs))
+        if not all(c.is_projected or c.is_geographic for c in both):
+            # Geocentric: `to_crs` takes the heights of the vertices, the reducer none.
+            return np.array([[-np.inf, -np.inf, np.inf, np.inf]])
+        zones = zones.to_crs(crs)  # its vertices, as the reducer does
+    shapely = _shapely()
+    bounds = shapely.bounds(shapely.from_wkb(zones.to_wkb()))
+    bounds = bounds[np.isfinite(bounds).all(axis=1)]  # not the empty ones
+    inverse = ~Affine.from_gdal(*transform)
+    xs, ys = bounds[:, [0, 0, 2, 2]], bounds[:, [1, 3, 1, 3]]  # corners: the grid may be rotated
+    cols = inverse.a * xs + inverse.b * ys + inverse.c
+    rows = inverse.d * xs + inverse.e * ys + inverse.f
+    first = [np.floor(v.min(axis=1)) - 1 for v in (cols, rows)]
+    last = [np.ceil(v.max(axis=1)) + 1 for v in (cols, rows)]
+    return np.stack([*first, *last], axis=1)
+
+
+def _parts(
+    boxes: np.ndarray, rows: slice, chunks: Sequence[Any]
+) -> list[tuple[slice, list[tuple[slice, bool]]]]:
+    """The parts of `rows`, one per y chunk, each with its columns and whether a zone is near.
+
+    The columns are whole x chunks; those next to each other with the same answer are together.
+    """
+    y_edges, x_edges = (np.concatenate([[0], np.cumsum(c)]) for c in chunks)
+    col0, row0, col1, row1 = boxes[(boxes[:, 0] < x_edges[-1]) & (boxes[:, 2] > 0)].T
+    # The first and last x chunk of each zone.
+    first = np.searchsorted(x_edges[1:], np.maximum(col0, 0), side="right")
+    last = np.searchsorted(x_edges[1:], np.minimum(col1, x_edges[-1]) - 1, side="right")
+    out = []
+    start = np.searchsorted(y_edges, rows.start, side="right") - 1
+    stop = np.searchsorted(y_edges, rows.stop, side="left")
+    for top, bottom in itertools.pairwise(y_edges[start : stop + 1]):
+        top, bottom = max(int(top), rows.start), min(int(bottom), rows.stop)
+        if top >= bottom:
+            continue
+        here = (row0 < bottom) & (row1 > top)
+        # Zones opening at each chunk, less those closed before it: above 0 where there is one.
+        opened = np.zeros(len(x_edges), int)
+        np.add.at(opened, first[here], 1)
+        np.add.at(opened, last[here] + 1, -1)
+        near = np.cumsum(opened)[:-1] > 0
+        starts = [0, *(np.flatnonzero(near[1:] != near[:-1]) + 1), len(near)]
+        runs = [
+            (slice(int(x_edges[a]), int(x_edges[b])), bool(near[a]))
+            for a, b in itertools.pairwise(starts)
+        ]
+        out.append((slice(top, bottom), runs))
+    return out
+
+
+def _reduce(arrays, other, shape, fills, reducer, boxes, budget) -> list[np.ndarray]:
     """The (..., zone, statistic) values of `arrays`, holding about `budget` bytes at once.
 
-    The arrays share a grid, dims and chunks.
+    The arrays share a grid, dims and chunks. `boxes` are those of the zones (`_zone_boxes`), by
+    which a dask array computes only the chunks near them; None for other arrays.
     """
     stats = reducer.stats
     n = reducer.feature_count
@@ -354,12 +417,33 @@ def _reduce(arrays, other, shape, fills, reducer, budget) -> list[np.ndarray]:
         rows, cols, _ = block
         subs = [arrays[v] for v in vs]
         subs = [a if batch is None else a.isel({other[0]: slice(*batch)}) for a in subs]
-        subs = [s[..., rows, cols].data for s in subs]
-        if any(hasattr(s, "dask") for s in subs):
-            import dask
+        if boxes is None:
+            return [np.asarray(s[..., rows, cols].data) for s in subs]
+        import dask.array
 
-            subs = dask.compute(*subs)  # one computation: shared inputs computed once
-        return [np.asarray(s) for s in subs]
+        parts = _parts(boxes, rows, arrays[0].chunks[-2:])
+        if all(near for _, runs in parts for _, near in runs):
+            arrays_read = [s[..., rows, cols].data for s in subs]
+        else:
+            arrays_read = [
+                dask.array.block(
+                    [
+                        [
+                            s.data[..., y, x]
+                            if near
+                            # No zone reads these.
+                            else dask.array.zeros(
+                                (*s.shape[:-2], y.stop - y.start, x.stop - x.start), dtype=s.dtype
+                            )
+                            for x, near in runs
+                        ]
+                        for y, runs in parts
+                    ]
+                )
+                for s in subs
+            ]
+        # One computation: shared inputs computed once.
+        return [np.asarray(a) for a in dask.compute(*arrays_read)]
 
     def put(start: int, streams: list) -> None:
         for v, idx, stream in streams:
