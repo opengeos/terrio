@@ -2270,11 +2270,12 @@ impl LazyRaster {
         }
     }
 
-    /// [`WindowSource::block_alignment`], or a GeoTIFF's block size.
+    /// [`WindowSource::block_alignment`], or the size of a GeoTIFF's tiles: not of its strips, which
+    /// are as wide as the image and may be read by rows when they are over the decoder's limit.
     pub(crate) fn block_alignment(&mut self) -> Option<(usize, usize)> {
         let _scope = self.enter_asset_read().ok()?;
         match &mut self.inner {
-            Inner::Tiff(t) => Some(t.levels[0].block),
+            Inner::Tiff(t) => t.levels[0].tiled.then_some(t.levels[0].block),
             Inner::Memory(_) => None,
             Inner::Source(_, s) => s.block_alignment(),
         }
