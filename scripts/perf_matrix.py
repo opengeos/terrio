@@ -31,7 +31,8 @@ of a netCDF-4 file read as HDF5), jpeg2000, warped-vrt (a warped VRT of a mosaic
 read as rows of small tiles by 1 to 8 threads, a handle each); xarray-reproject (a NumPy or dask
 DataArray reprojected by terrio, rioxarray and odc-geo); geotiff-write, zarr-write,
 geoparquet-write, flatgeobuf-write and geopackage-write: writes of the GeoTIFF and GeoParquet
-fixtures, each compared with GDAL's output; the operations
+fixtures, each compared with GDAL's output; zarr-convert: Zarr stores converted to stores of other
+chunks, compared the same way; the operations
 warp and terrain, which run on a GeoTIFF fixture and compare their output with GDAL's pixel by
 pixel; rasterize, of the FlatGeobuf fixtures, compared pixel by pixel; zonal, statistics of a
 GeoTIFF fixture per polygon, compared zone by zone; vectorize (polygonize and contour), compared feature by feature;
@@ -2559,6 +2560,9 @@ class GeoTiffWrite:
         The warm-up loads the source in memory, untimed, and writes a 256 x 256 crop of it with the
         case's options; `open` returns the loaded source.
 
+        With `warm` in `meta`, the source is not loaded: the timed write reads it from its path, and
+        the warm-up converts that small file.
+
         Args:
             tool: `terrio` or `gdal`.
             access: The access pattern.
@@ -2600,6 +2604,9 @@ class GeoTiffWrite:
         held = {}
 
         def warm_open(_):
+            if "warm" in meta:
+                held["src"] = meta["src"]
+                return meta["warm"]
             held["src"] = load(meta["src"])
             return crop(held["src"])
 
@@ -2862,6 +2869,117 @@ PATHS["zarr-write"] = [
     "crates/terrio/src/drivers/gtiff_write.rs",
     "python/src/ops.rs",
     "python/src/raster.rs",
+]
+
+
+class ZarrConvert(ZarrWrite):
+    """Zarr v3 stores converted to stores of 512 x 512 chunks, file to file, by data type and by
+    the source's chunk size: `terrio.convert` against `gdal.Translate`.
+
+    A conversion reads its source a few rows at a time. The sources are wide, so that those rows
+    are fewer than a large chunk's: a chunk read again for each of them shows in the time.
+    """
+
+    DIR = "zarr-convert"
+    # name: (dtype, the side of the source's chunks)
+    FIXTURES = {
+        "f32_c512": ("float32", 512),
+        "f32_c2048": ("float32", 2048),
+        "u16_c512": ("uint16", 512),
+        "u16_c2048": ("uint16", 2048),
+    }
+    SIZE = (16384, 4096)  # width and height: a square of terrain, repeated across
+    ACCESS = ["none", "zstd"]  # the codec written
+
+    @staticmethod
+    def axes(name: str) -> dict:
+        """The values of the matrix's axes for a fixture.
+
+        Args:
+            name: The fixture's name.
+
+        Returns:
+            Its `codec`, `dtype` and `layout`.
+        """
+        dtype, chunk = ZarrConvert.FIXTURES[name]
+        return {"codec": "v3/zstd", "dtype": dtype, "layout": f"chunk {chunk} to 512/1b"}
+
+    @staticmethod
+    def make(out: Path) -> None:
+        """Writes the source stores that are not there yet, and the warm-up store.
+
+        Args:
+            out: The directory of the format's fixtures.
+        """
+        import numpy as np
+        from osgeo import gdal
+
+        gdal.UseExceptions()
+
+        def write(tmp, chunk, data):
+            h, w = data.shape
+            ds = gdal.GetDriverByName("MEM").Create("", w, h, 1, {"float32": gdal.GDT_Float32, "uint16": gdal.GDT_UInt16}[data.dtype.name])
+            ds.SetGeoTransform((500000, 10, 0, 5000000, 0, -10))
+            ds.SetProjection("EPSG:32631")
+            ds.GetRasterBand(1).SetNoDataValue(0)  # without one, GDAL and terrio write integer arrays differently: see `ZarrWrite`
+            ds.GetRasterBand(1).WriteArray(data)
+            gdal.Translate(str(tmp), ds, format="Zarr", creationOptions=["FORMAT=ZARR_V3", "COMPRESS=ZSTD", "ZSTD_LEVEL=3", f"BLOCKSIZE={chunk},{chunk}"])
+
+        publish(out / "_warmup.zarr", lambda tmp: write(tmp, 256, np.ones((256, 256), "float32")))
+        width, height = ZarrConvert.SIZE
+        for name, (dtype, chunk) in ZarrConvert.FIXTURES.items():
+            path = out / f"{name}.zarr"
+            if not path.exists():
+                data = np.tile(terrain(np, height, 1, dtype)[0], width // height)
+                publish(path, lambda tmp, chunk=chunk, data=data: write(tmp, chunk, data))
+                print(f"{path.name}: {sum(f.stat().st_size for f in _files(path)) >> 20} MB", flush=True)
+
+    @staticmethod
+    def terrio_write(src: str, dst: Path, driver: str, options: dict) -> None:
+        """Converts a store with terrio.
+
+        Args:
+            src: The source's path.
+            dst: The output path.
+            driver: `Zarr`.
+            options: The creation options, as GDAL takes them.
+        """
+        import terrio
+
+        # terrio writes ZSTD at level 1, the level GDAL is given.
+        terrio.convert(src, str(dst), format=driver, options={k: v for k, v in options.items() if k != "ZSTD_LEVEL"})
+
+    @staticmethod
+    def meta(path: Path, access: str) -> dict:
+        """Writes GDAL's reference output of a case, untimed and in a fresh process, and what the samples need.
+
+        Args:
+            path: The source store.
+            access: The codec written.
+
+        Returns:
+            As `ZarrWrite.meta`, with the `warm` store; `need_bytes` is the source store's size.
+        """
+        options = {"FORMAT": "ZARR_V3", "COMPRESS": access.upper(), "BLOCKSIZE": "512,512", **({"ZSTD_LEVEL": "1"} if access == "zstd" else {})}
+        out = _writes_dir(path.parent)
+        ref = out / "gdal-reference.zarr"
+        n, _ = _spawned(ZarrConvert.reference, str(path), str(ref), "Zarr", options)
+        size = lambda store: sum(f.stat().st_size for f in _files(store))  # noqa: E731
+        return {
+            "src": str(path), "warm": str(path.with_name("_warmup.zarr")), "out": str(out), "ref": str(ref), "driver": "Zarr",
+            "options": options, "n": n, "need_bytes": size(path), "gdal_out_bytes": size(ref), "tol": 0,
+        }
+
+
+FORMATS["zarr-convert"] = ZarrConvert
+PATHS["zarr-convert"] = [
+    "crates/terrio/src/drivers/zarr.rs",
+    "crates/terrio/src/drivers/mod.rs",
+    "crates/terrio/src/memfs.rs",
+    "crates/terrio/src/ops/translate.rs",  # the blocks a conversion copies
+    "crates/terrio/src/ops/strips.rs",  # its reader and writer at once
+    "crates/terrio/src/cog.rs",  # the lazy raster it reads
+    "python/src/ops.rs",
 ]
 
 

@@ -275,6 +275,7 @@ one file at a time. Each format lists the ways its files vary and the ways they 
 | JPEG 2000 | reversible 5/3 (lossless) or irreversible 9/7 (`QUALITY=25`), tiles of 512 or 1024 pixels or one tile, 6, 3 or 1 resolution levels, 1 or 3 bands, uint16 or uint8 | as GeoTIFF's; the 8x decimated read decodes a resolution level |
 | GeoTIFF writes (`geotiff-write`) | codec and predictor (none, DEFLATE, LZW and ZSTD with predictor 2 or 3, RGB and YCbCr JPEG), data type, tile size, band or pixel interleave, 1–12 bands | a COG with average overviews, a COG without overviews, a tiled GeoTIFF, the COG with one thread |
 | Zarr writes (`zarr-write`) | codec (none, ZLIB, GZIP, ZSTD, Blosc with lz4 or zstd and byte or bit shuffle, LZ4), data type, 1 or 12 bands, chunk size (256 or 512) | Zarr v2, Zarr v3, v2 with one thread |
+| Zarr conversions (`zarr-convert`) | data type, the source's chunk size (512 or 2048), both to chunks of 512 | output uncompressed, ZSTD |
 | GeoParquet writes (`geoparquet-write`) | geometry type (400,000 polygons or lines, 2,000,000 points) | WKB, a covering bbox column, Snappy, row groups of 65,536 rows |
 | FlatGeobuf and GeoPackage writes (`flatgeobuf-write`, `geopackage-write`) | geometry type, as GeoParquet writes | with a spatial index (FlatGeobuf's packed R-tree, GeoPackage's R-tree) |
 | GeoTIFF, real data (`geotiff-real`) | public files: a Sentinel-2 band with nodata, a sparse COG and a COG with a mask band made from it, a big-endian DEM in strips | as GeoTIFF's, and every band's mask |
@@ -373,6 +374,11 @@ v3, GDAL writes an integer array without nodata with `"fill_value": null`, which
 does not allow, where terrio writes 0, which GDAL reads as nodata: the integer v3 cases are
 `DIFFER` by their mask flags and nodata, with every pixel compared all the same (both write NaN
 for floats).
+
+Zarr conversions go from a store on disk to another, `terrio.convert` against `gdal.Translate`, and
+are compared as the writes are. The sources are 16384 x 4096 pixels, wide enough that the rows
+converted at a time are fewer than a chunk of 2048 pixels holds: a converter that decodes such a
+chunk again for each of them shows it in its time.
 
 GeoParquet writes load a GeoParquet fixture (terrio's `open_vector`, a GDAL `MEM` copy) and write
 it with `terrio.write_vector` and with `gdal.VectorTranslate` to the Parquet driver. terrio's
@@ -1263,6 +1269,8 @@ python scripts/perf_matrix.py fixtures --format zarr
 python scripts/perf_matrix.py run --format zarr --only shard --access window --quick
 python scripts/perf_matrix.py run --format geotiff-write      # the GeoTIFF fixtures, written
 python scripts/perf_matrix.py run --format zarr-write         # the same, as Zarr v2 and v3
+python scripts/perf_matrix.py fixtures --format zarr-convert
+python scripts/perf_matrix.py run --format zarr-convert       # Zarr stores, to stores of other chunks
 python scripts/perf_matrix.py fixtures --format geoparquet-write
 python scripts/perf_matrix.py run --format geoparquet-write   # the GeoParquet fixtures, written
 python scripts/perf_matrix.py run --format flatgeobuf-write   # the same, as FlatGeobuf
