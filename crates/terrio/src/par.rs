@@ -1364,10 +1364,17 @@ pub(crate) fn map_range_helped<R: Send>(n: usize, f: impl Fn(usize) -> R + Sync 
 #[cfg(all(threads, not(target_family = "wasm")))]
 fn helped(helpers: usize, work: &(dyn Fn() + Sync)) {
     use std::sync::{Arc, Condvar, Mutex, PoisonError};
-    /// What the jobs share with the caller: `work` until the caller takes it back, how many of them
-    /// are in it, and the first panic.
+    /// What the jobs share with the caller.
+    struct State {
+        /// The work, until the caller takes it back.
+        work: Option<&'static (dyn Fn() + Sync)>,
+        /// How many jobs are in it.
+        running: usize,
+        /// The first panic of a job.
+        panic: Option<Box<dyn std::any::Any + Send>>,
+    }
     struct Shared {
-        state: Mutex<(Option<&'static (dyn Fn() + Sync)>, usize, Option<Box<dyn std::any::Any + Send>>)>,
+        state: Mutex<State>,
         left: Condvar,
     }
     /// Takes `work` back and waits for the jobs in it, also when the caller's own call panics.
@@ -1375,8 +1382,8 @@ fn helped(helpers: usize, work: &(dyn Fn() + Sync)) {
     impl Drop for TakeBack {
         fn drop(&mut self) {
             let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.0 = None;
-            while state.1 > 0 {
+            state.work = None;
+            while state.running > 0 {
                 state = self.0.left.wait(state).unwrap_or_else(PoisonError::into_inner);
             }
         }
@@ -1385,29 +1392,29 @@ fn helped(helpers: usize, work: &(dyn Fn() + Sync)) {
     // under one lock, and `TakeBack`, dropped before this function returns or unwinds, removes it
     // and waits for the count to be zero: no job uses `work` after the borrow ends.
     let lent = unsafe { std::mem::transmute::<&(dyn Fn() + Sync), &'static (dyn Fn() + Sync)>(work) };
-    let shared = Arc::new(Shared { state: Mutex::new((Some(lent), 0, None)), left: Condvar::new() });
+    let shared = Arc::new(Shared { state: Mutex::new(State { work: Some(lent), running: 0, panic: None }), left: Condvar::new() });
     let back = TakeBack(shared.clone());
     for _ in 0..helpers {
         let shared = shared.clone();
         spawn(move || {
             let work = {
                 let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-                let Some(work) = state.0 else { return };
-                state.1 += 1;
+                let Some(work) = state.work else { return };
+                state.running += 1;
                 work
             };
             let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| with_thread_limit(1, work)));
             let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.1 -= 1;
+            state.running -= 1;
             if let Err(panic) = ended {
-                state.2.get_or_insert(panic);
+                state.panic.get_or_insert(panic);
             }
             shared.left.notify_all();
         });
     }
     work();
     drop(back);
-    let panic = shared.state.lock().unwrap_or_else(PoisonError::into_inner).2.take();
+    let panic = shared.state.lock().unwrap_or_else(PoisonError::into_inner).panic.take();
     if let Some(panic) = panic {
         std::panic::resume_unwind(panic);
     }
