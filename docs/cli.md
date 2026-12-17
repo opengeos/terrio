@@ -4279,6 +4279,8 @@ bound rather than inventing Z values or an incorrect Cartesian extent. Other fil
 metadata is retained only when identical across inputs; JSON reports
 `omitted_metadata_keys`, file/row-group counts, rows and encoded output bytes. Arrow schema
 metadata is regenerated to carry the merged GeoParquet metadata.
+The levels of detail of a Cloud Optimized GeoParquet (`geo.lod`) number the row groups of their own file:
+they are neither compared nor written.
 
 The operation reads headers and footers without decoding data pages and does not validate
 page integrity. Footer buffers grow with bytes received; complete footers and their
