@@ -978,20 +978,41 @@ fn write_zarr_by_strips(
 ) -> Result<()> {
     let (ow, oh) = read.read.size;
     let bands = read.read.bands.len();
-    let mut first = read.rows(src, 0, 1)?;
+    // The header comes from a read: of one pixel of a copy, not a row, which would decode a whole row
+    // of the source's blocks that is then read again.
+    let mut first = if read.copy { read.columns(0, 1).rows(src, 0, 1)? } else { read.rows(src, 0, 1)? };
+    first.raster.cols = ow;
     first.raster.data = RasterData::new_filled(first.raster.data_type, 0, 0.0);
     let header = read.header(src, first, oh);
     let out = crate::ZarrWriter::create(path, &header, options)?;
     // Strips of whole chunk rows, or shard rows: a shard is written at once.
-    let unit = out.block_shape()[1];
+    let [_, unit, unit_cols] = out.block_shape();
     let rows = rows_per_strip.unwrap_or_else(|| super::strips::strip_rows(ow, bands, 8, Some(unit))).clamp(1, oh).div_ceil(unit) * unit;
+    // Strips that would cut the source's blocks are cut across instead, into a few whole blocks of
+    // about the same bytes, so that each block is decoded once and no row of them is held whole.
+    let blocks = if read.copy && rows_per_strip.is_none() { src.block_alignment() } else { None };
+    let (rows, cols) = blocks
+        .filter(|&(w, h)| {
+            let (x, y, ..) = read.read.window.unwrap_or_default();
+            rows < oh
+                && !rows.is_multiple_of(h)
+                && h.is_multiple_of(unit)
+                && w.is_multiple_of(unit_cols)
+                && x % w as f64 == 0.0
+                && y % h as f64 == 0.0
+                && h <= 4 * super::strips::strip_rows(w, bands, 8, None)
+        })
+        .map_or((rows, ow), |(w, h)| (h, super::strips::strip_rows(h, bands, 8, Some(w))));
+    let across = ow.div_ceil(cols);
     let written = super::strips::pipelined(
-        oh.div_ceil(rows),
+        oh.div_ceil(rows) * across,
         |i| {
-            let (y, n) = (i * rows, rows.min(oh - i * rows));
-            Ok((y, n, read.rows(src, y, n)?.raster.data))
+            let (y, x) = (i / across * rows, i % across * cols);
+            let (n, w) = (rows.min(oh - y), cols.min(ow - x));
+            let data = if across == 1 { read.rows(src, y, n)? } else { read.columns(x, w).rows(src, y, n)? };
+            Ok(([0, y, x], [bands, n, w], data.raster.data))
         },
-        |_, (y, n, data)| out.write_block([0, y, 0], [bands, n, ow], &data),
+        |_, (offset, shape, data)| out.write_block(offset, shape, &data),
     )
     .and_then(|()| out.finish());
     if let Err(e) = written {
@@ -1211,6 +1232,15 @@ impl LazyRead {
         }
         let window = if self.read.window.is_none() && lw == w && lh == h { None } else { Some((x, y, lw, lh)) };
         LazyRead { read: ResampledReadOptions { window, size, resampling: Resampling::Nearest, ..self.read.clone() }, ..self.clone() }
+    }
+
+    /// The read of columns `x..x + w` of an output that copies a window of the source, for their
+    /// pixels: the georeferencing stays the whole output's.
+    fn columns(&self, x: usize, w: usize) -> LazyRead {
+        let (ow, oh) = self.read.size;
+        let (wx, wy, ..) = self.read.window.unwrap_or_default();
+        let window = if (x, w) == (0, ow) { self.read.window } else { Some((wx + x as f64, wy, w as f64, oh as f64)) };
+        LazyRead { read: ResampledReadOptions { window, size: (w, oh), ..self.read.clone() }, ..self.clone() }
     }
 
     fn strip_window(&self, y: usize, h: usize) -> Option<(f64, f64, f64, f64)> {
