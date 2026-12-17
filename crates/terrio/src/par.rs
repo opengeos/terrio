@@ -411,7 +411,9 @@ mod native {
     /// jobs held back are the parent's, like its pool: left alone, neither run nor dropped.
     /// Besides unlocking (atomics, a futex wake) and freeing the guards (glibc's malloc is usable
     /// in the child once `fork` returns), only atomics here, as a child of a process with threads
-    /// may only call async-signal-safe functions until `exec`.
+    /// may only call async-signal-safe functions until `exec`; and one lock, the HTTP budget's list
+    /// of files (`http::budget_after_fork`): free once `release_locks` let it go, so that
+    /// taking it is an atomic exchange, and iterating it allocates nothing.
     #[cfg(unix)]
     extern "C" fn child() {
         release_locks();

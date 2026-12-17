@@ -4184,6 +4184,10 @@ impl RangeReader {
             }
             files.retain(|(_, file)| file.strong_count() > 0);
             files.push((usage, Arc::downgrade(&shared)));
+            drop(files);
+            // The blocks of its first read, over the budget with the others', are taken back from
+            // them now, as a read's are (a look, not a read: the file is not marked read).
+            shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).reclaim();
         }
         Ok(Self { len, shared, pos: 0 })
     }
@@ -4503,8 +4507,9 @@ impl Shared {
     /// limit's budget, takes the excess back from the files read least recently, oldest blocks
     /// first, so that the files being read cache their share however many more are open (a stack
     /// of hundreds of COGs, read a few at a time). The files read most recently of all, as many as
-    /// were read at once (this one among them), keep theirs, and so does a file being read now:
-    /// its lock is only tried, never waited for.
+    /// were read at once (this one among them), keep up to their share, and so does a file being
+    /// read now: its lock is only tried, never waited for. Those read before them give their
+    /// blocks back first, and the recent ones then give back what they hold over their share.
     fn reclaim(&self) {
         let (Some(budget), Some(mine)) = (self.memory_bytes, &self.budget_use) else { return };
         let over = || BUDGET_HELD.load(Ordering::Relaxed).saturating_sub(budget);
@@ -7863,6 +7868,29 @@ pub(crate) mod tests {
             BUDGET_AT_ONCE.store(2, Ordering::Relaxed);
             assert_eq!(read_range(&mut other, 0, 21 * 4096), data[..21 * 4096]);
             assert_eq!([held(&alone), held(&other)], [43, 21], "the recent file kept its share, not all it held");
+            assert_eq!(BUDGET_HELD.load(Ordering::Relaxed), 256 << 10);
+            true
+        });
+    }
+
+    /// Under a memory limit a file's first read, made as it opens, is taken back from the others
+    /// as a read's blocks are: with a budget of 64 blocks of 4 KiB held by one file, opening
+    /// another leaves them 64 blocks together.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_files_first_read_is_taken_back_from_the_others_under_a_memory_limit() {
+        crate::par::alone(120, || {
+            let data = test_data();
+            let (url, _) = serve(data.clone(), Mode::Ranges);
+            let _limit = crate::vsi::tests::RssLimit::set(2 << 20);
+            let mut first = RangeReader::open_with(&Remote::Url(url.clone()), options()).unwrap();
+            for off in (0..64 * 4096).step_by(16 << 10) {
+                assert_eq!(read_range(&mut first, off as u64, 16 << 10), data[off..off + (16 << 10)]);
+            }
+            let opts = HttpOptions { ingested_bytes_at_open: Some(8 * 4096), ..options() };
+            let second = RangeReader::open_with(&Remote::Url(url), opts).unwrap();
+            let held = |r: &RangeReader| r.shared.lock().unwrap().blocks.len();
+            assert_eq!([held(&first), held(&second)], [56, 8], "the first file gave back the second's first blocks");
             assert_eq!(BUDGET_HELD.load(Ordering::Relaxed), 256 << 10);
             true
         });
