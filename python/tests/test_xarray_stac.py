@@ -712,18 +712,21 @@ def test_an_asset_with_a_null_crs_does_not_inherit_its_items(items):
 def test_items_with_different_nodata_or_scales_are_written_as_floats(items, tmp_path):
     _bands(items, "red", nodata=0, scale=0.25)
     items[1]["assets"]["red"]["raster:bands"] = [{"nodata": 7, "scale": 0.25}]
+    # Written last: without a NetCDF writer, the first write skips the rest of the test.
+    written = []
     for kwargs in ({"masked": True}, {"mask_and_scale": True}):
         ds = txr.open_stac(items, ["red"], **kwargs)
         assert not {"dtype", "_FillValue", "scale_factor"} & set(ds.red.encoding)
-        out = tmp_path / f"{len(kwargs)}{sorted(kwargs)[0]}.nc"
-        _written_and_read_back(ds.drop_vars("spatial_ref"), out)
+        written.append((ds, tmp_path / f"{len(kwargs)}{sorted(kwargs)[0]}.nc"))
     # A scale alone that differs: the masked cube is packed, the scaled one is not.
     _bands(items, "red", nodata=0, scale=0.25)
     items[2]["assets"]["red"]["raster:bands"] = [{"nodata": 0, "scale": 0.5}]
     assert txr.open_stac(items, ["red"], masked=True).red.encoding["_FillValue"] == 0
     ds = txr.open_stac(items, ["red"], mask_and_scale=True)
     assert not {"dtype", "_FillValue", "scale_factor"} & set(ds.red.encoding)
-    _written_and_read_back(ds.drop_vars("spatial_ref"), tmp_path / "scale.nc")
+    written.append((ds, tmp_path / "scale.nc"))
+    for ds, out in written:
+        _written_and_read_back(ds.drop_vars("spatial_ref"), out)
 
 
 def test_an_asset_with_its_own_crs_takes_none_of_its_items_grid(items):
