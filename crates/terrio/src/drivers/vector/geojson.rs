@@ -176,8 +176,35 @@ fn atoi(s: &str) -> i64 {
 
 /// Reads a GeoJSON file.
 pub fn read(path: &str) -> Result<Layer> {
+    if let Some(layer) = read_collection(path)? {
+        return Ok(layer);
+    }
     let stem = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
     parse(&std::fs::read(path)?, stem)
+}
+
+/// The layer of a file that holds a FeatureCollection, read from the file feature by feature, so
+/// that memory never holds its text. `None` for anything else, which [`parse`] takes whole, and for
+/// a pipe, which gives its bytes only once.
+pub(crate) fn read_collection(path: &str) -> Result<Option<Layer>> {
+    let Some(len) = std::fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.len()) else { return Ok(None) };
+    reserve_parse_memory(usize::try_from(len).unwrap_or(usize::MAX), "GeoJSON")?;
+    let stem = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
+    // Opened once, so that both passes read one document even if another replaces it meanwhile.
+    let file = std::fs::File::open(path)?;
+    let open = || {
+        let mut file = file.try_clone()?;
+        std::io::Seek::rewind(&mut file)?;
+        Ok(file)
+    };
+    // Rewritten in place, it may have given each pass another document.
+    let before = stamp(&file);
+    Ok(crate::stream::read_geojson_collection(open, stem, || stamp(&file) == before).unwrap_or(None))
+}
+
+/// What tells that an open file was written to: its length and modification time.
+fn stamp(file: &std::fs::File) -> Option<(u64, Option<std::time::SystemTime>)> {
+    file.metadata().ok().map(|m| (m.len(), m.modified().ok()))
 }
 
 /// Parses GeoJSON. `default_name` names a layer whose collection has no `name`.
@@ -188,7 +215,7 @@ pub fn parse(bytes: &[u8], default_name: &str) -> Result<Layer> {
     // features rather than the document's tree; anything else, and any document the scan cannot take
     // as the whole parse would, is parsed whole, errors included. The scan skips a byte order mark
     // itself.
-    if let Ok(Some(layer)) = crate::stream::read_geojson_collection(|| Ok(bytes), default_name) {
+    if let Ok(Some(layer)) = crate::stream::read_geojson_collection(|| Ok(bytes), default_name, || true) {
         return Ok(layer);
     }
     parse_tree(text, default_name)
@@ -2048,7 +2075,7 @@ mod tests {
                 assert_eq!(got, want, "document {k}: {doc:.200}");
             }
             let open = || Ok(std::fs::File::open(&path)?);
-            streamed.push(matches!(crate::stream::read_geojson_collection(open, &name), Ok(Some(_))));
+            streamed.push(matches!(crate::stream::read_geojson_collection(open, &name, || true), Ok(Some(_))));
         }
         // The collections that stream as they parse are read as streams; a document of another
         // shape, a number past the 64-bit range, a member that is no feature, an invalid or
@@ -2056,6 +2083,67 @@ mod tests {
         // byte order mark included) and a repeated `features` member are read whole.
         let expected = "TTTTTTTFFFFFFFFTFTFTFFFFTFFFFFFFFFFFFFFFT";
         assert_eq!(streamed.iter().map(|&s| if s { 'T' } else { 'F' }).collect::<String>(), expected);
+    }
+
+    /// A file rewritten in place between the two passes is not read as a mix of its documents, and
+    /// leaves no field type behind.
+    #[test]
+    fn a_file_rewritten_in_place_between_the_passes_is_not_streamed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("doc.geojson");
+        let write = |key: &str| {
+            let feature = format!(r#"{{"type":"Feature","properties":{{"{key}":[1]}},"geometry":null}}"#);
+            std::fs::write(&path, format!(r#"{{"type":"FeatureCollection","features":[{feature}]}}"#)).unwrap();
+        };
+        for rewritten in [false, true] {
+            write("a");
+            let file = std::fs::File::open(&path).unwrap();
+            let (before, passes) = (stamp(&file), std::cell::Cell::new(0));
+            let open = || {
+                passes.set(passes.get() + 1);
+                if rewritten && passes.get() == 2 {
+                    // Longer than the steps of the file system's clock.
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    write("b");
+                }
+                Ok(std::fs::File::open(&path)?)
+            };
+            let read = || crate::stream::read_geojson_collection(open, "doc", || stamp(&file) == before).unwrap();
+            let (layer, lists) = with_list_types(read);
+            assert_eq!((layer.is_none(), lists.is_empty()), (rewritten, rewritten));
+        }
+    }
+
+    /// A file replaced while it is read gives the old layer or the new one, never the features of
+    /// one with the fields of the other.
+    #[test]
+    fn a_file_replaced_while_it_is_read_is_one_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, next) = (dir.path().join("doc.geojson"), dir.path().join("next"));
+        let write = |to: &std::path::Path, key: &str| {
+            let feature = format!(r#"{{"type":"Feature","properties":{{"{key}":1}},"geometry":null}}"#);
+            std::fs::write(to, format!(r#"{{"type":"FeatureCollection","features":[{}]}}"#, vec![feature; 2000].join(","))).unwrap();
+        };
+        write(&path, "a");
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for key in ["b", "a"].iter().cycle() {
+                    if done.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    write(&next, key);
+                    std::fs::rename(&next, &path).unwrap();
+                }
+            });
+            let mixed = (0..200).filter(|_| {
+                let layer = read_collection(path.to_str().unwrap()).unwrap().unwrap();
+                layer.features.iter().any(|f| f.attributes != [FieldValue::Integer(1)])
+            });
+            let mixed = mixed.count();
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(mixed, 0, "reads of 200 that mix the two documents");
+        });
     }
 
     #[test]

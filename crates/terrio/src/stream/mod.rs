@@ -1117,11 +1117,19 @@ fn open_geojson(path: &str, stem: &str, batch: usize) -> Result<(Layer, Box<dyn 
 /// The layer of a GeoJSON FeatureCollection, read feature by feature as [`open_geojson`] streams
 /// it, so that memory holds the layer and a batch of features, not the document's parsed tree
 /// (many times its size). `open` gives the document from its start, as often as needed. `None`
-/// when [`scan_geojson`] gives none: the caller then parses the document whole.
-pub(crate) fn read_geojson_collection<R: Read + Send>(open: impl Fn() -> Result<R>, stem: &str) -> Result<Option<Layer>> {
+/// when [`scan_geojson`] gives none, or when the document is no longer `unchanged` once read: the
+/// caller then parses the document whole.
+pub(crate) fn read_geojson_collection<R: Read + Send>(
+    open: impl Fn() -> Result<R>,
+    stem: &str,
+    unchanged: impl Fn() -> bool,
+) -> Result<Option<Layer>> {
     let Some((mut layer, scan, mut source)) = scan_geojson(open, stem, 16384)? else { return Ok(None) };
     while let Some(batch) = source.next_batch()? {
         layer.features.extend(batch);
+    }
+    if !unchanged() {
+        return Ok(None);
     }
     geojson::declare_read(&layer, &scan);
     Ok(Some(layer))
