@@ -1735,7 +1735,7 @@ fn open_tile_archive(path: &str, options: &VectorOpenOptions) -> Result<Dataset>
     Err(Error::disabled("tiles"))
 }
 
-fn open_local(path: &str, options: &VectorOpenOptions) -> Result<Dataset> {
+pub(crate) fn open_local(path: &str, options: &VectorOpenOptions) -> Result<Dataset> {
     if crate::tiles::archive_kind(path).is_some() {
         return open_tile_archive(path, options);
     }

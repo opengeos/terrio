@@ -5088,14 +5088,14 @@ impl parquet::file::reader::ChunkReader for RangeReader {
 /// ranges, and records each request's `Range` header (`None` without one). Returns its base URL.
 #[cfg(test)]
 pub(crate) fn test_server(data: Vec<u8>) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
-    test_server_with(data, Duration::ZERO, |_, _| false)
+    test_server_with(data, None, Duration::ZERO, |_, _| false)
 }
 
 /// As [`test_server`], each response sent `delay` after its request came: a link of that round
 /// trip.
 #[cfg(test)]
 pub(crate) fn test_server_delayed(data: Vec<u8>, delay: Duration) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
-    test_server_with(data, delay, |_, _| false)
+    test_server_with(data, None, delay, |_, _| false)
 }
 
 /// A [`test_server`] that answers a range request `(first, last)` with status 503 when `fail`
@@ -5105,7 +5105,15 @@ pub(crate) fn test_server_failing(
     data: Vec<u8>,
     fail: impl FnMut(usize, usize) -> bool + Send + 'static,
 ) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
-    test_server_with(data, Duration::ZERO, fail)
+    test_server_with(data, None, Duration::ZERO, fail)
+}
+
+/// A [`test_server`] that answers a range request reaching the file's end from `late`, another
+/// document of the same length: a server that shows one file and sends another.
+#[cfg(test)]
+pub(crate) fn test_server_swapping(data: Vec<u8>, late: Vec<u8>) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
+    assert_eq!(data.len(), late.len());
+    test_server_with(data, Some(late), Duration::ZERO, |_, _| false)
 }
 
 /// A [`test_server`] whose responses are sent `delay` after their request and that answers a
@@ -5113,6 +5121,7 @@ pub(crate) fn test_server_failing(
 #[cfg(test)]
 fn test_server_with(
     data: Vec<u8>,
+    late: Option<Vec<u8>>,
     delay: Duration,
     mut fail: impl FnMut(usize, usize) -> bool + Send + 'static,
 ) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
@@ -5151,7 +5160,8 @@ fn test_server_with(
                         b - a + 1,
                         data.len()
                     );
-                    [head.into_bytes(), data[a..=b].to_vec()].concat()
+                    let sent = late.as_ref().filter(|_| b == data.len() - 1).unwrap_or(&data);
+                    [head.into_bytes(), sent[a..=b].to_vec()].concat()
                 }
                 _ => [format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len()).into_bytes(), data.clone()]
                     .concat(),

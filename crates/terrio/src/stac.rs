@@ -2470,7 +2470,9 @@ fn open_over_limit(path: &str, loc: &crate::vfs::Location) -> Option<Result<Prob
     Some(crate::vfs::resolve(path).and_then(|local| {
         let open = || {
             crate::formats::check_allowed(local.as_str(), None)?;
-            crate::dataset::open_native(local.as_str())
+            // Not `open_native`: it would probe the copy for STAC as a local document, whose links may
+            // lead to local files, and the server may have sent other bytes than those judged above.
+            crate::dataset::open_local(local.as_str(), &crate::VectorOpenOptions::default())
         };
         crate::dataset::typed_lists_of(open)
             .map(|ds| Probe::Other(Box::new(ds)))
@@ -4056,6 +4058,35 @@ mod tests {
         let error = crate::open_vector(&format!("{server}/points.geojson?token=secret"), &Default::default()).unwrap_err().to_string();
         let local = std::env::temp_dir().to_string_lossy().into_owned();
         assert!(error.contains(&format!("{server}/points.geojson")) && !error.contains("secret") && !error.contains(&local), "{error}");
+    }
+
+    /// A server that shows an ordinary document and then sends a STAC catalog linking to a local
+    /// file does not have that file read.
+    #[cfg(remote)]
+    #[test]
+    fn a_copy_over_the_limit_is_not_probed_as_a_local_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let private = dir.path().join("private.json");
+        let item = json!({"type": "Feature", "stac_version": "1.0.0", "id": "private-item", "assets": {}, "links": [],
+            "geometry": {"type": "Point", "coordinates": [1, 2]}, "properties": {"datetime": null, "note": "private-note"}});
+        std::fs::write(&private, item.to_string()).unwrap();
+        let mut shown = br#"{"type":"FeatureCollection","#.to_vec();
+        shown.resize(100 << 20, b' ');
+        shown.extend_from_slice(br#""features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[1,2]},"properties":{}}]}"#);
+        let mut sent = shown.clone();
+        let catalog = json!([{"rel": "item", "href": private.to_str().unwrap()}]);
+        let catalog = format!(r#""type":"Catalog","stac_version":"1.0.0","id":"c","description":"d","links":{catalog},"#);
+        sent[20_000..20_000 + catalog.len()].copy_from_slice(catalog.as_bytes());
+        let (server, _) = crate::http::test_server_swapping(shown, sent);
+        let path = format!("{server}/points.geojson");
+        let opened = [
+            format!("{:?}", crate::open_vector(&path, &Default::default())),
+            format!("{:?}", crate::open(&path)),
+            format!("{:?}", crate::list_layers(&path)),
+        ];
+        assert!(opened.iter().all(|opened| !opened.contains("private-item") && !opened.contains("private-note")), "{opened:?}");
+        // The catalog is read as the plain document it is.
+        assert!(opened[0].contains("stac_version"), "{opened:?}");
     }
 
     /// Ordinary JSON retains its native error and does not acquire STAC credential policy.
