@@ -2564,12 +2564,12 @@ def _size_sparse_file(fd: int, size: int) -> None:
 class _Spill:
     """An array of a writer in a temporary file mapped in memory, and the blocks written to it.
 
-    The file is created beside the output without a name (or unlinked as soon as it is created,
-    where the system cannot create it so; on Windows, opened to be deleted once closed), so that
-    it goes with the process however that ends. It is created at the array's size without being
-    written, its pages allocated as pixels are written to them. The pixels of a block (of the
-    output's blocks, per band) never written are `fill`, neither written to the file nor read
-    from it.
+    The file is created beside the output, or in the temporary directory for a remote one, without
+    a name (or unlinked as soon as it is created, where the system cannot create it so; on
+    Windows, opened to be deleted once closed), so that it goes with the process however that
+    ends. It is created at the array's size without being written, its pages allocated as pixels
+    are written to them. The pixels of a block (of the output's blocks, per band) never written
+    are `fill`, neither written to the file nor read from it.
     """
 
     def __init__(
@@ -2589,11 +2589,14 @@ class _Spill:
             fill: The value of the pixels never written.
             block: The output's block shape, `(rows, columns)`.
         """
-        self._file = tempfile.TemporaryFile(
-            dir=os.path.dirname(path) or ".",
-            prefix=os.path.basename(path) + ".terrio-",
-            suffix=".tmp",
-        )
+        directory: str | None = os.path.dirname(path) or "."
+        prefix = os.path.basename(path) + ".terrio-"
+        if _is_remote(path):
+            # Where the file sent is written too. A URL's name can hold a token.
+            config = _terrio.config_get
+            directory = config("TERRIO_TMPDIR") or config("CPL_TMPDIR") or None
+            prefix = "terrio-"
+        self._file = tempfile.TemporaryFile(dir=directory, prefix=prefix, suffix=".tmp")
         try:
             _size_sparse_file(self._file.fileno(), int(np.prod(shape)) * np.dtype(dtype).itemsize)
             self.array: np.ndarray = np.memmap(self._file, dtype=dtype, mode="r+", shape=shape)
@@ -3837,7 +3840,11 @@ class DatasetWriter(DatasetReader):
                 # then regenerated otherwise than a file's (`mask_levels` in gtiff_write.rs).
                 opts["@MASK_WITHOUT_DATASET"] = "YES"
         tmp = self._path + f".tmp-{uuid.uuid4().hex}"
-        target = tmp if self.mode == "r+" or streaming else self._path
+        # An object is replaced by a complete file only, as the writers send it.
+        remote = _is_remote(self._path)
+        if sidecar_mask and remote:
+            raise RasterioIOError("Write failed: a mask in a .msk file is written locally only")
+        target = tmp if self.mode == "r+" or (streaming and not remote) else self._path
         # The sidecar mask is written first beside its place, then both files are put in place
         # once the dataset is written: a failure while writing leaves the dataset and its mask as
         # they were (only between the two renames could the dataset be new and its mask old).
@@ -4183,10 +4190,9 @@ class DatasetWriter(DatasetReader):
                     if source is not None:
                         del part
         except BaseException:
-            # Closing an incomplete writer fails too ("N rows written of M"): keep the first
-            # error, which says what went wrong.
-            with contextlib.suppress(Exception):
-                w.close()
+            # Not closed, which would send an object whose rows were all written before an
+            # interruption, nor left to the garbage collector: the traceback keeps the writer.
+            w._discard()
             raise
         w.close()
 

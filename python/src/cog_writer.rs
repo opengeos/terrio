@@ -177,4 +177,9 @@ impl PyCogWriter {
             None => Ok(()),
         }
     }
+
+    /// Closes the file without completing it: one for an object store is removed, and not sent.
+    fn _discard(&mut self) {
+        self.inner = None;
+    }
 }
