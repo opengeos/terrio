@@ -303,6 +303,10 @@ pub(super) struct Repository {
     /// What requests those files, by bucket or server.
     #[cfg(remote)]
     fetchers: Mutex<HashMap<String, Arc<crate::http::ObjectFetcher>>>,
+    /// Set once such a file was read with the user's credentials: the consent that took counts for
+    /// the chunks kept in memory too.
+    #[cfg(remote)]
+    credentialed: std::sync::OnceLock<Box<crate::stac::AssetReadPolicy>>,
 }
 
 /// Reads a snapshot or a manifest, which must be there.
@@ -486,6 +490,8 @@ impl Repository {
                 context: crate::stac::AssetReadContext::capture(crate::stac::AssetReadPolicy::current()),
                 #[cfg(remote)]
                 fetchers: Mutex::default(),
+                #[cfg(remote)]
+                credentialed: std::sync::OnceLock::new(),
             },
             documents,
         )))
@@ -567,14 +573,23 @@ impl Repository {
         };
         // One per bucket or server: each learns the region of its bucket.
         let host = location.splitn(4, '/').take(3).collect::<Vec<_>>().join("/");
+        // An S3 location is a URL, as Icechunk 2.4.2 reads it, where terrio's are the object's key as it is.
+        let key = location
+            .starts_with("s3://")
+            .then(|| crate::vsi::listing::percent_decoded(location.split(['?', '#']).next().unwrap_or_default()));
         let read = || {
-            let file = crate::vfs::Location::parse_unarchived(location).remote();
+            let file = crate::vfs::Location::parse_unarchived(key.as_deref().unwrap_or(location)).remote();
             let file = file.ok_or_else(|| bad(format!("'{}' names no file", crate::vsi::redact_diagnostic_location(location))))?;
             let fetcher = {
                 let mut fetchers = self.fetchers.lock().unwrap_or_else(PoisonError::into_inner);
-                fetchers.entry(host).or_insert_with(|| Arc::new(crate::http::ObjectFetcher::new())).clone()
+                // With the options of the open, not those of the first thread that reads.
+                fetchers.entry(host).or_insert_with(|| Arc::new(self.context.as_opened(crate::http::ObjectFetcher::new))).clone()
             };
-            fetcher.get_unchanged(&file, crate::http::ByteRange::At(offset, len), unchanged)
+            let bytes = fetcher.get_unchanged(&file, crate::http::ByteRange::At(offset, len), unchanged);
+            if let Some(policy) = crate::stac::AssetReadPolicy::current().filter(|p| p.is_credentialed()) {
+                let _ = self.credentialed.set(Box::new(policy));
+            }
+            bytes
         };
         let _scope = self.context.enter_for_read()?;
         let policy = self.files.asset_policy()?;
@@ -583,6 +598,16 @@ impl Repository {
             Error::InvalidArgument(m) => Error::InvalidArgument(m.replacen("STAC: ", "Icechunk: ", 1)),
             e => e,
         })
+    }
+
+    /// Whether the chunks kept in memory may be given without asking for them again: not once the
+    /// consent some were read with is withdrawn.
+    pub(super) fn gives_kept_chunks(&self) -> bool {
+        #[cfg(remote)]
+        if let Some(policy) = self.credentialed.get() {
+            return policy.check_consent().is_ok();
+        }
+        true
     }
 
     #[cfg(not(remote))]

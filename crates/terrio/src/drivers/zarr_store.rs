@@ -737,6 +737,11 @@ impl Node {
         }
     }
 
+    /// Whether the chunks kept in memory may be given without asking the store for them.
+    pub(crate) fn gives_kept_chunks(&self) -> bool {
+        !matches!(&self.store.backend, Backend::Icechunk(repository) if !repository.gives_kept_chunks())
+    }
+
     /// The local directory the store's files are in, which an output there would replace.
     pub(crate) fn source_directory(&self) -> Option<&Path> {
         match &self.store.backend {

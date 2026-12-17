@@ -153,21 +153,23 @@ fn serve_virtual(dir: &Path, web: Option<&str>) -> String {
         std::fs::write(dir.join(file), bytes).unwrap();
     }
     let (url, ..) = serve(dir.to_path_buf());
-    let host = web.unwrap_or(&url).trim_start_matches("http://").as_bytes().to_vec();
+    // A part of an archive's bytes is read as that of any file.
+    edit_manifests(dir, "http://127.0.0.1:00000/files/web.bin", &format!("{}/files/web.zip", web.unwrap_or(&url)));
+    url
+}
+
+/// Puts `to` in place of `from`, of the same length, in the manifests of the repository in `dir`.
+fn edit_manifests(dir: &Path, from: &str, to: &str) {
+    assert_eq!(from.len(), to.len());
     for e in std::fs::read_dir(dir.join("a.icechunk/manifests")).unwrap().flatten() {
         let file = std::fs::read(e.path()).unwrap();
         let (header, body) = file.split_at(39);
         let mut manifest = zrip::decompress(body).unwrap();
-        while let Some(at) = manifest.windows(15).position(|w| w == b"127.0.0.1:00000") {
-            manifest[at..at + 15].copy_from_slice(&host);
-        }
-        // A part of an archive's bytes is read as that of any file.
-        while let Some(at) = manifest.windows(13).position(|w| w == b"files/web.bin") {
-            manifest[at + 10..at + 13].copy_from_slice(b"zip");
+        while let Some(at) = manifest.windows(from.len()).position(|w| w == from.as_bytes()) {
+            manifest[at..at + from.len()].copy_from_slice(to.as_bytes());
         }
         std::fs::write(e.path(), [header, &zrip::compress(&manifest, 3).unwrap()].concat()).unwrap();
     }
-    url
 }
 
 fn value(y: usize, x: usize) -> u16 {
@@ -231,6 +233,33 @@ fn a_file_that_changed_since_the_commit_is_an_error() {
     assert!(cloud_chunk(&store, 2).unwrap_err().to_string().contains("is missing"));
 }
 
+/// The location of a file in S3 is a URL, as Icechunk reads it: `%20` is a space of the name.
+#[test]
+fn the_name_of_an_s3_file_is_decoded_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = serve_virtual(dir.path(), None);
+    options(&url, &[]);
+    edit_manifests(dir.path(), &format!("{url}/files/web.zip"), "s3://bucket/files/a%20b%23c%2525d.zp");
+    // The file whose name is asked as that.
+    std::fs::rename(dir.path().join("files/web.zip"), dir.path().join("bucket/files/a%20b%23c%2525d.zp")).unwrap();
+    let expected: Vec<f64> = (0..80).flat_map(|y| (0..70).map(move |x| value(y, x).into())).collect();
+    assert_eq!(pixels(&format!("ZARR:\"{url}/a.icechunk\":/web")).unwrap(), expected);
+}
+
+/// The first read does not choose the options of the next ones.
+#[test]
+fn the_options_of_a_read_are_not_kept_for_the_next() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = serve_virtual(dir.path(), None);
+    options(&url, &[]);
+    let mut opened = LazyRaster::open(&format!("ZARR:\"{url}/a.icechunk\":/web")).unwrap();
+    // No answer is that fast.
+    options(&url, &[("GDAL_HTTP_TIMEOUT", "0.000001"), ("GDAL_HTTP_MAX_RETRY", "0")]);
+    let _ = opened.read();
+    terrio::config::pop_scope();
+    opened.read().unwrap();
+}
+
 /// Who wrote a repository on a server does not choose where the user's credentials go.
 #[test]
 fn credentials_are_sent_outside_a_repository_on_a_server_only_with_consent() {
@@ -253,7 +282,14 @@ fn credentials_are_sent_outside_a_repository_on_a_server_only_with_consent() {
         options(&url, &[credentials, &[(consent.0, "NO")]].concat());
         let error = opened.read().map(|_| ()).unwrap_err().to_string();
         assert!(error.contains("Icechunk: ") && error.contains(consent.0), "{array}: {error}");
-        for _ in 0..3 {
+        // Also for the chunks that an earlier read, with it, left in memory.
+        let window = Window { x: 1, y: 1, width: 2, height: 2 };
+        options(&url, &[credentials, &[consent]].concat());
+        opened.read_window(window, &Default::default()).unwrap();
+        options(&url, &[credentials, &[(consent.0, "NO")]].concat());
+        let error = opened.read_window(window, &Default::default()).map(|_| ()).unwrap_err().to_string();
+        assert!(error.contains("Icechunk: ") && error.contains(consent.0), "{array}: {error}");
+        for _ in 0..5 {
             terrio::config::pop_scope();
         }
     }
