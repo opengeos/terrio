@@ -310,14 +310,16 @@ impl Pipeline {
     }
 
     /// The bytes decoding a chunk of shape `shape` (not a shard) allocates beside its stored bytes:
-    /// the codecs' output, reserved at once for the chunk's elements as stored and the slack, and
+    /// the codecs' output, reserved at once for the chunk's elements as stored and the slack (twice
+    /// when what a codec decompressed is then unshuffled), and
     /// a buffer of its elements when they are converted. Nothing else: a chunk in Fortran order,
     /// or transposed, is read in the order it is stored.
     fn decoding_bytes(&self, shape: &[usize], t: DataType) -> Result<usize> {
         let decoded =
             if self.codecs.is_empty() { 0 } else { self.stage_len(shape, t)?.checked_add(CODEC_SLACK + 1).ok_or_else(too_large)? };
+        let shuffled = if self.codecs.iter().skip(1).any(|c| matches!(c, Codec::Shuffle(_))) { decoded } else { 0 };
         let converted = if self.converts(t) { bytes_of(element_count(shape)?, t.size_bytes())? } else { 0 };
-        decoded.checked_add(converted).ok_or_else(too_large)
+        decoded.checked_add(shuffled).and_then(|n| n.checked_add(converted)).ok_or_else(too_large)
     }
 }
 
@@ -6532,6 +6534,10 @@ mod tests {
         }
         for size in [1, 4, 9] {
             assert!(decompress(&Codec::Shuffle(size), vec![0; 9], 8).is_err(), "more than the chunk holds");
+        }
+        for (codecs, held) in [(vec![Codec::Zlib], 1), (vec![Codec::Shuffle(2)], 1), (vec![Codec::Zlib, Codec::Shuffle(2)], 2)] {
+            let p = Pipeline { codecs, ..Default::default() };
+            assert_eq!(p.decoding_bytes(&[5, 7], DataType::U16).unwrap(), held * (70 + CODEC_SLACK + 1), "{:?}", p.codecs);
         }
     }
 
