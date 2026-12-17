@@ -3,10 +3,13 @@
 The store must be the one the array written whole gives, byte for byte.
 """
 
+import contextlib
 import http.server
 import os
 import threading
+import time
 import warnings
+import weakref
 
 import numpy as np
 import pytest
@@ -541,11 +544,10 @@ def test_a_colormap_on_a_block_written_store_is_refused(tmp_path):
         rds.close()
 
 
-def test_a_dask_array_is_written_to_s3_and_not_updated_there(tmp_path):
-    """Blocks written from dask's threads reach the endpoint and credentials of the calling thread's
-    `Env`; the store reads back, and opening it in `r+` uploads nothing beside it."""
-    objects = {}
-    puts = []
+@contextlib.contextmanager
+def _bucket():
+    """An S3 endpoint used through `Env`: its objects by path, the paths put, and those refused."""
+    objects, puts, refused = {}, [], set()
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -561,9 +563,13 @@ def test_a_dask_array_is_written_to_s3_and_not_updated_there(tmp_path):
                 self.wfile.write(body)
 
         def do_PUT(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            signed = "Credential=key/" in self.headers.get("Authorization", "")
+            if not signed or self.path in refused:
+                return self.reply(403)
             puts.append(self.path)
-            objects[self.path] = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-            self.reply(200 if "Credential=key/" in self.headers.get("Authorization", "") else 403)
+            objects[self.path] = body
+            self.reply(200)
 
         def do_GET(self):
             if "list-type=2" in self.path:
@@ -578,7 +584,6 @@ def test_a_dask_array_is_written_to_s3_and_not_updated_there(tmp_path):
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    da = _array(3, 300, 200, dtype="uint16", nodata=0)
     try:
         with terrio.rio.Env(
             AWS_S3_ENDPOINT=f"127.0.0.1:{server.server_port}",
@@ -588,15 +593,110 @@ def test_a_dask_array_is_written_to_s3_and_not_updated_there(tmp_path):
             AWS_SECRET_ACCESS_KEY="secret",
             AWS_REGION="us-east-1",
         ):
-            da.chunk(y=100, x=70).terrio.to_raster("s3://bucket/out.zarr", compress="ZSTD")
-            local = _written(tmp_path, "local", da, compress="ZSTD")
-            assert {k[len("/bucket/out.zarr/") :]: v for k, v in objects.items()} == _tree(local)
-            np.testing.assert_array_equal(terrio.open_raster("s3://bucket/out.zarr").read(), da)
-            puts.clear()
-            with pytest.raises(RasterioIOError, match="remote dataset is not updated"):
-                with terrio.rio.open("s3://bucket/out.zarr", "r+") as dst:
-                    dst.write(dst.read(1), 1)
-            assert not puts
+            yield objects, puts, refused
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_a_dask_array_is_written_to_s3_and_not_updated_there(tmp_path):
+    """Blocks written from dask's threads reach the endpoint and credentials of the calling thread's
+    `Env`; the store reads back, and opening it in `r+` uploads nothing beside it."""
+    da = _array(3, 300, 200, dtype="uint16", nodata=0)
+    with _bucket() as (objects, puts, _):
+        da.chunk(y=100, x=70).terrio.to_raster("s3://bucket/out.zarr", compress="ZSTD")
+        local = _written(tmp_path, "local", da, compress="ZSTD")
+        assert {k[len("/bucket/out.zarr/") :]: v for k, v in objects.items()} == _tree(local)
+        np.testing.assert_array_equal(terrio.open_raster("s3://bucket/out.zarr").read(), da)
+        puts.clear()
+        with pytest.raises(RasterioIOError, match="remote dataset is not updated"):
+            with terrio.rio.open("s3://bucket/out.zarr", "r+") as dst:
+                dst.write(dst.read(1), 1)
+        assert not puts
+
+
+@pytest.mark.parametrize("piece", [1, 5000, 10**9], ids=["a block", "a few blocks", "a strip"])
+@pytest.mark.parametrize("source", ["memory", "file"])
+@pytest.mark.parametrize(
+    "bands,flips,dtype,nodata,options",
+    [
+        (None, (False, False), "float32", None, {"blocksize": "32,32"}),
+        (3, (True, True), "uint16", 0, {"blocksize": "1,64,32", "compress": "zstd"}),
+        (3, (False, False), "int16", -1, {"blocksize": "2,32,64"}),
+        (
+            None,
+            (True, False),
+            "uint16",
+            None,
+            {"blocksize": "16,16", "shard_size": "32,48", "format": "ZARR_V3"},
+        ),
+        (1, (False, False), "float32", -1.0, {"blocksize": "32,32", "overview_levels": "2"}),
+    ],
+)
+def test_the_pieces_sent_to_s3_give_the_store_of_the_whole_array(
+    tmp_path, monkeypatch, bands, flips, dtype, nodata, options, source, piece
+):
+    da = _array(bands, 150, 130, dtype=dtype, flip_y=flips[0], flip_x=flips[1], nodata=nodata)
+    if source == "file":
+        da.terrio.to_raster(str(tmp_path / "source.tif"))
+        da = txr.open_rasterio(str(tmp_path / "source.tif"))
+    whole = _written(tmp_path, "whole", da, **options)
+    monkeypatch.setattr(_writer, "_STRIP_BYTES", 40_000)
+    monkeypatch.setattr(_writer, "_PIECE_BYTES", piece)
+    with _bucket() as (objects, puts, _):
+        # GDAL's name of the same place.
+        da.terrio.to_raster("/vsis3/bucket/out.zarr", **options)
+        assert {k[len("/bucket/out.zarr/") :]: v for k, v in objects.items()} == _tree(whole)
+        assert len(puts) == len(set(puts)), "each object once"
+
+
+def test_a_piece_is_of_whole_blocks_and_no_larger_than_it_must():
+    for block, shape, size in [
+        ((1, 512, 512), (16384, 16384), 2),
+        ((1, 1024, 1024), (16384, 16384), 4),
+        ((1, 512, 512), (200, 1024, 1024), 4),
+        ((4, 256, 256), (4, 5000, 700), 1),
+    ]:
+        rows, columns = _writer._piece_shape(block, shape, np.prod(shape[:-2]) * shape[-1] * size)
+        assert rows % block[1] == 0 and columns % block[2] == 0
+        piece = rows * columns * np.prod(shape[:-2]) * size
+        assert piece <= max(_writer._PIECE_BYTES, block[1] * block[2] * np.prod(shape[:-2]) * size)
+
+
+@pytest.mark.parametrize("shape", [(2048, 512), (2048, 8192), (40, 512, 64), (40, 512, 128)])
+def test_a_strip_is_freed_before_the_next_one_is_read(monkeypatch, shape):
+    class Store:
+        block_shape = (1, 64, 64)
+        samples = 0
+
+        def write_block(self, block, *_):
+            time.sleep(0.005)
+            with lock:
+                self.samples += block.size
+
+    class Strip(np.ndarray):
+        """An array that can be referenced weakly."""
+
+    def read(window):
+        assert not any(strip() is not None for strip in strips), "an earlier strip is held"
+        strip = np.ones((*shape[:-2], window.height, window.width), "uint8").view(Strip)
+        strips.append(weakref.ref(strip))
+        return strip
+
+    lock, strips, store = threading.Lock(), [], Store()
+    row_bytes = int(np.prod(shape[:-2])) * shape[-1]
+    monkeypatch.setattr(_writer, "_STRIP_BYTES", 128 * row_bytes)
+    monkeypatch.setattr(_writer, "_PIECE_BYTES", 8 * 64 * 64)
+    _writer._store_strips(store, shape, row_bytes, read, True)
+    assert len(strips) > 1 and store.samples == np.prod(shape)
+
+
+def test_a_piece_that_is_refused_fails_the_write_without_a_store(monkeypatch):
+    monkeypatch.setattr(_writer, "_PIECE_BYTES", 1)
+    with _bucket() as (objects, _, refused):
+        refused.add("/bucket/out.zarr/out/c/1/1")
+        with pytest.raises(terrio.TerrioError, match="403"):
+            _array(None, 150, 130).terrio.to_raster(
+                "s3://bucket/out.zarr", blocksize="32,32", format="ZARR_V3"
+            )
+        assert objects and "/bucket/out.zarr/zarr.json" not in objects
