@@ -40,7 +40,8 @@
 //! (`-journal`) whose header is valid, which the vector reader instead rolls back in memory; only
 //! the journal's 28-byte header is read, so a leftover journal with no pages to roll back is
 //! refused too. A change to the file while it is open (its length, modification or status-change
-//! time, or inode) fails the next page read. A remote file (HTTP(S), S3, Google Cloud Storage,
+//! time) fails the next page read; a file renamed over the path is not seen, and the file opened
+//! goes on being read. A remote file (HTTP(S), S3, Google Cloud Storage,
 //! Azure) is read in place by range requests, and a response showing another `ETag` or
 //! `Last-Modified` than the open's fails the read; its `-wal` is not looked for. A `/vsimem/` file
 //! or bytes ([`GpkgTables::from_bytes`]) are read as they are.
@@ -298,7 +299,7 @@ impl GpkgTables {
             location if location.remote().is_some() => {
                 let remote = location.remote().ok_or_else(|| Error::Unsupported("not a remote location".into()))?;
                 let (reader, http) = crate::stream::open_remote_gpkg(&remote)?;
-                Self::from_db(|budget| FileDb::open_remote_with(reader, &http, Some(budget)), limits)
+                Self::from_db(|budget| FileDb::open_remote_with(reader, &http, Some(budget), true), limits)
             }
             _ => Err(Error::Unsupported(format!(
                 "{}: stored tables are read from a local, /vsimem/ or remote file; read the database into memory and open its bytes",

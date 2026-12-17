@@ -12,19 +12,22 @@ use std::sync::Mutex;
 /// Where the pages of a [`FileDb`] come from.
 enum Pages {
     File(std::fs::File),
-    /// A local file whose identity (length, modification and status-change times, inode) was
-    /// taken at open, and is checked again after each page read, so that pages read after a
-    /// writer changed the file are an error rather than rows from two versions of it.
+    /// A local file whose stamp (length, modification and status-change times) was taken at open,
+    /// and is checked again after each page read, so that pages read after a writer changed the
+    /// file are an error rather than rows from two versions of it. A file renamed over the path
+    /// is not seen: the file opened goes on being read, one version.
     Pinned(std::fs::File, FileStamp),
     /// A database image held in memory.
     Memory(Vec<u8>),
     /// A remote file, read by range requests through its cache of `cache_size` bytes in blocks
-    /// of `block_size`.
+    /// of `block_size`; when `pinned`, a page read after a response showed another validator than
+    /// the open's is an error.
     #[cfg(remote)]
     Http {
         reader: crate::http::RangeReader,
         cache_size: u64,
         block_size: u64,
+        pinned: bool,
     },
 }
 
@@ -50,11 +53,11 @@ impl Pages {
                 Ok(())
             }
             #[cfg(remote)]
-            Pages::Http { reader, .. } => {
+            Pages::Http { reader, pinned, .. } => {
                 read(reader, offset, buf)?;
                 // A response with another validator than the open's: the pages may come from two
                 // versions of the file.
-                if reader.changed() {
+                if *pinned && reader.changed() {
                     return Err(std::io::Error::other("the remote database changed while it was being read"));
                 }
                 Ok(())
@@ -63,14 +66,14 @@ impl Pages {
     }
 }
 
-/// What identifies one version of a local file: its length, modification time and, on Unix, its
-/// device, inode and status-change time.
+/// What changes when an open file is written: its length, modification time and, on Unix, its
+/// status-change time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FileStamp {
     len: u64,
     modified: Option<std::time::SystemTime>,
     #[cfg(unix)]
-    inode: (u64, u64, i64, i64),
+    changed: (i64, i64),
 }
 
 impl FileStamp {
@@ -82,7 +85,7 @@ impl FileStamp {
             len: metadata.len(),
             modified: metadata.modified().ok(),
             #[cfg(unix)]
-            inode: (metadata.dev(), metadata.ino(), metadata.ctime(), metadata.ctime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
         })
     }
 }
@@ -127,8 +130,8 @@ impl FileDb {
 
     /// Opens a local file as one consistent version of it, reading at most `schema_bytes` of
     /// schema records: a pending write-ahead log or a hot rollback journal is refused, and a
-    /// change to the file while it is read (its length, times or inode) fails the read of the
-    /// page after it.
+    /// change to the file while it is read (its length or times) fails the read of the page after
+    /// it.
     pub(crate) fn open_pinned(path: &std::path::Path, schema_bytes: &mut usize) -> Result<Self> {
         // A FIFO or device would block or never end: only a regular file is opened.
         if !std::fs::metadata(path)?.is_file() {
@@ -169,18 +172,21 @@ impl FileDb {
     /// read as the file holds them.
     #[cfg(remote)]
     pub(crate) fn open_remote(reader: crate::http::RangeReader, options: &crate::http::HttpOptions) -> Result<Self> {
-        Self::open_remote_with(reader, options, None)
+        Self::open_remote_with(reader, options, None, false)
     }
 
-    /// [`FileDb::open_remote`], reading at most `schema_bytes` of schema records when given.
+    /// [`FileDb::open_remote`], reading at most `schema_bytes` of schema records when given; when
+    /// `pinned`, a page read after a response showed another validator than the open's fails.
     #[cfg(remote)]
     pub(crate) fn open_remote_with(
         reader: crate::http::RangeReader,
         options: &crate::http::HttpOptions,
         schema_bytes: Option<&mut usize>,
+        pinned: bool,
     ) -> Result<Self> {
         let len = reader.len();
-        Self::read(Pages::Http { reader, cache_size: options.cache_size, block_size: options.block_size.max(1) }, len, schema_bytes)
+        let pages = Pages::Http { reader, cache_size: options.cache_size, block_size: options.block_size.max(1), pinned };
+        Self::read(pages, len, schema_bytes)
     }
 
     /// Reads a database's header and schema from its pages; `len` is the file's length.

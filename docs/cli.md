@@ -635,7 +635,8 @@ A local file is read as one version of it: a pending write-ahead log is refused,
 GeoPackage readers refuse it, and so is a rollback journal with a valid header, which the vector
 reader instead rolls back in memory (only the journal's header is read, so a leftover journal with
 no pages to roll back is refused too; open the file with SQLite to clear it), and a change to the
-file while it is read (its length, modification or status-change time, or inode) fails the read.
+file while it is read (its length, modification or status-change time) fails the read; a file
+renamed over the path is not seen, and the file opened goes on being read.
 Remote files (`https://`, `s3://`, `gs://`, `az://`) are read in place by range requests, and a
 response showing another `ETag` or `Last-Modified` than the open's fails the read; a remote `-wal`
 is not looked for. `/vsimem/` files are read as they are. The MCP `gpkg-tables` tool is read-only;
