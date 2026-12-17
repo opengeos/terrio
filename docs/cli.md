@@ -4129,8 +4129,11 @@ Before other tokens (the keywords
 of the file it is ignored, and the plain import ignores it everywhere.
 
 It is a first step: the transfer file must be empty (baskets are not recorded), and only classes with
-`TEXT` and `MTEXT` attributes are written. Anything else is an error, among it objects in the file,
-`--epsg`, other types, inheritance, associations, structures, domains, `OID AS`, imports other than
+`TEXT`, `MTEXT`, numeric, `BOOLEAN`, `INTERLIS.XMLDate`, `INTERLIS.XMLDateTime` and `INTERLIS.XMLTime`
+attributes are written. A numeric type is `INTEGER` when its bounds are whole numbers and `DOUBLE`
+otherwise, and its unit is recorded as ili2gpkg does; a boolean also gives the table `aboolean`. Anything
+else is an error, among it objects in the file, `--epsg`, other types (enumerations and
+geometries), inheritance, associations, structures, domains, `OID AS`, imports other than
 `INTERLIS`, `VIEW`, `GRAPHIC`, `SIGN` and `REFSYSTEM` definitions, and names that ili2gpkg would
 shorten or change. The model file must hold one model, in UTF-8 without a byte order mark,
 and no other file given may define that model differently.

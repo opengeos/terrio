@@ -5,16 +5,17 @@
 //!
 //! Written to match the output of `ili2gpkg` 5.3.1 with `--nameByTopic --createBasketCol
 //! --createFk --createFkIdx --createEnumTabs --schemaimport`, without translating its code. So far
-//! it writes the system tables and the tables of classes with text attributes, empty; other
-//! classes, types and topics are errors. Constraints, and the definitions the model reader takes
-//! as not describing data, have their syntax checked, but their meaning is not.
+//! it writes the system tables and the tables of classes with scalar attributes (text, numbers,
+//! booleans, dates and times), empty; other classes, types and topics are errors. Constraints, and
+//! the definitions the model reader takes as not describing data, have their syntax checked, but
+//! their meaning is not.
 
 mod system;
 mod tables;
 
 use std::collections::HashSet;
 
-use self::system::{ClassTable, Column, Source};
+use self::system::{ClassTable, Column, ColumnKind, Source};
 use super::ili::{self, Catalog, Class, Origin, Topic, Type};
 use super::interlis;
 use super::interlis_gpkg::InterlisImport;
@@ -67,8 +68,8 @@ const MAX_COLUMN: usize = 60;
 
 /// Writes the XTF file at `src` as the GeoPackage `dst` in the layout of `ili2gpkg`, replaced only
 /// on success. `models` are INTERLIS model files (`.ili`) or directories of them. The layout does
-/// not yet hold objects or geometries (`epsg`) and covers only classes with text attributes:
-/// anything else is an error.
+/// not yet hold objects or geometries (`epsg`) and covers only classes with text, numeric, boolean,
+/// date and time attributes: anything else is an error.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub fn import_interlis_ili2db(src: &str, dst: &str, epsg: Option<u32>, models: &[String]) -> Result<InterlisImport> {
     use crate::formats::VectorDriver;
@@ -157,7 +158,7 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result
     for topic in &model.topics {
         check_topic(topic)?;
         for class in &topic.classes {
-            let table = class_table(topic, class, &model.name)?;
+            let table = class_table(topic, class, &model.name, model.imports.iter().any(|i| i.unqualified && i.model == "INTERLIS"))?;
             // SQLite keeps tables and indexes in one namespace.
             for name in [table.name.clone(), tables::class_basket_index(&table.name)] {
                 if !names.insert(name.clone()) {
@@ -192,7 +193,7 @@ fn check_topic(topic: &Topic) -> Result<()> {
     Err(unsupported(format_args!("{what} (topic {})", topic.name)))
 }
 
-fn class_table(topic: &Topic, class: &Class, model: &str) -> Result<ClassTable> {
+fn class_table(topic: &Topic, class: &Class, model: &str, interlis_unqualified: bool) -> Result<ClassTable> {
     let of = &class.name;
     if class.is_structure || class.is_abstract || class.extended || class.extends.is_some() || class.has_oid {
         return Err(unsupported(format_args!("structures, inheritance and OID AS ({of})")));
@@ -220,17 +221,33 @@ fn class_table(topic: &Topic, class: &Class, model: &str) -> Result<ClassTable> 
             return Err(unsupported(format_args!("the column name '{column}' ({of}), which would be changed")));
         }
         let path = format!("{of}.{}", attribute.name);
-        let (length, multiline) = match attribute.ty {
+        let (sql_type, kind) = match &attribute.ty {
             _ if attribute.extended || attribute.only_mandatory => {
                 return Err(unsupported(format_args!("an attribute that extends another ({path})")));
             }
-            Type::String { max, multiline } => (max.map(|n| format!("({n})")), multiline),
-            Type::Named(_) => return Err(unsupported(format_args!("an attribute typed by a domain or a structure ({path})"))),
-            _ => return Err(unsupported(format_args!("an attribute that is not TEXT or MTEXT ({path})"))),
+            Type::String { max, multiline } => {
+                (format!("TEXT{}", max.map(|n| format!("({n})")).unwrap_or_default()), ColumnKind::Text { multiline: *multiline })
+            }
+            // Whole bounds give an integer, as `ili2gpkg` does, however large.
+            Type::Numeric { integer, unit } => {
+                (if *integer { "INTEGER" } else { "DOUBLE" }.into(), ColumnKind::Numeric { unit: unit.clone() })
+            }
+            Type::Boolean => ("BOOLEAN".into(), ColumnKind::Boolean),
+            // Only the types of the predefined model, which `ili2gpkg` maps as the types they are.
+            Type::Named(name) => {
+                match (if interlis_unqualified && !name.contains('.') { format!("INTERLIS.{name}") } else { name.clone() }).as_str() {
+                    "INTERLIS.BOOLEAN" => ("BOOLEAN".into(), ColumnKind::Boolean),
+                    "INTERLIS.XMLDate" => ("DATE".into(), ColumnKind::Date),
+                    "INTERLIS.XMLDateTime" => ("DATETIME".into(), ColumnKind::DateTime),
+                    "INTERLIS.XMLTime" => ("TIME".into(), ColumnKind::Time),
+                    _ => return Err(unsupported(format_args!("an attribute typed by a domain or a structure ({path})"))),
+                }
+            }
+            _ => return Err(unsupported(format_args!("an attribute that is not text, a number, a boolean, a date or a time ({path})"))),
         };
         let null = if attribute.mandatory { "NOT NULL" } else { "NULL" };
-        declarations.push_str(&format!("\n  ,{column} TEXT{} {null}", length.unwrap_or_default()));
-        columns.push(Column { ili: attribute.name.clone(), name: column, multiline, display_name: attribute.display_name.clone() });
+        declarations.push_str(&format!("\n  ,{column} {sql_type} {null}"));
+        columns.push(Column { ili: attribute.name.clone(), name: column, kind, display_name: attribute.display_name.clone() });
     }
     let sql = format!(
         "CREATE TABLE {table} (\n  T_Id INTEGER NOT NULL PRIMARY KEY\n  ,T_basket INTEGER NOT NULL CONSTRAINT {table}_T_basket_fkey \
@@ -270,6 +287,88 @@ mod tests {
         let sql = |name: &str| schema.iter().find(|(_, n, ..)| n == name).map(|r| r.4.clone()).unwrap();
         assert_eq!(sql("t_c"), table);
         assert_eq!(sql("t_c_t_basket_idx"), "CREATE INDEX t_c_t_basket_idx ON t_c ( t_basket )");
+    }
+
+    #[test]
+    fn ili2db_reads_the_predefined_types_unqualified_when_the_model_imports_them_so() {
+        let write = |imports: &str, ty: &str| {
+            let ili = format!(
+                "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = {imports} TOPIC T = CLASS C = x1 : {ty}; END C; END T; END M."
+            );
+            import_interlis_ili2db_bytes(EMPTY.as_bytes(), None, &[("m.ili".into(), ili.into_bytes())]).map(|(bytes, _)| bytes)
+        };
+        for (ty, sql) in [("XMLDate", "x1 DATE NULL"), ("XMLDateTime", "x1 DATETIME NULL"), ("XMLTime", "x1 TIME NULL")] {
+            let bytes = write("IMPORTS UNQUALIFIED INTERLIS;", ty).unwrap();
+            let schema = Db::new(bytes).unwrap().schema().unwrap();
+            let table = schema.iter().find(|(_, n, ..)| n == "t_c").map(|r| r.4.clone()).unwrap();
+            assert!(table.ends_with(&format!(",{sql}\n)")), "{ty}: {table}");
+        }
+        // Without the import the name is not the predefined type, and it is refused.
+        assert!(write("", "XMLDate").is_err());
+    }
+
+    #[test]
+    fn ili2db_writes_one_boolean_table_for_every_boolean() {
+        let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = \
+            TOPIC T = CLASS C = x1 : BOOLEAN; x2 : BOOLEAN; END C; CLASS D = x3 : BOOLEAN; END D; END T; \
+            TOPIC U = CLASS E = x4 : INTERLIS.BOOLEAN; END E; END U; END M.";
+        let (bytes, _) = import_interlis_ili2db_bytes(EMPTY.as_bytes(), None, &[("m.ili".into(), ili.as_bytes().to_vec())]).unwrap();
+        let schema = Db::new(bytes.clone()).unwrap().schema().unwrap();
+        assert_eq!(schema.iter().filter(|(_, n, ..)| n == "aboolean").count(), 1);
+        let of = |table: &str, row: &Vec<Value>| row[0] == Value::Text(table.into());
+        assert_eq!(rows(&bytes, "gpkg_contents").iter().filter(|r| of("aboolean", r)).count(), 1);
+        assert_eq!(rows(&bytes, "T_ILI2DB_CLASSNAME").iter().filter(|r| of("INTERLIS.BOOLEAN", r)).count(), 1);
+        assert_eq!(rows(&bytes, "T_ILI2DB_TABLE_PROP").iter().filter(|r| of("aboolean", r)).count(), 1);
+        assert_eq!(rows(&bytes, "aboolean").len(), 2);
+    }
+
+    #[test]
+    fn ili2db_declares_scalar_attributes_as_ili2gpkg() {
+        // The model and the statements are those that `ili2gpkg` 5.3.1 reads and writes.
+        let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = UNIT Me [mt] = (INTERLIS.m); TOPIC T = \
+            CLASS C = A : 0 .. 100; B : MANDATORY -5 .. 5; D : 0.00 .. 100.50; E : 0 .. 99999999999999999999; \
+            F : 0.0 .. 5000.0 [INTERLIS.m]; G : 0.0 .. 9.0 [mt]; H : BOOLEAN; I : MANDATORY INTERLIS.BOOLEAN; \
+            J : INTERLIS.XMLDate; K : FORMAT INTERLIS.XMLDateTime \"2000-1-1T00:00:00.000\" .. \"2100-12-31T23:59:59.999\"; \
+            L : MANDATORY INTERLIS.XMLTime; END C; END T; END M.";
+        let (bytes, _) = import_interlis_ili2db_bytes(EMPTY.as_bytes(), None, &[("m.ili".into(), ili.as_bytes().to_vec())]).unwrap();
+        let schema = Db::new(bytes.clone()).unwrap().schema().unwrap();
+        let sql = |name: &str| schema.iter().find(|(_, n, ..)| n == name).map(|r| r.4.clone()).unwrap();
+        let columns = "\n  ,a INTEGER NULL\n  ,b INTEGER NOT NULL\n  ,d DOUBLE NULL\n  ,e INTEGER NULL\n  ,f DOUBLE NULL\n  ,g DOUBLE NULL\n  \
+                       ,h BOOLEAN NULL\n  ,i BOOLEAN NOT NULL\n  ,j DATE NULL\n  ,k DATETIME NULL\n  ,l TIME NOT NULL\n)";
+        assert!(sql("t_c").ends_with(columns), "{}", sql("t_c"));
+        assert_eq!(
+            sql("aboolean"),
+            "CREATE TABLE aboolean (\n  itfCode INTEGER NOT NULL PRIMARY KEY\n  ,iliCode TEXT(1024) NOT NULL\n  ,seq INTEGER NULL\n  \
+             ,inactive BOOLEAN NOT NULL\n  ,dispName TEXT(250) NOT NULL\n  ,description TEXT NULL\n)"
+        );
+        let values = rows(&bytes, "aboolean");
+        assert_eq!(values.len(), 2);
+        assert_eq!(values[1][1..], [Value::Text("true".into()), Value::Int(1), Value::Int(0), Value::Text("true".into()), Value::Null]);
+        let names: Vec<_> = schema.iter().map(|r| r.1.as_str()).collect();
+        let at = |n: &str| names.iter().position(|x| *x == n).unwrap();
+        assert!(at("T_ILI2DB_MODEL") < at("aboolean") && at("aboolean") < at("T_ILI2DB_CLASSNAME"), "{names:?}");
+        let tag = |t: &str| format!("ch.ehi.ili2db.{t}");
+        let props = rows(&bytes, "T_ILI2DB_COLUMN_PROP");
+        for (column, tag_name, setting) in [
+            ("a", "typeKind", "NUMERIC"),
+            ("f", "unit", "m"),
+            ("g", "unit", "mt"),
+            ("h", "typeKind", "BOOLEAN"),
+            ("j", "typeKind", "DATE"),
+            ("k", "typeKind", "DATETIME"),
+            ("l", "typeKind", "TIMEOFDAY"),
+        ] {
+            assert!(props.contains(&texts(&["t_c", "", column, &tag(tag_name), setting])), "{column} {tag_name}: {props:?}");
+        }
+        for column in ["h", "i"] {
+            assert!(props.contains(&texts(&["t_c", "t_c", column, &tag("enumDomain"), "INTERLIS.BOOLEAN"])), "{column}: {props:?}");
+        }
+        assert!(rows(&bytes, "T_ILI2DB_CLASSNAME").contains(&texts(&["INTERLIS.BOOLEAN", "aboolean"])));
+        assert!(rows(&bytes, "T_ILI2DB_TABLE_PROP").contains(&texts(&["aboolean", &tag("tableKind"), "ENUM"])));
+        assert_eq!(rows(&bytes, "gpkg_contents").len(), 13);
+        // Without a boolean there is no table of its values.
+        let (plain, _) = import("CLASS C = A : 0 .. 100; END C;").unwrap();
+        assert!(Db::new(plain).unwrap().schema().unwrap().iter().all(|r| r.1 != "aboolean"));
     }
 
     fn rows(bytes: &[u8], name: &str) -> Vec<Vec<Value>> {
@@ -366,7 +465,6 @@ mod tests {
     #[test]
     fn ili2db_refuses_what_it_does_not_write() {
         for topic in [
-            "CLASS C = n : 0 .. 9; END C;",
             "CLASS C = Name : TEXT; END C;",
             "CLASS C = C : TEXT; END C;",
             "CLASS C (ABSTRACT) = x : TEXT; END C;",
@@ -381,8 +479,8 @@ mod tests {
         }
         for (attribute, why) in [
             ("x (EXTENDED) : TEXT", "extends another"),
-            ("x : INTERLIS.XMLDate", "domain or a structure"),
-            ("x : 0 .. 9", "not TEXT or MTEXT"),
+            ("x : INTERLIS.GregorianYear", "domain or a structure"),
+            ("x : (a, b)", "not text, a number"),
         ] {
             let e = import(&format!("CLASS C = {attribute}; END C;")).err().unwrap().to_string();
             assert!(e.contains(why), "{attribute}: {e}");
