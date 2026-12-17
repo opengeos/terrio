@@ -476,6 +476,20 @@ def test_warp_and_mosaic(tmp_path):
         terrio.mosaic([left, right], str(tmp_path / "x.vrt"))
 
 
+def test_a_virtual_mosaic_reads_only_the_headers_of_its_sources(tmp_path):
+    """A file cut after its header is enough: its pixels are not read."""
+    data = np.random.default_rng(0).integers(0, 255, (1, 512, 512), dtype="uint8")
+    paths = [tmp_path / "whole.tif", tmp_path / "cut.tif"]
+    for path in paths:
+        raster = terrio.Raster.from_array(data, TRANSFORM, crs="EPSG:32610")
+        terrio.translate(raster, str(path), format="COG")
+    paths[1].write_bytes(paths[1].read_bytes()[:4096])
+    with pytest.raises(terrio.TerrioError):
+        terrio.open_raster(str(paths[1]))
+    assert terrio.mosaic(paths, str(tmp_path / "m.vrt")) is None
+    assert (tmp_path / "m.vrt").read_text().count("<SourceFilename") == 2
+
+
 def test_dem_products(tmp_path):
     """Checks hillshade, slope, aspect and color relief on a tilted plane."""
     cols = np.arange(8, dtype="float32")
