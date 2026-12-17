@@ -310,6 +310,8 @@ pub(crate) mod remote_tests {
         pub(crate) busy: HashSet<String>,
         /// Paths whose uploads are answered 403, or with the start of a query, the requests that have it.
         pub(crate) refused: HashSet<String>,
+        /// The status of these answers, when it is not 403.
+        pub(crate) refusal: Option<&'static str>,
         /// The parts (blocks) of the uploads that are not complete, by `path` then by number (id).
         pub(crate) parts: HashMap<String, HashMap<String, Vec<u8>>>,
         /// Whether a completed upload in parts is answered 200 with an error, and not written.
@@ -363,7 +365,7 @@ pub(crate) mod remote_tests {
             assert!(method == "PUT" && field("uploadId").is_none_or(|upload| upload == "id%2F1"));
             extra = format!("ETag: \"tag{id}\"\r\n");
             b.parts.entry(path.into()).or_default().insert(id.into(), body);
-        } else if query == "uploads" {
+        } else if query == "uploads" && !refused {
             b.parts.insert(path.into(), HashMap::new());
             out = "<InitiateMultipartUploadResult><UploadId>id/1</UploadId></InitiateMultipartUploadResult>".into();
         } else if (method == "POST" && field("uploadId").is_some()) || field("comp") == Some("blocklist") {
@@ -387,10 +389,10 @@ pub(crate) mod remote_tests {
         } else if method == "DELETE" && field("uploadId").is_some() {
             b.parts.remove(path);
             status = "204 No Content";
+        } else if refused && (method == "PUT" || method == "POST") {
+            status = b.refusal.unwrap_or("403 Forbidden");
         } else if method == "PUT" {
-            if refused {
-                status = "403 Forbidden";
-            } else if b.busy.remove(path) || field("partNumber").is_some() {
+            if b.busy.remove(path) || field("partNumber").is_some() {
                 status = "503 Slow Down";
             } else if exists {
                 status = "412 Precondition Failed";

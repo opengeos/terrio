@@ -279,7 +279,7 @@ terrio dem slope dem.tif az://container/slope.tif
 
 The file is written to a temporary file, then sent: the object is the file written to disk with the same
 options, and one that is there is replaced only once the new one is complete. A file over 16 MiB is sent
-in parts of 8 MiB (more above 78 GiB), up to eight at once. The parts of an upload to S3 that fails are
+in parts of 8 MiB (more above 78 GiB), up to eight at once, or whole when the store refuses the parts. The parts of an upload to S3 that fails are
 removed, which needs the `s3:AbortMultipartUpload` permission; those of a process that is killed stay until
 a lifecycle rule of the bucket removes them. The temporary directory (`TERRIO_TMPDIR` or `CPL_TMPDIR` names
 another, which is better if `/tmp` is in memory) needs room for the file, and for a COG about as much again
