@@ -328,6 +328,33 @@ def test_gdal_where_returns_the_rows_of_separated_geoarrow_coordinates(tmp_path)
     assert pyogrio.get_gdal_config_option("OGR_PARQUET_OPTIMIZED_ATTRIBUTE_FILTER") == before
 
 
+def test_a_geoparquet_where_warms_up_with_its_own_read(monkeypatch):
+    """terrio's `where` (its SQL, made a table by pyarrow) warms up on the warm-up file, not through `read_arrow`.
+
+    Args:
+        monkeypatch: Replaces terrio with a recorder of its calls.
+    """
+    pa = pytest.importorskip("pyarrow")
+    calls = []
+    pyogrio = SimpleNamespace(read_arrow=lambda p, **kw: calls.append(("read_arrow", p)) or ({}, pa.table({"id": [0]})))
+
+    def sql(p, query):
+        calls.append(("sql", p, query))
+        return pa.table({"id": [0]})
+
+    monkeypatch.setitem(sys.modules, "terrio", SimpleNamespace(sql=sql, pyogrio=pyogrio))
+    monkeypatch.setitem(sys.modules, "terrio.pyogrio", pyogrio)
+    gp = perf_matrix.GeoParquet
+    _, _, _, (warm_open, warm_read) = gp.reader("terrio", "where", {})
+    warm_read(warm_open("/d/_warmup.parquet"))
+    assert calls == [("sql", "/d/_warmup.parquet", f"SELECT * FROM _warmup WHERE {gp.WHERE}")]
+    # Other reads warm up through `read_arrow`, as their items read.
+    calls.clear()
+    _, _, _, (warm_open, warm_read) = gp.reader("terrio", "columns", {})
+    warm_read(warm_open("/d/_warmup.parquet"))
+    assert calls == [("read_arrow", "/d/_warmup.parquet")]
+
+
 def test_geopackage_pages_come_from_the_table_b_tree_and_the_r_tree(tmp_path):
     """Find every table page from the interior pages, and an R-tree's rows as SQLite does.
 
