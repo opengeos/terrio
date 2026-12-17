@@ -459,12 +459,12 @@ fn copy_stage_permissions(staged: &str, dst: &str) -> Result<()> {
     Ok(())
 }
 
-/// Replaces `dst` (and its `.aux.xml` sidecar if present) with the finished staged file,
-/// preserving `dst`'s file permissions.
-fn publish_staged(staged: &str, dst: &str) -> Result<()> {
+/// Replaces `dst` with the finished staged file, preserving `dst`'s file permissions, and the
+/// `.aux.xml` sidecar of `path`: `dst`, or a link to it, beside which the sidecar is looked for.
+fn publish_staged(staged: &str, dst: &str, path: &str) -> Result<()> {
     let mut staged_aux = std::ffi::OsString::from(staged);
     staged_aux.push(".aux.xml");
-    let mut dst_aux = std::ffi::OsString::from(dst);
+    let mut dst_aux = std::ffi::OsString::from(path);
     dst_aux.push(".aux.xml");
     copy_stage_permissions(staged, dst)?;
     if let Err(e) = std::fs::rename(staged, dst) {
@@ -478,7 +478,10 @@ fn publish_staged(staged: &str, dst: &str) -> Result<()> {
         if let Ok(meta) = std::fs::metadata(dst_aux_path) {
             let _ = std::fs::set_permissions(staged_aux_path, meta.permissions());
         }
-        if let Err(e) = std::fs::rename(staged_aux_path, dst_aux_path) {
+        // Copied when the link is on another file system than its file.
+        let moved = std::fs::rename(staged_aux_path, dst_aux_path)
+            .or_else(|_| std::fs::copy(staged_aux_path, dst_aux_path).and_then(|_| std::fs::remove_file(staged_aux_path)));
+        if let Err(e) = moved {
             let _ = std::fs::remove_file(staged_aux_path);
             return Err(Error::Io(e));
         }
@@ -520,12 +523,21 @@ fn resampled_in_strips(
             draws.push((b, k, src));
         }
     }
-    let staged = sibling_stage_path(path, options);
+    // A link is kept: the file it names is staged and replaced, in the format of the link's name.
+    let target = std::fs::symlink_metadata(path).ok().filter(|m| m.is_symlink()).and_then(|_| std::fs::canonicalize(path).ok());
+    let target = target.as_deref().and_then(std::path::Path::to_str);
+    let linked = target.map(|_| crate::RasterWriteOptions {
+        driver: options.driver.or_else(|| crate::formats::RasterDriver::for_extension(path)),
+        ..options.clone()
+    });
+    let options = linked.as_ref().unwrap_or(options);
+    let target = target.unwrap_or(path);
+    let staged = sibling_stage_path(target, options);
     let write_path = staged.as_deref().unwrap_or(path);
     let mut out = super::strips::StripWriter::create(&header, write_path, options)?;
     if let Some(ref staged_path) = staged
         && std::path::Path::new(staged_path).exists()
-        && let Err(e) = copy_stage_permissions(staged_path, path)
+        && let Err(e) = copy_stage_permissions(staged_path, target)
     {
         drop(out);
         let _ = std::fs::remove_file(staged_path);
@@ -602,7 +614,7 @@ fn resampled_in_strips(
         return Err(e);
     }
     if let Some(staged) = staged {
-        publish_staged(&staged, path)?;
+        publish_staged(&staged, target, path)?;
     }
     Ok(())
 }
@@ -1246,19 +1258,47 @@ mod tests {
             assert_eq!(mode, 0o600, "staged replacement must preserve destination permissions");
         }
 
+        // A link to an output stays one, and the file it names, in another folder, is replaced, whatever
+        // its name and other links, with the sidecar of the link, here an old one, removed.
+        #[cfg(unix)]
+        let linked = {
+            let real = dir.path().join("real");
+            std::fs::create_dir(&real).unwrap();
+            let (file, link) = (real.join("out.bin"), dir.path().join("link.tif"));
+            std::fs::copy(&src_path, &file).unwrap();
+            std::fs::hard_link(&file, real.join("other")).unwrap();
+            let sidecar = dir.path().join("link.tif.aux.xml");
+            std::fs::write(&sidecar, "<PAMDataset/>").unwrap();
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            resampled_in_strips(&vrt, &sources, &mut lazy, link.to_str().unwrap(), &Default::default(), 2).unwrap();
+            assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+            assert_eq!(std::fs::read(&file).unwrap(), std::fs::read(&out_path).unwrap());
+            assert!(!sidecar.exists());
+            // With overviews, the output is written whole.
+            std::fs::hard_link(&file, real.join("another")).unwrap();
+            let overviews = crate::RasterWriteOptions { overviews: vec![2], ..Default::default() };
+            resampled_in_strips(&vrt, &sources, &mut lazy, link.to_str().unwrap(), &overviews, 2).unwrap();
+            assert_eq!(crate::open_raster(file.to_str().unwrap()).unwrap().raster.data.to_f64_vec(), expected);
+            assert_eq!(std::fs::read(real.join("another")).unwrap(), std::fs::read(&out_path).unwrap());
+            resampled_in_strips(&vrt, &sources, &mut lazy, link.to_str().unwrap(), &Default::default(), 2).unwrap();
+            Some((real, link.to_string_lossy().into_owned()))
+        };
+        #[cfg(not(unix))]
+        let linked: Option<(std::path::PathBuf, String)> = None;
+
         // Trigger a deterministic source read failure after StripWriter::create and verify the
         // existing output GeoTIFF on disk is preserved unchanged with no leftover staged files.
         let existing_bytes = std::fs::read(&out_path).unwrap();
         let mut failing_vrt = vrt.clone();
         failing_vrt.bands[0].sources[0].band = 99;
-        let res = resampled_in_strips(&failing_vrt, &sources, &mut lazy, &out_path, &Default::default(), 2);
-        assert!(res.is_err(), "expected out-of-range source band read to fail");
-        assert_eq!(std::fs::read(&out_path).unwrap(), existing_bytes, "existing output must be preserved on error");
-        let staged_leftovers: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().contains(".terrio-stage-"))
-            .collect();
-        assert!(staged_leftovers.is_empty(), "staged files must be removed on failure: {staged_leftovers:?}");
+        let files = |dir: &std::path::Path| std::fs::read_dir(dir).unwrap().count();
+        for (folder, out) in linked.into_iter().chain([(dir.path().to_path_buf(), out_path)]) {
+            let before = files(&folder);
+            let res = resampled_in_strips(&failing_vrt, &sources, &mut lazy, &out, &Default::default(), 2);
+            assert!(res.is_err(), "expected out-of-range source band read to fail");
+            assert_eq!(std::fs::read(&out).unwrap(), existing_bytes, "existing output must be preserved on error");
+            assert_eq!(files(&folder), before, "staged files must be removed on failure");
+            assert_eq!(std::fs::symlink_metadata(&out).unwrap().is_symlink(), out.ends_with("link.tif"));
+        }
     }
 }
