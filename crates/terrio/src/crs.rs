@@ -433,6 +433,7 @@ impl SpatialRef {
             axes: definition.map_or_else(|| self.axes(), |d| self.axes_for_definition(d)),
         }
     }
+
     /// The parameters of the CRS's conversion, as its PROJ string has them, with PROJ's defaults
     /// (see the standalone engine's `SpatialRef::projection_params`). `None` for a CRS terrio
     /// can't read, or reads only through wbprojection's WKT parser.
@@ -1103,10 +1104,12 @@ mod summary_tests {
     use super::SpatialRef;
 
     #[test]
-    fn summary_of_epsg_4326() {
+    fn summary_of_authority_crs_reports_codes_axes_and_projjson() {
         let crs = SpatialRef::from_epsg(4326).unwrap();
         let s = crs.summary(Some("EPSG:4326"));
-        assert_eq!((s.epsg, s.authority), (Some(4326), Some(("EPSG", 4326))));
+        assert_eq!((s.epsg, s.esri, s.authority), (Some(4326), None, Some(("EPSG", 4326))));
+        // An authority code keeps no PROJ string, as `crs_info` reported before.
+        assert_eq!(s.proj4, None);
         assert_eq!(s.name.as_deref(), Some("WGS 84"));
         assert!(s.wkt.is_some() && s.projjson.is_some());
         assert!(s.is_geographic && !s.is_unknown);
@@ -1127,16 +1130,11 @@ mod summary_tests {
         let crs = SpatialRef::from_projjson(data["mollweide_projjson"]["projjson"].as_str().unwrap()).unwrap();
         assert!(crs.to_wkt().is_some_and(|w| w.contains('\0')));
         let s = crs.summary(None);
-        let (name, wkt) = (s.name.unwrap(), s.wkt.unwrap());
-        assert!(!name.contains('\0') && !wkt.contains('\0'));
-        // What the R adapter rebuilt: from the EPSG code, else from the cut WKT.
-        let info = crs.to_crs_info();
-        let rebuilt = info
-            .epsg
-            .and_then(|c| SpatialRef::from_epsg(c).ok())
-            .or_else(|| info.wkt.as_deref().and_then(|w| SpatialRef::parse(w).ok()))
-            .unwrap();
-        assert_eq!((Some(name), Some(wkt)), (rebuilt.name(), rebuilt.to_wkt()));
+        assert_eq!(s.name.as_deref(), Some("Moll"));
+        let wkt = s.wkt.unwrap();
+        assert!(!wkt.contains('\0'));
+        assert!(wkt.starts_with(r#"PROJCRS["Moll",BASEGEOGCRS["unknown",DATUM["World Geodetic System 1984""#), "{wkt}");
+        assert!(wkt.contains(r#"METHOD["Mollweide"]"#), "{wkt}");
     }
 
     #[test]

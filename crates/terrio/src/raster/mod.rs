@@ -539,7 +539,7 @@ impl Extent {
     /// Extent of a `width` x `height` grid from its geotransform: the min and
     /// max over all four corners, so rotated grids are covered.
     ///
-    /// Matches the corner coordinates of GDAL 3.13.3 `gdalinfo` for rotated grids.
+    /// Uses the same corner rule as GDAL 3.13.3 `gdalinfo` for rotated grids.
     pub fn from_geo_transform(gt: &[f64; 6], width: usize, height: usize) -> Self {
         let (w, h) = (width as f64, height as f64);
         let mut e = Self { x_min: f64::INFINITY, y_min: f64::INFINITY, x_max: f64::NEG_INFINITY, y_max: f64::NEG_INFINITY };
