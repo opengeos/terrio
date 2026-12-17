@@ -134,13 +134,6 @@ impl FileDb {
         if !std::fs::metadata(path)?.is_file() {
             return Err(Error::InvalidArgument(format!("{}: not a regular file", path.display())));
         }
-        crate::drivers::sqlite_edit::ensure_no_wal(path)?;
-        if crate::drivers::sqlite_edit::has_journal_header(path)? {
-            return Err(Error::Unsupported(format!(
-                "{}: the database has a hot rollback journal; open it with SQLite to roll it back first",
-                path.display()
-            )));
-        }
         // Without blocking, should the path have become a FIFO since the check above; the file type
         // of what was opened is checked again below.
         let mut options = std::fs::OpenOptions::new();
@@ -151,6 +144,15 @@ impl FileDb {
         let stamp = FileStamp::of(&file)?;
         if !file.metadata()?.is_file() {
             return Err(Error::InvalidArgument(format!("{}: not a regular file", path.display())));
+        }
+        // The checks follow the stamp: a writer that began before it left a log or journal they
+        // see, and one that begins after it changes the file, which fails the next page read.
+        crate::drivers::sqlite_edit::ensure_no_wal(path)?;
+        if crate::drivers::sqlite_edit::has_journal_header(path)? {
+            return Err(Error::Unsupported(format!(
+                "{}: the database has a hot rollback journal; open it with SQLite to roll it back first",
+                path.display()
+            )));
         }
         let len = stamp.len;
         Self::read(Pages::Pinned(file, stamp), len, Some(schema_bytes))
