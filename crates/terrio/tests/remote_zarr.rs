@@ -121,7 +121,7 @@ fn serve(root: PathBuf) -> (String, Counter) {
                         self.0.fetch_sub(1, Ordering::SeqCst);
                     }
                 }
-                let _done = Done(c.in_flight.clone());
+                let done = Done(c.in_flight.clone());
                 // Ended when it is answered: a request made after the answer starts later.
                 c.spans.lock().unwrap().push((path.clone(), started, std::time::Instant::now()));
                 c.paths.lock().unwrap().push(path.clone());
@@ -148,6 +148,8 @@ fn serve(root: PathBuf) -> (String, Counter) {
                 c.bytes.fetch_add(body.len() as u64, Ordering::SeqCst);
                 let content_range = if ignored { String::new() } else { format!("Content-Range: bytes {a}-{b}/{len}\r\n") };
                 let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n{content_range}Connection: close\r\n\r\n", body.len());
+                // Before the answer: a client that has it may make its next request at once.
+                drop(done);
                 let _ = stream.write_all(&[head.into_bytes(), body].concat());
             });
         }
