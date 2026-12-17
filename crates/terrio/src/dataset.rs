@@ -2069,6 +2069,16 @@ fn read_vector_local(path: &str, driver: VectorDriver, options: &VectorOpenOptio
     {
         return Ok(finish_vector(layers, path, driver));
     }
+    // A GeoJSON FeatureCollection is read from the file too. Its root type tells it from CityJSON and
+    // ESRI JSON; any other document is read whole below, which also reports the errors.
+    if driver == VectorDriver::GeoJSON
+        && crate::formats::check_driver_allowed(driver.name(), path, crate::formats::Kind::Vector).is_ok()
+        && let Some(layer) = crate::drivers::vector::geojson::read_collection(path)?
+    {
+        let mut layers = select_layers(crate::drivers::vector::keep_in_filter(vec![layer], driver, options), path, options)?;
+        layers.iter_mut().for_each(|l| options.keep_range(l));
+        return Ok(finish_vector(layers, path, driver));
+    }
     // `.json` is shared with GeoJSON. The root type may follow megabytes of vertices or
     // CityObjects, beyond the bounded identifier. These formats already require a whole
     // document read; inspect those same bytes rather than opening the file twice.

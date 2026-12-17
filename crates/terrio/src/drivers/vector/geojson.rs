@@ -176,8 +176,21 @@ fn atoi(s: &str) -> i64 {
 
 /// Reads a GeoJSON file.
 pub fn read(path: &str) -> Result<Layer> {
+    if let Some(layer) = read_collection(path)? {
+        return Ok(layer);
+    }
     let stem = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
     parse(&std::fs::read(path)?, stem)
+}
+
+/// The layer of a file that holds a FeatureCollection, read from the file feature by feature, so
+/// that memory never holds its text. `None` for anything else, which [`parse`] takes whole, and for
+/// a pipe, which gives its bytes only once.
+pub(crate) fn read_collection(path: &str) -> Result<Option<Layer>> {
+    let Some(len) = std::fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.len()) else { return Ok(None) };
+    reserve_parse_memory(usize::try_from(len).unwrap_or(usize::MAX), "GeoJSON")?;
+    let stem = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
+    Ok(crate::stream::read_geojson_collection(|| Ok(std::fs::File::open(path)?), stem).unwrap_or(None))
 }
 
 /// Parses GeoJSON. `default_name` names a layer whose collection has no `name`.
