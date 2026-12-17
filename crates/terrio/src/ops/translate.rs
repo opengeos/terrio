@@ -989,7 +989,8 @@ fn write_zarr_by_strips(
     let [_, unit, unit_cols] = out.block_shape();
     let rows = rows_per_strip.unwrap_or_else(|| super::strips::strip_rows(ow, bands, 8, Some(unit))).clamp(1, oh).div_ceil(unit) * unit;
     // Strips that would cut the source's blocks are cut across instead, into a few whole blocks of
-    // about the same bytes, so that each block is decoded once and no row of them is held whole.
+    // about the same bytes, so that each block is decoded once and no row of them is held whole. A
+    // block of more than four strips' bytes (an image in one block) is still read by strips.
     let blocks = if read.copy && rows_per_strip.is_none() { src.block_alignment() } else { None };
     let (rows, cols) = blocks
         .filter(|&(w, h)| {
@@ -2712,6 +2713,47 @@ mod tests {
             assert_eq!(whole_files.keys().collect::<Vec<_>>(), lazy_files.keys().collect::<Vec<_>>(), "case {k}: the files");
             for (name, bytes) in &whole_files {
                 assert!(lazy_files[name] == *bytes, "case {k}: {name} differs");
+            }
+        }
+    }
+
+    /// A tiled GeoTIFF whose blocks are taller than the strips is copied to a Zarr store by whole
+    /// blocks, and a window of it that starts on a block, or within one (by strips), gives the same
+    /// pixels, georeferencing and files as the window written whole.
+    #[test]
+    #[cfg(feature = "zarr")]
+    fn blocks_taller_than_the_strips_write_the_zarr_store_written_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        let (w, h) = (8192, 4096);
+        let mut one = ds(w, h);
+        one.raster.bands = 1;
+        one.raster.data = RasterData::U8((0..w * h).map(|i| (i / w * 7 + i % w * 3) as u8).collect());
+        one.raster.data_type = DataType::U8;
+        let co = |key: &str, value: &str| (key.to_string(), value.to_string());
+        let tiled = crate::RasterWriteOptions {
+            creation_options: vec![co("TILED", "YES"), co("BLOCKXSIZE", "2048"), co("BLOCKYSIZE", "2048")],
+            ..Default::default()
+        };
+        let tif = at("tiled.tif");
+        crate::write_raster_dataset(&one, &tif, &tiled).unwrap();
+        assert_eq!(crate::open_raster_lazy(&tif).unwrap().block_size(), Some((2048, 2048)));
+        let options = crate::RasterWriteOptions {
+            driver: Some(crate::formats::RasterDriver::Zarr),
+            creation_options: vec![co("BLOCKSIZE", "512,512")],
+            ..Default::default()
+        };
+        for (k, window) in [None, Some((2048.0, 0.0, 6000.0, 4000.0)), Some((100.0, 30.0, 8000.0, 4000.0))].into_iter().enumerate() {
+            let o = TranslateOptions { src_win: window, ..Default::default() };
+            std::fs::create_dir_all(at(&format!("whole{k}"))).unwrap();
+            std::fs::create_dir_all(at(&format!("blocks{k}"))).unwrap();
+            let (whole, blocks) = (at(&format!("whole{k}/s.zarr")), at(&format!("blocks{k}/s.zarr")));
+            crate::write_raster_dataset(&translate(&crate::open_raster(&tif).unwrap(), &o).unwrap(), &whole, &options).unwrap();
+            translate_path_to_file(&tif, &o, OverviewSelection::Auto, &blocks, &options).unwrap();
+            let (whole, blocks) = (store_files(std::path::Path::new(&whole)), store_files(std::path::Path::new(&blocks)));
+            assert_eq!(whole.keys().collect::<Vec<_>>(), blocks.keys().collect::<Vec<_>>(), "case {k}: the files");
+            for (name, bytes) in &whole {
+                assert!(blocks[name] == *bytes, "case {k}: {name} differs");
             }
         }
     }
