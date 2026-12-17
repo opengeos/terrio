@@ -695,6 +695,7 @@ impl Reader {
         let mut layer = layer?;
         self.list_types.extend(lists.into_iter().map(|(_, fields)| (layer.name.clone(), fields)));
         apply_schema(&mut layer, &self.fields, doc["features"].as_array().unwrap(), &nested)?;
+        normalize_inferred_json(&mut layer, &self.fields, doc["features"].as_array().unwrap(), &nested);
         c.crs.apply_to_layer(&mut layer);
         if c.swap {
             for feature in &mut layer.features {
@@ -974,6 +975,30 @@ fn resolve_ref<'a>(root: &'a Value, value: &'a Value, depth: usize) -> Result<&'
     let path = crate::vfs::decode_query_component(&path);
     resolve_ref(root, root.pointer(&path).ok_or_else(|| invalid("JSON schema reference does not exist"))?, depth + 1)
 }
+/// Keeps a string that reads as JSON as its JSON in each field the decoder typed JSON (a string
+/// next to a flat array) and no schema declares, so writers that parse the field's JSON give the
+/// string back; `apply_schema` does the same for declared fields. Nested properties are already
+/// their JSON text (see `end_collection`).
+fn normalize_inferred_json(layer: &mut Layer, declared: &[FieldDef], raw: &[Value], nested: &HashSet<String>) {
+    let fields: Vec<(usize, String)> = layer
+        .schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.field_type == FieldType::Json && !nested.contains(&f.name) && !declared.iter().any(|d| d.name == f.name))
+        .map(|(i, f)| (i, f.name.clone()))
+        .collect();
+    for (index, name) in fields {
+        for (row, feature) in layer.features.iter_mut().enumerate() {
+            let value = raw.get(row).and_then(|r| r.get("properties")).and_then(|properties| properties.get(&name));
+            if let Some(s) = value.and_then(Value::as_str)
+                && serde_json::from_str::<Value>(s).is_ok()
+            {
+                feature.attributes[index] = FieldValue::Text(Value::from(s).to_string());
+            }
+        }
+    }
+}
 fn apply_schema(layer: &mut Layer, declared: &[FieldDef], raw: &[Value], nested: &HashSet<String>) -> Result<()> {
     for field in declared {
         if let Some(index) = layer.schema.fields().iter().position(|f| f.name == field.name) {
@@ -1185,6 +1210,14 @@ mod tests {
         // The same when the field is inferred as JSON already, from a string next to an array.
         let mut r = at_schema(json!({"properties":{"tags":{"type":["array","string","null"]}}}));
         let values = [json!("123"), json!([1, 2]), json!("null"), json!("x")];
+        accept(&mut r, page(values.iter().enumerate().map(|(i, v)| feature(json!(i), json!({"tags":v}))).collect(), None));
+        let l = r.finish().unwrap().layers.remove(0);
+        let i = l.schema.field_index("tags").unwrap();
+        assert_eq!(l.schema.fields()[i].field_type, FieldType::Json);
+        let texts: Vec<_> = l.features.iter().map(|f| f.attributes[i].clone()).collect();
+        assert_eq!(texts, [r#""123""#, "[1,2]", r#""null""#, "x"].map(|t| FieldValue::Text(t.into())));
+        // And without a schema.
+        let mut r = at_schema(json!({"properties":{}}));
         accept(&mut r, page(values.iter().enumerate().map(|(i, v)| feature(json!(i), json!({"tags":v}))).collect(), None));
         let l = r.finish().unwrap().layers.remove(0);
         let i = l.schema.field_index("tags").unwrap();
