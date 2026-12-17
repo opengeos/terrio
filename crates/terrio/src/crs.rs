@@ -417,6 +417,11 @@ impl SpatialRef {
                 info.epsg.and_then(|code| Self::from_epsg(code).ok()).or_else(|| info.wkt.as_deref().and_then(|w| Self::parse(w).ok()));
             if let Some(r) = rebuilt {
                 (name, wkt) = (r.name(), r.to_wkt());
+            } else {
+                // Neither rebuild works: the file WKT (each name cut at its NUL), and both end at
+                // any NUL left, as R did.
+                let cut = |t: Option<String>| t.map(|t| t.split('\0').next().unwrap_or_default().to_owned());
+                (name, wkt) = (cut(name), cut(info.wkt));
             }
         }
         let wkt_given = definition.is_some_and(|d| d.contains(['[', '(']) && !d.trim_start().starts_with('+'));
@@ -1135,6 +1140,16 @@ mod summary_tests {
         assert!(!wkt.contains('\0'));
         assert!(wkt.starts_with(r#"PROJCRS["Moll",BASEGEOGCRS["unknown",DATUM["World Geodetic System 1984""#), "{wkt}");
         assert!(wkt.contains(r#"METHOD["Mollweide"]"#), "{wkt}");
+    }
+
+    #[test]
+    fn summary_without_a_rebuild_still_ends_at_the_nul() {
+        // No EPSG code, and the WKT before the NUL doesn't parse, so neither rebuild works.
+        let crs = SpatialRef { wkt: Some("not wkt\0tail".into()), ..SpatialRef::default() };
+        let s = crs.summary(None);
+        assert!(!s.is_unknown, "the CRS should keep its WKT");
+        assert!(s.name.as_deref().is_none_or(|n| !n.contains('\0')), "{:?}", s.name);
+        assert!(s.wkt.as_deref().is_none_or(|w| !w.contains('\0')), "{:?}", s.wkt);
     }
 
     #[test]
