@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -109,5 +110,15 @@ def test_crs_info_projjson_for_known_crs() -> None:
     assert json.loads(_terrio.crs_info("EPSG:4326")["projjson"])["type"] == "GeographicCRS"
 
 
-def test_crs_info_name_cut_at_nul() -> None:
+def test_crs_info_reads_input_up_to_a_trailing_nul() -> None:
     assert _terrio.crs_info("EPSG:4326\0")["name"] == "WGS 84"
+
+
+def test_crs_info_name_and_wkt_end_at_a_nul_in_the_crs_name() -> None:
+    data = Path(__file__).parents[2] / "crates/terrio-crs/tests/data/wkt1_proj_reads.json"
+    projjson = json.loads(data.read_text())["mollweide_projjson"]["projjson"]
+    assert "Moll\\u0000weide" in projjson
+    info = _terrio.crs_info(projjson)
+    assert info["name"] == "Moll"
+    assert "\0" not in info["wkt"]
+    assert info["wkt"].startswith('PROJCRS["Moll",')

@@ -124,9 +124,11 @@ pub struct CrsSummary {
     pub esri: Option<u32>,
     /// The authority and code, as [`SpatialRef::authority`] gives them.
     pub authority: Option<(&'static str, u32)>,
-    /// The CRS's name, cut at a NUL.
+    /// The CRS's name. When the name or WKT has an embedded NUL, the name of the CRS rebuilt from
+    /// its EPSG code or WKT; if neither rebuild works, the name cut at the NUL.
     pub name: Option<String>,
-    /// The WKT definition, cut at a NUL.
+    /// The WKT definition. When the name or WKT has an embedded NUL, the WKT of the rebuilt CRS; if
+    /// neither rebuild works, the file WKT (each name cut at its NUL).
     pub wkt: Option<String>,
     /// The PROJ string; for a WKT definition with a PROJ4 extension, that extension.
     pub proj4: Option<String>,
