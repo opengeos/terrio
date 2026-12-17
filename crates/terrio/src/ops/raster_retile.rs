@@ -173,6 +173,8 @@ fn prefix(name: &str) -> String {
     std::path::Path::new(name).file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("tile").to_string()
 }
 fn extent(ds: &RasterDataset) -> [f64; 4] {
+    // This north-up bound is used before prepare validates every affine transform;
+    // invalid rotated or south-up inputs are rejected before these bounds plan output.
     let g = ds.geo_transform();
     [g[0], g[3] + ds.raster.rows as f64 * g[5], g[0] + ds.raster.cols as f64 * g[1], g[3]]
 }
