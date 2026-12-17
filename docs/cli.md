@@ -610,7 +610,9 @@ infinity as `9.0e+999`), a control character, line separator or bidirectional ov
 `char(N)` (`'a'||char(10)||'b'`) and in a table or column name as `\u{N}`, so that each row is one
 line and database content sends no terminal escapes. JSON output writes integers as JSON integers, reals as JSON numbers
 with a fraction or an exponent (an infinity as `{"real": "inf"}`), text as strings and blobs as
-`{"blob": "<hex>"}`. As SQLite reads them:
+`{"blob": "<hex>"}`. The integers are exact in the text; a parser that reads JSON numbers as
+doubles, such as JavaScript's `JSON.parse`, rounds those past 2^53 (the JavaScript binding gives
+them as `BigInt`). As SQLite reads them:
 
 - The `INTEGER PRIMARY KEY` column, which SQLite stores as NULL, holds the rowid.
 - A real stored as an integer in a column of REAL affinity reads as a real (`1.0`, not `1`).
