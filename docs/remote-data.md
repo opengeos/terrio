@@ -266,6 +266,27 @@ range requests is refused.
 A remote GRIB file whose name has no GRIB extension (NOAA's `gfs.t00z.pgrb2.0p25.f000`) is
 recognized by its first bytes and read by range in the same way.
 
+## Writing GeoTIFFs and COGs
+
+A GeoTIFF or COG is written to S3 (`s3://`), to the S3-compatible service of `AWS_S3_ENDPOINT`, or to
+Azure Blob Storage, by the commands and functions that write rasters (not yet `terrio palette` and
+`terrio preview`, nor `create-raster --copy-overviews`):
+
+```sh
+terrio convert dem.tif s3://bucket/dem.tif -f COG
+terrio dem slope dem.tif az://container/slope.tif
+```
+
+The file is written to a temporary file, then sent in one request: the object is the file written to
+disk with the same options, and one that is there is replaced only once the new one is complete. The
+temporary directory (`TERRIO_TMPDIR` or `CPL_TMPDIR` names another, better where `/tmp` is in memory)
+needs room for the file, and for a COG about as much again while it is laid out. Refused are files over 5 GiB, once they are written, and
+those whose nodata values, category names or color table need an `.aux.xml` file, before anything is
+written. An object is not updated in place. The other locations are refused as
+[for Zarr stores](#writing-zarr-stores). In Python, `terrio.write_raster` and `terrio.convert` write to
+these stores, and so do `terrio.rio` and the `to_raster` of xarray for a GeoTIFF held in memory; they do not
+yet for a COG, or for a GeoTIFF too large to be held.
+
 ## Writing Zarr stores
 
 A raster is written as a Zarr store to S3 (`s3://`), to the S3-compatible service of
@@ -285,8 +306,9 @@ leaves the objects it sent, with a warning: delete them (`terrio vsi delete -r`)
 there again. Overviews (`--co OVERVIEW_LEVELS=AUTO`) are computed from the level above, whose
 chunks are read back from the store unless the raster is in memory. The other locations are refused
 (`https://` names other than Azure Blob Storage's, and `gs://`: Google Cloud Storage is written as
-`s3://` with `AWS_S3_ENDPOINT=https://storage.googleapis.com` and HMAC keys), as are the other
-formats, whose outputs are local ([`terrio vsi copy`](cli.md#vsi) uploads them).
+`s3://` with `AWS_S3_ENDPOINT=https://storage.googleapis.com` and HMAC keys), as are the
+formats other than Zarr and [GeoTIFF](#writing-geotiffs-and-cogs), whose outputs are local
+([`terrio vsi copy`](cli.md#vsi) uploads them).
 
 ## STAC
 

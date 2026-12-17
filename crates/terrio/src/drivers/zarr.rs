@@ -46,6 +46,8 @@ use super::zarr_store::{ICECHUNK_FILES, Node, Range};
 
 mod cube;
 mod destination;
+#[cfg(all(test, remote))]
+pub(crate) use destination::remote_tests;
 mod encode;
 mod multidim;
 mod pyramid;

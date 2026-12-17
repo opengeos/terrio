@@ -130,7 +130,7 @@ Install it with `curl -LsSf https://terrio.dev/install.sh | sh` (on Windows,
 `cargo install terrio-cli`; see [Installation](installation.md).
 
 Every input can be a local path, a URL, a cloud object or a zip archive member; see
-[Remote Data](remote-data.md). Outputs are local, except those of `terrio vsi` and [Zarr stores](remote-data.md#writing-zarr-stores). Run `terrio <COMMAND> --help` for the full
+[Remote Data](remote-data.md). Outputs are local, except those of `terrio vsi`, [GeoTIFFs and COGs](remote-data.md#writing-geotiffs-and-cogs) and [Zarr stores](remote-data.md#writing-zarr-stores). Run `terrio <COMMAND> --help` for the full
 option list.
 
 The commands that take any number of inputs (`mosaic`, `warp`, `concat` and `filter merge`) read

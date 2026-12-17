@@ -2508,19 +2508,36 @@ pub fn write_raster_dataset(ds: &RasterDataset, path: &str, options: &RasterWrit
     let tag = if matches!(driver, Some(RasterDriver::GTiff | RasterDriver::Cog)) { tiff_nodata(ds) } else { ds.nodata() };
     let values = if ds.band_nodata.is_empty() { vec![ds.nodata(); ds.raster.bands] } else { ds.band_nodata.clone() };
     let resolved_band_nodata = ds.resolved_band_nodata();
+    let tiff = matches!(driver, Some(RasterDriver::GTiff | RasterDriver::Cog));
+    let has_categories = options.band_metadata.iter().any(|b| !b.categories.is_empty());
+    let band1_ct = if tiff { tiff_pam_band1_color_table(ds, &options) } else { None };
+    if tiff && (pam || has_categories || band1_ct.is_some()) {
+        refuse_remote_sidecar(path)?;
+    }
     write_raster_with_nodata(&ds.raster, tag, &resolved_band_nodata, ds.complex, path, &options, Some(&values))?;
-    if matches!(driver, Some(RasterDriver::GTiff | RasterDriver::Cog)) {
+    if tiff {
         let mut aux = std::ffi::OsString::from(path);
         aux.push(".aux.xml");
         let exists = crate::memfs::exists(Path::new(&aux));
-        let has_categories = options.band_metadata.iter().any(|b| !b.categories.is_empty());
-        let band1_ct = tiff_pam_band1_color_table(ds, &options);
         if pam || exists || has_categories || band1_ct.is_some() {
             let nodata_pam = (pam || exists).then_some(values.as_slice());
             crate::drivers::common::write_band_pam(Path::new(path), nodata_pam, Some(&options.band_metadata), band1_ct)?;
         }
     }
     Ok(())
+}
+
+/// Refuses, before anything is written, a GeoTIFF or COG for an object store that needs an `.aux.xml`
+/// sidecar: one file is sent, and no sidecar is read beside a remote file.
+pub(crate) fn refuse_remote_sidecar(path: &str) -> Result<()> {
+    if crate::vsi::Node::writable_prefix(path).is_none() {
+        return Ok(());
+    }
+    Err(Error::Unsupported(format!(
+        "cannot write to '{}': the nodata values, category names or color table of its bands need an .aux.xml file, \
+         which is written beside local outputs only",
+        vfs::shown_local_path(path)
+    )))
 }
 
 /// Band 1 color table to record in a GeoTIFF/COG `.aux.xml` sidecar when TIFF cannot embed it as a
@@ -2647,8 +2664,9 @@ fn write_raster_with_nodata(
     sidecar: Option<&[Option<f64>]>,
 ) -> Result<()> {
     let driver = options.driver.or_else(|| RasterDriver::for_extension(path));
-    // Only the Zarr writer writes to object stores: a store is many objects, each sent whole.
-    if driver != Some(RasterDriver::Zarr) || crate::vsi::Node::writable_prefix(path).is_none() {
+    // Object stores take Zarr stores, object by object, and GeoTIFFs, each sent whole.
+    let to_stores = matches!(driver, Some(RasterDriver::Zarr | RasterDriver::GTiff | RasterDriver::Cog));
+    if !to_stores || crate::vsi::Node::writable_prefix(path).is_none() {
         ensure_writable_location(path)?;
     }
     let driver = match driver {
@@ -2716,6 +2734,10 @@ fn write_raster_with_nodata(
         opts.complex = complex;
         opts.band_nodata = band_nodata.to_vec();
         opts.sparse_unless_sidecar_differs(path, sidecar, raster.bands / if complex { 2 } else { 1 }, raster.data_type);
+        if let Some(remote) = crate::vsi::RemoteFile::create(path)? {
+            crate::drivers::gtiff_write::write(raster, remote.path(), &opts)?;
+            return remote.send();
+        }
         return crate::drivers::gtiff_write::write(raster, path, &opts);
     }
     options.check_written_by_tiff_writer(driver)?;
