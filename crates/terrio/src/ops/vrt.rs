@@ -439,7 +439,7 @@ impl VrtDataset {
 }
 
 /// Whether a source reference is remote or uses a GDAL VSI prefix rather than a plain local path.
-fn is_non_local_reference(path: &str) -> bool {
+pub(super) fn is_non_local_reference(path: &str) -> bool {
     (path.contains("://") && !path.starts_with("file://")) || path.starts_with("/vsi")
 }
 

@@ -129,6 +129,15 @@ pub fn polygonize(ds: &RasterDataset, options: &PolygonizeOptions) -> Result<Lay
         *l = number[root];
     }
     drop(parent);
+    drop(number);
+    let mut value_of = vec![f64::NAN; count as usize];
+    for (i, l) in labels.iter().enumerate() {
+        if *l != NONE && value_of[*l as usize].is_nan() {
+            value_of[*l as usize] = values[i];
+        }
+    }
+    drop(values);
+    drop(mask);
 
     // Boundary edges, oriented with their region on the left (in map coordinates, y up).
     let vcols = cols + 1;
@@ -239,7 +248,9 @@ pub fn polygonize(ds: &RasterDataset, options: &PolygonizeOptions) -> Result<Lay
                         part.remove(0);
                     }
                 }
-                let mut coords: Vec<Coord> = part.iter().map(|&(c, r)| georef(c, r)).collect();
+                // Room for the closing vertex: pushing it into a full vector would double its size.
+                let mut coords: Vec<Coord> = Vec::with_capacity(part.len() + 1);
+                coords.extend(part.iter().map(|&(c, r)| georef(c, r)));
                 if let Some(first) = coords.first().cloned() {
                     coords.push(first);
                 }
@@ -253,16 +264,14 @@ pub fn polygonize(ds: &RasterDataset, options: &PolygonizeOptions) -> Result<Lay
         }
     }
 
+    drop(edges);
+    drop(labels);
+
     let integer = !matches!(ds.raster.data_type, DataType::F32 | DataType::F64);
     let mut layer = Layer::new(options.layer_name.clone()).with_geom_type(GeometryType::Polygon);
     ds.crs().apply_to_layer(&mut layer);
     layer.schema.add_field(FieldDef::new(options.field_name.clone(), if integer { FieldType::Integer } else { FieldType::Float }));
-    let mut value_of = vec![f64::NAN; count as usize];
-    for (i, l) in labels.iter().enumerate() {
-        if *l != NONE && value_of[*l as usize].is_nan() {
-            value_of[*l as usize] = values[i];
-        }
-    }
+    layer.features.reserve_exact(count as usize);
     for (label, region) in rings.into_iter().enumerate() {
         let mut exterior: Option<Vec<Coord>> = None;
         let mut holes = Vec::new();
@@ -374,6 +383,8 @@ mod tests {
         assert!(signed_area(&exterior.0) > 0.0 && signed_area(&interiors[0].0) < 0.0);
         // The hole is the L of 2s plus the nodata pixel.
         assert_eq!(interiors[0].0.len(), 5);
+        // No spare room, which would double the memory of a layer of small polygons.
+        assert_eq!((exterior.0.capacity(), interiors[0].0.capacity()), (5, 5));
 
         let o = PolygonizeOptions { ignore_nodata: true, ..Default::default() };
         assert_eq!(polygonize(&ds, &o).unwrap().len(), 3);

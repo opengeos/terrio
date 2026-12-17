@@ -1009,41 +1009,36 @@ fn apply_schema(layer: &mut Layer, declared: &[FieldDef], raw: &[Value], nested:
             if old_type != field.field_type {
                 for (row, feature) in layer.features.iter_mut().enumerate() {
                     let value = &mut feature.attributes[index];
+                    let property = raw[row].get("properties").and_then(|properties| properties.get(&field.name));
                     if field.field_type == FieldType::Integer
-                        && let Some(integer) =
-                            raw[row].get("properties").and_then(|properties| properties.get(&field.name)).and_then(Value::as_i64)
+                        && let Some(integer) = property.and_then(Value::as_i64)
                     {
                         *value = FieldValue::Integer(integer);
                         continue;
                     }
-                    match (&*value, field.field_type) {
-                        (FieldValue::Null, _) => {}
-                        (FieldValue::Text(_), FieldType::Text) => {}
-                        (FieldValue::Integer(v), FieldType::Float) => *value = FieldValue::Float(*v as f64),
-                        (FieldValue::Float(v), FieldType::Integer)
+                    match (&*value, field.field_type, property) {
+                        (FieldValue::Null, _, _) => {}
+                        (FieldValue::Text(_), FieldType::Text, _) => {}
+                        (FieldValue::Integer(v), FieldType::Float, _) => *value = FieldValue::Float(*v as f64),
+                        (FieldValue::Float(v), FieldType::Integer, _)
                             if v.fract() == 0.0 && (i64::MIN as f64..-(i64::MIN as f64)).contains(v) =>
                         {
                             *value = FieldValue::Integer(*v as i64);
                         }
-                        (FieldValue::Date(v) | FieldValue::DateTime(v), FieldType::Text) => *value = FieldValue::Text(v.clone()),
+                        (FieldValue::Date(v) | FieldValue::DateTime(v), FieldType::Text, _) => *value = FieldValue::Text(v.clone()),
                         // A string as its own text, unless that reads as JSON: then as its JSON,
                         // so writers that parse the field's JSON give the string back. The
                         // strings of a property with nested arrays or objects are already that
                         // (see `end_collection`).
-                        (_, FieldType::Json)
-                            if let Some(s) =
-                                raw[row].get("properties").and_then(|properties| properties.get(&field.name)).and_then(Value::as_str) =>
-                        {
+                        (_, FieldType::Json, Some(Value::String(s))) => {
                             let json = !nested.contains(&field.name) && serde_json::from_str::<Value>(s).is_ok();
-                            *value = FieldValue::Text(if json { Value::from(s).to_string() } else { s.to_string() });
+                            *value = FieldValue::Text(if json { Value::from(s.as_str()).to_string() } else { s.clone() });
                         }
                         // The text of an array or object (see `end_collection`).
-                        (FieldValue::Text(_), FieldType::Json) => {}
+                        (FieldValue::Text(_), FieldType::Json, _) => {}
                         // A number or a boolean as its JSON text.
-                        (_, FieldType::Json)
-                            if let Some(raw) = raw[row].get("properties").and_then(|properties| properties.get(&field.name)) =>
-                        {
-                            *value = FieldValue::Text(raw.to_string());
+                        (_, FieldType::Json, Some(property)) => {
+                            *value = FieldValue::Text(property.to_string());
                         }
                         _ => return Err(invalid("feature property disagrees with its advertised JSON schema")),
                     }
