@@ -2171,6 +2171,21 @@ pub fn stat(path: &str) -> Result<Option<Entry>> {
     Ok(stat_input(path, &node, false)?.map(|s| s.entry(listing::redact_url(path).into_owned())))
 }
 
+/// Whether writing a file to `path` would replace something. An object whose store refuses to tell
+/// (credentials that write but do not read) is an error: it would be replaced without notice.
+pub(crate) fn output_exists(path: &str) -> Result<bool> {
+    #[cfg(remote)]
+    if let Some(remote) = Node::writable_prefix(path).and_then(|node| node.remote())
+        && crate::formats::RasterDriver::for_extension(path) != Some(crate::formats::RasterDriver::Zarr)
+    {
+        let hint = " (cannot tell whether the file exists: allow overwriting, or use credentials that can read)";
+        if crate::http::store::stat_or_refused(&remote, Some(hint))?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(std::fs::symlink_metadata(path).is_ok() || stat(path)?.is_some())
+}
+
 /// Where a file or directory copied to `dst` goes: into `dst` when it is an existing directory
 /// (or ends with `/`), as `dst` otherwise.
 fn copy_target(src: &Node, dst_input: &str, dst: &Node) -> Result<Node> {

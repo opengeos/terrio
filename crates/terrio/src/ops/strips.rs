@@ -1871,6 +1871,43 @@ mod remote_tests {
         });
     }
 
+    /// With credentials that write but do not read, whether an object would be replaced cannot be told:
+    /// only an explicit overwrite writes it.
+    #[test]
+    fn an_object_that_cannot_be_read_is_replaced_only_when_overwriting() {
+        use crate::ops::create::{CreateOptions, create_raster_file};
+        use crate::ops::pipeline::Pipeline;
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.tif").to_str().unwrap().to_string();
+        crate::write_raster_dataset(&raster(1), &input, &Default::default()).unwrap();
+        let path = "s3://bucket/out.tif";
+        let create = |overwrite| {
+            let o = CreateOptions { size: Some((70, 50)), band_count: Some(1), overwrite, ..Default::default() };
+            create_raster_file(path, None, &o, &options(RasterDriver::GTiff, "NONE"))
+        };
+        let pipeline = |overwrite: bool| {
+            let mut tokens = vec!["read", &input, "!", "write", path];
+            tokens.extend(overwrite.then_some("--overwrite"));
+            Pipeline::from_tokens(&tokens.into_iter().map(String::from).collect::<Vec<_>>())?.run().map(drop)
+        };
+        let writers: [&dyn Fn(bool) -> Result<()>; 2] = [&create, &pipeline];
+        for write in writers {
+            with_bucket(|bucket| {
+                let old = b"old".to_vec();
+                {
+                    let mut b = bucket.lock().unwrap();
+                    b.objects.insert("/bucket/out.tif".into(), old.clone());
+                    (b.unreadable, b.unlisted) = (true, true);
+                }
+                let error = write(false).unwrap_err().to_string();
+                assert!(error.contains("403") && error.contains("overwriting"), "{error}");
+                assert_eq!(bucket.lock().unwrap().objects["/bucket/out.tif"], old);
+                write(true).unwrap();
+                assert_ne!(bucket.lock().unwrap().objects["/bucket/out.tif"], old);
+            });
+        }
+    }
+
     /// A write that fails, or is abandoned, leaves the object that was there, and no temporary file. One
     /// refused for its name or the sidecar it needs sends nothing. A busy store is asked again.
     #[test]

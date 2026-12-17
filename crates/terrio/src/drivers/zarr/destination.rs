@@ -311,7 +311,9 @@ pub(crate) mod remote_tests {
         /// Paths whose uploads are answered 403.
         pub(crate) refused: HashSet<String>,
         /// Whether listings are answered 403.
-        unlisted: bool,
+        pub(crate) unlisted: bool,
+        /// Whether reads of objects are answered 403, existing or not.
+        pub(crate) unreadable: bool,
         /// How long an upload takes, and how many are being received, now and at most.
         upload_time: std::time::Duration,
         uploads: (usize, usize),
@@ -375,6 +377,8 @@ pub(crate) mod remote_tests {
             if b.unlisted {
                 status = "403 Forbidden";
             }
+        } else if b.unreadable {
+            status = "403 Forbidden";
         } else if let Some(object) = b.objects.get(path) {
             out = object.clone();
             if let Some((from, to)) = header("range").and_then(|r| r.strip_prefix("bytes=")).and_then(|r| r.split_once('-')) {

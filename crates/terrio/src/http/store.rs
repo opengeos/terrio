@@ -200,10 +200,16 @@ pub(crate) fn list_html(url: &str) -> Result<Option<Vec<ObjectEntry>>> {
 }
 
 /// The size, date and entity tag of a remote object, from a one-byte range request; `None` when
-/// it does not exist.
+/// it does not exist, or an unsigned request for it is answered 403.
 pub(crate) fn stat(remote: &Remote) -> Result<Option<ObjectStat>> {
+    stat_or_refused(remote, None)
+}
+
+/// [`stat`]; with a hint, any 403 is an error that ends with it.
+pub(crate) fn stat_or_refused(remote: &Remote, refused: Option<&str>) -> Result<Option<ObjectStat>> {
     let mut client = Client::new(remote, HttpOptions::from_env());
     client.missing_ok = true;
+    client.refused_ok = refused.is_some();
     client.use_learned_region();
     let response = client.send_range(Some("bytes=0-0".to_string()))?;
     let status = response.status().as_u16();
@@ -215,6 +221,9 @@ pub(crate) fn stat(remote: &Remote) -> Result<Option<ObjectStat>> {
     let total = header("content-range").and_then(|v| super::content_range_total(&v));
     let length = header("content-length").and_then(|v| v.trim().parse::<u64>().ok());
     super::REQUESTS.fetch_add(1, Ordering::Relaxed);
+    if let (403, Some(hint)) = (status, refused) {
+        return Err(super::status_error(&client.url, status, hint));
+    }
     if matches!(status, 403 | 404) {
         return Ok(None);
     }
