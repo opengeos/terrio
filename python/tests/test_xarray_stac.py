@@ -7,6 +7,7 @@ the cube's grid.
 
 import contextlib
 import copy
+import importlib.util
 import os
 import re
 import signal
@@ -29,6 +30,12 @@ import terrio.rio as rio  # noqa: E402
 import terrio.xarray as txr  # noqa: E402
 from terrio import _terrio  # noqa: E402
 from terrio.xarray import _io, _stac  # noqa: E402
+
+# xarray writes NetCDF through one of these; none is a terrio dependency.
+needs_netcdf_writer = pytest.mark.skipif(
+    not any(importlib.util.find_spec(m) for m in ("netCDF4", "h5netcdf", "scipy")),
+    reason="writing NetCDF needs netCDF4, h5netcdf or scipy",
+)
 from terrio.xarray.exceptions import NoDataInBounds  # noqa: E402
 
 SIZE = 200
@@ -635,6 +642,7 @@ def test_an_assets_own_crs_overrides_the_items(items):
     assert _stac._entry(item, "red", asset).crs == "EPSG:32631"
 
 
+@needs_netcdf_writer
 def test_a_masked_cube_without_nodata_keeps_its_nans_when_written(items, tmp_path):
     for name, _, col, row in ITEMS:
         path = tmp_path / f"{name}_red.tif"
@@ -675,6 +683,7 @@ def test_an_asset_with_a_null_crs_does_not_inherit_its_items(items):
     assert _stac._entry(item, "red", asset).crs is None
 
 
+@needs_netcdf_writer
 def test_items_with_different_nodata_or_scales_are_written_as_floats(items, tmp_path):
     _bands(items, "red", nodata=0, scale=0.25)
     items[1]["assets"]["red"]["raster:bands"] = [{"nodata": 7, "scale": 0.25}]
@@ -992,6 +1001,7 @@ def _block(b):
     )
 
 
+@needs_netcdf_writer
 @pytest.mark.parametrize("nodata", [None, 65535])  # of the reprojected item, if not the others'
 def test_a_masked_cube_with_reprojected_items_is_written_and_read_back(
     items, next_zone, tmp_path, nodata
