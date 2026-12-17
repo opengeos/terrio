@@ -612,8 +612,8 @@ pub(crate) fn fork_generation() -> u64 {
 /// Whether a fork is waiting for the background work running: work waiting on another thread
 /// stops waiting then, as the fork cancels I/O batches (see [`with_waiting_workers`]), and a
 /// GRIB reader waiting for a band another reader decodes ([`crate::block_cache::wait_decoded`])
-/// stops waiting and decodes it itself.
-#[cfg(any(remote, feature = "grib"))]
+/// stops waiting and decodes it itself. A thread helping a call ([`map_range_helped`]) leaves it.
+#[cfg(any(remote, feature = "grib", all(threads, not(target_family = "wasm"))))]
 pub(crate) fn fork_pending() -> bool {
     #[cfg(all(unix, not(target_family = "wasm")))]
     return native::fork_in_progress();
@@ -1342,8 +1342,9 @@ pub(crate) fn map_range_helped<R: Send>(n: usize, f: impl Fn(usize) -> R + Sync 
         let _caller = OutsideCallerGuard::enter();
         let done = std::sync::Mutex::new(Vec::with_capacity(n));
         let next = std::sync::atomic::AtomicUsize::new(0);
-        let work = || {
-            loop {
+        let work = |helping: bool| {
+            // A fork waits for the helpers: they leave the pieces left to the caller.
+            while !(helping && fork_pending()) {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if i >= n {
                     break;
@@ -1358,16 +1359,16 @@ pub(crate) fn map_range_helped<R: Send>(n: usize, f: impl Fn(usize) -> R + Sync 
     map_range_coarse(n, f)
 }
 
-/// Runs `work` on the calling thread, and on up to `helpers` threads of the pool, those that come
-/// before the caller's own call ends. Returns when every call that began has ended; a job that
+/// Runs `work(false)` on the calling thread, and `work(true)` on up to `helpers` threads of the pool,
+/// those that come before the caller's own call ends. Returns when every call that began has ended; a job that
 /// begins later does nothing. A panic in any of them is resumed here.
 #[cfg(all(threads, not(target_family = "wasm")))]
-fn helped(helpers: usize, work: &(dyn Fn() + Sync)) {
+fn helped(helpers: usize, work: &(dyn Fn(bool) + Sync)) {
     use std::sync::{Arc, Condvar, Mutex, PoisonError};
     /// What the jobs share with the caller.
     struct State {
         /// The work, until the caller takes it back.
-        work: Option<&'static (dyn Fn() + Sync)>,
+        work: Option<&'static (dyn Fn(bool) + Sync)>,
         /// How many jobs are in it.
         running: usize,
         /// The first panic of a job.
@@ -1391,7 +1392,7 @@ fn helped(helpers: usize, work: &(dyn Fn() + Sync)) {
     // SAFETY: only the lifetime changes. A job takes the reference from `state` and is counted there
     // under one lock, and `TakeBack`, dropped before this function returns or unwinds, removes it
     // and waits for the count to be zero: no job uses `work` after the borrow ends.
-    let lent = unsafe { std::mem::transmute::<&(dyn Fn() + Sync), &'static (dyn Fn() + Sync)>(work) };
+    let lent = unsafe { std::mem::transmute::<&(dyn Fn(bool) + Sync), &'static (dyn Fn(bool) + Sync)>(work) };
     let shared = Arc::new(Shared { state: Mutex::new(State { work: Some(lent), running: 0, panic: None }), left: Condvar::new() });
     let back = TakeBack(shared.clone());
     for _ in 0..helpers {
@@ -1403,7 +1404,7 @@ fn helped(helpers: usize, work: &(dyn Fn() + Sync)) {
                 state.running += 1;
                 work
             };
-            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| with_thread_limit(1, work)));
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| with_thread_limit(1, || work(true))));
             let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.running -= 1;
             if let Err(panic) = ended {
@@ -1412,7 +1413,7 @@ fn helped(helpers: usize, work: &(dyn Fn() + Sync)) {
             shared.left.notify_all();
         });
     }
-    work();
+    work(false);
     drop(back);
     let panic = shared.state.lock().unwrap_or_else(PoisonError::into_inner).panic.take();
     if let Some(panic) = panic {
@@ -2096,6 +2097,44 @@ mod tests {
         });
     }
 
+    /// A fork waits for the pieces the helping threads are in, not for the rest of the call: they leave
+    /// it to the caller, which does every piece left.
+    #[test]
+    #[cfg(all(threads, unix, not(target_family = "wasm")))]
+    fn a_fork_does_not_wait_for_the_end_of_helped_work() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        alone(60, || {
+            crate::set_max_threads(4).unwrap();
+            let (held, release, done) = (AtomicUsize::new(0), std::sync::atomic::AtomicBool::new(false), AtomicUsize::new(0));
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    map_range_coarse(2, |_| {
+                        held.fetch_add(1, Ordering::SeqCst);
+                        assert!(wait_for(&release, 50), "the first call was not released");
+                    })
+                });
+                while held.load(Ordering::SeqCst) < 2 {
+                    std::thread::yield_now();
+                }
+                let helped = s.spawn(|| {
+                    map_range_helped(100, |i| {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        done.fetch_add(1, Ordering::SeqCst);
+                        i
+                    })
+                });
+                while done.load(Ordering::SeqCst) < 6 {
+                    std::thread::yield_now();
+                }
+                let fork = ForkInProgress::begin();
+                let before = done.load(Ordering::SeqCst);
+                drop(fork);
+                release.store(true, Ordering::SeqCst);
+                helped.join().unwrap() == (0..100).collect::<Vec<_>>() && before < 50
+            })
+        });
+    }
+
     /// A piece that panics, on the caller's thread or on one that helps it, panics in the caller, once
     /// no thread is in the borrowed work any more; the jobs left do nothing, and the pool goes on.
     #[test]
@@ -2108,7 +2147,7 @@ mod tests {
             (0..200).all(|k| {
                 let (begun, ended) = (AtomicUsize::new(0), AtomicUsize::new(0));
                 let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    helped(3, &|| {
+                    helped(3, &|_| {
                         let first = begun.fetch_add(1, Ordering::SeqCst) == 0;
                         std::thread::yield_now();
                         ended.fetch_add(1, Ordering::SeqCst);
