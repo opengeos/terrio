@@ -799,7 +799,11 @@ pub(crate) fn put_file(remote: &Remote, path: &Path, only_new: bool) -> Result<(
     if std::fs::metadata(path)?.len() <= 2 * PART_SIZE {
         return put_if(remote, file_payload(path), only_new);
     }
-    put_parts(remote, path, only_new, PART_SIZE)
+    match put_parts(remote, path, only_new, PART_SIZE) {
+        // A token that may only create Azure blobs may send one whole, not its blocks.
+        Err(e) if matches!(remote, Remote::Url(_)) && super::error_status(&e) == Some(403) => put_if(remote, file_payload(path), only_new),
+        sent => sent,
+    }
 }
 
 /// Uploads a file in parts of `part_size` bytes at least (an S3 multipart upload, the blocks of an Azure
@@ -1139,6 +1143,31 @@ mod part_tests {
             let third = file(15_000);
             put_parts(remote, third.path(), false, 1000).unwrap();
             assert_eq!(bucket.lock().unwrap().objects[PATH], std::fs::read(third.path()).unwrap());
+        });
+    }
+
+    /// A large file is sent to Azure whole when its blocks are refused, as with a token that may only
+    /// create blobs. Nothing is sent again to S3, nor is an object replaced that is refused whole too.
+    #[test]
+    fn a_blob_whose_blocks_are_refused_is_sent_whole() {
+        each(|bucket, remote| {
+            let file = file(2 * PART_SIZE as usize + 1);
+            let s3 = matches!(remote, Remote::S3(_));
+            let part = format!("{PATH}?{}", if s3 { "partNumber=" } else { "comp=block&blockid=" });
+            bucket.lock().unwrap().refused = [part.clone()].into();
+            for only_new in [true, false] {
+                bucket.lock().unwrap().objects.clear();
+                let sent = put_file(remote, file.path(), only_new);
+                assert_eq!(sent.is_ok(), !s3, "{sent:?}");
+                let b = bucket.lock().unwrap();
+                assert!(if s3 { b.objects.is_empty() } else { b.objects[PATH] == std::fs::read(file.path()).unwrap() });
+            }
+            bucket.lock().unwrap().objects.insert(PATH.into(), b"old".to_vec());
+            let error = put_file(remote, file.path(), true).unwrap_err().to_string();
+            assert!(error.contains(if s3 { "403" } else { "allow overwriting" }), "{error}");
+            bucket.lock().unwrap().refused.insert(PATH.into());
+            assert!(put_file(remote, file.path(), false).unwrap_err().to_string().contains("403"));
+            assert_eq!(bucket.lock().unwrap().objects[PATH], b"old");
         });
     }
 
