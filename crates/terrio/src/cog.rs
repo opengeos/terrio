@@ -546,6 +546,10 @@ pub(crate) trait WindowSource: Send + Sync {
     fn input_paths(&self) -> Result<Vec<String>> {
         Err(Error::Unsupported("source inventory unavailable".into()))
     }
+    /// The raster the handles of [`LazyRaster::shared`] read, whose overviews a COG copies.
+    fn shared_reader(&self) -> Option<&Mutex<LazyRaster>> {
+        None
+    }
     /// The source as [`LazyRaster::write`] reads it a strip of rows at a time, several strips at
     /// once; `None` when it is read whole.
     fn streamed(&self) -> Option<&dyn StreamedSource> {
@@ -670,6 +674,9 @@ impl SharedRaster {
     }
 }
 impl WindowSource for SharedRaster {
+    fn shared_reader(&self) -> Option<&Mutex<LazyRaster>> {
+        Some(&self.reader)
+    }
     fn tiff_block_range(&mut self, band: usize, x: usize, y: usize, overview: Option<usize>) -> Result<Option<(u64, u64)>> {
         self.lock()?.tiff_block_range(band, x, y, overview)
     }
@@ -2919,8 +2926,15 @@ impl LazyRaster {
     /// halved levels, where `write` of a file to another file copies them a strip at a time.
     /// The options as they are otherwise. The overviews of a masked source, or of one whose
     /// overviews alone have masks, are not copied this way, as their masks would be lost: they are
-    /// computed, with a warning (an error with `OVERVIEWS=FORCE_USE_EXISTING`).
+    /// computed, with a warning (an error with `OVERVIEWS=FORCE_USE_EXISTING`). A handle of
+    /// [`LazyRaster::shared`] copies those of the raster it shares.
     pub fn with_copied_overviews(&mut self, path: &str, options: &crate::RasterWriteOptions) -> Result<crate::RasterWriteOptions> {
+        if let Inner::Source(_, source) = &self.inner
+            && let Some(reader) = source.shared_reader()
+        {
+            let mut reader = reader.lock().map_err(|_| Error::InvalidData("shared raster lock poisoned".into()))?;
+            return reader.with_copied_overviews(path, options);
+        }
         match self.copy_decision(path, options, true, true, false)? {
             Some(copy) => self.options_with_overview_data(&copy, options),
             None => Ok(options.clone()),
