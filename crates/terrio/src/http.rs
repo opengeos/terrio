@@ -4182,7 +4182,7 @@ impl RangeReader {
     /// readers that saw another version of the file.
     #[cfg(feature = "grib")]
     pub(crate) fn sharing_key(&self) -> Option<String> {
-        let s = self.lock().ok()?;
+        let s = self.peek().ok()?;
         let cleared = CACHE_GENERATION.load(Ordering::Relaxed) != s.generation;
         (Self::shares(&s) && !cleared).then(|| format!("{}\n{}\n{}", s.key, s.generation, s.validator.as_deref().unwrap_or_default()))
     }
@@ -4192,7 +4192,7 @@ impl RangeReader {
     /// `None` when the server sent neither.
     #[cfg(feature = "grib")]
     pub(crate) fn validator(&self) -> Option<String> {
-        self.lock().ok().and_then(|s| s.validator.clone())
+        self.peek().ok().and_then(|s| s.validator.clone())
     }
 
     /// Whether a response this reader received, at open or since, showed another validator than
@@ -4200,7 +4200,7 @@ impl RangeReader {
     /// holds may come from two versions.
     #[cfg(any(feature = "grib", feature = "sqlite"))]
     pub(crate) fn changed(&self) -> bool {
-        self.lock().is_ok_and(|s| s.changed)
+        self.peek().is_ok_and(|s| s.changed)
     }
 
     /// The underlying remote object's key in the process-wide cache: its URL, and a digest of the
@@ -4208,14 +4208,14 @@ impl RangeReader {
     /// matching [`ObjectFetcher::expect_key`]).
     #[cfg(feature = "grib")]
     pub(crate) fn cache_key(&self) -> Option<String> {
-        self.lock().ok().map(|s| s.client.cache_key())
+        self.peek().ok().map(|s| s.client.cache_key())
     }
 
     /// The exact key under which this reader's bytes are stored in the process-wide cache
     /// (including any `/vsisubfile/` byte-range suffix), for [`ObjectFetcher::expect_evict_key`].
     #[cfg(feature = "grib")]
     pub(crate) fn slice_cache_key(&self) -> Option<String> {
-        self.lock().ok().map(|s| s.key.clone())
+        self.peek().ok().map(|s| s.key.clone())
     }
 
     /// Whether this reader may share what it decodes with the other readers of its file: not once
@@ -4224,7 +4224,7 @@ impl RangeReader {
     /// after it was opened.
     #[cfg(feature = "grib")]
     pub(crate) fn may_share(&self) -> bool {
-        self.lock().is_ok_and(|s| Self::shares(&s))
+        self.peek().is_ok_and(|s| Self::shares(&s))
     }
 
     #[cfg(feature = "grib")]
@@ -4237,19 +4237,19 @@ impl RangeReader {
     /// decoded from them.
     #[cfg(feature = "grib")]
     pub(crate) fn check_consent(&self) -> Result<()> {
-        self.lock()?.client.check_cached_consent()
+        self.peek()?.client.check_cached_consent()
     }
 
     /// The URL requests go to.
     pub fn url(&self) -> String {
-        self.lock().map(|s| s.client.url.clone()).unwrap_or_default()
+        self.peek().map(|s| s.client.url.clone()).unwrap_or_default()
     }
 
     /// The response URLs where a validator change was detected (plus the reader's last response
     /// URL after redirects or S3 region discovery, when distinct).
     #[cfg(any(feature = "grib", test))]
     pub(crate) fn changed_urls(&self) -> Vec<String> {
-        self.lock()
+        self.peek()
             .map(|s| {
                 let mut urls = s.changed_urls.clone();
                 if !s.client.response_url.is_empty() && !urls.contains(&s.client.response_url) {
@@ -4337,7 +4337,7 @@ impl RangeReader {
     /// on the workers without its blocks fetches the missing ones itself, so only its request
     /// count, not its values, depends on that.
     pub(crate) fn prefetched_whole(&self) -> bool {
-        self.lock().is_ok_and(|s| s.plan.is_empty() && s.prefetch_fits)
+        self.peek().is_ok_and(|s| s.plan.is_empty() && s.prefetch_fits)
     }
 
     /// Fetches each of the file's runs whole, in one request, rather than split into pieces
@@ -4347,7 +4347,7 @@ impl RangeReader {
     /// checked before each fetch; before a response came, and over a faster link, runs are split
     /// as the options say.
     pub(crate) fn unsplit_from(&self, round_trip: Duration) {
-        if let Ok(mut s) = self.lock() {
+        if let Ok(mut s) = self.peek() {
             s.unsplit_from = Some(round_trip);
         }
     }
@@ -4355,7 +4355,7 @@ impl RangeReader {
     /// Whether the byte at `offset` is in this reader's cache, so that reading it sends no
     /// request.
     pub(crate) fn is_cached(&self, offset: u64) -> bool {
-        self.lock().is_ok_and(|s| {
+        self.peek().is_ok_and(|s| {
             s.whole.is_some()
                 || s.prefix.as_ref().is_some_and(|p| offset < p.len() as u64)
                 || s.blocks.contains_key(&(offset / s.block_size))
@@ -4373,8 +4373,16 @@ impl RangeReader {
         self.lock()?.copy_from(from, out)
     }
 
+    /// The reader's state for a read: under a memory limit, the read counts toward the files read
+    /// at once and as the file's last read ([`SharedGuard`]).
     fn lock(&self) -> io::Result<SharedGuard<'_>> {
-        self.shared.lock().map(SharedGuard::new).map_err(|_| io::Error::other("the HTTP block cache is poisoned"))
+        self.peek().map(SharedGuard::new)
+    }
+
+    /// The reader's state for a look at it that reads nothing (its URL, validator, plan or cached
+    /// bytes): it counts as no read of the file.
+    fn peek(&self) -> io::Result<std::sync::MutexGuard<'_, Shared>> {
+        self.shared.lock().map_err(|_| io::Error::other("the HTTP block cache is poisoned"))
     }
 }
 
@@ -7713,6 +7721,8 @@ pub(crate) mod tests {
                 assert_eq!(held(file), 40);
             }
             assert_eq!([held(&files[0]), held(&files[1]), held(&files[2])], [40, 40, 40], "120 blocks: within the budget");
+            // A look at a file is no read of it: files[1] stays the least recently read.
+            assert!(files[1].url().ends_with(url.rsplit('/').next().unwrap()));
             // A file being read (locked) is not taken from.
             let first = files[0].clone();
             let busy = first.lock().unwrap();
@@ -8154,6 +8164,7 @@ pub(crate) mod tests {
             crate::par::fork_safe();
             let cases = [
                 Case { name: "file cache", hold: || Box::new(FILE_CACHE.lock().unwrap()), available: || FILE_CACHE.try_lock().is_ok() },
+                Case { name: "budget files", hold: || Box::new(budget_files()), available: || BUDGET_FILES.try_lock().is_ok() },
                 Case {
                     name: "host statistics",
                     hold: || Box::new(HOST_STATS.lock().unwrap()),
