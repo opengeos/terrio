@@ -25,6 +25,8 @@ const ABSTRACT_FINAL: &[&str] = &["ABSTRACT", "FINAL"];
 const INHERITANCE: &[&str] = &["ABSTRACT", "EXTENDED", "FINAL"];
 /// The properties of an attribute and a view.
 const COMPUTED: &[&str] = &["ABSTRACT", "EXTENDED", "FINAL", "TRANSIENT"];
+/// The reserved words that are elements of a path.
+const PATH_WORDS: [&str; 5] = ["THIS", "THISAREA", "THATAREA", "PARENT", "AGGREGATES"];
 
 /// What the checker reads: a token of the lexer, an explanation, or a number with its sign.
 #[derive(Clone, Copy)]
@@ -489,6 +491,7 @@ impl<'a> Checker<'a> {
                             return self.err("an explanation");
                         }
                     } else if !self.sym("[") {
+                        // The factor is optional: `ili2c` takes `= [u]`, though the manual's rule has one.
                         self.dec_const()?;
                         while self.eat_sym("*") || self.eat_sym("/") {
                             self.dec_const()?;
@@ -529,7 +532,7 @@ impl<'a> Checker<'a> {
         while self.is_name() {
             self.bump();
             self.want_sym(":")?;
-            self.attr_type_def()?;
+            self.attr_type_def(false)?;
             self.want_sym(";")?;
         }
         Ok(())
@@ -552,8 +555,9 @@ impl<'a> Checker<'a> {
         }
         self.want_sym(")")?;
         self.want_sym(":")?;
-        self.argument_type()?;
+        // The result cannot name an argument with `@`.
         self.ctx = Ctx::Model;
+        self.argument_type()?;
         self.eat_expl();
         self.want_sym(";")
     }
@@ -566,7 +570,7 @@ impl<'a> Checker<'a> {
             self.bump();
             Ok(())
         } else {
-            self.attr_type_def()
+            self.attr_type_def(false)
         }
     }
 
@@ -650,18 +654,24 @@ impl<'a> Checker<'a> {
                 if self.eat_kw("OF") {
                     if self.ctx == Ctx::Function && self.eat_sym("@") {
                         self.name()?;
-                    } else if self.ctx == Ctx::Body && self.is_name() {
+                    } else if self.ctx == Ctx::Body && self.path_start() {
                         self.object_or_attribute_path()?;
                     }
                 }
                 if self.eat_kw("RESTRICTION") {
                     self.want_sym("(")?;
+                    // Nor can a restriction, in the arguments too.
+                    let outer = self.ctx;
+                    if outer == Ctx::Function {
+                        self.ctx = Ctx::Model;
+                    }
                     loop {
-                        self.attr_type_def()?;
+                        self.attr_type_def(false)?;
                         if !self.eat_sym(";") {
                             break;
                         }
                     }
+                    self.ctx = outer;
                     self.want_sym(")")?;
                 }
                 Ok(())
@@ -911,7 +921,8 @@ impl<'a> Checker<'a> {
         self.name()?;
         self.props(COMPUTED)?;
         self.want_sym(":")?;
-        self.attr_type_def()?;
+        // Whether a type is being extended here is for the typing to say.
+        self.attr_type_def(true)?;
         if self.eat_sym(":=") {
             loop {
                 self.factor()?;
@@ -925,14 +936,17 @@ impl<'a> Checker<'a> {
 
     fn parameter_def(&mut self) -> Res<()> {
         self.name()?;
+        let from = self.i;
         self.props(INHERITANCE)?;
+        // Only an extended parameter can leave out its type: without the word, its name is taken.
+        let extended = self.t[from..self.i].iter().any(|t| matches!(t.0, T::Id("EXTENDED")));
         self.want_sym(":")?;
         if self.eat_kw("METAOBJECT") {
             if self.eat_kw("OF") {
                 self.reference()?;
             }
         } else {
-            self.attr_type_def()?;
+            self.attr_type_def(extended)?;
         }
         self.want_sym(";")
     }
@@ -949,10 +963,11 @@ impl<'a> Checker<'a> {
         self.want_sym("}")
     }
 
-    fn attr_type_def(&mut self) -> Res<()> {
+    /// `extends`: `MANDATORY` may stand alone, which `ili2c` takes only where a type is extended.
+    fn attr_type_def(&mut self, extends: bool) -> Res<()> {
         self.nested(|c| {
             if c.eat_kw("MANDATORY") {
-                if c.sym(";") || c.sym(":=") || c.sym(")") {
+                if extends && (c.sym(";") || c.sym(":=")) {
                     return Ok(());
                 }
                 return c.attr_type();
@@ -1392,8 +1407,11 @@ impl<'a> Checker<'a> {
         }
         Ok(())
     }
+    fn path_start(&self) -> bool {
+        self.is_name() || self.sym("\\") || PATH_WORDS.iter().any(|w| self.kw(w))
+    }
     fn path_el(&mut self) -> Res<()> {
-        if ["THIS", "THISAREA", "THATAREA", "PARENT", "AGGREGATES"].iter().any(|w| self.kw(w)) {
+        if PATH_WORDS.iter().any(|w| self.kw(w)) {
             self.bump();
             return Ok(());
         }
@@ -1615,8 +1633,8 @@ impl<'a> Checker<'a> {
                 if self.sym("{") {
                     self.metaobject_ref()?;
                 } else {
-                    // A constant: not a path, a call or a parameter.
-                    if self.id_at(0).is_some_and(|s| !["UNDEFINED", "PI", "LNBASE"].contains(&s)) {
+                    // A constant: not a path (`\name` included), a call or a parameter.
+                    if self.sym("\\") || self.id_at(0).is_some_and(|s| !["UNDEFINED", "PI", "LNBASE"].contains(&s)) {
                         return self.err("a constant");
                     }
                     self.factor()?;
@@ -1673,6 +1691,10 @@ mod tests {
             "UNIT U [u] = 1 [INTERLIS.m];",
             "UNIT A [a]; UNIT B (ABSTRACT); UNIT C [c] = (INTERLIS.m * INTERLIS.m);",
             "UNIT U [u] = FUNCTION // explanation // [INTERLIS.m];",
+            "UNIT U = [INTERLIS.m]; V [v] = [INTERLIS.m];",
+            "FUNCTION f (a: CLASS; b: MANDATORY ATTRIBUTE OF @a RESTRICTION (TEXT); c: ATTRIBUTE OF @a): ATTRIBUTE OF;",
+            "TOPIC T = CLASS B = PARAMETER q: TEXT; END B; CLASS C EXTENDS B = PARAMETER q (FINAL, EXTENDED): MANDATORY; END C; END T;",
+            "TOPIC T = CLASS B = x: TEXT; END B; CLASS C EXTENDS B = x (EXTENDED): MANDATORY; END C; END T;",
             "FUNCTION f (a: TEXT): TEXT // explanation //;",
             "/* a /* b */ c */ DOMAIN D = 0 .. 9; /* x /* y /* z */ */ */",
             "DOMAIN D = 0 .. 9; !!\n garbage\nDOMAIN E = 0 .. 9;",
@@ -1706,6 +1728,9 @@ mod tests {
             "x : (a, b : FINAL); y : ATTRIBUTE RESTRICTION (TEXT*5; 0 .. 9);",
             "x : 0 .. 9; MANDATORY CONSTRAINT x == #a.b; MANDATORY CONSTRAINT x == #OTHERS;",
             "x : 0 .. 9; PARAMETER p : TEXT*3; q : METAOBJECT;",
+            "r : C; a : ATTRIBUTE OF THIS->r; b : ATTRIBUTE OF THIS; c : ATTRIBUTE OF r; d : ATTRIBUTE OF;",
+            // Refused by `ili2c` for what the path means, not for its syntax.
+            "a : ATTRIBUTE OF PARENT->y; b : ATTRIBUTE OF AGGREGATES; c : ATTRIBUTE OF \\y->z; d : ATTRIBUTE OF THATAREA;",
         ] {
             assert_eq!(class(body), Ok(()), "{body}");
         }
@@ -1738,6 +1763,14 @@ mod tests {
             "FUNCTION f (): TEXT;",
             "FUNCTION f (a: TEXT;): TEXT;",
             "UNIT U [u] = 1 [INTERLIS.m]",
+            "UNIT U = [];",
+            "FUNCTION f (a: CLASS): ATTRIBUTE OF @a;",
+            "FUNCTION f (a: CLASS): ATTRIBUTE RESTRICTION (ATTRIBUTE OF @a);",
+            "FUNCTION f (a: CLASS; b: ATTRIBUTE RESTRICTION (ATTRIBUTE OF @a)): TEXT;",
+            "FUNCTION f (a: MANDATORY): TEXT;",
+            "FUNCTION f (a: TEXT): MANDATORY;",
+            "PARAMETER q : MANDATORY;",
+            "DOMAIN D = ATTRIBUTE RESTRICTION (MANDATORY);",
             "TOPIC T = CLASS C (ABSTRACT,) = END C; END T;",
             "TOPIC T = CLASS C () = END C; END T;",
             "TOPIC T = CLASS C = END D; END T;",
@@ -1755,6 +1788,10 @@ mod tests {
             "x : M.SIGN;",
             "x : INTERLIS;",
             "x : LIST OF;",
+            "PARAMETER q : MANDATORY;",
+            "PARAMETER q (FINAL) : MANDATORY;",
+            "x : ATTRIBUTE RESTRICTION (TEXT; MANDATORY);",
+            "x : ATTRIBUTE OF INTERLIS.y;",
             "CONTINUOUS x : 0 .. 9;",
             "x : 0 .. 9; MANDATORY CONSTRAINT x > 1 > 2;",
             "x : 0 .. 9; CONSTRAINT < 5 % x == 1;",
@@ -1805,6 +1842,18 @@ mod tests {
         // A sign is part of a number, and `1..2` is `1`, `..`, `2`.
         assert_eq!(model("DOMAIN D = -1 .. +2;"), Ok(()));
         assert_eq!(class("x : LIST {1..2} OF S;"), Ok(()));
+    }
+
+    #[test]
+    fn syntax_takes_a_constant_and_not_a_path_as_a_value_of_according() {
+        let according =
+            |value: &str| model(&format!("TOPIC T = GRAPHIC G BASED ON V = r : (p := ACCORDING y ({value} WHEN IN #a)); END G; END T;"));
+        for value in ["1", "\"a\"", "#a", ">C", ">> y", "PI", "UNDEFINED", "{M.o}"] {
+            assert_eq!(according(value), Ok(()), "{value}");
+        }
+        for value in ["y", "\\y", "THIS->y", "f(y)", "PARAMETER p"] {
+            assert!(according(value).is_err(), "{value}");
+        }
     }
 
     // The manual's `RefSys` rule shows the axis index of `{ref[n]}` as optional; ili2c 5.6.3 was observed to

@@ -854,7 +854,8 @@ impl Parser {
             "CONSTRAINTS" => {
                 let start = self.line();
                 // `CONSTRAINTS OF name = constraint; ...`: each constraint starts after the `=` or a `;`.
-                let (mut body, mut starts) = (false, false);
+                // A `;` inside brackets (`RESTRICTION (A; B)`) ends none.
+                let (mut body, mut starts, mut depth) = (false, false, 0i32);
                 while !(self.is_kw("END") && matches!(self.peek_at(1), Some(Tok::Sym(";")))) {
                     if self.peek().is_none() {
                         return Err(format!("line {start}: CONSTRAINTS OF does not end with `END;`"));
@@ -863,7 +864,12 @@ impl Parser {
                         self.reads();
                         starts = false;
                     }
-                    if (!body && self.is_sym("=")) || (body && self.is_sym(";")) {
+                    match self.peek() {
+                        Some(Tok::Sym("(" | "[" | "{")) => depth += 1,
+                        Some(Tok::Sym(")" | "]" | "}")) => depth -= 1,
+                        _ => {}
+                    }
+                    if (!body && self.is_sym("=")) || (body && depth <= 0 && self.is_sym(";")) {
                         body = true;
                         starts = true;
                     }
@@ -1360,11 +1366,10 @@ impl Parser {
                 }
                 "ATTRIBUTE" => {
                     self.i += 1;
+                    // What it is `OF` (a path, `@argument` or nothing) is not data; `syntax` reads it.
                     if self.eat_kw("OF") {
-                        if self.eat_sym("@") {
-                            self.ident()?;
-                        } else {
-                            self.qname()?;
+                        while self.peek().is_some() && !(self.is_sym(";") || self.is_sym(":=") || self.is_kw("RESTRICTION")) {
+                            self.i += 1;
                         }
                     }
                     // What it restricts to are types, not names; `syntax` reads them.
@@ -2820,6 +2825,10 @@ mod tests {
                 "TOPIC T = CLASS A = END A; CLASS B = END B; VIEW V JOIN OF a ~ A, b ~ B; BASE c EXTENDED BY x ~ A = END V; END T;",
             ),
             ("atributo_restriccion", "TOPIC T = CLASS C = x : ATTRIBUTE RESTRICTION (TEXT*5; 0 .. 9); END C; END T;"),
+            (
+                "atributo_de_ruta_o_de_nada",
+                "TOPIC T = CLASS C = r : CLASS; a : ATTRIBUTE OF; b : ATTRIBUTE OF THIS->r; c : ATTRIBUTE OF THIS RESTRICTION (TEXT); END C; END T;",
+            ),
             // Reserved words that name a definition of the predefined model, as in most published models.
             (
                 "interlis_predefinidos",
@@ -2981,6 +2990,9 @@ mod tests {
         }
         // Not at these tokens, where the annotation is dropped without an error.
         let ignored = [
+            format!(
+                " TOPIC T =\n{class} CONSTRAINTS OF C =\n  MANDATORY CONSTRAINT INTERLIS.objectCount(ALL(ANYCLASS RESTRICTION (C;\n@@ D))) > 0;\n END;\n END T;\n"
+            ),
             "@@ UNIT\n Cm [cm] = 0.01 [INTERLIS.m];\n".to_string(),
             " DOMAIN D = TEXT*3;\n@@ PARAMETER\n pp : TEXT*3;\n".to_string(),
             format!(" TOPIC\n@@ T =\n{class} END T;\n"),
