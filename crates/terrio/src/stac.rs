@@ -2535,6 +2535,7 @@ pub(crate) fn open_vector(path: &str, options: &crate::VectorOpenOptions) -> Opt
         result.and_then(|dataset| match dataset {
             Dataset::Vector(mut vector) => {
                 vector.layers = crate::dataset::select_layers(vector.layers, path, options)?;
+                vector.layers = crate::drivers::vector::keep_in_filter(vector.layers, vector.driver, options);
                 vector.layers.iter_mut().for_each(|layer| options.keep_range(layer));
                 Ok(Dataset::Vector(vector))
             }
@@ -3987,6 +3988,37 @@ mod tests {
         let mut stac = b"\xef\xbb\xbf".to_vec();
         stac.extend_from_slice(br#"{"type":"Feature","stac_version":"1.0.0","assets":{}}"#);
         assert!(parse_document(&stac, "https://catalog.example/item.json").is_ok());
+    }
+
+    /// A remote document's features are filtered before their range is taken, as a local file's are.
+    #[cfg(remote)]
+    #[test]
+    fn remote_geojson_and_stac_keep_the_spatial_filter() {
+        let feature = |x: i32, extra: &str| {
+            format!(r#"{{"type":"Feature",{extra}"geometry":{{"type":"Point","coordinates":[{x},0]}},"properties":{{"x":{x}}}}}"#)
+        };
+        let collection = |extra: &str| {
+            let features: Vec<String> = (0..10).map(|x| feature(x, extra)).collect();
+            format!(r#"{{"type":"FeatureCollection","features":[{}]}}"#, features.join(","))
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for extra in ["", r#""stac_version":"1.0.0","id":"i","assets":{},"links":[],"#] {
+            let local = dir.path().join("points.geojson");
+            std::fs::write(&local, collection(extra)).unwrap();
+            let (server, _) = crate::http::test_server(collection(extra).into_bytes());
+            for path in [local.to_str().unwrap().to_string(), format!("{server}/points.geojson")] {
+                for (skip_features, max_features, expected) in
+                    [(0, None, vec![4.0, 5.0, 6.0, 7.0]), (1, Some(2), vec![5.0, 6.0]), (0, Some(1), vec![4.0])]
+                {
+                    let spatial_filter = Some((4.0, -1.0, 7.0, 1.0));
+                    let options = crate::VectorOpenOptions { spatial_filter, skip_features, max_features, ..Default::default() };
+                    let read = crate::open_vector(&path, &options).unwrap();
+                    let kept: Vec<f64> =
+                        read.layers[0].features.iter().map(|f| f.geometry.as_ref().unwrap().bbox().unwrap().min_x).collect();
+                    assert_eq!(kept, expected, "{path} {extra} {skip_features} {max_features:?}");
+                }
+            }
+        }
     }
 
     /// Ordinary JSON retains its native error and does not acquire STAC credential policy.
