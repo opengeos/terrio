@@ -39,6 +39,7 @@ from terrio.rio.io import (
     ZipMemoryFile,
     get_writer_for_driver,
 )
+from terrio.rio.sample import sample_gen
 from terrio.rio.windows import Window
 
 T = rio.transform.from_origin(500000, 4100000, 30, 30)
@@ -150,6 +151,41 @@ def test_sample_index_xy(dem):
         blocks = list(ds.block_windows(1))
         assert blocks[0] == ((0, 0), Window(0, 0, 64, 32))
         assert len(blocks) == 7 * 5
+
+
+@pytest.mark.parametrize("masked", [False, True])
+@pytest.mark.parametrize("batch, max_read", [(1 << 16, 1 << 24), (100, 1 << 24), (1 << 16, 0)])
+def test_sample_reads_each_block_once_in_any_order(dem, monkeypatch, masked, batch, max_read):
+    monkeypatch.setattr("terrio.rio.sample.BATCH", batch)
+    monkeypatch.setattr("terrio.rio.sample.MAX_READ", max_read)
+    path, data = dem
+    rng = np.random.default_rng(0)
+    # Some are outside the raster, and some are there twice.
+    rows, cols = rng.integers(-5, 210, 500), rng.integers(-5, 310, 500)
+    with rio.open(path) as ds:
+        reads = []
+
+        class Counted:
+            def __getattr__(self, name):
+                return getattr(ds, name)
+
+            def read(self, indexes, window, masked):
+                reads.append(window)
+                return ds.read(indexes, window=window, masked=masked)
+
+        points = (ds.xy(row, col) for row, col in zip(rows, cols, strict=True))
+        values = list(sample_gen(Counted(), points, masked=masked))
+        if batch > 500 and max_read:
+            assert len(reads) == 7 * 5  # the file's blocks
+        blocks = [(w.row_off // 32, w.col_off // 64) for w in reads[:35]]
+        assert batch < 500 or blocks == sorted(blocks)
+        for row, col, value in zip(rows, cols, values, strict=True):
+            inside = 0 <= row < ds.height and 0 <= col < ds.width
+            assert np.ma.getdata(value).tolist() == (
+                data[:, row, col].tolist() if inside else [-9999, -9999]
+            )
+            assert isinstance(value, np.ma.MaskedArray) == masked
+            assert value.base is None or value.base.size == value.size  # not its whole block
 
 
 def test_write_roundtrip_profiles(tmp_path):
