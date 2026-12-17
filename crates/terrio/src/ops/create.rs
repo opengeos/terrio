@@ -163,7 +163,7 @@ pub fn create_raster_file_from_template(
     write: &RasterWriteOptions,
 ) -> Result<()> {
     let remote = crate::vsi::Node::writable_prefix(path).is_some();
-    let exists = |path: &str| if remote { crate::vsi::output_exists(path) } else { Ok(std::path::Path::new(path).exists()) };
+    let exists = |path: &str| if remote { crate::vsi::output_exists(path, write.driver) } else { Ok(std::path::Path::new(path).exists()) };
     if !options.overwrite && exists(path)? {
         let shown = crate::vfs::shown_local_path(path);
         return Err(Error::InvalidArgument(format!("'{shown}' exists: remove it first, or allow overwriting")));
@@ -184,18 +184,20 @@ pub fn create_raster_file_from_template(
     }
     let (w, h, bands) = (header.raster.cols, header.raster.rows, header.raster.bands);
     let rows = super::strips::strip_rows(w, bands, header.raster.data_type.size_bytes(), None);
-    let mut out = super::strips::StripWriter::create(&header, path, &write)?;
-    let mut y = 0;
-    while y < h {
-        let n = rows.min(h - y);
-        let mut data = RasterData::new_filled(header.raster.data_type, w * n * bands, 0.0);
-        for (b, v) in fill.iter().enumerate() {
-            fill_band(&mut data, b * w * n..(b + 1) * w * n, *v);
+    crate::vsi::only_new_objects(!options.overwrite, || {
+        let mut out = super::strips::StripWriter::create(&header, path, &write)?;
+        let mut y = 0;
+        while y < h {
+            let n = rows.min(h - y);
+            let mut data = RasterData::new_filled(header.raster.data_type, w * n * bands, 0.0);
+            for (b, v) in fill.iter().enumerate() {
+                fill_band(&mut data, b * w * n..(b + 1) * w * n, *v);
+            }
+            out.write(data, n)?;
+            y += n;
         }
-        out.write(data, n)?;
-        y += n;
-    }
-    out.finish()?;
+        out.finish()
+    })?;
     if options.copy_overviews
         && let Some(t) = template
         && !t.overviews().is_empty()

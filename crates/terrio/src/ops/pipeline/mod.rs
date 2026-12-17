@@ -490,7 +490,7 @@ impl PipelineResult {
         let paths = self.output_names();
         for (i, a) in self.artifacts.iter().enumerate() {
             let s = a.spec();
-            if !s.overwrite && !s.append && crate::vsi::output_exists(&s.path)? {
+            if !s.overwrite && !s.append && crate::vsi::output_exists(&s.path, s.format.as_deref().and_then(RasterDriver::from_name))? {
                 return Err(invalid(&format!("output {:?} exists; use --overwrite or --append", s.path)));
             }
             if !s.overwrite
@@ -532,11 +532,13 @@ impl PipelineResult {
                         // that share `prepare_output_mask` (such as `palette`) keep theirs.
                         r.keep_unreferenced(&mut options, &spec.path);
                         r.prepare_output_mask(&spec.path, &mut options, Window::full(r.width(), r.height()), None)?;
-                        if options.mask.is_some() && options.driver == Some(RasterDriver::Cog) {
-                            crate::write_raster_dataset(&r.read()?, &spec.path, &options)?;
-                        } else {
-                            r.write(&spec.path, &options)?;
-                        }
+                        crate::vsi::only_new_objects(!spec.overwrite, || {
+                            if options.mask.is_some() && options.driver == Some(RasterDriver::Cog) {
+                                crate::write_raster_dataset(&r.read()?, &spec.path, &options)
+                            } else {
+                                r.write(&spec.path, &options)
+                            }
+                        })?;
                     }
                     PipelineData::Vector(layers) => crate::ops::vector_filter::write_vector_with_mode(
                         layers,
