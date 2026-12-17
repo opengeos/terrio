@@ -151,6 +151,10 @@ pub(crate) const MAX_TOKEN_BYTES: u64 = 64 << 10;
 /// GDAL's default `CPL_JSON_MAX_SIZE` ("100MB", 1024-based: `port/cpl_json.cpp`).
 const JSON_MAX_SIZE_DEFAULT: u64 = 100 << 20;
 
+/// The most bytes set aside for the body of a whole file before it arrives, whatever length the
+/// server declares.
+const BODY_RESERVED: u64 = 64 << 20;
+
 /// The largest JSON document fetched whole: `TERRIO_JSON_MAX_SIZE`, else `CPL_JSON_MAX_SIZE`, as
 /// GDAL parses it (a number of bytes with an optional `K`, `M` or `G` suffix, 1024-based), else
 /// 100 MB, GDAL's default for the JSON files `CPLJSONDocument::Load` reads. An unreadable or zero
@@ -1356,14 +1360,21 @@ impl Client {
                 record_fetch(&self.url, &self.stats_name(), 0);
                 return Err(over_cap(&self.url, cap));
             }
-            // A range response is read into a buffer of its declared length (at most the range
-            // asked for): grown by doubling, the buffers of large responses left freed memory
-            // that a long read kept.
+            // A response is read into a buffer of its declared length (at most the range asked for,
+            // or `BODY_RESERVED` of a whole file): grown by doubling, the buffers of large responses
+            // left freed memory that a long read kept.
+            let expected = match (status, limit, declared) {
+                (206, Some(n), Some(declared)) => n.min(declared),
+                (200, None, Some(declared)) => declared.min(BODY_RESERVED),
+                _ => 0,
+            };
+            let expected = usize::try_from(expected).unwrap_or(0);
+            #[cfg(feature = "zarr")]
+            let mut data = crate::drivers::zarr::spare_near(expected).unwrap_or_default();
+            #[cfg(not(feature = "zarr"))]
             let mut data = Vec::new();
-            if let (206, Some(n), Some(declared)) = (status, limit, declared) {
-                // a failed reservation leaves the buffer to grow as the body arrives
-                let _ = data.try_reserve_exact(usize::try_from(n.min(declared)).unwrap_or(0));
-            }
+            // a failed reservation leaves the buffer to grow as the body arrives
+            let _ = data.try_reserve_exact(expected);
             let reader = response.into_body().into_reader();
             let read_limit = match (limit, cap) {
                 (Some(a), Some(b)) => Some(a.min(b)),

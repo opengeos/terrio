@@ -825,6 +825,21 @@ pub(super) fn spare(n: usize) -> Option<Vec<u8>> {
         .flatten()
 }
 
+/// [`spare`] for a response of `n` bytes: `None` when their number is not known (0), and for a buffer
+/// over twice as large, which is kept, as the response may be too.
+#[cfg(remote)]
+pub(crate) fn spare_near(n: usize) -> Option<Vec<u8>> {
+    if n == 0 {
+        return None;
+    }
+    let spare = spare(n)?;
+    if spare.capacity() > n.saturating_mul(2) {
+        recycle(spare);
+        return None;
+    }
+    Some(spare)
+}
+
 /// Keeps `v`'s allocation for this thread's next chunk, unless it is empty or over [`SPARE_KEPT`];
 /// past [`SPARE_BUFFERS`] kept, the smallest is dropped.
 pub(super) fn recycle(mut v: Vec<u8>) {
@@ -5840,6 +5855,33 @@ mod tests {
         let kept = std::iter::from_fn(|| spare(0)).map(|b| b.capacity()).collect::<Vec<_>>();
         assert_eq!(kept.len(), SPARE_BUFFERS);
         assert!(kept.iter().all(|&c| c >= 3 << 10), "the smallest are dropped: {kept:?}");
+    }
+
+    /// A chunk is fetched into a buffer that the chunk before it left, of its size or up to twice as
+    /// large, else into one of its own length: not one grown by doubling, beside spares never used.
+    #[cfg(remote)]
+    #[test]
+    fn a_chunk_is_fetched_into_a_spare_buffer_of_about_its_size() {
+        let data: Vec<u8> = (0..100_000u32).map(|i| (i * 31 % 251) as u8).collect();
+        let (server, _) = crate::http::test_server(data.clone());
+        let url = crate::http::Remote::Url(format!("{server}/0.0"));
+        let fetch = || crate::http::ObjectFetcher::new().get(&url, crate::http::ByteRange::Whole).unwrap().unwrap();
+        while spare(0).is_some() {}
+        let own = fetch();
+        assert_eq!((own.capacity(), &own), (data.len(), &data));
+        for (capacity, reused) in [(100_000, true), (200_000, true), (99_999, false), (200_001, false)] {
+            while spare(0).is_some() {}
+            let before = vec![0xAA; capacity];
+            let at = before.as_ptr();
+            recycle(before);
+            let got = fetch();
+            assert_eq!(got, data);
+            assert_eq!(got.as_ptr() == at, reused, "a spare of {capacity} bytes");
+            assert_eq!(spare(0).is_none(), reused, "one that is not used is kept");
+        }
+        recycle(Vec::with_capacity(1 << 10));
+        assert!(spare_near(0).is_none(), "a response of no declared length");
+        assert!(spare(0).is_some(), "leaves the spares");
     }
 
     /// Chunks decoded and read through a thread's spare buffers give the bytes of those read
