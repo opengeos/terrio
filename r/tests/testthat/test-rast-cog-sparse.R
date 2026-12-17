@@ -73,3 +73,75 @@ test_that("windows are 1-based, writes keep existing files and warps default to 
   half <- tr_warp(r, res = 0.5)
   expect_true(all(tr_values(half) %in% as.double(1:16)))
 })
+
+test_that("tr_ext of a rotated lazy grid covers all four corners", {
+  # 10 x 5 uint8 GeoTIFF whose ModelTransformation is gt = (100, 2, 1, 200, 1, -2).
+  entry <- function(tag, type, count, value) {
+    c(writeBin(as.integer(tag), raw(), size = 2), writeBin(as.integer(type), raw(), size = 2),
+      writeBin(as.integer(count), raw(), size = 4), writeBin(as.integer(value), raw(), size = 4))
+  }
+  tags <- list(
+    entry(256, 3, 1, 10), entry(257, 3, 1, 5), entry(258, 3, 1, 8), entry(259, 3, 1, 1),
+    entry(262, 3, 1, 1), entry(273, 4, 1, 8), entry(277, 3, 1, 1), entry(278, 3, 1, 5),
+    entry(279, 4, 1, 50), entry(34264, 12, 16, 184)
+  )
+  matrix16 <- c(2, 1, 0, 100, 1, -2, 0, 200, 0, 0, 0, 0, 0, 0, 0, 1)
+  bytes <- c(
+    charToRaw("II"), writeBin(42L, raw(), size = 2), writeBin(58L, raw(), size = 4),
+    as.raw(1:50),
+    writeBin(length(tags), raw(), size = 2), unlist(tags), writeBin(0L, raw(), size = 4),
+    writeBin(matrix16, raw())
+  )
+  tf <- tempfile(fileext = ".tif")
+  writeBin(bytes, tf)
+
+  expect_equal(as.double(tr_ext(tr_rast(tf))), c(100, 190, 125, 210))
+})
+
+test_that("tr_crs of EPSG:4326 reports Python's crs_info fields", {
+  crs <- tr_crs("EPSG:4326")
+  python_keys <- c("epsg", "esri", "authority", "wkt", "proj4", "name", "is_geographic", "axes", "projjson")
+  expect_setequal(setdiff(names(crs), "is_empty"), python_keys)
+  expect_identical(crs$name, "WGS 84")
+  expect_identical(crs$epsg, 4326L)
+  expect_identical(crs$authority, c("EPSG", "4326"))
+  expect_true(crs$is_geographic)
+  expect_false(crs$is_empty)
+  expect_identical(names(crs$axes), c("name", "abbrev", "direction", "unit_name", "unit_conversion_factor"))
+  expect_identical(nrow(crs$axes), 2L)
+  expect_true(nzchar(crs$projjson))
+  expect_true(nzchar(crs$proj4))
+  expect_match(crs$proj4, "^\\+proj=longlat")
+  expect_output(print(crs), "EPSG:4326")
+})
+
+test_that("tr_crs of an empty CRS prints as empty with NA codes", {
+  crs <- tr_crs("")
+  expect_true(crs$is_empty)
+  expect_true(is.na(crs$epsg))
+  expect_true(is.na(crs$authority))
+  expect_identical(nrow(crs$axes), 0L)
+  expect_output(print(crs), "<terrio_crs: empty>", fixed = TRUE)
+})
+
+test_that("a raster in EPSG:4326 prints its EPSG code as the CRS", {
+  r <- tr_rast(matrix(1, 2, 2), ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:4326")
+  expect_output(print(r), "coord. ref.: EPSG:4326", fixed = TRUE)
+  expect_output(print(tr_crs(r)), "<terrio_crs: EPSG:4326>", fixed = TRUE)
+})
+
+test_that("a CRS from a PROJ string does not print as unknown", {
+  crs <- tr_crs("+proj=utm +zone=33 +datum=WGS84")
+  expect_false(crs$is_empty)
+  out <- paste(capture.output(print(crs)), collapse = "\n")
+  expect_false(grepl("unknown", out, ignore.case = TRUE))
+  r <- tr_rast(matrix(1, 2, 2), ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "+proj=utm +zone=33 +datum=WGS84")
+  out_r <- paste(capture.output(print(r)), collapse = "\n")
+  expect_false(grepl("unknown", out_r, ignore.case = TRUE))
+  expect_match(out_r, "coord. ref.: custom CRS", fixed = TRUE)
+  expect_false(grepl("(none)", out_r, fixed = TRUE))
+})
+
+test_that("tr_crs of OGC:CRS84 keeps longitude first in its axes", {
+  expect_identical(tr_crs("OGC:CRS84")$axes$abbrev[1L], "Lon")
+})

@@ -473,6 +473,11 @@ pub(crate) trait WindowSource: Send + Sync {
     fn row_alignment(&mut self) -> Option<usize> {
         self.block_size().map(|(_, h)| h)
     }
+    /// The `(width, height)` of the blocks the full-resolution image is read in, when a copy may be
+    /// read a few blocks at a time rather than in strips ([`WindowSource::row_alignment`]'s rows).
+    fn block_alignment(&mut self) -> Option<(usize, usize)> {
+        None
+    }
     /// The block size `(width, height)` reads are best aligned to, when the format has one.
     fn block_size(&self) -> Option<(usize, usize)> {
         None
@@ -792,6 +797,9 @@ impl WindowSource for SharedRaster {
     }
     fn row_alignment(&mut self) -> Option<usize> {
         self.lock().ok().and_then(|mut reader| reader.row_alignment())
+    }
+    fn block_alignment(&mut self) -> Option<(usize, usize)> {
+        self.lock().ok().and_then(|mut reader| reader.block_alignment())
     }
     fn read(&mut self, level: usize, window: Window, bands: &[usize]) -> Result<RasterData> {
         Ok(self.lock()?.read_window(window, &WindowOptions { bands: bands.into(), overview: level.checked_sub(1) })?.raster.data)
@@ -2265,6 +2273,17 @@ impl LazyRaster {
             Inner::Tiff(t) => Some(t.levels[0].block.1),
             Inner::Memory(_) => None,
             Inner::Source(_, s) => s.row_alignment(),
+        }
+    }
+
+    /// [`WindowSource::block_alignment`], or the size of a GeoTIFF's tiles: not of its strips, which
+    /// are as wide as the image and may be read by rows when they are over the decoder's limit.
+    pub(crate) fn block_alignment(&mut self) -> Option<(usize, usize)> {
+        let _scope = self.enter_asset_read().ok()?;
+        match &mut self.inner {
+            Inner::Tiff(t) => t.levels[0].tiled.then_some(t.levels[0].block),
+            Inner::Memory(_) => None,
+            Inner::Source(_, s) => s.block_alignment(),
         }
     }
 

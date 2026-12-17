@@ -3482,6 +3482,18 @@ impl crate::cog::WindowSource for ZarrSource {
         (h > 0 && (!l.south_up || rows.is_multiple_of(h))).then_some(h)
     }
 
+    fn block_alignment(&mut self) -> Option<(usize, usize)> {
+        let h = self.row_alignment()?;
+        let l = &self.levels[0];
+        let p = &l.array.pipeline;
+        let w = match &p.shard {
+            Some(shard) if p.codecs.is_empty() => shard.chunks.get(l.xd),
+            _ => l.array.chunks.get(l.xd),
+        }
+        .copied()?;
+        (w > 0).then_some((w, h))
+    }
+
     /// The directory of a local store, which an output inside it would replace; remote stores
     /// have none.
     fn input_paths(&self) -> Result<Vec<String>> {
