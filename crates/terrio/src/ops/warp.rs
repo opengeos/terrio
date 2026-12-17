@@ -15084,10 +15084,31 @@ mod tests {
     /// `GWKResampleOptimizedLanczos()` is 3.13.3's. Each output pixel's centre falls on a source
     /// pixel's, the tap GDAL's stepped positions miss: the windowed sinc's own weights give other
     /// values. Both kernel versions, whose scales agree on this affine grid.
+    ///
+    /// On row 2 (`j0 = -7`, `dy = 0`, `scale = 1/3`), seven steps of `1/3` leave `x = -1.11e-16`
+    /// instead of `0`, so the centre tap divides two `O(1e-16)` rotation residuals by `x^2`. A
+    /// 1-ulp difference in `cos(-7*pi/9)` between glibc (`0xbfe8_836f_a2cf_5036`, correctly
+    /// rounded) and Apple libm / the MSVC CRT (`0xbfe8_836f_a2cf_5035`, +1 ulp) shifts that tap's
+    /// weight and row 2's ten pixels to a second bit-exact pattern (matching GDAL on those
+    /// platforms too); the other 90 pixels are identical on every platform.
     #[test]
     fn a_lanczos_reduction_matches_gdal_bit_for_bit() {
         #[rustfmt::skip]
         const GDAL_LANCZOS_10: [u32; 100] = [0x41cafbf4, 0x42f5187e, 0x42ecdfa6, 0x42a6ac18, 0x4311a983, 0x42a3d2ef, 0x431cee5b, 0x42c6dbfa, 0x43181bcd, 0x42e3d9d8, 0x42975910, 0x42ed5032, 0x430f6efc, 0x42e2e7d0, 0x42dfa129, 0x42bf0a1a, 0x430880db, 0x42c6fe59, 0x430392ac, 0x42dab66d, 0x42cb9fcf, 0x4300cc8a, 0x42d9542c, 0x42f06578, 0x4306c333, 0x42c7ad96, 0x432264e1, 0x42d9bb6f, 0x43034ce9, 0x42a5e64c, 0x4329e2f9, 0x4246a2da, 0x43313703, 0x42c0fbaf, 0x43022abd, 0x43233f10, 0x42c38c00, 0x4305076b, 0x42407ccb, 0x4346ff2a, 0x426c1cfc, 0x42411434, 0x432faf0a, 0x4223259b, 0x432bdf0e, 0x42b0a93b, 0x42f43c69, 0x431f8229, 0x42927f5c, 0x4360e149, 0x42ab8a0b, 0x4292893a, 0x4348ab98, 0x4296f8d4, 0x431ec617, 0x4207c4cc, 0x4323cc8f, 0x42a17e95, 0x42e5713a, 0x4325546f, 0x42d46680, 0x42e54cdf, 0x43131c4b, 0x42796c47, 0x434176d6, 0x426b7d34, 0x433cd6f9, 0x42d67971, 0x430b0a06, 0x42ac3210, 0x430526ca, 0x430b8227, 0x4289c829, 0x42d0334a, 0x4309d040, 0x426467b6, 0x433b25a4, 0x424a18a7, 0x4331b164, 0x42dc67bc, 0x41d2791c, 0x4332c75a, 0x42b967e2, 0x43006eb1, 0x4321ba28, 0x42c00638, 0x43030fa5, 0x4242b797, 0x4330902a, 0x4245164d, 0x428540be, 0x43275bfc, 0x421b074c, 0x432aedea, 0x42abbb94, 0x42f238f9, 0x431ceace, 0x4293a1e3, 0x434b0a99, 0x4295698c];
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        #[rustfmt::skip]
+        const ROW2_COS_PLUS_1ULP: [u32; 10] = [0x43022a9c, 0x42f3e186, 0x42e9c0eb, 0x42d61e79, 0x42fd7323, 0x42dd973b, 0x4305bc9a, 0x4302e489, 0x42de4bdc, 0x42d1bf13];
+        let p3 = std::f64::consts::PI / 3.0 * (-7.0 * (1.0 / 3.0));
+        let expected = match p3.cos().to_bits() {
+            0xbfe8_836f_a2cf_5036 => GDAL_LANCZOS_10,
+            #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+            0xbfe8_836f_a2cf_5035 => {
+                let mut e = GDAL_LANCZOS_10;
+                e[20..30].copy_from_slice(&ROW2_COS_PLUS_1ULP);
+                e
+            }
+            other => panic!("unexpected cos(-7*pi/9) bits: {other:#018x}"),
+        };
         let source = raster(30, 30, [2.0, 0.001, 0.0, 45.0, 0.0, -0.001], 4326, |c, r| {
             ((c * 37 + r * 91) % 251) as f64 * 1.25 - 40.0 + c as f64 * 0.13
         });
@@ -15105,7 +15126,7 @@ mod tests {
             assert!((out.cell_size_x - 0.003).abs() < 1e-15 && (out.cell_size_y - 0.003).abs() < 1e-15);
             let RasterData::F32(values) = &out.data else { panic!("expected Float32, got {:?}", out.data.data_type()) };
             let bits: Vec<u32> = values.iter().map(|v| v.to_bits()).collect();
-            assert_eq!(bits, GDAL_LANCZOS_10, "{kernel_version:?}");
+            assert_eq!(bits, expected, "{kernel_version:?}");
         }
     }
 
