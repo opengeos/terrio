@@ -58,9 +58,9 @@ locking/recovery policy or crash rollback. New outputs stage privately until suc
 
 ## Building on whitebox_next_gen
 
-The `wbprojection` crate supplies a fallback for projections terrio does not compute itself; the
-raster data model and legacy AIG, DTED, GRASS ASCII and PCRaster codecs were adapted from
-`wbraster`, and the vector data model (`Layer`, `Feature`, `Geometry`, `Schema`) was adapted from
+The `wbprojection` crate supplies a fallback for projections terrio does not compute itself
+(the `crs-fallback` cargo feature, on by default); the raster data model and legacy AIG, DTED,
+GRASS ASCII and PCRaster codecs were adapted from `wbraster`, and the vector data model (`Layer`, `Feature`, `Geometry`, `Schema`) was adapted from
 `wbvector` into `crates/terrio/src/` (MIT, see `NOTICE`). Testing upstream codecs against GDAL found codecs that decoded wrong pixels or lost
 georeferencing, so terrio has its own drivers for GeoTIFF, JPEG 2000, GRIB, Zarr, netCDF, HDF5, HFA,
 GeoPackage (on its own SQLite file reader and writer), PMTiles/MBTiles/MVT, the Esri formats, FlatGeobuf, CSV, XLSX,

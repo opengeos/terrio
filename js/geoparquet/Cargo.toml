@@ -15,7 +15,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 # GeoParquet alone: the CRS engine is left out by `read_geoparquet_sparse_epsg_only`.
-terrio = { path = "../../crates/terrio", default-features = false, features = ["parquet"] }
+# `crs-fallback` keeps the EPSG identification of earlier releases.
+terrio = { path = "../../crates/terrio", default-features = false, features = ["parquet", "crs-fallback"] }
 terrio-js-fetch = { path = "../fetch" }
 # The GeoJSON of terrio-js's `toGeoJSON` (js/src/geojson.rs).
 serde_json.workspace = true

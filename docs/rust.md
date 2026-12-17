@@ -822,6 +822,7 @@ operations and the streams. The other drivers are features:
 | `lerc` | on | LERC-compressed GeoTIFFs, read and written. |
 | `jxl` | on | JPEG XL-compressed GeoTIFFs, read (writing needs no feature). |
 | `webp` | on | WebP: the WebP raster driver, WebP tiles of GeoPackage, MBTiles, PMTiles and tile folders, and WebP-compressed GeoTIFFs, read and written (image-webp, webp-rust). |
+| `crs-fallback` | on | The CRS fallback (wbprojection): projection methods terrio-crs does not implement, GDAL-style WKT and netCDF CF grid mappings built from a CRS's parameters, and loose EPSG identification of WKT and PROJ strings. Without it, those use terrio-crs's EPSG registry alone: the stored WKT is written, and netCDF files carry CRSs other than rotated poles as WKT (`crs_wkt`, `spatial_ref`, beside `long_name`), without CF grid-mapping parameters. Strict EPSG identification (`CrsInfo::from_wkt_strict`) then takes only the code a WKT declares. `raster::CrsInfo::from_wkt_with_policy`, which takes wbprojection's `EpsgIdentifyPolicy`, exists only with it. |
 | `lzma` | on | LZMA-compressed GeoTIFFs. |
 | `hecras` | on | HEC-RAS geometry and plan HDF files as vector layers, read only (the `HECRAS` driver and the `hecras` module, through the `ras-commander-fast-hdf` engine; needs `netcdf-hdf5`). See [HEC-RAS](hecras.md). |
 | `gdal` | off | The optional GDAL backend: formats terrio has no driver for, through GDAL (needs GDAL installed). See [the GDAL backend](gdal.md#the-optional-gdal-backend). |

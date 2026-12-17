@@ -46,7 +46,7 @@ pub(crate) fn header_crs(h: &LasHeader) -> LasCrs {
                 .and_then(|k| k.as_chunks::<4>().0.iter().find(|e| e[0] == 4096 && e[1] == 0))
                 .map(|e| e[3] as u32)
                 .filter(|c| *c != 0 && *c != 32767);
-            let vertical_name = vertical_epsg.and_then(wbprojection::epsg::epsg_info).map(|i| i.name.to_string());
+            let vertical_name = vertical_epsg.and_then(crate::crs_fallback::epsg_name);
             LasCrs { horizontal, vertical_epsg, vertical_name }
         }
         None => LasCrs::default(),

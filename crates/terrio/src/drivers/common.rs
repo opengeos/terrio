@@ -566,13 +566,7 @@ pub(crate) fn crs_from_text(text: &str) -> Option<CrsInfo> {
         let head = text.split('[').next().unwrap_or_default().trim().to_ascii_uppercase();
         let projected = head.starts_with("PROJ");
         let geographic = head.starts_with("GEOG");
-        let registered = SpatialRef::from_epsg(code).ok().and_then(|r| r.to_wbp().ok());
-        let ok = registered.is_some_and(|r| {
-            let kind = &r.projection.params().kind;
-            let geocentric = matches!(kind, wbprojection::ProjectionKind::Geocentric | wbprojection::ProjectionKind::Vertical);
-            !geocentric && ((projected && !r.is_geographic()) || (geographic && r.is_geographic()) || (!projected && !geographic))
-        });
-        if !ok {
+        if !crate::crs_fallback::registered_kind_matches(code, projected, geographic) {
             s.epsg = None;
         }
     }

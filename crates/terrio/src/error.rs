@@ -110,6 +110,7 @@ impl Error {
     }
 }
 
+#[cfg(feature = "crs-fallback")]
 impl From<wbprojection::ProjectionError> for Error {
     fn from(e: wbprojection::ProjectionError) -> Self {
         Error::Crs(e.to_string())

@@ -88,6 +88,17 @@ const CASES: &[(&str, (f64, f64))] = &[
     ("+proj=longlat +ellps=bessel +pm=paris +towgs84=1,2,3", (8.0, 48.0)),
 ];
 
+/// Projection methods only the CRS fallback (wbprojection) implements, whose cases are skipped in
+/// builds without the `crs-fallback` feature.
+const FALLBACK_ONLY: &[&str] = &["hammer", "collg", "loxim", "eck6", "aitoff", "wag3", "kav7"];
+
+/// The cases of projection methods this build computes.
+fn cases() -> impl Iterator<Item = &'static (&'static str, (f64, f64))> {
+    CASES
+        .iter()
+        .filter(|(case, _)| cfg!(feature = "crs-fallback") || !FALLBACK_ONLY.iter().any(|m| case.starts_with(&format!("+proj={m} "))))
+}
+
 fn proj(case: &str) -> String {
     case.replace("{W}", W).replace("{B}", B)
 }
@@ -110,7 +121,7 @@ fn distance(a: &[(f64, f64)], b: &[(f64, f64)]) -> f64 {
 
 #[test]
 fn wkt_of_a_proj_string_reads_as_the_proj_string() {
-    for (case, point) in CASES {
+    for (case, point) in cases() {
         let p = proj(case);
         let crs = SpatialRef::parse(&p).unwrap();
         let wkt = crs.to_wkt().unwrap();
@@ -126,7 +137,7 @@ fn wkt_of_a_proj_string_reads_as_the_proj_string() {
 #[test]
 fn geotiff_of_a_proj_string_reads_as_the_proj_string() {
     let dir = tempfile::tempdir().unwrap();
-    for (i, (case, point)) in CASES.iter().enumerate() {
+    for (i, (case, point)) in cases().enumerate() {
         let p = proj(case);
         let crs = SpatialRef::parse(&p).unwrap();
         // As the CRS itself, and as its WKT alone (which terrio.rio passes).
@@ -191,6 +202,8 @@ fn geotiff_of_a_wkt_on_an_epsg_datum_keeps_its_datum() {
     assert!(d < 1e-3, "{d} m\n{:?}", read.to_wkt());
 }
 
+// Hammer, which only the CRS fallback implements.
+#[cfg(feature = "crs-fallback")]
 #[test]
 fn wkt1_reader_accepts_custom_proj4_and_krovak_axes() {
     // GDAL's custom_proj4: the PROJ string of the extension.

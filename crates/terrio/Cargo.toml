@@ -23,8 +23,10 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
-terrio-crs = { workspace = true, features = ["wbprojection-fallback"] }
-wbprojection.workspace = true
+terrio-crs.workspace = true
+# Additional projection methods, GDAL-style WKT and CF grid mappings from CRS parameters, and
+# loose EPSG identification (`crs-fallback`).
+wbprojection = { workspace = true, optional = true }
 geo.workspace = true
 rstar.workspace = true
 spade.workspace = true
@@ -102,7 +104,7 @@ ndarray = { workspace = true, optional = true }
 # Disabled drivers stay in the API (`RasterDriver`, `VectorDriver`) and fail with "built without
 # the `...` feature".
 [features]
-default = ["cad", "geotiff", "parquet", "remote", "avif", "netcdf-hdf5", "osm", "lzma", "flatgeobuf", "jp2", "lerc", "jxl", "webp", "pointcloud", "tiles", "zarr", "sqlite", "grib", "hecras", "hyperspectral", "xlsx"]
+default = ["cad", "geotiff", "parquet", "remote", "avif", "netcdf-hdf5", "osm", "lzma", "flatgeobuf", "jp2", "lerc", "jxl", "webp", "crs-fallback", "pointcloud", "tiles", "zarr", "sqlite", "grib", "hecras", "hyperspectral", "xlsx"]
 ## GeoTIFF and COG reading and writing. Always built (it is the core): the feature exists so that
 ## `features = ["geotiff"]` states what a build needs.
 geotiff = []
@@ -147,6 +149,12 @@ jxl = ["dep:jxl-oxide"]
 ## WebP: the WebP raster driver, WebP tiles of GeoPackage, MBTiles, PMTiles and tile folders, and
 ## WebP-compressed GeoTIFF chunks (read and written), with image-webp and webp-rust.
 webp = ["dep:image-webp", "dep:webp-rust", "tiff/webp"]
+## The CRS fallback, wbprojection: projection methods terrio-crs does not implement, GDAL-style
+## WKT and netCDF CF grid mappings built from a CRS's parameters, and loose EPSG identification
+## of WKT and PROJ strings. Without it, terrio-crs's EPSG registry alone: the stored WKT is
+## written, and netCDF files carry CRSs other than rotated poles as WKT (`crs_wkt`,
+## `spatial_ref`), without CF grid-mapping parameters.
+crs-fallback = ["dep:wbprojection", "terrio-crs/wbprojection-fallback"]
 ## Point clouds: LAS, LAZ, COPC, EPT, E57, PLY (the `pointcloud` module).
 pointcloud = ["dep:laz", "dep:e57", "dep:delaunator"]
 ## Raster and vector tiles: MBTiles, PMTiles and MVT (the `tiles` module).
