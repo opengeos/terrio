@@ -124,13 +124,16 @@ pub struct CrsSummary {
     pub esri: Option<u32>,
     /// The authority and code, as [`SpatialRef::authority`] gives them.
     pub authority: Option<(&'static str, u32)>,
-    /// The CRS's name, cut at a NUL.
+    /// The CRS's name. When the name or WKT has an embedded NUL, the name of the CRS rebuilt from
+    /// its EPSG code or WKT; if neither rebuild works, the name cut at the NUL.
     pub name: Option<String>,
-    /// The WKT definition, cut at a NUL.
+    /// The WKT definition. When the name or WKT has an embedded NUL, the WKT of the rebuilt CRS; if
+    /// neither rebuild works, the file WKT (each name cut at its NUL).
     pub wkt: Option<String>,
-    /// The PROJ string; for a WKT definition with a PROJ4 extension, that extension.
+    /// The PROJ string; for a WKT definition with a PROJ4 extension, that extension. Cut at a NUL.
     pub proj4: Option<String>,
-    /// The PROJJSON, for a known CRS that can be written as one.
+    /// The PROJJSON, for a known CRS that can be written as one; of the rebuilt CRS when the name or
+    /// WKT has an embedded NUL, and `None` if neither rebuild works.
     pub projjson: Option<String>,
     /// Whether the CRS is geographic.
     pub is_geographic: bool,
@@ -407,22 +410,31 @@ impl SpatialRef {
     /// Describes the CRS in one value. `definition` is the text the CRS was parsed from, if any: it
     /// decides which PROJ string is reported (the extension of a WKT definition) and the axis
     /// order of aliases such as `OGC:CRS84`. A name or WKT with an embedded NUL is rebuilt from
-    /// the CRS's EPSG code, else from its WKT, so that both end at the NUL.
+    /// the CRS's EPSG code, else from its WKT, as the R bindings do, so that neither holds a NUL: a
+    /// name ends at it, and one outside the WKT's quoted names is dropped.
     pub fn summary(&self, definition: Option<&str>) -> CrsSummary {
         let (mut name, mut wkt) = (self.name(), self.to_wkt());
+        // The CRS whose name, WKT and PROJJSON are reported: a rebuilt one for a NUL, none when
+        // no rebuild works (then no PROJJSON, which would hold the whole name).
+        let mut described = Some(self.clone());
         let has_nul = |t: &Option<String>| t.as_deref().is_some_and(|t| t.contains('\0'));
         if !self.is_unknown() && (has_nul(&name) || has_nul(&wkt)) {
             let info = self.to_crs_info();
-            let rebuilt =
-                info.epsg.and_then(|code| Self::from_epsg(code).ok()).or_else(|| info.wkt.as_deref().and_then(|w| Self::parse(w).ok()));
+            let rebuilt = info
+                .epsg
+                .and_then(|code| Self::from_epsg(code).ok())
+                .or_else(|| info.wkt.as_deref().and_then(|w| Self::parse_literal(w).ok()));
             if let Some(r) = rebuilt {
                 (name, wkt) = (r.name(), r.to_wkt());
+                described = Some(r);
             } else {
-                // Neither rebuild works: the file WKT (each name cut at its NUL), and both end at
-                // any NUL left, as R did.
-                let cut = |t: Option<String>| t.map(|t| t.split('\0').next().unwrap_or_default().to_owned());
-                (name, wkt) = (cut(name), cut(info.wkt));
+                described = None;
+                // Neither rebuild works: the file WKT (`to_file_wkt` cuts each name at its NUL).
+                wkt = info.wkt;
             }
+            // Whichever CRS is reported, neither its name nor its WKT holds a NUL.
+            name = name.map(|n| n.split('\0').next().unwrap_or_default().to_owned());
+            wkt = wkt.map(|w| terrio_crs::wkt_for_files(&w).into_owned());
         }
         let wkt_given = definition.is_some_and(|d| d.contains(['[', '(']) && !d.trim_start().starts_with('+'));
         CrsSummary {
@@ -431,8 +443,10 @@ impl SpatialRef {
             authority: self.authority(),
             name,
             wkt,
-            proj4: if wkt_given { self.proj4_or_extension() } else { self.proj4.clone() },
-            projjson: if self.is_unknown() { None } else { self.to_projjson().ok() },
+            // A PROJ string ends at a NUL too, so that no value of the summary holds one.
+            proj4: (if wkt_given { self.proj4_or_extension() } else { self.proj4.clone() })
+                .map(|p| p.split('\0').next().unwrap_or_default().to_owned()),
+            projjson: if self.is_unknown() { None } else { described.and_then(|d| d.to_projjson().ok()) },
             is_geographic: self.is_geographic(),
             is_unknown: self.is_unknown(),
             axes: definition.map_or_else(|| self.axes(), |d| self.axes_for_definition(d)),
@@ -1150,6 +1164,22 @@ mod summary_tests {
         assert!(!s.is_unknown, "the CRS should keep its WKT");
         assert!(s.name.as_deref().is_none_or(|n| !n.contains('\0')), "{:?}", s.name);
         assert!(s.wkt.as_deref().is_none_or(|w| !w.contains('\0')), "{:?}", s.wkt);
+        assert_eq!(s.projjson, None, "a PROJJSON would hold the whole name");
+        // A NUL inside a quoted name cuts the name, not the WKT.
+        let crs = SpatialRef { wkt: Some("NOT_A_CRS[\"Moll\0weide\",1]".into()), ..SpatialRef::default() };
+        assert_eq!(crs.summary(None).wkt.as_deref(), Some(r#"NOT_A_CRS["Moll",1]"#));
+    }
+
+    #[test]
+    fn summary_opens_no_file_named_by_the_stored_wkt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("other.prj");
+        std::fs::write(&path, "EPSG:32633").unwrap();
+        let path = path.to_str().unwrap();
+        assert_eq!(SpatialRef::parse(path).unwrap().epsg, Some(32633), "a path `parse` reads");
+        let crs = SpatialRef { wkt: Some(format!("{path}\0")), ..SpatialRef::default() };
+        let s = crs.summary(None);
+        assert_eq!((s.wkt.as_deref(), s.projjson), (Some(path), None));
     }
 
     #[test]
@@ -1159,5 +1189,11 @@ mod summary_tests {
         let s = crs.summary(Some(wkt));
         assert_eq!(s.proj4, crs.proj4_or_extension());
         assert!(s.proj4.is_some_and(|p| p.contains("+pm=")));
+    }
+
+    #[test]
+    fn summary_of_proj4_with_embedded_nul_ends_at_it() {
+        let crs = SpatialRef { epsg: None, wkt: None, proj4: Some("+proj=longlat +datum=WGS84\0 +no_defs".into()), esri: None };
+        assert_eq!(crs.summary(None).proj4.as_deref(), Some("+proj=longlat +datum=WGS84"));
     }
 }
