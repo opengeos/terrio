@@ -1056,6 +1056,20 @@ fn chunks_written_ahead_are_written_in_order() {
     let write = |c: Layer| if c.features[0].fid == 3 { Err(Error::InvalidData("write".into())) } else { Ok(()) };
     assert!(write_ahead(chunks(1000, None), write).is_err());
 
+    // Read with the caller's thread limit and configuration scopes.
+    let mut seen = Vec::new();
+    crate::config::with_options(&[("TERRIO_TEST_WRITE_AHEAD", "caller")], || {
+        crate::par::with_thread_limit(1, || {
+            let mut read = chunks(1, None);
+            let next = || {
+                seen.push((crate::par::scoped_thread_limit(), crate::config::get("TERRIO_TEST_WRITE_AHEAD")));
+                read()
+            };
+            write_ahead(next, |_| Ok(())).unwrap();
+        })
+    });
+    assert_eq!(seen, vec![(Some(1), Some("caller".to_string())); 2]);
+
     let read = || -> Result<Option<Layer>> { panic!("read") };
     assert!(std::panic::catch_unwind(|| write_ahead(read, |_| Ok(()))).is_err());
     let write = |_: Layer| -> Result<()> { panic!("write") };
