@@ -21,9 +21,11 @@ is computed.
 from __future__ import annotations
 
 import contextlib
+import itertools
 import threading
 import warnings
 from collections.abc import Callable, Hashable
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from typing import Any
 
 import numpy as np
@@ -32,7 +34,7 @@ from xarray.conventions import encode_cf_variable
 
 from terrio import _terrio
 from terrio.rio import open as rio_open
-from terrio.rio.io import driver_from_extension
+from terrio.rio.io import _is_remote, driver_from_extension
 from terrio.rio.windows import Window
 from terrio.xarray._io import _get_unsigned_dtype
 from terrio.xarray._spatial import FILL_VALUE_NAMES, UNWANTED_RIO_ATTRS
@@ -40,6 +42,12 @@ from terrio.xarray.exceptions import RioXarrayError
 
 # About how many bytes of an array that is not a dask one are written to a Zarr store at a time.
 _STRIP_BYTES = 64 << 20
+
+# To an object store, each strip is sent in pieces of at most this many bytes and objects, a few at
+# a time: the next ones are compressed while the server answers for the last ones.
+_PIECE_BYTES = 16 << 20
+_PIECE_OBJECTS = 16
+_PIECES_AT_ONCE = 3
 
 
 def is_dask_collection(x: Any) -> bool:
@@ -311,7 +319,9 @@ def _store_dask_blocks(writer: Any, data: Any) -> None:
     dask.array.store(data, target, lock=False)
 
 
-def _store_strips(writer: Any, shape: tuple[int, ...], row_bytes: int, read: Any) -> None:
+def _store_strips(
+    writer: Any, shape: tuple[int, ...], row_bytes: int, read: Any, remote: bool
+) -> None:
     """Writes an array that is not a dask one into a Zarr store, a strip of rows at a time.
 
     Args:
@@ -319,15 +329,69 @@ def _store_strips(writer: Any, shape: tuple[int, ...], row_bytes: int, read: Any
         shape: The array's shape, 2-D or 3-D.
         row_bytes: The size of a row of every band.
         read: Gives the pixels of a `Window`, in the order they are written.
+        remote: Whether the store is in an object store.
     """
     height, width = shape[-2:]
     unit = writer.block_shape[1]
     rows = unit * max(1, _STRIP_BYTES // max(1, unit * row_bytes))
     target = _ZarrBlocksTarget(writer, len(shape))
-    for y in range(0, height, rows):
-        n = min(rows, height - y)
-        key = (slice(0, None),) * (len(shape) - 2) + (slice(y, y + n), slice(0, width))
-        target[key] = read(Window(0, y, width, n))
+    bands = (slice(0, None),) * (len(shape) - 2)
+    if not remote:
+        for y in range(0, height, rows):
+            n = min(rows, height - y)
+            target[(*bands, slice(y, y + n), slice(0, width))] = read(Window(0, y, width, n))
+        return
+    down, across = _piece_shape(writer.block_shape, shape, row_bytes)
+    # No more than a strip at a time, when the blocks of many bands are large.
+    piece_bytes = max(1, down * across * row_bytes // width)
+    at_once = max(1, min(_PIECES_AT_ONCE, rows * row_bytes // piece_bytes))
+    with ThreadPoolExecutor(at_once) as pool:
+        running: set[Future[None]] = set()
+
+        def wait_for(most: int) -> None:
+            """Waits until `most` pieces are being sent, raising the error of one that failed."""
+            nonlocal running
+            while len(running) > most:
+                done, running = wait(running, return_when=FIRST_COMPLETED)
+                for piece in done:
+                    piece.result()
+
+        for top in range(0, height, rows):
+            bottom = min(top + rows, height)
+            wait_for(at_once - 1)
+            strip = read(Window(0, top, width, bottom - top))
+            for y, x in itertools.product(range(top, bottom, down), range(0, width, across)):
+                wait_for(at_once - 1)
+                yy, xx = slice(y, min(y + down, bottom)), slice(x, min(x + across, width))
+                part = strip[..., yy.start - top : yy.stop - top, xx]
+                if at_once > 1:
+                    # The strip is freed before the next one is read.
+                    part = part.copy()
+                running.add(pool.submit(target.__setitem__, (*bands, yy, xx), part))
+            del strip, part
+        wait_for(0)
+
+
+def _piece_shape(
+    block_shape: tuple[int, int, int], shape: tuple[int, ...], row_bytes: int
+) -> tuple[int, int]:
+    """The rows and columns of the pieces a strip is sent in, each of whole blocks of every band.
+
+    Args:
+        block_shape: The shape of the blocks, one object each, `(bands, rows, columns)`.
+        shape: The array's shape, 2-D or 3-D.
+        row_bytes: The size of a row of every band.
+
+    Returns:
+        tuple[int, int]: The numbers of rows and columns.
+    """
+    bands, down, across = block_shape
+    width = shape[-1]
+    objects = -(-(shape[0] if len(shape) == 3 else 1) // bands)
+    block_bytes = max(1, down * across * row_bytes // width)
+    blocks = max(1, min(_PIECE_BYTES // block_bytes, _PIECE_OBJECTS // objects))
+    per_row = -(-width // across)
+    return down * max(1, blocks // per_row), across * min(blocks, per_row)
 
 
 def _store_zarr_blocks(rds: Any, store: Callable[[Any], None]) -> None:
@@ -446,7 +510,10 @@ def _write(
 
         if zarr_blocks:
             row_bytes = kwargs["count"] * width * numpy_dtype.itemsize
-            _store_zarr_blocks(rds, lambda writer: _store_strips(writer, da.shape, row_bytes, read))
+            remote = _is_remote(rds._path)
+            _store_zarr_blocks(
+                rds, lambda writer: _store_strips(writer, da.shape, row_bytes, read, remote)
+            )
             return
         if windowed:
             blocks = [w for _, w in rds.block_windows(1)]
