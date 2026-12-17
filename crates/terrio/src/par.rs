@@ -411,7 +411,8 @@ mod native {
     /// jobs held back are the parent's, like its pool: left alone, neither run nor dropped.
     /// Besides unlocking (atomics, a futex wake) and freeing the guards (glibc's malloc is usable
     /// in the child once `fork` returns), only atomics here, as a child of a process with threads
-    /// may only call async-signal-safe functions until `exec`.
+    /// may only call async-signal-safe functions until `exec`. The one lock taken, of the files of
+    /// a memory limit's budget, is among those just let go, and is only tried.
     #[cfg(unix)]
     extern "C" fn child() {
         release_locks();
@@ -421,6 +422,8 @@ mod native {
         super::OUTSIDE_ON_POOL.store(false, Ordering::SeqCst);
         super::OUTSIDE_CALLERS.store(0, Ordering::SeqCst);
         crate::geotiff::reset_decode_workers_after_fork();
+        #[cfg(remote)]
+        crate::http::budget_after_fork();
         FORKS.fetch_add(1, Ordering::AcqRel);
     }
 
