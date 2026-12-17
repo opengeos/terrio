@@ -1716,6 +1716,32 @@ def test_pixels_copied_to_a_grid_slightly_off_are_not_shifted(pyramids, off):
     np.testing.assert_array_equal(ds.red, cube.red.values.repeat(2, axis=1).repeat(2, axis=2))
 
 
+# No float32 is either value. NumPy 1 refuses to write the second one to a file.
+@pytest.mark.parametrize(
+    "nodata, from_item", [(-9999.9, False), (-9999.9, True), (-3.40282346638529e38, True)]
+)
+@pytest.mark.parametrize("resampling", ["nearest", "bilinear"])
+def test_a_nodata_the_data_type_rounds_masks_resampled_pixels(
+    tmp_path, nodata, resampling, from_item
+):
+    grid = Affine(20.0, 0.0, X0, 0.0, -20.0, Y0)
+    path = tmp_path / "a_red.tif"
+    pixels = np.arange(1, 2501, dtype="float32").reshape(50, 50)
+    pixels[10:20, 10:20] = nodata
+    profile = dict(driver="GTiff", width=50, height=50, count=1, dtype="float32", transform=grid)
+    with rio.open(
+        path, "w", crs="EPSG:32631", nodata=None if from_item else nodata, **profile
+    ) as dst:
+        dst.write(pixels, 1)
+    item = _item("a", "2023-07-01T10:30:00Z", lambda n, b: str(path), grid, size=50)
+    item["assets"]["red"]["raster:bands"] = [{"nodata": nodata}] if from_item else []
+    # Between the file's pixels: none is copied.
+    like = _grid("EPSG:32631", Affine(8.0, 0.0, X0, 0.0, -8.0, Y0), 125, 125)
+    ds = txr.open_stac([item], ["red"], like=like, masked=True, resampling=resampling)
+    assert int(ds.red.isnull().sum()) == 25 * 25
+    assert float(ds.red.min()) >= 1
+
+
 def test_a_resampling_of_a_band_not_read_is_an_error(pyramids):
     with pytest.raises(ValueError, match=r"assets that are not read: \['scl'\]"):
         txr.open_stac(pyramids[:1], ["red", "nir"], resampling={"scl": "nearest"})
