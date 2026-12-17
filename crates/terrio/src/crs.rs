@@ -133,7 +133,7 @@ pub struct CrsSummary {
     /// The PROJ string; for a WKT definition with a PROJ4 extension, that extension. Cut at a NUL.
     pub proj4: Option<String>,
     /// The PROJJSON, for a known CRS that can be written as one; of the rebuilt CRS when the name or
-    /// WKT has an embedded NUL.
+    /// WKT has an embedded NUL, and `None` if neither rebuild works.
     pub projjson: Option<String>,
     /// Whether the CRS is geographic.
     pub is_geographic: bool,
@@ -413,8 +413,9 @@ impl SpatialRef {
     /// the CRS's EPSG code, else from its WKT, so that both end at the NUL.
     pub fn summary(&self, definition: Option<&str>) -> CrsSummary {
         let (mut name, mut wkt) = (self.name(), self.to_wkt());
-        // The CRS whose name, WKT and PROJJSON are reported: a rebuilt one for a NUL.
-        let mut described = None;
+        // The CRS whose name, WKT and PROJJSON are reported: a rebuilt one for a NUL, none when
+        // no rebuild works (then no PROJJSON, which would hold the whole name).
+        let mut described = Some(self.clone());
         let has_nul = |t: &Option<String>| t.as_deref().is_some_and(|t| t.contains('\0'));
         if !self.is_unknown() && (has_nul(&name) || has_nul(&wkt)) {
             let info = self.to_crs_info();
@@ -424,6 +425,7 @@ impl SpatialRef {
                 (name, wkt) = (r.name(), r.to_wkt());
                 described = Some(r);
             } else {
+                described = None;
                 // Neither rebuild works: the file WKT (each name cut at its NUL), and both end at
                 // any NUL left, as R did.
                 let cut = |t: Option<String>| t.map(|t| t.split('\0').next().unwrap_or_default().to_owned());
@@ -440,7 +442,7 @@ impl SpatialRef {
             // A PROJ string ends at a NUL too, so that no value of the summary holds one.
             proj4: (if wkt_given { self.proj4_or_extension() } else { self.proj4.clone() })
                 .map(|p| p.split('\0').next().unwrap_or_default().to_owned()),
-            projjson: if self.is_unknown() { None } else { described.as_ref().unwrap_or(self).to_projjson().ok() },
+            projjson: if self.is_unknown() { None } else { described.and_then(|d| d.to_projjson().ok()) },
             is_geographic: self.is_geographic(),
             is_unknown: self.is_unknown(),
             axes: definition.map_or_else(|| self.axes(), |d| self.axes_for_definition(d)),
@@ -1158,6 +1160,7 @@ mod summary_tests {
         assert!(!s.is_unknown, "the CRS should keep its WKT");
         assert!(s.name.as_deref().is_none_or(|n| !n.contains('\0')), "{:?}", s.name);
         assert!(s.wkt.as_deref().is_none_or(|w| !w.contains('\0')), "{:?}", s.wkt);
+        assert_eq!(s.projjson, None, "a PROJJSON would hold the whole name");
     }
 
     #[test]
