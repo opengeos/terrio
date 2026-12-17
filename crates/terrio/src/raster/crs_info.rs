@@ -45,7 +45,9 @@ impl CrsInfo {
         Self { epsg: wbprojection::identify_epsg_from_wkt_with_policy(&wkt, policy), wkt: Some(wkt), ..Default::default() }
     }
 
-    /// Create from WKT with strict ambiguity rejection.
+    /// Create from WKT with strict identification. With the `crs-fallback` feature, wbprojection's
+    /// strict policy rejects a match several codes share; without it, the EPSG code is the one the
+    /// WKT declares for itself, when its content is that CRS, and none for a WKT that declares none.
     pub fn from_wkt_strict(wkt: impl Into<String>) -> Self {
         Self::identified(wkt.into(), true)
     }

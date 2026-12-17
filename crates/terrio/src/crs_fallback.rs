@@ -5,7 +5,7 @@
 //! feature (the default), and with terrio-crs's EPSG registry alone without it. Builds without the
 //! feature write no GDAL-style WKT generated from a CRS's parameters (the stored WKT instead) and
 //! no CF grid-mapping parameters in netCDF files, for any CRS (only its WKT, as `crs_wkt` and
-//! `spatial_ref`); they identify no EPSG code loosely from WKT or PROJ strings the registry does
+//! `spatial_ref`, beside `long_name`); they identify no EPSG code loosely from WKT or PROJ strings the registry does
 //! not match, and compute no projection only wbprojection implements.
 
 use crate::crs::SpatialRef;
@@ -25,7 +25,8 @@ pub(crate) fn knows_epsg(code: u32) -> bool {
 }
 
 /// The EPSG code of a WKT, identified loosely (by its parameters when it declares none). Strict
-/// identification rejects a WKT without an authority that matches several codes.
+/// identification: with `crs-fallback`, wbprojection's, which rejects a match several codes
+/// share; without it, only the code the WKT declares, so a WKT that declares none has no code.
 pub(crate) fn wkt_epsg(wkt: &str, strict: bool) -> Option<u32> {
     #[cfg(feature = "crs-fallback")]
     {
