@@ -395,6 +395,49 @@ def test_zonal_stats_of_a_cube_computes_each_dask_chunk_once(
     xr.testing.assert_identical(got, expected)
 
 
+@pytest.mark.parametrize("flip", [{}, {"y": slice(None, None, -1)}, {"x": slice(None, None, -1)}])
+@pytest.mark.parametrize("zones_crs", ["EPSG:32631", "EPSG:4326"])
+@pytest.mark.parametrize("mode", [{}, {"all_touched": True}, {"fractional": True}])
+def test_zonal_stats_of_a_cube_computes_only_the_chunks_near_a_zone(mode, zones_crs, flip):
+    pytest.importorskip("shapely")
+    rng = np.random.default_rng(0)
+    cube = xr.DataArray(
+        rng.normal(size=(2, 120, 200)),
+        dims=("time", "y", "x"),
+        coords={"y": 4.6e6 - 10 * np.arange(120) - 5.0, "x": 5e5 + 10 * np.arange(200) + 5.0},
+        name="v",
+    )
+    cube = cube.terrio.write_crs("EPSG:32631")
+
+    def box(col, row, width, height):
+        x, y = 5e5 + 10 * col, 4.6e6 - 10 * row
+        corners = [(0, 0), (width, 0), (width, height), (0, height), (0, 0)]
+        return [[[x + 10 * c, y - 10 * r] for c, r in corners]]
+
+    # Two zones far apart in one row of chunks, one over an edge, one off the grid, one empty.
+    boxes = [box(3, 5, 8.5, 6.3), box(170, 8, 5, 5), box(95, 90, 10, 4), box(900, 5, 5, 5)]
+    shapes = [{"type": "Polygon", "coordinates": b} for b in boxes] + [None]
+    features = [{"type": "Feature", "properties": {}, "geometry": g} for g in shapes]
+    zones = terrio.Layer.from_geojson(
+        {"type": "FeatureCollection", "features": features}, crs="EPSG:32631"
+    ).to_crs(zones_crs)
+    calls = []
+
+    def count(block, block_info=None):
+        calls.append(tuple(block_info[None]["chunk-location"]))
+        return block
+
+    lazy = cube.chunk({"time": 1, "y": 40, "x": 50})
+    lazy = lazy.copy(data=lazy.data.map_blocks(count, dtype=lazy.dtype, meta=np.array(())))
+    calls.clear()
+    stats = ["count", "mean", "median"]
+    out = lazy.isel(flip).terrio.zonal_stats(zones, stats=stats, **mode)
+    xr.testing.assert_identical(out, cube.isel(flip).terrio.zonal_stats(zones, stats=stats, **mode))
+    assert np.isfinite(out.sel(statistic="mean").values[:3]).all()
+    near = {(0, 0), (0, 3), (2, 1), (2, 2)}
+    assert sorted(calls) == sorted((t, *at) for t in (0, 1) for at in near)
+
+
 def test_zonal_stats_of_a_cube_selects_the_layer_of_any_zones_input(files, cube, tmp_path):
     """`layer=` picks a layer of a VectorDataset as of a path, and names the layer a `Layer`
     must be."""

@@ -279,8 +279,9 @@ too, so it no longer gives a `Layer` with `bands=`. Squeeze the dimension first
 
 Options: `stats`, `all_touched`, `fractional`, `layer` and `batch_bytes`. The cube is reduced a
 few slices at a time (whole dask chunks of its first other dimension), holding about
-`batch_bytes` (512 MiB by default): only the strips holding zone pixels are read, and each dask
-chunk is computed once. Variables of a Dataset on one grid are read in one dask computation.
+`batch_bytes` (512 MiB by default): only the strips holding zone pixels are read, and of a dask
+array only the chunks near a zone are computed, each once. Variables of a Dataset on one grid
+are read in one dask computation.
 A chunk larger than `batch_bytes` warns. Sorted statistics budget the complete values of
 zones open at the same time,
 including overlapping zones, temporary bins, ranks and fractional sorting pairs.
