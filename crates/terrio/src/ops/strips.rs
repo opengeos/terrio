@@ -662,23 +662,19 @@ fn pipelined_ahead<R: Send>(
 ) -> Result<()> {
     std::thread::scope(|s| {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        // The caller's scoped thread limit and configuration scopes (such as HTTP headers for a
-        // VRT's sources, opened as they are read) are thread-local: the reader thread takes them too.
-        let limit = crate::par::scoped_thread_limit();
-        let options = crate::config::ThreadOptions::capture();
+        // A VRT opens its sources as they are read: with the caller's HTTP headers, for one.
+        let settings = crate::par::CallerSettings::capture();
         s.spawn(move || {
-            let _options = options.enter();
-            for i in 0..n {
-                let r = match limit {
-                    Some(limit) => crate::par::with_thread_limit(limit, || read(i)),
-                    None => read(i),
-                };
-                let failed = r.is_err();
-                // The receiver is gone when work failed.
-                if tx.send(r).is_err() || failed {
-                    return;
+            settings.run(|| {
+                for i in 0..n {
+                    let r = read(i);
+                    let failed = r.is_err();
+                    // The receiver is gone when work failed.
+                    if tx.send(r).is_err() || failed {
+                        return;
+                    }
                 }
-            }
+            })
         });
         for i in 0..n {
             let r = rx.recv().map_err(|_| Error::InvalidData("the strip reader stopped".into()))??;
@@ -748,13 +744,13 @@ pub(crate) fn read_ahead_by<R: Send>(
                 self.1.notify_all();
             }
         }
-        // As in [`pipelined`]: the caller's scoped thread limit is thread-local.
-        let limit = crate::par::scoped_thread_limit();
+        // As in [`pipelined`].
+        let settings = crate::par::CallerSettings::capture();
         std::thread::scope(|s| {
             let (tx, rx) = std::sync::mpsc::channel();
             for _ in 0..ahead.min(n) {
                 let tx = tx.clone();
-                let (state, turn, read) = (&state, &turn, &read);
+                let (state, turn, read, settings) = (&state, &turn, &read, &settings);
                 s.spawn(move || {
                     let _stop = Stop(state, turn);
                     loop {
@@ -770,10 +766,7 @@ pub(crate) fn read_ahead_by<R: Send>(
                             st.next += 1;
                             st.next - 1
                         };
-                        let r = match limit {
-                            Some(limit) => crate::par::with_thread_limit(limit, || read(i)),
-                            None => read(i),
-                        };
+                        let r = settings.run(|| read(i));
                         let failed = r.is_err();
                         // The receiver is gone when work failed.
                         if tx.send((i, r)).is_err() || failed {
@@ -811,34 +804,27 @@ mod tests {
     use crate::ops::{Grid, raster_header};
     use crate::raster::DataType;
 
-    /// The strip reader sees the caller's configuration scopes, as a read on the caller's thread
+    /// The strip readers see the caller's configuration scopes, as a read on the caller's thread
     /// would (a VRT opening its sources as it reads them takes its HTTP headers from them).
     #[test]
-    fn the_strip_reader_takes_the_callers_configuration_scopes() {
+    fn the_strip_readers_take_the_callers_configuration_scopes() {
         const KEY: &str = "TERRIO_TEST_PIPELINED_SCOPE";
-        let mut seen = Vec::new();
-        crate::config::with_options(&[(KEY, "caller")], || {
-            pipelined(
-                3,
-                |_| Ok(crate::config::get(KEY)),
-                |_, v| {
-                    seen.push(v);
-                    Ok(())
-                },
-            )
-        })
-        .unwrap();
-        assert_eq!(seen, vec![Some("caller".to_string()); 3]);
-        // Outside the scope, the reader sees none.
-        pipelined(
-            1,
-            |_| Ok(crate::config::get(KEY)),
-            |_, v| {
-                assert_eq!(v, None);
+        let seen = |ahead: bool| {
+            let mut seen = Vec::new();
+            let read = |_| Ok(crate::config::get(KEY));
+            let push = |_, v| {
+                seen.push(v);
                 Ok(())
-            },
-        )
-        .unwrap();
+            };
+            if ahead { read_ahead(3, read, push) } else { pipelined(3, read, push) }.unwrap();
+            seen
+        };
+        for ahead in [false, true] {
+            let scoped = crate::config::with_options(&[(KEY, "caller")], || seen(ahead));
+            assert_eq!(scoped, vec![Some("caller".to_string()); 3], "{ahead}");
+            // Outside the scope, the readers see none.
+            assert_eq!(seen(ahead), vec![None; 3], "{ahead}");
+        }
     }
 
     /// Strips are about 64 MB of values, a sixteenth of the usable memory when that is less (a

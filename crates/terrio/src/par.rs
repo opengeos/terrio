@@ -578,6 +578,32 @@ pub(crate) fn scoped_thread_limit() -> Option<usize> {
     (limit > 0).then_some(limit)
 }
 
+/// What a thread set for its own calls, its thread limit and its configuration scopes (such as the
+/// credentials and HTTP headers of remote files), for a thread that does part of its work: both are
+/// thread-local.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) struct CallerSettings {
+    limit: Option<usize>,
+    options: crate::config::ThreadOptions,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl CallerSettings {
+    /// Those of the calling thread.
+    pub(crate) fn capture() -> Self {
+        Self { limit: scoped_thread_limit(), options: crate::config::ThreadOptions::capture() }
+    }
+
+    /// Runs `f`, on the thread started for the caller, with them.
+    pub(crate) fn run<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _options = self.options.enter();
+        match self.limit {
+            Some(limit) => with_thread_limit(limit, f),
+            None => f(),
+        }
+    }
+}
+
 /// Enters a scoped thread limit on the calling thread and returns an opaque token to pass to
 /// [`exit_thread_limit`]. Shared by [`ScopedLimitGuard`] and language bindings implementing
 /// context managers.
