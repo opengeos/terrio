@@ -5113,7 +5113,8 @@ objects are the files of the local store, byte for byte, each sent once after on
 documents last, and the store reads back with the same pixels. It also checks an upload answered 503
 (sent again) and 403 (the write fails, warns of the objects left, and the store does not open), a
 chunk written again with nodata (deleted), and the refusals: a prefix that is not empty or not
-listed, and overviews. No real S3 or Azure service is written to.
+listed. Overviews are written too, from the chunks sent: no metadata document is requested. No real S3
+or Azure service is written to.
 
 Existing multidimensional snapshot and NetCDF reader tests remain required: they cover native
 numeric and compound attribute snapshots (the latter use the compatible buffered encoder),

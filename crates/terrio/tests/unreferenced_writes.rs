@@ -9,6 +9,11 @@ use terrio::{DataType, Raster, RasterConfig, RasterDataset, RasterWriteOptions};
 const GEOJP2: [u8; 16] = [0xb1, 0x4b, 0xf8, 0xbd, 0x08, 0x3d, 0x4b, 0x43, 0xa5, 0xae, 0x8c, 0xd7, 0xd5, 0xa6, 0xce, 0x03];
 const EXTENSIONS: [&str; 4] = ["jp2", "png", "jpg", "webp"];
 
+/// The extensions of `extensions` this build writes: WebP needs the `webp` feature.
+fn built<const N: usize>(extensions: [&'static str; N]) -> Vec<&'static str> {
+    extensions.into_iter().filter(|ext| cfg!(feature = "webp") || *ext != "webp").collect()
+}
+
 /// Three Byte bands of 32 x 24 on the unit-pixel grid of a raster without a geotransform, with
 /// an EPSG CRS or none.
 fn raster(epsg: Option<u32>) -> RasterDataset {
@@ -72,7 +77,7 @@ fn write(ds: &RasterDataset, ext: &str, options: &RasterWriteOptions) -> (tempfi
 
 #[test]
 fn a_raster_without_a_geotransform_or_a_crs_is_written_without_georeferencing() {
-    for ext in EXTENSIONS {
+    for ext in built(EXTENSIONS) {
         let (dir, path) = write(&raster(None), ext, &unreferenced());
         assert_eq!(files(dir.path()), [format!("a.{ext}")], "{ext}");
         if ext == "jp2" {
@@ -87,7 +92,7 @@ fn a_raster_without_a_geotransform_or_a_crs_is_written_without_georeferencing() 
 
 #[test]
 fn a_crs_without_a_geotransform_and_a_georeferenced_raster_are_written_as_before() {
-    for ext in EXTENSIONS {
+    for ext in built(EXTENSIONS) {
         for (ds, options) in [(raster(Some(32611)), unreferenced()), (raster(None), RasterWriteOptions::default())] {
             let (dir, path) = write(&ds, ext, &options);
             let names = files(dir.path());
@@ -105,7 +110,7 @@ fn a_crs_without_a_geotransform_and_a_georeferenced_raster_are_written_as_before
 /// it would georeference the new image.
 #[test]
 fn a_world_file_of_an_earlier_write_is_removed() {
-    for ext in ["png", "jpg", "webp"] {
+    for ext in built(["png", "jpg", "webp"]) {
         let (dir, path) = write(&raster(None), ext, &RasterWriteOptions::default());
         assert!(dir.path().join("a.wld").exists(), "{ext}");
         terrio::write_raster_dataset(&raster(None), &path, &unreferenced()).unwrap();
@@ -118,7 +123,7 @@ fn a_world_file_of_an_earlier_write_is_removed() {
 #[test]
 fn a_crs_sidecar_of_an_earlier_write_is_removed() {
     let mut readings = Vec::new();
-    for ext in ["png", "jpg", "webp"] {
+    for ext in built(["png", "jpg", "webp"]) {
         let (dir, path) = write(&raster(Some(32611)), ext, &RasterWriteOptions::default());
         let sidecar = format!("a.{ext}.aux.xml");
         assert_eq!(files(dir.path()), [format!("a.{ext}"), sidecar.clone(), "a.wld".into()], "{ext}");
@@ -128,7 +133,7 @@ fn a_crs_sidecar_of_an_earlier_write_is_removed() {
         readings.push((ext, back.epsg, back.is_unknown(), files(dir.path())));
     }
     let unreferenced = |ext: &'static str| (ext, None, true, vec![format!("a.{ext}")]);
-    assert_eq!(readings, [unreferenced("png"), unreferenced("jpg"), unreferenced("webp")]);
+    assert_eq!(readings, built(["png", "jpg", "webp"]).into_iter().map(unreferenced).collect::<Vec<_>>());
 }
 
 /// So does a JPEG 2000 file written over one whose sidecar holds a nodata value, without one of
@@ -150,7 +155,7 @@ fn a_nodata_sidecar_of_an_earlier_write_is_removed() {
 /// being read as the new image's.
 #[test]
 fn a_sidecar_that_cannot_be_removed_fails_the_write() {
-    for ext in ["png", "jpg", "webp", "jp2"] {
+    for ext in built(["png", "jpg", "webp", "jp2"]) {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join(format!("a.{ext}.aux.xml"))).unwrap();
         let path = dir.path().join(format!("a.{ext}"));
@@ -163,7 +168,7 @@ fn a_sidecar_that_cannot_be_removed_fails_the_write() {
 /// A world file that cannot be removed reports failure after the image is written.
 #[test]
 fn a_world_file_that_cannot_be_removed_reports_failure() {
-    for ext in ["png", "jpg", "webp"] {
+    for ext in built(["png", "jpg", "webp"]) {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("a.wld")).unwrap();
         let path = dir.path().join(format!("a.{ext}"));
@@ -190,7 +195,7 @@ fn bytes_of_an_unreferenced_raster_hold_the_image_alone() {
 /// Failure to write the image must not remove an existing shared world file.
 #[test]
 fn a_failed_image_write_preserves_the_world_file() {
-    for ext in ["png", "jpg", "webp"] {
+    for ext in built(["png", "jpg", "webp"]) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(format!("a.{ext}"));
         std::fs::create_dir(&path).unwrap();
@@ -204,7 +209,7 @@ fn a_failed_image_write_preserves_the_world_file() {
 /// GEOREFERENCED keeps the existing GeoTIFF last-match precedence across output formats.
 #[test]
 fn the_last_georeferenced_option_wins() {
-    for ext in ["jp2", "png", "jpg", "webp", "tif"] {
+    for ext in built(["jp2", "png", "jpg", "webp", "tif"]) {
         for (first, second, expected) in [("NO", "YES", true), ("YES", "NO", false)] {
             let options = RasterWriteOptions {
                 creation_options: vec![("GEOREFERENCED".into(), first.into()), ("georeferenced".into(), second.into())],
@@ -233,7 +238,7 @@ fn whole_read_translation_preserves_an_absent_geotransform() {
         let options = if referenced { RasterWriteOptions::default() } else { unreferenced() };
         terrio::write_raster_dataset(&raster(None), src.to_str().unwrap(), &options).unwrap();
         let source = format!("GDAL:{}", src.display());
-        for ext in ["jp2", "png", "jpg", "webp", "tif"] {
+        for ext in built(["jp2", "png", "jpg", "webp", "tif"]) {
             let path = dir.path().join(format!("out-{referenced}.{ext}"));
             translate_path_to_file(
                 &source,
@@ -279,7 +284,7 @@ fn xyz_rewrite_removes_stale_pam_crs() {
 
 #[test]
 fn image_and_tiff_readers_report_stored_transform_presence() {
-    for ext in ["png", "jpg", "webp", "tif"] {
+    for ext in built(["png", "jpg", "webp", "tif"]) {
         for referenced in [false, true] {
             let options = if referenced { RasterWriteOptions::default() } else { unreferenced() };
             let (_dir, path) = write(&raster(None), ext, &options);

@@ -65,25 +65,31 @@ fn encoding(blob: &[u8]) -> Option<Encoding> {
     }
 }
 
-fn image_dimensions(blob: &[u8], encoding: &Encoding) -> std::result::Result<(u32, u32), String> {
+/// The dimensions a tile's header declares. A header that cannot be read is `InvalidData`; a WebP
+/// tile in a build without the `webp` feature is `Unsupported`: the check could not be made.
+fn image_dimensions(blob: &[u8], encoding: &Encoding) -> Result<(u32, u32)> {
+    let bad = |e: &dyn std::fmt::Display| Error::InvalidData(e.to_string());
     let input = std::io::Cursor::new(blob);
     match encoding {
         Encoding::Png => {
-            let reader = png::Decoder::new(input).read_info().map_err(|e| e.to_string())?;
+            let reader = png::Decoder::new(input).read_info().map_err(|e| bad(&e))?;
             Ok((reader.info().width, reader.info().height))
         }
         Encoding::Jpeg => {
             let mut reader = jpeg_decoder::Decoder::new(input);
-            reader.read_info().map_err(|e| e.to_string())?;
-            let info = reader.info().ok_or_else(|| "missing JPEG frame information".to_string())?;
+            reader.read_info().map_err(|e| bad(&e))?;
+            let info = reader.info().ok_or_else(|| bad(&"missing JPEG frame information"))?;
             Ok((u32::from(info.width), u32::from(info.height)))
         }
-        Encoding::Webp => Ok(image_webp::WebPDecoder::new(input).map_err(|e| e.to_string())?.dimensions()),
+        #[cfg(feature = "webp")]
+        Encoding::Webp => Ok(image_webp::WebPDecoder::new(input).map_err(|e| bad(&e))?.dimensions()),
+        #[cfg(not(feature = "webp"))]
+        Encoding::Webp => Err(Error::Unsupported("WebP tile dimensions: built without the `webp` feature".into())),
         Encoding::Tiff => tiff::decoder::Decoder::new(input)
-            .map_err(|e| e.to_string())?
+            .map_err(|e| bad(&e))?
             .with_limits(crate::cog::TiffReadLimits::default().tiff())
             .dimensions()
-            .map_err(|e| e.to_string()),
+            .map_err(|e| bad(&e)),
     }
 }
 
@@ -344,6 +350,11 @@ impl Checker {
                                 pyramid.name, matrix.tile_width, matrix.tile_height
                             ),
                         ),
+                        // A check this build cannot make leaves the report incomplete, not invalid.
+                        Err(error @ Error::Unsupported(_)) => self.report.failure(error),
+                        Err(Error::InvalidData(error)) => {
+                            self.report.require(false, 19, format!("{}: invalid tile image header: {error}", pyramid.name))
+                        }
                         Err(error) => self.report.require(false, 19, format!("{}: invalid tile image header: {error}", pyramid.name)),
                     }
                 }
@@ -387,9 +398,27 @@ mod tests {
         let mut jpeg = Vec::new();
         jpeg_encoder::Encoder::new(&mut jpeg, 75).encode(&[255, 0, 0], 1, 1, jpeg_encoder::ColorType::Rgb).unwrap();
         assert_eq!(image_dimensions(&jpeg, &Encoding::Jpeg).unwrap(), (1, 1));
-        let mut webp = Vec::new();
-        image_webp::WebPEncoder::new(&mut webp).encode(&[255, 0, 0], 1, 1, image_webp::ColorType::Rgb8).unwrap();
-        assert_eq!(image_dimensions(&webp, &Encoding::Webp).unwrap(), (1, 1));
+        #[cfg(feature = "webp")]
+        {
+            let mut webp = Vec::new();
+            image_webp::WebPEncoder::new(&mut webp).encode(&[255, 0, 0], 1, 1, image_webp::ColorType::Rgb8).unwrap();
+            assert_eq!(image_dimensions(&webp, &Encoding::Webp).unwrap(), (1, 1));
+        }
+    }
+
+    /// Without the `webp` feature, a WebP tile's dimensions are a check left unmade: the report
+    /// is incomplete rather than the tile invalid.
+    #[cfg(not(feature = "webp"))]
+    #[test]
+    fn webp_tile_dimensions_are_unsupported_by_a_build_without_webp() {
+        use super::*;
+        let webp = b"RIFF\x1a\0\0\0WEBPVP8L\x0d\0\0\0\x2f\0\0\0\x10\x07\x10\x11\x11\x88\x88\xfe\x07\0";
+        let error = image_dimensions(webp, &Encoding::Webp).unwrap_err();
+        assert!(matches!(error, Error::Unsupported(_)), "{error}");
+        let mut report = super::super::CoreReport::default();
+        report.failure(error);
+        assert!(report.errors.is_empty());
+        assert_eq!(report.unsupported_checks.len(), 1);
     }
     use super::*;
 

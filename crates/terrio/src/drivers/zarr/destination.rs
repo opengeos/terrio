@@ -213,11 +213,36 @@ impl Destination {
         ));
     }
 
-    /// The array or group there, to read.
-    pub(super) fn reader(&self) -> Result<zarr_store::Node> {
+    /// The array there, to read; in an object store, described by its metadata among the `documents` to send.
+    #[cfg_attr(not(remote), allow(unused_variables))]
+    pub(super) fn reader(&self, documents: &[(Self, Vec<u8>)]) -> Result<zarr_store::Node> {
         match self {
             Self::Local(p) => Ok(zarr_store::Node::local(p)),
-            Self::Remote { .. } => Err(Error::Unsupported("a Zarr store written to an object store is not read back".into())),
+            #[cfg(remote)]
+            Self::Remote { node, .. } => {
+                let mut held = std::collections::HashMap::new();
+                for name in [".zarray", ".zattrs", "zarr.json"] {
+                    let file = node.join(name)?;
+                    let document = documents.iter().find(|(d, _)| matches!(d, Self::Remote { node, .. } if *node == file));
+                    if let Some((_, bytes)) = document {
+                        held.insert(name.to_string(), serde_json::from_slice(bytes).map_err(|e| Error::InvalidData(e.to_string()))?);
+                    }
+                }
+                zarr_store::Node::unpublished(node, held)
+            }
+            #[cfg(not(remote))]
+            Self::Remote { .. } => Err(Error::Unsupported("remote locations need the `remote` feature".into())),
+        }
+    }
+
+    /// Runs `f` with the options (credentials, endpoint) of the thread that created the writer.
+    pub(super) fn with_options<T>(&self, f: impl FnOnce() -> T) -> T {
+        match self {
+            Self::Local(_) => f(),
+            Self::Remote { writer, .. } => {
+                let options = locked(writer).options.clone();
+                with_thread_options(options, f)
+            }
         }
     }
 }
@@ -449,7 +474,12 @@ mod remote_tests {
             for (format, shard) in [("ZARR_V2", ""), ("ZARR_V3", ""), ("ZARR_V3", "32")] {
                 for compress in ["NONE", "ZSTD", "BLOSC"] {
                     for (bands, block) in [(1, "16,16"), (3, "1,16,16")] {
-                        for (convention, layout) in [("GDAL", "GDAL"), ("CF", "GDAL"), ("SPATIAL_PROJ", "LEVEL_GROUPS")] {
+                        for (convention, layout, levels) in [
+                            ("GDAL", "GDAL", "NONE"),
+                            ("CF", "GDAL", "2,4"),
+                            ("SPATIAL_PROJ", "LEVEL_GROUPS", "NONE"),
+                            ("SPATIAL_PROJ", "LEVEL_GROUPS", "2,4"),
+                        ] {
                             let o = options(&[
                                 ("FORMAT", format),
                                 ("SHARD_SIZE", shard),
@@ -457,8 +487,10 @@ mod remote_tests {
                                 ("BLOCKSIZE", block),
                                 ("GEOREFERENCING_CONVENTION", convention),
                                 ("MULTISCALES_LAYOUT", layout),
+                                ("OVERVIEW_LEVELS", levels),
+                                ("OVERVIEW_RESAMPLING", "AVERAGE"),
                             ]);
-                            let what = format!("{format} {shard} {compress} {bands} {convention} {layout}");
+                            let what = format!("{format} {shard} {compress} {bands} {convention} {layout} {levels}");
                             let source = raster(bands);
                             let local = dir.path().join(format!("{n}/dem.zarr"));
                             std::fs::create_dir(local.parent().unwrap()).unwrap();
@@ -493,10 +525,12 @@ mod remote_tests {
                                 let written: Files = written.into_iter().filter(|(k, _)| k.starts_with(&format!("{root}/"))).collect();
                                 assert_eq!(written.keys().collect::<Vec<_>>(), expected.keys().collect::<Vec<_>>(), "{what}");
                                 assert!(written == expected, "{what}: other bytes");
-                                // One listing, then the uploads.
+                                // One listing, then the uploads, and the chunks overviews are computed from read back.
                                 assert!(requests[0].0 == "GET" && requests[0].1.contains("list-type=2"), "{what}: {:?}", requests[0]);
-                                assert!(requests[1..].iter().all(|(method, _)| method == "PUT"), "{what}: {requests:?}");
-                                assert_eq!(requests.len() - 1, expected.len(), "{what}: each once");
+                                let (sent, read): (Vec<_>, Vec<_>) = requests[1..].iter().partition(|(method, _)| method == "PUT");
+                                assert_eq!(sent.len(), expected.len(), "{what}: each once");
+                                assert!(read.iter().all(|(method, path)| method == "GET" && !is_document(path)), "{what}: {read:?}");
+                                assert_eq!(!read.is_empty(), blocks && levels != "NONE", "{what}: {read:?}");
                                 let first = requests[1..].iter().position(|(_, path)| is_document(path)).unwrap();
                                 assert!(requests[1 + first..].iter().all(|(_, path)| is_document(path)), "{what}: {requests:?}");
                                 let last = format!("{root}/{}", if format == "ZARR_V2" { ".zmetadata" } else { "zarr.json" });
@@ -512,7 +546,7 @@ mod remote_tests {
         });
     }
 
-    /// A file converted to an S3 store, through the strips `terrio convert` and `translate` write.
+    /// A file converted to an S3 store with its overviews, through the strips `terrio convert` and `translate` write.
     #[test]
     fn a_file_is_converted_to_an_s3_store() {
         with_bucket(|_| {
@@ -525,10 +559,12 @@ mod remote_tests {
                 &Default::default(),
                 crate::ops::overview::OverviewSelection::None,
                 "/vsis3/bucket/out.zarr",
-                &options(&[]),
+                &options(&[("OVERVIEW_LEVELS", "2")]),
             )
             .unwrap();
             assert_eq!(samples(&crate::open_raster("s3://bucket/out.zarr").unwrap()), samples(&raster(3)));
+            let level = crate::open_raster("s3://bucket/out.zarr/ovr_2x/out").unwrap();
+            assert_eq!((level.raster.cols, level.raster.rows, level.raster.bands), (35, 25, 3));
         });
     }
 
@@ -634,10 +670,9 @@ mod remote_tests {
         });
     }
 
-    /// Refused before anything is sent: a prefix that holds objects, one that cannot be listed, and
-    /// overviews.
+    /// Refused before anything is sent: a prefix that holds objects, and one that cannot be listed.
     #[test]
-    fn a_store_is_written_only_to_an_empty_prefix_without_overviews() {
+    fn a_store_is_written_only_to_an_empty_prefix() {
         with_bucket(|bucket| {
             bucket.lock().unwrap().objects.insert("/bucket/full.zarr/c/0/0".into(), vec![1]);
             let refused = |url: &str, o: &RasterWriteOptions, reason: &str| {
@@ -647,7 +682,6 @@ mod remote_tests {
                 }
             };
             refused("s3://bucket/full.zarr", &options(&[]), "s3://bucket/full.zarr already exists");
-            refused("s3://bucket/new.zarr", &options(&[("OVERVIEW_LEVELS", "2")]), "local Zarr stores only");
             bucket.lock().unwrap().unlisted = true;
             refused("s3://bucket/new.zarr", &options(&[]), "cannot be listed");
             assert!(bucket.lock().unwrap().requests.iter().all(|(method, _)| method == "GET"));
@@ -688,6 +722,9 @@ mod remote_tests {
             "https://account.blob.core.windows.net/container/x.zarr#part",
             "https://account.blob.core.windows.net/container/x.zarr?sig=SECRET#part",
             "https://user:SECRET@account.blob.core.windows.net/container/x.zarr",
+            "https://account.blob.core.windows.net/container/x%3Fy.zarr",
+            "https://account.blob.core.windows.net/container/x%23y.zarr",
+            "http://account.blob.core.windows.net/container/x.zarr?sig=SECRET",
         ] {
             assert!(!Destination::new(Path::new(name)).is_remote(), "{name}");
         }

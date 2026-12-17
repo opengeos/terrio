@@ -280,12 +280,13 @@ The objects are the files of the store written to disk with the same options. Ch
 are sent as they are compressed, up to 32 at once, and the metadata documents last, once every
 chunk is there: a store that opens holds all its pixels (a Zarr v2 store may lack its `.zmetadata`
 if the write stopped just before it). The prefix must be empty, which one listing request checks,
-so the credentials must allow listing. A failed write leaves the objects it sent, with a warning:
-delete them (`terrio vsi delete -r`) before writing there again. Overviews (`OVERVIEW_LEVELS`) are
-refused, as are the other locations (`https://` names other than Azure Blob Storage's, and `gs://`:
-Google Cloud Storage is written as `s3://` with `AWS_S3_ENDPOINT=https://storage.googleapis.com`
-and HMAC keys) and the other formats, whose outputs are local
-([`terrio vsi copy`](cli.md#vsi) uploads them).
+so the credentials must allow listing, and reading when overviews are computed. A failed write
+leaves the objects it sent, with a warning: delete them (`terrio vsi delete -r`) before writing
+there again. Overviews (`--co OVERVIEW_LEVELS=AUTO`) are computed from the level above, whose
+chunks are read back from the store unless the raster is in memory. The other locations are refused
+(`https://` names other than Azure Blob Storage's, and `gs://`: Google Cloud Storage is written as
+`s3://` with `AWS_S3_ENDPOINT=https://storage.googleapis.com` and HMAC keys), as are the other
+formats, whose outputs are local ([`terrio vsi copy`](cli.md#vsi) uploads them).
 
 ## STAC
 

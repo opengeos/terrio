@@ -988,6 +988,20 @@ def _normalized_chunks(
     return tuple(norm)
 
 
+def _method(resampling: Resampling | str) -> Resampling:
+    """A resampling method from its name or value.
+
+    Raises:
+        ValueError: If `terrio.rio.warp` does not support it.
+    """
+    if isinstance(resampling, str):
+        resampling = convert_str_to_resampling(resampling)
+    method = Resampling(resampling)
+    if method not in _WARP_NAMES:
+        raise ValueError(f"resampling {method.name!r} is not supported")
+    return method
+
+
 def _pixel_size(resolution: Any) -> tuple[float, float]:
     """A resolution as a pixel's (width, height).
 
@@ -1012,7 +1026,7 @@ def open_stac(
     crs: Any = None,
     dst_crs: Any = None,
     resolution: float | Sequence[float] | None = None,
-    resampling: Resampling | str = Resampling.nearest,
+    resampling: Resampling | str | Mapping[str, Resampling | str] = Resampling.nearest,
     merge_days: bool = False,
     chunks: Any = True,
     masked: bool = False,
@@ -1059,15 +1073,15 @@ def open_stac(
             `terrio.rio.warp.reproject` gives for the whole file (with its default sampling: they
             do not depend on the chunks, whatever `TERRIO_WARP_GRID`).
         resolution: The pixel size in the cube's CRS, a number or `(x, y)`: by default the finest
-            of the assets, whose files are then read as they are. With another one, the cube's
-            pixel edges are at whole multiples
+            of the assets (of the items in `dst_crs`, when it is given), whose files are then read
+            as they are. With another one, the cube's pixel edges are at whole multiples
             of it, and each file is resampled from its coarsest overview whose pixels are not
             larger (by over a tenth of a full-resolution pixel: `gdalwarp`'s rule), or from its
             full resolution when it has none.
         resampling: How items in other CRSs, assets of larger pixels, and all at another
-            `resolution`, are resampled (a name or a `terrio.rio.enums.Resampling`). It is one
-            method for every asset: classes such as `scl` need `nearest`, the default, or a call
-            of their own. `sum` reads no overview.
+            `resolution`, are resampled (a name or a `terrio.rio.enums.Resampling`), or a dict of
+            one per asset, with `"*"` for the others (default: nearest): `{"scl": "nearest", "*":
+            "bilinear"}` keeps the classes of `scl`. `sum` reads no overview.
         merge_days: Make one time step of the items of each day, such as the tiles of one
             satellite pass: the solar day at the cube's centre, which a pass near midnight UTC
             does not split. Each pixel is the first valid one, from the items in the cube's CRS,
@@ -1106,11 +1120,8 @@ def open_stac(
     from dask.base import tokenize
 
     masked = masked or mask_and_scale
-    if isinstance(resampling, str):
-        resampling = convert_str_to_resampling(resampling)
-    method = Resampling(resampling)
-    if method not in _WARP_NAMES:
-        raise ValueError(f"resampling {method.name!r} is not supported")
+    given = resampling if isinstance(resampling, Mapping) else {"*": resampling}
+    by_key = {key: _method(value) for key, value in given.items()}
     if dst_crs is not None:
         dst_crs = crs_from_user_input(dst_crs)
     dicts = _item_dicts(items)
@@ -1128,6 +1139,10 @@ def open_stac(
             raise NoDataInBounds("no item's footprint touches the geometry")
     # Of the items kept: a dropped item needs no asset.
     names = _asset_names(dicts, assets)
+    if unknown := sorted(by_key.keys() - {*names, "*"}, key=str):
+        raise ValueError(f"resampling is given for assets that are not read: {unknown}")
+    rest = by_key.get("*", Resampling.nearest)
+    methods = {name: by_key.get(name, rest) for name in names}
     records = [
         _Item(
             id=str(d.get("id")),
@@ -1194,7 +1209,7 @@ def open_stac(
 
     # How far around each reprojected entry the method takes pixels from it.
     reach = {
-        (i, name): _reach(ref, entry) if method not in _POINT_METHODS else 0.0
+        (i, name): _reach(ref, entry) if methods[name] not in _POINT_METHODS else 0.0
         for i, rec in enumerate(records)
         for name, entry in rec.entries.items()
         if (i, name) not in lattice
@@ -1265,7 +1280,7 @@ def open_stac(
     shape = (len(steps), row1 - row0, col1 - col0)
 
     # One file per asset is opened for its type, nodata and tiles (a header read): the earliest
-    # item's that is read as it is, when there is one.
+    # item's in the cube's CRS, when there is one.
     lead = {n: next((i for i in keep if (i, n) in lattice), keep[0]) for n in names}
     first = {n: records[i].entries[n] for n, i in lead.items()}
     _open_all_for_metadata(first)
@@ -1309,7 +1324,7 @@ def open_stac(
             top, bottom, left, right = box or (row0, row1, col0, col1)
             parts.append((pool, top - row0, left - col0, bottom - top, right - left))
             # A sum counts every pixel: it takes none from an overview.
-            choose = resampled and method != Resampling.sum
+            choose = resampled and methods[name] != Resampling.sum
             ratios.append(_ratios(ref, entry) if choose else None)
             if (i, name) in stored:
                 warps.append(None)
@@ -1325,7 +1340,7 @@ def open_stac(
                 src_crs=_crs_text(entry.crs),
                 dst_crs=_crs_text(ref.crs),
                 dst_transform=transform.to_gdal(),
-                resampling=_WARP_NAMES[method],
+                resampling=_WARP_NAMES[methods[name]],
                 error_threshold=0.125,
                 dtype=_gdal_typename(dtype.name),
                 src_nodata=(_nodata(entry, dtype, src.nodata),),

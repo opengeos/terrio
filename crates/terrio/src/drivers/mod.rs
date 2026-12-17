@@ -61,6 +61,7 @@ pub(crate) mod sqlite_repack;
 pub(crate) mod surfer_legacy;
 mod tiff_lzw;
 pub(crate) mod vector;
+#[cfg(feature = "webp")]
 pub(crate) mod webp;
 pub(crate) mod wkt;
 pub(crate) mod world_file;
@@ -131,6 +132,7 @@ fn read_own(path: &str) -> Option<Result<RasterDataset>> {
         RasterDriver::PNG => png::read(p),
         RasterDriver::JPEG => jpeg::read(p),
         RasterDriver::GTiff if by_extension.is_none() => crate::geotiff::read_geotiff(p),
+        #[cfg(feature = "webp")]
         RasterDriver::WEBP => webp::read(p),
         #[cfg(feature = "jp2")]
         RasterDriver::JP2 => jp2::read(p),
@@ -614,6 +616,7 @@ pub(crate) fn write(
             co.warn_unknown(driver.name());
             jpeg::write(r, p, quality, georeferenced, &options.band_metadata)
         }
+        #[cfg(feature = "webp")]
         RasterDriver::WEBP => {
             co.allow(&["QUALITY", "LOSSLESS", "EXACT"]);
             co.warn_unknown(driver.name());
@@ -1015,5 +1018,27 @@ mod content_allow_list_tests {
         let csf = RasterDriver::for_extension("p.map").unwrap().name();
         assert_refused(&[open("GeoJSON")], csf, "a CSF raster named p.geojson");
         assert_eq!(open(&format!("GeoJSON,{csf}")), Ok(csf));
+    }
+}
+
+/// A build without the `webp` feature names it for WebP files, read from a path or from memory,
+/// and for WebP writes.
+#[cfg(all(test, not(feature = "webp"), not(target_family = "wasm")))]
+mod webp_disabled_tests {
+    #[test]
+    fn webp_files_are_refused_by_a_build_without_webp() {
+        let disabled = |e: crate::Error| assert!(e.to_string().contains("built without the `webp` feature"), "{e}");
+        // The header of a 1 x 1 lossless WebP: refused before it is decoded.
+        let bytes = b"RIFF\x1a\0\0\0WEBPVP8L\x0d\0\0\0\x2f\0\0\0\x10\x07\x10\x11\x11\x88\x88\xfe\x07\0".to_vec();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.webp");
+        std::fs::write(&path, &bytes).unwrap();
+        disabled(crate::open_raster(path.to_str().unwrap()).unwrap_err());
+        disabled(crate::memory::open_raster_bytes(bytes, "x.webp").unwrap_err());
+        let config = crate::RasterConfig { cols: 1, rows: 1, bands: 3, data_type: crate::DataType::U8, ..Default::default() };
+        let raster = crate::Raster::from_data(config, vec![0.0; 3]).unwrap();
+        let out = dir.path().join("out.webp");
+        disabled(crate::write_raster(&raster, out.to_str().unwrap(), &Default::default()).unwrap_err());
+        assert!(!out.exists());
     }
 }

@@ -448,7 +448,7 @@ Command-group progress:
       Daymet on Azure
       (`scripts/compare_remote_zarr.py`); remote groups without consolidated metadata listed
       through the object store's listing (S3 and S3-compatible, Google Cloud Storage, Azure); rasters
-      written to S3 and Azure, without overviews; and a group's arrays listed as GDAL's
+      written to S3 and Azure; and a group's arrays listed as GDAL's
       subdatasets, identical to `gdalinfo` on an OME-Zarr image of EBI's S3 and on CMIP6 on GCS;
       arrays of more than three dimensions read with their
       other dimensions as bands, as GDAL reads them, identical to GDAL on CMIP6's 4D air

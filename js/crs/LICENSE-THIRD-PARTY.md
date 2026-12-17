@@ -11,8 +11,8 @@ js/crs/LICENSE-THIRD-PARTY.md`, from `about.toml`.
 
 ## Overview
 
-- Apache License 2.0 (47)
-- MIT License (16)
+- Apache License 2.0 (46)
+- MIT License (15)
 - BSD Zero Clause License (1)
 - Unicode License v3 (1)
 
@@ -1614,7 +1614,6 @@ Used by:
 
 - [fearless_simd 1.2.0](https://github.com/linebender/fearless_simd)
 - [half 2.7.1](https://github.com/VoidStarKat/half-rs)
-- [image-webp 0.2.5](https://github.com/image-rs/image-webp)
 - [itoa 1.0.18](https://github.com/dtolnay/itoa)
 - [miniz_oxide 0.9.1](https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide)
 - [pin-project-lite 0.2.19](https://github.com/taiki-e/pin-project-lite)
@@ -1994,7 +1993,6 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [byteorder-lite 0.1.0](https://github.com/image-rs/byteorder-lite)
 - [memchr 2.8.4](https://github.com/BurntSushi/memchr)
 
 ```text

@@ -660,6 +660,25 @@ impl Node {
         Ok(node)
     }
 
+    /// The array at `array` of an object store whose metadata `documents` (by file name) are not sent yet:
+    /// they are not requested, only its chunks are.
+    #[cfg(remote)]
+    pub(crate) fn unpublished(array: &crate::vsi::Node, documents: HashMap<String, Value>) -> Result<Node> {
+        use crate::vsi::Node as Object;
+        let base = match array {
+            Object::S3 { bucket, key } => RemoteBase::S3 { bucket: bucket.clone(), prefix: key.clone() },
+            Object::Url { base, query } => {
+                let query = if query.is_empty() { String::new() } else { format!("?{query}") };
+                RemoteBase::Url { prefix: base.clone(), query }
+            }
+            _ => return Err(crate::Error::InvalidArgument("not a remote location".into())),
+        };
+        let fetcher = Box::new(crate::http::ObjectFetcher::of_written_objects());
+        let mut store = Store::new(Backend::Remote { base, fetcher }, array.shown());
+        store.consolidated = Some(documents);
+        Ok(Node { store: Arc::new(store), key: String::new() })
+    }
+
     /// Whether the store has consolidated metadata or the node a metadata document.
     fn has_metadata(&self) -> Result<bool> {
         let mut found = self.store.consolidated.is_some();
@@ -872,6 +891,49 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The chunks of an array being written to Azure are read back where they are sent, with the SAS token.
+    #[cfg(remote)]
+    #[test]
+    fn an_unpublished_array_is_read_where_its_chunks_are_sent() {
+        let sas = [("AZURE_STORAGE_ACCOUNT", "account"), ("AZURE_STORAGE_SAS_TOKEN", "sv=1&sig=SECRET")];
+        crate::config::with_options(&sas, || {
+            let array = crate::vsi::Node::writable_prefix("az://container/x.zarr").unwrap().join("x").unwrap();
+            let documents = HashMap::from([("zarr.json".to_string(), serde_json::json!({"node_type": "array"}))]);
+            let node = Node::unpublished(&array, documents).unwrap();
+            let Backend::Remote { base, .. } = &node.store.backend else { panic!("a remote store") };
+            let url = "https://account.blob.core.windows.net/container/x.zarr/x/c/0/0?sv=1&sig=SECRET";
+            assert_eq!(remote_object(base, "c/0/0"), crate::http::Remote::Url(url.into()));
+            assert_eq!(node.json("zarr.json").unwrap().unwrap()["node_type"], "array");
+            assert_eq!(node.json(".zarray").unwrap(), None);
+            assert!(!node.display().contains("SECRET"));
+        });
+    }
+
+    /// A chunk of an array being written that the store refuses to give back is an error, not a chunk of nodata;
+    /// one it does not have is missing.
+    #[cfg(remote)]
+    #[test]
+    fn a_denied_chunk_of_an_unpublished_array_is_an_error() {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let array = crate::vsi::Node::Url {
+            base: format!("http://{}/container/x", server.local_addr().unwrap()),
+            query: "sp=wl&sig=SECRET".into(),
+        };
+        let answers = std::thread::spawn(move || {
+            for status in ["403 Forbidden", "404 Not Found"] {
+                let (mut stream, _) = server.accept().unwrap();
+                let _ = stream.read(&mut [0; 4096]).unwrap();
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            }
+        });
+        let node = Node::unpublished(&array, HashMap::new()).unwrap();
+        let denied = node.get("c/0/0", Range::Whole).unwrap_err().to_string();
+        assert!(denied.contains("403") && denied.contains("allow reading") && !denied.contains("SECRET"), "{denied}");
+        assert_eq!(node.get("c/0/1", Range::Whole).unwrap(), None);
+        answers.join().unwrap();
+    }
 
     /// A missing file or one that cannot be read has no stamp, so nothing is kept from it or placed
     /// for it; a settled one has a stamp that changes with its times and size.

@@ -1867,6 +1867,8 @@ pub(crate) struct ObjectFetcher {
     /// response showed another.
     expected_validator: std::sync::OnceLock<String>,
     changed: AtomicBool,
+    /// Whether a 403 is an error ([`ObjectFetcher::of_written_objects`]) rather than a missing object.
+    denied_is_error: bool,
 }
 
 impl ObjectFetcher {
@@ -1886,6 +1888,7 @@ impl ObjectFetcher {
             other_key: AtomicBool::new(false),
             expected_validator: std::sync::OnceLock::new(),
             changed: AtomicBool::new(false),
+            denied_is_error: false,
             auth,
             config: crate::config::ThreadOptions::capture(),
         }
@@ -1895,6 +1898,12 @@ impl ObjectFetcher {
     #[cfg(feature = "zarr")]
     pub(crate) fn crossed_origin(&self) -> bool {
         self.crossed_origin.load(Ordering::Relaxed)
+    }
+
+    /// The fetcher of objects this process wrote: a 403 is then an error (an Azure token may allow writing and
+    /// listing but not reading), where a public store answers it for a missing object.
+    pub(crate) fn of_written_objects() -> Self {
+        Self { denied_is_error: true, ..Self::new() }
     }
 
     /// Whether every response this fetcher fetched came from the URL's origin, and with the
@@ -1976,12 +1985,16 @@ impl ObjectFetcher {
     /// Readers that ask for the same range of an object at once, whatever their fetcher (the
     /// threads of a read, or readers of one file, reading windows that share a chunk), send one
     /// request between them, except under a STAC asset read policy, whose consent each read checks,
-    /// and for a fetcher that expects a validator or a cache key.
+    /// and for a fetcher that expects a validator or a cache key, or reads objects it wrote.
     pub(crate) fn get(&self, remote: &Remote, range: ByteRange) -> Result<Option<Vec<u8>>> {
         // Not shared: under a STAC asset read policy (its consent is checked by each read), nor by a
         // fetcher that expects a validator or a cache key (a response of another version, or sent
-        // under other settings, must fail its read or be known to it: its open decides).
-        if crate::stac::AssetReadPolicy::current().is_some() || self.expected_validator.get().is_some() || self.expected_key.get().is_some()
+        // under other settings, must fail its read or be known to it: its open decides), nor by a
+        // fetcher of written objects (a 403 is an error for it alone).
+        if crate::stac::AssetReadPolicy::current().is_some()
+            || self.expected_validator.get().is_some()
+            || self.expected_key.get().is_some()
+            || self.denied_is_error
         {
             return self.get_as(remote, range, FetchKind::Object);
         }
@@ -2153,6 +2166,7 @@ impl ObjectFetcher {
             *known = Some(r.clone());
         }
         match (fetched.status, range) {
+            (403, _) if self.denied_is_error => Err(status_error(&client.url, 403, " (the credentials must allow reading too)")),
             (403 | 404, _) => Ok(None),
             (200 | 206, ByteRange::Whole) => Ok(Some(fetched.data)),
             // A server that ignores ranges sends the whole object: cut the part asked.
@@ -6440,6 +6454,25 @@ pub(crate) mod tests {
         assert_eq!(count.load(Ordering::SeqCst) - opened, 2);
     }
 
+    /// A fetcher of written objects sends its own requests: a 403, an error for it, is a missing
+    /// object for the reader whose response it would share.
+    #[test]
+    fn a_fetcher_of_written_objects_does_not_share_requests() {
+        let _serial = cache_test_guard();
+        let (url, count) = serve(test_data(), Mode::Slow);
+        let (first, second) = (ObjectFetcher::new(), ObjectFetcher::of_written_objects());
+        let remote = Remote::Url(url);
+        let opened = count.load(Ordering::SeqCst);
+        std::thread::scope(|s| {
+            let a = s.spawn(|| first.get(&remote, ByteRange::At(100, 50)).unwrap());
+            wait_for_request(&count, opened);
+            let b = s.spawn(|| second.get(&remote, ByteRange::At(100, 50)).unwrap());
+            assert_eq!(a.join().unwrap().unwrap(), test_data()[100..150]);
+            assert_eq!(b.join().unwrap().unwrap(), test_data()[100..150]);
+        });
+        assert_eq!(count.load(Ordering::SeqCst) - opened, 2);
+    }
+
     /// A read that starts after its object was written, or after the cache was cleared, sends its
     /// own request rather than join one sent before.
     #[test]
@@ -10135,7 +10168,8 @@ pub(crate) mod tests {
             crate::raster::Raster::from_data_native(cfg, crate::raster::RasterData::U8(data)).unwrap()
         };
         let mut files: Vec<(String, Vec<u8>)> = Vec::new();
-        for (name, bands) in [("x.asc", 1), ("x.grd", 1), ("x.gpkg", 1), ("x.nc", 1), ("x.dt1", 1), ("x.webp", 3)] {
+        let written = [("x.asc", 1), ("x.grd", 1), ("x.gpkg", 1), ("x.nc", 1), ("x.dt1", 1), ("x.webp", 3)];
+        for (name, bands) in written.into_iter().filter(|(name, _)| cfg!(feature = "webp") || !name.ends_with(".webp")) {
             let path = dir.path().join(name);
             crate::write_raster(&raster(bands), path.to_str().unwrap(), &Default::default()).unwrap();
             files.push((name.to_string(), std::fs::read(&path).unwrap()));
