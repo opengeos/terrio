@@ -15089,8 +15089,9 @@ mod tests {
     /// instead of `0`, so the centre tap divides two `O(1e-16)` rotation residuals by `x^2`. A
     /// 1-ulp difference in `cos(-7*pi/9)` between glibc (`0xbfe8_836f_a2cf_5036`, correctly
     /// rounded) and Apple libm / the MSVC CRT (`0xbfe8_836f_a2cf_5035`, +1 ulp) shifts that tap's
-    /// weight and row 2's ten pixels to a second bit-exact pattern (matching GDAL on those
-    /// platforms too); the other 90 pixels are identical on every platform.
+    /// weight and row 2's ten pixels to a second deterministic pattern (`ROW2_COS_PLUS_1ULP`, a
+    /// platform-specific regression snapshot rather than an independent macOS/Windows GDAL run);
+    /// the other 90 pixels match `GDAL_LANCZOS_10` bit for bit on every platform.
     #[test]
     fn a_lanczos_reduction_matches_gdal_bit_for_bit() {
         #[rustfmt::skip]
