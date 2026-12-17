@@ -974,11 +974,33 @@ of the `Boolean` subtype, by the arrays' elements and the values around them in 
 empty array alone, an array with a null or mixed elements, and an object are JSON. A list field
 holds each value as a JSON array of its type, converted as GDAL converts it (a scalar becomes a
 list of one, a boolean in a number list 0 or 1), and `VectorDataset.ogr_type` (Rust),
-the streamed layers' `ogr_type`, and `export-schema` report its OGR type. The types and values
-are GDAL 3.13.2's, except that the reals of a string list are written as terrio formats reals,
-not as the file spells them. Fields are not changed to or created as lists, and the lists of
-other formats (except GML, see [GML list properties](#gml-list-properties), and of the GDAL
-fallback) are still JSON text of type `String(JSON)`.
+the streamed layers' `ogr_type`, `export-schema`, and the `list_types` of Python's
+`VectorDataset` and `Layer` (JavaScript: the dataset's `listTypes`, by layer, then field, such as
+`{ roads: { lanes: "IntegerList", flags: "IntegerList(Boolean)" } }`) report its OGR type. In
+Python and JavaScript, the layers of a dataset read from a file and their `to_crs` keep these types;
+a layer or dataset made by another operation, such as a SQL query, can report none. The
+types and values are GDAL 3.13.2's, except that the reals of a string list are written as terrio
+formats reals, not as the file spells them. OGC API Features properties holding arrays of
+scalars are typed the same way, as GDAL's OAPIF driver types them, whether or not the
+collection's schema declares them arrays.
+
+Other formats record their lists too: GML (see [GML list properties](#gml-list-properties)),
+GeoParquet and Parquet list columns, and the list fields of datasets read through the GDAL
+fallback (a `GDAL:` path, or a format terrio has no driver for, such as an OGR SQLite file),
+which keep the type GDAL reads, with the `Boolean`, `Int16` or `Float32` subtype. GeoParquet's
+`List`, `LargeList` and `FixedSizeList` columns are typed as GDAL 3.13.3's Parquet driver types
+them: of booleans `IntegerList(Boolean)`, of 8, 16 and 32-bit integers (but unsigned 32-bit)
+`IntegerList`, of unsigned 32-bit and signed 64-bit integers `Integer64List`, of unsigned 64-bit
+integers, decimals and doubles `RealList`, of half and single-precision reals
+`RealList(Float32)`, and of strings `StringList`; a null element is 0 (`false`) in an integer
+list and in a list of unsigned 64-bit integers, an empty string in a string list, and null in a
+list of other reals or decimals, as is a real
+that is not finite (GDAL reads NaN, which JSON cannot hold). Lists of lists, structs, binaries,
+dates or dictionaries, list views and maps stay JSON text: GDAL makes JSON of lists of lists
+and structs and of maps, a `StringList` of the raw bytes of binaries, and leaves the others out.
+GDAL reads the value bit of a null element of a boolean list, which Parquet leaves undefined;
+terrio reads `false`. Fields are not changed to or created as lists, and the lists of other
+formats are still JSON text of type `String(JSON)`.
 
 A local vector file whose name points to no driver (`data`, `data.txt`, `data.xml`) is identified
 by its first 16 KiB. A JSON root `type` of `FeatureCollection`, `Feature` or a geometry type is

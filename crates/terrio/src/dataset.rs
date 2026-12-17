@@ -520,12 +520,15 @@ pub struct VectorDataset {
     /// GeoJSONSeq properties that GDAL's GeoJSON reader types `IntegerList`, `Integer64List`,
     /// `RealList`, `StringList` or `IntegerList` of the `Boolean` subtype, and GML properties
     /// that GDAL's GML reader types so (declared with `maxOccurs` other than 1 in the `.xsd`, or
-    /// repeated in a feature without one). Their values are JSON arrays of that type
-    /// ([`crate::vector::FieldType::Json`] text, null for a null list): 32-bit or 64-bit integers,
-    /// booleans, reals or strings, converted as GDAL converts them (a GeoJSON scalar to a list of
-    /// one, a null element to 0; GML text as C's `atoi`, `atoll` and `CPLAtof` read it). Other
-    /// fields of JSON text, and the lists of other formats, are not listed. Read a field's type
-    /// with [`Self::ogr_type`].
+    /// repeated in a feature without one), OGC API Features properties holding arrays of scalars
+    /// (typed as GeoJSON's), GeoParquet and Parquet list columns of booleans, integers, reals,
+    /// decimals and strings (typed as GDAL's Parquet driver types them), and the list fields of
+    /// datasets read through the GDAL fallback, with GDAL's subtype. Their values are JSON arrays
+    /// of that type ([`crate::vector::FieldType::Json`] text, null for a null list): 32-bit or
+    /// 64-bit integers, booleans, reals or strings, converted as GDAL converts them (a GeoJSON
+    /// scalar to a list of one, a null element to 0; GML text as C's `atoi`, `atoll` and
+    /// `CPLAtof` read it; a real that is not finite to null). Other fields of JSON text, and the
+    /// lists of other formats, are not listed. Read a field's type with [`Self::ogr_type`].
     pub list_types: BTreeMap<String, BTreeMap<String, OgrType>>,
 }
 
@@ -542,7 +545,7 @@ impl VectorDataset {
         typed_field(self.list_types.get(&layer.name), layer, i)
     }
 
-    /// Records the list fields of the GeoJSON and GML layers an open read (see
+    /// Records the list fields of the layers an open read (see
     /// [`crate::drivers::vector::geojson::with_list_types`]): by name, or the one layer read
     /// when the dataset renamed it. A field of layers sharing a name keeps a type only when they
     /// agree on it.
@@ -2190,7 +2193,14 @@ pub(crate) fn layer_selection(requested: &[String], available: &[&str], path: Op
     if let Some(missing) = requested.iter().find(|n| !available.iter().any(|l| matches(l, n))) {
         return Err(Error::InvalidArgument(format!("no layer named {missing} (layers: {})", available.join(", "))));
     }
-    Ok(available.iter().map(|l| requested.is_empty() || requested.iter().any(|n| matches(l, n))).collect())
+    let selected: Vec<bool> = available.iter().map(|l| requested.is_empty() || requested.iter().any(|n| matches(l, n))).collect();
+    // The list types recorded for the layers left out are not those of the layers kept, which a
+    // dataset of one layer would otherwise take (see `VectorDataset::with_list_types`).
+    let kept = |name: &str| available.iter().zip(&selected).any(|(l, keep)| *keep && *l == name);
+    let dropped: Vec<String> =
+        available.iter().zip(&selected).filter(|(l, keep)| !**keep && !kept(l)).map(|(l, _)| l.to_string()).collect();
+    crate::drivers::vector::geojson::forget_list_types(&dropped);
+    Ok(selected)
 }
 
 /// Normalizes what drivers leave inconsistent: the layer name and the CRS of formats that are

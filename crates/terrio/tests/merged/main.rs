@@ -117,6 +117,9 @@ mod ops_correctness;
 mod ops_real_data;
 #[path = "../pam_band_metadata.rs"]
 mod pam_band_metadata;
+#[cfg(feature = "parquet")]
+#[path = "../parquet_lists.rs"]
+mod parquet_lists;
 #[path = "../parquet_zstd.rs"]
 mod parquet_zstd;
 #[path = "../pointcloud.rs"]

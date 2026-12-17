@@ -1,6 +1,6 @@
 //! Conservative row group statistics and a filter-column pass for OGR SQL predicates.
 
-use super::{Column, ParquetStream, SelectRows, nested, perr, value};
+use super::{Column, ParquetStream, SelectRows, column_value, nested, perr};
 use crate::Result;
 use crate::ops::sql::Expression;
 use crate::vector::{Feature, FieldValue};
@@ -90,7 +90,7 @@ impl ParquetStream {
             .map(|rg| (0..rg.num_columns()).filter(|&i| mask.leaf_included(i)).map(|i| rg.column(i).byte_range()).collect())
             .collect();
         let (read_columns, meta) = (self.read_columns.clone(), self.meta.clone());
-        let columns: Vec<_> = indices.iter().map(|&i| (i, self.columns[i].path.clone(), self.columns[i].field_type)).collect();
+        let columns: Vec<_> = indices.iter().map(|&i| (i, self.columns[i].clone())).collect();
         let mut feature = Feature { fid: 0, geometry: None, attributes: vec![FieldValue::Null; self.columns.len()] };
         let select: SelectRows = Box::new(move |g, spatial| {
             let mut keep = Vec::new();
@@ -101,16 +101,17 @@ impl ParquetStream {
                 let batch = batch.map_err(|e| perr(&e))?;
                 let arrays: Vec<_> = columns
                     .iter()
-                    .map(|(_, path, _)| {
-                        let mut path = path.clone();
+                    .map(|(_, c)| {
+                        let mut path = c.path.clone();
                         path[0] = roots.binary_search(&path[0]).unwrap_or_default();
                         nested(&batch, &path)
                     })
                     .collect();
                 for r in 0..batch.num_rows() {
                     feature.fid = first[g] + row;
-                    for ((i, _, field_type), array) in columns.iter().zip(&arrays) {
-                        feature.attributes[*i] = value(array.as_ref(), r, *field_type);
+                    // As the output reads them, lists included, so the filter sees what it returns.
+                    for ((i, c), array) in columns.iter().zip(&arrays) {
+                        feature.attributes[*i] = column_value(c, array.as_ref(), r);
                     }
                     keep.push(predicate.matches(&feature));
                     row += 1;
@@ -166,6 +167,21 @@ mod tests {
         assert_eq!(filtered.read_all().unwrap().features.iter().map(|f| f.fid).collect::<Vec<_>>(), (11..15).collect::<Vec<_>>());
         let remaining = stream.read_all().unwrap();
         assert_eq!(remaining.features.iter().map(|f| f.fid).collect::<Vec<_>>(), (4..20).collect::<Vec<_>>());
+    }
+
+    /// A filter on a list column sees each row's list as it is read out: the null element of an
+    /// integer list is 0 and that of a string list an empty string, as GDAL 3.13.3 reads them.
+    #[test]
+    fn filters_on_list_columns_compare_the_lists_read_out() {
+        let path = format!("{}/tests/data/parquet_lists/lists.parquet", env!("CARGO_MANIFEST_DIR"));
+        for (filter, field) in [("int8s = '[0,127]'", "int8s"), ("strings = '[\"\",\"c\"]'", "strings")] {
+            let mut stream = ParquetStream::open(|| super::super::open_file(&path), "lists", None, None, 4, None, None).unwrap();
+            stream.filter_attributes(&Expression::parse(filter).unwrap()).unwrap();
+            let layer = stream.read_all().unwrap();
+            assert_eq!(layer.features.iter().map(|f| f.fid).collect::<Vec<_>>(), [3], "{filter}");
+            let i = layer.schema.field_index(field).unwrap();
+            assert!(matches!(&layer.features[0].attributes[i], FieldValue::Text(t) if filter.contains(t.as_str())), "{filter}");
+        }
     }
 
     /// A query on a GeoParquet file, local or remote, filters its rows in the reader and gives

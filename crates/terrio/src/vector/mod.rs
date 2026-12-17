@@ -451,6 +451,27 @@ pub fn read_geoparquet_sparse(
 
 #[cfg(feature = "parquet")]
 #[cfg_attr(docsrs, doc(cfg(feature = "parquet")))]
+/// [`read_geoparquet_sparse`] as a dataset of its layer, which records the OGR types of the list
+/// columns read ([`crate::VectorDataset::list_types`]).
+///
+/// # Errors
+///
+/// As [`read_geoparquet_sparse`].
+pub fn read_geoparquet_sparse_dataset(
+    file: &crate::sparse::SparseFile,
+    name: &str,
+    row_groups: Option<&[usize]>,
+    bbox: Option<(f64, f64, f64, f64)>,
+    columns: Option<&[String]>,
+) -> crate::Result<crate::VectorDataset> {
+    crate::dataset::typed_lists(|| {
+        let layer = read_geoparquet_sparse(file, name, row_groups, bbox, columns)?;
+        Ok(crate::VectorDataset::new(vec![layer], crate::formats::VectorDriver::Parquet))
+    })
+}
+
+#[cfg(feature = "parquet")]
+#[cfg_attr(docsrs, doc(cfg(feature = "parquet")))]
 /// As [`read_geoparquet_sparse`], without the CRS engine: the layer's CRS is only the EPSG code
 /// the file's `crs` names, read from its text (a PROJJSON identifier, or a reference that
 /// [`terrio_crs::epsg_reference_code`] reads), EPSG:4326 when it has none, and unknown for `null`

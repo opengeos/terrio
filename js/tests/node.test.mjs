@@ -5750,6 +5750,23 @@ test("a KML style table is read and written back", () => {
   assert.equal(Object.getOwnPropertyDescriptor(terrio.open(new TextEncoder().encode(odd), "a.kml").styleTable, "__proto__").value, style);
 });
 
+test("list fields keep their OGR list types", () => {
+  const big = "9007199254740993";
+  const text = `{"type":"FeatureCollection","features":[
+    {"type":"Feature","geometry":{"type":"Point","coordinates":[0,0]},
+     "properties":{"ints":[1,2],"reals":[1.25],"texts":["a"],"empty":[],"big":[${big}],"flags":[true,false],"obj":{"a":1}}},
+    {"type":"Feature","geometry":null,"properties":{"ints":null,"big":[-${big}]}}]}`;
+  const ds = terrio.open(new TextEncoder().encode(text), "lists.geojson");
+  const want = { ints: "IntegerList", reals: "RealList", texts: "StringList", big: "Integer64List", flags: "IntegerList(Boolean)" };
+  assert.deepEqual({ ...ds.listTypes }, { lists: want });
+  // The values are JSON arrays of that type, integers beyond 2^53 exact.
+  const back = new TextDecoder().decode(ds.toBytes("o.geojson"));
+  assert.ok(back.includes(`[${big}]`) && back.includes(`[-${big}]`), back);
+  // Layers without lists, and rasters, have none.
+  const plain = terrio.open(new TextEncoder().encode(`{"type":"Feature","geometry":null,"properties":{"n":1}}`), "p.geojson");
+  assert.deepEqual({ ...plain.listTypes }, {});
+});
+
 test("fractional zonalStats combines coverage and a weighting raster", () => {
   const values = terrio.rasterFromArray(new Float64Array([10, 30]), 2, 1, [0, 1, 0, 1, 0, -1], "EPSG:4326");
   const weights = terrio.rasterFromArray(new Float64Array([2, 4]), 2, 1, [0, 1, 0, 1, 0, -1], "EPSG:4326");

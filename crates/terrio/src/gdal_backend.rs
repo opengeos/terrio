@@ -43,6 +43,7 @@
 use crate::dataset::{VectorDataset, VectorOpenOptions, finish_vector};
 use crate::drivers::common;
 use crate::formats::{RasterDriver, VectorDriver};
+use crate::ops::vector_schema::{OgrFieldSubType, OgrFieldType, OgrType};
 use crate::raster::RasterData;
 use crate::vector::{Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 use crate::vfs::Location;
@@ -692,6 +693,24 @@ pub fn open_bytes(bytes: Vec<u8>, name: &str) -> Result<Dataset> {
     open_bytes_with(bytes, name, &VectorOpenOptions::default())
 }
 
+/// The list types of layers renamed to `stem`, each given with the names of its JSON fields: a
+/// field keeps its list type only when every layer with a JSON field of that name declares it,
+/// and [`VectorDataset::with_list_types`] keeps it only when they agree on it.
+fn renamed_list_types(
+    renamed: &[(std::collections::BTreeMap<String, OgrType>, std::collections::BTreeSet<String>)],
+    stem: &str,
+) -> crate::drivers::vector::geojson::ListTypes {
+    renamed
+        .iter()
+        .map(|(lists, _)| {
+            let shared =
+                lists.iter().filter(|(field, _)| renamed.iter().all(|(other, json)| other.contains_key(*field) || !json.contains(*field)));
+            (stem.to_string(), shared.map(|(f, t)| (f.clone(), *t)).collect::<Vec<_>>())
+        })
+        .filter(|(_, fields)| !fields.is_empty())
+        .collect()
+}
+
 /// [`open_bytes`] with vector open options.
 pub(crate) fn open_bytes_with(bytes: Vec<u8>, name: &str, options: &VectorOpenOptions) -> Result<Dataset> {
     let zipped = bytes.starts_with(b"PK\x03\x04");
@@ -706,12 +725,19 @@ pub(crate) fn open_bytes_with(bytes: Vec<u8>, name: &str, options: &VectorOpenOp
         // Name the layers after the file, not the in-memory path.
         Dataset::Vector(mut v) => {
             let stem = std::path::Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or("layer").to_string();
+            // The list types and JSON fields of each layer renamed.
+            let mut renamed = Vec::new();
             for l in &mut v.layers {
                 if l.name.starts_with("/vsimem/") || l.name.starts_with("terrio-") {
+                    let lists = v.list_types.remove(&l.name).unwrap_or_default();
+                    let json: std::collections::BTreeSet<String> =
+                        l.schema.fields().iter().filter(|f| f.field_type == FieldType::Json).map(|f| f.name.clone()).collect();
+                    renamed.push((lists, json));
                     l.name = stem.clone();
                 }
             }
-            Dataset::Vector(v)
+            let lists = renamed_list_types(&renamed, &stem);
+            Dataset::Vector(v.with_list_types(lists))
         }
         r => r,
     })
@@ -1091,7 +1117,7 @@ fn vector_from(ds: GdalDataset, path: &str, options: &VectorOpenOptions) -> Resu
     }
     let available: Vec<&str> = names.iter().map(String::as_str).collect();
     let selected = crate::dataset::layer_selection(&options.layers, &available, Some(strip_prefix(path).unwrap_or(path)), false)?;
-    let mut layers = Vec::new();
+    let (mut layers, mut lists) = (Vec::new(), Vec::new());
     for (mut layer, keep) in ds.layers().zip(selected) {
         let name = layer.name();
         if !keep {
@@ -1100,12 +1126,15 @@ fn vector_from(ds: GdalDataset, path: &str, options: &VectorOpenOptions) -> Resu
         if let Some((x0, y0, x1, y1)) = options.spatial_filter {
             layer.set_spatial_filter_rect(x0, y0, x1, y1);
         }
-        let mut output = layer_from(&mut layer, &name, &mut budget)?;
+        let (mut output, list_fields) = layer_from(&mut layer, &name, &mut budget)?;
         options.keep_range(&mut output);
         layers.push(output);
+        lists.push(list_fields);
     }
     // `finish_vector` names unnamed layers after the file: use the path without GDAL's syntax.
-    Ok(finish_vector(layers, strip_prefix(path).unwrap_or(path), VectorDriver::Gdal))
+    let ds = finish_vector(layers, strip_prefix(path).unwrap_or(path), VectorDriver::Gdal);
+    let lists = ds.layers.iter().zip(lists).filter(|(_, l)| !l.is_empty()).map(|(layer, l)| (layer.name.clone(), l)).collect();
+    Ok(ds.with_list_types(lists))
 }
 
 /// Bounds the estimated retained vector data across every selected layer of one read.
@@ -1135,7 +1164,30 @@ impl VectorBudget {
     }
 }
 
-fn layer_from(layer: &mut gdal::vector::Layer, name: &str, budget: &mut VectorBudget) -> Result<Layer> {
+/// The OGR type of a GDAL field of a list type, with its subtype (`IntegerList` of booleans,
+/// `RealList` of single-precision reals), or `None` for a field of another type.
+fn list_type(kind: OGRFieldType::Type, subtype: gdal_sys::OGRFieldSubType::Type) -> Option<OgrType> {
+    use gdal_sys::OGRFieldSubType as S;
+    let field_type = match kind {
+        OGRFieldType::OFTIntegerList => OgrFieldType::IntegerList,
+        OGRFieldType::OFTInteger64List => OgrFieldType::Integer64List,
+        OGRFieldType::OFTRealList => OgrFieldType::RealList,
+        OGRFieldType::OFTStringList => OgrFieldType::StringList,
+        _ => return None,
+    };
+    let subtype = match subtype {
+        S::OFSTBoolean => OgrFieldSubType::Boolean,
+        S::OFSTInt16 => OgrFieldSubType::Int16,
+        S::OFSTFloat32 => OgrFieldSubType::Float32,
+        _ => OgrFieldSubType::None,
+    };
+    Some(OgrType { field_type, subtype })
+}
+
+/// A layer GDAL reads, with the OGR types of its list fields (see
+/// [`VectorDataset::list_types`]): their values are JSON arrays of that type, booleans for an
+/// `IntegerList` of the `Boolean` subtype. A `String` field of the `JSON` subtype is JSON text.
+fn layer_from(layer: &mut gdal::vector::Layer, name: &str, budget: &mut VectorBudget) -> Result<(Layer, Vec<(String, OgrType)>)> {
     budget.charge(name.len())?;
     let mut out = Layer::new(name);
     let defn = layer.defn();
@@ -1154,7 +1206,13 @@ fn layer_from(layer: &mut gdal::vector::Layer, name: &str, budget: &mut VectorBu
         }
     }
     let kinds: Vec<OGRFieldType::Type> = defn.fields().map(|f| f.field_type()).collect();
-    for field in defn.fields() {
+    // SAFETY: a read-only query of the field definitions of the layer's live definition, by the
+    // indices of its fields.
+    let subtypes: Vec<gdal_sys::OGRFieldSubType::Type> =
+        (0..kinds.len()).map(|i| unsafe { gdal_sys::OGR_Fld_GetSubType(gdal_sys::OGR_FD_GetFieldDefn(defn.c_defn(), i as i32)) }).collect();
+    let mut lists = Vec::new();
+    let mut boolean_lists = vec![false; kinds.len()];
+    for (k, field) in defn.fields().enumerate() {
         let t = match field.field_type() {
             OGRFieldType::OFTInteger | OGRFieldType::OFTInteger64 => FieldType::Integer,
             OGRFieldType::OFTReal => FieldType::Float,
@@ -1164,10 +1222,15 @@ fn layer_from(layer: &mut gdal::vector::Layer, name: &str, budget: &mut VectorBu
             OGRFieldType::OFTIntegerList | OGRFieldType::OFTInteger64List | OGRFieldType::OFTRealList | OGRFieldType::OFTStringList => {
                 FieldType::Json
             }
+            OGRFieldType::OFTString if subtypes[k] == gdal_sys::OGRFieldSubType::OFSTJSON => FieldType::Json,
             _ => FieldType::Text,
         };
         let field_name = field.name();
         budget.charge(field_name.len())?;
+        if let Some(list) = list_type(kinds[k], subtypes[k]) {
+            boolean_lists[k] = list.subtype == OgrFieldSubType::Boolean;
+            lists.push((field_name.clone(), list));
+        }
         let mut def = FieldDef::new(field_name, t);
         if field.width() > 0 {
             def = def.width(field.width() as usize);
@@ -1200,6 +1263,8 @@ fn layer_from(layer: &mut gdal::vector::Layer, name: &str, budget: &mut VectorBu
         for (k, kind) in kinds.iter().enumerate() {
             let value = if *kind == OGRFieldType::OFTDateTime {
                 datetime_field(&feature, k)
+            } else if let Some(list) = list_field(&feature, k, *kind, boolean_lists[k]) {
+                list
             } else {
                 match feature.field(k) {
                     Ok(Some(v)) => value_from(v),
@@ -1218,7 +1283,7 @@ fn layer_from(layer: &mut gdal::vector::Layer, name: &str, budget: &mut VectorBu
         out.features.try_reserve(1).map_err(|_| Error::ResourceLimit("GDAL: cannot allocate features".into()))?;
         out.push(Feature { fid: feature.fid().unwrap_or(i as u64), geometry, attributes });
     }
-    Ok(out)
+    Ok((out, lists))
 }
 
 fn geometry_type(t: OGRwkbGeometryType::Type) -> Option<GeometryType> {
@@ -1325,6 +1390,57 @@ fn value_from(v: GdalValue) -> FieldValue {
     }
 }
 
+/// The value of a list field as a JSON array of its type, booleans for a boolean list (reals that
+/// are not finite as null, which JSON has no other way to hold), null when the field is null or
+/// unset, or `None` for a field of another type. Read here rather than with the gdal crate's
+/// `Feature::field`, which makes a slice of the null pointer GDAL gives for an empty numeric list
+/// and gives an unset string list as an empty one.
+fn list_field(feature: &gdal::vector::Feature, field: usize, kind: OGRFieldType::Type, boolean: bool) -> Option<FieldValue> {
+    use serde_json::Value;
+    list_type(kind, gdal_sys::OGRFieldSubType::OFSTNone)?;
+    let index = i32::try_from(field).ok()?;
+    // The `len` values GDAL points to, none for a null pointer; expanded inside the unsafe block
+    // below, where the pointer is one GDAL returned with that length.
+    macro_rules! values {
+        ($ptr:expr, $len:expr) => {{
+            let ptr = $ptr;
+            match usize::try_from($len) {
+                Ok(n) if n > 0 && !ptr.is_null() => std::slice::from_raw_parts(ptr, n),
+                _ => &[],
+            }
+        }};
+    }
+    // SAFETY: the feature owns its live handle, and the index comes from its definition. The
+    // lists GDAL returns stay owned by the feature and are copied before it changes.
+    let items: Vec<Value> = unsafe {
+        let f = feature.c_feature();
+        if gdal_sys::OGR_F_IsFieldSetAndNotNull(f, index) == 0 {
+            return Some(FieldValue::Null);
+        }
+        let mut len = 0;
+        match kind {
+            OGRFieldType::OFTIntegerList => {
+                let v = values!(gdal_sys::OGR_F_GetFieldAsIntegerList(f, index, &mut len), len);
+                if boolean { v.iter().map(|&i| Value::from(i != 0)).collect() } else { v.iter().map(|&i| Value::from(i)).collect() }
+            }
+            OGRFieldType::OFTInteger64List => {
+                values!(gdal_sys::OGR_F_GetFieldAsInteger64List(f, index, &mut len), len).iter().map(|&i| Value::from(i)).collect()
+            }
+            OGRFieldType::OFTStringList => {
+                let mut items = Vec::new();
+                let mut p = gdal_sys::OGR_F_GetFieldAsStringList(f, index);
+                while !p.is_null() && !(*p).is_null() {
+                    items.push(Value::from(std::ffi::CStr::from_ptr(*p).to_string_lossy().into_owned()));
+                    p = p.add(1);
+                }
+                items
+            }
+            _ => values!(gdal_sys::OGR_F_GetFieldAsDoubleList(f, index, &mut len), len).iter().map(|&x| Value::from(x)).collect(),
+        }
+    };
+    Some(FieldValue::Text(Value::Array(items).to_string()))
+}
+
 /// Retain milliseconds and the raw timezone flag using GDAL's DateTimeEx API.
 /// Reference validation: GDAL 3.13.3; this API also exists in earlier GDAL releases.
 /// The gdal crate's DateTime conversion truncates seconds and conflates unknown zones with UTC.
@@ -1386,6 +1502,18 @@ fn binary_field(feature: &gdal::vector::Feature, field: usize) -> FieldValue {
 
 #[cfg(test)]
 mod limits_tests {
+    #[test]
+    fn renamed_layers_keep_a_list_type_only_when_every_json_field_declares_it() {
+        use crate::ops::vector_schema::{OgrFieldType, OgrType};
+        let t = |f: OgrFieldType| OgrType { field_type: f, subtype: Default::default() };
+        let set = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<std::collections::BTreeSet<_>>();
+        let a: std::collections::BTreeMap<String, OgrType> =
+            [("x".to_string(), t(OgrFieldType::IntegerList)), ("y".to_string(), t(OgrFieldType::RealList))].into();
+        // `x` is a JSON field of the second layer that it does not declare; `y` it does not have.
+        let renamed = vec![(a, set(&["x", "y"])), (Default::default(), set(&["x"]))];
+        assert_eq!(super::renamed_list_types(&renamed, "s"), vec![("s".to_string(), vec![("y".to_string(), t(OgrFieldType::RealList))])]);
+    }
+
     use super::*;
 
     /// A real GDAL read, checked against GDAL 3.13.3. Sparse fields still require dense cells.
@@ -1404,7 +1532,7 @@ mod limits_tests {
         let mut budget = VectorBudget { remaining: 32_000, limit: 32_000 };
         assert!(matches!(layer_from(&mut layer, "sparse", &mut budget), Err(Error::ResourceLimit(_))));
         let mut budget = VectorBudget { remaining: 1 << 20, limit: 1 << 20 };
-        let out = layer_from(&mut layer, "sparse", &mut budget).unwrap();
+        let out = layer_from(&mut layer, "sparse", &mut budget).unwrap().0;
         assert_eq!(out.features.len(), 100);
         // GDAL 3.13.3 exposes absent ESRIJSON string attributes as empty strings.
         assert_eq!(out.features[0].attributes, vec![FieldValue::Text(String::new()); 100]);
@@ -1425,7 +1553,7 @@ mod limits_tests {
         let mut budget = VectorBudget { remaining: 100, limit: 100 };
         assert!(matches!(layer_from(&mut layer, "curves", &mut budget), Err(Error::ResourceLimit(_))));
         let mut budget = VectorBudget { remaining: 20000, limit: 20000 };
-        let out = layer_from(&mut layer, "curves", &mut budget).unwrap();
+        let out = layer_from(&mut layer, "curves", &mut budget).unwrap().0;
         assert_eq!(out.geom_type, Some(GeometryType::CircularString));
         assert!(matches!(out.features[0].geometry, Some(Geometry::CircularString(ref cs)) if cs.len() == 3));
     }
@@ -1470,7 +1598,7 @@ mod limits_tests {
         let mut layer = ds.layer(0).unwrap();
         layer.set_spatial_filter_rect(1.5, -1.0, 2.5, 1.0);
         let mut budget = VectorBudget { remaining: 1000, limit: 1000 };
-        assert_eq!(layer_from(&mut layer, "points", &mut budget).unwrap().len(), 1);
+        assert_eq!(layer_from(&mut layer, "points", &mut budget).unwrap().0.len(), 1);
         layer.clear_spatial_filter();
         let mut budget = VectorBudget { remaining: 1000, limit: 1000 };
         assert!(matches!(layer_from(&mut layer, "points", &mut budget), Err(Error::ResourceLimit(_))));

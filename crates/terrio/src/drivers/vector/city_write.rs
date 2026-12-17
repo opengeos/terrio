@@ -106,7 +106,9 @@ pub(super) fn property(value: &FieldValue, kind: FieldType) -> Result<Value> {
         FieldValue::Float(v) if v.is_finite() => json!(v),
         FieldValue::Float(_) => return Err(invalid("attribute numbers must be finite")),
         FieldValue::Boolean(v) => json!(v),
-        FieldValue::Text(v) if kind == FieldType::Json => serde_json::from_str(v).map_err(invalid)?,
+        // JSON text, or a string for text that is not JSON (which a JSON field of GDAL's may
+        // hold), as the GeoJSON writer writes it.
+        FieldValue::Text(v) if kind == FieldType::Json => serde_json::from_str(v).unwrap_or_else(|_| json!(v)),
         FieldValue::Text(v) | FieldValue::Date(v) | FieldValue::DateTime(v) => json!(v),
         FieldValue::Blob(v) => json!(v.iter().map(|x| format!("{x:02X}")).collect::<String>()),
     })
@@ -115,4 +117,16 @@ pub(super) const COMMON_FIELDS: &[&str] =
     &["city_id", "city_type", "lod", "parents", "attributes", "geometry_type", "semantics", "surface_semantics"];
 pub(super) fn has_city_fields(layer: &Layer) -> bool {
     layer.schema.field_index("city_id").is_some() && layer.schema.field_index("city_type").is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// JSON text is written as JSON, and text of a JSON field that is not JSON as a string.
+    #[test]
+    fn json_field_text_that_is_not_json_is_a_string() {
+        assert_eq!(property(&FieldValue::Text("[1,2]".into()), FieldType::Json).unwrap(), json!([1, 2]));
+        assert_eq!(property(&FieldValue::Text("hello".into()), FieldType::Json).unwrap(), json!("hello"));
+    }
 }

@@ -614,9 +614,14 @@ impl RemoteDataset {
                         #[cfg(feature = "parquet")]
                         Some(Reader::Parquet(_)) => {
                             let bbox = a.bbox.map(|[a, b, c, d]| (a, b, c, d));
-                            let layer =
-                                terrio::vector::read_geoparquet_sparse(&file, &name, a.row_groups.as_deref(), bbox, a.columns.as_deref())?;
-                            Ok(Dataset::from_layers(spatial_filter(vec![layer], a.bbox)?, VectorDriver::Parquet))
+                            let ds = terrio::vector::read_geoparquet_sparse_dataset(
+                                &file,
+                                &name,
+                                a.row_groups.as_deref(),
+                                bbox,
+                                a.columns.as_deref(),
+                            )?;
+                            Ok(Dataset::from_vector(terrio::VectorDataset { layers: spatial_filter(ds.layers, a.bbox)?, ..ds }))
                         }
                         _ => Err(terrio::Error::InvalidArgument("not open".into())),
                     }
@@ -746,7 +751,7 @@ pub async fn open_oapif(url: &str, options: JsValue) -> Result<Dataset, JsError>
         reader.accept_response(&body).map_err(js_err)?;
     }
     let result = reader.finish().map_err(js_err)?;
-    Ok(Dataset::from_layers(result.layers, terrio::formats::VectorDriver::OAPIF))
+    Ok(Dataset::from_vector(result))
 }
 
 async fn oapif_body(response: &JsValue, limit: usize) -> Result<Vec<u8>, JsError> {

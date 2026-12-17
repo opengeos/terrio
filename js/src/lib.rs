@@ -478,6 +478,9 @@ pub struct Dataset {
     inner: Rc<RefCell<Inner>>,
     /// The shared styles of a KML or KMZ document, by id.
     style_table: StyleTable,
+    /// The OGR types of the fields that hold lists, by layer name, then field name
+    /// (`terrio::VectorDataset::list_types`).
+    list_types: Rc<std::collections::BTreeMap<String, std::collections::BTreeMap<String, terrio::ops::vector_schema::OgrType>>>,
 }
 
 impl Drop for Dataset {
@@ -496,7 +499,7 @@ impl Dataset {
             h
         });
         DATASETS.with(|d| d.borrow_mut().insert(handle, Rc::downgrade(&inner)));
-        Self { handle, inner, style_table: Rc::default() }
+        Self { handle, inner, style_table: Rc::default(), list_types: Rc::default() }
     }
 
     /// A raster dataset in memory.
@@ -517,6 +520,7 @@ impl Dataset {
     /// A vector dataset as a driver read it, with its style table.
     pub(crate) fn from_vector(v: terrio::VectorDataset) -> Self {
         let mut ds = Self::from_layers(v.layers, v.driver);
+        ds.list_types = Rc::new(v.list_types);
         if !v.style_table.is_empty() {
             let table = Rc::new(v.style_table);
             STYLE_TABLES.with(|t| t.borrow_mut().insert(ds.handle, table.clone()));
@@ -788,6 +792,34 @@ impl Dataset {
             entries.push(&js_sys::Array::of2(&JsValue::from_str(id), &JsValue::from_str(style)));
         }
         js_sys::Object::from_entries(&entries).unwrap_or_else(|_| js_sys::Object::new())
+    }
+
+    /// The fields that hold lists, by layer name, then field name, with their OGR list types:
+    /// `{ roads: { lanes: "IntegerList" } }`. A type is `"IntegerList"`, `"Integer64List"`,
+    /// `"RealList"` or `"StringList"`, with a subtype in parentheses (`"IntegerList(Boolean)"`,
+    /// `"RealList(Float32)"`); the values are JSON arrays of that type. Lists are typed as GDAL
+    /// types them when read from GeoJSON, GeoJSON text sequences, TopoJSON, GML, GeoParquet or OGC
+    /// API Features; other JSON fields, and layers without lists, are left out.
+    #[wasm_bindgen(getter, js_name = listTypes)]
+    pub fn list_types(&self) -> js_sys::Object {
+        let Inner::Vector(layers, _) = &*self.inner.borrow() else { return js_sys::Object::new() };
+        // `fromEntries` makes own properties, whatever the layer name (`__proto__` included).
+        let out = js_sys::Array::new();
+        for layer in layers {
+            let Some(types) = self.list_types.get(&layer.name) else { continue };
+            let entries = js_sys::Array::new();
+            for f in layer.schema.fields().iter().filter(|f| f.field_type == terrio::FieldType::Json) {
+                if let Some(t) = types.get(&f.name) {
+                    entries.push(&js_sys::Array::of2(&JsValue::from_str(&f.name), &JsValue::from_str(&t.to_string())));
+                }
+            }
+            if entries.length() > 0
+                && let Ok(fields) = js_sys::Object::from_entries(&entries)
+            {
+                out.push(&js_sys::Array::of2(&JsValue::from_str(&layer.name), &fields));
+            }
+        }
+        js_sys::Object::from_entries(&out).unwrap_or_else(|_| js_sys::Object::new())
     }
 
     /// `"raster"` or `"vector"`.

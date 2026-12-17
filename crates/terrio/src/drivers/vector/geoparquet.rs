@@ -7,9 +7,10 @@
 //! GeoParquet, read and written with the Arrow interface of the `parquet` crate.
 //!
 //! Reading follows GDAL's Parquet driver: the bounding-box covering columns are hidden, struct
-//! columns are flattened into `parent.child` fields, decimals are reals, lists and maps are JSON,
-//! a missing `crs` means OGC:CRS84 (EPSG:4326 here), and the layer's geometry type comes from the
-//! `geometry_types` metadata. Geometries may be WKB or GeoArrow native encodings.
+//! columns are flattened into `parent.child` fields, decimals are reals, lists and maps are JSON
+//! (lists of booleans, integers, reals and strings as JSON arrays of the OGR list type GDAL gives
+//! them), a missing `crs` means OGC:CRS84 (EPSG:4326 here), and the layer's geometry type comes
+//! from the `geometry_types` metadata. Geometries may be WKB or GeoArrow native encodings.
 //!
 //! The writer follows GeoParquet 1.1 as GDAL writes it: WKB geometries in a `geometry` column, a
 //! `geometry_bbox` covering column (Float32, rounded outward; `GEOMETRY_NAME`, `COVERING_BBOX_NAME` and
@@ -60,6 +61,8 @@ type ReadColumns = Arc<dyn Fn(usize, ProjectionMask) -> Result<ParquetRecordBatc
 pub(crate) struct Column {
     pub(crate) path: Vec<usize>,
     pub(crate) field_type: FieldType,
+    /// The OGR list type of a list column, as GDAL types it (see [`list_type`]).
+    pub(crate) list: Option<crate::ops::vector_schema::OgrType>,
 }
 
 /// Reads a GeoParquet file, keeping the features whose geometry intersects `bbox`
@@ -768,6 +771,13 @@ impl ParquetStream {
                 stream.select_columns(&(0..stream.columns.len()).collect::<Vec<_>>())?;
             }
         }
+        // The OGR types of the list fields read, for the dataset (see
+        // `geojson::with_list_types`).
+        let lists: Vec<_> =
+            stream.layer.schema.fields().iter().zip(&stream.columns).filter_map(|(f, c)| Some((f.name.clone(), c.list?))).collect();
+        if !lists.is_empty() {
+            super::geojson::declare_list_types(&stream.layer.name, lists);
+        }
         if let Some(p) = prefetch {
             p(&stream.windows.ranges_left())?;
         }
@@ -921,7 +931,7 @@ impl ParquetStream {
             } else {
                 geoms.as_ref().and_then(|g| geometry(g.as_ref(), row, encoding))
             };
-            let attributes = columns.iter().zip(&arrays).map(|(c, a)| value(a.as_ref(), row, c.field_type)).collect();
+            let attributes = columns.iter().zip(&arrays).map(|(c, a)| column_value(c, a.as_ref(), row)).collect();
             let n = first + row as u64;
             let id = fids.as_ref().and_then(|f| f.get(n as usize).copied()).unwrap_or(n);
             Some(Feature { fid: id, geometry, attributes })
@@ -1115,7 +1125,62 @@ pub(crate) fn add_columns(definitions: &mut Vec<FieldDef>, columns: &mut Vec<Col
         def.width = crate::ops::vector_schema::INTEGER64_WIDTH;
     }
     definitions.push(def);
-    columns.push(Column { path, field_type });
+    columns.push(Column { path, field_type, list: list_type(t) });
+}
+
+/// The OGR list type GDAL's Arrow-based drivers (Parquet, Arrow IPC) give a list column, checked
+/// with GDAL 3.13.3's Parquet driver: a `List`, `LargeList` or `FixedSizeList` of booleans is an
+/// `IntegerList` of the `Boolean` subtype; of 8, 16 or 32-bit integers (save unsigned 32-bit) an
+/// `IntegerList`; of unsigned 32-bit or signed 64-bit integers an `Integer64List`; of unsigned 64-bit
+/// integers, decimals or double-precision reals a `RealList`; of half or single-precision reals a
+/// `RealList` of the `Float32` subtype; of strings a `StringList`. Other lists (of lists, structs,
+/// binaries, dates, dictionaries) and list views stay JSON: GDAL makes JSON of the first two kinds
+/// and a `StringList` of binaries, and leaves the others out.
+pub(crate) fn list_type(t: &DataType) -> Option<crate::ops::vector_schema::OgrType> {
+    use crate::ops::vector_schema::{OgrFieldSubType as S, OgrFieldType as T, OgrType};
+    use DataType as D;
+    let (D::List(item) | D::LargeList(item) | D::FixedSizeList(item, _)) = t else { return None };
+    let (field_type, subtype) = match item.data_type() {
+        D::Boolean => (T::IntegerList, S::Boolean),
+        D::Int8 | D::UInt8 | D::Int16 | D::UInt16 | D::Int32 => (T::IntegerList, S::None),
+        D::UInt32 | D::Int64 => (T::Integer64List, S::None),
+        D::UInt64 | D::Float64 | D::Decimal128(..) | D::Decimal256(..) => (T::RealList, S::None),
+        D::Float16 | D::Float32 => (T::RealList, S::Float32),
+        D::Utf8 | D::LargeUtf8 | D::Utf8View => (T::StringList, S::None),
+        _ => return None,
+    };
+    Some(OgrType { field_type, subtype })
+}
+
+/// The value of a column in a row: a list of a column with a list type ([`Column::list`]) as
+/// [`list_value`] gives it, other values as [`value`] does.
+pub(crate) fn column_value(c: &Column, a: &dyn Array, row: usize) -> FieldValue {
+    match c.list {
+        Some(t) => list_value(a, row, t),
+        None => value(a, row, c.field_type),
+    }
+}
+
+/// A list as the JSON array of its OGR list type, as GDAL 3.13.3's Parquet driver reads it: a
+/// null element of a list of integers is 0 (`false` in a boolean list), of a string list an empty
+/// string, and of a list of reals or decimals null, as is a real that is not finite (GDAL: NaN,
+/// which JSON has no way to hold); unsigned 64-bit integers and decimals are reals.
+fn list_value(a: &dyn Array, row: usize, t: crate::ops::vector_schema::OgrType) -> FieldValue {
+    use crate::ops::vector_schema::{OgrFieldSubType as S, OgrFieldType as T};
+    let Some(items) = list_item(a, row).filter(|_| !a.is_null(row)) else { return FieldValue::Null };
+    let integers = items.data_type().is_integer();
+    let items = (0..items.len()).map(|i| {
+        let v = json_value(items.as_ref(), i);
+        match t.field_type {
+            T::IntegerList if t.subtype == S::Boolean => Value::Bool(v.as_bool().unwrap_or(false)),
+            T::IntegerList | T::Integer64List if v.is_null() => json!(0),
+            T::RealList if v.is_null() && integers => json!(0.0),
+            T::RealList => v.as_f64().map_or(Value::Null, Value::from),
+            T::StringList if v.is_null() => json!(""),
+            _ => v,
+        }
+    });
+    FieldValue::Text(Value::Array(items.collect()).to_string())
 }
 
 pub(crate) fn field_type(t: &DataType) -> FieldType {
