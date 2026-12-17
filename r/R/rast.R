@@ -528,10 +528,13 @@ tr_crs <- function(x) {
   info
 }
 
-# `EPSG:<code>` when the CRS has a code, else its name unless that is empty or "unknown".
+# `EPSG:<code>` or `ESRI:<code>` when the CRS has a code, else its name unless that is empty or
+# "unknown".
 .crs_label <- function(crs, fallback) {
   if (!is.na(crs$epsg)) {
     paste0("EPSG:", crs$epsg)
+  } else if (!is.na(crs$esri)) {
+    paste0("ESRI:", crs$esri)
   } else if (nzchar(crs$name) && crs$name != "unknown") {
     crs$name
   } else {
