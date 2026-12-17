@@ -46,7 +46,7 @@ use crate::s3::{self, Credentials, S3Object};
 use crate::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use ureq::unversioned::transport::{Buffers, ConnectionDetails, Connector, NextTimeout, Transport};
@@ -3322,7 +3322,7 @@ impl Drop for CacheTestGuard {
 
 /// Holds this module's process-wide locks (the cache of remote files, the requests in flight,
 /// the request statistics, the path-specific options, the retry warnings, the process's agent,
-/// the S3 regions and the round trips by URL) across a fork, for [`crate::par`]: the forking thread takes them before the process is
+/// the S3 regions, the round trips by URL and the files of a memory limit's budget) across a fork, for [`crate::par`]: the forking thread takes them before the process is
 /// copied and lets them go after, so that the child never starts with one held by a thread it
 /// does not have.
 #[cfg(unix)]
@@ -3800,7 +3800,7 @@ fn block_budget(usable: Option<u64>) -> Option<u64> {
 
 /// How many remote files are open: the bound [`Shared::cache_blocks`] clamps the files read at
 /// once ([`BUDGET_AT_ONCE`]) to.
-static OPEN_FILES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static OPEN_FILES: AtomicUsize = AtomicUsize::new(0);
 
 /// How a remote file opened under a memory limit uses the limit's block budget, for the
 /// budget's other files ([`Shared::reclaim`]): when it was last read and how many blocks it holds.
@@ -3817,7 +3817,7 @@ struct BudgetUse {
 
 /// The files open under a memory limit, each with how it uses the limit's block budget: the
 /// files [`Shared::reclaim`] takes blocks back from, least recently read first. A closed file's
-/// entry goes at the next file's open or reclaim.
+/// entry goes at the next file's open, or at a reclaim that takes blocks back.
 static BUDGET_FILES: Mutex<Vec<BudgetFile>> = Mutex::new(Vec::new());
 
 /// A file of [`BUDGET_FILES`]: how it uses the budget, and the file while it is open.
@@ -3831,12 +3831,31 @@ static BUDGET_TICK: AtomicU64 = AtomicU64::new(0);
 static BUDGET_HELD: AtomicU64 = AtomicU64::new(0);
 
 /// How many files open under a memory limit are being read now.
-static BUDGET_BUSY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static BUDGET_BUSY: AtomicUsize = AtomicUsize::new(0);
 
 /// The most files open under a memory limit read at once since one was opened with none open:
 /// the readers a limit's budget is shared by (on threads that decode as well as fetch), however
 /// many more files are open and idle.
-static BUDGET_AT_ONCE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static BUDGET_AT_ONCE: AtomicUsize = AtomicUsize::new(0);
+
+/// In a child of `fork`, where only the forking thread is left: the reads of the parent's other
+/// threads never end there, so none counts as busy, nor as read at once. Only atomics and the
+/// registry's lock, which the fork held and let go ([`hold_for_fork`]), so that it is free.
+#[cfg(unix)]
+pub(crate) fn budget_after_fork() {
+    BUDGET_BUSY.store(0, Ordering::Relaxed);
+    BUDGET_AT_ONCE.store(0, Ordering::Relaxed);
+    let files = match BUDGET_FILES.try_lock() {
+        Ok(files) => Some(files),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    };
+    if let Some(files) = files {
+        for (usage, _) in files.iter() {
+            usage.busy.store(false, Ordering::Relaxed);
+        }
+    }
+}
 
 /// [`BUDGET_FILES`], also after a panic elsewhere poisoned its lock.
 fn budget_files() -> std::sync::MutexGuard<'static, Vec<BudgetFile>> {
@@ -3881,7 +3900,8 @@ impl Drop for SharedGuard<'_> {
         self.guard.count_held();
         self.guard.reclaim();
         usage.busy.store(false, Ordering::Relaxed);
-        BUDGET_BUSY.fetch_sub(1, Ordering::Relaxed);
+        // Saturating: a child of `fork` starts with none busy ([`budget_after_fork`]).
+        let _ = BUDGET_BUSY.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(1)));
     }
 }
 
@@ -3898,10 +3918,11 @@ struct Shared {
     len: u64,
     block_size: u64,
     max_blocks: usize,
-    /// Under a memory limit, the blocks all the open files' caches hold at most together
-    /// ([`block_budget`]).
+    /// Under a memory limit, the blocks of the limit's budget ([`block_budget`]), which the files
+    /// read at once share ([`Shared::cache_blocks`]).
     memory_blocks: Option<u64>,
-    /// Under a memory limit, the bytes all the open files' caches hold at most together.
+    /// Under a memory limit, the bytes of the budget, which the open files' caches hold together
+    /// once a read has stored its blocks ([`Shared::reclaim`]).
     memory_bytes: Option<u64>,
     /// The size of the process-wide cache.
     shared_budget: u64,
@@ -4143,6 +4164,7 @@ impl RangeReader {
             shared.validator = shared.response_validator.clone();
         }
         let budget_use = shared.budget_use.clone();
+        // The blocks of its first read, fetched or taken from the process-wide cache.
         if budget_use.is_some() {
             shared.count_held();
         }
@@ -4447,6 +4469,16 @@ impl Shared {
         }
     }
 
+    /// Under a memory limit, counts the blocks this file holds as it stores them and takes the
+    /// excess over the budget back from the others ([`Shared::reclaim`]), during a read and not
+    /// only once it ends, so that a read of many blocks does not hold them besides the others'.
+    fn charge(&mut self) {
+        if self.budget_use.is_some() {
+            self.count_held();
+            self.reclaim();
+        }
+    }
+
     /// Drops this file's oldest blocks until they make `bytes` (or it holds none) for another file
     /// of its memory limit's budget.
     fn give_back(&mut self, bytes: u64) {
@@ -4469,8 +4501,8 @@ impl Shared {
     /// its lock is only tried, never waited for.
     fn reclaim(&self) {
         let (Some(budget), Some(mine)) = (self.memory_bytes, &self.budget_use) else { return };
-        let excess = || BUDGET_HELD.load(Ordering::Relaxed).saturating_sub(budget);
-        if excess() == 0 {
+        let over = || BUDGET_HELD.load(Ordering::Relaxed).saturating_sub(budget);
+        if over() == 0 {
             return;
         }
         // The registry stays locked until the files have given back, so that files reclaiming at
@@ -4479,24 +4511,34 @@ impl Shared {
         files.retain(|(_, file)| file.strong_count() > 0);
         let mut others: Vec<(u64, &BudgetFile)> =
             files.iter().filter(|(usage, _)| !Arc::ptr_eq(usage, mine)).map(|f| (f.0.last.load(Ordering::Relaxed), f)).collect();
-        // The most recently read of all the others keep theirs, busy or holding nothing as they may
-        // be; of the rest, the idle files that hold blocks give back, least recently read first.
+        // The most recently read of all the others keep their share, busy or holding nothing as
+        // they may be; of the rest, the idle files that hold blocks give back, least recently read
+        // first, and then those recent ones the blocks they hold over their share (one read alone
+        // before the others began may hold all the budget).
         others.sort_unstable_by_key(|&(last, _)| last);
         let keep = BUDGET_AT_ONCE.load(Ordering::Relaxed).saturating_sub(1);
-        others.truncate(others.len().saturating_sub(keep));
-        for (last, (usage, file)) in others {
-            let excess = excess();
-            if excess == 0 {
-                break;
-            }
-            if usage.busy.load(Ordering::Relaxed) || usage.held.load(Ordering::Relaxed) == 0 {
-                continue;
-            }
-            let Some(file) = file.upgrade() else { continue };
-            let Ok(mut other) = file.try_lock() else { continue };
-            // A file read again since it was chosen is now among the most recent: it keeps its blocks.
-            if usage.last.load(Ordering::Relaxed) == last {
-                other.give_back(excess);
+        let split = others.len().saturating_sub(keep);
+        let (older, recent) = others.split_at(split);
+        for (keeps_share, files) in [(false, older), (true, recent)] {
+            for &(last, (usage, file)) in files {
+                let excess = over();
+                if excess == 0 {
+                    return;
+                }
+                if usage.busy.load(Ordering::Relaxed) || usage.held.load(Ordering::Relaxed) == 0 {
+                    continue;
+                }
+                let Some(file) = file.upgrade() else { continue };
+                let Ok(mut other) = file.try_lock() else { continue };
+                // A file read again since it was chosen is now among the most recent: it keeps its blocks.
+                if usage.last.load(Ordering::Relaxed) != last {
+                    continue;
+                }
+                let share = if keeps_share { other.cache_blocks() as u64 * other.block_size } else { 0 };
+                let above = usage.held.load(Ordering::Relaxed).saturating_sub(share);
+                if above > 0 {
+                    other.give_back(excess.min(above));
+                }
             }
         }
     }
@@ -4610,6 +4652,7 @@ impl Shared {
                 if self.blocks.insert(b, d).is_none() {
                     self.order.push_back(b);
                 }
+                self.charge();
                 true
             }
             None => false,
@@ -4779,6 +4822,7 @@ impl Shared {
             self.claimed.retain(|b| landed.binary_search(b).is_err());
             release_in_flight(&self.key, self.block_size, landed);
         }
+        self.charge();
     }
 
     /// Whether this fetch splits its long runs into pieces fetched together: with parallel range
@@ -7765,6 +7809,77 @@ pub(crate) mod tests {
             assert_eq!(held(&large), 19, "the file read last keeps its blocks");
             assert_eq!(held(&small), 74 - 22, "the other gives back the bytes over the budget");
             assert_eq!(BUDGET_HELD.load(Ordering::Relaxed), 512 << 10, "the budget's bytes");
+            true
+        });
+    }
+
+    /// Under a memory limit a read takes the blocks over the budget back from the others as it
+    /// stores them, not only once it ends: of 512 KiB, a file holding 74 blocks of 4 KiB gives back
+    /// 6 while another, still being read, stores 60.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_read_takes_the_blocks_over_a_memory_limit_back_as_it_stores_them() {
+        crate::par::alone(120, || {
+            let data = test_data();
+            let (url, _) = serve(data.clone(), Mode::Ranges);
+            let _limit = crate::vsi::tests::RssLimit::set(4 << 20);
+            let mut first = RangeReader::open_with(&Remote::Url(url.clone()), options()).unwrap();
+            let second = RangeReader::open_with(&Remote::Url(url), options()).unwrap();
+            assert_eq!(read_range(&mut first, 0, data.len()), data);
+            assert_eq!(first.shared.lock().unwrap().blocks.len(), 74);
+            let mut reading = second.lock().unwrap();
+            reading.store(0, data[..60 * 4096].to_vec(), false);
+            assert_eq!(first.shared.lock().unwrap().blocks.len(), 68, "the idle file gave back during the read");
+            assert_eq!(BUDGET_HELD.load(Ordering::Relaxed), 512 << 10, "the budget's bytes, during the read");
+            drop(reading);
+            assert_eq!(BUDGET_HELD.load(Ordering::Relaxed), 512 << 10, "and after it");
+            true
+        });
+    }
+
+    /// Under a memory limit a file read alone, which took the whole budget, keeps only its share
+    /// once files are read at once, recent as its read is: of 256 KiB (64 blocks of 4 KiB) shared
+    /// by 2 files read at once (21 blocks each), it gives back the 21 another file then reads.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_file_read_alone_gives_back_its_blocks_over_its_share_once_files_are_read_at_once() {
+        crate::par::alone(120, || {
+            let data = test_data();
+            let (url, _) = serve(data.clone(), Mode::Ranges);
+            let _limit = crate::vsi::tests::RssLimit::set(2 << 20);
+            let mut alone = RangeReader::open_with(&Remote::Url(url.clone()), options()).unwrap();
+            let mut other = RangeReader::open_with(&Remote::Url(url), options()).unwrap();
+            let held = |r: &RangeReader| r.shared.lock().unwrap().blocks.len();
+            for off in (0..64 * 4096).step_by(16 << 10) {
+                assert_eq!(read_range(&mut alone, off as u64, 16 << 10), data[off..off + (16 << 10)]);
+            }
+            assert_eq!(held(&alone), 64, "the whole budget, read alone");
+            BUDGET_AT_ONCE.store(2, Ordering::Relaxed);
+            assert_eq!(read_range(&mut other, 0, 21 * 4096), data[..21 * 4096]);
+            assert_eq!([held(&alone), held(&other)], [43, 21], "the recent file kept its share, not all it held");
+            assert_eq!(BUDGET_HELD.load(Ordering::Relaxed), 256 << 10);
+            true
+        });
+    }
+
+    /// In a child of `fork`, the reads of the parent's other threads count as neither busy nor
+    /// read at once, and a read the forking thread ends there counts no lower than none.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_fork_child_counts_none_of_the_parents_reads_under_a_memory_limit() {
+        crate::par::alone(120, || {
+            let data = test_data();
+            let (url, _) = serve(data, Mode::Ranges);
+            let _limit = crate::vsi::tests::RssLimit::set(4 << 20);
+            let file = RangeReader::open_with(&Remote::Url(url), options()).unwrap();
+            let reading = file.lock().unwrap();
+            let usage = reading.budget_use.clone().unwrap();
+            assert_eq!((BUDGET_BUSY.load(Ordering::Relaxed), usage.busy.load(Ordering::Relaxed)), (1, true));
+            budget_after_fork();
+            assert_eq!((BUDGET_BUSY.load(Ordering::Relaxed), BUDGET_AT_ONCE.load(Ordering::Relaxed)), (0, 0));
+            assert!(!usage.busy.load(Ordering::Relaxed));
+            drop(reading);
+            assert_eq!(BUDGET_BUSY.load(Ordering::Relaxed), 0, "no wrap below none");
             true
         });
     }
