@@ -197,7 +197,14 @@ pub(crate) fn read_collection(path: &str) -> Result<Option<Layer>> {
         std::io::Seek::rewind(&mut file)?;
         Ok(file)
     };
-    Ok(crate::stream::read_geojson_collection(open, stem).unwrap_or(None))
+    // Rewritten in place, it may have given each pass another document.
+    let before = stamp(&file);
+    Ok(crate::stream::read_geojson_collection(open, stem, || stamp(&file) == before).unwrap_or(None))
+}
+
+/// What tells that an open file was written to: its length and modification time.
+fn stamp(file: &std::fs::File) -> Option<(u64, Option<std::time::SystemTime>)> {
+    file.metadata().ok().map(|m| (m.len(), m.modified().ok()))
 }
 
 /// Parses GeoJSON. `default_name` names a layer whose collection has no `name`.
@@ -208,7 +215,7 @@ pub fn parse(bytes: &[u8], default_name: &str) -> Result<Layer> {
     // features rather than the document's tree; anything else, and any document the scan cannot take
     // as the whole parse would, is parsed whole, errors included. The scan skips a byte order mark
     // itself.
-    if let Ok(Some(layer)) = crate::stream::read_geojson_collection(|| Ok(bytes), default_name) {
+    if let Ok(Some(layer)) = crate::stream::read_geojson_collection(|| Ok(bytes), default_name, || true) {
         return Ok(layer);
     }
     parse_tree(text, default_name)
@@ -2068,7 +2075,7 @@ mod tests {
                 assert_eq!(got, want, "document {k}: {doc:.200}");
             }
             let open = || Ok(std::fs::File::open(&path)?);
-            streamed.push(matches!(crate::stream::read_geojson_collection(open, &name), Ok(Some(_))));
+            streamed.push(matches!(crate::stream::read_geojson_collection(open, &name, || true), Ok(Some(_))));
         }
         // The collections that stream as they parse are read as streams; a document of another
         // shape, a number past the 64-bit range, a member that is no feature, an invalid or
@@ -2076,6 +2083,35 @@ mod tests {
         // byte order mark included) and a repeated `features` member are read whole.
         let expected = "TTTTTTTFFFFFFFFTFTFTFFFFTFFFFFFFFFFFFFFFT";
         assert_eq!(streamed.iter().map(|&s| if s { 'T' } else { 'F' }).collect::<String>(), expected);
+    }
+
+    /// A file rewritten in place between the two passes is not read as a mix of its documents, and
+    /// leaves no field type behind.
+    #[test]
+    fn a_file_rewritten_in_place_between_the_passes_is_not_streamed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("doc.geojson");
+        let write = |key: &str| {
+            let feature = format!(r#"{{"type":"Feature","properties":{{"{key}":[1]}},"geometry":null}}"#);
+            std::fs::write(&path, format!(r#"{{"type":"FeatureCollection","features":[{feature}]}}"#)).unwrap();
+        };
+        for rewritten in [false, true] {
+            write("a");
+            let file = std::fs::File::open(&path).unwrap();
+            let (before, passes) = (stamp(&file), std::cell::Cell::new(0));
+            let open = || {
+                passes.set(passes.get() + 1);
+                if rewritten && passes.get() == 2 {
+                    // Longer than the steps of the file system's clock.
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    write("b");
+                }
+                Ok(std::fs::File::open(&path)?)
+            };
+            let read = || crate::stream::read_geojson_collection(open, "doc", || stamp(&file) == before).unwrap();
+            let (layer, lists) = with_list_types(read);
+            assert_eq!((layer.is_none(), lists.is_empty()), (rewritten, rewritten));
+        }
     }
 
     /// A file replaced while it is read gives the old layer or the new one, never the features of
