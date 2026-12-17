@@ -394,10 +394,11 @@ class _AssetReader:
         if self.masked:
             data = self._decoded(data, item, invalid)
         if (down, across) != (1, 1):
-            part = np.s_[:, skip_y : skip_y + region[3], skip_x : skip_x + region[2]]
-            data = data.repeat(down, axis=1).repeat(across, axis=2)[part]
+            rows = (skip_y + np.arange(region[3])) // down
+            cols = (skip_x + np.arange(region[2])) // across
+            data = data.take(cols, axis=2).take(rows, axis=1)
             if invalid is not None:
-                invalid = invalid.repeat(down, axis=1).repeat(across, axis=2)[part]
+                invalid = invalid.take(cols, axis=2).take(rows, axis=1)
         return data, invalid
 
 
@@ -798,8 +799,10 @@ def _repeats(ref: _Entry, entry: _Entry) -> tuple[int, int] | None:
         transform=Affine(t.a / across, 0.0, t.c, 0.0, t.e / down, t.f),
         shape=(entry.shape[0] * down, entry.shape[1] * across),
     )
-    same = _same_size(_size(ref), _size(fine)) and _on_lattice(ref, fine)
-    return (down, across) if same else None
+    if not _same_size(_size(ref), _size(fine)) or not _on_lattice(ref, fine):
+        return None
+    # Slightly off the lattice, the box an entry is read for starts or ends a pixel further.
+    return (down, across) if _lattice(ref, fine) == _resampled_box(ref, entry) else None
 
 
 def _resampled_box(ref: _Entry, entry: _Entry) -> _Box:

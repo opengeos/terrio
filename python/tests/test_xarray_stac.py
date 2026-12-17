@@ -1706,6 +1706,16 @@ def test_nearest_copies_pixels_that_are_whole_numbers_of_the_cubes(
     np.testing.assert_array_equal(ds.red, expected[:, part["y"], part["x"]])
 
 
+@pytest.mark.parametrize("off", [-1e-3, -1e-4, 1e-4, 1e-3])
+def test_pixels_copied_to_a_grid_slightly_off_are_not_shifted(pyramids, off):
+    cube = txr.open_stac(pyramids[:1], ["red"]).compute()
+    t = cube.terrio.transform()
+    fine = rio.Affine(t.a / 2, 0, t.c + off, 0, t.e / 2, t.f + off)
+    like = _grid("EPSG:32631", fine, cube.sizes["y"] * 2, cube.sizes["x"] * 2)
+    ds = txr.open_stac(pyramids[:1], ["red"], like=like)
+    np.testing.assert_array_equal(ds.red, cube.red.values.repeat(2, axis=1).repeat(2, axis=2))
+
+
 def test_a_resampling_of_a_band_not_read_is_an_error(pyramids):
     with pytest.raises(ValueError, match=r"assets that are not read: \['scl'\]"):
         txr.open_stac(pyramids[:1], ["red", "nir"], resampling={"scl": "nearest"})
