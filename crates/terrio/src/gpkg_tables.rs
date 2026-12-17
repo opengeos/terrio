@@ -40,8 +40,9 @@
 //! (`-journal`) whose header is valid, which the vector reader instead rolls back in memory; only
 //! the journal's 28-byte header is read, so a leftover journal with no pages to roll back is
 //! refused too. A change to the file while it is open (its length, modification or status-change
-//! time) fails the next page read; a file renamed over the path is not seen, and the file opened
-//! goes on being read. A remote file (HTTP(S), S3, Google Cloud Storage,
+//! time) fails the next page read. A file renamed over the path is never read in its place, but
+//! the replacement can change the opened file's status-change time, which then fails the read too.
+//! A remote file (HTTP(S), S3, Google Cloud Storage,
 //! Azure) is read in place by range requests, and a response showing another `ETag` or
 //! `Last-Modified` than the open's fails the read; its `-wal` is not looked for. A `/vsimem/` file
 //! or bytes ([`GpkgTables::from_bytes`]) are read as they are.
@@ -413,7 +414,7 @@ impl<D: std::ops::Deref<Target = GpkgTables>> StoredRows<D> {
         let limits = db.limits;
         let Some((rowid, size)) = self.cursor.peek(&db.db)? else { return Ok(None) };
         // Names are the database's content: escaped before they reach an error message.
-        let table = shown(&self.table);
+        let table = Shown(&self.table);
         if self.rows >= limits.max_rows {
             return Err(Error::ResourceLimit(format!("table '{table}' has more than max_rows ({}) rows", limits.max_rows)));
         }
@@ -538,8 +539,21 @@ fn describe(name: String, root: u32, sql: String) -> StoredTable {
 /// paragraph separator and bidirectional override or isolate written as `\u{N}`, so that it
 /// cannot move the cursor or send a terminal escape.
 fn shown(text: &str) -> String {
-    let escaped = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-    text.chars().map(|c| if escaped(c) { format!("\\u{{{:x}}}", u32::from(c)) } else { c.to_string() }).collect()
+    Shown(text).to_string()
+}
+
+/// [`shown`] as it is formatted, so that a name is escaped only when a message is written.
+struct Shown<'a>(&'a str);
+
+impl std::fmt::Display for Shown<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::fmt::Write;
+        let escaped = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+        for c in self.0.chars() {
+            if escaped(c) { write!(f, "\\u{{{:x}}}", u32::from(c))? } else { f.write_char(c)? }
+        }
+        Ok(())
+    }
 }
 
 /// A column affinity.

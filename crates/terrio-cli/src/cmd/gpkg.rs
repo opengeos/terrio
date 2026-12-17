@@ -214,22 +214,38 @@ fn text_cell(value: &terrio::gpkg_tables::StoredValue) -> String {
     if !text.chars().any(unsafe_char) {
         return value.to_string();
     }
-    let mut parts = Vec::new();
-    let mut run = String::new();
+    use std::fmt::Write;
+    // One buffer: a text of many unsafe characters makes no allocation for each.
+    let mut out = String::with_capacity(text.len() + 2);
+    let mut quoted = false;
     for c in text.chars() {
         if unsafe_char(c) {
-            if !run.is_empty() {
-                parts.push(format!("'{}'", std::mem::take(&mut run).replace('\'', "''")));
+            if quoted {
+                out.push('\'');
+                quoted = false;
             }
-            parts.push(format!("char({})", u32::from(c)));
+            if !out.is_empty() {
+                out.push_str("||");
+            }
+            let _ = write!(out, "char({})", u32::from(c));
         } else {
-            run.push(c);
+            if !quoted {
+                if !out.is_empty() {
+                    out.push_str("||");
+                }
+                out.push('\'');
+                quoted = true;
+            }
+            if c == '\'' {
+                out.push('\'');
+            }
+            out.push(c);
         }
     }
-    if !run.is_empty() {
-        parts.push(format!("'{}'", run.replace('\'', "''")));
+    if quoted {
+        out.push('\'');
     }
-    parts.join("||")
+    out
 }
 
 /// Whether a character would move the cursor, start a terminal escape or reorder the text around
@@ -382,6 +398,8 @@ mod tests {
     fn text_output_escapes_what_would_reach_the_terminal() {
         assert_eq!(super::text_cell(&StoredValue::Text("it's".into())), "'it''s'");
         assert_eq!(super::text_cell(&StoredValue::Text("\x1b[2Ja\nb\u{202e}".into())), "char(27)||'[2Ja'||char(10)||'b'||char(8238)");
+        assert_eq!(super::text_cell(&StoredValue::Text("\0\0a'".into())), "char(0)||char(0)||'a'''");
+        assert_eq!(super::text_cell(&StoredValue::Text("\0".repeat(100_000))).len(), 100_000 * 9 - 2);
         assert_eq!(super::printable("na\x1bme\u{2028}"), "na\\u{1b}me\\u{2028}");
     }
 }

@@ -15,7 +15,8 @@ enum Pages {
     /// A local file whose stamp (length, modification and status-change times) was taken at open,
     /// and is checked again after each page read, so that pages read after a writer changed the
     /// file are an error rather than rows from two versions of it. A file renamed over the path
-    /// is not seen: the file opened goes on being read, one version.
+    /// is never read in its place; unlinking the opened one changes its status-change time, so
+    /// the next page read fails.
     Pinned(std::fs::File, FileStamp),
     /// A database image held in memory.
     Memory(Vec<u8>),
