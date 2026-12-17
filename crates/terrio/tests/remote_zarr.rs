@@ -114,14 +114,8 @@ fn serve(root: PathBuf) -> (String, Counter) {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(c.delay_ms.load(Ordering::SeqCst)));
                 let path = first.split_whitespace().nth(1).unwrap_or("/").split('?').next().unwrap().trim_start_matches('/').to_string();
-                // Answered (or dropped) when this guard goes.
-                struct Done(Arc<AtomicU64>);
-                impl Drop for Done {
-                    fn drop(&mut self) {
-                        self.0.fetch_sub(1, Ordering::SeqCst);
-                    }
-                }
-                let _done = Done(c.in_flight.clone());
+                // Done before any answer: a client that has one may make its next request at once.
+                c.in_flight.fetch_sub(1, Ordering::SeqCst);
                 // Ended when it is answered: a request made after the answer starts later.
                 c.spans.lock().unwrap().push((path.clone(), started, std::time::Instant::now()));
                 c.paths.lock().unwrap().push(path.clone());
@@ -488,6 +482,8 @@ fn remote_chunks_are_fetched_more_at_once_than_cores() {
     // The server answers once 24 requests are in flight (or after 10 s): on the pool's 2
     // threads, at most 2 would be.
     counter.hold_for.store(24, Ordering::SeqCst);
+    // Then 50 ms more, so that any requests past the limit of 32 are in flight too.
+    counter.delay_ms.store(50, Ordering::SeqCst);
     let bands: Vec<usize> = (1..=40).collect();
     let w = r.read_window(Window::new(0, 0, 16, 16), &WindowOptions { bands, overview: None }).unwrap();
     assert_eq!(counter.take().0, 40);
