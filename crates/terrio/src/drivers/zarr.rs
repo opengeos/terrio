@@ -1010,6 +1010,10 @@ fn pcodec_decode(b: &[u8], stored: Stored, most: usize) -> Result<Vec<u8>> {
         return Err(bad(format!("pcodec: a chunk decompressing to more than {most} bytes")));
     }
     out.truncate(progress.n_processed * size);
+    if cfg!(target_endian = "big") {
+        // As the chunks of the other codecs.
+        out.chunks_exact_mut(size).for_each(<[u8]>::reverse);
+    }
     Ok(out)
 }
 
