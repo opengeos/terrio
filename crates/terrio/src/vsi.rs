@@ -1912,12 +1912,12 @@ impl RemoteFile {
         }
     }
 
-    /// Sends the finished file in one request, replacing the object unless only new ones are written.
+    /// Sends the finished file, replacing the object unless only new ones are written.
     pub(crate) fn send(self) -> Result<()> {
         #[cfg(remote)]
         {
             use crate::http::store;
-            store::put_if(&self.object, store::file_payload(self.file.path()), self.only_new)
+            store::put_file(&self.object, self.file.path(), self.only_new)
         }
         #[cfg(not(remote))]
         {

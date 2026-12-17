@@ -1916,6 +1916,25 @@ mod remote_tests {
         }
     }
 
+    /// A large file is sent in parts, and is the local file.
+    #[test]
+    fn a_large_object_holds_the_bytes_of_the_local_file() {
+        use crate::ops::create::{CreateOptions, create_raster_file};
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("out.tif");
+        let create = |path: &str| {
+            let o = CreateOptions { size: Some((5000, 5000)), band_count: Some(1), burn: vec![7.0], ..Default::default() };
+            create_raster_file(path, None, &o, &options(RasterDriver::GTiff, "NONE")).unwrap();
+        };
+        create(local.to_str().unwrap());
+        with_bucket(|bucket| {
+            create("s3://bucket/out.tif");
+            let b = bucket.lock().unwrap();
+            assert!(b.objects["/bucket/out.tif"] == std::fs::read(&local).unwrap());
+            assert_eq!(b.requests.iter().filter(|(method, _)| method == "PUT").count(), 3);
+        });
+    }
+
     /// A created Zarr store is checked by its own writer, which lists it: credentials that list and write
     /// but do not read are enough, and a store that is there is refused before the raster is made, here one
     /// that no memory holds. So are those of a pipeline.

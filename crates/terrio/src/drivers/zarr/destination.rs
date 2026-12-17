@@ -293,7 +293,7 @@ pub(crate) mod remote_tests {
     use super::*;
     use crate::raster::{DataType, Raster, RasterConfig, RasterData};
     use crate::{RasterDataset, RasterWriteOptions, ZarrWriter};
-    use std::collections::{BTreeMap, HashSet};
+    use std::collections::{BTreeMap, HashMap, HashSet};
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
 
@@ -308,8 +308,12 @@ pub(crate) mod remote_tests {
         pub(crate) requests: Vec<(String, String)>,
         /// Paths whose next upload is answered 503.
         pub(crate) busy: HashSet<String>,
-        /// Paths whose uploads are answered 403.
+        /// Paths whose uploads are answered 403, or with the start of a query, the requests that have it.
         pub(crate) refused: HashSet<String>,
+        /// The parts (blocks) of the uploads that are not complete, by `path` then by number (id).
+        pub(crate) parts: HashMap<String, HashMap<String, Vec<u8>>>,
+        /// Whether a completed upload in parts is answered 200 with an error, and not written.
+        pub(crate) incomplete: bool,
         /// Whether listings are answered 403.
         pub(crate) unlisted: bool,
         /// The status every read of an object is answered with, existing or not.
@@ -349,12 +353,45 @@ pub(crate) mod remote_tests {
         let mut b = bucket.lock().unwrap();
         b.requests.push((method.into(), target.into()));
         let (mut status, mut extra, mut out) = ("200 OK", String::new(), Vec::new());
-        if method == "PUT" {
-            if b.refused.contains(path) {
+        let field = |name: &str| query.split('&').find_map(|f| f.split_once('=').filter(|(k, _)| *k == name)).map(|(_, v)| v);
+        let exists = header("if-none-match") == Some("*") && b.objects.contains_key(path);
+        let refused = b.refused.contains(path) || b.refused.iter().any(|r| r.contains('?') && target.starts_with(r.as_str()));
+        if let Some(id) = field("partNumber").or(field("blockid"))
+            && !refused
+            && !b.busy.remove(target)
+        {
+            assert!(method == "PUT" && field("uploadId").is_none_or(|upload| upload == "id%2F1"));
+            extra = format!("ETag: \"tag{id}\"\r\n");
+            b.parts.entry(path.into()).or_default().insert(id.into(), body);
+        } else if query == "uploads" {
+            b.parts.insert(path.into(), HashMap::new());
+            out = "<InitiateMultipartUploadResult><UploadId>id/1</UploadId></InitiateMultipartUploadResult>".into();
+        } else if (method == "POST" && field("uploadId").is_some()) || field("comp") == Some("blocklist") {
+            let list = String::from_utf8(body).unwrap();
+            let tags = crate::vsi::listing::xml_elements(&list, "ETag");
+            let mut ids = crate::vsi::listing::xml_elements(&list, "PartNumber");
+            assert!(ids.iter().zip(&tags).all(|(id, tag)| *tag == format!("\"tag{id}\"")) && ids.len() == tags.len());
+            ids.extend(crate::vsi::listing::xml_elements(&list, "Latest"));
+            if exists {
+                status = if method == "POST" { "412 Precondition Failed" } else { "409 Conflict" };
+            } else if b.incomplete {
+                out = "<Error><Code>InternalError</Code></Error>".into();
+            } else {
+                let parts = b.parts.remove(path).unwrap();
+                assert_eq!(parts.len(), ids.len());
+                let object = ids.iter().flat_map(|id| parts[*id].clone()).collect();
+                b.objects.insert(path.into(), object);
+                out = "<CompleteMultipartUploadResult></CompleteMultipartUploadResult>".into();
+            }
+        } else if method == "DELETE" && field("uploadId").is_some() {
+            b.parts.remove(path);
+            status = "204 No Content";
+        } else if method == "PUT" {
+            if refused {
                 status = "403 Forbidden";
-            } else if b.busy.remove(path) {
+            } else if b.busy.remove(path) || field("partNumber").is_some() {
                 status = "503 Slow Down";
-            } else if header("if-none-match") == Some("*") && b.objects.contains_key(path) {
+            } else if exists {
                 status = "412 Precondition Failed";
             } else {
                 b.objects.insert(path.into(), body);

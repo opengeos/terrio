@@ -929,7 +929,7 @@ query attached to the archive, for example
 `copy SRC DST` copies a file to `DST`, or into it when `DST` is an existing directory (or ends
 with `/`; a local destination directory named this way must already exist); a directory needs `-r` and is copied as `DST`, or into an existing `DST` as
 `DST/<name>`, as GDAL does. `--skip-errors` goes on past the files that fail, reporting them.
-Copies within S3 are server-side (`x-amz-copy-source`), uploads are single `PUT`s (up to 5 GiB),
+Copies within S3 are server-side (`x-amz-copy-source`), uploads are single `PUT`s up to 5 GiB and are sent in parts above,
 and other remote copies go through a temporary file. Local files are written to a temporary file
 renamed into place, so a failed copy leaves an existing target as it was.
 
@@ -1031,7 +1031,7 @@ batches around them. Azure blobs are deleted one request each.
 Differences from GDAL (checked with 3.13.3): entries are sorted (GDAL prints local directories in the order
 the file system returns them); dates are UTC (a zip member's date is its stored DOS time, as
 GDAL prints it); HTTP index names stay percent-encoded, as GDAL keeps them. Not supported:
-`sync -j/--num-threads` (requests are sequential), multipart uploads (objects over 5 GiB), Azure
+`sync -j/--num-threads` (requests are sequential), copies within S3 of objects over 5 GiB, Azure
 shared-key authentication, writing to Google Cloud Storage's own API, empty directory
 creation on destinations that cannot represent them (local directories are supported; S3 uses marker keys), progress bars, and the virtual file
 systems `/vsigzip/`, `/vsi7z/`, `/vsirar/`, `/vsiswift/`, `/vsioss/`, `/vsiadls/`, `/vsihdfs/`
