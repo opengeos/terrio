@@ -277,15 +277,17 @@ terrio convert dem.tif s3://bucket/dem.tif -f COG
 terrio dem slope dem.tif az://container/slope.tif
 ```
 
-The file is written to a temporary file, then sent in one request: the object is the file written to
-disk with the same options, and one that is there is replaced only once the new one is complete. The
-temporary directory (`TERRIO_TMPDIR` or `CPL_TMPDIR` names another, better where `/tmp` is in memory)
-needs room for the file, and for a COG about as much again while it is laid out. Refused are files over 5 GiB, once they are written, and
-those whose nodata values, category names or color table need an `.aux.xml` file, before anything is
-written. An object is not updated in place. The other locations are refused as
-[for Zarr stores](#writing-zarr-stores). In Python, `terrio.write_raster` and `terrio.convert` write to
-these stores, and so do `terrio.rio` and the `to_raster` of xarray for a GeoTIFF held in memory; they do not
-yet for a COG, or for a GeoTIFF too large to be held.
+The file is written to a temporary file, then sent in one request: the object is the file written to disk
+with the same options, and one that is there is replaced only once the new one is complete. The temporary
+directory (`TERRIO_TMPDIR` or `CPL_TMPDIR` names another, which is better if `/tmp` is in memory) needs
+room for the file, and for a COG about as much again while it is laid out. Refused are files over 5 GiB,
+once they are written, and those whose nodata values, category names or color table need an `.aux.xml`
+file, before anything is written. An object is not updated in place. The other locations are refused as
+[for Zarr stores](#writing-zarr-stores).
+
+In Python, `terrio.write_raster`, `terrio.convert`, `terrio.GeoTiffWriter`, `terrio.rio` and the
+`to_raster` of xarray write to these stores. A raster that `terrio.rio` does not hold in memory needs
+room for its pixels in the temporary directory too.
 
 ## Writing Zarr stores
 

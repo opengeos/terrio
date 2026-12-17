@@ -3115,6 +3115,8 @@ pub(crate) use super::common::{xml_escape, xml_unescape};
 /// ```
 pub struct GeoTiffWriter {
     inner: RowWriter,
+    /// The temporary file written in place of an object, which [`Self::finish`] sends.
+    remote: Option<crate::vsi::RemoteFile>,
 }
 
 /// How a [`GeoTiffWriter`] writes: a GeoTIFF's blocks as their rows come, or a COG's levels as
@@ -3190,6 +3192,7 @@ impl GeoTiffWriter {
     /// [`crate::write_raster_dataset`] for GeoTIFFs and COGs; for GeoTIFFs, `options.mask` asks
     /// for an internal mask, whose rows are given with the pixels'. A COG's overviews are
     /// computed as their rows come, the file the same, byte for byte, as `write_raster_dataset`'s.
+    /// For a `path` in S3 or Azure, the rows go to a temporary file, which [`Self::finish`] sends.
     ///
     /// # Errors
     /// For explicit overview factors, a source's overviews to copy, and compressions
@@ -3198,7 +3201,12 @@ impl GeoTiffWriter {
     /// the writer holds, a row of its blocks of every band (twice while rows are appended to
     /// it), cannot fit in the memory the process can use ([`crate::usable_memory`]).
     pub fn create(path: &str, header: &crate::RasterDataset, options: &crate::RasterWriteOptions) -> Result<Self> {
-        Self::create_with_sidecar(path, header, options, None)
+        let Some(remote) = crate::vsi::RemoteFile::create(path)? else {
+            crate::dataset::ensure_writable_location(path)?;
+            return Self::create_with_sidecar(path, header, options, None);
+        };
+        let writer = Self::create_with_sidecar(remote.path(), header, options, None)?;
+        Ok(Self { remote: Some(remote), ..writer })
     }
 
     /// [`GeoTiffWriter::create`], for a caller that writes the GeoTIFF's `.aux.xml` once the
@@ -3215,7 +3223,7 @@ impl GeoTiffWriter {
         } else {
             RowWriter::Tiff(Box::new(TiffRows::create(path, header, options, sidecar)?))
         };
-        Ok(Self { inner })
+        Ok(Self { inner, remote: None })
     }
 
     /// The number of rows given so far.
@@ -3320,7 +3328,8 @@ impl GeoTiffWriter {
         }
     }
 
-    /// Writes the directories (and the COG's levels) and closes the file.
+    /// Writes the directories (and the COG's levels) and closes the file, or sends it to the object
+    /// store `path` names.
     ///
     /// # Errors
     /// When rows are missing, a block row of a GeoTIFF or a COG's row of tiles or overview rows
@@ -3328,9 +3337,10 @@ impl GeoTiffWriter {
     /// file is then left empty.
     pub fn finish(self) -> Result<()> {
         match self.inner {
-            RowWriter::Tiff(t) => (*t).finish(),
-            RowWriter::Cog(c) => c.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner).finish(),
+            RowWriter::Tiff(t) => (*t).finish()?,
+            RowWriter::Cog(c) => c.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner).finish()?,
         }
+        self.remote.map_or(Ok(()), crate::vsi::RemoteFile::send)
     }
 }
 
