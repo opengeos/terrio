@@ -22,6 +22,7 @@ import xarray
 from affine import Affine
 
 from terrio import _terrio
+from terrio.rio.crs import CRS
 from terrio.xarray import _ops
 
 # Pixels per strip: a zone's values are dropped once its last strip is reduced.
@@ -278,8 +279,15 @@ def _blocks(array: xarray.DataArray, windows: list) -> list[tuple]:
 
 
 def _zone_boxes(zones: _terrio.Layer, transform: Sequence[float], crs: str | None) -> np.ndarray:
-    """The (col0, row0, col1, row1) box of every zone on a grid, a pixel larger on each side."""
+    """The (col0, row0, col1, row1) box of every zone on a grid, a pixel larger on each side.
+
+    One of everything in a geocentric CRS.
+    """
     if crs is not None:
+        both = (CRS.from_user_input(zones.crs_wkt), CRS.from_user_input(crs))
+        if not all(c.is_projected or c.is_geographic for c in both):
+            # Geocentric: `to_crs` takes the heights of the vertices, the reducer none.
+            return np.array([[-np.inf, -np.inf, np.inf, np.inf]])
         zones = zones.to_crs(crs)  # its vertices, as the reducer does
     shapely = _shapely()
     bounds = shapely.bounds(shapely.from_wkb(zones.to_wkb()))
@@ -306,7 +314,9 @@ def _parts(
     first = np.searchsorted(x_edges[1:], np.maximum(col0, 0), side="right")
     last = np.searchsorted(x_edges[1:], np.minimum(col1, x_edges[-1]) - 1, side="right")
     out = []
-    for top, bottom in zip(y_edges[:-1], y_edges[1:], strict=True):
+    start = np.searchsorted(y_edges, rows.start, side="right") - 1
+    stop = np.searchsorted(y_edges, rows.stop, side="left")
+    for top, bottom in itertools.pairwise(y_edges[start : stop + 1]):
         top, bottom = max(int(top), rows.start), min(int(bottom), rows.stop)
         if top >= bottom:
             continue

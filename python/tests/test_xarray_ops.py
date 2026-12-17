@@ -438,6 +438,21 @@ def test_zonal_stats_of_a_cube_computes_only_the_chunks_near_a_zone(mode, zones_
     assert sorted(calls) == sorted((t, *at) for t in (0, 1) for at in near)
 
 
+def test_zonal_stats_of_a_dask_cube_in_a_geocentric_crs_equals_the_one_in_memory():
+    pytest.importorskip("shapely")
+    ring = [[0.1, 0.1, 1000], [0.2, 0.1, 1000], [0.2, 0.2, 1000], [0.1, 0.2, 1000]]
+    zones = terrio.Layer.from_geojson(
+        {"type": "Polygon", "coordinates": [[*ring, ring[0]]]}, crs="EPSG:4326"
+    )
+    cube = xr.DataArray(np.ones((1, 240, 120)), dims=("time", "y", "x"), name="v")
+    cube = cube.terrio.write_crs("EPSG:4978")
+    cube = cube.terrio.write_transform(Affine(10.0, 0.0, 6378000.0, 0.0, -100.0, 23000.0))
+    expected = cube.terrio.zonal_stats(zones, stats=["count", "mean"])
+    assert expected.sel(statistic="mean").item() == 1
+    lazy = cube.chunk({"time": 1, "y": 40, "x": 20})
+    xr.testing.assert_identical(lazy.terrio.zonal_stats(zones, stats=["count", "mean"]), expected)
+
+
 def test_zonal_stats_of_a_cube_selects_the_layer_of_any_zones_input(files, cube, tmp_path):
     """`layer=` picks a layer of a VectorDataset as of a path, and names the layer a `Layer`
     must be."""
