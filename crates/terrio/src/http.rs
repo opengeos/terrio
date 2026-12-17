@@ -4422,7 +4422,9 @@ impl Shared {
     /// of the open files' budget when that is less (never under 16 blocks), shared by the files
     /// read at once ([`BUDGET_AT_ONCE`]), not by all those open: the others give their blocks back
     /// as it reads ([`Shared::reclaim`]). A file read alone has the whole budget (a scan of a large
-    /// file reads best with a large cache); with others read at once each is counted twice but the
+    /// file reads best with a large cache), as long as no files were read at once since the first
+    /// of the open ones was opened: the count is the most read at once until all of them close.
+    /// With others read at once each is counted twice but the
     /// first, as readers on other threads decode as well as fetch, so that together they cache
     /// less as they are more (all of it for one, half of it for many).
     fn cache_blocks(&self) -> usize {
@@ -4446,8 +4448,8 @@ impl Shared {
     }
 
     /// Drops this file's oldest blocks until they make `bytes` (or it holds none) for another file
-    /// of its memory limit's budget. Returns the bytes it dropped.
-    fn give_back(&mut self, bytes: u64) -> u64 {
+    /// of its memory limit's budget.
+    fn give_back(&mut self, bytes: u64) {
         let mut dropped = 0;
         while dropped < bytes
             && let Some(old) = self.order.pop_front()
@@ -4457,7 +4459,6 @@ impl Shared {
             }
         }
         self.count_held();
-        dropped
     }
 
     /// Under a memory limit, once a read leaves the open files holding more blocks than the
@@ -4468,10 +4469,12 @@ impl Shared {
     /// its lock is only tried, never waited for.
     fn reclaim(&self) {
         let (Some(budget), Some(mine)) = (self.memory_bytes, &self.budget_use) else { return };
-        let mut excess = BUDGET_HELD.load(Ordering::Relaxed).saturating_sub(budget);
-        if excess == 0 {
+        let excess = || BUDGET_HELD.load(Ordering::Relaxed).saturating_sub(budget);
+        if excess() == 0 {
             return;
         }
+        // The registry stays locked until the files have given back, so that files reclaiming at
+        // once do not each take the same excess; it is only tried on the others' locks, never waited.
         let mut files = budget_files();
         files.retain(|(_, file)| file.strong_count() > 0);
         let mut others: Vec<(u64, &BudgetFile)> =
@@ -4481,19 +4484,19 @@ impl Shared {
         others.sort_unstable_by_key(|&(last, _)| last);
         let keep = BUDGET_AT_ONCE.load(Ordering::Relaxed).saturating_sub(1);
         others.truncate(others.len().saturating_sub(keep));
-        let givers: Vec<Arc<Mutex<Shared>>> = others
-            .iter()
-            .filter(|(_, (usage, _))| !usage.busy.load(Ordering::Relaxed) && usage.held.load(Ordering::Relaxed) > 0)
-            .filter_map(|(_, (_, file))| file.upgrade())
-            .collect();
-        drop(others);
-        drop(files);
-        for file in &givers {
+        for (last, (usage, file)) in others {
+            let excess = excess();
             if excess == 0 {
                 break;
             }
-            if let Ok(mut other) = file.try_lock() {
-                excess = excess.saturating_sub(other.give_back(excess));
+            if usage.busy.load(Ordering::Relaxed) || usage.held.load(Ordering::Relaxed) == 0 {
+                continue;
+            }
+            let Some(file) = file.upgrade() else { continue };
+            let Ok(mut other) = file.try_lock() else { continue };
+            // A file read again since it was chosen is now among the most recent: it keeps its blocks.
+            if usage.last.load(Ordering::Relaxed) == last {
+                other.give_back(excess);
             }
         }
     }
