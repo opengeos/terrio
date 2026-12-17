@@ -482,6 +482,8 @@ fn remote_chunks_are_fetched_more_at_once_than_cores() {
     // The server answers once 24 requests are in flight (or after 10 s): on the pool's 2
     // threads, at most 2 would be.
     counter.hold_for.store(24, Ordering::SeqCst);
+    // Then 50 ms more, so that any requests past the limit of 32 are in flight too.
+    counter.delay_ms.store(50, Ordering::SeqCst);
     let bands: Vec<usize> = (1..=40).collect();
     let w = r.read_window(Window::new(0, 0, 16, 16), &WindowOptions { bands, overview: None }).unwrap();
     assert_eq!(counter.take().0, 40);
