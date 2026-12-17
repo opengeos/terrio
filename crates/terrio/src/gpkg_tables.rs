@@ -392,11 +392,11 @@ impl<D: std::ops::Deref<Target = GpkgTables>> StoredRows<D> {
     ///
     /// As [`GpkgTables::rows`].
     pub fn new(db: D, name: &str) -> Result<Self> {
-        let table = db.table(name).ok_or_else(|| Error::InvalidArgument(format!("the database has no table '{name}'")))?;
+        let table = db.table(name).ok_or_else(|| Error::InvalidArgument(format!("the database has no table '{}'", shown(name))))?;
         if let Some(why) = &table.refusal {
-            return Err(Error::Unsupported(format!("table '{}': {why}", table.name)));
+            return Err(Error::Unsupported(format!("table '{}': {}", shown(&table.name), shown(why))));
         }
-        let layout = table.layout.clone().ok_or_else(|| Error::Unsupported(format!("table '{}' cannot be read", table.name)))?;
+        let layout = table.layout.clone().ok_or_else(|| Error::Unsupported(format!("table '{}' cannot be read", shown(&table.name))))?;
         let (table_name, columns, rowid_column, root) = (table.name.clone(), table.columns.len(), table.rowid_column, table.root);
         let cursor = db.db.record_cursor(root);
         Ok(Self { db, table: table_name, columns, rowid_column, layout, cursor, rows: 0, bytes: 0, done: false })
@@ -411,7 +411,8 @@ impl<D: std::ops::Deref<Target = GpkgTables>> StoredRows<D> {
         let db = &*self.db;
         let limits = db.limits;
         let Some((rowid, size)) = self.cursor.peek(&db.db)? else { return Ok(None) };
-        let table = &self.table;
+        // Names are the database's content: escaped before they reach an error message.
+        let table = shown(&self.table);
         if self.rows >= limits.max_rows {
             return Err(Error::ResourceLimit(format!("table '{table}' has more than max_rows ({}) rows", limits.max_rows)));
         }
@@ -448,7 +449,8 @@ impl<D: std::ops::Deref<Target = GpkgTables>> StoredRows<D> {
         for (column, default) in self.layout.defaults.iter().enumerate().skip(values.len()) {
             let default = default.as_ref().map_err(|default| {
                 Error::Unsupported(format!(
-                    "row {rowid} of table '{table}' was stored before column {column} was added, and this reader does not convert its default ({default}) to the column's affinity"
+                    "row {rowid} of table '{table}' was stored before column {column} was added, and this reader does not convert its default ({}) to the column's affinity",
+                    shown(default)
                 ))
             })?;
             if let StoredValue::Text(t) = default {
@@ -529,6 +531,14 @@ fn describe(name: String, root: u32, sql: String) -> StoredTable {
             .collect(),
     });
     table
+}
+
+/// Text from the database as an error message shows it: each control character, line or
+/// paragraph separator and bidirectional override or isolate written as `\u{N}`, so that it
+/// cannot move the cursor or send a terminal escape.
+fn shown(text: &str) -> String {
+    let escaped = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    text.chars().map(|c| if escaped(c) { format!("\\u{{{:x}}}", u32::from(c)) } else { c.to_string() }).collect()
 }
 
 /// A column affinity.

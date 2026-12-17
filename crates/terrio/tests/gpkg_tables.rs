@@ -158,6 +158,9 @@ fn catalog_and_unregistered_tables_are_listed() {
     assert_eq!(db.table("features").unwrap().rowid_column, Some(0));
     assert!(db.rows("gpkg_geometry_columns").unwrap().next().is_none());
     assert!(matches!(db.rows("absent"), Err(Error::InvalidArgument(_))));
+    // A name reaches an error message escaped, never as a terminal escape.
+    let error = db.rows("absent\x1b[2J").unwrap_err().to_string();
+    assert!(error.contains("absent\\u{1b}[2J") && !error.contains('\x1b'), "{error}");
     let text: Vec<String> = db.rows("extension_metadata").unwrap().map(|r| r.unwrap().values[0].to_string()).collect();
     assert_eq!(text, ["X'00FF'"]);
 }

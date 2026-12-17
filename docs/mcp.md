@@ -76,6 +76,9 @@ you intend to allow, and review source and destination arguments before permitti
 - `info`, `formats`, `crs`, `mdinfo`, `mdread`, `compare`, `validate-cog`, `gpkg-validate`,
   `gpkg-tables`, `identify`, `dataset-files` and `check` are annotated read-only. The other
   commands can write output files, and can overwrite existing ones.
+- Read-only tools still return what they read: `gpkg-tables` returns the rows of any SQLite
+  database the server process can read, not only GeoPackages, so limit the server's filesystem
+  access to the files an agent may see.
 - These annotations are hints for the client, not enforcement. terrio requires no separate
   confirmation argument.
 - The `vsi` tool also copies local files to S3 or Azure destinations, without restricting them,
