@@ -277,12 +277,14 @@ terrio convert dem.tif s3://bucket/dem.tif -f COG
 terrio dem slope dem.tif az://container/slope.tif
 ```
 
-The file is written to a temporary file, then sent in one request: the object is the file written to disk
-with the same options, and one that is there is replaced only once the new one is complete. The temporary
-directory (`TERRIO_TMPDIR` or `CPL_TMPDIR` names another, which is better if `/tmp` is in memory) needs
-room for the file, and for a COG about as much again while it is laid out. Refused are files over 5 GiB,
-once they are written, and those whose nodata values, category names or color table need an `.aux.xml`
-file, before anything is written. An object is not updated in place. The other locations are refused as
+The file is written to a temporary file, then sent: the object is the file written to disk with the same
+options, and one that is there is replaced only once the new one is complete. A file over 16 MiB is sent
+in parts of 8 MiB (more above 78 GiB), up to eight at once, or whole when the store refuses the parts. The parts of an upload to S3 that fails are
+removed, which needs the `s3:AbortMultipartUpload` permission; those of a process that is killed stay until
+a lifecycle rule of the bucket removes them. The temporary directory (`TERRIO_TMPDIR` or `CPL_TMPDIR` names
+another, which is better if `/tmp` is in memory) needs room for the file, and for a COG about as much again
+while it is laid out. Files whose nodata values, category names or color table need an `.aux.xml` file are
+refused, before anything is written. An object is not updated in place. The other locations are refused as
 [for Zarr stores](#writing-zarr-stores).
 
 In Python, `terrio.write_raster`, `terrio.convert`, `terrio.GeoTiffWriter`, `terrio.rio` and the
@@ -816,7 +818,7 @@ not expose separate limit settings.
 
 `terrio vsi` lists, copies, synchronizes, moves and deletes files on these locations and in
 `/vsimem/` and tar archives (`/vsitar/`), as `gdal vsi` does: S3 objects are written with signed
-requests (single `PUT`s up to 5 GiB, server-side copies within S3), Azure blobs with a SAS token;
+requests (single `PUT`s up to 5 GiB, in parts above, server-side copies within S3), Azure blobs with a SAS token;
 Google Cloud Storage and plain HTTP servers are read only. Write redirects stay on the
 same origin (scheme, host and port); a redirect to another origin is refused before
 forwarding the body or signing another request. S3 bucket-region discovery still uses
