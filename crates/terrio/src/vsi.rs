@@ -2191,16 +2191,21 @@ pub fn stat(path: &str) -> Result<Option<Entry>> {
     Ok(stat_input(path, &node, false)?.map(|s| s.entry(listing::redact_url(path).into_owned())))
 }
 
-/// Whether writing a file to `path` would replace something. An object whose store refuses to tell
-/// (credentials that write but do not read) is an error: it would be replaced without notice.
-pub(crate) fn output_exists(path: &str) -> Result<bool> {
-    #[cfg(remote)]
-    if let Some(remote) = Node::writable_prefix(path).and_then(|node| node.remote())
-        && crate::formats::RasterDriver::for_extension(path) != Some(crate::formats::RasterDriver::Zarr)
-    {
-        let hint = " (cannot tell whether the file exists: allow overwriting, or use credentials that can read)";
-        if crate::http::store::stat_or_refused(&remote, Some(hint))?.is_some() {
-            return Ok(true);
+/// Whether writing `path`, in the format of `driver` or else of its extension, would replace something.
+/// An object whose store refuses to tell (credentials that write but do not read) is an error: it would be
+/// replaced without notice. A Zarr store there is listed, as its writer does, and no object is read.
+pub(crate) fn output_exists(path: &str, driver: Option<crate::formats::RasterDriver>) -> Result<bool> {
+    use crate::formats::RasterDriver;
+    if let Some(node) = Node::writable_prefix(path) {
+        if driver.or_else(|| RasterDriver::for_extension(path)) == Some(RasterDriver::Zarr) {
+            return Ok(node.has_entries()? == Some(true));
+        }
+        #[cfg(remote)]
+        if let Some(remote) = node.remote() {
+            let hint = " (cannot tell whether the file exists: allow overwriting, or use credentials that can read)";
+            if crate::http::store::stat_or_refused(&remote, Some(hint))?.is_some() {
+                return Ok(true);
+            }
         }
     }
     Ok(std::fs::symlink_metadata(path).is_ok() || stat(path)?.is_some())

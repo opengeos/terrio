@@ -1917,7 +1917,8 @@ mod remote_tests {
     }
 
     /// A created Zarr store is checked by its own writer, which lists it: credentials that list and write
-    /// but do not read are enough, and a store that is there is kept.
+    /// but do not read are enough, and a store that is there is refused before the raster is made, here one
+    /// that no memory holds. So are those of a pipeline.
     #[test]
     fn a_zarr_store_is_created_without_reading_objects() {
         use crate::ops::create::{CreateOptions, create_raster_file};
@@ -1925,13 +1926,25 @@ mod remote_tests {
             let signed = [("AWS_NO_SIGN_REQUEST", "NO"), ("AWS_ACCESS_KEY_ID", "key"), ("AWS_SECRET_ACCESS_KEY", "secret")];
             crate::config::with_options(&signed, || {
                 bucket.lock().unwrap().unreadable = Some("403 Forbidden");
-                let o = CreateOptions { size: Some((70, 50)), band_count: Some(1), ..Default::default() };
-                let create = || create_raster_file("s3://bucket/new.zarr", None, &o, &Default::default());
-                create().unwrap();
+                let create = |size| {
+                    let o = CreateOptions { size: Some(size), band_count: Some(1), ..Default::default() };
+                    create_raster_file("s3://bucket/new.zarr", None, &o, &Default::default())
+                };
+                create((70, 50)).unwrap();
                 let written = bucket.lock().unwrap().objects.clone();
                 assert!(!written.is_empty());
-                assert!(create().unwrap_err().to_string().contains("already exists"));
+                let error = create((10_000_000, 10_000_000)).unwrap_err().to_string();
+                assert!(error.contains("exists"), "{error}");
                 assert_eq!(bucket.lock().unwrap().objects, written);
+                let dir = tempfile::tempdir().unwrap();
+                let input = dir.path().join("in.tif").to_str().unwrap().to_string();
+                crate::write_raster_dataset(&raster(1), &input, &Default::default()).unwrap();
+                let pipeline = || {
+                    let tokens = ["read", &input, "!", "write", "s3://bucket/piped.zarr"].map(String::from);
+                    crate::ops::pipeline::Pipeline::from_tokens(&tokens)?.run().map(drop)
+                };
+                pipeline().unwrap();
+                assert!(pipeline().unwrap_err().to_string().contains("exists"));
             });
         });
     }

@@ -163,10 +163,8 @@ pub fn create_raster_file_from_template(
     write: &RasterWriteOptions,
 ) -> Result<()> {
     let remote = crate::vsi::Node::writable_prefix(path).is_some();
-    // The Zarr writer checks its store itself, by listing it.
-    let zarr = write.driver.or_else(|| crate::formats::RasterDriver::for_extension(path)) == Some(crate::formats::RasterDriver::Zarr);
-    let exists = |path: &str| if remote { crate::vsi::output_exists(path) } else { Ok(std::path::Path::new(path).exists()) };
-    if !options.overwrite && !(remote && zarr) && exists(path)? {
+    let exists = |path: &str| if remote { crate::vsi::output_exists(path, write.driver) } else { Ok(std::path::Path::new(path).exists()) };
+    if !options.overwrite && exists(path)? {
         let shown = crate::vfs::shown_local_path(path);
         return Err(Error::InvalidArgument(format!("'{shown}' exists: remove it first, or allow overwriting")));
     }

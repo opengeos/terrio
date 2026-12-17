@@ -490,7 +490,7 @@ impl PipelineResult {
         let paths = self.output_names();
         for (i, a) in self.artifacts.iter().enumerate() {
             let s = a.spec();
-            if !s.overwrite && !s.append && crate::vsi::output_exists(&s.path)? {
+            if !s.overwrite && !s.append && crate::vsi::output_exists(&s.path, s.format.as_deref().and_then(RasterDriver::from_name))? {
                 return Err(invalid(&format!("output {:?} exists; use --overwrite or --append", s.path)));
             }
             if !s.overwrite
