@@ -1791,6 +1791,14 @@ def test_a_grid_that_cannot_be_taken_is_an_error(pyramids):
         txr.open_stac(pyramids, ["red"], like=like.drop_vars(["x", "y"]))
     with pytest.raises(NoDataInBounds):
         txr.open_stac(pyramids, ["red"], like=like.assign_coords(x=like.x + 1e6))
+    # The pixel size of a single row or column is only known from a written transform.
+    whole = txr.open_stac(pyramids, ["red"], like=like).red
+    for part in ({"x": slice(5, 6)}, {"y": slice(5, 6)}, {"x": slice(5, 6), "y": slice(5, 6)}):
+        with pytest.raises(ValueError, match="like is one pixel wide or high"):
+            txr.open_stac(pyramids, ["red"], like=like.isel(part))
+        written = like.terrio.write_transform(like.terrio.transform()).isel(part)
+        ds = txr.open_stac(pyramids[:1], ["red"], like=written)
+        np.testing.assert_array_equal(ds.red, whole.sel(time=ds.time).isel(part))
 
 
 def test_a_band_alone_is_enlarged_to_a_finer_resolution(pyramids):

@@ -41,7 +41,7 @@ from terrio.xarray._crs import crs_from_user_input
 from terrio.xarray._io import _open_source, _RasterPool, _Source, maybe_promote
 from terrio.xarray._ops import geometry_input
 from terrio.xarray._spatial import convert_str_to_resampling, generate_spatial_coords
-from terrio.xarray.exceptions import NoDataInBounds
+from terrio.xarray.exceptions import NoDataInBounds, OneDimensionalRaster
 
 # The relative tolerance of pixel sizes, and the tolerance (in pixels) of origins off the lattice.
 _SIZE_TOLERANCE = 1e-9
@@ -1001,17 +1001,25 @@ def _cube_like(like: xarray.DataArray | xarray.Dataset) -> tuple[_Entry, Any, An
     """The grid of an array as an entry, and its x and y coordinates.
 
     Raises:
-        ValueError: If it has no CRS, no x and y coordinates, or a rotated grid.
+        ValueError: If it has no CRS, no x and y coordinates, an unknown pixel size, or a rotated
+            grid.
     """
     grid = like.terrio
     if grid.crs is None:
         raise ValueError("like has no CRS: set it with .terrio.write_crs")
     # `in`: xarray makes up the coordinates of a dimension that has none.
-    known = grid.x_dim in like.coords and grid.y_dim in like.coords
+    if grid.x_dim not in like.coords or grid.y_dim not in like.coords:
+        raise ValueError("like needs x and y coordinates")
+    try:
+        grid.resolution(recalc=True)
+    except OneDimensionalRaster as e:
+        raise ValueError(
+            "like is one pixel wide or high: give its pixel size with .terrio.write_transform"
+        ) from e
     # From the coordinates: the written transform is that of the array before any selection.
     transform = grid.transform(recalc=True)
-    if not known or transform.b != 0 or transform.d != 0:
-        raise ValueError("like needs x and y coordinates, of a grid that is not rotated")
+    if transform.b != 0 or transform.d != 0:
+        raise ValueError("like has a rotated grid, which is not supported")
     entry = _Entry("like", "like", "", grid.crs, transform, grid.shape)
     return entry, like[grid.x_dim].values, like[grid.y_dim].values
 
