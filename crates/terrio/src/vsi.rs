@@ -1835,6 +1835,26 @@ pub(crate) struct RemoteFile {
     file: tempfile::NamedTempFile,
     #[cfg(remote)]
     object: crate::http::Remote,
+    /// Whether an existing object is kept ([`only_new_objects`]).
+    #[cfg(remote)]
+    only_new: bool,
+}
+
+thread_local! {
+    static ONLY_NEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `write`; with `only_new`, the store refuses each [`RemoteFile`] that this thread creates in it
+/// when its object is there by the time it is sent.
+pub(crate) fn only_new_objects<T>(only_new: bool, write: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ONLY_NEW.set(self.0);
+        }
+    }
+    let _restore = Restore(ONLY_NEW.replace(only_new));
+    write()
 }
 
 impl RemoteFile {
@@ -1870,7 +1890,7 @@ impl RemoteFile {
             if file.path().to_str().is_none() {
                 return Err(Error::InvalidArgument("the temporary directory's name is not UTF-8".into()));
             }
-            Ok(Some(Self { file, object }))
+            Ok(Some(Self { file, object, only_new: ONLY_NEW.get() }))
         }
         // No location is writable without the `remote` feature.
         #[cfg(not(remote))]
@@ -1892,12 +1912,12 @@ impl RemoteFile {
         }
     }
 
-    /// Sends the finished file, replacing the object, in one request.
+    /// Sends the finished file in one request, replacing the object unless only new ones are written.
     pub(crate) fn send(self) -> Result<()> {
         #[cfg(remote)]
         {
             use crate::http::store;
-            store::put(&self.object, store::file_payload(self.file.path()))
+            store::put_if(&self.object, store::file_payload(self.file.path()), self.only_new)
         }
         #[cfg(not(remote))]
         {

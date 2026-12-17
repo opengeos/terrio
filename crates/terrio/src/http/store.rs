@@ -743,17 +743,31 @@ fn is_azure(url: &str) -> bool {
 
 /// Uploads a local file (or bytes) to an object.
 pub(crate) fn put(remote: &Remote, payload: Payload) -> Result<()> {
+    put_if(remote, payload, false)
+}
+
+/// [`put`]; with `only_new`, the store refuses the upload when the object is there, whatever the
+/// credentials may read. So does one sent again after a first that arrived but whose answer was lost.
+pub(crate) fn put_if(remote: &Remote, payload: Payload, only_new: bool) -> Result<()> {
     writable(remote)?;
     let len = payload.len()?;
     if len > MAX_SINGLE_UPLOAD {
         return Err(Error::Unsupported(format!("{len} bytes: uploads larger than 5 GiB (multipart uploads) are not supported")));
     }
-    let headers: Vec<(String, String)> = match remote {
+    let mut headers: Vec<(String, String)> = match remote {
         Remote::Url(_) => vec![("x-ms-blob-type".into(), "BlockBlob".into()), ("x-ms-version".into(), "2021-08-06".into())],
         Remote::S3(_) => Vec::new(),
     };
-    write_request("PUT", remote, "", &headers, payload, Accept::Success)?;
-    Ok(())
+    if only_new {
+        headers.push(("if-none-match".into(), "*".into()));
+    }
+    match write_request("PUT", remote, "", &headers, payload, Accept::Success) {
+        // 412 from S3, 409 from Azure, or from S3 while another upload of the object is under way.
+        Err(e) if only_new && matches!(super::error_status(&e), Some(409 | 412)) => {
+            Err(Error::InvalidArgument(format!("{e}: the file exists: remove it first, or allow overwriting")))
+        }
+        sent => sent.map(drop),
+    }
 }
 
 /// Deletes an object. A missing object is not an error.

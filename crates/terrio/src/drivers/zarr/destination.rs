@@ -312,8 +312,8 @@ pub(crate) mod remote_tests {
         pub(crate) refused: HashSet<String>,
         /// Whether listings are answered 403.
         pub(crate) unlisted: bool,
-        /// Whether reads of objects are answered 403, existing or not.
-        pub(crate) unreadable: bool,
+        /// The status every read of an object is answered with, existing or not.
+        pub(crate) unreadable: Option<&'static str>,
         /// How long an upload takes, and how many are being received, now and at most.
         upload_time: std::time::Duration,
         uploads: (usize, usize),
@@ -354,6 +354,8 @@ pub(crate) mod remote_tests {
                 status = "403 Forbidden";
             } else if b.busy.remove(path) {
                 status = "503 Slow Down";
+            } else if header("if-none-match") == Some("*") && b.objects.contains_key(path) {
+                status = "412 Precondition Failed";
             } else {
                 b.objects.insert(path.into(), body);
             }
@@ -377,8 +379,8 @@ pub(crate) mod remote_tests {
             if b.unlisted {
                 status = "403 Forbidden";
             }
-        } else if b.unreadable {
-            status = "403 Forbidden";
+        } else if let Some(refusal) = b.unreadable {
+            status = refusal;
         } else if let Some(object) = b.objects.get(path) {
             out = object.clone();
             if let Some((from, to)) = header("range").and_then(|r| r.strip_prefix("bytes=")).and_then(|r| r.split_once('-')) {

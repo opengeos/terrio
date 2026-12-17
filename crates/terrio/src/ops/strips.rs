@@ -1871,41 +1871,69 @@ mod remote_tests {
         });
     }
 
-    /// With credentials that write but do not read, whether an object would be replaced cannot be told:
-    /// only an explicit overwrite writes it.
+    /// Without an explicit overwrite, an object is kept when the credentials do not let its existence be
+    /// told (403), and when it is created after the check (404, then there), which the store refuses.
     #[test]
-    fn an_object_that_cannot_be_read_is_replaced_only_when_overwriting() {
+    fn an_object_that_is_not_seen_is_replaced_only_when_overwriting() {
         use crate::ops::create::{CreateOptions, create_raster_file};
         use crate::ops::pipeline::Pipeline;
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("in.tif").to_str().unwrap().to_string();
         crate::write_raster_dataset(&raster(1), &input, &Default::default()).unwrap();
         let path = "s3://bucket/out.tif";
-        let create = |overwrite| {
+        // Written in strips, and whole, as one with overviews is.
+        let create = |overviews: &[usize], overwrite| {
             let o = CreateOptions { size: Some((70, 50)), band_count: Some(1), overwrite, ..Default::default() };
-            create_raster_file(path, None, &o, &options(RasterDriver::GTiff, "NONE"))
+            let write = RasterWriteOptions { overviews: overviews.to_vec(), ..options(RasterDriver::GTiff, "NONE") };
+            create_raster_file(path, None, &o, &write)
         };
+        let strips = |overwrite| create(&[], overwrite);
+        let whole = |overwrite| create(&[2], overwrite);
         let pipeline = |overwrite: bool| {
             let mut tokens = vec!["read", &input, "!", "write", path];
             tokens.extend(overwrite.then_some("--overwrite"));
             Pipeline::from_tokens(&tokens.into_iter().map(String::from).collect::<Vec<_>>())?.run().map(drop)
         };
-        let writers: [&dyn Fn(bool) -> Result<()>; 2] = [&create, &pipeline];
-        for write in writers {
+        type Write<'a> = (&'a str, &'a dyn Fn(bool) -> Result<()>);
+        let writers: [Write; 3] = [("strips", &strips), ("whole", &whole), ("pipeline", &pipeline)];
+        for ((name, write), status) in writers.iter().flat_map(|w| ["403 Forbidden", "404 Not Found"].map(|s| (w, s))) {
             with_bucket(|bucket| {
                 let old = b"old".to_vec();
                 {
                     let mut b = bucket.lock().unwrap();
                     b.objects.insert("/bucket/out.tif".into(), old.clone());
-                    (b.unreadable, b.unlisted) = (true, true);
+                    (b.unreadable, b.unlisted) = (Some(status), true);
                 }
-                let error = write(false).unwrap_err().to_string();
-                assert!(error.contains("403") && error.contains("overwriting"), "{error}");
-                assert_eq!(bucket.lock().unwrap().objects["/bucket/out.tif"], old);
+                let error = write(false).expect_err(&format!("{name} {status}")).to_string();
+                assert!(error.contains("allow overwriting"), "{name} {status}: {error}");
+                assert_eq!(bucket.lock().unwrap().objects["/bucket/out.tif"], old, "{name} {status}");
                 write(true).unwrap();
-                assert_ne!(bucket.lock().unwrap().objects["/bucket/out.tif"], old);
+                assert_ne!(bucket.lock().unwrap().objects["/bucket/out.tif"], old, "{name} {status}");
+                // A new object is written without it, once it can be told that there is none.
+                bucket.lock().unwrap().objects.clear();
+                assert_eq!(write(false).is_ok(), status.starts_with("404"), "{name} {status}");
             });
         }
+    }
+
+    /// A created Zarr store is checked by its own writer, which lists it: credentials that list and write
+    /// but do not read are enough, and a store that is there is kept.
+    #[test]
+    fn a_zarr_store_is_created_without_reading_objects() {
+        use crate::ops::create::{CreateOptions, create_raster_file};
+        with_bucket(|bucket| {
+            let signed = [("AWS_NO_SIGN_REQUEST", "NO"), ("AWS_ACCESS_KEY_ID", "key"), ("AWS_SECRET_ACCESS_KEY", "secret")];
+            crate::config::with_options(&signed, || {
+                bucket.lock().unwrap().unreadable = Some("403 Forbidden");
+                let o = CreateOptions { size: Some((70, 50)), band_count: Some(1), ..Default::default() };
+                let create = || create_raster_file("s3://bucket/new.zarr", None, &o, &Default::default());
+                create().unwrap();
+                let written = bucket.lock().unwrap().objects.clone();
+                assert!(!written.is_empty());
+                assert!(create().unwrap_err().to_string().contains("already exists"));
+                assert_eq!(bucket.lock().unwrap().objects, written);
+            });
+        });
     }
 
     /// A write that fails, or is abandoned, leaves the object that was there, and no temporary file. One
