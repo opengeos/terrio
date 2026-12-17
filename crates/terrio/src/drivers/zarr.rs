@@ -2021,6 +2021,11 @@ fn each(waiting: bool, n: usize, at_once: usize, f: impl Fn(usize) -> Result<()>
 /// as the thread pool runs: all of them on the pool, as it schedules them.
 fn at_most(n: usize, at_once: usize, f: impl Fn(usize) -> Result<()> + Sync + Send) -> Result<()> {
     if at_once >= crate::par::threads() {
+        // On the pool even while another thread works on it: while the writer of a conversion did,
+        // its reader would decode the chunks of a whole block alone.
+        if n > 1 && crate::par::scoped_thread_limit().is_none() && crate::par::pool_threads() > 1 {
+            return crate::par::install(|| crate::par::map_range_coarse(n, f)).into_iter().collect();
+        }
         return crate::par::map_range_coarse(n, f).into_iter().collect();
     }
     let step = at_once.max(1);
@@ -5829,6 +5834,41 @@ impl ZarrWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Chunks are decoded on the pool's threads while another thread's call works on the pool, as
+    /// the writer's does in a conversion, not all on the calling thread.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn chunks_are_decoded_on_the_pool_while_another_thread_uses_it() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        crate::par::alone(30, || {
+            crate::set_max_threads(4).unwrap();
+            let (held, release) = (AtomicUsize::new(0), AtomicBool::new(false));
+            let caller = std::thread::current().id();
+            let on_caller = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                // Two of the four threads are kept at work until the chunks are decoded.
+                s.spawn(|| {
+                    crate::par::map_range_coarse(2, |_| {
+                        held.fetch_add(1, Ordering::SeqCst);
+                        while !release.load(Ordering::SeqCst) {
+                            std::thread::yield_now();
+                        }
+                    })
+                });
+                while held.load(Ordering::SeqCst) < 2 {
+                    std::thread::yield_now();
+                }
+                let decoded = at_most(8, 4, |_| {
+                    on_caller.fetch_add(usize::from(std::thread::current().id() == caller), Ordering::SeqCst);
+                    Ok(())
+                });
+                release.store(true, Ordering::SeqCst);
+                decoded.unwrap();
+            });
+            on_caller.into_inner() == 0
+        });
+    }
 
     /// A thread keeps the allocations of the chunk buffers it releases for the next chunk: the
     /// smallest that holds the size asked, at most [`SPARE_BUFFERS`] of them, none over
