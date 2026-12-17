@@ -1027,6 +1027,18 @@ fn apply_schema(layer: &mut Layer, declared: &[FieldDef], raw: &[Value], nested:
                     schema.add_field(field);
                 }
                 layer.schema = schema;
+            } else if field.field_type == FieldType::Json && !nested.contains(&field.name) {
+                // Already JSON as inferred (a string next to an array): a string that reads as
+                // JSON is kept as its JSON here too, so writers that parse the field's JSON give
+                // the string back.
+                for (row, feature) in layer.features.iter_mut().enumerate() {
+                    let raw = raw[row].get("properties").and_then(|properties| properties.get(&field.name));
+                    if let Some(s) = raw.and_then(Value::as_str)
+                        && serde_json::from_str::<Value>(s).is_ok()
+                    {
+                        feature.attributes[index] = FieldValue::Text(Value::from(s).to_string());
+                    }
+                }
             }
         } else {
             layer.schema.add_field(field.clone());
@@ -1170,6 +1182,15 @@ mod tests {
         // A string that reads as JSON is kept as its JSON, so it is written back as a string.
         let want = [r#"{"a":1}"#, "x", "2020-01-01", "2020-01-01T10:00:00Z", "3", "[1,2]", r#""123""#, r#""null""#];
         assert_eq!(texts, want.map(|t| FieldValue::Text(t.into())));
+        // The same when the field is inferred as JSON already, from a string next to an array.
+        let mut r = at_schema(json!({"properties":{"tags":{"type":["array","string","null"]}}}));
+        let values = [json!("123"), json!([1, 2]), json!("null"), json!("x")];
+        accept(&mut r, page(values.iter().enumerate().map(|(i, v)| feature(json!(i), json!({"tags":v}))).collect(), None));
+        let l = r.finish().unwrap().layers.remove(0);
+        let i = l.schema.field_index("tags").unwrap();
+        assert_eq!(l.schema.fields()[i].field_type, FieldType::Json);
+        let texts: Vec<_> = l.features.iter().map(|f| f.attributes[i].clone()).collect();
+        assert_eq!(texts, [r#""123""#, "[1,2]", r#""null""#, "x"].map(|t| FieldValue::Text(t.into())));
     }
     #[test]
     fn schema_strings_preserve_mixed_text_dates_and_times_without_stringifying_numbers() {
