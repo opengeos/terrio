@@ -665,16 +665,14 @@ fn pipelined_ahead<R: Send>(
         // A VRT opens its sources as they are read: with the caller's HTTP headers, for one.
         let settings = crate::par::CallerSettings::capture();
         s.spawn(move || {
-            settings.run(|| {
-                for i in 0..n {
-                    let r = read(i);
-                    let failed = r.is_err();
-                    // The receiver is gone when work failed.
-                    if tx.send(r).is_err() || failed {
-                        return;
-                    }
+            for i in 0..n {
+                let r = settings.run(|| read(i));
+                let failed = r.is_err();
+                // The receiver is gone when work failed.
+                if tx.send(r).is_err() || failed {
+                    return;
                 }
-            })
+            }
         });
         for i in 0..n {
             let r = rx.recv().map_err(|_| Error::InvalidData("the strip reader stopped".into()))??;
@@ -1900,6 +1898,51 @@ mod remote_tests {
                 assert_eq!(write(false).is_ok(), status.starts_with("404"), "{name} {status}");
             });
         }
+    }
+
+    /// The strip readers take the policy of the remote document the caller reads with its credentials: a
+    /// source it may not send them to is refused, with no request, as on the caller's thread.
+    #[test]
+    fn the_strip_readers_keep_the_callers_asset_policy() {
+        with_bucket(|bucket| {
+            let options = [
+                ("AWS_NO_SIGN_REQUEST", "NO"),
+                ("AWS_ACCESS_KEY_ID", "key"),
+                ("AWS_SECRET_ACCESS_KEY", "secret"),
+                ("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS", "NO"),
+            ];
+            crate::config::with_options(&options, || {
+                let dir = tempfile::tempdir().unwrap();
+                let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+                crate::write_raster_dataset(&raster(1), &path("src.tif"), &Default::default()).unwrap();
+                bucket.lock().unwrap().objects.insert("/bucket/src.tif".into(), std::fs::read(path("src.tif")).unwrap());
+                let (w, h) = (raster(1).raster.cols, raster(1).raster.rows);
+                let rect = format!(r#"xOff="0" yOff="0" xSize="{w}" ySize="{h}""#);
+                let vrt = format!(
+                    r#"<VRTDataset rasterXSize="{w}" rasterYSize="{h}"><VRTRasterBand dataType="Byte" band="1"><SimpleSource>
+                    <SourceFilename relativeToVRT="0">/vsis3/bucket/src.tif</SourceFilename><SourceBand>1</SourceBand>
+                    <SourceProperties RasterXSize="{w}" RasterYSize="{h}" DataType="Byte" BlockXSize="{w}" BlockYSize="1"/>
+                    <SrcRect {rect}/><DstRect {rect}/></SimpleSource></VRTRasterBand></VRTDataset>"#
+                );
+                std::fs::write(path("in.vrt"), vrt).unwrap();
+                let open = || std::sync::Mutex::new(crate::open_raster_lazy(&path("in.vrt")).unwrap());
+                let read_strip = |ahead: bool, source: std::sync::Mutex<crate::LazyRaster>| {
+                    let read = |_| source.lock().unwrap().read_window(crate::Window::new(0, 0, w, 1), &Default::default());
+                    if ahead { read_ahead(1, read, |_, _| Ok(())) } else { pipelined(1, read, |_, _| Ok(())) }
+                };
+                for ahead in [false, true] {
+                    let source = open();
+                    bucket.lock().unwrap().requests.clear();
+                    let document = ("https://example.com/item.json", "https://example.com/asset.tif");
+                    let error = crate::stac::with_asset_read(document.0, document.1, || read_strip(ahead, source)).unwrap_err().to_string();
+                    assert!(error.contains("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS"), "{ahead}: {error}");
+                    assert!(bucket.lock().unwrap().requests.is_empty(), "{ahead}");
+                }
+                // With no such document, it is read.
+                read_strip(true, open()).unwrap();
+                assert!(!bucket.lock().unwrap().requests.is_empty());
+            });
+        });
     }
 
     /// A created Zarr store is checked by its own writer, which lists it: credentials that list and write

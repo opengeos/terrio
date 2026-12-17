@@ -3523,16 +3523,14 @@ fn write_ahead(mut next: impl FnMut() -> Result<Option<Layer>> + Send, mut write
         let (tx, rx) = std::sync::mpsc::sync_channel(0);
         let settings = crate::par::CallerSettings::capture();
         s.spawn(move || {
-            settings.run(|| {
-                loop {
-                    let c = next();
-                    let end = !matches!(c, Ok(Some(_)));
-                    // The receiver is gone when writing failed.
-                    if tx.send(c).is_err() || end {
-                        return;
-                    }
+            loop {
+                let c = settings.run(&mut next);
+                let end = !matches!(c, Ok(Some(_)));
+                // The receiver is gone when writing failed.
+                if tx.send(c).is_err() || end {
+                    return;
                 }
-            })
+            }
         });
         loop {
             match rx.recv().map_err(|_| Error::InvalidData("the chunk reader stopped".into()))?? {
