@@ -530,6 +530,9 @@ def test_geoparquet_geoarrow_interleaved_keeps_a_vertex_in_a_fixed_size_list(tmp
 
 
 def test_geoparquet_use_parquet_geo_types(tmp_path):
+    # pyarrow reads Parquet's Geometry logical type and geospatial statistics from version 21;
+    # the daily CI's conda environment has pyarrow 20, the Arrow of GDAL 3.12.
+    pytest.importorskip("pyarrow", minversion="21.0.0")
     pq = pytest.importorskip("pyarrow.parquet")
     import json
 
