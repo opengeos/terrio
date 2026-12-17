@@ -59,7 +59,8 @@ def test_non_dataset_zip_errors_name_the_input(tmp_path, monkeypatch, count, mod
         shown = "buffer" if mode == "bytes" else path.name
         assert str(caught.value) == f"no dataset found in '{shown}'"
         chain = "".join(traceback.format_exception(caught.value))
-        assert "terrio-pyogrio-" not in chain
+        # Each temporary prefix of terrio, not "terrio-", which the checkout's path can hold.
+        assert not any(f"terrio-{kind}-" in chain for kind in ("pyogrio", "memfile"))
     finally:
         if hasattr(source, "close"):
             source.close()
