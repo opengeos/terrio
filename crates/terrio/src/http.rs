@@ -3877,14 +3877,11 @@ impl std::ops::DerefMut for SharedGuard<'_> {
 
 impl Drop for SharedGuard<'_> {
     fn drop(&mut self) {
-        if self.guard.budget_use.is_some() {
-            self.guard.count_held();
-            self.guard.reclaim();
-            if let Some(usage) = &self.guard.budget_use {
-                usage.busy.store(false, Ordering::Relaxed);
-            }
-            BUDGET_BUSY.fetch_sub(1, Ordering::Relaxed);
-        }
+        let Some(usage) = self.guard.budget_use.clone() else { return };
+        self.guard.count_held();
+        self.guard.reclaim();
+        usage.busy.store(false, Ordering::Relaxed);
+        BUDGET_BUSY.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -4458,30 +4455,32 @@ impl Shared {
     /// Under a memory limit, once a read leaves the open files holding more blocks than the
     /// limit's budget, takes the excess back from the files read least recently, oldest blocks
     /// first, so that the files being read cache their share however many more are open (a stack
-    /// of hundreds of COGs, read a few at a time). The files read most recently, as many as were
-    /// read at once (this one among them), keep theirs, and so does a file being read now: its
-    /// lock is only tried, never waited for.
+    /// of hundreds of COGs, read a few at a time). The files read most recently of all, as many as
+    /// were read at once (this one among them), keep theirs, and so does a file being read now:
+    /// its lock is only tried, never waited for.
     fn reclaim(&self) {
         let (Some(budget), Some(mine)) = (self.memory_bytes, &self.budget_use) else { return };
         let mut excess = BUDGET_HELD.load(Ordering::Relaxed).saturating_sub(budget);
         if excess == 0 {
             return;
         }
-        let mut files: Vec<(u64, Arc<Mutex<Shared>>)> = {
-            let mut files = budget_files();
-            files.retain(|(_, file)| file.strong_count() > 0);
-            files
-                .iter()
-                .filter(|(usage, _)| {
-                    !Arc::ptr_eq(usage, mine) && !usage.busy.load(Ordering::Relaxed) && usage.held.load(Ordering::Relaxed) > 0
-                })
-                .filter_map(|(usage, file)| Some((usage.last.load(Ordering::Relaxed), file.upgrade()?)))
-                .collect()
-        };
-        files.sort_unstable_by_key(|&(last, _)| last);
+        let mut files = budget_files();
+        files.retain(|(_, file)| file.strong_count() > 0);
+        let mut others: Vec<(u64, &BudgetFile)> =
+            files.iter().filter(|(usage, _)| !Arc::ptr_eq(usage, mine)).map(|f| (f.0.last.load(Ordering::Relaxed), f)).collect();
+        // The most recently read of all the others keep theirs, busy or holding nothing as they may
+        // be; of the rest, the idle files that hold blocks give back, least recently read first.
+        others.sort_unstable_by_key(|&(last, _)| last);
         let keep = BUDGET_AT_ONCE.load(Ordering::Relaxed).saturating_sub(1);
-        files.truncate(files.len().saturating_sub(keep));
-        for (_, file) in &files {
+        others.truncate(others.len().saturating_sub(keep));
+        let givers: Vec<Arc<Mutex<Shared>>> = others
+            .iter()
+            .filter(|(_, (usage, _))| !usage.busy.load(Ordering::Relaxed) && usage.held.load(Ordering::Relaxed) > 0)
+            .filter_map(|(_, (_, file))| file.upgrade())
+            .collect();
+        drop(others);
+        drop(files);
+        for file in &givers {
             if excess == 0 {
                 break;
             }
@@ -7721,8 +7720,8 @@ pub(crate) mod tests {
             let left = [held(&files[1]), held(&files[2]), held(&files[3])];
             drop(busy);
             assert_eq!(left, [8, 40, 40], "the least recently read file not being read gave back");
-            // The file read just before this one keeps its blocks; the one locked before that
-            // counts as read then.
+            // Locking files[0] counted as reading it, after files[1] and files[2]: of the files
+            // other than the one being read, only the one read last (files[3]) keeps its blocks.
             assert_eq!(read_range(&mut files[4], 0, len), data[..len]);
             let all: Vec<usize> = files.iter().map(held).collect();
             assert_eq!(all, [40, 0, 8, 40, 40], "the files read least recently gave back first");
