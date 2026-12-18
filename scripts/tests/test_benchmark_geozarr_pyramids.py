@@ -125,3 +125,31 @@ def test_compare_in_strips_gives_the_numbers_of_a_whole_comparison():
         for strip in (1, 3, 4, 11, 256):  # 3 and 4 do not divide the 11 rows
             r = bench.compare(got, want, tol, strip=strip)
             assert r["shape_ok"] and all(np.isclose(r[k], v) for k, v in expect.items()), (dtype, strip, r, expect)
+
+
+def _run_row(writer, wall, size, threads=4):
+    return {"kind": "run", "case": "dem", "writer": writer, "size": size, "dtype": "float32", "threads": threads, "resampling": "average",
+            "wall_s": wall, "cpu_s": wall, "peak_mib": 1, "size_mib": 1, "objects": 1, "rc": 0, "phase_s": [wall]}
+
+
+def test_runs_of_different_sizes_or_threads_in_one_file_are_not_merged():
+    import io
+
+    rows = [_run_row("terrio", 1, 2048), _run_row("terrio", 9, 16384), _run_row("terrio", 5, 16384, threads=1)]
+    rows.append({k: v for k, v in _run_row("terrio", 3, 0).items() if k not in bench.SETUP})  # a row of an older file
+    out = bench.summarize(rows)
+    assert sorted(d["wall_s"] for d in out) == [1, 3, 5, 9]
+    buf = io.StringIO()
+    bench.print_report(rows, buf)
+    assert buf.getvalue().count("| terrio |") == 4 and "size 16384" in buf.getvalue()
+
+
+def test_a_program_that_cannot_start_is_a_failed_run_and_leaves_no_log(tmp_path, monkeypatch):
+    monkeypatch.setattr(bench.tempfile, "tempdir", str(tmp_path))
+    r = bench.run_tree(["/no/such/program"], {}, None, None)
+    assert r["rc"] == 127 and "/no/such/program" in r["stderr"]
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_an_interpreter_that_does_not_exist_makes_the_probe_false_not_a_crash():
+    assert bench.probe(["/no/such/python"], "numpy") is False

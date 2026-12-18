@@ -113,26 +113,41 @@ def turned(items: list[str], i: int) -> list[str]:
     return items[k:] + items[:k]
 
 
+SETUP = ("size", "dtype", "threads", "resampling")  # what a run's rows share; runs of different setups are never merged
+
+
+def setup_of(row: dict) -> tuple:
+    """The setup of a row of `run`: raster size, DEM type, threads and resampling.
+
+    Args:
+        row: A row of `run`; rows of older files lack these fields and give None for them.
+
+    Returns:
+        The values, in the order of `SETUP`.
+    """
+    return tuple(row.get(k) for k in SETUP)
+
+
 def summarize(rows: list[dict]) -> list[dict]:
-    """Medians of the timed rows of each case and writer, in the order the writers first appear.
+    """Medians of the timed rows of each case, setup and writer, in the order the writers first appear.
 
     Args:
         rows: Rows of `run`: `kind` "run" with `case`, `writer`, `wall_s`, `cpu_s`, `peak_mib`,
             `size_mib`, `objects`, `rc`.
 
     Returns:
-        One dict a case and writer: `n` runs that ended well, `failed` runs, medians and range of
+        One dict a case, setup and writer (`setup`: see `setup_of`): `n` runs that ended well, `failed` runs, medians and range of
         the wall time, medians of CPU, peak memory, size and objects.
     """
-    groups: dict[tuple[str, str], list[dict]] = {}
+    groups: dict[tuple, list[dict]] = {}
     for r in rows:
         if r.get("kind") == "run":
-            groups.setdefault((r["case"], r["writer"]), []).append(r)
+            groups.setdefault((r["case"], setup_of(r), r["writer"]), []).append(r)
     out = []
-    for (case, writer), g in groups.items():
+    for (case, setup, writer), g in groups.items():
         ok = [r for r in g if r["rc"] == 0]
         bad = [r for r in g if r["rc"] != 0]
-        d = {"case": case, "writer": writer, "n": len(ok), "failed": len(bad), "error": bad[-1].get("error", "") if bad else ""}
+        d = {"case": case, "setup": setup, "writer": writer, "n": len(ok), "failed": len(bad), "error": bad[-1].get("error", "") if bad else ""}
         if ok:
             walls = [r["wall_s"] for r in ok]
             d |= {"wall_s": statistics.median(walls), "wall_min": min(walls), "wall_max": max(walls)}
@@ -152,14 +167,15 @@ def print_report(rows: list[dict], file=None) -> None:
         file: Where to print, standard output by default.
     """
     out = file or sys.stdout
-    for case in dict.fromkeys(r["case"] for r in rows if "case" in r):
-        s = [d for d in summarize(rows) if d["case"] == case]
+    for case, setup in dict.fromkeys((r["case"], setup_of(r)) for r in rows if "case" in r):
+        s = [d for d in summarize(rows) if d["case"] == case and d["setup"] == setup]
+        label = ", ".join(f"{k} {v}" for k, v in zip(SETUP, setup, strict=True) if v is not None)
         best = {}
         for d in s:
             if d["n"] and not d["writer"].endswith("-base"):
                 g = d["writer"].endswith("-shard")
                 best[g] = min(best.get(g, d["wall_s"]), d["wall_s"])
-        print(f"\n{case}: medians of fresh runs, order turned each round\n", file=out)
+        print(f"\n{case}{f' ({label})' if label else ''}: medians of fresh runs, order turned each round\n", file=out)
         print("| writer | runs | wall s (min-max) | vs best of its kind | CPU s | peak MiB | size MiB | objects |", file=out)
         print("|---|---|---|---|---|---|---|---|", file=out)
         for d in s:
@@ -173,7 +189,7 @@ def print_report(rows: list[dict], file=None) -> None:
         base = {d["writer"]: d for d in s if d["n"]}
         if "terrio" in base and "terrio-base" in base:
             print(f"\nterrio's levels, as a difference of medians: {base['terrio']['wall_s'] - base['terrio-base']['wall_s']:.2f} s", file=out)
-        checks = [r for r in rows if r.get("kind") == "check" and r["case"] == case]
+        checks = [r for r in rows if r.get("kind") == "check" and r["case"] == case and setup_of(r) == setup]
         if checks:
             print("\n| writer | levels | chunk | shard | codec | base level | overviews against the level above | readers | attributes |", file=out)
             print("|---|---|---|---|---|---|---|---|---|", file=out)
@@ -430,7 +446,7 @@ def run_tree(cmd: list[str], env: dict, cpus: str | None, memory_limit: str | No
 
     Returns:
         `wall_s`, `cpu_s` (user and system time of the command and the children it waited for), `peak_bytes`
-        (the largest sum of Pss of the tree), `rc` (-9 or 137 after the memory cap) and `stderr`'s end.
+        (the largest sum of Pss of the tree), `rc` (-9 or 137 after the memory cap, 127 when the program cannot start) and `stderr`'s end.
     """
     full = list(cmd)
     if cpus:
@@ -440,12 +456,16 @@ def run_tree(cmd: list[str], env: dict, cpus: str | None, memory_limit: str | No
     t0, c0 = time.perf_counter(), os.times()
     fd, name = tempfile.mkstemp(prefix="geozarr_bench_", suffix=".log")
     log = Path(name)
-    with os.fdopen(fd, "w") as f:
-        p = subprocess.Popen(full, env={**os.environ, **env}, stdout=f, stderr=subprocess.STDOUT)
-        peak = 0
-        while p.poll() is None:
-            peak = max(peak, _children_pss(p.pid))
-            time.sleep(0.1)
+    try:
+        with os.fdopen(fd, "w") as f:
+            p = subprocess.Popen(full, env={**os.environ, **env}, stdout=f, stderr=subprocess.STDOUT)
+            peak = 0
+            while p.poll() is None:
+                peak = max(peak, _children_pss(p.pid))
+                time.sleep(0.1)
+    except OSError as e:  # a program that cannot start (taskset, systemd-run, the writer): a failed run, not the end of the benchmark
+        log.unlink(missing_ok=True)
+        return {"wall_s": 0.0, "cpu_s": 0.0, "peak_bytes": 0, "rc": 127, "stderr": f"{full[0]}: {e}"}
     wall, c1 = time.perf_counter() - t0, os.times()
     tail = log.read_text(errors="replace")[-600:]
     log.unlink(missing_ok=True)
@@ -555,7 +575,10 @@ def make_fixtures(args: argparse.Namespace) -> None:
             with cf.ThreadPoolExecutor(6) as ex:
                 got = list(ex.map(lambda kv: fetch(kv[1], kv[0]), jobs.items()))
             have = [p for p, ok in zip(jobs, got, strict=True) if ok]
-            print(f"{len(have)} of {len(jobs)} DEM tiles (the others are open sea and stay 0)")
+            missing = [u for (p, u), ok in zip(jobs.items(), got, strict=True) if not ok]
+            print(f"{len(have)} of {len(jobs)} DEM tiles; {len(missing)} answered 403 or 404 and stay 0 in the mosaic (open sea has no tile, but a changed URL would look the same):")
+            for u in missing:
+                print(f"  {u}")
             vrt = d / "downloads" / f"dem_{args.size}.vrt"
             subprocess.run([buildvrt, "-q", str(vrt), *map(str, have)], check=True)
             ot = ["-ot", "Float64"] if args.dtype == "float64" else []
@@ -691,7 +714,10 @@ def probe(py: list[str], module: str) -> bool:
     """
     key = (" ".join(py), module)
     if key not in _PROBED:
-        _PROBED[key] = subprocess.run([*py, "-c", f"import {module}"], capture_output=True, env={**os.environ, "PYTHONNOUSERSITE": "1"}).returncode == 0
+        try:
+            _PROBED[key] = subprocess.run([*py, "-c", f"import {module}"], capture_output=True, env={**os.environ, "PYTHONNOUSERSITE": "1"}).returncode == 0
+        except OSError:  # no such interpreter
+            _PROBED[key] = False
     return _PROBED[key]
 
 
@@ -781,7 +807,7 @@ def check_store(writer: str, case: Case, out: Path, args: argparse.Namespace) ->
     """
     import zarr
 
-    row = {"kind": "check", "case": case.name, "writer": writer}
+    row = {"kind": "check", "case": case.name, "writer": writer, "size": args.size, "dtype": args.dtype, "threads": args.threads, "resampling": args.resampling}
     arrays, groups = read_nodes(out)
     levels = pyramid_levels(arrays, len(case.shape))
     if not levels:
@@ -996,7 +1022,10 @@ def _xarray_read(out: Path, levels: list[dict], window: np.ndarray, pos: tuple, 
     )
     paths = [levels[0]["path"]] + ([coarse[0]["path"]] if coarse else [])
     y0, x0, n = pos
-    r = subprocess.run([*shlex.split(args.python), "-c", code, str(out), str(work), str(y0), str(x0), str(n), *paths], capture_output=True, text=True, env={**os.environ, "PYTHONWARNINGS": "ignore"})
+    try:
+        r = subprocess.run([*shlex.split(args.python), "-c", code, str(out), str(work), str(y0), str(x0), str(n), *paths], capture_output=True, text=True, env={**os.environ, "PYTHONWARNINGS": "ignore"})
+    except OSError as e:
+        return f"failed: {e}"
     if r.returncode:
         return "failed: " + (r.stderr.strip().splitlines() or ["error"])[-1][:100]
     problems = []
@@ -1069,7 +1098,7 @@ def run_benchmark(args: argparse.Namespace) -> None:
                         break
                 bad = next((p for p in phases if p["rc"]), None)
                 size, objects = store_stats(out) if out.exists() else (0.0, 0)
-                row = {"kind": "run", "case": case_name, "writer": w, "round": rnd, "threads": args.threads, "wall_s": sum(p["wall_s"] for p in phases),
+                row = {"kind": "run", "case": case_name, "writer": w, "round": rnd, "size": args.size, "dtype": args.dtype, "resampling": args.resampling, "threads": args.threads, "wall_s": sum(p["wall_s"] for p in phases),
                        "phase_s": [p["wall_s"] for p in phases], "cpu_s": sum(p["cpu_s"] for p in phases), "peak_mib": max(p["peak_bytes"] for p in phases) / 2**20,
                        "size_mib": size, "objects": objects, "rc": bad["rc"] if bad else 0, "load": os.getloadavg()[0]}
                 if bad:

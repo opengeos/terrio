@@ -1512,7 +1512,8 @@ imports terrazarr, topozarr, eopf-geozarr, xarray and zarr-python). The writers 
 `terrio-base` (no overviews, so the levels' cost is a difference of medians), `gdal` (`gdal_translate`
 and `gdaladdo`, timed apart), `terrazarr`, `terrazarr-shard`, `topozarr`, `topozarr-shard`,
 `eopf-geozarr` and `xarray-base` (`to_zarr` of the base level alone). The report ranks each writer
-against the best of its kind, with shards or without.
+against the best of its kind, with shards or without. Runs of different sizes, types, thread counts or
+resampling methods in one results file are reported in separate tables.
 
 Each round runs every writer in a fresh process, pinned to `--threads` CPUs and thread settings,
 in an order turned by one place each round. Time is wall time of the command, CPU time that of
