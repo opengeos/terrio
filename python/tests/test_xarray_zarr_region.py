@@ -8,6 +8,7 @@ import os
 
 import numpy as np
 import pytest
+from packaging.version import Version
 
 xr = pytest.importorskip("xarray")
 pytest.importorskip("dask")
@@ -19,6 +20,11 @@ from terrio import _terrio  # noqa: E402
 from terrio.rio.errors import RasterioIOError  # noqa: E402
 
 HEIGHT, WIDTH = 20, 30
+
+# xarray writes Zarr stores with zarr-python 3 from release 2025.1 on.
+xarray_writes_zarr3 = pytest.mark.skipif(
+    Version(xr.__version__) < Version("2025.1"), reason="xarray before 2025.1 needs zarr-python 2"
+)
 
 
 def _array(bands, dtype, nodata, *, seed=0, flip_y=False):
@@ -159,6 +165,7 @@ def test_a_south_up_array_goes_to_the_rows_it_covers(tmp_path):
     np.testing.assert_array_equal(_read_terrio(path), expected)
 
 
+@xarray_writes_zarr3
 def test_a_store_written_by_xarray_takes_a_region(tmp_path):
     base = _array(None, "float32", float("nan"))
     path = str(tmp_path / "x.zarr")
@@ -218,15 +225,17 @@ def test_a_computation_that_fails_leaves_a_store_that_reads(tmp_path):
     np.testing.assert_array_equal(got[16:], old[16:])
 
 
+@xarray_writes_zarr3
 def test_a_group_of_several_rasters_is_written_by_the_path_of_one(tmp_path):
     base = _array(None, "float32", float("nan"))
     path = str(tmp_path / "g.zarr")
-    ds = xr.Dataset({"temp": base, "precip": base + 1})
+    ds = xr.Dataset({"temp": base, "precip": base.copy(data=base.values + 1)})
     for var in ds.data_vars:
         ds[var].attrs["grid_mapping"] = "spatial_ref"
         ds[var].encoding = {"chunks": (8, 8)}
     ds.to_zarr(path)
-    part = (base.isel(y=slice(0, 8), x=slice(0, 8)) + 100).astype("float32")
+    corner = base.isel(y=slice(0, 8), x=slice(0, 8))
+    part = corner.copy(data=corner.values + 100)
     with pytest.raises(terrio.errors.UnsupportedError, match="several arrays"):
         part.terrio.to_raster(path, region="auto")
     part.terrio.to_raster(path + "/precip", region="auto", driver="Zarr")
@@ -237,6 +246,7 @@ def test_a_group_of_several_rasters_is_written_by_the_path_of_one(tmp_path):
         np.testing.assert_array_equal(got["precip"].values, expected)
 
 
+@xarray_writes_zarr3
 def test_an_array_scaled_otherwise_than_the_store_is_refused(tmp_path):
     base = _array(None, "int16", -1)
     path = str(tmp_path / "x.zarr")
@@ -363,16 +373,12 @@ def test_a_store_without_attributes_takes_a_region(tmp_path, version):
         meta.write_text(json.dumps(document))
     else:
         meta.unlink()
-    part = (base.isel(y=slice(0, 8), x=slice(0, 8)) + 1).astype("uint16")
+    corner = base.isel(y=slice(0, 8), x=slice(0, 8))
+    part = corner.copy(data=corner.values + 1)
     part.terrio.to_raster(path, region="auto")
     expected = _north_up(base)[0].copy()
     expected[:8, :8] = part.values
     np.testing.assert_array_equal(_read_terrio(path)[0], expected)
-
-
-def _grid_patch(base, rows, cols):
-    """The part of `base` over rows and columns, on its grid."""
-    return base.isel(y=rows, x=cols)
 
 
 def test_a_sharded_store_with_other_chunk_keys_is_refused(tmp_path):
@@ -452,7 +458,8 @@ def test_a_zarr_v3_store_with_dotted_chunk_keys_takes_a_region_of_an_array_witho
         parent.rmdir()
     (array / "c").rmdir()
     assert _terrio.ZarrWriter.open(str(path)).zarr_format == 3
-    part = (base.isel(y=slice(8, 16), x=slice(8, 16)) + 1).astype("uint16")
+    corner = base.isel(y=slice(8, 16), x=slice(8, 16))
+    part = corner.copy(data=corner.values + 1)
     part.terrio.to_raster(str(path), region="auto")
     expected = _north_up(base)[0].copy()
     expected[8:16, 8:16] = part.values
@@ -491,6 +498,7 @@ def test_an_array_without_nodata_is_refused_by_a_zarr_v2_store_that_has_one(tmp_
     _refused(tmp_path, _part().terrio.write_nodata(None), region, "nodata")
 
 
+@xarray_writes_zarr3
 def test_a_store_whose_rows_are_stored_south_first_is_refused(tmp_path):
     ys = 4100000.0 - 30.0 * (np.arange(32) + 0.5)
     xs = 500000.0 + 30.0 * (np.arange(16) + 0.5)
@@ -516,6 +524,7 @@ def test_a_store_whose_rows_are_stored_south_first_is_refused(tmp_path):
 
 
 @pytest.mark.parametrize("as_text", [True, False], ids=["NaN-text", "xarray-base64"])
+@xarray_writes_zarr3
 def test_a_text_fill_value_is_compared_with_the_arrays_nodata(tmp_path, as_text):
     import json
 
@@ -569,7 +578,7 @@ def test_a_delayed_region_write_goes_to_the_store_it_was_scheduled_for(tmp_path,
     base = _array(None, "uint16", 0)
     base.terrio.to_raster(str(a / "s.zarr"), blocksize="8,8")
     # The same shape, dtype and chunks, a grid shifted by 8 rows.
-    shifted = (base + 1).astype("uint16").assign_coords(y=base.y.values - 8 * 30.0)
+    shifted = base.copy(data=base.values + 1).assign_coords(y=base.y.values - 8 * 30.0)
     shifted.terrio.to_raster(str(b / "s.zarr"), blocksize="8,8")
     before_b = _read_terrio(str(b / "s.zarr"))
     monkeypatch.chdir(a)

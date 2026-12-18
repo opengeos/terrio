@@ -40,6 +40,7 @@ from xarray.conventions import encode_cf_variable
 from terrio import _terrio
 from terrio.rio import open as rio_open
 from terrio.rio.io import _is_remote, driver_from_extension
+from terrio.rio.transform import compose
 from terrio.rio.windows import Window
 from terrio.xarray._io import _get_unsigned_dtype
 from terrio.xarray._spatial import FILL_VALUE_NAMES, UNWANTED_RIO_ATTRS
@@ -719,7 +720,7 @@ def _region_offset(
         )
     if kwargs.get("crs") != crs:
         raise ValueError(f"the store's CRS ({crs}) is not the array's ({kwargs.get('crs')})")
-    want = store_transform @ Affine.translation(offset[2], offset[1])
+    want = compose(store_transform, Affine.translation(offset[2], offset[1]))
     if not (
         math.isclose(t.a, want.a, rel_tol=1e-6)
         and math.isclose(t.e, want.e, rel_tol=1e-6)
