@@ -481,7 +481,7 @@ terrio.convert("big.tif", "copy.tif", compress="DEFLATE")  # read and written by
 terrio.translate("dem.tif", "small.tif", outsize=("25%", "25%"), resampling="average")
 terrio.translate("cog.tif", "full.tif", outsize=(512, 512), resampling="average", overview="NONE")
 terrio.warp("dem.tif", "dem_4326.tif", t_srs="EPSG:4326", resampling="bilinear")
-terrio.mosaic(["n40w106.tif", "n40w107.tif"], "mosaic.tif")
+terrio.mosaic(["n40w106.tif", "n40w107.tif"], "mosaic.tif")  # read and written by strips, lazy result
 terrio.rasterize("counties.gpkg", "pop.tif", attribute="POPULATION", tr=(0.01, 0.01), ot="Int32")
 polygons = terrio.polygonize("landcover.tif", connectedness=8)
 shade = terrio.dem("dem.tif", "hillshade", z=2, multidirectional=True)  # like gdaldem
@@ -566,6 +566,14 @@ does, a GeoTIFF or COG keeps the source's dataset mask (other formats refuse a m
 source without a geotransform gives an output without one. The returned `Raster` holds the pixels alone: open `dst` for its mask
 and overviews. The output is translated whole in memory and then written, where `terrio translate`
 writes a GeoTIFF or COG a strip at a time: use the command for outputs larger than memory.
+
+`mosaic` given paths and a lossless GeoTIFF `dst` writes the file `terrio mosaic` writes with
+the same options (the same bytes), reading the sources by windows and writing it a strip of rows at a
+time, so that neither the sources nor the mosaic are held whole (sources in different CRSs, and a
+`dst` that is one of the sources, are read whole). The `Raster` it returns is opened lazily on `dst`,
+which must stay in place. `Raster` sources (alone or mixed with paths), other formats (a COG
+included, not written by strips yet), and a lossy compression (JPEG, WEBP, `NBITS`, LERC with
+`MAX_Z_ERROR`...) are mosaicked in memory and then written, the mosaic returned in memory.
 
 `clean_collar` and `nearblack` return a Byte `Raster`; a mask (`add_mask`, or an input's mask
 kept by `clean_collar`) needs `dst`, which holds it, and the returned `Raster` is then read from

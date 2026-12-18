@@ -2028,7 +2028,10 @@ fn warp(
 ///
 /// Args:
 ///     srcs: The rasters: paths or `Raster`s.
-///     dst: Also write the mosaic to this path (a `.vrt` writes a virtual mosaic).
+///     dst: Also write the mosaic to this path (a `.vrt` writes a virtual mosaic). A lossless
+///         GeoTIFF of sources given as paths is what `terrio mosaic` writes with the same options, by
+///         strips of rows (sources in different CRSs, or one that is `dst`, are read whole), and
+///         the `Raster` returned reads the file.
 ///     resolution: `"highest"`, `"lowest"` or `"average"` of the sources' resolutions.
 ///     tr: The output resolution `(xres, yres)`, overriding `resolution`.
 ///     te: The output extent `(min_x, min_y, max_x, max_y)`.
@@ -2048,7 +2051,8 @@ fn warp(
 ///     options: Format-specific creation options, as with `Raster.write(options=...)`.
 ///
 /// Returns:
-///     Raster | None: The mosaic, in memory; `None` when a `.vrt` was written.
+///     Raster | None: The mosaic, in memory, or read lazily from `dst` when it is a lossless
+///     GeoTIFF written from paths; `None` when a `.vrt` was written.
 #[pyfunction]
 #[pyo3(signature = (
     srcs, dst=None, *, resolution="average", tr=None, te=None, tap=false, separate=false, bands=None, nodata=None,
@@ -2123,6 +2127,24 @@ fn mosaic(
         .py()?;
         return Ok(None);
     }
+    // Paths to a lossless GeoTIFF, as `terrio mosaic` does: the sources are read by windows and the
+    // file is written a strip of rows at a time, so neither the sources nor the mosaic are held
+    // whole. The `Raster` returned is opened lazily on the file, as `terrio.dem` and `pansharpen`
+    // do. Other formats are written whole by the command, a lossy file would change the pixels
+    // returned, and a COG written by strips is not faster than the whole mosaic yet, so they keep
+    // the mosaic in memory.
+    if let Some(path) = dst {
+        let paths = raster_items(srcs)?.iter().map(raster_path).collect::<PyResult<Option<Vec<String>>>>()?;
+        if let Some(paths) = paths {
+            let write = crate::raster::write_options_with_creation(format, compress.clone(), tile_size, bigtiff, options.clone())?;
+            if write.driver.or_else(|| terrio::formats::RasterDriver::for_extension(path)) == Some(terrio::formats::RasterDriver::GTiff)
+                && stores_pixels_exactly(&write)
+            {
+                crate::with_warnings(py, || terrio::ops::mosaic::mosaic_to_path(&paths, &o, path, &write))?;
+                return Ok(Some(PyRaster { inner: py.detach_result(|| terrio::open_raster_lazy(path)).py()? }));
+            }
+        }
+    }
     let inputs = input_rasters(py, srcs)?;
     let out = py
         .detach_result(|| {
@@ -2131,6 +2153,36 @@ fn mosaic(
         })
         .py()?;
     finish_raster(py, out, dst, format, compress, tile_size, bigtiff, options).map(Some)
+}
+
+/// Whether a GeoTIFF written with `write` holds the pixels it is given as they are: no
+/// compression, or a lossless one (LERC without a `MAX_Z_ERROR`), and no creation option that changes
+/// values (`NBITS`, `JPEG_QUALITY`, `MAX_Z_ERROR`...). Only these options are known to leave them as they are; any other keeps the
+/// mosaic in memory, so that the `Raster` returned is the mosaic computed, not the one stored.
+fn stores_pixels_exactly(write: &terrio::RasterWriteOptions) -> bool {
+    const LOSSLESS: [&str; 9] = ["NONE", "DEFLATE", "ZIP", "LZW", "ZSTD", "PACKBITS", "LERC", "LERC_DEFLATE", "LERC_ZSTD"];
+    const NEUTRAL: [&str; 14] = [
+        "TILED",
+        "BLOCKXSIZE",
+        "BLOCKYSIZE",
+        "BLOCKSIZE",
+        "BIGTIFF",
+        "PREDICTOR",
+        "ZLEVEL",
+        "ZSTD_LEVEL",
+        "NUM_THREADS",
+        "INTERLEAVE",
+        "OVERVIEWS",
+        "OVERVIEW_RESAMPLING",
+        "RESAMPLING",
+        "SPARSE_OK",
+    ];
+    let lossless = |name: &str| LOSSLESS.contains(&name.to_ascii_uppercase().as_str());
+    write.compression.as_deref().is_none_or(lossless)
+        && write.creation_options.iter().all(|(key, value)| {
+            let key = key.to_ascii_uppercase();
+            if key == "COMPRESS" { lossless(value) } else { NEUTRAL.contains(&key.as_str()) }
+        })
 }
 
 /// Refuses, before it is read, a `sum`'s source window of `pixels` pixels of `pixel_bytes` bytes
