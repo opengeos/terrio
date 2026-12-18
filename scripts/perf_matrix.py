@@ -45,6 +45,9 @@ JP2OpenJPEG drivers for grib, netCDF and HDF5 drivers for netcdf and hdf5, JP2Op
 (the vector formats) and zarr-python 3 (Zarr fixtures) in one environment.
 Fixtures and results stay in --dir, out of the repository. docs/benchmarks.md describes the method.
 
+`--source s3` of geotiff-write and zarr-write sends the outputs to the harness's S3 server (PUT and multipart
+uploads) and counts the requests and bytes of those uploads, against GDAL's `/vsis3/`.
+
 geotiff-real and geoparquet-real read public files, downloaded once and pinned by size and
 SHA-256, as the fixtures of their format are read; `--source s3-public` reads the two that are
 objects of public AWS buckets from AWS S3 itself, unsigned. osm reads two OpenStreetMap PBF
@@ -67,6 +70,7 @@ import itertools
 import json
 import math
 import os
+import re
 import resource
 import shutil
 import signal
@@ -78,6 +82,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import uuid
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -2270,10 +2275,18 @@ class GeoTiffWrite:
     compares them: size, georeferencing, CRS, types, nodata, color interpretation, mask flags,
     overview count and every pixel of every band and overview level, exactly (JPEG: within
     `JPEG_TOL`). Each output is deleted after its sample.
+
+    `--source s3` writes each output to the harness's S3 server (`WRITE_BUCKET`, path-style, dummy
+    keys, the round-trip time of `--latency-ms`), through terrio's `s3://` path and GDAL's `/vsis3/`
+    (with `CPL_VSIL_USE_TEMP_FILE_FOR_RANDOM_WRITE=YES`, which a GeoTIFF or COG needs). The sample's
+    requests and the bytes of their bodies are those the server saw from the timed write on; the
+    comparison reads the object as the server stored it.
     """
 
     DIR = "geotiff"  # the sources are the GeoTIFF fixtures
-    SOURCES = ["local"]
+    SOURCES = ["local", "s3"]  # `s3` on request only (`DEFAULT_SOURCES`)
+    DEFAULT_SOURCES = ["local"]
+    S3_WRITES = True  # `--source s3` writes to the harness's store (`WRITE_BUCKET`)
     EXT = ".tif"
     # name: (source fixture, compress, predictor, block, interleave, photometric)
     FIXTURES = {
@@ -2578,6 +2591,15 @@ class GeoTiffWrite:
         if access.endswith("_threads1"):  # before either library starts its threads
             os.environ["RAYON_NUM_THREADS"] = os.environ["GDAL_NUM_THREADS"] = "1"
         out, driver, options = Path(meta["out"]), meta["driver"], meta["options"]
+        if meta.get("remote"):  # a GeoTIFF or COG is written to a temporary file there and sent whole
+            os.environ["CPL_VSIL_USE_TEMP_FILE_FOR_RANDOM_WRITE"] = "YES"  # whatever the user exported: GDAL needs it here
+
+        def target(dst: Path) -> str | Path:
+            """Where the tool writes an output: its path, or its object in the store the server keeps there."""
+            if not meta.get("remote"):
+                return dst
+            return f"s3://{WRITE_BUCKET}/{dst.name}" if tool == "terrio" else f"/vsis3/{WRITE_BUCKET}/{dst.name}"
+
         if tool == "terrio":
             import terrio
 
@@ -2614,12 +2636,12 @@ class GeoTiffWrite:
 
         def warm_write(small):
             dst = out / f"warm-{os.getpid()}{cls.EXT}"
-            write(small, dst)
+            write(small, target(dst))
             cls.remove(dst)
 
         def item(src):
             dst = out / f"{tool}-{os.getpid()}{cls.EXT}"
-            write(src, dst)
+            write(src, target(dst))
             return dst
 
         def check(dst):
@@ -2883,6 +2905,8 @@ class ZarrConvert(ZarrWrite):
     """
 
     DIR = "zarr-convert"
+    SOURCES = ["local"]
+    S3_WRITES = False
     # name: (dtype, the side of the source's chunks)
     FIXTURES = {
         "f32_c512": ("float32", 512),
@@ -6495,6 +6519,10 @@ def _settled_log() -> list[tuple[float, float, int, str]]:
 # `--source s3` reads `s3://BUCKET/<file>` through each tool's S3 client, signed with dummy keys,
 # from the same server: path-style requests for `/BUCKET/<file>` answer `<file>`.
 BUCKET = "perf-matrix"
+# `--source s3` of the write formats sends the outputs to a second bucket: the run's writes directory
+# (`_Handler.write_root`), where an object is the file it is stored as, so that the comparison with
+# GDAL's reference reads it as it reads a local write. PUT, the multipart POSTs and DELETE answer here.
+WRITE_BUCKET = "perf-matrix-out"
 # Plain HTTP, path-style, dummy keys: never the user's credentials. `run` gives it to S3 samples
 # only, with the server as the endpoint, and drops the user's other AWS settings there, which could
 # add a session token or a profile; local and HTTP samples keep the user's environment.
@@ -6603,9 +6631,9 @@ def _harness_output(name: str) -> bool:
         name: The file's name.
 
     Returns:
-        True for `results-*.jsonl` and `.writes-*`, which listings leave out.
+        True for `results-*.jsonl`, `.writes-*` and the uploads in progress (`.put-*`), which listings leave out.
     """
-    return name.startswith(".writes-") or name.startswith("results-") and name.endswith(".jsonl")
+    return name.startswith((".writes-", ".put-")) or name.startswith("results-") and name.endswith(".jsonl")
 
 
 @functools.lru_cache(maxsize=256)
@@ -6663,7 +6691,7 @@ def _bucket_entries(root: str, prefix: str, delimiter: str) -> tuple[tuple[str, 
     return tuple(sorted(scan(top, True)))
 
 
-def _listing(root: str, query: dict[str, list[str]]) -> bytes:
+def _listing(root: str, query: dict[str, list[str]], bucket: str = BUCKET, fresh: bool = False) -> bytes:
     """An S3 ListObjects answer (v1 or v2) for the files under `root`, as the bucket's keys.
 
     Keys start with `prefix`. Without a delimiter every file below is a key; with `delimiter=/`,
@@ -6677,6 +6705,8 @@ def _listing(root: str, query: dict[str, list[str]]) -> bytes:
     Args:
         root: The served directory.
         query: The request's parsed query.
+        bucket: The bucket's name, which the answer repeats.
+        fresh: Walk the directory, not the cached walk (a bucket whose objects change during a run).
 
     Returns:
         The `ListBucketResult` XML.
@@ -6699,7 +6729,7 @@ def _listing(root: str, query: dict[str, list[str]]) -> bytes:
         raise ValueError(f"delimiter {delimiter!r}: only '/' is supported")
     if "encoding-type" in q:
         raise ValueError("encoding-type is not supported")
-    entries = _bucket_entries(os.path.abspath(root), prefix, delimiter)
+    entries = (_bucket_entries.__wrapped__ if fresh else _bucket_entries)(os.path.abspath(root), prefix, delimiter)
     rest = entries[bisect.bisect_right(entries, after, key=lambda x: x[0]):]
     page = rest[:limit]
     more = limit > 0 and len(rest) > len(page)  # S3 answers max-keys=0 with an empty, final page
@@ -6708,7 +6738,7 @@ def _listing(root: str, query: dict[str, list[str]]) -> bytes:
     prefixes = "".join(f"<CommonPrefixes><Prefix>{escape(k)}</Prefix></CommonPrefixes>" for k, n in page if n is None)
     nxt = f"<{'NextContinuationToken' if v2 else 'NextMarker'}>{escape(page[-1][0])}</{'NextContinuationToken' if v2 else 'NextMarker'}>" if more and page else ""
     return ('<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
-            f"<Name>{BUCKET}</Name><Prefix>{escape(prefix)}</Prefix><KeyCount>{len(page)}</KeyCount><MaxKeys>{limit}</MaxKeys>"
+            f"<Name>{bucket}</Name><Prefix>{escape(prefix)}</Prefix><KeyCount>{len(page)}</KeyCount><MaxKeys>{limit}</MaxKeys>"
             f"<Delimiter>{escape(delimiter)}</Delimiter><IsTruncated>{str(more).lower()}</IsTruncated>{nxt}"
             f"{contents}{prefixes}</ListBucketResult>").encode()
 
@@ -6765,6 +6795,7 @@ class _Handler(SimpleHTTPRequestHandler):
     disable_nagle_algorithm = True
     latency = 0.02
     rate = 0.0  # bytes per second of the shared link; 0 is unlimited
+    write_root: str | None = None  # the directory `WRITE_BUCKET` is; None: no uploads are taken
 
     def log_message(self, *args):
         pass
@@ -6789,9 +6820,19 @@ class _Handler(SimpleHTTPRequestHandler):
         try:
             time.sleep(self.latency)
             url = urllib.parse.urlsplit(self.path)
-            if url.path.rstrip("/") == f"/{BUCKET}":  # the bucket: a HEAD finds it, a GET lists it
+            written = url.path.rstrip("/") == f"/{WRITE_BUCKET}" or url.path.startswith(f"/{WRITE_BUCKET}/")  # the uploads' bucket
+            if written and not self.write_root:  # no run's writes directory: nothing to list or read
+                self.send_error(404, "NoSuchBucket")
+                return
+            if url.path.rstrip("/") in (f"/{BUCKET}", f"/{WRITE_BUCKET}"):  # the bucket: a HEAD finds it, a GET lists it
                 try:
-                    body = b"" if head else _listing(self.directory, urllib.parse.parse_qs(url.query, keep_blank_values=True))
+                    query = urllib.parse.parse_qs(url.query, keep_blank_values=True)
+                    if head:
+                        body = b""
+                    elif written:  # its objects change during a run: walked each time, the read bucket's cache left alone
+                        body = _listing(self.write_root, query, WRITE_BUCKET, fresh=True)
+                    else:
+                        body = _listing(self.directory, query)
                 except ValueError as exc:
                     self.send_error(400, str(exc))
                     return
@@ -6803,8 +6844,8 @@ class _Handler(SimpleHTTPRequestHandler):
                     self.wfile.write(body)
                     sent = len(body)
                 return
-            path = self.translate_path(self.path.removeprefix("/" + BUCKET) if self.path.startswith(f"/{BUCKET}/") else self.path)
-            if not os.path.isfile(path):
+            path = self._write_path(url.path) if written else self.translate_path(self.path.removeprefix("/" + BUCKET) if self.path.startswith(f"/{BUCKET}/") else self.path)
+            if not path or not os.path.isfile(path):
                 self.send_error(404)
                 return
             size = os.path.getsize(path)
@@ -6847,6 +6888,156 @@ class _Handler(SimpleHTTPRequestHandler):
         finally:
             with _lock:
                 _log.append((t0, time.perf_counter(), sent, self.path))
+                _busy -= 1
+                _lock.notify_all()
+
+    def _write_path(self, url_path: str) -> str | None:
+        """The file an object of `WRITE_BUCKET` is stored as.
+
+        Args:
+            url_path: The request's path, `/perf-matrix-out/<key>`.
+
+        Returns:
+            The path under `write_root`, or `None` when there is no such directory, the path is
+            not in `WRITE_BUCKET` or the key leaves it.
+        """
+        if not self.write_root or not url_path.startswith(f"/{WRITE_BUCKET}/"):
+            return None
+        root = os.path.abspath(self.write_root)
+        path = os.path.normpath(os.path.join(root, urllib.parse.unquote(url_path.removeprefix(f"/{WRITE_BUCKET}")).lstrip("/")))
+        return path if path.startswith(root + os.sep) else None
+
+    def _answer(self, status: int, body: bytes = b"", **headers: str) -> None:
+        """Sends a short answer.
+
+        Args:
+            status: The status code.
+            body: The body.
+            **headers: Extra headers.
+        """
+        self.send_response(status)
+        for k, v in headers.items():
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def do_PUT(self):
+        self._upload("PUT")
+
+    def do_POST(self):
+        self._upload("POST")
+
+    def do_DELETE(self):
+        self._upload("DELETE")
+
+    def _upload(self, method: str) -> None:
+        """Takes an object or a part of a multipart upload, starts or ends a multipart upload, or
+        deletes an object or an upload, after the simulated round-trip time.
+
+        An object appears whole, once its body has arrived, as on S3: the body goes to a `.put-*`
+        file, which then replaces the object. The log's bytes are the request body's.
+
+        Args:
+            method: `PUT`, `POST` or `DELETE`.
+        """
+        global _busy
+        t0 = time.perf_counter()
+        got = 0
+        with _lock:
+            _busy += 1
+        try:
+            url = urllib.parse.urlsplit(self.path)
+            q = {k: v[0] for k, v in urllib.parse.parse_qs(url.query, keep_blank_values=True).items()}
+            target, root = self._write_path(url.path), os.path.abspath(self.write_root or "")
+            if "chunked" in self.headers.get("Transfer-Encoding", "").lower() or target is None:
+                self.close_connection = True  # its body is not read
+                if target is None:
+                    self.send_error(403)
+                else:
+                    self.send_error(501, "chunked uploads are not supported")
+                return
+            # ids and numbers go into paths: the ones this server issues and S3 allows, nothing else
+            if ("uploadId" in q and not re.fullmatch(r"[0-9a-f]{32}", q["uploadId"])) or ("partNumber" in q and not (q["partNumber"].isdigit() and "uploadId" in q)):
+                self.close_connection = True
+                self.send_error(400, "uploadId and partNumber: as the server issued them")
+                return
+            parts = os.path.join(root, f".put-{q.get('uploadId')}.d")
+            if "uploadId" in q and method in ("PUT", "POST"):  # an upload of this key that is open
+                try:
+                    known = Path(parts, "key").read_text() == url.path
+                except OSError:
+                    known = False
+                if not known:
+                    self.close_connection = True
+                    self.send_error(404, "NoSuchUpload")
+                    return
+            temp = None  # where a body is stored first: it replaces its object or part once whole
+            if (method == "POST" and "uploadId" in q) or (method == "PUT" and not url.path.endswith("/")):
+                temp = os.path.join(parts if "partNumber" in q else root, f".put-{uuid.uuid4().hex}")
+            body, remaining, rate = b"", int(self.headers.get("Content-Length", 0)), self.rate
+            try:
+                with open(temp, "wb") if temp and method == "PUT" else contextlib.nullcontext() as sink:
+                    while remaining and (piece := self.rfile.read(min(1 << 20, remaining))):
+                        remaining -= len(piece)
+                        got += len(piece)
+                        if rate:
+                            _transmit(len(piece), rate, got > len(piece))
+                        if sink:
+                            sink.write(piece)
+                        else:
+                            body += piece  # a POST's list of parts
+            except BaseException:  # a connection reset: nothing of the body stays, the object it was to replace does
+                if temp and os.path.exists(temp):
+                    os.unlink(temp)
+                raise
+            if remaining:  # the client went away: an aborted upload is not an object
+                if temp and os.path.exists(temp):
+                    os.unlink(temp)
+                self.close_connection = True
+                self.send_error(400, "IncompleteBody")
+                return
+            time.sleep(self.latency)
+            if method == "PUT" and "partNumber" in q:  # a part sent again replaces the first, once whole
+                os.replace(temp, os.path.join(parts, q["partNumber"]))
+                self._answer(200, ETag='"0"')
+            elif method == "PUT" and url.path.endswith("/"):  # an empty "directory" object (GDAL's Zarr)
+                os.makedirs(target, exist_ok=True)
+                self._answer(200, ETag='"0"')
+            elif method == "PUT":
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                os.replace(temp, target)
+                self._answer(200, ETag='"0"')
+            elif method == "POST" and "uploads" in q:
+                upload = uuid.uuid4().hex
+                os.makedirs(os.path.join(root, f".put-{upload}.d"))
+                Path(root, f".put-{upload}.d", "key").write_text(url.path)  # the upload is of this key alone
+                self._answer(200, f"<InitiateMultipartUploadResult><UploadId>{upload}</UploadId></InitiateMultipartUploadResult>".encode())
+            elif method == "POST" and "uploadId" in q:
+                listed = [n.decode() for n in re.findall(rb"<PartNumber>(\d+)</PartNumber>", body)]  # in the order the tool lists them
+                if not listed or not all(os.path.isfile(os.path.join(parts, n)) for n in listed):  # the upload stays, as on S3
+                    self.send_error(400, "InvalidPart")
+                    return
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                with open(temp, "wb") as out:
+                    for n in listed:
+                        with open(os.path.join(parts, n), "rb") as piece_file:
+                            shutil.copyfileobj(piece_file, out, 1 << 20)
+                os.replace(temp, target)
+                shutil.rmtree(parts)
+                self._answer(200, b'<CompleteMultipartUploadResult><ETag>"0"</ETag></CompleteMultipartUploadResult>')
+            elif method == "DELETE":
+                if "uploadId" in q:
+                    shutil.rmtree(parts, ignore_errors=True)
+                elif os.path.isfile(target):
+                    os.unlink(target)
+                self._answer(204)
+            else:
+                self.send_error(501)
+        finally:
+            with _lock:
+                _log.append((t0, time.perf_counter(), got, self.path))
                 _busy -= 1
                 _lock.notify_all()
 
@@ -7566,7 +7757,7 @@ def run(args: argparse.Namespace) -> None:
             sys.exit("no fixtures match --only")
         samples = 1 if args.quick else args.samples
         results = args.out or data / f"results-{time.strftime('%Y%m%d-%H%M%S')}.jsonl"
-        sources = args.source or getattr(fmt, "SOURCES", ["local", "http"])
+        sources = args.source or getattr(fmt, "DEFAULT_SOURCES", None) or getattr(fmt, "SOURCES", ["local", "http"])
         if {"local", "cold"} & set(sources) and not PROC_IO.exists():
             sys.exit(f"local byte counts need {PROC_IO} (Linux): use --source http")
         if "cold" in sources and not hasattr(os, "posix_fadvise"):
@@ -7678,6 +7869,7 @@ def run(args: argparse.Namespace) -> None:
         head["machine"]["requests"] = "from_open"  # a sample's HTTP requests from its timed open on
         if not {"http", "s3"} & set(sources):
             bandwidth = None  # no HTTP or S3 read to limit: neither applied nor recorded
+        cleanup.callback(setattr, _Handler, "write_root", None)
         cleanup.callback(setattr, _Handler, "rate", _Handler.rate)
         _Handler.rate = bandwidth * 1e6 / 8 if bandwidth else 0.0
         if bandwidth:
@@ -7707,6 +7899,9 @@ def run(args: argparse.Namespace) -> None:
                 continue
             if meta is None:
                 continue
+            if source == "s3" and getattr(fmt, "S3_WRITES", False):  # the outputs go to the server's writes bucket
+                meta = {**meta, "remote": True}
+                _Handler.write_root = meta["out"]
             src = {"http": base + path.name, "s3": f"s3://{BUCKET}/{path.name}"}.get(source, str(path))
             if source == "s3-public":
                 src = fmt.S3_PUBLIC[name][0]

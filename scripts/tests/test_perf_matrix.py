@@ -3,6 +3,7 @@
 import json
 import math
 import os
+import re
 import shlex
 import struct
 import subprocess
@@ -654,6 +655,223 @@ def test_s3_bucket_head_finds_it_without_a_listing(tmp_path, monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_s3_uploads_are_stored_as_files_and_counted_by_the_bytes_of_their_bodies(tmp_path, monkeypatch):
+    """A PUT, a multipart upload (start, two parts, end) and a delete reach the writes bucket as one object each, whole.
+
+    Args:
+        tmp_path: The served directory and, in it, the writes bucket.
+        monkeypatch: Scoped handler latency and write root.
+    """
+    import threading
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    (tmp_path / "w").mkdir()
+    monkeypatch.setattr(perf_matrix._Handler, "latency", 0)
+    monkeypatch.setattr(perf_matrix._Handler, "write_root", str(tmp_path / "w"))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), lambda *a, **k: perf_matrix._Handler(*a, directory=str(tmp_path), **k))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}/{perf_matrix.WRITE_BUCKET}"
+
+    def call(method, path, body=None):
+        with urllib.request.urlopen(urllib.request.Request(base + path, data=body, method=method)) as answer:
+            return answer.read()
+
+    try:
+        perf_matrix._log.clear()
+        call("PUT", "/dir/one.bin", b"abc")
+        call("PUT", "/dir/zarr/", b"")  # an empty "directory" object
+        upload = re.search(rb"<UploadId>(\w+)</UploadId>", call("POST", "/two.bin?uploads", b"")).group(1).decode()
+        call("PUT", f"/two.bin?partNumber=2&uploadId={upload}", b"world")
+        call("PUT", f"/two.bin?partNumber=1&uploadId={upload}", b"hello ")
+        assert not (tmp_path / "w" / "two.bin").exists()  # not before the end
+        ending = b"<Part><PartNumber>1</PartNumber></Part><Part><PartNumber>2</PartNumber></Part>"
+        call("POST", f"/two.bin?uploadId={upload}", ending)
+        assert (tmp_path / "w" / "dir" / "one.bin").read_bytes() == b"abc"
+        assert (tmp_path / "w" / "two.bin").read_bytes() == b"hello world"
+        assert call("GET", "/two.bin") == b"hello world"  # read back through the same bucket
+        assert b"<Key>dir/one.bin</Key>" in call("GET", "/?list-type=2&prefix=dir/") and b"two.bin" in call("GET", "/")  # listed as they appear
+        call("DELETE", "/two.bin")
+        assert not (tmp_path / "w" / "two.bin").exists()
+        assert sorted(p.name for p in (tmp_path / "w").iterdir()) == ["dir"]  # no upload left behind
+        log = perf_matrix._settled_log()
+        assert [x[2] for x in log[:6]] == [3, 0, 0, 5, 6, len(ending)]  # the bodies: PUT, marker, start, two parts, end
+        with pytest.raises(urllib.error.HTTPError) as err:  # a key outside the bucket's directory
+            call("PUT", "/../escape.bin", b"x")
+        assert err.value.code == 403 and not (tmp_path / "escape.bin").exists()
+        (tmp_path / "keep").mkdir()
+        for bad in ("/x.bin?partNumber=../../escape&uploadId=" + "a" * 32, "/x.bin?partNumber=1", "/x.bin?partNumber=1&uploadId=../keep"):
+            with pytest.raises(urllib.error.HTTPError) as err:  # an id or a part number that leaves the bucket, or a part without an upload
+                call("PUT", bad, b"x")
+            assert err.value.code == 400
+        with pytest.raises(urllib.error.HTTPError) as err:
+            call("DELETE", "/x.bin?uploadId=../keep")
+        assert err.value.code == 400 and (tmp_path / "keep").is_dir()
+        assert not [p for p in tmp_path.rglob("*") if p.name.startswith(".put-") or p.name == "escape"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_s3_uploads_refuse_the_other_bucket_a_missing_root_a_short_body_and_unknown_uploads(tmp_path, monkeypatch):
+    """The server stores only uploads to the writes bucket, whole, of known uploads and parts, and lists nothing without a root.
+
+    Args:
+        tmp_path: The served directory and, in it, the writes bucket.
+        monkeypatch: Scoped handler latency and write root.
+    """
+    import socket
+    import threading
+    import urllib.error
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    root = tmp_path / "w"
+    root.mkdir()
+    (tmp_path / "secret.txt").write_bytes(b"x")  # in the served directory, outside the writes bucket
+    monkeypatch.setattr(perf_matrix._Handler, "latency", 0)
+    monkeypatch.setattr(perf_matrix._Handler, "write_root", None)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), lambda *a, **k: perf_matrix._Handler(*a, directory=str(tmp_path), **k))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_address[1]
+
+    def code(method, path, body=None):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=body, method=method)) as answer:
+                return answer.status, answer.read()
+        except urllib.error.HTTPError as err:
+            return err.code, b""
+
+    out = f"/{perf_matrix.WRITE_BUCKET}"
+    try:
+        # no writes directory: no listing (it would walk the server's working directory), no upload
+        assert code("GET", out + "/")[0] == 404 and code("GET", out + "/?list-type=2")[0] == 404
+        assert code("PUT", out + "/a.bin", b"x")[0] == 403
+        monkeypatch.setattr(perf_matrix._Handler, "write_root", str(root))
+        assert code("PUT", f"/{perf_matrix.BUCKET}/a.bin", b"x")[0] == 403  # the read bucket takes no upload
+        assert code("PUT", "/a.bin", b"x")[0] == 403 and code("DELETE", "/secret.txt")[0] == 403 and (tmp_path / "secret.txt").exists()
+        assert not any(root.iterdir())
+        # a body shorter than its Content-Length: no object, no file, and an answer that says so
+        with socket.create_connection(("127.0.0.1", port)) as sock:
+            sock.sendall(f"PUT {out}/short.bin HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nabc".encode())
+            sock.shutdown(socket.SHUT_WR)
+            assert b" 400 " in sock.recv(64)
+        deadline = time.time() + 5
+        while any(root.iterdir()) and time.time() < deadline:
+            time.sleep(0.05)
+        assert not any(root.iterdir())
+        # unknown uploads and parts
+        unknown = "0" * 32
+        assert code("PUT", f"{out}/p.bin?partNumber=1&uploadId={unknown}", b"x")[0] == 404
+        assert code("POST", f"{out}/p.bin?uploadId={unknown}", b"<PartNumber>1</PartNumber>")[0] == 404
+        started = code("POST", f"{out}/p.bin?uploads", b"")[1]
+        upload = re.search(rb"<UploadId>(\w+)</UploadId>", started).group(1).decode()
+        assert code("PUT", f"{out}/p.bin?partNumber=1&uploadId={upload}", b"x")[0] == 200
+        assert code("POST", f"{out}/p.bin?uploadId={upload}", b"<PartNumber>1</PartNumber><PartNumber>2</PartNumber>")[0] == 400  # part 2 was never sent
+        assert code("POST", f"{out}/p.bin?uploadId={upload}", b"")[0] == 400  # no part listed
+        assert not (root / "p.bin").exists() and sorted(p.name for p in root.iterdir()) == [f".put-{upload}.d"]  # no debris but the upload itself
+        assert code("POST", f"{out}/p.bin?uploadId={upload}", b"<PartNumber>1</PartNumber>")[0] == 200  # still open, as on S3
+        assert (root / "p.bin").read_bytes() == b"x"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_s3_uploads_stay_whole_and_of_their_key_and_the_read_bucket_is_left_alone(tmp_path, monkeypatch):
+    """Parts and objects are replaced only once whole, an upload is of one key, the writes bucket is its own.
+
+    Args:
+        tmp_path: The served directory and, in it, the writes bucket.
+        monkeypatch: Scoped handler latency and write root, and the exported GDAL setting.
+    """
+    import socket
+    import threading
+    import urllib.error
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    # an exported NO does not stay: a GeoTIFF or COG written there needs the temporary file
+    monkeypatch.setenv("CPL_VSIL_USE_TEMP_FILE_FOR_RANDOM_WRITE", "NO")
+    try:
+        perf_matrix.GeoTiffWrite.reader("terrio", "cog", {"out": str(tmp_path), "driver": "COG", "options": {}, "remote": True})
+    except Exception:  # the libraries are not needed to set it
+        pass
+    assert os.environ["CPL_VSIL_USE_TEMP_FILE_FOR_RANDOM_WRITE"] == "YES"
+
+    root = tmp_path / "w"
+    root.mkdir()
+    (tmp_path / "read.bin").write_bytes(b"r")
+    monkeypatch.setattr(perf_matrix._Handler, "latency", 0)
+    monkeypatch.setattr(perf_matrix._Handler, "write_root", str(root))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), lambda *a, **k: perf_matrix._Handler(*a, directory=str(tmp_path), **k))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_address[1]
+
+    def code(method, path, body=None):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=body, method=method)) as answer:
+                return answer.status, answer.read()
+        except urllib.error.HTTPError as err:
+            return err.code, b""
+
+    out = f"/{perf_matrix.WRITE_BUCKET}"
+    try:
+        # each bucket lists under its own name, and listing the writes does not empty the read bucket's walk
+        assert b"<Name>" + perf_matrix.BUCKET.encode() + b"</Name>" in code("GET", f"/{perf_matrix.BUCKET}/?list-type=2")[1]
+        walked = perf_matrix._bucket_entries.cache_info().currsize
+        assert walked
+        assert code("PUT", out + "/a.bin", b"x")[0] == 200
+        listed = code("GET", out + "/?list-type=2")[1]
+        assert b"<Name>" + perf_matrix.WRITE_BUCKET.encode() + b"</Name>" in listed and b"a.bin" in listed
+        assert perf_matrix._bucket_entries.cache_info().currsize == walked
+        assert b"a.bin" not in code("GET", f"/{perf_matrix.BUCKET}/?list-type=2")[1]
+        # an upload is of the key it started on: another key's parts and completion are refused
+        upload = re.search(rb"<UploadId>(\w+)</UploadId>", code("POST", f"{out}/one.bin?uploads", b"")[1]).group(1).decode()
+        assert code("PUT", f"{out}/two.bin?partNumber=1&uploadId={upload}", b"x")[0] == 404
+        assert code("POST", f"{out}/two.bin?uploadId={upload}", b"<PartNumber>1</PartNumber>")[0] == 404
+        assert code("PUT", f"{out}/one.bin?partNumber=1&uploadId={upload}", b"first")[0] == 200
+        # a part sent again is replaced whole: a body that fails half way leaves the acknowledged part
+        with socket.create_connection(("127.0.0.1", port)) as sock:
+            sock.sendall(f"PUT {out}/one.bin?partNumber=1&uploadId={upload} HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nabc".encode())
+            sock.shutdown(socket.SHUT_WR)
+            sock.recv(64)
+        assert (root / f".put-{upload}.d" / "1").read_bytes() == b"first"
+        assert code("PUT", f"{out}/one.bin?partNumber=1&uploadId={upload}", b"second")[0] == 200
+        assert code("POST", f"{out}/one.bin?uploadId={upload}", b"<PartNumber>1</PartNumber>")[0] == 200
+        assert (root / "one.bin").read_bytes() == b"second"
+        # no writes target: refused before the body is read, and the connection closed
+        with socket.create_connection(("127.0.0.1", port)) as sock:
+            sock.sendall(b"PUT /elsewhere HTTP/1.1\r\nHost: x\r\nContent-Length: 1000000\r\n\r\n")
+            assert b" 403 " in sock.recv(64)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_s3_upload_whose_body_fails_leaves_the_object_and_no_staging_file(tmp_path, monkeypatch):
+    """A connection reset while the body is read removes the staging file and keeps the existing object.
+
+    Args:
+        tmp_path: The writes bucket's directory.
+        monkeypatch: Scoped handler latency and write root.
+    """
+    import io
+
+    class Broken(io.BytesIO):
+        def read(self, n=-1):
+            raise ConnectionResetError
+
+    (tmp_path / "a.bin").write_bytes(b"old")
+    handler = perf_matrix._Handler.__new__(perf_matrix._Handler)
+    handler.write_root = str(tmp_path)
+    handler.path = f"/{perf_matrix.WRITE_BUCKET}/a.bin"
+    handler.headers = {"Content-Length": "5"}
+    handler.rfile = Broken()
+    with pytest.raises(ConnectionResetError):
+        handler._upload("PUT")
+    assert (tmp_path / "a.bin").read_bytes() == b"old" and [p.name for p in tmp_path.iterdir()] == ["a.bin"]
 
 
 def test_http_bandwidth_is_one_budget_shared_by_connections(tmp_path, monkeypatch):
