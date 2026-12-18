@@ -33,7 +33,7 @@
 //! | `TERRIO_HTTP_USERAGENT` | `GDAL_HTTP_USERAGENT` | `terrio/VERSION` |
 //! | `TERRIO_HTTP_CAINFO` (PEM bundle added to Mozilla roots) | `GDAL_HTTP_CAINFO` | none |
 //! | `TERRIO_HTTP_UNSAFESSL=YES`: do not verify TLS certificates or hostnames (curl's `CURLOPT_SSL_VERIFYPEER=0` and `CURLOPT_SSL_VERIFYHOST=0`, which GDAL sets for it); takes precedence over a CA bundle, and its connections and cached bytes never share a pool or cache entry with verified ones | `GDAL_HTTP_UNSAFESSL` | off |
-//! | `TERRIO_HTTP_MULTIRANGE`: `PARALLEL` requests the byte runs of one read up to 8 at once (more when there are more runs and the server's fastest response took 4 ms or more, 24 over that in the whole process); `SERIAL` one after another; `SINGLE_GET` (one multipart request in GDAL, not supported) as `SERIAL`; any other value is `PARALLEL` | `GDAL_HTTP_MULTIRANGE` | `PARALLEL`; unset (or another value), a remote GeoParquet file's runs are not split into pieces (each is one request) while the file's fastest response took 150 ms or more |
+//! | `TERRIO_HTTP_MULTIRANGE`: `PARALLEL` requests the byte runs of one read up to 8 at once (more when there are more runs and the file's fastest response took 4 ms or more, 24 over that in the whole process); `SERIAL` one after another; `SINGLE_GET` (one multipart request in GDAL, not supported) as `SERIAL`; any other value is `PARALLEL` | `GDAL_HTTP_MULTIRANGE` | `PARALLEL`; unset (or another value), a remote GeoParquet file's runs are not split into pieces (each is one request) while the file's fastest response took 150 ms or more |
 //! | `TERRIO_HTTP_LOG=YES`: print each request, and each new process-wide connection pool, to standard error | `CPL_CURL_VERBOSE` | off |
 //! | `TERRIO_JSON_MAX_SIZE` (bytes, `K`, `M` or `G` suffixes): the largest JSON document fetched whole | `CPL_JSON_MAX_SIZE` | 100 MB |
 //!
@@ -5106,7 +5106,7 @@ impl Shared {
     }
 
     /// Fetches `runs` with up to [`PARALLEL_RUNS`] requests in flight, and those of [`EXTRA_RUNS`]
-    /// it gets when there are more runs and the server's fastest response took
+    /// it gets when there are more runs and the file's fastest response took
     /// [`EXTRA_RUNS_FROM`] or more (or none came yet), each sent by a thread of its own through a
     /// copy of the client (and a connection of the shared pool), with the caller's options and
     /// STAC asset policy. A new request starts as soon as one is answered, so a slow response
@@ -7833,12 +7833,12 @@ pub(crate) mod tests {
         gate.most()
     }
 
-    /// A prefetch of many runs from a server whose fastest response took `EXTRA_RUNS_FROM` or more
+    /// A prefetch of many runs from a file whose fastest response took `EXTRA_RUNS_FROM` or more
     /// has `EXTRA_RUNS` requests in flight beyond `PARALLEL_RUNS`, or those that other fetches
-    /// leave it, and gives them back; from a faster server, `PARALLEL_RUNS`. In a process of its
+    /// leave it, and gives them back; from a faster one, `PARALLEL_RUNS`. In a process of its
     /// own (`par::alone`), as the fetches of other tests take some too.
     #[test]
-    fn a_prefetch_of_many_runs_from_a_slow_server_has_more_requests_in_flight() {
+    fn a_prefetch_of_many_runs_has_more_requests_in_flight_only_from_a_slow_file() {
         crate::par::alone(60, || {
             let slow = EXTRA_RUNS_FROM * 2;
             let most = most_in_flight(MANY_RUNS, PARALLEL_RUNS + EXTRA_RUNS, slow);
