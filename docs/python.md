@@ -568,7 +568,8 @@ and overviews. The output is translated whole in memory and then written, where 
 writes a GeoTIFF or COG a strip at a time: use the command for outputs larger than memory.
 
 `mosaic` given paths and a lossless GeoTIFF `dst` (named `.tif` or `.tiff`, with creation options that leave
-the pixels as they are, and without another hard link) writes the file `terrio mosaic` writes with
+the pixels as they are, and not an existing file that the command writes in place: hard-linked, of
+another group, or in a folder that refuses new files) writes the file `terrio mosaic` writes with
 the same options (the same bytes), reading the sources by windows and writing it a strip of rows at a
 time, so that neither the sources nor the mosaic are held whole (sources in different CRSs, and a
 `dst` that is one of the sources, are read whole). The `Raster` it returns is opened lazily on `dst`,

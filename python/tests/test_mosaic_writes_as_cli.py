@@ -5,6 +5,7 @@ rows at a time. The `Raster` returned is opened lazily on that file, so that the
 neither whole nor twice. A COG is not written by strips yet: its mosaic stays in memory.
 """
 
+import os
 import sys
 
 import numpy as np
@@ -271,7 +272,6 @@ def _truncated(src, dst):
 
 def test_a_failed_mosaic_keeps_a_file_with_another_link(tmp_path, kinds):
     """The command writes a hard-linked output in place: the Python mosaic does not, as before."""
-    import os
 
     out = tmp_path / "linked.tif"
     other = tmp_path / "other.tif"
@@ -297,3 +297,37 @@ def test_a_geotiff_without_a_tiff_name_stays_in_memory(tmp_path, kinds, name):
 def test_a_tiff_name_in_any_case_streams(tmp_path, kinds, name):
     returned = terrio.mosaic(kinds["adjacent"], str(tmp_path / name), format="GTiff")
     assert returned.is_lazy
+
+
+def _failing_mosaic_keeps(out, kinds, tmp_path):
+    bad = _truncated(kinds["adjacent"][1], tmp_path / "bad.tif")
+    with pytest.raises(terrio.TerrioError):
+        terrio.mosaic([kinds["adjacent"][0], bad, *kinds["adjacent"][2:]], str(out))
+    assert out.read_bytes() == b"old bytes"
+
+
+@pytest.mark.skipif(not hasattr(os, "getgroups"), reason="no groups")
+def test_a_failed_mosaic_keeps_a_file_the_command_cannot_stage_in_another_group(tmp_path, kinds):
+    """A file in another group of the user is written in place by the command: not streamed."""
+    others = [g for g in os.getgroups() if g != os.stat(tmp_path).st_gid]
+    if not others:
+        pytest.skip("the user has no second group")
+    out = tmp_path / "grouped.tif"
+    out.write_bytes(b"old bytes")
+    os.chown(out, -1, others[0])
+    _failing_mosaic_keeps(out, kinds, tmp_path)
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root ignores permissions"
+)
+def test_a_failed_mosaic_keeps_a_file_in_a_folder_that_refuses_new_files(tmp_path, kinds):
+    folder = tmp_path / "locked"
+    folder.mkdir()
+    out = folder / "out.tif"
+    out.write_bytes(b"old bytes")
+    folder.chmod(0o555)
+    try:
+        _failing_mosaic_keeps(out, kinds, tmp_path)
+    finally:
+        folder.chmod(0o755)

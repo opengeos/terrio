@@ -2029,10 +2029,11 @@ fn warp(
 /// Args:
 ///     srcs: The rasters: paths or `Raster`s.
 ///     dst: Also write the mosaic to this path (a `.vrt` writes a virtual mosaic). A lossless
-///         GeoTIFF of sources given as paths, named `.tif` or `.tiff` and without another hard
-///         link, is what `terrio mosaic` writes with the same options, by strips of rows (sources in
-///         different CRSs, or one that is `dst`, are read whole), and the `Raster` returned reads
-///         the file.
+///         GeoTIFF of sources given as paths, named `.tif` or `.tiff` and not an existing file the
+///         command writes in place (hard-linked, of another group, in a folder that refuses new
+///         files), is what `terrio mosaic` writes with the same options, by strips of rows (sources
+///         in different CRSs, or one that is `dst`, are read whole), and the `Raster` returned
+///         reads the file.
 ///     resolution: `"highest"`, `"lowest"` or `"average"` of the sources' resolutions.
 ///     tr: The output resolution `(xres, yres)`, overriding `resolution`.
 ///     te: The output extent `(min_x, min_y, max_x, max_y)`.
@@ -2159,21 +2160,12 @@ fn mosaic(
 
 /// Whether `mosaic` may write `path` by strips and read it back: a `.tif` or `.tiff` name (the
 /// `Raster` returned is opened from its extension, which a raster allow-list also checks), and no
-/// file with another hard link, which the command writes in place: a source that fails to read
-/// would then empty the other link, where the whole-in-memory path leaves it as it was.
+/// file that the command writes in place (other hard links, another owner or group, a folder that
+/// refuses new files): a source that fails to read would empty it, where the whole-in-memory path
+/// leaves it as it was.
 fn streams_to(path: &str) -> bool {
     let name = path.to_ascii_lowercase();
-    if !(name.ends_with(".tif") || name.ends_with(".tiff")) {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if std::fs::metadata(path).is_ok_and(|m| m.nlink() > 1) {
-            return false;
-        }
-    }
-    true
+    (name.ends_with(".tif") || name.ends_with(".tiff")) && terrio::ops::mosaic::output_survives_a_failed_mosaic(path)
 }
 
 /// Whether a GeoTIFF written with `write` holds the pixels it is given as they are: no

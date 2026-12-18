@@ -666,6 +666,16 @@ pub(crate) fn stage_existing(path: &str) -> Result<Option<Staged>> {
     Ok(staged.path().to_str().is_some().then_some(staged))
 }
 
+/// Whether a write to `path` leaves the file already there as it was when the write fails: no
+/// such file with content (a new output, an empty file, a remote path), or one [`stage_existing`]
+/// stages. A caller that would rather not start a write that can empty the file asks first.
+pub(crate) fn existing_file_survives_a_failed_write(path: &str) -> bool {
+    let crate::vfs::Location::Local(local) = crate::vfs::Location::parse(path) else { return true };
+    let kept = std::fs::metadata(&local).is_ok_and(|m| m.is_file() && m.len() > 0);
+    // An error comes before the old file is touched, as the write's own would.
+    !kept || !matches!(stage_existing(path), Ok(None))
+}
+
 /// The failure to write a file beside the one that was there, or to put it in its place (on
 /// Windows, one that is open or mapped), naming the user's file, not the temporary one.
 pub(crate) fn replace_failed(path: &str, error: Error) -> Error {
@@ -760,6 +770,34 @@ mod tests {
             ..Default::default()
         };
         super::super::gtiff_write::encode(&r, &opts).unwrap()
+    }
+
+    /// A write over a file survives a failure only where the file is staged: a new, empty or remote
+    /// path has nothing to lose, a file with another hard link or in a folder that refuses new
+    /// files is written in place.
+    #[test]
+    #[cfg(unix)]
+    fn an_existing_file_survives_a_failed_write_only_when_it_is_staged() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        assert!(existing_file_survives_a_failed_write(&path("new.tif")));
+        assert!(existing_file_survives_a_failed_write("s3://bucket/key.tif"));
+        std::fs::write(path("empty.tif"), b"").unwrap();
+        assert!(existing_file_survives_a_failed_write(&path("empty.tif")));
+        std::fs::write(path("plain.tif"), b"old").unwrap();
+        assert!(existing_file_survives_a_failed_write(&path("plain.tif")));
+        std::fs::hard_link(path("plain.tif"), path("other.tif")).unwrap();
+        assert!(!existing_file_survives_a_failed_write(&path("plain.tif")));
+        // As root, a folder that refuses new files does not refuse them.
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("out.tif"), b"old").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let refuses = std::fs::File::create(locked.join("probe")).is_err();
+        let survives = existing_file_survives_a_failed_write(locked.join("out.tif").to_str().unwrap());
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(survives, !refuses);
     }
 
     /// While it is written, the new version of a private file is private too; a new file gets the

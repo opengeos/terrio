@@ -347,6 +347,14 @@ fn reprojected(sources: &[MosaicSource], o: &MosaicOptions) -> bool {
     })
 }
 
+/// Whether [`mosaic_to_path`] to `path` leaves a file already there as it was when it fails: the
+/// output is new or empty, or is written beside the file and renamed over it. It is not for a file
+/// with other hard links, or that the new file could not copy the owner or group of, or in a folder
+/// that refuses new files: those are written in place, and a failure empties them.
+pub fn output_survives_a_failed_mosaic(path: &str) -> bool {
+    crate::drivers::gtiff_update::existing_file_survives_a_failed_write(path)
+}
+
 /// Mosaics rasters as [`mosaic`] does and writes the mosaic to `path`. When no source is
 /// reprojected, the sources are read by windows and a GeoTIFF output written a strip of rows at a
 /// time, neither the sources nor the output held whole: sources copied pixel for pixel (same
