@@ -3261,6 +3261,28 @@ mod remote_write {
         });
     }
 
+    /// A raster output with objects below its key (`out.tif/x`) exists, as does a Zarr store (a prefix with no
+    /// object at its key): a raster writer refuses both without overwriting.
+    #[test]
+    fn a_raster_output_that_is_a_prefix_exists() {
+        use crate::ops::create::{CreateOptions, create_raster_file};
+        with_bucket(|bucket| {
+            for (name, below) in [("out.tif", "/bucket/out.tif/x"), ("out.zarr", "/bucket/out.zarr/.zgroup")] {
+                bucket.lock().unwrap().objects.insert(below.into(), b"x".to_vec());
+                let url = format!("s3://bucket/{name}");
+                assert!(crate::vsi::output_exists(&url, None).unwrap(), "{name}");
+                let o = CreateOptions { size: Some((4, 4)), ..Default::default() };
+                let error = create_raster_file(&url, None, &o, &Default::default()).unwrap_err().to_string();
+                assert!(error.contains("exists"), "{name}: {error}");
+                assert!(
+                    bucket.lock().unwrap().requests.iter().all(|(method, _)| method != "PUT"),
+                    "{name}: {:?}",
+                    bucket.lock().unwrap().requests
+                );
+            }
+        });
+    }
+
     /// A pipeline refuses to append to an object before it writes any output.
     #[test]
     fn a_pipeline_refuses_an_update_of_an_object_before_writing() {

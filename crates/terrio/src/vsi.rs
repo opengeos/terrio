@@ -2197,24 +2197,28 @@ pub fn stat(path: &str) -> Result<Option<Entry>> {
 /// A name that is not local and that no writer writes to is not looked for: its writer refuses it.
 pub fn output_exists(path: &str, driver: Option<crate::formats::RasterDriver>) -> Result<bool> {
     use crate::formats::RasterDriver;
-    exists_at(path, driver.or_else(|| RasterDriver::for_extension(path)) == Some(RasterDriver::Zarr))
+    exists_at(path, driver.or_else(|| RasterDriver::for_extension(path)) == Some(RasterDriver::Zarr), false)
 }
 
 /// [`output_exists`] for an output that is one file whatever its name says (a vector dataset).
+/// An object is the exact key: objects below `path/` do not make it exist.
 pub fn file_output_exists(path: &str) -> Result<bool> {
-    exists_at(path, false)
+    exists_at(path, false, true)
 }
 
-fn exists_at(path: &str, store: bool) -> Result<bool> {
+/// `exact`: an object is only the exact key; otherwise a prefix with objects below it exists too.
+fn exists_at(path: &str, store: bool, exact: bool) -> Result<bool> {
     if let Some(node) = Node::writable_prefix(path) {
         if store {
             return Ok(node.has_entries()? == Some(true));
         }
-        // An object is the exact key: objects below `path/` do not make it exist.
         #[cfg(remote)]
         if let Some(remote) = node.remote() {
             let hint = " (cannot tell whether the file exists: allow overwriting, or use credentials that can read)";
-            return Ok(crate::http::store::stat_or_refused(&remote, Some(hint))?.is_some());
+            let found = crate::http::store::stat_or_refused(&remote, Some(hint))?.is_some();
+            if found || exact {
+                return Ok(found);
+            }
         }
     } else if crate::dataset::ensure_local_output(path).is_err() {
         // A name no writer writes to is refused by its writer, not looked for. A local name that reads
