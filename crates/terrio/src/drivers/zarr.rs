@@ -5576,6 +5576,10 @@ fn le_samples(data_type: DataType, bytes: &[u8]) -> RasterData {
     from_le!(U8: u8, I8: i8, U16: u16, I16: i16, U32: u32, I32: i32, U64: u64, I64: i64, F32: f32, F64: f64)
 }
 
+/// The source rows of each read of the level above that `write_overviews` made, by array, for tests.
+#[cfg(test)]
+static OVERVIEW_READS: std::sync::Mutex<Vec<(String, std::ops::Range<usize>)>> = std::sync::Mutex::new(Vec::new());
+
 impl ZarrWriter {
     /// Creates the store at `path` for the raster described by `header` (its size, bands, data type, nodata, CRS and
     /// geotransform; it holds no pixels) with the creation options and compression of `options`. With
@@ -5794,11 +5798,14 @@ impl ZarrWriter {
             // chunk rows of it, so that each of its chunks is decoded once.
             let above_chunks = if k == 0 { &self.chunks } else { &self.levels[k - 1].chunks };
             let above_rows = crate::ops::strips::strip_rows(aw, step.bands, 16, Some(above_chunks[nd - 2]));
-            // An averaged level asked for by default is computed in the whole chunk rows its average is made of
-            // ([`Step::chunk_rows`]): a read of any rows holds the source rows of every chunk it touches, so
-            // cut in strips the chunk rows were read twice. The rest of the last one waits in `kept`.
-            let aligned = if per_read.is_none() { step.chunk_rows() } else { None };
+            // An averaged level asked for by default is computed in whole chunk rows of its average
+            // ([`Step::chunk_rows`]), as many at once as `per_read` holds: a read of any rows holds the source
+            // rows of every chunk row it touches, so cut anywhere else they were read twice. The rest of the
+            // last one waits in `kept`.
+            let by_default = per_read.is_none();
             let per_read = per_read.unwrap_or((above_rows * h / ah.max(1)).max(1));
+            // So that a chunk of the level above taller than a chunk row is not decoded for each.
+            let aligned = if by_default { step.chunk_rows().map(|unit| unit * (per_read / unit).max(1)) } else { None };
             // Rows `y0..y0 + m` of the level (every band), from the rows of the level above they need.
             let compute = |y0: usize, m: usize| -> Result<RasterData> {
                 let need =
@@ -5808,6 +5815,8 @@ impl ZarrWriter {
                     start.remove(0);
                     region.remove(0);
                 }
+                #[cfg(test)]
+                OVERVIEW_READS.lock().unwrap().push((above.node.display().to_string(), need.clone()));
                 let held = le_samples(self.data_type, &read_region(&above, &start, &region)?);
                 step.rows(&held, need.start, y0..y0 + m)
             };
@@ -7864,6 +7873,52 @@ mod tests {
                 assert_eq!(tree(&path), expected, "strips of {strip} rows, nodata {nodata:?}");
             }
         }
+    }
+
+    /// An averaged level is read from the level above as many chunk rows of its average at once as the
+    /// memory allows, not one: a chunk of the level above taller than a chunk row is not decoded for each.
+    #[test]
+    fn a_chunk_of_the_level_above_taller_than_a_chunk_row_is_read_once() {
+        let (cols, rows) = (1100, 4200);
+        let values: Vec<u16> = (0..rows * cols).map(|i| 1 + ((i * 7919) % 1009) as u16).collect();
+        let r = common::make_raster(
+            cols,
+            rows,
+            1,
+            RasterData::U16(values.clone()),
+            [500000.0, 10.0, 0.0, 4000000.0, 0.0, -10.0],
+            CrsInfo { epsg: Some(32631), ..Default::default() },
+            None,
+        )
+        .unwrap();
+        let header = RasterDataset::with_driver(
+            Raster { data: RasterData::new_filled(DataType::U16, 0, 0.0), ..r.clone() },
+            RasterDriver::Zarr,
+            false,
+        );
+        let options = crate::RasterWriteOptions {
+            creation_options: [
+                ("FORMAT", "ZARR_V3"),
+                ("BLOCKSIZE", "4096,1100"),
+                ("OVERVIEW_LEVELS", "2"),
+                ("OVERVIEW_RESAMPLING", "AVERAGE"),
+            ]
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.zarr");
+        let writer = ZarrWriter::create(path.to_str().unwrap(), &header, &options).unwrap();
+        writer.write_block([0, 0, 0], [1, rows, cols], &RasterData::U16(values)).unwrap();
+        writer.finish().unwrap();
+        let root = path.to_str().unwrap().to_string();
+        let reads: Vec<_> = OVERVIEW_READS.lock().unwrap().iter().filter(|(a, _)| a.contains(&root)).map(|(_, r)| r.clone()).collect();
+        // The chunks have 4096 rows and a chunk row of the average 1050 of the level above: the level is read
+        // three chunk rows at once, not one, so a chunk is decoded by two reads, not by four.
+        assert_eq!(reads.len(), 2, "reads of {reads:?}");
+        assert_eq!(reads[0].len(), 3 * 1050 + 1, "reads of {reads:?}");
     }
 
     /// Overviews computed from reads of a row or three of a level at a time (as a level of a large
