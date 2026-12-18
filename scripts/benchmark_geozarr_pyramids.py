@@ -128,6 +128,19 @@ def setup_of(row: dict) -> tuple:
     return tuple(row.get(k) for k in SETUP)
 
 
+def setup_fields(case: "Case", args: argparse.Namespace) -> dict:
+    """The `SETUP` fields of a case's rows.
+
+    Args:
+        case: The input; its type is the stored one (UInt16 for Sentinel-2), not `--dtype`, which is the DEM's.
+        args: The parsed command line.
+
+    Returns:
+        `size`, `dtype`, `threads` and `resampling`.
+    """
+    return {"size": args.size, "dtype": case.dtype, "threads": args.threads, "resampling": args.resampling}
+
+
 def summarize(rows: list[dict]) -> list[dict]:
     """Medians of the timed rows of each case, setup and writer, in the order the writers first appear.
 
@@ -278,6 +291,19 @@ def attribute_summary(arrays: list[dict], groups: list[dict]) -> str:
     return ", ".join(found) or "none"
 
 
+def _step(src: int, dst: int) -> float:
+    """The input samples under one output sample: 2, or `src / dst` when a writer rounds an odd size up.
+
+    Args:
+        src: The samples of the level above.
+        dst: The samples of the overview.
+
+    Returns:
+        The step.
+    """
+    return 2.0 if src in (2 * dst, 2 * dst + 1) else src / dst
+
+
 def axis_weights(src: int, dst: int) -> tuple[np.ndarray, np.ndarray]:
     """The area weights that shrink `src` samples to `dst`, as GDAL's average does, as a band.
 
@@ -292,7 +318,7 @@ def axis_weights(src: int, dst: int) -> tuple[np.ndarray, np.ndarray]:
     Returns:
         The first input sample of each output sample, and a `(dst, k)` array of the weights of the `k` samples from there (each row sums to 1).
     """
-    step = 2.0 if src in (2 * dst, 2 * dst + 1) else src / dst
+    step = _step(src, dst)
     k = math.ceil(step) + 1
     start = np.minimum((np.arange(dst) * step).astype(int), src - 1)
     j = start[:, None] + np.arange(k)
@@ -327,12 +353,14 @@ def reference_level(prev: np.ndarray, shape: tuple[int, int], method: str, nodat
 
     `average` is the mean of the valid pixels under each output pixel, weighted by the area each input
     pixel covers (`axis_weights`), rounded to the nearest for integers, and nodata (0 without one) where
-    none is valid. `nearest` gives the pixel at the top left of each 2x2 window.
+    none is valid (0 for integers without one, NaN for floats). `nearest` gives the pixel at the top left of each
+    2x2 window and `nearest_br` the one at the bottom right; where a writer rounds an odd size up, the pixel
+    `floor(0.5 + i * src / dst)` of the level above, and the one after it for `nearest_br`, as GDAL and terrio take it.
 
     Args:
         prev: The level above, `(..., rows, columns)`.
         shape: The overview's rows and columns.
-        method: `average` or `nearest`.
+        method: `average`, `nearest` or `nearest_br`.
         nodata: The nodata value, or None.
 
     Returns:
@@ -340,9 +368,11 @@ def reference_level(prev: np.ndarray, shape: tuple[int, int], method: str, nodat
     """
     rows, cols = shape
     out = np.empty((*prev.shape[:-2], rows, cols), prev.dtype)
-    if method == "nearest":
-        out[...] = prev[..., ::2, ::2][..., :rows, :cols]
-        return out
+    if method in ("nearest", "nearest_br"):
+        step = 1 if method == "nearest_br" else 0
+        ri = np.minimum(np.floor(0.5 + np.arange(rows) * _step(prev.shape[-2], rows)).astype(int) + step, prev.shape[-2] - 1)
+        ci = np.minimum(np.floor(0.5 + np.arange(cols) * _step(prev.shape[-1], cols)).astype(int) + step, prev.shape[-1] - 1)
+        return prev[..., ri, :][..., :, ci]
     is_int = np.issubdtype(prev.dtype, np.integer)
     rs, rw = axis_weights(prev.shape[-2], rows)
     cs, cw = axis_weights(prev.shape[-1], cols)
@@ -686,7 +716,8 @@ def writer_phases(writer: str, case: Case, out: Path, args: argparse.Namespace) 
     if not probe(py, writer.split("-")[0].replace("eopf", "eopf_geozarr")):
         return f"{writer.split('-')[0]} is not importable by {args.python}"
     if writer.startswith("terrazarr"):
-        exe = shutil.which("terrazarr", path=str(Path(py[0]).parent)) or shutil.which("terrazarr")
+        interpreter = shutil.which(py[0])  # a bare name is looked up on the PATH, never in the current directory
+        exe = (shutil.which("terrazarr", path=str(Path(interpreter).parent)) if interpreter else None) or shutil.which("terrazarr")
         if not exe:
             return "terrazarr's command line not found next to --python"
         chunk = f"y={CHUNK},x={CHUNK},band=1" if band else str(CHUNK)
@@ -807,7 +838,7 @@ def check_store(writer: str, case: Case, out: Path, args: argparse.Namespace) ->
     """
     import zarr
 
-    row = {"kind": "check", "case": case.name, "writer": writer, "size": args.size, "dtype": args.dtype, "threads": args.threads, "resampling": args.resampling}
+    row = {"kind": "check", "case": case.name, "writer": writer, **setup_fields(case, args)}
     arrays, groups = read_nodes(out)
     levels = pyramid_levels(arrays, len(case.shape))
     if not levels:
@@ -827,7 +858,7 @@ def check_store(writer: str, case: Case, out: Path, args: argparse.Namespace) ->
         cur, _ = load_level(out, lv, args)
         if case.resampling == "nearest":
             tl = compare(cur, reference_level(prev, cur.shape[-2:], "nearest", case.nodata), 0.0)
-            br = compare(cur, reference_level(prev[..., 1:, 1:], cur.shape[-2:], "nearest", case.nodata), 0.0)
+            br = compare(cur, reference_level(prev, cur.shape[-2:], "nearest_br", case.nodata), 0.0)
             c = tl if tl["equal"] >= br["equal"] else br
         else:
             c = compare(cur, reference_level(prev, cur.shape[-2:], "average", case.nodata), tol)
@@ -1098,7 +1129,7 @@ def run_benchmark(args: argparse.Namespace) -> None:
                         break
                 bad = next((p for p in phases if p["rc"]), None)
                 size, objects = store_stats(out) if out.exists() else (0.0, 0)
-                row = {"kind": "run", "case": case_name, "writer": w, "round": rnd, "size": args.size, "dtype": args.dtype, "resampling": args.resampling, "threads": args.threads, "wall_s": sum(p["wall_s"] for p in phases),
+                row = {"kind": "run", "case": case_name, "writer": w, "round": rnd, **setup_fields(case, args), "wall_s": sum(p["wall_s"] for p in phases),
                        "phase_s": [p["wall_s"] for p in phases], "cpu_s": sum(p["cpu_s"] for p in phases), "peak_mib": max(p["peak_bytes"] for p in phases) / 2**20,
                        "size_mib": size, "objects": objects, "rc": bad["rc"] if bad else 0, "load": os.getloadavg()[0]}
                 if bad:

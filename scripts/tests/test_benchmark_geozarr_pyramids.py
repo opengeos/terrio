@@ -153,3 +153,25 @@ def test_a_program_that_cannot_start_is_a_failed_run_and_leaves_no_log(tmp_path,
 
 def test_an_interpreter_that_does_not_exist_makes_the_probe_false_not_a_crash():
     assert bench.probe(["/no/such/python"], "numpy") is False
+
+
+def test_nearest_references_of_a_size_rounded_up_keep_the_edge_pixels():
+    prev = np.arange(25, dtype=np.uint16).reshape(5, 5)
+    top_left = bench.reference_level(prev, (3, 3), "nearest", None)
+    bottom_right = bench.reference_level(prev, (3, 3), "nearest_br", None)
+    assert top_left.tolist() == [[0, 2, 3], [10, 12, 13], [15, 17, 18]]  # rows and columns 0, 2, 3: floor(0.5 + i * 5 / 3)
+    assert bottom_right.tolist() == [[6, 8, 9], [16, 18, 19], [21, 23, 24]]  # rows and columns 1, 3, 4
+    evens = np.arange(16, dtype=np.uint16).reshape(4, 4)
+    assert bench.reference_level(evens, (2, 2), "nearest_br", None).tolist() == [[5, 7], [13, 15]]
+    cube = np.stack([prev, prev + 100])
+    assert bench.reference_level(cube, (3, 3), "nearest_br", None).shape == (2, 3, 3)
+
+
+def test_the_rows_of_sentinel_2_say_uint16_whatever_the_dem_type_asked(tmp_path):
+    import argparse
+
+    store = tmp_path / "s2_8_uint16.zarr"
+    _array(store, "data", [4, 8, 8], [{"name": "bytes"}], [1, 8, 8])
+    args = argparse.Namespace(size=8, dtype="float32", threads=2, resampling="average")
+    row = bench.setup_fields(bench.Case(store, args), args)
+    assert row["dtype"] == "uint16" and row["size"] == 8
