@@ -1274,7 +1274,8 @@ mod part_tests {
     }
 
     /// An upload cancelled while its completion is being received reports what the store did: it
-    /// succeeds when the object was replaced, and fails when it was not.
+    /// succeeds when the object was replaced, and fails when it was not (on S3 too, whose abort may
+    /// arrive first and leave the completion no upload).
     #[test]
     fn an_upload_cancelled_while_it_is_completed_reports_the_outcome() {
         each(|bucket, remote| {
@@ -1293,7 +1294,7 @@ mod part_tests {
             };
             let put = std::thread::scope(|scope| {
                 scope.spawn(|| {
-                    // The part answered, then the completion being received (an upload of Azure).
+                    // The part answered, then the completion being received.
                     wait(&|b| b.requests.iter().any(|(_, target)| target.contains("partNumber=") || target.contains("blockid=")));
                     wait(&|b| b.uploads.0 > 0);
                     flag.store(true, std::sync::atomic::Ordering::SeqCst);
