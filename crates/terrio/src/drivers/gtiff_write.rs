@@ -2640,6 +2640,10 @@ pub(crate) static PEAK_COMPRESSIONS: std::sync::atomic::AtomicUsize = std::sync:
 #[cfg(test)]
 pub(crate) static POOL_JOBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// The overview block rows a [`CogWriter`] started on the thread pool (tests).
+#[cfg(test)]
+pub(crate) static BLOCK_ROW_JOBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Counts a chunk being compressed while it lives.
 #[cfg(test)]
 struct LiveCompression;
@@ -4750,7 +4754,7 @@ fn queued_most(slab: usize, usable: Option<u64>) -> usize {
     fits.saturating_sub(1).min(COG_IN_FLIGHT)
 }
 
-/// The most block rows of one overview level a [`CogWriter`] with a mask computes at once on the
+/// The most block rows of one overview level a [`CogWriter`] computes at once on the
 /// thread pool, while the calling thread gives the next rows and the other levels compute theirs.
 /// Each holds the rows it is resampled from and its working buffers, which more at once would
 /// multiply for little time saved.
@@ -5137,7 +5141,7 @@ impl CogWriter {
                 continue;
             }
             let bd = &mut self.builds[b];
-            // The rows held that later blocks read, then the new ones (without a mask, every row held).
+            // The rows held that later blocks read, then the new ones (every row held, except those a block row computed in place dropped).
             let live = bd.buf_rows - bd.spent;
             let appended = if live == 0 { data.clone() } else { append_rows(&bd.buf, bd.buf_rows, bd.spent, &data, rows, cols, bands)? };
             bd.buf = std::sync::Arc::new(appended);
@@ -5161,13 +5165,15 @@ impl CogWriter {
                     break;
                 }
                 let compute = self.block_row_job(b, mask.is_some());
-                // With a mask, a block row is about three times the work (the image's weighted by the
-                // mask, and the mask's own): on the thread pool, while the next rows are given. Without
-                // one, the calling thread keeps up with it here, before its rows are dropped, as before.
-                // Inside a smaller `with_thread_limit` too, after the block rows started before: the
-                // limit is the calling thread's, and a job on the pool would not keep it.
+                // On the thread pool, while the next rows are given: this thread is not one of the pool's, and
+                // while the strips' reader decodes sources on it, `par::map_range` leaves a caller outside it
+                // too few threads (down to one) for the blocks of a block row, which then takes longer than
+                // the rest of the call. With a mask a block row is about three times the work (the image's
+                // weighted by the mask, and the mask's own). Inside a smaller `with_thread_limit`, here after
+                // the block rows started before: the limit is the calling thread's, and a job on the pool
+                // would not keep it.
                 #[cfg(not(target_family = "wasm"))]
-                let here = if mask.is_some() && !Self::thread_limited() {
+                let here = if !Self::thread_limited() {
                     let bd = &self.builds[b];
                     let holds = [
                         (std::sync::Arc::downgrade(&bd.buf), bd.buf.len() * self.data_type.size_bytes()),
@@ -5178,6 +5184,8 @@ impl CogWriter {
                     let hold = self.hold.clone();
                     #[cfg(test)]
                     POOL_JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    #[cfg(test)]
+                    BLOCK_ROW_JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     crate::par::spawn(move || {
                         #[cfg(test)]
                         drop(hold.read());
@@ -5193,10 +5201,10 @@ impl CogWriter {
                 let here = Some(compute());
                 let bd = &mut self.builds[b];
                 bd.next_y += n;
-                // The rows no later block reads: with a mask, left out when rows are next appended (a
-                // block row being computed may still read the rows held); without, dropped now.
+                // The rows no later block reads: when a block row runs on the pool, left out when rows are next
+                // appended (it may still read the rows held); computed in place, dropped now.
                 let keep = bd.plan.first_row(bd.next_y).clamp(bd.buf_row0, bd.buf_row0 + bd.buf_rows);
-                if mask.is_some() {
+                if here.is_none() || mask.is_some() {
                     bd.spent = keep - bd.buf_row0;
                 } else if keep > bd.buf_row0 {
                     let drop = keep - bd.buf_row0;
@@ -5463,8 +5471,8 @@ impl CogWriter {
     /// rows of tiles; the overview block rows computed meanwhile, with their working buffers, and
     /// added to the next levels; and the rows of tiles being compressed: their compressed chunks, the
     /// chunks being compressed with their encoders' memory, and the scratch each thread that deflates
-    /// keeps. With a mask, the block rows are computed on the thread pool while the next rows are
-    /// given, and the rows they keep that the builds no longer do count too. Without one, the calling
+    /// keeps. The block rows are computed on the thread pool while the next rows are given,
+    /// and the rows they keep that the builds no longer do count too. In a thread limit, the calling
     /// thread computes them one at a time, and each build copies the rows later blocks read after
     /// each block row.
     fn call_bytes(&self, data: usize, mask: usize, rows: usize, borrowed: bool) -> Option<usize> {
@@ -5516,10 +5524,14 @@ impl CogWriter {
             });
         }
         let largest_work = work.iter().copied().max().unwrap_or(0);
-        // With a mask, a block row of each level being computed, and a second of the level waiting for
-        // one; without, the block row the calling thread computes, or the rows a build copies after it
-        // (the working buffers are gone by then): never both at once.
-        let block_work = if masked { sum(&[sum(&work), largest_work]) } else { largest_work.max(appended) };
+        // A block row of each level being computed on the pool, and a second of the level waiting for
+        // one; in a thread limit, the block row the calling thread computes, or the rows a build copies
+        // after it (the working buffers are gone by then): never both at once.
+        #[cfg(not(target_family = "wasm"))]
+        let overlapped = masked || !Self::thread_limited();
+        #[cfg(target_family = "wasm")]
+        let overlapped = masked;
+        let block_work = if overlapped { sum(&[sum(&work), largest_work]) } else { largest_work.max(appended) };
         // The rows of tiles being compressed (`queued_most` + 1 at most at once, or in a thread limit,
         // which compresses the call's before it returns, those queued before it and one; on
         // WebAssembly, one), each with its rows and
@@ -9447,8 +9459,11 @@ following conditions:
                     std::fs::read(&path).unwrap()
                 };
                 POOL_JOBS.store(0, Relaxed);
+                BLOCK_ROW_JOBS.store(0, Relaxed);
                 let expected = write();
                 assert!(POOL_JOBS.load(Relaxed) > 0);
+                // The overview block rows are computed on the pool with a mask or without.
+                assert!(BLOCK_ROW_JOBS.load(Relaxed) > 0, "masked {masked}");
                 for limit in [1, 2] {
                     PEAK_COMPRESSIONS.store(0, Relaxed);
                     POOL_JOBS.store(0, Relaxed);
@@ -9460,6 +9475,58 @@ following conditions:
                     assert_eq!(LIVE_COMPRESSIONS.load(Relaxed), 0);
                     assert!(got == expected, "limit {limit}, masked {masked}: the file differs");
                 }
+            }
+            true
+        })
+    }
+
+    /// A COG written in rows is the same file whether the overview block rows are computed on the
+    /// thread pool or by the calling thread (inside a thread limit of 1), for the compressions,
+    /// predictors, tile sizes, resamplings, sample types, nodata values and BigTIFF choices.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn cog_rows_computed_on_the_pool_are_the_file_computed_in_place() {
+        crate::par::alone(300, || {
+            crate::set_max_threads(8).unwrap();
+            let (cols, rows) = (300, 700);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("rows.tif");
+            let u16s = || RasterData::U16((0..cols * rows * 2).map(|i| ((i * 7919) % 4001) as u16).collect());
+            let f32s = || RasterData::F32((0..cols * rows * 2).map(|i| ((i * 7919) % 10007) as f32 * 0.25).collect());
+            let u8s = || RasterData::U8((0..cols * rows * 2).map(|i| ((i * 31) % 251) as u8).collect());
+            #[allow(clippy::type_complexity)]
+            let cases: Vec<(DataType, RasterData, Compression, u16, Option<u32>, Option<Method>, Option<f64>, BigTiffPolicy)> = vec![
+                (DataType::U16, u16s(), Compression::Deflate, 2, Some(64), None, None, BigTiffPolicy::IfNeeded),
+                (DataType::U16, u16s(), Compression::Lzw, 1, Some(128), Some(Method::Nearest), Some(0.0), BigTiffPolicy::IfNeeded),
+                (DataType::U16, u16s(), Compression::Zstd, 2, None, Some(Method::Bilinear), Some(7.0), BigTiffPolicy::Yes),
+                (DataType::F32, f32s(), Compression::Deflate, 3, Some(64), Some(Method::Cubic), Some(-9999.0), BigTiffPolicy::IfNeeded),
+                (DataType::F32, f32s(), Compression::None, 1, Some(256), Some(Method::Average), None, BigTiffPolicy::Yes),
+                (DataType::U8, u8s(), Compression::Deflate, 2, Some(64), Some(Method::Mode), Some(255.0), BigTiffPolicy::IfNeeded),
+            ];
+            for (i, (data_type, data, compression, predictor, tile_size, resampling, nodata, bigtiff)) in cases.into_iter().enumerate() {
+                let config = crate::raster::RasterConfig { cols, rows, bands: 2, data_type, ..Default::default() };
+                let raster = Raster::from_data_native(config, data.clone()).unwrap();
+                let opts = TiffOptions {
+                    cog: true,
+                    tile_size,
+                    compression,
+                    predictor,
+                    cog_resampling: resampling,
+                    nodata,
+                    bigtiff,
+                    ..Default::default()
+                };
+                let write = || {
+                    let mut cog = CogWriter::create(path.to_str().unwrap(), &raster, &opts).unwrap();
+                    for r in (0..rows).step_by(160).map(|y| y..(y + 160).min(rows)) {
+                        cog.write_rows(slice_rows(&data, rows, r.clone(), cols, 2), r.len()).unwrap();
+                    }
+                    cog.finish().unwrap();
+                    std::fs::read(&path).unwrap()
+                };
+                let on_pool = write();
+                let in_place = crate::with_thread_limit(1, write);
+                assert!(on_pool == in_place, "case {i}: the file differs");
             }
             true
         })
