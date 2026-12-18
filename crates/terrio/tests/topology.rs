@@ -57,6 +57,43 @@ fn buffers_points_lines_polygons_and_nulls_in_crs_units() {
     close(coords.iter().map(|c| c.x).fold(f64::NEG_INFINITY, f64::max), 6.);
 }
 
+/// A layer of many features is buffered in chunks: each feature gives what it gives alone, in the
+/// layer's order, and the error is that of the first invalid one.
+#[test]
+fn buffers_of_a_layer_are_those_of_its_features_in_order() {
+    let shape = |i: usize| {
+        let at = i as f64 * 7.;
+        match i % 6 {
+            0 => Some(Geometry::point(at, 1.)),
+            1 => Some(Geometry::line_string(vec![Coord::xy(at, 0.), Coord::xy(at + 10., 3.), Coord::xy(at, 9.)])),
+            2 => Some(rect(at, 0., 5., 1. + i as f64)),
+            3 => None,
+            4 => Some(Geometry::MultiPolygon(vec![])),
+            _ => Some(Geometry::multi_point(vec![Coord::xy(at, 0.), Coord::xy(at + 1., 0.), Coord::xy(at + 90., 0.)])),
+        }
+    };
+    for distance in [2., -0.4] {
+        let options = BufferOptions { distance, quadrant_segments: 4 };
+        for n in [0, 1, 17, 300] {
+            let input = layer((0..n).map(shape).collect());
+            let out = topology::buffer(&input, &options).unwrap();
+            assert_eq!(out.features.len(), n);
+            for (f, got) in input.features.iter().zip(&out.features) {
+                let mut alone = layer(vec![]);
+                alone.features.push(f.clone());
+                let want = topology::buffer(&alone, &options).unwrap().features.remove(0);
+                assert_eq!((got.fid, &got.geometry, &got.attributes), (want.fid, &want.geometry, &want.attributes));
+            }
+        }
+    }
+    let mut input = layer((0..300).map(shape).collect());
+    for i in [290, 120] {
+        input.features[i].geometry = Some(bowtie());
+    }
+    let error = topology::buffer(&input, &Default::default()).unwrap_err().to_string();
+    assert!(error.contains(&format!("feature {} is invalid", u64::MAX - 120)), "{error}");
+}
+
 #[test]
 fn overlay_areas_attributes_ids_and_empty_results() {
     let a = layer(vec![Some(rect(0., 0., 2., 2.))]);
