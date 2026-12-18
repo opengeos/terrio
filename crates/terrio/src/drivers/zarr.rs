@@ -5513,6 +5513,12 @@ pub struct ZarrWriter {
     finished: std::sync::atomic::AtomicBool,
     /// Whether [`ZarrWriter::finish`] was called on a store in an object store, which then takes no more blocks.
     closed: std::sync::atomic::AtomicBool,
+    /// Whether the store existed before ([`ZarrWriter::open`]): it is never removed.
+    existing: bool,
+    /// The Zarr format its metadata declares (3 for a `zarr.json`, even with the dotted chunk keys of `version`).
+    zarr_format: u8,
+    /// The array's attributes of a store that existed (an object, empty for one without, or created).
+    attributes: Value,
 }
 
 impl Drop for ZarrWriter {
@@ -5657,7 +5663,176 @@ impl ZarrWriter {
             removed: std::sync::RwLock::new(false),
             finished: std::sync::atomic::AtomicBool::new(false),
             closed: std::sync::atomic::AtomicBool::new(false),
+            existing: false,
+            zarr_format: if version == Version::V3 { 3 } else { 2 },
+            attributes: json!({}),
         })
+    }
+
+    /// Opens the store at `path`, which exists, to write blocks into it ([`ZarrWriter::write_block`]) at the chunks
+    /// (or shards) they cover, as terrio or another writer made it. The new chunks are encoded as the store's
+    /// are: no compression, or zlib, gzip, zstd or LZ4 (at the default level of the codec), with the array's own
+    /// fill value and, in Zarr v3, shards whose index is at the end with a checksum. The store is never removed
+    /// by this writer, and its metadata, coordinates and overviews are left as they are.
+    ///
+    /// # Errors
+    /// When `path` is not a local Zarr store, its raster has more than three dimensions or does not end with
+    /// `(rows, columns)`, it has overviews (they would be left stale), or its chunks are encoded otherwise (Blosc,
+    /// a byte shuffle, big-endian samples, a transposition, a value-changing codec, other chunk keys...).
+    pub fn open(path: &str) -> Result<Self> {
+        let dir = Destination::new(Path::new(path));
+        if dir.is_remote() {
+            return Err(Error::Unsupported("blocks are written into a Zarr store on this machine only".into()));
+        }
+        if !dir.exists()? {
+            return Err(Error::InvalidArgument(format!("the Zarr store {path} does not exist")));
+        }
+        let node = Node::local(Path::new(path));
+        let (array, group, ms) = locate(&node)?;
+        let unsupported = |what: &str| Error::Unsupported(format!("blocks are not written into {path}: {what}"));
+        if ms.is_some_and(|m| m.layout.len() > 1) {
+            return Err(unsupported("it has overviews, which a block would leave stale"));
+        }
+        // A group of several rasters: the one written would be the first listed. Its path names one.
+        if read_array_opt(&node)?.is_none() && group_arrays(&node).iter().filter(|(_, a)| a.shape.len() >= 2).count() > 1 {
+            return Err(unsupported("it holds several arrays of rows and columns: give the path of one of them"));
+        }
+        let nd = array.shape.len();
+        if !(2..=3).contains(&nd) {
+            return Err(unsupported("its array is not a raster of rows and columns, with at most one more dimension for bands"));
+        }
+        let group_attrs = group.as_ref().map_or(json!({}), group_attrs);
+        if axes(&array, &[&array.attrs, &group_attrs]) != (nd - 1, nd - 2) {
+            return Err(unsupported("its rows and columns are not its last two dimensions"));
+        }
+        // Shards are written under `c/`, as Zarr v3's default chunk keys have them.
+        let version = match (array.key_prefix.as_str(), array.separator.as_str()) {
+            ("", ".") if array.pipeline.shard.is_none() => Version::V2,
+            ("c/", "/") => Version::V3,
+            _ => return Err(unsupported("its chunk keys are not zarr-python's default ones")),
+        };
+        // Booleans are read as bytes: a byte that is not 0 or 1 would not be a boolean.
+        let document = |name: &str| array.node.json(name).ok().flatten();
+        let declared = document(".zarray").map(|m| m["dtype"].clone()).or_else(|| document("zarr.json").map(|m| m["data_type"].clone()));
+        if declared
+            .as_ref()
+            .and_then(Value::as_str)
+            .is_some_and(|d| matches!(d.strip_prefix(['|', '<', '>', '=']).unwrap_or(d), "b1" | "bool"))
+        {
+            return Err(unsupported("it holds booleans"));
+        }
+        // A 64-bit integer fill value that an `f64` rounds would make a chunk of the rounded value read as the fill.
+        if matches!(array.data_type, DataType::U64 | DataType::I64)
+            && let Some(fill) =
+                document(".zarray").map(|m| m["fill_value"].clone()).or_else(|| document("zarr.json").map(|m| m["fill_value"].clone()))
+            && let Value::Number(n) = fill
+            && let Some(f) = array.fill
+            && n.as_i64().map(i128::from).or_else(|| n.as_u64().map(i128::from)) != Some(f as i128)
+        {
+            return Err(unsupported("its fill value is an integer that a float cannot hold exactly"));
+        }
+        // Rows stored south first are read north-up: a block's rows would be written in the other order.
+        if let (_, source) = open_node_with::<false>(&node, false)?
+            && source.levels.first().is_some_and(|l| l.south_up)
+        {
+            return Err(unsupported("its rows are stored south first (read north-up)"));
+        }
+        // The samples and the codecs of a chunk, then those of a shard around its chunks.
+        let plain = |p: &Pipeline| {
+            p.order.is_none()
+                && !p.fortran
+                && p.little_endian
+                && p.stored.is_none_or(|s| s == Stored::Type(array.data_type))
+                && p.steps.is_empty()
+        };
+        let p = &array.pipeline;
+        let (chunks, shard, inner) = match &p.shard {
+            Some(s) => {
+                if !plain(p) || !p.codecs.is_empty() || !s.index_checksum || s.index_at_start || s.inner.shard.is_some() {
+                    return Err(unsupported("its shards are not of the kind terrio writes (an index at the end, with a checksum)"));
+                }
+                (s.chunks.clone(), Some(array.chunks.clone()), &s.inner)
+            }
+            None => (array.chunks.clone(), None, p),
+        };
+        if !plain(inner) {
+            return Err(unsupported("its samples are big-endian, transposed, or stored as another type"));
+        }
+        let codec = match inner.codecs[..] {
+            [] => None,
+            [Codec::Zlib] => Some((Codec::Zlib, 6)),
+            [Codec::Gzip] => Some((Codec::Gzip, 6)),
+            [Codec::Zstd] => Some((Codec::Zstd, 1)),
+            [Codec::Lz4] => Some((Codec::Lz4, 1)),
+            _ => return Err(unsupported("its chunks are compressed other than by zlib, gzip, zstd or LZ4, or filtered")),
+        };
+        // The store's root is the directory of the array's node or one above it.
+        let (root, key) = array.node.store_and_key();
+        // A chunk that is a link would send its bytes to the file it names: what cannot be listed counts as one.
+        fn has_link(dir: &Path) -> std::io::Result<bool> {
+            for entry in std::fs::read_dir(dir)? {
+                let entry = entry?;
+                let kind = entry.file_type()?;
+                if kind.is_symlink() || (kind.is_dir() && has_link(&entry.path())?) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        // The path given may itself be a link, as for any output; the array's directory inside it may not (read_dir follows a link).
+        let mut inside = Path::new(root).to_path_buf();
+        for part in key.split('/').filter(|p| !p.is_empty()) {
+            inside.push(part);
+            match std::fs::symlink_metadata(&inside) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    return Err(unsupported("its array's directory is a symbolic link, which a chunk written there would follow"));
+                }
+                Ok(_) => {}
+                Err(e) => return Err(unsupported(&format!("its directories cannot all be listed, to check for symbolic links ({e})"))),
+            }
+        }
+        match has_link(&inside) {
+            Ok(false) => {}
+            Ok(true) => return Err(unsupported("it holds a symbolic link, which a chunk written there would follow")),
+            Err(e) => return Err(unsupported(&format!("its directories cannot all be listed, to check for symbolic links ({e})"))),
+        }
+        let root = Destination::new(Path::new(root));
+        let array_dir = if key.is_empty() { root.clone() } else { root.join(key)? };
+        Ok(Self {
+            dir,
+            array_dir,
+            documents: Vec::new(),
+            version,
+            compressor: (codec, Value::Null, None),
+            shape: array.shape.clone(),
+            chunks,
+            data_type: array.data_type,
+            fill: array.fill,
+            shard,
+            levels: Vec::new(),
+            removed: std::sync::RwLock::new(false),
+            finished: std::sync::atomic::AtomicBool::new(false),
+            closed: std::sync::atomic::AtomicBool::new(false),
+            existing: true,
+            zarr_format: if document(".zarray").is_some() { 2 } else { 3 },
+            // Zarr v3 documents may have no `attributes`.
+            attributes: if array.attrs.is_object() { array.attrs.clone() } else { json!({}) },
+        })
+    }
+
+    /// The attributes of the array of a store opened with [`ZarrWriter::open`], as JSON (an object, empty when it has none).
+    pub fn attributes(&self) -> String {
+        self.attributes.to_string()
+    }
+
+    /// The Zarr format of the store: 2 or 3.
+    pub fn zarr_format(&self) -> u8 {
+        self.zarr_format
+    }
+
+    /// The data type of the array.
+    pub fn data_type(&self) -> DataType {
+        self.data_type
     }
 
     /// The chunk shape of the array, as `(bands, rows, columns)`.
@@ -5833,6 +6008,9 @@ impl ZarrWriter {
     /// it was removed before: a second call removes nothing, not even a store made at the path since. The objects
     /// sent to an object store are always left.
     pub fn remove(&self) -> Result<()> {
+        if self.existing {
+            return Err(Error::InvalidArgument("a store that existed before is not removed".into()));
+        }
         let mut removed = self.removed.write().unwrap_or_else(|e| e.into_inner());
         if *removed {
             return Err(Error::InvalidArgument("the store was already removed".into()));
@@ -7477,6 +7655,127 @@ mod tests {
             writer.finish().unwrap();
             assert_eq!(tree(&blocks), expected, "{bands} bands, nodata {nodata:?}, layout {layout:?}");
         }
+    }
+
+    /// Blocks written into an existing store give the files, byte for byte, of the store of the raster
+    /// they change, for both Zarr versions, shards, a compression, several bands, a nodata value, a ragged
+    /// edge, and a chunk that is all of the fill value (which removes the chunk that was there); a store
+    /// that cannot be written to is refused.
+    #[test]
+    fn blocks_written_into_an_existing_store_give_the_store_of_the_changed_raster() {
+        let (cols, rows) = (50, 40);
+        let crs = CrsInfo { epsg: Some(32631), ..Default::default() };
+        for (bands, version, compress, nodata, shard) in [
+            (1, "ZARR_V2", "ZSTD", Some(9.0), None),
+            (3, "ZARR_V3", "GZIP", None, None),
+            (3, "ZARR_V2", "NONE", Some(0.0), None),
+            (1, "ZARR_V2", "ZLIB", Some(7.0), None),
+            (1, "ZARR_V3", "ZSTD", Some(0.0), Some("32,32")),
+            (3, "ZARR_V3", "NONE", None, Some("1,32,32")),
+        ] {
+            let fill = nodata.unwrap_or(0.0) as u16;
+            let old: Vec<u16> = (0..bands * rows * cols).map(|i| (i % 1013) as u16 + 10).collect();
+            // The rows and columns from 32 are changed, the chunk of rows 32.. and columns 0..16 is all fill.
+            let new: Vec<u16> = old
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    let (row, col) = ((i / cols) % rows, i % cols);
+                    match (row >= 32, col >= 32) {
+                        (false, false) => *v,
+                        (true, false) if col < 16 => fill,
+                        _ => *v + 1,
+                    }
+                })
+                .collect();
+            let raster = |values: &[u16]| {
+                let r = common::make_raster(
+                    cols,
+                    rows,
+                    bands,
+                    RasterData::U16(values.to_vec()),
+                    [500000.0, 10.0, 0.0, 4000000.0, 0.0, -10.0],
+                    crs.clone(),
+                    nodata,
+                )
+                .unwrap();
+                RasterDataset::with_driver(r, RasterDriver::Zarr, nodata.is_some())
+            };
+            let mut options = crate::RasterWriteOptions {
+                compression: Some(compress.into()),
+                creation_options: vec![
+                    ("FORMAT".into(), version.into()),
+                    ("BLOCKSIZE".into(), if bands == 1 { "16,16" } else { "1,16,16" }.into()),
+                ],
+                ..Default::default()
+            };
+            if let Some(shard) = shard {
+                options.creation_options.push(("SHARD_SIZE".into(), shard.into()));
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let [at, expected] = ["at", "expected"].map(|name| {
+                let path = dir.path().join(name).join("a.zarr");
+                std::fs::create_dir(path.parent().unwrap()).unwrap();
+                path
+            });
+            crate::write_raster_dataset(&raster(&old), at.to_str().unwrap(), &options).unwrap();
+            crate::write_raster_dataset(&raster(&new), expected.to_str().unwrap(), &options).unwrap();
+            let before = tree(&at);
+            assert_ne!(before, tree(&expected));
+            let writer = ZarrWriter::open(at.to_str().unwrap()).unwrap();
+            let unit = if shard.is_some() { 32 } else { 16 };
+            assert_eq!(writer.block_shape()[1..], [unit, unit]);
+            // The last rows and the last columns, in two blocks.
+            let part = |y: usize, x: usize, ny: usize, nx: usize| {
+                let mut part = Vec::new();
+                for band in 0..bands {
+                    for row in y..y + ny {
+                        part.extend_from_slice(&new[(band * rows + row) * cols + x..][..nx]);
+                    }
+                }
+                RasterData::U16(part)
+            };
+            writer.write_block([0, 32, 0], [bands, rows - 32, 32], &part(32, 0, rows - 32, 32)).unwrap();
+            writer.write_block([0, 0, 32], [bands, rows, cols - 32], &part(0, 32, rows, cols - 32)).unwrap();
+            assert_eq!(tree(&at), tree(&expected), "{bands} bands, {version}, {compress}, nodata {nodata:?}, shard {shard:?}");
+            // A block that is not made of whole chunks (or shards) is refused, the store left as it is.
+            let before = tree(&at);
+            assert!(writer.write_block([0, 8, 0], [bands, 16, 16], &part(8, 0, 16, 16)).is_err());
+            assert_eq!(tree(&at), before);
+            // A store that existed is not removed.
+            assert!(writer.remove().is_err());
+            assert!(at.exists());
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let raster = common::make_raster(
+            cols,
+            rows,
+            1,
+            RasterData::U16(vec![5; cols * rows]),
+            [500000.0, 10.0, 0.0, 4000000.0, 0.0, -10.0],
+            crs,
+            None,
+        )
+        .unwrap();
+        let ds = RasterDataset::with_driver(raster, RasterDriver::Zarr, false);
+        let write = |name: &str, extra: &[(&str, &str)]| {
+            let path = dir.path().join(name).join("a.zarr");
+            std::fs::create_dir(path.parent().unwrap()).unwrap();
+            let options = crate::RasterWriteOptions {
+                creation_options: [("BLOCKSIZE", "16,16")].iter().chain(extra).map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+                ..Default::default()
+            };
+            crate::write_raster_dataset(&ds, path.to_str().unwrap(), &options).unwrap();
+            path
+        };
+        let refused = |path: &Path, why: &str| {
+            let e = ZarrWriter::open(path.to_str().unwrap()).err().unwrap().to_string();
+            assert!(e.contains(why), "{e}");
+        };
+        refused(&write("overviews", &[("OVERVIEW_LEVELS", "2")]), "overviews");
+        refused(&write("blosc", &[("COMPRESS", "BLOSC")]), "compressed other than");
+        refused(&dir.path().join("missing.zarr"), "does not exist");
     }
 
     /// A store written block by block, in any order, holds the same files, byte for byte, as the whole

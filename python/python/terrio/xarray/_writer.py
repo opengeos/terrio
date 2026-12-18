@@ -20,21 +20,27 @@ is computed.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import itertools
+import json
+import math
+import os
 import threading
 import warnings
-from collections.abc import Callable, Hashable
+from collections.abc import Callable, Hashable, Mapping
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from typing import Any
 
 import numpy as np
 import xarray
+from affine import Affine
 from xarray.conventions import encode_cf_variable
 
 from terrio import _terrio
 from terrio.rio import open as rio_open
 from terrio.rio.io import _is_remote, driver_from_extension
+from terrio.rio.transform import compose
 from terrio.rio.windows import Window
 from terrio.xarray._io import _get_unsigned_dtype
 from terrio.xarray._spatial import FILL_VALUE_NAMES, UNWANTED_RIO_ATTRS
@@ -245,15 +251,17 @@ class _StoreTarget:
 class _ZarrBlocksTarget:
     """A `dask.array.store` target writing blocks of whole chunks into a Zarr store."""
 
-    def __init__(self, writer: Any, ndim: int) -> None:
+    def __init__(self, writer: Any, ndim: int, offset: tuple[int, int, int] = (0, 0, 0)) -> None:
         """Creates the target.
 
         Args:
             writer: The `terrio._terrio.ZarrWriter` of the store.
             ndim: The array's number of dimensions (2 or 3).
+            offset: Where the array starts in the store, `(band, row, column)`.
         """
         self.writer = writer
         self.ndim = ndim
+        self.offset = offset
 
     def __setitem__(self, key: tuple[slice, ...], item: np.ndarray) -> None:
         """Writes a block (blocks may be written from several threads at once, unserialized).
@@ -269,7 +277,10 @@ class _ZarrBlocksTarget:
             yy, xx = key
             band = 0
             item = item[np.newaxis]
-        self.writer.write_block(np.ascontiguousarray(item), band, yy.start or 0, xx.start or 0)
+        b0, y0, x0 = self.offset
+        self.writer.write_block(
+            np.ascontiguousarray(item), b0 + band, y0 + (yy.start or 0), x0 + (xx.start or 0)
+        )
 
 
 def _writes_zarr_blocks(kwargs: dict[str, Any], numpy_dtype: np.dtype[Any]) -> bool:
@@ -285,7 +296,7 @@ def _writes_zarr_blocks(kwargs: dict[str, Any], numpy_dtype: np.dtype[Any]) -> b
         numpy_dtype: The data type of the pixels written.
 
     Returns:
-        bool: True for a new Zarr store of real samples.
+        bool: True for a Zarr store of real samples, new or (with `region`) existing.
     """
     transform = kwargs["transform"]
     return (
@@ -298,12 +309,13 @@ def _writes_zarr_blocks(kwargs: dict[str, Any], numpy_dtype: np.dtype[Any]) -> b
     )
 
 
-def _store_dask_blocks(writer: Any, data: Any) -> None:
+def _store_dask_blocks(writer: Any, data: Any, offset: tuple[int, int, int] = (0, 0, 0)) -> None:
     """Computes a dask array into a Zarr store, its chunks rounded to whole blocks of the store.
 
     Args:
         writer: The `terrio._terrio.ZarrWriter` of the store.
         data: The dask array, in the order it is written.
+        offset: Where the array starts in the store, `(band, row, column)`, on a block boundary.
     """
     import dask.array
 
@@ -315,12 +327,17 @@ def _store_dask_blocks(writer: Any, data: Any) -> None:
             for unit, dask_chunks in zip(block_shape, data.chunks, strict=True)
         )
     )
-    target: Any = _ZarrBlocksTarget(writer, data.ndim)
+    target: Any = _ZarrBlocksTarget(writer, data.ndim, offset)
     dask.array.store(data, target, lock=False)
 
 
 def _store_strips(
-    writer: Any, shape: tuple[int, ...], row_bytes: int, read: Any, remote: bool
+    writer: Any,
+    shape: tuple[int, ...],
+    row_bytes: int,
+    read: Any,
+    remote: bool,
+    offset: tuple[int, int, int] = (0, 0, 0),
 ) -> None:
     """Writes an array that is not a dask one into a Zarr store, a strip of rows at a time.
 
@@ -330,11 +347,12 @@ def _store_strips(
         row_bytes: The size of a row of every band.
         read: Gives the pixels of a `Window`, in the order they are written.
         remote: Whether the store is in an object store.
+        offset: Where the array starts in the store, `(band, row, column)`, on a block boundary.
     """
     height, width = shape[-2:]
     unit = writer.block_shape[1]
     rows = unit * max(1, _STRIP_BYTES // max(1, unit * row_bytes))
-    target = _ZarrBlocksTarget(writer, len(shape))
+    target = _ZarrBlocksTarget(writer, len(shape), offset)
     bands = (slice(0, None),) * (len(shape) - 2)
     if not remote:
         for y in range(0, height, rows):
@@ -438,6 +456,97 @@ def _flip_index(start: int, stop: int, size: int, flipped: bool) -> slice:
     return slice(hi, lo - 1 if lo > 0 else None, -1)
 
 
+def _north_up(kwargs: dict[str, Any]) -> tuple[dict[str, Any], bool, bool]:
+    """The options of a north-up write, and whether its rows and columns are flipped.
+
+    Rows and columns of an image georeferenced by GCPs or RPCs (its transform the identity) are
+    written as they are; a south-up or east-left grid is written north-up.
+
+    Args:
+        kwargs: The `terrio.rio.open` options (left as they are: a copy is returned).
+
+    Returns:
+        tuple: The options, whether the rows are flipped and whether the columns are.
+    """
+    # A copy: a delayed write run again (after a failure) starts from the caller's options,
+    # not from a transform already made north-up.
+    kwargs = dict(kwargs)
+    transform = kwargs["transform"]
+    georeferenced_otherwise = bool(kwargs.get("gcps") or kwargs.get("rpcs"))
+    flip_y = transform.e > 0 and not georeferenced_otherwise
+    flip_x = transform.a < 0 and not georeferenced_otherwise
+    if flip_y or flip_x:
+        h, w = kwargs["height"], kwargs["width"]
+        a, b, c, d, e, f = transform[:6]
+        if flip_y:
+            f, e = f + e * h, -e
+        if flip_x:
+            c, a = c + a * w, -a
+        kwargs["transform"] = type(transform)(a, b, c, d, e, f)
+    return kwargs, flip_y, flip_x
+
+
+def _dask_pixels(
+    da: xarray.DataArray, numpy_dtype: np.dtype[Any], flip_y: bool, flip_x: bool
+) -> Any:
+    """The dask array to write: CF-encoded, in the output's data type and orientation.
+
+    Args:
+        da: The array, chunked.
+        numpy_dtype: The data type of the pixels written.
+        flip_y: Whether the rows are written in the other order.
+        flip_x: Whether the columns are.
+
+    Returns:
+        dask.array.Array: The pixels.
+    """
+    data = encode_cf_variable(da.variable).data.astype(numpy_dtype)
+    if flip_y:
+        data = data[..., ::-1, :]
+    if flip_x:
+        data = data[..., :, ::-1]
+    return data
+
+
+def _window_reader(
+    da: xarray.DataArray,
+    numpy_dtype: np.dtype[Any],
+    flip_y: bool,
+    flip_x: bool,
+    height: int,
+    width: int,
+) -> Callable[[Window], np.ndarray]:
+    """A function giving the pixels of a window of the output, from an array that is not a dask one.
+
+    Args:
+        da: The array.
+        numpy_dtype: The data type of the pixels written.
+        flip_y: Whether the rows are written in the other order.
+        flip_x: Whether the columns are.
+        height: The output's number of rows.
+        width: Its number of columns.
+
+    Returns:
+        Callable: Gives the pixels of a `Window`, in the data type written.
+    """
+    yd, xd = da.terrio.y_dim, da.terrio.x_dim
+
+    def read(win: Window) -> np.ndarray:
+        """The pixels of a window of the output, in its data type."""
+        r0, c0 = int(win.row_off), int(win.col_off)
+        r1, c1 = r0 + int(win.height), c0 + int(win.width)
+        part = da.isel(
+            {
+                yd: _flip_index(r0, r1, height, flip_y),
+                xd: _flip_index(c0, c1, width, flip_x),
+            }
+        )
+        values = np.asarray(encode_cf_variable(part.variable).values)
+        return values.astype(numpy_dtype, copy=False)
+
+    return read
+
+
 def _write(
     raster_path: str,
     da: xarray.DataArray,
@@ -456,24 +565,7 @@ def _write(
         windowed: Write block by block.
         kwargs: Options of `terrio.rio.open` in `w` mode.
     """
-    # A copy: a delayed write run again (after a failure) starts from the caller's options,
-    # not from a transform already made north-up.
-    kwargs = dict(kwargs)
-    transform = kwargs["transform"]
-    # Rows and columns of an image georeferenced by GCPs or RPCs (its transform the identity)
-    # are written as they are; a south-up or east-left grid is written north-up.
-    georeferenced_otherwise = bool(kwargs.get("gcps") or kwargs.get("rpcs"))
-    flip_y = transform.e > 0 and not georeferenced_otherwise
-    flip_x = transform.a < 0 and not georeferenced_otherwise
-    if flip_y or flip_x:
-        h, w = kwargs["height"], kwargs["width"]
-        a, b, c, d, e, f = transform[:6]
-        if flip_y:
-            f, e = f + e * h, -e
-        if flip_x:
-            c, a = c + a * w, -a
-        kwargs["transform"] = type(transform)(a, b, c, d, e, f)
-    yd, xd = da.terrio.y_dim, da.terrio.x_dim
+    kwargs, flip_y, flip_x = _north_up(kwargs)
     height, width = kwargs["height"], kwargs["width"]
     zarr_blocks = _writes_zarr_blocks(kwargs, numpy_dtype)
     open_options: dict[str, Any] = {**kwargs, "_zarr_blocks": True} if zarr_blocks else kwargs
@@ -483,11 +575,7 @@ def _write(
         if da.chunks is not None and is_dask_collection(da.data):
             import dask.array
 
-            data = encode_cf_variable(da.variable).data.astype(numpy_dtype)
-            if flip_y:
-                data = data[..., ::-1, :]
-            if flip_x:
-                data = data[..., :, ::-1]
+            data = _dask_pixels(da, numpy_dtype, flip_y, flip_x)
             if zarr_blocks:
                 _store_zarr_blocks(rds, lambda writer: _store_dask_blocks(writer, data))
                 return
@@ -495,19 +583,7 @@ def _write(
             dask.array.store(data, target, lock=threading.Lock())
             return
 
-        def read(win: Window) -> np.ndarray:
-            """The pixels of a window of the output, in its data type."""
-            r0, c0 = int(win.row_off), int(win.col_off)
-            r1, c1 = r0 + int(win.height), c0 + int(win.width)
-            part = da.isel(
-                {
-                    yd: _flip_index(r0, r1, height, flip_y),
-                    xd: _flip_index(c0, c1, width, flip_x),
-                }
-            )
-            values = np.asarray(encode_cf_variable(part.variable).values)
-            return values.astype(numpy_dtype, copy=False)
-
+        read = _window_reader(da, numpy_dtype, flip_y, flip_x, height, width)
         if zarr_blocks:
             row_bytes = kwargs["count"] * width * numpy_dtype.itemsize
             remote = _is_remote(rds._path)
@@ -527,6 +603,204 @@ def _write(
                 rds.write(values, window=win)
 
 
+def _same_nodata(array: Any, store: Any, zarr_format: int) -> bool:
+    """Whether an array's nodata value is the store's (either may be None or NaN).
+
+    A Zarr v3 store always records a fill value, 0 or NaN without a nodata value: an array without
+    nodata fits a v3 store whose nodata is such a default (its pixels are written as they are, and
+    nothing is read back otherwise). A v2 store records one only when it has nodata, so the array
+    must have it too.
+    """
+    if array is None or store is None:
+        return array is None and (
+            store is None or (zarr_format == 3 and (store == 0 or bool(np.isnan(store))))
+        )
+    return bool(array == store) or (bool(np.isnan(array)) and bool(np.isnan(store)))
+
+
+def _text_fill(text: str) -> float:
+    """The number a store's `_FillValue` attribute gives as text.
+
+    Args:
+        text: "NaN", "Infinity", "-Infinity", or a float's bytes in base64, as xarray writes them.
+
+    Returns:
+        float: The value.
+
+    Raises:
+        ValueError: If the text is none of these.
+    """
+    names = {"NaN": np.nan, "Infinity": np.inf, "-Infinity": -np.inf}
+    if text in names:
+        return names[text]
+    try:
+        raw = base64.b64decode(text, validate=True)
+        return float(np.frombuffer(raw, dtype={4: "<f4", 8: "<f8"}[len(raw)])[0])
+    except (ValueError, KeyError):
+        raise ValueError(f"the store's _FillValue {text!r} cannot be read") from None
+
+
+def _region_offset(
+    raster_path: str,
+    da: xarray.DataArray,
+    numpy_dtype: np.dtype[Any],
+    region: Any,
+    kwargs: dict[str, Any],
+) -> tuple[int, int, int]:
+    """Where an array goes in an existing store, after checking that it fits there.
+
+    Args:
+        raster_path: The store's path.
+        da: The array, 2-D or 3-D with its bands first.
+        numpy_dtype: The data type of the pixels written.
+        region: As xarray's `to_zarr`: a mapping from dimension names to slices of the store, or
+            "auto" (for the spatial dimensions, from the transform). A dimension left out is
+            written whole.
+        kwargs: The options of a north-up write (`_north_up`).
+
+    Returns:
+        tuple[int, int, int]: The first band, row and column of the array in the store.
+
+    Raises:
+        ValueError: If the region is not a slice of whole chunks of the store that the array fills,
+            or the array's data type, nodata, CRS or grid is not the store's.
+    """
+    with rio_open(raster_path) as store:
+        shape = (store.count, store.height, store.width)
+        dtype, nodata, crs, store_transform = (
+            store.dtypes[0],
+            store.nodata,
+            store.crs,
+            store.transform,
+        )
+    writer = _terrio.ZarrWriter.open(raster_path)
+    attrs = json.loads(writer.attributes)
+    fill = attrs.get("_FillValue")
+    if fill is not None:
+        # xarray keeps the fill value in an attribute (a float's may be encoded as text).
+        nodata = _text_fill(fill) if isinstance(fill, str) else fill
+    yd, xd = da.terrio.y_dim, da.terrio.x_dim
+    # The array's dimensions, as (band, row, column) of the store; a 2-D array is one band.
+    names = (None if da.ndim == 2 else da.dims[0], yd, xd)
+    sizes = (1 if da.ndim == 2 else da.shape[0], da.shape[-2], da.shape[-1])
+    if region != "auto" and not (isinstance(region, Mapping) and all(k in da.dims for k in region)):
+        raise ValueError(
+            f"region must be 'auto' or a dict of dimensions of the array {da.dims} to slices"
+        )
+    t = kwargs["transform"]
+    # The rows and columns of the array's grid in the store's.
+    auto = {
+        1: round((t.f - store_transform.f) / store_transform.e),
+        2: round((t.c - store_transform.c) / store_transform.a),
+    }
+    offset = []
+    for axis, (name, size, full) in enumerate(zip(names, sizes, shape, strict=True)):
+        label = "band" if name is None else name
+        # A dimension left out of the region is the store's whole dimension.
+        part = region if region == "auto" else region.get(name, slice(0, full))
+        if part == "auto":
+            part = slice(auto.get(axis, 0), auto[axis] + size) if axis else slice(0, full)
+        if not (isinstance(part, slice) and part.step in (None, 1)):
+            raise ValueError(f"region {label}: {part!r} is not a slice with a step of 1 or 'auto'")
+        start, stop = part.start or 0, full if part.stop is None else part.stop
+        if start < 0 or stop > full or stop - start != size:
+            raise ValueError(
+                f"region {label}: {start}:{stop} is not the array's {size} "
+                f"within the store's {full}"
+            )
+        offset.append(start)
+    if str(numpy_dtype) != dtype:
+        raise ValueError(
+            f"the store holds {dtype}, the array {numpy_dtype}: cast it, or pass dtype={dtype!r}"
+        )
+    if not _same_nodata(kwargs.get("nodata"), nodata, writer.zarr_format):
+        raise ValueError(
+            f"the store's nodata ({nodata}) is not the array's ({kwargs.get('nodata')}): "
+            "set it with write_nodata(value, encoded=True)"
+        )
+    if kwargs.get("crs") != crs:
+        raise ValueError(f"the store's CRS ({crs}) is not the array's ({kwargs.get('crs')})")
+    want = compose(store_transform, Affine.translation(offset[2], offset[1]))
+    if not (
+        math.isclose(t.a, want.a, rel_tol=1e-6)
+        and math.isclose(t.e, want.e, rel_tol=1e-6)
+        and abs(t.c - want.c) <= 1e-3 * abs(want.a)
+        and abs(t.f - want.f) <= 1e-3 * abs(want.e)
+        and abs(t.b - want.b) <= 1e-6 * abs(want.a)
+        and abs(t.d - want.d) <= 1e-6 * abs(want.e)
+    ):
+        raise ValueError(
+            f"the array's grid {tuple(t)[:6]} is not the store's at rows {offset[1]}, "
+            f"columns {offset[2]} ({tuple(want)[:6]})"
+        )
+    # The coordinates are evenly spaced, as the transform (made from their ends) says.
+    for dim, step in ((yd, t.e), (xd, t.a)):
+        if dim in da.coords and da[dim].ndim == 1 and da[dim].size > 2:
+            values = da[dim].values.astype("float64")
+            if not np.allclose(
+                values,
+                np.linspace(values[0], values[-1], values.size),
+                rtol=0,
+                atol=1e-3 * abs(step),
+            ):
+                raise ValueError(f"the coordinates of {dim} are not evenly spaced")
+    # The values are written as the array's encoding makes them: with the store's scale and offset.
+    for key, default in (("scale_factor", 1.0), ("add_offset", 0.0)):
+        if key in da.attrs and key not in da.encoding:
+            # The pixels are encoded by the encoding alone: an attribute would be written unscaled.
+            raise ValueError(
+                f"the array has {key} in its attributes but not in its encoding, so its values "
+                "would be written as they are, not scaled: put it in the encoding, or remove it"
+            )
+        mine = float(da.encoding.get(key, default))
+        if not math.isclose(mine, float(attrs.get(key, default)), rel_tol=1e-9):
+            raise ValueError(
+                f"the store's {key} ({attrs.get(key, default)}) is not the array's ({mine}): "
+                "its values would be written encoded otherwise than the store's"
+            )
+    # Whole chunks (or shards): the block unit of the store, as xarray's to_zarr(region=) requires.
+    units = writer.block_shape
+    for axis, (unit, start, n, full) in enumerate(zip(units, offset, sizes, shape, strict=True)):
+        if start % unit or ((start + n) % unit and start + n != full):
+            raise ValueError(
+                f"the region of {('band', 'row', 'column')[axis]} {start}:{start + n} is not made "
+                f"of whole chunks of {unit} of the store's {full}: it must start on a multiple of "
+                f"{unit} and end on one or at {full} (as xarray's to_zarr(region=) requires)"
+            )
+    return offset[0], offset[1], offset[2]
+
+
+def _write_region(
+    raster_path: str,
+    da: xarray.DataArray,
+    numpy_dtype: np.dtype[Any],
+    offset: tuple[int, int, int],
+    kwargs: dict[str, Any],
+) -> None:
+    """Writes an array into the chunks of an existing Zarr store at `offset`, block by block.
+
+    Only the chunks are written: the store's metadata, coordinates and other arrays are left as
+    they are. A failed computation leaves the chunks written so far.
+
+    Args:
+        raster_path: The store's path.
+        da: The array.
+        numpy_dtype: The data type of the pixels written.
+        offset: The first band, row and column of the array in the store (`_region_offset`).
+        kwargs: Options of `terrio.rio.open` in `w` mode.
+
+    """
+    kwargs, flip_y, flip_x = _north_up(kwargs)
+    writer = _terrio.ZarrWriter.open(raster_path)
+    if da.chunks is not None and is_dask_collection(da.data):
+        data = _dask_pixels(da, numpy_dtype, flip_y, flip_x)
+        _store_dask_blocks(writer, data, offset)
+        return
+    read = _window_reader(da, numpy_dtype, flip_y, flip_x, kwargs["height"], kwargs["width"])
+    row_bytes = kwargs["count"] * kwargs["width"] * numpy_dtype.itemsize
+    _store_strips(writer, da.shape, row_bytes, read, False, offset)
+
+
 def write_raster(
     raster_path: str,
     *,
@@ -534,6 +808,7 @@ def write_raster(
     tags: dict[str, Any] | None,
     windowed: bool,
     compute: bool,
+    region: Any = None,
     **kwargs: Any,
 ) -> Any:
     """Writes a DataArray to a raster file.
@@ -544,6 +819,7 @@ def write_raster(
         tags: Extra metadata items.
         windowed: Write block by block.
         compute: For dask arrays, write now (else return a delayed).
+        region: Write into this region of an existing Zarr store (see `_region_offset`).
         **kwargs: `terrio.rio.open` options: driver, height, width, count, dtype, crs, transform,
             nodata and creation options.
 
@@ -573,6 +849,34 @@ def write_raster(
             kwargs.pop(key, None)
     if not kwargs.get("driver"):
         kwargs["driver"] = driver_from_extension(raster_path)
+    if region is not None:
+        if not _writes_zarr_blocks(kwargs, numpy_dtype):
+            raise ValueError(
+                "region= writes into an existing Zarr store of real samples, with a north-up or "
+                "south-up grid: not other formats, ground control points, RPCs or complex data"
+            )
+        if _is_remote(raster_path) or "://" in raster_path or raster_path.startswith("/vsi"):
+            raise ValueError(
+                "region= writes into a store on this machine, given as a plain path "
+                "(not a URL or a /vsi path)"
+            )
+        # The path as it is now: a delayed write may run elsewhere.
+        raster_path = os.path.abspath(raster_path)
+
+        def write_region() -> None:
+            """Checks the store, as it is when this runs, and writes the array into it."""
+            offset = _region_offset(raster_path, da, numpy_dtype, region, _north_up(kwargs)[0])
+            _write_region(raster_path, da, numpy_dtype, offset, kwargs)
+
+        # Checked now too, so that a region that does not fit is refused before any work.
+        _region_offset(raster_path, da, numpy_dtype, region, _north_up(kwargs)[0])
+
+        if not compute and da.chunks is not None and is_dask_collection(da.data):
+            from dask.delayed import delayed
+
+            return delayed(write_region)()
+        write_region()
+        return None
     if not compute and da.chunks is not None and is_dask_collection(da.data):
         from dask.delayed import delayed
 

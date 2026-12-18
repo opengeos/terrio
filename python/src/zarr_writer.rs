@@ -113,6 +113,36 @@ impl PyZarrWriter {
         Ok(Self { inner, data_type })
     }
 
+    /// Opens an existing local Zarr store to write blocks into it, at the chunks or shards they
+    /// cover (a chunk is written whole, so a block replaces the chunks it covers). New chunks are
+    /// encoded as the store's are (no compression, zlib, gzip, zstd or LZ4). The store's metadata,
+    /// coordinates and georeferencing are left as they are, and the store is never removed.
+    ///
+    /// Args:
+    ///     path: The store's path.
+    ///
+    /// Raises:
+    ///     TerrioError: If the store is not local, has overviews, or encodes its chunks in a way
+    ///         the writer does not reproduce.
+    #[staticmethod]
+    fn open(py: Python<'_>, path: &str) -> PyResult<Self> {
+        let inner = py.detach_result(|| terrio::ZarrWriter::open(path)).py()?;
+        let data_type = inner.data_type();
+        Ok(Self { inner, data_type })
+    }
+
+    /// The Zarr format of the store: 2 or 3.
+    #[getter]
+    fn zarr_format(&self) -> u8 {
+        self.inner.zarr_format()
+    }
+
+    /// The attributes of the array of a store opened with `open`, as JSON text.
+    #[getter]
+    fn attributes(&self) -> String {
+        self.inner.attributes()
+    }
+
     /// The chunk shape `(bands, rows, columns)`.
     #[getter]
     fn chunk_shape(&self) -> (usize, usize, usize) {
