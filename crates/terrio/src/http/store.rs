@@ -913,7 +913,8 @@ fn put_parts(remote: &Remote, path: &Path, only_new: bool, part_size: u64) -> Re
             .map(|(number, tag)| format!("<Part><PartNumber>{number}</PartNumber><ETag>{tag}</ETag></Part>"))
             .collect();
         let list = format!("<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">{parts}</CompleteMultipartUpload>");
-        // Awaited, as the parts were: a completion cancelled in flight may still replace the object.
+        // Awaited, as the parts were: a completion cancelled in flight may still replace the object. One
+        // answered later than PART_ANSWER_GRACE fails even when the store has replaced it.
         let post = || request("POST", &format!("?{upload}"), &headers, Payload::Bytes(list.into()), Accept::Success);
         let reply = super::answered_within(PART_ANSWER_GRACE, post)?;
         // S3 answers 200 before it has put the parts together, and an error may follow.
