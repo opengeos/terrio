@@ -105,3 +105,23 @@ def test_summarize_takes_medians_of_the_runs_that_ended_and_counts_the_failed():
     out = {d["writer"]: d for d in bench.summarize(rows)}
     assert out["terrio"]["wall_s"] == 2 and out["terrio"]["n"] == 3 and out["terrio"]["failed"] == 1
     assert out["peer"]["n"] == 0 and out["peer"]["failed"] == 1
+
+
+def test_compare_in_strips_gives_the_numbers_of_a_whole_comparison():
+    rng = np.random.default_rng(3)
+    for dtype, tol in ((np.float32, 1e-5), (np.uint16, 1.0)):
+        want = (rng.random((2, 11, 7)) * 1000).astype(dtype)
+        got = want.copy()
+        got[0, 2:5, 1:4] += 1  # inside the integer tolerance, outside the float one
+        got[1, 9, 6] = 0
+        if dtype == np.float32:
+            want[0, 0, 0] = got[0, 0, 0] = np.nan  # equal NaNs count as the same value
+            got[1, 3, 3] = np.nan
+        g, w = got.astype(np.float64), want.astype(np.float64)
+        same = (g == w) | (np.isnan(g) & np.isnan(w))
+        diff = np.abs(g - w)
+        scale = np.maximum(np.abs(w), 1.0) if dtype == np.float32 else 1.0
+        expect = {"equal": same.mean(), "within": (same | (diff <= tol * scale)).mean(), "max_abs": np.nanmax(diff)}
+        for strip in (1, 3, 4, 11, 256):  # 3 and 4 do not divide the 11 rows
+            r = bench.compare(got, want, tol, strip=strip)
+            assert r["shape_ok"] and all(np.isclose(r[k], v) for k, v in expect.items()), (dtype, strip, r, expect)

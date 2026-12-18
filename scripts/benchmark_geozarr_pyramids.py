@@ -51,6 +51,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -346,13 +347,14 @@ def reference_level(prev: np.ndarray, shape: tuple[int, int], method: str, nodat
     return out
 
 
-def compare(got: np.ndarray, want: np.ndarray, tol: float) -> dict:
-    """How two arrays differ.
+def compare(got: np.ndarray, want: np.ndarray, tol: float, strip: int = 256) -> dict:
+    """How two arrays differ, counted a strip of rows at a time so that no full-size temporary is made.
 
     Args:
         got: What a writer stored.
         want: The reference.
         tol: The difference that still counts as the same value (1 for integer means, a relative 1e-5 for floats).
+        strip: Rows compared at once.
 
     Returns:
         `shape_ok`, `equal` (the fraction of identical values), `within` (the fraction within the
@@ -360,13 +362,22 @@ def compare(got: np.ndarray, want: np.ndarray, tol: float) -> dict:
     """
     if got.shape != want.shape:
         return {"shape_ok": False, "equal": 0.0, "within": 0.0, "max_abs": None}
-    g, w = got.astype(np.float64), want.astype(np.float64)
-    same = (g == w) | (np.isnan(g) & np.isnan(w))
-    diff = np.abs(g - w)
-    scale = np.maximum(np.abs(w), 1.0) if np.issubdtype(want.dtype, np.floating) else 1.0
-    within = same | (diff <= tol * scale)
-    finite = diff[~np.isnan(diff)]
-    return {"shape_ok": True, "equal": float(same.mean()), "within": float(within.mean()), "max_abs": float(finite.max()) if finite.size else 0.0}
+    relative = np.issubdtype(want.dtype, np.floating)
+    n = same_n = within_n = 0
+    max_abs = 0.0
+    for r0 in range(0, got.shape[-2], strip):
+        g = got[..., r0:r0 + strip, :].astype(np.float64)
+        w = want[..., r0:r0 + strip, :].astype(np.float64)
+        same = (g == w) | (np.isnan(g) & np.isnan(w))
+        diff = np.abs(g - w)
+        scale = np.maximum(np.abs(w), 1.0) if relative else 1.0
+        n += same.size
+        same_n += int(same.sum())
+        within_n += int((same | (diff <= tol * scale)).sum())
+        finite = diff[~np.isnan(diff)]
+        if finite.size:
+            max_abs = max(max_abs, float(finite.max()))
+    return {"shape_ok": True, "equal": same_n / n, "within": within_n / n, "max_abs": max_abs}
 
 
 # =============================================================================================
@@ -427,8 +438,9 @@ def run_tree(cmd: list[str], env: dict, cpus: str | None, memory_limit: str | No
     if memory_limit:
         full = ["systemd-run", "--user", "--scope", "-q", "-p", f"MemoryMax={memory_limit}", "-p", "MemorySwapMax=0", "--", *full]
     t0, c0 = time.perf_counter(), os.times()
-    log = Path(os.environ.get("TMPDIR", ".")) / f"geozarr_bench_{os.getpid()}.log"
-    with open(log, "w") as f:
+    fd, name = tempfile.mkstemp(prefix="geozarr_bench_", suffix=".log")
+    log = Path(name)
+    with os.fdopen(fd, "w") as f:
         p = subprocess.Popen(full, env={**os.environ, **env}, stdout=f, stderr=subprocess.STDOUT)
         peak = 0
         while p.poll() is None:
@@ -723,6 +735,7 @@ def worker(args: argparse.Namespace) -> None:
                 enc["data"]["compressors"] = (codec,)
         p.write(args.out, max_workers=args.threads)
     elif args.writer == "eopf-geozarr":
+        import rioxarray  # noqa: F401
         from eopf_geozarr import create_geozarr_dataset
 
         dt = xr.DataTree.from_dict({"/measurements": ds.drop_vars("spatial_ref", errors="ignore").rio.write_crs(ds.rio.crs)})
