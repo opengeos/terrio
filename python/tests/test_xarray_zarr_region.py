@@ -409,6 +409,34 @@ def test_a_store_with_a_symbolic_link_in_it_is_refused_and_the_target_left_alone
     assert target.read_text() == "not a chunk"
 
 
+def test_a_store_whose_array_directory_is_a_symbolic_link_is_refused(tmp_path):
+    path = tmp_path / "s.zarr"
+    _array(None, "uint16", 0).terrio.to_raster(str(path), blocksize="8,8")
+    # The array's directory is a link to a directory elsewhere.
+    elsewhere = tmp_path / "elsewhere"
+    (path / "s").rename(elsewhere)
+    (path / "s").symlink_to(elsewhere, target_is_directory=True)
+    before = {p.name: p.read_bytes() for p in elsewhere.iterdir()}
+    with pytest.raises(
+        terrio.errors.UnsupportedError, match="array's directory is a symbolic link"
+    ):
+        _part().terrio.to_raster(str(path), region="auto")
+    assert {p.name: p.read_bytes() for p in elsewhere.iterdir()} == before
+
+
+def test_a_store_that_is_reached_by_a_symbolic_link_takes_a_region(tmp_path):
+    made = tmp_path / "made.zarr"
+    base = _array(None, "uint16", 0)
+    base.terrio.to_raster(str(made), blocksize="8,8")
+    link = tmp_path / "s.zarr"
+    link.symlink_to(made, target_is_directory=True)
+    _part().terrio.to_raster(str(link), region="auto")
+    expected = _north_up(base)[0].copy()
+    expected[:8, :8] = _part().values
+    np.testing.assert_array_equal(_read_zarr(str(made)), expected)
+    np.testing.assert_array_equal(_read_terrio(str(link))[0], expected)
+
+
 def test_a_boolean_store_is_refused(tmp_path):
     path = str(tmp_path / "b.zarr")
     zarr.create_array(path, shape=(16, 16), chunks=(8, 8), dtype="bool", zarr_format=2)

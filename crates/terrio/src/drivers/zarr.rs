@@ -5779,7 +5779,19 @@ impl ZarrWriter {
             }
             Ok(false)
         }
-        match has_link(&if key.is_empty() { Path::new(root).to_path_buf() } else { Path::new(root).join(key) }) {
+        // The path given may itself be a link, as for any output; the array's directory inside it may not (read_dir follows a link).
+        let mut inside = Path::new(root).to_path_buf();
+        for part in key.split('/').filter(|p| !p.is_empty()) {
+            inside.push(part);
+            match std::fs::symlink_metadata(&inside) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    return Err(unsupported("its array's directory is a symbolic link, which a chunk written there would follow"));
+                }
+                Ok(_) => {}
+                Err(e) => return Err(unsupported(&format!("its directories cannot all be listed, to check for symbolic links ({e})"))),
+            }
+        }
+        match has_link(&inside) {
             Ok(false) => {}
             Ok(true) => return Err(unsupported("it holds a symbolic link, which a chunk written there would follow")),
             Err(e) => return Err(unsupported(&format!("its directories cannot all be listed, to check for symbolic links ({e})"))),
