@@ -2,6 +2,7 @@
 
 import json
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -226,8 +227,16 @@ def test_geometry_problems_name_a_missing_extra_or_wrongly_sized_level():
     assert bench.geometry_problems([[2050, 2050]], 1) == []
 
 
+def _user_scope_works() -> bool:
+    """Whether `systemd-run --user --scope` starts here (a CI runner may have no user manager)."""
+    try:
+        return subprocess.run(["systemd-run", "--user", "--scope", "-q", "true"], capture_output=True, timeout=30).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def test_a_kill_is_a_memory_cap_only_when_the_journal_says_so():
-    if shutil.which("systemd-run") is None or shutil.which("journalctl") is None:
+    if not _user_scope_works() or shutil.which("journalctl") is None:
         return
     capped = bench.run_tree([sys.executable, "-c", "x = bytearray(400 * 2**20)"], {}, None, "100M")
     assert capped["rc"] in (-9, 137) and capped["oom_killed"]
@@ -270,7 +279,7 @@ def test_the_versions_row_is_printed_and_old_files_without_it_still_render(tmp_p
 
 
 def test_a_dollar_in_an_argument_reaches_the_program_unchanged_under_a_cap():
-    if shutil.which("systemd-run") is None:
+    if not _user_scope_works():
         return
     r = bench.run_tree([sys.executable, "-c", "import sys; sys.exit(0 if sys.argv[1] == '$HOME/$$' else 3)", "$HOME/$$"], {}, None, "100M")
     assert r["rc"] == 0
