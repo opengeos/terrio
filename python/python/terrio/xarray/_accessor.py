@@ -2176,6 +2176,7 @@ class TerrioArray(XRasterBase):
         recalc_transform: bool = True,
         lock: Any = None,
         compute: bool = True,
+        region: Mapping[Hashable, slice | Literal["auto"]] | Literal["auto"] | None = None,
         **profile_kwargs: Any,
     ) -> Any:
         """Writes the array to a raster file with terrio's writers.
@@ -2189,6 +2190,14 @@ class TerrioArray(XRasterBase):
         objects are left, with a warning). Arrays with ground control points, RPCs, complex data
         or a rotated transform are written whole.
 
+        With `region`, the array is written into the chunks of an existing local Zarr store,
+        block by block, as xarray's `to_zarr(region=...)` does: the store's metadata, coordinates
+        and other arrays are left as they are, and a failed computation leaves the chunks written
+        so far. The region must start and end on chunk boundaries (shard boundaries, in a sharded
+        store), its end at the array's, and the array must have the store's data type, nodata,
+        CRS and grid there. A store with overviews, or whose chunks are encoded otherwise than
+        by zlib, gzip, zstd, LZ4 or not at all, is refused.
+
         Args:
             raster_path: The output path.
             driver: The driver (default: from the extension).
@@ -2201,6 +2210,10 @@ class TerrioArray(XRasterBase):
             recalc_transform: Compute the transform from the coordinates.
             lock: Unused (writes are serialized by terrio).
             compute: For dask arrays, write now (else return a `dask.delayed` writing it).
+            region: Write into this region of an existing Zarr store: a mapping from dimension
+                names of the array to slices (a step of 1) of the store's dimensions, a dimension
+                left out being written whole, or `"auto"`: the region of the array's grid in the
+                store's.
             **profile_kwargs: Creation options (`compress`, `tiled`, `blockxsize`...).
 
         Returns:
@@ -2227,6 +2240,8 @@ class TerrioArray(XRasterBase):
             for key in ("blockxsize", "blockysize", "tiled", "interleave", "photometric"):
                 if key not in profile_kwargs:
                     out_profile.pop(key, None)
+        if region is not None and (profile_kwargs or tags is not None):
+            raise ValueError("region= writes pixels only: no tags or creation options")
         rio_nodata = self.encoded_nodata if self.encoded_nodata is not None else self.nodata
         from terrio.xarray._writer import write_raster
 
@@ -2246,6 +2261,7 @@ class TerrioArray(XRasterBase):
             nodata=rio_nodata,
             windowed=windowed,
             compute=compute,
+            region=region,
             **out_profile,
         )
 
