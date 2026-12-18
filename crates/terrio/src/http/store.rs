@@ -905,14 +905,17 @@ fn put_parts(remote: &Remote, path: &Path, only_new: bool, part_size: u64) -> Re
         if !s3 {
             let blocks: String = (1..=count).map(|number| format!("<Latest>{}</Latest>", block(number))).collect();
             let list = format!("<?xml version=\"1.0\" encoding=\"utf-8\"?><BlockList>{blocks}</BlockList>");
-            return request("PUT", "?comp=blocklist", &headers, Payload::Bytes(list.into()), Accept::Success).map(drop);
+            let put = || request("PUT", "?comp=blocklist", &headers, Payload::Bytes(list.into()), Accept::Success);
+            return super::answered_within(PART_ANSWER_GRACE, put).map(drop);
         }
         let parts: String = (1..)
             .zip(tags.iter().flatten())
             .map(|(number, tag)| format!("<Part><PartNumber>{number}</PartNumber><ETag>{tag}</ETag></Part>"))
             .collect();
         let list = format!("<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">{parts}</CompleteMultipartUpload>");
-        let reply = request("POST", &format!("?{upload}"), &headers, Payload::Bytes(list.into()), Accept::Success)?;
+        // Awaited, as the parts were: a completion cancelled in flight may still replace the object.
+        let post = || request("POST", &format!("?{upload}"), &headers, Payload::Bytes(list.into()), Accept::Success);
+        let reply = super::answered_within(PART_ANSWER_GRACE, post)?;
         // S3 answers 200 before it has put the parts together, and an error may follow.
         let text = String::from_utf8_lossy(&reply.body);
         if !text.contains("<CompleteMultipartUploadResult") {
@@ -1266,6 +1269,44 @@ mod part_tests {
             let b = bucket.lock().unwrap();
             assert_eq!(b.objects[PATH], b"old");
             assert!(!matches!(remote, Remote::S3(_)) || b.parts.is_empty(), "{:?}", b.requests);
+        });
+    }
+
+    /// An upload cancelled while its completion is being received reports what the store did: it
+    /// succeeds when the object was replaced, and fails when it was not.
+    #[test]
+    fn an_upload_cancelled_while_it_is_completed_reports_the_outcome() {
+        each(|bucket, remote| {
+            let file = file(1000);
+            {
+                let mut b = bucket.lock().unwrap();
+                b.objects.insert(PATH.into(), b"old".to_vec());
+                b.upload_time = std::time::Duration::from_millis(300);
+            }
+            let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let finished = std::sync::atomic::AtomicBool::new(false);
+            let wait = |done: &dyn Fn(&crate::drivers::zarr::remote_tests::Bucket) -> bool| {
+                while !done(&bucket.lock().unwrap()) && !finished.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            };
+            let put = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    // The part answered, then the completion being received (an upload of Azure).
+                    wait(&|b| b.requests.iter().any(|(_, target)| target.contains("partNumber=") || target.contains("blockid=")));
+                    wait(&|b| b.uploads.0 > 0);
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                });
+                let _scope = crate::http::ReadCancellation::capture_with(flag.clone()).enter();
+                let put = put_parts(remote, file.path(), false, 1000);
+                finished.store(true, std::sync::atomic::Ordering::SeqCst);
+                put
+            });
+            // A completion the client gave up on would be done by now.
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            let replaced = bucket.lock().unwrap().objects[PATH] != b"old";
+            assert_eq!(put.is_ok(), replaced, "{:?}", put.err());
+            assert!(!matches!(remote, Remote::S3(_)) || bucket.lock().unwrap().parts.is_empty());
         });
     }
 
