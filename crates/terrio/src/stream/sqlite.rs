@@ -304,7 +304,8 @@ impl FileDb {
     /// jump as runs from one page, twice as long each time it goes on in order (see
     /// [`next_run`]), so that a chain spread over the file costs rounds rather than many pages
     /// it does not hold. Callers give chains of at most half the budget, but for the first leaf's
-    /// or row's, which the budget cuts.
+    /// or row's and those of a window asked for as one range ([`FileDb::stretch`]), which the
+    /// budget cuts.
     fn prefetch_chains(&self, chains: Vec<(u32, usize)>, budget: usize) -> Result<()> {
         // (next page, pages left in the chain, pages to ask for)
         let mut chains: Vec<(u32, usize, usize)> = chains.into_iter().map(|(p, left)| (p, left, left)).collect();
@@ -377,7 +378,8 @@ impl FileDb {
     /// are left for the scan to report.
     ///
     /// Leaves with overflow pages between them ([`FileDb::stretch`]) are asked for as one range
-    /// with those pages, and all of them are covered. Each window of leaves then tells `ordered`
+    /// with those pages, and all of them are covered: their chains are not cut at half the
+    /// `budget`, but only by the budget itself in [`FileDb::prefetch_chains`]. Each window of leaves then tells `ordered`
     /// whether the gaps between them are their own overflow pages (at least two thirds of the
     /// pages of the span are leaves and their chains), so that a table written in turns with
     /// others, or whose rows grow longer, loses one window to a wrong answer, not the scan.
