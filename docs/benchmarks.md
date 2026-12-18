@@ -355,6 +355,17 @@ KiB`. For writes, the bytes columns are the bytes each process read during the w
 driver reads back its temporary overview file), and `need` is the source's uncompressed size.
 Each output is deleted after its sample, and the run's output directory when it ends.
 
+`--source s3` on `geotiff-write` or `zarr-write` sends each output to the harness's S3 server
+instead of a local file: `s3://` through terrio, `/vsis3/` through GDAL (with
+`CPL_VSIL_USE_TEMP_FILE_FOR_RANDOM_WRITE=YES`, which a GeoTIFF or COG needs), path-style, plain HTTP, dummy keys, the
+round-trip time of `--latency-ms`. The server takes PUT, multipart uploads and DELETE, stores each
+object whole as a file, and logs every request: the row's `req` and `rounds` are the requests from
+the timed write on, and the byte columns the bytes of their bodies, for the two tools. Time and
+peak memory are the write call's, as for a local write. The comparison with GDAL's reference reads the
+object as the server stored it. It is not run by default (`--source local` is), and `--bandwidth-mbps` limits
+uploads as it limits reads. Not measured: GeoParquet (after its direct upload to a store merges),
+Azure, and a real store.
+
 Zarr writes load a GeoTIFF fixture as GeoTIFF writes do and write it with
 `terrio.write_raster(driver="Zarr", compress=..., options={"FORMAT": ...})` and GDAL's Zarr driver
 (`FORMAT`, `COMPRESS`), each in 256 x 256 chunks, their default; outputs are compared the same way,

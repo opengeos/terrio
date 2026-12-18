@@ -3,6 +3,7 @@
 import json
 import math
 import os
+import re
 import shlex
 import struct
 import subprocess
@@ -651,6 +652,64 @@ def test_s3_bucket_head_finds_it_without_a_listing(tmp_path, monkeypatch):
         request = urllib.request.Request(f"http://127.0.0.1:{server.server_address[1]}/{perf_matrix.BUCKET}/", method="HEAD")
         with urllib.request.urlopen(request) as answer:
             assert answer.status == 200
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_s3_uploads_are_stored_as_files_and_counted_by_the_bytes_of_their_bodies(tmp_path, monkeypatch):
+    """A PUT, a multipart upload (start, two parts, end) and a delete reach the writes bucket as one object each, whole.
+
+    Args:
+        tmp_path: The served directory and, in it, the writes bucket.
+        monkeypatch: Scoped handler latency and write root.
+    """
+    import threading
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    (tmp_path / "w").mkdir()
+    monkeypatch.setattr(perf_matrix._Handler, "latency", 0)
+    monkeypatch.setattr(perf_matrix._Handler, "write_root", str(tmp_path / "w"))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), lambda *a, **k: perf_matrix._Handler(*a, directory=str(tmp_path), **k))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}/{perf_matrix.WRITE_BUCKET}"
+
+    def call(method, path, body=None):
+        with urllib.request.urlopen(urllib.request.Request(base + path, data=body, method=method)) as answer:
+            return answer.read()
+
+    try:
+        perf_matrix._log.clear()
+        call("PUT", "/dir/one.bin", b"abc")
+        call("PUT", "/dir/zarr/", b"")  # an empty "directory" object
+        upload = re.search(rb"<UploadId>(\w+)</UploadId>", call("POST", "/two.bin?uploads", b"")).group(1).decode()
+        call("PUT", f"/two.bin?partNumber=2&uploadId={upload}", b"world")
+        call("PUT", f"/two.bin?partNumber=1&uploadId={upload}", b"hello ")
+        assert not (tmp_path / "w" / "two.bin").exists()  # not before the end
+        ending = b"<Part><PartNumber>1</PartNumber></Part><Part><PartNumber>2</PartNumber></Part>"
+        call("POST", f"/two.bin?uploadId={upload}", ending)
+        assert (tmp_path / "w" / "dir" / "one.bin").read_bytes() == b"abc"
+        assert (tmp_path / "w" / "two.bin").read_bytes() == b"hello world"
+        assert call("GET", "/two.bin") == b"hello world"  # read back through the same bucket
+        assert b"<Key>dir/one.bin</Key>" in call("GET", "/?list-type=2&prefix=dir/") and b"two.bin" in call("GET", "/")  # listed as they appear
+        call("DELETE", "/two.bin")
+        assert not (tmp_path / "w" / "two.bin").exists()
+        assert sorted(p.name for p in (tmp_path / "w").iterdir()) == ["dir"]  # no upload left behind
+        log = perf_matrix._settled_log()
+        assert [x[2] for x in log[:6]] == [3, 0, 0, 5, 6, len(ending)]  # the bodies: PUT, marker, start, two parts, end
+        with pytest.raises(urllib.error.HTTPError) as err:  # a key outside the bucket's directory
+            call("PUT", "/../escape.bin", b"x")
+        assert err.value.code == 403 and not (tmp_path / "escape.bin").exists()
+        (tmp_path / "keep").mkdir()
+        for bad in ("/x.bin?partNumber=../../escape&uploadId=" + "a" * 32, "/x.bin?partNumber=1", "/x.bin?partNumber=1&uploadId=../keep"):
+            with pytest.raises(urllib.error.HTTPError) as err:  # an id or a part number that leaves the bucket, or a part without an upload
+                call("PUT", bad, b"x")
+            assert err.value.code == 400
+        with pytest.raises(urllib.error.HTTPError) as err:
+            call("DELETE", "/x.bin?uploadId=../keep")
+        assert err.value.code == 400 and (tmp_path / "keep").is_dir()
+        assert not [p for p in tmp_path.rglob("*") if p.name.startswith(".put-") or p.name == "escape"]
     finally:
         server.shutdown()
         server.server_close()
