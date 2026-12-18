@@ -1751,7 +1751,11 @@ thread_local! {
     /// A response is abandoned when any enclosing parallel read fails. Cloning the shared
     /// slice on each transport wait does not allocate or clone each flag separately.
     static CANCEL_READS: std::cell::RefCell<ReadCancelFlags> = std::cell::RefCell::new(Arc::from([]));
+    /// The grace of [`answered_within`], and when a wait first saw its request cancelled.
+    static CANCEL_GRACE: std::cell::Cell<Option<CancelGrace>> = const { std::cell::Cell::new(None) };
 }
+
+type CancelGrace = (Duration, Option<Instant>);
 
 /// Cancellation inherited by nested waiting work and range requests. Flags stay on the stack
 /// only for the operation's scope, including on the calling thread and during unwinding.
@@ -1776,6 +1780,48 @@ impl ReadCancellation {
     }
 }
 
+/// Runs `f` with its responses awaited for `grace` more once the enclosing parallel work cancels
+/// them, a fork or an outer read included: a request that was sent is answered, unless its answer
+/// takes longer, before `f` goes on. For writes whose effect must be known, such as a part of an
+/// upload that an abort removes afterwards, since a store may keep a part that arrives after the abort.
+pub(crate) fn answered_within<R>(grace: Duration, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<CancelGrace>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CANCEL_GRACE.set(self.0);
+        }
+    }
+    let _restore = Restore(CANCEL_GRACE.replace(Some((grace, None))));
+    f()
+}
+
+/// Whether the enclosing parallel work of the calling thread has been cancelled.
+pub(crate) fn cancelled() -> bool {
+    CANCEL_READS.with_borrow(|flags| flags.iter().any(|flag| flag.load(Ordering::SeqCst)))
+}
+
+/// Sleeps for `delay`, or until the enclosing parallel work of the calling thread is cancelled.
+pub(crate) fn sleep_unless_cancelled(delay: Duration) {
+    let until = Instant::now() + delay;
+    while let Some(left) = until.checked_duration_since(Instant::now()).filter(|left| !left.is_zero()) {
+        if cancelled() {
+            return;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(20)));
+    }
+}
+
+/// Whether a cancelled response is still awaited: within the grace of [`answered_within`], counted
+/// from the first wait that saw the cancellation.
+fn within_cancel_grace() -> bool {
+    CANCEL_GRACE.with(|grace| {
+        let Some((length, seen)) = grace.get() else { return false };
+        let seen = seen.unwrap_or_else(Instant::now);
+        grace.set(Some((length, Some(seen))));
+        seen.elapsed() < length
+    })
+}
+
 pub(crate) struct ReadCancellationScope {
     previous: Option<ReadCancelFlags>,
     stop: Arc<AtomicBool>,
@@ -1797,14 +1843,14 @@ const CANCEL_POLL: Duration = Duration::from_millis(50);
 
 impl Http10Close {
     /// Waits for input as [`Transport::await_input`] does, in slices of [`CANCEL_POLL`], and
-    /// fails once `cancel` is set: a stalled response does not hold a cancelled request. The
-    /// connection is then not reused.
+    /// fails once `cancel` is set, or within [`answered_within`] once its grace has passed since: a
+    /// stalled response does not hold a cancelled request. The connection is then not reused.
     fn await_input_unless(&mut self, cancel: &[Arc<AtomicBool>], timeout: NextTimeout) -> std::result::Result<bool, ureq::Error> {
         let started = Instant::now();
         // the whole wait's budget, the per-read timeout included, which each slice would restart
         let whole = timeout.for_read();
         loop {
-            if cancel.iter().any(|flag| flag.load(Ordering::SeqCst)) {
+            if cancel.iter().any(|flag| flag.load(Ordering::SeqCst)) && !within_cancel_grace() {
                 self.closing = true;
                 return Err(ureq::Error::Io(io::Error::other("request cancelled")));
             }

@@ -612,8 +612,13 @@ fn write_request_with(
         }
         let response = match result {
             Ok(r) => r,
-            Err(e) if attempt < options.max_retry && transient(&e) => {
-                std::thread::sleep(options.retry_delay.saturating_mul(1 << attempt.min(16)));
+            // Not a request the enclosing parallel work cancelled: it would be sent after that work failed.
+            Err(e) if attempt < options.max_retry && transient(&e) && !super::cancelled() => {
+                super::sleep_unless_cancelled(options.retry_delay.saturating_mul(1 << attempt.min(16)));
+                // Cancelled while backing off: the request is not sent again.
+                if super::cancelled() {
+                    return Err(super::http_error(&url, e));
+                }
                 attempt += 1;
                 continue;
             }
@@ -627,6 +632,7 @@ fn write_request_with(
             && let Some(r) = header("x-amz-bucket-region")
             && s3::valid_region(&r)
             && region.as_deref() != Some(r.as_str())
+            && !super::cancelled()
         {
             discovered = true;
             region = Some(r);
@@ -636,6 +642,7 @@ fn write_request_with(
         }
         if matches!(status, 307 | 308)
             && let Some(location) = header("location")
+            && !super::cancelled()
         {
             redirects += 1;
             if redirects > MAX_REDIRECTS {
@@ -650,11 +657,14 @@ fn write_request_with(
             url = next;
             continue;
         }
-        if matches!(status, 429 | 500 | 502 | 503 | 504) && attempt < options.max_retry {
-            super::record_discarded(&counted, &name, response, length);
-            std::thread::sleep(options.retry_delay.saturating_mul(1 << attempt.min(16)));
-            attempt += 1;
-            continue;
+        if matches!(status, 429 | 500 | 502 | 503 | 504) && attempt < options.max_retry && !super::cancelled() {
+            super::sleep_unless_cancelled(options.retry_delay.saturating_mul(1 << attempt.min(16)));
+            // Cancelled while backing off: this answer is the result, and the request is not sent again.
+            if !super::cancelled() {
+                super::record_discarded(&counted, &name, response, length);
+                attempt += 1;
+                continue;
+            }
         }
         let etag = header("etag");
         let mut body = Vec::new();
@@ -793,6 +803,11 @@ const MAX_PARTS: u64 = 10_000;
 const PARTS_AT_ONCE: u64 = 8;
 const PARTS_HELD: u64 = 256 << 20;
 
+/// How long the answer to a part that was sent is awaited once the upload has failed, or a fork or an
+/// outer operation has cancelled it, so that its abort follows the part. A fork waits as long for the
+/// parts in flight. A part answered later than this may be kept by the store after the abort.
+const PART_ANSWER_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// [`put_if`] of a local file, in parts sent at once when it is larger than two of them: a connection
 /// to a store is slower than the network of a machine near it.
 pub(crate) fn put_file(remote: &Remote, path: &Path, only_new: bool) -> Result<()> {
@@ -803,7 +818,12 @@ pub(crate) fn put_file(remote: &Remote, path: &Path, only_new: bool) -> Result<(
         // A store may take the file whole only: an Azure token that may only create blobs, a bucket whose
         // encryption key needs one more permission for parts, or a service that has no parts. A file that
         // one request cannot hold would be sent in parts again.
-        Err(e) if matches!(super::error_status(&e), Some(400 | 403 | 405 | 501)) && std::fs::metadata(path)?.len() <= MAX_SINGLE_UPLOAD => {
+        // Not a cancelled upload, which would write the file after its cancellation.
+        Err(e)
+            if !super::cancelled()
+                && matches!(super::error_status(&e), Some(400 | 403 | 405 | 501))
+                && std::fs::metadata(path)?.len() <= MAX_SINGLE_UPLOAD =>
+        {
             put_if(remote, file_payload(path), only_new)
         }
         sent => sent,
@@ -818,6 +838,7 @@ fn put_parts(remote: &Remote, path: &Path, only_new: bool, part_size: u64) -> Re
     let stamp = file_stamp(path)?;
     let len = stamp.0;
     let changed = || Error::Io(std::io::Error::other(format!("{}: changed while it was uploaded", path.display())));
+    let cancelled = || Error::Io(std::io::Error::other("the upload in parts was cancelled"));
     let part_size = part_size.max(len.div_ceil(MAX_PARTS));
     let count = len.div_ceil(part_size);
     let s3 = matches!(remote, Remote::S3(_));
@@ -844,6 +865,10 @@ fn put_parts(remote: &Remote, path: &Path, only_new: bool, part_size: u64) -> Re
     // Sends a part, and returns its entity tag, which S3 gives.
     let send = |index: u64| -> Result<Option<String>> {
         use std::io::{Seek, SeekFrom};
+        // No part is started once an enclosing operation or a fork has cancelled the upload.
+        if super::cancelled() {
+            return Err(cancelled());
+        }
         let (start, number) = (index * part_size, index + 1);
         let size = part_size.min(len - start);
         let mut bytes = Vec::with_capacity(size as usize);
@@ -853,7 +878,11 @@ fn put_parts(remote: &Remote, path: &Path, only_new: bool, part_size: u64) -> Re
             return Err(changed());
         }
         let query = if s3 { format!("?partNumber={number}&{upload}") } else { format!("?comp=block&blockid={}", block(number)) };
-        let reply = request("PUT", &query, &version(), Payload::Bytes(bytes), Accept::Success)?;
+        // Answered even when another part has failed, or a fork or an outer operation cancels the upload:
+        // the workers stop taking parts then, but a part already sent is awaited for its answer, up to
+        // PART_ANSWER_GRACE, before the abort. A store that answers later may still keep it.
+        let put = || request("PUT", &query, &version(), Payload::Bytes(bytes), Accept::Success);
+        let reply = super::answered_within(PART_ANSWER_GRACE, put)?;
         if s3 && reply.etag.is_none() {
             return Err(Error::Http("the store gave no entity tag for a part of an upload".into()));
         }
@@ -865,6 +894,10 @@ fn put_parts(remote: &Remote, path: &Path, only_new: bool, part_size: u64) -> Re
         if file_stamp(path)? != stamp {
             return Err(changed());
         }
+        // Parts answered within their grace leave a cancelled upload complete: it is not put together.
+        if super::cancelled() {
+            return Err(cancelled());
+        }
         let mut headers = version();
         if only_new {
             headers.push(("if-none-match".into(), "*".into()));
@@ -872,14 +905,18 @@ fn put_parts(remote: &Remote, path: &Path, only_new: bool, part_size: u64) -> Re
         if !s3 {
             let blocks: String = (1..=count).map(|number| format!("<Latest>{}</Latest>", block(number))).collect();
             let list = format!("<?xml version=\"1.0\" encoding=\"utf-8\"?><BlockList>{blocks}</BlockList>");
-            return request("PUT", "?comp=blocklist", &headers, Payload::Bytes(list.into()), Accept::Success).map(drop);
+            let put = || request("PUT", "?comp=blocklist", &headers, Payload::Bytes(list.into()), Accept::Success);
+            return super::answered_within(PART_ANSWER_GRACE, put).map(drop);
         }
         let parts: String = (1..)
             .zip(tags.iter().flatten())
             .map(|(number, tag)| format!("<Part><PartNumber>{number}</PartNumber><ETag>{tag}</ETag></Part>"))
             .collect();
         let list = format!("<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">{parts}</CompleteMultipartUpload>");
-        let reply = request("POST", &format!("?{upload}"), &headers, Payload::Bytes(list.into()), Accept::Success)?;
+        // Awaited, as the parts were: a completion cancelled in flight may still replace the object. One
+        // answered later than PART_ANSWER_GRACE fails even when the store has replaced it.
+        let post = || request("POST", &format!("?{upload}"), &headers, Payload::Bytes(list.into()), Accept::Success);
+        let reply = super::answered_within(PART_ANSWER_GRACE, post)?;
         // S3 answers 200 before it has put the parts together, and an error may follow.
         let text = String::from_utf8_lossy(&reply.body);
         if !text.contains("<CompleteMultipartUploadResult") {
@@ -890,7 +927,30 @@ fn put_parts(remote: &Remote, path: &Path, only_new: bool, part_size: u64) -> Re
         Ok(())
     };
     complete().map_err(|e| {
-        if s3 && let Err(abort) = request("DELETE", &format!("?{upload}"), &[], Payload::Empty, Accept::Missing) {
+        // Sent and awaited even when an enclosing operation or a fork has cancelled the upload, as its
+        // parts were. A cancelled request is not retried by the request itself, so the abort is retried
+        // here then, when the store answers it 429 or 5xx: a busy store would otherwise keep the parts.
+        // Its attempts share one grace, so that a silent store holds a cancelled upload, or a fork, no longer.
+        let abort = || {
+            let until = std::time::Instant::now() + PART_ANSWER_GRACE;
+            let left = || until.saturating_duration_since(std::time::Instant::now());
+            let send = || super::answered_within(left(), || request("DELETE", &format!("?{upload}"), &[], Payload::Empty, Accept::Missing));
+            let options = HttpOptions::from_env();
+            let mut sent = send();
+            for attempt in 0..options.max_retry {
+                let delay = options.retry_delay.saturating_mul(1 << attempt.min(16));
+                let retry = sent
+                    .as_ref()
+                    .is_err_and(|e| super::cancelled() && super::error_status(e).is_some_and(|s| matches!(s, 429 | 500..=504)));
+                if !retry || delay >= left() {
+                    break;
+                }
+                std::thread::sleep(delay);
+                sent = send();
+            }
+            sent
+        };
+        if s3 && let Err(abort) = abort() {
             crate::warnings::warn(format!("the parts of a failed upload were not removed, and the store may bill them: {abort}"));
         }
         exists_hint(e, only_new)
@@ -1179,6 +1239,79 @@ mod part_tests {
         });
     }
 
+    /// An upload cancelled while its last part is being received, which is answered within its grace,
+    /// is not put together: the object is kept, and no part is left in S3.
+    #[test]
+    fn an_upload_cancelled_after_its_last_part_is_sent_is_not_completed() {
+        each(|bucket, remote| {
+            let file = file(1000);
+            {
+                let mut b = bucket.lock().unwrap();
+                b.objects.insert(PATH.into(), b"old".to_vec());
+                b.upload_time = std::time::Duration::from_millis(300);
+            }
+            let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let finished = std::sync::atomic::AtomicBool::new(false);
+            let put = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    // Once the part is being received, until the upload returns.
+                    while bucket.lock().unwrap().uploads.0 == 0 && !finished.load(std::sync::atomic::Ordering::SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                });
+                let _scope = crate::http::ReadCancellation::capture_with(flag.clone()).enter();
+                let put = put_parts(remote, file.path(), false, 1000);
+                finished.store(true, std::sync::atomic::Ordering::SeqCst);
+                put
+            });
+            let error = put.unwrap_err().to_string();
+            assert!(error.contains("cancelled"), "{error}");
+            let b = bucket.lock().unwrap();
+            assert_eq!(b.objects[PATH], b"old");
+            assert!(!matches!(remote, Remote::S3(_)) || b.parts.is_empty(), "{:?}", b.requests);
+        });
+    }
+
+    /// An upload cancelled while its completion is being received reports what the store did: it
+    /// succeeds when the object was replaced, and fails when it was not (on S3 too, whose abort may
+    /// arrive first and leave the completion no upload).
+    #[test]
+    fn an_upload_cancelled_while_it_is_completed_reports_the_outcome() {
+        each(|bucket, remote| {
+            let file = file(1000);
+            {
+                let mut b = bucket.lock().unwrap();
+                b.objects.insert(PATH.into(), b"old".to_vec());
+                b.upload_time = std::time::Duration::from_millis(300);
+            }
+            let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let finished = std::sync::atomic::AtomicBool::new(false);
+            let wait = |done: &dyn Fn(&crate::drivers::zarr::remote_tests::Bucket) -> bool| {
+                while !done(&bucket.lock().unwrap()) && !finished.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            };
+            let put = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    // The part answered, then the completion being received.
+                    wait(&|b| b.requests.iter().any(|(_, target)| target.contains("partNumber=") || target.contains("blockid=")));
+                    wait(&|b| b.uploads.0 > 0);
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                });
+                let _scope = crate::http::ReadCancellation::capture_with(flag.clone()).enter();
+                let put = put_parts(remote, file.path(), false, 1000);
+                finished.store(true, std::sync::atomic::Ordering::SeqCst);
+                put
+            });
+            // A completion the client gave up on would be done by now.
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            let replaced = bucket.lock().unwrap().objects[PATH] != b"old";
+            assert_eq!(put.is_ok(), replaced, "{:?}", put.err());
+            assert!(!matches!(remote, Remote::S3(_)) || bucket.lock().unwrap().parts.is_empty());
+        });
+    }
+
     /// A file that one request cannot hold is not sent again when its parts are refused.
     #[test]
     fn a_file_over_the_single_limit_is_sent_once() {
@@ -1206,33 +1339,84 @@ mod part_tests {
     }
 
     /// An upload in parts that fails keeps the object: a part that is refused, a file that is there
-    /// and only new ones are written, and an error after the status. No part is left in S3.
+    /// and only new ones are written, and an error after the status. No part is left in S3, not even
+    /// one that was being sent when another was refused, and that the store took after the refusal,
+    /// nor when an enclosing operation had cancelled the upload. A part answered 503 after the refusal
+    /// is not sent again.
     #[test]
     fn a_failed_upload_in_parts_keeps_the_object() {
         each(|bucket, remote| {
             let file = file(20_001);
             let s3 = matches!(remote, Remote::S3(_));
             let part = if s3 { "partNumber=7" } else { "comp=block&blockid=" };
-            for case in ["refused", "exists", "incomplete"] {
+            let busy = format!("{PATH}?partNumber=3&uploadId=id%2F1");
+            for case in ["refused", "cancelled", "exists", "incomplete"] {
                 if case == "incomplete" && !s3 {
                     continue;
                 }
+                let refused = case == "refused";
                 {
                     let mut b = bucket.lock().unwrap();
                     b.objects.insert(PATH.into(), b"old".to_vec());
-                    b.refused = (case == "refused").then(|| format!("{PATH}?{part}")).into_iter().collect();
+                    b.refused = refused.then(|| format!("{PATH}?{part}")).into_iter().collect();
                     b.incomplete = case == "incomplete";
+                    // The other parts sent with the refused one arrive after its refusal, one of them busy.
+                    b.upload_time = std::time::Duration::from_millis(if refused {
+                        300
+                    } else if case == "cancelled" {
+                        100
+                    } else {
+                        0
+                    });
+                    // A busy store answers the abort of a cancelled upload 503 once.
+                    b.busy = match case {
+                        "refused" => [busy.clone()].into(),
+                        "cancelled" => [format!("{PATH}?uploadId=id%2F1")].into(),
+                        _ => Default::default(),
+                    };
+                    b.requests.clear();
                 }
-                let error = put_parts(remote, file.path(), case == "exists", 1000).unwrap_err().to_string();
+                // Cancelled by an enclosing operation once the upload has started and its first parts are sent.
+                let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let finished = std::sync::atomic::AtomicBool::new(false);
+                let error = std::thread::scope(|scope| {
+                    if case == "cancelled" {
+                        scope.spawn(|| {
+                            let started = |b: &crate::drivers::zarr::remote_tests::Bucket| {
+                                b.requests.iter().any(|(_, target)| target.contains("partNumber=") || target.contains("blockid="))
+                            };
+                            // Until the upload returns, should it fail before any part.
+                            while !started(&bucket.lock().unwrap()) && !finished.load(std::sync::atomic::Ordering::SeqCst) {
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                            }
+                            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        });
+                    }
+                    // On this thread, which has the options that name the store.
+                    let _scope = crate::http::ReadCancellation::capture_with(flag.clone()).enter();
+                    let put = crate::warnings::capture(|| put_parts(remote, file.path(), case == "exists", 1000));
+                    finished.store(true, std::sync::atomic::Ordering::SeqCst);
+                    put
+                });
+                let (error, warnings) = (error.0.unwrap_err().to_string(), error.1);
+                // The abort is answered, the enclosing cancellation notwithstanding.
+                assert!(!warnings.iter().any(|w| w.contains("not removed")), "{case}: {warnings:?}");
                 let expected = match case {
                     "refused" => "403",
+                    "cancelled" => "cancelled",
                     "exists" => "allow overwriting",
                     _ => "InternalError",
                 };
                 assert!(error.contains(expected), "{case}: {error}");
+                // A part the client gave up on would arrive by now.
+                let time = bucket.lock().unwrap().upload_time;
+                std::thread::sleep(time * 2);
                 let b = bucket.lock().unwrap();
                 assert_eq!(b.objects[PATH], b"old", "{case}");
-                assert!(!s3 || b.parts.is_empty(), "{case}");
+                assert!(!s3 || b.parts.is_empty(), "{case}: {:?}", b.requests);
+                if s3 && case == "refused" {
+                    assert_eq!(b.requests.iter().filter(|(_, target)| *target == busy).count(), 1, "{:?}", b.requests);
+                }
             }
         });
     }
@@ -1294,6 +1478,130 @@ mod tests {
         reader.read_exact(&mut body).unwrap();
         write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
         (path, headers, body)
+    }
+
+    /// A write whose parallel work is cancelled is still answered within the grace it is given, and
+    /// fails at its end when the answer takes longer. It is sent once either way.
+    #[test]
+    fn a_cancelled_write_is_answered_within_its_grace() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        for (delay, answered) in [(Duration::from_millis(300), true), (Duration::from_secs(8), false)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let remote = Remote::Url(format!("http://{}/a", listener.local_addr().unwrap()));
+            let sent = Arc::new(AtomicUsize::new(0));
+            let counted = sent.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(delay);
+                        reply(stream, 200, "")
+                    });
+                }
+            });
+            let _scope = crate::http::ReadCancellation::capture_with(Arc::new(AtomicBool::new(true))).enter();
+            let started = std::time::Instant::now();
+            let options = [("GDAL_HTTP_MAX_RETRY", "2"), ("GDAL_HTTP_RETRY_DELAY", "0")];
+            let written = crate::config::with_options(&options, || {
+                crate::http::answered_within(Duration::from_secs(2), || {
+                    write_request_with("PUT", &remote, "", &[], Payload::Bytes(vec![7; 10]), Accept::Success, (None, None), &[])
+                })
+            });
+            assert_eq!(written.is_ok(), answered, "{delay:?}: {:?}", written.err());
+            assert!(started.elapsed() < Duration::from_secs(5), "{delay:?}: waited {:?}", started.elapsed());
+            assert_eq!(sent.load(Ordering::SeqCst), 1, "{delay:?}");
+        }
+    }
+
+    /// A write answered 503, or whose connection closes unanswered, is not sent again when its work is
+    /// cancelled while it backs off: the answer, or the error, is its result, as soon as it is cancelled.
+    #[test]
+    fn a_write_cancelled_while_it_backs_off_is_not_sent_again() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        for answered in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let remote = Remote::Url(format!("http://{}/a", listener.local_addr().unwrap()));
+            let sent = Arc::new(AtomicUsize::new(0));
+            let counted = sent.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    if answered {
+                        reply(stream, 503, "");
+                    } else {
+                        let mut line = String::new();
+                        BufReader::new(stream).read_line(&mut line).unwrap();
+                    }
+                }
+            });
+            let flag = Arc::new(AtomicBool::new(false));
+            let _scope = crate::http::ReadCancellation::capture_with(flag.clone()).enter();
+            let cancel = std::thread::spawn({
+                let (flag, sent) = (flag.clone(), sent.clone());
+                move || {
+                    while sent.load(Ordering::SeqCst) == 0 {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                    flag.store(true, Ordering::SeqCst);
+                }
+            });
+            // A delay longer than any grace: the cancellation ends it.
+            let options = [("GDAL_HTTP_MAX_RETRY", "3"), ("GDAL_HTTP_RETRY_DELAY", "30")];
+            let started = std::time::Instant::now();
+            let written = crate::config::with_options(&options, || {
+                write_request_with("PUT", &remote, "", &[], Payload::Bytes(vec![7; 10]), Accept::Success, (None, None), &[])
+            });
+            cancel.join().unwrap();
+            let error = written.err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(!answered || error.contains("503"), "{error}");
+            assert_eq!(sent.load(Ordering::SeqCst), 1, "answered: {answered}: {error}");
+            assert!(started.elapsed() < Duration::from_secs(5), "answered: {answered}: waited {:?}", started.elapsed());
+        }
+    }
+
+    /// A fork during writes that are sent and stalled waits for them as long as their grace, and no
+    /// longer: the writes then fail as cancelled.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_fork_waits_for_sent_writes_within_their_grace_only() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        crate::par::alone(45, || {
+            // The fork protocol, registered before the writes.
+            crate::par::map_waiting(2, 2, Ok).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let remote = Remote::Url(format!("http://{}/a", listener.local_addr().unwrap()));
+            let sent = Arc::new(AtomicUsize::new(0));
+            let counted = sent.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(30));
+                        reply(stream, 200, "")
+                    });
+                }
+            });
+            let writing = std::thread::spawn(move || {
+                crate::par::map_waiting(2, 2, |_| {
+                    crate::http::answered_within(Duration::from_secs(2), || {
+                        write_request_with("PUT", &remote, "", &[], Payload::Bytes(vec![7; 10]), Accept::Success, (None, None), &[])
+                    })
+                })
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while sent.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let started = std::time::Instant::now();
+            let exit = crate::par::in_child(10, || true);
+            let waited = started.elapsed();
+            let written = writing.join().unwrap();
+            assert!(waited >= Duration::from_millis(1500) && waited < Duration::from_secs(8), "the fork waited {waited:?}");
+            assert!(written.is_err_and(|e| e.to_string().contains("cancelled")));
+            assert_eq!(sent.load(Ordering::SeqCst), 2, "a cancelled write is not sent again");
+            exit == Some(0)
+        });
     }
 
     #[test]

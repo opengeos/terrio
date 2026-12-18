@@ -320,9 +320,10 @@ pub(crate) mod remote_tests {
         pub(crate) unlisted: bool,
         /// The status every read of an object is answered with, existing or not.
         pub(crate) unreadable: Option<&'static str>,
-        /// How long an upload takes, and how many are being received, now and at most.
-        upload_time: std::time::Duration,
-        uploads: (usize, usize),
+        /// How long an upload that is not refused, or the completion of one in parts, takes, and how many
+        /// are being received, now and at most.
+        pub(crate) upload_time: std::time::Duration,
+        pub(crate) uploads: (usize, usize),
     }
 
     fn answer(bucket: &Mutex<Bucket>, mut stream: TcpStream) -> Option<()> {
@@ -343,7 +344,12 @@ pub(crate) mod remote_tests {
         let mut request = head.first()?.split_whitespace();
         let (method, target) = (request.next()?, request.next()?);
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
-        if method == "PUT" {
+        // A refusal is answered in a third of the time, while the uploads sent with it are being received.
+        if method == "PUT" && bucket.lock().unwrap().refused.iter().any(|r| target.starts_with(r.as_str())) {
+            let time = bucket.lock().unwrap().upload_time / 3;
+            std::thread::sleep(time);
+        } else if method == "PUT" || (method == "POST" && query.contains("uploadId=")) {
+            // An upload, or the completion of one in parts.
             let time = {
                 let mut b = bucket.lock().unwrap();
                 b.uploads = (b.uploads.0 + 1, b.uploads.1.max(b.uploads.0 + 1));
@@ -378,8 +384,12 @@ pub(crate) mod remote_tests {
                 status = if method == "POST" { "412 Precondition Failed" } else { "409 Conflict" };
             } else if b.incomplete {
                 out = "<Error><Code>InternalError</Code></Error>".into();
+            } else if method == "POST" && !b.parts.contains_key(path) {
+                // An upload aborted before its completion arrived.
+                status = "404 Not Found";
+                out = "<Error><Code>NoSuchUpload</Code></Error>".into();
             } else {
-                let parts = b.parts.remove(path).unwrap();
+                let parts = b.parts.remove(path).unwrap_or_default();
                 // Azure drops the blocks of other uploads.
                 assert!(parts.len() == ids.len() || method == "PUT");
                 let object = ids.iter().flat_map(|id| parts[*id].clone()).collect();
@@ -387,8 +397,12 @@ pub(crate) mod remote_tests {
                 out = "<CompleteMultipartUploadResult></CompleteMultipartUploadResult>".into();
             }
         } else if method == "DELETE" && field("uploadId").is_some() {
-            b.parts.remove(path);
-            status = "204 No Content";
+            if b.busy.remove(target) {
+                status = "503 Slow Down";
+            } else {
+                b.parts.remove(path);
+                status = "204 No Content";
+            }
         } else if refused && (method == "PUT" || method == "POST") {
             status = b.refusal.unwrap_or("403 Forbidden");
         } else if method == "PUT" {
