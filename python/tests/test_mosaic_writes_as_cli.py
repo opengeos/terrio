@@ -260,3 +260,40 @@ def test_a_failed_mosaic_keeps_the_file_it_would_replace(tmp_path, kinds):
     with pytest.raises(terrio.TerrioError):
         terrio.mosaic([kinds["adjacent"][0], kinds["bands"][1]], str(out))
     assert out.read_bytes() == b"not a raster"
+
+
+def _truncated(src, dst):
+    """A copy of a tile that opens but cannot be read to the end."""
+    data = src.read_bytes() if hasattr(src, "read_bytes") else open(src, "rb").read()
+    dst.write_bytes(data[: len(data) // 2])
+    return str(dst)
+
+
+def test_a_failed_mosaic_keeps_a_file_with_another_link(tmp_path, kinds):
+    """The command writes a hard-linked output in place: the Python mosaic does not, as before."""
+    import os
+
+    out = tmp_path / "linked.tif"
+    other = tmp_path / "other.tif"
+    out.write_bytes(b"old bytes")
+    os.link(out, other)
+    bad = _truncated(kinds["adjacent"][1], tmp_path / "bad.tif")
+    with pytest.raises(terrio.TerrioError):
+        terrio.mosaic([kinds["adjacent"][0], bad, *kinds["adjacent"][2:]], str(out))
+    assert other.read_bytes() == b"old bytes"
+    assert out.read_bytes() == b"old bytes"
+
+
+@pytest.mark.parametrize("name", ["result.png", "result.dat", "result"])
+def test_a_geotiff_without_a_tiff_name_stays_in_memory(tmp_path, kinds, name):
+    """The Raster returned is read back from `dst` by its extension: only .tif and .tiff stream."""
+    returned = terrio.mosaic(kinds["adjacent"], str(tmp_path / name), format="GTiff")
+    assert not returned.is_lazy
+    alone = terrio.mosaic([terrio.open_raster(p) for p in kinds["adjacent"]])
+    np.testing.assert_array_equal(returned.read(), alone.read())
+
+
+@pytest.mark.parametrize("name", ["upper.TIF", "two.Tiff"])
+def test_a_tiff_name_in_any_case_streams(tmp_path, kinds, name):
+    returned = terrio.mosaic(kinds["adjacent"], str(tmp_path / name), format="GTiff")
+    assert returned.is_lazy

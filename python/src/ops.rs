@@ -2029,9 +2029,10 @@ fn warp(
 /// Args:
 ///     srcs: The rasters: paths or `Raster`s.
 ///     dst: Also write the mosaic to this path (a `.vrt` writes a virtual mosaic). A lossless
-///         GeoTIFF of sources given as paths is what `terrio mosaic` writes with the same options, by
-///         strips of rows (sources in different CRSs, or one that is `dst`, are read whole), and
-///         the `Raster` returned reads the file.
+///         GeoTIFF of sources given as paths, named `.tif` or `.tiff` and without another hard
+///         link, is what `terrio mosaic` writes with the same options, by strips of rows (sources in
+///         different CRSs, or one that is `dst`, are read whole), and the `Raster` returned reads
+///         the file.
 ///     resolution: `"highest"`, `"lowest"` or `"average"` of the sources' resolutions.
 ///     tr: The output resolution `(xres, yres)`, overriding `resolution`.
 ///     te: The output extent `(min_x, min_y, max_x, max_y)`.
@@ -2052,7 +2053,7 @@ fn warp(
 ///
 /// Returns:
 ///     Raster | None: The mosaic, in memory, or read lazily from `dst` when it is a lossless
-///     GeoTIFF written from paths; `None` when a `.vrt` was written.
+///     `.tif` or `.tiff` GeoTIFF written from paths (see `dst`); `None` when a `.vrt` was written.
 #[pyfunction]
 #[pyo3(signature = (
     srcs, dst=None, *, resolution="average", tr=None, te=None, tap=false, separate=false, bands=None, nodata=None,
@@ -2139,6 +2140,7 @@ fn mosaic(
             let write = crate::raster::write_options_with_creation(format, compress.clone(), tile_size, bigtiff, options.clone())?;
             if write.driver.or_else(|| terrio::formats::RasterDriver::for_extension(path)) == Some(terrio::formats::RasterDriver::GTiff)
                 && stores_pixels_exactly(&write)
+                && streams_to(path)
             {
                 crate::with_warnings(py, || terrio::ops::mosaic::mosaic_to_path(&paths, &o, path, &write))?;
                 return Ok(Some(PyRaster { inner: py.detach_result(|| terrio::open_raster_lazy(path)).py()? }));
@@ -2153,6 +2155,25 @@ fn mosaic(
         })
         .py()?;
     finish_raster(py, out, dst, format, compress, tile_size, bigtiff, options).map(Some)
+}
+
+/// Whether `mosaic` may write `path` by strips and read it back: a `.tif` or `.tiff` name (the
+/// `Raster` returned is opened from its extension, which a raster allow-list also checks), and no
+/// file with another hard link, which the command writes in place: a source that fails to read
+/// would then empty the other link, where the whole-in-memory path leaves it as it was.
+fn streams_to(path: &str) -> bool {
+    let name = path.to_ascii_lowercase();
+    if !(name.ends_with(".tif") || name.ends_with(".tiff")) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if std::fs::metadata(path).is_ok_and(|m| m.nlink() > 1) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Whether a GeoTIFF written with `write` holds the pixels it is given as they are: no
