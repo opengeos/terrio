@@ -1,11 +1,15 @@
 """GeoParquet files written to an object store."""
 
+import http.server
 import json
+import threading
+from contextlib import contextmanager
 
 import pytest
 from test_xarray_zarr_blocks import _bucket
 
 import terrio
+import terrio.rio
 
 URL = "s3://bucket/dir/out.parquet"
 KEY = "/bucket/dir/out.parquet"
@@ -59,3 +63,60 @@ def test_a_geoparquet_object_holds_the_bytes_of_the_local_file(tmp_path, monkeyp
             terrio.concat([str(source)], URL)
         assert objects[KEY] == b"old"
     assert not list(spool.iterdir())
+
+
+@contextmanager
+def _write_only_store():
+    """A store that counts what is put and answers reads of objects 403 (its listing is empty)."""
+    puts = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def reply(self, status):
+            self.send_response(status)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_PUT(self):
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            puts.append(self.path)
+            self.reply(200)
+
+        def do_GET(self):
+            if "list-type=2" in self.path:
+                body = b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                return self.wfile.write(body) if self.command == "GET" else None
+            self.reply(403)
+
+        do_HEAD = do_GET
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with terrio.rio.Env(
+            AWS_S3_ENDPOINT=f"127.0.0.1:{server.server_port}",
+            AWS_HTTPS="NO",
+            AWS_VIRTUAL_HOSTING="FALSE",
+            AWS_ACCESS_KEY_ID="key",
+            AWS_SECRET_ACCESS_KEY="secret",
+            AWS_REGION="us-east-1",
+        ):
+            yield puts
+    finally:
+        server.shutdown()
+
+
+def test_an_object_that_cannot_be_read_is_not_replaced_by_concat(tmp_path):
+    source = tmp_path / "zones.geojson"
+    source.write_text(json.dumps(FEATURES))
+    with _write_only_store() as puts:
+        with pytest.raises(terrio.TerrioError, match="cannot tell whether the file exists"):
+            terrio.concat([str(source)], URL)
+        assert puts == []

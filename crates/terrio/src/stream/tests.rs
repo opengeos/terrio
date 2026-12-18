@@ -3148,7 +3148,8 @@ mod remote_write {
     /// A writer whose encoder failed (its file is full) stays failed: a later chunk or `finish` is an error
     /// too, so that no object is replaced by a file that lacks rows, and a local file is not reported
     /// complete.
-    #[cfg(unix)]
+    // /dev/full is Linux's.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_writer_that_failed_never_sends() {
         with_bucket(|bucket| {

@@ -2194,7 +2194,7 @@ pub fn stat(path: &str) -> Result<Option<Entry>> {
 /// Whether writing `path`, in the format of `driver` or else of its extension, would replace something.
 /// An object whose store refuses to tell (credentials that write but do not read) is an error: it would be
 /// replaced without notice. A Zarr store there is listed, as its writer does, and no object is read.
-pub(crate) fn output_exists(path: &str, driver: Option<crate::formats::RasterDriver>) -> Result<bool> {
+pub fn output_exists(path: &str, driver: Option<crate::formats::RasterDriver>) -> Result<bool> {
     use crate::formats::RasterDriver;
     if let Some(node) = Node::writable_prefix(path) {
         if driver.or_else(|| RasterDriver::for_extension(path)) == Some(RasterDriver::Zarr) {

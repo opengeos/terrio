@@ -51,10 +51,9 @@ fn source(py: Python<'_>, src: &Bound<'_, PyAny>, layers: Option<Vec<String>>) -
 }
 
 fn require_new_output(py: Python<'_>, dst: Option<&str>) -> PyResult<()> {
-    // An object is looked for in its store, as a file is on disk; without the GIL, as a read is.
+    // An object is looked for in its store, also when the credentials cannot read it; without the GIL, as a read is.
     if let Some(path) = dst
-        && (std::path::Path::new(path).exists()
-            || (!terrio::vfs::Location::parse(path).is_local() && py.detach_result(|| terrio::vsi::stat(path)).py()?.is_some()))
+        && py.detach_result(|| terrio::vsi::output_exists(path, None)).py()?
     {
         return Err(invalid(format!("'{path}' already exists: choose a new output path")));
     }

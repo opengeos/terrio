@@ -433,10 +433,8 @@ pub fn rename_layer(a: RenameLayerArgs) -> Result<()> {
 
 /// Refuses an existing output unless it is to be replaced.
 fn existing_output(path: &str, overwrite: bool) -> Result<()> {
-    // An object is looked for in its store, as a file is on disk.
-    let exists =
-        std::path::Path::new(path).exists() || (!terrio::vfs::Location::parse(path).is_local() && terrio::vsi::stat(path)?.is_some());
-    if exists && !overwrite {
+    // An object is looked for in its store, also when the credentials cannot read it; not when it is replaced.
+    if !overwrite && terrio::vsi::output_exists(path, None)? {
         return Err(Error::InvalidArgument(format!("'{path}' already exists: give --overwrite to replace it")));
     }
     Ok(())
