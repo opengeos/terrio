@@ -603,8 +603,10 @@ def _write(
 def _same_nodata(array: Any, store: Any) -> bool:
     """Whether an array's nodata value is the store's (either may be None or NaN).
 
-    A Zarr v3 store always records a fill value, 0 or NaN without a nodata value, so that an array
-    without one fits a store whose nodata is such a default.
+    A Zarr v3 store always records a fill value, 0 or NaN without a nodata value, and a v2 store
+    may have one too (the two cannot be told from a nodata value of 0 or NaN): an array without
+    nodata fits a store whose nodata is such a default, in either version. The pixels are written
+    as they are, so nothing is read back otherwise.
     """
     if array is None or store is None:
         return array is None and (store is None or store == 0 or bool(np.isnan(store)))

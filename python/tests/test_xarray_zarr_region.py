@@ -346,3 +346,25 @@ def test_a_store_that_existed_is_never_removed(tmp_path):
     with pytest.raises(terrio.errors.TerrioError, match="existed before"):
         writer.remove()
     assert os.path.isdir(path)
+
+
+@pytest.mark.parametrize("version", ["ZARR_V2", "ZARR_V3"])
+def test_a_store_without_attributes_takes_a_region(tmp_path, version):
+    import json
+
+    base = _array(None, "uint16", 0).drop_vars("spatial_ref")
+    path = str(tmp_path / "s.zarr")
+    base.terrio.to_raster(path, blocksize="8,8", format=version)
+    meta = tmp_path / "s.zarr" / "s" / ("zarr.json" if version == "ZARR_V3" else ".zattrs")
+    # Optional in Zarr v3: a store whose array document has no attributes.
+    if version == "ZARR_V3":
+        document = json.loads(meta.read_text())
+        document.pop("attributes")
+        meta.write_text(json.dumps(document))
+    else:
+        meta.unlink()
+    part = (base.isel(y=slice(0, 8), x=slice(0, 8)) + 1).astype("uint16")
+    part.terrio.to_raster(path, region="auto")
+    expected = _north_up(base)[0].copy()
+    expected[:8, :8] = part.values
+    np.testing.assert_array_equal(_read_terrio(path)[0], expected)

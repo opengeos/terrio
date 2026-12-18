@@ -5515,7 +5515,7 @@ pub struct ZarrWriter {
     closed: std::sync::atomic::AtomicBool,
     /// Whether the store existed before ([`ZarrWriter::open`]): it is never removed.
     existing: bool,
-    /// The array's attributes of a store that existed (`Null` for one created).
+    /// The array's attributes of a store that existed (an object, empty for one without, or created).
     attributes: Value,
 }
 
@@ -5662,7 +5662,7 @@ impl ZarrWriter {
             finished: std::sync::atomic::AtomicBool::new(false),
             closed: std::sync::atomic::AtomicBool::new(false),
             existing: false,
-            attributes: Value::Null,
+            attributes: json!({}),
         })
     }
 
@@ -5756,11 +5756,12 @@ impl ZarrWriter {
             finished: std::sync::atomic::AtomicBool::new(false),
             closed: std::sync::atomic::AtomicBool::new(false),
             existing: true,
-            attributes: array.attrs.clone(),
+            // Zarr v3 documents may have no `attributes`.
+            attributes: if array.attrs.is_object() { array.attrs.clone() } else { json!({}) },
         })
     }
 
-    /// The attributes of the array of a store opened with [`ZarrWriter::open`], as JSON (`null` for a store created).
+    /// The attributes of the array of a store opened with [`ZarrWriter::open`], as JSON (an object, empty when it has none).
     pub fn attributes(&self) -> String {
         self.attributes.to_string()
     }
