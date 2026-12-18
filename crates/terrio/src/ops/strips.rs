@@ -258,7 +258,10 @@ impl StripWriter {
 
     /// A source mask is supplied with each strip instead of held in `options.mask`.
     pub fn create_masked(header: &RasterDataset, path: &str, options: &RasterWriteOptions, source_mask: bool) -> Result<Self> {
-        Self::create_copying(header, path, options, source_mask, None, 1)
+        // A COG computes its overviews and compresses its tiles on the pool while the caller computes
+        // the next strip: a strip queued behind it would only hold memory.
+        let cog = options.driver.or_else(|| RasterDriver::for_extension(path)) == Some(RasterDriver::Cog);
+        Self::create_copying(header, path, options, source_mask, None, usize::from(!cog))
     }
 
     /// [`StripWriter::create_masked`], for a COG that copies the overviews `copy` describes
