@@ -2193,7 +2193,7 @@ impl FeatureWriter {
     /// the writer finishes. GeoPackage FID preservation also buffers the features before
     /// writing, since IDs must be validated and may arrive out of order.
     pub fn create(path: &str, layer: &Layer, profile: Option<&LayerProfile>, options: &VectorWriteOptions) -> Result<Self> {
-        crate::dataset::ensure_writable_location(path)?;
+        crate::dataset::ensure_vector_output(path, options.driver.or_else(|| VectorDriver::for_extension(path)))?;
         let driver = match options.driver {
             Some(d) => d,
             None => VectorDriver::for_extension(path).ok_or_else(|| {
@@ -2260,8 +2260,11 @@ impl FeatureWriter {
                     }
                 };
                 let enc = geoparquet::ParquetEncoder::new(&schema, profile).with_options(&options.parquet, &schema, profile)?;
-                let writer = enc.writer(BufWriter::with_capacity(1 << 20, File::create(path)?))?;
-                Box::new(ParquetSink::new(writer, enc))
+                // An object store gets the file once it is complete.
+                let remote = crate::vsi::RemoteFile::create(path)?;
+                let file = File::create(remote.as_ref().map_or(path, crate::vsi::RemoteFile::path))?;
+                let writer = enc.writer(BufWriter::with_capacity(1 << 20, file))?;
+                Box::new(ParquetSink::new(writer, enc, remote))
             }
             #[cfg(all(feature = "tiles", not(target_family = "wasm")))]
             (true, VectorDriver::PMTiles | VectorDriver::MBTiles | VectorDriver::MVT, _) => {
@@ -3008,6 +3011,8 @@ impl FeatureSink for ShpSink {
 #[cfg(feature = "parquet")]
 struct ParquetSink {
     enc: geoparquet::ParquetEncoder,
+    /// The temporary file written in place of an object, sent when the file is complete.
+    remote: Option<crate::vsi::RemoteFile>,
     #[cfg(not(target_family = "wasm"))]
     encoder: Option<(std::sync::mpsc::SyncSender<geoparquet::EncodedBatch>, std::thread::JoinHandle<Result<()>>)>,
     /// Set when the sink is dropped unfinished: the file is left without its footer.
@@ -3019,7 +3024,11 @@ struct ParquetSink {
 
 #[cfg(feature = "parquet")]
 impl ParquetSink {
-    fn new(mut writer: geoparquet::ParquetFileWriter<BufWriter<File>>, enc: geoparquet::ParquetEncoder) -> Self {
+    fn new(
+        mut writer: geoparquet::ParquetFileWriter<BufWriter<File>>,
+        enc: geoparquet::ParquetEncoder,
+        remote: Option<crate::vsi::RemoteFile>,
+    ) -> Self {
         #[cfg(not(target_family = "wasm"))]
         {
             // Two batches in flight at most.
@@ -3039,12 +3048,12 @@ impl ParquetSink {
                 }
                 Ok(())
             });
-            Self { enc, encoder: Some((tx, handle)), abort }
+            Self { enc, remote, encoder: Some((tx, handle)), abort }
         }
         #[cfg(target_family = "wasm")]
         {
             let _ = &mut writer;
-            Self { enc, writer }
+            Self { enc, remote, writer }
         }
     }
 }
@@ -3073,12 +3082,13 @@ impl FeatureSink for ParquetSink {
         #[cfg(not(target_family = "wasm"))]
         {
             let mut s = self;
-            s.stop()
+            s.stop()?;
+            s.remote.take().map_or(Ok(()), crate::vsi::RemoteFile::send)
         }
         #[cfg(target_family = "wasm")]
         {
             self.writer.close()?.flush()?;
-            Ok(())
+            self.remote.map_or(Ok(()), crate::vsi::RemoteFile::send)
         }
     }
 }
@@ -3594,6 +3604,8 @@ fn staged_options(staged: &Option<Staged>, dst: &str, driver: VectorDriver, opti
 fn finish_output(dst: &str, driver: VectorDriver, staged: Option<Staged>, written: Result<()>) -> Result<()> {
     match staged {
         Some(staged) => written.and_then(|()| staged.persist().map_err(|e| replace_failed(dst, e))),
+        // A failed upload leaves the object that was there.
+        None if crate::vsi::Node::writable_prefix(dst).is_some() => written,
         None => remove_on_error(dst, driver, written),
     }
 }

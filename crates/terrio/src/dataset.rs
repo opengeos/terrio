@@ -2979,7 +2979,7 @@ impl VectorWriteOptions {
 /// # Ok::<(), terrio::Error>(())
 /// ```
 pub fn write_vector(layers: &[Layer], path: &str, options: &VectorWriteOptions) -> Result<()> {
-    ensure_writable_location(path)?;
+    ensure_vector_output(path, options.driver.or_else(|| VectorDriver::for_extension(path)))?;
     let driver = match options.driver.or_else(|| VectorDriver::for_extension(path)) {
         Some(d) => d,
         None => {
@@ -3051,10 +3051,12 @@ pub fn write_vector(layers: &[Layer], path: &str, options: &VectorWriteOptions) 
             crate::tiles::write_vector(layers, path, driver, &options.tiles)
         }
         (d, [layer]) => {
-            if !crate::drivers::vector::write(layer, path, d, options)? {
+            // Only a GeoParquet output gets here for an object store (see `ensure_vector_output`): the file is sent once written.
+            let remote = crate::vsi::RemoteFile::create(path)?;
+            if !crate::drivers::vector::write(layer, remote.as_ref().map_or(path, crate::vsi::RemoteFile::path), d, options)? {
                 return Err(Error::Unsupported(format!("the {} driver cannot write", d.name())));
             }
-            Ok(())
+            remote.map_or(Ok(()), crate::vsi::RemoteFile::send)
         }
         (d, _) => Err(Error::InvalidArgument(format!("the {} format holds one layer: choose a layer, or write a GeoPackage", d.name()))),
     }
@@ -3120,6 +3122,16 @@ pub(crate) fn ensure_writable_location(path: &str) -> Result<()> {
         return Err(Error::Unsupported(format!("cannot write to '{shown}': only local outputs are supported")));
     }
     Ok(())
+}
+
+/// [`ensure_writable_location`] for a vector output: GeoParquet may also go to an object store, as one
+/// file, sent when it is complete.
+pub(crate) fn ensure_vector_output(path: &str, driver: Option<VectorDriver>) -> Result<()> {
+    if cfg!(all(remote, feature = "parquet")) && driver == Some(VectorDriver::Parquet) && crate::vsi::Node::writable_prefix(path).is_some()
+    {
+        return Ok(());
+    }
+    ensure_writable_location(path)
 }
 
 impl RasterWriteOptions {

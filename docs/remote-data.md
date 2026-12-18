@@ -295,6 +295,22 @@ In Python, `terrio.write_raster`, `terrio.convert`, `terrio.GeoTiffWriter`, `ter
 `to_raster` of xarray write to these stores. A raster that `terrio.rio` does not hold in memory needs
 room for its pixels in the temporary directory too. A mask asked in a `.msk` file is refused.
 
+## Writing GeoParquet files
+
+A GeoParquet file is written to S3 (`s3://`), to the S3-compatible service of `AWS_S3_ENDPOINT`, or to
+Azure Blob Storage, by the commands and functions that write vectors (`terrio convert`, `terrio.write_vector`,
+`terrio.convert`, `write_vector` and `FeatureWriter` of the Rust crate):
+
+```sh
+terrio convert buildings.fgb s3://bucket/buildings.parquet
+```
+
+The file is written to a temporary file, then sent as [a GeoTIFF is](#writing-geotiffs-and-cogs): the object
+is the file written to disk with the same options (compression, row group size, geometry encoding...), and
+one that is there is replaced only once the new one is complete. The temporary directory needs room for the
+file. An object is replaced whole, not appended to or updated (`--append`, `--overwrite`), and the other
+vector formats are refused as [for Zarr stores](#writing-zarr-stores).
+
 ## Writing Zarr stores
 
 A raster is written as a Zarr store to S3 (`s3://`), to the S3-compatible service of
@@ -315,7 +331,7 @@ there again. Overviews (`--co OVERVIEW_LEVELS=AUTO`) are computed from the level
 chunks are read back from the store unless the raster is in memory. The other locations are refused
 (`https://` names other than Azure Blob Storage's, and `gs://`: Google Cloud Storage is written as
 `s3://` with `AWS_S3_ENDPOINT=https://storage.googleapis.com` and HMAC keys), as are the
-formats other than Zarr and [GeoTIFF](#writing-geotiffs-and-cogs), whose outputs are local
+formats other than Zarr, [GeoTIFF](#writing-geotiffs-and-cogs) and [GeoParquet](#writing-geoparquet-files), whose outputs are local
 ([`terrio vsi copy`](cli.md#vsi) uploads them).
 
 ## STAC

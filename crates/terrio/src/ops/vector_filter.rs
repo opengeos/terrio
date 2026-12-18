@@ -797,6 +797,14 @@ pub fn write_vector_with_mode(layers: &[Layer], path: &str, options: &VectorWrit
     if mode == WriteMode::Create {
         return crate::write_vector(layers, path, options);
     }
+    // An object store takes whole GeoParquet files only (the other outputs are refused as before).
+    crate::dataset::ensure_vector_output(path, options.driver.or_else(|| crate::formats::VectorDriver::for_extension(path)))?;
+    if crate::vsi::Node::writable_prefix(path).is_some() {
+        return Err(crate::Error::Unsupported(format!(
+            "cannot write to '{}': an object is replaced whole, not appended to or updated",
+            crate::vfs::shown_local_path(path)
+        )));
+    }
     // Before looking for the file, which another append may be creating.
     #[cfg(fs)]
     let _lock = crate::update_lock::UpdateLock::beside(path)?;
