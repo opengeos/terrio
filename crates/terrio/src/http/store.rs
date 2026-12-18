@@ -612,7 +612,8 @@ fn write_request_with(
         }
         let response = match result {
             Ok(r) => r,
-            Err(e) if attempt < options.max_retry && transient(&e) => {
+            // Not a request the enclosing parallel work cancelled: it would be sent after that work failed.
+            Err(e) if attempt < options.max_retry && transient(&e) && !super::cancelled() => {
                 std::thread::sleep(options.retry_delay.saturating_mul(1 << attempt.min(16)));
                 attempt += 1;
                 continue;
@@ -793,6 +794,10 @@ const MAX_PARTS: u64 = 10_000;
 const PARTS_AT_ONCE: u64 = 8;
 const PARTS_HELD: u64 = 256 << 20;
 
+/// How long the answer to a part that was sent is awaited once the upload has failed, or a fork or an
+/// outer operation has cancelled it, so that its abort follows the part.
+const PART_ANSWER_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// [`put_if`] of a local file, in parts sent at once when it is larger than two of them: a connection
 /// to a store is slower than the network of a machine near it.
 pub(crate) fn put_file(remote: &Remote, path: &Path, only_new: bool) -> Result<()> {
@@ -855,7 +860,8 @@ fn put_parts(remote: &Remote, path: &Path, only_new: bool, part_size: u64) -> Re
         let query = if s3 { format!("?partNumber={number}&{upload}") } else { format!("?comp=block&blockid={}", block(number)) };
         // Answered even when another part has failed: the workers stop taking parts then, but a part
         // already sent arrives before the abort, which would leave one that arrived later in the store.
-        let reply = super::uncancelled(|| request("PUT", &query, &version(), Payload::Bytes(bytes), Accept::Success))?;
+        let put = || request("PUT", &query, &version(), Payload::Bytes(bytes), Accept::Success);
+        let reply = super::answered_within(PART_ANSWER_GRACE, put)?;
         if s3 && reply.etag.is_none() {
             return Err(Error::Http("the store gave no entity tag for a part of an upload".into()));
         }
@@ -1302,6 +1308,39 @@ mod tests {
         reader.read_exact(&mut body).unwrap();
         write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
         (path, headers, body)
+    }
+
+    /// A write whose parallel work is cancelled is still answered within the grace it is given, and
+    /// fails at its end when the answer takes longer. It is sent once either way.
+    #[test]
+    fn a_cancelled_write_is_answered_within_its_grace() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        for (delay, answered) in [(Duration::from_millis(300), true), (Duration::from_secs(8), false)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let remote = Remote::Url(format!("http://{}/a", listener.local_addr().unwrap()));
+            let sent = Arc::new(AtomicUsize::new(0));
+            let counted = sent.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(delay);
+                        reply(stream, 200, "")
+                    });
+                }
+            });
+            let _scope = crate::http::ReadCancellation::capture_with(Arc::new(AtomicBool::new(true))).enter();
+            let started = std::time::Instant::now();
+            let options = [("GDAL_HTTP_MAX_RETRY", "2"), ("GDAL_HTTP_RETRY_DELAY", "0")];
+            let written = crate::config::with_options(&options, || {
+                crate::http::answered_within(Duration::from_secs(2), || {
+                    write_request_with("PUT", &remote, "", &[], Payload::Bytes(vec![7; 10]), Accept::Success, (None, None), &[])
+                })
+            });
+            assert_eq!(written.is_ok(), answered, "{delay:?}: {:?}", written.err());
+            assert!(started.elapsed() < Duration::from_secs(5), "{delay:?}: waited {:?}", started.elapsed());
+            assert_eq!(sent.load(Ordering::SeqCst), 1, "{delay:?}");
+        }
     }
 
     #[test]
