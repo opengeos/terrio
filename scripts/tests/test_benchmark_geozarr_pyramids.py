@@ -221,3 +221,32 @@ def test_a_kill_is_a_memory_cap_only_when_the_journal_says_so():
 def test_a_phase_is_timed_to_the_end_of_its_process_not_to_the_next_sample():
     r = bench.run_tree(["true"], {}, None, None)
     assert r["rc"] == 0 and r["wall_s"] < 0.09  # the sampler waits 0.1 s between reads
+
+
+def test_oom_kill_is_found_in_the_journal_wording_of_each_systemd():
+    v257 = "run-p1-i2.scope: A process of this unit has been killed by the OOM killer.\nrun-p1-i2.scope: Failed with result 'oom-kill'.\n"
+    v262 = "run-p1-i2.scope: The kernel OOM killer killed some processes in this unit.\nrun-p1-i2.scope: Failed with result 'oom-kill'.\n"
+    assert bench.oom_in_journal(v257) and bench.oom_in_journal(v262)
+    assert bench.oom_in_journal("run-p1-i2.scope: The kernel OOM killer killed some processes in this unit.\n")
+    assert bench.oom_in_journal("run-p1-i2.scope: Failed with result 'oom-kill'.\n")
+    assert not bench.oom_in_journal("run-p1-i2.scope: Consumed 117ms CPU time.\n") and not bench.oom_in_journal("")
+
+
+def test_the_versions_row_is_printed_and_old_files_without_it_still_render(tmp_path, capsys):
+    import types
+
+    args = types.SimpleNamespace(terrio="/no/such/terrio", gdal_bin=None, python=sys.executable, threads=1)
+    env = bench.environment(args)
+    assert env["kind"] == "env" and env["terrio"] == "not installed"
+    assert set(bench.PEERS) <= set(env) and env["zarr"] != "not installed"
+    results = tmp_path / "r.jsonl"
+    bench.record_environment(results, env)
+    bench.record_environment(results, env)  # the same versions are not written twice
+    assert [json.loads(x) for x in results.read_text().splitlines()] == [env]
+    run = {"kind": "run", "case": "dem", "writer": "terrio", "round": 0, "size": 64, "dtype": "float32", "threads": 1, "resampling": "average", "wall_s": 1.0,
+           "phase_s": [1.0], "cpu_s": 1.0, "peak_mib": 1.0, "size_mib": 1.0, "objects": 1, "rc": 0}
+    bench.print_report([env, run])
+    text = capsys.readouterr().out
+    assert text.startswith("versions: terrio not installed") and "zarr " in text and "| terrio | 1 |" in text
+    bench.print_report([run])
+    assert "versions:" not in capsys.readouterr().out

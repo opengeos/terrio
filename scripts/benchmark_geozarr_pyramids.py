@@ -183,6 +183,8 @@ def print_report(rows: list[dict], file=None) -> None:
         file: Where to print, standard output by default.
     """
     out = file or sys.stdout
+    for e in (r for r in rows if r.get("kind") == "env"):
+        print("versions: " + ", ".join(f"{k} {v}" for k, v in e.items() if k != "kind"), file=out)
     for case, setup in dict.fromkeys((r["case"], setup_of(r)) for r in rows if "case" in r):
         s = [d for d in summarize(rows) if d["case"] == case and d["setup"] == setup]
         label = ", ".join(f"{k} {v}" for k, v in zip(SETUP, setup, strict=True) if v is not None)
@@ -534,6 +536,21 @@ def run_tree(cmd: list[str], env: dict, cpus: str | None, memory_limit: str | No
     return {"wall_s": wall, "cpu_s": cpu, "peak_bytes": peak, "rc": p.returncode, "stderr": tail, "oom_killed": bool(memory_limit) and p.returncode in (-9, 137) and oom_killed(unit + ".scope")}
 
 
+OOM_LINES = ("killed by the OOM killer", "OOM killer killed", "result 'oom-kill'")  # systemd 257 and 262 word it differently
+
+
+def oom_in_journal(text: str) -> bool:
+    """Whether a unit's journal says the kernel killed it for its memory cap.
+
+    Args:
+        text: The unit's journal lines.
+
+    Returns:
+        True when a line of any systemd wording reports an OOM kill.
+    """
+    return any(m in text for m in OOM_LINES)
+
+
 def oom_killed(unit: str) -> bool:
     """Whether systemd's journal says the kernel killed a process of a scope for its memory cap.
 
@@ -543,14 +560,14 @@ def oom_killed(unit: str) -> bool:
         unit: The scope's name, such as `geozarr_bench_12_3.scope`.
 
     Returns:
-        True when the journal holds "killed by the OOM killer" for the unit; False when it does not or cannot be read.
+        True when the journal holds an OOM kill line (`oom_in_journal`) for the unit; False when it does not or cannot be read.
     """
     for _ in range(10):  # the journal can be a moment behind the exit
         try:
             r = subprocess.run(["journalctl", "--user", "-u", unit, "--no-pager", "-o", "cat"], capture_output=True, text=True, timeout=10)
         except (OSError, subprocess.TimeoutExpired):
             return False
-        if "killed by the OOM killer" in r.stdout:
+        if oom_in_journal(r.stdout):
             return True
         time.sleep(0.1)
     return False
@@ -750,6 +767,65 @@ class Case:
         self.itemsize = np.dtype(self.dtype).itemsize
         self.factors = level_factors(tuple(self.shape[-2:]))
         self.resampling = args.resampling
+
+
+PEERS = ("terrazarr", "topozarr", "eopf_geozarr", "xarray", "zarr", "dask")
+
+
+def environment(args: argparse.Namespace) -> dict:
+    """The versions of what a run times: terrio, GDAL and the Python packages of `--python`.
+
+    Args:
+        args: The parsed command line.
+
+    Returns:
+        A row of kind `env` with a version text for each, `not installed` when it is missing.
+    """
+    def first(cmd: list[str]) -> str:
+        lines = out_lines(cmd, args)
+        return lines[0] if lines else "not installed"
+
+    code = "import importlib.metadata as m\nfor n in %r:\n    try: print(n, m.version(n.replace('_', '-')))\n    except m.PackageNotFoundError: print(n, 'not installed')" % (PEERS,)
+    py = {}
+    for line in out_lines([*shlex.split(args.python), "-c", code], args):
+        name, _, v = line.partition(" ")
+        py[name] = v
+    return {"kind": "env", "terrio": first([args.terrio, "--version"]), "gdal": first([shutil.which("gdal_translate", path=args.gdal_bin) or "gdal_translate", "--version"]),
+            **{n: py.get(n, "not installed") for n in PEERS}}
+
+
+def record_environment(results: Path, env: dict) -> dict:
+    """Append the versions row to a results file, once: not again when the file already holds the same row.
+
+    Args:
+        results: The results file.
+        env: The row of `environment`.
+
+    Returns:
+        The row.
+    """
+    held = [json.loads(x) for x in results.read_text().splitlines() if x.strip()] if results.exists() else []
+    if env not in held:
+        with open(results, "a") as f:
+            f.write(json.dumps(env) + "\n")
+    return env
+
+
+def out_lines(cmd: list[str], args: argparse.Namespace) -> list[str]:
+    """The output lines of a command, none when it cannot run.
+
+    Args:
+        cmd: The command.
+        args: The parsed command line.
+
+    Returns:
+        The lines of its standard output.
+    """
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env={**os.environ, **tool_env(args)})
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return r.stdout.splitlines() if r.returncode == 0 else []
 
 
 def tool_env(args: argparse.Namespace) -> dict:
@@ -1221,7 +1297,7 @@ def run_benchmark(args: argparse.Namespace) -> None:
     """
     d = Path(args.dir)
     results = Path(args.json or d / "results.jsonl")
-    rows: list[dict] = []
+    rows: list[dict] = [record_environment(results, environment(args))]
     for case_name in args.case:
         store = d / input_name(case_name, case_size(case_name, args.size), args.dtype)
         if not store.exists():

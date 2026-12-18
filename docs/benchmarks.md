@@ -1513,8 +1513,9 @@ python -m pytest -q scripts/tests/test_benchmark_geozarr_pyramids.py
 `fixtures` needs GDAL's command-line tools and, in the interpreter that runs the script, NumPy,
 zarr-python 3, xarray, Dask and rioxarray (it writes each store beside its final name and renames it
 when complete). `--memory-limit` needs `systemd-run --user` and cgroup v2; a writer is reported as
-having hit the cap only when the scope's `memory.events` counted a kill while it was sampled, and
-otherwise as killed with its exit status. `run` also needs, in that interpreter, NumPy and zarr-python
+having hit the cap only when the journal of the scope records a kill by the OOM killer (systemd's
+wording differs between versions; the script matches the ones seen in 257 and 262), and otherwise as
+killed with its exit status. `run` also needs, in that interpreter, NumPy and zarr-python
 for the checks, and takes the interpreter's other packages from `--python`. `run` needs terrio's command-line binary
 (`--terrio`, `TERRIO_BIN` or `target/release/terrio`); every other writer is optional and skipped
 with the reason when its program or package is missing (`--python` names the interpreter that
@@ -1532,7 +1533,9 @@ the process tree, and memory the largest sum of the tree's proportional set size
 0.1 s (Linux; a shorter peak can be missed, and the sampler's reads of `/proc` take a little CPU from the writer). With `--memory-limit`, each writer runs in a systemd
 scope with that cap, and a writer that reaches it is reported as such. Timings share the machine
 with whatever else runs (`load` is recorded in each row); `--wait-idle rustc` waits for no
-compiler. The wall time of a phase ends when its process ends, not at the next memory sample.
+compiler. The versions of terrio, GDAL, terrazarr, topozarr, eopf-geozarr, xarray, zarr-python and Dask
+(`not installed` for a missing one) are recorded in the results file, in a row of kind `env`, and
+printed by `report`. The wall time of a phase ends when its process ends, not at the next memory sample.
 
 The last round's store of each writer is checked once: its levels and layout from `zarr.json`
 files, the base level against the input value for value, each overview against a 2×2 resampling,
