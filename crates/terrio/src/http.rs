@@ -2922,11 +2922,10 @@ pub(crate) fn request_response(
     let (name, sent) = (stats_name_of(&Remote::Url(asked.to_string())), body.map_or(0, |b| b.len() as u64));
     let mut url = url.to_string();
     let (mut redirects, mut attempt) = (0, 0);
-    let backoff = |attempt: &mut u32| {
-        std::thread::sleep(options.retry_delay.saturating_mul(1 << (*attempt).min(16)));
-        *attempt += 1;
-    };
     loop {
+        if cancelled() {
+            return Err(Error::Http(format!("{}: request cancelled", redact(&url))));
+        }
         let extra: &[(String, String)] = if crate::vfs::url_origin(&url) == first_origin { headers } else { &[] };
         let accept = extra
             .iter()
@@ -2963,9 +2962,15 @@ pub(crate) fn request_response(
         }
         let response = match result {
             Ok(r) => r,
-            Err(e) if attempt < options.max_retry && transient(&e) => {
+            // Not a request the enclosing parallel work cancelled: it would be sent after that work failed.
+            Err(e) if attempt < options.max_retry && transient(&e) && !cancelled() => {
                 retry_warning(0, &url, options.retry_delay, attempt);
-                backoff(&mut attempt);
+                sleep_unless_cancelled(options.retry_delay.saturating_mul(1 << attempt.min(16)));
+                // Cancelled while backing off: the request is not sent again.
+                if cancelled() {
+                    return Err(http_error(&url, e));
+                }
+                attempt += 1;
                 continue;
             }
             Err(e) => return Err(http_error(&url, e)),
@@ -2973,7 +2978,10 @@ pub(crate) fn request_response(
         let status = response.status().as_u16();
         // A POST follows only 307 and 308, which keep the method and body.
         let follows = if body.is_some() { matches!(status, 307 | 308) } else { matches!(status, 301..=303 | 307 | 308) };
-        if follows && let Some(location) = response.headers().get("location").and_then(|v| v.to_str().ok()) {
+        if follows
+            && !cancelled()
+            && let Some(location) = response.headers().get("location").and_then(|v| v.to_str().ok())
+        {
             redirects += 1;
             if redirects > MAX_REDIRECTS {
                 return Err(Error::Http(format!("{}: too many redirects", redact(&url))));
@@ -2993,22 +3001,27 @@ pub(crate) fn request_response(
                 redact(to)
             )));
         }
-        if matches!(status, 429 | 500 | 502 | 503 | 504) && attempt < options.max_retry {
+        if matches!(status, 429 | 500 | 502 | 503 | 504) && attempt < options.max_retry && !cancelled() {
             // A rate limit's `Retry-After` (seconds or a date, at most a minute), else the backoff.
             let retry_after = response.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(retry_after_seconds);
-            record_discarded(asked, &name, response, sent);
-            match retry_after {
+            let delay = match retry_after {
                 Some(secs) => {
-                    retry_warning(status, &url, Duration::from_secs(secs.min(60)), 0);
-                    std::thread::sleep(std::time::Duration::from_secs(secs.min(60)));
-                    attempt += 1;
+                    let delay = Duration::from_secs(secs.min(60));
+                    retry_warning(status, &url, delay, 0);
+                    delay
                 }
                 None => {
                     retry_warning(status, &url, options.retry_delay, attempt);
-                    backoff(&mut attempt)
+                    options.retry_delay.saturating_mul(1 << attempt.min(16))
                 }
+            };
+            sleep_unless_cancelled(delay);
+            // Cancelled while backing off: this answer is the result, and the request is not sent again.
+            if !cancelled() {
+                record_discarded(asked, &name, response, sent);
+                attempt += 1;
+                continue;
             }
-            continue;
         }
         let mut data = Vec::new();
         let read = response.into_body().into_reader().take(cap.saturating_add(1)).read_to_end(&mut data);
@@ -11618,5 +11631,104 @@ pub(crate) mod tests {
         r2.read_to_end(&mut fresh).unwrap();
         assert_eq!(fresh, vec![b'B'; 16 * 1024]);
         assert_eq!(hits.load(Ordering::SeqCst), 3);
+    }
+
+    /// A `request_response` answered 503/429, or whose connection closes unanswered, is not sent
+    /// again when its work is cancelled while it backs off: the answer or error is its result as
+    /// soon as it is cancelled.
+    #[test]
+    fn a_request_cancelled_while_it_backs_off_is_not_sent_again() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        for status in [503u16, 429, 0] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/item", listener.local_addr().unwrap());
+            let sent = Arc::new(AtomicUsize::new(0));
+            let counted = sent.clone();
+            std::thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    let mut line = String::new();
+                    let _ = BufReader::new(&stream).read_line(&mut line);
+                    match status {
+                        503 => {
+                            let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        }
+                        429 => {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let flag = Arc::new(AtomicBool::new(false));
+            let finished = Arc::new(AtomicBool::new(false));
+            let _scope = ReadCancellation::capture_with(flag.clone()).enter();
+            let cancel = std::thread::spawn({
+                let (flag, sent, finished) = (flag.clone(), sent.clone(), finished.clone());
+                move || {
+                    while sent.load(Ordering::SeqCst) == 0 && !finished.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                    flag.store(true, Ordering::SeqCst);
+                }
+            });
+
+            let options = [("GDAL_HTTP_MAX_RETRY", "3"), ("GDAL_HTTP_RETRY_DELAY", "30")];
+            let started = Instant::now();
+            let result = crate::config::with_options(&options, || request_response("GET", &url, None, &[], 1 << 20, Redirects::SameOrigin));
+            finished.store(true, Ordering::SeqCst);
+            cancel.join().unwrap();
+
+            let error = result.err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(status == 0 || error.contains(&status.to_string()), "status {status}: {error}");
+            assert_eq!(sent.load(Ordering::SeqCst), 1, "status {status}: {error}");
+            assert!(started.elapsed() < Duration::from_secs(5), "status {status}: waited {:?}", started.elapsed());
+        }
+    }
+
+    /// A cancelled `request_response` sends no request before starting and follows no redirect.
+    #[test]
+    fn a_cancelled_request_does_not_start_or_follow_a_redirect() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sent = Arc::new(AtomicUsize::new(0));
+        let flag = Arc::new(AtomicBool::new(true));
+
+        let counted = sent.clone();
+        let cancel_on_hit = flag.clone();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let mut line = String::new();
+                let _ = BufReader::new(&stream).read_line(&mut line);
+                cancel_on_hit.store(true, Ordering::SeqCst);
+                let _ = stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+
+        let _scope = ReadCancellation::capture_with(flag.clone()).enter();
+        let url = format!("http://{addr}/start");
+
+        // Already cancelled before sending: zero requests.
+        let err = request_response("GET", &url, None, &[], 1 << 20, Redirects::SameOrigin).err().unwrap();
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        assert_eq!(sent.load(Ordering::SeqCst), 0);
+
+        // Cancelled while receiving a 302: the redirect is not followed.
+        flag.store(false, Ordering::SeqCst);
+        let err = request_response("GET", &url, None, &[], 1 << 20, Redirects::SameOrigin).err().unwrap();
+        assert!(err.to_string().contains("302"), "{err}");
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
     }
 }
