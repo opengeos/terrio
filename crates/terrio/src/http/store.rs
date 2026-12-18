@@ -651,7 +651,7 @@ fn write_request_with(
             url = next;
             continue;
         }
-        if matches!(status, 429 | 500 | 502 | 503 | 504) && attempt < options.max_retry {
+        if matches!(status, 429 | 500 | 502 | 503 | 504) && attempt < options.max_retry && !super::cancelled() {
             super::record_discarded(&counted, &name, response, length);
             std::thread::sleep(options.retry_delay.saturating_mul(1 << attempt.min(16)));
             attempt += 1;
@@ -850,6 +850,10 @@ fn put_parts(remote: &Remote, path: &Path, only_new: bool, part_size: u64) -> Re
     // Sends a part, and returns its entity tag, which S3 gives.
     let send = |index: u64| -> Result<Option<String>> {
         use std::io::{Seek, SeekFrom};
+        // No part is started once an enclosing operation or a fork has cancelled the upload.
+        if super::cancelled() {
+            return Err(Error::Io(std::io::Error::other("the upload in parts was cancelled")));
+        }
         let (start, number) = (index * part_size, index + 1);
         let size = part_size.min(len - start);
         let mut bytes = Vec::with_capacity(size as usize);
@@ -900,7 +904,9 @@ fn put_parts(remote: &Remote, path: &Path, only_new: bool, part_size: u64) -> Re
         Ok(())
     };
     complete().map_err(|e| {
-        if s3 && let Err(abort) = request("DELETE", &format!("?{upload}"), &[], Payload::Empty, Accept::Missing) {
+        // Sent even when an enclosing operation or a fork has cancelled the upload, as its parts were.
+        let abort = || request("DELETE", &format!("?{upload}"), &[], Payload::Empty, Accept::Missing);
+        if s3 && let Err(abort) = super::answered_within(PART_ANSWER_GRACE, abort) {
             crate::warnings::warn(format!("the parts of a failed upload were not removed, and the store may bill them: {abort}"));
         }
         exists_hint(e, only_new)
@@ -1217,28 +1223,61 @@ mod part_tests {
 
     /// An upload in parts that fails keeps the object: a part that is refused, a file that is there
     /// and only new ones are written, and an error after the status. No part is left in S3, not even
-    /// one that was being sent when another was refused, and that the store took after the refusal.
+    /// one that was being sent when another was refused, and that the store took after the refusal,
+    /// nor when an enclosing operation had cancelled the upload. A part answered 503 after the refusal
+    /// is not sent again.
     #[test]
     fn a_failed_upload_in_parts_keeps_the_object() {
         each(|bucket, remote| {
             let file = file(20_001);
             let s3 = matches!(remote, Remote::S3(_));
             let part = if s3 { "partNumber=7" } else { "comp=block&blockid=" };
-            for case in ["refused", "exists", "incomplete"] {
+            let busy = format!("{PATH}?partNumber=3&uploadId=id%2F1");
+            for case in ["refused", "cancelled", "exists", "incomplete"] {
                 if case == "incomplete" && !s3 {
                     continue;
                 }
+                let refused = case == "refused";
                 {
                     let mut b = bucket.lock().unwrap();
                     b.objects.insert(PATH.into(), b"old".to_vec());
-                    b.refused = (case == "refused").then(|| format!("{PATH}?{part}")).into_iter().collect();
+                    b.refused = refused.then(|| format!("{PATH}?{part}")).into_iter().collect();
                     b.incomplete = case == "incomplete";
-                    // The other parts sent with the refused one arrive after its refusal.
-                    b.upload_time = std::time::Duration::from_millis(if case == "refused" { 300 } else { 0 });
+                    // The other parts sent with the refused one arrive after its refusal, one of them busy.
+                    b.upload_time = std::time::Duration::from_millis(if refused {
+                        300
+                    } else if case == "cancelled" {
+                        100
+                    } else {
+                        0
+                    });
+                    b.busy = (case == "refused").then(|| busy.clone()).into_iter().collect();
+                    b.requests.clear();
                 }
-                let error = put_parts(remote, file.path(), case == "exists", 1000).unwrap_err().to_string();
+                // Cancelled by an enclosing operation once the upload has started and its first parts are sent.
+                let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let error = std::thread::scope(|scope| {
+                    if case == "cancelled" {
+                        scope.spawn(|| {
+                            let started = |b: &crate::drivers::zarr::remote_tests::Bucket| {
+                                b.requests.iter().any(|(_, target)| target.contains("partNumber=") || target.contains("blockid="))
+                            };
+                            while !started(&bucket.lock().unwrap()) {
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                            }
+                            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        });
+                    }
+                    // On this thread, which has the options that name the store.
+                    let _scope = crate::http::ReadCancellation::capture_with(flag.clone()).enter();
+                    crate::warnings::capture(|| put_parts(remote, file.path(), case == "exists", 1000))
+                });
+                let (error, warnings) = (error.0.unwrap_err().to_string(), error.1);
+                // The abort is answered, the enclosing cancellation notwithstanding.
+                assert!(!warnings.iter().any(|w| w.contains("not removed")), "{case}: {warnings:?}");
                 let expected = match case {
                     "refused" => "403",
+                    "cancelled" => "cancelled",
                     "exists" => "allow overwriting",
                     _ => "InternalError",
                 };
@@ -1248,7 +1287,10 @@ mod part_tests {
                 std::thread::sleep(time * 2);
                 let b = bucket.lock().unwrap();
                 assert_eq!(b.objects[PATH], b"old", "{case}");
-                assert!(!s3 || b.parts.is_empty(), "{case}");
+                assert!(!s3 || b.parts.is_empty(), "{case}: {:?}", b.requests);
+                if s3 && case == "refused" {
+                    assert_eq!(b.requests.iter().filter(|(_, target)| *target == busy).count(), 1, "{:?}", b.requests);
+                }
             }
         });
     }
