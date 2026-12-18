@@ -467,7 +467,8 @@ def test_a_store_whose_rows_are_stored_south_first_is_refused(tmp_path):
     np.testing.assert_array_equal(zarr.open_group(path, mode="r")["d"][...], before)
 
 
-def test_a_text_fill_value_is_compared_with_the_arrays_nodata(tmp_path):
+@pytest.mark.parametrize("as_text", [True, False], ids=["NaN-text", "xarray-base64"])
+def test_a_text_fill_value_is_compared_with_the_arrays_nodata(tmp_path, as_text):
     import json
 
     ys = 4100000.0 - 30.0 * (np.arange(16) + 0.5)
@@ -482,7 +483,10 @@ def test_a_text_fill_value_is_compared_with_the_arrays_nodata(tmp_path):
     ds.to_zarr(str(path), zarr_format=3)
     document = path / "d" / "zarr.json"
     meta = json.loads(document.read_text())
-    meta["attributes"]["_FillValue"] = "NaN"
+    if as_text:
+        meta["attributes"]["_FillValue"] = "NaN"
+    else:
+        assert meta["attributes"]["_FillValue"] == "AAAAAAAA+H8="  # xarray's own text for NaN
     document.write_text(json.dumps(meta))
     part = da.isel(y=slice(0, 8), x=slice(0, 8)).terrio.write_nodata(-1.0)
     with pytest.raises(ValueError, match="nodata"):
