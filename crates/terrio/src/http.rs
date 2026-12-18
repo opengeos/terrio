@@ -33,7 +33,7 @@
 //! | `TERRIO_HTTP_USERAGENT` | `GDAL_HTTP_USERAGENT` | `terrio/VERSION` |
 //! | `TERRIO_HTTP_CAINFO` (PEM bundle added to Mozilla roots) | `GDAL_HTTP_CAINFO` | none |
 //! | `TERRIO_HTTP_UNSAFESSL=YES`: do not verify TLS certificates or hostnames (curl's `CURLOPT_SSL_VERIFYPEER=0` and `CURLOPT_SSL_VERIFYHOST=0`, which GDAL sets for it); takes precedence over a CA bundle, and its connections and cached bytes never share a pool or cache entry with verified ones | `GDAL_HTTP_UNSAFESSL` | off |
-//! | `TERRIO_HTTP_MULTIRANGE`: `PARALLEL` requests the byte runs of one read up to 8 at once; `SERIAL` one after another; `SINGLE_GET` (one multipart request in GDAL, not supported) as `SERIAL`; any other value is `PARALLEL` | `GDAL_HTTP_MULTIRANGE` | `PARALLEL`; unset (or another value), a remote GeoParquet file's runs are not split into pieces (each is one request) while the file's fastest response took 150 ms or more |
+//! | `TERRIO_HTTP_MULTIRANGE`: `PARALLEL` requests the byte runs of one read up to 8 at once (more when there are more runs, 24 over that in the whole process); `SERIAL` one after another; `SINGLE_GET` (one multipart request in GDAL, not supported) as `SERIAL`; any other value is `PARALLEL` | `GDAL_HTTP_MULTIRANGE` | `PARALLEL`; unset (or another value), a remote GeoParquet file's runs are not split into pieces (each is one request) while the file's fastest response took 150 ms or more |
 //! | `TERRIO_HTTP_LOG=YES`: print each request, and each new process-wide connection pool, to standard error | `CPL_CURL_VERBOSE` | off |
 //! | `TERRIO_JSON_MAX_SIZE` (bytes, `K`, `M` or `G` suffixes): the largest JSON document fetched whole | `CPL_JSON_MAX_SIZE` | 100 MB |
 //!
@@ -3730,10 +3730,50 @@ impl std::fmt::Debug for RangeReader {
     }
 }
 
-/// The most requests a parallel fetch has in flight at once.
+/// The requests a parallel fetch has in flight at once, and the pieces its long runs are split
+/// into; a fetch of more runs takes some of [`EXTRA_RUNS`] too.
 // ponytail: a thread per request slot, spawned per fetch; a pool of request threads if spawning
 // ever shows next to a request's latency
 const PARALLEL_RUNS: usize = 8;
+
+/// The requests that the fetches of more than [`PARALLEL_RUNS`] runs (a window of a band-separate
+/// image: the rows of tiles of each band) have in flight beyond those, all fetches of the process
+/// together: many readers at once already fill the link, and each request holds a connection.
+const EXTRA_RUNS: usize = 24;
+
+/// How many of [`EXTRA_RUNS`] are taken.
+static EXTRA_TAKEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Some of [`EXTRA_RUNS`], given back when dropped.
+struct ExtraRuns(usize);
+
+impl ExtraRuns {
+    /// Takes `wanted` of them, or as many as are left.
+    fn take(wanted: usize) -> Self {
+        let mut taken = EXTRA_TAKEN.load(Ordering::SeqCst);
+        loop {
+            let got = wanted.min(EXTRA_RUNS - taken);
+            match EXTRA_TAKEN.compare_exchange_weak(taken, taken + got, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return Self(got),
+                Err(now) => taken = now,
+            }
+        }
+    }
+
+    /// Gives back those beyond `most`.
+    fn keep(&mut self, most: usize) {
+        if self.0 > most {
+            EXTRA_TAKEN.fetch_sub(self.0 - most, Ordering::SeqCst);
+            self.0 = most;
+        }
+    }
+}
+
+impl Drop for ExtraRuns {
+    fn drop(&mut self) {
+        EXTRA_TAKEN.fetch_sub(self.0, Ordering::SeqCst);
+    }
+}
 
 /// The least each piece of a run holds when the run is split into requests fetched in parallel
 /// (see [`Shared::fetch_blocks`]), so that a run shorter than twice this stays one request:
@@ -3827,6 +3867,12 @@ impl RequestWindow {
             state.closed = true;
         }
         drop(state);
+        self.changed.notify_all();
+    }
+
+    /// Lets `more` requests be in flight too.
+    fn widen(&self, more: usize) {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).places += more;
         self.changed.notify_all();
     }
 
@@ -4920,8 +4966,10 @@ impl Shared {
         // whole is left to them. Any other run is fetched here whole, as without them, so that
         // sharing never splits a request in two (scattered reads, such as many threads' pages,
         // would otherwise send more and shorter requests, and wait between them). Only the runs
-        // whose requests go out at once (the first PARALLEL_RUNS, or one) are claimed: a reader waits
-        // only for requests under way, never for runs queued behind another reader's.
+        // whose requests surely go out at once (the first PARALLEL_RUNS, or one) are claimed: a
+        // reader waits only for requests under way, never for runs queued behind another reader's.
+        // The runs a fetch sends with places of EXTRA_RUNS are not claimed, as whether it gets any
+        // is known only once it starts: another reader may request them too.
         let mut runs = Vec::new();
         let mut start = 0;
         while start < blocks.len() {
@@ -5052,12 +5100,13 @@ impl Shared {
         Ok(())
     }
 
-    /// Fetches `runs` with up to [`PARALLEL_RUNS`] requests in flight, each sent by a thread of
-    /// its own through a copy of the client (and a connection of the shared pool), with the
-    /// caller's options and STAC asset policy. A new request starts as soon as one is answered, so
-    /// a slow response holds up its own run, not the requests after it; the runs are stored in
-    /// order, each as soon as it and the runs before it are in. Responses wait for those before
-    /// them outside the cache: a fetch's runs hold at most one batch of
+    /// Fetches `runs` with up to [`PARALLEL_RUNS`] requests in flight, and those of [`EXTRA_RUNS`]
+    /// it gets when there are more runs, each sent by a thread of its own through a copy of the
+    /// client (and a connection of the shared pool), with the caller's options and STAC asset
+    /// policy. A new request starts as soon as one is answered, so a slow response holds up its
+    /// own run, not the requests after it; the runs are stored in order, each as soon as it and
+    /// the runs before it are in. Responses wait for those before them outside the cache: a
+    /// fetch's runs hold at most one batch of
     /// [`Shared::fetch_planned`] (the cache's room left, or half the cache), so the cache holds
     /// at most its size and a half while they are stored.
     ///
@@ -5080,9 +5129,11 @@ impl Shared {
             }
             // Also cover the caller if the OS refuses every worker and we fall back to serial.
             let _cancellation = cancellation.enter();
+            let mut extra = ExtraRuns::take(requests.len().saturating_sub(PARALLEL_RUNS));
+            window.widen(extra.0);
             std::thread::scope(|scope| {
                 let mut threads = 0;
-                for _ in 0..PARALLEL_RUNS.min(requests.len()) {
+                for _ in 0..(PARALLEL_RUNS + extra.0).min(requests.len()) {
                     let (sender, window, context, requests, cancellation) = (sender.clone(), &window, &context, &requests, &cancellation);
                     let mut client = self.client.clone();
                     client.cancel = Some(window.cancel.clone());
@@ -5108,6 +5159,9 @@ impl Shared {
                     threads += usize::from(spawned.is_ok());
                 }
                 drop(sender);
+                // The places of threads the OS refused go back to the other fetches, all of them
+                // when this one falls back to serial.
+                extra.keep(threads.saturating_sub(PARALLEL_RUNS));
                 if threads == 0 {
                     return self.fetch_runs_serially(runs);
                 }
@@ -7058,6 +7112,14 @@ pub(crate) mod tests {
         (0..n).map(|i| ((4 + 8 * i) * 4096, 100)).collect()
     }
 
+    /// More separate runs than one fetch ever has in flight.
+    const MANY_RUNS: u64 = (PARALLEL_RUNS + EXTRA_RUNS) as u64 + 1;
+
+    /// A file that holds [`MANY_RUNS`] separate runs.
+    fn many_runs_data() -> Vec<u8> {
+        (0..2u32 << 20).map(|i| (i * 7 % 251) as u8).collect()
+    }
+
     #[test]
     fn parallel_range_requests_check_consent_with_the_callers_options() {
         // A credentialed asset's file: each request checks consent, which the caller's scope
@@ -7096,11 +7158,11 @@ pub(crate) mod tests {
 
     #[test]
     fn a_failed_run_ends_the_prefetch_with_no_request_left() {
-        // The first of nine runs fails at once; the others sent answer a retryable 503 a little
-        // later, and the ninth waits for a place. The error comes back once the requests in flight
-        // are abandoned: none of them is retried, and the ninth is never sent.
-        let data = test_data();
-        let runs = separate_runs(9);
+        // The first of more runs than places fails at once; the others sent answer a retryable 503 a
+        // little later, and the last waits for a place. The error comes back once the requests in
+        // flight are abandoned: none of them is retried, and the last is never sent.
+        let data = many_runs_data();
+        let runs = separate_runs(MANY_RUNS);
         let failed = runs[0].0 as usize;
         let (url, gate) = serve_gated(data, move |first, _| match first {
             0 => 206,
@@ -7110,21 +7172,20 @@ pub(crate) mod tests {
                 503
             }
         });
-        let opts = HttpOptions { max_retry: 5, retry_delay: Duration::from_millis(50), ..options() };
+        let opts = HttpOptions { max_retry: 5, retry_delay: Duration::from_millis(50), cache_size: 8 << 20, ..options() };
         let r = RangeReader::open_with(&Remote::Url(url), opts).unwrap();
         assert!(r.prefetch(&runs).is_err());
         // Longer than the retries would wait.
         std::thread::sleep(Duration::from_millis(500));
-        // The threads that had not taken a request when the run failed take none (the eight
-        // places are not all taken on a loaded machine).
+        // The threads that had not taken a request when the run failed take none (the places
+        // are not all taken on a loaded machine).
         let asked = gate.ranges_asked();
         let mut once = asked.clone();
         once.sort_unstable();
         once.dedup();
         assert_eq!(once.len(), asked.len(), "no request retried: {asked:?}");
         assert!(asked.contains(&failed), "{asked:?}");
-        let first_eight: Vec<usize> = runs[..8].iter().map(|&(off, _)| off as usize).collect();
-        assert!(asked.iter().all(|first| first_eight.contains(first)), "none sent after the failure: {asked:?}");
+        assert!(!asked.contains(&(runs.last().unwrap().0 as usize)), "none sent after the failure: {asked:?}");
     }
 
     #[test]
@@ -7286,33 +7347,33 @@ pub(crate) mod tests {
 
     #[test]
     fn a_slow_run_does_not_hold_up_the_requests_after_it() {
-        // Nine runs, eight places: the first run is answered only once the ninth is asked, which
+        // A run more than the places: the first run is answered only once the last is asked, which
         // happens as soon as another run is answered, not once the first is stored.
-        let data = test_data();
-        let runs = separate_runs(9);
-        let (slow, ninth) = (runs[0].0 as usize, runs[8].0 as usize);
+        let data = many_runs_data();
+        let runs = separate_runs(MANY_RUNS);
+        let (slow, last) = (runs[0].0 as usize, runs.last().unwrap().0 as usize);
         let (url, gate) = serve_gated(data.clone(), move |first, gate| {
             if first == slow {
-                gate.wait_until(|seen| seen.firsts.contains(&ninth), Duration::from_secs(10));
+                gate.wait_until(|seen| seen.firsts.contains(&last), Duration::from_secs(10));
             }
             206
         });
-        let mut r = RangeReader::open_with(&Remote::Url(url), options()).unwrap();
+        let mut r = RangeReader::open_with(&Remote::Url(url), HttpOptions { cache_size: 8 << 20, ..options() }).unwrap();
         let started = std::time::Instant::now();
         r.prefetch(&runs).unwrap();
-        assert!(started.elapsed() < Duration::from_secs(5), "the ninth run waited for the first: {:?}", started.elapsed());
-        assert_eq!(gate.ranges_asked().len(), 9);
-        assert_eq!(read_range(&mut r, runs[8].0, 100), data[runs[8].0 as usize..runs[8].0 as usize + 100]);
+        assert!(started.elapsed() < Duration::from_secs(5), "the last run waited for the first: {:?}", started.elapsed());
+        assert_eq!(gate.ranges_asked().len(), runs.len());
+        assert_eq!(read_range(&mut r, last as u64, 100), data[last..last + 100]);
     }
 
     #[test]
     fn a_failed_run_behind_a_slow_one_starts_no_other_request() {
-        // The fourth of nine runs fails at once (refused, or a range answered short) while the
-        // first is slow and the others answer a little later: no request starts after the
-        // failure, though the first is not stored yet.
+        // The fourth of more runs than places fails at once (refused, or a range answered short)
+        // while the first is slow and the others answer a little later: no request starts after
+        // the failure, though the first is not stored yet.
         for failure in [416, SHORT_206] {
-            let data = test_data();
-            let runs = separate_runs(9);
+            let data = many_runs_data();
+            let runs = separate_runs(MANY_RUNS);
             let (slow, failed) = (runs[0].0 as usize, runs[3].0 as usize);
             let (url, gate) = serve_gated(data, move |first, _| match first {
                 0 => 206,
@@ -7322,11 +7383,11 @@ pub(crate) mod tests {
                     206
                 }
             });
-            let r = RangeReader::open_with(&Remote::Url(url), options()).unwrap();
+            let r = RangeReader::open_with(&Remote::Url(url), HttpOptions { cache_size: 8 << 20, ..options() }).unwrap();
             assert!(r.prefetch(&runs).is_err(), "{failure}");
             let asked = gate.ranges_asked();
             assert!(asked.contains(&failed), "{failure}: {asked:?}");
-            assert!(!asked.contains(&(runs[8].0 as usize)), "{failure}: none sent after the failure: {asked:?}");
+            assert!(!asked.contains(&(runs.last().unwrap().0 as usize)), "{failure}: none sent after the failure: {asked:?}");
         }
     }
 
@@ -7740,28 +7801,50 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn prefetch_has_at_most_eight_requests_in_flight() {
-        // Nine runs: each request is held until eight are in flight, then until the ninth is sent
-        // (the open's request and nine others), for a further 300 ms at most. The ninth is sent
-        // only once a run is in, after the wait, with eight in flight until then.
-        let data = test_data();
-        let (url, gate) = serve_gated(data.clone(), |first, gate| {
+    /// The most requests a prefetch of `runs` separate runs of 4 KiB had in flight, each held until
+    /// `full` are and for 300 ms more, in which one too many would be sent. Its bytes are checked.
+    fn most_in_flight(runs: u64, full: usize) -> usize {
+        let data = many_runs_data();
+        let all = runs as usize + 1; // and the open's request
+        let (url, gate) = serve_gated(data.clone(), move |first, gate| {
             if first > 0 {
-                gate.wait_until(|seen| seen.most >= 8 || seen.firsts.len() >= 10, Duration::from_secs(10));
-                gate.wait_until(|seen| seen.firsts.len() >= 10, Duration::from_millis(300));
+                gate.wait_until(|seen| seen.most >= full || seen.firsts.len() >= all, Duration::from_secs(10));
+                gate.wait_until(|seen| seen.most > full || seen.firsts.len() >= all, Duration::from_millis(300));
             }
             206
         });
-        let mut r = RangeReader::open_with(&Remote::Url(url), options()).unwrap();
-        let runs = separate_runs(9);
+        let opts = HttpOptions { cache_size: 8 << 20, ..options() };
+        let mut r = RangeReader::open_with(&Remote::Url(url), opts).unwrap();
+        let runs = separate_runs(runs);
         r.prefetch(&runs).unwrap();
-        assert_eq!(gate.most(), PARALLEL_RUNS);
-        assert_eq!(gate.ranges_asked().len(), 9);
-        for (off, len) in runs {
+        for &(off, len) in &runs {
             assert_eq!(read_range(&mut r, off, len as usize), data[off as usize..(off + len) as usize]);
         }
-        assert_eq!(gate.ranges_asked().len(), 9, "the runs were all prefetched");
+        assert_eq!(gate.ranges_asked().len(), runs.len(), "the runs were all prefetched");
+        gate.most()
+    }
+
+    /// A prefetch of many runs has `EXTRA_RUNS` requests in flight beyond `PARALLEL_RUNS`, or
+    /// those that other fetches leave it, and gives them back. In a process of its own
+    /// (`par::alone`), as the fetches of other tests take some too.
+    #[test]
+    fn a_prefetch_of_many_runs_has_more_requests_in_flight() {
+        crate::par::alone(60, || {
+            let most = most_in_flight(MANY_RUNS, PARALLEL_RUNS + EXTRA_RUNS);
+            assert_eq!(most, PARALLEL_RUNS + EXTRA_RUNS);
+            let others = ExtraRuns::take(EXTRA_RUNS - 2);
+            assert_eq!(most_in_flight(MANY_RUNS, PARALLEL_RUNS + 2), PARALLEL_RUNS + 2);
+            let rest = ExtraRuns::take(EXTRA_RUNS);
+            assert_eq!(rest.0, 2, "the prefetch gave its own back");
+            assert_eq!(most_in_flight(9, PARALLEL_RUNS), PARALLEL_RUNS);
+            // Those a fetch cannot use, as when the OS refuses its threads, go back at once.
+            let mut others = others;
+            others.keep(1);
+            let freed = ExtraRuns::take(EXTRA_RUNS);
+            assert_eq!(freed.0, EXTRA_RUNS - 3, "only the kept one and the rest stay taken");
+            drop((others, rest, freed));
+            EXTRA_TAKEN.load(Ordering::SeqCst) == 0
+        });
     }
 
     /// A process under a memory limit of less than 1 GiB holds an eighth of it in the blocks of its
