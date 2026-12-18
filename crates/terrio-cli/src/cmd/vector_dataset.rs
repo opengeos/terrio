@@ -435,7 +435,8 @@ pub fn rename_layer(a: RenameLayerArgs) -> Result<()> {
 fn existing_output(path: &str, overwrite: bool) -> Result<()> {
     // An object is looked for in its store, also when the credentials cannot read it; not when it is replaced.
     if !overwrite && terrio::vsi::output_exists(path, None)? {
-        return Err(Error::InvalidArgument(format!("'{path}' already exists: give --overwrite to replace it")));
+        let shown = terrio::vfs::shown_local_path(path);
+        return Err(Error::InvalidArgument(format!("'{shown}' already exists: give --overwrite to replace it")));
     }
     Ok(())
 }

@@ -166,7 +166,7 @@ fn is_local_name(path: &str, depth: usize) -> bool {
 /// query or fragment that may hold its credentials. Local archive and subfile wrappers
 /// (`/vsizip/{/tmp/a.zip}/member?q`, `/vsisubfile/...`, `ept:///...`) keep literal local archive
 /// and member names while remote archive locations are redacted whole.
-pub(crate) fn shown_local_path(path: &str) -> std::borrow::Cow<'_, str> {
+pub fn shown_local_path(path: &str) -> std::borrow::Cow<'_, str> {
     if is_local_name(path, MAX_SUBFILE_DEPTH) && !wraps_location(path) { path.into() } else { crate::vsi::redact_diagnostic_location(path) }
 }
 

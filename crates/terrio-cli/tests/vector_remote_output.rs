@@ -40,9 +40,15 @@ fn write_only_store() -> (String, Puts) {
                 let mut words = head.split_whitespace();
                 let (method, path) = (words.next().unwrap(), words.next().unwrap());
                 let mut out = "";
+                let mut extra = "";
                 let status = if method == "PUT" {
                     puts.lock().unwrap().push((path.to_string(), body));
                     "200 OK"
+                } else if path.starts_with("/bucket/seen.parquet") {
+                    // An object that is there: its first byte, as a one-byte range asks.
+                    out = "x";
+                    extra = "Content-Range: bytes 0-0/1\r\n";
+                    "206 Partial Content"
                 } else if path.contains("list-type=2") {
                     out = "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>";
                     "200 OK"
@@ -50,7 +56,8 @@ fn write_only_store() -> (String, Puts) {
                     "403 Forbidden"
                 };
                 let mut stream = stream;
-                let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
+                let _ = write!(stream, "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
+                let _ = method;
             });
         }
     });
@@ -91,5 +98,23 @@ fn an_object_that_cannot_be_read_is_replaced_only_with_overwrite() {
         let done = terrio(&endpoint, &replacing);
         assert!(done.status.success(), "{replacing:?}: {}", String::from_utf8_lossy(&done.stderr));
         assert_eq!(puts.lock().unwrap().drain(..).count(), 1, "{replacing:?}");
+    }
+}
+
+/// The refusal to replace an existing output does not name the signed query of its URL.
+#[test]
+fn the_refusal_to_replace_an_object_does_not_name_its_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.geojson");
+    std::fs::write(&input, r#"{"type":"FeatureCollection","name":"zones","features":[{"type":"Feature","properties":{"a":1},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#).unwrap();
+    let input = input.to_str().unwrap();
+    let (endpoint, puts) = write_only_store();
+    let url = "s3://bucket/seen.parquet?sv=1&sig=SECRET";
+    for args in [vec!["rename-layer", input, url, "--output-layer", "sites"], vec!["edit", input, url, "--crs", "EPSG:4326"]] {
+        let refused = terrio(&endpoint, &args);
+        let error = String::from_utf8_lossy(&refused.stderr).into_owned();
+        assert!(!refused.status.success() && error.contains("already exists"), "{args:?}: {error}");
+        assert!(!error.contains("SECRET"), "{args:?}: {error}");
+        assert!(puts.lock().unwrap().is_empty(), "{args:?} sent an object");
     }
 }

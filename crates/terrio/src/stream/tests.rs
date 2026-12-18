@@ -3276,6 +3276,56 @@ mod remote_write {
         });
     }
 
+    /// The refusals of writers name the output without the userinfo, query or fragment that may hold its
+    /// credentials: a signed query, or a password.
+    #[test]
+    fn refusals_do_not_name_the_credentials_of_an_output() {
+        use crate::ops::pipeline::Pipeline;
+        use crate::ops::vector_schema::{CreateOptions, CreatedLayer, create};
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("in.geojson");
+        let source = source.to_str().unwrap();
+        crate::write_vector(std::slice::from_ref(&sample(5)), source, &Default::default()).unwrap();
+        let layer = || CreatedLayer { layer: Layer::new("sites"), spatial: false, z: false, m: false, fid: None };
+        with_bucket(|bucket| {
+            let endpoint = crate::config::get("AWS_S3_ENDPOINT").unwrap();
+            let azure = [("CPL_AZURE_ENDPOINT", endpoint.as_str()), ("AZURE_STORAGE_ACCOUNT", "account")];
+            let mut errors = Vec::new();
+            // An object that is there, named by a signed URL: it is found by the look of the writer.
+            crate::config::with_options(&azure, || {
+                crate::write_vector(std::slice::from_ref(&sample(2)), "az://container/seen.parquet", &Default::default()).unwrap();
+                assert_eq!(bucket.lock().unwrap().objects.len(), 1);
+                let signed = "az://container/seen.parquet?sv=1&sig=SECRET";
+                let tokens = ["read", source, "!", "write", signed].map(String::from);
+                errors.push(("pipeline", Pipeline::from_tokens(&tokens).unwrap().run().map(drop).unwrap_err().to_string()));
+                assert!(errors[0].1.contains("exists"), "{errors:?}");
+            });
+            // Names the writers refuse before they look.
+            for name in [
+                "https://user:PASSWORD@account.blob.core.windows.net/c/x.parquet?sv=1&sig=SECRET",
+                "https://account.blob.core.windows.net/c/x.parquet?sv=1&sig=SECRET#SECRET",
+                "s3://bucket/x.parquet?sv=1&sig=SECRET",
+            ] {
+                let append = crate::ops::vector_filter::WriteMode::Append;
+                let options = VectorWriteOptions { driver: Some(VectorDriver::Parquet), ..Default::default() };
+                let tokens = ["read", source, "!", "write", name, "--append"].map(String::from);
+                errors.extend([
+                    ("write_vector", crate::write_vector(std::slice::from_ref(&sample(2)), name, &options).unwrap_err().to_string()),
+                    (
+                        "write_vector_with_mode",
+                        crate::ops::vector_filter::write_vector_with_mode(&[sample(2)], name, &options, append).unwrap_err().to_string(),
+                    ),
+                    ("create", create(&[layer()], name, &CreateOptions::default()).unwrap_err().to_string()),
+                    ("pipeline", Pipeline::from_tokens(&tokens).unwrap().run().map(drop).unwrap_err().to_string()),
+                    ("convert", convert(source, name, &Default::default()).unwrap_err().to_string()),
+                ]);
+            }
+            for (writer, error) in &errors {
+                assert!(!error.contains("SECRET") && !error.contains("PASSWORD"), "{writer}: {error}");
+            }
+        });
+    }
+
     /// A write that fails, or is abandoned, leaves the object that was there, and no temporary file. A
     /// name that is no file, or an update in place, is refused before anything is sent, as is another
     /// format; a busy store is asked again.

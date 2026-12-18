@@ -87,6 +87,13 @@ def _write_only_store():
             self.reply(200)
 
         def do_GET(self):
+            if self.path.startswith("/bucket/dir/seen.parquet"):
+                # An object that is there: its first byte, as a one-byte range asks.
+                self.send_response(206)
+                self.send_header("Content-Range", "bytes 0-0/1")
+                self.send_header("Content-Length", "1")
+                self.end_headers()
+                return self.wfile.write(b"x") if self.command == "GET" else None
             if "list-type=2" in self.path:
                 body = b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
                 self.send_response(200)
@@ -119,4 +126,14 @@ def test_an_object_that_cannot_be_read_is_not_replaced_by_concat(tmp_path):
     with _write_only_store() as puts:
         with pytest.raises(terrio.TerrioError, match="cannot tell whether the file exists"):
             terrio.concat([str(source)], URL)
+        assert puts == []
+
+
+def test_the_refusal_to_replace_an_object_does_not_name_its_credentials(tmp_path):
+    source = tmp_path / "zones.geojson"
+    source.write_text(json.dumps(FEATURES))
+    with _write_only_store() as puts:
+        with pytest.raises(terrio.InvalidArgumentError, match="already exists") as refused:
+            terrio.concat([str(source)], "s3://bucket/dir/seen.parquet?sv=1&sig=SECRET")
+        assert "SECRET" not in str(refused.value)
         assert puts == []

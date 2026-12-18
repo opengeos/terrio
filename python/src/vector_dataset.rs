@@ -55,7 +55,8 @@ fn require_new_output(py: Python<'_>, dst: Option<&str>) -> PyResult<()> {
     if let Some(path) = dst
         && py.detach_result(|| terrio::vsi::output_exists(path, None)).py()?
     {
-        return Err(invalid(format!("'{path}' already exists: choose a new output path")));
+        let shown = terrio::vfs::shown_local_path(path);
+        return Err(invalid(format!("'{shown}' already exists: choose a new output path")));
     }
     Ok(())
 }

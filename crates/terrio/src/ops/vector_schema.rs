@@ -1251,7 +1251,8 @@ fn create_dataset(layers: &[CreatedLayer], path: &str, o: &CreateOptions) -> Res
         std::path::Path::new(path).exists()
     };
     if exists && !o.update && !o.overwrite {
-        return Err(Error::InvalidArgument(format!("'{path}' already exists: give overwrite (to replace it) or update (to add layers)")));
+        let shown = crate::vfs::shown_local_path(path);
+        return Err(Error::InvalidArgument(format!("'{shown}' already exists: give overwrite (to replace it) or update (to add layers)")));
     }
     for c in layers {
         if c.z || c.m {
