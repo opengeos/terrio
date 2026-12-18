@@ -345,8 +345,17 @@ impl FileDb {
     /// take, up to the budget: the read of a longer chain fetches the rest a budget at a time).
     /// Returns how many of the first pages that covers (at least one). Pages that cannot be read
     /// are left for the scan to report.
-    fn prefetch_scan(&self, pages: &[u32], budget: usize) -> Result<usize> {
-        self.prefetch(pages.iter().copied())?;
+    ///
+    /// The `extra` pages are fetched in the same request plan, to be read after it.
+    fn prefetch_scan(&self, pages: &[u32], extra: &[u32], budget: usize) -> Result<usize> {
+        // A failure of the extra pages must not hide the rows of `pages`: they are asked for alone,
+        // and the scan reports the extra pages' error when it reaches them.
+        if let Err(error) = self.prefetch(pages.iter().chain(extra).copied()) {
+            if extra.is_empty() {
+                return Err(error);
+            }
+            self.prefetch(pages.iter().copied())?;
+        }
         let (mut chains, mut held, mut covered) = (Vec::new(), 0, 0);
         for &n in pages {
             if let Ok(page) = self.page(n)
@@ -525,21 +534,13 @@ impl FileDb {
 
     /// A cursor over the rows of the table b-tree rooted at `root`, in rowid order.
     pub(crate) fn cursor(&self, root: u32) -> Cursor {
-        Cursor {
-            stack: vec![Level { pages: vec![root], next: 0, fetched: 0, children_fetched: 0 }],
-            visited: Some(PageSet::new(self.pages)),
-            pages_left: self.pages,
-        }
+        Cursor { stack: vec![Level::new(vec![root], 0)], visited: Some(PageSet::new(self.pages)), pages_left: self.pages, leaf_depth: None }
     }
 
     /// A bounded read-only record scan. The stack holds only the path to the current leaf.
     pub(crate) fn record_cursor(&self, root: u32) -> RecordCursor {
         RecordCursor {
-            tree: Cursor {
-                stack: vec![Level { pages: vec![root], next: 0, fetched: 0, children_fetched: 0 }],
-                visited: None,
-                pages_left: self.pages,
-            },
+            tree: Cursor { stack: vec![Level::new(vec![root], 0)], visited: None, pages_left: self.pages, leaf_depth: None },
             leaf: None,
             index: 0,
             previous: None,
@@ -713,6 +714,36 @@ pub(crate) struct Cursor {
     visited: Option<PageSet>,
     /// A bounded traversal caps page visits without keeping a dataset-sized visited set.
     pages_left: u64,
+    /// The depth (in levels from the root, which is 1) of the leaf pages, once one was reached or
+    /// looked at.
+    leaf_depth: Option<usize>,
+}
+
+/// The pages fetched with a window of `ahead` for the next one, from the next window's interior
+/// pages `extra`: those that lie within two budgets past the window's pages come with the pages
+/// between, as one range, scattered each is a request that waits for a place behind the data's;
+/// the others, kept as they are.
+fn fill_extra(mut extra: Vec<u32>, ahead: &[u32], budget: usize) -> Vec<u32> {
+    if let (Some(&from), Some(&to)) = (ahead.iter().max(), extra.iter().max())
+        && ahead.is_sorted()
+        && to > from
+        && ((to - from) as usize) <= 2 * budget
+    {
+        extra.retain(|&p| p <= from);
+        extra.extend(from + 1..=to);
+    }
+    extra
+}
+
+/// The longest level of interior pages whose pages the scan fetches all together, at its first.
+const SHORT_LEVEL: usize = 32;
+/// How many of the first pages of a longer level the scan fetches at its first.
+const PROBE_PAGES: usize = 8;
+
+/// How many of the first children of an interior page the scan fetches to learn what they are,
+/// at most one budget of pages.
+fn probe_len(children: usize, budget: usize) -> usize {
+    (if children <= SHORT_LEVEL { children } else { PROBE_PAGES }).min(budget).max(1)
 }
 
 /// The pages of a level of a [`Cursor`]: `pages[next..]` are still to visit. A remote file's
@@ -723,6 +754,87 @@ struct Level {
     next: usize,
     fetched: usize,
     children_fetched: usize,
+    /// The children of the interior pages of `pages` whose own pages were fetched, and read, with
+    /// an earlier window's data, by their index in `pages`: the next window of leaf pages is chosen
+    /// from them without reading those pages again, whatever the cache has evicted. They are kept
+    /// until the scan reaches the page, so as many as one window reads ahead.
+    lookahead: std::collections::BTreeMap<usize, Vec<u32>>,
+    /// How many windows of this level were fetched.
+    windows: usize,
+}
+
+impl Level {
+    fn new(pages: Vec<u32>, fetched: usize) -> Self {
+        Level { pages, next: 0, fetched, children_fetched: 0, lookahead: Default::default(), windows: 0 }
+    }
+
+    /// Fetches, in one round, the window of leaf pages that starts with the `children` of this
+    /// level's interior page `at`: those of the next interior pages of the level that fit the
+    /// budget come with them, and, from the third window on, the next window's interior pages.
+    /// Returns how many of `children` the window holds. Nothing is fetched when an earlier window
+    /// held them.
+    fn fetch_window(&mut self, db: &FileDb, at: usize, children: &[u32], budget: usize) -> Result<usize> {
+        // The children of this page and, while they fit, of the next pages of its
+        // level fetched with it, in one prefetch: a round for many leaf pages.
+        let mut fetched = children.len().min(budget);
+        if at < self.children_fetched {
+            return Ok(fetched);
+        }
+        // The next pages of the level that the scan reads, fetched together: about as many as the
+        // budget left holds at this page's fanout, and the one it stops at. Those fetched with the
+        // previous window are held. A page that cannot be fetched is left for the scan to report.
+        let reads = if fetched < budget { 1 + (budget - fetched) / fetched.max(1) } else { 0 };
+        let sibling_end = self.pages.len().min(at + 1 + reads);
+        let missing = (at + 1..sibling_end).filter(|i| !self.lookahead.contains_key(i)).map(|i| self.pages[i]);
+        let _ = db.prefetch(missing);
+        let mut ahead = children[..fetched].to_vec();
+        let mut end = at + 1;
+        while end < sibling_end && ahead.len() < budget {
+            let more = match self.lookahead.get(&end) {
+                Some(held) => held.clone(),
+                None => {
+                    // A page that cannot be read is left for the scan to report.
+                    let Ok(sibling) = db.page(self.pages[end]) else { break };
+                    let sh = if self.pages[end] == 1 { 100 } else { 0 };
+                    if sibling[sh] == 0x05 { interior_children(&sibling, sh).unwrap_or_default() } else { Vec::new() }
+                }
+            };
+            if more.is_empty() || ahead.len() + more.len() > budget {
+                break;
+            }
+            ahead.extend(more);
+            end += 1;
+        }
+        // From the third window on (so that a read that stops early, with a limit, fetches no
+        // more than it did), the interior pages of the next window come with this one's data, in
+        // the same round, and are kept: the next window then needs no round of its own. A table
+        // written in order holds them among the next window's leaves, so when they lie within two
+        // budgets past this window's pages, those pages are asked for with them: scattered, each
+        // is a request that waits for a place behind the data's. One more than the next window
+        // reads (see `reads`), which asks for it first.
+        let next_end = self.pages.len().min(end + reads + 1);
+        let next: Vec<usize> =
+            if self.windows < 2 { Vec::new() } else { (end..next_end).filter(|i| !self.lookahead.contains_key(i)).collect() };
+        let extra = fill_extra(next.iter().map(|&i| self.pages[i]).collect(), &ahead, budget);
+        // Where the rows' overflow pages did not all fit, the pages past them are fetched again
+        // with theirs.
+        let covered = db.prefetch_scan(&ahead, &extra, budget)?;
+        if covered < ahead.len() {
+            (end, fetched) = (at + 1, fetched.min(covered));
+        }
+        for i in next {
+            let Ok(sibling) = db.page(self.pages[i]) else { break };
+            let sh = if self.pages[i] == 1 { 100 } else { 0 };
+            if sibling[sh] == 0x05
+                && let Ok(held) = interior_children(&sibling, sh)
+            {
+                self.lookahead.insert(i, held);
+            }
+        }
+        self.children_fetched = end;
+        self.windows += 1;
+        Ok(fetched)
+    }
 }
 
 impl Cursor {
@@ -740,6 +852,25 @@ impl Cursor {
         Ok(Some(out))
     }
 
+    /// Whether the children of an interior page at `depth` are leaves: known once a leaf was
+    /// reached, else by reading the first child, which the scan reads next whatever they are. The
+    /// first children are fetched together (all of a short level, which then stays cached as the
+    /// scan goes on): the whole level of a long one would cost a round trip for every 8 of its
+    /// pages before any data.
+    fn children_are_leaves(leaf_depth: &mut Option<usize>, db: &FileDb, depth: usize, children: &[u32], budget: usize) -> bool {
+        if let Some(leaf_depth) = *leaf_depth {
+            return depth + 1 >= leaf_depth;
+        }
+        let _ = db.prefetch(children[..probe_len(children.len(), budget)].iter().copied());
+        // A page that cannot be read is left for the scan to report, and tells nothing of the depth.
+        let Ok(first) = db.page(children[0]) else { return true };
+        let leaves = first[if children[0] == 1 { 100 } else { 0 }] == 0x0d;
+        if leaves {
+            *leaf_depth = Some(depth + 1);
+        }
+        leaves
+    }
+
     fn next_leaf_page(&mut self, db: &FileDb) -> Result<Option<LeafPage>> {
         loop {
             let depth = self.stack.len();
@@ -752,8 +883,9 @@ impl Cursor {
                 && let Some(budget) = db.prefetch_budget()
             {
                 let end = level.pages.len().min(level.next + budget);
-                level.fetched = level.next + db.prefetch_scan(&level.pages[level.next..end], budget)?;
+                level.fetched = level.next + db.prefetch_scan(&level.pages[level.next..end], &[], budget)?;
             }
+            let at = level.next;
             level.next += 1;
             if depth > 64 {
                 return Err(bad("b-tree too deep"));
@@ -764,58 +896,35 @@ impl Cursor {
                 self.pages_left =
                     self.pages_left.checked_sub(1).ok_or_else(|| bad("b-tree visits more pages than the database contains"))?;
             }
-            let page = db.page(n)?;
-            let h = if n == 1 { 100 } else { 0 };
-            match page[h] {
-                0x05 => {
-                    let children = interior_children(&page, h)?;
-                    let mut fetched = 0;
-                    if let Some(budget) = db.prefetch_budget() {
-                        // The children of this page and, while they fit, of the next pages of its
-                        // level fetched with it, in one prefetch: a round for many leaf pages.
-                        let at = level.next - 1;
-                        fetched = children.len().min(budget);
-                        if at >= level.children_fetched {
-                            // The next pages of the level that the loop below reads, fetched
-                            // together: earlier windows may have evicted them, and read one by one
-                            // each would cost a round trip. The loop reads none when this page's
-                            // children fill the budget, otherwise about as many as the budget left
-                            // holds at this page's fanout, and the one it stops at. A page that
-                            // cannot be fetched is left for the scan to report.
-                            let reads = if fetched < budget { 1 + (budget - fetched) / fetched.max(1) } else { 0 };
-                            let sibling_end = level.fetched.min(at + 1 + reads);
-                            let _ = db.prefetch(level.pages.get(at + 1..sibling_end).unwrap_or_default().iter().copied());
-                            let mut ahead = children[..fetched].to_vec();
-                            let mut end = at + 1;
-                            while end < level.fetched && ahead.len() < budget {
-                                // A page that cannot be read is left for the scan to report.
-                                let Ok(sibling) = db.page(level.pages[end]) else { break };
-                                let sh = if level.pages[end] == 1 { 100 } else { 0 };
-                                let more =
-                                    if sibling[sh] == 0x05 { interior_children(&sibling, sh).unwrap_or_default() } else { Vec::new() };
-                                if more.is_empty() || ahead.len() + more.len() > budget {
-                                    break;
-                                }
-                                ahead.extend(more);
-                                end += 1;
-                            }
-                            // Where the rows' overflow pages did not all fit, the pages past them
-                            // are fetched again with theirs.
-                            let covered = db.prefetch_scan(&ahead, budget)?;
-                            if covered < ahead.len() {
-                                (end, fetched) = (at + 1, fetched.min(covered));
-                            }
-                            level.children_fetched = end;
+            // An interior page read with an earlier window is not read again.
+            let children = match level.lookahead.remove(&at) {
+                Some(children) => children,
+                None => {
+                    let page = db.page(n)?;
+                    let h = if n == 1 { 100 } else { 0 };
+                    match page[h] {
+                        0x05 => interior_children(&page, h)?,
+                        0x0d => {
+                            self.leaf_depth = Some(depth);
+                            let cells = sqlite::table_leaf_cells(&page, n, db.usable)?;
+                            return Ok(Some(LeafPage { number: n, page, cells }));
                         }
+                        _ => return Err(bad("unsupported page type")),
                     }
-                    self.stack.push(Level { pages: children, next: 0, fetched, children_fetched: 0 });
                 }
-                0x0d => {
-                    let cells = sqlite::table_leaf_cells(&page, n, db.usable)?;
-                    return Ok(Some(LeafPage { number: n, page, cells }));
+            };
+            let mut fetched = 0;
+            if let Some(budget) = db.prefetch_budget() {
+                if Self::children_are_leaves(&mut self.leaf_depth, db, depth, &children, budget) {
+                    fetched = level.fetch_window(db, at, &children, budget)?;
+                } else {
+                    // The interior pages below are fetched as the leaves' parents ask for them,
+                    // with the data: only the first, which tells the scan what the level holds.
+                    let _ = db.prefetch(children[..probe_len(children.len(), budget)].iter().copied());
+                    fetched = children.len();
                 }
-                _ => return Err(bad("unsupported page type")),
             }
+            self.stack.push(Level::new(children, fetched));
         }
         Ok(None)
     }
@@ -1201,18 +1310,15 @@ mod tests {
         }
     }
 
-    /// A remote scan of a table with two levels of interior pages fetches together the interior
-    /// pages each window's lookahead reads: those the root's prefetch fetched first have left the
-    /// cache by the later windows (as in a file several times the cache), and read one by one,
-    /// each was a round trip. Here 96 interior pages of 8 leaves each, all fetched with the root,
-    /// under a cache of four windows of 96 leaves: the later windows' lookaheads read 49 evicted
-    /// pages one by one; now 2 pages are read on their own (a window's first interior page).
+    /// A 4096-byte-page file of a table: a root (page 2) over `parents` interior pages of 8 leaves
+    /// each, a row of a 10-byte payload to a leaf, rowids from 1. Each group's leaves are numbered
+    /// in turn; its interior page follows them (`lead` 0, as SQLite writes a table) or comes after
+    /// the leaves of the group `lead` before it. Returns the file and the last rowid.
     #[cfg(remote)]
-    #[test]
-    fn remote_scans_fetch_the_interior_pages_of_a_window_together() {
+    fn interior_tree_file(parents: usize, lead: usize) -> (Vec<u8>, i64) {
         use crate::drivers::vector::sqlite::varint;
         const PAGE: usize = 4096;
-        let (parents, leaves_each) = (96usize, 8usize);
+        let leaves_each = 8usize;
         let pages = 2 + parents * (leaves_each + 1);
         let mut b = vec![0u8; PAGE * pages];
         b[..16].copy_from_slice(b"SQLite format 3\0");
@@ -1249,12 +1355,22 @@ mod tests {
             write(b, n, 0x05, &cells);
             b[(n - 1) * PAGE + 8..(n - 1) * PAGE + 12].copy_from_slice(&last.0.to_be_bytes());
         };
-        // Page 2 is the root; each interior page follows its leaves, as SQLite writes a table.
+        // Page 2 is the root.
+        let (mut parent_page, mut first_leaf, mut next) = (vec![0; parents], vec![0; parents], 3);
+        for page in parent_page.iter_mut().take(lead) {
+            (*page, next) = (next, next + 1);
+        }
+        for p in 0..parents {
+            (first_leaf[p], next) = (next, next + leaves_each);
+            if p + lead < parents {
+                (parent_page[p + lead], next) = (next, next + 1);
+            }
+        }
         let (mut root, mut rowid) = (Vec::new(), 0i64);
         for p in 0..parents {
-            let first = 3 + p * (leaves_each + 1);
             let mut children = Vec::new();
-            for n in first..first + leaves_each {
+            for k in 0..leaves_each {
+                let n = first_leaf[p] + k;
                 rowid += 1;
                 // A row of a 10-byte payload.
                 let mut cell = Vec::new();
@@ -1264,23 +1380,97 @@ mod tests {
                 write(&mut b, n, 0x0d, &[cell]);
                 children.push((n as u32, rowid));
             }
-            interior(&mut b, first + leaves_each, &children);
-            root.push(((first + leaves_each) as u32, rowid));
+            interior(&mut b, parent_page[p], &children);
+            root.push((parent_page[p] as u32, rowid));
         }
         interior(&mut b, 2, &root);
-        let (base, _) = crate::http::test_server(b);
-        // A prefetch budget of 96 pages, a quarter of the 384 the cache holds.
-        let http = crate::http::HttpOptions { block_size: PAGE as u64, cache_size: 384 * PAGE as u64, ..Default::default() };
-        let remote = crate::http::Remote::Url(format!("{base}/tree.gpkg"));
-        let db = FileDb::open_remote(crate::http::RangeReader::open_with(&remote, http.clone()).unwrap(), &http).unwrap();
-        let mut cursor = db.cursor(2);
-        let mut rowids = Vec::new();
-        while let Some(rows) = cursor.next_leaf(&db).unwrap() {
-            rowids.extend(rows.into_iter().map(|(id, _)| id));
+        (b, rowid)
+    }
+
+    /// A remote scan of a table with two levels of interior pages fetches together the interior
+    /// pages each window's lookahead reads: those the root's prefetch fetched first have left the
+    /// cache by the later windows (as in a file several times the cache), and read one by one,
+    /// each was a round trip. Here interior pages of 8 leaves each, under a cache of four windows of
+    /// 96 leaves: with 96 of them, the later windows' lookaheads read 49 evicted pages one by one;
+    /// now at most 2 pages are read on their own (a window's first interior page).
+    #[cfg(remote)]
+    #[test]
+    fn remote_scans_fetch_the_interior_pages_of_a_window_together() {
+        const PAGE: usize = 4096;
+        // A level of interior pages that fits a prefetch's budget, and one of several budgets; the
+        // interior pages follow their leaves, or come 4 groups of leaves ahead of them, so that
+        // the next window's lie partly before the pages of this one.
+        for (parents, lead) in [(96usize, 0usize), (300, 0), (300, 4)] {
+            let (b, rowid) = interior_tree_file(parents, lead);
+            let (base, seen) = crate::http::test_server(b);
+            // A prefetch budget of 96 pages, a quarter of the 384 the cache holds.
+            let http = crate::http::HttpOptions { block_size: PAGE as u64, cache_size: 384 * PAGE as u64, ..Default::default() };
+            let remote = crate::http::Remote::Url(format!("{base}/tree.gpkg"));
+            let db = FileDb::open_remote(crate::http::RangeReader::open_with(&remote, http.clone()).unwrap(), &http).unwrap();
+            let mut cursor = db.cursor(2);
+            let mut rowids = Vec::new();
+            while let Some(rows) = cursor.next_leaf(&db).unwrap() {
+                rowids.extend(rows.into_iter().map(|(id, _)| id));
+            }
+            assert_eq!(rowids, (1..=rowid).collect::<Vec<_>>());
+            let misses = db.misses.lock().unwrap().clone();
+            assert!(misses.len() <= 2, "{} pages read alone: {misses:?}", misses.len());
+            let requests = seen.lock().unwrap().len();
+            assert!(requests <= 20 + parents / 3, "{requests} requests for {parents} interior pages");
         }
-        assert_eq!(rowids, (1..=rowid).collect::<Vec<_>>());
-        let misses = db.misses.lock().unwrap().clone();
-        assert!(misses.len() <= 2, "{} pages read alone: {misses:?}", misses.len());
+    }
+
+    /// A scan that stops in its second window fetches only what two windows hold: the interior
+    /// pages of the next window and the leaf pages between come with the data from the third window
+    /// on, so that a read with a limit costs no more than it did.
+    #[cfg(remote)]
+    #[test]
+    fn remote_scans_that_stop_in_the_second_window_fetch_nothing_ahead() {
+        const PAGE: usize = 4096;
+        for lead in [0usize, 4] {
+            let (b, _) = interior_tree_file(300, lead);
+            let size = b.len();
+            let (base, seen) = crate::http::test_server(b);
+            let http = crate::http::HttpOptions { block_size: PAGE as u64, cache_size: 384 * PAGE as u64, ..Default::default() };
+            let remote = crate::http::Remote::Url(format!("{base}/tree.gpkg"));
+            let db = FileDb::open_remote(crate::http::RangeReader::open_with(&remote, http.clone()).unwrap(), &http).unwrap();
+            let mut cursor = db.cursor(2);
+            // The first window holds the first 96 rows, the second the next 96.
+            while let Some(rows) = cursor.next_leaf(&db).unwrap() {
+                if rows[0].0 > 100 {
+                    break;
+                }
+            }
+            let bytes: usize = seen
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|r| {
+                    let (a, b) = r.as_deref().unwrap().strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+                    b.parse::<usize>().unwrap().min(size - 1) + 1 - a.parse::<usize>().unwrap()
+                })
+                .sum();
+            // Two windows of 96 leaves and their interior pages, and the root: 240 pages (347 when
+            // the next window's pages are fetched with the second).
+            assert!(bytes <= 256 * PAGE, "a read that stopped in the second window fetched {} pages, lead {lead}", bytes / PAGE);
+        }
+    }
+
+    /// The pages asked for with a window for the next one keep the next window's interior pages
+    /// that lie before the window's last page, and add the range past it.
+    #[test]
+    fn next_window_pages_fill_a_range_and_keep_the_pages_before_it() {
+        let ahead = [10u32, 11, 12, 100];
+        assert_eq!(fill_extra(vec![5, 50, 103, 104], &ahead, 96), [5, 50, 101, 102, 103, 104]);
+        // Past two budgets, or from a window not in order: as they are.
+        assert_eq!(fill_extra(vec![5, 300], &ahead, 96), [5, 300]);
+        assert_eq!(fill_extra(vec![5, 103], &[100, 10], 96), [5, 103]);
+    }
+
+    /// The first children a scan probes are at most a budget of pages, and at least one.
+    #[test]
+    fn probes_are_bounded_by_the_budget() {
+        assert_eq!((probe_len(100, 3), probe_len(100, 64), probe_len(5, 64), probe_len(5, 3), probe_len(5, 0)), (3, PROBE_PAGES, 5, 3, 1));
     }
 
     /// Opens a synthetic 512-byte-page `FileDb` without decoding `sqlite_master` records, so tests

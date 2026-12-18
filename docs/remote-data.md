@@ -94,10 +94,13 @@ in place too, page by page through the block cache, in blocks of 4 KiB unless
 the schema, then fetches the first page of each GeoPackage table together. A bbox read fetches the
 R-tree's nodes a level at a time, then the pages of the rows it finds, a level of the table's tree
 at a time; each round of requests asks for at most a quarter of the cache, as a whole read does
-for the table's pages. The overflow pages of rows longer than a page come with the pages holding
-them, a quarter of the cache at a time for longer rows; past a jump in a chain of them, a page,
-then runs twice as long each time it goes on in order. A `-wal` file beside a remote GeoPackage is
-not read. `terrio.open_vector` and `terrio.sql` download the file first.
+for the table's pages, and from the third round of a long table on, for the pages of the next round
+as well when the table's interior pages lie among its leaves (as rows written in order leave them),
+about three quarters of the cache in all, so that a round costs one round trip. The overflow
+pages of rows longer than a page come with the pages holding them, a quarter of the cache at a time
+for longer rows; past a jump in a chain of them, a page, then runs twice as long each time it goes
+on in order. A `-wal` file beside a remote GeoPackage is not read. `terrio.open_vector` and
+`terrio.sql` download the file first.
 
 A GeoPackage tile pyramid at a URL (a file name ending in `.gpkg`, a query string aside, or a
 `GPKG:<URL>:<table>` name) opened as a raster, and `terrio info` of one, are read by window and

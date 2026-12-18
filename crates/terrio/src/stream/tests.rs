@@ -1562,6 +1562,191 @@ fn remote_geopackages_stream_by_range() {
     assert!(requests <= 150, "a full read of overflowing rows took {requests} requests for {size} bytes");
 }
 
+/// Moves each interior page that sits above leaves to the place of its last leaf (and the leaf to
+/// its place), so that interior pages lie among the leaves, as a table written row by row has
+/// them (the writer here puts them after all the leaves). The b-trees' pointers follow the pages.
+#[cfg(all(remote, feature = "sqlite"))]
+fn interleave_interior_pages(bytes: &mut [u8]) {
+    const PAGE: usize = 4096;
+    let pages = bytes.len() / PAGE;
+    let children = |bytes: &[u8], n: usize| -> Vec<usize> {
+        let page = &bytes[(n - 1) * PAGE..n * PAGE];
+        let cells = u16::from_be_bytes([page[3], page[4]]) as usize;
+        let mut out: Vec<usize> = (0..cells)
+            .map(|c| {
+                let at = u16::from_be_bytes([page[12 + 2 * c], page[13 + 2 * c]]) as usize;
+                u32::from_be_bytes(page[at..at + 4].try_into().unwrap()) as usize
+            })
+            .collect();
+        out.push(u32::from_be_bytes(page[8..12].try_into().unwrap()) as usize);
+        out
+    };
+    let kind = |bytes: &[u8], n: usize| bytes[(n - 1) * PAGE + if n == 1 { 100 } else { 0 }];
+    let interior: Vec<usize> = (2..=pages).filter(|&n| kind(bytes, n) == 0x05).collect();
+    for p in interior {
+        let below = children(bytes, p);
+        let q = *below.last().unwrap();
+        // Only an interior page above leaves moves; a root stays where the schema names it.
+        if kind(bytes, q) != 0x0d || !(2..=pages).any(|n| n != p && kind(bytes, n) == 0x05 && children(bytes, n).contains(&p)) {
+            continue;
+        }
+        let interiors: Vec<usize> = (2..=pages).filter(|&n| kind(bytes, n) == 0x05).collect();
+        for n in interiors {
+            let page = &mut bytes[(n - 1) * PAGE..n * PAGE];
+            let cells = u16::from_be_bytes([page[3], page[4]]) as usize;
+            let mut slots: Vec<usize> = (0..cells).map(|c| u16::from_be_bytes([page[12 + 2 * c], page[13 + 2 * c]]) as usize).collect();
+            slots.push(8);
+            for at in slots {
+                let child = u32::from_be_bytes(page[at..at + 4].try_into().unwrap()) as usize;
+                if child == p || child == q {
+                    page[at..at + 4].copy_from_slice(&((p + q - child) as u32).to_be_bytes());
+                }
+            }
+        }
+        let (a, b) = ((p - 1) * PAGE, (q - 1) * PAGE);
+        for i in 0..PAGE {
+            bytes.swap(a + i, b + i);
+        }
+    }
+}
+
+/// Two layers, the first of many windows (a prefetch's pages at a time) under a root and interior
+/// pages: a row to a page, some with overflow pages. Returns the file as the writer lays it out,
+/// and with its interior pages among the leaves.
+#[cfg(all(remote, feature = "sqlite"))]
+fn windowed_geopackage() -> (Vec<u8>, Vec<u8>) {
+    let rows = |name: &str, n: i64, long: bool| {
+        let mut layer = Layer::new(name);
+        layer.add_field(FieldDef::new("name", FieldType::Text));
+        for i in 0..n {
+            let pad = if long && i % 50 == 0 { 9000 } else { 3000 };
+            layer.push(Feature {
+                fid: i as u64,
+                geometry: Some(Geometry::point(i as f64, 0.0)),
+                attributes: vec![FieldValue::Text(format!("row {i} {}", "x".repeat(pad)))],
+            });
+        }
+        layer
+    };
+    let ordered = crate::drivers::vector::geopackage::to_bytes(&[rows("first", 3000, true), rows("second", 10, false)]).unwrap();
+    let mut interleaved = ordered.clone();
+    interleave_interior_pages(&mut interleaved);
+    (ordered, interleaved)
+}
+
+/// The sizes of the requests a test server saw since the last call.
+#[cfg(all(remote, feature = "sqlite"))]
+fn request_sizes(seen: &std::sync::Mutex<Vec<Option<String>>>, size: usize) -> Vec<usize> {
+    std::mem::take(&mut *seen.lock().unwrap())
+        .iter()
+        .map(|r| {
+            let (a, b) = r.as_deref().expect("a range request").strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+            b.parse::<usize>().unwrap().min(size - 1) + 1 - a.parse::<usize>().unwrap()
+        })
+        .collect()
+}
+
+/// A scan of a table of many windows with interior pages among its leaves reads the same rows as
+/// the local read, with the default cache, a small one and one thread.
+#[cfg(all(remote, feature = "sqlite"))]
+#[test]
+fn remote_geopackage_scan_of_many_windows_reads_the_rows_of_the_local_read() {
+    let _guard = crate::http::cache_test_guard();
+    let (ordered, interleaved) = windowed_geopackage();
+    let size = interleaved.len();
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("ordered.gpkg").to_string_lossy().into_owned();
+    std::fs::write(&local, &ordered).unwrap();
+    let (base, seen) = crate::http::test_server(interleaved);
+    let url = format!("{base}/windows.gpkg");
+    for (cache, threads) in [("1048576", 8), ("65536", 8), ("1048576", 1)] {
+        crate::config::with_options(&[("TERRIO_HTTP_CACHE_SIZE", cache)], || {
+            crate::par::with_thread_limit(threads, || {
+                crate::http::clear_cache();
+                let want = open_layers(&local, &Default::default(), 1000).unwrap();
+                let got = open_layers(&url, &Default::default(), 1000).unwrap();
+                request_sizes(&seen, size);
+                for (want, got) in want.into_iter().zip(got) {
+                    same_features(&want.read_all().unwrap(), &got.read_all().unwrap());
+                }
+                let bytes: usize = request_sizes(&seen, size).iter().sum();
+                assert!(bytes < size + size / 4, "a scan with a cache of {cache} bytes fetched {bytes} of {size} bytes");
+            });
+        });
+    }
+}
+
+/// A window that fails to download ahead of the rows being read ends the read with the error, as
+/// reading it when its turn came does; a read that stops early fetches no more than its first
+/// window, and stops cleanly.
+#[cfg(all(remote, feature = "sqlite"))]
+#[test]
+fn remote_geopackage_scan_reports_a_failing_window_and_stops_early() {
+    let _guard = crate::http::cache_test_guard();
+    let (_, interleaved) = windowed_geopackage();
+    let size = interleaved.len();
+    crate::config::with_options(&[("TERRIO_HTTP_CACHE_SIZE", "1048576")], || {
+        // The second half of the file fails once the file is open.
+        let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fails = armed.clone();
+        let (base, _) = crate::http::test_server_failing(interleaved.clone(), move |first, _| {
+            fails.load(std::sync::atomic::Ordering::SeqCst) && first >= size / 2
+        });
+        crate::http::clear_cache();
+        let mut layers = open_layers(&format!("{base}/windows.gpkg"), &Default::default(), 100).unwrap();
+        armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let error = layers.remove(0).read_all().unwrap_err().to_string();
+        assert!(error.contains("503"), "{error}");
+        // Reading two rows and dropping the reader leaves the first window alone.
+        let (base, seen) = crate::http::test_server(interleaved);
+        crate::http::clear_cache();
+        let mut layers = open_layers(&format!("{base}/windows.gpkg"), &Default::default(), 100).unwrap();
+        request_sizes(&seen, size);
+        let rows: Vec<_> = layers.remove(0).take(2).collect::<Result<_>>().unwrap();
+        assert_eq!(rows.len(), 2);
+        let bytes: usize = request_sizes(&seen, size).iter().sum();
+        assert!(bytes <= 1 << 20, "two rows fetched {bytes} bytes");
+    });
+}
+
+/// A page that fails to download ahead of the rows being read (past the page of the window being
+/// read, in the pages fetched with it for the next window) does not hide the rows before it: they
+/// are delivered, then the read ends with the error.
+#[cfg(all(remote, feature = "sqlite"))]
+#[test]
+fn remote_geopackage_scan_delivers_the_rows_before_a_failing_page() {
+    let _guard = crate::http::cache_test_guard();
+    let (_, interleaved) = windowed_geopackage();
+    let size = interleaved.len();
+    let fail_from = size * 2 / 3;
+    crate::config::with_options(&[("TERRIO_HTTP_CACHE_SIZE", "1048576")], || {
+        let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fails = armed.clone();
+        // A request that reaches the last third of the file fails, but for the end of the file,
+        // where the tables' root pages lie.
+        let (base, _) = crate::http::test_server_failing(interleaved, move |first, last| {
+            fails.load(std::sync::atomic::Ordering::SeqCst) && last >= fail_from && first < size - size / 32
+        });
+        crate::http::clear_cache();
+        let mut layers = open_layers(&format!("{base}/windows.gpkg"), &Default::default(), 100).unwrap();
+        armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (mut rows, mut error) = (0, String::new());
+        for feature in layers.remove(0) {
+            match feature {
+                Ok(_) => rows += 1,
+                Err(e) => {
+                    error = e.to_string();
+                    break;
+                }
+            }
+        }
+        assert!(error.contains("503"), "{error}");
+        // Before the failing page of the third window: as many rows as the leaves before the
+        // page that the pages fetched ahead start at (1501 here).
+        assert!(rows >= 1400, "{rows} rows delivered before the error");
+    });
+}
+
 /// Zeroes every `YYYY-MM-DDTHH:MM:SS.000Z` in `bytes`, such as a GeoPackage's `last_change`, and
 /// counts them. The text keeps its length, so the files' layouts still compare byte for byte. The
 /// shape is what `geopackage::now` writes: whole seconds, `.000Z`.
