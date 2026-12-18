@@ -789,6 +789,22 @@ pub enum WriteMode {
     Append,
 }
 
+/// Refuses an append or overwrite of an object: it is replaced whole, and the other outputs are refused as
+/// `write_vector` does. A pipeline asks before it writes anything.
+pub(crate) fn check_write_mode(path: &str, options: &VectorWriteOptions, mode: WriteMode) -> Result<()> {
+    if mode == WriteMode::Create {
+        return Ok(());
+    }
+    crate::dataset::ensure_vector_output(path, options.driver.or_else(|| crate::formats::VectorDriver::for_extension(path)))?;
+    if crate::vsi::Node::writable_prefix(path).is_some() {
+        return Err(crate::Error::Unsupported(format!(
+            "cannot write to '{}': an object is replaced whole, not appended to or updated",
+            crate::vfs::shown_local_path(path)
+        )));
+    }
+    Ok(())
+}
+
 /// Writes layers, appending to or overwriting the layers of an existing output as `mode` says.
 ///
 /// One append or overwrite of a file runs at a time: another started meanwhile fails, as it would
@@ -797,14 +813,7 @@ pub fn write_vector_with_mode(layers: &[Layer], path: &str, options: &VectorWrit
     if mode == WriteMode::Create {
         return crate::write_vector(layers, path, options);
     }
-    // An object store takes whole GeoParquet files only (the other outputs are refused as before).
-    crate::dataset::ensure_vector_output(path, options.driver.or_else(|| crate::formats::VectorDriver::for_extension(path)))?;
-    if crate::vsi::Node::writable_prefix(path).is_some() {
-        return Err(crate::Error::Unsupported(format!(
-            "cannot write to '{}': an object is replaced whole, not appended to or updated",
-            crate::vfs::shown_local_path(path)
-        )));
-    }
+    check_write_mode(path, options, mode)?;
     // Before looking for the file, which another append may be creating.
     #[cfg(fs)]
     let _lock = crate::update_lock::UpdateLock::beside(path)?;

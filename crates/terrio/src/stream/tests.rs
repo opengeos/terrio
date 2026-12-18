@@ -3145,6 +3145,126 @@ mod remote_write {
         });
     }
 
+    /// A writer whose encoder failed (its file is full) stays failed: a later chunk or `finish` is an error
+    /// too, so that no object is replaced by a file that lacks rows, and a local file is not reported
+    /// complete.
+    #[cfg(unix)]
+    #[test]
+    fn a_writer_that_failed_never_sends() {
+        with_bucket(|bucket| {
+            let tmp = tempfile::tempdir().unwrap();
+            crate::config::with_options(&[("TERRIO_TMPDIR", tmp.path().to_str().unwrap())], || {
+                let layer = sample(400);
+                let mut options = VectorWriteOptions { driver: Some(VectorDriver::Parquet), ..Default::default() };
+                options.parquet.row_group_size = 4;
+                let profile = LayerProfile::of(&layer);
+                let old = b"old".to_vec();
+                bucket.lock().unwrap().objects.insert("/bucket/out.parquet".into(), old.clone());
+                // A local file that is full, and the file of an object whose encoder writes to a full file.
+                let local = FeatureWriter::create("/dev/full", &layer, Some(&profile), &options).unwrap();
+                let enc = geoparquet::ParquetEncoder::new(&layer, &profile).with_options(&options.parquet, &layer, &profile).unwrap();
+                let full = BufWriter::new(File::create("/dev/full").unwrap());
+                let remote = crate::vsi::RemoteFile::create("s3://bucket/out.parquet").unwrap();
+                let object = FeatureWriter { sink: Box::new(ParquetSink::new(enc.writer(full).unwrap(), enc, remote)) };
+                for (what, mut w) in [("local", local), ("object", object)] {
+                    let mut failed = false;
+                    for _ in 0..400 {
+                        failed = w.write(&layer).is_err();
+                        if failed {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    assert!(failed, "{what}: a full file is an error");
+                    // The failure is kept, whatever follows.
+                    let later = w.write(&layer);
+                    let finished = w.finish();
+                    assert!(later.is_err() && finished.is_err(), "{what}: {later:?} {finished:?}");
+                }
+                let b = bucket.lock().unwrap();
+                assert_eq!(b.objects["/bucket/out.parquet"], old);
+                assert!(b.requests.iter().all(|(method, _)| method != "PUT"), "{:?}", b.requests);
+                assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+            });
+        });
+    }
+
+    /// Writers that refuse an existing output unless told to replace it, as for a local file (`create`, a
+    /// pipeline), keep an object that is there, also one that appears after they looked, or that the
+    /// credentials cannot read.
+    #[test]
+    fn an_object_is_replaced_only_when_asked() {
+        use crate::ops::pipeline::Pipeline;
+        use crate::ops::vector_schema::{CreateOptions, CreatedLayer, create};
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("in.geojson");
+        let source = source.to_str().unwrap();
+        crate::write_vector(std::slice::from_ref(&sample(5)), source, &Default::default()).unwrap();
+        let url = "s3://bucket/out.parquet";
+        let created = |overwrite| {
+            let layer = CreatedLayer { layer: Layer::new("sites"), spatial: false, z: false, m: false, fid: None };
+            create(&[layer], url, &CreateOptions { overwrite, ..Default::default() })
+        };
+        let piped = |overwrite: bool| {
+            let mut tokens = vec!["read", source, "!", "write", url];
+            tokens.extend(overwrite.then_some("--overwrite"));
+            Pipeline::from_tokens(&tokens.into_iter().map(String::from).collect::<Vec<_>>())?.run().map(drop)
+        };
+        type Writer<'a> = &'a dyn Fn(bool) -> Result<()>;
+        let writers: [(&str, Writer); 2] = [("create", &created), ("pipeline", &piped)];
+        for (name, write) in writers {
+            with_bucket(|bucket| {
+                let old = b"old".to_vec();
+                let key = "/bucket/out.parquet";
+                bucket.lock().unwrap().objects.insert(key.into(), old.clone());
+                // It is there when asked.
+                let error = write(false).unwrap_err().to_string();
+                assert!(error.contains("exists"), "{name}: {error}");
+                assert_eq!(bucket.lock().unwrap().objects[key], old, "{name}");
+                // It appears after the look: the store refuses to replace it.
+                bucket.lock().unwrap().unreadable = Some("404 Not Found");
+                let error = write(false).unwrap_err().to_string();
+                assert!(error.contains("exists"), "{name}: {error}");
+                assert_eq!(bucket.lock().unwrap().objects[key], old, "{name}");
+                bucket.lock().unwrap().unreadable = None;
+            });
+        }
+        // `create` replaces the object it is allowed to.
+        with_bucket(|bucket| {
+            bucket.lock().unwrap().objects.insert("/bucket/out.parquet".into(), b"old".to_vec());
+            created(true).unwrap();
+            assert_ne!(bucket.lock().unwrap().objects["/bucket/out.parquet"], b"old");
+        });
+    }
+
+    /// A pipeline refuses to append to an object before it writes any output.
+    #[test]
+    fn a_pipeline_refuses_an_update_of_an_object_before_writing() {
+        use crate::ops::pipeline::Pipeline;
+        with_bucket(|bucket| {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("in.geojson");
+            let source = source.to_str().unwrap();
+            crate::write_vector(std::slice::from_ref(&sample(5)), source, &Default::default()).unwrap();
+            let tokens = [
+                "read",
+                source,
+                "!",
+                "materialize",
+                "--output",
+                "s3://bucket/a.parquet",
+                "!",
+                "write",
+                "s3://bucket/b.parquet",
+                "--append",
+            ];
+            let error = Pipeline::from_tokens(&tokens.map(String::from)).unwrap().run().map(drop).unwrap_err().to_string();
+            assert!(error.contains("replaced whole"), "{error}");
+            let b = bucket.lock().unwrap();
+            assert!(b.objects.is_empty() && b.requests.iter().all(|(method, _)| method != "PUT"), "{:?}", b.requests);
+        });
+    }
+
     /// A write that fails, or is abandoned, leaves the object that was there, and no temporary file. A
     /// name that is no file, or an update in place, is refused before anything is sent, as is another
     /// format; a busy store is asked again.

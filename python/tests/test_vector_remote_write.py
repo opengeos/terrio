@@ -54,4 +54,8 @@ def test_a_geoparquet_object_holds_the_bytes_of_the_local_file(tmp_path, monkeyp
         with pytest.raises(terrio.UnsupportedError, match="only local outputs"):
             terrio.write_vector(layer, "s3://bucket/dir/out.fgb")
         assert objects[KEY] == b"old"
+        # Operations that refuse to replace an output look for the object as for a file.
+        with pytest.raises(terrio.InvalidArgumentError, match="already exists"):
+            terrio.concat([str(source)], URL)
+        assert objects[KEY] == b"old"
     assert not list(spool.iterdir())

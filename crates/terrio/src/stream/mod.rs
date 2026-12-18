@@ -3013,6 +3013,8 @@ struct ParquetSink {
     enc: geoparquet::ParquetEncoder,
     /// The temporary file written in place of an object, sent when the file is complete.
     remote: Option<crate::vsi::RemoteFile>,
+    /// Set when a chunk or the encoder failed: the file lacks rows, so later chunks and `finish` fail too.
+    failed: bool,
     #[cfg(not(target_family = "wasm"))]
     encoder: Option<(std::sync::mpsc::SyncSender<geoparquet::EncodedBatch>, std::thread::JoinHandle<Result<()>>)>,
     /// Set when the sink is dropped unfinished: the file is left without its footer.
@@ -3048,12 +3050,12 @@ impl ParquetSink {
                 }
                 Ok(())
             });
-            Self { enc, remote, encoder: Some((tx, handle)), abort }
+            Self { enc, remote, failed: false, encoder: Some((tx, handle)), abort }
         }
         #[cfg(target_family = "wasm")]
         {
             let _ = &mut writer;
-            Self { enc, remote, writer }
+            Self { enc, remote, failed: false, writer }
         }
     }
 }
@@ -3061,24 +3063,18 @@ impl ParquetSink {
 #[cfg(feature = "parquet")]
 impl FeatureSink for ParquetSink {
     fn write(&mut self, chunk: &Layer) -> Result<()> {
-        #[cfg(not(target_family = "wasm"))]
-        {
-            let Some((tx, _)) = &self.encoder else { return Ok(()) };
-            for batch in self.enc.batches(&chunk.features)? {
-                if tx.send(batch).is_err() {
-                    // The encoder stopped on an error, which finishing reports.
-                    return self.stop();
-                }
-            }
-            Ok(())
+        if self.failed {
+            return Err(failed_write());
         }
-        #[cfg(target_family = "wasm")]
-        {
-            self.enc.write(&mut self.writer, &chunk.features)
-        }
+        let written = self.write_chunk(chunk);
+        self.failed = written.is_err();
+        written
     }
 
     fn finish(self: Box<Self>) -> Result<()> {
+        if self.failed {
+            return Err(failed_write());
+        }
         #[cfg(not(target_family = "wasm"))]
         {
             let mut s = self;
@@ -3089,6 +3085,32 @@ impl FeatureSink for ParquetSink {
         {
             self.writer.close()?.flush()?;
             self.remote.map_or(Ok(()), crate::vsi::RemoteFile::send)
+        }
+    }
+}
+
+#[cfg(feature = "parquet")]
+fn failed_write() -> Error {
+    Error::InvalidData("GeoParquet: an earlier chunk could not be written, so the file is incomplete".into())
+}
+
+#[cfg(feature = "parquet")]
+impl ParquetSink {
+    fn write_chunk(&mut self, chunk: &Layer) -> Result<()> {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let Some((tx, _)) = &self.encoder else { return Ok(()) };
+            for batch in self.enc.batches(&chunk.features)? {
+                if tx.send(batch).is_err() {
+                    // The encoder stopped on an error.
+                    return self.stop();
+                }
+            }
+            Ok(())
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            self.enc.write(&mut self.writer, &chunk.features)
         }
     }
 }

@@ -509,7 +509,8 @@ impl PipelineResult {
                         raster_options(spec)?;
                     }
                     PipelineData::Vector(_) => {
-                        vector_options(spec)?;
+                        // Before any output is written: an object is not appended to or updated.
+                        crate::ops::vector_filter::check_write_mode(&spec.path, &vector_options(spec)?, write_mode(spec))?;
                     }
                 },
             }
@@ -540,18 +541,14 @@ impl PipelineResult {
                             }
                         })?;
                     }
-                    PipelineData::Vector(layers) => crate::ops::vector_filter::write_vector_with_mode(
-                        layers,
-                        &spec.path,
-                        &vector_options(spec)?,
-                        if spec.append {
-                            WriteMode::Append
-                        } else if spec.overwrite {
-                            WriteMode::Overwrite
-                        } else {
-                            WriteMode::Create
-                        },
-                    )?,
+                    PipelineData::Vector(layers) => {
+                        let options = vector_options(spec)?;
+                        let mode = write_mode(spec);
+                        // An object that appeared since the check above is kept.
+                        crate::vsi::only_new_objects(!spec.overwrite && !spec.append, || {
+                            crate::ops::vector_filter::write_vector_with_mode(layers, &spec.path, &options, mode)
+                        })?;
+                    }
                 },
             }
         }
@@ -567,6 +564,15 @@ fn raster_options(spec: &WriteSpec) -> Result<crate::RasterWriteOptions> {
         return Err(invalid("raster output needs a recognized extension or format"));
     }
     Ok(crate::RasterWriteOptions { driver, ..Default::default() })
+}
+fn write_mode(spec: &WriteSpec) -> WriteMode {
+    if spec.append {
+        WriteMode::Append
+    } else if spec.overwrite {
+        WriteMode::Overwrite
+    } else {
+        WriteMode::Create
+    }
 }
 fn vector_options(spec: &WriteSpec) -> Result<crate::VectorWriteOptions> {
     let driver =

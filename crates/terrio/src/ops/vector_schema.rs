@@ -1235,11 +1235,20 @@ pub struct CreateOptions {
 /// GeoPackages. Z and M flags of empty layers are not recorded (terrio's writers take them
 /// from the features), with a warning.
 pub fn create(layers: &[CreatedLayer], path: &str, o: &CreateOptions) -> Result<()> {
+    // An object is kept, as a local file is, unless replacing it is allowed: also when it appears after the look.
+    crate::vsi::only_new_objects(!o.overwrite, || create_dataset(layers, path, o))
+}
+
+fn create_dataset(layers: &[CreatedLayer], path: &str, o: &CreateOptions) -> Result<()> {
     use crate::formats::VectorDriver;
     if layers.is_empty() {
         return Err(Error::InvalidArgument("no layer to create".into()));
     }
-    let exists = std::path::Path::new(path).exists();
+    let exists = if crate::vsi::Node::writable_prefix(path).is_some() {
+        crate::vsi::output_exists(path, None)?
+    } else {
+        std::path::Path::new(path).exists()
+    };
     if exists && !o.update && !o.overwrite {
         return Err(Error::InvalidArgument(format!("'{path}' already exists: give overwrite (to replace it) or update (to add layers)")));
     }
