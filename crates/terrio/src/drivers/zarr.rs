@@ -7784,7 +7784,7 @@ mod tests {
                         co.extend(shard.map(|s| ("SHARD_SIZE", s)));
                         co.extend(groups.then_some(("MULTISCALES_LAYOUT", "LEVEL_GROUPS")));
                         let co: Vec<(String, String)> = co.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-                        let path = dir.path().join(format!("{shard:?}{groups}.zarr"));
+                        let path = dir.path().join(format!("{}-{groups}.zarr", shard.unwrap_or("none")));
                         write_with(&r, nodata, &path, None, &co, &[]).unwrap();
                         let mut store = crate::LazyRaster::open(path.to_str().unwrap()).unwrap();
                         let overviews: Vec<Vec<f64>> = (0..2)
