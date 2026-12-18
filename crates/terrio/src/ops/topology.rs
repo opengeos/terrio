@@ -49,8 +49,9 @@ pub fn buffer(layer: &Layer, options: &BufferOptions) -> Result<Layer> {
     }
     let mut out = header(layer, Some(GeometryType::MultiPolygon));
     let angle = std::f64::consts::FRAC_PI_2 / options.quadrant_segments as f64;
-    let style = BufferStyle::new(options.distance).line_cap(LineCap::Round(angle)).line_join(LineJoin::Round(angle));
-    for f in &layer.features {
+    // A style holds an `Rc`, so threads cannot share one: each piece of work makes its own.
+    let new_style = || BufferStyle::new(options.distance).line_cap(LineCap::Round(angle)).line_join(LineJoin::Round(angle));
+    let buffer_feature = |f: &Feature, style: &BufferStyle<f64>| -> Result<Feature> {
         let geometry = f
             .geometry
             .as_ref()
@@ -63,8 +64,10 @@ pub fn buffer(layer: &Layer, options: &BufferOptions) -> Result<Layer> {
                 checked_output(from_polygons(result))
             })
             .transpose()?;
-        out.features.push(Feature { fid: f.fid, geometry, attributes: attributes(layer, f) });
-    }
+        Ok(Feature { fid: f.fid, geometry, attributes: attributes(layer, f) })
+    };
+    out.features =
+        crate::par::map_init(&layer.features, new_style, |style, f| buffer_feature(f, style)).into_iter().collect::<Result<_>>()?;
     Ok(out)
 }
 
