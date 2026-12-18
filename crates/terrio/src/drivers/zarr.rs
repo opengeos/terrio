@@ -4662,21 +4662,21 @@ fn write_chunks(dir: &Destination, a: &NewArray, compressor: &Compressor, versio
     Ok(())
 }
 
-/// The `n` rows of `bands` bands of `w` samples that `parts` hold in turn (each its number of rows, and
-/// those rows of every band, band after band), band after band.
-fn band_rows(data_type: DataType, bands: usize, w: usize, n: usize, parts: &[(usize, RasterData)]) -> RasterData {
+/// The `n` rows of `bands` bands of `w` samples that `parts` hold in turn (each the rows taken, the part, and
+/// the part's number of rows, every band after band), band after band.
+fn band_rows(data_type: DataType, bands: usize, w: usize, n: usize, parts: &[(std::ops::Range<usize>, &RasterData, usize)]) -> RasterData {
     let mut out = RasterData::new_filled(data_type, bands * n * w, 0.0);
     macro_rules! join {
         ($($v:ident),*) => {
             match &mut out {
                 $(RasterData::$v(out) => {
                     let mut row = 0;
-                    for (m, part) in parts {
+                    for (taken, part, m) in parts {
                         let RasterData::$v(part) = part else { unreachable!("the parts are of the level's type") };
                         for b in 0..bands {
-                            out[(b * n + row) * w..][..m * w].copy_from_slice(&part[b * m * w..][..m * w]);
+                            out[(b * n + row) * w..][..taken.len() * w].copy_from_slice(&part[(b * m + taken.start) * w..][..taken.len() * w]);
                         }
-                        row += m;
+                        row += taken.len();
                     }
                 })*
             }
@@ -5559,9 +5559,17 @@ fn le_samples(data_type: DataType, bytes: &[u8]) -> RasterData {
     macro_rules! from_le {
         ($($v:ident: $t:ty),*) => {
             match data_type {
-                $(DataType::$v => RasterData::$v(
-                    bytes.chunks_exact(size_of::<$t>()).map(|e| <$t>::from_le_bytes(e.try_into().unwrap_or_default())).collect(),
-                ),)*
+                $(DataType::$v => {
+                    // A zeroed buffer, each thread filling a piece of it.
+                    let mut out = vec![<$t>::default(); bytes.len() / size_of::<$t>()];
+                    let len = crate::par::chunk_len(out.len(), 1 << 16);
+                    crate::par::chunks_mut(&mut out, len, |i, o| {
+                        for (o, e) in o.iter_mut().zip(bytes[i * len * size_of::<$t>()..].chunks_exact(size_of::<$t>())) {
+                            *o = <$t>::from_le_bytes(e.try_into().unwrap_or_default());
+                        }
+                    });
+                    RasterData::$v(out)
+                })*
             }
         };
     }
@@ -5786,23 +5794,64 @@ impl ZarrWriter {
             // chunk rows of it, so that each of its chunks is decoded once.
             let above_chunks = if k == 0 { &self.chunks } else { &self.levels[k - 1].chunks };
             let above_rows = crate::ops::strips::strip_rows(aw, step.bands, 16, Some(above_chunks[nd - 2]));
+            // An averaged level asked for by default is computed in the whole chunk rows its average is made of
+            // ([`Step::chunk_rows`]): a read of any rows holds the source rows of every chunk it touches, so
+            // cut in strips the chunk rows were read twice. The rest of the last one waits in `kept`.
+            let aligned = if per_read.is_none() { step.chunk_rows() } else { None };
             let per_read = per_read.unwrap_or((above_rows * h / ah.max(1)).max(1));
+            // Rows `y0..y0 + m` of the level (every band), from the rows of the level above they need.
+            let compute = |y0: usize, m: usize| -> Result<RasterData> {
+                let need =
+                    step.needed(y0..y0 + m).ok_or_else(|| Error::InvalidData(format!("overview rows {y0}..{} read no row", y0 + m)))?;
+                let (mut start, mut region) = (vec![0, need.start, 0], vec![step.bands, need.len(), aw]);
+                if nd == 2 {
+                    start.remove(0);
+                    region.remove(0);
+                }
+                let held = le_samples(self.data_type, &read_region(&above, &start, &region)?);
+                step.rows(&held, need.start, y0..y0 + m)
+            };
+            let mut kept: Option<(usize, usize, RasterData)> = None;
             for y in (0..h).step_by(rows) {
                 let n = rows.min(h - y);
-                let mut parts = Vec::new();
-                for y0 in (y..y + n).step_by(per_read) {
-                    let m = per_read.min(y + n - y0);
-                    let need =
-                        step.needed(y0..y0 + m).ok_or_else(|| Error::InvalidData(format!("overview rows {y0}..{} read no row", y0 + m)))?;
-                    let (mut start, mut region) = (vec![0, need.start, 0], vec![step.bands, need.len(), aw]);
-                    if nd == 2 {
-                        start.remove(0);
-                        region.remove(0);
+                let data = if let Some(unit) = aligned {
+                    // The chunk rows the strip touches: their first row, their number of rows and their samples.
+                    let mut pieces: Vec<(usize, usize, RasterData)> = Vec::new();
+                    let mut y0 = y;
+                    while y0 < y + n {
+                        let (c0, c1) = (y0 / unit * unit, ((y0 / unit + 1) * unit).min(h));
+                        pieces.push(match kept.take() {
+                            Some(piece) if piece.0 == c0 => piece,
+                            _ => (c0, c1 - c0, compute(c0, c1 - c0)?),
+                        });
+                        y0 = c1;
                     }
-                    let held = le_samples(self.data_type, &read_region(&above, &start, &region)?);
-                    parts.push((m, step.rows(&held, need.start, y0..y0 + m)?));
-                }
-                let data = if parts.len() == 1 { parts.remove(0).1 } else { band_rows(self.data_type, step.bands, w, n, &parts) };
+                    let taken = |c0: usize, m: usize| y.max(c0) - c0..(y + n).min(c0 + m) - c0;
+                    let data = if let [(c0, m, _)] = pieces[..] {
+                        if taken(c0, m) == (0..m) { Some(pieces.remove(0).2) } else { None }
+                    } else {
+                        None
+                    };
+                    let data = data.unwrap_or_else(|| {
+                        let parts: Vec<_> = pieces.iter().map(|(c0, m, d)| (taken(*c0, *m), d, *m)).collect();
+                        band_rows(self.data_type, step.bands, w, n, &parts)
+                    });
+                    // Only a chunk row that goes on into the next strip is kept.
+                    kept = pieces.pop().filter(|(c0, m, _)| c0 + m > y + n);
+                    data
+                } else {
+                    let mut parts = Vec::new();
+                    for y0 in (y..y + n).step_by(per_read) {
+                        let m = per_read.min(y + n - y0);
+                        parts.push((m, compute(y0, m)?));
+                    }
+                    if parts.len() == 1 {
+                        parts.remove(0).1
+                    } else {
+                        let parts: Vec<_> = parts.iter().map(|(m, d)| (0..*m, d, *m)).collect();
+                        band_rows(self.data_type, step.bands, w, n, &parts)
+                    }
+                };
                 let mut block = vec![step.bands, n, w];
                 let mut origin = vec![0, y / chunk_rows, 0];
                 if nd == 2 {
@@ -7693,6 +7742,127 @@ mod tests {
             let (written, expected) = (tree(&strips), tree(&whole));
             assert!(expected.keys().any(|k| k.starts_with("ovr_3x/a/c/0/1/")), "{:?}", expected.keys());
             assert_eq!(written, expected, "{resampling}, shards {shard:?}");
+        }
+    }
+
+    /// The half-size overview of a pyramid is each 2 x 2 block's mean of its valid pixels, for one band and
+    /// four, whole numbers and floats, with and without nodata among the pixels, and the stores of shards
+    /// and of level groups read back the same overviews as the plain one.
+    #[test]
+    fn pyramids_of_every_combination_hold_the_mean_of_each_block() {
+        let (cols, rows) = (70, 50);
+        for data_type in [DataType::U16, DataType::F32] {
+            for bands in [1usize, 4] {
+                for nodata in [None, Some(0.0)] {
+                    let n = bands * rows * cols;
+                    let hole = |i: usize| nodata.is_some() && (i.is_multiple_of(37) || (i / 2).is_multiple_of(41));
+                    let values: Vec<f64> = (0..n).map(|i| if hole(i) { 0.0 } else { 1.0 + ((i * 7919) % 1009) as f64 }).collect();
+                    let data = match data_type {
+                        DataType::U16 => RasterData::U16(values.iter().map(|&v| v as u16).collect()),
+                        _ => RasterData::F32(values.iter().map(|&v| v as f32).collect()),
+                    };
+                    let r = common::make_raster(cols, rows, bands, data, common::NO_GEOTRANSFORM, CrsInfo::default(), nodata).unwrap();
+                    let dir = tempfile::tempdir().unwrap();
+                    let mut read = Vec::new();
+                    for (shard, groups) in [(None, false), (Some("32"), false), (None, true), (Some("32"), true)] {
+                        let block = if bands == 1 { "16,16" } else { "1,16,16" };
+                        let mut co = vec![
+                            ("FORMAT", "ZARR_V3"),
+                            ("BLOCKSIZE", block),
+                            ("OVERVIEW_LEVELS", "2,4"),
+                            ("OVERVIEW_RESAMPLING", "AVERAGE"),
+                        ];
+                        co.extend(shard.map(|s| ("SHARD_SIZE", s)));
+                        co.extend(groups.then_some(("MULTISCALES_LAYOUT", "LEVEL_GROUPS")));
+                        let co: Vec<(String, String)> = co.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+                        let path = dir.path().join(format!("{shard:?}{groups}.zarr"));
+                        write_with(&r, nodata, &path, None, &co, &[]).unwrap();
+                        let mut store = crate::LazyRaster::open(path.to_str().unwrap()).unwrap();
+                        let overviews: Vec<Vec<f64>> = (0..2)
+                            .map(|overview| {
+                                let options = crate::WindowOptions { bands: (1..=bands).collect(), overview: Some(overview) };
+                                let (w, h) = store.level_size(Some(overview)).unwrap();
+                                store.read_window(crate::Window::new(0, 0, w, h), &options).unwrap().raster.data.to_f64_vec()
+                            })
+                            .collect();
+                        read.push(overviews);
+                    }
+                    let what = format!("{data_type:?}, {bands} bands, nodata {nodata:?}");
+                    assert!(read.iter().all(|o| *o == read[0]), "{what}: shards and level groups read as the plain store");
+                    let (ow, oh) = (cols / 2, rows / 2);
+                    for b in 0..bands {
+                        for y in 0..oh {
+                            for x in 0..ow {
+                                let block = [(0, 0), (1, 0), (0, 1), (1, 1)]
+                                    .map(|(dx, dy)| values[b * rows * cols + (2 * y + dy) * cols + 2 * x + dx]);
+                                let valid: Vec<f64> = block.iter().copied().filter(|&v| nodata != Some(v)).collect();
+                                let mean = if valid.is_empty() { 0.0 } else { valid.iter().sum::<f64>() / valid.len() as f64 };
+                                let got = read[0][0][b * ow * oh + y * ow + x];
+                                let want = if data_type == DataType::U16 { (mean + 0.5).floor() } else { mean };
+                                assert!(
+                                    (got - want).abs() <= if data_type == DataType::U16 { 0.0 } else { 1e-3 },
+                                    "{what}: band {b} at ({x}, {y}): {got} against {want}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// An averaged level of more than one chunk row of GDAL's average (here 325 rows of 650) is computed in
+    /// those chunk rows whichever the strips it is written in, each strip taking the rows of the chunk rows
+    /// it touches: the store written in strips of 1 and of 3 chunk rows is the one written whole, byte for
+    /// byte, with and without nodata among the pixels, and with the strips cut across the chunk rows.
+    #[test]
+    fn averaged_levels_written_in_strips_across_chunk_rows_are_those_written_whole() {
+        let (cols, rows, bands) = (1300, 1300, 2);
+        for nodata in [None, Some(0.0)] {
+            let values: Vec<u16> = (0..bands * rows * cols)
+                .map(|i| if nodata.is_some() && i % 1999 < 3 { 0 } else { 1 + ((i * 7919) % 1009) as u16 })
+                .collect();
+            let r = common::make_raster(
+                cols,
+                rows,
+                bands,
+                RasterData::U16(values.clone()),
+                [500000.0, 10.0, 0.0, 4000000.0, 0.0, -10.0],
+                CrsInfo { epsg: Some(32631), ..Default::default() },
+                nodata,
+            )
+            .unwrap();
+            let header = RasterDataset::with_driver(
+                Raster { data: RasterData::new_filled(DataType::U16, 0, 0.0), ..r.clone() },
+                RasterDriver::Zarr,
+                nodata.is_some(),
+            );
+            let options = crate::RasterWriteOptions {
+                creation_options: [
+                    ("FORMAT", "ZARR_V3"),
+                    ("BLOCKSIZE", "1,64,64"),
+                    ("OVERVIEW_LEVELS", "2,3"),
+                    ("OVERVIEW_RESAMPLING", "AVERAGE"),
+                ]
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+                ..Default::default()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let whole = dir.path().join("whole").join("a.zarr");
+            std::fs::create_dir(whole.parent().unwrap()).unwrap();
+            let ds = RasterDataset::with_driver(r.clone(), RasterDriver::Zarr, nodata.is_some());
+            crate::write_raster_dataset(&ds, whole.to_str().unwrap(), &options).unwrap();
+            let expected = tree(&whole);
+            for strip in [1, 3 * 64, 200, 400] {
+                let path = dir.path().join(format!("strips{strip}")).join("a.zarr");
+                std::fs::create_dir(path.parent().unwrap()).unwrap();
+                let writer = ZarrWriter::create(path.to_str().unwrap(), &header, &options).unwrap();
+                writer.write_block([0, 0, 0], [bands, rows, cols], &RasterData::U16(values.clone())).unwrap();
+                writer.finish_reading(None, Some(strip)).unwrap();
+                assert_eq!(tree(&path), expected, "strips of {strip} rows, nodata {nodata:?}");
+            }
         }
     }
 

@@ -74,6 +74,12 @@ impl Step {
         self.read(BandView::F64(&[]), None, 0).source_rows(self.size.0, self.size.1, rows)
     }
 
+    /// The height of the chunks the level is averaged in ([`SourceRead::chunk_rows`]), if it is: reads of
+    /// whole chunk rows ([`Step::needed`]) do not read the rows of a chunk twice.
+    pub fn chunk_rows(&self) -> Option<usize> {
+        self.read(BandView::F64(&[]), None, 0).chunk_rows(self.size.0, self.size.1)
+    }
+
     /// Rows `rows` of the level, every band (band after band, each row-major), from `held`: the
     /// rows `row0..` of the level above that [`Step::needed`] gives, every band.
     pub fn rows(&self, held: &RasterData, row0: usize, rows: Range<usize>) -> Result<RasterData> {
@@ -206,5 +212,73 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The half-size average of whole-number bands, written with or without a nodata value among the
+    /// pixels, is each 2 x 2 block's average of its valid pixels rounded half up (the nodata value
+    /// when none is valid), whichever of the average's code paths a window takes: a window of more
+    /// than 1024 x 1024 pixels is cut in two chunks, of which only the first holds nodata.
+    #[test]
+    fn half_size_averages_of_integer_bands_are_those_of_each_block() {
+        let (w, h) = (2100usize, 520usize);
+        for (data_type, nodata) in [(DataType::U8, None), (DataType::U8, Some(0.0)), (DataType::U16, None), (DataType::U16, Some(0.0))] {
+            for bands in [1usize, 4] {
+                let top = if data_type == DataType::U8 { 251 } else { 60_000 };
+                let mut v: Vec<u32> = (0..bands * w * h).map(|i| 1 + (i as u32).wrapping_mul(2_654_435_761) % top).collect();
+                if nodata.is_some() {
+                    // A lone pixel, a whole block, and a block with three of its four pixels, all in the first chunk.
+                    for b in 0..bands {
+                        for (x, y) in [(3, 3), (10, 8), (11, 8), (10, 9), (11, 9), (20, 4), (21, 4), (20, 5)] {
+                            v[b * w * h + y * w + x] = 0;
+                        }
+                    }
+                }
+                let above = if data_type == DataType::U8 {
+                    RasterData::U8(v.iter().map(|&x| x as u8).collect())
+                } else {
+                    RasterData::U16(v.iter().map(|&x| x as u16).collect())
+                };
+                let step = Step { above: (w, h), size: (w / 2, h / 2), bands, data_type, nodata, resampling: Resampling::Average };
+                let level = step.level(&above).unwrap().to_f64_vec();
+                let (ow, oh) = step.size;
+                for b in 0..bands {
+                    for y in 0..oh {
+                        for x in 0..ow {
+                            let block = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(dx, dy)| v[b * w * h + (2 * y + dy) * w + 2 * x + dx]);
+                            let valid: Vec<u32> = block.iter().copied().filter(|&p| nodata != Some(p as f64)).collect();
+                            let want = if valid.is_empty() {
+                                nodata.unwrap()
+                            } else {
+                                (valid.iter().sum::<u32>() as f64 / valid.len() as f64 + 0.5).floor()
+                            };
+                            assert_eq!(level[b * ow * oh + y * ow + x], want, "{data_type:?} {nodata:?} band {b} at ({x}, {y})");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// An average is computed in chunk rows of GDAL's (of about 1024 x 1024 source pixels), and the rows a
+    /// chunk row reads are those of its chunks alone; another method has none.
+    #[test]
+    fn an_average_is_computed_in_chunk_rows_that_read_their_own_source_rows() {
+        let step = |size: usize, resampling| Step {
+            above: (2 * size, 2 * size),
+            size: (size, size),
+            bands: 2,
+            data_type: DataType::U16,
+            nodata: None,
+            resampling,
+        };
+        assert_eq!(step(650, Resampling::Average).chunk_rows(), Some(325));
+        assert_eq!(step(300, Resampling::Average).chunk_rows(), Some(300));
+        assert_eq!(step(650, Resampling::Nearest).chunk_rows(), None);
+        assert_eq!(step(650, Resampling::Bilinear).chunk_rows(), None);
+        let s = step(650, Resampling::Average);
+        let (first, second) = (s.needed(0..325).unwrap(), s.needed(325..650).unwrap());
+        assert_eq!((first, second), (0..651, 650..1300), "the chunk rows share one source row");
+        // A read of one row holds the source rows of its whole chunk row: no `per_read` bounds them.
+        assert_eq!(s.needed(0..1).unwrap(), 0..651);
     }
 }
