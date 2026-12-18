@@ -255,11 +255,32 @@ def test_an_array_scaled_otherwise_than_the_store_is_refused(tmp_path):
     ds["data"].encoding = {"chunks": (8, 8)}
     ds.to_zarr(path)
     part = _part(dtype="int16", nodata=-1).copy()
-    part.attrs["scale_factor"] = 0.5
+    part.encoding["scale_factor"] = 0.5
     with pytest.raises(ValueError, match="scale_factor"):
         part.terrio.to_raster(path, region="auto")
-    part.attrs["scale_factor"] = 0.1
+    part.encoding["scale_factor"] = 0.1
     part.terrio.to_raster(path, region="auto")
+
+
+@xarray_writes_zarr3
+def test_a_scale_that_is_only_an_attribute_of_the_array_is_refused(tmp_path):
+    """Pixels are encoded by the array's encoding: an attribute would be written unscaled."""
+    base = _array(None, "int16", -1)
+    path = str(tmp_path / "x.zarr")
+    ds = base.to_dataset(name="data")
+    ds["data"].attrs.update(grid_mapping="spatial_ref", scale_factor=0.01, add_offset=5.0)
+    ds["data"].encoding = {"chunks": (8, 8)}
+    ds.to_zarr(path)
+    before = _read_terrio(path)
+    part = _part(dtype="int16", nodata=-1).copy()
+    for key, value in (("scale_factor", 0.01), ("add_offset", 5.0)):
+        if key == "add_offset":
+            part.encoding["scale_factor"] = 0.01
+        part.attrs[key] = value
+        with pytest.raises(ValueError, match=f"{key} in its attributes but not in its encoding"):
+            part.terrio.to_raster(path, region="auto")
+        part.attrs.pop(key)
+    np.testing.assert_array_equal(_read_terrio(path), before)
 
 
 def _refused(tmp_path, part, region, match, **kw):

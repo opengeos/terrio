@@ -744,9 +744,15 @@ def _region_offset(
                 atol=1e-3 * abs(step),
             ):
                 raise ValueError(f"the coordinates of {dim} are not evenly spaced")
-    # The values are written as the array encodes them: with the scale and offset the store records.
+    # The values are written as the array's encoding makes them: with the store's scale and offset.
     for key, default in (("scale_factor", 1.0), ("add_offset", 0.0)):
-        mine = float(da.encoding.get(key, da.attrs.get(key, default)))
+        if key in da.attrs and key not in da.encoding:
+            # The pixels are encoded by the encoding alone: an attribute would be written unscaled.
+            raise ValueError(
+                f"the array has {key} in its attributes but not in its encoding, so its values "
+                "would be written as they are, not scaled: put it in the encoding, or remove it"
+            )
+        mine = float(da.encoding.get(key, default))
         if not math.isclose(mine, float(attrs.get(key, default)), rel_tol=1e-9):
             raise ValueError(
                 f"the store's {key} ({attrs.get(key, default)}) is not the array's ({mine}): "
