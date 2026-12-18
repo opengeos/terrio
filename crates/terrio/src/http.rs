@@ -1832,8 +1832,8 @@ const CANCEL_POLL: Duration = Duration::from_millis(50);
 
 impl Http10Close {
     /// Waits for input as [`Transport::await_input`] does, in slices of [`CANCEL_POLL`], and
-    /// fails once `cancel` is set: a stalled response does not hold a cancelled request. The
-    /// connection is then not reused.
+    /// fails once `cancel` is set, or within [`answered_within`] once its grace has passed since: a
+    /// stalled response does not hold a cancelled request. The connection is then not reused.
     fn await_input_unless(&mut self, cancel: &[Arc<AtomicBool>], timeout: NextTimeout) -> std::result::Result<bool, ureq::Error> {
         let started = Instant::now();
         // the whole wait's budget, the per-read timeout included, which each slice would restart
