@@ -915,7 +915,7 @@ fn put_parts(remote: &Remote, path: &Path, only_new: bool, part_size: u64) -> Re
     complete().map_err(|e| {
         // Sent and awaited even when an enclosing operation or a fork has cancelled the upload, as its
         // parts were. A cancelled request is not retried by the request itself, so the abort is retried
-        // here then: a busy store would otherwise keep the parts.
+        // here then, when the store answers it 429 or 5xx: a busy store would otherwise keep the parts.
         // Its attempts share one grace, so that a silent store holds a cancelled upload, or a fork, no longer.
         let abort = || {
             let until = std::time::Instant::now() + PART_ANSWER_GRACE;
@@ -925,8 +925,9 @@ fn put_parts(remote: &Remote, path: &Path, only_new: bool, part_size: u64) -> Re
             let mut sent = send();
             for attempt in 0..options.max_retry {
                 let delay = options.retry_delay.saturating_mul(1 << attempt.min(16));
-                let retry =
-                    sent.as_ref().is_err_and(|e| super::cancelled() && super::error_status(e).is_none_or(|s| matches!(s, 429 | 500..=504)));
+                let retry = sent
+                    .as_ref()
+                    .is_err_and(|e| super::cancelled() && super::error_status(e).is_some_and(|s| matches!(s, 429 | 500..=504)));
                 if !retry || delay >= left() {
                     break;
                 }
@@ -1290,13 +1291,15 @@ mod part_tests {
                 }
                 // Cancelled by an enclosing operation once the upload has started and its first parts are sent.
                 let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let finished = std::sync::atomic::AtomicBool::new(false);
                 let error = std::thread::scope(|scope| {
                     if case == "cancelled" {
                         scope.spawn(|| {
                             let started = |b: &crate::drivers::zarr::remote_tests::Bucket| {
                                 b.requests.iter().any(|(_, target)| target.contains("partNumber=") || target.contains("blockid="))
                             };
-                            while !started(&bucket.lock().unwrap()) {
+                            // Until the upload returns, should it fail before any part.
+                            while !started(&bucket.lock().unwrap()) && !finished.load(std::sync::atomic::Ordering::SeqCst) {
                                 std::thread::sleep(std::time::Duration::from_millis(5));
                             }
                             flag.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1304,7 +1307,9 @@ mod part_tests {
                     }
                     // On this thread, which has the options that name the store.
                     let _scope = crate::http::ReadCancellation::capture_with(flag.clone()).enter();
-                    crate::warnings::capture(|| put_parts(remote, file.path(), case == "exists", 1000))
+                    let put = crate::warnings::capture(|| put_parts(remote, file.path(), case == "exists", 1000));
+                    finished.store(true, std::sync::atomic::Ordering::SeqCst);
+                    put
                 });
                 let (error, warnings) = (error.0.unwrap_err().to_string(), error.1);
                 // The abort is answered, the enclosing cancellation notwithstanding.
