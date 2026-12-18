@@ -1080,6 +1080,25 @@ impl SourceRead<'_> {
         ((r as f64 + 0.5) * incy + w.dreq_off.1 + NEAREST_EPS).max(sy0 as f64).min((sy1 - 1) as f64) as usize
     }
 
+    /// The height, in destination rows, of the chunks an averaging read of the whole destination of
+    /// `dw × dh` is computed in (GDAL's, at most about 1024 × 1024 source pixels): the rows
+    /// [`Self::source_rows`] gives for a range of rows are those of the chunks it touches, so a caller
+    /// that reads whole chunk rows does not read their other source rows again (adjacent chunk rows
+    /// share one row). `None` for another method, a plain copy, or a destination that does not start
+    /// at its origin.
+    pub fn chunk_rows(&self, dw: usize, dh: usize) -> Option<usize> {
+        if self.resampling != Resampling::Average {
+            return None;
+        }
+        let (w, _, _) = self.rows_window(dw, dh, &(0..dh))?;
+        if self.copies(&w) || w.out_off != (0, 0) {
+            return None;
+        }
+        let (ow, oh) = w.out_size;
+        let ratio = (w.dreq_size.0 / ow as f64, w.dreq_size.1 / oh as f64);
+        gdal_chunks(self, w.req_off, ratio, (ow, oh), 0).first().map(|(dst, _)| dst[3])
+    }
+
     /// The source rows a read of the destination rows `rows` of a whole read of `dw × dh`
     /// pixels ([`Self::read_rows`]) uses: `None` when it uses none. Only the read's geometry is
     /// used, not `values`. For GDAL's average, these are the rows of the whole read's chunks
@@ -1816,7 +1835,30 @@ fn gdal_average_rows_into<T: Send>(
                     let x = ax(xs[c].x0);
                     (val(x, r0), val(x + 1, r0), val(x, r1), val(x + 1, r1))
                 };
+                // The columns are consecutive pairs (`spacing_two`): two rows of `2 * nx` samples, summed
+                // as integers (the sums are whole numbers below 2^18, as exact in `f64` as here).
+                macro_rules! halves {
+                    ($v:expr) => {{
+                        let (i0, i1) = (s.at(ax(xs[0].x0), r0), s.at(ax(xs[0].x0), r1));
+                        match ($v.get(i0..i0 + 2 * nx), $v.get(i1..i1 + 2 * nx)) {
+                            (Some(a), Some(b)) => {
+                                let out = &mut line[dx0..dx0 + nx];
+                                for ((o, a), b) in out.iter_mut().zip(a.chunks_exact(2)).zip(b.chunks_exact(2)) {
+                                    *o = Some(((u32::from(a[0]) + u32::from(a[1]) + u32::from(b[0]) + u32::from(b[1]) + 2) >> 2) as f64);
+                                }
+                                true
+                            }
+                            _ => false,
+                        }
+                    }};
+                }
+                let typed = match (wt, s.values) {
+                    (WorkType::U16, super::BandView::U16(v)) => halves!(v),
+                    (WorkType::U8, super::BandView::U8(v)) => halves!(v),
+                    _ => false,
+                };
                 match wt {
+                    _ if typed => {}
                     WorkType::U8 | WorkType::U16 => {
                         for c in 0..nx {
                             let (p, q, r, t) = quad(c);
