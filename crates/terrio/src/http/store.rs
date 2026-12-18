@@ -818,7 +818,12 @@ pub(crate) fn put_file(remote: &Remote, path: &Path, only_new: bool) -> Result<(
         // A store may take the file whole only: an Azure token that may only create blobs, a bucket whose
         // encryption key needs one more permission for parts, or a service that has no parts. A file that
         // one request cannot hold would be sent in parts again.
-        Err(e) if matches!(super::error_status(&e), Some(400 | 403 | 405 | 501)) && std::fs::metadata(path)?.len() <= MAX_SINGLE_UPLOAD => {
+        // Not a cancelled upload, which would write the file after its cancellation.
+        Err(e)
+            if !super::cancelled()
+                && matches!(super::error_status(&e), Some(400 | 403 | 405 | 501))
+                && std::fs::metadata(path)?.len() <= MAX_SINGLE_UPLOAD =>
+        {
             put_if(remote, file_payload(path), only_new)
         }
         sent => sent,
@@ -833,6 +838,7 @@ fn put_parts(remote: &Remote, path: &Path, only_new: bool, part_size: u64) -> Re
     let stamp = file_stamp(path)?;
     let len = stamp.0;
     let changed = || Error::Io(std::io::Error::other(format!("{}: changed while it was uploaded", path.display())));
+    let cancelled = || Error::Io(std::io::Error::other("the upload in parts was cancelled"));
     let part_size = part_size.max(len.div_ceil(MAX_PARTS));
     let count = len.div_ceil(part_size);
     let s3 = matches!(remote, Remote::S3(_));
@@ -861,7 +867,7 @@ fn put_parts(remote: &Remote, path: &Path, only_new: bool, part_size: u64) -> Re
         use std::io::{Seek, SeekFrom};
         // No part is started once an enclosing operation or a fork has cancelled the upload.
         if super::cancelled() {
-            return Err(Error::Io(std::io::Error::other("the upload in parts was cancelled")));
+            return Err(cancelled());
         }
         let (start, number) = (index * part_size, index + 1);
         let size = part_size.min(len - start);
@@ -887,6 +893,10 @@ fn put_parts(remote: &Remote, path: &Path, only_new: bool, part_size: u64) -> Re
         let tags = crate::par::map_waiting(count as usize, at_once as usize, |i| send(i as u64))?;
         if file_stamp(path)? != stamp {
             return Err(changed());
+        }
+        // Parts answered within their grace leave a cancelled upload complete: it is not put together.
+        if super::cancelled() {
+            return Err(cancelled());
         }
         let mut headers = version();
         if only_new {
@@ -1222,6 +1232,40 @@ mod part_tests {
                 assert!(put_file(remote, file.path(), false).unwrap_err().to_string().contains("501"));
                 assert_eq!(bucket.lock().unwrap().objects[PATH], b"old");
             }
+        });
+    }
+
+    /// An upload cancelled while its last part is being received, which is answered within its grace,
+    /// is not put together: the object is kept, and no part is left in S3.
+    #[test]
+    fn an_upload_cancelled_after_its_last_part_is_sent_is_not_completed() {
+        each(|bucket, remote| {
+            let file = file(1000);
+            {
+                let mut b = bucket.lock().unwrap();
+                b.objects.insert(PATH.into(), b"old".to_vec());
+                b.upload_time = std::time::Duration::from_millis(300);
+            }
+            let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let finished = std::sync::atomic::AtomicBool::new(false);
+            let put = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    // Once the part is being received, until the upload returns.
+                    while bucket.lock().unwrap().uploads.0 == 0 && !finished.load(std::sync::atomic::Ordering::SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                });
+                let _scope = crate::http::ReadCancellation::capture_with(flag.clone()).enter();
+                let put = put_parts(remote, file.path(), false, 1000);
+                finished.store(true, std::sync::atomic::Ordering::SeqCst);
+                put
+            });
+            let error = put.unwrap_err().to_string();
+            assert!(error.contains("cancelled"), "{error}");
+            let b = bucket.lock().unwrap();
+            assert_eq!(b.objects[PATH], b"old");
+            assert!(!matches!(remote, Remote::S3(_)) || b.parts.is_empty(), "{:?}", b.requests);
         });
     }
 

@@ -322,7 +322,7 @@ pub(crate) mod remote_tests {
         pub(crate) unreadable: Option<&'static str>,
         /// How long an upload that is not refused takes, and how many are being received, now and at most.
         pub(crate) upload_time: std::time::Duration,
-        uploads: (usize, usize),
+        pub(crate) uploads: (usize, usize),
     }
 
     fn answer(bucket: &Mutex<Bucket>, mut stream: TcpStream) -> Option<()> {
