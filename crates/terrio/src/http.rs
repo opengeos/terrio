@@ -3713,6 +3713,14 @@ impl ExtraRuns {
             }
         }
     }
+
+    /// Gives back those beyond `most`.
+    fn keep(&mut self, most: usize) {
+        if self.0 > most {
+            EXTRA_TAKEN.fetch_sub(self.0 - most, Ordering::SeqCst);
+            self.0 = most;
+        }
+    }
 }
 
 impl Drop for ExtraRuns {
@@ -5075,7 +5083,7 @@ impl Shared {
             }
             // Also cover the caller if the OS refuses every worker and we fall back to serial.
             let _cancellation = cancellation.enter();
-            let extra = ExtraRuns::take(requests.len().saturating_sub(PARALLEL_RUNS));
+            let mut extra = ExtraRuns::take(requests.len().saturating_sub(PARALLEL_RUNS));
             window.widen(extra.0);
             std::thread::scope(|scope| {
                 let mut threads = 0;
@@ -5105,6 +5113,9 @@ impl Shared {
                     threads += usize::from(spawned.is_ok());
                 }
                 drop(sender);
+                // The places of threads the OS refused go back to the other fetches, all of them
+                // when this one falls back to serial.
+                extra.keep(threads.saturating_sub(PARALLEL_RUNS));
                 if threads == 0 {
                     return self.fetch_runs_serially(runs);
                 }
@@ -7780,7 +7791,12 @@ pub(crate) mod tests {
             let rest = ExtraRuns::take(EXTRA_RUNS);
             assert_eq!(rest.0, 2, "the prefetch gave its own back");
             assert_eq!(most_in_flight(9, PARALLEL_RUNS), PARALLEL_RUNS);
-            drop((others, rest));
+            // Those a fetch cannot use, as when the OS refuses its threads, go back at once.
+            let mut others = others;
+            others.keep(1);
+            let freed = ExtraRuns::take(EXTRA_RUNS);
+            assert_eq!(freed.0, EXTRA_RUNS - 3, "only the kept one and the rest stay taken");
+            drop((others, rest, freed));
             EXTRA_TAKEN.load(Ordering::SeqCst) == 0
         });
     }
