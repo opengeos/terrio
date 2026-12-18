@@ -905,6 +905,26 @@ impl SourceRead<'_> {
         (y - self.row0) * self.stride + x - self.col0
     }
 
+    /// Refuses a read of the source columns `cols` and rows `rows` that `values` (and `valid`)
+    /// do not hold: [`Self::at`] checks each pixel only in debug builds, and a pixel outside
+    /// would be another one. Each read path checks its reach once, before its loop.
+    fn check_reach(&self, cols: std::ops::Range<usize>, rows: std::ops::Range<usize>) -> Result<()> {
+        if cols.is_empty() || rows.is_empty() {
+            return Ok(());
+        }
+        let held = self.values.len().min(self.valid.map_or(usize::MAX, <[bool]>::len)) / self.stride.max(1);
+        if cols.start >= self.col0 && cols.end <= self.col0 + self.stride && rows.start >= self.row0 && rows.end <= self.row0 + held {
+            return Ok(());
+        }
+        Err(Error::InvalidData(format!(
+            "a read needs source columns {cols:?} and rows {rows:?}, but holds columns {}..{} and rows {}..{}",
+            self.col0,
+            self.col0 + self.stride,
+            self.row0,
+            self.row0 + held
+        )))
+    }
+
     /// The rows `rows` of a read of the whole destination of `dw × dh` pixels ([`Self::read`])
     /// into `out`, `rows.len()` rows of `dw` pixels: each pixel is computed as the whole read
     /// computes it, so that reads of consecutive row ranges give the whole read, whatever the
@@ -942,15 +962,23 @@ impl SourceRead<'_> {
         let x0 = w.out_off.0;
         if self.copies(&w) {
             let [c0, r0, c1, r1] = self.copy_span(&w);
+            let (a, b) = (ra.max(r0), rb.min(r1));
+            if c0 >= c1 || a >= b {
+                return Ok(());
+            }
+            let (sx, sy) = w.req_off;
+            self.check_reach(sx + c0..sx + c1, sy + a..sy + b)?;
             crate::par::chunks_mut(lines, dw, |k, line| {
                 let r = ra + k;
                 if !(r0..r1).contains(&r) {
                     return;
                 }
-                let row = self.at(w.req_off.0, w.req_off.1 + r);
+                // The row's first pixel copied, which the part holds when its left edge is there.
+                let row = self.at(sx + c0, sy + r);
                 for c in c0..c1 {
-                    if is_valid(row + c) {
-                        line[x0 + c] = f(self.values.get(row + c));
+                    let i = row + c - c0;
+                    if is_valid(i) {
+                        line[x0 + c] = f(self.values.get(i));
                     }
                 }
             });
@@ -964,20 +992,30 @@ impl SourceRead<'_> {
         }
         let (fx, fy, fw, fh) = (w.dreq_off.0, w.dreq_off.1, w.dreq_size.0, w.dreq_size.1);
         if self.resampling == Resampling::Nearest {
+            let (a, b) = (ra.max(r0), rb.min(r1));
+            if c0 >= c1 || a >= b {
+                return Ok(());
+            }
+            // The source column of each destination column, stepped as GDAL steps it.
             let incx = fw / ow as f64;
+            let mut sxf = 0.5 * incx + fx + NEAREST_EPS;
+            let xs: Vec<usize> = (0..ow)
+                .map(|_| {
+                    let sx = sxf.max(sx0 as f64).min((sx1 - 1) as f64) as usize;
+                    sxf += incx;
+                    sx
+                })
+                .collect();
+            let written = &xs[c0..c1];
+            let cols = written.iter().min().copied().unwrap_or(0)..written.iter().max().map_or(0, |&x| x + 1);
+            self.check_reach(cols, self.nearest_row(&w, a)..self.nearest_row(&w, b - 1) + 1)?;
             crate::par::chunks_mut(lines, dw, |k, line| {
                 let r = ra + k;
                 if !(r0..r1).contains(&r) {
                     return;
                 }
                 let sy = self.nearest_row(&w, r);
-                let mut sxf = 0.5 * incx + fx + NEAREST_EPS;
-                for c in 0..ow {
-                    let sx = sxf.max(sx0 as f64).min((sx1 - 1) as f64) as usize;
-                    sxf += incx;
-                    if !(c0..c1).contains(&c) {
-                        continue;
-                    }
+                for (c, &sx) in xs.iter().enumerate().take(c1).skip(c0) {
                     let i = self.at(sx, sy);
                     if is_valid(i) {
                         line[x0 + c] = f(self.values.get(i));
@@ -1010,8 +1048,7 @@ impl SourceRead<'_> {
         };
         if self.resampling == Resampling::Average {
             check_resampling_bytes(self, average_scratch_bytes(ow, rb - ra), retained)?;
-            gdal_average_rows_into(self, w.req_off, (fx, fy, fw, fh), (ow, oh), None, ra..rb, (lines, dw), write);
-            return Ok(());
+            return gdal_average_rows_into(self, w.req_off, (fx, fy, fw, fh), (ow, oh), None, ra..rb, (lines, dw), write);
         }
         let res = resample_window(self, (fx, fy, fw, fh), (ow, oh), ra..rb, retained)?;
         crate::par::chunks_mut(lines, dw, |k, line| write(k, &res[k * ow..(k + 1) * ow], line));
@@ -1538,7 +1575,7 @@ pub(crate) fn gdal_average_with_origin(
 ) -> Result<Vec<Option<f64>>> {
     let scratch = average_scratch_bytes(out.0, rows.len()).unwrap_or(usize::MAX);
     let mut res = resampling_values(s, out.0, rows.len(), retained.saturating_add(scratch))?;
-    gdal_average_rows_into(s, req_off, win, out, origin, rows, (&mut res, out.0), |_, values, line| line.copy_from_slice(values));
+    gdal_average_rows_into(s, req_off, win, out, origin, rows, (&mut res, out.0), |_, values, line| line.copy_from_slice(values))?;
     Ok(res)
 }
 
@@ -1582,11 +1619,11 @@ fn gdal_average_rows_into<T: Send>(
     rows: std::ops::Range<usize>,
     (lines, width): (&mut [T], usize),
     write: impl Fn(usize, &[Option<f64>], &mut [T]) + Sync + Send,
-) {
+) -> Result<()> {
     let (fx, fy, fw, fh) = win;
     let (ow, oh) = out;
     if ow == 0 || oh == 0 {
-        return;
+        return Ok(());
     }
     let ratio = (fw / ow as f64, fh / oh as f64);
     // Offsets are relative to the request's integer origin, as in GDAL.
@@ -1689,6 +1726,57 @@ fn gdal_average_rows_into<T: Send>(
             .collect();
         Columns { spacing_two, xs }
     });
+    // The rows output row `j` averages in a chunk of the request-relative rows `ry0..ry1`:
+    // its footprint `[a, b)`, whether it is clipped, and its rows `[y0, y1)`; `None` when
+    // clipped away.
+    let row_span = |j: usize, (ry0, ry1): (i64, i64)| {
+        let a = delta.1 + (j as f64 + o[1]) * ratio.1;
+        let b = delta.1 + (j as f64 + o[1] + 1.) * ratio.1;
+        let (a, b, clipped) = match clip {
+            Some(c) if a < c[1] || b > c[3] => (a.max(c[1]), b.min(c[3]), true),
+            _ => (a, b, false),
+        };
+        if clipped && b <= a {
+            return None;
+        }
+        let y0 = ((a + 1e-8) as i64).max(ry0);
+        let mut y1 = (b - 1e-8).ceil() as i64;
+        if y1 == y0 {
+            y1 += 1;
+        }
+        Some((a, b, clipped, y0, y1.min(ry1)))
+    };
+    // Absolute source coordinates of request-relative ones: never negative, as each column and
+    // row starts at its chunk's or after.
+    let ax = |x: i64| (x - source_origin.0) as usize;
+    let ay = |y: i64| (y - source_origin.1) as usize;
+    // The source pixels read, `[x0, x1) x [y0, y1)`: the chunks' masks, and the columns and rows
+    // each output pixel averages.
+    let mut reach = [usize::MAX, usize::MAX, 0, 0];
+    let mut add = |x0: usize, y0: usize, x1: usize, y1: usize| {
+        if x0 < x1 && y0 < y1 {
+            reach = [reach[0].min(x0), reach[1].min(y0), reach[2].max(x1), reach[3].max(y1)];
+        }
+    };
+    for (k, &([_, dy0, _, ny], src)) in chunks.iter().enumerate() {
+        let [cx0, cy0, cx1, cy1] = within(src);
+        if s.valid.is_some() {
+            add(cx0, cy0, cx1, cy1);
+        }
+        // Each row of the chunk reads every column of it: the union of each is its reach.
+        let ry = (cy0 as i64 + source_origin.1, cy1 as i64 + source_origin.1);
+        let (mut x0, mut x1, mut y0, mut y1) = (usize::MAX, 0, usize::MAX, 0);
+        for sx in columns[k % across].xs.iter().filter(|sx| !sx.empty) {
+            (x0, x1) = (x0.min(ax(sx.x0)), x1.max(ax(sx.x1.max(sx.x0 + 1))));
+        }
+        for j in rows.start.max(dy0)..rows.end.min(dy0 + ny) {
+            if let Some((_, _, _, a, b)) = row_span(j, ry).filter(|r| r.3 < r.4) {
+                (y0, y1) = (y0.min(ay(a)), y1.max(ay(b)));
+            }
+        }
+        add(x0, y0, x1, y1);
+    }
+    s.check_reach(reach[0]..reach[2], reach[1]..reach[3])?;
     let chunks = crate::par::map_range(chunks.len(), |k| {
         let (dst, src) = chunks[k];
         let [cx0, cy0, cx1, cy1] = within(src);
@@ -1709,9 +1797,6 @@ fn gdal_average_rows_into<T: Send>(
             column: k % across,
         })
     });
-    // Absolute source coordinates of request-relative ones.
-    let ax = |x: i64| (x - source_origin.0) as usize;
-    let ay = |y: i64| (y - source_origin.1) as usize;
     crate::par::chunks_mut(lines, width, |k, to| {
         let j = rows.start + k;
         let mut averages = AVERAGES.take();
@@ -1723,21 +1808,7 @@ fn gdal_average_rows_into<T: Send>(
                 continue;
             }
             let &Columns { spacing_two, ref xs } = &columns[column];
-            let a = delta.1 + (j as f64 + o[1]) * ratio.1;
-            let b = delta.1 + (j as f64 + o[1] + 1.) * ratio.1;
-            let (a, b, clipped) = match clip {
-                Some(c) if a < c[1] || b > c[3] => (a.max(c[1]), b.min(c[3]), true),
-                _ => (a, b, false),
-            };
-            if clipped && b <= a {
-                continue;
-            }
-            let y0 = ((a + 1e-8) as i64).max(ry0);
-            let mut y1 = (b - 1e-8).ceil() as i64;
-            if y1 == y0 {
-                y1 += 1;
-            }
-            y1 = y1.min(ry1);
+            let Some((a, b, clipped, y0, y1)) = row_span(j, (ry0, ry1)) else { continue };
             if spacing_two && !clipped && y1 == y0 + 2 && !masked {
                 // A factor of two without nodata.
                 let (r0, r1) = (ay(y0), ay(y0 + 1));
@@ -1871,6 +1942,7 @@ fn gdal_average_rows_into<T: Send>(
             AVERAGES.set(averages);
         }
     });
+    Ok(())
 }
 
 /// Peak area/convolution scratch, including concurrent rows and vector growth.
@@ -1921,19 +1993,19 @@ fn resampling_scratch_bytes(s: &SourceRead, ratio: (f64, f64), out: (usize, usiz
     per_row.checked_mul(workers).filter(|&bytes| bytes <= isize::MAX as usize)
 }
 
-/// The rows `[y0, y1)` of output row `r`'s footprint `fy + r * ry .. + ry` that an area method
-/// reads: within its rectangles, the part inside `src_rect`.
-fn area_footprint(s: &SourceRead, r: usize, fy: f64, ry: f64) -> (f64, f64) {
-    let [_, by0, _, by1] = s.src_bounds();
-    let y0 = fy + r as f64 * ry;
-    (y0.max(by0), (y0 + ry).min(by1))
+/// The part `[a, b)` of output pixel `i`'s footprint `off + i * ratio .. + ratio` along an axis
+/// that an area method reads: within its rectangles, the part inside `bounds` (of `src_rect`).
+fn area_footprint(i: usize, off: f64, ratio: f64, (lo, hi): (f64, f64)) -> (f64, f64) {
+    let a = off + i as f64 * ratio;
+    (a.max(lo), (a + ratio).min(hi))
 }
 
-/// The source rows `[start, stop)` an area method reads for the footprint rows `[y0, y1)`.
-fn area_rows(s: &SourceRead, y0: f64, y1: f64) -> (usize, usize) {
-    let iy0 = (y0 + 1e-8).floor().max(0.0) as usize;
-    let iy1 = ((y1 - 1e-8).ceil() as usize).min(s.height).max(iy0 + 1).min(s.height);
-    (iy0, iy1)
+/// The source pixels `[start, stop)` along an axis of `n` an area method reads for the
+/// footprint `[a, b)`.
+fn area_pixels(a: f64, b: f64, n: usize) -> (usize, usize) {
+    let start = (a + 1e-8).floor().max(0.0) as usize;
+    let stop = ((b - 1e-8).ceil() as usize).min(n).max(start + 1).min(n);
+    (start, stop)
 }
 
 /// A kernel's taps for output pixel `dst` along an axis, on the source pixels `[lo, hi)`: the
@@ -1950,27 +2022,40 @@ fn kernel_taps(method: Resampling, dst: usize, ratio: f64, off: f64, lo: usize, 
 
 /// The source rows [`resample_window`] reads for the output rows `rows` (of `out.1`).
 fn resample_rows(s: &SourceRead, win: (f64, f64, f64, f64), out: (usize, usize), rows: std::ops::Range<usize>) -> std::ops::Range<usize> {
-    let (_, fy, _, fh) = win;
-    let ry = fh / out.1 as f64;
+    let [_, by0, _, by1] = s.src_bounds();
     let [_, sy0, _, sy1] = s.cover();
-    let (mut lo, mut hi) = (usize::MAX, 0);
-    for r in rows {
+    resample_span(s, (win.1, win.3 / out.1 as f64), rows, (by0, by1), (sy0, sy1), s.height)
+}
+
+/// The source pixels along an axis of `n` that [`resample_window`] reads for the output pixels
+/// `dst` along it, of footprints `off + i * ratio .. + ratio`: an area method's footprints within
+/// `bounds`, or a kernel's taps on the source pixels `cover` the read uses.
+fn resample_span(
+    s: &SourceRead,
+    (off, ratio): (f64, f64),
+    dst: std::ops::Range<usize>,
+    bounds: (f64, f64),
+    (lo, hi): (usize, usize),
+    n: usize,
+) -> std::ops::Range<usize> {
+    let (mut first, mut last) = (usize::MAX, 0);
+    for i in dst {
         let (a, b) = if s.resampling.is_area_based() {
-            let (y0, y1) = area_footprint(s, r, fy, ry);
-            if s.within_rects && y1 <= y0 {
+            let (a, b) = area_footprint(i, off, ratio, bounds);
+            if s.within_rects && b <= a {
                 continue;
             }
-            area_rows(s, y0, y1)
+            area_pixels(a, b, n)
         } else {
-            let (start, stop, _, _) = kernel_taps(s.resampling, r, ry, fy, sy0, sy1);
+            let (start, stop, _, _) = kernel_taps(s.resampling, i, ratio, off, lo, hi);
             (start, stop)
         };
         if a < b {
-            lo = lo.min(a);
-            hi = hi.max(b);
+            first = first.min(a);
+            last = last.max(b);
         }
     }
-    if lo >= hi { 0..0 } else { lo..hi }
+    if first >= last { 0..0 } else { first..last }
 }
 
 /// Resamples a floating-point source window to `out` pixels as GDAL's overview code does
@@ -1996,6 +2081,12 @@ fn resample_window(
     if ow == 0 || oh == 0 {
         return Ok(res);
     }
+    let [bx0, by0, bx1, by1] = s.src_bounds();
+    let [sx0, sy0, sx1, sy1] = s.cover();
+    s.check_reach(
+        resample_span(s, (fx, rx), 0..ow, (bx0, bx1), (sx0, sx1), s.width),
+        resample_span(s, (fy, ry), rows.clone(), (by0, by1), (sy0, sy1), s.height),
+    )?;
     match s.resampling {
         Resampling::Average
         | Resampling::Rms
@@ -2007,21 +2098,17 @@ fn resample_window(
         | Resampling::Q3
         | Resampling::Sum => {
             // Within its rectangles, a destination pixel takes the part of its area inside them.
-            let [bx0, _, bx1, _] = s.src_bounds();
             crate::par::chunks_mut(&mut res, ow, |k, line| {
                 let mut vals: Vec<(f64, f64)> = Vec::new();
-                let (y0, y1) = area_footprint(s, rows.start + k, fy, ry);
+                let (y0, y1) = area_footprint(rows.start + k, fy, ry, (by0, by1));
                 for (c, cell) in line.iter_mut().enumerate() {
-                    let x0 = fx + c as f64 * rx;
-                    let x1 = x0 + rx;
-                    let (x0, x1) = (x0.max(bx0), x1.min(bx1));
+                    let (x0, x1) = area_footprint(c, fx, rx, (bx0, bx1));
                     if s.within_rects && (x1 <= x0 || y1 <= y0) {
                         continue;
                     }
                     vals.clear();
-                    let (iy0, iy1) = area_rows(s, y0, y1);
-                    let ix0 = (x0 + 1e-8).floor().max(0.0) as usize;
-                    let ix1 = ((x1 - 1e-8).ceil() as usize).min(s.width).max(ix0 + 1).min(s.width);
+                    let (iy0, iy1) = area_pixels(y0, y1, s.height);
+                    let (ix0, ix1) = area_pixels(x0, x1, s.width);
                     for y in iy0..iy1 {
                         let wy = (y1.min(y as f64 + 1.0) - y0.max(y as f64)).max(0.0);
                         for x in ix0..ix1 {
@@ -2048,7 +2135,6 @@ fn resample_window(
                 let w = (start..stop).map(|p| method.weight(scale * (p as f64 - center + 0.5))).collect();
                 (start, w)
             };
-            let [sx0, sy0, sx1, sy1] = s.cover();
             let xt: Vec<(usize, Vec<f64>)> = (0..ow).map(|c| taps(c, rx, fx, sx0, sx1)).collect();
             let negative_weights = matches!(method, Resampling::Cubic | Resampling::Lanczos);
             // GDAL's work type is `float` for these types (`GDALGetOvrWorkDataType`), `double` else:
@@ -2368,6 +2454,118 @@ mod tests {
         let again = VrtDataset::from_xml(&v.to_xml()).unwrap();
         assert_eq!(again.bands, v.bands);
         assert_eq!(again.geo_transform, v.geo_transform);
+    }
+
+    /// A read from a part of the source gives the read of the whole source, or refuses the part
+    /// when it lacks a pixel the read uses: never another pixel. Each read path (a copy, nearest,
+    /// kernels, area methods, GDAL's average), within the rectangles and not, with and without a
+    /// mask, at three scales, each side of the part cut one pixel at a time. Reads by strips of
+    /// rows whose parts hold only [`SourceRead::source_rows`], as callers load them, are not
+    /// refused.
+    #[test]
+    fn a_read_refuses_a_part_too_short_instead_of_reading_another_pixel() {
+        use crate::ops::BandView;
+        let (w, h) = (30usize, 24usize);
+        // Distinct values, so that any other pixel read changes the result.
+        let values: Vec<f64> = (0..w * h).map(|i| i as f64 * 1.37 + 0.5).collect();
+        let mask: Vec<bool> = (0..w * h).map(|i| i % 11 != 3).collect();
+        let part = |[c0, r0, c1, r1]: [usize; 4]| {
+            let v: Vec<f64> = (r0..r1).flat_map(|y| values[y * w + c0..y * w + c1].iter().copied()).collect();
+            let m: Vec<bool> = (r0..r1).flat_map(|y| mask[y * w + c0..y * w + c1].iter().copied()).collect();
+            (v, m)
+        };
+        // (source window, destination window, destination size): a copy, down by 2, down by
+        // about 1.7 at fractional offsets, and up by about 2.
+        let scales = [
+            ([6.0, 5.0, 12.0, 10.0], [0.0, 0.0, 12.0, 10.0], (12, 10)),
+            ([6.0, 5.0, 12.0, 10.0], [0.0, 0.0, 6.0, 5.0], (6, 5)),
+            ([6.3, 5.2, 11.9, 10.2], [0.0, 0.0, 7.0, 6.0], (7, 6)),
+            ([6.0, 5.0, 6.0, 5.0], [0.0, 0.0, 13.0, 11.0], (13, 11)),
+        ];
+        let methods = [
+            Resampling::Nearest,
+            Resampling::Bilinear,
+            Resampling::Cubic,
+            Resampling::Lanczos,
+            Resampling::Average,
+            Resampling::Mode,
+            Resampling::Min,
+            Resampling::Sum,
+        ];
+        for (src_rect, dst_rect, (dw, dh)) in scales {
+            for resampling in methods {
+                for within_rects in [true, false] {
+                    for masked in [false, true] {
+                        let case = format!("{resampling:?} {src_rect:?} within {within_rects} masked {masked}");
+                        let read_part = |[c0, r0, c1, r1]: [usize; 4], rows: std::ops::Range<usize>| {
+                            let (v, m) = part([c0, r0, c1, r1]);
+                            let read = SourceRead {
+                                values: BandView::F64(&v),
+                                valid: masked.then_some(&m[..]),
+                                width: w,
+                                height: h,
+                                row0: r0,
+                                col0: c0,
+                                stride: c1 - c0,
+                                src_type: DataType::F64,
+                                src_rect,
+                                dst_rect,
+                                resampling,
+                                working_float: false,
+                                invalid_value: Some(-9.0),
+                                within_rects,
+                            };
+                            let mut out = vec![-1.0; dw * rows.len()];
+                            read.read_rows(dw, dh, rows, &mut out, |v| v).map(|()| out)
+                        };
+                        let whole = read_part([0, 0, w, h], 0..dh).unwrap_or_else(|e| panic!("{case}: {e}"));
+                        // Each side is cut until none of the source window is left, as every
+                        // window starts at (6, 5) or after and ends by (19, 16): the last cut
+                        // must be refused.
+                        let sides = [(20, [1, 0, 0, 0]), (17, [0, 1, 0, 0]), (24, [0, 0, 1, 0]), (19, [0, 0, 0, 1])];
+                        for (last, [l, t, r, b]) in sides {
+                            for cut in 0..=last {
+                                let p = [l * cut, t * cut, w - r * cut, h - b * cut];
+                                match read_part(p, 0..dh) {
+                                    Ok(out) => assert_eq!(out, whole, "{case}: part {p:?}"),
+                                    Err(Error::InvalidData(_)) => {}
+                                    Err(e) => panic!("{case}: part {p:?}: {e}"),
+                                }
+                            }
+                            let p = [l * last, t * last, w - r * last, h - b * last];
+                            assert!(read_part(p, 0..dh).is_err(), "{case}: a part {p:?} without the pixels the read uses is read");
+                        }
+                        // By strips, each from the rows it uses only.
+                        let probe = SourceRead {
+                            values: BandView::F64(&values),
+                            valid: masked.then_some(&mask[..]),
+                            width: w,
+                            height: h,
+                            row0: 0,
+                            col0: 0,
+                            stride: w,
+                            src_type: DataType::F64,
+                            src_rect,
+                            dst_rect,
+                            resampling,
+                            working_float: false,
+                            invalid_value: Some(-9.0),
+                            within_rects,
+                        };
+                        let mut strips = Vec::new();
+                        for rows in [0..dh / 3, dh / 3..dh / 2, dh / 2..dh] {
+                            match probe.source_rows(dw, dh, rows.clone()) {
+                                Some(used) => {
+                                    strips.extend(read_part([0, used.start, w, used.end], rows).unwrap_or_else(|e| panic!("{case}: {e}")))
+                                }
+                                None => strips.extend(vec![-1.0; dw * rows.len()]),
+                            }
+                        }
+                        assert_eq!(strips, whole, "{case}: by strips");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
