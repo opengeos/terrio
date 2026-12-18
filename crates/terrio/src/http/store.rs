@@ -614,7 +614,7 @@ fn write_request_with(
             Ok(r) => r,
             // Not a request the enclosing parallel work cancelled: it would be sent after that work failed.
             Err(e) if attempt < options.max_retry && transient(&e) && !super::cancelled() => {
-                std::thread::sleep(options.retry_delay.saturating_mul(1 << attempt.min(16)));
+                super::sleep_unless_cancelled(options.retry_delay.saturating_mul(1 << attempt.min(16)));
                 // Cancelled while backing off: the request is not sent again.
                 if super::cancelled() {
                     return Err(super::http_error(&url, e));
@@ -658,7 +658,7 @@ fn write_request_with(
             continue;
         }
         if matches!(status, 429 | 500 | 502 | 503 | 504) && attempt < options.max_retry && !super::cancelled() {
-            std::thread::sleep(options.retry_delay.saturating_mul(1 << attempt.min(16)));
+            super::sleep_unless_cancelled(options.retry_delay.saturating_mul(1 << attempt.min(16)));
             // Cancelled while backing off: this answer is the result, and the request is not sent again.
             if !super::cancelled() {
                 super::record_discarded(&counted, &name, response, length);
@@ -1471,7 +1471,7 @@ mod tests {
     }
 
     /// A write answered 503, or whose connection closes unanswered, is not sent again when its work is
-    /// cancelled while it backs off: the answer, or the error, is its result.
+    /// cancelled while it backs off: the answer, or the error, is its result, as soon as it is cancelled.
     #[test]
     fn a_write_cancelled_while_it_backs_off_is_not_sent_again() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1503,7 +1503,9 @@ mod tests {
                     flag.store(true, Ordering::SeqCst);
                 }
             });
-            let options = [("GDAL_HTTP_MAX_RETRY", "3"), ("GDAL_HTTP_RETRY_DELAY", "1")];
+            // A delay longer than any grace: the cancellation ends it.
+            let options = [("GDAL_HTTP_MAX_RETRY", "3"), ("GDAL_HTTP_RETRY_DELAY", "30")];
+            let started = std::time::Instant::now();
             let written = crate::config::with_options(&options, || {
                 write_request_with("PUT", &remote, "", &[], Payload::Bytes(vec![7; 10]), Accept::Success, (None, None), &[])
             });
@@ -1511,6 +1513,7 @@ mod tests {
             let error = written.err().map(|e| e.to_string()).unwrap_or_default();
             assert!(!answered || error.contains("503"), "{error}");
             assert_eq!(sent.load(Ordering::SeqCst), 1, "answered: {answered}: {error}");
+            assert!(started.elapsed() < Duration::from_secs(5), "answered: {answered}: waited {:?}", started.elapsed());
         }
     }
 

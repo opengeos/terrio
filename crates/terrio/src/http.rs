@@ -1800,6 +1800,17 @@ pub(crate) fn cancelled() -> bool {
     CANCEL_READS.with_borrow(|flags| flags.iter().any(|flag| flag.load(Ordering::SeqCst)))
 }
 
+/// Sleeps for `delay`, or until the enclosing parallel work of the calling thread is cancelled.
+pub(crate) fn sleep_unless_cancelled(delay: Duration) {
+    let until = Instant::now() + delay;
+    while let Some(left) = until.checked_duration_since(Instant::now()).filter(|left| !left.is_zero()) {
+        if cancelled() {
+            return;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(20)));
+    }
+}
+
 /// Whether a cancelled response is still awaited: within the grace of [`answered_within`], counted
 /// from the first wait that saw the cancellation.
 fn within_cancel_grace() -> bool {
