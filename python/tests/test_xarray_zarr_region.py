@@ -5,6 +5,7 @@ zarr-python: it must be the array of the store with the region replaced.
 """
 
 import os
+import tempfile
 
 import numpy as np
 import pytest
@@ -20,6 +21,19 @@ from terrio import _terrio  # noqa: E402
 from terrio.rio.errors import RasterioIOError  # noqa: E402
 
 HEIGHT, WIDTH = 20, 30
+
+
+def _symlinks_work():
+    """Whether this platform lets the tests make symbolic links (Windows may not)."""
+    with tempfile.TemporaryDirectory() as folder:
+        try:
+            os.symlink(folder, os.path.join(folder, "link"), target_is_directory=True)
+        except (OSError, NotImplementedError):
+            return False
+    return True
+
+
+needs_symlinks = pytest.mark.skipif(not _symlinks_work(), reason="no symbolic links here")
 
 # xarray writes Zarr stores with zarr-python 3 from release 2025.1 on.
 xarray_writes_zarr3 = pytest.mark.skipif(
@@ -417,6 +431,7 @@ def test_a_sharded_store_with_other_chunk_keys_is_refused(tmp_path):
         _terrio.ZarrWriter.open(str(path))
 
 
+@needs_symlinks
 def test_a_store_with_a_symbolic_link_in_it_is_refused_and_the_target_left_alone(tmp_path):
     path = tmp_path / "s.zarr"
     _array(None, "uint16", 0).terrio.to_raster(str(path), blocksize="8,8")
@@ -430,6 +445,7 @@ def test_a_store_with_a_symbolic_link_in_it_is_refused_and_the_target_left_alone
     assert target.read_text() == "not a chunk"
 
 
+@needs_symlinks
 def test_a_store_whose_array_directory_is_a_symbolic_link_is_refused(tmp_path):
     path = tmp_path / "s.zarr"
     _array(None, "uint16", 0).terrio.to_raster(str(path), blocksize="8,8")
@@ -445,6 +461,7 @@ def test_a_store_whose_array_directory_is_a_symbolic_link_is_refused(tmp_path):
     assert {p.name: p.read_bytes() for p in elsewhere.iterdir()} == before
 
 
+@needs_symlinks
 def test_a_store_that_is_reached_by_a_symbolic_link_takes_a_region(tmp_path):
     made = tmp_path / "made.zarr"
     base = _array(None, "uint16", 0)
@@ -477,7 +494,10 @@ def test_a_boolean_store_is_refused(tmp_path):
         _terrio.ZarrWriter.open(v3)
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="permissions do not bind root")
+@pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() == 0,
+    reason="needs permissions that bind: POSIX, and not root",
+)
 def test_a_store_with_a_directory_that_cannot_be_listed_is_refused(tmp_path):
     path = tmp_path / "s.zarr"
     _array(None, "uint16", 0).terrio.to_raster(str(path), blocksize="8,8", format="ZARR_V3")
