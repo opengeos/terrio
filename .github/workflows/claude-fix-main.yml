@@ -262,6 +262,10 @@ jobs:
         with:
           github_token: ${{ github.token }}
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # A merge through the merge queue is a push by its bot, and the action refuses a run that a
+          # bot started unless it is named here. The job's guards already admit only pushes to main
+          # and daily runs of this repository.
+          allowed_bots: "github-merge-queue"
           prompt: |
             CI failed on main (${{ github.event.workflow_run.event }} run) of ${{ github.repository }} at commit ${{ github.event.workflow_run.head_sha }}. `.cifix/jobs.tsv` lists every failed job (run id, workflow, job, run URL), and `.cifix/logs/<job id>.txt` holds each job's step states (`=== Steps ===`), check-run annotations (`=== Annotations ===`), and matched failure lines (`=== Log matches ===`). The working directory is main at that commit. Read `AGENTS.md` first: the repository's rules.
 
