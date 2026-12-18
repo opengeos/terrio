@@ -5515,6 +5515,8 @@ pub struct ZarrWriter {
     closed: std::sync::atomic::AtomicBool,
     /// Whether the store existed before ([`ZarrWriter::open`]): it is never removed.
     existing: bool,
+    /// The Zarr format its metadata declares (3 for a `zarr.json`, even with the dotted chunk keys of `version`).
+    zarr_format: u8,
     /// The array's attributes of a store that existed (an object, empty for one without, or created).
     attributes: Value,
 }
@@ -5662,6 +5664,7 @@ impl ZarrWriter {
             finished: std::sync::atomic::AtomicBool::new(false),
             closed: std::sync::atomic::AtomicBool::new(false),
             existing: false,
+            zarr_format: if version == Version::V3 { 3 } else { 2 },
             attributes: json!({}),
         })
     }
@@ -5711,7 +5714,11 @@ impl ZarrWriter {
         // Booleans are read as bytes: a byte that is not 0 or 1 would not be a boolean.
         let document = |name: &str| array.node.json(name).ok().flatten();
         let declared = document(".zarray").map(|m| m["dtype"].clone()).or_else(|| document("zarr.json").map(|m| m["data_type"].clone()));
-        if declared.as_ref().and_then(Value::as_str).is_some_and(|d| matches!(d.trim_start_matches(['|', '<', '>']), "b1" | "bool" | "?")) {
+        if declared
+            .as_ref()
+            .and_then(Value::as_str)
+            .is_some_and(|d| matches!(d.strip_prefix(['|', '<', '>', '=']).unwrap_or(d), "b1" | "bool"))
+        {
             return Err(unsupported("it holds booleans"));
         }
         // A 64-bit integer fill value that an `f64` rounds would make a chunk of the rounded value read as the fill.
@@ -5761,16 +5768,21 @@ impl ZarrWriter {
         };
         // The store's root is the directory of the array's node or one above it.
         let (root, key) = array.node.store_and_key();
-        // A chunk that is a link would send its bytes to the file it names.
-        fn has_link(dir: &Path) -> bool {
-            std::fs::read_dir(dir)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .any(|e| e.file_type().is_ok_and(|t| t.is_symlink() || (t.is_dir() && has_link(&e.path()))))
+        // A chunk that is a link would send its bytes to the file it names: what cannot be listed counts as one.
+        fn has_link(dir: &Path) -> std::io::Result<bool> {
+            for entry in std::fs::read_dir(dir)? {
+                let entry = entry?;
+                let kind = entry.file_type()?;
+                if kind.is_symlink() || (kind.is_dir() && has_link(&entry.path())?) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         }
-        if has_link(&if key.is_empty() { Path::new(root).to_path_buf() } else { Path::new(root).join(key) }) {
-            return Err(unsupported("it holds a symbolic link, which a chunk written there would follow"));
+        match has_link(&if key.is_empty() { Path::new(root).to_path_buf() } else { Path::new(root).join(key) }) {
+            Ok(false) => {}
+            Ok(true) => return Err(unsupported("it holds a symbolic link, which a chunk written there would follow")),
+            Err(e) => return Err(unsupported(&format!("its directories cannot all be listed, to check for symbolic links ({e})"))),
         }
         let root = Destination::new(Path::new(root));
         let array_dir = if key.is_empty() { root.clone() } else { root.join(key)? };
@@ -5790,6 +5802,7 @@ impl ZarrWriter {
             finished: std::sync::atomic::AtomicBool::new(false),
             closed: std::sync::atomic::AtomicBool::new(false),
             existing: true,
+            zarr_format: if document(".zarray").is_some() { 2 } else { 3 },
             // Zarr v3 documents may have no `attributes`.
             attributes: if array.attrs.is_object() { array.attrs.clone() } else { json!({}) },
         })
@@ -5802,7 +5815,7 @@ impl ZarrWriter {
 
     /// The Zarr format of the store: 2 or 3.
     pub fn zarr_format(&self) -> u8 {
-        if self.version == Version::V3 { 3 } else { 2 }
+        self.zarr_format
     }
 
     /// The data type of the array.

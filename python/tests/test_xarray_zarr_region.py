@@ -408,10 +408,58 @@ def test_a_boolean_store_is_refused(tmp_path):
     zarr.create_array(path, shape=(16, 16), chunks=(8, 8), dtype="bool", zarr_format=2)
     with pytest.raises(terrio.errors.UnsupportedError, match="boolean"):
         _terrio.ZarrWriter.open(path)
+    # Every spelling of the byte order the reader maps to a boolean.
+    for spelling in ("b1", "|b1", "=b1", "<b1"):
+        document = tmp_path / "b.zarr" / ".zarray"
+        meta = document.read_text()
+        document.write_text(meta.replace('"|b1"', f'"{spelling}"') if spelling != "|b1" else meta)
+        with pytest.raises(terrio.errors.UnsupportedError, match="boolean"):
+            _terrio.ZarrWriter.open(path)
+        document.write_text(meta)
     v3 = str(tmp_path / "b3.zarr")
     zarr.create_array(v3, shape=(16, 16), chunks=(8, 8), dtype="bool", zarr_format=3)
     with pytest.raises(terrio.errors.UnsupportedError, match="boolean"):
         _terrio.ZarrWriter.open(v3)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="permissions do not bind root")
+def test_a_store_with_a_directory_that_cannot_be_listed_is_refused(tmp_path):
+    path = tmp_path / "s.zarr"
+    _array(None, "uint16", 0).terrio.to_raster(str(path), blocksize="8,8", format="ZARR_V3")
+    hidden = path / "s" / "c" / "0"
+    hidden.chmod(0)
+    try:
+        with pytest.raises(terrio.errors.UnsupportedError, match="cannot all be listed"):
+            _terrio.ZarrWriter.open(str(path))
+    finally:
+        hidden.chmod(0o755)
+    _terrio.ZarrWriter.open(str(path))
+
+
+def test_a_zarr_v3_store_with_dotted_chunk_keys_takes_a_region_of_an_array_without_nodata(tmp_path):
+    import json
+
+    base = _array(None, "uint16", None)
+    path = tmp_path / "s.zarr"
+    base.terrio.to_raster(str(path), blocksize="8,8", format="ZARR_V3")
+    array = path / "s"
+    meta = json.loads((array / "zarr.json").read_text())
+    meta["chunk_key_encoding"] = {"name": "v2", "configuration": {"separator": "."}}
+    (array / "zarr.json").write_text(json.dumps(meta))
+    for chunk in sorted((array / "c").glob("*/*")):
+        chunk.rename(array / f"{chunk.parent.name}.{chunk.name}")
+    for parent in (array / "c").glob("*"):
+        parent.rmdir()
+    (array / "c").rmdir()
+    assert _terrio.ZarrWriter.open(str(path)).zarr_format == 3
+    part = (base.isel(y=slice(8, 16), x=slice(8, 16)) + 1).astype("uint16")
+    part.terrio.to_raster(str(path), region="auto")
+    expected = _north_up(base)[0].copy()
+    expected[8:16, 8:16] = part.values
+    assert not (array / "c").exists()
+    assert (array / "1.1").is_file()
+    np.testing.assert_array_equal(_read_zarr(str(path)), expected)
+    np.testing.assert_array_equal(_read_terrio(str(path))[0], expected)
 
 
 def test_an_integer_fill_value_that_a_float_cannot_hold_is_refused(tmp_path):
