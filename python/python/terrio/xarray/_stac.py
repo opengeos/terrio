@@ -59,15 +59,49 @@ _POINT_METHODS = (
 # A variable of more chunks warns: dask needs over 1 kB for each before anything is read.
 _MANY_CHUNKS = 500_000
 # The files one block of several time steps reads at once, and all such blocks together: each
-# read holds its source pixels, and dask computes several blocks at once.
+# read holds its source pixels, and dask computes several blocks at once. Past the 16 reads, up to
+# 48 more start while these extra ones hold under 512 MiB (`_AssetReader._held`): a remote read
+# mostly waits for the network (about 0.45 s before the first byte from a cloud store across an
+# ocean), and 16 do not keep a link busy.
 _BLOCK_THREADS = 8
 _BLOCK_READS = threading.BoundedSemaphore(16)
+_EXTRA_READS = 48
+_EXTRA_BYTES = 512 << 20
+_READ_OVERHEAD = 64 << 10  # what any read holds besides its pixels
+
+
+class _ExtraReads:
+    """The reads started past the 16 of `_BLOCK_READS`, and the bytes of pixels they hold."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.count = 0
+        self.nbytes = 0
+
+    def take(self, nbytes: int) -> bool:
+        """Starts a read of `nbytes` if one more fits, and says whether it did."""
+        with self._lock:
+            if self.count >= _EXTRA_READS or self.nbytes + nbytes > _EXTRA_BYTES:
+                return False
+            self.count += 1
+            self.nbytes += nbytes
+            return True
+
+    def give(self, nbytes: int) -> None:
+        """Ends a read `take` started."""
+        with self._lock:
+            self.count -= 1
+            self.nbytes -= nbytes
+
+
+_EXTRA = _ExtraReads()
 
 
 def _renew_block_reads() -> None:
     """Frees all the reads in a forked child, which has none of the threads that hold them."""
-    global _BLOCK_READS
+    global _BLOCK_READS, _EXTRA
     _BLOCK_READS = threading.BoundedSemaphore(16)
+    _EXTRA = _ExtraReads()
 
 
 if hasattr(os, "register_at_fork"):
@@ -257,7 +291,16 @@ class _AssetReader:
         callers = [dict(env.options) for env in _env_stack()]
 
         def one(step: int, boxes: list[tuple[int, _Box]]) -> None:
-            while not _BLOCK_READS.acquire(timeout=0.1):
+            nbytes = sum(self._held(item, box) for item, box in boxes)
+            if self.merged:  # `_merge`'s mask of the pixels still missing
+                nbytes += (r1 - r0) * (c1 - c0)
+            extra = False
+            while not _BLOCK_READS.acquire(blocking=False):
+                if _EXTRA.take(nbytes):
+                    extra = True
+                    break
+                if _BLOCK_READS.acquire(timeout=0.1):
+                    break
                 _check_cancelled()
                 if stop.is_set():
                     return
@@ -274,7 +317,10 @@ class _AssetReader:
                 stop.set()
                 raise
             finally:
-                _BLOCK_READS.release()
+                if extra:
+                    _EXTRA.give(nbytes)
+                else:
+                    _BLOCK_READS.release()
 
         pool = ThreadPoolExecutor(workers)
         try:
@@ -289,6 +335,30 @@ class _AssetReader:
             stop.set()  # an interrupt too drops the reads not started yet
             pool.shutdown(cancel_futures=True)
         return out
+
+    def _held(self, item: int, box: _Box) -> int:
+        """At most the bytes a read of an item's pixels in a box holds, for the reads' budget.
+
+        Per pixel of the box: the pixels as read, and in the variable's data type when masked
+        (both live while converted); the masks of which are valid (masked, reprojected, or of a
+        merged day with those `_merge` makes); and when enlarged, the copies `take` makes. A
+        reprojected or resampled item also holds its source window at full resolution (an
+        overview's is smaller), and each read `_READ_OVERHEAD`.
+        """
+        top, bottom, left, right = box
+        grid = self.warps[item]
+        masks = 4 if self.merged else 2 if grid is not None else 1 if self.masked else 0
+        per = self.native.itemsize + masks
+        if self.masked:
+            per += self.dtype.itemsize
+        if self.repeats[item] != (1, 1):
+            per += 2 * self.dtype.itemsize + masks
+        held = (bottom - top) * (right - left) * per + _READ_OVERHEAD
+        if grid is not None:
+            region = (left, top, right - left, bottom - top)
+            window = _terrio.RegionWarp(**grid).source_window(region) or (0, 0, 0, 0)
+            held += window[2] * window[3] * (self.native.itemsize + 1)
+        return held
 
     def _merge(
         self,
