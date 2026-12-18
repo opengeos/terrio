@@ -10,6 +10,7 @@ from test_xarray_zarr_blocks import _bucket
 
 import terrio
 import terrio.rio
+from terrio.rio.env import getenv
 
 URL = "s3://bucket/dir/out.parquet"
 KEY = "/bucket/dir/out.parquet"
@@ -66,7 +67,7 @@ def test_a_geoparquet_object_holds_the_bytes_of_the_local_file(tmp_path, monkeyp
 
 
 @contextmanager
-def _write_only_store():
+def _write_only_store(requests=None):
     """A store that counts what is put and answers reads of objects 403 (its listing is empty)."""
     puts = []
 
@@ -81,13 +82,18 @@ def _write_only_store():
             self.send_header("Content-Length", "0")
             self.end_headers()
 
+        def handle_one_request(self):
+            super().handle_one_request()
+            if requests is not None and self.raw_requestline:
+                requests.append(self.requestline)
+
         def do_PUT(self):
             self.rfile.read(int(self.headers.get("Content-Length", "0")))
             puts.append(self.path)
             self.reply(200)
 
         def do_GET(self):
-            if self.path.startswith("/bucket/dir/seen.parquet"):
+            if self.path.startswith("/bucket/dir/seen."):
                 # An object that is there: its first byte, as a one-byte range asks.
                 self.send_response(206)
                 self.send_header("Content-Range", "bytes 0-0/1")
@@ -133,7 +139,23 @@ def test_the_refusal_to_replace_an_object_does_not_name_its_credentials(tmp_path
     source = tmp_path / "zones.geojson"
     source.write_text(json.dumps(FEATURES))
     with _write_only_store() as puts:
-        with pytest.raises(terrio.InvalidArgumentError, match="already exists") as refused:
+        with pytest.raises(terrio.UnsupportedError, match="only local outputs") as refused:
             terrio.concat([str(source)], "s3://bucket/dir/seen.parquet?sv=1&sig=SECRET")
         assert "SECRET" not in str(refused.value)
+        assert puts == []
+
+
+def test_only_the_names_of_writers_are_looked_for(tmp_path):
+    source = tmp_path / "zones.geojson"
+    source.write_text(json.dumps(FEATURES))
+    requests = []
+    with _write_only_store(requests) as puts:
+        endpoint = getenv()["AWS_S3_ENDPOINT"]
+        with pytest.raises(terrio.UnsupportedError, match="only local outputs") as refused:
+            terrio.concat([str(source)], f"http://{endpoint}/x.parquet?sv=1&sig=SECRET")
+        assert "SECRET" not in str(refused.value)
+        assert requests == []
+        # An object named as a Zarr store is one file for a vector output.
+        with pytest.raises(terrio.InvalidArgumentError, match="already exists"):
+            terrio.concat([str(source)], "s3://bucket/dir/seen.zarr", format="Parquet")
         assert puts == []

@@ -3298,7 +3298,8 @@ mod remote_write {
                 let signed = "az://container/seen.parquet?sv=1&sig=SECRET";
                 let tokens = ["read", source, "!", "write", signed].map(String::from);
                 errors.push(("pipeline", Pipeline::from_tokens(&tokens).unwrap().run().map(drop).unwrap_err().to_string()));
-                assert!(errors[0].1.contains("exists"), "{errors:?}");
+                // A signed name is not one a writer writes to: refused, and not looked for.
+                assert!(!errors[0].1.contains("exists"), "{errors:?}");
             });
             // Names the writers refuse before they look.
             for name in [
@@ -3324,6 +3325,23 @@ mod remote_write {
                     ("convert", convert(source, name, &Default::default()).unwrap_err().to_string()),
                 ]);
             }
+            // A name no writer writes to (plain HTTP with a signed query) is not looked for: its writer refuses it.
+            bucket.lock().unwrap().requests.clear();
+            let plain = format!("{endpoint}/x.parquet?sv=1&sig=SECRET");
+            let tokens = ["read", source, "!", "write", plain.as_str()].map(String::from);
+            assert!(!crate::vsi::file_output_exists(&plain).unwrap());
+            assert!(!crate::vsi::output_exists(&plain, None).unwrap());
+            errors.push(("pipeline (http)", Pipeline::from_tokens(&tokens).unwrap().run().map(drop).unwrap_err().to_string()));
+            assert!(bucket.lock().unwrap().requests.is_empty(), "{:?}", bucket.lock().unwrap().requests);
+            // An object named as a Zarr store is one file for a vector output.
+            bucket.lock().unwrap().objects.insert("/bucket/seen.zarr".into(), b"old".to_vec());
+            assert!(crate::vsi::file_output_exists("s3://bucket/seen.zarr").unwrap());
+            let tokens = ["read", source, "!", "write", "s3://bucket/seen.zarr", "--format", "Parquet"].map(String::from);
+            let error = Pipeline::from_tokens(&tokens).unwrap().run().map(drop).unwrap_err().to_string();
+            assert!(error.contains("exists"), "{error}");
+            let options = CreateOptions { ..Default::default() };
+            assert!(create(&[layer()], "s3://bucket/seen.zarr", &options).unwrap_err().to_string().contains("already exists"));
+            assert_eq!(bucket.lock().unwrap().objects["/bucket/seen.zarr"], b"old");
             // A local name that reads as a location is not looked for in a store.
             bucket.lock().unwrap().requests.clear();
             for name in ["s3://user:PASSWORD@bucket/x.parquet", "s3://bucket:80/x.parquet?sig=SECRET"] {

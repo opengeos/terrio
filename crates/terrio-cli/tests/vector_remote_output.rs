@@ -6,19 +6,25 @@ use std::net::TcpListener;
 use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
 
+/// Every request line received.
+type Requests = Arc<Mutex<Vec<String>>>;
+
 /// The objects put, by path.
 type Puts = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
 /// A store whose reads of objects are all answered 403, as for credentials that write but cannot read
 /// (a listing is empty); the objects put are counted, by path.
-fn write_only_store() -> (String, Puts) {
+fn write_only_store() -> (String, Puts, Requests) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     let puts: Puts = Arc::default();
     let kept = puts.clone();
+    let requests: Requests = Arc::default();
+    let seen = requests.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let puts = kept.clone();
+            let seen = seen.clone();
             std::thread::spawn(move || {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut head = String::new();
@@ -39,12 +45,13 @@ fn write_only_store() -> (String, Puts) {
                 reader.read_exact(&mut body).unwrap();
                 let mut words = head.split_whitespace();
                 let (method, path) = (words.next().unwrap(), words.next().unwrap());
+                seen.lock().unwrap().push(format!("{method} {path}"));
                 let mut out = "";
                 let mut extra = "";
                 let status = if method == "PUT" {
                     puts.lock().unwrap().push((path.to_string(), body));
                     "200 OK"
-                } else if path.starts_with("/bucket/seen.parquet") {
+                } else if path.starts_with("/bucket/seen.") {
                     // An object that is there: its first byte, as a one-byte range asks.
                     out = "x";
                     extra = "Content-Range: bytes 0-0/1\r\n";
@@ -61,7 +68,7 @@ fn write_only_store() -> (String, Puts) {
             });
         }
     });
-    (endpoint, puts)
+    (endpoint, puts, requests)
 }
 
 fn terrio(endpoint: &str, args: &[&str]) -> Output {
@@ -86,7 +93,7 @@ fn an_object_that_cannot_be_read_is_replaced_only_with_overwrite() {
     let input = dir.path().join("in.geojson");
     std::fs::write(&input, r#"{"type":"FeatureCollection","name":"zones","features":[{"type":"Feature","properties":{"a":1},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#).unwrap();
     let input = input.to_str().unwrap();
-    let (endpoint, puts) = write_only_store();
+    let (endpoint, puts, _) = write_only_store();
     let url = "s3://bucket/out.parquet";
     for args in [vec!["rename-layer", input, url, "--output-layer", "sites"], vec!["edit", input, url, "--crs", "EPSG:4326"]] {
         let refused = terrio(&endpoint, &args);
@@ -108,13 +115,41 @@ fn the_refusal_to_replace_an_object_does_not_name_its_credentials() {
     let input = dir.path().join("in.geojson");
     std::fs::write(&input, r#"{"type":"FeatureCollection","name":"zones","features":[{"type":"Feature","properties":{"a":1},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#).unwrap();
     let input = input.to_str().unwrap();
-    let (endpoint, puts) = write_only_store();
+    let (endpoint, puts, _) = write_only_store();
     let url = "s3://bucket/seen.parquet?sv=1&sig=SECRET";
     for args in [vec!["rename-layer", input, url, "--output-layer", "sites"], vec!["edit", input, url, "--crs", "EPSG:4326"]] {
         let refused = terrio(&endpoint, &args);
         let error = String::from_utf8_lossy(&refused.stderr).into_owned();
-        assert!(!refused.status.success() && error.contains("already exists"), "{args:?}: {error}");
+        assert!(!refused.status.success() && error.contains("only local outputs"), "{args:?}: {error}");
         assert!(!error.contains("SECRET"), "{args:?}: {error}");
+        assert!(puts.lock().unwrap().is_empty(), "{args:?} sent an object");
+    }
+}
+
+/// A name no writer writes to (plain HTTP with a signed query) is not looked for, and an object named as a
+/// Zarr store is one file for a vector output.
+#[test]
+fn only_the_names_of_writers_are_looked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.geojson");
+    std::fs::write(&input, r#"{"type":"FeatureCollection","name":"zones","features":[{"type":"Feature","properties":{"a":1},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#).unwrap();
+    let input = input.to_str().unwrap();
+    let (endpoint, puts, requests) = write_only_store();
+    let plain = format!("{endpoint}/x.parquet?sv=1&sig=SECRET");
+    for args in [vec!["rename-layer", input, &plain, "--output-layer", "sites"], vec!["edit", input, &plain, "--crs", "EPSG:4326"]] {
+        let refused = terrio(&endpoint, &args);
+        let error = String::from_utf8_lossy(&refused.stderr).into_owned();
+        assert!(!refused.status.success() && error.contains("only local outputs") && !error.contains("SECRET"), "{args:?}: {error}");
+        assert!(requests.lock().unwrap().is_empty(), "{args:?} looked for it: {:?}", requests.lock().unwrap());
+    }
+    let zarr = "s3://bucket/seen.zarr";
+    for args in [
+        vec!["rename-layer", input, zarr, "-f", "Parquet", "--output-layer", "sites"],
+        vec!["edit", input, zarr, "-f", "Parquet", "--crs", "EPSG:4326"],
+    ] {
+        let refused = terrio(&endpoint, &args);
+        let error = String::from_utf8_lossy(&refused.stderr).into_owned();
+        assert!(!refused.status.success() && error.contains("already exists"), "{args:?}: {error}");
         assert!(puts.lock().unwrap().is_empty(), "{args:?} sent an object");
     }
 }
