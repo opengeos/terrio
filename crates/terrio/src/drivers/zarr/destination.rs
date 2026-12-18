@@ -391,8 +391,12 @@ pub(crate) mod remote_tests {
                 out = "<CompleteMultipartUploadResult></CompleteMultipartUploadResult>".into();
             }
         } else if method == "DELETE" && field("uploadId").is_some() {
-            b.parts.remove(path);
-            status = "204 No Content";
+            if b.busy.remove(target) {
+                status = "503 Slow Down";
+            } else {
+                b.parts.remove(path);
+                status = "204 No Content";
+            }
         } else if refused && (method == "PUT" || method == "POST") {
             status = b.refusal.unwrap_or("403 Forbidden");
         } else if method == "PUT" {

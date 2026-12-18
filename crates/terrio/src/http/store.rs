@@ -628,6 +628,7 @@ fn write_request_with(
             && let Some(r) = header("x-amz-bucket-region")
             && s3::valid_region(&r)
             && region.as_deref() != Some(r.as_str())
+            && !super::cancelled()
         {
             discovered = true;
             region = Some(r);
@@ -637,6 +638,7 @@ fn write_request_with(
         }
         if matches!(status, 307 | 308)
             && let Some(location) = header("location")
+            && !super::cancelled()
         {
             redirects += 1;
             if redirects > MAX_REDIRECTS {
@@ -904,9 +906,27 @@ fn put_parts(remote: &Remote, path: &Path, only_new: bool, part_size: u64) -> Re
         Ok(())
     };
     complete().map_err(|e| {
-        // Sent even when an enclosing operation or a fork has cancelled the upload, as its parts were.
-        let abort = || request("DELETE", &format!("?{upload}"), &[], Payload::Empty, Accept::Missing);
-        if s3 && let Err(abort) = super::answered_within(PART_ANSWER_GRACE, abort) {
+        // Sent and awaited even when an enclosing operation or a fork has cancelled the upload, as its
+        // parts were. A cancelled request is not retried by the request itself, so the abort is retried
+        // here then: a busy store would otherwise keep the parts.
+        let abort = || {
+            let send = || {
+                super::answered_within(PART_ANSWER_GRACE, || request("DELETE", &format!("?{upload}"), &[], Payload::Empty, Accept::Missing))
+            };
+            let options = HttpOptions::from_env();
+            let mut sent = send();
+            for attempt in 0..options.max_retry {
+                let retry =
+                    sent.as_ref().is_err_and(|e| super::cancelled() && super::error_status(e).is_none_or(|s| matches!(s, 429 | 500..=504)));
+                if !retry {
+                    break;
+                }
+                std::thread::sleep(options.retry_delay.saturating_mul(1 << attempt.min(16)));
+                sent = send();
+            }
+            sent
+        };
+        if s3 && let Err(abort) = abort() {
             crate::warnings::warn(format!("the parts of a failed upload were not removed, and the store may bill them: {abort}"));
         }
         exists_hint(e, only_new)
@@ -1251,7 +1271,12 @@ mod part_tests {
                     } else {
                         0
                     });
-                    b.busy = (case == "refused").then(|| busy.clone()).into_iter().collect();
+                    // A busy store answers the abort of a cancelled upload 503 once.
+                    b.busy = match case {
+                        "refused" => [busy.clone()].into(),
+                        "cancelled" => [format!("{PATH}?uploadId=id%2F1")].into(),
+                        _ => Default::default(),
+                    };
                     b.requests.clear();
                 }
                 // Cancelled by an enclosing operation once the upload has started and its first parts are sent.
