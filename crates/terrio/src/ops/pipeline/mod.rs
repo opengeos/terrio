@@ -490,8 +490,17 @@ impl PipelineResult {
         let paths = self.output_names();
         for (i, a) in self.artifacts.iter().enumerate() {
             let s = a.spec();
-            if !s.overwrite && !s.append && crate::vsi::output_exists(&s.path, s.format.as_deref().and_then(RasterDriver::from_name))? {
-                return Err(invalid(&format!("output {:?} exists; use --overwrite or --append", s.path)));
+            // A raster output may be a Zarr store; a vector dataset or a definition is one file.
+            let raster = matches!(a, Artifact::Data { data: PipelineData::Raster(_), .. });
+            let exists = || {
+                if raster {
+                    crate::vsi::output_exists(&s.path, s.format.as_deref().and_then(RasterDriver::from_name))
+                } else {
+                    crate::vsi::file_output_exists(&s.path)
+                }
+            };
+            if !s.overwrite && !s.append && exists()? {
+                return Err(invalid(&format!("output {:?} exists; use --overwrite or --append", crate::vfs::shown_local_path(&s.path))));
             }
             if !s.overwrite
                 && !s.append
@@ -509,7 +518,8 @@ impl PipelineResult {
                         raster_options(spec)?;
                     }
                     PipelineData::Vector(_) => {
-                        vector_options(spec)?;
+                        // Before any output is written: an object is not appended to or updated.
+                        crate::ops::vector_filter::check_write_mode(&spec.path, &vector_options(spec)?, write_mode(spec))?;
                     }
                 },
             }
@@ -540,18 +550,14 @@ impl PipelineResult {
                             }
                         })?;
                     }
-                    PipelineData::Vector(layers) => crate::ops::vector_filter::write_vector_with_mode(
-                        layers,
-                        &spec.path,
-                        &vector_options(spec)?,
-                        if spec.append {
-                            WriteMode::Append
-                        } else if spec.overwrite {
-                            WriteMode::Overwrite
-                        } else {
-                            WriteMode::Create
-                        },
-                    )?,
+                    PipelineData::Vector(layers) => {
+                        let options = vector_options(spec)?;
+                        let mode = write_mode(spec);
+                        // An object that appeared since the check above is kept.
+                        crate::vsi::only_new_objects(!spec.overwrite && !spec.append, || {
+                            crate::ops::vector_filter::write_vector_with_mode(layers, &spec.path, &options, mode)
+                        })?;
+                    }
                 },
             }
         }
@@ -567,6 +573,15 @@ fn raster_options(spec: &WriteSpec) -> Result<crate::RasterWriteOptions> {
         return Err(invalid("raster output needs a recognized extension or format"));
     }
     Ok(crate::RasterWriteOptions { driver, ..Default::default() })
+}
+fn write_mode(spec: &WriteSpec) -> WriteMode {
+    if spec.append {
+        WriteMode::Append
+    } else if spec.overwrite {
+        WriteMode::Overwrite
+    } else {
+        WriteMode::Create
+    }
 }
 fn vector_options(spec: &WriteSpec) -> Result<crate::VectorWriteOptions> {
     let driver =

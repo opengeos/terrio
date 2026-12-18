@@ -33,7 +33,7 @@ const MAX_OUTPUT: usize = 100_000;
 const INSTRUCTIONS: &str = "terrio reads, writes and converts geospatial rasters, vector datasets and point clouds in pure Rust, with GDAL-style commands.\n\
 - Each tool runs one `terrio` command; `args` is its command line after the command name, one argument per item, e.g. info with [\"dem.tif\", \"--json\"].\n\
 - The tool's description is the command's --help: its arguments and options.\n\
-- Inputs can be local paths, URLs, cloud objects (s3://, gs://, az://) or zip members; most commands write local output files, while `vsi`, and commands writing a raster to a GeoTIFF, a COG or a Zarr store (.zarr), can also write S3 and Azure objects. Use absolute paths for local files.\n\
+- Inputs can be local paths, URLs, cloud objects (s3://, gs://, az://) or zip members; most commands write local output files, while `vsi`, and commands writing a raster to a GeoTIFF, a COG or a Zarr store (.zarr), or a vector layer to a GeoParquet file, can also write S3 and Azure objects. Use absolute paths for local files.\n\
 - Start with info (--json) to see what a dataset holds; formats lists the formats terrio reads and writes.";
 
 /// Commands that only read: they write no file.

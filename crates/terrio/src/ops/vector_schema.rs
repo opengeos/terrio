@@ -1235,13 +1235,24 @@ pub struct CreateOptions {
 /// GeoPackages. Z and M flags of empty layers are not recorded (terrio's writers take them
 /// from the features), with a warning.
 pub fn create(layers: &[CreatedLayer], path: &str, o: &CreateOptions) -> Result<()> {
+    // An object is kept, as a local file is, unless replacing it is allowed: also when it appears after the look.
+    crate::vsi::only_new_objects(!o.overwrite, || create_dataset(layers, path, o))
+}
+
+fn create_dataset(layers: &[CreatedLayer], path: &str, o: &CreateOptions) -> Result<()> {
     use crate::formats::VectorDriver;
     if layers.is_empty() {
         return Err(Error::InvalidArgument("no layer to create".into()));
     }
-    let exists = std::path::Path::new(path).exists();
+    // An object that is replaced is not looked for: credentials that cannot read could not tell.
+    let exists = if crate::vsi::Node::writable_prefix(path).is_some() {
+        !(o.overwrite && !o.update) && crate::vsi::file_output_exists(path)?
+    } else {
+        std::path::Path::new(path).exists()
+    };
     if exists && !o.update && !o.overwrite {
-        return Err(Error::InvalidArgument(format!("'{path}' already exists: give overwrite (to replace it) or update (to add layers)")));
+        let shown = crate::vfs::shown_local_path(path);
+        return Err(Error::InvalidArgument(format!("'{shown}' already exists: give overwrite (to replace it) or update (to add layers)")));
     }
     for c in layers {
         if c.z || c.m {
@@ -1256,7 +1267,8 @@ pub fn create(layers: &[CreatedLayer], path: &str, o: &CreateOptions) -> Result<
     if exists && o.update {
         let existing = crate::list_layers(path)?;
         if let Some(l) = plain.iter().find(|l| existing.iter().any(|e| e.eq_ignore_ascii_case(&l.name))) {
-            return Err(Error::InvalidArgument(format!("'{path}' already has a layer named '{}'", l.name)));
+            let shown = crate::vfs::shown_local_path(path);
+            return Err(Error::InvalidArgument(format!("'{shown}' already has a layer named '{}'", l.name)));
         }
         if driver != Some(VectorDriver::GPKG) {
             return Err(Error::Unsupported("layers can only be added to an existing GeoPackage".into()));

@@ -161,12 +161,12 @@ fn is_local_name(path: &str, depth: usize) -> bool {
 /// How an error names `path`, which [`Location::parse`] reads as a local path: as given, unless it
 /// is written as a location, a URL (`ftp://...`, whose scheme has two characters or more, unlike a
 /// drive letter), a `/vsi<name>/` virtual file system prefix (`/vsis3_streaming/...`), or a
-/// subdataset name whose file is (`NETCDF:"gcs://...":var`, [`wraps_location`]). Such a name is
+/// subdataset name whose file is (`NETCDF:"gcs://...":var`, `wraps_location`). Such a name is
 /// shown as [`crate::vsi::redact_diagnostic_location`] shows locations, without the userinfo,
 /// query or fragment that may hold its credentials. Local archive and subfile wrappers
 /// (`/vsizip/{/tmp/a.zip}/member?q`, `/vsisubfile/...`, `ept:///...`) keep literal local archive
 /// and member names while remote archive locations are redacted whole.
-pub(crate) fn shown_local_path(path: &str) -> std::borrow::Cow<'_, str> {
+pub fn shown_local_path(path: &str) -> std::borrow::Cow<'_, str> {
     if is_local_name(path, MAX_SUBFILE_DEPTH) && !wraps_location(path) { path.into() } else { crate::vsi::redact_diagnostic_location(path) }
 }
 

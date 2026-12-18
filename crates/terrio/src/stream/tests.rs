@@ -3038,3 +3038,422 @@ fn sorting_by_bbox_refuses_more_features_than_memory_holds() {
     sink(false, VectorDriver::Parquet).hold(&features, Some(1)).unwrap();
     sink(true, VectorDriver::GeoJSON).hold(&features, Some(1)).unwrap();
 }
+
+/// GeoParquet files written to an object store.
+#[cfg(all(remote, feature = "zarr", feature = "parquet"))]
+mod remote_write {
+    use super::*;
+    use crate::drivers::vector::parquet_options::{ParquetCompression, ParquetGeometryEncoding};
+    use crate::drivers::zarr::remote_tests::{Bucket, with_bucket};
+    use std::sync::Mutex;
+
+    /// The ways to write a file: whole, in a stream (with the profile of its features, as the options
+    /// need), by a conversion (a stream, or the features held to sort them).
+    const WAYS: [&str; 3] = ["write_vector", "FeatureWriter", "convert"];
+
+    fn write(way: &str, layer: &Layer, source: &str, path: &str, options: &VectorWriteOptions) -> Result<()> {
+        match way {
+            "write_vector" => crate::write_vector(std::slice::from_ref(layer), path, options),
+            "FeatureWriter" => {
+                let profile = LayerProfile::of(layer);
+                let mut w = FeatureWriter::create(path, layer, Some(&profile), options)?;
+                for c in layer.features.chunks(6) {
+                    let mut chunk = schema_of(layer);
+                    chunk.features = c.to_vec();
+                    w.write(&chunk)?;
+                }
+                w.finish()
+            }
+            _ => convert(source, path, &ConvertOptions { write: options.clone(), chunk_size: 6, ..Default::default() }),
+        }
+    }
+
+    fn options(
+        compression: ParquetCompression,
+        row_group_size: usize,
+        sorted: bool,
+        encoding: ParquetGeometryEncoding,
+    ) -> VectorWriteOptions {
+        let mut options = VectorWriteOptions::default();
+        options.parquet.compression = compression;
+        options.parquet.row_group_size = row_group_size;
+        options.parquet.sort_by_bbox = sorted;
+        options.parquet.geometry_encoding = encoding;
+        options
+    }
+
+    /// The object holds the bytes of the local file, over the ways to write, compressions, row groups,
+    /// sorting and geometry encodings, whether or not an object is there, in S3 and Azure; it is sent in
+    /// one request, no temporary file stays, and it reads back.
+    #[test]
+    fn an_object_holds_the_bytes_of_the_local_file() {
+        with_bucket(|bucket| {
+            let endpoint = crate::config::get("AWS_S3_ENDPOINT").unwrap();
+            let (dir, tmp) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let layer = sample(53);
+            let source = dir.path().join("in.geojson");
+            let source = source.to_str().unwrap();
+            crate::write_vector(std::slice::from_ref(&layer), source, &Default::default()).unwrap();
+            let local = dir.path().join("out.parquet");
+            let local = local.to_str().unwrap();
+            let azure = [("CPL_AZURE_ENDPOINT", endpoint.as_str()), ("AZURE_STORAGE_ACCOUNT", "account")];
+            crate::config::with_options(&[("TERRIO_TMPDIR", tmp.path().to_str().unwrap())], || {
+                for way in WAYS {
+                    for (compression, row_group, sorted, encoding) in [
+                        (ParquetCompression::Snappy, 65_536, false, ParquetGeometryEncoding::Wkb),
+                        (ParquetCompression::None, 10, false, ParquetGeometryEncoding::Wkb),
+                        (ParquetCompression::Gzip, 10, true, ParquetGeometryEncoding::Wkb),
+                        (ParquetCompression::Snappy, 20, false, ParquetGeometryEncoding::GeoArrow),
+                    ] {
+                        for (store, url) in [("s3", "s3://bucket/dir/out.parquet"), ("az", "az://container/dir/out.parquet")] {
+                            let what = format!("{way} {compression:?} {row_group} {sorted} {encoding:?} {store}");
+                            let options = options(compression, row_group, sorted, encoding);
+                            let _ = std::fs::remove_file(local);
+                            write(way, &layer, source, local, &options).unwrap();
+                            let send = || {
+                                bucket.lock().unwrap().requests.clear();
+                                write(way, &layer, source, url, &options).unwrap();
+                            };
+                            let check = |replaced: bool| {
+                                let b = bucket.lock().unwrap();
+                                assert_eq!(b.requests.iter().filter(|(method, _)| method == "PUT").count(), 1, "{what} {replaced}");
+                                assert_eq!(b.objects.len(), 1, "{what} {replaced}");
+                                let (path, object) = b.objects.first_key_value().unwrap();
+                                assert!(
+                                    path.ends_with("/dir/out.parquet") || path.ends_with("/container/dir/out.parquet"),
+                                    "{what}: {path}"
+                                );
+                                assert!(*object == std::fs::read(local).unwrap(), "{what} {replaced}");
+                                assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0, "{what} {replaced}");
+                            };
+                            let run = |bucket: &Mutex<Bucket>| {
+                                bucket.lock().unwrap().objects.clear();
+                                send();
+                                check(false);
+                                // An object that is there is replaced.
+                                let path = bucket.lock().unwrap().objects.keys().next().unwrap().clone();
+                                bucket.lock().unwrap().objects.insert(path, b"old".to_vec());
+                                send();
+                                check(true);
+                            };
+                            if store == "s3" {
+                                run(bucket);
+                                let read = crate::open_vector("s3://bucket/dir/out.parquet", &Default::default()).unwrap();
+                                assert_eq!(read.layers[0].len(), layer.len(), "{what}");
+                            } else {
+                                crate::config::with_options(&azure, || run(bucket));
+                            }
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    /// A writer whose encoder failed (its file is full) stays failed: a later chunk or `finish` is an error
+    /// too, so that no object is replaced by a file that lacks rows, and a local file is not reported
+    /// complete.
+    // /dev/full is Linux's.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_writer_that_failed_never_sends() {
+        with_bucket(|bucket| {
+            let tmp = tempfile::tempdir().unwrap();
+            crate::config::with_options(&[("TERRIO_TMPDIR", tmp.path().to_str().unwrap())], || {
+                let layer = sample(400);
+                let mut options = VectorWriteOptions { driver: Some(VectorDriver::Parquet), ..Default::default() };
+                options.parquet.row_group_size = 4;
+                let profile = LayerProfile::of(&layer);
+                let old = b"old".to_vec();
+                bucket.lock().unwrap().objects.insert("/bucket/out.parquet".into(), old.clone());
+                // A local file that is full, and the file of an object whose encoder writes to a full file.
+                let local = FeatureWriter::create("/dev/full", &layer, Some(&profile), &options).unwrap();
+                let enc = geoparquet::ParquetEncoder::new(&layer, &profile).with_options(&options.parquet, &layer, &profile).unwrap();
+                let full = BufWriter::new(File::create("/dev/full").unwrap());
+                let remote = crate::vsi::RemoteFile::create("s3://bucket/out.parquet").unwrap();
+                let object = FeatureWriter { sink: Box::new(ParquetSink::new(enc.writer(full).unwrap(), enc, remote)) };
+                for (what, mut w) in [("local", local), ("object", object)] {
+                    let mut failed = false;
+                    for _ in 0..400 {
+                        failed = w.write(&layer).is_err();
+                        if failed {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    assert!(failed, "{what}: a full file is an error");
+                    // The failure is kept, whatever follows.
+                    let later = w.write(&layer);
+                    let finished = w.finish();
+                    assert!(later.is_err() && finished.is_err(), "{what}: {later:?} {finished:?}");
+                }
+                let b = bucket.lock().unwrap();
+                assert_eq!(b.objects["/bucket/out.parquet"], old);
+                assert!(b.requests.iter().all(|(method, _)| method != "PUT"), "{:?}", b.requests);
+                assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+            });
+        });
+    }
+
+    /// Writers that refuse an existing output unless told to replace it, as for a local file (`create`, a
+    /// pipeline), keep an object that is there, also one that appears after they looked, or that the
+    /// credentials cannot read.
+    #[test]
+    fn an_object_is_replaced_only_when_asked() {
+        use crate::ops::pipeline::Pipeline;
+        use crate::ops::vector_schema::{CreateOptions, CreatedLayer, create};
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("in.geojson");
+        let source = source.to_str().unwrap();
+        crate::write_vector(std::slice::from_ref(&sample(5)), source, &Default::default()).unwrap();
+        let url = "s3://bucket/out.parquet";
+        let created = |overwrite| {
+            let layer = CreatedLayer { layer: Layer::new("sites"), spatial: false, z: false, m: false, fid: None };
+            create(&[layer], url, &CreateOptions { overwrite, ..Default::default() })
+        };
+        let piped = |overwrite: bool| {
+            let mut tokens = vec!["read", source, "!", "write", url];
+            tokens.extend(overwrite.then_some("--overwrite"));
+            Pipeline::from_tokens(&tokens.into_iter().map(String::from).collect::<Vec<_>>())?.run().map(drop)
+        };
+        type Writer<'a> = &'a dyn Fn(bool) -> Result<()>;
+        let writers: [(&str, Writer); 2] = [("create", &created), ("pipeline", &piped)];
+        for (name, write) in writers {
+            with_bucket(|bucket| {
+                let old = b"old".to_vec();
+                let key = "/bucket/out.parquet";
+                bucket.lock().unwrap().objects.insert(key.into(), old.clone());
+                // It is there when asked.
+                let error = write(false).unwrap_err().to_string();
+                assert!(error.contains("exists"), "{name}: {error}");
+                assert_eq!(bucket.lock().unwrap().objects[key], old, "{name}");
+                // It appears after the look: the store refuses to replace it.
+                bucket.lock().unwrap().unreadable = Some("404 Not Found");
+                let error = write(false).unwrap_err().to_string();
+                assert!(error.contains("exists"), "{name}: {error}");
+                assert_eq!(bucket.lock().unwrap().objects[key], old, "{name}");
+                bucket.lock().unwrap().unreadable = None;
+            });
+        }
+        // `create` replaces the object it is allowed to.
+        with_bucket(|bucket| {
+            bucket.lock().unwrap().objects.insert("/bucket/out.parquet".into(), b"old".to_vec());
+            created(true).unwrap();
+            assert_ne!(bucket.lock().unwrap().objects["/bucket/out.parquet"], b"old");
+        });
+        // Also with credentials that cannot read: an object that is replaced is not looked for.
+        with_bucket(|bucket| {
+            let mut b = bucket.lock().unwrap();
+            b.objects.insert("/bucket/out.parquet".into(), b"old".to_vec());
+            b.unreadable = Some("403 Forbidden");
+            drop(b);
+            created(true).unwrap();
+            assert_ne!(bucket.lock().unwrap().objects["/bucket/out.parquet"], b"old");
+            assert!(created(false).unwrap_err().to_string().contains("cannot tell whether the file exists"));
+        });
+    }
+
+    /// An object is the exact key: objects below `out.parquet/` do not make a free key exist.
+    #[test]
+    fn a_key_with_objects_below_it_is_free_for_a_file() {
+        with_bucket(|bucket| {
+            bucket.lock().unwrap().objects.insert("/bucket/out.parquet/part-0".into(), b"x".to_vec());
+            assert!(!crate::vsi::file_output_exists("s3://bucket/out.parquet").unwrap());
+            let layer = sample(5);
+            let options = VectorWriteOptions { driver: Some(VectorDriver::Parquet), ..Default::default() };
+            crate::write_vector(std::slice::from_ref(&layer), "s3://bucket/out.parquet", &options).unwrap();
+            assert!(crate::vsi::file_output_exists("s3://bucket/out.parquet").unwrap());
+        });
+    }
+
+    /// A raster output with objects below its key (`out.tif/x`) exists, as does a Zarr store (a prefix with no
+    /// object at its key): a raster writer refuses both without overwriting.
+    #[test]
+    fn a_raster_output_that_is_a_prefix_exists() {
+        use crate::ops::create::{CreateOptions, create_raster_file};
+        with_bucket(|bucket| {
+            for (name, below) in [("out.tif", "/bucket/out.tif/x"), ("out.zarr", "/bucket/out.zarr/.zgroup")] {
+                bucket.lock().unwrap().objects.insert(below.into(), b"x".to_vec());
+                let url = format!("s3://bucket/{name}");
+                assert!(crate::vsi::output_exists(&url, None).unwrap(), "{name}");
+                let o = CreateOptions { size: Some((4, 4)), ..Default::default() };
+                let error = create_raster_file(&url, None, &o, &Default::default()).unwrap_err().to_string();
+                assert!(error.contains("exists"), "{name}: {error}");
+                assert!(
+                    bucket.lock().unwrap().requests.iter().all(|(method, _)| method != "PUT"),
+                    "{name}: {:?}",
+                    bucket.lock().unwrap().requests
+                );
+            }
+        });
+    }
+
+    /// A pipeline refuses to append to an object before it writes any output.
+    #[test]
+    fn a_pipeline_refuses_an_update_of_an_object_before_writing() {
+        use crate::ops::pipeline::Pipeline;
+        with_bucket(|bucket| {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("in.geojson");
+            let source = source.to_str().unwrap();
+            crate::write_vector(std::slice::from_ref(&sample(5)), source, &Default::default()).unwrap();
+            let tokens = [
+                "read",
+                source,
+                "!",
+                "materialize",
+                "--output",
+                "s3://bucket/a.parquet",
+                "!",
+                "write",
+                "s3://bucket/b.parquet",
+                "--append",
+            ];
+            let error = Pipeline::from_tokens(&tokens.map(String::from)).unwrap().run().map(drop).unwrap_err().to_string();
+            assert!(error.contains("replaced whole"), "{error}");
+            let b = bucket.lock().unwrap();
+            assert!(b.objects.is_empty() && b.requests.iter().all(|(method, _)| method != "PUT"), "{:?}", b.requests);
+        });
+    }
+
+    /// The refusals of writers name the output without the userinfo, query or fragment that may hold its
+    /// credentials: a signed query, or a password.
+    #[test]
+    fn refusals_do_not_name_the_credentials_of_an_output() {
+        use crate::ops::pipeline::Pipeline;
+        use crate::ops::vector_schema::{CreateOptions, CreatedLayer, create};
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("in.geojson");
+        let source = source.to_str().unwrap();
+        crate::write_vector(std::slice::from_ref(&sample(5)), source, &Default::default()).unwrap();
+        let layer = || CreatedLayer { layer: Layer::new("sites"), spatial: false, z: false, m: false, fid: None };
+        with_bucket(|bucket| {
+            let endpoint = crate::config::get("AWS_S3_ENDPOINT").unwrap();
+            let azure = [("CPL_AZURE_ENDPOINT", endpoint.as_str()), ("AZURE_STORAGE_ACCOUNT", "account")];
+            let mut errors = Vec::new();
+            // An object that is there, named by a signed URL: it is found by the look of the writer.
+            crate::config::with_options(&azure, || {
+                crate::write_vector(std::slice::from_ref(&sample(2)), "az://container/seen.parquet", &Default::default()).unwrap();
+                assert_eq!(bucket.lock().unwrap().objects.len(), 1);
+                let signed = "az://container/seen.parquet?sv=1&sig=SECRET";
+                let tokens = ["read", source, "!", "write", signed].map(String::from);
+                errors.push(("pipeline", Pipeline::from_tokens(&tokens).unwrap().run().map(drop).unwrap_err().to_string()));
+                // A signed name is not one a writer writes to: refused, and not looked for.
+                assert!(!errors[0].1.contains("exists"), "{errors:?}");
+            });
+            // Names the writers refuse before they look.
+            for name in [
+                "https://user:PASSWORD@account.blob.core.windows.net/c/x.parquet?sv=1&sig=SECRET",
+                "https://account.blob.core.windows.net/c/x.parquet?sv=1&sig=SECRET#SECRET",
+                "s3://bucket/x.parquet?sv=1&sig=SECRET",
+            ] {
+                let append = crate::ops::vector_filter::WriteMode::Append;
+                let options = VectorWriteOptions { driver: Some(VectorDriver::Parquet), ..Default::default() };
+                let tokens = ["read", source, "!", "write", name, "--append"].map(String::from);
+                errors.extend([
+                    ("write_vector", crate::write_vector(std::slice::from_ref(&sample(2)), name, &options).unwrap_err().to_string()),
+                    (
+                        "write_vector_with_mode",
+                        crate::ops::vector_filter::write_vector_with_mode(&[sample(2)], name, &options, append).unwrap_err().to_string(),
+                    ),
+                    ("create", create(&[layer()], name, &CreateOptions::default()).unwrap_err().to_string()),
+                    (
+                        "create (update)",
+                        create(&[layer()], name, &CreateOptions { update: true, ..Default::default() }).unwrap_err().to_string(),
+                    ),
+                    ("pipeline", Pipeline::from_tokens(&tokens).unwrap().run().map(drop).unwrap_err().to_string()),
+                    ("convert", convert(source, name, &Default::default()).unwrap_err().to_string()),
+                ]);
+            }
+            // A name no writer writes to (plain HTTP with a signed query) is not looked for: its writer refuses it.
+            bucket.lock().unwrap().requests.clear();
+            let plain = format!("{endpoint}/x.parquet?sv=1&sig=SECRET");
+            let tokens = ["read", source, "!", "write", plain.as_str()].map(String::from);
+            assert!(!crate::vsi::file_output_exists(&plain).unwrap());
+            assert!(!crate::vsi::output_exists(&plain, None).unwrap());
+            errors.push(("pipeline (http)", Pipeline::from_tokens(&tokens).unwrap().run().map(drop).unwrap_err().to_string()));
+            assert!(bucket.lock().unwrap().requests.is_empty(), "{:?}", bucket.lock().unwrap().requests);
+            // An object named as a Zarr store is one file for a vector output.
+            bucket.lock().unwrap().objects.insert("/bucket/seen.zarr".into(), b"old".to_vec());
+            assert!(crate::vsi::file_output_exists("s3://bucket/seen.zarr").unwrap());
+            let tokens = ["read", source, "!", "write", "s3://bucket/seen.zarr", "--format", "Parquet"].map(String::from);
+            let error = Pipeline::from_tokens(&tokens).unwrap().run().map(drop).unwrap_err().to_string();
+            assert!(error.contains("exists"), "{error}");
+            let options = CreateOptions { ..Default::default() };
+            assert!(create(&[layer()], "s3://bucket/seen.zarr", &options).unwrap_err().to_string().contains("already exists"));
+            assert_eq!(bucket.lock().unwrap().objects["/bucket/seen.zarr"], b"old");
+            // A local name that reads as a location is not looked for in a store.
+            bucket.lock().unwrap().requests.clear();
+            for name in ["s3://user:PASSWORD@bucket/x.parquet", "s3://bucket:80/x.parquet?sig=SECRET"] {
+                let _ = crate::vsi::output_exists(name, None);
+            }
+            assert!(bucket.lock().unwrap().requests.is_empty(), "{:?}", bucket.lock().unwrap().requests);
+            for (writer, error) in &errors {
+                assert!(!error.contains("SECRET") && !error.contains("PASSWORD"), "{writer}: {error}");
+            }
+        });
+    }
+
+    /// A write that fails, or is abandoned, leaves the object that was there, and no temporary file. A
+    /// name that is no file, or an update in place, is refused before anything is sent, as is another
+    /// format; a busy store is asked again.
+    #[test]
+    fn a_failed_write_keeps_the_object() {
+        with_bucket(|bucket| {
+            let (dir, tmp) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let layer = sample(53);
+            let source = dir.path().join("in.geojson");
+            let source = source.to_str().unwrap();
+            crate::write_vector(std::slice::from_ref(&layer), source, &Default::default()).unwrap();
+            crate::config::with_options(&[("TERRIO_TMPDIR", tmp.path().to_str().unwrap())], || {
+                let (old, url) = (b"old".to_vec(), "s3://bucket/out.parquet");
+                let options = VectorWriteOptions::default();
+                for way in WAYS {
+                    {
+                        let mut b = bucket.lock().unwrap();
+                        b.objects.insert("/bucket/out.parquet".into(), old.clone());
+                        b.refused.insert("/bucket/out.parquet".into());
+                    }
+                    let error = write(way, &layer, source, url, &options).unwrap_err().to_string();
+                    assert!(error.contains("403"), "{way}: {error}");
+                    bucket.lock().unwrap().requests.clear();
+                    for name in ["s3://bucket", "s3://bucket/", "s3://bucket/dir/"] {
+                        let error = write(
+                            way,
+                            &layer,
+                            source,
+                            name,
+                            &VectorWriteOptions { driver: Some(VectorDriver::Parquet), ..options.clone() },
+                        );
+                        assert!(error.unwrap_err().to_string().contains("does not name a file"), "{way} {name}");
+                    }
+                    let error = write(way, &layer, source, "s3://bucket/out.fgb", &options).unwrap_err().to_string();
+                    assert!(error.contains("only local outputs"), "{way}: {error}");
+                    // Abandoned before it is finished.
+                    let profile = LayerProfile::of(&layer);
+                    let mut abandoned = FeatureWriter::create(url, &layer, Some(&profile), &options).unwrap();
+                    let mut chunk = schema_of(&layer);
+                    chunk.features = layer.features[..6].to_vec();
+                    abandoned.write(&chunk).unwrap();
+                    drop(abandoned);
+                    {
+                        let mut b = bucket.lock().unwrap();
+                        assert_eq!(b.requests, [], "{way}");
+                        assert_eq!(b.objects["/bucket/out.parquet"], old, "{way}");
+                        b.refused.clear();
+                        b.busy.insert("/bucket/out.parquet".into());
+                    }
+                    write(way, &layer, source, url, &options).unwrap();
+                    assert_ne!(bucket.lock().unwrap().objects["/bucket/out.parquet"], old, "{way}");
+                    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0, "{way}");
+                }
+                // An object is replaced whole, not appended to.
+                bucket.lock().unwrap().objects.insert("/bucket/out.parquet".into(), old.clone());
+                let mode = crate::ops::vector_filter::WriteMode::Append;
+                let error = crate::ops::vector_filter::write_vector_with_mode(std::slice::from_ref(&layer), url, &options, mode);
+                assert!(error.unwrap_err().to_string().contains("replaced whole"));
+                assert_eq!(bucket.lock().unwrap().objects["/bucket/out.parquet"], old);
+            });
+        });
+    }
+}
