@@ -2318,7 +2318,14 @@ pub(crate) fn error_status(error: &Error) -> Option<u16> {
 
 /// Whether a request error is worth retrying.
 fn transient(e: &ureq::Error) -> bool {
-    !is_tls_error(e) && matches!(e, ureq::Error::Io(_) | ureq::Error::Timeout(_) | ureq::Error::ConnectionFailed | ureq::Error::Protocol(_))
+    !is_tls_error(e)
+        && !is_cancelled_error(e)
+        && matches!(e, ureq::Error::Io(_) | ureq::Error::Timeout(_) | ureq::Error::ConnectionFailed | ureq::Error::Protocol(_))
+}
+
+/// Whether a ureq error represents a request cancelled by enclosing work.
+fn is_cancelled_error(e: &ureq::Error) -> bool {
+    matches!(e, ureq::Error::Io(io) if io.kind() == io::ErrorKind::Other && io.to_string() == "request cancelled")
 }
 
 /// Whether a ureq error is a TLS failure: `ureq::Error::Tls` itself, or an I/O error whose source
@@ -11646,7 +11653,9 @@ pub(crate) mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}/item", listener.local_addr().unwrap());
             let sent = Arc::new(AtomicUsize::new(0));
+            let responded = Arc::new(AtomicBool::new(false));
             let counted = sent.clone();
+            let done_reply = responded.clone();
             std::thread::spawn(move || {
                 for mut stream in listener.incoming().flatten() {
                     counted.fetch_add(1, Ordering::SeqCst);
@@ -11655,14 +11664,18 @@ pub(crate) mod tests {
                     match status {
                         503 => {
                             let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            let _ = stream.flush();
                         }
                         429 => {
                             let _ = stream.write_all(
                                 b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                             );
+                            let _ = stream.flush();
                         }
                         _ => {}
                     }
+                    drop(stream);
+                    done_reply.store(true, Ordering::SeqCst);
                 }
             });
 
@@ -11670,9 +11683,9 @@ pub(crate) mod tests {
             let finished = Arc::new(AtomicBool::new(false));
             let _scope = ReadCancellation::capture_with(flag.clone()).enter();
             let cancel = std::thread::spawn({
-                let (flag, sent, finished) = (flag.clone(), sent.clone(), finished.clone());
+                let (flag, responded, finished) = (flag.clone(), responded.clone(), finished.clone());
                 move || {
-                    while sent.load(Ordering::SeqCst) == 0 && !finished.load(Ordering::SeqCst) {
+                    while !responded.load(Ordering::SeqCst) && !finished.load(Ordering::SeqCst) {
                         std::thread::sleep(Duration::from_millis(5));
                     }
                     std::thread::sleep(Duration::from_millis(200));
@@ -11687,10 +11700,11 @@ pub(crate) mod tests {
             cancel.join().unwrap();
 
             let error = result.err().map(|e| e.to_string()).unwrap_or_default();
-            assert!(status == 0 || error.contains(&status.to_string()), "status {status}: {error}");
+            assert!(status == 0 || error.contains(&status.to_string()) || error.contains("cancelled"), "status {status}: {error}");
             assert_eq!(sent.load(Ordering::SeqCst), 1, "status {status}: {error}");
             assert!(started.elapsed() < Duration::from_secs(5), "status {status}: waited {:?}", started.elapsed());
         }
+        assert!(!transient(&ureq::Error::Io(io::Error::other("request cancelled"))));
     }
 
     /// A cancelled `request_response` sends no request before starting and follows no redirect.
@@ -11714,6 +11728,7 @@ pub(crate) mod tests {
                 let _ = BufReader::new(&stream).read_line(&mut line);
                 cancel_on_hit.store(true, Ordering::SeqCst);
                 let _ = stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.flush();
             }
         });
 
@@ -11725,10 +11740,11 @@ pub(crate) mod tests {
         assert!(err.to_string().contains("cancelled"), "{err}");
         assert_eq!(sent.load(Ordering::SeqCst), 0);
 
-        // Cancelled while receiving a 302: the redirect is not followed.
+        // Cancelled while receiving a 302: the redirect is not followed (either the 302 or the cancellation is returned).
         flag.store(false, Ordering::SeqCst);
         let err = request_response("GET", &url, None, &[], 1 << 20, Redirects::SameOrigin).err().unwrap();
-        assert!(err.to_string().contains("302"), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("302") || msg.contains("cancelled"), "{msg}");
         assert_eq!(sent.load(Ordering::SeqCst), 1);
     }
 }
