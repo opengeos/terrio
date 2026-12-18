@@ -304,7 +304,8 @@ impl FileDb {
     /// jump as runs from one page, twice as long each time it goes on in order (see
     /// [`next_run`]), so that a chain spread over the file costs rounds rather than many pages
     /// it does not hold. Callers give chains of at most half the budget, but for the first leaf's
-    /// or row's, which the budget cuts.
+    /// or row's and those of a window asked for as one range ([`FileDb::stretch`]), which the
+    /// budget cuts.
     fn prefetch_chains(&self, chains: Vec<(u32, usize)>, budget: usize) -> Result<()> {
         // (next page, pages left in the chain, pages to ask for)
         let mut chains: Vec<(u32, usize, usize)> = chains.into_iter().map(|(p, left)| (p, left, left)).collect();
@@ -340,23 +341,67 @@ impl FileDb {
         Ok(())
     }
 
+    /// How many of the first `pages` (leaves, in order) a scan asks for as one range, when rows
+    /// longer than a page leave their overflow pages between the leaves: the leaves within two
+    /// budgets of pages of the first (a prefetch may hold half the cache). `None` when the leaves
+    /// lie close (they are asked for as they are), or when the gaps are not their own overflow
+    /// pages' (a range could hold other tables' pages). `known` is what the scan has learned of
+    /// that ([`FileDb::prefetch_scan`] checks it on each window); until then the first leaf is read
+    /// to tell.
+    fn stretch(&self, pages: &[u32], budget: usize, known: &mut Option<bool>) -> Option<usize> {
+        let first = *pages.first()?;
+        if !pages.is_sorted() || *known == Some(false) {
+            return None;
+        }
+        let limit = first.saturating_add(u32::try_from(budget.saturating_mul(2)).unwrap_or(u32::MAX));
+        let leaves = pages.partition_point(|&p| p < limit).max(1);
+        let span = (pages[leaves - 1] - first) as usize + 1;
+        if is_dense(span, leaves) {
+            return None;
+        }
+        if *known == Some(true) {
+            return Some(leaves);
+        }
+        self.prefetch([first]).ok()?;
+        let page = self.page(first).ok()?;
+        let cells = sqlite::table_leaf_cells(&page, first, self.usable).ok().filter(|_| page[if first == 1 { 100 } else { 0 }] == 0x0d)?;
+        let own: usize = cells.iter().filter_map(|c| self.overflow_chain(&page, c.payload_start, c.payload_size)).map(|c| c.1).sum();
+        let ordered = own > 0 && span <= leaves.saturating_mul(1 + own).saturating_mul(3) / 2;
+        *known = Some(ordered);
+        ordered.then_some(leaves)
+    }
+
     /// Prefetches `pages` of a scan, then the overflow pages of the rows of the first of them
     /// that are table leaves, as many as half the `budget` holds (the first leaf's, whatever they
     /// take, up to the budget: the read of a longer chain fetches the rest a budget at a time).
     /// Returns how many of the first pages that covers (at least one). Pages that cannot be read
     /// are left for the scan to report.
     ///
+    /// Leaves with overflow pages between them ([`FileDb::stretch`]) are asked for as one range
+    /// with those pages, and all of them are covered: their chains are not cut at half the
+    /// `budget`, but only by the budget itself in [`FileDb::prefetch_chains`]. Each window of leaves then tells `ordered`
+    /// whether the gaps between them are their own overflow pages (at least two thirds of the
+    /// pages of the span are leaves and their chains), so that a table written in turns with
+    /// others, or whose rows grow longer, loses one window to a wrong answer, not the scan.
+    ///
     /// The `extra` pages are fetched in the same request plan, to be read after it.
-    fn prefetch_scan(&self, pages: &[u32], extra: &[u32], budget: usize) -> Result<usize> {
-        // A failure of the extra pages must not hide the rows of `pages`: they are asked for alone,
-        // and the scan reports the extra pages' error when it reaches them.
-        if let Err(error) = self.prefetch(pages.iter().chain(extra).copied()) {
-            if extra.is_empty() {
+    fn prefetch_scan(&self, pages: &[u32], extra: &[u32], budget: usize, ordered: &mut Option<bool>) -> Result<usize> {
+        let stretch = self.stretch(pages, budget, ordered);
+        let pages = &pages[..stretch.unwrap_or(pages.len())];
+        let wanted: Vec<u32> = match stretch {
+            Some(_) => (pages[0]..=pages[pages.len() - 1]).collect(),
+            None => pages.to_vec(),
+        };
+        // A failure of the extra pages, or of another table's pages in the range, must not hide the
+        // rows of `pages`: they are asked for alone, and the scan reports the error of a page it
+        // needs when it reaches it.
+        if let Err(error) = self.prefetch(wanted.iter().chain(extra).copied()) {
+            if extra.is_empty() && stretch.is_none() {
                 return Err(error);
             }
             self.prefetch(pages.iter().copied())?;
         }
-        let (mut chains, mut held, mut covered) = (Vec::new(), 0, 0);
+        let (mut chains, mut held, mut covered, mut leaves) = (Vec::new(), 0, 0, 0);
         for &n in pages {
             if let Ok(page) = self.page(n)
                 && page[if n == 1 { 100 } else { 0 }] == 0x0d
@@ -364,13 +409,23 @@ impl FileDb {
             {
                 let more: Vec<_> = cells.iter().filter_map(|c| self.overflow_chain(&page, c.payload_start, c.payload_size)).collect();
                 let size: usize = more.iter().map(|c| c.1).sum();
-                if covered > 0 && held + size > budget / 2 {
+                if stretch.is_none() && covered > 0 && held + size > budget / 2 {
                     break;
                 }
                 held += size;
                 chains.extend(more);
+                leaves += 1;
             }
             covered += 1;
+        }
+        if leaves == covered && covered > 1 && pages[..covered].is_sorted() {
+            let span = (pages[covered - 1] - pages[0]) as usize + 1;
+            if !is_dense(span, covered) {
+                // Only the chains that start between the first leaf and the last fill the gaps.
+                let within = pages[0]..=pages[covered - 1];
+                let inside: usize = chains.iter().filter(|c| within.contains(&c.0)).map(|c| c.1).sum();
+                *ordered = Some((covered + inside).saturating_mul(3) >= span.saturating_mul(2));
+            }
         }
         // A chain page that cannot be read is left for the scan to report.
         let _ = self.prefetch_chains(chains, budget);
@@ -534,13 +589,19 @@ impl FileDb {
 
     /// A cursor over the rows of the table b-tree rooted at `root`, in rowid order.
     pub(crate) fn cursor(&self, root: u32) -> Cursor {
-        Cursor { stack: vec![Level::new(vec![root], 0)], visited: Some(PageSet::new(self.pages)), pages_left: self.pages, leaf_depth: None }
+        Cursor {
+            stack: vec![Level::new(vec![root], 0)],
+            visited: Some(PageSet::new(self.pages)),
+            pages_left: self.pages,
+            leaf_depth: None,
+            ordered: None,
+        }
     }
 
     /// A bounded read-only record scan. The stack holds only the path to the current leaf.
     pub(crate) fn record_cursor(&self, root: u32) -> RecordCursor {
         RecordCursor {
-            tree: Cursor { stack: vec![Level::new(vec![root], 0)], visited: None, pages_left: self.pages, leaf_depth: None },
+            tree: Cursor { stack: vec![Level::new(vec![root], 0)], visited: None, pages_left: self.pages, leaf_depth: None, ordered: None },
             leaf: None,
             index: 0,
             previous: None,
@@ -717,6 +778,9 @@ pub(crate) struct Cursor {
     /// The depth (in levels from the root, which is 1) of the leaf pages, once one was reached or
     /// looked at.
     leaf_depth: Option<usize>,
+    /// Whether the gaps between a window's leaves are their rows' overflow pages, once the scan
+    /// has looked (see [`FileDb::stretch`]).
+    ordered: Option<bool>,
 }
 
 /// The pages fetched with a window of `ahead` for the next one, from the next window's interior
@@ -733,6 +797,12 @@ fn fill_extra(mut extra: Vec<u32>, ahead: &[u32], budget: usize) -> Vec<u32> {
         extra.extend(from + 1..=to);
     }
     extra
+}
+
+/// Whether `leaves` leaf pages in a span of `span` pages lie close: rows no longer than a page,
+/// with now and then a row's overflow pages or an interior page between them.
+fn is_dense(span: usize, leaves: usize) -> bool {
+    span <= leaves.saturating_add(leaves / 2)
 }
 
 /// The longest level of interior pages whose pages the scan fetches all together, at its first.
@@ -773,7 +843,7 @@ impl Level {
     /// budget come with them, and, from the third window on, the next window's interior pages.
     /// Returns how many of `children` the window holds. Nothing is fetched when an earlier window
     /// held them.
-    fn fetch_window(&mut self, db: &FileDb, at: usize, children: &[u32], budget: usize) -> Result<usize> {
+    fn fetch_window(&mut self, db: &FileDb, at: usize, children: &[u32], budget: usize, ordered: &mut Option<bool>) -> Result<usize> {
         // The children of this page and, while they fit, of the next pages of its
         // level fetched with it, in one prefetch: a round for many leaf pages.
         let mut fetched = children.len().min(budget);
@@ -813,12 +883,17 @@ impl Level {
         // is a request that waits for a place behind the data's. One more than the next window
         // reads (see `reads`), which asks for it first.
         let next_end = self.pages.len().min(end + reads + 1);
+        // Leaves with overflow pages between them fill a window by themselves (see `stretch`): the
+        // next window's interior pages come alone, without the pages up to them.
+        let sparse = ahead.is_sorted()
+            && ahead.last().zip(ahead.first()).is_some_and(|(l, f)| !is_dense(((l - f) as usize).saturating_add(1), ahead.len()));
         let next: Vec<usize> =
             if self.windows < 2 { Vec::new() } else { (end..next_end).filter(|i| !self.lookahead.contains_key(i)).collect() };
-        let extra = fill_extra(next.iter().map(|&i| self.pages[i]).collect(), &ahead, budget);
+        let next_pages = next.iter().map(|&i| self.pages[i]).collect();
+        let extra = if sparse { next_pages } else { fill_extra(next_pages, &ahead, budget) };
         // Where the rows' overflow pages did not all fit, the pages past them are fetched again
         // with theirs.
-        let covered = db.prefetch_scan(&ahead, &extra, budget)?;
+        let covered = db.prefetch_scan(&ahead, &extra, budget, ordered)?;
         if covered < ahead.len() {
             (end, fetched) = (at + 1, fetched.min(covered));
         }
@@ -883,7 +958,7 @@ impl Cursor {
                 && let Some(budget) = db.prefetch_budget()
             {
                 let end = level.pages.len().min(level.next + budget);
-                level.fetched = level.next + db.prefetch_scan(&level.pages[level.next..end], &[], budget)?;
+                level.fetched = level.next + db.prefetch_scan(&level.pages[level.next..end], &[], budget, &mut self.ordered)?;
             }
             let at = level.next;
             level.next += 1;
@@ -916,7 +991,7 @@ impl Cursor {
             let mut fetched = 0;
             if let Some(budget) = db.prefetch_budget() {
                 if Self::children_are_leaves(&mut self.leaf_depth, db, depth, &children, budget) {
-                    fetched = level.fetch_window(db, at, &children, budget)?;
+                    fetched = level.fetch_window(db, at, &children, budget, &mut self.ordered)?;
                 } else {
                     // The interior pages below are fetched as the leaves' parents ask for them,
                     // with the data: only the first, which tells the scan what the level holds.
@@ -1471,6 +1546,227 @@ mod tests {
     #[test]
     fn probes_are_bounded_by_the_budget() {
         assert_eq!((probe_len(100, 3), probe_len(100, 64), probe_len(5, 64), probe_len(5, 3), probe_len(5, 0)), (3, PROBE_PAGES, 5, 3, 1));
+    }
+
+    /// A table of rows with overflow pages, `layout[r]` being `(overflow, foreign)`: row `r` takes
+    /// `overflow` overflow pages, and `foreign` pages of other tables (empty here) come before them.
+    /// Written in order, the pages of a row come before its leaf, as SQLite lays them out; else
+    /// all the overflow pages are at the end of the file, after the leaves and the other pages. Interior pages of 10
+    /// leaves each come after them, and a root (page 2). Returns the file and the payload sizes.
+    #[cfg(remote)]
+    fn long_rows_file(layout: &[(usize, usize)], in_order: bool) -> (Vec<u8>, Vec<usize>) {
+        use crate::drivers::vector::sqlite::varint;
+        const PAGE: usize = 4096;
+        // A payload that leaves exactly `overflow` full overflow pages after its local part.
+        let local = ((PAGE - 12) * 32 / 255) - 23;
+        let rows = layout.len();
+        let sizes: Vec<usize> = layout.iter().map(|&(overflow, _)| local + overflow * (PAGE - 4)).collect();
+        let parents = rows.div_ceil(10);
+        let taken: usize = layout.iter().map(|&(overflow, foreign)| overflow + foreign + 1).sum();
+        let foreign_total: usize = layout.iter().map(|&(_, foreign)| foreign).sum();
+        let pages = 2 + taken + parents;
+        let mut b = vec![0u8; PAGE * pages];
+        b[..16].copy_from_slice(b"SQLite format 3\0");
+        b[16..18].copy_from_slice(&(PAGE as u16).to_be_bytes());
+        (b[18], b[19], b[21], b[22], b[23]) = (1, 1, 64, 32, 32);
+        b[28..32].copy_from_slice(&(pages as u32).to_be_bytes());
+        b[44..48].copy_from_slice(&4u32.to_be_bytes());
+        b[56..60].copy_from_slice(&1u32.to_be_bytes());
+        b[100] = 0x0d; // page 1: an empty schema
+        // An interior page `n` over `children` (page, largest rowid), the last one right-most.
+        let interior = |b: &mut [u8], n: usize, children: &[(u32, i64)]| {
+            let (last, cells) = children.split_last().unwrap();
+            let page = (n - 1) * PAGE;
+            b[page] = 0x05;
+            b[page + 3..page + 5].copy_from_slice(&(cells.len() as u16).to_be_bytes());
+            for (i, &(child, key)) in cells.iter().enumerate() {
+                let mut cell = child.to_be_bytes().to_vec();
+                varint(&mut cell, key as u64);
+                b[page + 12 + 2 * i..page + 14 + 2 * i].copy_from_slice(&((PAGE / 2 + i * 6) as u16).to_be_bytes());
+                b[page + PAGE / 2 + i * 6..page + PAGE / 2 + i * 6 + cell.len()].copy_from_slice(&cell);
+            }
+            b[page + 8..page + 12].copy_from_slice(&last.0.to_be_bytes());
+        };
+        let mut leaves = Vec::new();
+        let (mut next_page, mut next_overflow) = (3, 3 + rows + foreign_total);
+        for (r, &(overflow, foreign)) in layout.iter().enumerate() {
+            // The leaves, each after its row's overflow pages, from page 3; or the leaves first
+            // and the overflow pages after them.
+            let (first_overflow, leaf) = if in_order {
+                let first = next_page + foreign;
+                next_page = first + overflow + 1;
+                (first, first + overflow)
+            } else {
+                next_overflow += overflow;
+                next_page += foreign + 1;
+                (next_overflow - overflow, next_page - 1)
+            };
+            for k in 0..overflow {
+                let page = (first_overflow + k - 1) * PAGE;
+                let next = if k + 1 < overflow { (first_overflow + k + 1) as u32 } else { 0 };
+                b[page..page + 4].copy_from_slice(&next.to_be_bytes());
+            }
+            let mut cell = Vec::new();
+            varint(&mut cell, sizes[r] as u64);
+            varint(&mut cell, r as u64 + 1);
+            cell.extend(vec![0u8; local]);
+            if overflow > 0 {
+                cell.extend((first_overflow as u32).to_be_bytes());
+            }
+            let page = (leaf - 1) * PAGE;
+            b[page] = 0x0d;
+            b[page + 3..page + 5].copy_from_slice(&1u16.to_be_bytes());
+            b[page + 8..page + 10].copy_from_slice(&((PAGE / 2) as u16).to_be_bytes());
+            b[page + PAGE / 2..page + PAGE / 2 + cell.len()].copy_from_slice(&cell);
+            leaves.push((leaf as u32, r as i64 + 1));
+        }
+        let first_parent = pages - parents + 1;
+        let mut root = Vec::new();
+        for (g, group) in leaves.chunks(10).enumerate() {
+            interior(&mut b, first_parent + g, group);
+            root.push(((first_parent + g) as u32, group.last().unwrap().1));
+        }
+        interior(&mut b, 2, &root);
+        (b, sizes)
+    }
+
+    /// Scans a table of `layout` ([`long_rows_file`]) behind a test server, with a cache of 384
+    /// pages (a prefetch budget of 96): checks the rows and returns the requests, the bytes they
+    /// asked for and the size of the file.
+    #[cfg(remote)]
+    fn scan_long_rows(layout: &[(usize, usize)], in_order: bool) -> (usize, usize, usize) {
+        let (b, sizes) = long_rows_file(layout, in_order);
+        let file = b.len();
+        let (base, seen) = crate::http::test_server(b);
+        let http = crate::http::HttpOptions { block_size: 4096, cache_size: 384 * 4096, ..Default::default() };
+        let remote = crate::http::Remote::Url(format!("{base}/long.gpkg"));
+        let db = FileDb::open_remote(crate::http::RangeReader::open_with(&remote, http.clone()).unwrap(), &http).unwrap();
+        let mut cursor = db.cursor(2);
+        let mut found = Vec::new();
+        while let Some(rows) = cursor.next_leaf(&db).unwrap() {
+            found.extend(rows.into_iter().map(|(id, payload)| (id, payload.len())));
+        }
+        assert_eq!(found, (1..).zip(sizes).collect::<Vec<_>>());
+        let seen = seen.lock().unwrap();
+        let bytes = seen
+            .iter()
+            .map(|r| {
+                let (a, b) = r.as_deref().unwrap().strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+                b.parse::<usize>().unwrap().min(file - 1) + 1 - a.parse::<usize>().unwrap()
+            })
+            .sum();
+        (seen.len(), bytes, file)
+    }
+
+    /// Rows of several overflow pages each: whether the overflow pages lie among the leaves or
+    /// apart from them, a scan reads every row and fetches little more than the file; with them
+    /// among the leaves it asks for a window's range at once, not a request for each leaf.
+    #[cfg(remote)]
+    #[test]
+    fn remote_scans_of_long_rows_fetch_ranges() {
+        // With the overflow pages apart, the scan is what it was: the pages of a window are asked
+        // for by leaf, and the bytes vary a little with the order the requests are served in.
+        for (in_order, most_requests, slack) in [(true, 80, 16), (false, 260, 4)] {
+            let (requests, bytes, file) = scan_long_rows(&vec![(3, 0); 400], in_order);
+            assert!(requests <= most_requests, "{requests} requests for 400 rows, in order: {in_order}");
+            assert!(bytes < file + file / slack, "{bytes} bytes of {file}, in order: {in_order}");
+        }
+    }
+
+    /// A table written in turns with others, from its 100th row on (9 pages of another table
+    /// before each row's 3 overflow pages), has its leaves' gaps filled by pages that are not its
+    /// own: the scan then goes by the leaves as it did, after one window of a range.
+    #[cfg(remote)]
+    #[test]
+    fn remote_scans_of_long_rows_written_in_turns_stop_asking_for_ranges() {
+        let layout: Vec<_> = (0..400).map(|r| (3, if r < 100 { 0 } else { 9 })).collect();
+        let (requests, bytes, file) = scan_long_rows(&layout, true);
+        // The table's 1,600 pages and one range of two budgets (the whole file is 4,300).
+        assert!(bytes <= (1600 + 192) * 4096 * 11 / 10, "{bytes} bytes of {file}");
+        assert!(requests <= 700, "{requests} requests");
+    }
+
+    /// A table whose rows grew after other tables were written has its overflow pages after the
+    /// leaves, and other tables' pages between the leaves: the scan stops asking for ranges after
+    /// one window, which the first leaf's 3 overflow pages let through.
+    #[cfg(remote)]
+    #[test]
+    fn remote_scans_of_long_rows_whose_overflow_pages_lie_elsewhere_stop_asking_for_ranges() {
+        let (requests, bytes, file) = scan_long_rows(&vec![(3, 4); 400], false);
+        // The table's 1,600 pages and one range of two budgets (the whole file is 3,600).
+        assert!(bytes <= (1600 + 192) * 4096 * 11 / 10, "{bytes} bytes of {file}, {requests} requests");
+    }
+
+    /// A table that starts with a short row (no overflow page) and goes on with long ones is
+    /// asked for by range from its second window on.
+    #[cfg(remote)]
+    #[test]
+    fn remote_scans_of_long_rows_after_a_short_row_fetch_ranges() {
+        let layout: Vec<_> = (0..400).map(|r| (if r == 0 { 0 } else { 3 }, 0)).collect();
+        let (requests, bytes, file) = scan_long_rows(&layout, true);
+        // A range for each window, and the next window's 9 interior pages with it.
+        assert!(requests <= 200, "{requests} requests");
+        assert!(bytes < file + file / 10, "{bytes} bytes of {file}");
+    }
+
+    /// A range of a table written in order with a page of another table before each row: a request
+    /// that holds one of those pages fails, from the 100th row on, and the rows are still read.
+    #[cfg(remote)]
+    #[test]
+    fn remote_scans_of_long_rows_read_past_other_tables_pages_that_fail() {
+        let (b, sizes) = long_rows_file(&vec![(3, 1); 400], true);
+        // Row `r`'s foreign page is page 3 + 5r, at the byte offset of page 2 + 5r from 0.
+        let foreign =
+            |first: usize, last: usize| (first / 4096..=last / 4096).any(|p| (2 + 500..2 + 5 * 400).contains(&p) && (p - 2) % 5 == 0);
+        let (base, _) = crate::http::test_server_failing(b, foreign);
+        let http = crate::http::HttpOptions { block_size: 4096, cache_size: 384 * 4096, max_retry: 0, ..Default::default() };
+        let remote = crate::http::Remote::Url(format!("{base}/long.gpkg"));
+        let db = FileDb::open_remote(crate::http::RangeReader::open_with(&remote, http.clone()).unwrap(), &http).unwrap();
+        let mut cursor = db.cursor(2);
+        let mut found = Vec::new();
+        while let Some(rows) = cursor.next_leaf(&db).unwrap() {
+            found.extend(rows.into_iter().map(|(id, payload)| (id, payload.len())));
+        }
+        assert_eq!(found, (1..).zip(sizes).collect::<Vec<_>>());
+    }
+
+    /// Scans a table of `layout` ([`long_rows_file`]) behind a test server, with the cache of
+    /// [`scan_long_rows`], and returns the level of the leaves' parents as it is after each leaf.
+    #[cfg(remote)]
+    fn parents_while_scanning(layout: &[(usize, usize)], in_order: bool) -> Vec<(usize, usize, usize)> {
+        let (b, _) = long_rows_file(layout, in_order);
+        let (base, _) = crate::http::test_server(b);
+        let http = crate::http::HttpOptions { block_size: 4096, cache_size: 384 * 4096, ..Default::default() };
+        let remote = crate::http::Remote::Url(format!("{base}/long.gpkg"));
+        let db = FileDb::open_remote(crate::http::RangeReader::open_with(&remote, http.clone()).unwrap(), &http).unwrap();
+        let mut cursor = db.cursor(2);
+        let mut seen = Vec::new();
+        while cursor.next_leaf(&db).unwrap().is_some() {
+            if let Some(level) = cursor.stack.get(1) {
+                seen.push((level.next, level.children_fetched, level.lookahead.len()));
+            }
+        }
+        seen
+    }
+
+    /// Rows with overflow pages between their leaves still have the next window's interior pages
+    /// asked for with a window's data, so that the next window needs no round of its own.
+    #[cfg(remote)]
+    #[test]
+    fn remote_scans_of_long_rows_fetch_the_next_window_with_this_one() {
+        let seen = parents_while_scanning(&vec![(1, 0); 400], true);
+        assert!(seen.iter().any(|&(_, _, held)| held > 0), "no interior page fetched ahead");
+    }
+
+    /// A window that its rows' overflow pages cut short ends with its first interior page, as for
+    /// short rows: the next window asks for the pages fetched ahead again, which keeps them in the
+    /// cache until the scan reaches them.
+    #[cfg(remote)]
+    #[test]
+    fn remote_scans_of_long_rows_cut_short_go_on_one_interior_page_at_a_time() {
+        let seen = parents_while_scanning(&vec![(2, 9); 400], true);
+        // Up to the last windows, which hold the rest of the table.
+        assert!(seen[..300].iter().all(|&(next, children, _)| children <= next), "{seen:?}");
     }
 
     /// Opens a synthetic 512-byte-page `FileDb` without decoding `sqlite_master` records, so tests

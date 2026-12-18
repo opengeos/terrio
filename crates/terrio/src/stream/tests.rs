@@ -1611,24 +1611,29 @@ fn interleave_interior_pages(bytes: &mut [u8]) {
 }
 
 /// Two layers, the first of many windows (a prefetch's pages at a time) under a root and interior
-/// pages: a row to a page, some with overflow pages. Returns the file as the writer lays it out,
-/// and with its interior pages among the leaves.
+/// pages: a row to a page, some with overflow pages; and a third of rows that each take 5 pages,
+/// with `long_rows`. Returns the file as the writer lays it out, and with its interior pages among
+/// the leaves.
 #[cfg(all(remote, feature = "sqlite"))]
-fn windowed_geopackage() -> (Vec<u8>, Vec<u8>) {
-    let rows = |name: &str, n: i64, long: bool| {
+fn windowed_geopackage(long_rows: bool) -> (Vec<u8>, Vec<u8>) {
+    let rows = |name: &str, n: i64, pad: fn(i64) -> usize| {
         let mut layer = Layer::new(name);
         layer.add_field(FieldDef::new("name", FieldType::Text));
         for i in 0..n {
-            let pad = if long && i % 50 == 0 { 9000 } else { 3000 };
             layer.push(Feature {
                 fid: i as u64,
                 geometry: Some(Geometry::point(i as f64, 0.0)),
-                attributes: vec![FieldValue::Text(format!("row {i} {}", "x".repeat(pad)))],
+                attributes: vec![FieldValue::Text(format!("row {i} {}", "x".repeat(pad(i))))],
             });
         }
         layer
     };
-    let ordered = crate::drivers::vector::geopackage::to_bytes(&[rows("first", 3000, true), rows("second", 10, false)]).unwrap();
+    // The first layer has an overflowing row in 50.
+    let mut layers = vec![rows("first", 3000, |i| if i % 50 == 0 { 9000 } else { 3000 }), rows("second", 10, |_| 3000)];
+    if long_rows {
+        layers.push(rows("third", 300, |_| 20_000));
+    }
+    let ordered = crate::drivers::vector::geopackage::to_bytes(&layers).unwrap();
     let mut interleaved = ordered.clone();
     interleave_interior_pages(&mut interleaved);
     (ordered, interleaved)
@@ -1652,7 +1657,7 @@ fn request_sizes(seen: &std::sync::Mutex<Vec<Option<String>>>, size: usize) -> V
 #[test]
 fn remote_geopackage_scan_of_many_windows_reads_the_rows_of_the_local_read() {
     let _guard = crate::http::cache_test_guard();
-    let (ordered, interleaved) = windowed_geopackage();
+    let (ordered, interleaved) = windowed_geopackage(true);
     let size = interleaved.len();
     let dir = tempfile::tempdir().unwrap();
     let local = dir.path().join("ordered.gpkg").to_string_lossy().into_owned();
@@ -1683,7 +1688,7 @@ fn remote_geopackage_scan_of_many_windows_reads_the_rows_of_the_local_read() {
 #[test]
 fn remote_geopackage_scan_reports_a_failing_window_and_stops_early() {
     let _guard = crate::http::cache_test_guard();
-    let (_, interleaved) = windowed_geopackage();
+    let (_, interleaved) = windowed_geopackage(false);
     let size = interleaved.len();
     crate::config::with_options(&[("TERRIO_HTTP_CACHE_SIZE", "1048576")], || {
         // The second half of the file fails once the file is open.
@@ -1716,7 +1721,7 @@ fn remote_geopackage_scan_reports_a_failing_window_and_stops_early() {
 #[test]
 fn remote_geopackage_scan_delivers_the_rows_before_a_failing_page() {
     let _guard = crate::http::cache_test_guard();
-    let (_, interleaved) = windowed_geopackage();
+    let (_, interleaved) = windowed_geopackage(false);
     let size = interleaved.len();
     let fail_from = size * 2 / 3;
     crate::config::with_options(&[("TERRIO_HTTP_CACHE_SIZE", "1048576")], || {
