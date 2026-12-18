@@ -779,6 +779,101 @@ def test_s3_uploads_refuse_the_other_bucket_a_missing_root_a_short_body_and_unkn
         server.server_close()
 
 
+def test_s3_uploads_stay_whole_and_of_their_key_and_the_read_bucket_is_left_alone(tmp_path, monkeypatch):
+    """Parts and objects are replaced only once whole, an upload is of one key, the writes bucket is its own.
+
+    Args:
+        tmp_path: The served directory and, in it, the writes bucket.
+        monkeypatch: Scoped handler latency and write root, and the exported GDAL setting.
+    """
+    import socket
+    import threading
+    import urllib.error
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    # an exported NO does not stay: a GeoTIFF or COG written there needs the temporary file
+    monkeypatch.setenv("CPL_VSIL_USE_TEMP_FILE_FOR_RANDOM_WRITE", "NO")
+    try:
+        perf_matrix.GeoTiffWrite.reader("terrio", "cog", {"out": str(tmp_path), "driver": "COG", "options": {}, "remote": True})
+    except Exception:  # the libraries are not needed to set it
+        pass
+    assert os.environ["CPL_VSIL_USE_TEMP_FILE_FOR_RANDOM_WRITE"] == "YES"
+
+    root = tmp_path / "w"
+    root.mkdir()
+    (tmp_path / "read.bin").write_bytes(b"r")
+    monkeypatch.setattr(perf_matrix._Handler, "latency", 0)
+    monkeypatch.setattr(perf_matrix._Handler, "write_root", str(root))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), lambda *a, **k: perf_matrix._Handler(*a, directory=str(tmp_path), **k))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_address[1]
+
+    def code(method, path, body=None):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=body, method=method)) as answer:
+                return answer.status, answer.read()
+        except urllib.error.HTTPError as err:
+            return err.code, b""
+
+    out = f"/{perf_matrix.WRITE_BUCKET}"
+    try:
+        # each bucket lists under its own name, and listing the writes does not empty the read bucket's walk
+        assert b"<Name>" + perf_matrix.BUCKET.encode() + b"</Name>" in code("GET", f"/{perf_matrix.BUCKET}/?list-type=2")[1]
+        walked = perf_matrix._bucket_entries.cache_info().currsize
+        assert walked
+        assert code("PUT", out + "/a.bin", b"x")[0] == 200
+        listed = code("GET", out + "/?list-type=2")[1]
+        assert b"<Name>" + perf_matrix.WRITE_BUCKET.encode() + b"</Name>" in listed and b"a.bin" in listed
+        assert perf_matrix._bucket_entries.cache_info().currsize == walked
+        assert b"a.bin" not in code("GET", f"/{perf_matrix.BUCKET}/?list-type=2")[1]
+        # an upload is of the key it started on: another key's parts and completion are refused
+        upload = re.search(rb"<UploadId>(\w+)</UploadId>", code("POST", f"{out}/one.bin?uploads", b"")[1]).group(1).decode()
+        assert code("PUT", f"{out}/two.bin?partNumber=1&uploadId={upload}", b"x")[0] == 404
+        assert code("POST", f"{out}/two.bin?uploadId={upload}", b"<PartNumber>1</PartNumber>")[0] == 404
+        assert code("PUT", f"{out}/one.bin?partNumber=1&uploadId={upload}", b"first")[0] == 200
+        # a part sent again is replaced whole: a body that fails half way leaves the acknowledged part
+        with socket.create_connection(("127.0.0.1", port)) as sock:
+            sock.sendall(f"PUT {out}/one.bin?partNumber=1&uploadId={upload} HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nabc".encode())
+            sock.shutdown(socket.SHUT_WR)
+            sock.recv(64)
+        assert (root / f".put-{upload}.d" / "1").read_bytes() == b"first"
+        assert code("PUT", f"{out}/one.bin?partNumber=1&uploadId={upload}", b"second")[0] == 200
+        assert code("POST", f"{out}/one.bin?uploadId={upload}", b"<PartNumber>1</PartNumber>")[0] == 200
+        assert (root / "one.bin").read_bytes() == b"second"
+        # no writes target: refused before the body is read, and the connection closed
+        with socket.create_connection(("127.0.0.1", port)) as sock:
+            sock.sendall(b"PUT /elsewhere HTTP/1.1\r\nHost: x\r\nContent-Length: 1000000\r\n\r\n")
+            assert b" 403 " in sock.recv(64)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_s3_upload_whose_body_fails_leaves_the_object_and_no_staging_file(tmp_path, monkeypatch):
+    """A connection reset while the body is read removes the staging file and keeps the existing object.
+
+    Args:
+        tmp_path: The writes bucket's directory.
+        monkeypatch: Scoped handler latency and write root.
+    """
+    import io
+
+    class Broken(io.BytesIO):
+        def read(self, n=-1):
+            raise ConnectionResetError
+
+    (tmp_path / "a.bin").write_bytes(b"old")
+    handler = perf_matrix._Handler.__new__(perf_matrix._Handler)
+    handler.write_root = str(tmp_path)
+    handler.path = f"/{perf_matrix.WRITE_BUCKET}/a.bin"
+    handler.headers = {"Content-Length": "5"}
+    handler.rfile = Broken()
+    with pytest.raises(ConnectionResetError):
+        handler._upload("PUT")
+    assert (tmp_path / "a.bin").read_bytes() == b"old" and [p.name for p in tmp_path.iterdir()] == ["a.bin"]
+
+
 def test_http_bandwidth_is_one_budget_shared_by_connections(tmp_path, monkeypatch):
     """Two concurrent reads on a limited link take as long as their bytes at its rate together.
 

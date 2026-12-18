@@ -2592,7 +2592,7 @@ class GeoTiffWrite:
             os.environ["RAYON_NUM_THREADS"] = os.environ["GDAL_NUM_THREADS"] = "1"
         out, driver, options = Path(meta["out"]), meta["driver"], meta["options"]
         if meta.get("remote"):  # a GeoTIFF or COG is written to a temporary file there and sent whole
-            os.environ.setdefault("CPL_VSIL_USE_TEMP_FILE_FOR_RANDOM_WRITE", "YES")
+            os.environ["CPL_VSIL_USE_TEMP_FILE_FOR_RANDOM_WRITE"] = "YES"  # whatever the user exported: GDAL needs it here
 
         def target(dst: Path) -> str | Path:
             """Where the tool writes an output: its path, or its object in the store the server keeps there."""
@@ -6691,7 +6691,7 @@ def _bucket_entries(root: str, prefix: str, delimiter: str) -> tuple[tuple[str, 
     return tuple(sorted(scan(top, True)))
 
 
-def _listing(root: str, query: dict[str, list[str]]) -> bytes:
+def _listing(root: str, query: dict[str, list[str]], bucket: str = BUCKET, fresh: bool = False) -> bytes:
     """An S3 ListObjects answer (v1 or v2) for the files under `root`, as the bucket's keys.
 
     Keys start with `prefix`. Without a delimiter every file below is a key; with `delimiter=/`,
@@ -6705,6 +6705,8 @@ def _listing(root: str, query: dict[str, list[str]]) -> bytes:
     Args:
         root: The served directory.
         query: The request's parsed query.
+        bucket: The bucket's name, which the answer repeats.
+        fresh: Walk the directory, not the cached walk (a bucket whose objects change during a run).
 
     Returns:
         The `ListBucketResult` XML.
@@ -6727,7 +6729,7 @@ def _listing(root: str, query: dict[str, list[str]]) -> bytes:
         raise ValueError(f"delimiter {delimiter!r}: only '/' is supported")
     if "encoding-type" in q:
         raise ValueError("encoding-type is not supported")
-    entries = _bucket_entries(os.path.abspath(root), prefix, delimiter)
+    entries = (_bucket_entries.__wrapped__ if fresh else _bucket_entries)(os.path.abspath(root), prefix, delimiter)
     rest = entries[bisect.bisect_right(entries, after, key=lambda x: x[0]):]
     page = rest[:limit]
     more = limit > 0 and len(rest) > len(page)  # S3 answers max-keys=0 with an empty, final page
@@ -6736,7 +6738,7 @@ def _listing(root: str, query: dict[str, list[str]]) -> bytes:
     prefixes = "".join(f"<CommonPrefixes><Prefix>{escape(k)}</Prefix></CommonPrefixes>" for k, n in page if n is None)
     nxt = f"<{'NextContinuationToken' if v2 else 'NextMarker'}>{escape(page[-1][0])}</{'NextContinuationToken' if v2 else 'NextMarker'}>" if more and page else ""
     return ('<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
-            f"<Name>{BUCKET}</Name><Prefix>{escape(prefix)}</Prefix><KeyCount>{len(page)}</KeyCount><MaxKeys>{limit}</MaxKeys>"
+            f"<Name>{bucket}</Name><Prefix>{escape(prefix)}</Prefix><KeyCount>{len(page)}</KeyCount><MaxKeys>{limit}</MaxKeys>"
             f"<Delimiter>{escape(delimiter)}</Delimiter><IsTruncated>{str(more).lower()}</IsTruncated>{nxt}"
             f"{contents}{prefixes}</ListBucketResult>").encode()
 
@@ -6824,9 +6826,13 @@ class _Handler(SimpleHTTPRequestHandler):
                 return
             if url.path.rstrip("/") in (f"/{BUCKET}", f"/{WRITE_BUCKET}"):  # the bucket: a HEAD finds it, a GET lists it
                 try:
-                    if written:
-                        _bucket_entries.cache_clear()  # its objects change during a run
-                    body = b"" if head else _listing(self.write_root or "", urllib.parse.parse_qs(url.query, keep_blank_values=True)) if written else _listing(self.directory, urllib.parse.parse_qs(url.query, keep_blank_values=True))
+                    query = urllib.parse.parse_qs(url.query, keep_blank_values=True)
+                    if head:
+                        body = b""
+                    elif written:  # its objects change during a run: walked each time, the read bucket's cache left alone
+                        body = _listing(self.write_root, query, WRITE_BUCKET, fresh=True)
+                    else:
+                        body = _listing(self.directory, query)
                 except ValueError as exc:
                     self.send_error(400, str(exc))
                     return
@@ -6945,33 +6951,47 @@ class _Handler(SimpleHTTPRequestHandler):
             url = urllib.parse.urlsplit(self.path)
             q = {k: v[0] for k, v in urllib.parse.parse_qs(url.query, keep_blank_values=True).items()}
             target, root = self._write_path(url.path), os.path.abspath(self.write_root or "")
-            if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
-                self.send_error(501, "chunked uploads are not supported")
+            if "chunked" in self.headers.get("Transfer-Encoding", "").lower() or target is None:
+                self.close_connection = True  # its body is not read
+                if target is None:
+                    self.send_error(403)
+                else:
+                    self.send_error(501, "chunked uploads are not supported")
                 return
             # ids and numbers go into paths: the ones this server issues and S3 allows, nothing else
             if ("uploadId" in q and not re.fullmatch(r"[0-9a-f]{32}", q["uploadId"])) or ("partNumber" in q and not (q["partNumber"].isdigit() and "uploadId" in q)):
-                self.close_connection = True  # its body is not read
+                self.close_connection = True
                 self.send_error(400, "uploadId and partNumber: as the server issued them")
                 return
             parts = os.path.join(root, f".put-{q.get('uploadId')}.d")
-            if target and "uploadId" in q and method in ("PUT", "POST") and not os.path.isdir(parts):  # an unknown or finished upload
-                self.close_connection = True  # its body is not read
-                self.send_error(404, "NoSuchUpload")
-                return
-            temp = None  # where a body is stored: a part, or an object's file before it replaces the object
+            if "uploadId" in q and method in ("PUT", "POST"):  # an upload of this key that is open
+                try:
+                    known = Path(parts, "key").read_text() == url.path
+                except OSError:
+                    known = False
+                if not known:
+                    self.close_connection = True
+                    self.send_error(404, "NoSuchUpload")
+                    return
+            temp = None  # where a body is stored first: it replaces its object or part once whole
             if (method == "POST" and "uploadId" in q) or (method == "PUT" and not url.path.endswith("/")):
-                temp = os.path.join(parts, q["partNumber"]) if "partNumber" in q and "uploadId" in q else os.path.join(root, f".put-{uuid.uuid4().hex}")
+                temp = os.path.join(parts if "partNumber" in q else root, f".put-{uuid.uuid4().hex}")
             body, remaining, rate = b"", int(self.headers.get("Content-Length", 0)), self.rate
-            with open(temp, "wb") if temp and target and method == "PUT" else contextlib.nullcontext() as sink:
-                while remaining and (piece := self.rfile.read(min(1 << 20, remaining))):
-                    remaining -= len(piece)
-                    got += len(piece)
-                    if rate:
-                        _transmit(len(piece), rate, got > len(piece))
-                    if sink:
-                        sink.write(piece)
-                    else:
-                        body += piece  # a POST's list of parts
+            try:
+                with open(temp, "wb") if temp and method == "PUT" else contextlib.nullcontext() as sink:
+                    while remaining and (piece := self.rfile.read(min(1 << 20, remaining))):
+                        remaining -= len(piece)
+                        got += len(piece)
+                        if rate:
+                            _transmit(len(piece), rate, got > len(piece))
+                        if sink:
+                            sink.write(piece)
+                        else:
+                            body += piece  # a POST's list of parts
+            except BaseException:  # a connection reset: nothing of the body stays, the object it was to replace does
+                if temp and os.path.exists(temp):
+                    os.unlink(temp)
+                raise
             if remaining:  # the client went away: an aborted upload is not an object
                 if temp and os.path.exists(temp):
                     os.unlink(temp)
@@ -6979,9 +6999,8 @@ class _Handler(SimpleHTTPRequestHandler):
                 self.send_error(400, "IncompleteBody")
                 return
             time.sleep(self.latency)
-            if target is None:
-                self.send_error(403)
-            elif method == "PUT" and "partNumber" in q:
+            if method == "PUT" and "partNumber" in q:  # a part sent again replaces the first, once whole
+                os.replace(temp, os.path.join(parts, q["partNumber"]))
                 self._answer(200, ETag='"0"')
             elif method == "PUT" and url.path.endswith("/"):  # an empty "directory" object (GDAL's Zarr)
                 os.makedirs(target, exist_ok=True)
@@ -6993,6 +7012,7 @@ class _Handler(SimpleHTTPRequestHandler):
             elif method == "POST" and "uploads" in q:
                 upload = uuid.uuid4().hex
                 os.makedirs(os.path.join(root, f".put-{upload}.d"))
+                Path(root, f".put-{upload}.d", "key").write_text(url.path)  # the upload is of this key alone
                 self._answer(200, f"<InitiateMultipartUploadResult><UploadId>{upload}</UploadId></InitiateMultipartUploadResult>".encode())
             elif method == "POST" and "uploadId" in q:
                 listed = [n.decode() for n in re.findall(rb"<PartNumber>(\d+)</PartNumber>", body)]  # in the order the tool lists them
