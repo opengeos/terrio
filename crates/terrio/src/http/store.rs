@@ -615,6 +615,10 @@ fn write_request_with(
             // Not a request the enclosing parallel work cancelled: it would be sent after that work failed.
             Err(e) if attempt < options.max_retry && transient(&e) && !super::cancelled() => {
                 std::thread::sleep(options.retry_delay.saturating_mul(1 << attempt.min(16)));
+                // Cancelled while backing off: the request is not sent again.
+                if super::cancelled() {
+                    return Err(super::http_error(&url, e));
+                }
                 attempt += 1;
                 continue;
             }
@@ -654,10 +658,13 @@ fn write_request_with(
             continue;
         }
         if matches!(status, 429 | 500 | 502 | 503 | 504) && attempt < options.max_retry && !super::cancelled() {
-            super::record_discarded(&counted, &name, response, length);
             std::thread::sleep(options.retry_delay.saturating_mul(1 << attempt.min(16)));
-            attempt += 1;
-            continue;
+            // Cancelled while backing off: this answer is the result, and the request is not sent again.
+            if !super::cancelled() {
+                super::record_discarded(&counted, &name, response, length);
+                attempt += 1;
+                continue;
+            }
         }
         let etag = header("etag");
         let mut body = Vec::new();
@@ -1411,6 +1418,50 @@ mod tests {
             assert_eq!(written.is_ok(), answered, "{delay:?}: {:?}", written.err());
             assert!(started.elapsed() < Duration::from_secs(5), "{delay:?}: waited {:?}", started.elapsed());
             assert_eq!(sent.load(Ordering::SeqCst), 1, "{delay:?}");
+        }
+    }
+
+    /// A write answered 503, or whose connection closes unanswered, is not sent again when its work is
+    /// cancelled while it backs off: the answer, or the error, is its result.
+    #[test]
+    fn a_write_cancelled_while_it_backs_off_is_not_sent_again() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        for answered in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let remote = Remote::Url(format!("http://{}/a", listener.local_addr().unwrap()));
+            let sent = Arc::new(AtomicUsize::new(0));
+            let counted = sent.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    if answered {
+                        reply(stream, 503, "");
+                    } else {
+                        let mut line = String::new();
+                        BufReader::new(stream).read_line(&mut line).unwrap();
+                    }
+                }
+            });
+            let flag = Arc::new(AtomicBool::new(false));
+            let _scope = crate::http::ReadCancellation::capture_with(flag.clone()).enter();
+            let cancel = std::thread::spawn({
+                let (flag, sent) = (flag.clone(), sent.clone());
+                move || {
+                    while sent.load(Ordering::SeqCst) == 0 {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                    flag.store(true, Ordering::SeqCst);
+                }
+            });
+            let options = [("GDAL_HTTP_MAX_RETRY", "3"), ("GDAL_HTTP_RETRY_DELAY", "1")];
+            let written = crate::config::with_options(&options, || {
+                write_request_with("PUT", &remote, "", &[], Payload::Bytes(vec![7; 10]), Accept::Success, (None, None), &[])
+            });
+            cancel.join().unwrap();
+            let error = written.err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(!answered || error.contains("503"), "{error}");
+            assert_eq!(sent.load(Ordering::SeqCst), 1, "answered: {answered}: {error}");
         }
     }
 
