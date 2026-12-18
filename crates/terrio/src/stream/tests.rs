@@ -3316,10 +3316,20 @@ mod remote_write {
                         crate::ops::vector_filter::write_vector_with_mode(&[sample(2)], name, &options, append).unwrap_err().to_string(),
                     ),
                     ("create", create(&[layer()], name, &CreateOptions::default()).unwrap_err().to_string()),
+                    (
+                        "create (update)",
+                        create(&[layer()], name, &CreateOptions { update: true, ..Default::default() }).unwrap_err().to_string(),
+                    ),
                     ("pipeline", Pipeline::from_tokens(&tokens).unwrap().run().map(drop).unwrap_err().to_string()),
                     ("convert", convert(source, name, &Default::default()).unwrap_err().to_string()),
                 ]);
             }
+            // A local name that reads as a location is not looked for in a store.
+            bucket.lock().unwrap().requests.clear();
+            for name in ["s3://user:PASSWORD@bucket/x.parquet", "s3://bucket:80/x.parquet?sig=SECRET"] {
+                let _ = crate::vsi::output_exists(name, None);
+            }
+            assert!(bucket.lock().unwrap().requests.is_empty(), "{:?}", bucket.lock().unwrap().requests);
             for (writer, error) in &errors {
                 assert!(!error.contains("SECRET") && !error.contains("PASSWORD"), "{writer}: {error}");
             }

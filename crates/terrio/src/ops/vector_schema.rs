@@ -1267,7 +1267,8 @@ fn create_dataset(layers: &[CreatedLayer], path: &str, o: &CreateOptions) -> Res
     if exists && o.update {
         let existing = crate::list_layers(path)?;
         if let Some(l) = plain.iter().find(|l| existing.iter().any(|e| e.eq_ignore_ascii_case(&l.name))) {
-            return Err(Error::InvalidArgument(format!("'{path}' already has a layer named '{}'", l.name)));
+            let shown = crate::vfs::shown_local_path(path);
+            return Err(Error::InvalidArgument(format!("'{shown}' already has a layer named '{}'", l.name)));
         }
         if driver != Some(VectorDriver::GPKG) {
             return Err(Error::Unsupported("layers can only be added to an existing GeoPackage".into()));
