@@ -1244,8 +1244,9 @@ fn create_dataset(layers: &[CreatedLayer], path: &str, o: &CreateOptions) -> Res
     if layers.is_empty() {
         return Err(Error::InvalidArgument("no layer to create".into()));
     }
+    // An object that is replaced is not looked for: credentials that cannot read could not tell.
     let exists = if crate::vsi::Node::writable_prefix(path).is_some() {
-        crate::vsi::output_exists(path, None)?
+        !(o.overwrite && !o.update) && crate::vsi::output_exists(path, None)?
     } else {
         std::path::Path::new(path).exists()
     };

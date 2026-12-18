@@ -3236,6 +3236,16 @@ mod remote_write {
             created(true).unwrap();
             assert_ne!(bucket.lock().unwrap().objects["/bucket/out.parquet"], b"old");
         });
+        // Also with credentials that cannot read: an object that is replaced is not looked for.
+        with_bucket(|bucket| {
+            let mut b = bucket.lock().unwrap();
+            b.objects.insert("/bucket/out.parquet".into(), b"old".to_vec());
+            b.unreadable = Some("403 Forbidden");
+            drop(b);
+            created(true).unwrap();
+            assert_ne!(bucket.lock().unwrap().objects["/bucket/out.parquet"], b"old");
+            assert!(created(false).unwrap_err().to_string().contains("cannot tell whether the file exists"));
+        });
     }
 
     /// A pipeline refuses to append to an object before it writes any output.
