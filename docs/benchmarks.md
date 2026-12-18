@@ -1482,3 +1482,54 @@ independent security check of pull request code.
 `perf_matrix.py touched` reads changed file paths on standard input and prints the formats whose
 reads or writes go through them (`PATHS` in the script; shared I/O files and `Cargo.lock` count
 for every format).
+
+## GeoZarr pyramid writers
+
+`scripts/benchmark_geozarr_pyramids.py` writes the same rasters as GeoZarr multiscale pyramids with
+terrio, GDAL's Zarr driver and the Python writers terrazarr, topozarr and eopf-geozarr, and
+reports what each cost and what each store holds. The inputs are one Zarr v3 store for each case, made
+from public data and read by every writer: a Copernicus DEM mosaic (`dem`, 16384² Float32 by
+default; `--dtype float64` and `--size` choose another) and four 10 m bands of a Sentinel-2 L2A
+scene (`s2`, 4 × 10980² UInt16, nodata 0). Each writer is asked for the same chunks (512²), Blosc
+with Zstandard level 3, average resampling and levels down to a larger side of at least 256
+pixels; a writer that cannot take a setting keeps its own, and the report lists the levels, chunk,
+shard and codec each store has.
+
+```sh
+python scripts/benchmark_geozarr_pyramids.py fixtures --dir DIR --case dem --size 16384
+python scripts/benchmark_geozarr_pyramids.py fixtures --dir DIR --case s2 --size 10980
+python scripts/benchmark_geozarr_pyramids.py run --dir DIR --case dem --size 16384 \
+  --threads 4 --rounds 8 --memory-limit 12G --python /path/to/venv/bin/python --gdal-bin /path/to/gdal/bin
+python scripts/benchmark_geozarr_pyramids.py report DIR/results.jsonl
+python -m pytest -q scripts/tests/test_benchmark_geozarr_pyramids.py
+```
+
+`fixtures` needs GDAL's command-line tools and rioxarray. `run` needs terrio's command-line binary
+(`--terrio`, `TERRIO_BIN` or `target/release/terrio`); every other writer is optional and skipped
+with the reason when its program or package is missing (`--python` names the interpreter that
+imports terrazarr, topozarr, eopf-geozarr, xarray and zarr-python). The writers are `terrio`,
+`terrio-shard` (SHARD_SIZE=4096), `terrio-levels` (MULTISCALES_LAYOUT=LEVEL_GROUPS),
+`terrio-base` (no overviews, so the levels' cost is a difference of medians), `gdal` (`gdal_translate`
+and `gdaladdo`, timed apart), `terrazarr`, `terrazarr-shard`, `topozarr`, `topozarr-shard`,
+`eopf-geozarr` and `xarray-base` (`to_zarr` of the base level alone). The report ranks each writer
+against the best of its kind, with shards or without.
+
+Each round runs every writer in a fresh process, pinned to `--threads` CPUs and thread settings,
+in an order turned by one place each round. Time is wall time of the command, CPU time that of
+the process tree, and memory the largest sum of the tree's proportional set size, read every
+0.1 s (Linux; a shorter peak can be missed, and the sampler's reads of `/proc` take a little CPU from the writer). With `--memory-limit`, each writer runs in a systemd
+scope with that cap, and a writer that reaches it is reported as such. Timings share the machine
+with whatever else runs (`load` is recorded in each row); `--wait-idle rustc` waits for no
+compiler.
+
+The last round's store of each writer is checked once: its levels and layout from `zarr.json`
+files, the base level against the input value for value, each overview against a 2×2 resampling,
+done by the script, of the level above it in the same store: the mean of the valid pixels under each
+output pixel, weighted by area as GDAL's average is (aligned pairs, the odd last row and column left
+out, when a writer halves a size rounded down), with a tolerance of 1 for integers and 1e-5 relative
+for floats, and the fraction of pixels exactly equal; for `--resampling nearest`, the pixel at the
+top left or at the bottom right of each window, whichever matches more, and a read of a window of the
+base level and of the coarsest level by `terrio translate`, `gdal_translate` and xarray, compared
+with what zarr-python reads (GDAL reads an array zarr-python refuses, a null `fill_value`, in
+place of it). Not checked: the GeoZarr attributes' values (the report lists which conventions
+appear), and Zarr v2 stores.

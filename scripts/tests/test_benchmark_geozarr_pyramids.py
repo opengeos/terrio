@@ -1,0 +1,107 @@
+"""The GeoZarr pyramid benchmark lists levels, turns the writer order and checks overviews without any writer installed."""
+
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import benchmark_geozarr_pyramids as bench
+
+
+def test_level_factors_stop_before_a_level_smaller_than_the_minimum_side():
+    assert bench.level_factors((16384, 16384)) == [2, 4, 8, 16, 32, 64]
+    assert bench.level_factors((10980, 10980)) == [2, 4, 8, 16, 32]
+    assert bench.level_factors((200, 100)) == []
+
+
+def test_turned_gives_each_writer_the_first_place_in_turn():
+    names = ["a", "b", "c"]
+    assert [bench.turned(names, i)[0] for i in range(4)] == ["a", "b", "c", "a"]
+    assert sorted(bench.turned(names, 1)) == names
+    assert bench.turned([], 3) == []
+
+
+def test_run_stops_with_a_message_when_no_writer_can_run(tmp_path):
+    import argparse
+
+    import pytest
+
+    store = tmp_path / "dem_8_float32.zarr"
+    _array(store, "data", [8, 8], [{"name": "bytes"}], [8, 8])
+    args = argparse.Namespace(dir=str(tmp_path), json=None, case=["dem"], size=8, dtype="float32", writers=["terrio"], terrio=str(tmp_path / "missing"),
+                              python=sys.executable, gdal_bin=None, resampling="average", threads=1, rounds=1, wait_idle=[])
+    with pytest.raises(SystemExit, match="no writer can run"):
+        bench.run_benchmark(args)
+
+
+def test_a_missing_gdal_skips_its_writer_instead_of_stopping(tmp_path, monkeypatch):
+    import argparse
+
+    store = tmp_path / "dem_8_float32.zarr"
+    _array(store, "data", [8, 8], [{"name": "bytes"}], [8, 8])
+    args = argparse.Namespace(dir=str(tmp_path), case=["dem"], size=8, dtype="float32", gdal_bin=str(tmp_path), resampling="average", threads=1, python=sys.executable)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    reason = bench.writer_phases("gdal", bench.Case(store, args), tmp_path / "out.zarr", args)
+    assert isinstance(reason, str) and "gdal_translate not found" in reason
+
+
+def _array(root: Path, rel: str, shape: list[int], codecs: list[dict], chunk: list[int], attrs: dict | None = None) -> None:
+    d = root / rel
+    d.mkdir(parents=True, exist_ok=True)
+    meta = {"zarr_format": 3, "node_type": "array", "shape": shape, "data_type": "uint16", "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": chunk}},
+            "fill_value": 0, "codecs": codecs, "attributes": attrs or {}, "dimension_names": ["y", "x"]}
+    (d / "zarr.json").write_text(json.dumps(meta))
+
+
+def test_read_nodes_finds_levels_in_any_layout_and_the_shard_and_codec(tmp_path):
+    blosc = {"name": "blosc", "configuration": {"cname": "zstd", "clevel": 3, "shuffle": "shuffle"}}
+    (tmp_path / "zarr.json").write_text(json.dumps({"zarr_format": 3, "node_type": "group", "attributes": {"multiscales": {}}}))
+    _array(tmp_path, "0/data", [1024, 1024], [{"name": "bytes"}, blosc], [512, 512])
+    shard = {"name": "sharding_indexed", "configuration": {"chunk_shape": [256, 256], "codecs": [{"name": "bytes"}, blosc]}}
+    _array(tmp_path, "1/data", [512, 512], [shard], [512, 512])
+    _array(tmp_path, "ovr_2x/other", [1024, 1024], [], [512, 512])
+    _array(tmp_path, "0/x", [1024], [], [1024])
+    arrays, groups = bench.read_nodes(tmp_path)
+    levels = bench.pyramid_levels(arrays, 2)
+    assert [lv["path"] for lv in levels if lv["path"] != "ovr_2x/other"] == ["0/data", "1/data"]
+    assert [lv["path"] for lv in levels][-1] == "1/data"
+    assert levels[0]["codec"] == "blosc(zstd,3,shuffle)" and levels[0]["shard"] is None
+    assert levels[-1]["shard"] == [512, 512] and levels[-1]["chunk"] == [256, 256]
+    assert bench.attribute_summary(arrays, groups) == "multiscales"
+
+
+def test_reference_level_averages_the_valid_pixels_under_each_pixel_and_rounds_integers():
+    prev = np.array([[1, 2, 5], [4, 0, 7], [9, 9, 9]], np.uint16)
+    # 3 to 2: each output pixel covers 1.5 input pixels a side, by area. The first window holds
+    # (4*1 + 2*2 + 2*4) / 8 = 2 over the pixels that are not nodata, the second (4*5 + 2*2 + 2*7) / 8 = 4.75.
+    assert bench.reference_level(prev, (2, 2), "average", 0).tolist() == [[2, 5], [8, 8]]
+    assert bench.reference_level(prev, (2, 2), "nearest", 0).tolist() == [[1, 5], [9, 9]]
+    floats = np.array([[1.0, np.nan], [2.0, 3.0]], np.float32)
+    assert bench.reference_level(floats, (1, 1), "average", None).tolist() == [[2.0]]
+
+
+def test_reference_level_uses_aligned_pairs_when_the_overview_is_half_rounded_down():
+    prev = np.arange(25, dtype=np.float32).reshape(5, 5)
+    out = bench.reference_level(prev, (2, 2), "average", None)
+    assert out.tolist() == [[3.0, 5.0], [13.0, 15.0]]  # the odd last row and column are dropped
+    start, w = bench.axis_weights(5, 3)  # rounded up: area weights over 5/3 pixels, each row summing to 1
+    assert start.tolist() == [0, 1, 3] and np.allclose(w.sum(axis=1), 1)
+
+
+def test_compare_reports_the_fraction_equal_and_within_the_tolerance():
+    a, b = np.array([[1, 2], [3, 5]], np.uint16), np.array([[1, 3], [3, 3]], np.uint16)
+    r = bench.compare(a, b, 1.0)
+    assert (r["equal"], r["within"], r["max_abs"]) == (0.5, 0.75, 2.0)
+    assert bench.compare(a, b[:1], 1.0)["shape_ok"] is False
+
+
+def test_summarize_takes_medians_of_the_runs_that_ended_and_counts_the_failed():
+    def row(w, wall, rc=0):
+        return {"kind": "run", "case": "dem", "writer": w, "wall_s": wall, "cpu_s": wall, "peak_mib": 10 * wall, "size_mib": 5, "objects": 7, "rc": rc, "phase_s": [wall]}
+
+    rows = [row("terrio", 3), row("terrio", 1), row("terrio", 2), row("terrio", 99, 137), row("peer", 5, 1)]
+    out = {d["writer"]: d for d in bench.summarize(rows)}
+    assert out["terrio"]["wall_s"] == 2 and out["terrio"]["n"] == 3 and out["terrio"]["failed"] == 1
+    assert out["peer"]["n"] == 0 and out["peer"]["failed"] == 1
