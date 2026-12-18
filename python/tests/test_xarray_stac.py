@@ -1342,6 +1342,7 @@ def test_reads_past_the_shared_ones_start_while_they_hold_under_the_byte_budget(
     monkeypatch.setattr(_stac, "_BLOCK_READS", threading.BoundedSemaphore(1))
     monkeypatch.setattr(_stac, "_EXTRA_READS", 3)
     monkeypatch.setattr(_stac, "_EXTRA_BYTES", int(budget_reads * one))
+    monkeypatch.setattr(_stac, "_READ_OVERHEAD", 0)  # the fixture's reads are small
     monkeypatch.setattr(_stac._AssetReader, "_read", read)
     red.compute(scheduler="synchronous")
     # The shared read, then those the budget fits.
@@ -1378,6 +1379,49 @@ def test_a_read_waiting_for_its_turn_is_cancelled(items, one_read_left):
         assert late.is_alive()  # it did not wait for the other blocks' read
     finally:
         late.cancel()
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"masked": True},
+        {"mask_and_scale": True},
+        {"resolution": 40},
+        {"resolution": 40, "masked": True},
+        {"merge_days": True},
+        {"merge_days": True, "masked": True},
+    ],
+)
+def test_a_read_holds_no_more_than_it_is_counted_for(pyramids, monkeypatch, options):
+    import tracemalloc
+
+    # `nir` has 20 m pixels, enlarged to `red`'s 10 m; `z` is reprojected from the next zone.
+    ds = txr.open_stac(pyramids, ["red", "nir"], dst_crs="EPSG:32631", **options)
+    held = []  # (the most NumPy held at once, the bytes counted), per read or merged step
+    merging = bool(options.get("merge_days"))
+    real = _stac._AssetReader._merge if merging else _stac._AssetReader._read
+
+    def traced(self, *args, **kwargs):
+        tracemalloc.reset_peak()
+        before = tracemalloc.get_traced_memory()[0]
+        result = real(self, *args, **kwargs)
+        if merging:  # the step's pixels, items and their mask of pixels still missing
+            out, boxes = args[0], args[1]
+            counted = sum(self._held(item, box) for item, box in boxes) + out.size
+        else:
+            counted = self._held(*args[:2])
+        held.append((tracemalloc.get_traced_memory()[1] - before, counted))
+        return result
+
+    monkeypatch.setattr(_stac._AssetReader, "_merge" if merging else "_read", traced)
+    tracemalloc.start()
+    try:
+        ds.compute(scheduler="synchronous")  # one read at a time: each peak is its own
+    finally:
+        tracemalloc.stop()
+    assert held
+    assert all(peak <= counted for peak, counted in held), held
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="forks with threads running")

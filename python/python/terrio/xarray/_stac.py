@@ -67,6 +67,7 @@ _BLOCK_THREADS = 8
 _BLOCK_READS = threading.BoundedSemaphore(16)
 _EXTRA_READS = 48
 _EXTRA_BYTES = 512 << 20
+_READ_OVERHEAD = 64 << 10  # what any read holds besides its pixels
 
 
 class _ExtraReads:
@@ -291,6 +292,8 @@ class _AssetReader:
 
         def one(step: int, boxes: list[tuple[int, _Box]]) -> None:
             nbytes = sum(self._held(item, box) for item, box in boxes)
+            if self.merged:  # `_merge`'s mask of the pixels still missing
+                nbytes += (r1 - r0) * (c1 - c0)
             extra = False
             while not _BLOCK_READS.acquire(blocking=False):
                 if _EXTRA.take(nbytes):
@@ -334,25 +337,27 @@ class _AssetReader:
         return out
 
     def _held(self, item: int, box: _Box) -> int:
-        """At most the bytes a read of an item's pixels in a box holds.
+        """At most the bytes a read of an item's pixels in a box holds, for the reads' budget.
 
-        The box's pixels in the variable's data type; also in the file's while they are converted
-        (masked), a byte each for the valid mask (masked, merged or reprojected), and for a
-        reprojected or resampled item its source window at full resolution (an overview's is
-        smaller).
+        Per pixel of the box: the pixels as read, and in the variable's data type when masked
+        (both live while converted); the masks of which are valid (masked, reprojected, or of a
+        merged day with those `_merge` makes); and when enlarged, the copies `take` makes. A
+        reprojected or resampled item also holds its source window at full resolution (an
+        overview's is smaller), and each read `_READ_OVERHEAD`.
         """
         top, bottom, left, right = box
         grid = self.warps[item]
-        per = self.dtype.itemsize
-        if self.native != self.dtype:
-            per += self.native.itemsize
-        if grid is not None or self.masked or self.merged:
-            per += 1
-        held = (bottom - top) * (right - left) * per
+        masks = 4 if self.merged else 2 if grid is not None else 1 if self.masked else 0
+        per = self.native.itemsize + masks
+        if self.masked:
+            per += self.dtype.itemsize
+        if self.repeats[item] != (1, 1):
+            per += 2 * self.dtype.itemsize + masks
+        held = (bottom - top) * (right - left) * per + _READ_OVERHEAD
         if grid is not None:
             region = (left, top, right - left, bottom - top)
             window = _terrio.RegionWarp(**grid).source_window(region) or (0, 0, 0, 0)
-            held += window[2] * window[3] * self.native.itemsize
+            held += window[2] * window[3] * (self.native.itemsize + 1)
         return held
 
     def _merge(
