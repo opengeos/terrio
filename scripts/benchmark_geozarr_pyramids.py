@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures as cf
+import itertools
 import json
 import math
 import os
@@ -52,6 +53,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -72,6 +74,7 @@ CHUNK = 512  # the chunk every writer is asked for
 SHARD = 4096
 MIN_LEVEL = 256  # the coarsest level is the last one with a side of at least this many pixels
 CASES = ("dem", "s2")
+DEFAULT_SIZE = {"dem": 16384, "s2": 10980}  # a Sentinel-2 10 m band has 10980 pixels a side
 WRITERS = (
     "terrio", "terrio-shard", "terrio-levels", "terrio-base", "gdal", "terrazarr", "terrazarr-shard",
     "topozarr", "topozarr-shard", "eopf-geozarr", "xarray-base",
@@ -138,7 +141,7 @@ def setup_fields(case: "Case", args: argparse.Namespace) -> dict:
     Returns:
         `size`, `dtype`, `threads` and `resampling`.
     """
-    return {"size": args.size, "dtype": case.dtype, "threads": args.threads, "resampling": args.resampling}
+    return {"size": case.shape[-1], "dtype": case.dtype, "threads": args.threads, "resampling": args.resampling}
 
 
 def summarize(rows: list[dict]) -> list[dict]:
@@ -274,6 +277,23 @@ def pyramid_levels(arrays: list[dict], ndim: int) -> list[dict]:
     """
     levels = [a for a in arrays if len(a["shape"]) >= ndim]
     return sorted(levels, key=lambda a: -math.prod(a["shape"][-2:]))
+
+
+def geometry_problems(shapes: list[list[int]], expected: int) -> list[str]:
+    """Where a store's levels are not the halving chain asked for.
+
+    Args:
+        shapes: The rows and columns of each level, the base first.
+        expected: The number of levels asked for (the base included).
+
+    Returns:
+        What is wrong: a missing or extra level, a level that is not half of the one above (rounded up or down, as the writers do).
+    """
+    out = [f"{len(shapes)} levels, {expected} asked for"] if len(shapes) != expected else []
+    for i, (a, b) in enumerate(zip(shapes, shapes[1:], strict=False), 1):
+        if not all(d in (s // 2, -(-s // 2)) for s, d in zip(a, b, strict=True)):
+            out.append(f"level {i} is {b[1]}x{b[0]}, not half of {a[1]}x{a[0]}")
+    return out
 
 
 def attribute_summary(arrays: list[dict], groups: list[dict]) -> str:
@@ -465,6 +485,9 @@ def _children_pss(root: int) -> int:
     return total
 
 
+_RUNS = itertools.count()
+
+
 def run_tree(cmd: list[str], env: dict, cpus: str | None, memory_limit: str | None) -> dict:
     """Run a command to its end and measure it.
 
@@ -476,31 +499,61 @@ def run_tree(cmd: list[str], env: dict, cpus: str | None, memory_limit: str | No
 
     Returns:
         `wall_s`, `cpu_s` (user and system time of the command and the children it waited for), `peak_bytes`
-        (the largest sum of Pss of the tree), `rc` (-9 or 137 after the memory cap, 127 when the program cannot start) and `stderr`'s end.
+        (the largest sum of Pss of the tree), `rc` (127 when the program cannot start), `stderr`'s end and `oom_killed`
+        (the journal says the kernel killed the scope's process for its memory cap).
     """
+    unit = f"geozarr_bench_{os.getpid()}_{next(_RUNS)}"
     full = list(cmd)
     if cpus:
         full = ["taskset", "-c", cpus, *full]
     if memory_limit:
-        full = ["systemd-run", "--user", "--scope", "-q", "-p", f"MemoryMax={memory_limit}", "-p", "MemorySwapMax=0", "--", *full]
+        full = ["systemd-run", "--user", "--scope", "-q", f"--unit={unit}", "-p", f"MemoryMax={memory_limit}", "-p", "MemorySwapMax=0", "--", *full]
     t0, c0 = time.perf_counter(), os.times()
     fd, name = tempfile.mkstemp(prefix="geozarr_bench_", suffix=".log")
     log = Path(name)
+    end, done, peak = [], threading.Event(), 0
     try:
         with os.fdopen(fd, "w") as f:
             p = subprocess.Popen(full, env={**os.environ, **env}, stdout=f, stderr=subprocess.STDOUT)
-            peak = 0
-            while p.poll() is None:
+
+            def wait() -> None:
+                p.wait()
+                end.append(time.perf_counter())  # the time the process ended, not the next sample
+                done.set()
+
+            threading.Thread(target=wait, daemon=True).start()
+            while not done.wait(0.1):
                 peak = max(peak, _children_pss(p.pid))
-                time.sleep(0.1)
     except OSError as e:  # a program that cannot start (taskset, systemd-run, the writer): a failed run, not the end of the benchmark
         log.unlink(missing_ok=True)
-        return {"wall_s": 0.0, "cpu_s": 0.0, "peak_bytes": 0, "rc": 127, "stderr": f"{full[0]}: {e}"}
-    wall, c1 = time.perf_counter() - t0, os.times()
+        return {"wall_s": 0.0, "cpu_s": 0.0, "peak_bytes": 0, "rc": 127, "stderr": f"{full[0]}: {e}", "oom_killed": False}
+    wall, c1 = end[0] - t0, os.times()
     tail = log.read_text(errors="replace")[-600:]
     log.unlink(missing_ok=True)
     cpu = c1.children_user + c1.children_system - c0.children_user - c0.children_system
-    return {"wall_s": wall, "cpu_s": cpu, "peak_bytes": peak, "rc": p.returncode, "stderr": tail}
+    return {"wall_s": wall, "cpu_s": cpu, "peak_bytes": peak, "rc": p.returncode, "stderr": tail, "oom_killed": bool(memory_limit) and p.returncode in (-9, 137) and oom_killed(unit + ".scope")}
+
+
+def oom_killed(unit: str) -> bool:
+    """Whether systemd's journal says the kernel killed a process of a scope for its memory cap.
+
+    The scope's `memory.events` goes with the scope when it ends, so the journal's line is what is left to read.
+
+    Args:
+        unit: The scope's name, such as `geozarr_bench_12_3.scope`.
+
+    Returns:
+        True when the journal holds "killed by the OOM killer" for the unit; False when it does not or cannot be read.
+    """
+    for _ in range(10):  # the journal can be a moment behind the exit
+        try:
+            r = subprocess.run(["journalctl", "--user", "-u", unit, "--no-pager", "-o", "cat"], capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        if "killed by the OOM killer" in r.stdout:
+            return True
+        time.sleep(0.1)
+    return False
 
 
 def store_stats(path: Path) -> tuple[float, int]:
@@ -560,6 +613,24 @@ def gdal_tool(name: str, gdal_bin: str | None) -> str:
     return found
 
 
+def case_size(case: str, size: int | None) -> int:
+    """The side of a case's raster: the case's default, or `--size` (at most 10980 for Sentinel-2).
+
+    Args:
+        case: `dem` or `s2`.
+        size: `--size`, or None for the case's default.
+
+    Returns:
+        The side in pixels.
+    """
+    if size is None:
+        return DEFAULT_SIZE[case]
+    if case == "s2" and size > DEFAULT_SIZE["s2"]:
+        print(f"s2: --size {size} is more than a Sentinel-2 band holds, using {DEFAULT_SIZE['s2']}")
+        return DEFAULT_SIZE["s2"]
+    return size
+
+
 def input_name(case: str, size: int, dtype: str) -> str:
     """The directory name of a case's input store.
 
@@ -572,6 +643,25 @@ def input_name(case: str, size: int, dtype: str) -> str:
         The store's name inside --dir.
     """
     return f"{case}_{size}_{dtype if case == 'dem' else 'uint16'}.zarr"
+
+
+def fetch_s2_bands(downloads: Path) -> list[Path]:
+    """Download the Sentinel-2 bands, all of them or none.
+
+    Args:
+        downloads: Where the downloads are kept.
+
+    Returns:
+        The band files, in the order of `S2_BANDS`. A band the server does not have stops the program, naming it:
+        a stack with fewer bands would be another input.
+    """
+    paths = [downloads / f"s2_{b}.tif" for b in S2_BANDS]
+    with cf.ThreadPoolExecutor(4) as ex:
+        got = list(ex.map(lambda bp: fetch(S2_URL.format(band=bp[0]), bp[1]), zip(S2_BANDS, paths, strict=True)))
+    gone = [S2_URL.format(band=b) for b, ok in zip(S2_BANDS, got, strict=True) if not ok]
+    if gone:
+        sys.exit("Sentinel-2 bands not found (403 or 404), no fixture written: " + ", ".join(gone))
+    return paths
 
 
 def make_fixtures(args: argparse.Namespace) -> None:
@@ -590,13 +680,14 @@ def make_fixtures(args: argparse.Namespace) -> None:
     except FileNotFoundError as e:
         sys.exit(str(e))
     for case in args.case:
-        store = d / input_name(case, args.size, args.dtype)
+        size = case_size(case, args.size)
+        store = d / input_name(case, size, args.dtype)
         if store.exists():
             print(f"{store} exists")
             continue
-        tif = d / "downloads" / f"{case}_{args.size}_{args.dtype}.tif"
+        tif = d / "downloads" / f"{case}_{size}_{args.dtype}.tif"
         if case == "dem":
-            n = math.ceil(args.size / DEM_TILE)
+            n = math.ceil(size / DEM_TILE)
             jobs = {}
             for i in range(n):
                 for j in range(n):
@@ -609,19 +700,15 @@ def make_fixtures(args: argparse.Namespace) -> None:
             print(f"{len(have)} of {len(jobs)} DEM tiles; {len(missing)} answered 403 or 404 and stay 0 in the mosaic (open sea has no tile, but a changed URL would look the same):")
             for u in missing:
                 print(f"  {u}")
-            vrt = d / "downloads" / f"dem_{args.size}.vrt"
+            vrt = d / "downloads" / f"dem_{size}.vrt"
             subprocess.run([buildvrt, "-q", str(vrt), *map(str, have)], check=True)
             ot = ["-ot", "Float64"] if args.dtype == "float64" else []
         else:
-            if args.size > 10980:
-                sys.exit("a Sentinel-2 10 m band has 10980 pixels a side: use --size 10980 or less for s2")
-            paths = [d / "downloads" / f"s2_{b}.tif" for b in S2_BANDS]
-            with cf.ThreadPoolExecutor(4) as ex:
-                list(ex.map(lambda bp: fetch(S2_URL.format(band=bp[0]), bp[1]), zip(S2_BANDS, paths, strict=True)))
+            paths = fetch_s2_bands(d / "downloads")
             vrt = d / "downloads" / "s2_stack.vrt"
             subprocess.run([buildvrt, "-q", "-separate", str(vrt), *map(str, paths)], check=True)
             ot = []
-        subprocess.run([translate, "-q", "-srcwin", "0", "0", str(args.size), str(args.size), *ot, "-of", "GTiff", "-co", "TILED=YES", "-co", "COMPRESS=ZSTD", "-co", "BIGTIFF=YES", str(vrt), str(tif)], check=True)
+        subprocess.run([translate, "-q", "-srcwin", "0", "0", str(size), str(size), *ot, "-of", "GTiff", "-co", "TILED=YES", "-co", "COMPRESS=ZSTD", "-co", "BIGTIFF=YES", str(vrt), str(tif)], check=True)
         da = rioxarray.open_rasterio(tif, chunks={"band": 1, "y": INPUT_CHUNK, "x": INPUT_CHUNK}, masked=False)
         nodata = da.rio.nodata
         if case == "dem":
@@ -634,7 +721,10 @@ def make_fixtures(args: argparse.Namespace) -> None:
         enc = {"chunks": chunks, "compressors": ZstdCodec(level=1)}
         if nodata is not None:
             enc["_FillValue"] = da.dtype.type(nodata)
-        ds.to_zarr(store, mode="w", zarr_format=3, consolidated=False, encoding={"data": enc})
+        partial = store.with_name(store.name + ".partial")  # published by the rename below, once every chunk is written
+        shutil.rmtree(partial, ignore_errors=True)
+        ds.to_zarr(partial, mode="w", zarr_format=3, consolidated=False, encoding={"data": enc})
+        partial.rename(store)
         print(f"wrote {store}: {da.shape} {da.dtype}, nodata {nodata}, CRS {da.rio.crs}")
 
 
@@ -795,6 +885,7 @@ def worker(args: argparse.Namespace) -> None:
         import rioxarray  # noqa: F401
         from eopf_geozarr import create_geozarr_dataset
 
+        # eopf-geozarr has no codec or method argument (its built-in codec is Blosc zstd 3 shuffle, as asked) and is run unsharded.
         dt = xr.DataTree.from_dict({"/measurements": ds.drop_vars("spatial_ref", errors="ignore").rio.write_crs(ds.rio.crs)})
         create_geozarr_dataset(dt, groups=["/measurements"], output_path=args.out, spatial_chunk=args.chunk, min_dimension=MIN_LEVEL, enable_sharding=False)
     else:
@@ -836,27 +927,53 @@ def check_store(writer: str, case: Case, out: Path, args: argparse.Namespace) ->
         A row of kind `check`: layout (levels, chunks, shard, codec, attributes), the base level against the input,
         each overview against its level above resampled here, and what terrio, GDAL and xarray read.
     """
-    import zarr
-
     row = {"kind": "check", "case": case.name, "writer": writer, **setup_fields(case, args)}
     arrays, groups = read_nodes(out)
     levels = pyramid_levels(arrays, len(case.shape))
     if not levels:
         return row | {"base": "no array of the input's shape found", "levels": 0}
     base = levels[0]
-    row |= {"levels": f"{len(levels)}: " + ", ".join("x".join(map(str, lv["shape"][-2:])) for lv in levels), "chunk": "x".join(map(str, base["chunk"])),
+    expected = 1 if writer.endswith("-base") else len(case.factors) + 1
+    problems = geometry_problems([lv["shape"][-2:] for lv in levels], expected)
+    row |= {"levels": f"{len(levels)}: " + ", ".join("x".join(map(str, lv["shape"][-2:])) for lv in levels) + (f" (!) {'; '.join(problems)}" if problems else ""), "chunk": "x".join(map(str, base["chunk"])),
             "shard": "x".join(map(str, base["shard"])) if base["shard"] else "none", "codec": base["codec"], "attrs": attribute_summary(arrays, groups)}
+    work = Path(tempfile.mkdtemp(prefix="readback_", dir=args.dir))  # this check's own scratch directory
+    try:
+        return _check_levels(row, writer, case, out, args, levels, work)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _check_levels(row: dict, writer: str, case: Case, out: Path, args: argparse.Namespace, levels: list[dict], work: Path) -> dict:
+    """The values part of `check_store`: base level, overviews and readers.
+
+    Args:
+        row: The row so far.
+        writer: The writer's name.
+        case: The input.
+        out: The store.
+        args: The parsed command line.
+        levels: The store's levels, the base first.
+        work: A scratch directory for the check.
+
+    Returns:
+        The row with `base`, `overviews` and `readers`.
+    """
+    import zarr
+
+    base = levels[0]
     b = zarr.open_array(case.path / "data", mode="r")[...]
-    a, how = load_level(out, base, args)
+    a, how = load_level(out, base, args, work)
     c = compare(a, b, 0.0)
     row["base"] = ("exact" if c["equal"] == 1.0 and a.dtype == b.dtype else f"{c['equal'] * 100:.4f}% equal, dtype {a.dtype} (input {b.dtype})") if c["shape_ok"] else f"shape {a.shape}"
     row["base"] += how
     del b
     tol = 1.0 if np.issubdtype(a.dtype, np.integer) else 1e-5
     detail, prev, coarse = [], a, None
+    fixed = writer == "eopf-geozarr" and case.resampling == "nearest"  # eopf-geozarr takes no method: it averages
     for i, lv in enumerate(levels[1:], 1):
-        cur, _ = load_level(out, lv, args)
-        if case.resampling == "nearest":
+        cur, _ = load_level(out, lv, args, work)
+        if case.resampling == "nearest" and not fixed:
             tl = compare(cur, reference_level(prev, cur.shape[-2:], "nearest", case.nodata), 0.0)
             br = compare(cur, reference_level(prev, cur.shape[-2:], "nearest_br", case.nodata), 0.0)
             c = tl if tl["equal"] >= br["equal"] else br
@@ -871,11 +988,13 @@ def check_store(writer: str, case: Case, out: Path, args: argparse.Namespace) ->
                             f"{max(1 - d['within'] for d in detail) * 100:.3g}% beyond {tol:g}, largest difference {max(d['max_abs'] for d in detail):.3g}")
     else:
         row["overviews"] = "none" if not detail else f"level {bad[0]['level']} has another shape"
-    row["readers"] = read_back(out, levels, a, coarse, args)
+    if fixed:
+        row["overviews"] += " (against the average: eopf-geozarr's method cannot be set)"
+    row["readers"] = read_back(out, levels, a, coarse, args, work)
     return row
 
 
-def load_level(out: Path, level: dict, args: argparse.Namespace) -> tuple[np.ndarray, str]:
+def load_level(out: Path, level: dict, args: argparse.Namespace, work: Path) -> tuple[np.ndarray, str]:
     """The stored values of one level.
 
     zarr-python opens the array. It refuses some of GDAL's (a `fill_value` of null on an integer array is not
@@ -885,6 +1004,7 @@ def load_level(out: Path, level: dict, args: argparse.Namespace) -> tuple[np.nda
         out: The store.
         level: An array from `read_nodes`.
         args: The parsed command line.
+        work: A scratch directory for the check.
 
     Returns:
         The values and a note, empty when zarr-python read them.
@@ -894,8 +1014,6 @@ def load_level(out: Path, level: dict, args: argparse.Namespace) -> tuple[np.nda
     try:
         return zarr.open_array(out / level["path"], mode="r")[...], ""
     except Exception as e:
-        work = Path(args.dir) / "readback"
-        work.mkdir(exist_ok=True)
         got = _translate([shutil.which("gdal_translate", path=args.gdal_bin) or "gdal_translate", "-q", "-of", "ENVI", "-co", "INTERLEAVE=BSQ", f'ZARR:"{out}":/{level["path"]}', str(work / "l.envi")],
                          work / "l.envi", tuple(level["shape"]), np.dtype(level["dtype"]), tool_env(args))
         if not isinstance(got, np.ndarray):
@@ -903,7 +1021,7 @@ def load_level(out: Path, level: dict, args: argparse.Namespace) -> tuple[np.nda
         return got, f" (zarr-python cannot open it: {str(e).splitlines()[0][:70]}; read by GDAL)"
 
 
-def read_back(out: Path, levels: list[dict], base: np.ndarray, coarse: tuple[dict, np.ndarray] | None, args: argparse.Namespace) -> str:
+def read_back(out: Path, levels: list[dict], base: np.ndarray, coarse: tuple[dict, np.ndarray] | None, args: argparse.Namespace, work: Path) -> str:
     """What terrio, GDAL and xarray read from a store: a window of the base level and the coarsest level.
 
     Args:
@@ -912,6 +1030,7 @@ def read_back(out: Path, levels: list[dict], base: np.ndarray, coarse: tuple[dic
         base: The base level's values read with zarr-python.
         coarse: The coarsest level's array description and values, or None without overviews.
         args: The parsed command line.
+        work: A scratch directory for the check.
 
     Returns:
         One text, `terrio ok, GDAL ok, xarray ok`, or what failed and why.
@@ -919,8 +1038,7 @@ def read_back(out: Path, levels: list[dict], base: np.ndarray, coarse: tuple[dic
     h, w = base.shape[-2:]
     y0, x0, n = h // 3, w // 3, min(WINDOW, h // 2, w // 2)
     window = base[..., y0:y0 + n, x0:x0 + n]
-    res, work = [], Path(args.dir) / "readback"
-    work.mkdir(exist_ok=True)
+    res = []
     for name, mk in (("terrio", _terrio_read), ("GDAL", _gdal_read)):
         problems = []
         for what, ovr, win, ref in [("base", None, (x0, y0, n, n), window)] + ([("coarsest", len(levels) - 2, None, coarse[1])] if coarse else []):
@@ -935,7 +1053,6 @@ def read_back(out: Path, levels: list[dict], base: np.ndarray, coarse: tuple[dic
                 problems.append(f"{what} values differ")
         res.append(f"{name} " + ("ok" if not problems else "; ".join(problems)))
     res.append("xarray " + _xarray_read(out, levels, window, (y0, x0, n), coarse, args, work))
-    shutil.rmtree(work, ignore_errors=True)
     return ", ".join(res)
 
 
@@ -969,7 +1086,10 @@ def _translate(cmd: list[str], dst: Path, shape: tuple, dtype: np.dtype, env: di
         The values, or a short reason for the failure.
     """
     dst.unlink(missing_ok=True)
-    r = subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, **env})
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, **env})
+    except OSError as e:  # the program cannot start: a failed read, not the end of the benchmark
+        return f"failed: {e}"
     if r.returncode:
         return "failed: " + (r.stderr.strip().splitlines() or ["error"])[-1][:100]
     got = _read_envi(dst, shape, dtype)
@@ -1103,7 +1223,7 @@ def run_benchmark(args: argparse.Namespace) -> None:
     results = Path(args.json or d / "results.jsonl")
     rows: list[dict] = []
     for case_name in args.case:
-        store = d / input_name(case_name, args.size, args.dtype)
+        store = d / input_name(case_name, case_size(case_name, args.size), args.dtype)
         if not store.exists():
             sys.exit(f"{store} not found: run `fixtures` first")
         case = Case(store, args)
@@ -1119,7 +1239,7 @@ def run_benchmark(args: argparse.Namespace) -> None:
         print(f"{case_name}: {case.shape} {case.dtype}, levels {case.factors}, threads {args.threads}, writers {runnable}", flush=True)
         for rnd in range(args.rounds):
             for w in turned(runnable, rnd):
-                out = d / f"out_{w}.zarr"
+                out = d / f"out_{case_name}_{w}.zarr"
                 shutil.rmtree(out, ignore_errors=True)
                 wait_idle(args.wait_idle)
                 phases = []
@@ -1133,7 +1253,8 @@ def run_benchmark(args: argparse.Namespace) -> None:
                        "phase_s": [p["wall_s"] for p in phases], "cpu_s": sum(p["cpu_s"] for p in phases), "peak_mib": max(p["peak_bytes"] for p in phases) / 2**20,
                        "size_mib": size, "objects": objects, "rc": bad["rc"] if bad else 0, "load": os.getloadavg()[0]}
                 if bad:
-                    row["error"] = "hit the memory cap" if bad["rc"] in (-9, 137) and args.memory_limit else bad["stderr"].strip().splitlines()[-1][:200] if bad["stderr"].strip() else f"exit {bad['rc']}"
+                    last_line = bad["stderr"].strip().splitlines()[-1][:200] if bad["stderr"].strip() else ""
+                    row["error"] = ("hit the memory cap" if bad["oom_killed"] else f"killed ({bad['rc']}), the memory cap not confirmed: {last_line}") if bad["rc"] in (-9, 137) else last_line or f"exit {bad['rc']}"
                 rows.append(row)
                 with open(results, "a") as f:
                     f.write(json.dumps(row) + "\n")
@@ -1160,7 +1281,7 @@ def main() -> None:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--dir", default=str(Path.home() / ".cache/terrio-bench/geozarr-pyramids"), help="inputs, downloads and results")
     common.add_argument("--case", nargs="+", choices=CASES, default=list(CASES))
-    common.add_argument("--size", type=int, default=16384, help="side of the square raster, in pixels (s2: at most 10980)")
+    common.add_argument("--size", type=int, help="side of the square raster, in pixels (default: 16384 for dem, 10980 for s2, which is also its largest)")
     common.add_argument("--dtype", choices=("float32", "float64"), default="float32", help="the DEM's type")
     common.add_argument("--gdal-bin", help="directory of GDAL's programs (default: the PATH)")
     f = sub.add_parser("fixtures", parents=[common], help="download the data and write the input stores")

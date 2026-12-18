@@ -1490,10 +1490,16 @@ terrio, GDAL's Zarr driver and the Python writers terrazarr, topozarr and eopf-g
 reports what each cost and what each store holds. The inputs are one Zarr v3 store for each case, made
 from public data and read by every writer: a Copernicus DEM mosaic (`dem`, 16384² Float32 by
 default; `--dtype float64` and `--size` choose another) and four 10 m bands of a Sentinel-2 L2A
-scene (`s2`, 4 × 10980² UInt16, nodata 0). Each writer is asked for the same chunks (512²), Blosc
-with Zstandard level 3, average resampling and levels down to a larger side of at least 256
-pixels; a writer that cannot take a setting keeps its own, and the report lists the levels, chunk,
-shard and codec each store has.
+scene (`s2`, 4 × 10980² UInt16, nodata 0; its size is 10980 by default and at most). Each writer is
+asked for the same chunks (512²), Blosc with Zstandard level 3, average resampling and levels down
+to a larger side of at least 256 pixels. terrio, GDAL, terrazarr (`--compressor zstd --clevel 3`),
+topozarr and `xarray-base` take the codec. eopf-geozarr's converter has no codec argument, but its
+built-in one is the same (Blosc, Zstandard level 3, byte shuffle); it has no resampling argument
+either, so `--resampling nearest` is not applied to it and its check compares with the average. It
+runs without shards (`enable_sharding=False`: the benchmark has no sharded eopf-geozarr writer).
+terrazarr's command line has no minimum level size.
+The report lists the levels, chunk, shard and codec each store has, and flags a level count or a
+level that is not half of the one above.
 
 ```sh
 python scripts/benchmark_geozarr_pyramids.py fixtures --dir DIR --case dem --size 16384
@@ -1504,7 +1510,12 @@ python scripts/benchmark_geozarr_pyramids.py report DIR/results.jsonl
 python -m pytest -q scripts/tests/test_benchmark_geozarr_pyramids.py
 ```
 
-`fixtures` needs GDAL's command-line tools and rioxarray. `run` needs terrio's command-line binary
+`fixtures` needs GDAL's command-line tools and, in the interpreter that runs the script, NumPy,
+zarr-python 3, xarray, Dask and rioxarray (it writes each store beside its final name and renames it
+when complete). `--memory-limit` needs `systemd-run --user` and cgroup v2; a writer is reported as
+having hit the cap only when the scope's `memory.events` counted a kill while it was sampled, and
+otherwise as killed with its exit status. `run` also needs, in that interpreter, NumPy and zarr-python
+for the checks, and takes the interpreter's other packages from `--python`. `run` needs terrio's command-line binary
 (`--terrio`, `TERRIO_BIN` or `target/release/terrio`); every other writer is optional and skipped
 with the reason when its program or package is missing (`--python` names the interpreter that
 imports terrazarr, topozarr, eopf-geozarr, xarray and zarr-python). The writers are `terrio`,
@@ -1521,7 +1532,7 @@ the process tree, and memory the largest sum of the tree's proportional set size
 0.1 s (Linux; a shorter peak can be missed, and the sampler's reads of `/proc` take a little CPU from the writer). With `--memory-limit`, each writer runs in a systemd
 scope with that cap, and a writer that reaches it is reported as such. Timings share the machine
 with whatever else runs (`load` is recorded in each row); `--wait-idle rustc` waits for no
-compiler.
+compiler. The wall time of a phase ends when its process ends, not at the next memory sample.
 
 The last round's store of each writer is checked once: its levels and layout from `zarr.json`
 files, the base level against the input value for value, each overview against a 2×2 resampling,
@@ -1529,8 +1540,8 @@ done by the script, of the level above it in the same store: the mean of the val
 output pixel, weighted by area as GDAL's average is (aligned pairs, the odd last row and column left
 out, when a writer halves a size rounded down), with a tolerance of 1 for integers and 1e-5 relative
 for floats, and the fraction of pixels exactly equal; for `--resampling nearest`, the pixel at the
-top left or at the bottom right of each window, whichever matches more, and a read of a window of the
-base level and of the coarsest level by `terrio translate`, `gdal_translate` and xarray, compared
-with what zarr-python reads (GDAL reads an array zarr-python refuses, a null `fill_value`, in
-place of it). Not checked: the GeoZarr attributes' values (the report lists which conventions
+top left or at the bottom right of each window (`floor(0.5 + i × src / dst)` where a size is rounded
+up), whichever matches more. For every method, a window of the base level and the coarsest level are
+read by `terrio translate`, `gdal_translate` and xarray, and compared with what zarr-python reads
+(GDAL reads an array zarr-python refuses, a null `fill_value`, in place of it). Not checked: the GeoZarr attributes' values (the report lists which conventions
 appear), and Zarr v2 stores.

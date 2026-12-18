@@ -1,6 +1,7 @@
 """The GeoZarr pyramid benchmark lists levels, turns the writer order and checks overviews without any writer installed."""
 
 import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -175,3 +176,48 @@ def test_the_rows_of_sentinel_2_say_uint16_whatever_the_dem_type_asked(tmp_path)
     args = argparse.Namespace(size=8, dtype="float32", threads=2, resampling="average")
     row = bench.setup_fields(bench.Case(store, args), args)
     assert row["dtype"] == "uint16" and row["size"] == 8
+
+
+def test_each_case_has_a_default_size_it_can_be_built_at():
+    assert bench.case_size("dem", None) == 16384 and bench.case_size("s2", None) == 10980
+    assert bench.case_size("dem", 2048) == 2048 and bench.case_size("s2", 2048) == 2048
+    assert bench.case_size("s2", 16384) == 10980  # a Sentinel-2 band holds no more
+
+
+def test_a_missing_sentinel_2_band_stops_the_fixture_and_names_it(tmp_path, monkeypatch):
+    import pytest
+
+    monkeypatch.setattr(bench, "fetch", lambda url, dest: "B03" not in url)
+    with pytest.raises(SystemExit, match="B03.tif"):
+        bench.fetch_s2_bands(tmp_path)
+    monkeypatch.setattr(bench, "fetch", lambda url, dest: True)
+    assert [p.name for p in bench.fetch_s2_bands(tmp_path)] == [f"s2_{b}.tif" for b in bench.S2_BANDS]
+
+
+def test_a_reader_that_cannot_start_is_a_failed_read():
+    got = bench._translate(["/no/such/terrio", "translate"], Path("/no/such/out"), (2, 2), np.dtype("uint16"), {})
+    assert isinstance(got, str) and got.startswith("failed:")
+
+
+def test_geometry_problems_name_a_missing_extra_or_wrongly_sized_level():
+    chain = [[2050, 2050], [1025, 1025], [513, 513], [257, 257]]
+    assert bench.geometry_problems(chain, 4) == []
+    assert bench.geometry_problems([[2050, 2050], [1025, 1025], [512, 512], [256, 256]], 4) == []  # rounded down, as topozarr does
+    assert bench.geometry_problems(chain[:3], 4) == ["3 levels, 4 asked for"]
+    assert bench.geometry_problems(chain + [[128, 128]], 4)[0].startswith("5 levels")
+    assert bench.geometry_problems([[2048, 2048], [1024, 1024], [1024, 1024]], 3) == ["level 2 is 1024x1024, not half of 1024x1024"]
+    assert bench.geometry_problems([[2050, 2050]], 1) == []
+
+
+def test_a_kill_is_a_memory_cap_only_when_the_journal_says_so():
+    if shutil.which("systemd-run") is None or shutil.which("journalctl") is None:
+        return
+    capped = bench.run_tree([sys.executable, "-c", "x = bytearray(400 * 2**20)"], {}, None, "100M")
+    assert capped["rc"] in (-9, 137) and capped["oom_killed"]
+    killed = bench.run_tree(["sh", "-c", "kill -9 $$"], {}, None, "100M")
+    assert killed["rc"] in (-9, 137) and not killed["oom_killed"]  # killed, but not by the cap
+
+
+def test_a_phase_is_timed_to_the_end_of_its_process_not_to_the_next_sample():
+    r = bench.run_tree(["true"], {}, None, None)
+    assert r["rc"] == 0 and r["wall_s"] < 0.09  # the sampler waits 0.1 s between reads
