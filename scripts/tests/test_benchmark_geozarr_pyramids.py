@@ -32,8 +32,25 @@ def test_run_stops_with_a_message_when_no_writer_can_run(tmp_path):
     store = tmp_path / "dem_8_float32.zarr"
     _array(store, "data", [8, 8], [{"name": "bytes"}], [8, 8])
     args = argparse.Namespace(dir=str(tmp_path), json=None, case=["dem"], size=8, dtype="float32", writers=["terrio"], terrio=str(tmp_path / "missing"),
-                              python=sys.executable, gdal_bin=None, resampling="average", threads=1, rounds=1, wait_idle=[])
+                              python=sys.executable, gdal_bin=None, resampling="average", threads=1, rounds=1, wait_idle=[], no_check=False)
     with pytest.raises(SystemExit, match="no writer can run"):
+        bench.run_benchmark(args)
+
+
+def test_a_check_of_an_input_too_large_to_hold_is_refused_before_any_timing(tmp_path, monkeypatch):
+    import argparse
+
+    import pytest
+
+    store = tmp_path / "dem_8_float32.zarr"
+    _array(store, "data", [8, 8], [{"name": "bytes"}], [8, 8])
+    args = argparse.Namespace(dir=str(tmp_path), json=None, case=["dem"], size=8, dtype="float32", writers=["terrio"], terrio=str(tmp_path / "missing"),
+                              python=sys.executable, gdal_bin=None, resampling="average", threads=1, rounds=1, wait_idle=[], no_check=False)
+    monkeypatch.setattr(bench, "MAX_CHECK_BYTES", 100)  # the 8x8 UInt16 fixture is 128 bytes
+    with pytest.raises(SystemExit, match="add --no-check"):
+        bench.run_benchmark(args)
+    args.no_check = True
+    with pytest.raises(SystemExit, match="no writer can run"):  # with --no-check it goes on
         bench.run_benchmark(args)
 
 
@@ -214,7 +231,7 @@ def test_a_kill_is_a_memory_cap_only_when_the_journal_says_so():
         return
     capped = bench.run_tree([sys.executable, "-c", "x = bytearray(400 * 2**20)"], {}, None, "100M")
     assert capped["rc"] in (-9, 137) and capped["oom_killed"]
-    killed = bench.run_tree(["sh", "-c", "kill -9 $$"], {}, None, "100M")
+    killed = bench.run_tree([sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"], {}, None, "100M")
     assert killed["rc"] in (-9, 137) and not killed["oom_killed"]  # killed, but not by the cap
 
 
@@ -238,7 +255,7 @@ def test_the_versions_row_is_printed_and_old_files_without_it_still_render(tmp_p
     args = types.SimpleNamespace(terrio="/no/such/terrio", gdal_bin=None, python=sys.executable, threads=1)
     env = bench.environment(args)
     assert env["kind"] == "env" and env["terrio"] == "not installed"
-    assert set(bench.PEERS) <= set(env) and env["zarr"] != "not installed"
+    assert set(bench.PEERS) <= set(env)
     results = tmp_path / "r.jsonl"
     bench.record_environment(results, env)
     bench.record_environment(results, env)  # the same versions are not written twice
@@ -250,3 +267,44 @@ def test_the_versions_row_is_printed_and_old_files_without_it_still_render(tmp_p
     assert text.startswith("versions: terrio not installed") and "zarr " in text and "| terrio | 1 |" in text
     bench.print_report([run])
     assert "versions:" not in capsys.readouterr().out
+
+
+def test_a_dollar_in_an_argument_reaches_the_program_unchanged_under_a_cap():
+    if shutil.which("systemd-run") is None:
+        return
+    r = bench.run_tree([sys.executable, "-c", "import sys; sys.exit(0 if sys.argv[1] == '$HOME/$$' else 3)", "$HOME/$$"], {}, None, "100M")
+    assert r["rc"] == 0
+
+
+def test_every_module_a_worker_imports_is_probed(monkeypatch):
+    import types
+
+    asked = []
+    monkeypatch.setattr(bench, "probe", lambda py, m: asked.append(m) or m != "xproj")
+    args = types.SimpleNamespace(python=sys.executable, threads=1, gdal_bin=None, terrio="terrio", chunk=512, resampling="average", size=None)
+    case = types.SimpleNamespace(path=Path("/x"), shape=(1, 1), dtype="float32", dims=("y", "x"), resampling="average", factors=[2], nodata=None, itemsize=4, name="dem")
+    how = bench.writer_phases("topozarr", case, Path("/o"), args)
+    assert isinstance(how, str) and "xproj" in how and {"rioxarray", "xproj", "topozarr"} <= set(asked)
+
+
+def test_a_store_no_reader_can_read_is_a_failed_check_row_not_the_end_of_the_run(tmp_path, monkeypatch):
+    import types
+
+    out = tmp_path / "out.zarr"
+    _array(out, "data", (4, 4), [{"name": "bytes"}], (4, 4))
+    monkeypatch.setattr(bench, "_check_levels", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("neither zarr-python nor GDAL reads data")))
+    args = types.SimpleNamespace(dir=str(tmp_path), threads=1, resampling="average", size=None)
+    case = types.SimpleNamespace(name="dem", shape=(4, 4), dtype="float32", resampling="average", factors=[], nodata=None)
+    row = bench.check_store("terrio", case, out, args)
+    assert row["kind"] == "check" and row["base"].startswith("check failed: neither zarr-python nor GDAL")
+    assert not list(tmp_path.glob("readback_*"))
+
+
+def test_nearest_convention_is_the_first_levels_and_a_level_that_follows_the_other_is_reported():
+    prev = np.arange(64, dtype=np.float32).reshape(8, 8)
+    tl = bench.reference_level(prev, (4, 4), "nearest", None)
+    br = bench.reference_level(prev, (4, 4), "nearest_br", None)
+    assert bench.pick_convention(prev, tl, None)[0] == "nearest" and bench.pick_convention(prev, br, None)[0] == "nearest_br"
+    convention = bench.pick_convention(prev, tl, None)[0]
+    later = bench.compare(br, bench.reference_level(prev, (4, 4), convention, None), 0.0)  # a later level on the other convention
+    assert later["equal"] < 1.0

@@ -1546,5 +1546,5 @@ for floats, and the fraction of pixels exactly equal; for `--resampling nearest`
 top left or at the bottom right of each window (`floor(0.5 + i × src / dst)` where a size is rounded
 up), whichever matches more. For every method, a window of the base level and the coarsest level are
 read by `terrio translate`, `gdal_translate` and xarray, and compared with what zarr-python reads
-(GDAL reads an array zarr-python refuses, a null `fill_value`, in place of it). Not checked: the GeoZarr attributes' values (the report lists which conventions
+(GDAL reads an array zarr-python refuses, a null `fill_value`, in place of it). The check holds the input and the base level in memory, outside `--memory-limit` (a peak of about 2.5 GiB for the 1 GiB DEM), so `run` refuses to check an input above 2 GiB, before timing anything, and asks for `--no-check`. Not checked: the GeoZarr attributes' values (the report lists which conventions
 appear), and Zarr v2 stores.

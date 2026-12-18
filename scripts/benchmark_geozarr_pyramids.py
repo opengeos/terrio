@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures as cf
+import functools
 import itertools
 import json
 import math
@@ -490,6 +491,23 @@ def _children_pss(root: int) -> int:
 _RUNS = itertools.count()
 
 
+@functools.cache
+def no_expansion() -> list[str]:
+    """The option that stops `systemd-run` changing `$` in the command's arguments (systemd 254 and later).
+
+    Returns:
+        `--expand-environment=no`, or nothing, with a warning, when this systemd does not know it.
+    """
+    try:
+        help_text = subprocess.run(["systemd-run", "--help"], capture_output=True, text=True).stdout
+    except OSError:
+        return []
+    if "--expand-environment" in help_text:
+        return ["--expand-environment=no"]
+    print("warning: this systemd-run (older than 254) expands `$` in arguments: a path with `$` is changed under --memory-limit", file=sys.stderr)
+    return []
+
+
 def run_tree(cmd: list[str], env: dict, cpus: str | None, memory_limit: str | None) -> dict:
     """Run a command to its end and measure it.
 
@@ -509,7 +527,7 @@ def run_tree(cmd: list[str], env: dict, cpus: str | None, memory_limit: str | No
     if cpus:
         full = ["taskset", "-c", cpus, *full]
     if memory_limit:
-        full = ["systemd-run", "--user", "--scope", "-q", f"--unit={unit}", "-p", f"MemoryMax={memory_limit}", "-p", "MemorySwapMax=0", "--", *full]
+        full = ["systemd-run", "--user", "--scope", "-q", f"--unit={unit}", *no_expansion(), "-p", f"MemoryMax={memory_limit}", "-p", "MemorySwapMax=0", "--", *full]
     t0, c0 = time.perf_counter(), os.times()
     fd, name = tempfile.mkstemp(prefix="geozarr_bench_", suffix=".log")
     log = Path(name)
@@ -879,8 +897,10 @@ def writer_phases(writer: str, case: Case, out: Path, args: argparse.Namespace) 
         co = {"FORMAT": "ZARR_V3", "COMPRESS": "BLOSC", "BLOSC_CNAME": "zstd", "BLOSC_CLEVEL": "3", "BLOCKSIZE": ("1," if band else "") + f"{CHUNK},{CHUNK}"}
         return [[translate, "-q", "-of", "ZARR", *[a for k, v in co.items() for a in ("-co", f"{k}={v}")], f'ZARR:"{case.path}":/data', str(out)],
                 [addo, "-q", "-r", "average" if case.resampling == "average" else "nearest", str(out), *map(str, case.factors)]]
-    if not probe(py, writer.split("-")[0].replace("eopf", "eopf_geozarr")):
-        return f"{writer.split('-')[0]} is not importable by {args.python}"
+    peer = writer.split("-")[0]
+    missing = [m for m in WORKER_MODULES.get(peer, ()) if not probe(py, m)]
+    if missing:
+        return f"{', '.join(missing)} not importable by {args.python}"
     if writer.startswith("terrazarr"):
         interpreter = shutil.which(py[0])  # a bare name is looked up on the PATH, never in the current directory
         exe = (shutil.which("terrazarr", path=str(Path(interpreter).parent)) if interpreter else None) or shutil.which("terrazarr")
@@ -897,6 +917,9 @@ def writer_phases(writer: str, case: Case, out: Path, args: argparse.Namespace) 
 
 
 _PROBED: dict[tuple[str, str], bool] = {}
+# What `worker` imports for each Python writer (and terrazarr's own program): a missing one skips the writer
+WORKER_MODULES = {"terrazarr": ("terrazarr",), "topozarr": ("xarray", "dask", "zarr", "rioxarray", "xproj", "topozarr"),
+                  "eopf": ("xarray", "dask", "zarr", "rioxarray", "eopf_geozarr"), "xarray": ("xarray", "dask", "zarr")}
 
 
 def probe(py: list[str], module: str) -> bool:
@@ -1016,6 +1039,8 @@ def check_store(writer: str, case: Case, out: Path, args: argparse.Namespace) ->
     work = Path(tempfile.mkdtemp(prefix="readback_", dir=args.dir))  # this check's own scratch directory
     try:
         return _check_levels(row, writer, case, out, args, levels, work)
+    except Exception as e:  # a store nothing can read is a finding, not the end of the run
+        return row | {"base": f"check failed: {str(e).splitlines()[0][:200] if str(e) else type(e).__name__}"}
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -1047,12 +1072,14 @@ def _check_levels(row: dict, writer: str, case: Case, out: Path, args: argparse.
     tol = 1.0 if np.issubdtype(a.dtype, np.integer) else 1e-5
     detail, prev, coarse = [], a, None
     fixed = writer == "eopf-geozarr" and case.resampling == "nearest"  # eopf-geozarr takes no method: it averages
+    convention = None  # nearest: the pixel position (top left or bottom right) that the first overview follows, then held for the others
     for i, lv in enumerate(levels[1:], 1):
         cur, _ = load_level(out, lv, args, work)
         if case.resampling == "nearest" and not fixed:
-            tl = compare(cur, reference_level(prev, cur.shape[-2:], "nearest", case.nodata), 0.0)
-            br = compare(cur, reference_level(prev, cur.shape[-2:], "nearest_br", case.nodata), 0.0)
-            c = tl if tl["equal"] >= br["equal"] else br
+            if convention is None:
+                convention, c = pick_convention(prev, cur, case.nodata)
+            else:
+                c = compare(cur, reference_level(prev, cur.shape[-2:], convention, case.nodata), 0.0)
         else:
             c = compare(cur, reference_level(prev, cur.shape[-2:], "average", case.nodata), tol)
         detail.append({"level": i, "shape": list(cur.shape[-2:]), **c})
@@ -1064,10 +1091,28 @@ def _check_levels(row: dict, writer: str, case: Case, out: Path, args: argparse.
                             f"{max(1 - d['within'] for d in detail) * 100:.3g}% beyond {tol:g}, largest difference {max(d['max_abs'] for d in detail):.3g}")
     else:
         row["overviews"] = "none" if not detail else f"level {bad[0]['level']} has another shape"
+    if convention:
+        row["overviews"] += f" (pixel taken at the {'bottom right' if convention == 'nearest_br' else 'top left'} of each window, as at the first level)"
     if fixed:
         row["overviews"] += " (against the average: eopf-geozarr's method cannot be set)"
     row["readers"] = read_back(out, levels, a, coarse, args, work)
     return row
+
+
+def pick_convention(prev: np.ndarray, cur: np.ndarray, nodata: float | None) -> tuple[str, dict]:
+    """The nearest-neighbour pixel position (top left or bottom right of each window) a level follows.
+
+    Args:
+        prev: The level above.
+        cur: The overview.
+        nodata: The nodata value, or None.
+
+    Returns:
+        The method name for `reference_level` that matches more pixels, and its `compare` result.
+    """
+    tl = compare(cur, reference_level(prev, cur.shape[-2:], "nearest", nodata), 0.0)
+    br = compare(cur, reference_level(prev, cur.shape[-2:], "nearest_br", nodata), 0.0)
+    return ("nearest", tl) if tl["equal"] >= br["equal"] else ("nearest_br", br)
 
 
 def load_level(out: Path, level: dict, args: argparse.Namespace, work: Path) -> tuple[np.ndarray, str]:
@@ -1289,6 +1334,21 @@ def wait_idle(names: list[str]) -> None:
         time.sleep(5)
 
 
+MAX_CHECK_BYTES = 2 * 2**30  # the check holds the input and the base level in memory (about 2.5 times the input at its peak)
+
+
+def check_bytes(case: Case) -> int:
+    """The size of the input, which the check holds in memory about 2.5 times.
+
+    Args:
+        case: The input.
+
+    Returns:
+        Bytes of the whole raster.
+    """
+    return math.prod(case.shape) * case.itemsize
+
+
 def run_benchmark(args: argparse.Namespace) -> None:
     """Time every writer on every case, check each store once and print the report.
 
@@ -1298,6 +1358,11 @@ def run_benchmark(args: argparse.Namespace) -> None:
     d = Path(args.dir)
     results = Path(args.json or d / "results.jsonl")
     rows: list[dict] = [record_environment(results, environment(args))]
+    for case_name in args.case:  # refuse before any timing, so a large input does not cost hours and then the check
+        store = d / input_name(case_name, case_size(case_name, args.size), args.dtype)
+        if store.exists() and not args.no_check and (raster := check_bytes(Case(store, args))) > MAX_CHECK_BYTES:
+            sys.exit(f"{case_name}: the input is {raster / 2**30:.1f} GiB and the check, which holds it in memory outside --memory-limit, "
+                     f"needs about {2.5 * raster / 2**30:.0f} GiB; add --no-check (checks are limited to inputs of {MAX_CHECK_BYTES // 2**30} GiB)")
     for case_name in args.case:
         store = d / input_name(case_name, case_size(case_name, args.size), args.dtype)
         if not store.exists():
