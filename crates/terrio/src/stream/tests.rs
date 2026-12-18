@@ -3248,6 +3248,19 @@ mod remote_write {
         });
     }
 
+    /// An object is the exact key: objects below `out.parquet/` do not make a free key exist.
+    #[test]
+    fn a_key_with_objects_below_it_is_free_for_a_file() {
+        with_bucket(|bucket| {
+            bucket.lock().unwrap().objects.insert("/bucket/out.parquet/part-0".into(), b"x".to_vec());
+            assert!(!crate::vsi::file_output_exists("s3://bucket/out.parquet").unwrap());
+            let layer = sample(5);
+            let options = VectorWriteOptions { driver: Some(VectorDriver::Parquet), ..Default::default() };
+            crate::write_vector(std::slice::from_ref(&layer), "s3://bucket/out.parquet", &options).unwrap();
+            assert!(crate::vsi::file_output_exists("s3://bucket/out.parquet").unwrap());
+        });
+    }
+
     /// A pipeline refuses to append to an object before it writes any output.
     #[test]
     fn a_pipeline_refuses_an_update_of_an_object_before_writing() {

@@ -2210,14 +2210,15 @@ fn exists_at(path: &str, store: bool) -> Result<bool> {
         if store {
             return Ok(node.has_entries()? == Some(true));
         }
+        // An object is the exact key: objects below `path/` do not make it exist.
         #[cfg(remote)]
         if let Some(remote) = node.remote() {
             let hint = " (cannot tell whether the file exists: allow overwriting, or use credentials that can read)";
-            if crate::http::store::stat_or_refused(&remote, Some(hint))?.is_some() {
-                return Ok(true);
-            }
+            return Ok(crate::http::store::stat_or_refused(&remote, Some(hint))?.is_some());
         }
-    } else if !crate::vfs::Location::parse(path).is_local() {
+    } else if crate::dataset::ensure_local_output(path).is_err() {
+        // A name no writer writes to is refused by its writer, not looked for. A local name that reads
+        // as an archive (`backup.zip`) is a local file, so it is looked for.
         return Ok(false);
     }
     Ok(std::fs::symlink_metadata(path).is_ok() || stat(path)?.is_some())

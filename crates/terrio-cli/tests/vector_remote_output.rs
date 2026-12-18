@@ -153,3 +153,25 @@ fn only_the_names_of_writers_are_looked_for() {
         assert!(puts.lock().unwrap().is_empty(), "{args:?} sent an object");
     }
 }
+
+/// A local file whose name reads as an archive is looked for as a local file: `export-schema` does not
+/// replace it without `--overwrite`.
+#[test]
+fn a_local_file_named_as_an_archive_is_not_replaced_without_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.geojson");
+    std::fs::write(&input, r#"{"type":"FeatureCollection","name":"zones","features":[{"type":"Feature","properties":{"a":1},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#).unwrap();
+    let input = input.to_str().unwrap();
+    for name in ["backup.zip", "backup.tar", "backup.7z"] {
+        let output = dir.path().join(name);
+        std::fs::write(&output, "old").unwrap();
+        let output = output.to_str().unwrap();
+        let refused = terrio("http://127.0.0.1:9", &["export-schema", input, "-o", output]);
+        let error = String::from_utf8_lossy(&refused.stderr).into_owned();
+        assert!(!refused.status.success() && error.contains("already exists"), "{name}: {error}");
+        assert_eq!(std::fs::read_to_string(output).unwrap(), "old", "{name}");
+        let done = terrio("http://127.0.0.1:9", &["export-schema", input, "-o", output, "--overwrite"]);
+        assert!(done.status.success(), "{name}: {}", String::from_utf8_lossy(&done.stderr));
+        assert_ne!(std::fs::read_to_string(output).unwrap(), "old", "{name}");
+    }
+}
