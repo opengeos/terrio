@@ -126,8 +126,11 @@ work too); errors have rioxarray's names (`terrio.xarray.exceptions`: `MissingCR
   killed while it writes a chunk may leave that chunk truncated), and the array and the store are
   scaled the same (`scale_factor`, `add_offset`). A store of several rasters is written by the
   path of one array (with `driver="Zarr"`); a store with overviews is refused (they would be
-  stale), and so is one whose chunks are compressed by anything but zlib, gzip, zstd or LZ4. To
-  append to a store (`append_dim=`) or write to an object store, use xarray's `to_zarr`.
+  stale), and so are one whose rows are stored south first, one of booleans, one with a symbolic
+  link in it, one whose 64-bit integer fill value a float cannot hold, and one whose chunks are
+  compressed by anything but zlib, gzip, zstd or LZ4. To append to a store (`append_dim=`) or to
+  write a region of a store in an object store, use xarray's `to_zarr`; `to_raster` writes new
+  stores there.
 - **Icechunk.** The arrays of an [Icechunk](https://icechunk.io/) repository (Zarr with commits, branches
   and tags) are opened by xarray through the `icechunk` package, and `.terrio` then works on them; they
   are written the same way. `terrio.open_raster` and the CLI read a repository too, at the last

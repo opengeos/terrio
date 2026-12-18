@@ -20,10 +20,12 @@ is computed.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import itertools
 import json
 import math
+import os
 import threading
 import warnings
 from collections.abc import Callable, Hashable, Mapping
@@ -600,17 +602,41 @@ def _write(
                 rds.write(values, window=win)
 
 
-def _same_nodata(array: Any, store: Any) -> bool:
+def _same_nodata(array: Any, store: Any, zarr_format: int) -> bool:
     """Whether an array's nodata value is the store's (either may be None or NaN).
 
-    A Zarr v3 store always records a fill value, 0 or NaN without a nodata value, and a v2 store
-    may have one too (the two cannot be told from a nodata value of 0 or NaN): an array without
-    nodata fits a store whose nodata is such a default, in either version. The pixels are written
-    as they are, so nothing is read back otherwise.
+    A Zarr v3 store always records a fill value, 0 or NaN without a nodata value: an array without
+    nodata fits a v3 store whose nodata is such a default (its pixels are written as they are, and
+    nothing is read back otherwise). A v2 store records one only when it has nodata, so the array
+    must have it too.
     """
     if array is None or store is None:
-        return array is None and (store is None or store == 0 or bool(np.isnan(store)))
+        return array is None and (
+            store is None or (zarr_format == 3 and (store == 0 or bool(np.isnan(store))))
+        )
     return bool(array == store) or (bool(np.isnan(array)) and bool(np.isnan(store)))
+
+
+def _text_fill(text: str) -> float:
+    """The number a store's `_FillValue` attribute gives as text.
+
+    Args:
+        text: "NaN", "Infinity", "-Infinity", or a float's bytes in base64, as xarray writes them.
+
+    Returns:
+        float: The value.
+
+    Raises:
+        ValueError: If the text is none of these.
+    """
+    names = {"NaN": np.nan, "Infinity": np.inf, "-Infinity": -np.inf}
+    if text in names:
+        return names[text]
+    try:
+        raw = base64.b64decode(text, validate=True)
+        return float(np.frombuffer(raw, dtype={4: "<f4", 8: "<f8"}[len(raw)])[0])
+    except (ValueError, KeyError):
+        raise ValueError(f"the store's _FillValue {text!r} cannot be read") from None
 
 
 def _region_offset(
@@ -651,7 +677,7 @@ def _region_offset(
     fill = attrs.get("_FillValue")
     if fill is not None:
         # xarray keeps the fill value in an attribute (a float's may be encoded as text).
-        nodata = fill if isinstance(fill, (int, float)) else kwargs.get("nodata")
+        nodata = _text_fill(fill) if isinstance(fill, str) else fill
     yd, xd = da.terrio.y_dim, da.terrio.x_dim
     # The array's dimensions, as (band, row, column) of the store; a 2-D array is one band.
     names = (None if da.ndim == 2 else da.dims[0], yd, xd)
@@ -686,7 +712,7 @@ def _region_offset(
         raise ValueError(
             f"the store holds {dtype}, the array {numpy_dtype}: cast it, or pass dtype={dtype!r}"
         )
-    if not _same_nodata(kwargs.get("nodata"), nodata):
+    if not _same_nodata(kwargs.get("nodata"), nodata, writer.zarr_format):
         raise ValueError(
             f"the store's nodata ({nodata}) is not the array's ({kwargs.get('nodata')}): "
             "set it with write_nodata(value, encoded=True)"
@@ -706,6 +732,17 @@ def _region_offset(
             f"the array's grid {tuple(t)[:6]} is not the store's at rows {offset[1]}, "
             f"columns {offset[2]} ({tuple(want)[:6]})"
         )
+    # The coordinates are evenly spaced, as the transform (made from their ends) says.
+    for dim, step in ((yd, t.e), (xd, t.a)):
+        if dim in da.coords and da[dim].ndim == 1 and da[dim].size > 2:
+            values = da[dim].values.astype("float64")
+            if not np.allclose(
+                values,
+                np.linspace(values[0], values[-1], values.size),
+                rtol=0,
+                atol=1e-3 * abs(step),
+            ):
+                raise ValueError(f"the coordinates of {dim} are not evenly spaced")
     # The values are written as the array encodes them: with the scale and offset the store records.
     for key, default in (("scale_factor", 1.0), ("add_offset", 0.0)):
         mine = float(da.encoding.get(key, da.attrs.get(key, default)))
@@ -811,14 +848,21 @@ def write_raster(
                 "region= writes into an existing Zarr store of real samples, with a north-up or "
                 "south-up grid: not other formats, ground control points, RPCs or complex data"
             )
-        if _is_remote(raster_path):
-            raise ValueError("region= writes into a store on this machine only")
-        kwargs_up = _north_up(kwargs)[0]
-        offset = _region_offset(raster_path, da, numpy_dtype, region, kwargs_up)
+        if _is_remote(raster_path) or "://" in raster_path or raster_path.startswith("/vsi"):
+            raise ValueError(
+                "region= writes into a store on this machine, given as a plain path "
+                "(not a URL or a /vsi path)"
+            )
+        # The path as it is now: a delayed write may run elsewhere.
+        raster_path = os.path.abspath(raster_path)
 
         def write_region() -> None:
-            """Writes the array into the store."""
+            """Checks the store, as it is when this runs, and writes the array into it."""
+            offset = _region_offset(raster_path, da, numpy_dtype, region, _north_up(kwargs)[0])
             _write_region(raster_path, da, numpy_dtype, offset, kwargs)
+
+        # Checked now too, so that a region that does not fit is refused before any work.
+        _region_offset(raster_path, da, numpy_dtype, region, _north_up(kwargs)[0])
 
         if not compute and da.chunks is not None and is_dask_collection(da.data):
             from dask.delayed import delayed

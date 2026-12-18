@@ -5702,11 +5702,34 @@ impl ZarrWriter {
         if axes(&array, &[&array.attrs, &group_attrs]) != (nd - 1, nd - 2) {
             return Err(unsupported("its rows and columns are not its last two dimensions"));
         }
+        // Shards are written under `c/`, as Zarr v3's default chunk keys have them.
         let version = match (array.key_prefix.as_str(), array.separator.as_str()) {
-            ("", ".") => Version::V2,
+            ("", ".") if array.pipeline.shard.is_none() => Version::V2,
             ("c/", "/") => Version::V3,
             _ => return Err(unsupported("its chunk keys are not zarr-python's default ones")),
         };
+        // Booleans are read as bytes: a byte that is not 0 or 1 would not be a boolean.
+        let document = |name: &str| array.node.json(name).ok().flatten();
+        let declared = document(".zarray").map(|m| m["dtype"].clone()).or_else(|| document("zarr.json").map(|m| m["data_type"].clone()));
+        if declared.as_ref().and_then(Value::as_str).is_some_and(|d| matches!(d.trim_start_matches(['|', '<', '>']), "b1" | "bool" | "?")) {
+            return Err(unsupported("it holds booleans"));
+        }
+        // A 64-bit integer fill value that an `f64` rounds would make a chunk of the rounded value read as the fill.
+        if matches!(array.data_type, DataType::U64 | DataType::I64)
+            && let Some(fill) =
+                document(".zarray").map(|m| m["fill_value"].clone()).or_else(|| document("zarr.json").map(|m| m["fill_value"].clone()))
+            && let Value::Number(n) = fill
+            && let Some(f) = array.fill
+            && n.as_i64().map(i128::from).or_else(|| n.as_u64().map(i128::from)) != Some(f as i128)
+        {
+            return Err(unsupported("its fill value is an integer that a float cannot hold exactly"));
+        }
+        // Rows stored south first are read north-up: a block's rows would be written in the other order.
+        if let (_, source) = open_node_with::<false>(&node, false)?
+            && source.levels.first().is_some_and(|l| l.south_up)
+        {
+            return Err(unsupported("its rows are stored south first (read north-up)"));
+        }
         // The samples and the codecs of a chunk, then those of a shard around its chunks.
         let plain = |p: &Pipeline| {
             p.order.is_none()
@@ -5738,6 +5761,17 @@ impl ZarrWriter {
         };
         // The store's root is the directory of the array's node or one above it.
         let (root, key) = array.node.store_and_key();
+        // A chunk that is a link would send its bytes to the file it names.
+        fn has_link(dir: &Path) -> bool {
+            std::fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| e.file_type().is_ok_and(|t| t.is_symlink() || (t.is_dir() && has_link(&e.path()))))
+        }
+        if has_link(&if key.is_empty() { Path::new(root).to_path_buf() } else { Path::new(root).join(key) }) {
+            return Err(unsupported("it holds a symbolic link, which a chunk written there would follow"));
+        }
         let root = Destination::new(Path::new(root));
         let array_dir = if key.is_empty() { root.clone() } else { root.join(key)? };
         Ok(Self {
@@ -5764,6 +5798,11 @@ impl ZarrWriter {
     /// The attributes of the array of a store opened with [`ZarrWriter::open`], as JSON (an object, empty when it has none).
     pub fn attributes(&self) -> String {
         self.attributes.to_string()
+    }
+
+    /// The Zarr format of the store: 2 or 3.
+    pub fn zarr_format(&self) -> u8 {
+        if self.version == Version::V3 { 3 } else { 2 }
     }
 
     /// The data type of the array.

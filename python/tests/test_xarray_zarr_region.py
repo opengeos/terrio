@@ -368,3 +368,179 @@ def test_a_store_without_attributes_takes_a_region(tmp_path, version):
     expected = _north_up(base)[0].copy()
     expected[:8, :8] = part.values
     np.testing.assert_array_equal(_read_terrio(path)[0], expected)
+
+
+def _grid_patch(base, rows, cols):
+    """The part of `base` over rows and columns, on its grid."""
+    return base.isel(y=rows, x=cols)
+
+
+def test_a_sharded_store_with_other_chunk_keys_is_refused(tmp_path):
+    import json
+
+    path = tmp_path / "s.zarr"
+    _array(None, "uint16", 0).terrio.to_raster(
+        str(path), blocksize="8,8", format="ZARR_V3", shard_size="16,16"
+    )
+    document = path / "s" / "zarr.json"
+    meta = json.loads(document.read_text())
+    meta["chunk_key_encoding"] = {"name": "v2", "configuration": {"separator": "."}}
+    document.write_text(json.dumps(meta))
+    with pytest.raises(terrio.errors.UnsupportedError, match="chunk keys"):
+        _terrio.ZarrWriter.open(str(path))
+
+
+def test_a_store_with_a_symbolic_link_in_it_is_refused_and_the_target_left_alone(tmp_path):
+    path = tmp_path / "s.zarr"
+    _array(None, "uint16", 0).terrio.to_raster(str(path), blocksize="8,8")
+    target = tmp_path / "other.txt"
+    target.write_text("not a chunk")
+    chunk = path / "s" / "0.0"
+    chunk.unlink()
+    chunk.symlink_to(target)
+    with pytest.raises(terrio.errors.UnsupportedError, match="symbolic link"):
+        _part().terrio.to_raster(str(path), region="auto")
+    assert target.read_text() == "not a chunk"
+
+
+def test_a_boolean_store_is_refused(tmp_path):
+    path = str(tmp_path / "b.zarr")
+    zarr.create_array(path, shape=(16, 16), chunks=(8, 8), dtype="bool", zarr_format=2)
+    with pytest.raises(terrio.errors.UnsupportedError, match="boolean"):
+        _terrio.ZarrWriter.open(path)
+    v3 = str(tmp_path / "b3.zarr")
+    zarr.create_array(v3, shape=(16, 16), chunks=(8, 8), dtype="bool", zarr_format=3)
+    with pytest.raises(terrio.errors.UnsupportedError, match="boolean"):
+        _terrio.ZarrWriter.open(v3)
+
+
+def test_an_integer_fill_value_that_a_float_cannot_hold_is_refused(tmp_path):
+    path = str(tmp_path / "u.zarr")
+    zarr.create_array(
+        path,
+        shape=(16, 16),
+        chunks=(8, 8),
+        dtype="uint64",
+        fill_value=9007199254740993,
+        zarr_format=2,
+    )
+    with pytest.raises(terrio.errors.UnsupportedError, match="fill value"):
+        _terrio.ZarrWriter.open(path)
+    ok = str(tmp_path / "ok.zarr")
+    zarr.create_array(
+        ok,
+        shape=(16, 16),
+        chunks=(8, 8),
+        dtype="uint64",
+        fill_value=9007199254740992,
+        zarr_format=2,
+    )
+    _terrio.ZarrWriter.open(ok)
+
+
+def test_an_array_without_nodata_is_refused_by_a_zarr_v2_store_that_has_one(tmp_path):
+    region = {"y": slice(0, 8), "x": slice(0, 8)}
+    _refused(tmp_path, _part().terrio.write_nodata(None), region, "nodata")
+
+
+def test_a_store_whose_rows_are_stored_south_first_is_refused(tmp_path):
+    ys = 4100000.0 - 30.0 * (np.arange(32) + 0.5)
+    xs = 500000.0 + 30.0 * (np.arange(16) + 0.5)
+    values = np.arange(32 * 16, dtype="uint16").reshape(32, 16)
+    stored = xr.DataArray(values, dims=("y", "x"), coords={"y": ys[::-1], "x": xs}, name="d")
+    stored = stored.terrio.write_crs("EPSG:32631")
+    ds = stored.to_dataset()
+    ds["d"].attrs["grid_mapping"] = "spatial_ref"
+    ds["d"].encoding = {"chunks": (8, 8)}
+    path = str(tmp_path / "asc.zarr")
+    ds.to_zarr(path, zarr_format=3)
+    # The northernmost 8 rows, which are the last 8 rows as stored.
+    north = xr.DataArray(
+        values[24:] + 1,
+        dims=("y", "x"),
+        coords={"y": ys[:8][::-1], "x": xs},
+        name="d",
+    ).terrio.write_crs("EPSG:32631")
+    before = zarr.open_group(path, mode="r")["d"][...]
+    with pytest.raises(terrio.errors.UnsupportedError, match="south first"):
+        north.terrio.to_raster(path + "/d", region="auto", driver="Zarr")
+    np.testing.assert_array_equal(zarr.open_group(path, mode="r")["d"][...], before)
+
+
+def test_a_text_fill_value_is_compared_with_the_arrays_nodata(tmp_path):
+    import json
+
+    ys = 4100000.0 - 30.0 * (np.arange(16) + 0.5)
+    xs = 500000.0 + 30.0 * (np.arange(16) + 0.5)
+    da = xr.DataArray(
+        np.zeros((16, 16), dtype="float32"), dims=("y", "x"), coords={"y": ys, "x": xs}, name="d"
+    ).terrio.write_crs("EPSG:32631")
+    ds = da.to_dataset()
+    ds["d"].attrs["grid_mapping"] = "spatial_ref"
+    ds["d"].encoding = {"chunks": (8, 8)}
+    path = tmp_path / "f.zarr"
+    ds.to_zarr(str(path), zarr_format=3)
+    document = path / "d" / "zarr.json"
+    meta = json.loads(document.read_text())
+    meta["attributes"]["_FillValue"] = "NaN"
+    document.write_text(json.dumps(meta))
+    part = da.isel(y=slice(0, 8), x=slice(0, 8)).terrio.write_nodata(-1.0)
+    with pytest.raises(ValueError, match="nodata"):
+        part.terrio.to_raster(str(path), region="auto")
+    part.terrio.write_nodata(float("nan")).terrio.to_raster(str(path), region="auto")
+
+
+def test_coordinates_that_are_not_on_the_grid_between_their_ends_are_refused(tmp_path):
+    base = _array(None, "uint16", 0)
+    path = str(tmp_path / "s.zarr")
+    base.terrio.to_raster(path, blocksize="8,8")
+    part = _part()
+    xs = part.x.values.copy()
+    xs[3] += 12.0
+    bad = part.assign_coords(x=xs)
+    with pytest.raises(ValueError, match="not evenly spaced"):
+        bad.terrio.to_raster(path, region="auto")
+
+
+@pytest.mark.parametrize("name", ["file://{}", "/vsis3/bucket/{}", "/vsimem/{}", "https://host/{}"])
+def test_a_path_that_is_not_a_plain_local_one_is_refused(tmp_path, name):
+    path = tmp_path / "s.zarr"
+    _array(None, "uint16", 0).terrio.to_raster(str(path), blocksize="8,8")
+    with pytest.raises(ValueError, match="plain path"):
+        _part().terrio.to_raster(name.format(path), region="auto", driver="Zarr")
+
+
+def test_a_delayed_region_write_goes_to_the_store_it_was_scheduled_for(tmp_path, monkeypatch):
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    base = _array(None, "uint16", 0)
+    base.terrio.to_raster(str(a / "s.zarr"), blocksize="8,8")
+    # The same shape, dtype and chunks, a grid shifted by 8 rows.
+    shifted = (base + 1).astype("uint16").assign_coords(y=base.y.values - 8 * 30.0)
+    shifted.terrio.to_raster(str(b / "s.zarr"), blocksize="8,8")
+    before_b = _read_terrio(str(b / "s.zarr"))
+    monkeypatch.chdir(a)
+    part = _part().chunk({"y": 4, "x": 4})
+    delayed = part.terrio.to_raster("s.zarr", region="auto", compute=False)
+    monkeypatch.chdir(b)
+    delayed.compute()
+    np.testing.assert_array_equal(_read_terrio(str(b / "s.zarr")), before_b)
+    expected = _north_up(base)[0].copy()
+    expected[:8, :8] = part.values
+    np.testing.assert_array_equal(_read_terrio(str(a / "s.zarr"))[0], expected)
+
+
+def test_a_delayed_region_write_checks_the_store_again_when_it_runs(tmp_path):
+    import shutil
+
+    path = str(tmp_path / "s.zarr")
+    base = _array(None, "uint16", 0)
+    base.terrio.to_raster(path, blocksize="8,8")
+    delayed = _part().chunk({"y": 4, "x": 4}).terrio.to_raster(path, region="auto", compute=False)
+    shutil.rmtree(path)
+    _array(None, "float32", float("nan")).terrio.to_raster(path, blocksize="8,8")
+    before = _read_terrio(path)
+    with pytest.raises(ValueError, match="holds float32"):
+        delayed.compute()
+    np.testing.assert_array_equal(_read_terrio(path), before)

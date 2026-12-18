@@ -131,6 +131,12 @@ impl PyZarrWriter {
         Ok(Self { inner, data_type })
     }
 
+    /// The Zarr format of the store: 2 or 3.
+    #[getter]
+    fn zarr_format(&self) -> u8 {
+        self.inner.zarr_format()
+    }
+
     /// The attributes of the array of a store opened with `open`, as JSON text.
     #[getter]
     fn attributes(&self) -> String {
