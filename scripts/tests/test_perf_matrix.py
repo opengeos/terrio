@@ -715,6 +715,70 @@ def test_s3_uploads_are_stored_as_files_and_counted_by_the_bytes_of_their_bodies
         server.server_close()
 
 
+def test_s3_uploads_refuse_the_other_bucket_a_missing_root_a_short_body_and_unknown_uploads(tmp_path, monkeypatch):
+    """The server stores only uploads to the writes bucket, whole, of known uploads and parts, and lists nothing without a root.
+
+    Args:
+        tmp_path: The served directory and, in it, the writes bucket.
+        monkeypatch: Scoped handler latency and write root.
+    """
+    import socket
+    import threading
+    import urllib.error
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    root = tmp_path / "w"
+    root.mkdir()
+    (tmp_path / "secret.txt").write_bytes(b"x")  # in the served directory, outside the writes bucket
+    monkeypatch.setattr(perf_matrix._Handler, "latency", 0)
+    monkeypatch.setattr(perf_matrix._Handler, "write_root", None)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), lambda *a, **k: perf_matrix._Handler(*a, directory=str(tmp_path), **k))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_address[1]
+
+    def code(method, path, body=None):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=body, method=method)) as answer:
+                return answer.status, answer.read()
+        except urllib.error.HTTPError as err:
+            return err.code, b""
+
+    out = f"/{perf_matrix.WRITE_BUCKET}"
+    try:
+        # no writes directory: no listing (it would walk the server's working directory), no upload
+        assert code("GET", out + "/")[0] == 404 and code("GET", out + "/?list-type=2")[0] == 404
+        assert code("PUT", out + "/a.bin", b"x")[0] == 403
+        monkeypatch.setattr(perf_matrix._Handler, "write_root", str(root))
+        assert code("PUT", f"/{perf_matrix.BUCKET}/a.bin", b"x")[0] == 403  # the read bucket takes no upload
+        assert code("PUT", "/a.bin", b"x")[0] == 403 and code("DELETE", "/secret.txt")[0] == 403 and (tmp_path / "secret.txt").exists()
+        assert not any(root.iterdir())
+        # a body shorter than its Content-Length: no object, no file, and an answer that says so
+        with socket.create_connection(("127.0.0.1", port)) as sock:
+            sock.sendall(f"PUT {out}/short.bin HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nabc".encode())
+            sock.shutdown(socket.SHUT_WR)
+            assert b" 400 " in sock.recv(64)
+        deadline = time.time() + 5
+        while any(root.iterdir()) and time.time() < deadline:
+            time.sleep(0.05)
+        assert not any(root.iterdir())
+        # unknown uploads and parts
+        unknown = "0" * 32
+        assert code("PUT", f"{out}/p.bin?partNumber=1&uploadId={unknown}", b"x")[0] == 404
+        assert code("POST", f"{out}/p.bin?uploadId={unknown}", b"<PartNumber>1</PartNumber>")[0] == 404
+        started = code("POST", f"{out}/p.bin?uploads", b"")[1]
+        upload = re.search(rb"<UploadId>(\w+)</UploadId>", started).group(1).decode()
+        assert code("PUT", f"{out}/p.bin?partNumber=1&uploadId={upload}", b"x")[0] == 200
+        assert code("POST", f"{out}/p.bin?uploadId={upload}", b"<PartNumber>1</PartNumber><PartNumber>2</PartNumber>")[0] == 400  # part 2 was never sent
+        assert code("POST", f"{out}/p.bin?uploadId={upload}", b"")[0] == 400  # no part listed
+        assert not (root / "p.bin").exists() and sorted(p.name for p in root.iterdir()) == [f".put-{upload}.d"]  # no debris but the upload itself
+        assert code("POST", f"{out}/p.bin?uploadId={upload}", b"<PartNumber>1</PartNumber>")[0] == 200  # still open, as on S3
+        assert (root / "p.bin").read_bytes() == b"x"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_http_bandwidth_is_one_budget_shared_by_connections(tmp_path, monkeypatch):
     """Two concurrent reads on a limited link take as long as their bytes at its rate together.
 

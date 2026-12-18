@@ -6819,6 +6819,9 @@ class _Handler(SimpleHTTPRequestHandler):
             time.sleep(self.latency)
             url = urllib.parse.urlsplit(self.path)
             written = url.path.rstrip("/") == f"/{WRITE_BUCKET}" or url.path.startswith(f"/{WRITE_BUCKET}/")  # the uploads' bucket
+            if written and not self.write_root:  # no run's writes directory: nothing to list or read
+                self.send_error(404, "NoSuchBucket")
+                return
             if url.path.rstrip("/") in (f"/{BUCKET}", f"/{WRITE_BUCKET}"):  # the bucket: a HEAD finds it, a GET lists it
                 try:
                     if written:
@@ -6889,9 +6892,10 @@ class _Handler(SimpleHTTPRequestHandler):
             url_path: The request's path, `/perf-matrix-out/<key>`.
 
         Returns:
-            The path under `write_root`, or `None` when there is no such directory or the key leaves it.
+            The path under `write_root`, or `None` when there is no such directory, the path is
+            not in `WRITE_BUCKET` or the key leaves it.
         """
-        if not self.write_root:
+        if not self.write_root or not url_path.startswith(f"/{WRITE_BUCKET}/"):
             return None
         root = os.path.abspath(self.write_root)
         path = os.path.normpath(os.path.join(root, urllib.parse.unquote(url_path.removeprefix(f"/{WRITE_BUCKET}")).lstrip("/")))
@@ -6950,6 +6954,10 @@ class _Handler(SimpleHTTPRequestHandler):
                 self.send_error(400, "uploadId and partNumber: as the server issued them")
                 return
             parts = os.path.join(root, f".put-{q.get('uploadId')}.d")
+            if target and "uploadId" in q and method in ("PUT", "POST") and not os.path.isdir(parts):  # an unknown or finished upload
+                self.close_connection = True  # its body is not read
+                self.send_error(404, "NoSuchUpload")
+                return
             temp = None  # where a body is stored: a part, or an object's file before it replaces the object
             if (method == "POST" and "uploadId" in q) or (method == "PUT" and not url.path.endswith("/")):
                 temp = os.path.join(parts, q["partNumber"]) if "partNumber" in q and "uploadId" in q else os.path.join(root, f".put-{uuid.uuid4().hex}")
@@ -6964,6 +6972,12 @@ class _Handler(SimpleHTTPRequestHandler):
                         sink.write(piece)
                     else:
                         body += piece  # a POST's list of parts
+            if remaining:  # the client went away: an aborted upload is not an object
+                if temp and os.path.exists(temp):
+                    os.unlink(temp)
+                self.close_connection = True
+                self.send_error(400, "IncompleteBody")
+                return
             time.sleep(self.latency)
             if target is None:
                 self.send_error(403)
@@ -6981,10 +6995,14 @@ class _Handler(SimpleHTTPRequestHandler):
                 os.makedirs(os.path.join(root, f".put-{upload}.d"))
                 self._answer(200, f"<InitiateMultipartUploadResult><UploadId>{upload}</UploadId></InitiateMultipartUploadResult>".encode())
             elif method == "POST" and "uploadId" in q:
+                listed = [n.decode() for n in re.findall(rb"<PartNumber>(\d+)</PartNumber>", body)]  # in the order the tool lists them
+                if not listed or not all(os.path.isfile(os.path.join(parts, n)) for n in listed):  # the upload stays, as on S3
+                    self.send_error(400, "InvalidPart")
+                    return
                 os.makedirs(os.path.dirname(target), exist_ok=True)
                 with open(temp, "wb") as out:
-                    for n in re.findall(rb"<PartNumber>(\d+)</PartNumber>", body):  # in the order the tool lists them
-                        with open(os.path.join(parts, n.decode()), "rb") as piece_file:
+                    for n in listed:
+                        with open(os.path.join(parts, n), "rb") as piece_file:
                             shutil.copyfileobj(piece_file, out, 1 << 20)
                 os.replace(temp, target)
                 shutil.rmtree(parts)
