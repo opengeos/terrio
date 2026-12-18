@@ -33,7 +33,7 @@
 //! | `TERRIO_HTTP_USERAGENT` | `GDAL_HTTP_USERAGENT` | `terrio/VERSION` |
 //! | `TERRIO_HTTP_CAINFO` (PEM bundle added to Mozilla roots) | `GDAL_HTTP_CAINFO` | none |
 //! | `TERRIO_HTTP_UNSAFESSL=YES`: do not verify TLS certificates or hostnames (curl's `CURLOPT_SSL_VERIFYPEER=0` and `CURLOPT_SSL_VERIFYHOST=0`, which GDAL sets for it); takes precedence over a CA bundle, and its connections and cached bytes never share a pool or cache entry with verified ones | `GDAL_HTTP_UNSAFESSL` | off |
-//! | `TERRIO_HTTP_MULTIRANGE`: `PARALLEL` requests the byte runs of one read up to 8 at once (more when there are more runs, 24 over that in the whole process); `SERIAL` one after another; `SINGLE_GET` (one multipart request in GDAL, not supported) as `SERIAL`; any other value is `PARALLEL` | `GDAL_HTTP_MULTIRANGE` | `PARALLEL`; unset (or another value), a remote GeoParquet file's runs are not split into pieces (each is one request) while the file's fastest response took 150 ms or more |
+//! | `TERRIO_HTTP_MULTIRANGE`: `PARALLEL` requests the byte runs of one read up to 8 at once (more when there are more runs and the file's fastest response took 4 ms or more, 24 over that in the whole process); `SERIAL` one after another; `SINGLE_GET` (one multipart request in GDAL, not supported) as `SERIAL`; any other value is `PARALLEL` | `GDAL_HTTP_MULTIRANGE` | `PARALLEL`; unset (or another value), a remote GeoParquet file's runs are not split into pieces (each is one request) while the file's fastest response took 150 ms or more |
 //! | `TERRIO_HTTP_LOG=YES`: print each request, and each new process-wide connection pool, to standard error | `CPL_CURL_VERBOSE` | off |
 //! | `TERRIO_JSON_MAX_SIZE` (bytes, `K`, `M` or `G` suffixes): the largest JSON document fetched whole | `CPL_JSON_MAX_SIZE` | 100 MB |
 //!
@@ -3741,6 +3741,11 @@ const PARALLEL_RUNS: usize = 8;
 /// together: many readers at once already fill the link, and each request holds a connection.
 const EXTRA_RUNS: usize = 24;
 
+/// The shortest time to a response's headers for the file's URL ([`Client::fastest`]) from which
+/// a fetch takes some of [`EXTRA_RUNS`]: below it, starting their threads costs more than the
+/// round trips they save.
+const EXTRA_RUNS_FROM: Duration = Duration::from_millis(4);
+
 /// How many of [`EXTRA_RUNS`] are taken.
 static EXTRA_TAKEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -5101,14 +5106,15 @@ impl Shared {
     }
 
     /// Fetches `runs` with up to [`PARALLEL_RUNS`] requests in flight, and those of [`EXTRA_RUNS`]
-    /// it gets when there are more runs, each sent by a thread of its own through a copy of the
-    /// client (and a connection of the shared pool), with the caller's options and STAC asset
-    /// policy. A new request starts as soon as one is answered, so a slow response holds up its
-    /// own run, not the requests after it; the runs are stored in order, each as soon as it and
-    /// the runs before it are in. Responses wait for those before them outside the cache: a
-    /// fetch's runs hold at most one batch of
-    /// [`Shared::fetch_planned`] (the cache's room left, or half the cache), so the cache holds
-    /// at most its size and a half while they are stored.
+    /// it gets when there are more runs and the file's fastest response took
+    /// [`EXTRA_RUNS_FROM`] or more (or none came yet), each sent by a thread of its own through a
+    /// copy of the client (and a connection of the shared pool), with the caller's options and
+    /// STAC asset policy. A new request starts as soon as one is answered, so a slow response
+    /// holds up its own run, not the requests after it; the runs are stored in order, each as
+    /// soon as it and the runs before it are in. Responses wait for those before them outside the
+    /// cache: a fetch's runs hold at most one batch of [`Shared::fetch_planned`] (the cache's room
+    /// left, or half the cache), so the cache holds at most its size and a half while they are
+    /// stored.
     ///
     /// A failed run (or a whole file a server sent instead) ends the fetch as the serial one
     /// would: no request starts after it, and those in flight are abandoned, their retries
@@ -5129,7 +5135,8 @@ impl Shared {
             }
             // Also cover the caller if the OS refuses every worker and we fall back to serial.
             let _cancellation = cancellation.enter();
-            let mut extra = ExtraRuns::take(requests.len().saturating_sub(PARALLEL_RUNS));
+            let slow = u128::from(self.client.fastest.load(Ordering::Relaxed)) >= EXTRA_RUNS_FROM.as_micros();
+            let mut extra = ExtraRuns::take(if slow { requests.len().saturating_sub(PARALLEL_RUNS) } else { 0 });
             window.widen(extra.0);
             std::thread::scope(|scope| {
                 let mut threads = 0;
@@ -7802,8 +7809,9 @@ pub(crate) mod tests {
     }
 
     /// The most requests a prefetch of `runs` separate runs of 4 KiB had in flight, each held until
-    /// `full` are and for 300 ms more, in which one too many would be sent. Its bytes are checked.
-    fn most_in_flight(runs: u64, full: usize) -> usize {
+    /// `full` are and for 300 ms more, in which one too many would be sent, from a server whose
+    /// fastest response took `fastest` (set after the open). Its bytes are checked.
+    fn most_in_flight(runs: u64, full: usize, fastest: Duration) -> usize {
         let data = many_runs_data();
         let all = runs as usize + 1; // and the open's request
         let (url, gate) = serve_gated(data.clone(), move |first, gate| {
@@ -7814,7 +7822,8 @@ pub(crate) mod tests {
             206
         });
         let opts = HttpOptions { cache_size: 8 << 20, ..options() };
-        let mut r = RangeReader::open_with(&Remote::Url(url), opts).unwrap();
+        let mut r = RangeReader::open_with(&Remote::Url(url.clone()), opts).unwrap();
+        fastest_response(&url).store(fastest.as_micros().try_into().unwrap(), Ordering::Relaxed);
         let runs = separate_runs(runs);
         r.prefetch(&runs).unwrap();
         for &(off, len) in &runs {
@@ -7824,25 +7833,28 @@ pub(crate) mod tests {
         gate.most()
     }
 
-    /// A prefetch of many runs has `EXTRA_RUNS` requests in flight beyond `PARALLEL_RUNS`, or
-    /// those that other fetches leave it, and gives them back. In a process of its own
-    /// (`par::alone`), as the fetches of other tests take some too.
+    /// A prefetch of many runs from a file whose fastest response took `EXTRA_RUNS_FROM` or more
+    /// has `EXTRA_RUNS` requests in flight beyond `PARALLEL_RUNS`, or those that other fetches
+    /// leave it, and gives them back; from a faster one, `PARALLEL_RUNS`. In a process of its
+    /// own (`par::alone`), as the fetches of other tests take some too.
     #[test]
-    fn a_prefetch_of_many_runs_has_more_requests_in_flight() {
+    fn a_prefetch_of_many_runs_has_more_requests_in_flight_only_from_a_slow_file() {
         crate::par::alone(60, || {
-            let most = most_in_flight(MANY_RUNS, PARALLEL_RUNS + EXTRA_RUNS);
+            let slow = EXTRA_RUNS_FROM * 2;
+            let most = most_in_flight(MANY_RUNS, PARALLEL_RUNS + EXTRA_RUNS, slow);
             assert_eq!(most, PARALLEL_RUNS + EXTRA_RUNS);
             let others = ExtraRuns::take(EXTRA_RUNS - 2);
-            assert_eq!(most_in_flight(MANY_RUNS, PARALLEL_RUNS + 2), PARALLEL_RUNS + 2);
+            assert_eq!(most_in_flight(MANY_RUNS, PARALLEL_RUNS + 2, slow), PARALLEL_RUNS + 2);
             let rest = ExtraRuns::take(EXTRA_RUNS);
             assert_eq!(rest.0, 2, "the prefetch gave its own back");
-            assert_eq!(most_in_flight(9, PARALLEL_RUNS), PARALLEL_RUNS);
+            assert_eq!(most_in_flight(9, PARALLEL_RUNS, slow), PARALLEL_RUNS);
             // Those a fetch cannot use, as when the OS refuses its threads, go back at once.
             let mut others = others;
             others.keep(1);
             let freed = ExtraRuns::take(EXTRA_RUNS);
             assert_eq!(freed.0, EXTRA_RUNS - 3, "only the kept one and the rest stay taken");
             drop((others, rest, freed));
+            assert_eq!(most_in_flight(MANY_RUNS, PARALLEL_RUNS, Duration::ZERO), PARALLEL_RUNS, "a fast server");
             EXTRA_TAKEN.load(Ordering::SeqCst) == 0
         });
     }
