@@ -1776,6 +1776,23 @@ impl ReadCancellation {
     }
 }
 
+/// Runs `f` with its requests out of reach of the enclosing parallel work's cancellation: a request
+/// that was sent is answered (or times out) before `f` returns. For writes whose effect must be known,
+/// such as a part of an upload that an abort removes afterwards, since a store may keep a part that
+/// arrives after the abort.
+pub(crate) fn uncancelled<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<ReadCancelFlags>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(previous) = self.0.take() {
+                CANCEL_READS.set(previous);
+            }
+        }
+    }
+    let _restore = Restore(Some(CANCEL_READS.replace(Arc::from([]))));
+    f()
+}
+
 pub(crate) struct ReadCancellationScope {
     previous: Option<ReadCancelFlags>,
     stop: Arc<AtomicBool>,

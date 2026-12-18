@@ -853,7 +853,9 @@ fn put_parts(remote: &Remote, path: &Path, only_new: bool, part_size: u64) -> Re
             return Err(changed());
         }
         let query = if s3 { format!("?partNumber={number}&{upload}") } else { format!("?comp=block&blockid={}", block(number)) };
-        let reply = request("PUT", &query, &version(), Payload::Bytes(bytes), Accept::Success)?;
+        // Answered even when another part has failed: the workers stop taking parts then, but a part
+        // already sent arrives before the abort, which would leave one that arrived later in the store.
+        let reply = super::uncancelled(|| request("PUT", &query, &version(), Payload::Bytes(bytes), Accept::Success))?;
         if s3 && reply.etag.is_none() {
             return Err(Error::Http("the store gave no entity tag for a part of an upload".into()));
         }
@@ -1206,7 +1208,8 @@ mod part_tests {
     }
 
     /// An upload in parts that fails keeps the object: a part that is refused, a file that is there
-    /// and only new ones are written, and an error after the status. No part is left in S3.
+    /// and only new ones are written, and an error after the status. No part is left in S3, not even
+    /// one that was being sent when another was refused, and that the store took after the refusal.
     #[test]
     fn a_failed_upload_in_parts_keeps_the_object() {
         each(|bucket, remote| {
@@ -1222,6 +1225,8 @@ mod part_tests {
                     b.objects.insert(PATH.into(), b"old".to_vec());
                     b.refused = (case == "refused").then(|| format!("{PATH}?{part}")).into_iter().collect();
                     b.incomplete = case == "incomplete";
+                    // The other parts sent with the refused one arrive after its refusal.
+                    b.upload_time = std::time::Duration::from_millis(if case == "refused" { 300 } else { 0 });
                 }
                 let error = put_parts(remote, file.path(), case == "exists", 1000).unwrap_err().to_string();
                 let expected = match case {
@@ -1230,6 +1235,9 @@ mod part_tests {
                     _ => "InternalError",
                 };
                 assert!(error.contains(expected), "{case}: {error}");
+                // A part the client gave up on would arrive by now.
+                let time = bucket.lock().unwrap().upload_time;
+                std::thread::sleep(time * 2);
                 let b = bucket.lock().unwrap();
                 assert_eq!(b.objects[PATH], b"old", "{case}");
                 assert!(!s3 || b.parts.is_empty(), "{case}");

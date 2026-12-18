@@ -320,8 +320,8 @@ pub(crate) mod remote_tests {
         pub(crate) unlisted: bool,
         /// The status every read of an object is answered with, existing or not.
         pub(crate) unreadable: Option<&'static str>,
-        /// How long an upload takes, and how many are being received, now and at most.
-        upload_time: std::time::Duration,
+        /// How long an upload that is not refused takes, and how many are being received, now and at most.
+        pub(crate) upload_time: std::time::Duration,
         uploads: (usize, usize),
     }
 
@@ -343,7 +343,11 @@ pub(crate) mod remote_tests {
         let mut request = head.first()?.split_whitespace();
         let (method, target) = (request.next()?, request.next()?);
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
-        if method == "PUT" {
+        // A refusal is answered in a third of the time, while the uploads sent with it are being received.
+        if method == "PUT" && bucket.lock().unwrap().refused.iter().any(|r| target.starts_with(r.as_str())) {
+            let time = bucket.lock().unwrap().upload_time / 3;
+            std::thread::sleep(time);
+        } else if method == "PUT" {
             let time = {
                 let mut b = bucket.lock().unwrap();
                 b.uploads = (b.uploads.0 + 1, b.uploads.1.max(b.uploads.0 + 1));
