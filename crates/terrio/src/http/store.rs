@@ -795,7 +795,8 @@ const PARTS_AT_ONCE: u64 = 8;
 const PARTS_HELD: u64 = 256 << 20;
 
 /// How long the answer to a part that was sent is awaited once the upload has failed, or a fork or an
-/// outer operation has cancelled it, so that its abort follows the part.
+/// outer operation has cancelled it, so that its abort follows the part. A fork waits as long for the
+/// parts in flight. A part answered later than this may be kept by the store after the abort.
 const PART_ANSWER_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// [`put_if`] of a local file, in parts sent at once when it is larger than two of them: a connection
@@ -858,8 +859,9 @@ fn put_parts(remote: &Remote, path: &Path, only_new: bool, part_size: u64) -> Re
             return Err(changed());
         }
         let query = if s3 { format!("?partNumber={number}&{upload}") } else { format!("?comp=block&blockid={}", block(number)) };
-        // Answered even when another part has failed: the workers stop taking parts then, but a part
-        // already sent arrives before the abort, which would leave one that arrived later in the store.
+        // Answered even when another part has failed, or a fork or an outer operation cancels the upload:
+        // the workers stop taking parts then, but a part already sent is awaited for its answer, up to
+        // PART_ANSWER_GRACE, before the abort. A store that answers later may still keep it.
         let put = || request("PUT", &query, &version(), Payload::Bytes(bytes), Accept::Success);
         let reply = super::answered_within(PART_ANSWER_GRACE, put)?;
         if s3 && reply.etag.is_none() {
@@ -1341,6 +1343,50 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(5), "{delay:?}: waited {:?}", started.elapsed());
             assert_eq!(sent.load(Ordering::SeqCst), 1, "{delay:?}");
         }
+    }
+
+    /// A fork during writes that are sent and stalled waits for them as long as their grace, and no
+    /// longer: the writes then fail as cancelled.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_fork_waits_for_sent_writes_within_their_grace_only() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        crate::par::alone(45, || {
+            // The fork protocol, registered before the writes.
+            crate::par::map_waiting(2, 2, Ok).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let remote = Remote::Url(format!("http://{}/a", listener.local_addr().unwrap()));
+            let sent = Arc::new(AtomicUsize::new(0));
+            let counted = sent.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(30));
+                        reply(stream, 200, "")
+                    });
+                }
+            });
+            let writing = std::thread::spawn(move || {
+                crate::par::map_waiting(2, 2, |_| {
+                    crate::http::answered_within(Duration::from_secs(2), || {
+                        write_request_with("PUT", &remote, "", &[], Payload::Bytes(vec![7; 10]), Accept::Success, (None, None), &[])
+                    })
+                })
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while sent.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let started = std::time::Instant::now();
+            let exit = crate::par::in_child(10, || true);
+            let waited = started.elapsed();
+            let written = writing.join().unwrap();
+            assert!(waited >= Duration::from_millis(1500) && waited < Duration::from_secs(8), "the fork waited {waited:?}");
+            assert!(written.is_err_and(|e| e.to_string().contains("cancelled")));
+            assert_eq!(sent.load(Ordering::SeqCst), 2, "a cancelled write is not sent again");
+            exit == Some(0)
+        });
     }
 
     #[test]

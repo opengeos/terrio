@@ -1270,7 +1270,9 @@ pub(crate) fn map_range_coarse<R: Send>(n: usize, f: impl Fn(usize) -> R + Sync 
 /// cancels unclaimed items in active `map_waiting` batches so `fork()` does not stall behind a
 /// long queue, surfacing `Error::Io(ErrorKind::Interrupted)` instead of returning partial results
 /// if any item did not run (local CPU-parallel decodes use `map_range*` / `for_each_owned*` on the
-/// rayon pool rather than `map_waiting`). When a fork is already in progress, the calls run one
+/// rayon pool rather than `map_waiting`). Requests in flight are abandoned too, except those sent
+/// within `http::answered_within`, such as the parts of an upload whose abort must follow them: the
+/// fork waits for their answers up to their grace. When a fork is already in progress, the calls run one
 /// after another on the calling thread instead of waiting for it, so that a call nested in work
 /// the fork waits for cannot deadlock. One call at a time, and in WebAssembly, on the calling
 /// thread.
