@@ -1309,7 +1309,44 @@ def one_read_left(monkeypatch):
     """The other blocks of the process hold all the reads but one."""
     left = threading.BoundedSemaphore(1)
     monkeypatch.setattr(_stac, "_BLOCK_READS", left)
+    monkeypatch.setattr(_stac, "_EXTRA_READS", 0)
     return left
+
+
+@pytest.mark.parametrize("masked", [False, True])
+@pytest.mark.parametrize("coarser", [1, 3])
+@pytest.mark.parametrize("budget_reads", [0, 1, 2.5, 4])
+def test_reads_past_the_shared_ones_start_while_they_hold_under_the_byte_budget(
+    items, monkeypatch, budget_reads, coarser, masked
+):
+    lock, now, most = threading.Lock(), [0], [0]
+
+    def read(self, item, box):
+        with lock:
+            now[0] += 1
+            most[0] = max(most[0], now[0])
+        time.sleep(0.2)  # the other reads start meanwhile, if they may
+        with lock:
+            now[0] -= 1
+
+    cube = [copy.deepcopy(items[0]) for _ in range(8)]
+    red = txr.open_stac(cube, ["red"], chunks=-1).red
+    if coarser != 1:  # each read holds a source window of about 9 times its pixels: none fits
+        size = abs(float(red.x[1] - red.x[0])) * coarser
+        red = txr.open_stac(cube, ["red"], resolution=size, chunks=-1, masked=masked).red
+    elif masked:
+        red = txr.open_stac(cube, ["red"], chunks=-1, masked=True).red
+    one = red.dtype.itemsize * red.shape[1] * red.shape[2]  # the bytes of one step's pixels
+    # A masked read holds its float32 pixels, its uint16 ones and the valid mask: 7 / 4 of them.
+    held = 7 / 4 if masked else 1
+    monkeypatch.setattr(_stac, "_BLOCK_READS", threading.BoundedSemaphore(1))
+    monkeypatch.setattr(_stac, "_EXTRA_READS", 3)
+    monkeypatch.setattr(_stac, "_EXTRA_BYTES", int(budget_reads * one))
+    monkeypatch.setattr(_stac._AssetReader, "_read", read)
+    red.compute(scheduler="synchronous")
+    # The shared read, then those the budget fits.
+    assert most[0] == (1 + min(3, int(budget_reads / held)) if coarser == 1 else 1)
+    assert (_stac._EXTRA.count, _stac._EXTRA.nbytes) == (0, 0)  # all given back
 
 
 def test_a_read_waiting_for_its_turn_does_not_start_after_an_error(
@@ -1348,6 +1385,8 @@ def test_a_forked_child_does_not_wait_for_its_parents_reads(items):
     red = txr.open_stac(items, ["red"], chunks=-1).red
     for _ in range(16):
         _stac._BLOCK_READS.acquire()
+    for _ in range(_stac._EXTRA_READS):
+        assert _stac._EXTRA.take(0)
     try:
         child = os.fork()
         if not child:
@@ -1362,6 +1401,8 @@ def test_a_forked_child_does_not_wait_for_its_parents_reads(items):
     finally:
         for _ in range(16):
             _stac._BLOCK_READS.release()
+        for _ in range(_stac._EXTRA_READS):
+            _stac._EXTRA.give(0)
 
 
 @pytest.mark.parametrize("chunks", [(1, 64, 64), (1, 100, 350), (-1, 300, 70)])
