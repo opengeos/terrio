@@ -909,19 +909,21 @@ fn put_parts(remote: &Remote, path: &Path, only_new: bool, part_size: u64) -> Re
         // Sent and awaited even when an enclosing operation or a fork has cancelled the upload, as its
         // parts were. A cancelled request is not retried by the request itself, so the abort is retried
         // here then: a busy store would otherwise keep the parts.
+        // Its attempts share one grace, so that a silent store holds a cancelled upload, or a fork, no longer.
         let abort = || {
-            let send = || {
-                super::answered_within(PART_ANSWER_GRACE, || request("DELETE", &format!("?{upload}"), &[], Payload::Empty, Accept::Missing))
-            };
+            let until = std::time::Instant::now() + PART_ANSWER_GRACE;
+            let left = || until.saturating_duration_since(std::time::Instant::now());
+            let send = || super::answered_within(left(), || request("DELETE", &format!("?{upload}"), &[], Payload::Empty, Accept::Missing));
             let options = HttpOptions::from_env();
             let mut sent = send();
             for attempt in 0..options.max_retry {
+                let delay = options.retry_delay.saturating_mul(1 << attempt.min(16));
                 let retry =
                     sent.as_ref().is_err_and(|e| super::cancelled() && super::error_status(e).is_none_or(|s| matches!(s, 429 | 500..=504)));
-                if !retry {
+                if !retry || delay >= left() {
                     break;
                 }
-                std::thread::sleep(options.retry_delay.saturating_mul(1 << attempt.min(16)));
+                std::thread::sleep(delay);
                 sent = send();
             }
             sent
