@@ -419,7 +419,10 @@ impl FileDb {
         if leaves == covered && covered > 1 && pages[..covered].is_sorted() {
             let span = (pages[covered - 1] - pages[0]) as usize + 1;
             if !is_dense(span, covered) {
-                *ordered = Some((covered + held).saturating_mul(3) >= span.saturating_mul(2));
+                // Only the chains that start between the first leaf and the last fill the gaps.
+                let within = pages[0]..=pages[covered - 1];
+                let inside: usize = chains.iter().filter(|c| within.contains(&c.0)).map(|c| c.1).sum();
+                *ordered = Some((covered + inside).saturating_mul(3) >= span.saturating_mul(2));
             }
         }
         // A chain page that cannot be read is left for the scan to report.
@@ -1546,7 +1549,7 @@ mod tests {
     /// A table of rows with overflow pages, `layout[r]` being `(overflow, foreign)`: row `r` takes
     /// `overflow` overflow pages, and `foreign` pages of other tables (empty here) come before them.
     /// Written in order, the pages of a row come before its leaf, as SQLite lays them out; else
-    /// all the overflow pages are at the end of the file, after the leaves. Interior pages of 10
+    /// all the overflow pages are at the end of the file, after the leaves and the other pages. Interior pages of 10
     /// leaves each come after them, and a root (page 2). Returns the file and the payload sizes.
     #[cfg(remote)]
     fn long_rows_file(layout: &[(usize, usize)], in_order: bool) -> (Vec<u8>, Vec<usize>) {
@@ -1558,8 +1561,8 @@ mod tests {
         let sizes: Vec<usize> = layout.iter().map(|&(overflow, _)| local + overflow * (PAGE - 4)).collect();
         let parents = rows.div_ceil(10);
         let taken: usize = layout.iter().map(|&(overflow, foreign)| overflow + foreign + 1).sum();
-        let overflow_total: usize = layout.iter().map(|&(overflow, _)| overflow).sum();
-        let pages = 2 + if in_order { taken } else { rows + overflow_total } + parents;
+        let foreign_total: usize = layout.iter().map(|&(_, foreign)| foreign).sum();
+        let pages = 2 + taken + parents;
         let mut b = vec![0u8; PAGE * pages];
         b[..16].copy_from_slice(b"SQLite format 3\0");
         b[16..18].copy_from_slice(&(PAGE as u16).to_be_bytes());
@@ -1583,7 +1586,7 @@ mod tests {
             b[page + 8..page + 12].copy_from_slice(&last.0.to_be_bytes());
         };
         let mut leaves = Vec::new();
-        let (mut next_page, mut next_overflow) = (3, 3 + rows);
+        let (mut next_page, mut next_overflow) = (3, 3 + rows + foreign_total);
         for (r, &(overflow, foreign)) in layout.iter().enumerate() {
             // The leaves, each after its row's overflow pages, from page 3; or the leaves first
             // and the overflow pages after them.
@@ -1593,7 +1596,8 @@ mod tests {
                 (first, first + overflow)
             } else {
                 next_overflow += overflow;
-                (next_overflow - overflow, 3 + r)
+                next_page += foreign + 1;
+                (next_overflow - overflow, next_page - 1)
             };
             for k in 0..overflow {
                 let page = (first_overflow + k - 1) * PAGE;
@@ -1678,6 +1682,17 @@ mod tests {
         // The table's 1,600 pages and one range of two budgets (the whole file is 4,300).
         assert!(bytes <= (1600 + 192) * 4096 * 11 / 10, "{bytes} bytes of {file}");
         assert!(requests <= 700, "{requests} requests");
+    }
+
+    /// A table whose rows grew after other tables were written has its overflow pages after the
+    /// leaves, and other tables' pages between the leaves: the scan stops asking for ranges after
+    /// one window, which the first leaf's 3 overflow pages let through.
+    #[cfg(remote)]
+    #[test]
+    fn remote_scans_of_long_rows_whose_overflow_pages_lie_elsewhere_stop_asking_for_ranges() {
+        let (requests, bytes, file) = scan_long_rows(&vec![(3, 4); 400], false);
+        // The table's 1,600 pages and one range of two budgets (the whole file is 3,600).
+        assert!(bytes <= (1600 + 192) * 4096 * 11 / 10, "{bytes} bytes of {file}, {requests} requests");
     }
 
     /// A table that starts with a short row (no overflow page) and goes on with long ones is
