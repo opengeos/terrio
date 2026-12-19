@@ -239,6 +239,31 @@ def test_a_computation_that_fails_leaves_a_store_that_reads(tmp_path):
     np.testing.assert_array_equal(got[16:], old[16:])
 
 
+def test_a_block_still_computing_when_a_write_fails_does_not_overwrite_a_retry(tmp_path):
+    import time
+
+    import dask
+    import dask.array as dka
+
+    base = _array(None, "uint16", 0)
+    path = str(tmp_path / "s.zarr")
+    base.terrio.to_raster(path, blocksize="8,8")
+
+    def fail_first(block, block_info=None):
+        if block_info[None]["array-location"][0][0] == 0:
+            raise RuntimeError("a block that cannot be computed")
+        time.sleep(0.5)  # still computing when the write fails
+        return np.full_like(block, 500)
+
+    data = dka.map_blocks(fail_first, base.chunk({"y": 8, "x": 30}).data, dtype=np.uint16)
+    with dask.config.set(scheduler="threads", num_workers=4):
+        with pytest.raises(RuntimeError, match="cannot be computed"):
+            base.copy(data=data).terrio.to_raster(path, region="auto")
+    base.copy(data=np.full(base.shape, 700, np.uint16)).terrio.to_raster(path, region="auto")
+    time.sleep(1.0)
+    np.testing.assert_array_equal(_read_terrio(path)[0], np.full(base.shape, 700, np.uint16))
+
+
 @xarray_writes_zarr3
 def test_a_group_of_several_rasters_is_written_by_the_path_of_one(tmp_path):
     base = _array(None, "float32", float("nan"))
