@@ -190,6 +190,13 @@ impl PyZarrWriter {
         with_warnings(py, || self.inner.finish())
     }
 
+    /// Takes no more blocks, after a failure, once the blocks being written have ended: one that
+    /// ends later would overwrite a retry.
+    fn stop(&self, py: Python<'_>) {
+        // Without the GIL: it waits for the blocks being written, which may need it to end.
+        py.detach(|| self.inner.stop());
+    }
+
     /// Removes the store, after a failure that leaves it incomplete.
     ///
     /// Raises:
