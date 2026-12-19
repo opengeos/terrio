@@ -26,7 +26,6 @@ import itertools
 import json
 import math
 import os
-import re
 import threading
 import warnings
 from collections.abc import Callable, Hashable, Mapping
@@ -917,39 +916,51 @@ def _write_append(
 
 
 _DEVICE_NAMES = {
-    "CON",
-    "PRN",
-    "AUX",
-    "NUL",
-    *(f"{p}{d}" for p in ("COM", "LPT") for d in "123456789"),
+    *("CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$"),
+    *(f"{p}{d}" for p in ("COM", "LPT") for d in "123456789\u00b9\u00b2\u00b3"),
 }
+# The names the Zarr reader takes for columns and for rows (`X_NAMES`, `Y_NAMES` in Rust).
+_X_NAMES = ("x", "lon", "longitude", "easting")
+_Y_NAMES = ("y", "lat", "latitude", "northing")
 
 
-def _plain_names(names: list[str]) -> bool:
-    """Whether names are plain identifiers, distinct case aside, that the Zarr writer takes.
+def _plain_names(stem: str, names: list[str]) -> bool:
+    """Whether the Zarr writer takes `names` beside the array `stem`, as its `DIMENSION_NAMES` does.
 
     Args:
-        names: The names.
+        stem: The array's name (the store's, without its extension).
+        names: The bands' name, if any, then the rows' and the columns'.
 
     Returns:
-        Whether each can name a directory beside the others on any volume.
+        Whether the rows' and columns' names can name a directory beside the array's on any volume,
+        none is the writer's own (`spatial_ref`, `ovr_*`), none repeats another (case aside), and
+        none would be read as another axis.
     """
-    plain = all(
-        re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", n)
-        and n.upper() not in _DEVICE_NAMES
-        and n.lower() != "spatial_ref"
-        and not n.lower().startswith("ovr_")
-        for n in names
+    *band, rows, columns = names
+    as_given = all(n and n == n.strip() and "," not in n for n in names)
+
+    def directory(n: str) -> bool:
+        lower = n.lower()
+        device = n.split(".")[0].rstrip().upper()
+        return not (
+            any(c in '/\\<>:"|?*#%' or ord(c) < 32 for c in n)
+            or n.startswith(".")
+            or n.endswith(".")
+            or lower in ("zarr.json", "spatial_ref")
+            or lower.startswith("ovr_")
+            or device in _DEVICE_NAMES
+        )
+
+    distinct = len({n.casefold() for n in [stem, rows, columns]}) == 3 and not any(
+        b.casefold() in (rows.casefold(), columns.casefold()) for b in band
     )
-    # Rows named as columns, or columns as rows, would be read as the other axis.
-    rows, columns = names[-2].lower(), names[-1].lower()
-    swapped = rows in ("x", "lon", "longitude", "easting") or columns in (
-        "y",
-        "lat",
-        "latitude",
-        "northing",
+    # The reader finds the rows and columns by name: no other dimension may take theirs.
+    axes = (
+        rows.lower() not in _X_NAMES
+        and columns.lower() not in _Y_NAMES
+        and not any(b.lower() in _X_NAMES + _Y_NAMES for b in band)
     )
-    return plain and not swapped and len({n.casefold() for n in names}) == len(names)
+    return as_given and directory(rows) and directory(columns) and distinct and axes
 
 
 def _zarr_dimension_names(da: xarray.DataArray, count: int) -> list[str]:
@@ -1070,7 +1081,7 @@ def write_raster(
         # The array is named after the store (`x.zarr` holds `x`), and each coordinate array after
         # its dimension: names that cannot sit beside it in any volume keep GDAL's.
         stem = os.path.splitext(os.path.basename(raster_path.rstrip("/")))[0]
-        if _plain_names([stem, *names]):
+        if _plain_names(stem, names):
             kwargs["DIMENSION_NAMES"] = ",".join(names)
     if not compute and da.chunks is not None and is_dask_collection(da.data):
         from dask.delayed import delayed

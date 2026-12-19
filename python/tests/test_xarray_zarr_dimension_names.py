@@ -96,7 +96,7 @@ def test_a_store_named_after_a_dimension_keeps_gdals_names(tmp_path):
         np.testing.assert_array_equal(src.read(), da.values)
 
 
-@pytest.mark.parametrize("name", ["lat,lon", " time", "a/b", "con", "Y"])
+@pytest.mark.parametrize("name", ["lat,lon", " time", "", "Y"])
 def test_a_dimension_name_a_store_cannot_take_keeps_gdals_names(tmp_path, name):
     da = _array(("band", "y", "x"), 2).rename(band=name)
     path = tmp_path / "s.zarr"
@@ -130,3 +130,30 @@ def test_rows_named_as_columns_keep_gdals_names(tmp_path, dims):
     da = da.terrio.set_spatial_dims(x_dim=dims[2], y_dim=dims[1])
     da.terrio.to_raster(str(tmp_path / "s.zarr"))
     assert _dimensions(tmp_path / "s.zarr")["s"] == ["Band", "Y", "X"]
+
+
+@pytest.mark.parametrize("leading", ["latitude", "lon"])
+def test_bands_named_as_an_axis_keep_gdals_names_and_read_back(tmp_path, leading):
+    da = _array(("band", "y", "x"), 2).rename(band=leading)
+    da.terrio.to_raster(str(tmp_path / "s.zarr"))
+    assert _dimensions(tmp_path / "s.zarr")["s"] == ["Band", "Y", "X"]
+    with terrio.rio.open(str(tmp_path / "s.zarr")) as src:
+        np.testing.assert_array_equal(src.read(), da.values)
+
+
+@pytest.mark.parametrize("store", ["2024.zarr", "scene.v1.zarr", "S2A 2024.zarr", "météo.zarr"])
+@pytest.mark.parametrize("leading", ["time", "année"])
+def test_the_names_do_not_depend_on_the_stores_name(tmp_path, store, leading):
+    da = _array(("time", "y", "x"), 2).rename(time=leading)
+    da.terrio.to_raster(str(tmp_path / store))
+    stem = store[: -len(".zarr")]
+    assert _dimensions(tmp_path / store)[stem] == [leading, "y", "x"]
+
+
+@pytest.mark.parametrize("name", ["a/b", "con", "année"])
+def test_a_bands_name_no_directory_could_take_is_kept(tmp_path, name):
+    da = _array(("band", "y", "x"), 2).rename(band=name)
+    da.terrio.to_raster(str(tmp_path / "s.zarr"))
+    assert _dimensions(tmp_path / "s.zarr")["s"] == [name, "y", "x"]
+    with terrio.rio.open(str(tmp_path / "s.zarr")) as src:
+        np.testing.assert_array_equal(src.read(), da.values)

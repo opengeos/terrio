@@ -5024,6 +5024,11 @@ impl DimensionNames {
                 // A reader finds the rows and columns by these names.
                 (X_NAMES.contains(&lower(yn).as_str()) || Y_NAMES.contains(&lower(xn).as_str()))
                     .then(|| (format!("{yn},{xn}"), "would be read as the other axis (rows named as columns, or columns as rows)"))
+            })
+            .or_else(|| {
+                // Nor the bands by a row's or a column's name, which the reader would take for that axis.
+                band.filter(|b| X_NAMES.contains(&lower(b).as_str()) || Y_NAMES.contains(&lower(b).as_str()))
+                    .map(|b| (b.to_string(), "would be read as the rows or the columns"))
             });
         if let Some((name, why)) = problem {
             return Err(Error::InvalidArgument(format!("DIMENSION_NAMES '{given}': '{name}' {why} (the array is '{array}')")));
@@ -10369,7 +10374,17 @@ mod tests {
         for wrong in
             ["lat,lon", "time,lat,LAT", "time,,lon", "time,a/b,lon", "time,y,TDims", "time,zarr.json,x", "time,a#b,x", "time,con,x"]
                 .into_iter()
-                .chain(["time,C:y,x", "time,spatial_ref,x", "time,y,ovr_2x", "LAT,lat,lon", ",lat,lon", "time,x,y", "time,lon,lat"])
+                .chain([
+                    "time,C:y,x",
+                    "time,spatial_ref,x",
+                    "time,y,ovr_2x",
+                    "LAT,lat,lon",
+                    ",lat,lon",
+                    "time,x,y",
+                    "time,lon,lat",
+                    "latitude,y,x",
+                    "LON,lat,x",
+                ])
         {
             let err = write("tdims", &[("DIMENSION_NAMES", wrong)]).unwrap_err().to_string();
             assert!(err.starts_with("DIMENSION_NAMES"), "{wrong}: {err}");
