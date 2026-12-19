@@ -2202,15 +2202,15 @@ class TerrioArray(XRasterBase):
         than by zlib, gzip, zstd, LZ4 or not at all, is refused.
 
         With `append_dim`, the array's bands (its leading dimension, time or bands) are appended
-        to the bands of an existing local Zarr store of several bands, as xarray's
+        to the bands of an existing local Zarr store with a band dimension, as xarray's
         `to_zarr(append_dim=...)` does. The array must cover the store's rows and columns, with
         its data type, nodata, CRS and grid. A last chunk (or shard) of the store that is not full
         is rewritten with the new bands in it. The new shape is written last, so that the store
         reads as it was until the write is complete (a failed one leaves a store that reads as it
         did, with the chunks it wrote in its files; in a folder that takes no new file, the last
-        chunk is written again in place, and a failed write can cut it short). A store of one band
-        (written without a band dimension), or whose group holds another array along its bands (a
-        coordinate, a variable, another raster), is refused.
+        chunk is written again in place, and a failed write can cut it short). A store without a
+        band dimension (as terrio writes a raster of one band), or whose group holds another array
+        along its bands (a coordinate, a variable, another raster), is refused.
 
         Args:
             raster_path: The output path.

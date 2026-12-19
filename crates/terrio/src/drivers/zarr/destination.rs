@@ -52,10 +52,9 @@ fn id(node: &Node) -> u64 {
 /// (a killed process, a full disk). Unlike `gtiff_update::replace_file` it syncs nothing: a chunk is small and
 /// written often, and syncing each slowed a region write by a third.
 fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    // A read-only file is written in place, which refuses it as before: a rename would not.
-    if std::fs::metadata(path)?.permissions().readonly() {
-        return std::fs::write(path, bytes);
-    }
+    // A file this process may not write (read-only, another user's) is refused as the in-place write refused it:
+    // a rename would replace it.
+    std::fs::OpenOptions::new().write(true).open(path)?;
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -306,7 +305,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
     }
 
-    /// A read-only file is refused, as an in-place write refuses it, not replaced.
+    /// A file this process may not write is refused, as an in-place write refuses it, not replaced.
     #[test]
     #[cfg(unix)]
     fn a_read_only_file_is_refused_not_replaced() {

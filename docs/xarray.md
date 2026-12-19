@@ -135,8 +135,8 @@ work too); errors have rioxarray's names (`terrio.xarray.exceptions`: `MissingCR
   columns, and a last chunk (or shard) that is not full is read back and written again with the
   new bands in it. The new shape is written last, so a computation that fails leaves a store
   that reads as it did (with the chunks it wrote in its files; in a folder that takes no new file, the last chunk is written again in place, and a failed write can cut it short; a process killed between
-  two of the metadata documents can leave them out of step); a store of one band (written
-  without a band dimension), one whose group holds another array with the bands' dimension (a
+  two of the metadata documents can leave them out of step); a store without a band
+  dimension (as terrio writes a raster of one band), one whose group holds another array with the bands' dimension (a
   coordinate array of the bands, an auxiliary coordinate, another raster of the group), and a
   Zarr v3 group with consolidated metadata are refused, and only the colour interpretation of the bands is
   extended. To append or write a region in an object store, use
