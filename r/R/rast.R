@@ -277,7 +277,8 @@ print.terrio_rast <- function(x, ...) {
 #' @param x A `terrio_rast`.
 #' @param unscale Logical; apply band scale/offset metadata when `TRUE`
 #'   (default).
-#' @return A numeric 3D array with nodata mapped to `NA`.
+#' @return A numeric 3D array with nodata mapped to `NA`. Use
+#'   `as.data.frame()` for a cell-by-band table instead.
 #' @export
 #' @examples
 #' r <- tr_raster(matrix(1:6, nrow = 2, ncol = 3, byrow = TRUE))
@@ -302,6 +303,20 @@ tr_read <- function(x, unscale = TRUE) {
   m <- matrix(vals, nrow = as.integer(ncells), ncol = d[3L])
   colnames(m) <- names(x)
   m
+}
+
+#' Convert a `terrio_rast` to a Data Frame
+#'
+#' Returns one row per cell (row-major) and one column per band, named by `names(x)`.
+#'
+#' @param x A `terrio_rast`.
+#' @param row.names,optional Passed to [base::as.data.frame()].
+#' @param unscale Logical; apply band scale/offset metadata when `TRUE` (default).
+#' @param ... Unused.
+#' @return A `data.frame` with nodata mapped to `NA`.
+#' @export
+as.data.frame.terrio_rast <- function(x, row.names = NULL, optional = FALSE, unscale = TRUE, ...) {
+  as.data.frame(.read_cells(x, unscale = unscale), row.names = row.names, optional = optional)
 }
 
 #' @export
