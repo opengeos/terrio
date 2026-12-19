@@ -131,7 +131,8 @@ work too); errors have rioxarray's names (`terrio.xarray.exceptions`: `MissingCR
   link in its array's directory, one whose 64-bit integer fill value a float cannot hold, and one whose chunks are
   compressed by anything but zlib, gzip, zstd or LZ4. `to_raster(path, append_dim="band")` (the
   array's leading dimension, bands or time) appends the array to the bands of such a store, as
-  `to_zarr(append_dim=...)` does, with the same checks: the array covers the store's rows and
+  `to_zarr(append_dim=...)` does, with the same checks (and its name is the store's, case aside, unless the
+  store names it `Band`, as terrio and GDAL name any leading dimension): the array covers the store's rows and
   columns, and a last chunk (or shard) that is not full is read back and written again with the
   new bands in it. The new shape is written last, so a computation that fails leaves a store
   that reads as it did (with the chunks it wrote in its files; in a folder that takes no new file, the last chunk is written again in place, and a failed write can cut it short; a process killed between
