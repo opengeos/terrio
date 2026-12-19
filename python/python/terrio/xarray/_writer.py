@@ -926,7 +926,7 @@ _DEVICE_NAMES = {
 
 
 def _plain_names(names: list[str]) -> bool:
-    """Whether names are plain identifiers, distinct case aside, that are no Windows device name.
+    """Whether names are plain identifiers, distinct case aside, that the Zarr writer takes.
 
     Args:
         names: The names.
@@ -935,10 +935,21 @@ def _plain_names(names: list[str]) -> bool:
         Whether each can name a directory beside the others on any volume.
     """
     plain = all(
-        re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", n) and n.upper() not in _DEVICE_NAMES
+        re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", n)
+        and n.upper() not in _DEVICE_NAMES
+        and n.lower() != "spatial_ref"
+        and not n.lower().startswith("ovr_")
         for n in names
     )
-    return plain and len({n.casefold() for n in names}) == len(names)
+    # Rows named as columns, or columns as rows, would be read as the other axis.
+    rows, columns = names[-2].lower(), names[-1].lower()
+    swapped = rows in ("x", "lon", "longitude", "easting") or columns in (
+        "y",
+        "lat",
+        "latitude",
+        "northing",
+    )
+    return plain and not swapped and len({n.casefold() for n in names}) == len(names)
 
 
 def _zarr_dimension_names(da: xarray.DataArray, count: int) -> list[str]:
@@ -1052,7 +1063,7 @@ def write_raster(
             return delayed(write_region)()
         write_region()
         return None
-    if str(kwargs["driver"]).upper() == "ZARR" and not any(
+    if _terrio.canonical_driver_name(kwargs["driver"]) == "ZARR" and not any(
         key.upper() == "DIMENSION_NAMES" for key in kwargs
     ):
         names = _zarr_dimension_names(da, kwargs["count"])

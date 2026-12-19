@@ -5000,13 +5000,35 @@ impl DimensionNames {
                 if bands == 1 { "rows, columns: one band" } else { "bands, rows, columns" }
             )));
         }
-        // Each name a coordinate array's directory, beside the array's (its own name comes first).
-        let all: Vec<String> = std::iter::once(array).chain(names.iter().copied()).map(String::from).collect();
-        if let Some((i, why)) = (1..all.len()).find_map(|i| directory_name_problem(&all, i).map(|why| (i, why))) {
-            return Err(Error::InvalidArgument(format!("DIMENSION_NAMES '{given}': '{}' {why} (the array is '{array}')", all[i])));
+        let band = (bands > 1).then(|| names[0]);
+        let (yn, xn) = (names[n - 2], names[n - 1]);
+        // The rows' and columns' names are coordinate arrays' directories, beside the array's (its name first);
+        // the bands' is no directory, but repeats neither.
+        let dirs: Vec<String> = [array, yn, xn].map(String::from).to_vec();
+        let folded = |n: &str| n.to_uppercase().to_lowercase();
+        let lower = |n: &str| n.to_ascii_lowercase();
+        let problem = (1..3)
+            .find_map(|i| directory_name_problem(&dirs, i).map(|why| (dirs[i].clone(), why)))
+            .or_else(|| {
+                // The grid mapping variable of the CF convention, and GDAL's overview groups.
+                [yn, xn]
+                    .into_iter()
+                    .find(|n| lower(n) == "spatial_ref" || lower(n).starts_with("ovr_"))
+                    .map(|n| (n.to_string(), "is the name of an array or a group the writer adds"))
+            })
+            .or_else(|| {
+                let repeated = |b: &str| b.is_empty() || [yn, xn].iter().any(|n| folded(n) == folded(b));
+                band.filter(|b| repeated(b)).map(|b| (b.to_string(), "is empty or repeats another name, its case aside"))
+            })
+            .or_else(|| {
+                // A reader finds the rows and columns by these names.
+                (X_NAMES.contains(&lower(yn).as_str()) || Y_NAMES.contains(&lower(xn).as_str()))
+                    .then(|| (format!("{yn},{xn}"), "would be read as the other axis (rows named as columns, or columns as rows)"))
+            });
+        if let Some((name, why)) = problem {
+            return Err(Error::InvalidArgument(format!("DIMENSION_NAMES '{given}': '{name}' {why} (the array is '{array}')")));
         }
-        let band = if bands == 1 { "Band" } else { names[0] };
-        Ok(Self { band: band.into(), y: names[n - 2].into(), x: names[n - 1].into() })
+        Ok(Self { band: band.unwrap_or("Band").into(), y: yn.into(), x: xn.into() })
     }
 }
 
@@ -10346,10 +10368,16 @@ mod tests {
         }
         for wrong in
             ["lat,lon", "time,lat,LAT", "time,,lon", "time,a/b,lon", "time,y,TDims", "time,zarr.json,x", "time,a#b,x", "time,con,x"]
+                .into_iter()
+                .chain(["time,C:y,x", "time,spatial_ref,x", "time,y,ovr_2x", "LAT,lat,lon", ",lat,lon", "time,x,y", "time,lon,lat"])
         {
             let err = write("tdims", &[("DIMENSION_NAMES", wrong)]).unwrap_err().to_string();
             assert!(err.starts_with("DIMENSION_NAMES"), "{wrong}: {err}");
         }
+        // The bands' name is no directory: one a directory could not take is kept.
+        let p = write("band", &[("DIMENSION_NAMES", "a#b,lat,lon")]).unwrap();
+        let attrs: Value = serde_json::from_slice(&std::fs::read(p.join("band").join(".zattrs")).unwrap()).unwrap();
+        assert_eq!(attrs["_ARRAY_DIMENSIONS"], json!(["a#b", "lat", "lon"]));
     }
 
     /// `MULTISCALES_LAYOUT=LEVEL_GROUPS` writes every level, the full resolution first, in a group

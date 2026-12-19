@@ -113,3 +113,20 @@ def test_the_variables_of_a_dataset_are_its_bands(tmp_path, extra, leading):
     path = tmp_path / "s.zarr"
     ds.terrio.to_raster(str(path))
     assert _dimensions(path)["s"] == [leading, "y", "x"]
+
+
+@pytest.mark.parametrize("path", ["s.zarr", "s.tif"])
+def test_a_dataset_with_its_own_spatial_dimensions_is_written(tmp_path, path):
+    da = _array(("band", "y", "x"), 1).isel(band=0, drop=True).rename(y="row", x="col")
+    ds = xr.Dataset({"red": da, "nir": da + 1}).terrio.set_spatial_dims(x_dim="col", y_dim="row")
+    ds.terrio.to_raster(str(tmp_path / path))
+    with terrio.rio.open(str(tmp_path / path)) as src:
+        assert (src.count, src.height, src.width) == (2, da.shape[0], da.shape[1])
+
+
+@pytest.mark.parametrize("dims", [("band", "x", "y"), ("band", "lon", "lat")])
+def test_rows_named_as_columns_keep_gdals_names(tmp_path, dims):
+    da = _array(("band", "y", "x"), 2).rename(dict(zip(("band", "y", "x"), dims, strict=True)))
+    da = da.terrio.set_spatial_dims(x_dim=dims[2], y_dim=dims[1])
+    da.terrio.to_raster(str(tmp_path / "s.zarr"))
+    assert _dimensions(tmp_path / "s.zarr")["s"] == ["Band", "Y", "X"]
