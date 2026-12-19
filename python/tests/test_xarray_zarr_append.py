@@ -276,6 +276,19 @@ def test_a_zarr_v3_group_with_consolidated_metadata_is_refused(tmp_path):
         _array(1, "uint16", 0).terrio.to_raster(path, append_dim="band")
 
 
+@pytest.mark.parametrize(
+    "consolidated", ["[]", "5", "null", '{"metadata": "x"}', '{"metadata": []}']
+)
+def test_a_consolidated_file_that_is_not_metadata_is_left_alone(tmp_path, consolidated):
+    whole = _array(5, "uint16", 0)
+    path = tmp_path / "s.zarr"
+    whole.isel(band=slice(0, 3)).terrio.to_raster(str(path), blocksize="2,8,8")
+    (path / ".zmetadata").write_text(consolidated)
+    whole.isel(band=slice(3, 5)).terrio.to_raster(str(path), append_dim="band")
+    assert (path / ".zmetadata").read_text() == consolidated
+    np.testing.assert_array_equal(_read_terrio(path), whole.values)
+
+
 def test_the_writer_refuses_no_band(tmp_path):
     path = _store(tmp_path)
     with pytest.raises(ValueError, match="no band"):

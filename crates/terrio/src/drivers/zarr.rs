@@ -5862,7 +5862,12 @@ impl ZarrWriter {
             // Each document as it is, with the new shape: a store's own order (the array's, then the consolidated
             // metadata that readers open first).
             let prefix = if key.is_empty() { String::new() } else { format!("{key}/") };
-            let mut consolidated = if version == Version::V2 { root_node.json(".zmetadata").ok().flatten() } else { None };
+            // One that cannot be read as consolidated metadata is left as it is.
+            let mut consolidated = if version == Version::V2 {
+                root_node.json(".zmetadata").ok().flatten().filter(|c| c["metadata"].is_object())
+            } else {
+                None
+            };
             if array.node.json(".zarray")?.is_some() {
                 let mut doc = array.node.json(".zarray")?.unwrap_or_default();
                 doc["shape"][0] = json!(new_bands);
