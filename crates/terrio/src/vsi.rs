@@ -2207,6 +2207,7 @@ pub fn file_output_exists(path: &str) -> Result<bool> {
 }
 
 /// `exact`: an object is only the exact key; otherwise a prefix with objects below it exists too.
+#[cfg_attr(not(remote), allow(unused_variables))]
 fn exists_at(path: &str, store: bool, exact: bool) -> Result<bool> {
     if let Some(node) = Node::writable_prefix(path) {
         if store {
