@@ -58,8 +58,10 @@
   #1978, #2030).
 - `interlis-import --ili2db --models` writes the whole GeoPackage that `ili2gpkg` 5.3.1 creates for
   a model, its system tables besides the class tables, so `ili2gpkg` can use the file. It covers
-  classes whose attributes are texts, numbers, booleans, dates, date-times or times, and accepts
-  models with constraints and `TRANSIENT` attributes, which it refused (#1883, #2056).
+  classes whose attributes are texts, numbers, booleans, dates, date-times, times or enumerations
+  (written in the attribute or in a domain, also `EXTENDS` or `ALL OF` another, with the table of
+  each one), and accepts models with constraints and `TRANSIENT` attributes, which it refused (#1883,
+  #2056, #2091).
 - `terrio.xarray.open_stac` has a new option, `merge_days=True`, that makes one time step of the
   items of each day, such as the Sentinel-2 tiles of one satellite pass (#1974).
 - `terrio.xarray.open_stac` puts bands of several pixel sizes in one cube: `open_stac(items, ["red",
