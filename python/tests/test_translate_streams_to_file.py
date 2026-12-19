@@ -123,3 +123,12 @@ def test_a_refused_translate_leaves_the_file_it_would_replace(tmp_path, source):
     with pytest.raises(ValueError, match="falls completely outside"):
         terrio.translate(source, str(dst), srcwin=(SIZE + 10, 0, 10, 10))
     assert dst.read_bytes() == before
+
+
+def test_a_file_whose_raster_is_still_held_is_written_again(tmp_path, source):
+    """A notebook cell run twice: the first `Raster` still reads `dst` when it is replaced."""
+    dst = tmp_path / "out.tif"
+    first = terrio.translate(source, str(dst), bands=[1])
+    assert first.is_lazy
+    second = terrio.translate(source, str(dst), bands=[2])
+    np.testing.assert_array_equal(second.read(), terrio.translate(source, bands=[2]).read())
