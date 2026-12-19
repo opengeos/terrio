@@ -2171,7 +2171,7 @@ fn streams_to(path: &str) -> bool {
     (name.ends_with(".tif") || name.ends_with(".tiff")) && terrio::ops::mosaic::output_survives_a_failed_mosaic(path)
 }
 
-/// Whether a GeoTIFF written with `write` holds the pixels it is given as they are: no
+/// Whether a GeoTIFF or COG written with `write` holds the pixels it is given as they are: no
 /// compression, or a lossless one (LERC without a `MAX_Z_ERROR`), and no creation option that changes
 /// values (`NBITS`, `JPEG_QUALITY`, `MAX_Z_ERROR`...). Only these options are known to leave them as they are; any other keeps the
 /// mosaic in memory, so that the `Raster` returned is the mosaic computed, not the one stored.
