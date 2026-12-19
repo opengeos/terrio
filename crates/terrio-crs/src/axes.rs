@@ -87,8 +87,9 @@ pub(crate) fn axes(s: &SpatialRef) -> Vec<AxisInfo> {
         }
     }
 
-    // 3. Vertical WKT without an EPSG vertical code.
-    if let Some(w) = wkt.as_deref()
+    // 3. Vertical WKT without an EPSG vertical code (unless a PROJ string defines the CRS).
+    if s.proj4.is_none()
+        && let Some(w) = wkt.as_deref()
         && keywords::is(keywords::root_key(w), keywords::VERTICAL_CRS)
     {
         return vertical_wkt_axes(w);

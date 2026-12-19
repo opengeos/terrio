@@ -567,7 +567,7 @@ pub(crate) fn parse(text: &str) -> Result<SpatialRef> {
     // A `Def` describes a horizontal CRS (a compound CRS's too): a vertical CRS is read by the
     // vertical reader, its unit and direction.
     if wkt.starts_with("VERTCRS[") {
-        crate::vertical_axis(&wkt).ok_or_else(|| bad("unreadable vertical CRS"))?;
+        crate::vertical_unit_and_direction(&wkt).ok_or_else(|| bad("unreadable vertical CRS"))?;
     } else {
         Def::from_wkt(&wkt)?;
     }

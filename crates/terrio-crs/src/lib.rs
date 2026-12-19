@@ -1180,16 +1180,19 @@ impl SpatialRef {
             return Some(VerticalAxis { epsg: Some(code), to_meter: v.to_meter, down: v.down });
         }
         // A PROJ string beside the WKT defines the CRS instead, as `Def::build` reads it.
-        if self.proj4.is_none()
-            && let Some(w) = self.wkt.as_deref()
-            && keywords::is(keywords::root_key(w), keywords::VERTICAL_CRS)
-        {
-            let (to_meter, down) = vertical_axis(w)?;
+        if let Some(w) = self.standalone_vertical_wkt() {
+            let (to_meter, down) = vertical_unit_and_direction(w)?;
             return Some(VerticalAxis { epsg: def::vertical_code(w), to_meter, down });
         }
         let def = Def::shared(self).ok()?;
         let v = def.vertical()?;
         Some(VerticalAxis { epsg: v.code, to_meter: v.to_meter, down: v.down })
+    }
+
+    /// The CRS's standalone vertical WKT (`VERT_CS`, ESRI's `VERTCS`, `VERTCRS`, `VERTICALCRS`),
+    /// only when no PROJ string beside it defines the CRS instead (as `Def::build` reads it).
+    pub(crate) fn standalone_vertical_wkt(&self) -> Option<&str> {
+        self.wkt.as_deref().filter(|w| self.proj4.is_none() && keywords::is(keywords::root_key(w), keywords::VERTICAL_CRS))
     }
 
     /// Whether the enabled engines recognize a geographic (longitude/latitude) CRS.
@@ -1233,10 +1236,10 @@ impl SpatialRef {
     /// # Ok::<(), terrio_crs::Error>(())
     /// ```
     pub fn axis_order(&self) -> AxisOrder {
-        // A vertical CRS, by its code or its WKT (`VERT_CS`, ESRI's `VERTCS`, `VERTCRS`,
-        // `VERTICALCRS`), has a single axis.
-        let vertical_wkt = self.wkt.as_deref().is_some_and(|w| keywords::is(keywords::root_key(w), keywords::VERTICAL_CRS));
-        if self.epsg.and_then(epsg::vertical).is_some() || vertical_wkt {
+        // A vertical CRS, by its code or its standalone vertical WKT (`VERT_CS`, ESRI's `VERTCS`,
+        // `VERTCRS`, `VERTICALCRS`), has a single axis. A PROJ string beside the WKT defines the
+        // CRS instead, as `Def::build` and `Self::vertical_axis` read it.
+        if self.epsg.and_then(epsg::vertical).is_some() || self.standalone_vertical_wkt().is_some() {
             return AxisOrder::Other;
         }
         // An EPSG code terrio reads only through wbprojection, whose WKT has no axes (it drops
@@ -1386,9 +1389,9 @@ impl SpatialRef {
     /// # Ok::<(), terrio_crs::Error>(())
     /// ```
     pub fn body(&self) -> Option<&'static str> {
-        // A vertical CRS has no ellipsoid, and PROJ no body for it (#1012 item 41).
-        let vertical_wkt = self.wkt.as_deref().is_some_and(|w| keywords::is(keywords::root_key(w), keywords::VERTICAL_CRS));
-        if self.epsg.and_then(epsg::vertical).is_some() || vertical_wkt {
+        // A vertical CRS has no ellipsoid, and PROJ no body for it (#1012 item 41). A PROJ string
+        // beside a vertical WKT defines the CRS instead, as `Def::build` reads it.
+        if self.epsg.and_then(epsg::vertical).is_some() || self.standalone_vertical_wkt().is_some() {
             return None;
         }
         let def = Def::shared(self).ok()?;
@@ -2107,7 +2110,7 @@ pub(crate) fn horizontal_root(wkt: &str) -> Option<wkt1::Node> {
 /// The metres per unit of a vertical CRS's WKT (`VERT_CS`, ESRI's `VERTCS`, `VERTCRS`), from its
 /// `UNIT` or its axis's, and whether its axis points down (depths): by its `AXIS`, else by ESRI's
 /// `PARAMETER["Direction",-1]` (PROJ 9.9.0 takes exactly -1 as down, and an `AXIS` before it).
-pub(crate) fn vertical_axis(wkt: &str) -> Option<(f64, bool)> {
+pub(crate) fn vertical_unit_and_direction(wkt: &str) -> Option<(f64, bool)> {
     let root = crate::parsed::tree(wkt)?;
     let axis = root.child("AXIS");
     let down = match axis {
@@ -5267,16 +5270,16 @@ mod gdal_proj4_tests {
         for unit in ["0", "-1", "NaN", "inf", "-inf", "\"abc\""] {
             let wkt2 =
                 format!(r#"VERTCRS["bad",VDATUM["d"],CS[vertical,1],AXIS["gravity-related height (H)",up,LENGTHUNIT["metre",{unit}]]]"#);
-            assert_eq!(crate::vertical_axis(&wkt2), None, "WKT2 unit {unit}");
+            assert_eq!(crate::vertical_unit_and_direction(&wkt2), None, "WKT2 unit {unit}");
             assert!(crate::def::vertical_from_wkt(&wkt2).is_none(), "vertical_from_wkt accepted WKT2 unit {unit}");
             let wkt1 = format!(r#"VERT_CS["bad",VERT_DATUM["d",2005],UNIT["metre",{unit}],AXIS["Gravity-related height",UP]]"#);
-            assert_eq!(crate::vertical_axis(&wkt1), None, "WKT1 unit {unit}");
+            assert_eq!(crate::vertical_unit_and_direction(&wkt1), None, "WKT1 unit {unit}");
         }
         let valid = r#"VERTCRS["foot",VDATUM["d"],CS[vertical,1],AXIS["gravity-related height (H)",up,LENGTHUNIT["foot",0.3048]]]"#;
-        assert_eq!(crate::vertical_axis(valid), Some((0.3048, false)));
+        assert_eq!(crate::vertical_unit_and_direction(valid), Some((0.3048, false)));
         let unitless = r#"VERT_CS["bare",VERT_DATUM["d",2005],AXIS["Gravity-related height",UP]]"#;
-        assert_eq!(crate::vertical_axis(unitless), Some((1.0, false)));
+        assert_eq!(crate::vertical_unit_and_direction(unitless), Some((1.0, false)));
         let factorless_unit = r#"VERT_CS["bare",VERT_DATUM["d",2005],UNIT["metre"],AXIS["Gravity-related height",UP]]"#;
-        assert_eq!(crate::vertical_axis(factorless_unit), Some((1.0, false)));
+        assert_eq!(crate::vertical_unit_and_direction(factorless_unit), Some((1.0, false)));
     }
 }
