@@ -328,7 +328,12 @@ def _store_dask_blocks(writer: Any, data: Any, offset: tuple[int, int, int] = (0
         )
     )
     target: Any = _ZarrBlocksTarget(writer, data.ndim, offset)
-    dask.array.store(data, target, lock=False)
+    try:
+        dask.array.store(data, target, lock=False)
+    except BaseException:
+        # dask raises while its other threads still compute blocks: none is written after this.
+        writer.stop()
+        raise
 
 
 def _store_strips(

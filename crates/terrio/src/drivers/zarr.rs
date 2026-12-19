@@ -5511,7 +5511,8 @@ pub struct ZarrWriter {
     removed: std::sync::RwLock<bool>,
     /// Whether [`ZarrWriter::finish`] wrote the overviews, and the metadata documents of an object store.
     finished: std::sync::atomic::AtomicBool,
-    /// Whether [`ZarrWriter::finish`] was called on a store in an object store, which then takes no more blocks.
+    /// Whether the writer takes no more blocks: [`ZarrWriter::finish`] was called on a store in an object store,
+    /// or [`ZarrWriter::stop`] after a failure.
     closed: std::sync::atomic::AtomicBool,
     /// Whether the store existed before ([`ZarrWriter::open`]): it is never removed.
     existing: bool,
@@ -5903,7 +5904,7 @@ impl ZarrWriter {
         }
         // Readers may already open the store, and would read the fill value for a chunk whose upload fails.
         if self.closed.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(Error::InvalidArgument("no block is written to an object store once `finish` was called".into()));
+            return Err(Error::InvalidArgument("no block is written to an object store once `finish` was called, nor after `stop`".into()));
         }
         // Overviews written before this block are stale until `finish` writes them again.
         if !self.levels.is_empty() {
@@ -6056,6 +6057,13 @@ impl ZarrWriter {
             }
         }
         Ok(())
+    }
+
+    /// Takes no more blocks, after a failure, once the blocks being written have ended: a block that ends later (a
+    /// computation's other threads) would overwrite what is written next, a retry.
+    pub fn stop(&self) {
+        let _none = self.removed.write().unwrap_or_else(|e| e.into_inner());
+        self.closed.store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Removes the store, after a failure that leaves it incomplete (the writer is then of no use): once the
