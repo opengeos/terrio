@@ -376,3 +376,77 @@ def test_the_writer_refuses_no_band(tmp_path):
     path = _store(tmp_path)
     with pytest.raises(ValueError, match="no band"):
         _terrio.ZarrWriter.append(str(path), 0)
+
+
+def _xarray_first_bands(whole, path, zarr_format, **kwargs):
+    """The first 3 bands of `whole`, written by xarray at `path` with no band coordinate."""
+    ds = whole.isel(band=slice(0, 3)).drop_vars("band").to_dataset(name="data")
+    ds["data"].attrs["grid_mapping"] = "spatial_ref"
+    ds["data"].encoding = {"chunks": (2, 8, 8), "compressors": None}
+    ds.to_zarr(path, zarr_format=zarr_format, **kwargs)
+
+
+@xarray_writes_zarr3
+@pytest.mark.filterwarnings("ignore::UserWarning")
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_an_array_of_a_store_inside_a_store_with_its_own_consolidated_metadata_is_refused(
+    tmp_path, zarr_format
+):
+    whole = _array(5, "float32", NAN)
+    path = tmp_path / "x.zarr"
+    xr.Dataset().to_zarr(str(path), zarr_format=zarr_format, consolidated=False)
+    _xarray_first_bands(whole, str(path / "g"), zarr_format, consolidated=True)
+    before = _files(path)
+    with pytest.raises(terrio.errors.UnsupportedError, match="a group above its array"):
+        whole.isel(band=slice(3, 5)).terrio.to_raster(
+            str(path / "g" / "data"), driver="Zarr", append_dim="band"
+        )
+    assert _files(path) == before
+
+
+@xarray_writes_zarr3
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_a_band_coordinate_in_a_group_above_the_array_is_refused(tmp_path, zarr_format):
+    whole = _array(5, "float32", NAN)
+    path = tmp_path / "x.zarr"
+    xr.Dataset(coords={"band": [1, 2, 3]}).to_zarr(
+        str(path), zarr_format=zarr_format, consolidated=False
+    )
+    _xarray_first_bands(whole, str(path), zarr_format, group="g", consolidated=False)
+    before = _files(path)
+    with pytest.raises(terrio.errors.UnsupportedError, match="another array of its group"):
+        whole.isel(band=slice(3, 5)).terrio.to_raster(
+            str(path / "g" / "data"), driver="Zarr", append_dim="band"
+        )
+    assert _files(path) == before
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symbolic links need a privilege on Windows")
+def test_consolidated_metadata_that_is_a_link_is_refused(tmp_path):
+    whole = _array(5, "uint16", 0)
+    path = tmp_path / "s.zarr"
+    whole.isel(band=slice(0, 3)).terrio.to_raster(str(path), blocksize="2,8,8")
+    target = tmp_path / "elsewhere.json"
+    (path / ".zmetadata").rename(target)
+    (path / ".zmetadata").symlink_to(target)
+    before = target.read_bytes()
+    with pytest.raises(terrio.errors.UnsupportedError, match="symbolic link"):
+        whole.isel(band=slice(3, 5)).terrio.to_raster(str(path), append_dim="band")
+    assert target.read_bytes() == before
+
+
+def test_an_append_past_the_band_limit_is_refused(tmp_path):
+    import json
+
+    whole = _array(5, "uint16", 0)
+    path = tmp_path / "s.zarr"
+    whole.isel(band=slice(0, 3)).terrio.to_raster(str(path), blocksize="2,8,8")
+    # 65535 bands declared: the chunks not written read as the fill value.
+    for document, key in ((path / "s" / ".zarray", None), (path / ".zmetadata", "s/.zarray")):
+        meta = json.loads(document.read_text())
+        (meta["metadata"][key] if key else meta)["shape"][0] = 65535
+        document.write_text(json.dumps(meta))
+    before = _files(path)
+    with pytest.raises(terrio.errors.UnsupportedError, match="65536 bands"):
+        whole.isel(band=slice(3, 5)).terrio.to_raster(str(path), append_dim="band")
+    assert _files(path) == before

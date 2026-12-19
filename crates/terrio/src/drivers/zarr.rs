@@ -5858,9 +5858,31 @@ impl ZarrWriter {
             if nd != 3 {
                 return Err(unsupported("its array has no band dimension (a raster of one band is stored without one)"));
             }
+            if array.shape[0].checked_add(grow).is_none_or(|n| n > MAX_BANDS) {
+                return Err(unsupported(&format!("it would hold more than {MAX_BANDS} bands, which terrio does not read")));
+            }
+            // Each group above the array, up to the store's root: a reader takes coordinates from any of them, and
+            // a group below the root is itself a store whose consolidated metadata the append would leave stale.
             let bands = array.dims.first().filter(|d| !d.is_empty());
-            if bands.is_some_and(|d| array.node.parent().is_some_and(|g| other_array_has_dimension(&g, &array.node.name(), d))) {
-                return Err(unsupported("another array of its group has the dimension of its bands, and would be left short"));
+            let (mut own, mut above) = (array.node.name(), array.node.parent());
+            while let Some(g) = above {
+                if bands.is_some_and(|d| other_array_has_dimension(&g, &own, d)) {
+                    return Err(unsupported("another array of its group has the dimension of its bands, and would be left short"));
+                }
+                let dir = Path::new(root_str).join(g.store_and_key().1);
+                let consolidated = std::fs::symlink_metadata(dir.join(".zmetadata")).is_ok()
+                    || crate::memfs::read(&dir.join("zarr.json"))
+                        .ok()
+                        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                        .is_some_and(|m| !m["consolidated_metadata"].is_null());
+                if g.parent().is_some() && consolidated {
+                    return Err(unsupported("a group above its array holds consolidated metadata, which would be left stale"));
+                }
+                (own, above) = (g.name(), g.parent());
+            }
+            // The one document written outside the array's directory, checked for links above.
+            if std::fs::symlink_metadata(Path::new(root_str).join(".zmetadata")).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(unsupported("its consolidated metadata is a symbolic link, which the new shape would be written through"));
             }
             // Read as it is: the store's own nodes hide it.
             let group =
