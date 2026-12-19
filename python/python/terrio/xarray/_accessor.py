@@ -2194,10 +2194,11 @@ class TerrioArray(XRasterBase):
         With `region`, the array is written into the chunks of an existing local Zarr store,
         block by block, as xarray's `to_zarr(region=...)` does: the store's metadata, coordinates
         and other arrays are left as they are, and a failed computation leaves the chunks written
-        so far. The region must start and end on chunk boundaries (shard boundaries, in a sharded
-        store), its end at the array's, and the array must have the store's data type, nodata,
-        CRS and grid there. A store with overviews, or whose chunks are encoded otherwise than
-        by zlib, gzip, zstd, LZ4 or not at all, is refused.
+        so far (a chunk is written to a temporary file and renamed, so a failed write leaves the
+        old chunk). The region must start and end on chunk boundaries (shard boundaries, in a
+        sharded store), its end at the array's, and the array must have the store's data type,
+        nodata, CRS and grid there. A store with overviews, or whose chunks are encoded otherwise
+        than by zlib, gzip, zstd, LZ4 or not at all, is refused.
 
         With `append_dim`, the array's bands (its leading dimension, time or bands) are appended
         to the bands of an existing local Zarr store of several bands, as xarray's
@@ -2206,7 +2207,8 @@ class TerrioArray(XRasterBase):
         is rewritten with the new bands in it. The new shape is written last, so that the store
         reads as it was until the write is complete (a failed one leaves a store that reads as it
         did, with the chunks it wrote in its files). A store of one band (written without a band
-        dimension), or with a coordinate array for its bands, is refused.
+        dimension), or whose group holds another array along its bands (a coordinate, a variable,
+        another raster), is refused.
 
         Args:
             raster_path: The output path.

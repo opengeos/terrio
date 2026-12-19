@@ -48,6 +48,23 @@ fn id(node: &Node) -> u64 {
     BuildHasherDefault::<DefaultHasher>::default().hash_one(node)
 }
 
+/// Writes `bytes` to a file next to `path`, then renames it over `path`, which a failed write leaves as it was
+/// (a killed process, a full disk). Unlike `gtiff_update::replace_file` it syncs nothing: a chunk is small and
+/// written often, and syncing each slowed a region write by a third.
+fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temporary = path.with_file_name(format!(".{name}.terrio-{}-{n}.tmp", crate::process_id()));
+    let written = std::fs::write(&temporary, bytes)
+        .and_then(|()| std::fs::set_permissions(&temporary, std::fs::metadata(path)?.permissions()))
+        .and_then(|()| std::fs::rename(&temporary, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written
+}
+
 impl Destination {
     /// The place `path` names: an object store's prefix when terrio writes there, or else a local path
     /// (a caller taking names from users refuses the other locations first, as
@@ -128,6 +145,11 @@ impl Destination {
 
     pub(super) fn write(&self, bytes: Vec<u8>) -> Result<()> {
         match self {
+            // A file already there is replaced by a renamed one, so that a write that fails (a full disk, a
+            // process killed) leaves the old file, not a truncated one.
+            Self::Local(p) if !memfs::is_virtual(p) && std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()) => {
+                Ok(replace_file(p, &bytes)?)
+            }
             Self::Local(p) => Ok(memfs::write(p, bytes)?),
             Self::Remote { node, writer } => {
                 // Before it is sent: a failed request may have left the object.
@@ -251,6 +273,26 @@ impl Destination {
 mod tests {
     use crate::raster::{DataType, Raster, RasterConfig, RasterData};
     use crate::{RasterDataset, RasterWriteOptions, ZarrWriter};
+
+    /// A file already there is replaced by a renamed one, and a link is written through, as before.
+    #[test]
+    #[cfg(unix)]
+    fn a_file_is_replaced_by_a_renamed_one_and_a_link_is_written_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, target, link) = (dir.path().join("a"), dir.path().join("t"), dir.path().join("l"));
+        std::fs::write(&file, b"old").unwrap();
+        std::fs::write(&target, b"old").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let inode = |p: &std::path::Path| std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(p).unwrap());
+        let before = inode(&file);
+        super::Destination::Local(file.clone()).write(b"new".to_vec()).unwrap();
+        super::Destination::Local(link.clone()).write(b"new".to_vec()).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        assert_ne!(inode(&file), before);
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
 
     /// A store named with dots only before its extension keeps its array in it, beside its metadata, written
     /// whole or by blocks, with overviews or not, and reads back.

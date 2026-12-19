@@ -2810,6 +2810,27 @@ fn subdatasets(group: &Node) -> Vec<(String, String)> {
     out
 }
 
+/// Whether an array of the group other than `own` has `dim` among its dimension names (v2 `_ARRAY_DIMENSIONS`,
+/// v3 `dimension_names`). Only the names are read: an array whose data type or codecs terrio cannot decode counts.
+fn other_array_has_dimension(group: &Node, own: &str, dim: &str) -> bool {
+    if !is_group(group) {
+        return false;
+    }
+    group.children().into_iter().filter(|name| name != own).any(|name| {
+        let node = group.join(&name);
+        let names = match node.json(".zattrs") {
+            Ok(Some(attrs)) if attrs["_ARRAY_DIMENSIONS"].is_array() => attrs["_ARRAY_DIMENSIONS"].clone(),
+            _ => node
+                .json("zarr.json")
+                .ok()
+                .flatten()
+                .filter(|m| m["node_type"] == "array")
+                .map_or(Value::Null, |m| m["dimension_names"].clone()),
+        };
+        names.as_array().is_some_and(|names| names.iter().any(|n| n == dim))
+    })
+}
+
 /// The arrays of a group: `(name, metadata)`, sorted by name.
 fn group_arrays(node: &Node) -> Vec<(String, Array)> {
     node.children().into_iter().filter_map(|name| Some((name.clone(), read_array(&node.join(&name)).ok()?))).collect()
@@ -5698,12 +5719,12 @@ impl ZarrWriter {
     /// Opens the store at `path` as [`ZarrWriter::open`] does, grown by `bands` along its first dimension (its bands):
     /// the blocks of the new bands are written with [`ZarrWriter::write_block`], the last one rewritten whole when
     /// the old bands do not end on a block, and [`ZarrWriter::finish`] then writes the new shape (and the colour
-    /// interpretation of the bands) in the store's metadata, which readers see as it was until then (an error while the
-    /// documents are written can leave them out of step).
+    /// interpretation of the bands) in the store's metadata, which readers see as it was until then (each document is replaced by a
+    /// renamed one, but a process killed between two of them can leave them out of step).
     ///
     /// # Errors
     /// When `bands` is 0, or [`ZarrWriter::open`] refuses the store, or its array is not 3-D (a raster of one band is
-    /// stored without a band dimension), has a coordinate array for the bands (it would be left short), or its
+    /// stored without a band dimension), has another array along the bands in its group (a coordinate, say: it would be left short), or its
     /// group holds consolidated metadata of Zarr v3 (it would be left stale).
     pub fn append(path: &str, bands: usize) -> Result<Self> {
         if bands == 0 {
@@ -5838,8 +5859,8 @@ impl ZarrWriter {
                 return Err(unsupported("its array has no band dimension (a raster of one band is stored without one)"));
             }
             let bands = array.dims.first().filter(|d| !d.is_empty());
-            if bands.is_some_and(|d| array.node.parent().is_some_and(|g| read_array(&g.join(d)).is_ok())) {
-                return Err(unsupported("it has a coordinate array for its bands, which would be left short"));
+            if bands.is_some_and(|d| array.node.parent().is_some_and(|g| other_array_has_dimension(&g, &array.node.name(), d))) {
+                return Err(unsupported("another array of its group has the dimension of its bands, and would be left short"));
             }
             // Read as it is: the store's own nodes hide it.
             let group =

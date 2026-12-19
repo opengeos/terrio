@@ -165,6 +165,55 @@ def test_a_delayed_append_runs_when_computed_and_checks_the_store_again(tmp_path
     )
 
 
+_FAILS_TO_WRITE = """
+import resource, signal, sys
+import numpy as np
+import xarray as xr
+import terrio.xarray
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+resource.setrlimit(resource.RLIMIT_FSIZE, (200_000, resource.RLIM_INFINITY))
+w = xr.DataArray(
+    np.ones((3, 512, 512), "uint16"), dims=("band", "y", "x"),
+    coords={
+        "band": [4, 5, 6],
+        "y": 4100000.0 - 30.0 * np.arange(512),
+        "x": 500000.0 + 30.0 * np.arange(512),
+    },
+).terrio.write_crs("EPSG:32631")
+try:
+    w.terrio.to_raster(sys.argv[1], append_dim="band")
+except Exception:
+    sys.exit(0)
+sys.exit("the write did not fail")
+"""
+
+
+@pytest.mark.skipif(
+    not hasattr(__import__("resource", fromlist=["x"]), "RLIMIT_FSIZE"), reason="needs RLIMIT_FSIZE"
+)
+def test_a_write_that_fails_in_the_last_chunk_leaves_the_bands_it_held(tmp_path):
+    import subprocess
+    import sys
+
+    rng = np.random.default_rng(1)
+    values = rng.integers(1, 1000, (3, 512, 512)).astype("uint16")
+    ys, xs = 4100000.0 - 30.0 * np.arange(512), 500000.0 + 30.0 * np.arange(512)
+    whole = xr.DataArray(
+        values, dims=("band", "y", "x"), coords={"band": [1, 2, 3], "y": ys, "x": xs}
+    ).terrio.write_crs("EPSG:32631")
+    path = tmp_path / "b.zarr"
+    # Four bands to a chunk: three are in a chunk that is not full, which an append writes again.
+    whole.terrio.to_raster(str(path), blocksize="4,256,256")
+    done = subprocess.run(
+        [sys.executable, "-c", _FAILS_TO_WRITE, str(path)], capture_output=True, text=True
+    )
+    assert done.returncode == 0, done.stderr
+    # What was there is read as it was, and a later append takes the bands.
+    np.testing.assert_array_equal(_read_terrio(path), values)
+    whole.assign_coords(band=[4, 5, 6]).terrio.to_raster(str(path), append_dim="band")
+    np.testing.assert_array_equal(_read_terrio(path), np.concatenate([values, values]))
+
+
 def test_a_computation_that_fails_leaves_the_store_as_it_was(tmp_path):
     import dask
     import dask.array as dka
@@ -250,17 +299,52 @@ def test_a_store_of_one_band_is_refused(tmp_path):
         _array(1, "uint16", 0).terrio.to_raster(str(path), append_dim="band")
 
 
-@xarray_writes_zarr3
-def test_a_store_with_a_coordinate_array_for_its_bands_is_refused(tmp_path):
-    whole = _array(3, "uint16", 0)
+def _xarray_store(tmp_path, zarr_format, extra, *, second=False):
+    """A store written by xarray whose bands have `extra` coordinates, or a second raster."""
     path = str(tmp_path / "x.zarr")
-    ds = whole.to_dataset(name="data")
+    coords = {k: v for k, v in extra.items() if k != "cloud"}
+    ds = _array(3, "uint16", None).assign_coords(coords).to_dataset(name="data")
     ds["data"].attrs["grid_mapping"] = "spatial_ref"
-    ds["data"].encoding = {"chunks": (1, 8, 8)}
-    ds.to_zarr(path)
-    with pytest.raises(terrio.errors.UnsupportedError, match="coordinate array"):
-        _array(1, "uint16", 0).terrio.to_raster(path, append_dim="band")
-    with xr.open_zarr(path) as got:
+    if second:
+        ds["other"] = ds["data"].copy()
+    if "cloud" in extra:
+        ds["cloud"] = ("band", np.arange(3.0))
+    encoding = {
+        name: {"chunks": (1, 8, 8), "compressors": None} for name in ds if ds[name].ndim == 3
+    }
+    ds.to_zarr(path, zarr_format=zarr_format, mode="w", encoding=encoding, consolidated=False)
+    return path
+
+
+@xarray_writes_zarr3
+@pytest.mark.parametrize("zarr_format", [2, 3])
+@pytest.mark.parametrize(
+    ("extra", "second", "target"),
+    [
+        ({"band": ["red", "green", "blue"]}, False, ""),
+        ({"band": np.arange(1, 4)}, False, ""),
+        ({"wavelength": ("band", [0.66, 0.56, 0.48])}, False, ""),
+        ({"cloud": ("band", [1.0, 2.0, 3.0])}, False, ""),
+        ({}, True, "/data"),
+    ],
+    ids=[
+        "string-band-names",
+        "band-coordinate",
+        "auxiliary-coordinate",
+        "variable-of-bands",
+        "second-raster",
+    ],
+)
+def test_a_store_with_another_array_along_the_bands_is_refused(
+    tmp_path, zarr_format, extra, second, target
+):
+    path = _xarray_store(tmp_path, zarr_format, extra, second=second)
+    files = _files(tmp_path / "x.zarr")
+    kwargs = {"driver": "Zarr"} if second else {}
+    with pytest.raises(terrio.errors.UnsupportedError, match="another array of its group"):
+        _array(1, "uint16", None).terrio.to_raster(path + target, append_dim="band", **kwargs)
+    assert _files(tmp_path / "x.zarr") == files
+    with xr.open_zarr(path, consolidated=False) as got:
         assert got["data"].shape == (3, HEIGHT, WIDTH)
 
 
