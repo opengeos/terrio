@@ -256,17 +256,24 @@ fn class_table(catalog: &Catalog, at: Scope<'_>, class: &Class, interlis_unquali
     let mut seen: HashSet<String> = ["t_id".into(), "t_basket".into()].into();
     let mut declarations = String::new();
     for attribute in &class.attributes {
-        // `ili2gpkg` writes no column for it.
+        let column = attribute.name.to_ascii_lowercase();
+        let path = format!("{of}.{}", attribute.name);
+        if let Type::Enumeration(e) = &attribute.ty {
+            let name = format!("{table}_{column}");
+            check_table(&name, Some(&topic.name))?;
+            ili::check_elements(&e.elements).map_err(|m| Error::InvalidData(format!("INTERLIS model: the attribute {path}: {m}")))?;
+            let values = ili::EnumValues::of(&e.elements, false, e.ordered);
+            enums.push(EnumTable { ili: format!("{model}.{}.{path}", topic.name), name, values });
+        }
+        // `ili2gpkg` writes no column for it, but the table of its enumeration.
         if attribute.transient {
             continue;
         }
-        let column = attribute.name.to_ascii_lowercase();
         let taken = !seen.insert(column.clone());
         let reserved = RESERVED.split_ascii_whitespace().any(|w| w == column);
         if taken || reserved || column.len() > MAX_COLUMN || !is_plain(&column) {
             return Err(unsupported(format_args!("the column name '{column}' ({of}), which would be changed")));
         }
-        let path = format!("{of}.{}", attribute.name);
         let mut mandatory = attribute.mandatory;
         let (sql_type, kind) = match &attribute.ty {
             _ if attribute.extended || attribute.only_mandatory => {
@@ -280,17 +287,13 @@ fn class_table(catalog: &Catalog, at: Scope<'_>, class: &Class, interlis_unquali
                 (if *integer { "INTEGER" } else { "DOUBLE" }.into(), ColumnKind::Numeric { unit: unit.clone() })
             }
             Type::Boolean => ("BOOLEAN".into(), ColumnKind::Boolean),
-            Type::Enumeration(e) => {
-                let name = format!("{table}_{column}");
-                check_table(&name, Some(&topic.name))?;
-                let values = ili::EnumValues::of(&e.elements, false, e.ordered);
-                enums.push(EnumTable { ili: format!("{model}.{}.{of}.{}", topic.name, attribute.name), name, values });
-                ("TEXT(255)".into(), ColumnKind::Enumeration { domain: None, tree: false })
-            }
+            Type::Enumeration(_) => ("TEXT(255)".into(), ColumnKind::Enumeration { domain: None, tree: false }),
             // Only the types of the predefined model, which `ili2gpkg` maps as the types they are, and the
             // enumeration domains of the model.
             Type::Named(name) => {
-                match (if interlis_unqualified && !name.contains('.') { format!("INTERLIS.{name}") } else { name.clone() }).as_str() {
+                // A definition of the model hides the predefined one of the same name.
+                let predefined = interlis_unqualified && !name.contains('.') && !catalog.defines(at, name);
+                match (if predefined { format!("INTERLIS.{name}") } else { name.clone() }).as_str() {
                     "INTERLIS.BOOLEAN" => ("BOOLEAN".into(), ColumnKind::Boolean),
                     "INTERLIS.XMLDate" => ("DATE".into(), ColumnKind::Date),
                     "INTERLIS.XMLDateTime" => ("DATETIME".into(), ColumnKind::DateTime),
@@ -328,6 +331,7 @@ fn class_table(catalog: &Catalog, at: Scope<'_>, class: &Class, interlis_unquali
     Ok((ClassTable { ili, name: table, sql, description, display_name, columns }, enums))
 }
 
+/// Whether a name can be written in a statement as it is.
 fn is_plain(name: &str) -> bool {
     name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
@@ -432,6 +436,79 @@ mod tests {
             let ili = format!("INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = {ili} END M.");
             let e = import_interlis_ili2db_bytes(EMPTY.as_bytes(), None, &[("m.ili".into(), ili.clone().into_bytes())]).err().unwrap();
             assert!(e.to_string().contains("not supported yet"), "{ili}: {e}");
+        }
+    }
+
+    /// The GeoPackage of a model with the definitions `body`, after the imports `imports`.
+    fn import_model(imports: &str, body: &str) -> Result<Vec<u8>> {
+        let ili = format!("INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = {imports} {body} END M.");
+        Ok(import_interlis_ili2db_bytes(EMPTY.as_bytes(), None, &[("m.ili".into(), ili.into_bytes())])?.0)
+    }
+
+    #[test]
+    fn ili2db_a_domain_of_the_model_hides_the_predefined_type_of_its_name_as_ili2gpkg() {
+        for (body, domain) in [
+            ("DOMAIN XMLDate = (a, b); TOPIC T = CLASS C = x : XMLDate; y : INTERLIS.XMLDate; END C; END T;", "M.XMLDate"),
+            ("TOPIC T = DOMAIN XMLDate = (a, b); CLASS C = x : XMLDate; y : INTERLIS.XMLDate; END C; END T;", "M.T.XMLDate"),
+        ] {
+            let bytes = import_model("IMPORTS UNQUALIFIED INTERLIS;", body).unwrap();
+            let schema = Db::new(bytes.clone()).unwrap().schema().unwrap();
+            let sql = schema.iter().find(|(_, n, ..)| n == "t_c").map(|r| r.4.clone()).unwrap();
+            assert!(sql.ends_with("\n  ,x TEXT(255) NULL\n  ,y DATE NULL\n)"), "{sql}");
+            assert!(rows(&bytes, "T_ILI2DB_COLUMN_PROP").iter().any(|r| r[4] == Value::Text(domain.into())), "{domain}");
+        }
+    }
+
+    #[test]
+    fn ili2db_writes_the_enumeration_of_a_transient_attribute_without_its_column_as_ili2gpkg() {
+        let bytes = import_model("", "TOPIC T = CLASS C = x : TEXT*3; y (TRANSIENT) : (a, b) := \"a\"; END C; END T;").unwrap();
+        assert_eq!(rows(&bytes, "t_c_y").len(), 2);
+        let schema = Db::new(bytes).unwrap().schema().unwrap();
+        let sql = schema.iter().find(|(_, n, ..)| n == "t_c").map(|r| r.4.clone()).unwrap();
+        assert!(sql.ends_with("\n  ,x TEXT(3) NULL\n)"), "{sql}");
+    }
+
+    #[test]
+    fn ili2db_numbers_the_leaves_of_an_ordered_enumeration_and_not_all_of_it_as_ili2gpkg() {
+        let body = "DOMAIN Base = (a, b (b1, b2)) ORDERED; Tree = ALL OF Base; TOPIC T = CLASS C = x : Tree; END C; END T;";
+        let bytes = import_model("", body).unwrap();
+        let seq = |table: &str| rows(&bytes, table).iter().map(|r| r[2].clone()).collect::<Vec<_>>();
+        assert_eq!(seq("base"), [Value::Int(0), Value::Int(1), Value::Int(2)]);
+        assert_eq!(seq("tree"), vec![Value::Null; 4]);
+    }
+
+    #[test]
+    fn ili2db_extends_enumerations_only_as_ili2gpkg_admits() {
+        let extend = |base: &str, extension: &str| {
+            import_model("", &format!("DOMAIN Base {base}; Ext EXTENDS Base = {extension}; TOPIC T = CLASS C = x : Ext; END C; END T;"))
+        };
+        for (base, extension, why) in [
+            ("= (a, b : FINAL)", "(c)", "FINAL"),
+            ("= (a (FINAL), b)", "(a (z))", "FINAL"),
+            ("= (a (a1 : FINAL), b)", "(a (a2))", "FINAL"),
+            ("= (a (a1 : FINAL), b)", "(a.a2 (x))", "FINAL"),
+            ("(FINAL) = (a, b)", "(c)", "FINAL"),
+            ("= (a, b)", "(a, c)", "defined again"),
+            ("= (a, b)", "(c, c)", "extended twice"),
+            ("= (a, b (b1))", "(b.b2)", "not in the base"),
+            ("= (a, b)", "(d (x.y))", "is a path"),
+            ("= (a, b, a)", "(c)", "defined twice"),
+            ("= (a.b, c)", "(d)", "is a path"),
+        ] {
+            let e = extend(base, extension).err().unwrap_or_else(|| panic!("{base} {extension}")).to_string();
+            assert!(e.contains(why), "{base} {extension}: {e}");
+        }
+        // A path may end in a new element that has elements of its own.
+        let bytes = extend("= (a, b (b1))", "(b.b2 (x))").unwrap();
+        let paths: Vec<_> = rows(&bytes, "ext").into_iter().map(|r| r[1].clone()).collect();
+        assert_eq!(paths, ["a", "b.b1", "b.b2.x"].map(|p| Value::Text(p.into())));
+        // `FINAL` still admits elements under those it has.
+        let bytes = extend("= (a, b : FINAL)", "(a (x, y))").unwrap();
+        let paths: Vec<_> = rows(&bytes, "ext").into_iter().map(|r| r[1].clone()).collect();
+        assert_eq!(paths, ["a.x", "a.y", "b"].map(|p| Value::Text(p.into())));
+        for attribute in ["(a, b, a)", "(a (p, p), b)", "(a.b, c)"] {
+            let e = import(&format!("CLASS C = x : {attribute}; END C;")).err().unwrap().to_string();
+            assert!(e.contains("the attribute C.x"), "{attribute}: {e}");
         }
     }
 
