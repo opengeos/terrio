@@ -99,7 +99,9 @@
 #'   numeric values are rounded when converted to an integer `datatype`.
 #' @param name Virtual filename hint (e.g. `"memory.tif"`) when `x` is a `raw`
 #'   vector.
-#' @return An object of class `"terrio_rast"`.
+#' @return An object of class `"terrio_rast"`. `dim()` of it is
+#'   `c(rows, cols, bands)`, the shape of the array from [tr_read()];
+#'   `print()` and `tr_info()$size` give width x height, as GDAL does.
 #' @export
 #' @examples
 #' m <- matrix(seq_len(12), nrow = 3, ncol = 4, byrow = TRUE)
@@ -240,32 +242,8 @@ names.terrio_rast <- function(x) {
 
 #' @export
 print.terrio_rast <- function(x, ...) {
-  h <- .rast_handle(x)
-  d <- h$dims()
-  ext <- h$extent()
-  res <- h$res()
-  crs <- h$crs_info()
-  drv <- h$driver_name()
-  dt <- h$data_type()
-  lazy <- h$is_lazy()
-  bnames <- h$band_names()
-
-  cat(sprintf(
-    "<terrio_rast> [%s | %s | %s]\n",
-    drv,
-    dt,
-    if (lazy) "lazy-windowed" else "in-memory"
-  ))
-  cat(sprintf("  dimensions : %d, %d, %d  (nrow, ncol, nlyr)\n", d[1L], d[2L], d[3L]))
-  cat(sprintf("  resolution : %.6g, %.6g  (x, y)\n", res[1L], res[2L]))
-  cat(sprintf(
-    "  extent     : %.6g, %.6g, %.6g, %.6g  (xmin, ymin, xmax, ymax)\n",
-    ext[1L], ext[3L], ext[2L], ext[4L]
-  ))
-  crs_lbl <- if (isTRUE(crs$is_empty)) "(none)" else .crs_label(crs, "custom CRS")
-  cat(sprintf("  coord. ref.: %s\n", crs_lbl))
-  shown_names <- if (length(bnames) > 6L) c(bnames[1:6], "...") else bnames
-  cat(sprintf("  names      : %s\n", paste(shown_names, collapse = ", ")))
+  cat("<terrio_rast> ", if (.rast_handle(x)$is_lazy()) "lazy" else "in-memory", "\n", sep = "")
+  cat(.with_rast_io(x, function(h) h$info_text()))
   invisible(x)
 }
 
