@@ -1,6 +1,6 @@
 SEXP savvy_terrio_init_hook__ffi(DllInfo* c_arg___dll);
 SEXP savvy_tr_crop_bbox_impl__ffi(SEXP c_arg__r, SEXP c_arg__ext);
-SEXP savvy_tr_crop_vect_impl__ffi(SEXP c_arg__r, SEXP c_arg__v, SEXP c_arg__mask, SEXP c_arg__all_touched);
+SEXP savvy_tr_crop_vect_impl__ffi(SEXP c_arg__r, SEXP c_arg__v);
 SEXP savvy_tr_dem_impl__ffi(SEXP c_arg__r, SEXP c_arg__mode, SEXP c_arg__band, SEXP c_arg__z_factor, SEXP c_arg__scale, SEXP c_arg__has_scale, SEXP c_arg__azimuth, SEXP c_arg__altitude, SEXP c_arg__alg, SEXP c_arg__shading, SEXP c_arg__slope_percent, SEXP c_arg__compute_edges);
 SEXP savvy_tr_drivers_impl__ffi(SEXP c_arg__available_only);
 SEXP savvy_tr_info_path_impl__ffi(SEXP c_arg__path, SEXP c_arg__stats);
@@ -11,7 +11,7 @@ SEXP savvy_tr_parse_crs_impl__ffi(SEXP c_arg__crs);
 SEXP savvy_tr_project_xy_impl__ffi(SEXP c_arg__x, SEXP c_arg__y, SEXP c_arg__from_crs, SEXP c_arg__to_crs);
 SEXP savvy_tr_threads_impl__ffi(SEXP c_arg__n);
 SEXP savvy_tr_version_impl__ffi(void);
-SEXP savvy_tr_warp_impl__ffi(SEXP c_arg__r, SEXP c_arg__dst_crs, SEXP c_arg__src_crs, SEXP c_arg__res, SEXP c_arg__extent, SEXP c_arg__size, SEXP c_arg__resampling, SEXP c_arg__target_aligned_pixels);
+SEXP savvy_tr_warp_impl__ffi(SEXP c_arg__r, SEXP c_arg__dst_crs, SEXP c_arg__src_crs, SEXP c_arg__res, SEXP c_arg__extent, SEXP c_arg__size, SEXP c_arg__resampling, SEXP c_arg__target_aligned_pixels, SEXP c_arg__crop_to_cutline, SEXP c_arg__cutline);
 SEXP savvy_tr_zonal_impl__ffi(SEXP c_arg__r, SEXP c_arg__zones, SEXP c_arg__stats, SEXP c_arg__fractional, SEXP c_arg__all_touched);
 SEXP savvy_tr_zonal_weighted_impl__ffi(SEXP c_arg__r, SEXP c_arg__zones, SEXP c_arg__weights, SEXP c_arg__stats, SEXP c_arg__fractional, SEXP c_arg__all_touched);
 

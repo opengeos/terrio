@@ -2,9 +2,13 @@
 % Please edit documentation in R/rast.R
 \name{tr_write}
 \alias{tr_write}
+\alias{tr_write_raster}
+\alias{tr_write_vector}
 \title{Write a Raster or Vector}
 \usage{
-tr_write(
+tr_write(x, path, ...)
+
+tr_write_raster(
   x,
   path,
   driver = NULL,
@@ -13,20 +17,31 @@ tr_write(
   tile_size = NULL,
   overviews = integer(),
   creation_options = character(),
+  overwrite = FALSE
+)
+
+tr_write_vector(
+  x,
+  path,
+  driver = NULL,
+  creation_options = character(),
   overwrite = FALSE,
   all_layers = FALSE
 )
 }
 \arguments{
-\item{x}{A \code{terrio_rast} or \code{terrio_vect}.}
+\item{x}{A \code{terrio_rast} (\code{tr_write_raster()}), a \code{terrio_vect}
+(\code{tr_write_vector()}), or either (\code{tr_write()}).}
 
 \item{path}{Output file or directory path.}
+
+\item{...}{Arguments passed to \code{tr_write_raster()} or \code{tr_write_vector()}.}
 
 \item{driver}{Optional explicit driver name (e.g. \code{"GTiff"}, \code{"COG"},
 \code{"Zarr"}, \code{"FlatGeobuf"}, \code{"GPKG"}, \code{"GeoJSON"}, \code{"Shapefile"}). Inferred
 from \code{path} extension when \code{NULL}.}
 
-\item{compress}{Optional compression codec for raster outputs (e.g.
+\item{compress}{Optional compression codec (e.g.
 \code{"DEFLATE"}, \code{"ZSTD"}, \code{"LZW"}, \code{"NONE"}, \code{"WEBP"}, \code{"JPEG"}). When \code{NULL}
 (default), uses the target driver's native default (\code{"DEFLATE"} when
 \code{cog = TRUE}).}
@@ -56,5 +71,7 @@ active layer (for multi-layer drivers such as \code{GPKG}).}
 \code{path}, invisibly.
 }
 \description{
-Writes a \code{terrio_rast} or \code{terrio_vect} to a file.
+\code{tr_write_raster()} writes a \code{terrio_rast} and \code{tr_write_vector()} writes a
+\code{terrio_vect}; \code{tr_write()} calls the one that fits the class of \code{x}, passing
+\code{...} on.
 }

@@ -58,7 +58,7 @@ As in GDAL, cells at the raster edge and next to nodata are nodata unless
 \examples{
 m <- outer(seq(-2, 2, length.out = 16), seq(-2, 2, length.out = 16),
            function(x, y) 500 * exp(-(x^2 + y^2)))
-dem <- tr_rast(m, ext = c(xmin = 0, ymin = 0, xmax = 1600, ymax = 1600), crs = "EPSG:3857")
+dem <- tr_raster(m, ext = c(xmin = 0, ymin = 0, xmax = 1600, ymax = 1600), crs = "EPSG:3857")
 slp <- tr_dem(dem, "slope")
-summary(tr_values(slp))
+summary(tr_read(slp))
 }

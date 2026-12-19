@@ -1,35 +1,37 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
 # SPDX-License-Identifier: MIT
 
-#' Crop and optionally Mask a Raster
+#' Clip a Raster to an Extent or Vector, Optionally Masking
 #'
-#' Crops a `terrio_rast` to an extent, snapped outward to the source grid as
-#' `gdal raster clip --bbox` does (the
-#' extent must lie within the raster), or a
-#' vector cutline (`terrio_vect`, `sf`, `SpatVector`, WKT/GeoJSON string) using
-#' lazy window reads. When `mask = TRUE` and `y` is a polygon vector, pixels
-#' outside the polygon(s) are set to nodata (`NA`). A raster with no nodata
-#' value keeps `0` there, as `gdalwarp -cutline` does.
+#' Clips a `terrio_rast` to an extent, snapped outward to the source grid as
+#' `gdal raster clip --bbox` does (the extent must lie within the raster), or
+#' to the bounds of a vector (`terrio_vect`, `sf`, `SpatVector`, WKT/GeoJSON
+#' string) as `gdal raster clip --geometry --only-bbox` does, using lazy window
+#' reads. With `mask = TRUE` and a polygon vector `y`, the raster is instead
+#' warped with the polygons as a cutline and cropped to them, as
+#' `gdalwarp -cutline -crop_to_cutline` does (see [tr_warp()]): pixels outside
+#' the polygon(s) become nodata, and a raster with no nodata value keeps `0`
+#' there.
 #'
 #' @param x A `terrio_rast`.
-#' @param y A named numeric extent `c(xmin = , ymin = , xmax = , ymax = )`, `terra::ext()`,
-#'   `sf::st_bbox()`, `terrio_ext`,
+#' @param y A named numeric extent `c(xmin = , ymin = , xmax = , ymax = )`,
+#'   `terra::ext()`, `sf::st_bbox()`, `terrio_bounds`,
 #'   `terrio_vect`, `terrio_rast` (uses its extent), `sf`, `SpatVector`, or
 #'   WKT/GeoJSON string. An `sf::st_bbox()` in another CRS than `x` is an
 #'   error.
-#' @param mask Logical; mask pixels outside vector polygons to nodata when
-#'   `TRUE`.
+#' @param mask Logical; when `TRUE`, set pixels outside the polygons in `y` to
+#'   nodata and crop to them. A raster with no nodata value keeps `0` there.
 #' @param all_touched Logical; include every pixel the polygons touch when
 #'   `mask = TRUE`. Not supported yet.
-#' @return A cropped (and optionally masked) `terrio_rast`.
+#' @return A clipped `terrio_rast`.
 #' @export
 #' @examples
-#' r <- tr_rast(matrix(seq_len(100), 10, 10, byrow = TRUE),
-#'              ext = c(xmin = 0, ymin = 0, xmax = 10, ymax = 10), crs = "EPSG:4326")
-#' poly <- tr_vect("POLYGON ((2 2, 8 2, 8 8, 2 8, 2 2))", crs = "EPSG:4326")
-#' rc <- tr_crop(r, poly, mask = TRUE)
+#' r <- tr_raster(matrix(seq_len(100), 10, 10, byrow = TRUE),
+#'                ext = c(xmin = 0, ymin = 0, xmax = 10, ymax = 10), crs = "EPSG:4326")
+#' poly <- tr_vector("POLYGON ((2 2, 8 2, 8 8, 2 8, 2 2))", crs = "EPSG:4326")
+#' rc <- tr_clip(r, poly, mask = TRUE)
 #' dim(rc)
-tr_crop <- function(x, y, mask = FALSE, all_touched = FALSE) {
+tr_clip <- function(x, y, mask = FALSE, all_touched = FALSE) {
   .check_bbox_crs(y, x)
   if (inherits(y, "terrio_rast") && !.same_crs(tr_crs(y), tr_crs(x))) {
     stop("`y`'s CRS differs from `x`'s; reproject it first, e.g. with `tr_warp()`.", call. = FALSE)
@@ -37,15 +39,19 @@ tr_crop <- function(x, y, mask = FALSE, all_touched = FALSE) {
   ext <- if (inherits(y, "terrio_rast")) .ext_internal(y) else .ext_terra_order(y)
   if (!is.null(ext)) {
     if (isTRUE(mask)) {
-      stop("`mask = TRUE` needs polygons for `y`; an extent or a raster only crops.", call. = FALSE)
+      stop("`mask = TRUE` needs polygons for `y`; an extent or a raster only clips.", call. = FALSE)
     }
     h <- .with_rast_io(x, function(rh) tr_crop_bbox_impl(rh, ext))
     return(.new_terrio_rast(h))
   }
-  v <- if (inherits(y, "terrio_vect")) y else tr_vect(y)
-  h <- .with_rast_io(x, function(rh) {
-    tr_crop_vect_impl(rh, .vect_handle(v), isTRUE(mask), isTRUE(all_touched))
-  })
+  v <- if (inherits(y, "terrio_vect")) y else tr_vector(y)
+  if (isTRUE(mask)) {
+    if (isTRUE(all_touched)) {
+      stop("`all_touched = TRUE` is not supported for cutline masks yet", call. = FALSE)
+    }
+    return(tr_warp(x, cutline = v, crop_to_cutline = TRUE))
+  }
+  h <- .with_rast_io(x, function(rh) tr_crop_vect_impl(rh, .vect_handle(v)))
   .new_terrio_rast(h)
 }
 
@@ -63,7 +69,7 @@ tr_crop <- function(x, y, mask = FALSE, all_touched = FALSE) {
 #'   `c(x = , y = )`.
 #' @param ext Optional target extent: a named numeric
 #'   `c(xmin = , ymin = , xmax = , ymax = )`, `terra::ext()`, `sf::st_bbox()` or
-#'   `terrio_ext`, in the destination CRS. An `sf::st_bbox()`'s own CRS is not
+#'   `terrio_bounds`, in the destination CRS. An `sf::st_bbox()`'s own CRS is not
 #'   used.
 #' @param size Optional output size in pixels, named
 #'   `c(width = , height = )`.
@@ -75,10 +81,15 @@ tr_crop <- function(x, y, mask = FALSE, all_touched = FALSE) {
 #'   `res`.
 #' @param src_crs Optional source CRS. It replaces the CRS `x` declares, as
 #'   `gdalwarp -s_srs` does.
+#' @param cutline Optional polygon vector (`terrio_vect`, `sf`, `SpatVector`,
+#'   WKT/GeoJSON string) outside of which pixels become nodata, as
+#'   `gdalwarp -cutline` does. A raster with no nodata value keeps `0` there.
+#' @param crop_to_cutline Logical; crop the output extent to the cutline, as
+#'   `gdalwarp -crop_to_cutline` does. Needs `cutline`.
 #' @return A warped `terrio_rast`.
 #' @export
 #' @examples
-#' r <- tr_rast(matrix(runif(64), 8, 8), ext = c(xmin = -100, ymin = 18, xmax = -98, ymax = 20),
+#' r <- tr_raster(matrix(runif(64), 8, 8), ext = c(xmin = -100, ymin = 18, xmax = -98, ymax = 20),
 #'              crs = "EPSG:4326")
 #' rw <- tr_warp(r, "EPSG:3857", resampling = "bilinear")
 #' tr_crs(rw)$epsg
@@ -90,11 +101,13 @@ tr_warp <- function(
     size = NULL,
     resampling = "nearest",
     target_aligned_pixels = FALSE,
-    src_crs = NULL) {
+    src_crs = NULL,
+    cutline = NULL,
+    crop_to_cutline = FALSE) {
   if (inherits(dst_crs, "terrio_rast")) {
     tmpl <- dst_crs
     dst_crs <- tr_crs(tmpl)$wkt
-    if (is.null(ext)) ext <- tr_ext(tmpl)
+    if (is.null(ext)) ext <- tr_bounds(tmpl)
     if (is.null(size) && is.null(res)) {
       d <- dim(tmpl)
       size <- c(width = d[2L], height = d[1L])
@@ -115,6 +128,7 @@ tr_warp <- function(
   }
   sz_vec <- if (is.null(size)) integer() else as.integer(.named_pair(size, c("width", "height"), "size"))
 
+  cut_h <- if (is.null(cutline)) NULL else .vect_handle(if (inherits(cutline, "terrio_vect")) cutline else tr_vector(cutline))
   h <- .with_rast_io(x, function(rh) {
     tr_warp_impl(
       rh,
@@ -124,7 +138,9 @@ tr_warp <- function(
       ext_vec,
       sz_vec,
       as.character(resampling)[1L],
-      isTRUE(target_aligned_pixels)
+      isTRUE(target_aligned_pixels),
+      isTRUE(crop_to_cutline),
+      cut_h
     )
   })
   .new_terrio_rast(h)
@@ -210,9 +226,9 @@ tr_transform_points <- function(x, src_crs, dst_crs) {
 #' @return A `data.frame` with one row per polygon zone.
 #' @export
 #' @examples
-#' r <- tr_rast(matrix(seq_len(16), 4, 4, byrow = TRUE),
+#' r <- tr_raster(matrix(seq_len(16), 4, 4, byrow = TRUE),
 #'              ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4), crs = "EPSG:4326")
-#' z <- tr_vect("POLYGON ((0.5 0.5, 3.5 0.5, 3.5 3.5, 0.5 3.5, 0.5 0.5))",
+#' z <- tr_vector("POLYGON ((0.5 0.5, 3.5 0.5, 3.5 3.5, 0.5 3.5, 0.5 0.5))",
 #'              crs = "EPSG:4326")
 #' tr_zonal_stats(z, r, stats = c("mean", "min", "max", "quantile_50"), fractional = TRUE)
 tr_zonal_stats <- function(
@@ -223,7 +239,7 @@ tr_zonal_stats <- function(
     fractional = FALSE,
     weights = NULL,
     bind = FALSE) {
-  zones <- if (inherits(x, "terrio_vect")) x else tr_vect(x)
+  zones <- if (inherits(x, "terrio_vect")) x else tr_vector(x)
   orig_cols <- names(zones)
   stats <- as.character(stats)
   lst <- .with_rast_io(y, function(rh) {
@@ -290,9 +306,9 @@ tr_zonal_stats <- function(
 #' @examples
 #' m <- outer(seq(-2, 2, length.out = 16), seq(-2, 2, length.out = 16),
 #'            function(x, y) 500 * exp(-(x^2 + y^2)))
-#' dem <- tr_rast(m, ext = c(xmin = 0, ymin = 0, xmax = 1600, ymax = 1600), crs = "EPSG:3857")
+#' dem <- tr_raster(m, ext = c(xmin = 0, ymin = 0, xmax = 1600, ymax = 1600), crs = "EPSG:3857")
 #' slp <- tr_dem(dem, "slope")
-#' summary(tr_values(slp))
+#' summary(tr_read(slp))
 tr_dem <- function(
     x,
     processing = c("hillshade", "slope", "aspect", "TRI", "TPI", "roughness"),

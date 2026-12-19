@@ -11,7 +11,7 @@ test_that("vector formats (FlatGeobuf, GeoPackage, GeoJSON, Shapefile) round-tri
     rank = 1:3,
     stringsAsFactors = FALSE
   )
-  v <- tr_vect(pts_df, crs = "EPSG:4326")
+  v <- tr_vector(pts_df, crs = "EPSG:4326")
   expect_s3_class(v, "terrio_vect")
   expect_identical(dim(v), c(3L, 4L))
   expect_identical(tr_crs(v)$epsg, 4326L)
@@ -19,7 +19,7 @@ test_that("vector formats (FlatGeobuf, GeoPackage, GeoJSON, Shapefile) round-tri
   for (ext_fmt in c(".fgb", ".gpkg", ".geojson", ".shp")) {
     tf <- tempfile(fileext = ext_fmt)
     tr_write(v, tf)
-    v2 <- tr_vect(tf)
+    v2 <- tr_vector(tf)
     expect_identical(dim(v2)[1L], 3L)
     df2 <- as.data.frame(v2)
     df2 <- df2[order(df2$rank), , drop = FALSE]
@@ -27,16 +27,16 @@ test_that("vector formats (FlatGeobuf, GeoPackage, GeoJSON, Shapefile) round-tri
     unlink(Sys.glob(paste0(tools::file_path_sans_ext(tf), ".*")))
   }
 
-  # Extent filters on a FlatGeobuf file, from a named extent or a `terrio_ext`
+  # Extent filters on a FlatGeobuf file, from a named extent or a `terrio_bounds`
   tf_fgb <- tempfile(fileext = ".fgb")
   on.exit(unlink(tf_fgb), add = TRUE)
   tr_write(v, tf_fgb, driver = "FlatGeobuf")
-  v_sub <- tr_vect(tf_fgb, ext = c(xmin = -100, ymin = 19, xmax = -98, ymax = 20))
+  v_sub <- tr_vector(tf_fgb, ext = c(xmin = -100, ymin = 19, xmax = -98, ymax = 20))
   expect_identical(dim(v_sub)[1L], 1L)
   expect_identical(as.data.frame(v_sub)$city, "CDMX")
 
-  poly_ext <- tr_ext(tr_vect("POLYGON ((-100 19, -98 19, -98 20, -100 20, -100 19))", crs = "EPSG:4326"))
-  v_sub2 <- tr_vect(tf_fgb, ext = poly_ext)
+  poly_ext <- tr_bounds(tr_vector("POLYGON ((-100 19, -98 19, -98 20, -100 20, -100 19))", crs = "EPSG:4326"))
+  v_sub2 <- tr_vector(tf_fgb, ext = poly_ext)
   expect_identical(as.data.frame(v_sub2)$city, "CDMX")
 })
 
@@ -44,19 +44,19 @@ test_that("as_terra S3 generic round-trips rasters/vectors and preserves disk CR
   skip_if_not_installed("terra")
 
   m <- matrix(as.double(1:16), 4, 4, byrow = TRUE)
-  r <- tr_rast(m, ext = c(xmin = -100, ymin = 18, xmax = -96, ymax = 22), crs = "EPSG:4326", names = "band_a")
+  r <- tr_raster(m, ext = c(xmin = -100, ymin = 18, xmax = -96, ymax = 22), crs = "EPSG:4326", names = "band_a")
   sr <- as_terra(r)
   expect_s4_class(sr, "SpatRaster")
   expect_identical(names(sr), "band_a")
   r2 <- as_terrio(sr)
-  expect_equal(as.matrix(r2, wide = TRUE), m)
+  expect_equal(as.matrix(r2), m)
 
-  # Disk fast-path must preserve in-session `tr_crs<-` and `names<-` overrides
+  # Disk fast-path must preserve in-session `tr_assign_crs()` and `names<-` overrides
   tf_tif <- tempfile(fileext = ".tif")
   on.exit(unlink(tf_tif), add = TRUE)
   tr_write(r, tf_tif)
-  r_disk <- tr_rast(tf_tif)
-  tr_crs(r_disk) <- "EPSG:3857"
+  r_disk <- tr_raster(tf_tif)
+  r_disk <- tr_assign_crs(r_disk, "EPSG:3857")
   names(r_disk) <- "elev_override"
   sr_disk <- as_terra(r_disk)
   expect_identical(names(sr_disk), "elev_override")
@@ -64,8 +64,8 @@ test_that("as_terra S3 generic round-trips rasters/vectors and preserves disk CR
   expect_equal(matrix(terra::values(sr_disk), nrow = 4, ncol = 4, byrow = TRUE), m)
 
   # Eager raster must convert from in-memory handle, not reopen a replaced file
-  r_eager <- tr_rast(tf_tif, lazy = FALSE)
-  tr_write(tr_rast(m * 10, ext = c(xmin = -100, ymin = 18, xmax = -96, ymax = 22), crs = "EPSG:4326"), tf_tif, overwrite = TRUE)
+  r_eager <- tr_raster(tf_tif, lazy = FALSE)
+  tr_write(tr_raster(m * 10, ext = c(xmin = -100, ymin = 18, xmax = -96, ymax = 22), crs = "EPSG:4326"), tf_tif, overwrite = TRUE)
   expect_equal(matrix(terra::values(as_terra(r_eager)), nrow = 4, ncol = 4, byrow = TRUE), m)
 
   # Multi-source SpatRaster and NAflag override fall back to values cleanly
@@ -78,15 +78,15 @@ test_that("as_terra S3 generic round-trips rasters/vectors and preserves disk CR
   sr_na <- terra::rast(tf_tif2)
   terra::NAflag(sr_na) <- 1
   r_na <- as_terrio(sr_na)
-  expect_true(is.na(tr_values(r_na)[1L]))
+  expect_true(is.na(as.numeric(tr_read(r_na))[1L]))
 
-  vp <- tr_vect(data.frame(x = c(-99, -98), y = c(19, 20), val = c(1.5, 2.5)), crs = "EPSG:4326")
+  vp <- tr_vector(data.frame(x = c(-99, -98), y = c(19, 20), val = c(1.5, 2.5)), crs = "EPSG:4326")
   sv <- as_terra(vp)
   expect_s4_class(sv, "SpatVector")
   expect_equal(unname(terra::crds(sv)), cbind(c(-99, -98), c(19, 20)))
   vp2 <- as_terrio(sv)
   expect_equal(as.data.frame(vp2)$val, c(1.5, 2.5))
-  expect_identical(as.data.frame(vp2, geom = "wkt")$geometry, c("POINT (-99 19)", "POINT (-98 20)"))
+  expect_identical(as.data.frame(vp2, geometry = "wkt")$geometry, c("POINT (-99 19)", "POINT (-98 20)"))
 
   expect_error(as_terra(structure(list(), class = "unknown_cls")), "not defined")
 })
@@ -94,21 +94,21 @@ test_that("as_terra S3 generic round-trips rasters/vectors and preserves disk CR
 test_that("as_sf S3 generic round-trips vector geometries, attributes, CRS, and sf::st_bbox filters", {
   skip_if_not_installed("sf")
 
-  vp <- tr_vect(data.frame(x = c(-99, -98), y = c(19, 20), name = c("a", "b")), crs = "EPSG:4326")
+  vp <- tr_vector(data.frame(x = c(-99, -98), y = c(19, 20), name = c("a", "b")), crs = "EPSG:4326")
   sfo <- as_sf(vp)
   expect_s3_class(sfo, "sf")
   expect_identical(sf::st_crs(sfo)$epsg, 4326L)
   expect_equal(unname(sf::st_coordinates(sfo)[, c("X", "Y")]), cbind(c(-99, -98), c(19, 20)))
   vp_back <- as_terrio(sfo)
   expect_identical(as.data.frame(vp_back)$name, c("a", "b"))
-  expect_identical(as.data.frame(vp_back, geom = "wkt")$geometry, c("POINT (-99 19)", "POINT (-98 20)"))
+  expect_identical(as.data.frame(vp_back, geometry = "wkt")$geometry, c("POINT (-99 19)", "POINT (-98 20)"))
 
-  # `tr_vect(ext = ...)` also accepts an `sf::st_bbox` object directly
+  # `tr_vector(ext = ...)` also accepts an `sf::st_bbox` object directly
   tf_fgb <- tempfile(fileext = ".fgb")
   on.exit(unlink(tf_fgb), add = TRUE)
   tr_write(vp, tf_fgb)
   bb_sf <- sf::st_bbox(c(xmin = -99.5, ymin = 18.5, xmax = -98.5, ymax = 19.5), crs = sf::st_crs(4326))
-  v_filtered <- tr_vect(tf_fgb, ext = bb_sf)
+  v_filtered <- tr_vector(tf_fgb, ext = bb_sf)
   expect_identical(as.data.frame(v_filtered)$name, "a")
 
   expect_error(as_sf(structure(list(), class = "unknown_cls")), "not defined")
@@ -116,7 +116,7 @@ test_that("as_sf S3 generic round-trips vector geometries, attributes, CRS, and 
 
 test_that("Date attributes round-trip across GeoPackage, GeoJSON, and Shapefile", {
   d_vals <- as.Date(c("2024-01-15", "2025-06-30"))
-  v_date <- tr_vect(
+  v_date <- tr_vector(
     data.frame(x = c(-99, -98), y = c(19, 20), recorded = d_vals),
     crs = "EPSG:4326"
   )
@@ -124,26 +124,26 @@ test_that("Date attributes round-trip across GeoPackage, GeoJSON, and Shapefile"
     tf <- tempfile(fileext = ext)
     on.exit(unlink(c(tf, paste0(tools::file_path_sans_ext(tf), ".", c("shx", "dbf", "prj", "cpg")))), add = TRUE)
     tr_write(v_date, tf)
-    v_back <- tr_vect(tf)
+    v_back <- tr_vector(tf)
     got <- as.data.frame(v_back)$recorded
     expect_equal(as.Date(got), d_vals, info = ext)
   }
 })
 
-test_that("tr_vect point data.frames build points in core and preserve null geometries", {
+test_that("tr_vector point data.frames build points in core and preserve null geometries", {
   pts <- data.frame(
     x = c(1, NA_real_, NaN, 3),
     y = c(2, 4, 5, NA_real_),
     label = c("a", "b", "c", "d"),
     stringsAsFactors = FALSE
   )
-  v <- tr_vect(pts, crs = "EPSG:4326")
+  v <- tr_vector(pts, crs = "EPSG:4326")
   expect_s3_class(v, "terrio_vect")
   expect_identical(dim(v), c(4L, 1L))
-  wkt <- as.data.frame(v, geom = "wkt")$geometry
+  wkt <- as.data.frame(v, geometry = "wkt")$geometry
   expect_identical(is.na(wkt), c(FALSE, TRUE, TRUE, TRUE))
   expect_identical(wkt[1L], "POINT (1 2)")
-  expect_true(all(is.finite(as.numeric(tr_ext(v)))))
+  expect_true(all(is.finite(as.numeric(tr_bounds(v)))))
   expect_identical(as.data.frame(v)$label, c("a", "b", "c", "d"))
   if (requireNamespace("sf", quietly = TRUE)) {
     s <- as_sf(v)
@@ -155,7 +155,7 @@ test_that("tr_vect point data.frames build points in core and preserve null geom
 
 test_that("[.terrio_vect subsets columns natively and preserves Date fields", {
   d_vals <- as.Date(c("2024-01-15", "2025-06-30", NA))
-  v <- tr_vect(
+  v <- tr_vector(
     data.frame(
       x = c(-99, -98, -97),
       y = c(19, 20, 21),
@@ -203,14 +203,14 @@ test_that("[.terrio_vect subsets columns natively and preserves Date fields", {
 })
 
 test_that("inline WKT is recognised as core recognises it", {
-  v <- tr_vect("POINTZ (1 2 3)", crs = "EPSG:4326")
+  v <- tr_vector("POINTZ (1 2 3)", crs = "EPSG:4326")
   expect_identical(dim(v)[1L], 1L)
-  expect_error(tr_vect("POINTS_OF_INTEREST.gpkg"))
+  expect_error(tr_vector("POINTS_OF_INTEREST.gpkg"))
 })
 
 test_that("features without a geometry become empty in as_sf() and are refused by as_terra()", {
-  v <- tr_vect(c("POINT (1 2)", NA), attrs = data.frame(id = 1:2), crs = "EPSG:4326")
-  expect_identical(is.na(as.data.frame(v, geom = "wkt")$geometry), c(FALSE, TRUE))
+  v <- tr_vector(c("POINT (1 2)", NA), attrs = data.frame(id = 1:2), crs = "EPSG:4326")
+  expect_identical(is.na(as.data.frame(v, geometry = "wkt")$geometry), c(FALSE, TRUE))
   if (requireNamespace("sf", quietly = TRUE)) {
     s <- as_sf(v)
     expect_identical(nrow(s), 2L)
@@ -223,10 +223,29 @@ test_that("features without a geometry become empty in as_sf() and are refused b
 })
 
 test_that("crs is refused for an existing terrio_vect and POSIXlt attributes are written as text", {
-  v <- tr_vect("POINT (1 2)", crs = "EPSG:4326")
-  expect_error(tr_vect(v, crs = "EPSG:3857"), "tr_crs<-")
+  v <- tr_vector("POINT (1 2)", crs = "EPSG:4326")
+  expect_error(tr_vector(v, crs = "EPSG:3857"), "tr_assign_crs")
   d <- data.frame(x = 1, y = 2)
   d$timestamp <- as.POSIXlt("2024-01-01 12:00:00", tz = "UTC")
-  vd <- tr_vect(d, crs = "EPSG:4326")
+  vd <- tr_vector(d, crs = "EPSG:4326")
   expect_identical(as.data.frame(vd)$timestamp, "2024-01-01 12:00:00")
+})
+
+test_that("as.data.frame(geometry =) adds a wkt column only on request", {
+  v <- tr_vector(data.frame(x = 1, y = 2, a = "p"), crs = "EPSG:4326")
+  expect_false("geometry" %in% names(as.data.frame(v)))
+  expect_false("geometry" %in% names(as.data.frame(v, geometry = "none")))
+  expect_identical(as.data.frame(v, geometry = "wkt")$geometry, "POINT (1 2)")
+})
+
+test_that("as_terrio() of a file-backed SpatRaster with a reassigned CRS keeps that CRS", {
+  skip_if_not_installed("terra")
+  path <- tempfile(fileext = ".tif")
+  r <- tr_raster(matrix(1:4, 2, 2), ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:4326")
+  tr_write(r, path)
+  sr <- terra::rast(path)
+  terra::crs(sr) <- "EPSG:3857"
+  out <- as_terrio(sr)
+  expect_s3_class(out, "terrio_rast")
+  expect_identical(tr_crs(out)$epsg, 3857L)
 })

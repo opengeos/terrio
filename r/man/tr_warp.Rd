@@ -12,7 +12,9 @@ tr_warp(
   size = NULL,
   resampling = "nearest",
   target_aligned_pixels = FALSE,
-  src_crs = NULL
+  src_crs = NULL,
+  cutline = NULL,
+  crop_to_cutline = FALSE
 )
 }
 \arguments{
@@ -26,7 +28,7 @@ template \code{terrio_rast} from which the CRS, \code{ext} and \code{size} are t
 
 \item{ext}{Optional target extent: a named numeric
 \code{c(xmin = , ymin = , xmax = , ymax = )}, \code{terra::ext()}, \code{sf::st_bbox()} or
-\code{terrio_ext}, in the destination CRS. An \code{sf::st_bbox()}'s own CRS is not
+\code{terrio_bounds}, in the destination CRS. An \code{sf::st_bbox()}'s own CRS is not
 used.}
 
 \item{size}{Optional output size in pixels, named
@@ -42,6 +44,13 @@ used.}
 
 \item{src_crs}{Optional source CRS. It replaces the CRS \code{x} declares, as
 \code{gdalwarp -s_srs} does.}
+
+\item{cutline}{Optional polygon vector (\code{terrio_vect}, \code{sf}, \code{SpatVector},
+WKT/GeoJSON string) outside of which pixels become nodata, as
+\code{gdalwarp -cutline} does. A raster with no nodata value keeps \code{0} there.}
+
+\item{crop_to_cutline}{Logical; crop the output extent to the cutline, as
+\code{gdalwarp -crop_to_cutline} does. Needs \code{cutline}.}
 }
 \value{
 A warped \code{terrio_rast}.
@@ -53,7 +62,7 @@ using pure-Rust \code{terrio-crs} (matching GDAL 3.13.3 transformations without
 \code{libproj} or \code{libgdal}).
 }
 \examples{
-r <- tr_rast(matrix(runif(64), 8, 8), ext = c(xmin = -100, ymin = 18, xmax = -98, ymax = 20),
+r <- tr_raster(matrix(runif(64), 8, 8), ext = c(xmin = -100, ymin = 18, xmax = -98, ymax = 20),
              crs = "EPSG:4326")
 rw <- tr_warp(r, "EPSG:3857", resampling = "bilinear")
 tr_crs(rw)$epsg

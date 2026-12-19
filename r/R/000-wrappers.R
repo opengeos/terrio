@@ -44,10 +44,10 @@ NULL
 }
 
 
-`tr_crop_vect_impl` <- function(`r`, `v`, `mask`, `all_touched`) {
+`tr_crop_vect_impl` <- function(`r`, `v`) {
   `r` <- .savvy_extract_ptr(`r`, "terrio::TrRast")
   `v` <- .savvy_extract_ptr(`v`, "terrio::TrVect")
-  .savvy_wrap_TrRast(.Call(savvy_tr_crop_vect_impl__impl, `r`, `v`, `mask`, `all_touched`))
+  .savvy_wrap_TrRast(.Call(savvy_tr_crop_vect_impl__impl, `r`, `v`))
 }
 
 
@@ -102,9 +102,10 @@ NULL
 }
 
 
-`tr_warp_impl` <- function(`r`, `dst_crs`, `src_crs`, `res`, `extent`, `size`, `resampling`, `target_aligned_pixels`) {
+`tr_warp_impl` <- function(`r`, `dst_crs`, `src_crs`, `res`, `extent`, `size`, `resampling`, `target_aligned_pixels`, `crop_to_cutline`, `cutline` = NULL) {
   `r` <- .savvy_extract_ptr(`r`, "terrio::TrRast")
-  .savvy_wrap_TrRast(.Call(savvy_tr_warp_impl__impl, `r`, `dst_crs`, `src_crs`, `res`, `extent`, `size`, `resampling`, `target_aligned_pixels`))
+  `cutline` <- .savvy_extract_ptr(`cutline`, "terrio::TrVect")
+  .savvy_wrap_TrRast(.Call(savvy_tr_warp_impl__impl, `r`, `dst_crs`, `src_crs`, `res`, `extent`, `size`, `resampling`, `target_aligned_pixels`, `crop_to_cutline`, `cutline`))
 }
 
 
