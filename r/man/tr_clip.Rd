@@ -16,7 +16,7 @@ WKT/GeoJSON string. An \code{sf::st_bbox()} in another CRS than \code{x} is an
 error.}
 
 \item{mask}{Logical; when \code{TRUE}, set pixels outside the polygons in \code{y} to
-nodata and crop to them.}
+nodata and crop to them. A raster with no nodata value keeps \code{0} there.}
 
 \item{all_touched}{Logical; include every pixel the polygons touch when
 \code{mask = TRUE}. Not supported yet.}

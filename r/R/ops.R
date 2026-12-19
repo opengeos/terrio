@@ -20,7 +20,7 @@
 #'   WKT/GeoJSON string. An `sf::st_bbox()` in another CRS than `x` is an
 #'   error.
 #' @param mask Logical; when `TRUE`, set pixels outside the polygons in `y` to
-#'   nodata and crop to them.
+#'   nodata and crop to them. A raster with no nodata value keeps `0` there.
 #' @param all_touched Logical; include every pixel the polygons touch when
 #'   `mask = TRUE`. Not supported yet.
 #' @return A clipped `terrio_rast`.
