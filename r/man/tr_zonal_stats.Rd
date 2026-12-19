@@ -46,9 +46,9 @@ and Python's \code{terrio.zonal_stats()} do. By default a pixel belongs to a zon
 when its centre is inside the polygon.
 }
 \examples{
-r <- tr_rast(matrix(seq_len(16), 4, 4, byrow = TRUE),
+r <- tr_raster(matrix(seq_len(16), 4, 4, byrow = TRUE),
              ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4), crs = "EPSG:4326")
-z <- tr_vect("POLYGON ((0.5 0.5, 3.5 0.5, 3.5 3.5, 0.5 3.5, 0.5 0.5))",
+z <- tr_vector("POLYGON ((0.5 0.5, 3.5 0.5, 3.5 3.5, 0.5 3.5, 0.5 0.5))",
              crs = "EPSG:4326")
 tr_zonal_stats(z, r, stats = c("mean", "min", "max", "quantile_50"), fractional = TRUE)
 }

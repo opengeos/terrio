@@ -17,6 +17,6 @@ Lists the layer names of a vector file or \code{terrio_vect}, as Python's
 \code{terrio.list_layers()} does.
 }
 \examples{
-v <- tr_vect("POINT (-99.13 19.43)", crs = "EPSG:4326")
+v <- tr_vector("POINT (-99.13 19.43)", crs = "EPSG:4326")
 tr_list_layers(v)
 }
