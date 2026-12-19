@@ -298,6 +298,13 @@ impl SpatialRef {
         initialize();
         terrio_crs::SpatialRef::parse(s).map(Into::into).map_err(Into::into)
     }
+    /// Parses a CRS definition (literal or regular file) and returns both the parsed CRS and the
+    /// effective literal definition text (the file's contents when read from a file).
+    #[doc(hidden)]
+    pub fn parse_with_definition(s: &str) -> Result<(Self, String)> {
+        initialize();
+        terrio_crs::SpatialRef::parse_with_definition(s).map(|(crs, def)| (crs.into(), def)).map_err(Into::into)
+    }
     /// Parses a literal CRS definition without opening local files named by external metadata.
     pub fn parse_literal(s: &str) -> Result<Self> {
         initialize();
@@ -485,6 +492,27 @@ impl SpatialRef {
     /// vertical CRS), a geographic 3D or a geocentric CRS.
     pub fn has_height(&self) -> bool {
         self.as_core().has_height()
+    }
+    /// The unit and direction of the CRS's gravity-related height (or depth) axis: that of a
+    /// vertical CRS, or of a compound CRS's vertical CRS, as PROJ 9.9.0 reads
+    /// `proj_crs_get_sub_crs(crs, 1)` (see the standalone engine's `SpatialRef::vertical_axis`).
+    ///
+    /// `None` for a CRS without a vertical CRS (2D CRSs, and geographic 3D or geocentric CRSs
+    /// whose heights are ellipsoidal rather than gravity-related).
+    ///
+    /// ```
+    /// use terrio::crs::SpatialRef;
+    ///
+    /// let axis = SpatialRef::parse("EPSG:4326+6360")?.vertical_axis().unwrap();
+    /// assert_eq!((axis.epsg, axis.down), (Some(6360), false));
+    /// assert!((axis.to_meter - 1200.0 / 3937.0).abs() < 1e-15);
+    /// assert!(SpatialRef::from_epsg(5715)?.vertical_axis().unwrap().down);
+    /// assert_eq!(SpatialRef::from_epsg(4979)?.vertical_axis(), None);
+    /// # Ok::<(), terrio::Error>(())
+    /// ```
+    pub fn vertical_axis(&self) -> Option<VerticalAxis> {
+        initialize();
+        self.as_core().vertical_axis()
     }
     /// Whether this is a rotated-pole grid (PROJ's `+proj=ob_tran`, CF's
     /// `rotated_latitude_longitude`): its coordinates are in degrees but are not longitudes and
@@ -723,9 +751,10 @@ pub use terrio_crs::CoordinateOperation;
 /// see [`SpatialRef::from_geokeys`] and [`SpatialRef::to_geokeys`].
 pub use terrio_crs::geokeys;
 pub use terrio_crs::{AUTHORITIES, CrsEntry, CrsKind, CrsQuery, EPSG_VERSION, check_authorities};
-/// The order of a CRS's first two axes and the parameters of its conversion: see
-/// [`SpatialRef::axis_order`] and [`SpatialRef::projection_params`].
-pub use terrio_crs::{AxisInfo, AxisOrder, ProjParams};
+/// The order of a CRS's first two axes, the vertical axis of a vertical or compound CRS, and the
+/// parameters of its conversion: see [`SpatialRef::axis_order`], [`SpatialRef::vertical_axis`]
+/// and [`SpatialRef::projection_params`].
+pub use terrio_crs::{AxisInfo, AxisOrder, ProjParams, VerticalAxis};
 
 /// Recognized boolean PROJ parameters, normalized by the shared CRS parser.
 pub fn proj_boolean_parameters(definition: &str) -> Result<Vec<(String, bool)>> {
@@ -1215,5 +1244,83 @@ mod summary_tests {
     fn summary_of_proj4_with_embedded_nul_ends_at_it() {
         let crs = SpatialRef { epsg: None, wkt: None, proj4: Some("+proj=longlat +datum=WGS84\0 +no_defs".into()), esri: None };
         assert_eq!(crs.summary(None).proj4.as_deref(), Some("+proj=longlat +datum=WGS84"));
+    }
+}
+
+#[cfg(test)]
+mod vertical_axis_tests {
+    use super::{AxisOrder, SpatialRef, VerticalAxis};
+
+    const FT_US: f64 = 0.30480060960121924;
+    const FT: f64 = 0.3048;
+
+    fn assert_vertical_axis(crs: &SpatialRef, want_epsg: Option<u32>, want_to_meter: f64, want_down: bool, label: &str) {
+        let VerticalAxis { epsg, to_meter, down, .. } = crs.vertical_axis().unwrap_or_else(|| panic!("{label}: missing vertical axis"));
+        assert_eq!(epsg, want_epsg, "{label}: epsg");
+        assert!((to_meter - want_to_meter).abs() <= 1e-12 * want_to_meter, "{label}: to_meter {to_meter} vs {want_to_meter}");
+        assert_eq!(down, want_down, "{label}: down");
+    }
+
+    #[test]
+    fn vertical_and_compound_codes_expose_vertical_axis() {
+        let cases = [
+            ("EPSG:7405", Some(5701), 1.0, false),
+            ("EPSG:4326+6360", Some(6360), FT_US, false),
+            ("EPSG:2263+6358", Some(6358), FT_US, true),
+            ("EPSG:8228", Some(8228), FT, false),
+            ("EPSG:5715", Some(5715), 1.0, true),
+            ("EPSG:5773", Some(5773), 1.0, false),
+        ];
+        for (spec, epsg, to_meter, down) in cases {
+            let crs = SpatialRef::parse(spec).unwrap();
+            assert_vertical_axis(&crs, epsg, to_meter, down, spec);
+        }
+        let compound = SpatialRef::compound(4326, 6360).unwrap();
+        assert_vertical_axis(&compound, Some(6360), FT_US, false, "SpatialRef::compound(4326, 6360)");
+    }
+
+    #[test]
+    fn non_vertical_and_ellipsoidal_crss_have_no_vertical_axis() {
+        for spec in ["EPSG:4326", "EPSG:32631", "EPSG:4979", "EPSG:4978"] {
+            let crs = SpatialRef::parse(spec).unwrap();
+            assert_eq!(crs.vertical_axis(), None, "{spec}");
+        }
+        assert_eq!(SpatialRef::default().vertical_axis(), None);
+        assert!(SpatialRef::from_epsg(4979).unwrap().has_height());
+        assert!(SpatialRef::from_epsg(4978).unwrap().has_height());
+    }
+
+    #[test]
+    fn proj_string_beside_vertical_wkt_keeps_proj_precedence() {
+        let crs = SpatialRef {
+            epsg: None,
+            wkt: Some(r#"VERT_CS["custom depth",VERT_DATUM["d",2005],UNIT["foot",0.3048],AXIS["Depth",DOWN]]"#.into()),
+            proj4: Some("+proj=longlat +datum=WGS84 +geoidgrids=egm96_15.gtx +vunits=us-ft +type=crs".into()),
+            esri: None,
+        };
+        assert_vertical_axis(&crs, None, FT_US, false, "proj4 beside vertical WKT");
+        assert_eq!(crs.axis_order(), AxisOrder::EastNorth);
+        assert_eq!(crs.body(), Some("Earth"));
+
+        let mut coded = SpatialRef::from_epsg(5715).unwrap();
+        coded.proj4 = Some("+proj=longlat +datum=WGS84".into());
+        assert_eq!(coded.vertical_axis(), None);
+        assert_eq!(coded.axis_order(), AxisOrder::EastNorth);
+        assert_eq!(coded.body(), Some("Earth"));
+    }
+
+    #[test]
+    fn raster_and_vector_layer_crs_round_trips_preserve_vertical_axis() {
+        let compound = SpatialRef::parse("EPSG:2263+6358").unwrap();
+        let raster_back = SpatialRef::from_raster_crs(&compound.to_crs_info());
+        assert_vertical_axis(&raster_back, Some(6358), FT_US, true, "raster CRS round-trip");
+
+        let mut layer = crate::vector::Layer::new("elevations");
+        compound.apply_to_layer(&mut layer);
+        let layer_back = SpatialRef::from_layer(&layer);
+        assert_vertical_axis(&layer_back, Some(6358), FT_US, true, "vector layer CRS round-trip");
+
+        let projjson_back = SpatialRef::from_projjson(&compound.to_projjson().unwrap()).unwrap();
+        assert_vertical_axis(&projjson_back, Some(6358), FT_US, true, "PROJJSON round-trip");
     }
 }

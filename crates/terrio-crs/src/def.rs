@@ -2456,7 +2456,7 @@ pub(crate) fn vertical_from_wkt(w: &str) -> Option<Vertical> {
     if let Some(v) = code.and_then(Vertical::from_epsg) {
         return Some(v);
     }
-    let (to_meter, down) = super::vertical_axis(w)?;
+    let (to_meter, down) = super::vertical_unit_and_direction(w)?;
     Some(match grids {
         // Its own grids, in its direction (a depth CRS's, by `AXIS` or ESRI's `Direction`).
         Some(g) => Vertical { down, ..Vertical::from_geoid_grids(&g, to_meter) },
@@ -2475,7 +2475,7 @@ pub(crate) fn vertical_code(w: &str) -> Option<u32> {
 
 /// [`vertical_code`] of a WKT whose vertical datum has no geoid grids, and its parse.
 fn code_of(w: &str, root: Option<&wkt1::Node>) -> Option<u32> {
-    let (to_meter, down) = super::vertical_axis(w)?;
+    let (to_meter, down) = super::vertical_unit_and_direction(w)?;
     let fits = |code: u32| epsg::vertical(code).is_some_and(|r| (to_meter - r.to_meter).abs() <= 1e-9 * r.to_meter && down == r.down);
     if let Some(code) = super::declared_epsg(w) {
         return fits(code).then_some(code);

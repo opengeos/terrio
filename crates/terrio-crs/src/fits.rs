@@ -360,7 +360,7 @@ fn compound_vertical_fits(v: &str, theirs: &Def) -> bool {
     if crate::declared_epsg(v).is_some_and(|c| their_vertical.code.is_some_and(|t| t != c)) && !same_vertical_datum() {
         return false;
     }
-    let Some((to_meter, down)) = crate::vertical_axis(v) else { return false };
+    let Some((to_meter, down)) = crate::vertical_unit_and_direction(v) else { return false };
     !((to_meter - their_vertical.to_meter).abs() > 1e-9 * their_vertical.to_meter || down != their_vertical.down)
 }
 

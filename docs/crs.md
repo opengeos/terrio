@@ -1534,11 +1534,12 @@ method, linear unit and projection parameters, and read back as the CRS. Known d
 - Miller on the authalic sphere (`+R_A`) is written as an ESRI PE citation, where GDAL writes the
   method.
 
-### Axis order, conversion parameters and body
+### Axis order, conversion parameters, vertical axis and body
 
-Four accessors describe a CRS as PROJ 9.9.0 reads it, for programs that show CRS details or
+Five accessors describe a CRS as PROJ 9.9.0 reads it, for programs that show CRS details or
 choose map behaviour from them: `terrio_crs::SpatialRef` and `terrio::crs::SpatialRef` in Rust,
-and the `Axis order`, `Body` and `Method` lines of `terrio crs CRS` (and its MCP tool).
+and the `Axis order`, `Body`, `Method` and `Vertical axis` lines (and `--json` output) of
+`terrio crs CRS` (and its MCP tool).
 
 - `axis_order()` gives `AxisOrder::EastNorth`, `NorthEast`, `Other` or `Unknown` (a CRS terrio
   can't read, or an EPSG code it reads only through wbprojection, whose WKT has no axes), the
@@ -1577,6 +1578,10 @@ and the `Axis order`, `Body` and `Method` lines of `terrio crs CRS` (and its MCP
   (`+R=3396190` is on Mars). It gives `None` for an ellipsoid that matches no body, or bodies of
   several names (PROJ's `Non-Earth body`), and for a vertical CRS (EPSG:5773), which has no
   ellipsoid. `is_earth()` is `body() == Some("Earth")`.
+- `vertical_axis()` gives a vertical or compound CRS's gravity-related height (or depth) axis:
+  its vertical CRS EPSG code when known, `to_meter` (metres per unit), and `down` (`true` for
+  depths such as EPSG:5715). Returns `None` for 2D, geographic 3D (ellipsoidal height) and
+  geocentric CRSs.
 
 `tests/crs_accessors.rs` compares them with PROJ 9.9.0 (pyproj 3.8.0) on 777 CRSs, frozen by
 `scripts/gen_crs_accessors.py`:

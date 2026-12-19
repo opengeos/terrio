@@ -312,14 +312,19 @@ terrio formats [--json]
 ## crs
 
 ```sh
-terrio crs CRS [--wkt | --projjson | --proj4 | --proj4-gdal | --wkt1-strict]
+terrio crs CRS [--wkt] [--json]
+terrio crs CRS [--projjson | --proj4 | --proj4-gdal | --wkt1-strict]
 terrio crs SRC --to DST [--s_coord_epoch YEAR] [--t_coord_epoch YEAR] X Y [X Y ...]
 echo "X Y [Z [T]]" | terrio crs SRC --to DST [--s_coord_epoch YEAR] [--t_coord_epoch YEAR]
 ```
 
 As `gdaltransform`: lines of standard input with a height transform it too, with a time (a decimal
 year) use it for time-dependent transformations, and a point that cannot be transformed prints
-`transformation failed.`. Datum shift grids and geoid models are used when they can be found (see
+`transformation failed.`. Without `--to`, prints the CRS's label, name, geographic/geocentric flags,
+axis order, body, conversion parameters and, for a vertical or compound CRS, its vertical axis (name,
+EPSG code when known, direction, unit and metres per unit). `--json` prints that description as a JSON
+object (including `axes`, `vertical_axis` for vertical or compound CRSs, and `wkt` when `--wkt` is also
+given). Datum shift grids and geoid models are used when they can be found (see
 [Coordinate Systems](crs.md#datum-shift-grids)). `--projjson` prints only the CRS as PROJJSON, so that
 `terrio crs CRS --projjson > crs.json` writes a PROJJSON file (see
 [Writing PROJJSON](crs.md#writing-projjson)); it cannot be combined with `--to` or `--wkt`.
