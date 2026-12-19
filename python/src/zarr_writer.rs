@@ -131,6 +131,24 @@ impl PyZarrWriter {
         Ok(Self { inner, data_type })
     }
 
+    /// Opens an existing local Zarr store as `open` does, grown by `bands` along its band
+    /// dimension: write the blocks of the new bands, then call `finish`, which writes the new
+    /// shape. Readers see the store as it was until then.
+    ///
+    /// Args:
+    ///     path: The store's path.
+    ///     bands: The number of bands to append (more than 0).
+    ///
+    /// Raises:
+    ///     TerrioError: If `open` refuses the store, its array has no band dimension, or it has a
+    ///         coordinate array for its bands or consolidated metadata of Zarr v3.
+    #[staticmethod]
+    fn append(py: Python<'_>, path: &str, bands: usize) -> PyResult<Self> {
+        let inner = py.detach_result(|| terrio::ZarrWriter::append(path, bands)).py()?;
+        let data_type = inner.data_type();
+        Ok(Self { inner, data_type })
+    }
+
     /// The Zarr format of the store: 2 or 3.
     #[getter]
     fn zarr_format(&self) -> u8 {
