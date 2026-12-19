@@ -332,21 +332,23 @@ fn crs_json_reports_vertical_axis_axes_and_conflicts() {
     assert_eq!(geocent["has_height"], true);
     assert!(geocent.get("vertical_axis").is_none());
 
-    let crs84 = parse_json(&["crs", "OGC:CRS84", "--json"]);
-    assert_eq!(crs84["geographic"], true);
-    assert_eq!(crs84["has_height"], false);
-    assert_eq!(crs84["axis_order"], "east, north");
-    assert!(crs84.get("vertical_axis").is_none());
-    assert_eq!(crs84["axes"][0]["abbrev"], "Lon");
-    assert_eq!(crs84["axes"][1]["abbrev"], "Lat");
-
-    // Definition read from a file retains OGC:CRS84 longitude-first axes and axis_order in JSON.
+    // Both formats retain CRS84's longitude-first order for literal and file inputs.
     let crs84_file = dir.path().join("crs84.txt");
     std::fs::write(&crs84_file, "OGC:CRS84\n").unwrap();
-    let crs84_from_file = parse_json(&["crs", crs84_file.to_str().unwrap(), "--json"]);
-    assert_eq!(crs84_from_file["axis_order"], "east, north");
-    assert_eq!(crs84_from_file["axes"][0]["abbrev"], "Lon");
-    assert_eq!(crs84_from_file["axes"][1]["abbrev"], "Lat");
+    for crs in ["OGC:CRS84", crs84_file.to_str().unwrap()] {
+        let output = run(&["crs", crs], dir.path());
+        assert!(output.status.success(), "{crs}: {}", String::from_utf8_lossy(&output.stderr));
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.lines().any(|line| line == "Axis order: east, north"), "{crs}: {text}");
+
+        let crs84 = parse_json(&["crs", crs, "--json"]);
+        assert_eq!(crs84["geographic"], true);
+        assert_eq!(crs84["has_height"], false);
+        assert_eq!(crs84["axis_order"], "east, north", "{crs}");
+        assert!(crs84.get("vertical_axis").is_none());
+        assert_eq!(crs84["axes"][0]["abbrev"], "Lon");
+        assert_eq!(crs84["axes"][1]["abbrev"], "Lat");
+    }
 
     // `--json` conflicts with single-format exports and coordinate transformations.
     for bad in [

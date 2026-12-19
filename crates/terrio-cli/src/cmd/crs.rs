@@ -101,7 +101,7 @@ pub fn run(a: Args) -> terrio::Result<()> {
         return Ok(());
     }
     let Some(to) = a.to else {
-        let desc = describe_crs(&src, &definition, a.wkt, a.json);
+        let desc = describe_crs(&src, &definition, a.wkt);
         if a.json {
             let json = serde_json::to_string_pretty(&desc).map_err(|e| terrio::Error::InvalidData(e.to_string()))?;
             println!("{json}");
@@ -321,10 +321,10 @@ fn print_crs_text(desc: &CrsDescription) {
     }
 }
 
-fn describe_crs(src: &SpatialRef, definition: &str, include_wkt: bool, definition_axis_order: bool) -> CrsDescription {
+fn describe_crs(src: &SpatialRef, definition: &str, include_wkt: bool) -> CrsDescription {
     let (authority, code) = src.authority().map_or((None, None), |(a, c)| (Some(a), Some(c)));
     let axes = src.axes_for_definition(definition);
-    let axis_order = if definition_axis_order && axes != src.axes() { axis_order_from_axes(&axes) } else { src.axis_order() };
+    let axis_order = if axes != src.axes() { axis_order_from_axes(&axes) } else { src.axis_order() };
     let vertical_axis = src.vertical_axis().map(|v| {
         let info = matching_vertical_axis_info(&axes, v.down);
         let non_empty = |s: &str| (!s.is_empty()).then(|| s.to_string());
