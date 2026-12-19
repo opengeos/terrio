@@ -56,13 +56,21 @@ fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let temporary = path.with_file_name(format!(".{name}.terrio-{}-{n}.tmp", crate::process_id()));
-    let written = std::fs::write(&temporary, bytes)
-        .and_then(|()| std::fs::set_permissions(&temporary, std::fs::metadata(path)?.permissions()))
-        .and_then(|()| std::fs::rename(&temporary, path));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&temporary);
+    match std::fs::write(&temporary, bytes) {
+        // A folder that takes no new file: written in place, as `gtiff_update::stage_existing` does.
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem) => {
+            std::fs::write(path, bytes)
+        }
+        written => {
+            let written = written
+                .and_then(|()| std::fs::set_permissions(&temporary, std::fs::metadata(path)?.permissions()))
+                .and_then(|()| std::fs::rename(&temporary, path));
+            if written.is_err() {
+                let _ = std::fs::remove_file(&temporary);
+            }
+            written
+        }
     }
-    written
 }
 
 impl Destination {
@@ -292,6 +300,29 @@ mod tests {
         assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
         assert_eq!(std::fs::read(&target).unwrap(), b"new");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    /// A file in a folder that takes no new file is written in place, as before the renamed one.
+    #[test]
+    #[cfg(unix)]
+    fn a_file_in_a_folder_that_takes_no_new_file_is_written_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("c");
+        std::fs::create_dir(&folder).unwrap();
+        let file = folder.join("0.0");
+        std::fs::write(&file, b"old").unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Root creates files anyway; the case does not arise.
+        let root = std::fs::write(folder.join("probe"), b"").is_ok();
+        let written = super::Destination::Local(file.clone()).write(b"new".to_vec());
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if root {
+            return;
+        }
+        written.unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
     }
 
     /// A store named with dots only before its extension keeps its array in it, beside its metadata, written

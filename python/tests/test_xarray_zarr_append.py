@@ -188,10 +188,9 @@ sys.exit("the write did not fail")
 """
 
 
-@pytest.mark.skipif(
-    not hasattr(__import__("resource", fromlist=["x"]), "RLIMIT_FSIZE"), reason="needs RLIMIT_FSIZE"
-)
 def test_a_write_that_fails_in_the_last_chunk_leaves_the_bands_it_held(tmp_path):
+    if not hasattr(pytest.importorskip("resource"), "RLIMIT_FSIZE"):
+        pytest.skip("needs RLIMIT_FSIZE")
     import subprocess
     import sys
 
