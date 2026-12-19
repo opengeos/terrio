@@ -34,6 +34,8 @@ pub fn tr_warp_impl(
     size: IntegerSexp,
     resampling: &str,
     target_aligned_pixels: bool,
+    crop_to_cutline: bool,
+    cutline: Option<&TrVect>,
 ) -> savvy::Result<TrRast> {
     let resampling = Resampling::parse(resampling).map_err(to_err)?;
     let mut opts = WarpOptions {
@@ -41,8 +43,14 @@ pub fn tr_warp_impl(
         dst_srs: parse_srs_opt(dst_crs)?,
         resampling,
         target_aligned_pixels,
+        crop_to_cutline,
         ..Default::default()
     };
+
+    if let Some(v) = cutline {
+        let layer = v.active_layer()?;
+        opts.cutline = Some(Cutline::from_vector(&terrio::VectorDataset::new(vec![layer.clone()], VectorDriver::GeoJSON)).map_err(to_err)?);
+    }
 
     if !res.is_empty() {
         let s = res.as_slice();
@@ -100,31 +108,20 @@ pub fn tr_crop_bbox_impl(r: &TrRast, ext: RealSexp) -> savvy::Result<TrRast> {
     crop_bbox_inner(r, [e[0], e[2], e[1], e[3]])
 }
 
-// Crop a raster to a polygon layer's extent (`gdal raster clip --geometry --only-bbox`), or crop
-// and mask it to the polygons (`gdalwarp -cutline -crop_to_cutline`).
+// Crop a raster to a vector layer's extent (`gdal raster clip --geometry --only-bbox`).
 #[savvy]
-pub fn tr_crop_vect_impl(r: &TrRast, v: &TrVect, mask: bool, all_touched: bool) -> savvy::Result<TrRast> {
+pub fn tr_crop_vect_impl(r: &TrRast, v: &TrVect) -> savvy::Result<TrRast> {
     let layer = v.active_layer()?;
-    if !mask {
-        let r_srs = r.srs()?;
-        let v_srs = SpatialRef::from_layer(layer);
-        let work = if !r_srs.is_unknown() && !v_srs.is_unknown() && !r_srs.same_as(&v_srs) {
-            terrio::vector::reproject_layer(layer, &r_srs).map_err(to_err)?
-        } else {
-            layer.clone()
-        };
-        let (min_x, min_y, max_x, max_y) =
-            terrio::vector::layer_extent(&work).ok_or_else(|| savvy::Error::new("the vector layer has no geometry"))?;
-        return crop_bbox_inner(r, [min_x, min_y, max_x, max_y]);
-    }
-    if all_touched {
-        return Err(savvy::Error::new("`all_touched = TRUE` is not supported for cutline masks yet"));
-    }
-    let cutline = Cutline::from_vector(&terrio::VectorDataset::new(vec![layer.clone()], VectorDriver::GeoJSON)).map_err(to_err)?;
-    let opts = WarpOptions { cutline: Some(cutline), crop_to_cutline: true, ..Default::default() };
-    let mut lazy = r.to_lazy_handle()?;
-    let ds = warp_lazy(&mut lazy, &opts).map_err(to_err)?;
-    Ok(TrRast::from_dataset(ds))
+    let r_srs = r.srs()?;
+    let v_srs = SpatialRef::from_layer(layer);
+    let work = if !r_srs.is_unknown() && !v_srs.is_unknown() && !r_srs.same_as(&v_srs) {
+        terrio::vector::reproject_layer(layer, &r_srs).map_err(to_err)?
+    } else {
+        layer.clone()
+    };
+    let (min_x, min_y, max_x, max_y) =
+        terrio::vector::layer_extent(&work).ok_or_else(|| savvy::Error::new("the vector layer has no geometry"))?;
+    crop_bbox_inner(r, [min_x, min_y, max_x, max_y])
 }
 
 // Project 2D coordinates `(x, y)` from `from_crs` to `to_crs` using pure-Rust `terrio-crs`.
