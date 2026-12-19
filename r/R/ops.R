@@ -83,7 +83,7 @@ tr_clip <- function(x, y, mask = FALSE, all_touched = FALSE) {
 #'   `gdalwarp -s_srs` does.
 #' @param cutline Optional polygon vector (`terrio_vect`, `sf`, `SpatVector`,
 #'   WKT/GeoJSON string) outside of which pixels become nodata, as
-#'   `gdalwarp -cutline` does.
+#'   `gdalwarp -cutline` does. A raster with no nodata value keeps `0` there.
 #' @param crop_to_cutline Logical; crop the output extent to the cutline, as
 #'   `gdalwarp -crop_to_cutline` does. Needs `cutline`.
 #' @return A warped `terrio_rast`.

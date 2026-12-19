@@ -47,7 +47,7 @@ used.}
 
 \item{cutline}{Optional polygon vector (\code{terrio_vect}, \code{sf}, \code{SpatVector},
 WKT/GeoJSON string) outside of which pixels become nodata, as
-\code{gdalwarp -cutline} does.}
+\code{gdalwarp -cutline} does. A raster with no nodata value keeps \code{0} there.}
 
 \item{crop_to_cutline}{Logical; crop the output extent to the cutline, as
 \code{gdalwarp -crop_to_cutline} does. Needs \code{cutline}.}

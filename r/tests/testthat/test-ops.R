@@ -374,7 +374,7 @@ test_that("tr_warp(cutline =) without crop_to_cutline keeps the grid and masks o
   expect_identical(dim(w), c(10L, 10L, 1L))
   v <- tr_read(w)
   expect_true(all(v[3:8, 3:8, 1] == 10))
-  expect_true(all(is.na(v[1, , 1])) || all(v[1, , 1] == -9999))
+  expect_true(all(is.na(v[1, , 1])))
   wc <- tr_warp(r, cutline = poly, crop_to_cutline = TRUE)
   expect_equal(as.numeric(tr_bounds(wc)), c(2, 2, 8, 8))
 })
