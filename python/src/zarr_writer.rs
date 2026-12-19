@@ -155,6 +155,13 @@ impl PyZarrWriter {
         self.inner.zarr_format()
     }
 
+    /// The dimension names of the array of a store opened with `open` or `append`, as its
+    /// metadata has them (empty when it has none).
+    #[getter]
+    fn dimension_names(&self) -> Vec<String> {
+        self.inner.dimension_names().to_vec()
+    }
+
     /// The attributes of the array of a store opened with `open`, as JSON text.
     #[getter]
     fn attributes(&self) -> String {

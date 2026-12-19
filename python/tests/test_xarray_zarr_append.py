@@ -450,3 +450,30 @@ def test_an_append_past_the_band_limit_is_refused(tmp_path):
     with pytest.raises(terrio.errors.UnsupportedError, match="65536 bands"):
         whole.isel(band=slice(3, 5)).terrio.to_raster(str(path), append_dim="band")
     assert _files(path) == before
+
+
+@xarray_writes_zarr3
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_an_array_whose_leading_dimension_is_not_the_stores_is_refused(tmp_path, zarr_format):
+    whole = _array(5, "float32", NAN).rename(band="time")
+    path = tmp_path / "x.zarr"
+    ds = whole.isel(time=slice(0, 3)).drop_vars("time").to_dataset(name="data")
+    ds["data"].attrs["grid_mapping"] = "spatial_ref"
+    ds["data"].encoding = {"chunks": (2, 8, 8), "compressors": None}
+    ds.to_zarr(str(path), zarr_format=zarr_format, consolidated=False)
+    before = _files(path)
+    other = whole.isel(time=slice(3, 5)).rename(time="band")
+    with pytest.raises(ValueError, match="not the store's leading dimension 'time'"):
+        other.terrio.to_raster(str(path), append_dim="band")
+    assert _files(path) == before
+    # The same name, case aside, is taken.
+    whole.isel(time=slice(3, 5)).rename(time="TIME").terrio.to_raster(str(path), append_dim="TIME")
+    np.testing.assert_array_equal(_read_terrio(path), whole.values)
+
+
+def test_a_time_series_is_appended_to_a_store_terrio_wrote_from_one(tmp_path):
+    whole = _array(5, "uint16", 0).rename(band="time")
+    path = tmp_path / "s.zarr"
+    whole.isel(time=slice(0, 3)).terrio.to_raster(str(path), blocksize="2,8,8")
+    whole.isel(time=slice(3, 5)).terrio.to_raster(str(path), append_dim="time")
+    np.testing.assert_array_equal(_read_terrio(path), whole.values)

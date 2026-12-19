@@ -5540,6 +5540,9 @@ pub struct ZarrWriter {
     zarr_format: u8,
     /// The array's attributes of a store that existed (an object, empty for one without, or created).
     attributes: Value,
+    /// The array's dimension names of a store that existed, as its metadata has them (empty for one without, or
+    /// created).
+    dimension_names: Vec<String>,
 }
 
 impl Drop for ZarrWriter {
@@ -5699,6 +5702,7 @@ impl ZarrWriter {
             existing: false,
             zarr_format: if version == Version::V3 { 3 } else { 2 },
             attributes: json!({}),
+            dimension_names: Vec::new(),
         })
     }
 
@@ -5957,12 +5961,19 @@ impl ZarrWriter {
             zarr_format: if document(".zarray").is_some() { 2 } else { 3 },
             // Zarr v3 documents may have no `attributes`.
             attributes: if array.attrs.is_object() { array.attrs.clone() } else { json!({}) },
+            dimension_names: array.dims.clone(),
         })
     }
 
     /// The attributes of the array of a store opened with [`ZarrWriter::open`], as JSON (an object, empty when it has none).
     pub fn attributes(&self) -> String {
         self.attributes.to_string()
+    }
+
+    /// The array's dimension names of a store opened with [`ZarrWriter::open`] or [`ZarrWriter::append`], as its
+    /// metadata has them (empty when it has none).
+    pub fn dimension_names(&self) -> &[String] {
+        &self.dimension_names
     }
 
     /// The Zarr format of the store: 2 or 3.

@@ -685,6 +685,13 @@ def _region_offset(
         if append
         else _terrio.ZarrWriter.open(raster_path)
     )
+    leading = (writer.dimension_names or [""])[0]
+    # `Band` is the name terrio and GDAL give any leading dimension (bands or time): it names
+    # none. Others are compared case aside, as terrio's reader matches names.
+    if append and leading.lower() not in ("", "band", str(da.dims[0]).lower()):
+        raise ValueError(
+            f"append_dim={da.dims[0]!r} is not the store's leading dimension {leading!r}"
+        )
     attrs = json.loads(writer.attributes)
     fill = attrs.get("_FillValue")
     if fill is not None:
