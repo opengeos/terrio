@@ -48,6 +48,47 @@ fn id(node: &Node) -> u64 {
     BuildHasherDefault::<DefaultHasher>::default().hash_one(node)
 }
 
+/// The number of the next temporary file of [`replace_file`].
+static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Writes `bytes` to a file next to `path`, then renames it over `path`, which a failed write leaves as it was
+/// (a killed process, a full disk). Unlike `gtiff_update::replace_file` it syncs nothing: a chunk is small and
+/// written often, and syncing each slowed a region write by a third.
+fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    // A file this process may not write (read-only, another user's) is refused as the in-place write refused it:
+    // a rename would replace it.
+    std::fs::OpenOptions::new().write(true).open(path)?;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    // A new file only: a name already taken (a link, or one left by a killed process of the same id, as in a
+    // container) is neither written through nor removed; the next is tried.
+    let mut tries = 0;
+    let (temporary, opened) = loop {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temporary = path.with_file_name(format!(".{name}.terrio-{}-{n}.tmp", crate::process_id()));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 1024 => tries += 1,
+            opened => break (temporary, opened),
+        }
+    };
+    let made = opened.is_ok();
+    let created = opened.and_then(|mut f| std::io::Write::write_all(&mut f, bytes));
+    match created {
+        // A folder that takes no new file: written in place, as `gtiff_update::stage_existing` does.
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem) => {
+            std::fs::write(path, bytes)
+        }
+        written => {
+            let written = written
+                .and_then(|()| std::fs::set_permissions(&temporary, std::fs::metadata(path)?.permissions()))
+                .and_then(|()| std::fs::rename(&temporary, path));
+            if written.is_err() && made {
+                let _ = std::fs::remove_file(&temporary);
+            }
+            written
+        }
+    }
+}
+
 impl Destination {
     /// The place `path` names: an object store's prefix when terrio writes there, or else a local path
     /// (a caller taking names from users refuses the other locations first, as
@@ -128,6 +169,11 @@ impl Destination {
 
     pub(super) fn write(&self, bytes: Vec<u8>) -> Result<()> {
         match self {
+            // A file already there is replaced by a renamed one, so that a write that fails (a full disk, a
+            // process killed) leaves the old file, not a truncated one.
+            Self::Local(p) if !memfs::is_virtual(p) && std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()) => {
+                Ok(replace_file(p, &bytes)?)
+            }
             Self::Local(p) => Ok(memfs::write(p, bytes)?),
             Self::Remote { node, writer } => {
                 // Before it is sent: a failed request may have left the object.
@@ -251,6 +297,101 @@ impl Destination {
 mod tests {
     use crate::raster::{DataType, Raster, RasterConfig, RasterData};
     use crate::{RasterDataset, RasterWriteOptions, ZarrWriter};
+
+    /// A file already there is replaced by a renamed one, and a link is written through, as before.
+    #[test]
+    #[cfg(unix)]
+    fn a_file_is_replaced_by_a_renamed_one_and_a_link_is_written_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, target, link) = (dir.path().join("a"), dir.path().join("t"), dir.path().join("l"));
+        std::fs::write(&file, b"old").unwrap();
+        std::fs::write(&target, b"old").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let inode = |p: &std::path::Path| std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(p).unwrap());
+        let before = inode(&file);
+        super::Destination::Local(file.clone()).write(b"new".to_vec()).unwrap();
+        super::Destination::Local(link.clone()).write(b"new".to_vec()).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        assert_ne!(inode(&file), before);
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    /// A temporary name made in advance as a link is not written through.
+    #[test]
+    #[cfg(unix)]
+    fn a_temporary_name_taken_by_a_link_is_not_written_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, target) = (dir.path().join("0.0"), dir.path().join("elsewhere"));
+        std::fs::write(&file, b"old").unwrap();
+        std::fs::write(&target, b"theirs").unwrap();
+        let next = super::NEXT.load(std::sync::atomic::Ordering::Relaxed);
+        for n in next..next + 256 {
+            let name = format!(".0.0.terrio-{}-{n}.tmp", crate::process_id());
+            std::os::unix::fs::symlink(&target, dir.path().join(name)).unwrap();
+        }
+        let _ = super::Destination::Local(file.clone()).write(b"new".to_vec());
+        assert_eq!(std::fs::read(&target).unwrap(), b"theirs");
+    }
+
+    /// Names left by a killed process of the same id are skipped and kept, and the write goes through.
+    #[test]
+    #[cfg(unix)]
+    fn temporary_names_left_by_a_killed_process_are_skipped_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("0.0");
+        std::fs::write(&file, b"old").unwrap();
+        let next = super::NEXT.load(std::sync::atomic::Ordering::Relaxed);
+        let left: Vec<_> = (next..next + 256).map(|n| dir.path().join(format!(".0.0.terrio-{}-{n}.tmp", crate::process_id()))).collect();
+        for p in &left {
+            std::fs::write(p, b"left").unwrap();
+        }
+        super::Destination::Local(file.clone()).write(b"new".to_vec()).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        assert!(left.iter().all(|p| std::fs::read(p).unwrap() == b"left"));
+    }
+
+    /// A file this process may not write is refused, as an in-place write refuses it, not replaced.
+    #[test]
+    #[cfg(unix)]
+    fn a_read_only_file_is_refused_not_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("0.0");
+        std::fs::write(&file, b"old").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        // Root writes a read-only file anyway; the case does not arise.
+        if std::fs::OpenOptions::new().write(true).open(&file).is_ok() {
+            return;
+        }
+        assert!(super::Destination::Local(file.clone()).write(b"new".to_vec()).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// A file in a folder that takes no new file is written in place, as before the renamed one.
+    #[test]
+    #[cfg(unix)]
+    fn a_file_in_a_folder_that_takes_no_new_file_is_written_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("c");
+        std::fs::create_dir(&folder).unwrap();
+        let file = folder.join("0.0");
+        std::fs::write(&file, b"old").unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Root creates files anyway; the case does not arise.
+        let root = std::fs::write(folder.join("probe"), b"").is_ok();
+        let written = super::Destination::Local(file.clone()).write(b"new".to_vec());
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if root {
+            return;
+        }
+        written.unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+    }
 
     /// A store named with dots only before its extension keeps its array in it, beside its metadata, written
     /// whole or by blocks, with overviews or not, and reads back.
