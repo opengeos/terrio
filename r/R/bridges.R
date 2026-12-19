@@ -191,7 +191,7 @@ as_terrio.SpatRaster <- function(x, ...) {
           )
         }
         if (!same_crs) {
-          tr_crs(r_full) <- in_crs
+          r_full <- tr_assign_crs(r_full, in_crs)
         }
         if (!identical(as.character(names(x)), names(r_full))) {
           names(r_full) <- as.character(names(x))

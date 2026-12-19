@@ -237,3 +237,15 @@ test_that("as.data.frame(geometry =) adds a wkt column only on request", {
   expect_false("geometry" %in% names(as.data.frame(v, geometry = "none")))
   expect_identical(as.data.frame(v, geometry = "wkt")$geometry, "POINT (1 2)")
 })
+
+test_that("as_terrio() of a file-backed SpatRaster with a reassigned CRS keeps that CRS", {
+  skip_if_not_installed("terra")
+  path <- tempfile(fileext = ".tif")
+  r <- tr_raster(matrix(1:4, 2, 2), ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:4326")
+  tr_write(r, path)
+  sr <- terra::rast(path)
+  terra::crs(sr) <- "EPSG:3857"
+  out <- as_terrio(sr)
+  expect_s3_class(out, "terrio_rast")
+  expect_identical(tr_crs(out)$epsg, 3857L)
+})
