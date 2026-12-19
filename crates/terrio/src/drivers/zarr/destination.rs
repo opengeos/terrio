@@ -48,6 +48,9 @@ fn id(node: &Node) -> u64 {
     BuildHasherDefault::<DefaultHasher>::default().hash_one(node)
 }
 
+/// The number of the next temporary file of [`replace_file`].
+static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Writes `bytes` to a file next to `path`, then renames it over `path`, which a failed write leaves as it was
 /// (a killed process, a full disk). Unlike `gtiff_update::replace_file` it syncs nothing: a chunk is small and
 /// written often, and syncing each slowed a region write by a third.
@@ -55,11 +58,16 @@ fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     // A file this process may not write (read-only, another user's) is refused as the in-place write refused it:
     // a rename would replace it.
     std::fs::OpenOptions::new().write(true).open(path)?;
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let temporary = path.with_file_name(format!(".{name}.terrio-{}-{n}.tmp", crate::process_id()));
-    match std::fs::write(&temporary, bytes) {
+    // A new file only: a name made in advance (a link, say) is not written through.
+    let created = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, bytes));
+    match created {
         // A folder that takes no new file: written in place, as `gtiff_update::stage_existing` does.
         Err(e) if matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem) => {
             std::fs::write(path, bytes)
@@ -303,6 +311,23 @@ mod tests {
         assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
         assert_eq!(std::fs::read(&target).unwrap(), b"new");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    /// A temporary name made in advance as a link is not written through.
+    #[test]
+    #[cfg(unix)]
+    fn a_temporary_name_taken_by_a_link_is_not_written_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, target) = (dir.path().join("0.0"), dir.path().join("elsewhere"));
+        std::fs::write(&file, b"old").unwrap();
+        std::fs::write(&target, b"theirs").unwrap();
+        let next = super::NEXT.load(std::sync::atomic::Ordering::Relaxed);
+        for n in next..next + 256 {
+            let name = format!(".0.0.terrio-{}-{n}.tmp", crate::process_id());
+            std::os::unix::fs::symlink(&target, dir.path().join(name)).unwrap();
+        }
+        let _ = super::Destination::Local(file.clone()).write(b"new".to_vec());
+        assert_eq!(std::fs::read(&target).unwrap(), b"theirs");
     }
 
     /// A file this process may not write is refused, as an in-place write refuses it, not replaced.
