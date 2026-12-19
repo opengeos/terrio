@@ -59,14 +59,19 @@ fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     // a rename would replace it.
     std::fs::OpenOptions::new().write(true).open(path)?;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let temporary = path.with_file_name(format!(".{name}.terrio-{}-{n}.tmp", crate::process_id()));
-    // A new file only: a name made in advance (a link, say) is not written through.
-    let created = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .and_then(|mut f| std::io::Write::write_all(&mut f, bytes));
+    // A new file only: a name already taken (a link, or one left by a killed process of the same id, as in a
+    // container) is neither written through nor removed; the next is tried.
+    let mut tries = 0;
+    let (temporary, opened) = loop {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temporary = path.with_file_name(format!(".{name}.terrio-{}-{n}.tmp", crate::process_id()));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 1024 => tries += 1,
+            opened => break (temporary, opened),
+        }
+    };
+    let made = opened.is_ok();
+    let created = opened.and_then(|mut f| std::io::Write::write_all(&mut f, bytes));
     match created {
         // A folder that takes no new file: written in place, as `gtiff_update::stage_existing` does.
         Err(e) if matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem) => {
@@ -76,7 +81,7 @@ fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             let written = written
                 .and_then(|()| std::fs::set_permissions(&temporary, std::fs::metadata(path)?.permissions()))
                 .and_then(|()| std::fs::rename(&temporary, path));
-            if written.is_err() {
+            if written.is_err() && made {
                 let _ = std::fs::remove_file(&temporary);
             }
             written
@@ -328,6 +333,23 @@ mod tests {
         }
         let _ = super::Destination::Local(file.clone()).write(b"new".to_vec());
         assert_eq!(std::fs::read(&target).unwrap(), b"theirs");
+    }
+
+    /// Names left by a killed process of the same id are skipped and kept, and the write goes through.
+    #[test]
+    #[cfg(unix)]
+    fn temporary_names_left_by_a_killed_process_are_skipped_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("0.0");
+        std::fs::write(&file, b"old").unwrap();
+        let next = super::NEXT.load(std::sync::atomic::Ordering::Relaxed);
+        let left: Vec<_> = (next..next + 256).map(|n| dir.path().join(format!(".0.0.terrio-{}-{n}.tmp", crate::process_id()))).collect();
+        for p in &left {
+            std::fs::write(p, b"left").unwrap();
+        }
+        super::Destination::Local(file.clone()).write(b"new".to_vec()).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        assert!(left.iter().all(|p| std::fs::read(p).unwrap() == b"left"));
     }
 
     /// A file this process may not write is refused, as an in-place write refuses it, not replaced.
