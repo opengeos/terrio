@@ -2177,6 +2177,7 @@ class TerrioArray(XRasterBase):
         lock: Any = None,
         compute: bool = True,
         region: Mapping[Hashable, slice | Literal["auto"]] | Literal["auto"] | None = None,
+        append_dim: Hashable | None = None,
         **profile_kwargs: Any,
     ) -> Any:
         """Writes the array to a raster file with terrio's writers.
@@ -2193,10 +2194,25 @@ class TerrioArray(XRasterBase):
         With `region`, the array is written into the chunks of an existing local Zarr store,
         block by block, as xarray's `to_zarr(region=...)` does: the store's metadata, coordinates
         and other arrays are left as they are, and a failed computation leaves the chunks written
-        so far. The region must start and end on chunk boundaries (shard boundaries, in a sharded
-        store), its end at the array's, and the array must have the store's data type, nodata,
-        CRS and grid there. A store with overviews, or whose chunks are encoded otherwise than
-        by zlib, gzip, zstd, LZ4 or not at all, is refused.
+        so far (a chunk is written to a temporary file and renamed, so a failed write leaves the
+        old chunk; in a folder that takes no new file it is written in place, and a failed write
+        can cut it short). The region must start and end on chunk boundaries (shard boundaries, in a
+        sharded store), its end at the array's, and the array must have the store's data type,
+        nodata, CRS and grid there. A store with overviews, or whose chunks are encoded otherwise
+        than by zlib, gzip, zstd, LZ4 or not at all, is refused.
+
+        With `append_dim`, the array's bands (its leading dimension, time or bands) are appended
+        to the bands of an existing local Zarr store with a band dimension, as xarray's
+        `to_zarr(append_dim=...)` does. The array must cover the store's rows and columns, with
+        its data type, nodata, CRS and grid, and its leading dimension must have the store's
+        name, case aside (a store that names it exactly `Band`, as terrio and GDAL name any
+        leading dimension, takes any name). A last chunk (or shard) of the store that is not full
+        is rewritten with the new bands in it. The new shape is written last, so that the store
+        reads as it was until the write is complete (a failed one leaves a store that reads as it
+        did, with the chunks it wrote in its files; in a folder that takes no new file, the last
+        chunk is written again in place, and a failed write can cut it short). A store without a
+        band dimension (as terrio writes a raster of one band), or whose group holds another array
+        along its bands (a coordinate, a variable, another raster), is refused.
 
         Args:
             raster_path: The output path.
@@ -2214,6 +2230,8 @@ class TerrioArray(XRasterBase):
                 names of the array to slices (a step of 1) of the store's dimensions, a dimension
                 left out being written whole, or `"auto"`: the region of the array's grid in the
                 store's.
+            append_dim: Append the array to the bands of an existing Zarr store along this
+                dimension, which must be the array's leading one.
             **profile_kwargs: Creation options (`compress`, `tiled`, `blockxsize`...).
 
         Returns:
@@ -2240,8 +2258,10 @@ class TerrioArray(XRasterBase):
             for key in ("blockxsize", "blockysize", "tiled", "interleave", "photometric"):
                 if key not in profile_kwargs:
                     out_profile.pop(key, None)
-        if region is not None and (profile_kwargs or tags is not None):
-            raise ValueError("region= writes pixels only: no tags or creation options")
+        if (region is not None or append_dim is not None) and (profile_kwargs or tags is not None):
+            raise ValueError(
+                "region= and append_dim= write pixels only: no tags or creation options"
+            )
         rio_nodata = self.encoded_nodata if self.encoded_nodata is not None else self.nodata
         from terrio.xarray._writer import write_raster
 
@@ -2262,6 +2282,7 @@ class TerrioArray(XRasterBase):
             windowed=windowed,
             compute=compute,
             region=region,
+            append_dim=append_dim,
             **out_profile,
         )
 

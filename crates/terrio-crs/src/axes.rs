@@ -57,7 +57,7 @@ pub(crate) fn axes(s: &SpatialRef) -> Vec<AxisInfo> {
             let horizontal = SpatialRef::from_epsg(c.horizontal).map(|h| axes(&h)).unwrap_or_default();
             return horizontal_then_vertical(horizontal, vertical_code_axes(c.vertical));
         }
-        if epsg::vertical(code).is_some() && declared {
+        if s.proj4.is_none() && epsg::vertical(code).is_some() && declared {
             return vertical_code_axes(code);
         }
     }
@@ -87,8 +87,9 @@ pub(crate) fn axes(s: &SpatialRef) -> Vec<AxisInfo> {
         }
     }
 
-    // 3. Vertical WKT without an EPSG vertical code.
-    if let Some(w) = wkt.as_deref()
+    // 3. Vertical WKT without an EPSG vertical code (unless a PROJ string defines the CRS).
+    if s.proj4.is_none()
+        && let Some(w) = wkt.as_deref()
         && keywords::is(keywords::root_key(w), keywords::VERTICAL_CRS)
     {
         return vertical_wkt_axes(w);
@@ -100,11 +101,15 @@ pub(crate) fn axes(s: &SpatialRef) -> Vec<AxisInfo> {
     if def.as_ref().is_some_and(|d| d.is_geocentric())
         || wkt.as_deref().is_some_and(|w| keywords::is(keywords::root_key(w), keywords::WKT1_GEOCENTRIC))
     {
-        let unit = wkt
-            .as_deref()
-            .and_then(wkt1::parse)
-            .map(|root| length_unit_from_node(&root, def.as_ref().map_or(1.0, |d| d.to_meter())))
-            .unwrap_or_else(|| length_unit_from_factor(def.as_ref().map_or(1.0, |d| d.to_meter())));
+        let fallback_to_meter = def.as_ref().map_or(1.0, |d| d.to_meter());
+        let unit = if s.proj4.is_some() && !s.registry_entry() {
+            length_unit_from_factor(fallback_to_meter)
+        } else {
+            wkt.as_deref()
+                .and_then(wkt1::parse)
+                .map(|root| length_unit_from_node(&root, fallback_to_meter))
+                .unwrap_or_else(|| length_unit_from_factor(fallback_to_meter))
+        };
         return vec![
             AxisInfo::new("Geocentric X", "X", "geocentricX", unit.clone()),
             AxisInfo::new("Geocentric Y", "Y", "geocentricY", unit.clone()),

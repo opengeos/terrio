@@ -328,7 +328,12 @@ def _store_dask_blocks(writer: Any, data: Any, offset: tuple[int, int, int] = (0
         )
     )
     target: Any = _ZarrBlocksTarget(writer, data.ndim, offset)
-    dask.array.store(data, target, lock=False)
+    try:
+        dask.array.store(data, target, lock=False)
+    except BaseException:
+        # dask raises while its other threads still compute blocks: none is written after this.
+        writer.stop()
+        raise
 
 
 def _store_strips(
@@ -646,6 +651,7 @@ def _region_offset(
     numpy_dtype: np.dtype[Any],
     region: Any,
     kwargs: dict[str, Any],
+    append: bool = False,
 ) -> tuple[int, int, int]:
     """Where an array goes in an existing store, after checking that it fits there.
 
@@ -657,6 +663,8 @@ def _region_offset(
             "auto" (for the spatial dimensions, from the transform). A dimension left out is
             written whole.
         kwargs: The options of a north-up write (`_north_up`).
+        append: Whether the array's bands follow the store's (`region` is then `{}`): the store
+            is taken as grown by them, and they may start inside a chunk.
 
     Returns:
         tuple[int, int, int]: The first band, row and column of the array in the store.
@@ -665,6 +673,10 @@ def _region_offset(
         ValueError: If the region is not a slice of whole chunks of the store that the array fills,
             or the array's data type, nodata, CRS or grid is not the store's.
     """
+    if append and da.ndim != 3:
+        raise ValueError(
+            "append_dim= needs an array with bands (or time) before its rows and columns"
+        )
     with rio_open(raster_path) as store:
         shape = (store.count, store.height, store.width)
         dtype, nodata, crs, store_transform = (
@@ -673,7 +685,18 @@ def _region_offset(
             store.crs,
             store.transform,
         )
-    writer = _terrio.ZarrWriter.open(raster_path)
+    writer = (
+        _terrio.ZarrWriter.append(raster_path, da.shape[0])
+        if append
+        else _terrio.ZarrWriter.open(raster_path)
+    )
+    leading = (writer.dimension_names or [""])[0]
+    # `Band` is the name terrio and GDAL give any leading dimension (bands or time): it names
+    # none. Others are compared case aside, as terrio's reader matches names.
+    if append and leading not in ("", "Band") and leading.lower() != str(da.dims[0]).lower():
+        raise ValueError(
+            f"append_dim={da.dims[0]!r} is not the store's leading dimension {leading!r}"
+        )
     attrs = json.loads(writer.attributes)
     fill = attrs.get("_FillValue")
     if fill is not None:
@@ -694,10 +717,14 @@ def _region_offset(
         2: round((t.c - store_transform.c) / store_transform.a),
     }
     offset = []
+    if append:
+        shape = (shape[0] + sizes[0], *shape[1:])
     for axis, (name, size, full) in enumerate(zip(names, sizes, shape, strict=True)):
         label = "band" if name is None else name
         # A dimension left out of the region is the store's whole dimension.
         part = region if region == "auto" else region.get(name, slice(0, full))
+        if append and axis == 0:
+            part = slice(full - size, full)
         if part == "auto":
             part = slice(auto.get(axis, 0), auto[axis] + size) if axis else slice(0, full)
         if not (isinstance(part, slice) and part.step in (None, 1)):
@@ -761,7 +788,9 @@ def _region_offset(
     # Whole chunks (or shards): the block unit of the store, as xarray's to_zarr(region=) requires.
     units = writer.block_shape
     for axis, (unit, start, n, full) in enumerate(zip(units, offset, sizes, shape, strict=True)):
-        if start % unit or ((start + n) % unit and start + n != full):
+        if (start % unit and not (append and axis == 0)) or (
+            (start + n) % unit and start + n != full
+        ):
             raise ValueError(
                 f"the region of {('band', 'row', 'column')[axis]} {start}:{start + n} is not made "
                 f"of whole chunks of {unit} of the store's {full}: it must start on a multiple of "
@@ -801,6 +830,91 @@ def _write_region(
     _store_strips(writer, da.shape, row_bytes, read, False, offset)
 
 
+class _StoredBands:
+    """Bands of an existing store, as an array dask can cut (`dask.array.from_array`)."""
+
+    def __init__(self, path: str, first: int, shape: tuple[int, int, int], dtype: Any) -> None:
+        """Creates the view.
+
+        Args:
+            path: The store's path.
+            first: The store's first band shown (from 0).
+            shape: The bands, rows and columns shown.
+            dtype: The store's data type.
+        """
+        self.path, self.first = path, first
+        self.shape, self.ndim, self.dtype = shape, 3, np.dtype(dtype)
+
+    def __getitem__(self, key: tuple[slice, slice, slice]) -> np.ndarray:
+        """The pixels of slices with a start and a stop, as the store holds them."""
+        (b0, b1), (y0, y1), (x0, x1) = ((s.start, s.stop) for s in key)
+        with rio_open(self.path) as store:
+            return store.read(
+                list(range(self.first + b0 + 1, self.first + b1 + 1)),
+                window=Window(x0, y0, x1 - x0, y1 - y0),
+            )
+
+
+def _write_append(
+    raster_path: str,
+    da: xarray.DataArray,
+    numpy_dtype: np.dtype[Any],
+    old: int,
+    kwargs: dict[str, Any],
+) -> None:
+    """Appends an array to the bands of an existing Zarr store, block by block.
+
+    The bands of the store's last block (chunk, or shard) that precede the new ones are read back
+    and written again with them. The store's new shape is written last (`ZarrWriter.finish`).
+
+    Args:
+        raster_path: The store's path.
+        da: The array, bands first.
+        numpy_dtype: The data type of the pixels written.
+        old: The store's number of bands (`_region_offset`).
+        kwargs: Options of `terrio.rio.open` in `w` mode.
+    """
+    kwargs, flip_y, flip_x = _north_up(kwargs)
+    height, width = kwargs["height"], kwargs["width"]
+    writer = _terrio.ZarrWriter.append(raster_path, da.shape[0])
+    start = old - old % writer.block_shape[0]
+    carried = old - start
+    offset = (start, 0, 0)
+    if da.chunks is not None and is_dask_collection(da.data):
+        import dask.array
+
+        data = _dask_pixels(da, numpy_dtype, flip_y, flip_x)
+        if carried:
+            unit = writer.block_shape
+            kept = dask.array.from_array(
+                _StoredBands(raster_path, start, (carried, height, width), numpy_dtype),
+                chunks=(carried, unit[1], unit[2]),
+                name=False,
+            )
+            data = dask.array.concatenate([kept, data])
+        _store_dask_blocks(writer, data, offset)
+    else:
+        new = _window_reader(da, numpy_dtype, flip_y, flip_x, height, width)
+
+        def read(win: Window) -> np.ndarray:
+            """The pixels of a window: the bands that are kept, then the new ones."""
+            part = new(win)
+            if not carried:
+                return part
+            kept = _StoredBands(raster_path, start, (carried, height, width), numpy_dtype)[
+                0:carried,
+                int(win.row_off) : int(win.row_off + win.height),
+                int(win.col_off) : int(win.col_off + win.width),
+            ]
+            return np.concatenate([kept, part])
+
+        row_bytes = (carried + da.shape[0]) * width * numpy_dtype.itemsize
+        _store_strips(
+            writer, (carried + da.shape[0], height, width), row_bytes, read, False, offset
+        )
+    writer.finish()
+
+
 def write_raster(
     raster_path: str,
     *,
@@ -809,6 +923,7 @@ def write_raster(
     windowed: bool,
     compute: bool,
     region: Any = None,
+    append_dim: Any = None,
     **kwargs: Any,
 ) -> Any:
     """Writes a DataArray to a raster file.
@@ -820,6 +935,7 @@ def write_raster(
         windowed: Write block by block.
         compute: For dask arrays, write now (else return a delayed).
         region: Write into this region of an existing Zarr store (see `_region_offset`).
+        append_dim: Append to the bands of an existing Zarr store (see `_write_append`).
         **kwargs: `terrio.rio.open` options: driver, height, width, count, dtype, crs, transform,
             nodata and creation options.
 
@@ -849,27 +965,43 @@ def write_raster(
             kwargs.pop(key, None)
     if not kwargs.get("driver"):
         kwargs["driver"] = driver_from_extension(raster_path)
-    if region is not None:
+    if region is not None or append_dim is not None:
+        what = "region=" if region is not None else "append_dim="
+        if region is not None and append_dim is not None:
+            raise ValueError("region= and append_dim= cannot be used together")
         if not _writes_zarr_blocks(kwargs, numpy_dtype):
             raise ValueError(
-                "region= writes into an existing Zarr store of real samples, with a north-up or "
+                f"{what} writes into an existing Zarr store of real samples, with a north-up or "
                 "south-up grid: not other formats, ground control points, RPCs or complex data"
             )
         if _is_remote(raster_path) or "://" in raster_path or raster_path.startswith("/vsi"):
             raise ValueError(
-                "region= writes into a store on this machine, given as a plain path "
+                f"{what} writes into a store on this machine, given as a plain path "
                 "(not a URL or a /vsi path)"
+            )
+        if append_dim is not None and (da.ndim != 3 or append_dim != da.dims[0]):
+            raise ValueError(
+                f"append_dim must be the leading dimension of an array of bands (or time) "
+                f"before its rows and columns, {da.dims[0]!r} here, not {append_dim!r}: "
+                "rows and columns are not appended"
             )
         # The path as it is now: a delayed write may run elsewhere.
         raster_path = os.path.abspath(raster_path)
+        appended = append_dim is not None
+        where = {} if appended else region
 
         def write_region() -> None:
             """Checks the store, as it is when this runs, and writes the array into it."""
-            offset = _region_offset(raster_path, da, numpy_dtype, region, _north_up(kwargs)[0])
-            _write_region(raster_path, da, numpy_dtype, offset, kwargs)
+            offset = _region_offset(
+                raster_path, da, numpy_dtype, where, _north_up(kwargs)[0], appended
+            )
+            if appended:
+                _write_append(raster_path, da, numpy_dtype, offset[0], kwargs)
+            else:
+                _write_region(raster_path, da, numpy_dtype, offset, kwargs)
 
         # Checked now too, so that a region that does not fit is refused before any work.
-        _region_offset(raster_path, da, numpy_dtype, region, _north_up(kwargs)[0])
+        _region_offset(raster_path, da, numpy_dtype, where, _north_up(kwargs)[0], appended)
 
         if not compute and da.chunks is not None and is_dask_collection(da.data):
             from dask.delayed import delayed

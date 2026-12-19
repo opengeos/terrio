@@ -404,14 +404,11 @@ fn split_compound_srs(s: &SpatialRef) -> Option<(SpatialRef, VerticalInfo)> {
 }
 
 fn vertical_only_info(s: &SpatialRef) -> Option<VerticalInfo> {
-    if let Some(code) = s.epsg.filter(|&c| epsg::vertical(c).is_some()) {
+    if let Some(code) = s.standalone_vertical_epsg() {
         return VerticalInfo::from_epsg(code);
     }
-    let wkt = s.wkt.as_deref()?;
-    if keywords::is(keywords::root_key(wkt), keywords::VERTICAL_CRS) {
-        return VerticalInfo::from_wkt(wkt);
-    }
-    None
+    let wkt = s.standalone_vertical_wkt()?;
+    VerticalInfo::from_wkt(wkt)
 }
 
 /// Whether two CRSs are semantically equivalent, matching GDAL 3.12.1 (`OSRIsSameEx`).

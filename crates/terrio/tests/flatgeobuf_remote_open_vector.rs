@@ -6,7 +6,8 @@
 //! the file is neither downloaded to a temporary copy nor held in memory beside the layer. Shown by
 //! pointing the temporary directory at a path that does not exist (a copy cannot be made there), in
 //! a test binary of its own because it sets that variable. The layer, its declared Z and M, and the
-//! feature range and layer selection it honours are the local file's.
+//! feature range and layer selection it honours are the local file's. Its layer is listed from its
+//! header.
 
 #![cfg(all(not(target_family = "wasm"), feature = "remote", feature = "flatgeobuf"))]
 
@@ -98,6 +99,14 @@ fn a_remote_flatgeobuf_opens_from_its_features_as_they_arrive() {
         assert!(bytes <= file_len - index_bytes(COUNT as u64) + 16_384 && bytes < file_len, "{name}: {bytes} bytes of {file_len}");
         assert_eq!(declared_type(&url), geometry_type);
         assert_eq!(declared_type(&local), geometry_type);
+
+        // Its layer is listed from its header alone: the first bytes, not a copy of the file. (A
+        // query string the server ignores: the reads above left the header in the cache.)
+        requests.store(0, Ordering::SeqCst);
+        sent.store(0, Ordering::SeqCst);
+        assert_eq!(terrio::list_layers(&format!("{url}?listed")).unwrap(), terrio::list_layers(&local).unwrap(), "{name}");
+        let (gets, bytes) = (requests.load(Ordering::SeqCst), sent.load(Ordering::SeqCst));
+        assert!(gets == 1 && bytes <= 16_384, "{name}: listing took {gets} requests and {bytes} bytes of {file_len}");
 
         // A bbox that contains the extent keeps every feature with a geometry, read without the index.
         let covering = VectorOpenOptions { spatial_filter: Some((-101.0, 39.0, -49.0, 47.0)), ..Default::default() };

@@ -2810,6 +2810,27 @@ fn subdatasets(group: &Node) -> Vec<(String, String)> {
     out
 }
 
+/// Whether an array of the group other than `own` has `dim` among its dimension names (v2 `_ARRAY_DIMENSIONS`,
+/// v3 `dimension_names`). Only the names are read: an array whose data type or codecs terrio cannot decode counts.
+fn other_array_has_dimension(group: &Node, own: &str, dim: &str) -> bool {
+    if !is_group(group) {
+        return false;
+    }
+    group.children().into_iter().filter(|name| name != own).any(|name| {
+        let node = group.join(&name);
+        let names = match node.json(".zattrs") {
+            Ok(Some(attrs)) if attrs["_ARRAY_DIMENSIONS"].is_array() => attrs["_ARRAY_DIMENSIONS"].clone(),
+            _ => node
+                .json("zarr.json")
+                .ok()
+                .flatten()
+                .filter(|m| m["node_type"] == "array")
+                .map_or(Value::Null, |m| m["dimension_names"].clone()),
+        };
+        names.as_array().is_some_and(|names| names.iter().any(|n| n == dim))
+    })
+}
+
 /// The arrays of a group: `(name, metadata)`, sorted by name.
 fn group_arrays(node: &Node) -> Vec<(String, Array)> {
     node.children().into_iter().filter_map(|name| Some((name.clone(), read_array(&node.join(&name)).ok()?))).collect()
@@ -5511,7 +5532,8 @@ pub struct ZarrWriter {
     removed: std::sync::RwLock<bool>,
     /// Whether [`ZarrWriter::finish`] wrote the overviews, and the metadata documents of an object store.
     finished: std::sync::atomic::AtomicBool,
-    /// Whether [`ZarrWriter::finish`] was called on a store in an object store, which then takes no more blocks.
+    /// Whether the writer takes no more blocks: [`ZarrWriter::finish`] was called on a store in an object store,
+    /// or [`ZarrWriter::stop`] after a failure.
     closed: std::sync::atomic::AtomicBool,
     /// Whether the store existed before ([`ZarrWriter::open`]): it is never removed.
     existing: bool,
@@ -5519,6 +5541,9 @@ pub struct ZarrWriter {
     zarr_format: u8,
     /// The array's attributes of a store that existed (an object, empty for one without, or created).
     attributes: Value,
+    /// The array's dimension names of a store that existed, as its metadata has them (empty for one without, or
+    /// created).
+    dimension_names: Vec<String>,
 }
 
 impl Drop for ZarrWriter {
@@ -5678,6 +5703,7 @@ impl ZarrWriter {
             existing: false,
             zarr_format: if version == Version::V3 { 3 } else { 2 },
             attributes: json!({}),
+            dimension_names: Vec::new(),
         })
     }
 
@@ -5692,6 +5718,27 @@ impl ZarrWriter {
     /// `(rows, columns)`, it has overviews (they would be left stale), or its chunks are encoded otherwise (Blosc,
     /// a byte shuffle, big-endian samples, a transposition, a value-changing codec, other chunk keys...).
     pub fn open(path: &str) -> Result<Self> {
+        Self::open_growing(path, 0)
+    }
+
+    /// Opens the store at `path` as [`ZarrWriter::open`] does, grown by `bands` along its first dimension (its bands):
+    /// the blocks of the new bands are written with [`ZarrWriter::write_block`], the last one rewritten whole when
+    /// the old bands do not end on a block, and [`ZarrWriter::finish`] then writes the new shape (and the colour
+    /// interpretation of the bands) in the store's metadata, which readers see as it was until then (each document is replaced by a
+    /// renamed one, but a process killed between two of them can leave them out of step).
+    ///
+    /// # Errors
+    /// When `bands` is 0, or [`ZarrWriter::open`] refuses the store, or its array is not 3-D (a raster of one band is
+    /// stored without a band dimension), has another array along the bands in its group (a coordinate, say: it would be left short), or its
+    /// group holds consolidated metadata of Zarr v3 (it would be left stale).
+    pub fn append(path: &str, bands: usize) -> Result<Self> {
+        if bands == 0 {
+            return Err(Error::InvalidArgument("there is no band to append".into()));
+        }
+        Self::open_growing(path, bands)
+    }
+
+    fn open_growing(path: &str, grow: usize) -> Result<Self> {
         let dir = Destination::new(Path::new(path));
         if dir.is_remote() {
             return Err(Error::Unsupported("blocks are written into a Zarr store on this machine only".into()));
@@ -5808,15 +5855,101 @@ impl ZarrWriter {
             Ok(true) => return Err(unsupported("it holds a symbolic link, which a chunk written there would follow")),
             Err(e) => return Err(unsupported(&format!("its directories cannot all be listed, to check for symbolic links ({e})"))),
         }
+        let (mut shape, mut documents) = (array.shape.clone(), Vec::new());
+        let (root_node, root_str) = (Node::local(Path::new(root)), root);
         let root = Destination::new(Path::new(root));
         let array_dir = if key.is_empty() { root.clone() } else { root.join(key)? };
+        if grow > 0 {
+            if nd != 3 {
+                return Err(unsupported("its array has no band dimension (a raster of one band is stored without one)"));
+            }
+            if array.shape[0].checked_add(grow).is_none_or(|n| n > MAX_BANDS) {
+                return Err(unsupported(&format!("it would hold more than {MAX_BANDS} bands, which terrio does not read")));
+            }
+            // Each group above the array, up to the store's root: a reader takes coordinates from any of them, and
+            // a group below the root is itself a store whose consolidated metadata the append would leave stale.
+            let bands = array.dims.first().filter(|d| !d.is_empty());
+            let (mut own, mut above) = (array.node.name(), array.node.parent());
+            while let Some(g) = above {
+                if bands.is_some_and(|d| other_array_has_dimension(&g, &own, d)) {
+                    return Err(unsupported("another array of its group has the dimension of its bands, and would be left short"));
+                }
+                let dir = Path::new(root_str).join(g.store_and_key().1);
+                let consolidated = std::fs::symlink_metadata(dir.join(".zmetadata")).is_ok()
+                    || crate::memfs::read(&dir.join("zarr.json"))
+                        .ok()
+                        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                        .is_some_and(|m| !m["consolidated_metadata"].is_null());
+                if g.parent().is_some() && consolidated {
+                    return Err(unsupported("a group above its array holds consolidated metadata, which would be left stale"));
+                }
+                (own, above) = (g.name(), g.parent());
+            }
+            // The one document written outside the array's directory, checked for links above.
+            if std::fs::symlink_metadata(Path::new(root_str).join(".zmetadata")).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(unsupported("its consolidated metadata is a symbolic link, which the new shape would be written through"));
+            }
+            // Read as it is: the store's own nodes hide it.
+            let group =
+                crate::memfs::read(&Path::new(root_str).join("zarr.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+            if group.is_some_and(|g| !g["consolidated_metadata"].is_null()) {
+                return Err(unsupported("its group holds consolidated metadata, which would be left stale"));
+            }
+            shape[0] += grow;
+            let new_bands = shape[0];
+            // The colour interpretation of each band, as a new raster of several bands has it.
+            let grown = |attrs: &mut Value| -> bool {
+                match attrs.get_mut("COLOR_INTERPRETATION").and_then(Value::as_array_mut) {
+                    Some(colors) => {
+                        colors.resize(new_bands, json!("Undefined"));
+                        true
+                    }
+                    None => false,
+                }
+            };
+            // Each document as it is, with the new shape: a store's own order (the array's, then the consolidated
+            // metadata that readers open first).
+            let prefix = if key.is_empty() { String::new() } else { format!("{key}/") };
+            // One that cannot be read as consolidated metadata is left as it is.
+            let mut consolidated = if version == Version::V2 {
+                root_node.json(".zmetadata").ok().flatten().filter(|c| c["metadata"].is_object())
+            } else {
+                None
+            };
+            if array.node.json(".zarray")?.is_some() {
+                let mut doc = array.node.json(".zarray")?.unwrap_or_default();
+                doc["shape"][0] = json!(new_bands);
+                let mut attrs = array.node.json(".zattrs")?.unwrap_or_else(|| json!({}));
+                let colors = grown(&mut attrs);
+                if let Some(c) = consolidated.as_mut() {
+                    c["metadata"][format!("{prefix}.zarray")] = doc.clone();
+                    if colors {
+                        c["metadata"][format!("{prefix}.zattrs")] = attrs.clone();
+                    }
+                }
+                documents.push((array_dir.join(".zarray")?, doc));
+                if colors {
+                    documents.push((array_dir.join(".zattrs")?, attrs));
+                }
+                documents.extend(consolidated.map(|c| root.join(".zmetadata").map(|d| (d, c))).transpose()?);
+            } else {
+                let mut doc = array.node.json("zarr.json")?.unwrap_or_default();
+                doc["shape"][0] = json!(new_bands);
+                if doc["attributes"].is_object() {
+                    grown(&mut doc["attributes"]);
+                }
+                documents.push((array_dir.join("zarr.json")?, doc));
+            }
+        }
+        let documents =
+            documents.into_iter().map(|(file, doc)| (file, serde_json::to_string_pretty(&doc).unwrap_or_default().into_bytes())).collect();
         Ok(Self {
             dir,
             array_dir,
-            documents: Vec::new(),
+            documents,
             version,
             compressor: (codec, Value::Null, None),
-            shape: array.shape.clone(),
+            shape,
             chunks,
             data_type: array.data_type,
             fill: array.fill,
@@ -5829,12 +5962,19 @@ impl ZarrWriter {
             zarr_format: if document(".zarray").is_some() { 2 } else { 3 },
             // Zarr v3 documents may have no `attributes`.
             attributes: if array.attrs.is_object() { array.attrs.clone() } else { json!({}) },
+            dimension_names: array.dims.clone(),
         })
     }
 
     /// The attributes of the array of a store opened with [`ZarrWriter::open`], as JSON (an object, empty when it has none).
     pub fn attributes(&self) -> String {
         self.attributes.to_string()
+    }
+
+    /// The array's dimension names of a store opened with [`ZarrWriter::open`] or [`ZarrWriter::append`], as its
+    /// metadata has them (empty when it has none).
+    pub fn dimension_names(&self) -> &[String] {
+        &self.dimension_names
     }
 
     /// The Zarr format of the store: 2 or 3.
@@ -5903,7 +6043,9 @@ impl ZarrWriter {
         }
         // Readers may already open the store, and would read the fill value for a chunk whose upload fails.
         if self.closed.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(Error::InvalidArgument("no block is written to an object store once `finish` was called".into()));
+            return Err(Error::InvalidArgument(
+                "no block is written to a store once `finish` was called on an object store, nor after `stop`".into(),
+            ));
         }
         // Overviews written before this block are stale until `finish` writes them again.
         if !self.levels.is_empty() {
@@ -6056,6 +6198,13 @@ impl ZarrWriter {
             }
         }
         Ok(())
+    }
+
+    /// Takes no more blocks, after a failure, once the blocks being written have ended: a block that ends later (a
+    /// computation's other threads) would overwrite what is written next, a retry.
+    pub fn stop(&self) {
+        let _none = self.removed.write().unwrap_or_else(|e| e.into_inner());
+        self.closed.store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Removes the store, after a failure that leaves it incomplete (the writer is then of no use): once the
@@ -7834,6 +7983,77 @@ mod tests {
         refused(&write("overviews", &[("OVERVIEW_LEVELS", "2")]), "overviews");
         refused(&write("blosc", &[("COMPRESS", "BLOSC")]), "compressed other than");
         refused(&dir.path().join("missing.zarr"), "does not exist");
+    }
+
+    /// Bands appended to an existing store (its last chunk, which is not full, written again with them) give the
+    /// files of the store written whole, byte for byte, once `finish` wrote the new shape, which readers do not see
+    /// before; a store that cannot take bands is refused.
+    #[test]
+    fn bands_appended_to_an_existing_store_give_the_store_written_whole() {
+        let (cols, rows, old, all) = (40, 24, 3, 5);
+        let crs = CrsInfo { epsg: Some(32631), ..Default::default() };
+        let values: Vec<u16> = (0..all * rows * cols).map(|i| (i % 1013) as u16 + 10).collect();
+        for (version, compress, nodata, bands_per_chunk) in [
+            ("ZARR_V2", "ZSTD", Some(9.0), 2),
+            ("ZARR_V3", "GZIP", None, 2),
+            ("ZARR_V2", "NONE", None, 4),
+            ("ZARR_V3", "NONE", Some(0.0), 1),
+        ] {
+            let raster = |bands: usize| {
+                let r = common::make_raster(
+                    cols,
+                    rows,
+                    bands,
+                    RasterData::U16(values[..bands * rows * cols].to_vec()),
+                    [500000.0, 10.0, 0.0, 4000000.0, 0.0, -10.0],
+                    crs.clone(),
+                    nodata,
+                )
+                .unwrap();
+                RasterDataset::with_driver(r, RasterDriver::Zarr, nodata.is_some())
+            };
+            let options = crate::RasterWriteOptions {
+                compression: Some(compress.into()),
+                creation_options: vec![("FORMAT".into(), version.into()), ("BLOCKSIZE".into(), format!("{bands_per_chunk},16,16"))],
+                ..Default::default()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let [at, whole] = ["at", "whole"].map(|name| {
+                let path = dir.path().join(name).join("a.zarr");
+                std::fs::create_dir(path.parent().unwrap()).unwrap();
+                path
+            });
+            crate::write_raster_dataset(&raster(old), at.to_str().unwrap(), &options).unwrap();
+            crate::write_raster_dataset(&raster(all), whole.to_str().unwrap(), &options).unwrap();
+            let writer = ZarrWriter::append(at.to_str().unwrap(), all - old).unwrap();
+            // The block of the last chunk of bands: the bands that were there, and the new ones.
+            let unit = writer.block_shape()[0];
+            let first = old - old % unit;
+            writer.write_block([first, 0, 0], [all - first, rows, cols], &RasterData::U16(values[first * rows * cols..].to_vec())).unwrap();
+            let name = format!("{version} {compress} {nodata:?} {bands_per_chunk}");
+            assert_eq!(locate(&Node::local(&at)).unwrap().0.shape[0], old, "{name}: shape before finish");
+            writer.finish().unwrap();
+            assert_eq!(tree(&at), tree(&whole), "{name}");
+            assert_eq!(locate(&Node::local(&at)).unwrap().0.shape[0], all, "{name}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.zarr");
+        let raster = common::make_raster(
+            cols,
+            rows,
+            1,
+            RasterData::U16(vec![5; cols * rows]),
+            [500000.0, 10.0, 0.0, 4000000.0, 0.0, -10.0],
+            crs,
+            None,
+        )
+        .unwrap();
+        let options = crate::RasterWriteOptions { creation_options: vec![("BLOCKSIZE".into(), "16,16".into())], ..Default::default() };
+        crate::write_raster_dataset(&RasterDataset::with_driver(raster, RasterDriver::Zarr, false), path.to_str().unwrap(), &options)
+            .unwrap();
+        let e = |bands| ZarrWriter::append(path.to_str().unwrap(), bands).err().unwrap().to_string();
+        assert!(e(1).contains("no band dimension"), "{}", e(1));
+        assert!(e(0).contains("no band to append"), "{}", e(0));
     }
 
     /// A store written block by block, in any order, holds the same files, byte for byte, as the whole

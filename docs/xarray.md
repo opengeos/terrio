@@ -122,16 +122,26 @@ work too); errors have rioxarray's names (`terrio.xarray.exceptions`: `MissingCR
   the store's). The region starts and ends on chunk boundaries (shard boundaries in a sharded
   store), its end at the array's, and the array has the store's data type, nodata, CRS and grid
   there: anything else is refused before a chunk is written. The store's metadata, coordinates and
-  other arrays are not touched, a failed computation leaves the chunks written so far (a process
-  killed while it writes a chunk may leave that chunk truncated), and the array and the store are
+  other arrays are not touched, a failed computation leaves the chunks written so far (each chunk is
+  written to a temporary file and renamed over the old one, so a failed write leaves the old chunk, except in a folder that takes no new file, where the chunk is written in place and a failed write can cut it short), and the array and the store are
   scaled the same (`scale_factor`, `add_offset` in the array's `encoding`, which is what
   encodes its pixels: one only in its attributes is refused). A store of several rasters is written by the
   path of one array (with `driver="Zarr"`); a store with overviews is refused (they would be
   stale), and so are one whose rows are stored south first, one of booleans, one with a symbolic
   link in its array's directory, one whose 64-bit integer fill value a float cannot hold, and one whose chunks are
-  compressed by anything but zlib, gzip, zstd or LZ4. To append to a store (`append_dim=`) or to
-  write a region of a store in an object store, use xarray's `to_zarr`; `to_raster` writes new
-  stores there.
+  compressed by anything but zlib, gzip, zstd or LZ4. `to_raster(path, append_dim="band")` (the
+  array's leading dimension, bands or time) appends the array to the bands of such a store, as
+  `to_zarr(append_dim=...)` does, with the same checks (and its name is the store's, case aside, unless the
+  store names it `Band`, as terrio and GDAL name any leading dimension): the array covers the store's rows and
+  columns, and a last chunk (or shard) that is not full is read back and written again with the
+  new bands in it. The new shape is written last, so a computation that fails leaves a store
+  that reads as it did (with the chunks it wrote in its files; in a folder that takes no new file, the last chunk is written again in place, and a failed write can cut it short; a process killed between
+  two of the metadata documents can leave them out of step); a store without a band
+  dimension (as terrio writes a raster of one band), one whose group holds another array with the bands' dimension (a
+  coordinate array of the bands, an auxiliary coordinate, another raster of the group), and a
+  Zarr v3 group with consolidated metadata are refused, and only the colour interpretation of the bands is
+  extended. To append or write a region in an object store, use
+  xarray's `to_zarr`; `to_raster` writes new stores there.
 - **Icechunk.** The arrays of an [Icechunk](https://icechunk.io/) repository (Zarr with commits, branches
   and tags) are opened by xarray through the `icechunk` package, and `.terrio` then works on them; they
   are written the same way. `terrio.open_raster` and the CLI read a repository too, at the last

@@ -131,10 +131,35 @@ impl PyZarrWriter {
         Ok(Self { inner, data_type })
     }
 
+    /// Opens an existing local Zarr store as `open` does, grown by `bands` along its band
+    /// dimension: write the blocks of the new bands, then call `finish`, which writes the new
+    /// shape. Readers see the store as it was until then.
+    ///
+    /// Args:
+    ///     path: The store's path.
+    ///     bands: The number of bands to append (more than 0).
+    ///
+    /// Raises:
+    ///     TerrioError: If `open` refuses the store, its array has no band dimension, or it has a
+    ///         coordinate array for its bands or consolidated metadata of Zarr v3.
+    #[staticmethod]
+    fn append(py: Python<'_>, path: &str, bands: usize) -> PyResult<Self> {
+        let inner = py.detach_result(|| terrio::ZarrWriter::append(path, bands)).py()?;
+        let data_type = inner.data_type();
+        Ok(Self { inner, data_type })
+    }
+
     /// The Zarr format of the store: 2 or 3.
     #[getter]
     fn zarr_format(&self) -> u8 {
         self.inner.zarr_format()
+    }
+
+    /// The dimension names of the array of a store opened with `open` or `append`, as its
+    /// metadata has them (empty when it has none).
+    #[getter]
+    fn dimension_names(&self) -> Vec<String> {
+        self.inner.dimension_names().to_vec()
     }
 
     /// The attributes of the array of a store opened with `open`, as JSON text.
@@ -188,6 +213,13 @@ impl PyZarrWriter {
     ///     TerrioError: If the store was removed, or a level cannot be read or written.
     fn finish(&self, py: Python<'_>) -> PyResult<()> {
         with_warnings(py, || self.inner.finish())
+    }
+
+    /// Takes no more blocks, after a failure, once the blocks being written have ended: one that
+    /// ends later would overwrite a retry.
+    fn stop(&self, py: Python<'_>) -> PyResult<()> {
+        // Without the GIL: it waits for the blocks being written, which may need it to end.
+        py.detach_value(|| self.inner.stop())
     }
 
     /// Removes the store, after a failure that leaves it incomplete.
