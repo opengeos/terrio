@@ -6722,6 +6722,30 @@ mod tests {
         assert!(!opened.unwrap().has_mask(), "EMPTY_DIR: no sidecar is read");
     }
 
+    /// A GeoTIFF or COG written whole over a file, as `write_raster_dataset` does, removes the `.msk`
+    /// sidecar of the file it replaces: it would mask the new file's pixels.
+    #[test]
+    fn a_whole_write_removes_the_stale_msk_sidecar() {
+        for driver in [RasterDriver::GTiff, RasterDriver::Cog] {
+            let dir = tempfile::tempdir().unwrap();
+            let tif = dir.path().join("w.tif").to_str().unwrap().to_string();
+            let write = |path: &str, value: u8| {
+                let cfg = crate::raster::RasterConfig { cols: 8, rows: 8, bands: 1, data_type: DataType::U8, ..Default::default() };
+                let r = crate::raster::Raster::from_data_native(cfg, RasterData::U8(vec![value; 64])).unwrap();
+                let options = crate::RasterWriteOptions { driver: Some(driver), ..Default::default() };
+                crate::write_raster_dataset(&RasterDataset::with_driver(r, driver, false), path, &options).unwrap();
+            };
+            write(&tif, 7);
+            write(&format!("{tif}.msk"), 0);
+            assert!(LazyRaster::open(&tif).unwrap().has_mask());
+            write(&tif, 9);
+            assert!(!std::path::Path::new(&format!("{tif}.msk")).exists(), "{driver:?}");
+            let mut r = LazyRaster::open(&tif).unwrap();
+            assert!(!r.has_mask(), "{driver:?}");
+            assert_eq!(r.read().unwrap().raster.data.to_f64_vec(), vec![9.0; 64]);
+        }
+    }
+
     /// Samples of `data_type`, `n` of them, from a deterministic sequence of `seed`.
     fn sequence(data_type: DataType, n: usize, seed: usize) -> RasterData {
         let at = |i: usize| (i * 7 + seed * 13) % 251;

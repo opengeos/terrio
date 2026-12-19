@@ -2657,6 +2657,14 @@ pub(crate) fn ensure_local_output_path(path: &std::path::Path) -> Result<()> {
     ensure_local_output(&path.to_string_lossy())
 }
 
+/// Removes the `.msk` sidecar a GeoTIFF or COG written over another left beside it: terrio writes
+/// a mask inside the file, and a sidecar of the old file would mask the new one (GDAL deletes the
+/// sidecars of a file it creates over). Called once the new file is in place; a sidecar that cannot
+/// be removed is left, as GDAL leaves it.
+pub(crate) fn remove_stale_mask(path: &str) {
+    let _ = std::fs::remove_file(format!("{path}.msk"));
+}
+
 /// Writes `raster`, declaring `nodata`. `sidecar`: the band nodata the caller then writes to a
 /// GeoTIFF's `.aux.xml`; `None` when the sidecar already there is kept (see
 /// `TiffOptions::sparse_unless_sidecar_differs`).
@@ -2744,7 +2752,7 @@ fn write_raster_with_nodata(
             crate::drivers::gtiff_write::write(raster, remote.path(), &opts)?;
             return remote.send();
         }
-        return crate::drivers::gtiff_write::write(raster, path, &opts);
+        return crate::drivers::gtiff_write::write(raster, path, &opts).map(|()| remove_stale_mask(path));
     }
     options.check_written_by_tiff_writer(driver)?;
     // Complex samples: GeoTIFFs written above, and GDAL's HFA driver below.
