@@ -157,3 +157,33 @@ def test_a_bands_name_no_directory_could_take_is_kept(tmp_path, name):
     assert _dimensions(tmp_path / "s.zarr")["s"] == [name, "y", "x"]
     with terrio.rio.open(str(tmp_path / "s.zarr")) as src:
         np.testing.assert_array_equal(src.read(), da.values)
+
+
+@pytest.mark.parametrize(
+    ("store", "dims"), [("time.zarr", ("time", "y", "x")), ("Band.zarr", ("band", "y", "x"))]
+)
+def test_a_store_named_after_its_bands_keeps_gdals_names_and_opens_in_xarray(tmp_path, store, dims):
+    da = _array(dims, 2)
+    da.terrio.to_raster(str(tmp_path / store))
+    stem = store[: -len(".zarr")]
+    assert _dimensions(tmp_path / store)[stem] == ["Band", "Y", "X"]
+    np.testing.assert_array_equal(
+        xr.open_zarr(tmp_path / store, consolidated=False)[stem].values, da.values
+    )
+
+
+def test_a_name_control_characters_spoil_keeps_gdals_names(tmp_path):
+    da = (
+        _array(("band", "y", "x"), 2)
+        .rename(y="a\x7fb")
+        .terrio.set_spatial_dims(x_dim="x", y_dim="a\x7fb")
+    )
+    da.terrio.to_raster(str(tmp_path / "s.zarr"))
+    assert _dimensions(tmp_path / "s.zarr")["s"] == ["Band", "Y", "X"]
+
+
+def test_names_given_that_repeat_the_arrays_are_refused(tmp_path):
+    with pytest.raises(Exception, match="repeats another name"):
+        _array(("band", "y", "x"), 2).terrio.to_raster(
+            str(tmp_path / "x.zarr"), dimension_names="Band,Y,X"
+        )

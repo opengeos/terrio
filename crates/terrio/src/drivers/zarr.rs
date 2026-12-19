@@ -5017,7 +5017,8 @@ impl DimensionNames {
                     .map(|n| (n.to_string(), "is the name of an array or a group the writer adds"))
             })
             .or_else(|| {
-                let repeated = |b: &str| b.is_empty() || [yn, xn].iter().any(|n| folded(n) == folded(b));
+                // The array's name too: xarray opens no array with a dimension of its own name.
+                let repeated = |b: &str| b.is_empty() || [array, yn, xn].iter().any(|n| folded(n) == folded(b));
                 band.filter(|b| repeated(b)).map(|b| (b.to_string(), "is empty or repeats another name, its case aside"))
             })
             .or_else(|| {
@@ -10384,6 +10385,7 @@ mod tests {
                     "time,lon,lat",
                     "latitude,y,x",
                     "LON,lat,x",
+                    "TDims,y,x",
                 ])
         {
             let err = write("tdims", &[("DIMENSION_NAMES", wrong)]).unwrap_err().to_string();

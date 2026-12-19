@@ -27,6 +27,7 @@ import json
 import math
 import os
 import threading
+import unicodedata
 import warnings
 from collections.abc import Callable, Hashable, Mapping
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -943,7 +944,7 @@ def _plain_names(stem: str, names: list[str]) -> bool:
         lower = n.lower()
         device = n.split(".")[0].rstrip().upper()
         return not (
-            any(c in '/\\<>:"|?*#%' or ord(c) < 32 for c in n)
+            any(c in '/\\<>:"|?*#%' or unicodedata.category(c) == "Cc" for c in n)
             or n.startswith(".")
             or n.endswith(".")
             or lower in ("zarr.json", "spatial_ref")
@@ -951,9 +952,8 @@ def _plain_names(stem: str, names: list[str]) -> bool:
             or device in _DEVICE_NAMES
         )
 
-    distinct = len({n.casefold() for n in [stem, rows, columns]}) == 3 and not any(
-        b.casefold() in (rows.casefold(), columns.casefold()) for b in band
-    )
+    # The array's name too: xarray opens no array with a dimension of its own name.
+    distinct = len({n.casefold() for n in [stem, *band, rows, columns]}) == len(names) + 1
     # The reader finds the rows and columns by name: no other dimension may take theirs.
     axes = (
         rows.lower() not in _X_NAMES
