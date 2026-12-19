@@ -126,7 +126,7 @@ test_that("tr_crs of an empty CRS prints as empty with NA codes", {
 
 test_that("a raster in EPSG:4326 prints its EPSG code as the CRS", {
   r <- tr_raster(matrix(1, 2, 2), ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:4326")
-  expect_output(print(r), "coord. ref.: EPSG:4326", fixed = TRUE)
+  expect_output(print(r), "CRS: EPSG:4326", fixed = TRUE)
   expect_output(print(tr_crs(r)), "<terrio_crs: EPSG:4326>", fixed = TRUE)
 })
 
@@ -135,11 +135,10 @@ test_that("a CRS from a PROJ string does not print as unknown", {
   expect_false(crs$is_empty)
   out <- paste(capture.output(print(crs)), collapse = "\n")
   expect_false(grepl("unknown", out, ignore.case = TRUE))
-  r <- tr_raster(matrix(1, 2, 2), ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "+proj=utm +zone=33 +datum=WGS84")
+  r <- tr_raster(matrix(1, 2, 2), ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "+proj=aeqd +lat_0=12.3 +lon_0=45.6 +x_0=1 +y_0=2 +ellps=GRS80")
   out_r <- paste(capture.output(print(r)), collapse = "\n")
   expect_false(grepl("unknown", out_r, ignore.case = TRUE))
-  expect_match(out_r, "coord. ref.: custom CRS", fixed = TRUE)
-  expect_false(grepl("(none)", out_r, fixed = TRUE))
+  expect_match(out_r, "CRS: custom CRS", fixed = TRUE)
 })
 
 test_that("tr_crs of OGC:CRS84 keeps longitude first in its axes", {

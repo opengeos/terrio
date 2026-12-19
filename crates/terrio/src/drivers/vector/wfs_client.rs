@@ -385,7 +385,13 @@ impl Service {
                 .iter()
                 .map(|t| {
                     let crs = t.srs.as_deref().and_then(|s| gml::parse_srs_name(s).ok());
-                    let crs = crs.as_ref().map(CrsSummary::new).unwrap_or(CrsSummary { epsg: None, name: None, wkt: None, esri: None });
+                    let crs = crs.as_ref().map(CrsSummary::new).unwrap_or(CrsSummary {
+                        epsg: None,
+                        name: None,
+                        wkt: None,
+                        esri: None,
+                        unknown: true,
+                    });
                     ServiceLayerInfo {
                         name: t.name.clone(),
                         title: t.title.clone(),
