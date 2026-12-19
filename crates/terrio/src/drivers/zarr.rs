@@ -5904,7 +5904,9 @@ impl ZarrWriter {
         }
         // Readers may already open the store, and would read the fill value for a chunk whose upload fails.
         if self.closed.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(Error::InvalidArgument("no block is written to an object store once `finish` was called, nor after `stop`".into()));
+            return Err(Error::InvalidArgument(
+                "no block is written to a store once `finish` was called on an object store, nor after `stop`".into(),
+            ));
         }
         // Overviews written before this block are stale until `finish` writes them again.
         if !self.levels.is_empty() {
