@@ -52,6 +52,10 @@ fn id(node: &Node) -> u64 {
 /// (a killed process, a full disk). Unlike `gtiff_update::replace_file` it syncs nothing: a chunk is small and
 /// written often, and syncing each slowed a region write by a third.
 fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    // A read-only file is written in place, which refuses it as before: a rename would not.
+    if std::fs::metadata(path)?.permissions().readonly() {
+        return std::fs::write(path, bytes);
+    }
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -300,6 +304,24 @@ mod tests {
         assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
         assert_eq!(std::fs::read(&target).unwrap(), b"new");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    /// A read-only file is refused, as an in-place write refuses it, not replaced.
+    #[test]
+    #[cfg(unix)]
+    fn a_read_only_file_is_refused_not_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("0.0");
+        std::fs::write(&file, b"old").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        // Root writes a read-only file anyway; the case does not arise.
+        if std::fs::OpenOptions::new().write(true).open(&file).is_ok() {
+            return;
+        }
+        assert!(super::Destination::Local(file.clone()).write(b"new".to_vec()).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     /// A file in a folder that takes no new file is written in place, as before the renamed one.
