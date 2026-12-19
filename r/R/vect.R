@@ -131,7 +131,7 @@
 #'   `KML`, `PMTiles`).
 #' @param ext Optional spatial filter extent: a named numeric
 #'   `c(xmin = , ymin = , xmax = , ymax = )` (in any order), `terra::ext()`,
-#'   `sf::st_bbox()` or `terrio_ext`, in the layer's CRS. Unnamed numerics are
+#'   `sf::st_bbox()` or `terrio_bounds`, in the layer's CRS. Unnamed numerics are
 #'   an error.
 #' @param crs Coordinate reference system string when constructing from text,
 #'   WKB, or coordinates. For `sf`, `sfc` and `SpatVector` input it replaces
@@ -149,10 +149,10 @@
 #' @return An object of class `"terrio_vect"`.
 #' @export
 #' @examples
-#' poly <- tr_vect("POLYGON ((-100 18, -98 18, -98 20, -100 20, -100 18))", crs = "EPSG:4326")
+#' poly <- tr_vector("POLYGON ((-100 18, -98 18, -98 20, -100 20, -100 18))", crs = "EPSG:4326")
 #' poly
-#' tr_ext(poly)
-tr_vect <- function(
+#' tr_bounds(poly)
+tr_vector <- function(
     x,
     layer = "",
     ext = NULL,
@@ -167,7 +167,7 @@ tr_vect <- function(
       stop("`ext`, `skip` and `max_features` apply only when reading a file or raw bytes.", call. = FALSE)
     }
     if (!is.null(crs) && !identical(crs, "")) {
-      stop("`crs` doesn't apply to a `terrio_vect`; set it with `tr_crs<-`.", call. = FALSE)
+      stop("`crs` doesn't apply to a `terrio_vect`; set it with `tr_assign_crs()`.", call. = FALSE)
     }
     if (nzchar(layer)) {
       lyr_nm <- as.character(layer)[1L]
@@ -188,11 +188,11 @@ tr_vect <- function(
     stop("`ext`, `skip` and `max_features` apply only when reading a file or raw bytes.", call. = FALSE)
   }
   if (!from_memory && nzchar(crs)) {
-    stop("`crs` doesn't apply to a file or raw bytes, which carry their own; set it after reading with `tr_crs<-`.", call. = FALSE)
+    stop("`crs` doesn't apply to a file or raw bytes, which carry their own; set it after reading with `tr_assign_crs()`.", call. = FALSE)
   }
   if (inherits(x, c("sf", "sfc", "SpatVector"))) {
     out <- as_terrio(x)
-    if (nzchar(crs)) tr_crs(out) <- crs
+    if (nzchar(crs)) out <- tr_assign_crs(out, crs)
     return(out)
   }
   bbox_vec <- .normalize_filter_ext(ext)
@@ -272,7 +272,7 @@ tr_vect <- function(
   stop(sprintf("Cannot construct `terrio_vect` from object of class '%s'.", class(x)[1L]), call. = FALSE)
 }
 
-# Normalize an extent (named numeric, `terrio_ext`, `SpatExtent`, or `sf` `bbox`)
+# Normalize an extent (named numeric, `terrio_bounds`, `SpatExtent`, or `sf` `bbox`)
 # into Rust `VectorOpenOptions::spatial_filter` order `(min_x, min_y, max_x, max_y)`.
 .normalize_filter_ext <- function(ext) {
   if (is.null(ext)) {
@@ -280,7 +280,7 @@ tr_vect <- function(
   }
   b <- .ext_terra_order(ext)
   if (is.null(b)) {
-    stop("`ext` must be a named numeric vector `c(xmin = , ymin = , xmax = , ymax = )`, `sf::st_bbox()`, `terra::ext()`, or a `terrio_ext` object.", call. = FALSE)
+    stop("`ext` must be a named numeric vector `c(xmin = , ymin = , xmax = , ymax = )`, `sf::st_bbox()`, `terra::ext()`, or a `terrio_bounds` object.", call. = FALSE)
   }
   c(b[1L], b[3L], b[2L], b[4L])
 }
@@ -382,7 +382,7 @@ tr_vect <- function(
 #' @return A character vector of layer names.
 #' @export
 #' @examples
-#' v <- tr_vect("POINT (-99.13 19.43)", crs = "EPSG:4326")
+#' v <- tr_vector("POINT (-99.13 19.43)", crs = "EPSG:4326")
 #' tr_list_layers(v)
 tr_list_layers <- function(x) {
   if (inherits(x, "terrio_vect")) {
@@ -435,8 +435,8 @@ print.terrio_vect <- function(x, ...) {
 }
 
 #' @export
-as.data.frame.terrio_vect <- function(x, row.names = NULL, optional = FALSE, geom = c("none", "wkt", "wkb"), ...) {
-  geom <- match.arg(geom)
+as.data.frame.terrio_vect <- function(x, row.names = NULL, optional = FALSE, geometry = c("none", "wkt", "wkb"), ...) {
+  geometry <- match.arg(geometry)
   h <- .vect_handle(x)
   n <- h$dims()[1L]
   lst <- h$attributes_df()
@@ -449,17 +449,17 @@ as.data.frame.terrio_vect <- function(x, row.names = NULL, optional = FALSE, geo
   if (!is.null(row.names)) {
     rownames(df) <- row.names
   }
-  if (geom != "none") {
+  if (geometry != "none") {
     gcol <- "geometry"
     if (gcol %in% colnames(df)) {
-      gcol <- paste0(geom, "_geometry")
+      gcol <- paste0(geometry, "_geometry")
       k <- 1L
       while (gcol %in% colnames(df)) {
-        gcol <- sprintf("%s_geometry_%d", geom, k)
+        gcol <- sprintf("%s_geometry_%d", geometry, k)
         k <- k + 1L
       }
     }
-    if (geom == "wkt") {
+    if (geometry == "wkt") {
       df[[gcol]] <- h$wkt_vec()
     } else {
       df[[gcol]] <- I(h$wkb_list())
