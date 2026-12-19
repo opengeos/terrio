@@ -335,9 +335,18 @@ fn crs_json_reports_vertical_axis_axes_and_conflicts() {
     let crs84 = parse_json(&["crs", "OGC:CRS84", "--json"]);
     assert_eq!(crs84["geographic"], true);
     assert_eq!(crs84["has_height"], false);
+    assert_eq!(crs84["axis_order"], "east, north");
     assert!(crs84.get("vertical_axis").is_none());
     assert_eq!(crs84["axes"][0]["abbrev"], "Lon");
     assert_eq!(crs84["axes"][1]["abbrev"], "Lat");
+
+    // Definition read from a file retains OGC:CRS84 longitude-first axes and axis_order in JSON.
+    let crs84_file = dir.path().join("crs84.txt");
+    std::fs::write(&crs84_file, "OGC:CRS84\n").unwrap();
+    let crs84_from_file = parse_json(&["crs", crs84_file.to_str().unwrap(), "--json"]);
+    assert_eq!(crs84_from_file["axis_order"], "east, north");
+    assert_eq!(crs84_from_file["axes"][0]["abbrev"], "Lon");
+    assert_eq!(crs84_from_file["axes"][1]["abbrev"], "Lat");
 
     // `--json` conflicts with single-format exports and coordinate transformations.
     for bad in [

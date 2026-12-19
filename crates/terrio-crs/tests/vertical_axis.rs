@@ -252,10 +252,47 @@ fn a_proj_string_beside_a_vertical_wkt_defines_axis_order_body_and_axes() {
             assert_eq!(crs.body(), Some("Earth"), "{wkt} + {other_proj}");
         }
 
+        // Geocentric PROJ string beside a foot-based vertical WKT keeps the PROJ string's own unit.
+        for (geocent_proj, want_unit, want_factor) in
+            [("+proj=geocent +datum=WGS84", "metre", 1.0), ("+proj=geocent +datum=WGS84 +units=us-ft", "US survey foot", FT_US)]
+        {
+            let crs = SpatialRef { epsg: None, wkt: Some(wkt.into()), proj4: Some(geocent_proj.into()), esri: None };
+            let geocent_axes = crs.axes();
+            assert_eq!(geocent_axes.len(), 3, "{wkt} + {geocent_proj}: {geocent_axes:?}");
+            for ax in &geocent_axes {
+                assert_eq!(ax.unit_name, want_unit, "{wkt} + {geocent_proj}: {ax:?}");
+                assert!((ax.unit_conversion_factor - want_factor).abs() <= 1e-12 * want_factor);
+            }
+        }
+
         // An unreadable PROJ string beside a vertical WKT yields unknown/none, not the WKT's axis.
         let invalid = SpatialRef { epsg: None, wkt: Some(wkt.into()), proj4: Some("+proj=not_a_real_projection".into()), esri: None };
         assert_eq!(invalid.vertical_axis(), None, "{wkt}: invalid PROJ vertical_axis");
         assert_eq!(invalid.axis_order(), AxisOrder::Unknown, "{wkt}: invalid PROJ axis_order");
         assert_eq!(invalid.body(), None, "{wkt}: invalid PROJ body");
     }
+}
+
+#[test]
+fn a_proj_string_beside_a_vertical_epsg_code_defines_the_crs() {
+    let base = SpatialRef::from_epsg(5715).unwrap();
+    assert_axis_eq("EPSG:5715", &base, Some((Some(5715), 1.0, true)));
+
+    let mut overridden_2d = base.clone();
+    overridden_2d.proj4 = Some("+proj=longlat +datum=WGS84".into());
+    assert_eq!(overridden_2d.vertical_axis(), None);
+    assert_eq!(overridden_2d.axis_order(), AxisOrder::EastNorth);
+    assert_eq!(overridden_2d.body(), Some("Earth"));
+    let axes = overridden_2d.axes();
+    assert_eq!(axes.len(), 2, "{axes:?}");
+    assert_eq!((axes[0].direction.as_str(), axes[1].direction.as_str()), ("east", "north"));
+    assert!(!overridden_2d.is_same(&base, false));
+    assert!(overridden_2d.is_same(&SpatialRef::from_proj4("+proj=longlat +datum=WGS84").unwrap(), false));
+
+    let mut overridden_geoid = base;
+    overridden_geoid.proj4 = Some("+proj=longlat +datum=WGS84 +geoidgrids=egm96_15.gtx +vunits=us-ft +type=crs".into());
+    assert_axis_eq("EPSG:5715 + geoid PROJ", &overridden_geoid, Some((None, FT_US, false)));
+    assert_eq!(overridden_geoid.axis_order(), AxisOrder::EastNorth);
+    assert_eq!(overridden_geoid.body(), Some("Earth"));
+    assert_eq!(overridden_geoid.axes().len(), 3);
 }

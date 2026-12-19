@@ -726,35 +726,43 @@ impl SpatialRef {
     /// shapefile's `.prj`). Special files, including pipes and devices, are refused without
     /// reading them. Use [`Self::parse_literal`] for text read by the caller.
     pub fn parse(s: &str) -> Result<Self> {
-        Self::parse_definition(s, true)
+        Self::parse_definition(s, true).map(|(crs, _)| crs)
     }
 
     /// Parses a literal authority reference, WKT, PROJ or PROJJSON definition without
     /// interpreting the input as a local filename. Use this for external metadata.
     pub fn parse_literal(s: &str) -> Result<Self> {
-        Self::parse_definition(s, false)
+        Self::parse_definition(s, false).map(|(crs, _)| crs)
+    }
+
+    /// Parses a CRS definition (literal or regular file) and returns both the parsed CRS and the
+    /// effective literal definition text (the file's contents when read from a file).
+    #[doc(hidden)]
+    pub fn parse_with_definition(s: &str) -> Result<(Self, String)> {
+        Self::parse_definition(s, true).map(|(crs, def)| (crs, def.into_owned()))
     }
 
     /// [`Self::parse`], reading a file only when `files` (not for a file's own text).
     #[cfg_attr(target_family = "wasm", allow(unused_variables))]
-    fn parse_definition(s: &str, files: bool) -> Result<Self> {
+    fn parse_definition<'a>(s: &'a str, files: bool) -> Result<(Self, std::borrow::Cow<'a, str>)> {
         // The definition ends at its first NUL, as PROJ's `proj_create` reads it.
         let s = until_nul(s).trim();
+        let literal = |crs: Result<Self>| crs.map(|c| (c, std::borrow::Cow::Borrowed(s)));
         if s.is_empty() {
             return Err(Error::Crs("empty definition".into()));
         }
         let upper = s.to_ascii_uppercase();
         if is_wgs84_alias(&upper) {
-            return Self::from_epsg(4326);
+            return literal(Self::from_epsg(4326));
         }
         if s.starts_with('+') {
-            return Self::from_proj4(s);
+            return literal(Self::from_proj4(s));
         }
         if s.starts_with('{') {
-            return Self::from_projjson(s);
+            return literal(Self::from_projjson(s));
         }
         if let Some(code) = iau::reference(s) {
-            return Self::from_iau(code?);
+            return literal(Self::from_iau(code?));
         }
         // OGC 07-092r3 7.5.2: two CRS components, not a single authority reference.
         // GDAL 3.13.3 retains the horizontal and vertical parts of this form.
@@ -775,7 +783,7 @@ impl SpatialRef {
                 }
                 code.parse().map_err(|_| Error::Crs(format!("invalid compound CRS code '{code}'")))
             };
-            return Self::compound_reference(code(horizontal)?, code(vertical)?);
+            return literal(Self::compound_reference(code(horizontal)?, code(vertical)?));
         }
         // `EPSG:4326+5773`: a horizontal and a vertical CRS.
         if let Some(rest) = upper.strip_prefix("EPSG:")
@@ -783,7 +791,7 @@ impl SpatialRef {
             && h.trim().bytes().chain(v.trim().bytes()).all(|byte| byte.is_ascii_digit())
             && let (Ok(h), Ok(v)) = (h.trim().parse::<u32>(), v.trim().parse::<u32>())
         {
-            return Self::compound_reference(h, v);
+            return literal(Self::compound_reference(h, v));
         }
         if looks_like_wkt(s) {
             // As GDAL's `importFromWkt`: WKT its reader refuses (unbalanced, nested deeper than
@@ -798,13 +806,13 @@ impl SpatialRef {
             if !root.args.iter().any(|arg| matches!(arg, wkt1::Arg::Node(_))) {
                 return Err(Error::Crs(format!("WKT {} has no definition after its name: '{}'", root.key, head())));
             }
-            return Ok(Self::from_wkt(s));
+            return Ok((Self::from_wkt(s), std::borrow::Cow::Borrowed(s)));
         }
         if let Some(code) = esri_reference(&upper) {
-            return Self::from_esri(code);
+            return literal(Self::from_esri(code));
         }
         if let Some(code) = epsg_reference(s) {
-            return Self::from_epsg(code);
+            return literal(Self::from_epsg(code));
         }
         // A file, read as GDAL's `SetFromUserInput` reads one: into a 100,000-byte buffer, a file
         // filling it (99,999 bytes or more) refused rather than read whole, as `/dev/zero` was;
@@ -819,7 +827,9 @@ impl SpatialRef {
                 && (bytes.len() as u64) < MAX
                 && let Ok(text) = String::from_utf8(bytes)
             {
-                return Self::parse_definition(&text, false).map_err(|_| Error::Crs(format!("cannot parse CRS definition file '{s}'")));
+                let (crs, def) =
+                    Self::parse_definition(&text, false).map_err(|_| Error::Crs(format!("cannot parse CRS definition file '{s}'")))?;
+                return Ok((crs, std::borrow::Cow::Owned(def.into_owned())));
             }
         }
         Err(Error::Crs(format!("cannot parse '{s}'")))
@@ -1173,13 +1183,13 @@ impl SpatialRef {
     /// ```
     pub fn vertical_axis(&self) -> Option<VerticalAxis> {
         // A vertical CRS alone, by its code or its WKT (`VERT_CS`, ESRI's `VERTCS`, `VERTCRS`). A
-        // WKT whose unit is unreadable (not a positive number) has no axis to give: `None`.
-        if let Some(code) = self.epsg
+        // PROJ string beside either defines the CRS instead, as `Def::build` reads it. A WKT whose
+        // unit is unreadable (not a positive number) has no axis to give: `None`.
+        if let Some(code) = self.standalone_vertical_epsg()
             && let Some(v) = epsg::vertical(code)
         {
             return Some(VerticalAxis { epsg: Some(code), to_meter: v.to_meter, down: v.down });
         }
-        // A PROJ string beside the WKT defines the CRS instead, as `Def::build` reads it.
         if let Some(w) = self.standalone_vertical_wkt() {
             let (to_meter, down) = vertical_unit_and_direction(w)?;
             return Some(VerticalAxis { epsg: def::vertical_code(w), to_meter, down });
@@ -1187,6 +1197,12 @@ impl SpatialRef {
         let def = Def::shared(self).ok()?;
         let v = def.vertical()?;
         Some(VerticalAxis { epsg: v.code, to_meter: v.to_meter, down: v.down })
+    }
+
+    /// The CRS's standalone vertical EPSG code, only when no PROJ string beside it defines the CRS
+    /// instead (as `Def::build` reads it).
+    pub(crate) fn standalone_vertical_epsg(&self) -> Option<u32> {
+        self.epsg.filter(|&c| self.proj4.is_none() && epsg::vertical(c).is_some())
     }
 
     /// The CRS's standalone vertical WKT (`VERT_CS`, ESRI's `VERTCS`, `VERTCRS`, `VERTICALCRS`),
@@ -1237,14 +1253,16 @@ impl SpatialRef {
     /// ```
     pub fn axis_order(&self) -> AxisOrder {
         // A vertical CRS, by its code or its standalone vertical WKT (`VERT_CS`, ESRI's `VERTCS`,
-        // `VERTCRS`, `VERTICALCRS`), has a single axis. A PROJ string beside the WKT defines the
+        // `VERTCRS`, `VERTICALCRS`), has a single axis. A PROJ string beside either defines the
         // CRS instead, as `Def::build` and `Self::vertical_axis` read it.
-        if self.epsg.and_then(epsg::vertical).is_some() || self.standalone_vertical_wkt().is_some() {
+        if self.standalone_vertical_epsg().is_some() || self.standalone_vertical_wkt().is_some() {
             return AxisOrder::Other;
         }
         // An EPSG code terrio reads only through wbprojection, whose WKT has no axes (it drops
         // the west-orientated ones of EPSG:3053 and others).
-        if self.epsg.is_some_and(|c| epsg::get(c).is_none() && epsg::compound(c).is_none() && self.wkt == registry_wkt(c)) {
+        if self.proj4.is_none()
+            && self.epsg.is_some_and(|c| epsg::get(c).is_none() && epsg::compound(c).is_none() && self.wkt == registry_wkt(c))
+        {
             return AxisOrder::Unknown;
         }
         let Ok(def) = Def::shared(self) else { return AxisOrder::Unknown };
@@ -1390,8 +1408,8 @@ impl SpatialRef {
     /// ```
     pub fn body(&self) -> Option<&'static str> {
         // A vertical CRS has no ellipsoid, and PROJ no body for it (#1012 item 41). A PROJ string
-        // beside a vertical WKT defines the CRS instead, as `Def::build` reads it.
-        if self.epsg.and_then(epsg::vertical).is_some() || self.standalone_vertical_wkt().is_some() {
+        // beside a vertical code or WKT defines the CRS instead, as `Def::build` reads it.
+        if self.standalone_vertical_epsg().is_some() || self.standalone_vertical_wkt().is_some() {
             return None;
         }
         let def = Def::shared(self).ok()?;

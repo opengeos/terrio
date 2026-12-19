@@ -404,7 +404,7 @@ fn split_compound_srs(s: &SpatialRef) -> Option<(SpatialRef, VerticalInfo)> {
 }
 
 fn vertical_only_info(s: &SpatialRef) -> Option<VerticalInfo> {
-    if let Some(code) = s.epsg.filter(|&c| epsg::vertical(c).is_some()) {
+    if let Some(code) = s.standalone_vertical_epsg() {
         return VerticalInfo::from_epsg(code);
     }
     let wkt = s.standalone_vertical_wkt()?;

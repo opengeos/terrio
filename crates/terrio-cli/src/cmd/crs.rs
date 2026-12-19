@@ -10,9 +10,7 @@
 use clap::builder::TypedValueParser;
 use serde::Serialize;
 use std::io::Write;
-use terrio::crs::{
-    AUTHORITIES, AxisInfo, AxisOrder, CrsKind, CrsQuery, ProjParams, SpatialRef, TransformOptions, Transformer, VerticalAxis, list_crs,
-};
+use terrio::crs::{AUTHORITIES, AxisInfo, AxisOrder, CrsKind, CrsQuery, ProjParams, SpatialRef, TransformOptions, Transformer, list_crs};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -80,7 +78,7 @@ pub struct Args {
 }
 
 pub fn run(a: Args) -> terrio::Result<()> {
-    let src = SpatialRef::parse(&a.crs)?;
+    let (src, definition) = SpatialRef::parse_with_definition(&a.crs)?;
     if a.projjson {
         println!("{}", src.to_projjson()?);
         return Ok(());
@@ -103,40 +101,13 @@ pub fn run(a: Args) -> terrio::Result<()> {
         return Ok(());
     }
     let Some(to) = a.to else {
+        let desc = describe_crs(&src, &definition, a.wkt, a.json);
         if a.json {
-            let desc = describe_crs(&src, &a.crs, a.wkt);
             let json = serde_json::to_string_pretty(&desc).map_err(|e| terrio::Error::InvalidData(e.to_string()))?;
             println!("{json}");
             return Ok(());
         }
-        println!("{}", terrio::crs::escape_nul(&src.label()));
-        if let Some(name) = src.name() {
-            println!("Name: {}", terrio::crs::escape_nul(&name));
-        }
-        println!("Geographic: {}", src.is_geographic());
-        if src.is_geocentric() {
-            println!("Geocentric: true");
-        }
-        println!("Axis order: {}", axis_order_label(src.axis_order()));
-        if let Some(body) = src.body() {
-            println!("Body: {body}");
-        }
-        if let Some(p) = src.projection_params() {
-            println!(
-                "Method: {} (lon_0={} lat_0={} k_0={} x_0={} y_0={} prime meridian={} a={} b={} metres per unit={})",
-                p.method, p.lon_0, p.lat_0, p.k_0, p.x_0, p.y_0, p.prime_meridian, p.a, p.b, p.to_meter
-            );
-        }
-        if let Some(v) = src.vertical_axis() {
-            let axes = src.axes_for_definition(&a.crs);
-            let vertical_info = matching_vertical_axis_info(&axes, v.down);
-            println!("Vertical axis: {}", format_vertical_axis(&v, vertical_info));
-        }
-        if a.wkt
-            && let Some(w) = src.to_wkt()
-        {
-            println!("{}", terrio::crs::escape_nul(&w));
-        }
+        print_crs_text(&desc);
         return Ok(());
     };
     let dst = SpatialRef::parse(&to)?;
@@ -286,6 +257,15 @@ fn axis_order_label(order: AxisOrder) -> &'static str {
     }
 }
 
+fn axis_order_from_axes(axes: &[AxisInfo]) -> AxisOrder {
+    match (axes.first().map(|a| a.direction.as_str()), axes.get(1).map(|a| a.direction.as_str())) {
+        (Some("east"), Some("north")) => AxisOrder::EastNorth,
+        (Some("north"), Some("east")) => AxisOrder::NorthEast,
+        (Some(_), _) => AxisOrder::Other,
+        _ => AxisOrder::Unknown,
+    }
+}
+
 fn vertical_direction_label(down: bool) -> &'static str {
     if down { "down" } else { "up" }
 }
@@ -295,31 +275,56 @@ fn matching_vertical_axis_info(axes: &[AxisInfo], down: bool) -> Option<&AxisInf
     axes.last().filter(|ax| ax.direction == dir)
 }
 
-fn format_vertical_axis(v: &VerticalAxis, info: Option<&AxisInfo>) -> String {
-    let direction = vertical_direction_label(v.down);
-    let name = info.map(|a| a.name.as_str()).filter(|s| !s.is_empty());
-    let unit_name = info.map(|a| a.unit_name.as_str()).filter(|s| !s.is_empty());
+fn format_vertical_axis(v: &VerticalAxisDescription) -> String {
     let mut details = Vec::new();
     if let Some(code) = v.epsg {
         details.push(format!("EPSG:{code}"));
     }
-    if name.is_some() {
-        details.push(format!("direction={direction}"));
+    if v.name.is_some() {
+        details.push(format!("direction={}", v.direction));
     }
-    if let Some(unit) = unit_name {
+    if let Some(unit) = v.unit_name.as_deref() {
         details.push(format!("unit={}", terrio::crs::escape_nul(unit)));
     }
     details.push(format!("metres per unit={}", v.to_meter));
-    let head = match name {
+    let head = match v.name.as_deref() {
         Some(n) => terrio::crs::escape_nul(n),
-        None => std::borrow::Cow::Borrowed(direction),
+        None => std::borrow::Cow::Borrowed(v.direction),
     };
     format!("{head} ({})", details.join(", "))
 }
 
-fn describe_crs(src: &SpatialRef, definition: &str, include_wkt: bool) -> CrsDescription {
+fn print_crs_text(desc: &CrsDescription) {
+    println!("{}", terrio::crs::escape_nul(&desc.label));
+    if let Some(name) = desc.name.as_deref() {
+        println!("Name: {}", terrio::crs::escape_nul(name));
+    }
+    println!("Geographic: {}", desc.geographic);
+    if desc.geocentric {
+        println!("Geocentric: true");
+    }
+    println!("Axis order: {}", desc.axis_order);
+    if let Some(body) = desc.body {
+        println!("Body: {body}");
+    }
+    if let Some(p) = &desc.method {
+        println!(
+            "Method: {} (lon_0={} lat_0={} k_0={} x_0={} y_0={} prime meridian={} a={} b={} metres per unit={})",
+            p.method, p.lon_0, p.lat_0, p.k_0, p.x_0, p.y_0, p.prime_meridian, p.a, p.b, p.to_meter
+        );
+    }
+    if let Some(v) = &desc.vertical_axis {
+        println!("Vertical axis: {}", format_vertical_axis(v));
+    }
+    if let Some(w) = desc.wkt.as_deref() {
+        println!("{}", terrio::crs::escape_nul(w));
+    }
+}
+
+fn describe_crs(src: &SpatialRef, definition: &str, include_wkt: bool, definition_axis_order: bool) -> CrsDescription {
     let (authority, code) = src.authority().map_or((None, None), |(a, c)| (Some(a), Some(c)));
     let axes = src.axes_for_definition(definition);
+    let axis_order = if definition_axis_order && axes != src.axes() { axis_order_from_axes(&axes) } else { src.axis_order() };
     let vertical_axis = src.vertical_axis().map(|v| {
         let info = matching_vertical_axis_info(&axes, v.down);
         let non_empty = |s: &str| (!s.is_empty()).then(|| s.to_string());
@@ -341,7 +346,7 @@ fn describe_crs(src: &SpatialRef, definition: &str, include_wkt: bool) -> CrsDes
         geographic: src.is_geographic(),
         geocentric: src.is_geocentric(),
         has_height: src.has_height(),
-        axis_order: axis_order_label(src.axis_order()),
+        axis_order: axis_order_label(axis_order),
         body: src.body(),
         method: src.projection_params().map(Into::into),
         vertical_axis,

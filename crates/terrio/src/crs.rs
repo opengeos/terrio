@@ -298,6 +298,13 @@ impl SpatialRef {
         initialize();
         terrio_crs::SpatialRef::parse(s).map(Into::into).map_err(Into::into)
     }
+    /// Parses a CRS definition (literal or regular file) and returns both the parsed CRS and the
+    /// effective literal definition text (the file's contents when read from a file).
+    #[doc(hidden)]
+    pub fn parse_with_definition(s: &str) -> Result<(Self, String)> {
+        initialize();
+        terrio_crs::SpatialRef::parse_with_definition(s).map(|(crs, def)| (crs.into(), def)).map_err(Into::into)
+    }
     /// Parses a literal CRS definition without opening local files named by external metadata.
     pub fn parse_literal(s: &str) -> Result<Self> {
         initialize();
@@ -487,8 +494,8 @@ impl SpatialRef {
         self.as_core().has_height()
     }
     /// The unit and direction of the CRS's gravity-related height (or depth) axis: that of a
-    /// vertical CRS, or of a compound CRS's vertical CRS (see the standalone engine's
-    /// `SpatialRef::vertical_axis`).
+    /// vertical CRS, or of a compound CRS's vertical CRS, as PROJ 9.9.0 reads
+    /// `proj_crs_get_sub_crs(crs, 1)` (see the standalone engine's `SpatialRef::vertical_axis`).
     ///
     /// `None` for a CRS without a vertical CRS (2D CRSs, and geographic 3D or geocentric CRSs
     /// whose heights are ellipsoidal rather than gravity-related).
@@ -1294,6 +1301,12 @@ mod vertical_axis_tests {
         assert_vertical_axis(&crs, None, FT_US, false, "proj4 beside vertical WKT");
         assert_eq!(crs.axis_order(), AxisOrder::EastNorth);
         assert_eq!(crs.body(), Some("Earth"));
+
+        let mut coded = SpatialRef::from_epsg(5715).unwrap();
+        coded.proj4 = Some("+proj=longlat +datum=WGS84".into());
+        assert_eq!(coded.vertical_axis(), None);
+        assert_eq!(coded.axis_order(), AxisOrder::EastNorth);
+        assert_eq!(coded.body(), Some("Earth"));
     }
 
     #[test]
