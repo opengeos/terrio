@@ -21,7 +21,7 @@ mod syntax;
 
 use super::xml;
 use crate::{Error, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 /// The deepest nesting of enumerations read, and of definitions followed through domains,
@@ -102,6 +102,8 @@ pub(crate) struct Class {
 #[derive(Debug, Clone)]
 pub(crate) struct Domain {
     pub name: String,
+    /// `(FINAL)`: no domain extends it.
+    pub is_final: bool,
     pub extends: Option<String>,
     /// `None`: `= MANDATORY;` alone, which takes the type of the base domain.
     pub ty: Option<Type>,
@@ -150,6 +152,28 @@ pub(crate) struct Role {
     pub stated: bool,
 }
 
+/// The elements of an enumeration, as written.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Enumeration {
+    pub elements: Vec<Element>,
+    /// `: FINAL`: an extension adds no elements next to these.
+    pub is_final: bool,
+    /// `ORDERED` or `CIRCULAR`.
+    pub ordered: bool,
+}
+
+/// An element of an enumeration, with the elements under it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Element {
+    /// A name, or in an extension the path to the element of the base that it extends.
+    pub name: String,
+    pub description: Option<String>,
+    pub display_name: Option<String>,
+    pub children: Vec<Element>,
+    /// `: FINAL` or `(FINAL)` under it: an extension adds no elements next to its children.
+    pub is_final: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Type {
     /// `NAME`, `URI`, formatted values, object identifiers, black boxes, class
@@ -167,8 +191,10 @@ pub(crate) enum Type {
         integer: bool,
         unit: Option<String>,
     },
-    /// An enumeration: its values are text in the file, so only its syntax is read.
-    Enumeration,
+    /// An enumeration: its values are text in the file.
+    Enumeration(Enumeration),
+    /// `ALL OF` an enumeration domain, the name written: its values are text in the file.
+    AllOf(String),
     /// `COORD`, `POLYLINE`, `SURFACE` and `AREA`.
     Geometry,
     /// A domain, structure or class, by the name written.
@@ -930,8 +956,8 @@ impl Parser {
                 break;
             }
             self.reads();
-            let mut domain = Domain { name: self.name()?, extends: None, ty: None, mandatory: false };
-            self.properties(&["ABSTRACT", "FINAL"])?;
+            let mut domain = Domain { name: self.name()?, is_final: false, extends: None, ty: None, mandatory: false };
+            domain.is_final = self.properties(&["ABSTRACT", "FINAL"])?.iter().any(|f| f == "FINAL");
             if self.eat_kw("EXTENDS") {
                 domain.extends = Some(self.qname()?);
             }
@@ -990,14 +1016,7 @@ impl Parser {
     fn class(&mut self) -> Res<Class> {
         self.reads();
         let is_structure = self.is_kw("STRUCTURE");
-        let docs: Vec<&str> = self
-            .notes_here()
-            .filter_map(|n| match n {
-                Note::Documentation(d) if !d.is_empty() => Some(d.as_str()),
-                _ => None,
-            })
-            .collect();
-        let description = (!docs.is_empty()).then(|| docs.join("\n"));
+        let description = self.documentation_here();
         let display_name = self.display_name_here();
         self.i += 1;
         let mut class = Class { name: self.name()?, is_structure, description, display_name, ..Default::default() };
@@ -1063,6 +1082,18 @@ impl Parser {
         // The notes are in the order of the tokens they precede.
         let from = self.notes.partition_point(|n| n.0 < self.i);
         self.notes[from..].iter().take_while(|n| n.0 == self.i).map(|n| &n.1)
+    }
+
+    /// The `/** */` comments before the current token, one per line.
+    fn documentation_here(&self) -> Option<String> {
+        let docs: Vec<&str> = self
+            .notes_here()
+            .filter_map(|n| match n {
+                Note::Documentation(d) if !d.is_empty() => Some(d.as_str()),
+                _ => None,
+            })
+            .collect();
+        (!docs.is_empty()).then(|| docs.join("\n"))
     }
 
     /// The last display name before the current token.
@@ -1340,8 +1371,7 @@ impl Parser {
                 "ALL" => {
                     self.i += 1;
                     self.expect_kw("OF")?;
-                    self.qname()?;
-                    Ok(Type::Text)
+                    Ok(Type::AllOf(self.qname()?))
                 }
                 "OID" => {
                     self.i += 1;
@@ -1398,9 +1428,9 @@ impl Parser {
                 _ => Ok(Type::Named(self.qname()?)),
             },
             Tok::Sym("(") => {
-                self.enumeration(0)?;
-                let _ = self.eat_kw("ORDERED") || self.eat_kw("CIRCULAR");
-                Ok(Type::Enumeration)
+                let (elements, is_final) = self.enumeration(0)?;
+                let ordered = self.eat_kw("ORDERED") || self.eat_kw("CIRCULAR");
+                Ok(Type::Enumeration(Enumeration { elements, is_final, ordered }))
             }
             Tok::Num(_) | Tok::Sym("-" | "+") => {
                 let (integer, unit) = self.numeric()?;
@@ -1571,37 +1601,44 @@ impl Parser {
         }
     }
 
-    /// `( element { , element } [ : FINAL ] )` or `( FINAL )`, at nesting `depth`: checked, not kept.
-    fn enumeration(&mut self, depth: usize) -> Res<()> {
+    /// `( element { , element } [ : FINAL ] )` or `( FINAL )`, at nesting `depth`, and
+    /// whether it is `FINAL`.
+    fn enumeration(&mut self, depth: usize) -> Res<(Vec<Element>, bool)> {
         if depth >= MAX_NESTING {
             return self.fail(format!("enumerations nest deeper than {MAX_NESTING} levels"));
         }
         self.expect_sym("(")?;
+        let mut elements = Vec::new();
+        let mut is_final = false;
         if self.is_kw("FINAL") && matches!(self.peek_at(1), Some(Tok::Sym(")"))) {
             self.i += 1;
+            is_final = true;
         } else {
             loop {
                 if matches!(self.peek(), Some(Tok::Id(k)) if reserved(k)) {
                     return self.fail("an enumeration element is a name");
                 }
-                // `a.b` names an element of the base enumeration (manual 2.8.2).
                 self.reads();
-                self.name()?;
+                let (description, display_name) = (self.documentation_here(), self.display_name_here());
+                // `a.b` names an element of the base enumeration (manual 2.8.2).
+                let mut name = self.name()?;
                 while self.eat_sym(".") {
-                    self.name()?;
+                    name.push('.');
+                    name.push_str(&self.name()?);
                 }
-                if self.is_sym("(") {
-                    self.enumeration(depth + 1)?;
-                }
+                let (children, is_final) = if self.is_sym("(") { self.enumeration(depth + 1)? } else { Default::default() };
+                elements.push(Element { name, description, display_name, children, is_final });
                 if !self.eat_sym(",") {
                     break;
                 }
             }
             if self.eat_sym(":") {
                 self.expect_kw("FINAL")?;
+                is_final = true;
             }
         }
-        self.expect_sym(")")
+        self.expect_sym(")")?;
+        Ok((elements, is_final))
     }
 }
 
@@ -1746,6 +1783,101 @@ impl Unresolved {
             Why::Undefined { missing } => missing,
             _ => &[],
         }
+    }
+}
+
+/// The values of an enumeration, in the order of the model.
+pub(crate) struct EnumValues {
+    pub values: Vec<EnumValue>,
+    /// `ORDERED` or `CIRCULAR`.
+    pub ordered: bool,
+    /// `ALL OF` a domain: the inner elements are values too.
+    pub tree: bool,
+}
+
+/// A value of an enumeration.
+pub(crate) struct EnumValue {
+    /// The names from the top of the hierarchy, joined by `.`.
+    pub path: String,
+    pub description: Option<String>,
+    pub display_name: Option<String>,
+}
+
+impl EnumValues {
+    /// The leaves of the elements, or all of them (`ALL OF`).
+    pub(crate) fn of(elements: &[Element], all: bool, ordered: bool) -> Self {
+        fn walk(elements: &[Element], prefix: &str, all: bool, out: &mut Vec<EnumValue>) {
+            for e in elements {
+                let path = if prefix.is_empty() { e.name.clone() } else { format!("{prefix}.{}", e.name) };
+                if all || e.children.is_empty() {
+                    out.push(EnumValue { path: path.clone(), description: e.description.clone(), display_name: e.display_name.clone() });
+                }
+                walk(&e.children, &path, all, out);
+            }
+        }
+        let mut values = Vec::new();
+        walk(elements, "", all, &mut values);
+        Self { values, ordered, tree: all }
+    }
+}
+
+/// Checks elements that extend nothing: each name once in its level, and no path (manual 2.8.2).
+pub(crate) fn check_elements(elements: &[Element]) -> std::result::Result<(), String> {
+    let mut names = HashSet::new();
+    for e in elements {
+        if e.name.contains('.') {
+            return Err(format!("the element {} is a path, which only names an element of a base enumeration", e.name));
+        }
+        if !names.insert(e.name.as_str()) {
+            return Err(format!("the element {} is defined twice", e.name));
+        }
+        check_elements(&e.children)?;
+    }
+    Ok(())
+}
+
+/// Extends the elements of `level`, where `is_final` admits no new ones, with those of an extension:
+/// new elements are added, and what an element of the base had under it is kept (manual 2.8.2).
+fn extend_elements(level: &mut Vec<Element>, is_final: bool, extension: &[Element]) -> std::result::Result<(), String> {
+    let mut names = HashSet::new();
+    for e in extension {
+        if !names.insert(e.name.as_str()) {
+            return Err(format!("the element {} is extended twice", e.name));
+        }
+        let (parents, name) = e.name.rsplit_once('.').map_or((None, e.name.as_str()), |(p, n)| (Some(p), n));
+        let (mut siblings, mut closed) = (&mut *level, is_final);
+        for parent in parents.into_iter().flat_map(|p| p.split('.')) {
+            let found = siblings.iter_mut().find(|x| x.name == parent);
+            let node = found.ok_or_else(|| format!("the element {} is not in the base enumeration", e.name))?;
+            (siblings, closed) = (&mut node.children, node.is_final);
+        }
+        let Some(at) = siblings.iter().position(|x| x.name == name) else {
+            // ili2c admits a path to a new element only when it has elements of its own.
+            if parents.is_some() && e.children.is_empty() {
+                return Err(format!("the element {} is not in the base enumeration", e.name));
+            }
+            if closed {
+                return Err(format!("the element {} is added to a FINAL enumeration", e.name));
+            }
+            check_elements(&e.children)?;
+            siblings.push(Element { name: name.into(), ..e.clone() });
+            continue;
+        };
+        let node = &mut siblings[at];
+        if e.children.is_empty() {
+            return Err(format!("the element {} of the base enumeration is defined again", e.name));
+        }
+        extend_elements(&mut node.children, node.is_final, &e.children)?;
+        node.is_final |= e.is_final;
+    }
+    Ok(())
+}
+
+/// The name of a domain with its model and topic.
+fn qualified(at: Scope<'_>, name: &str) -> String {
+    match at.topic {
+        Some(t) => format!("{}.{}.{name}", at.model.name, t.name),
+        None => format!("{}.{name}", at.model.name),
     }
 }
 
@@ -2246,6 +2378,63 @@ impl Catalog {
         false
     }
 
+    /// Whether the model of `scope` itself, not one it imports, defines `name`.
+    pub(crate) fn defines(&self, scope: Scope<'_>, name: &str) -> bool {
+        match self.lookup(scope, name) {
+            Ok(Defined::Domain(at, _)) => at.model.name == scope.model.name,
+            Ok(Defined::Structure(class)) => class.model.name == scope.model.name,
+            Err(_) => false,
+        }
+    }
+
+    /// The enumeration domain `name` names in `scope`: its name qualified by model and topic, and its values.
+    /// `None` when `name` is not a domain that ends in an enumeration.
+    pub(crate) fn enumeration_domain(&self, scope: Scope<'_>, name: &str) -> Result<Option<(String, EnumValues)>> {
+        match self.lookup(scope, name) {
+            Ok(Defined::Domain(at, domain)) => Ok(self.enum_values(at, domain)?.map(|values| (qualified(at, &domain.name), values))),
+            _ => Ok(None),
+        }
+    }
+
+    /// The values of a domain: those of the enumeration it is, with its extensions applied.
+    pub(crate) fn enum_values(&self, at: Scope<'_>, domain: &Domain) -> Result<Option<EnumValues>> {
+        if let Some(Type::AllOf(name)) = &domain.ty {
+            let Ok(Defined::Domain(base_at, base)) = self.lookup(at, name) else { return Ok(None) };
+            return Ok(self.enum_tree(base_at, base, 0)?.map(|e| EnumValues::of(&e.elements, true, false)));
+        }
+        Ok(self.enum_tree(at, domain, 0)?.map(|e| EnumValues::of(&e.elements, false, e.ordered)))
+    }
+
+    /// The enumeration a domain is, with the elements it adds to those of its base.
+    fn enum_tree(&self, at: Scope<'_>, domain: &Domain, depth: usize) -> Result<Option<Enumeration>> {
+        if depth > MAX_NESTING {
+            return Err(Error::InvalidData(format!("INTERLIS model: the domain {} extends itself or nests too deep", domain.name)));
+        }
+        // `ili2gpkg` cannot map the domain that is `= MANDATORY;` alone: it is not read as an enumeration.
+        let Some(Type::Enumeration(own)) = &domain.ty else { return Ok(None) };
+        let base = match &domain.extends {
+            Some(name) => match self.lookup(at, name) {
+                Ok(Defined::Domain(_, base)) if base.is_final => {
+                    return Err(Error::InvalidData(format!("INTERLIS model: the domain {} extends {name}, which is FINAL", domain.name)));
+                }
+                Ok(Defined::Domain(base_at, base)) => self.enum_tree(base_at, base, depth + 1)?,
+                _ => return Ok(None),
+            },
+            None => None,
+        };
+        let invalid = |m: String| Error::InvalidData(format!("INTERLIS model: the domain {}: {m}", domain.name));
+        if domain.extends.is_none() {
+            check_elements(&own.elements).map_err(invalid)?;
+            return Ok(Some(own.clone()));
+        }
+        let Some(mut tree) = base else { return Ok(None) };
+        extend_elements(&mut tree.elements, tree.is_final, &own.elements).map_err(invalid)?;
+        tree.is_final |= own.is_final;
+        // `ORDERED` is not inherited.
+        tree.ordered = own.ordered;
+        Ok(Some(tree))
+    }
+
     fn kind_at(&self, scope: Scope<'_>, ty: &Type, depth: usize) -> std::result::Result<Kind, Unresolved> {
         if depth > MAX_NESTING {
             return Err(Unresolved::limit(format!("a domain (nested deeper than {MAX_NESTING})")));
@@ -2256,7 +2445,7 @@ impl Catalog {
             Type::Numeric { integer: false, .. } => Kind::Float,
             Type::Geometry => Kind::Geometry,
             Type::Collection(_) | Type::AnyStructure => Kind::Json,
-            Type::Text | Type::String { .. } | Type::Enumeration => Kind::Text,
+            Type::Text | Type::String { .. } | Type::Enumeration(_) | Type::AllOf(_) => Kind::Text,
             Type::Named(name) => match self.named(scope, name)? {
                 Named::Domain(scope, ty) => match ty {
                     Some(ty) => self.kind_at(scope, ty, depth + 1)?,

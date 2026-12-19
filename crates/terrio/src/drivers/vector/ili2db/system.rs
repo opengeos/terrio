@@ -7,6 +7,7 @@
 //! writes them in no fixed order.
 
 use super::super::geopackage::{now, now_ms};
+use super::super::ili::EnumValues;
 use super::super::sqlite::{Index, Table, Value, write_database_parts};
 use super::tables::{BASKET_INDEX, BASKET_INDEX_NAME, Declared, GEOPACKAGE, SENDER, SETTINGS, SYSTEM};
 use crate::Result;
@@ -26,6 +27,14 @@ pub(super) struct ClassTable {
     pub columns: Vec<Column>,
 }
 
+/// The table of the values of an enumeration: a domain, or an attribute with an enumeration of its own.
+pub(super) struct EnumTable {
+    /// The qualified name in the model: that of the domain, or `Model.Topic.Class.attribute`.
+    pub ili: String,
+    pub name: String,
+    pub values: EnumValues,
+}
+
 /// What a column holds.
 pub(super) enum ColumnKind {
     /// `TEXT` or `MTEXT`.
@@ -40,6 +49,12 @@ pub(super) enum ColumnKind {
     Date,
     DateTime,
     Time,
+    /// An enumeration, with the qualified name of the domain that defines it.
+    Enumeration {
+        domain: Option<String>,
+        /// `ALL OF` a domain.
+        tree: bool,
+    },
 }
 
 /// A column of an attribute.
@@ -61,11 +76,34 @@ pub(super) struct Source<'a> {
 /// The table of the values of `INTERLIS.BOOLEAN`.
 const BOOLEAN_TABLE: &str = "aboolean";
 
+const ENUM_SQL: &str = "(\n  itfCode INTEGER NOT NULL PRIMARY KEY\n  ,iliCode TEXT(1024) NOT NULL\n  ,seq INTEGER NULL\n  ,inactive BOOLEAN NOT NULL\n  ,dispName TEXT(250) NOT NULL\n  ,description TEXT NULL\n)";
+
+/// A table of values, `itfCode` being the rowid; `rows` are (`iliCode`, `seq`, `dispName`, `description`).
+fn enum_table(name: &str, rows: Vec<(String, Value, String, Value)>) -> Table {
+    let rows = (0..).zip(rows).map(|(code, (ili, seq, display, description))| {
+        (code, vec![Value::Null, Value::Text(ili), seq, Value::Int(0), Value::Text(display), description])
+    });
+    Table { name: name.into(), sql: format!("CREATE TABLE {name} {ENUM_SQL}"), rows: rows.collect(), autoindexes: Vec::new() }
+}
+
 fn boolean_table() -> Table {
-    let sql = "CREATE TABLE aboolean (\n  itfCode INTEGER NOT NULL PRIMARY KEY\n  ,iliCode TEXT(1024) NOT NULL\n  ,seq INTEGER NULL\n  ,inactive BOOLEAN NOT NULL\n  ,dispName TEXT(250) NOT NULL\n  ,description TEXT NULL\n)";
-    // `itfCode` is the rowid.
-    let row = |code: i64, name: &str| (code, vec![Value::Null, text(name), Value::Int(code), Value::Int(0), text(name), Value::Null]);
-    Table { name: BOOLEAN_TABLE.into(), sql: sql.into(), rows: vec![row(0, "false"), row(1, "true")], autoindexes: Vec::new() }
+    enum_table(
+        BOOLEAN_TABLE,
+        ["false", "true"].into_iter().zip(0..).map(|(n, i)| (n.into(), Value::Int(i), n.into(), Value::Null)).collect(),
+    )
+}
+
+fn values_table(e: &EnumTable) -> Table {
+    let rows = (0..).zip(&e.values.values).map(|(i, v)| {
+        let seq = if e.values.ordered { Value::Int(i) } else { Value::Null };
+        (
+            v.path.clone(),
+            seq,
+            v.display_name.clone().unwrap_or_else(|| v.path.clone()),
+            v.description.clone().map_or(Value::Null, Value::Text),
+        )
+    });
+    enum_table(&e.name, rows.collect())
 }
 
 /// The names that the schema takes besides those of the classes.
@@ -86,7 +124,7 @@ fn declared((name, sql, autoindexes): &Declared, rows: Vec<(i64, Vec<Value>)>) -
 }
 
 /// The GeoPackage of the empty tables of `classes`, as `ili2gpkg --schemaimport` leaves it.
-pub(super) fn database(source: &Source, classes: Vec<ClassTable>) -> Result<Vec<u8>> {
+pub(super) fn database(source: &Source, classes: Vec<ClassTable>, enums: Vec<EnumTable>) -> Result<Vec<u8>> {
     let changed = now();
     let mut srs: Vec<(i64, Vec<Value>)> = SPATIAL_REF_SYS
         .lines()
@@ -106,6 +144,7 @@ pub(super) fn database(source: &Source, classes: Vec<ClassTable>) -> Result<Vec<
         .map(|c| (c.name.as_str(), c.description.as_deref()))
         .chain(SYSTEM.iter().map(|t| (t.0, None)))
         .chain(boolean.then_some((BOOLEAN_TABLE, None)))
+        .chain(enums.iter().map(|e| (e.name.as_str(), None)))
         .map(|(name, description)| {
             let mut row = vec![text(name), text("attributes"), text(name), description.map_or(Value::Null, text), text(changed.clone())];
             row.resize(10, Value::Null);
@@ -165,6 +204,12 @@ pub(super) fn database(source: &Source, classes: Vec<ClassTable>) -> Result<Vec<
                 ColumnKind::Date => prop(Value::Null, "typeKind", "DATE"),
                 ColumnKind::DateTime => prop(Value::Null, "typeKind", "DATETIME"),
                 ColumnKind::Time => prop(Value::Null, "typeKind", "TIMEOFDAY"),
+                ColumnKind::Enumeration { domain, tree } => {
+                    if let Some(domain) = domain.as_ref().filter(|_| !tree) {
+                        prop(text(table), "enumDomain", domain);
+                    }
+                    prop(Value::Null, "typeKind", if *tree { "ENUMTREE" } else { "ENUM" });
+                }
             }
             if let Some(name) = &column.display_name {
                 prop(Value::Null, "dispName", name);
@@ -174,6 +219,10 @@ pub(super) fn database(source: &Source, classes: Vec<ClassTable>) -> Result<Vec<
     if boolean {
         class_names.push(vec![text("INTERLIS.BOOLEAN"), text(BOOLEAN_TABLE)]);
         table_props.push(vec![text(BOOLEAN_TABLE), text("ch.ehi.ili2db.tableKind"), text("ENUM")]);
+    }
+    for e in &enums {
+        class_names.push(vec![text(e.ili.as_str()), text(e.name.as_str())]);
+        table_props.push(vec![text(e.name.as_str()), text("ch.ehi.ili2db.tableKind"), text("ENUM")]);
     }
     let settings = SETTINGS
         .iter()
@@ -200,11 +249,11 @@ pub(super) fn database(source: &Source, classes: Vec<ClassTable>) -> Result<Vec<
     }
     indexes.push(Index { name: BASKET_INDEX_NAME.into(), table: "T_ILI2DB_BASKET".into(), sql: BASKET_INDEX.into(), columns: vec![1] });
     let mut system: Vec<Table> = SYSTEM.iter().zip(system_rows).map(|(t, rows)| declared(t, numbered(rows))).collect();
-    if boolean {
-        // `ili2gpkg` creates it after `T_ILI2DB_MODEL`.
-        let at = system.iter().position(|t| t.name == "T_ILI2DB_MODEL").map_or(system.len(), |i| i + 1);
-        system.insert(at, boolean_table());
-    }
+    // `ili2gpkg` creates them after `T_ILI2DB_MODEL`, in no fixed order; here by name.
+    let mut values: Vec<Table> = enums.iter().map(values_table).chain(boolean.then(boolean_table)).collect();
+    values.sort_by_key(|t| t.name.to_ascii_lowercase());
+    let at = system.iter().position(|t| t.name == "T_ILI2DB_MODEL").map_or(system.len(), |i| i + 1);
+    system.splice(at..at, values);
     tables.extend(system);
     // As `ili2gpkg`: the application id `GP10` and no user version.
     let (first, rest) = write_database_parts(&tables, &[], &indexes, &[], 0, 0x4750_3130, 2)?;

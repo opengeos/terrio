@@ -4134,11 +4134,15 @@ Before other tokens (the keywords
 of the file it is ignored, and the plain import ignores it everywhere.
 
 It is a first step: the transfer file must be empty (baskets are not recorded), and only classes with
-`TEXT`, `MTEXT`, numeric, `BOOLEAN`, `INTERLIS.XMLDate`, `INTERLIS.XMLDateTime` and `INTERLIS.XMLTime`
-attributes are written. A numeric type is `INTEGER` when its bounds are whole numbers and `DOUBLE`
-otherwise, and its unit is recorded as ili2gpkg does; a boolean also gives the table `aboolean`. Anything
-else is an error, among it objects in the file, `--epsg`, other types (enumerations and
-geometries), inheritance, associations, structures, domains, `OID AS`, imports other than
+`TEXT`, `MTEXT`, numeric, `BOOLEAN`, `INTERLIS.XMLDate`, `INTERLIS.XMLDateTime`, `INTERLIS.XMLTime` and
+enumeration attributes are written. A numeric type is `INTEGER` when its bounds are whole numbers and `DOUBLE`
+otherwise, and its unit is recorded as ili2gpkg does; a boolean also gives the table `aboolean`. An
+enumeration, written in the attribute or in a domain of the model or of a topic (also `EXTENDS` or `ALL OF`
+another), is a `TEXT(255)` column and gives a table of its values as ili2gpkg writes it: a hierarchy is
+flattened to its leaves (`b.b1`), the `/** */` comment before a value is its description, and `ORDERED` and
+`CIRCULAR` number the values. ili2gpkg writes the tables of the enumerations in no fixed order, and
+terrio writes them by name. Anything else is an error, among it objects in the file, `--epsg`, geometries,
+domains that are not enumerations, inheritance, associations, structures, `OID AS`, imports other than
 `INTERLIS`, `VIEW`, `GRAPHIC`, `SIGN` and `REFSYSTEM` definitions, and names that ili2gpkg would
 shorten or change. The model file must hold one model, in UTF-8 without a byte order mark,
 and no other file given may define that model differently.
