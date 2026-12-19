@@ -5011,8 +5011,8 @@ impl DimensionNames {
             .find_map(|i| directory_name_problem(&dirs, i).map(|why| (dirs[i].clone(), why)))
             .or_else(|| {
                 // The grid mapping variable of the CF convention, and GDAL's overview groups.
-                [yn, xn]
-                    .into_iter()
+                band.into_iter()
+                    .chain([yn, xn])
                     .find(|n| lower(n) == "spatial_ref" || lower(n).starts_with("ovr_"))
                     .map(|n| (n.to_string(), "is the name of an array or a group the writer adds"))
             })
@@ -10386,6 +10386,7 @@ mod tests {
                     "latitude,y,x",
                     "LON,lat,x",
                     "TDims,y,x",
+                    "spatial_ref,y,x",
                 ])
         {
             let err = write("tdims", &[("DIMENSION_NAMES", wrong)]).unwrap_err().to_string();

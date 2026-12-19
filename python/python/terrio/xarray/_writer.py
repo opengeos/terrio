@@ -959,6 +959,7 @@ def _plain_names(stem: str, names: list[str]) -> bool:
         rows.lower() not in _X_NAMES
         and columns.lower() not in _Y_NAMES
         and not any(b.lower() in _X_NAMES + _Y_NAMES for b in band)
+        and not any(b.lower() == "spatial_ref" or b.lower().startswith("ovr_") for b in band)
     )
     return as_given and directory(rows) and directory(columns) and distinct and axes
 

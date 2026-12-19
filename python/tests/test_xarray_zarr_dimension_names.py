@@ -187,3 +187,9 @@ def test_names_given_that_repeat_the_arrays_are_refused(tmp_path):
         _array(("band", "y", "x"), 2).terrio.to_raster(
             str(tmp_path / "x.zarr"), dimension_names="Band,Y,X"
         )
+
+
+def test_bands_named_as_an_array_the_writer_adds_keep_gdals_names(tmp_path):
+    da = _array(("band", "y", "x"), 2).rename(band="ovr_2x")
+    da.terrio.to_raster(str(tmp_path / "s.zarr"), georeferencing_convention="CF")
+    assert _dimensions(tmp_path / "s.zarr")["s"] == ["Band", "y", "x"]
