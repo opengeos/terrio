@@ -37,13 +37,14 @@ statistics, terrain); batch and file-to-file workflows belong to the CLI.
       `Cargo.lock` files during `R CMD INSTALL`, support `R CMD check`, and accurately
       document bundled crate licenses in `DESCRIPTION` and `inst/COPYRIGHTS`.
 - [ ] Minimal initial R API (`terrio_*` S3 classes with copy-on-modify semantics and consistent
-      extent/bbox coordinate ordering): raster/vector I/O (`tr_rast`, `tr_vect`, `tr_write`,
+      extent/bbox coordinate ordering): raster/vector I/O (`tr_raster`, `tr_vector`, `tr_write`,
+      `tr_write_raster`, `tr_write_vector`,
       `tr_info`, `tr_list_layers`, `tr_drivers`, `tr_version`, `tr_set_max_threads`,
-      `tr_max_threads`), metadata & lazy window/overview reads (`tr_ext`, `tr_res`, `tr_crs`,
-      `tr_overviews`, `tr_window`, `tr_values`, `dim`, `names`, `as.array`, `as.matrix`,
+      `tr_max_threads`), metadata & lazy window/overview reads (`tr_bounds`, `tr_res`, `tr_crs`,
+      `tr_assign_crs`, `tr_overviews`, `tr_read_window`, `tr_read`, `dim`, `names`, `as.array`, `as.matrix`,
       `as.data.frame`), and safe dead-pointer handling across `readRDS()`.
 - [ ] Core spatial operations as thin wrappers over `crates/terrio`: `tr_transform_points`,
-      `tr_warp`, `tr_crop`, `tr_dem`, and `tr_zonal_stats`.
+      `tr_warp`, `tr_clip`, `tr_dem`, and `tr_zonal_stats`.
 - [ ] Optional ecosystem bridges (`Suggests:`): S3 generics `as_terrio()`, `as_terra()`
       (preserving in-memory CRS/name overrides), and `as_sf()`, with numerical conformance
       tests against `terra`/`sf`/GDAL.

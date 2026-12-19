@@ -9,12 +9,12 @@ This package is experimental and its API may change before the first release.
 
 ## Features
 
-- Read and write rasters (`tr_rast()`, `tr_write()`), including Cloud Optimized
-  GeoTIFF, with lazy window reads (`tr_window()`) and overviews.
-- Read and write vectors (`tr_vect()`): GeoPackage, FlatGeobuf, GeoJSON,
+- Read and write rasters (`tr_raster()`, `tr_write()`), including Cloud Optimized
+  GeoTIFF, with lazy window reads (`tr_read_window()`) and overviews.
+- Read and write vectors (`tr_vector()`): GeoPackage, FlatGeobuf, GeoJSON,
   Shapefile and the other formats `terrio` supports by default.
 - Reproject (`tr_warp()`, `tr_transform_points()`), crop and mask
-  (`tr_crop()`), zonal statistics (`tr_zonal_stats()`) and terrain products
+  (`tr_clip()`), zonal statistics (`tr_zonal_stats()`) and terrain products
   (`tr_dem()`).
 - Convert to and from `terra` and `sf` (`as_terra()`, `as_sf()`, `as_terrio()`).
 
@@ -45,18 +45,18 @@ the engine's features in `SAVVY_FEATURES` when installing, for example
 library(terrio)
 
 m <- outer(1:64, 1:64, function(i, j) sin(i / 8) * cos(j / 8) * 1000)
-r <- tr_rast(m, ext = c(xmin = -100, ymin = 18, xmax = -98, ymax = 20),
+r <- tr_raster(m, ext = c(xmin = -100, ymin = 18, xmax = -98, ymax = 20),
              crs = "EPSG:4326", names = "elev")
 
 cog_file <- tempfile(fileext = ".tif")
 tr_write(r, cog_file, cog = TRUE, overviews = c(2L, 4L))
 
-r_cog <- tr_rast(cog_file)
-win   <- tr_window(r_cog, col = 17, row = 17, width = 32, height = 32)
+r_cog <- tr_raster(cog_file)
+win   <- tr_read_window(r_cog, col = 17, row = 17, width = 32, height = 32)
 r_utm <- tr_warp(r_cog, "EPSG:32614", resampling = "bilinear")
 slope <- tr_dem(r_utm, "slope")
 
-zone <- tr_vect("POLYGON ((-99.5 18.5, -98.5 18.5, -98.5 19.5, -99.5 19.5, -99.5 18.5))",
+zone <- tr_vector("POLYGON ((-99.5 18.5, -98.5 18.5, -98.5 19.5, -99.5 19.5, -99.5 18.5))",
                 crs = "EPSG:4326")
 tr_zonal_stats(zone, r_cog, stats = c("mean", "stddev", "min", "max", "quantile_50"), fractional = TRUE)
 ```
