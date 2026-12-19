@@ -50,8 +50,8 @@ catch a corrupted download, but are not an independent check of the release.
 
 On Arch Linux and its derivatives, the [AUR](https://aur.archlinux.org/packages/terrio-bin) has
 `terrio-bin` (the release's binary) and `terrio` (built from source); on Fedora,
-[COPR](https://copr.fedorainfracloud.org/coprs/giswqs/terrio/) has `terrio`. Both are updated with
-each release:
+[COPR](https://copr.fedorainfracloud.org/coprs/giswqs/terrio/) has `terrio` (the release's binary).
+Both are updated with each release:
 
 ```sh
 # Arch Linux, with an AUR helper such as yay or paru
