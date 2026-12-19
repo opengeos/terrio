@@ -4709,6 +4709,12 @@ pub(crate) struct CogWriter {
     /// The most rows of tiles queued behind the one being compressed (at most [`COG_IN_FLIGHT`]).
     #[cfg(not(target_family = "wasm"))]
     queued_most: usize,
+    /// Whether the block rows of a COG without a mask are computed on the calling thread, as in a
+    /// thread limit, outside one: set by the first call whose bytes, counted with them on the pool,
+    /// are more than the memory the process can use. A small pool under a memory limit gets no
+    /// thread limit (`strips::memory_threads`), and a strip is a part of that limit.
+    #[cfg(not(target_family = "wasm"))]
+    blocks_here: bool,
     /// Under a memory limit, the bytes written to the spools and to the file between the writes of
     /// their pages to the device: dirty pages count against a cgroup's limit and are written back
     /// slower than rows of tiles come ([`GeoTiffWriter::maybe_write_back`]).
@@ -4905,6 +4911,8 @@ impl CogWriter {
                     .fold(1, |n: usize, &d| n.saturating_mul(d)),
                 crate::usable_memory(),
             ),
+            #[cfg(not(target_family = "wasm"))]
+            blocks_here: false,
             write_back: crate::dataset::fallible::resident_limit().map(|limit| limit / 8),
             unsynced: 0,
             reads_ahead: false,
@@ -5070,8 +5078,26 @@ impl CogWriter {
         }
         #[cfg(not(target_family = "wasm"))]
         self.land_compressed()?;
-        let bytes = data.len().checked_mul(self.data_type.size_bytes());
-        let bytes = bytes.and_then(|bytes| self.call_bytes(bytes, mask.map_or(0, <[u8]>::len), rows, borrowed));
+        let count = |w: &Self| {
+            let bytes = data.len().checked_mul(w.data_type.size_bytes());
+            bytes.and_then(|bytes| w.call_bytes(bytes, mask.map_or(0, <[u8]>::len), rows, borrowed))
+        };
+        let mut bytes = count(self);
+        #[cfg(not(target_family = "wasm"))]
+        if !self.blocks_here && mask.is_none() && crate::dataset::fallible::check_usable(bytes, String::new).is_err() {
+            self.blocks_here = true;
+            // Counted in place, the block rows still on the pool are left out: they are landed first
+            // (the rows they add to the next levels are computed here).
+            for b in 0..self.builds.len() {
+                loop {
+                    let landed = self.land_block_row(b, true);
+                    if !self.fail_on(landed)? {
+                        break;
+                    }
+                }
+            }
+            bytes = count(self);
+        }
         crate::dataset::fallible::check_usable(bytes, || "a COG input slab and overview working copies are too large to allocate".into())
             .map_err(Error::ResourceLimit)?;
         Ok(())
@@ -5173,7 +5199,7 @@ impl CogWriter {
                 // the block rows started before: the limit is the calling thread's, and a job on the pool
                 // would not keep it.
                 #[cfg(not(target_family = "wasm"))]
-                let here = if !Self::thread_limited() {
+                let here = if !self.blocks_here && !Self::thread_limited() {
                     let bd = &self.builds[b];
                     let holds = [
                         (std::sync::Arc::downgrade(&bd.buf), bd.buf.len() * self.data_type.size_bytes()),
@@ -5528,7 +5554,7 @@ impl CogWriter {
         // one; in a thread limit, the block row the calling thread computes, or the rows a build copies
         // after it (the working buffers are gone by then): never both at once.
         #[cfg(not(target_family = "wasm"))]
-        let overlapped = masked || !Self::thread_limited();
+        let overlapped = masked || !(self.blocks_here || Self::thread_limited());
         #[cfg(target_family = "wasm")]
         let overlapped = masked;
         let block_work = if overlapped { sum(&[sum(&work), largest_work]) } else { largest_work.max(appended) };
@@ -9476,6 +9502,38 @@ following conditions:
                     assert!(got == expected, "limit {limit}, masked {masked}: the file differs");
                 }
             }
+            true
+        })
+    }
+
+    /// A COG without a mask written under a memory limit by a pool too small to be given a thread
+    /// limit (`strips::memory_threads`) computes its block rows in place, as in one: counted on the
+    /// pool, every strip was refused. The file is the one written
+    /// without a limit.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn a_small_pool_under_a_memory_limit_computes_the_block_rows_in_place() {
+        crate::par::alone(120, || {
+            let (cols, rows, strip) = (1024, 1024, 256);
+            let data = RasterData::F32((0..cols * rows).map(|i| ((i * 7919) % 10007) as f32 * 0.25).collect());
+            let config = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::F32, ..Default::default() };
+            let raster = Raster::from_data_native(config, data.clone()).unwrap();
+            let opts = TiffOptions { cog: true, compression: Compression::Deflate, ..Default::default() };
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("limited.tif");
+            let write = || -> Result<Vec<u8>> {
+                let mut cog = CogWriter::create(path.to_str().unwrap(), &raster, &opts)?;
+                for y in (0..rows).step_by(strip) {
+                    cog.write_rows(slice_rows(&data, rows, y..y + strip, cols, 1), strip)?;
+                }
+                cog.finish()?;
+                Ok(std::fs::read(&path).unwrap())
+            };
+            // Two threads: a 32 MiB limit allows them (`memory_threads` gives at least 2), so no thread limit.
+            crate::set_max_threads(2).unwrap();
+            let unlimited = write().unwrap();
+            let limited = crate::dataset::fallible::with_usable_memory(Some(32 << 20), write);
+            assert!(limited.as_ref().is_ok_and(|f| *f == unlimited), "{:?}", limited.err());
             true
         })
     }
