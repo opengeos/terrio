@@ -4940,6 +4940,45 @@ fn array_extent(r: &Raster, block: Option<&[usize]>) -> (Vec<usize>, Vec<usize>)
     (shape, chunks)
 }
 
+/// Why `names[i]` cannot name a directory of a store beside those named before it (`None`: it can), on any
+/// volume a store may be copied to.
+fn directory_name_problem(names: &[String], i: usize) -> Option<&'static str> {
+    // Windows' device names, which no file or directory can take, an extension or not: `COM` and
+    // `LPT` take a digit from 1 to 9 or a superscript 1, 2 or 3.
+    let device = |n: &str| {
+        let stem = n.split('.').next().unwrap_or(n).trim_end().to_uppercase();
+        matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$")
+            || ["COM", "LPT"].iter().any(|p| {
+                stem.strip_prefix(p).is_some_and(|d| matches!(d, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
+            })
+    };
+    // Names compared as case-insensitive volumes compare them: case folded (`Σ`, `σ` and `ς` alike; `ß` as `ss`).
+    let folded = |n: &str| n.to_uppercase().to_lowercase();
+    let n = names[i].as_str();
+    Some(if n.is_empty() {
+        "is empty"
+    } else if n.contains(['/', '\\']) {
+        "has a path separator in it"
+    } else if n.contains(['<', '>', ':', '"', '|', '?', '*']) || n.chars().any(char::is_control) {
+        "has a character Windows refuses in it"
+    } else if n.contains(['#', '%']) {
+        "has '#' or '%' in it, which a URL of the store reads otherwise"
+    } else if n.starts_with('.') {
+        "starts with '.'"
+    } else if n.ends_with('.') {
+        "ends with '.', which Windows leaves out"
+    } else if n.to_lowercase() == "zarr.json" {
+        "is the group's metadata file"
+    } else if device(n) {
+        "is a Windows device name"
+    } else if names[..i].iter().any(|m| folded(m) == folded(n)) {
+        // Unicode case aside, as APFS and NTFS fold it (their normalization is not checked).
+        "repeats another name, its case aside"
+    } else {
+        return None;
+    })
+}
+
 /// The names of a written array's dimensions: terrio's `DIMENSION_NAMES` (bands, rows, columns; rows and columns
 /// for one band), which also name the coordinate arrays, or GDAL's (`Band`, then `Y` and `X`, or `y` and `x` with
 /// the CF convention).
@@ -4955,15 +4994,16 @@ impl DimensionNames {
         let Some(given) = given else { return Ok(Self { band: "Band".into(), y: y.into(), x: x.into() }) };
         let names: Vec<&str> = given.split(',').map(str::trim).collect();
         let n = if bands == 1 { 2 } else { 3 };
-        let distinct = names.iter().collect::<std::collections::HashSet<_>>().len() == names.len();
-        // A name is a coordinate array's directory: not empty, not a path, not the array's.
-        let plain = |name: &&str| !name.is_empty() && !name.contains(['/', '\\']) && !name.starts_with('.') && *name != array;
-        if names.len() != n || !distinct || !names.iter().all(plain) {
+        if names.len() != n {
             return Err(Error::InvalidArgument(format!(
-                "DIMENSION_NAMES takes {n} distinct names separated by commas ({}), not '{given}': none empty, \
-                 a path, or the array's name '{array}'",
+                "DIMENSION_NAMES takes {n} names separated by commas ({}), not '{given}'",
                 if bands == 1 { "rows, columns: one band" } else { "bands, rows, columns" }
             )));
+        }
+        // Each name a coordinate array's directory, beside the array's (its own name comes first).
+        let all: Vec<String> = std::iter::once(array).chain(names.iter().copied()).map(String::from).collect();
+        if let Some((i, why)) = (1..all.len()).find_map(|i| directory_name_problem(&all, i).map(|why| (i, why))) {
+            return Err(Error::InvalidArgument(format!("DIMENSION_NAMES '{given}': '{}' {why} (the array is '{array}')", all[i])));
         }
         let band = if bands == 1 { "Band" } else { names[0] };
         Ok(Self { band: band.into(), y: names[n - 2].into(), x: names[n - 1].into() })
@@ -5219,42 +5259,10 @@ fn level_groups(co: &[(String, String)], cols: usize, rows: usize) -> Result<Opt
             if names.len() == 1 { "" } else { "s" }
         )));
     }
-    // Windows' device names, which no file or directory can take, an extension or not: `COM` and
-    // `LPT` take a digit from 1 to 9 or a superscript 1, 2 or 3.
-    let device = |n: &str| {
-        let stem = n.split('.').next().unwrap_or(n).trim_end().to_uppercase();
-        matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$")
-            || ["COM", "LPT"].iter().any(|p| {
-                stem.strip_prefix(p).is_some_and(|d| matches!(d, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
-            })
-    };
-    // Names compared as case-insensitive volumes compare them: case folded (`Σ`, `σ` and `ς` alike; `ß` as `ss`).
-    let folded = |n: &str| n.to_uppercase().to_lowercase();
-    for (i, n) in names.iter().enumerate() {
-        let lower = n.to_lowercase();
-        let why = if n.is_empty() {
-            "is empty"
-        } else if n.contains(['/', '\\']) {
-            "has a path separator in it"
-        } else if n.contains(['<', '>', ':', '"', '|', '?', '*']) || n.chars().any(char::is_control) {
-            "has a character Windows refuses in it"
-        } else if n.contains(['#', '%']) {
-            "has '#' or '%' in it, which a URL of the store reads otherwise"
-        } else if n.starts_with('.') {
-            "starts with '.'"
-        } else if n.ends_with('.') {
-            "ends with '.', which Windows leaves out"
-        } else if lower == "zarr.json" {
-            "is the group's metadata file"
-        } else if device(n) {
-            "is a Windows device name"
-        } else if names[..i].iter().any(|m| folded(m) == folded(n)) {
-            // Unicode case aside, as APFS and NTFS fold it (their normalization is not checked).
-            "repeats another level's name, its case aside"
-        } else {
-            continue;
-        };
-        return Err(Error::InvalidArgument(format!("MULTISCALES_LEVEL_NAMES '{v}': '{n}' {why}")));
+    for i in 0..names.len() {
+        if let Some(why) = directory_name_problem(&names, i) {
+            return Err(Error::InvalidArgument(format!("MULTISCALES_LEVEL_NAMES '{v}': '{}' {why}", names[i])));
+        }
     }
     Ok(Some(names))
 }
@@ -10336,9 +10344,11 @@ mod tests {
             assert_eq!(crate::geo_transform(&a), crate::geo_transform(&b), "{format}");
             assert_eq!(a.crs.epsg, Some(32632), "{format}");
         }
-        for wrong in ["lat,lon", "time,lat,lat", "time,,lon", "time,a/b,lon", "time,y,tdims"] {
+        for wrong in
+            ["lat,lon", "time,lat,LAT", "time,,lon", "time,a/b,lon", "time,y,TDims", "time,zarr.json,x", "time,a#b,x", "time,con,x"]
+        {
             let err = write("tdims", &[("DIMENSION_NAMES", wrong)]).unwrap_err().to_string();
-            assert!(err.contains("DIMENSION_NAMES takes 3 distinct names"), "{wrong}: {err}");
+            assert!(err.starts_with("DIMENSION_NAMES"), "{wrong}: {err}");
         }
     }
 
@@ -10446,7 +10456,7 @@ mod tests {
             (
                 "repeated",
                 vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "a,a")],
-                "MULTISCALES_LEVEL_NAMES 'a,a': 'a' repeats another level's name, its case aside",
+                "MULTISCALES_LEVEL_NAMES 'a,a': 'a' repeats another name, its case aside",
             ),
             (
                 "parent",
@@ -10456,17 +10466,17 @@ mod tests {
             (
                 "case",
                 vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "R10m,r10m")],
-                "MULTISCALES_LEVEL_NAMES 'R10m,r10m': 'r10m' repeats another level's name, its case aside",
+                "MULTISCALES_LEVEL_NAMES 'R10m,r10m': 'r10m' repeats another name, its case aside",
             ),
             (
                 "unicode",
                 vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "Ré,ré")],
-                "MULTISCALES_LEVEL_NAMES 'Ré,ré': 'ré' repeats another level's name, its case aside",
+                "MULTISCALES_LEVEL_NAMES 'Ré,ré': 'ré' repeats another name, its case aside",
             ),
             (
                 "sigma",
                 vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "Σ,ς")],
-                "MULTISCALES_LEVEL_NAMES 'Σ,ς': 'ς' repeats another level's name, its case aside",
+                "MULTISCALES_LEVEL_NAMES 'Σ,ς': 'ς' repeats another name, its case aside",
             ),
             (
                 "url",

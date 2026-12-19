@@ -72,7 +72,7 @@ def test_names_given_are_kept_and_wrong_ones_are_refused(tmp_path):
     path = tmp_path / "s.zarr"
     da.terrio.to_raster(str(path), dimension_names="Band,Y,X")
     assert _dimensions(path)["s"] == ["Band", "Y", "X"]
-    with pytest.raises(Exception, match="DIMENSION_NAMES takes 3 distinct names"):
+    with pytest.raises(Exception, match="DIMENSION_NAMES takes 3 names"):
         da.terrio.to_raster(str(tmp_path / "t.zarr"), dimension_names="y,x")
 
 
@@ -94,3 +94,22 @@ def test_a_store_named_after_a_dimension_keeps_gdals_names(tmp_path):
     assert _dimensions(path)["x"] == ["Band", "Y", "X"]
     with terrio.rio.open(str(path)) as src:
         np.testing.assert_array_equal(src.read(), da.values)
+
+
+@pytest.mark.parametrize("name", ["lat,lon", " time", "a/b", "con", "Y"])
+def test_a_dimension_name_a_store_cannot_take_keeps_gdals_names(tmp_path, name):
+    da = _array(("band", "y", "x"), 2).rename(band=name)
+    path = tmp_path / "s.zarr"
+    da.terrio.to_raster(str(path))
+    assert _dimensions(path)["s"] == ["Band", "Y", "X"]
+    with terrio.rio.open(str(path)) as src:
+        np.testing.assert_array_equal(src.read(), da.values)
+
+
+@pytest.mark.parametrize(("extra", "leading"), [({}, "band"), ({"band": 1}, "variable")])
+def test_the_variables_of_a_dataset_are_its_bands(tmp_path, extra, leading):
+    da = _array(("band", "y", "x"), 1).isel(band=0, drop=True)
+    ds = xr.Dataset({"red": da, "nir": da + 1}).assign_coords(extra)
+    path = tmp_path / "s.zarr"
+    ds.terrio.to_raster(str(path))
+    assert _dimensions(path)["s"] == [leading, "y", "x"]
