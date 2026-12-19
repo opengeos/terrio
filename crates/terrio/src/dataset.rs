@@ -1469,6 +1469,12 @@ fn list_layers_native(path: &str) -> Result<Vec<String>> {
     if let Ok(Some(stream)) = crate::drivers::vector::geoparquet::open_remote(path, None, 65536) {
         return Ok(vec![stream.layer.name]);
     }
+    // Nor a FlatGeobuf file past its header, which names its one layer as the read names it: the
+    // stream asks for its features only when they are read.
+    #[cfg(all(remote, feature = "flatgeobuf"))]
+    if crate::stream::remote_flatgeobuf(path, &VectorOpenOptions::default()) {
+        return Ok(vec![crate::stream::open_remote_flatgeobuf(path, &VectorOpenOptions::default(), 1)?.layer().name.clone()]);
+    }
     let local = vfs::resolve(path)?;
     #[cfg(feature = "parquet")]
     if let Some(name) = crate::drivers::vector::geoparquet::layer_name(local.as_str()) {
