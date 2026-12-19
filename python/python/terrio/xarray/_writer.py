@@ -688,7 +688,7 @@ def _region_offset(
     leading = (writer.dimension_names or [""])[0]
     # `Band` is the name terrio and GDAL give any leading dimension (bands or time): it names
     # none. Others are compared case aside, as terrio's reader matches names.
-    if append and leading.lower() not in ("", "band", str(da.dims[0]).lower()):
+    if append and leading not in ("", "Band") and leading.lower() != str(da.dims[0]).lower():
         raise ValueError(
             f"append_dim={da.dims[0]!r} is not the store's leading dimension {leading!r}"
         )

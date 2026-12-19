@@ -454,20 +454,26 @@ def test_an_append_past_the_band_limit_is_refused(tmp_path):
 
 @xarray_writes_zarr3
 @pytest.mark.parametrize("zarr_format", [2, 3])
-def test_an_array_whose_leading_dimension_is_not_the_stores_is_refused(tmp_path, zarr_format):
-    whole = _array(5, "float32", NAN).rename(band="time")
+@pytest.mark.parametrize(("stored", "other"), [("time", "band"), ("band", "time")])
+def test_an_array_whose_leading_dimension_is_not_the_stores_is_refused(
+    tmp_path, zarr_format, stored, other
+):
+    whole = _array(5, "float32", NAN).rename(band=stored)
     path = tmp_path / "x.zarr"
-    ds = whole.isel(time=slice(0, 3)).drop_vars("time").to_dataset(name="data")
+    ds = whole.isel({stored: slice(0, 3)}).drop_vars(stored).to_dataset(name="data")
     ds["data"].attrs["grid_mapping"] = "spatial_ref"
     ds["data"].encoding = {"chunks": (2, 8, 8), "compressors": None}
     ds.to_zarr(str(path), zarr_format=zarr_format, consolidated=False)
     before = _files(path)
-    other = whole.isel(time=slice(3, 5)).rename(time="band")
-    with pytest.raises(ValueError, match="not the store's leading dimension 'time'"):
-        other.terrio.to_raster(str(path), append_dim="band")
+    wrong = whole.isel({stored: slice(3, 5)}).rename({stored: other})
+    with pytest.raises(ValueError, match=f"not the store's leading dimension '{stored}'"):
+        wrong.terrio.to_raster(str(path), append_dim=other)
     assert _files(path) == before
     # The same name, case aside, is taken.
-    whole.isel(time=slice(3, 5)).rename(time="TIME").terrio.to_raster(str(path), append_dim="TIME")
+    upper = stored.upper()
+    whole.isel({stored: slice(3, 5)}).rename({stored: upper}).terrio.to_raster(
+        str(path), append_dim=upper
+    )
     np.testing.assert_array_equal(_read_terrio(path), whole.values)
 
 
