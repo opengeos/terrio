@@ -59,6 +59,8 @@ try:
         terrio.open_raster(path, lazy=True).write(path + ".pmtiles")
     elif action == "translate":
         terrio.translate(path, path + ".cog.tif", format="COG")
+    elif action == "translate_memory":
+        terrio.translate(path, path + ".cog.gtiff", format="COG")
     elif action == "translate_cli":
         from terrio._terrio import cli_main
 
@@ -238,7 +240,8 @@ def test_translate_refuses_what_it_would_hold_but_cannot(tmp_path):
     declared, 4 GiB in its COG writer's row of 512-row tiles, held twice while strips are appended)
     by a process whose address space cannot hold it: `terrio translate` streams the output and is
     refused when its writer is created, after the first strip, instead of aborting once the rows
-    outgrow it; `terrio.translate`, which reads the whole output, is refused before reading it."""
+    outgrow it; `terrio.translate`, which writes a path's `.tif` COG as the command does, too, and
+    one it holds in memory (another name) before reading it."""
     path = tmp_path / "wide.tif"
     path.write_bytes(declaring_tiff(1 << 23, 256, 1, 8, 1, rows_per_strip=1))
     p = read_limited("translate_cli", path)
@@ -248,6 +251,10 @@ def test_translate_refuses_what_it_would_hold_but_cannot(tmp_path):
     assert writer in p.stderr, p.stderr[-600:]
     assert USABLE in p.stderr, p.stderr[-600:]
     p = read_limited("translate", path)
+    assert_raises_allocation_error(p)
+    assert writer in p.stdout, p.stdout
+    assert USABLE in p.stdout, p.stdout
+    p = read_limited("translate_memory", path)
     assert_raises_allocation_error(p)
     assert "a resampled read of 8388608 x 256 pixels in 1 band(s)" in p.stdout, p.stdout
     assert USABLE in p.stdout, p.stdout
