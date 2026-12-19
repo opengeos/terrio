@@ -1465,10 +1465,10 @@ pub(crate) fn finish_raster(
 ///
 /// Args:
 ///     src: The raster: a path or a `Raster`.
-///     dst: Also write the result to this path, with what `terrio translate` writes (a COG
-///         byte for byte; a GeoTIFF with the same pixels, mask, tags and profile, though not its
-///         layout of strips): a COG copies the overviews of a path or lazy `Raster`, and a
-///         GeoTIFF or COG keeps its dataset mask, which other formats refuse.
+///     dst: Also write the result to this path, with what `terrio translate` writes (byte for
+///         byte for a path written by strips, see Returns; else a COG byte for byte, a GeoTIFF with
+///         the same pixels, mask, tags and profile): a COG copies the overviews of a path or lazy
+///         `Raster`, and a GeoTIFF or COG keeps its dataset mask, which other formats refuse.
 ///     bands: The bands to keep, numbered from 1. All by default.
 ///     ot: The output data type: `"Byte"`, `"Int16"`, `"UInt16"`, `"Int32"`, `"Float32"`...
 ///     srcwin: A window in pixels, `(col_off, row_off, width, height)`.
@@ -1504,7 +1504,8 @@ pub(crate) fn finish_raster(
 ///     options: Format-specific creation options, as with `Raster.write(options=...)`.
 ///
 /// Returns:
-///     Raster: The result, in memory.
+///     Raster: The result: in memory, or opened lazily on `dst` when `src` is a path and `dst` a
+///     lossless GeoTIFF or COG named `.tif` or `.tiff`, which is then written a strip of rows at a time.
 #[pyfunction]
 #[pyo3(signature = (
     src, dst=None, *, bands=None, ot=None, srcwin=None, projwin=None, projwin_srs=None, outsize=None, tr=None,
@@ -1580,6 +1581,17 @@ fn translate(
         Some(path) => Some((path, crate::raster::write_options_with_creation(format, compress, tile_size, bigtiff, options)?)),
         None => None,
     };
+    // A path to a lossless GeoTIFF or COG is written as `terrio translate` writes it, a strip of rows
+    // at a time, and the `Raster` returned is opened lazily on the file, as `mosaic` does: the output
+    // is never held whole. A lossy file would change the pixels returned, so it keeps the output in
+    // memory, as does a `Raster` source, whose COG would get overviews computed, not its own copied.
+    if let Some((path, w)) = &write
+        && writes_by_strips(path, w)
+        && let Some(source) = raster_path(src)?
+    {
+        crate::with_warnings(py, || terrio::ops::translate::translate_path_to_file(&source, &o, overview, path, w))?;
+        return Ok(PyRaster { inner: py.detach_result(|| terrio::open_raster_lazy(path)).py()? });
+    }
     // As `terrio translate`: a raster read by window is read for the output alone (the tiles its
     // window touches, of its bands, from the overview `overview` selects), and one in memory, or
     // that the lazy reader cannot read (GDAL may), whole at full resolution. The core writes
@@ -2140,12 +2152,7 @@ fn mosaic(
         let paths = raster_items(srcs)?.iter().map(raster_path).collect::<PyResult<Option<Vec<String>>>>()?;
         if let Some(paths) = paths {
             let write = crate::raster::write_options_with_creation(format, compress.clone(), tile_size, bigtiff, options.clone())?;
-            if matches!(
-                write.driver.or_else(|| terrio::formats::RasterDriver::for_extension(path)),
-                Some(terrio::formats::RasterDriver::GTiff | terrio::formats::RasterDriver::Cog)
-            ) && stores_pixels_exactly(&write)
-                && streams_to(path)
-            {
+            if writes_by_strips(path, &write) {
                 crate::with_warnings(py, || terrio::ops::mosaic::mosaic_to_path(&paths, &o, path, &write))?;
                 return Ok(Some(PyRaster { inner: py.detach_result(|| terrio::open_raster_lazy(path)).py()? }));
             }
@@ -2161,7 +2168,23 @@ fn mosaic(
     finish_raster(py, out, dst, format, compress, tile_size, bigtiff, options).map(Some)
 }
 
-/// Whether `mosaic` may write `path` by strips and read it back: a `.tif` or `.tiff` name (the
+/// Whether `mosaic` and `translate` write `path` by strips, as their commands do, and return the
+/// `Raster` opened lazily on it: a GeoTIFF or COG ([`stores_pixels_exactly`] with `write`, and
+/// [`streams_to`] `path`) that the raster drivers allowed ([`terrio::formats::allowed_drivers`])
+/// let it be read back by: a GeoTIFF's content is GTIFF, whatever its name.
+fn writes_by_strips(path: &str, write: &terrio::RasterWriteOptions) -> bool {
+    let readable = terrio::formats::allowed_drivers(Some(terrio::formats::Kind::Raster))
+        .is_none_or(|list| list.iter().any(|d| terrio::formats::canonical_driver_name(d) == "GTIFF"));
+    readable
+        && matches!(
+            write.driver.or_else(|| terrio::formats::RasterDriver::for_extension(path)),
+            Some(terrio::formats::RasterDriver::GTiff | terrio::formats::RasterDriver::Cog)
+        )
+        && stores_pixels_exactly(write)
+        && streams_to(path)
+}
+
+/// Whether an output may be written to `path` by strips and read back: a `.tif` or `.tiff` name (the
 /// `Raster` returned is opened from its extension, which a raster allow-list also checks), and no
 /// file that the command writes in place (other hard links, another owner or group, a folder that
 /// refuses new files): a source that fails to read would empty it, where the whole-in-memory path
@@ -2174,7 +2197,7 @@ fn streams_to(path: &str) -> bool {
 /// Whether a GeoTIFF or COG written with `write` holds the pixels it is given as they are: no
 /// compression, or a lossless one (LERC without a `MAX_Z_ERROR`), and no creation option that changes
 /// values (`NBITS`, `JPEG_QUALITY`, `MAX_Z_ERROR`...). Only these options are known to leave them as they are; any other keeps the
-/// mosaic in memory, so that the `Raster` returned is the mosaic computed, not the one stored.
+/// output in memory, so that the `Raster` returned is the output computed, not the one stored.
 fn stores_pixels_exactly(write: &terrio::RasterWriteOptions) -> bool {
     const LOSSLESS: [&str; 9] = ["NONE", "DEFLATE", "ZIP", "LZW", "ZSTD", "PACKBITS", "LERC", "LERC_DEFLATE", "LERC_ZSTD"];
     const NEUTRAL: [&str; 14] = [
