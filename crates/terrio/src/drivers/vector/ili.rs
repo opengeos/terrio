@@ -161,9 +161,11 @@ pub(crate) enum Type {
         multiline: bool,
     },
     Boolean,
-    /// `integer`: the bounds are whole numbers, written without scaling.
+    /// `integer`: the bounds are whole numbers, written without scaling. `unit` is the short name of
+    /// the unit in `[ ]`, as the model writes the last part of it (`m` for `[INTERLIS.m]`).
     Numeric {
         integer: bool,
+        unit: Option<String>,
     },
     /// An enumeration: its values are text in the file, so only its syntax is read.
     Enumeration,
@@ -1271,8 +1273,8 @@ impl Parser {
                     Ok(Type::Boolean)
                 }
                 "NUMERIC" => {
-                    self.numeric()?;
-                    Ok(Type::Numeric { integer: false })
+                    let (_, unit) = self.numeric()?;
+                    Ok(Type::Numeric { integer: false, unit })
                 }
                 "COORD" => {
                     self.i += 1;
@@ -1293,8 +1295,8 @@ impl Parser {
                     Ok(Type::Geometry)
                 }
                 "PI" | "LNBASE" => {
-                    let integer = self.numeric()?;
-                    Ok(Type::Numeric { integer })
+                    let (integer, unit) = self.numeric()?;
+                    Ok(Type::Numeric { integer, unit })
                 }
                 "BAG" | "LIST" => {
                     if !attribute {
@@ -1401,8 +1403,8 @@ impl Parser {
                 Ok(Type::Enumeration)
             }
             Tok::Num(_) | Tok::Sym("-" | "+") => {
-                let integer = self.numeric()?;
-                Ok(Type::Numeric { integer })
+                let (integer, unit) = self.numeric()?;
+                Ok(Type::Numeric { integer, unit })
             }
             Tok::Str(_) => {
                 // `"min" .. "max"`: a formatted domain by its limits.
@@ -1496,8 +1498,8 @@ impl Parser {
     }
 
     /// A numeric type: `min .. max`, or `NUMERIC`, and what may follow (`CIRCULAR`, a unit, an
-    /// orientation or a reference system). Whether its bounds are whole numbers.
-    fn numeric(&mut self) -> Res<bool> {
+    /// orientation or a reference system). Whether its bounds are whole numbers, and its unit.
+    fn numeric(&mut self) -> Res<(bool, Option<String>)> {
         let integer = if self.eat_kw("NUMERIC") {
             false
         } else {
@@ -1507,11 +1509,15 @@ impl Parser {
             low && high
         };
         self.eat_kw("CIRCULAR");
+        let mut unit = None;
         if self.eat_sym("[") {
             let start = self.line();
             while !self.eat_sym("]") {
-                if self.peek().is_none() {
-                    return Err(format!("line {start}: the unit does not end with `]`"));
+                match self.peek() {
+                    None => return Err(format!("line {start}: the unit does not end with `]`")),
+                    // The last name is the short name of the unit, whatever qualifies it.
+                    Some(Tok::Id(name)) => unit = Some(name.clone()),
+                    Some(_) => {}
                 }
                 self.i += 1;
             }
@@ -1523,7 +1529,7 @@ impl Parser {
             } else if self.is_sym("<") {
                 ">"
             } else {
-                return Ok(integer);
+                return Ok((integer, unit));
             };
             self.i += 1;
             let start = self.line();
@@ -1534,7 +1540,7 @@ impl Parser {
                 self.i += 1;
             }
         }
-        Ok(integer)
+        Ok((integer, unit))
     }
 
     /// The token of a whole number (`ROTATION 2 -> 1`).
@@ -2246,8 +2252,8 @@ impl Catalog {
         }
         Ok(match ty {
             Type::Boolean => Kind::Boolean,
-            Type::Numeric { integer: true } => Kind::Integer,
-            Type::Numeric { integer: false } => Kind::Float,
+            Type::Numeric { integer: true, .. } => Kind::Integer,
+            Type::Numeric { integer: false, .. } => Kind::Float,
             Type::Geometry => Kind::Geometry,
             Type::Collection(_) | Type::AnyStructure => Kind::Json,
             Type::Text | Type::String { .. } | Type::Enumeration => Kind::Text,
@@ -2766,6 +2772,17 @@ mod tests {
         assert_eq!(r[0].targets, ["A", "B"]);
         assert_eq!(r[1].targets, ["A", "B"]);
         assert_eq!(r[2].targets, ["A", "B"]);
+    }
+
+    #[test]
+    fn ili_a_numeric_type_keeps_the_short_name_of_its_unit() {
+        let m = one(
+            "UNIT Me [mt] = (INTERLIS.m); TOPIC T = CLASS C = a : 0.0 .. 9.0 [INTERLIS.m]; b : 0 .. 9; c : 0 .. 9 CIRCULAR [mt]; END C; END T;",
+        );
+        let types: Vec<_> = m.topics[0].classes[0].attributes.iter().map(|a| a.ty.clone()).collect();
+        let numeric = |integer, unit: Option<&str>| Type::Numeric { integer, unit: unit.map(String::from) };
+        let want = [numeric(false, Some("m")), numeric(true, None), numeric(true, Some("mt"))];
+        assert_eq!(types, want);
     }
 
     #[test]

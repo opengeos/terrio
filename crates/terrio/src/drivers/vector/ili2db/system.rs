@@ -26,13 +26,28 @@ pub(super) struct ClassTable {
     pub columns: Vec<Column>,
 }
 
-/// A column of a text attribute.
+/// What a column holds.
+pub(super) enum ColumnKind {
+    /// `TEXT` or `MTEXT`.
+    Text {
+        multiline: bool,
+    },
+    /// A numeric type, with the short name of its unit.
+    Numeric {
+        unit: Option<String>,
+    },
+    Boolean,
+    Date,
+    DateTime,
+    Time,
+}
+
+/// A column of an attribute.
 pub(super) struct Column {
     /// The name of the attribute.
     pub ili: String,
     pub name: String,
-    /// `MTEXT`.
-    pub multiline: bool,
+    pub kind: ColumnKind,
     pub display_name: Option<String>,
 }
 
@@ -43,9 +58,19 @@ pub(super) struct Source<'a> {
     pub content: &'a str,
 }
 
+/// The table of the values of `INTERLIS.BOOLEAN`.
+const BOOLEAN_TABLE: &str = "aboolean";
+
+fn boolean_table() -> Table {
+    let sql = "CREATE TABLE aboolean (\n  itfCode INTEGER NOT NULL PRIMARY KEY\n  ,iliCode TEXT(1024) NOT NULL\n  ,seq INTEGER NULL\n  ,inactive BOOLEAN NOT NULL\n  ,dispName TEXT(250) NOT NULL\n  ,description TEXT NULL\n)";
+    // `itfCode` is the rowid.
+    let row = |code: i64, name: &str| (code, vec![Value::Null, text(name), Value::Int(code), Value::Int(0), text(name), Value::Null]);
+    Table { name: BOOLEAN_TABLE.into(), sql: sql.into(), rows: vec![row(0, "false"), row(1, "true")], autoindexes: Vec::new() }
+}
+
 /// The names that the schema takes besides those of the classes.
 pub(super) fn taken_names() -> impl Iterator<Item = String> {
-    GEOPACKAGE.iter().chain(SYSTEM).map(|t| t.0.to_ascii_lowercase()).chain([BASKET_INDEX_NAME.to_ascii_lowercase()])
+    GEOPACKAGE.iter().chain(SYSTEM).map(|t| t.0.to_ascii_lowercase()).chain([BASKET_INDEX_NAME.to_ascii_lowercase(), BOOLEAN_TABLE.into()])
 }
 
 fn text(s: impl Into<String>) -> Value {
@@ -75,10 +100,12 @@ pub(super) fn database(source: &Source, classes: Vec<ClassTable>) -> Result<Vec<
         .collect();
     srs.sort_by_key(|(id, _)| *id);
 
+    let boolean = classes.iter().flat_map(|c| &c.columns).any(|c| matches!(c.kind, ColumnKind::Boolean));
     let contents = classes
         .iter()
         .map(|c| (c.name.as_str(), c.description.as_deref()))
         .chain(SYSTEM.iter().map(|t| (t.0, None)))
+        .chain(boolean.then_some((BOOLEAN_TABLE, None)))
         .map(|(name, description)| {
             let mut row = vec![text(name), text("attributes"), text(name), description.map_or(Value::Null, text), text(changed.clone())];
             row.resize(10, Value::Null);
@@ -107,17 +134,46 @@ pub(super) fn database(source: &Source, classes: Vec<ClassTable>) -> Result<Vec<
         }
         for column in &class.columns {
             attribute_names.push(vec![text(format!("{ili}.{}", column.ili)), text(column.name.as_str()), text(table), Value::Null]);
-            let kind = if column.multiline { "MTEXT" } else { "TEXT" };
-            let tags: &[&str] = if column.multiline { &["textKind", "typeKind"] } else { &["typeKind"] };
-            for short in tags {
-                let tag = text(format!("ch.ehi.ili2db.{short}"));
-                column_props.push(vec![text(table), Value::Null, text(column.name.as_str()), tag, text(kind)]);
+            let mut prop = |subtype: Value, tag: &str, setting: &str| {
+                column_props.push(vec![
+                    text(table),
+                    subtype,
+                    text(column.name.as_str()),
+                    text(format!("ch.ehi.ili2db.{tag}")),
+                    text(setting),
+                ]);
+            };
+            match &column.kind {
+                ColumnKind::Text { multiline } => {
+                    let kind = if *multiline { "MTEXT" } else { "TEXT" };
+                    if *multiline {
+                        prop(Value::Null, "textKind", kind);
+                    }
+                    prop(Value::Null, "typeKind", kind);
+                }
+                ColumnKind::Numeric { unit } => {
+                    prop(Value::Null, "typeKind", "NUMERIC");
+                    if let Some(unit) = unit {
+                        prop(Value::Null, "unit", unit);
+                    }
+                }
+                ColumnKind::Boolean => {
+                    prop(Value::Null, "typeKind", "BOOLEAN");
+                    // The subtype is the table of the class, as `ili2gpkg` writes it.
+                    prop(text(table), "enumDomain", "INTERLIS.BOOLEAN");
+                }
+                ColumnKind::Date => prop(Value::Null, "typeKind", "DATE"),
+                ColumnKind::DateTime => prop(Value::Null, "typeKind", "DATETIME"),
+                ColumnKind::Time => prop(Value::Null, "typeKind", "TIMEOFDAY"),
             }
             if let Some(name) = &column.display_name {
-                let tag = text("ch.ehi.ili2db.dispName");
-                column_props.push(vec![text(table), Value::Null, text(column.name.as_str()), tag, text(name.as_str())]);
+                prop(Value::Null, "dispName", name);
             }
         }
+    }
+    if boolean {
+        class_names.push(vec![text("INTERLIS.BOOLEAN"), text(BOOLEAN_TABLE)]);
+        table_props.push(vec![text(BOOLEAN_TABLE), text("ch.ehi.ili2db.tableKind"), text("ENUM")]);
     }
     let settings = SETTINGS
         .iter()
@@ -143,7 +199,13 @@ pub(super) fn database(source: &Source, classes: Vec<ClassTable>) -> Result<Vec<
         tables.push(Table { name: class.name, sql: class.sql, rows: Vec::new(), autoindexes: Vec::new() });
     }
     indexes.push(Index { name: BASKET_INDEX_NAME.into(), table: "T_ILI2DB_BASKET".into(), sql: BASKET_INDEX.into(), columns: vec![1] });
-    tables.extend(SYSTEM.iter().zip(system_rows).map(|(t, rows)| declared(t, numbered(rows))));
+    let mut system: Vec<Table> = SYSTEM.iter().zip(system_rows).map(|(t, rows)| declared(t, numbered(rows))).collect();
+    if boolean {
+        // `ili2gpkg` creates it after `T_ILI2DB_MODEL`.
+        let at = system.iter().position(|t| t.name == "T_ILI2DB_MODEL").map_or(system.len(), |i| i + 1);
+        system.insert(at, boolean_table());
+    }
+    tables.extend(system);
     // As `ili2gpkg`: the application id `GP10` and no user version.
     let (first, rest) = write_database_parts(&tables, &[], &indexes, &[], 0, 0x4750_3130, 2)?;
     Ok([first, rest].concat())
