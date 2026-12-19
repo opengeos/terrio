@@ -2195,7 +2195,8 @@ class TerrioArray(XRasterBase):
         block by block, as xarray's `to_zarr(region=...)` does: the store's metadata, coordinates
         and other arrays are left as they are, and a failed computation leaves the chunks written
         so far (a chunk is written to a temporary file and renamed, so a failed write leaves the
-        old chunk). The region must start and end on chunk boundaries (shard boundaries, in a
+        old chunk; in a folder that takes no new file it is written in place, and a failed write
+        can cut it short). The region must start and end on chunk boundaries (shard boundaries, in a
         sharded store), its end at the array's, and the array must have the store's data type,
         nodata, CRS and grid there. A store with overviews, or whose chunks are encoded otherwise
         than by zlib, gzip, zstd, LZ4 or not at all, is refused.
@@ -2206,7 +2207,8 @@ class TerrioArray(XRasterBase):
         its data type, nodata, CRS and grid. A last chunk (or shard) of the store that is not full
         is rewritten with the new bands in it. The new shape is written last, so that the store
         reads as it was until the write is complete (a failed one leaves a store that reads as it
-        did, with the chunks it wrote in its files). A store of one band (written without a band
+        did, with the chunks it wrote in its files; in a folder that takes no new file, the last
+        chunk is written again in place, and a failed write can cut it short). A store of one band (written without a band
         dimension), or whose group holds another array along its bands (a coordinate, a variable,
         another raster), is refused.
 
