@@ -132,3 +132,35 @@ def test_a_file_whose_raster_is_still_held_is_written_again(tmp_path, source):
     assert first.is_lazy
     second = terrio.translate(source, str(dst), bands=[2])
     np.testing.assert_array_equal(second.read(), terrio.translate(source, bands=[2]).read())
+
+
+ALLOWED_CHILD = r"""
+import sys
+import numpy as np
+import terrio
+src, out = sys.argv[1], sys.argv[2]
+expected = terrio.translate(src).read()
+terrio.set_allowed_drivers(["PNG"], kind="raster")
+for name, call in [("translate", lambda: terrio.translate(src, out + "t.tif")),
+                   ("mosaic", lambda: terrio.mosaic([src], out + "m.tif"))]:
+    r = call()
+    print(name, r.is_lazy, bool(np.array_equal(r.read(), expected)))
+"""
+
+
+def test_an_output_the_allowed_drivers_cannot_read_back_stays_in_memory(tmp_path, source):
+    """With only PNG allowed, the GeoTIFF written cannot be reopened: the output stays in memory."""
+    import subprocess
+
+    png = tmp_path / "src.png"
+    terrio.translate(source, str(png), bands=[1])
+    p = subprocess.run(
+        [sys.executable, "-c", ALLOWED_CHILD, str(png), str(tmp_path / "o")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p.returncode == 0, p.stderr[-800:]
+    assert p.stdout.split("\n")[:2] == ["translate False True", "mosaic False True"], (
+        p.stdout + p.stderr[-800:]
+    )

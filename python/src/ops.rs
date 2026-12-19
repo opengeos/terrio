@@ -2170,12 +2170,17 @@ fn mosaic(
 
 /// Whether `mosaic` and `translate` write `path` by strips, as their commands do, and return the
 /// `Raster` opened lazily on it: a GeoTIFF or COG ([`stores_pixels_exactly`] with `write`, and
-/// [`streams_to`] `path`).
+/// [`streams_to`] `path`) that the raster drivers allowed ([`terrio::formats::allowed_drivers`])
+/// let it be read back by: a GeoTIFF's content is GTIFF, whatever its name.
 fn writes_by_strips(path: &str, write: &terrio::RasterWriteOptions) -> bool {
-    matches!(
-        write.driver.or_else(|| terrio::formats::RasterDriver::for_extension(path)),
-        Some(terrio::formats::RasterDriver::GTiff | terrio::formats::RasterDriver::Cog)
-    ) && stores_pixels_exactly(write)
+    let readable = terrio::formats::allowed_drivers(Some(terrio::formats::Kind::Raster))
+        .is_none_or(|list| list.iter().any(|d| terrio::formats::canonical_driver_name(d) == "GTIFF"));
+    readable
+        && matches!(
+            write.driver.or_else(|| terrio::formats::RasterDriver::for_extension(path)),
+            Some(terrio::formats::RasterDriver::GTiff | terrio::formats::RasterDriver::Cog)
+        )
+        && stores_pixels_exactly(write)
         && streams_to(path)
 }
 

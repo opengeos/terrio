@@ -566,9 +566,14 @@ gives an output without one. A path `src` and a lossless GeoTIFF or COG `dst` (n
 creation options that leave the pixels as they are, and not an existing file the command writes in
 place, as for `mosaic` below) is the command's file byte for byte, written a strip of rows at a time,
 and the `Raster` returned is opened lazily on it, which must stay in place: a 32768² UInt16 COG
-took 0.4 GB instead of 5.1 GB (a source only GDAL reads is still read whole). A `Raster` source, other formats and names, and a lossy compression, are translated
-whole in memory and then written; the `Raster` returned holds the pixels alone (open `dst` for its
-mask and overviews).
+took 0.4 GB instead of 5.1 GB (a source only GDAL reads, and a complex one, are still read whole).
+Being the file's, that `Raster` has its mask and overviews, and for a source without a geotransform
+none either (`has_transform` false, pixels of 1 after a resize, where `translate` without `dst`
+scales the pixel grid). Each keeps its file open: thousands of them held at once reach the process's
+limit of open files. The `Raster` returned is read from memory instead when the allowed raster
+drivers (`set_allowed_drivers`) leave out GeoTIFF, as for a `Raster` source, other formats and
+names, and a lossy compression, which are translated whole in memory and then written; that
+`Raster` holds the pixels alone (open `dst` for its mask and overviews).
 
 `mosaic` given paths and a lossless GeoTIFF or COG `dst` (named `.tif` or `.tiff`, with creation options that leave
 the pixels as they are, and not an existing file that the command writes in place: hard-linked, of
