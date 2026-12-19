@@ -567,14 +567,14 @@ source without a geotransform gives an output without one. The returned `Raster`
 and overviews. The output is translated whole in memory and then written, where `terrio translate`
 writes a GeoTIFF or COG a strip at a time: use the command for outputs larger than memory.
 
-`mosaic` given paths and a lossless GeoTIFF `dst` (named `.tif` or `.tiff`, with creation options that leave
+`mosaic` given paths and a lossless GeoTIFF or COG `dst` (named `.tif` or `.tiff`, with creation options that leave
 the pixels as they are, and not an existing file that the command writes in place: hard-linked, of
 another group, or in a folder that refuses new files) writes the file `terrio mosaic` writes with
 the same options (the same bytes), reading the sources by windows and writing it a strip of rows at a
 time, so that neither the sources nor the mosaic are held whole (sources in different CRSs, and a
 `dst` that is one of the sources, are read whole). The `Raster` it returns is opened lazily on `dst`,
-which must stay in place. `Raster` sources (alone or mixed with paths), other formats and names (a COG
-included, not written by strips yet), and a lossy compression (JPEG, WEBP, `NBITS`, LERC with
+which must stay in place; for a COG, reads at a lower resolution use its overviews, as on any COG
+opened. `Raster` sources (alone or mixed with paths), other formats and names, and a lossy compression (JPEG, WEBP, `NBITS`, LERC with
 `MAX_Z_ERROR`...) are mosaicked in memory and then written, the mosaic returned in memory.
 
 `clean_collar` and `nearblack` return a Byte `Raster`; a mask (`add_mask`, or an input's mask

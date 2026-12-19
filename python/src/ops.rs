@@ -2029,7 +2029,7 @@ fn warp(
 /// Args:
 ///     srcs: The rasters: paths or `Raster`s.
 ///     dst: Also write the mosaic to this path (a `.vrt` writes a virtual mosaic). A lossless
-///         GeoTIFF of sources given as paths, named `.tif` or `.tiff` and not an existing file the
+///         GeoTIFF or COG of sources given as paths, named `.tif` or `.tiff` and not an existing file the
 ///         command writes in place (hard-linked, of another group, in a folder that refuses new
 ///         files), is what `terrio mosaic` writes with the same options, by strips of rows (sources
 ///         in different CRSs, or one that is `dst`, are read whole), and the `Raster` returned
@@ -2054,7 +2054,8 @@ fn warp(
 ///
 /// Returns:
 ///     Raster | None: The mosaic, in memory, or read lazily from `dst` when it is a lossless
-///     `.tif` or `.tiff` GeoTIFF written from paths (see `dst`); `None` when a `.vrt` was written.
+///     `.tif` or `.tiff` GeoTIFF or COG written from paths (see `dst`), with the COG's overviews,
+///     which reads at a lower resolution use as on any COG opened; `None` when a `.vrt` was written.
 #[pyfunction]
 #[pyo3(signature = (
     srcs, dst=None, *, resolution="average", tr=None, te=None, tap=false, separate=false, bands=None, nodata=None,
@@ -2129,18 +2130,20 @@ fn mosaic(
         .py()?;
         return Ok(None);
     }
-    // Paths to a lossless GeoTIFF, as `terrio mosaic` does: the sources are read by windows and the
-    // file is written a strip of rows at a time, so neither the sources nor the mosaic are held
-    // whole. The `Raster` returned is opened lazily on the file, as `terrio.dem` and `pansharpen`
-    // do. Other formats are written whole by the command, a lossy file would change the pixels
-    // returned, and a COG written by strips is not faster than the whole mosaic yet, so they keep
-    // the mosaic in memory.
+    // Paths to a lossless GeoTIFF or COG, as `terrio mosaic` does: the sources are read by windows
+    // and the file is written a strip of rows at a time, so neither the sources nor the mosaic are
+    // held whole (a COG's whole mosaic and its write took 4.5 times the raster, whatever the memory
+    // limit). The `Raster` returned is opened lazily on the file, as `terrio.dem` and `pansharpen`
+    // do. Other formats are written whole by the command, and a lossy file would change the pixels
+    // returned, so they keep the mosaic in memory.
     if let Some(path) = dst {
         let paths = raster_items(srcs)?.iter().map(raster_path).collect::<PyResult<Option<Vec<String>>>>()?;
         if let Some(paths) = paths {
             let write = crate::raster::write_options_with_creation(format, compress.clone(), tile_size, bigtiff, options.clone())?;
-            if write.driver.or_else(|| terrio::formats::RasterDriver::for_extension(path)) == Some(terrio::formats::RasterDriver::GTiff)
-                && stores_pixels_exactly(&write)
+            if matches!(
+                write.driver.or_else(|| terrio::formats::RasterDriver::for_extension(path)),
+                Some(terrio::formats::RasterDriver::GTiff | terrio::formats::RasterDriver::Cog)
+            ) && stores_pixels_exactly(&write)
                 && streams_to(path)
             {
                 crate::with_warnings(py, || terrio::ops::mosaic::mosaic_to_path(&paths, &o, path, &write))?;
@@ -2168,7 +2171,7 @@ fn streams_to(path: &str) -> bool {
     (name.ends_with(".tif") || name.ends_with(".tiff")) && terrio::ops::mosaic::output_survives_a_failed_mosaic(path)
 }
 
-/// Whether a GeoTIFF written with `write` holds the pixels it is given as they are: no
+/// Whether a GeoTIFF or COG written with `write` holds the pixels it is given as they are: no
 /// compression, or a lossless one (LERC without a `MAX_Z_ERROR`), and no creation option that changes
 /// values (`NBITS`, `JPEG_QUALITY`, `MAX_Z_ERROR`...). Only these options are known to leave them as they are; any other keeps the
 /// mosaic in memory, so that the `Raster` returned is the mosaic computed, not the one stored.
