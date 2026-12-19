@@ -129,9 +129,17 @@ work too); errors have rioxarray's names (`terrio.xarray.exceptions`: `MissingCR
   path of one array (with `driver="Zarr"`); a store with overviews is refused (they would be
   stale), and so are one whose rows are stored south first, one of booleans, one with a symbolic
   link in its array's directory, one whose 64-bit integer fill value a float cannot hold, and one whose chunks are
-  compressed by anything but zlib, gzip, zstd or LZ4. To append to a store (`append_dim=`) or to
-  write a region of a store in an object store, use xarray's `to_zarr`; `to_raster` writes new
-  stores there.
+  compressed by anything but zlib, gzip, zstd or LZ4. `to_raster(path, append_dim="band")` (the
+  array's leading dimension, bands or time) appends the array to the bands of such a store, as
+  `to_zarr(append_dim=...)` does, with the same checks: the array covers the store's rows and
+  columns, and a last chunk (or shard) that is not full is read back and written again with the
+  new bands in it. The new shape is written last, so a computation that fails leaves a store
+  that reads as it did (with the chunks it wrote in its files; an error while the
+  metadata documents are written can leave them out of step); a store of one band (written
+  without a band dimension), one with a coordinate array for its bands, and a Zarr v3 group
+  with consolidated metadata are refused, and only the colour interpretation of the bands is
+  extended. To append or write a region in an object store, use
+  xarray's `to_zarr`; `to_raster` writes new stores there.
 - **Icechunk.** The arrays of an [Icechunk](https://icechunk.io/) repository (Zarr with commits, branches
   and tags) are opened by xarray through the `icechunk` package, and `.terrio` then works on them; they
   are written the same way. `terrio.open_raster` and the CLI read a repository too, at the last
