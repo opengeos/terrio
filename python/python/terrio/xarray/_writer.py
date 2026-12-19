@@ -915,6 +915,23 @@ def _write_append(
     writer.finish()
 
 
+def _zarr_dimension_names(da: xarray.DataArray, count: int) -> str:
+    """The array's dimension names, for a new Zarr store, as xarray's `to_zarr` keeps them.
+
+    Well-known stores (EOPF, ERA5, CMIP6) and rioxarray name them in lower case (`band`, `time`,
+    `y`, `x`), where terrio's Rust writer and GDAL give `Band`, `Y`, `X`.
+
+    Args:
+        da: The array.
+        count: Its number of bands: one is stored as rows and columns only.
+
+    Returns:
+        The names, separated by commas: bands, rows, columns, or rows and columns for one band.
+    """
+    spatial = [str(da.terrio.y_dim), str(da.terrio.x_dim)]
+    return ",".join(spatial if count == 1 or da.ndim == 2 else [str(da.dims[0]), *spatial])
+
+
 def write_raster(
     raster_path: str,
     *,
@@ -1009,6 +1026,15 @@ def write_raster(
             return delayed(write_region)()
         write_region()
         return None
+    if str(kwargs["driver"]).upper() == "ZARR" and not any(
+        key.upper() == "DIMENSION_NAMES" for key in kwargs
+    ):
+        names = _zarr_dimension_names(da, kwargs["count"])
+        # The array is named after the store (`x.zarr` holds `x`): a coordinate array of that
+        # name would take its place, so such a store keeps GDAL's names.
+        stem = os.path.splitext(os.path.basename(raster_path.rstrip("/")))[0]
+        if stem not in names.split(","):
+            kwargs["DIMENSION_NAMES"] = names
     if not compute and da.chunks is not None and is_dask_collection(da.data):
         from dask.delayed import delayed
 

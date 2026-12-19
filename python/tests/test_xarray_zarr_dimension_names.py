@@ -1,0 +1,96 @@
+"""Zarr stores written by `to_raster` keep the array's dimension names, as xarray's `to_zarr` does.
+
+Well-known stores (EOPF, ERA5, CMIP6) and rioxarray name them in lower case; terrio's Rust writer
+and GDAL give `Band`, `Y`, `X` unless `DIMENSION_NAMES` is set.
+"""
+
+import json
+
+import numpy as np
+import pytest
+
+xr = pytest.importorskip("xarray")
+pytest.importorskip("dask")
+pytest.importorskip("zarr")
+
+import terrio  # noqa: E402
+import terrio.xarray as txr  # noqa: E402,F401
+
+HEIGHT, WIDTH = 20, 30
+
+
+def _array(dims, bands):
+    ys = 4100000.0 - 30.0 * (np.arange(HEIGHT) + 0.5)
+    xs = 500000.0 + 30.0 * (np.arange(WIDTH) + 0.5)
+    values = np.arange(bands * HEIGHT * WIDTH, dtype="uint16").reshape(bands, HEIGHT, WIDTH)
+    coords = {dims[0]: np.arange(1, bands + 1), dims[1]: ys, dims[2]: xs}
+    da = xr.DataArray(values, dims=dims, coords=coords, name="data")
+    return da.terrio.write_crs("EPSG:32631")
+
+
+def _dimensions(path):
+    """The dimension names of each array of the store, by the array's name."""
+    names = {}
+    for p in sorted(path.rglob("*")):
+        if p.name == ".zattrs" and p.parent != path:
+            names[p.parent.name] = json.loads(p.read_text()).get("_ARRAY_DIMENSIONS")
+        elif p.name == "zarr.json" and p.parent != path:
+            meta = json.loads(p.read_text())
+            if meta.get("node_type") == "array":
+                names[p.parent.name] = meta.get("dimension_names")
+    return names
+
+
+@pytest.mark.parametrize("fmt", ["ZARR_V2", "ZARR_V3"])
+@pytest.mark.parametrize("dask", [False, True], ids=["numpy", "dask"])
+@pytest.mark.parametrize(
+    ("dims", "bands"),
+    [(("band", "y", "x"), 3), (("time", "y", "x"), 3), (("band", "y", "x"), 1)],
+    ids=["bands", "times", "one-band"],
+)
+def test_a_store_keeps_the_arrays_dimension_names(tmp_path, fmt, dask, dims, bands):
+    da = _array(dims, bands)
+    if dask:
+        da = da.chunk({dims[0]: 1, "y": 8, "x": 8})
+    path = tmp_path / "s.zarr"
+    da.terrio.to_raster(str(path), format=fmt, blocksize=f"{'1,' if bands > 1 else ''}8,8")
+    names = _dimensions(path)
+    expected = list(dims[1:]) if bands == 1 else list(dims)
+    assert names["s"] == expected
+    # The coordinate arrays are named after their dimensions.
+    assert names["y"] == ["y"] and names["x"] == ["x"]
+    with xr.open_zarr(str(path), consolidated=fmt == "ZARR_V2") as got:
+        assert got["s"].dims == tuple(expected)
+        np.testing.assert_array_equal(got["s"].values, da.values.reshape(got["s"].shape))
+    with terrio.rio.open(str(path)) as src:
+        np.testing.assert_array_equal(src.read(), da.values)
+        assert src.transform == da.terrio.transform()
+
+
+def test_names_given_are_kept_and_wrong_ones_are_refused(tmp_path):
+    da = _array(("band", "y", "x"), 2)
+    path = tmp_path / "s.zarr"
+    da.terrio.to_raster(str(path), dimension_names="Band,Y,X")
+    assert _dimensions(path)["s"] == ["Band", "Y", "X"]
+    with pytest.raises(Exception, match="DIMENSION_NAMES takes 3 distinct names"):
+        da.terrio.to_raster(str(tmp_path / "t.zarr"), dimension_names="y,x")
+
+
+def test_a_store_written_by_to_raster_takes_bands_by_its_own_name(tmp_path):
+    da = _array(("time", "y", "x"), 5)
+    path = tmp_path / "s.zarr"
+    da.isel(time=slice(0, 3)).terrio.to_raster(str(path), blocksize="1,8,8")
+    with pytest.raises(ValueError, match="not the store's leading dimension 'time'"):
+        da.isel(time=slice(3, 5)).rename(time="band").terrio.to_raster(str(path), append_dim="band")
+    da.isel(time=slice(3, 5)).terrio.to_raster(str(path), append_dim="time")
+    with terrio.rio.open(str(path)) as src:
+        np.testing.assert_array_equal(src.read(), da.values)
+
+
+def test_a_store_named_after_a_dimension_keeps_gdals_names(tmp_path):
+    da = _array(("band", "y", "x"), 2)
+    path = tmp_path / "x.zarr"
+    da.terrio.to_raster(str(path))
+    assert _dimensions(path)["x"] == ["Band", "Y", "X"]
+    with terrio.rio.open(str(path)) as src:
+        np.testing.assert_array_equal(src.read(), da.values)

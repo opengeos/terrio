@@ -4940,6 +4940,36 @@ fn array_extent(r: &Raster, block: Option<&[usize]>) -> (Vec<usize>, Vec<usize>)
     (shape, chunks)
 }
 
+/// The names of a written array's dimensions: terrio's `DIMENSION_NAMES` (bands, rows, columns; rows and columns
+/// for one band), which also name the coordinate arrays, or GDAL's (`Band`, then `Y` and `X`, or `y` and `x` with
+/// the CF convention).
+struct DimensionNames {
+    band: String,
+    y: String,
+    x: String,
+}
+
+impl DimensionNames {
+    fn new(given: Option<&str>, bands: usize, array: &str, conv: Convention) -> Result<Self> {
+        let (y, x) = if conv == Convention::Cf { ("y", "x") } else { ("Y", "X") };
+        let Some(given) = given else { return Ok(Self { band: "Band".into(), y: y.into(), x: x.into() }) };
+        let names: Vec<&str> = given.split(',').map(str::trim).collect();
+        let n = if bands == 1 { 2 } else { 3 };
+        let distinct = names.iter().collect::<std::collections::HashSet<_>>().len() == names.len();
+        // A name is a coordinate array's directory: not empty, not a path, not the array's.
+        let plain = |name: &&str| !name.is_empty() && !name.contains(['/', '\\']) && !name.starts_with('.') && *name != array;
+        if names.len() != n || !distinct || !names.iter().all(plain) {
+            return Err(Error::InvalidArgument(format!(
+                "DIMENSION_NAMES takes {n} distinct names separated by commas ({}), not '{given}': none empty, \
+                 a path, or the array's name '{array}'",
+                if bands == 1 { "rows, columns: one band" } else { "bands, rows, columns" }
+            )));
+        }
+        let band = if bands == 1 { "Band" } else { names[0] };
+        Ok(Self { band: band.into(), y: names[n - 2].into(), x: names[n - 1].into() })
+    }
+}
+
 /// Writes a raster as the array `name` of the group `dir`, with its coordinate arrays (and grid
 /// mapping variable), adding their metadata to `meta` under `prefix`; its chunks too, unless `stream`.
 #[allow(clippy::too_many_arguments)]
@@ -4954,13 +4984,14 @@ fn write_level(
     band_metadata: &[crate::BandMetadata],
     version: Version,
     conv: Convention,
+    names: &DimensionNames,
     stream: bool,
     meta: &mut serde_json::Map<String, Value>,
     prefix: &str,
 ) -> Result<()> {
-    let (xname, yname) = if conv == Convention::Cf { ("x", "y") } else { ("X", "Y") };
+    let (xname, yname) = (names.x.as_str(), names.y.as_str());
     let (shape, chunks) = array_extent(r, block);
-    let dims = if r.bands == 1 { json!([yname, xname]) } else { json!(["Band", yname, xname]) };
+    let dims = if r.bands == 1 { json!([yname, xname]) } else { json!([names.band, yname, xname]) };
     let colors: Vec<_> = (0..r.bands)
         .map(|i| band_metadata.get(i).and_then(|b| b.color_interp.as_deref()).unwrap_or(if r.bands == 1 { "Gray" } else { "Undefined" }))
         .collect();
@@ -5277,7 +5308,8 @@ fn shard_option(r: &Raster, co: &[(String, String)], version: Version, block: Op
 /// `ZSTD_LEVEL` (see [`compressor`]); `BLOSC` and `LZ4` (v2) with their options, `BLOCKSIZE`
 /// (the chunk size; see the `encode` module) and terrio's `SHARD_SIZE` (v3: the shards holding
 /// the chunks); `GEOREFERENCING_CONVENTION` (`GDAL`, `SPATIAL_PROJ` or `CF`), and terrio's
-/// `OVERVIEW_LEVELS`, `OVERVIEW_RESAMPLING`, `MULTISCALES_LAYOUT` and `MULTISCALES_LEVEL_NAMES`.
+/// `OVERVIEW_LEVELS`, `OVERVIEW_RESAMPLING`, `MULTISCALES_LAYOUT`, `MULTISCALES_LEVEL_NAMES` and
+/// `DIMENSION_NAMES` (see [`DimensionNames`]).
 pub(crate) fn write_with(
     r: &Raster,
     nodata: Option<f64>,
@@ -5330,6 +5362,7 @@ fn write_store(
         return Err(Error::InvalidArgument(format!("{} already exists", path.shown())));
     }
     let name = path.array_name();
+    let names = DimensionNames::new(opt("DIMENSION_NAMES"), r.bands, &name, conv)?;
     let mut meta = serde_json::Map::new();
 
     // The overviews, each resampled from the level above it (see the `pyramid` module); written
@@ -5399,7 +5432,7 @@ fn write_store(
                 proj_attrs(&s, &mut root);
             }
             conventions.push(convention("spatial", SPATIAL_UUID, "spatial"));
-            root["spatial:dimensions"] = json!(["Y", "X"]);
+            root["spatial:dimensions"] = json!([names.y, names.x]);
         }
         root["zarr_conventions"] = json!(conventions);
         root["multiscales"] = json!({"layout": layout, "resampling_method": resampling.name()});
@@ -5421,12 +5454,15 @@ fn write_store(
                 band_metadata,
                 version,
                 conv,
+                &names,
                 stream,
                 &mut meta,
                 &format!("{group}/"),
             )?;
         }
-        None => write_level(path, &name, r, nodata, &compressor, block, shard, band_metadata, version, conv, stream, &mut meta, "")?,
+        None => {
+            write_level(path, &name, r, nodata, &compressor, block, shard, band_metadata, version, conv, &names, stream, &mut meta, "")?
+        }
     }
     for ((_, l, _), group) in levels.iter().zip(overviews) {
         let dir = path.join(group)?;
@@ -5442,6 +5478,7 @@ fn write_store(
             band_metadata,
             version,
             conv,
+            &names,
             stream,
             &mut meta,
             &format!("{group}/"),
@@ -10264,6 +10301,44 @@ mod tests {
             let query_esc_err = redact_local_error(&query_esc_redaction, read_node(&query_escaped).unwrap_err()).to_string();
             assert!(query_esc_err.contains("ftp://h/root.zarr") && !query_esc_err.contains("ftp://h/missing"), "{query_esc_err}");
             assert!(!query_esc_err.contains("FAKE-SIG") && !query_esc_err.contains("sig="), "leaked signed query: {query_esc_err}");
+        }
+    }
+
+    /// `DIMENSION_NAMES` names the array's dimensions and its coordinate arrays, in v2 and v3, with GeoZarr's
+    /// `spatial:dimensions` too, and the store reads as the one written with GDAL's names; wrong names are refused.
+    #[test]
+    fn dimension_names_name_the_dimensions_and_coordinate_arrays() {
+        let (cols, rows) = (16usize, 12usize);
+        let values: Vec<u16> = (0..3 * rows * cols).map(|i| i as u16).collect();
+        let gt = [500000.0, 10.0, 0.0, 5000000.0, 0.0, -10.0];
+        let r = common::make_raster(cols, rows, 3, RasterData::U16(values.clone()), gt, CrsInfo::from_epsg(32632), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, co: &[(&str, &str)]| {
+            let p = dir.path().join(format!("{name}.zarr"));
+            let co: Vec<(String, String)> = co.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            write_with(&r, None, &p, None, &co, &[]).map(|()| p)
+        };
+        for format in ["ZARR_V2", "ZARR_V3"] {
+            let co = [("FORMAT", format), ("GEOREFERENCING_CONVENTION", "SPATIAL_PROJ"), ("DIMENSION_NAMES", "time, lat ,lon")];
+            let p = write(&format!("t{format}"), &co).unwrap();
+            let array = p.join(format!("t{format}"));
+            let dims = if format == "ZARR_V2" {
+                serde_json::from_slice::<Value>(&std::fs::read(array.join(".zattrs")).unwrap()).unwrap()["_ARRAY_DIMENSIONS"].clone()
+            } else {
+                serde_json::from_slice::<Value>(&std::fs::read(array.join("zarr.json")).unwrap()).unwrap()["dimension_names"].clone()
+            };
+            assert_eq!(dims, json!(["time", "lat", "lon"]), "{format}");
+            assert!(p.join("lat").exists() && p.join("lon").exists() && !p.join("X").exists(), "{format}");
+            let gdal = write(&format!("g{format}"), &co[..2]).unwrap();
+            let (a, b) = (read(&p).unwrap().raster, read(&gdal).unwrap().raster);
+            assert_eq!(a.data.as_u16_slice(), Some(&values[..]), "{format}");
+            assert_eq!(b.data.as_u16_slice(), Some(&values[..]), "{format}");
+            assert_eq!(crate::geo_transform(&a), crate::geo_transform(&b), "{format}");
+            assert_eq!(a.crs.epsg, Some(32632), "{format}");
+        }
+        for wrong in ["lat,lon", "time,lat,lat", "time,,lon", "time,a/b,lon", "time,y,tdims"] {
+            let err = write("tdims", &[("DIMENSION_NAMES", wrong)]).unwrap_err().to_string();
+            assert!(err.contains("DIMENSION_NAMES takes 3 distinct names"), "{wrong}: {err}");
         }
     }
 
