@@ -167,6 +167,12 @@ NULL
   }
 }
 
+`TrRast_info_text` <- function(self) {
+  function() {
+    .Call(savvy_TrRast_info_text__impl, `self`)
+  }
+}
+
 `TrRast_is_lazy` <- function(self) {
   function() {
     .Call(savvy_TrRast_is_lazy__impl, `self`)
@@ -225,6 +231,7 @@ NULL
   e$`driver_name` <- `TrRast_driver_name`(ptr)
   e$`extent` <- `TrRast_extent`(ptr)
   e$`info_json` <- `TrRast_info_json`(ptr)
+  e$`info_text` <- `TrRast_info_text`(ptr)
   e$`is_lazy` <- `TrRast_is_lazy`(ptr)
   e$`overviews` <- `TrRast_overviews`(ptr)
   e$`read_window` <- `TrRast_read_window`(ptr)
@@ -320,6 +327,12 @@ class(`TrRast`) <- c("terrio::TrRast__bundle", "savvy_terrio__sealed")
   }
 }
 
+`TrVect_info_text` <- function(self) {
+  function() {
+    .Call(savvy_TrVect_info_text__impl, `self`)
+  }
+}
+
 `TrVect_layer_names` <- function(self) {
   function() {
     .Call(savvy_TrVect_layer_names__impl, `self`)
@@ -380,6 +393,7 @@ class(`TrRast`) <- c("terrio::TrRast__bundle", "savvy_terrio__sealed")
   e$`field_names` <- `TrVect_field_names`(ptr)
   e$`geom_type` <- `TrVect_geom_type`(ptr)
   e$`info_json` <- `TrVect_info_json`(ptr)
+  e$`info_text` <- `TrVect_info_text`(ptr)
   e$`layer_names` <- `TrVect_layer_names`(ptr)
   e$`subset_cols` <- `TrVect_subset_cols`(ptr)
   e$`subset_rows` <- `TrVect_subset_rows`(ptr)
