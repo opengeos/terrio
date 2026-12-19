@@ -2204,7 +2204,9 @@ class TerrioArray(XRasterBase):
         With `append_dim`, the array's bands (its leading dimension, time or bands) are appended
         to the bands of an existing local Zarr store with a band dimension, as xarray's
         `to_zarr(append_dim=...)` does. The array must cover the store's rows and columns, with
-        its data type, nodata, CRS and grid. A last chunk (or shard) of the store that is not full
+        its data type, nodata, CRS and grid, and its leading dimension must have the store's
+        name, case aside (a store that names it exactly `Band`, as terrio and GDAL name any
+        leading dimension, takes any name). A last chunk (or shard) of the store that is not full
         is rewritten with the new bands in it. The new shape is written last, so that the store
         reads as it was until the write is complete (a failed one leaves a store that reads as it
         did, with the chunks it wrote in its files; in a folder that takes no new file, the last
