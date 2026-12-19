@@ -190,7 +190,7 @@ geometry operations (including `terrio::ops::topology`) require `vector-ops`. A 
 needs only:
 
 ```toml
-terrio = { version = "0.14", default-features = false, features = ["geotiff"] }
+terrio = { version = "0.15", default-features = false, features = ["geotiff"] }
 ```
 
 See [the features](https://terrio.dev/rust/#features) for what each one adds.

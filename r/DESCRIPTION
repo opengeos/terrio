@@ -1,7 +1,7 @@
 Package: terrio
 Type: Package
 Title: Geospatial Raster and Vector I/O and Operations in Pure 'Rust'
-Version: 0.14.2
+Version: 0.15.0
 Authors@R: c(
     person(given = "Angel Luis", family = "Robles Fernandez",
            role = "aut",
