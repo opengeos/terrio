@@ -1,9 +1,8 @@
 //! Zone membership on one raster grid, computed once and shared by every band of every raster on
 //! that grid: each zone's pixels as row spans, with their coverage fractions.
 
-use super::super::rasterize::{Grid, RasterizeOptions, rasterize};
 use crate::crs::{SpatialRef, Transformer};
-use crate::{DataType, Error, Feature, Layer, LazyRaster, Result};
+use crate::{Error, Feature, Layer, LazyRaster, Result};
 
 /// A raster grid: zones computed for one grid apply to any raster with an equal key.
 #[derive(Debug, Clone)]
@@ -136,30 +135,7 @@ fn zone(
         return Ok(None);
     }
     let (cols, rows) = (end_col - col, end_row - row);
-    // A pixel mask becomes spans as it is: a byte per pixel of the zone's bounding box.
-    let spans = if fractional {
-        #[cfg(feature = "vector-ops")]
-        {
-            spans(&super::fractional::coverage(&geometry, col, row, cols, rows), col, row, cols)
-        }
-        #[cfg(not(feature = "vector-ops"))]
-        {
-            return Err(Error::disabled("vector-ops"));
-        }
-    } else {
-        let mut layer = Layer::new("zone");
-        layer.features.push(Feature { fid: 1, geometry: Some(geometry), attributes: Vec::new() });
-        let options = RasterizeOptions {
-            burn_values: vec![1.0],
-            data_type: Some(DataType::U8),
-            all_touched,
-            grid: Some(Grid { cols, rows, geo_transform: [col as f64, 1.0, 0.0, -(row as f64), 0.0, -1.0], crs: SpatialRef::default() }),
-            ..Default::default()
-        };
-        let mask = rasterize(&[layer], &options)?;
-        let crate::raster::RasterData::U8(pixels) = mask.raster.data else { unreachable!() };
-        spans(&pixels, col, row, cols)
-    };
+    let spans = zone_spans(&geometry, (col, row), (cols, rows), all_touched, fractional)?;
     if spans.is_empty() {
         return Ok(None);
     }
@@ -168,30 +144,101 @@ fn zone(
     Ok(Some(Zone { feature, row_start, row_end, spans }))
 }
 
-/// Row-major spans of a cropped coverage window at (`col`, `row`): runs of full coverage merged,
-/// each partial cell alone, uncovered cells left out.
-fn spans<T: Copy + Into<f64>>(coverage: &[T], col: usize, row: usize, cols: usize) -> Vec<Span> {
-    let mut spans: Vec<Span> = Vec::new();
-    for (r, line) in coverage.chunks(cols).enumerate() {
-        for (c, v) in line.iter().enumerate() {
-            let v: f64 = (*v).into();
-            if v == 0.0 {
-                continue;
-            }
-            let (row, col) = ((row + r) as u32, (col + c) as u32);
-            if let Some(last) = spans.last_mut().filter(|s| v == 1.0 && s.coverage == 1.0 && s.row == row && s.col + s.len == col) {
-                last.len += 1;
-            } else {
-                spans.push(Span { row, col, len: 1, coverage: v });
+/// The spans of `geometry`, in pixel space (`y` minus the row), within the window of `cols` by
+/// `rows` pixels at (`col`, `row`).
+fn zone_spans(
+    geometry: &crate::Geometry,
+    (col, row): (usize, usize),
+    (cols, rows): (usize, usize),
+    all_touched: bool,
+    fractional: bool,
+) -> Result<Vec<Span>> {
+    // Spans come straight from scanlines: memory follows the zone's boundary and spans, not
+    // its bounding box.
+    let mut spans = Spans::default();
+    if fractional {
+        #[cfg(feature = "vector-ops")]
+        super::fractional::coverage(geometry, col, row, cols, rows, |r, c, len, v| spans.push(r, c, len, v));
+        #[cfg(not(feature = "vector-ops"))]
+        return Err(Error::disabled("vector-ops"));
+    } else {
+        let gt = [col as f64, 1.0, 0.0, -(row as f64), 0.0, -1.0];
+        let runs = super::super::rasterize::burned_runs(geometry, gt, (cols, rows), all_touched)?;
+        // Runs by row (a counting sort), then by column within a row: a boundary touched pixel by
+        // pixel gives many runs, in the order of its edges, but few to a row.
+        let mut starts = vec![0usize; rows + 1];
+        for &(r, ..) in &runs {
+            starts[r as usize + 1] += 1;
+        }
+        for r in 0..rows {
+            starts[r + 1] += starts[r];
+        }
+        let mut next = starts.clone();
+        let mut by_row = vec![(0u32, 0u32); runs.len()];
+        for &(r, first, last) in &runs {
+            by_row[next[r as usize]] = (first, last);
+            next[r as usize] += 1;
+        }
+        // Overlapping and adjacent runs of a row merge, as the pixels of a mask would.
+        for (r, bounds) in starts.windows(2).enumerate() {
+            let line = &mut by_row[bounds[0]..bounds[1]];
+            line.sort_unstable();
+            let mut end: Option<u32> = None;
+            for &(first, last) in &*line {
+                let start = match end {
+                    Some(end) if first <= end => {
+                        if last < end {
+                            continue;
+                        }
+                        end
+                    }
+                    _ => first,
+                };
+                spans.push(row + r, col + start as usize, (last + 1 - start) as usize, 1.0);
+                end = Some(last + 1);
             }
         }
     }
-    spans
+    Ok(spans.0)
+}
+
+/// Row-major spans, built in order: runs of full coverage merged, each partial cell alone.
+#[derive(Default)]
+struct Spans(Vec<Span>);
+
+impl Spans {
+    /// Appends `len` cells of row `row` from column `col`, after any cell already pushed.
+    fn push(&mut self, row: usize, col: usize, len: usize, coverage: f64) {
+        let (row, col, len) = (row as u32, col as u32, len as u32);
+        match self.0.last_mut() {
+            Some(last) if coverage == 1.0 && last.coverage == 1.0 && last.row == row && last.col + last.len == col => last.len += len,
+            _ => self.0.push(Span { row, col, len, coverage }),
+        }
+    }
 }
 
 #[cfg(test)]
+#[path = "zonal_index_tests.rs"]
+mod index_tests;
+
+#[cfg(test)]
 mod tests {
-    use super::{Span, spans};
+    use super::{Span, Spans};
+
+    /// Row-major spans of a dense coverage window at (`col`, `row`), as zones were built from
+    /// a byte (binary) or `f64` (fractional) per pixel of their bounding box.
+    pub(super) fn spans<T: Copy + Into<f64>>(coverage: &[T], col: usize, row: usize, cols: usize) -> Vec<Span> {
+        let mut spans = Spans::default();
+        for (r, line) in coverage.chunks(cols).enumerate() {
+            for (c, v) in line.iter().enumerate() {
+                let v: f64 = (*v).into();
+                if v != 0.0 {
+                    spans.push(row + r, col + c, 1, v);
+                }
+            }
+        }
+        spans.0
+    }
 
     #[test]
     fn spans_merge_full_runs_and_keep_partial_cells_alone() {

@@ -708,6 +708,38 @@ fn fractional_zonal_coverage_and_weighted_statistics() {
 
 #[cfg(feature = "vector-ops")]
 #[test]
+fn fractional_zones_ending_on_a_column_boundary_ignore_the_next_pixel() {
+    use terrio::ops::zonal::ZonalWeight;
+    // Pixel 5, just right of the zones, holds an extreme value and a nodata weight: neither may
+    // reach a statistic through a rounding-error coverage.
+    let r = raster(8, 1, 1, &[1., 2., 3., 4., 5., 1e9, -1e9, 7.], None);
+    let w = raster(8, 1, 1, &[1., 1., 1., 1., 1., -9999., 1., 1.], Some(-9999.));
+    let pts = |p: &[(f64, f64)]| p.iter().map(|&(x, y)| Coord::xy(x, y)).collect::<Vec<_>>();
+    let l = zones(vec![
+        Some(G::polygon(pts(&[(0.13, 0.8966), (4.87, 0.1026), (5.0, 0.1026), (5.0, 0.8966), (0.13, 0.8966)]), vec![])),
+        Some(G::polygon(pts(&[(0.13, 0.9797), (2.71, 0.8458), (5.0, 0.8458), (4.31, 0.9797), (0.13, 0.9797)]), vec![])),
+    ]);
+    let mut inputs = [src("v", &r, 1)];
+    let o = ZonalOptions {
+        fractional: true,
+        weights: Some(ZonalWeight::new(w.into(), 1)),
+        stats: vec![S::Min, S::Max, S::Variety, S::Minority, S::Mode, S::WeightedMean, S::WeightedSum],
+        ..Default::default()
+    };
+    let out = zonal_stats(&l, &mut inputs, &o).unwrap();
+    for zone in 0..2 {
+        assert_eq!(field(&out, zone, "v_min"), &V::Float(1.), "zone {zone}");
+        assert_eq!(field(&out, zone, "v_max"), &V::Float(5.), "zone {zone}");
+        assert_eq!(field(&out, zone, "v_variety"), &V::Integer(5), "zone {zone}");
+        for name in ["v_minority", "v_mode", "v_weighted_mean"] {
+            let V::Float(v) = field(&out, zone, name) else { panic!("zone {zone}: {name} is {:?}", field(&out, zone, name)) };
+            assert!((1.0..=5.0).contains(v), "zone {zone}: {name} {v}");
+        }
+        assert!(matches!(field(&out, zone, "v_weighted_sum"), V::Float(v) if v.is_finite()), "zone {zone}");
+    }
+}
+
+#[test]
 fn fractional_zonal_triangle_holes_and_rotated_grids() {
     let mut r = raster(2, 1, 1, &[10., 30.], None);
     let triangle = G::polygon(vec![Coord::xy(0., 0.), Coord::xy(2., 0.), Coord::xy(0., 1.), Coord::xy(0., 0.)], vec![]);

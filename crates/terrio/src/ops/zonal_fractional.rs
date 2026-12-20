@@ -1,191 +1,232 @@
 //! Exact polygon/cell intersection areas in the raster's affine pixel space.
+//!
+//! Each row of cells is a strip `bottom <= y <= top`. By Green's theorem, the area of a polygon
+//! inside cell `left <= x <= left + 1` of that strip is `∮ (clamp(x, left, left + 1) - left - 1) dy`
+//! around its boundary clipped to the strip. Horizontal parts of the boundary add nothing, so
+//! only the edges crossing the strip are visited (an active edge table), each split where it
+//! crosses cell columns: a piece inside a column adds its trapezoid to that cell and `-dy` to
+//! every cell right of it (a running sum, as scanline font rasterizers accumulate coverage).
+//! A row costs its crossing edges plus the cells they touch, never the whole bounding box.
 use crate::Geometry;
-use geo::BoundingRect;
-use rstar::{AABB, RTree, RTreeObject};
 
-#[derive(Clone)]
-struct Edge(geo::Line<f64>);
-impl RTreeObject for Edge {
-    type Envelope = AABB<[f64; 2]>;
-    fn envelope(&self) -> Self::Envelope {
-        let (a, b) = (self.0.start, self.0.end);
-        AABB::from_corners([a.x.min(b.x), a.y.min(b.y)], [a.x.max(b.x), a.y.max(b.y)])
-    }
+/// A ring edge `a` to `b` (in ring order) that crosses rows `first..end` of the window, with the
+/// sign turning its ring's signed area into coverage: + for an exterior ring, - for a hole,
+/// either way round.
+struct Edge {
+    a: [f64; 2],
+    b: [f64; 2],
+    sign: f64,
+    first: usize,
+    end: usize,
 }
 
-pub(super) fn coverage(geometry: &Geometry, col: usize, row: usize, cols: usize, rows: usize) -> Vec<f64> {
+/// Calls `emit(row, col, len, coverage)` for the covered cells of the window of `cols` by `rows`
+/// cells at (`col`, `row`), in row-major order: runs of fully covered cells (coverage exactly 1)
+/// and each partially covered cell alone (`len` 1). Uncovered cells are skipped.
+///
+/// `geometry` is a valid (multi)polygon in pixel space, `y` being minus the row: its rings are
+/// simple, holes inside their exteriors, parts disjoint. Each cell then has, to rounding, the
+/// area of `geometry` inside it, in `0..=1`; cells no edge crosses (including cells an edge only
+/// runs along the side of) are exactly 0 or 1, and so are crossed cells within rounding of them.
+/// Invalid input (a bowtie, overlapping parts) is refused before this: its coverage here would
+/// be the winding-number integral, which can differ from a clip of each ring.
+pub(super) fn coverage(
+    geometry: &Geometry,
+    col: usize,
+    row: usize,
+    cols: usize,
+    rows: usize,
+    mut emit: impl FnMut(usize, usize, usize, f64),
+) {
     let polygons = match super::super::topology::to_geo(geometry) {
-        geo::Geometry::Polygon(p) => geo::MultiPolygon(vec![p]),
-        geo::Geometry::MultiPolygon(p) => p,
+        geo::Geometry::Polygon(p) => vec![p],
+        geo::Geometry::MultiPolygon(p) => p.0,
         _ => unreachable!("zonal input was checked"),
     };
-    let Some(bounds) = polygons.bounding_rect() else { return vec![0.; cols * rows] };
-    let edges = RTree::bulk_load(
-        polygons
-            .0
-            .iter()
-            .flat_map(|p| std::iter::once(p.exterior()).chain(p.interiors()))
-            .flat_map(|ring| ring.lines().map(Edge))
-            .collect(),
-    );
-    let rings: Vec<Vec<Vec<[f64; 2]>>> = polygons
-        .0
-        .iter()
-        .map(|p| std::iter::once(p.exterior()).chain(p.interiors()).map(|r| r.0.iter().map(|c| [c.x, c.y]).collect()).collect())
-        .collect();
-    let mut values = vec![0.0; cols * rows];
-    let mut boundary = vec![false; cols];
-    let mut crossings = Vec::new();
-    let (mut a, mut b) = (Vec::new(), Vec::new());
-    for y in 0..rows {
-        let bottom = -((row + y + 1) as f64);
-        let top = bottom + 1.;
-        let middle = bottom + 0.5;
-        boundary.fill(false);
-        crossings.clear();
-        // Include edges outside the raster's X bounds: their crossings determine whether
-        // an entire row is interior when a polygon surrounds the requested window.
-        let query = AABB::from_corners([bounds.min().x, bottom], [bounds.max().x, top]);
-        for edge in edges.locate_in_envelope_intersecting(query) {
-            let (a, b) = (edge.0.start, edge.0.end);
-            if (a.y > middle) != (b.y > middle) {
-                crossings.push(a.x + (middle - a.y) / (b.y - a.y) * (b.x - a.x));
+    let (col_f, row_f, cols_f, rows_f) = (col as f64, row as f64, cols as f64, rows as f64);
+    let right = col_f + cols_f;
+    let mut edges = Vec::new();
+    for p in &polygons {
+        for (k, ring) in std::iter::once(p.exterior()).chain(p.interiors()).enumerate() {
+            let area = signed_area(&ring.0);
+            if area == 0.0 {
+                continue;
             }
-            let (x0, x1) = if a.y == b.y {
-                (a.x, b.x)
-            } else {
-                let t0 = ((bottom - a.y) / (b.y - a.y)).clamp(0., 1.);
-                let t1 = ((top - a.y) / (b.y - a.y)).clamp(0., 1.);
-                (a.x + t0 * (b.x - a.x), a.x + t1 * (b.x - a.x))
-            };
-            // One-cell padding makes this a conservative boundary candidate mask.
-            // Only candidates use overlay; scanline parity classifies all other cells.
-            let start = (x0.min(x1).floor() - col as f64 - 1.).clamp(0., cols as f64) as usize;
-            let end = (x0.max(x1).ceil() - col as f64 + 1.).clamp(0., cols as f64) as usize;
-            boundary[start..end].fill(true);
+            let sign = if (area > 0.0) == (k == 0) { 1.0 } else { -1.0 };
+            for line in ring.lines() {
+                let (a, b) = ([line.start.x, line.start.y], [line.end.x, line.end.y]);
+                // Edges right of the window cover none of it.
+                if a[0].min(b[0]) >= right {
+                    continue;
+                }
+                let first = ((-a[1].max(b[1])).floor() - row_f).clamp(0.0, rows_f) as usize;
+                let end = ((-a[1].min(b[1])).ceil() - row_f).clamp(0.0, rows_f) as usize;
+                if first < end {
+                    edges.push(Edge { a, b, sign, first, end });
+                }
+            }
         }
-        crossings.sort_by(f64::total_cmp);
-        // Every ring clipped to this row; boundary cells clip these again to their columns.
-        // Each ring is clipped whole per row, O(vertices × rows); look up the row's
-        // edges in the R-tree instead if polygons with very many vertices become slow.
-        let strip: Vec<Vec<Vec<[f64; 2]>>> = if boundary.iter().any(|b| *b) {
-            rings
-                .iter()
-                .map(|polygon| {
-                    polygon
-                        .iter()
-                        .map(|ring| {
-                            clip(ring, &mut a, 1, bottom, true);
-                            let mut out = Vec::new();
-                            clip(&a, &mut out, 1, top, false);
-                            out
-                        })
-                        .collect()
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let mut crossing = 0;
-        for x in 0..cols {
-            let left = (col + x) as f64;
-            while crossing < crossings.len() && crossings[crossing] <= left + 0.5 {
-                crossing += 1;
+    }
+    edges.sort_unstable_by_key(|e| e.first);
+    let mut area = vec![0.0; cols];
+    let mut cover = vec![0.0; cols + 1];
+    // When each cell was last touched: `2 * (y + 1)` in row `y` if an edge only runs along its
+    // left side (a step in the running sum), plus one if an edge crosses it. No reset per row.
+    let mut stamp = vec![0usize; cols];
+    let mut touched = Vec::new();
+    let mut active: Vec<usize> = Vec::new();
+    let mut next = 0;
+    for y in 0..rows {
+        active.retain(|&i| edges[i].end > y);
+        while next < edges.len() && edges[next].first <= y {
+            active.push(next);
+            next += 1;
+        }
+        if active.is_empty() {
+            if next == edges.len() {
+                break;
             }
-            values[y * cols + x] = if boundary[x] {
-                let mut area = 0.;
-                for polygon in &strip {
-                    for (k, ring) in polygon.iter().enumerate() {
-                        clip(ring, &mut a, 0, left, true);
-                        clip(&a, &mut b, 0, left + 1., false);
-                        let part = shoelace(&b, left, bottom).abs();
-                        area += if k == 0 { part } else { -part };
+            continue;
+        }
+        // The strip is `0 <= y <= 1` from here: cell areas keep their precision on any row.
+        let bottom = -((row + y + 1) as f64);
+        let (step, partial) = (2 * (y + 1), 2 * (y + 1) + 1);
+        let mut carry = 0.0;
+        touched.clear();
+        let mut touch = |c: usize, kind: usize, touched: &mut Vec<usize>| {
+            if stamp[c] < step {
+                touched.push(c);
+            }
+            stamp[c] = stamp[c].max(kind);
+        };
+        for &i in &active {
+            let Edge { a, b, sign, .. } = edges[i];
+            let (a, b) = ([a[0], a[1] - bottom], [b[0], b[1] - bottom]);
+            if a[1] == b[1] {
+                // A horizontal edge inside the strip adds no area, but the cells it runs
+                // through (not those it ends on the left side of) are partial.
+                if 0.0 < a[1] && a[1] < 1.0 && a[0] != b[0] {
+                    let lo = (a[0].min(b[0]).floor() - col_f).max(0.0);
+                    let hi = (a[0].max(b[0]).ceil() - 1.0 - col_f).min(cols_f - 1.0);
+                    if lo <= hi {
+                        (lo as usize..=hi as usize).for_each(|c| touch(c, partial, &mut touched));
                     }
                 }
-                area.clamp(0., 1.)
-            } else if crossing % 2 == 1 {
-                1.
-            } else {
-                0.
+                continue;
+            }
+            // Clipped to the strip as Sutherland–Hodgman clips, from `a` towards `b`; the
+            // product first, so an edge through lattice points crosses them exactly.
+            let clip = |p: [f64; 2]| {
+                if p[1] > 1.0 || p[1] < 0.0 {
+                    let v = if p[1] > 1.0 { 1.0 } else { 0.0 };
+                    [a[0] + (v - a[1]) * (b[0] - a[0]) / (b[1] - a[1]), v]
+                } else {
+                    p
+                }
             };
+            let (s, e) = (clip(a), clip(b));
+            if s[1] == e[1] {
+                continue;
+            }
+            // In x order, the pieces' `dy` change sign with the direction they were traversed.
+            let (l, r, w) = if s[0] <= e[0] { (s, e, sign) } else { (e, s, -sign) };
+            if l[0] >= right {
+                continue;
+            }
+            if r[0] <= col_f {
+                carry -= w * (r[1] - l[1]);
+                continue;
+            }
+            if l[0] == r[0] && l[0] == l[0].floor() {
+                // Along the left side of a column: a step for it and every cell after it.
+                let c = (l[0] - col_f) as usize;
+                cover[c] -= w * (r[1] - l[1]);
+                touch(c, step, &mut touched);
+                continue;
+            }
+            let (y_lo, y_hi) = (l[1].min(r[1]), l[1].max(r[1]));
+            let y_at = |x: f64| (l[1] + (x - l[0]) * (r[1] - l[1]) / (r[0] - l[0])).clamp(y_lo, y_hi);
+            let mut from = l;
+            if l[0] < col_f {
+                let y = y_at(col_f);
+                carry -= w * (y - l[1]);
+                from = [col_f, y];
+            }
+            // Column of each piece; a piece ending on a column boundary stays left of it.
+            let mut k = from[0].floor();
+            loop {
+                let c = (k - col_f) as usize;
+                if c >= cols {
+                    break;
+                }
+                let to = if r[0] <= k + 1.0 { r } else { [k + 1.0, y_at(k + 1.0)] };
+                let dy = to[1] - from[1];
+                area[c] += w * (((from[0] - k) + (to[0] - k)) * 0.5 - 1.0) * dy;
+                cover[c + 1] -= w * dy;
+                touch(c, partial, &mut touched);
+                if to[0] >= r[0] {
+                    break;
+                }
+                from = to;
+                k += 1.0;
+            }
         }
+        touched.sort_unstable();
+        // `acc` is the running sum through the cell before `pos`. Between touched cells it is
+        // constant, and no edge crosses those cells: wholly inside or outside, they round.
+        let mut acc = carry;
+        let mut pos = 0;
+        let full = |from: usize, to: usize, acc: f64| (from < to && acc.round().clamp(0.0, 1.0) == 1.0).then(|| (col + from, to - from));
+        for &c in &touched {
+            acc += cover[pos];
+            cover[pos] = 0.0;
+            if pos < c {
+                if let Some((c, len)) = full(pos, c, acc) {
+                    emit(row + y, c, len, 1.0);
+                }
+                acc += cover[c];
+                cover[c] = 0.0;
+            }
+            if stamp[c] == partial {
+                let v = snap(area[c] + acc);
+                if v != 0.0 {
+                    emit(row + y, col + c, 1, v);
+                }
+                area[c] = 0.0;
+                pos = c + 1;
+            } else {
+                pos = c;
+            }
+        }
+        acc += cover[pos];
+        cover[pos] = 0.0;
+        if let Some((c, len)) = full(pos, cols, acc) {
+            emit(row + y, c, len, 1.0);
+        }
+        cover[cols] = 0.0;
     }
-    values
 }
 
-/// Sutherland–Hodgman: `ring` clipped to the half-plane `p[axis] >= v` (`keep_above`) or
-/// `p[axis] <= v`. The output may run along the clip line, but its signed area is exactly the
-/// part of the ring inside the half-plane, holes and concave rings included.
-fn clip(ring: &[[f64; 2]], out: &mut Vec<[f64; 2]>, axis: usize, v: f64, keep_above: bool) {
-    out.clear();
-    let inside = |p: &[f64; 2]| if keep_above { p[axis] >= v } else { p[axis] <= v };
-    let Some(mut prev) = ring.last().copied() else { return };
-    for &cur in ring {
-        if inside(&prev) != inside(&cur) {
-            let t = (v - prev[axis]) / (cur[axis] - prev[axis]);
-            let mut p = [prev[0] + t * (cur[0] - prev[0]), prev[1] + t * (cur[1] - prev[1])];
-            p[axis] = v;
-            out.push(p);
-        }
-        if inside(&cur) {
-            out.push(cur);
-        }
-        prev = cur;
+/// A crossed cell's coverage in `0..=1`, rounding error near 0 or 1 dropped: sums of a few
+/// terms in `0..=1` are within a few ulps of exact, so smaller differences are noise (such as a
+/// lattice point an edge passes through, found a hair off).
+fn snap(v: f64) -> f64 {
+    const NOISE: f64 = 4.0 * f64::EPSILON;
+    if v < NOISE {
+        0.0
+    } else if v > 1.0 - NOISE {
+        1.0
+    } else {
+        v
     }
 }
 
-/// Signed area of a ring, relative to (`x0`, `y0`) to keep cell-sized areas precise.
-fn shoelace(ring: &[[f64; 2]], x0: f64, y0: f64) -> f64 {
-    let Some(&last) = ring.last() else { return 0. };
-    let (mut px, mut py) = (last[0] - x0, last[1] - y0);
-    let mut twice = 0.;
-    for p in ring {
-        let (x, y) = (p[0] - x0, p[1] - y0);
-        twice += px * y - x * py;
-        (px, py) = (x, y);
-    }
-    twice / 2.
+/// Signed area of a closed ring, relative to its first point to keep it precise.
+fn signed_area(ring: &[geo::Coord<f64>]) -> f64 {
+    let Some(o) = ring.first() else { return 0.0 };
+    ring.windows(2).map(|w| (w[0].x - o.x) * (w[1].y - o.y) - (w[1].x - o.x) * (w[0].y - o.y)).sum::<f64>() / 2.0
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::vector::Coord;
-    use geo::{Area, BooleanOps};
-    /// An exterior ring and its holes, as (x, y) points.
-    type Shape = (&'static [(f64, f64)], &'static [&'static [(f64, f64)]]);
-    #[test]
-    fn scanline_interior_and_boundary_candidates_match_cell_overlays() {
-        let ring = |points: &[(f64, f64)]| points.iter().map(|&(x, y)| Coord::xy(x, y)).collect::<Vec<_>>();
-        let shapes: [Shape; 6] = [
-            (&[(-10., -10.), (20., -10.), (20., 20.), (-10., 20.), (-10., -10.)], &[]),
-            (&[(0.2, -0.1), (9.7, -9.2), (0.3, -9.4), (0.2, -0.1)], &[]),
-            (&[(3.2, -2.1), (3.8, -2.1), (3.8, -2.9), (3.2, -2.9), (3.2, -2.1)], &[]),
-            (&[(-1., -3.), (11., -3.), (11., -7.), (-1., -7.), (-1., -3.)], &[]),
-            // Concave: a U whose arms and notch share rows and cells.
-            (&[(0.3, -0.4), (9.6, -0.2), (9.4, -9.7), (6.2, -9.5), (6.6, -3.3), (3.1, -3.6), (3.4, -9.1), (0.5, -9.8), (0.3, -0.4)], &[]),
-            // Clockwise exterior with a hole inside one cell, and one crossing several cells.
-            (
-                &[(0.5, -0.5), (0.5, -9.5), (9.5, -9.5), (9.5, -0.5), (0.5, -0.5)],
-                &[
-                    &[(2.2, -2.2), (2.8, -2.2), (2.8, -2.8), (2.2, -2.8), (2.2, -2.2)],
-                    &[(4.3, -4.1), (7.7, -5.2), (5.1, -7.9), (4.3, -4.1)],
-                ],
-            ),
-        ];
-        for (exterior, holes) in shapes {
-            let g = Geometry::polygon(ring(exterior), holes.iter().map(|h| ring(h)).collect());
-            let fast = coverage(&g, 0, 0, 10, 10);
-            let geo::Geometry::Polygon(p) = super::super::super::topology::to_geo(&g) else { unreachable!() };
-            for y in 0..10 {
-                for x in 0..10 {
-                    let cell =
-                        geo::Rect::new(geo::Coord { x: x as f64, y: -(y as f64) - 1. }, geo::Coord { x: x as f64 + 1., y: -(y as f64) })
-                            .to_polygon();
-                    let expected = p.intersection(&cell).unsigned_area();
-                    assert!((fast[y * 10 + x] - expected).abs() < 1e-6, "cell {x}/{y}: {} != {expected}", fast[y * 10 + x]);
-                }
-            }
-        }
-    }
-}
+#[path = "zonal_fractional_tests.rs"]
+pub(super) mod tests;
