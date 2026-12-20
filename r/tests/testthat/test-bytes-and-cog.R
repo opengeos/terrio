@@ -25,11 +25,21 @@ test_that("tr_to_bytes() and tr_open_bytes() round-trip GeoTIFF and COG rasters"
   r_rehydrated <- readRDS(rds_file)
   expect_equal(as.numeric(tr_read(r_rehydrated)), as.numeric(tr_read(r)))
 
-  r_big <- tr_raster(matrix(as.double(seq_len(256 * 256)), 256, 256, byrow = TRUE),
-                     ext = c(xmin = 0, ymin = 0, xmax = 256, ymax = 256), crs = "EPSG:4326")
-  cog_bytes <- tr_to_bytes(r_big, "cog.tif", cog = TRUE, tile_size = 128L, overviews = c(2L))
+  r_big <- tr_raster(matrix(as.double(seq_len(600 * 600)), 600, 600, byrow = TRUE),
+                     ext = c(xmin = 0, ymin = 0, xmax = 600, ymax = 600), crs = "EPSG:4326")
+  cog_bytes <- tr_to_bytes(r_big, "cog.tif", cog = TRUE, tile_size = 256L, overviews = c(2L))
   r_cog <- tr_open_bytes(cog_bytes, "cog.tif", lazy = TRUE)
   expect_true(nrow(tr_overviews(r_cog)) >= 1L)
+
+  # Re-encoding a lazily opened COG without explicit `overviews` copies source overviews like tr_write().
+  tf_cog_copy <- tempfile(fileext = ".tif")
+  on.exit(unlink(tf_cog_copy), add = TRUE)
+  tr_write(r_cog, tf_cog_copy, cog = TRUE)
+  cog_copy_bytes <- tr_to_bytes(r_cog, "cog_copy.tif", cog = TRUE)
+  r_cog_file <- tr_raster(tf_cog_copy, lazy = TRUE)
+  r_cog_bytes <- tr_open_bytes(cog_copy_bytes, "cog_copy.tif", lazy = TRUE)
+  expect_identical(nrow(tr_overviews(r_cog_bytes)), nrow(tr_overviews(r_cog_file)))
+  expect_true(tr_validate_cog(cog_copy_bytes, strict = TRUE)$is_valid)
 })
 
 test_that("tr_to_bytes() and tr_open_bytes() round-trip vector formats including multi-layer GPKG and zipped Shapefile", {
@@ -45,10 +55,26 @@ test_that("tr_to_bytes() and tr_open_bytes() round-trip vector formats including
     expect_identical(sort(as.data.frame(back)$name), c("a", "b"))
   }
 
-  gpkg_all <- tr_to_bytes(pts, "all.gpkg", all_layers = TRUE)
-  expect_identical(dim(tr_open_bytes(gpkg_all, "all.gpkg")), c(2L, 1L))
+  kml_raw <- charToRaw(paste0(
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<kml xmlns="http://www.opengis.net/kml/2.2"><Document>',
+    '<Folder><name>layer_a</name><Placemark><name>a</name><Point><coordinates>0,0</coordinates></Point></Placemark></Folder>',
+    '<Folder><name>layer_b</name><Placemark><name>b</name><Point><coordinates>1,1</coordinates></Point></Placemark></Folder>',
+    '</Document></kml>'
+  ))
+  multi <- tr_open_bytes(kml_raw, "multi.kml")
+  expect_identical(tr_list_layers(multi), c("layer_a", "layer_b"))
 
-  expect_error(tr_open_bytes(tr_to_bytes(pts, "pts.geojson"), "pts.geojson", lazy = TRUE))
+  gpkg_all <- tr_to_bytes(multi, "all.gpkg", all_layers = TRUE)
+  expect_identical(tr_list_layers(tr_open_bytes(gpkg_all, "all.gpkg")), c("layer_a", "layer_b"))
+
+  gpkg_one <- tr_to_bytes(multi, "one.gpkg", all_layers = FALSE)
+  expect_identical(tr_list_layers(tr_open_bytes(gpkg_one, "one.gpkg")), "layer_a")
+
+  expect_error(
+    tr_open_bytes(tr_to_bytes(pts, "pts.geojson"), "pts.geojson", lazy = TRUE),
+    "vector dataset, not a raster"
+  )
   expect_error(tr_to_bytes(pts, "pts.gpkg", creation_options = c(NO_SUCH_OPT = "1")))
 })
 

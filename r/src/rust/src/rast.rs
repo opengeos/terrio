@@ -90,6 +90,17 @@ impl TrRast {
             |g| (g.geo_transform(), g.width(), g.height(), g.crs()),
         )
     }
+
+    pub(crate) fn to_bytes_vec(&self, filename: &str, mut opts: RasterWriteOptions) -> savvy::Result<Vec<u8>> {
+        let mut lazy = self.to_lazy_handle()?;
+        if opts.source_block_size.is_none() {
+            opts.source_block_size = lazy.block_size();
+        }
+        opts = lazy.with_copied_overviews(filename, &opts).map_err(to_err)?;
+        lazy.prepare_output_mask(filename, &mut opts, Window::full(lazy.width(), lazy.height()), None).map_err(to_err)?;
+        let ds = self.materialize_dataset()?;
+        terrio::memory::write_raster_bytes(&ds, filename, &opts).map_err(to_err)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -384,11 +395,8 @@ impl TrRast {
         co_keys: StringSexp,
         co_vals: StringSexp,
     ) -> savvy::Result<Sexp> {
-        let mut opts = build_write_options(driver, compress, cog, tile_size, overviews, co_keys, co_vals)?;
-        let mut lazy = self.to_lazy_handle()?;
-        lazy.prepare_output_mask(filename, &mut opts, Window::full(lazy.width(), lazy.height()), None).map_err(to_err)?;
-        let ds = self.materialize_dataset()?;
-        let bytes = terrio::memory::write_raster_bytes(&ds, filename, &opts).map_err(to_err)?;
+        let opts = build_write_options(driver, compress, cog, tile_size, overviews, co_keys, co_vals)?;
+        let bytes = self.to_bytes_vec(filename, opts)?;
         let mut out = OwnedRawSexp::new(bytes.len())?;
         out.as_mut_slice().copy_from_slice(&bytes);
         Ok(out.into())
@@ -426,23 +434,39 @@ fn cog_validation_to_sexp(res: CogValidation) -> savvy::Result<Sexp> {
     Ok(out.into())
 }
 
+enum OpenedBytes {
+    Raster(TrRast),
+    Vector(TrVect),
+}
+
 // Open a raster or vector dataset from an in-memory raw byte buffer (`terrio::memory`).
 #[savvy]
 pub fn tr_open_bytes_impl(raw: RawSexp, filename: &str, lazy: bool) -> savvy::Result<Sexp> {
     let bytes = raw.as_slice().to_vec();
-    let (kind_str, handle_sexp) = if lazy {
+    let opened = if lazy {
         let r = terrio::memory::open_raster_lazy_bytes(bytes, filename).map_err(to_err)?;
-        ("raster", TrRast::from_lazy(r).into_external_pointer())
+        OpenedBytes::Raster(TrRast::from_lazy(r))
     } else {
         match terrio::memory::open_bytes(bytes, filename).map_err(to_err)? {
-            Dataset::Raster(ds) => ("raster", TrRast::from_dataset(ds).into_external_pointer()),
-            Dataset::Vector(ds) => ("vector", TrVect { ds, layer_idx: 0 }.into_external_pointer()),
+            Dataset::Raster(ds) => OpenedBytes::Raster(TrRast::from_dataset(ds)),
+            Dataset::Vector(ds) => OpenedBytes::Vector(TrVect { ds, layer_idx: 0 }),
         }
+    };
+    let kind_str = match &opened {
+        OpenedBytes::Raster(_) => "raster",
+        OpenedBytes::Vector(_) => "vector",
     };
     let mut kind = OwnedStringSexp::new(1)?;
     kind.set_elt(0, kind_str)?;
     let mut out = OwnedListSexp::new(2, true)?;
     out.set_name_and_value(0, "kind", kind)?;
+    // `into_external_pointer()` returns an unprotected SEXP; create it only after all prior R
+    // allocations and pass it straight to `set_name_and_value()`, which protects its value
+    // before allocating the slot name.
+    let handle_sexp = match opened {
+        OpenedBytes::Raster(r) => r.into_external_pointer(),
+        OpenedBytes::Vector(v) => v.into_external_pointer(),
+    };
     out.set_name_and_value(1, "handle", handle_sexp)?;
     Ok(out.into())
 }
@@ -476,4 +500,59 @@ pub fn tr_parse_crs_impl(crs: &str) -> savvy::Result<Sexp> {
     }
     let srs = SpatialRef::parse(crs).map_err(to_err)?;
     srs_to_sexp(&srs, Some(crs))
+}
+
+#[cfg(test)]
+mod bytes_tests {
+    use super::*;
+
+    #[test]
+    fn lazy_cog_to_bytes_preserves_overviews_like_write() {
+        let data: Vec<f64> = (0..(600 * 600)).map(|i| i as f64).collect();
+        let ds = dataset_from_values(&data, 600, 600, 1, [0.0, 1.0, 0.0, 600.0, 0.0, -1.0], "EPSG:4326", None, &[], "float64").unwrap();
+        let mut cog_opts = RasterWriteOptions {
+            driver: Some(RasterDriver::Cog),
+            compression: Some("DEFLATE".into()),
+            tile_size: Some(256),
+            overviews: vec![2],
+            ..Default::default()
+        };
+        let src_bytes = terrio::memory::write_raster_bytes(&ds, "src.tif", &cog_opts).unwrap();
+        let lazy = terrio::memory::open_raster_lazy_bytes(src_bytes, "src.tif").unwrap();
+        let tr = TrRast::from_lazy(lazy);
+
+        // Re-encode as COG without specifying `overviews`: must copy source overviews.
+        cog_opts.overviews.clear();
+        cog_opts.tile_size = None;
+        let out_bytes = tr.to_bytes_vec("out.tif", cog_opts).unwrap();
+        let out_lazy = terrio::memory::open_raster_lazy_bytes(out_bytes.clone(), "out.tif").unwrap();
+        assert!(!out_lazy.overviews().is_empty(), "expected copied overviews on lazy COG to_bytes");
+        let val = terrio::validate_cog_bytes(&out_bytes, &CogValidationOptions { strict: true, ..Default::default() }).unwrap();
+        assert!(val.is_valid, "expected valid strict COG, got errors={:?} warnings={:?}", val.errors, val.warnings);
+    }
+
+    #[test]
+    fn multi_layer_kml_round_trips_to_gpkg_bytes() {
+        let kml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2"><Document>
+  <Folder><name>layer_a</name><Placemark><name>a</name><Point><coordinates>0,0</coordinates></Point></Placemark></Folder>
+  <Folder><name>layer_b</name><Placemark><name>b</name><Point><coordinates>1,1</coordinates></Point></Placemark></Folder>
+</Document></kml>"#;
+        let Dataset::Vector(ds) = terrio::memory::open_bytes(kml.to_vec(), "multi.kml").unwrap() else {
+            panic!("expected vector dataset");
+        };
+        let names: Vec<&str> = ds.layers.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, vec!["layer_a", "layer_b"]);
+
+        let gpkg_all = terrio::memory::write_vector_bytes(&ds.layers, "all.gpkg", &terrio::VectorWriteOptions::default()).unwrap();
+        let Dataset::Vector(back_all) = terrio::memory::open_bytes(gpkg_all, "all.gpkg").unwrap() else {
+            panic!("expected vector dataset");
+        };
+        let back_names: Vec<&str> = back_all.layers.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(back_names, vec!["layer_a", "layer_b"]);
+
+        let err = terrio::memory::open_raster_lazy_bytes(b"{\"type\":\"FeatureCollection\",\"features\":[]}".to_vec(), "pts.geojson")
+            .unwrap_err();
+        assert!(err.to_string().contains("vector dataset, not a raster"), "unexpected error: {err}");
+    }
 }

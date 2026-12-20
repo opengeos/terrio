@@ -15,16 +15,19 @@ tr_open_bytes(data, filename, lazy = FALSE)
 
 \item{lazy}{Logical; when \code{TRUE}, open the raster lazily for windowed reads
 instead of decoding pixels immediately (default \code{FALSE}, matching Python's
-\code{terrio.open_bytes()}). \code{lazy = TRUE} applies only to rasters.}
+\code{terrio.open_bytes()}). \code{lazy = TRUE} is an error for vector data: it
+applies only to rasters.}
 }
 \value{
 A \code{terrio_rast} or \code{terrio_vect}.
 }
 \description{
 Decodes an in-memory \code{raw} byte vector into a \code{terrio_rast} or \code{terrio_vect},
-inferring the format from \code{filename} and the file header without temporary
-files on disk. When \code{lazy = TRUE}, window-capable raster formats (such as
-\code{GeoTIFF} / \code{COG}) open lazily and decode windows on demand.
+inferring the format from \code{filename} and the file header. On native builds,
+eager decoding may stage bytes in a per-call temporary directory for
+file-based drivers (removed on return). When \code{lazy = TRUE}, window-capable
+raster formats (such as \code{GeoTIFF} / \code{COG}) open lazily and decode windows on
+demand.
 }
 \examples{
 r <- tr_raster(matrix(1:12, 3, 4, byrow = TRUE),

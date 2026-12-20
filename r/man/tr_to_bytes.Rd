@@ -49,10 +49,11 @@ layer (vectors only).}
 A \code{raw} byte vector.
 }
 \description{
-Encodes a \code{terrio_rast} or \code{terrio_vect} into an in-memory \code{raw} byte
-vector without touching disk, matching Python's \code{Raster.to_bytes()} and
-\code{Layer.to_bytes()}. Multi-file formats (such as Shapefiles) are returned as
-a zip archive.
+Encodes a \code{terrio_rast} or \code{terrio_vect} into a \code{raw} byte vector, matching
+Python's \code{Raster.to_bytes()} and \code{Layer.to_bytes()}. On native builds, most
+file-based drivers stage output in a per-call temporary directory (removed on
+return). Multi-file formats (such as Shapefiles) are returned as a zip
+archive.
 }
 \examples{
 v <- tr_vector(data.frame(x = c(-99, -98), y = c(19, 20), id = 1:2), crs = "EPSG:4326")

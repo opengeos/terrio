@@ -4,9 +4,11 @@
 #' Open a Raster or Vector Dataset from Raw Bytes (`terrio::memory::open_bytes`)
 #'
 #' Decodes an in-memory `raw` byte vector into a `terrio_rast` or `terrio_vect`,
-#' inferring the format from `filename` and the file header without temporary
-#' files on disk. When `lazy = TRUE`, window-capable raster formats (such as
-#' `GeoTIFF` / `COG`) open lazily and decode windows on demand.
+#' inferring the format from `filename` and the file header. On native builds,
+#' eager decoding may stage bytes in a per-call temporary directory for
+#' file-based drivers (removed on return). When `lazy = TRUE`, window-capable
+#' raster formats (such as `GeoTIFF` / `COG`) open lazily and decode windows on
+#' demand.
 #'
 #' @param data A `raw` byte vector containing an encoded raster or vector file
 #'   (including multi-file zip archives such as zipped Shapefiles).
@@ -14,7 +16,8 @@
 #'   `"raster.tif"`, `"layer.fgb"`, `"layer.gpkg"`, `"layer.shp.zip"`).
 #' @param lazy Logical; when `TRUE`, open the raster lazily for windowed reads
 #'   instead of decoding pixels immediately (default `FALSE`, matching Python's
-#'   `terrio.open_bytes()`). `lazy = TRUE` applies only to rasters.
+#'   `terrio.open_bytes()`). `lazy = TRUE` is an error for vector data: it
+#'   applies only to rasters.
 #' @return A `terrio_rast` or `terrio_vect`.
 #' @export
 #' @examples
@@ -44,10 +47,11 @@ tr_open_bytes <- function(data, filename, lazy = FALSE) {
 
 #' Serialize a Raster or Vector Dataset to Raw Bytes
 #'
-#' Encodes a `terrio_rast` or `terrio_vect` into an in-memory `raw` byte
-#' vector without touching disk, matching Python's `Raster.to_bytes()` and
-#' `Layer.to_bytes()`. Multi-file formats (such as Shapefiles) are returned as
-#' a zip archive.
+#' Encodes a `terrio_rast` or `terrio_vect` into a `raw` byte vector, matching
+#' Python's `Raster.to_bytes()` and `Layer.to_bytes()`. On native builds, most
+#' file-based drivers stage output in a per-call temporary directory (removed on
+#' return). Multi-file formats (such as Shapefiles) are returned as a zip
+#' archive.
 #'
 #' @param x A `terrio_rast` or `terrio_vect`.
 #' @param filename Virtual filename hint used to select the output format when
@@ -124,16 +128,18 @@ tr_to_bytes <- function(
 #'
 #' Checks whether a GeoTIFF file or raw byte buffer conforms to Cloud Optimized
 #' GeoTIFF (COG) layout rules under the `"rio-cogeo"` (default) or `"gdal"`
-#' validation profile, without reading full pixel payloads.
+#' validation profile without decoding full pixel arrays.
 #'
-#' @param x A file path (or URL) or a `raw` byte vector. Passing a `terrio_rast`
-#'   is an error, matching Python's `terrio.validate_cog()`.
+#' @param x A local file path or a `raw` byte vector (URLs require a build with
+#'   the Rust `remote` feature enabled, which is off in the default R package).
+#'   Passing a `terrio_rast` is an error, matching Python's
+#'   `terrio.validate_cog()`.
 #' @param strict Logical; treat missing-overview warnings as errors
 #'   (`FALSE` default).
 #' @param profile Validation profile: `"rio-cogeo"` (default) or `"gdal"`.
 #' @param full_check Optional logical for the `"gdal"` profile controlling
 #'   whether every block's structural promises are inspected (`NULL` uses core's
-#'   default: enabled for local/byte inputs and disabled for URLs).
+#'   default: `TRUE` for local files and raw bytes).
 #' @return A named list with elements `is_valid` (logical scalar), `errors`
 #'   (character vector), and `warnings` (character vector).
 #' @export

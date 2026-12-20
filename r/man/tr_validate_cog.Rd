@@ -12,8 +12,10 @@ tr_validate_cog(
 )
 }
 \arguments{
-\item{x}{A file path (or URL) or a \code{raw} byte vector. Passing a \code{terrio_rast}
-is an error, matching Python's \code{terrio.validate_cog()}.}
+\item{x}{A local file path or a \code{raw} byte vector (URLs require a build with
+the Rust \code{remote} feature enabled, which is off in the default R package).
+Passing a \code{terrio_rast} is an error, matching Python's
+\code{terrio.validate_cog()}.}
 
 \item{strict}{Logical; treat missing-overview warnings as errors
 (\code{FALSE} default).}
@@ -22,7 +24,7 @@ is an error, matching Python's \code{terrio.validate_cog()}.}
 
 \item{full_check}{Optional logical for the \code{"gdal"} profile controlling
 whether every block's structural promises are inspected (\code{NULL} uses core's
-default: enabled for local/byte inputs and disabled for URLs).}
+default: \code{TRUE} for local files and raw bytes).}
 }
 \value{
 A named list with elements \code{is_valid} (logical scalar), \code{errors}
@@ -31,7 +33,7 @@ A named list with elements \code{is_valid} (logical scalar), \code{errors}
 \description{
 Checks whether a GeoTIFF file or raw byte buffer conforms to Cloud Optimized
 GeoTIFF (COG) layout rules under the \code{"rio-cogeo"} (default) or \code{"gdal"}
-validation profile, without reading full pixel payloads.
+validation profile without decoding full pixel arrays.
 }
 \examples{
 r <- tr_raster(matrix(seq_len(64), 8, 8),
