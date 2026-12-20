@@ -1048,7 +1048,7 @@ impl LazyRaster {
             return;
         }
         let sidecars: Vec<_> =
-            ["msk", "ovr", "msk.ovr"].iter().map(|e| format!("{path}.{e}")).filter(|s| std::fs::symlink_metadata(s).is_ok()).collect();
+            crate::dataset::STALE_SIDECARS.iter().map(|e| format!("{path}.{e}")).filter(|s| std::fs::symlink_metadata(s).is_ok()).collect();
         if sidecars.is_empty() {
             return;
         }
@@ -6839,6 +6839,9 @@ mod tests {
                 let mut options = crate::RasterWriteOptions { driver: Some(driver), ..Default::default() };
                 LazyRaster::open(source).unwrap().keep_source_mask(&mut options, &tif);
                 assert!(options.keep_mask_sidecar, "{driver:?}: {source} is a source");
+                let mut by_path = crate::RasterWriteOptions { driver: Some(driver), ..Default::default() };
+                by_path.keep_source_mask(&tif, &[source.as_str()]);
+                assert!(by_path.keep_mask_sidecar, "{driver:?}: {source} is a path source");
             }
             write(&tif, 16, 8, true);
             assert!(std::path::Path::new(&ovr).exists(), "{driver:?}: keep_mask_sidecar preserves .ovr");

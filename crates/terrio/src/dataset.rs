@@ -2334,26 +2334,34 @@ pub struct RasterWriteOptions {
     /// does not keep the source's blocks (a resized output, or a window that does not start on a
     /// block) and takes an overview level's blocks when `-ovr` reads that level alone.
     pub source_block_size: Option<(usize, usize)>,
-    /// Keep an existing `{path}.msk` and `{path}.ovr` sidecar when overwriting a local GeoTIFF or COG.
+    /// Keep an existing `{path}.msk`, `{path}.ovr` or `{path}.msk.ovr` sidecar when overwriting a
+    /// local GeoTIFF or COG.
     ///
     /// By default, overwriting an existing local GeoTIFF or COG removes `{path}.msk`, `{path}.ovr`
     /// and `{path}.msk.ovr` once the new file is in place, matching GDAL 3.13.3 so the old external
     /// mask and overviews do not stand for the new pixels. Set this (or call
-    /// [`Self::keep_source_mask`] / [`crate::LazyRaster::keep_source_mask`]) when `{path}.msk` or
-    /// `{path}.ovr` is itself one of the inputs so a write does not delete its own source.
+    /// [`Self::keep_source_mask`] / [`crate::LazyRaster::keep_source_mask`]) when `{path}.msk`,
+    /// `{path}.ovr` or `{path}.msk.ovr` is itself one of the inputs so a write does not delete its
+    /// own source.
     pub keep_mask_sidecar: bool,
 }
 
+/// Sidecar extensions removed when a local GeoTIFF or COG overwrites an existing file.
+pub(crate) const STALE_SIDECARS: [&str; 3] = ["msk", "ovr", "msk.ovr"];
+
 impl RasterWriteOptions {
-    /// Sets [`Self::keep_mask_sidecar`] when `{output}.msk`, `{output}.ovr` or `{output}.msk.ovr` is one of `sources`
-    /// (including when reached through a VRT, symlink or hard link), so overwriting `output` does
-    /// not delete its own input.
+    /// Sets [`Self::keep_mask_sidecar`] when `{output}.msk`, `{output}.ovr` or `{output}.msk.ovr`
+    /// is one of `sources` (including when reached through a VRT, symlink or hard link), so
+    /// overwriting `output` does not delete its own input.
     pub fn keep_source_mask<S: AsRef<str>>(&mut self, output: &str, sources: &[S]) {
         if self.keep_mask_sidecar {
             return;
         }
         let sidecars: Vec<_> =
-            ["msk", "ovr", "msk.ovr"].iter().map(|e| format!("{output}.{e}")).filter(|s| std::fs::symlink_metadata(s).is_ok()).collect();
+            STALE_SIDECARS.iter().map(|e| format!("{output}.{e}")).filter(|s| std::fs::symlink_metadata(s).is_ok()).collect();
+        if sidecars.is_empty() {
+            return;
+        }
         for source in sources {
             let Ok(paths) = crate::ops::vrt::source_primary_input_paths(source.as_ref()) else {
                 continue;
@@ -2693,7 +2701,7 @@ pub(crate) fn ensure_local_output_path(path: &std::path::Path) -> Result<()> {
 /// over, and leaves a sidecar with no dataset beside it). Called once the new file is in place; a
 /// sidecar that cannot be removed is left, as GDAL leaves it.
 pub(crate) fn remove_stale_mask(path: &str) {
-    for ext in ["msk", "ovr", "msk.ovr"] {
+    for ext in STALE_SIDECARS {
         let _ = std::fs::remove_file(format!("{path}.{ext}"));
     }
 }
