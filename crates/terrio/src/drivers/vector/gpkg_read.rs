@@ -628,7 +628,7 @@ pub(crate) fn summarize(path: &str) -> Result<Option<(Vec<LayerSummary>, Vec<Con
 }
 
 /// The feature count GDAL keeps for a table in `gpkg_ogr_contents`, when the file has one.
-fn stored_feature_count(db: &Db, table: &str) -> Result<Option<usize>> {
+pub(crate) fn stored_feature_count(db: &impl Tables, table: &str) -> Result<Option<usize>> {
     let Some(t) = db.optional_table("gpkg_ogr_contents")? else { return Ok(None) };
     Ok(t.rows
         .iter()
@@ -637,7 +637,7 @@ fn stored_feature_count(db: &Db, table: &str) -> Result<Option<usize>> {
 }
 
 /// A table's extent in `gpkg_contents`, when all four bounds are set.
-fn stored_extent(db: &Db, table: &str) -> Result<Option<(f64, f64, f64, f64)>> {
+pub(crate) fn stored_extent(db: &impl Tables, table: &str) -> Result<Option<(f64, f64, f64, f64)>> {
     let Some(t) = db.optional_table("gpkg_contents")? else { return Ok(None) };
     let extent = || {
         let r = t.rows.iter().find(|r| t.get(r, "table_name").and_then(Value::as_str).is_some_and(|n| n.eq_ignore_ascii_case(table)))?;

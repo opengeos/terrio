@@ -1562,6 +1562,163 @@ fn remote_geopackages_stream_by_range() {
     assert!(requests <= 150, "a full read of overflowing rows took {requests} requests for {size} bytes");
 }
 
+/// `open_vector` with a bbox reads a remote GeoPackage by range requests where its R-trees find
+/// few rows, and the features, fields and CRS of the local read: rows with overflow pages, two
+/// layers, an empty result, one thread. What a download serves as well is downloaded (a bbox
+/// holding the layers' extent or finding most rows, a table without an R-tree, a range of features,
+/// a raster-only file), as before.
+#[cfg(all(remote, feature = "sqlite"))]
+#[test]
+fn remote_geopackage_bbox_open_vector_reads_by_range() {
+    let _guard = crate::http::cache_test_guard();
+    let rows = |name: &str, n: i64, step: f64, pad: fn(i64) -> usize| {
+        let mut layer = Layer::new(name);
+        layer.add_field(FieldDef::new("name", FieldType::Text));
+        for i in 0..n {
+            layer.push(Feature {
+                fid: i as u64,
+                geometry: Some(Geometry::point(i as f64 * step, 0.0)),
+                attributes: vec![FieldValue::Text(format!("row {i} {}", "x".repeat(pad(i))))],
+            });
+        }
+        layer
+    };
+    // Every 97th row of the first layer is longer than a page.
+    let layers = [rows("points", 20_000, 1.0, |i| if i % 97 == 0 { 6000 } else { 100 }), rows("other", 2000, 10.0, |_| 100)];
+    let bytes = crate::drivers::vector::geopackage::to_bytes(&layers).unwrap();
+    let size = bytes.len();
+    // The same file with a table renamed (to a name of the same length): a layer without an R-tree,
+    // and a file without feature counts.
+    let renamed = |from: &[u8], to: &[u8]| {
+        let mut bytes = bytes.clone();
+        let mut renamed = 0;
+        for at in 0..bytes.len() - from.len() {
+            if &bytes[at..at + from.len()] == from {
+                bytes[at..at + from.len()].copy_from_slice(to);
+                renamed += 1;
+            }
+        }
+        assert!(renamed > 0);
+        bytes
+    };
+    let unindexed = renamed(b"rtree_points_geom_node", b"rtree_points_geom_nodx");
+    let uncounted = renamed(b"gpkg_ogr_contents", b"gpkg_ogr_contentz");
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, bytes: &[u8]| {
+        let path = dir.path().join(name).to_string_lossy().into_owned();
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    // (requests, bytes) the server saw since the last call: a request without a range is a download.
+    let fetched = |seen: &std::sync::Mutex<Vec<Option<String>>>, size: usize| {
+        let sizes: Vec<usize> = std::mem::take(&mut *seen.lock().unwrap())
+            .iter()
+            .map(|r| match r.as_deref() {
+                None => size,
+                Some(r) => {
+                    let (a, b) = r.strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+                    b.parse::<usize>().unwrap().min(size - 1) + 1 - a.parse::<usize>().unwrap()
+                }
+            })
+            .collect();
+        (sizes.len(), sizes.iter().sum::<usize>())
+    };
+    // Each file: its local copy, its URL and the requests its server saw.
+    let mut files = Vec::new();
+    for (name, bytes) in [("indexed", bytes), ("unindexed", unindexed), ("uncounted", uncounted)] {
+        let local = write(&format!("{name}.gpkg"), &bytes);
+        let (base, seen) = crate::http::test_server(bytes);
+        files.push((format!("{base}/{name}.gpkg"), local, seen));
+    }
+    let [(indexed_url, indexed_local, _), (unindexed_url, unindexed_local, _), (uncounted_url, uncounted_local, _)] = &files[..] else {
+        unreachable!()
+    };
+    let first_only = vec!["points".to_string()];
+    let small = Some((5000.0, -1.0, 5400.0, 1.0));
+    // (name, URL, local file, options, whether the read is by range).
+    let cases: Vec<(&str, &str, &str, VectorOpenOptions, bool)> = vec![
+        ("small box", indexed_url, indexed_local, VectorOpenOptions { spatial_filter: small, ..Default::default() }, true),
+        (
+            "one layer",
+            indexed_url,
+            indexed_local,
+            VectorOpenOptions { spatial_filter: small, layers: first_only, ..Default::default() },
+            true,
+        ),
+        (
+            "empty box",
+            indexed_url,
+            indexed_local,
+            VectorOpenOptions { spatial_filter: Some((1e6, 1e6, 1e6 + 1.0, 1e6 + 1.0)), ..Default::default() },
+            true,
+        ),
+        (
+            "box holding the extent",
+            indexed_url,
+            indexed_local,
+            VectorOpenOptions { spatial_filter: Some((-1.0, -1.0, 30_000.0, 1.0)), ..Default::default() },
+            false,
+        ),
+        (
+            "box finding most rows",
+            indexed_url,
+            indexed_local,
+            VectorOpenOptions { spatial_filter: Some((-1.0, -1.0, 15_000.0, 1.0)), ..Default::default() },
+            false,
+        ),
+        ("no R-tree", unindexed_url, unindexed_local, VectorOpenOptions { spatial_filter: small, ..Default::default() }, false),
+        ("no feature counts", uncounted_url, uncounted_local, VectorOpenOptions { spatial_filter: small, ..Default::default() }, false),
+        (
+            "a range of features",
+            indexed_url,
+            indexed_local,
+            VectorOpenOptions { spatial_filter: small, skip_features: 1, max_features: Some(5), ..Default::default() },
+            false,
+        ),
+        ("no box", indexed_url, indexed_local, VectorOpenOptions::default(), false),
+    ];
+    for threads in [8, 1] {
+        crate::par::with_thread_limit(threads, || {
+            for (name, url, local, options, by_range) in &cases {
+                crate::http::clear_cache();
+                let seen = &files.iter().find(|f| f.0 == **url).unwrap().2;
+                let want = crate::open_vector(local, options).unwrap();
+                let got = crate::open_vector(url, options).unwrap();
+                let (requests, read) = fetched(seen, size);
+                assert_eq!(want.layers.len(), got.layers.len(), "{name}");
+                for (want, got) in want.layers.iter().zip(&got.layers) {
+                    same_features(want, got);
+                    assert_eq!(want.extent, got.extent, "{name}");
+                }
+                if *by_range {
+                    assert!(read * 5 < size && requests <= 40, "{name}: {requests} requests, {read} of {size} bytes");
+                } else {
+                    // The whole file, once (some requests to open it first).
+                    assert!(read < size + size / 2, "{name}: {read} of {size} bytes");
+                    assert!(read >= size, "{name}: {read} of {size} bytes, fewer than the file holds");
+                }
+            }
+        });
+    }
+    // The first case finds rows (the others check what is left out).
+    let found = crate::open_vector(indexed_local, &cases[0].3).unwrap();
+    assert_eq!(found.layers[0].features.len(), 401);
+    assert_eq!(found.layers[1].features.len(), 41);
+    // A GeoPackage of rasters only is read whole, not asked of itself again.
+    let tiles = {
+        let cfg = crate::RasterConfig { cols: 8, rows: 8, bands: 1, data_type: crate::DataType::U8, ..Default::default() };
+        let mut ds = crate::RasterDataset::new(crate::Raster::from_data(cfg, vec![1.0; 64]).unwrap(), false);
+        ds.set_geo_transform([0.0, 1.0, 0.0, 8.0, 0.0, -1.0]);
+        let path = dir.path().join("tiles.gpkg").to_string_lossy().into_owned();
+        crate::write_raster_dataset(&ds, &path, &Default::default()).unwrap();
+        std::fs::read(path).unwrap()
+    };
+    let (base, _) = crate::http::test_server(tiles);
+    let options = VectorOpenOptions { spatial_filter: small, ..Default::default() };
+    assert!(read_remote_gpkg_in(&format!("{base}/tiles.gpkg"), &options).unwrap().is_none());
+    assert!(crate::open_vector(&format!("{base}/tiles.gpkg"), &options).is_err());
+}
+
 /// Moves each interior page that sits above leaves to the place of its last leaf (and the leaf to
 /// its place), so that interior pages lie among the leaves, as a table written row by row has
 /// them (the writer here puts them after all the leaves). The b-trees' pointers follow the pages.

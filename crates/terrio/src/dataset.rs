@@ -1369,6 +1369,12 @@ pub(crate) fn open_vector_native(path: &str, options: &VectorOpenOptions) -> Res
         let layer = crate::stream::open_remote_flatgeobuf(path, options, 65536)?.read_all()?;
         return Ok(VectorDataset::new(vec![layer], VectorDriver::FlatGeobuf));
     }
+    // A remote GeoPackage whose R-trees find few rows in a bbox is read by range requests, as
+    // `open_layers` reads it: the nodes on the way and the pages of the rows found, not the file.
+    #[cfg(all(remote, feature = "sqlite"))]
+    if let Some(layers) = crate::stream::read_remote_gpkg_in(path, options)? {
+        return Ok(finish_vector(layers, path, VectorDriver::GPKG));
+    }
     // A remote shapefile with a spatial index is read with a bbox by range requests: the index
     // nodes, then the records found and their attribute rows, not the whole files. Its skip and
     // max apply there.
