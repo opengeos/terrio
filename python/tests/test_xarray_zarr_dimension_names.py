@@ -90,20 +90,30 @@ def test_a_store_written_by_to_raster_takes_bands_by_its_own_name(tmp_path):
 
 
 def _case_insensitive(directory):
-    """Whether the volume of `directory` holds `a` and `A` as one name (macOS and Windows do)."""
-    (directory / "case_probe").write_text("")
-    return (directory / "CASE_PROBE").exists()
+    """Whether the volume of `directory` treats `a` and `A` as the same name."""
+    probe = directory / "case_probe"
+    probe.write_text("", encoding="utf-8")
+    try:
+        return (directory / "CASE_PROBE").exists()
+    finally:
+        probe.unlink(missing_ok=True)
 
 
-def test_a_store_named_after_a_dimension_keeps_gdals_names(tmp_path):
+@pytest.mark.parametrize(("store", "x_dim"), [("col.zarr", "col"), ("x.zarr", "x")])
+def test_a_store_named_after_a_dimension_keeps_gdals_names(tmp_path, store, x_dim):
     # GDAL's layout puts the array `x` beside the coordinate array `X`: one directory on a
     # case-insensitive volume, so the two names can only be told apart on a case-sensitive one.
-    if _case_insensitive(tmp_path):
-        pytest.skip("the array `x` and GDAL's coordinate array `X` share a directory on this volume")
+    if x_dim == "x" and _case_insensitive(tmp_path):
+        pytest.skip(
+            "the array `x` and GDAL's coordinate array `X` share a directory on this volume"
+        )
     da = _array(("band", "y", "x"), 2)
-    path = tmp_path / "x.zarr"
+    if x_dim != "x":
+        da = da.rename(x=x_dim).terrio.set_spatial_dims(x_dim=x_dim, y_dim="y")
+    path = tmp_path / store
     da.terrio.to_raster(str(path))
-    assert _dimensions(path)["x"] == ["Band", "Y", "X"]
+    stem = store[: -len(".zarr")]
+    assert _dimensions(path)[stem] == ["Band", "Y", "X"]
     with terrio.rio.open(str(path)) as src:
         np.testing.assert_array_equal(src.read(), da.values)
 
