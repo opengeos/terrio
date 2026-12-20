@@ -3131,6 +3131,9 @@ pub struct GeoTiffWriter {
     inner: RowWriter,
     /// The temporary file written in place of an object, which [`Self::finish`] sends.
     remote: Option<crate::vsi::RemoteFile>,
+    /// The path of a local file this writer replaces, whose stale `.msk` sidecar [`Self::finish`]
+    /// removes once the new file is complete.
+    replaces: Option<String>,
 }
 
 /// How a [`GeoTiffWriter`] writes: a GeoTIFF's blocks as their rows come, or a COG's levels as
@@ -3217,7 +3220,13 @@ impl GeoTiffWriter {
     pub fn create(path: &str, header: &crate::RasterDataset, options: &crate::RasterWriteOptions) -> Result<Self> {
         let Some(remote) = crate::vsi::RemoteFile::create(path)? else {
             crate::dataset::ensure_writable_location(path)?;
-            return Self::create_with_sidecar(path, header, options, None);
+            let existed = std::path::Path::new(path).exists();
+            let writer = Self::create_with_sidecar(path, header, options, None)?;
+            // Resolved now: the working directory may change before `finish` (not canonicalized, so a
+            // symlink's own sidecar is the one removed).
+            let replaces = (existed && !options.keep_mask_sidecar)
+                .then(|| std::path::absolute(path).map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned()));
+            return Ok(Self { replaces, ..writer });
         };
         let writer = Self::create_with_sidecar(remote.path(), header, options, None)?;
         Ok(Self { remote: Some(remote), ..writer })
@@ -3237,7 +3246,7 @@ impl GeoTiffWriter {
         } else {
             RowWriter::Tiff(Box::new(TiffRows::create(path, header, options, sidecar)?))
         };
-        Ok(Self { inner, remote: None })
+        Ok(Self { inner, remote: None, replaces: None })
     }
 
     /// The number of rows given so far.
@@ -3349,10 +3358,17 @@ impl GeoTiffWriter {
     /// When rows are missing, a block row of a GeoTIFF or a COG's row of tiles or overview rows
     /// failed to be written (see [`Self::write_rows`]), or the file cannot be written. A regular
     /// file is then left empty.
+    ///
+    /// A file written over another also removes the `.msk` sidecar of the file it replaces (as
+    /// GDAL does), unless [`crate::RasterWriteOptions::keep_mask_sidecar`] is set: it would mask
+    /// the new file's pixels.
     pub fn finish(self) -> Result<()> {
         match self.inner {
             RowWriter::Tiff(t) => (*t).finish()?,
             RowWriter::Cog(c) => c.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner).finish()?,
+        }
+        if let Some(path) = &self.replaces {
+            crate::dataset::remove_stale_mask(path);
         }
         self.remote.map_or(Ok(()), crate::vsi::RemoteFile::send)
     }
@@ -8444,6 +8460,46 @@ mod tests {
         }
         let o = crate::RasterWriteOptions { driver: Some(crate::formats::RasterDriver::AAIGrid), ..options };
         assert!(crate::write_raster(&r, dir.path().join("m.asc").to_str().unwrap(), &o).is_err());
+    }
+
+    /// A writer over an existing file removes its stale `.msk` sidecar once it finishes (as GDAL
+    /// does); one beside no existing file, with `keep_mask_sidecar`, or a writer dropped before
+    /// it finishes, leaves it.
+    #[test]
+    fn a_writer_over_a_file_removes_its_stale_msk_sidecar() {
+        use crate::formats::RasterDriver;
+        for driver in [RasterDriver::GTiff, RasterDriver::Cog] {
+            let dir = tempfile::tempdir().unwrap();
+            let tif = dir.path().join("o.tif").to_str().unwrap().to_string();
+            let msk = format!("{tif}.msk");
+            let cfg = crate::raster::RasterConfig { cols: 8, rows: 8, bands: 1, data_type: DataType::U8, ..Default::default() };
+            let mut header =
+                crate::RasterDataset::new(crate::raster::Raster::from_data_native(cfg, RasterData::U8(vec![0; 64])).unwrap(), false);
+            header.raster.data = RasterData::U8(Vec::new());
+            // `finish`: whether the writer completes; `Err` when it is dropped after one row.
+            let write = |path: &str, value: u8, keep_mask_sidecar: bool, finish: bool| {
+                let options = crate::RasterWriteOptions { driver: Some(driver), keep_mask_sidecar, ..Default::default() };
+                let mut w = GeoTiffWriter::create(path, &header, &options).unwrap();
+                w.write_rows(&RasterData::U8(vec![value; 64]), 8, None).unwrap();
+                if finish {
+                    w.finish().unwrap();
+                }
+            };
+            let exists = |p: &str| std::path::Path::new(p).exists();
+            // A sidecar beside no file stays: it masks the new one, as in GDAL.
+            write(&msk, 0, false, true);
+            write(&tif, 7, false, true);
+            assert!(exists(&msk) && crate::LazyRaster::open(&tif).unwrap().has_mask(), "{driver:?}: orphan .msk stays");
+            // keep_mask_sidecar keeps it over an existing file; a writer dropped before it finishes too.
+            write(&tif, 8, true, true);
+            write(&tif, 9, false, false);
+            assert!(exists(&msk), "{driver:?}: kept");
+            write(&tif, 9, false, true);
+            assert!(!exists(&msk), "{driver:?}: stale .msk removed");
+            let mut r = crate::LazyRaster::open(&tif).unwrap();
+            assert!(!r.has_mask(), "{driver:?}");
+            assert_eq!(r.read().unwrap().raster.data.to_f64_vec(), vec![9.0; 64]);
+        }
     }
 
     /// A COG reads `PREDICTOR` as GDAL 3.13.3's COG driver does: `YES`, `ON` and `TRUE` are 3 for

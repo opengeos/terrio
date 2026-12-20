@@ -295,3 +295,48 @@ def test_binding_dimension_overflow_raises_value_error(tmp_path):
             None,
             False,
         )
+
+
+@pytest.mark.parametrize("cog", [False, True])
+def test_row_writer_over_a_file_removes_its_stale_msk(tmp_path, cog):
+    """A GeoTiffWriter or CogWriter replacing a file removes the `.msk` that masked the old one."""
+    from terrio import _terrio
+
+    gt = (0.0, 1.0, 0.0, 8.0, 0.0, -1.0)
+    path = str(tmp_path / "o.tif")
+
+    def write(target, value, cls=terrio.GeoTiffWriter):
+        w = cls(target, 8, 8, 1, "uint8", gt)
+        w.write(np.full((1, 8, 8), value, np.uint8))
+        w.close()
+
+    write(path + ".msk", 0)  # a mask that hides every pixel, beside no file
+    write(path, 7, _terrio.CogWriter if cog else terrio.GeoTiffWriter)
+    assert os.path.exists(path + ".msk"), "an orphan sidecar stays, as in GDAL"
+    write(path, 9, _terrio.CogWriter if cog else terrio.GeoTiffWriter)
+    assert not os.path.exists(path + ".msk")
+    with rio.open(path) as src:
+        assert src.read_masks(1).all()
+        assert (src.read(1) == 9).all()
+
+
+def test_row_writer_removes_the_msk_beside_its_file_after_a_chdir(tmp_path, monkeypatch):
+    """A relative path is resolved when the writer is created, not when it finishes."""
+    gt = (0.0, 1.0, 0.0, 8.0, 0.0, -1.0)
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+
+    def write(target, value):
+        w = terrio.GeoTiffWriter(str(target), 8, 8, 1, "uint8", gt)
+        w.write(np.full((1, 8, 8), value, np.uint8))
+        w.close()
+
+    for name in ("a/o.tif", "a/o.tif.msk", "b/o.tif.msk"):
+        write(tmp_path / name, 0)
+    monkeypatch.chdir(tmp_path / "a")
+    w = terrio.GeoTiffWriter("o.tif", 8, 8, 1, "uint8", gt)
+    w.write(np.full((1, 8, 8), 9, np.uint8))
+    monkeypatch.chdir(tmp_path / "b")
+    w.close()
+    assert not (tmp_path / "a/o.tif.msk").exists()
+    assert (tmp_path / "b/o.tif.msk").exists(), "another file's mask is kept"
