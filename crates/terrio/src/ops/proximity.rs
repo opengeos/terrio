@@ -82,7 +82,7 @@ pub(crate) fn float_to_int(v: f64, dt: DataType) -> f64 {
 }
 
 /// A `Float32` value as stored in a band of type `dt`, rounded in single precision as GDAL does.
-fn store(v: f32, dt: DataType) -> f64 {
+pub(crate) fn store(v: f32, dt: DataType) -> f64 {
     match dt {
         DataType::F32 | DataType::F64 => v as f64,
         _ if v.is_nan() => 0.0,

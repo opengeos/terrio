@@ -90,6 +90,7 @@ pub mod raster_tile;
 pub mod rasterio;
 pub mod rasterize;
 pub mod render;
+pub(crate) mod rle_ccl;
 pub mod rpc;
 pub mod sample;
 pub mod sieve;
@@ -582,6 +583,23 @@ pub(crate) enum BandView<'a> {
 }
 
 impl<'a> BandView<'a> {
+    /// Sub-slice of this band view.
+    #[inline]
+    pub(crate) fn slice(self, range: std::ops::Range<usize>) -> Self {
+        match self {
+            Self::U8(v) => Self::U8(&v[range]),
+            Self::I8(v) => Self::I8(&v[range]),
+            Self::U16(v) => Self::U16(&v[range]),
+            Self::I16(v) => Self::I16(&v[range]),
+            Self::U32(v) => Self::U32(&v[range]),
+            Self::I32(v) => Self::I32(&v[range]),
+            Self::U64(v) => Self::U64(&v[range]),
+            Self::I64(v) => Self::I64(&v[range]),
+            Self::F32(v) => Self::F32(&v[range]),
+            Self::F64(v) => Self::F64(&v[range]),
+        }
+    }
+
     /// Band `band` (from 0) of a raster.
     pub(crate) fn of(r: &'a Raster, band: usize) -> Self {
         let n = r.rows * r.cols;
