@@ -559,13 +559,21 @@ matching GDAL 3.13.3; explicit level numbers use the selected level's resolution
 `"AUTO-0"` is `"AUTO"` in translate and all other resampled readers, including whole-read
 fallbacks where `"AUTO"` is accepted. A full-resolution output can use more memory than the
 previous overview-sized output; specify `outsize` or `tr` to limit it.
-With `dst`, the file holds what `terrio translate` writes with the same options (a COG is the same
-file byte for byte; a GeoTIFF has the same pixels, mask, tags and profile, though not the command's
-layout of strips): a COG copies the overviews of a source that has them, as `gdal_translate -of COG`
-does, a GeoTIFF or COG keeps the source's dataset mask (other formats refuse a masked source), and a
-source without a geotransform gives an output without one. The returned `Raster` holds the pixels alone: open `dst` for its mask
-and overviews. The output is translated whole in memory and then written, where `terrio translate`
-writes a GeoTIFF or COG a strip at a time: use the command for outputs larger than memory.
+With `dst`, the file holds what `terrio translate` writes with the same options: a COG copies the
+overviews of a source that has them, as `gdal_translate -of COG` does, a GeoTIFF or COG keeps the
+source's dataset mask (other formats refuse a masked source), and a source without a geotransform
+gives an output without one. A path `src` and a lossless GeoTIFF or COG `dst` (named `.tif` or `.tiff`, with
+creation options that leave the pixels as they are, and not an existing file the command writes in
+place, as for `mosaic` below) is the command's file byte for byte, written a strip of rows at a time,
+and the `Raster` returned is opened lazily on it, which must stay in place: a 32768² UInt16 COG
+took 0.4 GB instead of 5.1 GB (a source only GDAL reads, and a complex one, are still read whole).
+Being the file's, that `Raster` has its mask and overviews, and for a source without a geotransform
+none either (`has_transform` false, pixels of 1 after a resize, where `translate` without `dst`
+scales the pixel grid). Each keeps its file open: thousands of them held at once reach the process's
+limit of open files. The `Raster` returned is read from memory instead when the allowed raster
+drivers (`set_allowed_drivers`) leave out GeoTIFF, as for a `Raster` source, other formats and
+names, and a lossy compression, which are translated whole in memory and then written; that
+`Raster` holds the pixels alone (open `dst` for its mask and overviews).
 
 `mosaic` given paths and a lossless GeoTIFF or COG `dst` (named `.tif` or `.tiff`, with creation options that leave
 the pixels as they are, and not an existing file that the command writes in place: hard-linked, of

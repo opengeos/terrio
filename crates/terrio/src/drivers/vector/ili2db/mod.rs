@@ -195,7 +195,9 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result
     }
     let report = InterlisImport { tables: tables.len(), empty_tables: tables.len(), ..Default::default() };
     let file_name = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
-    Ok((system::database(&Source { name, file_name, content }, tables, enums)?, report))
+    // `ili2gpkg` 5.3.1 writes the name of a model that imports INTERLIS as `M{ INTERLIS}` (the other imports are refused above).
+    let recorded = if model.imports.is_empty() { name.clone() } else { format!("{name}{{ INTERLIS}}") };
+    Ok((system::database(&Source { name: &recorded, file_name, content }, tables, enums)?, report))
 }
 
 fn check_topic(topic: &Topic) -> Result<()> {
@@ -443,6 +445,20 @@ mod tests {
     fn import_model(imports: &str, body: &str) -> Result<Vec<u8>> {
         let ili = format!("INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = {imports} {body} END M.");
         Ok(import_interlis_ili2db_bytes(EMPTY.as_bytes(), None, &[("m.ili".into(), ili.into_bytes())])?.0)
+    }
+
+    #[test]
+    fn ili2db_records_a_model_that_imports_interlis_as_ili2gpkg() {
+        let topic = "TOPIC T = CLASS C = END C; END T;";
+        for (imports, name) in [
+            ("", "M"),
+            ("IMPORTS INTERLIS;", "M{ INTERLIS}"),
+            ("IMPORTS UNQUALIFIED INTERLIS;", "M{ INTERLIS}"),
+            ("IMPORTS INTERLIS; IMPORTS UNQUALIFIED INTERLIS;", "M{ INTERLIS}"),
+        ] {
+            let bytes = import_model(imports, topic).unwrap();
+            assert_eq!(rows(&bytes, "T_ILI2DB_MODEL")[0][..3], texts(&["m.ili", "2.3", name]), "{imports}");
+        }
     }
 
     #[test]
