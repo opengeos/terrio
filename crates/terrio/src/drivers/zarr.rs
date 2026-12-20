@@ -4991,7 +4991,20 @@ struct DimensionNames {
 impl DimensionNames {
     fn new(given: Option<&str>, bands: usize, array: &str, conv: Convention) -> Result<Self> {
         let (y, x) = if conv == Convention::Cf { ("y", "x") } else { ("Y", "X") };
-        let Some(given) = given else { return Ok(Self { band: "Band".into(), y: y.into(), x: x.into() }) };
+        let Some(given) = given else {
+            // The array is named after the store: a coordinate array of the same name would overwrite it. Where
+            // names keep their case (Linux), `x` beside `X` is two directories and is written as before; macOS and
+            // Windows volumes ignore case, so there the names are compared case folded.
+            let same = |a: &str, b: &str| {
+                if cfg!(any(target_os = "macos", windows)) { a.to_lowercase() == b.to_lowercase() } else { a == b }
+            };
+            if same(array, y) || same(array, x) {
+                return Err(Error::InvalidArgument(format!(
+                    "the array '{array}' (named after the store) has the name of a coordinate array of the store: rename the store or pass DIMENSION_NAMES"
+                )));
+            }
+            return Ok(Self { band: "Band".into(), y: y.into(), x: x.into() });
+        };
         let names: Vec<&str> = given.split(',').map(str::trim).collect();
         let n = if bands == 1 { 2 } else { 3 };
         if names.len() != n {
@@ -10396,6 +10409,39 @@ mod tests {
         let p = write("band", &[("DIMENSION_NAMES", "a#b,lat,lon")]).unwrap();
         let attrs: Value = serde_json::from_slice(&std::fs::read(p.join("band").join(".zattrs")).unwrap()).unwrap();
         assert_eq!(attrs["_ARRAY_DIMENSIONS"], json!(["a#b", "lat", "lon"]));
+    }
+
+    /// A store named like one of GDAL's default coordinate arrays (`X`, `Y`, or `x`, `y` with the CF convention) is refused before anything is written, not left with the coordinate array over the raster.
+    #[test]
+    fn default_dimension_names_refuse_a_store_named_like_a_coordinate_array() {
+        let gt = [500000.0, 10.0, 0.0, 5000000.0, 0.0, -10.0];
+        let make = |bands: usize| {
+            let data = RasterData::U16((0..bands * 6 * 8).map(|i| i as u16).collect());
+            common::make_raster(8, 6, bands, data, gt, CrsInfo::from_epsg(32632), None).unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let write = |r: &Raster, name: &str, co: &[(&str, &str)]| {
+            let p = dir.path().join(format!("{name}.zarr"));
+            let co: Vec<(String, String)> = co.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            write_with(r, None, &p, None, &co, &[]).map(|()| p)
+        };
+        let cf = [("GEOREFERENCING_CONVENTION", "CF")];
+        let (one, three) = (make(1), make(3));
+        for (name, co) in [("X", &[][..]), ("x", &cf[..]), ("Y", &[][..]), ("y", &cf[..])] {
+            let err = write(&one, name, co).unwrap_err().to_string();
+            assert!(err.contains("rename the store or pass DIMENSION_NAMES"), "{name} {co:?}: {err}");
+            assert!(!dir.path().join(format!("{name}.zarr")).exists(), "{name} {co:?}: left a store behind");
+        }
+        // `x` beside `X` is one directory where names ignore case (macOS and Windows volumes).
+        let folds = cfg!(any(target_os = "macos", windows));
+        for (r, name, co) in [(&three, "x", &[][..]), (&one, "X", &cf[..])] {
+            assert_eq!(write(r, name, co).is_err(), folds, "{name} {co:?}");
+        }
+        // Names that do not collide are written as before: `Band` (xarray opens it).
+        for (r, name, co) in [(&one, "dem", &[][..]), (&three, "Band", &[][..])] {
+            let p = write(r, name, co).unwrap();
+            assert_eq!(read(&p).unwrap().raster.data.as_u16_slice().unwrap().len(), r.data.as_u16_slice().unwrap().len(), "{name}");
+        }
     }
 
     /// `MULTISCALES_LAYOUT=LEVEL_GROUPS` writes every level, the full resolution first, in a group
