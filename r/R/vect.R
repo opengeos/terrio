@@ -546,9 +546,13 @@ as.data.frame.terrio_vect <- function(x, row.names = NULL, optional = FALSE, geo
 #' Reprojects the active layer of `x` into `crs` using pure-Rust `terrio-crs`
 #' (`terrio::vector::reproject_layer`, matching Python's `Layer.to_crs()` and
 #' `ogr2ogr -t_srs` without `libproj` or `libgdal`). Attributes, field types,
-#' feature IDs, layer name, Z/M coordinates, and missing (`NA`) geometries are
-#' preserved. Returns a single-layer in-memory `terrio_vect` (write it with
-#' [tr_write()] before `saveRDS()`).
+#' feature IDs, layer name, and missing (`NA`) geometries are preserved. Z/M
+#' coordinates are preserved for 2D reprojections; when the source or target
+#' CRS is geocentric, coordinates are transformed in 3D (treating absent input
+#' Z as 0) and output geometries retain a Z coordinate, so 2D features gain Z.
+#' Returns a single-layer in-memory `terrio_vect`; because [tr_write()] returns
+#' the written file path without attaching it to the object, save that path or
+#' reopen it with [tr_vector()] before calling `saveRDS()`.
 #'
 #' @param x A `terrio_vect`, or an object accepted by [tr_vector()] (`sf`,
 #'   `SpatVector`, `wk` geometry vector, file path, WKT/GeoJSON string).
