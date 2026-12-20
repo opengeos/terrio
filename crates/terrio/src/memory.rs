@@ -2088,7 +2088,7 @@ mod tests {
                     assert_eq!(h5.raster.data.to_f64_vec().len(), 15 * bands);
                 }
             }
-            let zipped = write_raster_bytes(&ds, "x.zarr", &Default::default()).unwrap();
+            let zipped = write_raster_bytes(&ds, "dem.zarr", &Default::default()).unwrap();
             let Dataset::Raster(back) = codec::open(zipped.clone(), "x.zip", &Default::default()).unwrap() else { panic!() };
             assert_eq!(back.raster.data.to_f64_vec(), ds.raster.data.to_f64_vec());
             assert_eq!(back.geo_transform(), [500000.0, 30.0, 0.0, 4000090.0, 0.0, -30.0]);
@@ -2098,7 +2098,7 @@ mod tests {
             let mut files = Vec::new();
             for i in 0..zip.len() {
                 let mut f = zip.by_index(i).unwrap();
-                let name = f.name().unwrap().trim_start_matches("x.zarr/").to_string();
+                let name = f.name().unwrap().trim_start_matches("dem.zarr/").to_string();
                 let mut b = Vec::new();
                 std::io::Read::read_to_end(&mut f, &mut b).unwrap();
                 files.push((name, b));
@@ -2108,9 +2108,9 @@ mod tests {
             assert_eq!(back.raster.data.to_f64_vec(), ds.raster.data.to_f64_vec());
             // GDAL's COMPRESS creation option chooses the codec of a store written to memory too.
             let options = RasterWriteOptions { creation_options: vec![("COMPRESS".into(), "ZSTD".into())], ..Default::default() };
-            let zipped = write_raster_bytes(&ds, "x.zarr", &options).unwrap();
+            let zipped = write_raster_bytes(&ds, "dem.zarr", &options).unwrap();
             let mut zip = zip::ZipArchive::new(std::io::Cursor::new(zipped.clone())).unwrap();
-            let zarray: serde_json::Value = serde_json::from_reader(zip.by_name("x.zarr/x/.zarray").unwrap()).unwrap();
+            let zarray: serde_json::Value = serde_json::from_reader(zip.by_name("dem.zarr/dem/.zarray").unwrap()).unwrap();
             assert_eq!(zarray["compressor"]["id"], "zstd");
             let Dataset::Raster(back) = codec::open(zipped, "x.zip", &Default::default()).unwrap() else { panic!() };
             assert_eq!(back.raster.data.to_f64_vec(), ds.raster.data.to_f64_vec());
