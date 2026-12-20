@@ -5003,6 +5003,13 @@ impl DimensionNames {
                     "the array '{array}' (named after the store) has the name of a coordinate array of the store: rename the store or pass DIMENSION_NAMES"
                 )));
             }
+            // The grid mapping variable of the CF convention, and GDAL's overview groups, as for given names.
+            let lower = array.to_ascii_lowercase();
+            if lower == "spatial_ref" || lower.starts_with("ovr_") {
+                return Err(Error::InvalidArgument(format!(
+                    "the array '{array}' (named after the store) is the name of an array or a group the writer adds: rename the store"
+                )));
+            }
             return Ok(Self { band: "Band".into(), y: y.into(), x: x.into() });
         };
         let names: Vec<&str> = given.split(',').map(str::trim).collect();
@@ -10427,9 +10434,9 @@ mod tests {
         };
         let cf = [("GEOREFERENCING_CONVENTION", "CF")];
         let (one, three) = (make(1), make(3));
-        for (name, co) in [("X", &[][..]), ("x", &cf[..]), ("Y", &[][..]), ("y", &cf[..])] {
+        for (name, co) in [("X", &[][..]), ("x", &cf[..]), ("Y", &[][..]), ("y", &cf[..]), ("spatial_ref", &cf[..]), ("ovr_2x", &[][..])] {
             let err = write(&one, name, co).unwrap_err().to_string();
-            assert!(err.contains("rename the store or pass DIMENSION_NAMES"), "{name} {co:?}: {err}");
+            assert!(err.contains("rename the store"), "{name} {co:?}: {err}");
             assert!(!dir.path().join(format!("{name}.zarr")).exists(), "{name} {co:?}: left a store behind");
         }
         // `x` beside `X` is one directory where names ignore case (macOS and Windows volumes).
