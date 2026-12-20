@@ -42,28 +42,38 @@ wk_crs.terrio_vect <- function(x) {
 
 #' @exportS3Method wk::wk_handle
 wk_handle.terrio_vect <- function(handleable, handler, ...) {
-  wk::wk_handle(
-    wk::new_wk_wkb(.vect_wkb_for_wk(handleable), crs = .vect_crs_for_wk(handleable)),
-    handler,
-    ...
-  )
+  wk::wk_handle(as_wkb.terrio_vect(handleable), handler, ...)
 }
 
-# Any wk vector (wkb, wkt, xy, rct, crc, ...) becomes a geometry-only layer. Its
-# CRS is passed to core as a full definition (WKT or PROJJSON), as wk gives it.
-.wk_to_terrio_vect <- function(x) {
+# Any wk vector (wkb, wkt, xy, rct, crc, ...) becomes a layer (geometry-only
+# unless `attrs` is supplied). Its CRS is passed to core as a full definition
+# (WKT or PROJJSON), as wk gives it.
+.wk_to_terrio_vect <- function(x, attrs = NULL, layer_name = "wk", crs_override = NULL) {
   if (!requireNamespace("wk", quietly = TRUE)) {
     stop("Package 'wk' is required.", call. = FALSE)
   }
   wkb <- unclass(wk::as_wkb(x))
-  crs <- wk::wk_crs(x)
-  crs_def <- if (is.null(crs)) "" else wk::wk_crs_proj_definition(crs, verbose = TRUE)
-  if (length(crs_def) != 1L || is.na(crs_def)) crs_def <- ""
+  attr_df <- if (is.null(attrs)) {
+    data.frame(row.names = seq_along(wkb))
+  } else {
+    df <- as.data.frame(attrs, stringsAsFactors = FALSE)
+    if (ncol(df) > 0L && nrow(df) != length(wkb)) {
+      stop("`nrow(attrs)` must match `length(x)` when constructing features.", call. = FALSE)
+    }
+    df
+  }
+  crs_def <- if (!is.null(crs_override)) {
+    as.character(crs_override)[1L]
+  } else {
+    crs <- wk::wk_crs(x)
+    def <- if (is.null(crs) || inherits(crs, "wk_crs_inherit")) "" else wk::wk_crs_proj_definition(crs, verbose = TRUE)
+    if (length(def) != 1L || is.na(def)) "" else def
+  }
   .vect_from_wkb_and_df(
     wkb,
-    data.frame(row.names = seq_along(wkb)),
+    attr_df,
     crs = crs_def,
-    layer_name = "wk"
+    layer_name = layer_name
   )
 }
 

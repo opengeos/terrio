@@ -44,7 +44,7 @@ they are an error for other input.}
 \code{lon}/\code{lat}).}
 
 \item{attrs}{Optional \code{data.frame} of feature attributes when \code{x} is a
-character vector of WKT geometries.}
+character vector of WKT geometries or a 'wk' vector.}
 
 \item{name}{Virtual filename hint when \code{x} is a \code{raw} vector.}
 }

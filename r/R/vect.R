@@ -144,7 +144,7 @@
 #'   `x` is a point `data.frame` (defaults to auto-detecting `x`/`y` or
 #'   `lon`/`lat`).
 #' @param attrs Optional `data.frame` of feature attributes when `x` is a
-#'   character vector of WKT geometries.
+#'   character vector of WKT geometries or a 'wk' vector.
 #' @param name Virtual filename hint when `x` is a `raw` vector.
 #' @return An object of class `"terrio_vect"`.
 #' @export
@@ -183,14 +183,23 @@ tr_vector <- function(
     stop("`max_features` must be `-1L` (all) or a non-negative integer.", call. = FALSE)
   }
   # Only file paths and raw bytes are read with a filter; refuse it elsewhere rather than drop it.
-  from_memory <- !is.raw(x) && !(is.character(x) && length(x) == 1L && is.null(attrs) && file.exists(x[1L]))
+  is_wk <- inherits(x, c("wk_vctr", "wk_rcrd"))
+  from_memory <- is_wk || (!is.raw(x) && !(is.character(x) && length(x) == 1L && is.null(attrs) && file.exists(x[1L])))
   if (from_memory && (!is.null(ext) || !identical(as.integer(skip)[1L], 0L) || !identical(as.integer(max_features)[1L], -1L))) {
     stop("`ext`, `skip` and `max_features` apply only when reading a file or raw bytes.", call. = FALSE)
   }
   if (!from_memory && nzchar(crs)) {
     stop("`crs` doesn't apply to a file or raw bytes, which carry their own; set it after reading with `tr_assign_crs()`.", call. = FALSE)
   }
-  if (inherits(x, c("sf", "sfc", "SpatVector", "wk_vctr", "wk_rcrd"))) {
+  if (is_wk) {
+    return(.wk_to_terrio_vect(
+      x,
+      attrs = attrs,
+      layer_name = if (nzchar(layer)) as.character(layer)[1L] else "wk",
+      crs_override = if (nzchar(crs)) as.character(crs)[1L] else NULL
+    ))
+  }
+  if (inherits(x, c("sf", "sfc", "SpatVector"))) {
     out <- as_terrio(x)
     if (nzchar(crs)) out <- tr_assign_crs(out, crs)
     return(out)

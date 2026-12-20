@@ -57,8 +57,24 @@ test_that("tr_vector() and tr_clip() accept wk vectors preserving and overriding
   expect_s3_class(v, "terrio_vect")
   expect_identical(tr_crs(v)$epsg, 4326L)
 
+  v_attrs <- tr_vector(wkt_in, attrs = data.frame(id = 10:11), layer = "sites")
+  expect_identical(tr_list_layers(v_attrs), "sites")
+  expect_identical(as.data.frame(v_attrs)$id, 10:11)
+  expect_identical(tr_crs(v_attrs)$epsg, 4326L)
+  expect_error(
+    tr_vector(wkt_in, attrs = data.frame(id = 1L)),
+    "nrow\\(attrs\\)"
+  )
+
   v_override <- tr_vector(wk::xy(10, 20, crs = "EPSG:4326"), crs = "EPSG:3857")
   expect_identical(tr_crs(v_override)$epsg, 3857L)
+
+  v_repair <- tr_vector(wk::wkt("POINT (1 2)", crs = "NOT_A_VALID_CRS"), crs = "EPSG:3857")
+  expect_identical(tr_crs(v_repair)$epsg, 3857L)
+
+  empty_v <- as_terrio(wk::wkb())
+  expect_identical(dim(empty_v), c(0L, 0L))
+  expect_true(isTRUE(tr_crs(empty_v)$is_empty))
 
   r <- tr_raster(matrix(seq_len(100), 10, 10, byrow = TRUE),
                  ext = c(xmin = 0, ymin = 0, xmax = 10, ymax = 10),
@@ -66,6 +82,13 @@ test_that("tr_vector() and tr_clip() accept wk vectors preserving and overriding
   wk_poly <- wk::wkt("POLYGON ((2 2, 8 2, 8 8, 2 8, 2 2))", crs = "EPSG:4326")
   rc <- tr_clip(r, wk_poly, mask = TRUE)
   expect_identical(dim(rc), c(6L, 6L, 1L))
+
+  rw <- tr_warp(r, cutline = wk_poly, crop_to_cutline = TRUE)
+  expect_identical(dim(rw), c(6L, 6L, 1L))
+
+  zs <- tr_zonal_stats(wk_poly, r, stats = "mean")
+  expect_identical(nrow(zs), 1L)
+  expect_true(is.finite(zs$mean))
 })
 
 test_that("a custom PROJ CRS without an authority code still reaches wk_crs()", {
@@ -74,7 +97,11 @@ test_that("a custom PROJ CRS without an authority code still reaches wk_crs()", 
   crs_out <- wk::wk_crs(v)
   expect_type(crs_out, "character")
   expect_true(nzchar(crs_out))
-  expect_false(is.null(wk::wk_crs(wk::as_wkb(v))))
+  w <- wk::as_wkb(v)
+  expect_false(is.null(wk::wk_crs(w)))
+  back <- as_terrio(w)
+  expect_false(isTRUE(tr_crs(back)$is_empty))
+  expect_lte(max(abs(c(wk::wk_coords(back)$x - 500000, wk::wk_coords(back)$y - 4100000))), 1e-9)
 })
 
 test_that("missing geometries stay missing and aligned through wk", {
