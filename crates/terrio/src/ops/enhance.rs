@@ -309,6 +309,9 @@ pub fn enhance_to_path(
     path: &str,
     options: &crate::RasterWriteOptions,
 ) -> Result<()> {
+    let mut options = options.clone();
+    src.keep_source_mask(&mut options, path);
+    let options = &options;
     let h0 = src.header();
     if h0.complex {
         return Err(Error::Unsupported("enhancing complex bands is not supported".into()));

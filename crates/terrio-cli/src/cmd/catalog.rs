@@ -75,9 +75,12 @@ pub fn run(a: Args) -> terrio::Result<()> {
     let mut catalog = super::quiet(|| RasterCatalog::open(&a.index, options))?;
     if let Some(w) = a.window {
         let output = super::quiet(|| catalog.read_window(terrio::Window::new(w[0], w[1], w[2], w[3]), &[]))?;
-        a.out.write(&output, &a.output)?;
-        if a.stats {
-            println!("{}", serde_json::to_string(&catalog.stats()).map_err(|e| terrio::Error::InvalidData(e.to_string()))?);
+        let stats = a.stats.then(|| catalog.stats());
+        let mut options = a.out.options()?;
+        catalog.into_lazy().keep_source_mask(&mut options, &a.output);
+        terrio::write_raster_dataset(&output, &a.output, &options)?;
+        if let Some(stats) = stats {
+            println!("{}", serde_json::to_string(&stats).map_err(|e| terrio::Error::InvalidData(e.to_string()))?);
         }
         Ok(())
     } else {

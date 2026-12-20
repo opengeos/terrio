@@ -37,6 +37,14 @@ impl OutputArgs {
         terrio::write_raster_dataset(ds, path, &self.options()?)
     }
 
+    /// Writes a raster to `path`, keeping `{path}.msk` when it is one of `sources` (directly or
+    /// through a VRT).
+    pub fn write_from<S: AsRef<str>>(&self, ds: &RasterDataset, path: &str, sources: &[S]) -> terrio::Result<()> {
+        let mut options = self.options()?;
+        options.keep_source_mask(path, sources);
+        terrio::write_raster_dataset(ds, path, &options)
+    }
+
     /// The write options.
     pub fn options(&self) -> terrio::Result<RasterWriteOptions> {
         let driver = self

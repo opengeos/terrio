@@ -690,8 +690,8 @@ fn read_remote_definition(path: &str, policy: &crate::stac::AssetReadPolicy) -> 
 #[derive(Default)]
 struct InventoryState {
     users: usize,
-    active: std::collections::HashSet<String>,
-    completed: HashMap<String, Vec<String>>,
+    active: std::collections::HashSet<(String, bool)>,
+    completed: HashMap<(String, bool), Vec<String>>,
 }
 thread_local! { static INVENTORY: std::cell::RefCell<InventoryState> = std::cell::RefCell::new(InventoryState::default()); }
 
@@ -719,32 +719,45 @@ impl Drop for SourceInventoryScope {
 /// Inventory a reference without decoding its pixels. Nested VRT descriptions need only
 /// XML reads; ordinary files, subdataset containers and archive files are listed directly.
 pub(crate) fn source_input_paths(path: &str) -> Result<Vec<String>> {
+    source_input_paths_inner(path, true)
+}
+
+/// Primary source paths of `path` (following VRT references recursively), without implicit `.msk`
+/// sidecars attached to those files. Used to tell whether `{output}.msk` is itself one of the
+/// inputs.
+pub(crate) fn source_primary_input_paths(path: &str) -> Result<Vec<String>> {
+    source_input_paths_inner(path, false)
+}
+
+fn source_input_paths_inner(path: &str, include_sidecars: bool) -> Result<Vec<String>> {
     let file = subdataset_parts(path)?.map_or(path, |(_, file, _)| file);
     let _scope = crate::stac::AssetReadPolicy::enter_nested(file)?;
     let location = crate::vfs::Location::parse(file);
-    fn local_files(location: &crate::vfs::Location, paths: &mut Vec<String>) {
+    fn local_files(location: &crate::vfs::Location, paths: &mut Vec<String>, include_sidecars: bool) {
         match location {
             crate::vfs::Location::Local(file) => {
                 paths.push(file.to_string_lossy().into_owned());
-                let mask = format!("{}.msk", file.to_string_lossy());
-                if Path::new(&mask).is_file() {
-                    paths.push(mask);
+                if include_sidecars {
+                    let mask = format!("{}.msk", file.to_string_lossy());
+                    if Path::new(&mask).is_file() {
+                        paths.push(mask);
+                    }
                 }
             }
-            crate::vfs::Location::Zip { archive, .. } => local_files(archive, paths),
-            crate::vfs::Location::Subfile { source, .. } => local_files(source, paths),
+            crate::vfs::Location::Zip { archive, .. } => local_files(archive, paths, include_sidecars),
+            crate::vfs::Location::Subfile { source, .. } => local_files(source, paths, include_sidecars),
             _ => {}
         }
     }
     let mut paths = Vec::new();
-    local_files(&location, &mut paths);
+    local_files(&location, &mut paths, include_sidecars);
     if crate::formats::extension(&location.file_name()).as_deref() != Some("vrt") {
         return Ok(paths);
     }
     let _inventory = SourceInventoryScope::enter();
     // Preserve the reference's base: symlink aliases can share XML but resolve
     // relative sources from different directories, just like the reader itself.
-    let key = file.to_string();
+    let key = (file.to_string(), include_sidecars);
     let cached = INVENTORY.with(|state| {
         let mut state = state.borrow_mut();
         if state.active.contains(&key) {
@@ -760,7 +773,8 @@ pub(crate) fn source_input_paths(path: &str) -> Result<Vec<String>> {
         return Ok(paths);
     }
     let result = (|| {
-        paths.extend(LazyRaster::open(file)?.input_paths()?);
+        let reader = LazyRaster::open(file)?;
+        paths.extend(if include_sidecars { reader.input_paths()? } else { reader.primary_input_paths()? });
         paths.sort_unstable();
         paths.dedup();
         Ok(paths)
@@ -1703,6 +1717,43 @@ impl Reader {
             destination_nodata,
         })
     }
+
+    fn collect_input_paths(&self, include_sidecars: bool) -> Result<Vec<String>> {
+        let _inventory = SourceInventoryScope::enter();
+        let _depth = ReadDepth::enter()?;
+        fn references<'a>(element: &'a xml::Element, raw: bool, out: &mut Vec<(&'a str, bool)>) {
+            let raw = if element.name == "VRTRasterBand" { element.attr("subClass") == Some("VRTRawRasterBand") } else { raw };
+            if matches!(element.name.as_str(), "SourceFilename" | "SourceDataset") {
+                out.push((element.text.as_str(), super::relative_reference_flag(element.attr("relativeToVRT"), raw)));
+            }
+            for child in &element.children {
+                references(child, raw, out);
+            }
+        }
+        let mut refs = Vec::new();
+        references(&self.description.root, false, &mut refs);
+        refs.sort_unstable();
+        refs.dedup();
+        let mut paths = Vec::new();
+        let mut resolved = std::collections::HashSet::new();
+        for (name, relative) in refs {
+            if let Some(source) = self.sources.get(name) {
+                // Supplied names can alias unrelated files: ask the actual reader.
+                paths.extend(if include_sidecars { source.input_paths()? } else { source.primary_input_paths()? });
+            } else {
+                if !self.allow_unmapped {
+                    return Err(super::missing_supplied_source(name));
+                }
+                let path = resolve_reference(&self.base, name, relative);
+                if resolved.insert(path.clone()) {
+                    paths.extend(if include_sidecars { source_input_paths(&path)? } else { source_primary_input_paths(&path)? });
+                }
+            }
+        }
+        paths.sort_unstable();
+        paths.dedup();
+        Ok(paths)
+    }
 }
 
 impl WindowSource for Reader {
@@ -1724,40 +1775,10 @@ impl WindowSource for Reader {
     }
 
     fn input_paths(&self) -> Result<Vec<String>> {
-        let _inventory = SourceInventoryScope::enter();
-        let _depth = ReadDepth::enter()?;
-        fn references<'a>(element: &'a xml::Element, raw: bool, out: &mut Vec<(&'a str, bool)>) {
-            let raw = if element.name == "VRTRasterBand" { element.attr("subClass") == Some("VRTRawRasterBand") } else { raw };
-            if matches!(element.name.as_str(), "SourceFilename" | "SourceDataset") {
-                out.push((element.text.as_str(), super::relative_reference_flag(element.attr("relativeToVRT"), raw)));
-            }
-            for child in &element.children {
-                references(child, raw, out);
-            }
-        }
-        let mut refs = Vec::new();
-        references(&self.description.root, false, &mut refs);
-        refs.sort_unstable();
-        refs.dedup();
-        let mut paths = Vec::new();
-        let mut resolved = std::collections::HashSet::new();
-        for (name, relative) in refs {
-            if let Some(source) = self.sources.get(name) {
-                // Supplied names can alias unrelated files: ask the actual reader.
-                paths.extend(source.input_paths()?);
-            } else {
-                if !self.allow_unmapped {
-                    return Err(super::missing_supplied_source(name));
-                }
-                let path = resolve_reference(&self.base, name, relative);
-                if resolved.insert(path.clone()) {
-                    paths.extend(source_input_paths(&path)?);
-                }
-            }
-        }
-        paths.sort_unstable();
-        paths.dedup();
-        Ok(paths)
+        self.collect_input_paths(true)
+    }
+    fn primary_input_paths(&self) -> Result<Vec<String>> {
+        self.collect_input_paths(false)
     }
     /// The VRT's implicit overviews ([`Reader::implicit_overviews`]). Empty, without being kept,
     /// while its first source is refused because eager sources hold the eager budget: this

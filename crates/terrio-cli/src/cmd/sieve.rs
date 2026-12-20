@@ -46,5 +46,9 @@ pub fn run(a: Args) -> terrio::Result<()> {
     };
     let _ = a.four;
     let o = SieveOptions { band: a.band, threshold: a.threshold, eight_connected: a.eight, mask };
-    a.out.write(&sieve(&ds, &o)?, &a.output)
+    let mut sources = vec![a.input.as_str()];
+    if let Some(mask_path) = a.mask.as_deref() {
+        sources.push(mask_path);
+    }
+    a.out.write_from(&sieve(&ds, &o)?, &a.output, &sources)
 }

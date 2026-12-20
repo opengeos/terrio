@@ -2334,6 +2334,38 @@ pub struct RasterWriteOptions {
     /// does not keep the source's blocks (a resized output, or a window that does not start on a
     /// block) and takes an overview level's blocks when `-ovr` reads that level alone.
     pub source_block_size: Option<(usize, usize)>,
+    /// Keep an existing `{path}.msk` sidecar when overwriting a local GeoTIFF or COG.
+    ///
+    /// By default, overwriting an existing local GeoTIFF or COG removes `{path}.msk` once the new
+    /// file is in place, matching GDAL 3.13.3 so the old external mask does not hide the new
+    /// pixels. Set this (or call [`Self::keep_source_mask`] /
+    /// [`crate::LazyRaster::keep_source_mask`]) when `{path}.msk` is itself one of the inputs so a
+    /// write does not delete its own source.
+    pub keep_mask_sidecar: bool,
+}
+
+impl RasterWriteOptions {
+    /// Sets [`Self::keep_mask_sidecar`] when `{output}.msk` is one of `sources` (including when
+    /// reached through a VRT, symlink or hard link), so overwriting `output` does not delete its
+    /// own input.
+    pub fn keep_source_mask<S: AsRef<str>>(&mut self, output: &str, sources: &[S]) {
+        if self.keep_mask_sidecar {
+            return;
+        }
+        let mask = format!("{output}.msk");
+        if std::fs::symlink_metadata(&mask).is_err() {
+            return;
+        }
+        for source in sources {
+            let Ok(paths) = crate::ops::vrt::source_primary_input_paths(source.as_ref()) else {
+                continue;
+            };
+            if crate::ops::strips::overwrites(&mask, &paths) {
+                self.keep_mask_sidecar = true;
+                return;
+            }
+        }
+    }
 }
 
 /// Whether a GeoTIFF or COG is written as a BigTIFF: GDAL's `BIGTIFF` creation option, which
@@ -2657,6 +2689,15 @@ pub(crate) fn ensure_local_output_path(path: &std::path::Path) -> Result<()> {
     ensure_local_output(&path.to_string_lossy())
 }
 
+/// Removes the `.msk` sidecar a GeoTIFF or COG written over another left beside it: terrio writes
+/// a mask inside the file, and a sidecar of the old file would mask the new one (GDAL 3.13.3
+/// deletes the sidecars of a file it creates over, and leaves a `.msk` with no dataset beside it).
+/// Called once the new file is in place; a sidecar that cannot be removed is left, as GDAL leaves
+/// it.
+pub(crate) fn remove_stale_mask(path: &str) {
+    let _ = std::fs::remove_file(format!("{path}.msk"));
+}
+
 /// Writes `raster`, declaring `nodata`. `sidecar`: the band nodata the caller then writes to a
 /// GeoTIFF's `.aux.xml`; `None` when the sidecar already there is kept (see
 /// `TiffOptions::sparse_unless_sidecar_differs`).
@@ -2744,7 +2785,12 @@ fn write_raster_with_nodata(
             crate::drivers::gtiff_write::write(raster, remote.path(), &opts)?;
             return remote.send();
         }
-        return crate::drivers::gtiff_write::write(raster, path, &opts);
+        let existed = Path::new(path).exists();
+        return crate::drivers::gtiff_write::write(raster, path, &opts).map(|()| {
+            if existed && !options.keep_mask_sidecar {
+                remove_stale_mask(path);
+            }
+        });
     }
     options.check_written_by_tiff_writer(driver)?;
     // Complex samples: GeoTIFFs written above, and GDAL's HFA driver below.

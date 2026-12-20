@@ -800,6 +800,7 @@ fn convert(
                         options.source_block_size = terrio::LazyRaster::open_tiff(src).ok().flatten().and_then(|t| t.block_size());
                     }
                 }
+                options.keep_source_mask(dst, &[src]);
                 terrio::write_raster_dataset(&r, dst, &options)
             }
             Dataset::Vector(v) => {
@@ -1441,6 +1442,26 @@ pub(crate) fn input_lazy_raster(py: Python<'_>, src: &Bound<'_, PyAny>) -> PyRes
 /// The start of the names given to rasters in memory.
 const MEMORY_PREFIX: &str = "<terrio.Raster ";
 
+/// Marks `options` to keep `{dst}.msk` when it is one of the Python inputs `srcs` (each a path,
+/// lazy `Raster`, or sequence of them).
+pub(crate) fn keep_py_source_mask(options: &mut terrio::RasterWriteOptions, dst: &str, srcs: &[&Bound<'_, PyAny>]) {
+    for src in srcs {
+        if let Ok(Some(path)) = raster_path(src) {
+            options.keep_source_mask(dst, &[path]);
+        } else if let Ok(r) = src.cast::<PyRaster>() {
+            r.borrow().inner.keep_source_mask(options, dst);
+        } else if let Ok(items) = raster_items(src) {
+            for item in &items {
+                if let Ok(Some(path)) = raster_path(item) {
+                    options.keep_source_mask(dst, &[path]);
+                } else if let Ok(r) = item.cast::<PyRaster>() {
+                    r.borrow().inner.keep_source_mask(options, dst);
+                }
+            }
+        }
+    }
+}
+
 /// Writes an operation's output when a path is given, and wraps it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn finish_raster(
@@ -1453,8 +1474,25 @@ pub(crate) fn finish_raster(
     bigtiff: bool,
     creation_options: Option<std::collections::BTreeMap<String, String>>,
 ) -> PyResult<PyRaster> {
+    finish_raster_from(py, out, dst, format, compress, tile_size, bigtiff, creation_options, &[])
+}
+
+/// [`finish_raster`], keeping `{dst}.msk` when it is one of `sources`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_raster_from(
+    py: Python<'_>,
+    out: RasterDataset,
+    dst: Option<&str>,
+    format: Option<&str>,
+    compress: Option<String>,
+    tile_size: Option<u32>,
+    bigtiff: bool,
+    creation_options: Option<std::collections::BTreeMap<String, String>>,
+    sources: &[&Bound<'_, PyAny>],
+) -> PyResult<PyRaster> {
     if let Some(path) = dst {
-        let o = crate::raster::write_options_with_creation(format, compress, tile_size, bigtiff, creation_options)?;
+        let mut o = crate::raster::write_options_with_creation(format, compress, tile_size, bigtiff, creation_options)?;
+        keep_py_source_mask(&mut o, path, sources);
         crate::with_warnings(py, || terrio::write_raster_dataset(&out, path, &o))?;
     }
     Ok(PyRaster::from_dataset(out))
@@ -1863,7 +1901,7 @@ fn warp(
             let refs: Vec<&RasterDataset> = sources.iter().map(|(_, ds)| &**ds).collect();
             terrio::ops::warp::warp_onto(&refs, &o, &initial.raster.data)
         }))?;
-        return finish_raster(py, out, dst, format, compress, tile_size, bigtiff, creation_options);
+        return finish_raster_from(py, out, dst, format, compress, tile_size, bigtiff, creation_options, &[src, init]);
     }
     enum Input {
         File(Box<terrio::LazyRaster>),
@@ -2031,7 +2069,7 @@ fn warp(
         let mut refs = inputs.iter_mut().map(|r| r as &mut dyn terrio::ops::warp::WarpSource).collect::<Vec<_>>();
         terrio::ops::warp::warp_sources(&mut refs, &prepared)
     }))?;
-    finish_raster(py, out, dst, format, compress, tile_size, bigtiff, creation_options)
+    finish_raster_from(py, out, dst, format, compress, tile_size, bigtiff, creation_options, &[src])
 }
 
 /// Mosaics rasters into one, like `terrio mosaic` (GDAL's `gdalbuildvrt` then
@@ -2165,7 +2203,7 @@ fn mosaic(
             terrio::ops::mosaic::mosaic(&sources, &o)
         })
         .py()?;
-    finish_raster(py, out, dst, format, compress, tile_size, bigtiff, options).map(Some)
+    finish_raster_from(py, out, dst, format, compress, tile_size, bigtiff, options, &[srcs]).map(Some)
 }
 
 /// Whether `mosaic` and `translate` write `path` by strips, as their commands do, and return the

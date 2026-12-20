@@ -541,6 +541,7 @@ impl PipelineResult {
                         // An unreferenced output stays so; only pipeline outputs, so other writers
                         // that share `prepare_output_mask` (such as `palette`) keep theirs.
                         r.keep_unreferenced(&mut options, &spec.path);
+                        r.keep_source_mask(&mut options, &spec.path);
                         r.prepare_output_mask(&spec.path, &mut options, Window::full(r.width(), r.height()), None)?;
                         crate::vsi::only_new_objects(!spec.overwrite, || {
                             if options.mask.is_some() && options.driver == Some(RasterDriver::Cog) {

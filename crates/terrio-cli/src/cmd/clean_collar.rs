@@ -72,6 +72,7 @@ pub fn run(a: Args, clean_collar: bool) -> terrio::Result<()> {
     let ds = lazy.read()?;
     let collar = nearblack(&ds, &o)?;
     let mut options = a.out.options()?;
+    lazy.keep_source_mask(&mut options, &path);
     options.mask = collar.mask;
     super::quiet(|| terrio::write_raster_dataset(&collar.dataset, &path, &options))
 }

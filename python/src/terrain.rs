@@ -2,7 +2,7 @@
 //! arguments named after the command-line options.
 
 use crate::Detach;
-use crate::ops::{finish_raster, input_raster, raster_path};
+use crate::ops::{finish_raster, finish_raster_from, input_raster, raster_path};
 use crate::raster::PyRaster;
 use crate::{PyResultExt, invalid};
 use pyo3::prelude::*;
@@ -237,7 +237,7 @@ fn dem(
             (None, None) => unreachable!("checked"),
         })
         .py()?;
-    finish_raster(py, out, dst, format, compress, tile_size, bigtiff, creation_options)
+    finish_raster_from(py, out, dst, format, compress, tile_size, bigtiff, creation_options, &[src])
 }
 
 /// Evaluates band math over rasters, like `terrio calc` (GDAL's `gdal_calc.py`), with NumPy's
@@ -298,13 +298,17 @@ fn calc(
         Err(_) => calc.extract().map_err(|_| invalid("calc is an expression or a list of expressions"))?,
     };
     let mut named: Vec<(String, std::sync::Arc<RasterDataset>)> = Vec::new();
+    let mut source_objs: Vec<Bound<'_, PyAny>> = Vec::new();
     let mut bands: Vec<(String, usize)> = Vec::new();
     if let Some(inputs) = inputs {
         for (k, v) in inputs.iter() {
             let key: String = k.extract()?;
             match key.strip_suffix("_band") {
                 Some(name) if v.extract::<usize>().is_ok() => bands.push((name.to_string(), v.extract()?)),
-                _ => named.push((key, input_raster(py, &v)?)),
+                _ => {
+                    named.push((key, input_raster(py, &v)?));
+                    source_objs.push(v);
+                }
             }
         }
     }
@@ -351,7 +355,8 @@ fn calc(
             terrio::ops::calc::calc(&inputs, &o)
         })
         .py()?;
-    finish_raster(py, out, dst, format, compress, tile_size, bigtiff, options)
+    let source_refs: Vec<&Bound<'_, PyAny>> = source_objs.iter().collect();
+    finish_raster_from(py, out, dst, format, compress, tile_size, bigtiff, options, &source_refs)
 }
 
 /// Computes the distance from every pixel to the nearest target pixel, like `terrio proximity`
@@ -425,7 +430,7 @@ fn proximity(
     };
     let ds = input_raster(py, src)?;
     let out = py.detach_result(|| terrio::ops::proximity::proximity(&ds, &o)).py()?;
-    finish_raster(py, out, dst, format, compress, tile_size, bigtiff, options)
+    finish_raster_from(py, out, dst, format, compress, tile_size, bigtiff, options, &[src])
 }
 
 /// Merges raster areas smaller than a threshold into their largest neighbour, like
@@ -488,7 +493,11 @@ fn sieve(
             terrio::ops::sieve::sieve(&ds, &SieveOptions { band, threshold, eight_connected: connectedness == 8, mask })
         })
         .py()?;
-    finish_raster(py, out, dst, format, compress, tile_size, bigtiff, options)
+    let mut sources = vec![src];
+    if let Some(m) = mask.filter(|_| mask_ds.is_some()) {
+        sources.push(m);
+    }
+    finish_raster_from(py, out, dst, format, compress, tile_size, bigtiff, options, &sources)
 }
 
 /// Single-observer viewshed on a projected DEM.
@@ -541,7 +550,7 @@ fn viewshed(
     };
     let ds = input_raster(py, src)?;
     let out = py.detach_result(|| terrio::ops::viewshed::viewshed(&ds, &o)).py()?;
-    finish_raster(py, out, dst, format, compress, tile_size, bigtiff, options)
+    finish_raster_from(py, out, dst, format, compress, tile_size, bigtiff, options, &[src])
 }
 
 /// Fills raster holes using GDAL's four-quadrant interpolation.
@@ -607,7 +616,11 @@ fn fill_nodata(
     };
     let options = FillNodataOptions { band, mask: bytes.as_deref(), max_distance, interpolation: method, smoothing_iterations };
     let out = py.detach_result(|| terrio::ops::fill_nodata::fill_nodata(&ds, &options)).py()?;
-    finish_raster(py, out, dst, format, compress, tile_size, bigtiff, creation_options)
+    let mut sources = vec![src];
+    if let Some(m) = mask {
+        sources.push(m);
+    }
+    finish_raster_from(py, out, dst, format, compress, tile_size, bigtiff, creation_options, &sources)
 }
 
 /// Weighted Brovey pansharpening at the panchromatic resolution.
@@ -705,10 +718,10 @@ fn pansharpen(
             .py()?;
         return Ok(PyRaster::from_dataset(out));
     }
-    let pan = input_raster(py, pan)?;
+    let pan_ds = input_raster(py, pan)?;
     let datasets = crate::ops::input_rasters(py, spectral)?;
     let inputs =
         datasets.iter().flat_map(|(_, ds)| (1..=ds.raster.bands).map(move |band| SpectralBand { dataset: ds, band })).collect::<Vec<_>>();
-    let out = py.detach_result(|| terrio::ops::pansharpen::pansharpen(&pan, &inputs, &o)).py()?;
-    finish_raster(py, out, dst, format, compress, tile_size, bigtiff, creation_options)
+    let out = py.detach_result(|| terrio::ops::pansharpen::pansharpen(&pan_ds, &inputs, &o)).py()?;
+    finish_raster_from(py, out, dst, format, compress, tile_size, bigtiff, creation_options, &[pan, spectral])
 }

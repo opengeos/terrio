@@ -37,8 +37,8 @@ pub fn run(a: Args) -> terrio::Result<()> {
     let interpolation = Interpolation::parse(&a.interpolation)?;
     let mut input = open_lazy(&a.input)?;
     let (w, h) = (input.width(), input.height());
-    let mask = match a.mask {
-        Some(path) => Some(raster_mask(&open(&path)?, w, h)?),
+    let mask = match a.mask.as_deref() {
+        Some(path) => Some(raster_mask(&open(path)?, w, h)?),
         None => input.read_mask(terrio::Window::new(0, 0, w, h), None)?,
     };
     let ds = input.read()?;
@@ -49,5 +49,10 @@ pub fn run(a: Args) -> terrio::Result<()> {
         interpolation,
         smoothing_iterations: a.smoothing_iterations,
     };
-    a.out.write(&fill_nodata(&ds, &options)?, &a.output)
+    let mut write_options = a.out.options()?;
+    input.keep_source_mask(&mut write_options, &a.output);
+    if let Some(mask_path) = &a.mask {
+        write_options.keep_source_mask(&a.output, &[mask_path]);
+    }
+    terrio::write_raster_dataset(&fill_nodata(&ds, &options)?, &a.output, &write_options)
 }

@@ -162,7 +162,7 @@ pub fn run(a: Args) -> terrio::Result<()> {
     // Terrain products a strip at a time, without holding the DEM or the output whole.
     let colors = match (colors, product) {
         // The DEM read whole first when it is also the output.
-        (None, Some(product)) if same_file(input, output) => return a.out.write(&dem(&open(input)?, product, &o)?, output),
+        (None, Some(product)) if same_file(input, output) => return a.out.write_from(&dem(&open(input)?, product, &o)?, output, &[input]),
         (None, Some(product)) => {
             let mut src = open_lazy(input)?;
             return super::quiet(|| dem_to_path(&mut src, product, &o, output, &a.out.options()?)).map_err(cli_flag_names);
@@ -184,7 +184,7 @@ pub fn run(a: Args) -> terrio::Result<()> {
     if vrt {
         return color_relief_vrt(&ds, input, &map, &o, Some(output))?.write(output);
     }
-    a.out.write(&color_relief(&ds, &map, &o)?, output)
+    a.out.write_from(&color_relief(&ds, &map, &o)?, output, &[input])
 }
 
 /// The library's refusals of a memory budget under the CLI's flag name: `same_file` above compares

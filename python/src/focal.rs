@@ -1,7 +1,7 @@
 //! Focal statistics, collar cleaning and LUT enhancement: `neighbors`, `nearblack`,
 //! `clean_collar`, `enhance` and `enhance_luts`, with keyword arguments.
 
-use crate::ops::{finish_raster, input_raster, raster_path};
+use crate::ops::{finish_raster_from, input_raster, keep_py_source_mask, raster_path};
 use crate::raster::PyRaster;
 use crate::{Detach, PyResultExt, invalid};
 use pyo3::prelude::*;
@@ -95,7 +95,7 @@ fn neighbors(
     };
     let ds = input_raster(py, src)?;
     let out = py.detach_result(|| terrio::ops::neighbors::neighbors(&ds, &o)).py()?;
-    finish_raster(py, out, dst, format, compress, tile_size, bigtiff, options)
+    finish_raster_from(py, out, dst, format, compress, tile_size, bigtiff, options, &[src])
 }
 
 /// Runs a collar cleaning: `clean_collar` applies GDAL's clean-collar defaults (an input's alpha
@@ -160,11 +160,12 @@ fn collar(
     }
     let collar = py.detach_result(|| terrio::ops::nearblack::nearblack(&ds, &o)).py()?;
     let Some(mask) = collar.mask else {
-        return finish_raster(py, collar.dataset, dst, format, compress, tile_size, bigtiff, creation_options);
+        return finish_raster_from(py, collar.dataset, dst, format, compress, tile_size, bigtiff, creation_options, &[src]);
     };
     // A mask is kept by the file it is written to.
     let path = dst.expect("mask output requires dst, checked before processing");
     let mut options = crate::raster::write_options_with_creation(format, compress, tile_size, bigtiff, creation_options)?;
+    keep_py_source_mask(&mut options, path, &[src]);
     options.mask = Some(mask);
     crate::with_warnings(py, || terrio::write_raster_dataset(&collar.dataset, path, &options))?;
     Ok(PyRaster { inner: py.detach_result(|| terrio::open_raster_lazy(path)).py()? })
@@ -374,7 +375,7 @@ fn enhance(
     let tables = luts(py, src, &ds, equalize, config, src_scale, lut_bins)?;
     let o = EnhanceOptions { bins: lut_bins, output_type: terrio::ops::parse_data_type(ot).py()? };
     let out = py.detach_result(|| terrio::ops::enhance::enhance(&ds, &tables, &o)).py()?;
-    finish_raster(py, out, dst, format, compress, tile_size, bigtiff, options)
+    finish_raster_from(py, out, dst, format, compress, tile_size, bigtiff, options, &[src])
 }
 
 /// Computes histogram-equalization tables, as `gdalenhance -equalize -config FILE` writes them.

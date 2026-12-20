@@ -86,11 +86,9 @@ fn convert_retains_internal_and_sidecar_masks_and_selected_windows() {
         }
         // Replacing the source uses the whole-image fallback, which must retain validity too.
         run(d, &["convert", "source.tif", "source.tif", "-f", "COG", "--tile-size", "16"]);
-        // Drop the stale sidecar, so the mask read is the rewritten COG's own.
+        // The stale sidecar is removed with the rewrite, so the mask read is the rewritten COG's own.
         drop(input);
-        if external {
-            std::fs::remove_file(d.join("source.tif.msk")).unwrap();
-        }
+        assert!(!d.join("source.tif.msk").exists());
         let mut out = terrio::open_raster_lazy(d.join("source.tif").to_str().unwrap()).unwrap();
         assert!(out.has_mask());
         assert_eq!(out.read_mask(Window::full(65, 35), None).unwrap(), Some(mask));
@@ -235,11 +233,45 @@ fn translate_retains_internal_and_sidecar_masks_windows_and_resizing() {
         // Overwriting the source in place retains the mask without relying on a stale sidecar.
         run(d, &["translate", "source.tif", "source.tif", "--of", "COG", "--tile-size", "16"]);
         drop(input);
-        if external {
-            std::fs::remove_file(d.join("source.tif.msk")).unwrap();
-        }
+        assert!(!d.join("source.tif.msk").exists());
         let mut out = terrio::open_raster_lazy(d.join("source.tif").to_str().unwrap()).unwrap();
         assert!(out.has_mask());
         assert_eq!(out.read_mask(Window::full(65, 35), None).unwrap(), Some(mask));
     }
+}
+
+#[test]
+fn commands_keep_sidecar_when_it_is_a_source_and_resampled_mosaic_removes_stale_sidecar() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let write_tif = |name: &str, cols: usize, rows: usize, xres: f64, val: u8| {
+        let cfg = RasterConfig { cols, rows, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let r = Raster::from_data(cfg, vec![f64::from(val); cols * rows]).unwrap();
+        let mut ds = RasterDataset::with_driver(r, terrio::formats::RasterDriver::GTiff, false);
+        ds.set_geo_transform([0.0, xres, 0.0, 16.0, 0.0, -xres]);
+        ds.raster.crs.epsg = Some(32610);
+        let opts = RasterWriteOptions { driver: Some(terrio::formats::RasterDriver::GTiff), ..Default::default() };
+        terrio::write_raster_dataset(&ds, d.join(name).to_str().unwrap(), &opts).unwrap();
+    };
+    write_tif("o.tif", 16, 16, 1.0, 1);
+    write_tif("o.tif.msk", 16, 16, 1.0, 0);
+    write_tif("s.tif", 8, 8, 2.0, 9);
+
+    // Commands whose source is o.tif.msk must not delete o.tif.msk when writing o.tif.
+    run(d, &["translate", "o.tif.msk", "o.tif"]);
+    assert!(d.join("o.tif.msk").exists(), "translate must keep source .msk");
+    run(d, &["convert", "o.tif.msk", "o.tif"]);
+    assert!(d.join("o.tif.msk").exists(), "convert must keep source .msk");
+    run(d, &["calc", "--input", "A=o.tif.msk", "--calc", "A", "o.tif"]);
+    assert!(d.join("o.tif.msk").exists(), "calc must keep source .msk");
+    run(d, &["mosaic", "o.tif.msk", "s.tif", "o.tif"]);
+    assert!(d.join("o.tif.msk").exists(), "mosaic must keep source .msk");
+
+    // A resampled mosaic over an existing masked file removes the stale .msk.
+    write_tif("a.tif", 16, 16, 1.0, 5);
+    run(d, &["mosaic", "--resolution", "highest", "a.tif", "s.tif", "o.tif"]);
+    assert!(!d.join("o.tif.msk").exists(), "resampled mosaic removes stale .msk");
+    let mut out = terrio::open_raster_lazy(d.join("o.tif").to_str().unwrap()).unwrap();
+    assert!(!out.has_mask());
+    assert_eq!(out.read().unwrap().raster.data.to_f64_vec(), vec![9.0; 256]);
 }

@@ -162,10 +162,31 @@ impl CatalogInput {
         }
     }
     fn inputs(&self) -> Result<Vec<String>> {
+        self.collect_inputs(true)
+    }
+    fn primary_inputs(&self) -> Result<Vec<String>> {
+        self.collect_inputs(false)
+    }
+    fn collect_inputs(&self, include_sidecars: bool) -> Result<Vec<String>> {
         match &self.0 {
-            Input::Path(path) => crate::ops::vrt::source_input_paths(path),
-            Input::Raster(reader) => reader.input_paths(),
-            Input::Bytes(bytes, name) => virtual_bytes(bytes, name)?.map_or_else(|| Ok(Vec::new()), |reader| reader.input_paths()),
+            Input::Path(path) => {
+                if include_sidecars {
+                    crate::ops::vrt::source_input_paths(path)
+                } else {
+                    crate::ops::vrt::source_primary_input_paths(path)
+                }
+            }
+            Input::Raster(reader) => {
+                if include_sidecars {
+                    reader.input_paths()
+                } else {
+                    reader.primary_input_paths()
+                }
+            }
+            Input::Bytes(bytes, name) => virtual_bytes(bytes, name)?.map_or_else(
+                || Ok(Vec::new()),
+                |reader| if include_sidecars { reader.input_paths() } else { reader.primary_input_paths() },
+            ),
             Input::Failed { message, resource_refusal } => {
                 Err(if *resource_refusal { Error::ResourceLimit(message.clone()) } else { bad(message) })
             }
@@ -994,7 +1015,74 @@ pub(crate) fn open_lazy(path: &str) -> Option<Result<LazyRaster>> {
 }
 
 struct CatalogSource(std::sync::Mutex<RasterCatalog>);
+impl CatalogSource {
+    fn collect_inputs(&self, include_sidecars: bool) -> Result<Vec<String>> {
+        // The writer checks these before creating its destination, so overwriting a source
+        // tile uses a completed in-memory read instead of truncating a tile still needed.
+        let _inventory = crate::ops::vrt::SourceInventoryScope::enter();
+        let mut catalog = self.0.lock().map_err(|_| bad("catalog lock poisoned"))?;
+        if include_sidecars && let Some(paths) = &catalog.input_paths {
+            return Ok(paths.clone());
+        }
+        let mut paths = Vec::new();
+        let mut inventoried = HashSet::new();
+        if let Some(sources) = &catalog.memory {
+            for source in sources.values() {
+                if let Input::Path(path) = &source.0
+                    && !inventoried.insert(path.clone())
+                {
+                    continue;
+                }
+                paths.extend(if include_sidecars { source.inputs()? } else { source.primary_inputs()? });
+            }
+            if include_sidecars {
+                catalog.input_paths = Some(paths.clone());
+            }
+            return Ok(paths);
+        }
+        let field = catalog.schema.schema.field_index(catalog.options.location_field.as_deref().unwrap_or("location")).unwrap();
+        let mut add = |layer: &Layer| -> Result<()> {
+            for feature in &layer.features {
+                if let Some(location) = feature.attributes.get(field).and_then(FieldValue::as_str) {
+                    let path = if Path::new(location).is_absolute() || location.contains("://") || location.starts_with("/vsi") {
+                        location.into()
+                    } else {
+                        catalog.base.join(location).to_string_lossy().into_owned()
+                    };
+                    if inventoried.insert(path.clone()) {
+                        paths.extend(if include_sidecars {
+                            crate::ops::vrt::source_input_paths(&path)?
+                        } else {
+                            crate::ops::vrt::source_primary_input_paths(&path)?
+                        });
+                    }
+                }
+            }
+            Ok(())
+        };
+        match &catalog.index {
+            Index::Memory { layer, .. } => add(layer)?,
+            Index::File { path, layer, .. } => {
+                let readers =
+                    crate::stream::open_layers(path, &VectorOpenOptions { layers: vec![layer.clone()], ..Default::default() }, 4096)?;
+                for mut reader in readers {
+                    while let Some(chunk) = reader.read_chunk(4096)? {
+                        add(&chunk)?;
+                    }
+                }
+                paths.push(path.clone());
+            }
+        }
+        if include_sidecars {
+            catalog.input_paths = Some(paths.clone());
+        }
+        Ok(paths)
+    }
+}
 impl WindowSource for CatalogSource {
+    fn primary_input_paths(&self) -> Result<Vec<String>> {
+        self.collect_inputs(false)
+    }
     fn has_mask(&self) -> bool {
         true
     }
@@ -1026,58 +1114,7 @@ impl crate::cog::StreamedSource for CatalogSource {
         self.checked_inputs().unwrap_or_default()
     }
     fn checked_inputs(&self) -> Result<Vec<String>> {
-        // The writer checks these before creating its destination, so overwriting a source
-        // tile uses a completed in-memory read instead of truncating a tile still needed.
-        let _inventory = crate::ops::vrt::SourceInventoryScope::enter();
-        let mut catalog = self.0.lock().map_err(|_| bad("catalog lock poisoned"))?;
-        if let Some(paths) = &catalog.input_paths {
-            return Ok(paths.clone());
-        }
-        let mut paths = Vec::new();
-        let mut inventoried = HashSet::new();
-        if let Some(sources) = &catalog.memory {
-            for source in sources.values() {
-                if let Input::Path(path) = &source.0
-                    && !inventoried.insert(path.clone())
-                {
-                    continue;
-                }
-                paths.extend(source.inputs()?);
-            }
-            catalog.input_paths = Some(paths.clone());
-            return Ok(paths);
-        }
-        let field = catalog.schema.schema.field_index(catalog.options.location_field.as_deref().unwrap_or("location")).unwrap();
-        let mut add = |layer: &Layer| -> Result<()> {
-            for feature in &layer.features {
-                if let Some(location) = feature.attributes.get(field).and_then(FieldValue::as_str) {
-                    let path = if Path::new(location).is_absolute() || location.contains("://") || location.starts_with("/vsi") {
-                        location.into()
-                    } else {
-                        catalog.base.join(location).to_string_lossy().into_owned()
-                    };
-                    if inventoried.insert(path.clone()) {
-                        paths.extend(crate::ops::vrt::source_input_paths(&path)?);
-                    }
-                }
-            }
-            Ok(())
-        };
-        match &catalog.index {
-            Index::Memory { layer, .. } => add(layer)?,
-            Index::File { path, layer, .. } => {
-                let readers =
-                    crate::stream::open_layers(path, &VectorOpenOptions { layers: vec![layer.clone()], ..Default::default() }, 4096)?;
-                for mut reader in readers {
-                    while let Some(chunk) = reader.read_chunk(4096)? {
-                        add(&chunk)?;
-                    }
-                }
-                paths.push(path.clone());
-            }
-        }
-        catalog.input_paths = Some(paths.clone());
-        Ok(paths)
+        self.collect_inputs(true)
     }
     fn read_rows(&self, window: Window, bands: &[usize]) -> Result<RasterData> {
         Ok(self.0.lock().map_err(|_| bad("catalog lock poisoned"))?.read_window(window, bands)?.raster.data)

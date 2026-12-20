@@ -61,5 +61,5 @@ pub fn run(a: Args) -> terrio::Result<()> {
         output_type: parse_data_type(&a.ot)?,
     };
     let ds = open(&a.input)?;
-    a.out.write(&proximity(&ds, &o)?, &a.output)
+    a.out.write_from(&proximity(&ds, &o)?, &a.output, &[&a.input])
 }
