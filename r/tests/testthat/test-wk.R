@@ -1,0 +1,90 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+# SPDX-License-Identifier: MIT
+
+test_that("wk::as_wkb() keeps each feature's coordinates, order and CRS", {
+  skip_if_not_installed("wk")
+  v <- tr_vector(c("POINT (-99.13 19.43)", "LINESTRING (0 0, 1 2)", "POINT (10 20)"),
+                 crs = "EPSG:4326")
+  w <- wk::as_wkb(v)
+  expect_s3_class(w, "wk_wkb")
+  expect_identical(length(w), 3L)
+  expect_identical(
+    as.character(wk::as_wkt(w)),
+    c("POINT (-99.13 19.43)", "LINESTRING (0 0, 1 2)", "POINT (10 20)")
+  )
+  expect_identical(tr_crs(as_terrio(w))$epsg, 4326L)
+})
+
+test_that("wk functions built on wk_handle() read a terrio_vect directly", {
+  skip_if_not_installed("wk")
+  v <- tr_vector(c("POINT (1 2)", "POINT (3 5)"), crs = "EPSG:3857")
+  coords <- wk::wk_coords(v)
+  expect_identical(coords$x, c(1, 3))
+  expect_identical(coords$y, c(2, 5))
+  bb <- unclass(wk::wk_bbox(v))
+  expect_identical(c(bb$xmin, bb$ymin, bb$xmax, bb$ymax), c(1, 2, 3, 5))
+  expect_false(is.null(wk::wk_crs(v)))
+})
+
+test_that("a layer without a CRS gives wk no CRS", {
+  skip_if_not_installed("wk")
+  v <- tr_vector("POINT (1 2)")
+  expect_null(wk::wk_crs(v))
+  expect_null(wk::wk_crs(wk::as_wkb(v)))
+})
+
+test_that("as_terrio() reads wkb, wkt and xy vectors with their coordinates and CRS", {
+  skip_if_not_installed("wk")
+  from_wkt <- as_terrio(wk::wkt(c("POINT (1 2)", "POINT (3 4)"), crs = "EPSG:4326"))
+  expect_s3_class(from_wkt, "terrio_vect")
+  expect_identical(dim(from_wkt)[1L], 2L)
+  expect_identical(tr_crs(from_wkt)$epsg, 4326L)
+  expect_identical(as.character(wk::as_wkt(from_wkt)), c("POINT (1 2)", "POINT (3 4)"))
+
+  from_xy <- as_terrio(wk::xy(c(10, 30), c(20, 40)))
+  expect_identical(wk::wk_coords(from_xy)$x, c(10, 30))
+  expect_identical(wk::wk_coords(from_xy)$y, c(20, 40))
+  expect_true(isTRUE(tr_crs(from_xy)$is_empty))
+
+  from_wkb <- as_terrio(wk::as_wkb(wk::wkt("LINESTRING (0 0, 5 5)")))
+  expect_identical(as.character(wk::as_wkt(from_wkb)), "LINESTRING (0 0, 5 5)")
+})
+
+test_that("tr_vector() and tr_clip() accept wk vectors preserving and overriding CRS", {
+  skip_if_not_installed("wk")
+  wkt_in <- wk::wkt(c("POINT (1 2)", "POINT (3 4)"), crs = "EPSG:4326")
+  v <- tr_vector(wkt_in)
+  expect_s3_class(v, "terrio_vect")
+  expect_identical(tr_crs(v)$epsg, 4326L)
+
+  v_override <- tr_vector(wk::xy(10, 20, crs = "EPSG:4326"), crs = "EPSG:3857")
+  expect_identical(tr_crs(v_override)$epsg, 3857L)
+
+  r <- tr_raster(matrix(seq_len(100), 10, 10, byrow = TRUE),
+                 ext = c(xmin = 0, ymin = 0, xmax = 10, ymax = 10),
+                 crs = "EPSG:4326")
+  wk_poly <- wk::wkt("POLYGON ((2 2, 8 2, 8 8, 2 8, 2 2))", crs = "EPSG:4326")
+  rc <- tr_clip(r, wk_poly, mask = TRUE)
+  expect_identical(dim(rc), c(6L, 6L, 1L))
+})
+
+test_that("a custom PROJ CRS without an authority code still reaches wk_crs()", {
+  skip_if_not_installed("wk")
+  v <- tr_vector("POINT (500000 4100000)", crs = "+proj=utm +zone=33 +datum=WGS84 +type=crs")
+  crs_out <- wk::wk_crs(v)
+  expect_type(crs_out, "character")
+  expect_true(nzchar(crs_out))
+  expect_false(is.null(wk::wk_crs(wk::as_wkb(v))))
+})
+
+test_that("missing geometries stay missing and aligned through wk", {
+  skip_if_not_installed("wk")
+  v <- tr_vector(c(NA_character_, "POINT (1 2)"), attrs = data.frame(id = 1:2))
+  w <- wk::as_wkb(v)
+  expect_identical(is.na(w), c(TRUE, FALSE))
+  expect_identical(as.character(wk::as_wkt(w))[2L], "POINT (1 2)")
+
+  back <- as_terrio(w)
+  expect_identical(dim(back)[1L], 2L)
+  expect_identical(is.na(wk::as_wkb(back)), c(TRUE, FALSE))
+})

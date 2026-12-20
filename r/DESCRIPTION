@@ -37,7 +37,8 @@ Suggests:
     jsonlite,
     sf,
     terra (>= 1.7-46),
-    testthat (>= 3.1.7)
+    testthat (>= 3.1.7),
+    wk (>= 0.6.0)
 SystemRequirements: Cargo (Rust's package manager), rustc (>= 1.90.0)
 Encoding: UTF-8
 Language: en-US
