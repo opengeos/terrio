@@ -56,6 +56,18 @@ impl ClipRegion {
         })
     }
 
+    /// The rectangle `(min_x, min_y, max_x, max_y)` outside which no feature of the input can reach
+    /// the region, to read only the features near it (`VectorOpenOptions::spatial_filter`). `None`
+    /// when the region has a CRS of its own, as the input's is not known before it is read, or is
+    /// empty. A feature left out of the read is also left out of the clip, except that an invalid
+    /// one is no longer refused.
+    pub fn input_filter(&self) -> Option<(f64, f64, f64, f64)> {
+        if self.crs.is_some() {
+            return None;
+        }
+        self.geometry.bbox().map(|b| (b.min_x, b.min_y, b.max_x, b.max_y))
+    }
+
     /// Reads a polygon/multipolygon as WKT or GeoJSON. GeoJSON defaults to EPSG:4326,
     /// including a legacy embedded CRS when present; WKT defaults to the input layer's CRS.
     pub fn parse(text: &str, crs: Option<SpatialRef>) -> Result<Self> {
@@ -919,6 +931,17 @@ mod tests {
     }
     fn bbox() -> ClipRegion {
         ClipRegion::bbox([0., 0., 2., 2.], None).unwrap()
+    }
+    /// The input's read is limited to the region's bounds only where they are in the input's CRS and the
+    /// region is not empty.
+    #[test]
+    fn input_filter_is_the_bounds_of_a_region_in_the_inputs_crs() {
+        assert_eq!(bbox().input_filter(), Some((0., 0., 2., 2.)));
+        let triangle = ClipRegion::parse("POLYGON ((0 0,4 0,1 3,0 0))", None).unwrap();
+        assert_eq!(triangle.input_filter(), Some((0., 0., 4., 3.)));
+        let own_crs = ClipRegion::bbox([0., 0., 2., 2.], Some(SpatialRef::parse("EPSG:3857").unwrap())).unwrap();
+        assert_eq!(own_crs.input_filter(), None);
+        assert_eq!(ClipRegion { geometry: Geometry::MultiPolygon(vec![]), crs: None }.input_filter(), None);
     }
     /// A layer declared with any type keeps its clipped features. Curves become straight segments, and
     /// the declared type the straight one, which a GeoPackage can keep.
