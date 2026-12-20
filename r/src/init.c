@@ -329,6 +329,11 @@ SEXP savvy_TrVect_to_bytes__impl(SEXP self__, SEXP c_arg__filename, SEXP c_arg__
     return handle_result(res);
 }
 
+SEXP savvy_TrVect_to_crs__impl(SEXP self__, SEXP c_arg__crs) {
+    SEXP res = savvy_TrVect_to_crs__ffi(self__, c_arg__crs);
+    return handle_result(res);
+}
+
 SEXP savvy_TrVect_with_active_layer__impl(SEXP self__, SEXP c_arg__layer) {
     SEXP res = savvy_TrVect_with_active_layer__ffi(self__, c_arg__layer);
     return handle_result(res);
@@ -413,6 +418,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"savvy_TrVect_subset_cols__impl", (DL_FUNC) &savvy_TrVect_subset_cols__impl, 2},
     {"savvy_TrVect_subset_rows__impl", (DL_FUNC) &savvy_TrVect_subset_rows__impl, 2},
     {"savvy_TrVect_to_bytes__impl", (DL_FUNC) &savvy_TrVect_to_bytes__impl, 6},
+    {"savvy_TrVect_to_crs__impl", (DL_FUNC) &savvy_TrVect_to_crs__impl, 2},
     {"savvy_TrVect_with_active_layer__impl", (DL_FUNC) &savvy_TrVect_with_active_layer__impl, 2},
     {"savvy_TrVect_with_crs__impl", (DL_FUNC) &savvy_TrVect_with_crs__impl, 2},
     {"savvy_TrVect_wkb_list__impl", (DL_FUNC) &savvy_TrVect_wkb_list__impl, 1},

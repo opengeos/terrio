@@ -60,6 +60,7 @@ SEXP savvy_TrVect_open_path__ffi(SEXP c_arg__path, SEXP c_arg__layer, SEXP c_arg
 SEXP savvy_TrVect_subset_cols__ffi(SEXP self__, SEXP c_arg__indices);
 SEXP savvy_TrVect_subset_rows__ffi(SEXP self__, SEXP c_arg__indices_1based);
 SEXP savvy_TrVect_to_bytes__ffi(SEXP self__, SEXP c_arg__filename, SEXP c_arg__driver, SEXP c_arg__co_keys, SEXP c_arg__co_vals, SEXP c_arg__all_layers);
+SEXP savvy_TrVect_to_crs__ffi(SEXP self__, SEXP c_arg__crs);
 SEXP savvy_TrVect_with_active_layer__ffi(SEXP self__, SEXP c_arg__layer);
 SEXP savvy_TrVect_with_crs__ffi(SEXP self__, SEXP c_arg__crs);
 SEXP savvy_TrVect_wkb_list__ffi(SEXP self__);
