@@ -221,83 +221,93 @@ tr_transform_points <- function(x, src_crs, dst_crs) {
 
 #' Zonal Statistics
 #'
-#' Computes statistics of a raster over polygon zones, as `terrio zonal-stats`
-#' and Python's `terrio.zonal_stats()` do. By default a pixel belongs to a zone
-#' when its center is inside the polygon.
+#' Summarizes bands of one or more rasters over polygon zones, as `terrio
+#' zonal-stats` and Python's `terrio.zonal_stats()` do. By default a pixel
+#' belongs to a zone when its center is inside the polygon (GDAL's rule); see
+#' `all_touched` and `fractional`. Rasters are read lazily, by block.
 #'
-#' @param x Polygon zones (`terrio_vect`, `sf`, `SpatVector`, 'wk' vector, or WKT/GeoJSON
+#' @param zones Polygon zones (`terrio_vect`, `sf`, `SpatVector`, 'wk' vector, or WKT/GeoJSON
 #'   string).
-#' @param y A `terrio_rast`.
+#' @param rasters A `terrio_rast`, or a list of them.
+#' @param bands Integer vector of band numbers (from 1) to summarize in each
+#'   raster. `NULL` (default) is band 1.
+#' @param prefixes Character vector with one field prefix per raster. `NULL`
+#'   (default) is `"raster1"`, `"raster2"`, ... Fields are named
+#'   `PREFIX_bN_STATISTIC`, for example `raster1_b1_mean`.
 #' @param stats Character vector of statistics: `"count"`, `"min"`, `"max"`,
 #'   `"mean"`, `"sum"`, `"stddev"` (population), `"variance"`, `"cv"`,
 #'   `"median"`, `"quantile_P"` (P from 0 to 100), `"mode"`, `"minority"`,
 #'   `"variety"`, `"valid_fraction"` (the share of the zone covered by valid
 #'   pixels), `"frac_V"` (the share of the zone equal to the value V, such as
 #'   `"frac_41"`), and with `weights`, `"weighted_mean"`, `"weighted_sum"` and
-#'   `"weighted_stddev"`.
+#'   `"weighted_stddev"`. `NULL` (default) is count, min, max, mean, sum and
+#'   stddev.
 #' @param all_touched Logical; include every pixel the polygon touches.
+#' @param dst_crs Optional CRS (`"EPSG:4326"`, WKT, PROJ or PROJJSON) to
+#'   reproject the output geometries to after the analysis.
+#' @param decimal_places Optional non-negative integer; round the new statistic
+#'   fields to this many decimals.
+#' @param layer Optional name of the layer of `zones` to use.
 #' @param fractional Logical; weight pixels by the fraction of the cell the
 #'   polygon covers. Cannot be combined with `all_touched`.
-#' @param weights Optional `terrio_rast` of per-pixel weights, aligned to `y`,
-#'   for the weighted statistics.
-#' @param bind Logical; when `TRUE`, return the zone attributes as well as the
-#'   statistic columns. 64-bit integer attributes outside `[-2^53, 2^53]`
-#'   return `bit64::integer64` if optional 'bit64' is installed (or lossless
-#'   `character` when 'bit64' is absent, when `options(terrio.use_bit64 = FALSE)`
-#'   is set, or when a column contains `-2^63`, which 'bit64' reserves for
-#'   `NA_integer64_`).
-#' @return A `data.frame` with one row per polygon zone.
+#' @param weights Optional `terrio_rast` of per-pixel weights on the same grid
+#'   as `rasters`, for the weighted statistics.
+#' @param weight_band Band of `weights` to use (from 1).
+#' @return A `terrio_vect`: the zones with one field per raster, band and
+#'   statistic, named as core names them.
 #' @export
 #' @examples
 #' r <- tr_raster(matrix(seq_len(16), 4, 4, byrow = TRUE),
 #'              ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4), crs = "EPSG:4326")
 #' z <- tr_vector("POLYGON ((0.5 0.5, 3.5 0.5, 3.5 3.5, 0.5 3.5, 0.5 0.5))",
 #'              crs = "EPSG:4326")
-#' tr_zonal_stats(z, r, stats = c("mean", "min", "max", "quantile_50"), fractional = TRUE)
+#' as.data.frame(tr_zonal_stats(z, r, stats = c("mean", "min", "max", "quantile_50"), fractional = TRUE))
 tr_zonal_stats <- function(
-    x,
-    y,
-    stats = c("count", "min", "max", "mean", "sum", "stddev"),
+    zones,
+    rasters,
+    bands = NULL,
+    prefixes = NULL,
+    stats = NULL,
     all_touched = FALSE,
+    dst_crs = NULL,
+    decimal_places = NULL,
+    layer = NULL,
     fractional = FALSE,
     weights = NULL,
-    bind = FALSE) {
-  zones <- if (inherits(x, "terrio_vect")) x else tr_vector(x)
-  orig_cols <- names(zones)
-  stats <- as.character(stats)
-  use_b64 <- .use_bit64()
-  lst <- .with_rast_io(y, function(rh) {
-    if (is.null(weights)) {
-      tr_zonal_impl(rh, .vect_handle(zones), stats, isTRUE(fractional), isTRUE(all_touched), use_b64)
-    } else {
-      .with_rast_io(weights, function(wh) {
-        tr_zonal_weighted_impl(rh, .vect_handle(zones), wh, stats, isTRUE(fractional), isTRUE(all_touched), use_b64)
-      })
-    }
-  })
-  df <- as.data.frame(lst, stringsAsFactors = FALSE, check.names = FALSE)
-  n_orig <- length(orig_cols)
-  if (!isTRUE(bind) && n_orig > 0L && ncol(df) > n_orig) {
-    df <- df[, seq.int(n_orig + 1L, ncol(df)), drop = FALSE]
+    weight_band = 1L) {
+  zones <- if (inherits(zones, "terrio_vect")) zones else tr_vector(zones)
+  if (inherits(rasters, "terrio_rast")) rasters <- list(rasters)
+  if (!is.list(rasters) || length(rasters) == 0L || !all(vapply(rasters, inherits, logical(1), "terrio_rast"))) {
+    stop("`rasters` must be a `terrio_rast` or a list of them.", call. = FALSE)
   }
-  if (isTRUE(bind) && n_orig > 0L && ncol(df) > n_orig) {
-    stat_idx <- seq.int(n_orig + 1L, ncol(df))
-    stat_nms <- sub("^__z__?", "", colnames(df)[stat_idx])
-    clash <- intersect(stat_nms, orig_cols)
-    if (length(clash) > 0L) {
-      stop(
-        sprintf(
-          "`bind = TRUE` would give statistic column(s) %s the name of an attribute; rename the attribute or use `bind = FALSE`.",
-          paste0("'", clash, "'", collapse = ", ")
-        ),
-        call. = FALSE
-      )
-    }
-    colnames(df)[stat_idx] <- stat_nms
-  } else {
-    colnames(df) <- sub("^__z__?", "", colnames(df))
+  bands <- if (is.null(bands)) 1L else as.integer(bands)
+  if (anyNA(bands) || length(bands) == 0L || any(bands < 1L)) {
+    stop("`bands` must be integers >= 1.", call. = FALSE)
   }
-  df
+  prefixes <- if (is.null(prefixes)) paste0("raster", seq_along(rasters)) else as.character(prefixes)
+  if (length(prefixes) != length(rasters)) {
+    stop("give one prefix per raster, or omit prefixes", call. = FALSE)
+  }
+  if (!is.null(decimal_places) && (!is.numeric(decimal_places) || length(decimal_places) != 1L || is.na(decimal_places) || decimal_places < 0)) {
+    stop("`decimal_places` must be a non-negative integer.", call. = FALSE)
+  }
+  plan <- TrZonalPlan$new()
+  for (i in seq_along(rasters)) {
+    plan$add(.rast_handle(rasters[[i]]), bands, prefixes[[i]])
+  }
+  wh <- if (is.null(weights)) NULL else .rast_handle(weights)
+  h <- plan$run(
+    .vect_handle(zones),
+    if (is.null(layer)) "" else as.character(layer)[1L],
+    if (is.null(stats)) character() else as.character(stats),
+    isTRUE(all_touched),
+    if (is.null(dst_crs)) "" else as.character(dst_crs)[1L],
+    if (is.null(decimal_places)) -1L else as.integer(decimal_places),
+    isTRUE(fractional),
+    as.integer(weight_band)[1L],
+    wh
+  )
+  .new_terrio_vect(h)
 }
 
 

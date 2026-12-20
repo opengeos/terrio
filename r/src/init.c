@@ -194,16 +194,6 @@ SEXP savvy_tr_warp_impl__impl(SEXP c_arg__r, SEXP c_arg__dst_crs, SEXP c_arg__sr
     return handle_result(res);
 }
 
-SEXP savvy_tr_zonal_impl__impl(SEXP c_arg__r, SEXP c_arg__zones, SEXP c_arg__stats, SEXP c_arg__fractional, SEXP c_arg__all_touched, SEXP c_arg__use_bit64) {
-    SEXP res = savvy_tr_zonal_impl__ffi(c_arg__r, c_arg__zones, c_arg__stats, c_arg__fractional, c_arg__all_touched, c_arg__use_bit64);
-    return handle_result(res);
-}
-
-SEXP savvy_tr_zonal_weighted_impl__impl(SEXP c_arg__r, SEXP c_arg__zones, SEXP c_arg__weights, SEXP c_arg__stats, SEXP c_arg__fractional, SEXP c_arg__all_touched, SEXP c_arg__use_bit64) {
-    SEXP res = savvy_tr_zonal_weighted_impl__ffi(c_arg__r, c_arg__zones, c_arg__weights, c_arg__stats, c_arg__fractional, c_arg__all_touched, c_arg__use_bit64);
-    return handle_result(res);
-}
-
 SEXP savvy_TrMdim_array__impl(SEXP self__, SEXP c_arg__name) {
     SEXP res = savvy_TrMdim_array__ffi(self__, c_arg__name);
     return handle_result(res);
@@ -549,6 +539,21 @@ SEXP savvy_TrVect_write_path__impl(SEXP self__, SEXP c_arg__path, SEXP c_arg__dr
     return handle_result(res);
 }
 
+SEXP savvy_TrZonalPlan_add__impl(SEXP self__, SEXP c_arg__r, SEXP c_arg__bands, SEXP c_arg__prefix) {
+    SEXP res = savvy_TrZonalPlan_add__ffi(self__, c_arg__r, c_arg__bands, c_arg__prefix);
+    return handle_result(res);
+}
+
+SEXP savvy_TrZonalPlan_new__impl(void) {
+    SEXP res = savvy_TrZonalPlan_new__ffi();
+    return handle_result(res);
+}
+
+SEXP savvy_TrZonalPlan_run__impl(SEXP self__, SEXP c_arg__zones, SEXP c_arg__layer, SEXP c_arg__stats, SEXP c_arg__all_touched, SEXP c_arg__dst_crs, SEXP c_arg__decimal_places, SEXP c_arg__fractional, SEXP c_arg__weight_band, SEXP c_arg__weights) {
+    SEXP res = savvy_TrZonalPlan_run__ffi(self__, c_arg__zones, c_arg__layer, c_arg__stats, c_arg__all_touched, c_arg__dst_crs, c_arg__decimal_places, c_arg__fractional, c_arg__weight_band, c_arg__weights);
+    return handle_result(res);
+}
+
 
 static const R_CallMethodDef CallEntries[] = {
     {"savvy_tr_clear_http_cache_impl__impl", (DL_FUNC) &savvy_tr_clear_http_cache_impl__impl, 0},
@@ -581,8 +586,6 @@ static const R_CallMethodDef CallEntries[] = {
     {"savvy_tr_vect_to_arrow_stream_impl__impl", (DL_FUNC) &savvy_tr_vect_to_arrow_stream_impl__impl, 6},
     {"savvy_tr_version_impl__impl", (DL_FUNC) &savvy_tr_version_impl__impl, 0},
     {"savvy_tr_warp_impl__impl", (DL_FUNC) &savvy_tr_warp_impl__impl, 10},
-    {"savvy_tr_zonal_impl__impl", (DL_FUNC) &savvy_tr_zonal_impl__impl, 6},
-    {"savvy_tr_zonal_weighted_impl__impl", (DL_FUNC) &savvy_tr_zonal_weighted_impl__impl, 7},
     {"savvy_TrMdim_array__impl", (DL_FUNC) &savvy_TrMdim_array__impl, 2},
     {"savvy_TrMdim_array_paths__impl", (DL_FUNC) &savvy_TrMdim_array_paths__impl, 1},
     {"savvy_TrMdim_group_paths__impl", (DL_FUNC) &savvy_TrMdim_group_paths__impl, 1},
@@ -652,6 +655,9 @@ static const R_CallMethodDef CallEntries[] = {
     {"savvy_TrVect_wkb_list__impl", (DL_FUNC) &savvy_TrVect_wkb_list__impl, 1},
     {"savvy_TrVect_wkt_vec__impl", (DL_FUNC) &savvy_TrVect_wkt_vec__impl, 1},
     {"savvy_TrVect_write_path__impl", (DL_FUNC) &savvy_TrVect_write_path__impl, 6},
+    {"savvy_TrZonalPlan_add__impl", (DL_FUNC) &savvy_TrZonalPlan_add__impl, 4},
+    {"savvy_TrZonalPlan_new__impl", (DL_FUNC) &savvy_TrZonalPlan_new__impl, 0},
+    {"savvy_TrZonalPlan_run__impl", (DL_FUNC) &savvy_TrZonalPlan_run__impl, 10},
     {NULL, NULL, 0}
 };
 

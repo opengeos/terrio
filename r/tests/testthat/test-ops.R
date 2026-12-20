@@ -123,27 +123,72 @@ test_that("tr_clip(mask = TRUE) (gdalwarp -cutline -crop_to_cutline) and all 6 t
   }
 })
 
-test_that("tr_zonal computes exact fractional pixel-area coverage reductions", {
-  r <- tr_raster(matrix(c(10, 30, 20, 40), nrow = 2, ncol = 2, byrow = TRUE),
-               ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:3857")
-  zone <- tr_vector("POLYGON ((0 1, 1.5 1, 1.5 2, 0 2, 0 1))", crs = "EPSG:3857")
-  zres <- tr_zonal_stats(zone, r, stats = c("mean", "sum", "min", "max", "quantile_50"), fractional = TRUE)
-  expect_equal(zres$mean, (1.0 * 10 + 0.5 * 30) / 1.5, tolerance = 1e-6)
-  expect_equal(zres$sum, 1.0 * 10 + 0.5 * 30, tolerance = 1e-6)
-  expect_equal(zres$min, 10)
-  expect_equal(zres$max, 30)
+zonal_fixture <- function() {
+  list(
+    r = tr_raster(matrix(c(10, 30, 20, 40), nrow = 2, ncol = 2, byrow = TRUE),
+                  ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:3857"),
+    zone = tr_vector("POLYGON ((0 1, 1.5 1, 1.5 2, 0 2, 0 1))", crs = "EPSG:3857")
+  )
+}
+
+test_that("tr_zonal_stats computes exact fractional pixel-area coverage reductions", {
+  f <- zonal_fixture()
+  zres <- as.data.frame(tr_zonal_stats(f$zone, f$r, stats = c("mean", "sum", "min", "max", "quantile_50"), fractional = TRUE))
+  expect_equal(zres$raster1_b1_mean, (1.0 * 10 + 0.5 * 30) / 1.5, tolerance = 1e-6)
+  expect_equal(zres$raster1_b1_sum, 1.0 * 10 + 0.5 * 30, tolerance = 1e-6)
+  expect_equal(zres$raster1_b1_min, 10)
+  expect_equal(zres$raster1_b1_max, 30)
 })
 
-test_that("bind = TRUE refuses a statistic named like an attribute", {
-  r <- tr_raster(matrix(c(10, 30, 20, 40), nrow = 2, ncol = 2, byrow = TRUE),
-               ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:3857")
-  zone <- tr_vector("POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))", crs = "EPSG:3857",
-                  attrs = data.frame(id = 1L, mean = -1))
-  expect_error(tr_zonal_stats(zone, r, stats = "mean", bind = TRUE), "'mean'")
-  zb <- tr_zonal_stats(zone, r, stats = c("sum", "max"), bind = TRUE)
-  expect_identical(names(zb), c("id", "mean", "sum", "max"))
-  expect_equal(zb$mean, -1)
-  expect_equal(zb$sum, 100)
+test_that("tr_zonal_stats returns a terrio_vect with the zone attributes and core's field names", {
+  r <- zonal_fixture()$r
+  zone <- tr_vector("POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))", crs = "EPSG:3857", attrs = data.frame(id = 1L, mean = -1))
+  z <- tr_zonal_stats(zone, r)
+  expect_s3_class(z, "terrio_vect")
+  expect_identical(names(z), c("id", "mean", paste0("raster1_b1_", c("count", "min", "max", "mean", "sum", "stddev"))))
+  df <- as.data.frame(z)
+  expect_equal(df$raster1_b1_sum, 100)
+  expect_equal(df$mean, -1)
+})
+
+test_that("tr_zonal_stats names fields after prefixes for a list of rasters and each requested band", {
+  f <- zonal_fixture()
+  r2 <- tr_raster(array(c(1, 2, 3, 4, 5, 6, 7, 8), c(2, 2, 2)), ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:3857")
+  z <- tr_zonal_stats(f$zone, list(f$r, r2), prefixes = c("a", "b"), bands = 1L, stats = "max")
+  expect_identical(names(z), c("a_b1_max", "b_b1_max"))
+  z2 <- tr_zonal_stats(f$zone, r2, bands = 1:2, stats = "sum")
+  expect_identical(names(z2), c("raster1_b1_sum", "raster1_b2_sum"))
+  expect_error(tr_zonal_stats(f$zone, list(f$r, r2), prefixes = "a"), "one prefix per raster")
+  expect_error(tr_zonal_stats(f$zone, f$r, prefixes = " "), "prefixes cannot be empty")
+  expect_error(tr_zonal_stats(f$zone, f$r, bands = 0L), "bands")
+})
+
+test_that("tr_zonal_stats rounds statistics to decimal_places", {
+  r <- tr_raster(matrix(c(1, 2, 2, 2), 2, 2), ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:3857")
+  zone <- tr_vector("POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))", crs = "EPSG:3857")
+  z <- as.data.frame(tr_zonal_stats(zone, r, stats = "mean", decimal_places = 1L))
+  expect_equal(z$raster1_b1_mean, 1.8)
+})
+
+test_that("tr_zonal_stats weighted statistics use weights and weight_band", {
+  f <- zonal_fixture()
+  w <- tr_raster(array(c(1, 1, 1, 1, 3, 1, 1, 1), c(2, 2, 2)), ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:3857")
+  z1 <- as.data.frame(tr_zonal_stats(f$zone, f$r, stats = "weighted_mean", weights = w, weight_band = 1L))
+  z2 <- as.data.frame(tr_zonal_stats(f$zone, f$r, stats = "weighted_mean", weights = w, weight_band = 2L))
+  expect_equal(z1$raster1_b1_weighted_mean, 20, tolerance = 1e-6)
+  expect_equal(z2$raster1_b1_weighted_mean, (10 * 3 + 30 * 1) / 4, tolerance = 1e-6)
+  expect_error(tr_zonal_stats(f$zone, f$r, stats = "weighted_mean", weights = w, weight_band = 3L))
+})
+
+test_that("tr_zonal_stats reprojects output geometries to dst_crs", {
+  f <- zonal_fixture()
+  z <- tr_zonal_stats(f$zone, f$r, stats = "sum", dst_crs = "EPSG:4326")
+  expect_true(all(abs(unname(tr_bounds(z))) < 1))
+})
+
+test_that("tr_zonal_stats uses the named layer of the zones", {
+  f <- zonal_fixture()
+  expect_error(tr_zonal_stats(f$zone, f$r, layer = "no_such_layer"), "not found")
 })
 
 test_that("an unknown vector creation option is an error and writes nothing", {
@@ -304,11 +349,11 @@ test_that("geom_cols must name columns, numeric coordinates stay exact, cog with
   expect_error(tr_write(r, tempfile(fileext = ".png"), driver = "PNG", cog = TRUE), "conflicts")
 })
 
-test_that("multi-band weights and arguments a file read would drop are refused", {
+test_that("an out-of-range weight_band and arguments a file read would drop are refused", {
   r <- tr_raster(matrix(1:100, 10, 10), ext = c(xmin = 0, ymin = 0, xmax = 10, ymax = 10), crs = "EPSG:4326")
   w2 <- tr_raster(array(1, c(10, 10, 2)), ext = c(xmin = 0, ymin = 0, xmax = 10, ymax = 10), crs = "EPSG:4326")
   zones <- tr_vector("POLYGON ((1 1, 9 1, 9 9, 1 9, 1 1))", crs = "EPSG:4326")
-  expect_error(tr_zonal_stats(zones, r, weights = w2), "single-band")
+  expect_error(tr_zonal_stats(zones, r, stats = "weighted_mean", weights = w2, weight_band = 3L))
 
   f <- tempfile(fileext = ".tif")
   tr_write(r, f)

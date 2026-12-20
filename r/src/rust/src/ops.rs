@@ -159,75 +159,75 @@ pub fn tr_project_xy_impl(x: RealSexp, y: RealSexp, from_crs: &str, to_crs: &str
     Ok(out.into())
 }
 
-// Zonal statistics (`terrio::ops::zonal::zonal_stats`, as `terrio zonal-stats`).
+// Zonal statistics (`terrio::ops::zonal::zonal_stats`, as `terrio.zonal_stats`). Rasters are added
+// one at a time (`add`), then `run` summarizes their bands over the zones.
 #[savvy]
-pub fn tr_zonal_impl(
-    r: &TrRast,
-    zones: &TrVect,
-    stats: StringSexp,
-    fractional: bool,
-    all_touched: bool,
-    use_bit64: bool,
-) -> savvy::Result<Sexp> {
-    zonal(r, zones, stats, fractional, all_touched, None, use_bit64)
+pub struct TrZonalPlan {
+    sources: Vec<ZonalSource>,
 }
 
-// Zonal statistics with a weighting raster (`--weights`).
 #[savvy]
-pub fn tr_zonal_weighted_impl(
-    r: &TrRast,
-    zones: &TrVect,
-    weights: &TrRast,
-    stats: StringSexp,
-    fractional: bool,
-    all_touched: bool,
-    use_bit64: bool,
-) -> savvy::Result<Sexp> {
-    zonal(r, zones, stats, fractional, all_touched, Some(weights), use_bit64)
-}
+impl TrZonalPlan {
+    pub fn new() -> savvy::Result<Self> {
+        Ok(Self { sources: Vec::new() })
+    }
 
-fn zonal(
-    r: &TrRast,
-    zones: &TrVect,
-    stats: StringSexp,
-    fractional: bool,
-    all_touched: bool,
-    weights: Option<&TrRast>,
-    use_bit64: bool,
-) -> savvy::Result<Sexp> {
-    let stats = stats.iter().map(|s| Statistic::parse(s.trim())).collect::<terrio::Result<Vec<_>>>().map_err(to_err)?;
-    let weights = match weights {
-        Some(w) => {
-            let lazy = w.to_lazy_handle()?;
-            if lazy.band_count() != 1 {
-                return Err(savvy::Error::new("`weights` must be a single-band raster"));
-            }
-            Some(ZonalWeight::new(lazy, 1))
+    // Summarize `bands` of `r` into fields `{prefix}_b{band}_{stat}`.
+    pub fn add(&mut self, r: &TrRast, bands: IntegerSexp, prefix: &str) -> savvy::Result<()> {
+        if prefix.trim().is_empty() {
+            return Err(savvy::Error::new("raster field prefixes cannot be empty"));
         }
-        None => None,
-    };
+        let mut zbands = Vec::with_capacity(bands.len());
+        for b in bands.iter() {
+            if *b < 1 {
+                return Err(savvy::Error::new("`bands` must be >= 1"));
+            }
+            zbands.push(ZonalBand::new(*b as usize, format!("{prefix}_b{b}")));
+        }
+        self.sources.push(ZonalSource { raster: ZonalRaster::Open(r.to_lazy_handle()?), bands: zbands });
+        Ok(())
+    }
 
-    let eff_names = r.descriptions()?;
-    let lazy = r.to_lazy_handle()?;
-    let nbands = lazy.band_count();
-    let zbands: Vec<ZonalBand> = (1..=nbands)
-        .map(|b1| {
-            let prefix = if nbands == 1 {
-                "__z_".to_string()
-            } else {
-                let nm = eff_names.get(b1 - 1).cloned().filter(|s| !s.is_empty()).unwrap_or_else(|| format!("b{b1}"));
-                format!("{nm}_")
-            };
-            ZonalBand::new(b1, prefix)
-        })
-        .collect();
-
-    let zone_work = zones.active_layer()?.clone();
-
-    let mut sources = vec![ZonalSource { raster: ZonalRaster::Open(lazy), bands: zbands }];
-    let opts = ZonalOptions { fractional, weights, stats, all_touched, dst_srs: None, decimal_places: None };
-    let res_layer = zonal_stats(&zone_work, &mut sources, &opts).map_err(to_err)?;
-    layer_attributes_to_sexp(&res_layer, use_bit64)
+    // An empty `stats` is the default set, an empty `dst_crs` or negative `decimal_places` is unset.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run(
+        &mut self,
+        zones: &TrVect,
+        layer: &str,
+        stats: StringSexp,
+        all_touched: bool,
+        dst_crs: &str,
+        decimal_places: i32,
+        fractional: bool,
+        weight_band: i32,
+        weights: Option<&TrRast>,
+    ) -> savvy::Result<TrVect> {
+        let stats = if stats.is_empty() {
+            ZonalOptions::default().stats
+        } else {
+            stats.iter().map(Statistic::parse).collect::<terrio::Result<Vec<_>>>().map_err(to_err)?
+        };
+        let weights = match weights {
+            Some(w) if stats.iter().any(|s| s.uses_weights()) => {
+                if weight_band < 1 {
+                    return Err(savvy::Error::new("`weight_band` must be >= 1"));
+                }
+                Some(ZonalWeight::new(w.to_lazy_handle()?, weight_band as usize))
+            }
+            _ => None,
+        };
+        let dst_srs = if dst_crs.trim().is_empty() { None } else { Some(SpatialRef::parse_literal(dst_crs).map_err(to_err)?) };
+        let decimal_places = if decimal_places < 0 {
+            None
+        } else {
+            Some(u8::try_from(decimal_places).map_err(|_| savvy::Error::new("`decimal_places` must be <= 255"))?)
+        };
+        let opts = ZonalOptions { fractional, weights, stats, all_touched, dst_srs, decimal_places };
+        let zone_layer =
+            if layer.is_empty() { zones.active_layer()?.clone() } else { zones.with_active_layer(layer)?.active_layer()?.clone() };
+        let out = zonal_stats(&zone_layer, &mut self.sources, &opts).map_err(to_err)?;
+        Ok(TrVect::from_layer(out, VectorDriver::GeoJSON))
+    }
 }
 
 // Raster write options from Python's `format`, `compress`, `tile_size`, `bigtiff` and `options`.

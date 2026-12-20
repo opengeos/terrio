@@ -203,21 +203,6 @@ NULL
   .savvy_wrap_TrRast(.Call(savvy_tr_warp_impl__impl, `r`, `dst_crs`, `src_crs`, `res`, `extent`, `size`, `resampling`, `target_aligned_pixels`, `crop_to_cutline`, `cutline`))
 }
 
-
-`tr_zonal_impl` <- function(`r`, `zones`, `stats`, `fractional`, `all_touched`, `use_bit64`) {
-  `r` <- .savvy_extract_ptr(`r`, "terrio::TrRast")
-  `zones` <- .savvy_extract_ptr(`zones`, "terrio::TrVect")
-  .Call(savvy_tr_zonal_impl__impl, `r`, `zones`, `stats`, `fractional`, `all_touched`, `use_bit64`)
-}
-
-
-`tr_zonal_weighted_impl` <- function(`r`, `zones`, `weights`, `stats`, `fractional`, `all_touched`, `use_bit64`) {
-  `r` <- .savvy_extract_ptr(`r`, "terrio::TrRast")
-  `zones` <- .savvy_extract_ptr(`zones`, "terrio::TrVect")
-  `weights` <- .savvy_extract_ptr(`weights`, "terrio::TrRast")
-  .Call(savvy_tr_zonal_weighted_impl__impl, `r`, `zones`, `weights`, `stats`, `fractional`, `all_touched`, `use_bit64`)
-}
-
 ### wrapper functions for TrMdim
 
 `TrMdim_array` <- function(self) {
@@ -763,5 +748,50 @@ class(`TrVect`) <- c("terrio::TrVect__bundle", "savvy_terrio__sealed")
 #' @export
 `print.terrio::TrVect__bundle` <- function(x, ...) {
   cat('terrio::TrVect\n')
+}
+
+### wrapper functions for TrZonalPlan
+
+`TrZonalPlan_add` <- function(self) {
+  function(`r`, `bands`, `prefix`) {
+    `r` <- .savvy_extract_ptr(`r`, "terrio::TrRast")
+    invisible(.Call(savvy_TrZonalPlan_add__impl, `self`, `r`, `bands`, `prefix`))
+  }
+}
+
+`TrZonalPlan_run` <- function(self) {
+  function(`zones`, `layer`, `stats`, `all_touched`, `dst_crs`, `decimal_places`, `fractional`, `weight_band`, `weights` = NULL) {
+    `zones` <- .savvy_extract_ptr(`zones`, "terrio::TrVect")
+    `weights` <- .savvy_extract_ptr(`weights`, "terrio::TrRast")
+    .savvy_wrap_TrVect(.Call(savvy_TrZonalPlan_run__impl, `self`, `zones`, `layer`, `stats`, `all_touched`, `dst_crs`, `decimal_places`, `fractional`, `weight_band`, `weights`))
+  }
+}
+
+`.savvy_wrap_TrZonalPlan` <- function(ptr) {
+  e <- new.env(parent = emptyenv())
+  e$.ptr <- ptr
+  e$`add` <- `TrZonalPlan_add`(ptr)
+  e$`run` <- `TrZonalPlan_run`(ptr)
+
+  class(e) <- c("terrio::TrZonalPlan", "TrZonalPlan", "savvy_terrio__sealed")
+  e
+}
+
+
+
+`TrZonalPlan` <- new.env(parent = emptyenv())
+
+### associated functions for TrZonalPlan
+
+`TrZonalPlan`$`new` <- function() {
+  .savvy_wrap_TrZonalPlan(.Call(savvy_TrZonalPlan_new__impl))
+}
+
+
+class(`TrZonalPlan`) <- c("terrio::TrZonalPlan__bundle", "savvy_terrio__sealed")
+
+#' @export
+`print.terrio::TrZonalPlan__bundle` <- function(x, ...) {
+  cat('terrio::TrZonalPlan\n')
 }
 
