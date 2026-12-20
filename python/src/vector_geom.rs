@@ -253,9 +253,10 @@ fn sort(py: Python<'_>, src: &Bound<'_, PyAny>, method: &str, layer: Option<Stri
 /// Clips vector features to a bbox, polygon geometry, or vector/raster template.
 ///
 /// Args:
-///     src: Vector path, Layer, VectorDataset or GeoJSON; choose one layer with layer. From a path,
-///         with a region in the input's CRS (no crs), only the features near the region are read
-///         (as `open_vector` with `bbox`), so an invalid feature far from it is not refused.
+///     src: Vector path, Layer, VectorDataset or GeoJSON; choose one layer with layer. From a local
+///         file, with a region in the input's CRS (no crs), only the features near the region are
+///         kept (as `open_vector` with `bbox`; formats read whole are still decoded in full), so an
+///         invalid feature far from it is not refused.
 ///     bbox: xmin,ymin,xmax,ymax in the input CRS unless crs is supplied.
 ///     geometry: A polygon or multipolygon: WKT or GeoJSON text, a GeoJSON mapping or a Shapely
 ///         geometry. GeoJSON defaults to WGS84, WKT and Shapely to the input's CRS.
@@ -334,7 +335,7 @@ fn clip_vector(
                     &terrio::VectorOpenOptions {
                         layers: layer.into_iter().collect(),
                         // Only the features near the region are held, not the whole file.
-                        spatial_filter: region.input_filter(),
+                        spatial_filter: region.input_filter(path),
                         ..Default::default()
                     },
                 )

@@ -59,10 +59,13 @@ impl ClipRegion {
     /// The rectangle `(min_x, min_y, max_x, max_y)` outside which no feature of the input can reach
     /// the region, to read only the features near it (`VectorOpenOptions::spatial_filter`). `None`
     /// when the region has a CRS of its own, as the input's is not known before it is read, or is
-    /// empty. A feature left out of the read is also left out of the clip, except that an invalid
-    /// one is no longer refused.
-    pub fn input_filter(&self) -> Option<(f64, f64, f64, f64)> {
-        if self.crs.is_some() {
+    /// empty, or when `path` is not a local file or directory: a service (WFS, OGC API Features)
+    /// would apply the rectangle by its own rules, and a remote file is read whole as before. A
+    /// feature left out of the read is also left out of the clip, except that an invalid one is
+    /// no longer refused.
+    pub fn input_filter(&self, path: &str) -> Option<(f64, f64, f64, f64)> {
+        let local = matches!(crate::vfs::Location::parse(path), crate::vfs::Location::Local(file) if file.exists());
+        if self.crs.is_some() || !local {
             return None;
         }
         self.geometry.bbox().map(|b| (b.min_x, b.min_y, b.max_x, b.max_y))
@@ -936,12 +939,23 @@ mod tests {
     /// region is not empty.
     #[test]
     fn input_filter_is_the_bounds_of_a_region_in_the_inputs_crs() {
-        assert_eq!(bbox().input_filter(), Some((0., 0., 2., 2.)));
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.fgb");
+        std::fs::write(&file, b"").unwrap();
+        let local = file.to_str().unwrap();
+        assert_eq!(bbox().input_filter(local), Some((0., 0., 2., 2.)));
         let triangle = ClipRegion::parse("POLYGON ((0 0,4 0,1 3,0 0))", None).unwrap();
-        assert_eq!(triangle.input_filter(), Some((0., 0., 4., 3.)));
+        assert_eq!(triangle.input_filter(local), Some((0., 0., 4., 3.)));
         let own_crs = ClipRegion::bbox([0., 0., 2., 2.], Some(SpatialRef::parse("EPSG:3857").unwrap())).unwrap();
-        assert_eq!(own_crs.input_filter(), None);
-        assert_eq!(ClipRegion { geometry: Geometry::MultiPolygon(vec![]), crs: None }.input_filter(), None);
+        assert_eq!(own_crs.input_filter(local), None);
+        assert_eq!(ClipRegion { geometry: Geometry::MultiPolygon(vec![]), crs: None }.input_filter(local), None);
+        // A service applies a box by its own rules, and a remote file is read whole: no filter.
+        for path in
+            ["WFS:http://127.0.0.1/ows?typename=a", "OAPIF:http://127.0.0.1/collections/a", "https://127.0.0.1/a.fgb", "s3://b/a.fgb"]
+        {
+            assert_eq!(bbox().input_filter(path), None, "{path}");
+        }
+        assert_eq!(bbox().input_filter(dir.path().join("missing.fgb").to_str().unwrap()), None);
     }
     /// A layer declared with any type keeps its clipped features. Curves become straight segments, and
     /// the declared type the straight one, which a GeoPackage can keep.
