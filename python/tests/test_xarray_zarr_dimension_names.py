@@ -5,6 +5,7 @@ and GDAL give `Band`, `Y`, `X` unless `DIMENSION_NAMES` is set.
 """
 
 import json
+import sys
 
 import numpy as np
 import pytest
@@ -90,6 +91,11 @@ def test_a_store_written_by_to_raster_takes_bands_by_its_own_name(tmp_path):
 def test_a_store_named_after_a_dimension_keeps_gdals_names(tmp_path):
     da = _array(("band", "y", "x"), 2)
     path = tmp_path / "x.zarr"
+    if sys.platform in ("darwin", "win32"):
+        # Volumes that ignore case: the array `x` and GDAL's `X` would be one directory.
+        with pytest.raises(terrio.rio.errors.RasterioIOError, match="rename the store"):
+            da.terrio.to_raster(str(path))
+        return
     da.terrio.to_raster(str(path))
     assert _dimensions(path)["x"] == ["Band", "Y", "X"]
     with terrio.rio.open(str(path)) as src:

@@ -5003,11 +5003,10 @@ impl DimensionNames {
                     "the array '{array}' (named after the store) has the name of a coordinate array of the store: rename the store or pass DIMENSION_NAMES"
                 )));
             }
-            // The grid mapping variable of the CF convention, and GDAL's overview groups, as for given names.
-            let lower = array.to_ascii_lowercase();
-            if lower == "spatial_ref" || lower.starts_with("ovr_") {
+            // The grid mapping variable the CF convention adds beside the array.
+            if conv == Convention::Cf && same(array, "spatial_ref") {
                 return Err(Error::InvalidArgument(format!(
-                    "the array '{array}' (named after the store) is the name of an array or a group the writer adds: rename the store"
+                    "the array '{array}' (named after the store) is the name of the grid mapping variable the CF convention adds: rename the store"
                 )));
             }
             return Ok(Self { band: "Band".into(), y: y.into(), x: x.into() });
@@ -10434,7 +10433,7 @@ mod tests {
         };
         let cf = [("GEOREFERENCING_CONVENTION", "CF")];
         let (one, three) = (make(1), make(3));
-        for (name, co) in [("X", &[][..]), ("x", &cf[..]), ("Y", &[][..]), ("y", &cf[..]), ("spatial_ref", &cf[..]), ("ovr_2x", &[][..])] {
+        for (name, co) in [("X", &[][..]), ("x", &cf[..]), ("Y", &[][..]), ("y", &cf[..]), ("spatial_ref", &cf[..])] {
             let err = write(&one, name, co).unwrap_err().to_string();
             assert!(err.contains("rename the store"), "{name} {co:?}: {err}");
             assert!(!dir.path().join(format!("{name}.zarr")).exists(), "{name} {co:?}: left a store behind");
@@ -10445,7 +10444,8 @@ mod tests {
             assert_eq!(write(r, name, co).is_err(), folds, "{name} {co:?}");
         }
         // Names that do not collide are written as before: `Band` (xarray opens it).
-        for (r, name, co) in [(&one, "dem", &[][..]), (&three, "Band", &[][..])] {
+        for (r, name, co) in [(&one, "dem", &[][..]), (&three, "Band", &[][..]), (&one, "spatial_ref", &[][..]), (&one, "ovr_2x", &[][..])]
+        {
             let p = write(r, name, co).unwrap();
             assert_eq!(read(&p).unwrap().raster.data.as_u16_slice().unwrap().len(), r.data.as_u16_slice().unwrap().len(), "{name}");
         }

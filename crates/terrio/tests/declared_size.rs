@@ -583,7 +583,7 @@ fn sample(driver: RasterDriver, dir: &Path, side: usize) -> Option<(String, Vec<
         RasterDriver::WEBP => (write(dir, "webp/x.webp", &three(), None), none),
         // A line of text per pixel: slow to read, so a small raster.
         RasterDriver::XYZ => (write(dir, "xyz/x.xyz", &raster(64, 64, 1, DataType::U8, 4326, (10.0, 48.0, 1.0 / 64.0)), None), none),
-        RasterDriver::Zarr => (write(dir, "zarr/x.zarr", &three(), None), none),
+        RasterDriver::Zarr => (write(dir, "zarr/dem.zarr", &three(), None), none),
         RasterDriver::DTED => {
             let cell = (10.0 - 0.5 / 1200.0, 48.0 + 0.5 / 1200.0, 1.0 / 1200.0);
             (write(dir, "dted/x.dt1", &raster(1201, 1201, 1, DataType::I16, 4326, cell), None), none)
