@@ -3222,7 +3222,11 @@ impl GeoTiffWriter {
             crate::dataset::ensure_writable_location(path)?;
             let existed = std::path::Path::new(path).exists();
             let writer = Self::create_with_sidecar(path, header, options, None)?;
-            return Ok(Self { replaces: (existed && !options.keep_mask_sidecar).then(|| path.to_string()), ..writer });
+            // Resolved now: the working directory may change before `finish` (not canonicalized, so a
+            // symlink's own sidecar is the one removed).
+            let replaces = (existed && !options.keep_mask_sidecar)
+                .then(|| std::path::absolute(path).map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned()));
+            return Ok(Self { replaces, ..writer });
         };
         let writer = Self::create_with_sidecar(remote.path(), header, options, None)?;
         Ok(Self { remote: Some(remote), ..writer })

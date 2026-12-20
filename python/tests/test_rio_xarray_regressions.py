@@ -318,3 +318,25 @@ def test_row_writer_over_a_file_removes_its_stale_msk(tmp_path, cog):
     with rio.open(path) as src:
         assert src.read_masks(1).all()
         assert (src.read(1) == 9).all()
+
+
+def test_row_writer_removes_the_msk_beside_its_file_after_a_chdir(tmp_path, monkeypatch):
+    """A relative path is resolved when the writer is created, not when it finishes."""
+    gt = (0.0, 1.0, 0.0, 8.0, 0.0, -1.0)
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+
+    def write(target, value):
+        w = terrio.GeoTiffWriter(str(target), 8, 8, 1, "uint8", gt)
+        w.write(np.full((1, 8, 8), value, np.uint8))
+        w.close()
+
+    for name in ("a/o.tif", "a/o.tif.msk", "b/o.tif.msk"):
+        write(tmp_path / name, 0)
+    monkeypatch.chdir(tmp_path / "a")
+    w = terrio.GeoTiffWriter("o.tif", 8, 8, 1, "uint8", gt)
+    w.write(np.full((1, 8, 8), 9, np.uint8))
+    monkeypatch.chdir(tmp_path / "b")
+    w.close()
+    assert not (tmp_path / "a/o.tif.msk").exists()
+    assert (tmp_path / "b/o.tif.msk").exists(), "another file's mask is kept"
