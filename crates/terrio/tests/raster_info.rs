@@ -82,7 +82,21 @@ fn crs_line(crs: terrio::raster::CrsInfo) -> String {
 fn crs_without_code_or_name_prints_custom() {
     let proj = terrio::raster::CrsInfo::from_proj4("+proj=aeqd +lat_0=12.3 +lon_0=45.6 +x_0=1 +y_0=2 +ellps=GRS80");
     assert_eq!(crs_line(proj), "CRS: custom CRS");
+}
+
+#[test]
+fn missing_crs_prints_unknown() {
     assert_eq!(crs_line(terrio::raster::CrsInfo::new()), "CRS: unknown");
+}
+
+#[test]
+fn named_engineering_crs_prints_its_name() {
     let named = r#"ENGCRS["Site grid",EDATUM["Site datum"],CS[Cartesian,2],AXIS["(E)",east],AXIS["(N)",north],LENGTHUNIT["metre",1]]"#;
     assert_eq!(crs_line(terrio::raster::CrsInfo::from_wkt(named)), "CRS: Site grid");
+}
+
+#[test]
+fn crs_with_empty_name_prints_custom() {
+    let unnamed = r#"ENGCRS["",EDATUM["Site datum"],CS[Cartesian,2],AXIS["(E)",east],AXIS["(N)",north],LENGTHUNIT["metre",1]]"#;
+    assert_eq!(crs_line(terrio::raster::CrsInfo::from_wkt(unnamed)), "CRS: custom CRS");
 }

@@ -197,9 +197,6 @@ pub struct CrsSummary {
     /// The code of PROJ's ESRI authority, for a CRS with one rather than an EPSG code.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub esri: Option<u32>,
-    /// Whether nothing is known about the CRS (see `SpatialRef::is_unknown`).
-    #[serde(skip)]
-    pub(crate) unknown: bool,
 }
 
 impl CrsSummary {
@@ -207,7 +204,7 @@ impl CrsSummary {
     /// escaped in JSON output, as PROJ 9.8.1's `to_json` keeps it; unlike files, a report isn't
     /// read as a C string.
     pub(crate) fn new(s: &SpatialRef) -> Self {
-        Self { epsg: s.epsg, name: s.name(), wkt: s.to_wkt(), esri: s.esri, unknown: s.is_unknown() }
+        Self { epsg: s.epsg, name: s.name(), wkt: s.to_wkt(), esri: s.esri }
     }
 
     /// The authority code: `EPSG:4326` or `ESRI:54009`.
@@ -219,17 +216,21 @@ impl CrsSummary {
         }
     }
 
-    /// The CRS as `info` prints it: `EPSG:4326 (WGS 84)`, else its name (PROJ's placeholder
-    /// "unknown" aside), else `unknown` when nothing is known of it, else `custom CRS`.
+    /// The CRS as `info` prints it: `EPSG:4326 (WGS 84)`, else its name (an empty name or PROJ's
+    /// placeholder "unknown" aside), else `unknown` when no definition is stored, else `custom CRS`.
     /// The CRS on one line of the text report. A NUL in its name (from a PROJJSON name) is
     /// written `\u0000`, as the JSON report escapes it, rather than sent to the terminal.
     pub(crate) fn line(&self) -> String {
-        let name = self.name.as_deref().filter(|n| !n.eq_ignore_ascii_case("unknown")).map(|n| crate::crs::escape_nul(n).into_owned());
+        let name = self
+            .name
+            .as_deref()
+            .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("unknown"))
+            .map(|n| crate::crs::escape_nul(n).into_owned());
         match (self.code(), name) {
             (Some(code), Some(name)) => format!("{code} ({name})"),
             (Some(code), None) => code,
             (None, Some(name)) => name,
-            (None, None) if self.unknown => "unknown".into(),
+            (None, None) if self.wkt.is_none() => "unknown".into(),
             (None, None) => "custom CRS".into(),
         }
     }

@@ -37,3 +37,9 @@ test_that("vector print names the active layer and feature count", {
   expect_match(out[1L], "^<terrio_vect> layer: ")
   expect_true(any(grepl("Features: 1", out, fixed = TRUE)))
 })
+
+test_that("raster print reports a missing CRS as unknown", {
+  r <- tr_raster(matrix(as.double(1:4), 2, 2), ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2))
+  expect_true(tr_crs(r)$is_empty)
+  expect_true("CRS: unknown" %in% capture.output(print(r)))
+})
