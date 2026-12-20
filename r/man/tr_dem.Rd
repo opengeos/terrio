@@ -6,54 +6,111 @@
 \usage{
 tr_dem(
   x,
-  processing = c("hillshade", "slope", "aspect", "TRI", "TPI", "roughness"),
+  processing,
+  dst = NULL,
+  color_file = NULL,
   band = 1L,
-  z_factor = 1,
+  z = 1,
   scale = NULL,
-  azimuth = 315,
-  altitude = 45,
+  xscale = NULL,
+  yscale = NULL,
+  azimuth = NULL,
+  altitude = NULL,
+  combined = FALSE,
+  multidirectional = FALSE,
+  igor = FALSE,
   alg = NULL,
-  shading = c("standard", "combined", "multidirectional", "igor"),
-  slope_percent = FALSE,
-  compute_edges = FALSE
+  percent = FALSE,
+  trigonometric = FALSE,
+  zero_for_flat = FALSE,
+  compute_edges = FALSE,
+  alpha = FALSE,
+  exact_color_entry = FALSE,
+  nearest_color_entry = FALSE,
+  format = NULL,
+  compress = NULL,
+  tile_size = NULL,
+  bigtiff = FALSE,
+  options = NULL,
+  kernel_version = "3.12",
+  max_memory_mib = NULL
 )
 }
 \arguments{
 \item{x}{A \code{terrio_rast}.}
 
-\item{processing}{Terrain product: \code{"hillshade"}, \code{"slope"}, \code{"aspect"}, \code{"TRI"},
-\code{"TPI"}, or \code{"roughness"}.}
+\item{processing}{Required. Terrain product: \code{"hillshade"}, \code{"slope"},
+\code{"aspect"}, \code{"TRI"}, \code{"TPI"}, \code{"roughness"}, or \code{"color-relief"}.}
+
+\item{dst}{Optional output path; the format is taken from \code{format} or the
+extension. A VRT output is not supported.}
+
+\item{color_file}{Path of a \code{gdaldem} color text file; needed by, and only
+allowed with, \code{"color-relief"}.}
 
 \item{band}{1-based band index (default \code{1L}).}
 
-\item{z_factor}{Vertical exaggeration factor (default \code{1}).}
+\item{z}{Vertical exaggeration factor (default \code{1}).}
 
 \item{scale}{Optional horizontal-to-vertical unit ratio (e.g. \code{111120} for
 geographic degrees vs. elevation in meters).}
 
+\item{xscale, yscale}{Optional horizontal-to-vertical ratios for each axis.}
+
 \item{azimuth, altitude}{Illumination azimuth (default \code{315}) and altitude
-angle in degrees (default \code{45}) for \code{"hillshade"}.}
+angle in degrees (default \code{45}) for \code{"hillshade"}. \code{azimuth} excludes
+\code{multidirectional}; \code{altitude} excludes \code{igor}.}
+
+\item{combined, multidirectional, igor}{Logical; hillshade variants (at most
+one may be \code{TRUE}).}
 
 \item{alg}{Optional formula, as \code{gdaldem -alg}: \code{"Horn"} (default) or
 \code{"ZevenbergenThorne"} for hillshade, slope and aspect; \code{"Riley"} (default)
 or \code{"Wilson"} for TRI.}
 
-\item{shading}{Hillshade variant: \code{"standard"} (default), \code{"combined"},
-\code{"multidirectional"} or \code{"igor"}.}
+\item{percent}{Logical; express slope as percent rather than degrees.}
 
-\item{slope_percent}{Logical; express slope as percent rather than degrees.}
+\item{trigonometric}{Logical; as \code{gdaldem -trigonometric} for aspect.}
+
+\item{zero_for_flat}{Logical; as \code{gdaldem -zero_for_flat} for aspect.}
 
 \item{compute_edges}{Logical; also compute cells at the raster edge and next
 to nodata (default \code{FALSE}, as in GDAL).}
+
+\item{alpha}{Logical; add an alpha band to a color-relief result.}
+
+\item{exact_color_entry, nearest_color_entry}{Logical; color-relief
+selection as \code{gdaldem -exact_color_entry} and \code{-nearest_color_entry}
+(they exclude each other).}
+
+\item{format}{Output format name for \code{dst} (e.g. \code{"GTiff"}, \code{"COG"});
+default from the file extension.}
+
+\item{compress}{Output compression for \code{dst} (e.g. \code{"DEFLATE"}).}
+
+\item{tile_size}{Output tile size in pixels for \code{dst}.}
+
+\item{bigtiff}{Logical; write a BigTIFF to \code{dst}.}
+
+\item{options}{Named list or named character vector of creation options
+for \code{dst}; names are case-insensitive and must be unique.}
+
+\item{kernel_version}{GDAL version whose terrain kernel to follow
+(default \code{"3.12"}).}
+
+\item{max_memory_mib}{Memory budget in MiB for the strips read when
+writing to \code{dst}; only valid with \code{dst}.}
 }
 \value{
-A \code{terrio_rast}.
+A \code{terrio_rast}: in memory, or opened lazily from \code{dst}.
 }
 \description{
 Computes terrain products of a \code{terrio_rast} as \code{gdaldem} does
-(\code{"hillshade"}, \code{"slope"}, \code{"aspect"}, \code{"TRI"}, \code{"TPI"}, \code{"roughness"}).
-As in GDAL, cells at the raster edge and next to nodata are nodata unless
-\code{compute_edges = TRUE}.
+(\code{"hillshade"}, \code{"slope"}, \code{"aspect"}, \code{"TRI"}, \code{"TPI"}, \code{"roughness"},
+\code{"color-relief"}). As in GDAL, cells at the raster edge and next to nodata
+are nodata unless \code{compute_edges = TRUE}. With \code{dst}, the source is read and
+the result written a strip of rows at a time, and the written file is
+returned opened lazily.
 }
 \examples{
 m <- outer(seq(-2, 2, length.out = 16), seq(-2, 2, length.out = 16),

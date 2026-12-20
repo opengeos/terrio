@@ -5,56 +5,71 @@
 \title{Zonal Statistics}
 \usage{
 tr_zonal_stats(
-  x,
-  y,
-  stats = c("count", "min", "max", "mean", "sum", "stddev"),
+  zones,
+  rasters,
+  bands = NULL,
+  prefixes = NULL,
+  stats = NULL,
   all_touched = FALSE,
+  dst_crs = NULL,
+  decimal_places = NULL,
+  layer = NULL,
   fractional = FALSE,
   weights = NULL,
-  bind = FALSE
+  weight_band = 1L
 )
 }
 \arguments{
-\item{x}{Polygon zones (\code{terrio_vect}, \code{sf}, \code{SpatVector}, 'wk' vector, or WKT/GeoJSON
+\item{zones}{Polygon zones (\code{terrio_vect}, \code{sf}, \code{SpatVector}, or WKT/GeoJSON
 string).}
 
-\item{y}{A \code{terrio_rast}.}
+\item{rasters}{A \code{terrio_rast}, or a list of them.}
+
+\item{bands}{Integer vector of band numbers (from 1) to summarize in each
+raster. \code{NULL} (default) is band 1.}
+
+\item{prefixes}{Character vector with one field prefix per raster. \code{NULL}
+(default) is \code{"raster1"}, \code{"raster2"}, ... Fields are named
+\code{PREFIX_bN_STATISTIC}, for example \code{raster1_b1_mean}.}
 
 \item{stats}{Character vector of statistics: \code{"count"}, \code{"min"}, \code{"max"},
 \code{"mean"}, \code{"sum"}, \code{"stddev"} (population), \code{"variance"}, \code{"cv"},
 \code{"median"}, \code{"quantile_P"} (P from 0 to 100), \code{"mode"}, \code{"minority"},
-\code{"variety"}, \code{"valid_fraction"} (the share of the zone covered by valid
-pixels), \code{"frac_V"} (the share of the zone equal to the value V, such as
-\code{"frac_41"}), and with \code{weights}, \code{"weighted_mean"}, \code{"weighted_sum"} and
-\code{"weighted_stddev"}.}
+\code{"variety"}, and with \code{weights}, \code{"weighted_mean"}, \code{"weighted_sum"} and
+\code{"weighted_stddev"}. \code{NULL} (default) is count, min, max, mean, sum and
+stddev.}
 
 \item{all_touched}{Logical; include every pixel the polygon touches.}
+
+\item{dst_crs}{Optional CRS (\code{"EPSG:4326"}, WKT, PROJ or PROJJSON) to
+reproject the output geometries to after the analysis.}
+
+\item{decimal_places}{Optional non-negative integer; round the new statistic
+fields to this many decimals.}
+
+\item{layer}{Optional name of the layer of \code{zones} to use.}
 
 \item{fractional}{Logical; weight pixels by the fraction of the cell the
 polygon covers. Cannot be combined with \code{all_touched}.}
 
-\item{weights}{Optional \code{terrio_rast} of per-pixel weights, aligned to \code{y},
-for the weighted statistics.}
+\item{weights}{Optional \code{terrio_rast} of per-pixel weights on the same grid
+as \code{rasters}, for the weighted statistics.}
 
-\item{bind}{Logical; when \code{TRUE}, return the zone attributes as well as the
-statistic columns. 64-bit integer attributes outside \code{[-2^53, 2^53]}
-return \code{bit64::integer64} if optional 'bit64' is installed (or lossless
-\code{character} when 'bit64' is absent, when \code{options(terrio.use_bit64 = FALSE)}
-is set, or when a column contains \code{-2^63}, which 'bit64' reserves for
-\code{NA_integer64_}).}
+\item{weight_band}{Band of \code{weights} to use (from 1).}
 }
 \value{
-A \code{data.frame} with one row per polygon zone.
+A \code{terrio_vect}: the zones with one field per raster, band and
+statistic, named as core names them.
 }
 \description{
-Computes statistics of a raster over polygon zones, as \verb{terrio zonal-stats}
-and Python's \code{terrio.zonal_stats()} do. By default a pixel belongs to a zone
-when its center is inside the polygon.
+Summarizes bands of one or more rasters over polygon zones, as \verb{terrio zonal-stats} and Python's \code{terrio.zonal_stats()} do. By default a pixel
+belongs to a zone when its center is inside the polygon (GDAL's rule); see
+\code{all_touched} and \code{fractional}. Rasters are read lazily, by block.
 }
 \examples{
 r <- tr_raster(matrix(seq_len(16), 4, 4, byrow = TRUE),
              ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4), crs = "EPSG:4326")
 z <- tr_vector("POLYGON ((0.5 0.5, 3.5 0.5, 3.5 3.5, 0.5 3.5, 0.5 0.5))",
              crs = "EPSG:4326")
-tr_zonal_stats(z, r, stats = c("mean", "min", "max", "quantile_50"), fractional = TRUE)
+as.data.frame(tr_zonal_stats(z, r, stats = c("mean", "min", "max", "quantile_50"), fractional = TRUE))
 }
