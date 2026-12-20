@@ -3642,7 +3642,7 @@ PROJ_CASES = {
             "Vertical unit of PROJ strings with +geoidgrids and +vunits", TOLERANCE,
             "PROJ 9.9.0: unit within 1e-12, up, no code",
         ),
-        "a_proj_string_beside_a_vertical_wkt_gives_its_axis": (
+        "a_proj_string_beside_a_vertical_wkt_defines_axis_order_body_and_axes": (
             "A PROJ string beside a vertical WKT defines the vertical axis", IDENTICAL,
             "PROJ 9.9.0 reading of the PROJ string: metres, up, no code",
         ),
