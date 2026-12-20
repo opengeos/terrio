@@ -27,6 +27,7 @@ import json
 import math
 import os
 import threading
+import unicodedata
 import warnings
 from collections.abc import Callable, Hashable, Mapping
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -915,6 +916,71 @@ def _write_append(
     writer.finish()
 
 
+_DEVICE_NAMES = {
+    *("CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$"),
+    *(f"{p}{d}" for p in ("COM", "LPT") for d in "123456789\u00b9\u00b2\u00b3"),
+}
+# The names the Zarr reader takes for columns and for rows (`X_NAMES`, `Y_NAMES` in Rust).
+_X_NAMES = ("x", "lon", "longitude", "easting")
+_Y_NAMES = ("y", "lat", "latitude", "northing")
+
+
+def _plain_names(stem: str, names: list[str]) -> bool:
+    """Whether the Zarr writer takes `names` beside the array `stem`, as its `DIMENSION_NAMES` does.
+
+    Args:
+        stem: The array's name (the store's, without its extension).
+        names: The bands' name, if any, then the rows' and the columns'.
+
+    Returns:
+        Whether the rows' and columns' names can name a directory beside the array's on any volume,
+        none is the writer's own (`spatial_ref`, `ovr_*`), none repeats another (case aside), and
+        none would be read as another axis.
+    """
+    *band, rows, columns = names
+    as_given = all(n and n == n.strip() and "," not in n for n in names)
+
+    def directory(n: str) -> bool:
+        lower = n.lower()
+        device = n.split(".")[0].rstrip().upper()
+        return not (
+            any(c in '/\\<>:"|?*#%' or unicodedata.category(c) == "Cc" for c in n)
+            or n.startswith(".")
+            or n.endswith(".")
+            or lower in ("zarr.json", "spatial_ref")
+            or lower.startswith("ovr_")
+            or device in _DEVICE_NAMES
+        )
+
+    # The array's name too: xarray opens no array with a dimension of its own name.
+    distinct = len({n.casefold() for n in [stem, *band, rows, columns]}) == len(names) + 1
+    # The reader finds the rows and columns by name: no other dimension may take theirs.
+    axes = (
+        rows.lower() not in _X_NAMES
+        and columns.lower() not in _Y_NAMES
+        and not any(b.lower() in _X_NAMES + _Y_NAMES for b in band)
+        and not any(b.lower() == "spatial_ref" or b.lower().startswith("ovr_") for b in band)
+    )
+    return as_given and directory(rows) and directory(columns) and distinct and axes
+
+
+def _zarr_dimension_names(da: xarray.DataArray, count: int) -> list[str]:
+    """The array's dimension names, for a new Zarr store, as xarray's `to_zarr` keeps them.
+
+    Well-known stores (EOPF, ERA5, CMIP6) and rioxarray name them in lower case (`band`, `time`,
+    `y`, `x`), where terrio's Rust writer and GDAL give `Band`, `Y`, `X`.
+
+    Args:
+        da: The array.
+        count: Its number of bands: one is stored as rows and columns only.
+
+    Returns:
+        The names: bands, rows, columns, or rows and columns for one band.
+    """
+    spatial = [str(da.terrio.y_dim), str(da.terrio.x_dim)]
+    return spatial if count == 1 or da.ndim == 2 else [str(da.dims[0]), *spatial]
+
+
 def write_raster(
     raster_path: str,
     *,
@@ -1009,6 +1075,15 @@ def write_raster(
             return delayed(write_region)()
         write_region()
         return None
+    if _terrio.canonical_driver_name(kwargs["driver"]) == "ZARR" and not any(
+        key.upper() == "DIMENSION_NAMES" for key in kwargs
+    ):
+        names = _zarr_dimension_names(da, kwargs["count"])
+        # The array is named after the store (`x.zarr` holds `x`), and each coordinate array after
+        # its dimension: names that cannot sit beside it in any volume keep GDAL's.
+        stem = os.path.splitext(os.path.basename(raster_path.rstrip("/")))[0]
+        if _plain_names(stem, names):
+            kwargs["DIMENSION_NAMES"] = ",".join(names)
     if not compute and da.chunks is not None and is_dask_collection(da.data):
         from dask.delayed import delayed
 

@@ -2709,6 +2709,16 @@ class TerrioDataset(XRasterBase):
                 "All nodata values must be the same when exporting to raster. "
                 f"Current values: {nodatavals}"
             )
+        # The variables are the bands: named so in a Zarr store, or as xarray's `to_array` names
+        # them when the dataset has a `band` already. Renamed first: the accessor's settings below
+        # would not follow a renamed array.
+        free = [
+            n
+            for n in ("band", "variable")
+            if n not in data_array.dims and n not in data_array.coords
+        ]
+        if free:
+            data_array = data_array.rename({variable_dim: free[0]})
         if self.crs is not None:
             data_array.terrio.write_crs(self.crs, inplace=True)
         data_array.terrio.set_spatial_dims(x_dim=self.x_dim, y_dim=self.y_dim, inplace=True)

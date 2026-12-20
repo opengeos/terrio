@@ -104,6 +104,13 @@ work too); errors have rioxarray's names (`terrio.xarray.exceptions`: `MissingCR
   xarray's own `to_zarr` (the `spatial_ref` coordinate and `grid_mapping`, as rioxarray writes
   them): terrio, rioxarray and GDAL read it back (open with `decode_coords="all"`).
   `to_raster("x.zarr")` writes GeoZarr with terrio's Zarr writer, read by GDAL and rioxarray.
+  The store keeps the array's dimension names (`band` or `time`, `y`, `x`), as xarray's `to_zarr`
+  does and as well-known stores name them (EOPF, ERA5, CMIP6), and its x and y coordinate arrays
+  are named after them (the bands or times have no coordinate array: their values are not
+  stored). `dimension_names="Band,Y,X"` gives GDAL's names. When a name of the array's could not
+  be used (one that repeats the array's own name, as `x` in `x.zarr`, or one a folder cannot
+  take), the store gets GDAL's names; names given with `dimension_names=` are refused instead,
+  with the reason.
   An array in memory, or read from a file as it is written, goes to a new store a strip of rows
   at a time (about 64 MB, or one row of chunks or shards when that is larger), so that writing it
   takes little more memory than it already holds.

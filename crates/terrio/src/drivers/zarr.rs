@@ -4940,6 +4940,104 @@ fn array_extent(r: &Raster, block: Option<&[usize]>) -> (Vec<usize>, Vec<usize>)
     (shape, chunks)
 }
 
+/// Why `names[i]` cannot name a directory of a store beside those named before it (`None`: it can), on any
+/// volume a store may be copied to.
+fn directory_name_problem(names: &[String], i: usize) -> Option<&'static str> {
+    // Windows' device names, which no file or directory can take, an extension or not: `COM` and
+    // `LPT` take a digit from 1 to 9 or a superscript 1, 2 or 3.
+    let device = |n: &str| {
+        let stem = n.split('.').next().unwrap_or(n).trim_end().to_uppercase();
+        matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$")
+            || ["COM", "LPT"].iter().any(|p| {
+                stem.strip_prefix(p).is_some_and(|d| matches!(d, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
+            })
+    };
+    // Names compared as case-insensitive volumes compare them: case folded (`Σ`, `σ` and `ς` alike; `ß` as `ss`).
+    let folded = |n: &str| n.to_uppercase().to_lowercase();
+    let n = names[i].as_str();
+    Some(if n.is_empty() {
+        "is empty"
+    } else if n.contains(['/', '\\']) {
+        "has a path separator in it"
+    } else if n.contains(['<', '>', ':', '"', '|', '?', '*']) || n.chars().any(char::is_control) {
+        "has a character Windows refuses in it"
+    } else if n.contains(['#', '%']) {
+        "has '#' or '%' in it, which a URL of the store reads otherwise"
+    } else if n.starts_with('.') {
+        "starts with '.'"
+    } else if n.ends_with('.') {
+        "ends with '.', which Windows leaves out"
+    } else if n.to_lowercase() == "zarr.json" {
+        "is the group's metadata file"
+    } else if device(n) {
+        "is a Windows device name"
+    } else if names[..i].iter().any(|m| folded(m) == folded(n)) {
+        // Unicode case aside, as APFS and NTFS fold it (their normalization is not checked).
+        "repeats another name, its case aside"
+    } else {
+        return None;
+    })
+}
+
+/// The names of a written array's dimensions: terrio's `DIMENSION_NAMES` (bands, rows, columns; rows and columns
+/// for one band), which also name the coordinate arrays, or GDAL's (`Band`, then `Y` and `X`, or `y` and `x` with
+/// the CF convention).
+struct DimensionNames {
+    band: String,
+    y: String,
+    x: String,
+}
+
+impl DimensionNames {
+    fn new(given: Option<&str>, bands: usize, array: &str, conv: Convention) -> Result<Self> {
+        let (y, x) = if conv == Convention::Cf { ("y", "x") } else { ("Y", "X") };
+        let Some(given) = given else { return Ok(Self { band: "Band".into(), y: y.into(), x: x.into() }) };
+        let names: Vec<&str> = given.split(',').map(str::trim).collect();
+        let n = if bands == 1 { 2 } else { 3 };
+        if names.len() != n {
+            return Err(Error::InvalidArgument(format!(
+                "DIMENSION_NAMES takes {n} names separated by commas ({}), not '{given}'",
+                if bands == 1 { "rows, columns: one band" } else { "bands, rows, columns" }
+            )));
+        }
+        let band = (bands > 1).then(|| names[0]);
+        let (yn, xn) = (names[n - 2], names[n - 1]);
+        // The rows' and columns' names are coordinate arrays' directories, beside the array's (its name first);
+        // the bands' is no directory, but repeats neither.
+        let dirs: Vec<String> = [array, yn, xn].map(String::from).to_vec();
+        let folded = |n: &str| n.to_uppercase().to_lowercase();
+        let lower = |n: &str| n.to_ascii_lowercase();
+        let problem = (1..3)
+            .find_map(|i| directory_name_problem(&dirs, i).map(|why| (dirs[i].clone(), why)))
+            .or_else(|| {
+                // The grid mapping variable of the CF convention, and GDAL's overview groups.
+                band.into_iter()
+                    .chain([yn, xn])
+                    .find(|n| lower(n) == "spatial_ref" || lower(n).starts_with("ovr_"))
+                    .map(|n| (n.to_string(), "is the name of an array or a group the writer adds"))
+            })
+            .or_else(|| {
+                // The array's name too: xarray opens no array with a dimension of its own name.
+                let repeated = |b: &str| b.is_empty() || [array, yn, xn].iter().any(|n| folded(n) == folded(b));
+                band.filter(|b| repeated(b)).map(|b| (b.to_string(), "is empty or repeats another name, its case aside"))
+            })
+            .or_else(|| {
+                // A reader finds the rows and columns by these names.
+                (X_NAMES.contains(&lower(yn).as_str()) || Y_NAMES.contains(&lower(xn).as_str()))
+                    .then(|| (format!("{yn},{xn}"), "would be read as the other axis (rows named as columns, or columns as rows)"))
+            })
+            .or_else(|| {
+                // Nor the bands by a row's or a column's name, which the reader would take for that axis.
+                band.filter(|b| X_NAMES.contains(&lower(b).as_str()) || Y_NAMES.contains(&lower(b).as_str()))
+                    .map(|b| (b.to_string(), "would be read as the rows or the columns"))
+            });
+        if let Some((name, why)) = problem {
+            return Err(Error::InvalidArgument(format!("DIMENSION_NAMES '{given}': '{name}' {why} (the array is '{array}')")));
+        }
+        Ok(Self { band: band.unwrap_or("Band").into(), y: yn.into(), x: xn.into() })
+    }
+}
+
 /// Writes a raster as the array `name` of the group `dir`, with its coordinate arrays (and grid
 /// mapping variable), adding their metadata to `meta` under `prefix`; its chunks too, unless `stream`.
 #[allow(clippy::too_many_arguments)]
@@ -4954,13 +5052,14 @@ fn write_level(
     band_metadata: &[crate::BandMetadata],
     version: Version,
     conv: Convention,
+    names: &DimensionNames,
     stream: bool,
     meta: &mut serde_json::Map<String, Value>,
     prefix: &str,
 ) -> Result<()> {
-    let (xname, yname) = if conv == Convention::Cf { ("x", "y") } else { ("X", "Y") };
+    let (xname, yname) = (names.x.as_str(), names.y.as_str());
     let (shape, chunks) = array_extent(r, block);
-    let dims = if r.bands == 1 { json!([yname, xname]) } else { json!(["Band", yname, xname]) };
+    let dims = if r.bands == 1 { json!([yname, xname]) } else { json!([names.band, yname, xname]) };
     let colors: Vec<_> = (0..r.bands)
         .map(|i| band_metadata.get(i).and_then(|b| b.color_interp.as_deref()).unwrap_or(if r.bands == 1 { "Gray" } else { "Undefined" }))
         .collect();
@@ -5188,42 +5287,10 @@ fn level_groups(co: &[(String, String)], cols: usize, rows: usize) -> Result<Opt
             if names.len() == 1 { "" } else { "s" }
         )));
     }
-    // Windows' device names, which no file or directory can take, an extension or not: `COM` and
-    // `LPT` take a digit from 1 to 9 or a superscript 1, 2 or 3.
-    let device = |n: &str| {
-        let stem = n.split('.').next().unwrap_or(n).trim_end().to_uppercase();
-        matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$")
-            || ["COM", "LPT"].iter().any(|p| {
-                stem.strip_prefix(p).is_some_and(|d| matches!(d, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
-            })
-    };
-    // Names compared as case-insensitive volumes compare them: case folded (`Σ`, `σ` and `ς` alike; `ß` as `ss`).
-    let folded = |n: &str| n.to_uppercase().to_lowercase();
-    for (i, n) in names.iter().enumerate() {
-        let lower = n.to_lowercase();
-        let why = if n.is_empty() {
-            "is empty"
-        } else if n.contains(['/', '\\']) {
-            "has a path separator in it"
-        } else if n.contains(['<', '>', ':', '"', '|', '?', '*']) || n.chars().any(char::is_control) {
-            "has a character Windows refuses in it"
-        } else if n.contains(['#', '%']) {
-            "has '#' or '%' in it, which a URL of the store reads otherwise"
-        } else if n.starts_with('.') {
-            "starts with '.'"
-        } else if n.ends_with('.') {
-            "ends with '.', which Windows leaves out"
-        } else if lower == "zarr.json" {
-            "is the group's metadata file"
-        } else if device(n) {
-            "is a Windows device name"
-        } else if names[..i].iter().any(|m| folded(m) == folded(n)) {
-            // Unicode case aside, as APFS and NTFS fold it (their normalization is not checked).
-            "repeats another level's name, its case aside"
-        } else {
-            continue;
-        };
-        return Err(Error::InvalidArgument(format!("MULTISCALES_LEVEL_NAMES '{v}': '{n}' {why}")));
+    for i in 0..names.len() {
+        if let Some(why) = directory_name_problem(&names, i) {
+            return Err(Error::InvalidArgument(format!("MULTISCALES_LEVEL_NAMES '{v}': '{}' {why}", names[i])));
+        }
     }
     Ok(Some(names))
 }
@@ -5277,7 +5344,8 @@ fn shard_option(r: &Raster, co: &[(String, String)], version: Version, block: Op
 /// `ZSTD_LEVEL` (see [`compressor`]); `BLOSC` and `LZ4` (v2) with their options, `BLOCKSIZE`
 /// (the chunk size; see the `encode` module) and terrio's `SHARD_SIZE` (v3: the shards holding
 /// the chunks); `GEOREFERENCING_CONVENTION` (`GDAL`, `SPATIAL_PROJ` or `CF`), and terrio's
-/// `OVERVIEW_LEVELS`, `OVERVIEW_RESAMPLING`, `MULTISCALES_LAYOUT` and `MULTISCALES_LEVEL_NAMES`.
+/// `OVERVIEW_LEVELS`, `OVERVIEW_RESAMPLING`, `MULTISCALES_LAYOUT`, `MULTISCALES_LEVEL_NAMES` and
+/// `DIMENSION_NAMES` (see [`DimensionNames`]).
 pub(crate) fn write_with(
     r: &Raster,
     nodata: Option<f64>,
@@ -5330,6 +5398,7 @@ fn write_store(
         return Err(Error::InvalidArgument(format!("{} already exists", path.shown())));
     }
     let name = path.array_name();
+    let names = DimensionNames::new(opt("DIMENSION_NAMES"), r.bands, &name, conv)?;
     let mut meta = serde_json::Map::new();
 
     // The overviews, each resampled from the level above it (see the `pyramid` module); written
@@ -5399,7 +5468,7 @@ fn write_store(
                 proj_attrs(&s, &mut root);
             }
             conventions.push(convention("spatial", SPATIAL_UUID, "spatial"));
-            root["spatial:dimensions"] = json!(["Y", "X"]);
+            root["spatial:dimensions"] = json!([names.y, names.x]);
         }
         root["zarr_conventions"] = json!(conventions);
         root["multiscales"] = json!({"layout": layout, "resampling_method": resampling.name()});
@@ -5421,12 +5490,15 @@ fn write_store(
                 band_metadata,
                 version,
                 conv,
+                &names,
                 stream,
                 &mut meta,
                 &format!("{group}/"),
             )?;
         }
-        None => write_level(path, &name, r, nodata, &compressor, block, shard, band_metadata, version, conv, stream, &mut meta, "")?,
+        None => {
+            write_level(path, &name, r, nodata, &compressor, block, shard, band_metadata, version, conv, &names, stream, &mut meta, "")?
+        }
     }
     for ((_, l, _), group) in levels.iter().zip(overviews) {
         let dir = path.join(group)?;
@@ -5442,6 +5514,7 @@ fn write_store(
             band_metadata,
             version,
             conv,
+            &names,
             stream,
             &mut meta,
             &format!("{group}/"),
@@ -10267,6 +10340,64 @@ mod tests {
         }
     }
 
+    /// `DIMENSION_NAMES` names the array's dimensions and its coordinate arrays, in v2 and v3, with GeoZarr's
+    /// `spatial:dimensions` too, and the store reads as the one written with GDAL's names; wrong names are refused.
+    #[test]
+    fn dimension_names_name_the_dimensions_and_coordinate_arrays() {
+        let (cols, rows) = (16usize, 12usize);
+        let values: Vec<u16> = (0..3 * rows * cols).map(|i| i as u16).collect();
+        let gt = [500000.0, 10.0, 0.0, 5000000.0, 0.0, -10.0];
+        let r = common::make_raster(cols, rows, 3, RasterData::U16(values.clone()), gt, CrsInfo::from_epsg(32632), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, co: &[(&str, &str)]| {
+            let p = dir.path().join(format!("{name}.zarr"));
+            let co: Vec<(String, String)> = co.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            write_with(&r, None, &p, None, &co, &[]).map(|()| p)
+        };
+        for format in ["ZARR_V2", "ZARR_V3"] {
+            let co = [("FORMAT", format), ("GEOREFERENCING_CONVENTION", "SPATIAL_PROJ"), ("DIMENSION_NAMES", "time, lat ,lon")];
+            let p = write(&format!("t{format}"), &co).unwrap();
+            let array = p.join(format!("t{format}"));
+            let dims = if format == "ZARR_V2" {
+                serde_json::from_slice::<Value>(&std::fs::read(array.join(".zattrs")).unwrap()).unwrap()["_ARRAY_DIMENSIONS"].clone()
+            } else {
+                serde_json::from_slice::<Value>(&std::fs::read(array.join("zarr.json")).unwrap()).unwrap()["dimension_names"].clone()
+            };
+            assert_eq!(dims, json!(["time", "lat", "lon"]), "{format}");
+            assert!(p.join("lat").exists() && p.join("lon").exists() && !p.join("X").exists(), "{format}");
+            let gdal = write(&format!("g{format}"), &co[..2]).unwrap();
+            let (a, b) = (read(&p).unwrap().raster, read(&gdal).unwrap().raster);
+            assert_eq!(a.data.as_u16_slice(), Some(&values[..]), "{format}");
+            assert_eq!(b.data.as_u16_slice(), Some(&values[..]), "{format}");
+            assert_eq!(crate::geo_transform(&a), crate::geo_transform(&b), "{format}");
+            assert_eq!(a.crs.epsg, Some(32632), "{format}");
+        }
+        for wrong in
+            ["lat,lon", "time,lat,LAT", "time,,lon", "time,a/b,lon", "time,y,TDims", "time,zarr.json,x", "time,a#b,x", "time,con,x"]
+                .into_iter()
+                .chain([
+                    "time,C:y,x",
+                    "time,spatial_ref,x",
+                    "time,y,ovr_2x",
+                    "LAT,lat,lon",
+                    ",lat,lon",
+                    "time,x,y",
+                    "time,lon,lat",
+                    "latitude,y,x",
+                    "LON,lat,x",
+                    "TDims,y,x",
+                    "spatial_ref,y,x",
+                ])
+        {
+            let err = write("tdims", &[("DIMENSION_NAMES", wrong)]).unwrap_err().to_string();
+            assert!(err.starts_with("DIMENSION_NAMES"), "{wrong}: {err}");
+        }
+        // The bands' name is no directory: one a directory could not take is kept.
+        let p = write("band", &[("DIMENSION_NAMES", "a#b,lat,lon")]).unwrap();
+        let attrs: Value = serde_json::from_slice(&std::fs::read(p.join("band").join(".zattrs")).unwrap()).unwrap();
+        assert_eq!(attrs["_ARRAY_DIMENSIONS"], json!(["a#b", "lat", "lon"]));
+    }
+
     /// `MULTISCALES_LAYOUT=LEVEL_GROUPS` writes every level, the full resolution first, in a group
     /// of its own (`0`, `1`... or `MULTISCALES_LEVEL_NAMES`) under the multiscales group, each
     /// layout entry with its position, as the convention's examples lay them out: opened at the
@@ -10371,7 +10502,7 @@ mod tests {
             (
                 "repeated",
                 vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "a,a")],
-                "MULTISCALES_LEVEL_NAMES 'a,a': 'a' repeats another level's name, its case aside",
+                "MULTISCALES_LEVEL_NAMES 'a,a': 'a' repeats another name, its case aside",
             ),
             (
                 "parent",
@@ -10381,17 +10512,17 @@ mod tests {
             (
                 "case",
                 vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "R10m,r10m")],
-                "MULTISCALES_LEVEL_NAMES 'R10m,r10m': 'r10m' repeats another level's name, its case aside",
+                "MULTISCALES_LEVEL_NAMES 'R10m,r10m': 'r10m' repeats another name, its case aside",
             ),
             (
                 "unicode",
                 vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "Ré,ré")],
-                "MULTISCALES_LEVEL_NAMES 'Ré,ré': 'ré' repeats another level's name, its case aside",
+                "MULTISCALES_LEVEL_NAMES 'Ré,ré': 'ré' repeats another name, its case aside",
             ),
             (
                 "sigma",
                 vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "Σ,ς")],
-                "MULTISCALES_LEVEL_NAMES 'Σ,ς': 'ς' repeats another level's name, its case aside",
+                "MULTISCALES_LEVEL_NAMES 'Σ,ς': 'ς' repeats another name, its case aside",
             ),
             (
                 "url",
