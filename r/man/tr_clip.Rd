@@ -11,7 +11,7 @@ tr_clip(x, y, mask = FALSE, all_touched = FALSE)
 
 \item{y}{A named numeric extent \code{c(xmin = , ymin = , xmax = , ymax = )},
 \code{terra::ext()}, \code{sf::st_bbox()}, \code{terrio_bounds},
-\code{terrio_vect}, \code{terrio_rast} (uses its extent), \code{sf}, \code{SpatVector}, or
+\code{terrio_vect}, \code{terrio_rast} (uses its extent), \code{sf}, \code{SpatVector}, 'wk' vector, or
 WKT/GeoJSON string. An \code{sf::st_bbox()} in another CRS than \code{x} is an
 error.}
 
@@ -27,7 +27,7 @@ A clipped \code{terrio_rast}.
 \description{
 Clips a \code{terrio_rast} to an extent, snapped outward to the source grid as
 \verb{gdal raster clip --bbox} does (the extent must lie within the raster), or
-to the bounds of a vector (\code{terrio_vect}, \code{sf}, \code{SpatVector}, WKT/GeoJSON
+to the bounds of a vector (\code{terrio_vect}, \code{sf}, \code{SpatVector}, 'wk' vector, WKT/GeoJSON
 string) as \verb{gdal raster clip --geometry --only-bbox} does, using lazy window
 reads. With \code{mask = TRUE} and a polygon vector \code{y}, the raster is instead
 warped with the polygons as a cutline and cropped to them, as

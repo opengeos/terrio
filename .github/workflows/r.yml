@@ -40,7 +40,7 @@ jobs:
           use-public-rspm: true
       - name: Install R test dependencies from RSPM binaries
         run: |
-          Rscript -e 'install.packages(c("testthat", "jsonlite"), quiet = TRUE)'
+          Rscript -e 'install.packages(c("testthat", "jsonlite", "wk"), quiet = TRUE)'
       - name: Install terrio R package and verify zero lockfile mutation
         run: |
           CARGO_JOBS=2 R CMD INSTALL --no-multiarch r

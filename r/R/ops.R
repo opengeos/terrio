@@ -5,7 +5,7 @@
 #'
 #' Clips a `terrio_rast` to an extent, snapped outward to the source grid as
 #' `gdal raster clip --bbox` does (the extent must lie within the raster), or
-#' to the bounds of a vector (`terrio_vect`, `sf`, `SpatVector`, WKT/GeoJSON
+#' to the bounds of a vector (`terrio_vect`, `sf`, `SpatVector`, 'wk' vector, WKT/GeoJSON
 #' string) as `gdal raster clip --geometry --only-bbox` does, using lazy window
 #' reads. With `mask = TRUE` and a polygon vector `y`, the raster is instead
 #' warped with the polygons as a cutline and cropped to them, as
@@ -16,7 +16,7 @@
 #' @param x A `terrio_rast`.
 #' @param y A named numeric extent `c(xmin = , ymin = , xmax = , ymax = )`,
 #'   `terra::ext()`, `sf::st_bbox()`, `terrio_bounds`,
-#'   `terrio_vect`, `terrio_rast` (uses its extent), `sf`, `SpatVector`, or
+#'   `terrio_vect`, `terrio_rast` (uses its extent), `sf`, `SpatVector`, 'wk' vector, or
 #'   WKT/GeoJSON string. An `sf::st_bbox()` in another CRS than `x` is an
 #'   error.
 #' @param mask Logical; when `TRUE`, set pixels outside the polygons in `y` to
@@ -82,7 +82,7 @@ tr_clip <- function(x, y, mask = FALSE, all_touched = FALSE) {
 #' @param src_crs Optional source CRS. It replaces the CRS `x` declares, as
 #'   `gdalwarp -s_srs` does.
 #' @param cutline Optional polygon vector (`terrio_vect`, `sf`, `SpatVector`,
-#'   WKT/GeoJSON string) outside of which pixels become nodata, as
+#'   'wk' vector, WKT/GeoJSON string) outside of which pixels become nodata, as
 #'   `gdalwarp -cutline` does. A raster with no nodata value keeps `0` there.
 #' @param crop_to_cutline Logical; crop the output extent to the cutline, as
 #'   `gdalwarp -crop_to_cutline` does. Needs `cutline`.
@@ -208,7 +208,7 @@ tr_transform_points <- function(x, src_crs, dst_crs) {
 #' and Python's `terrio.zonal_stats()` do. By default a pixel belongs to a zone
 #' when its centre is inside the polygon.
 #'
-#' @param x Polygon zones (`terrio_vect`, `sf`, `SpatVector`, or WKT/GeoJSON
+#' @param x Polygon zones (`terrio_vect`, `sf`, `SpatVector`, 'wk' vector, or WKT/GeoJSON
 #'   string).
 #' @param y A `terrio_rast`.
 #' @param stats Character vector of statistics: `"count"`, `"min"`, `"max"`,

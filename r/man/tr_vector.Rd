@@ -19,7 +19,7 @@ tr_vector(
 \arguments{
 \item{x}{A file path, WKT/GeoJSON text string, \code{raw} byte
 vector, \code{data.frame} / \code{matrix} of \verb{(x, y)} coordinates, \code{sf}/\code{sfc},
-or \code{SpatVector}.}
+'wk' vector (\code{wk::wkb()}, \code{wk::wkt()}, \code{wk::xy()}, ...), or \code{SpatVector}.}
 
 \item{layer}{Optional layer name for multi-layer containers (\code{GeoPackage},
 \code{KML}, \code{PMTiles}).}
@@ -30,7 +30,7 @@ or \code{SpatVector}.}
 an error.}
 
 \item{crs}{Coordinate reference system string when constructing from text,
-WKB, or coordinates. For \code{sf}, \code{sfc} and \code{SpatVector} input it replaces
+WKB, or coordinates. For \code{sf}, \code{sfc}, 'wk' and \code{SpatVector} input it replaces
 the object's own CRS. It is an error for a file or raw bytes.}
 
 \item{skip}{Number of initial features to skip (\code{0L} default).}
@@ -44,7 +44,7 @@ they are an error for other input.}
 \code{lon}/\code{lat}).}
 
 \item{attrs}{Optional \code{data.frame} of feature attributes when \code{x} is a
-character vector of WKT geometries.}
+character vector of WKT geometries or a 'wk' vector.}
 
 \item{name}{Virtual filename hint when \code{x} is a \code{raw} vector.}
 }
