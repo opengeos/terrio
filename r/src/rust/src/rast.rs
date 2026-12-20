@@ -5,18 +5,21 @@
 
 use std::sync::Mutex;
 
+use savvy::IntoExtPtrSexp;
 use savvy::{
-    IntegerSexp, NotAvailableValue, OwnedIntegerSexp, OwnedListSexp, OwnedLogicalSexp, OwnedRealSexp, OwnedStringSexp, RawSexp, RealSexp,
-    Sexp, StringSexp, savvy,
+    IntegerSexp, NotAvailableValue, OwnedIntegerSexp, OwnedListSexp, OwnedLogicalSexp, OwnedRawSexp, OwnedRealSexp, OwnedStringSexp,
+    RawSexp, RealSexp, Sexp, StringSexp, savvy,
 };
 use terrio::{
-    FloatReadOptions, LazyRaster, RasterDataset, RasterWriteOptions, Window, WindowOptions,
+    CogValidation, CogValidationOptions, CogValidationProfile, Dataset, FloatReadOptions, LazyRaster, RasterDataset, RasterWriteOptions,
+    Window, WindowOptions,
     crs::SpatialRef,
     formats::RasterDriver,
     info::{InfoOptions, lazy_raster_info, raster_info},
 };
 
 use crate::adapter::{dataset_from_values, extent_to_r, nan_vec_to_real_sxp, parse_raster_driver, parse_srs_opt, srs_to_sexp, to_err};
+use crate::vect::TrVect;
 
 pub(crate) enum RastInner {
     Lazy { lazy: Mutex<LazyRaster> },
@@ -368,6 +371,101 @@ impl TrRast {
         let opts = build_write_options(driver, compress, cog, tile_size, overviews, co_keys, co_vals)?;
         self.dispatch(|ds| terrio::write_raster_dataset(ds, path, &opts).map_err(to_err), |g| g.write(path, &opts).map_err(to_err))
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn to_bytes(
+        &self,
+        filename: &str,
+        driver: &str,
+        compress: &str,
+        cog: bool,
+        tile_size: i32,
+        overviews: IntegerSexp,
+        co_keys: StringSexp,
+        co_vals: StringSexp,
+    ) -> savvy::Result<Sexp> {
+        let mut opts = build_write_options(driver, compress, cog, tile_size, overviews, co_keys, co_vals)?;
+        let mut lazy = self.to_lazy_handle()?;
+        lazy.prepare_output_mask(filename, &mut opts, Window::full(lazy.width(), lazy.height()), None).map_err(to_err)?;
+        let ds = self.materialize_dataset()?;
+        let bytes = terrio::memory::write_raster_bytes(&ds, filename, &opts).map_err(to_err)?;
+        let mut out = OwnedRawSexp::new(bytes.len())?;
+        out.as_mut_slice().copy_from_slice(&bytes);
+        Ok(out.into())
+    }
+}
+
+fn cog_validation_options(strict: bool, profile: &str, has_full_check: bool, full_check: bool) -> savvy::Result<CogValidationOptions> {
+    let prof = match profile {
+        "rio-cogeo" => CogValidationProfile::RioCogeo,
+        "gdal" => CogValidationProfile::Gdal,
+        _ => return Err(savvy::Error::new("`profile` must be \"rio-cogeo\" or \"gdal\"")),
+    };
+    Ok(CogValidationOptions { strict, profile: prof, full_check: if has_full_check { Some(full_check) } else { None } })
+}
+
+fn cog_validation_to_sexp(res: CogValidation) -> savvy::Result<Sexp> {
+    let mut out = OwnedListSexp::new(3, true)?;
+
+    let mut valid = OwnedLogicalSexp::new(1)?;
+    valid.set_elt(0, res.is_valid)?;
+    out.set_name_and_value(0, "is_valid", valid)?;
+
+    let mut errs = OwnedStringSexp::new(res.errors.len())?;
+    for (i, e) in res.errors.iter().enumerate() {
+        errs.set_elt(i, e)?;
+    }
+    out.set_name_and_value(1, "errors", errs)?;
+
+    let mut warns = OwnedStringSexp::new(res.warnings.len())?;
+    for (i, w) in res.warnings.iter().enumerate() {
+        warns.set_elt(i, w)?;
+    }
+    out.set_name_and_value(2, "warnings", warns)?;
+
+    Ok(out.into())
+}
+
+// Open a raster or vector dataset from an in-memory raw byte buffer (`terrio::memory`).
+#[savvy]
+pub fn tr_open_bytes_impl(raw: RawSexp, filename: &str, lazy: bool) -> savvy::Result<Sexp> {
+    let bytes = raw.as_slice().to_vec();
+    let (kind_str, handle_sexp) = if lazy {
+        let r = terrio::memory::open_raster_lazy_bytes(bytes, filename).map_err(to_err)?;
+        ("raster", TrRast::from_lazy(r).into_external_pointer())
+    } else {
+        match terrio::memory::open_bytes(bytes, filename).map_err(to_err)? {
+            Dataset::Raster(ds) => ("raster", TrRast::from_dataset(ds).into_external_pointer()),
+            Dataset::Vector(ds) => ("vector", TrVect { ds, layer_idx: 0 }.into_external_pointer()),
+        }
+    };
+    let mut kind = OwnedStringSexp::new(1)?;
+    kind.set_elt(0, kind_str)?;
+    let mut out = OwnedListSexp::new(2, true)?;
+    out.set_name_and_value(0, "kind", kind)?;
+    out.set_name_and_value(1, "handle", handle_sexp)?;
+    Ok(out.into())
+}
+
+// Validate a Cloud Optimized GeoTIFF file path or raw byte buffer.
+#[savvy]
+pub fn tr_validate_cog_path_impl(path: &str, strict: bool, profile: &str, has_full_check: bool, full_check: bool) -> savvy::Result<Sexp> {
+    let opts = cog_validation_options(strict, profile, has_full_check, full_check)?;
+    let res = terrio::validate_cog_with_options(path, &opts).map_err(to_err)?;
+    cog_validation_to_sexp(res)
+}
+
+#[savvy]
+pub fn tr_validate_cog_bytes_impl(
+    raw: RawSexp,
+    strict: bool,
+    profile: &str,
+    has_full_check: bool,
+    full_check: bool,
+) -> savvy::Result<Sexp> {
+    let opts = cog_validation_options(strict, profile, has_full_check, full_check)?;
+    let res = terrio::validate_cog_bytes(raw.as_slice(), &opts).map_err(to_err)?;
+    cog_validation_to_sexp(res)
 }
 
 // Parse and format any CRS input (`EPSG:XXXX`, WKT, PROJ, PROJJSON).
