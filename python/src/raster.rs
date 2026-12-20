@@ -162,6 +162,7 @@ impl PyRaster {
             // Attach the source's own mask only for the whole-read `write_raster_dataset` fallback,
             // never before `LazyRaster::write` (where `copy_decision` would mistake it for a
             // caller-supplied destination mask).
+            self.inner.keep_source_mask(&mut options, path);
             self.inner.prepare_output_mask(path, &mut options, Window::full(self.inner.width(), self.inner.height()), None)?;
             self.with_dataset(|ds| terrio::write_raster_dataset(ds, path, &options))
         })

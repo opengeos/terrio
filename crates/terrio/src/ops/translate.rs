@@ -82,7 +82,7 @@ pub fn translate_path_to_file(
 ) -> Result<()> {
     match open_path(source, overview)? {
         OpenedRaster::Lazy(mut src) => translate_lazy_to_file(&mut src, options, overview, destination, write_options),
-        OpenedRaster::Whole(src) => translate_whole_to_file(&src, options, overview, destination, write_options).map(drop),
+        OpenedRaster::Whole(src) => translate_whole_to_file(&src, source, options, overview, destination, write_options).map(drop),
     }
 }
 
@@ -101,13 +101,14 @@ pub fn translate_path_and_write(
 ) -> Result<RasterDataset> {
     match open_path(source, overview)? {
         OpenedRaster::Lazy(mut src) => translate_lazy_and_write(&mut src, options, overview, destination, write_options),
-        OpenedRaster::Whole(src) => translate_whole_to_file(&src, options, overview, destination, write_options),
+        OpenedRaster::Whole(src) => translate_whole_to_file(&src, source, options, overview, destination, write_options),
     }
 }
 
 /// Translates a raster decoded whole, writes the output to `path` and returns it.
 fn translate_whole_to_file(
     src: &RasterDataset,
+    source_path: &str,
     o: &TranslateOptions,
     overview: OverviewSelection,
     path: &str,
@@ -117,6 +118,7 @@ fn translate_whole_to_file(
     if o.assign_ullr.is_none() {
         crate::drivers::common::keep_unreferenced(&mut options, path, src.geotransform_present.unwrap_or(true));
     }
+    options.keep_source_mask(path, &[source_path]);
     let out = translate_with_overview(src, o, overview)?;
     crate::write_raster_dataset(&out, path, &options)?;
     Ok(out)
@@ -806,6 +808,7 @@ fn write_as_translated(
     if o.assign_ullr.is_none() {
         src.keep_unreferenced(&mut options, path);
     }
+    src.keep_source_mask(&mut options, path);
     if options.source_block_size.is_none() {
         options.source_block_size = vrt_source_block(src, o, overview);
     }
@@ -4123,5 +4126,58 @@ mod tests {
         let (w, lw, x) = (4099.0f64, 2050.0f64, 3071.2507317073173f64);
         assert_eq!((x * lw / w) % 512.0, 0.0);
         assert_ne!((x / (w / lw)) % 512.0, 0.0);
+    }
+
+    #[test]
+    fn translate_keeps_mask_sidecar_when_it_is_a_source_directly_or_via_vrt() {
+        use crate::formats::RasterDriver;
+        let dir = tempfile::tempdir().unwrap();
+        let make = |name: &str, val: u8| -> String {
+            let path = dir.path().join(name).to_str().unwrap().to_string();
+            let cfg = crate::raster::RasterConfig { cols: 8, rows: 8, bands: 1, data_type: DataType::U8, ..Default::default() };
+            let r = crate::raster::Raster::from_data_native(cfg, RasterData::U8(vec![val; 64])).unwrap();
+            let opts = crate::RasterWriteOptions { driver: Some(RasterDriver::GTiff), ..Default::default() };
+            crate::write_raster_dataset(&RasterDataset::with_driver(r, RasterDriver::GTiff, false), &path, &opts).unwrap();
+            path
+        };
+        let o = make("o.tif", 3);
+        let msk = make("o.tif.msk", 0);
+        let vrt_of_msk = dir.path().join("from_msk.vrt");
+        std::fs::write(
+            &vrt_of_msk,
+            "<VRTDataset rasterXSize=\"8\" rasterYSize=\"8\">\
+             <VRTRasterBand dataType=\"Byte\" band=\"1\">\
+             <SimpleSource><SourceFilename relativeToVRT=\"1\">o.tif.msk</SourceFilename><SourceBand>1</SourceBand></SimpleSource>\
+             </VRTRasterBand></VRTDataset>",
+        )
+        .unwrap();
+        let vrt_of_o = dir.path().join("from_o.vrt");
+        std::fs::write(
+            &vrt_of_o,
+            "<VRTDataset rasterXSize=\"8\" rasterYSize=\"8\">\
+             <VRTRasterBand dataType=\"Byte\" band=\"1\">\
+             <SimpleSource><SourceFilename relativeToVRT=\"1\">o.tif</SourceFilename><SourceBand>1</SourceBand></SimpleSource>\
+             </VRTRasterBand></VRTDataset>",
+        )
+        .unwrap();
+        for driver in [RasterDriver::GTiff, RasterDriver::Cog] {
+            let opts = crate::RasterWriteOptions { driver: Some(driver), ..Default::default() };
+            // Direct source o.tif.msk -> o.tif must keep o.tif.msk.
+            translate_path_to_file(&msk, &TranslateOptions::default(), OverviewSelection::Auto, &o, &opts).unwrap();
+            assert!(std::path::Path::new(&msk).exists(), "{driver:?}: direct source .msk must stay");
+            // VRT referencing o.tif.msk -> o.tif must keep o.tif.msk.
+            translate_path_to_file(vrt_of_msk.to_str().unwrap(), &TranslateOptions::default(), OverviewSelection::Auto, &o, &opts).unwrap();
+            assert!(std::path::Path::new(&msk).exists(), "{driver:?}: VRT source .msk must stay");
+        }
+        // VRT referencing o.tif (whose implicit sidecar is o.tif.msk) -> o.tif removes the stale .msk.
+        translate_path_to_file(
+            vrt_of_o.to_str().unwrap(),
+            &TranslateOptions::default(),
+            OverviewSelection::Auto,
+            &o,
+            &crate::RasterWriteOptions { driver: Some(RasterDriver::GTiff), ..Default::default() },
+        )
+        .unwrap();
+        assert!(!std::path::Path::new(&msk).exists(), "stale sidecar of o.tif replaced via VRT is removed");
     }
 }

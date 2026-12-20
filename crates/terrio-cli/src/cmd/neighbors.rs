@@ -52,7 +52,7 @@ pub fn run(a: Args) -> terrio::Result<()> {
     };
     // The input read whole first when it is also the output.
     if same_file(&a.input, &a.output) {
-        return a.out.write(&neighbors(&open(&a.input)?, &o)?, &a.output);
+        return a.out.write_from(&neighbors(&open(&a.input)?, &o)?, &a.output, &[&a.input]);
     }
     let mut src = open_lazy(&a.input)?;
     super::quiet(|| neighbors_to_path(&mut src, &o, &a.output, &a.out.options()?))

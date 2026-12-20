@@ -33,6 +33,7 @@ impl ImageArgs {
     }
     fn write_masked(&self, mut output: terrio::LazyRaster) -> Result<()> {
         let mut options = self.out.options()?;
+        options.keep_source_mask(&self.output, &[&self.input]);
         output.prepare_output_mask(&self.output, &mut options, terrio::Window::full(output.width(), output.height()), None)?;
         terrio::write_raster_dataset(&output.read()?, &self.output, &options)
     }
@@ -80,7 +81,7 @@ pub fn rgb(a: RgbArgs) -> Result<()> {
         mask: None,
     };
     let output = palette::rgb_to_palette_lazy(&mut open_lazy(&a.image.input)?, &options)?;
-    a.image.out.write(&output, &a.image.output)
+    a.image.out.write_from(&output, &a.image.output, &[&a.image.input])
 }
 /// Palette expansion command options.
 #[derive(clap::Args)]

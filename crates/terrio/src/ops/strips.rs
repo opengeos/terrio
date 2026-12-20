@@ -213,6 +213,10 @@ pub(crate) struct StripWriter {
     band_metadata_pam: Option<Vec<crate::BandMetadata>>,
     band1_color_table_pam: Option<Vec<[u8; 4]>>,
     source_mask: bool,
+    /// Whether a local file already existed at `path` before this writer created its output.
+    existed: bool,
+    /// Keep an existing `{path}.msk` sidecar (for example, when it is one of the inputs).
+    keep_mask_sidecar: bool,
     /// The thread cap of a COG written under a memory limit, restored when the writer is dropped.
     _threads: Option<crate::par::ScopedLimitGuard>,
 }
@@ -317,6 +321,8 @@ impl StripWriter {
         {
             crate::dataset::refuse_remote_sidecar(path)?;
         }
+        let existed = crate::vsi::Node::writable_prefix(path).is_none() && std::path::Path::new(path).exists();
+        let keep_mask_sidecar = options.keep_mask_sidecar;
         let (mut tiff, staged, remote) = match Tiff::create(header, path, options, source_mask, nodata_pam.as_deref(), copy)? {
             Some((tiff, staged, remote)) => (Some(tiff), staged, remote),
             None => (None, None, None),
@@ -377,6 +383,8 @@ impl StripWriter {
                 band_metadata_pam,
                 band1_color_table_pam,
                 source_mask,
+                existed,
+                keep_mask_sidecar,
                 _threads: threads,
             });
         }
@@ -396,6 +404,8 @@ impl StripWriter {
             band_metadata_pam: None,
             band1_color_table_pam: None,
             source_mask,
+            existed,
+            keep_mask_sidecar,
             _threads: None,
         })
     }
@@ -514,7 +524,7 @@ impl StripWriter {
         if result.is_err() && in_place {
             remove_incomplete_output(&self.path);
         }
-        if result.is_ok() && local {
+        if result.is_ok() && local && self.existed && !self.keep_mask_sidecar {
             crate::dataset::remove_stale_mask(&self.path);
         }
         result
@@ -1296,8 +1306,9 @@ mod tests {
     }
 
     /// A `.msk` sidecar (GDAL's external mask) of the file a write replaces would mask the new
-    /// file's pixels: it is removed once the new file is in place, as GDAL deletes the sidecars of
-    /// a file it creates over, and by no write that fails.
+    /// file's pixels: it is removed once the new file is in place, as GDAL 3.13.3 deletes the
+    /// sidecars of a file it creates over, and kept by a write that fails or creates a new file
+    /// beside an orphan `.msk`.
     #[test]
     fn a_write_over_an_output_removes_its_stale_mask_sidecar() {
         for driver in [RasterDriver::GTiff, RasterDriver::Cog] {
@@ -1326,10 +1337,15 @@ mod tests {
                     assert_eq!(names(dir.path()), if old { before.clone() } else { vec!["out.tif.msk".to_string()] });
                 }
                 write_value(&path, driver, 7.0, 6, false).unwrap();
-                assert!(!msk.exists(), "{driver:?}: the stale sidecar is removed");
                 let mut read = crate::LazyRaster::open(path.to_str().unwrap()).unwrap();
-                assert!(!read.has_mask(), "{driver:?}: the new file has no mask");
-                assert_eq!(read.read().unwrap().raster.data.to_f64_vec(), vec![7.; 24]);
+                if old {
+                    assert!(!msk.exists(), "{driver:?}: the stale sidecar is removed");
+                    assert!(!read.has_mask(), "{driver:?}: the new file has no mask");
+                    assert_eq!(read.read().unwrap().raster.data.to_f64_vec(), vec![7.; 24]);
+                } else {
+                    assert!(msk.exists(), "{driver:?}: an orphan sidecar stays, as in GDAL");
+                    assert!(read.has_mask(), "{driver:?}: the new file reads the orphan sidecar");
+                }
             }
         }
     }

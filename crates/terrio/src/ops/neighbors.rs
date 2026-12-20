@@ -772,6 +772,9 @@ pub fn neighbors(ds: &RasterDataset, o: &NeighborsOptions) -> Result<RasterDatas
 ///
 /// `path` must not be the file `src` reads.
 pub fn neighbors_to_path(src: &mut LazyRaster, o: &NeighborsOptions, path: &str, options: &crate::RasterWriteOptions) -> Result<()> {
+    let mut options = options.clone();
+    src.keep_source_mask(&mut options, path);
+    let options = &options;
     let header = src.header();
     let p = Plan::new(&header, o)?;
     let inputs = input_bands(&p.bands).len();

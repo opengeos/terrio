@@ -472,6 +472,20 @@ struct Reader {
     cache: Cache,
 }
 impl WindowSource for Reader {
+    fn primary_input_paths(&self) -> Result<Vec<String>> {
+        let mut paths = Vec::new();
+        for src in std::iter::once(&self.description.pan).chain(&self.description.spectral) {
+            if let Some(supplied) = self.cache.supplied.get(&src.name) {
+                paths.extend(supplied.primary_input_paths()?);
+            } else if self.cache.allow_unmapped {
+                let resolved = crate::ops::vrt::resolve_reference(&self.cache.base, &src.name, src.relative);
+                paths.extend(crate::ops::vrt::source_primary_input_paths(&resolved)?);
+            }
+        }
+        paths.sort_unstable();
+        paths.dedup();
+        Ok(paths)
+    }
     fn overviews(&self) -> Vec<(usize, usize)> {
         Vec::new()
     }
@@ -599,6 +613,9 @@ pub fn pansharpen_to_path(
 ) -> Result<()> {
     let description = PansharpenVrt::from_paths(pan, spectral, options)?;
     let names = std::iter::once(pan.to_string()).chain(spectral.iter().map(|(name, _)| name.clone())).collect::<Vec<_>>();
+    let mut write_options = write_options.clone();
+    write_options.keep_source_mask(path, &names);
+    let write_options = &write_options;
     let mut source = description.into_lazy_with_files(Path::new(""), HashMap::new())?;
     if crate::ops::strips::overwrites(path, &names) {
         return crate::write_raster_dataset(&source.read()?, path, write_options);

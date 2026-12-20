@@ -443,8 +443,13 @@ pub fn run(mut a: Args) -> terrio::Result<()> {
                 ..Default::default()
             };
             // A source without a geotransform gives an output without one, unless reprojected.
-            if let Some(source) = source_reader.filter(|_| a.t_srs.is_none()) {
-                source.keep_unreferenced(&mut opts, &a.output);
+            if let Some(source) = &source_reader {
+                if a.t_srs.is_none() {
+                    source.keep_unreferenced(&mut opts, &a.output);
+                }
+                source.keep_source_mask(&mut opts, &a.output);
+            } else {
+                opts.keep_source_mask(&a.output, &[&a.input]);
             }
             terrio::write_raster_dataset(&r, &a.output, &opts)
         }

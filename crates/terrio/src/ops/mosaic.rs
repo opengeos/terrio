@@ -375,6 +375,11 @@ pub fn output_survives_a_failed_mosaic(path: &str) -> bool {
 /// ```
 pub fn mosaic_to_path(paths: &[String], o: &MosaicOptions, path: &str, options: &crate::RasterWriteOptions) -> Result<()> {
     let mut lazy = paths.iter().map(|p| crate::open_raster_lazy(p)).collect::<Result<Vec<_>>>()?;
+    let mut options = options.clone();
+    for l in &lazy {
+        l.keep_source_mask(&mut options, path);
+    }
+    let options = &options;
     let headers: Vec<RasterDataset> = lazy.iter().map(|l| l.header()).collect();
     let sources: Vec<MosaicSource> = paths.iter().zip(&headers).map(|(p, ds)| MosaicSource { path: p.clone(), ds }).collect();
     let whole = reprojected(&sources, o) || super::strips::overwrites(path, paths);
@@ -623,6 +628,9 @@ fn resampled_in_strips(
     }
     if let Some(staged) = staged {
         publish_staged(&staged, target, path)?;
+        if !options.keep_mask_sidecar {
+            crate::dataset::remove_stale_mask(path);
+        }
     }
     Ok(())
 }
@@ -1307,6 +1315,48 @@ mod tests {
             assert_eq!(std::fs::read(&out).unwrap(), existing_bytes, "existing output must be preserved on error");
             assert_eq!(files(&folder), before, "staged files must be removed on failure");
             assert_eq!(std::fs::symlink_metadata(&out).unwrap().is_symlink(), out.ends_with("link.tif"));
+        }
+    }
+
+    #[test]
+    fn resampled_mosaic_over_existing_output_removes_stale_msk_sidecar_and_keeps_source_msk() {
+        use crate::formats::RasterDriver;
+        let dir = tempfile::tempdir().unwrap();
+        let make = |name: &str, cols: usize, rows: usize, xres: f64, val: u8| -> String {
+            let path = dir.path().join(name).to_str().unwrap().to_string();
+            let cfg = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U8, ..Default::default() };
+            let r = crate::raster::Raster::from_data_native(cfg, RasterData::U8(vec![val; cols * rows])).unwrap();
+            let mut ds = RasterDataset::with_driver(r, RasterDriver::GTiff, false);
+            ds.set_geo_transform([0.0, xres, 0.0, 8.0, 0.0, -xres]);
+            ds.raster.crs.epsg = Some(32610);
+            let opts = crate::RasterWriteOptions { driver: Some(RasterDriver::GTiff), ..Default::default() };
+            crate::write_raster_dataset(&ds, &path, &opts).unwrap();
+            path
+        };
+        // Two sources of different resolutions trigger `resampled_in_strips`.
+        let a = make("a.tif", 8, 8, 1.0, 5);
+        let b = make("b.tif", 4, 4, 2.0, 9);
+        for driver in [RasterDriver::GTiff, RasterDriver::Cog] {
+            let out_name = if driver == RasterDriver::Cog { "out_cog.tif" } else { "out_gtiff.tif" };
+            let out = dir.path().join(out_name).to_str().unwrap().to_string();
+            let msk_name = format!("{out_name}.msk");
+            let msk = make(&msk_name, 8, 8, 1.0, 0);
+            let opts = crate::RasterWriteOptions { driver: Some(driver), ..Default::default() };
+            let mo = MosaicOptions { resolution: ResolutionStrategy::Highest, ..Default::default() };
+            // Creating a new file beside an orphan .msk keeps the sidecar, matching GDAL 3.13.3.
+            mosaic_to_path(&[a.clone(), b.clone()], &mo, &out, &opts).unwrap();
+            assert!(std::path::Path::new(&msk).exists(), "{driver:?}: orphan .msk stays");
+            assert!(crate::LazyRaster::open(&out).unwrap().has_mask(), "{driver:?}");
+            // Overwriting an existing file with a resampled mosaic removes the stale .msk.
+            mosaic_to_path(&[a.clone(), b.clone()], &mo, &out, &opts).unwrap();
+            assert!(!std::path::Path::new(&msk).exists(), "{driver:?}: resampled mosaic removes stale .msk");
+            let mut r = crate::LazyRaster::open(&out).unwrap();
+            assert!(!r.has_mask(), "{driver:?}");
+            assert_eq!(r.read().unwrap().raster.data.to_f64_vec(), vec![9.0; 64]);
+            // When out.tif.msk is itself one of the mosaic sources, it must not be deleted.
+            make(&msk_name, 8, 8, 1.0, 12);
+            mosaic_to_path(&[msk.clone(), b.clone()], &mo, &out, &opts).unwrap();
+            assert!(std::path::Path::new(&msk).exists(), "{driver:?}: source .msk must not be deleted");
         }
     }
 }

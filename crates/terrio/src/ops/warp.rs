@@ -3097,6 +3097,9 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
     if paths.is_empty() {
         return Err(Error::InvalidArgument("no source rasters".into()));
     }
+    let mut options = options.clone();
+    options.keep_source_mask(path, paths);
+    let options = &options;
     let driver = options.driver.or_else(|| crate::formats::RasterDriver::for_extension(path));
     let dst_alpha_bits = if matches!(driver, Some(crate::formats::RasterDriver::GTiff | crate::formats::RasterDriver::Cog)) {
         crate::drivers::gtiff_write::parse_nbits(options)?

@@ -34,7 +34,7 @@ pub struct UnscaleArgs {
 pub fn unscale(a: UnscaleArgs) -> terrio::Result<()> {
     let ds = open(&a.input)?;
     let o = UnscaleOptions { output_type: a.ot.as_deref().map(parse_data_type).transpose()? };
-    a.out.write(&terrio::ops::pixel::unscale(&ds, &o)?, &a.output)
+    a.out.write_from(&terrio::ops::pixel::unscale(&ds, &o)?, &a.output, &[&a.input])
 }
 
 /// `terrio nodata-to-alpha`.
@@ -65,7 +65,7 @@ fn parse_nodata(s: &str) -> Result<f64, String> {
 pub fn nodata_to_alpha(a: NodataToAlphaArgs) -> terrio::Result<()> {
     let ds = open(&a.input)?;
     let o = NodataToAlphaOptions { nodata: a.nodata };
-    a.out.write(&terrio::ops::pixel::nodata_to_alpha(&ds, &o)?, &a.output)
+    a.out.write_from(&terrio::ops::pixel::nodata_to_alpha(&ds, &o)?, &a.output, &[&a.input])
 }
 
 /// `terrio reclassify`.
@@ -103,7 +103,7 @@ pub fn reclassify(a: ReclassifyArgs) -> terrio::Result<()> {
     };
     let ds = open(&a.input)?;
     let o = ReclassifyOptions { mapping, output_type: a.ot.as_deref().map(parse_data_type).transpose()? };
-    a.out.write(&terrio::ops::pixel::reclassify(&ds, &o)?, &a.output)
+    a.out.write_from(&terrio::ops::pixel::reclassify(&ds, &o)?, &a.output, &[&a.input])
 }
 
 /// `terrio as-features`.
@@ -199,5 +199,5 @@ pub fn blend(a: BlendArgs) -> terrio::Result<()> {
     let options = terrio::ops::blend::BlendOptions { operator: terrio::ops::blend::BlendOperator::parse(&a.operator)?, opacity: a.opacity };
     let base = open(&a.input)?;
     let overlay = open(&a.overlay)?;
-    a.out.write(&terrio::ops::blend::blend(&base, &overlay, &options)?, &a.output)
+    a.out.write_from(&terrio::ops::blend::blend(&base, &overlay, &options)?, &a.output, &[&a.input, &a.overlay])
 }

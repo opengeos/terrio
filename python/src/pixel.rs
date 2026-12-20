@@ -4,7 +4,7 @@
 use crate::Detach;
 use crate::PyResultExt;
 use crate::invalid;
-use crate::ops::{finish_raster, input_raster, vector_write_options, write_mode};
+use crate::ops::{finish_raster_from, input_raster, vector_write_options, write_mode};
 use crate::raster::PyRaster;
 use crate::vector::PyLayer;
 use pyo3::prelude::*;
@@ -53,7 +53,7 @@ fn unscale(
     let o = UnscaleOptions { output_type: ot.map(parse_data_type).transpose().py()? };
     let ds = input_raster(py, src)?;
     let out = py.detach_result(|| terrio::ops::pixel::unscale(&ds, &o)).py()?;
-    finish_raster(py, out, dst, format, compress, tile_size, bigtiff, options)
+    finish_raster_from(py, out, dst, format, compress, tile_size, bigtiff, options, &[src])
 }
 
 /// Replaces nodata values with an alpha band, like `terrio nodata-to-alpha` (GDAL's
@@ -96,7 +96,7 @@ fn nodata_to_alpha(
     let o = NodataToAlphaOptions { nodata };
     let ds = input_raster(py, src)?;
     let out = py.detach_result(|| terrio::ops::pixel::nodata_to_alpha(&ds, &o)).py()?;
-    finish_raster(py, out, dst, format, compress, tile_size, bigtiff, options)
+    finish_raster_from(py, out, dst, format, compress, tile_size, bigtiff, options, &[src])
 }
 
 /// Maps values or ranges of values to new values, like `terrio reclassify` (GDAL's
@@ -139,7 +139,7 @@ fn reclassify(
     let o = ReclassifyOptions { mapping, output_type: ot.map(parse_data_type).transpose().py()? };
     let ds = input_raster(py, src)?;
     let out = py.detach_result(|| terrio::ops::pixel::reclassify(&ds, &o)).py()?;
-    finish_raster(py, out, dst, format, compress, tile_size, bigtiff, options)
+    finish_raster_from(py, out, dst, format, compress, tile_size, bigtiff, options, &[src])
 }
 
 /// One vector feature per pixel, like `terrio as-features` (GDAL's `gdal raster as-features`).
@@ -228,7 +228,7 @@ fn blend(
 ) -> PyResult<PyRaster> {
     let o = terrio::ops::blend::BlendOptions { operator: terrio::ops::blend::BlendOperator::parse(operator).py()?, opacity };
     let base = input_raster(py, src)?;
-    let overlay = input_raster(py, overlay)?;
-    let out = py.detach_result(|| terrio::ops::blend::blend(&base, &overlay, &o)).py()?;
-    finish_raster(py, out, dst, format, compress, tile_size, bigtiff, options)
+    let overlay_ds = input_raster(py, overlay)?;
+    let out = py.detach_result(|| terrio::ops::blend::blend(&base, &overlay_ds, &o)).py()?;
+    finish_raster_from(py, out, dst, format, compress, tile_size, bigtiff, options, &[src, overlay])
 }

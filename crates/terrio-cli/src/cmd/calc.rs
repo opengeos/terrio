@@ -243,7 +243,8 @@ pub fn run(a: Args) -> terrio::Result<()> {
     };
     let _ = (a.overwrite, a.quiet);
     let out = calc(&inputs, &o)?;
-    a.out.write(&out, &output)
+    let sources: Vec<&str> = named.iter().map(|(_, p)| p.as_str()).collect();
+    a.out.write_from(&out, &output, &sources)
 }
 
 #[cfg(test)]

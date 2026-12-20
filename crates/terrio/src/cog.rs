@@ -546,6 +546,14 @@ pub(crate) trait WindowSource: Send + Sync {
     fn input_paths(&self) -> Result<Vec<String>> {
         Err(Error::Unsupported("source inventory unavailable".into()))
     }
+    /// Primary source paths (without implicit `.msk`/`.ovr` sidecars). Used to avoid deleting
+    /// `{output}.msk` when it is itself one of the inputs.
+    fn primary_input_paths(&self) -> Result<Vec<String>> {
+        match self.streamed() {
+            Some(source) => source.checked_inputs(),
+            None => self.input_paths(),
+        }
+    }
     /// The raster the handles of [`LazyRaster::shared`] read, whose overviews a COG copies.
     fn shared_reader(&self) -> Option<&Mutex<LazyRaster>> {
         None
@@ -676,6 +684,9 @@ impl SharedRaster {
 impl WindowSource for SharedRaster {
     fn shared_reader(&self) -> Option<&Mutex<LazyRaster>> {
         Some(&self.reader)
+    }
+    fn primary_input_paths(&self) -> Result<Vec<String>> {
+        self.lock()?.primary_input_paths()
     }
     fn tiff_block_range(&mut self, band: usize, x: usize, y: usize, overview: Option<usize>) -> Result<Option<(u64, u64)>> {
         self.lock()?.tiff_block_range(band, x, y, overview)
@@ -1008,6 +1019,42 @@ impl LazyRaster {
             // A source that does not say (most windowed sources) falls back to its header's flag.
             Inner::Source(ds, source) => source.geotransform_present().or(ds.geotransform_present).unwrap_or(true),
             Inner::Memory(ds) => ds.geotransform_present.unwrap_or(true),
+        }
+    }
+
+    pub(crate) fn primary_input_paths(&self) -> Result<Vec<String>> {
+        let _scope = self.enter_asset_read()?;
+        match &self.inner {
+            Inner::Tiff(t) => {
+                let mut paths = t.file.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>();
+                if let Some(path) = &t.backing_file {
+                    paths.push(path.to_string_lossy().into_owned());
+                }
+                if let Some(path) = t.zip.as_ref().and_then(|zip| zip.native_archive()) {
+                    paths.push(path.to_string_lossy().into_owned());
+                }
+                Ok(paths)
+            }
+            Inner::Memory(_) => Ok(Vec::new()),
+            Inner::Source(_, source) => source.primary_input_paths(),
+        }
+    }
+
+    /// Sets [`crate::RasterWriteOptions::keep_mask_sidecar`] when `{path}.msk` is one of this
+    /// raster's primary inputs (including through a VRT, catalog, symlink or hard link), so
+    /// writing to `path` does not delete its own source.
+    pub fn keep_source_mask(&self, options: &mut crate::RasterWriteOptions, path: &str) {
+        if options.keep_mask_sidecar {
+            return;
+        }
+        let mask = format!("{path}.msk");
+        if std::fs::symlink_metadata(&mask).is_err() {
+            return;
+        }
+        if let Ok(paths) = self.primary_input_paths()
+            && crate::ops::strips::overwrites(&mask, &paths)
+        {
+            options.keep_mask_sidecar = true;
         }
     }
 
@@ -2560,6 +2607,12 @@ impl LazyRaster {
             &with_block
         } else {
             options
+        };
+        let mut keep_mask;
+        let options = {
+            keep_mask = options.clone();
+            self.keep_source_mask(&mut keep_mask, path);
+            if keep_mask.keep_mask_sidecar != options.keep_mask_sidecar { &keep_mask } else { options }
         };
         // A COG written from a GeoTIFF with overviews copies them, as GDAL's COG driver does.
         let copy = self.overviews_to_copy(path, options)?;
@@ -6723,23 +6776,31 @@ mod tests {
     }
 
     /// A GeoTIFF or COG written whole over a file, as `write_raster_dataset` does, removes the `.msk`
-    /// sidecar of the file it replaces: it would mask the new file's pixels.
+    /// sidecar of the file it replaces (matching GDAL 3.13.3): it would mask the new file's pixels.
+    /// An orphan `.msk` beside no existing file, or a write with `keep_mask_sidecar`, keeps it.
     #[test]
     fn a_whole_write_removes_the_stale_msk_sidecar() {
         for driver in [RasterDriver::GTiff, RasterDriver::Cog] {
             let dir = tempfile::tempdir().unwrap();
             let tif = dir.path().join("w.tif").to_str().unwrap().to_string();
-            let write = |path: &str, value: u8| {
+            let msk = format!("{tif}.msk");
+            let write = |path: &str, value: u8, keep_mask_sidecar: bool| {
                 let cfg = crate::raster::RasterConfig { cols: 8, rows: 8, bands: 1, data_type: DataType::U8, ..Default::default() };
                 let r = crate::raster::Raster::from_data_native(cfg, RasterData::U8(vec![value; 64])).unwrap();
-                let options = crate::RasterWriteOptions { driver: Some(driver), ..Default::default() };
+                let options = crate::RasterWriteOptions { driver: Some(driver), keep_mask_sidecar, ..Default::default() };
                 crate::write_raster_dataset(&RasterDataset::with_driver(r, driver, false), path, &options).unwrap();
             };
-            write(&tif, 7);
-            write(&format!("{tif}.msk"), 0);
+            // Orphan .msk with no existing output file stays, as in GDAL 3.13.3.
+            write(&msk, 0, false);
+            write(&tif, 7, false);
+            assert!(std::path::Path::new(&msk).exists(), "{driver:?}: orphan .msk stays");
             assert!(LazyRaster::open(&tif).unwrap().has_mask());
-            write(&tif, 9);
-            assert!(!std::path::Path::new(&format!("{tif}.msk")).exists(), "{driver:?}");
+            // Overwriting with keep_mask_sidecar keeps the sidecar.
+            write(&tif, 8, true);
+            assert!(std::path::Path::new(&msk).exists(), "{driver:?}: keep_mask_sidecar preserves .msk");
+            // Overwriting an existing file without keep_mask_sidecar removes its stale .msk.
+            write(&tif, 9, false);
+            assert!(!std::path::Path::new(&msk).exists(), "{driver:?}");
             let mut r = LazyRaster::open(&tif).unwrap();
             assert!(!r.has_mask(), "{driver:?}");
             assert_eq!(r.read().unwrap().raster.data.to_f64_vec(), vec![9.0; 64]);

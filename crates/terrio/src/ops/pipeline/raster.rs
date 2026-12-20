@@ -166,6 +166,9 @@ impl WindowSource for View {
     fn input_paths(&self) -> Result<Vec<String>> {
         self.lock()?.input_paths()
     }
+    fn primary_input_paths(&self) -> Result<Vec<String>> {
+        self.lock()?.primary_input_paths()
+    }
     fn streamed(&self) -> Option<&dyn StreamedSource> {
         Some(self)
     }

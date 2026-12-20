@@ -64,7 +64,7 @@ pub fn run(a: Args) -> terrio::Result<()> {
         out_of_range: a.ov,
         observer_spacing: a.os,
     };
-    a.out.write(&viewshed(&ds, &o)?, &a.output)
+    a.out.write_from(&viewshed(&ds, &o)?, &a.output, &[&a.input])
 }
 
 #[cfg(test)]
