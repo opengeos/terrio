@@ -33,9 +33,11 @@ def _dimensions(path):
     names = {}
     for p in sorted(path.rglob("*")):
         if p.name == ".zattrs" and p.parent != path:
-            names[p.parent.name] = json.loads(p.read_text()).get("_ARRAY_DIMENSIONS")
+            names[p.parent.name] = json.loads(p.read_text(encoding="utf-8")).get(
+                "_ARRAY_DIMENSIONS"
+            )
         elif p.name == "zarr.json" and p.parent != path:
-            meta = json.loads(p.read_text())
+            meta = json.loads(p.read_text(encoding="utf-8"))
             if meta.get("node_type") == "array":
                 names[p.parent.name] = meta.get("dimension_names")
     return names
@@ -87,7 +89,17 @@ def test_a_store_written_by_to_raster_takes_bands_by_its_own_name(tmp_path):
         np.testing.assert_array_equal(src.read(), da.values)
 
 
+def _case_insensitive(directory):
+    """Whether the volume of `directory` holds `a` and `A` as one name (macOS and Windows do)."""
+    (directory / "case_probe").write_text("")
+    return (directory / "CASE_PROBE").exists()
+
+
 def test_a_store_named_after_a_dimension_keeps_gdals_names(tmp_path):
+    # GDAL's layout puts the array `x` beside the coordinate array `X`: one directory on a
+    # case-insensitive volume, so the two names can only be told apart on a case-sensitive one.
+    if _case_insensitive(tmp_path):
+        pytest.skip("the array `x` and GDAL's coordinate array `X` share a directory on this volume")
     da = _array(("band", "y", "x"), 2)
     path = tmp_path / "x.zarr"
     da.terrio.to_raster(str(path))
