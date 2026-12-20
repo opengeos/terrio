@@ -83,7 +83,7 @@ jobs:
       - name: Install R test and oracle dependencies
         shell: bash
         run: |
-          Rscript -e 'install.packages(c("testthat", "jsonlite", "wk", "sf", "terra"), quiet = TRUE)'
+          Rscript -e 'install.packages(c("testthat", "jsonlite", "wk", "sf", "terra"), repos = Sys.getenv("RSPM", "https://cloud.r-project.org"), quiet = TRUE)'
       - name: Run R CMD check on vendored tarball
         shell: bash
         run: |
