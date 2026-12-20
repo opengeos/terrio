@@ -34,9 +34,11 @@ def _dimensions(path):
     names = {}
     for p in sorted(path.rglob("*")):
         if p.name == ".zattrs" and p.parent != path:
-            names[p.parent.name] = json.loads(p.read_text()).get("_ARRAY_DIMENSIONS")
+            names[p.parent.name] = json.loads(p.read_text(encoding="utf-8")).get(
+                "_ARRAY_DIMENSIONS"
+            )
         elif p.name == "zarr.json" and p.parent != path:
-            meta = json.loads(p.read_text())
+            meta = json.loads(p.read_text(encoding="utf-8"))
             if meta.get("node_type") == "array":
                 names[p.parent.name] = meta.get("dimension_names")
     return names
@@ -88,16 +90,20 @@ def test_a_store_written_by_to_raster_takes_bands_by_its_own_name(tmp_path):
         np.testing.assert_array_equal(src.read(), da.values)
 
 
-def test_a_store_named_after_a_dimension_keeps_gdals_names(tmp_path):
+@pytest.mark.parametrize(("store", "x_dim"), [("col.zarr", "col"), ("x.zarr", "x")])
+def test_a_store_named_after_a_dimension_keeps_gdals_names(tmp_path, store, x_dim):
     da = _array(("band", "y", "x"), 2)
-    path = tmp_path / "x.zarr"
-    if sys.platform in ("darwin", "win32"):
+    if x_dim != "x":
+        da = da.rename(x=x_dim).terrio.set_spatial_dims(x_dim=x_dim, y_dim="y")
+    path = tmp_path / store
+    if x_dim == "x" and sys.platform in ("darwin", "win32"):
         # Volumes that ignore case: the array `x` and GDAL's `X` would be one directory.
         with pytest.raises(terrio.rio.errors.RasterioIOError, match="rename the store"):
             da.terrio.to_raster(str(path))
         return
     da.terrio.to_raster(str(path))
-    assert _dimensions(path)["x"] == ["Band", "Y", "X"]
+    stem = store[: -len(".zarr")]
+    assert _dimensions(path)[stem] == ["Band", "Y", "X"]
     with terrio.rio.open(str(path)) as src:
         np.testing.assert_array_equal(src.read(), da.values)
 
