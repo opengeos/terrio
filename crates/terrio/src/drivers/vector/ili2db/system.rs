@@ -21,6 +21,8 @@ pub(super) struct ClassTable {
     /// The qualified name in the model, `Model.Topic.Class`.
     pub ili: String,
     pub name: String,
+    /// The index of its `T_basket` column.
+    pub index: String,
     pub sql: String,
     pub description: Option<String>,
     pub display_name: Option<String>,
@@ -242,7 +244,7 @@ pub(super) fn database(source: &Source, classes: Vec<ClassTable>, enums: Vec<Enu
     let mut tables: Vec<Table> = GEOPACKAGE.iter().zip(gpkg_rows).map(|(t, rows)| declared(t, rows)).collect();
     let mut indexes = Vec::new();
     for class in classes {
-        let index = super::tables::class_basket_index(&class.name);
+        let index = class.index;
         let sql = format!("CREATE INDEX {index} ON {} ( t_basket )", class.name);
         indexes.push(Index { name: index, table: class.name.clone(), sql, columns: vec![1] });
         tables.push(Table { name: class.name, sql: class.sql, rows: Vec::new(), autoindexes: Vec::new() });

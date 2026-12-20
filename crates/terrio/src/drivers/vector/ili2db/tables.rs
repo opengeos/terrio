@@ -154,11 +154,8 @@ pub(super) const SYSTEM: &[Declared] = &[
     ),
 ];
 
-/// The name of the index of the basket table, and of the class tables (one place, for the schema and the collision check).
+/// The name of the index of the basket table.
 pub(super) const BASKET_INDEX_NAME: &str = "T_ILI2DB_BASKET_dataset_idx";
-pub(super) fn class_basket_index(table: &str) -> String {
-    format!("{table}_t_basket_idx")
-}
 
 pub(super) const BASKET_INDEX: &str = "CREATE INDEX T_ILI2DB_BASKET_dataset_idx ON t_ili2db_basket ( dataset )";
 
