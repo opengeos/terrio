@@ -21,7 +21,9 @@ crate-type = ["staticlib", "lib"]
 doctest = false
 
 [features]
-default = ["zarr", "flatgeobuf", "tiles", "webp", "crs-fallback", "vector-ops"]
+default = ["parquet", "zarr", "flatgeobuf", "tiles", "webp", "crs-fallback", "vector-ops"]
+# Pure-Rust GeoParquet and Arrow C Data Stream / IPC bridge.
+parquet = ["terrio/parquet"]
 # Pure-Rust Zarr v2/v3 and GeoZarr (adds only lz4_flex, WASM-safe).
 zarr = ["terrio/zarr"]
 # Hilbert spatial-indexed streaming vectors (pure Rust, WASM-safe).
@@ -36,6 +38,7 @@ crs-fallback = ["terrio/crs-fallback"]
 vector-ops = ["terrio/vector-ops"]
 
 [dependencies]
+arrow-array = { version = "60", features = ["ffi"] }
 savvy = "0.11.0"
 serde_json = "1"
 terrio = { path = "../../../crates/terrio", default-features = false }

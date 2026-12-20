@@ -15,6 +15,10 @@ SEXP savvy_tr_rasterize_impl__ffi(SEXP c_arg__v, SEXP c_arg__burn, SEXP c_arg__a
 SEXP savvy_tr_threads_impl__ffi(SEXP c_arg__n);
 SEXP savvy_tr_validate_cog_bytes_impl__ffi(SEXP c_arg__raw, SEXP c_arg__strict, SEXP c_arg__profile, SEXP c_arg__has_full_check, SEXP c_arg__full_check);
 SEXP savvy_tr_validate_cog_path_impl__ffi(SEXP c_arg__path, SEXP c_arg__strict, SEXP c_arg__profile, SEXP c_arg__has_full_check, SEXP c_arg__full_check);
+SEXP savvy_tr_vect_from_arrow_ipc_impl__ffi(SEXP c_arg__ipc_bytes, SEXP c_arg__layer_name, SEXP c_arg__crs);
+SEXP savvy_tr_vect_from_arrow_stream_impl__ffi(SEXP c_arg__stream_xptr, SEXP c_arg__layer_name, SEXP c_arg__crs);
+SEXP savvy_tr_vect_to_arrow_ipc_impl__ffi(SEXP c_arg__v, SEXP c_arg__geometry_encoding, SEXP c_arg__coordinates, SEXP c_arg__geometry_column, SEXP c_arg__fid_column);
+SEXP savvy_tr_vect_to_arrow_stream_impl__ffi(SEXP c_arg__v, SEXP c_arg__stream_xptr, SEXP c_arg__geometry_encoding, SEXP c_arg__coordinates, SEXP c_arg__geometry_column, SEXP c_arg__fid_column);
 SEXP savvy_tr_version_impl__ffi(void);
 SEXP savvy_tr_warp_impl__ffi(SEXP c_arg__r, SEXP c_arg__dst_crs, SEXP c_arg__src_crs, SEXP c_arg__res, SEXP c_arg__extent, SEXP c_arg__size, SEXP c_arg__resampling, SEXP c_arg__target_aligned_pixels, SEXP c_arg__crop_to_cutline, SEXP c_arg__cutline);
 SEXP savvy_tr_zonal_impl__ffi(SEXP c_arg__r, SEXP c_arg__zones, SEXP c_arg__stats, SEXP c_arg__fractional, SEXP c_arg__all_touched);

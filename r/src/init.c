@@ -124,6 +124,26 @@ SEXP savvy_tr_validate_cog_path_impl__impl(SEXP c_arg__path, SEXP c_arg__strict,
     return handle_result(res);
 }
 
+SEXP savvy_tr_vect_from_arrow_ipc_impl__impl(SEXP c_arg__ipc_bytes, SEXP c_arg__layer_name, SEXP c_arg__crs) {
+    SEXP res = savvy_tr_vect_from_arrow_ipc_impl__ffi(c_arg__ipc_bytes, c_arg__layer_name, c_arg__crs);
+    return handle_result(res);
+}
+
+SEXP savvy_tr_vect_from_arrow_stream_impl__impl(SEXP c_arg__stream_xptr, SEXP c_arg__layer_name, SEXP c_arg__crs) {
+    SEXP res = savvy_tr_vect_from_arrow_stream_impl__ffi(c_arg__stream_xptr, c_arg__layer_name, c_arg__crs);
+    return handle_result(res);
+}
+
+SEXP savvy_tr_vect_to_arrow_ipc_impl__impl(SEXP c_arg__v, SEXP c_arg__geometry_encoding, SEXP c_arg__coordinates, SEXP c_arg__geometry_column, SEXP c_arg__fid_column) {
+    SEXP res = savvy_tr_vect_to_arrow_ipc_impl__ffi(c_arg__v, c_arg__geometry_encoding, c_arg__coordinates, c_arg__geometry_column, c_arg__fid_column);
+    return handle_result(res);
+}
+
+SEXP savvy_tr_vect_to_arrow_stream_impl__impl(SEXP c_arg__v, SEXP c_arg__stream_xptr, SEXP c_arg__geometry_encoding, SEXP c_arg__coordinates, SEXP c_arg__geometry_column, SEXP c_arg__fid_column) {
+    SEXP res = savvy_tr_vect_to_arrow_stream_impl__ffi(c_arg__v, c_arg__stream_xptr, c_arg__geometry_encoding, c_arg__coordinates, c_arg__geometry_column, c_arg__fid_column);
+    return handle_result(res);
+}
+
 SEXP savvy_tr_version_impl__impl(void) {
     SEXP res = savvy_tr_version_impl__ffi();
     return handle_result(res);
@@ -387,6 +407,10 @@ static const R_CallMethodDef CallEntries[] = {
     {"savvy_tr_threads_impl__impl", (DL_FUNC) &savvy_tr_threads_impl__impl, 1},
     {"savvy_tr_validate_cog_bytes_impl__impl", (DL_FUNC) &savvy_tr_validate_cog_bytes_impl__impl, 5},
     {"savvy_tr_validate_cog_path_impl__impl", (DL_FUNC) &savvy_tr_validate_cog_path_impl__impl, 5},
+    {"savvy_tr_vect_from_arrow_ipc_impl__impl", (DL_FUNC) &savvy_tr_vect_from_arrow_ipc_impl__impl, 3},
+    {"savvy_tr_vect_from_arrow_stream_impl__impl", (DL_FUNC) &savvy_tr_vect_from_arrow_stream_impl__impl, 3},
+    {"savvy_tr_vect_to_arrow_ipc_impl__impl", (DL_FUNC) &savvy_tr_vect_to_arrow_ipc_impl__impl, 5},
+    {"savvy_tr_vect_to_arrow_stream_impl__impl", (DL_FUNC) &savvy_tr_vect_to_arrow_stream_impl__impl, 6},
     {"savvy_tr_version_impl__impl", (DL_FUNC) &savvy_tr_version_impl__impl, 0},
     {"savvy_tr_warp_impl__impl", (DL_FUNC) &savvy_tr_warp_impl__impl, 10},
     {"savvy_tr_zonal_impl__impl", (DL_FUNC) &savvy_tr_zonal_impl__impl, 5},

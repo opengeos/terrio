@@ -121,12 +121,14 @@
 #'
 #' Opens vector datasets (`FlatGeobuf`, `GeoPackage`, `GeoJSON`, `GeoJSONSeq`,
 #' `TopoJSON`, `Shapefile`, `KML`/`KMZ`, `GML`, `GPX`, `CSV`, `MapInfo`,
-#' `CityJSON`, `PMTiles`, `MBTiles`), parses WKT/GeoJSON strings, or converts `sf` and
-#' coordinate `data.frame` objects.
+#' `CityJSON`, `PMTiles`, `MBTiles`, `Parquet` / `GeoParquet`), parses WKT/GeoJSON
+#' strings, or converts `sf`, `nanoarrow_array_stream`, and coordinate `data.frame`
+#' objects.
 #'
 #' @param x A file path, WKT/GeoJSON text string, `raw` byte
 #'   vector, `data.frame` / `matrix` of `(x, y)` coordinates, `sf`/`sfc`,
-#'   'wk' vector (`wk::wkb()`, `wk::wkt()`, `wk::xy()`, ...), or `SpatVector`.
+#'   'wk' vector (`wk::wkb()`, `wk::wkt()`, `wk::xy()`, ...),
+#'   `nanoarrow_array_stream`, or `SpatVector`.
 #' @param layer Optional layer name for multi-layer containers (`GeoPackage`,
 #'   `KML`, `PMTiles`).
 #' @param ext Optional spatial filter extent: a named numeric
@@ -134,8 +136,9 @@
 #'   `sf::st_bbox()` or `terrio_bounds`, in the layer's CRS. Unnamed numerics are
 #'   an error.
 #' @param crs Coordinate reference system string when constructing from text,
-#'   WKB, or coordinates. For `sf`, `sfc`, 'wk' and `SpatVector` input it replaces
-#'   the object's own CRS. It is an error for a file or raw bytes.
+#'   WKB, or coordinates. For `sf`, `sfc`, 'wk', `nanoarrow_array_stream`, and
+#'   `SpatVector` input it replaces the object's own CRS. It is an error for a
+#'   file or raw bytes.
 #' @param skip Number of initial features to skip (`0L` default).
 #' @param max_features Maximum number of features to read (`-1L` for all).
 #'   `ext`, `skip` and `max_features` apply when reading a file or raw bytes;
@@ -197,6 +200,16 @@ tr_vector <- function(
       attrs = attrs,
       layer_name = if (nzchar(layer)) as.character(layer)[1L] else "wk",
       crs_override = if (nzchar(crs)) as.character(crs)[1L] else NULL
+    ))
+  }
+  if (inherits(x, "nanoarrow_array_stream")) {
+    if (!is.null(attrs) || !is.null(geom_cols)) {
+      stop("`attrs` and `geom_cols` do not apply to a `nanoarrow_array_stream`.", call. = FALSE)
+    }
+    return(tr_from_arrow(
+      x,
+      layer = if (nzchar(layer)) as.character(layer)[1L] else NULL,
+      crs = if (nzchar(crs)) as.character(crs)[1L] else NULL
     ))
   }
   if (inherits(x, c("sf", "sfc", "SpatVector"))) {
