@@ -1549,7 +1549,6 @@ fn remote_geopackages_stream_by_range() {
         });
     }
     let bytes = crate::drivers::vector::geopackage::to_bytes(&[big]).unwrap();
-    let size = bytes.len();
     let big_local = dir.path().join("big.gpkg").to_string_lossy().into_owned();
     std::fs::write(&big_local, &bytes).unwrap();
     let (base, seen) = crate::http::test_server(bytes);
@@ -1717,6 +1716,56 @@ fn remote_geopackage_bbox_open_vector_reads_by_range() {
     let options = VectorOpenOptions { spatial_filter: small, ..Default::default() };
     assert!(read_remote_gpkg_in(&format!("{base}/tiles.gpkg"), &options).unwrap().is_none());
     assert!(crate::open_vector(&format!("{base}/tiles.gpkg"), &options).is_err());
+}
+
+/// Catches a remote GeoPackage read by range from two versions of the file: its validator changes
+/// at the last request of the read, and the read fails, as the download it replaces fails, instead
+/// of reading one version's rows through another's R-tree. And a URL with a query selects its one
+/// layer by the file's name, not by the query's last `/` segment, as the download does.
+#[cfg(all(remote, feature = "sqlite"))]
+#[test]
+fn remote_geopackage_bbox_read_by_range_is_pinned_and_ignores_the_query() {
+    use std::sync::atomic::Ordering;
+    let _guard = crate::http::cache_test_guard();
+    let mut layer = Layer::new("pts");
+    layer.add_field(FieldDef::new("name", FieldType::Text));
+    for i in 0..20_000i64 {
+        layer.push(Feature {
+            fid: i as u64,
+            geometry: Some(Geometry::point(i as f64, 0.0)),
+            attributes: vec![FieldValue::Text(format!("row {i} {}", "x".repeat(100)))],
+        });
+    }
+    let bytes = crate::drivers::vector::geopackage::to_bytes(&[layer]).unwrap();
+    let small = VectorOpenOptions { spatial_filter: Some((5000.0, -1.0, 5400.0, 1.0)), ..Default::default() };
+    crate::par::with_thread_limit(1, || {
+        // A weak validator, so that no `If-Range` turns the change into a whole file.
+        let (base, served) = crate::http::tests::serve_versioned(bytes.clone(), "W/\"1\"");
+        let url = format!("{base}/points.gpkg");
+        let mut counts = Vec::new();
+        for _ in 0..2 {
+            crate::http::clear_cache();
+            let before = served.requests.load(Ordering::SeqCst);
+            assert_eq!(crate::open_vector(&url, &small).unwrap().layers[0].features.len(), 401);
+            counts.push(served.requests.load(Ordering::SeqCst) - before);
+        }
+        assert_eq!(counts[0], counts[1], "the same read, the same requests");
+        assert!(counts[0] > 2, "read by range: {counts:?}");
+        crate::http::clear_cache();
+        let before = served.requests.load(Ordering::SeqCst);
+        *served.change_at.lock().unwrap() = Some((before + counts[0], "W/\"2\"".to_string()));
+        let error = crate::open_vector(&url, &small).unwrap_err();
+        assert!(error.to_string().contains("changed while it was being read"), "{error}");
+    });
+    let (base, seen) = crate::http::test_server(bytes);
+    let url = format!("{base}/points.gpkg?sig=a/y");
+    crate::http::clear_cache();
+    let by_stem = VectorOpenOptions { layers: vec!["points".to_string()], ..small.clone() };
+    assert_eq!(crate::open_vector(&url, &by_stem).unwrap().layers[0].features.len(), 401);
+    let ranges = std::mem::take(&mut *seen.lock().unwrap());
+    assert!(ranges.iter().all(Option::is_some) && ranges.len() <= 40, "read by range: {ranges:?}");
+    let by_query = VectorOpenOptions { layers: vec!["y".to_string()], ..small };
+    assert!(crate::open_vector(&url, &by_query).is_err(), "the query's last segment is not the file's name");
 }
 
 /// Moves each interior page that sits above leaves to the place of its last leaf (and the leaf to

@@ -2143,9 +2143,13 @@ pub(crate) fn read_remote_gpkg_in(path: &str, options: &VectorOpenOptions) -> Re
     // As the download it replaces checked it: by name and by content.
     crate::formats::check_allowed(path, Some(crate::formats::Kind::Vector))?;
     let Ok((reader, http)) = open_remote_gpkg(&remote) else { return Ok(None) };
-    let open = || sqlite::FileDb::open_remote(reader.clone(), &http);
+    // Pinned, as the download rejects a file that changes while it is read: pages of two
+    // versions could find rows the R-tree of neither holds.
+    let open = || sqlite::FileDb::open_remote_with(reader.clone(), &http, None, true);
     let Ok(db) = open() else { return Ok(None) };
-    let Ok(Some(readers)) = open_gpkg_within(path, options, DEFAULT_CHUNK, open, Some(db.pages().max(1))) else { return Ok(None) };
+    // Without its query, as the download selects and names layers (a signed query may hold a `/`).
+    let shown = path.trim().split(['?', '#']).next().unwrap_or(path);
+    let Ok(Some(readers)) = open_gpkg_within(shown, options, DEFAULT_CHUNK, open, Some(db.pages().max(1))) else { return Ok(None) };
     readers.into_iter().map(FeatureReader::read_all).collect::<Result<Vec<_>>>().map(Some)
 }
 

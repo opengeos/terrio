@@ -9367,6 +9367,9 @@ pub(crate) mod tests {
         pub(crate) requests: AtomicU64,
         /// The requests that carried `If-Range`.
         pub(crate) if_range: AtomicU64,
+        /// A validator the file takes from the request with this number on (counted from 1): a
+        /// file changed in the middle of a read.
+        pub(crate) change_at: Mutex<Option<(u64, String)>>,
     }
 
     impl Versioned {
@@ -9386,6 +9389,7 @@ pub(crate) mod tests {
             file: Mutex::new((data, validator.to_string())),
             requests: AtomicU64::new(0),
             if_range: AtomicU64::new(0),
+            change_at: Mutex::new(None),
         });
         let served = state.clone();
         std::thread::spawn(move || {
@@ -9406,7 +9410,10 @@ pub(crate) mod tests {
                     Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
                 });
                 let if_range = value("if-range");
-                served.requests.fetch_add(1, Ordering::SeqCst);
+                let n = served.requests.fetch_add(1, Ordering::SeqCst) + 1;
+                if let Some((_, validator)) = served.change_at.lock().unwrap().take_if(|(at, _)| *at <= n) {
+                    served.file.lock().unwrap().1 = validator;
+                }
                 served.if_range.fetch_add(u64::from(if_range.is_some()), Ordering::SeqCst);
                 let (data, validator) = served.file.lock().unwrap().clone();
                 let header = if validator.starts_with('"') || validator.starts_with("W/") { "ETag" } else { "Last-Modified" };
