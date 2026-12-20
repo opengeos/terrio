@@ -75,7 +75,7 @@ pub(super) fn enumeration_table(topic: &str, class: &str, attribute: &str) -> Re
 
 /// The name of the table of an enumeration when a class or another table has its own: `model_name` for a
 /// domain of the model, `modeltopic_name` for one of a topic and `modeltopic_class_attribute` for an
-/// attribute. Only when nothing has to be cut, which has not been compared with `ili2gpkg`.
+/// attribute (where the model is cut to 12 letters). Refuses names that would need any further cut.
 pub(super) fn enumeration_table_of_model(ili: &str) -> Result<String> {
     let parts: Vec<&str> = ili.split('.').collect();
     let name = match parts.as_slice() {

@@ -195,16 +195,22 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result
             tables.push(table);
         }
     }
+    let mut enum_tables = HashSet::new();
     for i in late {
-        if take(&enums[i].name).is_err() {
+        if let Err(err) = take(&enums[i].name) {
+            let lower = enums[i].name.to_ascii_lowercase();
             // `ili2gpkg` gives the model and the topic to one of two enumerations that repeat a name, whichever, so it cannot be matched.
-            if !used.tables.contains(&enums[i].name.to_ascii_lowercase()) {
+            if enum_tables.contains(&lower) {
                 return Err(unsupported(format_args!("two enumerations with the same table name ({})", enums[i].name)));
+            }
+            if !used.tables.contains(&lower) {
+                return Err(err);
             }
             enums[i].name = names::enumeration_table_of_model(&enums[i].ili)?;
             check_table(&enums[i].name)?;
             take(&enums[i].name)?;
         }
+        enum_tables.insert(enums[i].name.to_ascii_lowercase());
     }
     if let Some(what) = model.unmapped {
         return Err(unsupported(what));
@@ -836,9 +842,11 @@ mod tests {
         let view_topic = b"INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC T = CLASS C = x : TEXT; END C; END T; VIEW TOPIC Vt = VIEW V PROJECTION OF T.C; = ALL OF C; END V; END Vt; END M.";
         let e = import_interlis_ili2db_bytes(EMPTY.as_bytes(), None, &[("m.ili".into(), view_topic.to_vec())]).err().unwrap();
         assert!(e.to_string().contains("VIEW TOPIC"), "{e}");
-        // Index name colliding with another class's table name.
+        // Index name colliding with another class's table name or an enumeration table name.
         let index_collision = import("CLASS C = END C; CLASS C_t_basket_idx = END C_t_basket_idx;").err().unwrap();
         assert!(index_collision.to_string().contains("collides"), "{index_collision}");
+        let enum_index_collision = import("CLASS C = T_basket_idx : (a, b); END C;").err().unwrap();
+        assert!(enum_index_collision.to_string().contains("collides"), "{enum_index_collision}");
         let ili = b"INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC T = CLASS C = END C; END T; END M.";
         let with_object = EMPTY.replace(r#"<M.T BID="b"/>"#, r#"<M.T BID="b"><M.T.C TID="1"/></M.T>"#);
         let e = import_interlis_ili2db_bytes(with_object.as_bytes(), None, &[("m.ili".into(), ili.to_vec())]).err().unwrap();
