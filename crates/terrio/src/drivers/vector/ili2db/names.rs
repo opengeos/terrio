@@ -4,12 +4,15 @@
 //! The names `ili2gpkg` 5.3.1 gives to tables, columns, keys and indexes with `--nameByTopic`,
 //! deduced from its output.
 
+use std::collections::HashSet;
+
 use super::{Result, unsupported};
 
 /// The longest name of a table or a column.
 pub(super) const MAX_NAME: usize = 60;
-/// The longest topic in the name of a table, and the longest table and column in the name of a key or an index.
+/// The longest topic in the name of a table.
 const MAX_TOPIC: usize = 17;
+/// The longest table in the name of a key or an index.
 const MAX_PART: usize = 26;
 
 /// `name` cut to `limit` letters by removing vowels from right to left, never the first three letters
@@ -32,32 +35,24 @@ pub(super) fn shorten(name: &str, limit: usize) -> Result<String> {
     Ok(String::from_utf8(bytes).expect("ASCII"))
 }
 
-/// `prefix_name` with `name` cut to what is left of `limit`.
-/// A class or domain name that is too long and has no vowel to remove is refused: `ili2gpkg` does not return from it.
-fn check_removable(name: &str, room: usize) -> Result<()> {
-    let removable = name.bytes().enumerate().any(|(i, b)| i >= 3 && i + 4 <= name.len() && b"aeiouAEIOU".contains(&b));
-    if name.len() > room && !removable {
-        return Err(unsupported(format_args!("the name '{name}', which is too long and has no vowel to remove")));
-    }
-    Ok(())
+/// Whether a vowel can be removed from `name`, which is never the first three letters nor the last three.
+pub(super) fn has_removable_vowel(name: &str) -> bool {
+    name.bytes().enumerate().any(|(i, b)| i >= 3 && i + 4 <= name.len() && b"aeiouAEIOU".contains(&b))
 }
 
 /// `prefix_name` with `name` cut to what is left of `limit`.
-pub(super) fn after(prefix: &str, name: &str, limit: usize) -> Result<String> {
-    let room = limit.saturating_sub(prefix.len() + 1);
-    check_removable(name, room)?;
-    Ok(format!("{prefix}_{}", shorten(name, room)?))
+pub(super) fn prefixed(prefix: &str, name: &str, limit: usize) -> Result<String> {
+    Ok(format!("{prefix}_{}", shorten(name, limit.saturating_sub(prefix.len() + 1))?))
 }
 
 /// The name of the table of a domain of the model, in lowercase.
 pub(super) fn model_table(name: &str) -> Result<String> {
-    check_removable(name, MAX_NAME)?;
     shorten(&name.to_ascii_lowercase(), MAX_NAME)
 }
 
 /// The name of the table of a class (or of a domain) of a topic, in lowercase.
 pub(super) fn table(topic: &str, name: &str) -> Result<String> {
-    after(&shorten(&topic.to_ascii_lowercase(), MAX_TOPIC)?, &name.to_ascii_lowercase(), MAX_NAME)
+    prefixed(&shorten(&topic.to_ascii_lowercase(), MAX_TOPIC)?, &name.to_ascii_lowercase(), MAX_NAME)
 }
 
 /// The name of the table of a class whose own is taken: the model and the topic go before it.
@@ -66,28 +61,36 @@ pub(super) fn table_of_model(model: &str, topic: &str, name: &str) -> Result<Str
     if prefix.len() > MAX_TOPIC {
         return Err(unsupported(format_args!("the name of the table '{name}', which repeats another and has a long model and topic")));
     }
-    after(&prefix, &name.to_ascii_lowercase(), MAX_NAME)
+    prefixed(&prefix, &name.to_ascii_lowercase(), MAX_NAME)
 }
 
 /// The name of the table of an enumeration written in an attribute.
 pub(super) fn enumeration_table(topic: &str, class: &str, attribute: &str) -> Result<String> {
-    let prefix = after(&shorten(&topic.to_ascii_lowercase(), 15)?, &class.to_ascii_lowercase(), 55)?;
+    // The topic is cut to 15 and the class to 55, so that the attribute has room.
+    let prefix = prefixed(&shorten(&topic.to_ascii_lowercase(), 15)?, &class.to_ascii_lowercase(), 55)?;
     // The attribute is cut to what is left, in half if it has no vowel to remove.
     let room = MAX_NAME.saturating_sub(prefix.len() + 1);
     Ok(format!("{prefix}_{}", shorten(&attribute.to_ascii_lowercase(), room)?))
 }
 
-/// The name of that table when another has its own: the model and the topic go before it. Only when
-/// nothing has to be cut, which has not been compared with `ili2gpkg`.
+/// The name of the table of an enumeration when a class or another table has its own: `model_name` for a
+/// domain of the model, `modeltopic_name` for one of a topic and `modeltopic_class_attribute` for an
+/// attribute. Only when nothing has to be cut, which has not been compared with `ili2gpkg`.
 pub(super) fn enumeration_table_of_model(ili: &str) -> Result<String> {
-    // `Model.Topic.Class.attribute` is `modeltopic_class_attribute`.
-    if let [model, topic, class, attribute] = ili.split('.').collect::<Vec<_>>()[..] {
-        let name = format!("{model}{topic}_{class}_{attribute}").to_ascii_lowercase();
-        if model.len() + topic.len() <= MAX_TOPIC && name.len() <= MAX_NAME {
-            return Ok(name);
+    let parts: Vec<&str> = ili.split('.').collect();
+    let name = match parts.as_slice() {
+        [model, name] => Some(format!("{model}_{name}")),
+        [model, topic, name] if model.len() + topic.len() <= MAX_TOPIC => Some(format!("{model}{topic}_{name}")),
+        // The model is cut to 12 letters, which is not so in the other two.
+        [model, topic, class, attribute] => {
+            let model = shorten(&model.to_ascii_lowercase(), 12)?;
+            (model.len() + topic.len() <= MAX_TOPIC).then(|| format!("{model}{topic}_{class}_{attribute}"))
         }
-    }
-    Err(unsupported(format_args!("the name of the table '{ili}', which repeats another and would be cut")))
+        _ => None,
+    };
+    name.map(|n| n.to_ascii_lowercase())
+        .filter(|n| n.len() <= MAX_NAME)
+        .ok_or_else(|| unsupported(format_args!("the name of the table '{ili}', which repeats another and would be cut")))
 }
 
 /// The table in the name of a key or an index.
@@ -96,7 +99,7 @@ pub(super) fn key_table(table: &str) -> Result<String> {
 }
 
 /// `name` if it is free and else with the first number that makes it free, as `ili2gpkg` numbers a name that repeats.
-pub(super) fn free(name: &str, taken: &mut std::collections::HashSet<String>) -> String {
+pub(super) fn free(name: &str, taken: &mut HashSet<String>) -> String {
     let mut out = name.to_string();
     let mut n = 0;
     while !taken.insert(out.to_ascii_lowercase()) {
@@ -118,10 +121,22 @@ mod tests {
         assert_eq!(table("Tema", &class).unwrap().len(), 60);
         assert_eq!(shorten("administrativo", 11).unwrap(), "admnstrtivo");
         assert_eq!(key_table("tema_consolidacionterritorialterritorialterritorialxa").unwrap(), "tem_cnsldcntrrrtrltrrtrlxa");
-        // No vowel to remove: a column is cut in half as `ili2gpkg` does, a table is refused as it does not return.
+        // No vowel to remove: the first half and the end are kept.
         let long = format!("Cl{}", "Bcd".repeat(20));
         assert_eq!(shorten(&long, 10).unwrap().len(), 10);
-        assert!(table("Tema", &long).is_err());
+        assert_eq!(table("Tema", &long).unwrap().len(), 60);
+        assert!(!has_removable_vowel(&long) && has_removable_vowel("administrativo"));
+    }
+
+    #[test]
+    fn the_table_of_an_enumeration_that_repeats_a_name_has_the_model_cut_to_12_letters_as_ili2gpkg() {
+        assert_eq!(enumeration_table_of_model("Abcdefghijklmn.T.A_B.E").unwrap(), "abcdfghjklmnt_a_b_e");
+        assert_eq!(enumeration_table_of_model("M.T.A_B.E").unwrap(), "mt_a_b_e");
+        assert_eq!(enumeration_table_of_model("M.Dm").unwrap(), "m_dm");
+        assert_eq!(enumeration_table_of_model("M.T.Dm").unwrap(), "mt_dm");
+        // A model and a topic of more than 17 letters, or a name that would be cut, have not been compared.
+        assert!(enumeration_table_of_model("Abcdefgh.Topicopicop.A_B.E").is_err());
+        assert!(enumeration_table_of_model(&format!("M.T.{}.E", "Ab".repeat(30))).is_err());
     }
 
     #[test]

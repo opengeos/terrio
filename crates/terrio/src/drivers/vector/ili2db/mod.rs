@@ -168,21 +168,21 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result
             Err(Error::InvalidArgument(format!("the table or index '{name}' collides with another schema name")))
         }
     };
+    // The tables of the enumerations, of domains and of attributes, are named after those of the classes.
+    let mut late = Vec::new();
     for domain in &model.domains {
         let at = Scope { model, topic: None };
         let name = names::model_table(&domain.name)?;
         enums.push(domain_table(&catalog, at, domain, name, None, &model.name)?);
-        take(&enums[enums.len() - 1].name)?;
+        late.push(enums.len() - 1);
     }
-    // The tables of the enumerations of the attributes are named after those of the classes.
-    let mut inline = Vec::new();
     for topic in &model.topics {
         check_topic(topic)?;
         let at = Scope { model, topic: Some(topic) };
         for domain in &topic.domains {
             let name = names::table(&topic.name, &domain.name)?;
             enums.push(domain_table(&catalog, at, domain, name, Some(&topic.name), &model.name)?);
-            take(&enums[enums.len() - 1].name)?;
+            late.push(enums.len() - 1);
         }
         for class in &topic.classes {
             let unqualified = model.imports.iter().any(|i| i.unqualified && i.model == "INTERLIS");
@@ -190,14 +190,19 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result
             for name in [table.name.clone(), table.index.clone()] {
                 take(&name)?;
             }
-            inline.extend(enums.len()..enums.len() + own.len());
+            late.extend(enums.len()..enums.len() + own.len());
             enums.extend(own);
             tables.push(table);
         }
     }
-    for i in inline {
+    for i in late {
         if take(&enums[i].name).is_err() {
+            // `ili2gpkg` gives the model and the topic to one of two enumerations that repeat a name, whichever, so it cannot be matched.
+            if !used.tables.contains(&enums[i].name.to_ascii_lowercase()) {
+                return Err(unsupported(format_args!("two enumerations with the same table name ({})", enums[i].name)));
+            }
             enums[i].name = names::enumeration_table_of_model(&enums[i].ili)?;
+            check_table(&enums[i].name)?;
             take(&enums[i].name)?;
         }
     }
@@ -272,6 +277,13 @@ fn class_table(
     let mut table = names::table(&topic.name, of)?;
     if used.tables.contains(&table) {
         table = names::table_of_model(model, &topic.name, of)?;
+        // A third class gets a number, which `ili2gpkg` does not return from when the names have no vowel to remove.
+        if used.tables.contains(&table) {
+            if model.len() + topic.name.len() + 1 + of.len() > names::MAX_NAME && !names::has_removable_vowel(of) {
+                return Err(unsupported(format_args!("a third class whose table name repeats ({of}) and has no vowel to remove")));
+            }
+            table = names::free(&table, &mut used.tables);
+        }
     }
     check_table(&table)?;
     used.tables.insert(table.clone());
@@ -726,6 +738,22 @@ mod tests {
             let found = columns(topic);
             assert!(found.contains(&"mt_c_e".to_string()) && found.contains(&"t_c_e".to_string()), "{found:?}");
         }
+        // A domain whose table a class has: the domain gets the model and the topic, or the model alone if it is of the model.
+        let found = columns("DOMAIN Dm = (a, b); CLASS dM = END dM;");
+        assert!(found.contains(&"mt_dm".to_string()) && found.contains(&"t_dm".to_string()), "{found:?}");
+        let bytes = import_model("", "DOMAIN T_x = (a, b); TOPIC T = CLASS X = END X; END T;").unwrap();
+        let found: Vec<String> = Db::new(bytes).unwrap().schema().unwrap().into_iter().map(|r| r.1).collect();
+        assert!(found.contains(&"m_t_x".to_string()) && found.contains(&"t_x".to_string()), "{found:?}");
+        // A third class that repeats a name is numbered; two enumerations that repeat one cannot be matched.
+        let tables = |body: &str| -> Vec<String> {
+            let bytes = import_model("", body).unwrap();
+            Db::new(bytes).unwrap().schema().unwrap().into_iter().map(|r| r.1).filter(|n| n.ends_with("_c") || n.ends_with("_c1")).collect()
+        };
+        let three =
+            "TOPIC T = CLASS A_B_C = END A_B_C; END T; TOPIC T_A = CLASS B_C = END B_C; END T_A; TOPIC T_A_B = CLASS C = END C; END T_A_B;";
+        assert_eq!(tables(three), ["t_a_b_c", "mt_a_b_c", "mt_a_b_c1"]);
+        let two = "TOPIC T = CLASS A_B = E : (a, b); END A_B; END T; TOPIC T_A = CLASS B = E : (a, b); END B; END T_A;";
+        assert!(import_model("", two).err().unwrap().to_string().contains("two enumerations"));
         // The attribute is cut to what the class leaves, in half if it has no vowel to remove.
         let class = "Administrativotambienterritorialregistralconsolidadounidadesespacialesdeterminadas";
         let found = columns(&format!("CLASS {class} = Nombre : (alfa, beta); END {class};"));
@@ -759,13 +787,11 @@ mod tests {
     fn ili2db_refuses_what_it_does_not_write() {
         for topic in [
             "CLASS C = T_Basket : TEXT; END C;",
-            "DOMAIN Bcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc = (a, b);",
             "CLASS C (ABSTRACT) = x : TEXT; END C;",
             "BASKET OID AS INTERLIS.UUIDOID; CLASS C = x : TEXT; END C;",
             "STRUCTURE S = x : TEXT; END S;",
             "DOMAIN D = TEXT*5;",
             "OID AS INTERLIS.UUIDOID; CLASS C = x : TEXT; END C;",
-            "CLASS Bcdfghjklmnpqrstvwxzbcdfghjklmnpqrstvwxzbcdfghjklmnpqrstvwxz = END Bcdfghjklmnpqrstvwxzbcdfghjklmnpqrstvwxzbcdfghjklmnpqrstvwxz;",
         ] {
             let e = import(topic).err().unwrap().to_string();
             assert!(e.contains("not supported yet"), "{topic}: {e}");
