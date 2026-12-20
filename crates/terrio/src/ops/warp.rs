@@ -6024,17 +6024,28 @@ impl WarpContext<'_> {
     ) {
         let keep = sink.keeps_source_values;
         let nodata: Vec<Option<f64>> = (0..self.bands).map(|b| sink.avoid_nodata.then(|| sink.nodata(b)).flatten()).collect();
-        self.warp_row_with(c, k, sink, row, None, out, true, |k, ix, iy, _, _, bands, i| {
-            let mut found = false;
-            for (b, o) in bands.iter_mut().enumerate() {
-                if k.valid(b, ix, iy) {
-                    let v = k.value(b, ix, iy);
-                    o[i] = if keep && nodata[b] != Some(v) { O::from_sink(v) } else { sink.store(v, b) };
-                    found = true;
+        self.warp_row_with(
+            c,
+            k,
+            sink,
+            row,
+            None,
+            out,
+            true,
+            #[inline(always)]
+            |k, ix, iy, _, _, bands, i| {
+                let mut found = false;
+                let at = k.index(ix, iy);
+                for (b, o) in bands.iter_mut().enumerate() {
+                    if k.src.valid[b].as_ref().is_none_or(|m| m[at]) {
+                        let v = crate::pixel::Pixel::to_f64(k.src.bands[b][at]);
+                        o[i] = if keep && nodata[b] != Some(v) { O::from_sink(v) } else { sink.store(v, b) };
+                        found = true;
+                    }
                 }
-            }
-            found
-        });
+                found
+            },
+        );
     }
 
     /// [`Self::warp_row`] with `sample_pixel`, which samples all bands at source pixel `(ix, iy)`
@@ -6098,7 +6109,11 @@ impl WarpContext<'_> {
             #[cfg(test)]
             let lean = lean && !GENERAL_ROWS.load(Ordering::Relaxed);
             let (bx, by, bw, bh) = (bounds.0 as f64, bounds.1 as f64, bounds.2 as f64, bounds.3 as f64);
+            // The two limits on each side, merged: `a >= lo1 && a >= lo2` is `a >= lo1.max(lo2)`.
+            let (x_lo, y_lo) = (bx.max(sxo + margin), by.max(syo + margin));
+            let (x_hi, y_hi) = ((bx + bw).min(sxo + sw - margin), (by + bh).min(syo + sh - margin));
             // The kernel of each pixel's own scales, one for the row: rescaled for each pixel.
+            let src_w = self.src_w as f64;
             let mut local = scales.as_ref().map(|_| {
                 let mut local = Kernel::new(k.src, *c, 1.0, 1.0, self.resampling);
                 (local.periodic_x, local.has_alpha, local.seq_accum) = (k.periodic_x, k.has_alpha, k.seq_accum);
@@ -6109,19 +6124,16 @@ impl WarpContext<'_> {
                 if lean {
                     let (px, py) = (xs[i], ys[i]);
                     if ok[i]
-                        && px >= bx
-                        && py >= by
-                        && px + 1e-10 <= bx + bw
-                        && py + 1e-10 <= by + bh
-                        && px >= sxo + margin
-                        && py >= syo + margin
-                        && px + 1e-10 <= sxo + sw - margin
-                        && py + 1e-10 <= syo + sh - margin
+                        && px >= x_lo
+                        && py >= y_lo
+                        && px + 1e-10 <= x_hi
+                        && py + 1e-10 <= y_hi
                         // `source_point` shifts x >= src_w regionally; `1e-10` vanishes past 2^20.
-                        && px < self.src_w as f64
+                        && px < src_w
                     {
-                        let ix = ((px + 1e-10) as usize - c.sx).min(c.sw - 1);
-                        let iy = ((py + 1e-10) as usize - c.sy).min(c.sh - 1);
+                        // `px >= x_lo >= 0` and `px < src_w`: `as i64` equals `as usize` here, in fewer instructions.
+                        let ix = ((px + 1e-10) as i64 as usize - c.sx).min(c.sw - 1);
+                        let iy = ((py + 1e-10) as i64 as usize - c.sy).min(c.sh - 1);
                         if nearest && self.unified_center && !k.valid(0, ix, iy) {
                             continue;
                         }
