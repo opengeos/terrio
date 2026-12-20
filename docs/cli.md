@@ -4144,7 +4144,8 @@ flattened to its leaves (`b.b1`), the `/** */` comment before a value is its des
 terrio writes them by name. Anything else is an error, among it objects in the file, `--epsg`, geometries,
 domains that are not enumerations, inheritance, associations, structures, `OID AS`, imports other than
 `INTERLIS`, `VIEW`, `GRAPHIC`, `SIGN` and `REFSYSTEM` definitions, and names that ili2gpkg would
-shorten or change. The model file must hold one model, in UTF-8 without a byte order mark,
+change in a way terrio does not write (a class name with no vowel to remove that is too long, a name that is not
+ASCII, `T_Basket` as an attribute). Long, reserved and repeated names are written as ili2gpkg writes them. The model file must hold one model, in UTF-8 without a byte order mark,
 and no other file given may define that model differently.
 Constraints are accepted without being checked, and a `TRANSIENT` attribute has no column, as in
 ili2gpkg.

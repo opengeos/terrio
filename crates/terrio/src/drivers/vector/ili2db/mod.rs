@@ -61,7 +61,7 @@ const RESERVED: &str = "\
     unknown unnamed unnest until update upper usage user using vacuum validate value values var_pop var_samp varchar variadic \
     varying verbose view virtual when whenever where while width_bucket window with within without work write xml year zone";
 
-/// The names taken by the keys and the indexes of the class tables, which `ili2gpkg` numbers when they repeat.
+/// The names taken by the class tables, and by the keys and the indexes of their `T_basket` column, which `ili2gpkg` numbers when they repeat.
 #[derive(Default)]
 struct Used {
     tables: HashSet<String>,
@@ -170,10 +170,12 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result
     };
     for domain in &model.domains {
         let at = Scope { model, topic: None };
-        let name = names::shorten(&domain.name.to_ascii_lowercase(), names::MAX_NAME)?;
+        let name = names::model_table(&domain.name)?;
         enums.push(domain_table(&catalog, at, domain, name, None, &model.name)?);
         take(&enums[enums.len() - 1].name)?;
     }
+    // The tables of the enumerations of the attributes are named after those of the classes.
+    let mut inline = Vec::new();
     for topic in &model.topics {
         check_topic(topic)?;
         let at = Scope { model, topic: Some(topic) };
@@ -188,11 +190,15 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result
             for name in [table.name.clone(), table.index.clone()] {
                 take(&name)?;
             }
-            for e in &own {
-                take(&e.name)?;
-            }
+            inline.extend(enums.len()..enums.len() + own.len());
             enums.extend(own);
             tables.push(table);
+        }
+    }
+    for i in inline {
+        if take(&enums[i].name).is_err() {
+            enums[i].name = names::enumeration_table_of_model(&enums[i].ili)?;
+            take(&enums[i].name)?;
         }
     }
     if let Some(what) = model.unmapped {
@@ -715,6 +721,15 @@ mod tests {
             assert!(attribute_names.iter().any(|r| r.contains(column) && r.contains(ili)), "{column}: {attribute_names:?}");
         }
         assert_eq!(columns("CLASS Order = x : TEXT; END Order;"), ["t_order", "t_order_t_basket_idx"]);
+        // A table of the enumeration of an attribute whose name a class has: it gets the model and the topic, whichever is first.
+        for topic in ["CLASS C = E : (a, b); END C; CLASS C_E = END C_E;", "CLASS C_E = END C_E; CLASS C = E : (a, b); END C;"] {
+            let found = columns(topic);
+            assert!(found.contains(&"mt_c_e".to_string()) && found.contains(&"t_c_e".to_string()), "{found:?}");
+        }
+        // The attribute is cut to what the class leaves, in half if it has no vowel to remove.
+        let class = "Administrativotambienterritorialregistralconsolidadounidadesespacialesdeterminadas";
+        let found = columns(&format!("CLASS {class} = Nombre : (alfa, beta); END {class};"));
+        assert!(found.iter().any(|n| n.ends_with("_nore") && n.len() == 60), "{found:?}");
         let bytes = import("CLASS C = Ab : TEXT; AB : TEXT; aB : TEXT; Ab1 : TEXT; Ab2 : TEXT; END C;").unwrap().0;
         let sql = Db::new(bytes).unwrap().schema().unwrap().into_iter().find(|r| r.1 == "t_c").unwrap().4;
         for column in ["ab TEXT", "ab1 TEXT", "ab2 TEXT", "ab11 TEXT", "ab21 TEXT"] {
@@ -744,6 +759,7 @@ mod tests {
     fn ili2db_refuses_what_it_does_not_write() {
         for topic in [
             "CLASS C = T_Basket : TEXT; END C;",
+            "DOMAIN Bcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc = (a, b);",
             "CLASS C (ABSTRACT) = x : TEXT; END C;",
             "BASKET OID AS INTERLIS.UUIDOID; CLASS C = x : TEXT; END C;",
             "STRUCTURE S = x : TEXT; END S;",

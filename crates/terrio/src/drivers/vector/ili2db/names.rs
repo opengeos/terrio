@@ -34,13 +34,25 @@ pub(super) fn shorten(name: &str, limit: usize) -> Result<String> {
 
 /// `prefix_name` with `name` cut to what is left of `limit`.
 /// A class or domain name that is too long and has no vowel to remove is refused: `ili2gpkg` does not return from it.
-pub(super) fn after(prefix: &str, name: &str, limit: usize) -> Result<String> {
-    let room = limit.saturating_sub(prefix.len() + 1);
+fn check_removable(name: &str, room: usize) -> Result<()> {
     let removable = name.bytes().enumerate().any(|(i, b)| i >= 3 && i + 4 <= name.len() && b"aeiouAEIOU".contains(&b));
     if name.len() > room && !removable {
         return Err(unsupported(format_args!("the name '{name}', which is too long and has no vowel to remove")));
     }
+    Ok(())
+}
+
+/// `prefix_name` with `name` cut to what is left of `limit`.
+pub(super) fn after(prefix: &str, name: &str, limit: usize) -> Result<String> {
+    let room = limit.saturating_sub(prefix.len() + 1);
+    check_removable(name, room)?;
     Ok(format!("{prefix}_{}", shorten(name, room)?))
+}
+
+/// The name of the table of a domain of the model, in lowercase.
+pub(super) fn model_table(name: &str) -> Result<String> {
+    check_removable(name, MAX_NAME)?;
+    shorten(&name.to_ascii_lowercase(), MAX_NAME)
 }
 
 /// The name of the table of a class (or of a domain) of a topic, in lowercase.
@@ -60,7 +72,22 @@ pub(super) fn table_of_model(model: &str, topic: &str, name: &str) -> Result<Str
 /// The name of the table of an enumeration written in an attribute.
 pub(super) fn enumeration_table(topic: &str, class: &str, attribute: &str) -> Result<String> {
     let prefix = after(&shorten(&topic.to_ascii_lowercase(), 15)?, &class.to_ascii_lowercase(), 55)?;
-    after(&prefix, &attribute.to_ascii_lowercase(), MAX_NAME)
+    // The attribute is cut to what is left, in half if it has no vowel to remove.
+    let room = MAX_NAME.saturating_sub(prefix.len() + 1);
+    Ok(format!("{prefix}_{}", shorten(&attribute.to_ascii_lowercase(), room)?))
+}
+
+/// The name of that table when another has its own: the model and the topic go before it. Only when
+/// nothing has to be cut, which has not been compared with `ili2gpkg`.
+pub(super) fn enumeration_table_of_model(ili: &str) -> Result<String> {
+    // `Model.Topic.Class.attribute` is `modeltopic_class_attribute`.
+    if let [model, topic, class, attribute] = ili.split('.').collect::<Vec<_>>()[..] {
+        let name = format!("{model}{topic}_{class}_{attribute}").to_ascii_lowercase();
+        if model.len() + topic.len() <= MAX_TOPIC && name.len() <= MAX_NAME {
+            return Ok(name);
+        }
+    }
+    Err(unsupported(format_args!("the name of the table '{ili}', which repeats another and would be cut")))
 }
 
 /// The table in the name of a key or an index.
