@@ -151,8 +151,10 @@ def test_arrays_read_through_one_vrt_share_its_lock(paths):
     with contextlib.ExitStack() as enter, trio.open(paths[1]) as src, WarpedVRT(src, **GRID) as vrt:
         other = enter.enter_context(WarpedVRT(src, crs="EPSG:3857"))
         first, second = _io._WarpedPool(vrt), _io._WarpedPool(vrt)
-        # Two VRTs of one source read its one Raster.
+        # Two VRTs of one source read its one Raster, and a VRT of a VRT the inner one's cache.
+        outer = enter.enter_context(WarpedVRT(vrt, crs="EPSG:3857"))
         assert first._lock is second._lock is _io._WarpedPool(other)._lock
+        assert _io._WarpedPool(outer)._lock is first._lock
         a = txr.open_rasterio(vrt, chunks={"x": 16, "y": 16})
         b = txr.open_rasterio(vrt, chunks={"x": 16, "y": 16})
         np.testing.assert_array_equal((a - b).compute(scheduler="threads").values, 0)

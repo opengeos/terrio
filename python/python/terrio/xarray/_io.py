@@ -251,9 +251,12 @@ class _WarpedPool:
             vrt: The `terrio.rio.vrt.WarpedVRT`; its owner closes it.
         """
         self.vrt = vrt
-        # Shared by every array read through a VRT of the same source: they read its one Raster, and
-        # a VRT's block cache.
-        self._lock = _vrt_lock(getattr(vrt, "src_dataset", vrt))
+        # Shared by every array read through a VRT of the same source, a VRT of a VRT included: they
+        # read its one Raster, and the inner VRTs' block caches.
+        root = vrt
+        while getattr(root, "src_dataset", None) is not None:
+            root = root.src_dataset
+        self._lock = _vrt_lock(root)
 
     @contextlib.contextmanager
     def acquire(self) -> Iterator[Any]:
