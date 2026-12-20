@@ -20,9 +20,9 @@ window needs.
 
 from __future__ import annotations
 
-import itertools
 import contextlib
 import copy
+import itertools
 import os
 import re
 import threading
