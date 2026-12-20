@@ -20,6 +20,7 @@ window needs.
 
 from __future__ import annotations
 
+import itertools
 import contextlib
 import copy
 import os
@@ -459,6 +460,16 @@ def _first_int(value: Any) -> int:
     if isinstance(value, list):
         return int(value[0]) if value else 0
     return int(value) if isinstance(value, (int, float)) else 0
+
+
+_VRT_TOKENS = itertools.count()
+
+
+def _vrt_token(vrt):
+    """A token of the VRT `vrt`'s own, for the names of the dask arrays read through it."""
+    if getattr(vrt, "_terrio_dask_token", None) is None:
+        vrt._terrio_dask_token = next(_VRT_TOKENS)
+    return vrt._terrio_dask_token
 
 
 def _open_source(
@@ -1081,8 +1092,9 @@ def _prepare_dask(
         )
         chunks = dict(zip(result.dims, norm, strict=True))
     token_name = src.name if bidx is None else f"{src.name}-{bidx}"
-    # Two VRTs of one source differ by their parameters, not by name.
-    warped = None if src.warped is None else id(src.warped)
+    # Two VRTs of one source differ by their parameters, not by name: each VRT gets a token of its
+    # own, never reused (an object's id is, once it is freed).
+    warped = None if src.warped is None else _vrt_token(src.warped)
     token = tokenize(token_name, mtime, chunks, src.overview, warped)
     return result.chunk(chunks, name_prefix=f"open_rasterio-{token}", token=token)
 

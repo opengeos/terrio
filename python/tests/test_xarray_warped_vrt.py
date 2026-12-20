@@ -125,3 +125,20 @@ def test_open_rasterio_warped_vrt_windows_and_limits(paths):
     with pytest.raises(TypeError, match="not rasterio.vrt.WarpedVRT"):
         with rasterio.open(paths[1]) as src, rasterio.vrt.WarpedVRT(src, crs="EPSG:4326") as v:
             txr.open_rasterio(v)
+
+
+def test_a_vrt_opened_where_a_freed_one_was_gets_names_of_its_own(paths):
+    """CPython reuses a freed object's id: arrays of a new VRT must not take the old one's names."""
+    import gc
+
+    with trio.open(paths[1]) as src:
+        seen = {}
+        for i in range(40):
+            crs = "EPSG:3857" if i % 2 else GRID.get("crs", "EPSG:4326")
+            with WarpedVRT(src, crs=crs) as vrt:
+                da = txr.open_rasterio(vrt, chunks={"x": 32, "y": 32})
+                name = da.data.name
+                assert seen.get(name, crs) == crs, f"{name} named arrays of two grids"
+                seen[name] = crs
+                del da
+            gc.collect()
