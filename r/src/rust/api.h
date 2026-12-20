@@ -1,4 +1,5 @@
 SEXP savvy_terrio_init_hook__ffi(DllInfo* c_arg___dll);
+SEXP savvy_tr_contour_impl__ffi(SEXP c_arg__r, SEXP c_arg__band, SEXP c_arg__interval, SEXP c_arg__offset, SEXP c_arg__exp_base, SEXP c_arg__levels, SEXP c_arg__nodata, SEXP c_arg__ignore_nodata, SEXP c_arg__with_z, SEXP c_arg__field_name, SEXP c_arg__polygons, SEXP c_arg__min_field_name, SEXP c_arg__max_field_name, SEXP c_arg__layer_name);
 SEXP savvy_tr_crop_bbox_impl__ffi(SEXP c_arg__r, SEXP c_arg__ext);
 SEXP savvy_tr_crop_vect_impl__ffi(SEXP c_arg__r, SEXP c_arg__v);
 SEXP savvy_tr_dem_impl__ffi(SEXP c_arg__r, SEXP c_arg__mode, SEXP c_arg__band, SEXP c_arg__z_factor, SEXP c_arg__scale, SEXP c_arg__has_scale, SEXP c_arg__azimuth, SEXP c_arg__altitude, SEXP c_arg__alg, SEXP c_arg__shading, SEXP c_arg__slope_percent, SEXP c_arg__compute_edges);
@@ -10,6 +11,7 @@ SEXP savvy_tr_list_layers_impl__ffi(SEXP c_arg__path);
 SEXP savvy_tr_open_bytes_impl__ffi(SEXP c_arg__raw, SEXP c_arg__filename, SEXP c_arg__lazy);
 SEXP savvy_tr_parse_crs_impl__ffi(SEXP c_arg__crs);
 SEXP savvy_tr_project_xy_impl__ffi(SEXP c_arg__x, SEXP c_arg__y, SEXP c_arg__from_crs, SEXP c_arg__to_crs);
+SEXP savvy_tr_rasterize_impl__ffi(SEXP c_arg__v, SEXP c_arg__burn, SEXP c_arg__attribute, SEXP c_arg__where_clause, SEXP c_arg__res, SEXP c_arg__extent, SEXP c_arg__size, SEXP c_arg__target_aligned_pixels, SEXP c_arg__datatype, SEXP c_arg__init, SEXP c_arg__nodata, SEXP c_arg__all_touched, SEXP c_arg__add, SEXP c_arg__crs, SEXP c_arg__like, SEXP c_arg__background);
 SEXP savvy_tr_threads_impl__ffi(SEXP c_arg__n);
 SEXP savvy_tr_validate_cog_bytes_impl__ffi(SEXP c_arg__raw, SEXP c_arg__strict, SEXP c_arg__profile, SEXP c_arg__has_full_check, SEXP c_arg__full_check);
 SEXP savvy_tr_validate_cog_path_impl__ffi(SEXP c_arg__path, SEXP c_arg__strict, SEXP c_arg__profile, SEXP c_arg__has_full_check, SEXP c_arg__full_check);
