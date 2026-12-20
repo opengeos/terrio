@@ -159,6 +159,11 @@ SEXP savvy_TrRast_info_json__impl(SEXP self__, SEXP c_arg__stats) {
     return handle_result(res);
 }
 
+SEXP savvy_TrRast_info_text__impl(SEXP self__) {
+    SEXP res = savvy_TrRast_info_text__ffi(self__);
+    return handle_result(res);
+}
+
 SEXP savvy_TrRast_is_lazy__impl(SEXP self__) {
     SEXP res = savvy_TrRast_is_lazy__ffi(self__);
     return handle_result(res);
@@ -269,6 +274,11 @@ SEXP savvy_TrVect_info_json__impl(SEXP self__) {
     return handle_result(res);
 }
 
+SEXP savvy_TrVect_info_text__impl(SEXP self__) {
+    SEXP res = savvy_TrVect_info_text__ffi(self__);
+    return handle_result(res);
+}
+
 SEXP savvy_TrVect_layer_names__impl(SEXP self__) {
     SEXP res = savvy_TrVect_layer_names__ffi(self__);
     return handle_result(res);
@@ -344,6 +354,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"savvy_TrRast_extent__impl", (DL_FUNC) &savvy_TrRast_extent__impl, 1},
     {"savvy_TrRast_from_values__impl", (DL_FUNC) &savvy_TrRast_from_values__impl, 10},
     {"savvy_TrRast_info_json__impl", (DL_FUNC) &savvy_TrRast_info_json__impl, 2},
+    {"savvy_TrRast_info_text__impl", (DL_FUNC) &savvy_TrRast_info_text__impl, 1},
     {"savvy_TrRast_is_lazy__impl", (DL_FUNC) &savvy_TrRast_is_lazy__impl, 1},
     {"savvy_TrRast_open_bytes__impl", (DL_FUNC) &savvy_TrRast_open_bytes__impl, 3},
     {"savvy_TrRast_open_path__impl", (DL_FUNC) &savvy_TrRast_open_path__impl, 2},
@@ -366,6 +377,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"savvy_TrVect_from_wkb__impl", (DL_FUNC) &savvy_TrVect_from_wkb__impl, 6},
     {"savvy_TrVect_geom_type__impl", (DL_FUNC) &savvy_TrVect_geom_type__impl, 1},
     {"savvy_TrVect_info_json__impl", (DL_FUNC) &savvy_TrVect_info_json__impl, 1},
+    {"savvy_TrVect_info_text__impl", (DL_FUNC) &savvy_TrVect_info_text__impl, 1},
     {"savvy_TrVect_layer_names__impl", (DL_FUNC) &savvy_TrVect_layer_names__impl, 1},
     {"savvy_TrVect_open_bytes__impl", (DL_FUNC) &savvy_TrVect_open_bytes__impl, 6},
     {"savvy_TrVect_open_path__impl", (DL_FUNC) &savvy_TrVect_open_path__impl, 5},

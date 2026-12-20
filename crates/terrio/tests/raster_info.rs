@@ -69,3 +69,34 @@ fn north_up_extent_is_unchanged() {
     let info = raster_info(&dataset(gt), &InfoOptions::default());
     assert_eq!(info.extent, [500000.0, 4399400.0, 500300.0, 4400000.0]);
 }
+
+fn crs_line(crs: terrio::raster::CrsInfo) -> String {
+    let cfg = RasterConfig { cols: 2, rows: 2, bands: 1, data_type: DataType::U8, crs, ..Default::default() };
+    let mut ds = RasterDataset::new(Raster::new(cfg), false);
+    ds.set_geo_transform([0.0, 1.0, 0.0, 2.0, 0.0, -1.0]);
+    let text = Info::Raster(Box::new(raster_info(&ds, &InfoOptions::default()))).to_text();
+    text.lines().find(|l| l.starts_with("CRS:")).unwrap().to_string()
+}
+
+#[test]
+fn crs_without_code_or_name_prints_custom() {
+    let proj = terrio::raster::CrsInfo::from_proj4("+proj=aeqd +lat_0=12.3 +lon_0=45.6 +x_0=1 +y_0=2 +ellps=GRS80");
+    assert_eq!(crs_line(proj), "CRS: custom CRS");
+}
+
+#[test]
+fn missing_crs_prints_unknown() {
+    assert_eq!(crs_line(terrio::raster::CrsInfo::new()), "CRS: unknown");
+}
+
+#[test]
+fn named_engineering_crs_prints_its_name() {
+    let named = r#"ENGCRS["Site grid",EDATUM["Site datum"],CS[Cartesian,2],AXIS["(E)",east],AXIS["(N)",north],LENGTHUNIT["metre",1]]"#;
+    assert_eq!(crs_line(terrio::raster::CrsInfo::from_wkt(named)), "CRS: Site grid");
+}
+
+#[test]
+fn crs_with_empty_name_prints_custom() {
+    let unnamed = r#"ENGCRS["",EDATUM["Site datum"],CS[Cartesian,2],AXIS["(E)",east],AXIS["(N)",north],LENGTHUNIT["metre",1]]"#;
+    assert_eq!(crs_line(terrio::raster::CrsInfo::from_wkt(unnamed)), "CRS: custom CRS");
+}

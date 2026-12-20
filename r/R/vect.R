@@ -409,28 +409,8 @@ names.terrio_vect <- function(x) {
 #' @export
 print.terrio_vect <- function(x, ...) {
   h <- .vect_handle(x)
-  d <- h$dims()
-  gt <- h$geom_type()
-  ext <- h$extent()
-  crs <- h$crs_info()
-  drv <- h$driver_name()
-  lname <- h$active_layer_name()
-  fnames <- h$field_names()
-
-  cat(sprintf("<terrio_vect> [%s | layer: %s | %s]\n", drv, lname, gt))
-  cat(sprintf("  dimensions : %d feature(s), %d field(s)\n", d[1L], d[2L]))
-  if (!anyNA(ext)) {
-    cat(sprintf(
-      "  extent     : %.6g, %.6g, %.6g, %.6g  (xmin, ymin, xmax, ymax)\n",
-      ext[1L], ext[3L], ext[2L], ext[4L]
-    ))
-  }
-  crs_lbl <- if (isTRUE(crs$is_empty)) "(none)" else .crs_label(crs, "custom CRS")
-  cat(sprintf("  coord. ref.: %s\n", crs_lbl))
-  if (length(fnames)) {
-    shown <- if (length(fnames) > 8L) c(fnames[1:8], "...") else fnames
-    cat(sprintf("  fields     : %s\n", paste(shown, collapse = ", ")))
-  }
+  cat("<terrio_vect> layer: ", h$active_layer_name(), "\n", sep = "")
+  cat(h$info_text())
   invisible(x)
 }
 

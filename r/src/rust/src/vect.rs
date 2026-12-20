@@ -447,6 +447,13 @@ impl TrVect {
         Ok(out.into())
     }
 
+    pub fn info_text(&self) -> savvy::Result<Sexp> {
+        let text = terrio::info::Info::Vector(vector_info(&self.ds)).to_text();
+        let mut out = OwnedStringSexp::new(1)?;
+        out.set_elt(0, &text)?;
+        Ok(out.into())
+    }
+
     pub fn write_path(&self, path: &str, driver: &str, co_keys: StringSexp, co_vals: StringSexp, all_layers: bool) -> savvy::Result<()> {
         let mut opts = VectorWriteOptions { driver: parse_vector_driver(driver)?, ..Default::default() };
         if co_keys.len() != co_vals.len() {

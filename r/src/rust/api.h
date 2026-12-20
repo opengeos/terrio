@@ -24,6 +24,7 @@ SEXP savvy_TrRast_driver_name__ffi(SEXP self__);
 SEXP savvy_TrRast_extent__ffi(SEXP self__);
 SEXP savvy_TrRast_from_values__ffi(SEXP c_arg__values, SEXP c_arg__rows, SEXP c_arg__cols, SEXP c_arg__bands, SEXP c_arg__gt, SEXP c_arg__crs, SEXP c_arg__has_nodata, SEXP c_arg__nodata, SEXP c_arg__names, SEXP c_arg__data_type);
 SEXP savvy_TrRast_info_json__ffi(SEXP self__, SEXP c_arg__stats);
+SEXP savvy_TrRast_info_text__ffi(SEXP self__);
 SEXP savvy_TrRast_is_lazy__ffi(SEXP self__);
 SEXP savvy_TrRast_open_bytes__ffi(SEXP c_arg__raw, SEXP c_arg__name, SEXP c_arg__lazy);
 SEXP savvy_TrRast_open_path__ffi(SEXP c_arg__path, SEXP c_arg__lazy);
@@ -48,6 +49,7 @@ SEXP savvy_TrVect_from_text__ffi(SEXP c_arg__text, SEXP c_arg__name, SEXP c_arg_
 SEXP savvy_TrVect_from_wkb__ffi(SEXP c_arg__wkb_list, SEXP c_arg__col_names, SEXP c_arg__col_types, SEXP c_arg__cols_list, SEXP c_arg__crs, SEXP c_arg__layer_name);
 SEXP savvy_TrVect_geom_type__ffi(SEXP self__);
 SEXP savvy_TrVect_info_json__ffi(SEXP self__);
+SEXP savvy_TrVect_info_text__ffi(SEXP self__);
 SEXP savvy_TrVect_layer_names__ffi(SEXP self__);
 SEXP savvy_TrVect_open_bytes__ffi(SEXP c_arg__raw, SEXP c_arg__name, SEXP c_arg__layer, SEXP c_arg__bbox, SEXP c_arg__skip, SEXP c_arg__max_features);
 SEXP savvy_TrVect_open_path__ffi(SEXP c_arg__path, SEXP c_arg__layer, SEXP c_arg__bbox, SEXP c_arg__skip, SEXP c_arg__max_features);

@@ -288,6 +288,15 @@ impl TrRast {
         Ok(out.into())
     }
 
+    pub fn info_text(&self) -> savvy::Result<Sexp> {
+        let opts = InfoOptions { statistics: false, histogram: false };
+        let rinfo = self.dispatch(|ds| Ok(raster_info(ds, &opts)), |g| lazy_raster_info(g, &opts).map_err(to_err))?;
+        let text = terrio::info::Info::Raster(Box::new(rinfo)).to_text();
+        let mut out = OwnedStringSexp::new(1)?;
+        out.set_elt(0, &text)?;
+        Ok(out.into())
+    }
+
     // Read all pixel values as `f64` (band-major, row-major top-down; nodata & masks mapped to `NA_real_`).
     pub fn values(&self, unscale: bool) -> savvy::Result<Sexp> {
         let opts = FloatReadOptions { bands: Vec::new(), overview: None, unscale };
