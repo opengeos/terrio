@@ -330,6 +330,10 @@ cargo update --manifest-path fuzz/Cargo.toml --workspace
 Dependency updates can leave it at older versions in between: CI fails it only when it no longer
 matches the manifests or pins a vulnerable version.
 
+When preparing the release pull request, also set `Version` in `r/DESCRIPTION` and `version` in
+`r/src/rust/Cargo.toml` to the workspace version; `Rscript r/tools/check-sync.R` checks in CI that
+they agree and that `r/src/rust/Cargo.lock` shares the root lockfile's crate versions.
+
 ## Release notes
 
 The release workflow publishes notes generated from the merged pull requests. Edit the release

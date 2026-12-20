@@ -223,7 +223,7 @@ test_that("a SpatVector's WKB round-trips", {
   sv <- terra::vect(c("POLYGON ((0 0, 1 0, 1 1, 0 0))", "POLYGON ((0 1, 1 1, 1 2, 0 1))"), crs = "EPSG:4326")
   v <- as_terrio(sv)
   expect_equal(dim(v)[1L], 2L)
-  expect_equal(unname(tr_bounds(v)), c(0, 0, 1, 2))
+  expect_equal(as.numeric(tr_bounds(v)), c(0, 0, 1, 2))
 })
 
 test_that("a bbox in another CRS than the raster is an error in tr_clip", {
@@ -244,7 +244,7 @@ test_that("crop refuses a raster y in another CRS, factor coordinates read by la
 
   df <- data.frame(x = factor(c("10", "20")), y = factor(c("5", "6")))
   v <- tr_vector(df, crs = "EPSG:4326")
-  expect_equal(unname(tr_bounds(v)), c(10, 5, 20, 6))
+  expect_equal(as.numeric(tr_bounds(v)), c(10, 5, 20, 6))
 
   expect_error(tr_vector("POINT (1 2)", ext = c(xmin = 0, ymin = 0, xmax = 1, ymax = 1)), "apply only")
   expect_error(tr_vector(cbind(x = 1:3, y = 1:3), max_features = 1L), "apply only")

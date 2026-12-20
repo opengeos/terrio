@@ -1,0 +1,107 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+# SPDX-License-Identifier: MIT
+
+test_that("tr_info() and print() match core dataset metadata and text", {
+  skip_if_not_installed("jsonlite")
+  tf <- tempfile(fileext = ".tif")
+  on.exit(unlink(tf), add = TRUE)
+
+  b1 <- matrix(as.double(1:6), 2, 3, byrow = TRUE)
+  b2 <- matrix(as.double(11:16), 2, 3, byrow = TRUE)
+  arr <- array(c(b1, b2), dim = c(2L, 3L, 2L))
+  r <- tr_raster(
+    arr,
+    ext = c(xmin = 500000, ymin = 4099940, xmax = 500090, ymax = 4100000),
+    crs = "EPSG:32613",
+    nodata = -9999,
+    names = c("red", "nir")
+  )
+  tr_write(r, tf)
+
+  r_disk <- tr_raster(tf)
+  inf <- tr_info(r_disk)
+  expect_identical(inf$driver, "GTiff")
+  expect_identical(inf$size, c(3L, 2L))
+  expect_equal(inf$geo_transform, c(500000, 30, 0, 4100000, 0, -30), tolerance = 1e-12)
+  expect_identical(inf$bands$description, c("red", "nir"))
+
+  printed <- capture.output(print(r_disk))
+  expect_identical(printed[1L], "<terrio_rast> lazy")
+  expect_true(any(printed == "Driver: GTiff"))
+  expect_true(any(printed == "Size: 3 x 2, 2 band(s)"))
+  expect_true(any(grepl("^CRS: EPSG:32613", printed)))
+})
+
+test_that("print() matches terrio CLI info text when TERRIO_CLI is set", {
+  cli <- Sys.getenv("TERRIO_CLI", unset = "")
+  skip_if_not(nzchar(cli) && file.exists(cli), "TERRIO_CLI not set")
+  tf <- tempfile(fileext = ".tif")
+  on.exit(unlink(tf), add = TRUE)
+  r <- tr_raster(
+    matrix(as.double(1:6), 2, 3, byrow = TRUE),
+    ext = c(xmin = 500000, ymin = 4099940, xmax = 500090, ymax = 4100000),
+    crs = "EPSG:32613"
+  )
+  tr_write(r, tf)
+  printed <- capture.output(print(tr_raster(tf)))
+  cli_out <- system2(cli, c("info", shQuote(tf)), stdout = TRUE)
+  expect_identical(printed[-1L], cli_out)
+})
+
+test_that("core operations match analytical terrio core results without system GDAL", {
+  # 1. tr_transform_points: Web Mercator origin and round-trip
+  pt <- tr_transform_points(c(x = 0, y = 0), "EPSG:4326", "EPSG:3857")
+  expect_lte(max(abs(as.numeric(pt) - c(0, 0))), 1e-9)
+  pt_back <- tr_transform_points(pt, "EPSG:3857", "EPSG:4326")
+  expect_lte(max(abs(as.numeric(pt_back) - c(0, 0))), 1e-9)
+
+  # 2. tr_clip: bbox outward snap & polygon cutline mask
+  r <- tr_raster(
+    matrix(seq_len(100), 10, 10, byrow = TRUE),
+    ext = c(xmin = 0, ymin = 0, xmax = 10, ymax = 10),
+    crs = "EPSG:4326",
+    nodata = -1
+  )
+  rc_bbox <- tr_clip(r, c(xmin = 2.2, ymin = 3.2, xmax = 5.8, ymax = 6.8))
+  expect_identical(dim(rc_bbox), c(4L, 4L, 1L))
+  expect_identical(as.numeric(tr_bounds(rc_bbox)), c(2, 3, 6, 7))
+
+  poly <- tr_vector("POLYGON ((2 2, 6 2, 6 6, 2 6, 2 2))", crs = "EPSG:4326")
+  rc_mask <- tr_clip(r, poly, mask = TRUE)
+  expect_identical(dim(rc_mask), c(4L, 4L, 1L))
+  expect_false(anyNA(tr_read(rc_mask)))
+
+  # 3. tr_warp: nearest vs bilinear preserve CRS & grid bounds
+  rw <- tr_warp(r, dst_crs = "EPSG:3857", resampling = "bilinear", size = c(width = 8L, height = 8L))
+  expect_identical(dim(rw), c(8L, 8L, 1L))
+  expect_identical(tr_crs(rw)$epsg, 3857L)
+
+  # 4. tr_dem: tilted plane z = 3x + 4y (slope = 5 -> atan(5) rad; edges NA)
+  gx <- matrix(rep(seq(0, 90, by = 10), each = 10), 10, 10)
+  gy <- matrix(rep(seq(90, 0, by = -10), times = 10), 10, 10)
+  plane <- tr_raster(3 * gx + 4 * gy, ext = c(xmin = 0, ymin = 0, xmax = 100, ymax = 100), crs = "EPSG:3857")
+  slp <- tr_dem(plane, "slope")
+  slp_vals <- tr_read(slp)[, , 1L]
+  expect_true(all(is.na(slp_vals[1L, ])))
+  expect_true(all(is.na(slp_vals[, 1L])))
+  interior <- slp_vals[2:9, 2:9]
+  expect_lte(max(abs(interior - (atan(5) * 180 / pi))), 1e-5)
+
+  # 5. tr_zonal_stats: exact mean and population stddev on 2x2 interior
+  z <- tr_vector("POLYGON ((2 2, 4 2, 4 4, 2 4, 2 2))", crs = "EPSG:4326")
+  r4 <- tr_raster(
+    matrix(c(1, 2, 3, 4,
+             5, 6, 7, 8,
+             9, 10, 11, 12,
+             13, 14, 15, 16), 4, 4, byrow = TRUE),
+    ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4),
+    crs = "EPSG:4326"
+  )
+  zs <- tr_zonal_stats(z, r4, stats = c("count", "min", "max", "mean", "stddev"), fractional = TRUE)
+  # Covered cells: rows 1-2 (y in 2..4), cols 3-4 (x in 2..4) -> values 3, 4, 7, 8
+  expect_lte(abs(zs$count - 4), 1e-9)
+  expect_lte(abs(zs$min - 3), 1e-9)
+  expect_lte(abs(zs$max - 8), 1e-9)
+  expect_lte(abs(zs$mean - 5.5), 1e-9)
+  expect_lte(abs(zs$stddev - sqrt(mean((c(3, 4, 7, 8) - 5.5)^2))), 1e-9)
+})

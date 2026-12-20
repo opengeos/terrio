@@ -231,12 +231,32 @@ as_terrio.SpatRaster <- function(x, ...) {
   .new_terrio_rast(h)
 }
 
+.decode_hex_wkb <- function(hex_vec) {
+  lapply(hex_vec, function(s) {
+    if (is.na(s) || !nzchar(s)) return(raw(0))
+    if (nchar(s) %% 2L != 0L) {
+      stop("Invalid hex WKB geometry from terra::geom(hex = TRUE).", call. = FALSE)
+    }
+    n <- nchar(s) %/% 2L
+    idx <- seq.int(1L, by = 2L, length.out = n)
+    bytes <- strtoi(substring(s, idx, idx + 1L), base = 16L)
+    if (anyNA(bytes)) {
+      stop("Invalid hex WKB geometry from terra::geom(hex = TRUE).", call. = FALSE)
+    }
+    as.raw(bytes)
+  })
+}
+
 #' @export
 as_terrio.SpatVector <- function(x, ...) {
   if (!requireNamespace("terra", quietly = TRUE)) {
     stop("Package 'terra' is required.", call. = FALSE)
   }
-  wkb_list <- terra::geom(x, wkb = TRUE)
+  wkb_list <- if (utils::packageVersion("terra") >= "1.7.71") {
+    terra::geom(x, wkb = TRUE)
+  } else {
+    .decode_hex_wkb(terra::geom(x, hex = TRUE))
+  }
   attrs <- as.data.frame(x)
   crs_wkt <- terra::crs(x)
   .vect_from_wkb_and_df(wkb_list, attrs, crs = crs_wkt, layer_name = "spatvector")
