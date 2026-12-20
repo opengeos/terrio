@@ -295,3 +295,26 @@ def test_binding_dimension_overflow_raises_value_error(tmp_path):
             None,
             False,
         )
+
+
+@pytest.mark.parametrize("cog", [False, True])
+def test_row_writer_over_a_file_removes_its_stale_msk(tmp_path, cog):
+    """A GeoTiffWriter or CogWriter replacing a file removes the `.msk` that masked the old one."""
+    from terrio import _terrio
+
+    gt = (0.0, 1.0, 0.0, 8.0, 0.0, -1.0)
+    path = str(tmp_path / "o.tif")
+
+    def write(target, value, cls=terrio.GeoTiffWriter):
+        w = cls(target, 8, 8, 1, "uint8", gt)
+        w.write(np.full((1, 8, 8), value, np.uint8))
+        w.close()
+
+    write(path + ".msk", 0)  # a mask that hides every pixel, beside no file
+    write(path, 7, _terrio.CogWriter if cog else terrio.GeoTiffWriter)
+    assert os.path.exists(path + ".msk"), "an orphan sidecar stays, as in GDAL"
+    write(path, 9, _terrio.CogWriter if cog else terrio.GeoTiffWriter)
+    assert not os.path.exists(path + ".msk")
+    with rio.open(path) as src:
+        assert src.read_masks(1).all()
+        assert (src.read(1) == 9).all()
