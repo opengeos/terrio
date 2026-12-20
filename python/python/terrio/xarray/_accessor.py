@@ -1676,7 +1676,8 @@ class TerrioArray(XRasterBase):
             drop: Crop to the geometries' extent.
             invert: Keep the pixels outside the geometries instead.
             from_disk: Read only the geometries' window from the file (arrays opened with
-                `open_rasterio`).
+                `open_rasterio`). An array read through a `WarpedVRT` has no file of its own: it
+                is clipped from the array instead.
 
         Returns:
             xarray.DataArray: The clipped array.
