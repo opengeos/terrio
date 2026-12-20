@@ -59,13 +59,16 @@ impl ClipRegion {
     /// The rectangle `(min_x, min_y, max_x, max_y)` outside which no feature of the input can reach
     /// the region, to read only the features near it (`VectorOpenOptions::spatial_filter`). `None`
     /// when the region has a CRS of its own, as the input's is not known before it is read, or is
-    /// empty, or when `path` is not a local file or directory: a service (WFS, OGC API Features)
-    /// would apply the rectangle by its own rules, and a remote file is read whole as before. A
-    /// feature left out of the read is also left out of the clip, except that an invalid one is
-    /// no longer refused.
+    /// empty, or when `path` is not a local FlatGeobuf, GeoPackage or GeoParquet file, the formats
+    /// whose filtered read keeps every feature that touches the rectangle: a service (WFS, OGC API
+    /// Features) would apply it by its own rules, a tile archive selects tiles that overlap it and
+    /// finds its layers in them, and other files are read whole anyway. A feature left out of the
+    /// read is also left out of the clip, except that an invalid one is no longer refused.
     pub fn input_filter(&self, path: &str) -> Option<(f64, f64, f64, f64)> {
-        let local = matches!(crate::vfs::Location::parse(path), crate::vfs::Location::Local(file) if file.exists());
-        if self.crs.is_some() || !local {
+        use crate::formats::VectorDriver as D;
+        let local = matches!(crate::vfs::Location::parse(path), crate::vfs::Location::Local(file) if file.is_file());
+        let filtered = matches!(D::for_extension(path), Some(D::FlatGeobuf | D::GPKG | D::Parquet));
+        if self.crs.is_some() || !local || !filtered {
             return None;
         }
         self.geometry.bbox().map(|b| (b.min_x, b.min_y, b.max_x, b.max_y))
@@ -956,6 +959,13 @@ mod tests {
             assert_eq!(bbox().input_filter(path), None, "{path}");
         }
         assert_eq!(bbox().input_filter(dir.path().join("missing.fgb").to_str().unwrap()), None);
+        // Tile archives select overlapping tiles only and find their layers in them; other files
+        // are read whole: no filter. The three formats with a filtered read take it.
+        for (name, filtered) in [("a.mbtiles", false), ("a.pmtiles", false), ("a.geojson", false), ("a.gpkg", true), ("a.parquet", true)] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"").unwrap();
+            assert_eq!(bbox().input_filter(path.to_str().unwrap()).is_some(), filtered, "{name}");
+        }
     }
     /// A layer declared with any type keeps its clipped features. Curves become straight segments, and
     /// the declared type the straight one, which a GeoPackage can keep.

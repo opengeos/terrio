@@ -214,6 +214,7 @@ def _same_layer(a, b):
         ("indexed.fgb", {}),
         ("flat.fgb", {"SPATIAL_INDEX": "NO"}),
         ("layer.gpkg", {}),
+        ("layer.parquet", {}),
         ("layer.geojson", {}),
     ],
 )
