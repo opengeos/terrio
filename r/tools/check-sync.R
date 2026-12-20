@@ -93,6 +93,17 @@ parse_cargo_lock <- function(path) {
   pkgs
 }
 
+compat_key <- function(ver) {
+  parts <- strsplit(ver, ".", fixed = TRUE)[[1L]]
+  if (length(parts) >= 2L && identical(parts[1L], "0")) {
+    if (length(parts) >= 3L && identical(parts[2L], "0")) {
+      return(paste(parts[1:3], collapse = "."))
+    }
+    return(paste(parts[1:2], collapse = "."))
+  }
+  parts[1L]
+}
+
 root_pkgs <- parse_cargo_lock(file.path(repo_root, "Cargo.lock"))
 r_pkgs <- parse_cargo_lock(target_lock)
 
@@ -104,14 +115,17 @@ for (p in r_pkgs) {
   if (!nzchar(p$source)) next
   root_entries <- root_by_name[[p$name]]
   if (is.null(root_entries)) next
+  p_slot <- compat_key(p$version)
+  slot_entries <- Filter(function(re) identical(compat_key(re$version), p_slot), root_entries)
+  if (!length(slot_entries)) next
   shared_count <- shared_count + 1L
-  matched <- any(vapply(root_entries, function(re) {
+  matched <- any(vapply(slot_entries, function(re) {
     identical(re$version, p$version) &&
       identical(re$source, p$source) &&
       identical(re$checksum, p$checksum)
   }, logical(1L)))
   if (!matched) {
-    root_vers <- paste(vapply(root_entries, `[[`, character(1L), "version"), collapse = ", ")
+    root_vers <- paste(vapply(slot_entries, `[[`, character(1L), "version"), collapse = ", ")
     mismatches <- c(
       mismatches,
       sprintf("  - %s: R lockfile has %s (%s), root Cargo.lock has %s", p$name, p$version, substr(p$checksum, 1L, 12L), root_vers)

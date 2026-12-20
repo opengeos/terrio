@@ -225,6 +225,15 @@ as_terrio.SpatRaster <- function(x, ...) {
   .new_terrio_rast(h)
 }
 
+.decode_hex_wkb <- function(hex_vec) {
+  lapply(hex_vec, function(s) {
+    if (is.na(s) || !nzchar(s)) return(raw(0))
+    n <- nchar(s) %/% 2L
+    idx <- seq.int(1L, by = 2L, length.out = n)
+    as.raw(strtoi(substring(s, idx, idx + 1L), base = 16L))
+  })
+}
+
 #' @export
 as_terrio.SpatVector <- function(x, ...) {
   if (!requireNamespace("terra", quietly = TRUE)) {
@@ -233,12 +242,7 @@ as_terrio.SpatVector <- function(x, ...) {
   wkb_list <- if (utils::packageVersion("terra") >= "1.7.71") {
     terra::geom(x, wkb = TRUE)
   } else {
-    lapply(terra::geom(x, hex = TRUE), function(s) {
-      if (is.na(s) || !nzchar(s)) return(raw(0))
-      n <- nchar(s) %/% 2L
-      idx <- seq.int(1L, by = 2L, length.out = n)
-      as.raw(strtoi(substring(s, idx, idx + 1L), base = 16L))
-    })
+    .decode_hex_wkb(terra::geom(x, hex = TRUE))
   }
   attrs <- as.data.frame(x)
   crs_wkt <- terra::crs(x)

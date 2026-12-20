@@ -34,19 +34,11 @@ pin_args=$(awk '
       name = ""; ver = ""; src = ""; return
     }
     if (reading_root) {
-      root_count[name]++
-      root_sole[name] = ver
       root_compat[name, compat_key(ver)] = ver
-    } else if (name in root_count) {
-      target = ""
-      if (root_count[name] == 1) {
-        target = root_sole[name]
-      } else {
-        k = name SUBSEP compat_key(ver)
-        if (k in root_compat) target = root_compat[k]
-      }
-      if (target != "" && target != ver) {
-        printf "%s %s %s\n", name, ver, target
+    } else {
+      k = name SUBSEP compat_key(ver)
+      if (k in root_compat && root_compat[k] != ver) {
+        printf "%s %s %s\n", name, ver, root_compat[k]
       }
     }
     name = ""; ver = ""; src = ""
@@ -79,7 +71,8 @@ if [ -n "${pin_args}" ]; then
       END { exit(found ? 0 : 1) }
     ' "${rust_dir}/Cargo.lock" || continue
     if ! cargo update --quiet --offline --manifest-path "${rust_dir}/Cargo.toml" -p "${pkg_name}@${cur_ver}" --precise "${target_ver}" </dev/null 2>/dev/null; then
-      cargo update --quiet --manifest-path "${rust_dir}/Cargo.toml" -p "${pkg_name}@${cur_ver}" --precise "${target_ver}" </dev/null
+      cargo update --quiet --manifest-path "${rust_dir}/Cargo.toml" -p "${pkg_name}@${cur_ver}" --precise "${target_ver}" </dev/null || \
+        echo "sync-lock.sh: cannot pin ${pkg_name} to ${target_ver}; check-sync.R will report it" >&2
     fi
   done
 fi

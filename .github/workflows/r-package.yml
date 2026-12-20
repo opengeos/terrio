@@ -42,16 +42,16 @@ jobs:
         run: Rscript r/tools/check-sync.R
       - name: Build standalone offline tarball
         run: |
-          Rscript r/tools/vendor.R --out-dir=dist
+          Rscript r/tools/vendor.R --out-dir="$RUNNER_TEMP/dist"
           test -z "$(git status --porcelain)"
       - name: Verify vendored Cargo.lock matches workspace
         run: |
-          tar -xzf dist/terrio_*.tar.gz -C "$RUNNER_TEMP" terrio/src/rust/Cargo.lock
+          tar -xzf "$RUNNER_TEMP"/dist/terrio_*.tar.gz -C "$RUNNER_TEMP" terrio/src/rust/Cargo.lock
           Rscript r/tools/check-sync.R --lockfile="$RUNNER_TEMP/terrio/src/rust/Cargo.lock"
       - uses: actions/upload-artifact@v7
         with:
           name: r-source-tarball
-          path: dist/terrio_*.tar.gz
+          path: ${{ runner.temp }}/dist/terrio_*.tar.gz
           if-no-files-found: error
 
   check:
@@ -81,6 +81,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libgdal-dev libgeos-dev libproj-dev libudunits2-dev
       - name: Install R test and oracle dependencies
+        shell: bash
         run: |
           Rscript -e 'install.packages(c("testthat", "jsonlite", "wk", "sf", "terra"), quiet = TRUE)'
       - name: Run R CMD check on vendored tarball
@@ -91,7 +92,7 @@ jobs:
             cat terrio.Rcheck/00check.log || true
             exit 1
           }
-          if grep -E "WARNING|ERROR" terrio.Rcheck/00check.log | grep -v "0 errors .* 0 warnings" >/dev/null; then
+          if grep -E '\.\.\. (WARNING|ERROR)$|^Status:.*(WARNING|ERROR)' terrio.Rcheck/00check.log >/dev/null; then
             cat terrio.Rcheck/00check.log
             exit 1
           fi
