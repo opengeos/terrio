@@ -540,3 +540,32 @@ as.data.frame.terrio_vect <- function(x, row.names = NULL, optional = FALSE, geo
   }
   out
 }
+
+#' Reproject a Vector Layer to Another Coordinate Reference System
+#'
+#' Reprojects the active layer of `x` into `crs` using pure-Rust `terrio-crs`
+#' (`terrio::vector::reproject_layer`, matching Python's `Layer.to_crs()` and
+#' `ogr2ogr -t_srs` without `libproj` or `libgdal`). Attributes, field types,
+#' feature IDs, layer name, Z/M coordinates, and missing (`NA`) geometries are
+#' preserved. Returns a single-layer in-memory `terrio_vect` (write it with
+#' [tr_write()] before `saveRDS()`).
+#'
+#' @param x A `terrio_vect`, or an object accepted by [tr_vector()] (`sf`,
+#'   `SpatVector`, `wk` geometry vector, file path, WKT/GeoJSON string).
+#' @param crs Target CRS string (`"EPSG:3857"`, WKT, PROJ, PROJJSON).
+#' @return A reprojected `terrio_vect`.
+#' @export
+#' @examples
+#' v <- tr_vector(c("POINT (-99.1332 19.4326)", "POINT (-98.2 19.0)"),
+#'                attrs = data.frame(id = 1:2), crs = "EPSG:4326")
+#' v_utm <- tr_to_crs(v, "EPSG:3857")
+#' tr_crs(v_utm)$epsg
+tr_to_crs <- function(x, crs) {
+  if (!inherits(x, "terrio_vect")) {
+    x <- tr_vector(x)
+  }
+  if (!is.character(crs) || length(crs) != 1L || is.na(crs) || !nzchar(trimws(crs))) {
+    stop("`crs` must be a non-empty character string.", call. = FALSE)
+  }
+  .new_terrio_vect(.vect_handle(x)$to_crs(crs))
+}

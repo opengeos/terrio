@@ -378,6 +378,18 @@ impl TrVect {
         Ok(Self { ds: VectorDataset::new(layers, self.ds.driver), layer_idx: self.layer_idx })
     }
 
+    // Reproject the active layer's geometries into `crs` using pure-Rust `terrio-crs`.
+    pub fn to_crs(&self, crs: &str) -> savvy::Result<Self> {
+        let trimmed = crs.trim();
+        if trimmed.is_empty() {
+            return Err(savvy::Error::new("`crs` must be a non-empty CRS string."));
+        }
+        let dst = SpatialRef::parse_literal(trimmed).map_err(to_err)?;
+        let layer = self.active_layer()?;
+        let out = terrio::vector::reproject_layer(layer, &dst).map_err(to_err)?;
+        Ok(Self::from_layer(out, self.ds.driver))
+    }
+
     pub fn field_names(&self) -> savvy::Result<Sexp> {
         let l = self.active_layer()?;
         let fields = l.schema.fields();
