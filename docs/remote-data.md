@@ -103,7 +103,13 @@ longer rows; when they lie among the table's leaves (as rows written in order le
 least two thirds of the pages between a window's first and last leaf are leaves and their overflow
 pages), a round is that range of pages, up to half the cache. Past a jump in a chain of them, a
 page, then runs twice as long each time it goes on in order. A `-wal` file beside a remote
-GeoPackage is not read. `terrio.open_vector` and `terrio.sql` download the file first.
+GeoPackage is not read. `terrio.sql` downloads the file first. So does `terrio.open_vector`,
+except with a `bbox` (and without `skip_features` or `max_features`): the layers are read as above
+when each has an R-tree, the box does not hold a layer's extent, and the R-trees find, in the box,
+rows that are on at most half of the file's pages (counted from the rows' ids and the layer's
+feature count in `gpkg_ogr_contents`). Otherwise (a table without an R-tree or a feature count, a
+box that holds the extent or selects much of the file) the file is downloaded, as it would be read
+once anyway.
 
 A GeoPackage tile pyramid at a URL (a file name ending in `.gpkg`, a query string aside, or a
 `GPKG:<URL>:<table>` name) opened as a raster, and `terrio info` of one, are read by window and

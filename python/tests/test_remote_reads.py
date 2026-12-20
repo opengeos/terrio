@@ -286,6 +286,38 @@ def test_a_remote_geopackage_streams_by_range(tmp_path, serve):
     assert got == want
 
 
+def test_a_remote_geopackage_bbox_open_vector_reads_by_range(tmp_path, serve):
+    """`open_vector` with a bbox reads the rows its R-tree finds by range requests, the features
+    those of the local file; a bbox holding the layer's extent downloads the file once."""
+    features = [
+        {
+            "type": "Feature",
+            "properties": {"i": i, "name": f"row {i} " + "x" * 100},
+            "geometry": {"type": "Point", "coordinates": [i / 100, 0]},
+        }
+        for i in range(20000)
+    ]
+    path = tmp_path / "points.gpkg"
+    terrio.Layer.from_geojson(
+        {"type": "FeatureCollection", "features": features}, name="points", crs="EPSG:4326"
+    ).write(str(path))
+    size = path.stat().st_size
+    server = serve()
+    url = f"{server.url}/points.gpkg"
+    for bbox, rows in [((50, -1, 60, 1), 1001), ((50, 5, 60, 6), 0), ((-1, -1, 201, 1), 20000)]:
+        terrio.clear_http_cache()
+        server.log.clear()
+        want = terrio.open_vector(str(path), bbox=bbox).layers[0].__geo_interface__["features"]
+        got = terrio.open_vector(url, bbox=bbox).layers[0].__geo_interface__["features"]
+        assert len(got) == rows
+        assert got == want
+        if rows < 20000:
+            assert server.bytes_sent() * 10 < size, (server.bytes_sent(), size)
+            assert all(row[1] is not None for row in server.log), server.log
+        else:
+            assert size <= server.bytes_sent() < size * 1.25, (server.bytes_sent(), size)
+
+
 def test_a_remote_geopackage_tile_pyramid_is_read_by_window_and_overview(tmp_path, serve):
     """A GeoPackage tile pyramid at a URL is read by range requests: opening it, a window and a
     decimated read (from an overview) fetch part of the file, and the values are those of the

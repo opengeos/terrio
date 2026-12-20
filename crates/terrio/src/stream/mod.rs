@@ -2044,17 +2044,38 @@ fn open_gpkg(
     batch: usize,
     open: impl Fn() -> Result<sqlite::FileDb>,
 ) -> Result<Vec<FeatureReader>> {
+    // Without `max_rows`, every layer is opened.
+    Ok(open_gpkg_within(path, options, batch, open, None)?.unwrap_or_default())
+}
+
+/// [`open_gpkg`] for a read by ranges that a download would serve as well: with `file_pages`, the
+/// pages of the file, the layers are opened only if every one has an R-tree and the pages of the
+/// rows it finds in the spatial filter total at most half of them, and a filter that holds a
+/// layer's extent does not select; otherwise `None`, for the caller to read the file whole. The
+/// pages of a layer's rows are counted from their ids, as its feature count over the file's pages
+/// says how rows lie: ids that fall in the same group of consecutive rowids that fill a page count
+/// once, and a row longer than a page counts the pages it takes (as many as the file has for each
+/// row). A layer without a count is not read within.
+#[cfg(feature = "sqlite")]
+fn open_gpkg_within(
+    path: &str,
+    options: &VectorOpenOptions,
+    batch: usize,
+    open: impl Fn() -> Result<sqlite::FileDb>,
+    file_pages: Option<u64>,
+) -> Result<Option<Vec<FeatureReader>>> {
     let db = open()?;
     let (layers, _) = gpkg_read::contents(&db)?;
     if layers.is_empty() {
-        // Rasters only: as the dataset reader reports it.
-        return open_layers_whole(path, options, batch);
+        // Rasters only: as the dataset reader reports it, which a read within `file_pages` leaves to
+        // the download (it would come back here).
+        return if file_pages.is_some() { Ok(None) } else { open_layers_whole(path, options, batch).map(Some) };
     }
     let names: Vec<&str> = layers.iter().map(|c| c.name.as_str()).collect();
     let selected = crate::dataset::layer_selection(&options.layers, &names, Some(path), true)?;
     let json_columns = gpkg_read::JsonColumns::read(&db)?;
     crate::crs::prefetch();
-    let mut out = Vec::new();
+    let (mut out, mut touched) = (Vec::new(), 0u64);
     for c in layers.iter().zip(selected).filter_map(|(c, keep)| keep.then_some(c)) {
         let db = open()?;
         let def = gpkg_read::layer_def(&db, c, &json_columns)?;
@@ -2062,10 +2083,36 @@ fn open_gpkg(
         let columns = crate::drivers::sqlite::column_types(&sql).len();
         let rowid_col = crate::drivers::sqlite::rowid_column(&sql);
         let bbox = options.spatial_filter;
+        // A filter that holds the layer's extent selects all of it.
+        if file_pages.is_some()
+            && let Some(rect) = bbox
+            && let Some((x0, y0, x1, y1)) = gpkg_read::stored_extent(&db, &c.name)?
+        {
+            let (a, b, c, d) = crate::drivers::vector::corners_extent(rect);
+            if a <= x0 && b <= y0 && c >= x1 && d >= y1 {
+                return Ok(None);
+            }
+        }
         let candidates = match (&def.geom_name, bbox, def.fid_col) {
             (Some(g), Some(rect), Some(_)) => gpkg_read::rtree_candidates(&db, &format!("rtree_{}_{g}", c.name), rect)?,
             _ => None,
         };
+        if let Some(pages) = file_pages {
+            let Some(ids) = &candidates else { return Ok(None) };
+            // Without a count the rows' size is not known.
+            let Some(rows) = gpkg_read::stored_feature_count(&db, &c.name)?.map(|n| (n as u64).max(1)) else { return Ok(None) };
+            let (per_page, per_row) = ((rows / pages).max(1), (pages / rows).max(1));
+            let mut last = None;
+            for id in ids {
+                if last != Some(id.div_euclid(per_page as i64)) {
+                    last = Some(id.div_euclid(per_page as i64));
+                    touched += per_row;
+                }
+            }
+            if touched > pages / 2 {
+                return Ok(None);
+            }
+        }
         let rows = match candidates {
             Some(ids) => GpkgRows::Lookup { root, ids: ids.into_iter(), fetched: 0 },
             None => GpkgRows::Scan(db.cursor(root)),
@@ -2075,7 +2122,35 @@ fn open_gpkg(
             GpkgSource { db, def, columns, rowid_col, rows, bbox, filter: None, n: 0, batch, batch_bytes: source_bytes(CHUNK_BYTES) };
         out.push(FeatureReader::new(layer, Box::new(source)).with_range(options));
     }
-    Ok(out)
+    Ok(Some(out))
+}
+
+/// The layers of a remote GeoPackage inside `options.spatial_filter`, read by range requests as
+/// [`open_layers`] reads them: the R-tree's nodes and the pages of the rows found, not the file.
+/// `None` when the download is the better read, and the caller reads that: no filter, or a range
+/// of features; a layer without an R-tree, or a filter holding its extent, or one that finds rows
+/// whose pages are more than half of the file's (see [`open_gpkg_within`]); a file the stream
+/// cannot open (the download reports what is wrong with it).
+#[cfg(all(remote, feature = "sqlite"))]
+pub(crate) fn read_remote_gpkg_in(path: &str, options: &VectorOpenOptions) -> Result<Option<Vec<Layer>>> {
+    let location = crate::vfs::Location::parse(path);
+    let Some(remote) = location.remote().filter(|_| VectorDriver::for_extension(&location.file_name()) == Some(VectorDriver::GPKG)) else {
+        return Ok(None);
+    };
+    if options.spatial_filter.is_none() || options.has_range() {
+        return Ok(None);
+    }
+    // As the download it replaces checked it: by name and by content.
+    crate::formats::check_allowed(path, Some(crate::formats::Kind::Vector))?;
+    let Ok((reader, http)) = open_remote_gpkg(&remote) else { return Ok(None) };
+    // Pinned, as the download rejects a file that changes while it is read: pages of two
+    // versions could find rows the R-tree of neither holds.
+    let open = || sqlite::FileDb::open_remote_with(reader.clone(), &http, None, true);
+    let Ok(db) = open() else { return Ok(None) };
+    // Without its query, as the download selects and names layers (a signed query may hold a `/`).
+    let shown = path.trim().split(['?', '#']).next().unwrap_or(path);
+    let Ok(Some(readers)) = open_gpkg_within(shown, options, DEFAULT_CHUNK, open, Some(db.pages().max(1))) else { return Ok(None) };
+    readers.into_iter().map(FeatureReader::read_all).collect::<Result<Vec<_>>>().map(Some)
 }
 
 fn open_layers_whole(path: &str, options: &VectorOpenOptions, batch: usize) -> Result<Vec<FeatureReader>> {
