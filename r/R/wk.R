@@ -31,8 +31,8 @@
 }
 
 #' @exportS3Method wk::as_wkb
-as_wkb.terrio_vect <- function(handleable, ...) {
-  wk::wkb(.vect_wkb_for_wk(handleable), crs = .vect_crs_for_wk(handleable))
+as_wkb.terrio_vect <- function(x, ...) {
+  wk::wkb(.vect_wkb_for_wk(x), crs = .vect_crs_for_wk(x))
 }
 
 #' @exportS3Method wk::wk_crs
@@ -66,6 +66,7 @@ wk_handle.terrio_vect <- function(handleable, handler, ...) {
     as.character(crs_override)[1L]
   } else {
     crs <- wk::wk_crs(x)
+    # In wk, verbose = TRUE returns full WKT/PROJ text rather than a short authority code (does not print).
     def <- if (is.null(crs) || inherits(crs, "wk_crs_inherit")) "" else wk::wk_crs_proj_definition(crs, verbose = TRUE)
     if (length(def) != 1L || is.na(def)) "" else def
   }

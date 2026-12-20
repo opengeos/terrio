@@ -48,6 +48,18 @@ test_that("as_terrio() reads wkb, wkt and xy vectors with their coordinates and 
 
   from_wkb <- as_terrio(wk::as_wkb(wk::wkt("LINESTRING (0 0, 5 5)")))
   expect_identical(as.character(wk::as_wkt(from_wkb)), "LINESTRING (0 0, 5 5)")
+
+  from_rct <- as_terrio(wk::rct(0, 1, 2, 3, crs = "EPSG:4326"))
+  expect_s3_class(from_rct, "terrio_vect")
+  expect_identical(dim(from_rct)[1L], 1L)
+  expect_identical(tr_crs(from_rct)$epsg, 4326L)
+  expect_identical(as.numeric(tr_bounds(from_rct)), c(0, 1, 2, 3))
+
+  from_crc <- tr_vector(wk::crc(5, 6, 2, crs = "EPSG:3857"))
+  expect_s3_class(from_crc, "terrio_vect")
+  expect_identical(dim(from_crc)[1L], 1L)
+  expect_identical(tr_crs(from_crc)$epsg, 3857L)
+  expect_equal(as.numeric(tr_bounds(from_crc)), c(3, 4, 7, 8), tolerance = 1e-6)
 })
 
 test_that("tr_vector() and tr_clip() accept wk vectors preserving and overriding CRS", {
@@ -69,8 +81,8 @@ test_that("tr_vector() and tr_clip() accept wk vectors preserving and overriding
   v_override <- tr_vector(wk::xy(10, 20, crs = "EPSG:4326"), crs = "EPSG:3857")
   expect_identical(tr_crs(v_override)$epsg, 3857L)
 
-  v_repair <- tr_vector(wk::wkt("POINT (1 2)", crs = "NOT_A_VALID_CRS"), crs = "EPSG:3857")
-  expect_identical(tr_crs(v_repair)$epsg, 3857L)
+  v_crs_override_invalid <- tr_vector(wk::wkt("POINT (1 2)", crs = "NOT_A_VALID_CRS"), crs = "EPSG:3857")
+  expect_identical(tr_crs(v_crs_override_invalid)$epsg, 3857L)
 
   empty_v <- as_terrio(wk::wkb())
   expect_identical(dim(empty_v), c(0L, 0L))
