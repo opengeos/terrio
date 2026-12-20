@@ -18,10 +18,11 @@ use terrio::{
         },
         fill_nodata::raster_mask,
         interpolate_na::{InterpolateNaMethod, InterpolateNaOptions, interpolate_na},
+        overview::OverviewSelection,
         pixel_info::{IncludeFields, PixelInfo, PixelInfoOptions, Position, PositionCrs, pixel_info, pixel_info_layer},
         raster_clip::{BboxSnap, bbox_window_snapped, vector_bbox_window_snapped},
         rasterize::{Grid, MergeAlg, RasterizeOptions, rasterize, rasterize_on},
-        warp::{Cutline, KernelVersion, WarpOptions, warp_lazy},
+        warp::{Cutline, KernelVersion, Nodata, WarpOptions, warp_lazy},
         zonal::{Statistic, ZonalBand, ZonalOptions, ZonalRaster, ZonalSource, ZonalWeight, zonal_stats},
     },
 };
@@ -40,18 +41,49 @@ pub fn tr_warp_impl(
     res: RealSexp,
     extent: RealSexp,
     size: IntegerSexp,
+    ext_crs: &str,
     resampling: &str,
     target_aligned_pixels: bool,
     crop_to_cutline: bool,
+    src_nodata: &str,
+    dst_nodata: &str,
+    datatype: &str,
+    error_threshold: f64,
+    overview: &str,
+    dst: &str,
+    format: &str,
+    compress: &str,
+    tile_size: i32,
+    bigtiff: bool,
+    co_keys: StringSexp,
+    co_vals: StringSexp,
     cutline: Option<&TrVect>,
 ) -> savvy::Result<TrRast> {
     let resampling = Resampling::parse(resampling).map_err(to_err)?;
+    let has_dst = !dst.is_empty();
+    // A warped VRT needs a single source path, which a handle does not have.
+    if format.eq_ignore_ascii_case("VRT") || dst.to_ascii_lowercase().ends_with(".vrt") {
+        if !co_keys.is_empty() {
+            return Err(savvy::Error::new("creation options do not apply to a VRT output"));
+        }
+        return Err(savvy::Error::new("a VRT output is not supported by `tr_warp()`"));
+    }
+    if !has_dst && (!format.is_empty() || !compress.is_empty() || tile_size > 0 || bigtiff || !co_keys.is_empty()) {
+        return Err(savvy::Error::new("`format`, `compress`, `tile_size`, `bigtiff` and `options` apply when `dst` is given"));
+    }
+    let nodata = |s: &str| if s.is_empty() { Ok(Nodata::Auto) } else { Nodata::parse(s).map_err(to_err) };
     let mut opts = WarpOptions {
         src_srs: parse_srs_opt(src_crs)?,
         dst_srs: parse_srs_opt(dst_crs)?,
+        extent_srs: parse_srs_opt(ext_crs)?,
         resampling,
         target_aligned_pixels,
         crop_to_cutline,
+        src_nodata: nodata(src_nodata)?,
+        dst_nodata: nodata(dst_nodata)?,
+        output_type: if datatype.is_empty() { None } else { Some(terrio::ops::parse_data_type(datatype).map_err(to_err)?) },
+        error_threshold,
+        overview: if overview.is_empty() { OverviewSelection::Auto } else { OverviewSelection::parse(overview).map_err(to_err)? },
         ..Default::default()
     };
 
@@ -93,6 +125,11 @@ pub fn tr_warp_impl(
 
     let mut lazy = r.to_lazy_handle()?;
     let ds = warp_lazy(&mut lazy, &opts).map_err(to_err)?;
+    if has_dst {
+        let wo = write_options(format, compress, tile_size, bigtiff, co_keys, co_vals)?;
+        terrio::write_raster_dataset(&ds, dst, &wo).map_err(to_err)?;
+        return TrRast::open_path(dst, true);
+    }
     Ok(TrRast::from_dataset(ds))
 }
 

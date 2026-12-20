@@ -484,3 +484,76 @@ test_that("tr_write() dispatches to the raster and vector writers", {
   expect_identical(as.data.frame(tr_vector(fv2))$a, "p")
   expect_error(tr_write(v, tempfile(fileext = ".fgb"), cog = TRUE), "unused argument")
 })
+
+warp_src <- function() {
+  tr_raster(matrix(as.double(1:16), 4, 4, byrow = TRUE), ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4), crs = "EPSG:4326")
+}
+
+test_that("tr_warp resampling \"near\" is the default and \"nearest\" is the same method", {
+  r <- warp_src()
+  expect_identical(tr_read(tr_warp(r, res = 0.5)), tr_read(tr_warp(r, res = 0.5, resampling = "near")))
+  expect_identical(tr_read(tr_warp(r, res = 0.5, resampling = "nearest")), tr_read(tr_warp(r, res = 0.5)))
+})
+
+test_that("tr_warp(src_nodata =) treats that value as missing", {
+  r <- warp_src()
+  v <- tr_read(tr_warp(r, src_nodata = 6, dst_nodata = -1, res = 1))
+  expect_true(anyNA(v) || any(v == -1))
+  expect_false(any(v == 6, na.rm = TRUE))
+})
+
+test_that("tr_warp(dst_nodata =) fills pixels outside the source", {
+  r <- warp_src()
+  w <- tr_warp(r, ext = c(xmin = 0, ymin = 0, xmax = 8, ymax = 4), res = 1, dst_nodata = -7)
+  expect_identical(tr_info(w)$bands$nodata, -7)
+  expect_true(all(is.na(tr_read(w)[, 5:8, 1])))
+})
+
+test_that("tr_warp(datatype =) sets the output type", {
+  w <- tr_warp(warp_src(), datatype = "Float32", res = 1)
+  expect_identical(tr_info(w)$bands$data_type, "Float32")
+})
+
+test_that("tr_warp(error_threshold =) accepts an exact transformer", {
+  r <- warp_src()
+  a <- tr_warp(r, "EPSG:3857", error_threshold = 0)
+  b <- tr_warp(r, "EPSG:3857")
+  expect_identical(dim(a), dim(b))
+  expect_error(tr_warp(r, error_threshold = "x"), "single number")
+})
+
+test_that("tr_warp(overview =) validates the selection", {
+  r <- warp_src()
+  expect_identical(dim(tr_warp(r, overview = "NONE", res = 1)), c(4L, 4L, 1L))
+  expect_error(tr_warp(r, overview = "bogus"))
+})
+
+test_that("tr_warp(ext_crs =) reads ext in that CRS", {
+  r <- warp_src()
+  a <- tr_warp(r, "EPSG:4326", ext = c(xmin = 1, ymin = 1, xmax = 3, ymax = 3), ext_crs = "EPSG:4326", res = 1)
+  expect_equal(as.numeric(tr_bounds(a)), c(1, 1, 3, 3))
+  m <- unname(tr_transform_points(cbind(c(1, 3), c(1, 3)), src_crs = "EPSG:4326", dst_crs = "EPSG:3857"))
+  b <- tr_warp(r, "EPSG:3857", ext = c(xmin = m[1, 1], ymin = m[1, 2], xmax = m[2, 1], ymax = m[2, 2]), res = 111319)
+  c2 <- tr_warp(r, "EPSG:3857", ext = c(xmin = 1, ymin = 1, xmax = 3, ymax = 3), ext_crs = "EPSG:4326", res = 111319)
+  expect_equal(as.numeric(tr_bounds(c2)), as.numeric(tr_bounds(b)), tolerance = 1e-6)
+})
+
+test_that("tr_warp(dst =) writes the result and returns it opened from the file", {
+  r <- warp_src()
+  f <- tempfile(fileext = ".tif")
+  w <- tr_warp(r, res = 0.5, dst = f, compress = "DEFLATE", tile_size = 16L, options = c(PREDICTOR = "2"))
+  expect_true(file.exists(f))
+  expect_identical(dim(w), c(8L, 8L, 1L))
+  expect_identical(tr_read(w), tr_read(tr_warp(r, res = 0.5)))
+  f2 <- tempfile(fileext = ".tif")
+  tr_warp(r, dst = f2, bigtiff = TRUE)
+  expect_true(file.exists(f2))
+})
+
+test_that("tr_warp rejects a VRT output, write options without dst, and duplicate options", {
+  r <- warp_src()
+  expect_error(tr_warp(r, dst = tempfile(fileext = ".vrt")), "VRT")
+  expect_error(tr_warp(r, dst = tempfile(), format = "VRT", options = c(A = "1")), "creation options")
+  expect_error(tr_warp(r, compress = "DEFLATE"), "apply when `dst`")
+  expect_error(tr_warp(r, dst = tempfile(fileext = ".tif"), options = c(A = "1", a = "2")), "duplicate")
+})

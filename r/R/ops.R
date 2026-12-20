@@ -90,8 +90,10 @@ tr_clip <- function(x, y, mask = FALSE, all_touched = FALSE, snap = c("out", "in
 #'   used.
 #' @param size Optional output size in pixels, named
 #'   `c(width = , height = )`.
-#' @param resampling Resampling method, as in `gdal raster reproject`: `"nearest"`
-#'   (default), `"bilinear"`,
+#' @param ext_crs Optional CRS of `ext`, as `gdalwarp -te_srs` (default: the
+#'   destination CRS).
+#' @param resampling Resampling method, as in `gdal raster reproject`: `"near"`
+#'   (default; `"nearest"` is also accepted), `"bilinear"`,
 #'   `"cubic"`, `"cubicspline"`, `"lanczos"`, `"average"`, `"rms"`, `"mode"`,
 #'   `"min"`, `"max"`, `"med"`, `"q1"`, `"q3"`, or `"sum"`.
 #' @param target_aligned_pixels Logical; round the output extent to multiples of
@@ -103,7 +105,24 @@ tr_clip <- function(x, y, mask = FALSE, all_touched = FALSE, snap = c("out", "in
 #'   `gdalwarp -cutline` does. A raster with no nodata value keeps `0` there.
 #' @param crop_to_cutline Logical; crop the output extent to the cutline, as
 #'   `gdalwarp -crop_to_cutline` does. Needs `cutline`.
-#' @return A warped `terrio_rast`.
+#' @param src_nodata,dst_nodata Source and output nodata: a number (one per
+#'   band, or one for all) or `"none"`, as `gdalwarp -srcnodata` and
+#'   `-dstnodata`. By default the source's declared nodata is used for both.
+#' @param datatype Output data type name (e.g. `"Float32"`), as `gdalwarp -ot`.
+#' @param error_threshold Maximum error, in pixels, of the approximate
+#'   transformer, as `gdalwarp -et` (default `0.125`; `0` is exact).
+#' @param overview Source overview selection, as `gdalwarp -ovr`: `"AUTO"`
+#'   (default), `"AUTO-n"`, `"NONE"` or a zero-based level.
+#' @param dst Optional output path. The result is written there and `tr_warp()`
+#'   returns it opened lazily. A VRT output is not supported.
+#' @param format Output format name for `dst` (e.g. `"GTiff"`, `"COG"`);
+#'   default from the file extension.
+#' @param compress Output compression for `dst` (e.g. `"DEFLATE"`).
+#' @param tile_size Output tile size in pixels for `dst`.
+#' @param bigtiff Logical; write a BigTIFF to `dst`.
+#' @param options Named list or named character vector of creation options
+#'   for `dst`; names are case-insensitive and must be unique.
+#' @return A warped `terrio_rast`: in memory, or opened lazily from `dst`.
 #' @export
 #' @examples
 #' r <- tr_raster(matrix(runif(64), 8, 8), ext = c(xmin = -100, ymin = 18, xmax = -98, ymax = 20),
@@ -116,11 +135,23 @@ tr_warp <- function(
     res = NULL,
     ext = NULL,
     size = NULL,
-    resampling = "nearest",
+    resampling = "near",
     target_aligned_pixels = FALSE,
     src_crs = NULL,
     cutline = NULL,
-    crop_to_cutline = FALSE) {
+    crop_to_cutline = FALSE,
+    ext_crs = NULL,
+    src_nodata = NULL,
+    dst_nodata = NULL,
+    datatype = NULL,
+    error_threshold = 0.125,
+    overview = NULL,
+    dst = NULL,
+    format = NULL,
+    compress = NULL,
+    tile_size = NULL,
+    bigtiff = FALSE,
+    options = NULL) {
   if (inherits(dst_crs, "terrio_rast")) {
     tmpl <- dst_crs
     dst_crs <- tr_crs(tmpl)$wkt
@@ -145,6 +176,30 @@ tr_warp <- function(
   }
   sz_vec <- if (is.null(size)) integer() else as.integer(.named_pair(size, c("width", "height"), "size"))
 
+  str <- function(v) if (is.null(v)) "" else as.character(v)[1L]
+  nodata_str <- function(v, name) {
+    if (is.null(v)) return("")
+    if (is.character(v)) return(v[1L])
+    if (!is.numeric(v) || !length(v) || anyNA(v)) stop(sprintf("`%s` must be numbers or \"none\".", name), call. = FALSE)
+    paste(format(v, digits = 17L, trim = TRUE), collapse = " ")
+  }
+  if (!is.numeric(error_threshold) || length(error_threshold) != 1L || is.na(error_threshold)) {
+    stop("`error_threshold` must be a single number.", call. = FALSE)
+  }
+  if (!is.null(tile_size) && (length(tile_size) != 1L || is.na(tile_size))) {
+    stop("`tile_size` must be a single number or `NULL`.", call. = FALSE)
+  }
+  if (is.null(options)) {
+    keys <- character(0)
+    vals <- character(0)
+  } else {
+    keys <- names(options)
+    if (length(options) > 0L && (is.null(keys) || anyNA(keys) || any(!nzchar(keys)))) {
+      stop("`options` must be a named list or named character vector.", call. = FALSE)
+    }
+    keys <- as.character(keys)
+    vals <- vapply(options, function(v) as.character(v)[1L], character(1), USE.NAMES = FALSE)
+  }
   cut_h <- if (is.null(cutline)) NULL else .vect_handle(if (inherits(cutline, "terrio_vect")) cutline else tr_vector(cutline))
   h <- .with_rast_io(x, function(rh) {
     tr_warp_impl(
@@ -154,9 +209,22 @@ tr_warp <- function(
       res_vec,
       ext_vec,
       sz_vec,
+      str(ext_crs),
       as.character(resampling)[1L],
       isTRUE(target_aligned_pixels),
       isTRUE(crop_to_cutline),
+      nodata_str(src_nodata, "src_nodata"),
+      nodata_str(dst_nodata, "dst_nodata"),
+      str(datatype),
+      as.double(error_threshold),
+      str(overview),
+      str(dst),
+      str(format),
+      str(compress),
+      if (is.null(tile_size)) 0L else as.integer(tile_size),
+      isTRUE(bigtiff),
+      keys,
+      vals,
       cut_h
     )
   })
