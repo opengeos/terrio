@@ -42,7 +42,6 @@ impl<K> Regions<K> {
     }
 
     /// Writes the region of each pixel of row `y` into `out` ([`NONE`] where left out).
-    #[cfg(test)]
     pub(crate) fn fill_row(&self, y: usize, out: &mut [u32]) {
         out.fill(NONE);
         for i in self.row(y) {
