@@ -1040,19 +1040,20 @@ impl LazyRaster {
         }
     }
 
-    /// Sets [`crate::RasterWriteOptions::keep_mask_sidecar`] when `{path}.msk` is one of this
-    /// raster's primary inputs (including through a VRT, catalog, symlink or hard link), so
-    /// writing to `path` does not delete its own source.
+    /// Sets [`crate::RasterWriteOptions::keep_mask_sidecar`] when `{path}.msk`, `{path}.ovr` or `{path}.msk.ovr` is
+    /// one of this raster's primary inputs (including through a VRT, catalog, symlink or hard
+    /// link), so writing to `path` does not delete its own source.
     pub fn keep_source_mask(&self, options: &mut crate::RasterWriteOptions, path: &str) {
         if options.keep_mask_sidecar {
             return;
         }
-        let mask = format!("{path}.msk");
-        if std::fs::symlink_metadata(&mask).is_err() {
+        let sidecars: Vec<_> =
+            ["msk", "ovr", "msk.ovr"].iter().map(|e| format!("{path}.{e}")).filter(|s| std::fs::symlink_metadata(s).is_ok()).collect();
+        if sidecars.is_empty() {
             return;
         }
         if let Ok(paths) = self.primary_input_paths()
-            && crate::ops::strips::overwrites(&mask, &paths)
+            && sidecars.iter().any(|s| crate::ops::strips::overwrites(s, &paths))
         {
             options.keep_mask_sidecar = true;
         }
@@ -6804,6 +6805,50 @@ mod tests {
             let mut r = LazyRaster::open(&tif).unwrap();
             assert!(!r.has_mask(), "{driver:?}");
             assert_eq!(r.read().unwrap().raster.data.to_f64_vec(), vec![9.0; 64]);
+        }
+    }
+
+    /// A GeoTIFF or COG written whole over a file removes the `.ovr` (and `.msk.ovr`) sidecar of the
+    /// file it replaces (GDAL 3.13.3 deletes them): the old overviews would be served for the new
+    /// file. An orphan `.ovr` beside no existing file, or one that is a source of the write, stays.
+    #[test]
+    fn a_whole_write_removes_the_stale_ovr_sidecar() {
+        for driver in [RasterDriver::GTiff, RasterDriver::Cog] {
+            let dir = tempfile::tempdir().unwrap();
+            let tif = dir.path().join("w.tif").to_str().unwrap().to_string();
+            let (ovr, msk_ovr) = (format!("{tif}.ovr"), format!("{tif}.msk.ovr"));
+            let write = |path: &str, size: usize, value: u8, keep_mask_sidecar: bool| {
+                let cfg = crate::raster::RasterConfig { cols: size, rows: size, bands: 1, data_type: DataType::U8, ..Default::default() };
+                let r = crate::raster::Raster::from_data_native(cfg, RasterData::U8(vec![value; size * size])).unwrap();
+                let options = crate::RasterWriteOptions { driver: Some(driver), keep_mask_sidecar, ..Default::default() };
+                crate::write_raster_dataset(&RasterDataset::with_driver(r, driver, false), path, &options).unwrap();
+            };
+            let overview = |path: &str| {
+                let mut r = LazyRaster::open(path).unwrap();
+                let opts = crate::WindowOptions { overview: Some(0), ..Default::default() };
+                (r.overviews().len(), r.read_window(crate::Window::full(8, 8), &opts).map(|d| d.raster.data.to_f64_vec()))
+            };
+            // Orphan .ovr with no existing output file stays, and the new file reads it.
+            write(&ovr, 8, 7, false);
+            write(&msk_ovr, 8, 7, false);
+            write(&tif, 16, 7, false);
+            assert!(std::path::Path::new(&ovr).exists(), "{driver:?}: orphan .ovr stays");
+            assert_eq!(overview(&tif).1.unwrap(), vec![7.0; 64]);
+            // Overwriting with a sidecar as a source keeps them.
+            for source in [&ovr, &msk_ovr] {
+                let mut options = crate::RasterWriteOptions { driver: Some(driver), ..Default::default() };
+                LazyRaster::open(source).unwrap().keep_source_mask(&mut options, &tif);
+                assert!(options.keep_mask_sidecar, "{driver:?}: {source} is a source");
+            }
+            write(&tif, 16, 8, true);
+            assert!(std::path::Path::new(&ovr).exists(), "{driver:?}: keep_mask_sidecar preserves .ovr");
+            // Overwriting an existing file removes the stale .ovr: the overview is not the old one.
+            write(&tif, 16, 9, false);
+            assert!(!std::path::Path::new(&ovr).exists(), "{driver:?}");
+            assert!(!std::path::Path::new(&msk_ovr).exists(), "{driver:?}");
+            let mut r = LazyRaster::open(&tif).unwrap();
+            assert_eq!(r.overviews().len(), 0, "{driver:?}");
+            assert_eq!(r.read().unwrap().raster.data.to_f64_vec(), vec![9.0; 256]);
         }
     }
 
