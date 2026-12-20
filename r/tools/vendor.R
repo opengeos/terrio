@@ -144,6 +144,18 @@ if (lock_status != 0L) {
   stop("Failed to synchronize staged Cargo.lock with root Cargo.lock.", call. = FALSE)
 }
 
+rscript_bin <- file.path(R.home("bin"), "Rscript")
+verify_status <- system2(
+  rscript_bin,
+  c(
+    shQuote(file.path(r_dir, "tools", "check-sync.R")),
+    shQuote(paste0("--lockfile=", file.path(stage_rust, "Cargo.lock")))
+  )
+)
+if (verify_status != 0L) {
+  stop("Staged Cargo.lock failed workspace version or shared-crate parity check.", call. = FALSE)
+}
+
 vendor_dir <- file.path(stage_rust, "vendor")
 status <- system2(
   "cargo",

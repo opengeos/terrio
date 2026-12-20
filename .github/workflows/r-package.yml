@@ -2,6 +2,8 @@ name: R Package Check
 
 on:
   pull_request:
+    # Scoped to packaging, lockfile, and R export/doc inputs per #1945 s3;
+    # routine R/Rust code PRs run `.github/workflows/r.yml`, and weekly cron checks full `main`.
     paths:
       - "r/configure*"
       - "r/cleanup*"
@@ -11,6 +13,8 @@ on:
       - "r/tools/**"
       - "r/src/rust/Cargo.toml"
       - "r/DESCRIPTION"
+      - "r/NAMESPACE"
+      - "r/man/**"
       - "r/.Rbuildignore"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -37,7 +41,7 @@ jobs:
         with:
           use-public-rspm: true
       - name: Install jsonlite for vendor checksum pruning
-        run: Rscript -e 'install.packages("jsonlite", quiet = TRUE)'
+        run: Rscript -e 'install.packages("jsonlite", repos = if (nzchar(Sys.getenv("RSPM"))) Sys.getenv("RSPM") else "https://cloud.r-project.org", quiet = TRUE)'
       - name: Check workspace version and Cargo.lock sync
         run: Rscript r/tools/check-sync.R
       - name: Build standalone offline tarball
@@ -83,7 +87,7 @@ jobs:
       - name: Install R test and oracle dependencies
         shell: bash
         run: |
-          Rscript -e 'install.packages(c("testthat", "jsonlite", "wk", "sf", "terra"), repos = Sys.getenv("RSPM", "https://cloud.r-project.org"), quiet = TRUE)'
+          Rscript -e 'install.packages(c("testthat", "jsonlite", "wk", "sf", "terra"), repos = if (nzchar(Sys.getenv("RSPM"))) Sys.getenv("RSPM") else "https://cloud.r-project.org", quiet = TRUE)'
       - name: Run R CMD check on vendored tarball
         shell: bash
         run: |

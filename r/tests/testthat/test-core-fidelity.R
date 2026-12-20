@@ -30,12 +30,22 @@ test_that("tr_info() and print() match core dataset metadata and text", {
   expect_true(any(printed == "Driver: GTiff"))
   expect_true(any(printed == "Size: 3 x 2, 2 band(s)"))
   expect_true(any(grepl("^CRS: EPSG:32613", printed)))
+})
 
+test_that("print() matches terrio CLI info text when TERRIO_CLI is set", {
   cli <- Sys.getenv("TERRIO_CLI", unset = "")
-  if (nzchar(cli) && file.exists(cli)) {
-    cli_out <- system2(cli, c("info", shQuote(tf)), stdout = TRUE)
-    expect_identical(printed[-1L], cli_out)
-  }
+  skip_if_not(nzchar(cli) && file.exists(cli), "TERRIO_CLI not set")
+  tf <- tempfile(fileext = ".tif")
+  on.exit(unlink(tf), add = TRUE)
+  r <- tr_raster(
+    matrix(as.double(1:6), 2, 3, byrow = TRUE),
+    ext = c(xmin = 500000, ymin = 4099940, xmax = 500090, ymax = 4100000),
+    crs = "EPSG:32613"
+  )
+  tr_write(r, tf)
+  printed <- capture.output(print(tr_raster(tf)))
+  cli_out <- system2(cli, c("info", shQuote(tf)), stdout = TRUE)
+  expect_identical(printed[-1L], cli_out)
 })
 
 test_that("core operations match analytical terrio core results without system GDAL", {

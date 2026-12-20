@@ -2,9 +2,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
 # SPDX-License-Identifier: MIT
 #
-# Verify that `r/DESCRIPTION` and `r/src/rust/Cargo.toml` match the workspace
-# version in `Cargo.toml`, and that every shared crate in `r/src/rust/Cargo.lock`
-# (or a specified `--lockfile=`) matches the root `Cargo.lock` exactly.
+# In default mode, regenerates gitignored `r/src/rust/Cargo.lock` via
+# `sync-lock.sh` and verifies that `r/DESCRIPTION` and `r/src/rust/Cargo.toml`
+# match the workspace version in `Cargo.toml` and that all shared crates match
+# the root `Cargo.lock` (version, source, checksum). Pass `--lockfile=<path>` to
+# verify an existing lockfile without regenerating it.
 
 args <- commandArgs(trailingOnly = TRUE)
 lock_arg <- grep("^--lockfile=", args, value = TRUE)

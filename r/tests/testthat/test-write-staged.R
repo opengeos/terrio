@@ -41,9 +41,7 @@ test_that("staged raster overwrite restores original file and sidecars when comm
   expect_false(dir.exists(tif))
   expect_identical(readLines(sidecar), "<PAMDataset>orig</PAMDataset>")
   expect_equal(as.numeric(tr_read(tr_raster(tif))), as.numeric(tr_read(orig)))
-  expect_identical(list.files(d, pattern = "^\\.terrio_stage_", all.files = TRUE), character(0))
-  bak_dirs <- list.files(d, pattern = "^\\.terrio_bak_", all.files = TRUE, full.names = TRUE)
-  expect_identical(unlist(lapply(bak_dirs, list.files, recursive = TRUE, all.files = TRUE)), character(0))
+  expect_identical(list.files(d, pattern = "^\\.terrio_(stage|bak)_", all.files = TRUE), character(0))
 })
 
 test_that("staged shapefile overwrite rolls back partial moves and restores all sidecars", {
@@ -73,7 +71,5 @@ test_that("staged shapefile overwrite rolls back partial moves and restores all 
   reopened <- tr_vector(shp)
   expect_identical(dim(reopened), c(2L, 1L))
   expect_identical(as.data.frame(reopened)$label, c("a", "b"))
-  expect_identical(list.files(d, pattern = "^\\.terrio_stage_", all.files = TRUE), character(0))
-  bak_dirs <- list.files(d, pattern = "^\\.terrio_bak_", all.files = TRUE, full.names = TRUE)
-  expect_identical(unlist(lapply(bak_dirs, list.files, recursive = TRUE, all.files = TRUE)), character(0))
+  expect_identical(list.files(d, pattern = "^\\.terrio_(stage|bak)_", all.files = TRUE), character(0))
 })

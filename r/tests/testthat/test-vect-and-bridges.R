@@ -98,6 +98,8 @@ test_that(".decode_hex_wkb decodes hex WKB strings and missing geometries", {
   expect_identical(wkb[[3L]], raw(0))
   v <- terrio:::.vect_from_wkb_and_df(wkb[1L], data.frame(id = 1L), crs = "EPSG:4326")
   expect_identical(as.data.frame(v, geometry = "wkt")$geometry, "POINT (1 2)")
+  expect_error(terrio:::.decode_hex_wkb("010"), "Invalid hex WKB")
+  expect_error(terrio:::.decode_hex_wkb("01ZZ"), "Invalid hex WKB")
 })
 
 test_that("as_sf S3 generic round-trips vector geometries, attributes, CRS, and sf::st_bbox filters", {
