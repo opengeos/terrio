@@ -6,19 +6,22 @@
 
 use savvy::{IntegerSexp, NotAvailableValue, OwnedListSexp, OwnedRealSexp, RealSexp, Sexp, StringSexp, savvy};
 use terrio::{
-    DataType, Window, WindowOptions,
+    DataType, RasterWriteOptions, Window, WindowOptions,
     crs::{SpatialRef, Transformer},
     formats::VectorDriver,
     ops::{
         Resampling,
         contour::{ContourOptions, contour_lazy, parse_level},
-        dem::{DemOptions, DemProduct, GradientAlg, Shading, TriAlg, dem},
+        dem::{
+            ColorMap, ColorSelection, DemOptions, DemProduct, GradientAlg, Shading, TriAlg, color_relief, color_relief_to_path, dem,
+            dem_to_path,
+        },
         fill_nodata::raster_mask,
         interpolate_na::{InterpolateNaMethod, InterpolateNaOptions, interpolate_na},
         pixel_info::{IncludeFields, PixelInfo, PixelInfoOptions, Position, PositionCrs, pixel_info, pixel_info_layer},
         raster_clip::{BboxSnap, bbox_window_snapped, vector_bbox_window_snapped},
         rasterize::{Grid, MergeAlg, RasterizeOptions, rasterize, rasterize_on},
-        warp::{Cutline, WarpOptions, warp_lazy},
+        warp::{Cutline, KernelVersion, WarpOptions, warp_lazy},
         zonal::{Statistic, ZonalBand, ZonalOptions, ZonalRaster, ZonalSource, ZonalWeight, zonal_stats},
     },
 };
@@ -227,48 +230,170 @@ fn zonal(
     layer_attributes_to_sexp(&res_layer, use_bit64)
 }
 
-// Compute DEM terrain derivatives (`hillshade`, `slope`, `aspect`, `TRI`, `TPI`, `roughness`).
+// Raster write options from Python's `format`, `compress`, `tile_size`, `bigtiff` and `options`.
+// Empty strings and non-positive `tile_size` mean "not given"; creation option names are
+// case-insensitive and must be unique.
+pub(crate) fn write_options(
+    format: &str,
+    compress: &str,
+    tile_size: i32,
+    bigtiff: bool,
+    co_keys: StringSexp,
+    co_vals: StringSexp,
+) -> savvy::Result<RasterWriteOptions> {
+    let driver = crate::adapter::parse_raster_driver(format)?;
+    let compression = if compress.trim().is_empty() { None } else { Some(compress.trim().to_string()) };
+    let tile_size = if tile_size > 0 { Some(tile_size as u32) } else { None };
+    if co_keys.len() != co_vals.len() {
+        return Err(savvy::Error::new("`options` keys and values must have equal length"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut creation_options = Vec::with_capacity(co_keys.len());
+    for (k, v) in co_keys.iter().zip(co_vals.iter()) {
+        if !seen.insert(k.to_ascii_uppercase()) {
+            return Err(savvy::Error::new(format!("duplicate creation option '{k}' (names are case-insensitive)")));
+        }
+        creation_options.push((k.to_string(), v.to_string()));
+    }
+    Ok(RasterWriteOptions { driver, compression, tile_size, bigtiff, creation_options, ..Default::default() })
+}
+
+fn opt_f64(v: f64) -> Option<f64> {
+    if v.is_nan() { None } else { Some(v) }
+}
+
+fn read_color_file(file: &str) -> savvy::Result<String> {
+    std::fs::read_to_string(file).map_err(|e| savvy::Error::new(format!("cannot read the color file '{file}': {e}")))
+}
+
+// Terrain products and color relief (`terrio::ops::dem`). An empty string or NaN is an unset option.
+// With `dst`, the source is read and the result written by strips, and `dst` is reopened lazily.
 #[savvy]
 #[allow(clippy::too_many_arguments)]
 pub fn tr_dem_impl(
     r: &TrRast,
-    mode: &str,
+    processing: &str,
+    dst: &str,
+    color_file: &str,
     band: i32,
-    z_factor: f64,
+    z: f64,
     scale: f64,
-    has_scale: bool,
+    xscale: f64,
+    yscale: f64,
     azimuth: f64,
     altitude: f64,
+    combined: bool,
+    multidirectional: bool,
+    igor: bool,
     alg: &str,
-    shading: &str,
-    slope_percent: bool,
+    percent: bool,
+    trigonometric: bool,
+    zero_for_flat: bool,
     compute_edges: bool,
+    alpha: bool,
+    exact_color_entry: bool,
+    nearest_color_entry: bool,
+    format: &str,
+    compress: &str,
+    tile_size: i32,
+    bigtiff: bool,
+    co_keys: StringSexp,
+    co_vals: StringSexp,
+    kernel_version: &str,
+    max_memory_mib: f64,
 ) -> savvy::Result<TrRast> {
+    let invalid = |m: &str| Err(savvy::Error::new(m));
     if band <= 0 {
-        return Err(savvy::Error::new("`band` must be >= 1"));
+        return invalid("`band` must be >= 1");
     }
-    let product = DemProduct::parse(mode).map_err(to_err)?;
-    let mut opts = DemOptions {
+    if [combined, multidirectional, igor].iter().filter(|b| **b).count() > 1 {
+        return invalid("`combined`, `multidirectional` and `igor` exclude each other");
+    }
+    if multidirectional && !azimuth.is_nan() {
+        return invalid("`multidirectional` and `azimuth` exclude each other");
+    }
+    if igor && !altitude.is_nan() {
+        return invalid("`igor` and `altitude` exclude each other");
+    }
+    if exact_color_entry && nearest_color_entry {
+        return invalid("`exact_color_entry` and `nearest_color_entry` exclude each other");
+    }
+    let color = processing.eq_ignore_ascii_case("color-relief");
+    let product = if color { None } else { Some(DemProduct::parse(processing).map_err(to_err)?) };
+    if color != !color_file.is_empty() {
+        return invalid("`color_file` is needed by \"color-relief\", and only by it");
+    }
+    let has_dst = !dst.is_empty();
+    if !has_dst && !max_memory_mib.is_nan() {
+        return invalid("`max_memory_mib` applies when `dst` is given");
+    }
+    if format.eq_ignore_ascii_case("VRT") || dst.to_ascii_lowercase().ends_with(".vrt") {
+        return invalid("a VRT output is not supported by `tr_dem()`");
+    }
+    let mut o = DemOptions {
+        kernel_version: KernelVersion::parse(kernel_version).map_err(to_err)?,
         band: band as usize,
-        z: z_factor,
-        scale: if has_scale { Some(scale) } else { None },
-        azimuth,
-        altitude,
-        slope_percent,
+        z,
+        scale: opt_f64(scale),
+        xscale: opt_f64(xscale),
+        yscale: opt_f64(yscale),
+        azimuth: opt_f64(azimuth).unwrap_or(315.0),
+        altitude: opt_f64(altitude).unwrap_or(45.0),
+        shading: if combined {
+            Shading::Combined
+        } else if multidirectional {
+            Shading::MultiDirectional
+        } else if igor {
+            Shading::Igor
+        } else {
+            Shading::Standard
+        },
+        slope_percent: percent,
+        trigonometric,
+        zero_for_flat,
         compute_edges,
-        shading: Shading::parse(shading).map_err(to_err)?,
+        alpha,
+        color_selection: if exact_color_entry {
+            ColorSelection::Exact
+        } else if nearest_color_entry {
+            ColorSelection::Nearest
+        } else {
+            ColorSelection::Interpolate
+        },
+        max_memory_mib: opt_f64(max_memory_mib),
         ..Default::default()
     };
     if !alg.is_empty() {
         match product {
-            DemProduct::Tri => opts.tri = TriAlg::parse(alg).map_err(to_err)?,
-            DemProduct::Hillshade | DemProduct::Slope | DemProduct::Aspect => opts.gradient = GradientAlg::parse(alg).map_err(to_err)?,
-            _ => return Err(savvy::Error::new("`alg` applies to hillshade, slope, aspect and TRI")),
+            Some(DemProduct::Tri) => o.tri = TriAlg::parse(alg).map_err(to_err)?,
+            Some(DemProduct::Hillshade | DemProduct::Slope | DemProduct::Aspect) => o.gradient = GradientAlg::parse(alg).map_err(to_err)?,
+            _ => return invalid("`alg` applies to hillshade, slope, aspect and TRI"),
         }
     }
 
+    if has_dst {
+        let options = write_options(format, compress, tile_size, bigtiff, co_keys, co_vals)?;
+        let mut lazy = r.to_lazy_handle()?;
+        match product {
+            Some(p) => dem_to_path(&mut lazy, p, &o, dst, &options).map_err(to_err)?,
+            None => {
+                let text = read_color_file(color_file)?;
+                let map = ColorMap::parse_lazy(&text, &mut lazy, o.band, None, o.max_memory_mib).map_err(to_err)?;
+                color_relief_to_path(&mut lazy, &map, &o, dst, &options).map_err(to_err)?;
+            }
+        }
+        drop(lazy);
+        return TrRast::open_path(dst, true);
+    }
     let ds = r.materialize_dataset()?;
-    let out_ds = dem(&ds, product, &opts).map_err(to_err)?;
+    let out_ds = match product {
+        Some(p) => dem(&ds, p, &o),
+        None => {
+            let text = read_color_file(color_file)?;
+            ColorMap::parse(&text, &ds, o.band, None).and_then(|m| color_relief(&ds, &m, &o))
+        }
+    }
+    .map_err(to_err)?;
     Ok(TrRast::from_dataset(out_ds))
 }
 

@@ -67,9 +67,9 @@ NULL
 }
 
 
-`tr_dem_impl` <- function(`r`, `mode`, `band`, `z_factor`, `scale`, `has_scale`, `azimuth`, `altitude`, `alg`, `shading`, `slope_percent`, `compute_edges`) {
+`tr_dem_impl` <- function(`r`, `processing`, `dst`, `color_file`, `band`, `z`, `scale`, `xscale`, `yscale`, `azimuth`, `altitude`, `combined`, `multidirectional`, `igor`, `alg`, `percent`, `trigonometric`, `zero_for_flat`, `compute_edges`, `alpha`, `exact_color_entry`, `nearest_color_entry`, `format`, `compress`, `tile_size`, `bigtiff`, `co_keys`, `co_vals`, `kernel_version`, `max_memory_mib`) {
   `r` <- .savvy_extract_ptr(`r`, "terrio::TrRast")
-  .savvy_wrap_TrRast(.Call(savvy_tr_dem_impl__impl, `r`, `mode`, `band`, `z_factor`, `scale`, `has_scale`, `azimuth`, `altitude`, `alg`, `shading`, `slope_percent`, `compute_edges`))
+  .savvy_wrap_TrRast(.Call(savvy_tr_dem_impl__impl, `r`, `processing`, `dst`, `color_file`, `band`, `z`, `scale`, `xscale`, `yscale`, `azimuth`, `altitude`, `combined`, `multidirectional`, `igor`, `alg`, `percent`, `trigonometric`, `zero_for_flat`, `compute_edges`, `alpha`, `exact_color_entry`, `nearest_color_entry`, `format`, `compress`, `tile_size`, `bigtiff`, `co_keys`, `co_vals`, `kernel_version`, `max_memory_mib`))
 }
 
 
@@ -764,3 +764,4 @@ class(`TrVect`) <- c("terrio::TrVect__bundle", "savvy_terrio__sealed")
 `print.terrio::TrVect__bundle` <- function(x, ...) {
   cat('terrio::TrVect\n')
 }
+

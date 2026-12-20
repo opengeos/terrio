@@ -78,7 +78,7 @@ test_that("tr_clip(mask = TRUE) (gdalwarp -cutline -crop_to_cutline) and all 6 t
   # 1. Slope: exact degrees = atan(5) * 180 / pi, exact percent = 500%
   slp_deg <- as.matrix(tr_dem(dem_plane, "slope"))[3:18, 3:18]
   expect_equal(slp_deg, matrix(atan(5.0) * 180.0 / pi, 16L, 16L), tolerance = 1e-4)
-  slp_pct <- as.matrix(tr_dem(dem_plane, "slope", slope_percent = TRUE))[3:18, 3:18]
+  slp_pct <- as.matrix(tr_dem(dem_plane, "slope", percent = TRUE))[3:18, 3:18]
   expect_equal(slp_pct, matrix(500.0, 16L, 16L), tolerance = 1e-3)
 
   # 2. Aspect: uphill is NE (atan2(3, 4) = 36.8698976 deg), so downslope aspect = 216.8698976 deg
@@ -164,6 +164,51 @@ test_that("tr_dem leaves edge cells as nodata unless compute_edges = TRUE, as gd
   expect_false(anyNA(as.matrix(tr_dem(dem, "slope", compute_edges = TRUE))))
   expect_error(tr_dem(dem, "slope", alg = "Wilson"), "gradient")
   expect_error(tr_dem(dem, "TPI", alg = "Horn"), "alg")
+})
+
+test_that("tr_dem validates exclusive options and a required processing, as terrio.dem does", {
+  m <- outer(1:6, 1:6, function(i, j) 3 * i + 4 * j)
+  dem <- tr_raster(m, ext = c(xmin = 0, ymin = 0, xmax = 60, ymax = 60), crs = "EPSG:3857")
+  expect_error(tr_dem(dem), "processing")
+  expect_error(tr_dem(dem, "hillshade", combined = TRUE, igor = TRUE), "exclude each other")
+  expect_error(tr_dem(dem, "hillshade", multidirectional = TRUE, azimuth = 10), "azimuth")
+  expect_error(tr_dem(dem, "hillshade", igor = TRUE, altitude = 10), "altitude")
+  expect_error(tr_dem(dem, "color-relief"), "color_file")
+  expect_error(tr_dem(dem, "slope", color_file = "x.txt"), "color_file")
+  expect_error(tr_dem(dem, "slope", max_memory_mib = 8), "dst")
+  expect_error(tr_dem(dem, "slope", dst = tempfile(fileext = ".vrt")), "VRT")
+  expect_error(tr_dem(dem, "slope", dst = tempfile(fileext = ".tif"), format = "nope"), "driver")
+  expect_error(tr_dem(dem, "slope", dst = tempfile(fileext = ".tif"), options = list(1)), "named")
+  expect_error(
+    tr_dem(dem, "slope", dst = tempfile(fileext = ".tif"), options = c(COMPRESS = "NONE", compress = "LZW")),
+    "duplicate"
+  )
+  expect_true(is.finite(max(as.matrix(tr_dem(dem, "slope", xscale = 2, yscale = 3, compute_edges = TRUE)))))
+})
+
+test_that("tr_dem color-relief maps elevations through a gdaldem color file", {
+  m <- matrix(seq(0, 100, length.out = 25), 5, 5)
+  dem <- tr_raster(m, ext = c(xmin = 0, ymin = 0, xmax = 50, ymax = 50), crs = "EPSG:3857")
+  cf <- tempfile(fileext = ".txt")
+  on.exit(unlink(cf), add = TRUE)
+  writeLines(c("0 0 0 0", "100 255 255 255"), cf)
+  out <- tr_dem(dem, "color-relief", color_file = cf)
+  expect_identical(dim(out)[3L], 3L)
+  a <- tr_read(out)
+  expect_equal(as.numeric(a[1L, 1L, 1L]), 0)
+  expect_equal(as.numeric(a[5L, 5L, 1L]), 255)
+  expect_identical(dim(tr_dem(dem, "color-relief", color_file = cf, alpha = TRUE))[3L], 4L)
+})
+
+test_that("tr_dem with dst writes the file and returns a lazy raster equal to the in-memory result", {
+  m <- outer(1:12, 1:12, function(i, j) 3 * i^1.5 + 4 * j)
+  dem <- tr_raster(m, ext = c(xmin = 0, ymin = 0, xmax = 120, ymax = 120), crs = "EPSG:3857")
+  tf <- tempfile(fileext = ".tif")
+  on.exit(unlink(tf), add = TRUE)
+  out <- tr_dem(dem, "slope", dst = tf, compress = "DEFLATE", tile_size = 16L, options = list(PREDICTOR = 3))
+  expect_true(file.exists(tf))
+  expect_s3_class(out, "terrio_rast")
+  expect_equal(as.matrix(out), as.matrix(tr_dem(dem, "slope")))
 })
 
 test_that("coordinates and grid sizes are read by name, never by guessed position", {

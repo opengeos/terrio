@@ -69,8 +69,8 @@ SEXP savvy_tr_crop_vect_impl__impl(SEXP c_arg__r, SEXP c_arg__v, SEXP c_arg__sna
     return handle_result(res);
 }
 
-SEXP savvy_tr_dem_impl__impl(SEXP c_arg__r, SEXP c_arg__mode, SEXP c_arg__band, SEXP c_arg__z_factor, SEXP c_arg__scale, SEXP c_arg__has_scale, SEXP c_arg__azimuth, SEXP c_arg__altitude, SEXP c_arg__alg, SEXP c_arg__shading, SEXP c_arg__slope_percent, SEXP c_arg__compute_edges) {
-    SEXP res = savvy_tr_dem_impl__ffi(c_arg__r, c_arg__mode, c_arg__band, c_arg__z_factor, c_arg__scale, c_arg__has_scale, c_arg__azimuth, c_arg__altitude, c_arg__alg, c_arg__shading, c_arg__slope_percent, c_arg__compute_edges);
+SEXP savvy_tr_dem_impl__impl(SEXP c_arg__r, SEXP c_arg__processing, SEXP c_arg__dst, SEXP c_arg__color_file, SEXP c_arg__band, SEXP c_arg__z, SEXP c_arg__scale, SEXP c_arg__xscale, SEXP c_arg__yscale, SEXP c_arg__azimuth, SEXP c_arg__altitude, SEXP c_arg__combined, SEXP c_arg__multidirectional, SEXP c_arg__igor, SEXP c_arg__alg, SEXP c_arg__percent, SEXP c_arg__trigonometric, SEXP c_arg__zero_for_flat, SEXP c_arg__compute_edges, SEXP c_arg__alpha, SEXP c_arg__exact_color_entry, SEXP c_arg__nearest_color_entry, SEXP c_arg__format, SEXP c_arg__compress, SEXP c_arg__tile_size, SEXP c_arg__bigtiff, SEXP c_arg__co_keys, SEXP c_arg__co_vals, SEXP c_arg__kernel_version, SEXP c_arg__max_memory_mib) {
+    SEXP res = savvy_tr_dem_impl__ffi(c_arg__r, c_arg__processing, c_arg__dst, c_arg__color_file, c_arg__band, c_arg__z, c_arg__scale, c_arg__xscale, c_arg__yscale, c_arg__azimuth, c_arg__altitude, c_arg__combined, c_arg__multidirectional, c_arg__igor, c_arg__alg, c_arg__percent, c_arg__trigonometric, c_arg__zero_for_flat, c_arg__compute_edges, c_arg__alpha, c_arg__exact_color_entry, c_arg__nearest_color_entry, c_arg__format, c_arg__compress, c_arg__tile_size, c_arg__bigtiff, c_arg__co_keys, c_arg__co_vals, c_arg__kernel_version, c_arg__max_memory_mib);
     return handle_result(res);
 }
 
@@ -556,7 +556,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"savvy_tr_contour_impl__impl", (DL_FUNC) &savvy_tr_contour_impl__impl, 14},
     {"savvy_tr_crop_bbox_impl__impl", (DL_FUNC) &savvy_tr_crop_bbox_impl__impl, 3},
     {"savvy_tr_crop_vect_impl__impl", (DL_FUNC) &savvy_tr_crop_vect_impl__impl, 3},
-    {"savvy_tr_dem_impl__impl", (DL_FUNC) &savvy_tr_dem_impl__impl, 12},
+    {"savvy_tr_dem_impl__impl", (DL_FUNC) &savvy_tr_dem_impl__impl, 30},
     {"savvy_tr_drivers_impl__impl", (DL_FUNC) &savvy_tr_drivers_impl__impl, 1},
     {"savvy_tr_get_path_specific_option_impl__impl", (DL_FUNC) &savvy_tr_get_path_specific_option_impl__impl, 2},
     {"savvy_tr_info_path_impl__impl", (DL_FUNC) &savvy_tr_info_path_impl__impl, 2},

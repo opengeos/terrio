@@ -304,28 +304,53 @@ tr_zonal_stats <- function(
 #' Digital Elevation Model (DEM) Terrain Derivatives
 #'
 #' Computes terrain products of a `terrio_rast` as `gdaldem` does
-#' (`"hillshade"`, `"slope"`, `"aspect"`, `"TRI"`, `"TPI"`, `"roughness"`).
-#' As in GDAL, cells at the raster edge and next to nodata are nodata unless
-#' `compute_edges = TRUE`.
+#' (`"hillshade"`, `"slope"`, `"aspect"`, `"TRI"`, `"TPI"`, `"roughness"`,
+#' `"color-relief"`). As in GDAL, cells at the raster edge and next to nodata
+#' are nodata unless `compute_edges = TRUE`. With `dst`, the source is read and
+#' the result written a strip of rows at a time, and the written file is
+#' returned opened lazily.
 #'
 #' @param x A `terrio_rast`.
-#' @param processing Terrain product: `"hillshade"`, `"slope"`, `"aspect"`, `"TRI"`,
-#'   `"TPI"`, or `"roughness"`.
+#' @param processing Required. Terrain product: `"hillshade"`, `"slope"`,
+#'   `"aspect"`, `"TRI"`, `"TPI"`, `"roughness"`, or `"color-relief"`.
+#' @param dst Optional output path; the format is taken from `format` or the
+#'   extension. A VRT output is not supported.
+#' @param color_file Path of a `gdaldem` color text file; needed by, and only
+#'   allowed with, `"color-relief"`.
 #' @param band 1-based band index (default `1L`).
-#' @param z_factor Vertical exaggeration factor (default `1`).
+#' @param z Vertical exaggeration factor (default `1`).
 #' @param scale Optional horizontal-to-vertical unit ratio (e.g. `111120` for
 #'   geographic degrees vs. elevation in meters).
+#' @param xscale,yscale Optional horizontal-to-vertical ratios for each axis.
 #' @param azimuth,altitude Illumination azimuth (default `315`) and altitude
-#'   angle in degrees (default `45`) for `"hillshade"`.
+#'   angle in degrees (default `45`) for `"hillshade"`. `azimuth` excludes
+#'   `multidirectional`; `altitude` excludes `igor`.
+#' @param combined,multidirectional,igor Logical; hillshade variants (at most
+#'   one may be `TRUE`).
 #' @param alg Optional formula, as `gdaldem -alg`: `"Horn"` (default) or
 #'   `"ZevenbergenThorne"` for hillshade, slope and aspect; `"Riley"` (default)
 #'   or `"Wilson"` for TRI.
-#' @param shading Hillshade variant: `"standard"` (default), `"combined"`,
-#'   `"multidirectional"` or `"igor"`.
-#' @param slope_percent Logical; express slope as percent rather than degrees.
+#' @param percent Logical; express slope as percent rather than degrees.
+#' @param trigonometric Logical; as `gdaldem -trigonometric` for aspect.
+#' @param zero_for_flat Logical; as `gdaldem -zero_for_flat` for aspect.
 #' @param compute_edges Logical; also compute cells at the raster edge and next
 #'   to nodata (default `FALSE`, as in GDAL).
-#' @return A `terrio_rast`.
+#' @param alpha Logical; add an alpha band to a color-relief result.
+#' @param exact_color_entry,nearest_color_entry Logical; color-relief
+#'   selection as `gdaldem -exact_color_entry` and `-nearest_color_entry`
+#'   (they exclude each other).
+#' @param format Output format name for `dst` (e.g. `"GTiff"`, `"COG"`);
+#'   default from the file extension.
+#' @param compress Output compression for `dst` (e.g. `"DEFLATE"`).
+#' @param tile_size Output tile size in pixels for `dst`.
+#' @param bigtiff Logical; write a BigTIFF to `dst`.
+#' @param options Named list or named character vector of creation options
+#'   for `dst`; names are case-insensitive and must be unique.
+#' @param kernel_version GDAL version whose terrain kernel to follow
+#'   (default `"3.12"`).
+#' @param max_memory_mib Memory budget in MiB for the strips read when
+#'   writing to `dst`; only valid with `dst`.
+#' @return A `terrio_rast`: in memory, or opened lazily from `dst`.
 #' @export
 #' @examples
 #' m <- outer(seq(-2, 2, length.out = 16), seq(-2, 2, length.out = 16),
@@ -335,37 +360,86 @@ tr_zonal_stats <- function(
 #' summary(tr_read(slp))
 tr_dem <- function(
     x,
-    processing = c("hillshade", "slope", "aspect", "TRI", "TPI", "roughness"),
+    processing,
+    dst = NULL,
+    color_file = NULL,
     band = 1L,
-    z_factor = 1,
+    z = 1,
     scale = NULL,
-    azimuth = 315,
-    altitude = 45,
+    xscale = NULL,
+    yscale = NULL,
+    azimuth = NULL,
+    altitude = NULL,
+    combined = FALSE,
+    multidirectional = FALSE,
+    igor = FALSE,
     alg = NULL,
-    shading = c("standard", "combined", "multidirectional", "igor"),
-    slope_percent = FALSE,
-    compute_edges = FALSE) {
-  processing <- match.arg(processing)
-  shading <- match.arg(shading)
-  if (!is.null(scale) && length(scale) != 1L) {
-    stop("`scale` must be a single numeric value or `NULL`.", call. = FALSE)
+    percent = FALSE,
+    trigonometric = FALSE,
+    zero_for_flat = FALSE,
+    compute_edges = FALSE,
+    alpha = FALSE,
+    exact_color_entry = FALSE,
+    nearest_color_entry = FALSE,
+    format = NULL,
+    compress = NULL,
+    tile_size = NULL,
+    bigtiff = FALSE,
+    options = NULL,
+    kernel_version = "3.12",
+    max_memory_mib = NULL) {
+  if (missing(processing)) {
+    stop("`processing` is required, e.g. \"slope\" or \"color-relief\".", call. = FALSE)
   }
-  has_sc <- !is.null(scale) && !is.na(scale)
-  sc_val <- if (has_sc) as.double(scale)[1L] else 1.0
+  num <- function(v, name) {
+    if (is.null(v)) return(NaN)
+    if (length(v) != 1L || is.na(v)) stop(sprintf("`%s` must be a single numeric value or `NULL`.", name), call. = FALSE)
+    as.double(v)
+  }
+  str <- function(v) if (is.null(v)) "" else as.character(v)[1L]
+  if (is.null(options)) {
+    keys <- character(0)
+    vals <- character(0)
+  } else {
+    keys <- names(options)
+    if (length(options) > 0L && (is.null(keys) || anyNA(keys) || any(!nzchar(keys)))) {
+      stop("`options` must be a named list or named character vector.", call. = FALSE)
+    }
+    keys <- as.character(keys)
+    vals <- vapply(options, function(v) as.character(v)[1L], character(1), USE.NAMES = FALSE)
+  }
   h <- .with_rast_io(x, function(rh) {
     tr_dem_impl(
       rh,
-      processing,
+      as.character(processing)[1L],
+      str(dst),
+      str(color_file),
       as.integer(band)[1L],
-      as.double(z_factor)[1L],
-      sc_val,
-      has_sc,
-      as.double(azimuth)[1L],
-      as.double(altitude)[1L],
-      if (is.null(alg)) "" else as.character(alg)[1L],
-      shading,
-      isTRUE(slope_percent),
-      isTRUE(compute_edges)
+      as.double(z)[1L],
+      num(scale, "scale"),
+      num(xscale, "xscale"),
+      num(yscale, "yscale"),
+      num(azimuth, "azimuth"),
+      num(altitude, "altitude"),
+      isTRUE(combined),
+      isTRUE(multidirectional),
+      isTRUE(igor),
+      str(alg),
+      isTRUE(percent),
+      isTRUE(trigonometric),
+      isTRUE(zero_for_flat),
+      isTRUE(compute_edges),
+      isTRUE(alpha),
+      isTRUE(exact_color_entry),
+      isTRUE(nearest_color_entry),
+      str(format),
+      str(compress),
+      if (is.null(tile_size)) 0L else as.integer(tile_size)[1L],
+      isTRUE(bigtiff),
+      keys,
+      vals,
+      as.character(kernel_version)[1L],
+      num(max_memory_mib, "max_memory_mib")
     )
   })
   .new_terrio_rast(h)
