@@ -60,6 +60,12 @@ work too); errors have rioxarray's names (`terrio.xarray.exceptions`: `MissingCR
   remote ones fetch only the tiles a window needs, with HTTP range requests; JPEG 2000, Zarr and raw-layout
   rasters (ENVI, EHdr, SRTM HGT; remote, only SRTM HGT) are also read by window; other formats (netCDF, ERDAS Imagine...)
   are read into memory when first read.
+- **WarpedVRT.** `open_rasterio(terrio.rio.vrt.WarpedVRT(src, crs=..., resampling=...))` opens the
+  warped view as rioxarray opens a rasterio `WarpedVRT`: each window you index or each chunk is
+  warped from the source window it needs, with the VRT's own nodata, alpha and grid options. One
+  chunk is read at a time (the VRT's block cache is not thread-safe); the array cannot be pickled,
+  so use dask's threaded or synchronous scheduler. `overview_level` and rasterio's own
+  `WarpedVRT` are refused.
 - **Dask.** `chunks` (an int, a dict, `True` or `"auto"` for chunks aligned on the file's blocks,
   as rioxarray chooses them) makes dask arrays, with rioxarray's chunks. Reads are thread-safe
   and parallel: each concurrent reader borrows a terrio raster of its own (lazily read files are
@@ -252,7 +258,7 @@ cube.red.mean("time").compute()
 
 | | Covered |
 |---|---|
-| `open_rasterio` | `filename` (paths, URLs, `terrio.rio` datasets), `parse_coordinates`, `chunks`, `cache`, `lock`, `masked`, `mask_and_scale` (with `_Unsigned`), `default_name`, `decode_times`, `decode_timedelta`, `band_as_variable`, `overview_level`; netCDF extra dimensions and ENVI metadata as coordinates |
+| `open_rasterio` | `filename` (paths, URLs, `terrio.rio` datasets and `WarpedVRT`s), `parse_coordinates`, `chunks`, `cache`, `lock`, `masked`, `mask_and_scale` (with `_Unsigned`), `default_name`, `decode_times`, `decode_timedelta`, `band_as_variable`, `overview_level`; netCDF extra dimensions and ENVI metadata as coordinates |
 | `xr.open_dataset(..., engine="terrio")`, `xr.open_dataarray` | rioxarray's backend options (`mask_and_scale=True` by default), `overview_level`, `open_kwargs`, `drop_variables` |
 | DataArray and Dataset `.terrio` | `crs`, `write_crs`, `set_crs`, `estimate_utm_crs`, `grid_mapping`, `write_grid_mapping`, `transform(recalc=)`, `write_transform`, `write_coordinate_system`, `bounds`, `transform_bounds`, `resolution`, `shape`, `width`, `height`, `count`, `x_dim`, `y_dim`, `set_spatial_dims`, `set_attrs`, `update_attrs`, `set_encoding`, `update_encoding`, `isel_window` (`pad`), `slice_xy`, `clip_box` (`crs`, `auto_expand`), `clip` (`crs`, `all_touched`, `drop`, `invert`, `from_disk`), `pad_box`, `reproject` (`dst_crs`, `resolution`, `shape`, `transform`, `resampling`, `nodata`, `chunks`), `reproject_match`, `interpolate_na` (with SciPy), `to_raster` (`driver`, `dtype`, `tags`, `windowed`, `recalc_transform`, `compute`, creation options); Datasets: `vars` |
 | DataArray `.terrio` only | `nodata`, `encoded_nodata`, `write_nodata` (`encoded`), `set_nodata`, `pad_xy`, `to_rasterio_dataset` |

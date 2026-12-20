@@ -1855,6 +1855,8 @@ class TerrioArray(XRasterBase):
         Returns:
             xarray.DataArray | None: The clipped array, or None when the file is not known.
         """
+        if self._source is not None and self._source.warped is not None:
+            return None  # no file to mask: the clip reads the warped array in memory
         if self._source is None or self._source.overview is not None:
             warnings.warn("File object not available, clipping in-memory.", stacklevel=3)
             return None
