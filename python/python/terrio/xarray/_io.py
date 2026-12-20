@@ -230,6 +230,17 @@ class _RasterPool:
         )
 
 
+_VRT_LOCKS_LOCK = threading.Lock()
+
+
+def _vrt_lock(vrt: Any) -> threading.Lock:
+    """The lock of the VRT `vrt`, created on first use and kept on it."""
+    with _VRT_LOCKS_LOCK:
+        if getattr(vrt, "_terrio_read_lock", None) is None:
+            vrt._terrio_read_lock = threading.Lock()
+        return vrt._terrio_read_lock
+
+
 class _WarpedPool:
     """A `WarpedVRT` to read from, one reader at a time (its block cache is not thread-safe)."""
 
@@ -240,7 +251,8 @@ class _WarpedPool:
             vrt: The `terrio.rio.vrt.WarpedVRT`; its owner closes it.
         """
         self.vrt = vrt
-        self._lock = threading.Lock()
+        # Shared by every array read through `vrt`: two of them computed at once share its cache.
+        self._lock = _vrt_lock(vrt)
 
     @contextlib.contextmanager
     def acquire(self) -> Iterator[Any]:

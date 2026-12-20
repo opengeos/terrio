@@ -142,3 +142,15 @@ def test_a_vrt_opened_where_a_freed_one_was_gets_names_of_its_own(paths):
                 seen[name] = crs
                 del da
             gc.collect()
+
+
+def test_arrays_read_through_one_vrt_share_its_lock(paths):
+    """Its block cache is not thread-safe: two arrays of one VRT computed at once take turns."""
+    from terrio.xarray import _io
+
+    with trio.open(paths[1]) as src, WarpedVRT(src, **GRID) as vrt:
+        first, second = _io._WarpedPool(vrt), _io._WarpedPool(vrt)
+        assert first._lock is second._lock
+        a = txr.open_rasterio(vrt, chunks={"x": 16, "y": 16})
+        b = txr.open_rasterio(vrt, chunks={"x": 16, "y": 16})
+        np.testing.assert_array_equal((a - b).compute(scheduler="threads").values, 0)
