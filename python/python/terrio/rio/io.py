@@ -3849,13 +3849,14 @@ class DatasetWriter(DatasetReader):
         # once the dataset is written: a failure while writing leaves the dataset and its mask as
         # they were (only between the two renames could the dataset be new and its mask old).
         msk_tmp: str | None = None
+        existed = not remote and os.path.exists(self._path)
         if streaming:
             try:
                 msk_tmp = self._write_mask_sidecar() if sidecar_mask else None
                 self._write_streaming(
                     target, gt, crs, tags, compress, opts, band_md, colormap, extra, sidecar_mask
                 )
-                self._put_in_place(target, msk_tmp)
+                self._put_in_place(target, msk_tmp, existed)
             except BaseException as err:
                 # An interruption (a source's mask or pixels read in a later row) leaves no
                 # temporary file either, and is raised as it is.
@@ -3882,7 +3883,7 @@ class DatasetWriter(DatasetReader):
                 overview_resampling=self._overview_resampling,
                 **extra,
             )
-            self._put_in_place(target, msk_tmp)
+            self._put_in_place(target, msk_tmp, existed)
         except Exception as err:
             for leftover in (tmp, msk_tmp):
                 if leftover and os.path.exists(leftover):
@@ -3992,13 +3993,15 @@ class DatasetWriter(DatasetReader):
         except Exception as err:
             raise RasterioIOError(f"Write failed: {err}") from err
 
-    def _put_in_place(self, target: str, msk_tmp: str | None) -> None:
+    def _put_in_place(self, target: str, msk_tmp: str | None, existed: bool) -> None:
         """Moves a written dataset, and its sidecar mask, to their paths.
 
         Args:
             target: Where the dataset was written (its path, or a temporary file beside it).
             msk_tmp: The sidecar mask written beside its path, or None (a sidecar left by an
                 earlier dataset is then removed, when one is created).
+            existed: Whether a file was at the path before the write; the external overviews
+                of an earlier file are removed with it, those beside no file are kept.
         """
         if target != self._path:
             os.replace(target, self._path)
@@ -4006,6 +4009,17 @@ class DatasetWriter(DatasetReader):
             os.replace(msk_tmp, self._path + ".msk")
         else:
             self._remove_stale_mask_sidecar()
+        # After the mask, so that a removal that fails leaves no new file with an old mask.
+        if (
+            existed
+            and not _is_remote(self._path)
+            and self.mode in ("w", "w+")
+            and self._out_driver in ("GTiff", "COG")
+        ):
+            # The old overviews would stand for the new pixels; GDAL 3.13.3 removes them too.
+            for ext in (".ovr", ".msk.ovr"):
+                if os.path.isfile(self._path + ext):
+                    os.remove(self._path + ext)
 
     def _write_mask_sidecar(self) -> str:
         """Writes the mask as GDAL's `.msk` sidecar of the dataset, beside its path.

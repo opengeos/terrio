@@ -490,7 +490,7 @@ fn encoder_bytes(compression: Compression, raw: usize) -> (usize, usize) {
             let buffer = written.div_ceil(4 << 10).checked_next_power_of_two().map_or(usize::MAX, |n| n.saturating_mul(4 << 10));
             (buffer, buffer / 2 + super::tiff_lzw::Encoder::SCRATCH_BYTES)
         }
-        // Deflate's match finder and sequences are each thread's ([`crate::deflate_compress::SCRATCH_BYTES`]).
+        // Deflate's match finder, sequences and padded windows are each thread's ([`crate::deflate_compress::SCRATCH_BYTES`]).
         Compression::Deflate => (doubled, most),
         // As measured: Zstandard's encoder holds up to 2.3 MiB besides its output (`zrip`'s, at its
         // level 4; with the `libzstd` feature, the C library's context grows with `ZSTD_LEVEL` and
@@ -6148,8 +6148,8 @@ mod tests {
     }
 
     /// Writing over a larger file gives the file a fresh write gives, through every writer, and
-    /// keeps the file itself (a hard link to it sees the new content; on Windows, only for writes
-    /// that are not streamed).
+    /// keeps the file itself (a hard link to it sees the new content; not on Windows, where a write
+    /// is staged and renamed over the file).
     #[test]
     fn rewriting_a_larger_file_leaves_only_the_new_one() {
         let dir = tempfile::tempdir().unwrap();
@@ -6182,9 +6182,9 @@ mod tests {
                 write(&fresh);
                 let expected = std::fs::read(&fresh).unwrap();
                 assert_eq!(std::fs::read(&path).unwrap(), expected, "{driver:?}, streamed {streamed}");
-                // On Windows a hard link is not seen, so a streamed write over the file is staged
-                // and renamed over it, and the link keeps the old file (see `stage_existing`).
-                if cfg!(unix) || !streamed {
+                // On Windows a hard link is not seen, so a write over the file is staged and renamed
+                // over it, and the link keeps the old file (see `stage_existing`).
+                if cfg!(unix) {
                     assert_eq!(std::fs::read(&link).unwrap(), expected, "{driver:?}, streamed {streamed}, link");
                 } else {
                     assert_eq!(std::fs::read(&link).unwrap(), old, "{driver:?}, streamed {streamed}, link");

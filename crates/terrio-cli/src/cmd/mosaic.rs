@@ -6,7 +6,7 @@
 
 //! `terrio mosaic`.
 
-use super::rasterout::{OutputArgs, open_lazy, srs};
+use super::rasterout::{OutputArgs, open_lazy, same_file, srs};
 use std::path::Path;
 use terrio::ops::Resampling;
 use terrio::ops::mosaic::{MosaicOptions, MosaicSource, ResolutionStrategy, build_vrt, mosaic_to_path};
@@ -84,6 +84,10 @@ pub fn run(a: Args) -> terrio::Result<()> {
     if !is_vrt {
         // The inputs read by windows where they can be.
         return super::quiet(|| mosaic_to_path(inputs, &o, output, &a.out.options()?));
+    }
+    // The XML would replace the pixels of a source it names.
+    if inputs.iter().any(|p| same_file(p, output)) {
+        return Err(terrio::Error::InvalidArgument("a virtual mosaic cannot overwrite one of its sources".into()));
     }
     // A VRT only references its inputs: read their headers, not their pixels.
     let datasets = inputs.iter().map(|p| open_lazy(p).map(|l| l.header())).collect::<terrio::Result<Vec<_>>>()?;

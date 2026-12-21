@@ -66,7 +66,7 @@
     } else if (!is.null(x$path) && nzchar(x$path)) {
       # Core opens subdataset strings such as ZARR:"store.zarr":/arr, which file.exists() misses.
       h <- tryCatch(TrVect$open_path(x$path, olyr, bb, sk, mf), error = function(e) {
-        stop(sprintf("Can't reopen this vector's source '%s' after `readRDS()`: %s", x$path, conditionMessage(e)), call. = FALSE)
+        stop(sprintf("Can't reopen this vector's source '%s' after `readRDS()`: %s", .redact_url_query(x$path), conditionMessage(e)), call. = FALSE)
       })
     } else {
       stop(
@@ -125,8 +125,9 @@
 #' strings, or converts `sf`, `nanoarrow_array_stream`, and coordinate `data.frame`
 #' objects.
 #'
-#' @param x A file path, WKT/GeoJSON text string, `raw` byte
-#'   vector, `data.frame` / `matrix` of `(x, y)` coordinates, `sf`/`sfc`,
+#' @param x A file path, remote URL (on native builds with the `remote`
+#'   feature enabled), WKT/GeoJSON text string, `raw` byte vector,
+#'   `data.frame` / `matrix` of `(x, y)` coordinates, `sf`/`sfc`,
 #'   'wk' vector (`wk::wkb()`, `wk::wkt()`, `wk::xy()`, ...),
 #'   `nanoarrow_array_stream`, or `SpatVector`.
 #' @param layer Optional layer name for multi-layer containers (`GeoPackage`,
@@ -138,10 +139,10 @@
 #' @param crs Coordinate reference system string when constructing from text,
 #'   WKB, or coordinates. For `sf`, `sfc`, 'wk', `nanoarrow_array_stream`, and
 #'   `SpatVector` input it replaces the object's own CRS. It is an error for a
-#'   file or raw bytes.
+#'   file, URL or raw bytes.
 #' @param skip Number of initial features to skip (`0L` default).
 #' @param max_features Maximum number of features to read (`-1L` for all).
-#'   `ext`, `skip` and `max_features` apply when reading a file or raw bytes;
+#'   `ext`, `skip` and `max_features` apply when reading a file, URL or raw bytes;
 #'   they are an error for other input.
 #' @param geom_cols Character vector of length 2 naming coordinate columns when
 #'   `x` is a point `data.frame` (defaults to auto-detecting `x`/`y` or
@@ -149,7 +150,9 @@
 #' @param attrs Optional `data.frame` of feature attributes when `x` is a
 #'   character vector of WKT geometries or a 'wk' vector.
 #' @param name Virtual filename hint when `x` is a `raw` vector.
-#' @return An object of class `"terrio_vect"`.
+#' @return An object of class `"terrio_vect"`. Saving a URL-backed vector with
+#'   `saveRDS()` stores the source URL verbatim (including any query-string
+#'   credentials) so `readRDS()` can reopen it.
 #' @export
 #' @examples
 #' poly <- tr_vector("POLYGON ((-100 18, -98 18, -98 20, -100 20, -100 18))", crs = "EPSG:4326")
@@ -185,14 +188,19 @@ tr_vector <- function(
   if (!is.numeric(max_features) || length(max_features) != 1L || is.na(max_features) || max_features < -1 || max_features != floor(max_features)) {
     stop("`max_features` must be `-1L` (all) or a non-negative integer.", call. = FALSE)
   }
-  # Only file paths and raw bytes are read with a filter; refuse it elsewhere rather than drop it.
   is_wk <- inherits(x, c("wk_vctr", "wk_rcrd"))
-  from_memory <- is_wk || (!is.raw(x) && !(is.character(x) && length(x) == 1L && is.null(attrs) && file.exists(x[1L])))
+  if (!is_wk && is.character(x) && length(x) == 1L && is.null(attrs) && (is.na(x[1L]) || !nzchar(trimws(x[1L])))) {
+    stop("`x` must be a non-empty file path, URL, or geometry string.", call. = FALSE)
+  }
+  # Only file paths, remote URLs and raw bytes are read with a filter; refuse it elsewhere rather than drop it.
+  is_single_dataset_str <- !is_wk && is.character(x) && length(x) == 1L && !is.na(x[1L]) &&
+    is.null(attrs) && (file.exists(x[1L]) || !isTRUE(tr_is_geometry_text_impl(x[1L])))
+  from_memory <- is_wk || (!is.raw(x) && !is_single_dataset_str)
   if (from_memory && (!is.null(ext) || !identical(as.integer(skip)[1L], 0L) || !identical(as.integer(max_features)[1L], -1L))) {
-    stop("`ext`, `skip` and `max_features` apply only when reading a file or raw bytes.", call. = FALSE)
+    stop("`ext`, `skip` and `max_features` apply only when reading a file, URL or raw bytes.", call. = FALSE)
   }
   if (!from_memory && nzchar(crs)) {
-    stop("`crs` doesn't apply to a file or raw bytes, which carry their own; set it after reading with `tr_assign_crs()`.", call. = FALSE)
+    stop("`crs` doesn't apply to a file, URL or raw bytes, which carry their own; set it after reading with `tr_assign_crs()`.", call. = FALSE)
   }
   if (is_wk) {
     return(.wk_to_terrio_vect(
@@ -270,7 +278,7 @@ tr_vector <- function(
       h <- TrVect$from_text(trimmed, lname, as.character(crs)[1L])
       return(.new_terrio_vect(h))
     }
-    norm_path <- normalizePath(src, mustWork = TRUE)
+    norm_path <- if (file.exists(src)) normalizePath(src, mustWork = TRUE) else src
     lyr_str <- as.character(layer)[1L]
     sk_int <- as.integer(skip)[1L]
     mf_int <- as.integer(max_features)[1L]
@@ -400,7 +408,8 @@ tr_vector <- function(
 #' Lists the layer names of a vector file or `terrio_vect`, as Python's
 #' `terrio.list_layers()` does.
 #'
-#' @param x A file path or `terrio_vect`.
+#' @param x A file path, remote URL (on native builds with the `remote`
+#'   feature enabled), or `terrio_vect`.
 #' @return A character vector of layer names.
 #' @export
 #' @examples

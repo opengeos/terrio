@@ -363,8 +363,9 @@ pub fn output_survives_a_failed_mosaic(path: &str) -> bool {
 /// sized by the output, so a source reduced by a factor `r` is read about `r * r` times as many
 /// values per strip as the strip holds. Resampled sources are streamed only when they are all
 /// GeoTIFFs, whose windows are slices of the whole read; another source (a VRT that resamples
-/// computes each window on its own) makes them all read whole. Otherwise (and when `path` is one
-/// of the sources) the sources are read whole.
+/// computes each window on its own) makes them all read whole. Otherwise (when `path` is one of the
+/// sources, or for a resampled mosaic whose output a failed strip write would empty; see
+/// [`output_survives_a_failed_mosaic`]) the sources are read whole.
 ///
 /// ```no_run
 /// use terrio::ops::mosaic::{MosaicOptions, mosaic_to_path};
@@ -384,8 +385,9 @@ pub fn mosaic_to_path(paths: &[String], o: &MosaicOptions, path: &str, options: 
     let sources: Vec<MosaicSource> = paths.iter().zip(&headers).map(|(p, ds)| MosaicSource { path: p.clone(), ds }).collect();
     let whole = reprojected(&sources, o) || super::strips::overwrites(path, paths);
     let plan = if whole { None } else { copy_plan(&sources, o)? };
-    // A strip reads each resampled source by windows, which must be slices of its whole read.
-    if plan.is_none() && !whole && lazy.iter().all(|l| l.windows_are_whole_slices()) {
+    // A strip reads each resampled source by windows, which must be slices of its whole read. An
+    // output a failed strip write would empty (hard-linked, ...) is computed whole first instead.
+    if plan.is_none() && !whole && lazy.iter().all(|l| l.windows_are_whole_slices()) && output_survives_a_failed_mosaic(path) {
         // Resampled sources: each strip computed as the whole mosaic computes it.
         let vrt = build_vrt(&sources, o, None)?;
         let rows = super::strips::strip_rows(vrt.width, vrt.bands.len(), vrt.bands[0].data_type.size_bytes(), None);
@@ -428,82 +430,6 @@ fn source_read<'a>(
     }
 }
 
-/// Allocates a unique sibling staging path preserving `dst`'s extension so an existing GeoTIFF or
-/// COG is only replaced after the strip writer finishes cleanly.
-fn sibling_stage_path(dst: &str, options: &crate::RasterWriteOptions) -> Option<String> {
-    let driver = options.driver.or_else(|| crate::formats::RasterDriver::for_extension(dst));
-    if !matches!(driver, Some(crate::formats::RasterDriver::GTiff | crate::formats::RasterDriver::Cog)) {
-        return None;
-    }
-    let crate::vfs::Location::Local(dst_path) = crate::vfs::Location::parse(dst) else {
-        return None;
-    };
-    if !dst_path.exists() {
-        return None;
-    }
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let parent = dst_path.parent().unwrap_or_else(|| std::path::Path::new(""));
-    let stem = dst_path.file_stem().and_then(|s| s.to_str()).unwrap_or("mosaic");
-    let ext = dst_path.extension().and_then(|e| e.to_str());
-    let pid = std::process::id();
-    for _ in 0..1024 {
-        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let name = match ext {
-            Some(ext) => format!(".{stem}.terrio-stage-{pid}-{n}.{ext}"),
-            None => format!(".{stem}.terrio-stage-{pid}-{n}"),
-        };
-        let candidate = parent.join(name);
-        if !candidate.exists() {
-            return candidate.to_str().map(str::to_owned);
-        }
-    }
-    None
-}
-
-/// Copies `dst`'s permissions onto `staged`, removing `staged` and its `.aux.xml` sidecar on error.
-fn copy_stage_permissions(staged: &str, dst: &str) -> Result<()> {
-    let mut staged_aux = std::ffi::OsString::from(staged);
-    staged_aux.push(".aux.xml");
-    if let Err(e) = std::fs::metadata(dst).and_then(|m| std::fs::set_permissions(staged, m.permissions())) {
-        let _ = std::fs::remove_file(staged);
-        let _ = std::fs::remove_file(&staged_aux);
-        return Err(Error::Io(e));
-    }
-    Ok(())
-}
-
-/// Replaces `dst` with the finished staged file, preserving `dst`'s file permissions, and the
-/// `.aux.xml` sidecar of `path`: `dst`, or a link to it, beside which the sidecar is looked for.
-fn publish_staged(staged: &str, dst: &str, path: &str) -> Result<()> {
-    let mut staged_aux = std::ffi::OsString::from(staged);
-    staged_aux.push(".aux.xml");
-    let mut dst_aux = std::ffi::OsString::from(path);
-    dst_aux.push(".aux.xml");
-    copy_stage_permissions(staged, dst)?;
-    if let Err(e) = std::fs::rename(staged, dst) {
-        let _ = std::fs::remove_file(staged);
-        let _ = std::fs::remove_file(&staged_aux);
-        return Err(Error::Io(e));
-    }
-    let staged_aux_path = std::path::Path::new(&staged_aux);
-    let dst_aux_path = std::path::Path::new(&dst_aux);
-    if staged_aux_path.exists() {
-        if let Ok(meta) = std::fs::metadata(dst_aux_path) {
-            let _ = std::fs::set_permissions(staged_aux_path, meta.permissions());
-        }
-        // Copied when the link is on another file system than its file.
-        let moved = std::fs::rename(staged_aux_path, dst_aux_path)
-            .or_else(|_| std::fs::copy(staged_aux_path, dst_aux_path).and_then(|_| std::fs::remove_file(staged_aux_path)));
-        if let Err(e) = moved {
-            let _ = std::fs::remove_file(staged_aux_path);
-            return Err(Error::Io(e));
-        }
-    } else if dst_aux_path.exists() {
-        let _ = std::fs::remove_file(dst_aux_path);
-    }
-    Ok(())
-}
-
 /// Writes a mosaic of resampled sources in strips of `rows` rows, each pixel computed as
 /// [`vrt_from_memory`] computes it for the whole mosaic ([`SourceRead::read_rows`]), whatever the
 /// strips: each source band is read by the rows a strip needs ([`SourceRead::source_rows`]),
@@ -536,26 +462,7 @@ fn resampled_in_strips(
             draws.push((b, k, src));
         }
     }
-    // A link is kept: the file it names is staged and replaced, in the format of the link's name.
-    let target = std::fs::symlink_metadata(path).ok().filter(|m| m.is_symlink()).and_then(|_| std::fs::canonicalize(path).ok());
-    let target = target.as_deref().and_then(std::path::Path::to_str);
-    let linked = target.map(|_| crate::RasterWriteOptions {
-        driver: options.driver.or_else(|| crate::formats::RasterDriver::for_extension(path)),
-        ..options.clone()
-    });
-    let options = linked.as_ref().unwrap_or(options);
-    let target = target.unwrap_or(path);
-    let staged = sibling_stage_path(target, options);
-    let write_path = staged.as_deref().unwrap_or(path);
-    let mut out = super::strips::StripWriter::create(&header, write_path, options)?;
-    if let Some(ref staged_path) = staged
-        && std::path::Path::new(staged_path).exists()
-        && let Err(e) = copy_stage_permissions(staged_path, target)
-    {
-        drop(out);
-        let _ = std::fs::remove_file(staged_path);
-        return Err(e);
-    }
+    let mut out = super::strips::StripWriter::create(&header, path, options)?;
     let span = |i: usize| (i * rows, ((i + 1) * rows).min(h));
     let write_res = super::strips::pipelined(
         h.div_ceil(rows),
@@ -610,29 +517,9 @@ fn resampled_in_strips(
             out.write(data, y1 - y0)
         },
     );
-    let write_res = match write_res {
-        Ok(()) => out.finish(),
-        Err(e) => {
-            drop(out);
-            Err(e)
-        }
-    };
-    if let Err(e) = write_res {
-        if let Some(ref staged_path) = staged {
-            let mut staged_aux = std::ffi::OsString::from(staged_path);
-            staged_aux.push(".aux.xml");
-            let _ = std::fs::remove_file(staged_path);
-            let _ = std::fs::remove_file(&staged_aux);
-        }
-        return Err(e);
-    }
-    if let Some(staged) = staged {
-        publish_staged(&staged, target, path)?;
-        if !options.keep_mask_sidecar {
-            crate::dataset::remove_stale_mask(path);
-        }
-    }
-    Ok(())
+    // On an error `out` is dropped: a staged temporary file is removed and the old file stays; a file written in place is removed.
+    write_res?;
+    out.finish()
 }
 
 /// Writes a mosaic whose sources are all copied pixel for pixel, in strips of `rows` rows.
@@ -1275,7 +1162,7 @@ mod tests {
         }
 
         // A link to an output stays one, and the file it names, in another folder, is replaced, whatever
-        // its name and other links, with the sidecar of the link, here an old one, removed.
+        // its name, with the sidecar of the link, here an old one, removed.
         #[cfg(unix)]
         let linked = {
             let real = dir.path().join("real");
@@ -1295,7 +1182,11 @@ mod tests {
             let overviews = crate::RasterWriteOptions { overviews: vec![2], ..Default::default() };
             resampled_in_strips(&vrt, &sources, &mut lazy, link.to_str().unwrap(), &overviews, 2).unwrap();
             assert_eq!(crate::open_raster(file.to_str().unwrap()).unwrap().raster.data.to_f64_vec(), expected);
-            assert_eq!(std::fs::read(real.join("another")).unwrap(), std::fs::read(&out_path).unwrap());
+            // A file with other links is written in place, as every strip writer does: they follow it.
+            assert_eq!(std::fs::read(real.join("another")).unwrap(), std::fs::read(&file).unwrap());
+            // Without them, a failed write below leaves the file as it was.
+            std::fs::remove_file(real.join("other")).unwrap();
+            std::fs::remove_file(real.join("another")).unwrap();
             resampled_in_strips(&vrt, &sources, &mut lazy, link.to_str().unwrap(), &Default::default(), 2).unwrap();
             Some((real, link.to_string_lossy().into_owned()))
         };
@@ -1316,6 +1207,141 @@ mod tests {
             assert_eq!(files(&folder), before, "staged files must be removed on failure");
             assert_eq!(std::fs::symlink_metadata(&out).unwrap().is_symlink(), out.ends_with("link.tif"));
         }
+    }
+
+    /// A resampled mosaic written over what is already at the output path, in every state it can be
+    /// in: a plain file, a link (to a file in another folder), a file with another hard link, an
+    /// empty file or nothing, with an old `.aux.xml` and `.msk` beside it or not. A write that
+    /// succeeds gives the whole mosaic, keeps a link and the file's permissions, and leaves no old
+    /// sidecar; one that fails keeps the file and its sidecars and leaves no temporary file, except
+    /// for a new, an empty and a hard-linked file, which are written in place and removed.
+    #[test]
+    fn resampled_mosaic_over_every_kind_of_existing_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let grid = Grid { width: 8, height: 8, geo_transform: [0.0, 1.0, 0.0, 8.0, 0.0, -1.0] };
+        let band: Vec<f64> = (0..64).map(f64::from).collect();
+        let ds = super::super::build_raster(grid, vec![band], DataType::F32, None, &SpatialRef::default(), |x, _| x).unwrap();
+        let src_path = dir.path().join("src.tif").to_string_lossy().into_owned();
+        crate::write_raster_dataset(&ds, &src_path, &Default::default()).unwrap();
+        let o = MosaicOptions { resolution: ResolutionStrategy::User(2.0, 2.0), resampling: Resampling::Bilinear, ..Default::default() };
+        let sources = [MosaicSource { path: src_path.clone(), ds: &ds }];
+        let expected = mosaic(&sources, &o).unwrap().raster.data.to_f64_vec();
+        let vrt = build_vrt(&sources, &o, None).unwrap();
+        let mut failing = vrt.clone();
+        failing.bands[0].sources[0].band = 99;
+        let mut lazy = vec![crate::open_raster_lazy(&src_path).unwrap()];
+        let files = |dir: &std::path::Path| std::fs::read_dir(dir).unwrap().count();
+        for (kind, driver) in
+            ["none", "plain", "link", "hard", "empty"].into_iter().flat_map(|k| [(k, None), (k, Some(crate::formats::RasterDriver::Cog))])
+        {
+            if cfg!(not(unix)) && matches!(kind, "link" | "hard") {
+                continue;
+            }
+            let write_options = crate::RasterWriteOptions { driver, ..Default::default() };
+            for (sidecar, msk) in [(false, false), (true, false), (false, true), (true, true)] {
+                for fail in [false, true] {
+                    let case = format!("{kind} cog={} aux={sidecar} msk={msk} fail={fail}", driver.is_some());
+                    let folder = tempfile::tempdir_in(dir.path()).unwrap();
+                    let real = folder.path().join("real");
+                    std::fs::create_dir(&real).unwrap();
+                    let out = folder.path().join("out.tif");
+                    let file = if kind == "link" { real.join("file.bin") } else { out.clone() };
+                    match kind {
+                        "none" => {}
+                        "empty" => std::fs::write(&file, b"").unwrap(),
+                        _ => drop(std::fs::copy(&src_path, &file).unwrap()),
+                    }
+                    let peer = real.join("peer");
+                    if kind == "hard" {
+                        std::fs::hard_link(&file, &peer).unwrap();
+                    }
+                    #[cfg(unix)]
+                    {
+                        if kind == "link" {
+                            std::os::unix::fs::symlink(&file, &out).unwrap();
+                        }
+                        if kind != "none" {
+                            use std::os::unix::fs::PermissionsExt;
+                            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+                        }
+                    }
+                    let aux = folder.path().join("out.tif.aux.xml");
+                    let mask = folder.path().join("out.tif.msk");
+                    if sidecar {
+                        std::fs::write(&aux, "<PAMDataset/>").unwrap();
+                    }
+                    if msk {
+                        std::fs::write(&mask, b"old").unwrap();
+                    }
+                    let old = std::fs::read(&file).ok();
+                    let before = files(folder.path()) + files(&real);
+                    let result = resampled_in_strips(
+                        if fail { &failing } else { &vrt },
+                        &sources,
+                        &mut lazy,
+                        out.to_str().unwrap(),
+                        &write_options,
+                        2,
+                    );
+                    if fail {
+                        assert!(result.is_err(), "{case}");
+                        if matches!(kind, "none" | "empty" | "hard") {
+                            // Written in place: the incomplete output is removed (another link to a hard-linked
+                            // file is left with the file's emptied content).
+                            assert!(!file.exists(), "{case}: the incomplete output is removed");
+                        } else {
+                            assert_eq!(std::fs::read(&file).ok(), old, "{case}: the old file is kept");
+                            assert_eq!(aux.exists(), sidecar, "{case}: the sidecar is kept");
+                            assert_eq!(mask.exists(), msk, "{case}: the .msk is kept");
+                            assert_eq!(files(folder.path()) + files(&real), before, "{case}: temporary files are removed");
+                        }
+                    } else {
+                        result.unwrap_or_else(|e| panic!("{case}: {e}"));
+                        assert_eq!(crate::open_raster(out.to_str().unwrap()).unwrap().raster.data.to_f64_vec(), expected, "{case}");
+                        if kind != "none" {
+                            assert!(!aux.exists() && !mask.exists(), "{case}: the old sidecars are removed");
+                        }
+                        if kind == "hard" {
+                            assert_eq!(std::fs::read(&peer).unwrap(), std::fs::read(&file).unwrap(), "{case}: the other link follows");
+                        }
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            assert_eq!(std::fs::symlink_metadata(&out).unwrap().is_symlink(), kind == "link", "{case}");
+                            if kind != "none" {
+                                assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o640, "{case}: mode");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Catches a resampled mosaic over a hard-linked output being written in place by strips: a
+    /// source whose pixels cannot be read then emptied the file and its other link.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_resampled_mosaic_keeps_a_hard_linked_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let grid = Grid { width: 256, height: 256, geo_transform: [0.0, 1.0, 0.0, 256.0, 0.0, -1.0] };
+        let band: Vec<f64> = (0..256 * 256).map(|i| f64::from(i % 251)).collect();
+        let ds = super::super::build_raster(grid, vec![band], DataType::F32, None, &SpatialRef::default(), |x, _| x).unwrap();
+        let src = dir.path().join("src.tif").to_string_lossy().into_owned();
+        let deflate = crate::RasterWriteOptions { compression: Some("DEFLATE".into()), ..Default::default() };
+        crate::write_raster_dataset(&ds, &src, &deflate).unwrap();
+        let out = dir.path().join("out.tif");
+        std::fs::copy(&src, &out).unwrap();
+        std::fs::hard_link(&out, dir.path().join("peer.tif")).unwrap();
+        let old = std::fs::read(&out).unwrap();
+        // The pixels cut off, the header kept.
+        let bytes = std::fs::read(&src).unwrap();
+        std::fs::write(&src, &bytes[..bytes.len() * 3 / 4]).unwrap();
+        assert!(crate::open_raster_lazy(&src).is_ok(), "the header must still open");
+        let o = MosaicOptions { resolution: ResolutionStrategy::User(2.0, 2.0), resampling: Resampling::Bilinear, ..Default::default() };
+        assert!(mosaic_to_path(std::slice::from_ref(&src), &o, out.to_str().unwrap(), &Default::default()).is_err());
+        assert_eq!(std::fs::read(&out).unwrap(), old);
+        assert_eq!(std::fs::read(dir.path().join("peer.tif")).unwrap(), old);
     }
 
     #[test]

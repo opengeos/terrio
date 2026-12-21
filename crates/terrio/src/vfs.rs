@@ -1278,10 +1278,6 @@ fn extract(archive: &Location, inner: Option<&str>) -> Result<LocalPath> {
     extract_from(file, archive, inner, &limits, &|_| Ok(()), &|_| {})
 }
 
-/// Fetches byte ranges `(offset, length)` of an archive ahead of reading them.
-#[cfg(not(target_family = "wasm"))]
-type Prefetch<'a> = &'a dyn Fn(&[(u64, u64)]) -> Result<()>;
-
 /// Validates a selected archive entry's extracted path against symlinks, traversal, and destination
 /// collisions, returning its relative path and, when under `member/`, its normalized relative tail
 /// while checking that every entry under `member/` shares one extracted store root.
@@ -1329,7 +1325,7 @@ fn extract_from<R: Read + Seek>(
     archive: &Location,
     inner: Option<&str>,
     limits: &ZipLimits,
-    prefetch: Prefetch,
+    prefetch: crate::sparse::Prefetch<'_>,
     plan: &dyn Fn(Vec<(u64, u64)>),
 ) -> Result<LocalPath> {
     let len = reader.seek(SeekFrom::End(0))?;

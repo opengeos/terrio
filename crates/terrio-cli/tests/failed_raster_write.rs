@@ -51,3 +51,102 @@ fn a_damaged_source_leaves_the_existing_output_and_its_sidecar() {
         assert_eq!(names(dir), ["damaged.tif", "good.tif", "zones.geojson"], "{args:?}");
     }
 }
+
+/// A virtual mosaic written over one of its sources would replace its pixels with XML naming
+/// itself: refused, the source left as it was.
+#[test]
+fn a_virtual_mosaic_over_one_of_its_sources_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let zones = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"v":1},"geometry":{"type":"Polygon","coordinates":[[[0,0],[2,0],[2,1],[0,1],[0,0]]]}}]}"#;
+    std::fs::write(dir.join("zones.geojson"), zones).unwrap();
+    let made = terrio(dir, &["rasterize", "zones.geojson", "a.tif", "-a", "v", "--tr", "0.1", "0.1"]);
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    let made = terrio(dir, &["mosaic", "a.tif", "m.vrt"]);
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    let commands: [&[&str]; 3] =
+        [&["mosaic", "a.tif", "a.tif", "-f", "VRT"], &["mosaic", "m.vrt", "m.vrt"], &["mosaic", "a.tif", "./a.tif", "-f", "vrt"]];
+    for args in commands {
+        let source = if args[1] == "m.vrt" { "m.vrt" } else { "a.tif" };
+        let before = std::fs::read(dir.join(source)).unwrap();
+        let result = terrio(dir, args);
+        assert!(!result.status.success(), "{args:?} wrote over its source");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("source"), "{args:?}: {}", String::from_utf8_lossy(&result.stderr));
+        assert_eq!(std::fs::read(dir.join(source)).unwrap(), before, "{args:?}");
+    }
+}
+
+/// `terrio` run with a cap on the size of any file it writes (`ulimit -f`, in blocks of 512 bytes or
+/// 1 KiB by the shell), as a full disk: a write past it fails with "File too large".
+#[cfg(unix)]
+fn terrio_on_a_small_disk(dir: &Path, args: &[&str]) -> Output {
+    Command::new("sh")
+        .current_dir(dir)
+        .args(["-c", "ulimit -f 100; trap '' XFSZ; exec \"$0\" \"$@\"", env!("CARGO_BIN_EXE_terrio")])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+/// A whole GeoTIFF or COG write (`calc` gathers its output) over an existing file is staged beside
+/// it: a write that fails (the disk full) leaves that file, its `.aux.xml` and `.msk` as they were,
+/// and one that succeeds replaces them, through a symlink too.
+#[cfg(unix)]
+#[test]
+fn a_whole_write_over_an_existing_file_that_fails_leaves_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let made = terrio(dir, &["create-raster", "old.tif", "--size", "40,40", "--burn", "7"]);
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    // 1.4 MB of Float32, past the cap of the small disk; the old file is under it.
+    let made = terrio(dir, &["create-raster", "src.tif", "--size", "600,600", "--ot", "Float32", "--burn", "3", "--compress", "NONE"]);
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    let old = std::fs::read(dir.join("old.tif")).unwrap();
+    let aux = "<PAMDataset><Metadata><MDI key=\"note\">kept</MDI></Metadata></PAMDataset>";
+    let calc = |out: &str, format: &str| -> Vec<String> {
+        ["calc", "-A", "src.tif", "--calc", "A+1", "--type", "Float32", "--compress", "NONE", "--overwrite", "-f", format, out]
+            .map(String::from)
+            .to_vec()
+    };
+    for format in ["GTiff", "COG"] {
+        // What a write to a new file gives, to compare with.
+        let fresh = terrio(dir, &calc("fresh.tif", format).iter().map(String::as_str).collect::<Vec<_>>());
+        assert!(fresh.status.success(), "{format}: {}", String::from_utf8_lossy(&fresh.stderr));
+        let fresh_bytes = std::fs::read(dir.join("fresh.tif")).unwrap();
+        for symlink in [false, true] {
+            let prepare = || {
+                for name in ["out.tif", "real.tif"] {
+                    let _ = std::fs::remove_file(dir.join(name));
+                }
+                let real = if symlink { "real.tif" } else { "out.tif" };
+                std::fs::write(dir.join(real), &old).unwrap();
+                if symlink {
+                    std::os::unix::fs::symlink("real.tif", dir.join("out.tif")).unwrap();
+                }
+                std::fs::write(dir.join("out.tif.aux.xml"), aux).unwrap();
+                std::fs::write(dir.join("out.tif.msk"), b"stale").unwrap();
+                real
+            };
+            let case = format!("{format}, symlink {symlink}");
+            let args = calc("out.tif", format);
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+
+            let real = prepare();
+            let before = names(dir);
+            let failed = terrio_on_a_small_disk(dir, &args);
+            assert!(!failed.status.success(), "{case}: the write fitted the small disk");
+            assert!(std::fs::read(dir.join(real)).unwrap() == old, "{case}: {}", String::from_utf8_lossy(&failed.stderr));
+            assert_eq!(std::fs::read_to_string(dir.join("out.tif.aux.xml")).unwrap(), aux, "{case}");
+            assert_eq!(std::fs::read(dir.join("out.tif.msk")).unwrap(), b"stale", "{case}");
+            assert_eq!(names(dir), before, "{case}: a temporary file is left");
+
+            let real = prepare();
+            let done = terrio(dir, &args);
+            assert!(done.status.success(), "{case}: {}", String::from_utf8_lossy(&done.stderr));
+            assert!(std::fs::read(dir.join(real)).unwrap() == fresh_bytes, "{case}: not what a new file gets");
+            assert_eq!(std::fs::symlink_metadata(dir.join("out.tif")).unwrap().file_type().is_symlink(), symlink, "{case}");
+            assert!(!dir.join("out.tif.aux.xml").exists() && !dir.join("out.tif.msk").exists(), "{case}: stale sidecars kept");
+            assert!(terrio::open_raster(dir.join("out.tif").to_str().unwrap()).is_ok(), "{case}");
+        }
+    }
+}

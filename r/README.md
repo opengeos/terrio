@@ -16,6 +16,10 @@ This package is experimental and its API may change before the first release.
 - Open, lazily slice/transpose, and convert multidimensional scientific datasets
   (`tr_multidim()`, `tr_isel()`, `tr_slice()`) across Zarr v2/v3, GeoZarr, NetCDF,
   and HDF5.
+- Read remote HTTP(S) and cloud object storage (`s3://`, `gs://`, `az://`)
+  datasets lazily by byte range across COG, GeoParquet, FlatGeobuf, Zarr, and
+  PMTiles, with network statistics, `/vsicurl/` cache control, and prefix-scoped
+  HTTP options (`tr_network_stats()`, `tr_set_path_specific_option()`).
 - Exchange vector layers via GeoArrow C Data Streams and Arrow IPC
   (`tr_to_arrow()`, `tr_from_arrow()`).
 - Reproject (`tr_warp()`, `tr_transform_points()`), crop and mask
@@ -36,11 +40,15 @@ R CMD INSTALL r
 `install_github(subdir = "r")`, R-universe and CRAN packages are not available
 yet.
 
-The package builds the engine with `parquet`, `zarr`, `netcdf-hdf5`, `flatgeobuf`,
-`tiles`, `webp`, `crs-fallback` and `vector-ops`, keeping the build self-contained.
-Formats and codecs behind other optional features, such as LZMA, LERC,
-JPEG 2000, JPEG XL and AVIF compression, GRIB, point clouds and
-remote (HTTP/S3) reads, give a "built without the ... feature" error. To include
+The package builds the engine with `parquet`, `remote` (on native builds), `zarr`,
+`netcdf-hdf5`, `flatgeobuf`, `tiles`, `webp`, `crs-fallback` and `vector-ops`,
+keeping the build self-contained. Enabling `remote` also compiles the PROJ
+datum-grid transport, which stays off by default unless `TERRIO_NETWORK=ON` or
+`PROJ_NETWORK=ON` is set; saving a URL-backed object with `saveRDS()` keeps the
+source URL verbatim (including query-string credentials) for `readRDS()`.
+Formats and codecs behind other optional
+features, such as LZMA, LERC, JPEG 2000, JPEG XL and AVIF compression, GRIB, and
+point clouds, give a "built without the ... feature" error. To include
 some, name the engine's features in `SAVVY_FEATURES` when installing, for example
 `SAVVY_FEATURES=terrio/lzma,terrio/lerc R CMD INSTALL r`.
 

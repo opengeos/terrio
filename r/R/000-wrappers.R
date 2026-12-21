@@ -38,6 +38,16 @@ NULL
 }
 
 
+`tr_clear_http_cache_impl` <- function() {
+  invisible(.Call(savvy_tr_clear_http_cache_impl__impl))
+}
+
+
+`tr_clear_path_specific_options_impl` <- function(`prefix`, `has_prefix`) {
+  invisible(.Call(savvy_tr_clear_path_specific_options_impl__impl, `prefix`, `has_prefix`))
+}
+
+
 `tr_contour_impl` <- function(`r`, `band`, `interval`, `offset`, `exp_base`, `levels`, `nodata`, `ignore_nodata`, `with_z`, `field_name`, `polygons`, `min_field_name`, `max_field_name`, `layer_name`) {
   `r` <- .savvy_extract_ptr(`r`, "terrio::TrRast")
   .savvy_wrap_TrVect(.Call(savvy_tr_contour_impl__impl, `r`, `band`, `interval`, `offset`, `exp_base`, `levels`, `nodata`, `ignore_nodata`, `with_z`, `field_name`, `polygons`, `min_field_name`, `max_field_name`, `layer_name`))
@@ -68,6 +78,11 @@ NULL
 }
 
 
+`tr_get_path_specific_option_impl` <- function(`path`, `key`) {
+  .Call(savvy_tr_get_path_specific_option_impl__impl, `path`, `key`)
+}
+
+
 `tr_info_path_impl` <- function(`path`, `stats`) {
   .Call(savvy_tr_info_path_impl__impl, `path`, `stats`)
 }
@@ -85,6 +100,11 @@ NULL
 
 `tr_list_layers_impl` <- function(`path`) {
   .Call(savvy_tr_list_layers_impl__impl, `path`)
+}
+
+
+`tr_network_stats_impl` <- function() {
+  .Call(savvy_tr_network_stats_impl__impl)
 }
 
 
@@ -108,6 +128,16 @@ NULL
   `like` <- .savvy_extract_ptr(`like`, "terrio::TrRast")
   `background` <- .savvy_extract_ptr(`background`, "terrio::TrRast")
   .savvy_wrap_TrRast(.Call(savvy_tr_rasterize_impl__impl, `v`, `burn`, `attribute`, `where_clause`, `res`, `extent`, `size`, `target_aligned_pixels`, `datatype`, `init`, `nodata`, `all_touched`, `add`, `crs`, `like`, `background`))
+}
+
+
+`tr_reset_network_stats_impl` <- function() {
+  invisible(.Call(savvy_tr_reset_network_stats_impl__impl))
+}
+
+
+`tr_set_path_specific_option_impl` <- function(`prefix`, `key`, `value`, `clear`) {
+  invisible(.Call(savvy_tr_set_path_specific_option_impl__impl, `prefix`, `key`, `value`, `clear`))
 }
 
 
