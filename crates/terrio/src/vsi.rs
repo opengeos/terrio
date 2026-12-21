@@ -1673,6 +1673,11 @@ pub(crate) fn transform_memory<T>(path: &str, operation: impl FnOnce(&[u8]) -> R
     Ok(value)
 }
 
+/// Gives a new file the permissions of the one it replaces. WASI has none: it refuses to set them.
+pub(crate) fn keep_permissions(file: &std::fs::File, permissions: std::fs::Permissions) -> std::io::Result<()> {
+    if cfg!(target_os = "wasi") { Ok(()) } else { file.set_permissions(permissions) }
+}
+
 /// Writes a local file through a temporary file in the same directory, renamed into place once
 /// complete: a failure leaves any existing file as it was.
 pub(crate) fn write_local_atomic(path: &Path, fill: impl FnOnce(&mut std::fs::File) -> Result<()>) -> Result<()> {
@@ -1719,13 +1724,9 @@ pub(crate) fn write_local_atomic_with_replace(
         }
     };
     let result = fill(&mut file).and_then(|()| {
-        // WASI has no permissions to keep.
-        #[cfg(not(target_os = "wasi"))]
         if let Some(permissions) = permissions {
-            file.set_permissions(permissions)?;
+            keep_permissions(&file, permissions)?;
         }
-        #[cfg(target_os = "wasi")]
-        let _ = permissions;
         Ok(file.sync_all()?)
     });
     drop(file);
