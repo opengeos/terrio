@@ -593,7 +593,7 @@ impl PointWriter {
                 let build =
                     super::copc::CopcBuild { max_depth: options.copc_max_depth, leaf_points: options.copc_leaf_points, bounds: None };
                 WriterKind::Copc(Box::new(super::copc::CopcStreamWriter::new(
-                    super::copc::OctreeTarget::Copc(open()?),
+                    || Ok(super::copc::OctreeTarget::Copc(open()?)),
                     header,
                     layout,
                     build,
@@ -636,14 +636,19 @@ impl PointWriter {
                 header.start_of_waveform_data = 0;
                 header.waveform_data_size = 0;
                 let dir = super::ept_write::dataset_dir(path);
-                let target = super::ept_write::EptTarget::new(dir, options.ept_data_type, template.crs.clone())?;
                 let build = super::copc::CopcBuild {
                     max_depth: options.copc_max_depth,
                     leaf_points: options.copc_leaf_points,
                     bounds: options.ept_bounds,
                 };
                 WriterKind::Copc(Box::new(super::copc::CopcStreamWriter::new(
-                    super::copc::OctreeTarget::Ept(target),
+                    || {
+                        Ok(super::copc::OctreeTarget::Ept(super::ept_write::EptTarget::new(
+                            dir,
+                            options.ept_data_type,
+                            template.crs.clone(),
+                        )?))
+                    },
                     header,
                     layout,
                     build,
