@@ -5,7 +5,8 @@ GDAL: rasters open lazily as xarray DataArrays, with rioxarray's dimensions, coo
 attributes and encoding, and the `.terrio` accessor has rioxarray's `.rio` methods.
 
 ```sh
-pip install "terrio[xarray]"   # terrio, xarray and dask
+pip install "terrio[xarray]"         # terrio, xarray and dask
+pip install "terrio[xarray,zonal]"   # and shapely, for zonal statistics of cubes
 ```
 
 ```python
@@ -303,9 +304,8 @@ same_as_rioxarray = dem.terrio.interpolate_na("linear", engine="scipy")  # with 
 ```
 
 `engine="scipy"` calls `scipy.interpolate.griddata`, as rioxarray does, and always returns float64
-values. The two engines use the same
-methods, but the pixels of a regular grid are often equally near, or on one circle, where the nearest
-pixel and the triangles are not unique, and each engine then makes its own choice. At a single
+values. The two engines use the same methods, but the pixels of a regular grid are often equally
+near, or on one circle, where the nearest pixel and the triangles are not unique, and each engine then makes its own choice. At a single
 missing pixel, for example, `linear` averages either its left and right or its upper and lower
 neighbours. Terrio takes the leftmost, then the uppermost, of equally near pixels. It needs
 strictly increasing or decreasing coordinates. When all the valid pixels are on one line, it leaves
@@ -314,7 +314,8 @@ nodata where SciPy raises an error.
 ### Zonal statistics of cubes
 
 On an array with other dimensions than its spatial ones (`time`, `band`...), `zonal_stats`
-reduces every 2-D slice and returns a cube indexed by the zones' geometries:
+reduces every 2-D slice and returns a cube indexed by the zones' geometries. They are Shapely
+geometries, so this needs Shapely (`pip install "terrio[xarray,zonal]"`):
 
 ```python
 ndvi = cube.terrio.zonal_stats("zones.gpkg", stats=["mean", "median"])  # (geometry, time, statistic)

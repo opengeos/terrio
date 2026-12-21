@@ -585,14 +585,7 @@ def read_info(
     """A dataset's metadata, as pyogrio's `read_info` returns it (from a full read)."""
     _unsupported(**kwargs)
     with _scope():
-        meta, _, geometry, field_data = _read(
-            path_or_buffer, layer=layer, read_geometry=True, encoding=encoding
-        )
-    import shapely
-
-    present = _present(geometry)
-    geometry_type = _geometry_type(meta, present)
-    bounds = tuple(shapely.total_bounds(present)) if len(present) else None
+        meta, *_ = _read(path_or_buffer, layer=layer, encoding=encoding, summarize=True)
     return {
         "layer_name": meta["layer"],
         "crs": meta["crs"],
@@ -603,9 +596,9 @@ def read_info(
         "encoding": meta["encoding"],
         "fid_column": "",
         "geometry_name": "",
-        "geometry_type": geometry_type,
+        "geometry_type": meta["geometry_type"],
         "features": meta["feature_count"],
-        "total_bounds": bounds,
+        "total_bounds": meta["total_bounds"],
         "driver": meta["driver"],
         "capabilities": {
             "random_read": True,
@@ -617,33 +610,6 @@ def read_info(
         "layer_metadata": None,
         "dataset_metadata": None,
     }
-
-
-def _present(geometry):
-    """The geometries of a layer read, as shapely objects, without the missing ones."""
-    import shapely
-
-    if geometry is None:
-        return np.array([], dtype=object)
-    geoms = shapely.from_wkb(geometry, on_invalid="ignore")
-    return geoms[~shapely.is_missing(geoms)] if len(geoms) else geoms
-
-
-def _geometry_type(meta, present) -> str | None:
-    """`read_info`'s `geometry_type` of a layer read (`present`: its geometries)."""
-    import shapely
-
-    # GDAL's GeoJSON drivers declare the layer type from the features' geometry objects (the
-    # first position's values, a collection's first member, type names without case), which the
-    # geometries read do not always show: the declared type when there is one.
-    geometry_type = meta["geometry_type"]
-    if geometry_type is None:
-        types = {g.geom_type for g in present}
-        has_z = bool(len(present)) and bool(shapely.has_z(present).any())
-        geometry_type = types.pop() if len(types) == 1 else ("Unknown" if types else None)
-        if geometry_type is not None and has_z:
-            geometry_type += " Z"
-    return geometry_type
 
 
 def read_bounds(*args, **kwargs):
@@ -672,8 +638,8 @@ def _layer_geometry_type(source, name: str) -> str | None:
     A frame of its own, as `read` is for `read_info`, so that the read's warnings point at the
     call of `list_layers`.
     """
-    meta, _, geometry, _ = _read_source(source, name, [], True, 0, None, False)
-    return _geometry_type(meta, _present(geometry))
+    meta, *_ = _read_source(source, name, [], True, 0, None, False, summarize=True)
+    return meta["geometry_type"]
 
 
 def write_dataframe(
