@@ -180,4 +180,26 @@ mod tests {
         let utm = SpatialRef::from_epsg(32613).unwrap();
         assert!(matches!(vector_bbox_window(&UTM_GT, 1200, 600, &utm, &layer), Err(Error::InvalidArgument(_))));
     }
+
+    // Orthographic grid seen from (0, 0): 130x130 pixels of 50 km over [0, 6500000] squared.
+    const ORTHO_GT: [f64; 6] = [0.0, 50000.0, 0.0, 6500000.0, 0.0, -50000.0];
+    const ORTHO: &str = "+proj=ortho +lat_0=0 +lon_0=0 +R=6371000 +units=m +no_defs";
+
+    #[test]
+    fn partly_untransformable_extent_covers_the_transformable_part() {
+        // The east half (lon > 90) is beyond the horizon. GDAL 3.13.3 `gdal raster clip --like
+        // --only-bbox`: 32x53 at origin (4750000, 3200000), i.e. pixel offset (95, 66).
+        let layer = poly_layer(Some(4326), &[(60.0, 5.0), (120.0, 5.0), (120.0, 30.0), (60.0, 30.0), (60.0, 5.0)]);
+        let ortho = SpatialRef::parse(ORTHO).unwrap();
+        let w = vector_bbox_window(&ORTHO_GT, 130, 130, &ortho, &layer).unwrap();
+        assert_eq!((w.x, w.y, w.width, w.height), (95, 66, 32, 53));
+    }
+
+    #[test]
+    fn wholly_untransformable_extent_is_a_crs_error() {
+        // GDAL 3.13.3 fails too ("-projwin_srs ignored since coordinate transformation failed").
+        let layer = poly_layer(Some(4326), &[(100.0, 5.0), (120.0, 5.0), (120.0, 30.0), (100.0, 30.0), (100.0, 5.0)]);
+        let ortho = SpatialRef::parse(ORTHO).unwrap();
+        assert!(matches!(vector_bbox_window(&ORTHO_GT, 130, 130, &ortho, &layer), Err(Error::Crs(_))));
+    }
 }
