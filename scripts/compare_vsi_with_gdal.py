@@ -41,9 +41,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 RESULTS: list[dict] = []
+_sleep = time.sleep
 
 
-def record(name: str, ok: bool, detail: str, tolerance: bool = False) -> None:
+def record(name: str, ok: bool, detail: str, tolerance: bool = False, not_compared: bool = False) -> None:
     """Records one compared case.
 
     Args:
@@ -51,8 +52,12 @@ def record(name: str, ok: bool, detail: str, tolerance: bool = False) -> None:
         ok: Whether terrio agrees with GDAL.
         detail: What was compared, or the differences.
         tolerance: Whether agreement is within a tolerance rather than exact.
+        not_compared: Whether the case could not be compared completely (reported apart from ``identical``).
     """
-    status = ("within tolerance" if tolerance else "identical") if ok else "differs"
+    if not_compared:
+        status = "not compared"
+    else:
+        status = ("within tolerance" if tolerance else "identical") if ok else "differs"
     RESULTS.append({"name": name, "status": status, "detail": detail})
 
 
@@ -183,14 +188,14 @@ def compare_listing(
 
     for attempt in range(max_attempts):
         mutated = set()
-        before_snap = _local_tree_snapshot(local_root) if local_root is not None else None
         try:
+            before_snap = _local_tree_snapshot(local_root) if local_root is not None else None
             ours = keyed(listing([terrio, "vsi"], path, env, extra), dates)
             theirs = keyed(listing(["gdal", "vsi"], path, env, extra), dates)
+            after_snap = _local_tree_snapshot(local_root) if local_root is not None else None
         except Exception as e:  # noqa: BLE001 - reported as a difference
             record(name, False, str(e))
             return
-        after_snap = _local_tree_snapshot(local_root) if local_root is not None else None
 
         note = ""
         if object_store:
@@ -211,21 +216,31 @@ def compare_listing(
             break
         mutated = _mutated_entries(before_snap[1], after_snap[1])
         if attempt + 1 < max_attempts:
-            time.sleep(0.25)
+            _sleep(0.25)
 
+    skipped: set[str] = set()
     if diff and mutated:
-        skipped = mutated & (ours.keys() | theirs.keys())
-        if skipped:
-            stable_ours = {k: v for k, v in ours.items() if k not in skipped}
-            stable_theirs = {k: v for k, v in theirs.items() if k not in skipped}
+        candidate_skipped = mutated & (ours.keys() | theirs.keys())
+        if candidate_skipped:
+            stable_ours = {k: v for k, v in ours.items() if k not in candidate_skipped}
+            stable_theirs = {k: v for k, v in theirs.items() if k not in candidate_skipped}
             if stable_ours or stable_theirs:
+                skipped = candidate_skipped
                 ours, theirs = stable_ours, stable_theirs
                 diff = sorted(set(ours.items()) ^ set(theirs.items()))
-                note += f"; {len(skipped)} concurrently modified entry(s) skipped"
+                note += f"; {len(skipped)} concurrently modified entry(s) not compared"
 
     files = sum(1 for v in ours.values() if v[0] == "file")
     if diff:
         record(name, False, f"{len(diff)} differing entries of {len(theirs)}: {diff[:6]}")
+    elif skipped:
+        what = "names, types, file sizes" + (" and dates" if dates else "")
+        record(
+            name,
+            False,
+            f"{len(ours)} unchanged entries ({files} files): {what} identical{note}",
+            not_compared=True,
+        )
     else:
         what = "names, types, file sizes" + (" and dates" if dates else "")
         record(name, True, f"{len(ours)} entries ({files} files): {what} identical{note}")

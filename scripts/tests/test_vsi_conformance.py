@@ -5,7 +5,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -110,7 +109,7 @@ class VsiConformanceTests(unittest.TestCase):
 
             with (
                 patch.object(comparison, "listing", side_effect=fake_listing),
-                patch.object(comparison.time, "sleep"),
+                patch.object(comparison, "_sleep"),
                 patch.object(comparison, "RESULTS", []) as results,
             ):
                 comparison.compare_listing("local test", "fake-terrio", str(root))
@@ -118,7 +117,7 @@ class VsiConformanceTests(unittest.TestCase):
                 self.assertEqual(results[0]["status"], "identical")
                 self.assertEqual(len(calls), 4)
 
-    def test_compare_listing_skips_continuously_mutated_file_if_stable_entries_match(self):
+    def test_compare_listing_reports_not_compared_when_mutated_file_keeps_changing(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "stable.tif").write_bytes(b"stable")
@@ -137,12 +136,12 @@ class VsiConformanceTests(unittest.TestCase):
 
             with (
                 patch.object(comparison, "listing", side_effect=fake_listing),
-                patch.object(comparison.time, "sleep"),
+                patch.object(comparison, "_sleep"),
                 patch.object(comparison, "RESULTS", []) as results,
             ):
                 comparison.compare_listing("local test", "fake-terrio", str(root))
                 self.assertEqual(len(results), 1)
-                self.assertEqual(results[0]["status"], "identical")
+                self.assertEqual(results[0]["status"], "not compared")
                 self.assertIn("concurrently modified", results[0]["detail"])
                 self.assertEqual(len(calls), 6)
 
@@ -161,7 +160,7 @@ class VsiConformanceTests(unittest.TestCase):
 
             with (
                 patch.object(comparison, "listing", side_effect=fake_listing),
-                patch.object(comparison.time, "sleep"),
+                patch.object(comparison, "_sleep"),
                 patch.object(comparison, "RESULTS", []) as results,
             ):
                 comparison.compare_listing("local test", "fake-terrio", str(root))
@@ -188,7 +187,7 @@ class VsiConformanceTests(unittest.TestCase):
 
             with (
                 patch.object(comparison, "listing", side_effect=fake_listing),
-                patch.object(comparison.time, "sleep"),
+                patch.object(comparison, "_sleep"),
                 patch.object(comparison, "RESULTS", []) as results,
             ):
                 comparison.compare_listing("local test", "fake-terrio", str(root))
@@ -211,12 +210,23 @@ class VsiConformanceTests(unittest.TestCase):
 
             with (
                 patch.object(comparison, "listing", side_effect=fake_listing),
-                patch.object(comparison.time, "sleep"),
+                patch.object(comparison, "_sleep"),
                 patch.object(comparison, "RESULTS", []) as results,
             ):
                 comparison.compare_listing("local test", "fake-terrio", str(root))
                 self.assertEqual(len(results), 1)
                 self.assertEqual(results[0]["status"], "differs")
+
+    def test_compare_listing_records_snapshot_runtime_error_as_differs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                patch.object(comparison, "_local_tree_snapshot", side_effect=RuntimeError("Symlink loop")),
+                patch.object(comparison, "RESULTS", []) as results,
+            ):
+                comparison.compare_listing("local test", "fake-terrio", directory)
+                self.assertEqual(len(results), 1)
+                self.assertEqual(results[0]["status"], "differs")
+                self.assertIn("Symlink loop", results[0]["detail"])
 
     def test_run_suites_serializes_data_writers_before_scanners_and_preserves_order(self):
         names = ["summaries", "subdatasets", "histograms", "vsi", "pam-metadata", "cad"]
@@ -227,6 +237,8 @@ class VsiConformanceTests(unittest.TestCase):
         scanner_before_all_writers_done = False
         max_concurrent = 0
         other_ran_with_writer = False
+        other_entered = threading.Event()
+        first_writer_entered = threading.Event()
 
         def runner(name: str) -> str:
             nonlocal writer_overlap, scanner_before_all_writers_done, max_concurrent, other_ran_with_writer
@@ -239,7 +251,15 @@ class VsiConformanceTests(unittest.TestCase):
                 max_concurrent = max(max_concurrent, len(active))
                 if (active & conformance.DATA_WRITING_SUITES) and (active - conformance.DATA_WRITING_SUITES):
                     other_ran_with_writer = True
-            time.sleep(0.05)
+            if name == "summaries":
+                first_writer_entered.set()
+                other_entered.wait(timeout=5.0)
+            elif name == "histograms":
+                first_writer_entered.wait(timeout=5.0)
+                with lock:
+                    if active & conformance.DATA_WRITING_SUITES:
+                        other_ran_with_writer = True
+                other_entered.set()
             with lock:
                 active.remove(name)
                 completed.add(name)
@@ -252,7 +272,7 @@ class VsiConformanceTests(unittest.TestCase):
         self.assertTrue(other_ran_with_writer)
         self.assertGreaterEqual(max_concurrent, 2)
 
-    def test_run_suites_single_job_and_no_writers(self):
+    def test_run_suites_single_job_no_writers_and_registry_membership(self):
         self.assertEqual(
             conformance.run_suites(["vsi", "cad"], lambda n: n.upper(), jobs=1),
             ["VSI", "CAD"],
@@ -261,6 +281,18 @@ class VsiConformanceTests(unittest.TestCase):
             conformance.run_suites(["vsi", "pam-metadata", "cad"], lambda n: n.upper(), jobs=3),
             ["VSI", "PAM-METADATA", "CAD"],
         )
+        self.assertFalse(conformance.DATA_WRITING_SUITES & conformance.DATA_SCANNING_SUITES)
+        self.assertTrue(conformance.DATA_WRITING_SUITES <= set(conformance.SUITES))
+        self.assertTrue(conformance.DATA_SCANNING_SUITES <= set(conformance.SUITES))
+
+    def test_run_suites_propagates_runner_exception(self):
+        def failing(name: str) -> str:
+            if name == "summaries":
+                raise RuntimeError("boom")
+            return name
+
+        with self.assertRaisesRegex(RuntimeError, "boom"):
+            conformance.run_suites(["summaries", "vsi", "cad"], failing, jobs=2)
 
 
 if __name__ == "__main__":
