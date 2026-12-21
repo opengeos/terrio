@@ -53,7 +53,10 @@ pub fn bbox_window(gt: &[f64; 6], width: usize, height: usize, bbox: [f64; 4]) -
 /// curved outline rather than only the reprojected vertices. As in GDAL's `TransformBounds`, sample
 /// points that fail to transform (outside the target CRS's domain) are ignored, so the window covers
 /// only the transformable part of the extent; the transform fails only when no sample transforms.
-/// [`bbox_window`] then snaps it.
+/// [`bbox_window`] then snaps it. When only one of the two CRSs is known, the layer's coordinates
+/// are used as they are, as gdal_translate ignores `-projwin_srs` for a raster without a CRS; and
+/// an extent that reaches past the grid, even partly, is refused, as `gdal raster clip` passes
+/// `-epo` unless `--allow-bbox-outside-source` is given.
 ///
 /// # Errors
 ///
@@ -68,11 +71,7 @@ pub fn vector_bbox_window(gt: &[f64; 6], width: usize, height: usize, raster_srs
 
 /// `ext` in `to`, densified as GDAL does, when both CRSs are known and differ.
 fn bounds_in(ext: (f64, f64, f64, f64), from: &SpatialRef, to: &SpatialRef) -> Result<(f64, f64, f64, f64)> {
-    if !to.is_unknown() && !from.is_unknown() && !to.same_as(from) {
-        Transformer::new(from, to)?.transform_bounds_densified(ext, 21)
-    } else {
-        Ok(ext)
-    }
+    if !to.is_unknown() && !from.is_unknown() && !to.same_as(from) { Transformer::new(from, to)?.transform_bounds(ext) } else { Ok(ext) }
 }
 
 /// What [`clip`] keeps of a raster.
@@ -279,7 +278,8 @@ mod tests {
         let utm = SpatialRef::from_epsg(32613).unwrap();
         let w = vector_bbox_window(&UTM_GT, 1200, 600, &utm, &layer).unwrap();
         // GDAL 3.13.3 `gdal raster clip --like poly.geojson --only-bbox`: 342x390 at
-        // origin (500000, 4466700), i.e. pixel offset (600, 133).
+        // origin (500000, 4466700), i.e. pixel offset (600, 133). Transforming only the vertices
+        // gives 340x390 at the same offset.
         assert_eq!((w.x, w.y, w.width, w.height), (600, 133, 342, 390));
     }
 
@@ -438,5 +438,45 @@ mod tests {
         d.set_geo_transform([500000.0, 10.0, 0.0, 4439700.0, 0.0, 10.0]);
         let e = clip(&d, &opts(ClipExtent::Bbox([500055.0, 4439720.0, 500255.0, 4439900.0], None))).unwrap_err();
         assert!(e.to_string().contains("bottom-up raster is not supported"), "{e}");
+    }
+
+    #[test]
+    fn unknown_raster_crs_skips_transform() {
+        let layer = poly_layer(Some(4326), &[(500000.0, 4430000.0), (510000.0, 4430000.0), (510000.0, 4440000.0), (500000.0, 4430000.0)]);
+        let unknown = SpatialRef::default();
+        assert!(unknown.is_unknown());
+        // GDAL 3.13.3 ignores -projwin_srs here and gives 100x100 at origin (500000, 4440000).
+        let w = vector_bbox_window(&UTM_GT, 1200, 600, &unknown, &layer).unwrap();
+        assert_eq!((w.x, w.y, w.width, w.height), (600, 400, 100, 100));
+    }
+
+    #[test]
+    fn partly_outside_extent_is_invalid_argument() {
+        // GDAL 3.13.3: "Computed source window 1100 400 300 100 falls partially outside source raster extent."
+        let layer = poly_layer(Some(32613), &[(550000.0, 4430000.0), (580000.0, 4430000.0), (580000.0, 4440000.0), (550000.0, 4430000.0)]);
+        let utm = SpatialRef::from_epsg(32613).unwrap();
+        assert!(matches!(vector_bbox_window(&UTM_GT, 1200, 600, &utm, &layer), Err(Error::InvalidArgument(_))));
+    }
+
+    // Orthographic grid seen from (0, 0): 130x130 pixels of 50 km over [0, 6500000] squared.
+    const ORTHO_GT: [f64; 6] = [0.0, 50000.0, 0.0, 6500000.0, 0.0, -50000.0];
+    const ORTHO: &str = "+proj=ortho +lat_0=0 +lon_0=0 +R=6371000 +units=m +no_defs";
+
+    #[test]
+    fn partly_untransformable_extent_covers_the_transformable_part() {
+        // The east half (lon > 90) is beyond the horizon. GDAL 3.13.3 `gdal raster clip --like
+        // --only-bbox`: 32x53 at origin (4750000, 3200000), i.e. pixel offset (95, 66).
+        let layer = poly_layer(Some(4326), &[(60.0, 5.0), (120.0, 5.0), (120.0, 30.0), (60.0, 30.0), (60.0, 5.0)]);
+        let ortho = SpatialRef::parse(ORTHO).unwrap();
+        let w = vector_bbox_window(&ORTHO_GT, 130, 130, &ortho, &layer).unwrap();
+        assert_eq!((w.x, w.y, w.width, w.height), (95, 66, 32, 53));
+    }
+
+    #[test]
+    fn wholly_untransformable_extent_is_a_crs_error() {
+        // GDAL 3.13.3 fails too ("-projwin_srs ignored since coordinate transformation failed").
+        let layer = poly_layer(Some(4326), &[(100.0, 5.0), (120.0, 5.0), (120.0, 30.0), (100.0, 30.0), (100.0, 5.0)]);
+        let ortho = SpatialRef::parse(ORTHO).unwrap();
+        assert!(matches!(vector_bbox_window(&ORTHO_GT, 130, 130, &ortho, &layer), Err(Error::Crs(_))));
     }
 }
