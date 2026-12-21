@@ -159,20 +159,30 @@ test_that("Arrow and GeoParquet preserve +/-Inf floats, fid_column, empty/NA geo
   expect_true(is.na(vals[1L]))
   expect_equal(vals[2L], 9)
 
+  mp_and_pt <- tr_vector(c("MULTIPOINT ((0 0), (1 1))", "POINT (2 3)"))
+  mixed_geom_arr <- nanoarrow::collect_array_stream(tr_to_arrow(mp_and_pt, format = "stream"))[[1L]]$children$geometry
+  mixed_geom_plain <- nanoarrow::nanoarrow_array_init(nanoarrow::na_binary(nullable = FALSE))
+  mixed_geom_plain <- nanoarrow::nanoarrow_array_modify(mixed_geom_plain, list(
+    length = 2L,
+    null_count = 0L,
+    buffers = mixed_geom_arr$buffers
+  ))
+  a_nonnull <- nanoarrow::as_nanoarrow_array(c(NA_integer_, 9L), schema = nanoarrow::na_int32(nullable = TRUE))
   root_arr <- nanoarrow::nanoarrow_array_init(nanoarrow::na_struct(list(
-    a = nanoarrow::na_int32(),
-    geometry = nanoarrow::na_binary()
+    a = nanoarrow::na_int32(nullable = FALSE),
+    geometry = nanoarrow::na_binary(nullable = FALSE)
   ), nullable = TRUE))
-  a_child <- nanoarrow::as_nanoarrow_array(c(7L, 9L), schema = nanoarrow::na_int32())
   root_arr <- nanoarrow::nanoarrow_array_modify(root_arr, list(
     length = 2L,
     null_count = 1L,
     buffers = list(as.raw(0x02)),
-    children = list(a = a_child, geometry = geom_arr)
+    children = list(a = a_nonnull, geometry = mixed_geom_plain)
   ))
   v_root_null <- tr_from_arrow(nanoarrow::basic_array_stream(list(root_arr)))
   df_root_null <- as.data.frame(v_root_null, geometry = "wkt")
   expect_true(is.na(df_root_null$a[1L]))
   expect_true(is.na(df_root_null$geometry[1L]))
   expect_identical(df_root_null$a[2L], 9L)
+  expect_identical(df_root_null$geometry[2L], "POINT (2 3)")
+  expect_identical(v_root_null$handle$geom_type(), "Point")
 })

@@ -5,11 +5,11 @@
 
 use arrow_array::cast::AsArray;
 use arrow_array::ffi_stream::{ArrayStreamReader, FFI_ArrowArrayStream};
-use arrow_array::{Array, ArrayReader, RecordBatch, RecordBatchIterator, RecordBatchOptions};
+use arrow_array::{Array, ArrayReader, ArrayRef, BooleanArray, RecordBatch, RecordBatchIterator, RecordBatchOptions, make_array};
 use savvy::{OwnedRawSexp, RawSexp, Sexp, savvy};
 use std::sync::Arc;
 use terrio::FieldValue;
-use terrio::arrow::arrow_schema::{DataType, Schema};
+use terrio::arrow::arrow_schema::{DataType, Field, Schema};
 use terrio::arrow::{ArrowWriteOptions, CoordinateLayout, GeometryEncoding, from_ipc, layer_from_arrow, layer_to_arrow, to_ipc_stream};
 use terrio::crs::SpatialRef;
 use terrio::formats::VectorDriver;
@@ -93,6 +93,16 @@ pub fn tr_vect_to_arrow_ipc_impl(
     Ok(out.into())
 }
 
+fn mask_child_with_root_nulls(col: &ArrayRef, struct_arr: &arrow_array::StructArray) -> Option<ArrayRef> {
+    if matches!(col.data_type(), DataType::Null) {
+        return Some(col.clone());
+    }
+    let len = struct_arr.len();
+    let combined = BooleanArray::from_iter((0..len).map(|r| (!struct_arr.is_null(r) && !col.is_null(r)).then_some(true))).nulls().cloned();
+    let data = col.to_data().into_builder().nulls(combined).build().ok()?;
+    Some(make_array(data))
+}
+
 #[savvy]
 pub fn tr_vect_from_arrow_stream_impl(stream_xptr: Sexp, layer_name: &str, crs: &str) -> savvy::Result<TrVect> {
     let srs_opt = parse_literal_srs_opt(crs)?;
@@ -108,7 +118,12 @@ pub fn tr_vect_from_arrow_stream_impl(stream_xptr: Sexp, layer_name: &str, crs: 
     let DataType::Struct(fields) = top_field.data_type() else {
         return Err(savvy::Error::new("Arrow stream top-level type must be a Struct"));
     };
-    let schema = Arc::new(Schema::new(fields.clone()).with_metadata(top_field.metadata().clone()));
+    let schema_fields: Vec<Arc<Field>> = if top_field.is_nullable() {
+        fields.iter().map(|f| if f.is_nullable() { f.clone() } else { Arc::new(f.as_ref().clone().with_nullable(true)) }).collect()
+    } else {
+        fields.iter().cloned().collect()
+    };
+    let schema = Arc::new(Schema::new(schema_fields).with_metadata(top_field.metadata().clone()));
     let mut batches = Vec::new();
     let mut root_null_rows = Vec::new();
     let mut row_offset = 0usize;
@@ -116,14 +131,24 @@ pub fn tr_vect_from_arrow_stream_impl(stream_xptr: Sexp, layer_name: &str, crs: 
         let arr = item.map_err(to_err)?;
         let len = arr.len();
         let struct_arr = arr.as_struct().clone();
-        if struct_arr.null_count() > 0 {
-            for r in 0..len {
-                if struct_arr.is_null(r) {
-                    root_null_rows.push(row_offset + r);
+        let has_root_nulls = struct_arr.null_count() > 0;
+        let (_, mut columns, _) = struct_arr.clone().into_parts();
+        if has_root_nulls {
+            let mut needs_fallback = false;
+            for col in &mut columns {
+                match mask_child_with_root_nulls(col, &struct_arr) {
+                    Some(masked) => *col = masked,
+                    None => needs_fallback = true,
+                }
+            }
+            if needs_fallback {
+                for r in 0..len {
+                    if struct_arr.is_null(r) {
+                        root_null_rows.push(row_offset + r);
+                    }
                 }
             }
         }
-        let (_, columns, _) = struct_arr.into_parts();
         let batch = RecordBatch::try_new_with_options(schema.clone(), columns, &RecordBatchOptions::new().with_row_count(Some(len)))
             .map_err(to_err)?;
         batches.push(batch);
