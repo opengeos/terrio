@@ -17,7 +17,7 @@ tr_vector(
 )
 }
 \arguments{
-\item{x}{A file path, WKT/GeoJSON text string, \code{raw} byte
+\item{x}{A file path, remote URL, WKT/GeoJSON text string, \code{raw} byte
 vector, \code{data.frame} / \code{matrix} of \verb{(x, y)} coordinates, \code{sf}/\code{sfc},
 'wk' vector (\code{wk::wkb()}, \code{wk::wkt()}, \code{wk::xy()}, ...),
 \code{nanoarrow_array_stream}, or \code{SpatVector}.}
@@ -33,12 +33,12 @@ an error.}
 \item{crs}{Coordinate reference system string when constructing from text,
 WKB, or coordinates. For \code{sf}, \code{sfc}, 'wk', \code{nanoarrow_array_stream}, and
 \code{SpatVector} input it replaces the object's own CRS. It is an error for a
-file or raw bytes.}
+file, URL or raw bytes.}
 
 \item{skip}{Number of initial features to skip (\code{0L} default).}
 
 \item{max_features}{Maximum number of features to read (\code{-1L} for all).
-\code{ext}, \code{skip} and \code{max_features} apply when reading a file or raw bytes;
+\code{ext}, \code{skip} and \code{max_features} apply when reading a file, URL or raw bytes;
 they are an error for other input.}
 
 \item{geom_cols}{Character vector of length 2 naming coordinate columns when

@@ -79,7 +79,7 @@
 #' vector, or constructs an in-memory raster from a
 #' `matrix`, 3D `array`, or `terra::SpatRaster`.
 #'
-#' @param x A file path, `raw` byte vector, numeric `matrix`,
+#' @param x A file path, remote URL, `raw` byte vector, numeric `matrix`,
 #'   3D numeric `array` (`c(nrow, ncol, nlyr)`), or `SpatRaster`.
 #' @param ... Additional arguments passed to methods.
 #' @param lazy Logical; when `TRUE` (default), opens window-capable formats
@@ -404,7 +404,7 @@ as.matrix.terrio_rast <- function(x, ...) {
 #'
 #' @param x A `terrio_rast` or `terrio_vect` (`tr_res()` and `tr_overviews()`:
 #'   a `terrio_rast`). `tr_info()` also takes a `terrio_mdim`,
-#'   `terrio_mdim_array`, or file path, and `tr_crs()` a CRS string.
+#'   `terrio_mdim_array`, file path, or remote URL, and `tr_crs()` a CRS string.
 #' @param stats Logical; compute band min/max/mean/sd statistics in `tr_info()`.
 #' @return
 #' - `tr_bounds()`: Named numeric vector `c(xmin, ymin, xmax, ymax)` of class

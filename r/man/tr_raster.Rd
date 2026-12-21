@@ -17,7 +17,7 @@ tr_raster(
 )
 }
 \arguments{
-\item{x}{A file path, \code{raw} byte vector, numeric \code{matrix},
+\item{x}{A file path, remote URL, \code{raw} byte vector, numeric \code{matrix},
 3D numeric \code{array} (\code{c(nrow, ncol, nlyr)}), or \code{SpatRaster}.}
 
 \item{...}{Additional arguments passed to methods.}

@@ -7,7 +7,7 @@
 tr_list_layers(x)
 }
 \arguments{
-\item{x}{A file path or \code{terrio_vect}.}
+\item{x}{A file path, remote URL, or \code{terrio_vect}.}
 }
 \value{
 A character vector of layer names.
