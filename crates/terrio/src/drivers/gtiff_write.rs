@@ -6148,8 +6148,8 @@ mod tests {
     }
 
     /// Writing over a larger file gives the file a fresh write gives, through every writer, and
-    /// keeps the file itself (a hard link to it sees the new content; on Windows, only for writes
-    /// that are not streamed).
+    /// keeps the file itself (a hard link to it sees the new content; not on Windows, where a write
+    /// is staged and renamed over the file).
     #[test]
     fn rewriting_a_larger_file_leaves_only_the_new_one() {
         let dir = tempfile::tempdir().unwrap();
@@ -6182,9 +6182,9 @@ mod tests {
                 write(&fresh);
                 let expected = std::fs::read(&fresh).unwrap();
                 assert_eq!(std::fs::read(&path).unwrap(), expected, "{driver:?}, streamed {streamed}");
-                // On Windows a hard link is not seen, so a streamed write over the file is staged
-                // and renamed over it, and the link keeps the old file (see `stage_existing`).
-                if cfg!(unix) || !streamed {
+                // On Windows a hard link is not seen, so a write over the file is staged and renamed
+                // over it, and the link keeps the old file (see `stage_existing`).
+                if cfg!(unix) {
                     assert_eq!(std::fs::read(&link).unwrap(), expected, "{driver:?}, streamed {streamed}, link");
                 } else {
                     assert_eq!(std::fs::read(&link).unwrap(), old, "{driver:?}, streamed {streamed}, link");
