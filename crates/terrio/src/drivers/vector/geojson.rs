@@ -93,7 +93,7 @@ impl GeoJsonOptions {
     /// `ID_TYPE` (`AUTO`, `String` or `Integer`). Returns `false` for other names.
     pub fn set(&mut self, key: &str, value: &str) -> Result<bool> {
         match key.to_ascii_uppercase().as_str() {
-            "RFC7946" => self.rfc7946 = matches!(value.to_ascii_uppercase().as_str(), "YES" | "TRUE" | "ON" | "1"),
+            "RFC7946" => self.rfc7946 = crate::config::is_yes(value),
             "ID_FIELD" => self.id_field = (!value.is_empty()).then(|| value.to_string()),
             "ID_TYPE" => {
                 self.id_type = match value.to_ascii_uppercase().as_str() {
@@ -1974,6 +1974,24 @@ fn encode(g: &Geometry, ccw: bool) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use super::GeoJsonOptions;
+
+    #[test]
+    fn rfc7946_reads_gdal_words_untrimmed() {
+        for (word, expected) in
+            [("YES", true), ("true", true), ("On", true), ("1", true), ("NO", false), ("False", false), ("off", false), ("0", false)]
+        {
+            let mut o = GeoJsonOptions { rfc7946: !expected, ..Default::default() };
+            assert!(o.set("RFC7946", word).unwrap());
+            assert_eq!(o.rfc7946, expected, "{word}");
+        }
+        for word in ["", "y", "2", "maybe", " YES", "YES "] {
+            let mut o = GeoJsonOptions { rfc7946: true, ..Default::default() };
+            assert!(o.set("RFC7946", word).unwrap());
+            assert!(!o.rfc7946, "{word:?}");
+        }
+    }
+
     /// A file read feature by feature is the layer [`parse`] makes of its text, with the geometry
     /// type and list types it declares, or the error it gives: for feature collections of every
     /// shape of feature, and for the files that are read whole.
