@@ -2,7 +2,6 @@
 //! that grid: each zone's pixels as row spans, with their coverage fractions.
 
 use super::super::rasterize::{Grid, RasterizeOptions, rasterize};
-use super::{Statistic, ZonalOptions};
 use crate::crs::{SpatialRef, Transformer};
 use crate::vector::Ring;
 use crate::{DataType, Error, Feature, Geometry, Layer, LazyRaster, Result};
@@ -47,9 +46,8 @@ pub(super) struct Zone {
     pub row_start: usize,
     pub row_end: usize,
     pub spans: Vec<Span>,
-    /// The coverage of the whole zone, with the part outside the grid. Only
-    /// [`Statistic::ValidFraction`] needs it: without, that of its pixels ([`Zone::coverage`]).
-    pub size: f64,
+    /// The share of its area on the grid, for [`Statistic::ValidFraction`](super::Statistic).
+    pub on_grid: f64,
 }
 
 impl Zone {
@@ -57,11 +55,6 @@ impl Zone {
     /// target's grid.
     pub fn pixels(&self) -> u64 {
         self.spans.iter().map(|s| u64::from(s.len)).sum()
-    }
-
-    /// The coverage of the zone's pixels: their count in binary modes.
-    pub fn coverage(&self) -> f64 {
-        self.spans.iter().map(|s| f64::from(s.len) * s.coverage).sum()
     }
 }
 
@@ -72,15 +65,10 @@ pub(super) struct ZoneIndex {
     pub zones: Vec<Zone>,
 }
 
-/// The most pixels rasterized to count those of a zone across the grid's edge, a byte each; a
-/// larger zone's size is its area, whose boundary pixels then hardly matter.
-const COUNTED_PIXELS: f64 = if cfg!(test) { 1024.0 } else { 16_777_216.0 };
-
-/// Builds the zones of `layer` on `grid`, transforming boundaries from the layer's CRS, for the
-/// pixel rules and statistics of `options`.
-pub(super) fn build(layer: &Layer, grid: &GridKey, options: &ZonalOptions) -> Result<ZoneIndex> {
+/// Builds the zones of `layer` on `grid`, transforming boundaries from the layer's CRS.
+pub(super) fn build(layer: &Layer, grid: &GridKey, all_touched: bool, fractional: bool) -> Result<ZoneIndex> {
     #[cfg(not(feature = "vector-ops"))]
-    if options.fractional {
+    if fractional {
         return Err(Error::disabled("vector-ops"));
     }
     let src = SpatialRef::from_layer(layer);
@@ -106,7 +94,7 @@ pub(super) fn build(layer: &Layer, grid: &GridKey, options: &ZonalOptions) -> Re
         |transform, &i| -> Result<Option<Zone>> {
             let transform = transform.as_ref().map_err(|e| Error::Crs(e.to_string()))?.as_ref();
             let f = &layer.features[i];
-            zone(f, i, grid, &inv, transform, options).map_err(|e| Error::InvalidArgument(format!("zone {}: {e}", f.fid)))
+            zone(f, i, grid, &inv, transform, all_touched, fractional).map_err(|e| Error::InvalidArgument(format!("zone {}: {e}", f.fid)))
         },
     );
     let mut zones: Vec<Zone> = zones.into_iter().filter_map(Result::transpose).collect::<Result<_>>()?;
@@ -120,9 +108,9 @@ fn zone(
     grid: &GridKey,
     inv: &[f64; 6],
     transform: Option<&Transformer>,
-    options: &ZonalOptions,
+    all_touched: bool,
+    fractional: bool,
 ) -> Result<Option<Zone>> {
-    let &ZonalOptions { all_touched, fractional, .. } = options;
     let Some(geometry) = f.geometry.as_ref().filter(|g| !g.is_empty()) else { return Ok(None) };
     let mut geometry = geometry.clone();
     crate::vector::map_coords(&mut geometry, &mut |c| {
@@ -151,19 +139,8 @@ fn zone(
         return Ok(None);
     }
     let (cols, rows) = (end_col - col, end_row - row);
-    let crosses = bbox.min_x < 0.0 || bbox.max_x > grid.cols as f64 || -bbox.max_y < 0.0 || -bbox.min_y > grid.rows as f64;
-    let whole = if crosses && options.stats.contains(&Statistic::ValidFraction) {
-        // Its window, without the grid's edges.
-        let (col, row) = (bbox.min_x.floor() - 1.0, (-bbox.max_y).floor() - 1.0);
-        let (cols, rows) = (bbox.max_x.ceil() + 1.0 - col, (-bbox.min_y).ceil() + 1.0 - row);
-        if fractional || cols * rows > COUNTED_PIXELS {
-            area(&geometry)
-        } else {
-            mask(geometry.clone(), (col, row), (cols as usize, rows as usize), all_touched)?.iter().map(|&p| f64::from(p)).sum()
-        }
-    } else {
-        0.0
-    };
+    let crosses = bbox.min_x < 0.0 || bbox.max_x > grid.cols as f64 || bbox.max_y > 0.0 || -bbox.min_y > grid.rows as f64;
+    let on_grid = if crosses { share_on_grid(&geometry, grid) } else { 1.0 };
     // A pixel mask becomes spans as it is: a byte per pixel of the zone's bounding box.
     let spans = if fractional {
         #[cfg(feature = "vector-ops")]
@@ -175,41 +152,88 @@ fn zone(
             return Err(Error::disabled("vector-ops"));
         }
     } else {
-        spans(&mask(geometry, (col as f64, row as f64), (cols, rows), all_touched)?, col, row, cols)
+        let mut layer = Layer::new("zone");
+        layer.features.push(Feature { fid: 1, geometry: Some(geometry), attributes: Vec::new() });
+        let options = RasterizeOptions {
+            burn_values: vec![1.0],
+            data_type: Some(DataType::U8),
+            all_touched,
+            grid: Some(Grid { cols, rows, geo_transform: [col as f64, 1.0, 0.0, -(row as f64), 0.0, -1.0], crs: SpatialRef::default() }),
+            ..Default::default()
+        };
+        let mask = rasterize(&[layer], &options)?;
+        let crate::raster::RasterData::U8(pixels) = mask.raster.data else { unreachable!() };
+        spans(&pixels, col, row, cols)
     };
     if spans.is_empty() {
         return Ok(None);
     }
     let row_start = spans[0].row as usize;
     let row_end = spans.last().map_or(row_start, |s| s.row as usize + 1);
-    let mut zone = Zone { feature, row_start, row_end, spans, size: 0.0 };
-    zone.size = zone.coverage().max(whole);
-    Ok(Some(zone))
+    Ok(Some(Zone { feature, row_start, row_end, spans, on_grid }))
 }
 
-/// The pixels of `geometry` (1, else 0) in the window of `cols` by `rows` pixels at (`col`, `row`).
-fn mask(geometry: Geometry, (col, row): (f64, f64), (cols, rows): (usize, usize), all_touched: bool) -> Result<Vec<u8>> {
-    let mut layer = Layer::new("zone");
-    layer.features.push(Feature { fid: 1, geometry: Some(geometry), attributes: Vec::new() });
-    let options = RasterizeOptions {
-        burn_values: vec![1.0],
-        data_type: Some(DataType::U8),
-        all_touched,
-        grid: Some(Grid { cols, rows, geo_transform: [col, 1.0, 0.0, -row, 0.0, -1.0], crs: SpatialRef::default() }),
-        ..Default::default()
+/// The share of the area of a polygon or multipolygon in pixel space (x = column, y = -row) that
+/// is on the grid; 1 without an area, or past the edge by no more than rounding.
+fn share_on_grid(geometry: &Geometry, grid: &GridKey) -> f64 {
+    let (mut whole, mut inside) = (0.0, 0.0);
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    let mut add = |ring: &Ring, sign: f64| {
+        a.clear();
+        a.extend(ring.0.iter().map(|c| [c.x, c.y]));
+        let Some(&[x0, y0]) = a.first() else { return };
+        whole += sign * shoelace(&a, x0, y0).abs();
+        for (axis, v, keep_above) in [(0, 0.0, true), (0, grid.cols as f64, false), (1, -(grid.rows as f64), true), (1, 0.0, false)] {
+            clip(&a, &mut b, axis, v, keep_above);
+            std::mem::swap(&mut a, &mut b);
+        }
+        inside += sign * shoelace(&a, x0, y0).abs();
     };
-    let crate::raster::RasterData::U8(pixels) = rasterize(&[layer], &options)?.raster.data else { unreachable!() };
-    Ok(pixels)
-}
-
-/// The planar area of a polygon or multipolygon, holes left out.
-fn area(geometry: &Geometry) -> f64 {
-    let polygon = |exterior: &Ring, holes: &[Ring]| exterior.signed_area().abs() - holes.iter().map(|h| h.signed_area().abs()).sum::<f64>();
+    let mut polygon = |exterior: &Ring, holes: &[Ring]| {
+        add(exterior, 1.0);
+        holes.iter().for_each(|h| add(h, -1.0));
+    };
     match geometry {
         Geometry::Polygon { exterior, interiors } => polygon(exterior, interiors),
-        Geometry::MultiPolygon(parts) => parts.iter().map(|(exterior, holes)| polygon(exterior, holes)).sum(),
-        _ => 0.0,
+        Geometry::MultiPolygon(parts) => parts.iter().for_each(|(exterior, holes)| polygon(exterior, holes)),
+        _ => {}
     }
+    let share = inside / whole;
+    if share < 1.0 - 1e-9 { share.max(0.0) } else { 1.0 }
+}
+
+/// Sutherland–Hodgman: `ring` clipped to the half-plane `p[axis] >= v` (`keep_above`) or
+/// `p[axis] <= v`. The output may run along the clip line, but its signed area is exactly the
+/// part of the ring inside the half-plane, holes and concave rings included.
+pub(super) fn clip(ring: &[[f64; 2]], out: &mut Vec<[f64; 2]>, axis: usize, v: f64, keep_above: bool) {
+    out.clear();
+    let inside = |p: &[f64; 2]| if keep_above { p[axis] >= v } else { p[axis] <= v };
+    let Some(mut prev) = ring.last().copied() else { return };
+    for &cur in ring {
+        if inside(&prev) != inside(&cur) {
+            let t = (v - prev[axis]) / (cur[axis] - prev[axis]);
+            let mut p = [prev[0] + t * (cur[0] - prev[0]), prev[1] + t * (cur[1] - prev[1])];
+            p[axis] = v;
+            out.push(p);
+        }
+        if inside(&cur) {
+            out.push(cur);
+        }
+        prev = cur;
+    }
+}
+
+/// Signed area of a ring, relative to (`x0`, `y0`) to keep cell-sized areas precise.
+pub(super) fn shoelace(ring: &[[f64; 2]], x0: f64, y0: f64) -> f64 {
+    let Some(&last) = ring.last() else { return 0. };
+    let (mut px, mut py) = (last[0] - x0, last[1] - y0);
+    let mut twice = 0.;
+    for p in ring {
+        let (x, y) = (p[0] - x0, p[1] - y0);
+        twice += px * y - x * py;
+        (px, py) = (x, y);
+    }
+    twice / 2.
 }
 
 /// Row-major spans of a cropped coverage window at (`col`, `row`): runs of full coverage merged,
@@ -235,25 +259,7 @@ fn spans<T: Copy + Into<f64>>(coverage: &[T], col: usize, row: usize, cols: usiz
 
 #[cfg(test)]
 mod tests {
-    use super::{GridKey, Span, Statistic, ZonalOptions, build, spans};
-    use crate::crs::SpatialRef;
-    use crate::{Feature, Geometry, Layer};
-
-    /// The size of a zone across the edge: its pixels, or its area past `COUNTED_PIXELS`; without
-    /// `valid_fraction`, its pixels on the grid.
-    #[test]
-    fn size_of_a_zone_across_the_edge() {
-        let grid = GridKey { cols: 10, rows: 10, geo_transform: [0.0, 1.0, 0.0, 10.0, 0.0, -1.0], crs: SpatialRef::default() };
-        let size = |wkt: &str, stats: Vec<Statistic>| {
-            let mut layer = Layer::new("zones");
-            layer.features.push(Feature { fid: 1, geometry: Some(Geometry::from_wkt(wkt).unwrap()), attributes: vec![] });
-            build(&layer, &grid, &ZonalOptions { stats, ..Default::default() }).unwrap().zones[0].size
-        };
-        let (small, large) = ("POLYGON ((-6 1, 4.6 1, 4.6 5, -6 5, -6 1))", "POLYGON ((-600 1, 4.6 1, 4.6 5, -600 5, -600 1))");
-        assert_eq!(size(small, vec![Statistic::ValidFraction]), 44.0, "11 pixel centres by 4");
-        assert_eq!(size(small, vec![Statistic::Count]), 20.0);
-        assert!((size(large, vec![Statistic::ValidFraction]) - 604.6 * 4.0).abs() < 1e-9);
-    }
+    use super::{Span, spans};
 
     #[test]
     fn spans_merge_full_runs_and_keep_partial_cells_alone() {

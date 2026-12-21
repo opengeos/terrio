@@ -64,12 +64,9 @@ pub enum Statistic {
     /// from 0 to 1: exactextract 0.3.0's `frac` for that value. 0 when the value is absent. Values are
     /// compared exactly: a Float32 raster's non-integer value matches only as its Float32 value.
     Frac(f64),
-    /// Share of the zone that its valid pixels cover, from 0 to 1: their number, or coverage in
-    /// fractional mode, over that of the whole zone. The part of a zone outside the raster is
-    /// not valid. 0 when no valid pixels contribute.
-    ///
-    /// A zone across the raster's edge whose bounding box holds more than 16,777,216 pixels has
-    /// its area in pixels for size, rather than their number.
+    /// Share of the zone that its valid pixels cover, from 0 to 1: the share of its pixels on the
+    /// raster (of their coverage in fractional mode) that are valid, times the share of its area
+    /// that is on the raster. 0 when no valid pixels contribute.
     ValidFraction,
 }
 
@@ -619,7 +616,7 @@ pub fn zonal_stats_with(
         }));
     }
     for (grid, zone_index) in &mut grids {
-        *zone_index = Some(index::build(zones, grid, options)?);
+        *zone_index = Some(index::build(zones, grid, options.all_touched, options.fractional)?);
     }
     let fids: Vec<u64> = zones.features.iter().map(|f| f.fid).collect();
     let plan = reduce::Plan::new(&options.stats, options.fractional, &fids);
@@ -879,7 +876,7 @@ impl ZonalReducer {
         check_stats_and_zones(&options.stats, zones)?;
         let Grid { cols, rows, geo_transform, crs } = grid;
         super::sample::check_grid(&geo_transform, cols, rows)?;
-        let index = index::build(zones, &index::GridKey { cols, rows, geo_transform, crs }, options)?;
+        let index = index::build(zones, &index::GridKey { cols, rows, geo_transform, crs }, options.all_touched, options.fractional)?;
         let fids = zones.features.iter().map(|f| f.fid).collect();
         let strip_rows = strip_rows.unwrap_or_else(|| super::strips::small_strip_rows(cols, 1, std::mem::size_of::<f64>(), None));
         let windows = reduce::strip_windows(&index, strip_rows);

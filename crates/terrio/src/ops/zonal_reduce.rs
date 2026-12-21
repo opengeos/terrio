@@ -631,9 +631,11 @@ impl Accumulator {
     fn stat(&self, stat: Statistic, plan: &Plan<'_>, bins: &[(f64, f64)], ranks: &[f64], zone: Option<&Zone>) -> FieldValue {
         if stat == Statistic::ValidFraction {
             return FieldValue::Float(zone.map_or(0.0, |zone| {
-                // Every pixel valid: the zone's own sum, equal to its size to the last bit.
+                // Exactly 1 where every pixel is valid, whatever the rounding of the coverages.
                 let all = self.summary.count as u64 == zone.pixels();
-                (if all { zone.coverage() } else { self.summary.weight } / zone.size).min(1.0)
+                let valid =
+                    if all { 1.0 } else { self.summary.weight / zone.spans.iter().map(|s| f64::from(s.len) * s.coverage).sum::<f64>() };
+                valid.min(1.0) * zone.on_grid
             }));
         }
         if stat.uses_weights() {
@@ -781,7 +783,7 @@ mod tests {
             row_start,
             row_end,
             spans: (row_start..row_end).map(|row| Span { row: row as u32, col: 0, len, coverage: 1.0 }).collect(),
-            size: 0.0,
+            on_grid: 1.0,
         };
         // Strips of 10 rows: the zones of rows 0-14 (30 pixels) and 12-29 (18) are open together
         // in strip 1; the zone of row 40 (100) is alone.
@@ -800,7 +802,7 @@ mod tests {
         assert_eq!(open_pixels_peak(&ZoneIndex { zones: far.clone() }, 10, usize::MAX), 48);
         assert_eq!(open_pixels_peak(&ZoneIndex { zones: far }, 10, 20), 38);
     }
-    use crate::ops::zonal::{Statistic, ZonalOptions};
+    use crate::ops::zonal::Statistic;
     use crate::vector::Coord;
     use crate::{DataType, Feature, FieldValue, Geometry, Layer, LazyRaster, Raster, RasterConfig, RasterDataset};
 
@@ -820,7 +822,7 @@ mod tests {
             row_start: spans[0].row as usize,
             row_end: spans[spans.len() - 1].row as usize + 1,
             spans,
-            size: 0.0,
+            on_grid: 1.0,
         };
         // A multipart zone's parts, far apart: the strips between them are not read.
         let parts = block(300, 10, 1, 2).chain(block(1500, 10, 9, 31)).chain(block(1599, 1, 0, 1)).collect();
@@ -913,7 +915,7 @@ mod tests {
             attributes: vec![],
         });
         let mut raster = LazyRaster::from(ds);
-        let index = build(&layer, &GridKey::of(&raster), &ZonalOptions::default()).unwrap();
+        let index = build(&layer, &GridKey::of(&raster), false, false).unwrap();
         let mut mean = |names: &[&str]| {
             let stats: Vec<Statistic> = names.iter().map(|s| Statistic::parse(s).unwrap()).collect();
             let plan = Plan::new(&stats, false, &[0]);
@@ -955,7 +957,7 @@ mod tests {
         let mut ds = RasterDataset::new(Raster::from_data(cfg, pixels).unwrap(), false);
         ds.set_geo_transform([0.0, 1.0, 0.0, rows as f64, 0.0, -1.0]);
         let mut raster = LazyRaster::from(ds);
-        let index = build(&layer, &GridKey::of(&raster), &ZonalOptions::default()).unwrap();
+        let index = build(&layer, &GridKey::of(&raster), false, false).unwrap();
         assert!(index.zones[0].pixels() >= 256);
         let plan = Plan::new(&[Statistic::Median], false, &[0]);
         let window = crate::Window { x: 0, y: 0, width: cols, height: 7 };
@@ -1024,7 +1026,7 @@ mod tests {
         assert_eq!(declared_u8.data_type(), DataType::U8);
         let stats = [Statistic::Count, Statistic::Median, Statistic::Mode, Statistic::Variety];
         let plan = Plan::new(&stats, false, &[0]);
-        let index = build(&layer, &GridKey::of(&float), &ZonalOptions::default()).unwrap();
+        let index = build(&layer, &GridKey::of(&float), false, false).unwrap();
         let bands = [BandSpec { band: 1, nodata: None }];
         assert!(reduce_source(&index, &mut declared_u8, &bands, None, &plan, 7, 1, true).unwrap().is_none());
         let expected = reduce_source(&index, &mut float, &bands, None, &plan, 7, 1, true).unwrap().unwrap();
@@ -1057,7 +1059,7 @@ mod tests {
         let stats = [Statistic::Count, Statistic::Median, Statistic::Mode, Statistic::Variety];
         let plan = Plan::new(&stats, false, &[0]);
         let mut float = raster(DataType::F64, DataType::F64);
-        let index = build(&layer, &GridKey::of(&float), &ZonalOptions::default()).unwrap();
+        let index = build(&layer, &GridKey::of(&float), false, false).unwrap();
         let bands = [BandSpec { band: 1, nodata: None }];
         let expected = reduce_source(&index, &mut float, &bands, None, &plan, 7, 1, true).unwrap().unwrap();
         for (stored, declared) in [(DataType::U8, DataType::U16), (DataType::U8, DataType::I16), (DataType::I8, DataType::I16)] {
@@ -1110,7 +1112,7 @@ mod tests {
                 true,
             ];
             for &fractional in modes {
-                let index = build(&layer, &GridKey::of(&listed), &ZonalOptions { fractional, ..Default::default() }).unwrap();
+                let index = build(&layer, &GridKey::of(&listed), false, fractional).unwrap();
                 let plan = Plan::new(&stats, fractional, &fids);
                 let expected =
                     reduce_source(&index, &mut listed, &[BandSpec { band: 1, nodata }], None, &plan, rows, 1, true).unwrap().unwrap();
@@ -1228,7 +1230,7 @@ mod tests {
         ];
         for &fractional in modes {
             let mut raster = LazyRaster::from(ds.clone());
-            let index = build(&layer, &GridKey::of(&raster), &ZonalOptions { fractional, ..Default::default() }).unwrap();
+            let index = build(&layer, &GridKey::of(&raster), false, fractional).unwrap();
             let plan = Plan::new(&stats, fractional, &fids);
             let bands = || vec![BandSpec { band: 1, nodata: None }, BandSpec { band: 2, nodata: None }];
             let whole = reduce_source(&index, &mut raster, &bands(), None, &plan, rows, 4, true).unwrap().unwrap();

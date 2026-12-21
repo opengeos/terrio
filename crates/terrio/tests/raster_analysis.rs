@@ -967,7 +967,8 @@ fn zonal_valid_fraction_counts_nodata_and_the_part_outside_as_missing() {
         let o = ZonalOptions { stats: stats.clone(), fractional, ..Default::default() };
         let out = zonal_stats(&zones(all.clone()), &mut [src("v", &r, 1)], &o).unwrap();
         for (i, (_, expected)) in cases.iter().enumerate() {
-            assert_eq!(field(&out, i, "v_valid_fraction"), &V::Float(*expected), "zone {i}, fractional {fractional}");
+            let share = field(&out, i, "v_valid_fraction").as_f64().unwrap();
+            assert!((share - expected).abs() < 1e-12, "zone {i}, fractional {fractional}: {share}");
         }
         assert_eq!(field(&out, cases.len(), "v_valid_fraction"), &V::Float(0.0), "a null geometry");
     }
@@ -995,6 +996,35 @@ fn zonal_valid_fraction_is_at_most_one() {
             let expected = if i < n as usize { 1.0..=1.0 } else { 0.0..=1.0 };
             assert!(expected.contains(&share), "zone {i}: {share}");
         }
+    }
+}
+
+/// A thin diagonal zone with a twelfth of its length on the raster: its touched pixels are several
+/// times its area, on the raster as off it.
+#[test]
+fn zonal_valid_fraction_of_a_thin_zone_across_the_edge() {
+    let r = raster(1000, 1000, 1, &[1.0; 1_000_000], None);
+    for length in [1000.0, 6000.0] {
+        let end = 500.0 + length;
+        let ring = [(500., 500.), (end, end), (end - 0.5, end + 0.5), (499.5, 500.5), (500., 500.)];
+        let strip = G::polygon(ring.map(|(x, y)| Coord::xy(x, y)).to_vec(), vec![]);
+        for all_touched in [false, true] {
+            let o = ZonalOptions { stats: vec![S::ValidFraction], all_touched, ..Default::default() };
+            let out = zonal_stats(&zones(vec![Some(strip.clone())]), &mut [src("v", &r, 1)], &o).unwrap();
+            let share = field(&out, 0, "v_valid_fraction").as_f64().unwrap();
+            assert!((share * length / 500.0 - 1.0).abs() < 0.01, "{length} long, all_touched {all_touched}: {share}");
+        }
+    }
+}
+
+/// A zone past the raster's edge by the rounding of a reprojection is on it.
+#[test]
+fn zonal_valid_fraction_is_one_despite_rounding_at_the_edge() {
+    let r = raster(10, 10, 1, &[3.0; 100], None);
+    for &fractional in FRACTIONAL_MODES {
+        let o = ZonalOptions { stats: vec![S::ValidFraction], fractional, ..Default::default() };
+        let out = zonal_stats(&zones(vec![Some(rectangle(-1e-10, 0., 10., 10. + 1e-10))]), &mut [src("v", &r, 1)], &o).unwrap();
+        assert_eq!(field(&out, 0, "v_valid_fraction"), &V::Float(1.0), "fractional {fractional}");
     }
 }
 

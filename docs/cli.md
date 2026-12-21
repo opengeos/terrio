@@ -3024,13 +3024,11 @@ With no valid contributing pixels, including null/empty geometries and zones out
 `count`, `variety` and `valid_fraction` are 0 and every other statistic is null. Source geometry, Z/M, attributes and CRS remain
 unchanged by default. All non-null geometries must be polygons or multipolygons.
 
-`valid_fraction` tells how much of a zone the other statistics saw: `count` over the size of the
-whole zone. Nodata pixels and the part of the zone outside the raster are missing from it, so a
-zone half covered by clouds, or cut in half by the raster's edge, gets 0.5. The size of a zone
-inside the raster is its number of pixels (its coverage with `--fractional`), so 1 means that every
-pixel is valid. Across the raster's edge, the pixels outside are counted by the same rule, on the
-raster's grid carried on; a zone whose bounding box holds more than 16,777,216 of them has its area
-in pixels for size.
+`valid_fraction` tells how much of a zone the other statistics saw: the share of its pixels (of
+their coverage with `--fractional`) that are valid. The part of a zone outside the raster is missing
+from it too: across the raster's edge, that share is multiplied by the share of the zone's area that
+is on the raster. A zone half covered by clouds, or cut in half by the edge, gets 0.5, and 1 means
+that the whole zone is on the raster and every pixel valid.
 
 `--t-srs CRS` reprojects output zones after statistics are computed, so it does not change
 pixel membership or the analytical grid. The input must declare a CRS, and output reprojection
