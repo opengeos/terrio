@@ -56,6 +56,7 @@ __all__ = [
     "_geojson_crs_name",
     "convert",
     "sql",
+    "clip_raster",
     "clip_vector",
     "layer_algebra",
     "rasterize",
@@ -1453,6 +1454,7 @@ def warp(
     dst_alpha: bool | int | str | None = None,
     ot: str | None = None,
     cutline: _VectorSource | None = None,
+    cutline_all_touched: bool = False,
     crop_to_cutline: bool = False,
     et: float = 0.125,
     format: str | None = None,
@@ -3075,6 +3077,29 @@ def validate_gpkg(
     strict: bool = False,
     unicode_case: bool = False,
 ) -> dict[str, Any]: ...
+def clip_raster(
+    src: _RasterSource,
+    dst: str | None = None,
+    *,
+    bbox: Sequence[float] | None = None,
+    bbox_crs: str | None = None,
+    geometry: str | _GeoJSON | None = None,
+    geometry_crs: str | None = None,
+    like: Any = None,
+    like_layer: str | None = None,
+    like_where: str | None = None,
+    like_sql: str | None = None,
+    only_bbox: bool = False,
+    allow_bbox_outside_source: bool = False,
+    add_alpha: bool = False,
+    format: str | None = None,
+    compress: str | None = None,
+    tile_size: int | None = None,
+    bigtiff: bool = False,
+    options: Mapping[str, str] | None = None,
+) -> Raster:
+    """Clip a raster to a bbox or polygon, as `gdal raster clip`."""
+
 def clip_vector(
     src: Any,
     *,
