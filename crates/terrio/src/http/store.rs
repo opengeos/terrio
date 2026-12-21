@@ -1570,10 +1570,19 @@ mod tests {
                     let retry_after = if asked == "-" { String::new() } else { format!("Retry-After: {asked}\r\n") };
                     let mut reader = BufReader::new(stream.try_clone().unwrap());
                     let mut line = String::new();
+                    let mut body_length = 0;
                     while reader.read_line(&mut line).unwrap() > 2 {
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.eq_ignore_ascii_case("content-length")
+                        {
+                            body_length = value.trim().parse().unwrap();
+                        }
                         line.clear();
                     }
-                    // The body is not read: the request is small, and the client reads the answer first.
+                    // The body is read before the answer: closing a connection with it unread can reset the
+                    // connection, and the client would then send the request again as a transport failure,
+                    // with no wait, instead of as the throttled answer it was sent.
+                    std::io::copy(&mut reader.by_ref().take(body_length), &mut std::io::sink()).unwrap();
                     write!(stream, "HTTP/1.1 {status} Test\r\n{retry_after}Content-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
                 }
             });
