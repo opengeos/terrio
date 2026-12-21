@@ -490,7 +490,7 @@ fn encoder_bytes(compression: Compression, raw: usize) -> (usize, usize) {
             let buffer = written.div_ceil(4 << 10).checked_next_power_of_two().map_or(usize::MAX, |n| n.saturating_mul(4 << 10));
             (buffer, buffer / 2 + super::tiff_lzw::Encoder::SCRATCH_BYTES)
         }
-        // Deflate's match finder and sequences are each thread's ([`crate::deflate_compress::SCRATCH_BYTES`]).
+        // Deflate's match finder, sequences and padded windows are each thread's ([`crate::deflate_compress::SCRATCH_BYTES`]).
         Compression::Deflate => (doubled, most),
         // As measured: Zstandard's encoder holds up to 2.3 MiB besides its output (`zrip`'s, at its
         // level 4; with the `libzstd` feature, the C library's context grows with `ZSTD_LEVEL` and
