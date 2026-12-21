@@ -35,9 +35,11 @@ pub(super) fn shorten(name: &str, limit: usize) -> Result<String> {
     Ok(String::from_utf8(bytes).expect("ASCII"))
 }
 
-/// Whether a vowel can be removed from `name`, which is never the first three letters nor the last three.
-pub(super) fn has_removable_vowel(name: &str) -> bool {
-    name.bytes().enumerate().any(|(i, b)| i >= 3 && i + 4 <= name.len() && b"aeiouAEIOU".contains(&b))
+/// Whether `name` after a prefix of `prefix_len` letters is too long for removing vowels to be enough, so that it is cut in half.
+pub(super) fn needs_half_cut(prefix_len: usize, name: &str) -> bool {
+    let room = MAX_NAME.saturating_sub(prefix_len + 1);
+    let removable = name.bytes().enumerate().filter(|&(i, b)| i >= 3 && i + 4 <= name.len() && b"aeiouAEIOU".contains(&b)).count();
+    name.len() - removable > room
 }
 
 /// `prefix_name` with `name` cut to what is left of `limit`.
@@ -99,7 +101,7 @@ pub(super) fn key_table(table: &str) -> Result<String> {
 }
 
 /// `name` if it is free and else with the first number that makes it free, as `ili2gpkg` numbers a name that repeats.
-pub(super) fn free(name: &str, taken: &mut HashSet<String>) -> String {
+pub(super) fn first_free(name: &str, taken: &mut HashSet<String>) -> String {
     let mut out = name.to_string();
     let mut n = 0;
     while !taken.insert(out.to_ascii_lowercase()) {
@@ -125,7 +127,11 @@ mod tests {
         let long = format!("Cl{}", "Bcd".repeat(20));
         assert_eq!(shorten(&long, 10).unwrap().len(), 10);
         assert_eq!(table("Tema", &long).unwrap().len(), 60);
-        assert!(!has_removable_vowel(&long) && has_removable_vowel("administrativo"));
+        assert!(
+            needs_half_cut(4, &long)
+                && !needs_half_cut(4, "administrativo")
+                && needs_half_cut(4, &format!("abc{}e{}", "c".repeat(30), "d".repeat(40)))
+        );
     }
 
     #[test]
@@ -142,8 +148,8 @@ mod tests {
     #[test]
     fn a_repeated_name_takes_the_first_free_number_as_ili2gpkg() {
         let mut taken = ["ab".to_string(), "ab1".to_string(), "ab2".to_string()].into();
-        assert_eq!(free("ab", &mut taken), "ab3");
-        assert_eq!(free("ab1", &mut taken), "ab11");
-        assert_eq!(free("x", &mut taken), "x");
+        assert_eq!(first_free("ab", &mut taken), "ab3");
+        assert_eq!(first_free("ab1", &mut taken), "ab11");
+        assert_eq!(first_free("x", &mut taken), "x");
     }
 }

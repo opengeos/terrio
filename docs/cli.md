@@ -4148,7 +4148,7 @@ terrio writes them by name. Anything else is an error, among it objects in the f
 domains that are not enumerations, inheritance, associations, structures, `OID AS`, imports other than
 `INTERLIS`, `VIEW`, `GRAPHIC`, `SIGN` and `REFSYSTEM` definitions, and names that ili2gpkg would
 change in a way terrio does not write (two enumerations whose tables have the same name, which ili2gpkg
-numbers in no fixed order; a third class that repeats a cut name with no vowel to remove, which ili2gpkg does not
+numbers in no fixed order; a third class that repeats a name that is cut in half, which ili2gpkg does not
 return from; a model and a topic of more than 17 letters on a repeated table, or a repeated enumeration table name that would be
 cut; `T_Basket` or `T_Id` as an attribute, with which ili2gpkg fails). Long, reserved and repeated names are
 written as ili2gpkg writes them. The model file must hold one model, in UTF-8 without a byte order mark,
