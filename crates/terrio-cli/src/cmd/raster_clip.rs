@@ -1,0 +1,73 @@
+// Written to match the behavior of:
+//   GDAL v3.13.3:
+//     doc/source/programs/gdal_raster_clip.rst
+// No code is translated from these sources.
+
+//! `terrio raster-clip`.
+use super::rasterout::{OutputArgs, open};
+use terrio::crs::SpatialRef;
+use terrio::ops::raster_clip::{ClipExtent, RasterClipOptions, clip};
+use terrio::ops::vector_clip::{ClipRegion, ClipTemplateOptions};
+use terrio::{Error, Result};
+
+#[derive(clap::Args)]
+#[command(group(clap::ArgGroup::new("region").args(["bbox", "geometry", "like"]).required(true)))]
+pub struct Args {
+    /// The input raster.
+    input: String,
+    /// The output path.
+    output: String,
+    /// Clip to xmin,ymin,xmax,ymax in the raster's CRS, unless --bbox-crs is supplied.
+    #[arg(action = clap::ArgAction::Set, long, value_delimiter = ',', allow_hyphen_values = true)]
+    bbox: Option<Vec<f64>>,
+    #[arg(long, requires = "bbox")]
+    bbox_crs: Option<String>,
+    /// Polygon/multipolygon as WKT (raster CRS) or GeoJSON (WGS84 by default).
+    #[arg(long)]
+    geometry: Option<String>,
+    #[arg(long, requires = "geometry")]
+    geometry_crs: Option<String>,
+    /// Polygon vector template (unioned), or a raster's rectangular bounds.
+    #[arg(long)]
+    like: Option<String>,
+    #[arg(long, requires = "like")]
+    like_layer: Option<String>,
+    /// Filter template features with the supported OGR SQL WHERE subset.
+    #[arg(long, requires = "like", conflicts_with = "like_sql")]
+    like_where: Option<String>,
+    /// Query the template with the supported vector SELECT subset.
+    #[arg(long, requires = "like")]
+    like_sql: Option<String>,
+    /// Keep the bounding box of the region instead of masking outside the polygon.
+    #[arg(long)]
+    only_bbox: bool,
+    /// Let the region reach beyond the raster; the outside is nodata.
+    #[arg(long)]
+    allow_bbox_outside_source: bool,
+    /// Add an alpha band that is 0 outside the polygon.
+    #[arg(long)]
+    add_alpha: bool,
+    #[command(flatten)]
+    out: OutputArgs,
+}
+
+pub fn run(a: Args) -> Result<()> {
+    let extent = if let Some(bbox) = a.bbox {
+        ClipExtent::Bbox(
+            bbox.try_into().map_err(|_| Error::InvalidArgument("bbox needs four coordinates".into()))?,
+            a.bbox_crs.as_deref().map(SpatialRef::parse).transpose()?,
+        )
+    } else if let Some(text) = a.geometry {
+        ClipExtent::Region(ClipRegion::parse(&text, a.geometry_crs.as_deref().map(SpatialRef::parse).transpose()?)?)
+    } else {
+        let path = a.like.as_deref().unwrap();
+        ClipExtent::Region(ClipRegion::from_path(
+            path,
+            &ClipTemplateOptions { layer: a.like_layer, where_clause: a.like_where, sql: a.like_sql },
+        )?)
+    };
+    let o = RasterClipOptions { extent, only_bbox: a.only_bbox, allow_outside: a.allow_bbox_outside_source, add_alpha: a.add_alpha };
+    let mut sources = vec![a.input.as_str()];
+    sources.extend(a.like.as_deref());
+    a.out.write_from(&clip(&open(&a.input)?, &o)?, &a.output, &sources)
+}

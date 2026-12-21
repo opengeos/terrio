@@ -39,6 +39,7 @@ pub mod polygonize;
 pub mod preview;
 pub mod processing;
 pub mod proximity;
+pub mod raster_clip;
 pub mod raster_retile;
 pub mod raster_tile;
 pub mod rasterize;

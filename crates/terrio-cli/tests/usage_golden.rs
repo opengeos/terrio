@@ -8,10 +8,10 @@ use std::collections::BTreeMap;
 use std::process::{Command, Stdio};
 
 /// Expected schema version of the CLI catalog.
-const EXPECTED_SCHEMA_VERSION: &str = "0.1.53";
+const EXPECTED_SCHEMA_VERSION: &str = "0.1.54";
 
 /// Digest of the canonical catalog for the current `schema_version`.
-const CATALOG_SHA256: &str = "cda72e2331e0b8ca13939524d32bda149e05d58d3a28f45f2047ed817fd56c44";
+const CATALOG_SHA256: &str = "cd31cdce19c2052533d34241392f741265130285b47cf97fbc139432b44cc619";
 
 /// Rebuilds every object with its keys sorted, so the digest does not depend on whether
 /// `serde_json`'s `preserve_order` feature is enabled by the crates built alongside this one.
