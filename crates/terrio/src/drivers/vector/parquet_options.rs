@@ -172,26 +172,30 @@ impl ParquetOptions {
                     }
                 }
             }
-            "SORT_BY_BBOX" => self.sort_by_bbox = matches!(value.to_ascii_uppercase().as_str(), "YES" | "TRUE" | "ON" | "1"),
+            "SORT_BY_BBOX" => self.sort_by_bbox = crate::config::is_yes(value),
             "GEOMETRY_NAME" if value.is_empty() => return Err(Error::InvalidArgument("Parquet GEOMETRY_NAME is empty".into())),
             "GEOMETRY_NAME" => self.geometry_name = value.to_string(),
             "WRITE_COVERING_BBOX" => {
-                self.write_covering_bbox = match value.to_ascii_uppercase().as_str() {
-                    "AUTO" => None,
-                    "YES" | "TRUE" | "ON" | "1" => Some(true),
-                    "NO" | "FALSE" | "OFF" | "0" => Some(false),
-                    _ => return Err(Error::InvalidArgument(format!("Parquet WRITE_COVERING_BBOX '{value}' is not YES, NO or AUTO"))),
+                self.write_covering_bbox = if value.eq_ignore_ascii_case("AUTO") {
+                    None
+                } else {
+                    let flag = crate::config::parse_bool(value)
+                        .ok_or_else(|| Error::InvalidArgument(format!("Parquet WRITE_COVERING_BBOX '{value}' is not YES, NO or AUTO")))?;
+                    Some(flag)
                 }
             }
             // An empty name is the default, as in GDAL.
             "COVERING_BBOX_NAME" => self.covering_bbox_name = Some(value.to_string()).filter(|n| !n.is_empty()),
             "USE_PARQUET_GEO_TYPES" => {
-                self.use_parquet_geo_types = match value.to_ascii_uppercase().as_str() {
-                    "NO" | "FALSE" | "OFF" | "0" => ParquetGeoTypes::No,
-                    "YES" | "TRUE" | "ON" | "1" => ParquetGeoTypes::Yes,
-                    "ONLY" => ParquetGeoTypes::Only,
-                    _ => {
-                        return Err(Error::InvalidArgument(format!("unknown Parquet USE_PARQUET_GEO_TYPES '{value}' (YES, NO, ONLY)")));
+                self.use_parquet_geo_types = if value.eq_ignore_ascii_case("ONLY") {
+                    ParquetGeoTypes::Only
+                } else {
+                    match crate::config::parse_bool(value) {
+                        Some(true) => ParquetGeoTypes::Yes,
+                        Some(false) => ParquetGeoTypes::No,
+                        None => {
+                            return Err(Error::InvalidArgument(format!("unknown Parquet USE_PARQUET_GEO_TYPES '{value}' (YES, NO, ONLY)")));
+                        }
                     }
                 }
             }

@@ -196,6 +196,30 @@ pub(crate) fn with_thread_options<T>(options: ThreadOptions, f: impl FnOnce() ->
     f()
 }
 
+/// A GDAL boolean option value, case-insensitive and not trimmed: `YES`, `TRUE`, `ON` or `1` is
+/// `Some(true)`, `NO`, `FALSE`, `OFF` or `0` is `Some(false)`, anything else `None`.
+pub(crate) fn parse_bool(v: &str) -> Option<bool> {
+    let is = |words: [&str; 4]| words.iter().any(|w| v.eq_ignore_ascii_case(w));
+    if is(["YES", "TRUE", "ON", "1"]) {
+        Some(true)
+    } else if is(["NO", "FALSE", "OFF", "0"]) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Whether `v` is `YES`, `TRUE`, `ON` or `1`; anything else, an unknown word included, is false.
+pub(crate) fn is_yes(v: &str) -> bool {
+    parse_bool(v) == Some(true)
+}
+
+/// GDAL's `CPLTestBool` of `v`: false for `NO`, `FALSE`, `OFF` and `0`, true for anything else (an
+/// unknown word or an empty value included).
+pub(crate) fn test_bool(v: &str) -> bool {
+    parse_bool(v) != Some(false)
+}
+
 /// Runs `f` with `options` set on this thread, removing them afterwards even when `f` panics, so a
 /// failing test cannot leave them to the next on the thread.
 #[cfg(test)]
@@ -214,6 +238,40 @@ pub(crate) fn with_options<T>(options: &[(&str, &str)], f: impl FnOnce() -> T) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boolean_words_parse_as_gdal_reads_them() {
+        // (value, parse_bool, is_yes, test_bool): case-insensitive, never trimmed; an unknown word is
+        // false for `is_yes` and true for `test_bool`, as `CPLTestBool`.
+        let table: [(&str, Option<bool>, bool, bool); 21] = [
+            ("YES", Some(true), true, true),
+            ("true", Some(true), true, true),
+            ("On", Some(true), true, true),
+            ("1", Some(true), true, true),
+            ("NO", Some(false), false, false),
+            ("False", Some(false), false, false),
+            ("off", Some(false), false, false),
+            ("0", Some(false), false, false),
+            ("yEs", Some(true), true, true),
+            ("nO", Some(false), false, false),
+            ("", None, false, true),
+            (" ", None, false, true),
+            (" YES", None, false, true),
+            ("NO ", None, false, true),
+            ("maybe", None, false, true),
+            ("2", None, false, true),
+            ("-1", None, false, true),
+            ("Y", None, false, true),
+            ("ONLY", None, false, true),
+            ("TRUE\n", None, false, true),
+            ("ÉON", None, false, true),
+        ];
+        for (value, parsed, yes, tested) in table {
+            assert_eq!(parse_bool(value), parsed, "parse_bool({value:?})");
+            assert_eq!(is_yes(value), yes, "is_yes({value:?})");
+            assert_eq!(test_bool(value), tested, "test_bool({value:?})");
+        }
+    }
 
     #[test]
     fn aliases_resolve_the_innermost_scope_before_key_priority() {
