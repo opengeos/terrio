@@ -201,7 +201,9 @@ def main():
         make_raster(utm, values, gt, UTM, nodata=255)
         masked = root / 'utm_mask.tif'
         make_raster(masked, values, gt, UTM, mask=((np.arange(1200).reshape(30, 40) % 7) != 0).astype(np.uint8) * 255)
-        wgs = lambda wkt: transform_wkt(wkt, UTM, 'EPSG:4326')
+        def wgs(wkt):
+            return transform_wkt(wkt, UTM, 'EPSG:4326')
+
         plain, corner = wkt_polygon(PLAIN_TRIANGLE), wkt_polygon(CORNER_TRIANGLE)
         box = 'POLYGON((500033 4439733,500321 4439733,500321 4439911,500033 4439911,500033 4439733))'
         write_geojson(root / 'tri_utm.geojson', [plain], UTM)

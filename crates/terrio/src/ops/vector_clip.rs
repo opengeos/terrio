@@ -31,7 +31,7 @@ pub struct ClipRegion {
     /// The bounds, in `crs`, of the collection features of a template that hold points or lines
     /// beside their polygons. The region drops those members; `gdal raster clip --only-bbox`
     /// still takes their extent, and refuses to mask with such a template.
-    pub dropped_extent: Option<(f64, f64, f64, f64)>,
+    pub(crate) dropped_extent: Option<(f64, f64, f64, f64)>,
 }
 
 /// Selection and attribute/SQL filtering of a vector clipping template.
@@ -121,7 +121,11 @@ impl ClipRegion {
             if has_non_areal_member(g) {
                 dropped.extend(g.bbox().map(|b| (b.min_x, b.min_y, b.max_x, b.max_y)));
             }
-            shapes.push(areal_polygons(g, f.fid)?);
+            let polygons = areal_polygons(g, f.fid)?;
+            // An empty polygon clips nothing, as a null geometry.
+            if !polygons.0.is_empty() {
+                shapes.push(polygons);
+            }
         }
         if skipped {
             crate::warnings::warn("non-polygonal geometry in the clipping template is ignored".into());
@@ -1174,6 +1178,9 @@ mod tests {
         template.features.clear();
         // GDAL 3.13.3: "No clipping geometry found".
         assert!(matches!(ClipRegion::from_layer(&template), Err(Error::InvalidArgument(_))));
+        // An empty polygon clips nothing, so a template of only empty polygons is the same error.
+        template.features.push(Feature { fid: 3, geometry: Some(Geometry::MultiPolygon(vec![])), attributes: vec![] });
+        assert!(ClipRegion::from_layer(&template).unwrap_err().to_string().contains("no clipping geometry found"));
     }
     #[test]
     fn bbox_and_geometry_validation_and_known_unknown_crs_mismatches() {

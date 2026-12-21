@@ -103,7 +103,8 @@ fn clip_raster(
         (None, Some(ds)) => Ok((clip(ds, &o)?, None)),
         (None, None) => unreachable!(),
     })?;
-    // As `terrio.convert` and the CLI: a mask is never dropped silently.
+    // As `terrio.convert` and the CLI: a path source's mask is never dropped silently. A Raster
+    // object carries no dataset mask, so its clip has none to keep.
     if mask.is_some() {
         let Some(dst) = dst else {
             return Err(invalid("the source has a dataset mask that a Raster cannot hold; pass dst, a GeoTIFF or COG"));
