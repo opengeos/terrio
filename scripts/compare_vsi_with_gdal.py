@@ -44,7 +44,7 @@ RESULTS: list[dict] = []
 _sleep = time.sleep
 
 
-def record(name: str, ok: bool, detail: str, tolerance: bool = False, not_compared: bool = False) -> None:
+def record(name: str, ok: bool, detail: str, tolerance: bool = False) -> None:
     """Records one compared case.
 
     Args:
@@ -52,12 +52,8 @@ def record(name: str, ok: bool, detail: str, tolerance: bool = False, not_compar
         ok: Whether terrio agrees with GDAL.
         detail: What was compared, or the differences.
         tolerance: Whether agreement is within a tolerance rather than exact.
-        not_compared: Whether the case could not be compared completely (reported apart from ``identical``).
     """
-    if not_compared:
-        status = "not compared"
-    else:
-        status = ("within tolerance" if tolerance else "identical") if ok else "differs"
+    status = ("within tolerance" if tolerance else "identical") if ok else "differs"
     RESULTS.append({"name": name, "status": status, "detail": detail})
 
 
@@ -144,24 +140,6 @@ def _local_tree_snapshot(root: Path) -> tuple[int | None, dict[str, tuple[str, i
     return root_mtime, state
 
 
-def _mutated_entries(
-    before: dict[str, tuple[str, int | None, int | None]],
-    after: dict[str, tuple[str, int | None, int | None]],
-) -> set[str]:
-    """Returns keys whose type, file size, file mtime or existence changed between snapshots."""
-    mutated: set[str] = set()
-    for key in before.keys() | after.keys():
-        a, b = before.get(key), after.get(key)
-        if a == b:
-            continue
-        # keyed() ignores directory mtimes and sizes, so only treat a directory as mutated when it
-        # was created, deleted, or replaced with another entry type.
-        if a is not None and b is not None and a[0] == "directory" and b[0] == "directory":
-            continue
-        mutated.add(key)
-    return mutated
-
-
 def compare_listing(
     name: str, terrio: str, path: str, dates: bool = True, env: dict | None = None, extra: list[str] | None = None, object_store: bool = False
 ) -> None:
@@ -184,10 +162,10 @@ def compare_listing(
     ours: dict = {}
     theirs: dict = {}
     diff: list = []
-    mutated: set[str] = set()
+    mutated = False
 
     for attempt in range(max_attempts):
-        mutated = set()
+        mutated = False
         try:
             before_snap = _local_tree_snapshot(local_root) if local_root is not None else None
             ours = keyed(listing([terrio, "vsi"], path, env, extra), dates)
@@ -214,33 +192,14 @@ def compare_listing(
             break
         if before_snap is None or after_snap is None or before_snap == after_snap:
             break
-        mutated = _mutated_entries(before_snap[1], after_snap[1])
+        mutated = True
         if attempt + 1 < max_attempts:
             _sleep(0.25)
 
-    skipped: set[str] = set()
-    if diff and mutated:
-        candidate_skipped = mutated & (ours.keys() | theirs.keys())
-        if candidate_skipped:
-            stable_ours = {k: v for k, v in ours.items() if k not in candidate_skipped}
-            stable_theirs = {k: v for k, v in theirs.items() if k not in candidate_skipped}
-            if stable_ours or stable_theirs:
-                skipped = candidate_skipped
-                ours, theirs = stable_ours, stable_theirs
-                diff = sorted(set(ours.items()) ^ set(theirs.items()))
-                note += f"; {len(skipped)} concurrently modified entry(s) not compared"
-
     files = sum(1 for v in ours.values() if v[0] == "file")
     if diff:
-        record(name, False, f"{len(diff)} differing entries of {len(theirs)}: {diff[:6]}")
-    elif skipped:
-        what = "names, types, file sizes" + (" and dates" if dates else "")
-        record(
-            name,
-            False,
-            f"{len(ours)} unchanged entries ({files} files): {what} identical{note}",
-            not_compared=True,
-        )
+        suffix = "; local directory changed during listing" if mutated else ""
+        record(name, False, f"{len(diff)} differing entries of {len(theirs)}: {diff[:6]}{suffix}")
     else:
         what = "names, types, file sizes" + (" and dates" if dates else "")
         record(name, True, f"{len(ours)} entries ({files} files): {what} identical{note}")

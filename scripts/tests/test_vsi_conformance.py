@@ -117,7 +117,7 @@ class VsiConformanceTests(unittest.TestCase):
                 self.assertEqual(results[0]["status"], "identical")
                 self.assertEqual(len(calls), 4)
 
-    def test_compare_listing_reports_not_compared_when_mutated_file_keeps_changing(self):
+    def test_compare_listing_fails_when_mutated_file_never_settles(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "stable.tif").write_bytes(b"stable")
@@ -141,8 +141,8 @@ class VsiConformanceTests(unittest.TestCase):
             ):
                 comparison.compare_listing("local test", "fake-terrio", str(root))
                 self.assertEqual(len(results), 1)
-                self.assertEqual(results[0]["status"], "not compared")
-                self.assertIn("concurrently modified", results[0]["detail"])
+                self.assertEqual(results[0]["status"], "differs")
+                self.assertIn("local directory changed during listing", results[0]["detail"])
                 self.assertEqual(len(calls), 6)
 
     def test_compare_listing_fails_immediately_on_real_difference_without_mutation(self):
