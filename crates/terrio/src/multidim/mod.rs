@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 mod mosaic;
 #[cfg(feature = "netcdf-hdf5")]
-mod netcdf;
+pub(crate) mod netcdf;
 #[cfg(all(feature = "netcdf-hdf5", not(target_family = "wasm")))]
 mod netcdf_writer;
 mod schema;

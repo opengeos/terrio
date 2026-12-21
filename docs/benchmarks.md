@@ -560,10 +560,10 @@ the rows as stored, south-up. A read of chunked storage needs the chunks it touc
 GDAL's `GetRawBlockInfo`; a read of contiguous storage needs the values it covers, a lower bound for
 a reader of whole rows. GDAL's netCDF driver always writes DEFLATE with the shuffle filter, so the
 two are not measured apart. terrio decodes the whole variable when it opens it, so a single window
-costs a whole read, and downloads a remote file whole before reading it, once per handle: N threads
-transfer N copies. GDAL reads a remote netCDF file in many small sequential requests (about 3,000 for
-a whole 48 MB variable over the harness's 20 ms round trip, three minutes), so terrio's HTTP reads
-were faster in the author's run, at several times the bytes needed. Not measured: record
+costs a whole read. A remote file is read by range requests, its metadata and the chunks or rows a
+read covers, not downloaded. GDAL's netCDF driver reads a remote file in many small sequential
+requests (about 3,000 for a whole 48 MB variable over the harness's 20 ms round trip, three
+minutes), its HDF5 driver in far fewer. Not measured: record
 (unlimited) dimensions, groups, other filters (Zstandard, Blosc, fletcher32), packed values
 (`scale_factor`, `add_offset`), north-up files, and HDF5 files not written as netCDF-4 (HDF-EOS,
 HDF4). The conda environment needs GDAL's

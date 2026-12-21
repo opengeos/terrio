@@ -594,7 +594,19 @@ pub(crate) fn open_lazy(path: &Path, name: &str, subdataset: Option<&str>, keep:
     // memory there: it is read whole so the copy is released after decoding instead of being
     // retained inside `Hdf5Window`.
     let by_window = cfg!(any(unix, windows)) || !signature_offset(path).is_some_and(|offset| offset > 0);
-    let f = open_file(path)?;
+    open_lazy_file(open_file(path)?, path, name, subdataset, by_window, keep)
+}
+
+/// [`open_lazy`] over an open file (a remote file's byte ranges, for one read in place). `path` only
+/// names the file in messages.
+pub(crate) fn open_lazy_file(
+    f: Hdf5File,
+    path: &Path,
+    name: &str,
+    subdataset: Option<&str>,
+    by_window: bool,
+    keep: Box<dyn Send + Sync>,
+) -> Result<Opened> {
     match read_selected(&f, path, name, subdataset, by_window, true)? {
         Read::Window(ds, plan) => {
             let dataset = f.dataset(&plan.path).map_err(|e| err(path, e))?;
