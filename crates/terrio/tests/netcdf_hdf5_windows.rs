@@ -648,8 +648,8 @@ fn serve(file: PathBuf) -> (String, std::sync::Arc<AtomicUsize>, TestServer) {
     (url, sent, TestServer { addr, stop, handle: Some(handle) })
 }
 
-/// A remote file named by `NETCDF:"url":variable` is downloaded once, whether it is opened by
-/// window, or refused for a variable it has not: the failure is not a second download.
+/// A remote file named by `NETCDF:"url":variable` that opens by window is read in place, by range;
+/// one refused for a variable it has not is downloaded once: the failure is not a second download.
 #[cfg(all(feature = "remote", not(target_family = "wasm")))]
 #[test]
 fn a_remote_file_is_downloaded_once_when_it_fails_to_open() {
@@ -695,8 +695,12 @@ fn a_remote_file_is_downloaded_once_when_it_fails_to_open() {
         // reads the file again: the count holds for the refusals without it.
         if cfg!(not(feature = "gdal")) || ok {
             let transferred = sent.load(Ordering::SeqCst);
-            assert!(transferred >= size, "{name}: expected file to be fetched ({transferred} < {size} bytes)");
-            assert!(transferred <= size + size / 2, "{name}: {transferred} bytes sent for a file of {size}");
+            if ok {
+                assert!(transferred < size / 2, "{name}: expected ranges of the file ({transferred} of {size} bytes)");
+            } else {
+                assert!(transferred >= size, "{name}: expected file to be fetched ({transferred} < {size} bytes)");
+                assert!(transferred <= size + size / 2, "{name}: {transferred} bytes sent for a file of {size}");
+            }
         }
     }
 }

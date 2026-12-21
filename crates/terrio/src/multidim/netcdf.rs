@@ -475,11 +475,58 @@ impl hdf5_reader::storage::Storage for OffsetStorage {
     }
 }
 
+/// How a read-ahead follows the reads of a [`RemoteStorage`]: a run of forward reads close to one
+/// another (the rows of a contiguous variable, the chunks of a window in file order) is fetched in
+/// growing requests, as GDAL's `/vsicurl/` does, not block by block.
+#[cfg(remote)]
+#[derive(Default)]
+struct Ahead {
+    /// Where the last read ended, and how many forward reads in a row.
+    last_end: u64,
+    streak: u32,
+    /// The end of what a read-ahead fetched, and the size of the next one.
+    fetched_to: u64,
+    next: usize,
+}
+
 #[cfg(remote)]
 struct RemoteStorage {
     reader: std::sync::Mutex<crate::http::RangeReader>,
     len: u64,
+    /// `None` for a reader that must not fetch more than it is asked.
+    ahead: Option<std::sync::Mutex<Ahead>>,
 }
+
+#[cfg(remote)]
+impl RemoteStorage {
+    /// The forward reads in a row that start a read-ahead, the farthest apart two of them may be,
+    /// and the sizes of its first and largest request.
+    const STREAK: u32 = 3;
+    const MAX_GAP: u64 = 256 << 10;
+    const FIRST: usize = 1 << 20;
+    const LAST: usize = 16 << 20;
+
+    /// How many bytes to read from `offset` for a read of `len`: more than `len` while the reads
+    /// run forward and the bytes fetched ahead do not reach the end of this one.
+    fn fetch_len(&self, offset: u64, len: usize) -> usize {
+        let Some(ahead) = &self.ahead else { return len };
+        let mut a = ahead.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let forward = offset >= a.last_end && offset - a.last_end <= Self::MAX_GAP;
+        a.streak = if forward { a.streak.saturating_add(1) } else { 0 };
+        if !forward {
+            a.next = 0;
+        }
+        a.last_end = offset + len as u64;
+        if a.streak < Self::STREAK || a.last_end <= a.fetched_to || len > Self::LAST {
+            return len;
+        }
+        a.next = (a.next * 2).clamp(Self::FIRST, Self::LAST);
+        let fetch = len.max(a.next).min((self.len - offset).try_into().unwrap_or(usize::MAX));
+        a.fetched_to = offset + fetch as u64;
+        fetch
+    }
+}
+
 #[cfg(remote)]
 impl hdf5_reader::storage::Storage for RemoteStorage {
     fn len(&self) -> u64 {
@@ -491,14 +538,28 @@ impl hdf5_reader::storage::Storage for RemoteStorage {
         if end > self.len {
             return Err(hdf5_reader::error::Error::OffsetOutOfBounds(offset));
         }
+        let fetch = self.fetch_len(offset, len);
         let mut buf = Vec::new();
-        buf.try_reserve_exact(len).map_err(|_| hdf5_reader::error::Error::Io(std::io::Error::other("out of memory")))?;
-        buf.resize(len, 0);
+        buf.try_reserve_exact(fetch).map_err(|_| hdf5_reader::error::Error::Io(std::io::Error::other("out of memory")))?;
+        buf.resize(fetch, 0);
         let mut guard = self.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.seek(SeekFrom::Start(offset))?;
         guard.read_exact(&mut buf)?;
+        // What is read beyond `len` stays in the reader's block cache.
+        buf.truncate(len);
+        buf.shrink_to_fit();
         Ok(hdf5_reader::storage::StorageBuffer::from_vec(buf))
     }
+}
+
+/// A remote file read in place, by HTTP range requests (through the reader's block cache), with a
+/// read-ahead for runs of forward reads when `read_ahead`.
+#[cfg(remote)]
+pub(crate) fn remote_storage(remote: &crate::http::Remote, read_ahead: bool) -> Result<hdf5_reader::storage::DynStorage> {
+    let reader = crate::http::RangeReader::open(remote)?;
+    let len = reader.len();
+    let ahead = read_ahead.then(|| std::sync::Mutex::new(Ahead::default()));
+    Ok(Arc::new(RemoteStorage { reader: std::sync::Mutex::new(reader), len, ahead }))
 }
 
 #[cfg(remote)]
@@ -516,9 +577,7 @@ pub(super) fn open(name: &str) -> Result<Dataset> {
     let (mut storage, driver): (hdf5_reader::storage::DynStorage, &'static str) = {
         let loc = crate::vfs::Location::parse(name);
         if let Some(remote) = loc.remote() {
-            let reader = crate::http::RangeReader::open(&remote)?;
-            let len = reader.len();
-            let storage: hdf5_reader::storage::DynStorage = Arc::new(RemoteStorage { reader: std::sync::Mutex::new(reader), len });
+            let storage = remote_storage(&remote, false)?;
             let header = storage.read_range(0, storage.len().min(8) as usize).map_err(error)?;
             let driver = remote_driver_name(name, header.as_ref());
             crate::formats::check_driver_allowed(driver, name, crate::formats::Kind::Raster)?;

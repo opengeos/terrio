@@ -673,11 +673,12 @@ dataset's first dimension is its bands; `_FillValue` is its nodata value. Files 
 block (JPSS products) are read too. The CF `grid_mapping` of a two-dimensional dataset gives its
 CRS, and NISAR's coordinates its geotransform, as GDAL 3.13 reads them.
 
-A window of a netCDF variable or HDF5 dataset, named by a local file with a recognized netCDF or
-HDF5 extension (extensionless files open by content and decode whole) or by an explicit
-`NETCDF:"file":variable` or `HDF5:"file"://dataset` name (a remote file is downloaded once per
-open; with GDAL built, eligible failures fall back to GDAL, which downloads it again, while
-resource refusals are terminal), is read from the chunks it covers, or the rows of a contiguous
+A window of a netCDF variable or HDF5 dataset, named by a local or remote file with a recognized
+netCDF or HDF5 extension (extensionless files open by content and decode whole) or by an explicit
+`NETCDF:"file":variable` or `HDF5:"file"://dataset` name (a remote file is read by range requests,
+its first 16 KiB showing netCDF or HDF5, as GDAL's `/vsicurl/` reads it, with a read-ahead for runs
+of rows; one the window reader does not open is downloaded once per open; with GDAL built, eligible
+failures fall back to GDAL, which downloads it again, while resource refusals are terminal), is read from the chunks it covers, or the rows of a contiguous
 variable, not from the whole variable: the lazy openers (`terrio.rio.open`, `LazyRaster::open`) do
 so for a plain numeric variable in the standard layout (the last two dimensions as rows and
 columns), except that a full-extent window requesting all bands in their natural order still takes

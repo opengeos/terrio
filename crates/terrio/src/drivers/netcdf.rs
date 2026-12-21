@@ -527,7 +527,7 @@ struct ReadAheadState {
 /// Cleared after open and around each window read so idle readers hold no cache and in-place file
 /// truncation surfaces as an I/O error on the next read.
 struct ReadAheadStorage {
-    inner: std::sync::Arc<hdf5_reader::storage::FileStorage>,
+    inner: hdf5_reader::storage::DynStorage,
     enabled: std::sync::atomic::AtomicBool,
     state: std::sync::Mutex<ReadAheadState>,
     #[cfg(test)]
@@ -539,7 +539,7 @@ struct ReadAheadStorage {
 impl ReadAheadStorage {
     const WINDOW_BYTES: usize = 64 * 1024;
 
-    fn new(inner: std::sync::Arc<hdf5_reader::storage::FileStorage>) -> Self {
+    fn new(inner: hdf5_reader::storage::DynStorage) -> Self {
         Self {
             inner,
             enabled: std::sync::atomic::AtomicBool::new(false),
@@ -688,24 +688,38 @@ impl hdf5_reader::storage::Storage for ReadAheadStorage {
 /// downloaded to `path`), which the reader lists as its input; `keep` is held as long as the
 /// reader, for that copy.
 pub(crate) fn open_lazy(path: &Path, name: &str, variable: Option<&str>, keep: Box<dyn Send + Sync>) -> Result<Opened> {
+    // One positional `FileStorage` handle: classic files stay range-backed instead of retaining a
+    // memory map across caller operations (avoiding SIGBUS if the file is truncated in place), and
+    // atomic path replacements cannot cause a mismatched reopen.
+    let raw = std::fs::File::open(path).map_err(|e| err(path, e))?;
+    let raw_storage: hdf5_reader::storage::DynStorage =
+        std::sync::Arc::new(hdf5_reader::storage::FileStorage::from_file(raw).map_err(|e| err(path, e))?);
+    open_lazy_storage(raw_storage, path, name, variable, keep)
+}
+
+/// [`open_lazy`] over a storage handle (a file's, or a remote file's byte ranges), shared by the
+/// reader, its auxiliary HDF5 metadata reads and its open-time layout classification. `path` only
+/// names the file in messages.
+pub(crate) fn open_lazy_storage(
+    raw_storage: hdf5_reader::storage::DynStorage,
+    path: &Path,
+    name: &str,
+    variable: Option<&str>,
+    keep: Box<dyn Send + Sync>,
+) -> Result<Opened> {
     enum Pending {
         Window(Box<RasterDataset>, Plan),
         Whole(Box<RasterDataset>),
         WholeFailed(Error),
     }
-    // Keep one positional `FileStorage` handle (wrapped in clearable 64 KiB read-ahead for small
-    // sequential classic record reads) for both classic (CDF-1/2/5) and NetCDF-4 files: classic
-    // files stay range-backed instead of retaining a memory map across caller operations (avoiding
-    // SIGBUS if the file is truncated in place), and NetCDF-4 shares the handle across `NcFile`,
-    // auxiliary HDF5 metadata reads, and open-time layout classification so atomic path
-    // replacements cannot cause a mismatched reopen.
-    let (raw_storage, read_ahead, storage, f) = {
-        let raw = std::fs::File::open(path).map_err(|e| err(path, e))?;
-        let raw_storage = std::sync::Arc::new(hdf5_reader::storage::FileStorage::from_file(raw).map_err(|e| err(path, e))?);
+    // Classic (CDF-1/2/5) files are wrapped in clearable 64 KiB read-ahead for small sequential
+    // record reads; NetCDF-4 shares the handle across `NcFile`, auxiliary HDF5 metadata reads and
+    // open-time layout classification.
+    let (read_ahead, storage, f) = {
         let read_ahead = std::sync::Arc::new(ReadAheadStorage::new(std::sync::Arc::clone(&raw_storage)));
         let storage: hdf5_reader::storage::DynStorage = read_ahead.clone();
         let f = NcFile::from_storage(storage.clone()).map_err(|e| err(path, e))?;
-        (raw_storage, read_ahead, Some(storage), f)
+        (read_ahead, Some(storage), f)
     };
     let pending = with_parsed(
         &f,
@@ -1564,7 +1578,7 @@ fn nc_disk_elem(dtype: &NcType) -> Option<usize> {
 /// The reader of the windows of a variable of a local file.
 pub(crate) struct NcWindow {
     file: std::sync::Arc<NcFile>,
-    raw_storage: std::sync::Arc<hdf5_reader::storage::FileStorage>,
+    raw_storage: hdf5_reader::storage::DynStorage,
     read_ahead: std::sync::Arc<ReadAheadStorage>,
     classic_read_ahead: bool,
     path: std::path::PathBuf,

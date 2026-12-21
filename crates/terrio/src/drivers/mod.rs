@@ -383,9 +383,10 @@ pub(crate) fn open_subdataset(path: &str) -> Option<Result<RasterDataset>> {
 
 /// Opens a netCDF variable or an HDF5 dataset to be read by window: a window is read from the
 /// chunks (or the rows of a contiguous variable) it covers alone. A subdataset name
-/// (`NETCDF:"file.nc":variable`, `HDF5:"file.h5"://dataset`, whose file, if remote, is downloaded
-/// whole once for the native path; an eligible GDAL fallback may fetch it again), or the name of a
-/// local file with a netCDF or HDF5 extension (its first variable or dataset).
+/// (`NETCDF:"file.nc":variable`, `HDF5:"file.h5"://dataset`, whose file, if remote and showing
+/// netCDF or HDF5, is read in place by range requests, else downloaded whole once for the native
+/// path; an eligible GDAL fallback may fetch it again), or the name of a local or remote file with
+/// a netCDF or HDF5 extension (its first variable or dataset).
 ///
 /// Returns `None` for other paths and when an ordinary local window probe fails, delegating to the
 /// caller's whole-read path (and any optional GDAL fallback). Returns `Some` for remote selectors
@@ -408,7 +409,10 @@ pub(crate) fn open_lazy_netcdf_hdf5(path: &str) -> Option<Result<crate::LazyRast
             Some(RasterDriver::NetCDF) => Kind::NetCdf,
             _ => return None,
         };
-        if !Path::new(path).is_file() {
+        // A local file, or a remote one (read in place, by range).
+        if !Path::new(path).is_file()
+            && !matches!(crate::vfs::Location::parse(path), crate::vfs::Location::Url(_) | crate::vfs::Location::S3 { .. })
+        {
             return None;
         }
         (kind, path.to_string(), None)
@@ -418,53 +422,71 @@ pub(crate) fn open_lazy_netcdf_hdf5(path: &str) -> Option<Result<crate::LazyRast
     // when built) and its errors apply. A remote file, downloaded for this open, is not downloaded
     // again for that: the whole read of the copy gives the result.
     let remote = !matches!(crate::vfs::Location::parse(&file), crate::vfs::Location::Local(_));
-    let local = match crate::vfs::resolve(&file) {
-        Ok(local) => std::sync::Arc::new(local),
-        Err(e) if remote => return Some(whole_fallback(path, Err(e))),
-        Err(_) => return None,
-    };
     let driver = if matches!(kind, Kind::Hdf5) { RasterDriver::HDF5 } else { RasterDriver::NetCDF };
-    let p = local.path().to_path_buf();
     enum LazyAttempt {
         Opened(crate::LazyRaster),
         WholeFailed(crate::Error),
         Fallback,
     }
+    // What an open for windows gives; `$pam` is the path of the local file whose sidecar applies.
+    macro_rules! attempt {
+        ($driver:ident, $opened:expr, $pam:expr) => {
+            match $opened {
+                Ok($driver::Opened::Window(mut ds, mut w)) => {
+                    if let Some(pam) = $pam.and_then(|p: &Path| nodata::apply_pam(&p.to_string_lossy(), &mut ds)) {
+                        w.add_input(pam.to_string_lossy().into_owned());
+                    }
+                    LazyAttempt::Opened(crate::LazyRaster::from_source(*ds, w))
+                }
+                Ok($driver::Opened::Whole(mut ds)) => {
+                    $pam.and_then(|p: &Path| nodata::apply_pam(&p.to_string_lossy(), &mut ds));
+                    LazyAttempt::Opened((*ds).into())
+                }
+                Ok($driver::Opened::WholeFailed(e)) => LazyAttempt::WholeFailed(e),
+                Err(e) if e.is_resource_refusal() => LazyAttempt::WholeFailed(e),
+                Err(_) => LazyAttempt::Fallback,
+            }
+        };
+    }
+    // A remote file is read in place, by range requests (as `open_multidim` reads one), instead of
+    // downloaded whole: the open and a window fetch only the bytes they need. Only a file whose
+    // first bytes show netCDF or HDF5 is; any other, or one this does not open, is refused or
+    // downloaded and read as before.
+    #[cfg(remote)]
+    if let Some(remote_file) = crate::vfs::Location::parse(&file).remote()
+        && driver.ensure_built().is_ok()
+        && let Ok((head, _)) = crate::http::head_and_len(&remote_file, 16384)
+        && (head.starts_with(b"CDF") || crate::formats::shows_hdf5(&head))
+        && let Ok(storage) = crate::multidim::netcdf::remote_storage(&remote_file, true)
+    {
+        let named = Path::new(&file);
+        let keep = Box::new(());
+        match match kind {
+            Kind::Hdf5 => attempt!(
+                hdf5,
+                hdf5::open_storage(storage, named).and_then(|f| hdf5::open_lazy_file(f, named, &file, selected.as_deref(), true, keep)),
+                None::<&Path>
+            ),
+            Kind::NetCdf => attempt!(netcdf, netcdf::open_lazy_storage(storage, named, &file, selected.as_deref(), keep), None::<&Path>),
+        } {
+            LazyAttempt::Opened(raster) => return Some(Ok(raster)),
+            LazyAttempt::WholeFailed(e) => return Some(whole_fallback(path, Err(e))),
+            LazyAttempt::Fallback => {}
+        }
+    }
+    let local = match crate::vfs::resolve(&file) {
+        Ok(local) => std::sync::Arc::new(local),
+        Err(e) if remote => return Some(whole_fallback(path, Err(e))),
+        Err(_) => return None,
+    };
+    let p = local.path().to_path_buf();
     let attempt = match driver.ensure_built() {
         Err(_) => LazyAttempt::Fallback,
         Ok(()) => {
             let keep = Box::new(std::sync::Arc::clone(&local));
             match kind {
-                Kind::Hdf5 => match hdf5::open_lazy(&p, &file, selected.as_deref(), keep) {
-                    Ok(hdf5::Opened::Window(mut ds, mut w)) => {
-                        if let Some(pam) = nodata::apply_pam(&p.to_string_lossy(), &mut ds) {
-                            w.add_input(pam.to_string_lossy().into_owned());
-                        }
-                        LazyAttempt::Opened(crate::LazyRaster::from_source(*ds, w))
-                    }
-                    Ok(hdf5::Opened::Whole(mut ds)) => {
-                        nodata::apply_pam(&p.to_string_lossy(), &mut ds);
-                        LazyAttempt::Opened((*ds).into())
-                    }
-                    Ok(hdf5::Opened::WholeFailed(e)) => LazyAttempt::WholeFailed(e),
-                    Err(e) if e.is_resource_refusal() => LazyAttempt::WholeFailed(e),
-                    Err(_) => LazyAttempt::Fallback,
-                },
-                Kind::NetCdf => match netcdf::open_lazy(&p, &file, selected.as_deref(), keep) {
-                    Ok(netcdf::Opened::Window(mut ds, mut w)) => {
-                        if let Some(pam) = nodata::apply_pam(&p.to_string_lossy(), &mut ds) {
-                            w.add_input(pam.to_string_lossy().into_owned());
-                        }
-                        LazyAttempt::Opened(crate::LazyRaster::from_source(*ds, w))
-                    }
-                    Ok(netcdf::Opened::Whole(mut ds)) => {
-                        nodata::apply_pam(&p.to_string_lossy(), &mut ds);
-                        LazyAttempt::Opened((*ds).into())
-                    }
-                    Ok(netcdf::Opened::WholeFailed(e)) => LazyAttempt::WholeFailed(e),
-                    Err(e) if e.is_resource_refusal() => LazyAttempt::WholeFailed(e),
-                    Err(_) => LazyAttempt::Fallback,
-                },
+                Kind::Hdf5 => attempt!(hdf5, hdf5::open_lazy(&p, &file, selected.as_deref(), keep), Some(p.as_path())),
+                Kind::NetCdf => attempt!(netcdf, netcdf::open_lazy(&p, &file, selected.as_deref(), keep), Some(p.as_path())),
             }
         }
     };
@@ -1041,5 +1063,108 @@ mod webp_disabled_tests {
         let out = dir.path().join("out.webp");
         disabled(crate::write_raster(&raster, out.to_str().unwrap(), &Default::default()).unwrap_err());
         assert!(!out.exists());
+    }
+}
+
+/// A netCDF variable or an HDF5 dataset of a remote file is read in place: the open and a window
+/// fetch the ranges they need, not the file, and give the values of the same file on disk.
+#[cfg(all(test, feature = "netcdf-hdf5", remote))]
+mod remote_range_tests {
+    use crate::raster::RasterData;
+    use crate::{DataType, LazyRaster, RasterConfig, RasterDataset, RasterWriteOptions, Window, WindowOptions};
+
+    #[test]
+    fn a_remote_netcdf_or_hdf5_variable_is_read_by_range() {
+        let _serial = crate::http::cache_test_guard();
+        let size = 2048;
+        let cfg = RasterConfig {
+            cols: size,
+            rows: size,
+            bands: 1,
+            cell_size: 10.0,
+            x_min: 500_000.0,
+            y_min: 4_000_000.0,
+            nodata: -9999.0,
+            data_type: DataType::F32,
+            crs: crate::crs::SpatialRef::from_epsg(32631).unwrap().to_crs_info(),
+            ..Default::default()
+        };
+        // Values that deflate does not shrink to nothing.
+        let values = (0..size * size).map(|i| ((i as u64 * 2_654_435_761) >> 7) as f64 % 1000.0).collect();
+        let ds = RasterDataset::new(crate::Raster::from_data_native(cfg, RasterData::from_f64_vec(DataType::F32, values)).unwrap(), false);
+        let dir = tempfile::tempdir().unwrap();
+        let window = Window { x: 100, y: 200, width: 64, height: 4 };
+        // Classic, contiguous netCDF-4 and chunked, deflated netCDF-4: each also named as HDF5.
+        for (name, format, compression) in [("classic", "NC", None), ("contiguous", "NC4", None), ("chunked", "NC4C", Some("DEFLATE"))] {
+            let path = dir.path().join(format!("{name}.nc")).to_str().unwrap().to_string();
+            let options = RasterWriteOptions {
+                driver: Some(crate::formats::RasterDriver::NetCDF),
+                compression: compression.map(Into::into),
+                creation_options: vec![("FORMAT".into(), format.into())],
+                ..Default::default()
+            };
+            crate::write_raster_dataset(&ds, &path, &options).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let file_size = bytes.len();
+            let variable = crate::drivers::netcdf::data_variable_paths(std::path::Path::new(&path)).unwrap().remove(0);
+            let (base, seen) = crate::http::test_server(bytes);
+            let fetched = || {
+                std::mem::take(&mut *seen.lock().unwrap())
+                    .iter()
+                    .map(|r| {
+                        let (a, b) = r.as_deref().expect("a range request").strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+                        b.parse::<usize>().unwrap().min(file_size - 1) + 1 - a.parse::<usize>().unwrap()
+                    })
+                    .sum::<usize>()
+            };
+            let h5 = format != "NC";
+            for (driver, url) in [("NETCDF", format!("{base}/{name}.nc")), ("HDF5", format!("{base}/{name}.h5"))] {
+                if driver == "HDF5" && !h5 {
+                    continue;
+                }
+                let selector =
+                    |u: &str| if driver == "HDF5" { format!("HDF5:\"{u}\"://{variable}") } else { format!("NETCDF:\"{u}\":{variable}") };
+                let local = if driver == "HDF5" {
+                    let copy = dir.path().join(format!("{name}.h5")).to_str().unwrap().to_string();
+                    std::fs::copy(&path, &copy).unwrap();
+                    copy
+                } else {
+                    path.clone()
+                };
+                // The variable named, and the file alone (its first variable).
+                for (local, url) in [(selector(&local), selector(&url)), (local.clone(), url.clone())] {
+                    let want = LazyRaster::open(&local).unwrap().read_window(window, &WindowOptions::default()).unwrap();
+                    fetched();
+                    let mut got = LazyRaster::open(&url).unwrap();
+                    let opened = fetched();
+                    let read = got.read_window(window, &WindowOptions::default()).unwrap();
+                    let windowed = fetched();
+                    assert_eq!(read.raster.data.to_f64_vec(), want.raster.data.to_f64_vec(), "{url}");
+                    assert_eq!((read.geo_transform(), read.nodata()), (want.geo_transform(), want.nodata()), "{url}");
+                    assert!(
+                        opened + windowed < file_size / 2,
+                        "{url}: the open fetched {opened} and a window {windowed} bytes of a {file_size}-byte file"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A remote file named for netCDF or HDF5 whose first bytes show another format is refused after
+    /// them, as before: one request of at most 16 KiB, not a search for a superblock by range.
+    #[test]
+    fn a_misnamed_remote_file_is_refused_after_its_first_bytes() {
+        let _serial = crate::http::cache_test_guard();
+        let doc = format!(r#"{{"type":"FeatureCollection","features":[{{"properties":{{"s":"{}"}}}}]}}"#, "x".repeat(4 << 20));
+        let (base, seen) = crate::http::test_server(doc.into_bytes());
+        for name in ["x.nc", "x.h5", "NETCDF:\"{base}/x.nc\":a", "HDF5:\"{base}/x.h5\"://a"] {
+            let url = if name.contains(':') { name.replace("{base}", &base) } else { format!("{base}/{name}") };
+            let Err(refusal) = LazyRaster::open(&url) else { panic!("{url}: opened") };
+            let message = refusal.to_string();
+            assert!(message.contains("not recognized as being in a supported file format"), "{url}: {message}");
+            let requests = std::mem::take(&mut *seen.lock().unwrap());
+            assert!(requests.len() <= 1, "{url}: {requests:?}");
+            assert!(requests.iter().flatten().all(|r| r == "bytes=0-16383"), "{url}: {requests:?}");
+        }
     }
 }

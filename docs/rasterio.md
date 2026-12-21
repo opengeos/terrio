@@ -46,10 +46,11 @@ It needs only NumPy and [affine](https://github.com/rasterio/affine) (installed 
   also open as window sources, while formats
   without a lazy window reader (such as ASCII grids, GeoPackage gridded coverages, remote PNG/JPEG,
   interlaced PNG and CMYK/YCCK JPEG) are read whole when opened. A numeric netCDF variable or HDF5
-  dataset named by a local file with a recognized netCDF or HDF5 extension (extensionless files
-  open by content and decode whole) or by an explicit `NETCDF:`/`HDF5:` subdataset name (a remote
-  file is downloaded once per open; with GDAL built, eligible failures fall back to GDAL, which
-  downloads it again, while resource refusals are terminal) is read by window, from the chunks or
+  dataset named by a local or remote file with a recognized netCDF or HDF5 extension (extensionless
+  files open by content and decode whole) or by an explicit `NETCDF:`/`HDF5:` subdataset name (a
+  remote file is read by range requests; one the window reader does not open is downloaded once per
+  open; with GDAL built, eligible failures fall back to GDAL, which downloads it again, while
+  resource refusals are terminal) is read by window, from the chunks or
   rows a window covers, except that VRT and STAC sources opened under an eager budget skip the
   window opener and decode eligible variables whole, a full-extent all-bands natural-order window
   uses the whole decoder, user-block files opened through the HDF5 driver on targets other than
