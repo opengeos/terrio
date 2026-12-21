@@ -3,13 +3,16 @@
 
 //! Arrow C Data Stream (`FFI_ArrowArrayStream`) and Arrow IPC bridge over `terrio::arrow`.
 
-use arrow_array::RecordBatchIterator;
-use arrow_array::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
+use arrow_array::cast::AsArray;
+use arrow_array::ffi_stream::{ArrayStreamReader, FFI_ArrowArrayStream};
+use arrow_array::{Array, ArrayReader, RecordBatch, RecordBatchIterator, RecordBatchOptions};
 use savvy::{OwnedRawSexp, RawSexp, Sexp, savvy};
+use std::sync::Arc;
+use terrio::FieldValue;
+use terrio::arrow::arrow_schema::{DataType, Schema};
 use terrio::arrow::{ArrowWriteOptions, CoordinateLayout, GeometryEncoding, from_ipc, layer_from_arrow, layer_to_arrow, to_ipc_stream};
-use terrio::formats::VectorDriver;
-
 use terrio::crs::SpatialRef;
+use terrio::formats::VectorDriver;
 
 use crate::adapter::to_err;
 use crate::vect::TrVect;
@@ -93,13 +96,47 @@ pub fn tr_vect_to_arrow_ipc_impl(
 #[savvy]
 pub fn tr_vect_from_arrow_stream_impl(stream_xptr: Sexp, layer_name: &str, crs: &str) -> savvy::Result<TrVect> {
     let srs_opt = parse_literal_srs_opt(crs)?;
-    let ptr = check_stream_ptr(stream_xptr)?;
-    // SAFETY: `ptr` points to a valid `FFI_ArrowArrayStream`; `from_raw` takes ownership and marks the source released.
-    let reader = unsafe { RecordBatchStreamReader::from_raw(ptr.cast::<FFI_ArrowArrayStream>()) }.map_err(to_err)?;
-    let schema = arrow_array::RecordBatchReader::schema(&reader);
-    let batches = reader.collect::<Result<Vec<_>, _>>().map_err(to_err)?;
+    let ptr = check_stream_ptr(stream_xptr)?.cast::<FFI_ArrowArrayStream>();
+    // SAFETY: `ptr` points to an `FFI_ArrowArrayStream`; verify callbacks are present before
+    // `ArrayStreamReader::from_raw` takes ownership and marks the source stream released.
+    let raw_ref = unsafe { &*ptr };
+    if raw_ref.get_schema().is_none() || raw_ref.get_next().is_none() {
+        return Err(savvy::Error::new("Arrow array stream has already been released or is invalid"));
+    }
+    let reader = unsafe { ArrayStreamReader::from_raw(ptr) }.map_err(to_err)?;
+    let top_field = reader.field().clone();
+    let DataType::Struct(fields) = top_field.data_type() else {
+        return Err(savvy::Error::new("Arrow stream top-level type must be a Struct"));
+    };
+    let schema = Arc::new(Schema::new(fields.clone()).with_metadata(top_field.metadata().clone()));
+    let mut batches = Vec::new();
+    let mut root_null_rows = Vec::new();
+    let mut row_offset = 0usize;
+    for item in reader {
+        let arr = item.map_err(to_err)?;
+        let len = arr.len();
+        let struct_arr = arr.as_struct().clone();
+        if struct_arr.null_count() > 0 {
+            for r in 0..len {
+                if struct_arr.is_null(r) {
+                    root_null_rows.push(row_offset + r);
+                }
+            }
+        }
+        let (_, columns, _) = struct_arr.into_parts();
+        let batch = RecordBatch::try_new_with_options(schema.clone(), columns, &RecordBatchOptions::new().with_row_count(Some(len)))
+            .map_err(to_err)?;
+        batches.push(batch);
+        row_offset += len;
+    }
     let name = if layer_name.is_empty() { "layer" } else { layer_name };
     let mut layer = layer_from_arrow(&schema, &batches, name).map_err(to_err)?;
+    for idx in root_null_rows {
+        if let Some(feat) = layer.features.get_mut(idx) {
+            feat.geometry = None;
+            feat.attributes.fill(FieldValue::Null);
+        }
+    }
     if let Some(srs) = srs_opt {
         srs.apply_to_layer(&mut layer);
     }
