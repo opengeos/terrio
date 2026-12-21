@@ -365,6 +365,21 @@ fn ring_orientation_does_not_matter() {
 }
 
 #[test]
+fn a_ring_whose_area_cancels_to_zero_still_covers() {
+    // Measured from its first point, far away, this triangle's area rounds to 0, which made the
+    // ring look empty; its orientation comes from a robust predicate instead.
+    let far = [(-1e8, 1e8), (0.0, -1.0), (1.0, -2.0), (-1e8, 1e8)];
+    let near = [(0.0, -1.0), (1.0, -2.0), (-1e8, 1e8), (0.0, -1.0)];
+    let to_geo = |p: &[(f64, f64)]| p.iter().map(|&(x, y)| geo::Coord { x, y }).collect::<Vec<_>>();
+    assert_eq!(super::signed_area(&to_geo(&far)), 0.0);
+    assert!(super::signed_area(&to_geo(&near)) != 0.0);
+    let a = dense(&Geometry::polygon(ring(&far), vec![]), 0, 0, 2, 3);
+    let b = dense(&Geometry::polygon(ring(&near), vec![]), 0, 0, 2, 3);
+    assert!(a.iter().sum::<f64>() > 0.0);
+    assert_eq!(a, b);
+}
+
+#[test]
 fn grid_aligned_edges_and_vertices() {
     let shapes: Vec<Vec<(f64, f64)>> = vec![
         // On cell boundaries: every weight is exactly 0 or 1.

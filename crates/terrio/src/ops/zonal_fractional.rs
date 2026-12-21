@@ -8,6 +8,8 @@
 //! every cell right of it (a running sum, as scanline font rasterizers accumulate coverage).
 //! A row costs its crossing edges plus the cells they touch, never the whole bounding box.
 use crate::Geometry;
+use geo::Winding;
+use geo::algorithm::winding_order::WindingOrder;
 
 /// A ring edge `a` to `b` (in ring order) that crosses rows `first..end` of the window, with the
 /// sign turning its ring's signed area into coverage: + for an exterior ring, - for a hole,
@@ -48,11 +50,16 @@ pub(super) fn coverage(
     let mut edges = Vec::new();
     for p in &polygons {
         for (k, ring) in std::iter::once(p.exterior()).chain(p.interiors()).enumerate() {
-            let area = signed_area(&ring.0);
-            if area == 0.0 {
-                continue;
-            }
-            let sign = if (area > 0.0) == (k == 0) { 1.0 } else { -1.0 };
+            // Orientation from a robust predicate at the ring's least vertex: a floating-point
+            // area can cancel to zero for a nonempty ring far from its first point.
+            let ccw = match ring.winding_order() {
+                Some(order) => order == WindingOrder::CounterClockwise,
+                None => match signed_area(&ring.0) {
+                    0.0 => continue,
+                    area => area > 0.0,
+                },
+            };
+            let sign = if ccw == (k == 0) { 1.0 } else { -1.0 };
             for line in ring.lines() {
                 let (a, b) = ([line.start.x, line.start.y], [line.end.x, line.end.y]);
                 // Edges right of the window cover none of it.

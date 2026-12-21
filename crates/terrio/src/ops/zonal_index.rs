@@ -90,7 +90,10 @@ pub(super) fn build(layer: &Layer, grid: &GridKey, all_touched: bool, fractional
         |transform, &i| -> Result<Option<Zone>> {
             let transform = transform.as_ref().map_err(|e| Error::Crs(e.to_string()))?.as_ref();
             let f = &layer.features[i];
-            zone(f, i, grid, &inv, transform, all_touched, fractional).map_err(|e| Error::InvalidArgument(format!("zone {}: {e}", f.fid)))
+            zone(f, i, grid, &inv, transform, all_touched, fractional).map_err(|e| match e {
+                Error::ResourceLimit(m) => Error::ResourceLimit(format!("zone {}: {m}", f.fid)),
+                e => Error::InvalidArgument(format!("zone {}: {e}", f.fid)),
+            })
         },
     );
     let mut zones: Vec<Zone> = zones.into_iter().filter_map(Result::transpose).collect::<Result<_>>()?;
@@ -153,8 +156,8 @@ fn zone_spans(
     all_touched: bool,
     fractional: bool,
 ) -> Result<Vec<Span>> {
-    // Spans come straight from scanlines: memory follows the zone's boundary and spans, not
-    // its bounding box.
+    // Spans come straight from scanlines: memory follows the zone's boundary and spans (and,
+    // for fractional coverage, one row of the window), not its bounding box's area.
     let mut spans = Spans::default();
     if fractional {
         #[cfg(feature = "vector-ops")]
@@ -163,43 +166,19 @@ fn zone_spans(
         return Err(Error::disabled("vector-ops"));
     } else {
         let gt = [col as f64, 1.0, 0.0, -(row as f64), 0.0, -1.0];
+        // Runs come row by row, overlapping and adjacent runs of a row merged, as the pixels
+        // of a mask would.
         let runs = super::super::rasterize::burned_runs(geometry, gt, (cols, rows), all_touched)?;
-        // Runs by row (a counting sort), then by column within a row: a boundary touched pixel by
-        // pixel gives many runs, in the order of its edges, but few to a row.
-        let mut starts = vec![0usize; rows + 1];
-        for &(r, ..) in &runs {
-            starts[r as usize + 1] += 1;
-        }
-        for r in 0..rows {
-            starts[r + 1] += starts[r];
-        }
-        let mut next = starts.clone();
-        let mut by_row = vec![(0u32, 0u32); runs.len()];
-        for &(r, first, last) in &runs {
-            by_row[next[r as usize]] = (first, last);
-            next[r as usize] += 1;
-        }
-        // Overlapping and adjacent runs of a row merge, as the pixels of a mask would.
-        for (r, bounds) in starts.windows(2).enumerate() {
-            let line = &mut by_row[bounds[0]..bounds[1]];
-            line.sort_unstable();
-            let mut end: Option<u32> = None;
-            for &(first, last) in &*line {
-                let start = match end {
-                    Some(end) if first <= end => {
-                        if last < end {
-                            continue;
-                        }
-                        end
-                    }
-                    _ => first,
-                };
-                spans.push(row + r, col + start as usize, (last + 1 - start) as usize, 1.0);
-                end = Some(last + 1);
-            }
+        spans.0.try_reserve_exact(runs.len()).map_err(|_| too_many_spans(runs.len()))?;
+        for (r, first, last) in runs {
+            spans.push(row + r as usize, col + first as usize, (last + 1 - first) as usize, 1.0);
         }
     }
     Ok(spans.0)
+}
+
+fn too_many_spans(n: usize) -> Error {
+    Error::ResourceLimit(format!("{n} spans are too many for a zone"))
 }
 
 /// Row-major spans, built in order: runs of full coverage merged, each partial cell alone.
@@ -217,7 +196,7 @@ impl Spans {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "vector-ops"))]
 #[path = "zonal_index_tests.rs"]
 mod index_tests;
 

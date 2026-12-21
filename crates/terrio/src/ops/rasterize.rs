@@ -381,7 +381,7 @@ pub(crate) fn burned_runs(
     let bands = crate::par::map_range_coarse(rows.div_ceil(band_rows), |i| {
         let row0 = i * band_rows;
         let nrows = band_rows.min(rows - row0);
-        let mut sink = RunSink { row0, rows: nrows, cols, runs: Vec::new() };
+        let mut sink = RunSink { row0, rows: nrows, cols, runs: Vec::new(), merged: 0, failed: false };
         for (_, s) in shapes.iter().filter(|(_, s)| s.touches(row0, nrows)) {
             let p = &s.parts;
             match s.geom_type {
@@ -398,17 +398,61 @@ pub(crate) fn burned_runs(
                 }
             }
         }
-        sink.runs
+        sink.merge();
+        (!sink.failed).then_some(sink.runs)
     });
-    Ok(bands.concat())
+    // Each band's runs are sorted and merged, and the bands follow each other down the rows.
+    let too_many = || Error::ResourceLimit("the runs of a geometry are too many to hold".into());
+    let mut total = 0usize;
+    for band in &bands {
+        total += band.as_ref().ok_or_else(too_many)?.len();
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(total).map_err(|_| too_many())?;
+    for band in bands.into_iter().flatten() {
+        out.extend(band);
+    }
+    Ok(out)
 }
 
-/// Records what a replace-mode [`Burner`] of one band would write, as runs of pixels.
+/// Records what a replace-mode [`Burner`] of one band would write, as runs of pixels: `(row,
+/// first, last)`, sorted and merged by [`RunSink::merge`].
+///
+/// Overlapping parts burn the same pixels more than once. Runs merge whenever they have doubled
+/// since the last merge, so the runs held stay within a small multiple of the distinct runs
+/// (at most one a pixel, as a mask would hold). A run that cannot be stored sets `failed`
+/// instead of aborting the process.
 struct RunSink {
     row0: usize,
     rows: usize,
     cols: usize,
     runs: Vec<(u32, u32, u32)>,
+    /// How many runs the last merge left.
+    merged: usize,
+    failed: bool,
+}
+
+impl RunSink {
+    /// Sorts the runs and merges the overlapping and adjacent runs of each row, in place.
+    fn merge(&mut self) {
+        let runs = &mut self.runs;
+        runs.sort_unstable();
+        let mut kept = 0;
+        for i in 0..runs.len() {
+            let (row, first, last) = runs[i];
+            if kept > 0 {
+                let prev = &mut runs[kept - 1];
+                if prev.0 == row && first <= prev.2 + 1 {
+                    prev.2 = prev.2.max(last);
+                    continue;
+                }
+            }
+            runs[kept] = (row, first, last);
+            kept += 1;
+        }
+        runs.truncate(kept);
+        self.merged = kept;
+    }
 }
 
 impl ScanlineSink for RunSink {
@@ -427,6 +471,19 @@ impl ScanlineSink for RunSink {
     fn scanline(&mut self, y: i32, x_start: i32, x_end: i32) {
         let (x_start, x_end) = (x_start.max(0), x_end.min(self.cols as i32 - 1));
         if x_start <= x_end && usize::try_from(y).is_ok_and(|y| y >= self.row0 && y < self.row0 + self.rows) {
+            if self.failed {
+                return;
+            }
+            if self.runs.len() == self.runs.capacity() {
+                // Merging first can make room; growing is the fallback.
+                if self.runs.len() >= 2 * self.merged.max(1024) {
+                    self.merge();
+                }
+                if self.runs.len() == self.runs.capacity() && self.runs.try_reserve(1).is_err() {
+                    self.failed = true;
+                    return;
+                }
+            }
             self.runs.push((y as u32, x_start as u32, x_end as u32));
         }
     }
@@ -1770,6 +1827,10 @@ mod tests {
                         dense[r as usize * cols + first as usize..=r as usize * cols + last as usize].fill(1);
                     }
                     assert_eq!(dense, expected, "{:?} (all_touched {all_touched})", g.geom_type());
+                    // Sorted, and merged: no two runs of a row overlap or touch.
+                    for w in runs.windows(2) {
+                        assert!(w[0].0 < w[1].0 || w[0].2 + 1 < w[1].1, "runs {:?} not merged", w);
+                    }
                     let mut one = crate::par::with_thread_limit(1, || burned_runs(g, gt, (cols, rows), all_touched)).unwrap();
                     runs.sort_unstable();
                     one.sort_unstable();
@@ -1780,5 +1841,25 @@ mod tests {
         let g = Geometry::point(1.0, 1.0);
         assert!(burned_runs(&g, [0.0, 1.0, 0.0, 0.0, 0.0, -1.0], (i32::MAX as usize + 1, 1), false).is_err());
         assert!(burned_runs(&g, [0.0, 1.0, 0.0, 0.0, 0.0, -1.0], (1, i32::MAX as usize + 1), false).is_err());
+    }
+
+    #[test]
+    fn burned_runs_of_overlapping_parts_stay_as_few_as_one_part() {
+        // Many copies of one polygon burn the same pixels again and again: the runs held are
+        // merged as they grow, and the result is the one polygon's runs.
+        let gt = [0.0, 1.0, 0.0, 0.0, 0.0, -1.0];
+        let (cols, rows) = (300, 300);
+        let square = vec![
+            Coord::xy(10.5, -10.5),
+            Coord::xy(250.5, -10.5),
+            Coord::xy(250.5, -280.5),
+            Coord::xy(10.5, -280.5),
+            Coord::xy(10.5, -10.5),
+        ];
+        let one = burned_runs(&Geometry::polygon(square.clone(), vec![]), gt, (cols, rows), true).unwrap();
+        let many = Geometry::multi_polygon(vec![(square, vec![]); 2_000]);
+        let runs = burned_runs(&many, gt, (cols, rows), true).unwrap();
+        assert_eq!(runs, one);
+        assert!(!one.is_empty() && one.len() <= rows);
     }
 }

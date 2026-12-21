@@ -739,6 +739,7 @@ fn fractional_zones_ending_on_a_column_boundary_ignore_the_next_pixel() {
     }
 }
 
+#[cfg(feature = "vector-ops")]
 #[test]
 fn fractional_zonal_triangle_holes_and_rotated_grids() {
     let mut r = raster(2, 1, 1, &[10., 30.], None);
