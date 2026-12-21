@@ -36,9 +36,10 @@ crs-fallback = ["terrio/crs-fallback"]
 vector-ops = ["terrio/vector-ops"]
 
 [dependencies]
+arrow-array = { version = "60", features = ["ffi"] }
 savvy = "0.11.0"
 serde_json = "1"
-terrio = { path = "../../../crates/terrio", default-features = false }
+terrio = { path = "../../../crates/terrio", default-features = false, features = ["parquet"] }
 
 [profile.release]
 panic = "unwind"

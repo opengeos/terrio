@@ -31,14 +31,18 @@ preserving in-session CRS and band-name overrides) and a \code{terrio_vect} into
 \code{terra::SpatVector}. \code{as_sf()} is an S3 generic converting a \code{terrio_vect}
 into an \code{sf::sf} data frame via WKB. \code{as_terrio()} converts \code{SpatRaster},
 \code{SpatVector}, \code{sf}, \code{sfc}, 'wk' vectors (\code{wk::wkb()}, \code{wk::wkt()},
-\code{wk::xy()}, ...), matrices, arrays, or file paths into \code{terrio_rast} /
-\code{terrio_vect}.
+\code{wk::xy()}, ...), \code{nanoarrow_array_stream}, matrices, arrays, or file paths into
+\code{terrio_rast} / \code{terrio_vect}.
 }
 \details{
 When 'wk' is installed, a \code{terrio_vect} is also a 'wk' handleable:
 \code{wk::as_wkb()}, \code{wk::wk_crs()} and every function built on \code{wk::wk_handle()}
 accept it. A feature without a geometry becomes a missing ('NULL') 'wk'
 geometry, and back.
+
+When 'nanoarrow' is installed, \code{terrio_vect} also implements
+\code{nanoarrow::as_nanoarrow_array_stream()} and
+\code{nanoarrow::infer_nanoarrow_schema()}.
 }
 \examples{
 r <- tr_raster(matrix(1:12, 3, 4, byrow = TRUE),

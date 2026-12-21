@@ -4,6 +4,7 @@
 //! R bindings for pure-Rust `terrio` via `savvy`.
 
 mod adapter;
+mod arrow;
 mod ops;
 mod rast;
 mod vect;
@@ -76,11 +77,12 @@ pub fn tr_threads_impl(n: i32) -> savvy::Result<Sexp> {
     Ok(out.into())
 }
 
-const EXTPTRSXP_TAG: c_int = 22;
+pub(crate) const EXTPTRSXP_TAG: c_int = 22;
 
 unsafe extern "C" {
-    fn TYPEOF(x: savvy::ffi::SEXP) -> c_int;
-    fn R_ExternalPtrAddr(s: savvy::ffi::SEXP) -> *mut c_void;
+    pub(crate) fn TYPEOF(x: savvy::ffi::SEXP) -> c_int;
+    pub(crate) fn R_ExternalPtrAddr(s: savvy::ffi::SEXP) -> *mut c_void;
+    pub(crate) fn Rf_inherits(s: savvy::ffi::SEXP, name: *const std::ffi::c_char) -> c_int;
 }
 
 // Fast check whether an external pointer SEXP is NULL (e.g. after `readRDS()`).

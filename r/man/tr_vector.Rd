@@ -19,7 +19,8 @@ tr_vector(
 \arguments{
 \item{x}{A file path, WKT/GeoJSON text string, \code{raw} byte
 vector, \code{data.frame} / \code{matrix} of \verb{(x, y)} coordinates, \code{sf}/\code{sfc},
-'wk' vector (\code{wk::wkb()}, \code{wk::wkt()}, \code{wk::xy()}, ...), or \code{SpatVector}.}
+'wk' vector (\code{wk::wkb()}, \code{wk::wkt()}, \code{wk::xy()}, ...),
+\code{nanoarrow_array_stream}, or \code{SpatVector}.}
 
 \item{layer}{Optional layer name for multi-layer containers (\code{GeoPackage},
 \code{KML}, \code{PMTiles}).}
@@ -30,8 +31,9 @@ vector, \code{data.frame} / \code{matrix} of \verb{(x, y)} coordinates, \code{sf
 an error.}
 
 \item{crs}{Coordinate reference system string when constructing from text,
-WKB, or coordinates. For \code{sf}, \code{sfc}, 'wk' and \code{SpatVector} input it replaces
-the object's own CRS. It is an error for a file or raw bytes.}
+WKB, or coordinates. For \code{sf}, \code{sfc}, 'wk', \code{nanoarrow_array_stream}, and
+\code{SpatVector} input it replaces the object's own CRS. It is an error for a
+file or raw bytes.}
 
 \item{skip}{Number of initial features to skip (\code{0L} default).}
 
@@ -54,8 +56,9 @@ An object of class \code{"terrio_vect"}.
 \description{
 Opens vector datasets (\code{FlatGeobuf}, \code{GeoPackage}, \code{GeoJSON}, \code{GeoJSONSeq},
 \code{TopoJSON}, \code{Shapefile}, \code{KML}/\code{KMZ}, \code{GML}, \code{GPX}, \code{CSV}, \code{MapInfo},
-\code{CityJSON}, \code{PMTiles}, \code{MBTiles}), parses WKT/GeoJSON strings, or converts \code{sf} and
-coordinate \code{data.frame} objects.
+\code{CityJSON}, \code{PMTiles}, \code{MBTiles}, \code{Parquet} / \code{GeoParquet}), parses WKT/GeoJSON
+strings, or converts \code{sf}, \code{nanoarrow_array_stream}, and coordinate \code{data.frame}
+objects.
 }
 \examples{
 poly <- tr_vector("POLYGON ((-100 18, -98 18, -98 20, -100 20, -100 18))", crs = "EPSG:4326")
