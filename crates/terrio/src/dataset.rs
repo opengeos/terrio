@@ -2018,7 +2018,7 @@ fn wbvector_fallback_allowed() -> bool {
 
 /// Whether the option `key` is `YES` (or `TRUE`, `ON`, `1`), see [`crate::config`].
 fn option_enabled(key: &str) -> bool {
-    crate::config::get(key).is_some_and(|v| matches!(v.trim().to_ascii_uppercase().as_str(), "YES" | "TRUE" | "ON" | "1"))
+    crate::config::get(key).is_some_and(|v| crate::config::is_yes(v.trim()))
 }
 
 fn read_legacy_raster(path: &str, driver: RasterDriver, fallback_ascii: bool) -> Result<Raster> {
@@ -2423,12 +2423,17 @@ impl BigTiffPolicy {
     /// The policy of a `BIGTIFF` value, case-insensitive; `None` for other values (which GDAL
     /// warns about and reads as `YES`, unless they mean no).
     pub fn parse(value: &str) -> Option<Self> {
-        Some(match value.trim().to_ascii_uppercase().as_str() {
+        let value = value.trim();
+        Some(match value.to_ascii_uppercase().as_str() {
             "IF_NEEDED" => Self::IfNeeded,
             "IF_SAFER" => Self::IfSafer,
-            "YES" | "TRUE" | "ON" | "1" => Self::Yes,
-            "NO" | "FALSE" | "OFF" | "0" => Self::No,
-            _ => return None,
+            _ => {
+                if crate::config::parse_bool(value)? {
+                    Self::Yes
+                } else {
+                    Self::No
+                }
+            }
         })
     }
 
@@ -4543,6 +4548,36 @@ mod tests {
                 assert!(error.contains(shown) && !error.contains("FAKE-TOKEN"), "{entry}('{name}'): {error}");
             }
         }
+    }
+
+    #[test]
+    fn boolean_option_words_parse_as_gdal_words() {
+        use super::BigTiffPolicy::*;
+        // BIGTIFF: trimmed and case-insensitive; an unknown word is `None`.
+        for (value, policy) in [
+            (" if_needed ", Some(IfNeeded)),
+            ("IF_SAFER", Some(IfSafer)),
+            ("yes", Some(Yes)),
+            (" On ", Some(Yes)),
+            ("1", Some(Yes)),
+            ("TRUE", Some(Yes)),
+            ("no", Some(No)),
+            (" off", Some(No)),
+            ("0", Some(No)),
+            ("False", Some(No)),
+            ("", None),
+            ("maybe", None),
+            ("2", None),
+        ] {
+            assert_eq!(super::BigTiffPolicy::parse(value), policy, "BIGTIFF={value:?}");
+        }
+        // A fallback option: only a true word enables it, padded or not.
+        for (value, enabled) in [("YES", true), (" true ", true), ("On", true), ("1", true), ("NO", false), ("", false), ("maybe", false)] {
+            crate::config::with_options(&[("TERRIO_TEST_OPTION_ENABLED", value)], || {
+                assert_eq!(super::option_enabled("TERRIO_TEST_OPTION_ENABLED"), enabled, "{value:?}");
+            });
+        }
+        assert!(!super::option_enabled("TERRIO_TEST_OPTION_ENABLED"));
     }
 }
 

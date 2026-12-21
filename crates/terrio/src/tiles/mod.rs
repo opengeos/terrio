@@ -175,11 +175,7 @@ impl TileOpenOptions {
 }
 
 pub(crate) fn parse_bool(v: &str) -> Result<bool> {
-    match v.trim().to_ascii_uppercase().as_str() {
-        "YES" | "TRUE" | "ON" | "1" => Ok(true),
-        "NO" | "FALSE" | "OFF" | "0" => Ok(false),
-        _ => Err(Error::InvalidArgument(format!("invalid boolean '{v}'"))),
-    }
+    crate::config::parse_bool(v.trim()).ok_or_else(|| Error::InvalidArgument(format!("invalid boolean '{v}'")))
 }
 
 /// How rasters and vector layers are written as tiles: GDAL's creation options of the MBTiles,
@@ -302,5 +298,23 @@ pub(crate) fn archive_kind(path: &str) -> Option<ArchiveKind> {
         Some(ArchiveKind::MBTiles)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_bool_trims_and_refuses_unknown_words() {
+        for (value, expected) in
+            [("YES", true), (" true ", true), ("On", true), ("1", true), ("no", false), (" OFF", false), ("0", false), ("False", false)]
+        {
+            assert_eq!(parse_bool(value).unwrap(), expected, "{value:?}");
+        }
+        for value in ["", " ", "maybe", "2"] {
+            let err = parse_bool(value).unwrap_err().to_string();
+            assert!(err.contains(&format!("invalid boolean '{value}'")), "{err}");
+        }
     }
 }
