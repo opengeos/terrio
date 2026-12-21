@@ -2106,7 +2106,8 @@ fn warp(
 /// Returns:
 ///     Raster | None: The mosaic, in memory, or read lazily from `dst` when it is a lossless
 ///     `.tif` or `.tiff` GeoTIFF or COG written from paths (see `dst`), with the COG's overviews,
-///     which reads at a lower resolution use as on any COG opened; `None` when a `.vrt` was written.
+///     which reads at a lower resolution use as on any COG opened; `None` when a virtual mosaic
+///     (VRT) was written.
 #[pyfunction]
 #[pyo3(signature = (
     srcs, dst=None, *, resolution="average", tr=None, te=None, tap=false, separate=false, bands=None, nodata=None,
@@ -2171,7 +2172,7 @@ fn mosaic(
         let mut inputs = Vec::new();
         for item in raster_items(srcs)? {
             let Some(path) = raster_path(&item)? else {
-                return Err(invalid("a .vrt mosaic references its sources: give them as paths"));
+                return Err(invalid("a virtual mosaic references its sources: give them as paths"));
             };
             let source = crate::with_warnings(py, || terrio::open_raster_lazy_or_whole(&path))?;
             inputs.push((path, source.into_lazy().header()));

@@ -795,7 +795,22 @@ def test_mosaic_format_wins_over_the_extension_as_the_cli(tmp_path, fmt, ext):
     if is_vrt:
         with pytest.raises(terrio.InvalidArgumentError, match="VRT"):
             terrio.mosaic([str(src)], str(out), format=fmt, options={"X": "1"})
-    terrio.mosaic([str(src)], str(out), format=fmt)
+        result = terrio.mosaic([str(src)], str(out), format=fmt)
+        assert result is None
+    else:
+        result = terrio.mosaic([str(src)], str(out), format=fmt, options={"COMPRESS": "DEFLATE"})
+        assert result is not None
     head = out.read_bytes()[:16]
     assert head.startswith(b"<VRTDataset") == is_vrt
     assert (head[:2] in (b"II", b"MM")) != is_vrt
+
+
+def test_mosaic_unknown_format_and_in_memory_vrt_errors(tmp_path):
+    """Unknown format with `.vrt` errors; in-memory sources error for `format='VRT'`."""
+    raster = terrio.Raster.from_array(np.ones((16, 16), "uint8"), TRANSFORM, crs="EPSG:32610")
+    src = tmp_path / "s.tif"
+    terrio.translate(raster, str(src))
+    with pytest.raises(terrio.InvalidArgumentError, match="unknown raster format"):
+        terrio.mosaic([str(src)], str(tmp_path / "out.vrt"), format="NOPE")
+    with pytest.raises(terrio.InvalidArgumentError, match="virtual mosaic"):
+        terrio.mosaic([raster], str(tmp_path / "out.tif"), format="VRT")
