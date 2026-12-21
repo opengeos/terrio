@@ -528,7 +528,7 @@ mod tests {
 
     // Known difference from GDAL 3.13.3: with the vertex at (500255, 4439880) the triangle's edges
     // run exactly through pixel corners, and GDAL's warp-cutline burn keeps 183 pixels where its
-    // own `gdal_rasterize -at` and terrio's all-touched burner keep 182 (terrio's warp path: 181).
+    // own `gdal_rasterize -at` and terrio's all-touched burner keep 182, as terrio's raster-clip does.
     // The fixture moves that vertex to (500257, 4439881), where all agree.
     const TRIANGLE_UTM: &str = "POLYGON((500055 4439930,500257 4439881,500155 4439760,500055 4439930))";
     const TRIANGLE_WGS: &str =

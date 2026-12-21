@@ -218,7 +218,6 @@ impl ClipRegion {
     }
 }
 
-/// The polygons of an areal geometry; a collection contributes its areal members only.
 /// Whether a collection holds a member that is not areal (a point or a line).
 fn has_non_areal_member(g: &Geometry) -> bool {
     matches!(g, Geometry::GeometryCollection(gs) if gs.iter().any(|m| !is_areal(m) || has_non_areal_member(m)))

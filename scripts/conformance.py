@@ -5040,7 +5040,8 @@ def suite_raster_clip(ctx):
         suite.error = str(error) + ": " + tail(err or out)
         return suite
     if len(rows) != 39:
-        suite.error = f"expected {39} raster clip comparisons, got {len(rows)}"
+        suite.error = f"expected 39 raster clip comparisons, got {len(rows)}"
+        return suite
     statuses = {"identical": IDENTICAL, "expected rejection": EXPECTED_REJECTION, "not compared": NOT_COMPARED}
     for row in rows:
         suite.cases.append(Case("raster-clip", row["name"], statuses.get(row["status"], DIFFERS), row.get("detail", "")))

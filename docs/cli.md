@@ -1242,7 +1242,9 @@ RPC transformer when they have neither a geotransform nor GCPs, or with `--rpc` 
 for a source with RPCs, 5 more source pixels are read around each chunk, an RPC DEM makes the
 transformations exact (`--et 0`) and samples every edge point, and a GeoTIFF output is warped only
 where the source's footprint falls. `--wo SOURCE_EXTRA=n`, `--wo SAMPLE_STEPS=ALL` and
-`--wo SKIP_NOSOURCE=NO` set those warp options, and `--wo CUTLINE_ALL_TOUCHED=YES` keeps every pixel a `--cutline` touches (other warp options are ignored, with a warning). On ICEYE images with a Copernicus DEM, the output
+`--wo SKIP_NOSOURCE=NO` set those warp options, and `--wo CUTLINE_ALL_TOUCHED=YES` keeps
+every pixel a `--cutline` touches (other warp options are ignored, with a warning). On
+ICEYE images with a Copernicus DEM, the output
 grids and pixels follow `gdalwarp`. `--overview` (`--ovr`) selects `AUTO` (the default),
 `AUTO-n` (n levels finer), `NONE` (full resolution), or a stored level numbered from 0.
 The target grid is always planned from full-resolution metadata before choosing source
@@ -3640,7 +3642,8 @@ terrio raster-clip dem.tif clipped.tif --like counties.gpkg --like-where "NAME =
 
 Supply exactly one of `--bbox`, `--geometry` or `--like` (with `--like-layer`,
 `--like-where` or `--like-sql`); CRS rules are those of `vector-clip`. A rectangle
-(a bbox, `--only-bbox`, or a polygon that is an axis-aligned rectangle) selects the pixel window it covers. A polygon masks the
+(a bbox, `--only-bbox`, or a polygon that is an axis-aligned rectangle) selects the
+pixel window it covers. A polygon masks the
 window of its envelope: pixels the polygon touches keep their values and the others
 become nodata (0 when the raster has none). `--add-alpha` adds an alpha band that is 0
 outside the polygon. A region reaching beyond the raster is an error unless
