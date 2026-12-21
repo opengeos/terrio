@@ -2073,8 +2073,8 @@ fn warp(
 }
 
 /// Mosaics rasters into one, like `terrio mosaic` (GDAL's `gdalbuildvrt` then
-/// `gdal_translate`). A `.vrt` destination is written as a virtual mosaic referencing the
-/// sources, which must then be paths.
+/// `gdal_translate`). A `.vrt` destination without `format`, or `format="VRT"`, is written as a
+/// virtual mosaic referencing the sources, which must then be paths.
 ///
 /// Args:
 ///     srcs: The rasters: paths or `Raster`s.
