@@ -1418,8 +1418,8 @@ impl PyRaster {
     ///
     /// Returns:
     ///     bytes: The file's contents, as `write` writes them. A COG copies the overviews of its
-    ///         GeoTIFF source; those of a masked source are computed, with a warning. Formats made
-    ///         of several files come as a zip archive.
+    ///         GeoTIFF source; those of a masked source, or too large to hold in memory, are
+    ///         computed, with a warning. Formats made of several files come as a zip archive.
     #[pyo3(signature = (filename="raster.tif", driver=None, compress=None, tile_size=None))]
     #[allow(clippy::wrong_self_convention)]
     fn to_bytes<'py>(
