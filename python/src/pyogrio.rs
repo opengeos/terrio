@@ -14,7 +14,9 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 /// Reads one layer of a vector dataset, keeping the features `skip_features` to
 /// `skip_features + max_features`: the layer named `layer` (as `terrio.list_layers` names it), or
-/// the first.
+/// the first. With `where`, an OGR SQL expression, only the features it matches are kept, before
+/// the range is taken (as GDAL's attribute filter); an expression that does not parse or names no
+/// field of the layer is a `ValueError`, as pyogrio raises it.
 ///
 /// Returns a dict: `crs` (`"EPSG:xxxx"`, WKT or None), `crs_wkt`, `driver`, `encoding`
 /// (`"UTF-8"` or `"ISO-8859-1"` for unrecoded Shapefiles, as pyogrio reports it), `layer`,
@@ -25,7 +27,8 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 /// and `geometry_type`: the layer geometry type GDAL's GeoJSON drivers declare for a GeoJSON or
 /// GeoJSONSeq layer (as pyogrio names it), None for other drivers.
 #[pyfunction]
-#[pyo3(signature = (path, skip_features=0, max_features=None, read_geometry=true, layer=None, encoding=None))]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (path, skip_features=0, max_features=None, read_geometry=true, layer=None, encoding=None, r#where=None))]
 fn pyogrio_read<'py>(
     py: Python<'py>,
     path: &str,
@@ -34,10 +37,18 @@ fn pyogrio_read<'py>(
     read_geometry: bool,
     layer: Option<String>,
     encoding: Option<String>,
+    r#where: Option<String>,
 ) -> PyResult<Bound<'py, PyDict>> {
     // The range is read by the driver: the Shapefile driver decodes only those records. A named
-    // layer is the only one read, and the range is that layer's.
-    let mut options = VectorOpenOptions { skip_features, max_features, layers: layer.iter().cloned().collect(), ..Default::default() };
+    // layer is the only one read, and the range is that layer's. With a filter, the range is that
+    // of the matching features, so every feature is read.
+    let (driver_skip, driver_max) = if r#where.is_some() { (0, None) } else { (skip_features, max_features) };
+    let mut options = VectorOpenOptions {
+        skip_features: driver_skip,
+        max_features: driver_max,
+        layers: layer.iter().cloned().collect(),
+        ..Default::default()
+    };
     if let Some(enc) = encoding {
         options.set("ENCODING", &enc).map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
     }
@@ -60,9 +71,18 @@ fn pyogrio_read<'py>(
         None => Some(0),
     };
     let named = layer.map(|n| format!(" named {n}")).unwrap_or_default();
-    let Some(layer) = index.and_then(|i| ds.layers.into_iter().nth(i)) else {
+    let Some(mut layer) = index.and_then(|i| ds.layers.into_iter().nth(i)) else {
         return Err(crate::invalid(format!("'{}' has no layer{named}", terrio::vsi::redact_diagnostic_location(path))));
     };
+    if let Some(text) = &r#where {
+        let invalid = || pyo3::exceptions::PyValueError::new_err(format!("Invalid SQL query for layer '{}': '{text}'", layer.name));
+        let filter = terrio::ops::sql::Expression::parse(text).and_then(|e| e.bind(&layer.schema)).map_err(|_| invalid())?;
+        layer.features.retain(|f| filter.matches(f));
+        layer.features.drain(..skip_features.min(layer.features.len()));
+        if let Some(max) = max_features {
+            layer.features.truncate(max);
+        }
+    }
     let resolved_encoding = if ds.driver == VectorDriver::Shapefile {
         encodings
             .iter()
