@@ -61,7 +61,7 @@ pub enum Statistic {
     /// Number of distinct values, an Integer; 0 when no valid pixels contribute.
     Variety,
     /// Share of the zone's valid pixels (their coverage in fractional mode) equal to this value,
-    /// from 0 to 1: exactextract's `frac` for that value. 0 when the value is absent. Values are
+    /// from 0 to 1: exactextract 0.3.0's `frac` for that value. 0 when the value is absent. Values are
     /// compared exactly: a Float32 raster's non-integer value matches only as its Float32 value.
     Frac(f64),
 }

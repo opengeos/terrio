@@ -319,13 +319,14 @@ too, so it no longer gives a `Layer` with `bands=`. Squeeze the dimension first
 The share of each class of a land-cover map is the `mean` of a `category` dimension of 0/1
 layers. It gives `frac_V` for every class V (with `fractional=True`, the covered area of V over
 the covered valid area), with no class to name in `stats`; float32 layers agree with `frac_V`
-to float32 rounding (1.5e-8 on NLCD). Mask the pixels that are not valid, NaN included, or
-`lc == cat` counts them as 0:
+to float32 rounding (1.5e-8 on NLCD). Mask the pixels that are not valid, non-finite values
+included, or `lc == cat` counts them as 0:
 
 ```python
 classes = [11, 21, 41, 42]  # or np.unique of the map
 cat = xr.DataArray(classes, dims="category", coords={"category": classes})
-valid = lc.notnull() & (lc != nodata)  # drop `& (lc != nodata)` without a nodata value
+nodata = lc.terrio.nodata
+valid = np.isfinite(lc) & (True if nodata is None else lc != nodata)
 onehot = (lc == cat).astype("float32").where(valid)  # (y, x, category)
 share = onehot.terrio.zonal_stats("zones.gpkg", stats=["mean"], fractional=True)
 share.sel(category=41)  # share of class 41 in each zone; a time dimension works the same way

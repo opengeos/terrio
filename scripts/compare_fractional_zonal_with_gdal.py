@@ -36,12 +36,13 @@ INTEGER = {"variety"}
 RTOL, ATOL = 2e-7, 1e-7
 
 
-def exact_only(stat):
-    """Taken from exactextract alone: `EXACT_ONLY`, and `frac_V` (exactextract's `frac` of V)."""
-    return stat in EXACT_ONLY or stat.startswith("frac_")
-
 gdal.UseExceptions()
 ogr.UseExceptions()
+
+
+def exact_only(stat):
+    """Return True when `stat` is compared against exactextract alone (not GDAL)."""
+    return stat in EXACT_ONLY or stat.startswith("frac_")
 
 
 def run(args):
@@ -141,7 +142,11 @@ def expected(value, weights, zones, work, label, stats):
             if stat in fracs:
                 unique, frac = got["properties"].get("unique"), got["properties"].get("frac")
                 # exactextract lists the values present: 0 for another, none for an empty zone.
-                ref[stat] = None if unique is None or len(unique) == 0 else float(np.sum(frac[unique == float(stat[5:])]))
+                if unique is None or len(unique) == 0:
+                    ref[stat] = None
+                else:
+                    unique, frac = np.asarray(unique), np.asarray(frac)
+                    ref[stat] = float(np.sum(frac[unique == float(stat[5:])]))
             elif stat in EXACT_ONLY:
                 ref[stat] = got["properties"].get(ORACLE_NAMES.get(stat, stat))
             else:
