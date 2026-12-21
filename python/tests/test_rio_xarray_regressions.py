@@ -380,6 +380,45 @@ def test_rio_overwrite_removes_the_old_files_external_overviews(
         assert (src.read(1) == 9).all()
 
 
+def test_rio_overwrite_whose_overviews_cannot_be_removed_keeps_its_new_mask(tmp_path, monkeypatch):
+    """A stale `.ovr` that cannot be removed fails the write after the new mask is in place."""
+    # Written in rows to a temporary file renamed over the old one (a whole write removes the
+    # old overviews in its writer).
+    monkeypatch.setenv("GDAL_TIFF_INTERNAL_MASK", "NO")
+    monkeypatch.setenv("TERRIO_RIO_IN_MEMORY_LIMIT", "1")
+    path = str(tmp_path / "o.tif")
+    terrio.create_raster(path, size=(64, 64), burn=[7])
+    terrio.add_overviews(path, levels=[2], external=True)
+    with open(path + ".msk", "wb") as f:
+        f.write(b"old mask")
+    remove = os.remove
+
+    def refuse_ovr(p, *args, **kwargs):
+        if str(p).endswith(".ovr"):
+            raise PermissionError(p)
+        return remove(p, *args, **kwargs)
+
+    monkeypatch.setattr(os, "remove", refuse_ovr)
+    gt = (0.0, 1.0, 0.0, 64.0, 0.0, -1.0)
+    with pytest.raises(Exception, match=r"\.ovr"):
+        with rio.open(
+            path,
+            "w",
+            driver="GTiff",
+            width=64,
+            height=64,
+            count=1,
+            dtype="uint8",
+            transform=Affine.from_gdal(*gt),
+            crs="EPSG:4326",
+        ) as dst:
+            dst.write(np.full((1, 64, 64), 9, np.uint8))
+            dst.write_mask(np.full((64, 64), 255, np.uint8))
+    monkeypatch.undo()
+    with open(path + ".msk", "rb") as f:
+        assert f.read(8) != b"old mask", "the new file was left with the old mask"
+
+
 def test_rio_create_keeps_overviews_beside_no_file(tmp_path):
     """External overviews with no file beside them stay, as in GDAL."""
     path = str(tmp_path / "o.tif")

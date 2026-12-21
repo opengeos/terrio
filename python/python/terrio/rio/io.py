@@ -4005,15 +4005,16 @@ class DatasetWriter(DatasetReader):
         """
         if target != self._path:
             os.replace(target, self._path)
+        if msk_tmp is not None:
+            os.replace(msk_tmp, self._path + ".msk")
+        else:
+            self._remove_stale_mask_sidecar()
+        # After the mask, so that a removal that fails leaves no new file with an old mask.
         if existed and self.mode in ("w", "w+") and self._out_driver in ("GTiff", "COG"):
             # The old overviews would stand for the new pixels; GDAL 3.13.3 removes them too.
             for ext in (".ovr", ".msk.ovr"):
                 if os.path.isfile(self._path + ext):
                     os.remove(self._path + ext)
-        if msk_tmp is not None:
-            os.replace(msk_tmp, self._path + ".msk")
-        else:
-            self._remove_stale_mask_sidecar()
 
     def _write_mask_sidecar(self) -> str:
         """Writes the mask as GDAL's `.msk` sidecar of the dataset, beside its path.
