@@ -5233,13 +5233,7 @@ fn overview_levels(r: &Raster, nodata: Option<f64>, factors: &[usize], resamplin
 /// until the raster fits in 256 pixels, as GDAL's default levels).
 fn overview_factors(v: &str, cols: usize, rows: usize) -> Result<Vec<usize>> {
     if v.eq_ignore_ascii_case("AUTO") {
-        let mut out = Vec::new();
-        let mut f = 2;
-        while cols.max(rows).div_ceil(f / 2) > 256 {
-            out.push(f);
-            f *= 2;
-        }
-        return Ok(out);
+        return Ok(crate::ops::overview::automatic_levels(cols, rows, 256));
     }
     if v.eq_ignore_ascii_case("NONE") || v.is_empty() {
         return Ok(Vec::new());
@@ -6322,6 +6316,30 @@ impl ZarrWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `AUTO` levels are the automatic levels of an overview build: the loop it replaced, for
+    /// sizes around each power of two and the 256 limit, and for huge ones.
+    #[test]
+    fn auto_overview_levels_halve_until_256_pixels() {
+        let old = |cols: usize, rows: usize| {
+            let mut out = Vec::new();
+            let mut f = 2;
+            while cols.max(rows).div_ceil(f / 2) > 256 {
+                out.push(f);
+                f *= 2;
+            }
+            out
+        };
+        let edges = [0, 1, 2, 255, 256, 257, 511, 512, 513, 1023, 1024, 1025, 65_536, 1 << 40, usize::MAX / 4];
+        let sizes: Vec<usize> = (1..=5000).step_by(7).chain(edges).collect();
+        for &c in &sizes {
+            for &r in sizes.iter().step_by(5).chain(&edges) {
+                assert_eq!(overview_factors("AUTO", c, r).unwrap(), old(c, r), "{c}x{r}");
+                assert_eq!(overview_factors("auto", r, c).unwrap(), old(r, c), "{r}x{c}");
+            }
+        }
+        assert_eq!(overview_factors("AUTO", 1000, 300).unwrap(), vec![2, 4]);
+    }
 
     /// A local store is read while every thread of the pool waits for a lock the reading thread
     /// holds (a raster shared with the pool's tasks): the read does not wait for the pool.
