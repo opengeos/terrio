@@ -126,6 +126,26 @@ test_that("64-bit integers fall back losslessly to character when disabled or co
   expect_identical(zs$id64, "9007199254740993")
   options(old_opt)
 
+  # A column containing i64::MIN (-2^63) falls back to lossless character even
+  # when bit64 is installed and enabled (TopoJSON preserves exact 64-bit ends,
+  # whereas GeoJSON reads i64::MIN as a clamped real matching GDAL).
+  tf_min <- tempfile(fileext = ".topojson")
+  on.exit(unlink(tf_min), add = TRUE)
+  writeLines(
+    '{"type":"Topology","arcs":[[[0,0],[1,0],[1,1],[0,1],[0,0]]],"objects":{"zones":{"type":"GeometryCollection","geometries":[{"type":"Polygon","arcs":[[0]],"properties":{"big_id":9007199254740993}},{"type":"Polygon","arcs":[[0]],"properties":{"big_id":-9223372036854775808}}]}}}',
+    tf_min
+  )
+  v_min <- tr_vector(tf_min)
+  expect_identical(
+    as.data.frame(v_min)$big_id,
+    c("9007199254740993", "-9223372036854775808")
+  )
+  zs_min <- tr_zonal_stats(v_min, r, stats = "mean", bind = TRUE)
+  expect_identical(
+    zs_min$big_id,
+    c("9007199254740993", "-9223372036854775808")
+  )
+
   # Invalid integer64 storage mode fails explicitly
   bad <- structure(1:2, class = "integer64")
   expect_error(
