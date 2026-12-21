@@ -250,6 +250,14 @@ test_that("remote HTTP range reads, cache/options, and RDS rehydration work acro
   expect_error(tr_clear_path_specific_options(""), "prefix")
   expect_error(tr_vector(fgb_url, crs = "EPSG:4326"), "carry their own")
 
+  # Missing wk geometry must still dispatch to the wk bridge, not the scalar string guard
+  if (requireNamespace("wk", quietly = TRUE)) {
+    v_wk_na <- tr_vector(wk::wkt(NA_character_))
+    expect_s3_class(v_wk_na, "terrio_vect")
+    expect_identical(dim(v_wk_na)[1L], 1L)
+    expect_true(is.na(wk::as_wkb(v_wk_na)))
+  }
+
   # Signed URL query redaction in stats and readRDS() reopen error diagnostics
   r_signed <- tr_raster(paste0(cog_url, "?sig=SECRET_TOKEN_XYZ"), lazy = TRUE)
   expect_false(any(grepl("SECRET_TOKEN_XYZ", names(tr_network_stats()$files), fixed = TRUE)))

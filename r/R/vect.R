@@ -186,12 +186,12 @@ tr_vector <- function(
   if (!is.numeric(max_features) || length(max_features) != 1L || is.na(max_features) || max_features < -1 || max_features != floor(max_features)) {
     stop("`max_features` must be `-1L` (all) or a non-negative integer.", call. = FALSE)
   }
-  if (is.character(x) && length(x) == 1L && is.null(attrs) && (is.na(x[1L]) || !nzchar(trimws(x[1L])))) {
+  is_wk <- inherits(x, c("wk_vctr", "wk_rcrd"))
+  if (!is_wk && is.character(x) && length(x) == 1L && is.null(attrs) && (is.na(x[1L]) || !nzchar(trimws(x[1L])))) {
     stop("`x` must be a non-empty file path, URL, or geometry string.", call. = FALSE)
   }
   # Only file paths, remote URLs and raw bytes are read with a filter; refuse it elsewhere rather than drop it.
-  is_wk <- inherits(x, c("wk_vctr", "wk_rcrd"))
-  is_single_dataset_str <- is.character(x) && length(x) == 1L && !is.na(x[1L]) &&
+  is_single_dataset_str <- !is_wk && is.character(x) && length(x) == 1L && !is.na(x[1L]) &&
     is.null(attrs) && (file.exists(x[1L]) || !isTRUE(tr_is_geometry_text_impl(x[1L])))
   from_memory <- is_wk || (!is.raw(x) && !is_single_dataset_str)
   if (from_memory && (!is.null(ext) || !identical(as.integer(skip)[1L], 0L) || !identical(as.integer(max_features)[1L], -1L))) {
