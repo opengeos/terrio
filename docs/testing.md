@@ -28,7 +28,7 @@ The CI jobs use different reference environments:
 | Conformance subset (`ci-extended.yml`) | 3.13.3 / 9.9.0 | PRs labeled `ci:conformance-subset`, selecting suites from changed paths |
 
 Suites that require GDAL 3.13 run in extended CI or locally with that version. The Python
-tests set `TERRIO_GDAL_COMPAT=3.13` when rasterio's (or `osgeo.gdal`'s) GDAL is 3.13, so that
+tests set `TERRIO_GDAL_COMPAT=3.12` when rasterio's (or `osgeo.gdal`'s) GDAL is 3.12 or older, so that
 terrio reproduces the GDAL they compare with (see [warp](cli.md#warp)). Full conformance on
 pull requests compares the point cloud filters with PDAL's on `autzen_trim.las` only;
 scheduled and manual full runs include the Madison lidar (4 million points) too
@@ -3221,7 +3221,7 @@ The fixtures pin GDAL's behaviour where it is not obvious:
 - An overview without a color table resamples its stored values. An overview with its own
   table uses that table for Average and RMS.
 - GDAL 3.13 skips NaN values of a masked floating-point chunk (GDAL 3.12 sums them as NaN).
-  Resampled reads follow the release `TERRIO_GDAL_COMPAT` selects (3.12 by default, as
+  Resampled reads follow the release `TERRIO_GDAL_COMPAT` selects (3.13 by default, as
   `terrio.rio`'s rasterio parity tests expect), and the test selects 3.13; overviews follow 3.12.
   Mode fills a footprint without a valid pixel with 0 for a NaN nodata value (`GDALIsValueInRange`).
 

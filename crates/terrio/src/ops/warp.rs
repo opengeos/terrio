@@ -206,7 +206,7 @@ fn collect_polygons(g: &crate::vector::Geometry, out: &mut Polygons) {
 /// ([`super::dem::DemOptions`]) takes it explicitly only.
 ///
 /// The default is [`KernelVersion::configured`]: the `TERRIO_GDAL_COMPAT` configuration option
-/// (`3.12` or `3.13`), else GDAL 3.12.
+/// (`3.12` or `3.13`), else GDAL 3.13.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KernelVersion {
     /// Window-ratio scales and the GDAL 3.12 bilinear/cubic threshold.
@@ -229,12 +229,12 @@ impl KernelVersion {
     }
 
     /// The version `TERRIO_GDAL_COMPAT` selects for the calling thread (see [`crate::config::get`]),
-    /// else GDAL 3.12. An unsupported value is reported as a warning and ignored.
+    /// else GDAL 3.13. An unsupported value is reported as a warning and ignored.
     pub fn configured() -> Self {
-        crate::config::get(GDAL_COMPAT_OPTION).map_or(Self::Gdal312, |v| {
+        crate::config::get(GDAL_COMPAT_OPTION).map_or(Self::Gdal313, |v| {
             Self::parse(&v).unwrap_or_else(|_| {
-                crate::warnings::warn(format!("{GDAL_COMPAT_OPTION}={v} is not 3.12 or 3.13: GDAL 3.12 behavior is used"));
-                Self::Gdal312
+                crate::warnings::warn(format!("{GDAL_COMPAT_OPTION}={v} is not 3.12 or 3.13: GDAL 3.13 behavior is used"));
+                Self::Gdal313
             })
         })
     }
@@ -14599,8 +14599,9 @@ mod tests {
                 src_nodata: Nodata::Values(vec![-9999.0]),
                 memory_limit,
                 error_threshold: 0.0,
-                // Historical GDAL chunk-dependent checksums stay exact in reference mode.
+                // Historical GDAL 3.12 chunk-dependent checksums stay exact in reference mode.
                 grid_invariant: false,
+                kernel_version: KernelVersion::Gdal312,
                 ..Default::default()
             };
             let sum = |d: &RasterDataset| {

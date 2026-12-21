@@ -2,7 +2,7 @@
 
 Covers:
 - Default `TERRIO_WARP_GRID=STABLE` vs `TERRIO_WARP_GRID=GDAL` on warp outputs.
-- Default `TERRIO_GDAL_COMPAT=3.12` vs `TERRIO_GDAL_COMPAT=3.13` on resampled reads/warps.
+- `TERRIO_GDAL_COMPAT=3.12` vs the default `TERRIO_GDAL_COMPAT=3.13` on resampled reads/warps.
 - Warning emission on unrecognized `TERRIO_WARP_GRID` / `TERRIO_GDAL_COMPAT` values.
 - `terrio.rio.crs.CRS.to_wkt()` native WKT1 export from WKT2 when `pyproj` is absent.
 """
@@ -79,12 +79,13 @@ def test_warp_grid_stable_and_gdal_modes_both_run_cleanly(tmp_path, monkeypatch)
 
 
 def test_gdal_compat_312_and_313_modes_are_selectable(tmp_path, monkeypatch):
-    """TERRIO_GDAL_COMPAT=3.12 (default) and 3.13 select the documented resampled-read behavior."""
+    """TERRIO_GDAL_COMPAT=3.12 and 3.13 (default) select the documented resampled-read behavior."""
     src = tmp_path / "src_nan.tif"
     # NaN nodata makes the read masked so GDAL 3.12 vs 3.13 NaN handling diverges.
     _make_sample_geotiff(src, nodata=float("nan"))
 
     monkeypatch.delenv("TERRIO_GDAL_COMPAT", raising=False)
+    assert terrio.gdal_compat() == "3.13"
     with Env(TERRIO_GDAL_COMPAT="3.12"):
         with trio.open(src) as ds:
             arr_312 = ds.read(

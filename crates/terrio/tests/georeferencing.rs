@@ -176,6 +176,8 @@ fn gcps_round_trip_and_warp_as_gdalwarp() {
         assert_eq!(src.crs().epsg, Some(32611));
         let o = WarpOptions {
             grid_invariant: false,
+            // The sums are GDAL 3.12's.
+            kernel_version: terrio::ops::warp::KernelVersion::Gdal312,
             gcps: read,
             gcp_method: method,
             order,
