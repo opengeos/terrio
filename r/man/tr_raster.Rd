@@ -17,7 +17,8 @@ tr_raster(
 )
 }
 \arguments{
-\item{x}{A file path, \code{raw} byte vector, numeric \code{matrix},
+\item{x}{A file path, remote URL (on native builds with the \code{remote}
+feature enabled), \code{raw} byte vector, numeric \code{matrix},
 3D numeric \code{array} (\code{c(nrow, ncol, nlyr)}), or \code{SpatRaster}.}
 
 \item{...}{Additional arguments passed to methods.}
@@ -50,6 +51,8 @@ vector.}
 An object of class \code{"terrio_rast"}. \code{dim()} of it is
 \code{c(rows, cols, bands)}, the shape of the array from \code{\link[=tr_read]{tr_read()}};
 \code{print()} and \code{tr_info()$size} give width x height, as GDAL does.
+Saving a URL-backed raster with \code{saveRDS()} stores the source URL verbatim
+(including any query-string credentials) so \code{readRDS()} can reopen it.
 }
 \description{
 Opens a local raster file (\code{GeoTIFF}, \code{COG}, \code{Zarr} v2/v3, \code{GeoZarr},

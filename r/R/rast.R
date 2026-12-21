@@ -46,7 +46,7 @@
     } else if (!is.null(x$path) && nzchar(x$path)) {
       # Core opens subdataset strings such as ZARR:"store.zarr":/arr, which file.exists() misses.
       h <- tryCatch(TrRast$open_path(x$path, reopen_lazy), error = function(e) {
-        stop(sprintf("Can't reopen this raster's source '%s' after `readRDS()`: %s", x$path, conditionMessage(e)), call. = FALSE)
+        stop(sprintf("Can't reopen this raster's source '%s' after `readRDS()`: %s", .redact_url_query(x$path), conditionMessage(e)), call. = FALSE)
       })
     } else {
       stop(
@@ -79,8 +79,9 @@
 #' vector, or constructs an in-memory raster from a
 #' `matrix`, 3D `array`, or `terra::SpatRaster`.
 #'
-#' @param x A file path, `raw` byte vector, numeric `matrix`,
-#'   3D numeric `array` (`c(nrow, ncol, nlyr)`), or `SpatRaster`.
+#' @param x A file path, remote URL (on native builds with the `remote`
+#'   feature enabled), `raw` byte vector, numeric `matrix`, 3D numeric `array`
+#'   (`c(nrow, ncol, nlyr)`), or `SpatRaster`.
 #' @param ... Additional arguments passed to methods.
 #' @param lazy Logical; when `TRUE` (default), opens window-capable formats
 #'   lazily without decoding full pixel arrays into memory, and reads other
@@ -102,6 +103,8 @@
 #' @return An object of class `"terrio_rast"`. `dim()` of it is
 #'   `c(rows, cols, bands)`, the shape of the array from [tr_read()];
 #'   `print()` and `tr_info()$size` give width x height, as GDAL does.
+#'   Saving a URL-backed raster with `saveRDS()` stores the source URL verbatim
+#'   (including any query-string credentials) so `readRDS()` can reopen it.
 #' @export
 #' @examples
 #' m <- matrix(seq_len(12), nrow = 3, ncol = 4, byrow = TRUE)
@@ -404,7 +407,8 @@ as.matrix.terrio_rast <- function(x, ...) {
 #'
 #' @param x A `terrio_rast` or `terrio_vect` (`tr_res()` and `tr_overviews()`:
 #'   a `terrio_rast`). `tr_info()` also takes a `terrio_mdim`,
-#'   `terrio_mdim_array`, or file path, and `tr_crs()` a CRS string.
+#'   `terrio_mdim_array`, file path, or remote URL (on native builds with the
+#'   `remote` feature enabled), and `tr_crs()` a CRS string.
 #' @param stats Logical; compute band min/max/mean/sd statistics in `tr_info()`.
 #' @return
 #' - `tr_bounds()`: Named numeric vector `c(xmin, ymin, xmax, ymax)` of class

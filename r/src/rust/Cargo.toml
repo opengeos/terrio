@@ -21,7 +21,9 @@ crate-type = ["staticlib", "lib"]
 doctest = false
 
 [features]
-default = ["zarr", "netcdf-hdf5", "flatgeobuf", "tiles", "webp", "crs-fallback", "vector-ops"]
+default = ["remote", "zarr", "netcdf-hdf5", "flatgeobuf", "tiles", "webp", "crs-fallback", "vector-ops"]
+# HTTP(S), S3, GCS and Azure inputs, range reads of remote COGs, GeoParquet, FlatGeobuf, Zarr and PMTiles (native builds only).
+remote = ["terrio/remote"]
 # Pure-Rust Zarr v2/v3 and GeoZarr (adds only lz4_flex, WASM-safe).
 zarr = ["terrio/zarr"]
 # Pure-Rust NetCDF-3/4 & HDF5 multidimensional reader and NetCDF-4 writer.
