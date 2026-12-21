@@ -390,10 +390,11 @@ fn interpolate_with_margin(
 ///
 /// Take the cells whose corners are four neighbouring pixels. No pixel lies inside the circle
 /// around a cell, so a cell with four valid corners is always two triangles of the Delaunay
-/// triangulation (or can be, when more points are on the circle). The triangles that cover missing
-/// pixels are then made of corners of the other cells. Where the triangulation is unique,
-/// triangulating those corners alone gives the same triangles; elsewhere, it may choose others.
-/// Gradients depend on more points: those up to `margin` cells further.
+/// triangulation (or can be, when more points are on the circle). The other triangles, which cover
+/// the missing pixels, are then outside these cells, and their corners are next to a missing pixel.
+/// These corners are kept, and the circles around these triangles stay empty when other points are
+/// left out: they are also triangles of the kept points' triangulation. Where it is not unique, it
+/// may have others instead. Gradients depend on more points: those up to `margin` cells further.
 fn kept_points(valid: &[bool], w: usize, h: usize, margin: usize) -> Vec<bool> {
     if w < 2 || h < 2 {
         return valid.to_vec();
@@ -835,6 +836,37 @@ mod tests {
             for k in (0..w * h).filter(|k| k / w + k % w >= 4) {
                 assert!((v[k] - plane(k)).abs() < 1e-4, "{method:?}, pixel {k}: {} for {}", v[k], plane(k));
             }
+        }
+    }
+
+    /// Holes of any shape get the same triangles with and without the points left out.
+    #[test]
+    fn points_left_out_do_not_change_triangles() {
+        let (w, h) = (60, 50);
+        for seed in 0..40 {
+            // Uneven, so that the triangles around the holes are unique.
+            let [x, y] = [(w, 100 + seed), (h, 200 + seed)].map(|(n, seed)| {
+                random(n, seed)
+                    .iter()
+                    .scan(0.0, |x, r| {
+                        *x += 0.05 + r;
+                        Some(*x)
+                    })
+                    .collect::<Vec<f64>>()
+            });
+            // From a few scattered pixels to most of them, and an irregular blob.
+            let missing = [0.01, 0.05, 0.3, 0.8][seed as usize % 4];
+            let (scattered, edge) = (random(w * h, 300 + seed), random(w * h, 400 + seed));
+            let valid: Vec<bool> = (0..w * h)
+                .map(|k| scattered[k] >= missing && ((k % w) as f64 - 30.0).hypot((k / w) as f64 - 25.0) > 6.0 + 8.0 * edge[k])
+                .collect();
+            let values: Vec<f64> = random(w * h, 500 + seed).iter().map(|r| r * 100.0).collect();
+            let [kept, all] = [0, w].map(|margin| {
+                let mut v = values.clone();
+                interpolate_with_margin(&mut v, &valid, &x, &y, ScatteredMethod::Linear, Some(-1.0), margin).unwrap();
+                v
+            });
+            assert!(kept.iter().zip(&all).all(|(a, b)| (a - b).abs() < 1e-7), "seed {seed}");
         }
     }
 
