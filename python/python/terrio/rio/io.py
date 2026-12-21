@@ -3849,7 +3849,7 @@ class DatasetWriter(DatasetReader):
         # once the dataset is written: a failure while writing leaves the dataset and its mask as
         # they were (only between the two renames could the dataset be new and its mask old).
         msk_tmp: str | None = None
-        existed = os.path.exists(self._path)
+        existed = not remote and os.path.exists(self._path)
         if streaming:
             try:
                 msk_tmp = self._write_mask_sidecar() if sidecar_mask else None
@@ -4010,7 +4010,12 @@ class DatasetWriter(DatasetReader):
         else:
             self._remove_stale_mask_sidecar()
         # After the mask, so that a removal that fails leaves no new file with an old mask.
-        if existed and self.mode in ("w", "w+") and self._out_driver in ("GTiff", "COG"):
+        if (
+            existed
+            and not _is_remote(self._path)
+            and self.mode in ("w", "w+")
+            and self._out_driver in ("GTiff", "COG")
+        ):
             # The old overviews would stand for the new pixels; GDAL 3.13.3 removes them too.
             for ext in (".ovr", ".msk.ovr"):
                 if os.path.isfile(self._path + ext):

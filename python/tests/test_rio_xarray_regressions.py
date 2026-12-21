@@ -400,7 +400,7 @@ def test_rio_overwrite_whose_overviews_cannot_be_removed_keeps_its_new_mask(tmp_
 
     monkeypatch.setattr(os, "remove", refuse_ovr)
     gt = (0.0, 1.0, 0.0, 64.0, 0.0, -1.0)
-    with pytest.raises(Exception, match=r"\.ovr"):
+    with pytest.raises(rio.RasterioIOError, match=r"\.ovr"):
         with rio.open(
             path,
             "w",
@@ -437,3 +437,25 @@ def test_rio_create_keeps_overviews_beside_no_file(tmp_path):
     ) as dst:
         dst.write(np.full((1, 64, 64), 9, np.uint8))
     assert (tmp_path / "o.tif.ovr").exists() and (tmp_path / "o.tif.msk.ovr").exists()
+
+
+def test_rio_put_in_place_skips_remote_path_overview_removal(monkeypatch):
+    """A remote output path does not remove local overview sidecars matching its URL text."""
+    removed: list[str] = []
+    monkeypatch.setattr(os.path, "isfile", lambda _p: True)
+    monkeypatch.setattr(os, "remove", lambda p: removed.append(str(p)))
+    dst = rio.open(
+        "s3://bucket/o.tif",
+        "w",
+        driver="GTiff",
+        width=8,
+        height=8,
+        count=1,
+        dtype="uint8",
+    )
+    try:
+        dst._put_in_place("s3://bucket/o.tif", None, existed=True)
+    finally:
+        dst._dirty = False
+        dst.close()
+    assert not [p for p in removed if p.endswith(".ovr")]
