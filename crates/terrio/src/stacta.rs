@@ -474,7 +474,7 @@ fn href_template(item_loc: &str, href: &str, tms: &str) -> Result<String> {
 
 /// Whether a configuration option is true, as GDAL's `CPLTestBool`.
 fn config_true(key: &str) -> bool {
-    crate::config::get(key).is_some_and(|v| !matches!(v.trim().to_ascii_uppercase().as_str(), "NO" | "FALSE" | "OFF" | "0"))
+    crate::config::get(key).is_some_and(|v| crate::config::test_bool(v.trim()))
 }
 
 /// Refuses a STACTA item when a raster allow-list is set without the STACTA driver: an item is a
@@ -1194,5 +1194,26 @@ mod tests {
         assert_eq!(get("proj:epsg"), None);
         assert_eq!(get("tiles:tile_matrix_sets"), None);
         assert_eq!(md.len(), 8);
+    }
+
+    #[test]
+    fn config_true_reads_words_as_cpl_test_bool() {
+        // Only the false words (padded or not) turn it off; unset or blank is false (as `config::get`), anything else is true.
+        for (value, expected) in [
+            ("YES", true),
+            (" true ", true),
+            ("maybe", true),
+            ("", false),
+            (" ", false),
+            ("NO", false),
+            (" off ", false),
+            ("0", false),
+            ("False", false),
+        ] {
+            crate::config::with_options(&[("TERRIO_TEST_CONFIG_TRUE", value)], || {
+                assert_eq!(config_true("TERRIO_TEST_CONFIG_TRUE"), expected, "{value:?}");
+            });
+        }
+        assert!(!config_true("TERRIO_TEST_CONFIG_TRUE"));
     }
 }

@@ -707,6 +707,8 @@ impl Summary {
             // earlier (smaller) value on a minority tie, as exactextract 0.3.0 does.
             Statistic::Mode => merged(bins).fold((f64::NAN, f64::NEG_INFINITY), |b, (v, w)| if w >= b.1 { (v, w) } else { b }).0,
             Statistic::Minority => merged(bins).fold((f64::NAN, f64::INFINITY), |b, (v, w)| if w < b.1 { (v, w) } else { b }).0,
+            // A fold from 0, as `sum` of no bins is -0.
+            Statistic::Frac(v) => bins.iter().filter(|b| b.0 == v).fold(0.0, |share, b| share + b.1) / self.weight,
             Statistic::Count | Statistic::Variety | Statistic::WeightedMean | Statistic::WeightedSum | Statistic::WeightedStdDev => {
                 unreachable!()
             }

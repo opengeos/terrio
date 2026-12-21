@@ -922,21 +922,42 @@ tr_write_vector <- function(
   commit_staged()
 }
 
-.split_creation_options <- function(options) {
+.split_kv_options <- function(options, arg_name = "creation_options") {
+  if (is.null(options)) {
+    return(list(keys = character(), vals = character()))
+  }
+  if (!is.atomic(options) || anyNA(options)) {
+    stop(sprintf("`%s` must be a named vector or `'KEY=VALUE'` character strings.", arg_name), call. = FALSE)
+  }
   if (!length(options)) {
     return(list(keys = character(), vals = character()))
   }
   nms <- names(options)
-  if (!is.null(nms) && all(nzchar(nms))) {
-    return(list(keys = as.character(nms), vals = as.character(unname(options))))
+  if (!is.null(nms)) {
+    if (anyNA(nms)) {
+      stop(sprintf("`%s` names must not contain `NA`.", arg_name), call. = FALSE)
+    }
+    if (all(nzchar(nms))) {
+      return(list(keys = as.character(nms), vals = as.character(unname(options))))
+    }
+    if (any(nzchar(nms))) {
+      stop(sprintf("`%s` must not mix named and unnamed entries.", arg_name), call. = FALSE)
+    }
+  }
+  if (!is.character(options)) {
+    stop(sprintf("`%s` must be a named vector or `'KEY=VALUE'` character strings.", arg_name), call. = FALSE)
   }
   # Also accept "KEY=VALUE" strings
   eq <- regexpr("=", options, fixed = TRUE)
   if (any(eq <= 1L)) {
-    stop("`creation_options` must be a named character vector or `'KEY=VALUE'` strings.", call. = FALSE)
+    stop(sprintf("`%s` must be a named vector or `'KEY=VALUE'` character strings.", arg_name), call. = FALSE)
   }
   list(
     keys = substr(options, 1L, eq - 1L),
     vals = substring(options, eq + 1L)
   )
+}
+
+.split_creation_options <- function(options) {
+  .split_kv_options(options, "creation_options")
 }

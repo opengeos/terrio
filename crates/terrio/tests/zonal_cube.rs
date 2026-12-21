@@ -7,7 +7,7 @@
 #![cfg(not(target_family = "wasm"))]
 
 use terrio::LazyRaster;
-use terrio::ops::zonal::{Statistic, ZonalBand, ZonalOptions, ZonalRaster, ZonalSource, zonal_stats};
+use terrio::ops::zonal::{Statistic, ZonalBand, ZonalOptions, ZonalRaster, ZonalSource, ZonalWeight, zonal_stats};
 use terrio::ops::zonal_cube::{CubeValues, zonal_cube};
 use terrio::vector::Coord;
 use terrio::{DataType, Feature, FieldValue, Geometry, Layer, Raster, RasterConfig, RasterDataset};
@@ -92,6 +92,28 @@ fn cube_cells_equal_wide_columns() {
     }
 }
 
+/// `frac_V` over time: a `statistic` entry per value, the wide columns' values in each cell.
+#[test]
+fn frac_cells_equal_wide_columns() {
+    let sources = || vec![labelled(1.0, Some("2024-07-01"), None, "2024_07_01"), labelled(2.0, Some("2024-07-11"), None, "2024_07_11")];
+    let options = ZonalOptions { stats: vec![Statistic::parse("frac_2").unwrap(), Statistic::parse("frac_6").unwrap()], ..options() };
+    let cube = zonal_cube(&zones(), &mut sources(), &options, "classes").unwrap();
+    assert_eq!(cube.statistics.iter().map(|s| s.name()).collect::<Vec<_>>(), ["frac_2", "frac_6"]);
+    let values = f64s(&cube.variables[0].values);
+    let wide = zonal_stats(&zones(), &mut sources(), &options).unwrap();
+    let column = |name: &str| wide.schema.fields().iter().position(|f| f.name == name).unwrap();
+    for f in 0..2 {
+        for (t, time) in ["2024_07_01", "2024_07_11"].iter().enumerate() {
+            for (s, stat) in ["frac_2", "frac_6"].iter().enumerate() {
+                let expected = number(&wide.features[f].attributes[column(&format!("{time}_{stat}"))]);
+                assert_eq!(values[(f * 2 + t) * 2 + s], expected, "{time} {stat} feature {f}");
+            }
+        }
+    }
+    // Zone 0 holds 1, 2, 5, 6, 9, 10, 13, 14 on the first date, twice those on the second.
+    assert_eq!(&values[..4], [0.125, 0.125, 0.125, 0.0]);
+}
+
 #[test]
 fn no_labels_no_time_gives_geometry_statistic() {
     let mut sources = vec![ZonalSource { raster: raster(1.0), bands: vec![ZonalBand::new(1, "dem_b1")] }];
@@ -126,8 +148,53 @@ fn same_cell_twice_is_an_error() {
     assert!(err.contains("first") && err.contains("second"), "{err}");
 }
 
+/// Weighted statistics over time, centre and fractional pixels: each cell equals the wide column,
+/// and a nodata weight in a zone makes its weighted statistics null (NaN) as in the wide output.
 #[test]
-fn weighted_and_output_options_are_refused() {
+fn weighted_cells_equal_wide_columns() {
+    let weights = |nodata_pixel: Option<usize>| {
+        let cfg = RasterConfig { cols: 4, rows: 4, bands: 1, data_type: DataType::F64, nodata: -1.0, ..Default::default() };
+        let mut values: Vec<f64> = (0..16).map(|i| (i % 5) as f64 + 0.5).collect();
+        if let Some(i) = nodata_pixel {
+            values[i] = -1.0;
+        }
+        let mut ds = RasterDataset::new(Raster::from_data(cfg, values).unwrap(), true);
+        ds.set_geo_transform([0.0, 1.0, 0.0, 4.0, 0.0, -1.0]);
+        ZonalWeight::new(LazyRaster::from(ds), 1)
+    };
+    let sources = || vec![labelled(1.0, Some("2024-07-01"), None, "2024_07_01"), labelled(3.0, Some("2024-07-11"), None, "2024_07_11")];
+    let stats = ["weighted_mean", "weighted_sum", "weighted_stddev", "mean"];
+    // Pixel 3 (row 0, column 3) is in zone 1 only.
+    for (fractional, nodata_pixel) in [(false, None), (true, None), (false, Some(3)), (true, Some(3))] {
+        let options = || ZonalOptions {
+            stats: stats.iter().map(|s| Statistic::parse(s).unwrap()).collect(),
+            weights: Some(weights(nodata_pixel)),
+            fractional,
+            ..Default::default()
+        };
+        let cube = zonal_cube(&zones(), &mut sources(), &options(), "w").unwrap();
+        let values = f64s(&cube.variables[0].values);
+        let wide = zonal_stats(&zones(), &mut sources(), &options()).unwrap();
+        let column = |name: &str| wide.schema.fields().iter().position(|f| f.name == name).unwrap();
+        for f in 0..2 {
+            for (t, time) in ["2024_07_01", "2024_07_11"].iter().enumerate() {
+                for (s, stat) in stats.iter().enumerate() {
+                    let got = values[(f * 2 + t) * stats.len() + s];
+                    let label = format!("fractional {fractional} nodata {nodata_pixel:?} {time} {stat} feature {f}");
+                    match &wide.features[f].attributes[column(&format!("{time}_{stat}"))] {
+                        FieldValue::Null => assert!(got.is_nan(), "{label}: {got}"),
+                        expected => assert_eq!(got, number(expected), "{label}"),
+                    }
+                    let null_weight = nodata_pixel.is_some() && f == 1 && stat.starts_with("weighted");
+                    assert_eq!(got.is_nan(), null_weight, "{label}: {got}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn output_options_are_refused() {
     let mut sources = vec![labelled(1.0, None, None, "a")];
     let rounded = ZonalOptions { decimal_places: Some(2), ..options() };
     assert!(zonal_cube(&zones(), &mut sources, &rounded, "x").is_err());

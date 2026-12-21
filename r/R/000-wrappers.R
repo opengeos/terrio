@@ -728,12 +728,12 @@ class(`TrRast`) <- c("terrio::TrRast__bundle", "savvy_terrio__sealed")
   .savvy_wrap_TrVect(.Call(savvy_TrVect_from_wkb__impl, `wkb_list`, `col_names`, `col_types`, `cols_list`, `crs`, `layer_name`))
 }
 
-`TrVect`$`open_bytes` <- function(`raw`, `name`, `layer`, `bbox`, `skip`, `max_features`) {
-  .savvy_wrap_TrVect(.Call(savvy_TrVect_open_bytes__impl, `raw`, `name`, `layer`, `bbox`, `skip`, `max_features`))
+`TrVect`$`open_bytes` <- function(`raw`, `name`, `layer`, `bbox`, `skip`, `max_features`, `oo_keys`, `oo_vals`) {
+  .savvy_wrap_TrVect(.Call(savvy_TrVect_open_bytes__impl, `raw`, `name`, `layer`, `bbox`, `skip`, `max_features`, `oo_keys`, `oo_vals`))
 }
 
-`TrVect`$`open_path` <- function(`path`, `layer`, `bbox`, `skip`, `max_features`) {
-  .savvy_wrap_TrVect(.Call(savvy_TrVect_open_path__impl, `path`, `layer`, `bbox`, `skip`, `max_features`))
+`TrVect`$`open_path` <- function(`path`, `layer`, `bbox`, `skip`, `max_features`, `oo_keys`, `oo_vals`) {
+  .savvy_wrap_TrVect(.Call(savvy_TrVect_open_path__impl, `path`, `layer`, `bbox`, `skip`, `max_features`, `oo_keys`, `oo_vals`))
 }
 
 

@@ -29,16 +29,6 @@ pub enum GmlSwapCoordinates {
     No,
 }
 
-/// Parses GDAL-style boolean option values (`YES`/`TRUE`/`ON`/`1`, `NO`/`FALSE`/`OFF`/`0`),
-/// expecting an already-trimmed uppercase string.
-fn parse_gml_bool(upper: &str) -> Option<bool> {
-    match upper {
-        "YES" | "TRUE" | "ON" | "1" => Some(true),
-        "NO" | "FALSE" | "OFF" | "0" => Some(false),
-        _ => None,
-    }
-}
-
 /// Shared axis-swap decision for both layer open options and standalone geometry read options.
 fn swaps_with(mode: GmlSwapCoordinates, invert_axis_order_if_lat_long: bool, authority_north_east: bool) -> bool {
     match mode {
@@ -54,7 +44,7 @@ impl GmlSwapCoordinates {
         let upper = value.trim().to_ascii_uppercase();
         match upper.as_str() {
             "AUTO" => Ok(Self::Auto),
-            _ => match parse_gml_bool(&upper) {
+            _ => match crate::config::parse_bool(&upper) {
                 Some(true) => Ok(Self::Yes),
                 Some(false) => Ok(Self::No),
                 None => Err(Error::InvalidArgument(format!("SWAP_COORDINATES must be AUTO, YES or NO, not '{value}'"))),
@@ -310,7 +300,7 @@ impl GmlOpenOptions {
             "SWAP_COORDINATES" | "GML_SWAP_COORDINATES" => {
                 self.swap_coordinates = match upper.as_str() {
                     "AUTO" => GmlSwapCoordinates::Auto,
-                    _ => match parse_gml_bool(&upper) {
+                    _ => match crate::config::parse_bool(&upper) {
                         Some(true) => GmlSwapCoordinates::Yes,
                         Some(false) => GmlSwapCoordinates::No,
                         None => return Err(Error::InvalidArgument(format!("{key} must be AUTO, YES or NO, not '{value}'"))),
@@ -318,8 +308,8 @@ impl GmlOpenOptions {
                 }
             }
             "INVERT_AXIS_ORDER_IF_LAT_LONG" | "GML_INVERT_AXIS_ORDER_IF_LAT_LONG" => {
-                self.invert_axis_order_if_lat_long =
-                    parse_gml_bool(&upper).ok_or_else(|| Error::InvalidArgument(format!("{key} must be YES or NO, not '{value}'")))?;
+                self.invert_axis_order_if_lat_long = crate::config::parse_bool(&upper)
+                    .ok_or_else(|| Error::InvalidArgument(format!("{key} must be YES or NO, not '{value}'")))?;
             }
             "GML_FIELDTYPES" => {
                 self.field_types = match upper.as_str() {
@@ -396,6 +386,10 @@ mod tests {
         assert!(o.set("INVERT_AXIS_ORDER_IF_LAT_LONG", "NO").unwrap());
         assert!(!o.invert_axis_order_if_lat_long);
         assert!(o.set("INVERT_AXIS_ORDER_IF_LAT_LONG", "maybe").is_err());
+        assert!(o.set("INVERT_AXIS_ORDER_IF_LAT_LONG", " on ").unwrap());
+        assert!(o.invert_axis_order_if_lat_long);
+        assert!(o.set("SWAP_COORDINATES", " 0 ").unwrap());
+        assert_eq!(o.swap_coordinates, GmlSwapCoordinates::No);
         assert!(o.set("GML_FIELDTYPES", "always_string").unwrap());
         assert!(o.always_string());
         assert!(o.set("GML_FIELDTYPES", "ALWAYS_TEXT").is_err());

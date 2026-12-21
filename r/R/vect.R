@@ -11,6 +11,8 @@
     filter_bbox = numeric(),
     skip = 0L,
     max_features = -1L,
+    open_opt_keys = character(),
+    open_opt_vals = character(),
     crs_overrides = list()) {
   env <- new.env(parent = emptyenv())
   env$handle <- handle
@@ -22,6 +24,8 @@
   env$filter_bbox <- filter_bbox
   env$skip <- as.integer(skip)[1L]
   env$max_features <- as.integer(max_features)[1L]
+  env$open_opt_keys <- as.character(open_opt_keys)
+  env$open_opt_vals <- as.character(open_opt_vals)
   env$crs_overrides <- crs_overrides
   class(env) <- "terrio_vect"
   env
@@ -45,6 +49,8 @@
     filter_bbox = x$filter_bbox %||% numeric(),
     skip = x$skip %||% 0L,
     max_features = x$max_features %||% -1L,
+    open_opt_keys = x$open_opt_keys %||% character(),
+    open_opt_vals = x$open_opt_vals %||% character(),
     crs_overrides = crs_overrides
   )
 }
@@ -59,13 +65,15 @@
     bb <- as.double(x$filter_bbox %||% numeric())
     sk <- as.integer(x$skip %||% 0L)[1L]
     mf <- as.integer(x$max_features %||% -1L)[1L]
+    oo_keys <- as.character(x$open_opt_keys %||% character())
+    oo_vals <- as.character(x$open_opt_vals %||% character())
     if (!is.null(x$raw) && is.raw(x$raw)) {
-      h <- TrVect$open_bytes(x$raw, x$raw_name %||% "rehydrated.fgb", olyr, bb, sk, mf)
+      h <- TrVect$open_bytes(x$raw, x$raw_name %||% "rehydrated.fgb", olyr, bb, sk, mf, oo_keys, oo_vals)
     } else if (!is.null(x$path) && nzchar(x$path) && file.exists(x$path)) {
-      h <- TrVect$open_path(x$path, olyr, bb, sk, mf)
+      h <- TrVect$open_path(x$path, olyr, bb, sk, mf, oo_keys, oo_vals)
     } else if (!is.null(x$path) && nzchar(x$path)) {
       # Core opens subdataset strings such as ZARR:"store.zarr":/arr, which file.exists() misses.
-      h <- tryCatch(TrVect$open_path(x$path, olyr, bb, sk, mf), error = function(e) {
+      h <- tryCatch(TrVect$open_path(x$path, olyr, bb, sk, mf, oo_keys, oo_vals), error = function(e) {
         stop(sprintf("Can't reopen this vector's source '%s' after `readRDS()`: %s", .redact_url_query(x$path), conditionMessage(e)), call. = FALSE)
       })
     } else {
@@ -142,17 +150,23 @@
 #'   file, URL or raw bytes.
 #' @param skip Number of initial features to skip (`0L` default).
 #' @param max_features Maximum number of features to read (`-1L` for all).
-#'   `ext`, `skip` and `max_features` apply when reading a file, URL or raw bytes;
-#'   they are an error for other input.
+#'   `ext`, `skip`, `max_features` and `open_options` apply when reading a file,
+#'   URL or raw bytes; they are an error for other input.
 #' @param geom_cols Character vector of length 2 naming coordinate columns when
 #'   `x` is a point `data.frame` (defaults to auto-detecting `x`/`y` or
 #'   `lon`/`lat`).
 #' @param attrs Optional `data.frame` of feature attributes when `x` is a
 #'   character vector of WKT geometries or a 'wk' vector.
 #' @param name Virtual filename hint when `x` is a `raw` vector.
-#' @return An object of class `"terrio_vect"`. Saving a URL-backed vector with
-#'   `saveRDS()` stores the source URL verbatim (including any query-string
-#'   credentials) so `readRDS()` can reopen it.
+#' @param open_options Driver open options as a named vector (coerced to
+#'   character) or `"KEY=VALUE"` strings (e.g. `c(ZOOM_LEVEL = "2", CLIP = "NO")`
+#'   for `PMTiles`/`MBTiles`, `X_POSSIBLE_NAMES`/`Y_POSSIBLE_NAMES` for `CSV`).
+#'   Applies only when reading a file, URL or raw bytes.
+#' @return An object of class `"terrio_vect"`. Saving a file- or URL-backed
+#'   vector with `saveRDS()` stores the source location and `open_options`
+#'   verbatim in plaintext (including any query-string or option credentials) so
+#'   `readRDS()` can reopen it; avoid sharing `.rds` files saved with
+#'   credential-bearing URLs or options.
 #' @export
 #' @examples
 #' poly <- tr_vector("POLYGON ((-100 18, -98 18, -98 20, -100 20, -100 18))", crs = "EPSG:4326")
@@ -167,10 +181,12 @@ tr_vector <- function(
     max_features = -1L,
     geom_cols = NULL,
     attrs = NULL,
-    name = "memory.geojson") {
+    name = "memory.geojson",
+    open_options = character()) {
+  oo <- .split_kv_options(open_options, "open_options")
   if (inherits(x, "terrio_vect")) {
-    if (!is.null(ext) || !identical(as.integer(skip)[1L], 0L) || !identical(as.integer(max_features)[1L], -1L)) {
-      stop("`ext`, `skip` and `max_features` apply only when reading a file or raw bytes.", call. = FALSE)
+    if (!is.null(ext) || !identical(as.integer(skip)[1L], 0L) || !identical(as.integer(max_features)[1L], -1L) || length(oo$keys) > 0L) {
+      stop("`ext`, `skip`, `max_features` and `open_options` apply only when reading a file, URL or raw bytes.", call. = FALSE)
     }
     if (!is.null(crs) && !identical(crs, "")) {
       stop("`crs` doesn't apply to a `terrio_vect`; set it with `tr_assign_crs()`.", call. = FALSE)
@@ -196,8 +212,8 @@ tr_vector <- function(
   is_single_dataset_str <- !is_wk && is.character(x) && length(x) == 1L && !is.na(x[1L]) &&
     is.null(attrs) && (file.exists(x[1L]) || !isTRUE(tr_is_geometry_text_impl(x[1L])))
   from_memory <- is_wk || (!is.raw(x) && !is_single_dataset_str)
-  if (from_memory && (!is.null(ext) || !identical(as.integer(skip)[1L], 0L) || !identical(as.integer(max_features)[1L], -1L))) {
-    stop("`ext`, `skip` and `max_features` apply only when reading a file, URL or raw bytes.", call. = FALSE)
+  if (from_memory && (!is.null(ext) || !identical(as.integer(skip)[1L], 0L) || !identical(as.integer(max_features)[1L], -1L) || length(oo$keys) > 0L)) {
+    stop("`ext`, `skip`, `max_features` and `open_options` apply only when reading a file, URL or raw bytes.", call. = FALSE)
   }
   if (!from_memory && nzchar(crs)) {
     stop("`crs` doesn't apply to a file, URL or raw bytes, which carry their own; set it after reading with `tr_assign_crs()`.", call. = FALSE)
@@ -232,7 +248,7 @@ tr_vector <- function(
     lyr_str <- as.character(layer)[1L]
     sk_int <- as.integer(skip)[1L]
     mf_int <- as.integer(max_features)[1L]
-    h <- TrVect$open_bytes(x, nm_str, lyr_str, bbox_vec, sk_int, mf_int)
+    h <- TrVect$open_bytes(x, nm_str, lyr_str, bbox_vec, sk_int, mf_int, oo$keys, oo$vals)
     return(.new_terrio_vect(
       h,
       raw = x,
@@ -241,7 +257,9 @@ tr_vector <- function(
       active_layer = h$active_layer_name(),
       filter_bbox = bbox_vec,
       skip = sk_int,
-      max_features = mf_int
+      max_features = mf_int,
+      open_opt_keys = oo$keys,
+      open_opt_vals = oo$vals
     ))
   }
   if (is.matrix(x) && is.numeric(x) && ncol(x) >= 2L) {
@@ -287,7 +305,9 @@ tr_vector <- function(
       lyr_str,
       bbox_vec,
       sk_int,
-      mf_int
+      mf_int,
+      oo$keys,
+      oo$vals
     )
     return(.new_terrio_vect(
       h,
@@ -296,7 +316,9 @@ tr_vector <- function(
       active_layer = h$active_layer_name(),
       filter_bbox = bbox_vec,
       skip = sk_int,
-      max_features = mf_int
+      max_features = mf_int,
+      open_opt_keys = oo$keys,
+      open_opt_vals = oo$vals
     ))
   }
   stop(sprintf("Cannot construct `terrio_vect` from object of class '%s'.", class(x)[1L]), call. = FALSE)
