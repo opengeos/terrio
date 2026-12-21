@@ -71,7 +71,7 @@ fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         }
     };
     let made = opened.is_ok();
-    let created = opened.and_then(|mut f| std::io::Write::write_all(&mut f, bytes));
+    let created = opened.and_then(|mut f| std::io::Write::write_all(&mut f, bytes).map(|()| f));
     match created {
         // A folder that takes no new file: written in place, as `gtiff_update::stage_existing` does.
         Err(e) if matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem) => {
@@ -79,7 +79,7 @@ fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         }
         written => {
             let written = written
-                .and_then(|()| std::fs::set_permissions(&temporary, std::fs::metadata(path)?.permissions()))
+                .and_then(|f| crate::vsi::keep_permissions(&f, std::fs::metadata(path)?.permissions()))
                 .and_then(|()| std::fs::rename(&temporary, path));
             if written.is_err() && made {
                 let _ = std::fs::remove_file(&temporary);
