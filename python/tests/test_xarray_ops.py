@@ -839,6 +839,76 @@ def test_zonal_stats_reads_only_lazy_zone_windows(files, monkeypatch, record_pro
     assert sum(reads) < H * W * data.dtype.itemsize
 
 
+def test_zonal_stats_of_a_dask_cube_reads_only_the_strips_of_lazy_weights(files, cube, monkeypatch):
+    """Weights opened lazily, with a dask cube whose chunks are partly far from the zones, are
+    read only where the strips are, not whole."""
+    pytest.importorskip("shapely")
+    from terrio.xarray import _io
+
+    real = _io._Source.read
+    reads = []
+
+    def read(source, bands, window):
+        """Record the bytes of each native window read."""
+        values = real(source, bands, window)
+        reads.append(values.nbytes)
+        return values
+
+    monkeypatch.setattr(_io._Source, "read", read)
+    weights = txr.open_rasterio(files["dem"]).squeeze("band", drop=True)
+    bounds = (500300, 4099400, 500600, 4099700)
+    out = cube.chunk({"time": 1, "y": 7, "x": 50}).terrio.zonal_stats(
+        bounds, stats=["weighted_mean"], weights=weights
+    )
+    assert np.isfinite(out.values).all()
+    assert reads and sum(reads) < H * W * weights.dtype.itemsize / 4
+
+
+def test_zonal_stats_of_a_cube_releases_a_block_before_reading_the_next(files, monkeypatch):
+    """Without read-ahead (a small batch_bytes), the block reduced, its weights included, is
+    released before the next one is read."""
+    pytest.importorskip("shapely")
+    import weakref
+    from concurrent.futures import ThreadPoolExecutor
+
+    from terrio.xarray import _zonal
+
+    held = []
+
+    class Numpy:
+        """numpy, recording the arrays the reader makes."""
+
+        def __getattr__(self, name):
+            return getattr(np, name)
+
+        def asarray(self, *args, **kwargs):
+            out = np.asarray(*args, **kwargs)
+            held.append(weakref.ref(out))
+            return out
+
+    reads = []
+
+    class Executor(ThreadPoolExecutor):
+        """Checks, at each read, that the blocks read before are gone."""
+
+        def submit(self, fn, *args, **kwargs):
+            if fn.__name__ == "read":
+                reads.append(sum(ref() is not None for ref in held))
+            return super().submit(fn, *args, **kwargs)
+
+    monkeypatch.setattr(_zonal, "np", Numpy())
+    monkeypatch.setattr(_zonal, "ThreadPoolExecutor", Executor)
+    monkeypatch.setattr(_zonal, "_STRIP_PIXELS", 3 * W)
+    data = txr.open_rasterio(files["dem"])  # a length-one band: the cube reducer
+    weights = txr.open_rasterio(files["dem"]).squeeze("band", drop=True)
+    with pytest.warns(RuntimeWarning, match="more than batch_bytes"):
+        out = data.terrio.zonal_stats(
+            files["zones"], stats=["weighted_mean"], weights=weights, batch_bytes=1
+        )
+    assert np.isfinite(out.values).any()
+    assert len(reads) > 2 and reads == [0] * len(reads)
+
+
 def test_zonal_stats_uses_the_active_geodataframe_geometry(files, cube):
     """Use a renamed active geometry after a secondary geometry, preserving attributes."""
     gpd = pytest.importorskip("geopandas")

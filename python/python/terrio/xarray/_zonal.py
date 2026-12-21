@@ -391,28 +391,31 @@ def _reduce(arrays, other, shape, fills, reducer, boxes, budget, weight=None) ->
     # Rust counts complete zones simultaneously open across strips, including overlaps.
     kept = reducer.retained_bytes
 
-    ends = np.cumsum(arrays[0].chunks[-2]) if arrays[0].chunks is not None else None
-
-    def read_pixels(rows: slice, cols: slice) -> int:
-        """Count decoded pixels, including whole spatial chunks for Dask reads.
+    def read_pixels(rows: slice, cols: slice, array: xarray.DataArray = arrays[0]) -> int:
+        """Count decoded pixels of `array`, including whole spatial chunks for Dask reads.
 
         Args:
             rows: Rows requested by the block.
             cols: Columns requested by the block.
+            array: The array read.
 
         Returns:
             The number of decoded pixels per spatial slice.
         """
-        if ends is not None:
+        if array.chunks is not None:
+            ends = np.cumsum(array.chunks[-2])
             first = int(np.searchsorted(ends, rows.start, side="right"))
             last = int(np.searchsorted(ends, rows.stop - 1, side="right"))
-            return int(ends[last] - (ends[first - 1] if first else 0)) * arrays[0].shape[-1]
-        return (rows.stop - rows.start) * (cols.stop - cols.start)
+            return int(ends[last] - (ends[first - 1] if first else 0)) * array.shape[-1]
+        start, stop, _ = cols.indices(array.shape[-1])  # a dask block's are all of them
+        return (rows.stop - rows.start) * (stop - start)
 
     largest = max((read_pixels(r, c) for r, c, _ in blocks), default=0)
     if weight is not None:
-        # The weights of a block, and of the one read ahead, shared by every slice.
-        budget = max(budget - 2 * largest * weight[0].dtype.itemsize, 1)
+        # The weights of a block, and of the one read ahead, shared by every slice; of their
+        # own chunks, which may be taller than the data's.
+        held = max(read_pixels(r, c, weight[0]) for r, c, _ in blocks) * weight[0].dtype.itemsize
+        budget = max(budget - 2 * held, 1)
     per = math.prod(shape[1:]) if other else 1
     pixels = [per * largest * a.dtype.itemsize for a in arrays]
     size = [p + per * kept for p in pixels]
@@ -465,7 +468,7 @@ def _reduce(arrays, other, shape, fills, reducer, boxes, budget, weight=None) ->
                 dask.array.block(
                     [
                         [
-                            s.data[..., y, x]
+                            s[..., y, x].data  # sliced first: a lazy array reads only this
                             if near
                             # No zone reads these.
                             else dask.array.zeros(
@@ -531,7 +534,9 @@ def _reduce(arrays, other, shape, fills, reducer, boxes, budget, weight=None) ->
                 )
             if b == len(blocks) - 1:
                 put(0 if batch is None else batch[0], streams)
-            data, weights = {}, None  # not held while the next one is read
+            # Not held while the next one is read.
+            data, values, weights, window_weights = {}, None, None, None
             if following and not ahead:
+                future = None  # its result is the block just reduced
                 future = reader.submit(read, *following[:2], blocks[following[2]])
     return outs
