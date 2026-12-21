@@ -3672,9 +3672,10 @@ without densification, so edges are straight in the input CRS after reprojection
 as in GDAL vector clipping. `--layer` selects input
 layers. A vector template's polygons are unioned, with `--like-layer`,
 `--like-where` or `--like-sql` selecting/filtering its features. SQL uses Terrio's
-existing documented vector SELECT subset. A filter selecting no polygonal features,
-or a template containing only null geometries, produces an empty output with
-success status. Raster templates use rectangular
+existing documented vector SELECT subset. A template point or line is skipped with a
+warning, as in GDAL. A template with no polygon, including a filter selecting no
+polygonal features or a template of only null geometries, is an error ("no clipping
+geometry found", as GDAL's), and nothing is written. Raster templates use rectangular
 bounds, including rotated-grid bounds; lazy raster pixels are not decoded.
 
 Polygon holes and boundary points/lines are included. Null/empty intersections

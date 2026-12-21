@@ -28,6 +28,10 @@ pub struct ClipRegion {
     pub geometry: Geometry,
     /// Coordinate reference of the region, when different from the input's.
     pub crs: Option<SpatialRef>,
+    /// The bounds, in `crs`, of the collection features of a template that hold points or lines
+    /// beside their polygons. The region drops those members; `gdal raster clip --only-bbox`
+    /// still takes their extent, and refuses to mask with such a template.
+    pub dropped_extent: Option<(f64, f64, f64, f64)>,
 }
 
 /// Selection and attribute/SQL filtering of a vector clipping template.
@@ -54,6 +58,7 @@ impl ClipRegion {
                 interiors: vec![],
             },
             crs,
+            dropped_extent: None,
         })
     }
 
@@ -93,7 +98,7 @@ impl ClipRegion {
         require_valid(&geometry, 0)?;
         polygons(&geometry, 0)?;
         let crs = crs.or_else(|| json.then(|| SpatialRef::from_layer(layer)));
-        Ok(Self { geometry, crs })
+        Ok(Self { geometry, crs, dropped_extent: None })
     }
 
     /// Unions the areal features of a template layer, as GDAL 3.13.3's clip template does
@@ -105,6 +110,7 @@ impl ClipRegion {
     pub fn from_layer(layer: &Layer) -> Result<Self> {
         let mut shapes = Vec::new();
         let mut skipped = false;
+        let mut dropped: Vec<(f64, f64, f64, f64)> = Vec::new();
         for f in &layer.features {
             let Some(g) = &f.geometry else { continue };
             if !is_areal(g) {
@@ -112,6 +118,9 @@ impl ClipRegion {
                 continue;
             }
             require_valid(g, f.fid)?;
+            if has_non_areal_member(g) {
+                dropped.extend(g.bbox().map(|b| (b.min_x, b.min_y, b.max_x, b.max_y)));
+            }
             shapes.push(areal_polygons(g, f.fid)?);
         }
         if skipped {
@@ -124,7 +133,7 @@ impl ClipRegion {
             _ => from_polygons(union_regions(&shapes)?),
         };
         let crs = SpatialRef::from_layer(layer);
-        Ok(Self { geometry, crs: (!crs.is_unknown()).then_some(crs) })
+        Ok(Self { geometry, crs: (!crs.is_unknown()).then_some(crs), dropped_extent: crate::vector::extent_of(dropped.into_iter()) })
     }
 
     /// Selects/filters a vector template and unions its polygonal features.
@@ -210,6 +219,11 @@ impl ClipRegion {
 }
 
 /// The polygons of an areal geometry; a collection contributes its areal members only.
+/// Whether a collection holds a member that is not areal (a point or a line).
+fn has_non_areal_member(g: &Geometry) -> bool {
+    matches!(g, Geometry::GeometryCollection(gs) if gs.iter().any(|m| !is_areal(m) || has_non_areal_member(m)))
+}
+
 fn areal_polygons(g: &Geometry, fid: u64) -> Result<geo::MultiPolygon<f64>> {
     match g {
         Geometry::GeometryCollection(gs) => {
@@ -976,7 +990,7 @@ mod tests {
         assert_eq!(triangle.input_filter(local), Some((0., 0., 4., 3.)));
         let own_crs = ClipRegion::bbox([0., 0., 2., 2.], Some(SpatialRef::parse("EPSG:3857").unwrap())).unwrap();
         assert_eq!(own_crs.input_filter(local), None);
-        assert_eq!(ClipRegion { geometry: Geometry::MultiPolygon(vec![]), crs: None }.input_filter(local), None);
+        assert_eq!(ClipRegion { geometry: Geometry::MultiPolygon(vec![]), crs: None, dropped_extent: None }.input_filter(local), None);
         // A service applies a box by its own rules, and a remote file is read whole: no filter.
         for path in
             ["WFS:http://127.0.0.1/ows?typename=a", "OAPIF:http://127.0.0.1/collections/a", "https://127.0.0.1/a.fgb", "s3://b/a.fgb"]

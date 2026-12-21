@@ -992,12 +992,16 @@ supported transformers, built-in functions, kernels and masks.
 
 `clip_raster(src, bbox=...)` clips a raster as `gdal raster clip` does: a bounding box (`bbox`,
 in `bbox_crs`), or a polygon (`geometry`, in `geometry_crs`, or the areal features of `like`).
-A bounding box, any region with `only_bbox=True`, or a polygon that is an axis-aligned rectangle, keeps the window it covers; another polygon
-keeps the pixels it touches and sets the rest to nodata (0 without one), or to 0 in a new alpha
+A bounding box, any region with `only_bbox=True`, or a polygon that is an axis-aligned rectangle, keeps the
+window it covers (the rectangle path); another polygon, or any region with `add_alpha=True`, is warped: it
+keeps the pixels the polygon touches and sets the rest to nodata (0 without one), or to 0 in a new alpha
 band with `add_alpha=True`. A region reaching beyond the raster is an error unless
-`allow_bbox_outside_source=True`. A source path with a dataset mask keeps the window's mask in a
-GeoTIFF or COG `dst` and raises for another format or without `dst`; a polygon clip applies the mask
-(a `Raster` object's mask is not read). `warp(cutline_all_touched=True)` masks with the same
+`allow_bbox_outside_source=True`, which pads with nodata (0 without one). A template collection
+holding a point or line beside its polygon widens the `only_bbox` window, as in GDAL, and cannot be a
+polygon mask. A source path with a dataset mask keeps the window's mask on the rectangle path, in a
+GeoTIFF or COG `dst` (padding is masked), and raises for another format or without `dst`. The
+returned `Raster` does not carry that mask: reopen `dst` to keep it. The polygon and alpha path applies the
+mask instead (a `Raster` object's mask is not read). `warp(cutline_all_touched=True)` masks with the same
 all-touched rule.
 
 ## Analysis and topology

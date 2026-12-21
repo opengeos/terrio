@@ -1,7 +1,7 @@
 //! `clip_raster`: GDAL's `gdal raster clip`.
 
 use crate::invalid;
-use crate::ops::{input_raster, keep_py_source_mask, raster_path, srs};
+use crate::ops::{finish_raster_from, input_raster, keep_py_source_mask, raster_path, srs};
 use crate::raster::PyRaster;
 use crate::vector_geom::clip_region;
 use pyo3::prelude::*;
@@ -96,6 +96,8 @@ fn clip_raster(
         None => ClipExtent::Region(region),
     };
     let o = RasterClipOptions { extent, only_bbox, allow_outside: allow_bbox_outside_source, add_alpha };
+    // Every input, as the CLI: writing over a `{dst}.msk` or `.ovr` that one of them is must not delete it.
+    let inputs: Vec<&Bound<'_, PyAny>> = std::iter::once(src).chain(like).collect();
     let (out, mask) = crate::with_warnings(py, || match (&path, &ds) {
         (Some(p), _) => clip_lazy(&mut terrio::open_raster_lazy(p)?, &o),
         (None, Some(ds)) => Ok((clip(ds, &o)?, None)),
@@ -111,9 +113,9 @@ fn clip_raster(
             return Err(invalid("this output format does not preserve dataset masks; write GeoTIFF or COG"));
         }
         write.mask = mask;
-        keep_py_source_mask(&mut write, dst, &[src]);
+        keep_py_source_mask(&mut write, dst, &inputs);
         crate::with_warnings(py, || terrio::write_raster_dataset(&out, dst, &write))?;
         return Ok(PyRaster::from_dataset(out));
     }
-    crate::ops::finish_raster(py, out, dst, format, compress, tile_size, bigtiff, options)
+    finish_raster_from(py, out, dst, format, compress, tile_size, bigtiff, options, &inputs)
 }

@@ -206,3 +206,85 @@ def test_polygon_clip_of_a_masked_source_makes_the_masked_pixels_nodata(masked_p
     sub = mask[10:40, 0:30] == 0
     assert (got[sub] == 0).all()  # no nodata value: 0
     assert (got[~sub] != 0).any()
+
+
+def test_writing_dst_keeps_a_template_that_is_its_mask_sidecar(src, tmp_path):
+    # The template is `{dst}.msk`, which writing `dst` deletes unless it is an input of the clip.
+    template = tmp_path / "o.tif.msk"
+    terrio.clip_raster(
+        src, str(template), bbox=(500000.0, 4439700.0, 500400.0, 4440000.0), format="GTiff"
+    )
+    dst = str(tmp_path / "o.tif")
+    src.write(dst)  # replacing an existing file is what removes its stale sidecars
+    terrio.clip_raster(src, dst, like=str(template))
+    assert template.exists()
+
+
+def test_clip_of_a_template_with_a_point_next_to_a_polygon_warns(src, tmp_path):
+    import json
+
+    ring = [[500055, 4439930], [500257, 4439881], [500155, 4439760], [500055, 4439930]]
+    features = [
+        {
+            "type": "Feature",
+            "properties": {},
+            "geometry": {"type": "Polygon", "coordinates": [ring]},
+        },
+        {
+            "type": "Feature",
+            "properties": {},
+            "geometry": {"type": "Point", "coordinates": [500350, 4439720]},
+        },
+    ]
+    like = {
+        "type": "FeatureCollection",
+        "crs": {"type": "name", "properties": {"name": "EPSG:32613"}},
+        "features": features,
+    }
+    path = tmp_path / "like.geojson"
+    path.write_text(json.dumps(like))
+    with pytest.warns(UserWarning, match="non-polygonal geometry"):
+        terrio.clip_raster(src, like=str(path))
+    with pytest.warns(UserWarning, match="non-polygonal geometry"):
+        terrio.clip_vector(str(path), like=str(path))
+
+
+def test_a_template_collection_with_a_point_widens_only_bbox_and_cannot_mask(src):
+    # GDAL 3.13.3: only_bbox gives 30x21 at (500050, 4439930); a mask fails
+    # ("Cannot open GEOMETRYCOLLECTION").
+    import json
+
+    gj = json.dumps(
+        {
+            "type": "FeatureCollection",
+            "crs": {"type": "name", "properties": {"name": "EPSG:32613"}},
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {},
+                    "geometry": {
+                        "type": "GeometryCollection",
+                        "geometries": [
+                            {
+                                "type": "Polygon",
+                                "coordinates": [
+                                    [
+                                        [500055, 4439930],
+                                        [500257, 4439881],
+                                        [500155, 4439760],
+                                        [500055, 4439930],
+                                    ]
+                                ],
+                            },
+                            {"type": "Point", "coordinates": [500350, 4439720]},
+                        ],
+                    },
+                }
+            ],
+        }
+    )
+    out = terrio.clip_raster(src, like=gj, only_bbox=True)
+    assert (out.width, out.height) == (30, 21)
+    assert out.transform[0] == 500050.0 and out.transform[3] == 4439930.0
+    with pytest.raises(Exception, match="cutline"):
+        terrio.clip_raster(src, like=gj)

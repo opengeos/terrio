@@ -274,14 +274,22 @@ impl Plan {
         if gt[1] <= 0. || gt[5] > 0. {
             return Err(invalid("raster clip of a bottom-up raster is not supported"));
         }
-        let (mut polygons, crs) = match &o.extent {
+        let (mut polygons, crs, extra) = match &o.extent {
             ClipExtent::Bbox(b, crs) => {
                 let r = super::vector_clip::ClipRegion::bbox(*b, crs.clone())?;
-                (region_polygons(&r.geometry), r.crs)
+                (region_polygons(&r.geometry), r.crs, None)
             }
-            ClipExtent::Region(r) => (region_polygons(&r.geometry), r.crs.clone()),
+            ClipExtent::Region(r) => (region_polygons(&r.geometry), r.crs.clone(), r.dropped_extent),
         };
-        let env = envelope(&polygons).ok_or_else(|| invalid("the clip region has no polygon"))?;
+        let mut env = envelope(&polygons).ok_or_else(|| invalid("the clip region has no polygon"))?;
+        // GDAL's template is the union of its features, so a collection's points and lines stay in
+        // it: they widen the bounding box, and a cutline of such a union cannot be opened.
+        if let Some(x) = extra {
+            if !o.only_bbox {
+                return Err(invalid("the clip template has points or lines in a collection, which cannot be a cutline; use only_bbox"));
+            }
+            env = (env.0.min(x.0), env.1.min(x.1), env.2.max(x.2), env.3.max(x.3));
+        }
         if o.only_bbox {
             polygons = vec![vec![rect_ring(env)]];
         }
@@ -702,6 +710,25 @@ mod tests {
         let gc = format!("GEOMETRYCOLLECTION ({TRI}, POINT (-104.5 40.4))");
         let w = vector_bbox_window(&UTM_GT, 1200, 600, &utm, &layer_of(&[&gc])).unwrap();
         assert_eq!((w.x, w.y, w.width, w.height), (684, 77, 343, 335));
+    }
+
+    #[test]
+    fn a_template_collection_with_a_point_widens_only_bbox_and_cannot_mask() {
+        // GDAL 3.13.3 `gdal raster clip --like template.geojson --only-bbox` of a collection of
+        // TRIANGLE_UTM and POINT (500350 4439720) gives 30x21 at (500050, 4439930); without
+        // `--only-bbox` it fails with "Cannot open GEOMETRYCOLLECTION (...)".
+        let gc = format!("GEOMETRYCOLLECTION ({TRIANGLE_UTM}, POINT (500350 4439720))");
+        let template = layer_of(&[&gc]).with_crs_epsg(32613);
+        let extent = ClipExtent::Region(ClipRegion::from_layer(&template).unwrap());
+        let ds = utm_raster();
+        let out = clip(&ds, &RasterClipOptions { only_bbox: true, ..opts(extent.clone()) }).unwrap();
+        assert_eq!((out.raster.cols, out.raster.rows), (30, 21));
+        let gt = out.geo_transform();
+        assert_eq!((gt[0], gt[3]), (500050.0, 4439930.0));
+        for add_alpha in [false, true] {
+            let e = clip(&ds, &RasterClipOptions { add_alpha, ..opts(extent.clone()) });
+            assert!(matches!(e, Err(Error::InvalidArgument(_))), "add_alpha={add_alpha}");
+        }
     }
 
     #[test]

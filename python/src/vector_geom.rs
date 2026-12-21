@@ -323,8 +323,29 @@ fn clip_vector(
 
 /// The clip region of `bbox`, `geometry` or `like` (exactly one), in `crs` when given, as
 /// `clip_vector` and `clip_raster` read it.
+///
+/// The warnings its construction records (a template's skipped points and lines) are issued here,
+/// whether it succeeds or fails. As in `with_warnings`, those left by earlier calls are dropped first.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn clip_region(
+    py: Python<'_>,
+    bbox: Option<[f64; 4]>,
+    geometry: Option<&Bound<'_, PyAny>>,
+    like: Option<&Bound<'_, PyAny>>,
+    crs: Option<String>,
+    like_layer: Option<String>,
+    like_where: Option<String>,
+    like_sql: Option<String>,
+) -> PyResult<terrio::ops::vector_clip::ClipRegion> {
+    let _ = terrio::warnings::take();
+    let region = build_clip_region(py, bbox, geometry, like, crs, like_layer, like_where, like_sql);
+    let warned = crate::issue_warnings(py, terrio::warnings::take());
+    let region = region?;
+    warned.map(|()| region)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_clip_region(
     py: Python<'_>,
     bbox: Option<[f64; 4]>,
     geometry: Option<&Bound<'_, PyAny>>,

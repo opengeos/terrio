@@ -93,7 +93,7 @@ def same_nodata(a, b):
                for x, y in zip(a, b))
 
 
-def compare(ref, out, known=None):
+def compare(ref, out, known=None, src=None):
     """-> (status, detail). `known` is None, 'corner' (all-touched corner pixels), 'densify' (undensified cutline) or 'mask' (the source's dataset mask applied by a polygon clip)."""
     g, t = read(ref), read(out)
     problems = []
@@ -119,16 +119,27 @@ def compare(ref, out, known=None):
                                     f"(GDAL 3.13.3 GDALWARP_DENSIFY_CUTLINE=YES, gdalwarp_lib.cpp:5289-5345); "
                                     f"{pixels} of {g['data'].size} pixels differ, {masks} mask values differ")
         if known == 'mask' and not flags:
-            # GDAL's all-touched cutline warp ignores a dataset mask; terrio applies it, as `terrio warp` does:
-            # differing pixels are only where terrio's result is empty (alpha 0, else nodata or 0).
-            bands = g['data'].shape[0]
-            empty = (t['data'][-1] == 0) if bands == 2 else (t['data'][0] == (t['nodata'][0] or 0))
-            hidden = ((g['data'] != t['data']) & empty).sum() if bands == 1 else ((g['data'][0] != t['data'][0]) & empty).sum() + ((g['data'][1] != t['data'][1]) & empty).sum()
-            if hidden != pixels:
-                return 'differs', f'{pixels - hidden} pixels differ where terrio is not empty; ' + detail
+            # GDAL's all-touched cutline warp ignores a dataset mask; terrio applies it, as `terrio warp` does.
+            # Only pixels the source's mask marks invalid may differ (pixel values and mask values, every
+            # band), and terrio's result must be empty there (alpha 0, else nodata or 0).
+            sm = read(src)
+            sg = sm['gt']
+            ox, oy = round((t['gt'][0] - sg[0]) / sg[1]), round((t['gt'][3] - sg[3]) / sg[5])
+            rows, cols = t['data'].shape[1:]
+            invalid = sm['mask'][0][oy:oy + rows, ox:ox + cols] == 0
+            if invalid.shape != (rows, cols):
+                return 'differs', 'the output lies outside the source; ' + detail
+            diff = (g['data'] != t['data']) | (g['mask'] != t['mask'])
+            stray = int((diff & ~invalid).sum())
+            if stray:
+                return 'differs', f'{stray} values differ at pixels the source mask marks valid; ' + detail
+            alpha = t['data'].shape[0] == 2
+            empty = (t['data'][-1] == 0) if alpha else (t['data'][0] == (t['nodata'][0] or 0))
+            if int(((g['data'] != t['data']).any(axis=0) & ~empty).sum()):
+                return 'differs', 'pixels differ where terrio is not empty; ' + detail
             return 'not compared', (f"known difference: terrio applies the source's dataset mask to a polygon clip and "
-                                    f"GDAL's all-touched cutline warp ignores it; {pixels} of {g['data'].size} pixels differ, all "
-                                    f"empty in terrio, {masks} mask values differ")
+                                    f"GDAL's all-touched cutline warp ignores it; {pixels} of {g['data'].size} pixels differ, "
+                                    f"all at source-masked pixels and empty in terrio, {masks} mask values differ")
         if known == 'corner' and not flags:
             def valid(d):
                 return int((d['mask'] != 0).sum())
@@ -159,7 +170,7 @@ def case(results, name, src, options, root, terrio, known=None, refuse=False, ex
     if refuse:
         results.append(dict(name=name, status='differs', detail='expected both to refuse; both clipped'))
         return
-    status, detail = compare(ref, out, known)
+    status, detail = compare(ref, out, known, src)
     if expect and status == 'identical':
         g = read(ref)
         if (g['size'][:2], g['gt'][0], g['gt'][3]) != expect:
