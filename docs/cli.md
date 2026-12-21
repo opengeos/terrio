@@ -1575,9 +1575,10 @@ of the COG, as well as the COG while it is written, and a slow or network drive 
 speed. `TERRIO_TMPDIR` (or `CPL_TMPDIR`) names another directory for them. An output through a
 symbolic link, or a `/dev/stdout` redirected to a file, spools beside the file it names; a pipe or
 device spools in the system's temporary directory. Zip members extracted to be read, remote inputs
-downloaded whole and copies to an object store use the `TERRIO_TMPDIR` (or `CPL_TMPDIR`) directory
-too, else the system's; a directory named there that does not exist fails them, naming it. Point cloud
-writers, the OSM reader and SOZip writes still use the system's temporary directory.
+downloaded whole and copies to an object store spooled to a file use the `TERRIO_TMPDIR` (or
+`CPL_TMPDIR`) directory too, else the system's; a directory named there that does not exist fails
+them, naming it. Point cloud writers, the OSM reader and SOZip writes still use the system's
+temporary directory.
 The spool directory must be writable even when replacing an existing writable output file;
 choose an override directory when the output directory does not permit creating files.
 

@@ -1927,7 +1927,8 @@ fn probe_from<R: Read + Seek>(reader: R, inner: Option<&str>, n: u64, with_copy:
     if copied.is_empty() || !single(&base) {
         return Ok(MemberProbe { file, copy: None });
     }
-    let temp = crate::config::temp_folder("terrio-")?;
+    // Without a folder for the copy, the prefix still judges the member.
+    let Ok(temp) = crate::config::temp_folder("terrio-") else { return Ok(MemberProbe { file, copy: None }) };
     for (name, bytes) in &copied {
         let path = temp.path().join(name);
         if let Some(parent) = path.parent() {
@@ -2673,6 +2674,20 @@ mod tests {
         let dir_probe = probe_location(&dir_loc, 4, false).unwrap();
         assert!(dir_probe.file.is_none() && dir_probe.copy.is_none());
         assert!(member_head(&dir_loc, 4).is_none());
+    }
+
+    /// Catches a temporary directory that cannot be made discarding the main member's prefix, so
+    /// a VRT named `data.tif` beside a `.hdr` passed `check_drivers(path, ["GTiff"])`.
+    #[test]
+    fn member_probe_keeps_prefix_when_the_temporary_directory_is_missing() {
+        let vrt = b"<VRTDataset rasterXSize=\"1\" rasterYSize=\"1\"></VRTDataset>";
+        let (d, zip) = archive(&[("data.tif", vrt, false), ("data.hdr", b"ENVI\n", false)]);
+        let path = format!("/vsizip/{zip}/data.tif");
+        let missing = d.path().join("missing");
+        with_options(&[("TERRIO_TMPDIR", missing.to_str().unwrap())], || {
+            let err = crate::formats::check_drivers(&path, &["GTiff".to_string()]).unwrap_err().to_string();
+            assert!(err.contains("holds VRT data"), "{err}");
+        });
     }
 
     /// Catches a sidecar failing size, ratio, or cumulative-budget limits discarding the main
