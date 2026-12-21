@@ -55,13 +55,28 @@ fn select_layer_index(ds: &VectorDataset, requested_layer: &str, single_layer_fa
     Err(savvy::Error::new(format!("Layer '{requested_layer}' not found")))
 }
 
-fn build_vector_open_options(layer: &str, bbox: RealSexp, skip: i32, max_features: i32) -> savvy::Result<VectorOpenOptions> {
+fn build_vector_open_options(
+    layer: &str,
+    bbox: RealSexp,
+    skip: i32,
+    max_features: i32,
+    oo_keys: StringSexp,
+    oo_vals: StringSexp,
+) -> savvy::Result<VectorOpenOptions> {
     let filter = parse_bbox_opt(bbox)?;
     let skip_n = skip.max(0) as usize;
     let max_opt = if max_features >= 0 { Some(max_features as usize) } else { None };
     let mut opts = VectorOpenOptions { spatial_filter: filter, skip_features: skip_n, max_features: max_opt, ..Default::default() };
     if !layer.trim().is_empty() {
         opts.layers.push(layer.to_string());
+    }
+    if oo_keys.len() != oo_vals.len() {
+        return Err(savvy::Error::new("open_options keys and values must have equal length"));
+    }
+    for (k, v) in oo_keys.iter().zip(oo_vals.iter()) {
+        if !opts.set(k, v).map_err(to_err)? {
+            return Err(savvy::Error::new(format!("unknown open option '{k}'")));
+        }
     }
     Ok(opts)
 }
@@ -190,17 +205,36 @@ pub(crate) fn field_value_to_text(fv: Option<&FieldValue>) -> Option<String> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[savvy]
 impl TrVect {
-    pub fn open_path(path: &str, layer: &str, bbox: RealSexp, skip: i32, max_features: i32) -> savvy::Result<Self> {
-        let opts = build_vector_open_options(layer, bbox, skip, max_features)?;
+    pub fn open_path(
+        path: &str,
+        layer: &str,
+        bbox: RealSexp,
+        skip: i32,
+        max_features: i32,
+        oo_keys: StringSexp,
+        oo_vals: StringSexp,
+    ) -> savvy::Result<Self> {
+        let opts = build_vector_open_options(layer, bbox, skip, max_features, oo_keys, oo_vals)?;
         let ds = terrio::open_vector(path, &opts).map_err(to_err)?;
         let idx = select_layer_index(&ds, layer, true)?;
         Ok(Self { ds, layer_idx: idx })
     }
 
-    pub fn open_bytes(raw: RawSexp, name: &str, layer: &str, bbox: RealSexp, skip: i32, max_features: i32) -> savvy::Result<Self> {
-        let opts = build_vector_open_options(layer, bbox, skip, max_features)?;
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_bytes(
+        raw: RawSexp,
+        name: &str,
+        layer: &str,
+        bbox: RealSexp,
+        skip: i32,
+        max_features: i32,
+        oo_keys: StringSexp,
+        oo_vals: StringSexp,
+    ) -> savvy::Result<Self> {
+        let opts = build_vector_open_options(layer, bbox, skip, max_features, oo_keys, oo_vals)?;
         let ds = terrio::memory::open_vector_bytes(raw.as_slice().to_vec(), name, &opts).map_err(to_err)?;
         let idx = select_layer_index(&ds, layer, true)?;
         Ok(Self { ds, layer_idx: idx })
