@@ -3066,6 +3066,29 @@ test("fillNodata: holes, nearest ties, explicit masks and invalid options", () =
   src.free(); out.free(); mask.free();
 });
 
+test("interpolateNa: methods, masks and invalid options", { skip: needs("vector-ops") }, () => {
+  const src = terrio.open(new TextEncoder().encode("ncols 3\nnrows 3\nxllcorner 0\nyllcorner 0\ncellsize 1\nNODATA_value -9999\n0 1 2\n3 -9999 5\n-9999 7 8\n"), "holes.asc");
+  const filled = (input, options) => {
+    const out = terrio.interpolateNa(input, options);
+    const values = [...out.readBand(1)];
+    out.free();
+    return values;
+  };
+  assert.deepEqual(filled(src), [0, 1, 2, 3, 3, 5, 3, 7, 8]);
+  for (const method of ["linear", "cubic"]) {
+    const values = filled(src, { method });
+    assert.ok(Math.abs(values[4] - 4) < 1e-5);
+    assert.equal(values[6], -9999); // outside the convex hull
+  }
+  const bytes = src.toBytes("holes.tif");
+  assert.deepEqual(filled({ bytes, filename: "holes.tif" }, {}), filled(src));
+  const mask = terrio.open(new TextEncoder().encode("ncols 3\nnrows 3\nxllcorner 0\nyllcorner 0\ncellsize 1\n1 0 1\n1 1 1\n1 1 1\n"), "mask.asc");
+  assert.deepEqual(filled(src, { mask }), [0, 0, 2, 3, -9999, 5, -9999, 7, 8]);
+  assert.throws(() => terrio.interpolateNa(src, { method: "quintic" }), /nearest, linear, cubic/);
+  assert.throws(() => terrio.interpolateNa(src, { maxDistance: 1 }), /maxDistance/);
+  src.free(); mask.free();
+});
+
 test("native multidimensional views retain integer precision and store lifetimes", { skip: needs("netcdf-hdf5", "zarr") }, () => {
   const encode = (value) => new TextEncoder().encode(JSON.stringify(value));
   const files = { ".zgroup": encode({ zarr_format: 2 }), ".zattrs": encode({}) };

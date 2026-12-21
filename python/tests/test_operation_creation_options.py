@@ -40,6 +40,7 @@ OPERATIONS = [
     "sieve",
     "viewshed",
     "fill_nodata",
+    "interpolate_na",
     "pansharpen",
     "pansharpen_path",
     "unscale",

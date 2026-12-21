@@ -2032,9 +2032,11 @@ class TerrioArray(XRasterBase):
 
         Args:
             method: `nearest`, `linear` or `cubic`. The last two leave nodata outside the convex
-                hull of the valid pixels, and return float64 values.
+                hull of the valid pixels, and return float64 values (complex128 for complex
+                data).
             engine: `terrio`, in Rust, or `scipy`, `scipy.interpolate.griddata` as in rioxarray
-                (needs SciPy, always gives float64 values). Where several pixels are equally near,
+                (needs SciPy; `nearest` gives float64 values too, but arrays that are complex or
+                without valid pixels keep their data type). Where several pixels are equally near,
                 or the triangulation is not unique (as on regular grids), they can choose
                 differently.
 

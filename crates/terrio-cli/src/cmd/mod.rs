@@ -383,6 +383,7 @@ pub fn with_driver(input: &str, driver: Option<&str>) -> terrio::Result<String> 
 }
 
 pub mod gpkg;
+pub mod interpolate_na;
 
 pub mod pipeline;
 

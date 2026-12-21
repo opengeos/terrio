@@ -15,13 +15,18 @@
 //! Unlike [`fill_nodata`](super::fill_nodata), there is no search distance.
 //!
 //! Points of a grid are often cocircular or equidistant, where the Delaunay triangulation and the
-//! nearest point are not unique: SciPy's choice depends on rounding (and on qhull), so results can
-//! differ from its there. Here, [`nearest_valid`] takes the leftmost, then the uppermost of
-//! equidistant pixels; [`interpolate`] makes no promise on the triangles it chooses. Evenly spaced
-//! coordinates are replaced by exact multiples of the pixel size, so that a raster's origin does
-//! not change the result.
+//! nearest point are not unique. SciPy's choice depends on rounding (and on qhull), so its results
+//! can differ from these. Here, [`nearest_valid`] takes the leftmost, then the uppermost of
+//! equidistant pixels; [`interpolate`] makes no promise on the triangles it chooses.
+//!
+//! Coordinates carry rounding errors, which would break ties at random and make the result depend
+//! on the raster's origin. Coordinates within a millionth of a pixel of an even spacing are
+//! therefore taken as evenly spaced, and pixels whose width and height differ by less than a
+//! billionth as square.
 
-use crate::{Error, Result};
+use super::fill_nodata::{single_band, valid_pixels};
+use crate::raster::RasterData;
+use crate::{Error, RasterDataset, Result};
 use spade::handles::{FixedVertexHandle, InnerTag};
 use spade::{HasPosition, Point2, PositionInTriangulation, Triangulation as _};
 
@@ -35,6 +40,102 @@ pub enum ScatteredMethod {
     Cubic,
 }
 
+/// The interpolation of [`interpolate_na`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InterpolateNaMethod {
+    /// The value of the nearest valid pixel ([`nearest_valid`]).
+    #[default]
+    Nearest,
+    /// [`interpolate`] with [`ScatteredMethod::Linear`].
+    Linear,
+    /// [`interpolate`] with [`ScatteredMethod::Cubic`].
+    Cubic,
+}
+
+impl InterpolateNaMethod {
+    /// Parses `nearest`, `linear` or `cubic`, case-insensitively.
+    pub fn parse(name: &str) -> Result<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "nearest" => Ok(Self::Nearest),
+            "linear" => Ok(Self::Linear),
+            "cubic" => Ok(Self::Cubic),
+            _ => Err(Error::InvalidArgument(format!("unknown interpolation method '{name}' (nearest, linear, cubic)"))),
+        }
+    }
+}
+
+/// Options for [`interpolate_na`].
+#[derive(Debug, Clone)]
+pub struct InterpolateNaOptions<'a> {
+    /// The band to fill, from 1. The output contains only this band.
+    pub band: usize,
+    /// Validity mask, row by row: zero marks the pixels to fill. Overrides nodata.
+    pub mask: Option<&'a [u8]>,
+    /// The interpolation.
+    pub method: InterpolateNaMethod,
+}
+
+impl Default for InterpolateNaOptions<'_> {
+    fn default() -> Self {
+        Self { band: 1, mask: None, method: InterpolateNaMethod::default() }
+    }
+}
+
+/// Fills the missing pixels of a band from all its valid ones, without a search distance.
+///
+/// Returns a single-band raster with the source's nodata and georeferencing. `Nearest` keeps the
+/// band's type, and the other methods return Float64. These leave the pixels outside the convex
+/// hull of the valid ones at nodata, or unchanged when the band has none. Distances are in the
+/// raster's coordinates, so they account for pixels that are not square.
+///
+/// ```no_run
+/// use terrio::ops::interpolate_na::{InterpolateNaMethod, InterpolateNaOptions, interpolate_na};
+/// let src = terrio::open_raster("dem.tif")?;
+/// let filled = interpolate_na(&src, &InterpolateNaOptions { method: InterpolateNaMethod::Linear, ..Default::default() })?;
+/// terrio::write_raster_dataset(&filled, "filled.tif", &Default::default())?;
+/// # Ok::<(), terrio::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// When the band does not exist, the mask has another size, the band is complex, or the
+/// geotransform is sheared (a rotated one is not).
+pub fn interpolate_na(ds: &RasterDataset, o: &InterpolateNaOptions<'_>) -> Result<RasterDataset> {
+    let r = &ds.raster;
+    let n = r.cols * r.rows;
+    if ds.complex {
+        return Err(Error::Unsupported("interpolate_na requires real-valued bands".into()));
+    }
+    if o.band == 0 || o.band > r.bands || n == 0 {
+        return Err(Error::InvalidArgument("interpolate_na needs a nonempty raster and an existing band (from 1)".into()));
+    }
+    if o.mask.is_some_and(|m| m.len() != n) {
+        return Err(Error::InvalidArgument("the mask's size differs from the raster's".into()));
+    }
+    let [_, a, b, _, d, e] = ds.geo_transform();
+    let (dx, dy) = (a.hypot(d), b.hypot(e));
+    if (a * b + d * e).abs() > 1e-6 * dx * dy {
+        return Err(Error::Unsupported("interpolate_na needs a raster whose rows and columns are perpendicular".into()));
+    }
+    let axis = |n: usize, step: f64| -> Vec<f64> { (0..n).map(|i| i as f64 * step).collect() };
+    let (x, y) = (axis(r.cols, dx), axis(r.rows, dy));
+    let valid = valid_pixels(ds, o.band, o.mask);
+    let start = (o.band - 1) * n;
+    let method = match o.method {
+        InterpolateNaMethod::Nearest => {
+            let nearest = nearest_valid(&valid, &x, &y)?;
+            let data = crate::pixel::map_data!(&r.data, v => nearest.iter().map(|k| v[start + k]).collect());
+            return Ok(single_band(ds, o.band, data));
+        }
+        InterpolateNaMethod::Linear => ScatteredMethod::Linear,
+        InterpolateNaMethod::Cubic => ScatteredMethod::Cubic,
+    };
+    let band = super::BandView::of(r, o.band - 1);
+    let mut values: Vec<f64> = (0..n).map(|k| band.get(k)).collect();
+    interpolate(&mut values, &valid, &x, &y, method, ds.band_nodata(o.band))?;
+    Ok(single_band(ds, o.band, RasterData::F64(values)))
+}
+
 /// How far from the cells to fill points are kept to estimate gradients, in cells. A point's
 /// influence on the gradients falls about fourfold per cell, below the iteration's tolerance here.
 const GRADIENT_MARGIN: usize = 16;
@@ -42,24 +143,76 @@ const GRADIENT_MARGIN: usize = 16;
 const GRADIENT_TOLERANCE: f64 = 1e-6;
 const GRADIENT_ITERATIONS: usize = 400;
 
-/// Checks the sizes, and returns the pixels' positions along x and y, increasing from 0.
-///
-/// Reversing an axis, moving the origin and scaling both axes alike change neither the
-/// triangulation nor the nearest points: evenly spaced axes are counted in pixel heights, which
-/// makes the positions of square pixels exact integers.
-fn positions(x: &[f64], y: &[f64], len: usize) -> Result<(Vec<f64>, Vec<f64>)> {
-    if x.len().checked_mul(y.len()) != Some(len) {
+/// Whether an axis is strictly increasing or decreasing.
+fn is_monotonic(axis: &[f64]) -> bool {
+    axis.windows(2).all(|p| p[0] < p[1]) || axis.windows(2).all(|p| p[0] > p[1])
+}
+
+/// The distinct coordinates of an axis, and the index in them of each coordinate. They are sorted,
+/// but for an axis that is already in order, which stays as it is so that ties break alike.
+fn distinct(axis: &[f64]) -> (Vec<f64>, Vec<usize>) {
+    if is_monotonic(axis) {
+        return (axis.to_vec(), (0..axis.len()).collect());
+    }
+    let mut order: Vec<usize> = (0..axis.len()).collect();
+    order.sort_by(|&a, &b| axis[a].total_cmp(&axis[b]));
+    let (mut values, mut index) = (Vec::with_capacity(axis.len()), vec![0; axis.len()]);
+    for i in order {
+        if values.last() != Some(&axis[i]) {
+            values.push(axis[i]);
+        }
+        index[i] = values.len() - 1;
+    }
+    (values, index)
+}
+
+/// A grid with strictly monotonic coordinates, for one whose coordinates are unsorted or repeated.
+struct Rearranged {
+    x: Vec<f64>,
+    y: Vec<f64>,
+    /// The cell of this grid each pixel of the original one is at.
+    cell: Vec<usize>,
+    /// The pixel of the original grid that stands for each cell: the first valid one, if any.
+    pixel: Vec<usize>,
+    /// Whether that pixel is valid.
+    valid: Vec<bool>,
+}
+
+/// Checks the sizes and coordinates, and rearranges the grid when it is needed.
+fn rearrange(valid: &[bool], x: &[f64], y: &[f64]) -> Result<Option<Rearranged>> {
+    if x.len().checked_mul(y.len()) != Some(valid.len()) {
         return Err(Error::InvalidArgument("the array's size differs from its coordinates'".into()));
     }
     if x.len().max(y.len()) > u32::MAX as usize {
         return Err(Error::InvalidArgument("the array has too many rows or columns".into()));
     }
-    for axis in [x, y] {
-        let increasing = axis.windows(2).all(|p| p[0] < p[1]);
-        if axis.iter().any(|v| !v.is_finite()) || !(increasing || axis.windows(2).all(|p| p[0] > p[1])) {
-            return Err(Error::InvalidArgument("interpolation needs finite, strictly increasing or decreasing coordinates".into()));
+    if x.iter().chain(y).any(|v| !v.is_finite()) {
+        return Err(Error::InvalidArgument("interpolation needs finite coordinates".into()));
+    }
+    if is_monotonic(x) && is_monotonic(y) {
+        return Ok(None);
+    }
+    let ((x, column), (y, row)) = (distinct(x), distinct(y));
+    let width = x.len();
+    let cell: Vec<usize> = row.iter().flat_map(|i| column.iter().map(move |j| i * width + j)).collect();
+    let mut pixel = vec![0; x.len() * y.len()];
+    let mut valid_cells = vec![false; pixel.len()];
+    // Backwards, so that the first pixel of a cell comes last.
+    for (k, &cell) in cell.iter().enumerate().rev() {
+        if valid[k] || !valid_cells[cell] {
+            pixel[cell] = k;
+            valid_cells[cell] = valid[k];
         }
     }
+    Ok(Some(Rearranged { x, y, cell, pixel, valid: valid_cells }))
+}
+
+/// The pixels' positions along x and y, increasing from 0, from strictly monotonic coordinates.
+///
+/// Reversing an axis, moving the origin and scaling both axes alike change neither the
+/// triangulation nor the nearest points: evenly spaced axes are counted in pixel heights, which
+/// makes the positions of square pixels exact integers.
+fn positions(x: &[f64], y: &[f64]) -> (Vec<f64>, Vec<f64>) {
     // The spacing of an evenly spaced axis; `Some(None)` for a single coordinate.
     let step = |axis: &[f64]| -> Option<Option<f64>> {
         let n = axis.len();
@@ -72,27 +225,35 @@ fn positions(x: &[f64], y: &[f64], len: usize) -> Result<(Vec<f64>, Vec<f64>)> {
     if let (Some(dx), Some(dy)) = (step(x), step(y)) {
         let ratio = dx.unwrap_or(1.0) / dy.or(dx).unwrap_or(1.0);
         let ratio = if (ratio - 1.0).abs() < 1e-9 || dx.is_none() { 1.0 } else { ratio };
-        return Ok(((0..x.len()).map(|i| i as f64 * ratio).collect(), (0..y.len()).map(|i| i as f64).collect()));
+        return ((0..x.len()).map(|i| i as f64 * ratio).collect(), (0..y.len()).map(|i| i as f64).collect());
     }
     let raw = |axis: &[f64]| axis.iter().map(|v| (v - axis[0]).abs()).collect();
-    Ok((raw(x), raw(y)))
+    (raw(x), raw(y))
 }
 
 /// The index of the nearest valid pixel of each pixel (row by row): its own when it is valid, or
 /// when none is.
 ///
-/// `valid` has a row per `y` and a column per `x`.
+/// `valid` has a row per `y` and a column per `x`. Coordinates may be in any order, and repeated.
 ///
 /// # Errors
 ///
-/// When the sizes differ, or the coordinates are not finite and strictly monotonic.
+/// When the sizes differ, or the coordinates are not finite.
 pub fn nearest_valid(valid: &[bool], x: &[f64], y: &[f64]) -> Result<Vec<usize>> {
-    let (px, py) = positions(x, y, valid.len())?;
-    let (w, h) = (px.len(), py.len());
+    let grid = rearrange(valid, x, y)?;
     let mut out: Vec<usize> = (0..valid.len()).collect();
     if !valid.contains(&true) || !valid.contains(&false) {
         return Ok(out);
     }
+    if let Some(grid) = grid {
+        let nearest = nearest_valid(&grid.valid, &grid.x, &grid.y)?;
+        for k in (0..valid.len()).filter(|&k| !valid[k]) {
+            out[k] = grid.pixel[nearest[grid.cell[k]]];
+        }
+        return Ok(out);
+    }
+    let (px, py) = positions(x, y);
+    let (w, h) = (px.len(), py.len());
     // The nearest valid row of each pixel's column, above it and then on both sides.
     const NONE: u32 = u32::MAX;
     let mut rows = vec![NONE; valid.len()];
@@ -158,14 +319,18 @@ pub fn nearest_valid(valid: &[bool], x: &[f64], y: &[f64]) -> Result<Vec<usize>>
 }
 
 /// Replaces the pixels of `values` that are not `valid` with the interpolation of the valid ones,
-/// or with `fill` outside their convex hull (everywhere, when the valid pixels are all on a line).
+/// or with `fill` outside their convex hull (`None` leaves these unchanged).
 ///
-/// `values` and `valid` have a row per `y` and a column per `x`.
+/// When the valid pixels are all on a line, those between them on that line are interpolated along
+/// it, linearly or with a natural cubic spline (which SciPy does not do).
+///
+/// `values` and `valid` have a row per `y` and a column per `x`. Coordinates may be in any order,
+/// and repeated; of valid pixels at the same place, the first is used.
 ///
 /// # Errors
 ///
-/// When the sizes differ, or the coordinates are not finite and strictly monotonic.
-pub fn interpolate(values: &mut [f64], valid: &[bool], x: &[f64], y: &[f64], method: ScatteredMethod, fill: f64) -> Result<()> {
+/// When the sizes differ, or the coordinates are not finite.
+pub fn interpolate(values: &mut [f64], valid: &[bool], x: &[f64], y: &[f64], method: ScatteredMethod, fill: Option<f64>) -> Result<()> {
     let margin = match method {
         ScatteredMethod::Linear => 0,
         ScatteredMethod::Cubic => GRADIENT_MARGIN,
@@ -180,26 +345,41 @@ fn interpolate_with_margin(
     x: &[f64],
     y: &[f64],
     method: ScatteredMethod,
-    fill: f64,
+    fill: Option<f64>,
     margin: usize,
 ) -> Result<()> {
-    let (px, py) = positions(x, y, valid.len())?;
+    let grid = rearrange(valid, x, y)?;
     if values.len() != valid.len() {
         return Err(Error::InvalidArgument("the values' size differs from the mask's".into()));
     }
     if !valid.contains(&false) {
         return Ok(());
     }
+    if let Some(grid) = grid {
+        let mut cells: Vec<f64> = grid.pixel.iter().map(|&k| values[k]).collect();
+        interpolate_with_margin(&mut cells, &grid.valid, &grid.x, &grid.y, method, fill, margin)?;
+        for k in (0..valid.len()).filter(|&k| !valid[k]) {
+            values[k] = cells[grid.cell[k]];
+        }
+        return Ok(());
+    }
+    let (px, py) = positions(x, y);
     let w = px.len();
     let keep = kept_points(valid, w, py.len(), margin);
-    let points = (0..valid.len()).filter(|&k| keep[k]).map(|k| (px[k % w], py[k / w], values[k])).collect();
+    let points: Vec<_> = (0..valid.len()).filter(|&k| keep[k]).map(|k| (px[k % w], py[k / w], values[k])).collect();
     drop(keep);
-    let surface = Surface::new(points, method)?;
+    let line = Line::new(&points, method);
+    let surface = if line.is_none() { Some(Surface::new(points, method)?) } else { None };
     crate::par::chunks_mut_coarse(values, w, |i, row| {
         let mut hint = None;
         for (j, v) in row.iter_mut().enumerate() {
             if !valid[i * w + j] {
-                *v = surface.at(px[j], py[i], &mut hint).unwrap_or(fill);
+                let at = match (&line, &surface) {
+                    (Some(line), _) => line.at(px[j], py[i]),
+                    (_, Some(surface)) => surface.at(px[j], py[i], &mut hint),
+                    _ => None,
+                };
+                *v = at.or(fill).unwrap_or(*v);
             }
         }
     });
@@ -211,8 +391,9 @@ fn interpolate_with_margin(
 /// Take the cells whose corners are four neighbouring pixels. No pixel lies inside the circle
 /// around a cell, so a cell with four valid corners is always two triangles of the Delaunay
 /// triangulation (or can be, when more points are on the circle). The triangles that cover missing
-/// pixels are thus made of corners of the other cells only, and triangulating those corners alone
-/// gives the same triangles. Gradients depend on more points: those up to `margin` cells further.
+/// pixels are then made of corners of the other cells. Where the triangulation is unique,
+/// triangulating those corners alone gives the same triangles; elsewhere, it may choose others.
+/// Gradients depend on more points: those up to `margin` cells further.
 fn kept_points(valid: &[bool], w: usize, h: usize, margin: usize) -> Vec<bool> {
     if w < 2 || h < 2 {
         return valid.to_vec();
@@ -246,6 +427,90 @@ fn kept_points(valid: &[bool], w: usize, h: usize, margin: usize) -> Vec<bool> {
         }
     }
     keep
+}
+
+/// An interpolant of points on a line.
+struct Line {
+    start: (f64, f64),
+    /// From the first point to the last.
+    along: (f64, f64),
+    /// The position along the line, from 0 to 1, the value and the derivative of each point.
+    points: Vec<(f64, f64, f64)>,
+    method: ScatteredMethod,
+}
+
+/// How far from the line a point on it can be, relative to its length: rounding errors.
+const LINE_TOLERANCE: f64 = 1e-9;
+
+impl Line {
+    /// From `(x, y, value)` points in the order of a raster's pixels, or `None` when they are not
+    /// on a line.
+    fn new(points: &[(f64, f64, f64)], method: ScatteredMethod) -> Option<Self> {
+        // The order of the pixels is also that of the points on a line.
+        let (&(x0, y0, _), &(x1, y1, _)) = points.first().zip(points.last()).unwrap_or((&(0.0, 0.0, 0.0), &(0.0, 0.0, 0.0)));
+        let mut line = Self { start: (x0, y0), along: (x1 - x0, y1 - y0), points: Vec::new(), method };
+        if !points.iter().all(|&(x, y, _)| line.position(x, y).is_some()) {
+            return None;
+        }
+        line.points = points.iter().filter_map(|&(x, y, v)| Some((line.position(x, y)?, v, 0.0))).collect();
+        if method == ScatteredMethod::Cubic {
+            line.estimate_derivatives();
+        }
+        Some(line)
+    }
+
+    /// The position along the line of a point on it, 0 at the first point and 1 at the last.
+    fn position(&self, x: f64, y: f64) -> Option<f64> {
+        let (dx, dy) = (x - self.start.0, y - self.start.1);
+        let squared = self.along.0 * self.along.0 + self.along.1 * self.along.1;
+        if squared == 0.0 {
+            return (dx == 0.0 && dy == 0.0).then_some(0.0);
+        }
+        ((dx * self.along.1 - dy * self.along.0).abs() <= LINE_TOLERANCE * squared)
+            .then_some((dx * self.along.0 + dy * self.along.1) / squared)
+    }
+
+    /// Sets the derivatives to those of the natural cubic spline, whose curvature is minimal, as
+    /// [`estimate_gradients`] approximates it on a surface. They solve a tridiagonal system.
+    fn estimate_derivatives(&mut self) {
+        let p = &mut self.points;
+        // The inverse of the length of the segment after a point (0 after the last), and its slope.
+        let segment = |a: (f64, f64, f64), b: (f64, f64, f64)| (1.0 / (b.0 - a.0), (b.1 - a.1) / (b.0 - a.0));
+        let mut upper = vec![0.0; p.len()];
+        let mut before = (0.0, 0.0);
+        for i in 0..p.len() {
+            let after = if i + 1 < p.len() { segment(p[i], p[i + 1]) } else { (0.0, 0.0) };
+            let (eliminated, derivative) = if i > 0 { (upper[i - 1], p[i - 1].2) } else { (0.0, 0.0) };
+            let pivot = 2.0 * (before.0 + after.0) - before.0 * eliminated;
+            if pivot > 0.0 {
+                upper[i] = after.0 / pivot;
+                p[i].2 = (3.0 * (before.0 * before.1 + after.0 * after.1) - before.0 * derivative) / pivot;
+            }
+            before = after;
+        }
+        for i in (1..p.len()).rev() {
+            p[i - 1].2 -= upper[i - 1] * p[i].2;
+        }
+    }
+
+    /// The value at a point, or `None` outside the line.
+    fn at(&self, x: f64, y: f64) -> Option<f64> {
+        let t = self.position(x, y)?;
+        let next = self.points.partition_point(|p| p.0 < t);
+        let &(t1, v1, d1) = self.points.get(next)?;
+        if t1 == t {
+            return Some(v1);
+        }
+        let &(t0, v0, d0) = self.points.get(next.checked_sub(1)?)?;
+        let (length, s) = (t1 - t0, (t - t0) / (t1 - t0));
+        Some(match self.method {
+            ScatteredMethod::Linear => v0 * (1.0 - s) + v1 * s,
+            ScatteredMethod::Cubic => {
+                let r = 1.0 - s;
+                r * r * ((1.0 + 2.0 * s) * v0 + s * length * d0) + s * s * ((1.0 + 2.0 * r) * v1 - r * length * d1)
+            }
+        })
+    }
 }
 
 /// A point to interpolate, with its value and (for the cubic method) gradient.
@@ -287,9 +552,6 @@ impl Surface {
     /// the last point asked for, where the search starts.
     fn at(&self, x: f64, y: f64, hint: &mut Option<FixedVertexHandle>) -> Option<f64> {
         let t = &self.triangulation;
-        if t.num_inner_faces() == 0 {
-            return None;
-        }
         let at = Point2::new(x, y);
         let start = hint.unwrap_or_else(|| FixedVertexHandle::from_index(0));
         let face = match t.locate_with_hint(at, start) {
@@ -567,7 +829,7 @@ mod tests {
         let plane = |k: usize| 0.01 * (x[k % w] - 500_000.0) - 0.02 * (y[k / w] - 4_000_000.0) + 5.0;
         for method in [ScatteredMethod::Linear, ScatteredMethod::Cubic] {
             let mut v: Vec<f64> = (0..w * h).map(|k| if valid[k] { plane(k) } else { f64::NAN }).collect();
-            interpolate(&mut v, &valid, &x, &y, method, -9999.0).unwrap();
+            interpolate(&mut v, &valid, &x, &y, method, Some(-9999.0)).unwrap();
             // The missing corner is outside the hull, but for its diagonal.
             assert_eq!((v[0], v[1], v[w]), (-9999.0, -9999.0, -9999.0));
             for k in (0..w * h).filter(|k| k / w + k % w >= 4) {
@@ -594,7 +856,7 @@ mod tests {
         let values: Vec<f64> = random(w * h, 23).iter().map(|r| r * 100.0).collect();
         let fill = |values: &[f64], method, margin| {
             let mut v = values.to_vec();
-            interpolate_with_margin(&mut v, &valid, &x, &y, method, f64::NAN, margin).unwrap();
+            interpolate_with_margin(&mut v, &valid, &x, &y, method, None, margin).unwrap();
             (0..w * h).filter(|&k| !valid[k]).map(|k| v[k]).collect::<Vec<_>>()
         };
         let worst = |a: Vec<f64>, b: Vec<f64>| a.iter().zip(&b).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
@@ -609,16 +871,110 @@ mod tests {
         assert!(cubic < 1e-4, "{cubic}");
     }
 
+    /// Points on a row, a column and a diagonal, against SciPy 1.18.1's
+    /// `CubicSpline(..., bc_type="natural")`.
+    #[test]
+    fn points_on_a_line_are_interpolated_along_it() {
+        let at = [0, 1, 3, 4, 7];
+        let known = [1.0, 2.0, 0.0, 5.0, 3.0];
+        let cubic = [(2, 0.084), (5, 7.284444444444444), (6, 6.027555555555556)];
+        let linear = [(2, 1.0), (5, 13.0 / 3.0), (6, 11.0 / 3.0)];
+        let n = 9;
+        for (w, h, pixel) in [
+            (n, 1, Box::new(|i| i) as Box<dyn Fn(usize) -> usize>),
+            (1, n, Box::new(|i| i)),
+            (n, 3, Box::new(|i| n + i)),
+            (n, n, Box::new(|i| i * n + i)),
+            (n, n, Box::new(|i| i * n + n - 1 - i)),
+        ] {
+            let mut valid = vec![false; w * h];
+            let mut values = vec![0.0; w * h];
+            for (i, v) in at.into_iter().zip(known) {
+                (valid[pixel(i)], values[pixel(i)]) = (true, v);
+            }
+            for (method, expected) in [(ScatteredMethod::Linear, linear), (ScatteredMethod::Cubic, cubic)] {
+                let mut v = values.clone();
+                interpolate(&mut v, &valid, &axis(w, 7.0, 0.1), &axis(h, 1e6, -0.3), method, Some(-1.0)).unwrap();
+                for (i, e) in expected {
+                    assert!((v[pixel(i)] - e).abs() < 1e-12, "{method:?} at {i}: {}, not {e}", v[pixel(i)]);
+                    v[pixel(i)] = -1.0;
+                }
+                // Off the line and after its end, nothing.
+                assert_eq!(v.iter().filter(|v| **v == -1.0).count(), w * h - at.len());
+            }
+        }
+    }
+
+    #[test]
+    fn unsorted_and_repeated_coordinates() {
+        let (w, h) = (12, 10);
+        let (x, y) = (axis(w, 3.0, 2.0), axis(h, 50.0, -1.5));
+        let valid: Vec<bool> = holes(w, h).iter().zip(random(w * h, 5)).map(|(v, r)| *v && r > 0.3).collect();
+        let values: Vec<f64> = random(w * h, 6);
+        // Columns in another order, with some of them twice.
+        let columns = [4, 0, 11, 7, 7, 2, 9, 1, 10, 3, 8, 5, 6, 0];
+        let shuffled_x: Vec<f64> = columns.iter().map(|&j| x[j]).collect();
+        let pixels: Vec<usize> = (0..h).flat_map(|i| columns.map(|j| i * w + j)).collect();
+        let shuffled_valid: Vec<bool> = pixels.iter().map(|&k| valid[k]).collect();
+        let nearest = nearest_valid(&valid, &x, &y).unwrap();
+        let shuffled = nearest_valid(&shuffled_valid, &shuffled_x, &y).unwrap();
+        let distance = |k: usize, n: usize| (x[n % w] - x[k % w]).hypot(y[n / w] - y[k / w]);
+        for (&k, &n) in pixels.iter().zip(&shuffled) {
+            assert!(shuffled_valid[n] && (distance(k, pixels[n]) - distance(k, nearest[k])).abs() < 1e-12);
+        }
+        for method in [ScatteredMethod::Linear, ScatteredMethod::Cubic] {
+            let mut expected = values.clone();
+            interpolate(&mut expected, &valid, &x, &y, method, Some(-1.0)).unwrap();
+            let mut v: Vec<f64> = pixels.iter().map(|&k| values[k]).collect();
+            interpolate(&mut v, &shuffled_valid, &shuffled_x, &y, method, Some(-1.0)).unwrap();
+            assert!(v.iter().zip(&pixels).all(|(v, &k)| *v == expected[k]), "{method:?}");
+        }
+        // A missing pixel at the place of a valid one takes its value.
+        let mut v = [0.0, 5.0, 6.0];
+        interpolate(&mut v, &[false, true, true], &[1.0, 1.0, 2.0], &[0.0], ScatteredMethod::Linear, None).unwrap();
+        assert_eq!(v, [5.0, 5.0, 6.0]);
+    }
+
+    #[test]
+    fn rasters_keep_their_georeferencing() {
+        let config =
+            crate::RasterConfig { cols: 3, rows: 3, bands: 2, data_type: crate::DataType::I16, nodata: -9.0, ..Default::default() };
+        let mut data = vec![7.0; 9];
+        data.extend([1.0, 2.0, 3.0, 4.0, -9.0, 6.0, -9.0, 8.0, 9.0]);
+        let mut ds = RasterDataset::new(crate::Raster::from_data(config, data).unwrap(), true);
+        // Rotated, with pixels twice as high as wide.
+        ds.set_geo_transform([10.0, 0.6, 1.6, 20.0, 0.8, -1.2]);
+        let options = |method, mask| InterpolateNaOptions { band: 2, method, mask };
+        let values = |out: &RasterDataset| (0..9).map(|k| out.raster.get(0, k / 3, k % 3)).collect::<Vec<_>>();
+        let nearest = interpolate_na(&ds, &options(InterpolateNaMethod::Nearest, None)).unwrap();
+        assert_eq!((nearest.raster.bands, nearest.raster.data_type), (1, crate::DataType::I16));
+        assert_eq!((nearest.geo_transform(), nearest.nodata()), (ds.geo_transform(), Some(-9.0)));
+        // The left neighbour of the centre is nearer than the upper one.
+        assert_eq!(values(&nearest), [1.0, 2.0, 3.0, 4.0, 4.0, 6.0, 8.0, 8.0, 9.0]);
+        let linear = interpolate_na(&ds, &options(InterpolateNaMethod::Linear, None)).unwrap();
+        assert_eq!(linear.raster.data_type, crate::DataType::F64);
+        assert_eq!(values(&linear), [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, -9.0, 8.0, 9.0]);
+        let mask = [1, 1, 1, 1, 1, 1, 1, 0, 1];
+        let masked = interpolate_na(&ds, &options(InterpolateNaMethod::Linear, Some(&mask))).unwrap();
+        assert_eq!(values(&masked)[7], 0.0);
+        let bad = |ds: &RasterDataset, o| interpolate_na(ds, &o).is_err();
+        assert!(bad(&ds, InterpolateNaOptions { band: 3, ..Default::default() }));
+        assert!(bad(&ds, InterpolateNaOptions { mask: Some(&mask[1..]), ..Default::default() }));
+        ds.set_geo_transform([0.0, 1.0, 0.5, 0.0, 0.0, -1.0]);
+        assert!(bad(&ds, InterpolateNaOptions::default()));
+        assert!(InterpolateNaMethod::parse("quintic").is_err());
+    }
+
     #[test]
     fn too_few_points_and_bad_input() {
         for (w, h) in [(5, 1), (1, 5)] {
-            let mut v = [1.0, 2.0, 0.0, 4.0, 5.0];
-            let valid = [true, true, false, true, true];
-            interpolate(&mut v, &valid, &axis(w, 0.0, 1.0), &axis(h, 0.0, 1.0), ScatteredMethod::Cubic, -1.0).unwrap();
-            assert_eq!(v, [1.0, 2.0, -1.0, 4.0, 5.0]);
-            assert_eq!(nearest_valid(&valid, &axis(w, 0.0, 1.0), &axis(h, 0.0, 1.0)).unwrap(), [0, 1, 1, 3, 4]);
+            let mut v = [0.0, 2.0, 0.0, 0.0, 0.0];
+            let valid = [false, true, false, false, false];
+            interpolate(&mut v, &valid, &axis(w, 0.0, 1.0), &axis(h, 0.0, 1.0), ScatteredMethod::Cubic, Some(-1.0)).unwrap();
+            assert_eq!(v, [-1.0, 2.0, -1.0, -1.0, -1.0]);
+            assert_eq!(nearest_valid(&valid, &axis(w, 0.0, 1.0), &axis(h, 0.0, 1.0)).unwrap(), [1; 5]);
         }
-        for x in [vec![0.0, 1.0], vec![0.0, 1.0, 1.0], vec![0.0, f64::NAN, 2.0]] {
+        for x in [vec![0.0, 1.0], vec![0.0, f64::NAN, 2.0]] {
             assert!(nearest_valid(&[true, false, true], &x, &[0.0]).is_err());
         }
         assert_eq!(nearest_valid(&[], &[], &[]).unwrap(), Vec::<usize>::new());

@@ -296,20 +296,23 @@ array's CRS, as `clip` reads them.
 `interpolate_na(method)` fills nodata pixels from all the others: `nearest` (the default),
 `linear` over their Delaunay triangulation, or `cubic` (Clough-Tocher). It runs in Rust and does
 not need SciPy. `nearest` keeps the array's data type. `linear` and `cubic` return float64 values
-and leave nodata outside the convex hull of the valid pixels.
+(complex128 for complex data) and leave nodata outside the convex hull of the valid pixels.
 
 ```python
 filled = dem.terrio.interpolate_na("linear")
 same_as_rioxarray = dem.terrio.interpolate_na("linear", engine="scipy")  # with SciPy installed
 ```
 
-`engine="scipy"` calls `scipy.interpolate.griddata`, as rioxarray does, and always returns float64
-values. The two engines use the same methods, but the pixels of a regular grid are often equally
+`engine="scipy"` calls `scipy.interpolate.griddata`, as rioxarray does. It returns float64
+values for `nearest` too, but arrays that are complex or without valid pixels keep their data type
+(without valid pixels, for `linear` and `cubic` as well). The two engines use the same methods, but the pixels of a regular grid are often equally
 near, or on one circle, where the nearest pixel and the triangles are not unique, and each engine then makes its own choice. At a single
 missing pixel, for example, `linear` averages either its left and right or its upper and lower
 neighbours. For `nearest`, Terrio takes the leftmost, then the uppermost, of equally near pixels.
-It needs strictly increasing or decreasing coordinates. When all the valid pixels are on one line, it leaves
-nodata where SciPy raises an error.
+It takes coordinates within a millionth of a pixel of an even spacing as evenly spaced, and pixels
+whose width and height differ by less than a billionth as square, so that rounding does not decide.
+Coordinates may be in any order. When all the valid pixels are on one line, `linear` and `cubic`
+interpolate along it (`cubic` as a natural cubic spline), where SciPy raises an error.
 
 ### Zonal statistics of cubes
 

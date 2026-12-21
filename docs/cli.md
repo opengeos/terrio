@@ -54,6 +54,7 @@ Every command, in alphabetical order. `terrio --help` prints this list, and
 | [`identify`](#identify) | Identify many datasets from their headers |
 | [`info`](#info) | Summarize a raster, vector dataset or point cloud |
 | [`interlis-import`](#interlis-import) | Import an INTERLIS 2.3 file as a GeoPackage |
+| [`interpolate-na`](#interpolate-na) | Fill missing pixels from all the valid ones |
 | [`is-valid`](#vector-topology) | Report the validity of each feature's geometry |
 | [`layer-algebra`](#vector-topology) | Polygon, line and point layer algebra (seven operations) |
 | [`lineref`](#lineref) | Linear referencing (like ogrlineref) |
@@ -2480,6 +2481,25 @@ For nearest interpolation, GDAL's search fringe can write zero where the closest
 quadrant candidate is less than one pixel beyond the distance limit; Terrio follows
 that behavior. Complex bands are unsupported. Standard raster output
 options (`--format`, `--compress`, `--co`, etc.) apply.
+
+## interpolate-na
+
+```sh
+terrio interpolate-na dem.tif filled.tif --method linear
+terrio interpolate-na image.tif filled.tif --band 2 --mask validity.tif
+```
+
+Fills the missing pixels of one band from all its valid ones, without a search distance, as
+rioxarray's `interpolate_na` does. `--method` is `nearest` (the default, which keeps the band's
+type), `linear` over the Delaunay triangulation of the valid pixels, or `cubic` (Clough-Tocher).
+`linear` and `cubic` write Float64 and leave nodata outside the convex hull of the valid pixels
+(pixels without a nodata value to write stay unchanged). When the valid pixels are all on a line,
+they interpolate along it. Of equally near pixels, `nearest` takes the leftmost, then the uppermost.
+
+Distances are in the raster's coordinates, so non-square pixels are taken into account. Rotated
+rasters are supported, sheared ones and complex bands are not. The mask, the output and its options
+are those of [`fill-nodata`](#fill-nodata), which follows GDAL and
+combines the closest pixel of each quadrant.
 
 ## sieve
 

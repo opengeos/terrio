@@ -1,6 +1,6 @@
 //! `interpolate_na` of `terrio.xarray`, on plain arrays.
 
-use crate::{Detach, PyResultExt, invalid};
+use crate::{Detach, PyResultExt, invalid, with_warnings};
 use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods, ToPyArray};
 use pyo3::prelude::*;
 use terrio::ops::interpolate_na::{ScatteredMethod, interpolate, nearest_valid};
@@ -10,6 +10,12 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_nearest_valid, m)?)?;
     m.add_function(wrap_pyfunction!(_interpolate_na, m)?)?;
     Ok(())
+}
+
+/// An array's items in order, also when they are not contiguous (coordinates of a sliced or a
+/// reversed array).
+fn items(array: &PyReadonlyArray1<'_, f64>) -> Vec<f64> {
+    array.as_array().iter().copied().collect()
 }
 
 /// The index, in the flattened array, of the nearest valid pixel of each pixel.
@@ -25,7 +31,7 @@ fn _nearest_valid<'py>(
     x: PyReadonlyArray1<'py, f64>,
     y: PyReadonlyArray1<'py, f64>,
 ) -> PyResult<Bound<'py, PyArray1<i64>>> {
-    let (valid, x, y) = (valid.as_array().iter().copied().collect::<Vec<_>>(), x.to_vec()?, y.to_vec()?);
+    let (valid, x, y) = (valid.as_array().iter().copied().collect::<Vec<_>>(), items(&x), items(&y));
     let indices = py.detach_result(move || Ok(nearest_valid(&valid, &x, &y)?.into_iter().map(|i| i as i64).collect::<Vec<_>>())).py()?;
     Ok(PyArray1::from_vec(py, indices))
 }
@@ -56,12 +62,10 @@ fn _interpolate_na<'py>(
     };
     let shape = [values.shape()[0], values.shape()[1]];
     let mut out: Vec<f64> = values.as_array().iter().copied().collect();
-    let (valid, x, y) = (valid.as_array().iter().copied().collect::<Vec<_>>(), x.to_vec()?, y.to_vec()?);
-    let out = py
-        .detach_result(move || {
-            interpolate(&mut out, &valid, &x, &y, method, fill)?;
-            Ok(out)
-        })
-        .py()?;
+    let (valid, x, y) = (valid.as_array().iter().copied().collect::<Vec<_>>(), items(&x), items(&y));
+    let out = with_warnings(py, move || {
+        interpolate(&mut out, &valid, &x, &y, method, Some(fill))?;
+        Ok(out)
+    })?;
     out.to_pyarray(py).reshape(shape)
 }

@@ -70,6 +70,66 @@ pub fn raster_mask(mask: &RasterDataset, width: usize, height: usize) -> Result<
     Ok(super::proximity::read_ints(mask, 1, crate::raster::DataType::U8).into_iter().map(|v| v as u8).collect())
 }
 
+/// Which pixels of a band (from 1) are valid: those that are not zero in `mask`, or else not nodata.
+pub(super) fn valid_pixels(ds: &RasterDataset, band: usize, mask: Option<&[u8]>) -> Vec<bool> {
+    let r = &ds.raster;
+    let n = r.cols * r.rows;
+    let start = (band - 1) * n;
+    match mask {
+        Some(m) => m.iter().map(|v| *v != 0).collect(),
+        None => match ds.band_nodata(band) {
+            Some(nd) if super::is_integer(r.data_type) => {
+                let (lo, hi) = super::type_range(r.data_type);
+                if !nd.is_finite() || nd.fract() != 0.0 || nd < lo || nd > hi {
+                    vec![true; n]
+                } else {
+                    // Compare 64-bit samples in their own type: f64 would merge
+                    // adjacent integers above 2^53 and incorrectly fill donors.
+                    fn mask<T: crate::pixel::Pixel + Sync>(v: &[T], nd: f64) -> Vec<bool> {
+                        let nd = T::from_f64(nd);
+                        let mut out = vec![false; v.len()];
+                        let len = crate::par::chunk_len(out.len(), 1 << 16);
+                        crate::par::chunks_mut(&mut out, len, |i, chunk| {
+                            let src = &v[i * len..i * len + chunk.len()];
+                            for (dst, val) in chunk.iter_mut().zip(src) {
+                                *dst = *val != nd;
+                            }
+                        });
+                        out
+                    }
+                    crate::pixel::with_data!(&r.data, v => mask(&v[start..start + n], nd))
+                }
+            }
+            Some(nd) => super::sieve::nodata_mask_view(super::BandView::of(r, band - 1), nd, r.data_type),
+            None => vec![true; n],
+        },
+    }
+}
+
+/// A raster of one band, with the georeferencing and nodata of a band (from 1) of `ds`.
+pub(super) fn single_band(ds: &RasterDataset, band: usize, data: RasterData) -> RasterDataset {
+    let r = &ds.raster;
+    let nodata = ds.band_nodata(band);
+    let raster = crate::raster::Raster {
+        cols: r.cols,
+        rows: r.rows,
+        bands: 1,
+        x_min: r.x_min,
+        y_min: r.y_min,
+        cell_size_x: r.cell_size_x,
+        cell_size_y: r.cell_size_y,
+        nodata: nodata.unwrap_or(r.nodata),
+        data_type: data.data_type(),
+        crs: r.crs.clone(),
+        metadata: r.metadata.clone(),
+        data,
+    };
+    let mut out = RasterDataset::with_driver(raster, ds.driver, nodata.is_some());
+    out.affine = ds.affine;
+    out.geolocation = ds.geolocation.clone();
+    out
+}
+
 /// Fills holes in one band using GDAL's four-quadrant search. Returns a single-band
 /// raster with the source's type, nodata and georeferencing. Pixels without donors
 /// within the search fringe are unchanged. As in GDAL, nearest interpolation
@@ -108,54 +168,10 @@ fn fill_nodata_in_bands(ds: &RasterDataset, o: &FillNodataOptions<'_>, rows: Opt
     let start = (o.band - 1) * n;
     let view = super::BandView::of(r, o.band - 1);
     let band_nodata = ds.band_nodata(o.band);
-    let mut valid: Vec<bool> = match o.mask {
-        Some(m) => m.iter().map(|v| *v != 0).collect(),
-        None => match band_nodata {
-            Some(nd) if super::is_integer(r.data_type) => {
-                let (lo, hi) = super::type_range(r.data_type);
-                if !nd.is_finite() || nd.fract() != 0.0 || nd < lo || nd > hi {
-                    vec![true; n]
-                } else {
-                    // Compare 64-bit samples in their own type: f64 would merge
-                    // adjacent integers above 2^53 and incorrectly fill donors.
-                    fn mask<T: crate::pixel::Pixel + Sync>(v: &[T], nd: f64) -> Vec<bool> {
-                        let nd = T::from_f64(nd);
-                        let mut out = vec![false; v.len()];
-                        let len = crate::par::chunk_len(out.len(), 1 << 16);
-                        crate::par::chunks_mut(&mut out, len, |i, chunk| {
-                            let src = &v[i * len..i * len + chunk.len()];
-                            for (dst, val) in chunk.iter_mut().zip(src) {
-                                *dst = *val != nd;
-                            }
-                        });
-                        out
-                    }
-                    crate::pixel::with_data!(&r.data, v => mask(&v[start..start + n], nd))
-                }
-            }
-            Some(nd) => super::sieve::nodata_mask_view(view, nd, r.data_type),
-            None => vec![true; w * h],
-        },
-    };
+    let mut valid = valid_pixels(ds, o.band, o.mask);
     // Copy only the selected band, rather than cloning every input band and
     // immediately discarding the others (important for large multispectral inputs).
-    let raster = crate::raster::Raster {
-        cols: w,
-        rows: h,
-        bands: 1,
-        x_min: r.x_min,
-        y_min: r.y_min,
-        cell_size_x: r.cell_size_x,
-        cell_size_y: r.cell_size_y,
-        nodata: band_nodata.unwrap_or(r.nodata),
-        data_type: r.data_type,
-        crs: r.crs.clone(),
-        metadata: r.metadata.clone(),
-        data: crate::pixel::map_data!(&r.data, v => v[start..start + n].to_vec()),
-    };
-    let mut out = RasterDataset::with_driver(raster, ds.driver, band_nodata.is_some());
-    out.affine = ds.affine;
-    out.geolocation = ds.geolocation.clone();
+    let mut out = single_band(ds, o.band, crate::pixel::map_data!(&r.data, v => v[start..start + n].to_vec()));
     if valid.iter().all(|v| *v) || valid.iter().all(|v| !*v) {
         return Ok(out);
     }

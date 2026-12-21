@@ -8,7 +8,8 @@ import pytest
 xr = pytest.importorskip("xarray")
 pytest.importorskip("dask")
 
-import terrio.xarray  # noqa: E402, F401
+import terrio  # noqa: E402
+import terrio.xarray  # noqa: E402
 
 H, W = 50, 60
 METHODS = ["nearest", "linear", "cubic"]
@@ -119,6 +120,66 @@ def test_dtype_does_not_depend_on_the_valid_pixels(method, dtype):
         assert out.dtype == (dtype if method == "nearest" else wide)
 
 
+@pytest.mark.parametrize("method", METHODS)
+def test_coordinates_in_any_order(method):
+    """Reversed, stepped (not contiguous in memory), shuffled and repeated coordinates."""
+    values, x, y = surface()
+    da = array(np.where(holes(), values, -1), x, y, -1)
+    filled = da.terrio.interpolate_na(method).values
+    order = np.random.default_rng(2).permutation(W)
+    np.testing.assert_allclose(
+        da.isel(x=order).terrio.interpolate_na(method).values, filled[:, order], atol=1e-6
+    )
+    twice = np.r_[order, order[:5]]
+    np.testing.assert_allclose(
+        da.isel(x=twice).terrio.interpolate_na(method).values, filled[:, twice], atol=1e-6
+    )
+    step = da.isel(x=slice(None, None, 2), y=slice(None, None, -1))
+    assert not step.x.values.flags.contiguous
+    copied = step.assign_coords(x=step.x.values.copy(), y=step.y.values.copy())
+    np.testing.assert_array_equal(
+        step.terrio.interpolate_na(method).values, copied.terrio.interpolate_na(method).values
+    )
+    if method == "nearest":  # as with SciPy, which takes them too
+        pytest.importorskip("scipy")
+        scipys = da.isel(x=order).terrio.interpolate_na(method, engine="scipy")
+        assert scipys.shape == da.shape
+
+
+def test_valid_pixels_on_a_line():
+    interpolate = pytest.importorskip("scipy.interpolate")
+    known = np.array([0, 1, 3, 4, 7])
+    row = np.full((3, 9), np.nan)
+    row[1, known] = [1.0, 2.0, 0.0, 5.0, 3.0]
+    da = array(row, 100 + 30.0 * np.arange(9), -30.0 * np.arange(3), np.nan)
+    at = np.arange(8)
+    spline = interpolate.CubicSpline(known, row[1, known], bc_type="natural")(at)
+    for method, expected in [("linear", np.interp(at, known, row[1, known])), ("cubic", spline)]:
+        out = da.terrio.interpolate_na(method).values
+        np.testing.assert_allclose(out[1, :8], expected, atol=1e-12)
+        assert np.isnan(out[[0, 2]]).all() and np.isnan(out[1, 8])
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_function_agrees_with_the_accessor(method, tmp_path):
+    values, x, y = surface(dy=-20.0)
+    da = array(np.where(holes(), values, -9999).astype("float32"), x, y, -9999)
+    path, filled = str(tmp_path / "holes.tif"), str(tmp_path / "filled.tif")
+    da.terrio.to_raster(path)
+    expected = da.terrio.interpolate_na(method)
+    out = terrio.interpolate_na(path, filled, method=method)
+    np.testing.assert_array_equal(out.read(1), expected.values)
+    assert out.read(1).dtype == expected.dtype and out.nodata == -9999
+    assert out.transform == terrio.open_raster(path).transform
+    np.testing.assert_array_equal(terrio.open_raster(filled).read(1), out.read(1))
+    # The mask overrides nodata.
+    mask = terrio.Raster.from_array(np.ones((H, W), dtype="uint8"), out.transform)
+    same = terrio.interpolate_na(path, mask=mask, method=method)
+    np.testing.assert_array_equal(same.read(1), da.values)
+    with pytest.raises(terrio.errors.InvalidArgumentError, match="nearest, linear, cubic"):
+        terrio.interpolate_na(path, method="quintic")
+
+
 def test_nothing_to_use_and_bad_arguments():
     values, x, y = surface()
     empty = array(np.full((H, W), -1.0), x, y, -1)
@@ -130,3 +191,5 @@ def test_nothing_to_use_and_bad_arguments():
         full.terrio.interpolate_na("quintic")
     with pytest.raises(ValueError, match="engine"):
         full.terrio.interpolate_na(engine="gdal")
+    with pytest.raises(ValueError, match="finite"):
+        full.assign_coords(x=np.where(x == x[3], np.nan, x)).terrio.interpolate_na()
