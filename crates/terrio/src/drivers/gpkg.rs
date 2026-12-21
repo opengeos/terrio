@@ -846,15 +846,8 @@ fn open_remote_table(file: &str, remote: &crate::http::Remote, table: Option<&st
     if (table.is_none() && head != *b"SQLite format 3\0") || len.is_some_and(|len| len <= WHOLE_DOWNLOAD) {
         return Ok(None);
     }
-    let mut http = crate::http::HttpOptions::from_env();
-    // As a GeoPackage's features are streamed: pages of 4 KiB, and a first request as large as with
-    // the default blocks.
-    let set = crate::config::get_any(&["TERRIO_HTTP_BLOCK_SIZE", "CPL_VSIL_CURL_CHUNK_SIZE"]);
-    if set.and_then(|v| v.trim().parse::<u64>().ok()).is_none_or(|b| b < 1024) {
-        http.block_size = 4096;
-        http.ingested_bytes_at_open.get_or_insert(crate::http::FIRST_READ);
-    }
-    let reader = crate::http::RangeReader::open_with(remote, http.clone())?;
+    // Pages of 4 KiB, as a GeoPackage's features are streamed.
+    let (reader, http) = crate::stream::open_remote_gpkg(remote)?;
     let opened = (|| {
         let db = crate::stream::sqlite::FileDb::open_remote(reader, &http)?;
         // A GeoPackage with no raster table (or, for `info`, with vector layers) is read as it was.

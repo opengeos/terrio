@@ -997,34 +997,27 @@ fn write_lazy_keeping(
     // Under a memory limit the strips are read in turn on this thread and none waits behind the one
     // the writer compresses (two strips in flight, not four); the file is the same. A GeoTIFF
     // too: measured on the 2 GiB 32768-wide UInt16 file, main was killed at 256 MiB and at 512 MiB
-    // took 355 MiB in 4-9 s, against 242-260 MiB in 3.5-6 s in turn.
-    let in_turn = super::strips::strips_in_turn(crate::usable_memory());
+    // took 355 MiB in 4-9 s, against 242-260 MiB in 3.5-6 s in turn. The writer and
+    // `strips::pipelined` both apply that limit: one strip queued, none in turn.
     let mut out = super::strips::StripWriter::create_copying_with_reader_extra(
         &header,
         path,
         options,
         source_mask,
         copy.as_ref(),
-        usize::from(!in_turn),
+        1,
         read.reader_extra_elem(src),
     )?;
     out.write_masked(data, rows, first_mask)?;
     let rest = (oh - rows).div_ceil(rows);
-    let mut strip = |i: usize| {
+    let strip = |i: usize| {
         let y = (i + 1) * rows;
         let h = rows.min(oh - y);
         let data = read.rows(src, y, h)?.raster.data;
         let mask = source_mask.then(|| read.mask_rows(src, y, h)).transpose()?;
         Ok((data, h, mask))
     };
-    if in_turn {
-        for i in 0..rest {
-            let (data, h, mask) = strip(i)?;
-            out.write_masked(data, h, mask)?;
-        }
-    } else {
-        super::strips::pipelined(rest, strip, |_, (data, h, mask)| out.write_masked(data, h, mask))?;
-    }
+    super::strips::pipelined(rest, strip, |_, (data, h, mask)| out.write_masked(data, h, mask))?;
     if as_is && let Some(copy) = &copy {
         src.write_overviews(copy, &mut out, source_mask)?;
     }
