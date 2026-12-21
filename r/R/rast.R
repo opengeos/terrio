@@ -926,8 +926,8 @@ tr_write_vector <- function(
   if (is.null(options)) {
     return(list(keys = character(), vals = character()))
   }
-  if (!is.character(options) || anyNA(options)) {
-    stop(sprintf("`%s` must be a named character vector or `'KEY=VALUE'` strings.", arg_name), call. = FALSE)
+  if (!is.atomic(options) || is.list(options) || anyNA(options)) {
+    stop(sprintf("`%s` must be a named vector or `'KEY=VALUE'` character strings.", arg_name), call. = FALSE)
   }
   if (!length(options)) {
     return(list(keys = character(), vals = character()))
@@ -941,28 +941,16 @@ tr_write_vector <- function(
       return(list(keys = as.character(nms), vals = as.character(unname(options))))
     }
     if (any(nzchar(nms))) {
-      keys <- character(length(options))
-      vals <- character(length(options))
-      for (i in seq_along(options)) {
-        if (nzchar(nms[[i]])) {
-          keys[[i]] <- nms[[i]]
-          vals[[i]] <- options[[i]]
-        } else {
-          eq <- regexpr("=", options[[i]], fixed = TRUE)
-          if (eq <= 1L) {
-            stop(sprintf("`%s` must be a named character vector or `'KEY=VALUE'` strings.", arg_name), call. = FALSE)
-          }
-          keys[[i]] <- substr(options[[i]], 1L, eq - 1L)
-          vals[[i]] <- substring(options[[i]], eq + 1L)
-        }
-      }
-      return(list(keys = keys, vals = vals))
+      stop(sprintf("`%s` must not mix named and unnamed entries.", arg_name), call. = FALSE)
     }
+  }
+  if (!is.character(options)) {
+    stop(sprintf("`%s` must be a named vector or `'KEY=VALUE'` character strings.", arg_name), call. = FALSE)
   }
   # Also accept "KEY=VALUE" strings
   eq <- regexpr("=", options, fixed = TRUE)
   if (any(eq <= 1L)) {
-    stop(sprintf("`%s` must be a named character vector or `'KEY=VALUE'` strings.", arg_name), call. = FALSE)
+    stop(sprintf("`%s` must be a named vector or `'KEY=VALUE'` character strings.", arg_name), call. = FALSE)
   }
   list(
     keys = substr(options, 1L, eq - 1L),

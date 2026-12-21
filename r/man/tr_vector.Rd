@@ -58,9 +58,10 @@ character vector of WKT geometries or a 'wk' vector.}
 Applies only when reading a file, URL or raw bytes.}
 }
 \value{
-An object of class \code{"terrio_vect"}. Saving a URL-backed vector with
-\code{saveRDS()} stores the source URL verbatim (including any query-string
-credentials) so \code{readRDS()} can reopen it.
+An object of class \code{"terrio_vect"}. Saving a file- or URL-backed vector
+with \code{saveRDS()} stores the source location and \code{open_options}
+verbatim (including any query-string or option credentials) so \code{readRDS()}
+can reopen it.
 }
 \description{
 Opens vector datasets (\code{FlatGeobuf}, \code{GeoPackage}, \code{GeoJSON}, \code{GeoJSONSeq},

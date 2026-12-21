@@ -74,6 +74,12 @@ fn build_vector_open_options(
         return Err(savvy::Error::new("open_options keys and values must have equal length"));
     }
     for (k, v) in oo_keys.iter().zip(oo_vals.iter()) {
+        if k.eq_ignore_ascii_case("OAPIF_SKIP_FEATURES") && skip > 0 && v.trim().parse::<usize>().ok() != Some(skip_n) {
+            return Err(savvy::Error::new("conflicting `skip` and `OAPIF_SKIP_FEATURES` open option"));
+        }
+        if k.eq_ignore_ascii_case("OAPIF_MAX_FEATURES") && max_features >= 0 && v.trim().parse::<usize>().ok() != max_opt {
+            return Err(savvy::Error::new("conflicting `max_features` and `OAPIF_MAX_FEATURES` open option"));
+        }
         if !opts.set(k, v).map_err(to_err)? {
             return Err(savvy::Error::new(format!("unknown open option '{k}'")));
         }
@@ -205,7 +211,6 @@ pub(crate) fn field_value_to_text(fv: Option<&FieldValue>) -> Option<String> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 #[savvy]
 impl TrVect {
     pub fn open_path(

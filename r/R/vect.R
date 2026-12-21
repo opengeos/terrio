@@ -162,9 +162,10 @@
 #'   `"KEY=VALUE"` strings (e.g. `c(ZOOM_LEVEL = "2", CLIP = "NO")` for
 #'   `PMTiles`/`MBTiles`, `X_POSSIBLE_NAMES`/`Y_POSSIBLE_NAMES` for `CSV`).
 #'   Applies only when reading a file, URL or raw bytes.
-#' @return An object of class `"terrio_vect"`. Saving a URL-backed vector with
-#'   `saveRDS()` stores the source URL verbatim (including any query-string
-#'   credentials) so `readRDS()` can reopen it.
+#' @return An object of class `"terrio_vect"`. Saving a file- or URL-backed
+#'   vector with `saveRDS()` stores the source location and `open_options`
+#'   verbatim (including any query-string or option credentials) so
+#'   `readRDS()` can reopen it.
 #' @export
 #' @examples
 #' poly <- tr_vector("POLYGON ((-100 18, -98 18, -98 20, -100 20, -100 18))", crs = "EPSG:4326")

@@ -55,6 +55,14 @@ test_that("PMTiles and MBTiles vector archives support open_options and readRDS(
 
     expect_error(tr_vector(tf, open_options = c(UNKNOWN_OPT = "1")), "unknown open option")
   }
+
+  # Named numeric creation_options and open_options coerce cleanly via .split_kv_options()
+  pm_num <- tempfile(fileext = ".pmtiles")
+  on.exit(unlink(pm_num), add = TRUE)
+  tr_write(pts, pm_num, creation_options = c(MINZOOM = 0, MAXZOOM = 5))
+  v_num <- tr_vector(pm_num, open_options = c(ZOOM_LEVEL = 0))
+  expect_identical(tr_crs(v_num)$epsg, 3857L)
+  expect_identical(nrow(as.data.frame(v_num)), 3L)
 })
 
 test_that("CSV open_options decode custom coordinate columns and validate invalid open_options", {
@@ -87,6 +95,18 @@ test_that("CSV open_options decode custom coordinate columns and validate invali
   expect_error(tr_vector(csv_tf, open_options = "BAD_ENTRY"), "open_options")
   expect_error(tr_vector(csv_tf, open_options = NA_character_), "open_options")
   expect_error(tr_vector(csv_tf, open_options = 123), "open_options")
+  expect_error(
+    tr_vector(csv_tf, open_options = c(X_POSSIBLE_NAMES = "lon_custom", "Y_POSSIBLE_NAMES=lat_custom")),
+    "mix named and unnamed"
+  )
+  expect_error(
+    tr_vector(csv_tf, skip = 1L, open_options = c(OAPIF_SKIP_FEATURES = "2")),
+    "conflicting `skip` and `OAPIF_SKIP_FEATURES`"
+  )
+  expect_error(
+    tr_vector(csv_tf, max_features = 1L, open_options = c(OAPIF_MAX_FEATURES = "2")),
+    "conflicting `max_features` and `OAPIF_MAX_FEATURES`"
+  )
   expect_error(tr_vector("POINT (1 2)", open_options = c(ZOOM_LEVEL = "1")), "open_options")
 
   pts <- tr_vector("POINT (1 2)", crs = "EPSG:4326")
@@ -105,7 +125,7 @@ test_that("PMTiles and MBTiles raster archives support overviews and lazy window
     ext <- if (identical(drv, "PMTiles")) ".pmtiles" else ".mbtiles"
     tf <- tempfile(fileext = ext)
     on.exit(unlink(tf), add = TRUE)
-    tr_write(r, tf, driver = drv)
+    tr_write(r, tf, driver = drv, creation_options = c(MINZOOM = 8, MAXZOOM = 10))
 
     rt <- tr_raster(tf, lazy = TRUE)
     inf <- tr_info(rt)
@@ -114,8 +134,20 @@ test_that("PMTiles and MBTiles raster archives support overviews and lazy window
     d <- dim(rt)
     expect_gt(d[1L], 0L)
     expect_gt(d[2L], 0L)
+    expect_true(is.matrix(inf$overviews) && nrow(inf$overviews) >= 1L)
 
     win <- tr_read_window(rt, col = 1L, row = 1L, width = min(16L, d[2L]), height = min(16L, d[1L]))
     expect_identical(dim(win)[1L:2L], c(min(16L, d[1L]), min(16L, d[2L])))
+
+    ov_dims <- inf$overviews[1L, ]
+    ovr <- tr_read_window(
+      rt,
+      col = 1L,
+      row = 1L,
+      width = min(16L, ov_dims[2L]),
+      height = min(16L, ov_dims[1L]),
+      overview = 1L
+    )
+    expect_identical(dim(ovr)[1L:2L], c(min(16L, ov_dims[1L]), min(16L, ov_dims[2L])))
   }
 })
