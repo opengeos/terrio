@@ -826,7 +826,7 @@ tr_write_vector <- function(
       unlink(moved_new, recursive = TRUE)
       back <- file.exists(backups) | dir.exists(backups)
       ok <- all(file.rename(backups[back], old[back]))
-      if (!ok) keep_staged <<- TRUE
+      if (ok) unlink(backup_dir, recursive = TRUE) else keep_staged <<- TRUE
       ok
     }
     if (length(old) && !all(file.rename(old, backups))) {

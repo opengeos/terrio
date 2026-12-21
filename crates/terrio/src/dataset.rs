@@ -1369,6 +1369,12 @@ pub(crate) fn open_vector_native(path: &str, options: &VectorOpenOptions) -> Res
         let layer = crate::stream::open_remote_flatgeobuf(path, options, 65536)?.read_all()?;
         return Ok(VectorDataset::new(vec![layer], VectorDriver::FlatGeobuf));
     }
+    // A remote GeoPackage whose R-trees find few rows in a bbox is read by range requests, as
+    // `open_layers` reads it: the nodes on the way and the pages of the rows found, not the file.
+    #[cfg(all(remote, feature = "sqlite"))]
+    if let Some(layers) = crate::stream::read_remote_gpkg_in(path, options)? {
+        return Ok(finish_vector(layers, path, VectorDriver::GPKG));
+    }
     // A remote shapefile with a spatial index is read with a bbox by range requests: the index
     // nodes, then the records found and their attribute rows, not the whole files. Its skip and
     // max apply there.
@@ -2334,33 +2340,39 @@ pub struct RasterWriteOptions {
     /// does not keep the source's blocks (a resized output, or a window that does not start on a
     /// block) and takes an overview level's blocks when `-ovr` reads that level alone.
     pub source_block_size: Option<(usize, usize)>,
-    /// Keep an existing `{path}.msk` sidecar when overwriting a local GeoTIFF or COG.
+    /// Keep an existing `{path}.msk`, `{path}.ovr` or `{path}.msk.ovr` sidecar when overwriting a
+    /// local GeoTIFF or COG.
     ///
-    /// By default, overwriting an existing local GeoTIFF or COG removes `{path}.msk` once the new
-    /// file is in place, matching GDAL 3.13.3 so the old external mask does not hide the new
-    /// pixels. Set this (or call [`Self::keep_source_mask`] /
-    /// [`crate::LazyRaster::keep_source_mask`]) when `{path}.msk` is itself one of the inputs so a
-    /// write does not delete its own source.
+    /// By default, overwriting an existing local GeoTIFF or COG removes `{path}.msk`, `{path}.ovr`
+    /// and `{path}.msk.ovr` once the new file is in place, matching GDAL 3.13.3 so the old external
+    /// mask and overviews do not stand for the new pixels. Set this (or call
+    /// [`Self::keep_source_mask`] / [`crate::LazyRaster::keep_source_mask`]) when `{path}.msk`,
+    /// `{path}.ovr` or `{path}.msk.ovr` is itself one of the inputs so a write does not delete its
+    /// own source.
     pub keep_mask_sidecar: bool,
 }
 
+/// Sidecar extensions removed when a local GeoTIFF or COG overwrites an existing file.
+pub(crate) const STALE_SIDECARS: [&str; 3] = ["msk", "ovr", "msk.ovr"];
+
 impl RasterWriteOptions {
-    /// Sets [`Self::keep_mask_sidecar`] when `{output}.msk` is one of `sources` (including when
-    /// reached through a VRT, symlink or hard link), so overwriting `output` does not delete its
-    /// own input.
+    /// Sets [`Self::keep_mask_sidecar`] when `{output}.msk`, `{output}.ovr` or `{output}.msk.ovr`
+    /// is one of `sources` (including when reached through a VRT, symlink or hard link), so
+    /// overwriting `output` does not delete its own input.
     pub fn keep_source_mask<S: AsRef<str>>(&mut self, output: &str, sources: &[S]) {
         if self.keep_mask_sidecar {
             return;
         }
-        let mask = format!("{output}.msk");
-        if std::fs::symlink_metadata(&mask).is_err() {
+        let sidecars: Vec<_> =
+            STALE_SIDECARS.iter().map(|e| format!("{output}.{e}")).filter(|s| std::fs::symlink_metadata(s).is_ok()).collect();
+        if sidecars.is_empty() {
             return;
         }
         for source in sources {
             let Ok(paths) = crate::ops::vrt::source_primary_input_paths(source.as_ref()) else {
                 continue;
             };
-            if crate::ops::strips::overwrites(&mask, &paths) {
+            if sidecars.iter().any(|s| crate::ops::strips::overwrites(s, &paths)) {
                 self.keep_mask_sidecar = true;
                 return;
             }
@@ -2689,13 +2701,15 @@ pub(crate) fn ensure_local_output_path(path: &std::path::Path) -> Result<()> {
     ensure_local_output(&path.to_string_lossy())
 }
 
-/// Removes the `.msk` sidecar a GeoTIFF or COG written over another left beside it: terrio writes
-/// a mask inside the file, and a sidecar of the old file would mask the new one (GDAL 3.13.3
-/// deletes the sidecars of a file it creates over, and leaves a `.msk` with no dataset beside it).
-/// Called once the new file is in place; a sidecar that cannot be removed is left, as GDAL leaves
-/// it.
+/// Removes the `.msk`, `.ovr` and `.msk.ovr` sidecars a GeoTIFF or COG written over another left
+/// beside it: terrio writes a mask inside the file, and a sidecar of the old file would mask the
+/// new one or serve its old overviews (GDAL 3.13.3 deletes the sidecars of a file it creates
+/// over, and leaves a sidecar with no dataset beside it). Called once the new file is in place; a
+/// sidecar that cannot be removed is left, as GDAL leaves it.
 pub(crate) fn remove_stale_mask(path: &str) {
-    let _ = std::fs::remove_file(format!("{path}.msk"));
+    for ext in STALE_SIDECARS {
+        let _ = std::fs::remove_file(format!("{path}.{ext}"));
+    }
 }
 
 /// Writes `raster`, declaring `nodata`. `sidecar`: the band nodata the caller then writes to a

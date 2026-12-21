@@ -1314,7 +1314,7 @@ def test_to_raster_lazy_and_options(files, tmp_path, monkeypatch):
         return rio_open(path, mode, **kwargs)
 
     monkeypatch.setattr(_writer, "rio_open", spy_open)
-    txr.open_rasterio(files["rgb"]).terrio.to_raster(str(tmp_path / "x.zarr"))
+    txr.open_rasterio(files["rgb"]).terrio.to_raster(str(tmp_path / "dem.zarr"))
     assert opened[-1]["driver"] == "Zarr"
     assert "blockxsize" not in opened[-1] and "tiled" not in opened[-1]
 

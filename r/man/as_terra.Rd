@@ -30,8 +30,15 @@ as_terrio(x, ...)
 preserving in-session CRS and band-name overrides) and a \code{terrio_vect} into a
 \code{terra::SpatVector}. \code{as_sf()} is an S3 generic converting a \code{terrio_vect}
 into an \code{sf::sf} data frame via WKB. \code{as_terrio()} converts \code{SpatRaster},
-\code{SpatVector}, \code{sf}, \code{sfc}, matrices, arrays, or file paths into
-\code{terrio_rast} / \code{terrio_vect}.
+\code{SpatVector}, \code{sf}, \code{sfc}, 'wk' vectors (\code{wk::wkb()}, \code{wk::wkt()},
+\code{wk::xy()}, ...), matrices, arrays, or file paths into \code{terrio_rast} /
+\code{terrio_vect}.
+}
+\details{
+When 'wk' is installed, a \code{terrio_vect} is also a 'wk' handleable:
+\code{wk::as_wkb()}, \code{wk::wk_crs()} and every function built on \code{wk::wk_handle()}
+accept it. A feature without a geometry becomes a missing ('NULL') 'wk'
+geometry, and back.
 }
 \examples{
 r <- tr_raster(matrix(1:12, 3, 4, byrow = TRUE),

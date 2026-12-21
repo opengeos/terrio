@@ -15,7 +15,7 @@ tr_zonal_stats(
 )
 }
 \arguments{
-\item{x}{Polygon zones (\code{terrio_vect}, \code{sf}, \code{SpatVector}, or WKT/GeoJSON
+\item{x}{Polygon zones (\code{terrio_vect}, \code{sf}, \code{SpatVector}, 'wk' vector, or WKT/GeoJSON
 string).}
 
 \item{y}{A \code{terrio_rast}.}

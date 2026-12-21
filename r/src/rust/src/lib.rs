@@ -14,7 +14,7 @@ use savvy::{OwnedIntegerSexp, OwnedListSexp, OwnedLogicalSexp, OwnedStringSexp, 
 use terrio::formats::{RasterDriver, VectorDriver};
 
 pub use ops::{tr_crop_bbox_impl, tr_crop_vect_impl, tr_dem_impl, tr_project_xy_impl, tr_warp_impl, tr_zonal_impl, tr_zonal_weighted_impl};
-pub use rast::{TrRast, tr_parse_crs_impl};
+pub use rast::{TrRast, tr_open_bytes_impl, tr_parse_crs_impl, tr_validate_cog_bytes_impl, tr_validate_cog_path_impl};
 pub use vect::{TrVect, tr_info_path_impl, tr_list_layers_impl};
 
 #[savvy_init]

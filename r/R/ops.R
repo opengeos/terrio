@@ -5,7 +5,7 @@
 #'
 #' Clips a `terrio_rast` to an extent, snapped outward to the source grid as
 #' `gdal raster clip --bbox` does (the extent must lie within the raster), or
-#' to the bounds of a vector (`terrio_vect`, `sf`, `SpatVector`, WKT/GeoJSON
+#' to the bounds of a vector (`terrio_vect`, `sf`, `SpatVector`, 'wk' vector, WKT/GeoJSON
 #' string) as `gdal raster clip --geometry --only-bbox` does, using lazy window
 #' reads. With `mask = TRUE` and a polygon vector `y`, the raster is instead
 #' warped with the polygons as a cutline and cropped to them, as
@@ -16,7 +16,7 @@
 #' @param x A `terrio_rast`.
 #' @param y A named numeric extent `c(xmin = , ymin = , xmax = , ymax = )`,
 #'   `terra::ext()`, `sf::st_bbox()`, `terrio_bounds`,
-#'   `terrio_vect`, `terrio_rast` (uses its extent), `sf`, `SpatVector`, or
+#'   `terrio_vect`, `terrio_rast` (uses its extent), `sf`, `SpatVector`, 'wk' vector, or
 #'   WKT/GeoJSON string. An `sf::st_bbox()` in another CRS than `x` is an
 #'   error.
 #' @param mask Logical; when `TRUE`, set pixels outside the polygons in `y` to
@@ -82,7 +82,7 @@ tr_clip <- function(x, y, mask = FALSE, all_touched = FALSE) {
 #' @param src_crs Optional source CRS. It replaces the CRS `x` declares, as
 #'   `gdalwarp -s_srs` does.
 #' @param cutline Optional polygon vector (`terrio_vect`, `sf`, `SpatVector`,
-#'   WKT/GeoJSON string) outside of which pixels become nodata, as
+#'   'wk' vector, WKT/GeoJSON string) outside of which pixels become nodata, as
 #'   `gdalwarp -cutline` does. A raster with no nodata value keeps `0` there.
 #' @param crop_to_cutline Logical; crop the output extent to the cutline, as
 #'   `gdalwarp -crop_to_cutline` does. Needs `cutline`.
@@ -208,7 +208,7 @@ tr_transform_points <- function(x, src_crs, dst_crs) {
 #' and Python's `terrio.zonal_stats()` do. By default a pixel belongs to a zone
 #' when its centre is inside the polygon.
 #'
-#' @param x Polygon zones (`terrio_vect`, `sf`, `SpatVector`, or WKT/GeoJSON
+#' @param x Polygon zones (`terrio_vect`, `sf`, `SpatVector`, 'wk' vector, or WKT/GeoJSON
 #'   string).
 #' @param y A `terrio_rast`.
 #' @param stats Character vector of statistics: `"count"`, `"min"`, `"max"`,
@@ -353,4 +353,261 @@ tr_dem <- function(
     stop(sprintf("`%s` must be named, e.g. `c(%s = , %s = )`.", arg, nms[1L], nms[2L]), call. = FALSE)
   }
   as.double(v[nms])
+}
+
+#' Generate Contour Lines or Polygons from a Raster
+#'
+#' Extracts contour lines, or with `polygons = TRUE` filled contour polygons
+#' between consecutive levels, from a `terrio_rast` band using marching squares
+#' (`terrio::ops::contour`, matching `gdal_contour` in GDAL 3.13.3).
+#'
+#' @param x A `terrio_rast` or raster file path.
+#' @param band 1-based band index (default `1L`).
+#' @param interval Positive elevation interval between contour levels.
+#' @param offset Offset applied to interval levels (default `0`).
+#' @param exp_base Exponential base `exp_base^k` for levels (cannot be combined
+#'   with `interval`).
+#' @param levels Fixed numeric contour levels, or character vector including
+#'   `"min"` / `"max"` for the raster's range.
+#' @param nodata Override the dataset's nodata value.
+#' @param ignore_nodata Logical; treat declared nodata values as valid data.
+#' @param with_z Logical; store the contour elevation as vertex Z coordinates.
+#' @param field_name Name of the elevation field for line contours (default `"ELEV"`).
+#' @param polygons Logical; emit polygons between consecutive levels instead of lines.
+#' @param min_field_name,max_field_name Field names for lower/upper bounds when
+#'   `polygons = TRUE` (defaults `"ELEV_MIN"` and `"ELEV_MAX"`).
+#' @param layer_name Output layer name (default `"contour"`).
+#' @return An in-memory `terrio_vect` (save the path returned by [tr_write()]
+#'   or reopen it with [tr_vector()] before calling `saveRDS()`).
+#' @export
+#' @examples
+#' m <- outer(seq(-2, 2, length.out = 16), seq(-2, 2, length.out = 16),
+#'            function(x, y) 100 * exp(-(x^2 + y^2)))
+#' dem <- tr_raster(m, ext = c(xmin = 0, ymin = 0, xmax = 160, ymax = 160), crs = "EPSG:3857")
+#' contours <- tr_contour(dem, interval = 25)
+#' dim(contours)
+tr_contour <- function(
+    x,
+    band = 1L,
+    interval = NULL,
+    offset = 0,
+    exp_base = NULL,
+    levels = NULL,
+    nodata = NULL,
+    ignore_nodata = FALSE,
+    with_z = FALSE,
+    field_name = "ELEV",
+    polygons = FALSE,
+    min_field_name = "ELEV_MIN",
+    max_field_name = "ELEV_MAX",
+    layer_name = "contour") {
+  if (!inherits(x, "terrio_rast")) {
+    x <- tr_raster(x)
+  }
+  if (!is.numeric(band) || length(band) != 1L || !is.finite(band) || band < 1 ||
+      band != floor(band) || band > .Machine$integer.max) {
+    stop("`band` must be a 1-based integer >= 1.", call. = FALSE)
+  }
+  if (!is.numeric(offset) || length(offset) != 1L || !is.finite(offset)) {
+    stop("`offset` must be a single finite number.", call. = FALSE)
+  }
+  if (!is.null(interval) && (!is.numeric(interval) || length(interval) != 1L || !is.finite(interval))) {
+    stop("`interval` must be a single finite number.", call. = FALSE)
+  }
+  if (!is.null(exp_base) && (!is.numeric(exp_base) || length(exp_base) != 1L || !is.finite(exp_base))) {
+    stop("`exp_base` must be a single finite number.", call. = FALSE)
+  }
+  if (!is.null(nodata) && (!is.numeric(nodata) || length(nodata) != 1L || .is_na_only(nodata))) {
+    stop("`nodata` must be a single number (not `NA`).", call. = FALSE)
+  }
+  if (!is.null(levels) && anyNA(levels)) {
+    stop("`levels` cannot contain `NA`.", call. = FALSE)
+  }
+  field_name <- .scalar_str(field_name, "field_name")
+  min_field_name <- .scalar_str(min_field_name, "min_field_name")
+  max_field_name <- .scalar_str(max_field_name, "max_field_name")
+  layer_name <- .scalar_str(layer_name, "layer_name")
+  lv_vec <- if (is.null(levels)) {
+    character()
+  } else if (is.numeric(levels)) {
+    sprintf("%.17g", as.double(levels))
+  } else {
+    as.character(levels)
+  }
+  h <- .with_rast_io(x, function(rh) {
+    tr_contour_impl(
+      rh,
+      as.integer(band)[1L],
+      if (is.null(interval)) numeric() else as.double(interval),
+      as.double(offset)[1L],
+      if (is.null(exp_base)) numeric() else as.double(exp_base),
+      lv_vec,
+      if (is.null(nodata)) numeric() else as.double(nodata),
+      isTRUE(ignore_nodata),
+      isTRUE(with_z),
+      field_name,
+      isTRUE(polygons),
+      min_field_name,
+      max_field_name,
+      layer_name
+    )
+  })
+  .new_terrio_vect(h)
+}
+
+#' Burn Vector Geometries into a Raster
+#'
+#' Rasterizes the active layer of `x` into a `terrio_rast` (`terrio::ops::rasterize`,
+#' matching `gdal_rasterize` in GDAL 3.13.3).
+#'
+#' @param x A `terrio_vect`, or an object accepted by [tr_vector()].
+#' @param burn Numeric value(s) to burn (a single number or one per output band).
+#' @param attribute Name of a numeric attribute field whose values are burned.
+#' @param where Optional OGR SQL `WHERE` filter selecting features to burn.
+#' @param res Output pixel size: one positive number or named `c(x = , y = )`.
+#' @param size Output grid size in pixels, named `c(width = , height = )` (one
+#'   entry may be `0L` to derive it from the input layer's aspect ratio, as
+#'   `gdal_rasterize -ts` does in GDAL 3.13.3, even when `ext` is supplied).
+#' @param ext Output extent: named `c(xmin = , ymin = , xmax = , ymax = )`,
+#'   `terra::ext()`, `sf::st_bbox()`, `terrio_bounds`, `terrio_rast`, or
+#'   `terrio_vect`. An `sf::st_bbox()` in another CRS than the output grid is
+#'   an error.
+#' @param target_aligned_pixels Logical; align `ext` to multiples of `res`.
+#' @param like Optional template `terrio_rast` or path supplying grid and CRS.
+#'   Cannot be combined with `res`, `size`, `ext`, `target_aligned_pixels`, or
+#'   `background`.
+#' @param background Optional `terrio_rast` or path copied as the base raster
+#'   before burning. Cannot be combined with `like`, `res`, `size`, `ext`,
+#'   `target_aligned_pixels`, `datatype`, `init`, `nodata`, or `crs`.
+#' @param datatype Optional output pixel type (e.g. `"Byte"`, `"Int32"`,
+#'   `"Float32"`, `"Float64"`).
+#' @param init Optional initial pixel value(s) before burning.
+#' @param nodata Optional output nodata value.
+#' @param all_touched Logical; burn every pixel touched by lines or polygons.
+#' @param add Logical; add burned values to existing pixels instead of replacing.
+#' @param crs Optional CRS string assigned to the output raster without
+#'   reprojecting geometries (as `gdal_rasterize -a_srs` does); when omitted,
+#'   geometries in another CRS than the target grid's are reprojected.
+#' @return An in-memory `terrio_rast` (save the path returned by [tr_write()]
+#'   or reopen it with [tr_raster()] before calling `saveRDS()`).
+#' @export
+#' @examples
+#' poly <- tr_vector("POLYGON ((2 2, 8 2, 8 8, 2 8, 2 2))", crs = "EPSG:4326")
+#' r <- tr_rasterize(poly, burn = 1, res = 1, ext = c(xmin = 0, ymin = 0, xmax = 10, ymax = 10))
+#' dim(r)
+tr_rasterize <- function(
+    x,
+    burn = NULL,
+    attribute = NULL,
+    where = NULL,
+    res = NULL,
+    size = NULL,
+    ext = NULL,
+    target_aligned_pixels = FALSE,
+    like = NULL,
+    background = NULL,
+    datatype = NULL,
+    init = NULL,
+    nodata = NULL,
+    all_touched = FALSE,
+    add = FALSE,
+    crs = NULL) {
+  if (!inherits(x, "terrio_vect")) {
+    x <- tr_vector(x)
+  }
+  if (!is.null(res) && !is.null(size)) {
+    stop("Specify either `res` or `size`, not both.", call. = FALSE)
+  }
+  if (!is.null(like) && !is.null(background)) {
+    stop("Specify either `like` or `background`, not both.", call. = FALSE)
+  }
+  if (!is.null(like) && (!is.null(res) || !is.null(size) || !is.null(ext) || isTRUE(target_aligned_pixels))) {
+    stop(
+      "`like` already sets the output grid; do not combine it with `res`, `size`, `ext`, or `target_aligned_pixels`.",
+      call. = FALSE
+    )
+  }
+  if (!is.null(burn) && (!is.numeric(burn) || length(burn) < 1L || any(.is_na_only(burn)))) {
+    stop("`burn` must be numeric without `NA`.", call. = FALSE)
+  }
+  if (!is.null(init) && (!is.numeric(init) || length(init) < 1L || any(.is_na_only(init)))) {
+    stop("`init` must be numeric without `NA`.", call. = FALSE)
+  }
+  if (!is.null(nodata) && (!is.numeric(nodata) || length(nodata) != 1L || .is_na_only(nodata))) {
+    stop("`nodata` must be a single number (not `NA`).", call. = FALSE)
+  }
+  attribute_str <- .scalar_str(attribute, "attribute", allow_null = TRUE)
+  where_str <- .scalar_str(where, "where", allow_null = TRUE)
+  datatype_str <- .scalar_str(datatype, "datatype", allow_null = TRUE)
+  crs_str <- .scalar_str(crs, "crs", allow_null = TRUE)
+  res_vec <- if (is.null(res) || length(res) == 1L) as.double(res) else .named_pair(res, c("x", "y"), "res")
+  if (length(res_vec) && (!all(is.finite(res_vec)) || any(res_vec <= 0))) {
+    stop("`res` must be finite and strictly positive.", call. = FALSE)
+  }
+  ext_vec <- if (is.null(ext)) numeric() else (.ext_terra_order(ext) %||% .ext_internal(ext))
+  if (length(ext_vec) == 4L && (ext_vec[2L] <= ext_vec[1L] || ext_vec[4L] <= ext_vec[3L])) {
+    stop("`ext` must have positive width (`xmax > xmin`) and height (`ymax > ymin`).", call. = FALSE)
+  }
+  sz_vec <- if (is.null(size)) {
+    integer()
+  } else {
+    sz_pair <- .named_pair(size, c("width", "height"), "size")
+    if (!is.numeric(sz_pair) || !all(is.finite(sz_pair)) || any(sz_pair < 0) ||
+        any(sz_pair != floor(sz_pair)) || any(sz_pair > .Machine$integer.max)) {
+      stop("`size` must contain finite non-negative integers.", call. = FALSE)
+    }
+    as.integer(sz_pair)
+  }
+
+  if (!is.null(like) && !inherits(like, "terrio_rast")) {
+    like <- tr_raster(like)
+  }
+  if (!is.null(background) && !inherits(background, "terrio_rast")) {
+    background <- tr_raster(background)
+  }
+  if (!is.null(ext) && is.null(background) && inherits(ext, "bbox")) {
+    out_crs <- if (nzchar(crs_str)) crs_str else tr_crs(x)$wkt
+    .check_bbox_crs_str(ext, out_crs)
+  }
+
+  run_with_bg <- function(like_h) {
+    call_impl <- function(bg_h) {
+      tr_rasterize_impl(
+        .vect_handle(x),
+        if (is.null(burn)) numeric() else as.double(burn),
+        attribute_str,
+        where_str,
+        res_vec,
+        ext_vec,
+        sz_vec,
+        isTRUE(target_aligned_pixels),
+        datatype_str,
+        if (is.null(init)) numeric() else as.double(init),
+        if (is.null(nodata)) numeric() else as.double(nodata),
+        isTRUE(all_touched),
+        isTRUE(add),
+        crs_str,
+        like_h,
+        bg_h
+      )
+    }
+    if (is.null(background)) call_impl(NULL) else .with_rast_io(background, call_impl)
+  }
+
+  h <- if (is.null(like)) run_with_bg(NULL) else .with_rast_io(like, run_with_bg)
+  .new_terrio_rast(h)
+}
+
+.is_na_only <- function(v) {
+  is.na(v) & !is.nan(v)
+}
+
+.scalar_str <- function(v, arg, allow_null = FALSE) {
+  if (allow_null && is.null(v)) {
+    return("")
+  }
+  if (!is.character(v) || length(v) != 1L || is.na(v)) {
+    stop(sprintf("`%s` must be a single non-missing character string.", arg), call. = FALSE)
+  }
+  v
 }

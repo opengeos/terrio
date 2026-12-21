@@ -130,15 +130,30 @@ r_toml_lines <- readLines(r_toml, warn = FALSE, encoding = "UTF-8")
 r_toml_lines <- sub('path\\s*=\\s*"\\.\\./\\.\\./\\.\\./crates/terrio"', 'path = "engine/terrio"', r_toml_lines)
 writeLines(r_toml_lines, r_toml, useBytes = TRUE)
 
-# The staged lockfile starts from the root one, so the tarball ships the versions core uses
-file.copy(file.path(repo_root, "Cargo.lock"), file.path(stage_rust, "Cargo.lock"), overwrite = TRUE)
-# Refresh ONLY the staged lockfile offline after stripping engine `[dev-dependencies]`
-lock_status <- system2("cargo", c("update", "--offline", "-w", "--manifest-path", shQuote(r_toml)), stdout = FALSE)
+# Synchronize the staged lockfile from the root Cargo.lock so every shared crate
+# in the vendored tarball matches the workspace lockfile versions exactly.
+lock_status <- system2(
+  "sh",
+  c(
+    shQuote(file.path(r_dir, "tools", "sync-lock.sh")),
+    shQuote(stage_rust),
+    shQuote(file.path(repo_root, "Cargo.lock"))
+  )
+)
 if (lock_status != 0L) {
-  lock_status <- system2("cargo", c("update", "-w", "--manifest-path", shQuote(r_toml)), stdout = FALSE)
+  stop("Failed to synchronize staged Cargo.lock with root Cargo.lock.", call. = FALSE)
 }
-if (lock_status != 0L) {
-  stop("Failed to synchronize staged Cargo.lock with pruned engine manifest.", call. = FALSE)
+
+rscript_bin <- file.path(R.home("bin"), "Rscript")
+verify_status <- system2(
+  rscript_bin,
+  c(
+    shQuote(file.path(r_dir, "tools", "check-sync.R")),
+    shQuote(paste0("--lockfile=", file.path(stage_rust, "Cargo.lock")))
+  )
+)
+if (verify_status != 0L) {
+  stop("Staged Cargo.lock failed workspace version or shared-crate parity check.", call. = FALSE)
 }
 
 vendor_dir <- file.path(stage_rust, "vendor")

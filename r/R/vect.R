@@ -126,7 +126,7 @@
 #'
 #' @param x A file path, WKT/GeoJSON text string, `raw` byte
 #'   vector, `data.frame` / `matrix` of `(x, y)` coordinates, `sf`/`sfc`,
-#'   or `SpatVector`.
+#'   'wk' vector (`wk::wkb()`, `wk::wkt()`, `wk::xy()`, ...), or `SpatVector`.
 #' @param layer Optional layer name for multi-layer containers (`GeoPackage`,
 #'   `KML`, `PMTiles`).
 #' @param ext Optional spatial filter extent: a named numeric
@@ -134,7 +134,7 @@
 #'   `sf::st_bbox()` or `terrio_bounds`, in the layer's CRS. Unnamed numerics are
 #'   an error.
 #' @param crs Coordinate reference system string when constructing from text,
-#'   WKB, or coordinates. For `sf`, `sfc` and `SpatVector` input it replaces
+#'   WKB, or coordinates. For `sf`, `sfc`, 'wk' and `SpatVector` input it replaces
 #'   the object's own CRS. It is an error for a file or raw bytes.
 #' @param skip Number of initial features to skip (`0L` default).
 #' @param max_features Maximum number of features to read (`-1L` for all).
@@ -144,7 +144,7 @@
 #'   `x` is a point `data.frame` (defaults to auto-detecting `x`/`y` or
 #'   `lon`/`lat`).
 #' @param attrs Optional `data.frame` of feature attributes when `x` is a
-#'   character vector of WKT geometries.
+#'   character vector of WKT geometries or a 'wk' vector.
 #' @param name Virtual filename hint when `x` is a `raw` vector.
 #' @return An object of class `"terrio_vect"`.
 #' @export
@@ -183,12 +183,21 @@ tr_vector <- function(
     stop("`max_features` must be `-1L` (all) or a non-negative integer.", call. = FALSE)
   }
   # Only file paths and raw bytes are read with a filter; refuse it elsewhere rather than drop it.
-  from_memory <- !is.raw(x) && !(is.character(x) && length(x) == 1L && is.null(attrs) && file.exists(x[1L]))
+  is_wk <- inherits(x, c("wk_vctr", "wk_rcrd"))
+  from_memory <- is_wk || (!is.raw(x) && !(is.character(x) && length(x) == 1L && is.null(attrs) && file.exists(x[1L])))
   if (from_memory && (!is.null(ext) || !identical(as.integer(skip)[1L], 0L) || !identical(as.integer(max_features)[1L], -1L))) {
     stop("`ext`, `skip` and `max_features` apply only when reading a file or raw bytes.", call. = FALSE)
   }
   if (!from_memory && nzchar(crs)) {
     stop("`crs` doesn't apply to a file or raw bytes, which carry their own; set it after reading with `tr_assign_crs()`.", call. = FALSE)
+  }
+  if (is_wk) {
+    return(.wk_to_terrio_vect(
+      x,
+      attrs = attrs,
+      layer_name = if (nzchar(layer)) as.character(layer)[1L] else "wk",
+      crs_override = if (nzchar(crs)) as.character(crs)[1L] else NULL
+    ))
   }
   if (inherits(x, c("sf", "sfc", "SpatVector"))) {
     out <- as_terrio(x)
@@ -530,4 +539,37 @@ as.data.frame.terrio_vect <- function(x, row.names = NULL, optional = FALSE, geo
     stop("Coordinate column contains non-finite (`Inf`/`-Inf`) values.", call. = FALSE)
   }
   out
+}
+
+#' Reproject a Vector Layer to Another Coordinate Reference System
+#'
+#' Reprojects the active layer of `x` into `crs` using pure-Rust `terrio-crs`
+#' (`terrio::vector::reproject_layer`, matching Python's `Layer.to_crs()` and
+#' `ogr2ogr -t_srs` without `libproj` or `libgdal`). Attributes, field types,
+#' feature IDs, layer name, and missing (`NA`) geometries are preserved. Z/M
+#' coordinates are preserved for 2D reprojections; when the source or target
+#' CRS is geocentric, coordinates are transformed in 3D (treating absent input
+#' Z as 0) and output geometries retain a Z coordinate, so 2D features gain Z.
+#' Returns a single-layer in-memory `terrio_vect`; because [tr_write()] returns
+#' the written file path without attaching it to the object, save that path or
+#' reopen it with [tr_vector()] before calling `saveRDS()`.
+#'
+#' @param x A `terrio_vect`, or an object accepted by [tr_vector()] (`sf`,
+#'   `SpatVector`, `wk` geometry vector, file path, WKT/GeoJSON string).
+#' @param crs Target CRS string (`"EPSG:3857"`, WKT, PROJ, PROJJSON).
+#' @return A reprojected `terrio_vect`.
+#' @export
+#' @examples
+#' v <- tr_vector(c("POINT (-99.1332 19.4326)", "POINT (-98.2 19.0)"),
+#'                attrs = data.frame(id = 1:2), crs = "EPSG:4326")
+#' v_utm <- tr_to_crs(v, "EPSG:3857")
+#' tr_crs(v_utm)$epsg
+tr_to_crs <- function(x, crs) {
+  if (!inherits(x, "terrio_vect")) {
+    x <- tr_vector(x)
+  }
+  if (!is.character(crs) || length(crs) != 1L || is.na(crs) || !nzchar(trimws(crs))) {
+    stop("`crs` must be a non-empty character string.", call. = FALSE)
+  }
+  .new_terrio_vect(.vect_handle(x)$to_crs(crs))
 }

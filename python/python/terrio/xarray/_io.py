@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import itertools
 import os
 import re
 import threading
@@ -45,6 +46,8 @@ from terrio.rio import open as rio_open
 from terrio.rio.crs import CRS
 from terrio.rio.enums import MaskFlags
 from terrio.rio.io import DatasetReader, _terrio_path
+from terrio.rio.vrt import WarpedVRT
+from terrio.rio.windows import Window
 from terrio.xarray._spatial import (
     FILL_VALUE_NAMES,
     UNWANTED_RIO_ATTRS,
@@ -227,6 +230,84 @@ class _RasterPool:
         )
 
 
+_VRT_LOCKS_LOCK = threading.Lock()
+
+
+def _vrt_lock(vrt: Any) -> threading.Lock:
+    """The lock of `vrt` (a VRT's source dataset), created on first use and kept on it."""
+    with _VRT_LOCKS_LOCK:
+        if getattr(vrt, "_terrio_read_lock", None) is None:
+            vrt._terrio_read_lock = threading.Lock()
+        return vrt._terrio_read_lock
+
+
+class _WarpedPool:
+    """A `WarpedVRT` to read from, one reader at a time (its block cache is not thread-safe)."""
+
+    def __init__(self, vrt: Any) -> None:
+        """Creates the pool.
+
+        Args:
+            vrt: The `terrio.rio.vrt.WarpedVRT`; its owner closes it.
+        """
+        self.vrt = vrt
+        # Shared by every array read through a VRT of the same source, a VRT of a VRT included: they
+        # read its one Raster, and the inner VRTs' block caches.
+        root = vrt
+        while getattr(root, "src_dataset", None) is not None:
+            root = root.src_dataset
+        self._lock = _vrt_lock(root)
+
+    @contextlib.contextmanager
+    def acquire(self) -> Iterator[Any]:
+        """Borrows the VRT as a reader of `_Source.read`.
+
+        Yields:
+            _WarpedPool: The pool itself, which reads like a `terrio.Raster`.
+        """
+        with self._lock:
+            yield self
+
+    def read(self, bands: Sequence[int], window: tuple[int, int, int, int], overview: Any) -> Any:
+        """Reads bands of a window of the VRT.
+
+        Args:
+            bands: The bands, from 1.
+            window: `(col_off, row_off, width, height)`.
+            overview: Always None.
+
+        Returns:
+            numpy.ndarray: `(bands, rows, cols)`.
+        """
+        return self.vrt.read(list(bands), window=Window(*window))
+
+    def _read_level_mask(self, window: tuple[int, int, int, int], overview: Any) -> Any:
+        """Reads the dataset mask of a window of the VRT (0 where invalid).
+
+        Args:
+            window: `(col_off, row_off, width, height)`.
+            overview: Always None.
+
+        Returns:
+            numpy.ndarray: `(rows, cols)`.
+        """
+        return self.vrt.read_masks(1, window=Window(*window))
+
+    def close(self) -> None:
+        """Releases nothing: the caller owns the VRT."""
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Refuses to be pickled.
+
+        Raises:
+            TypeError: Always.
+        """
+        raise TypeError(
+            "an array opened from a WarpedVRT cannot be pickled: read it with dask's threaded "
+            "or synchronous scheduler, or write it out first"
+        )
+
+
 @dataclass
 class _Source:
     """What `open_rasterio` knows of a raster: its metadata, and the rasters to read it with."""
@@ -257,6 +338,7 @@ class _Source:
     subdatasets: list[str] = field(default_factory=list)
     gcps: tuple[list[Any], CRS | None] = field(default_factory=lambda: ([], None))
     rpcs: Any = None
+    warped: Any = None  # the `WarpedVRT` this reads, if any
 
     @property
     def nodata(self) -> float | None:
@@ -396,6 +478,16 @@ def _first_int(value: Any) -> int:
     return int(value) if isinstance(value, (int, float)) else 0
 
 
+_VRT_TOKENS = itertools.count()
+
+
+def _vrt_token(vrt):
+    """A token of the VRT `vrt`'s own, for the names of the dask arrays read through it."""
+    if getattr(vrt, "_terrio_dask_token", None) is None:
+        vrt._terrio_dask_token = next(_VRT_TOKENS)
+    return vrt._terrio_dask_token
+
+
 def _open_source(
     filename: Any, overview_level: int | None, max_rasters: int | None = None
 ) -> _Source:
@@ -412,85 +504,112 @@ def _open_source(
     Raises:
         ValueError: If the overview does not exist.
     """
+    if isinstance(filename, WarpedVRT):
+        if overview_level is not None:
+            raise ValueError("overview_level cannot be used with a WarpedVRT")
+        return _describe(filename, None, None, _WarpedPool(filename))
     if isinstance(filename, DatasetReader):
         name = filename.name
+    elif isinstance(filename, (str, os.PathLike)):
+        name = os.fspath(filename)
     else:
-        name = os.fspath(filename) if not isinstance(filename, str) else filename
+        raise TypeError(
+            f"open_rasterio takes a path, URL, terrio.rio dataset or terrio.rio.vrt.WarpedVRT, "
+            f"not {type(filename).__module__}.{type(filename).__qualname__}"
+        )
     with rio_open(name) as riods:
         first = riods._raster
-        width, height = riods.width, riods.height
-        transform = riods.transform
-        block_shapes = list(riods.block_shapes)
-        if overview_level is not None:
-            sizes = list(first.overviews)
-            if overview_level < 0 or overview_level >= len(sizes):
-                raise ValueError(
-                    f"overview_level {overview_level} does not exist: the raster has "
-                    f"{len(sizes)} overview(s)"
-                )
-            ow, oh = sizes[overview_level]
-            # As GDAL's overview datasets scale the geotransform.
-            xr_, yr_ = width / ow, height / oh
-            t = transform
-            transform = Affine(t.a * xr_, t.b * yr_, t.c, t.d * xr_, t.e * yr_, t.f)
-            width, height = ow, oh
-        namespaces = {}
-        if riods.driver == "ENVI":
-            namespaces["ENVI"] = riods.tags(ns="ENVI")
-        alpha = riods._mask_alpha() if riods.count else None
-        band_meta: dict[str, Any] = {
-            "scales": tuple(riods.scales),
-            "offsets": tuple(riods.offsets),
-            "descriptions": tuple(riods.descriptions),
-            "units": tuple(riods.units),
-            "band_tags": [dict(riods.tags(b)) for b in riods.indexes],
-        }
-        mask_flags = tuple(int(sum(f.value for f in fl)) for fl in riods.mask_flag_enums)
-        nodatavals = tuple(riods.nodatavals)
-        if overview_level is not None:
-            band_meta = _overview_band_metadata(riods, first, overview_level)
-            nodatavals = tuple(first._overview_nodata(overview_level))
-            if width > 0 and height > 0:
-                own_mask = first._overview_has_mask(overview_level)
-                if own_mask:
-                    mask_flags = tuple(MaskFlags.per_dataset.value for _ in range(riods.count))
-                else:
-                    mask_flags = tuple(
-                        MaskFlags.nodata.value
-                        if nodatavals[b - 1] is not None
-                        else MaskFlags.per_dataset.value | MaskFlags.alpha.value
-                        if alpha is not None and b != alpha
-                        else MaskFlags.all_valid.value
-                        for b in riods.indexes
-                    )
-        src = _Source(
-            name=riods.name,
-            path=_terrio_path(riods.name),
-            driver=riods.driver,
-            width=width,
-            height=height,
-            count=riods.count,
-            dtypes=tuple(riods.dtypes),
-            nodatavals=nodatavals,
-            scales=band_meta["scales"],
-            offsets=band_meta["offsets"],
-            descriptions=band_meta["descriptions"],
-            units=band_meta["units"],
-            tags=dict(riods.tags()),
-            band_tags=band_meta["band_tags"],
-            namespace_tags=namespaces,
-            transform=transform,
-            crs=riods.crs,
-            block_shapes=block_shapes,
-            mask_flags=mask_flags,
-            alpha_band=alpha,
-            profile=dict(riods.profile),
-            overview=overview_level,
-            pool=_RasterPool(_terrio_path(riods.name), first, max_rasters),
-            subdatasets=list(riods.subdatasets),
-            gcps=riods.gcps,
-            rpcs=riods.rpcs,
+        return _describe(
+            riods, overview_level, first, _RasterPool(_terrio_path(riods.name), first, max_rasters)
         )
+
+
+def _describe(riods: DatasetReader, overview_level: int | None, first: Any, pool: Any) -> _Source:
+    """Reads the metadata of an open dataset.
+
+    Args:
+        riods: The dataset.
+        overview_level: An overview to describe instead of the full resolution.
+        first: Its `terrio.Raster` (None for a `WarpedVRT`).
+        pool: What reads it.
+
+    Returns:
+        _Source: The raster.
+    """
+    width, height = riods.width, riods.height
+    transform = riods.transform
+    block_shapes = list(riods.block_shapes)
+    if overview_level is not None:
+        sizes = list(first.overviews)
+        if overview_level < 0 or overview_level >= len(sizes):
+            raise ValueError(
+                f"overview_level {overview_level} does not exist: the raster has "
+                f"{len(sizes)} overview(s)"
+            )
+        ow, oh = sizes[overview_level]
+        # As GDAL's overview datasets scale the geotransform.
+        xr_, yr_ = width / ow, height / oh
+        t = transform
+        transform = Affine(t.a * xr_, t.b * yr_, t.c, t.d * xr_, t.e * yr_, t.f)
+        width, height = ow, oh
+    namespaces = {}
+    if riods.driver == "ENVI":
+        namespaces["ENVI"] = riods.tags(ns="ENVI")
+    alpha = riods._mask_alpha() if riods.count else None
+    band_meta: dict[str, Any] = {
+        "scales": tuple(riods.scales),
+        "offsets": tuple(riods.offsets),
+        "descriptions": tuple(riods.descriptions),
+        "units": tuple(riods.units),
+        "band_tags": [dict(riods.tags(b)) for b in riods.indexes],
+    }
+    mask_flags = tuple(int(sum(f.value for f in fl)) for fl in riods.mask_flag_enums)
+    nodatavals = tuple(riods.nodatavals)
+    if overview_level is not None:
+        band_meta = _overview_band_metadata(riods, first, overview_level)
+        nodatavals = tuple(first._overview_nodata(overview_level))
+        if width > 0 and height > 0:
+            own_mask = first._overview_has_mask(overview_level)
+            if own_mask:
+                mask_flags = tuple(MaskFlags.per_dataset.value for _ in range(riods.count))
+            else:
+                mask_flags = tuple(
+                    MaskFlags.nodata.value
+                    if nodatavals[b - 1] is not None
+                    else MaskFlags.per_dataset.value | MaskFlags.alpha.value
+                    if alpha is not None and b != alpha
+                    else MaskFlags.all_valid.value
+                    for b in riods.indexes
+                )
+    src = _Source(
+        name=riods.name,
+        path=_terrio_path(riods.name),
+        driver=riods.driver,
+        width=width,
+        height=height,
+        count=riods.count,
+        dtypes=tuple(riods.dtypes),
+        nodatavals=nodatavals,
+        scales=band_meta["scales"],
+        offsets=band_meta["offsets"],
+        descriptions=band_meta["descriptions"],
+        units=band_meta["units"],
+        tags=dict(riods.tags()),
+        band_tags=band_meta["band_tags"],
+        namespace_tags=namespaces,
+        transform=transform,
+        crs=riods.crs,
+        block_shapes=block_shapes,
+        mask_flags=mask_flags,
+        alpha_band=alpha,
+        profile=dict(riods.profile),
+        overview=overview_level,
+        pool=pool,
+        subdatasets=list(riods.subdatasets),
+        gcps=riods.gcps,
+        rpcs=riods.rpcs,
+        warped=riods if isinstance(pool, _WarpedPool) else None,
+    )
     return src
 
 
@@ -989,7 +1108,10 @@ def _prepare_dask(
         )
         chunks = dict(zip(result.dims, norm, strict=True))
     token_name = src.name if bidx is None else f"{src.name}-{bidx}"
-    token = tokenize(token_name, mtime, chunks, src.overview)
+    # Two VRTs of one source differ by their parameters, not by name: each VRT gets a token of its
+    # own, never reused (an object's id is, once it is freed).
+    warped = None if src.warped is None else _vrt_token(src.warped)
+    token = tokenize(token_name, mtime, chunks, src.overview, warped)
     return result.chunk(chunks, name_prefix=f"open_rasterio-{token}", token=token)
 
 

@@ -378,6 +378,18 @@ impl TrVect {
         Ok(Self { ds: VectorDataset::new(layers, self.ds.driver), layer_idx: self.layer_idx })
     }
 
+    // Reproject the active layer's geometries into `crs` using pure-Rust `terrio-crs`.
+    pub fn to_crs(&self, crs: &str) -> savvy::Result<Self> {
+        let trimmed = crs.trim();
+        if trimmed.is_empty() {
+            return Err(savvy::Error::new("`crs` must be a non-empty CRS string."));
+        }
+        let dst = SpatialRef::parse_literal(trimmed).map_err(to_err)?;
+        let layer = self.active_layer()?;
+        let out = terrio::vector::reproject_layer(layer, &dst).map_err(to_err)?;
+        Ok(Self::from_layer(out, self.ds.driver))
+    }
+
     pub fn field_names(&self) -> savvy::Result<Sexp> {
         let l = self.active_layer()?;
         let fields = l.schema.fields();
@@ -467,6 +479,30 @@ impl TrVect {
             let layer = self.active_layer()?.clone();
             terrio::write_vector(&[layer], path, &opts).map_err(to_err)
         }
+    }
+
+    pub fn to_bytes(
+        &self,
+        filename: &str,
+        driver: &str,
+        co_keys: StringSexp,
+        co_vals: StringSexp,
+        all_layers: bool,
+    ) -> savvy::Result<Sexp> {
+        let mut opts = VectorWriteOptions { driver: parse_vector_driver(driver)?, ..Default::default() };
+        if co_keys.len() != co_vals.len() {
+            return Err(savvy::Error::new("creation_options keys and values must have equal length"));
+        }
+        opts.set_creation_options(filename, co_keys.iter().zip(co_vals.iter())).map_err(to_err)?;
+        let bytes = if all_layers && self.ds.layers.len() > 1 {
+            terrio::memory::write_vector_bytes(&self.ds.layers, filename, &opts).map_err(to_err)?
+        } else {
+            let layer = self.active_layer()?.clone();
+            terrio::memory::write_vector_bytes(&[layer], filename, &opts).map_err(to_err)?
+        };
+        let mut out = OwnedRawSexp::new(bytes.len())?;
+        out.as_mut_slice().copy_from_slice(&bytes);
+        Ok(out.into())
     }
 }
 

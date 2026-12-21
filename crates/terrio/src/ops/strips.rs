@@ -1315,7 +1315,9 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("out.tif");
             let msk = dir.path().join("out.tif.msk");
-            // A mask that hides every pixel, beside an output that was there, then beside none.
+            let ovr = dir.path().join("out.tif.ovr");
+            // A mask that hides every pixel, and old overviews, beside an output that was there,
+            // then beside none.
             for old in [true, false] {
                 if old {
                     write_value(&path, driver, 3.0, 6, false).unwrap();
@@ -1323,6 +1325,7 @@ mod tests {
                     std::fs::remove_file(&path).unwrap();
                 }
                 write_value(&msk, RasterDriver::GTiff, 0.0, 6, false).unwrap();
+                write_value(&ovr, RasterDriver::GTiff, 3.0, 6, false).unwrap();
                 if old {
                     assert!(
                         crate::LazyRaster::open(path.to_str().unwrap()).unwrap().has_mask(),
@@ -1332,18 +1335,19 @@ mod tests {
                 let (old_tiff, before) = (std::fs::read(&path), names(dir.path()));
                 for (rows, drop_it) in [(3, false), (3, true)] {
                     assert_eq!(write_value(&path, driver, 7.0, rows, drop_it).is_err(), !drop_it);
-                    assert!(msk.exists(), "{driver:?}: a write that fails keeps the sidecar");
+                    assert!(msk.exists() && ovr.exists(), "{driver:?}: a write that fails keeps the sidecars");
                     assert_eq!(std::fs::read(&path).ok(), if old { old_tiff.as_ref().ok().cloned() } else { None });
-                    assert_eq!(names(dir.path()), if old { before.clone() } else { vec!["out.tif.msk".to_string()] });
+                    let orphans = vec!["out.tif.msk".to_string(), "out.tif.ovr".to_string()];
+                    assert_eq!(names(dir.path()), if old { before.clone() } else { orphans });
                 }
                 write_value(&path, driver, 7.0, 6, false).unwrap();
                 let mut read = crate::LazyRaster::open(path.to_str().unwrap()).unwrap();
                 if old {
-                    assert!(!msk.exists(), "{driver:?}: the stale sidecar is removed");
+                    assert!(!msk.exists() && !ovr.exists(), "{driver:?}: the stale sidecars are removed");
                     assert!(!read.has_mask(), "{driver:?}: the new file has no mask");
                     assert_eq!(read.read().unwrap().raster.data.to_f64_vec(), vec![7.; 24]);
                 } else {
-                    assert!(msk.exists(), "{driver:?}: an orphan sidecar stays, as in GDAL");
+                    assert!(msk.exists() && ovr.exists(), "{driver:?}: an orphan sidecar stays, as in GDAL");
                     assert!(read.has_mask(), "{driver:?}: the new file reads the orphan sidecar");
                 }
             }

@@ -48,6 +48,8 @@ statistics, terrain); batch and file-to-file workflows belong to the CLI.
 - [ ] Optional ecosystem bridges (`Suggests:`): S3 generics `as_terrio()`, `as_terra()`
       (preserving in-memory CRS/name overrides), and `as_sf()`, with numerical conformance
       tests against `terra`/`sf`/GDAL.
+- [ ] `wk` bridge (`Suggests:`): a `terrio_vect` is a `wk` handleable (`wk::as_wkb()`,
+      `wk::wk_crs()`, `wk::wk_handle()`), and `as_terrio()` reads `wk` vectors.
 
 The R interface should reflect capabilities available in `terrio` core; additional core
 features (such as GeoArrow/GeoParquet, multidimensional Zarr cubes, and remote range reads)

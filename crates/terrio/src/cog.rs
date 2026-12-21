@@ -1040,19 +1040,20 @@ impl LazyRaster {
         }
     }
 
-    /// Sets [`crate::RasterWriteOptions::keep_mask_sidecar`] when `{path}.msk` is one of this
-    /// raster's primary inputs (including through a VRT, catalog, symlink or hard link), so
-    /// writing to `path` does not delete its own source.
+    /// Sets [`crate::RasterWriteOptions::keep_mask_sidecar`] when `{path}.msk`, `{path}.ovr` or `{path}.msk.ovr` is
+    /// one of this raster's primary inputs (including through a VRT, catalog, symlink or hard
+    /// link), so writing to `path` does not delete its own source.
     pub fn keep_source_mask(&self, options: &mut crate::RasterWriteOptions, path: &str) {
         if options.keep_mask_sidecar {
             return;
         }
-        let mask = format!("{path}.msk");
-        if std::fs::symlink_metadata(&mask).is_err() {
+        let sidecars: Vec<_> =
+            crate::dataset::STALE_SIDECARS.iter().map(|e| format!("{path}.{e}")).filter(|s| std::fs::symlink_metadata(s).is_ok()).collect();
+        if sidecars.is_empty() {
             return;
         }
         if let Ok(paths) = self.primary_input_paths()
-            && crate::ops::strips::overwrites(&mask, &paths)
+            && sidecars.iter().any(|s| crate::ops::strips::overwrites(s, &paths))
         {
             options.keep_mask_sidecar = true;
         }
@@ -5526,6 +5527,18 @@ impl TiffRaster {
         let pool = Some(&self.workers);
         let err_arc: Arc<dyn Fn(tiff::TiffError) -> Error + Send + Sync> = Arc::new(tiff_err);
         let can_reopen = reopen.is_some();
+        // A read of one band (or of planes) whose chunks cost little to decode: the calling thread
+        // would copy them all, more slowly than the others decode them. Not for a codec that keeps
+        // the cores decoding.
+        let stripes = if (planar || bands.len() == 1) && can_reopen && compression == 1 { copy_stripes(len, misses.len()) } else { 1 };
+        if stripes > 1 {
+            // Consecutive chunks of different stripes, so that every copy thread has work.
+            misses.sort_by_key(|&i| {
+                let (plane, at) = (i as usize / per_plane, i as usize % per_plane);
+                let (ty, tx) = (at / across, at % across);
+                (plane, ty / stripes, tx, ty % stripes)
+            });
+        }
         let mut decode = |place: &mut PlaceChunk| {
             crate::geotiff::decode_chunks(
                 dec,
@@ -5560,6 +5573,13 @@ impl TiffRaster {
             let cached = keep.then_some((handle, ifd));
             let map = &planes[0].1;
             if crate::pixel::with_data!(&mut out, values => place_in_groups(values, groups, map, &targets, w, spp, cached, &mut decode))? {
+                return Ok(out);
+            }
+        }
+        if stripes > 1 {
+            let cached = keep.then_some((handle, ifd));
+            if crate::pixel::with_data!(&mut out, values => place_in_stripes(values, stripes, &targets, (w, ch), spp, cached, &mut decode))?
+            {
                 return Ok(out);
             }
         }
@@ -6030,6 +6050,133 @@ fn place_in_groups<T: ChunkSamples>(
         };
         let decoded = match crate::par::scoped_thread_limit() {
             Some(cap) => crate::par::with_thread_limit(cap.saturating_sub(groups).max(1), run_decode),
+            None => run_decode(),
+        };
+        drop(senders);
+        // A copy thread's error first: the send to a thread that ended failed on it.
+        for thread in threads {
+            thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+        }
+        decoded.map(|()| true)
+    })
+}
+
+/// The smallest read, in samples, whose copy [`place_in_stripes`] splits across threads: below it
+/// one thread copies a read as fast as it starts others.
+const STRIPE_MIN_SAMPLES: usize = 4 << 20;
+
+/// The chunks each copy thread of [`place_in_stripes`] has at least, which bounds the chunks the
+/// read holds beyond its output (two in each thread's queue) to a fraction of it.
+const STRIPE_MIN_CHUNKS: usize = 8;
+
+/// The threads, one fewer than the read may use (the others decode), that copy a read of `samples`
+/// samples in `chunks` chunks, at most 6: 1 (the calling thread copies) for a small read, few
+/// chunks, or in WebAssembly.
+#[cfg(not(target_family = "wasm"))]
+fn copy_stripes(samples: usize, chunks: usize) -> usize {
+    if samples < STRIPE_MIN_SAMPLES {
+        return 1;
+    }
+    let stripes = crate::par::threads().min(crate::geotiff::decode_workers_free()).saturating_sub(1).min(6).min(chunks / STRIPE_MIN_CHUNKS);
+    stripes.max(1)
+}
+
+#[cfg(target_family = "wasm")]
+fn copy_stripes(_samples: usize, _chunks: usize) -> usize {
+    1
+}
+
+/// The rows of a window within one row of chunks: image rows `y0..y1`, with the same rows of every
+/// band.
+struct RowBlock<'a, T> {
+    y0: usize,
+    y1: usize,
+    bands: Vec<&'a mut [T]>,
+}
+
+/// Copies the chunks decoded by [`TiffRaster::read_samples`] on `stripes` threads, as
+/// [`place_in_groups`] copies bands: for a read of one band, or of planes whose targets each fill
+/// one band. A thread copies every `stripes`th row of chunks (`w`, `ch`: the window and the chunks'
+/// rows), so that chunks read in order keep them all busy. Returns false, having decoded nothing,
+/// when a fork is pending, the copy budget is taken, or a thread cannot be started.
+#[allow(clippy::too_many_arguments)]
+fn place_in_stripes<T: ChunkSamples>(
+    out: &mut [T],
+    stripes: usize,
+    targets: &std::collections::HashMap<u32, Vec<ChunkTarget>>,
+    (w, ch): (Window, usize),
+    spp: usize,
+    cached: Option<(u64, usize)>,
+    decode: &mut dyn FnMut(&mut PlaceChunk) -> Result<()>,
+) -> Result<bool> {
+    #[cfg(not(target_family = "wasm"))]
+    let Some(_running) = crate::par::count_scoped_workers() else { return Ok(false) };
+    #[cfg(not(target_family = "wasm"))]
+    let Some(_reserved) = crate::geotiff::reserve_copy_workers(stripes) else { return Ok(false) };
+    // The window's rows by rows of chunks, in the order of the image.
+    let first = w.y / ch;
+    let count = (w.y + w.height).div_ceil(ch) - first;
+    let mut blocks: Vec<RowBlock<T>> = (0..count)
+        .map(|b| RowBlock { y0: w.y.max((first + b) * ch), y1: (w.y + w.height).min((first + b + 1) * ch), bands: Vec::new() })
+        .collect();
+    for band in out.chunks_mut(w.width * w.height) {
+        let mut rest = band;
+        for block in &mut blocks {
+            let (rows, tail) = rest.split_at_mut((block.y1 - block.y0) * w.width);
+            block.bands.push(rows);
+            rest = tail;
+        }
+    }
+    let mut parts: Vec<Vec<RowBlock<T>>> = (0..stripes).map(|_| Vec::new()).collect();
+    for (b, block) in blocks.into_iter().enumerate() {
+        parts[b % stripes].push(block);
+    }
+    std::thread::scope(|scope| {
+        let mut copiers = Vec::new();
+        for part in parts {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Arc<crate::geotiff::DecodedChunk>>(2);
+            let copy = move || -> Result<()> {
+                #[cfg(test)]
+                let _live = crate::geotiff::LiveWorker::enter_copy();
+                let mut part = part;
+                let mut insert_batch = cached.map(|(handle, ifd)| CacheInsertBatch::new(handle, ifd));
+                for chunk in rx {
+                    let (idx, samples, (dw, dh)) = &*chunk;
+                    let vals = T::of(samples)?.ok_or_else(|| Error::InvalidData("TIFF chunks differ in sample type".into()))?;
+                    for &(x0, y0, map) in &targets[idx] {
+                        let block = &mut part[(y0 / ch - first) / stripes];
+                        let sub = Window { x: w.x, y: block.y0, width: w.width, height: block.y1 - block.y0 };
+                        for &(sample, band) in map {
+                            let geom = ChunkGeom { x0, y0, dw: *dw, dh: *dh, spp };
+                            place(&mut *block.bands[band], &vals, &geom, sub, &[(sample, 0)]);
+                        }
+                    }
+                    if let (Some(batch), Some((idx, samples, dims))) = (insert_batch.as_mut(), Arc::into_inner(chunk)) {
+                        batch.push(idx, samples, dims);
+                    }
+                }
+                if let Some(mut batch) = insert_batch {
+                    batch.flush();
+                }
+                Ok(())
+            };
+            match std::thread::Builder::new().spawn_scoped(scope, copy) {
+                Ok(thread) => copiers.push((tx, thread)),
+                // The threads started end as their channels close.
+                Err(_) => return Ok(false),
+            }
+        }
+        let (senders, threads): (Vec<_>, Vec<_>) = copiers.into_iter().unzip();
+        let mut run_decode = || {
+            decode(&mut |chunk| {
+                let chunk = Arc::new(chunk);
+                // The chunk's rows are within one row of chunks, so within one stripe's blocks.
+                let y0 = targets[&chunk.0][0].1;
+                senders[(y0 / ch - first) % stripes].send(chunk).map_err(|_| Error::InvalidData("a TIFF chunk copy thread ended".into()))
+            })
+        };
+        let decoded = match crate::par::scoped_thread_limit() {
+            Some(cap) => crate::par::with_thread_limit(cap.saturating_sub(stripes).max(1), run_decode),
             None => run_decode(),
         };
         drop(senders);
@@ -6804,6 +6951,53 @@ mod tests {
             let mut r = LazyRaster::open(&tif).unwrap();
             assert!(!r.has_mask(), "{driver:?}");
             assert_eq!(r.read().unwrap().raster.data.to_f64_vec(), vec![9.0; 64]);
+        }
+    }
+
+    /// A GeoTIFF or COG written whole over a file removes the `.ovr` (and `.msk.ovr`) sidecar of the
+    /// file it replaces (GDAL 3.13.3 deletes them): the old overviews would be served for the new
+    /// file. An orphan `.ovr` beside no existing file, or one that is a source of the write, stays.
+    #[test]
+    fn a_whole_write_removes_the_stale_ovr_sidecar() {
+        for driver in [RasterDriver::GTiff, RasterDriver::Cog] {
+            let dir = tempfile::tempdir().unwrap();
+            let tif = dir.path().join("w.tif").to_str().unwrap().to_string();
+            let (ovr, msk_ovr) = (format!("{tif}.ovr"), format!("{tif}.msk.ovr"));
+            let write = |path: &str, size: usize, value: u8, keep_mask_sidecar: bool| {
+                let cfg = crate::raster::RasterConfig { cols: size, rows: size, bands: 1, data_type: DataType::U8, ..Default::default() };
+                let r = crate::raster::Raster::from_data_native(cfg, RasterData::U8(vec![value; size * size])).unwrap();
+                let options = crate::RasterWriteOptions { driver: Some(driver), keep_mask_sidecar, ..Default::default() };
+                crate::write_raster_dataset(&RasterDataset::with_driver(r, driver, false), path, &options).unwrap();
+            };
+            let overview = |path: &str| {
+                let mut r = LazyRaster::open(path).unwrap();
+                let opts = crate::WindowOptions { overview: Some(0), ..Default::default() };
+                (r.overviews().len(), r.read_window(crate::Window::full(8, 8), &opts).map(|d| d.raster.data.to_f64_vec()))
+            };
+            // Orphan .ovr with no existing output file stays, and the new file reads it.
+            write(&ovr, 8, 7, false);
+            write(&msk_ovr, 8, 7, false);
+            write(&tif, 16, 7, false);
+            assert!(std::path::Path::new(&ovr).exists(), "{driver:?}: orphan .ovr stays");
+            assert_eq!(overview(&tif).1.unwrap(), vec![7.0; 64]);
+            // Overwriting with a sidecar as a source keeps them.
+            for source in [&ovr, &msk_ovr] {
+                let mut options = crate::RasterWriteOptions { driver: Some(driver), ..Default::default() };
+                LazyRaster::open(source).unwrap().keep_source_mask(&mut options, &tif);
+                assert!(options.keep_mask_sidecar, "{driver:?}: {source} is a source");
+                let mut by_path = crate::RasterWriteOptions { driver: Some(driver), ..Default::default() };
+                by_path.keep_source_mask(&tif, &[source.as_str()]);
+                assert!(by_path.keep_mask_sidecar, "{driver:?}: {source} is a path source");
+            }
+            write(&tif, 16, 8, true);
+            assert!(std::path::Path::new(&ovr).exists(), "{driver:?}: keep_mask_sidecar preserves .ovr");
+            // Overwriting an existing file removes the stale .ovr: the overview is not the old one.
+            write(&tif, 16, 9, false);
+            assert!(!std::path::Path::new(&ovr).exists(), "{driver:?}");
+            assert!(!std::path::Path::new(&msk_ovr).exists(), "{driver:?}");
+            let mut r = LazyRaster::open(&tif).unwrap();
+            assert_eq!(r.overviews().len(), 0, "{driver:?}");
+            assert_eq!(r.read().unwrap().raster.data.to_f64_vec(), vec![9.0; 256]);
         }
     }
 
@@ -8125,6 +8319,65 @@ mod tests {
         assert!(place_in_groups(&mut got, 2, &map, &targets, w, 5, None, &mut decode).unwrap());
         let RasterData::F32(want) = want else { unreachable!() };
         assert_eq!(got, want);
+    }
+
+    /// Chunks copied in stripes of rows, each on a thread, fill the window as one thread copying
+    /// them does: one band, or planes of bands (reordered or repeated), strips and tiles, cropped
+    /// windows whose first rows start inside a row of chunks, a chunk left out (sparse) and one
+    /// truncated, in any order; and the chunks are kept in the cache.
+    #[test]
+    fn chunks_copied_in_stripes_equal_those_copied_by_one_thread() {
+        let _serial = crate::block_cache::tests::cache_test_guard(64 << 20);
+        let (width, height) = (40, 30);
+        let chunk = |idx: u32, n: usize| -> Vec<u16> {
+            let n = if idx == 1 { n - 7 } else { n };
+            (0..n).map(|i| (idx as usize * 7919 + i * 13) as u16).collect()
+        };
+        let windows = [Window::full(width, height), Window::new(5, 3, 30, 20), Window::new(17, 16, 9, 9), Window::new(0, 29, 40, 1)];
+        // (chunk width, chunk rows, planes of bands read, as (plane, output band) pairs)
+        let layouts: [(usize, usize, &[usize]); 4] = [(16, 16, &[0]), (40, 4, &[0]), (16, 16, &[0, 1, 1]), (40, 7, &[1, 0])];
+        for (cw, ch, planes) in layouts {
+            let maps: Vec<Vec<(usize, usize)>> = (0..planes.len()).map(|k| vec![(0, k)]).collect();
+            let (across, down) = (width.div_ceil(cw), height.div_ceil(ch));
+            for w in windows {
+                let mut targets: std::collections::HashMap<u32, Vec<ChunkTarget>> = std::collections::HashMap::new();
+                let mut chunks = Vec::new();
+                for (k, &plane) in planes.iter().enumerate() {
+                    for ty in w.y / ch..=(w.y + w.height - 1) / ch {
+                        for tx in w.x / cw..=(w.x + w.width - 1) / cw {
+                            let idx = (plane * across * down + ty * across + tx) as u32;
+                            // Chunk 4 is left out; a chunk asked twice is decoded once.
+                            if idx != 4 {
+                                targets.entry(idx).or_default().push((tx * cw, ty * ch, &maps[k]));
+                                let dims = (cw.min(width - tx * cw), ch.min(height - ty * ch));
+                                if !chunks.iter().any(|c: &(u32, (usize, usize))| c.0 == idx) {
+                                    chunks.push((idx, dims));
+                                }
+                            }
+                        }
+                    }
+                }
+                let n = planes.len() * w.width * w.height;
+                let mut want = RasterData::U16(vec![u16::MAX; n]);
+                for &(idx, dims) in &chunks {
+                    place_decoded(&mut want, &DecodingResult::U16(chunk(idx, dims.0 * dims.1)), dims, &targets[&idx], w, 1).unwrap();
+                }
+                let RasterData::U16(want) = want else { unreachable!() };
+                for stripes in [2, 3, 5] {
+                    let handle = crate::block_cache::new_handle();
+                    let mut decode = |place: &mut PlaceChunk| {
+                        chunks
+                            .iter()
+                            .rev()
+                            .try_for_each(|&(idx, dims)| place((idx, DecodingResult::U16(chunk(idx, dims.0 * dims.1)), dims)))
+                    };
+                    let mut got = vec![u16::MAX; n];
+                    assert!(place_in_stripes(&mut got, stripes, &targets, (w, ch), 1, Some((handle, 0)), &mut decode).unwrap());
+                    assert_eq!(got, want, "{w:?} {cw}x{ch} chunks of planes {planes:?} in {stripes} stripes");
+                    assert!(chunks.iter().all(|&(idx, _)| crate::block_cache::get(handle, 0, idx).is_some()));
+                }
+            }
+        }
     }
 
     /// Bands are copied in groups while every thread of the pool waits for a lock that the reading

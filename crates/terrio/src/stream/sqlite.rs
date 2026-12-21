@@ -245,6 +245,12 @@ impl FileDb {
         Ok(db)
     }
 
+    /// The pages of the file (its length in whole pages).
+    #[cfg(remote)]
+    pub(crate) fn pages(&self) -> u64 {
+        self.pages
+    }
+
     /// The text encoding of the database: 1 for UTF-8, 2 and 3 for UTF-16LE and UTF-16BE.
     pub(crate) fn text_encoding(&self) -> u32 {
         self.encoding
