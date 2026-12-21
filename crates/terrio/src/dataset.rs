@@ -2564,14 +2564,19 @@ pub fn write_raster_dataset(ds: &RasterDataset, path: &str, options: &RasterWrit
     if tiff && (pam || has_categories || band1_ct.is_some()) {
         refuse_remote_sidecar(path)?;
     }
+    // A GeoTIFF or COG written over a file replaces its `.aux.xml` sidecar too (GDAL deletes it);
+    // one beside no file is kept and updated.
+    let replacing = tiff && Path::new(path).exists();
     write_raster_with_nodata(&ds.raster, tag, &resolved_band_nodata, ds.complex, path, &options, Some(&values))?;
     if tiff {
         let mut aux = std::ffi::OsString::from(path);
         aux.push(".aux.xml");
-        let exists = crate::memfs::exists(Path::new(&aux));
-        if pam || exists || has_categories || band1_ct.is_some() {
-            let nodata_pam = (pam || exists).then_some(values.as_slice());
-            crate::drivers::common::write_band_pam(Path::new(path), nodata_pam, Some(&options.band_metadata), band1_ct)?;
+        let orphan = !replacing && crate::memfs::exists(Path::new(&aux));
+        if pam || orphan || has_categories || band1_ct.is_some() {
+            let nodata_pam = (pam || orphan).then_some(values.as_slice());
+            crate::drivers::common::write_band_pam(Path::new(path), nodata_pam, Some(&options.band_metadata), band1_ct, replacing)?;
+        } else if replacing {
+            let _ = std::fs::remove_file(&aux);
         }
     }
     Ok(())

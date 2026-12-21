@@ -11150,7 +11150,8 @@ following conditions:
                         w.finish().unwrap();
                     }
                     _ => {
-                        // A sidecar beside the path, which the writer rewrites with the band nodata.
+                        // A sidecar beside no file, which the writer rewrites with the band nodata.
+                        let _ = std::fs::remove_file(&path);
                         std::fs::write(format!("{p}.aux.xml"), "<PAMDataset/>").unwrap();
                         crate::write_raster_dataset(&header, p, &options).unwrap();
                         assert!(std::fs::read_to_string(format!("{p}.aux.xml")).unwrap().contains("<NoDataValue>nan</NoDataValue>"));
