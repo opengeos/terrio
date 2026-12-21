@@ -223,7 +223,9 @@ tr_transform_points <- function(x, src_crs, dst_crs) {
 #' @param weights Optional `terrio_rast` of per-pixel weights, aligned to `y`,
 #'   for the weighted statistics.
 #' @param bind Logical; when `TRUE`, return the zone attributes as well as the
-#'   statistic columns.
+#'   statistic columns. 64-bit integer attributes outside `[-2^53, 2^53]`
+#'   return `bit64::integer64` when optional 'bit64' is installed, or lossless
+#'   `character` when `options(terrio.use_bit64 = FALSE)` is set.
 #' @return A `data.frame` with one row per polygon zone.
 #' @export
 #' @examples

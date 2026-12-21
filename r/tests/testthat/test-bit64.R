@@ -109,6 +109,19 @@ test_that("64-bit integers fall back losslessly to character when disabled or co
   old_opt <- options(terrio.use_bit64 = FALSE)
   on.exit(options(old_opt), add = TRUE)
   expect_identical(as.data.frame(v)$id, "9007199254740993")
+
+  v_poly <- tr_vector(
+    "POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))",
+    attrs = data.frame(id64 = bit64::as.integer64("9007199254740993")),
+    crs = "EPSG:4326"
+  )
+  r <- tr_raster(
+    matrix(1L, nrow = 1L, ncol = 1L),
+    ext = c(xmin = 0, ymin = 0, xmax = 1, ymax = 1),
+    crs = "EPSG:4326"
+  )
+  zs <- tr_zonal_stats(v_poly, r, stats = "mean", bind = TRUE)
+  expect_identical(zs$id64, "9007199254740993")
   options(old_opt)
 
   # Invalid integer64 storage mode fails explicitly

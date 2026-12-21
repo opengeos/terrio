@@ -160,8 +160,9 @@
 #'   columns are stored as 64-bit integer fields; when reading attributes
 #'   with `as.data.frame()`, 64-bit integer fields with values outside
 #'   `[-2^53, 2^53]` return `bit64::integer64` if optional 'bit64' is
-#'   installed (or lossless `character` when 'bit64' is absent or when a
-#'   column contains `-2^63`, which 'bit64' reserves for `NA_integer64_`).
+#'   installed (or lossless `character` when 'bit64' is absent, when
+#'   `options(terrio.use_bit64 = FALSE)` is set, or when a column contains
+#'   `-2^63`, which 'bit64' reserves for `NA_integer64_`).
 #' @param name Virtual filename hint when `x` is a `raw` vector.
 #' @param open_options Driver open options as a named vector (coerced to
 #'   character) or `"KEY=VALUE"` strings (e.g. `c(ZOOM_LEVEL = "2", CLIP = "NO")`
