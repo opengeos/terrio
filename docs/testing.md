@@ -28,7 +28,7 @@ The CI jobs use different reference environments:
 | Conformance subset (`ci-extended.yml`) | 3.13.3 / 9.9.0 | PRs labeled `ci:conformance-subset`, selecting suites from changed paths |
 
 Suites that require GDAL 3.13 run in extended CI or locally with that version. The Python
-tests set `TERRIO_GDAL_COMPAT=3.13` when rasterio's (or `osgeo.gdal`'s) GDAL is 3.13, so that
+tests set `TERRIO_GDAL_COMPAT=3.12` when rasterio's (or `osgeo.gdal`'s) GDAL is 3.12 or older, so that
 terrio reproduces the GDAL they compare with (see [warp](cli.md#warp)). Full conformance on
 pull requests compares the point cloud filters with PDAL's on `autzen_trim.las` only;
 scheduled and manual full runs include the Madison lidar (4 million points) too
@@ -3221,8 +3221,8 @@ The fixtures pin GDAL's behaviour where it is not obvious:
 - An overview without a color table resamples its stored values. An overview with its own
   table uses that table for Average and RMS.
 - GDAL 3.13 skips NaN values of a masked floating-point chunk (GDAL 3.12 sums them as NaN).
-  Resampled reads follow the release `TERRIO_GDAL_COMPAT` selects (3.12 by default, as
-  `terrio.rio`'s rasterio parity tests expect), and the test selects 3.13; overviews follow 3.12.
+  Resampled reads and overviews follow the release `TERRIO_GDAL_COMPAT` selects (3.13 by default),
+  and the test selects 3.13 explicitly.
   Mode fills a footprint without a valid pixel with 0 for a NaN nodata value (`GDALIsValueInRange`).
 
 Values are compared bit for bit, but GDAL 3.13.2 built by clang for arm64 (Homebrew) contracts the
@@ -4398,6 +4398,10 @@ coverage is Float32, while native overlay areas are binary64. Source geometry,
 attributes, feature IDs, CRS, Real output types and null weighted statistics are
 checked separately and exactly. These are numeric comparisons within tolerance,
 not pixel-identical claims.
+
+`frac_V` is compared with exactextract 0.3.0's `frac` alone (GDAL 3.13.3 has no such statistic),
+on the NLCD cases, for the four most frequent classes of the clipped raster and one value it
+lacks, within the allowance above.
 
 Quantiles (`quantile_25`, `quantile_75`), `mode`, `minority`, `variety`, `variance` and `cv`
 are compared with exactextract 0.3.0 on the same Float64 samples: quantiles, variance and cv

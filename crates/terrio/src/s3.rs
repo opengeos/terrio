@@ -287,11 +287,7 @@ fn env(name: &str) -> Option<String> {
 
 /// A boolean environment variable (`YES`/`TRUE`/`ON`/`1` or `NO`/`FALSE`/`OFF`/`0`).
 pub(crate) fn env_flag(name: &str) -> Option<bool> {
-    match env(name)?.to_ascii_uppercase().as_str() {
-        "YES" | "TRUE" | "ON" | "1" => Some(true),
-        "NO" | "FALSE" | "OFF" | "0" => Some(false),
-        _ => None,
-    }
+    crate::config::parse_bool(&env(name)?)
 }
 
 fn profile_name() -> String {
@@ -472,5 +468,27 @@ mod tests {
         assert_eq!(ini_value(text, "default", "aws_access_key_id").as_deref(), Some("A"));
         assert_eq!(ini_value(text, "profile dev", "region").as_deref(), Some("eu-west-1"));
         assert_eq!(ini_value(text, "default", "region"), None);
+    }
+
+    #[test]
+    fn env_flag_reads_true_and_false_words_only() {
+        for (value, expected) in [
+            ("YES", Some(true)),
+            ("true", Some(true)),
+            ("On", Some(true)),
+            ("1", Some(true)),
+            ("NO", Some(false)),
+            ("False", Some(false)),
+            ("off", Some(false)),
+            ("0", Some(false)),
+            (" YES", None),
+            ("", None),
+            ("maybe", None),
+        ] {
+            crate::config::with_options(&[("TERRIO_TEST_ENV_FLAG", value)], || {
+                assert_eq!(env_flag("TERRIO_TEST_ENV_FLAG"), expected, "{value:?}");
+            });
+        }
+        assert_eq!(env_flag("TERRIO_TEST_ENV_FLAG"), None);
     }
 }

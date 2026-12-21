@@ -211,13 +211,13 @@ class Suite:
 
 @functools.cache
 def default_gdal_compat():
-    """Return ``"3.13"`` when installed ``osgeo.gdal`` is 3.13+ and unset in env."""
+    """The compatibility mode matching the installed ``osgeo.gdal``, or None without one."""
     try:
         from osgeo import gdal
 
         parts = [int(p) for p in re.findall(r"\d+", gdal.__version__)[:2]]
-        if len(parts) == 2 and tuple(parts) >= (3, 13):
-            return "3.13"
+        if len(parts) == 2:
+            return "3.13" if tuple(parts) >= (3, 13) else "3.12"
     except Exception:  # noqa: BLE001 - optional reference binding
         return None
     return None

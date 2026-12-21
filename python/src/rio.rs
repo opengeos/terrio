@@ -298,7 +298,7 @@ fn tiff_infers_cog_layout(py: Python<'_>, path: &str) -> PyResult<bool> {
 }
 
 /// The GDAL release whose behavior terrio reproduces where releases differ, for the calling
-/// thread: the `TERRIO_GDAL_COMPAT` option (`Env` scopes, then the environment), else 3.12.
+/// thread: the `TERRIO_GDAL_COMPAT` option (`Env` scopes, then the environment), else 3.13.
 ///
 /// Returns:
 ///     str: `"3.12"` or `"3.13"`.
@@ -522,7 +522,7 @@ fn suggested_grid(
 ///     dst_nodata: The output nodata values (or None): one per band, or one for every band.
 ///     kernel_version: The GDAL release whose resolution to reproduce, "3.12" (from Byte: an
 ///         Int8 source gives Int16) or "3.13" (from the source's type). By default the
-///         `TERRIO_GDAL_COMPAT` option's, else "3.12".
+///         `TERRIO_GDAL_COMPAT` option's, else "3.13".
 ///
 /// Returns:
 ///     tuple: GDAL's name of the type, and the source nodata values (None for every band when no
