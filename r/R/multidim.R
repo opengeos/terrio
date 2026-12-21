@@ -1,6 +1,30 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
 # SPDX-License-Identifier: MIT
 
+.mdim_local_source_path <- function(path) {
+  if (is.null(path) || !nzchar(path)) {
+    return(NULL)
+  }
+  if (file.exists(path) || dir.exists(path)) {
+    return(normalizePath(path, mustWork = TRUE))
+  }
+  trimmed <- trimws(path)
+  if (nchar(trimmed) > 5L && identical(toupper(substr(trimmed, 1L, 5L)), "ZARR:")) {
+    rest <- substr(trimmed, 6L, nchar(trimmed))
+    store <- if (startsWith(rest, "\"")) {
+      after <- substr(rest, 2L, nchar(rest))
+      qpos <- regexpr("\"", after, fixed = TRUE)[1L]
+      if (qpos > 1L) substr(after, 1L, qpos - 1L) else ""
+    } else {
+      rest
+    }
+    if (nzchar(store) && (file.exists(store) || dir.exists(store))) {
+      return(normalizePath(store, mustWork = TRUE))
+    }
+  }
+  NULL
+}
+
 .mdim_source_stamp <- function(path) {
   if (is.null(path) || !nzchar(path) || (!file.exists(path) && !dir.exists(path))) {
     return(NULL)
@@ -16,8 +40,9 @@
 }
 
 .check_mdim_fresh <- function(x) {
-  if (!is.null(x$source_stamp) && !is.null(x$path)) {
-    cur <- .mdim_source_stamp(x$path)
+  check_path <- if (!is.null(x$source_path)) x$source_path else x$path
+  if (!is.null(x$source_stamp) && !is.null(check_path)) {
+    cur <- .mdim_source_stamp(check_path)
     if (!identical(cur, x$source_stamp)) {
       stop(
         sprintf("The dataset source '%s' changed on disk since `tr_multidim()` opened it; reopen with `tr_multidim()`.", x$path),
@@ -27,12 +52,13 @@
   }
 }
 
-.new_terrio_mdim <- function(handle, path = NULL, raw = NULL, zarr_store = NULL, source_stamp = NULL) {
+.new_terrio_mdim <- function(handle, path = NULL, raw = NULL, zarr_store = NULL, source_path = NULL, source_stamp = NULL) {
   env <- new.env(parent = emptyenv())
   env$handle <- handle
   env$path <- path
   env$raw <- raw
   env$zarr_store <- zarr_store
+  env$source_path <- source_path
   env$source_stamp <- source_stamp
   class(env) <- "terrio_mdim"
   env
@@ -58,10 +84,13 @@
     } else if (!is.null(x$raw) && is.raw(x$raw)) {
       h <- TrMdim$open_bytes(x$raw)
     } else if (!is.null(x$path) && nzchar(x$path)) {
+      src_path <- .mdim_local_source_path(x$path)
+      src_stamp <- .mdim_source_stamp(src_path)
       h <- tryCatch(TrMdim$open_path(x$path), error = function(e) {
         stop(sprintf("Can't reopen this dataset's source '%s' after `readRDS()`: %s", x$path, conditionMessage(e)), call. = FALSE)
       })
-      x$source_stamp <- .mdim_source_stamp(x$path)
+      x$source_path <- src_path
+      x$source_stamp <- src_stamp
     } else {
       stop("This multidimensional dataset did not survive `saveRDS()`/`readRDS()`.", call. = FALSE)
     }
@@ -175,8 +204,10 @@ tr_multidim <- function(x, array = NULL) {
     .new_terrio_mdim(h, raw = x)
   } else if (is.character(x) && length(x) == 1L && !is.na(x) && nzchar(trimws(x))) {
     norm_path <- if (file.exists(x) || dir.exists(x)) normalizePath(x, mustWork = TRUE) else x
+    src_path <- .mdim_local_source_path(norm_path)
+    src_stamp <- .mdim_source_stamp(src_path)
     h <- TrMdim$open_path(norm_path)
-    .new_terrio_mdim(h, path = norm_path, source_stamp = .mdim_source_stamp(norm_path))
+    .new_terrio_mdim(h, path = norm_path, source_path = src_path, source_stamp = src_stamp)
   } else {
     stop("`x` must be a path/URL, a `raw` NetCDF/HDF5 vector, or a named `list` of `raw` Zarr entries.", call. = FALSE)
   }

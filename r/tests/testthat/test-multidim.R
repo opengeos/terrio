@@ -269,8 +269,11 @@ test_that("tr_write(), saveRDS()/readRDS(), tr_info(), and validation guards wor
   )))
   ds_z_open <- tr_multidim(z_path)
   v_z_open <- ds_z_open[["/temp"]]
+  ds_z_gdal <- tr_multidim(sprintf('ZARR:"%s"', z_path))
+  v_z_gdal <- ds_z_gdal[["/temp"]]
   tr_write(ds2, z_path, overwrite = TRUE)
   expect_error(as.array(v_z_open), "reopen")
+  expect_error(as.array(v_z_gdal), "reopen")
   expect_identical(unname(as.array(tr_multidim(z_path)[["/temp"]])), expected2)
 
   # saveRDS / readRDS rehydration on file, raw bytes, zarr_store, and chained view

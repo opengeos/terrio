@@ -85,9 +85,7 @@ impl TrMdim {
         Ok(TrMdimArray { view: a.view(), info: a.info })
     }
 
-    /// Returns array metadata as JSON. For views, `dimensions` reflect the current
-    /// view selection and axis order while `chunks` and `coordinates` describe the
-    /// source array layout.
+    /// Returns dataset metadata as JSON.
     pub fn info_json(&self) -> savvy::Result<Sexp> {
         let json = serde_json::to_string(&self.inner).map_err(to_err)?;
         let mut out = OwnedStringSexp::new(1)?;
