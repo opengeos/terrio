@@ -740,6 +740,14 @@ fn convert(
         {
             return r.write(dst, options);
         }
+        // As the CLI's convert: only a GeoTIFF or a COG keeps the dataset mask of a source, so any other
+        // raster format refuses a masked one, whichever path below writes it.
+        if plain_raster
+            && output.is_some_and(|d| !matches!(d, D::GTiff | D::Cog))
+            && terrio::open_raster_lazy(src).is_ok_and(|r| r.has_mask())
+        {
+            return Err(terrio::Error::InvalidArgument("this output format does not preserve dataset masks; write GeoTIFF or COG".into()));
+        }
         // A raster written as a GeoTIFF, a COG or a Zarr store (its overviews each from the level
         // above) is read and written a strip of rows at a time, as the CLI's convert does.
         if plain_raster
