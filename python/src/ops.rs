@@ -519,7 +519,8 @@ fn write_vector(
 ///     format: The output format's short name (`"GTiff"`, `"COG"`, `"GPKG"`,
 ///         `"ESRI Shapefile"`...). By default, chosen from the output's extension.
 ///     layers: Only these layers of a vector dataset.
-///     t_srs: Reproject into this CRS (rasters are warped with nearest neighbour; see `warp`).
+///     t_srs: Reproject into this CRS (rasters are warped with nearest neighbour; see `warp`,
+///         which applies a dataset mask: `convert` refuses a masked raster).
 ///     compress: GeoTIFF/COG compression.
 ///     tile_size: GeoTIFF/COG tile size.
 ///     bigtiff: Write a BigTIFF.
@@ -750,6 +751,8 @@ fn convert(
             r.keep_unreferenced(&mut options, dst);
             return r.write(dst, &options);
         }
+        // The source's mask, read with the pixels: `open` and `read_window` return pixels only.
+        let mut source_mask = None;
         let ds = if srcwin.is_some() || overview.is_some() {
             let mut r = terrio::open_raster_lazy(src)?;
             let (lw, lh) = match overview {
@@ -762,6 +765,7 @@ fn convert(
                 Some(w) => w.resolve_window(lw, lh)?,
                 None => Window::full(lw, lh),
             };
+            source_mask = r.read_mask(window, overview)?;
             Dataset::Raster(r.read_window(window, &WindowOptions { bands: Vec::new(), overview })?)
         } else {
             // Readers with a spatial index skip the features outside the `spat` rectangle.
@@ -785,6 +789,19 @@ fn convert(
                     .ok_or_else(|| terrio::Error::InvalidArgument(format!("unknown raster format '{}'", format.unwrap_or_default())))?;
                 let mut r = r;
                 let mut options = options;
+                // As the CLI's convert: only a GeoTIFF or a COG keeps a mask, and a reprojection drops it.
+                let masked = source_mask.is_some() || (t_srs.is_some() && terrio::open_raster_lazy(src).is_ok_and(|s| s.has_mask()));
+                if masked && t_srs.is_some() {
+                    return Err(terrio::Error::InvalidArgument(
+                        "reprojection does not preserve dataset masks; use `terrio warp`, which applies them".into(),
+                    ));
+                }
+                if masked && !matches!(output, Some(D::GTiff | D::Cog)) {
+                    return Err(terrio::Error::InvalidArgument(
+                        "this output format does not preserve dataset masks; write GeoTIFF or COG".into(),
+                    ));
+                }
+                options.mask = source_mask;
                 if let Some(dst_srs) = t_srs {
                     let o = terrio::ops::warp::WarpOptions {
                         dst_srs: Some(dst_srs),
