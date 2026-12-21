@@ -990,10 +990,18 @@ of a STAC, STACTA or STACIT document are refused.
 lazily. The [serialized VRT support](cli.md#serialized-virtual-rasters) lists the
 supported transformers, built-in functions, kernels and masks.
 
+`clip_raster(src, bbox=...)` clips a raster as `gdal raster clip` does: a bounding box (`bbox`,
+in `bbox_crs`), or a polygon (`geometry`, in `geometry_crs`, or the areal features of `like`).
+A bounding box, or any region with `only_bbox=True`, keeps the window it covers; another polygon
+keeps the pixels it touches and sets the rest to nodata (0 without one), or to 0 in a new alpha
+band with `add_alpha=True`. A region reaching beyond the raster is an error unless
+`allow_bbox_outside_source=True`. `warp(cutline_all_touched=True)` masks with the same
+all-touched rule.
+
 ## Analysis and topology
 
 `contour`, `footprint`, `zonal_stats`, `buffer`, `dissolve`, `make_valid`, `check_geometry`,
-`singlepart`, `clip_vector`, `layer_algebra`, `check_coverage`, `simplify_coverage`,
+`singlepart`, `clip_vector`, `clip_raster`, `layer_algebra`, `check_coverage`, `simplify_coverage`,
 `clean_coverage`, `blend`, `identify`, `check_dataset`, `pipeline`, `raster_tiles`, `retile`,
 `raster_index`, `vector_index` and `rpftoc_create` follow the matching
 [commands](cli.md); see `help(terrio.contour)` for each one's arguments. `list_layers(path)` and
