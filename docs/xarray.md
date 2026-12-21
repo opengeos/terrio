@@ -332,7 +332,8 @@ Limits: the zones are rasterized once per grid and strip height, and their geome
 in memory; the result is held in memory (zones × slices × statistics); strips never cross a
 dask chunk edge, so chunks
 of very uneven heights (or a prime common height) give strips of a few rows, which reads the
-same data in more, smaller pieces. Weighted statistics are not available on cubes.
+same data in more, smaller pieces. Weighted statistics are not available on xarray cubes (the
+CLI's Zarr cube output takes `--weights`).
 
 The other raster operations support two or three dimensions and compute dask arrays first;
 `zonal_stats` also supports cubes with any number of dimensions. Pixels masked

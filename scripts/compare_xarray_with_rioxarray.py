@@ -2068,6 +2068,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.serve:
         serve(args.serve)
         return 0
+    import rasterio
+
+    # terrio reproduces GDAL 3.13 by default: compare with rasterio's GDAL. An explicit setting is kept.
+    gdal = tuple(int(n) for n in rasterio.__gdal_version__.split(".")[:2])
+    if gdal < (3, 13) and not os.environ.get("TERRIO_GDAL_COMPAT", "").strip():
+        os.environ["TERRIO_GDAL_COMPAT"] = "3.12"
     data = Path(args.data) if args.data and Path(args.data).is_dir() else None
     out = Path(tempfile.mkdtemp(prefix="terrio-xarray-compare-", dir=os.environ.get("TMPDIR")))
     synthetic_files(out)
