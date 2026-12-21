@@ -3221,8 +3221,8 @@ The fixtures pin GDAL's behaviour where it is not obvious:
 - An overview without a color table resamples its stored values. An overview with its own
   table uses that table for Average and RMS.
 - GDAL 3.13 skips NaN values of a masked floating-point chunk (GDAL 3.12 sums them as NaN).
-  Resampled reads follow the release `TERRIO_GDAL_COMPAT` selects (3.13 by default, as
-  `terrio.rio`'s rasterio parity tests expect), and the test selects 3.13; overviews follow 3.12.
+  Resampled reads and overviews follow the release `TERRIO_GDAL_COMPAT` selects (3.13 by default),
+  and the test selects 3.13 explicitly.
   Mode fills a footprint without a valid pixel with 0 for a NaN nodata value (`GDALIsValueInRange`).
 
 Values are compared bit for bit, but GDAL 3.13.2 built by clang for arm64 (Homebrew) contracts the

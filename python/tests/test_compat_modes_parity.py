@@ -146,7 +146,11 @@ def test_invalid_warp_grid_and_gdal_compat_emit_warnings(tmp_path, monkeypatch):
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         terrio.warp(str(src), str(tmp_path / "w2.tif"), t_srs="EPSG:3857")
-    assert any("TERRIO_GDAL_COMPAT" in str(w.message) for w in caught)
+    assert any(
+        "TERRIO_GDAL_COMPAT=9.99" in str(w.message)
+        and "GDAL 3.13 behavior is used" in str(w.message)
+        for w in caught
+    )
 
 
 def test_rio_crs_to_wkt_converts_wkt2_to_wkt1_without_pyproj(monkeypatch):

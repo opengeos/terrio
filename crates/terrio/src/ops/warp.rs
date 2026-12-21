@@ -13245,6 +13245,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn kernel_version_configuration_warns_and_falls_back_for_unknown_values() {
+        for (value, expected, warns) in [
+            (None, KernelVersion::Gdal313, false),
+            (Some("3.12"), KernelVersion::Gdal312, false),
+            (Some(" 3.13 "), KernelVersion::Gdal313, false),
+            (Some("9.99"), KernelVersion::Gdal313, true),
+        ] {
+            let _ = crate::warnings::take();
+            crate::config::push_scope(std::collections::HashMap::from([(GDAL_COMPAT_OPTION.into(), value.map(Into::into))]));
+            let actual = KernelVersion::configured();
+            let warnings = crate::warnings::take();
+            crate::config::pop_scope();
+            assert_eq!(actual, expected, "{value:?}");
+            assert_eq!(!warnings.is_empty(), warns, "{value:?}: {warnings:?}");
+            if warns {
+                assert!(warnings[0].contains("GDAL 3.13 behavior is used"), "{warnings:?}");
+            }
+        }
+    }
+
     /// With stable sampling (`grid_invariant: true`), each method's pixels in about 15 chunks and in
     /// more than 100 are within 1e-7 of those in one chunk, in both kernel versions, with the
     /// coordinates transformed exactly and interpolated.
