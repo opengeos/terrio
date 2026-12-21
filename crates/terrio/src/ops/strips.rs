@@ -311,8 +311,16 @@ impl StripWriter {
         // when the writer is created.
         let mut aux = std::ffi::OsString::from(path);
         aux.push(".aux.xml");
-        let pam = crate::dataset::needs_nodata_pam(header) || crate::memfs::exists(std::path::Path::new(&aux));
+        let aux_exists = crate::memfs::exists(std::path::Path::new(&aux));
+        let existed = crate::vsi::Node::writable_prefix(path).is_none() && std::path::Path::new(path).exists();
+        let needs_pam = crate::dataset::needs_nodata_pam(header);
+        // The sidecar of a file this write replaces is not kept (GDAL deletes it): one is written
+        // only when the new file needs it. `SPARSE_OK` is checked against the band nodata a sidecar
+        // would hold, never against the old file's.
+        let pam = needs_pam || (aux_exists && !existed);
         let nodata_pam: Option<Vec<Option<f64>>> = pam.then(|| (1..=bands).map(|b| header.band_nodata(b)).collect());
+        let sparse_check: Option<Vec<Option<f64>>> =
+            (needs_pam || aux_exists).then(|| (1..=bands).map(|b| header.band_nodata(b)).collect());
         let has_categories = options.band_metadata.iter().any(|b| !b.categories.is_empty());
         let band1_color_table_pam = crate::dataset::tiff_pam_band1_color_table(header, options).map(<[[u8; 4]]>::to_vec);
         let band_metadata_pam = (pam || has_categories || band1_color_table_pam.is_some()).then(|| options.band_metadata.clone());
@@ -321,9 +329,8 @@ impl StripWriter {
         {
             crate::dataset::refuse_remote_sidecar(path)?;
         }
-        let existed = crate::vsi::Node::writable_prefix(path).is_none() && std::path::Path::new(path).exists();
         let keep_mask_sidecar = options.keep_mask_sidecar;
-        let (mut tiff, staged, remote) = match Tiff::create(header, path, options, source_mask, nodata_pam.as_deref(), copy)? {
+        let (mut tiff, staged, remote) = match Tiff::create(header, path, options, source_mask, sparse_check.as_deref(), copy)? {
             Some((tiff, staged, remote)) => (Some(tiff), staged, remote),
             None => (None, None, None),
         };
@@ -505,7 +512,7 @@ impl StripWriter {
             let pam = nodata.is_some() || metadata.is_some();
             let Some(staged) = self.staged.take() else {
                 if pam {
-                    crate::drivers::common::write_band_pam(std::path::Path::new(&self.path), nodata, metadata, table)?;
+                    crate::drivers::common::write_band_pam(std::path::Path::new(&self.path), nodata, metadata, table, self.existed)?;
                 }
                 return Ok(());
             };
@@ -517,15 +524,22 @@ impl StripWriter {
             let mut aux = std::ffi::OsString::from(&self.path);
             aux.push(".aux.xml");
             let aux = std::path::Path::new(&aux);
-            let xml = crate::drivers::common::band_pam_xml(&crate::drivers::common::read_pam_bytes(aux)?, nodata, metadata, table)?;
+            let xml =
+                crate::drivers::common::band_pam_xml(&crate::drivers::common::read_pam_bytes(aux, self.existed)?, nodata, metadata, table)?;
             let (_, new_aux) = stage_replace(aux, |f| std::io::Write::write_all(f, &xml).map_err(Error::Io))?;
             persist_both(staged, new_aux.or_copied()).map_err(|e| replace_failed(&self.path, e))
         });
         if result.is_err() && in_place {
             remove_incomplete_output(&self.path);
         }
-        if result.is_ok() && local && self.existed && !self.keep_mask_sidecar {
-            crate::dataset::remove_stale_mask(&self.path);
+        if result.is_ok() && local && self.existed {
+            // A replaced file's sidecar is gone unless the new file wrote its own.
+            if !(self.nodata_pam.is_some() || self.band_metadata_pam.is_some()) {
+                let _ = std::fs::remove_file(format!("{}.aux.xml", self.path));
+            }
+            if !self.keep_mask_sidecar {
+                crate::dataset::remove_stale_mask(&self.path);
+            }
         }
         result
     }
@@ -1354,19 +1368,74 @@ mod tests {
         }
     }
 
-    /// A `.aux.xml` that cannot be merged fails the write after the GeoTIFF is written: the old
-    /// pair stays, as it was.
+    /// The `.aux.xml` of a file a write replaces describes the old pixels: its nodata, statistics,
+    /// scale, offset and metadata must not apply to the new file (GDAL 3.13.3 deletes the sidecar
+    /// of a file it creates over). The new file gets what a write beside no sidecar gets, from
+    /// strips or from the whole raster; a write that fails keeps the old file and its sidecar.
     #[test]
-    fn a_failed_sidecar_keeps_the_output_and_its_sidecar() {
+    fn a_write_over_an_output_replaces_its_sidecar() {
+        const OLD: &str = "<PAMDataset><Metadata><MDI key=\"OLDKEY\">old</MDI></Metadata><PAMRasterBand band=\"1\">\
+            <NoDataValue>5</NoDataValue><Offset>7</Offset><Scale>3</Scale>\
+            <Metadata><MDI key=\"STATISTICS_MEAN\">1234</MDI></Metadata></PAMRasterBand></PAMDataset>";
+        // 4 x 6 pixels of `value`, the last `6 - rows` rows missing from a strip write.
+        let write = |path: &std::path::Path, driver: RasterDriver, whole: bool, nodata: Option<f64>, rows: usize| -> Result<()> {
+            let grid = Grid { width: 4, height: 6, geo_transform: [0.0, 1.0, 0.0, 6.0, 0.0, -1.0] };
+            let mut ds = raster_header(grid, DataType::F32, 1, nodata, &SpatialRef::parse("EPSG:4326").unwrap()).unwrap();
+            let options = RasterWriteOptions { driver: Some(driver), ..Default::default() };
+            let path = path.to_str().unwrap();
+            if whole {
+                ds.raster.data = RasterData::new_filled(DataType::F32, 24, 7.0);
+                return crate::write_raster_dataset(&ds, path, &options);
+            }
+            let mut w = StripWriter::create(&ds, path, &options)?;
+            w.write(RasterData::new_filled(DataType::F32, 4 * rows, 7.0), rows)?;
+            w.finish()
+        };
+        // -9999 is the TIFF tag; 0.1 is not a Float32, so it is also recorded in the sidecar.
+        let cases = [RasterDriver::GTiff, RasterDriver::Cog].into_iter().flat_map(|d| {
+            [false, true].into_iter().flat_map(move |whole| [None, Some(-9999.0), Some(0.1)].map(|nodata| (d, whole, nodata)))
+        });
+        for (driver, whole, nodata) in cases {
+            let label = format!("{driver:?} whole {whole} nodata {nodata:?}");
+            // What a new output beside no sidecar gets.
+            let fresh = tempfile::tempdir().unwrap();
+            write(&fresh.path().join("out.tif"), driver, whole, nodata, 6).unwrap();
+            let expected = (
+                std::fs::read(fresh.path().join("out.tif.aux.xml")).ok(),
+                crate::open_raster(fresh.path().join("out.tif").to_str().unwrap()).unwrap(),
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let (path, aux) = (dir.path().join("out.tif"), dir.path().join("out.tif.aux.xml"));
+            write(&path, driver, whole, Some(1.0), 6).unwrap();
+            std::fs::write(&aux, OLD).unwrap();
+            if !whole {
+                let (old_tiff, before) = (std::fs::read(&path).unwrap(), names(dir.path()));
+                assert!(write(&path, driver, whole, nodata, 3).is_err());
+                assert_eq!(std::fs::read(&path).unwrap(), old_tiff, "{label}");
+                assert_eq!(std::fs::read(&aux).unwrap(), OLD.as_bytes(), "{label}");
+                assert_eq!(names(dir.path()), before, "{label}");
+            }
+            write(&path, driver, whole, nodata, 6).unwrap();
+            assert_eq!(std::fs::read(&aux).ok(), expected.0, "{label}");
+            let read = crate::open_raster(path.to_str().unwrap()).unwrap();
+            assert_eq!(read.nodata(), expected.1.nodata(), "{label}");
+            assert_eq!(read.band_metadata, expected.1.band_metadata, "{label}");
+            assert_eq!(read.metadata_domains, expected.1.metadata_domains, "{label}");
+        }
+    }
+
+    /// A `.aux.xml` that cannot be read does not fail a write over its file: it describes the
+    /// file being replaced, so it is replaced too (beside no file, it still fails the write, see
+    /// `failed_pam_finish_removes_sidecar_and_allows_retry`).
+    #[test]
+    fn a_broken_sidecar_of_a_replaced_output_is_replaced() {
         let dir = tempfile::tempdir().unwrap();
-        let (path, tiff, _) = existing_output(dir.path(), RasterDriver::GTiff);
+        let (path, _, _) = existing_output(dir.path(), RasterDriver::GTiff);
         let aux = dir.path().join("out.tif.aux.xml");
         std::fs::write(&aux, "<PAMDataset><Metadata>").unwrap();
-        let before = names(dir.path());
-        assert!(write_value(&path, RasterDriver::GTiff, 7.0, 6, false).is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), tiff);
-        assert_eq!(std::fs::read(&aux).unwrap(), b"<PAMDataset><Metadata>");
-        assert_eq!(names(dir.path()), before);
+        write_value(&path, RasterDriver::GTiff, 7.0, 6, false).unwrap();
+        assert!(!aux.exists());
+        assert_eq!(names(dir.path()), ["out.tif"]);
     }
 
     /// A write that succeeds over an output that was there gives the file and the sidecar a new
@@ -1377,25 +1446,20 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         for driver in [RasterDriver::GTiff, RasterDriver::Cog] {
             let dir = tempfile::tempdir().unwrap();
-            let (path, _, old_aux) = existing_output(dir.path(), driver);
+            let (path, _, _) = existing_output(dir.path(), driver);
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
             std::fs::rename(&path, dir.path().join("real.tif")).unwrap();
             std::os::unix::fs::symlink("real.tif", &path).unwrap();
-            // The same write to a new output, beside the sidecar the old one had.
+            // The same write to a new output.
             let fresh = tempfile::tempdir().unwrap();
             let expected = fresh.path().join("out.tif");
-            std::fs::write(fresh.path().join("out.tif.aux.xml"), old_aux).unwrap();
             write_value(&expected, driver, 7.0, 6, false).unwrap();
-            let before = names(dir.path());
             write_value(&path, driver, 7.0, 6, false).unwrap();
             assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
             assert_eq!(std::fs::read(dir.path().join("real.tif")).unwrap(), std::fs::read(&expected).unwrap());
-            assert_eq!(
-                std::fs::read(dir.path().join("out.tif.aux.xml")).unwrap(),
-                std::fs::read(fresh.path().join("out.tif.aux.xml")).unwrap()
-            );
+            assert_eq!(std::fs::read(dir.path().join("out.tif.aux.xml")).ok(), std::fs::read(fresh.path().join("out.tif.aux.xml")).ok());
             assert_eq!(std::fs::metadata(dir.path().join("real.tif")).unwrap().permissions().mode() & 0o777, 0o640);
-            assert_eq!(names(dir.path()), before);
+            assert_eq!(names(dir.path()), ["out.tif", "real.tif"]);
         }
     }
 
@@ -1412,6 +1476,7 @@ mod tests {
         let data = |p: &std::path::Path| crate::open_raster_lazy(p.to_str().unwrap()).unwrap().read().unwrap().raster.data.to_f64_vec();
         assert_eq!(data(&link), vec![7.0; 24]);
         assert_eq!(std::fs::read(&link).unwrap(), std::fs::read(&path).unwrap());
+        assert!(!dir.path().join("out.tif.aux.xml").exists(), "written in place, the old sidecar is replaced too");
     }
 
     /// An empty output, such as the one `tempfile` creates, is written in place: a handle opened on
