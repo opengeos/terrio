@@ -335,6 +335,39 @@ share = onehot.terrio.zonal_stats("zones.gpkg", stats=["mean"], fractional=True)
 share.sel(category=41)  # share of class 41 in each zone; a time dimension works the same way
 ```
 
+One value per zone from several dates can be computed in three orders, which differ where pixels are
+masked on some dates. Choose by what should count equally:
+
+```python
+stats = cube.terrio.zonal_stats("zones.gpkg", stats=["mean", "count"])
+mean, count = (stats.sel(statistic=name, drop=True) for name in ("mean", "count"))
+
+mean.mean("time")  # each date, however few of its pixels are valid
+(mean * count).sum("time") / count.sum("time")  # each valid pixel of each date
+
+composite = cube.mean("time", keep_attrs=True)  # each place, however often it was seen
+composite.terrio.zonal_stats("zones.gpkg", stats=["mean"])  # a terrio.Layer
+```
+
+For a zone of 100 pixels, all at 0.8 on a clear date and only 10 of them valid, at 0.2, on a cloudy
+one, they give 0.5, 0.75 and 0.77. For one value per month, write
+`resample(time="MS").mean()` for `mean("time")` and `resample(time="MS").sum()` for each
+`sum("time")` in the first two. Medians and quantiles of all the
+pixels of all the dates cannot be computed from those of each date.
+
+Pixels of a grid in degrees cover less ground towards the poles, so a plain mean over a zone counts
+high latitudes too much. Weight each pixel by the cosine of its latitude:
+
+```python
+import numpy as np
+
+area = np.cos(np.deg2rad(cube.y)).broadcast_like(cube.isel(time=0, drop=True))
+means = cube.terrio.zonal_stats("zones.gpkg", stats=["weighted_mean"], weights=area)
+```
+
+For a zone from the equator to 60° N, the mean latitude is then 26.9° and not 30° (26.97° on the
+WGS 84 ellipsoid, whose pixels' areas the cosine follows to within about 1%).
+
 Options: `stats`, `all_touched`, `fractional`, `layer`, `batch_bytes` and `weights`, a 2-D
 DataArray on the cube's grid for `weighted_mean`, `weighted_sum` and `weighted_stddev`, the
 same for every slice (unused without them); its nodata or non-finite weights make a zone's
