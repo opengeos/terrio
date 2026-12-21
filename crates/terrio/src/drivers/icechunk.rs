@@ -248,6 +248,9 @@ struct ArrayChunks {
 /// A manifest being read by one thread, which others wait for, or read.
 type Slot = Arc<Mutex<Option<Arc<Vec<u8>>>>>;
 
+/// A manifest kept: its file, its slot and its size once read.
+type KeptManifest = (FileId, Slot, usize);
+
 /// What a repository is read at.
 #[derive(Clone, Copy)]
 pub(super) enum Revision<'a> {
@@ -295,8 +298,9 @@ pub(super) struct Repository {
     files: Box<Store>,
     /// The arrays by path, without a leading `/`.
     arrays: HashMap<String, ArrayChunks>,
-    /// The manifests kept, the last one used at the end, and their sizes.
-    manifests: Mutex<Vec<(FileId, Slot, usize)>>,
+    /// The manifests kept, the last one used at the end, and their sizes; with the number of forks
+    /// of the process they were kept in.
+    manifests: Mutex<(u64, Vec<KeptManifest>)>,
     /// The options the repository was opened with: the files outside it are read by any thread.
     #[cfg(remote)]
     context: crate::stac::AssetReadContext,
@@ -620,8 +624,19 @@ impl Repository {
 
     /// A manifest, read once by the threads that need it at the same time.
     fn manifest(&self, id: &FileId, name: &str) -> Result<Arc<Vec<u8>>> {
+        crate::par::fork_safe();
+        #[cfg(not(target_family = "wasm"))]
+        let forks = crate::par::fork_generation();
+        #[cfg(target_family = "wasm")]
+        let forks = 0;
         let slot = {
             let mut kept = self.manifests.lock().unwrap_or_else(PoisonError::into_inner);
+            if kept.0 != forks {
+                // A forked child: a slot held when the fork came is held by a thread it does not have.
+                kept.0 = forks;
+                kept.1.retain(|(_, slot, _)| slot.try_lock().is_ok());
+            }
+            let kept = &mut kept.1;
             let entry = match kept.iter().position(|(i, ..)| i == id) {
                 Some(i) => kept.remove(i),
                 None => (*id, Slot::default(), 0),
@@ -630,7 +645,27 @@ impl Repository {
             kept.push(entry);
             slot
         };
-        let mut held = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut waited = 0u32;
+        let mut held = loop {
+            match slot.try_lock() {
+                Ok(held) => break held,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    // The thread fetching it may take long: a cancelled read does not wait for it.
+                    #[cfg(remote)]
+                    if crate::http::cancelled() {
+                        return Err(Error::Cancelled);
+                    }
+                    // A read of a manifest kept holds the slot for an instant: yield, and sleep only for a fetch.
+                    waited += 1;
+                    if waited < 100 {
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                }
+            }
+        };
         if let Some(manifest) = &*held {
             return Ok(manifest.clone());
         }
@@ -638,6 +673,7 @@ impl Repository {
         *held = Some(manifest.clone());
         drop(held);
         let mut kept = self.manifests.lock().unwrap_or_else(PoisonError::into_inner);
+        let kept = &mut kept.1;
         if let Some(entry) = kept.iter_mut().find(|(i, ..)| i == id) {
             entry.2 = manifest.len();
         }
@@ -887,6 +923,63 @@ mod tests {
         out.extend([vtable as u16, body.len() as u16].iter().chain(&offsets).flat_map(|v| v.to_le_bytes()));
         out.extend(body);
         out
+    }
+
+    /// A repository of the first fixture, a manifest it lists, and that manifest's slot held as a
+    /// thread fetching it holds it.
+    fn repository_with_manifest_in_flight() -> (tempfile::TempDir, Repository, FileId, String, Slot) {
+        let dir = tempfile::tempdir().unwrap();
+        copy(&fixture(1), dir.path());
+        let (repository, _) = Repository::open(Store::directory(dir.path()), MAIN).unwrap().unwrap();
+        let id = repository.arrays.values().next().unwrap().manifests[0].0;
+        let name = format!("manifests/{}", file_name(&id));
+        let slot = Slot::default();
+        repository.manifests.lock().unwrap().1.push((id, slot.clone(), 0));
+        (dir, repository, id, name, slot)
+    }
+
+    /// A read that waits for the manifest another thread is fetching ends when it is cancelled,
+    /// not when that fetch does.
+    #[cfg(remote)]
+    #[test]
+    fn a_cancelled_read_does_not_wait_for_a_manifest_in_flight() {
+        let (_dir, repository, id, name, slot) = repository_with_manifest_in_flight();
+        let fetching = slot.lock().unwrap();
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let _scope = crate::http::ReadCancellation::capture_with(flag).enter();
+                tx.send(repository.manifest(&id, &name).map(|_| ())).unwrap();
+            });
+            let answer = rx.recv_timeout(std::time::Duration::from_secs(5));
+            // Let the waiting thread end, so that a failure is reported rather than hangs.
+            drop(fetching);
+            assert!(matches!(answer, Ok(Err(Error::Cancelled))), "{answer:?}");
+        });
+    }
+
+    /// A child forked while another thread fetched a manifest reads it: that thread is not in the child.
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    #[test]
+    fn a_child_forked_during_a_manifest_fetch_reads_it() {
+        crate::par::alone(60, || {
+            crate::par::fork_safe();
+            let (_dir, repository, id, name, slot) = repository_with_manifest_in_flight();
+            let (held, release) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    let _fetching = slot.lock().unwrap();
+                    held.wait();
+                    release.wait();
+                });
+                held.wait();
+                let exit = crate::par::in_child(10, || repository.manifest(&id, &name).is_ok());
+                release.wait();
+                assert_eq!(exit, Some(0), "the child reads the manifest (None: it waits for the thread of its parent)");
+            });
+            true
+        });
     }
 
     #[test]
