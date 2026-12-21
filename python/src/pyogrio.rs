@@ -1,6 +1,7 @@
 //! The reading half of `terrio.pyogrio`: a vector layer as pyogrio's `read` returns it, opened
 //! through `terrio::open_vector` (and so through the driver allow-list).
 
+use crate::Detach;
 use crate::vector::value_to_py;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
@@ -42,6 +43,7 @@ fn pyogrio_read<'py>(
     // The range is read by the driver: the Shapefile driver decodes only those records. A named
     // layer is the only one read, and the range is that layer's. With a filter, the range is that
     // of the matching features, so every feature is read.
+    let r#where = r#where.filter(|w| !w.is_empty());
     let (driver_skip, driver_max) = if r#where.is_some() { (0, None) } else { (skip_features, max_features) };
     let mut options = VectorOpenOptions {
         skip_features: driver_skip,
@@ -75,13 +77,16 @@ fn pyogrio_read<'py>(
         return Err(crate::invalid(format!("'{}' has no layer{named}", terrio::vsi::redact_diagnostic_location(path))));
     };
     if let Some(text) = &r#where {
-        let invalid = || pyo3::exceptions::PyValueError::new_err(format!("Invalid SQL query for layer '{}': '{text}'", layer.name));
-        let filter = terrio::ops::sql::Expression::parse(text).and_then(|e| e.bind(&layer.schema)).map_err(|_| invalid())?;
-        layer.features.retain(|f| filter.matches(f));
-        layer.features.drain(..skip_features.min(layer.features.len()));
-        if let Some(max) = max_features {
-            layer.features.truncate(max);
-        }
+        let filtered = py.detach_value(|| {
+            let filter = terrio::ops::sql::Expression::parse(text).and_then(|e| e.bind(&layer.schema))?;
+            layer.features.retain(|f| filter.matches(f));
+            layer.features.drain(..skip_features.min(layer.features.len()));
+            if let Some(max) = max_features {
+                layer.features.truncate(max);
+            }
+            terrio::Result::Ok(())
+        })?;
+        filtered.map_err(|_| pyo3::exceptions::PyValueError::new_err(format!("Invalid SQL query for layer '{}': '{text}'", layer.name)))?;
     }
     let resolved_encoding = if ds.driver == VectorDriver::Shapefile {
         encodings

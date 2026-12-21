@@ -210,7 +210,8 @@ def read_dataframe(
     import shapely  # type: ignore[import-untyped, import-not-found, unused-ignore]
 
     _unsupported(fids=fids, sql=sql, sql_dialect=sql_dialect, **kwargs)
-    where = where or None  # pyogrio reads an empty expression as no filter
+    if where == "":
+        where = None  # pyogrio reads an empty expression as no filter
     if bbox is not None and mask is not None:
         raise ValueError("cannot set both 'bbox' and 'mask'")
     if hasattr(path_or_buffer, "__fspath__") and not hasattr(path_or_buffer, "read"):

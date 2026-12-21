@@ -86,6 +86,12 @@ def test_an_empty_where_keeps_every_feature(files, ext):
     assert len(tpg.read_dataframe(files[ext], where="")) == len(N)
 
 
+@pytest.mark.parametrize("where", [False, 0])
+def test_a_falsy_non_string_where_is_rejected(files, where):
+    with pytest.raises(TypeError):
+        tpg.read_dataframe(files["geojson"], where=where)
+
+
 @pytest.mark.parametrize("ext", FORMATS)
 @pytest.mark.parametrize("where", ["nosuch > 1", "n >>> 1"])
 def test_a_where_that_does_not_parse_or_names_no_field_is_a_value_error(files, ext, where):
@@ -99,9 +105,12 @@ def test_where_on_geoparquet_takes_the_general_reader(tmp_path):
     gpd.GeoDataFrame(
         {"n": N, "name": NAMES}, geometry=[shapely.Point(i, i) for i in range(len(N))], crs=4326
     ).to_parquet(path)
+    expected = tpg.read_dataframe(path).iloc[4:].reset_index(drop=True)
     for use_arrow in (False, True):
         df = tpg.read_dataframe(path, where="n > 4", use_arrow=use_arrow)
-        assert list(df["n"]) == [5, 6, 7]
+        assert _rows(df) == _rows(expected)
+        assert df.crs == expected.crs
+        assert df.geometry.equals(expected.geometry)
 
 
 @pytest.fixture(scope="module")
