@@ -207,6 +207,8 @@ __all__ = [
     "CogWriter",
     "ZarrWriter",
     "_panic_for_tests",
+    "_interpolate_na",
+    "_nearest_valid",
     "_redact_diagnostic_location",
     "usable_memory",
     "_set_http_retry_logger",
@@ -1708,6 +1710,17 @@ def xyz(
     """Raster pixels as XYZ text, as ``gdal2xyz.py``: lines written to ``dst``, or the text."""
     ...
 
+def _nearest_valid(
+    valid: NDArray[np.bool_], x: NDArray[np.float64], y: NDArray[np.float64]
+) -> NDArray[np.int64]: ...
+def _interpolate_na(
+    values: NDArray[np.float64],
+    valid: NDArray[np.bool_],
+    x: NDArray[np.float64],
+    y: NDArray[np.float64],
+    method: str,
+    fill: float,
+) -> NDArray[np.float64]: ...
 def proximity(
     src: _RasterSource,
     dst: str | None = None,

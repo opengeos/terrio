@@ -1944,40 +1944,70 @@ class TerrioArray(XRasterBase):
     # Filling.
 
     def _interpolate_na(
-        self, src_data: Any, *, method: Literal["linear", "nearest", "cubic"] = "nearest"
+        self,
+        src_data: Any,
+        *,
+        method: Literal["linear", "nearest", "cubic"] = "nearest",
+        engine: Literal["terrio", "scipy"] = "terrio",
     ) -> np.ndarray:
         """Interpolates the nodata pixels of a 2-D array.
 
         Args:
             src_data: The array.
-            method: The interpolation method of `scipy.interpolate.griddata`.
+            method: The interpolation method, named as in `scipy.interpolate.griddata`.
+            engine: `terrio` or `scipy`.
 
         Returns:
             numpy.ndarray: The filled array.
 
         Raises:
-            ModuleNotFoundError: If SciPy is not installed.
+            ModuleNotFoundError: If the engine is `scipy` and SciPy is not installed.
         """
+        try:
+            isnan = bool(np.isnan(self.nodata))
+        except TypeError:
+            isnan = False
+        valid = ~np.isnan(src_data) if isnan else src_data != self.nodata
+        if engine == "scipy":
+            return self._interpolate_na_scipy(src_data, valid, method)
+        if not valid.any():
+            return np.asarray(src_data)
+        x = np.asarray(self._obj.coords[self.x_dim].values, dtype="float64")
+        y = np.asarray(self._obj.coords[self.y_dim].values, dtype="float64")
+        if method == "nearest":
+            nearest = _terrio._nearest_valid(valid, x, y)
+            return np.asarray(src_data).ravel()[nearest].reshape(src_data.shape)
+
+        def interpolate(values: np.ndarray, fill: float) -> np.ndarray:
+            return _terrio._interpolate_na(values.astype("float64"), valid, x, y, method, fill)
+
+        # As SciPy's, the result is float64 (complex128 for complex data).
+        if np.iscomplexobj(src_data):
+            fill = complex(self.nodata)
+            out = np.empty(src_data.shape, dtype="complex128")
+            out.real = interpolate(src_data.real, fill.real)
+            out.imag = interpolate(src_data.imag, fill.imag)
+            return out
+        return interpolate(src_data, float(self.nodata))
+
+    def _interpolate_na_scipy(self, src_data: Any, valid: np.ndarray, method: str) -> np.ndarray:
+        """`_interpolate_na` with `scipy.interpolate.griddata`."""
         try:
             from scipy.interpolate import (  # type: ignore[import-untyped, import-not-found, unused-ignore]
                 griddata,
             )
         except ModuleNotFoundError as err:
-            raise ModuleNotFoundError("interpolate_na needs scipy: pip install scipy") from err
-        flat = src_data.flatten()
-        try:
-            isnan = bool(np.isnan(self.nodata))
-        except TypeError:
-            isnan = False
-        valid = ~np.isnan(flat) if isnan else flat != self.nodata
+            raise ModuleNotFoundError(
+                "interpolate_na with engine='scipy' needs scipy: pip install scipy"
+            ) from err
         if not valid.any():
             return np.asarray(src_data)
         x_coords, y_coords = np.meshgrid(
             self._obj.coords[self.x_dim].values, self._obj.coords[self.y_dim].values
         )
         out: np.ndarray = griddata(
-            points=(x_coords.flatten()[valid], y_coords.flatten()[valid]),
-            values=flat[valid],
+            points=(x_coords[valid], y_coords[valid]),
+            values=src_data[valid],
             xi=(x_coords, y_coords),
             method=method,
             fill_value=self.nodata,
@@ -1985,19 +2015,32 @@ class TerrioArray(XRasterBase):
         return out
 
     def interpolate_na(
-        self, method: Literal["linear", "nearest", "cubic"] = "nearest"
+        self,
+        method: Literal["linear", "nearest", "cubic"] = "nearest",
+        *,
+        engine: Literal["terrio", "scipy"] = "terrio",
     ) -> xarray.DataArray:
-        """Fills nodata pixels by interpolating the others (needs SciPy).
+        """Fills nodata pixels by interpolating the others.
 
         Args:
-            method: `nearest`, `linear` or `cubic`.
+            method: `nearest`, `linear` or `cubic`. The last two leave nodata outside the convex
+                hull of the valid pixels, and return float64 values.
+            engine: `terrio`, in Rust, or `scipy`, `scipy.interpolate.griddata` as in rioxarray
+                (needs SciPy, always gives float64 values). Where several pixels are equally near,
+                or the triangulation is not unique (as on regular grids), they can choose
+                differently.
 
         Returns:
             xarray.DataArray: The filled array.
 
         Raises:
+            ValueError: If the method or the engine is unknown.
             RioXarrayError: If the array has no nodata value.
         """
+        if method not in ("nearest", "linear", "cubic"):
+            raise ValueError(f"method is 'nearest', 'linear' or 'cubic', not {method!r}")
+        if engine not in ("terrio", "scipy"):
+            raise ValueError(f"engine is 'terrio' or 'scipy', not {engine!r}")
         if self.nodata is None:
             raise RioXarrayError(
                 "nodata not found. Please set the nodata with 'rio.write_nodata()'."
@@ -2007,12 +2050,14 @@ class TerrioArray(XRasterBase):
         if extra_dim:
             interp: Any = np.array(
                 [
-                    self._interpolate_na(sub.squeeze(dim=extra_dim).values, method=method)
+                    self._interpolate_na(
+                        sub.squeeze(dim=extra_dim).values, method=method, engine=engine
+                    )
                     for _, sub in self._obj.groupby(extra_dim)
                 ]
             )
         else:
-            interp = self._interpolate_na(self._obj.values, method=method)
+            interp = self._interpolate_na(self._obj.values, method=method, engine=engine)
         out = xarray.DataArray(
             name=self._obj.name,
             data=interp,
@@ -2555,17 +2600,21 @@ class TerrioDataset(XRasterBase):
         return out.terrio.set_spatial_dims(x_dim=self.x_dim, y_dim=self.y_dim, inplace=True)  # type: ignore[no-any-return]
 
     def interpolate_na(
-        self, method: Literal["linear", "nearest", "cubic"] = "nearest"
+        self,
+        method: Literal["linear", "nearest", "cubic"] = "nearest",
+        *,
+        engine: Literal["terrio", "scipy"] = "terrio",
     ) -> xarray.Dataset:
         """Fills the nodata pixels of every variable by interpolation.
 
         Args:
             method: `nearest`, `linear` or `cubic`.
+            engine: `terrio` or `scipy`, as for a DataArray.
 
         Returns:
             xarray.Dataset: The filled Dataset.
         """
-        out = self._per_var(lambda da: da.terrio.interpolate_na(method=method))
+        out = self._per_var(lambda da: da.terrio.interpolate_na(method=method, engine=engine))
         return out.terrio.set_spatial_dims(x_dim=self.x_dim, y_dim=self.y_dim, inplace=True)  # type: ignore[no-any-return]
 
     # terrio's raster operations, on each spatial variable (see `TerrioArray`).

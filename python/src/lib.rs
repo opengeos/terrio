@@ -16,6 +16,7 @@ mod gpkg_tables;
 mod grid;
 mod hyperspectral;
 mod inspection;
+mod interpolate_na;
 mod manage;
 mod multidim;
 mod ops;
@@ -303,6 +304,7 @@ fn _terrio(m: &Bound<'_, PyModule>) -> PyResult<()> {
     pipeline::register(m)?;
     palette::register(m)?;
     focal::register(m)?;
+    interpolate_na::register(m)?;
     pointcloud::register(m)?;
     pyogrio::register(m)?;
     rio::register(m)?;
