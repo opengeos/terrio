@@ -124,6 +124,13 @@ pub(crate) fn label<K: PartialEq + Copy + Send + Sync>(
     label_in_strips(w, h, eight, rows_per, valid, key)
 }
 
+/// An empty vector with room for `n` items, or `err()` when it cannot be allocated.
+fn reserve<T>(n: usize, err: impl FnOnce() -> Error) -> Result<Vec<T>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(n).map_err(|_| err())?;
+    Ok(out)
+}
+
 /// [`label`] with strips of `rows_per` rows (the result does not depend on it).
 fn label_in_strips<K: PartialEq + Copy + Send + Sync>(
     w: usize,
@@ -134,16 +141,19 @@ fn label_in_strips<K: PartialEq + Copy + Send + Sync>(
     key: impl Fn(usize, usize) -> K + Sync + Send,
 ) -> Result<Regions<K>> {
     // Columns and rows are numbered in `u32`, with room for one past the end and a border.
+    let too_large = || Error::ResourceLimit(format!("a {w} x {h} band is too large to label"));
     if w > u32::MAX as usize - 2 || h > u32::MAX as usize - 2 {
-        return Err(Error::ResourceLimit(format!("a {w} x {h} band is too large to label")));
+        return Err(too_large());
     }
     let too_many = |n: usize| Error::ResourceLimit(format!("{n} runs are too many to label"));
     let rows_per = rows_per.max(1);
     let strips = h.div_ceil(rows_per);
     let parts: Vec<Result<Strip<K>>> = crate::par::map_range(strips, |c| {
         let (y0, y1) = (c * rows_per, ((c + 1) * rows_per).min(h));
-        let mut s = Strip { counts: Vec::with_capacity(y1 - y0), start: Vec::new(), end: Vec::new(), key: Vec::new(), parent: Vec::new() };
-        let mut ok = vec![false; w];
+        let counts = reserve(y1 - y0, too_large)?;
+        let mut s = Strip { counts, start: Vec::new(), end: Vec::new(), key: Vec::new(), parent: Vec::new() };
+        let mut ok = reserve(w, too_large)?;
+        ok.resize(w, false);
         let mut prev = 0..0;
         for y in y0..y1 {
             valid(y, &mut ok);
@@ -181,7 +191,7 @@ fn label_in_strips<K: PartialEq + Copy + Send + Sync>(
     if total >= NONE as usize {
         return Err(too_many(total));
     }
-    let mut row_start = Vec::with_capacity(h + 1);
+    let mut row_start = reserve(h + 1, too_large)?;
     row_start.push(0);
     for p in &parts {
         for &c in &p.counts {
@@ -194,8 +204,12 @@ fn label_in_strips<K: PartialEq + Copy + Send + Sync>(
         let p = parts.next().unwrap();
         (start, end, key, parent) = (p.start, p.end, p.key, p.parent);
     } else {
-        (start, end, key, parent) =
-            (Vec::with_capacity(total), Vec::with_capacity(total), Vec::with_capacity(total), Vec::with_capacity(total));
+        (start, end, key, parent) = (
+            reserve(total, || too_many(total))?,
+            reserve(total, || too_many(total))?,
+            reserve(total, || too_many(total))?,
+            reserve(total, || too_many(total))?,
+        );
         for p in parts {
             let offset = start.len() as u32;
             start.extend_from_slice(&p.start);
@@ -442,5 +456,11 @@ mod tests {
             let e = label_in_strips(w, h, false, 1, never, |_, _| 0u8).err().expect("refused");
             assert!(matches!(e, Error::ResourceLimit(_)), "{e:?}");
         }
+    }
+
+    #[test]
+    fn impossible_reservation_returns_resource_limit() {
+        let e = reserve::<u32>(usize::MAX / 2, || Error::ResourceLimit("too large".into())).expect_err("refused");
+        assert!(matches!(e, Error::ResourceLimit(_)), "{e:?}");
     }
 }
