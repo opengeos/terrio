@@ -5025,7 +5025,7 @@ def suite_raster_clip(ctx):
                   "every pixel are exact. Both refusing is an expected rejection. Not compared, with the "
                   "differing pixels counted: an all-touched edge through pixel corners, a cutline in another CRS "
                   "(terrio's warp does not densify it as GDALWARP_DENSIFY_CUTLINE does), and the dataset mask "
-                  "of a source clipped by a polygon, which terrio applies and GDAL's cutline warp ignores.")
+                  "of a source clipped by a polygon, which terrio applies and GDAL's all-touched cutline warp ignores.")
     if missing_modules("osgeo", "numpy") or not shutil.which("gdal") or run(["gdal", "raster", "clip", "--help"])[0] != 0:
         suite.skipped = "needs GDAL 3.13 with the raster clip command and numpy"
         return suite

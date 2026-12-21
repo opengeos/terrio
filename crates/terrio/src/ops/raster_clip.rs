@@ -307,6 +307,8 @@ impl Plan {
             extent: Some((min_x, min_y, max_x, max_y)),
             resolution: Some((px, py)),
             cutline: Some(Cutline { polygons, srs: crs }),
+            // GDAL 3.13.3's warp with CUTLINE_ALL_TOUCHED=YES ignores the source's dataset mask (it
+            // applies it without all-touched); terrio applies it, as `terrio warp` does, so masked pixels stay hidden.
             cutline_all_touched: true,
             dst_alpha: if o.add_alpha { AlphaBand::Last } else { AlphaBand::Auto },
             ..Default::default()
