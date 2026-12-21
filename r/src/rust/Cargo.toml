@@ -21,9 +21,11 @@ crate-type = ["staticlib", "lib"]
 doctest = false
 
 [features]
-default = ["zarr", "flatgeobuf", "tiles", "webp", "crs-fallback", "vector-ops"]
+default = ["zarr", "netcdf-hdf5", "flatgeobuf", "tiles", "webp", "crs-fallback", "vector-ops"]
 # Pure-Rust Zarr v2/v3 and GeoZarr (adds only lz4_flex, WASM-safe).
 zarr = ["terrio/zarr"]
+# Pure-Rust NetCDF-3/4 & HDF5 multidimensional reader and NetCDF-4 writer.
+netcdf-hdf5 = ["terrio/netcdf-hdf5"]
 # Hilbert spatial-indexed streaming vectors (pure Rust, WASM-safe).
 flatgeobuf = ["terrio/flatgeobuf"]
 # Pure-Rust PMTiles v3, MBTiles, MVT, and GeoPackage/SQLite reader & writer.

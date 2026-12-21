@@ -174,6 +174,207 @@ NULL
   .Call(savvy_tr_zonal_weighted_impl__impl, `r`, `zones`, `weights`, `stats`, `fractional`, `all_touched`)
 }
 
+### wrapper functions for TrMdim
+
+`TrMdim_array` <- function(self) {
+  function(`name`) {
+    .savvy_wrap_TrMdimArray(.Call(savvy_TrMdim_array__impl, `self`, `name`))
+  }
+}
+
+`TrMdim_array_paths` <- function(self) {
+  function() {
+    .Call(savvy_TrMdim_array_paths__impl, `self`)
+  }
+}
+
+`TrMdim_group_paths` <- function(self) {
+  function() {
+    .Call(savvy_TrMdim_group_paths__impl, `self`)
+  }
+}
+
+`TrMdim_info_json` <- function(self) {
+  function() {
+    .Call(savvy_TrMdim_info_json__impl, `self`)
+  }
+}
+
+`TrMdim_info_text` <- function(self) {
+  function() {
+    .Call(savvy_TrMdim_info_text__impl, `self`)
+  }
+}
+
+`TrMdim_to_bytes` <- function(self) {
+  function() {
+    .Call(savvy_TrMdim_to_bytes__impl, `self`)
+  }
+}
+
+`TrMdim_to_zarr_store` <- function(self) {
+  function() {
+    .Call(savvy_TrMdim_to_zarr_store__impl, `self`)
+  }
+}
+
+`TrMdim_write_path` <- function(self) {
+  function(`path`) {
+    invisible(.Call(savvy_TrMdim_write_path__impl, `self`, `path`))
+  }
+}
+
+`.savvy_wrap_TrMdim` <- function(ptr) {
+  e <- new.env(parent = emptyenv())
+  e$.ptr <- ptr
+  e$`array` <- `TrMdim_array`(ptr)
+  e$`array_paths` <- `TrMdim_array_paths`(ptr)
+  e$`group_paths` <- `TrMdim_group_paths`(ptr)
+  e$`info_json` <- `TrMdim_info_json`(ptr)
+  e$`info_text` <- `TrMdim_info_text`(ptr)
+  e$`to_bytes` <- `TrMdim_to_bytes`(ptr)
+  e$`to_zarr_store` <- `TrMdim_to_zarr_store`(ptr)
+  e$`write_path` <- `TrMdim_write_path`(ptr)
+
+  class(e) <- c("terrio::TrMdim", "TrMdim", "savvy_terrio__sealed")
+  e
+}
+
+
+
+`TrMdim` <- new.env(parent = emptyenv())
+
+### associated functions for TrMdim
+
+`TrMdim`$`open_bytes` <- function(`bytes`) {
+  .savvy_wrap_TrMdim(.Call(savvy_TrMdim_open_bytes__impl, `bytes`))
+}
+
+`TrMdim`$`open_path` <- function(`path`) {
+  .savvy_wrap_TrMdim(.Call(savvy_TrMdim_open_path__impl, `path`))
+}
+
+`TrMdim`$`open_zarr_store` <- function(`keys`, `values`) {
+  .savvy_wrap_TrMdim(.Call(savvy_TrMdim_open_zarr_store__impl, `keys`, `values`))
+}
+
+
+class(`TrMdim`) <- c("terrio::TrMdim__bundle", "savvy_terrio__sealed")
+
+#' @export
+`print.terrio::TrMdim__bundle` <- function(x, ...) {
+  cat('terrio::TrMdim\n')
+}
+
+### wrapper functions for TrMdimArray
+
+`TrMdimArray_dim_names` <- function(self) {
+  function() {
+    .Call(savvy_TrMdimArray_dim_names__impl, `self`)
+  }
+}
+
+`TrMdimArray_dtype` <- function(self) {
+  function() {
+    .Call(savvy_TrMdimArray_dtype__impl, `self`)
+  }
+}
+
+`TrMdimArray_info_json` <- function(self) {
+  function() {
+    .Call(savvy_TrMdimArray_info_json__impl, `self`)
+  }
+}
+
+`TrMdimArray_isel_axis` <- function(self) {
+  function(`axis0`, `index0`) {
+    .savvy_wrap_TrMdimArray(.Call(savvy_TrMdimArray_isel_axis__impl, `self`, `axis0`, `index0`))
+  }
+}
+
+`TrMdimArray_isel_name` <- function(self) {
+  function(`dimension`, `index0`) {
+    .savvy_wrap_TrMdimArray(.Call(savvy_TrMdimArray_isel_name__impl, `self`, `dimension`, `index0`))
+  }
+}
+
+`TrMdimArray_path` <- function(self) {
+  function() {
+    .Call(savvy_TrMdimArray_path__impl, `self`)
+  }
+}
+
+`TrMdimArray_read_buffer` <- function(self) {
+  function() {
+    .Call(savvy_TrMdimArray_read_buffer__impl, `self`)
+  }
+}
+
+`TrMdimArray_shape` <- function(self) {
+  function() {
+    .Call(savvy_TrMdimArray_shape__impl, `self`)
+  }
+}
+
+`TrMdimArray_slice_axis` <- function(self) {
+  function(`axis0`, `start0`, `count`, `step`) {
+    .savvy_wrap_TrMdimArray(.Call(savvy_TrMdimArray_slice_axis__impl, `self`, `axis0`, `start0`, `count`, `step`))
+  }
+}
+
+`TrMdimArray_slice_name` <- function(self) {
+  function(`dimension`, `start0`, `count`, `step`) {
+    .savvy_wrap_TrMdimArray(.Call(savvy_TrMdimArray_slice_name__impl, `self`, `dimension`, `start0`, `count`, `step`))
+  }
+}
+
+`TrMdimArray_transpose_axes` <- function(self) {
+  function(`order0`) {
+    .savvy_wrap_TrMdimArray(.Call(savvy_TrMdimArray_transpose_axes__impl, `self`, `order0`))
+  }
+}
+
+`TrMdimArray_transpose_names` <- function(self) {
+  function(`names`) {
+    .savvy_wrap_TrMdimArray(.Call(savvy_TrMdimArray_transpose_names__impl, `self`, `names`))
+  }
+}
+
+`.savvy_wrap_TrMdimArray` <- function(ptr) {
+  e <- new.env(parent = emptyenv())
+  e$.ptr <- ptr
+  e$`dim_names` <- `TrMdimArray_dim_names`(ptr)
+  e$`dtype` <- `TrMdimArray_dtype`(ptr)
+  e$`info_json` <- `TrMdimArray_info_json`(ptr)
+  e$`isel_axis` <- `TrMdimArray_isel_axis`(ptr)
+  e$`isel_name` <- `TrMdimArray_isel_name`(ptr)
+  e$`path` <- `TrMdimArray_path`(ptr)
+  e$`read_buffer` <- `TrMdimArray_read_buffer`(ptr)
+  e$`shape` <- `TrMdimArray_shape`(ptr)
+  e$`slice_axis` <- `TrMdimArray_slice_axis`(ptr)
+  e$`slice_name` <- `TrMdimArray_slice_name`(ptr)
+  e$`transpose_axes` <- `TrMdimArray_transpose_axes`(ptr)
+  e$`transpose_names` <- `TrMdimArray_transpose_names`(ptr)
+
+  class(e) <- c("terrio::TrMdimArray", "TrMdimArray", "savvy_terrio__sealed")
+  e
+}
+
+
+
+`TrMdimArray` <- new.env(parent = emptyenv())
+
+### associated functions for TrMdimArray
+
+
+
+class(`TrMdimArray`) <- c("terrio::TrMdimArray__bundle", "savvy_terrio__sealed")
+
+#' @export
+`print.terrio::TrMdimArray__bundle` <- function(x, ...) {
+  cat('terrio::TrMdimArray\n')
+}
+
 ### wrapper functions for TrRast
 
 `TrRast_band_names` <- function(self) {

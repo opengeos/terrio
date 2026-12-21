@@ -4,7 +4,7 @@
 \alias{tr_write}
 \alias{tr_write_raster}
 \alias{tr_write_vector}
-\title{Write a Raster or Vector}
+\title{Write a Raster, Vector, or Multidimensional Dataset}
 \usage{
 tr_write(x, path, ...)
 
@@ -31,11 +31,14 @@ tr_write_vector(
 }
 \arguments{
 \item{x}{A \code{terrio_rast} (\code{tr_write_raster()}), a \code{terrio_vect}
-(\code{tr_write_vector()}), or either (\code{tr_write()}).}
+(\code{tr_write_vector()}), or either plus \code{terrio_mdim} (\code{tr_write()}).}
 
-\item{path}{Output file or directory path.}
+\item{path}{Output file or directory path. For a \code{terrio_mdim} dataset, a
+\code{.nc} or \code{.zarr} suffix selects NetCDF-4 or Zarr v2 output.}
 
-\item{...}{Arguments passed to \code{tr_write_raster()} or \code{tr_write_vector()}.}
+\item{...}{Arguments passed to \code{tr_write_raster()} or \code{tr_write_vector()}.
+For a \code{terrio_mdim} dataset, only \code{overwrite} is accepted (raster and
+vector options do not apply).}
 
 \item{driver}{Optional explicit driver name (e.g. \code{"GTiff"}, \code{"COG"},
 \code{"Zarr"}, \code{"FlatGeobuf"}, \code{"GPKG"}, \code{"GeoJSON"}, \code{"Shapefile"}). Inferred
@@ -72,6 +75,6 @@ active layer (for multi-layer drivers such as \code{GPKG}).}
 }
 \description{
 \code{tr_write_raster()} writes a \code{terrio_rast} and \code{tr_write_vector()} writes a
-\code{terrio_vect}; \code{tr_write()} calls the one that fits the class of \code{x}, passing
-\code{...} on.
+\code{terrio_vect}; \code{tr_write()} calls the one that fits the class of \code{x}
+(including \code{terrio_mdim} NetCDF-4/Zarr snapshots), passing \code{...} on.
 }

@@ -24,6 +24,33 @@ SEXP savvy_tr_warp_impl__ffi(SEXP c_arg__r, SEXP c_arg__dst_crs, SEXP c_arg__src
 SEXP savvy_tr_zonal_impl__ffi(SEXP c_arg__r, SEXP c_arg__zones, SEXP c_arg__stats, SEXP c_arg__fractional, SEXP c_arg__all_touched);
 SEXP savvy_tr_zonal_weighted_impl__ffi(SEXP c_arg__r, SEXP c_arg__zones, SEXP c_arg__weights, SEXP c_arg__stats, SEXP c_arg__fractional, SEXP c_arg__all_touched);
 
+// methods and associated functions for TrMdim
+SEXP savvy_TrMdim_array__ffi(SEXP self__, SEXP c_arg__name);
+SEXP savvy_TrMdim_array_paths__ffi(SEXP self__);
+SEXP savvy_TrMdim_group_paths__ffi(SEXP self__);
+SEXP savvy_TrMdim_info_json__ffi(SEXP self__);
+SEXP savvy_TrMdim_info_text__ffi(SEXP self__);
+SEXP savvy_TrMdim_open_bytes__ffi(SEXP c_arg__bytes);
+SEXP savvy_TrMdim_open_path__ffi(SEXP c_arg__path);
+SEXP savvy_TrMdim_open_zarr_store__ffi(SEXP c_arg__keys, SEXP c_arg__values);
+SEXP savvy_TrMdim_to_bytes__ffi(SEXP self__);
+SEXP savvy_TrMdim_to_zarr_store__ffi(SEXP self__);
+SEXP savvy_TrMdim_write_path__ffi(SEXP self__, SEXP c_arg__path);
+
+// methods and associated functions for TrMdimArray
+SEXP savvy_TrMdimArray_dim_names__ffi(SEXP self__);
+SEXP savvy_TrMdimArray_dtype__ffi(SEXP self__);
+SEXP savvy_TrMdimArray_info_json__ffi(SEXP self__);
+SEXP savvy_TrMdimArray_isel_axis__ffi(SEXP self__, SEXP c_arg__axis0, SEXP c_arg__index0);
+SEXP savvy_TrMdimArray_isel_name__ffi(SEXP self__, SEXP c_arg__dimension, SEXP c_arg__index0);
+SEXP savvy_TrMdimArray_path__ffi(SEXP self__);
+SEXP savvy_TrMdimArray_read_buffer__ffi(SEXP self__);
+SEXP savvy_TrMdimArray_shape__ffi(SEXP self__);
+SEXP savvy_TrMdimArray_slice_axis__ffi(SEXP self__, SEXP c_arg__axis0, SEXP c_arg__start0, SEXP c_arg__count, SEXP c_arg__step);
+SEXP savvy_TrMdimArray_slice_name__ffi(SEXP self__, SEXP c_arg__dimension, SEXP c_arg__start0, SEXP c_arg__count, SEXP c_arg__step);
+SEXP savvy_TrMdimArray_transpose_axes__ffi(SEXP self__, SEXP c_arg__order0);
+SEXP savvy_TrMdimArray_transpose_names__ffi(SEXP self__, SEXP c_arg__names);
+
 // methods and associated functions for TrRast
 SEXP savvy_TrRast_band_names__ffi(SEXP self__);
 SEXP savvy_TrRast_crs_info__ffi(SEXP self__);

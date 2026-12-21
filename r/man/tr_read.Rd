@@ -2,23 +2,27 @@
 % Please edit documentation in R/rast.R
 \name{tr_read}
 \alias{tr_read}
-\title{Read Pixel Values from a \code{terrio_rast}}
+\title{Read Pixel Values from a \code{terrio_rast} or \code{terrio_mdim_array}}
 \usage{
 tr_read(x, unscale = TRUE)
 }
 \arguments{
-\item{x}{A \code{terrio_rast}.}
+\item{x}{A \code{terrio_rast} or \code{terrio_mdim_array}.}
 
 \item{unscale}{Logical; apply band scale/offset metadata when \code{TRUE}
-(default).}
+(default for \code{terrio_rast}). Must be \code{FALSE} for a \code{terrio_mdim_array} view,
+whose reads preserve raw packed values (or use \code{as.array()}).}
 }
 \value{
-A numeric 3D array with nodata mapped to \code{NA}. Use
-\code{as.data.frame()} for a cell-by-band table instead.
+For \code{terrio_rast}, a numeric 3D array with nodata mapped to \code{NA}. Use
+\code{as.data.frame()} for a cell-by-band table instead. For
+\code{terrio_mdim_array}, an R array (or length-1 atomic vector for 0-D scalars).
 }
 \description{
 Reads all pixels of a \code{terrio_rast} into a 3D R array with dimensions
-\code{c(nrow, ncol, nlyr)}; the third dimension is named by the band names.
+\code{c(nrow, ncol, nlyr)} (third dimension named by band names), or materializes
+a lazy \code{terrio_mdim_array} view into an R array preserving packed source
+values (\code{unscale = FALSE}).
 }
 \examples{
 r <- tr_raster(matrix(1:6, nrow = 2, ncol = 3, byrow = TRUE))
