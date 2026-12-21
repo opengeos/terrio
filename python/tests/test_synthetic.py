@@ -780,3 +780,63 @@ def test_geojson_utf8_text_uses_shared_parser():
     )
     layer = terrio.Layer.from_geojson(source)
     assert layer.columns()["name"] == ["Zürich 東京 🌍"]
+
+
+@pytest.mark.parametrize("fmt", [None, "VRT", "vrt", "GTiff", "COG"])
+@pytest.mark.parametrize("ext", [".vrt", ".tif"])
+def test_mosaic_format_wins_over_the_extension_as_the_cli(tmp_path, fmt, ext):
+    """`format` decides a virtual mosaic, else the extension, as `terrio mosaic -f` does."""
+    src = tmp_path / "s.tif"
+    terrio.translate(
+        terrio.Raster.from_array(np.ones((16, 16), "uint8"), TRANSFORM, crs="EPSG:32610"), str(src)
+    )
+    out = tmp_path / f"out{ext}"
+    is_vrt = fmt.upper() == "VRT" if fmt else ext == ".vrt"
+    if is_vrt:
+        with pytest.raises(terrio.InvalidArgumentError, match="VRT"):
+            terrio.mosaic([str(src)], str(out), format=fmt, options={"X": "1"})
+        result = terrio.mosaic([str(src)], str(out), format=fmt)
+        assert result is None
+    else:
+        result = terrio.mosaic([str(src)], str(out), format=fmt, options={"COMPRESS": "DEFLATE"})
+        assert result is not None
+    head = out.read_bytes()[:16]
+    assert head.startswith(b"<VRTDataset") == is_vrt
+    assert (head[:2] in (b"II", b"MM")) != is_vrt
+
+
+def test_mosaic_unknown_format_and_in_memory_vrt_errors(tmp_path):
+    """Unknown format with `.vrt` errors; in-memory sources error for `format='VRT'`."""
+    raster = terrio.Raster.from_array(np.ones((16, 16), "uint8"), TRANSFORM, crs="EPSG:32610")
+    src = tmp_path / "s.tif"
+    terrio.translate(raster, str(src))
+    with pytest.raises(terrio.InvalidArgumentError, match="unknown raster format"):
+        terrio.mosaic([str(src)], str(tmp_path / "out.vrt"), format="NOPE")
+    with pytest.raises(terrio.InvalidArgumentError, match="virtual mosaic"):
+        terrio.mosaic([raster], str(tmp_path / "out.tif"), format="VRT")
+
+
+def test_mosaic_refuses_virtual_output_over_its_source(tmp_path):
+    """A virtual mosaic refuses to overwrite one of its sources, preserving its bytes."""
+    src = tmp_path / "s.tif"
+    terrio.translate(
+        terrio.Raster.from_array(np.ones((16, 16), "uint8"), TRANSFORM, crs="EPSG:32610"), str(src)
+    )
+    original_tif = src.read_bytes()
+    with pytest.raises(terrio.InvalidArgumentError, match="overwrite"):
+        terrio.mosaic([str(src)], str(src), format="VRT")
+    assert src.read_bytes() == original_tif
+
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    alias = sub / ".." / "s.tif"
+    with pytest.raises(terrio.InvalidArgumentError, match="overwrite"):
+        terrio.mosaic([str(src)], str(alias), format="VRT")
+    assert src.read_bytes() == original_tif
+
+    vrt = tmp_path / "m.vrt"
+    terrio.mosaic([str(src)], str(vrt))
+    original_vrt = vrt.read_bytes()
+    with pytest.raises(terrio.InvalidArgumentError, match="overwrite"):
+        terrio.mosaic([str(vrt)], str(vrt))
+    assert vrt.read_bytes() == original_vrt
