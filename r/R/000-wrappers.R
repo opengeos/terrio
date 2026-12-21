@@ -38,6 +38,12 @@ NULL
 }
 
 
+`tr_contour_impl` <- function(`r`, `band`, `interval`, `offset`, `exp_base`, `levels`, `nodata`, `ignore_nodata`, `with_z`, `field_name`, `polygons`, `min_field_name`, `max_field_name`, `layer_name`) {
+  `r` <- .savvy_extract_ptr(`r`, "terrio::TrRast")
+  .savvy_wrap_TrVect(.Call(savvy_tr_contour_impl__impl, `r`, `band`, `interval`, `offset`, `exp_base`, `levels`, `nodata`, `ignore_nodata`, `with_z`, `field_name`, `polygons`, `min_field_name`, `max_field_name`, `layer_name`))
+}
+
+
 `tr_crop_bbox_impl` <- function(`r`, `ext`) {
   `r` <- .savvy_extract_ptr(`r`, "terrio::TrRast")
   .savvy_wrap_TrRast(.Call(savvy_tr_crop_bbox_impl__impl, `r`, `ext`))
@@ -94,6 +100,14 @@ NULL
 
 `tr_project_xy_impl` <- function(`x`, `y`, `from_crs`, `to_crs`) {
   .Call(savvy_tr_project_xy_impl__impl, `x`, `y`, `from_crs`, `to_crs`)
+}
+
+
+`tr_rasterize_impl` <- function(`v`, `burn`, `attribute`, `where_clause`, `res`, `extent`, `size`, `target_aligned_pixels`, `datatype`, `init`, `nodata`, `all_touched`, `add`, `crs`, `like` = NULL, `background` = NULL) {
+  `v` <- .savvy_extract_ptr(`v`, "terrio::TrVect")
+  `like` <- .savvy_extract_ptr(`like`, "terrio::TrRast")
+  `background` <- .savvy_extract_ptr(`background`, "terrio::TrRast")
+  .savvy_wrap_TrRast(.Call(savvy_tr_rasterize_impl__impl, `v`, `burn`, `attribute`, `where_clause`, `res`, `extent`, `size`, `target_aligned_pixels`, `datatype`, `init`, `nodata`, `all_touched`, `add`, `crs`, `like`, `background`))
 }
 
 

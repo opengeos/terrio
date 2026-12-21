@@ -44,6 +44,11 @@ SEXP savvy_terrio_init_hook__impl(DllInfo* c_arg___dll) {
     return handle_result(res);
 }
 
+SEXP savvy_tr_contour_impl__impl(SEXP c_arg__r, SEXP c_arg__band, SEXP c_arg__interval, SEXP c_arg__offset, SEXP c_arg__exp_base, SEXP c_arg__levels, SEXP c_arg__nodata, SEXP c_arg__ignore_nodata, SEXP c_arg__with_z, SEXP c_arg__field_name, SEXP c_arg__polygons, SEXP c_arg__min_field_name, SEXP c_arg__max_field_name, SEXP c_arg__layer_name) {
+    SEXP res = savvy_tr_contour_impl__ffi(c_arg__r, c_arg__band, c_arg__interval, c_arg__offset, c_arg__exp_base, c_arg__levels, c_arg__nodata, c_arg__ignore_nodata, c_arg__with_z, c_arg__field_name, c_arg__polygons, c_arg__min_field_name, c_arg__max_field_name, c_arg__layer_name);
+    return handle_result(res);
+}
+
 SEXP savvy_tr_crop_bbox_impl__impl(SEXP c_arg__r, SEXP c_arg__ext) {
     SEXP res = savvy_tr_crop_bbox_impl__ffi(c_arg__r, c_arg__ext);
     return handle_result(res);
@@ -96,6 +101,11 @@ SEXP savvy_tr_parse_crs_impl__impl(SEXP c_arg__crs) {
 
 SEXP savvy_tr_project_xy_impl__impl(SEXP c_arg__x, SEXP c_arg__y, SEXP c_arg__from_crs, SEXP c_arg__to_crs) {
     SEXP res = savvy_tr_project_xy_impl__ffi(c_arg__x, c_arg__y, c_arg__from_crs, c_arg__to_crs);
+    return handle_result(res);
+}
+
+SEXP savvy_tr_rasterize_impl__impl(SEXP c_arg__v, SEXP c_arg__burn, SEXP c_arg__attribute, SEXP c_arg__where_clause, SEXP c_arg__res, SEXP c_arg__extent, SEXP c_arg__size, SEXP c_arg__target_aligned_pixels, SEXP c_arg__datatype, SEXP c_arg__init, SEXP c_arg__nodata, SEXP c_arg__all_touched, SEXP c_arg__add, SEXP c_arg__crs, SEXP c_arg__like, SEXP c_arg__background) {
+    SEXP res = savvy_tr_rasterize_impl__ffi(c_arg__v, c_arg__burn, c_arg__attribute, c_arg__where_clause, c_arg__res, c_arg__extent, c_arg__size, c_arg__target_aligned_pixels, c_arg__datatype, c_arg__init, c_arg__nodata, c_arg__all_touched, c_arg__add, c_arg__crs, c_arg__like, c_arg__background);
     return handle_result(res);
 }
 
@@ -361,6 +371,7 @@ SEXP savvy_TrVect_write_path__impl(SEXP self__, SEXP c_arg__path, SEXP c_arg__dr
 
 
 static const R_CallMethodDef CallEntries[] = {
+    {"savvy_tr_contour_impl__impl", (DL_FUNC) &savvy_tr_contour_impl__impl, 14},
     {"savvy_tr_crop_bbox_impl__impl", (DL_FUNC) &savvy_tr_crop_bbox_impl__impl, 2},
     {"savvy_tr_crop_vect_impl__impl", (DL_FUNC) &savvy_tr_crop_vect_impl__impl, 2},
     {"savvy_tr_dem_impl__impl", (DL_FUNC) &savvy_tr_dem_impl__impl, 12},
@@ -372,6 +383,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"savvy_tr_open_bytes_impl__impl", (DL_FUNC) &savvy_tr_open_bytes_impl__impl, 3},
     {"savvy_tr_parse_crs_impl__impl", (DL_FUNC) &savvy_tr_parse_crs_impl__impl, 1},
     {"savvy_tr_project_xy_impl__impl", (DL_FUNC) &savvy_tr_project_xy_impl__impl, 4},
+    {"savvy_tr_rasterize_impl__impl", (DL_FUNC) &savvy_tr_rasterize_impl__impl, 16},
     {"savvy_tr_threads_impl__impl", (DL_FUNC) &savvy_tr_threads_impl__impl, 1},
     {"savvy_tr_validate_cog_bytes_impl__impl", (DL_FUNC) &savvy_tr_validate_cog_bytes_impl__impl, 5},
     {"savvy_tr_validate_cog_path_impl__impl", (DL_FUNC) &savvy_tr_validate_cog_path_impl__impl, 5},

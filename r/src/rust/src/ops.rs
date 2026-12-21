@@ -2,17 +2,19 @@
 // SPDX-License-Identifier: MIT
 
 //! GDAL 3.13.3 conformance geospatial operations (`warp`, `crop`, `project_xy`,
-//! `zonal`, `dem`).
+//! `zonal`, `dem`, `contour`, `rasterize`).
 
 use savvy::{IntegerSexp, NotAvailableValue, OwnedListSexp, OwnedRealSexp, RealSexp, Sexp, StringSexp, savvy};
 use terrio::{
-    Window, WindowOptions,
+    DataType, Window, WindowOptions,
     crs::{SpatialRef, Transformer},
     formats::VectorDriver,
     ops::{
         Resampling,
+        contour::{ContourOptions, contour_lazy, parse_level},
         dem::{DemOptions, DemProduct, GradientAlg, Shading, TriAlg, dem},
         raster_clip::bbox_window,
+        rasterize::{Grid, MergeAlg, RasterizeOptions, rasterize, rasterize_on},
         warp::{Cutline, WarpOptions, warp_lazy},
         zonal::{Statistic, ZonalBand, ZonalOptions, ZonalRaster, ZonalSource, ZonalWeight, zonal_stats},
     },
@@ -262,4 +264,182 @@ pub fn tr_dem_impl(
     let ds = r.materialize_dataset()?;
     let out_ds = dem(&ds, product, &opts).map_err(to_err)?;
     Ok(TrRast::from_dataset(out_ds))
+}
+
+fn opt_scalar_f64(v: RealSexp, name: &str) -> savvy::Result<Option<f64>> {
+    if v.is_empty() {
+        return Ok(None);
+    }
+    if v.len() != 1 {
+        return Err(savvy::Error::new(format!("`{name}` must be NULL or length 1")));
+    }
+    let val = v.as_slice()[0];
+    if val.is_na() { Ok(None) } else { Ok(Some(val)) }
+}
+
+// Extract contour lines or polygons from a raster band (`terrio::ops::contour::contour_lazy`).
+#[savvy]
+#[allow(clippy::too_many_arguments)]
+pub fn tr_contour_impl(
+    r: &TrRast,
+    band: i32,
+    interval: RealSexp,
+    offset: f64,
+    exp_base: RealSexp,
+    levels: StringSexp,
+    nodata: RealSexp,
+    ignore_nodata: bool,
+    with_z: bool,
+    field_name: &str,
+    polygons: bool,
+    min_field_name: &str,
+    max_field_name: &str,
+    layer_name: &str,
+) -> savvy::Result<TrVect> {
+    if band <= 0 {
+        return Err(savvy::Error::new("`band` must be >= 1"));
+    }
+    let mut parsed_levels = Vec::with_capacity(levels.len());
+    for lv in levels.iter() {
+        let trimmed = lv.trim();
+        let v = parse_level(trimmed).map_err(to_err)?;
+        if !trimmed.eq_ignore_ascii_case("min") && !trimmed.eq_ignore_ascii_case("max") && !v.is_finite() {
+            return Err(savvy::Error::new(format!("invalid contour level '{lv}'")));
+        }
+        parsed_levels.push(v);
+    }
+    let opts = ContourOptions {
+        band: band as usize,
+        interval: opt_scalar_f64(interval, "interval")?,
+        offset,
+        exp_base: opt_scalar_f64(exp_base, "exp_base")?,
+        levels: parsed_levels,
+        nodata: opt_scalar_f64(nodata, "nodata")?,
+        ignore_nodata,
+        with_z,
+        field_name: field_name.into(),
+        polygons,
+        min_field_name: min_field_name.into(),
+        max_field_name: max_field_name.into(),
+        layer_name: layer_name.into(),
+    };
+    let mut lazy = r.to_lazy_handle()?;
+    let layer = contour_lazy(&mut lazy, &opts).map_err(to_err)?;
+    Ok(TrVect::from_layer(layer, VectorDriver::GeoJSON))
+}
+
+// Burn vector geometries into a raster (`terrio::ops::rasterize::{rasterize, rasterize_on}`).
+#[savvy]
+#[allow(clippy::too_many_arguments)]
+pub fn tr_rasterize_impl(
+    v: &TrVect,
+    burn: RealSexp,
+    attribute: &str,
+    where_clause: &str,
+    res: RealSexp,
+    extent: RealSexp,
+    size: IntegerSexp,
+    target_aligned_pixels: bool,
+    datatype: &str,
+    init: RealSexp,
+    nodata: RealSexp,
+    all_touched: bool,
+    add: bool,
+    crs: &str,
+    like: Option<&TrRast>,
+    background: Option<&TrRast>,
+) -> savvy::Result<TrRast> {
+    let burn_values: Vec<f64> = burn.iter().copied().collect();
+    let attribute = if attribute.is_empty() { None } else { Some(attribute.to_string()) };
+    if burn_values.is_empty() && attribute.is_none() {
+        return Err(savvy::Error::new("give `burn` or `attribute`"));
+    }
+
+    let resolution = if res.is_empty() {
+        None
+    } else if res.len() == 1 {
+        let s = res.as_slice()[0];
+        Some((s, s))
+    } else if res.len() == 2 {
+        let s = res.as_slice();
+        Some((s[0], s[1]))
+    } else {
+        return Err(savvy::Error::new("`res` must have length 1 or 2"));
+    };
+
+    let extent = if extent.is_empty() {
+        None
+    } else if extent.len() == 4 {
+        let e = extent.as_slice();
+        Some((e[0], e[2], e[1], e[3]))
+    } else {
+        return Err(savvy::Error::new("`ext` must have length 4"));
+    };
+
+    let size = if size.is_empty() {
+        None
+    } else if size.len() == 2 {
+        let sz = size.as_slice();
+        if sz[0] < 0 || sz[1] < 0 {
+            return Err(savvy::Error::new("`size` dimensions must be non-negative"));
+        }
+        Some((sz[0] as usize, sz[1] as usize))
+    } else {
+        return Err(savvy::Error::new("`size` must have length 2"));
+    };
+
+    let assign_srs = parse_srs_opt(crs)?;
+    let grid = match like {
+        Some(r) => {
+            let (geo_transform, cols, rows, template_crs) = r.grid_metadata()?;
+            Some(Grid { geo_transform, cols, rows, crs: assign_srs.clone().unwrap_or(template_crs) })
+        }
+        None => None,
+    };
+
+    let data_type = if datatype.is_empty() {
+        None
+    } else {
+        Some(DataType::from_str(datatype).ok_or_else(|| savvy::Error::new(format!("unknown data type '{datatype}'")))?)
+    };
+
+    let init_values: Vec<f64> = init.iter().copied().collect();
+    let bg_ds = background.map(TrRast::materialize_dataset).transpose()?;
+    let target_dtype = match &bg_ds {
+        Some(ds) => ds.raster.data_type,
+        None => data_type.unwrap_or(DataType::F64),
+    };
+    if !matches!(target_dtype, DataType::F32 | DataType::F64) {
+        if burn_values.iter().any(|v| v.is_nan()) {
+            return Err(savvy::Error::new("`burn` cannot contain `NaN` for an integer datatype"));
+        }
+        if bg_ds.is_none() && init_values.iter().any(|v| v.is_nan()) {
+            return Err(savvy::Error::new("`init` cannot contain `NaN` for an integer datatype"));
+        }
+    }
+
+    let opts = RasterizeOptions {
+        burn_values,
+        attribute,
+        where_clause: if where_clause.is_empty() { None } else { Some(where_clause.to_string()) },
+        resolution,
+        size,
+        extent,
+        target_aligned: target_aligned_pixels,
+        grid,
+        data_type,
+        init: init_values,
+        nodata: opt_scalar_f64(nodata, "nodata")?,
+        all_touched,
+        merge: if add { MergeAlg::Add } else { MergeAlg::Replace },
+        assign_srs,
+    };
+
+    let layer = v.active_layer()?.clone();
+    let layers = std::slice::from_ref(&layer);
+    let out = match &bg_ds {
+        Some(bg) => rasterize_on(bg, layers, &opts).map_err(to_err)?,
+        None => rasterize(layers, &opts).map_err(to_err)?,
+    };
+    Ok(TrRast::from_dataset(out))
 }
