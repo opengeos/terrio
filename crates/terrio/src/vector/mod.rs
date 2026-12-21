@@ -1,6 +1,7 @@
 //! Vector layer helpers and terrio's vector data model: coordinates, rings, geometries,
 //! features, schemas, bounding boxes and layer CRSs.
 
+pub mod cf;
 pub mod curve;
 pub mod error;
 pub mod feature;

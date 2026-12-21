@@ -2174,6 +2174,17 @@ class TerrioArray(XRasterBase):
         prefixes = kwargs.pop("prefixes", None)
         return _ops.zonal_stats([self._obj], _ops.in_crs(zones, self.crs), prefixes, **kwargs)
 
+    def encode_geometry(self) -> xarray.Dataset:
+        """The zonal cube as a Dataset that xarray can write (`TerrioDataset.encode_geometry`).
+
+        Returns:
+            xarray.Dataset: The Dataset, with a variable of the array's name.
+
+        Raises:
+            ValueError: If the array has no name, or as `TerrioDataset.encode_geometry`.
+        """
+        return _zonal.encode_geometry(self._obj.to_dataset())
+
     # Writing.
 
     def to_raster(
@@ -2637,6 +2648,42 @@ class TerrioDataset(XRasterBase):
             return xarray.Dataset(dict(zip(names, cubes, strict=True)))
         prefixes = kwargs.pop("prefixes", None) or [str(n) for n in names]
         return _ops.zonal_stats(arrays, _ops.in_crs(zones, self.crs), prefixes, **kwargs)
+
+    def encode_geometry(self) -> xarray.Dataset:
+        """The zonal cube with its geometries as CF polygons, which xarray can write.
+
+        `to_zarr` and `to_netcdf` refuse the Shapely geometries of `zonal_stats`'s cubes. This
+        replaces the `geometry` coordinate by the arrays of a CF-1.8 geometry container, as
+        `terrio zonal-stats` writes a Zarr cube; `decode_geometry` brings it back.
+
+        Only x and y are kept, exterior rings become anticlockwise and holes clockwise, and a
+        multipolygon of one part comes back as a polygon.
+
+        Returns:
+            xarray.Dataset: The Dataset, with the other coordinates and the CRS as they are.
+
+        Raises:
+            ValueError: If there is no `geometry` coordinate, a variable has a name the encoding
+                uses (such as `geometry_x`), or a geometry is missing.
+            InvalidArgumentError: If a geometry is empty or not a polygon.
+        """
+        return _zonal.encode_geometry(self._obj)
+
+    def decode_geometry(self) -> xarray.Dataset:
+        """The Dataset with its CF polygons as a `geometry` coordinate of Shapely geometries.
+
+        It takes an opened store of `encode_geometry`'s Dataset, or a Zarr cube of
+        `terrio zonal-stats`. The other variables stay lazy.
+
+        Returns:
+            xarray.Dataset: The Dataset, indexed by its geometries.
+
+        Raises:
+            ValueError: If it does not have one CF polygon container with `node_count`,
+                `node_coordinates` (of axes X and Y), `part_node_count` and `interior_ring`.
+            InvalidArgumentError: If the container's arrays do not fit together.
+        """
+        return _zonal.decode_geometry(self._obj)
 
     def to_raster(
         self,

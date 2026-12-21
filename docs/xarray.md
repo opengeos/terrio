@@ -283,6 +283,7 @@ classes = txr.rasterize("zones.gpkg", like=dem, attribute="class_id")
 | DataArray and Dataset `.terrio`, band by band | `dem`, `sieve`, `proximity`, `fill_nodata`, `reclassify`, `viewshed` |
 | DataArray `.terrio`, a `terrio.Layer` | `polygonize`, `contour`, `footprint`, `zonal_stats` (2-D) |
 | Dataset `.terrio`, a `terrio.Layer` | `zonal_stats` (2-D variables; columns prefixed with the variables' names) |
+| Dataset `.terrio`, a Dataset | `encode_geometry` (DataArrays too), `decode_geometry`: [store a zonal cube](#save-and-open-a-cube) |
 | `terrio.xarray` | `rasterize(src, like)`: vectors burnt on the grid of a DataArray or Dataset |
 
 Zones and vectors to burn may be any vector input of terrio's Python API (a path, a `Layer`, a
@@ -355,6 +356,25 @@ dask chunk edge, so chunks
 of very uneven heights (or a prime common height) give strips of a few rows, which reads the
 same data in more, smaller pieces. Weights that vary along the cube's other dimensions (one per
 date) are not supported; reduce each slice with its own weights.
+
+#### Save and open a cube
+
+xarray cannot write Shapely geometries. `encode_geometry` replaces them by the arrays of a CF-1.8
+polygon container, in a Dataset that `to_zarr`, `to_netcdf` or an Icechunk store takes;
+`decode_geometry` gives the cube back, its values still lazy:
+
+```python
+ndvi.rename("ndvi").terrio.encode_geometry().to_zarr("ndvi.zarr")
+ndvi = xr.open_zarr("ndvi.zarr").terrio.decode_geometry()["ndvi"]
+```
+
+`decode_geometry` also opens the Zarr cubes of [`terrio zonal-stats`](cli.md#zonal-stats), whose
+zones have the same layout; other CF stores may leave out arrays it needs. The geometries keep x and y only; exterior rings are written anticlockwise
+and holes clockwise; a multipolygon of one part comes back as a polygon. A zone with an empty
+geometry is refused. xarray writes a null text attribute as `""` and an integer one with nulls as
+float64.
+
+#### Other operations
 
 The other raster operations support two or three dimensions and compute dask arrays first;
 `zonal_stats` also supports cubes with any number of dimensions. Pixels masked

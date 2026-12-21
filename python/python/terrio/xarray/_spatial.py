@@ -224,10 +224,10 @@ def get_data_var_message(obj: Any) -> str:
     Returns:
         str: The message part, or an empty string.
     """
-    try:
-        return f" Data variable: {obj.name}" if obj.name else ""
-    except AttributeError:
-        return ""
+    # A Dataset's `name` is its variable of that name, if any.
+    if isinstance(obj, xarray.DataArray) and obj.name:
+        return f" Data variable: {obj.name}"
+    return ""
 
 
 def get_spatial_dims(obj: xarray.Dataset, *, var: Hashable) -> tuple[Hashable, Hashable]:
