@@ -66,7 +66,7 @@
     } else if (!is.null(x$path) && nzchar(x$path)) {
       # Core opens subdataset strings such as ZARR:"store.zarr":/arr, which file.exists() misses.
       h <- tryCatch(TrVect$open_path(x$path, olyr, bb, sk, mf), error = function(e) {
-        stop(sprintf("Can't reopen this vector's source '%s' after `readRDS()`: %s", x$path, conditionMessage(e)), call. = FALSE)
+        stop(sprintf("Can't reopen this vector's source '%s' after `readRDS()`: %s", .redact_url_query(x$path), conditionMessage(e)), call. = FALSE)
       })
     } else {
       stop(
@@ -125,8 +125,9 @@
 #' strings, or converts `sf`, `nanoarrow_array_stream`, and coordinate `data.frame`
 #' objects.
 #'
-#' @param x A file path, remote URL, WKT/GeoJSON text string, `raw` byte
-#'   vector, `data.frame` / `matrix` of `(x, y)` coordinates, `sf`/`sfc`,
+#' @param x A file path, remote URL (on native builds with the `remote`
+#'   feature enabled), WKT/GeoJSON text string, `raw` byte vector,
+#'   `data.frame` / `matrix` of `(x, y)` coordinates, `sf`/`sfc`,
 #'   'wk' vector (`wk::wkb()`, `wk::wkt()`, `wk::xy()`, ...),
 #'   `nanoarrow_array_stream`, or `SpatVector`.
 #' @param layer Optional layer name for multi-layer containers (`GeoPackage`,
@@ -185,10 +186,10 @@ tr_vector <- function(
   if (!is.numeric(max_features) || length(max_features) != 1L || is.na(max_features) || max_features < -1 || max_features != floor(max_features)) {
     stop("`max_features` must be `-1L` (all) or a non-negative integer.", call. = FALSE)
   }
-  # Only file paths, remote URLs and raw bytes are read with a filter; refuse it elsewhere rather than drop it.
   if (is.character(x) && length(x) == 1L && is.null(attrs) && (is.na(x[1L]) || !nzchar(trimws(x[1L])))) {
     stop("`x` must be a non-empty file path, URL, or geometry string.", call. = FALSE)
   }
+  # Only file paths, remote URLs and raw bytes are read with a filter; refuse it elsewhere rather than drop it.
   is_wk <- inherits(x, c("wk_vctr", "wk_rcrd"))
   is_single_dataset_str <- is.character(x) && length(x) == 1L && !is.na(x[1L]) &&
     is.null(attrs) && (file.exists(x[1L]) || !isTRUE(tr_is_geometry_text_impl(x[1L])))
@@ -269,7 +270,7 @@ tr_vector <- function(
     }
     src <- x[1L]
     trimmed <- trimws(src)
-    is_inline_geom <- !file.exists(src) && !is.na(src) && isTRUE(tr_is_geometry_text_impl(src))
+    is_inline_geom <- !is.na(src) && isTRUE(tr_is_geometry_text_impl(src))
     if (is_inline_geom) {
       lname <- if (nzchar(layer)) layer else "geometry"
       h <- TrVect$from_text(trimmed, lname, as.character(crs)[1L])
@@ -405,7 +406,8 @@ tr_vector <- function(
 #' Lists the layer names of a vector file or `terrio_vect`, as Python's
 #' `terrio.list_layers()` does.
 #'
-#' @param x A file path, remote URL, or `terrio_vect`.
+#' @param x A file path, remote URL (on native builds with the `remote`
+#'   feature enabled), or `terrio_vect`.
 #' @return A character vector of layer names.
 #' @export
 #' @examples

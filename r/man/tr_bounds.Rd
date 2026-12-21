@@ -24,7 +24,8 @@ tr_info(x, stats = FALSE)
 \arguments{
 \item{x}{A \code{terrio_rast} or \code{terrio_vect} (\code{tr_res()} and \code{tr_overviews()}:
 a \code{terrio_rast}). \code{tr_info()} also takes a \code{terrio_mdim},
-\code{terrio_mdim_array}, file path, or remote URL, and \code{tr_crs()} a CRS string.}
+\code{terrio_mdim_array}, file path, or remote URL (on native builds with the
+\code{remote} feature enabled), and \code{tr_crs()} a CRS string.}
 
 \item{crs}{Replacement CRS string (\code{"EPSG:XXXX"}, WKT, PROJ, or \code{""});
 \code{tr_assign_crs()} returns \code{x} with that CRS assigned.}

@@ -17,7 +17,8 @@ tr_vector(
 )
 }
 \arguments{
-\item{x}{A file path, remote URL, WKT/GeoJSON text string, \code{raw} byte
+\item{x}{A file path, remote URL (on native builds with the \code{remote}
+feature enabled), WKT/GeoJSON text string, \code{raw} byte
 vector, \code{data.frame} / \code{matrix} of \verb{(x, y)} coordinates, \code{sf}/\code{sfc},
 'wk' vector (\code{wk::wkb()}, \code{wk::wkt()}, \code{wk::xy()}, ...),
 \code{nanoarrow_array_stream}, or \code{SpatVector}.}

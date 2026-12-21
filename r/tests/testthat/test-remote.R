@@ -249,4 +249,17 @@ test_that("remote HTTP range reads, cache/options, and RDS rehydration work acro
   expect_error(tr_get_path_specific_option("http://example.com", NA_character_), "key")
   expect_error(tr_clear_path_specific_options(""), "prefix")
   expect_error(tr_vector(fgb_url, crs = "EPSG:4326"), "carry their own")
+
+  # Signed URL query redaction in stats and readRDS() reopen error diagnostics
+  r_signed <- tr_raster(paste0(cog_url, "?sig=SECRET_TOKEN_XYZ"), lazy = TRUE)
+  expect_false(any(grepl("SECRET_TOKEN_XYZ", names(tr_network_stats()$files), fixed = TRUE)))
+  rds_signed <- tempfile(fileext = ".rds")
+  on.exit(unlink(rds_signed), add = TRUE)
+  saveRDS(r_signed, rds_signed)
+  unlink(cog_file)
+  tr_clear_http_cache()
+  r_dead <- readRDS(rds_signed)
+  err_msg <- tryCatch({ dim(r_dead); "" }, error = conditionMessage)
+  expect_match(err_msg, "\\?<redacted>")
+  expect_false(grepl("SECRET_TOKEN_XYZ", err_msg, fixed = TRUE))
 })

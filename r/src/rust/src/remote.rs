@@ -3,9 +3,11 @@
 
 //! HTTP network statistics, `/vsicurl/` cache, and prefix-scoped HTTP options.
 
-use savvy::{OwnedListSexp, OwnedRealSexp, OwnedStringSexp, Sexp, savvy};
-
 #[cfg(any(all(feature = "remote", not(target_family = "wasm")), target_family = "wasm"))]
+use savvy::{OwnedListSexp, OwnedRealSexp, OwnedStringSexp};
+use savvy::{Sexp, savvy};
+
+#[cfg(all(feature = "remote", not(target_family = "wasm")))]
 fn stats_entry_sexp(requests: u64, bytes: u64, sent_bytes: u64) -> savvy::Result<OwnedListSexp> {
     let mut out = OwnedListSexp::new(3, true)?;
     let mut rc = OwnedRealSexp::new(1)?;

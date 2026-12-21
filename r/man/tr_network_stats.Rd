@@ -42,9 +42,9 @@ Inspects and resets process-wide HTTP range-request statistics, clears the
 \code{/vsicurl/} HTTP cache, and manages prefix-scoped HTTP options (such as
 \code{GDAL_HTTP_HEADERS}), matching Python's \code{network_stats()},
 \code{reset_network_stats()}, \code{clear_http_cache()}, and
-\code{set_path_specific_option()}. \code{GDAL_HTTP_HEADERS} bound via
-\code{tr_set_path_specific_option()} is sent only to matching prefixes and never
-forwarded across cross-host redirects.
+\code{set_path_specific_option()}. \code{GDAL_HTTP_HEADERS} bound via \code{tr_set_path_specific_option()} is
+resolved against the initial request URL or \code{/vsi*} name, retained across
+same-origin redirects, and stripped on cross-origin redirects.
 }
 \examples{
 tr_reset_network_stats()

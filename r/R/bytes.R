@@ -159,9 +159,9 @@ tr_to_bytes <- function(
 #' GeoTIFF (COG) layout rules under the `"rio-cogeo"` (default) or `"gdal"`
 #' validation profile without decoding full pixel arrays.
 #'
-#' @param x A local file path, remote URL (on native builds), or a `raw` byte
-#'   vector. Passing a `terrio_rast` is an error, matching Python's
-#'   `terrio.validate_cog()`.
+#' @param x A local file path, remote URL (on native builds with the `remote`
+#'   feature enabled), or a `raw` byte vector. Passing a `terrio_rast` is an
+#'   error, matching Python's `terrio.validate_cog()`.
 #' @param strict Logical; treat missing-overview warnings as errors
 #'   (`FALSE` default).
 #' @param profile Validation profile: `"rio-cogeo"` (default) or `"gdal"`.

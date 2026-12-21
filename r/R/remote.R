@@ -1,6 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
 # SPDX-License-Identifier: MIT
 
+.redact_url_query <- function(path) {
+  if (is.character(path) && length(path) == 1L && !is.na(path) && grepl("\\?", path)) {
+    sub("\\?.*$", "?<redacted>", path)
+  } else {
+    path
+  }
+}
+
 .check_remote_nonempty_str <- function(val, arg_name, allow_whitespace_only = FALSE) {
   ok <- is.character(val) && length(val) == 1L && !is.na(val) &&
     if (allow_whitespace_only) nzchar(val) else nzchar(trimws(val))
@@ -17,8 +25,9 @@
 #' `GDAL_HTTP_HEADERS`), matching Python's `network_stats()`,
 #' `reset_network_stats()`, `clear_http_cache()`, and
 #' `set_path_specific_option()`. `GDAL_HTTP_HEADERS` bound via
-#' `tr_set_path_specific_option()` is sent only to matching prefixes and never
-#' forwarded across cross-host redirects.
+#' `tr_set_path_specific_option()` is resolved against the initial request URL
+#' or `/vsi*` name, retained across same-origin redirects, and stripped on
+#' cross-origin redirects.
 #'
 #' @param prefix URL or path prefix.
 #' @param path URL or path to query.
