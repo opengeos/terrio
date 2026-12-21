@@ -630,7 +630,7 @@ fn write_request_with(
             && !discovered
             && matches!(status, 301 | 307 | 400)
             && let Some(r) = header("x-amz-bucket-region")
-            && s3::valid_region(&r)
+            && s3::usable_region(&r)
             && region.as_deref() != Some(r.as_str())
             && !super::cancelled()
         {
@@ -1457,7 +1457,13 @@ mod tests {
 
     /// Answers one request with 200: its request line's path, its headers (names in lower case)
     /// and its body.
-    fn signed_reply(mut stream: TcpStream) -> (String, Vec<(String, String)>, Vec<u8>) {
+    fn signed_reply(stream: TcpStream) -> (String, Vec<(String, String)>, Vec<u8>) {
+        answer_with(stream, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+
+    /// Answers one request with `response`: its request line's path, its headers (names in lower
+    /// case) and its body.
+    fn answer_with(mut stream: TcpStream, response: &str) -> (String, Vec<(String, String)>, Vec<u8>) {
         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         let (mut length, mut headers, mut line) = (0, Vec::new(), String::new());
@@ -1476,8 +1482,36 @@ mod tests {
         }
         let mut body = vec![0; length];
         reader.read_exact(&mut body).unwrap();
-        write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        stream.write_all(response.as_bytes()).unwrap();
         (path, headers, body)
+    }
+
+    /// A write to an S3-compatible endpoint (`AWS_S3_ENDPOINT`) follows the region its server names,
+    /// as a read does: such servers name their regions freely (`RegionOne`, `my_region`), and the
+    /// write is signed again for it.
+    #[test]
+    fn a_write_to_an_s3_endpoint_follows_the_region_its_server_names() {
+        let creds = Credentials { access_key_id: "TESTKEY".into(), secret_access_key: "secret".into(), session_token: None };
+        for region in ["fr-par", "RegionOne", "my_region"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let named =
+                format!("HTTP/1.1 400 Bad Request\r\nx-amz-bucket-region: {region}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let server = std::thread::spawn(move || {
+                let first = answer_with(listener.accept().unwrap().0, &named);
+                (first, signed_reply(listener.accept().unwrap().0))
+            });
+            let remote = Remote::S3(S3Object { bucket: "bucket".into(), key: "key".into() });
+            let options = [("AWS_S3_ENDPOINT", endpoint.as_str()), ("AWS_VIRTUAL_HOSTING", "FALSE"), ("AWS_HTTPS", "NO")];
+            let sent = crate::config::with_options(&options, || {
+                write_request_with("PUT", &remote, "", &[], Payload::Bytes(vec![7; 10]), Accept::Success, (Some(creds.clone()), None), &[])
+            });
+            assert!(sent.as_ref().is_ok(), "{region}: {:?}", sent.err());
+            let (_, (_, headers, body)) = server.join().unwrap();
+            let authorization = headers.iter().find(|(k, _)| k == "authorization").map(|(_, v)| v.clone()).unwrap();
+            assert!(authorization.contains(&format!("/{region}/s3/aws4_request")), "{region}: {authorization}");
+            assert_eq!(body, vec![7; 10], "{region}");
+        }
     }
 
     /// A write whose parallel work is cancelled is still answered within the grace it is given, and
