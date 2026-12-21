@@ -58,7 +58,7 @@ or reopen it with \code{\link{tr_vector}} before calling \code{saveRDS()}).
 \description{
 Extracts contour lines, or with \code{polygons = TRUE} filled contour polygons
 between consecutive levels, from a \code{terrio_rast} band using marching squares
-(\code{terrio::ops::contour}, matching \code{gdal_contour}).
+(\code{terrio::ops::contour}, matching \code{gdal_contour} in GDAL 3.13.3).
 }
 \examples{
 m <- outer(seq(-2, 2, length.out = 16), seq(-2, 2, length.out = 16),

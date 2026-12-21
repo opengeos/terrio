@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 //! GDAL 3.13.3 conformance geospatial operations (`warp`, `crop`, `project_xy`,
-//! `zonal`, `dem`).
+//! `zonal`, `dem`, `contour`, `rasterize`).
 
 use savvy::{IntegerSexp, NotAvailableValue, OwnedListSexp, OwnedRealSexp, RealSexp, Sexp, StringSexp, savvy};
 use terrio::{
@@ -388,8 +388,12 @@ pub fn tr_rasterize_impl(
         return Err(savvy::Error::new("`size` must have length 2"));
     };
 
+    let assign_srs = parse_srs_opt(crs)?;
     let grid = match like {
-        Some(r) => Some(Grid::like(&r.materialize_dataset()?)),
+        Some(r) => {
+            let (geo_transform, cols, rows, template_crs) = r.grid_metadata()?;
+            Some(Grid { geo_transform, cols, rows, crs: assign_srs.clone().unwrap_or(template_crs) })
+        }
         None => None,
     };
 
@@ -398,6 +402,21 @@ pub fn tr_rasterize_impl(
     } else {
         Some(DataType::from_str(datatype).ok_or_else(|| savvy::Error::new(format!("unknown data type '{datatype}'")))?)
     };
+
+    let init_values: Vec<f64> = init.iter().copied().collect();
+    let bg_ds = background.map(TrRast::materialize_dataset).transpose()?;
+    let target_dtype = match &bg_ds {
+        Some(ds) => ds.raster.data_type,
+        None => data_type.unwrap_or(DataType::F64),
+    };
+    if !matches!(target_dtype, DataType::F32 | DataType::F64) {
+        if burn_values.iter().any(|v| v.is_nan()) {
+            return Err(savvy::Error::new("`burn` cannot contain `NaN` for an integer datatype"));
+        }
+        if bg_ds.is_none() && init_values.iter().any(|v| v.is_nan()) {
+            return Err(savvy::Error::new("`init` cannot contain `NaN` for an integer datatype"));
+        }
+    }
 
     let opts = RasterizeOptions {
         burn_values,
@@ -409,17 +428,17 @@ pub fn tr_rasterize_impl(
         target_aligned: target_aligned_pixels,
         grid,
         data_type,
-        init: init.iter().copied().collect(),
+        init: init_values,
         nodata: opt_scalar_f64(nodata, "nodata")?,
         all_touched,
         merge: if add { MergeAlg::Add } else { MergeAlg::Replace },
-        assign_srs: parse_srs_opt(crs)?,
+        assign_srs,
     };
 
     let layer = v.active_layer()?.clone();
     let layers = std::slice::from_ref(&layer);
-    let out = match background {
-        Some(bg) => rasterize_on(&bg.materialize_dataset()?, layers, &opts).map_err(to_err)?,
+    let out = match &bg_ds {
+        Some(bg) => rasterize_on(bg, layers, &opts).map_err(to_err)?,
         None => rasterize(layers, &opts).map_err(to_err)?,
     };
     Ok(TrRast::from_dataset(out))

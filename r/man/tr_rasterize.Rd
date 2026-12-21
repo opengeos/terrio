@@ -35,18 +35,21 @@ tr_rasterize(
 \item{res}{Output pixel size: one positive number or named \code{c(x = , y = )}.}
 
 \item{size}{Output grid size in pixels, named \code{c(width = , height = )} (one
-entry may be \code{0L} to preserve aspect ratio).}
+entry may be \code{0L} to derive it from the input layer's aspect ratio, as
+\code{gdal_rasterize -ts} does in GDAL 3.13.3, even when \code{ext} is supplied).}
 
 \item{ext}{Output extent: named \code{c(xmin = , ymin = , xmax = , ymax = )},
 \code{terra::ext()}, \code{sf::st_bbox()}, \code{terrio_bounds}, \code{terrio_rast}, or
-\code{terrio_vect}. An \code{sf::st_bbox()}'s own CRS is not used.}
+\code{terrio_vect}. An \code{sf::st_bbox()} in another CRS than the output grid is
+an error.}
 
 \item{target_aligned_pixels}{Logical; align \code{ext} to multiples of \code{res}.}
 
 \item{like}{Optional template \code{terrio_rast} or path supplying grid and CRS.}
 
 \item{background}{Optional \code{terrio_rast} or path copied as the base raster
-before burning.}
+before burning. Cannot be combined with \code{like}, \code{res}, \code{size}, \code{ext},
+\code{target_aligned_pixels}, \code{datatype}, \code{init}, \code{nodata}, or \code{crs}.}
 
 \item{datatype}{Optional output pixel type (e.g. \code{"Byte"}, \code{"Int32"},
 \code{"Float32"}, \code{"Float64"}).}
@@ -69,7 +72,7 @@ or reopen it with \code{\link{tr_raster}} before calling \code{saveRDS()}).
 }
 \description{
 Rasterizes the active layer of \code{x} into a \code{terrio_rast} (\code{terrio::ops::rasterize},
-matching \code{gdal_rasterize}).
+matching \code{gdal_rasterize} in GDAL 3.13.3).
 }
 \examples{
 poly <- tr_vector("POLYGON ((2 2, 8 2, 8 8, 2 8, 2 2))", crs = "EPSG:4326")

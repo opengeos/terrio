@@ -359,7 +359,7 @@ tr_dem <- function(
 #'
 #' Extracts contour lines, or with `polygons = TRUE` filled contour polygons
 #' between consecutive levels, from a `terrio_rast` band using marching squares
-#' (`terrio::ops::contour`, matching `gdal_contour`).
+#' (`terrio::ops::contour`, matching `gdal_contour` in GDAL 3.13.3).
 #'
 #' @param x A `terrio_rast` or raster file path.
 #' @param band 1-based band index (default `1L`).
@@ -404,7 +404,8 @@ tr_contour <- function(
   if (!inherits(x, "terrio_rast")) {
     x <- tr_raster(x)
   }
-  if (!is.numeric(band) || length(band) != 1L || is.na(band) || band < 1L) {
+  if (!is.numeric(band) || length(band) != 1L || !is.finite(band) || band < 1 ||
+      band != floor(band) || band > .Machine$integer.max) {
     stop("`band` must be a 1-based integer >= 1.", call. = FALSE)
   }
   if (!is.numeric(offset) || length(offset) != 1L || !is.finite(offset)) {
@@ -426,7 +427,13 @@ tr_contour <- function(
   min_field_name <- .scalar_str(min_field_name, "min_field_name")
   max_field_name <- .scalar_str(max_field_name, "max_field_name")
   layer_name <- .scalar_str(layer_name, "layer_name")
-  lv_vec <- if (is.null(levels)) character() else as.character(levels)
+  lv_vec <- if (is.null(levels)) {
+    character()
+  } else if (is.numeric(levels)) {
+    sprintf("%.17g", as.double(levels))
+  } else {
+    as.character(levels)
+  }
   h <- .with_rast_io(x, function(rh) {
     tr_contour_impl(
       rh,
@@ -451,7 +458,7 @@ tr_contour <- function(
 #' Burn Vector Geometries into a Raster
 #'
 #' Rasterizes the active layer of `x` into a `terrio_rast` (`terrio::ops::rasterize`,
-#' matching `gdal_rasterize`).
+#' matching `gdal_rasterize` in GDAL 3.13.3).
 #'
 #' @param x A `terrio_vect`, or an object accepted by [tr_vector()].
 #' @param burn Numeric value(s) to burn (a single number or one per output band).
@@ -459,14 +466,17 @@ tr_contour <- function(
 #' @param where Optional OGR SQL `WHERE` filter selecting features to burn.
 #' @param res Output pixel size: one positive number or named `c(x = , y = )`.
 #' @param size Output grid size in pixels, named `c(width = , height = )` (one
-#'   entry may be `0L` to preserve aspect ratio).
+#'   entry may be `0L` to derive it from the input layer's aspect ratio, as
+#'   `gdal_rasterize -ts` does in GDAL 3.13.3, even when `ext` is supplied).
 #' @param ext Output extent: named `c(xmin = , ymin = , xmax = , ymax = )`,
 #'   `terra::ext()`, `sf::st_bbox()`, `terrio_bounds`, `terrio_rast`, or
-#'   `terrio_vect`. An `sf::st_bbox()`'s own CRS is not used.
+#'   `terrio_vect`. An `sf::st_bbox()` in another CRS than the output grid is
+#'   an error.
 #' @param target_aligned_pixels Logical; align `ext` to multiples of `res`.
 #' @param like Optional template `terrio_rast` or path supplying grid and CRS.
 #' @param background Optional `terrio_rast` or path copied as the base raster
-#'   before burning.
+#'   before burning. Cannot be combined with `like`, `res`, `size`, `ext`,
+#'   `target_aligned_pixels`, `datatype`, `init`, `nodata`, or `crs`.
 #' @param datatype Optional output pixel type (e.g. `"Byte"`, `"Int32"`,
 #'   `"Float32"`, `"Float64"`).
 #' @param init Optional initial pixel value(s) before burning.
@@ -506,6 +516,9 @@ tr_rasterize <- function(
   if (!is.null(res) && !is.null(size)) {
     stop("Specify either `res` or `size`, not both.", call. = FALSE)
   }
+  if (!is.null(like) && !is.null(background)) {
+    stop("Specify either `like` or `background`, not both.", call. = FALSE)
+  }
   if (!is.null(burn) && (!is.numeric(burn) || length(burn) < 1L || any(.is_na_only(burn)))) {
     stop("`burn` must be numeric without `NA`.", call. = FALSE)
   }
@@ -531,7 +544,8 @@ tr_rasterize <- function(
     integer()
   } else {
     sz_pair <- .named_pair(size, c("width", "height"), "size")
-    if (!is.numeric(sz_pair) || !all(is.finite(sz_pair)) || any(sz_pair < 0)) {
+    if (!is.numeric(sz_pair) || !all(is.finite(sz_pair)) || any(sz_pair < 0) ||
+        any(sz_pair != floor(sz_pair)) || any(sz_pair > .Machine$integer.max)) {
       stop("`size` must contain finite non-negative integers.", call. = FALSE)
     }
     as.integer(sz_pair)
@@ -542,6 +556,18 @@ tr_rasterize <- function(
   }
   if (!is.null(background) && !inherits(background, "terrio_rast")) {
     background <- tr_raster(background)
+  }
+  if (!is.null(ext) && inherits(ext, "bbox")) {
+    out_crs <- if (nzchar(crs_str)) {
+      crs_str
+    } else if (!is.null(like)) {
+      tr_crs(like)$wkt
+    } else if (!is.null(background)) {
+      tr_crs(background)$wkt
+    } else {
+      tr_crs(x)$wkt
+    }
+    .check_bbox_crs_str(ext, out_crs)
   }
 
   run_with_bg <- function(like_h) {
