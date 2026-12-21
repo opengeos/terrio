@@ -3218,20 +3218,18 @@ impl GeoTiffWriter {
             crate::dataset::ensure_writable_location(path)?;
             let existed = std::path::Path::new(path).exists();
             // Over a file, the rows go to a temporary file beside it, so that a write that fails
-            // leaves it (see `stage_existing`). `finish` then removes the old file's `.aux.xml`, so
-            // `SPARSE_OK` is checked against no sidecar; written in place, against the one there,
-            // which the folder may refuse to remove.
+            // leaves it (see `stage_existing`). `SPARSE_OK` is still checked against the sidecar
+            // beside `path`, though `finish` removes it: the removal may fail.
             let staged = crate::drivers::gtiff_update::stage_existing(path)?;
-            let sidecar: Option<&[Option<f64>]> = staged.is_some().then_some(&[]);
             let writer = match staged.as_ref().and_then(|s| s.path().to_str()) {
                 Some(temporary) => {
                     let mut options = options.clone();
                     if !options.creation_options.iter().any(|(k, _)| k.eq_ignore_ascii_case("@FINAL_PATH")) {
                         options.creation_options.push(("@FINAL_PATH".into(), path.into()));
                     }
-                    Self::create_with_sidecar(temporary, header, &options, sidecar)?
+                    Self::create_with_sidecar(temporary, header, &options, None)?
                 }
-                None => Self::create_with_sidecar(path, header, options, sidecar)?,
+                None => Self::create_with_sidecar(path, header, options, None)?,
             };
             // Resolved now: the working directory may change before `finish` (not canonicalized, so a
             // symlink's own sidecar is the one removed).
@@ -3376,11 +3374,10 @@ impl GeoTiffWriter {
     /// the new file would not get, in a folder that refuses new files, or empty, is written in place.
     ///
     /// A file written over another also removes the `.aux.xml` sidecar of the file it replaces
-    /// (as GDAL and [`crate::write_raster_dataset`] do: its nodata, scale and offset, statistics
-    /// and metadata describe the old file), once the new file is in place, so that a write that
-    /// fails leaves both. The `.msk` sidecar goes too, unless
-    /// [`crate::RasterWriteOptions::keep_mask_sidecar`] is set: it would mask the new file's
-    /// pixels. A sidecar beside no file is kept.
+    /// (as GDAL does: its nodata, scale and offset, statistics and metadata describe the old
+    /// file), once the new file is in place, so that a write that fails leaves both. The `.msk`
+    /// sidecar goes too, unless [`crate::RasterWriteOptions::keep_mask_sidecar`] is set: it would
+    /// mask the new file's pixels. A sidecar beside no file is kept.
     pub fn finish(self) -> Result<()> {
         match self.inner {
             RowWriter::Tiff(t) => (*t).finish()?,
@@ -11230,10 +11227,11 @@ following conditions:
     }
 
     /// Catches blocks left out that the file's `.aux.xml` would read as another nodata, where the
-    /// writer keeps that sidecar (`write_raster`, and `GeoTiffWriter` beside no file, unlike
-    /// `write_raster_dataset`): a band's nodata there (band 2's alone), compared bit for bit
-    /// (-0 against the file's 0), or the sidecar's dataset nodata for a file without one. Every
-    /// block is then written, with a warning; under a sidecar that agrees, blocks are left out.
+    /// writer keeps that sidecar (`write_raster`, and `GeoTiffWriter` beside no file) or may fail to
+    /// remove it (`GeoTiffWriter` over a file), unlike `write_raster_dataset`: a band's nodata there
+    /// (band 2's alone), compared bit for bit (-0 against the file's 0), or the sidecar's dataset
+    /// nodata for a file without one. Every block is then written, with a warning; under a sidecar
+    /// that agrees, blocks are left out.
     #[test]
     fn sparse_ok_writes_every_block_that_a_sidecar_would_read_otherwise() {
         let dir = tempfile::tempdir().unwrap();
@@ -11264,8 +11262,6 @@ following conditions:
             std::fs::write(dir.path().join("out.tif.aux.xml"), format!("<PAMDataset>{sidecar}</PAMDataset>")).unwrap();
             let _ = crate::warnings::take();
             if rows {
-                // The row writer removes the sidecar of a file it replaces: this one is beside no file.
-                let _ = std::fs::remove_file(&path);
                 let header = crate::RasterDataset::new(raster.clone(), nodata.is_some());
                 let mut w = GeoTiffWriter::create(path.to_str().unwrap(), &header, &options).unwrap();
                 w.write_rows(&raster.data, 32, None).unwrap();
@@ -11279,7 +11275,7 @@ following conditions:
             assert_eq!(tables.counts.iter().filter(|n| **n > 0).count(), stored, "{sidecar}");
             assert_eq!(warned.len(), usize::from(stored > 0), "{sidecar}: {warned:?}");
         }
-        // Over a file, the writer removes its sidecar, which is then no reason to write a block.
+        // Over a file, the writer removes the sidecar at the end, which may fail: the blocks are written.
         let cfg = crate::raster::RasterConfig { cols: 32, rows: 32, bands: 2, data_type: DataType::U16, nodata: 7.0, ..Default::default() };
         let raster = Raster::from_data_native(cfg, RasterData::U16(vec![7; 2 * 32 * 32])).unwrap();
         let aux = dir.path().join("out.tif.aux.xml");
@@ -11291,8 +11287,8 @@ following conditions:
         w.finish().unwrap();
         let mut dec = tiff::decoder::Decoder::new(std::fs::File::open(&path).unwrap()).unwrap();
         let tables = crate::geotiff::ChunkTables::read(&mut dec).unwrap();
-        assert_eq!(tables.counts.iter().filter(|n| **n > 0).count(), 0);
-        assert_eq!(crate::warnings::take(), Vec::<String>::new());
+        assert_eq!(tables.counts.iter().filter(|n| **n > 0).count(), 4);
+        assert_eq!(crate::warnings::take().len(), 1);
         assert!(!aux.exists());
         // In a folder that refuses new files the file is written in place and its sidecar stays: the
         // blocks it would read otherwise are written. As root, the folder does not refuse them.
