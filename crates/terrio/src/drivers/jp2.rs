@@ -52,13 +52,7 @@ impl EncodingOptions {
         let get = |key: &str| options.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
         let reversible = get("REVERSIBLE")
             .map(|value| {
-                if ["YES", "TRUE", "ON", "1"].iter().any(|v| value.eq_ignore_ascii_case(v)) {
-                    Ok(true)
-                } else if ["NO", "FALSE", "OFF", "0"].iter().any(|v| value.eq_ignore_ascii_case(v)) {
-                    Ok(false)
-                } else {
-                    Err(Error::InvalidArgument(format!("REVERSIBLE={value} is not a legal value.")))
-                }
+                crate::config::parse_bool(value).ok_or_else(|| Error::InvalidArgument(format!("REVERSIBLE={value} is not a legal value.")))
             })
             .transpose()?;
         let qualities = match get("QUALITY") {
@@ -785,10 +779,7 @@ fn metadata_box(items: &[(String, String)], creation_options: &[(String, String)
 /// `off` and `0` by the "JP2 WRITE_METADATA values that write the box" case of
 /// `scripts/compare_pam_metadata_with_gdal.py`).
 fn writes_metadata_box(creation_options: &[(String, String)]) -> bool {
-    creation_options
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("WRITE_METADATA"))
-        .is_some_and(|(_, v)| !["NO", "FALSE", "OFF", "0"].iter().any(|n| v.eq_ignore_ascii_case(n)))
+    creation_options.iter().find(|(k, _)| k.eq_ignore_ascii_case("WRITE_METADATA")).is_some_and(|(_, v)| crate::config::test_bool(v))
 }
 
 /// The index of the alpha component, from the channel definition box (`jp2h/cdef`).
@@ -2083,6 +2074,30 @@ mod tests {
         assert!(!writes_metadata_box(&options("off")) && !writes_metadata_box(&[]));
         // GDAL 3.12.1 writes the box for `WRITE_METADATA=` too.
         assert!(writes_metadata_box(&options("")));
+    }
+
+    /// `REVERSIBLE` and `WRITE_METADATA` read GDAL's boolean words without regard to case and
+    /// without trimming: an unknown, empty or padded `REVERSIBLE` is refused, and the same values
+    /// of `WRITE_METADATA` write the box (only `NO`, `FALSE`, `OFF` and `0` do not).
+    #[test]
+    fn boolean_options_read_gdal_words_untrimmed() {
+        let one = |key: &str, v: &str| vec![(key.to_string(), v.to_string())];
+        for v in ["YES", "true", "On", "1"] {
+            assert!(EncodingOptions::from_creation_options(&one("reversible", v)).unwrap().reversible, "{v}");
+            assert!(writes_metadata_box(&one("WRITE_METADATA", v)), "{v}");
+        }
+        for v in ["NO", "false", "Off", "0"] {
+            assert!(!EncodingOptions::from_creation_options(&one("REVERSIBLE", v)).unwrap().reversible, "{v}");
+            assert!(!writes_metadata_box(&one("write_metadata", v)), "{v}");
+        }
+        for v in ["maybe", "", " YES", "NO ", "2"] {
+            let err = EncodingOptions::from_creation_options(&one("REVERSIBLE", v)).unwrap_err().to_string();
+            assert!(err.contains(&format!("REVERSIBLE={v} is not a legal value.")), "{v}: {err}");
+            assert!(writes_metadata_box(&one("WRITE_METADATA", v)), "{v}");
+        }
+        // Missing: reversible by default (lossless), and no metadata box.
+        assert!(EncodingOptions::from_creation_options(&[]).unwrap().reversible);
+        assert!(!writes_metadata_box(&[]));
     }
 
     /// Scanning past the codestream for `xml ` boxes reads nothing more from a file that ends with
