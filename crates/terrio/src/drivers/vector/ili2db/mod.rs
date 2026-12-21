@@ -283,7 +283,7 @@ fn class_table(
     let mut table = names::table(&topic.name, of)?;
     if used.tables.contains(&table) {
         table = names::table_of_model(model, &topic.name, of)?;
-        // A third class gets a number, which `ili2gpkg` does not return from when the name is cut in half.
+        // A third class is numbered unless its name is cut in half, which `ili2gpkg` does not return from.
         if used.tables.contains(&table) {
             if names::needs_half_cut(model.len() + topic.name.len(), &of.to_ascii_lowercase()) {
                 return Err(unsupported(format_args!("a third class whose table name repeats ({of}) and is cut in half")));
@@ -767,6 +767,13 @@ mod tests {
             format!("CLASS {name} = END {name};")
         };
         let refused = import_model("", &format!("TOPIC T = {} {} {} END T;", long("b"), long("c"), long("d")));
+        assert!(refused.err().unwrap().to_string().contains("is cut in half"));
+        // The same with one vowel that is removed and does not leave the name short enough (V10).
+        let vowel = |letter: &str| {
+            let name = format!("Cbdfghjklmapqrstvwxzbcdfghjklmnpqrs{letter}vwxzbcdfghjklmnpqrstvwxzbcdfghjk");
+            format!("CLASS {name} = END {name};")
+        };
+        let refused = import_model("", &format!("TOPIC T = {} {} {} END T;", vowel("b"), vowel("c"), vowel("d")));
         assert!(refused.err().unwrap().to_string().contains("is cut in half"));
         let two = "TOPIC T = CLASS A_B = E : (a, b); END A_B; END T; TOPIC T_A = CLASS B = E : (a, b); END B; END T_A;";
         assert!(import_model("", two).err().unwrap().to_string().contains("two enumerations"));
