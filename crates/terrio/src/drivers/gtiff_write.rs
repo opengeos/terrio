@@ -3122,9 +3122,10 @@ pub struct GeoTiffWriter {
     inner: RowWriter,
     /// The temporary file written in place of an object, which [`Self::finish`] sends.
     remote: Option<crate::vsi::RemoteFile>,
-    /// The path of a local file this writer replaces, whose stale `.msk` sidecar [`Self::finish`]
-    /// removes once the new file is complete.
-    replaces: Option<String>,
+    /// The path of a local file this writer replaces, whose stale `.aux.xml` and `.msk` sidecars
+    /// [`Self::finish`] removes once the new file is complete (the `.msk` one not when the flag is
+    /// set: `RasterWriteOptions::keep_mask_sidecar`). Boxed: the writer is held in an enum.
+    replaces: Option<Box<(String, bool)>>,
     /// The temporary file the rows go to in place of the file this writer replaces, renamed over
     /// it (at the path given) by [`Self::finish`] and removed when the writer is dropped (declared after `inner`, so
     /// that the file is closed first).
@@ -3217,23 +3218,27 @@ impl GeoTiffWriter {
             crate::dataset::ensure_writable_location(path)?;
             let existed = std::path::Path::new(path).exists();
             // Over a file, the rows go to a temporary file beside it, so that a write that fails
-            // leaves it (see `stage_existing`); `SPARSE_OK` is still checked against the sidecar
-            // beside `path`.
+            // leaves it (see `stage_existing`). The old file's `.aux.xml` describes the old file and
+            // is removed by `finish`, so `SPARSE_OK` is checked against no sidecar; one beside no
+            // file is kept, and checked.
             let staged = crate::drivers::gtiff_update::stage_existing(path)?;
+            let sidecar: Option<&[Option<f64>]> = existed.then_some(&[]);
             let writer = match staged.as_ref().and_then(|s| s.path().to_str()) {
                 Some(temporary) => {
                     let mut options = options.clone();
                     if !options.creation_options.iter().any(|(k, _)| k.eq_ignore_ascii_case("@FINAL_PATH")) {
                         options.creation_options.push(("@FINAL_PATH".into(), path.into()));
                     }
-                    Self::create_with_sidecar(temporary, header, &options, None)?
+                    Self::create_with_sidecar(temporary, header, &options, sidecar)?
                 }
-                None => Self::create_with_sidecar(path, header, options, None)?,
+                None => Self::create_with_sidecar(path, header, options, sidecar)?,
             };
             // Resolved now: the working directory may change before `finish` (not canonicalized, so a
             // symlink's own sidecar is the one removed).
-            let replaces = (existed && !options.keep_mask_sidecar)
-                .then(|| std::path::absolute(path).map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned()));
+            let replaces = existed.then(|| {
+                let path = std::path::absolute(path).map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned());
+                Box::new((path, options.keep_mask_sidecar))
+            });
             return Ok(Self { replaces, staged: staged.map(|s| (s, path.to_string())), ..writer });
         };
         let writer = Self::create_with_sidecar(remote.path(), header, options, None)?;
@@ -3370,9 +3375,12 @@ impl GeoTiffWriter {
     /// a write that fails leaves the old file. A file with other hard links, whose owner or group
     /// the new file would not get, in a folder that refuses new files, or empty, is written in place.
     ///
-    /// A file written over another also removes the `.msk` sidecar of the file it replaces (as
-    /// GDAL does), unless [`crate::RasterWriteOptions::keep_mask_sidecar`] is set: it would mask
-    /// the new file's pixels.
+    /// A file written over another also removes the `.aux.xml` sidecar of the file it replaces
+    /// (as GDAL and [`crate::write_raster_dataset`] do: its nodata, scale and offset, statistics
+    /// and metadata describe the old file), once the new file is in place, so that a write that
+    /// fails leaves both. The `.msk` sidecar goes too, unless
+    /// [`crate::RasterWriteOptions::keep_mask_sidecar`] is set: it would mask the new file's
+    /// pixels. A sidecar beside no file is kept.
     pub fn finish(self) -> Result<()> {
         match self.inner {
             RowWriter::Tiff(t) => (*t).finish()?,
@@ -3381,8 +3389,11 @@ impl GeoTiffWriter {
         if let Some((staged, path)) = self.staged {
             crate::drivers::gtiff_update::persist_with_sidecar(staged, &path, None)?;
         }
-        if let Some(path) = &self.replaces {
-            crate::dataset::remove_stale_mask(path);
+        if let Some((path, keep_mask_sidecar)) = self.replaces.as_deref() {
+            let _ = std::fs::remove_file(format!("{path}.aux.xml"));
+            if !keep_mask_sidecar {
+                crate::dataset::remove_stale_mask(path);
+            }
         }
         self.remote.map_or(Ok(()), crate::vsi::RemoteFile::send)
     }
@@ -8563,8 +8574,12 @@ mod tests {
                 assert_eq!(aux.exists(), sidecar, "{driver:?}");
                 write(tif, 7, 8, true);
                 assert_eq!(std::fs::read(tif).unwrap(), new, "{driver:?}, sidecar {sidecar}: finished");
-                assert_eq!(names(d), before, "{driver:?}, sidecar {sidecar}");
-                assert_eq!(aux.exists(), sidecar, "{driver:?}: the sidecar is kept");
+                assert_eq!(
+                    names(d),
+                    before.iter().filter(|n| !n.ends_with(".aux.xml")).cloned().collect::<Vec<_>>(),
+                    "{driver:?}, sidecar {sidecar}"
+                );
+                assert!(!aux.exists(), "{driver:?}: the old file's sidecar is removed");
                 write(tif, 1, 8, true);
             }
             // An empty file is written in place, as a file for no one else is replaced.
@@ -8582,6 +8597,80 @@ mod tests {
                 assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "{driver:?}");
                 assert_eq!(std::fs::read(&target).unwrap(), new, "{driver:?}: a symlink's target, finished");
             }
+        }
+    }
+
+    /// A row writer over a file replaces its `.aux.xml` too, as GDAL and `write_raster_dataset` do
+    /// (its nodata, scale and offset, statistics and metadata describe the old file), once the new
+    /// file is in place: a finished write reads back as one over no file, a dropped one leaves the
+    /// old file and sidecar (staged) or its sidecar (written in place, over a file with another
+    /// hard link), and a sidecar beside no file stays.
+    #[test]
+    #[cfg(unix)]
+    fn a_row_writer_over_a_file_replaces_its_aux_xml() {
+        use crate::formats::RasterDriver;
+        let cfg = crate::raster::RasterConfig { cols: 8, rows: 8, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let mut header =
+            crate::RasterDataset::new(crate::raster::Raster::from_data_native(cfg, RasterData::U8(vec![0; 64])).unwrap(), false);
+        header.raster.data = RasterData::U8(Vec::new());
+        // The new pixels hold 0 and 5, the old sidecar's nodata.
+        let pixels: Vec<u8> = (0..64).map(|v| v % 7).collect();
+        let pam = r#"<PAMDataset><Metadata><MDI key="OLD">yes</MDI></Metadata><PAMRasterBand band="1"><Description>old</Description><NoDataValue>5</NoDataValue><Offset>10</Offset><Scale>2</Scale><Metadata><MDI key="STATISTICS_MEAN">42</MDI></Metadata></PAMRasterBand></PAMDataset>"#;
+        // What a reader gets: nodata, the bands' description, scale, offset and statistics, metadata, pixels.
+        let read = |path: &std::path::Path| {
+            let ds = crate::LazyRaster::open(path.to_str().unwrap()).unwrap().read().unwrap();
+            format!("{:?} {:?} {:?} {:?} {:?}", ds.nodata(), ds.band_nodata, ds.band_metadata, ds.raster.metadata, ds.raster.data)
+        };
+        for driver in [RasterDriver::GTiff, RasterDriver::Cog] {
+            let options = crate::RasterWriteOptions { driver: Some(driver), ..Default::default() };
+            let write = |path: &std::path::Path, pixels: &[u8], finish: bool| {
+                let mut w = GeoTiffWriter::create(path.to_str().unwrap(), &header, &options).unwrap();
+                let rows = if finish { 8 } else { 3 };
+                w.write_rows(&RasterData::U8(pixels[..8 * rows].to_vec()), rows, None).unwrap();
+                if finish {
+                    w.finish().unwrap();
+                }
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let d = dir.path();
+            write(&d.join("fresh.tif"), &pixels, true);
+            let fresh = read(&d.join("fresh.tif"));
+            for aux_there in [false, true] {
+                for in_place in [false, true] {
+                    for finish in [true, false] {
+                        let case = format!("{driver:?}, old sidecar {aux_there}, in place {in_place}, finished {finish}");
+                        let (tif, aux) = (d.join("o.tif"), d.join("o.tif.aux.xml"));
+                        let _ = std::fs::remove_file(&aux);
+                        write(&tif, &[1; 64], true);
+                        // Another hard link: the file is written in place.
+                        let link = d.join("link.tif");
+                        let _ = std::fs::remove_file(&link);
+                        if in_place {
+                            std::fs::hard_link(&tif, &link).unwrap();
+                        }
+                        if aux_there {
+                            std::fs::write(&aux, pam).unwrap();
+                        }
+                        let (old_bytes, old) = (std::fs::read(&tif).unwrap(), read(&tif));
+                        write(&tif, &pixels, finish);
+                        if finish {
+                            assert_eq!(read(&tif), fresh, "{case}");
+                            assert!(!aux.exists(), "{case}");
+                        } else {
+                            assert_eq!(aux.exists(), aux_there, "{case}: kept");
+                            if !in_place {
+                                assert_eq!((std::fs::read(&tif).unwrap(), read(&tif)), (old_bytes, old), "{case}: as it was");
+                            }
+                        }
+                    }
+                }
+            }
+            // A sidecar beside no file stays, and is read, as GDAL does.
+            let (orphan, orphan_aux) = (d.join("orphan.tif"), d.join("orphan.tif.aux.xml"));
+            std::fs::write(&orphan_aux, pam).unwrap();
+            write(&orphan, &pixels, true);
+            assert!(orphan_aux.exists(), "{driver:?}: orphan sidecar");
+            assert_ne!(read(&orphan), fresh, "{driver:?}: orphan sidecar is read");
         }
     }
 
@@ -11141,7 +11230,7 @@ following conditions:
     }
 
     /// Catches blocks left out that the file's `.aux.xml` would read as another nodata, where the
-    /// writer keeps that sidecar (`write_raster`, and `GeoTiffWriter` unlike
+    /// writer keeps that sidecar (`write_raster`, and `GeoTiffWriter` beside no file, unlike
     /// `write_raster_dataset`): a band's nodata there (band 2's alone), compared bit for bit
     /// (-0 against the file's 0), or the sidecar's dataset nodata for a file without one. Every
     /// block is then written, with a warning; under a sidecar that agrees, blocks are left out.
@@ -11175,6 +11264,8 @@ following conditions:
             std::fs::write(dir.path().join("out.tif.aux.xml"), format!("<PAMDataset>{sidecar}</PAMDataset>")).unwrap();
             let _ = crate::warnings::take();
             if rows {
+                // The row writer removes the sidecar of a file it replaces: this one is beside no file.
+                let _ = std::fs::remove_file(&path);
                 let header = crate::RasterDataset::new(raster.clone(), nodata.is_some());
                 let mut w = GeoTiffWriter::create(path.to_str().unwrap(), &header, &options).unwrap();
                 w.write_rows(&raster.data, 32, None).unwrap();
@@ -11188,6 +11279,21 @@ following conditions:
             assert_eq!(tables.counts.iter().filter(|n| **n > 0).count(), stored, "{sidecar}");
             assert_eq!(warned.len(), usize::from(stored > 0), "{sidecar}: {warned:?}");
         }
+        // Over a file, the writer removes its sidecar, which is then no reason to write a block.
+        let cfg = crate::raster::RasterConfig { cols: 32, rows: 32, bands: 2, data_type: DataType::U16, nodata: 7.0, ..Default::default() };
+        let raster = Raster::from_data_native(cfg, RasterData::U16(vec![7; 2 * 32 * 32])).unwrap();
+        let aux = dir.path().join("out.tif.aux.xml");
+        std::fs::write(&aux, format!("<PAMDataset>{}</PAMDataset>", band(2, "9"))).unwrap();
+        assert!(path.exists());
+        let _ = crate::warnings::take();
+        let mut w = GeoTiffWriter::create(path.to_str().unwrap(), &crate::RasterDataset::new(raster.clone(), true), &options).unwrap();
+        w.write_rows(&raster.data, 32, None).unwrap();
+        w.finish().unwrap();
+        let mut dec = tiff::decoder::Decoder::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let tables = crate::geotiff::ChunkTables::read(&mut dec).unwrap();
+        assert_eq!(tables.counts.iter().filter(|n| **n > 0).count(), 0);
+        assert_eq!(crate::warnings::take(), Vec::<String>::new());
+        assert!(!aux.exists());
     }
 
     /// Catches a block left out that reads otherwise than stored: a NaN nodata is written `nan`,
