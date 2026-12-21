@@ -3001,7 +3001,8 @@ Default statistics are `count,min,max,mean,sum,stddev`. Also available: `varianc
 (standard deviation over mean, null when the mean is 0), `median`, `quantile_P` for a
 percentage P from 0 to 100 (`quantile_25`, `quantile_2.5`), `mode` (alias `majority`: the value
 covering most of the zone, ties to the larger value), `minority` (ties to the smaller value),
-`variety` (the number of distinct values) and `frac_V` (the share of the zone's valid pixels,
+`variety` (the number of distinct values), `valid_fraction` (the share of the zone that its valid
+pixels cover, from 0 to 1: see below) and `frac_V` (the share of the zone's valid pixels,
 or of their coverage with `--fractional`, equal to the value V: `frac_41` for a land-cover
 class, 0 when V is absent, as exactextract's `frac`; V is compared exactly, so a Float32
 raster's non-integer value must be given as its Float32 value). Quantiles interpolate linearly between the
@@ -3020,8 +3021,16 @@ boundary rules. `--all-touched` includes every touched pixel. Holes are excluded
 zones are evaluated independently, so a pixel can contribute to multiple zones. Declared nodata
 and non-finite values are excluded; alpha bands and external masks are not applied implicitly.
 With no valid contributing pixels, including null/empty geometries and zones outside the raster,
-`count` and `variety` are 0 and every other statistic is null. Source geometry, Z/M, attributes and CRS remain
+`count`, `variety` and `valid_fraction` are 0 and every other statistic is null. Source geometry, Z/M, attributes and CRS remain
 unchanged by default. All non-null geometries must be polygons or multipolygons.
+
+`valid_fraction` tells how much of a zone the other statistics saw: `count` over the size of the
+whole zone. Nodata pixels and the part of the zone outside the raster are missing from it, so a
+zone half covered by clouds, or cut in half by the raster's edge, gets 0.5. The size of a zone
+inside the raster is its number of pixels (its coverage with `--fractional`), so 1 means that every
+pixel is valid. Across the raster's edge, the pixels outside are counted by the same rule, on the
+raster's grid carried on; a zone whose bounding box holds more than 16,777,216 of them has its area
+in pixels for size.
 
 `--t-srs CRS` reprojects output zones after statistics are computed, so it does not change
 pixel membership or the analytical grid. The input must declare a CRS, and output reprojection

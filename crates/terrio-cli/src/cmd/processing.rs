@@ -381,6 +381,7 @@ pub struct ZonalArgs {
     sources: SampleArgs,
     /// Statistics, comma-separated: count,min,max,mean,sum,stddev,variance,cv,median,
     /// quantile_P (P from 0 to 100, e.g. quantile_25),mode (alias majority),minority,variety,
+    /// valid_fraction (share of the zone covered by valid pixels, 0 to 1),
     /// frac_V (share of the zone equal to the value V, e.g. frac_41),weighted_mean,weighted_sum,weighted_stddev. Uses population standard deviation.
     #[arg(long, value_delimiter = ',', default_value = "count,min,max,mean,sum,stddev")]
     stats: Vec<String>,

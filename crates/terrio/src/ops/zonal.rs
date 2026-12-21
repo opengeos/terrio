@@ -64,10 +64,17 @@ pub enum Statistic {
     /// from 0 to 1: exactextract 0.3.0's `frac` for that value. 0 when the value is absent. Values are
     /// compared exactly: a Float32 raster's non-integer value matches only as its Float32 value.
     Frac(f64),
+    /// Share of the zone that its valid pixels cover, from 0 to 1: their number, or coverage in
+    /// fractional mode, over that of the whole zone. The part of a zone outside the raster is
+    /// not valid. 0 when no valid pixels contribute.
+    ///
+    /// A zone across the raster's edge whose bounding box holds more than 16,777,216 pixels has
+    /// its area in pixels for size, rather than their number.
+    ValidFraction,
 }
 
 impl Statistic {
-    /// Parses count/min/max/mean/sum/stddev/median/variance/cv/mode/minority/variety,
+    /// Parses count/min/max/mean/sum/stddev/median/variance/cv/mode/minority/variety/valid_fraction,
     /// `quantile_P` (P a percentage from 0 to 100, such as `quantile_25` or `quantile_2.5`) or
     /// weighted_mean/weighted_sum/weighted_stddev, or `frac_V` (V a finite pixel value, such as
     /// `frac_41`). Aliases: `majority` (mode), `var`, `coefficient_of_variation`.
@@ -101,6 +108,7 @@ impl Statistic {
             "mode" | "majority" => Self::Mode,
             "minority" => Self::Minority,
             "variety" => Self::Variety,
+            "valid_fraction" => Self::ValidFraction,
             "frac" => return Err(Error::InvalidArgument("frac needs the value: frac_V, such as frac_41".into())),
             _ => return Err(Error::InvalidArgument(format!("unknown zonal statistic '{name}'"))),
         })
@@ -135,6 +143,7 @@ impl Statistic {
             Self::Mode => "mode",
             Self::Minority => "minority",
             Self::Variety => "variety",
+            Self::ValidFraction => "valid_fraction",
             Self::Quantile(_) | Self::Frac(_) => unreachable!(),
         }
         .into()
@@ -610,7 +619,7 @@ pub fn zonal_stats_with(
         }));
     }
     for (grid, zone_index) in &mut grids {
-        *zone_index = Some(index::build(zones, grid, options.all_touched, options.fractional)?);
+        *zone_index = Some(index::build(zones, grid, options)?);
     }
     let fids: Vec<u64> = zones.features.iter().map(|f| f.fid).collect();
     let plan = reduce::Plan::new(&options.stats, options.fractional, &fids);
@@ -870,7 +879,7 @@ impl ZonalReducer {
         check_stats_and_zones(&options.stats, zones)?;
         let Grid { cols, rows, geo_transform, crs } = grid;
         super::sample::check_grid(&geo_transform, cols, rows)?;
-        let index = index::build(zones, &index::GridKey { cols, rows, geo_transform, crs }, options.all_touched, options.fractional)?;
+        let index = index::build(zones, &index::GridKey { cols, rows, geo_transform, crs }, options)?;
         let fids = zones.features.iter().map(|f| f.fid).collect();
         let strip_rows = strip_rows.unwrap_or_else(|| super::strips::small_strip_rows(cols, 1, std::mem::size_of::<f64>(), None));
         let windows = reduce::strip_windows(&index, strip_rows);
