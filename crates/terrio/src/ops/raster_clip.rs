@@ -1,12 +1,14 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
 // SPDX-License-Identifier: MIT
 
-//! The pixel window of a bounding-box clip, as `gdal raster clip --bbox` computes it
-//! (reference: GDAL 3.13.3).
+//! `gdal raster clip` (reference: GDAL 3.13.3): [`clip`], and the pixel window of a bounding-box
+//! clip, as `gdal raster clip --bbox` computes it.
 
+use super::translate::{TranslateOptions, translate};
+use super::warp::{AlphaBand, Cutline, Polygons, WarpOptions, warp};
 use crate::crs::{SpatialRef, Transformer};
-use crate::vector::{Layer, layer_extent};
-use crate::{Error, Result, Window};
+use crate::vector::{Geometry, Layer, layer_extent};
+use crate::{Error, RasterDataset, Result, Window};
 
 /// The window of a north-up `width` x `height` grid with geotransform `gt` that covers `bbox`
 /// (`[xmin, ymin, xmax, ymax]`), rounded to whole pixels: an edge within GDAL's 0.001-pixel
@@ -60,20 +62,165 @@ pub fn bbox_window(gt: &[f64; 6], width: usize, height: usize, bbox: [f64; 4]) -
 pub fn vector_bbox_window(gt: &[f64; 6], width: usize, height: usize, raster_srs: &SpatialRef, layer: &Layer) -> Result<Window> {
     let ext = layer_extent(layer).ok_or_else(|| Error::InvalidArgument("the vector layer has no geometry".to_string()))?;
     let layer_srs = SpatialRef::from_layer(layer);
-    let ext = if !raster_srs.is_unknown() && !layer_srs.is_unknown() && !raster_srs.same_as(&layer_srs) {
-        Transformer::new(&layer_srs, raster_srs)?.transform_bounds_densified(ext, 21)?
-    } else {
-        ext
-    };
+    let ext = bounds_in(ext, &layer_srs, raster_srs)?;
     bbox_window(gt, width, height, [ext.0, ext.1, ext.2, ext.3])
+}
+
+/// `ext` in `to`, densified as GDAL does, when both CRSs are known and differ.
+fn bounds_in(ext: (f64, f64, f64, f64), from: &SpatialRef, to: &SpatialRef) -> Result<(f64, f64, f64, f64)> {
+    if !to.is_unknown() && !from.is_unknown() && !to.same_as(from) {
+        Transformer::new(from, to)?.transform_bounds_densified(ext, 21)
+    } else {
+        Ok(ext)
+    }
+}
+
+/// What [`clip`] keeps of a raster.
+#[derive(Debug, Clone)]
+pub enum ClipExtent {
+    /// A bounding box `[xmin, ymin, xmax, ymax]` in the given CRS, the raster's when `None`
+    /// (`--bbox`, `--bbox-crs`).
+    Bbox([f64; 4], Option<SpatialRef>),
+    /// A polygon or multipolygon, in its own CRS when it has one, else the raster's
+    /// (`--geometry`, `--like`).
+    Region(super::vector_clip::ClipRegion),
+}
+
+/// Options for [`clip`], named after `gdal raster clip`'s.
+#[derive(Debug, Clone)]
+pub struct RasterClipOptions {
+    /// What to keep.
+    pub extent: ClipExtent,
+    /// Clip to the extent's bounding box instead of masking by the polygon (`--only-bbox`).
+    pub only_bbox: bool,
+    /// Let the extent reach beyond the raster (`--allow-bbox-outside-source`); an error otherwise.
+    pub allow_outside: bool,
+    /// Add an alpha band that is 0 outside the polygon (`--add-alpha`).
+    pub add_alpha: bool,
+}
+
+/// Clips a north-up raster as `gdal raster clip` does (reference: GDAL 3.13.3).
+///
+/// A rectangle (a bbox, an `only_bbox` region, or a region that is itself an axis-aligned
+/// rectangle) is a [`translate`] of the window it covers, with the extent's corners transformed
+/// with 21 points per edge. Any other region, and any extent with `add_alpha`, is a [`warp`] at the
+/// source resolution onto the region's envelope snapped to whole pixels (within 0.001 pixel),
+/// with every pixel the region touches kept and the others set to nodata, or to 0 without one.
+///
+/// A bottom-up raster is not supported.
+///
+/// # Errors
+///
+/// [`Error::InvalidArgument`] for a raster without a finite north-up geotransform, a bottom-up
+/// raster, an empty region, or an extent not inside the raster unless `allow_outside`.
+pub fn clip(ds: &RasterDataset, o: &RasterClipOptions) -> Result<RasterDataset> {
+    let invalid = |s: &str| Error::InvalidArgument(s.to_string());
+    let gt = ds.geo_transform();
+    if !gt.iter().all(|v| v.is_finite()) {
+        return Err(invalid("raster clip requires a finite geotransform"));
+    }
+    if gt[2] != 0. || gt[4] != 0. {
+        return Err(invalid("raster clip of a raster whose geotransform has rotation terms is not supported"));
+    }
+    if gt[1] <= 0. || gt[5] > 0. {
+        return Err(invalid("raster clip of a bottom-up raster is not supported"));
+    }
+    let (mut polygons, crs) = match &o.extent {
+        ClipExtent::Bbox(b, crs) => {
+            let r = super::vector_clip::ClipRegion::bbox(*b, crs.clone())?;
+            (region_polygons(&r.geometry), r.crs)
+        }
+        ClipExtent::Region(r) => (region_polygons(&r.geometry), r.crs.clone()),
+    };
+    let mut env = envelope(&polygons).ok_or_else(|| invalid("the clip region has no polygon"))?;
+    if o.only_bbox {
+        polygons = vec![vec![rect_ring(env)]];
+    }
+    let from = crs.clone().unwrap_or_else(|| ds.crs());
+    let ds_crs = ds.crs();
+    let rect = polygons.len() == 1 && polygons[0].len() == 1 && is_rectangle(&polygons[0][0]);
+    if rect && !o.add_alpha {
+        if !o.allow_outside {
+            let e = bounds_in(env, &from, &ds_crs)?;
+            bbox_window(&gt, ds.raster.cols, ds.raster.rows, [e.0, e.1, e.2, e.3])?;
+        }
+        let t = TranslateOptions { proj_win: Some((env.0, env.3, env.2, env.1)), proj_win_srs: crs, ..Default::default() };
+        return translate(ds, &t);
+    }
+    // The envelope in the raster's CRS, from the transformed vertices as GDAL takes it.
+    if !from.is_unknown() && !ds_crs.is_unknown() && !from.same_as(&ds_crs) {
+        let t = Transformer::new(&from, &ds_crs)?;
+        let mut pts: Vec<(f64, f64)> = polygons.iter().flatten().flatten().copied().collect();
+        t.transform_slice(&mut pts)?;
+        env = envelope(&vec![vec![pts]]).ok_or_else(|| invalid("the clip region has no polygon"))?;
+    }
+    let r = ds.raster.extent();
+    if !o.allow_outside && !(r.x_min <= env.0 && r.y_min <= env.1 && env.2 <= r.x_max && env.3 <= r.y_max) {
+        return Err(invalid(
+            "the clip region is partially or totally outside the extent of the raster; allow the extent outside the source to proceed",
+        ));
+    }
+    const EPS: f64 = 1e-3;
+    let (px, py) = (gt[1], -gt[5]);
+    let min_x = gt[0] + ((env.0 - gt[0]) / px + EPS).floor() * px;
+    let max_x = gt[0] + ((env.2 - gt[0]) / px - EPS).ceil() * px;
+    let max_y = gt[3] - ((gt[3] - env.3) / py + EPS).floor() * py;
+    let min_y = gt[3] - ((gt[3] - env.1) / py - EPS).ceil() * py;
+    let w = WarpOptions {
+        extent: Some((min_x, min_y, max_x, max_y)),
+        resolution: Some((px, py)),
+        cutline: Some(Cutline { polygons, srs: crs }),
+        cutline_all_touched: true,
+        dst_alpha: if o.add_alpha { AlphaBand::Last } else { AlphaBand::Auto },
+        ..Default::default()
+    };
+    warp(&[ds], &w)
+}
+
+fn region_polygons(g: &Geometry) -> Polygons {
+    match g {
+        Geometry::Polygon { exterior, interiors } => {
+            vec![
+                std::iter::once(exterior)
+                    .chain(interiors)
+                    .filter(|r| !r.0.is_empty())
+                    .map(|r| r.0.iter().map(|c| (c.x, c.y)).collect())
+                    .collect(),
+            ]
+        }
+        Geometry::MultiPolygon(ps) => {
+            ps.iter().flat_map(|(e, i)| region_polygons(&Geometry::Polygon { exterior: e.clone(), interiors: i.clone() })).collect()
+        }
+        Geometry::GeometryCollection(gs) => gs.iter().flat_map(region_polygons).collect(),
+        _ => vec![],
+    }
+}
+
+fn envelope(polygons: &Polygons) -> Option<(f64, f64, f64, f64)> {
+    let mut it = polygons.iter().flatten().flatten().copied();
+    let (x, y) = it.next()?;
+    Some(it.fold((x, y, x, y), |e, (x, y)| (e.0.min(x), e.1.min(y), e.2.max(x), e.3.max(y))))
+}
+
+fn rect_ring(e: (f64, f64, f64, f64)) -> Vec<(f64, f64)> {
+    vec![(e.0, e.1), (e.2, e.1), (e.2, e.3), (e.0, e.3), (e.0, e.1)]
+}
+
+/// GDAL's `IsRectangle`: a closed ring of four axis-aligned sides.
+fn is_rectangle(r: &[(f64, f64)]) -> bool {
+    r.len() == 5
+        && r[0] == r[4]
+        && ((r[0].0 == r[1].0 && r[1].1 == r[2].1 && r[2].0 == r[3].0 && r[3].1 == r[0].1)
+            || (r[0].1 == r[1].1 && r[1].0 == r[2].0 && r[2].1 == r[3].1 && r[3].0 == r[0].0))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{bbox_window, vector_bbox_window};
-    use crate::Error;
+    use super::{ClipExtent, RasterClipOptions, bbox_window, clip, vector_bbox_window};
     use crate::crs::SpatialRef;
+    use crate::ops::vector_clip::ClipRegion;
     use crate::vector::{Coord, Geometry, Layer};
+    use crate::{DataType, Error, Raster, RasterConfig, RasterDataset};
 
     fn poly_layer(epsg: Option<u32>, pts: &[(f64, f64)]) -> Layer {
         let mut l = Layer::new("p");
@@ -157,5 +304,139 @@ mod tests {
     fn empty_layer_is_invalid_argument() {
         let utm = SpatialRef::from_epsg(32613).unwrap();
         assert!(matches!(vector_bbox_window(&UTM_GT, 1200, 600, &utm, &Layer::new("e")), Err(Error::InvalidArgument(_))));
+    }
+
+    /// 40x30 Byte raster of 10 m pixels on EPSG:32613 from (500000, 4440000), nodata 255; pixel
+    /// `(col, row)` holds `(row * 40 + col) % 200 + 1`. The GDAL 3.13.3 references below clip the
+    /// same raster as a GeoTIFF with `gdal raster clip`.
+    fn utm_raster() -> RasterDataset {
+        let cfg = RasterConfig {
+            cols: 40,
+            rows: 30,
+            bands: 1,
+            x_min: 500000.0,
+            y_min: 4439700.0,
+            cell_size: 10.0,
+            cell_size_y: Some(10.0),
+            nodata: 255.0,
+            data_type: DataType::U8,
+            crs: crate::raster::CrsInfo::from_epsg(32613),
+            metadata: vec![],
+        };
+        let data = (0..1200).map(|i| (i % 200 + 1) as f64).collect();
+        RasterDataset::new(Raster::from_data(cfg, data).unwrap(), true)
+    }
+
+    fn opts(extent: ClipExtent) -> RasterClipOptions {
+        RasterClipOptions { extent, only_bbox: false, allow_outside: false, add_alpha: false }
+    }
+
+    /// `(cols, rows, bands, origin, valid pixels of band 1, sum of band 1)`.
+    fn summary(d: &RasterDataset) -> (usize, usize, usize, (f64, f64), usize, f64) {
+        let v = d.raster.data.to_f64_vec();
+        let n = d.raster.cols * d.raster.rows;
+        let gt = d.geo_transform();
+        (d.raster.cols, d.raster.rows, d.raster.bands, (gt[0], gt[3]), v[..n].iter().filter(|&&x| x != 255.0).count(), v[..n].iter().sum())
+    }
+
+    const TRIANGLE_UTM: &str = "POLYGON((500055 4439930,500257 4439881,500155 4439760,500055 4439930))";
+    const TRIANGLE_WGS: &str =
+        "POLYGON((-104.999354634 40.109673318,-104.996984401 40.109231808,-104.998181283 40.108141667,-104.999354634 40.109673318))";
+
+    fn region(wkt: &str, epsg: u32) -> ClipExtent {
+        ClipExtent::Region(ClipRegion::parse(wkt, Some(SpatialRef::from_epsg(epsg).unwrap())).unwrap())
+    }
+
+    #[test]
+    fn clip_bbox_in_raster_crs_snaps_outward() {
+        // gdal raster clip --bbox 500055,4439720,500255,4439900
+        let out = clip(&utm_raster(), &opts(ClipExtent::Bbox([500055.0, 4439720.0, 500255.0, 4439900.0], None))).unwrap();
+        assert_eq!(summary(&out), (21, 18, 1, (500050.0, 4439900.0), 378, 33768.0));
+    }
+
+    #[test]
+    fn clip_bbox_in_other_crs_uses_densified_bounds() {
+        // gdal raster clip --bbox -104.9993,40.1081,-104.9970,40.1097 --bbox-crs EPSG:4326
+        let b = ClipExtent::Bbox([-104.9993, 40.1081, -104.9970, 40.1097], Some(SpatialRef::from_epsg(4326).unwrap()));
+        assert_eq!(summary(&clip(&utm_raster(), &opts(b)).unwrap()), (21, 19, 1, (500050.0, 4439940.0), 399, 39984.0));
+    }
+
+    #[test]
+    fn clip_only_bbox_of_other_crs_region_keeps_its_envelope() {
+        // gdal raster clip --geometry <triangle> --geometry-crs EPSG:4326 --only-bbox
+        let o = RasterClipOptions { only_bbox: true, ..opts(region(TRIANGLE_WGS, 4326)) };
+        assert_eq!(summary(&clip(&utm_raster(), &o).unwrap()), (21, 17, 1, (500050.0, 4439930.0), 357, 35112.0));
+    }
+
+    #[test]
+    fn clip_mask_keeps_touched_pixels_and_sets_the_rest_to_nodata() {
+        // gdal raster clip --geometry <triangle> --geometry-crs EPSG:32613 (and EPSG:4326)
+        for (wkt, epsg) in [(TRIANGLE_UTM, 32613), (TRIANGLE_WGS, 4326)] {
+            let out = clip(&utm_raster(), &opts(region(wkt, epsg))).unwrap();
+            let (c, r, b, origin, valid, _) = summary(&out);
+            assert_eq!((c, r, b, origin, valid), (21, 17, 1, (500050.0, 4439930.0), 183), "{epsg}");
+            assert_eq!(out.raster.nodata, 255.0);
+        }
+        let s = summary(&clip(&utm_raster(), &opts(region(TRIANGLE_UTM, 32613))).unwrap());
+        assert_eq!(s.5, 61904.0);
+    }
+
+    #[test]
+    fn clip_add_alpha_adds_a_band_that_is_opaque_inside_the_region() {
+        // gdal raster clip --geometry <triangle> --geometry-crs EPSG:32613 --add-alpha
+        let o = RasterClipOptions { add_alpha: true, ..opts(region(TRIANGLE_UTM, 32613)) };
+        let out = clip(&utm_raster(), &o).unwrap();
+        let v = out.raster.data.to_f64_vec();
+        let n = 21 * 17;
+        assert_eq!((out.raster.bands, v.len()), (2, 2 * n));
+        assert_eq!(v[n..].iter().filter(|&&a| a != 0.0).count(), 183);
+        assert_eq!(v[..n].iter().sum::<f64>(), 17534.0);
+    }
+
+    #[test]
+    fn clip_rectangle_with_add_alpha_goes_through_warp() {
+        // gdal raster clip --bbox 500055,4439720,500255,4439900 --add-alpha
+        let o = RasterClipOptions { add_alpha: true, ..opts(ClipExtent::Bbox([500055.0, 4439720.0, 500255.0, 4439900.0], None)) };
+        let out = clip(&utm_raster(), &o).unwrap();
+        let v = out.raster.data.to_f64_vec();
+        let n = 21 * 18;
+        assert_eq!((out.raster.bands, out.geo_transform()[3]), (2, 4439900.0));
+        assert_eq!((v[..n].iter().sum::<f64>(), v[n..].iter().filter(|&&a| a != 0.0).count()), (33768.0, 378));
+    }
+
+    #[test]
+    fn clip_rectangular_region_is_clipped_as_a_bbox() {
+        let wkt = "POLYGON((500055 4439720,500255 4439720,500255 4439900,500055 4439900,500055 4439720))";
+        let out = clip(&utm_raster(), &opts(region(wkt, 32613))).unwrap();
+        assert_eq!(summary(&out), (21, 18, 1, (500050.0, 4439900.0), 378, 33768.0));
+    }
+
+    #[test]
+    fn clip_extent_outside_the_raster_errors_unless_allowed() {
+        // gdal raster clip --bbox 499900,4439600,500255,4439900 -> error "falls partially outside";
+        // with --allow-bbox-outside-source: 36x30 at (499900, 4439900), 520 valid pixels.
+        let b = ClipExtent::Bbox([499900.0, 4439600.0, 500255.0, 4439900.0], None);
+        assert!(matches!(clip(&utm_raster(), &opts(b.clone())), Err(Error::InvalidArgument(_))));
+        let allowed = RasterClipOptions { allow_outside: true, ..opts(b) };
+        assert_eq!(summary(&clip(&utm_raster(), &allowed).unwrap()), (36, 30, 1, (499900.0, 4439900.0), 520, 191420.0));
+    }
+
+    #[test]
+    fn clip_mask_outside_the_raster_errors_unless_allowed() {
+        // gdal raster clip --geometry <triangle reaching x=499950> --geometry-crs EPSG:32613:
+        // error; with --allow-bbox-outside-source: 31x17 at (499950, 4439930), 242 valid pixels.
+        let wkt = "POLYGON((499950 4439930,500257 4439881,500155 4439760,499950 4439930))";
+        assert!(clip(&utm_raster(), &opts(region(wkt, 32613))).is_err());
+        let allowed = RasterClipOptions { allow_outside: true, ..opts(region(wkt, 32613)) };
+        let s = summary(&clip(&utm_raster(), &allowed).unwrap());
+        assert_eq!((s.0, s.1, s.3, s.4), (31, 17, (499950.0, 4439930.0), 242));
+    }
+
+    #[test]
+    fn clip_bottom_up_raster_is_not_supported() {
+        let mut d = utm_raster();
+        d.set_geo_transform([500000.0, 10.0, 0.0, 4439700.0, 0.0, 10.0]);
+        let e = clip(&d, &opts(ClipExtent::Bbox([500055.0, 4439720.0, 500255.0, 4439900.0], None))).unwrap_err();
+        assert!(e.to_string().contains("bottom-up raster is not supported"), "{e}");
     }
 }
