@@ -63,7 +63,7 @@ impl Options<'_> {
 
     /// GDAL's `CPLTestBool` of an option, false when unset.
     fn flag(&self, key: &str) -> bool {
-        self.get(key).is_some_and(|v| !matches!(v.trim().to_ascii_uppercase().as_str(), "NO" | "FALSE" | "OFF" | "0"))
+        self.get(key).is_some_and(|v| crate::config::test_bool(v.trim()))
     }
 
     /// GDAL's `GetBandOption`: `BAND_<n>_<KEY>`, then `<KEY>`, then (with `tags`) the band's
@@ -384,8 +384,7 @@ fn grid(r: &Raster, crs: &Crs) -> Result<Grid> {
         None => {
             s.extend(0u16.to_be_bytes());
             ellipsoid(&mut s);
-            let adjust = crate::config::get("GRIB_ADJUST_LONGITUDE_RANGE")
-                .is_none_or(|v| !matches!(v.trim().to_ascii_uppercase().as_str(), "NO" | "FALSE" | "OFF" | "0"));
+            let adjust = crate::config::get("GRIB_ADJUST_LONGITUDE_RANGE").is_none_or(|v| crate::config::test_bool(v.trim()));
             if llx < 0.0 && adjust {
                 let orig = llx;
                 llx = lon360(llx);

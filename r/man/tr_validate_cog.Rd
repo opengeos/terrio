@@ -12,10 +12,9 @@ tr_validate_cog(
 )
 }
 \arguments{
-\item{x}{A local file path or a \code{raw} byte vector (URLs require a build with
-the Rust \code{remote} feature enabled, which is off in the default R package).
-Passing a \code{terrio_rast} is an error, matching Python's
-\code{terrio.validate_cog()}.}
+\item{x}{A local file path, remote URL (on native builds with the \code{remote}
+feature enabled), or a \code{raw} byte vector. Passing a \code{terrio_rast} is
+an error, matching Python's \code{terrio.validate_cog()}.}
 
 \item{strict}{Logical; treat missing-overview warnings as errors
 (\code{FALSE} default).}
@@ -24,7 +23,7 @@ Passing a \code{terrio_rast} is an error, matching Python's
 
 \item{full_check}{Optional logical for the \code{"gdal"} profile controlling
 whether every block's structural promises are inspected (\code{NULL} uses core's
-default: \code{TRUE} for local files and raw bytes).}
+default: \code{TRUE} for local files and raw bytes, \code{FALSE} for remote URLs).}
 }
 \value{
 A named list with elements \code{is_valid} (logical scalar), \code{errors}

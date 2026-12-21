@@ -724,8 +724,7 @@ impl MetadataDomain {
         }
         let copy = copy_src_mdd.unwrap_or("AUTO");
         let auto = copy.eq_ignore_ascii_case("AUTO");
-        // CPLTestBool: anything but NO, FALSE, OFF and 0.
-        let test_bool = !["NO", "FALSE", "OFF", "0"].iter().any(|s| copy.eq_ignore_ascii_case(s));
+        let test_bool = crate::config::test_bool(copy);
         let listed = |n: &str| src_mdd.iter().any(|s| s.eq_ignore_ascii_case(n));
         let any = auto || test_bool || !src_mdd.is_empty();
         let named = (!auto && test_bool) || !src_mdd.is_empty();
@@ -939,11 +938,6 @@ impl BigTiffPolicy {
     }
 }
 
-/// Whether a creation option value means yes.
-pub(crate) fn yes(v: &str) -> bool {
-    matches!(v.to_ascii_uppercase().as_str(), "YES" | "TRUE" | "ON" | "1")
-}
-
 /// The [`TiffOptions::predictor`] of a COG's `PREDICTOR=YES`, which [`plan`] resolves from the
 /// data type.
 const PREDICTOR_BY_TYPE: u16 = 0;
@@ -990,7 +984,7 @@ pub(crate) fn parse_nbits(options: &crate::RasterWriteOptions) -> Result<Option<
 pub(crate) fn parse_alpha(options: &crate::RasterWriteOptions) -> bool {
     options.creation_options.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("ALPHA")).is_some_and(|(_, v)| {
         let v = v.trim();
-        yes(v) || v.eq_ignore_ascii_case("NON-PREMULTIPLIED")
+        crate::config::is_yes(v) || v.eq_ignore_ascii_case("NON-PREMULTIPLIED")
     })
 }
 
@@ -1081,7 +1075,7 @@ impl TiffOptions {
             o.source_overviews = co("@COPY_SRC_OVERVIEWS").map(str::to_string);
             // The resampling of overviews copied as supplied ones, which a COG records as its own.
             o.copied_resampling = co("@COPY_OVERVIEW_RESAMPLING").map(str::to_string);
-            o.copied_overview_data = co("@COPIED_OVERVIEW_DATA").is_some_and(yes);
+            o.copied_overview_data = co("@COPIED_OVERVIEW_DATA").is_some_and(crate::config::is_yes);
             o.source_overview_level = co("@COPY_SRC_OVERVIEW_LEVEL")
                 .map(|value| value.parse().map_err(|_| Error::InvalidArgument(format!("invalid source overview level '{value}'"))))
                 .transpose()?;
@@ -1090,7 +1084,7 @@ impl TiffOptions {
                     "area-matched overviews are computed, not copied from the source: remove @COPY_SRC_OVERVIEWS".into(),
                 ));
             }
-            o.mask_without_dataset = co("@MASK_WITHOUT_DATASET").is_some_and(yes);
+            o.mask_without_dataset = co("@MASK_WITHOUT_DATASET").is_some_and(crate::config::is_yes);
             if let Some(n) = co("OVERVIEW_COUNT") {
                 let n: i64 = n.trim().parse().map_err(|_| Error::InvalidArgument(format!("invalid OVERVIEW_COUNT '{n}'")))?;
                 o.overview_count = usize::try_from(n).ok();
@@ -1122,12 +1116,12 @@ impl TiffOptions {
             if let Some(s) = co("STATISTICS") {
                 o.statistics = CogStatistics::parse(s)?;
             }
-            if co("SPARSE_OK").is_some_and(yes) {
+            if co("SPARSE_OK").is_some_and(crate::config::is_yes) {
                 crate::warnings::warn(SPARSE_COG_WARNING.into());
             }
         } else {
             let (bx, by) = (size("BLOCKXSIZE")?, size("BLOCKYSIZE")?);
-            if co("TILED").is_some_and(yes) {
+            if co("TILED").is_some_and(crate::config::is_yes) {
                 let t = options.tile_size.unwrap_or(256);
                 o.block = Some((bx.unwrap_or(t), by.unwrap_or(t)));
             } else if options.tile_size.is_none() {
@@ -1137,7 +1131,7 @@ impl TiffOptions {
             if let Some(r) = &options.overview_resampling {
                 o.overview_resampling = OverviewResampling::parse(r)?;
             }
-            o.sparse = co("SPARSE_OK").is_some_and(yes);
+            o.sparse = co("SPARSE_OK").is_some_and(crate::config::is_yes);
         }
         o.metadata = options.metadata.clone();
         if !options.overview_data.is_empty() {
@@ -1231,11 +1225,8 @@ impl TiffOptions {
         if o.compression == Compression::WebP {
             o.codec.webp_lossless = match co("WEBP_LOSSLESS") {
                 None => false,
-                Some(value) => match value.trim().to_ascii_uppercase().as_str() {
-                    "YES" | "TRUE" | "ON" | "1" => true,
-                    "NO" | "FALSE" | "OFF" | "0" => false,
-                    _ => return Err(Error::InvalidArgument(format!("invalid WEBP_LOSSLESS '{value}' (YES or NO)"))),
-                },
+                Some(value) => crate::config::parse_bool(value.trim())
+                    .ok_or_else(|| Error::InvalidArgument(format!("invalid WEBP_LOSSLESS '{value}' (YES or NO)")))?,
             };
             if let Some((key, value)) = co("WEBP_LEVEL").map(|v| ("WEBP_LEVEL", v)).or_else(|| co("QUALITY").map(|v| ("QUALITY", v))) {
                 o.codec.webp_quality = value
@@ -1246,7 +1237,7 @@ impl TiffOptions {
                     .ok_or_else(|| Error::InvalidArgument(format!("invalid {key} '{value}' (0 to 100)")))?;
             }
         }
-        if o.compression == Compression::Jxl && co("JXL_LOSSLESS").is_some_and(|v| !yes(v)) {
+        if o.compression == Compression::Jxl && co("JXL_LOSSLESS").is_some_and(|v| !crate::config::is_yes(v)) {
             return Err(Error::Unsupported("lossy JPEG XL is not written: JXL_LOSSLESS=YES only".into()));
         }
         o.alpha = parse_alpha(options);
