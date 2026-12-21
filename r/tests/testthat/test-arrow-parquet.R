@@ -100,7 +100,15 @@ test_that("nanoarrow C Data Stream bridge preserves GeoArrow extension metadata 
 
   expect_error(tr_to_arrow(v, geometry_column = NA_character_), "character")
   expect_error(tr_to_arrow(v, geometry_column = "g", fid_column = "g"), "distinct")
+  expect_error(tr_to_arrow(v, geometry_column = "id"), "collides")
+  expect_error(tr_to_arrow(v, fid_column = "id"), "collides")
   expect_error(tr_from_arrow(tr_to_arrow(v, format = "ipc"), crs = NA_character_), "character")
+
+  s_retry <- tr_to_arrow(v, format = "stream")
+  expect_error(tr_from_arrow(s_retry, crs = "NOT_A_VALID_CRS"))
+  expect_true(nanoarrow::nanoarrow_pointer_is_valid(s_retry))
+  v_recovered <- tr_from_arrow(s_retry)
+  expect_identical(dim(v_recovered), c(2L, 2L))
 })
 
 test_that("Arrow and GeoParquet preserve +/-Inf floats, fid_column, empty/NA geometries, and parent Struct nulls", {

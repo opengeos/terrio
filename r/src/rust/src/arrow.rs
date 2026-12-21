@@ -38,6 +38,8 @@ fn build_arrow_write_options(
     })
 }
 
+// Trust boundary: R entry points always allocate streams with `nanoarrow::nanoarrow_allocate_array_stream()`
+// or verify incoming streams with `nanoarrow::nanoarrow_pointer_is_valid()` before calling `.Call`.
 fn check_stream_ptr(stream_xptr: Sexp) -> savvy::Result<*mut std::ffi::c_void> {
     let ptr = unsafe {
         if TYPEOF(stream_xptr.0) != EXTPTRSXP_TAG || Rf_inherits(stream_xptr.0, c"nanoarrow_array_stream".as_ptr()) == 0 {
@@ -90,6 +92,7 @@ pub fn tr_vect_to_arrow_ipc_impl(
 
 #[savvy]
 pub fn tr_vect_from_arrow_stream_impl(stream_xptr: Sexp, layer_name: &str, crs: &str) -> savvy::Result<TrVect> {
+    let srs_opt = parse_literal_srs_opt(crs)?;
     let ptr = check_stream_ptr(stream_xptr)?;
     // SAFETY: `ptr` points to a valid `FFI_ArrowArrayStream`; `from_raw` takes ownership and marks the source released.
     let reader = unsafe { RecordBatchStreamReader::from_raw(ptr.cast::<FFI_ArrowArrayStream>()) }.map_err(to_err)?;
@@ -97,7 +100,7 @@ pub fn tr_vect_from_arrow_stream_impl(stream_xptr: Sexp, layer_name: &str, crs: 
     let batches = reader.collect::<Result<Vec<_>, _>>().map_err(to_err)?;
     let name = if layer_name.is_empty() { "layer" } else { layer_name };
     let mut layer = layer_from_arrow(&schema, &batches, name).map_err(to_err)?;
-    if let Some(srs) = parse_literal_srs_opt(crs)? {
+    if let Some(srs) = srs_opt {
         srs.apply_to_layer(&mut layer);
     }
     Ok(TrVect::from_layer(layer, VectorDriver::GeoJSON))
@@ -105,9 +108,10 @@ pub fn tr_vect_from_arrow_stream_impl(stream_xptr: Sexp, layer_name: &str, crs: 
 
 #[savvy]
 pub fn tr_vect_from_arrow_ipc_impl(ipc_bytes: RawSexp, layer_name: &str, crs: &str) -> savvy::Result<TrVect> {
+    let srs_opt = parse_literal_srs_opt(crs)?;
     let name = if layer_name.is_empty() { "layer" } else { layer_name };
     let mut layer = from_ipc(ipc_bytes.as_slice(), name).map_err(to_err)?;
-    if let Some(srs) = parse_literal_srs_opt(crs)? {
+    if let Some(srs) = srs_opt {
         srs.apply_to_layer(&mut layer);
     }
     Ok(TrVect::from_layer(layer, VectorDriver::GeoJSON))

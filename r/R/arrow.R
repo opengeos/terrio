@@ -24,7 +24,8 @@
 #'   returns a `"nanoarrow_array_stream"`) or `"ipc"` (returns `raw` Arrow IPC
 #'   stream bytes without requiring `nanoarrow`).
 #' @param layer Optional output layer name for `tr_from_arrow()`.
-#' @param crs Optional CRS string overriding any CRS in the GeoArrow metadata.
+#' @param crs Optional CRS literal string (`"EPSG:4326"`, WKT, PROJ, PROJJSON)
+#'   overriding any CRS in the GeoArrow metadata.
 #' @return
 #' - `tr_to_arrow()`: A `"nanoarrow_array_stream"` or `raw` Arrow IPC vector.
 #' - `tr_from_arrow()`: An in-memory `terrio_vect` (reporting the `"GeoJSON"`
@@ -65,6 +66,13 @@ tr_to_arrow <- function(
     }
     fcol <- fid_column
   }
+  attr_nms <- names(x)
+  if (gcol %in% attr_nms) {
+    stop(sprintf("`geometry_column` ('%s') collides with an existing attribute column.", gcol), call. = FALSE)
+  }
+  if (nzchar(fcol) && fcol %in% attr_nms) {
+    stop(sprintf("`fid_column` ('%s') collides with an existing attribute column.", fcol), call. = FALSE)
+  }
 
   if (identical(format, "ipc")) {
     return(tr_vect_to_arrow_ipc_impl(.vect_handle(x), geometry_encoding, coordinates, gcol, fcol))
@@ -101,7 +109,13 @@ tr_from_arrow <- function(x, layer = NULL, crs = NULL) {
     return(.new_terrio_vect(tr_vect_from_arrow_ipc_impl(x, lyr, crs_str)))
   }
   if (inherits(x, "nanoarrow_array_stream")) {
-    if (requireNamespace("nanoarrow", quietly = TRUE) && !isTRUE(nanoarrow::nanoarrow_pointer_is_valid(x))) {
+    if (!requireNamespace("nanoarrow", quietly = TRUE)) {
+      stop(
+        "Package 'nanoarrow' is required to import a `nanoarrow_array_stream`; pass `raw` IPC bytes or install 'nanoarrow'.",
+        call. = FALSE
+      )
+    }
+    if (!isTRUE(nanoarrow::nanoarrow_pointer_is_valid(x))) {
       stop("Arrow array stream has already been released or is invalid.", call. = FALSE)
     }
     return(.new_terrio_vect(tr_vect_from_arrow_stream_impl(x, lyr, crs_str)))
