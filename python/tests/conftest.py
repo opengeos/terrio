@@ -81,10 +81,15 @@ def _reference_gdal_version():
     return ".".join(version.split(".")[:2])
 
 
-# terrio reproduces GDAL 3.12 by default; compare with the GDAL installed here instead (see
+# terrio reproduces GDAL 3.13 by default; compare with the GDAL installed here instead (see
 # `terrio.gdal_compat`). Child processes inherit the setting. An explicit setting is kept.
-if _reference_gdal_version() == "3.13" and not os.environ.get("TERRIO_GDAL_COMPAT", "").strip():
-    os.environ["TERRIO_GDAL_COMPAT"] = "3.13"
+_reference = _reference_gdal_version()
+if (
+    _reference is not None
+    and tuple(map(int, _reference.split("."))) < (3, 13)
+    and not os.environ.get("TERRIO_GDAL_COMPAT", "").strip()
+):
+    os.environ["TERRIO_GDAL_COMPAT"] = "3.12"
 
 # Tests of the memory checks whose child processes set `RLIMIT_AS` and read `/proc`, or that were
 # written for Linux's `usable_memory`.

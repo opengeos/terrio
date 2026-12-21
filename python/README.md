@@ -204,8 +204,8 @@ only_best=True)`; `convert(..., ct_opt={"ALLOW_BALLPARK": "NO", "ONLY_BEST": "YE
 `warp(..., to={"ONLY_BEST": "YES"})`. `transform_points(..., promote_to_3d=True)` (or
 `"PROMOTE_TO_3D": "YES"` in `ct_opt`) takes 2D CRSs' heights as ellipsoidal heights, as GDAL
 does after `PromoteTo3D`. Warnings identify horizontal datum fallbacks,
-missing grids and operations outside their area. `warp(..., kernel_version="3.13")`
-selects GDAL 3.13 resampling behavior; the default remains `"3.12"`.
+missing grids and operations outside their area. `warp` follows GDAL 3.13's
+resampling by default; `warp(..., kernel_version="3.12")` selects GDAL 3.12's.
 
 `terrio.blend(color, overlay, dst=None, operator="multiply", opacity=75)` composes
 same-sized Byte rasters or paths, with GDAL's ten raster blend operators and integer

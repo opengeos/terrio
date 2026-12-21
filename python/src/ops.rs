@@ -519,7 +519,8 @@ fn write_vector(
 ///     format: The output format's short name (`"GTiff"`, `"COG"`, `"GPKG"`,
 ///         `"ESRI Shapefile"`...). By default, chosen from the output's extension.
 ///     layers: Only these layers of a vector dataset.
-///     t_srs: Reproject into this CRS (rasters are warped with nearest neighbour; see `warp`).
+///     t_srs: Reproject into this CRS (rasters are warped with nearest neighbour; see `warp`,
+///         which applies a dataset mask: `convert` refuses a masked raster).
 ///     compress: GeoTIFF/COG compression.
 ///     tile_size: GeoTIFF/COG tile size.
 ///     bigtiff: Write a BigTIFF.
@@ -739,6 +740,14 @@ fn convert(
         {
             return r.write(dst, options);
         }
+        // As the CLI's convert: only a GeoTIFF or a COG keeps the dataset mask of a source, so any other
+        // raster format refuses a masked one, whichever path below writes it.
+        if plain_raster
+            && output.is_some_and(|d| !matches!(d, D::GTiff | D::Cog))
+            && terrio::open_raster_lazy(src).is_ok_and(|r| r.has_mask())
+        {
+            return Err(terrio::Error::InvalidArgument("this output format does not preserve dataset masks; write GeoTIFF or COG".into()));
+        }
         // A raster written as a GeoTIFF, a COG or a Zarr store (its overviews each from the level
         // above) is read and written a strip of rows at a time, as the CLI's convert does.
         if plain_raster
@@ -750,6 +759,8 @@ fn convert(
             r.keep_unreferenced(&mut options, dst);
             return r.write(dst, &options);
         }
+        // The source's mask, read with the pixels: `open` and `read_window` return pixels only.
+        let mut source_mask = None;
         let ds = if srcwin.is_some() || overview.is_some() {
             let mut r = terrio::open_raster_lazy(src)?;
             let (lw, lh) = match overview {
@@ -762,6 +773,7 @@ fn convert(
                 Some(w) => w.resolve_window(lw, lh)?,
                 None => Window::full(lw, lh),
             };
+            source_mask = r.read_mask(window, overview)?;
             Dataset::Raster(r.read_window(window, &WindowOptions { bands: Vec::new(), overview })?)
         } else {
             // Readers with a spatial index skip the features outside the `spat` rectangle.
@@ -785,6 +797,19 @@ fn convert(
                     .ok_or_else(|| terrio::Error::InvalidArgument(format!("unknown raster format '{}'", format.unwrap_or_default())))?;
                 let mut r = r;
                 let mut options = options;
+                // As the CLI's convert: only a GeoTIFF or a COG keeps a mask, and a reprojection drops it.
+                let masked = source_mask.is_some() || (t_srs.is_some() && terrio::open_raster_lazy(src).is_ok_and(|s| s.has_mask()));
+                if masked && t_srs.is_some() {
+                    return Err(terrio::Error::InvalidArgument(
+                        "reprojection does not preserve dataset masks; use `terrio warp`, which applies them".into(),
+                    ));
+                }
+                if masked && !matches!(output, Some(D::GTiff | D::Cog)) {
+                    return Err(terrio::Error::InvalidArgument(
+                        "this output format does not preserve dataset masks; write GeoTIFF or COG".into(),
+                    ));
+                }
+                options.mask = source_mask;
                 if let Some(dst_srs) = t_srs {
                     let o = terrio::ops::warp::WarpOptions {
                         dst_srs: Some(dst_srs),
@@ -1741,7 +1766,7 @@ impl WarpCallbackError {
 ///     wo: Warp options, as `gdalwarp -wo`: `SOURCE_EXTRA` and `SAMPLE_STEPS` (`ALL`); others
 ///         are ignored.
 ///     kernel_version: The GDAL release whose bilinear/cubic resampling to reproduce, "3.12" or
-///         "3.13". By default the `TERRIO_GDAL_COMPAT` option's, else "3.12".
+///         "3.13". By default the `TERRIO_GDAL_COMPAT` option's, else "3.13".
 ///     grid_invariant: Keep values independent of tiles/windows (default). False selects
 ///         GDAL's chunk-dependent sampling. None follows TERRIO_WARP_GRID.
 ///     periodic_longitude: Wrap interpolation across the stored edge of a geographic source
@@ -2328,7 +2353,7 @@ fn _window_converts(src: &str, work: &str) -> bool {
 ///         (positions in `src_crs`, WGS 84 as GDAL has it), with the RPC transformer's
 ///         `rpc_options` (`RPC_HEIGHT`, `RPC_DEM`...).
 ///     kernel_version: The GDAL release whose bilinear/cubic resampling to reproduce, "3.12" or
-///         "3.13". By default the `TERRIO_GDAL_COMPAT` option's, else "3.12".
+///         "3.13". By default the `TERRIO_GDAL_COMPAT` option's, else "3.13".
 ///     grid_invariant: Keep values independent of tiles/windows (default). False selects
 ///         GDAL's chunk-dependent sampling. None follows TERRIO_WARP_GRID.
 ///     periodic_longitude: Wrap interpolation across the stored edge of a geographic source

@@ -48,7 +48,7 @@ pub struct Args {
     /// med, q1, q3, sum.
     #[arg(short = 'r', long = "resampling", default_value = "near")]
     resampling: String,
-    /// GDAL resampling behavior to reproduce: 3.12 or 3.13; TERRIO_GDAL_COMPAT, else 3.12, by default.
+    /// GDAL resampling behavior to reproduce: 3.12 or 3.13; TERRIO_GDAL_COMPAT, else 3.13, by default.
     #[arg(long)]
     kernel_version: Option<String>,
     /// Keep samples independent of tiles/chunks; false reproduces GDAL's chunk-dependent grid.

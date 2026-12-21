@@ -397,6 +397,42 @@ fn zonal_stats_to_zarr_writes_a_cube() {
 }
 
 #[test]
+fn zarr_cube_takes_weights_as_the_layer_does() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    dated_rasters(d);
+    std::fs::write(d.join("inputs.csv"), "path,time,label\n2024-07-01/B04.tif,2024-07-01,B04\n2024-07-11/B04.tif,2024-07-11,B04\n")
+        .unwrap();
+    let args = |out| {
+        [
+            "zonal-stats",
+            "zones.geojson",
+            out,
+            "--inputs",
+            "inputs.csv",
+            "--weights",
+            "2024-07-01/B04.tif",
+            "--stats",
+            "weighted_mean,weighted_sum",
+        ]
+    };
+    ok(&args("w.zarr"), d);
+    ok(&args("w.fgb"), d);
+    let ds = terrio::multidim::open(d.join("w.zarr").to_str().unwrap()).unwrap();
+    let terrio::raster::RasterData::F64(v) = ds.array("w").unwrap().read().unwrap().data().unwrap() else { panic!("not f64") };
+    let out = layer(&d.join("w.fgb"));
+    let wide: Vec<f64> =
+        ["2024_07_01_B04_weighted_mean", "2024_07_01_B04_weighted_sum", "2024_07_11_B04_weighted_mean", "2024_07_11_B04_weighted_sum"]
+            .iter()
+            .map(|name| match out.features[0].get(&out.schema, name).unwrap() {
+                terrio::FieldValue::Float(x) => *x,
+                other => panic!("{name}: {other:?}"),
+            })
+            .collect();
+    assert_eq!(v, wide);
+}
+
+#[test]
 fn zarr_cube_output_refuses_vector_output_options() {
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path();

@@ -724,8 +724,7 @@ impl MetadataDomain {
         }
         let copy = copy_src_mdd.unwrap_or("AUTO");
         let auto = copy.eq_ignore_ascii_case("AUTO");
-        // CPLTestBool: anything but NO, FALSE, OFF and 0.
-        let test_bool = !["NO", "FALSE", "OFF", "0"].iter().any(|s| copy.eq_ignore_ascii_case(s));
+        let test_bool = crate::config::test_bool(copy);
         let listed = |n: &str| src_mdd.iter().any(|s| s.eq_ignore_ascii_case(n));
         let any = auto || test_bool || !src_mdd.is_empty();
         let named = (!auto && test_bool) || !src_mdd.is_empty();
@@ -939,11 +938,6 @@ impl BigTiffPolicy {
     }
 }
 
-/// Whether a creation option value means yes.
-pub(crate) fn yes(v: &str) -> bool {
-    matches!(v.to_ascii_uppercase().as_str(), "YES" | "TRUE" | "ON" | "1")
-}
-
 /// The [`TiffOptions::predictor`] of a COG's `PREDICTOR=YES`, which [`plan`] resolves from the
 /// data type.
 const PREDICTOR_BY_TYPE: u16 = 0;
@@ -990,7 +984,7 @@ pub(crate) fn parse_nbits(options: &crate::RasterWriteOptions) -> Result<Option<
 pub(crate) fn parse_alpha(options: &crate::RasterWriteOptions) -> bool {
     options.creation_options.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("ALPHA")).is_some_and(|(_, v)| {
         let v = v.trim();
-        yes(v) || v.eq_ignore_ascii_case("NON-PREMULTIPLIED")
+        crate::config::is_yes(v) || v.eq_ignore_ascii_case("NON-PREMULTIPLIED")
     })
 }
 
@@ -1081,7 +1075,7 @@ impl TiffOptions {
             o.source_overviews = co("@COPY_SRC_OVERVIEWS").map(str::to_string);
             // The resampling of overviews copied as supplied ones, which a COG records as its own.
             o.copied_resampling = co("@COPY_OVERVIEW_RESAMPLING").map(str::to_string);
-            o.copied_overview_data = co("@COPIED_OVERVIEW_DATA").is_some_and(yes);
+            o.copied_overview_data = co("@COPIED_OVERVIEW_DATA").is_some_and(crate::config::is_yes);
             o.source_overview_level = co("@COPY_SRC_OVERVIEW_LEVEL")
                 .map(|value| value.parse().map_err(|_| Error::InvalidArgument(format!("invalid source overview level '{value}'"))))
                 .transpose()?;
@@ -1090,7 +1084,7 @@ impl TiffOptions {
                     "area-matched overviews are computed, not copied from the source: remove @COPY_SRC_OVERVIEWS".into(),
                 ));
             }
-            o.mask_without_dataset = co("@MASK_WITHOUT_DATASET").is_some_and(yes);
+            o.mask_without_dataset = co("@MASK_WITHOUT_DATASET").is_some_and(crate::config::is_yes);
             if let Some(n) = co("OVERVIEW_COUNT") {
                 let n: i64 = n.trim().parse().map_err(|_| Error::InvalidArgument(format!("invalid OVERVIEW_COUNT '{n}'")))?;
                 o.overview_count = usize::try_from(n).ok();
@@ -1122,12 +1116,12 @@ impl TiffOptions {
             if let Some(s) = co("STATISTICS") {
                 o.statistics = CogStatistics::parse(s)?;
             }
-            if co("SPARSE_OK").is_some_and(yes) {
+            if co("SPARSE_OK").is_some_and(crate::config::is_yes) {
                 crate::warnings::warn(SPARSE_COG_WARNING.into());
             }
         } else {
             let (bx, by) = (size("BLOCKXSIZE")?, size("BLOCKYSIZE")?);
-            if co("TILED").is_some_and(yes) {
+            if co("TILED").is_some_and(crate::config::is_yes) {
                 let t = options.tile_size.unwrap_or(256);
                 o.block = Some((bx.unwrap_or(t), by.unwrap_or(t)));
             } else if options.tile_size.is_none() {
@@ -1137,7 +1131,7 @@ impl TiffOptions {
             if let Some(r) = &options.overview_resampling {
                 o.overview_resampling = OverviewResampling::parse(r)?;
             }
-            o.sparse = co("SPARSE_OK").is_some_and(yes);
+            o.sparse = co("SPARSE_OK").is_some_and(crate::config::is_yes);
         }
         o.metadata = options.metadata.clone();
         if !options.overview_data.is_empty() {
@@ -1231,11 +1225,8 @@ impl TiffOptions {
         if o.compression == Compression::WebP {
             o.codec.webp_lossless = match co("WEBP_LOSSLESS") {
                 None => false,
-                Some(value) => match value.trim().to_ascii_uppercase().as_str() {
-                    "YES" | "TRUE" | "ON" | "1" => true,
-                    "NO" | "FALSE" | "OFF" | "0" => false,
-                    _ => return Err(Error::InvalidArgument(format!("invalid WEBP_LOSSLESS '{value}' (YES or NO)"))),
-                },
+                Some(value) => crate::config::parse_bool(value.trim())
+                    .ok_or_else(|| Error::InvalidArgument(format!("invalid WEBP_LOSSLESS '{value}' (YES or NO)")))?,
             };
             if let Some((key, value)) = co("WEBP_LEVEL").map(|v| ("WEBP_LEVEL", v)).or_else(|| co("QUALITY").map(|v| ("QUALITY", v))) {
                 o.codec.webp_quality = value
@@ -1246,7 +1237,7 @@ impl TiffOptions {
                     .ok_or_else(|| Error::InvalidArgument(format!("invalid {key} '{value}' (0 to 100)")))?;
             }
         }
-        if o.compression == Compression::Jxl && co("JXL_LOSSLESS").is_some_and(|v| !yes(v)) {
+        if o.compression == Compression::Jxl && co("JXL_LOSSLESS").is_some_and(|v| !crate::config::is_yes(v)) {
             return Err(Error::Unsupported("lossy JPEG XL is not written: JXL_LOSSLESS=YES only".into()));
         }
         o.alpha = parse_alpha(options);
@@ -3134,6 +3125,10 @@ pub struct GeoTiffWriter {
     /// The path of a local file this writer replaces, whose stale `.msk` sidecar [`Self::finish`]
     /// removes once the new file is complete.
     replaces: Option<String>,
+    /// The temporary file the rows go to in place of the file this writer replaces, renamed over
+    /// it (at the path given) by [`Self::finish`] and removed when the writer is dropped (declared after `inner`, so
+    /// that the file is closed first).
+    staged: Option<(crate::drivers::gtiff_update::Staged, String)>,
 }
 
 /// How a [`GeoTiffWriter`] writes: a GeoTIFF's blocks as their rows come, or a COG's levels as
@@ -3221,12 +3216,25 @@ impl GeoTiffWriter {
         let Some(remote) = crate::vsi::RemoteFile::create(path)? else {
             crate::dataset::ensure_writable_location(path)?;
             let existed = std::path::Path::new(path).exists();
-            let writer = Self::create_with_sidecar(path, header, options, None)?;
+            // Over a file, the rows go to a temporary file beside it, so that a write that fails
+            // leaves it (see `stage_existing`); `SPARSE_OK` is still checked against the sidecar
+            // beside `path`.
+            let staged = crate::drivers::gtiff_update::stage_existing(path)?;
+            let writer = match staged.as_ref().and_then(|s| s.path().to_str()) {
+                Some(temporary) => {
+                    let mut options = options.clone();
+                    if !options.creation_options.iter().any(|(k, _)| k.eq_ignore_ascii_case("@FINAL_PATH")) {
+                        options.creation_options.push(("@FINAL_PATH".into(), path.into()));
+                    }
+                    Self::create_with_sidecar(temporary, header, &options, None)?
+                }
+                None => Self::create_with_sidecar(path, header, options, None)?,
+            };
             // Resolved now: the working directory may change before `finish` (not canonicalized, so a
             // symlink's own sidecar is the one removed).
             let replaces = (existed && !options.keep_mask_sidecar)
                 .then(|| std::path::absolute(path).map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned()));
-            return Ok(Self { replaces, ..writer });
+            return Ok(Self { replaces, staged: staged.map(|s| (s, path.to_string())), ..writer });
         };
         let writer = Self::create_with_sidecar(remote.path(), header, options, None)?;
         Ok(Self { remote: Some(remote), ..writer })
@@ -3246,7 +3254,7 @@ impl GeoTiffWriter {
         } else {
             RowWriter::Tiff(Box::new(TiffRows::create(path, header, options, sidecar)?))
         };
-        Ok(Self { inner, remote: None, replaces: None })
+        Ok(Self { inner, remote: None, replaces: None, staged: None })
     }
 
     /// The number of rows given so far.
@@ -3357,7 +3365,10 @@ impl GeoTiffWriter {
     /// # Errors
     /// When rows are missing, a block row of a GeoTIFF or a COG's row of tiles or overview rows
     /// failed to be written (see [`Self::write_rows`]), or the file cannot be written. A regular
-    /// file is then left empty.
+    /// file is then left empty, unless it replaces a file with content: the rows go to a temporary
+    /// file beside it, renamed over it here (and removed if the writer is dropped first), so that
+    /// a write that fails leaves the old file. A file with other hard links, whose owner or group
+    /// the new file would not get, in a folder that refuses new files, or empty, is written in place.
     ///
     /// A file written over another also removes the `.msk` sidecar of the file it replaces (as
     /// GDAL does), unless [`crate::RasterWriteOptions::keep_mask_sidecar`] is set: it would mask
@@ -3366,6 +3377,9 @@ impl GeoTiffWriter {
         match self.inner {
             RowWriter::Tiff(t) => (*t).finish()?,
             RowWriter::Cog(c) => c.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner).finish()?,
+        }
+        if let Some((staged, path)) = self.staged {
+            crate::drivers::gtiff_update::persist_with_sidecar(staged, &path, None)?;
         }
         if let Some(path) = &self.replaces {
             crate::dataset::remove_stale_mask(path);
@@ -8499,6 +8513,75 @@ mod tests {
             let mut r = crate::LazyRaster::open(&tif).unwrap();
             assert!(!r.has_mask(), "{driver:?}");
             assert_eq!(r.read().unwrap().raster.data.to_f64_vec(), vec![9.0; 64]);
+        }
+    }
+
+    /// A row writer over an existing file writes beside it and renames over it when it finishes,
+    /// so one dropped before (a failed write, an exception of the caller) leaves the file, and its
+    /// `.aux.xml`, as they were; a finished write is the file a write over no file gives, and a
+    /// symlink's target is the file replaced. Over no file, or an empty one, it writes in place.
+    #[test]
+    fn a_row_writer_over_a_file_stages_it_and_a_dropped_one_leaves_it() {
+        use crate::formats::RasterDriver;
+        let cfg = crate::raster::RasterConfig { cols: 8, rows: 8, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let mut header =
+            crate::RasterDataset::new(crate::raster::Raster::from_data_native(cfg, RasterData::U8(vec![0; 64])).unwrap(), false);
+        header.raster.data = RasterData::U8(Vec::new());
+        let names = |dir: &std::path::Path| {
+            let mut names: Vec<_> =
+                std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            names.sort();
+            names
+        };
+        for driver in [RasterDriver::GTiff, RasterDriver::Cog] {
+            let options = crate::RasterWriteOptions { driver: Some(driver), ..Default::default() };
+            // `rows` rows are given before the writer is finished (all of them) or dropped.
+            let write = |path: &str, value: u8, rows: usize, finish: bool| {
+                let mut w = GeoTiffWriter::create(path, &header, &options).unwrap();
+                w.write_rows(&RasterData::U8(vec![value; 8 * rows]), rows, None).unwrap();
+                if finish {
+                    w.finish().unwrap();
+                }
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let d = dir.path();
+            let (fresh, tif, aux) = (d.join("fresh.tif"), d.join("o.tif"), d.join("o.tif.aux.xml"));
+            let (fresh, tif) = (fresh.to_str().unwrap(), tif.to_str().unwrap());
+            write(fresh, 7, 8, true);
+            let new = std::fs::read(fresh).unwrap();
+            write(tif, 1, 8, true);
+            let old = std::fs::read(tif).unwrap();
+            assert_ne!(old, new, "{driver:?}");
+            for sidecar in [false, true] {
+                if sidecar {
+                    std::fs::write(&aux, "<PAMDataset/>").unwrap();
+                }
+                let before = names(d);
+                write(tif, 7, 3, false);
+                assert_eq!(std::fs::read(tif).unwrap(), old, "{driver:?}, sidecar {sidecar}: dropped");
+                assert_eq!(names(d), before, "{driver:?}, sidecar {sidecar}: no temporary file is left");
+                assert_eq!(aux.exists(), sidecar, "{driver:?}");
+                write(tif, 7, 8, true);
+                assert_eq!(std::fs::read(tif).unwrap(), new, "{driver:?}, sidecar {sidecar}: finished");
+                assert_eq!(names(d), before, "{driver:?}, sidecar {sidecar}");
+                assert_eq!(aux.exists(), sidecar, "{driver:?}: the sidecar is kept");
+                write(tif, 1, 8, true);
+            }
+            // An empty file is written in place, as a file for no one else is replaced.
+            std::fs::write(tif, b"").unwrap();
+            write(tif, 7, 8, true);
+            assert_eq!(std::fs::read(tif).unwrap(), new, "{driver:?}: empty");
+            #[cfg(unix)]
+            {
+                let (target, link) = (d.join("target.tif"), d.join("link.tif"));
+                write(target.to_str().unwrap(), 1, 8, true);
+                std::os::unix::fs::symlink("target.tif", &link).unwrap();
+                write(link.to_str().unwrap(), 7, 3, false);
+                assert_eq!(std::fs::read(&target).unwrap(), old, "{driver:?}: a symlink's target, dropped");
+                write(link.to_str().unwrap(), 7, 8, true);
+                assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "{driver:?}");
+                assert_eq!(std::fs::read(&target).unwrap(), new, "{driver:?}: a symlink's target, finished");
+            }
         }
     }
 

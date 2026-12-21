@@ -60,15 +60,25 @@ pub enum Statistic {
     Minority,
     /// Number of distinct values, an Integer; 0 when no valid pixels contribute.
     Variety,
+    /// Share of the zone's valid pixels (their coverage in fractional mode) equal to this value,
+    /// from 0 to 1: exactextract 0.3.0's `frac` for that value. 0 when the value is absent. Values are
+    /// compared exactly: a Float32 raster's non-integer value matches only as its Float32 value.
+    Frac(f64),
 }
 
 impl Statistic {
     /// Parses count/min/max/mean/sum/stddev/median/variance/cv/mode/minority/variety,
     /// `quantile_P` (P a percentage from 0 to 100, such as `quantile_25` or `quantile_2.5`) or
-    /// weighted_mean/weighted_sum/weighted_stddev. Aliases: `majority` (mode), `var`,
-    /// `coefficient_of_variation`.
+    /// weighted_mean/weighted_sum/weighted_stddev, or `frac_V` (V a finite pixel value, such as
+    /// `frac_41`). Aliases: `majority` (mode), `var`, `coefficient_of_variation`.
     pub fn parse(name: &str) -> Result<Self> {
         let lower = name.to_ascii_lowercase();
+        if let Some(v) = lower.strip_prefix("frac_") {
+            return match v.parse::<f64>() {
+                Ok(v) if v.is_finite() => Ok(Self::Frac(v)),
+                _ => Err(Error::InvalidArgument(format!("'{name}' must be frac_V with V a finite pixel value"))),
+            };
+        }
         if let Some(p) = lower.strip_prefix("quantile_") {
             return match p.parse::<f64>() {
                 Ok(p) if (0.0..=100.0).contains(&p) => Ok(Self::Quantile(p)),
@@ -91,6 +101,7 @@ impl Statistic {
             "mode" | "majority" => Self::Mode,
             "minority" => Self::Minority,
             "variety" => Self::Variety,
+            "frac" => return Err(Error::InvalidArgument("frac needs the value: frac_V, such as frac_41".into())),
             _ => return Err(Error::InvalidArgument(format!("unknown zonal statistic '{name}'"))),
         })
     }
@@ -104,6 +115,9 @@ impl Statistic {
     pub fn name(self) -> String {
         if let Self::Quantile(p) = self {
             return format!("quantile_{p}");
+        }
+        if let Self::Frac(v) = self {
+            return format!("frac_{v}");
         }
         match self {
             Self::Count => "count",
@@ -121,14 +135,14 @@ impl Statistic {
             Self::Mode => "mode",
             Self::Minority => "minority",
             Self::Variety => "variety",
-            Self::Quantile(_) => unreachable!(),
+            Self::Quantile(_) | Self::Frac(_) => unreachable!(),
         }
         .into()
     }
 
     /// Whether this statistic needs the zone's values sorted (median, quantiles, mode, ...).
     fn needs_values(self) -> bool {
-        matches!(self, Self::Median | Self::Quantile(_) | Self::Mode | Self::Minority | Self::Variety)
+        matches!(self, Self::Median | Self::Quantile(_) | Self::Mode | Self::Minority | Self::Variety | Self::Frac(_))
     }
 }
 
@@ -308,15 +322,21 @@ fn hold_values(budget: &(Mutex<usize>, std::sync::Condvar), bytes: usize) -> Res
 }
 
 /// The most bytes of zone values that the passes of all sources hold together, for statistics
-/// that keep values (median, quantiles, mode, minority, variety); one pass may exceed it when it
+/// that keep values (median, quantiles, mode, minority, variety, frac); one pass may exceed it when it
 /// runs alone. While a zone finishes, binning one band's values by value adds up to 16 bytes per
 /// pixel of that zone, and 8 more for the ranks of a median or quantile. Small in unit tests, so that they reduce bands in several passes.
 const VALUES_PER_PASS: usize = if cfg!(test) { 64 } else { 1 << 30 };
 
-/// Errors on a repeated statistic, a quantile outside 0 to 100, or a zone that is not a polygon or
-/// has non-finite coordinates.
+/// Errors on a repeated statistic, a quantile outside 0 to 100, a non-finite frac value, or a
+/// zone that is not a polygon or has non-finite coordinates.
 fn check_stats_and_zones(stats: &[Statistic], zones: &Layer) -> Result<()> {
     for (i, stat) in stats.iter().enumerate() {
+        // Checked first: NaN is never equal to itself, so two would pass the duplicate check.
+        if let Statistic::Frac(v) = stat
+            && !v.is_finite()
+        {
+            return Err(Error::InvalidArgument(format!("frac value {v} is not a finite pixel value")));
+        }
         if stats[..i].contains(stat) {
             return Err(Error::InvalidArgument(format!("duplicate statistic '{}'", stat.name())));
         }
@@ -353,7 +373,7 @@ fn strip_rows(raster: &LazyRaster, bands: usize) -> usize {
 ///
 /// Zones are computed once per distinct grid (dimensions, geotransform and CRS) and shared by
 /// every source on it. Sources are read lazily in strips of whole block rows, skipping strips
-/// without zones, so rasters are never loaded whole. Median, quantiles, mode, minority and variety
+/// without zones, so rasters are never loaded whole. Median, quantiles, mode, minority, variety and frac
 /// keep the values of each zone being reduced, for every band of every source read at once (as
 /// many as the pool has threads): memory grows with zone size, not with the raster. Of 8- and
 /// 16-bit integer bands, a zone of at least as many pixels as the type has values (256 or 65,536)
@@ -831,8 +851,8 @@ impl ZonalReducer {
     /// # Errors
     ///
     /// - [`Error::InvalidArgument`] for no statistics, a duplicate statistic, a
-    ///   quantile outside 0-100, `fractional` with `all_touched`, `strip_rows` of 0, a grid
-    ///   without pixels, over `u32::MAX` rows or columns, or with a non-finite or non-invertible
+    ///   quantile outside 0-100, a non-finite frac value, `fractional` with `all_touched`,
+    ///   `strip_rows` of 0, a grid without pixels, over `u32::MAX` rows or columns, or with a non-finite or non-invertible
     ///   geotransform, or a zone that is not a polygon, has non-finite coordinates, or cannot be
     ///   reprojected or rasterized (such as an invalid geometry with `fractional`), naming it.
     /// - [`Error::Crs`] when only one of the zones and the grid has a CRS, or the zones' CRS
@@ -1058,6 +1078,98 @@ mod tests {
             assert_eq!(second.join().unwrap(), 40);
         });
         assert_eq!(*budget.0.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn frac_parses_any_finite_value_and_names_it_back() {
+        for (name, value, back) in [("frac_41", 41.0, "frac_41"), ("FRAC_2.5", 2.5, "frac_2.5"), ("frac_-1", -1.0, "frac_-1")] {
+            let stat = Statistic::parse(name).unwrap();
+            assert_eq!(stat, Statistic::Frac(value));
+            assert_eq!(stat.name(), back);
+        }
+        for bad in ["frac", "frac_", "frac_nan", "frac_inf", "frac_x"] {
+            assert!(Statistic::parse(bad).is_err(), "{bad}");
+        }
+        let mut zones = Layer::new("zones");
+        zones.features.push(Feature {
+            fid: 0,
+            geometry: Some(Geometry::polygon(vec![Coord::xy(0., 0.), Coord::xy(1., 0.), Coord::xy(1., 1.), Coord::xy(0., 0.)], vec![])),
+            attributes: vec![],
+        });
+        let stats = vec![Statistic::parse("frac_10").unwrap(), Statistic::parse("frac_10.0").unwrap()];
+        let err = super::check_stats_and_zones(&stats, &zones).unwrap_err().to_string();
+        assert!(err.contains("duplicate statistic 'frac_10'"), "{err}");
+        // Built directly, not parsed: refused too, even twice.
+        for v in [f64::NAN, f64::INFINITY] {
+            let err = super::check_stats_and_zones(&[Statistic::Frac(v), Statistic::Frac(v)], &zones).unwrap_err().to_string();
+            assert!(err.contains("not a finite pixel value"), "{err}");
+        }
+    }
+
+    /// `frac_V` equals the mean of a 0/1 band of the pixels equal to V (nodata kept), for 8-bit
+    /// (histogram, a zone of over 256 pixels) and float (listed) values, centre, all-touched and
+    /// fractional pixels, beside a median; an absent value, nodata and a value out of the type's
+    /// range give 0; a zone without valid pixels gives null.
+    #[test]
+    fn frac_is_the_share_of_the_zone_holding_the_value() {
+        use crate::FieldValue;
+        use crate::raster::RasterData;
+        const NODATA: f64 = 9.0;
+        let (cols, rows) = (30, 30);
+        let values: Vec<f64> =
+            (0..rows * cols).map(|i| if i == 0 || (i / cols >= 20 && i % cols >= 20) { NODATA } else { (i * 7 % 3 + 1) as f64 }).collect();
+        let raster = |data_type, values: Vec<f64>| {
+            let cfg = RasterConfig { cols, rows, bands: 1, data_type, nodata: NODATA, ..Default::default() };
+            let mut ds = RasterDataset::new(Raster::from_data_native(cfg, RasterData::from_f64_vec(data_type, values)).unwrap(), true);
+            ds.set_geo_transform([0.0, 1.0, 0.0, rows as f64, 0.0, -1.0]);
+            LazyRaster::from(ds)
+        };
+        let mut zones = Layer::new("zones");
+        for (fid, ring) in [
+            (1, [(0.3, 0.4), (4.2, 0.4), (3.7, 5.6), (0.3, 5.2), (0.3, 0.4)]),
+            // Only nodata pixels, whichever pixels count.
+            (2, [(4.2, 0.2), (5.8, 0.2), (5.8, 1.8), (4.2, 1.8), (4.2, 0.2)]),
+        ] {
+            let ring = ring.iter().map(|&(x, y)| Coord::xy(5.0 * x, 5.0 * y)).collect();
+            zones.features.push(Feature { fid, geometry: Some(Geometry::polygon(ring, vec![])), attributes: vec![] });
+        }
+        // An 8-bit zone of at least 256 pixels counts its values in a histogram, so UInt8 takes
+        // that path and the float types the listed values.
+        let mut source = [ZonalSource { raster: raster(DataType::U8, values.clone()).into(), bands: vec![ZonalBand::new(1, "v")] }];
+        let counts = zonal_stats(&zones, &mut source, &ZonalOptions { stats: vec![Statistic::Count], ..Default::default() }).unwrap();
+        assert!(matches!(counts.features[0].attributes[0], FieldValue::Integer(n) if n >= 256), "{:?}", counts.features[0].attributes);
+        let classes = [1.0, 2.0, 3.0, 5.0, NODATA, 300.0];
+        let mut stats = vec![Statistic::Median];
+        stats.extend(classes.map(Statistic::Frac));
+        let float = |v: &FieldValue| match v {
+            FieldValue::Float(x) => Some(*x),
+            FieldValue::Null => None,
+            other => panic!("{other:?}"),
+        };
+        for (all_touched, fractional) in [(false, false), (true, false), (false, true)] {
+            let options = ZonalOptions { stats: stats.clone(), all_touched, fractional, ..Default::default() };
+            let mut results = Vec::new();
+            for data_type in [DataType::U8, DataType::F32, DataType::F64] {
+                let mut source = [ZonalSource { raster: raster(data_type, values.clone()).into(), bands: vec![ZonalBand::new(1, "v")] }];
+                let out = zonal_stats(&zones, &mut source, &options).unwrap();
+                results.push(out.features.iter().map(|f| f.attributes.clone()).collect::<Vec<_>>());
+            }
+            assert!(results.windows(2).all(|r| r[0] == r[1]), "histogram and listed values differ: {results:?}");
+            let fracs: Vec<Vec<Option<f64>>> = results[0].iter().map(|row| row[1..].iter().map(float).collect()).collect();
+            let label = format!("all_touched {all_touched} fractional {fractional}");
+            assert_eq!(fracs[1], vec![None; classes.len()], "{label}: the nodata zone");
+            for (i, &class) in classes.iter().enumerate().take(3) {
+                let indicator = values.iter().map(|&v| if v == NODATA { NODATA } else { f64::from(u8::from(v == class)) }).collect();
+                let options = ZonalOptions { stats: vec![Statistic::Mean], all_touched, fractional, ..Default::default() };
+                let mut source = [ZonalSource { raster: raster(DataType::F64, indicator).into(), bands: vec![ZonalBand::new(1, "v")] }];
+                let mean = float(&zonal_stats(&zones, &mut source, &options).unwrap().features[0].attributes[0]).unwrap();
+                let frac = fracs[0][i].unwrap();
+                assert!((frac - mean).abs() < 1e-12 && frac > 0.0, "{label}: frac_{class} {frac} != {mean}");
+            }
+            assert!((fracs[0][..3].iter().map(|f| f.unwrap()).sum::<f64>() - 1.0).abs() < 1e-12, "{label}");
+            assert_eq!(fracs[0][3..], [Some(0.0); 3], "{label}: absent, nodata and out of range");
+            assert!(fracs[0][3..].iter().all(|f| f.unwrap().is_sign_positive()), "{label}: 0, not -0");
+        }
     }
 
     #[test]

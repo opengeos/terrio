@@ -1483,8 +1483,8 @@ approximation threshold 0.125, after one warmup and over three measured runs;
 other grids, kernels and storage can have different costs.
 
 GDAL 3.13 changed warp kernel scales and the bilinear/cubic downsampling threshold.
-`warp --kernel-version 3.13` selects that arithmetic; without the option, warp follows
-`TERRIO_GDAL_COMPAT` (`3.12` or `3.13`), else `3.12`. To reproduce the corresponding
+`warp --kernel-version 3.12` selects the earlier arithmetic; without the option, warp follows
+`TERRIO_GDAL_COMPAT` (`3.12` or `3.13`), else `3.13`. To reproduce the corresponding
 GDAL chunk-dependent sampling, also pass `--grid-invariant false`, or set
 `TERRIO_WARP_GRID=GDAL`. An explicit `--grid-invariant true` overrides that setting.
 Terrio's chunk-dependent source windows of kernels other than `sum` also reach a pole of the
@@ -1513,8 +1513,8 @@ Materialize output to preserve those choices across readers with different setti
 The native `TERRIO_WARP_GRID` selector accepts `GDAL` or `STABLE`, ignoring case;
 an unknown value records a warning and selects stable sampling.
 
-`TERRIO_GDAL_COMPAT=3.13` reproduces the other GDAL 3.13 behaviors terrio follows
-where releases differ:
+By default terrio also reproduces the other GDAL 3.13 behaviors where releases differ;
+`TERRIO_GDAL_COMPAT=3.12` selects GDAL 3.12's:
 
 - warp working types start from the source's type (an Int8 source stays Int8);
 - resampled reads and overviews give NaN pixels of masked floating-point chunks no weight;
@@ -2983,6 +2983,7 @@ terrio zonal-stats zones.gpkg ndvi.zarr --inputs s2.csv --stats mean,median
   fields and FIDs (`feature_id`) as coordinates along `geometry`: xarray opens the store, and
   cf_xarray and xvec decode the geometries. A zone without a polygon geometry is an error, as
   CF cannot store it.
+- `--weights` gives the weighted statistics of every cell, as in a layer.
 - `--t-srs`, `--decimal-places`, `--nln`, `--append` and `--overwrite` do not apply, and the zones
   input must have one layer.
 
@@ -2999,8 +3000,11 @@ there).
 Default statistics are `count,min,max,mean,sum,stddev`. Also available: `variance`, `cv`
 (standard deviation over mean, null when the mean is 0), `median`, `quantile_P` for a
 percentage P from 0 to 100 (`quantile_25`, `quantile_2.5`), `mode` (alias `majority`: the value
-covering most of the zone, ties to the larger value), `minority` (ties to the smaller value)
-and `variety` (the number of distinct values). Quantiles interpolate linearly between the
+covering most of the zone, ties to the larger value), `minority` (ties to the smaller value),
+`variety` (the number of distinct values) and `frac_V` (the share of the zone's valid pixels,
+or of their coverage with `--fractional`, equal to the value V: `frac_41` for a land-cover
+class, 0 when V is absent, as exactextract's `frac`; V is compared exactly, so a Float32
+raster's non-integer value must be given as its Float32 value). Quantiles interpolate linearly between the
 closest ranks, as numpy's default, so `quantile_50` equals `median`. Standard deviation and
 variance use the population definition. Fields are `FILE_STEM_bN_STATISTIC`,
 `PREFIX_bN_STATISTIC` when one `--prefix` is supplied per raster, or `TIME_LABEL_STATISTIC`
@@ -3039,7 +3043,7 @@ processed in parallel (`RAYON_NUM_THREADS` sets the number of threads). Memory f
 strip size and the number of threads, not the raster size: each raster being reduced holds up
 to five strips of about 8 MB of its bands, or of a whole row of blocks when that is larger (a
 row of 1024-row blocks of ten UInt16 bands 10,980 columns wide is 225 MB), and one raster is
-reduced per thread. Median, quantiles, mode, minority and variety also keep each zone's values
+reduced per thread. Median, quantiles, mode, minority, variety and `frac_V` also keep each zone's values
 from the strip of its first row to that of its last: 8 bytes per pixel and band (16 with
 `--fractional`), and while a zone finishes, one band's values binned by value (16 bytes per
 distinct value, or per pixel with `--fractional`, plus 8 for the ranks of a binary median or

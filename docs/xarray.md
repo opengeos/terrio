@@ -316,6 +316,24 @@ too, so it no longer gives a `Layer` with `bands=`. Squeeze the dimension first
   float64 for other input types. NaN where a zone has no valid pixel.
 - A Dataset gives one such variable per spatial variable, sharing `geometry`.
 
+The share of each class of a land-cover map is the `mean` of a `category` dimension of 0/1
+layers. It gives `frac_V` for every class V (with `fractional=True`, the covered area of V over
+the covered valid area), with no class to name in `stats`; float32 layers agree with `frac_V`
+to float32 rounding (1.5e-8 on NLCD). Mask the pixels that are not valid, non-finite values
+included, or `lc == cat` counts them as 0:
+
+```python
+import numpy as np
+
+classes = [11, 21, 41, 42]  # or np.unique of the map
+cat = xr.DataArray(classes, dims="category", coords={"category": classes})
+nodata = lc.terrio.nodata
+valid = np.isfinite(lc) & (True if nodata is None else lc != nodata)
+onehot = (lc == cat).astype("float32").where(valid)  # (y, x, category)
+share = onehot.terrio.zonal_stats("zones.gpkg", stats=["mean"], fractional=True)
+share.sel(category=41)  # share of class 41 in each zone; a time dimension works the same way
+```
+
 Options: `stats`, `all_touched`, `fractional`, `layer`, `batch_bytes` and `weights`, a 2-D
 DataArray on the cube's grid for `weighted_mean`, `weighted_sum` and `weighted_stddev`, the
 same for every slice (unused without them); its nodata or non-finite weights make a zone's
