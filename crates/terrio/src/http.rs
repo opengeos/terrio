@@ -1223,10 +1223,7 @@ impl Client {
                 403 if self.refused_ok => return Ok(response),
                 429 | 500 | 502 | 503 | 504 if attempt < self.options.max_retry => {
                     // A `Retry-After` (at most a minute) is the least wait; the backoff is never shorter.
-                    let asked = header("retry-after")
-                        .as_deref()
-                        .and_then(retry_after_seconds)
-                        .map_or(Duration::ZERO, |s| Duration::from_secs(s.min(60)));
+                    let asked = retry_asked(header("retry-after").as_deref());
                     record_discarded(&self.url, &self.stats_name(), response, 0);
                     self.check_cancelled()?;
                     let wait = asked.max(self.options.retry_delay.saturating_mul(1 << attempt.min(16)));
@@ -2850,6 +2847,11 @@ pub(crate) fn list_subdirectories(dir: &Directory) -> Result<Option<Vec<String>>
     out.sort();
     out.dedup();
     Ok(Some(out))
+}
+
+/// The wait a `Retry-After` header value asks for, at most a minute; zero without one.
+pub(crate) fn retry_asked(v: Option<&str>) -> Duration {
+    v.and_then(retry_after_seconds).map_or(Duration::ZERO, |s| Duration::from_secs(s.min(60)))
 }
 
 /// The seconds a `Retry-After` header asks to wait: a number of seconds, or an HTTP date
