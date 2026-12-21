@@ -264,12 +264,15 @@ class GDALVersion:
 
     @classmethod
     def runtime(cls) -> GDALVersion:
-        """The GDAL version terrio's behaviour follows.
+        """The GDAL version terrio's behaviour follows: the one `terrio.gdal_compat()` names.
 
         Returns:
-            GDALVersion: 3.12.
+            GDALVersion: 3.13, or the version the `TERRIO_GDAL_COMPAT` option selects.
         """
-        return cls(3, 12)
+        from terrio import _terrio
+
+        major, minor = _terrio.gdal_compat().split(".")
+        return cls(int(major), int(minor))
 
     def at_least(self, other: Any) -> bool:
         """Whether this version is at least another.
