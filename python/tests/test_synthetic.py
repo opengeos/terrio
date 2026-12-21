@@ -780,3 +780,22 @@ def test_geojson_utf8_text_uses_shared_parser():
     )
     layer = terrio.Layer.from_geojson(source)
     assert layer.columns()["name"] == ["Zürich 東京 🌍"]
+
+
+@pytest.mark.parametrize("fmt", [None, "VRT", "vrt", "GTiff", "COG"])
+@pytest.mark.parametrize("ext", [".vrt", ".tif"])
+def test_mosaic_format_wins_over_the_extension_as_the_cli(tmp_path, fmt, ext):
+    """`format` decides a virtual mosaic, else the extension, as `terrio mosaic -f` does."""
+    src = tmp_path / "s.tif"
+    terrio.translate(
+        terrio.Raster.from_array(np.ones((16, 16), "uint8"), TRANSFORM, crs="EPSG:32610"), str(src)
+    )
+    out = tmp_path / f"out{ext}"
+    is_vrt = fmt.upper() == "VRT" if fmt else ext == ".vrt"
+    if is_vrt:
+        with pytest.raises(terrio.InvalidArgumentError, match="VRT"):
+            terrio.mosaic([str(src)], str(out), format=fmt, options={"X": "1"})
+    terrio.mosaic([str(src)], str(out), format=fmt)
+    head = out.read_bytes()[:16]
+    assert head.startswith(b"<VRTDataset") == is_vrt
+    assert (head[:2] in (b"II", b"MM")) != is_vrt

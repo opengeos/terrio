@@ -2078,7 +2078,8 @@ fn warp(
 ///
 /// Args:
 ///     srcs: The rasters: paths or `Raster`s.
-///     dst: Also write the mosaic to this path (a `.vrt` writes a virtual mosaic). A lossless
+///     dst: Also write the mosaic to this path (a `.vrt`, or `format="VRT"`, writes a virtual mosaic; a
+///         `format` other than VRT writes that format whatever the extension). A lossless
 ///         GeoTIFF or COG of sources given as paths, named `.tif` or `.tiff` and not an existing file the
 ///         command writes in place (hard-linked, of another group, in a folder that refuses new
 ///         files), is what `terrio mosaic` writes with the same options, by strips of rows (sources
@@ -2157,12 +2158,15 @@ fn mosaic(
         resampling: Resampling::parse(resampling).py()?,
         dst_srs: srs(t_srs)?,
     };
-    if options.is_some()
-        && dst.is_some_and(|path| format.is_some_and(|f| f.eq_ignore_ascii_case("VRT")) || path.to_ascii_lowercase().ends_with(".vrt"))
-    {
+    // As `terrio mosaic` decides: the format wins, else the extension.
+    let vrt_dst = dst.filter(|path| match format {
+        Some(f) => terrio::formats::RasterDriver::from_name(f) == Some(terrio::formats::RasterDriver::VRT),
+        None => path.to_ascii_lowercase().ends_with(".vrt"),
+    });
+    if options.is_some() && vrt_dst.is_some() {
         return Err(invalid("creation options do not apply to a VRT output"));
     }
-    if let Some(path) = dst.filter(|d| d.to_ascii_lowercase().ends_with(".vrt")) {
+    if let Some(path) = vrt_dst {
         // Only the headers of the sources are read, not their pixels.
         let mut inputs = Vec::new();
         for item in raster_items(srcs)? {
