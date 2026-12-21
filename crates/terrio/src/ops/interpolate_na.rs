@@ -16,9 +16,10 @@
 //!
 //! Points of a grid are often cocircular or equidistant, where the Delaunay triangulation and the
 //! nearest point are not unique: SciPy's choice depends on rounding (and on qhull), so results can
-//! differ from its there. Here, equidistant pixels give the leftmost, then the uppermost one, and
-//! evenly spaced coordinates are replaced by exact multiples of the pixel size, so that a
-//! raster's origin does not change the result.
+//! differ from its there. Here, [`nearest_valid`] takes the leftmost, then the uppermost of
+//! equidistant pixels; [`interpolate`] makes no promise on the triangles it chooses. Evenly spaced
+//! coordinates are replaced by exact multiples of the pixel size, so that a raster's origin does
+//! not change the result.
 
 use crate::{Error, Result};
 use spade::handles::{FixedVertexHandle, InnerTag};

@@ -307,8 +307,8 @@ same_as_rioxarray = dem.terrio.interpolate_na("linear", engine="scipy")  # with 
 values. The two engines use the same methods, but the pixels of a regular grid are often equally
 near, or on one circle, where the nearest pixel and the triangles are not unique, and each engine then makes its own choice. At a single
 missing pixel, for example, `linear` averages either its left and right or its upper and lower
-neighbours. Terrio takes the leftmost, then the uppermost, of equally near pixels. It needs
-strictly increasing or decreasing coordinates. When all the valid pixels are on one line, it leaves
+neighbours. For `nearest`, Terrio takes the leftmost, then the uppermost, of equally near pixels.
+It needs strictly increasing or decreasing coordinates. When all the valid pixels are on one line, it leaves
 nodata where SciPy raises an error.
 
 ### Zonal statistics of cubes

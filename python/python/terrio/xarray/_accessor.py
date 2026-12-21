@@ -1977,8 +1977,10 @@ class TerrioArray(XRasterBase):
         valid = ~np.isnan(src_data) if isnan else src_data != self.nodata
         if engine == "scipy":
             return self._interpolate_na_scipy(src_data, valid, method)
+        # As SciPy's, linear and cubic results are float64 (complex128 for complex data).
+        dtype = "complex128" if np.iscomplexobj(src_data) else "float64"
         if not valid.any():
-            return np.asarray(src_data)
+            return np.asarray(src_data, dtype=None if method == "nearest" else dtype)
         x = np.asarray(self._obj.coords[self.x_dim].values, dtype="float64")
         y = np.asarray(self._obj.coords[self.y_dim].values, dtype="float64")
         if method == "nearest":
@@ -1988,10 +1990,9 @@ class TerrioArray(XRasterBase):
         def interpolate(values: np.ndarray, fill: float) -> np.ndarray:
             return _terrio._interpolate_na(values.astype("float64"), valid, x, y, method, fill)
 
-        # As SciPy's, the result is float64 (complex128 for complex data).
         if np.iscomplexobj(src_data):
             fill = complex(self.nodata)
-            out = np.empty(src_data.shape, dtype="complex128")
+            out = np.empty(src_data.shape, dtype=dtype)
             out.real = interpolate(src_data.real, fill.real)
             out.imag = interpolate(src_data.imag, fill.imag)
             return out

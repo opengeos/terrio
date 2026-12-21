@@ -108,6 +108,17 @@ def test_types_bands_and_datasets():
     np.testing.assert_array_equal(ds["dem"].values, expected)
 
 
+@pytest.mark.parametrize("dtype", ["uint8", "float32", "complex64"])
+@pytest.mark.parametrize("method", METHODS)
+def test_dtype_does_not_depend_on_the_valid_pixels(method, dtype):
+    _, x, y = surface()
+    some = np.where(holes(), 7, 0).astype(dtype)
+    wide = "complex128" if dtype == "complex64" else "float64"
+    for values in (some, np.zeros_like(some)):
+        out = array(values, x, y, 0).terrio.interpolate_na(method)
+        assert out.dtype == (dtype if method == "nearest" else wide)
+
+
 def test_nothing_to_use_and_bad_arguments():
     values, x, y = surface()
     empty = array(np.full((H, W), -1.0), x, y, -1)
