@@ -131,6 +131,16 @@ fn reserve<T>(n: usize, err: impl FnOnce() -> Error) -> Result<Vec<T>> {
     Ok(out)
 }
 
+/// Appends `x` to `out`, returning `err()` if growing the vector fails.
+#[inline]
+fn try_push<T>(out: &mut Vec<T>, x: T, err: impl FnOnce() -> Error) -> Result<()> {
+    if out.len() == out.capacity() {
+        out.try_reserve(1).map_err(|_| err())?;
+    }
+    out.push(x);
+    Ok(())
+}
+
 /// [`label`] with strips of `rows_per` rows (the result does not depend on it).
 fn label_in_strips<K: PartialEq + Copy + Send + Sync>(
     w: usize,
@@ -171,13 +181,15 @@ fn label_in_strips<K: PartialEq + Copy + Send + Sync>(
                     x += 1;
                 }
                 // Run indices are `u32`, below `NONE`.
-                if s.start.len() >= NONE as usize {
-                    return Err(too_many(s.start.len()));
+                let id = s.start.len();
+                if id >= NONE as usize {
+                    return Err(too_many(id));
                 }
-                s.parent.push(s.start.len() as u32);
-                s.start.push(x0 as u32);
-                s.end.push(x as u32);
-                s.key.push(k);
+                let next = id + 1;
+                try_push(&mut s.parent, id as u32, || too_many(next))?;
+                try_push(&mut s.start, x0 as u32, || too_many(next))?;
+                try_push(&mut s.end, x as u32, || too_many(next))?;
+                try_push(&mut s.key, k, || too_many(next))?;
             }
             let row = first..s.start.len();
             join_rows(&s.start, &s.end, &s.key, &mut s.parent, prev, row.clone(), eight);
@@ -228,8 +240,9 @@ fn label_in_strips<K: PartialEq + Copy + Send + Sync>(
     for i in 0..total {
         let p = parent[i] as usize;
         if p == i {
-            parent[i] = keys.len() as u32;
-            keys.push(key[i]);
+            let id = keys.len();
+            try_push(&mut keys, key[i], || too_many(id + 1))?;
+            parent[i] = id as u32;
         } else {
             parent[i] = parent[p];
         }

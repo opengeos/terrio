@@ -95,13 +95,11 @@ fn label_regions<T: Pixel, K: PartialEq + Copy + Send + Sync>(
         }
     };
     let r = rle_ccl::label(w, h, eight, valid, |y, x| key(data[y * w + x]))?;
-    Ok(rle_ccl::Regions {
-        row_start: r.row_start,
-        start: r.start,
-        end: r.end,
-        region: r.region,
-        key: r.key.into_iter().map(value).collect(),
-    })
+    let mut keys = Vec::new();
+    keys.try_reserve_exact(r.key.len())
+        .map_err(|_| Error::ResourceLimit(format!("cannot allocate {} region values to polygonize", r.key.len())))?;
+    keys.extend(r.key.into_iter().map(value));
+    Ok(rle_ccl::Regions { row_start: r.row_start, start: r.start, end: r.end, region: r.region, key: keys })
 }
 
 /// Polygonizes a raster band into a layer of polygons with the pixel value in a field.
