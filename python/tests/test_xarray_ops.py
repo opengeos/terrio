@@ -590,6 +590,11 @@ def test_zonal_stats_of_a_cube_without_zone_pixels(cube):
     assert np.isnan(off.sel(statistic="mean").values).all()
     empty = cube.isel(time=slice(0, 0)).terrio.zonal_stats((0.0, 0.0, 1.0, 1.0), stats=["mean"])
     assert empty.sizes["time"] == 0
+    for data in (cube, cube.chunk({"time": 1})):  # weighted too, in memory and dask
+        weighted = data.terrio.zonal_stats(
+            (0.0, 0.0, 1.0, 1.0), stats=["weighted_mean"], weights=cube.isel(time=0, drop=True)
+        )
+        assert np.isnan(weighted.values).all()
 
 
 def _zones_with_property(files, name, value):

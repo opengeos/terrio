@@ -414,7 +414,8 @@ def _reduce(arrays, other, shape, fills, reducer, boxes, budget, weight=None) ->
     if weight is not None:
         # The weights of a block, and of the one read ahead, shared by every slice; of their
         # own chunks, which may be taller than the data's.
-        held = max(read_pixels(r, c, weight[0]) for r, c, _ in blocks) * weight[0].dtype.itemsize
+        held = max((read_pixels(r, c, weight[0]) for r, c, _ in blocks), default=0)
+        held *= weight[0].dtype.itemsize
         budget = max(budget - 2 * held, 1)
     per = math.prod(shape[1:]) if other else 1
     pixels = [per * largest * a.dtype.itemsize for a in arrays]
