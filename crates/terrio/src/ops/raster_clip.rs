@@ -8,7 +8,7 @@ use super::translate::{TranslateOptions, translate};
 use super::warp::{AlphaBand, Cutline, Polygons, WarpOptions, warp};
 use crate::crs::{SpatialRef, Transformer};
 use crate::vector::{Geometry, Layer};
-use crate::{Error, RasterDataset, Result, Window};
+use crate::{Error, LazyRaster, RasterDataset, Result, Window, WindowOptions};
 
 /// The window of a north-up `width` x `height` grid with geotransform `gt` that covers `bbox`
 /// (`[xmin, ymin, xmax, ymax]`), rounded to whole pixels: an edge within GDAL's 0.001-pixel
@@ -120,67 +120,135 @@ pub struct RasterClipOptions {
 /// [`Error::InvalidArgument`] for a raster without a finite north-up geotransform, a bottom-up
 /// raster, an empty region, or an extent not inside the raster unless `allow_outside`.
 pub fn clip(ds: &RasterDataset, o: &RasterClipOptions) -> Result<RasterDataset> {
-    let invalid = |s: &str| Error::InvalidArgument(s.to_string());
-    let gt = ds.geo_transform();
-    if !gt.iter().all(|v| v.is_finite()) {
-        return Err(invalid("raster clip requires a finite geotransform"));
-    }
-    if gt[2] != 0. || gt[4] != 0. {
-        return Err(invalid("raster clip of a raster whose geotransform has rotation terms is not supported"));
-    }
-    if gt[1] <= 0. || gt[5] > 0. {
-        return Err(invalid("raster clip of a bottom-up raster is not supported"));
-    }
-    let (mut polygons, crs) = match &o.extent {
-        ClipExtent::Bbox(b, crs) => {
-            let r = super::vector_clip::ClipRegion::bbox(*b, crs.clone())?;
-            (region_polygons(&r.geometry), r.crs)
-        }
-        ClipExtent::Region(r) => (region_polygons(&r.geometry), r.crs.clone()),
-    };
-    let mut env = envelope(&polygons).ok_or_else(|| invalid("the clip region has no polygon"))?;
-    if o.only_bbox {
-        polygons = vec![vec![rect_ring(env)]];
-    }
-    let from = crs.clone().unwrap_or_else(|| ds.crs());
-    let ds_crs = ds.crs();
-    let rect = polygons.len() == 1 && polygons[0].len() == 1 && is_rectangle(&polygons[0][0]);
-    if rect && !o.add_alpha {
-        if !o.allow_outside {
-            let e = bounds_in(env, &from, &ds_crs)?;
-            bbox_window(&gt, ds.raster.cols, ds.raster.rows, [e.0, e.1, e.2, e.3])?;
-        }
-        let t = TranslateOptions { proj_win: Some((env.0, env.3, env.2, env.1)), proj_win_srs: crs, ..Default::default() };
-        return translate(ds, &t);
-    }
-    // The envelope in the raster's CRS, from the transformed vertices as GDAL takes it.
-    if !from.is_unknown() && !ds_crs.is_unknown() && !from.same_as(&ds_crs) {
-        let t = Transformer::new(&from, &ds_crs)?;
-        let mut pts: Vec<(f64, f64)> = polygons.iter().flatten().flatten().copied().collect();
-        t.transform_slice(&mut pts)?;
-        env = envelope(&vec![vec![pts]]).ok_or_else(|| invalid("the clip region has no polygon"))?;
-    }
-    let r = ds.raster.extent();
-    if !o.allow_outside && !(r.x_min <= env.0 && r.y_min <= env.1 && env.2 <= r.x_max && env.3 <= r.y_max) {
-        return Err(invalid(
-            "the clip region is partially or totally outside the extent of the raster; allow the extent outside the source to proceed",
-        ));
-    }
-    const EPS: f64 = 1e-3;
+    let plan = Plan::new(&ds.geo_transform(), ds.crs(), o)?;
+    plan.check_inside(&ds.raster.extent(), ds.raster.cols, ds.raster.rows, o)?;
+    plan.run(ds, o)
+}
+
+/// [`clip`] of a raster read by window: only the pixels the clip needs are read, and the result
+/// is that of [`clip`] on the whole raster.
+///
+/// # Errors
+///
+/// As [`clip`], plus any error of reading the window.
+pub fn clip_lazy(src: &mut LazyRaster, o: &RasterClipOptions) -> Result<RasterDataset> {
+    let h = src.header();
+    let (cols, rows) = (h.raster.cols, h.raster.rows);
+    let gt = h.geo_transform();
+    let plan = Plan::new(&gt, h.crs(), o)?;
+    plan.check_inside(&h.raster.extent(), cols, rows, o)?;
+    // The envelope in pixels, a margin around it for the rounding of translate and of the warp's
+    // snapping, clamped to the grid. Outside the grid the in-memory path pads, as `clip` does.
+    const MARGIN: f64 = 2.;
     let (px, py) = (gt[1], -gt[5]);
-    let min_x = gt[0] + ((env.0 - gt[0]) / px + EPS).floor() * px;
-    let max_x = gt[0] + ((env.2 - gt[0]) / px - EPS).ceil() * px;
-    let max_y = gt[3] - ((gt[3] - env.3) / py + EPS).floor() * py;
-    let min_y = gt[3] - ((gt[3] - env.1) / py - EPS).ceil() * py;
-    let w = WarpOptions {
-        extent: Some((min_x, min_y, max_x, max_y)),
-        resolution: Some((px, py)),
-        cutline: Some(Cutline { polygons, srs: crs }),
-        cutline_all_touched: true,
-        dst_alpha: if o.add_alpha { AlphaBand::Last } else { AlphaBand::Auto },
-        ..Default::default()
-    };
-    warp(&[ds], &w)
+    let e = plan.src_env;
+    let lo = |v: f64, n: usize| (v.floor() - MARGIN).clamp(0., n as f64);
+    let hi = |v: f64, n: usize| (v.ceil() + MARGIN).clamp(0., n as f64);
+    let (x0, x1) = (lo((e.0 - gt[0]) / px, cols), hi((e.2 - gt[0]) / px, cols));
+    let (y0, y1) = (lo((gt[3] - e.3) / py, rows), hi((gt[3] - e.1) / py, rows));
+    // A window that misses the grid reads one pixel, which the path pads away.
+    let (x0, y0) = (x0.min(cols as f64 - 1.) as usize, y0.min(rows as f64 - 1.) as usize);
+    let window =
+        Window { x: x0, y: y0, width: ((x1 as usize).saturating_sub(x0)).max(1), height: ((y1 as usize).saturating_sub(y0)).max(1) };
+    let ds = src.read_window(window, &WindowOptions::default())?;
+    plan.run(&ds, o)
+}
+
+/// What a clip keeps, worked out from the geotransform and CRS alone.
+struct Plan {
+    polygons: Polygons,
+    /// The extent's CRS, `None` for the raster's.
+    crs: Option<SpatialRef>,
+    /// The extent's envelope, in `crs`.
+    env: (f64, f64, f64, f64),
+    /// The envelope in the raster's CRS.
+    src_env: (f64, f64, f64, f64),
+    gt: [f64; 6],
+    rect: bool,
+}
+
+impl Plan {
+    fn new(gt: &[f64; 6], ds_crs: SpatialRef, o: &RasterClipOptions) -> Result<Plan> {
+        let invalid = |s: &str| Error::InvalidArgument(s.to_string());
+        if !gt.iter().all(|v| v.is_finite()) {
+            return Err(invalid("raster clip requires a finite geotransform"));
+        }
+        if gt[2] != 0. || gt[4] != 0. {
+            return Err(invalid("raster clip of a raster whose geotransform has rotation terms is not supported"));
+        }
+        if gt[1] <= 0. || gt[5] > 0. {
+            return Err(invalid("raster clip of a bottom-up raster is not supported"));
+        }
+        let (mut polygons, crs) = match &o.extent {
+            ClipExtent::Bbox(b, crs) => {
+                let r = super::vector_clip::ClipRegion::bbox(*b, crs.clone())?;
+                (region_polygons(&r.geometry), r.crs)
+            }
+            ClipExtent::Region(r) => (region_polygons(&r.geometry), r.crs.clone()),
+        };
+        let env = envelope(&polygons).ok_or_else(|| invalid("the clip region has no polygon"))?;
+        if o.only_bbox {
+            polygons = vec![vec![rect_ring(env)]];
+        }
+        let from = crs.clone().unwrap_or_else(|| ds_crs.clone());
+        let rect = polygons.len() == 1 && polygons[0].len() == 1 && is_rectangle(&polygons[0][0]);
+        let mut src_env = env;
+        if rect && !o.add_alpha {
+            src_env = bounds_in(env, &from, &ds_crs)?;
+        } else if !from.is_unknown() && !ds_crs.is_unknown() && !from.same_as(&ds_crs) {
+            // The envelope from the transformed vertices, as GDAL takes it.
+            let t = Transformer::new(&from, &ds_crs)?;
+            let mut pts: Vec<(f64, f64)> = polygons.iter().flatten().flatten().copied().collect();
+            t.transform_slice(&mut pts)?;
+            src_env = envelope(&vec![vec![pts]]).ok_or_else(|| invalid("the clip region has no polygon"))?;
+        }
+        Ok(Plan { polygons, crs, env, src_env, gt: *gt, rect })
+    }
+
+    /// The refusal of an extent reaching past the raster, unless `allow_outside`.
+    fn check_inside(&self, r: &crate::raster::Extent, cols: usize, rows: usize, o: &RasterClipOptions) -> Result<()> {
+        if o.allow_outside {
+            return Ok(());
+        }
+        if self.rect && !o.add_alpha {
+            let e = self.src_env;
+            bbox_window(&self.gt, cols, rows, [e.0, e.1, e.2, e.3])?;
+        } else {
+            let env = self.src_env;
+            if !(r.x_min <= env.0 && r.y_min <= env.1 && env.2 <= r.x_max && env.3 <= r.y_max) {
+                return Err(Error::InvalidArgument(
+                    "the clip region is partially or totally outside the extent of the raster; allow the extent outside the source to proceed".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn run(self, ds: &RasterDataset, o: &RasterClipOptions) -> Result<RasterDataset> {
+        let Plan { polygons, crs, env, src_env, rect, .. } = self;
+        if rect && !o.add_alpha {
+            let t = TranslateOptions { proj_win: Some((env.0, env.3, env.2, env.1)), proj_win_srs: crs, ..Default::default() };
+            return translate(ds, &t);
+        }
+        // A window's geotransform is the raster's shifted by whole pixels, so the snapping is the same.
+        let gt = ds.geo_transform();
+        let env = src_env;
+        const EPS: f64 = 1e-3;
+        let (px, py) = (gt[1], -gt[5]);
+        let min_x = gt[0] + ((env.0 - gt[0]) / px + EPS).floor() * px;
+        let max_x = gt[0] + ((env.2 - gt[0]) / px - EPS).ceil() * px;
+        let max_y = gt[3] - ((gt[3] - env.3) / py + EPS).floor() * py;
+        let min_y = gt[3] - ((gt[3] - env.1) / py - EPS).ceil() * py;
+        let w = WarpOptions {
+            extent: Some((min_x, min_y, max_x, max_y)),
+            resolution: Some((px, py)),
+            cutline: Some(Cutline { polygons, srs: crs }),
+            cutline_all_touched: true,
+            dst_alpha: if o.add_alpha { AlphaBand::Last } else { AlphaBand::Auto },
+            ..Default::default()
+        };
+        warp(&[ds], &w)
+    }
 }
 
 fn region_polygons(g: &Geometry) -> Polygons {
@@ -538,5 +606,73 @@ mod tests {
         let utm = SpatialRef::from_epsg(32613).unwrap();
         let flat = "POLYGON ((-104.9 40.2, -104.7 40.2, -104.8 40.2, -104.9 40.2))";
         assert!(matches!(vector_bbox_window(&UTM_GT, 1200, 600, &utm, &layer_of(&[flat])), Err(Error::InvalidArgument(_))));
+    }
+
+    fn same(a: &RasterDataset, b: &RasterDataset, what: &str) {
+        assert_eq!((a.raster.cols, a.raster.rows, a.raster.bands), (b.raster.cols, b.raster.rows, b.raster.bands), "{what}");
+        assert_eq!(a.geo_transform(), b.geo_transform(), "{what}");
+        assert_eq!((a.raster.nodata, a.has_nodata), (b.raster.nodata, b.has_nodata), "{what}");
+        assert_eq!(a.raster.data.to_f64_vec(), b.raster.data.to_f64_vec(), "{what}");
+        assert!(a.crs().same_as(&b.crs()), "{what}");
+    }
+
+    /// The raster written as a GeoTIFF, with an internal mask when `mask` and 8x8 tiles.
+    fn tiff(mask: bool) -> Vec<u8> {
+        let m = mask.then(|| (0..1200).map(|i| u8::from(i % 7 != 0)).collect());
+        let o = crate::RasterWriteOptions { tile_size: Some(16), mask: m, ..Default::default() };
+        crate::memory::write_raster_bytes(&utm_raster(), "a.tif", &o).unwrap()
+    }
+
+    #[test]
+    fn clip_lazy_equals_clip_on_the_loaded_raster() {
+        let utm = SpatialRef::from_epsg(32613).unwrap();
+        let wgs = SpatialRef::from_epsg(4326).unwrap();
+        let cases = [
+            ("bbox", opts(ClipExtent::Bbox([500055.0, 4439720.0, 500255.0, 4439900.0], None))),
+            ("bbox_crs", opts(ClipExtent::Bbox([-104.9993, 40.1081, -104.9970, 40.1097], Some(wgs)))),
+            ("bbox_utm_crs", opts(ClipExtent::Bbox([500055.0, 4439720.0, 500255.0, 4439900.0], Some(utm)))),
+            ("only_bbox", RasterClipOptions { only_bbox: true, ..opts(region(TRIANGLE_WGS, 4326)) }),
+            ("mask_utm", opts(region(TRIANGLE_UTM, 32613))),
+            ("mask_wgs", opts(region(TRIANGLE_WGS, 4326))),
+            ("add_alpha", RasterClipOptions { add_alpha: true, ..opts(region(TRIANGLE_UTM, 32613)) }),
+            (
+                "rect_alpha",
+                RasterClipOptions { add_alpha: true, ..opts(ClipExtent::Bbox([500055.0, 4439720.0, 500255.0, 4439900.0], None)) },
+            ),
+            ("rect_outside_refused", opts(ClipExtent::Bbox([499900.0, 4439800.0, 500100.0, 4440100.0], None))),
+            (
+                "rect_outside_allowed",
+                RasterClipOptions { allow_outside: true, ..opts(ClipExtent::Bbox([499900.0, 4439800.0, 500100.0, 4440100.0], None)) },
+            ),
+            (
+                "rect_far_outside_allowed",
+                RasterClipOptions { allow_outside: true, ..opts(ClipExtent::Bbox([400000.0, 4339800.0, 400100.0, 4339900.0], None)) },
+            ),
+            ("mask_outside_refused", opts(region("POLYGON((499950 4439900,500150 4440050,500100 4439800,499950 4439900))", 32613))),
+            (
+                "mask_outside_allowed",
+                RasterClipOptions {
+                    allow_outside: true,
+                    ..opts(region("POLYGON((499950 4439900,500150 4440050,500100 4439800,499950 4439900))", 32613))
+                },
+            ),
+        ];
+        for with_mask in [false, true] {
+            for (name, o) in &cases {
+                let whole = crate::memory::open_raster_bytes(tiff(with_mask), "a.tif").unwrap();
+                let mut lazy = crate::memory::open_raster_lazy_bytes(tiff(with_mask), "a.tif").unwrap();
+                let (a, b) = (clip(&whole, o), super::clip_lazy(&mut lazy, o));
+                let what = format!("{name} mask={with_mask}");
+                match (a, b) {
+                    (Ok(a), Ok(b)) => same(&a, &b, &what),
+                    // A window missing the raster is refused by translate with the window's coordinates,
+                    // which are those of the one pixel read.
+                    (Err(Error::InvalidArgument(a)), Err(Error::InvalidArgument(b))) => {
+                        assert!(name.contains("far") || a == b, "{what}: {a} vs {b}")
+                    }
+                    (a, b) => panic!("{what}: {:?} vs {:?}", a.map(|_| ()), b.map(|_| ())),
+                }
+            }
+        }
     }
 }
