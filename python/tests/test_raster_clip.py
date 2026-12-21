@@ -215,7 +215,7 @@ def test_writing_dst_keeps_a_template_that_is_its_mask_sidecar(src, tmp_path):
         src, str(template), bbox=(500000.0, 4439700.0, 500400.0, 4440000.0), format="GTiff"
     )
     dst = str(tmp_path / "o.tif")
-    src.write(dst)  # replacing an existing file is what removes its stale sidecars
+    src.write(dst)  # so the clip below replaces an existing file, which removes its stale sidecars
     terrio.clip_raster(src, dst, like=str(template))
     assert template.exists()
 

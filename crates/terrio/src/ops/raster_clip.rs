@@ -221,6 +221,8 @@ fn result_mask(src: &mut LazyRaster, out: &RasterDataset, cols: usize, rows: usi
 struct MaskedWindow<'a> {
     ds: &'a RasterDataset,
     mask: Vec<u8>,
+    /// The window as a reader, made on the first partial read (a warp split into chunks).
+    parts: Option<LazyRaster>,
 }
 
 #[cfg(feature = "vector-ops")]
@@ -239,11 +241,11 @@ impl WarpSource for MaskedWindow<'_> {
         }
         Ok(Some(out))
     }
-    fn read_window(&mut self, window: Window, _options: &WindowOptions) -> Result<RasterDataset> {
-        if window != Window::full(self.ds.raster.cols, self.ds.raster.rows) {
-            return Err(Error::Unsupported("a masked clip window is read whole".into()));
+    fn read_window(&mut self, window: Window, options: &WindowOptions) -> Result<RasterDataset> {
+        if window == Window::full(self.ds.raster.cols, self.ds.raster.rows) {
+            return Ok(self.ds.clone());
         }
-        Ok(self.ds.clone())
+        self.parts.get_or_insert_with(|| LazyRaster::from(self.ds.clone())).read_window(window, options)
     }
 }
 
@@ -353,7 +355,7 @@ impl Plan {
             ..Default::default()
         };
         match mask {
-            Some(mask) => warp_sources(&mut [&mut MaskedWindow { ds, mask }], &w),
+            Some(mask) => warp_sources(&mut [&mut MaskedWindow { ds, mask, parts: None }], &w),
             None => warp(&[ds], &w),
         }
     }
@@ -905,5 +907,24 @@ mod tests {
             }
             assert!(hidden > 0, "the mask hides some pixels the polygon keeps");
         }
+    }
+    /// A warp that splits its output into chunks reads the masked window in parts.
+    #[test]
+    fn a_masked_window_warped_in_chunks_equals_one_warp() {
+        use super::{WarpOptions, Window, WindowOptions, warp_sources};
+        let mut src = crate::memory::open_raster_lazy_bytes(tiff(true), "a.tif").unwrap();
+        let (cols, rows) = (src.width(), src.height());
+        let full = Window::full(cols, rows);
+        let ds = src.read_window(full, &WindowOptions::default()).unwrap();
+        let mask = src.read_mask(full, None).unwrap().unwrap();
+        let gt = ds.geo_transform();
+        let base = WarpOptions { resolution: Some((gt[1], -gt[5])), ..Default::default() };
+        let warp_with = |memory_limit: f64| {
+            let o = WarpOptions { memory_limit, ..base.clone() };
+            warp_sources(&mut [&mut super::MaskedWindow { ds: &ds, mask: mask.clone(), parts: None }], &o).unwrap()
+        };
+        let (whole, chunked) = (warp_with(64.0 * 1024.0 * 1024.0), warp_with(1.0));
+        assert_eq!(whole.raster.data.to_f64_vec(), chunked.raster.data.to_f64_vec());
+        assert!(whole.raster.data.to_f64_vec().contains(&255.0), "the mask hides some pixels");
     }
 }

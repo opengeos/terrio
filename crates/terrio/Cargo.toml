@@ -556,4 +556,4 @@ required-features = ["netcdf-hdf5"]
 [[test]]
 name = "raster_clip_lazy"
 path = "tests/raster_clip_lazy.rs"
-required-features = ["remote"]
+required-features = ["remote", "vector-ops"]

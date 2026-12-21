@@ -114,7 +114,8 @@ def compare(ref, out, known=None, src=None):
     masks = int((g['mask'] != t['mask']).sum())
     if pixels or flags or masks:
         detail = f'{pixels} of {g["data"].size} pixels differ, mask flags GDAL {g["flags"]} terrio {t["flags"]}, {masks} mask values differ'
-        if known == 'densify' and not flags:
+        # The known differences are bounded by their measured counts, so a regression in those cases differs.
+        if known == 'densify' and not flags and pixels <= 155 * g['data'].shape[0]:
             return 'not compared', (f"known difference: terrio's warp cutline is not densified before reprojection "
                                     f"(GDAL 3.13.3 GDALWARP_DENSIFY_CUTLINE=YES, gdalwarp_lib.cpp:5289-5345); "
                                     f"{pixels} of {g['data'].size} pixels differ, {masks} mask values differ")
@@ -140,7 +141,7 @@ def compare(ref, out, known=None, src=None):
             return 'not compared', (f"known difference: terrio applies the source's dataset mask to a polygon clip and "
                                     f"GDAL's all-touched cutline warp ignores it; {pixels} of {g['data'].size} pixels differ, "
                                     f"all at source-masked pixels and empty in terrio, {masks} mask values differ")
-        if known == 'corner' and not flags:
+        if known == 'corner' and not flags and pixels <= 1:
             def valid(d):
                 return int((d['mask'] != 0).sum())
 
