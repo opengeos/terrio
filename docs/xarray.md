@@ -316,7 +316,10 @@ too, so it no longer gives a `Layer` with `bands=`. Squeeze the dimension first
   float64 for other input types. NaN where a zone has no valid pixel.
 - A Dataset gives one such variable per spatial variable, sharing `geometry`.
 
-Options: `stats`, `all_touched`, `fractional`, `layer` and `batch_bytes`. The cube is reduced a
+Options: `stats`, `all_touched`, `fractional`, `layer`, `batch_bytes` and `weights`, a 2-D
+DataArray on the cube's grid for `weighted_mean`, `weighted_sum` and `weighted_stddev`, the
+same for every slice (unused without them); its nodata or non-finite weights make a zone's
+weighted statistics NaN, as a weighting raster does. The cube is reduced a
 few slices at a time (whole dask chunks of its first other dimension), holding about
 `batch_bytes` (512 MiB by default): only the strips holding zone pixels are read, and of a dask
 array only the chunks near a zone are computed, each once. Variables of a Dataset on one grid
@@ -332,7 +335,8 @@ Limits: the zones are rasterized once per grid and strip height, and their geome
 in memory; the result is held in memory (zones × slices × statistics); strips never cross a
 dask chunk edge, so chunks
 of very uneven heights (or a prime common height) give strips of a few rows, which reads the
-same data in more, smaller pieces. Weighted statistics are not available on cubes.
+same data in more, smaller pieces. Weights that vary along the cube's other dimensions (one per
+date) are not supported; reduce each slice with its own weights.
 
 The other raster operations support two or three dimensions and compute dask arrays first;
 `zonal_stats` also supports cubes with any number of dimensions. Pixels masked

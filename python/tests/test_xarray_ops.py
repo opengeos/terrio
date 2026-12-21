@@ -472,8 +472,74 @@ def test_zonal_stats_of_a_cube_selects_the_layer_of_any_zones_input(files, cube,
         cube.terrio.zonal_stats(zones.to_geojson(), stats=["mean"], layer="polygons")
 
 
+@pytest.mark.parametrize("fractional", [False, True])
+@pytest.mark.parametrize("weight_nodata", [None, 99.0])
+@pytest.mark.parametrize(
+    ("chunks", "flip", "weight_chunks"),
+    [
+        (None, None, None),
+        ({"time": 1, "y": 7, "x": 50}, None, None),
+        ({"time": 1, "y": 7, "x": 50}, None, {"y": 10}),
+        (None, {"y": slice(None, None, -1)}, None),
+    ],
+    ids=["numpy", "dask", "dask-weights", "south-up"],
+)
+def test_zonal_stats_of_a_cube_with_weights_matches_each_slice(
+    files, cube, fractional, weight_nodata, chunks, flip, weight_chunks
+):
+    """A cube's weighted statistics, of one 2-D weights array shared by every slice, are each
+    slice's from terrio.zonal_stats with the same weighting raster; weight nodata (one pixel,
+    in zone 1) makes only zone 1's weighted statistics NaN."""
+    pytest.importorskip("shapely")
+    from terrio.xarray import _ops
+
+    stats = ["weighted_mean", "weighted_sum", "weighted_stddev", "mean"]
+    xx = np.broadcast_to(np.arange(W), (H, W))
+    w = cube.isel(time=0, drop=True).copy(data=(xx % 5 * 0.5).astype("float32")).rename("w")
+    w.encoding = {}  # not the DEM's encoded nodata
+    w[70, 100] = 99.0  # inside zone 1 only
+    w = w.terrio.write_nodata(weight_nodata)
+    data = cube.chunk(chunks) if chunks else cube
+    weights = w.isel({"y": flip["y"]}) if flip else w
+    weights = weights.chunk(weight_chunks) if weight_chunks else weights
+    got = (data.isel(flip) if flip else data).terrio.zonal_stats(
+        files["zones"], stats=stats, fractional=fractional, weights=weights
+    )
+    for i in range(cube.sizes["time"]):
+        columns = terrio.zonal_stats(
+            files["zones"],
+            [_ops.to_raster(cube.isel(time=i))],
+            stats=stats,
+            fractional=fractional,
+            weights=_ops.to_raster(w),
+        ).columns()
+        for s in stats:
+            expected = np.array([np.nan if v is None else v for v in columns[f"raster1_b1_{s}"]])
+            np.testing.assert_allclose(
+                got.isel(time=i).sel(statistic=s).values, expected, rtol=1e-6
+            )
+    weighted = got.sel(statistic="weighted_mean").isel(time=0).values
+    assert np.isnan(weighted).tolist() == [False, weight_nodata is not None, False]
+
+
+def test_zonal_stats_of_a_cube_refuses_weights_it_cannot_read(files, cube):
+    """Weights are a 2-D DataArray on the cube's grid, and weighted statistics need them."""
+    w = cube.isel(time=0, drop=True)
+    stats = ["weighted_mean"]
+    with pytest.raises(ValueError, match="need weights="):
+        cube.terrio.zonal_stats(files["zones"], stats=stats)
+    with pytest.raises(TypeError, match="must be a 2-D DataArray"):
+        cube.terrio.zonal_stats(files["zones"], stats=stats, weights=files["dem"])
+    with pytest.raises(ValueError, match="must be 2-D"):
+        cube.terrio.zonal_stats(files["zones"], stats=stats, weights=cube)
+    with pytest.raises(ValueError, match="on the grid of every array"):
+        cube.terrio.zonal_stats(files["zones"], stats=stats, weights=w.isel(x=slice(1, None)))
+    # Unused without a weighted statistic, as for a 2-D array.
+    cube.terrio.zonal_stats(files["zones"], stats=["mean"], weights=files["dem"])
+
+
 def test_zonal_stats_of_a_cube_refuses_2d_only_options_by_name(files, cube):
-    """Options of 2-D arrays only (bands, weights...) name themselves and the cube's options."""
+    """Options of 2-D arrays only (bands, weight_band...) name themselves and the cube's options."""
     with pytest.raises(TypeError, match="bands: not available on arrays with dimensions"):
         cube.terrio.zonal_stats(files["zones"], bands=[1])
 

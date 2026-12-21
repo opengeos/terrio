@@ -809,6 +809,8 @@ struct Reducer {
     fids: Vec<u64>,
     windows: Vec<Window>,
     strip_rows: usize,
+    /// Whether a statistic is weighted: windows then come with their weights.
+    weighted: bool,
 }
 
 impl Reducer {
@@ -823,11 +825,12 @@ impl ZonalReducer {
     /// terrio's strip size for one f64 band of this width; give a tiled source's block height to
     /// read each block once) that hold zone pixels, each over the rows and columns of those
     /// pixels. Zones in another CRS than the grid's are reprojected, as `zonal_stats` does.
-    /// Weighted statistics are not supported, nor are `dst_srs` and `decimal_places` used.
+    /// Weighted statistics take their weights from [`ZonalStream::add_weighted`]; `weights`,
+    /// `dst_srs` and `decimal_places` are not used.
     ///
     /// # Errors
     ///
-    /// - [`Error::InvalidArgument`] for no statistics, a duplicate or weighted statistic, a
+    /// - [`Error::InvalidArgument`] for no statistics, a duplicate statistic, a
     ///   quantile outside 0-100, `fractional` with `all_touched`, `strip_rows` of 0, a grid
     ///   without pixels, over `u32::MAX` rows or columns, or with a non-finite or non-invertible
     ///   geotransform, or a zone that is not a polygon, has non-finite coordinates, or cannot be
@@ -837,9 +840,6 @@ impl ZonalReducer {
     pub fn new(zones: &Layer, grid: Grid, options: &ZonalOptions, strip_rows: Option<usize>) -> Result<Self> {
         if options.fractional && options.all_touched {
             return Err(Error::InvalidArgument("fractional coverage and all_touched are mutually exclusive".into()));
-        }
-        if options.stats.iter().any(|s| s.uses_weights()) {
-            return Err(Error::InvalidArgument("weighted statistics need a weighting raster, which ZonalReducer does not take".into()));
         }
         if options.stats.is_empty() {
             return Err(Error::InvalidArgument("zonal statistics needs at least one statistic".into()));
@@ -854,8 +854,17 @@ impl ZonalReducer {
         let fids = zones.features.iter().map(|f| f.fid).collect();
         let strip_rows = strip_rows.unwrap_or_else(|| super::strips::small_strip_rows(cols, 1, std::mem::size_of::<f64>(), None));
         let windows = reduce::strip_windows(&index, strip_rows);
+        let weighted = options.stats.iter().any(|s| s.uses_weights());
         Ok(Self {
-            inner: Arc::new(Reducer { index, stats: options.stats.clone(), fractional: options.fractional, fids, windows, strip_rows }),
+            inner: Arc::new(Reducer {
+                index,
+                stats: options.stats.clone(),
+                fractional: options.fractional,
+                fids,
+                windows,
+                strip_rows,
+                weighted,
+            }),
         })
     }
 
@@ -893,7 +902,12 @@ impl ZonalReducer {
     /// A reduction of one band over [`ZonalReducer::windows`]; pixels equal to `nodata`, or not
     /// finite, are left out.
     pub fn stream(&self, nodata: Option<f64>) -> ZonalStream {
-        ZonalStream { next: 0, state: reduce::StreamState::new(vec![nodata], &self.inner.plan(), None), reducer: self.inner.clone() }
+        ZonalStream {
+            next: 0,
+            failed: false,
+            state: reduce::StreamState::new(vec![nodata], &self.inner.plan(), None),
+            reducer: self.inner.clone(),
+        }
     }
 }
 
@@ -901,6 +915,8 @@ impl ZonalReducer {
 pub struct ZonalStream {
     reducer: Arc<Reducer>,
     next: usize,
+    /// A window failed part way (a negative weight): what was added is not all of it.
+    failed: bool,
     state: reduce::StreamState,
 }
 
@@ -922,10 +938,42 @@ impl ZonalStream {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidArgument`] for a window out of order or past the last, or data of the
-    /// wrong length. These are checked before any pixel is added, so the stream is unchanged and
-    /// can take the right window. After a panic caught by the caller, drop the stream.
+    /// [`Error::InvalidArgument`] for a window out of order or past the last, data of the
+    /// wrong length, or weighted statistics (which need [`add_weighted`](Self::add_weighted)).
+    /// These are checked before any pixel is added, so the stream is unchanged and can take the
+    /// right window. An error of the reduction itself (a weight) ends the stream. After a panic
+    /// caught by the caller, drop the stream.
     pub fn add(&mut self, window: usize, data: &RasterData) -> Result<()> {
+        if self.reducer.weighted {
+            return Err(Error::InvalidArgument("zonal stream: weighted statistics need the window's weights".into()));
+        }
+        self.add_with(window, data, None)
+    }
+
+    /// [`add`](Self::add) with the weights of the same pixels, as a weighting raster gives them
+    /// to `zonal_stats`: pixels whose weight equals `weight_nodata`, or is not finite, make the
+    /// zone's weighted statistics null, and a negative weight is an error. The weights are
+    /// unused without a weighted statistic.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`add`](Self::add), also for weights of the wrong length (checked first), and
+    /// [`Error::InvalidArgument`] for a negative weight in a zone or weighted statistics that
+    /// overflow, which ends the stream: every later call fails.
+    pub fn add_weighted(&mut self, window: usize, data: &RasterData, weights: &RasterData, weight_nodata: Option<f64>) -> Result<()> {
+        if weights.len() != data.len() {
+            return Err(Error::InvalidArgument(format!(
+                "zonal stream: window {window} has {} weights for {} pixels",
+                weights.len(),
+                data.len()
+            )));
+        }
+        // Unread without a weighted statistic, as `zonal_stats` reads no weighting raster then.
+        self.add_with(window, data, self.reducer.weighted.then_some((weights, weight_nodata)))
+    }
+
+    fn add_with(&mut self, window: usize, data: &RasterData, weights: Option<(&RasterData, Option<f64>)>) -> Result<()> {
+        self.check_not_failed()?;
         if window != self.next {
             return Err(Error::InvalidArgument(format!("zonal stream: got window {window}, expected window {}", self.next)));
         }
@@ -945,8 +993,19 @@ impl ZonalStream {
             )));
         }
         let r = &self.reducer;
-        self.state.add_strip(&r.index, &r.plan(), w, &reduce::Strip::of(std::borrow::Cow::Borrowed(data), w), None)?;
+        let weights = weights.map(|(values, nodata)| (reduce::Strip::of(std::borrow::Cow::Borrowed(values), w), nodata));
+        let weights = weights.as_ref().map(|(strip, nodata)| (strip, *nodata));
+        let added = self.state.add_strip(&r.index, &r.plan(), w, &reduce::Strip::of(std::borrow::Cow::Borrowed(data), w), weights);
+        self.failed = added.is_err();
+        added?;
         self.next += 1;
+        Ok(())
+    }
+
+    fn check_not_failed(&self) -> Result<()> {
+        if self.failed {
+            return Err(Error::InvalidArgument("zonal stream: a window failed part way, so the stream is ended".into()));
+        }
         Ok(())
     }
 
@@ -957,6 +1016,7 @@ impl ZonalStream {
     ///
     /// [`Error::InvalidArgument`] if windows are missing.
     pub fn check_complete(&self) -> Result<()> {
+        self.check_not_failed()?;
         let windows = self.reducer.windows.len();
         if self.next < windows {
             return Err(Error::InvalidArgument(format!("zonal stream: missing windows, {} of {windows} added", self.next)));
