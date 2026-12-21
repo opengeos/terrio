@@ -85,8 +85,8 @@ impl Default for InterpolateNaOptions<'_> {
 ///
 /// Returns a single-band raster with the source's nodata and georeferencing. `Nearest` keeps the
 /// band's type, and the other methods return Float64. These leave the pixels outside the convex
-/// hull of the valid ones at the band's nodata value, or unchanged when it has no nodata value. Distances are in the
-/// raster's coordinates, so they account for pixels that are not square.
+/// hull of the valid ones at the band's nodata value, or unchanged when it has no nodata value.
+/// Distances are in the raster's coordinates, so they account for pixels that are not square.
 ///
 /// ```no_run
 /// use terrio::ops::interpolate_na::{InterpolateNaMethod, InterpolateNaOptions, interpolate_na};
