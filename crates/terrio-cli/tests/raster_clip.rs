@@ -114,3 +114,13 @@ fn warp_wo_cutline_all_touched_keeps_pixels_the_cutline_touches() {
     assert_eq!(count("t.tif", &["--wo", "CUTLINE_ALL_TOUCHED=YES"]), 43);
     assert!(!run(d, &["warp", "g.tif", "x.tif", "--cutline", tri, "--wo", "CUTLINE_ALL_TOUCHED=MAYBE"]).status.success());
 }
+
+#[test]
+fn raster_clip_of_a_path_input_matches_gdal_values() {
+    let t = tempfile::tempdir().unwrap();
+    let d = t.path();
+    utm_source(d);
+    // gdal raster clip --geometry <TRIANGLE> --geometry-crs EPSG:32613 src.tif lazy.tif
+    ok(d, &["raster-clip", "src.tif", "lazy.tif", "--geometry", TRIANGLE, "--geometry-crs", "EPSG:32613"]);
+    assert_eq!(summary(&d.join("lazy.tif")), (21, 17, 1, (500050.0, 4439930.0), 183, 61904.0));
+}

@@ -141,3 +141,11 @@ def test_warp_cutline_all_touched_keeps_a_superset_of_centre_pixels(src):
     assert ((centre != 255) <= (touched != 255)).all() and (touched != 255).sum() > (
         centre != 255
     ).sum()
+
+
+def test_path_src_clips_like_the_raster(src, tmp_path):
+    path = str(tmp_path / "src.tif")
+    src.write(path)
+    out = terrio.clip_raster(path, geometry=TRIANGLE_UTM)
+    assert summary(out) == (21, 17, 1, (500050.0, 4439930.0), 183, 61904)
+    assert summary(out) == summary(terrio.clip_raster(src, geometry=TRIANGLE_UTM))

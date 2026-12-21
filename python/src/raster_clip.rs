@@ -1,11 +1,11 @@
 //! `clip_raster`: GDAL's `gdal raster clip`.
 
 use crate::invalid;
-use crate::ops::{finish_raster, input_raster, srs};
+use crate::ops::{finish_raster, input_raster, raster_path, srs};
 use crate::raster::PyRaster;
 use crate::vector_geom::clip_region;
 use pyo3::prelude::*;
-use terrio::ops::raster_clip::{ClipExtent, RasterClipOptions, clip};
+use terrio::ops::raster_clip::{ClipExtent, RasterClipOptions, clip, clip_lazy};
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(clip_raster, m)?)
@@ -81,13 +81,18 @@ fn clip_raster(
     if like.is_none() && (like_layer.is_some() || like_where.is_some() || like_sql.is_some()) {
         return Err(invalid("like_layer/where/sql require like"));
     }
-    let ds = input_raster(py, src)?;
+    let path = raster_path(src)?;
+    let ds = if path.is_none() { Some(input_raster(py, src)?) } else { None };
     let region = clip_region(py, bbox, geometry, like, bbox_crs.clone().or(geometry_crs), like_layer, like_where, like_sql)?;
     let extent = match bbox {
         Some(b) => ClipExtent::Bbox(b, srs(bbox_crs.as_deref())?),
         None => ClipExtent::Region(region),
     };
     let o = RasterClipOptions { extent, only_bbox, allow_outside: allow_bbox_outside_source, add_alpha };
-    let out = crate::with_warnings(py, || clip(&ds, &o))?;
+    let out = crate::with_warnings(py, || match (&path, &ds) {
+        (Some(p), _) => clip_lazy(&mut terrio::open_raster_lazy(p)?, &o),
+        (None, Some(ds)) => clip(ds, &o),
+        (None, None) => unreachable!(),
+    })?;
     finish_raster(py, out, dst, format, compress, tile_size, bigtiff, options)
 }

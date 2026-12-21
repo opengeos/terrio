@@ -4,9 +4,9 @@
 // No code is translated from these sources.
 
 //! `terrio raster-clip`.
-use super::rasterout::{OutputArgs, open};
+use super::rasterout::{OutputArgs, open_lazy};
 use terrio::crs::SpatialRef;
-use terrio::ops::raster_clip::{ClipExtent, RasterClipOptions, clip};
+use terrio::ops::raster_clip::{ClipExtent, RasterClipOptions, clip_lazy};
 use terrio::ops::vector_clip::{ClipRegion, ClipTemplateOptions};
 use terrio::{Error, Result};
 
@@ -69,5 +69,5 @@ pub fn run(a: Args) -> Result<()> {
     let o = RasterClipOptions { extent, only_bbox: a.only_bbox, allow_outside: a.allow_bbox_outside_source, add_alpha: a.add_alpha };
     let mut sources = vec![a.input.as_str()];
     sources.extend(a.like.as_deref());
-    a.out.write_from(&clip(&open(&a.input)?, &o)?, &a.output, &sources)
+    a.out.write_from(&clip_lazy(&mut open_lazy(&a.input)?, &o)?, &a.output, &sources)
 }
