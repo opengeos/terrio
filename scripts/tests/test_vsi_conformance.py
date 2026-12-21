@@ -239,6 +239,8 @@ class VsiConformanceTests(unittest.TestCase):
         other_ran_with_writer = False
         other_entered = threading.Event()
         first_writer_entered = threading.Event()
+        second_writer_entered = threading.Event()
+        scanner_entered = threading.Event()
 
         def runner(name: str) -> str:
             nonlocal writer_overlap, scanner_before_all_writers_done, max_concurrent, other_ran_with_writer
@@ -254,6 +256,15 @@ class VsiConformanceTests(unittest.TestCase):
             if name == "summaries":
                 first_writer_entered.set()
                 other_entered.wait(timeout=5.0)
+                # Hold briefly to expose any regressed concurrent dispatch of the second writer or a scanner.
+                second_writer_entered.wait(timeout=0.05)
+                scanner_entered.wait(timeout=0.05)
+            elif name == "subdatasets":
+                second_writer_entered.set()
+                # Hold briefly to expose any regressed concurrent dispatch of a scanner.
+                scanner_entered.wait(timeout=0.05)
+            elif name in conformance.DATA_SCANNING_SUITES:
+                scanner_entered.set()
             elif name == "histograms":
                 first_writer_entered.wait(timeout=5.0)
                 with lock:
