@@ -498,6 +498,28 @@ struct RemoteStorage {
 }
 
 #[cfg(remote)]
+impl Ahead {
+    /// How many bytes to read from `offset` for a read of `len`: more than `len` while the reads
+    /// run forward and the bytes fetched ahead do not reach the end of this one.
+    fn fetch_len(&mut self, offset: u64, len: usize, file_len: u64) -> usize {
+        let forward = offset >= self.last_end && offset - self.last_end <= RemoteStorage::MAX_GAP;
+        self.streak = if forward { self.streak.saturating_add(1) } else { 0 };
+        if !forward {
+            self.next = 0;
+            self.fetched_to = 0;
+        }
+        self.last_end = offset + len as u64;
+        if self.streak < RemoteStorage::STREAK || self.last_end <= self.fetched_to || len > RemoteStorage::LAST {
+            return len;
+        }
+        self.next = (self.next * 2).clamp(RemoteStorage::FIRST, RemoteStorage::LAST);
+        let fetch = len.max(self.next).min((file_len - offset).try_into().unwrap_or(usize::MAX));
+        self.fetched_to = offset + fetch as u64;
+        fetch
+    }
+}
+
+#[cfg(remote)]
 impl RemoteStorage {
     /// The forward reads in a row that start a read-ahead, the farthest apart two of them may be,
     /// and the sizes of its first and largest request.
@@ -506,24 +528,9 @@ impl RemoteStorage {
     const FIRST: usize = 1 << 20;
     const LAST: usize = 16 << 20;
 
-    /// How many bytes to read from `offset` for a read of `len`: more than `len` while the reads
-    /// run forward and the bytes fetched ahead do not reach the end of this one.
     fn fetch_len(&self, offset: u64, len: usize) -> usize {
         let Some(ahead) = &self.ahead else { return len };
-        let mut a = ahead.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let forward = offset >= a.last_end && offset - a.last_end <= Self::MAX_GAP;
-        a.streak = if forward { a.streak.saturating_add(1) } else { 0 };
-        if !forward {
-            a.next = 0;
-        }
-        a.last_end = offset + len as u64;
-        if a.streak < Self::STREAK || a.last_end <= a.fetched_to || len > Self::LAST {
-            return len;
-        }
-        a.next = (a.next * 2).clamp(Self::FIRST, Self::LAST);
-        let fetch = len.max(a.next).min((self.len - offset).try_into().unwrap_or(usize::MAX));
-        a.fetched_to = offset + fetch as u64;
-        fetch
+        ahead.lock().unwrap_or_else(std::sync::PoisonError::into_inner).fetch_len(offset, len, self.len)
     }
 }
 
@@ -1169,5 +1176,53 @@ mod attribute_tests {
         // Lazy range read must transfer substantially less than the full 256 KiB file.
         let served = bytes_served.load(Ordering::Relaxed);
         assert!(served < raw.len(), "expected lazy range transfer < {} bytes, served {served}", raw.len());
+    }
+
+    #[cfg(remote)]
+    #[test]
+    fn read_ahead_resets_after_backward_seek_and_clamps_to_eof() {
+        let file_len: u64 = 64 << 20;
+        let step: usize = 4096;
+        let mut ahead = Ahead::default();
+
+        // Start near the end of the file (as the first window of a south-up variable does).
+        let high = 60 << 20;
+        assert_eq!(ahead.fetch_len(high, step, file_len), step);
+        assert_eq!(ahead.fetch_len(high + step as u64, step, file_len), step);
+        assert_eq!(ahead.fetch_len(high + 2 * step as u64, step, file_len), step);
+        // Fourth read (streak == 3) starts read-ahead at FIRST (1 MiB).
+        let fourth = high + 3 * step as u64;
+        assert_eq!(ahead.fetch_len(fourth, step, file_len), RemoteStorage::FIRST);
+        // A read inside the already-fetched range returns its own length.
+        assert_eq!(ahead.fetch_len(fourth + step as u64, step, file_len), step);
+
+        // Seek backward to an earlier window (next strip down in a south-up file): `fetched_to`
+        // must reset so a forward streak here triggers read-ahead again.
+        let low = 4 << 20;
+        assert_eq!(ahead.fetch_len(low, step, file_len), step);
+        assert_eq!(ahead.fetch_len(low + step as u64, step, file_len), step);
+        assert_eq!(ahead.fetch_len(low + 2 * step as u64, step, file_len), step);
+        assert_eq!(ahead.fetch_len(low + 3 * step as u64, step, file_len), RemoteStorage::FIRST);
+
+        // Advancing sequentially across `fetched_to` doubles the read-ahead to 2 MiB.
+        let mut pos = low + 4 * step as u64;
+        let first_end = low + 3 * step as u64 + RemoteStorage::FIRST as u64;
+        while pos + (step as u64) <= first_end {
+            assert_eq!(ahead.fetch_len(pos, step, file_len), step);
+            pos += RemoteStorage::MAX_GAP.min(first_end - pos).max(step as u64);
+        }
+        assert_eq!(ahead.fetch_len(first_end, step, file_len), RemoteStorage::FIRST * 2);
+
+        // A forward jump larger than MAX_GAP resets the streak.
+        let jumped = first_end + step as u64 + RemoteStorage::MAX_GAP + 1;
+        assert_eq!(ahead.fetch_len(jumped, step, file_len), step);
+
+        // Near EOF, read-ahead clamps to the remaining bytes of the file.
+        let tail = file_len - (64 << 10);
+        assert_eq!(ahead.fetch_len(tail, step, file_len), step);
+        assert_eq!(ahead.fetch_len(tail + step as u64, step, file_len), step);
+        assert_eq!(ahead.fetch_len(tail + 2 * step as u64, step, file_len), step);
+        let near_eof = tail + 3 * step as u64;
+        assert_eq!(ahead.fetch_len(near_eof, step, file_len), (file_len - near_eof) as usize);
     }
 }

@@ -678,11 +678,12 @@ netCDF or HDF5 extension (extensionless files open by content and decode whole) 
 `NETCDF:"file":variable` or `HDF5:"file"://dataset` name (a remote file is read by range requests,
 its first 16 KiB showing netCDF or HDF5, as GDAL's `/vsicurl/` reads it, with a read-ahead for runs
 of rows; one the window reader does not open is downloaded once per open; with GDAL built, eligible
-failures fall back to GDAL, which downloads it again, while resource refusals are terminal), is read from the chunks it covers, or the rows of a contiguous
-variable, not from the whole variable: the lazy openers (`terrio.rio.open`, `LazyRaster::open`) do
-so for a plain numeric variable in the standard layout (the last two dimensions as rows and
-columns), except that a full-extent window requesting all bands in their natural order still takes
-the whole-dataset decoder and its whole-read memory check. Complex, pixel-interleaved, half-float
+failures fall back to GDAL, which downloads it again, while resource refusals are terminal), is read
+from the chunks it covers, or the rows of a contiguous variable, not from the whole variable: the
+lazy openers (`terrio.rio.open`, `LazyRaster::open`) do so for a plain numeric variable in the
+standard layout (the last two dimensions as rows and columns), except that a full-extent window
+requesting all bands in their natural order still takes the whole-dataset decoder and its whole-read
+memory check. Complex, pixel-interleaved, half-float
 and geolocated variables, HDF-EOS fields with their own dimension order, HDF5 datasets that are
 one-dimensional or have more than three dimensions, one-dimensional netCDF variables,
 user-block files opened through the HDF5 driver on targets without Unix or Windows positional

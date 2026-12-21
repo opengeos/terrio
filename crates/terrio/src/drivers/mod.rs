@@ -390,9 +390,9 @@ pub(crate) fn open_subdataset(path: &str) -> Option<Result<RasterDataset>> {
 ///
 /// Returns `None` for other paths and when an ordinary local window probe fails, delegating to the
 /// caller's whole-read path (and any optional GDAL fallback). Returns `Some` for remote selectors
-/// (falling back to the native whole read on the single downloaded copy, including on error), for
-/// resource-limit refusals (`Some(Err(_))`), and for variables that cannot be read by window (read
-/// whole directly).
+/// (falling back to the native whole read on the single downloaded copy, including on error; a
+/// refusal of a file read in place by range goes to GDAL alone), for resource-limit refusals
+/// (`Some(Err(_))`), and for variables that cannot be read by window (read whole directly).
 #[cfg(feature = "netcdf-hdf5")]
 pub(crate) fn open_lazy_netcdf_hdf5(path: &str) -> Option<Result<crate::LazyRaster>> {
     enum Kind {
