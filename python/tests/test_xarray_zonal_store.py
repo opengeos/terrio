@@ -185,3 +185,48 @@ def test_a_store_without_the_cf_polygons_is_refused():
     del attrs["interior_ring"]
     with pytest.raises(ValueError, match="no interior_ring"):
         encoded.terrio.decode_geometry()
+
+
+def test_duplicate_node_coordinate_axis_is_refused():
+    stats = _cube("EPSG:4326").terrio.zonal_stats(_zones("EPSG:4326"), stats=["mean"])
+    encoded = stats.terrio.encode_geometry()
+    encoded["geometry_x2"] = encoded["geometry_x"].copy()
+    encoded.geometry_container.attrs["node_coordinates"] = "geometry_x geometry_x2 geometry_y"
+    with pytest.raises(ValueError, match="axis"):
+        encoded.terrio.decode_geometry()
+
+
+def test_count_array_dtypes_are_validated():
+    stats = _cube("EPSG:4326").terrio.zonal_stats(_zones("EPSG:4326"), stats=["mean"])
+    encoded = stats.terrio.encode_geometry()
+    # Wider integers whose values fit in int32 decode cleanly.
+    widened = encoded.copy()
+    for name in ("geometry_node_count", "geometry_part_node_count", "geometry_interior_ring"):
+        widened[name] = (widened[name].dims, widened[name].values.astype(np.int64))
+    assert shapely.equals(
+        widened.terrio.decode_geometry().geometry.values, stats.geometry.values
+    ).all()
+
+    # Fractional, non-finite, and out-of-range counts are rejected instead of truncated/wrapped.
+    overflow = encoded.copy()
+    overflow["geometry_node_count"] = (
+        overflow["geometry_node_count"].dims,
+        overflow["geometry_node_count"].values.astype(np.int64) + (1 << 32),
+    )
+    with pytest.raises(ValueError, match="int32 range"):
+        overflow.terrio.decode_geometry()
+
+    fractional = encoded.copy()
+    fractional["geometry_node_count"] = (
+        fractional["geometry_node_count"].dims,
+        fractional["geometry_node_count"].values.astype(np.float64) + 0.5,
+    )
+    with pytest.raises(ValueError, match="finite integers"):
+        fractional.terrio.decode_geometry()
+
+    with_nan = encoded.copy()
+    vals = with_nan["geometry_part_node_count"].values.astype(np.float64)
+    vals[0] = np.nan
+    with_nan["geometry_part_node_count"] = (with_nan["geometry_part_node_count"].dims, vals)
+    with pytest.raises(ValueError, match="finite integers"):
+        with_nan.terrio.decode_geometry()

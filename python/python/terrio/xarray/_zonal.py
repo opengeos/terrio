@@ -321,11 +321,12 @@ def decode_geometry(ds: xarray.Dataset) -> xarray.Dataset:
                 raise ValueError(f"no variable '{name}', the {key} of '{container.name}'")
         fields[key] = value
     # CF gives the node coordinates in any order: their axis tells x from y.
-    axes = {ds[name].attrs.get("axis"): name for name in fields.pop("node_coordinates").split()}
-    if set(axes) != {"X", "Y"}:
+    node_coords = fields.pop("node_coordinates").split()
+    axes = {ds[name].attrs.get("axis"): name for name in node_coords}
+    if len(node_coords) != 2 or set(axes) != {"X", "Y"}:
         raise ValueError("the node coordinates must be one of axis 'X' and one of axis 'Y'")
     x, y = axes["X"], axes["Y"]
-    counts = [ds[name].values.astype(np.int32) for name in fields.values()]
+    counts = [_cf_int32(ds[name].values, name) for name in fields.values()]
     wkb = _terrio._polygons_from_cf(
         *(ds[name].values.astype(np.float64) for name in (x, y)),
         *counts,
@@ -340,6 +341,26 @@ def decode_geometry(ds: xarray.Dataset) -> xarray.Dataset:
     if mapping in out.variables:
         out = out.set_coords(mapping)
     return out.assign_coords({dim: np.asarray(_shapely().from_wkb(wkb), dtype=object)})
+
+
+def _cf_int32(values: np.ndarray, name: str) -> np.ndarray:
+    """`values` as int32, refusing non-integers, non-finite values and values outside int32."""
+    arr = np.asarray(values)
+    if arr.dtype == np.int32:
+        return arr
+    info = np.iinfo(np.int32)
+    if np.issubdtype(arr.dtype, np.integer):
+        if arr.size and (int(arr.min()) < info.min or int(arr.max()) > info.max):
+            raise ValueError(f"'{name}' has values outside int32 range")
+        return arr.astype(np.int32)
+    if np.issubdtype(arr.dtype, np.floating):
+        f64 = arr.astype(np.float64, copy=False)
+        if not np.isfinite(f64).all() or not np.equal(f64, np.trunc(f64)).all():
+            raise ValueError(f"'{name}' must contain finite integers")
+        if f64.size and (f64.min() < info.min or f64.max() > info.max):
+            raise ValueError(f"'{name}' has values outside int32 range")
+        return f64.astype(np.int32)
+    raise ValueError(f"'{name}' must be an integer array, got {arr.dtype}")
 
 
 def _field(da: xarray.DataArray | xarray.Dataset, name: str) -> Any:
