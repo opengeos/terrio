@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 const EXPECTED_SCHEMA_VERSION: &str = "0.1.55";
 
 /// Digest of the canonical catalog for the current `schema_version`.
-const CATALOG_SHA256: &str = "d141022127234af91c477a4e6819715045b098f18c617935a85848c8d33ff282";
+const CATALOG_SHA256: &str = "c99f0f5181ef52591b7730508d9fb61e46c3bfe41470e6695c7931814369bb84";
 
 /// Rebuilds every object with its keys sorted, so the digest does not depend on whether
 /// `serde_json`'s `preserve_order` feature is enabled by the crates built alongside this one.

@@ -3640,7 +3640,7 @@ terrio raster-clip dem.tif clipped.tif --like counties.gpkg --like-where "NAME =
 
 Supply exactly one of `--bbox`, `--geometry` or `--like` (with `--like-layer`,
 `--like-where` or `--like-sql`); CRS rules are those of `vector-clip`. A rectangle
-(a bbox, or `--only-bbox`) selects the pixel window it covers. A polygon masks the
+(a bbox, `--only-bbox`, or a polygon that is an axis-aligned rectangle) selects the pixel window it covers. A polygon masks the
 window of its envelope: pixels the polygon touches keep their values and the others
 become nodata (0 when the raster has none). `--add-alpha` adds an alpha band that is 0
 outside the polygon. A region reaching beyond the raster is an error unless

@@ -18,6 +18,7 @@ use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{AABB, RTree};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use super::raster_clip::is_areal;
 use super::topology::{from_polygons, polygons, require_valid, union};
 
 /// A polygonal clipping region. An absent CRS means the input layer's coordinates.
@@ -205,16 +206,6 @@ impl ClipRegion {
             bounds[3] = bounds[3].max(y);
         }
         Self::bbox(bounds, (!source.crs().is_unknown()).then(|| source.crs()))
-    }
-}
-
-/// Whether a geometry has dimension 2 (GDAL's `getDimension() == 2`): a polygon, surface, or a
-/// collection holding one.
-pub(crate) fn is_areal(g: &Geometry) -> bool {
-    match g {
-        Geometry::Polygon { .. } | Geometry::MultiPolygon(_) | Geometry::CurvePolygon { .. } | Geometry::MultiSurface(_) => true,
-        Geometry::GeometryCollection(gs) => gs.iter().any(is_areal),
-        _ => false,
     }
 }
 

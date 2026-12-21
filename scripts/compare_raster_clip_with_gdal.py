@@ -130,7 +130,9 @@ def compare(ref, out, known=None):
                                     f"GDAL's all-touched cutline warp ignores it; {pixels} of {g['data'].size} pixels differ, all "
                                     f"empty in terrio, {masks} mask values differ")
         if known == 'corner' and not flags:
-            valid = lambda d: int((d['mask'] != 0).sum())
+            def valid(d):
+                return int((d['mask'] != 0).sum())
+
             return 'not compared', (f'known difference: all-touched edge through pixel corners, {pixels} of '
                                     f'{g["data"].size} pixels differ, {masks} mask values differ, valid GDAL '
                                     f'{valid(g)} vs terrio {valid(t)}')

@@ -992,7 +992,7 @@ supported transformers, built-in functions, kernels and masks.
 
 `clip_raster(src, bbox=...)` clips a raster as `gdal raster clip` does: a bounding box (`bbox`,
 in `bbox_crs`), or a polygon (`geometry`, in `geometry_crs`, or the areal features of `like`).
-A bounding box, or any region with `only_bbox=True`, keeps the window it covers; another polygon
+A bounding box, any region with `only_bbox=True`, or a polygon that is an axis-aligned rectangle, keeps the window it covers; another polygon
 keeps the pixels it touches and sets the rest to nodata (0 without one), or to 0 in a new alpha
 band with `add_alpha=True`. A region reaching beyond the raster is an error unless
 `allow_bbox_outside_source=True`. A source path with a dataset mask keeps the window's mask in a

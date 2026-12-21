@@ -5014,7 +5014,6 @@ def suite_vector_clip(ctx):
     return suite
 
 
-
 def suite_raster_clip(ctx):
     """Raster clipping by bbox, polygon mask and template, on a real DEM and synthetic rasters."""
     suite = Suite("raster-clip", "Raster clipping", "GDAL 3.13.3 gdal raster clip",

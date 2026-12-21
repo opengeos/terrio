@@ -42,7 +42,7 @@ pub struct Args {
     /// Keep the bounding box of the region instead of masking outside the polygon.
     #[arg(long)]
     only_bbox: bool,
-    /// Let the region reach beyond the raster; the outside is nodata.
+    /// Let the region reach beyond the raster; the outside is nodata, or alpha 0 with --add-alpha.
     #[arg(long)]
     allow_bbox_outside_source: bool,
     /// Add an alpha band that is 0 outside the polygon.

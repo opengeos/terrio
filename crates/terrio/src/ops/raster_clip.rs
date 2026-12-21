@@ -1,14 +1,24 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
 // SPDX-License-Identifier: MIT
 
+// Written to match the behavior of:
+//   GDAL v3.13.3:
+//     apps/gdalalg_raster_clip.cpp
+//     apps/gdalalg_clip_common.cpp
+// No code is translated from these sources.
+
 //! `gdal raster clip` (reference: GDAL 3.13.3): [`clip`], and the pixel window of a bounding-box
 //! clip, as `gdal raster clip --bbox` computes it.
 
+#[cfg(feature = "vector-ops")]
 use super::translate::{TranslateOptions, translate};
+#[cfg(feature = "vector-ops")]
 use super::warp::{AlphaBand, Cutline, Polygons, WarpOptions, WarpSource, WarpSourceInfo, warp, warp_sources};
 use crate::crs::{SpatialRef, Transformer};
 use crate::vector::{Geometry, Layer};
-use crate::{Error, LazyRaster, RasterDataset, Result, Window, WindowOptions};
+use crate::{Error, Result, Window};
+#[cfg(feature = "vector-ops")]
+use crate::{LazyRaster, RasterDataset, WindowOptions};
 
 /// The window of a north-up `width` x `height` grid with geotransform `gt` that covers `bbox`
 /// (`[xmin, ymin, xmax, ymax]`), rounded to whole pixels: an edge within GDAL's 0.001-pixel
@@ -67,8 +77,10 @@ pub fn bbox_window(gt: &[f64; 6], width: usize, height: usize, bbox: [f64; 4]) -
 /// or the window is rejected by [`bbox_window`]; a CRS transformation error otherwise.
 pub fn vector_bbox_window(gt: &[f64; 6], width: usize, height: usize, raster_srs: &SpatialRef, layer: &Layer) -> Result<Window> {
     // The template rules of GDAL's clip: areal features only, valid, at least one.
+    // Validity needs the vector-ops geometry engine; without it only the areal filter applies.
+    #[cfg(feature = "vector-ops")]
     super::vector_clip::ClipRegion::from_layer(layer)?;
-    let areal = layer.features.iter().filter_map(|f| f.geometry.as_ref()).filter(|g| super::vector_clip::is_areal(g));
+    let areal = layer.features.iter().filter_map(|f| f.geometry.as_ref()).filter(|g| is_areal(g));
     let ext = crate::vector::extent_of(areal.filter_map(|g| g.bbox()).map(|b| (b.min_x, b.min_y, b.max_x, b.max_y)))
         .ok_or_else(|| Error::InvalidArgument("no clipping geometry found: the layer has no polygons".to_string()))?;
     let layer_srs = SpatialRef::from_layer(layer);
@@ -76,11 +88,22 @@ pub fn vector_bbox_window(gt: &[f64; 6], width: usize, height: usize, raster_srs
     bbox_window(gt, width, height, [ext.0, ext.1, ext.2, ext.3])
 }
 
+/// Whether `g` is areal, as GDAL's clip template tests `getDimension() == 2`: a collection is
+/// areal when one of its members is.
+pub(crate) fn is_areal(g: &Geometry) -> bool {
+    match g {
+        Geometry::Polygon { .. } | Geometry::MultiPolygon(_) | Geometry::CurvePolygon { .. } | Geometry::MultiSurface(_) => true,
+        Geometry::GeometryCollection(gs) => gs.iter().any(is_areal),
+        _ => false,
+    }
+}
+
 /// `ext` in `to`, densified as GDAL does, when both CRSs are known and differ.
 fn bounds_in(ext: (f64, f64, f64, f64), from: &SpatialRef, to: &SpatialRef) -> Result<(f64, f64, f64, f64)> {
     if !to.is_unknown() && !from.is_unknown() && !to.same_as(from) { Transformer::new(from, to)?.transform_bounds(ext) } else { Ok(ext) }
 }
 
+#[cfg(feature = "vector-ops")]
 /// What [`clip`] keeps of a raster.
 #[derive(Debug, Clone)]
 pub enum ClipExtent {
@@ -92,6 +115,7 @@ pub enum ClipExtent {
     Region(super::vector_clip::ClipRegion),
 }
 
+#[cfg(feature = "vector-ops")]
 /// Options for [`clip`], named after `gdal raster clip`'s.
 #[derive(Debug, Clone)]
 pub struct RasterClipOptions {
@@ -105,6 +129,7 @@ pub struct RasterClipOptions {
     pub add_alpha: bool,
 }
 
+#[cfg(feature = "vector-ops")]
 /// Clips a north-up raster as `gdal raster clip` does (reference: GDAL 3.13.3).
 ///
 /// A rectangle (a bbox, an `only_bbox` region, or a region that is itself an axis-aligned
@@ -125,6 +150,7 @@ pub fn clip(ds: &RasterDataset, o: &RasterClipOptions) -> Result<RasterDataset> 
     plan.run(ds, o, None)
 }
 
+#[cfg(feature = "vector-ops")]
 /// [`clip`] of a raster read by window: only the pixels the clip needs are read, and the result
 /// is that of [`clip`] on the whole raster, plus the source's dataset mask.
 ///
@@ -169,6 +195,7 @@ pub fn clip_lazy(src: &mut LazyRaster, o: &RasterClipOptions) -> Result<(RasterD
     Ok((out, mask))
 }
 
+#[cfg(feature = "vector-ops")]
 /// The source's mask over the grid of `out`, a window of the source possibly reaching past it:
 /// 255 or 0 from the source, 0 outside it.
 fn result_mask(src: &mut LazyRaster, out: &RasterDataset, cols: usize, rows: usize) -> Result<Vec<u8>> {
@@ -188,6 +215,7 @@ fn result_mask(src: &mut LazyRaster, out: &RasterDataset, cols: usize, rows: usi
     Ok(mask)
 }
 
+#[cfg(feature = "vector-ops")]
 /// A window already read, with its dataset mask, as a warp source: the warp applies the mask
 /// without reading the rest of the source.
 struct MaskedWindow<'a> {
@@ -195,6 +223,7 @@ struct MaskedWindow<'a> {
     mask: Vec<u8>,
 }
 
+#[cfg(feature = "vector-ops")]
 impl WarpSource for MaskedWindow<'_> {
     fn info(&mut self) -> Result<WarpSourceInfo> {
         Ok(WarpSourceInfo { raster: self.ds.clone(), overviews: Vec::new() })
@@ -218,6 +247,7 @@ impl WarpSource for MaskedWindow<'_> {
     }
 }
 
+#[cfg(feature = "vector-ops")]
 /// What a clip keeps, worked out from the geotransform and CRS alone.
 struct Plan {
     polygons: Polygons,
@@ -231,6 +261,7 @@ struct Plan {
     rect: bool,
 }
 
+#[cfg(feature = "vector-ops")]
 impl Plan {
     fn new(gt: &[f64; 6], ds_crs: SpatialRef, o: &RasterClipOptions) -> Result<Plan> {
         let invalid = |s: &str| Error::InvalidArgument(s.to_string());
@@ -320,6 +351,7 @@ impl Plan {
     }
 }
 
+#[cfg(feature = "vector-ops")]
 fn region_polygons(g: &Geometry) -> Polygons {
     match g {
         Geometry::Polygon { exterior, interiors } => {
@@ -339,16 +371,19 @@ fn region_polygons(g: &Geometry) -> Polygons {
     }
 }
 
+#[cfg(feature = "vector-ops")]
 fn envelope(polygons: &Polygons) -> Option<(f64, f64, f64, f64)> {
     let mut it = polygons.iter().flatten().flatten().copied();
     let (x, y) = it.next()?;
     Some(it.fold((x, y, x, y), |e, (x, y)| (e.0.min(x), e.1.min(y), e.2.max(x), e.3.max(y))))
 }
 
+#[cfg(feature = "vector-ops")]
 fn rect_ring(e: (f64, f64, f64, f64)) -> Vec<(f64, f64)> {
     vec![(e.0, e.1), (e.2, e.1), (e.2, e.3), (e.0, e.3), (e.0, e.1)]
 }
 
+#[cfg(feature = "vector-ops")]
 /// GDAL's `IsRectangle`: a closed ring of four axis-aligned sides.
 fn is_rectangle(r: &[(f64, f64)]) -> bool {
     r.len() == 5
