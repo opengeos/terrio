@@ -23,7 +23,8 @@ string).}
 \item{stats}{Character vector of statistics: \code{"count"}, \code{"min"}, \code{"max"},
 \code{"mean"}, \code{"sum"}, \code{"stddev"} (population), \code{"variance"}, \code{"cv"},
 \code{"median"}, \code{"quantile_P"} (P from 0 to 100), \code{"mode"}, \code{"minority"},
-\code{"variety"}, and with \code{weights}, \code{"weighted_mean"}, \code{"weighted_sum"} and
+\code{"variety"}, \code{"frac_V"} (the share of the zone equal to the value V, such as
+\code{"frac_41"}), and with \code{weights}, \code{"weighted_mean"}, \code{"weighted_sum"} and
 \code{"weighted_stddev"}.}
 
 \item{all_touched}{Logical; include every pixel the polygon touches.}

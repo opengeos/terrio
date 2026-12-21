@@ -1022,7 +1022,6 @@ impl<'t, 'a> Mf<'t, 'a> {
                 // the result is the same.
                 let valid3 = cur_node3 > cutoff;
                 if best_len < 3 {
-                    // ip stands in for an invalid cur_node3: any readable bytes do.
                     // w[0] stands in for an invalid cur_node3: any bytes do.
                     let v = load_u32(w, select_unpredictable(valid3, k(cur_node3), 0));
                     let got3 = valid3 & ((v ^ head) & 0xFFFFFF == 0);
@@ -1609,12 +1608,13 @@ mod tests {
         roundtrip(&vec![0u8; 1 << 20]);
         roundtrip(&lcg(1 << 20, 1, 256));
         // Lengths around the passthrough size, MIN_BLOCK_LENGTH, the window,
-        // stored-block limit and SOFT_MAX_BLOCK_LENGTH (+ MIN_BLOCK_LENGTH).
+        // stored-block limit and SOFT_MAX_BLOCK_LENGTH (+ MIN_BLOCK_LENGTH). 65,537 and
+        // 65,636 end in the second tail window (`Pads::tail[1]`), by 1 byte and by 100.
         let text = lcg(700_000, 7, 12);
         let rnd = lcg(700_000, 9, 256);
         for n in [
             2, 3, 4, 5, 6, 31, 32, 33, 257, 258, 259, 511, 512, 4999, 5000, 5001, 9999, 10000, 10001, 32767, 32768, 32769, 65535, 65536,
-            65537, 299_999, 300_000, 300_001, 304_999, 305_000, 305_001, 600_000, 610_000,
+            65537, 65636, 299_999, 300_000, 300_001, 304_999, 305_000, 305_001, 600_000, 610_000,
         ] {
             roundtrip(&text[..n]);
             roundtrip(&rnd[..n]);

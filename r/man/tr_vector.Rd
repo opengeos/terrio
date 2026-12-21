@@ -13,7 +13,8 @@ tr_vector(
   max_features = -1L,
   geom_cols = NULL,
   attrs = NULL,
-  name = "memory.geojson"
+  name = "memory.geojson",
+  open_options = character()
 )
 }
 \arguments{
@@ -39,8 +40,8 @@ file, URL or raw bytes.}
 \item{skip}{Number of initial features to skip (\code{0L} default).}
 
 \item{max_features}{Maximum number of features to read (\code{-1L} for all).
-\code{ext}, \code{skip} and \code{max_features} apply when reading a file, URL or raw bytes;
-they are an error for other input.}
+\code{ext}, \code{skip}, \code{max_features} and \code{open_options} apply when reading a file,
+URL or raw bytes; they are an error for other input.}
 
 \item{geom_cols}{Character vector of length 2 naming coordinate columns when
 \code{x} is a point \code{data.frame} (defaults to auto-detecting \code{x}/\code{y} or
@@ -50,11 +51,18 @@ they are an error for other input.}
 character vector of WKT geometries or a 'wk' vector.}
 
 \item{name}{Virtual filename hint when \code{x} is a \code{raw} vector.}
+
+\item{open_options}{Driver open options as a named vector (coerced to
+character) or \code{"KEY=VALUE"} strings (e.g. \code{c(ZOOM_LEVEL = "2", CLIP = "NO")}
+for \code{PMTiles}/\code{MBTiles}, \code{X_POSSIBLE_NAMES}/\code{Y_POSSIBLE_NAMES} for \code{CSV}).
+Applies only when reading a file, URL or raw bytes.}
 }
 \value{
-An object of class \code{"terrio_vect"}. Saving a URL-backed vector with
-\code{saveRDS()} stores the source URL verbatim (including any query-string
-credentials) so \code{readRDS()} can reopen it.
+An object of class \code{"terrio_vect"}. Saving a file- or URL-backed vector
+with \code{saveRDS()} stores the source location and \code{open_options}
+verbatim in plaintext (including any query-string or option credentials) so
+\code{readRDS()} can reopen it; avoid sharing \code{.rds} files saved with
+credential-bearing URLs or options.
 }
 \description{
 Opens vector datasets (\code{FlatGeobuf}, \code{GeoPackage}, \code{GeoJSON}, \code{GeoJSONSeq},

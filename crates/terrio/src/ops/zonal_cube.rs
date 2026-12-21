@@ -106,7 +106,7 @@ impl ZonalCube {
 ///
 /// # Errors
 ///
-/// [`Error::InvalidArgument`] for weighted statistics, `dst_srs` or `decimal_places` (a cube keeps
+/// [`Error::InvalidArgument`] for `dst_srs` or `decimal_places` (a cube keeps
 /// the zones' CRS and full precision), a band without a time when another has one, or two bands
 /// on the same cell, naming their files; [`Error::ResourceLimit`] for a cube too large to hold;
 /// and the errors of [`zonal_stats_with`].
@@ -127,9 +127,6 @@ impl ZonalCube {
 /// # Ok::<(), terrio::Error>(())
 /// ```
 pub fn zonal_cube(zones: &Layer, sources: &mut [ZonalSource], options: &ZonalOptions, name: &str) -> Result<ZonalCube> {
-    if options.weights.is_some() || options.stats.iter().any(|s| s.uses_weights()) {
-        return Err(Error::InvalidArgument("weighted statistics are not supported in zonal cubes".into()));
-    }
     if options.dst_srs.is_some() || options.decimal_places.is_some() {
         return Err(Error::InvalidArgument(
             "zonal cubes keep the zones' CRS and full precision: dst_srs and decimal_places are not supported".into(),

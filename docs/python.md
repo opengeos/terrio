@@ -1024,7 +1024,8 @@ stats = terrio.zonal_stats(zones, rows, stats=["mean", "quantile_25", "quantile_
 # fields named 2024_07_01_red_mean, 2024_07_01_nir_mean, ...
 ```
 
-Statistics include `variance`, `cv`, `quantile_P`, `mode`, `minority` and `variety`; see the
+Statistics include `variance`, `cv`, `quantile_P`, `mode`, `minority`, `variety` and `frac_V`
+(the share of a zone equal to the value V, such as `frac_41` for a land-cover class); see the
 [command](cli.md#zonal-stats). For coverage-weighted zonal statistics, use `fractional=True`. A second aligned raster
 can be supplied as `weights=...`, with `weight_band=1`, then select `weighted_mean`,
 `weighted_sum` or `weighted_stddev` in `stats`. See the
@@ -1039,7 +1040,7 @@ pixels (in strips of `strip_rows` rows, set when the reducer is created: by defa
 strip size for one float64 band of this width; give a tiled source's block height to read each
 block once), and `stream()` reduces
 one band fed those strips in order. Statistics that keep values (median, quantiles, mode, minority,
-variety) hold each open zone's values in each stream, 8 bytes per pixel (16 with `fractional`): feed
+variety, `frac_V`) hold each open zone's values in each stream, 8 bytes per pixel (16 with `fractional`): feed
 streams one at a time to bound them. In a stream fed arrays of one 8- or 16-bit integer type, a zone
 of at least 256 or 65,536 pixels counts them in a histogram of 2 or 512 KiB instead.
 
