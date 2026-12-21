@@ -174,7 +174,7 @@ def zonal_cube(
         raise ValueError(f"batch_bytes must be at least 1 byte, not {batch_bytes}")
     shapely = _shapely()
     prepared = [_prepared(da) for da in arrays]
-    weight = None  # read only for weighted statistics, as a 2-D array's weights are
+    weight: tuple | None = None  # read only for weighted statistics, as a 2-D array's are
     groups: dict = {}
     for i, (da, other, _, _, grid) in enumerate(prepared):
         chunks = tuple(da.chunks) if da.chunks is not None else None
@@ -193,18 +193,20 @@ def zonal_cube(
                 strip_rows=strip_rows,
             )
         reducer = reducers[grid]
-        weighted = any(name.startswith("weighted_") for name in reducer.stats)
-        if weighted and weights is None:
-            raise ValueError(
-                "weighted statistics need weights=, a 2-D DataArray on the arrays' grid"
-            )
-        if weighted and weight is None:
-            weight = _weights(weights)
-        if weighted and weight[2] != grid[:4]:
-            raise ValueError(
-                "weights must be on the grid of every array (same size, transform and CRS); "
-                "reproject or align them first"
-            )
+        weighted = None
+        if any(name.startswith("weighted_") for name in reducer.stats):
+            if weights is None:
+                raise ValueError(
+                    "weighted statistics need weights=, a 2-D DataArray on the arrays' grid"
+                )
+            if weight is None:
+                weight = _weights(weights)
+            if weight[2] != grid[:4]:
+                raise ValueError(
+                    "weights must be on the grid of every array (same size, transform and "
+                    "CRS); reproject or align them first"
+                )
+            weighted = weight[:2]
         lazy = prepared[members[0]][0].chunks is not None
         outs = _reduce(
             [prepared[i][0] for i in members],
@@ -214,7 +216,7 @@ def zonal_cube(
             reducer,
             _zone_boxes(zones, grid[2], grid[3]) if lazy else None,
             BATCH_BYTES if batch_bytes is None else batch_bytes,
-            weight[:2] if weighted else None,
+            weighted,
         )
         for i, out in zip(members, outs, strict=True):
             values[i] = out
@@ -536,8 +538,9 @@ def _reduce(arrays, other, shape, fills, reducer, boxes, budget, weight=None) ->
             if b == len(blocks) - 1:
                 put(0 if batch is None else batch[0], streams)
             # Not held while the next one is read.
-            data, values, weights, window_weights = {}, None, None, None
+            data, weights, window_weights = {}, None, None
+            del values
             if following and not ahead:
-                future = None  # its result is the block just reduced
+                del future  # its result is the block just reduced
                 future = reader.submit(read, *following[:2], blocks[following[2]])
     return outs
