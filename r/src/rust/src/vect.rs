@@ -601,6 +601,9 @@ pub(crate) fn layer_attributes_to_sexp(l: &Layer, use_bit64: bool) -> savvy::Res
                                     Some(FieldValue::Integer(v)) => *v as u64,
                                     _ => i64::MIN as u64,
                                 };
+                                // bit64::integer64 stores raw i64 bits in a REALSXP without floating-point
+                                // arithmetic; large values (e.g. i64::MAX, NA_real_ bits) rely on raw bit
+                                // preservation, covered on CI by test-bit64.R.
                                 slice[r] = f64::from_bits(bits);
                             }
                             col.set_class(["integer64"])?;

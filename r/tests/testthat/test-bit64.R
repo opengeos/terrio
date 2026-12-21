@@ -40,9 +40,11 @@ test_that("bit64::integer64 vector attributes round-trip losslessly across forma
   expect_identical(as.character(vp_df$id64), c("9007199254740993", "9223372036854775807"))
 
   # Disk round-trips across lossless binary formats: GPKG, FlatGeobuf, Parquet
+  tmp_files <- character()
+  on.exit(unlink(tmp_files), add = TRUE)
   for (ext in c(".gpkg", ".fgb", ".parquet")) {
     tf <- tempfile(fileext = ext)
-    on.exit(unlink(tf), add = TRUE)
+    tmp_files <- c(tmp_files, tf)
     tr_write(v, tf)
     v_back <- tr_vector(tf)
     df_back <- as.data.frame(v_back)

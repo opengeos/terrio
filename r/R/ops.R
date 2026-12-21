@@ -224,8 +224,10 @@ tr_transform_points <- function(x, src_crs, dst_crs) {
 #'   for the weighted statistics.
 #' @param bind Logical; when `TRUE`, return the zone attributes as well as the
 #'   statistic columns. 64-bit integer attributes outside `[-2^53, 2^53]`
-#'   return `bit64::integer64` when optional 'bit64' is installed, or lossless
-#'   `character` when `options(terrio.use_bit64 = FALSE)` is set.
+#'   return `bit64::integer64` if optional 'bit64' is installed (or lossless
+#'   `character` when 'bit64' is absent, when `options(terrio.use_bit64 = FALSE)`
+#'   is set, or when a column contains `-2^63`, which 'bit64' reserves for
+#'   `NA_integer64_`).
 #' @return A `data.frame` with one row per polygon zone.
 #' @export
 #' @examples
