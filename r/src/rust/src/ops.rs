@@ -90,7 +90,7 @@ pub fn tr_warp_impl(
     Ok(TrRast::from_dataset(ds))
 }
 
-fn read_window_inner(r: &TrRast, w: terrio::Window) -> savvy::Result<TrRast> {
+fn read_window_as_raster(r: &TrRast, w: terrio::Window) -> savvy::Result<TrRast> {
     let mut lazy = r.to_lazy_handle()?;
     let ds = lazy.read_window(w, &WindowOptions { bands: Vec::new(), overview: None }).map_err(to_err)?;
     Ok(TrRast::from_dataset(ds))
@@ -100,7 +100,7 @@ fn crop_bbox_inner(r: &TrRast, bbox: [f64; 4]) -> savvy::Result<TrRast> {
     // `gdal raster clip --bbox`: snapped outward; the bbox must lie within the raster.
     let (gt, width, height, _) = r.grid_metadata()?;
     let w = bbox_window(&gt, width, height, bbox).map_err(to_err)?;
-    read_window_inner(r, Window::new(w.x, w.y, w.width, w.height))
+    read_window_as_raster(r, Window::new(w.x, w.y, w.width, w.height))
 }
 
 // Crop a raster to `[xmin, xmax, ymin, ymax]` using lazy window reads, with optional polygon masking.
@@ -116,9 +116,9 @@ pub fn tr_crop_bbox_impl(r: &TrRast, ext: RealSexp) -> savvy::Result<TrRast> {
 // Crop a raster to a vector layer's extent (`gdal raster clip --geometry --only-bbox`).
 #[savvy]
 pub fn tr_crop_vect_impl(r: &TrRast, v: &TrVect) -> savvy::Result<TrRast> {
-    let (gt, width, height, _) = r.grid_metadata()?;
-    let w = vector_bbox_window(&gt, width, height, &r.srs()?, v.active_layer()?).map_err(to_err)?;
-    read_window_inner(r, Window::new(w.x, w.y, w.width, w.height))
+    let (gt, width, height, srs) = r.grid_metadata()?;
+    let w = vector_bbox_window(&gt, width, height, &srs, v.active_layer()?).map_err(to_err)?;
+    read_window_as_raster(r, Window::new(w.x, w.y, w.width, w.height))
 }
 
 // Project 2D coordinates `(x, y)` from `from_crs` to `to_crs` using pure-Rust `terrio-crs`.
