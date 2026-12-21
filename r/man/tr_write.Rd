@@ -33,9 +33,12 @@ tr_write_vector(
 \item{x}{A \code{terrio_rast} (\code{tr_write_raster()}), a \code{terrio_vect}
 (\code{tr_write_vector()}), or either plus \code{terrio_mdim} (\code{tr_write()}).}
 
-\item{path}{Output file or directory path.}
+\item{path}{Output file or directory path. For a \code{terrio_mdim} dataset, a
+\code{.nc} or \code{.zarr} suffix selects NetCDF-4 or Zarr v2 output.}
 
-\item{...}{Arguments passed to \code{tr_write_raster()} or \code{tr_write_vector()}.}
+\item{...}{Arguments passed to \code{tr_write_raster()} or \code{tr_write_vector()}.
+For a \code{terrio_mdim} dataset, only \code{overwrite} is accepted (raster and
+vector options do not apply).}
 
 \item{driver}{Optional explicit driver name (e.g. \code{"GTiff"}, \code{"COG"},
 \code{"Zarr"}, \code{"FlatGeobuf"}, \code{"GPKG"}, \code{"GeoJSON"}, \code{"Shapefile"}). Inferred

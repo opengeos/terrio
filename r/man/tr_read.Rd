@@ -10,8 +10,8 @@ tr_read(x, unscale = TRUE)
 \item{x}{A \code{terrio_rast} or \code{terrio_mdim_array}.}
 
 \item{unscale}{Logical; apply band scale/offset metadata when \code{TRUE}
-(default for \code{terrio_rast}). \code{terrio_mdim_array} reads preserve raw packed
-values (\code{unscale = FALSE} or \code{as.array()}).}
+(default for \code{terrio_rast}). Must be \code{FALSE} for a \code{terrio_mdim_array} view,
+whose reads preserve raw packed values (or use \code{as.array()}).}
 }
 \value{
 For \code{terrio_rast}, a numeric 3D array with nodata mapped to \code{NA}. Use

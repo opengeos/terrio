@@ -103,9 +103,9 @@ test_that("tr_multidim() preserves C-order to R array mapping, lazy slicing, and
   arr_r <- as.array(a)
   expect_identical(unname(arr_r), expected)
   expect_identical(names(dimnames(arr_r)), c("time", "y", "x"))
-  expect_identical(tr_read(a), arr_r)
-  expect_identical(tr_read(a, unscale = FALSE), arr_r)
+  expect_error(tr_read(a), "unscale = FALSE")
   expect_error(tr_read(a, unscale = TRUE), "unscale = FALSE")
+  expect_identical(tr_read(a, unscale = FALSE), arr_r)
 
   # Chained 1-based indexing, slicing, and transpose (name, path, axis)
   v1 <- tr_isel(a, "time", 2L)
@@ -129,8 +129,10 @@ test_that("tr_multidim() preserves C-order to R array mapping, lazy slicing, and
 
   v_path <- aperm(a, c("/x", "/y", "/time"))
   expect_identical(dim(v_path), c(4L, 2L, 3L))
+  expect_identical(unname(as.array(v_path)), aperm(expected, c(3L, 2L, 1L)))
   v_idx <- aperm(a, c(3L, 1L, 2L))
   expect_identical(dim(v_idx), c(4L, 3L, 2L))
+  expect_identical(unname(as.array(v_idx)), aperm(expected, c(3L, 1L, 2L)))
 
   # Zero-length slice at end of axis
   v_empty <- tr_slice(a, 3L, start = 5L, count = 0L)
@@ -165,6 +167,8 @@ test_that("tr_multidim() handles 0-D scalars, 1-D arrays, all numeric dtypes, In
   ds <- tr_multidim(store)
   expect_equal(as.array(ds[["scalar"]]), 42.5)
   expect_identical(dim(ds[["scalar"]]), integer(0))
+  expect_identical(dim(aperm(ds[["scalar"]])), integer(0))
+  expect_equal(as.array(aperm(ds[["scalar"]])), 42.5)
   expect_error(tr_isel(ds[["scalar"]], 1L, 1L), "0-dimensional")
 
   expect_identical(as.integer(as.array(ds[["vec1d"]])), c(1L, 200L, 255L))
@@ -222,9 +226,10 @@ test_that("tr_write(), saveRDS()/readRDS(), tr_info(), and validation guards wor
 
   ds_unsup <- tr_multidim(store)
   expect_identical(tr_arrays(ds_unsup), "/temp")
+  inf_raw <- tr_info(ds_unsup)
+  expect_true(is.list(inf_raw))
   if (requireNamespace("jsonlite", quietly = TRUE)) {
-    inf <- tr_info(ds_unsup)
-    expect_identical(inf$root$unsupported_arrays$path, "/text")
+    expect_identical(inf_raw$root$unsupported_arrays$path, "/text")
     inf_arr <- tr_info(ds_unsup[["/temp"]])
     expect_identical(inf_arr$path, "/temp")
   }
@@ -248,6 +253,25 @@ test_that("tr_write(), saveRDS()/readRDS(), tr_info(), and validation guards wor
 
   ds_file <- tr_multidim(nc_path)
   expect_identical(unname(as.array(ds_file[["/temp"]])), expected)
+
+  # Leading-space filename is preserved verbatim (not trimmed)
+  sp_dir <- tempfile("terrio_space_")
+  dir.create(sp_dir)
+  on.exit(unlink(sp_dir, recursive = TRUE), add = TRUE)
+  sp_nc <- file.path(sp_dir, " leading_space.nc")
+  tr_write(ds, sp_nc)
+  expect_identical(unname(as.array(tr_multidim(sp_nc)[["/temp"]])), expected)
+
+  # Overwriting an open local Zarr store invalidates stale views on that store
+  expected2 <- array(seq_len(12L) + 100L, dim = c(3L, 4L))
+  ds2 <- tr_multidim(.make_zarr_v2_store(list(
+    temp = list(shape = c(3L, 4L), dtype = "<i4", dims = c("y", "x"), bytes = .encode_int_le(as.integer(t(expected2)), 4L))
+  )))
+  ds_z_open <- tr_multidim(z_path)
+  v_z_open <- ds_z_open[["/temp"]]
+  tr_write(ds2, z_path, overwrite = TRUE)
+  expect_error(as.array(v_z_open), "reopen")
+  expect_identical(unname(as.array(tr_multidim(z_path)[["/temp"]])), expected2)
 
   # saveRDS / readRDS rehydration on file, raw bytes, zarr_store, and chained view
   raw_nc <- tr_to_bytes(ds)

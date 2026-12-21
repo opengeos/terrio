@@ -85,6 +85,9 @@ impl TrMdim {
         Ok(TrMdimArray { view: a.view(), info: a.info })
     }
 
+    /// Returns array metadata as JSON. For views, `dimensions` reflect the current
+    /// view selection and axis order while `chunks` and `coordinates` describe the
+    /// source array layout.
     pub fn info_json(&self) -> savvy::Result<Sexp> {
         let json = serde_json::to_string(&self.inner).map_err(to_err)?;
         let mut out = OwnedStringSexp::new(1)?;
@@ -171,6 +174,9 @@ impl TrMdimArray {
         Ok(out.into())
     }
 
+    /// Returns array metadata as JSON. For views, `dimensions` reflect the current
+    /// view selection and axis order while `chunks` and `coordinates` describe the
+    /// source array layout.
     pub fn info_json(&self) -> savvy::Result<Sexp> {
         let mut info = self.info.clone();
         info.dimensions = self.view.dimensions();
@@ -258,31 +264,31 @@ impl TrMdimArray {
         }
 
         let mut inexact_int64 = false;
-        let vals_sexp: Sexp = match data {
-            RasterData::U8(v) => ints_to_sexp(v.iter().map(|&x| i32::from(x)), v.len())?,
-            RasterData::I8(v) => ints_to_sexp(v.iter().map(|&x| i32::from(x)), v.len())?,
-            RasterData::U16(v) => ints_to_sexp(v.iter().map(|&x| i32::from(x)), v.len())?,
-            RasterData::I16(v) => ints_to_sexp(v.iter().map(|&x| i32::from(x)), v.len())?,
+        let vals = match data {
+            RasterData::U8(v) => OwnedValues::Int(ints_to_sexp(v.iter().map(|&x| i32::from(x)), v.len())?),
+            RasterData::I8(v) => OwnedValues::Int(ints_to_sexp(v.iter().map(|&x| i32::from(x)), v.len())?),
+            RasterData::U16(v) => OwnedValues::Int(ints_to_sexp(v.iter().map(|&x| i32::from(x)), v.len())?),
+            RasterData::I16(v) => OwnedValues::Int(ints_to_sexp(v.iter().map(|&x| i32::from(x)), v.len())?),
             RasterData::I32(v) if !v.contains(&i32::MIN) => {
                 let mut out = OwnedIntegerSexp::new(v.len())?;
                 out.as_mut_slice().copy_from_slice(&v);
-                out.into()
+                OwnedValues::Int(out)
             }
-            RasterData::I32(v) => reals_to_sexp(v.iter().map(|&x| f64::from(x)), v.len())?,
-            RasterData::U32(v) => reals_to_sexp(v.iter().map(|&x| f64::from(x)), v.len())?,
+            RasterData::I32(v) => OwnedValues::Real(reals_to_sexp(v.iter().map(|&x| f64::from(x)), v.len())?),
+            RasterData::U32(v) => OwnedValues::Real(reals_to_sexp(v.iter().map(|&x| f64::from(x)), v.len())?),
             RasterData::U64(v) => {
                 inexact_int64 = v.iter().any(|&x| x > MAX_EXACT_F64_INT);
-                reals_to_sexp(v.iter().map(|&x| x as f64), v.len())?
+                OwnedValues::Real(reals_to_sexp(v.iter().map(|&x| x as f64), v.len())?)
             }
             RasterData::I64(v) => {
                 inexact_int64 = v.iter().any(|&x| x.unsigned_abs() > MAX_EXACT_F64_INT);
-                reals_to_sexp(v.iter().map(|&x| x as f64), v.len())?
+                OwnedValues::Real(reals_to_sexp(v.iter().map(|&x| x as f64), v.len())?)
             }
-            RasterData::F32(v) => reals_to_sexp(v.iter().map(|&x| f64::from(x)), v.len())?,
+            RasterData::F32(v) => OwnedValues::Real(reals_to_sexp(v.iter().map(|&x| f64::from(x)), v.len())?),
             RasterData::F64(v) => {
                 let mut out = OwnedRealSexp::new(v.len())?;
                 out.as_mut_slice().copy_from_slice(&v);
-                out.into()
+                OwnedValues::Real(out)
             }
         };
 
@@ -290,7 +296,10 @@ impl TrMdimArray {
         inexact_sexp.set_elt(0, inexact_int64)?;
 
         let mut out = OwnedListSexp::new(4, true)?;
-        out.set_name_and_value(0, "values", vals_sexp)?;
+        match vals {
+            OwnedValues::Int(v) => out.set_name_and_value(0, "values", v)?,
+            OwnedValues::Real(v) => out.set_name_and_value(0, "values", v)?,
+        }
         out.set_name_and_value(1, "shape", shp_sexp)?;
         out.set_name_and_value(2, "dims", dims_sexp)?;
         out.set_name_and_value(3, "inexact_int64", inexact_sexp)?;
@@ -298,18 +307,23 @@ impl TrMdimArray {
     }
 }
 
-fn ints_to_sexp(iter: impl Iterator<Item = i32>, len: usize) -> savvy::Result<Sexp> {
+enum OwnedValues {
+    Int(OwnedIntegerSexp),
+    Real(OwnedRealSexp),
+}
+
+fn ints_to_sexp(iter: impl Iterator<Item = i32>, len: usize) -> savvy::Result<OwnedIntegerSexp> {
     let mut out = OwnedIntegerSexp::new(len)?;
     for (i, val) in iter.enumerate() {
         out.set_elt(i, val)?;
     }
-    Ok(out.into())
+    Ok(out)
 }
 
-fn reals_to_sexp(iter: impl Iterator<Item = f64>, len: usize) -> savvy::Result<Sexp> {
+fn reals_to_sexp(iter: impl Iterator<Item = f64>, len: usize) -> savvy::Result<OwnedRealSexp> {
     let mut out = OwnedRealSexp::new(len)?;
     for (i, val) in iter.enumerate() {
         out.set_elt(i, val)?;
     }
-    Ok(out.into())
+    Ok(out)
 }

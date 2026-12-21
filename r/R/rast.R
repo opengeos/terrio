@@ -256,8 +256,8 @@ print.terrio_rast <- function(x, ...) {
 #'
 #' @param x A `terrio_rast` or `terrio_mdim_array`.
 #' @param unscale Logical; apply band scale/offset metadata when `TRUE`
-#'   (default for `terrio_rast`). `terrio_mdim_array` reads preserve raw packed
-#'   values (`unscale = FALSE` or `as.array()`).
+#'   (default for `terrio_rast`). Must be `FALSE` for a `terrio_mdim_array` view,
+#'   whose reads preserve raw packed values (or use `as.array()`).
 #' @return For `terrio_rast`, a numeric 3D array with nodata mapped to `NA`. Use
 #'   `as.data.frame()` for a cell-by-band table instead. For
 #'   `terrio_mdim_array`, an R array (or length-1 atomic vector for 0-D scalars).
@@ -267,7 +267,7 @@ print.terrio_rast <- function(x, ...) {
 #' tr_read(r)
 tr_read <- function(x, unscale = TRUE) {
   if (inherits(x, "terrio_mdim_array")) {
-    if (!missing(unscale) && isTRUE(unscale)) {
+    if (!isFALSE(unscale)) {
       stop(
         "`tr_read()` on `terrio_mdim_array` preserves raw packed values without scaling; ",
         "call `as.array(x)` or `tr_read(x, unscale = FALSE)` (inspect scale/offset in `tr_info(x)$attributes`).",
@@ -417,7 +417,9 @@ as.matrix.terrio_rast <- function(x, ...) {
 #' - `tr_overviews()`: `data.frame` of overview `(width, height)` levels. A raster
 #'   read with `lazy = FALSE`, or derived from another, reports none.
 #' - `tr_info()`: Parsed metadata list (or raw JSON list if `jsonlite` is not
-#'   installed).
+#'   installed). For a `terrio_mdim_array` view, `dimensions` reflect the current
+#'   view selection and axis order while `chunks` and `coordinates` describe the
+#'   source array.
 #' @export
 #' @examples
 #' r <- tr_raster(matrix(1:16, 4, 4), ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4),
@@ -683,8 +685,11 @@ tr_read_window <- function(
 #'
 #' @param x A `terrio_rast` (`tr_write_raster()`), a `terrio_vect`
 #'   (`tr_write_vector()`), or either plus `terrio_mdim` (`tr_write()`).
-#' @param path Output file or directory path.
+#' @param path Output file or directory path. For a `terrio_mdim` dataset, a
+#'   `.nc` or `.zarr` suffix selects NetCDF-4 or Zarr v2 output.
 #' @param ... Arguments passed to `tr_write_raster()` or `tr_write_vector()`.
+#'   For a `terrio_mdim` dataset, only `overwrite` is accepted (raster and vector
+#'   options do not apply).
 #' @param driver Optional explicit driver name (e.g. `"GTiff"`, `"COG"`,
 #'   `"Zarr"`, `"FlatGeobuf"`, `"GPKG"`, `"GeoJSON"`, `"Shapefile"`). Inferred
 #'   from `path` extension when `NULL`.
@@ -784,6 +789,26 @@ tr_write_vector <- function(
   })
 }
 
+.mdim_path_gens <- new.env(parent = emptyenv())
+
+.mdim_norm_key <- function(path) {
+  normalizePath(path, mustWork = FALSE)
+}
+
+.mdim_path_gen <- function(path) {
+  key <- .mdim_norm_key(path)
+  if (exists(key, envir = .mdim_path_gens, inherits = FALSE)) {
+    get(key, envir = .mdim_path_gens, inherits = FALSE)
+  } else {
+    0L
+  }
+}
+
+.mdim_bump_path_gen <- function(path) {
+  key <- .mdim_norm_key(path)
+  assign(key, .mdim_path_gen(path) + 1L, envir = .mdim_path_gens)
+}
+
 # Runs `write_fn(target)`, staging the output beside `path` when it replaces an existing target,
 # and returns `path` invisibly.
 .write_staged <- function(x, path, overwrite, write_fn) {
@@ -843,12 +868,21 @@ tr_write_vector <- function(
   }
 
   commit_staged <- function() {
-    if (!use_staging) return(invisible(path))
+    if (!use_staging) {
+      .mdim_bump_path_gen(path)
+      return(invisible(path))
+    }
     staged <- list.files(stage_dir, all.files = TRUE, no.. = TRUE)
     if (!length(staged)) {
       stop(sprintf("The writer produced no output for '%s'; the existing target was left in place.", path), call. = FALSE)
     }
     old <- replaced_paths(staged)
+    for (d in old[dir.exists(old)]) {
+      zarr_markers <- file.path(d, c("zarr.json", ".zgroup", ".zarray"))
+      if (!any(file.exists(zarr_markers))) {
+        stop(sprintf("Refusing to replace existing non-Zarr directory '%s' at commit time.", d), call. = FALSE)
+      }
+    }
     backup_dir <- tempfile(pattern = paste0(".terrio_bak_", basename(path), "_"), tmpdir = parent_dir)
     if (length(old) && !dir.create(backup_dir)) {
       stop(sprintf("Failed to back up existing target '%s' before staged replacement.", path), call. = FALSE)
@@ -876,6 +910,7 @@ tr_write_vector <- function(
       stop(sprintf("Failed to replace '%s' from staged output; original target restored.", path), call. = FALSE)
     }
     unlink(backup_dir, recursive = TRUE)
+    .mdim_bump_path_gen(path)
     invisible(path)
   }
 

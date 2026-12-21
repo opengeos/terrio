@@ -43,7 +43,9 @@ a \code{terrio_rast}). \code{tr_info()} also takes a \code{terrio_mdim},
 \item \code{tr_overviews()}: \code{data.frame} of overview \verb{(width, height)} levels. A raster
 read with \code{lazy = FALSE}, or derived from another, reports none.
 \item \code{tr_info()}: Parsed metadata list (or raw JSON list if \code{jsonlite} is not
-installed).
+installed). For a \code{terrio_mdim_array} view, \code{dimensions} reflect the current
+view selection and axis order while \code{chunks} and \code{coordinates} describe the
+source array.
 }
 }
 \description{

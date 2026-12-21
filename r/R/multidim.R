@@ -1,12 +1,39 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
 # SPDX-License-Identifier: MIT
 
-.new_terrio_mdim <- function(handle, path = NULL, raw = NULL, zarr_store = NULL) {
+.mdim_source_stamp <- function(path) {
+  if (is.null(path) || !nzchar(path) || (!file.exists(path) && !dir.exists(path))) {
+    return(NULL)
+  }
+  targets <- if (dir.exists(path)) {
+    markers <- file.path(path, c("zarr.json", ".zgroup", ".zarray", ".zmetadata"))
+    c(path, markers[file.exists(markers)])
+  } else {
+    path
+  }
+  fi <- file.info(targets, extra_cols = FALSE)
+  list(gen = .mdim_path_gen(path), files = fi[, c("isdir", "size", "mtime"), drop = FALSE])
+}
+
+.check_mdim_fresh <- function(x) {
+  if (!is.null(x$source_stamp) && !is.null(x$path)) {
+    cur <- .mdim_source_stamp(x$path)
+    if (!identical(cur, x$source_stamp)) {
+      stop(
+        sprintf("The dataset source '%s' changed on disk since `tr_multidim()` opened it; reopen with `tr_multidim()`.", x$path),
+        call. = FALSE
+      )
+    }
+  }
+}
+
+.new_terrio_mdim <- function(handle, path = NULL, raw = NULL, zarr_store = NULL, source_stamp = NULL) {
   env <- new.env(parent = emptyenv())
   env$handle <- handle
   env$path <- path
   env$raw <- raw
   env$zarr_store <- zarr_store
+  env$source_stamp <- source_stamp
   class(env) <- "terrio_mdim"
   env
 }
@@ -34,10 +61,13 @@
       h <- tryCatch(TrMdim$open_path(x$path), error = function(e) {
         stop(sprintf("Can't reopen this dataset's source '%s' after `readRDS()`: %s", x$path, conditionMessage(e)), call. = FALSE)
       })
+      x$source_stamp <- .mdim_source_stamp(x$path)
     } else {
       stop("This multidimensional dataset did not survive `saveRDS()`/`readRDS()`.", call. = FALSE)
     }
     x$handle <- h
+  } else {
+    .check_mdim_fresh(x)
   }
   x$handle
 }
@@ -72,6 +102,8 @@
         call. = FALSE
       )
     }
+  } else if (!is.null(x$parent)) {
+    .check_mdim_fresh(x$parent)
   }
   x$handle
 }
@@ -142,10 +174,9 @@ tr_multidim <- function(x, array = NULL) {
     h <- TrMdim$open_bytes(x)
     .new_terrio_mdim(h, raw = x)
   } else if (is.character(x) && length(x) == 1L && !is.na(x) && nzchar(trimws(x))) {
-    src <- trimws(x)
-    norm_path <- if (file.exists(src) || dir.exists(src)) normalizePath(src, mustWork = TRUE) else src
+    norm_path <- if (file.exists(x) || dir.exists(x)) normalizePath(x, mustWork = TRUE) else x
     h <- TrMdim$open_path(norm_path)
-    .new_terrio_mdim(h, path = norm_path)
+    .new_terrio_mdim(h, path = norm_path, source_stamp = .mdim_source_stamp(norm_path))
   } else {
     stop("`x` must be a path/URL, a `raw` NetCDF/HDF5 vector, or a named `list` of `raw` Zarr entries.", call. = FALSE)
   }
