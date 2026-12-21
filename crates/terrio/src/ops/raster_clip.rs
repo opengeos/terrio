@@ -51,7 +51,10 @@ pub fn bbox_window(gt: &[f64; 6], width: usize, height: usize, bbox: [f64; 4]) -
 /// curved outline rather than only the reprojected vertices. As in GDAL's `TransformBounds`, sample
 /// points that fail to transform (outside the target CRS's domain) are ignored, so the window covers
 /// only the transformable part of the extent; the transform fails only when no sample transforms.
-/// [`bbox_window`] then snaps it.
+/// [`bbox_window`] then snaps it. When only one of the two CRSs is known, the layer's coordinates
+/// are used as they are, as gdal_translate ignores `-projwin_srs` for a raster without a CRS; and
+/// an extent that reaches past the grid, even partly, is refused, as `gdal raster clip` passes
+/// `-epo` unless `--allow-bbox-outside-source` is given.
 ///
 /// # Errors
 ///
@@ -61,7 +64,7 @@ pub fn vector_bbox_window(gt: &[f64; 6], width: usize, height: usize, raster_srs
     let ext = layer_extent(layer).ok_or_else(|| Error::InvalidArgument("the vector layer has no geometry".to_string()))?;
     let layer_srs = SpatialRef::from_layer(layer);
     let ext = if !raster_srs.is_unknown() && !layer_srs.is_unknown() && !raster_srs.same_as(&layer_srs) {
-        Transformer::new(&layer_srs, raster_srs)?.transform_bounds_densified(ext, 21)?
+        Transformer::new(&layer_srs, raster_srs)?.transform_bounds(ext)?
     } else {
         ext
     };
@@ -132,7 +135,8 @@ mod tests {
         let utm = SpatialRef::from_epsg(32613).unwrap();
         let w = vector_bbox_window(&UTM_GT, 1200, 600, &utm, &layer).unwrap();
         // GDAL 3.13.3 `gdal raster clip --like poly.geojson --only-bbox`: 342x390 at
-        // origin (500000, 4466700), i.e. pixel offset (600, 133).
+        // origin (500000, 4466700), i.e. pixel offset (600, 133). Transforming only the vertices
+        // gives 340x390 at the same offset.
         assert_eq!((w.x, w.y, w.width, w.height), (600, 133, 342, 390));
     }
 
@@ -157,5 +161,23 @@ mod tests {
     fn empty_layer_is_invalid_argument() {
         let utm = SpatialRef::from_epsg(32613).unwrap();
         assert!(matches!(vector_bbox_window(&UTM_GT, 1200, 600, &utm, &Layer::new("e")), Err(Error::InvalidArgument(_))));
+    }
+
+    #[test]
+    fn unknown_raster_crs_skips_transform() {
+        let layer = poly_layer(Some(4326), &[(500000.0, 4430000.0), (510000.0, 4430000.0), (510000.0, 4440000.0), (500000.0, 4430000.0)]);
+        let unknown = SpatialRef::default();
+        assert!(unknown.is_unknown());
+        // GDAL 3.13.3 ignores -projwin_srs here and gives 100x100 at origin (500000, 4440000).
+        let w = vector_bbox_window(&UTM_GT, 1200, 600, &unknown, &layer).unwrap();
+        assert_eq!((w.x, w.y, w.width, w.height), (600, 400, 100, 100));
+    }
+
+    #[test]
+    fn partly_outside_extent_is_invalid_argument() {
+        // GDAL 3.13.3: "Computed source window 1100 400 300 100 falls partially outside source raster extent."
+        let layer = poly_layer(Some(32613), &[(550000.0, 4430000.0), (580000.0, 4430000.0), (580000.0, 4440000.0), (550000.0, 4430000.0)]);
+        let utm = SpatialRef::from_epsg(32613).unwrap();
+        assert!(matches!(vector_bbox_window(&UTM_GT, 1200, 600, &utm, &layer), Err(Error::InvalidArgument(_))));
     }
 }
