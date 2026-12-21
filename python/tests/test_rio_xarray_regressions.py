@@ -14,6 +14,7 @@ from affine import Affine
 import terrio
 import terrio.rio as rio
 from terrio.rio import features as rio_features
+from terrio.rio import io as rio_io
 from terrio.rio.env import setenv
 from terrio.rio.merge import merge as rio_merge
 from terrio.rio.stack import stack as rio_stack
@@ -459,3 +460,131 @@ def test_rio_put_in_place_skips_remote_path_overview_removal(monkeypatch):
         dst._dirty = False
         dst.close()
     assert not [p for p in removed if p.endswith(".ovr")]
+
+
+_OLD_PAM = (
+    '<PAMDataset><Metadata><MDI key="OLD">yes</MDI></Metadata><PAMRasterBand band="1">'
+    "<Description>old</Description><NoDataValue>5</NoDataValue><Offset>10</Offset><Scale>2</Scale>"
+    '<Metadata><MDI key="STATISTICS_MEAN">42</MDI></Metadata></PAMRasterBand></PAMDataset>'
+)
+
+
+def _aux_case(path, mode, driver, nodata=None, dtype="uint8"):
+    """Writes the 16 x 16 file of the aux tests; returns what a reader gets from it."""
+    # The new pixels hold 5, the old sidecar's nodata.
+    pixels = (np.arange(256) % 7).astype(dtype).reshape(1, 16, 16)
+    kw = dict(driver=driver, width=16, height=16, count=1, dtype=dtype, nodata=nodata)
+    kw["transform"] = Affine.from_gdal(0.0, 1.0, 0.0, 16.0, 0.0, -1.0)
+    kw["crs"] = "EPSG:4326"
+    with rio.open(path, mode, **({} if mode == "r+" else kw)) as dst:
+        if mode != "r+":
+            dst.update_tags(NEW="1")
+            dst.update_tags(1, BAND="b")
+            dst.set_band_description(1, "new")
+        dst.write(pixels)
+    return _aux_snapshot(path)
+
+
+def _aux_snapshot(path):
+    with rio.open(path) as r:
+        return (
+            r.nodatavals,
+            r.scales,
+            r.offsets,
+            r.descriptions,
+            r.tags(),
+            r.tags(1),
+            r.read().tolist(),
+        )
+
+
+@pytest.mark.parametrize("fail", [False, True])
+@pytest.mark.parametrize("mode", ["w", "w+", "r+"])
+@pytest.mark.parametrize("old_aux", [False, True])
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("driver", ["GTiff", "COG"])
+def test_rio_overwrite_removes_the_old_files_aux_xml(
+    tmp_path, monkeypatch, driver, streamed, old_aux, mode, fail
+):
+    """A write over a file reads back as one over no file, whatever its sidecar."""
+    if mode == "r+" and driver == "COG":
+        pytest.skip("a COG is not updated")
+    monkeypatch.setenv("TERRIO_RIO_IN_MEMORY_LIMIT", "1" if streamed else str(1 << 30))
+    fresh = str(tmp_path / "fresh.tif")
+    path = str(tmp_path / "o.tif")
+    aux = path + ".aux.xml"
+    if mode != "r+":
+        _aux_case(fresh, "w", driver)
+    _aux_case(path, "w", driver)
+    old = open(path, "rb").read()
+    if old_aux:
+        open(aux, "w").write(_OLD_PAM)
+    if fail:
+        if not streamed or mode == "r+":
+            pytest.skip("only a streamed write over a file fails in its block loop")
+        monkeypatch.setattr(rio_io.DatasetWriter, "_write_streaming", _raises)
+        with pytest.raises(rio.RasterioIOError, match="block"):
+            _aux_case(path, mode, driver)
+        monkeypatch.undo()
+        assert open(path, "rb").read() == old, "the old file is left"
+        assert os.path.exists(aux) == old_aux, "its sidecar is left"
+        return
+    got = _aux_case(path, mode, driver)
+    if mode == "r+":
+        assert os.path.exists(aux) == old_aux, "an updated file keeps its sidecar"
+    else:
+        assert got == _aux_snapshot(fresh)
+        assert not os.path.exists(aux)
+
+
+def _raises(*args, **kwargs):
+    raise RuntimeError("block loop failed")
+
+
+def test_rio_overwrite_keeps_an_aux_xml_beside_no_file(tmp_path, monkeypatch):
+    """A sidecar with no file beside it stays, as in GDAL."""
+    monkeypatch.setenv("TERRIO_RIO_IN_MEMORY_LIMIT", "1")
+    path = str(tmp_path / "o.tif")
+    open(path + ".aux.xml", "w").write(_OLD_PAM)
+    _aux_case(path, "w", "GTiff")
+    assert os.path.exists(path + ".aux.xml")
+
+
+@pytest.mark.parametrize("old_aux", [False, True])
+def test_rio_whole_write_over_a_file_keeps_the_new_aux_xml(tmp_path, monkeypatch, old_aux):
+    """A whole write's own sidecar (raw Float32 nodata) is the new one, over an old one."""
+    monkeypatch.setenv("TERRIO_RIO_IN_MEMORY_LIMIT", str(1 << 30))
+    path = str(tmp_path / "o.tif")
+    _aux_case(path, "w", "GTiff", dtype="float32")
+    if old_aux:
+        open(path + ".aux.xml", "w").write(_OLD_PAM)
+    got = _aux_case(path, "w", "GTiff", nodata=0.1, dtype="float32")
+    assert got[0] == (0.1,)
+    assert got[1:3] == ((1.0,), (0.0,))
+    assert "OLD" not in got[4]
+    assert os.path.exists(path + ".aux.xml")
+    assert b"<NoDataValue>" in open(path + ".aux.xml", "rb").read()
+
+
+def test_rio_overwrite_whose_aux_xml_cannot_be_removed_fails_after_the_file_is_in_place(
+    tmp_path, monkeypatch
+):
+    """As for a stale `.ovr`: the write raises, and the new file is the one at the path."""
+    monkeypatch.setenv("TERRIO_RIO_IN_MEMORY_LIMIT", "1")
+    path = str(tmp_path / "o.tif")
+    _aux_case(path, "w", "GTiff")
+    open(path + ".aux.xml", "w").write(_OLD_PAM)
+    remove = os.remove
+
+    def refuse_aux(p, *args, **kwargs):
+        if str(p).endswith(".aux.xml"):
+            raise PermissionError(p)
+        return remove(p, *args, **kwargs)
+
+    monkeypatch.setattr(os, "remove", refuse_aux)
+    with pytest.raises(rio.RasterioIOError, match=r"\.aux\.xml"):
+        _aux_case(path, "w", "GTiff")
+    monkeypatch.undo()
+    assert not list(tmp_path.glob("*.tmp-*"))
+    with rio.open(path) as r:
+        assert r.tags()["NEW"] == "1"
