@@ -4076,6 +4076,28 @@ process read characters and file size, asserts reads stay below half the file,
 and verifies the inode and untouched payload. This avoids unrelated reads from
 parallel unit tests contaminating the measurement.
 
+## Raster clipping
+
+`raster-clip` in `scripts/conformance.py` compares `terrio raster-clip` with
+`gdal raster clip` from GDAL 3.13.3 (`scripts/compare_raster_clip_with_gdal.py`) on
+`usgs_dem.tif` with a Tennessee county moved onto it, and on synthetic UTM,
+internal-mask and orthographic rasters. Cases cover bbox and `bbox_crs`; geometry
+and `--like` with `--only-bbox` and as a mask, in the raster's CRS and another;
+`--add-alpha`; outside extents refused and allowed; point, line and mixed
+templates (GDAL ignores non-areal features); raster templates; and an
+orthographic raster whose clip box is partly untransformable (32x53 at
+(4750000, 3200000)). Size, geotransform, CRS, band count, data type, nodata, mask
+flags, masks and every pixel are compared exactly; there is no tolerance. Cases
+where both programs refuse are expected rejections. Known differences are
+reported as not compared, with their differing pixels counted: an all-touched
+polygon edge through pixel corners (1 of 357 pixels; GDAL's warp-cutline path
+keeps 183, terrio 182); a cutline in another CRS, which terrio does not densify
+before reprojecting as GDAL 3.13.3 does (`GDALWARP_DENSIFY_CUTLINE=YES`;
+155 of 2,708,073 pixels, and 310 of 5,416,146 with `--add-alpha`); and the
+internal mask of a source, which terrio's raster does not carry (82 of 570
+pixels masked in GDAL, with equal pixel values). The reference run has 37
+cases: 28 identical, 5 expected rejections, 4 not compared, 0 differ. The script needs `osgeo` and `numpy`, not `shapely`.
+
 ## Separate-file raster tiles (#289)
 
 `raster-tiles` in `scripts/conformance.py` compares XYZ/TMS folder output with

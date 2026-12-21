@@ -151,7 +151,14 @@ pub fn clip_lazy(src: &mut LazyRaster, o: &RasterClipOptions) -> Result<RasterDa
     let window =
         Window { x: x0, y: y0, width: ((x1 as usize).saturating_sub(x0)).max(1), height: ((y1 as usize).saturating_sub(y0)).max(1) };
     let ds = src.read_window(window, &WindowOptions::default())?;
-    plan.run(&ds, o)
+    let mut out = plan.run(&ds, o)?;
+    // The result sits whole pixels from the window; place it whole pixels from the source's origin,
+    // as GDAL does (`origin + offset * size`), not by adding the window's rounded origin.
+    let (w, mut r) = (ds.geo_transform(), out.geo_transform());
+    r[0] = gt[0] + (x0 as f64 + ((r[0] - w[0]) / gt[1]).round()) * gt[1];
+    r[3] = gt[3] + (y0 as f64 + ((r[3] - w[3]) / gt[5]).round()) * gt[5];
+    out.set_geo_transform(r);
+    Ok(out)
 }
 
 /// What a clip keeps, worked out from the geotransform and CRS alone.
@@ -621,6 +628,41 @@ mod tests {
         let m = mask.then(|| (0..1200).map(|i| u8::from(i % 7 != 0)).collect());
         let o = crate::RasterWriteOptions { tile_size: Some(16), mask: m, ..Default::default() };
         crate::memory::write_raster_bytes(&utm_raster(), "a.tif", &o).unwrap()
+    }
+
+    #[test]
+    fn clip_lazy_origin_is_whole_pixels_from_the_source_origin() {
+        // The USGS 1-arc-second grid: a window's origin plus an offset rounds differently from the
+        // source's origin plus the whole offset, which GDAL computes.
+        let (x0, y0, px) = (-106.001_666_667_082_42, 40.001_666_666_984_02, 0.000277777778036);
+        let py = 0.000277777777787;
+        let cfg = RasterConfig {
+            cols: 3000,
+            rows: 3000,
+            bands: 1,
+            x_min: x0,
+            y_min: y0 - 3000.0 * py,
+            cell_size: px,
+            cell_size_y: Some(py),
+            nodata: 255.0,
+            data_type: DataType::U8,
+            crs: crate::raster::CrsInfo::from_epsg(4269),
+            metadata: vec![],
+        };
+        let ds = RasterDataset::new(Raster::from_data(cfg, vec![1.0; 9_000_000]).unwrap(), true);
+        let bytes =
+            crate::memory::write_raster_bytes(&ds, "a.tif", &crate::RasterWriteOptions { tile_size: Some(256), ..Default::default() })
+                .unwrap();
+        let mut lazy = crate::memory::open_raster_lazy_bytes(bytes, "a.tif").unwrap();
+        let gt = lazy.header().geo_transform();
+        for i in 0..40 {
+            let (dx, dy) = (f64::from(i) * 0.0051, f64::from(i) * 0.0029);
+            let bbox = [-105.7 + dx, 39.7 + dy, -105.6 + dx, 39.8 + dy];
+            let out = super::clip_lazy(&mut lazy, &opts(ClipExtent::Bbox(bbox, None))).unwrap();
+            let o = out.geo_transform();
+            let (col, row) = (((o[0] - gt[0]) / gt[1]).round(), ((o[3] - gt[3]) / gt[5]).round());
+            assert_eq!((o[0], o[3]), (gt[0] + col * gt[1], gt[3] + row * gt[5]), "bbox {bbox:?}");
+        }
     }
 
     #[test]
