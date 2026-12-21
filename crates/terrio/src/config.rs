@@ -46,6 +46,16 @@ fn scoped(key: &str) -> Option<Option<String>> {
     SCOPES.with(|s| s.borrow().iter().rev().find_map(|scope| scope.get(key).cloned()))
 }
 
+/// The directory `TERRIO_TMPDIR` (else `CPL_TMPDIR`) names for temporary spool files, when one is set.
+pub(crate) fn configured_temp_dir() -> Option<std::path::PathBuf> {
+    get_any(&["TERRIO_TMPDIR", "CPL_TMPDIR"]).map(std::path::PathBuf::from)
+}
+
+/// The directory temporary spool files go in: [`configured_temp_dir`], else the system's.
+pub(crate) fn temp_dir() -> std::path::PathBuf {
+    configured_temp_dir().unwrap_or_else(std::env::temp_dir)
+}
+
 /// Whether `GDAL_DISABLE_READDIR_ON_OPEN=EMPTY_DIR` asks that nothing next to a dataset be read:
 /// GDAL then treats the dataset's directory as empty, so no `.aux.xml`, world file or other
 /// sidecar is consulted (a tile server opens untrusted assets so).

@@ -4566,11 +4566,11 @@ type ChunkSpool = std::io::Cursor<Vec<u8>>;
 ///
 /// Reference: GDAL v3.12.1 `frmts/gtiff/cogdriver.cpp` (`GetTmpFilename`).
 fn spool_dir(path: &str) -> std::path::PathBuf {
-    if let Some(dir) = crate::config::get_any(&["TERRIO_TMPDIR", "CPL_TMPDIR"]) {
-        return dir.into();
+    if let Some(dir) = crate::config::configured_temp_dir() {
+        return dir;
     }
     if std::fs::metadata(path).is_ok_and(|m| !m.is_file()) {
-        return std::env::temp_dir();
+        return crate::config::temp_dir();
     }
     // `/dev/stdout` names a regular file when stdout is redirected to one: spool beside that file.
     let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| {
@@ -11150,7 +11150,8 @@ following conditions:
                         w.finish().unwrap();
                     }
                     _ => {
-                        // A sidecar beside the path, which the writer rewrites with the band nodata.
+                        // A sidecar beside no file, which the writer rewrites with the band nodata.
+                        let _ = std::fs::remove_file(&path);
                         std::fs::write(format!("{p}.aux.xml"), "<PAMDataset/>").unwrap();
                         crate::write_raster_dataset(&header, p, &options).unwrap();
                         assert!(std::fs::read_to_string(format!("{p}.aux.xml")).unwrap().contains("<NoDataValue>nan</NoDataValue>"));

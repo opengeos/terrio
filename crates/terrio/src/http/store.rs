@@ -630,7 +630,7 @@ fn write_request_with(
             && !discovered
             && matches!(status, 301 | 307 | 400)
             && let Some(r) = header("x-amz-bucket-region")
-            && s3::valid_region(&r)
+            && s3::usable_region(&r)
             && region.as_deref() != Some(r.as_str())
             && !super::cancelled()
         {
@@ -658,7 +658,10 @@ fn write_request_with(
             continue;
         }
         if matches!(status, 429 | 500 | 502 | 503 | 504) && attempt < options.max_retry && !super::cancelled() {
-            super::sleep_unless_cancelled(options.retry_delay.saturating_mul(1 << attempt.min(16)));
+            // A `Retry-After` is the least wait, as for a read; the backoff is never shorter.
+            let wait = super::retry_asked(header("retry-after").as_deref()).max(options.retry_delay.saturating_mul(1 << attempt.min(16)));
+            super::retry_warning(status, &url, wait, 0);
+            super::sleep_unless_cancelled(wait);
             // Cancelled while backing off: this answer is the result, and the request is not sent again.
             if !super::cancelled() {
                 super::record_discarded(&counted, &name, response, length);
@@ -1457,7 +1460,13 @@ mod tests {
 
     /// Answers one request with 200: its request line's path, its headers (names in lower case)
     /// and its body.
-    fn signed_reply(mut stream: TcpStream) -> (String, Vec<(String, String)>, Vec<u8>) {
+    fn signed_reply(stream: TcpStream) -> (String, Vec<(String, String)>, Vec<u8>) {
+        answer_with(stream, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+
+    /// Answers one request with `response`: its request line's path, its headers (names in lower
+    /// case) and its body.
+    fn answer_with(mut stream: TcpStream, response: &str) -> (String, Vec<(String, String)>, Vec<u8>) {
         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         let (mut length, mut headers, mut line) = (0, Vec::new(), String::new());
@@ -1476,8 +1485,36 @@ mod tests {
         }
         let mut body = vec![0; length];
         reader.read_exact(&mut body).unwrap();
-        write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        stream.write_all(response.as_bytes()).unwrap();
         (path, headers, body)
+    }
+
+    /// A write to an S3-compatible endpoint (`AWS_S3_ENDPOINT`) follows the region its server names,
+    /// as a read does: such servers name their regions freely (`RegionOne`, `my_region`), and the
+    /// write is signed again for it.
+    #[test]
+    fn a_write_to_an_s3_endpoint_follows_the_region_its_server_names() {
+        let creds = Credentials { access_key_id: "TESTKEY".into(), secret_access_key: "secret".into(), session_token: None };
+        for region in ["fr-par", "RegionOne", "my_region"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let named =
+                format!("HTTP/1.1 400 Bad Request\r\nx-amz-bucket-region: {region}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let server = std::thread::spawn(move || {
+                let first = answer_with(listener.accept().unwrap().0, &named);
+                (first, signed_reply(listener.accept().unwrap().0))
+            });
+            let remote = Remote::S3(S3Object { bucket: "bucket".into(), key: "key".into() });
+            let options = [("AWS_S3_ENDPOINT", endpoint.as_str()), ("AWS_VIRTUAL_HOSTING", "FALSE"), ("AWS_HTTPS", "NO")];
+            let sent = crate::config::with_options(&options, || {
+                write_request_with("PUT", &remote, "", &[], Payload::Bytes(vec![7; 10]), Accept::Success, (Some(creds.clone()), None), &[])
+            });
+            assert!(sent.as_ref().is_ok(), "{region}: {:?}", sent.err());
+            let (_, (_, headers, body)) = server.join().unwrap();
+            let authorization = headers.iter().find(|(k, _)| k == "authorization").map(|(_, v)| v.clone()).unwrap();
+            assert!(authorization.contains(&format!("/{region}/s3/aws4_request")), "{region}: {authorization}");
+            assert_eq!(body, vec![7; 10], "{region}");
+        }
     }
 
     /// A write whose parallel work is cancelled is still answered within the grace it is given, and
@@ -1510,6 +1547,49 @@ mod tests {
             assert_eq!(written.is_ok(), answered, "{delay:?}: {:?}", written.err());
             assert!(started.elapsed() < Duration::from_secs(5), "{delay:?}: waited {:?}", started.elapsed());
             assert_eq!(sent.load(Ordering::SeqCst), 1, "{delay:?}");
+        }
+    }
+
+    /// A write answered 429 or 503 with a `Retry-After` is sent again no sooner than it asks (a number
+    /// of seconds), as a read is, even when the backoff itself is zero.
+    #[test]
+    fn a_write_waits_for_the_retry_after_of_a_throttled_answer() {
+        for (status, asked) in [(503, "1"), (429, "1"), (503, "-")] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let remote = Remote::Url(format!("http://{}/a", listener.local_addr().unwrap()));
+            let arrivals = Arc::new(Mutex::new(Vec::new()));
+            let seen = arrivals.clone();
+            std::thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push(std::time::Instant::now());
+                    if seen.len() > 1 {
+                        reply(stream, 200, "");
+                        continue;
+                    }
+                    let retry_after = if asked == "-" { String::new() } else { format!("Retry-After: {asked}\r\n") };
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap() > 2 {
+                        line.clear();
+                    }
+                    // The body is not read: the request is small, and the client reads the answer first.
+                    write!(stream, "HTTP/1.1 {status} Test\r\n{retry_after}Content-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                }
+            });
+            let options = [("GDAL_HTTP_MAX_RETRY", "1"), ("GDAL_HTTP_RETRY_DELAY", "0")];
+            let written = crate::config::with_options(&options, || {
+                write_request_with("PUT", &remote, "", &[], Payload::Bytes(vec![7; 10]), Accept::Success, (None, None), &[])
+            });
+            written.unwrap();
+            let arrivals = arrivals.lock().unwrap();
+            assert_eq!(arrivals.len(), 2, "{status} {asked}");
+            let gap = arrivals[1] - arrivals[0];
+            if asked == "-" {
+                assert!(gap < Duration::from_millis(900), "{status}: no Retry-After, waited {gap:?}");
+            } else {
+                assert!(gap >= Duration::from_millis(900), "{status} Retry-After {asked}: waited {gap:?}");
+            }
         }
     }
 

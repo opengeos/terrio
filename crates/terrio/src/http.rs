@@ -166,25 +166,9 @@ pub(crate) fn json_max_size() -> u64 {
 
 /// The limit of [`json_max_size`] that an option sets, `None` when it is the default.
 pub(crate) fn json_max_size_set() -> Option<u64> {
-    crate::config::get_any(&["TERRIO_JSON_MAX_SIZE", "CPL_JSON_MAX_SIZE"]).and_then(|v| parse_memory_size(&v)).filter(|n| *n > 0)
-}
-
-/// A memory size as GDAL's `CPLParseMemorySize` reads one: a number of bytes, with an optional
-/// `K`, `M` or `G` (and an optional `B`) multiplying it by powers of 1024.
-fn parse_memory_size(v: &str) -> Option<u64> {
-    let v = v.trim();
-    let digits = v.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(v.len());
-    let value: f64 = v[..digits].parse().ok()?;
-    let unit = v[digits..].trim().to_ascii_uppercase();
-    let factor = match unit.trim_end_matches('B') {
-        "" => 1u64,
-        "K" => 1 << 10,
-        "M" => 1 << 20,
-        "G" => 1 << 30,
-        _ => return None,
-    };
-    let bytes = value * factor as f64;
-    (bytes.is_finite() && bytes >= 0.0 && bytes < u64::MAX as f64).then_some(bytes as u64)
+    crate::config::get_any(&["TERRIO_JSON_MAX_SIZE", "CPL_JSON_MAX_SIZE"])
+        .and_then(|v| crate::block_cache::parse_byte_size(&v))
+        .filter(|n| *n > 0)
 }
 
 /// Settings of HTTP requests.
@@ -1223,10 +1207,7 @@ impl Client {
                 403 if self.refused_ok => return Ok(response),
                 429 | 500 | 502 | 503 | 504 if attempt < self.options.max_retry => {
                     // A `Retry-After` (at most a minute) is the least wait; the backoff is never shorter.
-                    let asked = header("retry-after")
-                        .as_deref()
-                        .and_then(retry_after_seconds)
-                        .map_or(Duration::ZERO, |s| Duration::from_secs(s.min(60)));
+                    let asked = retry_asked(header("retry-after").as_deref());
                     record_discarded(&self.url, &self.stats_name(), response, 0);
                     self.check_cancelled()?;
                     let wait = asked.max(self.options.retry_delay.saturating_mul(1 << attempt.min(16)));
@@ -2850,6 +2831,11 @@ pub(crate) fn list_subdirectories(dir: &Directory) -> Result<Option<Vec<String>>
     out.sort();
     out.dedup();
     Ok(Some(out))
+}
+
+/// The wait a `Retry-After` header value asks for, at most a minute; zero without one.
+pub(crate) fn retry_asked(v: Option<&str>) -> Duration {
+    v.and_then(retry_after_seconds).map_or(Duration::ZERO, |s| Duration::from_secs(s.min(60)))
 }
 
 /// The seconds a `Retry-After` header asks to wait: a number of seconds, or an HTTP date
@@ -10343,11 +10329,30 @@ pub(crate) mod tests {
 
     #[test]
     fn json_documents_are_capped_as_gdal_caps_them() {
-        assert_eq!(parse_memory_size("100MB"), Some(104_857_600));
-        assert_eq!(parse_memory_size("2k"), Some(2048));
-        assert_eq!(parse_memory_size("1.5G"), Some(1_610_612_736));
-        assert_eq!(parse_memory_size("12"), Some(12));
-        assert_eq!(parse_memory_size("12 parsecs"), None);
+        let parse = crate::block_cache::parse_byte_size;
+        for (text, expected) in [
+            ("", None),
+            ("0", Some(0)),
+            ("1024", Some(1024)),
+            ("12", Some(12)),
+            ("64MB", Some(64 << 20)),
+            ("100MB", Some(104_857_600)),
+            ("2k", Some(2048)),
+            ("1GiB", None),
+            ("1.5G", Some(1_610_612_736)),
+            ("10%", None),
+            (" 2 MB ", Some(2 << 20)),
+            ("-1", None),
+            ("abc", None),
+            ("12 parsecs", None),
+            ("99999999999999999999G", None),
+            ("1e3", None),
+            ("1.", Some(1)),
+            ("5 b", Some(5)),
+            ("0.5K", Some(512)),
+        ] {
+            assert_eq!(parse(text), expected, "{text:?}");
+        }
         assert_eq!(json_max_size(), 104_857_600, "GDAL's CPL_JSON_MAX_SIZE default, 100MB");
         let doc = vec![b' '; 3000];
         let (url, _) = serve(doc.clone(), Mode::NoRanges);
