@@ -870,9 +870,7 @@ fn gdal_name(path: &str) -> String {
 
 /// GDAL's opaque nested reads cannot enforce the native origin-only redirect policy.
 pub(crate) fn check_redirect_policy() -> Result<()> {
-    if crate::config::get("TERRIO_HTTP_FOLLOW_CROSS_ORIGIN")
-        .is_some_and(|v| !v.trim().is_empty() && !matches!(v.trim().to_ascii_uppercase().as_str(), "YES" | "TRUE" | "ON" | "1"))
-    {
+    if crate::config::get("TERRIO_HTTP_FOLLOW_CROSS_ORIGIN").is_some_and(|v| !v.trim().is_empty() && !crate::config::is_yes(v.trim())) {
         return Err(Error::InvalidArgument(
             "TERRIO_HTTP_FOLLOW_CROSS_ORIGIN: GDAL reads cannot enforce origin-only redirects; use a native reader or enable cross-origin redirects".into(),
         ));
