@@ -13,6 +13,9 @@ This package is experimental and its API may change before the first release.
   GeoTIFF, with lazy window reads (`tr_read_window()`) and overviews.
 - Read and write vectors (`tr_vector()`): GeoPackage, FlatGeobuf, GeoJSON,
   Shapefile, GeoParquet and the other formats `terrio` supports by default.
+- Open, lazily slice/transpose, and convert multidimensional scientific datasets
+  (`tr_multidim()`, `tr_isel()`, `tr_slice()`) across Zarr v2/v3, GeoZarr, NetCDF,
+  and HDF5.
 - Exchange vector layers via GeoArrow C Data Streams and Arrow IPC
   (`tr_to_arrow()`, `tr_from_arrow()`).
 - Reproject (`tr_warp()`, `tr_transform_points()`), crop and mask
@@ -33,10 +36,10 @@ R CMD INSTALL r
 `install_github(subdir = "r")`, R-universe and CRAN packages are not available
 yet.
 
-The package builds the engine with `parquet`, `zarr`, `flatgeobuf`, `tiles`,
-`webp`, `crs-fallback` and `vector-ops`, keeping the build self-contained.
+The package builds the engine with `parquet`, `zarr`, `netcdf-hdf5`, `flatgeobuf`,
+`tiles`, `webp`, `crs-fallback` and `vector-ops`, keeping the build self-contained.
 Formats and codecs behind other optional features, such as LZMA, LERC,
-JPEG 2000, JPEG XL and AVIF compression, NetCDF/HDF5, GRIB, point clouds and
+JPEG 2000, JPEG XL and AVIF compression, GRIB, point clouds and
 remote (HTTP/S3) reads, give a "built without the ... feature" error. To include
 some, name the engine's features in `SAVVY_FEATURES` when installing, for example
 `SAVVY_FEATURES=terrio/lzma,terrio/lerc R CMD INSTALL r`.

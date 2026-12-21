@@ -2,7 +2,7 @@
 % Please edit documentation in R/bytes.R
 \name{tr_to_bytes}
 \alias{tr_to_bytes}
-\title{Serialize a Raster or Vector Dataset to Raw Bytes}
+\title{Serialize a Raster, Vector, or Multidimensional Dataset to Raw Bytes}
 \usage{
 tr_to_bytes(
   x,
@@ -17,7 +17,7 @@ tr_to_bytes(
 )
 }
 \arguments{
-\item{x}{A \code{terrio_rast} or \code{terrio_vect}.}
+\item{x}{A \code{terrio_rast}, \code{terrio_vect}, or \code{terrio_mdim}.}
 
 \item{filename}{Virtual filename hint used to select the output format when
 \code{driver = NULL} (defaults to \code{"raster.tif"} for rasters and
@@ -49,11 +49,13 @@ layer (vectors only).}
 A \code{raw} byte vector.
 }
 \description{
-Encodes a \code{terrio_rast} or \code{terrio_vect} into a \code{raw} byte vector, matching
-Python's \code{Raster.to_bytes()} and \code{Layer.to_bytes()}. On native builds, most
-file-based drivers stage output in a per-call temporary directory (removed on
-return). Multi-file formats (such as Shapefiles) are returned as a zip
-archive.
+Encodes a \code{terrio_rast}, \code{terrio_vect}, or \code{terrio_mdim} into a \code{raw} byte
+vector, matching Python's \code{Raster.to_bytes()}, \code{Layer.to_bytes()}, and
+\code{MultidimDataset.to_bytes()}. On native builds, most file-based drivers stage
+output in a per-call temporary directory (removed on return). Multi-file
+formats (such as Shapefiles) are returned as a zip archive. For
+\code{terrio_mdim}, \code{tr_to_bytes()} produces NetCDF-4 bytes; use
+\code{\link[=tr_multidim]{tr_to_zarr_store()}} for an in-memory Zarr v2 key/value list.
 }
 \examples{
 v <- tr_vector(data.frame(x = c(-99, -98), y = c(19, 20), id = 1:2), crs = "EPSG:4326")

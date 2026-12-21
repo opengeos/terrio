@@ -45,15 +45,17 @@ tr_open_bytes <- function(data, filename, lazy = FALSE) {
   .new_terrio_vect(h, raw = data, raw_name = filename, active_layer = h$active_layer_name())
 }
 
-#' Serialize a Raster or Vector Dataset to Raw Bytes
+#' Serialize a Raster, Vector, or Multidimensional Dataset to Raw Bytes
 #'
-#' Encodes a `terrio_rast` or `terrio_vect` into a `raw` byte vector, matching
-#' Python's `Raster.to_bytes()` and `Layer.to_bytes()`. On native builds, most
-#' file-based drivers stage output in a per-call temporary directory (removed on
-#' return). Multi-file formats (such as Shapefiles) are returned as a zip
-#' archive.
+#' Encodes a `terrio_rast`, `terrio_vect`, or `terrio_mdim` into a `raw` byte
+#' vector, matching Python's `Raster.to_bytes()`, `Layer.to_bytes()`, and
+#' `MultidimDataset.to_bytes()`. On native builds, most file-based drivers stage
+#' output in a per-call temporary directory (removed on return). Multi-file
+#' formats (such as Shapefiles) are returned as a zip archive. For
+#' `terrio_mdim`, `tr_to_bytes()` produces NetCDF-4 bytes; use
+#' [tr_to_zarr_store()] for an in-memory Zarr v2 key/value list.
 #'
-#' @param x A `terrio_rast` or `terrio_vect`.
+#' @param x A `terrio_rast`, `terrio_vect`, or `terrio_mdim`.
 #' @param filename Virtual filename hint used to select the output format when
 #'   `driver = NULL` (defaults to `"raster.tif"` for rasters and
 #'   `"layer.geojson"` for vectors).
@@ -120,6 +122,33 @@ tr_to_bytes <- function(
     drv <- if (is.null(driver)) "" else as.character(driver)[1L]
     co <- .split_creation_options(creation_options)
     return(.vect_handle(x)$to_bytes(fname, drv, co$keys, co$vals, isTRUE(all_layers)))
+  }
+  if (inherits(x, "terrio_mdim")) {
+    if (!is.null(compress) || isTRUE(cog) || !is.null(tile_size) || length(overviews) ||
+        length(creation_options) || isTRUE(all_layers)) {
+      stop(
+        "`compress`, `cog`, `tile_size`, `overviews`, `creation_options`, and `all_layers` ",
+        "are not supported for `terrio_mdim` in `tr_to_bytes()`.",
+        call. = FALSE
+      )
+    }
+    if (!is.null(driver)) {
+      drv <- trimws(as.character(driver)[1L])
+      if (is.na(drv) || !tolower(drv) %in% c("netcdf", "nc")) {
+        stop("`tr_to_bytes()` for `terrio_mdim` writes NetCDF-4 bytes; use `tr_to_zarr_store()` for Zarr.", call. = FALSE)
+      }
+    }
+    if (!is.null(filename)) {
+      fname <- trimws(as.character(filename)[1L])
+      if (is.na(fname) || !nzchar(fname)) {
+        stop("`filename` must be a single non-empty character string.", call. = FALSE)
+      }
+      ext <- tolower(tools::file_ext(fname))
+      if (!ext %in% c("nc", "nc4", "cdf")) {
+        stop("`tr_to_bytes()` for `terrio_mdim` requires a `.nc`/`.nc4`/`.cdf` filename; use `tr_to_zarr_store()` for Zarr.", call. = FALSE)
+      }
+    }
+    return(.mdim_handle(x)$to_bytes())
   }
   stop(sprintf("`tr_to_bytes()` is not defined for class '%s'.", class(x)[1L]), call. = FALSE)
 }

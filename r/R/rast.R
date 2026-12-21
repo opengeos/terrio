@@ -247,21 +247,35 @@ print.terrio_rast <- function(x, ...) {
   invisible(x)
 }
 
-#' Read Pixel Values from a `terrio_rast`
+#' Read Pixel Values from a `terrio_rast` or `terrio_mdim_array`
 #'
 #' Reads all pixels of a `terrio_rast` into a 3D R array with dimensions
-#' `c(nrow, ncol, nlyr)`; the third dimension is named by the band names.
+#' `c(nrow, ncol, nlyr)` (third dimension named by band names), or materializes
+#' a lazy `terrio_mdim_array` view into an R array preserving packed source
+#' values (`unscale = FALSE`).
 #'
-#' @param x A `terrio_rast`.
+#' @param x A `terrio_rast` or `terrio_mdim_array`.
 #' @param unscale Logical; apply band scale/offset metadata when `TRUE`
-#'   (default).
-#' @return A numeric 3D array with nodata mapped to `NA`. Use
-#'   `as.data.frame()` for a cell-by-band table instead.
+#'   (default for `terrio_rast`). `terrio_mdim_array` reads preserve raw packed
+#'   values (`unscale = FALSE` or `as.array()`).
+#' @return For `terrio_rast`, a numeric 3D array with nodata mapped to `NA`. Use
+#'   `as.data.frame()` for a cell-by-band table instead. For
+#'   `terrio_mdim_array`, an R array (or length-1 atomic vector for 0-D scalars).
 #' @export
 #' @examples
 #' r <- tr_raster(matrix(1:6, nrow = 2, ncol = 3, byrow = TRUE))
 #' tr_read(r)
 tr_read <- function(x, unscale = TRUE) {
+  if (inherits(x, "terrio_mdim_array")) {
+    if (!missing(unscale) && isTRUE(unscale)) {
+      stop(
+        "`tr_read()` on `terrio_mdim_array` preserves raw packed values without scaling; ",
+        "call `as.array(x)` or `tr_read(x, unscale = FALSE)` (inspect scale/offset in `tr_info(x)$attributes`).",
+        call. = FALSE
+      )
+    }
+    return(as.array(x))
+  }
   d <- dim(x)
   vals <- .with_rast_io(x, function(h) h$values(isTRUE(unscale)))
   arr <- array(vals, dim = c(d[2L], d[1L], d[3L]))
@@ -389,8 +403,8 @@ as.matrix.terrio_rast <- function(x, ...) {
 #' levels, or structured dataset metadata (`terrio::info`).
 #'
 #' @param x A `terrio_rast` or `terrio_vect` (`tr_res()` and `tr_overviews()`:
-#'   a `terrio_rast`). `tr_info()` also takes a file path, and `tr_crs()` a CRS
-#'   string.
+#'   a `terrio_rast`). `tr_info()` also takes a `terrio_mdim`,
+#'   `terrio_mdim_array`, or file path, and `tr_crs()` a CRS string.
 #' @param stats Logical; compute band min/max/mean/sd statistics in `tr_info()`.
 #' @return
 #' - `tr_bounds()`: Named numeric vector `c(xmin, ymin, xmax, ymax)` of class
@@ -591,6 +605,10 @@ tr_info <- function(x, stats = FALSE) {
     .with_rast_io(x, function(h) h$info_json(isTRUE(stats)))
   } else if (inherits(x, "terrio_vect")) {
     .vect_handle(x)$info_json()
+  } else if (inherits(x, "terrio_mdim")) {
+    .mdim_handle(x)$info_json()
+  } else if (inherits(x, "terrio_mdim_array")) {
+    .mdim_array_handle(x)$info_json()
   } else if (is.character(x) && length(x) == 1L) {
     p <- if (file.exists(x)) normalizePath(x, mustWork = TRUE) else x
     tr_info_path_impl(p, isTRUE(stats))
@@ -657,14 +675,14 @@ tr_read_window <- function(
 
 
 
-#' Write a Raster or Vector
+#' Write a Raster, Vector, or Multidimensional Dataset
 #'
 #' `tr_write_raster()` writes a `terrio_rast` and `tr_write_vector()` writes a
-#' `terrio_vect`; `tr_write()` calls the one that fits the class of `x`, passing
-#' `...` on.
+#' `terrio_vect`; `tr_write()` calls the one that fits the class of `x`
+#' (including `terrio_mdim` NetCDF-4/Zarr snapshots), passing `...` on.
 #'
 #' @param x A `terrio_rast` (`tr_write_raster()`), a `terrio_vect`
-#'   (`tr_write_vector()`), or either (`tr_write()`).
+#'   (`tr_write_vector()`), or either plus `terrio_mdim` (`tr_write()`).
 #' @param path Output file or directory path.
 #' @param ... Arguments passed to `tr_write_raster()` or `tr_write_vector()`.
 #' @param driver Optional explicit driver name (e.g. `"GTiff"`, `"COG"`,
@@ -694,7 +712,21 @@ tr_read_window <- function(
 tr_write <- function(x, path, ...) {
   if (inherits(x, "terrio_rast")) return(tr_write_raster(x, path, ...))
   if (inherits(x, "terrio_vect")) return(tr_write_vector(x, path, ...))
+  if (inherits(x, "terrio_mdim")) return(.write_multidim(x, path, ...))
+  if (inherits(x, "terrio_mdim_array")) {
+    stop("`tr_write()` writes a `terrio_mdim` dataset, not a `terrio_mdim_array` view.", call. = FALSE)
+  }
   stop(sprintf("`tr_write()` is not defined for class '%s'.", class(x)[1L]), call. = FALSE)
+}
+
+.write_multidim <- function(x, path, overwrite = FALSE) {
+  if (!is.character(path) || length(path) != 1L || is.na(path) || !nzchar(trimws(path))) {
+    stop("`path` must be a single non-empty file or directory path.", call. = FALSE)
+  }
+  if (!is.logical(overwrite) || length(overwrite) != 1L || is.na(overwrite)) {
+    stop("`overwrite` must be `TRUE` or `FALSE`.", call. = FALSE)
+  }
+  .write_staged(x, path, overwrite, function(write_target) .mdim_handle(x)$write_path(write_target))
 }
 
 #' @rdname tr_write

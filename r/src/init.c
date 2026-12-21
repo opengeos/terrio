@@ -164,6 +164,121 @@ SEXP savvy_tr_zonal_weighted_impl__impl(SEXP c_arg__r, SEXP c_arg__zones, SEXP c
     return handle_result(res);
 }
 
+SEXP savvy_TrMdim_array__impl(SEXP self__, SEXP c_arg__name) {
+    SEXP res = savvy_TrMdim_array__ffi(self__, c_arg__name);
+    return handle_result(res);
+}
+
+SEXP savvy_TrMdim_array_paths__impl(SEXP self__) {
+    SEXP res = savvy_TrMdim_array_paths__ffi(self__);
+    return handle_result(res);
+}
+
+SEXP savvy_TrMdim_group_paths__impl(SEXP self__) {
+    SEXP res = savvy_TrMdim_group_paths__ffi(self__);
+    return handle_result(res);
+}
+
+SEXP savvy_TrMdim_info_json__impl(SEXP self__) {
+    SEXP res = savvy_TrMdim_info_json__ffi(self__);
+    return handle_result(res);
+}
+
+SEXP savvy_TrMdim_info_text__impl(SEXP self__) {
+    SEXP res = savvy_TrMdim_info_text__ffi(self__);
+    return handle_result(res);
+}
+
+SEXP savvy_TrMdim_open_bytes__impl(SEXP c_arg__bytes) {
+    SEXP res = savvy_TrMdim_open_bytes__ffi(c_arg__bytes);
+    return handle_result(res);
+}
+
+SEXP savvy_TrMdim_open_path__impl(SEXP c_arg__path) {
+    SEXP res = savvy_TrMdim_open_path__ffi(c_arg__path);
+    return handle_result(res);
+}
+
+SEXP savvy_TrMdim_open_zarr_store__impl(SEXP c_arg__keys, SEXP c_arg__values) {
+    SEXP res = savvy_TrMdim_open_zarr_store__ffi(c_arg__keys, c_arg__values);
+    return handle_result(res);
+}
+
+SEXP savvy_TrMdim_to_bytes__impl(SEXP self__) {
+    SEXP res = savvy_TrMdim_to_bytes__ffi(self__);
+    return handle_result(res);
+}
+
+SEXP savvy_TrMdim_to_zarr_store__impl(SEXP self__) {
+    SEXP res = savvy_TrMdim_to_zarr_store__ffi(self__);
+    return handle_result(res);
+}
+
+SEXP savvy_TrMdim_write_path__impl(SEXP self__, SEXP c_arg__path) {
+    SEXP res = savvy_TrMdim_write_path__ffi(self__, c_arg__path);
+    return handle_result(res);
+}
+
+SEXP savvy_TrMdimArray_dim_names__impl(SEXP self__) {
+    SEXP res = savvy_TrMdimArray_dim_names__ffi(self__);
+    return handle_result(res);
+}
+
+SEXP savvy_TrMdimArray_dtype__impl(SEXP self__) {
+    SEXP res = savvy_TrMdimArray_dtype__ffi(self__);
+    return handle_result(res);
+}
+
+SEXP savvy_TrMdimArray_info_json__impl(SEXP self__) {
+    SEXP res = savvy_TrMdimArray_info_json__ffi(self__);
+    return handle_result(res);
+}
+
+SEXP savvy_TrMdimArray_isel_axis__impl(SEXP self__, SEXP c_arg__axis0, SEXP c_arg__index0) {
+    SEXP res = savvy_TrMdimArray_isel_axis__ffi(self__, c_arg__axis0, c_arg__index0);
+    return handle_result(res);
+}
+
+SEXP savvy_TrMdimArray_isel_name__impl(SEXP self__, SEXP c_arg__dimension, SEXP c_arg__index0) {
+    SEXP res = savvy_TrMdimArray_isel_name__ffi(self__, c_arg__dimension, c_arg__index0);
+    return handle_result(res);
+}
+
+SEXP savvy_TrMdimArray_path__impl(SEXP self__) {
+    SEXP res = savvy_TrMdimArray_path__ffi(self__);
+    return handle_result(res);
+}
+
+SEXP savvy_TrMdimArray_read_buffer__impl(SEXP self__) {
+    SEXP res = savvy_TrMdimArray_read_buffer__ffi(self__);
+    return handle_result(res);
+}
+
+SEXP savvy_TrMdimArray_shape__impl(SEXP self__) {
+    SEXP res = savvy_TrMdimArray_shape__ffi(self__);
+    return handle_result(res);
+}
+
+SEXP savvy_TrMdimArray_slice_axis__impl(SEXP self__, SEXP c_arg__axis0, SEXP c_arg__start0, SEXP c_arg__count, SEXP c_arg__step) {
+    SEXP res = savvy_TrMdimArray_slice_axis__ffi(self__, c_arg__axis0, c_arg__start0, c_arg__count, c_arg__step);
+    return handle_result(res);
+}
+
+SEXP savvy_TrMdimArray_slice_name__impl(SEXP self__, SEXP c_arg__dimension, SEXP c_arg__start0, SEXP c_arg__count, SEXP c_arg__step) {
+    SEXP res = savvy_TrMdimArray_slice_name__ffi(self__, c_arg__dimension, c_arg__start0, c_arg__count, c_arg__step);
+    return handle_result(res);
+}
+
+SEXP savvy_TrMdimArray_transpose_axes__impl(SEXP self__, SEXP c_arg__order0) {
+    SEXP res = savvy_TrMdimArray_transpose_axes__ffi(self__, c_arg__order0);
+    return handle_result(res);
+}
+
+SEXP savvy_TrMdimArray_transpose_names__impl(SEXP self__, SEXP c_arg__names) {
+    SEXP res = savvy_TrMdimArray_transpose_names__ffi(self__, c_arg__names);
+    return handle_result(res);
+}
+
 SEXP savvy_TrRast_band_names__impl(SEXP self__) {
     SEXP res = savvy_TrRast_band_names__ffi(self__);
     return handle_result(res);
@@ -415,6 +530,29 @@ static const R_CallMethodDef CallEntries[] = {
     {"savvy_tr_warp_impl__impl", (DL_FUNC) &savvy_tr_warp_impl__impl, 10},
     {"savvy_tr_zonal_impl__impl", (DL_FUNC) &savvy_tr_zonal_impl__impl, 5},
     {"savvy_tr_zonal_weighted_impl__impl", (DL_FUNC) &savvy_tr_zonal_weighted_impl__impl, 6},
+    {"savvy_TrMdim_array__impl", (DL_FUNC) &savvy_TrMdim_array__impl, 2},
+    {"savvy_TrMdim_array_paths__impl", (DL_FUNC) &savvy_TrMdim_array_paths__impl, 1},
+    {"savvy_TrMdim_group_paths__impl", (DL_FUNC) &savvy_TrMdim_group_paths__impl, 1},
+    {"savvy_TrMdim_info_json__impl", (DL_FUNC) &savvy_TrMdim_info_json__impl, 1},
+    {"savvy_TrMdim_info_text__impl", (DL_FUNC) &savvy_TrMdim_info_text__impl, 1},
+    {"savvy_TrMdim_open_bytes__impl", (DL_FUNC) &savvy_TrMdim_open_bytes__impl, 1},
+    {"savvy_TrMdim_open_path__impl", (DL_FUNC) &savvy_TrMdim_open_path__impl, 1},
+    {"savvy_TrMdim_open_zarr_store__impl", (DL_FUNC) &savvy_TrMdim_open_zarr_store__impl, 2},
+    {"savvy_TrMdim_to_bytes__impl", (DL_FUNC) &savvy_TrMdim_to_bytes__impl, 1},
+    {"savvy_TrMdim_to_zarr_store__impl", (DL_FUNC) &savvy_TrMdim_to_zarr_store__impl, 1},
+    {"savvy_TrMdim_write_path__impl", (DL_FUNC) &savvy_TrMdim_write_path__impl, 2},
+    {"savvy_TrMdimArray_dim_names__impl", (DL_FUNC) &savvy_TrMdimArray_dim_names__impl, 1},
+    {"savvy_TrMdimArray_dtype__impl", (DL_FUNC) &savvy_TrMdimArray_dtype__impl, 1},
+    {"savvy_TrMdimArray_info_json__impl", (DL_FUNC) &savvy_TrMdimArray_info_json__impl, 1},
+    {"savvy_TrMdimArray_isel_axis__impl", (DL_FUNC) &savvy_TrMdimArray_isel_axis__impl, 3},
+    {"savvy_TrMdimArray_isel_name__impl", (DL_FUNC) &savvy_TrMdimArray_isel_name__impl, 3},
+    {"savvy_TrMdimArray_path__impl", (DL_FUNC) &savvy_TrMdimArray_path__impl, 1},
+    {"savvy_TrMdimArray_read_buffer__impl", (DL_FUNC) &savvy_TrMdimArray_read_buffer__impl, 1},
+    {"savvy_TrMdimArray_shape__impl", (DL_FUNC) &savvy_TrMdimArray_shape__impl, 1},
+    {"savvy_TrMdimArray_slice_axis__impl", (DL_FUNC) &savvy_TrMdimArray_slice_axis__impl, 5},
+    {"savvy_TrMdimArray_slice_name__impl", (DL_FUNC) &savvy_TrMdimArray_slice_name__impl, 5},
+    {"savvy_TrMdimArray_transpose_axes__impl", (DL_FUNC) &savvy_TrMdimArray_transpose_axes__impl, 2},
+    {"savvy_TrMdimArray_transpose_names__impl", (DL_FUNC) &savvy_TrMdimArray_transpose_names__impl, 2},
     {"savvy_TrRast_band_names__impl", (DL_FUNC) &savvy_TrRast_band_names__impl, 1},
     {"savvy_TrRast_crs_info__impl", (DL_FUNC) &savvy_TrRast_crs_info__impl, 1},
     {"savvy_TrRast_data_type__impl", (DL_FUNC) &savvy_TrRast_data_type__impl, 1},
