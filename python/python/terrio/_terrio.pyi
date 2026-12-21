@@ -212,6 +212,8 @@ __all__ = [
     "_set_http_retry_logger",
     "_redact_diagnostic_location",
     "_set_warp_nodata_logger",
+    "_polygons_from_cf",
+    "_polygons_to_cf",
     "RegionWarp",
     "_check_sum_window",
     "_window_converts",
@@ -1345,6 +1347,22 @@ def _redact_diagnostic_location(location: str) -> str:
     ...
 
 def _set_warp_nodata_logger(callback: object) -> None: ...
+def _polygons_to_cf(
+    wkb: list[bytes],
+) -> tuple[
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.int32],
+    NDArray[np.int32],
+    NDArray[np.int32],
+]: ...
+def _polygons_from_cf(
+    x: NDArray[np.float64],
+    y: NDArray[np.float64],
+    node_count: NDArray[np.int32],
+    part_node_count: NDArray[np.int32],
+    interior_ring: NDArray[np.int32],
+) -> list[bytes]: ...
 def _panic_for_tests(message: str) -> None: ...
 def config_get(key: str) -> str | None: ...
 def sidecars_disabled() -> bool: ...

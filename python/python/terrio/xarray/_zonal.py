@@ -239,6 +239,114 @@ def _shapely() -> Any:
     return shapely
 
 
+# The variables and dimensions of the zones' CF encoding, as the Zarr writer of zonal cubes
+# (`terrio zonal-stats zones.gpkg cube.zarr`) names them.
+_CONTAINER = "geometry_container"
+_CF_ARRAYS = {
+    "geometry_x": "geometry_node",
+    "geometry_y": "geometry_node",
+    "geometry_node_count": "geometry",
+    "geometry_part_node_count": "geometry_part",
+    "geometry_interior_ring": "geometry_part",
+}
+
+
+def encode_geometry(ds: xarray.Dataset) -> xarray.Dataset:
+    """`ds` with its `geometry` coordinate as the arrays of a CF-1.8 polygon container."""
+    if "geometry" not in ds.coords or ds["geometry"].dims != ("geometry",):
+        raise ValueError(
+            "no geometry coordinate along a geometry dimension, as zonal_stats gives a cube"
+        )
+    clash = {_CONTAINER, *_CF_ARRAYS, *_CF_ARRAYS.values()} - {"geometry"}
+    clash &= {*ds.variables, *ds.dims}
+    if clash:
+        raise ValueError(f"the encoded geometries need the names {sorted(clash)}: rename them")
+    shapely = _shapely()
+    geometries = ds["geometry"].values
+    missing = np.flatnonzero(~shapely.is_geometry(geometries))
+    if missing.size:
+        raise ValueError(f"geometry {missing[0]} is missing: CF geometries cannot store it")
+    wkb = shapely.to_wkb(geometries, output_dimension=2, include_srid=False)
+    arrays = _terrio._polygons_to_cf(wkb.tolist())
+
+    out = ds.drop_vars("geometry").copy()
+    along = [v for v in out.data_vars if "geometry" in out[v].dims]
+    # `write_crs` records the name on a Dataset, but not on its variables without y and x.
+    named = [_field(out[v], "grid_mapping") for v in along]
+    named += [_field(out, "grid_mapping"), "spatial_ref"]
+    mapping = next((name for name in named if name in out.coords), None)
+    container: dict[str, Any] = {
+        "geometry_type": "polygon",
+        "node_count": "geometry_node_count",
+        "node_coordinates": "geometry_x geometry_y",
+        "part_node_count": "geometry_part_node_count",
+        "interior_ring": "geometry_interior_ring",
+        "variable_name": "geometry",
+    }
+    if mapping is not None:
+        container["grid_mapping"] = mapping
+    for v in along:
+        out[v].attrs["geometry"] = _CONTAINER
+        if mapping is not None and _field(out[v], "grid_mapping") not in out.coords:
+            out[v].encoding.pop("grid_mapping", None)
+            out[v].attrs["grid_mapping"] = mapping
+    crs = ds.terrio.crs
+    attrs: dict[str, dict] = {"geometry_x": {"axis": "X"}, "geometry_y": {"axis": "Y"}}
+    if crs is not None and crs.is_geographic:
+        attrs["geometry_x"] |= {"standard_name": "longitude", "units": "degrees_east"}
+        attrs["geometry_y"] |= {"standard_name": "latitude", "units": "degrees_north"}
+    elif crs is not None:
+        attrs["geometry_x"]["standard_name"] = "projection_x_coordinate"
+        attrs["geometry_y"]["standard_name"] = "projection_y_coordinate"
+    for (name, dim), values in zip(_CF_ARRAYS.items(), arrays, strict=True):
+        out[name] = (dim, values, attrs.get(name, {}))
+    out[_CONTAINER] = ((), np.int32(0), container)
+    out.attrs.setdefault("Conventions", "CF-1.8")
+    return out
+
+
+def decode_geometry(ds: xarray.Dataset) -> xarray.Dataset:
+    """`ds` with the CF polygons `encode_geometry` or the Zarr writer stored as Shapely ones."""
+    containers = [v for v in ds.variables if _field(ds[v], "geometry_type") == "polygon"]
+    if len(containers) != 1:
+        raise ValueError(f"expected one CF polygon geometry container, found {len(containers)}")
+    container = ds[containers[0]]
+    fields = {}
+    for key in ("node_coordinates", "node_count", "part_node_count", "interior_ring"):
+        value = _field(container, key)
+        if value is None:
+            raise ValueError(f"the geometry container '{container.name}' has no {key}")
+        for name in value.split():
+            if name not in ds.variables:
+                raise ValueError(f"no variable '{name}', the {key} of '{container.name}'")
+        fields[key] = value
+    # CF gives the node coordinates in any order: their axis tells x from y.
+    axes = {ds[name].attrs.get("axis"): name for name in fields.pop("node_coordinates").split()}
+    if set(axes) != {"X", "Y"}:
+        raise ValueError("the node coordinates must be one of axis 'X' and one of axis 'Y'")
+    x, y = axes["X"], axes["Y"]
+    counts = [ds[name].values.astype(np.int32) for name in fields.values()]
+    wkb = _terrio._polygons_from_cf(
+        *(ds[name].values.astype(np.float64) for name in (x, y)),
+        *counts,
+    )
+    dim = ds[fields["node_count"]].dims[0]
+    mapping = _field(container, "grid_mapping")
+    out = ds.drop_vars([container.name, x, y, *fields.values()]).copy()
+    for v in out.variables:
+        for holder in (out[v].attrs, out[v].encoding):
+            if holder.get("geometry") == container.name:
+                del holder["geometry"]
+    if mapping in out.variables:
+        out = out.set_coords(mapping)
+    return out.assign_coords({dim: np.asarray(_shapely().from_wkb(wkb), dtype=object)})
+
+
+def _field(da: xarray.DataArray | xarray.Dataset, name: str) -> Any:
+    """The CF attribute `name`, which xarray moves to the encoding with `decode_coords="all"`."""
+    return da.attrs.get(name, da.encoding.get(name))
+
+
 def _batches(
     da: xarray.DataArray, dim: Hashable, per_index: int, budget: int
 ) -> list[tuple[int, int]]:
