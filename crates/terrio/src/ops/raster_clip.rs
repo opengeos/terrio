@@ -48,7 +48,10 @@ pub fn bbox_window(gt: &[f64; 6], width: usize, height: usize, bbox: [f64; 4]) -
 /// The extent is taken in the layer's own CRS and, when both CRSs are known and differ, its
 /// bounds are transformed into `raster_srs` with 21 densification points per edge
 /// (`gdalalg_raster_clip.cpp:187-213`, `gdal_translate_lib.cpp:927-947`), so the window covers the
-/// curved outline rather than only the reprojected vertices. [`bbox_window`] then snaps it.
+/// curved outline rather than only the reprojected vertices. As in GDAL's `TransformBounds`, sample
+/// points that fail to transform (outside the target CRS's domain) are ignored, so the window covers
+/// only the transformable part of the extent; the transform fails only when no sample transforms.
+/// [`bbox_window`] then snaps it.
 ///
 /// # Errors
 ///
@@ -68,6 +71,7 @@ pub fn vector_bbox_window(gt: &[f64; 6], width: usize, height: usize, raster_srs
 #[cfg(test)]
 mod tests {
     use super::{bbox_window, vector_bbox_window};
+    use crate::Error;
     use crate::crs::SpatialRef;
     use crate::vector::{Coord, Geometry, Layer};
 
@@ -152,6 +156,6 @@ mod tests {
     #[test]
     fn empty_layer_is_invalid_argument() {
         let utm = SpatialRef::from_epsg(32613).unwrap();
-        assert!(vector_bbox_window(&UTM_GT, 1200, 600, &utm, &Layer::new("e")).is_err());
+        assert!(matches!(vector_bbox_window(&UTM_GT, 1200, 600, &utm, &Layer::new("e")), Err(Error::InvalidArgument(_))));
     }
 }
