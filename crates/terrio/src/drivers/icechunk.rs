@@ -582,8 +582,10 @@ impl Repository {
             let file = file.ok_or_else(|| bad(format!("'{}' names no file", crate::vsi::redact_diagnostic_location(location))))?;
             let fetcher = {
                 let mut fetchers = self.fetchers.lock().unwrap_or_else(PoisonError::into_inner);
-                // With the options of the open, not those of the first thread that reads.
-                fetchers.entry(host).or_insert_with(|| Arc::new(self.context.as_opened(crate::http::ObjectFetcher::new))).clone()
+                // With the options of the open, not those of the first thread that reads. A manifest lists
+                // files that exist: a 403 is a refusal, not a missing file.
+                let fetcher = || self.context.as_opened(crate::http::ObjectFetcher::of_written_objects);
+                fetchers.entry(host).or_insert_with(|| Arc::new(fetcher())).clone()
             };
             let bytes = fetcher.get_unchanged(&file, crate::http::ByteRange::At(offset, len), unchanged);
             if let Some(policy) = crate::stac::AssetReadPolicy::current().filter(|p| p.is_credentialed()) {

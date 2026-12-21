@@ -56,6 +56,18 @@ pub(crate) fn temp_dir() -> std::path::PathBuf {
     configured_temp_dir().unwrap_or_else(std::env::temp_dir)
 }
 
+/// A new temporary folder, named from `prefix`, in [`temp_dir`]: downloads, extracted members and
+/// bytes written through a file go there, not in the system's temporary directory when
+/// `TERRIO_TMPDIR` names another.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn temp_folder(prefix: &str) -> std::io::Result<tempfile::TempDir> {
+    let dir = temp_dir();
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(&dir)
+        .map_err(|e| std::io::Error::new(e.kind(), format!("temporary directory '{}': {e}", dir.display())))
+}
+
 /// Whether `GDAL_DISABLE_READDIR_ON_OPEN=EMPTY_DIR` asks that nothing next to a dataset be read:
 /// GDAL then treats the dataset's directory as empty, so no `.aux.xml`, world file or other
 /// sidecar is consulted (a tile server opens untrusted assets so).

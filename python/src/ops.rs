@@ -2073,12 +2073,13 @@ fn warp(
 }
 
 /// Mosaics rasters into one, like `terrio mosaic` (GDAL's `gdalbuildvrt` then
-/// `gdal_translate`). A `.vrt` destination is written as a virtual mosaic referencing the
-/// sources, which must then be paths.
+/// `gdal_translate`). A `.vrt` destination without `format`, or `format="VRT"`, is written as a
+/// virtual mosaic referencing the sources, which must then be paths.
 ///
 /// Args:
 ///     srcs: The rasters: paths or `Raster`s.
-///     dst: Also write the mosaic to this path (a `.vrt` writes a virtual mosaic). A lossless
+///     dst: Also write the mosaic to this path (a `.vrt`, or `format="VRT"`, writes a virtual mosaic; a
+///         `format` other than VRT writes that format whatever the extension). A lossless
 ///         GeoTIFF or COG of sources given as paths, named `.tif` or `.tiff` and not an existing file the
 ///         command writes in place (hard-linked, of another group, in a folder that refuses new
 ///         files), is what `terrio mosaic` writes with the same options, by strips of rows (sources
@@ -2105,7 +2106,8 @@ fn warp(
 /// Returns:
 ///     Raster | None: The mosaic, in memory, or read lazily from `dst` when it is a lossless
 ///     `.tif` or `.tiff` GeoTIFF or COG written from paths (see `dst`), with the COG's overviews,
-///     which reads at a lower resolution use as on any COG opened; `None` when a `.vrt` was written.
+///     which reads at a lower resolution use as on any COG opened; `None` when a virtual mosaic
+///     (VRT) was written.
 #[pyfunction]
 #[pyo3(signature = (
     srcs, dst=None, *, resolution="average", tr=None, te=None, tap=false, separate=false, bands=None, nodata=None,
@@ -2157,20 +2159,26 @@ fn mosaic(
         resampling: Resampling::parse(resampling).py()?,
         dst_srs: srs(t_srs)?,
     };
-    if options.is_some()
-        && dst.is_some_and(|path| format.is_some_and(|f| f.eq_ignore_ascii_case("VRT")) || path.to_ascii_lowercase().ends_with(".vrt"))
-    {
+    // As `terrio mosaic` decides: the format wins, else the extension.
+    let vrt_dst = dst.filter(|path| match format {
+        Some(f) => terrio::formats::RasterDriver::from_name(f) == Some(terrio::formats::RasterDriver::VRT),
+        None => path.to_ascii_lowercase().ends_with(".vrt"),
+    });
+    if options.is_some() && vrt_dst.is_some() {
         return Err(invalid("creation options do not apply to a VRT output"));
     }
-    if let Some(path) = dst.filter(|d| d.to_ascii_lowercase().ends_with(".vrt")) {
+    if let Some(path) = vrt_dst {
         // Only the headers of the sources are read, not their pixels.
         let mut inputs = Vec::new();
         for item in raster_items(srcs)? {
-            let Some(path) = raster_path(&item)? else {
-                return Err(invalid("a .vrt mosaic references its sources: give them as paths"));
+            let Some(src_path) = raster_path(&item)? else {
+                return Err(invalid("a virtual mosaic references its sources: give them as paths"));
             };
-            let source = crate::with_warnings(py, || terrio::open_raster_lazy_or_whole(&path))?;
-            inputs.push((path, source.into_lazy().header()));
+            if same_existing_file(&src_path, path) {
+                return Err(invalid("a virtual mosaic cannot overwrite one of its sources"));
+            }
+            let source = crate::with_warnings(py, || terrio::open_raster_lazy_or_whole(&src_path))?;
+            inputs.push((src_path, source.into_lazy().header()));
         }
         py.detach_result(|| {
             let sources: Vec<MosaicSource> = inputs.iter().map(|(p, ds)| MosaicSource { path: p.clone(), ds }).collect();
@@ -2204,6 +2212,24 @@ fn mosaic(
         })
         .py()?;
     finish_raster_from(py, out, dst, format, compress, tile_size, bigtiff, options, &[srcs]).map(Some)
+}
+
+/// Whether two paths identify the same existing file (including symlinks and Unix hard links).
+fn same_existing_file(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(x), Ok(y)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return x.dev() == y.dev() && x.ino() == y.ino();
+        }
+    }
+    false
 }
 
 /// Whether `mosaic` and `translate` write `path` by strips, as their commands do, and return the

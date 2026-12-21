@@ -475,11 +475,65 @@ impl hdf5_reader::storage::Storage for OffsetStorage {
     }
 }
 
+/// How a read-ahead follows the reads of a [`RemoteStorage`]: a run of forward reads close to one
+/// another (the rows of a contiguous variable, the chunks of a window in file order) is fetched in
+/// growing requests, as GDAL's `/vsicurl/` does, not block by block.
+#[cfg(remote)]
+#[derive(Default)]
+struct Ahead {
+    /// Where the last read ended, and how many forward reads in a row.
+    last_end: u64,
+    streak: u32,
+    /// The end of what a read-ahead fetched, and the size of the next one.
+    fetched_to: u64,
+    next: usize,
+}
+
 #[cfg(remote)]
 struct RemoteStorage {
     reader: std::sync::Mutex<crate::http::RangeReader>,
     len: u64,
+    /// `None` for a reader that must not fetch more than it is asked.
+    ahead: Option<std::sync::Mutex<Ahead>>,
 }
+
+#[cfg(remote)]
+impl Ahead {
+    /// How many bytes to read from `offset` for a read of `len`: more than `len` while the reads
+    /// run forward and the bytes fetched ahead do not reach the end of this one.
+    fn fetch_len(&mut self, offset: u64, len: usize, file_len: u64) -> usize {
+        let forward = offset >= self.last_end && offset - self.last_end <= RemoteStorage::MAX_GAP;
+        self.streak = if forward { self.streak.saturating_add(1) } else { 0 };
+        if !forward {
+            self.next = 0;
+            self.fetched_to = 0;
+        }
+        self.last_end = offset + len as u64;
+        if self.streak < RemoteStorage::STREAK || self.last_end <= self.fetched_to || len > RemoteStorage::LAST {
+            return len;
+        }
+        self.next = (self.next * 2).clamp(RemoteStorage::FIRST, RemoteStorage::LAST);
+        let fetch = len.max(self.next).min((file_len - offset).try_into().unwrap_or(usize::MAX));
+        self.fetched_to = offset + fetch as u64;
+        fetch
+    }
+}
+
+#[cfg(remote)]
+impl RemoteStorage {
+    /// The forward reads in a row that start a read-ahead, the farthest apart two of them may be,
+    /// and the sizes of its first and largest request.
+    const STREAK: u32 = 3;
+    const MAX_GAP: u64 = 256 << 10;
+    const FIRST: usize = 1 << 20;
+    const LAST: usize = 16 << 20;
+
+    fn fetch_len(&self, offset: u64, len: usize) -> usize {
+        let Some(ahead) = &self.ahead else { return len };
+        ahead.lock().unwrap_or_else(std::sync::PoisonError::into_inner).fetch_len(offset, len, self.len)
+    }
+}
+
 #[cfg(remote)]
 impl hdf5_reader::storage::Storage for RemoteStorage {
     fn len(&self) -> u64 {
@@ -491,14 +545,37 @@ impl hdf5_reader::storage::Storage for RemoteStorage {
         if end > self.len {
             return Err(hdf5_reader::error::Error::OffsetOutOfBounds(offset));
         }
+        let fetch = self.fetch_len(offset, len);
         let mut buf = Vec::new();
-        buf.try_reserve_exact(len).map_err(|_| hdf5_reader::error::Error::Io(std::io::Error::other("out of memory")))?;
-        buf.resize(len, 0);
+        buf.try_reserve_exact(fetch).map_err(|_| hdf5_reader::error::Error::Io(std::io::Error::other("out of memory")))?;
+        buf.resize(fetch, 0);
         let mut guard = self.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.seek(SeekFrom::Start(offset))?;
         guard.read_exact(&mut buf)?;
+        // A response with another validator than the open's: the bytes may join two versions of
+        // the file, read under the metadata of the first. An HTTP error, as the reader's own.
+        if guard.changed() {
+            let changed = crate::Error::Http(format!(
+                "{}: the file changed on its server since it was opened; open it again to read the new version",
+                crate::vsi::redact_diagnostic_location(&guard.url())
+            ));
+            return Err(hdf5_reader::error::Error::Io(std::io::Error::other(changed)));
+        }
+        // What is read beyond `len` stays in the reader's block cache.
+        buf.truncate(len);
+        buf.shrink_to_fit();
         Ok(hdf5_reader::storage::StorageBuffer::from_vec(buf))
     }
+}
+
+/// A remote file read in place, by HTTP range requests (through the reader's block cache), with a
+/// read-ahead for runs of forward reads when `read_ahead`.
+#[cfg(remote)]
+pub(crate) fn remote_storage(remote: &crate::http::Remote, read_ahead: bool) -> Result<hdf5_reader::storage::DynStorage> {
+    let reader = crate::http::RangeReader::open(remote)?;
+    let len = reader.len();
+    let ahead = read_ahead.then(|| std::sync::Mutex::new(Ahead::default()));
+    Ok(Arc::new(RemoteStorage { reader: std::sync::Mutex::new(reader), len, ahead }))
 }
 
 #[cfg(remote)]
@@ -516,9 +593,7 @@ pub(super) fn open(name: &str) -> Result<Dataset> {
     let (mut storage, driver): (hdf5_reader::storage::DynStorage, &'static str) = {
         let loc = crate::vfs::Location::parse(name);
         if let Some(remote) = loc.remote() {
-            let reader = crate::http::RangeReader::open(&remote)?;
-            let len = reader.len();
-            let storage: hdf5_reader::storage::DynStorage = Arc::new(RemoteStorage { reader: std::sync::Mutex::new(reader), len });
+            let storage = remote_storage(&remote, false)?;
             let header = storage.read_range(0, storage.len().min(8) as usize).map_err(error)?;
             let driver = remote_driver_name(name, header.as_ref());
             crate::formats::check_driver_allowed(driver, name, crate::formats::Kind::Raster)?;
@@ -1101,5 +1176,53 @@ mod attribute_tests {
         // Lazy range read must transfer substantially less than the full 256 KiB file.
         let served = bytes_served.load(Ordering::Relaxed);
         assert!(served < raw.len(), "expected lazy range transfer < {} bytes, served {served}", raw.len());
+    }
+
+    #[cfg(remote)]
+    #[test]
+    fn read_ahead_resets_after_backward_seek_and_clamps_to_eof() {
+        let file_len: u64 = 64 << 20;
+        let step: usize = 4096;
+        let mut ahead = Ahead::default();
+
+        // Start near the end of the file (as the first window of a south-up variable does).
+        let high = 60 << 20;
+        assert_eq!(ahead.fetch_len(high, step, file_len), step);
+        assert_eq!(ahead.fetch_len(high + step as u64, step, file_len), step);
+        assert_eq!(ahead.fetch_len(high + 2 * step as u64, step, file_len), step);
+        // Fourth read (streak == 3) starts read-ahead at FIRST (1 MiB).
+        let fourth = high + 3 * step as u64;
+        assert_eq!(ahead.fetch_len(fourth, step, file_len), RemoteStorage::FIRST);
+        // A read inside the already-fetched range returns its own length.
+        assert_eq!(ahead.fetch_len(fourth + step as u64, step, file_len), step);
+
+        // Seek backward to an earlier window (next strip down in a south-up file): `fetched_to`
+        // must reset so a forward streak here triggers read-ahead again.
+        let low = 4 << 20;
+        assert_eq!(ahead.fetch_len(low, step, file_len), step);
+        assert_eq!(ahead.fetch_len(low + step as u64, step, file_len), step);
+        assert_eq!(ahead.fetch_len(low + 2 * step as u64, step, file_len), step);
+        assert_eq!(ahead.fetch_len(low + 3 * step as u64, step, file_len), RemoteStorage::FIRST);
+
+        // Advancing sequentially across `fetched_to` doubles the read-ahead to 2 MiB.
+        let mut pos = low + 4 * step as u64;
+        let first_end = low + 3 * step as u64 + RemoteStorage::FIRST as u64;
+        while pos + (step as u64) <= first_end {
+            assert_eq!(ahead.fetch_len(pos, step, file_len), step);
+            pos += RemoteStorage::MAX_GAP.min(first_end - pos).max(step as u64);
+        }
+        assert_eq!(ahead.fetch_len(first_end, step, file_len), RemoteStorage::FIRST * 2);
+
+        // A forward jump larger than MAX_GAP resets the streak.
+        let jumped = first_end + step as u64 + RemoteStorage::MAX_GAP + 1;
+        assert_eq!(ahead.fetch_len(jumped, step, file_len), step);
+
+        // Near EOF, read-ahead clamps to the remaining bytes of the file.
+        let tail = file_len - (64 << 10);
+        assert_eq!(ahead.fetch_len(tail, step, file_len), step);
+        assert_eq!(ahead.fetch_len(tail + step as u64, step, file_len), step);
+        assert_eq!(ahead.fetch_len(tail + 2 * step as u64, step, file_len), step);
+        let near_eof = tail + 3 * step as u64;
+        assert_eq!(ahead.fetch_len(near_eof, step, file_len), (file_len - near_eof) as usize);
     }
 }

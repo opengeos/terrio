@@ -650,7 +650,7 @@ mod native {
     use std::path::Path;
 
     pub(super) fn temp_dir() -> Result<tempfile::TempDir> {
-        Ok(tempfile::Builder::new().prefix("terrio-mem-").tempdir()?)
+        Ok(crate::config::temp_folder("terrio-mem-")?)
     }
 
     /// The last component of `name`, or `data.<ext>` when it has none.
@@ -1150,6 +1150,29 @@ pub(crate) mod codec {
 
 #[cfg(test)]
 mod tests {
+    /// Bytes written through a temporary file go in the directory `TERRIO_TMPDIR` names, not the
+    /// system's (a server whose `/tmp` is memory): one that does not exist fails the write, naming
+    /// it, and one that exists is left empty.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn bytes_written_through_a_file_use_the_configured_temporary_directory() {
+        let raster = crate::Raster::from_data_native(
+            crate::RasterConfig { cols: 8, rows: 4, bands: 1, data_type: crate::DataType::U8, ..Default::default() },
+            crate::raster::RasterData::U8(vec![7; 8 * 4]),
+        )
+        .unwrap();
+        let ds = crate::RasterDataset::new(raster, false);
+        let spool = tempfile::tempdir().unwrap();
+        let missing = spool.path().join("missing");
+        let write = || super::write_raster_bytes(&ds, "grid.tif", &Default::default());
+        let error = crate::config::with_options(&[("TERRIO_TMPDIR", missing.to_str().unwrap())], write).unwrap_err();
+        assert!(error.to_string().contains("missing"), "{error}");
+        std::fs::create_dir(&missing).unwrap();
+        let bytes = crate::config::with_options(&[("TERRIO_TMPDIR", missing.to_str().unwrap())], write).unwrap();
+        assert_eq!(&bytes[..2], b"II");
+        assert_eq!(std::fs::read_dir(&missing).unwrap().count(), 0);
+    }
+
     /// Documents of another kind are refused by file-backed and in-memory codecs alike.
     #[test]
     fn wrong_vector_documents_are_not_empty_datasets() {
