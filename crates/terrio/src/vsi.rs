@@ -1804,12 +1804,14 @@ fn copy_file(src: &Node, dst: &Node, known_size: Option<u64>) -> Result<u64> {
     }
 }
 
-/// Uploads the bytes `fill` writes, through a temporary file. They are hashed as they are written
+/// Uploads the bytes `fill` writes, through a temporary file (in the directory `TERRIO_TMPDIR` or
+/// `CPL_TMPDIR` names, else the system's). They are hashed as they are written
 /// for a signed S3 upload, whose signature covers them, so that the file is read once, to send it.
 #[cfg(remote)]
 fn upload_spooled(remote: &crate::http::Remote, fill: impl FnOnce(&mut dyn Sink) -> Result<u64>) -> Result<u64> {
     use crate::http::store;
-    let mut tmp = tempfile::NamedTempFile::new()?;
+    let dir = crate::config::temp_dir();
+    let mut tmp = tempfile::NamedTempFile::new_in(&dir).map_err(|e| io_context(e, &dir.display().to_string()))?;
     let (n, sha256) = if matches!(remote, crate::http::Remote::S3(_)) && crate::s3::Credentials::from_env().is_some() {
         let mut out = store::HashingWriter::new(tmp.as_file_mut());
         let n = fill(&mut out)?;
@@ -1884,7 +1886,7 @@ impl RemoteFile {
                 return Err(Error::InvalidArgument(format!("cannot write to '{}': it does not name a file", node.shown())));
             }
             let object = node.remote().ok_or_else(|| Error::InvalidArgument("not remote".into()))?;
-            let dir = crate::config::get_any(&["TERRIO_TMPDIR", "CPL_TMPDIR"]).map_or_else(std::env::temp_dir, PathBuf::from);
+            let dir = crate::config::temp_dir();
             let file = tempfile::NamedTempFile::new_in(&dir).map_err(|e| io_context(e, &dir.display().to_string()))?;
             // The writers take their path as text.
             if file.path().to_str().is_none() {

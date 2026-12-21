@@ -4566,11 +4566,11 @@ type ChunkSpool = std::io::Cursor<Vec<u8>>;
 ///
 /// Reference: GDAL v3.12.1 `frmts/gtiff/cogdriver.cpp` (`GetTmpFilename`).
 fn spool_dir(path: &str) -> std::path::PathBuf {
-    if let Some(dir) = crate::config::get_any(&["TERRIO_TMPDIR", "CPL_TMPDIR"]) {
-        return dir.into();
+    if let Some(dir) = crate::config::configured_temp_dir() {
+        return dir;
     }
     if std::fs::metadata(path).is_ok_and(|m| !m.is_file()) {
-        return std::env::temp_dir();
+        return crate::config::temp_dir();
     }
     // `/dev/stdout` names a regular file when stdout is redirected to one: spool beside that file.
     let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| {
