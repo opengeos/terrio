@@ -172,7 +172,7 @@ impl XlsxOptions {
             "Y_POSSIBLE_NAMES" => self.y_possible_names = list(),
             "Z_POSSIBLE_NAMES" => self.z_possible_names = list(),
             "GEOM_POSSIBLE_NAMES" => self.geom_possible_names = list(),
-            "KEEP_GEOM_COLUMNS" => self.keep_geom_columns = matches!(upper.as_str(), "YES" | "TRUE" | "ON" | "1"),
+            "KEEP_GEOM_COLUMNS" => self.keep_geom_columns = crate::config::is_yes(value),
             "HEADER_ROWS" => self.header_rows = Some(parse_count("HEADER_ROWS", value, 0)?),
             "FIRST_ROW" => self.first_row = parse_count("FIRST_ROW", value, 1)?,
             "RANGE" => {
@@ -305,4 +305,25 @@ fn parse_range(value: &str) -> Result<(usize, usize, usize, usize)> {
         return Err(invalid());
     }
     Ok((c0, r0, c1, r1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keep_geom_columns_reads_gdal_words_untrimmed() {
+        for (word, expected) in
+            [("YES", true), ("true", true), ("On", true), ("1", true), ("NO", false), ("False", false), ("off", false), ("0", false)]
+        {
+            let mut o = XlsxOptions { keep_geom_columns: !expected, ..Default::default() };
+            assert!(o.set("KEEP_GEOM_COLUMNS", word).unwrap());
+            assert_eq!(o.keep_geom_columns, expected, "{word}");
+        }
+        for word in ["", "y", "2", "maybe", " YES", "YES "] {
+            let mut o = XlsxOptions { keep_geom_columns: true, ..Default::default() };
+            assert!(o.set("KEEP_GEOM_COLUMNS", word).unwrap());
+            assert!(!o.keep_geom_columns, "{word:?}");
+        }
+    }
 }

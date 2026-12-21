@@ -1442,11 +1442,7 @@ pub(crate) const NO_GEOTRANSFORM: [f64; 6] = [0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 /// the last one given counting). Without a geotransform and without a CRS, a writer writes no
 /// georeferencing: no GeoTIFF tie point, GeoJP2 box or world file.
 pub(crate) fn georeferenced(creation_options: &[(String, String)]) -> bool {
-    creation_options
-        .iter()
-        .rev()
-        .find(|(k, _)| k.eq_ignore_ascii_case("GEOREFERENCED"))
-        .is_none_or(|(_, v)| matches!(v.to_ascii_uppercase().as_str(), "YES" | "TRUE" | "ON" | "1"))
+    creation_options.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("GEOREFERENCED")).is_none_or(|(_, v)| crate::config::is_yes(v))
 }
 
 /// Preserve a source's absent transform unless the output explicitly assigns one.
@@ -1672,6 +1668,22 @@ pub(crate) fn write_replacing(path: impl AsRef<std::path::Path>, bytes: impl AsR
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn georeferenced_reads_the_last_value_as_gdal_words_untrimmed() {
+        let opts = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        assert!(georeferenced(&opts(&[])), "absent means georeferenced");
+        assert!(georeferenced(&opts(&[("COMPRESS", "NO")])));
+        for word in ["YES", "true", "On", "1"] {
+            assert!(georeferenced(&opts(&[("georeferenced", word)])), "{word}");
+        }
+        for word in ["NO", "False", "off", "0", "", "y", "2", " YES", "YES "] {
+            assert!(!georeferenced(&opts(&[("GEOREFERENCED", word)])), "{word:?}");
+        }
+        // The last value given counts.
+        assert!(georeferenced(&opts(&[("GEOREFERENCED", "NO"), ("GEOREFERENCED", "YES")])));
+        assert!(!georeferenced(&opts(&[("GEOREFERENCED", "YES"), ("GEOREFERENCED", "NO")])));
+    }
 
     /// A window with no samples reads nothing, however tall it is: a huge height does not size its
     /// row list (the fuzzer's `raster_headers` target found this as a capacity overflow).

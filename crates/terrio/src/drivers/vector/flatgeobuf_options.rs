@@ -34,11 +34,8 @@ impl FlatGeobufOptions {
         let text = || Some(value.to_string()).filter(|v| !v.is_empty());
         match key.to_ascii_uppercase().as_str() {
             "SPATIAL_INDEX" => {
-                self.spatial_index = match value.to_ascii_uppercase().as_str() {
-                    "YES" | "TRUE" | "ON" | "1" => true,
-                    "NO" | "FALSE" | "OFF" | "0" => false,
-                    _ => return Err(Error::InvalidArgument(format!("FlatGeobuf SPATIAL_INDEX '{value}' is not YES or NO"))),
-                }
+                self.spatial_index = crate::config::parse_bool(value)
+                    .ok_or_else(|| Error::InvalidArgument(format!("FlatGeobuf SPATIAL_INDEX '{value}' is not YES or NO")))?
             }
             "TITLE" => self.title = text(),
             "DESCRIPTION" => self.description = text(),
@@ -68,7 +65,12 @@ mod tests {
             assert!(o.set("SPATIAL_INDEX", value).unwrap());
             assert_eq!(o.spatial_index, indexed, "{value}");
         }
-        assert!(o.set("SPATIAL_INDEX", "maybe").is_err());
+        // Not trimmed, and an unknown word is refused with its text, as before.
+        for word in ["maybe", "", " YES", "YES ", "y", "2"] {
+            let err = o.set("SPATIAL_INDEX", word).unwrap_err().to_string();
+            assert!(err.contains(&format!("FlatGeobuf SPATIAL_INDEX '{word}' is not YES or NO")), "{word}: {err}");
+        }
+        assert!(o.spatial_index, "a refused value leaves the option as it was");
         assert!(!o.set("TEMPORARY_DIR", "/tmp").unwrap());
     }
 }
