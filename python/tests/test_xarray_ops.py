@@ -914,6 +914,38 @@ def test_zonal_stats_of_a_cube_releases_a_block_before_reading_the_next(files, m
     assert len(reads) > 2 and reads == [0] * len(reads)
 
 
+def test_zonal_stats_of_a_cube_sizes_its_reads_from_chunk_ends_computed_once(
+    files, cube, monkeypatch
+):
+    """The read sizing computes each array's chunk ends once, not once per block."""
+    pytest.importorskip("shapely")
+    import sys
+
+    from terrio.xarray import _zonal
+
+    sizing = []
+
+    class Numpy:
+        """numpy, counting the cumulative sums the read sizing makes."""
+
+        def __getattr__(self, name):
+            return getattr(np, name)
+
+        def cumsum(self, *args, **kwargs):
+            if sys._getframe(1).f_code.co_name == "read_pixels":
+                sizing.append(1)
+            return np.cumsum(*args, **kwargs)
+
+    monkeypatch.setattr(_zonal, "np", Numpy())
+    monkeypatch.setattr(_zonal, "_STRIP_PIXELS", 3 * W)  # strips of 3 rows: many blocks
+    weights = cube.isel(time=0, drop=True).chunk({"y": 5})
+    out = cube.chunk({"time": 1, "y": 3}).terrio.zonal_stats(
+        files["zones"], stats=["weighted_mean", "mean"], weights=weights
+    )
+    assert np.isfinite(out.sel(statistic="mean").values).all()
+    assert len(sizing) == 2, len(sizing)  # the data's, then the weights'
+
+
 def test_zonal_stats_uses_the_active_geodataframe_geometry(files, cube):
     """Use a renamed active geometry after a secondary geometry, preserving attributes."""
     gpd = pytest.importorskip("geopandas")

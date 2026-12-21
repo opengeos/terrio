@@ -393,6 +393,8 @@ def _reduce(arrays, other, shape, fills, reducer, boxes, budget, weight=None) ->
     # Rust counts complete zones simultaneously open across strips, including overlaps.
     kept = reducer.retained_bytes
 
+    ends: dict[int, np.ndarray] = {}  # the y chunk ends of each array read, computed once
+
     def read_pixels(rows: slice, cols: slice, array: xarray.DataArray = arrays[0]) -> int:
         """Count decoded pixels of `array`, including whole spatial chunks for Dask reads.
 
@@ -405,10 +407,12 @@ def _reduce(arrays, other, shape, fills, reducer, boxes, budget, weight=None) ->
             The number of decoded pixels per spatial slice.
         """
         if array.chunks is not None:
-            ends = np.cumsum(array.chunks[-2])
-            first = int(np.searchsorted(ends, rows.start, side="right"))
-            last = int(np.searchsorted(ends, rows.stop - 1, side="right"))
-            return int(ends[last] - (ends[first - 1] if first else 0)) * array.shape[-1]
+            bounds = ends.get(id(array))
+            if bounds is None:
+                bounds = ends[id(array)] = np.cumsum(array.chunks[-2])
+            first = int(np.searchsorted(bounds, rows.start, side="right"))
+            last = int(np.searchsorted(bounds, rows.stop - 1, side="right"))
+            return int(bounds[last] - (bounds[first - 1] if first else 0)) * array.shape[-1]
         start, stop, _ = cols.indices(array.shape[-1])  # a dask block's are all of them
         return (rows.stop - rows.start) * (stop - start)
 
