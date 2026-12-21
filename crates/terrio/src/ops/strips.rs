@@ -3,7 +3,7 @@
 //! strips as they come (with [`GeoTiffWriter`], on another thread), compresses those of COGs as
 //! they come (with [`CogWriter`]), and gathers those of other formats to write them at the end.
 
-use crate::drivers::gtiff_update::{Staged, persist_both, replace_failed, stage_existing, stage_replace};
+use crate::drivers::gtiff_update::{Staged, persist_with_sidecar, stage_existing};
 use crate::drivers::gtiff_write::{CogWriter, TiffOptions};
 use crate::formats::RasterDriver;
 use crate::raster::RasterData;
@@ -518,16 +518,14 @@ impl StripWriter {
             };
             // The sidecar is merged and staged too, so that one that cannot be merged fails the
             // write with the old file and sidecar both kept.
-            if !pam {
-                return staged.persist().map_err(|e| replace_failed(&self.path, e));
-            }
-            let mut aux = std::ffi::OsString::from(&self.path);
-            aux.push(".aux.xml");
-            let aux = std::path::Path::new(&aux);
-            let xml =
-                crate::drivers::common::band_pam_xml(&crate::drivers::common::read_pam_bytes(aux, self.existed)?, nodata, metadata, table)?;
-            let (_, new_aux) = stage_replace(aux, |f| std::io::Write::write_all(f, &xml).map_err(Error::Io))?;
-            persist_both(staged, new_aux.or_copied()).map_err(|e| replace_failed(&self.path, e))
+            let xml = if pam {
+                let aux = format!("{}.aux.xml", self.path);
+                let old = crate::drivers::common::read_pam_bytes(std::path::Path::new(&aux), self.existed)?;
+                Some(crate::drivers::common::band_pam_xml(&old, nodata, metadata, table)?)
+            } else {
+                None
+            };
+            persist_with_sidecar(staged, &self.path, xml.as_deref())
         });
         if result.is_err() && in_place {
             remove_incomplete_output(&self.path);

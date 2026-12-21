@@ -745,6 +745,15 @@ pub(crate) fn persist_both(first: Staged, second: Staged) -> Result<()> {
     Ok(())
 }
 
+/// Renames `staged`, the new file at `path`, over it and, when `aux` is the new content of its
+/// `.aux.xml`, that sidecar over the old one: both or neither (see [`persist_both`]). `aux` is built
+/// from an empty sidecar, as the old one describes the file that is replaced.
+pub(crate) fn persist_with_sidecar(staged: Staged, path: &str, aux: Option<&[u8]>) -> Result<()> {
+    let Some(xml) = aux else { return staged.persist().map_err(|e| replace_failed(path, e)) };
+    let (_, new_aux) = stage_replace(Path::new(&format!("{path}.aux.xml")), |f| std::io::Write::write_all(f, xml).map_err(Error::Io))?;
+    persist_both(staged, new_aux.or_copied()).map_err(|e| replace_failed(path, e))
+}
+
 /// Puts the old file back at `target`; when that fails, it stays where it is, as the error tells.
 fn put_back(mut backup: Temporary, target: &Path) -> Result<()> {
     let saved = backup.path.clone();

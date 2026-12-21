@@ -2567,6 +2567,30 @@ pub fn write_raster_dataset(ds: &RasterDataset, path: &str, options: &RasterWrit
     // A GeoTIFF or COG written over a file replaces its `.aux.xml` sidecar too (GDAL deletes it);
     // one beside no file is kept and updated.
     let replacing = tiff && Path::new(path).exists();
+    // Over a file, it is written to a temporary file beside it and renamed over it with the
+    // sidecar, so that a write that fails leaves both (see `gtiff_update::stage_existing`).
+    let staged = if tiff { crate::drivers::gtiff_update::stage_existing(path)? } else { None };
+    if let Some(staged) = staged {
+        // The temporary name tells no format.
+        let options = RasterWriteOptions { driver, ..options };
+        let temporary = staged.path().to_str().unwrap_or(path);
+        write_raster_with_nodata(&ds.raster, tag, &resolved_band_nodata, ds.complex, temporary, &options, Some(&values))?;
+        let nodata_pam = pam.then_some(values.as_slice());
+        let xml = if pam || has_categories || band1_ct.is_some() {
+            let old = crate::drivers::common::read_pam_bytes(Path::new(&format!("{path}.aux.xml")), true)?;
+            Some(crate::drivers::common::band_pam_xml(&old, nodata_pam, Some(&options.band_metadata), band1_ct)?)
+        } else {
+            None
+        };
+        crate::drivers::gtiff_update::persist_with_sidecar(staged, path, xml.as_deref())?;
+        if xml.is_none() {
+            let _ = std::fs::remove_file(format!("{path}.aux.xml"));
+        }
+        if !options.keep_mask_sidecar {
+            remove_stale_mask(path);
+        }
+        return Ok(());
+    }
     write_raster_with_nodata(&ds.raster, tag, &resolved_band_nodata, ds.complex, path, &options, Some(&values))?;
     if tiff {
         let mut aux = std::ffi::OsString::from(path);
