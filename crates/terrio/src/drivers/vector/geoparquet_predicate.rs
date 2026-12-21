@@ -111,7 +111,8 @@ impl ParquetStream {
                     feature.fid = first[g] + row;
                     // As the output reads them, lists included, so the filter sees what it returns.
                     for ((i, c), array) in columns.iter().zip(&arrays) {
-                        feature.attributes[*i] = column_value(c, array.as_ref(), r);
+                        feature.attributes[*i] =
+                            if array.is_parent_null(r) { FieldValue::Null } else { column_value(c, array.array.as_ref(), r) };
                     }
                     keep.push(predicate.matches(&feature));
                     row += 1;

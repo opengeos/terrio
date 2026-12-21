@@ -12,7 +12,8 @@
 #'
 #' @param x A `terrio_vect` for `tr_to_arrow()`; a `"nanoarrow_array_stream"`,
 #'   `raw` Arrow IPC/Feather2 buffer, or any object convertible with
-#'   `nanoarrow::as_nanoarrow_array_stream()` for `tr_from_arrow()`.
+#'   `nanoarrow::as_nanoarrow_array_stream()` for `tr_from_arrow()`. Importing a
+#'   `"nanoarrow_array_stream"` consumes (releases) the stream in place.
 #' @param geometry_encoding Geometry encoding: `"wkb"` (default, `geoarrow.wkb`)
 #'   or `"geoarrow"` (native GeoArrow coordinates).
 #' @param coordinates Coordinate layout for native `"geoarrow"` encoding:
@@ -26,8 +27,9 @@
 #' @param crs Optional CRS string overriding any CRS in the GeoArrow metadata.
 #' @return
 #' - `tr_to_arrow()`: A `"nanoarrow_array_stream"` or `raw` Arrow IPC vector.
-#' - `tr_from_arrow()`: An in-memory `terrio_vect` (save the path returned by
-#'   [tr_write()] or reopen it with [tr_vector()] before calling `saveRDS()`).
+#' - `tr_from_arrow()`: An in-memory `terrio_vect` (reporting the `"GeoJSON"`
+#'   in-memory fallback driver; save the path returned by [tr_write()] or
+#'   reopen it with [tr_vector()] before calling `saveRDS()`).
 #' @export
 #' @examples
 #' v <- tr_vector(c("POINT (1 2)", "POINT (3 4)"),

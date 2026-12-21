@@ -905,7 +905,7 @@ impl ParquetStream {
         // the position in the batch of a top-level column of the file
         let at = |root: usize| self.roots.as_ref().map_or(root, |r| r.binary_search(&root).unwrap_or_default());
         let geoms = self.geom_index.map(|i| batch.column(at(i)).clone());
-        let arrays: Vec<ArrayRef> = self
+        let arrays: Vec<NestedArray> = self
             .columns
             .iter()
             .map(|c| {
@@ -942,7 +942,11 @@ impl ParquetStream {
             } else {
                 geoms.as_ref().and_then(|g| geometry(g.as_ref(), row, encoding))
             };
-            let attributes = columns.iter().zip(&arrays).map(|(c, a)| column_value(c, a.as_ref(), row)).collect();
+            let attributes = columns
+                .iter()
+                .zip(&arrays)
+                .map(|(c, a)| if a.is_parent_null(row) { FieldValue::Null } else { column_value(c, a.array.as_ref(), row) })
+                .collect();
             let n = first + row as u64;
             let id = fids.as_ref().and_then(|f| f.get(n as usize).copied()).unwrap_or(n);
             Some(Feature { fid: id, geometry, attributes })
@@ -1209,13 +1213,27 @@ pub(crate) fn field_type(t: &DataType) -> FieldType {
     }
 }
 
-/// The array at a path of struct members.
-pub(crate) fn nested(batch: &RecordBatch, path: &[usize]) -> ArrayRef {
-    let mut a = batch.column(path[0]).clone();
-    for &i in &path[1..] {
-        a = a.as_struct().column(i).clone();
+pub(crate) struct NestedArray {
+    pub array: ArrayRef,
+    pub parent_nulls: Option<arrow_buffer::NullBuffer>,
+}
+
+impl NestedArray {
+    pub fn is_parent_null(&self, row: usize) -> bool {
+        self.parent_nulls.as_ref().is_some_and(|n| n.is_null(row))
     }
-    a
+}
+
+/// The array at a path of struct members, together with combined ancestor struct nulls.
+pub(crate) fn nested(batch: &RecordBatch, path: &[usize]) -> NestedArray {
+    let mut a = batch.column(path[0]).clone();
+    let mut parent_nulls: Option<arrow_buffer::NullBuffer> = None;
+    for &i in &path[1..] {
+        let s = a.as_struct();
+        parent_nulls = arrow_buffer::NullBuffer::union(parent_nulls.as_ref(), s.nulls());
+        a = s.column(i).clone();
+    }
+    NestedArray { array: a, parent_nulls }
 }
 
 /// The bytes of a binary column's value, not copied.
@@ -1270,12 +1288,34 @@ pub(super) fn blob(a: &dyn Array, row: usize) -> Option<&[u8]> {
     })
 }
 
+fn float_scalar(a: &dyn Array, row: usize) -> Option<f64> {
+    if a.is_null(row) {
+        return None;
+    }
+    match a.data_type() {
+        DataType::Float64 => Some(a.as_primitive::<Float64Type>().value(row)),
+        DataType::Float32 => Some(f64::from(a.as_primitive::<Float32Type>().value(row))),
+        DataType::Float16 => Some(f64::from(a.as_primitive::<Float16Type>().value(row))),
+        DataType::Dictionary(..) => {
+            let d = a.as_any_dictionary_opt()?;
+            let key = d.normalized_keys()[row];
+            float_scalar(d.values().as_ref(), key)
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn value(a: &dyn Array, row: usize, t: FieldType) -> FieldValue {
     if a.is_null(row) {
         return FieldValue::Null;
     }
     if t == FieldType::Blob {
         return blob(a, row).map_or(FieldValue::Null, |b| FieldValue::Blob(b.to_vec()));
+    }
+    if t == FieldType::Float
+        && let Some(x) = float_scalar(a, row)
+    {
+        return if x.is_nan() { FieldValue::Null } else { FieldValue::Float(x) };
     }
     let v = json_value(a, row);
     match (t, v) {

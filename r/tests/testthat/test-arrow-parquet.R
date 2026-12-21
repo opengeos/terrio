@@ -102,3 +102,52 @@ test_that("nanoarrow C Data Stream bridge preserves GeoArrow extension metadata 
   expect_error(tr_to_arrow(v, geometry_column = "g", fid_column = "g"), "distinct")
   expect_error(tr_from_arrow(tr_to_arrow(v, format = "ipc"), crs = NA_character_), "character")
 })
+
+test_that("Arrow and GeoParquet preserve +/-Inf floats, fid_column, empty/NA geometries, and parent Struct nulls", {
+  v_inf <- tr_vector(
+    c("POINT (1 2)", "POINT (3 4)", NA_character_),
+    attrs = data.frame(val = c(Inf, -Inf, NA_real_)),
+    crs = "EPSG:4326"
+  )
+  ipc_inf <- tr_to_arrow(v_inf, fid_column = "fid", format = "ipc")
+  v_ipc_back <- tr_from_arrow(ipc_inf)
+  df_ipc <- as.data.frame(v_ipc_back, geometry = "wkt")
+  expect_identical(df_ipc$val, c(Inf, -Inf, NA_real_))
+  expect_identical(df_ipc$fid, 1:3)
+  expect_true(is.na(df_ipc$geometry[3L]))
+
+  tf <- tempfile(fileext = ".parquet")
+  on.exit(unlink(tf), add = TRUE)
+  tr_write(v_inf, tf)
+  v_pq <- tr_vector(tf)
+  expect_identical(as.data.frame(v_pq)$val, c(Inf, -Inf, NA_real_))
+
+  v_empty <- v_inf[integer(0)]
+  v_empty_back <- tr_from_arrow(tr_to_arrow(v_empty, format = "ipc"))
+  expect_identical(dim(v_empty_back), c(0L, 1L))
+
+  skip_if_not_installed("nanoarrow")
+  v_stream_back <- tr_from_arrow(tr_to_arrow(v_inf, format = "stream"))
+  expect_identical(as.data.frame(v_stream_back)$val, c(Inf, -Inf, NA_real_))
+
+  wkb_raw <- list(
+    as.raw(c(1, 1, 0, 0, 0, rep(0, 16))),
+    as.raw(c(1, 1, 0, 0, 0, rep(0, 16)))
+  )
+  meta_arr <- nanoarrow::as_nanoarrow_array(
+    data.frame(a = c(7L, 9L)),
+    schema = nanoarrow::na_struct(list(a = nanoarrow::na_int32()), nullable = TRUE)
+  )
+  meta_arr <- nanoarrow::nanoarrow_array_modify(meta_arr, list(null_count = 1L, buffers = list(as.raw(0x02))))
+  geom_arr <- nanoarrow::as_nanoarrow_array(wkb_raw, schema = nanoarrow::na_binary())
+  top_arr <- nanoarrow::nanoarrow_array_init(nanoarrow::na_struct(list(
+    meta = nanoarrow::infer_nanoarrow_schema(meta_arr),
+    geometry = nanoarrow::infer_nanoarrow_schema(geom_arr)
+  )))
+  top_arr <- nanoarrow::nanoarrow_array_modify(top_arr, list(length = 2L, children = list(meta = meta_arr, geometry = geom_arr)))
+  st <- nanoarrow::basic_array_stream(list(top_arr))
+  v_struct <- tr_from_arrow(st)
+  vals <- as.data.frame(v_struct)[["meta.a"]]
+  expect_true(is.na(vals[1L]))
+  expect_equal(vals[2L], 9)
+})

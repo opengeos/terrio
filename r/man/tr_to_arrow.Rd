@@ -19,7 +19,8 @@ tr_from_arrow(x, layer = NULL, crs = NULL)
 \arguments{
 \item{x}{A \code{terrio_vect} for \code{tr_to_arrow()}; a \code{"nanoarrow_array_stream"},
 \code{raw} Arrow IPC/Feather2 buffer, or any object convertible with
-\code{nanoarrow::as_nanoarrow_array_stream()} for \code{tr_from_arrow()}.}
+\code{nanoarrow::as_nanoarrow_array_stream()} for \code{tr_from_arrow()}. Importing a
+\code{"nanoarrow_array_stream"} consumes (releases) the stream in place.}
 
 \item{geometry_encoding}{Geometry encoding: \code{"wkb"} (default, \code{geoarrow.wkb})
 or \code{"geoarrow"} (native GeoArrow coordinates).}
@@ -42,7 +43,7 @@ stream bytes without requiring \code{nanoarrow}).}
 \value{
 \itemize{
   \item \code{tr_to_arrow()}: A \code{"nanoarrow_array_stream"} or \code{raw} Arrow IPC vector.
-  \item \code{tr_from_arrow()}: An in-memory \code{terrio_vect} (save the path returned by \code{\link{tr_write}} or reopen it with \code{\link{tr_vector}} before calling \code{saveRDS()}).
+  \item \code{tr_from_arrow()}: An in-memory \code{terrio_vect} (reporting the \code{"GeoJSON"} in-memory fallback driver; save the path returned by \code{\link{tr_write}} or reopen it with \code{\link{tr_vector}} before calling \code{saveRDS()}).
 }
 }
 \description{

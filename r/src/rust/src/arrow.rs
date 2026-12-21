@@ -100,7 +100,7 @@ pub fn tr_vect_from_arrow_stream_impl(stream_xptr: Sexp, layer_name: &str, crs: 
     if let Some(srs) = parse_literal_srs_opt(crs)? {
         srs.apply_to_layer(&mut layer);
     }
-    Ok(TrVect::from_layer(layer, VectorDriver::Parquet))
+    Ok(TrVect::from_layer(layer, VectorDriver::GeoJSON))
 }
 
 #[savvy]
@@ -110,5 +110,5 @@ pub fn tr_vect_from_arrow_ipc_impl(ipc_bytes: RawSexp, layer_name: &str, crs: &s
     if let Some(srs) = parse_literal_srs_opt(crs)? {
         srs.apply_to_layer(&mut layer);
     }
-    Ok(TrVect::from_layer(layer, VectorDriver::Parquet))
+    Ok(TrVect::from_layer(layer, VectorDriver::GeoJSON))
 }
