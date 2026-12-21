@@ -161,6 +161,11 @@ GDAL_FREE_SUITES = frozenset(
     )
 )
 
+# Suites whose GDAL comparisons write or rewrite .aux.xml PAM sidecars inside ctx.data.
+# Run them one at a time, and before suites that recursively list or parse sidecars in ctx.data.
+DATA_WRITING_SUITES = frozenset(("summaries", "subdatasets"))
+DATA_SCANNING_SUITES = frozenset(("vsi", "pam-metadata"))
+
 
 @dataclasses.dataclass
 class Case:
@@ -5874,6 +5879,73 @@ def baseline_markdown(check):
     return "\n".join(lines) + "\n"
 
 
+def run_suites(names, runner, jobs):
+    """Run ``names`` through ``runner`` using up to ``jobs`` worker threads in ``names`` order.
+
+    Serializes ``DATA_WRITING_SUITES`` with respect to each other and defers
+    ``DATA_SCANNING_SUITES`` until all selected ``DATA_WRITING_SUITES`` finish so
+    concurrent GDAL PAM ``.aux.xml`` writes in the shared test data directory
+    cannot race with recursive listings or PAM sidecar reads.
+    """
+    max_workers = max(1, jobs)
+    if max_workers == 1 or len(names) <= 1:
+        return [runner(name) for name in names]
+
+    writers = [(idx, name) for idx, name in enumerate(names) if name in DATA_WRITING_SUITES]
+    scanners = [(idx, name) for idx, name in enumerate(names) if name in DATA_SCANNING_SUITES]
+    others = [
+        (idx, name)
+        for idx, name in enumerate(names)
+        if name not in DATA_WRITING_SUITES and name not in DATA_SCANNING_SUITES
+    ]
+
+    results = [None] * len(names)
+    writer_iter = iter(writers)
+    scanner_iter = iter(scanners)
+    other_iter = iter(others)
+    in_flight = {}
+    writer_active = False
+    writers_done = not writers
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+
+        def fill():
+            nonlocal writer_active, writers_done
+            while len(in_flight) < max_workers:
+                if not writer_active and not writers_done:
+                    nxt = next(writer_iter, None)
+                    if nxt is not None:
+                        idx, name = nxt
+                        in_flight[pool.submit(runner, name)] = (idx, True)
+                        writer_active = True
+                        continue
+                    writers_done = True
+                if writers_done:
+                    nxt = next(scanner_iter, None)
+                    if nxt is not None:
+                        idx, name = nxt
+                        in_flight[pool.submit(runner, name)] = (idx, False)
+                        continue
+                nxt = next(other_iter, None)
+                if nxt is not None:
+                    idx, name = nxt
+                    in_flight[pool.submit(runner, name)] = (idx, False)
+                    continue
+                break
+
+        fill()
+        while in_flight:
+            done, _ = concurrent.futures.wait(in_flight, return_when=concurrent.futures.FIRST_COMPLETED)
+            for fut in done:
+                idx, is_writer = in_flight.pop(fut)
+                results[idx] = fut.result()
+                if is_writer:
+                    writer_active = False
+            fill()
+
+    return results
+
+
 def main():
     """Runs the suites and writes the report.
 
@@ -5942,8 +6014,7 @@ def main():
         print(f"{name:<17} {state} [{s.seconds:.0f} s]", file=sys.stderr, flush=True)
         return s
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, a.jobs)) as pool:
-        suites = list(pool.map(go, names))
+    suites = run_suites(names, go, a.jobs)
 
     if a.write_baseline:
         existing = load_baseline(a.write_baseline) if Path(a.write_baseline).is_file() else baseline

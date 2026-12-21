@@ -33,6 +33,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 import urllib.parse
 import zipfile
 from email.utils import formatdate
@@ -105,6 +106,57 @@ def keyed(entries: list[dict], dates: bool) -> dict:
     return out
 
 
+def _local_tree_snapshot(root: Path) -> tuple[int | None, dict[str, tuple[str, int | None, int | None]]]:
+    """Captures a local directory's root mtime and each descendant's type, size and mtime_ns."""
+    root = root.resolve()
+    try:
+        root_mtime: int | None = root.stat().st_mtime_ns
+    except OSError:
+        root_mtime = None
+    state: dict[str, tuple[str, int | None, int | None]] = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        base = Path(dirpath)
+        for entry in dirnames:
+            p = base / entry
+            rel = p.relative_to(root).as_posix()
+            try:
+                st = p.stat()
+                state[rel] = ("directory", None, st.st_mtime_ns)
+            except OSError:
+                state[rel] = ("missing", None, None)
+        for entry in filenames:
+            p = base / entry
+            rel = p.relative_to(root).as_posix()
+            try:
+                st = p.stat()
+                state[rel] = ("file", st.st_size, st.st_mtime_ns)
+            except OSError:
+                try:
+                    st = p.lstat()
+                    state[rel] = ("file", st.st_size, st.st_mtime_ns)
+                except OSError:
+                    state[rel] = ("missing", None, None)
+    return root_mtime, state
+
+
+def _mutated_entries(
+    before: dict[str, tuple[str, int | None, int | None]],
+    after: dict[str, tuple[str, int | None, int | None]],
+) -> set[str]:
+    """Returns keys whose type, file size, file mtime or existence changed between snapshots."""
+    mutated: set[str] = set()
+    for key in before.keys() | after.keys():
+        a, b = before.get(key), after.get(key)
+        if a == b:
+            continue
+        # keyed() ignores directory mtimes and sizes, so only treat a directory as mutated when it
+        # was created, deleted, or replaced with another entry type.
+        if a is not None and b is not None and a[0] == "directory" and b[0] == "directory":
+            continue
+        mutated.add(key)
+    return mutated
+
+
 def compare_listing(
     name: str, terrio: str, path: str, dates: bool = True, env: dict | None = None, extra: list[str] | None = None, object_store: bool = False
 ) -> None:
@@ -121,24 +173,56 @@ def compare_listing(
             directories their keys imply (which terrio lists, as for local directories): compare
             the files, and check that terrio's directories are those the files imply.
     """
-    try:
-        ours = keyed(listing([terrio, "vsi"], path, env, extra), dates)
-        theirs = keyed(listing(["gdal", "vsi"], path, env, extra), dates)
-    except Exception as e:  # noqa: BLE001 - reported as a difference
-        record(name, False, str(e))
-        return
+    local_root = Path(path) if not path.startswith("/vsi") and Path(path).is_dir() else None
+    max_attempts = 3 if local_root is not None else 1
     note = ""
-    if object_store:
-        dirs = {k for k, v in ours.items() if v[0] == "directory"}
-        files = {k: v for k, v in ours.items() if v[0] == "file"}
-        implied = {"/".join(k.split("/")[:i]) for k in list(files) + list(dirs) for i in range(1, k.count("/") + 1)}
-        theirs_dirs = {k for k, v in theirs.items() if v[0] == "directory"}
-        if not dirs <= implied | theirs_dirs:
-            record(name, False, f"directories not implied by the keys: {sorted(dirs - implied)[:6]}")
+    ours: dict = {}
+    theirs: dict = {}
+    diff: list = []
+    mutated: set[str] = set()
+
+    for attempt in range(max_attempts):
+        mutated = set()
+        before_snap = _local_tree_snapshot(local_root) if local_root is not None else None
+        try:
+            ours = keyed(listing([terrio, "vsi"], path, env, extra), dates)
+            theirs = keyed(listing(["gdal", "vsi"], path, env, extra), dates)
+        except Exception as e:  # noqa: BLE001 - reported as a difference
+            record(name, False, str(e))
             return
-        ours = {k: v for k, v in ours.items() if k not in dirs or k in theirs_dirs}
-        note = f"; terrio also lists the {len(dirs - theirs_dirs)} directories the keys imply, which GDAL omits"
-    diff = sorted(set(ours.items()) ^ set(theirs.items()))
+        after_snap = _local_tree_snapshot(local_root) if local_root is not None else None
+
+        note = ""
+        if object_store:
+            dirs = {k for k, v in ours.items() if v[0] == "directory"}
+            files = {k: v for k, v in ours.items() if v[0] == "file"}
+            implied = {"/".join(k.split("/")[:i]) for k in list(files) + list(dirs) for i in range(1, k.count("/") + 1)}
+            theirs_dirs = {k for k, v in theirs.items() if v[0] == "directory"}
+            if not dirs <= implied | theirs_dirs:
+                record(name, False, f"directories not implied by the keys: {sorted(dirs - implied)[:6]}")
+                return
+            ours = {k: v for k, v in ours.items() if k not in dirs or k in theirs_dirs}
+            note = f"; terrio also lists the {len(dirs - theirs_dirs)} directories the keys imply, which GDAL omits"
+
+        diff = sorted(set(ours.items()) ^ set(theirs.items()))
+        if not diff:
+            break
+        if before_snap is None or after_snap is None or before_snap == after_snap:
+            break
+        mutated = _mutated_entries(before_snap[1], after_snap[1])
+        if attempt + 1 < max_attempts:
+            time.sleep(0.25)
+
+    if diff and mutated:
+        skipped = mutated & (ours.keys() | theirs.keys())
+        if skipped:
+            stable_ours = {k: v for k, v in ours.items() if k not in skipped}
+            stable_theirs = {k: v for k, v in theirs.items() if k not in skipped}
+            if stable_ours or stable_theirs:
+                ours, theirs = stable_ours, stable_theirs
+                diff = sorted(set(ours.items()) ^ set(theirs.items()))
+                note += f"; {len(skipped)} concurrently modified entry(s) skipped"
+
     files = sum(1 for v in ours.values() if v[0] == "file")
     if diff:
         record(name, False, f"{len(diff)} differing entries of {len(theirs)}: {diff[:6]}")
@@ -271,8 +355,6 @@ def make_handler(store: S3):
                 if found is None:
                     return self.reply(404)
                 data = found[0]
-            import time
-
             with store.lock:
                 store.objects[f"{bucket}/{key}"] = (data, time.time())
             self.reply(200, b"<CopyObjectResult/>" if src else b"", {"ETag": f'"{hashlib.md5(data).hexdigest()}"'})

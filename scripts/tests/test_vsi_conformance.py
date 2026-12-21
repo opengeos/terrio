@@ -1,8 +1,11 @@
 """Failed commands and missing evidence must not pass VSI comparisons."""
 
+import os
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -66,6 +69,198 @@ class VsiConformanceTests(unittest.TestCase):
 
     def test_success_exit_cannot_pass_with_two_empty_prefixes(self):
         self.check_sync_failure(exit_code=0, existing_synced=False)
+
+    def _listing_from_disk(self, root: Path) -> list[dict]:
+        entries = []
+        for dirpath, dirnames, filenames in os.walk(root):
+            base = Path(dirpath)
+            for name in sorted(dirnames):
+                p = base / name
+                entries.append({"name": p.relative_to(root).as_posix(), "type": "directory"})
+            for name in sorted(filenames):
+                p = base / name
+                st = p.stat()
+                entries.append(
+                    {
+                        "name": p.relative_to(root).as_posix(),
+                        "type": "file",
+                        "size": st.st_size,
+                        "last_modification_date": str(st.st_mtime_ns),
+                    }
+                )
+        return entries
+
+    def test_compare_listing_retries_when_local_file_changes_mid_listing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stable = root / "stable.tif"
+            sidecar = root / "sample.nc.aux.xml"
+            stable.write_bytes(b"stable")
+            sidecar.write_bytes(b"v1")
+            calls = []
+
+            def fake_listing(tool, path, env=None, extra=None):
+                calls.append(tool[0])
+                out = self._listing_from_disk(Path(path))
+                # Mutate sidecar right after the first terrio listing, before the first gdal listing.
+                if len(calls) == 1:
+                    sidecar.write_bytes(b"v2-longer")
+                    os.utime(sidecar, ns=(sidecar.stat().st_atime_ns, sidecar.stat().st_mtime_ns + 2_000_000_000))
+                return out
+
+            with (
+                patch.object(comparison, "listing", side_effect=fake_listing),
+                patch.object(comparison.time, "sleep"),
+                patch.object(comparison, "RESULTS", []) as results,
+            ):
+                comparison.compare_listing("local test", "fake-terrio", str(root))
+                self.assertEqual(len(results), 1)
+                self.assertEqual(results[0]["status"], "identical")
+                self.assertEqual(len(calls), 4)
+
+    def test_compare_listing_skips_continuously_mutated_file_if_stable_entries_match(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "stable.tif").write_bytes(b"stable")
+            sidecar = root / "sample.nc.aux.xml"
+            sidecar.write_bytes(b"v0")
+            calls = []
+
+            def fake_listing(tool, path, env=None, extra=None):
+                calls.append(tool[0])
+                out = self._listing_from_disk(Path(path))
+                # Mutate sidecar between every terrio and gdal call.
+                if tool[0] == "fake-terrio":
+                    sidecar.write_bytes(b"x" * (len(calls) + 5))
+                    os.utime(sidecar, ns=(sidecar.stat().st_atime_ns, sidecar.stat().st_mtime_ns + 2_000_000_000))
+                return out
+
+            with (
+                patch.object(comparison, "listing", side_effect=fake_listing),
+                patch.object(comparison.time, "sleep"),
+                patch.object(comparison, "RESULTS", []) as results,
+            ):
+                comparison.compare_listing("local test", "fake-terrio", str(root))
+                self.assertEqual(len(results), 1)
+                self.assertEqual(results[0]["status"], "identical")
+                self.assertIn("concurrently modified", results[0]["detail"])
+                self.assertEqual(len(calls), 6)
+
+    def test_compare_listing_fails_immediately_on_real_difference_without_mutation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "stable.tif").write_bytes(b"stable")
+            calls = []
+
+            def fake_listing(tool, path, env=None, extra=None):
+                calls.append(tool[0])
+                out = self._listing_from_disk(Path(path))
+                if tool[0] == "fake-terrio":
+                    out[0]["size"] = 999999
+                return out
+
+            with (
+                patch.object(comparison, "listing", side_effect=fake_listing),
+                patch.object(comparison.time, "sleep"),
+                patch.object(comparison, "RESULTS", []) as results,
+            ):
+                comparison.compare_listing("local test", "fake-terrio", str(root))
+                self.assertEqual(len(results), 1)
+                self.assertEqual(results[0]["status"], "differs")
+                self.assertEqual(len(calls), 2)
+
+    def test_compare_listing_mutation_does_not_mask_difference_in_unchanged_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "stable.tif").write_bytes(b"stable")
+            sidecar = root / "sample.nc.aux.xml"
+            sidecar.write_bytes(b"v0")
+
+            def fake_listing(tool, path, env=None, extra=None):
+                out = self._listing_from_disk(Path(path))
+                if tool[0] == "fake-terrio":
+                    for row in out:
+                        if row["name"] == "stable.tif":
+                            row["size"] = 999999
+                    sidecar.write_bytes(sidecar.read_bytes() + b"!")
+                    os.utime(sidecar, ns=(sidecar.stat().st_atime_ns, sidecar.stat().st_mtime_ns + 2_000_000_000))
+                return out
+
+            with (
+                patch.object(comparison, "listing", side_effect=fake_listing),
+                patch.object(comparison.time, "sleep"),
+                patch.object(comparison, "RESULTS", []) as results,
+            ):
+                comparison.compare_listing("local test", "fake-terrio", str(root))
+                self.assertEqual(len(results), 1)
+                self.assertEqual(results[0]["status"], "differs")
+                self.assertIn("stable.tif", results[0]["detail"])
+
+    def test_compare_listing_cannot_pass_when_all_entries_mutated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            only = root / "only.aux.xml"
+            only.write_bytes(b"v0")
+
+            def fake_listing(tool, path, env=None, extra=None):
+                out = self._listing_from_disk(Path(path))
+                if tool[0] == "fake-terrio":
+                    only.write_bytes(only.read_bytes() + b"!")
+                    os.utime(only, ns=(only.stat().st_atime_ns, only.stat().st_mtime_ns + 2_000_000_000))
+                return out
+
+            with (
+                patch.object(comparison, "listing", side_effect=fake_listing),
+                patch.object(comparison.time, "sleep"),
+                patch.object(comparison, "RESULTS", []) as results,
+            ):
+                comparison.compare_listing("local test", "fake-terrio", str(root))
+                self.assertEqual(len(results), 1)
+                self.assertEqual(results[0]["status"], "differs")
+
+    def test_run_suites_serializes_data_writers_before_scanners_and_preserves_order(self):
+        names = ["summaries", "subdatasets", "histograms", "vsi", "pam-metadata", "cad"]
+        lock = threading.Lock()
+        active: set[str] = set()
+        completed: set[str] = set()
+        writer_overlap = False
+        scanner_before_all_writers_done = False
+        max_concurrent = 0
+        other_ran_with_writer = False
+
+        def runner(name: str) -> str:
+            nonlocal writer_overlap, scanner_before_all_writers_done, max_concurrent, other_ran_with_writer
+            with lock:
+                if name in conformance.DATA_WRITING_SUITES and (active & conformance.DATA_WRITING_SUITES):
+                    writer_overlap = True
+                if name in conformance.DATA_SCANNING_SUITES and not conformance.DATA_WRITING_SUITES <= completed:
+                    scanner_before_all_writers_done = True
+                active.add(name)
+                max_concurrent = max(max_concurrent, len(active))
+                if (active & conformance.DATA_WRITING_SUITES) and (active - conformance.DATA_WRITING_SUITES):
+                    other_ran_with_writer = True
+            time.sleep(0.05)
+            with lock:
+                active.remove(name)
+                completed.add(name)
+            return f"done:{name}"
+
+        results = conformance.run_suites(names, runner, jobs=4)
+        self.assertEqual(results, [f"done:{n}" for n in names])
+        self.assertFalse(writer_overlap)
+        self.assertFalse(scanner_before_all_writers_done)
+        self.assertTrue(other_ran_with_writer)
+        self.assertGreaterEqual(max_concurrent, 2)
+
+    def test_run_suites_single_job_and_no_writers(self):
+        self.assertEqual(
+            conformance.run_suites(["vsi", "cad"], lambda n: n.upper(), jobs=1),
+            ["VSI", "CAD"],
+        )
+        self.assertEqual(
+            conformance.run_suites(["vsi", "pam-metadata", "cad"], lambda n: n.upper(), jobs=3),
+            ["VSI", "PAM-METADATA", "CAD"],
+        )
 
 
 if __name__ == "__main__":
