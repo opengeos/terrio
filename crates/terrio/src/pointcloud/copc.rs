@@ -784,13 +784,22 @@ pub(crate) struct CopcStreamWriter {
 
 #[cfg(not(target_family = "wasm"))]
 impl CopcStreamWriter {
-    pub fn new(target: OctreeTarget, header: LasHeader, layout: Layout, build: CopcBuild, memory_points: Option<u64>) -> Result<Self> {
+    /// `target` is opened once the spool is made, so a spool that cannot be made leaves an
+    /// existing output as it was.
+    pub fn new(
+        target: impl FnOnce() -> Result<OctreeTarget>,
+        header: LasHeader,
+        layout: Layout,
+        build: CopcBuild,
+        memory_points: Option<u64>,
+    ) -> Result<Self> {
         if let Some(b) = build.bounds
             && !(0..3).all(|k| b[k].is_finite() && b[k + 3].is_finite() && b[k] <= b[k + 3])
         {
             return Err(Error::InvalidArgument(format!("invalid octree bounds {b:?}")));
         }
-        let spill = std::io::BufWriter::with_capacity(1 << 20, tempfile::NamedTempFile::new()?);
+        let spill = std::io::BufWriter::with_capacity(1 << 20, crate::config::named_temp_file()?);
+        let target = target()?;
         let gps = gps_offset(layout.format);
         let memory_points = memory_points.unwrap_or(MEMORY_POINTS).max(1);
         Ok(Self { target, header, layout, build, gps, stats: Stats::new(), spill, memory_points })
@@ -894,7 +903,7 @@ impl CopcStreamWriter {
         let buckets = std::mem::take(&mut plain[l0 as usize]);
         drop(plain);
         // Pass 2: the points of each bucket together, in segments of a second temporary file.
-        let mut parts = std::io::BufWriter::with_capacity(1 << 20, tempfile::NamedTempFile::new()?);
+        let mut parts = std::io::BufWriter::with_capacity(1 << 20, crate::config::named_temp_file()?);
         let flush_at = ((64usize << 20) / buckets.len().max(1)).clamp(16 << 10, 1 << 20);
         let mut buffers: HashMap<VoxelKey, Vec<u8>> = HashMap::new();
         let mut segments: HashMap<VoxelKey, Vec<(u64, usize)>> = HashMap::new();
@@ -1037,6 +1046,29 @@ pub(crate) fn scramble(mut x: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Catches an existing COPC emptied before its spool fails: a temporary directory that does
+    /// not exist must be refused with the file as it was.
+    #[test]
+    fn a_missing_temporary_directory_leaves_an_existing_copc_alone() {
+        use crate::pointcloud::{Dimension, PointCloud, PointWriter, Values};
+        let v = |k: f64| Values::F64((0..40).map(|i| f64::from(i) * k).collect());
+        let c = PointCloud::new(
+            vec![Dimension::new("x", v(1.0)), Dimension::new("y", v(2.0)), Dimension::new("z", v(0.5))],
+            Default::default(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.copc.laz");
+        let path = path.to_str().unwrap();
+        crate::pointcloud::write_points(&c, path, &Default::default()).unwrap();
+        let before = std::fs::read(path).unwrap();
+        let missing = dir.path().join("missing");
+        crate::config::with_options(&[("TERRIO_TMPDIR", missing.to_str().unwrap())], || {
+            let err = PointWriter::create(path, &c, &Default::default()).err().unwrap().to_string();
+            assert!(err.contains("missing"), "{err}");
+        });
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
 
     #[test]
     fn voxel_key_children_checked_and_walk_caps_depth() {

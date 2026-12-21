@@ -98,7 +98,7 @@ moved is completed by the next append, which moves the remaining ones in. Reader
 dataset while the files move may see the new tiles with the previous hierarchy. A lock on the file
 `.terrio-ept-append.lock` keeps to one append at a time; the system releases it when the process
 ends, so an interrupted append leaves none held. The options that shape a new dataset
-(`--ept-bounds`, `--ept-data-type`, `--point-format`, `--scale`, `--offset`) are refused with `--append`. The points are spilled to a temporary file (in `TMPDIR`) and placed one node at a time,
+(`--ept-bounds`, `--ept-data-type`, `--point-format`, `--scale`, `--offset`) are refused with `--append`. The points are spilled to a temporary file (in `TERRIO_TMPDIR` or `CPL_TMPDIR`, else the system's temporary directory) and placed one node at a time,
 the points of each child in memory or in a temporary file of their own, so memory stays bounded
 whatever the number of points appended (the hierarchy is held whole). In Rust, `append_points`
 and `EptAppender` (chunks of points written as they come); in Python, `terrio.append_points` and
@@ -137,7 +137,7 @@ the point count. On a 3.05 GB LAS file of 101.7 million points:
 | `terrio filter range big.laz ground.laz --limits "Classification[2:2]"` | 73 s | 120 MB |
 | PDAL `writers.gdal`, the same grid (identical) | 52 s | 6.3 GB |
 
-COPC files and EPT datasets written in chunks spill the points to a temporary file (in `TMPDIR`),
+COPC files and EPT datasets written in chunks spill the points to a temporary file (in `TERRIO_TMPDIR` or `CPL_TMPDIR`, else the system's temporary directory),
 then build the octree one node of a coarse level at a time: the octree is the one built in
 memory. E57 files are written packet by packet as the points come (converting the 4.07 million
 points of USGS 3DEP Madison to E57 takes 59 MB, against 207 MB when held whole). In Rust,

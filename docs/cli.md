@@ -1577,8 +1577,8 @@ symbolic link, or a `/dev/stdout` redirected to a file, spools beside the file i
 device spools in the system's temporary directory. Zip members extracted to be read, remote inputs
 downloaded whole and copies to an object store spooled to a file use the `TERRIO_TMPDIR` (or
 `CPL_TMPDIR`) directory too, else the system's; a directory named there that does not exist fails
-them, naming it. Point cloud writers, the OSM reader and SOZip writes still use the system's
-temporary directory.
+them, naming it. Point cloud writers, the OSM reader, SOZip writes and the spill files of vector
+conversions use it as well.
 The spool directory must be writable even when replacing an existing writable output file;
 choose an override directory when the output directory does not permit creating files.
 

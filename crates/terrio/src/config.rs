@@ -62,10 +62,7 @@ pub(crate) fn temp_dir() -> std::path::PathBuf {
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn temp_folder(prefix: &str) -> std::io::Result<tempfile::TempDir> {
     let dir = temp_dir();
-    tempfile::Builder::new()
-        .prefix(prefix)
-        .tempdir_in(&dir)
-        .map_err(|e| std::io::Error::new(e.kind(), format!("temporary directory '{}': {e}", dir.display())))
+    tempfile::Builder::new().prefix(prefix).tempdir_in(&dir).map_err(|e| in_temp_dir(&dir, e))
 }
 
 /// Whether `GDAL_DISABLE_READDIR_ON_OPEN=EMPTY_DIR` asks that nothing next to a dataset be read:
@@ -73,6 +70,27 @@ pub(crate) fn temp_folder(prefix: &str) -> std::io::Result<tempfile::TempDir> {
 /// sidecar is consulted (a tile server opens untrusted assets so).
 pub fn sidecars_disabled() -> bool {
     get_any(&["TERRIO_DISABLE_READDIR_ON_OPEN", "GDAL_DISABLE_READDIR_ON_OPEN"]).is_some_and(|v| v.trim().eq_ignore_ascii_case("EMPTY_DIR"))
+}
+
+/// A new unnamed temporary file in [`temp_dir`], gone when closed. A directory that does not exist
+/// fails with an error naming it.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn unnamed_temp_file() -> std::io::Result<std::fs::File> {
+    let dir = temp_dir();
+    tempfile::tempfile_in(&dir).map_err(|e| in_temp_dir(&dir, e))
+}
+
+/// A new named temporary file in [`temp_dir`], removed when dropped. A directory that does not exist
+/// fails with an error naming it.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn named_temp_file() -> std::io::Result<tempfile::NamedTempFile> {
+    let dir = temp_dir();
+    tempfile::NamedTempFile::new_in(&dir).map_err(|e| in_temp_dir(&dir, e))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn in_temp_dir(dir: &std::path::Path, e: std::io::Error) -> std::io::Error {
+    std::io::Error::new(e.kind(), format!("temporary directory '{}': {e}", dir.display()))
 }
 
 /// Resolves aliases by scope first, then key order within that scope, then the environment.
@@ -296,5 +314,24 @@ mod tests {
         assert!(pop_scope());
         assert!(!pop_scope());
         assert_eq!(get(key), None);
+    }
+
+    /// Temporary files go in the directory `TERRIO_TMPDIR` names, not the system's; one that does not
+    /// exist fails, naming it.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn temporary_files_go_in_the_configured_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("spill");
+        let option = [("TERRIO_TMPDIR", dir.to_str().unwrap())];
+        with_options(&option, || {
+            assert!(unnamed_temp_file().unwrap_err().to_string().contains("spill"));
+            assert!(named_temp_file().unwrap_err().to_string().contains("spill"));
+            std::fs::create_dir(&dir).unwrap();
+            let named = named_temp_file().unwrap();
+            assert_eq!(named.path().parent(), Some(dir.as_path()));
+            drop((named, unnamed_temp_file().unwrap()));
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        });
     }
 }

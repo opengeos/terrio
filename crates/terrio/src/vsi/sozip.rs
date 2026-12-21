@@ -739,7 +739,7 @@ impl Write for Spool {
         if let Spool::Memory(bytes) = self
             && bytes.len().saturating_add(b.len()) > 64 * 1024 * 1024
         {
-            let mut file = tempfile::tempfile()?;
+            let mut file = crate::config::unnamed_temp_file()?;
             file.write_all(bytes)?;
             *self = Spool::File(file);
         }
@@ -759,7 +759,7 @@ impl Spool {
     fn new(size: u64) -> Result<Self> {
         #[cfg(not(target_family = "wasm"))]
         if size > 64 << 20 {
-            return Ok(Spool::File(tempfile::tempfile()?));
+            return Ok(Spool::File(crate::config::unnamed_temp_file()?));
         }
         let _ = size;
         Ok(Spool::Memory(Vec::new()))
