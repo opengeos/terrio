@@ -87,7 +87,11 @@
       src_path <- .mdim_local_source_path(x$path)
       src_stamp <- .mdim_source_stamp(src_path)
       h <- tryCatch(TrMdim$open_path(x$path), error = function(e) {
-        stop(sprintf("Can't reopen this dataset's source '%s' after `readRDS()`: %s", .redact_url_query(x$path), conditionMessage(e)), call. = FALSE)
+        stop(sprintf(
+          "Can't reopen this dataset's source '%s' after `readRDS()`: %s",
+          .redact_url_query(x$path),
+          .redact_url_query(conditionMessage(e))
+        ), call. = FALSE)
       })
       x$source_path <- src_path
       x$source_stamp <- src_stamp

@@ -66,7 +66,11 @@
     } else if (!is.null(x$path) && nzchar(x$path)) {
       # Core opens subdataset strings such as ZARR:"store.zarr":/arr, which file.exists() misses.
       h <- tryCatch(TrVect$open_path(x$path, olyr, bb, sk, mf), error = function(e) {
-        stop(sprintf("Can't reopen this vector's source '%s' after `readRDS()`: %s", .redact_url_query(x$path), conditionMessage(e)), call. = FALSE)
+        stop(sprintf(
+          "Can't reopen this vector's source '%s' after `readRDS()`: %s",
+          .redact_url_query(x$path),
+          .redact_url_query(conditionMessage(e))
+        ), call. = FALSE)
       })
     } else {
       stop(

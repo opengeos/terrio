@@ -131,6 +131,11 @@ NULL
 }
 
 
+`tr_redact_location_impl` <- function(`path`) {
+  .Call(savvy_tr_redact_location_impl__impl, `path`)
+}
+
+
 `tr_reset_network_stats_impl` <- function() {
   invisible(.Call(savvy_tr_reset_network_stats_impl__impl))
 }

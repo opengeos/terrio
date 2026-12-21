@@ -129,6 +129,11 @@ SEXP savvy_tr_rasterize_impl__impl(SEXP c_arg__v, SEXP c_arg__burn, SEXP c_arg__
     return handle_result(res);
 }
 
+SEXP savvy_tr_redact_location_impl__impl(SEXP c_arg__path) {
+    SEXP res = savvy_tr_redact_location_impl__ffi(c_arg__path);
+    return handle_result(res);
+}
+
 SEXP savvy_tr_reset_network_stats_impl__impl(void) {
     SEXP res = savvy_tr_reset_network_stats_impl__ffi();
     return handle_result(res);
@@ -553,6 +558,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"savvy_tr_parse_crs_impl__impl", (DL_FUNC) &savvy_tr_parse_crs_impl__impl, 1},
     {"savvy_tr_project_xy_impl__impl", (DL_FUNC) &savvy_tr_project_xy_impl__impl, 4},
     {"savvy_tr_rasterize_impl__impl", (DL_FUNC) &savvy_tr_rasterize_impl__impl, 16},
+    {"savvy_tr_redact_location_impl__impl", (DL_FUNC) &savvy_tr_redact_location_impl__impl, 1},
     {"savvy_tr_reset_network_stats_impl__impl", (DL_FUNC) &savvy_tr_reset_network_stats_impl__impl, 0},
     {"savvy_tr_set_path_specific_option_impl__impl", (DL_FUNC) &savvy_tr_set_path_specific_option_impl__impl, 4},
     {"savvy_tr_threads_impl__impl", (DL_FUNC) &savvy_tr_threads_impl__impl, 1},

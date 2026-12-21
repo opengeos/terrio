@@ -16,6 +16,7 @@ SEXP savvy_tr_open_bytes_impl__ffi(SEXP c_arg__raw, SEXP c_arg__filename, SEXP c
 SEXP savvy_tr_parse_crs_impl__ffi(SEXP c_arg__crs);
 SEXP savvy_tr_project_xy_impl__ffi(SEXP c_arg__x, SEXP c_arg__y, SEXP c_arg__from_crs, SEXP c_arg__to_crs);
 SEXP savvy_tr_rasterize_impl__ffi(SEXP c_arg__v, SEXP c_arg__burn, SEXP c_arg__attribute, SEXP c_arg__where_clause, SEXP c_arg__res, SEXP c_arg__extent, SEXP c_arg__size, SEXP c_arg__target_aligned_pixels, SEXP c_arg__datatype, SEXP c_arg__init, SEXP c_arg__nodata, SEXP c_arg__all_touched, SEXP c_arg__add, SEXP c_arg__crs, SEXP c_arg__like, SEXP c_arg__background);
+SEXP savvy_tr_redact_location_impl__ffi(SEXP c_arg__path);
 SEXP savvy_tr_reset_network_stats_impl__ffi(void);
 SEXP savvy_tr_set_path_specific_option_impl__ffi(SEXP c_arg__prefix, SEXP c_arg__key, SEXP c_arg__value, SEXP c_arg__clear);
 SEXP savvy_tr_threads_impl__ffi(SEXP c_arg__n);

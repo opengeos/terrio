@@ -278,4 +278,32 @@ test_that("remote HTTP range reads, cache/options, and RDS rehydration work acro
   redacted_userinfo <- terrio:::.redact_url_query("https://alice:SECRET_PASS_XYZ@example.com/a.tif")
   expect_identical(redacted_userinfo, "https://example.com/a.tif")
   expect_identical(terrio:::.redact_url_query("/tmp/what?design.tif"), "/tmp/what?design.tif")
+  expect_identical(
+    terrio:::.redact_url_query('ZARR:"/vsiaz/container/cube.zarr?sig=SECRET_ZARR_XYZ":/arr'),
+    'ZARR:"/vsiaz/container/cube.zarr?<redacted>":/arr'
+  )
+  expect_identical(
+    terrio:::.redact_url_query('ZARR:"/vsiaz/container/cube.zarr?custom=SECRET_ZARR_XYZ":/arr'),
+    'ZARR:"/vsiaz/container/cube.zarr?<redacted>":/arr'
+  )
+
+  # Failed readRDS() reopen on a terrio_vect must redact credentials in both source and error message
+  vec_path <- "http://alice:VEC_SECRET_PASS@127.0.0.1:1/missing.fgb?token=VEC_SECRET_TOK"
+  fake_vect <- structure(
+    list(
+      ptr = methods::new("externalptr"),
+      path = vec_path,
+      layer = 0L,
+      meta = NULL
+    ),
+    class = "terrio_vect"
+  )
+  rds_file <- tempfile(fileext = ".rds")
+  on.exit(unlink(rds_file), add = TRUE)
+  saveRDS(fake_vect, rds_file)
+  reloaded <- readRDS(rds_file)
+  err <- tryCatch(terrio:::.vect_handle(reloaded), error = identity)
+  expect_s3_class(err, "error")
+  expect_false(grepl("VEC_SECRET_PASS", conditionMessage(err), fixed = TRUE))
+  expect_false(grepl("VEC_SECRET_TOK", conditionMessage(err), fixed = TRUE))
 })

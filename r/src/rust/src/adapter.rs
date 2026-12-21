@@ -12,7 +12,42 @@ use terrio::{
 };
 
 pub fn to_err(e: impl std::fmt::Display) -> savvy::Error {
-    savvy::Error::new(e.to_string())
+    savvy::Error::new(redact_diagnostic_text(&e.to_string()))
+}
+
+pub(crate) fn redact_diagnostic_text(text: &str) -> String {
+    let vsi_redacted = redact_embedded_vsi_tokens(text);
+    terrio::vsi::redact_diagnostic_location(&vsi_redacted).into_owned()
+}
+
+fn redact_embedded_vsi_tokens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while let Some(rel) = text[i..].find("/vsi") {
+        let start = i + rel;
+        // Require `/vsi<driver>/` where `<driver>` is non-empty `[a-z0-9_]+`.
+        let after_vsi = &text[start + 4..];
+        let driver_len = after_vsi.bytes().take_while(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_').count();
+        if driver_len == 0 || !after_vsi[driver_len..].starts_with('/') {
+            out.push_str(&text[i..start + 4]);
+            i = start + 4;
+            continue;
+        }
+        out.push_str(&text[i..start]);
+        let token_end_rel = text[start..].find(|c: char| c == '"' || c == '\'' || c.is_whitespace()).unwrap_or(text.len() - start);
+        let token = &text[start..start + token_end_rel];
+        if let Some(q_pos) = token.find(['?', '#']) {
+            let sep = &token[q_pos..q_pos + 1];
+            out.push_str(&token[..q_pos]);
+            out.push_str(sep);
+            out.push_str("<redacted>");
+        } else {
+            out.push_str(token);
+        }
+        i = start + token_end_rel;
+    }
+    out.push_str(&text[i..]);
+    out
 }
 
 // Driver names are resolved by core, which accepts GDAL's names and aliases; an empty name
@@ -308,4 +343,26 @@ pub fn nan_vec_to_real_sxp(vals: &[f64]) -> savvy::Result<Sexp> {
         }
     }
     Ok(out.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact_diagnostic_text;
+
+    #[test]
+    fn redacts_urls_and_embedded_vsi_selectors() {
+        let url = "https://alice:SECRET@example.com/a.tif?token=XYZ#frag";
+        let redacted_url = redact_diagnostic_text(url);
+        assert!(!redacted_url.contains("SECRET"));
+        assert!(!redacted_url.contains("XYZ"));
+        assert!(!redacted_url.contains("frag"));
+
+        let zarr_sig = r#"ZARR:"/vsiaz/container/cube.zarr?sig=SECRET_ZARR_XYZ":/arr"#;
+        assert_eq!(redact_diagnostic_text(zarr_sig), r#"ZARR:"/vsiaz/container/cube.zarr?<redacted>":/arr"#);
+
+        let zarr_custom = r#"ZARR:"/vsiaz/container/cube.zarr?custom=SECRET_ZARR_XYZ":/arr"#;
+        assert_eq!(redact_diagnostic_text(zarr_custom), r#"ZARR:"/vsiaz/container/cube.zarr?<redacted>":/arr"#);
+
+        assert_eq!(redact_diagnostic_text("/tmp/what?design.tif"), "/tmp/what?design.tif");
+    }
 }

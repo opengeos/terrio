@@ -5,11 +5,7 @@
   if (!is.character(path) || length(path) != 1L || is.na(path)) {
     return(path)
   }
-  if (!grepl("://", path, fixed = TRUE) && !grepl("^/vsi[a-z0-9_]+/", path)) {
-    return(path)
-  }
-  path <- gsub("(://)[^/?#]*@", "\\1", path)
-  sub("([?#]).*$", "\\1<redacted>", path)
+  tr_redact_location_impl(path)
 }
 
 .check_remote_nonempty_str <- function(val, arg_name, allow_whitespace_only = FALSE) {

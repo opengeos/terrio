@@ -4,8 +4,8 @@
 //! HTTP network statistics, `/vsicurl/` cache, and prefix-scoped HTTP options.
 
 #[cfg(any(all(feature = "remote", not(target_family = "wasm")), target_family = "wasm"))]
-use savvy::{OwnedListSexp, OwnedRealSexp, OwnedStringSexp};
-use savvy::{Sexp, savvy};
+use savvy::{OwnedListSexp, OwnedRealSexp};
+use savvy::{OwnedStringSexp, Sexp, savvy};
 
 #[cfg(all(feature = "remote", not(target_family = "wasm")))]
 fn stats_entry_sexp(requests: u64, bytes: u64, sent_bytes: u64) -> savvy::Result<OwnedListSexp> {
@@ -179,4 +179,12 @@ pub fn tr_clear_path_specific_options_impl(prefix: &str, has_prefix: bool) -> sa
     {
         Err(remote_disabled())
     }
+}
+
+#[savvy]
+pub fn tr_redact_location_impl(path: &str) -> savvy::Result<Sexp> {
+    let redacted = crate::adapter::redact_diagnostic_text(path);
+    let mut out = OwnedStringSexp::new(1)?;
+    out.set_elt(0, &redacted)?;
+    Ok(out.into())
 }
