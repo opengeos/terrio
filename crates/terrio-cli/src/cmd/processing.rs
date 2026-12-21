@@ -67,7 +67,8 @@ impl VectorOutput {
         self.write_with_geometry_types(layers, false)
     }
 
-    fn write_with_geometry_types(&self, mut layers: Vec<Layer>, preserve: bool) -> Result<()> {
+    /// Writes the layers; with `preserve`, a GeoPackage declares each layer's own geometry type.
+    pub(crate) fn write_with_geometry_types(&self, mut layers: Vec<Layer>, preserve: bool) -> Result<()> {
         if let Some(name) = &self.nln {
             if layers.len() != 1 {
                 return Err(Error::InvalidArgument("--nln requires a single input layer; choose one with --layer".into()));
@@ -86,8 +87,7 @@ impl VectorOutput {
         } else {
             WriteMode::Create
         };
-        let preserve_declared_geometry_type =
-            preserve && driver.or_else(|| VectorDriver::for_extension(&self.output)) == Some(VectorDriver::GPKG);
+        let preserve_declared_geometry_type = preserve && self.driver()? == Some(VectorDriver::GPKG);
         write_vector_with_mode(
             &layers,
             &self.output,

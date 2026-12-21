@@ -21,6 +21,10 @@ use terrio::{Error, Result};
 /// `terrio convert` streams), otherwise on whole layers.
 fn run_op(input: &VectorInput, output: &VectorOutput, op: GeometryOp) -> Result<()> {
     op.validate()?;
+    // The declared type is what these options ask for: it is written, not inferred from the
+    // features. Elsewhere the type inferred from the converted features is already the target.
+    let declare = matches!(&op, GeometryOp::SetGeomType(o)
+        if !o.feature_only && (o.layer_only || o.geometry_type.is_some_and(|t| t.base.is_none())));
     let driver = output
         .format
         .as_deref()
@@ -35,7 +39,11 @@ fn run_op(input: &VectorInput, output: &VectorOutput, op: GeometryOp) -> Result<
                 strict_geometry_op: true,
                 ..Default::default()
             },
-            write: terrio::VectorWriteOptions { driver, ..Default::default() },
+            write: terrio::VectorWriteOptions {
+                driver,
+                preserve_declared_geometry_type: declare && output.driver()? == Some(VectorDriver::GPKG),
+                ..Default::default()
+            },
             ..Default::default()
         };
         if terrio::stream::can_convert_stream(&input.input, &output.output, &options) {
@@ -43,7 +51,7 @@ fn run_op(input: &VectorInput, output: &VectorOutput, op: GeometryOp) -> Result<
         }
     }
     let layers = input.open()?.iter().map(|l| vector_geom::apply(l, &op)).collect::<Result<Vec<_>>>()?;
-    output.write(layers)
+    output.write_with_geometry_types(layers, declare)
 }
 
 #[derive(clap::Args)]
