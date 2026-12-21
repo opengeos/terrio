@@ -2983,6 +2983,7 @@ terrio zonal-stats zones.gpkg ndvi.zarr --inputs s2.csv --stats mean,median
   fields and FIDs (`feature_id`) as coordinates along `geometry`: xarray opens the store, and
   cf_xarray and xvec decode the geometries. A zone without a polygon geometry is an error, as
   CF cannot store it.
+- `--weights` gives the weighted statistics of every cell, as in a layer.
 - `--t-srs`, `--decimal-places`, `--nln`, `--append` and `--overwrite` do not apply, and the zones
   input must have one layer.
 
