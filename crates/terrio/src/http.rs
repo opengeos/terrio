@@ -4355,7 +4355,7 @@ impl RangeReader {
     /// Whether a response this reader received, at open or since, showed another validator than
     /// its open's ([`RangeReader::validator`]): the file changed on its server, and the bytes it
     /// holds may come from two versions.
-    #[cfg(any(feature = "grib", feature = "sqlite"))]
+    #[cfg(any(feature = "grib", feature = "sqlite", feature = "netcdf-hdf5"))]
     pub(crate) fn changed(&self) -> bool {
         self.peek().is_ok_and(|s| s.changed)
     }

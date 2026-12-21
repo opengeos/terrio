@@ -1150,6 +1150,37 @@ mod remote_range_tests {
         }
     }
 
+    /// Catches a window of a remote file read after the file changed on its server decoded under
+    /// the metadata of the version it opened: the read fails, and a raster opened afterwards reads.
+    #[test]
+    fn a_window_read_after_its_remote_file_changed_fails() {
+        let _serial = crate::http::cache_test_guard();
+        crate::http::clear_cache();
+        let size = 1024;
+        let cfg = RasterConfig { cols: size, rows: size, bands: 1, data_type: DataType::F32, ..Default::default() };
+        let values = (0..size * size).map(|i| (i % 1000) as f64).collect();
+        let ds = RasterDataset::new(crate::Raster::from_data_native(cfg, RasterData::from_f64_vec(DataType::F32, values)).unwrap(), false);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.nc").to_str().unwrap().to_string();
+        let options = RasterWriteOptions {
+            driver: Some(crate::formats::RasterDriver::NetCDF),
+            creation_options: vec![("FORMAT".into(), "NC4".into())],
+            ..Default::default()
+        };
+        crate::write_raster_dataset(&ds, &path, &options).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        // A weak validator: the server answers ranges of the new version, without `If-Range`.
+        let (base, served) = crate::http::tests::serve_versioned(bytes.clone(), "W/\"1\"");
+        let url = format!("{base}/c.nc");
+        let mut opened = LazyRaster::open(&url).unwrap();
+        opened.read_window(Window { x: 0, y: 0, width: 16, height: 16 }, &WindowOptions::default()).unwrap();
+        served.replace(bytes, "W/\"2\"");
+        let far = Window { x: 0, y: size - 16, width: 16, height: 16 };
+        let error = opened.read_window(far, &WindowOptions::default()).unwrap_err().to_string();
+        assert!(error.contains("the file changed on its server"), "{error}");
+        LazyRaster::open(&url).unwrap().read_window(far, &WindowOptions::default()).unwrap();
+    }
+
     /// A remote file named for netCDF or HDF5 whose first bytes show another format is refused after
     /// them, as before: one request of at most 16 KiB, not a search for a superblock by range.
     #[test]

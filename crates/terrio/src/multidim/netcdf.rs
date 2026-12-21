@@ -545,6 +545,15 @@ impl hdf5_reader::storage::Storage for RemoteStorage {
         let mut guard = self.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.seek(SeekFrom::Start(offset))?;
         guard.read_exact(&mut buf)?;
+        // A response with another validator than the open's: the bytes may join two versions of
+        // the file, read under the metadata of the first. An HTTP error, as the reader's own.
+        if guard.changed() {
+            let changed = crate::Error::Http(format!(
+                "{}: the file changed on its server since it was opened; open it again to read the new version",
+                crate::vsi::redact_diagnostic_location(&guard.url())
+            ));
+            return Err(hdf5_reader::error::Error::Io(std::io::Error::other(changed)));
+        }
         // What is read beyond `len` stays in the reader's block cache.
         buf.truncate(len);
         buf.shrink_to_fit();
