@@ -1047,8 +1047,9 @@ ndvi = stream.finish()  # {"mean": array, "median": array}, one value per zone
 
 `finish()` returns one array per statistic: `count` and `variety` are int64 (`count` is float64
 with `fractional=True`), the others float64 with NaN where a zone has no valid pixels. Weighted
-statistics need `zonal_stats`, and `t_srs` and `decimal_places` are not supported: the results are
-unrounded arrays, without geometries.
+statistics take each window's weights, `stream.add(i, values, weights, weight_nodata)`, an array
+of the same shape read as a weighting raster's pixels. `t_srs` and `decimal_places` are not
+supported: the results are unrounded arrays, without geometries.
 
 ## Native multidimensional arrays
 

@@ -1078,13 +1078,20 @@ class XRasterBase:
         self, arrays: list[xarray.DataArray], zones: Any, **kwargs: Any
     ) -> list[xarray.DataArray]:
         """`_zonal.zonal_cube` of `zones` (one layer, plain geometries in this CRS)."""
-        unsupported = set(kwargs) - {"stats", "all_touched", "fractional", "layer", "batch_bytes"}
+        unsupported = set(kwargs) - {
+            "stats",
+            "all_touched",
+            "fractional",
+            "layer",
+            "batch_bytes",
+            "weights",
+        }
         if unsupported:
             raise TypeError(
                 f"{', '.join(sorted(unsupported))}: not available on arrays with dimensions "
-                "besides y and x, which take stats, all_touched, fractional, layer and "
-                "batch_bytes; reduce each 2-D slice for the others (for a single band, use "
-                'da.squeeze("band", drop=True) to retain the Layer output)'
+                "besides y and x, which take stats, all_touched, fractional, layer, "
+                "batch_bytes and weights; reduce each 2-D slice for the others (for a single "
+                'band, use da.squeeze("band", drop=True) to retain the Layer output)'
             )
         layer = _zonal.zones_layer(zones, self.crs, kwargs.pop("layer", None))
         return _zonal.zonal_cube(arrays, layer, **kwargs)
@@ -2200,7 +2207,8 @@ class TerrioArray(XRasterBase):
                 without a CRS of their own are in the array's.
             **kwargs: Options of `terrio.zonal_stats` (`stats`, `all_touched`, `fractional`,
                 `weights`, `bands`, ...). A cube takes `stats`, `all_touched`, `fractional`,
-                `layer` and `batch_bytes` (default 512 MiB).
+                `layer`, `batch_bytes` (default 512 MiB) and `weights`: a 2-D DataArray on
+                the cube's grid, shared by every slice.
 
         Returns:
             terrio.Layer | xarray.DataArray: The zones with a column per band and statistic,

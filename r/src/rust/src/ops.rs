@@ -13,7 +13,7 @@ use terrio::{
         Resampling,
         contour::{ContourOptions, contour_lazy, parse_level},
         dem::{DemOptions, DemProduct, GradientAlg, Shading, TriAlg, dem},
-        raster_clip::bbox_window,
+        raster_clip::{bbox_window, vector_bbox_window},
         rasterize::{Grid, MergeAlg, RasterizeOptions, rasterize, rasterize_on},
         warp::{Cutline, WarpOptions, warp_lazy},
         zonal::{Statistic, ZonalBand, ZonalOptions, ZonalRaster, ZonalSource, ZonalWeight, zonal_stats},
@@ -90,14 +90,17 @@ pub fn tr_warp_impl(
     Ok(TrRast::from_dataset(ds))
 }
 
+fn read_window_as_raster(r: &TrRast, w: terrio::Window) -> savvy::Result<TrRast> {
+    let mut lazy = r.to_lazy_handle()?;
+    let ds = lazy.read_window(w, &WindowOptions { bands: Vec::new(), overview: None }).map_err(to_err)?;
+    Ok(TrRast::from_dataset(ds))
+}
+
 fn crop_bbox_inner(r: &TrRast, bbox: [f64; 4]) -> savvy::Result<TrRast> {
     // `gdal raster clip --bbox`: snapped outward; the bbox must lie within the raster.
     let (gt, width, height, _) = r.grid_metadata()?;
     let w = bbox_window(&gt, width, height, bbox).map_err(to_err)?;
-    let win = Window::new(w.x, w.y, w.width, w.height);
-    let mut lazy = r.to_lazy_handle()?;
-    let ds = lazy.read_window(win, &WindowOptions { bands: Vec::new(), overview: None }).map_err(to_err)?;
-    Ok(TrRast::from_dataset(ds))
+    read_window_as_raster(r, Window::new(w.x, w.y, w.width, w.height))
 }
 
 // Crop a raster to `[xmin, xmax, ymin, ymax]` using lazy window reads, with optional polygon masking.
@@ -113,17 +116,9 @@ pub fn tr_crop_bbox_impl(r: &TrRast, ext: RealSexp) -> savvy::Result<TrRast> {
 // Crop a raster to a vector layer's extent (`gdal raster clip --geometry --only-bbox`).
 #[savvy]
 pub fn tr_crop_vect_impl(r: &TrRast, v: &TrVect) -> savvy::Result<TrRast> {
-    let layer = v.active_layer()?;
-    let r_srs = r.srs()?;
-    let v_srs = SpatialRef::from_layer(layer);
-    let work = if !r_srs.is_unknown() && !v_srs.is_unknown() && !r_srs.same_as(&v_srs) {
-        terrio::vector::reproject_layer(layer, &r_srs).map_err(to_err)?
-    } else {
-        layer.clone()
-    };
-    let (min_x, min_y, max_x, max_y) =
-        terrio::vector::layer_extent(&work).ok_or_else(|| savvy::Error::new("the vector layer has no geometry"))?;
-    crop_bbox_inner(r, [min_x, min_y, max_x, max_y])
+    let (gt, width, height, srs) = r.grid_metadata()?;
+    let w = vector_bbox_window(&gt, width, height, &srs, v.active_layer()?).map_err(to_err)?;
+    read_window_as_raster(r, Window::new(w.x, w.y, w.width, w.height))
 }
 
 // Project 2D coordinates `(x, y)` from `from_crs` to `to_crs` using pure-Rust `terrio-crs`.

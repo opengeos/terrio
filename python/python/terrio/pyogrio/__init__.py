@@ -30,9 +30,10 @@ layers of a GPX file, the shapefiles of a directory or a zip archive...) is read
 time: `list_layers` lists them, `layer=` names one (in any case) or numbers it from 0, and
 without `layer` the first is read, with a warning naming the others.
 
-Not provided (they raise `NotImplementedError`): `where`, `sql`, `fids`, dataset open options,
+Not provided (they raise `NotImplementedError`): `sql`, `fids`, dataset open options,
 writing any driver but GeoJSON, `encoding` on `write_dataframe`, `read_arrow` and `open_arrow`,
-and `force_2d` and `mask` of `read_arrow` and `open_arrow` (`read_dataframe` takes both, and
+and `where`, `force_2d` and `mask` of `read_arrow` and `open_arrow` (`read_dataframe` takes all
+three, `where` as an OGR SQL expression, and
 `read_dataframe` and `read_info` accept `encoding` to override the declared Shapefile encoding,
 as does the `SHAPE_ENCODING` configuration option).
 
@@ -198,7 +199,8 @@ def read_dataframe(
     """Reads a GeoJSON or ESRI Shapefile dataset into a GeoDataFrame, as pyogrio does.
 
     Takes pyogrio's arguments; `bbox` and `mask` keep the features whose geometry intersects
-    them. Returns a DataFrame when `read_geometry` is false.
+    them, and `where` those an OGR SQL expression matches, before `skip_features` and
+    `max_features` apply. Returns a DataFrame when `read_geometry` is false.
 
     Shapefile paging counts live features and skips deleted DBF slots. This intentionally
     differs from pyogrio/GDAL fast seeking, which can count physical slots including deletions.
@@ -207,7 +209,9 @@ def read_dataframe(
     import pandas as pd  # type: ignore[import-untyped, import-not-found, unused-ignore]
     import shapely  # type: ignore[import-untyped, import-not-found, unused-ignore]
 
-    _unsupported(where=where, fids=fids, sql=sql, sql_dialect=sql_dialect, **kwargs)
+    _unsupported(fids=fids, sql=sql, sql_dialect=sql_dialect, **kwargs)
+    if where == "":
+        where = None  # pyogrio reads an empty expression as no filter
     if bbox is not None and mask is not None:
         raise ValueError("cannot set both 'bbox' and 'mask'")
     if hasattr(path_or_buffer, "__fspath__") and not hasattr(path_or_buffer, "read"):
@@ -215,6 +219,7 @@ def read_dataframe(
     if (
         use_arrow
         and encoding is None
+        and where is None
         and _is_geoparquet(path_or_buffer)
         and mask is None
         and not fid_as_index
@@ -241,6 +246,7 @@ def read_dataframe(
             max_features=None if spatial else max_features,
             return_fids=fid_as_index,
             encoding=encoding,
+            where=where,
         )
     if spatial:
         # GDAL filters before skipping and limiting: so does this.

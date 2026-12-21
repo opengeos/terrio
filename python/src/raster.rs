@@ -1417,7 +1417,9 @@ impl PyRaster {
     ///     tile_size: GeoTIFF tile size, as for `write`.
     ///
     /// Returns:
-    ///     bytes: The file's contents. Formats made of several files come as a zip archive.
+    ///     bytes: The file's contents, as `write` writes them. A COG copies the overviews of its
+    ///         GeoTIFF source; those of a masked source, or too large to hold in memory, are
+    ///         computed, with a warning. Formats made of several files come as a zip archive.
     #[pyo3(signature = (filename="raster.tif", driver=None, compress=None, tile_size=None))]
     #[allow(clippy::wrong_self_convention)]
     fn to_bytes<'py>(
@@ -1430,6 +1432,8 @@ impl PyRaster {
     ) -> PyResult<Bound<'py, PyBytes>> {
         let mut options = write_options(driver, compress, tile_size, false)?;
         let bytes = with_warnings(py, || {
+            // A COG from a GeoTIFF with overviews copies them, as `write` does.
+            options = self.inner.with_copied_overviews(filename, &options)?;
             self.inner.prepare_output_mask(filename, &mut options, Window::full(self.inner.width(), self.inner.height()), None)?;
             self.with_dataset(|ds| terrio::memory::write_raster_bytes(ds, filename, &options))
         })?;

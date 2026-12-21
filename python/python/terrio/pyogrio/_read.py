@@ -329,10 +329,11 @@ def _open(
     encoding: str | None = None,
     *,
     source: _Source,
+    where: str | None = None,
 ) -> dict:
     try:
         return _terrio.pyogrio_read(
-            path, skip_features, max_features, read_geometry, layer, encoding
+            path, skip_features, max_features, read_geometry, layer, encoding, where
         )
     except _terrio_errors.TerrioError as e:
         raise source.refusal(e, path) from None
@@ -555,8 +556,12 @@ def read(
     max_features=None,
     return_fids=False,
     encoding=None,
+    where=None,
 ):
     """Pyogrio's `raw.read`, for the arguments terrio supports: `(meta, fids, geometry, fields)`.
+
+    `where` keeps the features an OGR SQL expression matches, before `skip_features` and
+    `max_features` are applied, as GDAL's attribute filter.
 
     Shapefile paging counts live features, unlike pyogrio/GDAL physical-slot fast seeking
     when DBF records have been deleted. Returned FIDs retain physical slot numbers.
@@ -582,6 +587,7 @@ def read(
             max_features,
             return_fids,
             encoding=encoding,
+            where=where,
         )
 
 
@@ -594,6 +600,7 @@ def read_source(
     max_features: int | None,
     return_fids: bool,
     encoding: str | None = None,
+    where: str | None = None,
 ):
     """`read` of an open `_Source`: the layer `layer` designates, or the first.
 
@@ -616,6 +623,7 @@ def read_source(
         layer_name,
         encoding,
         source=source,
+        where=where,
     )
     if layer is None:
         names = source.layer_names() if source.shapefiles is not None else raw["layers"]
