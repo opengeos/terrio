@@ -127,7 +127,7 @@ mod tests {
         let layer = poly_layer(Some(4326), &WGS_POLY);
         let utm = SpatialRef::from_epsg(32613).unwrap();
         let w = vector_bbox_window(&UTM_GT, 1200, 600, &utm, &layer).unwrap();
-        // GDAL 3.13.0dev `gdal raster clip --like poly.geojson --only-bbox`: 342x390 at
+        // GDAL 3.13.3 `gdal raster clip --like poly.geojson --only-bbox`: 342x390 at
         // origin (500000, 4466700), i.e. pixel offset (600, 133).
         assert_eq!((w.x, w.y, w.width, w.height), (600, 133, 342, 390));
     }
