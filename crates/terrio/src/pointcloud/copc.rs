@@ -790,7 +790,7 @@ impl CopcStreamWriter {
         {
             return Err(Error::InvalidArgument(format!("invalid octree bounds {b:?}")));
         }
-        let spill = std::io::BufWriter::with_capacity(1 << 20, tempfile::NamedTempFile::new()?);
+        let spill = std::io::BufWriter::with_capacity(1 << 20, crate::config::named_temp_file()?);
         let gps = gps_offset(layout.format);
         let memory_points = memory_points.unwrap_or(MEMORY_POINTS).max(1);
         Ok(Self { target, header, layout, build, gps, stats: Stats::new(), spill, memory_points })
@@ -894,7 +894,7 @@ impl CopcStreamWriter {
         let buckets = std::mem::take(&mut plain[l0 as usize]);
         drop(plain);
         // Pass 2: the points of each bucket together, in segments of a second temporary file.
-        let mut parts = std::io::BufWriter::with_capacity(1 << 20, tempfile::NamedTempFile::new()?);
+        let mut parts = std::io::BufWriter::with_capacity(1 << 20, crate::config::named_temp_file()?);
         let flush_at = ((64usize << 20) / buckets.len().max(1)).clamp(16 << 10, 1 << 20);
         let mut buffers: HashMap<VoxelKey, Vec<u8>> = HashMap::new();
         let mut segments: HashMap<VoxelKey, Vec<(u64, usize)>> = HashMap::new();

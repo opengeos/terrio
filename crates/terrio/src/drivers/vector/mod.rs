@@ -169,7 +169,7 @@ impl<T: std::io::Read + std::io::Write + std::io::Seek + Send> Spill for T {}
 pub(crate) fn spill() -> Result<Box<dyn Spill>> {
     #[cfg(not(target_family = "wasm"))]
     {
-        Ok(Box::new(tempfile::tempfile()?))
+        Ok(Box::new(crate::config::unnamed_temp_file()?))
     }
     #[cfg(target_family = "wasm")]
     {
