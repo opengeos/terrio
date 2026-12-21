@@ -474,6 +474,8 @@ tr_contour <- function(
 #'   an error.
 #' @param target_aligned_pixels Logical; align `ext` to multiples of `res`.
 #' @param like Optional template `terrio_rast` or path supplying grid and CRS.
+#'   Cannot be combined with `res`, `size`, `ext`, `target_aligned_pixels`, or
+#'   `background`.
 #' @param background Optional `terrio_rast` or path copied as the base raster
 #'   before burning. Cannot be combined with `like`, `res`, `size`, `ext`,
 #'   `target_aligned_pixels`, `datatype`, `init`, `nodata`, or `crs`.
@@ -519,6 +521,12 @@ tr_rasterize <- function(
   if (!is.null(like) && !is.null(background)) {
     stop("Specify either `like` or `background`, not both.", call. = FALSE)
   }
+  if (!is.null(like) && (!is.null(res) || !is.null(size) || !is.null(ext) || isTRUE(target_aligned_pixels))) {
+    stop(
+      "`like` already sets the output grid; do not combine it with `res`, `size`, `ext`, or `target_aligned_pixels`.",
+      call. = FALSE
+    )
+  }
   if (!is.null(burn) && (!is.numeric(burn) || length(burn) < 1L || any(.is_na_only(burn)))) {
     stop("`burn` must be numeric without `NA`.", call. = FALSE)
   }
@@ -557,21 +565,13 @@ tr_rasterize <- function(
   if (!is.null(background) && !inherits(background, "terrio_rast")) {
     background <- tr_raster(background)
   }
-  if (!is.null(ext) && inherits(ext, "bbox")) {
-    out_crs <- if (nzchar(crs_str)) {
-      crs_str
-    } else if (!is.null(like)) {
-      tr_crs(like)$wkt
-    } else if (!is.null(background)) {
-      tr_crs(background)$wkt
-    } else {
-      tr_crs(x)$wkt
-    }
+  if (!is.null(ext) && is.null(background) && inherits(ext, "bbox")) {
+    out_crs <- if (nzchar(crs_str)) crs_str else tr_crs(x)$wkt
     .check_bbox_crs_str(ext, out_crs)
   }
 
   run_with_bg <- function(like_h) {
-    if (is.null(background)) {
+    call_impl <- function(bg_h) {
       tr_rasterize_impl(
         .vect_handle(x),
         if (is.null(burn)) numeric() else as.double(burn),
@@ -588,30 +588,10 @@ tr_rasterize <- function(
         isTRUE(add),
         crs_str,
         like_h,
-        NULL
+        bg_h
       )
-    } else {
-      .with_rast_io(background, function(bg_h) {
-        tr_rasterize_impl(
-          .vect_handle(x),
-          if (is.null(burn)) numeric() else as.double(burn),
-          attribute_str,
-          where_str,
-          res_vec,
-          ext_vec,
-          sz_vec,
-          isTRUE(target_aligned_pixels),
-          datatype_str,
-          if (is.null(init)) numeric() else as.double(init),
-          if (is.null(nodata)) numeric() else as.double(nodata),
-          isTRUE(all_touched),
-          isTRUE(add),
-          crs_str,
-          like_h,
-          bg_h
-        )
-      })
     }
+    if (is.null(background)) call_impl(NULL) else .with_rast_io(background, call_impl)
   }
 
   h <- if (is.null(like)) run_with_bg(NULL) else .with_rast_io(like, run_with_bg)

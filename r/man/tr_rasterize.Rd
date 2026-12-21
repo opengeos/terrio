@@ -45,7 +45,9 @@ an error.}
 
 \item{target_aligned_pixels}{Logical; align \code{ext} to multiples of \code{res}.}
 
-\item{like}{Optional template \code{terrio_rast} or path supplying grid and CRS.}
+\item{like}{Optional template \code{terrio_rast} or path supplying grid and CRS.
+Cannot be combined with \code{res}, \code{size}, \code{ext}, \code{target_aligned_pixels}, or
+\code{background}.}
 
 \item{background}{Optional \code{terrio_rast} or path copied as the base raster
 before burning. Cannot be combined with \code{like}, \code{res}, \code{size}, \code{ext},

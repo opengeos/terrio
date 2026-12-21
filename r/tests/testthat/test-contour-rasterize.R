@@ -74,6 +74,10 @@ test_that("tr_rasterize() burns constants, attributes, SQL filters, templates, a
   expect_error(tr_rasterize(poly, res = 1), "burn|attribute")
   expect_error(tr_rasterize(poly, burn = 1, res = 1, size = c(width = 5L, height = 5L)), "not both")
   expect_error(tr_rasterize(poly, burn = 1, like = r_burn, background = r_burn), "not both")
+  expect_error(tr_rasterize(poly, burn = 1, like = r_burn, res = 2), "already sets")
+  expect_error(tr_rasterize(poly, burn = 1, like = r_burn, size = c(width = 5L, height = 5L)), "already sets")
+  expect_error(tr_rasterize(poly, burn = 1, like = r_burn, ext = c(xmin = 0, ymin = 0, xmax = 5, ymax = 5)), "already sets")
+  expect_error(tr_rasterize(poly, burn = 1, like = r_burn, target_aligned_pixels = TRUE), "already sets")
   expect_error(tr_rasterize(poly, burn = 1, res = c(1, 1)), "named")
   expect_error(tr_rasterize(poly, burn = 1, size = c(width = 10.7, height = 5)), "integer")
   expect_error(tr_rasterize(poly, burn = 1, res = 1, ext = c(0, 0, 10, 10)))
@@ -94,7 +98,7 @@ test_that("tr_rasterize() burns constants, attributes, SQL filters, templates, a
   r_crs <- tr_rasterize(poly, burn = 5, res = 1,
                         ext = c(xmin = 0, ymin = 0, xmax = 10, ymax = 10), crs = "EPSG:3857")
   expect_identical(tr_crs(r_crs)$epsg, 3857L)
-  expect_equal(tr_read(r_crs)[8L, 3L, 1L], 5)
+  expect_equal(as.numeric(tr_read(r_crs)[8L, 3L, 1L]), 5)
 
   tmpl_3857_box <- tr_raster(
     matrix(0, nrow = 10L, ncol = 10L),
@@ -103,7 +107,7 @@ test_that("tr_rasterize() burns constants, attributes, SQL filters, templates, a
   )
   r_like_crs <- tr_rasterize(poly, burn = 9, like = tmpl_3857_box, crs = "EPSG:4326")
   expect_identical(tr_crs(r_like_crs)$epsg, 4326L)
-  expect_equal(tr_read(r_like_crs)[8L, 3L, 1L], 9)
+  expect_equal(as.numeric(tr_read(r_like_crs)[8L, 3L, 1L]), 9)
 
   tmpl_path <- tempfile(fileext = ".tif")
   on.exit(unlink(tmpl_path), add = TRUE)
@@ -111,7 +115,7 @@ test_that("tr_rasterize() burns constants, attributes, SQL filters, templates, a
   r_lazy_like <- tr_rasterize(poly, burn = 4, like = tr_raster(tmpl_path, lazy = TRUE))
   expect_identical(dim(r_lazy_like), dim(r_burn))
   expect_identical(tr_crs(r_lazy_like)$epsg, 4326L)
-  expect_equal(tr_read(r_lazy_like)[8L, 3L, 1L], 4)
+  expect_equal(as.numeric(tr_read(r_lazy_like)[8L, 3L, 1L]), 4)
 
   b_3857 <- tr_bounds(tr_to_crs(poly, "EPSG:3857"))
   tmpl_3857 <- tr_raster(
@@ -135,7 +139,7 @@ test_that("tr_rasterize() refuses an sf::st_bbox() in another CRS than the outpu
 
   r_ok <- tr_rasterize(poly, burn = 5, res = 1, ext = bb_4326)
   expect_identical(dim(r_ok), c(10L, 10L, 1L))
-  expect_equal(tr_read(r_ok)[8L, 3L, 1L], 5)
+  expect_equal(as.numeric(tr_read(r_ok)[8L, 3L, 1L]), 5)
 
   r_override <- tr_rasterize(poly_3857, burn = 5, res = 1, ext = bb_4326, crs = "EPSG:4326")
   expect_identical(tr_crs(r_override)$epsg, 4326L)
