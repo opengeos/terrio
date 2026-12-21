@@ -236,7 +236,7 @@ fn bytes_of(n: usize, size: usize) -> Result<usize> {
 /// on the pool's, which do not see its scoped options.
 fn big_chunks_allowed() -> bool {
     crate::config::get_any(&["TERRIO_ZARR_ALLOW_BIG_TILE_SIZE", "ZARR_ALLOW_BIG_TILE_SIZE"])
-        .is_some_and(|v| !matches!(v.trim().to_ascii_uppercase().as_str(), "NO" | "FALSE" | "OFF" | "0"))
+        .is_some_and(|v| crate::config::test_bool(v.trim()))
 }
 
 /// The most bytes `codec` encodes `n` bytes into: four more for a CRC32C checksum; for a
@@ -6733,6 +6733,34 @@ mod tests {
                 band_dim_metadata(&array, &[0, 1], |_| read_array(&coordinate).ok())
             });
             assert_eq!(metadata.iter().any(|(key, value)| key == "BAND_1_DIM_time_VALUE" && value == "7"), has_values);
+        }
+    }
+
+    /// `ZARR_ALLOW_BIG_TILE_SIZE` is read as GDAL's `CPLTestBool` after trimming: only `NO`,
+    /// `FALSE`, `OFF` and `0` (any case) refuse; an unknown word is true; an empty or blank value
+    /// counts as unset, so it refuses.
+    #[test]
+    fn big_chunks_setting_reads_gdal_words_trimmed() {
+        for key in ["TERRIO_ZARR_ALLOW_BIG_TILE_SIZE", "ZARR_ALLOW_BIG_TILE_SIZE"] {
+            for (value, allowed) in [
+                ("YES", true),
+                ("true", true),
+                ("On", true),
+                ("1", true),
+                ("maybe", true),
+                ("2", true),
+                (" yes ", true),
+                ("NO", false),
+                ("false", false),
+                ("Off", false),
+                ("0", false),
+                (" no ", false),
+                ("\toff\n", false),
+                ("", false),
+                ("  ", false),
+            ] {
+                assert_eq!(crate::config::with_options(&[(key, value)], big_chunks_allowed), allowed, "{key}={value:?}");
+            }
         }
     }
 

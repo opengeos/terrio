@@ -722,8 +722,7 @@ pub(crate) fn write(
                 chunking: co.get("CHUNKING"),
                 group: co.get("GROUP"),
             };
-            let append =
-                co.get("APPEND_SUBDATASET").is_some_and(|v| matches!(v.to_ascii_uppercase().as_str(), "YES" | "TRUE" | "ON" | "1"));
+            let append = co.get("APPEND_SUBDATASET").is_some_and(crate::config::is_yes);
             co.warn_unknown(driver.name());
             if append && p.exists() {
                 // The file's rasters, then this one in its group: the file written again.
@@ -1063,6 +1062,47 @@ mod webp_disabled_tests {
         let out = dir.path().join("out.webp");
         disabled(crate::write_raster(&raster, out.to_str().unwrap(), &Default::default()).unwrap_err());
         assert!(!out.exists());
+    }
+}
+
+/// `APPEND_SUBDATASET` reads GDAL's boolean words without regard to case and without trimming:
+/// only `YES`, `TRUE`, `ON` and `1` keep the rasters of the file already there; anything else (an
+/// unknown, empty or padded value included) writes the file anew.
+#[cfg(all(test, feature = "netcdf-hdf5"))]
+mod append_subdataset_tests {
+    use crate::{DataType, RasterConfig, RasterDataset, RasterWriteOptions};
+
+    #[test]
+    fn append_subdataset_reads_gdal_words_untrimmed() {
+        let cfg = RasterConfig { cols: 3, rows: 2, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let ds = RasterDataset::new(crate::Raster::from_data(cfg, vec![1.0; 6]).unwrap(), false);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.nc").to_str().unwrap().to_string();
+        let write = |group: &str, append: Option<&str>| {
+            let creation_options = [("GROUP".to_string(), group.to_string())]
+                .into_iter()
+                .chain(append.map(|v| ("APPEND_SUBDATASET".to_string(), v.to_string())))
+                .collect();
+            let options = RasterWriteOptions { creation_options, ..Default::default() };
+            crate::write_raster_dataset(&ds, &path, &options).unwrap();
+            super::netcdf_rasters_of(&path).unwrap().len()
+        };
+        for (value, appended) in [
+            (Some("YES"), true),
+            (Some("true"), true),
+            (Some("On"), true),
+            (Some("1"), true),
+            (Some("NO"), false),
+            (Some("0"), false),
+            (Some("maybe"), false),
+            (Some(""), false),
+            (Some(" YES"), false),
+            (Some("YES "), false),
+            (None, false),
+        ] {
+            assert_eq!(write("/first", None), 1);
+            assert_eq!(write("/second", value), if appended { 2 } else { 1 }, "{value:?}");
+        }
     }
 }
 
