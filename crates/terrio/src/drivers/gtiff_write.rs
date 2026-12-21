@@ -3218,11 +3218,11 @@ impl GeoTiffWriter {
             crate::dataset::ensure_writable_location(path)?;
             let existed = std::path::Path::new(path).exists();
             // Over a file, the rows go to a temporary file beside it, so that a write that fails
-            // leaves it (see `stage_existing`). The old file's `.aux.xml` describes the old file and
-            // is removed by `finish`, so `SPARSE_OK` is checked against no sidecar; one beside no
-            // file is kept, and checked.
+            // leaves it (see `stage_existing`). `finish` then removes the old file's `.aux.xml`, so
+            // `SPARSE_OK` is checked against no sidecar; written in place, against the one there,
+            // which the folder may refuse to remove.
             let staged = crate::drivers::gtiff_update::stage_existing(path)?;
-            let sidecar: Option<&[Option<f64>]> = existed.then_some(&[]);
+            let sidecar: Option<&[Option<f64>]> = staged.is_some().then_some(&[]);
             let writer = match staged.as_ref().and_then(|s| s.path().to_str()) {
                 Some(temporary) => {
                     let mut options = options.clone();
@@ -11294,6 +11294,21 @@ following conditions:
         assert_eq!(tables.counts.iter().filter(|n| **n > 0).count(), 0);
         assert_eq!(crate::warnings::take(), Vec::<String>::new());
         assert!(!aux.exists());
+        // In a folder that refuses new files the file is written in place and its sidecar stays: the
+        // blocks it would read otherwise are written. As root, the folder does not refuse them.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&aux, format!("<PAMDataset>{}</PAMDataset>", band(2, "9"))).unwrap();
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+            let mut w = GeoTiffWriter::create(path.to_str().unwrap(), &crate::RasterDataset::new(raster.clone(), true), &options).unwrap();
+            w.write_rows(&raster.data, 32, None).unwrap();
+            let finished = w.finish();
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+            finished.unwrap();
+            let read = crate::LazyRaster::open(path.to_str().unwrap()).unwrap().read().unwrap().raster;
+            assert_eq!(read.data.to_f64_vec(), vec![7.0; 2 * 32 * 32]);
+        }
     }
 
     /// Catches a block left out that reads otherwise than stored: a NaN nodata is written `nan`,
