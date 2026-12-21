@@ -57,9 +57,11 @@ impl Pages {
             Pages::Http { reader, pinned, .. } => {
                 read(reader, offset, buf)?;
                 // A response with another validator than the open's: the pages may come from two
-                // versions of the file.
+                // versions of the file. An HTTP error, as the reader's own for a changed file, so
+                // that the GDAL fallback does not read the file's other version instead.
                 if *pinned && reader.changed() {
-                    return Err(std::io::Error::other("the remote database changed while it was being read"));
+                    let changed = crate::Error::Http("the remote database changed while it was being read".to_string());
+                    return Err(std::io::Error::other(changed));
                 }
                 Ok(())
             }
