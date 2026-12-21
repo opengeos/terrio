@@ -111,7 +111,8 @@ impl ParquetStream {
                     feature.fid = first[g] + row;
                     // As the output reads them, lists included, so the filter sees what it returns.
                     for ((i, c), array) in columns.iter().zip(&arrays) {
-                        feature.attributes[*i] = column_value(c, array.as_ref(), r);
+                        feature.attributes[*i] =
+                            if array.is_parent_null(r) { FieldValue::Null } else { column_value(c, array.array.as_ref(), r) };
                     }
                     keep.push(predicate.matches(&feature));
                     row += 1;
@@ -501,5 +502,59 @@ mod tests {
         }
         let expression = Expression::parse("s = '0067'").unwrap().bind(&layer.schema).unwrap();
         assert!(!expression.may_match_ranges(|_| Some((FieldValue::Text("0001".into()), FieldValue::Text("0002".into())))));
+    }
+
+    #[test]
+    fn parent_struct_null_matches_is_null_and_excludes_masked_child_values() {
+        use arrow_array::{BinaryArray, Int64Array, RecordBatch, StructArray};
+        use arrow_buffer::NullBuffer;
+        use arrow_schema::{Field, Fields};
+        use std::sync::Arc;
+
+        let meta_fields = Fields::from(vec![Field::new("a", DataType::Int64, false)]);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("meta", DataType::Struct(meta_fields.clone()), true),
+            Field::new("geometry", DataType::Binary, true),
+        ]));
+        let wkb = crate::vector::to_wkb(&Geometry::point(1.0, 2.0));
+        let struct_arr = StructArray::new(
+            meta_fields,
+            vec![Arc::new(Int64Array::from(vec![7, 9, 11, 13]))],
+            Some(NullBuffer::from(vec![false, true, true, false])),
+        );
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(struct_arr), Arc::new(BinaryArray::from(vec![Some(wkb.as_slice()); 4]))])
+                .unwrap();
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_str().unwrap();
+        {
+            let mut writer = parquet::arrow::ArrowWriter::try_new(file.reopen().unwrap(), schema, None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+
+        let full = ParquetStream::open(|| super::super::open_file(path), "t", None, None, 64, None, None).unwrap().read_all().unwrap();
+        assert_eq!(
+            full.features.iter().map(|f| &f.attributes[0]).collect::<Vec<_>>(),
+            vec![&FieldValue::Null, &FieldValue::Integer(9), &FieldValue::Integer(11), &FieldValue::Null]
+        );
+
+        let run_filter = |expr: &str| {
+            let mut stream = ParquetStream::open(|| super::super::open_file(path), "t", None, None, 64, None, None).unwrap();
+            stream.filter_attributes(&Expression::parse(expr).unwrap()).unwrap();
+            stream.read_all().unwrap()
+        };
+
+        let nulls = run_filter("\"meta.a\" IS NULL");
+        assert_eq!(nulls.features.iter().map(|f| f.fid).collect::<Vec<_>>(), [0, 3]);
+        assert!(nulls.features.iter().all(|f| f.attributes[0] == FieldValue::Null));
+
+        assert!(run_filter("\"meta.a\" = 0").features.is_empty());
+        assert!(run_filter("\"meta.a\" = 7").features.is_empty());
+
+        let eq9 = run_filter("\"meta.a\" = 9");
+        assert_eq!(eq9.features.iter().map(|f| f.fid).collect::<Vec<_>>(), [1]);
+        assert_eq!(eq9.features[0].attributes[0], FieldValue::Integer(9));
     }
 }

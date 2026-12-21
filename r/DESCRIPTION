@@ -35,6 +35,7 @@ Depends: R (>= 4.2.0)
 Imports: tools
 Suggests:
     jsonlite,
+    nanoarrow,
     sf,
     terra (>= 1.7-46),
     testthat (>= 3.1.7),

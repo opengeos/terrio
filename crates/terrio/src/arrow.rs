@@ -1026,14 +1026,18 @@ pub fn layer_from_arrow(schema: &Schema, batches: &[RecordBatch], name: &str) ->
             Some(g) => geometries(batch.column(g.index).as_ref(), g.encoding)?,
             None => vec![None; batch.num_rows()],
         };
-        let arrays: Vec<ArrayRef> = columns.iter().map(|c| gp::nested(batch, &c.path)).collect();
+        let arrays: Vec<gp::NestedArray> = columns.iter().map(|c| gp::nested(batch, &c.path)).collect();
         for (row, geometry) in geoms.into_iter().enumerate() {
             if let Some(g) = &geometry
                 && !types.contains(&g.geom_type())
             {
                 types.push(g.geom_type());
             }
-            let attributes = columns.iter().zip(&arrays).map(|(c, a)| gp::value(a.as_ref(), row, c.field_type)).collect();
+            let attributes = columns
+                .iter()
+                .zip(&arrays)
+                .map(|(c, a)| if a.is_parent_null(row) { FieldValue::Null } else { gp::value(a.array.as_ref(), row, c.field_type) })
+                .collect();
             layer.push(Feature { fid, geometry, attributes });
             fid += 1;
         }
@@ -1290,5 +1294,54 @@ mod tests {
         for (i, expected) in geoms.iter().enumerate() {
             assert_eq!(from_stream.features[i].geometry.as_ref(), Some(expected), "ipc feature {i}");
         }
+    }
+
+    #[test]
+    fn arrow_import_preserves_infinite_floats_and_parent_struct_nulls() {
+        let meta_fields = Fields::from(vec![Field::new("a", DataType::Int64, true)]);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("val", DataType::Float64, true),
+            Field::new("meta", DataType::Struct(meta_fields.clone()), true),
+            Field::new("geometry", DataType::Binary, true)
+                .with_metadata(HashMap::from([(EXTENSION_NAME.to_string(), "geoarrow.wkb".to_string())])),
+        ]));
+        let wkb = crate::vector::to_wkb(&Geometry::point(1.0, 2.0));
+        let struct_arr = StructArray::new(
+            meta_fields,
+            vec![Arc::new(Int64Array::from(vec![7, 9, 11, 13]))],
+            Some(arrow_buffer::NullBuffer::from(vec![false, true, true, false])),
+        );
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Float64Array::from(vec![Some(f64::INFINITY), Some(f64::NEG_INFINITY), Some(f64::NAN), None])),
+                Arc::new(struct_arr),
+                Arc::new(arrow_array::BinaryArray::from(vec![Some(wkb.as_slice()); 4])),
+            ],
+        )
+        .unwrap();
+
+        let check = |l: &Layer| {
+            assert_eq!(l.features[0].attributes[0], FieldValue::Float(f64::INFINITY));
+            assert_eq!(l.features[1].attributes[0], FieldValue::Float(f64::NEG_INFINITY));
+            assert_eq!(l.features[2].attributes[0], FieldValue::Null);
+            assert_eq!(l.features[3].attributes[0], FieldValue::Null);
+            assert_eq!(l.features[0].attributes[1], FieldValue::Null);
+            assert_eq!(l.features[1].attributes[1], FieldValue::Integer(9));
+            assert_eq!(l.features[2].attributes[1], FieldValue::Integer(11));
+            assert_eq!(l.features[3].attributes[1], FieldValue::Null);
+        };
+
+        let direct = layer_from_arrow(&schema, std::slice::from_ref(&batch), "inf_struct").unwrap();
+        check(&direct);
+
+        let mut buf = Vec::new();
+        {
+            let mut writer = arrow_ipc::writer::StreamWriter::try_new(&mut buf, &schema).unwrap();
+            writer.write(&batch).unwrap();
+            writer.finish().unwrap();
+        }
+        let ipc_layer = from_ipc(&buf, "inf_struct").unwrap();
+        check(&ipc_layer);
     }
 }

@@ -1071,28 +1071,34 @@ pub(crate) fn pam_supports_color_table(driver: crate::formats::RasterDriver, ban
 /// Records differing band nodata for TIFF, which has only one embedded nodata tag.
 #[cfg(test)]
 pub(crate) fn write_band_nodata_pam(path: &Path, values: &[Option<f64>]) -> Result<()> {
-    write_band_pam(path, Some(values), None, None)
+    write_band_pam(path, Some(values), None, None, false)
 }
 
 /// Updates or creates a GeoTIFF/COG's `.aux.xml` sidecar with per-band nodata, optional band-1
 /// color table (when TIFF cannot embed a `ColorMap`), and/or category names, clearing any stale
 /// `ColorTable`, `CategoryNames`, or `GDALRasterAttributeTable` elements on those bands while
-/// preserving unrelated PAM elements.
+/// preserving unrelated PAM elements. `replacing`: the file at `path` is one this write
+/// replaced, so its sidecar describes other pixels and nothing of it is kept.
 pub(crate) fn write_band_pam(
     path: &Path,
     nodata: Option<&[Option<f64>]>,
     band_metadata: Option<&[crate::BandMetadata]>,
     band1_color_table: Option<&[[u8; 4]]>,
+    replacing: bool,
 ) -> Result<()> {
     let mut aux = path.as_os_str().to_owned();
     aux.push(".aux.xml");
     let aux = Path::new(&aux);
-    crate::memfs::write(aux, band_pam_xml(&read_pam_bytes(aux)?, nodata, band_metadata, band1_color_table)?)?;
+    crate::memfs::write(aux, band_pam_xml(&read_pam_bytes(aux, replacing)?, nodata, band_metadata, band1_color_table)?)?;
     Ok(())
 }
 
-/// The `.aux.xml` at `aux`, or an empty one when there is none.
-pub(crate) fn read_pam_bytes(aux: &Path) -> Result<Vec<u8>> {
+/// The `.aux.xml` at `aux`, or an empty one when there is none or `replacing`: the sidecar of a
+/// file that is replaced describes the old file (GDAL deletes it).
+pub(crate) fn read_pam_bytes(aux: &Path, replacing: bool) -> Result<Vec<u8>> {
+    if replacing {
+        return Ok(b"<PAMDataset/>".to_vec());
+    }
     match crate::memfs::read(aux) {
         Ok(bytes) => Ok(bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(b"<PAMDataset/>".to_vec()),
@@ -1969,7 +1975,7 @@ mod tests {
             <GDALRasterAttributeTable tableType=\"thematic\"><FieldDefn index=\"0\"><Name>Old</Name><Type>0</Type><Usage>0</Usage></FieldDefn><Row index=\"0\"><F>1</F></Row></GDALRasterAttributeTable>\
             </PAMRasterBand></PAMDataset>";
         crate::memfs::write(&stale_aux, stale).unwrap();
-        write_band_pam(&stale_path, Some(&[None]), Some(&[]), None).unwrap();
+        write_band_pam(&stale_path, Some(&[None]), Some(&[]), None, false).unwrap();
         let updated = String::from_utf8(crate::memfs::read(&stale_aux).unwrap()).unwrap();
         assert!(updated.contains("keep_desc"), "{updated}");
         assert!(updated.contains("xml:test"), "{updated}");

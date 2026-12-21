@@ -9,13 +9,17 @@
 #' `terra::SpatVector`. `as_sf()` is an S3 generic converting a `terrio_vect`
 #' into an `sf::sf` data frame via WKB. `as_terrio()` converts `SpatRaster`,
 #' `SpatVector`, `sf`, `sfc`, 'wk' vectors (`wk::wkb()`, `wk::wkt()`,
-#' `wk::xy()`, ...), matrices, arrays, or file paths into `terrio_rast` /
-#' `terrio_vect`.
+#' `wk::xy()`, ...), `nanoarrow_array_stream`, matrices, arrays, or file paths into
+#' `terrio_rast` / `terrio_vect`.
 #'
 #' When 'wk' is installed, a `terrio_vect` is also a 'wk' handleable:
 #' `wk::as_wkb()`, `wk::wk_crs()` and every function built on `wk::wk_handle()`
 #' accept it. A feature without a geometry becomes a missing ('NULL') 'wk'
 #' geometry, and back.
+#'
+#' When 'nanoarrow' is installed, `terrio_vect` also implements
+#' `nanoarrow::as_nanoarrow_array_stream()` and
+#' `nanoarrow::infer_nanoarrow_schema()`.
 #'
 #' @param x Object to convert.
 #' @param ... Additional arguments passed to methods.

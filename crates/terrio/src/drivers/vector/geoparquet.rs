@@ -905,7 +905,7 @@ impl ParquetStream {
         // the position in the batch of a top-level column of the file
         let at = |root: usize| self.roots.as_ref().map_or(root, |r| r.binary_search(&root).unwrap_or_default());
         let geoms = self.geom_index.map(|i| batch.column(at(i)).clone());
-        let arrays: Vec<ArrayRef> = self
+        let arrays: Vec<NestedArray> = self
             .columns
             .iter()
             .map(|c| {
@@ -942,7 +942,11 @@ impl ParquetStream {
             } else {
                 geoms.as_ref().and_then(|g| geometry(g.as_ref(), row, encoding))
             };
-            let attributes = columns.iter().zip(&arrays).map(|(c, a)| column_value(c, a.as_ref(), row)).collect();
+            let attributes = columns
+                .iter()
+                .zip(&arrays)
+                .map(|(c, a)| if a.is_parent_null(row) { FieldValue::Null } else { column_value(c, a.array.as_ref(), row) })
+                .collect();
             let n = first + row as u64;
             let id = fids.as_ref().and_then(|f| f.get(n as usize).copied()).unwrap_or(n);
             Some(Feature { fid: id, geometry, attributes })
@@ -1209,13 +1213,66 @@ pub(crate) fn field_type(t: &DataType) -> FieldType {
     }
 }
 
-/// The array at a path of struct members.
-pub(crate) fn nested(batch: &RecordBatch, path: &[usize]) -> ArrayRef {
-    let mut a = batch.column(path[0]).clone();
-    for &i in &path[1..] {
-        a = a.as_struct().column(i).clone();
+pub(crate) struct NestedArray {
+    pub array: ArrayRef,
+    pub parent_nulls: Option<arrow_buffer::NullBuffer>,
+}
+
+impl NestedArray {
+    pub fn is_parent_null(&self, row: usize) -> bool {
+        self.parent_nulls.as_ref().is_some_and(|n| n.is_null(row))
     }
-    a
+}
+
+/// The array at a path of struct members, together with combined ancestor struct nulls.
+pub(crate) fn nested(batch: &RecordBatch, path: &[usize]) -> NestedArray {
+    let mut a = batch.column(path[0]).clone();
+    let mut parent_nulls: Option<arrow_buffer::NullBuffer> = None;
+    for &i in &path[1..] {
+        let s = a.as_struct();
+        parent_nulls = arrow_buffer::NullBuffer::union(parent_nulls.as_ref(), s.nulls());
+        a = s.column(i).clone();
+    }
+    NestedArray { array: a, parent_nulls }
+}
+
+fn dict_entry<'a>(a: &'a dyn Array, k: &DataType, row: usize) -> Option<(&'a dyn Array, usize)> {
+    let (values, key) = match k {
+        DataType::Int8 => {
+            let d = a.as_dictionary::<Int8Type>();
+            (d.values().as_ref(), usize::try_from(d.keys().value(row)).ok()?)
+        }
+        DataType::Int16 => {
+            let d = a.as_dictionary::<Int16Type>();
+            (d.values().as_ref(), usize::try_from(d.keys().value(row)).ok()?)
+        }
+        DataType::Int32 => {
+            let d = a.as_dictionary::<Int32Type>();
+            (d.values().as_ref(), usize::try_from(d.keys().value(row)).ok()?)
+        }
+        DataType::Int64 => {
+            let d = a.as_dictionary::<Int64Type>();
+            (d.values().as_ref(), usize::try_from(d.keys().value(row)).ok()?)
+        }
+        DataType::UInt8 => {
+            let d = a.as_dictionary::<UInt8Type>();
+            (d.values().as_ref(), usize::from(d.keys().value(row)))
+        }
+        DataType::UInt16 => {
+            let d = a.as_dictionary::<UInt16Type>();
+            (d.values().as_ref(), usize::from(d.keys().value(row)))
+        }
+        DataType::UInt32 => {
+            let d = a.as_dictionary::<UInt32Type>();
+            (d.values().as_ref(), usize::try_from(d.keys().value(row)).ok()?)
+        }
+        DataType::UInt64 => {
+            let d = a.as_dictionary::<UInt64Type>();
+            (d.values().as_ref(), usize::try_from(d.keys().value(row)).ok()?)
+        }
+        _ => return None,
+    };
+    (key < values.len()).then_some((values, key))
 }
 
 /// The bytes of a binary column's value, not copied.
@@ -1223,51 +1280,33 @@ pub(super) fn blob(a: &dyn Array, row: usize) -> Option<&[u8]> {
     if row >= a.len() || a.is_null(row) {
         return None;
     }
-    Some(match a.data_type() {
-        DataType::Binary => a.as_binary::<i32>().value(row),
-        DataType::LargeBinary => a.as_binary::<i64>().value(row),
-        DataType::BinaryView => a.as_binary_view().value(row),
-        DataType::FixedSizeBinary(_) => a.as_fixed_size_binary().value(row),
+    match a.data_type() {
+        DataType::Binary => Some(a.as_binary::<i32>().value(row)),
+        DataType::LargeBinary => Some(a.as_binary::<i64>().value(row)),
+        DataType::BinaryView => Some(a.as_binary_view().value(row)),
+        DataType::FixedSizeBinary(_) => Some(a.as_fixed_size_binary().value(row)),
         DataType::Dictionary(k, _) => {
-            let (values, key) = match k.as_ref() {
-                DataType::Int8 => {
-                    let d = a.as_dictionary::<Int8Type>();
-                    (d.values().as_ref(), usize::try_from(d.keys().value(row)).ok()?)
-                }
-                DataType::Int16 => {
-                    let d = a.as_dictionary::<Int16Type>();
-                    (d.values().as_ref(), usize::try_from(d.keys().value(row)).ok()?)
-                }
-                DataType::Int32 => {
-                    let d = a.as_dictionary::<Int32Type>();
-                    (d.values().as_ref(), usize::try_from(d.keys().value(row)).ok()?)
-                }
-                DataType::Int64 => {
-                    let d = a.as_dictionary::<Int64Type>();
-                    (d.values().as_ref(), usize::try_from(d.keys().value(row)).ok()?)
-                }
-                DataType::UInt8 => {
-                    let d = a.as_dictionary::<UInt8Type>();
-                    (d.values().as_ref(), usize::from(d.keys().value(row)))
-                }
-                DataType::UInt16 => {
-                    let d = a.as_dictionary::<UInt16Type>();
-                    (d.values().as_ref(), usize::from(d.keys().value(row)))
-                }
-                DataType::UInt32 => {
-                    let d = a.as_dictionary::<UInt32Type>();
-                    (d.values().as_ref(), usize::try_from(d.keys().value(row)).ok()?)
-                }
-                DataType::UInt64 => {
-                    let d = a.as_dictionary::<UInt64Type>();
-                    (d.values().as_ref(), usize::try_from(d.keys().value(row)).ok()?)
-                }
-                _ => return None,
-            };
-            return blob(values, key);
+            let (values, key) = dict_entry(a, k, row)?;
+            blob(values, key)
         }
-        _ => return None,
-    })
+        _ => None,
+    }
+}
+
+fn float_scalar(a: &dyn Array, row: usize) -> Option<f64> {
+    if row >= a.len() || a.is_null(row) {
+        return None;
+    }
+    match a.data_type() {
+        DataType::Float64 => Some(a.as_primitive::<Float64Type>().value(row)),
+        DataType::Float32 => Some(f64::from(a.as_primitive::<Float32Type>().value(row))),
+        DataType::Float16 => Some(f64::from(a.as_primitive::<Float16Type>().value(row))),
+        DataType::Dictionary(k, _) => {
+            let (values, key) = dict_entry(a, k, row)?;
+            float_scalar(values, key)
+        }
+        _ => None,
+    }
 }
 
 pub(crate) fn value(a: &dyn Array, row: usize, t: FieldType) -> FieldValue {
@@ -1276,6 +1315,20 @@ pub(crate) fn value(a: &dyn Array, row: usize, t: FieldType) -> FieldValue {
     }
     if t == FieldType::Blob {
         return blob(a, row).map_or(FieldValue::Null, |b| FieldValue::Blob(b.to_vec()));
+    }
+    if t == FieldType::Float {
+        // Match GDAL 3.13.3 for scalar ±Inf (non-null real attributes); map NaN to Null.
+        // Unlike `list_value()`, which encodes lists as JSON and therefore maps all non-finite
+        // elements to JSON `null`, scalar `FieldValue::Float` preserves finite and infinite f64s.
+        if let Some(x) = float_scalar(a, row) {
+            return if x.is_nan() { FieldValue::Null } else { FieldValue::Float(x) };
+        }
+        if matches!(
+            a.data_type(),
+            DataType::Dictionary(_, v) if matches!(v.as_ref(), DataType::Float16 | DataType::Float32 | DataType::Float64)
+        ) {
+            return FieldValue::Null;
+        }
     }
     let v = json_value(a, row);
     match (t, v) {
