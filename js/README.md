@@ -440,8 +440,8 @@ buffers and serialized cutline/alpha/geolocation warps are unsupported.
 `Dataset.toBytes` also accept `promoteTo3d: true`, which takes 2D CRSs' heights as ellipsoidal
 heights (GDAL's `PromoteTo3D`). Vector conversions transform existing Z values
 and preserve 2D geometries as 2D. Read diagnostics
-with `takeWarnings()` after an operation. `warp` also accepts `kernelVersion: "3.13"`
-for GDAL 3.13 kernel arithmetic; `"3.12"` remains the default. Sampling uses
+with `takeWarnings()` after an operation. `warp` follows GDAL 3.13's
+kernel arithmetic by default and accepts `kernelVersion: "3.12"` for GDAL 3.12's. Sampling uses
 grid-invariant coordinates and local footprints by default, so aligned output tiles
 retain whole-grid values. Set `gridInvariant: false` to reproduce GDAL's
 chunk-dependent sampling instead. A geographic source covering one turn of longitude

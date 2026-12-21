@@ -322,13 +322,13 @@ interleaving and NONE, LZW, DEFLATE, PACKBITS or ZSTD compression. Packed sample
 `PREDICTOR=1` when compression uses a predictor; NONE ignores it. GDAL emits an
 ignored-option warning for NONE, while Terrio retains its existing quiet behavior.
 Signed, floating-point and complex `NBITS` requests are refused.
-With GDAL 3.13 compatibility selected, unscaled CUBIC/cubic-spline/Lanczos translation
+With GDAL 3.13 compatibility, the default, unscaled CUBIC/cubic-spline/Lanczos translation
 to Byte/UInt16/UInt32 output respects the source packed domain, consistently for
 eager and lazy reads. Signed/floating outputs and scaled
 work retain their interpolation range before final conversion, as in GDAL 3.13.3.
 Type-changing translations also retain interpolation precision for unpacked sources
-before the final output conversion in that mode. With the default GDAL 3.12
-compatibility mode, resampled values first round and clamp to the source type,
+before the final output conversion in that mode. With GDAL 3.12
+compatibility selected, resampled values first round and clamp to the source type,
 then scale or convert the result; convolution kernels also respect the stored
 bit width. SUM retains its widened accumulation in both modes. Select the reference
 version with `TERRIO_GDAL_COMPAT=3.12` or `3.13`.

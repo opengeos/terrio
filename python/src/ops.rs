@@ -1741,7 +1741,7 @@ impl WarpCallbackError {
 ///     wo: Warp options, as `gdalwarp -wo`: `SOURCE_EXTRA` and `SAMPLE_STEPS` (`ALL`); others
 ///         are ignored.
 ///     kernel_version: The GDAL release whose bilinear/cubic resampling to reproduce, "3.12" or
-///         "3.13". By default the `TERRIO_GDAL_COMPAT` option's, else "3.12".
+///         "3.13". By default the `TERRIO_GDAL_COMPAT` option's, else "3.13".
 ///     grid_invariant: Keep values independent of tiles/windows (default). False selects
 ///         GDAL's chunk-dependent sampling. None follows TERRIO_WARP_GRID.
 ///     periodic_longitude: Wrap interpolation across the stored edge of a geographic source
@@ -2328,7 +2328,7 @@ fn _window_converts(src: &str, work: &str) -> bool {
 ///         (positions in `src_crs`, WGS 84 as GDAL has it), with the RPC transformer's
 ///         `rpc_options` (`RPC_HEIGHT`, `RPC_DEM`...).
 ///     kernel_version: The GDAL release whose bilinear/cubic resampling to reproduce, "3.12" or
-///         "3.13". By default the `TERRIO_GDAL_COMPAT` option's, else "3.12".
+///         "3.13". By default the `TERRIO_GDAL_COMPAT` option's, else "3.13".
 ///     grid_invariant: Keep values independent of tiles/windows (default). False selects
 ///         GDAL's chunk-dependent sampling. None follows TERRIO_WARP_GRID.
 ///     periodic_longitude: Wrap interpolation across the stored edge of a geographic source
