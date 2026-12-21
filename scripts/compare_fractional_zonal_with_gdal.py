@@ -246,7 +246,8 @@ def main():
             if name.startswith("nlcd"):
                 ds = gdal.Open(str(value))  # held: its band is freed with it
                 pixels, nodata = ds.ReadAsArray().ravel(), ds.GetRasterBand(1).GetNoDataValue()
-                present, counts = np.unique(pixels[pixels != nodata] if nodata is not None else pixels, return_counts=True)
+                valid = np.isfinite(pixels) & (pixels != nodata if nodata is not None else True)
+                present, counts = np.unique(pixels[valid], return_counts=True)
                 ds = None
                 classes = [int(v) for v in present[np.argsort(-counts)[:4]]] + [int(present.max()) + 1]
             for kind in ["coverage", "positive", "nodata"]:

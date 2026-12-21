@@ -323,6 +323,8 @@ to float32 rounding (1.5e-8 on NLCD). Mask the pixels that are not valid, non-fi
 included, or `lc == cat` counts them as 0:
 
 ```python
+import numpy as np
+
 classes = [11, 21, 41, 42]  # or np.unique of the map
 cat = xr.DataArray(classes, dims="category", coords={"category": classes})
 nodata = lc.terrio.nodata
