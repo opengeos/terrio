@@ -5024,8 +5024,8 @@ def suite_raster_clip(ctx):
                   "templates. Size, geotransform, CRS, band count, data type, nodata, mask flags and masks, and "
                   "every pixel are exact. Both refusing is an expected rejection. Not compared, with the "
                   "differing pixels counted: an all-touched edge through pixel corners, a cutline in another CRS "
-                  "(terrio's warp does not densify it as GDALWARP_DENSIFY_CUTLINE does), and the internal mask "
-                  "that terrio's raster does not carry.")
+                  "(terrio's warp does not densify it as GDALWARP_DENSIFY_CUTLINE does), and the dataset mask "
+                  "of a source clipped by a polygon, which terrio applies and GDAL's cutline warp ignores.")
     if missing_modules("osgeo", "numpy") or not shutil.which("gdal") or run(["gdal", "raster", "clip", "--help"])[0] != 0:
         suite.skipped = "needs GDAL 3.13 with the raster clip command and numpy"
         return suite
@@ -5040,8 +5040,8 @@ def suite_raster_clip(ctx):
     except (ValueError, TypeError) as error:
         suite.error = str(error) + ": " + tail(err or out)
         return suite
-    if len(rows) != 37:
-        suite.error = f"expected {37} raster clip comparisons, got {len(rows)}"
+    if len(rows) != 39:
+        suite.error = f"expected {39} raster clip comparisons, got {len(rows)}"
     statuses = {"identical": IDENTICAL, "expected rejection": EXPECTED_REJECTION, "not compared": NOT_COMPARED}
     for row in rows:
         suite.cases.append(Case("raster-clip", row["name"], statuses.get(row["status"], DIFFERS), row.get("detail", "")))

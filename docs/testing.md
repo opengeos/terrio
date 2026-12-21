@@ -4094,9 +4094,12 @@ polygon edge through pixel corners (1 of 357 pixels; GDAL's warp-cutline path
 keeps 183, terrio 182); a cutline in another CRS, which terrio does not densify
 before reprojecting as GDAL 3.13.3 does (`GDALWARP_DENSIFY_CUTLINE=YES`;
 155 of 2,708,073 pixels, and 310 of 5,416,146 with `--add-alpha`); and the
-internal mask of a source, which terrio's raster does not carry (82 of 570
-pixels masked in GDAL, with equal pixel values). The reference run has 37
-cases: 28 identical, 5 expected rejections, 4 not compared, 0 differ. The script needs `osgeo` and `numpy`, not `shapely`.
+dataset mask of a source clipped by a polygon, which terrio applies (as
+`terrio warp` does) and GDAL 3.13.3's cutline warp ignores, leaving the hidden
+pixels' values and reading them as valid (25 of 357 pixels, all empty in terrio;
+50 of 714 with `--add-alpha`). A bbox clip of a masked source keeps the window's
+mask and is compared exactly. The reference run has 39 cases: 28 identical, 5
+expected rejections, 6 not compared, 0 differ. The script needs `osgeo` and `numpy`, not `shapely`.
 
 ## Separate-file raster tiles (#289)
 

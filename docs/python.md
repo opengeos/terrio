@@ -995,7 +995,9 @@ in `bbox_crs`), or a polygon (`geometry`, in `geometry_crs`, or the areal featur
 A bounding box, or any region with `only_bbox=True`, keeps the window it covers; another polygon
 keeps the pixels it touches and sets the rest to nodata (0 without one), or to 0 in a new alpha
 band with `add_alpha=True`. A region reaching beyond the raster is an error unless
-`allow_bbox_outside_source=True`. `warp(cutline_all_touched=True)` masks with the same
+`allow_bbox_outside_source=True`. A source path with a dataset mask keeps the window's mask in a
+GeoTIFF or COG `dst` and raises for another format or without `dst`; a polygon clip applies the mask
+(a `Raster` object's mask is not read). `warp(cutline_all_touched=True)` masks with the same
 all-touched rule.
 
 ## Analysis and topology

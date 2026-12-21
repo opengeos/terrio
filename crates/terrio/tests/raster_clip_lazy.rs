@@ -77,7 +77,8 @@ fn small_bbox_clip_of_a_remote_tiled_geotiff_fetches_a_fraction_of_the_file() {
     };
     let before = terrio::http::fetch_stats();
     let mut remote = terrio::open_raster_lazy(&url).unwrap();
-    let got = clip_lazy(&mut remote, &c).unwrap();
+    let (got, mask) = clip_lazy(&mut remote, &c).unwrap();
+    assert!(mask.is_none());
     let after = terrio::http::fetch_stats();
     let (bytes_fetched, requests) = (after.bytes - before.bytes, after.requests - before.requests);
     println!("file {len} bytes; clip_lazy fetched {bytes_fetched} bytes in {requests} requests");

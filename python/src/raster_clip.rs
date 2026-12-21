@@ -1,10 +1,11 @@
 //! `clip_raster`: GDAL's `gdal raster clip`.
 
 use crate::invalid;
-use crate::ops::{finish_raster, input_raster, raster_path, srs};
+use crate::ops::{input_raster, keep_py_source_mask, raster_path, srs};
 use crate::raster::PyRaster;
 use crate::vector_geom::clip_region;
 use pyo3::prelude::*;
+use terrio::formats::RasterDriver;
 use terrio::ops::raster_clip::{ClipExtent, RasterClipOptions, clip, clip_lazy};
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -17,9 +18,15 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 /// A bounding box, or a polygon with `only_bbox`, keeps the window it covers. Any other polygon
 /// keeps the pixels it touches and sets the rest to nodata (0 when the raster has none).
 ///
+/// A source path with a dataset mask (an internal mask or a `.msk` sidecar) is handled as
+/// `terrio.convert` handles it. A bounding-box clip keeps the mask of the window it covers, in a
+/// GeoTIFF or COG `dst`; a `Raster` cannot carry it, so without `dst` this raises, and any other
+/// format raises. A polygon clip applies the mask: masked pixels become nodata (alpha 0 with
+/// `add_alpha`). The mask of a `Raster` object is not read; pass its path.
+///
 /// Args:
 ///     src: The raster: a path or a `Raster`.
-///     dst: Also write the result to this path.
+///     dst: Also write the result to this path. GeoTIFF or COG when the source has a mask to keep.
 ///     bbox: `(xmin, ymin, xmax, ymax)`, in `bbox_crs` or the raster's CRS.
 ///     bbox_crs: The CRS of `bbox`.
 ///     geometry: A polygon or multipolygon: WKT or GeoJSON text, a GeoJSON mapping or a Shapely
@@ -89,10 +96,24 @@ fn clip_raster(
         None => ClipExtent::Region(region),
     };
     let o = RasterClipOptions { extent, only_bbox, allow_outside: allow_bbox_outside_source, add_alpha };
-    let out = crate::with_warnings(py, || match (&path, &ds) {
+    let (out, mask) = crate::with_warnings(py, || match (&path, &ds) {
         (Some(p), _) => clip_lazy(&mut terrio::open_raster_lazy(p)?, &o),
-        (None, Some(ds)) => clip(ds, &o),
+        (None, Some(ds)) => Ok((clip(ds, &o)?, None)),
         (None, None) => unreachable!(),
     })?;
-    finish_raster(py, out, dst, format, compress, tile_size, bigtiff, options)
+    // As `terrio.convert` and the CLI: a mask is never dropped silently.
+    if mask.is_some() {
+        let Some(dst) = dst else {
+            return Err(invalid("the source has a dataset mask that a Raster cannot hold; pass dst, a GeoTIFF or COG"));
+        };
+        let mut write = crate::raster::write_options_with_creation(format, compress, tile_size, bigtiff, options)?;
+        if !matches!(write.driver.or_else(|| RasterDriver::for_extension(dst)), Some(RasterDriver::GTiff | RasterDriver::Cog)) {
+            return Err(invalid("this output format does not preserve dataset masks; write GeoTIFF or COG"));
+        }
+        write.mask = mask;
+        keep_py_source_mask(&mut write, dst, &[src]);
+        crate::with_warnings(py, || terrio::write_raster_dataset(&out, dst, &write))?;
+        return Ok(PyRaster::from_dataset(out));
+    }
+    crate::ops::finish_raster(py, out, dst, format, compress, tile_size, bigtiff, options)
 }

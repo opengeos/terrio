@@ -3646,7 +3646,10 @@ become nodata (0 when the raster has none). `--add-alpha` adds an alpha band tha
 outside the polygon. A region reaching beyond the raster is an error unless
 `--allow-bbox-outside-source`. Bottom-up and rotated rasters are not supported. When a
 polygon edge passes exactly through a pixel corner, the pixels kept can differ from
-GDAL's by one or two.
+GDAL's by one or two. A source with a dataset mask keeps the window's mask in a GeoTIFF
+or COG output and is refused for any other format (as `convert`); a polygon clip
+applies the mask instead (masked pixels become nodata or alpha 0), which GDAL's
+cutline warp does not.
 
 ## Vector clipping
 

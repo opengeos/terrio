@@ -5,7 +5,7 @@
 //! clip, as `gdal raster clip --bbox` computes it.
 
 use super::translate::{TranslateOptions, translate};
-use super::warp::{AlphaBand, Cutline, Polygons, WarpOptions, warp};
+use super::warp::{AlphaBand, Cutline, Polygons, WarpOptions, WarpSource, WarpSourceInfo, warp, warp_sources};
 use crate::crs::{SpatialRef, Transformer};
 use crate::vector::{Geometry, Layer};
 use crate::{Error, LazyRaster, RasterDataset, Result, Window, WindowOptions};
@@ -122,16 +122,21 @@ pub struct RasterClipOptions {
 pub fn clip(ds: &RasterDataset, o: &RasterClipOptions) -> Result<RasterDataset> {
     let plan = Plan::new(&ds.geo_transform(), ds.crs(), o)?;
     plan.check_inside(&ds.raster.extent(), ds.raster.cols, ds.raster.rows, o)?;
-    plan.run(ds, o)
+    plan.run(ds, o, None)
 }
 
 /// [`clip`] of a raster read by window: only the pixels the clip needs are read, and the result
-/// is that of [`clip`] on the whole raster.
+/// is that of [`clip`] on the whole raster, plus the source's dataset mask.
+///
+/// A rectangle clip returns the mask of the result's grid (255 valid, 0 invalid, row by row;
+/// pixels outside the source, when `allow_outside` pads, are 0), or `None` when the source has
+/// none. A polygon or `add_alpha` clip applies the mask as `gdalwarp` does: masked source pixels
+/// become nodata, or alpha 0, and the mask returned is `None`.
 ///
 /// # Errors
 ///
 /// As [`clip`], plus any error of reading the window.
-pub fn clip_lazy(src: &mut LazyRaster, o: &RasterClipOptions) -> Result<RasterDataset> {
+pub fn clip_lazy(src: &mut LazyRaster, o: &RasterClipOptions) -> Result<(RasterDataset, Option<Vec<u8>>)> {
     let h = src.header();
     let (cols, rows) = (h.raster.cols, h.raster.rows);
     let gt = h.geo_transform();
@@ -151,14 +156,66 @@ pub fn clip_lazy(src: &mut LazyRaster, o: &RasterClipOptions) -> Result<RasterDa
     let window =
         Window { x: x0, y: y0, width: ((x1 as usize).saturating_sub(x0)).max(1), height: ((y1 as usize).saturating_sub(y0)).max(1) };
     let ds = src.read_window(window, &WindowOptions::default())?;
-    let mut out = plan.run(&ds, o)?;
+    let rect = plan.rect && !o.add_alpha;
+    let window_mask = if rect { None } else { src.read_mask(window, None)? };
+    let mut out = plan.run(&ds, o, window_mask)?;
     // The result sits whole pixels from the window; place it whole pixels from the source's origin,
     // as GDAL does (`origin + offset * size`), not by adding the window's rounded origin.
     let (w, mut r) = (ds.geo_transform(), out.geo_transform());
     r[0] = gt[0] + (x0 as f64 + ((r[0] - w[0]) / gt[1]).round()) * gt[1];
     r[3] = gt[3] + (y0 as f64 + ((r[3] - w[3]) / gt[5]).round()) * gt[5];
     out.set_geo_transform(r);
-    Ok(out)
+    let mask = if rect && LazyRaster::has_mask(src) { Some(result_mask(src, &out, cols, rows)?) } else { None };
+    Ok((out, mask))
+}
+
+/// The source's mask over the grid of `out`, a window of the source possibly reaching past it:
+/// 255 or 0 from the source, 0 outside it.
+fn result_mask(src: &mut LazyRaster, out: &RasterDataset, cols: usize, rows: usize) -> Result<Vec<u8>> {
+    let (gt, r) = (src.header().geo_transform(), out.geo_transform());
+    let (w, h) = (out.raster.cols as i64, out.raster.rows as i64);
+    let (c0, r0) = (((r[0] - gt[0]) / gt[1]).round() as i64, ((r[3] - gt[3]) / gt[5]).round() as i64);
+    let (x0, y0, x1, y1) = (c0.max(0), r0.max(0), (c0 + w).min(cols as i64), (r0 + h).min(rows as i64));
+    let mut mask = vec![0u8; (w * h) as usize];
+    if x1 > x0 && y1 > y0 {
+        let win = Window::new(x0 as usize, y0 as usize, (x1 - x0) as usize, (y1 - y0) as usize);
+        let inner = src.read_mask(win, None)?.ok_or_else(|| Error::InvalidData("the source's mask vanished".into()))?;
+        for (i, row) in inner.chunks((x1 - x0) as usize).enumerate() {
+            let at = ((y0 - r0) as usize + i) * w as usize + (x0 - c0) as usize;
+            mask[at..at + row.len()].copy_from_slice(row);
+        }
+    }
+    Ok(mask)
+}
+
+/// A window already read, with its dataset mask, as a warp source: the warp applies the mask
+/// without reading the rest of the source.
+struct MaskedWindow<'a> {
+    ds: &'a RasterDataset,
+    mask: Vec<u8>,
+}
+
+impl WarpSource for MaskedWindow<'_> {
+    fn info(&mut self) -> Result<WarpSourceInfo> {
+        Ok(WarpSourceInfo { raster: self.ds.clone(), overviews: Vec::new() })
+    }
+    fn has_mask(&mut self) -> Result<bool> {
+        Ok(true)
+    }
+    fn read_mask(&mut self, window: Window, _overview: Option<usize>) -> Result<Option<Vec<u8>>> {
+        let cols = self.ds.raster.cols;
+        let mut out = Vec::with_capacity(window.width * window.height);
+        for row in window.y..window.y + window.height {
+            out.extend_from_slice(&self.mask[row * cols + window.x..row * cols + window.x + window.width]);
+        }
+        Ok(Some(out))
+    }
+    fn read_window(&mut self, window: Window, _options: &WindowOptions) -> Result<RasterDataset> {
+        if window != Window::full(self.ds.raster.cols, self.ds.raster.rows) {
+            return Err(Error::Unsupported("a masked clip window is read whole".into()));
+        }
+        Ok(self.ds.clone())
+    }
 }
 
 /// What a clip keeps, worked out from the geotransform and CRS alone.
@@ -231,7 +288,7 @@ impl Plan {
         Ok(())
     }
 
-    fn run(self, ds: &RasterDataset, o: &RasterClipOptions) -> Result<RasterDataset> {
+    fn run(self, ds: &RasterDataset, o: &RasterClipOptions, mask: Option<Vec<u8>>) -> Result<RasterDataset> {
         let Plan { polygons, crs, env, src_env, rect, .. } = self;
         if rect && !o.add_alpha {
             let t = TranslateOptions { proj_win: Some((env.0, env.3, env.2, env.1)), proj_win_srs: crs, ..Default::default() };
@@ -254,7 +311,10 @@ impl Plan {
             dst_alpha: if o.add_alpha { AlphaBand::Last } else { AlphaBand::Auto },
             ..Default::default()
         };
-        warp(&[ds], &w)
+        match mask {
+            Some(mask) => warp_sources(&mut [&mut MaskedWindow { ds, mask }], &w),
+            None => warp(&[ds], &w),
+        }
     }
 }
 
@@ -658,7 +718,7 @@ mod tests {
         for i in 0..40 {
             let (dx, dy) = (f64::from(i) * 0.0051, f64::from(i) * 0.0029);
             let bbox = [-105.7 + dx, 39.7 + dy, -105.6 + dx, 39.8 + dy];
-            let out = super::clip_lazy(&mut lazy, &opts(ClipExtent::Bbox(bbox, None))).unwrap();
+            let (out, _) = super::clip_lazy(&mut lazy, &opts(ClipExtent::Bbox(bbox, None))).unwrap();
             let o = out.geo_transform();
             let (col, row) = (((o[0] - gt[0]) / gt[1]).round(), ((o[3] - gt[3]) / gt[5]).round());
             assert_eq!((o[0], o[3]), (gt[0] + col * gt[1], gt[3] + row * gt[5]), "bbox {bbox:?}");
@@ -706,7 +766,15 @@ mod tests {
                 let (a, b) = (clip(&whole, o), super::clip_lazy(&mut lazy, o));
                 let what = format!("{name} mask={with_mask}");
                 match (a, b) {
-                    (Ok(a), Ok(b)) => same(&a, &b, &what),
+                    // A masked source is applied by the polygon and alpha paths, which differ from `clip`
+                    // (see `clip_lazy_applies_the_source_mask_to_a_polygon_clip`).
+                    (Ok(a), Ok((b, _))) if with_mask && (name.contains("alpha") || name.starts_with("mask_")) => {
+                        assert_eq!((a.raster.cols, a.raster.rows), (b.raster.cols, b.raster.rows), "{what}");
+                    }
+                    (Ok(a), Ok((b, mask))) => {
+                        same(&a, &b, &what);
+                        assert_eq!(mask.is_some(), with_mask && !name.contains("alpha"), "{what}");
+                    }
                     // A window missing the raster is refused by translate with the window's coordinates,
                     // which are those of the one pixel read.
                     (Err(Error::InvalidArgument(a)), Err(Error::InvalidArgument(b))) => {
@@ -715,6 +783,63 @@ mod tests {
                     (a, b) => panic!("{what}: {:?} vs {:?}", a.map(|_| ()), b.map(|_| ())),
                 }
             }
+        }
+    }
+
+    /// Pixel `(col, row)` of `tiff(true)` is valid unless its index is a multiple of 7.
+    fn valid(col: i64, row: i64) -> u8 {
+        if (0..40).contains(&col) && (0..30).contains(&row) && (row * 40 + col) % 7 != 0 { 255 } else { 0 }
+    }
+
+    #[test]
+    fn clip_lazy_returns_the_window_mask_with_the_outside_masked() {
+        let mut lazy = crate::memory::open_raster_lazy_bytes(tiff(true), "a.tif").unwrap();
+        // Columns 5..25, rows 10..28 of the source.
+        let (ds, mask) = super::clip_lazy(&mut lazy, &opts(ClipExtent::Bbox([500050.0, 4439720.0, 500250.0, 4439900.0], None))).unwrap();
+        assert_eq!((ds.raster.cols, ds.raster.rows), (20, 18));
+        let want: Vec<u8> = (10..28).flat_map(|r| (5..25).map(move |c| valid(c, r))).collect();
+        assert_eq!(mask.unwrap(), want);
+        // Columns -5..15: the five columns outside the source are masked.
+        let o = RasterClipOptions { allow_outside: true, ..opts(ClipExtent::Bbox([499950.0, 4439720.0, 500150.0, 4439900.0], None)) };
+        let (ds, mask) = super::clip_lazy(&mut lazy, &o).unwrap();
+        assert_eq!((ds.raster.cols, ds.raster.rows), (20, 18));
+        let want: Vec<u8> = (10..28).flat_map(|r| (-5..15).map(move |c| valid(c, r))).collect();
+        assert_eq!(mask.unwrap(), want);
+        let mut plain = crate::memory::open_raster_lazy_bytes(tiff(false), "a.tif").unwrap();
+        assert!(super::clip_lazy(&mut plain, &o).unwrap().1.is_none());
+    }
+
+    #[test]
+    fn clip_lazy_applies_the_source_mask_to_a_polygon_clip() {
+        for add_alpha in [false, true] {
+            let o = RasterClipOptions { add_alpha, ..opts(region(TRIANGLE_UTM, 32613)) };
+            let mut masked = crate::memory::open_raster_lazy_bytes(tiff(true), "a.tif").unwrap();
+            let mut plain = crate::memory::open_raster_lazy_bytes(tiff(false), "a.tif").unwrap();
+            let ((m, none), (p, _)) = (super::clip_lazy(&mut masked, &o).unwrap(), super::clip_lazy(&mut plain, &o).unwrap());
+            assert!(none.is_none());
+            assert_eq!((m.raster.cols, m.raster.rows, m.geo_transform()), (p.raster.cols, p.raster.rows, p.geo_transform()));
+            let (cols, rows) = (m.raster.cols, m.raster.rows);
+            let gt = m.geo_transform();
+            let (c0, r0) = (((gt[0] - 500000.0) / 10.0).round() as i64, ((4440000.0 - gt[3]) / 10.0).round() as i64);
+            let (mv, pv) = (m.raster.data.to_f64_vec(), p.raster.data.to_f64_vec());
+            let plane = cols * rows;
+            let mut hidden = 0;
+            for r in 0..rows {
+                for c in 0..cols {
+                    let i = r * cols + c;
+                    let kept = if add_alpha { pv[plane + i] != 0.0 } else { pv[i] != 255.0 };
+                    let src_valid = valid(c as i64 + c0, r as i64 + r0) != 0;
+                    let (m_valid, same_px) =
+                        if add_alpha { (mv[plane + i] != 0.0, mv[i] == pv[i]) } else { (mv[i] != 255.0, mv[i] == pv[i]) };
+                    assert_eq!(m_valid, kept && src_valid, "alpha={add_alpha} ({c}, {r})");
+                    if m_valid {
+                        assert!(same_px, "alpha={add_alpha} ({c}, {r})");
+                    } else if kept {
+                        hidden += 1;
+                    }
+                }
+            }
+            assert!(hidden > 0, "the mask hides some pixels the polygon keeps");
         }
     }
 }

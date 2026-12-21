@@ -149,3 +149,60 @@ def test_path_src_clips_like_the_raster(src, tmp_path):
     out = terrio.clip_raster(path, geometry=TRIANGLE_UTM)
     assert summary(out) == (21, 17, 1, (500050.0, 4439930.0), 183, 61904)
     assert summary(out) == summary(terrio.clip_raster(src, geometry=TRIANGLE_UTM))
+
+
+@pytest.fixture
+def masked_path(tmp_path):
+    """A 64x64 GeoTIFF with an internal mask: the left 10 columns and a block are invalid."""
+    import terrio.rio as rio
+    from terrio.rio.transform import from_origin
+
+    mask = np.full((64, 64), 255, "uint8")
+    mask[:, :10] = 0
+    mask[20:30, 15:50] = 0
+    path = str(tmp_path / "masked.tif")
+    pixels = (np.arange(4096) % 200 + 1).astype("uint8").reshape(1, 64, 64)
+    with rio.open(
+        path, "w", driver="GTiff", width=64, height=64, count=1, dtype="uint8", crs="EPSG:32631",
+        transform=from_origin(500000, 4500000, 10, 10), tiled=True, blockxsize=16, blockysize=16,
+    ) as dst:  # fmt: skip
+        dst.write(pixels)
+        dst.write_mask(mask)
+    return path, pixels[0], mask
+
+
+BBOX = (500050.0, 4499700.0, 500250.0, 4499900.0)  # columns 5..25, rows 10..30
+
+
+def test_bbox_clip_of_a_masked_source_keeps_the_window_mask_in_a_geotiff(masked_path, tmp_path):
+    import terrio.rio as rio
+
+    path, pixels, mask = masked_path
+    out = str(tmp_path / "out.tif")
+    terrio.clip_raster(path, out, bbox=BBOX)
+    with rio.open(out) as d:
+        assert np.array_equal(d.read(1), pixels[10:30, 5:25])
+        assert np.array_equal(d.read_masks(1), mask[10:30, 5:25])
+
+
+def test_bbox_clip_of_a_masked_source_refuses_a_format_without_masks_and_a_raster(
+    masked_path, tmp_path
+):
+    path, _, _ = masked_path
+    with pytest.raises(Exception, match="does not preserve dataset masks; write GeoTIFF or COG"):
+        terrio.clip_raster(path, str(tmp_path / "out.png"), bbox=BBOX)
+    assert not (tmp_path / "out.png").exists()
+    with pytest.raises(Exception, match="pass dst"):
+        terrio.clip_raster(path, bbox=BBOX)
+
+
+def test_polygon_clip_of_a_masked_source_makes_the_masked_pixels_nodata(masked_path):
+    path, pixels, mask = masked_path
+    # A triangle (an axis-aligned rectangle would be a bbox clip) over columns 0..30, rows 10..40.
+    tri = "POLYGON((500000 4499600,500300 4499600,500000 4499900,500000 4499600))"
+    out = terrio.clip_raster(path, geometry=tri, geometry_crs="EPSG:32631")
+    got = out.read(1)
+    assert got.shape == (30, 30)
+    sub = mask[10:40, 0:30] == 0
+    assert (got[sub] == 0).all()  # no nodata value: 0
+    assert (got[~sub] != 0).any()

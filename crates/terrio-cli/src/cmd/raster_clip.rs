@@ -6,6 +6,7 @@
 //! `terrio raster-clip`.
 use super::rasterout::{OutputArgs, open_lazy};
 use terrio::crs::SpatialRef;
+use terrio::formats::RasterDriver;
 use terrio::ops::raster_clip::{ClipExtent, RasterClipOptions, clip_lazy};
 use terrio::ops::vector_clip::{ClipRegion, ClipTemplateOptions};
 use terrio::{Error, Result};
@@ -69,5 +70,15 @@ pub fn run(a: Args) -> Result<()> {
     let o = RasterClipOptions { extent, only_bbox: a.only_bbox, allow_outside: a.allow_bbox_outside_source, add_alpha: a.add_alpha };
     let mut sources = vec![a.input.as_str()];
     sources.extend(a.like.as_deref());
-    a.out.write_from(&clip_lazy(&mut open_lazy(&a.input)?, &o)?, &a.output, &sources)
+    let (ds, mask) = clip_lazy(&mut open_lazy(&a.input)?, &o)?;
+    let mut options = a.out.options()?;
+    // As `terrio convert`: only a GeoTIFF or a COG keeps a dataset mask, and nothing is written otherwise.
+    if mask.is_some()
+        && !matches!(options.driver.or_else(|| RasterDriver::for_extension(&a.output)), Some(RasterDriver::GTiff | RasterDriver::Cog))
+    {
+        return Err(Error::InvalidArgument("this output format does not preserve dataset masks; write GeoTIFF or COG".into()));
+    }
+    options.mask = mask;
+    options.keep_source_mask(&a.output, &sources);
+    terrio::write_raster_dataset(&ds, &a.output, &options)
 }

@@ -124,3 +124,45 @@ fn raster_clip_of_a_path_input_matches_gdal_values() {
     ok(d, &["raster-clip", "src.tif", "lazy.tif", "--geometry", TRIANGLE, "--geometry-crs", "EPSG:32613"]);
     assert_eq!(summary(&d.join("lazy.tif")), (21, 17, 1, (500050.0, 4439930.0), 183, 61904.0));
 }
+
+/// The source with an internal mask hiding every pixel whose index is a multiple of 7.
+fn masked_utm_source(dir: &Path) {
+    let cfg = RasterConfig {
+        cols: 40,
+        rows: 30,
+        x_min: 500000.0,
+        y_min: 4439700.0,
+        cell_size: 10.0,
+        cell_size_y: Some(10.0),
+        nodata: 255.0,
+        data_type: DataType::U8,
+        crs: terrio::raster::CrsInfo::from_epsg(32613),
+        ..Default::default()
+    };
+    let ds = RasterDataset::new(Raster::from_data(cfg, (0..1200).map(|i| (i % 200 + 1) as f64).collect()).unwrap(), true);
+    let mask = (0..1200).map(|i| u8::from(i % 7 != 0)).collect();
+    let o = RasterWriteOptions { mask: Some(mask), ..Default::default() };
+    terrio::write_raster_dataset(&ds, dir.join("masked.tif").to_str().unwrap(), &o).unwrap();
+}
+
+#[test]
+fn raster_clip_of_a_masked_source_keeps_the_window_mask_in_geotiff_and_refuses_png() {
+    let t = tempfile::tempdir().unwrap();
+    let d = t.path();
+    masked_utm_source(d);
+    // Columns 5..25, rows 10..28.
+    ok(d, &["raster-clip", "masked.tif", "out.tif", "--bbox", "500050,4439720,500250,4439900"]);
+    let mask =
+        terrio::open_raster_lazy(d.join("out.tif").to_str().unwrap()).unwrap().read_mask(terrio::Window::full(20, 18), None).unwrap();
+    let want: Vec<u8> = (10..28).flat_map(|r| (5..25).map(move |c| if (r * 40 + c) % 7 != 0 { 255 } else { 0 })).collect();
+    assert_eq!(mask.unwrap(), want);
+
+    let out = run(d, &["raster-clip", "masked.tif", "out.png", "--bbox", "500050,4439720,500250,4439900"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("this output format does not preserve dataset masks; write GeoTIFF or COG"));
+    assert!(!d.join("out.png").exists());
+
+    // A polygon clip applies the mask instead: masked pixels are nodata in any format.
+    ok(d, &["raster-clip", "masked.tif", "poly.png", "--geometry", TRIANGLE, "--geometry-crs", "EPSG:32613"]);
+    assert!(d.join("poly.png").exists());
+}

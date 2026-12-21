@@ -3,9 +3,10 @@
 Both programs clip the same inputs. For each case the output size, geotransform, CRS, band count, data type,
 nodata, mask flags and masks, and every pixel must be identical. Cases where both programs refuse are
 expected rejections. Three known differences are reported as "not compared" with their counted pixels:
-the all-touched mask on a polygon edge through pixel corners, the cutline that terrio does not densify before
-reprojecting it, and the internal mask of a source, which terrio's raster does not carry (differing pixels
-are counted only where GDAL's mask is 0).
+the all-touched mask on a polygon edge through pixel corners, the cutline that terrio does not densify
+before reprojecting it, and the dataset mask of a source clipped by a polygon: GDAL's cutline warp ignores
+it (the hidden pixels keep their values and read as valid), terrio applies it as `terrio warp` does, so the
+differing pixels are checked to be empty in terrio. A bbox clip keeps the window's mask and is compared exactly.
 
 Inputs: usgs_dem.tif and TN_Counties.geojson from DATA, plus synthetic rasters and templates written to a
 temporary directory.
@@ -93,7 +94,7 @@ def same_nodata(a, b):
 
 
 def compare(ref, out, known=None):
-    """-> (status, detail). `known` is None, 'corner' (all-touched corner pixels), 'densify' (undensified cutline) or 'mask' (dropped internal mask)."""
+    """-> (status, detail). `known` is None, 'corner' (all-touched corner pixels), 'densify' (undensified cutline) or 'mask' (the source's dataset mask applied by a polygon clip)."""
     g, t = read(ref), read(out)
     problems = []
     if g['size'] != t['size']:
@@ -111,21 +112,23 @@ def compare(ref, out, known=None):
     pixels = int(((g['data'] != t['data']) & ~(np.isnan(g['data'].astype(float)) & np.isnan(t['data'].astype(float)))).sum())
     flags = g['flags'] != t['flags']
     masks = int((g['mask'] != t['mask']).sum())
-    if known == 'mask' and (flags or masks):
-        # terrio keeps no internal mask: pixels differ only where GDAL's mask is 0.
-        hidden = (g['data'] != t['data']) & (g['mask'] == 0)
-        stray = int(((g['data'] != t['data']) & ~hidden).sum())
-        if stray:
-            return 'differs', f'{stray} pixels differ where GDAL\'s mask is valid'
-        return 'not compared', (f"known difference: terrio drops the internal mask; GDAL flags {g['flags']} vs "
-                                f"{t['flags']}, {int((g['mask'] == 0).sum())} of {g['mask'].size} masked in GDAL, "
-                                f"{int(hidden.sum())} pixel values differ there")
     if pixels or flags or masks:
         detail = f'{pixels} of {g["data"].size} pixels differ, mask flags GDAL {g["flags"]} terrio {t["flags"]}, {masks} mask values differ'
         if known == 'densify' and not flags:
             return 'not compared', (f"known difference: terrio's warp cutline is not densified before reprojection "
                                     f"(GDAL 3.13.3 GDALWARP_DENSIFY_CUTLINE=YES, gdalwarp_lib.cpp:5289-5345); "
                                     f"{pixels} of {g['data'].size} pixels differ, {masks} mask values differ")
+        if known == 'mask' and not flags:
+            # GDAL's cutline warp ignores a dataset mask; terrio applies it, as `terrio warp` does:
+            # differing pixels are only where terrio's result is empty (alpha 0, else nodata or 0).
+            bands = g['data'].shape[0]
+            empty = (t['data'][-1] == 0) if bands == 2 else (t['data'][0] == (t['nodata'][0] or 0))
+            hidden = ((g['data'] != t['data']) & empty).sum() if bands == 1 else ((g['data'][0] != t['data'][0]) & empty).sum() + ((g['data'][1] != t['data'][1]) & empty).sum()
+            if hidden != pixels:
+                return 'differs', f'{pixels - hidden} pixels differ where terrio is not empty; ' + detail
+            return 'not compared', (f"known difference: terrio applies the source's dataset mask to a polygon clip and "
+                                    f"GDAL's cutline warp ignores it; {pixels} of {g['data'].size} pixels differ, all "
+                                    f"empty in terrio, {masks} mask values differ")
         if known == 'corner' and not flags:
             valid = lambda d: int((d['mask'] != 0).sum())
             return 'not compared', (f'known difference: all-touched edge through pixel corners, {pixels} of '
@@ -224,8 +227,10 @@ def main():
         go('template of polygon, point and line mask', utm, ['--like', root / 'mixed.geojson'])
         go('raster template with nodata', utm, ['--like', utm])
         go('nodata source clipped by polygon', utm, ['--like', root / 'box_wgs.geojson'])
-        go('internal-mask source bbox', masked, ['--bbox', bbox], known='mask')
-        go('internal-mask source polygon mask', masked, ['--like', root / 'tri_utm.geojson'], known='mask')
+        go('internal-mask source bbox', masked, ['--bbox', bbox])
+        go('internal-mask source polygon mask same CRS', masked, ['--like', root / 'tri_utm.geojson'], known='mask')
+        go('internal-mask source polygon mask cross CRS', masked, ['--like', root / 'tri_wgs.geojson'], known='mask')
+        go('internal-mask source polygon mask with alpha', masked, ['--like', root / 'tri_utm.geojson', '--add-alpha'], known='mask')
         go('internal-mask source as raster template', utm, ['--like', masked])
 
         # --- orthographic raster; the polygon's east half is beyond the horizon ---
