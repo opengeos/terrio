@@ -861,7 +861,7 @@ pub(crate) fn download_without(
     skip: impl FnOnce(&mut crate::http::RangeReader) -> Result<std::ops::Range<u64>>,
 ) -> Result<LocalPath> {
     let remote = loc.remote().ok_or_else(|| Error::InvalidArgument("not a remote location".into()))?;
-    let temp = tempfile::Builder::new().prefix("terrio-").tempdir()?;
+    let temp = crate::config::temp_folder("terrio-")?;
     let mut name = download_file_name(&loc.file_name());
     if let Some(extension) = extension.filter(|e| extension_of(&name).as_deref() != Some(e)) {
         name = Path::new(&name).with_extension(extension).to_string_lossy().into_owned();
@@ -1367,7 +1367,7 @@ fn extract_from<R: Read + Seek>(
         ranges.push((start, start.saturating_add(packed).saturating_add(30 + name.len() as u64 + 1024).min(len)));
     }
     plan(ranges);
-    let temp = tempfile::Builder::new().prefix("terrio-").tempdir()?;
+    let temp = crate::config::temp_folder("terrio-")?;
     for &i in &selected {
         let mut e = zip.by_index(i)?;
         let path = temp.path().join(&paths[&i]);
@@ -1544,7 +1544,7 @@ impl Seek for SubfileReader {
 #[cfg(not(target_family = "wasm"))]
 fn extract_subfile(loc: &Location) -> Result<LocalPath> {
     let (base, offset, length) = loc.flatten_subfile()?;
-    let temp = tempfile::Builder::new().prefix("terrio-").tempdir()?;
+    let temp = crate::config::temp_folder("terrio-")?;
     let name = download_file_name(&base.file_name());
     let path = temp.path().join(&name);
     match base {
@@ -1927,7 +1927,7 @@ fn probe_from<R: Read + Seek>(reader: R, inner: Option<&str>, n: u64, with_copy:
     if copied.is_empty() || !single(&base) {
         return Ok(MemberProbe { file, copy: None });
     }
-    let temp = tempfile::Builder::new().prefix("terrio-").tempdir()?;
+    let temp = crate::config::temp_folder("terrio-")?;
     for (name, bytes) in &copied {
         let path = temp.path().join(name);
         if let Some(parent) = path.parent() {
