@@ -56,8 +56,9 @@ pub(crate) fn temp_dir() -> std::path::PathBuf {
     configured_temp_dir().unwrap_or_else(std::env::temp_dir)
 }
 
-/// A new temporary folder, named from `prefix`, in [`temp_dir`]: downloads and extracted members
-/// go there, not in the system's temporary directory when `TERRIO_TMPDIR` names another.
+/// A new temporary folder, named from `prefix`, in [`temp_dir`]: downloads, extracted members and
+/// bytes written through a file go there, not in the system's temporary directory when
+/// `TERRIO_TMPDIR` names another.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn temp_folder(prefix: &str) -> std::io::Result<tempfile::TempDir> {
     let dir = temp_dir();
