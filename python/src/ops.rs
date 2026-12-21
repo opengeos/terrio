@@ -2171,11 +2171,14 @@ fn mosaic(
         // Only the headers of the sources are read, not their pixels.
         let mut inputs = Vec::new();
         for item in raster_items(srcs)? {
-            let Some(path) = raster_path(&item)? else {
+            let Some(src_path) = raster_path(&item)? else {
                 return Err(invalid("a virtual mosaic references its sources: give them as paths"));
             };
-            let source = crate::with_warnings(py, || terrio::open_raster_lazy_or_whole(&path))?;
-            inputs.push((path, source.into_lazy().header()));
+            if same_existing_file(&src_path, path) {
+                return Err(invalid("a virtual mosaic cannot overwrite one of its sources"));
+            }
+            let source = crate::with_warnings(py, || terrio::open_raster_lazy_or_whole(&src_path))?;
+            inputs.push((src_path, source.into_lazy().header()));
         }
         py.detach_result(|| {
             let sources: Vec<MosaicSource> = inputs.iter().map(|(p, ds)| MosaicSource { path: p.clone(), ds }).collect();
@@ -2209,6 +2212,24 @@ fn mosaic(
         })
         .py()?;
     finish_raster_from(py, out, dst, format, compress, tile_size, bigtiff, options, &[srcs]).map(Some)
+}
+
+/// Whether two paths identify the same existing file (including symlinks and Unix hard links).
+fn same_existing_file(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(x), Ok(y)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return x.dev() == y.dev() && x.ino() == y.ino();
+        }
+    }
+    false
 }
 
 /// Whether `mosaic` and `translate` write `path` by strips, as their commands do, and return the
