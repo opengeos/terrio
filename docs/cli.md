@@ -1483,8 +1483,8 @@ approximation threshold 0.125, after one warmup and over three measured runs;
 other grids, kernels and storage can have different costs.
 
 GDAL 3.13 changed warp kernel scales and the bilinear/cubic downsampling threshold.
-`warp --kernel-version 3.13` selects that arithmetic; without the option, warp follows
-`TERRIO_GDAL_COMPAT` (`3.12` or `3.13`), else `3.12`. To reproduce the corresponding
+`warp --kernel-version 3.12` selects the earlier arithmetic; without the option, warp follows
+`TERRIO_GDAL_COMPAT` (`3.12` or `3.13`), else `3.13`. To reproduce the corresponding
 GDAL chunk-dependent sampling, also pass `--grid-invariant false`, or set
 `TERRIO_WARP_GRID=GDAL`. An explicit `--grid-invariant true` overrides that setting.
 Terrio's chunk-dependent source windows of kernels other than `sum` also reach a pole of the
@@ -1513,8 +1513,8 @@ Materialize output to preserve those choices across readers with different setti
 The native `TERRIO_WARP_GRID` selector accepts `GDAL` or `STABLE`, ignoring case;
 an unknown value records a warning and selects stable sampling.
 
-`TERRIO_GDAL_COMPAT=3.13` reproduces the other GDAL 3.13 behaviors terrio follows
-where releases differ:
+By default terrio also reproduces the other GDAL 3.13 behaviors where releases differ;
+`TERRIO_GDAL_COMPAT=3.12` selects GDAL 3.12's:
 
 - warp working types start from the source's type (an Int8 source stays Int8);
 - resampled reads and overviews give NaN pixels of masked floating-point chunks no weight;
