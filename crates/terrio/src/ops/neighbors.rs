@@ -320,7 +320,7 @@ pub(crate) fn filter(input: &[f32], width: usize, height: usize, k: &Kernel, nod
             k.size == 3
                 && (nodata.is_some() || {
                     let counts = sampled_counts(&pass);
-                    counts.nan * 32 <= counts.samples
+                    (counts.nan as u64) * 32 <= counts.samples as u64
                 })
         });
         let (src, ry, rx) = (pass.src, pass.ry, pass.rx);
@@ -692,7 +692,8 @@ fn uniform_positive_median_coef(pass: &Pass<'_>) -> Option<f64> {
 }
 
 avx2_rows! {
-    /// Vectorized 3x3 median over interior columns `1..width - 1` of row `y` (no nodata, no NaN).
+    /// Vectorized 3x3 median over interior columns `1..width - 1` of row `y`. Exact on windows
+    /// without nodata or NaN; the caller overwrites dirty windows via [`pixel_value`].
     /// Sorts each 3-pixel vertical column once (6 min/max ops), then combines adjacent sorted
     /// columns via `median3(max(mins), median3(mids), min(maxs))` (12 min/max ops = 18 ops/pixel).
     fn median3x3_row[](src: &[f32], width: usize, y: usize, c: f64, out: &mut [f32]) {
@@ -794,7 +795,7 @@ fn filter_median_tiled(pass: &Pass<'_>, c: f64) -> Option<Vec<f32>> {
     let counts = sampled_counts(pass);
     // Without nodata, tiles expected to hold two NaN or more; with nodata, sparse tiles.
     let tile = (TILE_W + k - 1) * (tile_h + k - 1);
-    if (pass.nodata.is_none() && counts.nan * tile > 2 * counts.samples)
+    if (pass.nodata.is_none() && (counts.nan as u64) * (tile as u64) > 2 * counts.samples as u64)
         || (pass.nodata.is_some() && sparse(counts.valid, counts.samples, k))
     {
         return None;
@@ -1975,6 +1976,30 @@ mod tests {
             let serial = crate::par::with_thread_limit(1, || filter(&src, w, h, &k, Some(-9999.0)));
             let parallel = filter(&src, w, h, &k, Some(-9999.0));
             assert!(serial.iter().zip(&parallel).all(|(a, b)| a.to_bits() == b.to_bits()), "1T vs multi-T mismatch for k={size}");
+        }
+    }
+
+    #[test]
+    fn median_non_positive_uniform_coefs_and_empty_grids() {
+        let (w, h) = (11usize, 9usize);
+        let src: Vec<f32> = (0..w * h).map(|i| (i as f32) * 0.75 - 20.0).collect();
+        for &size in &[3usize, 5] {
+            for coef in [-1.0, 0.0, f64::NAN, f64::INFINITY] {
+                let k = Kernel { size, coefs: vec![coef; size * size], normalized: true, function: Some(NeighborMethod::Median) };
+                for nodata in [None, Some(-20.0f32)] {
+                    let got = filter(&src, w, h, &k, nodata);
+                    let expected = reference_filter_pixel_by_pixel(&src, w, h, &k, nodata);
+                    assert!(
+                        got.iter().zip(&expected).all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "mismatch for k={size}, coef={coef:?}, nodata={nodata:?}"
+                    );
+                }
+            }
+            // Empty grids return an empty output without panicking.
+            let k = Kernel { size, coefs: vec![1.0; size * size], normalized: true, function: Some(NeighborMethod::Median) };
+            for (ew, eh) in [(0, 5), (5, 0), (0, 0)] {
+                assert!(filter(&[], ew, eh, &k, None).is_empty());
+            }
         }
     }
 }
