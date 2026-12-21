@@ -363,8 +363,9 @@ pub fn output_survives_a_failed_mosaic(path: &str) -> bool {
 /// sized by the output, so a source reduced by a factor `r` is read about `r * r` times as many
 /// values per strip as the strip holds. Resampled sources are streamed only when they are all
 /// GeoTIFFs, whose windows are slices of the whole read; another source (a VRT that resamples
-/// computes each window on its own) makes them all read whole. Otherwise (and when `path` is one
-/// of the sources) the sources are read whole.
+/// computes each window on its own) makes them all read whole. Otherwise (when `path` is one of the
+/// sources, or for a resampled mosaic whose output a failed strip write would empty; see
+/// [`output_survives_a_failed_mosaic`]) the sources are read whole.
 ///
 /// ```no_run
 /// use terrio::ops::mosaic::{MosaicOptions, mosaic_to_path};
