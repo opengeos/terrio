@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 
 import numpy as np
@@ -340,3 +341,60 @@ def test_row_writer_removes_the_msk_beside_its_file_after_a_chdir(tmp_path, monk
     w.close()
     assert not (tmp_path / "a/o.tif.msk").exists()
     assert (tmp_path / "b/o.tif.msk").exists(), "another file's mask is kept"
+
+
+@pytest.mark.parametrize("sidecars", [(), ("ovr",), ("msk.ovr",), ("ovr", "msk.ovr")])
+@pytest.mark.parametrize("how", ["whole", "rows", "cog"])
+def test_rio_overwrite_removes_the_old_files_external_overviews(
+    tmp_path, monkeypatch, how, sidecars
+):
+    """A dataset created over a file removes its old `.ovr` and `.msk.ovr`, as GDAL does."""
+    # "rows": a GeoTIFF above the in-memory limit, written in rows then renamed over the old file.
+    monkeypatch.setenv("TERRIO_RIO_IN_MEMORY_LIMIT", "1" if how == "rows" else str(1 << 30))
+    path = str(tmp_path / "o.tif")
+    gt = (0.0, 1.0, 0.0, 64.0, 0.0, -1.0)
+    terrio.create_raster(path, size=(64, 64), burn=[7])
+    terrio.add_overviews(path, levels=[2], external=True)
+    if "msk.ovr" in sidecars:
+        shutil.copy(path + ".ovr", path + ".msk.ovr")
+    if "ovr" not in sidecars:
+        os.remove(path + ".ovr")
+    with rio.open(path) as old:
+        assert old.overviews(1) == ([2] if "ovr" in sidecars else [])
+    with rio.open(
+        path,
+        "w",
+        driver="COG" if how == "cog" else "GTiff",
+        width=64,
+        height=64,
+        count=1,
+        dtype="uint8",
+        transform=Affine.from_gdal(*gt),
+        crs="EPSG:4326",
+    ) as dst:
+        dst.write(np.full((1, 64, 64), 9, np.uint8))
+    for ext in ("ovr", "msk.ovr"):
+        assert not os.path.exists(f"{path}.{ext}"), f"{how}: stale .{ext} left"
+    with rio.open(path) as src:
+        assert src.overviews(1) == []
+        assert (src.read(1) == 9).all()
+
+
+def test_rio_create_keeps_overviews_beside_no_file(tmp_path):
+    """External overviews with no file beside them stay, as in GDAL."""
+    path = str(tmp_path / "o.tif")
+    for ext in (".ovr", ".msk.ovr"):
+        (tmp_path / f"o.tif{ext}").write_bytes(b"orphan")
+    with rio.open(
+        path,
+        "w",
+        driver="COG",
+        width=64,
+        height=64,
+        count=1,
+        dtype="uint8",
+        transform=Affine.from_gdal(0.0, 1.0, 0.0, 64.0, 0.0, -1.0),
+        crs="EPSG:4326",
+    ) as dst:
+        dst.write(np.full((1, 64, 64), 9, np.uint8))
+    assert (tmp_path / "o.tif.ovr").exists() and (tmp_path / "o.tif.msk.ovr").exists()
