@@ -1946,8 +1946,9 @@ impl ObjectFetcher {
         self.crossed_origin.load(Ordering::Relaxed)
     }
 
-    /// The fetcher of objects this process wrote: a 403 is then an error (an Azure token may allow writing and
-    /// listing but not reading), where a public store answers it for a missing object.
+    /// The fetcher of objects known to exist, that this process wrote or a manifest lists: a 403 is then an
+    /// error (an Azure token may allow writing and listing but not reading), where a public store answers it
+    /// for a missing object.
     pub(crate) fn of_written_objects() -> Self {
         Self { denied_is_error: true, ..Self::new() }
     }

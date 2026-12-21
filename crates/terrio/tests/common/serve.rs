@@ -9,7 +9,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Serves the files of `root` on a local port, with range requests. Returns the base URL, the
-/// requests answered and the body bytes sent. A file's `ETag` is its length, and its date its year.
+/// requests answered and the body bytes sent. A file's `ETag` is its length, and its date its year;
+/// a file next to a `<name>.denied` is answered 403.
 pub fn serve(root: PathBuf) -> (String, Arc<AtomicU64>, Arc<AtomicU64>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -51,6 +52,11 @@ pub fn serve(root: PathBuf) -> (String, Arc<AtomicU64>, Arc<AtomicU64>) {
                         continue;
                     }
                     let path = root.join(name);
+                    // A file next to a `<name>.denied` is refused, as a server refuses a reader without access.
+                    if root.join(format!("{name}.denied")).exists() {
+                        let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+                        continue;
+                    }
                     let Ok(data) = std::fs::read(&path) else {
                         let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
                         continue;

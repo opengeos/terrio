@@ -233,6 +233,20 @@ fn a_file_that_changed_since_the_commit_is_an_error() {
     assert!(cloud_chunk(&store, 2).unwrap_err().to_string().contains("is missing"));
 }
 
+/// A file that its server refuses (403) is an error that says so, not a missing file, in a bucket or on a
+/// server.
+#[test]
+fn a_file_its_server_refuses_is_not_called_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = serve_virtual(dir.path(), None);
+    options(&url, &[]);
+    for (array, file) in [("cloud", "bucket/files/cloud.bin"), ("web", "files/web.zip")] {
+        std::fs::write(dir.path().join(format!("{file}.denied")), b"").unwrap();
+        let error = pixels(&format!("ZARR:\"{url}/a.icechunk\":/{array}")).unwrap_err().to_string();
+        assert!(error.contains("status 403") && !error.contains("is missing"), "{array}: {error}");
+    }
+}
+
 /// The location of a file in S3 is a URL, as Icechunk reads it: `%20` is a space of the name.
 #[test]
 fn the_name_of_an_s3_file_is_decoded_once() {
