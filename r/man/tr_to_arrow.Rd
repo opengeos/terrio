@@ -38,8 +38,8 @@ stream bytes without requiring \code{nanoarrow}).}
 
 \item{layer}{Optional output layer name for \code{tr_from_arrow()}.}
 
-\item{crs}{Optional CRS literal string (\code{"EPSG:4326"}, WKT, PROJ, PROJJSON)
-overriding any CRS in the GeoArrow metadata.}
+\item{crs}{Optional CRS string (\code{"EPSG:4326"}, WKT, PROJ, PROJJSON, or a
+\code{.prj} path) overriding any CRS in the GeoArrow metadata.}
 }
 \value{
 \itemize{

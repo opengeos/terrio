@@ -1317,6 +1317,9 @@ pub(crate) fn value(a: &dyn Array, row: usize, t: FieldType) -> FieldValue {
         return blob(a, row).map_or(FieldValue::Null, |b| FieldValue::Blob(b.to_vec()));
     }
     if t == FieldType::Float {
+        // Match GDAL 3.13.3 for scalar ±Inf (non-null real attributes); map NaN to Null.
+        // Unlike `list_value()`, which encodes lists as JSON and therefore maps all non-finite
+        // elements to JSON `null`, scalar `FieldValue::Float` preserves finite and infinite f64s.
         if let Some(x) = float_scalar(a, row) {
             return if x.is_nan() { FieldValue::Null } else { FieldValue::Float(x) };
         }

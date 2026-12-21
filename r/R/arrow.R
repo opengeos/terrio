@@ -24,8 +24,8 @@
 #'   returns a `"nanoarrow_array_stream"`) or `"ipc"` (returns `raw` Arrow IPC
 #'   stream bytes without requiring `nanoarrow`).
 #' @param layer Optional output layer name for `tr_from_arrow()`.
-#' @param crs Optional CRS literal string (`"EPSG:4326"`, WKT, PROJ, PROJJSON)
-#'   overriding any CRS in the GeoArrow metadata.
+#' @param crs Optional CRS string (`"EPSG:4326"`, WKT, PROJ, PROJJSON, or a
+#'   `.prj` path) overriding any CRS in the GeoArrow metadata.
 #' @return
 #' - `tr_to_arrow()`: A `"nanoarrow_array_stream"` or `raw` Arrow IPC vector.
 #' - `tr_from_arrow()`: An in-memory `terrio_vect` (reporting the `"GeoJSON"`
@@ -137,9 +137,13 @@ tr_from_arrow <- function(x, layer = NULL, crs = NULL) {
 as_nanoarrow_array_stream.terrio_vect <- function(x, ..., schema = NULL) {
   stream <- tr_to_arrow(x, ..., format = "stream")
   if (!is.null(schema)) {
-    on.exit(try(stream$release(), silent = TRUE), add = TRUE)
-    batches <- nanoarrow::collect_array_stream(stream)
-    return(nanoarrow::basic_array_stream(batches, schema = nanoarrow::as_nanoarrow_schema(schema)))
+    return(tryCatch(
+      nanoarrow::as_nanoarrow_array_stream(stream, schema = nanoarrow::as_nanoarrow_schema(schema)),
+      error = function(e) {
+        try(stream$release(), silent = TRUE)
+        stop(e)
+      }
+    ))
   }
   stream
 }

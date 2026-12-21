@@ -8,23 +8,16 @@ use arrow_array::ffi_stream::{ArrayStreamReader, FFI_ArrowArrayStream};
 use arrow_array::{Array, ArrayReader, ArrayRef, BooleanArray, RecordBatch, RecordBatchIterator, RecordBatchOptions, make_array};
 use savvy::{OwnedRawSexp, RawSexp, Sexp, savvy};
 use std::sync::Arc;
-use terrio::FieldValue;
 use terrio::arrow::arrow_schema::{DataType, Field, Schema};
-use terrio::arrow::{ArrowWriteOptions, CoordinateLayout, GeometryEncoding, from_ipc, layer_from_arrow, layer_to_arrow, to_ipc_stream};
-use terrio::crs::SpatialRef;
+use terrio::arrow::{
+    ArrowWriteOptions, CoordinateLayout, EXTENSION_NAME, GeometryEncoding, from_ipc, layer_from_arrow, layer_to_arrow, to_ipc_stream,
+};
 use terrio::formats::VectorDriver;
+use terrio::{Feature, FieldValue, GeometryType};
 
-use crate::adapter::to_err;
+use crate::adapter::{parse_srs_opt, to_err};
 use crate::vect::TrVect;
 use crate::{EXTPTRSXP_TAG, R_ExternalPtrAddr, Rf_inherits, TYPEOF};
-
-fn parse_literal_srs_opt(crs: &str) -> savvy::Result<Option<SpatialRef>> {
-    let trimmed = crs.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    SpatialRef::parse_literal(trimmed).map(Some).map_err(to_err)
-}
 
 fn build_arrow_write_options(
     geometry_encoding: &str,
@@ -103,14 +96,46 @@ fn mask_child_with_root_nulls(col: &ArrayRef, struct_arr: &arrow_array::StructAr
     Some(make_array(data))
 }
 
+fn is_native_geoarrow_schema(schema: &Schema) -> bool {
+    schema.fields().iter().any(|f| {
+        f.metadata().get(EXTENSION_NAME).is_some_and(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "geoarrow.point"
+                    | "geoarrow.linestring"
+                    | "geoarrow.polygon"
+                    | "geoarrow.multipoint"
+                    | "geoarrow.multilinestring"
+                    | "geoarrow.multipolygon"
+            )
+        })
+    })
+}
+
+fn declared_geom_type(features: &[Feature]) -> Option<GeometryType> {
+    let mut types: Vec<GeometryType> = features.iter().filter_map(|f| f.geometry.as_ref().map(|g| g.geom_type())).collect();
+    types.sort_by_key(|t| t.wkb_type());
+    types.dedup();
+    use GeometryType as T;
+    match types.as_slice() {
+        [t] => Some(*t),
+        [T::Point, T::MultiPoint] => Some(T::MultiPoint),
+        [T::LineString, T::MultiLineString] => Some(T::MultiLineString),
+        [T::Polygon, T::MultiPolygon] => Some(T::MultiPolygon),
+        [T::LineString | T::CircularString | T::CompoundCurve, T::MultiCurve] => Some(T::MultiCurve),
+        [T::Polygon | T::CurvePolygon, T::MultiSurface] => Some(T::MultiSurface),
+        _ => None,
+    }
+}
+
 #[savvy]
 pub fn tr_vect_from_arrow_stream_impl(stream_xptr: Sexp, layer_name: &str, crs: &str) -> savvy::Result<TrVect> {
-    let srs_opt = parse_literal_srs_opt(crs)?;
+    let srs_opt = parse_srs_opt(crs)?;
     let ptr = check_stream_ptr(stream_xptr)?.cast::<FFI_ArrowArrayStream>();
-    // SAFETY: `ptr` points to an `FFI_ArrowArrayStream`; verify callbacks are present before
-    // `ArrayStreamReader::from_raw` takes ownership and marks the source stream released.
+    // SAFETY: `ptr` points to an `FFI_ArrowArrayStream`; verify release and reader callbacks are
+    // present before `ArrayStreamReader::from_raw` takes ownership and marks the source stream released.
     let raw_ref = unsafe { &*ptr };
-    if raw_ref.get_schema().is_none() || raw_ref.get_next().is_none() {
+    if raw_ref.release().is_none() || raw_ref.get_schema().is_none() || raw_ref.get_next().is_none() {
         return Err(savvy::Error::new("Arrow array stream has already been released or is invalid"));
     }
     let reader = unsafe { ArrayStreamReader::from_raw(ptr) }.map_err(to_err)?;
@@ -156,10 +181,15 @@ pub fn tr_vect_from_arrow_stream_impl(stream_xptr: Sexp, layer_name: &str, crs: 
     }
     let name = if layer_name.is_empty() { "layer" } else { layer_name };
     let mut layer = layer_from_arrow(&schema, &batches, name).map_err(to_err)?;
-    for idx in root_null_rows {
-        if let Some(feat) = layer.features.get_mut(idx) {
-            feat.geometry = None;
-            feat.attributes.fill(FieldValue::Null);
+    if !root_null_rows.is_empty() {
+        for idx in root_null_rows {
+            if let Some(feat) = layer.features.get_mut(idx) {
+                feat.geometry = None;
+                feat.attributes.fill(FieldValue::Null);
+            }
+        }
+        if !is_native_geoarrow_schema(&schema) {
+            layer.geom_type = declared_geom_type(&layer.features);
         }
     }
     if let Some(srs) = srs_opt {
@@ -170,7 +200,7 @@ pub fn tr_vect_from_arrow_stream_impl(stream_xptr: Sexp, layer_name: &str, crs: 
 
 #[savvy]
 pub fn tr_vect_from_arrow_ipc_impl(ipc_bytes: RawSexp, layer_name: &str, crs: &str) -> savvy::Result<TrVect> {
-    let srs_opt = parse_literal_srs_opt(crs)?;
+    let srs_opt = parse_srs_opt(crs)?;
     let name = if layer_name.is_empty() { "layer" } else { layer_name };
     let mut layer = from_ipc(ipc_bytes.as_slice(), name).map_err(to_err)?;
     if let Some(srs) = srs_opt {

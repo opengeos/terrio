@@ -57,6 +57,11 @@ test_that("tr_to_arrow() and tr_from_arrow() round-trip Arrow IPC streams in wkb
   ipc_int <- tr_to_arrow(v, geometry_encoding = "geoarrow", coordinates = "interleaved", format = "ipc")
   v_int <- tr_from_arrow(ipc_int)
   expect_identical(as.data.frame(v_int, geometry = "wkt")$geometry, c("POINT (1 2)", "POINT (3 4)"))
+
+  prj_tf <- tempfile(fileext = ".prj")
+  on.exit(unlink(prj_tf), add = TRUE)
+  writeLines(tr_crs("EPSG:3857")$wkt, prj_tf)
+  expect_identical(tr_crs(tr_from_arrow(ipc_wkb, crs = prj_tf))$epsg, 3857L)
 })
 
 test_that("nanoarrow C Data Stream bridge preserves GeoArrow extension metadata and CRS", {
@@ -97,6 +102,20 @@ test_that("nanoarrow C Data Stream bridge preserves GeoArrow extension metadata 
   s_sch <- nanoarrow::as_nanoarrow_array_stream(v, schema = sch)
   on.exit(try(s_sch$release(), silent = TRUE), add = TRUE)
   expect_true(nanoarrow::nanoarrow_pointer_is_valid(s_sch))
+
+  bad_schema <- nanoarrow::na_struct(list(
+    id = nanoarrow::na_double(),
+    label = nanoarrow::na_string(),
+    geometry = geom_child
+  ))
+  if (requireNamespace("arrow", quietly = TRUE)) {
+    s_cast <- nanoarrow::as_nanoarrow_array_stream(v, schema = bad_schema)
+    on.exit(try(s_cast$release(), silent = TRUE), add = TRUE)
+    expect_equal(as.data.frame(s_cast)$id, c(1, 2))
+  } else {
+    expect_error(nanoarrow::as_nanoarrow_array_stream(v, schema = bad_schema))
+  }
+  expect_error(nanoarrow::as_nanoarrow_array_stream(v, schema = nanoarrow::na_struct(list(wrong = nanoarrow::na_double()))))
 
   expect_error(tr_to_arrow(v, geometry_column = NA_character_), "character")
   expect_error(tr_to_arrow(v, geometry_column = "g", fid_column = "g"), "distinct")
