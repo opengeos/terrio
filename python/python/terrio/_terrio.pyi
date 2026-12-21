@@ -3286,8 +3286,9 @@ class ZonalReducer:
 
     Results equal ``zonal_stats`` over a raster holding the same values. The zones are
     computed once for the grid; each ``stream()`` then reduces one band, fed the
-    ``windows()`` in order. ``stats`` are those of ``zonal_stats`` except the weighted ones;
-    ``t_srs`` and ``decimal_places`` are not supported (the results are unrounded arrays).
+    ``windows()`` in order. ``stats`` are those of ``zonal_stats``, the weighted ones taking each
+    window's weights in ``ZonalStream.add``; ``t_srs`` and ``decimal_places`` are not supported
+    (the results are unrounded arrays).
     """
 
     def __new__(
@@ -3334,12 +3335,22 @@ class ZonalReducer:
 
 @final
 class ZonalStream:
-    def add(self, window: int, array: NDArray[Any]) -> None:
+    def add(
+        self,
+        window: int,
+        array: NDArray[Any],
+        weights: NDArray[Any] | None = None,
+        weight_nodata: float | None = None,
+    ) -> None:
         """Add window number ``window``, in order.
 
         A 2-D integer, float32, float64 or bool array of shape ``(height, width)``, of
         any strides. A wrong window, shape or dtype raises ``InvalidArgumentError`` and
         leaves the stream unchanged; an ``InternalError`` ends the stream.
+
+        Weighted statistics need ``weights``, an array of the same shape: a weight equal to
+        ``weight_nodata`` or not finite makes the zone's weighted statistics NaN, and a
+        negative one raises ``InvalidArgumentError`` and ends the stream.
         """
         ...
     def finish(self) -> dict[str, NDArray[Any]]:

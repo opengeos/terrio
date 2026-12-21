@@ -6011,7 +6011,16 @@ test("ZonalReducer and ZonalStream reject bad input", () => {
   assert.throws(() => early.finish(), new RegExp(`missing windows, 1 of ${all.length} added`));
   for (const [i, [, , ww, hh]] of all.entries()) if (i > 0) early.add(i, new Float64Array(ww * hh).fill(1));
   assert.ok(early.finish().count[0] > 0);
-  for (const [options, message] of [[{stats: ["weighted_mean"]}, /weighted statistics need a weighting raster/], [{stats: ["nope"]}, /unknown zonal statistic/], [{stats: []}, /at least one/], [{nope: 1}, /unknown field/]]) {
+  // Weighted statistics take each window's weights: 1 everywhere gives the mean, and weights
+  // of another length are refused.
+  const weighted = new terrio.ZonalReducer(zone, 300, 200, transform, "EPSG:4326", {stats: ["weighted_mean", "mean"]});
+  const ws = weighted.stream();
+  assert.throws(() => ws.add(0, new Float64Array(w * h)), /need the window's weights/);
+  assert.throws(() => ws.addWeighted(0, new Float64Array(w * h), new Float64Array(3)), /weights for/);
+  for (const [i, [, , ww, hh]] of weighted.windows().entries()) ws.addWeighted(i, new Float64Array(ww * hh).map((_, k) => k % 7), new Float32Array(ww * hh).fill(1));
+  const means = ws.finish();
+  assert.ok(Math.abs(means.weighted_mean[0] - means.mean[0]) < 1e-12 && means.mean[0] > 0);
+  for (const [options, message] of [[{stats: ["nope"]}, /unknown zonal statistic/], [{stats: []}, /at least one/], [{nope: 1}, /unknown field/]]) {
     assert.throws(() => new terrio.ZonalReducer(zone, 300, 200, transform, "EPSG:4326", options), message);
   }
   assert.throws(() => new terrio.ZonalReducer(zone, 0, 200, transform, "EPSG:4326"), /must have pixels/);
