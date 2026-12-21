@@ -1017,6 +1017,19 @@ fn zonal_valid_fraction_of_a_thin_zone_across_the_edge() {
     }
 }
 
+/// The first vertex of the zone, far from the raster, does not take the digits of the area on it.
+#[test]
+fn zonal_valid_fraction_of_a_zone_that_starts_far_away() {
+    let r = raster(2, 2, 1, &[1.0; 4], None);
+    let far = -1e9;
+    let ring = [(far, 2. + far), (far, 2. + far - 1e-7), (0., 2. - 1e-7), (0., 0.), (2., 0.), (2., 2.), (0., 2.), (far, 2. + far)];
+    let spike = G::polygon(ring.map(|(x, y)| Coord::xy(x, y)).to_vec(), vec![]);
+    let o = ZonalOptions { stats: vec![S::ValidFraction], ..Default::default() };
+    let out = zonal_stats(&zones(vec![Some(spike)]), &mut [src("v", &r, 1)], &o).unwrap();
+    let share = field(&out, 0, "v_valid_fraction").as_f64().unwrap();
+    assert!(share > 0.01, "{share}");
+}
+
 /// A zone past the raster's edge by the rounding of a reprojection is on it.
 #[test]
 fn zonal_valid_fraction_is_one_despite_rounding_at_the_edge() {

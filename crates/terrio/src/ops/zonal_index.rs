@@ -181,13 +181,14 @@ fn share_on_grid(geometry: &Geometry, grid: &GridKey) -> f64 {
     let mut add = |ring: &Ring, sign: f64| {
         a.clear();
         a.extend(ring.0.iter().map(|c| [c.x, c.y]));
-        let Some(&[x0, y0]) = a.first() else { return };
-        whole += sign * shoelace(&a, x0, y0).abs();
+        // From a vertex of the ring itself: the clipped one can be far from the whole one's first.
+        let area = |ring: &[[f64; 2]]| ring.first().map_or(0.0, |&[x, y]| shoelace(ring, x, y).abs());
+        whole += sign * area(&a);
         for (axis, v, keep_above) in [(0, 0.0, true), (0, grid.cols as f64, false), (1, -(grid.rows as f64), true), (1, 0.0, false)] {
             clip(&a, &mut b, axis, v, keep_above);
             std::mem::swap(&mut a, &mut b);
         }
-        inside += sign * shoelace(&a, x0, y0).abs();
+        inside += sign * area(&a);
     };
     let mut polygon = |exterior: &Ring, holes: &[Ring]| {
         add(exterior, 1.0);
