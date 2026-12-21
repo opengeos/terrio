@@ -136,8 +136,10 @@ pub fn interpolate_na(ds: &RasterDataset, o: &InterpolateNaOptions<'_>) -> Resul
     Ok(single_band(ds, o.band, RasterData::F64(values)))
 }
 
-/// How far from the cells to fill points are kept to estimate gradients, in cells. A point's
-/// influence on the gradients falls about fourfold per cell, below the iteration's tolerance here.
+/// How far from the cells to fill points are kept to estimate gradients, in cells. SciPy uses all
+/// the points, but their influence falls about threefold per cell: on 90 × 90 random values from 0
+/// to 100, changing all those further than this from a hole of 9 × 9 pixels changes the values that
+/// SciPy 1.18.1 fills it with by 1e-7, less than the tolerance below.
 const GRADIENT_MARGIN: usize = 16;
 /// SciPy's stop tolerance and maximum number of iterations for the gradients.
 const GRADIENT_TOLERANCE: f64 = 1e-6;
