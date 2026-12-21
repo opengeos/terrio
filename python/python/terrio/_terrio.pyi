@@ -213,6 +213,8 @@ __all__ = [
     "_set_http_retry_logger",
     "_redact_diagnostic_location",
     "_set_warp_nodata_logger",
+    "_polygons_from_cf",
+    "_polygons_to_cf",
     "RegionWarp",
     "_check_sum_window",
     "_window_converts",
@@ -1128,6 +1130,7 @@ def pyogrio_read(
     read_geometry: bool = True,
     layer: str | None = None,
     encoding: str | None = None,
+    where: str | None = None,
 ) -> dict[str, Any]: ...
 def open_bytes(
     data: bytes | bytearray, filename: str, lazy: bool = False
@@ -1346,6 +1349,22 @@ def _redact_diagnostic_location(location: str) -> str:
     ...
 
 def _set_warp_nodata_logger(callback: object) -> None: ...
+def _polygons_to_cf(
+    wkb: list[bytes],
+) -> tuple[
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.int32],
+    NDArray[np.int32],
+    NDArray[np.int32],
+]: ...
+def _polygons_from_cf(
+    x: NDArray[np.float64],
+    y: NDArray[np.float64],
+    node_count: NDArray[np.int32],
+    part_node_count: NDArray[np.int32],
+    interior_ring: NDArray[np.int32],
+) -> list[bytes]: ...
 def _panic_for_tests(message: str) -> None: ...
 def config_get(key: str) -> str | None: ...
 def sidecars_disabled() -> bool: ...
@@ -3310,8 +3329,9 @@ class ZonalReducer:
 
     Results equal ``zonal_stats`` over a raster holding the same values. The zones are
     computed once for the grid; each ``stream()`` then reduces one band, fed the
-    ``windows()`` in order. ``stats`` are those of ``zonal_stats`` except the weighted ones;
-    ``t_srs`` and ``decimal_places`` are not supported (the results are unrounded arrays).
+    ``windows()`` in order. ``stats`` are those of ``zonal_stats``, the weighted ones taking each
+    window's weights in ``ZonalStream.add``; ``t_srs`` and ``decimal_places`` are not supported
+    (the results are unrounded arrays).
     """
 
     def __new__(
@@ -3358,12 +3378,22 @@ class ZonalReducer:
 
 @final
 class ZonalStream:
-    def add(self, window: int, array: NDArray[Any]) -> None:
+    def add(
+        self,
+        window: int,
+        array: NDArray[Any],
+        weights: NDArray[Any] | None = None,
+        weight_nodata: float | None = None,
+    ) -> None:
         """Add window number ``window``, in order.
 
         A 2-D integer, float32, float64 or bool array of shape ``(height, width)``, of
         any strides. A wrong window, shape or dtype raises ``InvalidArgumentError`` and
         leaves the stream unchanged; an ``InternalError`` ends the stream.
+
+        Weighted statistics need ``weights``, an array of the same shape: a weight equal to
+        ``weight_nodata`` or not finite makes the zone's weighted statistics NaN, and a
+        negative one raises ``InvalidArgumentError`` and ends the stream.
         """
         ...
     def finish(self) -> dict[str, NDArray[Any]]:

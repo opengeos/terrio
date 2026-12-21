@@ -120,6 +120,19 @@ def _prepared(da: xarray.DataArray) -> tuple:
     return da, other, coords, None if nodata is None else float(nodata), grid
 
 
+def _weights(weights: Any) -> tuple:
+    """`weights` as terrio reads it (north-up y, x), its nodata and grid (without strip rows)."""
+    if not isinstance(weights, xarray.DataArray):
+        raise TypeError(
+            "weights of a cube must be a 2-D DataArray on the arrays' grid, not "
+            f"{type(weights).__name__} (open a raster with terrio.open_rasterio)"
+        )
+    da, other, _, nodata, grid = _prepared(weights)
+    if other:
+        raise ValueError(f"weights must be 2-D (y, x); they also have dims {other}")
+    return da, nodata, grid[:4]
+
+
 def _strip_rows(rows: int, y_chunks: Sequence[int]) -> int:
     """Rows per strip, about `rows`, so that no strip crosses a dask chunk edge.
 
@@ -145,10 +158,12 @@ def zonal_cube(
     all_touched: bool = False,
     fractional: bool = False,
     batch_bytes: int | None = None,
+    weights: xarray.DataArray | None = None,
 ) -> list[xarray.DataArray]:
     """The zonal statistics of every 2-D slice of each of `arrays`.
 
-    Each has dims `(geometry, ..., statistic)`.
+    Each has dims `(geometry, ..., statistic)`. Weighted statistics take `weights`, a 2-D array
+    on the grid of every array, read with each strip and shared by every slice.
     The zones are rasterized once per grid and strip height, then the strips holding zone
     pixels are reduced in order, for a batch of slices at a time (whole chunks of the first
     non-spatial dim, about `batch_bytes` held). A lazy array reads only those strips; a dask
@@ -159,6 +174,7 @@ def zonal_cube(
         raise ValueError(f"batch_bytes must be at least 1 byte, not {batch_bytes}")
     shapely = _shapely()
     prepared = [_prepared(da) for da in arrays]
+    weight: tuple | None = None  # read only for weighted statistics, as a 2-D array's are
     groups: dict = {}
     for i, (da, other, _, _, grid) in enumerate(prepared):
         chunks = tuple(da.chunks) if da.chunks is not None else None
@@ -177,6 +193,20 @@ def zonal_cube(
                 strip_rows=strip_rows,
             )
         reducer = reducers[grid]
+        weighted = None
+        if any(name.startswith("weighted_") for name in reducer.stats):
+            if weights is None:
+                raise ValueError(
+                    "weighted statistics need weights=, a 2-D DataArray on the arrays' grid"
+                )
+            if weight is None:
+                weight = _weights(weights)
+            if weight[2] != grid[:4]:
+                raise ValueError(
+                    "weights must be on the grid of every array (same size, transform and "
+                    "CRS); reproject or align them first"
+                )
+            weighted = weight[:2]
         lazy = prepared[members[0]][0].chunks is not None
         outs = _reduce(
             [prepared[i][0] for i in members],
@@ -186,6 +216,7 @@ def zonal_cube(
             reducer,
             _zone_boxes(zones, grid[2], grid[3]) if lazy else None,
             BATCH_BYTES if batch_bytes is None else batch_bytes,
+            weighted,
         )
         for i, out in zip(members, outs, strict=True):
             values[i] = out
@@ -237,6 +268,135 @@ def _shapely() -> Any:
             "zones' geometries as Shapely geometries: install shapely"
         ) from e
     return shapely
+
+
+# The variables and dimensions of the zones' CF encoding, as the Zarr writer of zonal cubes
+# (`terrio zonal-stats zones.gpkg cube.zarr`) names them.
+_CONTAINER = "geometry_container"
+_CF_ARRAYS = {
+    "geometry_x": "geometry_node",
+    "geometry_y": "geometry_node",
+    "geometry_node_count": "geometry",
+    "geometry_part_node_count": "geometry_part",
+    "geometry_interior_ring": "geometry_part",
+}
+
+
+def encode_geometry(ds: xarray.Dataset) -> xarray.Dataset:
+    """`ds` with its `geometry` coordinate as the arrays of a CF-1.8 polygon container."""
+    if "geometry" not in ds.coords or ds["geometry"].dims != ("geometry",):
+        raise ValueError(
+            "no geometry coordinate along a geometry dimension, as zonal_stats gives a cube"
+        )
+    clash = {_CONTAINER, *_CF_ARRAYS, *_CF_ARRAYS.values()} - {"geometry"}
+    clash &= {*ds.variables, *ds.dims}
+    if clash:
+        raise ValueError(f"the encoded geometries need the names {sorted(clash)}: rename them")
+    shapely = _shapely()
+    geometries = ds["geometry"].values
+    missing = np.flatnonzero(~shapely.is_geometry(geometries))
+    if missing.size:
+        raise ValueError(f"geometry {missing[0]} is missing: CF geometries cannot store it")
+    wkb = shapely.to_wkb(geometries, output_dimension=2, include_srid=False)
+    arrays = _terrio._polygons_to_cf(wkb.tolist())
+
+    out = ds.drop_vars("geometry").copy()
+    along = [v for v in out.data_vars if "geometry" in out[v].dims]
+    # `write_crs` records the name on a Dataset, but not on its variables without y and x.
+    named = [_field(out[v], "grid_mapping") for v in along]
+    named += [_field(out, "grid_mapping"), "spatial_ref"]
+    mapping = next((name for name in named if name in out.coords), None)
+    container: dict[str, Any] = {
+        "geometry_type": "polygon",
+        "node_count": "geometry_node_count",
+        "node_coordinates": "geometry_x geometry_y",
+        "part_node_count": "geometry_part_node_count",
+        "interior_ring": "geometry_interior_ring",
+        "variable_name": "geometry",
+    }
+    if mapping is not None:
+        container["grid_mapping"] = mapping
+    for v in along:
+        out[v].attrs["geometry"] = _CONTAINER
+        if mapping is not None and _field(out[v], "grid_mapping") not in out.coords:
+            out[v].encoding.pop("grid_mapping", None)
+            out[v].attrs["grid_mapping"] = mapping
+    crs = ds.terrio.crs
+    attrs: dict[str, dict] = {"geometry_x": {"axis": "X"}, "geometry_y": {"axis": "Y"}}
+    if crs is not None and crs.is_geographic:
+        attrs["geometry_x"] |= {"standard_name": "longitude", "units": "degrees_east"}
+        attrs["geometry_y"] |= {"standard_name": "latitude", "units": "degrees_north"}
+    elif crs is not None:
+        attrs["geometry_x"]["standard_name"] = "projection_x_coordinate"
+        attrs["geometry_y"]["standard_name"] = "projection_y_coordinate"
+    for (name, dim), values in zip(_CF_ARRAYS.items(), arrays, strict=True):
+        out[name] = (dim, values, attrs.get(name, {}))
+    out[_CONTAINER] = ((), np.int32(0), container)
+    out.attrs.setdefault("Conventions", "CF-1.8")
+    return out
+
+
+def decode_geometry(ds: xarray.Dataset) -> xarray.Dataset:
+    """`ds` with the CF polygons `encode_geometry` or the Zarr writer stored as Shapely ones."""
+    containers = [v for v in ds.variables if _field(ds[v], "geometry_type") == "polygon"]
+    if len(containers) != 1:
+        raise ValueError(f"expected one CF polygon geometry container, found {len(containers)}")
+    container = ds[containers[0]]
+    fields = {}
+    for key in ("node_coordinates", "node_count", "part_node_count", "interior_ring"):
+        value = _field(container, key)
+        if value is None:
+            raise ValueError(f"the geometry container '{container.name}' has no {key}")
+        for name in value.split():
+            if name not in ds.variables:
+                raise ValueError(f"no variable '{name}', the {key} of '{container.name}'")
+        fields[key] = value
+    # CF gives the node coordinates in any order: their axis tells x from y.
+    node_coords = fields.pop("node_coordinates").split()
+    axes = {ds[name].attrs.get("axis"): name for name in node_coords}
+    if len(node_coords) != 2 or set(axes) != {"X", "Y"}:
+        raise ValueError("the node coordinates must be one of axis 'X' and one of axis 'Y'")
+    x, y = axes["X"], axes["Y"]
+    counts = [_cf_int32(ds[name].values, name) for name in fields.values()]
+    wkb = _terrio._polygons_from_cf(
+        *(ds[name].values.astype(np.float64) for name in (x, y)),
+        *counts,
+    )
+    dim = ds[fields["node_count"]].dims[0]
+    mapping = _field(container, "grid_mapping")
+    out = ds.drop_vars([container.name, x, y, *fields.values()]).copy()
+    for v in out.variables:
+        for holder in (out[v].attrs, out[v].encoding):
+            if holder.get("geometry") == container.name:
+                del holder["geometry"]
+    if mapping in out.variables:
+        out = out.set_coords(mapping)
+    return out.assign_coords({dim: np.asarray(_shapely().from_wkb(wkb), dtype=object)})
+
+
+def _cf_int32(values: np.ndarray, name: str) -> np.ndarray:
+    """`values` as int32, refusing non-integers, non-finite values and values outside int32."""
+    arr = np.asarray(values)
+    if arr.dtype == np.int32:
+        return arr
+    info = np.iinfo(np.int32)
+    if np.issubdtype(arr.dtype, np.integer):
+        if arr.size and (int(arr.min()) < info.min or int(arr.max()) > info.max):
+            raise ValueError(f"'{name}' has values outside int32 range")
+        return arr.astype(np.int32)
+    if np.issubdtype(arr.dtype, np.floating):
+        f64 = arr.astype(np.float64, copy=False)
+        if not np.isfinite(f64).all() or not np.equal(f64, np.trunc(f64)).all():
+            raise ValueError(f"'{name}' must contain finite integers")
+        if f64.size and (f64.min() < info.min or f64.max() > info.max):
+            raise ValueError(f"'{name}' has values outside int32 range")
+        return f64.astype(np.int32)
+    raise ValueError(f"'{name}' must be an integer array, got {arr.dtype}")
+
+
+def _field(da: xarray.DataArray | xarray.Dataset, name: str) -> Any:
+    """The CF attribute `name`, which xarray moves to the encoding with `decode_coords="all"`."""
+    return da.attrs.get(name, da.encoding.get(name))
 
 
 def _batches(
@@ -335,11 +495,12 @@ def _parts(
     return out
 
 
-def _reduce(arrays, other, shape, fills, reducer, boxes, budget) -> list[np.ndarray]:
+def _reduce(arrays, other, shape, fills, reducer, boxes, budget, weight=None) -> list[np.ndarray]:
     """The (..., zone, statistic) values of `arrays`, holding about `budget` bytes at once.
 
     The arrays share a grid, dims and chunks. `boxes` are those of the zones (`_zone_boxes`), by
-    which a dask array computes only the chunks near them; None for other arrays.
+    which a dask array computes only the chunks near them; None for other arrays. `weight` is
+    the 2-D weights and their nodata, read with each block for every slice.
     """
     stats = reducer.stats
     n = reducer.feature_count
@@ -361,25 +522,36 @@ def _reduce(arrays, other, shape, fills, reducer, boxes, budget) -> list[np.ndar
     # Rust counts complete zones simultaneously open across strips, including overlaps.
     kept = reducer.retained_bytes
 
-    ends = np.cumsum(arrays[0].chunks[-2]) if arrays[0].chunks is not None else None
+    ends: dict[int, np.ndarray] = {}  # the y chunk ends of each array read, computed once
 
-    def read_pixels(rows: slice, cols: slice) -> int:
-        """Count decoded pixels, including whole spatial chunks for Dask reads.
+    def read_pixels(rows: slice, cols: slice, array: xarray.DataArray = arrays[0]) -> int:
+        """Count decoded pixels of `array`, including whole spatial chunks for Dask reads.
 
         Args:
             rows: Rows requested by the block.
             cols: Columns requested by the block.
+            array: The array read.
 
         Returns:
             The number of decoded pixels per spatial slice.
         """
-        if ends is not None:
-            first = int(np.searchsorted(ends, rows.start, side="right"))
-            last = int(np.searchsorted(ends, rows.stop - 1, side="right"))
-            return int(ends[last] - (ends[first - 1] if first else 0)) * arrays[0].shape[-1]
-        return (rows.stop - rows.start) * (cols.stop - cols.start)
+        if array.chunks is not None:
+            bounds = ends.get(id(array))
+            if bounds is None:
+                bounds = ends[id(array)] = np.cumsum(array.chunks[-2])
+            first = int(np.searchsorted(bounds, rows.start, side="right"))
+            last = int(np.searchsorted(bounds, rows.stop - 1, side="right"))
+            return int(bounds[last] - (bounds[first - 1] if first else 0)) * array.shape[-1]
+        start, stop, _ = cols.indices(array.shape[-1])  # a dask block's are all of them
+        return (rows.stop - rows.start) * (stop - start)
 
     largest = max((read_pixels(r, c) for r, c, _ in blocks), default=0)
+    if weight is not None:
+        # The weights of a block, and of the one read ahead, shared by every slice; of their
+        # own chunks, which may be taller than the data's.
+        held = max((read_pixels(r, c, weight[0]) for r, c, _ in blocks), default=0)
+        held *= weight[0].dtype.itemsize
+        budget = max(budget - 2 * held, 1)
     per = math.prod(shape[1:]) if other else 1
     pixels = [per * largest * a.dtype.itemsize for a in arrays]
     size = [p + per * kept for p in pixels]
@@ -414,9 +586,12 @@ def _reduce(arrays, other, shape, fills, reducer, boxes, budget) -> list[np.ndar
     ]
 
     def read(vs: list, batch: tuple[int, int] | None, block: tuple) -> list:
+        """The block of each of `vs` in `batch`, then (with `weight`) the block's weights."""
         rows, cols, _ = block
         subs = [arrays[v] for v in vs]
         subs = [a if batch is None else a.isel({other[0]: slice(*batch)}) for a in subs]
+        if weight is not None:
+            subs.append(weight[0])
         if boxes is None:
             return [np.asarray(s[..., rows, cols].data) for s in subs]
         import dask.array
@@ -429,7 +604,7 @@ def _reduce(arrays, other, shape, fills, reducer, boxes, budget) -> list[np.ndar
                 dask.array.block(
                     [
                         [
-                            s.data[..., y, x]
+                            s[..., y, x].data  # sliced first: a lazy array reads only this
                             if near
                             # No zone reads these.
                             else dask.array.zeros(
@@ -461,12 +636,15 @@ def _reduce(arrays, other, shape, fills, reducer, boxes, budget) -> list[np.ndar
     # Reads in order, batch after batch, each reduced strip by strip; with `ahead`, the reader
     # computes the next one meanwhile.
     jobs = [(vs, batch, b) for vs, batch in batches for b in range(len(blocks))]
+    weight_nodata = None if weight is None else weight[1]
     if not jobs:  # an empty first dim
         return outs
     with ThreadPoolExecutor() as pool, ThreadPoolExecutor(1) as reader:
         future = reader.submit(read, *jobs[0][:2], blocks[0])
         for k, (vs, batch, b) in enumerate(jobs):
-            data = dict(zip(vs, future.result(), strict=True))
+            values = future.result()
+            weights = values.pop() if weight is not None else None
+            data = dict(zip(vs, values, strict=True))
             following = jobs[k + 1] if k + 1 < len(jobs) else None
             if following and ahead:
                 future = reader.submit(read, *following[:2], blocks[following[2]])
@@ -481,15 +659,21 @@ def _reduce(arrays, other, shape, fills, reducer, boxes, budget) -> list[np.ndar
                 x, y, w, h = windows[i]
                 x0 = x - (cols.start or 0)
                 cut = (slice(y - rows.start, y - rows.start + h), slice(x0, x0 + w))
+                window_weights = None if weights is None else weights[cut]
                 list(
                     pool.map(
-                        lambda j, i=i, data=data, cut=cut: j[2].add(i, data[j[0]][j[1]][cut]),
+                        lambda j, i=i, data=data, cut=cut, ww=window_weights: j[2].add(
+                            i, data[j[0]][j[1]][cut], ww, weight_nodata
+                        ),
                         streams,
                     )
                 )
             if b == len(blocks) - 1:
                 put(0 if batch is None else batch[0], streams)
-            data = {}  # not held while the next one is read
+            # Not held while the next one is read.
+            data, weights, window_weights = {}, None, None
+            del values
             if following and not ahead:
+                del future  # its result is the block just reduced
                 future = reader.submit(read, *following[:2], blocks[following[2]])
     return outs

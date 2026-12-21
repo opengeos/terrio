@@ -18,7 +18,7 @@ import pytest
 import terrio
 import terrio.rio as trio
 from terrio.rio.crs import CRS
-from terrio.rio.env import Env
+from terrio.rio.env import Env, GDALVersion
 from terrio.rio.transform import from_origin
 
 try:
@@ -130,6 +130,27 @@ def test_gdal_compat_313_matches_live_gdal_313(tmp_path):
         resample_alg=osgeo_gdal.GRIORA_Bilinear,
     )
     np.testing.assert_allclose(arr_313, g_arr, rtol=1e-5, atol=1e-5)
+
+
+def test_gdal_version_runtime_is_the_compat_version(monkeypatch):
+    """`GDALVersion.runtime()` follows TERRIO_GDAL_COMPAT, as terrio's behavior does."""
+
+    def runtime():
+        version = GDALVersion.runtime()
+        assert f"{version.major}.{version.minor}" == terrio.gdal_compat()
+        return version.major, version.minor
+
+    monkeypatch.delenv("TERRIO_GDAL_COMPAT", raising=False)
+    assert runtime() == (3, 13)
+    assert GDALVersion.runtime().at_least("3.13")
+    with Env(TERRIO_GDAL_COMPAT="3.12"):
+        assert runtime() == (3, 12)
+        assert not GDALVersion.runtime().at_least("3.13")
+    assert runtime() == (3, 13)
+    monkeypatch.setenv("TERRIO_GDAL_COMPAT", "3.12")
+    assert runtime() == (3, 12)
+    with Env(TERRIO_GDAL_COMPAT="3.13"):
+        assert runtime() == (3, 13)
 
 
 def test_invalid_warp_grid_and_gdal_compat_emit_warnings(tmp_path, monkeypatch):

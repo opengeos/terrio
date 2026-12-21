@@ -366,7 +366,7 @@ struct ReducerOptions {
 /// Zonal statistics of arrays you produce strip by strip, equal to `zonalStats` over a raster
 /// holding the same values: the zones are computed once for the grid, then each `stream()`
 /// reduces one band, fed the `windows()` in order.
-/// Options: stats (default count, min, max, mean, sum, stddev; not the weighted ones), allTouched,
+/// Options: stats (default count, min, max, mean, sum, stddev; weighted ones take `addWeighted`), allTouched,
 /// fractional, layer (of a dataset with several), stripRows (rows per window; give a tiled source's
 /// block height to read each block once). Not tSrs or decimalPlaces: the results are unrounded
 /// arrays.
@@ -476,6 +476,16 @@ impl JsZonalStream {
         let window = whole("window", window)?;
         let stream = self.stream.as_mut().ok_or_else(|| JsError::new("the stream is finished"))?;
         stream.add(window, &crate::raster_data(data)?).map_err(js_err)
+    }
+
+    /// `add` with the weights of the same pixels, a typed array of the same length, for weighted
+    /// statistics: a weight equal to `weightNodata` or not finite makes the zone's weighted
+    /// statistics NaN; a negative one throws and ends the stream.
+    #[wasm_bindgen(js_name = addWeighted)]
+    pub fn add_weighted(&mut self, window: f64, data: &JsValue, weights: &JsValue, weight_nodata: Option<f64>) -> Result<(), JsError> {
+        let window = whole("window", window)?;
+        let stream = self.stream.as_mut().ok_or_else(|| JsError::new("the stream is finished"))?;
+        stream.add_weighted(window, &crate::raster_data(data)?, &crate::raster_data(weights)?, weight_nodata).map_err(js_err)
     }
 
     /// The statistics, as `{name: Float64Array}` with one value per zone feature, in layer

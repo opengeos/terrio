@@ -3,6 +3,7 @@
 
 use crate::simplify_wkb::{collect_arrow_binary, export_binary_arrow, read_array};
 use crate::{PyResultExt, invalid, with_warnings};
+use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyList, PyString, PyTuple};
 use terrio::arrow::arrow_schema::Field;
@@ -11,6 +12,7 @@ use terrio::ops::geometry::{
     encode_wkb_optional_srid, is_identity_reprojection, map_opt_many, reproject_wkb_many_with_options, reproject_wkb_many_with_transformer,
 };
 use terrio::ops::vector_geom::GeometryTypeSpec;
+use terrio::vector::cf::CfPolygons;
 use terrio::{
     GeoJsonGeometryOptions, Geometry, GmlCompoundCurve, GmlGeometryOptions, GmlGeometryReadOptions, GmlSrsNameFormat, GmlSwapCoordinates,
     WkbReadOptions,
@@ -33,6 +35,8 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(to_single_wkb, m)?)?;
     m.add_function(wrap_pyfunction!(force_to_wkb, m)?)?;
     m.add_function(wrap_pyfunction!(wkb_to_ewkb, m)?)?;
+    m.add_function(wrap_pyfunction!(_polygons_to_cf, m)?)?;
+    m.add_function(wrap_pyfunction!(_polygons_from_cf, m)?)?;
     Ok(())
 }
 
@@ -1081,4 +1085,46 @@ fn wkb_to_ewkb<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>, srid: Option<i32>,
         let geom = Geometry::from_wkb_with_options(b, &wkb_opts).map_err(terrio::Error::from)?;
         Ok(geom.to_ewkb(srid))
     })
+}
+
+type CfArrays<'py> =
+    (Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<i32>>, Bound<'py, PyArray1<i32>>, Bound<'py, PyArray1<i32>>);
+
+/// The CF-1.8 arrays of WKB polygons: x, y, node_count, part_node_count, interior_ring. Private:
+/// `terrio.xarray` encodes the geometries of zonal cubes with it.
+#[pyfunction]
+fn _polygons_to_cf<'py>(py: Python<'py>, wkb: Vec<Bound<'py, PyBytes>>) -> PyResult<CfArrays<'py>> {
+    let wkb: Vec<Vec<u8>> = wkb.iter().map(|b| b.as_bytes().to_vec()).collect();
+    let cf = with_warnings(py, move || {
+        let geometries = wkb.iter().map(|b| Geometry::from_wkb(b)).collect::<Result<Vec<_>, _>>()?;
+        CfPolygons::from_geometries(&geometries)
+    })?;
+    Ok((
+        PyArray1::from_vec(py, cf.x),
+        PyArray1::from_vec(py, cf.y),
+        PyArray1::from_vec(py, cf.node_count),
+        PyArray1::from_vec(py, cf.part_node_count),
+        PyArray1::from_vec(py, cf.interior_ring),
+    ))
+}
+
+/// The WKB polygons of CF-1.8 arrays, as `_polygons_to_cf` gives them. Private.
+#[pyfunction]
+fn _polygons_from_cf<'py>(
+    py: Python<'py>,
+    x: PyReadonlyArray1<'py, f64>,
+    y: PyReadonlyArray1<'py, f64>,
+    node_count: PyReadonlyArray1<'py, i32>,
+    part_node_count: PyReadonlyArray1<'py, i32>,
+    interior_ring: PyReadonlyArray1<'py, i32>,
+) -> PyResult<Vec<Bound<'py, PyBytes>>> {
+    let cf = CfPolygons {
+        x: x.as_array().to_vec(),
+        y: y.as_array().to_vec(),
+        node_count: node_count.as_array().to_vec(),
+        part_node_count: part_node_count.as_array().to_vec(),
+        interior_ring: interior_ring.as_array().to_vec(),
+    };
+    let wkb: Vec<Vec<u8>> = with_warnings(py, move || Ok(cf.to_geometries()?.iter().map(Geometry::to_wkb).collect()))?;
+    Ok(wkb.iter().map(|b| PyBytes::new(py, b)).collect())
 }

@@ -1249,12 +1249,82 @@ fn zonal_reducer_rejects_out_of_order() {
     assert!(e.to_string().contains("past the last of 3"), "{e}");
 }
 
+/// A reducer fed each window's weights gives the weighted statistics of `zonal_stats` with the
+/// same weighting raster, in every pixel mode, with and without weight nodata (one nodata weight,
+/// in zone 1, makes only that zone's weighted statistics null), and its other statistics too.
 #[test]
-fn zonal_reducer_rejects_weighted() {
-    let (ds, _, l) = reducer_fixture();
-    let o = ZonalOptions { stats: vec![S::WeightedMean], ..Default::default() };
-    let e = terrio::ops::zonal::ZonalReducer::new(&l, Grid::like(&ds), &o, None).err().unwrap();
-    assert!(e.to_string().contains("weighted statistics need a weighting raster"), "{e}");
+fn zonal_reducer_with_weights_matches_zonal_stats() {
+    use terrio::ops::zonal::{ZonalReducer, ZonalWeight};
+    let (ds, pixels, l) = reducer_fixture();
+    let cols = ds.raster.cols;
+    let mut weights: Vec<f64> = (0..pixels.len()).map(|i| ((i * 7) % 5) as f64 * 0.5).collect();
+    // Row 120, column 130: inside zone 1 only.
+    weights[120 * cols + 130] = 99.;
+    for weight_nodata in [None, Some(99.)] {
+        let cfg = RasterConfig {
+            cols,
+            rows: ds.raster.rows,
+            data_type: DataType::F32,
+            nodata: weight_nodata.unwrap_or(0.),
+            ..Default::default()
+        };
+        let mut w = RasterDataset::new(Raster::from_data(cfg, weights.clone()).unwrap(), weight_nodata.is_some());
+        w.raster.crs = ds.raster.crs.clone();
+        w.set_geo_transform(ds.geo_transform());
+        for o in pixel_inclusion_modes() {
+            let stats = [S::WeightedMean, S::WeightedSum, S::WeightedStdDev, S::Mean, S::Count];
+            let o = ZonalOptions { stats: stats.to_vec(), weights: Some(ZonalWeight::new(LazyRaster::from(w.clone()), 1)), ..o };
+            let expected = zonal_stats_table(&l, &ds, &o);
+            assert_eq!(expected[0][1] == V::Null, weight_nodata.is_some(), "{:?}", expected[0]);
+            assert!(expected[0][0] != V::Null, "{:?}", expected[0]);
+            let reducer = ZonalReducer::new(&l, Grid::like(&ds), &o, Some(7)).unwrap();
+            let mut stream = reducer.stream(Some(0.));
+            for (i, &win) in reducer.windows().iter().enumerate() {
+                let data = window_data(&pixels, cols, win);
+                let e = stream.add(i, &data).err().unwrap();
+                assert!(e.to_string().contains("need the window's weights"), "{e}");
+                let weight_values =
+                    (win.y..win.y + win.height).flat_map(|row| weights[row * cols + win.x..][..win.width].iter().map(|&v| v as f32));
+                stream.add_weighted(i, &data, &terrio::raster::RasterData::F32(weight_values.collect()), weight_nodata).unwrap();
+            }
+            assert_eq!(
+                stream.finish().unwrap(),
+                expected,
+                "all_touched {} fractional {} nodata {weight_nodata:?}",
+                o.all_touched,
+                o.fractional
+            );
+        }
+    }
+}
+
+/// A negative weight is an error that ends the stream, as it ends `zonal_stats`; weights of the
+/// wrong length are refused before any pixel is added.
+#[test]
+fn zonal_reducer_negative_weight_ends_the_stream() {
+    use terrio::raster::RasterData;
+    let (ds, pixels, l) = reducer_fixture();
+    let o = ZonalOptions { stats: vec![S::WeightedSum], ..Default::default() };
+    let reducer = terrio::ops::zonal::ZonalReducer::new(&l, Grid::like(&ds), &o, Some(7)).unwrap();
+    let w = reducer.windows()[0];
+    let data = window_data(&pixels, ds.raster.cols, w);
+    let mut stream = reducer.stream(Some(0.));
+    let e = stream.add_weighted(0, &data, &RasterData::F64(vec![1.; 3]), None).err().unwrap();
+    assert!(e.to_string().contains("weights for"), "{e}");
+    let e = stream.add_weighted(0, &data, &RasterData::F64(vec![-1.; data.len()]), None).err().unwrap();
+    assert!(e.to_string().contains("negative weight"), "{e}");
+    let e = stream.add_weighted(0, &data, &RasterData::F64(vec![1.; data.len()]), None).err().unwrap();
+    assert!(e.to_string().contains("stream is ended"), "{e}");
+    assert!(stream.check_complete().unwrap_err().to_string().contains("stream is ended"));
+    // Without a weighted statistic the weights are not read: a negative one is no error.
+    let o = ZonalOptions { stats: vec![S::Mean], ..Default::default() };
+    let reducer = terrio::ops::zonal::ZonalReducer::new(&l, Grid::like(&ds), &o, Some(7)).unwrap();
+    let mut stream = reducer.stream(Some(0.));
+    for (i, &w) in reducer.windows().iter().enumerate() {
+        let data = window_data(&pixels, ds.raster.cols, w);
+        stream.add_weighted(i, &data, &RasterData::F64(vec![-1.; data.len()]), None).unwrap();
+    }
+    stream.finish().unwrap();
 }
 
 #[test]
