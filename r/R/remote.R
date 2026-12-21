@@ -2,11 +2,14 @@
 # SPDX-License-Identifier: MIT
 
 .redact_url_query <- function(path) {
-  if (is.character(path) && length(path) == 1L && !is.na(path) && grepl("\\?", path)) {
-    sub("\\?.*$", "?<redacted>", path)
-  } else {
-    path
+  if (!is.character(path) || length(path) != 1L || is.na(path)) {
+    return(path)
   }
+  if (!grepl("://", path, fixed = TRUE) && !grepl("^/vsi[a-z0-9_]+/", path)) {
+    return(path)
+  }
+  path <- gsub("(://)[^/?#]*@", "\\1", path)
+  sub("([?#]).*$", "\\1<redacted>", path)
 }
 
 .check_remote_nonempty_str <- function(val, arg_name, allow_whitespace_only = FALSE) {

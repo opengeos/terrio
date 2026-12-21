@@ -150,7 +150,9 @@
 #' @param attrs Optional `data.frame` of feature attributes when `x` is a
 #'   character vector of WKT geometries or a 'wk' vector.
 #' @param name Virtual filename hint when `x` is a `raw` vector.
-#' @return An object of class `"terrio_vect"`.
+#' @return An object of class `"terrio_vect"`. Saving a URL-backed vector with
+#'   `saveRDS()` stores the source URL verbatim (including any query-string
+#'   credentials) so `readRDS()` can reopen it.
 #' @export
 #' @examples
 #' poly <- tr_vector("POLYGON ((-100 18, -98 18, -98 20, -100 20, -100 18))", crs = "EPSG:4326")

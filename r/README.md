@@ -42,7 +42,11 @@ yet.
 
 The package builds the engine with `parquet`, `remote` (on native builds), `zarr`,
 `netcdf-hdf5`, `flatgeobuf`, `tiles`, `webp`, `crs-fallback` and `vector-ops`,
-keeping the build self-contained. Formats and codecs behind other optional
+keeping the build self-contained. Enabling `remote` also compiles the PROJ
+datum-grid transport, which stays off by default unless `TERRIO_NETWORK=ON` or
+`PROJ_NETWORK=ON` is set; saving a URL-backed object with `saveRDS()` keeps the
+source URL verbatim (including query-string credentials) for `readRDS()`.
+Formats and codecs behind other optional
 features, such as LZMA, LERC, JPEG 2000, JPEG XL and AVIF compression, GRIB, and
 point clouds, give a "built without the ... feature" error. To include
 some, name the engine's features in `SAVVY_FEATURES` when installing, for example

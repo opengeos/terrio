@@ -28,7 +28,7 @@
     '}',
     'if (is.null(srv)) stop("Failed to bind port")',
     'writeLines(c(as.character(Sys.getpid()), as.character(port)), ready_file)',
-    'on.exit({ try(close(srv), silent = TRUE); writeLines("done", done_file) }, add = TRUE)',
+    'tryCatch({',
     't0 <- Sys.time()',
     'repeat {',
     '  if (as.numeric(difftime(Sys.time(), t0, units = "secs")) > 90) break',
@@ -101,7 +101,8 @@
     '    writeBin(body, con)',
     '  }',
     '  try(close(con), silent = TRUE)',
-    '}'
+    '}',
+    '}, finally = { try(close(srv), silent = TRUE); writeLines("done", done_file) })'
   ), srv_script)
 
   rbin <- file.path(R.home("bin"), "Rscript")
@@ -270,4 +271,11 @@ test_that("remote HTTP range reads, cache/options, and RDS rehydration work acro
   err_msg <- tryCatch({ dim(r_dead); "" }, error = conditionMessage)
   expect_match(err_msg, "\\?<redacted>")
   expect_false(grepl("SECRET_TOKEN_XYZ", err_msg, fixed = TRUE))
+  redacted_frag <- terrio:::.redact_url_query("https://example.com/a.tif#sig=SECRET_FRAG_XYZ")
+  expect_identical(redacted_frag, "https://example.com/a.tif#<redacted>")
+  redacted_auth <- terrio:::.redact_url_query("https://user:SECRET_PASS_XYZ@example.com/a.tif?sig=SECRET_QUERY_XYZ")
+  expect_identical(redacted_auth, "https://example.com/a.tif?<redacted>")
+  redacted_userinfo <- terrio:::.redact_url_query("https://alice:SECRET_PASS_XYZ@example.com/a.tif")
+  expect_identical(redacted_userinfo, "https://example.com/a.tif")
+  expect_identical(terrio:::.redact_url_query("/tmp/what?design.tif"), "/tmp/what?design.tif")
 })

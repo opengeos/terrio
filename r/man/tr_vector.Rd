@@ -52,7 +52,9 @@ character vector of WKT geometries or a 'wk' vector.}
 \item{name}{Virtual filename hint when \code{x} is a \code{raw} vector.}
 }
 \value{
-An object of class \code{"terrio_vect"}.
+An object of class \code{"terrio_vect"}. Saving a URL-backed vector with
+\code{saveRDS()} stores the source URL verbatim (including any query-string
+credentials) so \code{readRDS()} can reopen it.
 }
 \description{
 Opens vector datasets (\code{FlatGeobuf}, \code{GeoPackage}, \code{GeoJSON}, \code{GeoJSONSeq},

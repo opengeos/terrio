@@ -103,6 +103,8 @@
 #' @return An object of class `"terrio_rast"`. `dim()` of it is
 #'   `c(rows, cols, bands)`, the shape of the array from [tr_read()];
 #'   `print()` and `tr_info()$size` give width x height, as GDAL does.
+#'   Saving a URL-backed raster with `saveRDS()` stores the source URL verbatim
+#'   (including any query-string credentials) so `readRDS()` can reopen it.
 #' @export
 #' @examples
 #' m <- matrix(seq_len(12), nrow = 3, ncol = 4, byrow = TRUE)
