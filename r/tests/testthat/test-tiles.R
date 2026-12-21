@@ -66,6 +66,7 @@ test_that("PMTiles and MBTiles vector archives support open_options and readRDS(
 })
 
 test_that("CSV open_options decode custom coordinate columns and validate invalid open_options", {
+  skip_if_not_installed("jsonlite")
   csv_tf <- tempfile(fileext = ".csv")
   on.exit(unlink(csv_tf), add = TRUE)
   writeLines(c(
@@ -115,13 +116,16 @@ test_that("CSV open_options decode custom coordinate columns and validate invali
     tr_vector(csv_tf, max_features = 1L, open_options = c(OAPIF_MAX_FEATURES = "abc")),
     "must be a nonnegative integer"
   )
-  v_matching_range <- tr_vector(
-    csv_tf,
-    skip = 1L,
-    max_features = 1L,
-    open_options = c(OAPIF_SKIP_FEATURES = "1", OAPIF_MAX_FEATURES = "1")
+  # Matching values pass the conflict guard and reach core's OAPIF source check.
+  expect_error(
+    tr_vector(
+      csv_tf,
+      skip = 1L,
+      max_features = 1L,
+      open_options = c(OAPIF_SKIP_FEATURES = "1", OAPIF_MAX_FEATURES = "1")
+    ),
+    "OAPIF open options require an OAPIF: source"
   )
-  expect_identical(nrow(as.data.frame(v_matching_range)), 1L)
   expect_error(tr_vector("POINT (1 2)", open_options = c(ZOOM_LEVEL = "1")), "open_options")
 
   pts <- tr_vector("POINT (1 2)", crs = "EPSG:4326")
@@ -129,6 +133,7 @@ test_that("CSV open_options decode custom coordinate columns and validate invali
 })
 
 test_that("PMTiles and MBTiles raster archives support overviews and lazy windowed reads", {
+  skip_if_not_installed("jsonlite")
   r <- tr_raster(
     matrix(seq_len(64L * 64L) %% 255L, 64L, 64L, byrow = TRUE),
     ext = c(xmin = -11040000, ymin = 2190000, xmax = -11020000, ymax = 2210000),
@@ -154,15 +159,16 @@ test_that("PMTiles and MBTiles raster archives support overviews and lazy window
     win <- tr_read_window(rt, col = 1L, row = 1L, width = min(16L, d[2L]), height = min(16L, d[1L]))
     expect_identical(dim(win)[1L:2L], c(min(16L, d[1L]), min(16L, d[2L])))
 
-    ov_dims <- inf$overviews[1L, ]
+    ov <- tr_overviews(rt)
+    expect_gte(nrow(ov), 1L)
     ovr <- tr_read_window(
       rt,
       col = 1L,
       row = 1L,
-      width = min(16L, ov_dims[2L]),
-      height = min(16L, ov_dims[1L]),
-      overview = 1L
+      width = min(16L, ov$width[1L]),
+      height = min(16L, ov$height[1L]),
+      overview = ov$level[1L]
     )
-    expect_identical(dim(ovr)[1L:2L], c(min(16L, ov_dims[1L]), min(16L, ov_dims[2L])))
+    expect_identical(dim(ovr)[1L:2L], c(min(16L, ov$height[1L]), min(16L, ov$width[1L])))
   }
 })
