@@ -4,6 +4,8 @@
 //! The pixel window of a bounding-box clip, as `gdal raster clip --bbox` computes it
 //! (reference: GDAL 3.13.3).
 
+use crate::crs::{SpatialRef, Transformer};
+use crate::vector::{Layer, layer_extent};
 use crate::{Error, Result, Window};
 
 /// The window of a north-up `width` x `height` grid with geotransform `gt` that covers `bbox`
@@ -40,9 +42,46 @@ pub fn bbox_window(gt: &[f64; 6], width: usize, height: usize, bbox: [f64; 4]) -
     Ok(Window::new(x0 as usize, y0 as usize, (x1 - x0) as usize, (y1 - y0) as usize))
 }
 
+/// The window of a north-up grid that covers a vector layer's extent, as
+/// `gdal raster clip --like/--geometry --only-bbox` computes it (reference: GDAL 3.13.3).
+///
+/// The extent is taken in the layer's own CRS and, when both CRSs are known and differ, its
+/// bounds are transformed into `raster_srs` with 21 densification points per edge
+/// (`gdalalg_raster_clip.cpp:187-213`, `gdal_translate_lib.cpp:927-947`), so the window covers the
+/// curved outline rather than only the reprojected vertices. [`bbox_window`] then snaps it.
+///
+/// # Errors
+///
+/// [`Error::InvalidArgument`] when the layer has no geometry or the window is rejected by
+/// [`bbox_window`]; a CRS transformation error otherwise.
+pub fn vector_bbox_window(gt: &[f64; 6], width: usize, height: usize, raster_srs: &SpatialRef, layer: &Layer) -> Result<Window> {
+    let ext = layer_extent(layer).ok_or_else(|| Error::InvalidArgument("the vector layer has no geometry".to_string()))?;
+    let layer_srs = SpatialRef::from_layer(layer);
+    let ext = if !raster_srs.is_unknown() && !layer_srs.is_unknown() && !raster_srs.same_as(&layer_srs) {
+        Transformer::new(&layer_srs, raster_srs)?.transform_bounds_densified(ext, 21)?
+    } else {
+        ext
+    };
+    bbox_window(gt, width, height, [ext.0, ext.1, ext.2, ext.3])
+}
+
 #[cfg(test)]
 mod tests {
-    use super::bbox_window;
+    use super::{bbox_window, vector_bbox_window};
+    use crate::crs::SpatialRef;
+    use crate::vector::{Coord, Geometry, Layer};
+
+    fn poly_layer(epsg: Option<u32>, pts: &[(f64, f64)]) -> Layer {
+        let mut l = Layer::new("p");
+        if let Some(e) = epsg {
+            l = l.with_crs_epsg(e);
+        }
+        let ring = pts.iter().map(|&(x, y)| Coord::xy(x, y)).collect();
+        l.add_feature(Some(Geometry::polygon(ring, vec![])), &[]).unwrap();
+        l
+    }
+
+    const WGS_POLY: [(f64, f64); 5] = [(-105.0, 40.0), (-104.7, 40.1), (-104.6, 40.3), (-104.9, 40.35), (-105.0, 40.0)];
 
     const GT: [f64; 6] = [100.0, 10.0, 0.0, 200.0, 0.0, -10.0];
 
@@ -78,5 +117,41 @@ mod tests {
             gt[i] = f64::NAN;
             assert!(bbox_window(&gt, 10, 10, [110.0, 150.0, 130.0, 180.0]).is_err(), "NaN at gt[{i}]");
         }
+    }
+
+    // 1200x600 grid of 100 m pixels over EPSG:32613 [440000, 4420000, 560000, 4480000].
+    const UTM_GT: [f64; 6] = [440000.0, 100.0, 0.0, 4480000.0, 0.0, -100.0];
+
+    #[test]
+    fn cross_crs_extent_uses_densified_bounds() {
+        let layer = poly_layer(Some(4326), &WGS_POLY);
+        let utm = SpatialRef::from_epsg(32613).unwrap();
+        let w = vector_bbox_window(&UTM_GT, 1200, 600, &utm, &layer).unwrap();
+        // GDAL 3.13.0dev `gdal raster clip --like poly.geojson --only-bbox`: 342x390 at
+        // origin (500000, 4466700), i.e. pixel offset (600, 133).
+        assert_eq!((w.x, w.y, w.width, w.height), (600, 133, 342, 390));
+    }
+
+    #[test]
+    fn same_crs_extent_equals_bbox_window() {
+        let layer = poly_layer(Some(32613), &[(500000.0, 4430000.0), (510000.0, 4430000.0), (510000.0, 4440000.0), (500000.0, 4430000.0)]);
+        let utm = SpatialRef::from_epsg(32613).unwrap();
+        let w = vector_bbox_window(&UTM_GT, 1200, 600, &utm, &layer).unwrap();
+        let e = bbox_window(&UTM_GT, 1200, 600, [500000.0, 4430000.0, 510000.0, 4440000.0]).unwrap();
+        assert_eq!(w, e);
+    }
+
+    #[test]
+    fn unknown_layer_crs_skips_transform() {
+        let layer = poly_layer(None, &[(500000.0, 4430000.0), (510000.0, 4430000.0), (510000.0, 4440000.0), (500000.0, 4430000.0)]);
+        let utm = SpatialRef::from_epsg(32613).unwrap();
+        let w = vector_bbox_window(&UTM_GT, 1200, 600, &utm, &layer).unwrap();
+        assert_eq!((w.width, w.height), (100, 100));
+    }
+
+    #[test]
+    fn empty_layer_is_invalid_argument() {
+        let utm = SpatialRef::from_epsg(32613).unwrap();
+        assert!(vector_bbox_window(&UTM_GT, 1200, 600, &utm, &Layer::new("e")).is_err());
     }
 }
