@@ -51,3 +51,27 @@ fn a_damaged_source_leaves_the_existing_output_and_its_sidecar() {
         assert_eq!(names(dir), ["damaged.tif", "good.tif", "zones.geojson"], "{args:?}");
     }
 }
+
+/// A virtual mosaic written over one of its sources would replace its pixels with XML naming
+/// itself: refused, the source left as it was.
+#[test]
+fn a_virtual_mosaic_over_one_of_its_sources_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let zones = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"v":1},"geometry":{"type":"Polygon","coordinates":[[[0,0],[2,0],[2,1],[0,1],[0,0]]]}}]}"#;
+    std::fs::write(dir.join("zones.geojson"), zones).unwrap();
+    let made = terrio(dir, &["rasterize", "zones.geojson", "a.tif", "-a", "v", "--tr", "0.1", "0.1"]);
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    let made = terrio(dir, &["mosaic", "a.tif", "m.vrt"]);
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    let commands: [&[&str]; 3] =
+        [&["mosaic", "a.tif", "a.tif", "-f", "VRT"], &["mosaic", "m.vrt", "m.vrt"], &["mosaic", "a.tif", "./a.tif", "-f", "vrt"]];
+    for args in commands {
+        let source = if args[1] == "m.vrt" { "m.vrt" } else { "a.tif" };
+        let before = std::fs::read(dir.join(source)).unwrap();
+        let result = terrio(dir, args);
+        assert!(!result.status.success(), "{args:?} wrote over its source");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("source"), "{args:?}: {}", String::from_utf8_lossy(&result.stderr));
+        assert_eq!(std::fs::read(dir.join(source)).unwrap(), before, "{args:?}");
+    }
+}
