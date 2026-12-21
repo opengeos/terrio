@@ -92,6 +92,28 @@ fn cube_cells_equal_wide_columns() {
     }
 }
 
+/// `frac_V` over time: a `statistic` entry per value, the wide columns' values in each cell.
+#[test]
+fn frac_cells_equal_wide_columns() {
+    let sources = || vec![labelled(1.0, Some("2024-07-01"), None, "2024_07_01"), labelled(2.0, Some("2024-07-11"), None, "2024_07_11")];
+    let options = ZonalOptions { stats: vec![Statistic::parse("frac_2").unwrap(), Statistic::parse("frac_6").unwrap()], ..options() };
+    let cube = zonal_cube(&zones(), &mut sources(), &options, "classes").unwrap();
+    assert_eq!(cube.statistics.iter().map(|s| s.name()).collect::<Vec<_>>(), ["frac_2", "frac_6"]);
+    let values = f64s(&cube.variables[0].values);
+    let wide = zonal_stats(&zones(), &mut sources(), &options).unwrap();
+    let column = |name: &str| wide.schema.fields().iter().position(|f| f.name == name).unwrap();
+    for f in 0..2 {
+        for (t, time) in ["2024_07_01", "2024_07_11"].iter().enumerate() {
+            for (s, stat) in ["frac_2", "frac_6"].iter().enumerate() {
+                let expected = number(&wide.features[f].attributes[column(&format!("{time}_{stat}"))]);
+                assert_eq!(values[(f * 2 + t) * 2 + s], expected, "{time} {stat} feature {f}");
+            }
+        }
+    }
+    // Zone 0 holds 1, 2, 5, 6, 9, 10, 13, 14 on the first date, twice those on the second.
+    assert_eq!(&values[..4], [0.125, 0.125, 0.125, 0.0]);
+}
+
 #[test]
 fn no_labels_no_time_gives_geometry_statistic() {
     let mut sources = vec![ZonalSource { raster: raster(1.0), bands: vec![ZonalBand::new(1, "dem_b1")] }];

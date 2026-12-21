@@ -35,6 +35,11 @@ EXACT_VALUES = {"mode", "minority", "variety"}
 INTEGER = {"variety"}
 RTOL, ATOL = 2e-7, 1e-7
 
+
+def exact_only(stat):
+    """Taken from exactextract alone: `EXACT_ONLY`, and `frac_V` (exactextract's `frac` of V)."""
+    return stat in EXACT_ONLY or stat.startswith("frac_")
+
 gdal.UseExceptions()
 ogr.UseExceptions()
 
@@ -105,19 +110,19 @@ def expected(value, weights, zones, work, label, stats):
         args += ["--weights", weights]
     # GDAL 3.13.3 advertises median but rejects it; exactextract supplies that oracle.
     for stat in stats:
-        if stat not in EXACT_ONLY:
+        if not exact_only(stat):
             args += ["--stat", ORACLE_NAMES.get(stat, stat)]
     run(args)
     reference = []
     for feature in rows(output):
         fields = {feature.GetFieldDefnRef(i).GetName(): feature.GetField(i) for i in range(feature.GetFieldCount())}
         for stat in stats:
-            if stat not in EXACT_ONLY:
+            if not exact_only(stat):
                 index = feature.GetFieldIndex(ORACLE_NAMES.get(stat, stat))
                 if feature.GetFieldDefnRef(index).GetType() != ogr.OFTReal:
                     raise AssertionError(f"GDAL {stat} is not a Real field")
         # Single input bands receive the statistic's name in GDAL's schema.
-        reference.append({s: fields[ORACLE_NAMES.get(s, s)] for s in stats if s not in EXACT_ONLY})
+        reference.append({s: fields[ORACLE_NAMES.get(s, s)] for s in stats if not exact_only(s)})
     ds = gdal.Open(str(value))
     gt = ds.GetGeoTransform()
     # Exactextract casts quantiles to the source type. Use the same stored samples
@@ -126,12 +131,18 @@ def expected(value, weights, zones, work, label, stats):
         xmin=gt[0], ymin=gt[3] + ds.RasterYSize * gt[5],
         xmax=gt[0] + ds.RasterXSize * gt[1], ymax=gt[3],
         nodata=ds.GetRasterBand(1).GetNoDataValue(), srs_wkt=ds.GetProjection())
-    requests = [EXACT_ONLY.get(s, ORACLE_NAMES.get(s, s)) for s in stats] + ["values", "coverage"]
+    fracs = [s for s in stats if s.startswith("frac_")]
+    requests = [EXACT_ONLY.get(s, ORACLE_NAMES.get(s, s)) for s in stats if s not in fracs] + ["values", "coverage"]
+    requests += ["unique", "frac"] if fracs else []
     exact = exact_extract(source, str(zones), requests, weights=str(weights) if weights else None)
     for got, ref in zip(exact, reference, strict=True):
         ref["candidates"] = candidates(got["properties"])
         for stat in stats:
-            if stat in EXACT_ONLY:
+            if stat in fracs:
+                unique, frac = got["properties"].get("unique"), got["properties"].get("frac")
+                # exactextract lists the values present: 0 for another, none for an empty zone.
+                ref[stat] = None if unique is None or len(unique) == 0 else float(np.sum(frac[unique == float(stat[5:])]))
+            elif stat in EXACT_ONLY:
                 ref[stat] = got["properties"].get(ORACLE_NAMES.get(stat, stat))
             else:
                 check_number(got["properties"].get(ORACLE_NAMES.get(stat, stat)), ref[stat], f"oracle {label} {stat}")
@@ -225,10 +236,18 @@ def main():
         work = Path(directory)
         for name in ["usgs_dem.tif", "nlcd_knoxville.tif"]:
             value, weights, zones = prepare(args.data, work, name)
+            # Land-cover classes: the four most frequent of the clipped raster and one it lacks.
+            classes = []
+            if name.startswith("nlcd"):
+                ds = gdal.Open(str(value))  # held: its band is freed with it
+                pixels, nodata = ds.ReadAsArray().ravel(), ds.GetRasterBand(1).GetNoDataValue()
+                present, counts = np.unique(pixels[pixels != nodata] if nodata is not None else pixels, return_counts=True)
+                ds = None
+                classes = [int(v) for v in present[np.argsort(-counts)[:4]]] + [int(present.max()) + 1]
             for kind in ["coverage", "positive", "nodata"]:
                 label = name + "-" + kind
                 weight = None if kind == "coverage" else weights[kind]
-                stats = STATS + (WEIGHTED if weight else [])
+                stats = STATS + (WEIGHTED if weight else []) + [f"frac_{c}" for c in classes]
                 try:
                     reference = expected(value, weight, zones, work, label, stats)
                 except Exception as error:

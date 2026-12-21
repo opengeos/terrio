@@ -4399,6 +4399,10 @@ attributes, feature IDs, CRS, Real output types and null weighted statistics are
 checked separately and exactly. These are numeric comparisons within tolerance,
 not pixel-identical claims.
 
+`frac_V` is compared with exactextract 0.3.0's `frac` alone (GDAL 3.13.3 has no such statistic),
+on the NLCD cases, for the four most frequent classes of the clipped raster and one value it
+lacks, within the allowance above.
+
 Quantiles (`quantile_25`, `quantile_75`), `mode`, `minority`, `variety`, `variance` and `cv`
 are compared with exactextract 0.3.0 on the same Float64 samples: quantiles, variance and cv
 within the allowance above, and mode, minority and variety exactly, except where several values'

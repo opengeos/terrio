@@ -316,6 +316,18 @@ too, so it no longer gives a `Layer` with `bands=`. Squeeze the dimension first
   float64 for other input types. NaN where a zone has no valid pixel.
 - A Dataset gives one such variable per spatial variable, sharing `geometry`.
 
+The share of each class of a land-cover map is the `mean` of a `category` dimension of 0/1
+layers. It equals `frac_V` for every class V (with `fractional=True`, the covered area of V
+over the covered valid area), with no class to name in `stats`:
+
+```python
+classes = [11, 21, 41, 42]  # or np.unique of the map
+cat = xr.DataArray(classes, dims="category", coords={"category": classes})
+onehot = (lc == cat).astype("float32").where(lc != nodata)  # (y, x, category); drop .where without nodata
+share = onehot.terrio.zonal_stats("zones.gpkg", stats=["mean"], fractional=True)
+share.sel(category=41)  # share of class 41 in each zone; a time dimension works the same way
+```
+
 Options: `stats`, `all_touched`, `fractional`, `layer` and `batch_bytes`. The cube is reduced a
 few slices at a time (whole dask chunks of its first other dimension), holding about
 `batch_bytes` (512 MiB by default): only the strips holding zone pixels are read, and of a dask
