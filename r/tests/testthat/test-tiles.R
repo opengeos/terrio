@@ -107,6 +107,21 @@ test_that("CSV open_options decode custom coordinate columns and validate invali
     tr_vector(csv_tf, max_features = 1L, open_options = c(OAPIF_MAX_FEATURES = "2")),
     "conflicting `max_features` and `OAPIF_MAX_FEATURES`"
   )
+  expect_error(
+    tr_vector(csv_tf, skip = 1L, open_options = c(OAPIF_SKIP_FEATURES = "abc")),
+    "must be a nonnegative integer"
+  )
+  expect_error(
+    tr_vector(csv_tf, max_features = 1L, open_options = c(OAPIF_MAX_FEATURES = "abc")),
+    "must be a nonnegative integer"
+  )
+  v_matching_range <- tr_vector(
+    csv_tf,
+    skip = 1L,
+    max_features = 1L,
+    open_options = c(OAPIF_SKIP_FEATURES = "1", OAPIF_MAX_FEATURES = "1")
+  )
+  expect_identical(nrow(as.data.frame(v_matching_range)), 1L)
   expect_error(tr_vector("POINT (1 2)", open_options = c(ZOOM_LEVEL = "1")), "open_options")
 
   pts <- tr_vector("POINT (1 2)", crs = "EPSG:4326")

@@ -926,7 +926,7 @@ tr_write_vector <- function(
   if (is.null(options)) {
     return(list(keys = character(), vals = character()))
   }
-  if (!is.atomic(options) || is.list(options) || anyNA(options)) {
+  if (!is.atomic(options) || anyNA(options)) {
     stop(sprintf("`%s` must be a named vector or `'KEY=VALUE'` character strings.", arg_name), call. = FALSE)
   }
   if (!length(options)) {

@@ -158,14 +158,15 @@
 #' @param attrs Optional `data.frame` of feature attributes when `x` is a
 #'   character vector of WKT geometries or a 'wk' vector.
 #' @param name Virtual filename hint when `x` is a `raw` vector.
-#' @param open_options Driver open options as a named character vector or
-#'   `"KEY=VALUE"` strings (e.g. `c(ZOOM_LEVEL = "2", CLIP = "NO")` for
-#'   `PMTiles`/`MBTiles`, `X_POSSIBLE_NAMES`/`Y_POSSIBLE_NAMES` for `CSV`).
+#' @param open_options Driver open options as a named vector (coerced to
+#'   character) or `"KEY=VALUE"` strings (e.g. `c(ZOOM_LEVEL = "2", CLIP = "NO")`
+#'   for `PMTiles`/`MBTiles`, `X_POSSIBLE_NAMES`/`Y_POSSIBLE_NAMES` for `CSV`).
 #'   Applies only when reading a file, URL or raw bytes.
 #' @return An object of class `"terrio_vect"`. Saving a file- or URL-backed
 #'   vector with `saveRDS()` stores the source location and `open_options`
-#'   verbatim (including any query-string or option credentials) so
-#'   `readRDS()` can reopen it.
+#'   verbatim in plaintext (including any query-string or option credentials) so
+#'   `readRDS()` can reopen it; avoid sharing `.rds` files saved with
+#'   credential-bearing URLs or options.
 #' @export
 #' @examples
 #' poly <- tr_vector("POLYGON ((-100 18, -98 18, -98 20, -100 20, -100 18))", crs = "EPSG:4326")

@@ -52,16 +52,17 @@ character vector of WKT geometries or a 'wk' vector.}
 
 \item{name}{Virtual filename hint when \code{x} is a \code{raw} vector.}
 
-\item{open_options}{Driver open options as a named character vector or
-\code{"KEY=VALUE"} strings (e.g. \code{c(ZOOM_LEVEL = "2", CLIP = "NO")} for
-\code{PMTiles}/\code{MBTiles}, \code{X_POSSIBLE_NAMES}/\code{Y_POSSIBLE_NAMES} for \code{CSV}).
+\item{open_options}{Driver open options as a named vector (coerced to
+character) or \code{"KEY=VALUE"} strings (e.g. \code{c(ZOOM_LEVEL = "2", CLIP = "NO")}
+for \code{PMTiles}/\code{MBTiles}, \code{X_POSSIBLE_NAMES}/\code{Y_POSSIBLE_NAMES} for \code{CSV}).
 Applies only when reading a file, URL or raw bytes.}
 }
 \value{
 An object of class \code{"terrio_vect"}. Saving a file- or URL-backed vector
 with \code{saveRDS()} stores the source location and \code{open_options}
-verbatim (including any query-string or option credentials) so \code{readRDS()}
-can reopen it.
+verbatim in plaintext (including any query-string or option credentials) so
+\code{readRDS()} can reopen it; avoid sharing \code{.rds} files saved with
+credential-bearing URLs or options.
 }
 \description{
 Opens vector datasets (\code{FlatGeobuf}, \code{GeoPackage}, \code{GeoJSON}, \code{GeoJSONSeq},
