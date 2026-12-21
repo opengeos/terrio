@@ -160,6 +160,19 @@ def test_valid_pixels_on_a_line():
         assert np.isnan(out[[0, 2]]).all() and np.isnan(out[1, 8])
 
 
+def test_holes_of_a_long_line():
+    """Only the points near the holes are used, which must not show."""
+    interpolate = pytest.importorskip("scipy.interpolate")
+    row = np.full((3, 300), np.nan)
+    row[1] = np.random.default_rng(3).random(300) * 100
+    known = np.setdiff1d(np.arange(300), [20, 21, 22, 150, 260])
+    spline = interpolate.CubicSpline(known, row[1, known], bc_type="natural")(np.arange(300))
+    row[1, np.setdiff1d(np.arange(300), known)] = np.nan
+    da = array(row, 100 + 30.0 * np.arange(300), -30.0 * np.arange(3), np.nan)
+    out = da.terrio.interpolate_na("cubic").values
+    np.testing.assert_allclose(out[1], spline, atol=1e-6)
+
+
 @pytest.mark.parametrize("method", METHODS)
 def test_function_agrees_with_the_accessor(method, tmp_path):
     values, x, y = surface(dy=-20.0)

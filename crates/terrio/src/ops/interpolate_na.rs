@@ -85,7 +85,7 @@ impl Default for InterpolateNaOptions<'_> {
 ///
 /// Returns a single-band raster with the source's nodata and georeferencing. `Nearest` keeps the
 /// band's type, and the other methods return Float64. These leave the pixels outside the convex
-/// hull of the valid ones at nodata, or unchanged when the band has none. Distances are in the
+/// hull of the valid ones at the band's nodata value, or unchanged when it has no nodata value. Distances are in the
 /// raster's coordinates, so they account for pixels that are not square.
 ///
 /// ```no_run
@@ -358,34 +358,66 @@ fn interpolate_with_margin(
         return Ok(());
     }
     if let Some(grid) = grid {
-        let mut cells: Vec<f64> = grid.pixel.iter().map(|&k| values[k]).collect();
-        interpolate_with_margin(&mut cells, &grid.valid, &grid.x, &grid.y, method, fill, margin)?;
-        for k in (0..valid.len()).filter(|&k| !valid[k]) {
-            values[k] = cells[grid.cell[k]];
-        }
+        let cells: Vec<f64> = grid.pixel.iter().map(|&k| values[k]).collect();
+        let (px, py) = positions(&grid.x, &grid.y);
+        let interpolant = Interpolant::new(&cells, &grid.valid, &px, &py, method, margin)?;
+        crate::par::chunks_mut_coarse(values, x.len(), |i, row| {
+            let mut hint = None;
+            for (j, v) in row.iter_mut().enumerate() {
+                let k = i * x.len() + j;
+                if !valid[k] {
+                    let cell = grid.cell[k];
+                    let at = if grid.valid[cell] {
+                        Some(cells[cell])
+                    } else {
+                        interpolant.at(px[cell % px.len()], py[cell / px.len()], &mut hint)
+                    };
+                    *v = at.or(fill).unwrap_or(*v);
+                }
+            }
+        });
         return Ok(());
     }
     let (px, py) = positions(x, y);
+    let interpolant = Interpolant::new(values, valid, &px, &py, method, margin)?;
     let w = px.len();
-    let keep = kept_points(valid, w, py.len(), margin);
-    let points: Vec<_> = (0..valid.len()).filter(|&k| keep[k]).map(|k| (px[k % w], py[k / w], values[k])).collect();
-    drop(keep);
-    let line = Line::new(&points, method);
-    let surface = if line.is_none() { Some(Surface::new(points, method)?) } else { None };
     crate::par::chunks_mut_coarse(values, w, |i, row| {
         let mut hint = None;
         for (j, v) in row.iter_mut().enumerate() {
             if !valid[i * w + j] {
-                let at = match (&line, &surface) {
-                    (Some(line), _) => line.at(px[j], py[i]),
-                    (_, Some(surface)) => surface.at(px[j], py[i], &mut hint),
-                    _ => None,
-                };
-                *v = at.or(fill).unwrap_or(*v);
+                *v = interpolant.at(px[j], py[i], &mut hint).or(fill).unwrap_or(*v);
             }
         }
     });
     Ok(())
+}
+
+/// The interpolant of the valid pixels of a grid.
+enum Interpolant {
+    Line(Line),
+    Surface(Surface),
+}
+
+impl Interpolant {
+    /// From the pixels at most `margin` cells away from those to fill, at the positions `px` and `py`.
+    fn new(values: &[f64], valid: &[bool], px: &[f64], py: &[f64], method: ScatteredMethod, margin: usize) -> Result<Self> {
+        let w = px.len();
+        let keep = kept_points(valid, w, py.len(), margin);
+        let points: Vec<_> = (0..valid.len()).filter(|&k| keep[k]).map(|k| (px[k % w], py[k / w], values[k])).collect();
+        drop(keep);
+        Ok(match Line::new(&points, method) {
+            Some(line) => Self::Line(line),
+            None => Self::Surface(Surface::new(points, method)?),
+        })
+    }
+
+    /// The value at a point, or `None` outside the points' convex hull. `hint` is as in [`Surface::at`].
+    fn at(&self, x: f64, y: f64, hint: &mut Option<FixedVertexHandle>) -> Option<f64> {
+        match self {
+            Self::Line(line) => line.at(x, y),
+            Self::Surface(surface) => surface.at(x, y, hint),
+        }
+    }
 }
 
 /// The valid pixels the interpolation needs.
@@ -967,6 +999,12 @@ mod tests {
         let mut v = [0.0, 5.0, 6.0];
         interpolate(&mut v, &[false, true, true], &[1.0, 1.0, 2.0], &[0.0], ScatteredMethod::Linear, None).unwrap();
         assert_eq!(v, [5.0, 5.0, 6.0]);
+        // Without a fill value, missing pixels at the same place each keep their own.
+        for method in [ScatteredMethod::Linear, ScatteredMethod::Cubic] {
+            let mut v = [10.0, 20.0, 30.0, 40.0];
+            interpolate(&mut v, &[true, false, false, false], &[0.0, 2.0, 1.0, 2.0], &[0.0], method, None).unwrap();
+            assert_eq!(v, [10.0, 20.0, 30.0, 40.0]);
+        }
     }
 
     #[test]

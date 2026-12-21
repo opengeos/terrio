@@ -582,7 +582,10 @@ def read_info(
     force_total_bounds=False,
     **kwargs,
 ):
-    """A dataset's metadata, as pyogrio's `read_info` returns it (from a full read)."""
+    """A dataset's metadata, as pyogrio's `read_info` returns it.
+
+    The whole layer is read, but its geometries are only summarized (type and bounds).
+    """
     _unsupported(**kwargs)
     with _scope():
         meta, *_ = _read(path_or_buffer, layer=layer, encoding=encoding, summarize=True)
