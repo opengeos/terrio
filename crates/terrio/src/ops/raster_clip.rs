@@ -7,7 +7,7 @@
 use super::translate::{TranslateOptions, translate};
 use super::warp::{AlphaBand, Cutline, Polygons, WarpOptions, warp};
 use crate::crs::{SpatialRef, Transformer};
-use crate::vector::{Geometry, Layer, layer_extent};
+use crate::vector::{Geometry, Layer};
 use crate::{Error, RasterDataset, Result, Window};
 
 /// The window of a north-up `width` x `height` grid with geotransform `gt` that covers `bbox`
@@ -58,12 +58,19 @@ pub fn bbox_window(gt: &[f64; 6], width: usize, height: usize, bbox: [f64; 4]) -
 /// an extent that reaches past the grid, even partly, is refused, as `gdal raster clip` passes
 /// `-epo` unless `--allow-bbox-outside-source` is given.
 ///
+/// Only the layer's areal features count, as in GDAL's clip template: points and lines are
+/// skipped with a warning, and a collection with an areal member counts whole.
+///
 /// # Errors
 ///
-/// [`Error::InvalidArgument`] when the layer has no geometry or the window is rejected by
-/// [`bbox_window`]; a CRS transformation error otherwise.
+/// [`Error::InvalidArgument`] when the layer has no areal feature, an areal feature is invalid,
+/// or the window is rejected by [`bbox_window`]; a CRS transformation error otherwise.
 pub fn vector_bbox_window(gt: &[f64; 6], width: usize, height: usize, raster_srs: &SpatialRef, layer: &Layer) -> Result<Window> {
-    let ext = layer_extent(layer).ok_or_else(|| Error::InvalidArgument("the vector layer has no geometry".to_string()))?;
+    // The template rules of GDAL's clip: areal features only, valid, at least one.
+    super::vector_clip::ClipRegion::from_layer(layer)?;
+    let areal = layer.features.iter().filter_map(|f| f.geometry.as_ref()).filter(|g| super::vector_clip::is_areal(g));
+    let ext = crate::vector::extent_of(areal.filter_map(|g| g.bbox()).map(|b| (b.min_x, b.min_y, b.max_x, b.max_y)))
+        .ok_or_else(|| Error::InvalidArgument("no clipping geometry found: the layer has no polygons".to_string()))?;
     let layer_srs = SpatialRef::from_layer(layer);
     let ext = bounds_in(ext, &layer_srs, raster_srs)?;
     bbox_window(gt, width, height, [ext.0, ext.1, ext.2, ext.3])
@@ -478,5 +485,54 @@ mod tests {
         let layer = poly_layer(Some(4326), &[(100.0, 5.0), (120.0, 5.0), (120.0, 30.0), (100.0, 30.0), (100.0, 5.0)]);
         let ortho = SpatialRef::parse(ORTHO).unwrap();
         assert!(matches!(vector_bbox_window(&ORTHO_GT, 130, 130, &ortho, &layer), Err(Error::Crs(_))));
+    }
+
+    // GDAL 3.13.3 `gdal raster clip --like g.geojson --only-bbox` over the UTM grid.
+    fn layer_of(wkts: &[&str]) -> Layer {
+        let mut l = Layer::new("g").with_crs_epsg(4326);
+        for w in wkts {
+            let csv = format!("WKT\n\"{w}\"\n").into_bytes();
+            let g = crate::memory::open_vector_bytes(csv, "g.csv", &Default::default()).unwrap().layers[0].features[0]
+                .geometry
+                .clone()
+                .unwrap();
+            l.add_feature(Some(g), &[]).unwrap();
+        }
+        l
+    }
+    const TRI: &str = "POLYGON ((-104.9 40.1, -104.8 40.1, -104.8 40.2, -104.9 40.1))";
+
+    #[test]
+    fn point_and_line_layers_have_no_clipping_geometry() {
+        // GDAL: "Non-polygonal geometry ... will be ignored", then "No clipping geometry found".
+        let utm = SpatialRef::from_epsg(32613).unwrap();
+        for w in ["POINT (-104.8 40.2)", "LINESTRING (-104.9 40.2, -104.7 40.2)", "MULTIPOINT ((-104.9 40.1), (-104.7 40.3))"] {
+            assert!(matches!(vector_bbox_window(&UTM_GT, 1200, 600, &utm, &layer_of(&[w])), Err(Error::InvalidArgument(_))), "{w}");
+        }
+    }
+
+    #[test]
+    fn points_beside_polygons_are_ignored() {
+        // GDAL: 86x112 at origin (508500, 4450000), the triangle's window alone.
+        let utm = SpatialRef::from_epsg(32613).unwrap();
+        let w = vector_bbox_window(&UTM_GT, 1200, 600, &utm, &layer_of(&[TRI, "POINT (-104.5 40.4)"])).unwrap();
+        assert_eq!((w.x, w.y, w.width, w.height), (685, 300, 86, 112));
+    }
+
+    #[test]
+    fn a_collection_with_a_polygon_counts_whole() {
+        // GDAL: 343x335 at origin (508400, 4472300); the collection's point widens the window.
+        let utm = SpatialRef::from_epsg(32613).unwrap();
+        let gc = format!("GEOMETRYCOLLECTION ({TRI}, POINT (-104.5 40.4))");
+        let w = vector_bbox_window(&UTM_GT, 1200, 600, &utm, &layer_of(&[&gc])).unwrap();
+        assert_eq!((w.x, w.y, w.width, w.height), (684, 77, 343, 335));
+    }
+
+    #[test]
+    fn a_zero_area_polygon_is_invalid() {
+        // GDAL: "Geometry of feature 0 ... is invalid".
+        let utm = SpatialRef::from_epsg(32613).unwrap();
+        let flat = "POLYGON ((-104.9 40.2, -104.7 40.2, -104.8 40.2, -104.9 40.2))";
+        assert!(matches!(vector_bbox_window(&UTM_GT, 1200, 600, &utm, &layer_of(&[flat])), Err(Error::InvalidArgument(_))));
     }
 }

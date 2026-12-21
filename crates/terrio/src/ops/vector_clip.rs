@@ -95,19 +95,29 @@ impl ClipRegion {
         Ok(Self { geometry, crs })
     }
 
-    /// Unions all polygonal features of a template layer. Nulls are ignored; invalid
-    /// or non-polygonal features are rejected. Overlapping template polygons do not
-    /// duplicate clipped features.
+    /// Unions the areal features of a template layer, as GDAL 3.13.3's clip template does
+    /// (`apps/gdalalg_clip_common.cpp`): nulls are ignored, points and lines are skipped with a
+    /// warning, a collection with an areal member counts (its points and lines are dropped from
+    /// the region), and invalid areal features are rejected. A template with no areal feature is
+    /// an error ("no clipping geometry found"). Overlapping template polygons do not duplicate
+    /// clipped features.
     pub fn from_layer(layer: &Layer) -> Result<Self> {
         let mut shapes = Vec::new();
+        let mut skipped = false;
         for f in &layer.features {
-            if let Some(g) = &f.geometry {
-                require_valid(g, f.fid)?;
-                shapes.push(polygons(g, f.fid)?);
+            let Some(g) = &f.geometry else { continue };
+            if !is_areal(g) {
+                skipped = true;
+                continue;
             }
+            require_valid(g, f.fid)?;
+            shapes.push(areal_polygons(g, f.fid)?);
+        }
+        if skipped {
+            crate::warnings::warn("non-polygonal geometry in the clipping template is ignored".into());
         }
         let geometry = match shapes.as_slice() {
-            [] => Geometry::MultiPolygon(vec![]),
+            [] => return Err(Error::InvalidArgument("no clipping geometry found: the template has no polygons".into())),
             [shape] => from_polygons(shape.clone()),
             _ if shapes.iter().all(|s| s == &shapes[0]) => from_polygons(shapes[0].clone()),
             _ => from_polygons(union_regions(&shapes)?),
@@ -195,6 +205,30 @@ impl ClipRegion {
             bounds[3] = bounds[3].max(y);
         }
         Self::bbox(bounds, (!source.crs().is_unknown()).then(|| source.crs()))
+    }
+}
+
+/// Whether a geometry has dimension 2 (GDAL's `getDimension() == 2`): a polygon, surface, or a
+/// collection holding one.
+pub(crate) fn is_areal(g: &Geometry) -> bool {
+    match g {
+        Geometry::Polygon { .. } | Geometry::MultiPolygon(_) | Geometry::CurvePolygon { .. } | Geometry::MultiSurface(_) => true,
+        Geometry::GeometryCollection(gs) => gs.iter().any(is_areal),
+        _ => false,
+    }
+}
+
+/// The polygons of an areal geometry; a collection contributes its areal members only.
+fn areal_polygons(g: &Geometry, fid: u64) -> Result<geo::MultiPolygon<f64>> {
+    match g {
+        Geometry::GeometryCollection(gs) => {
+            let mut out = Vec::new();
+            for m in gs.iter().filter(|m| is_areal(m)) {
+                out.extend(areal_polygons(m, fid)?.0);
+            }
+            Ok(geo::MultiPolygon(out))
+        }
+        _ => polygons(g, fid),
     }
 }
 
@@ -1126,7 +1160,7 @@ mod tests {
         assert!(matches!(g,Geometry::GeometryCollection(gs) if gs.len()==3));
     }
     #[test]
-    fn template_overlaps_are_unioned_and_empty_templates_clip_everything() {
+    fn template_overlaps_are_unioned_and_empty_templates_are_errors() {
         let mut template = layer("POLYGON ((0 0,2 0,2 2,0 2,0 0))", Some(GeometryType::Polygon));
         template.features.push(Feature { fid: 2, geometry: Some(geometry("POLYGON ((1 0,3 0,3 2,1 2,1 0))")), attributes: vec![] });
         let input = layer("LINESTRING (-1 1,4 1)", None);
@@ -1134,7 +1168,8 @@ mod tests {
         assert_eq!(out.features.len(), 1);
         assert_eq!(out.features[0].geometry, Some(geometry("LINESTRING (0 1,3 1)")));
         template.features.clear();
-        assert!(clip(&input, &ClipRegion::from_layer(&template).unwrap()).unwrap().features.is_empty());
+        // GDAL 3.13.3: "No clipping geometry found".
+        assert!(matches!(ClipRegion::from_layer(&template), Err(Error::InvalidArgument(_))));
     }
     #[test]
     fn bbox_and_geometry_validation_and_known_unknown_crs_mismatches() {
