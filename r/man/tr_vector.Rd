@@ -48,7 +48,12 @@ URL or raw bytes; they are an error for other input.}
 \code{lon}/\code{lat}).}
 
 \item{attrs}{Optional \code{data.frame} of feature attributes when \code{x} is a
-character vector of WKT geometries or a 'wk' vector.}
+character vector of WKT geometries or a 'wk' vector. \code{bit64::integer64}
+columns are stored as 64-bit integer fields; when reading attributes
+with \code{as.data.frame()}, 64-bit integer fields with values outside
+\code{[-2^53, 2^53]} return \code{bit64::integer64} if optional 'bit64' is
+installed (or lossless \code{character} when 'bit64' is absent or when a
+column contains \code{-2^63}, which 'bit64' reserves for \code{NA_integer64_}).}
 
 \item{name}{Virtual filename hint when \code{x} is a \code{raw} vector.}
 

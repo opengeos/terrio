@@ -243,12 +243,13 @@ tr_zonal_stats <- function(
   zones <- if (inherits(x, "terrio_vect")) x else tr_vector(x)
   orig_cols <- names(zones)
   stats <- as.character(stats)
+  use_b64 <- .use_bit64()
   lst <- .with_rast_io(y, function(rh) {
     if (is.null(weights)) {
-      tr_zonal_impl(rh, .vect_handle(zones), stats, isTRUE(fractional), isTRUE(all_touched))
+      tr_zonal_impl(rh, .vect_handle(zones), stats, isTRUE(fractional), isTRUE(all_touched), use_b64)
     } else {
       .with_rast_io(weights, function(wh) {
-        tr_zonal_weighted_impl(rh, .vect_handle(zones), wh, stats, isTRUE(fractional), isTRUE(all_touched))
+        tr_zonal_weighted_impl(rh, .vect_handle(zones), wh, stats, isTRUE(fractional), isTRUE(all_touched), use_b64)
       })
     }
   })
