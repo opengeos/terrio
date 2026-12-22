@@ -642,10 +642,12 @@ tr_rasterize <- function(
 #'   `options(terrio.use_bit64 = FALSE)` is set, or a column contains `-2^63` —
 #'   or columns of a coordinate `data.frame` / matrix / `c(x, y)`). Errors if a
 #'   band column name collides with a bound column name.
-#' @return A `data.frame` with one numeric column per queried band (named by
-#'   `names(x)`), with off-raster positions, nodata pixels, and missing
-#'   (`NA`/`NaN`) coordinates mapped to `NA` (preceded by bound input columns
-#'   when `bind = TRUE`).
+#' @return A `data.frame` with one numeric (`double`) column per queried band
+#'   (named by `names(x)`), with off-raster positions, nodata pixels, and
+#'   missing (`NA`/`NaN`) coordinates mapped to `NA` (preceded by bound input
+#'   columns when `bind = TRUE`). As in [tr_read()], band values are converted
+#'   to IEEE 754 `double`, so 64-bit integer rasters outside `[-2^53, 2^53]`
+#'   cannot be represented losslessly.
 #' @export
 #' @examples
 #' r <- tr_raster(matrix(seq_len(12), 3, 4, byrow = TRUE),
@@ -686,7 +688,8 @@ tr_sample <- function(
   }
   if (!is.null(bands)) {
     if (is.numeric(bands) && (anyNA(bands) || any(!is.finite(bands)) ||
-        any(bands != floor(bands)) || any(bands > .Machine$integer.max))) {
+        any(bands != floor(bands)) || any(bands > .Machine$integer.max) ||
+        any(bands < -.Machine$integer.max))) {
       stop("`bands` must contain 1-based integers.", call. = FALSE)
     }
     band_idx <- .resolve_band_indices(x, bands)
@@ -694,12 +697,35 @@ tr_sample <- function(
     band_idx <- integer()
   }
 
-  use_b64 <- .use_bit64()
+  assemble_df <- function(band_cols, extra_cols, n_rows, extra_noun) {
+    if (isTRUE(bind) && length(extra_cols) > 0L) {
+      clash <- intersect(names(band_cols), names(extra_cols))
+      if (length(clash) > 0L) {
+        stop(
+          sprintf(
+            "`bind = TRUE` would give band column(s) %s the name of an %s; rename the %s or use `bind = FALSE`.",
+            paste0("'", clash, "'", collapse = ", "),
+            extra_noun,
+            sub("^input ", "", extra_noun)
+          ),
+          call. = FALSE
+        )
+      }
+      cols <- c(extra_cols, band_cols)
+    } else {
+      cols <- band_cols
+    }
+    class(cols) <- "data.frame"
+    attr(cols, "row.names") <- seq_len(n_rows)
+    cols
+  }
+
   is_vect_input <- inherits(y, c("terrio_vect", "sf", "sfc", "SpatVector", "wk_vctr", "wk_rcrd", "nanoarrow_array_stream")) ||
     is.raw(y) || is.character(y)
 
   if (is_vect_input) {
     v <- if (inherits(y, "terrio_vect")) y else tr_vector(y)
+    use_b64 <- if (isTRUE(bind)) .use_bit64() else FALSE
     out <- .with_rast_io(x, function(rh) {
       tr_sample_impl(
         rh,
@@ -715,27 +741,13 @@ tr_sample <- function(
         .vect_handle(v)
       )
     })
-    band_cols <- out$bands
-    if (isTRUE(bind) && length(out$attrs) > 0L) {
-      clash <- intersect(names(band_cols), names(out$attrs))
-      if (length(clash) > 0L) {
-        stop(
-          sprintf(
-            "`bind = TRUE` would give band column(s) %s the name of an attribute; rename the attribute or use `bind = FALSE`.",
-            paste0("'", clash, "'", collapse = ", ")
-          ),
-          call. = FALSE
-        )
-      }
-      attrs <- lapply(out$attrs, function(col) if (is.list(col)) I(col) else col)
-      cols <- c(attrs, band_cols)
+    attrs <- if (isTRUE(bind) && length(out$attrs) > 0L) {
+      lapply(out$attrs, function(col) if (is.list(col)) I(col) else col)
     } else {
-      cols <- band_cols
+      NULL
     }
-    n_rows <- if (length(cols) > 0L) length(cols[[1L]]) else 0L
-    class(cols) <- "data.frame"
-    attr(cols, "row.names") <- seq_len(n_rows)
-    return(cols)
+    n_rows <- if (length(out$bands) > 0L) length(out$bands[[1L]]) else 0L
+    return(assemble_df(out$bands, attrs, n_rows, "attribute"))
   }
 
   xy <- y
@@ -770,7 +782,7 @@ tr_sample <- function(
       orig_cols <- if (is_df) {
         unclass(xy)
       } else {
-        setNames(lapply(seq_len(ncol(xy)), function(k) xy[, k]), nms)
+        structure(lapply(seq_len(ncol(xy)), function(k) unname(xy[, k])), names = nms)
       }
     }
   } else {
@@ -793,30 +805,11 @@ tr_sample <- function(
       ov_int,
       isTRUE(unscale),
       FALSE,
-      use_b64,
+      FALSE,
       NULL
     )
   })
-  band_cols <- out$bands
-  if (isTRUE(bind) && length(orig_cols) > 0L) {
-    clash <- intersect(names(band_cols), names(orig_cols))
-    if (length(clash) > 0L) {
-      stop(
-        sprintf(
-          "`bind = TRUE` would give band column(s) %s the name of an input column; rename the column or use `bind = FALSE`.",
-          paste0("'", clash, "'", collapse = ", ")
-        ),
-        call. = FALSE
-      )
-    }
-    cols <- c(orig_cols, band_cols)
-  } else {
-    cols <- band_cols
-  }
-  n_rows <- length(xs)
-  class(cols) <- "data.frame"
-  attr(cols, "row.names") <- seq_len(n_rows)
-  cols
+  assemble_df(out$bands, orig_cols, length(xs), "input column")
 }
 
 .is_na_only <- function(v) {

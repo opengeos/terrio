@@ -55,10 +55,12 @@ or columns of a coordinate \code{data.frame} / matrix / \code{c(x, y)}). Errors 
 band column name collides with a bound column name.}
 }
 \value{
-A \code{data.frame} with one numeric column per queried band (named by
-\code{names(x)}), with off-raster positions, nodata pixels, and missing
-(\code{NA}/\code{NaN}) coordinates mapped to \code{NA} (preceded by bound input columns
-when \code{bind = TRUE}).
+A \code{data.frame} with one numeric (\code{double}) column per queried band
+(named by \code{names(x)}), with off-raster positions, nodata pixels, and
+missing (\code{NA}/\code{NaN}) coordinates mapped to \code{NA} (preceded by bound
+input columns when \code{bind = TRUE}). As in \code{\link{tr_read}}, band values
+are converted to IEEE 754 \code{double}, so 64-bit integer rasters outside
+\code{[-2^53, 2^53]} cannot be represented losslessly.
 }
 \description{
 Queries pixel values of a \code{terrio_rast} at coordinate positions or vector

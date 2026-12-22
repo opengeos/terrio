@@ -51,13 +51,27 @@ test_that("tr_sample handles pixel, dataset, and cross-CRS position_crs defaults
 test_that("tr_sample enforces named coordinate conventions and validates arguments", {
   r <- tr_raster(matrix(seq_len(16), 4L, 4L, byrow = TRUE), ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4), crs = "EPSG:3857")
 
-  # Unnamed 2-col matrix
+  # Unnamed 2-col matrix (with and without bind = TRUE)
   expect_equal(tr_sample(r, cbind(c(0.5, 1.5), c(0.5, 0.5)))[[1L]], c(1, 2))
+  out_unnamed <- tr_sample(r, cbind(c(0.5, 1.5), c(0.5, 0.5)), bind = TRUE)
+  expect_identical(names(out_unnamed), c("x", "y", "lyr.1"))
+  expect_equal(out_unnamed$x, c(0.5, 1.5))
+  expect_equal(out_unnamed$y, c(0.5, 0.5))
+  expect_equal(out_unnamed$lyr.1, c(1, 2))
 
-  # Named matrix in reverse (y, x) order with extra column
+  # Unnamed length-2 vector with bind = TRUE
+  out_vec_unnamed <- tr_sample(r, c(2.5, 1.5), bind = TRUE)
+  expect_identical(names(out_vec_unnamed), c("x", "y", "lyr.1"))
+  expect_equal(out_vec_unnamed$x, 2.5)
+  expect_equal(out_vec_unnamed$y, 1.5)
+  expect_equal(out_vec_unnamed$lyr.1, 7)
+
+  # Named matrix in reverse (y, x) order with rownames and extra column
   m_yx <- cbind(y = c(0.5, 1.5), x = c(0.5, 0.5), id = c(10, 20))
+  rownames(m_yx) <- c("p1", "p2")
   out_m <- tr_sample(r, m_yx, bind = TRUE)
   expect_identical(names(out_m), c("y", "x", "id", "lyr.1"))
+  expect_null(names(out_m$y))
   expect_equal(out_m$lyr.1, c(1, 5))
 
   # data.frame with factor coordinates
@@ -75,10 +89,13 @@ test_that("tr_sample enforces named coordinate conventions and validates argumen
   expect_identical(nrow(out_empty), 0L)
   expect_identical(names(out_empty), c("x", "y", "lyr.1"))
 
-  # Optional bit64::integer64 length-2 coordinate vector
+  # Optional bit64::integer64 length-2 coordinate vector (with and without bind = TRUE)
   if (requireNamespace("bit64", quietly = TRUE)) {
     i64_pt <- bit64::as.integer64(c(1, 2))
     expect_equal(tr_sample(r, i64_pt)[[1L]], 10)
+    out_i64 <- tr_sample(r, i64_pt, bind = TRUE)
+    expect_identical(names(out_i64), c("x", "y", "lyr.1"))
+    expect_equal(out_i64$lyr.1, 10)
   }
 
   # Input validation errors
@@ -157,6 +174,13 @@ test_that("tr_sample supports multi-band selection, overview queries, and unscal
   r_scaled <- tr_raster(raw_tif)
   expect_equal(tr_sample(r_scaled, c(1.5, 0.5), unscale = FALSE)[[1L]], 2)
   expect_equal(tr_sample(r_scaled, c(1.5, 0.5), unscale = TRUE)[[1L]], 14)
+
+  # Unscale on the vector path and explicit position_crs = "pixel" overriding vector CRS
+  v_scaled <- tr_vector(data.frame(x = 1.5, y = 1.5), crs = "EPSG:3857")
+  expect_equal(tr_sample(r_scaled, v_scaled, unscale = FALSE)[[1L]], 2)
+  expect_equal(tr_sample(r_scaled, v_scaled, unscale = TRUE)[[1L]], 14)
+  v_pix_override <- tr_vector(data.frame(x = 1.5, y = 0.5), crs = "EPSG:3857")
+  expect_equal(tr_sample(r_scaled, v_pix_override, position_crs = "pixel", unscale = TRUE)[[1L]], 14)
 })
 
 test_that("tr_sample supports vector layers, polygons, empty geometries, bind attributes, and bridges", {

@@ -13,7 +13,7 @@ use terrio::{
         Resampling,
         contour::{ContourOptions, contour_lazy, parse_level},
         dem::{DemOptions, DemProduct, GradientAlg, Shading, TriAlg, dem},
-        pixel_info::{IncludeFields, PixelInfoOptions, Position, PositionCrs, pixel_info, pixel_info_layer},
+        pixel_info::{IncludeFields, PixelInfo, PixelInfoOptions, Position, PositionCrs, pixel_info, pixel_info_layer},
         raster_clip::{bbox_window, vector_bbox_window},
         rasterize::{Grid, MergeAlg, RasterizeOptions, rasterize, rasterize_on},
         warp::{Cutline, WarpOptions, warp_lazy},
@@ -449,6 +449,54 @@ pub fn tr_rasterize_impl(
     Ok(TrRast::from_dataset(out))
 }
 
+fn sample_band_list(info: &PixelInfo, display_names: &[String], unscale: bool, missing: Option<&[bool]>) -> savvy::Result<OwnedListSexp> {
+    let n_rows = missing.map_or(info.locations.len(), <[bool]>::len);
+    let mut band_list = OwnedListSexp::new(info.bands.len(), true)?;
+    for (j, &b1) in info.bands.iter().enumerate() {
+        let fallback;
+        let col_name = match b1.checked_sub(1).and_then(|idx| display_names.get(idx)) {
+            Some(s) if !s.is_empty() => s.as_str(),
+            _ => {
+                fallback = format!("lyr.{b1}");
+                fallback.as_str()
+            }
+        };
+        let mut col = OwnedRealSexp::new(n_rows)?;
+        match missing {
+            None => {
+                for (i, loc) in info.locations.iter().enumerate() {
+                    let val = loc.bands.get(j).and_then(|bv| if unscale { bv.unscaled } else { bv.value });
+                    match val {
+                        Some(val) if !val.is_nan() => col.set_elt(i, val)?,
+                        _ => col.set_na(i)?,
+                    }
+                }
+            }
+            Some(missing) => {
+                let mut loc_idx = 0usize;
+                for (row, &is_na) in missing.iter().enumerate() {
+                    if is_na {
+                        col.set_na(row)?;
+                    } else {
+                        let val = info
+                            .locations
+                            .get(loc_idx)
+                            .and_then(|loc| loc.bands.get(j))
+                            .and_then(|bv| if unscale { bv.unscaled } else { bv.value });
+                        loc_idx += 1;
+                        match val {
+                            Some(val) if !val.is_nan() => col.set_elt(row, val)?,
+                            _ => col.set_na(row)?,
+                        }
+                    }
+                }
+            }
+        }
+        band_list.set_name_and_value(j, col_name, col)?;
+    }
+    Ok(band_list)
+}
+
 // Query raster pixel values at coordinate positions or vector geometries
 // (`terrio::ops::pixel_info::{pixel_info, pixel_info_layer}`).
 #[savvy]
@@ -496,28 +544,7 @@ pub fn tr_sample_impl(
 
     if let Some(vect) = v {
         let info = pixel_info_layer(&mut lazy, vect.active_layer()?, &opts).map_err(to_err)?;
-        let n_rows = info.locations.len();
-        let n_bands = info.bands.len();
-        let mut band_list = OwnedListSexp::new(n_bands, true)?;
-        for (j, &b1) in info.bands.iter().enumerate() {
-            let fallback;
-            let col_name = match display_names.get(b1 - 1) {
-                Some(s) if !s.is_empty() => s.as_str(),
-                _ => {
-                    fallback = format!("lyr.{b1}");
-                    fallback.as_str()
-                }
-            };
-            let mut col = OwnedRealSexp::new(n_rows)?;
-            for (i, loc) in info.locations.iter().enumerate() {
-                let val = loc.bands.get(j).and_then(|bv| if unscale { bv.unscaled } else { bv.value });
-                match val {
-                    Some(val) if !val.is_nan() => col.set_elt(i, val)?,
-                    _ => col.set_na(i)?,
-                }
-            }
-            band_list.set_name_and_value(j, col_name, col)?;
-        }
+        let band_list = sample_band_list(&info, &display_names, unscale, None)?;
         let mut out = OwnedListSexp::new(if bind { 2 } else { 1 }, true)?;
         out.set_name_and_value(0, "bands", band_list)?;
         if bind {
@@ -552,37 +579,7 @@ pub fn tr_sample_impl(
         }
     }
     let info = pixel_info(&mut lazy, &positions, &opts).map_err(to_err)?;
-    let n_bands = info.bands.len();
-    let mut band_list = OwnedListSexp::new(n_bands, true)?;
-    for (j, &b1) in info.bands.iter().enumerate() {
-        let fallback;
-        let col_name = match display_names.get(b1 - 1) {
-            Some(s) if !s.is_empty() => s.as_str(),
-            _ => {
-                fallback = format!("lyr.{b1}");
-                fallback.as_str()
-            }
-        };
-        let mut col = OwnedRealSexp::new(n_rows)?;
-        let mut loc_idx = 0usize;
-        for (row, &is_na) in missing.iter().enumerate() {
-            if is_na {
-                col.set_na(row)?;
-            } else {
-                let val = info
-                    .locations
-                    .get(loc_idx)
-                    .and_then(|loc| loc.bands.get(j))
-                    .and_then(|bv| if unscale { bv.unscaled } else { bv.value });
-                loc_idx += 1;
-                match val {
-                    Some(val) if !val.is_nan() => col.set_elt(row, val)?,
-                    _ => col.set_na(row)?,
-                }
-            }
-        }
-        band_list.set_name_and_value(j, col_name, col)?;
-    }
+    let band_list = sample_band_list(&info, &display_names, unscale, Some(&missing))?;
     let mut out = OwnedListSexp::new(1, true)?;
     out.set_name_and_value(0, "bands", band_list)?;
     Ok(out.into())
