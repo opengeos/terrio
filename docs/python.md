@@ -755,6 +755,16 @@ at holes and nonzero at donors; without it, the source mask or nodata defines ho
 Distances are in pixels; zero searches the whole image. Smoothing affects only filled
 pixels and preserves the first/last rows. Valid source samples remain unchanged.
 
+`interpolate_na` fills the missing pixels from all the valid ones, without a search distance:
+
+```python
+filled = terrio.interpolate_na("dem.tif", "filled.tif", method="linear")  # or nearest, cubic
+```
+
+`nearest`, the default, keeps the band's type. `linear` and `cubic` return Float64 and leave nodata
+outside the convex hull of the valid pixels. `band` and `mask` are as above. See
+[CLI](cli.md#interpolate-na), and [xarray](xarray.md#interpolating-nodata) for DataArrays.
+
 ### Pansharpening
 
 ```python

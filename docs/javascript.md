@@ -360,7 +360,7 @@ and is given one (`crypto.getRandomValues`).
 `translate(src, options)`, `warp(src, options)`, `mosaic(srcs, options)`, `rasterize(src, options)`,
 `polygonize(src, options)`, `dem(src, processing, options)`, `calc(expression, inputs, options)`,
 `proximity(src, options)`, `sieve(src, options)`, `fillNodata(src, options)`,
-`contour(src, options)`, `footprint(src, options)`, `buffer(src, distance, options)`,
+`interpolateNa(src, options)`, `contour(src, options)`, `footprint(src, options)`, `buffer(src, distance, options)`,
 `dissolve(src, options)` and `singlepart(src)` follow the matching [commands](cli.md), with
 camelCase options. So do `zonalStats`, `makeValid`, `checkGeometry`, `clipVector`, `layerAlgebra`,
 `checkCoverage`, `simplifyCoverage`, `cleanCoverage`, `blend`, `identify`, `checkDataset`,

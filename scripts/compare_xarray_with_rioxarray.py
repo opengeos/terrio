@@ -29,7 +29,7 @@ files: DEMs with nodata, multiband Landsat, several data types, USGS 3DEP tiles 
 
 Prints a Markdown agreement table; exits non-zero when a result differs more than its check
 allows. Needs xarray, rioxarray (with rasterio), dask and terrio; zarr for the Zarr checks and
-scipy for `interpolate_na`.
+scipy for `interpolate_na`, compared with terrio's `engine="scipy"`.
 """
 
 from __future__ import annotations
@@ -1927,7 +1927,10 @@ def _interp(name: str, method: str) -> Callable[[Flavor, Ctx], Any]:
     def f(fl: Flavor, ctx: Ctx) -> Any:
         da = fl.open(ctx.path(name), masked=True)
         sub = da.isel(x=slice(100, 160), y=slice(180, 240)).copy()
-        return fl.acc(sub).interpolate_na(method)
+        # The default engine chooses otherwise between equally near pixels and between the
+        # triangulations of a grid: python/tests/test_xarray_interpolate_na.py checks it.
+        kwargs = {"engine": "scipy"} if fl.name == "terrio" else {}
+        return fl.acc(sub).interpolate_na(method, **kwargs)
 
     return f
 

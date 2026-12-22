@@ -119,6 +119,8 @@ and drivers below.
 - [x] Fill nodata: inverse-distance and nearest interpolation, validity masks, maximum
       pixel distance and smoothing, preserving valid source pixels. Done in
       [#239](https://github.com/opengeos/terrio/pull/239), through Rust, CLI/MCP, Python and JavaScript.
+- [x] Interpolate missing pixels from all the valid ones, like rioxarray's `interpolate_na`: nearest,
+      linear and cubic methods, without SciPy (`interpolate-na`, and `.terrio.interpolate_na`).
 - [x] Overview creation progress and cancellation in Rust/Python, and external overview
       add/refresh/delete beside read-only GeoTIFFs (#612, #618). Cancellation preserves
       the source and any existing sidecar.

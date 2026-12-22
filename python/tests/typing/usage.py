@@ -563,6 +563,8 @@ def main() -> None:
             raster, max_distance=20, interpolation="nearest", smoothing_iterations=1
         )
         assert filled_dem.read(1).shape == raster.read(1).shape
+        interpolated: terrio.Raster = terrio.interpolate_na(raster, method="linear")
+        assert interpolated.read(1).shape == raster.read(1).shape
         vectors(tmp, raster)
         points(tmp)
         rio(tmp)

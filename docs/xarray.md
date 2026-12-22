@@ -5,7 +5,8 @@ GDAL: rasters open lazily as xarray DataArrays, with rioxarray's dimensions, coo
 attributes and encoding, and the `.terrio` accessor has rioxarray's `.rio` methods.
 
 ```sh
-pip install "terrio[xarray]"   # terrio, xarray and dask
+pip install "terrio[xarray]"         # terrio, xarray and dask
+pip install "terrio[xarray,zonal]"   # and shapely, for zonal statistics of cubes
 ```
 
 ```python
@@ -260,7 +261,7 @@ cube.red.mean("time").compute()
 |---|---|
 | `open_rasterio` | `filename` (paths, URLs, `terrio.rio` datasets and `WarpedVRT`s), `parse_coordinates`, `chunks`, `cache`, `lock`, `masked`, `mask_and_scale` (with `_Unsigned`), `default_name`, `decode_times`, `decode_timedelta`, `band_as_variable`, `overview_level`; netCDF extra dimensions and ENVI metadata as coordinates |
 | `xr.open_dataset(..., engine="terrio")`, `xr.open_dataarray` | rioxarray's backend options (`mask_and_scale=True` by default), `overview_level`, `open_kwargs`, `drop_variables` |
-| DataArray and Dataset `.terrio` | `crs`, `write_crs`, `set_crs`, `estimate_utm_crs`, `grid_mapping`, `write_grid_mapping`, `transform(recalc=)`, `write_transform`, `write_coordinate_system`, `bounds`, `transform_bounds`, `resolution`, `shape`, `width`, `height`, `count`, `x_dim`, `y_dim`, `set_spatial_dims`, `set_attrs`, `update_attrs`, `set_encoding`, `update_encoding`, `isel_window` (`pad`), `slice_xy`, `clip_box` (`crs`, `auto_expand`), `clip` (`crs`, `all_touched`, `drop`, `invert`, `from_disk`), `pad_box`, `reproject` (`dst_crs`, `resolution`, `shape`, `transform`, `resampling`, `nodata`, `chunks`), `reproject_match`, `interpolate_na` (with SciPy), `to_raster` (`driver`, `dtype`, `tags`, `windowed`, `recalc_transform`, `compute`, creation options); Datasets: `vars` |
+| DataArray and Dataset `.terrio` | `crs`, `write_crs`, `set_crs`, `estimate_utm_crs`, `grid_mapping`, `write_grid_mapping`, `transform(recalc=)`, `write_transform`, `write_coordinate_system`, `bounds`, `transform_bounds`, `resolution`, `shape`, `width`, `height`, `count`, `x_dim`, `y_dim`, `set_spatial_dims`, `set_attrs`, `update_attrs`, `set_encoding`, `update_encoding`, `isel_window` (`pad`), `slice_xy`, `clip_box` (`crs`, `auto_expand`), `clip` (`crs`, `all_touched`, `drop`, `invert`, `from_disk`), `pad_box`, `reproject` (`dst_crs`, `resolution`, `shape`, `transform`, `resampling`, `nodata`, `chunks`), `reproject_match`, `interpolate_na` (`method`, `engine`), `to_raster` (`driver`, `dtype`, `tags`, `windowed`, `recalc_transform`, `compute`, creation options); Datasets: `vars` |
 | DataArray `.terrio` only | `nodata`, `encoded_nodata`, `write_nodata` (`encoded`), `set_nodata`, `pad_xy`, `to_rasterio_dataset` |
 | `terrio.xarray` | `open_stac` (`assets`, `geometry`, `crs`, `dst_crs`, `resolution`, `like`, `resampling`, `merge_days`, `chunks`, `masked`, `mask_and_scale`), `merge_arrays`, `merge_datasets` (`bounds`, `res`, `nodata`, `method`, `crs`), `register_rio_accessor`, `set_options` (`export_grid_mapping`, `skip_missing_spatial_dims`), `crs_to_cf`, `exceptions` |
 
@@ -291,10 +292,34 @@ GeoDataFrame, Shapely geometries, GeoJSON, WKT, bounds...; see
 [Vector inputs](python.md#vector-inputs)); geometries without a CRS of their own are in the
 array's CRS, as `clip` reads them.
 
+### Interpolating nodata
+
+`interpolate_na(method)` fills nodata pixels from all the others: `nearest` (the default),
+`linear` over their Delaunay triangulation, or `cubic` (Clough-Tocher). It runs in Rust and does
+not need SciPy. `nearest` keeps the array's data type. `linear` and `cubic` return float64 values
+(complex128 for complex data) and leave nodata outside the convex hull of the valid pixels.
+
+```python
+filled = dem.terrio.interpolate_na("linear")
+same_as_rioxarray = dem.terrio.interpolate_na("linear", engine="scipy")  # with SciPy installed
+```
+
+`engine="scipy"` calls `scipy.interpolate.griddata`, as rioxarray does. It returns float64
+values for `nearest` too, but arrays that are complex or without valid pixels keep their data type
+(without valid pixels, for `linear` and `cubic` as well). The two engines use the same methods, but the pixels of a regular grid are often equally
+near, or on one circle, where the nearest pixel and the triangles are not unique, and each engine then makes its own choice. At a single
+missing pixel, for example, `linear` averages either its left and right or its upper and lower
+neighbours. For `nearest`, Terrio takes the leftmost, then the uppermost, of equally near pixels.
+It takes coordinates within a millionth of a pixel of an even spacing as evenly spaced, and pixels
+whose width and height differ by less than a billionth as square, so that rounding does not decide.
+Coordinates may be in any order. When all the valid pixels are on one line, `linear` and `cubic`
+interpolate along it (`cubic` as a natural cubic spline), where SciPy raises an error.
+
 ### Zonal statistics of cubes
 
 On an array with other dimensions than its spatial ones (`time`, `band`...), `zonal_stats`
-reduces every 2-D slice and returns a cube indexed by the zones' geometries:
+reduces every 2-D slice and returns a cube indexed by the zones' geometries. They are Shapely
+geometries, so this needs Shapely (`pip install "terrio[xarray,zonal]"`):
 
 ```python
 ndvi = cube.terrio.zonal_stats("zones.gpkg", stats=["mean", "median"])  # (geometry, time, statistic)
@@ -454,7 +479,7 @@ With the real files and the remote COG, 257 checks:
 | merge_arrays and merge_datasets | 3 | 1 | 2 | 0 | 0 |
 | to_raster (read back by rioxarray, terrio and rasterio) | 13 | 13 | 0 | 0 | 0 |
 | Zarr (xarray's to_zarr, GeoZarr) | 2 | 1 | 0 | 1 | 0 |
-| interpolate_na | 3 | 3 | 0 | 0 | 0 |
+| interpolate_na (`engine="scipy"`) | 3 | 3 | 0 | 0 | 0 |
 | remote COG | 1 | 0 | 1 | 0 | 0 |
 | **all** | **257** | **216** | **20** | **21** | **0** |
 
