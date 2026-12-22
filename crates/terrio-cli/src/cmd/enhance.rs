@@ -5,7 +5,7 @@
 
 //! `terrio enhance`.
 
-use super::rasterout::{OutputArgs, open_lazy, same_file};
+use super::rasterout::{OutputArgs, open_lazy};
 use terrio::ops::enhance::{BandLut, EnhanceOptions, enhance_to_path, equalization_luts_from_path, format_luts, linear_luts, parse_luts};
 
 #[derive(clap::Args)]
@@ -39,7 +39,7 @@ pub fn run(a: Args) -> terrio::Result<()> {
     if a.output.is_none() && !a.equalize {
         return Err(terrio::Error::InvalidArgument("give an output, or --equalize to write lookup tables".into()));
     }
-    if a.output.is_none() && a.config.as_ref().is_some_and(|config| same_file(&a.input, config)) {
+    if a.output.is_none() && a.config.as_ref().is_some_and(|config| terrio::ops::same_file(&a.input, config)) {
         return Err(terrio::Error::InvalidArgument("the config output must not be the input".into()));
     }
     if a.output.is_some() && a.equalize && a.config.is_some() {
@@ -67,7 +67,7 @@ pub fn run(a: Args) -> terrio::Result<()> {
             }
         };
     };
-    if same_file(&a.input, &output) {
+    if terrio::ops::same_file(&a.input, &output) {
         return Err(terrio::Error::InvalidArgument("the output must not be the input".into()));
     }
     super::quiet(|| enhance_to_path(&mut src, &luts, &o, &output, &a.out.options()?))

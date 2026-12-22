@@ -71,7 +71,9 @@ pub fn open_lazy(path: &str) -> terrio::Result<terrio::LazyRaster> {
     super::quiet(|| terrio::open_raster_lazy(path))
 }
 
-/// Whether two paths are the same existing file, under any name.
+/// Whether two paths name the same existing file by their canonical path: a hard link is another
+/// file here, which the commands that read the source whole or write a temporary file take.
+/// Commands that write the output over the source use `terrio::ops::same_file`.
 pub fn same_file(a: &str, b: &str) -> bool {
     matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }

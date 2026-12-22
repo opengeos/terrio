@@ -285,6 +285,23 @@ impl Resampling {
     }
 }
 
+/// Whether two paths are the same existing file, under any name: a symbolic link or a hard link
+/// to it too (the same device and inode on Unix, the same volume and file index on Windows;
+/// elsewhere, the same canonical path). A path that does not exist is not the same file as any.
+pub fn same_file(a: impl AsRef<std::path::Path>, b: impl AsRef<std::path::Path>) -> bool {
+    let (a, b) = (a.as_ref(), b.as_ref());
+    #[cfg(unix)]
+    if let (Ok(x), Ok(y)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+        use std::os::unix::fs::MetadataExt;
+        return x.dev() == y.dev() && x.ino() == y.ino();
+    }
+    #[cfg(windows)]
+    if ::same_file::is_same_file(a, b).unwrap_or(false) {
+        return true;
+    }
+    matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
+}
+
 /// Parses a GDAL data type name (`Byte`, `Int8`, `UInt16`, `Int16`, `UInt32`, `Int32`, `UInt64`,
 /// `Int64`, `Float32`, `Float64`), also accepting terrio's names (`uint8`, `f32`...).
 pub fn parse_data_type(s: &str) -> Result<DataType> {
@@ -894,6 +911,31 @@ pub(crate) fn transform_bounds(t: &Ct, b: (f64, f64, f64, f64), densify: usize) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file is the same under another path, a symbolic link or a hard link; another file with the
+    /// same content, and a path that does not exist, are not.
+    #[test]
+    fn same_file_follows_links_and_never_matches_a_missing_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let (file, copy, missing) = (d.join("a.txt"), d.join("copy.txt"), d.join("missing.txt"));
+        std::fs::write(&file, "x").unwrap();
+        std::fs::copy(&file, &copy).unwrap();
+        assert!(same_file(&file, &file));
+        assert!(same_file(&file, d.join(".").join("a.txt")));
+        assert!(!same_file(&file, &copy));
+        assert!(!same_file(&missing, &missing));
+        assert!(!same_file(&file, &missing));
+        let hard = d.join("hard.txt");
+        std::fs::hard_link(&file, &hard).unwrap();
+        assert!(same_file(&file, &hard));
+        #[cfg(unix)]
+        {
+            let soft = d.join("soft.txt");
+            std::os::unix::fs::symlink(&file, &soft).unwrap();
+            assert!(same_file(&soft, &hard));
+        }
+    }
 
     /// The values `valid` marks are those that are not nodata, whatever the type, for a number and for NaN, over
     /// several threads' pieces.
