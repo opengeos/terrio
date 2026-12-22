@@ -400,7 +400,7 @@ fn class_table(
                 )));
             }
         };
-        // The table of a class holds the objects of the classes above it, which have no value for this one.
+        // Columns of merged subclasses must be nullable so rows of the base or sibling classes fit in the shared table.
         let null = if mandatory && plan.descends(root, owner_at) { "NOT NULL" } else { "NULL" };
         declarations.push_str(&format!("\n  ,{column} {sql_type} {null}"));
         // The classes with a table that have the column: the declaring one and those below it.
@@ -911,6 +911,11 @@ mod tests {
         let enum_tables: Vec<_> =
             Db::new(shared_enum).unwrap().schema().unwrap().into_iter().filter(|(k, n, ..)| k == "table" && n == "t_a_e").collect();
         assert_eq!(enum_tables.len(), 1);
+        // INTERLIS attribute names are case-sensitive: `x` and `X` are distinct attributes and get numbered columns.
+        let (cased, _) = import("CLASS A = x : TEXT*10; END A; CLASS B EXTENDS A = X : TEXT*10; END B;").unwrap();
+        let cased_attrs = rows(&cased, "T_ILI2DB_ATTRNAME");
+        assert!(cased_attrs.contains(&texts(&["M.T.A.x", "x", "t_a", ""])), "{cased_attrs:?}");
+        assert!(cased_attrs.contains(&texts(&["M.T.B.X", "x1", "t_a", ""])), "{cased_attrs:?}");
         let attributes = rows(&bytes, "T_ILI2DB_ATTRNAME");
         assert!(attributes.contains(&texts(&["M.T.A.a", "a", "t_b", ""])), "{attributes:?}");
     }

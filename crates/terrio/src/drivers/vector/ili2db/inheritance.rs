@@ -68,7 +68,7 @@ impl Plan {
         // An attribute that repeats one of a base class has to say it extends it, which is not written yet.
         for (i, class) in classes.iter().enumerate() {
             let above = std::iter::successors(parents[i], |&c| parents[c]).flat_map(|c| &classes[c].attributes);
-            let repeated = above.map(|a| &a.name).find(|n| class.attributes.iter().any(|a| a.name.eq_ignore_ascii_case(n)));
+            let repeated = above.map(|a| &a.name).find(|n| class.attributes.iter().any(|a| a.name == **n));
             if let Some(name) = repeated {
                 return Err(unsupported(format_args!("an attribute that extends another ({}.{name})", class.name)));
             }
