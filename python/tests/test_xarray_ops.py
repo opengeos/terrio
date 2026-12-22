@@ -581,6 +581,26 @@ def test_zonal_stats_of_a_cube_suffixes_attributes_named_like_coordinates(files,
     np.testing.assert_array_equal(out.time.values, cube.time.values)
 
 
+@pytest.mark.parametrize("chunks", [None, {"time": 1, "y": 7}])
+def test_valid_fraction_leaves_out_the_dates_that_saw_too_little_of_a_zone(cube, chunks):
+    """Per date, masked pixels and the part of a zone outside the array are missing."""
+    shapely = pytest.importorskip("shapely")
+    x0, y0 = TRANSFORM.c, TRANSFORM.f
+    size = TRANSFORM.a
+    width, height = 10 * size, 10 * size
+    inside = shapely.box(x0, y0 - height, x0 + width, y0)
+    across = shapely.box(x0 - width, y0 - height, x0 + width, y0)
+    cube = cube.copy(deep=True)
+    cube[1, :8, :] = np.nan  # clouds over 8 of the zones' 10 rows
+    cube = cube.chunk(chunks) if chunks else cube
+    stats = cube.terrio.zonal_stats([inside, across], stats=["mean", "valid_fraction"])
+    assert stats.dtype == np.float32
+    seen = stats.sel(statistic="valid_fraction", drop=True)
+    np.testing.assert_allclose(seen.values, [[1, 0.2, 1], [0.5, 0.1, 0.5]], rtol=1e-6)
+    kept = stats.sel(statistic="mean", drop=True).where(seen > 0.4)
+    np.testing.assert_array_equal(np.isnan(kept.values), [[False, True, False]] * 2)
+
+
 def test_zonal_stats_of_a_cube_without_zone_pixels(cube):
     """Zones off the grid, and an empty time axis, give NaN and empty cubes."""
     pytest.importorskip("shapely")

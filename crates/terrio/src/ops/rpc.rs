@@ -385,9 +385,7 @@ impl RpcOptions {
                 "RPC_DEMINTERPOLATION" => o.dem_interpolation = DemInterpolation::parse(v),
                 "RPC_DEM_MISSING_VALUE" => o.dem_missing_value = Some(num(k, v)?),
                 "RPC_DEM_SRS" => o.dem_srs = Some(v.clone()),
-                "RPC_DEM_APPLY_VDATUM_SHIFT" => {
-                    o.dem_apply_vdatum_shift = !matches!(v.to_ascii_uppercase().as_str(), "NO" | "FALSE" | "OFF" | "0")
-                }
+                "RPC_DEM_APPLY_VDATUM_SHIFT" => o.dem_apply_vdatum_shift = crate::config::test_bool(v),
                 "RPC_PIXEL_ERROR_THRESHOLD" => o.pixel_error_threshold = Some(num(k, v)?),
                 "RPC_MAX_ITERATIONS" => {
                     o.max_iterations =
@@ -1161,6 +1159,21 @@ pub fn parse_rpc_file(text: &str, rpb: bool) -> Option<Vec<(String, String)>> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// `RPC_DEM_APPLY_VDATUM_SHIFT` is off for GDAL's false words alone, not trimmed.
+    #[test]
+    fn the_vertical_shift_is_off_for_gdal_false_words_alone() {
+        let shift = |value: &str| {
+            RpcOptions::from_options(&[("RPC_DEM_APPLY_VDATUM_SHIFT".to_string(), value.to_string())]).unwrap().dem_apply_vdatum_shift
+        };
+        for value in ["NO", "false", "Off", "0"] {
+            assert!(!shift(value), "{value:?}");
+        }
+        for value in ["YES", "1", "n", "", " NO", "NO "] {
+            assert!(shift(value), "{value:?}");
+        }
+        assert!(RpcOptions::from_options(&[]).unwrap().dem_apply_vdatum_shift);
+    }
 
     /// The horizontal part of a compound CRS whose stored WKT keeps a NUL in a name (one a
     /// PROJJSON name gives) reads as that CRS: it is cut at the NUL, as files have it.

@@ -464,7 +464,25 @@ pub(crate) fn break_cog_layout<F: Read + Write + Seek>(f: &mut F, big: bool, all
 /// and read-only files are not updated in place.
 pub(crate) fn writable_local_file(path: &str) -> Result<PathBuf> {
     let p = local_file(path)?;
-    if std::fs::metadata(&p)?.permissions().readonly() {
+    // WASI reports no permission bits, which Permissions::readonly() reads as read-only;
+    // opening for writing without creating or truncating checks writability instead.
+    let read_only = if cfg!(target_os = "wasi") {
+        // WASI preview 1 ENOTCAPABLE (76) maps to ErrorKind::Uncategorized in Rust std.
+        const WASI_ENOTCAPABLE: i32 = 76;
+        match std::fs::OpenOptions::new().write(true).open(&p) {
+            Ok(_) => false,
+            Err(e)
+                if matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem)
+                    || e.raw_os_error() == Some(WASI_ENOTCAPABLE) =>
+            {
+                true
+            }
+            Err(e) => return Err(Error::Io(e)),
+        }
+    } else {
+        std::fs::metadata(&p)?.permissions().readonly()
+    };
+    if read_only {
         return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("'{}' is read-only", p.display()))));
     }
     Ok(p)
@@ -708,7 +726,7 @@ pub(crate) fn stage_replace<T>(path: &Path, write: impl FnOnce(&mut std::fs::Fil
     let mut file = std::fs::OpenOptions::new().read(true).write(true).truncate(true).open(&tmp.path)?;
     let out = write(&mut file)?;
     if let Some(permissions) = permissions {
-        file.set_permissions(permissions)?;
+        crate::vsi::keep_permissions(&file, permissions)?;
     }
     file.sync_all()?;
     drop(file);

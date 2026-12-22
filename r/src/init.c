@@ -134,6 +134,11 @@ SEXP savvy_tr_reset_network_stats_impl__impl(void) {
     return handle_result(res);
 }
 
+SEXP savvy_tr_sample_impl__impl(SEXP c_arg__r, SEXP c_arg__x, SEXP c_arg__y, SEXP c_arg__position_crs, SEXP c_arg__resampling, SEXP c_arg__bands, SEXP c_arg__overview, SEXP c_arg__unscale, SEXP c_arg__bind, SEXP c_arg__use_bit64, SEXP c_arg__v) {
+    SEXP res = savvy_tr_sample_impl__ffi(c_arg__r, c_arg__x, c_arg__y, c_arg__position_crs, c_arg__resampling, c_arg__bands, c_arg__overview, c_arg__unscale, c_arg__bind, c_arg__use_bit64, c_arg__v);
+    return handle_result(res);
+}
+
 SEXP savvy_tr_set_path_specific_option_impl__impl(SEXP c_arg__prefix, SEXP c_arg__key, SEXP c_arg__value, SEXP c_arg__clear) {
     SEXP res = savvy_tr_set_path_specific_option_impl__ffi(c_arg__prefix, c_arg__key, c_arg__value, c_arg__clear);
     return handle_result(res);
@@ -184,13 +189,13 @@ SEXP savvy_tr_warp_impl__impl(SEXP c_arg__r, SEXP c_arg__dst_crs, SEXP c_arg__sr
     return handle_result(res);
 }
 
-SEXP savvy_tr_zonal_impl__impl(SEXP c_arg__r, SEXP c_arg__zones, SEXP c_arg__stats, SEXP c_arg__fractional, SEXP c_arg__all_touched) {
-    SEXP res = savvy_tr_zonal_impl__ffi(c_arg__r, c_arg__zones, c_arg__stats, c_arg__fractional, c_arg__all_touched);
+SEXP savvy_tr_zonal_impl__impl(SEXP c_arg__r, SEXP c_arg__zones, SEXP c_arg__stats, SEXP c_arg__fractional, SEXP c_arg__all_touched, SEXP c_arg__use_bit64) {
+    SEXP res = savvy_tr_zonal_impl__ffi(c_arg__r, c_arg__zones, c_arg__stats, c_arg__fractional, c_arg__all_touched, c_arg__use_bit64);
     return handle_result(res);
 }
 
-SEXP savvy_tr_zonal_weighted_impl__impl(SEXP c_arg__r, SEXP c_arg__zones, SEXP c_arg__weights, SEXP c_arg__stats, SEXP c_arg__fractional, SEXP c_arg__all_touched) {
-    SEXP res = savvy_tr_zonal_weighted_impl__ffi(c_arg__r, c_arg__zones, c_arg__weights, c_arg__stats, c_arg__fractional, c_arg__all_touched);
+SEXP savvy_tr_zonal_weighted_impl__impl(SEXP c_arg__r, SEXP c_arg__zones, SEXP c_arg__weights, SEXP c_arg__stats, SEXP c_arg__fractional, SEXP c_arg__all_touched, SEXP c_arg__use_bit64) {
+    SEXP res = savvy_tr_zonal_weighted_impl__ffi(c_arg__r, c_arg__zones, c_arg__weights, c_arg__stats, c_arg__fractional, c_arg__all_touched, c_arg__use_bit64);
     return handle_result(res);
 }
 
@@ -414,8 +419,8 @@ SEXP savvy_TrVect_active_layer_name__impl(SEXP self__) {
     return handle_result(res);
 }
 
-SEXP savvy_TrVect_attributes_df__impl(SEXP self__) {
-    SEXP res = savvy_TrVect_attributes_df__ffi(self__);
+SEXP savvy_TrVect_attributes_df__impl(SEXP self__, SEXP c_arg__use_bit64) {
+    SEXP res = savvy_TrVect_attributes_df__ffi(self__, c_arg__use_bit64);
     return handle_result(res);
 }
 
@@ -554,6 +559,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"savvy_tr_project_xy_impl__impl", (DL_FUNC) &savvy_tr_project_xy_impl__impl, 4},
     {"savvy_tr_rasterize_impl__impl", (DL_FUNC) &savvy_tr_rasterize_impl__impl, 16},
     {"savvy_tr_reset_network_stats_impl__impl", (DL_FUNC) &savvy_tr_reset_network_stats_impl__impl, 0},
+    {"savvy_tr_sample_impl__impl", (DL_FUNC) &savvy_tr_sample_impl__impl, 11},
     {"savvy_tr_set_path_specific_option_impl__impl", (DL_FUNC) &savvy_tr_set_path_specific_option_impl__impl, 4},
     {"savvy_tr_threads_impl__impl", (DL_FUNC) &savvy_tr_threads_impl__impl, 1},
     {"savvy_tr_validate_cog_bytes_impl__impl", (DL_FUNC) &savvy_tr_validate_cog_bytes_impl__impl, 5},
@@ -564,8 +570,8 @@ static const R_CallMethodDef CallEntries[] = {
     {"savvy_tr_vect_to_arrow_stream_impl__impl", (DL_FUNC) &savvy_tr_vect_to_arrow_stream_impl__impl, 6},
     {"savvy_tr_version_impl__impl", (DL_FUNC) &savvy_tr_version_impl__impl, 0},
     {"savvy_tr_warp_impl__impl", (DL_FUNC) &savvy_tr_warp_impl__impl, 10},
-    {"savvy_tr_zonal_impl__impl", (DL_FUNC) &savvy_tr_zonal_impl__impl, 5},
-    {"savvy_tr_zonal_weighted_impl__impl", (DL_FUNC) &savvy_tr_zonal_weighted_impl__impl, 6},
+    {"savvy_tr_zonal_impl__impl", (DL_FUNC) &savvy_tr_zonal_impl__impl, 6},
+    {"savvy_tr_zonal_weighted_impl__impl", (DL_FUNC) &savvy_tr_zonal_weighted_impl__impl, 7},
     {"savvy_TrMdim_array__impl", (DL_FUNC) &savvy_TrMdim_array__impl, 2},
     {"savvy_TrMdim_array_paths__impl", (DL_FUNC) &savvy_TrMdim_array_paths__impl, 1},
     {"savvy_TrMdim_group_paths__impl", (DL_FUNC) &savvy_TrMdim_group_paths__impl, 1},
@@ -610,7 +616,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"savvy_TrRast_with_crs__impl", (DL_FUNC) &savvy_TrRast_with_crs__impl, 2},
     {"savvy_TrRast_write_path__impl", (DL_FUNC) &savvy_TrRast_write_path__impl, 9},
     {"savvy_TrVect_active_layer_name__impl", (DL_FUNC) &savvy_TrVect_active_layer_name__impl, 1},
-    {"savvy_TrVect_attributes_df__impl", (DL_FUNC) &savvy_TrVect_attributes_df__impl, 1},
+    {"savvy_TrVect_attributes_df__impl", (DL_FUNC) &savvy_TrVect_attributes_df__impl, 2},
     {"savvy_TrVect_crs_info__impl", (DL_FUNC) &savvy_TrVect_crs_info__impl, 1},
     {"savvy_TrVect_dims__impl", (DL_FUNC) &savvy_TrVect_dims__impl, 1},
     {"savvy_TrVect_driver_name__impl", (DL_FUNC) &savvy_TrVect_driver_name__impl, 1},

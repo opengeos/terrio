@@ -489,7 +489,7 @@ impl JsZonalStream {
     }
 
     /// The statistics, as `{name: Float64Array}` with one value per zone feature, in layer
-    /// order; NaN where a zone has no valid pixels (`count` and `variety` are then 0). With
+    /// order; NaN where a zone has no valid pixels (`count`, `variety` and `valid_fraction` are then 0). With
     /// windows missing, throws and the stream takes them still.
     pub fn finish(&mut self) -> Result<js_sys::Object, JsError> {
         use terrio::FieldValue;

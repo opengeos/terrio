@@ -308,6 +308,40 @@ test("local vsi operations work in the workspace", { skip: !module && "set TERRI
   assert.ok(!root.entries.has("dest"));
 });
 
+test("a file written again replaces the one there", { skip: !module && "set TERRIO_WASM" }, () => {
+  const root = new MemDir();
+  root.entries.set("in.tif", new MemFile(new Uint8Array(readFileSync(fixture))));
+  const point = { type: "Feature", properties: { a: 1 }, geometry: { type: "Point", coordinates: [1, 2] } };
+  const collection = JSON.stringify({ type: "FeatureCollection", features: [point] });
+  root.entries.set("in.geojson", new MemFile(new TextEncoder().encode(collection)));
+  for (const args of [
+    ["convert", "in.tif", "o.tif"],
+    ["convert", "in.tif", "cog.tif", "-f", "COG"],
+    ["convert", "in.tif", "o.png"],
+    ["warp", "in.tif", "warp.tif", "--t-srs", "EPSG:4326"],
+    ["mosaic", "in.tif", "mosaic.tif"],
+    ["convert", "in.geojson", "o.geojson"],
+    ["convert", "in.geojson", "o.fgb"],
+    ["convert", "in.geojson", "o.gpkg"],
+    ["convert", "in.geojson", "o.parquet"],
+    ["convert", "in.geojson", "o.csv"],
+    ["raster-index", "in.tif", "index.gpkg", "--overwrite"],
+  ]) {
+    // The second write is over bytes no driver reads, so that reading it back shows it was made.
+    for (const time of ["first", "second"]) {
+      const { code, stderr } = terrio(root, ...args);
+      assert.equal(code, 0, `${args.join(" ")}, ${time} time: ${stderr}`);
+      const info = terrio(root, "info", args[2]);
+      assert.equal(info.code, 0, `${args[2]}, ${time} time: ${info.stderr}`);
+      if (time === "first") root.entries.set(args[2], new MemFile(new TextEncoder().encode("old")));
+    }
+  }
+  // The parts of a shapefile index keep the permissions of the files they are copied from.
+  const parts = terrio(root, "raster-index", "in.tif", "index.shp");
+  assert.equal(parts.code, 0, parts.stderr);
+  assert.deepEqual([...root.entries.keys()].filter((name) => name.startsWith(".")), [], "temporary files left");
+});
+
 test("appending to a vector tile archive keeps its other layers", { skip: !module && "set TERRIO_WASM" }, () => {
   const root = new MemDir();
   const points = (name, x) => new TextEncoder().encode(JSON.stringify({ type: "FeatureCollection", features: [{ type: "Feature", properties: { name }, geometry: { type: "Point", coordinates: [x, 10] } }] }));
@@ -319,6 +353,35 @@ test("appending to a vector tile archive keeps its other layers", { skip: !modul
   const info = terrio(root, "info", "t.pmtiles");
   assert.match(info.stdout, /Layer: roads/);
   assert.match(info.stdout, /Layer: parks/);
+});
+
+test("a GeoTIFF is changed in place", { skip: !module && "set TERRIO_WASM" }, () => {
+  const root = new MemDir();
+  root.entries.set("in.tif", new MemFile(new Uint8Array(readFileSync(fixture))));
+  const run = (...args) => {
+    const { code, stdout, stderr } = terrio(root, ...args);
+    assert.equal(code, 0, `${args.join(" ")}: ${stderr}`);
+    return stdout;
+  };
+  run("overviews", "in.tif", "2");
+  assert.match(run("info", "in.tif"), /Overviews: 1x1/);
+  run("edit-raster", "in.tif", "--nodata", "5");
+  assert.match(run("info", "in.tif"), /nodata.*5/i);
+  run("calc", "-A", "in.tif", "--calc", "A+7", "other.tif");
+  run("update-raster", "other.tif", "in.tif");
+  assert.match(run("xyz", "in.tif"), /^500\S* -500\S* 7$/m);
+  root.entries.delete("other.tif");
+  // A read-only file is refused, and left as it was.
+  const file = root.entries.get("in.tif");
+  const before = file.bytes();
+  Object.defineProperty(file, "readonly", { value: true });
+  const refused = terrio(root, "edit-raster", "in.tif", "--nodata", "6");
+  assert.equal(refused.code, 1);
+  assert.match(refused.stderr, /'\/in\.tif' is read-only/);
+  assert.equal(root.entries.get("in.tif"), file);
+  assert.deepEqual(file.bytes(), before);
+  assert.match(run("info", "in.tif"), /nodata.*5/i);
+  assert.deepEqual([...root.entries.keys()], ["in.tif"], "temporary files left");
 });
 
 test("sidecars of a URL with a query are not asked for", () => {

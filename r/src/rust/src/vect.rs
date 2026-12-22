@@ -100,6 +100,7 @@ fn parse_bbox_opt(bbox: RealSexp) -> savvy::Result<Option<(f64, f64, f64, f64)>>
 
 enum DecodedCol {
     Int(IntegerSexp),
+    Int64(RealSexp),
     Real(RealSexp),
     Logical(LogicalSexp),
     Text(Vec<Option<String>>),
@@ -126,6 +127,7 @@ fn decode_attribute_columns(
         let col_sexp = Sexp(col_sexp_ref.0);
         let (ftype, dc) = match ty {
             "integer" => (FieldType::Integer, DecodedCol::Int(IntegerSexp::try_from(col_sexp)?)),
+            "integer64" => (FieldType::Integer, DecodedCol::Int64(RealSexp::try_from(col_sexp)?)),
             "double" => (FieldType::Float, DecodedCol::Real(RealSexp::try_from(col_sexp)?)),
             "logical" => (FieldType::Boolean, DecodedCol::Logical(LogicalSexp::try_from(col_sexp)?)),
             "date" => {
@@ -141,7 +143,7 @@ fn decode_attribute_columns(
         };
         let dc_len = match &dc {
             DecodedCol::Int(sxp) => sxp.len(),
-            DecodedCol::Real(sxp) => sxp.len(),
+            DecodedCol::Real(sxp) | DecodedCol::Int64(sxp) => sxp.len(),
             DecodedCol::Logical(sxp) => sxp.len(),
             DecodedCol::Text(vals) | DecodedCol::Date(vals) => vals.len(),
         };
@@ -178,6 +180,14 @@ fn attributes_for_row(decoded_cols: &[DecodedCol], row_idx: usize) -> savvy::Res
             DecodedCol::Int(sxp) => {
                 let elt = *sxp.as_slice().get(row_idx).ok_or_else(|| savvy::Error::new("Attribute index out of bounds"))?;
                 if elt.is_na() { FieldValue::Null } else { FieldValue::Integer(i64::from(elt)) }
+            }
+            DecodedCol::Int64(sxp) => {
+                let bits = sxp.as_slice().get(row_idx).ok_or_else(|| savvy::Error::new("Attribute index out of bounds"))?.to_bits();
+                let v = bits as i64;
+                // bit64::integer64 reserves i64::MIN (0x8000_0000_0000_0000) for NA_integer64_.
+                // Do NOT call elt.is_na()/is_nan(): valid large integers (including i64::MAX =
+                // 0x7fff_ffff_ffff_ffff and 9218868437227407266 = R's NA_real_ bits) have NaN bit patterns!
+                if v == i64::MIN { FieldValue::Null } else { FieldValue::Integer(v) }
             }
             DecodedCol::Real(sxp) => {
                 let elt = *sxp.as_slice().get(row_idx).ok_or_else(|| savvy::Error::new("Attribute index out of bounds"))?;
@@ -469,9 +479,9 @@ impl TrVect {
         Ok(out.into())
     }
 
-    pub fn attributes_df(&self) -> savvy::Result<Sexp> {
+    pub fn attributes_df(&self, use_bit64: bool) -> savvy::Result<Sexp> {
         let l = self.active_layer()?;
-        layer_attributes_to_sexp(l)
+        layer_attributes_to_sexp(l, use_bit64)
     }
 
     pub fn subset_rows(&self, indices_1based: IntegerSexp) -> savvy::Result<Self> {
@@ -545,7 +555,7 @@ impl TrVect {
     }
 }
 
-pub(crate) fn layer_attributes_to_sexp(l: &Layer) -> savvy::Result<Sexp> {
+pub(crate) fn layer_attributes_to_owned_list(l: &Layer, use_bit64: bool) -> savvy::Result<OwnedListSexp> {
     let n_rows = l.features.len();
     let fields = l.schema.fields();
     let n_cols = fields.len();
@@ -583,14 +593,31 @@ pub(crate) fn layer_attributes_to_sexp(l: &Layer) -> savvy::Result<Sexp> {
                         }
                         out.set_name_and_value(col_idx, &fdef.name, col)?;
                     } else {
-                        let mut col = OwnedStringSexp::new(n_rows)?;
-                        for (r, feat) in l.features.iter().enumerate() {
-                            match feat.get_by_index(col_idx) {
-                                Some(FieldValue::Integer(v)) => col.set_elt(r, &v.to_string())?,
-                                _ => col.set_na(r)?,
+                        if use_bit64_for_column(l, col_idx, use_bit64) {
+                            let mut col = OwnedRealSexp::new(n_rows)?;
+                            let slice = col.as_mut_slice();
+                            for (r, feat) in l.features.iter().enumerate() {
+                                let bits = match feat.get_by_index(col_idx) {
+                                    Some(FieldValue::Integer(v)) => *v as u64,
+                                    _ => i64::MIN as u64,
+                                };
+                                // bit64::integer64 stores raw i64 bits in a REALSXP without floating-point
+                                // arithmetic; large values (e.g. i64::MAX, NA_real_ bits) rely on raw bit
+                                // preservation, covered on CI by test-bit64.R.
+                                slice[r] = f64::from_bits(bits);
                             }
+                            col.set_class(["integer64"])?;
+                            out.set_name_and_value(col_idx, &fdef.name, col)?;
+                        } else {
+                            let mut col = OwnedStringSexp::new(n_rows)?;
+                            for (r, feat) in l.features.iter().enumerate() {
+                                match feat.get_by_index(col_idx) {
+                                    Some(FieldValue::Integer(v)) => col.set_elt(r, &v.to_string())?,
+                                    _ => col.set_na(r)?,
+                                }
+                            }
+                            out.set_name_and_value(col_idx, &fdef.name, col)?;
                         }
-                        out.set_name_and_value(col_idx, &fdef.name, col)?;
                     }
                 }
             }
@@ -651,7 +678,11 @@ pub(crate) fn layer_attributes_to_sexp(l: &Layer) -> savvy::Result<Sexp> {
             }
         }
     }
-    Ok(out.into())
+    Ok(out)
+}
+
+pub(crate) fn layer_attributes_to_sexp(l: &Layer, use_bit64: bool) -> savvy::Result<Sexp> {
+    Ok(layer_attributes_to_owned_list(l, use_bit64)?.into())
 }
 
 // Whether `text` is inline geometry (JSON or WKT, not an existing file), as core reads it.
@@ -731,6 +762,10 @@ fn iso_date_to_days(s: &str) -> Option<i64> {
     Some(era * 146_097 + doe - 719_468)
 }
 
+pub(crate) fn use_bit64_for_column(l: &Layer, col_idx: usize, use_bit64: bool) -> bool {
+    use_bit64 && !l.features.iter().any(|feat| matches!(feat.get_by_index(col_idx), Some(FieldValue::Integer(i64::MIN))))
+}
+
 #[cfg(test)]
 mod date_tests {
     use super::iso_date_to_days;
@@ -748,5 +783,20 @@ mod date_tests {
         assert_eq!(iso_date_to_days("2021-02-29"), None);
         assert_eq!(iso_date_to_days("2020-02-29"), Some(18321));
         assert_eq!(iso_date_to_days("2021-04-31"), None);
+    }
+
+    #[test]
+    fn use_bit64_falls_back_for_i64_min() {
+        use super::use_bit64_for_column;
+        use terrio::{Feature, FieldDef, FieldType, FieldValue, Layer};
+
+        let mut layer = Layer::new("pts");
+        layer.add_field(FieldDef::new("id", FieldType::Integer));
+        layer.push(Feature { fid: 1, geometry: None, attributes: vec![FieldValue::Integer(i64::MAX)] });
+        assert!(use_bit64_for_column(&layer, 0, true));
+        assert!(!use_bit64_for_column(&layer, 0, false));
+
+        layer.push(Feature { fid: 2, geometry: None, attributes: vec![FieldValue::Integer(i64::MIN)] });
+        assert!(!use_bit64_for_column(&layer, 0, true));
     }
 }

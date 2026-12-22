@@ -23,7 +23,8 @@ string).}
 \item{stats}{Character vector of statistics: \code{"count"}, \code{"min"}, \code{"max"},
 \code{"mean"}, \code{"sum"}, \code{"stddev"} (population), \code{"variance"}, \code{"cv"},
 \code{"median"}, \code{"quantile_P"} (P from 0 to 100), \code{"mode"}, \code{"minority"},
-\code{"variety"}, \code{"frac_V"} (the share of the zone equal to the value V, such as
+\code{"variety"}, \code{"valid_fraction"} (the share of the zone covered by valid
+pixels), \code{"frac_V"} (the share of the zone equal to the value V, such as
 \code{"frac_41"}), and with \code{weights}, \code{"weighted_mean"}, \code{"weighted_sum"} and
 \code{"weighted_stddev"}.}
 
@@ -36,7 +37,11 @@ polygon covers. Cannot be combined with \code{all_touched}.}
 for the weighted statistics.}
 
 \item{bind}{Logical; when \code{TRUE}, return the zone attributes as well as the
-statistic columns.}
+statistic columns. 64-bit integer attributes outside \code{[-2^53, 2^53]}
+return \code{bit64::integer64} if optional 'bit64' is installed (or lossless
+\code{character} when 'bit64' is absent, when \code{options(terrio.use_bit64 = FALSE)}
+is set, or when a column contains \code{-2^63}, which 'bit64' reserves for
+\code{NA_integer64_}).}
 }
 \value{
 A \code{data.frame} with one row per polygon zone.

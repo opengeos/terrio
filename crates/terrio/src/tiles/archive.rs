@@ -615,12 +615,7 @@ pub fn update_vector_bytes(bytes: Vec<u8>, layers: &[crate::vector::Layer], o: &
 /// Writes bytes over a file, through a temporary file renamed over it once complete.
 #[cfg(fs)]
 fn replace_file(path: &str, bytes: &[u8]) -> Result<()> {
-    let tmp = format!("{path}.terrio-update");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })?;
-    Ok(())
+    crate::vsi::write_local_atomic(std::path::Path::new(path), |f| Ok(std::io::Write::write_all(f, bytes)?))
 }
 
 /// Reads an archive to write it anew. SQLite would apply a pending write-ahead log of the old

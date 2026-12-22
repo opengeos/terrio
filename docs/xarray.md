@@ -284,6 +284,7 @@ classes = txr.rasterize("zones.gpkg", like=dem, attribute="class_id")
 | DataArray and Dataset `.terrio`, band by band | `dem`, `sieve`, `proximity`, `fill_nodata`, `reclassify`, `viewshed` |
 | DataArray `.terrio`, a `terrio.Layer` | `polygonize`, `contour`, `footprint`, `zonal_stats` (2-D) |
 | Dataset `.terrio`, a `terrio.Layer` | `zonal_stats` (2-D variables; columns prefixed with the variables' names) |
+| Dataset `.terrio`, a Dataset | `encode_geometry` (DataArrays too), `decode_geometry`: [store a zonal cube](#save-and-open-a-cube) |
 | `terrio.xarray` | `rasterize(src, like)`: vectors burnt on the grid of a DataArray or Dataset |
 
 Zones and vectors to burn may be any vector input of terrio's Python API (a path, a `Layer`, a
@@ -338,8 +339,19 @@ too, so it no longer gives a `Layer` with `bands=`. Squeeze the dimension first
   Input dimensions or coordinates named `geometry` or `statistic` must be renamed first.
 - float32 for float32 data unless `count` or `variety` is requested, then float64
   for every statistic to preserve integer counts above 2**24 (exact through 2**53);
-  float64 for other input types. NaN where a zone has no valid pixel.
+  float64 for other input types. NaN where a zone has no valid pixel (0 for `count`, `variety`
+  and `valid_fraction`).
 - A Dataset gives one such variable per spatial variable, sharing `geometry`.
+
+`valid_fraction` is the share of each zone, from 0 to 1, that valid pixels cover: masked pixels and
+the part of a zone outside the array are missing from it. It leaves out the dates that saw too
+little of a zone:
+
+```python
+stats = cube.terrio.zonal_stats("zones.gpkg", stats=["mean", "valid_fraction"])
+seen = stats.sel(statistic="valid_fraction", drop=True)
+ndvi = stats.sel(statistic="mean", drop=True).where(seen > 0.5)  # (geometry, time)
+```
 
 The share of each class of a land-cover map is the `mean` of a `category` dimension of 0/1
 layers. It gives `frac_V` for every class V (with `fractional=True`, the covered area of V over
@@ -358,6 +370,39 @@ onehot = (lc == cat).astype("float32").where(valid)  # (y, x, category)
 share = onehot.terrio.zonal_stats("zones.gpkg", stats=["mean"], fractional=True)
 share.sel(category=41)  # share of class 41 in each zone; a time dimension works the same way
 ```
+
+One value per zone from several dates can be computed in three orders, which differ where pixels are
+masked on some dates. Choose by what should count equally:
+
+```python
+stats = cube.terrio.zonal_stats("zones.gpkg", stats=["mean", "count"])
+mean, count = (stats.sel(statistic=name, drop=True) for name in ("mean", "count"))
+
+mean.mean("time")  # each date, however few of its pixels are valid
+(mean * count).sum("time") / count.sum("time")  # each valid pixel of each date
+
+composite = cube.mean("time", keep_attrs=True)  # each place, however often it was seen
+composite.terrio.zonal_stats("zones.gpkg", stats=["mean"])  # a terrio.Layer
+```
+
+For a zone of 100 pixels, all at 0.8 on a clear date and only 10 of them valid, at 0.2, on a cloudy
+one, they give 0.5, 0.75 and 0.77. For one value per month, write
+`resample(time="MS").mean()` for `mean("time")` and `resample(time="MS").sum()` for each
+`sum("time")` in the first two. Medians and quantiles of all the
+pixels of all the dates cannot be computed from those of each date.
+
+Pixels of a grid in degrees cover less ground towards the poles, so a plain mean over a zone counts
+high latitudes too much. Weight each pixel by the cosine of its latitude:
+
+```python
+import numpy as np
+
+area = np.cos(np.deg2rad(cube.y)).broadcast_like(cube.isel(time=0, drop=True))
+means = cube.terrio.zonal_stats("zones.gpkg", stats=["weighted_mean"], weights=area)
+```
+
+For a zone from the equator to 60° N, the mean latitude is then 26.9° and not 30° (26.97° on the
+WGS 84 ellipsoid, whose pixels' areas the cosine follows to within about 1%).
 
 Options: `stats`, `all_touched`, `fractional`, `layer`, `batch_bytes` and `weights`, a 2-D
 DataArray on the cube's grid for `weighted_mean`, `weighted_sum` and `weighted_stddev`, the
@@ -380,6 +425,25 @@ dask chunk edge, so chunks
 of very uneven heights (or a prime common height) give strips of a few rows, which reads the
 same data in more, smaller pieces. Weights that vary along the cube's other dimensions (one per
 date) are not supported; reduce each slice with its own weights.
+
+#### Save and open a cube
+
+xarray cannot write Shapely geometries. `encode_geometry` replaces them by the arrays of a CF-1.8
+polygon container, in a Dataset that `to_zarr`, `to_netcdf` or an Icechunk store takes;
+`decode_geometry` gives the cube back, its values still lazy:
+
+```python
+ndvi.rename("ndvi").terrio.encode_geometry().to_zarr("ndvi.zarr")
+ndvi = xr.open_zarr("ndvi.zarr").terrio.decode_geometry()["ndvi"]
+```
+
+`decode_geometry` also opens the Zarr cubes of [`terrio zonal-stats`](cli.md#zonal-stats), whose
+zones have the same layout; other CF stores may leave out arrays it needs. The geometries keep x and y only; exterior rings are written anticlockwise
+and holes clockwise; a multipolygon of one part comes back as a polygon. A zone with an empty
+geometry is refused. xarray writes a null text attribute as `""` and an integer one with nulls as
+float64.
+
+#### Other operations
 
 The other raster operations support two or three dimensions and compute dask arrays first;
 `zonal_stats` also supports cubes with any number of dimensions. Pixels masked

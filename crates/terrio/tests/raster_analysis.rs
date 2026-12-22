@@ -933,6 +933,114 @@ fn zonal_new_statistics_on_empty_zones() {
     }
 }
 
+/// The valid pixels over the whole zone: inside, with a hole, across one edge and a corner, larger
+/// than the raster, with a part outside, and off the raster.
+#[test]
+fn zonal_valid_fraction_counts_nodata_and_the_part_outside_as_missing() {
+    // y 8 to 10 of 10 x 10 pixels is nodata, and the pixel at x 5 to 6, y 5 to 6 is NaN.
+    let mut values: Vec<f64> = (0..100).map(|i| if i < 20 { -1.0 } else { f64::from(i) }).collect();
+    values[45] = f64::NAN;
+    let r = raster(10, 10, 1, &values, Some(-1.0));
+    let ring = |g: G| match g {
+        G::Polygon { exterior, .. } => exterior,
+        _ => unreachable!(),
+    };
+    let with_hole = |outer: G, hole: G| G::Polygon { exterior: ring(outer), interiors: vec![ring(hole)] };
+    let parts = G::MultiPolygon(vec![(ring(rectangle(0., 0., 2., 2.)), vec![]), (ring(rectangle(20., 0., 22., 6.)), vec![])]);
+    let cases = [
+        (rectangle(0., 0., 4., 4.), 1.0),
+        (rectangle(0., 6., 10., 10.), 0.5),
+        (rectangle(4., 4., 6., 6.), 0.75),
+        (with_hole(rectangle(0., 0., 4., 4.), rectangle(1., 1., 3., 3.)), 1.0),
+        (rectangle(-4., 0., 4., 4.), 0.5),
+        (rectangle(-2., -2., 2., 2.), 0.25),
+        (rectangle(-10., -10., 20., 20.), 79.0 / 900.0),
+        (with_hole(rectangle(-10., 0., 10., 6.), rectangle(-8., 1., -3., 5.)), 59.0 / 100.0),
+        (parts, 4.0 / 16.0),
+        (rectangle(0., 8., 10., 10.), 0.0),
+        (rectangle(20., 20., 21., 21.), 0.0),
+    ];
+    let mut all: Vec<_> = cases.iter().map(|c| Some(c.0.clone())).collect();
+    all.push(None);
+    let stats: Vec<S> = ["mean", "valid_fraction", "count"].iter().map(|s| S::parse(s).unwrap()).collect();
+    for &fractional in FRACTIONAL_MODES {
+        let o = ZonalOptions { stats: stats.clone(), fractional, ..Default::default() };
+        let out = zonal_stats(&zones(all.clone()), &mut [src("v", &r, 1)], &o).unwrap();
+        for (i, (_, expected)) in cases.iter().enumerate() {
+            let share = field(&out, i, "v_valid_fraction").as_f64().unwrap();
+            assert!((share - expected).abs() < 1e-12, "zone {i}, fractional {fractional}: {share}");
+        }
+        assert_eq!(field(&out, cases.len(), "v_valid_fraction"), &V::Float(0.0), "a null geometry");
+    }
+}
+
+/// Zones off the pixel lattice: exactly 1 when every pixel is valid, whatever the rounding of the
+/// coverages, and never more, also where a few pixels exceed the area of a zone across the edge.
+#[test]
+fn zonal_valid_fraction_is_at_most_one() {
+    let r = raster(40, 40, 1, &[3.0; 1600], None);
+    let triangle = |x: f64, y: f64, s: f64| {
+        G::polygon(vec![Coord::xy(x, y), Coord::xy(x + s, y + s / 7.0), Coord::xy(x + s / 3.0, y + s), Coord::xy(x, y)], vec![])
+    };
+    let n = 20;
+    let inside = (0..n).map(f64::from).map(|i| triangle(0.3 + i * 0.37, 0.1 + i * 0.71, 3.3 + i * 0.9));
+    let across = (0..n).map(f64::from).map(|i| triangle(-0.9 - i * 0.13, 10.0, 2.0 + i * 0.7));
+    let l = zones(inside.chain(across).map(Some).collect());
+    let options = |fractional, all_touched| ZonalOptions { stats: vec![S::ValidFraction], fractional, all_touched, ..Default::default() };
+    let mut modes: Vec<_> = FRACTIONAL_MODES.iter().map(|&fractional| options(fractional, false)).collect();
+    modes.push(options(false, true));
+    for o in modes {
+        let out = zonal_stats(&l, &mut [src("v", &r, 1)], &o).unwrap();
+        for i in 0..l.len() {
+            let share = field(&out, i, "v_valid_fraction").as_f64().unwrap();
+            let expected = if i < n as usize { 1.0..=1.0 } else { 0.0..=1.0 };
+            assert!(expected.contains(&share), "zone {i}: {share}");
+        }
+    }
+}
+
+/// A thin diagonal zone with a twelfth of its length on the raster: its touched pixels are several
+/// times its area, on the raster as off it.
+#[test]
+fn zonal_valid_fraction_of_a_thin_zone_across_the_edge() {
+    let r = raster(1000, 1000, 1, &[1.0; 1_000_000], None);
+    for length in [1000.0, 6000.0] {
+        let end = 500.0 + length;
+        let ring = [(500., 500.), (end, end), (end - 0.5, end + 0.5), (499.5, 500.5), (500., 500.)];
+        let strip = G::polygon(ring.map(|(x, y)| Coord::xy(x, y)).to_vec(), vec![]);
+        for all_touched in [false, true] {
+            let o = ZonalOptions { stats: vec![S::ValidFraction], all_touched, ..Default::default() };
+            let out = zonal_stats(&zones(vec![Some(strip.clone())]), &mut [src("v", &r, 1)], &o).unwrap();
+            let share = field(&out, 0, "v_valid_fraction").as_f64().unwrap();
+            assert!((share * length / 500.0 - 1.0).abs() < 0.01, "{length} long, all_touched {all_touched}: {share}");
+        }
+    }
+}
+
+/// The first vertex of the zone, far from the raster, does not take the digits of the area on it.
+#[test]
+fn zonal_valid_fraction_of_a_zone_that_starts_far_away() {
+    let r = raster(2, 2, 1, &[1.0; 4], None);
+    let far = -1e9;
+    let ring = [(far, 2. + far), (far, 2. + far - 1e-7), (0., 2. - 1e-7), (0., 0.), (2., 0.), (2., 2.), (0., 2.), (far, 2. + far)];
+    let spike = G::polygon(ring.map(|(x, y)| Coord::xy(x, y)).to_vec(), vec![]);
+    let o = ZonalOptions { stats: vec![S::ValidFraction], ..Default::default() };
+    let out = zonal_stats(&zones(vec![Some(spike)]), &mut [src("v", &r, 1)], &o).unwrap();
+    let share = field(&out, 0, "v_valid_fraction").as_f64().unwrap();
+    assert!(share > 0.01, "{share}");
+}
+
+/// A zone past the raster's edge by the rounding of a reprojection is on it.
+#[test]
+fn zonal_valid_fraction_is_one_despite_rounding_at_the_edge() {
+    let r = raster(10, 10, 1, &[3.0; 100], None);
+    for &fractional in FRACTIONAL_MODES {
+        let o = ZonalOptions { stats: vec![S::ValidFraction], fractional, ..Default::default() };
+        let out = zonal_stats(&zones(vec![Some(rectangle(-1e-10, 0., 10., 10. + 1e-10))]), &mut [src("v", &r, 1)], &o).unwrap();
+        assert_eq!(field(&out, 0, "v_valid_fraction"), &V::Float(1.0), "fractional {fractional}");
+    }
+}
+
 #[test]
 fn zonal_rejects_bad_quantiles() {
     for bad in ["quantile_101", "quantile_-1", "quantile_", "quantile_x", "quantile_nan"] {
@@ -945,10 +1053,25 @@ fn zonal_rejects_bad_quantiles() {
 }
 
 fn all_stats() -> Vec<S> {
-    ["count", "min", "max", "mean", "sum", "stddev", "variance", "cv", "median", "quantile_25", "mode", "minority", "variety"]
-        .iter()
-        .map(|s| S::parse(s).unwrap())
-        .collect()
+    [
+        "count",
+        "min",
+        "max",
+        "mean",
+        "sum",
+        "stddev",
+        "variance",
+        "cv",
+        "median",
+        "quantile_25",
+        "mode",
+        "minority",
+        "variety",
+        "valid_fraction",
+    ]
+    .iter()
+    .map(|s| S::parse(s).unwrap())
+    .collect()
 }
 
 #[test]
@@ -1101,7 +1224,7 @@ fn reducer_fixture() -> (RasterDataset, Vec<u16>, Layer) {
 }
 
 fn reducer_stats() -> Vec<S> {
-    ["count", "min", "max", "mean", "sum", "stddev", "variance", "median", "quantile_25", "mode", "minority", "variety"]
+    ["count", "min", "max", "mean", "sum", "stddev", "variance", "median", "quantile_25", "mode", "minority", "variety", "valid_fraction"]
         .iter()
         .map(|s| S::parse(s).unwrap())
         .collect()

@@ -236,7 +236,7 @@ fn bytes_of(n: usize, size: usize) -> Result<usize> {
 /// on the pool's, which do not see its scoped options.
 fn big_chunks_allowed() -> bool {
     crate::config::get_any(&["TERRIO_ZARR_ALLOW_BIG_TILE_SIZE", "ZARR_ALLOW_BIG_TILE_SIZE"])
-        .is_some_and(|v| !matches!(v.trim().to_ascii_uppercase().as_str(), "NO" | "FALSE" | "OFF" | "0"))
+        .is_some_and(|v| crate::config::test_bool(v.trim()))
 }
 
 /// The most bytes `codec` encodes `n` bytes into: four more for a CRC32C checksum; for a
@@ -4562,10 +4562,17 @@ fn put_le(data: Samples, size: usize, start: usize, dst: &mut [u8]) {
 const CHUNK_BATCH_BYTES: usize = 1 << 30;
 
 /// How many chunks that each hold `peak_bytes` while they are written (the chunk and what its
-/// compression holds) are written in parallel at once: all that [`CHUNK_BATCH_BYTES`] holds, and at
-/// least one.
-fn chunks_in_flight(peak_bytes: usize) -> usize {
-    (CHUNK_BATCH_BYTES / peak_bytes.max(1)).max(1)
+/// compression holds) are written in parallel at once: all that [`CHUNK_BATCH_BYTES`] holds, or
+/// when the process can use less (`usable`, [`usable_memory`]; `None`: unknown), half of what it
+/// can use beyond the `block_bytes` of samples being written, which are held besides the chunks,
+/// and at least one.
+///
+/// [`usable_memory`]: crate::dataset::fallible::usable_memory
+fn chunks_in_flight(peak_bytes: usize, block_bytes: usize, usable: Option<u64>) -> usize {
+    let held = usable.map_or(CHUNK_BATCH_BYTES, |m| {
+        usize::try_from(m.saturating_sub(block_bytes as u64) / 2).unwrap_or(usize::MAX).min(CHUNK_BATCH_BYTES)
+    });
+    (held / peak_bytes.max(1)).max(1)
 }
 
 /// Writes the chunks of `a` (the whole array, or a block of it that starts at the chunk `origin` of
@@ -4593,11 +4600,13 @@ fn write_chunks(dir: &Destination, a: &NewArray, compressor: &Compressor, versio
     let skips_fill = fill_value.is_some() && nd > 0 && matches!(a.data, Samples::Typed(_));
     // Chunks are built, compressed and written in parallel, in batches that hold at most
     // [`CHUNK_BATCH_BYTES`] of chunks and their compressed copies at once (a `BLOCKSIZE` makes chunks
-    // of up to 1 GiB): one batch is all the chunks, except for large ones.
+    // of up to 1 GiB), fewer in a process with little memory ([`chunks_in_flight`]): one batch is
+    // all the chunks, except for large ones.
     let total = grid.iter().product::<usize>();
     let chunk_bytes = chunk_len * size;
     // A chunk, and its compressed copy (Blosc: its buffer, a block and a stream).
-    let batch = chunks_in_flight(chunk_bytes.saturating_add(blosc.as_ref().map_or(chunk_bytes, |b| b.peak_bytes(chunk_bytes, size))));
+    let peak = chunk_bytes.saturating_add(blosc.as_ref().map_or(chunk_bytes, |b| b.peak_bytes(chunk_bytes, size)));
+    let batch = chunks_in_flight(peak, a.shape.iter().product::<usize>().saturating_mul(size), crate::dataset::fallible::usable_memory());
     // The chunk of the chunk grid index `idx`.
     let build_chunk = |idx: &[usize]| -> Result<Vec<u8>> {
         // Fallibly: a `BLOCKSIZE` allows chunks of up to 1 GiB, which the machine may not hold.
@@ -6736,6 +6745,34 @@ mod tests {
         }
     }
 
+    /// `ZARR_ALLOW_BIG_TILE_SIZE` is read as GDAL's `CPLTestBool` after trimming: only `NO`,
+    /// `FALSE`, `OFF` and `0` (any case) refuse; an unknown word is true; an empty or blank value
+    /// counts as unset, so it refuses.
+    #[test]
+    fn big_chunks_setting_reads_gdal_words_trimmed() {
+        for key in ["TERRIO_ZARR_ALLOW_BIG_TILE_SIZE", "ZARR_ALLOW_BIG_TILE_SIZE"] {
+            for (value, allowed) in [
+                ("YES", true),
+                ("true", true),
+                ("On", true),
+                ("1", true),
+                ("maybe", true),
+                ("2", true),
+                (" yes ", true),
+                ("NO", false),
+                ("false", false),
+                ("Off", false),
+                ("0", false),
+                (" no ", false),
+                ("\toff\n", false),
+                ("", false),
+                ("  ", false),
+            ] {
+                assert_eq!(crate::config::with_options(&[(key, value)], big_chunks_allowed), allowed, "{key}={value:?}");
+            }
+        }
+    }
+
     #[test]
     fn repeated_dimension_names_keep_each_dimensions_shape_check() {
         let dir = tempfile::tempdir().unwrap();
@@ -7859,11 +7896,59 @@ mod tests {
     /// Chunks written at once are bounded by their bytes: a chunk of 1 GiB (the most `BLOCKSIZE` gives) goes alone.
     #[test]
     fn large_chunks_are_written_in_small_batches() {
-        assert_eq!(chunks_in_flight(2 << 30), 1);
-        assert_eq!(chunks_in_flight(512 << 20), 2);
-        assert_eq!(chunks_in_flight(2 * 128 * 1024), 4096);
-        assert_eq!(chunks_in_flight(0), 1 << 30);
-        assert_eq!(chunks_in_flight(usize::MAX), 1);
+        assert_eq!(chunks_in_flight(2 << 30, 0, None), 1);
+        assert_eq!(chunks_in_flight(512 << 20, 0, None), 2);
+        assert_eq!(chunks_in_flight(2 * 128 * 1024, 0, None), 4096);
+        assert_eq!(chunks_in_flight(0, 0, None), 1 << 30);
+        assert_eq!(chunks_in_flight(usize::MAX, 0, None), 1);
+    }
+
+    /// In a process that can use little memory, chunks are written fewer at a time: half what is left
+    /// of the usable memory beyond the samples being written, and one at the least. Their files are
+    /// the same, with or without shards.
+    #[test]
+    fn chunks_are_written_in_parallel_only_while_they_fit_in_half_the_usable_memory() {
+        let mib = 1usize << 20;
+        // Chunks of 64 MiB, 128 MiB with their compressed copies, in a process that can use 1 GiB:
+        // a block of 256 MiB leaves 768 MiB, half of it 3 chunks; with no memory left, one.
+        assert_eq!(chunks_in_flight(128 * mib, 256 * mib, Some(1 << 30)), 3);
+        assert_eq!(chunks_in_flight(128 * mib, 2 << 30, Some(1 << 30)), 1);
+        assert_eq!(chunks_in_flight(128 * mib, 0, Some(1 << 30)), 4);
+        // Plenty of memory, or an unknown amount: the 1 GiB of the batch.
+        assert_eq!(chunks_in_flight(128 * mib, 256 * mib, Some(64 << 30)), 8);
+        assert_eq!(chunks_in_flight(128 * mib, 256 * mib, None), 8);
+        assert_eq!(chunks_in_flight(128 * mib, usize::MAX, None), 8);
+
+        let values: Vec<u16> = (0..2 * 90 * 70).map(|i| if i % 7 == 0 { 0 } else { (i % 1013) as u16 + 1 }).collect();
+        let r = common::make_raster(
+            70,
+            90,
+            2,
+            RasterData::U16(values),
+            [500000.0, 10.0, 0.0, 4000000.0, 0.0, -10.0],
+            CrsInfo { epsg: Some(32631), ..Default::default() },
+            Some(0.0),
+        )
+        .unwrap();
+        let ds = RasterDataset::with_driver(r, RasterDriver::Zarr, true);
+        let dir = tempfile::tempdir().unwrap();
+        for (case, (shard, compression)) in [(None, "ZSTD"), (Some("band=2,y=32,x=32"), "ZSTD"), (None, "BLOSC")].into_iter().enumerate() {
+            let mut creation_options = vec![("FORMAT".to_string(), "ZARR_V3".to_string()), ("BLOCKSIZE".into(), "1,16,16".into())];
+            creation_options.extend(shard.map(|s| ("SHARD_SIZE".to_string(), s.to_string())));
+            let options = crate::RasterWriteOptions { compression: Some(compression.into()), creation_options, ..Default::default() };
+            let write = |name: &str, usable: Option<u64>| {
+                let path = dir.path().join(name);
+                std::fs::create_dir(&path).unwrap();
+                let path = path.join("a.zarr");
+                crate::dataset::fallible::with_usable_memory(usable, || crate::write_raster_dataset(&ds, path.to_str().unwrap(), &options))
+                    .unwrap();
+                tree(&path)
+            };
+            let free = write(&format!("free{case}"), Some(64 << 30));
+            assert!(free.len() > 10, "{} files", free.len());
+            // Some(1): the memory left is nothing, one chunk at a time.
+            assert_eq!(write(&format!("small{case}"), Some(1)), free, "case {case}");
+        }
     }
 
     /// The files of a store, by path relative to it, with their bytes.

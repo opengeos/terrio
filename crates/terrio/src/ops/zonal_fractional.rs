@@ -1,4 +1,5 @@
 //! Exact polygon/cell intersection areas in the raster's affine pixel space.
+use super::index::{clip, shoelace};
 use crate::Geometry;
 use geo::BoundingRect;
 use rstar::{AABB, RTree, RTreeObject};
@@ -111,40 +112,6 @@ pub(super) fn coverage(geometry: &Geometry, col: usize, row: usize, cols: usize,
         }
     }
     values
-}
-
-/// Sutherland–Hodgman: `ring` clipped to the half-plane `p[axis] >= v` (`keep_above`) or
-/// `p[axis] <= v`. The output may run along the clip line, but its signed area is exactly the
-/// part of the ring inside the half-plane, holes and concave rings included.
-fn clip(ring: &[[f64; 2]], out: &mut Vec<[f64; 2]>, axis: usize, v: f64, keep_above: bool) {
-    out.clear();
-    let inside = |p: &[f64; 2]| if keep_above { p[axis] >= v } else { p[axis] <= v };
-    let Some(mut prev) = ring.last().copied() else { return };
-    for &cur in ring {
-        if inside(&prev) != inside(&cur) {
-            let t = (v - prev[axis]) / (cur[axis] - prev[axis]);
-            let mut p = [prev[0] + t * (cur[0] - prev[0]), prev[1] + t * (cur[1] - prev[1])];
-            p[axis] = v;
-            out.push(p);
-        }
-        if inside(&cur) {
-            out.push(cur);
-        }
-        prev = cur;
-    }
-}
-
-/// Signed area of a ring, relative to (`x0`, `y0`) to keep cell-sized areas precise.
-fn shoelace(ring: &[[f64; 2]], x0: f64, y0: f64) -> f64 {
-    let Some(&last) = ring.last() else { return 0. };
-    let (mut px, mut py) = (last[0] - x0, last[1] - y0);
-    let mut twice = 0.;
-    for p in ring {
-        let (x, y) = (p[0] - x0, p[1] - y0);
-        twice += px * y - x * py;
-        (px, py) = (x, y);
-    }
-    twice / 2.
 }
 
 #[cfg(test)]

@@ -1268,7 +1268,7 @@ fn without_query(url: &str) -> &str {
 
 /// Whether an option is set to yes.
 fn option_on(key: &str) -> bool {
-    crate::config::get(key).is_some_and(|v| matches!(v.trim().to_ascii_uppercase().as_str(), "YES" | "ON" | "TRUE" | "1"))
+    crate::config::get(key).is_some_and(|v| crate::config::is_yes(v.trim()))
 }
 
 /// Whether a link to `url`, found in a document read from `from`, may be followed: a document
@@ -2781,6 +2781,30 @@ pub(crate) fn info(path: &str, options: &InfoOptions) -> Option<Result<Info>> {
 
 #[cfg(test)]
 mod tests {
+    /// An option that lets credentials or requests go further is on for GDAL's true words alone,
+    /// after trimming.
+    #[test]
+    fn options_are_on_for_gdal_true_words_alone() {
+        for (value, on) in [
+            ("YES", true),
+            ("true", true),
+            ("On", true),
+            ("1", true),
+            (" yes ", true),
+            ("NO", false),
+            ("off", false),
+            ("0", false),
+            ("y", false),
+            ("2", false),
+            ("", false),
+            ("  ", false),
+        ] {
+            let read = crate::config::with_options(&[("TERRIO_TEST_STAC_OPTION", value)], || super::option_on("TERRIO_TEST_STAC_OPTION"));
+            assert_eq!(read, on, "{value:?}");
+        }
+        assert!(!super::option_on("TERRIO_TEST_STAC_OPTION_UNSET"));
+    }
+
     /// A worker's suspended task must not lend its provenance to an unscoped read.
     #[test]
     fn asset_context_replaces_and_restores_an_absent_policy() {

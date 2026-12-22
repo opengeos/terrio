@@ -1407,7 +1407,7 @@ pub(crate) fn azure_endpoint_with(account: &str, get: &dyn Fn(&str) -> Option<St
     if let Some(endpoint) = custom_azure_endpoint_with(get) {
         return endpoint;
     }
-    let https = get("CPL_AZURE_USE_HTTPS").is_none_or(|v| !matches!(v.trim().to_ascii_uppercase().as_str(), "NO" | "FALSE" | "OFF" | "0"));
+    let https = get("CPL_AZURE_USE_HTTPS").is_none_or(|v| crate::config::test_bool(v.trim()));
     format!("{}://{account}.blob.core.windows.net", if https { "https" } else { "http" })
 }
 
@@ -2448,6 +2448,22 @@ mod tests {
             ("AZURE_STORAGE_CONNECTION_STRING", "DefaultEndpointsProtocol=http;AccountName=a;BlobEndpoint=http://127.0.0.1:9/a;"),
         ];
         assert_eq!(azure_url(&cs, "/vsiaz/c/b.tif"), "http://127.0.0.1:9/a/c/b.tif", "BlobEndpoint wins");
+    }
+
+    /// `CPL_AZURE_USE_HTTPS` turns HTTPS off for GDAL's false words alone, after trimming: an
+    /// unknown or blank value keeps it.
+    #[test]
+    fn azure_uses_https_unless_told_not_to() {
+        let scheme = |value: Option<&str>| {
+            let url = azure_endpoint_with("acct", &|key| if key == "CPL_AZURE_USE_HTTPS" { value.map(Into::into) } else { None });
+            url.split("://").next().unwrap().to_string()
+        };
+        for value in ["NO", "false", "Off", "0", " no "] {
+            assert_eq!(scheme(Some(value)), "http", "{value:?}");
+        }
+        for value in [None, Some("YES"), Some("1"), Some("n"), Some("never"), Some(""), Some("  ")] {
+            assert_eq!(scheme(value), "https", "{value:?}");
+        }
     }
 
     /// Catches a name written as a location that terrio reads as a local path (a URL whose scheme

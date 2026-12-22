@@ -18,10 +18,15 @@ pub struct VectorInput {
 
 impl VectorInput {
     pub(crate) fn open_dataset(&self) -> Result<terrio::VectorDataset> {
+        self.open_dataset_near(None)
+    }
+
+    /// [`Self::open_dataset`], with only the features near the bounds when they are given.
+    pub(crate) fn open_dataset_near(&self, spatial_filter: Option<(f64, f64, f64, f64)>) -> Result<terrio::VectorDataset> {
         super::quiet(|| {
             terrio::memory::open_vector_or_geometries(
                 &self.input,
-                &terrio::VectorOpenOptions { layers: self.layers.clone(), ..Default::default() },
+                &terrio::VectorOpenOptions { layers: self.layers.clone(), spatial_filter, ..Default::default() },
             )
         })
     }
@@ -67,7 +72,8 @@ impl VectorOutput {
         self.write_with_geometry_types(layers, false)
     }
 
-    fn write_with_geometry_types(&self, mut layers: Vec<Layer>, preserve: bool) -> Result<()> {
+    /// Writes the layers; with `preserve`, a GeoPackage declares each layer's own geometry type.
+    pub(crate) fn write_with_geometry_types(&self, mut layers: Vec<Layer>, preserve: bool) -> Result<()> {
         if let Some(name) = &self.nln {
             if layers.len() != 1 {
                 return Err(Error::InvalidArgument("--nln requires a single input layer; choose one with --layer".into()));
@@ -86,8 +92,7 @@ impl VectorOutput {
         } else {
             WriteMode::Create
         };
-        let preserve_declared_geometry_type =
-            preserve && driver.or_else(|| VectorDriver::for_extension(&self.output)) == Some(VectorDriver::GPKG);
+        let preserve_declared_geometry_type = preserve && self.driver()? == Some(VectorDriver::GPKG);
         write_vector_with_mode(
             &layers,
             &self.output,
@@ -381,6 +386,7 @@ pub struct ZonalArgs {
     sources: SampleArgs,
     /// Statistics, comma-separated: count,min,max,mean,sum,stddev,variance,cv,median,
     /// quantile_P (P from 0 to 100, e.g. quantile_25),mode (alias majority),minority,variety,
+    /// valid_fraction (share of the zone covered by valid pixels, 0 to 1),
     /// frac_V (share of the zone equal to the value V, e.g. frac_41),weighted_mean,weighted_sum,weighted_stddev. Uses population standard deviation.
     #[arg(long, value_delimiter = ',', default_value = "count,min,max,mean,sum,stddev")]
     stats: Vec<String>,

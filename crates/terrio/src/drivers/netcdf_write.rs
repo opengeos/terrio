@@ -480,7 +480,7 @@ pub(crate) fn groups_to_bytes(rasters: &[(&str, &Raster, Option<f64>)], options:
         }
     }
     let (version, deflate) = version_of(options, any_group)?;
-    let chunking = !options.chunking.is_some_and(|c| matches!(c.to_ascii_uppercase().as_str(), "NO" | "FALSE" | "OFF" | "0"));
+    let chunking = options.chunking.is_none_or(crate::config::test_bool);
     let mut dims: Vec<(String, usize)> = Vec::new();
     let mut vars: Vec<Var> = Vec::new();
     // `GDAL` says the file follows GDAL's netCDF conventions since 1.9 (rows south to north, under
@@ -965,6 +965,30 @@ mod tests {
                     assert!((gt[0] - 10.0).abs() < 1e-9 && (gt[3] - 50.0).abs() < 1e-9 && (gt[5] + 0.25).abs() < 1e-12, "{gt:?}");
                 }
             }
+        }
+    }
+
+    /// `CHUNKING` reads GDAL's boolean words without regard to case and without trimming: only
+    /// `NO`, `FALSE`, `OFF` and `0` store compressed variables whole; a missing, unknown, empty or
+    /// padded value chunks them by row.
+    #[test]
+    fn chunking_reads_gdal_words_untrimmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = raster(DataType::F32, 1, 4326);
+        let bytes = |chunking: Option<&str>| {
+            let p = dir.path().join("t.nc");
+            let o = Options { format: Some("NC4"), compress: Some("DEFLATE"), zlevel: Some("6"), chunking, group: None };
+            write(&r, None, &p, &o).unwrap();
+            std::fs::read(&p).unwrap()
+        };
+        let by_row = bytes(None);
+        let whole = bytes(Some("NO"));
+        assert_ne!(by_row, whole);
+        for v in ["false", "Off", "0"] {
+            assert_eq!(bytes(Some(v)), whole, "{v}");
+        }
+        for v in ["YES", "true", "maybe", "", " NO", "NO ", "2"] {
+            assert_eq!(bytes(Some(v)), by_row, "{v:?}");
         }
     }
 

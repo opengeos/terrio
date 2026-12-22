@@ -445,3 +445,63 @@ fn netcdf_groups_written() {
     let mem = dir.path().join("mem.nc").to_string_lossy().into_owned();
     assert_eq!(open(&format!("NETCDF:\"{mem}\":/y/Band1")).raster.data.to_f64_vec(), b.raster.data.to_f64_vec());
 }
+
+/// Appending to a netCDF file through a link keeps the link and the file's permissions, and
+/// touches no file that is already called like the temporary one.
+#[test]
+#[cfg(unix)]
+fn netcdf_append_keeps_links_and_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let cfg = terrio::RasterConfig {
+        cols: 6,
+        rows: 4,
+        bands: 1,
+        x_min: 500_000.0,
+        y_min: 4_100_000.0,
+        cell_size: 30.0,
+        nodata: -9999.0,
+        data_type: terrio::DataType::F32,
+        crs: terrio::crs::SpatialRef::from_epsg(32613).unwrap().to_crs_info(),
+        ..Default::default()
+    };
+    let data = terrio::raster::RasterData::F32((0..24).map(|i| i as f32).collect());
+    let a = RasterDataset::new(terrio::Raster::from_data_native(cfg, data).unwrap(), true);
+    let co = |group: &str, append: bool| terrio::RasterWriteOptions {
+        creation_options: [("GROUP".to_string(), group.to_string())]
+            .into_iter()
+            .chain(append.then(|| ("APPEND_SUBDATASET".to_string(), "YES".to_string())))
+            .collect(),
+        ..Default::default()
+    };
+    let mut failures = Vec::new();
+    for staged_is_link in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.nc").to_string_lossy().into_owned();
+        let link = dir.path().join("link.nc").to_string_lossy().into_owned();
+        terrio::write_raster_dataset(&a, &real, &co("/first", false)).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let victim = dir.path().join("victim.bin");
+        std::fs::write(&victim, b"keep me").unwrap();
+        // The name the append used to write to first.
+        let staged = format!("{link}.tmp-{}", std::process::id());
+        if staged_is_link {
+            std::os::unix::fs::symlink(&victim, &staged).unwrap();
+        } else {
+            std::fs::write(&staged, b"keep me").unwrap();
+        }
+        terrio::write_raster_dataset(&a, &link, &co("/second", true)).unwrap();
+        let what = format!("staged name is a link: {staged_is_link}");
+        let mut check = |ok: bool, claim: &str| {
+            if !ok {
+                failures.push(format!("{what}: {claim}"));
+            }
+        };
+        check(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link stays");
+        check(std::fs::metadata(&link).unwrap().permissions().mode() & 0o777 == 0o600, "permissions are kept");
+        check(std::fs::read(&victim).is_ok_and(|b| b == b"keep me"), "the file the temporary name linked to is untouched");
+        check(std::fs::read(&staged).is_ok_and(|b| b == b"keep me"), "the file at the temporary name is untouched");
+        check(terrio::open_raster(&format!("NETCDF:\"{real}\":/second/Band1")).is_ok(), "the target holds the appended raster");
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}

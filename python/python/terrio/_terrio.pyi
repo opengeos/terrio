@@ -215,6 +215,8 @@ __all__ = [
     "_set_http_retry_logger",
     "_redact_diagnostic_location",
     "_set_warp_nodata_logger",
+    "_polygons_from_cf",
+    "_polygons_to_cf",
     "RegionWarp",
     "_check_sum_window",
     "_window_converts",
@@ -1350,6 +1352,22 @@ def _redact_diagnostic_location(location: str) -> str:
     ...
 
 def _set_warp_nodata_logger(callback: object) -> None: ...
+def _polygons_to_cf(
+    wkb: list[bytes],
+) -> tuple[
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.int32],
+    NDArray[np.int32],
+    NDArray[np.int32],
+]: ...
+def _polygons_from_cf(
+    x: NDArray[np.float64],
+    y: NDArray[np.float64],
+    node_count: NDArray[np.int32],
+    part_node_count: NDArray[np.int32],
+    interior_ring: NDArray[np.int32],
+) -> list[bytes]: ...
 def _panic_for_tests(message: str) -> None: ...
 def config_get(key: str) -> str | None: ...
 def sidecars_disabled() -> bool: ...
@@ -3303,8 +3321,9 @@ def zonal_stats(
     ``TIME_LABEL_STATISTIC``, or ``TIME_LABEL_bN_STATISTIC`` for a label over several
     ``bands``; dicts naming the path or Raster of an earlier item or dict share its read.
     Statistics: count, min, max, mean, sum, stddev, variance, cv, median, quantile_P (P from 0
-    to 100), mode (majority), minority, variety, frac_V (the share of the zone equal to the
-    value V, such as frac_41), and weighted_mean, weighted_sum, weighted_stddev with ``weights``.
+    to 100), mode (majority), minority, variety, valid_fraction (the share of the zone covered
+    by valid pixels), frac_V (the share of the zone equal to the value V, such as frac_41), and
+    weighted_mean, weighted_sum, weighted_stddev with ``weights``.
     Field-name collisions receive _2, _3, etc. suffixes.
     """
     ...

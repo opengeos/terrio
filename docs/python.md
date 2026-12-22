@@ -1026,7 +1026,8 @@ stats = terrio.zonal_stats(zones, rows, stats=["mean", "quantile_25", "quantile_
 # fields named 2024_07_01_red_mean, 2024_07_01_nir_mean, ...
 ```
 
-Statistics include `variance`, `cv`, `quantile_P`, `mode`, `minority`, `variety` and `frac_V`
+Statistics include `variance`, `cv`, `quantile_P`, `mode`, `minority`, `variety`, `valid_fraction`
+(the share of a zone that its valid pixels cover, to leave out cloudy dates) and `frac_V`
 (the share of a zone equal to the value V, such as `frac_41` for a land-cover class); see the
 [command](cli.md#zonal-stats). For coverage-weighted zonal statistics, use `fractional=True`. A second aligned raster
 can be supplied as `weights=...`, with `weight_band=1`, then select `weighted_mean`,
@@ -1056,7 +1057,7 @@ ndvi = stream.finish()  # {"mean": array, "median": array}, one value per zone
 ```
 
 `finish()` returns one array per statistic: `count` and `variety` are int64 (`count` is float64
-with `fractional=True`), the others float64 with NaN where a zone has no valid pixels. Weighted
+with `fractional=True`), the others float64 with NaN where a zone has no valid pixels (0 for `valid_fraction`). Weighted
 statistics take each window's weights, `stream.add(i, values, weights, weight_nodata)`, an array
 of the same shape read as a weighting raster's pixels. `t_srs` and `decimal_places` are not
 supported: the results are unrounded arrays, without geometries.

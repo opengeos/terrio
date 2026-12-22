@@ -58,7 +58,8 @@ pub fn run(a: Args) -> Result<()> {
         let path = a.like.as_deref().unwrap();
         ClipRegion::from_path(path, &ClipTemplateOptions { layer: a.like_layer, where_clause: a.like_where, sql: a.like_sql })?
     };
-    let input = a.input.open()?;
+    // Of the formats `input_filter` names, only the features near the region are held.
+    let input = a.input.open_dataset_near(region.input_filter(&a.input.input))?.into_resolved_layers();
     let layers = input.iter().map(|l| terrio::ops::vector_clip::clip(l, &region)).collect::<Result<Vec<_>>>()?;
     a.output.write(layers)
 }

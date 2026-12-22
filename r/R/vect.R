@@ -156,7 +156,13 @@
 #'   `x` is a point `data.frame` (defaults to auto-detecting `x`/`y` or
 #'   `lon`/`lat`).
 #' @param attrs Optional `data.frame` of feature attributes when `x` is a
-#'   character vector of WKT geometries or a 'wk' vector.
+#'   character vector of WKT geometries or a 'wk' vector. `bit64::integer64`
+#'   columns are stored as 64-bit integer fields; when reading attributes
+#'   with `as.data.frame()`, 64-bit integer fields with values outside
+#'   `[-2^53, 2^53]` return `bit64::integer64` if optional 'bit64' is
+#'   installed (or lossless `character` when 'bit64' is absent, when
+#'   `options(terrio.use_bit64 = FALSE)` is set, or when a column contains
+#'   `-2^63`, which 'bit64' reserves for `NA_integer64_`).
 #' @param name Virtual filename hint when `x` is a `raw` vector.
 #' @param open_options Driver open options as a named vector (coerced to
 #'   character) or `"KEY=VALUE"` strings (e.g. `c(ZOOM_LEVEL = "2", CLIP = "NO")`
@@ -372,6 +378,10 @@ tr_vector <- function(
   .new_terrio_vect(h)
 }
 
+.use_bit64 <- function() {
+  isTRUE(getOption("terrio.use_bit64", TRUE)) && requireNamespace("bit64", quietly = TRUE)
+}
+
 .prepare_vect_attrs <- function(attr_df, n_geom) {
   if (ncol(attr_df) > 0L && nrow(attr_df) != n_geom) {
     stop(
@@ -394,6 +404,12 @@ tr_vector <- function(
     if (inherits(col, "Date")) {
       col_types[j] <- "date"
       cols_list[[j]] <- format(col, "%Y-%m-%d")
+    } else if (inherits(col, "integer64")) {
+      if (!is.double(col)) {
+        stop(sprintf("Invalid `integer64` attribute column '%s': expected double storage mode.", col_names[j]), call. = FALSE)
+      }
+      col_types[j] <- "integer64"
+      cols_list[[j]] <- unclass(col)
     } else if (is.integer(col)) {
       col_types[j] <- "integer"
       cols_list[[j]] <- col
@@ -472,7 +488,7 @@ as.data.frame.terrio_vect <- function(x, row.names = NULL, optional = FALSE, geo
   geometry <- match.arg(geometry)
   h <- .vect_handle(x)
   n <- h$dims()[1L]
-  lst <- h$attributes_df()
+  lst <- h$attributes_df(.use_bit64())
   df <- if (length(lst)) {
     lst <- lapply(lst, function(col) if (is.list(col)) I(col) else col)
     as.data.frame(lst, stringsAsFactors = FALSE, check.names = FALSE)
@@ -568,7 +584,15 @@ as.data.frame.terrio_vect <- function(x, row.names = NULL, optional = FALSE, geo
 # Coordinates as doubles: a factor column gives its labels, not its level codes; reject
 # non-numeric columns and non-finite (Inf/-Inf) coordinates while allowing NA.
 .coord_double <- function(v) {
-  if (is.factor(v)) {
+  if (inherits(v, "integer64")) {
+    if (!is.double(v)) {
+      stop("Invalid `integer64` coordinate column: expected double storage mode.", call. = FALSE)
+    }
+    if (!requireNamespace("bit64", quietly = TRUE)) {
+      stop("Package 'bit64' is required to convert `integer64` coordinate columns.", call. = FALSE)
+    }
+    out <- as.double(v)
+  } else if (is.factor(v)) {
     raw_chr <- as.character(v)
     out <- suppressWarnings(as.double(raw_chr))
     if (any(!is.na(raw_chr) & is.na(out))) {

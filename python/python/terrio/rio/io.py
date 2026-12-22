@@ -3856,7 +3856,7 @@ class DatasetWriter(DatasetReader):
                 self._write_streaming(
                     target, gt, crs, tags, compress, opts, band_md, colormap, extra, sidecar_mask
                 )
-                self._put_in_place(target, msk_tmp, existed)
+                self._put_in_place(target, msk_tmp, existed, streamed=True)
             except BaseException as err:
                 # An interruption (a source's mask or pixels read in a later row) leaves no
                 # temporary file either, and is raised as it is.
@@ -3993,7 +3993,9 @@ class DatasetWriter(DatasetReader):
         except Exception as err:
             raise RasterioIOError(f"Write failed: {err}") from err
 
-    def _put_in_place(self, target: str, msk_tmp: str | None, existed: bool) -> None:
+    def _put_in_place(
+        self, target: str, msk_tmp: str | None, existed: bool, streamed: bool = False
+    ) -> None:
         """Moves a written dataset, and its sidecar mask, to their paths.
 
         Args:
@@ -4002,6 +4004,9 @@ class DatasetWriter(DatasetReader):
                 earlier dataset is then removed, when one is created).
             existed: Whether a file was at the path before the write; the external overviews
                 of an earlier file are removed with it, those beside no file are kept.
+            streamed: Whether the dataset was written in rows to a temporary file: the `.aux.xml`
+                beside its path, over a file, is then the old file's (a whole write replaces it in
+                its writer, and may have just written a new one), and goes with the old file too.
         """
         if target != self._path:
             os.replace(target, self._path)
@@ -4017,7 +4022,7 @@ class DatasetWriter(DatasetReader):
             and self._out_driver in ("GTiff", "COG")
         ):
             # The old overviews would stand for the new pixels; GDAL 3.13.3 removes them too.
-            for ext in (".ovr", ".msk.ovr"):
+            for ext in (".ovr", ".msk.ovr") + ((".aux.xml",) if streamed else ()):
                 if os.path.isfile(self._path + ext):
                     os.remove(self._path + ext)
 
