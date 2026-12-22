@@ -555,21 +555,6 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     crate::write_vector(&[layer], dst, &Default::default())
 }
 
-/// Whether two paths are the same file (hard links included).
-#[cfg(unix)]
-fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match (std::fs::metadata(a), std::fs::metadata(b)) {
-        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
-        _ => false,
-    }
-}
-
-#[cfg(not(unix))]
-fn same_file(_: &std::path::Path, _: &std::path::Path) -> bool {
-    false
-}
-
 /// The template of a reader's points, as converted (the CRS assigned or reprojected into), and
 /// the reprojection of the points.
 pub(crate) fn source_template(reader: &mut PointCloudReader, options: &ConvertOptions) -> Result<(PointCloud, Option<Reprojection>)> {
@@ -620,11 +605,7 @@ fn convert_streaming(src: &str, dst: &str, options: &ConvertOptions) -> Result<(
         && PointFormat::for_path(dst).is_some_and(|f| matches!(f, PointFormat::Las | PointFormat::Laz))
     {
         let target = std::path::Path::new(dst).with_extension("wdp");
-        let same = match (std::fs::canonicalize(wdp), std::fs::canonicalize(&target)) {
-            (Ok(a), Ok(b)) => a == b || same_file(&a, &b),
-            _ => false,
-        };
-        if !same {
+        if !crate::ops::same_file(wdp, &target) {
             std::fs::copy(wdp, target)?;
         }
     }

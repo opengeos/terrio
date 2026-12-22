@@ -143,29 +143,9 @@ pub(crate) fn overwrites(output: &str, inputs: &[String]) -> bool {
         std::fs::canonicalize(parent).map(|parent| parent.join(name))
     });
     let Ok(out) = out else { return false };
-    inputs
-        .iter()
-        .any(|p| is_same_file(output_path, p) || std::fs::canonicalize(p).is_ok_and(|p| p == out || (p.is_dir() && out.starts_with(&p))))
-}
-
-/// Whether `a` and `b` are the same file: the same device and inode on Unix, or the same volume
-/// and file index on Windows, which a hard link shares with its target. Elsewhere, the file
-/// identity is not read, so it is false.
-#[cfg(unix)]
-fn is_same_file(a: &std::path::Path, b: &str) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let (Ok(a), Ok(b)) = (std::fs::metadata(a), std::fs::metadata(b)) else { return false };
-    a.dev() == b.dev() && a.ino() == b.ino()
-}
-
-#[cfg(windows)]
-fn is_same_file(a: &std::path::Path, b: &str) -> bool {
-    same_file::is_same_file(a, b).unwrap_or(false)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn is_same_file(_: &std::path::Path, _: &str) -> bool {
-    false
+    inputs.iter().any(|p| {
+        super::same_file(output_path, p) || std::fs::canonicalize(p).is_ok_and(|p| p == out || (p.is_dir() && out.starts_with(&p)))
+    })
 }
 
 /// The overviews of a source that a COG written by [`StripWriter`] copies, as GDAL's COG driver
