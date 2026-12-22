@@ -4,7 +4,9 @@
 //! How `ili2gpkg` 5.3.1 maps a class hierarchy with its default strategy (`smart1`), deduced from
 //! its output: an abstract class has no table (`subClass`); a class with no base class, or with an
 //! abstract one, has a table of its own (`newClass`); a class with a concrete base class has none
-//! (`superClass`) and its attributes are columns of the table of the `newClass` above it.
+//! (`superClass`) and its attributes are columns of the table of the `newClass` above it. An abstract
+//! class that a role of an association points to has a table too, so the roles can refer to it: it is a
+//! `newClass` and the classes under it are `superClass`.
 
 use super::{Result, unsupported};
 use crate::drivers::vector::ili::Topic;
@@ -40,7 +42,8 @@ pub(super) struct Group {
 }
 
 impl Plan {
-    pub(super) fn of(topic: &Topic, model: &str) -> Result<Plan> {
+    /// `referenced[i]` tells whether a role of an association points to the class `i` of the topic.
+    pub(super) fn of(topic: &Topic, model: &str, referenced: &[bool]) -> Result<Plan> {
         let classes = &topic.classes;
         let mut parents = Vec::new();
         for class in classes {
@@ -82,9 +85,17 @@ impl Plan {
                 _ if class.is_abstract && concrete_above => {
                     return Err(unsupported(format_args!("an abstract class that extends a concrete one ({})", class.name)));
                 }
+                // Not compared with `ili2gpkg`: a class that gets a table under an abstract class that has one.
+                Some(p) if class.is_abstract && kinds.get(p) == Some(&Kind::New) => {
+                    return Err(unsupported(format_args!(
+                        "an abstract class under an abstract class that an association points to ({})",
+                        class.name
+                    )));
+                }
+                _ if class.is_abstract && referenced[i] => Kind::New,
                 _ if class.is_abstract => Kind::Sub,
                 None => Kind::New,
-                Some(p) if classes[p].is_abstract => Kind::New,
+                Some(p) if kinds.get(p) == Some(&Kind::Sub) => Kind::New,
                 Some(_) => Kind::Super,
             });
         }
@@ -104,6 +115,11 @@ impl Plan {
             std::iter::successors(self.parents[root], |&p| self.parents[p]).take_while(|&p| self.kinds[p] == Kind::Sub).collect();
         let merged = (0..self.kinds.len()).filter(|&j| self.kinds[j] == Kind::Super && self.root_of(j) == root).collect();
         Group { abstracts, merged }
+    }
+
+    /// The table that holds the objects of `class`, given the names of the tables of the classes of the topic.
+    pub(super) fn table_of(&self, class: usize, tables: &[String]) -> String {
+        tables[self.root_of(class)].clone()
     }
 
     fn root_of(&self, mut class: usize) -> usize {
