@@ -19,23 +19,31 @@ no_build <- "--no-build" %in% args
 if (no_build && !length(stage_arg)) {
   stop("`--no-build` requires `--stage-dir=<dir>`; without it the staged package is deleted on exit.", call. = FALSE)
 }
+if (no_build && length(out_arg)) {
+  stop("`--out-dir=` cannot be combined with `--no-build`.", call. = FALSE)
+}
 
 r_dir <- if (file.exists("DESCRIPTION") && dir.exists("../crates/terrio")) {
-  normalizePath(".", mustWork = TRUE)
+  normalizePath(".", winslash = "/", mustWork = TRUE)
 } else if (file.exists("r/DESCRIPTION") && dir.exists("crates/terrio")) {
-  normalizePath("r", mustWork = TRUE)
+  normalizePath("r", winslash = "/", mustWork = TRUE)
 } else {
   stop("Run `vendor.R` from either the `terrio` repository root or `r/`.", call. = FALSE)
 }
-repo_root <- normalizePath(file.path(r_dir, ".."), mustWork = TRUE)
+repo_root <- normalizePath(file.path(r_dir, ".."), winslash = "/", mustWork = TRUE)
 
+out_raw <- if (length(out_arg)) sub("^--out-dir=", "", out_arg[1L]) else "."
 if (!no_build) {
-  out_dir <- if (length(out_arg)) sub("^--out-dir=", "", out_arg[1L]) else "."
-  dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
-  out_dir <- normalizePath(out_dir, mustWork = TRUE)
+  if (length(out_arg) && !nzchar(out_raw)) {
+    stop("`--out-dir=` requires a non-empty directory path.", call. = FALSE)
+  }
+  if (file.exists(out_raw) && !dir.exists(out_raw)) {
+    stop("`--out-dir` names an existing file, not a directory: ", out_raw, call. = FALSE)
+  }
 }
 
 resolve_stage_path <- function(p) {
+  p <- gsub("\\\\", "/", p)
   parts <- character()
   cur <- p
   while (!dir.exists(cur)) {
@@ -44,7 +52,7 @@ resolve_stage_path <- function(p) {
     parts <- c(basename(cur), parts)
     cur <- parent
   }
-  out <- normalizePath(cur, mustWork = TRUE)
+  out <- normalizePath(cur, winslash = "/", mustWork = TRUE)
   for (seg in parts) {
     if (identical(seg, ".") || !nzchar(seg)) next
     if (identical(seg, "..")) {
@@ -73,8 +81,21 @@ if (length(stage_arg)) {
       startsWith(paste0(candidate_pkg, "/"), paste0(repo_root, "/"))) {
     stop("`--stage-dir` must point to an external directory outside the `terrio` monorepo checkout.", call. = FALSE)
   }
+  if (!no_build) {
+    candidate_out <- resolve_stage_path(out_raw)
+    if (identical(candidate_out, candidate_pkg) ||
+        startsWith(paste0(candidate_out, "/"), paste0(candidate_pkg, "/"))) {
+      stop("`--out-dir` must not lie inside `--stage-dir`.", call. = FALSE)
+    }
+  }
+  if (file.exists(stage_raw) && !dir.exists(stage_raw)) {
+    stop("`--stage-dir` names an existing file, not a directory: ", stage_raw, call. = FALSE)
+  }
   dir.create(stage_raw, recursive = TRUE, showWarnings = FALSE)
-  stage_pkg <- normalizePath(stage_raw, mustWork = TRUE)
+  if (!dir.exists(stage_raw)) {
+    stop("Failed to create `--stage-dir` directory: ", stage_raw, call. = FALSE)
+  }
+  stage_pkg <- normalizePath(stage_raw, winslash = "/", mustWork = TRUE)
   if (identical(stage_pkg, repo_root) ||
       identical(stage_pkg, r_dir) ||
       startsWith(paste0(repo_root, "/"), paste0(stage_pkg, "/")) ||
@@ -95,14 +116,15 @@ if (length(stage_arg)) {
       )
     }
   }
-  keep_existing <- c(".git", ".Rproj.user", grep("\\.Rproj$", existing_entries, value = TRUE))
-  if (!file.exists(file.path(r_dir, "cran-comments.md"))) {
-    keep_existing <- c(keep_existing, "cran-comments.md")
-  }
+  keep_existing <- c(".git", ".Rproj.user", "cran-comments.md", grep("\\.Rproj$", existing_entries, value = TRUE))
   preserved_existing <- intersect(existing_entries, keep_existing)
   to_clean <- setdiff(existing_entries, keep_existing)
   if (length(to_clean)) {
-    unlink(file.path(stage_pkg, to_clean), recursive = TRUE, force = TRUE, expand = FALSE)
+    clean_paths <- file.path(stage_pkg, to_clean)
+    clean_status <- unlink(clean_paths, recursive = TRUE, force = TRUE, expand = FALSE)
+    if (clean_status != 0L || any(file.exists(clean_paths))) {
+      stop("Failed to clear existing `--stage-dir` contents: ", stage_pkg, call. = FALSE)
+    }
   }
 } else {
   stage_pkg <- file.path(work_root, "terrio")
@@ -113,7 +135,10 @@ if (length(stage_arg)) {
 r_entries <- list.files(r_dir, all.files = TRUE, no.. = TRUE)
 r_entries <- setdiff(r_entries, c(".Rproj.user", ".Rhistory", ".RData", preserved_existing))
 for (ent in r_entries) {
-  file.copy(file.path(r_dir, ent), stage_pkg, recursive = TRUE)
+  ok <- file.copy(file.path(r_dir, ent), stage_pkg, recursive = TRUE)
+  if (!isTRUE(ok) || !file.exists(file.path(stage_pkg, ent))) {
+    stop(sprintf("Failed to copy '%s' into staged directory '%s'.", ent, stage_pkg), call. = FALSE)
+  }
 }
 stage_src_artifacts <- list.files(
   file.path(stage_pkg, "src"),
@@ -365,8 +390,12 @@ copyrights_lines <- c(
 dir.create(file.path(stage_pkg, "inst"), showWarnings = FALSE)
 writeLines(c("Authors of bundled Rust crates included in terrio:", "", entries), file.path(stage_pkg, "inst", "AUTHORS"), useBytes = TRUE)
 writeLines(copyrights_lines, file.path(stage_pkg, "inst", "COPYRIGHTS"), useBytes = TRUE)
-file.copy(file.path(repo_root, "crates", "terrio", "NOTICE"), file.path(stage_pkg, "inst", "NOTICE.terrio"), overwrite = TRUE)
-file.copy(file.path(repo_root, "crates", "terrio-crs", "NOTICE"), file.path(stage_pkg, "inst", "NOTICE.terrio-crs"), overwrite = TRUE)
+if (!isTRUE(file.copy(file.path(repo_root, "crates", "terrio", "NOTICE"), file.path(stage_pkg, "inst", "NOTICE.terrio"), overwrite = TRUE))) {
+  stop("Failed to copy `crates/terrio/NOTICE` into `inst/NOTICE.terrio`.", call. = FALSE)
+}
+if (!isTRUE(file.copy(file.path(repo_root, "crates", "terrio-crs", "NOTICE"), file.path(stage_pkg, "inst", "NOTICE.terrio-crs"), overwrite = TRUE))) {
+  stop("Failed to copy `crates/terrio-crs/NOTICE` into `inst/NOTICE.terrio-crs`.", call. = FALSE)
+}
 
 Sys.setenv(COPYFILE_DISABLE = "1")
 archive_path <- file.path(stage_rust, "vendor.tar.xz")
@@ -392,6 +421,11 @@ if (no_build) {
   ))
 } else {
   r_bin <- file.path(R.home("bin"), "R")
+  dir.create(out_raw, recursive = TRUE, showWarnings = FALSE)
+  if (!dir.exists(out_raw)) {
+    stop("Failed to create `--out-dir` directory: ", out_raw, call. = FALSE)
+  }
+  out_dir <- normalizePath(out_raw, winslash = "/", mustWork = TRUE)
   old_wd2 <- setwd(out_dir)
   build_status <- system2(r_bin, c("CMD", "build", "--no-manual", shQuote(stage_pkg)))
   setwd(old_wd2)
