@@ -1076,6 +1076,59 @@ fn chunks_written_ahead_are_written_in_order() {
     assert!(std::panic::catch_unwind(|| write_ahead(chunks(1000, None), write)).is_err());
 }
 
+/// The thread that writes the row groups of a GeoParquet file and the one that reads an OpenStreetMap
+/// PBF file ahead take the caller's thread limit and options, with a limit of 1 as well (the file is
+/// complete: nothing waits for another thread of the pool).
+#[test]
+fn row_group_and_osm_reader_threads_take_the_callers_thread_limit() {
+    let seen = |marker: &str| {
+        let helpers = crate::par::HELPERS.lock().unwrap();
+        helpers.iter().filter(|(option, _)| option.as_deref() == Some(marker)).map(|(_, limit)| *limit).collect::<Vec<_>>()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut layer = Layer::new("t").with_epsg(4326);
+    layer.add_field(FieldDef::new("name", FieldType::Text));
+    for k in 0..300 {
+        layer.push(Feature { fid: k, geometry: Some(Geometry::point(k as f64, 0.0)), attributes: vec![FieldValue::Text(format!("f{k}"))] });
+    }
+    for limit in [1, 2] {
+        let marker = format!("parquet-{limit}");
+        let path = dir.path().join(format!("{limit}.parquet")).to_string_lossy().into_owned();
+        crate::config::with_options(&[("TERRIO_TEST_HELPER", marker.as_str())], || {
+            crate::par::with_thread_limit(limit, || {
+                let mut w = FeatureWriter::create(&path, &layer, None, &Default::default()).unwrap();
+                for c in layer.features.chunks(100) {
+                    let mut chunk = schema_of(&layer);
+                    chunk.features = c.to_vec();
+                    w.write_owned(chunk).unwrap();
+                }
+                w.finish().unwrap();
+            })
+        });
+        assert_eq!(seen(&marker), vec![Some(limit)]);
+        assert_eq!(crate::open_vector(&path, &Default::default()).unwrap().layers[0].len(), 300);
+    }
+
+    #[cfg(all(feature = "osm", not(target_family = "wasm")))]
+    for limit in [1, 2] {
+        let marker = format!("osm-{limit}");
+        // The file is not there: the thread ends with an error, after it took what the caller had.
+        let mut source = OsmSource {
+            path: dir.path().join("none.osm.pbf").to_string_lossy().into_owned(),
+            layer: 1,
+            state: OsmState::Idle,
+            batch: 10,
+            pending: Vec::new().into_iter(),
+            sent: false,
+            cancel: std::sync::Arc::default(),
+        };
+        crate::config::with_options(&[("TERRIO_TEST_HELPER", marker.as_str())], || {
+            crate::par::with_thread_limit(limit, || assert!(source.next_batch().is_err()))
+        });
+        assert_eq!(seen(&marker), vec![Some(limit)]);
+    }
+}
+
 /// GeoParquet row groups (of 65,536 rows) are those of the whole-layer writer whatever the size of
 /// the chunks.
 #[test]
