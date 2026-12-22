@@ -3746,21 +3746,16 @@ fn gdal_min_max_reads_mask(nodata: Option<f64>, t: DataType) -> bool {
 }
 
 impl LazyRaster {
-    /// Carries a materialized operation result and its full-resolution validity mask together.
-    pub(crate) fn from_masked_dataset(dataset: RasterDataset, mask: Vec<u8>) -> Result<Self> {
+    /// A raster in memory with its full-resolution per-dataset mask (0 where invalid, one byte
+    /// per pixel), which a [`RasterDataset`] does not hold.
+    pub fn from_masked_dataset(dataset: RasterDataset, mask: Vec<u8>) -> Result<Self> {
         let mut raster = Self::from(dataset);
-        raster.set_mask(mask)?;
-        Ok(raster)
-    }
-
-    /// Sets the per-dataset mask, a full-resolution one in memory.
-    pub(crate) fn set_mask(&mut self, mask: Vec<u8>) -> Result<()> {
-        if self.width().checked_mul(self.height()) != Some(mask.len()) {
+        if raster.width().checked_mul(raster.height()) != Some(mask.len()) {
             return Err(Error::InvalidArgument("mask must contain one byte per pixel".into()));
         }
-        let mask = crate::ops::derived(&self.header(), crate::raster::RasterData::U8(mask), 1)?;
-        self.sidecar_mask = Some(Box::new(Self::from(mask)));
-        Ok(())
+        let dataset = crate::ops::derived(&raster.header(), crate::raster::RasterData::U8(mask), 1)?;
+        raster.sidecar_mask = Some(Box::new(Self::from(dataset)));
+        Ok(raster)
     }
 
     /// Reads a window into memory, as [`LazyRaster::read_window`], with the per-dataset mask of
@@ -7406,6 +7401,8 @@ mod tests {
         let mut opened = LazyRaster::open_whole(path).unwrap();
         assert_eq!(opened.read_mask(full, None).unwrap().unwrap(), mask);
         assert_eq!(values(opened.dataset().unwrap()), values(read));
+        let crate::WholeDataset::Raster(mut either) = crate::open_whole(path).unwrap() else { panic!("a raster") };
+        assert_eq!(either.read_mask(full, None).unwrap().unwrap(), mask);
         // Already in memory: kept, with its mask.
         assert_eq!(whole.into_memory().unwrap().read_mask(full, None).unwrap().unwrap(), mask);
         let window = Window::new(1, 2, 20, 10);

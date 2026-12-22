@@ -10,6 +10,7 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
+import { crc32 } from "node:zlib";
 
 const require = createRequire(import.meta.url);
 // TERRIO_JS_LOAD: the npm package's `load.js` (js/pkg, built by js/build.mjs), whose module the
@@ -4521,6 +4522,39 @@ test("palette conversion APIs preserve colors, masks and serialized tables", () 
   for (const ds of [source, indexed, expanded, attached, masked, rgba]) ds.free();
 });
 
+
+/** A zip archive of one stored file. */
+function storedZip(name, bytes) {
+  const encoded = Buffer.from(name);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32LE(crc32(bytes));
+  // The version needed, flags, method, time and date, then the checksum, sizes and name length.
+  const fields = Buffer.concat([Buffer.from([20, 0, 0, 0, 0, 0, 0, 0, 0x21, 0]), crc, Buffer.alloc(12)]);
+  fields.writeUInt32LE(bytes.length, 14);
+  fields.writeUInt32LE(bytes.length, 18);
+  fields.writeUInt16LE(encoded.length, 22);
+  const local = Buffer.concat([Buffer.from("PK\x03\x04", "latin1"), fields, encoded, bytes]);
+  const central = Buffer.concat([Buffer.from("PK\x01\x02\x14\x00", "latin1"), fields, Buffer.alloc(14), encoded]);
+  const end = Buffer.alloc(22);
+  end.write("PK\x05\x06", "latin1");
+  end.writeUInt16LE(1, 8);
+  end.writeUInt16LE(1, 10);
+  end.writeUInt32LE(central.length, 12);
+  end.writeUInt32LE(local.length, 16);
+  return new Uint8Array(Buffer.concat([local, central, end]));
+}
+
+test("a masked GeoTIFF in a zip archive keeps its mask", () => {
+  const bytes = readFileSync(new URL("../../crates/terrio/tests/data/approx_min_max_mask_blocks.tif", import.meta.url));
+  const plain = terrio.open(bytes, "masked.tif");
+  const masks = plain.readResampledMasks({});
+  assert.ok(masks.includes(0) && masks.includes(255));
+  const zipped = terrio.open(storedZip("masked.tif", bytes), "masked.zip");
+  assert.deepEqual(zipped.readResampledMasks({}), masks);
+  const copy = terrio.open(zipped.toBytes("copy.tif"), "copy.tif");
+  assert.deepEqual(copy.readResampledMasks({}), masks);
+  for (const dataset of [plain, zipped, copy]) dataset.free();
+});
 
 test("masked sources warp with their mask and refuse reprojection", () => {
   const bytes = new Uint8Array(Buffer.from("SUkqAAgAAAANAAABAwABAAAAAgAAAAEBAwABAAAAAgAAAAIBAwABAAAACAAAAAMBAwABAAAAAQAAAAYBAwABAAAAAQAAABEBBAABAAAA8gAAABUBAwABAAAAAQAAABYBAwABAAAAAgAAABcBBAABAAAABAAAABwBAwABAAAAAQAAAFMBAwABAAAAAQAAAA6DDAADAAAAqgAAAIKEDAAGAAAAwgAAAPYAAAAAAAAAAADwPwAAAAAAAPA/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAABAQEBDQD+AAQAAQAAAAQAAAAAAQMAAQAAAAIAAAABAQMAAQAAAAIAAAACAQMAAQAAAAEAAAADAQMAAQAAAAgAAAAGAQMAAQAAAAQAAAARAQQAAQAAAJgBAAAVAQMAAQAAAAEAAAAWAQMAAQAAAAIAAAAXAQQAAQAAAA0AAAAcAQMAAQAAAAEAAAA9AQMAAQAAAAEAAABTAQMAAQAAAAEAAAAAAAAAeJwBAgD9/0DAAUIBAQ==", "base64"));

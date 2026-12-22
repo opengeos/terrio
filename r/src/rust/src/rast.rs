@@ -11,8 +11,8 @@ use savvy::{
     RawSexp, RealSexp, Sexp, StringSexp, savvy,
 };
 use terrio::{
-    CogValidation, CogValidationOptions, CogValidationProfile, Dataset, FloatReadOptions, LazyRaster, RasterDataset, RasterWriteOptions,
-    Window, WindowOptions,
+    CogValidation, CogValidationOptions, CogValidationProfile, FloatReadOptions, LazyRaster, RasterDataset, RasterWriteOptions,
+    WholeDataset, Window, WindowOptions,
     crs::SpatialRef,
     formats::RasterDriver,
     info::{InfoOptions, lazy_raster_info, raster_info},
@@ -457,13 +457,12 @@ enum OpenedBytes {
 // Open a raster or vector dataset from an in-memory raw byte buffer (`terrio::memory`).
 #[savvy]
 pub fn tr_open_bytes_impl(raw: RawSexp, filename: &str, lazy: bool) -> savvy::Result<Sexp> {
-    // A TIFF is a raster, whose mask `Dataset` does not hold.
-    let opened = if lazy || terrio::memory::is_tiff(raw.as_slice()) {
+    let opened = if lazy {
         OpenedBytes::Raster(TrRast::open_bytes(raw, filename, lazy)?)
     } else {
-        match terrio::memory::open_bytes(raw.as_slice().to_vec(), filename).map_err(to_err)? {
-            Dataset::Raster(ds) => OpenedBytes::Raster(TrRast::from_dataset(ds)),
-            Dataset::Vector(ds) => OpenedBytes::Vector(TrVect { ds, layer_idx: 0 }),
+        match terrio::memory::open_whole_bytes(raw.as_slice().to_vec(), filename).map_err(to_err)? {
+            WholeDataset::Raster(raster) => OpenedBytes::Raster(TrRast::from_memory(*raster)),
+            WholeDataset::Vector(ds) => OpenedBytes::Vector(TrVect { ds, layer_idx: 0 }),
         }
     };
     let kind_str = match &opened {
@@ -552,14 +551,14 @@ mod bytes_tests {
   <Folder><name>layer_a</name><Placemark><name>a</name><Point><coordinates>0,0</coordinates></Point></Placemark></Folder>
   <Folder><name>layer_b</name><Placemark><name>b</name><Point><coordinates>1,1</coordinates></Point></Placemark></Folder>
 </Document></kml>"#;
-        let Dataset::Vector(ds) = terrio::memory::open_bytes(kml.to_vec(), "multi.kml").unwrap() else {
+        let terrio::Dataset::Vector(ds) = terrio::memory::open_bytes(kml.to_vec(), "multi.kml").unwrap() else {
             panic!("expected vector dataset");
         };
         let names: Vec<&str> = ds.layers.iter().map(|l| l.name.as_str()).collect();
         assert_eq!(names, vec!["layer_a", "layer_b"]);
 
         let gpkg_all = terrio::memory::write_vector_bytes(&ds.layers, "all.gpkg", &terrio::VectorWriteOptions::default()).unwrap();
-        let Dataset::Vector(back_all) = terrio::memory::open_bytes(gpkg_all, "all.gpkg").unwrap() else {
+        let terrio::Dataset::Vector(back_all) = terrio::memory::open_bytes(gpkg_all, "all.gpkg").unwrap() else {
             panic!("expected vector dataset");
         };
         let back_names: Vec<&str> = back_all.layers.iter().map(|l| l.name.as_str()).collect();

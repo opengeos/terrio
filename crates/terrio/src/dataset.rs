@@ -721,11 +721,36 @@ impl VectorOpenOptions {
 /// # Ok::<(), terrio::Error>(())
 /// ```
 pub fn open(path: &str) -> Result<Dataset> {
-    typed_lists_of(|| open_untyped(path))
+    typed_lists_of(|| open_untyped(path, &mut None))
 }
 
-/// [`open`] without the types of a vector dataset's list fields.
-fn open_untyped(path: &str) -> Result<Dataset> {
+/// A dataset of either kind read into memory, a raster with its per-dataset mask, which a
+/// [`RasterDataset`] does not hold.
+#[allow(clippy::large_enum_variant)]
+pub enum WholeDataset {
+    /// A raster.
+    Raster(Box<crate::LazyRaster>),
+    /// A vector dataset.
+    Vector(VectorDataset),
+}
+
+/// [`open`], keeping the mask of a raster, as [`crate::LazyRaster::open_whole`] does.
+pub fn open_whole(path: &str) -> Result<WholeDataset> {
+    let _asset_scope = crate::stac::AssetReadPolicy::enter_nested(path)?;
+    crate::formats::check_allowed(path, None)?;
+    if let Some(raster) = open_windowed_whole(path) {
+        return raster.map(|r| WholeDataset::Raster(Box::new(r)));
+    }
+    let mut copy = None;
+    Ok(match typed_lists_of(|| open_untyped(path, &mut copy))? {
+        Dataset::Raster(ds) => WholeDataset::Raster(Box::new(with_file_mask(ds, path, copy)?)),
+        Dataset::Vector(ds) => WholeDataset::Vector(ds),
+    })
+}
+
+/// [`open`] without the types of a vector dataset's list fields, giving in `copy` the local file
+/// it read, if a single one.
+fn open_untyped(path: &str, copy: &mut Option<vfs::LocalPath>) -> Result<Dataset> {
     let _asset_scope = crate::stac::AssetReadPolicy::enter_nested(path)?;
     crate::formats::check_allowed(path, None)?;
     #[cfg(feature = "gdal")]
@@ -735,16 +760,19 @@ fn open_untyped(path: &str) -> Result<Dataset> {
     if let Some(result) = open_remote_vector(path, &VectorOpenOptions::default()) {
         return result.map(Dataset::Vector);
     }
-    let result = open_native(path);
+    let result = open_native(path, copy);
     #[cfg(feature = "gdal")]
-    let result = gdal_fallback(path, result, crate::gdal_backend::open);
+    let result = gdal_fallback(path, result, |path| {
+        *copy = None;
+        crate::gdal_backend::open(path)
+    });
     result
 }
 
 /// [`open`] with terrio's own drivers: a raster it opens declaring more than the options allow
 /// (see [`crate::declared`]) is refused, after it is read when its reader reads it whole at once.
-pub(crate) fn open_native(path: &str) -> Result<Dataset> {
-    let ds = open_native_unchecked(path)?;
+pub(crate) fn open_native(path: &str, copy: &mut Option<vfs::LocalPath>) -> Result<Dataset> {
+    let ds = open_native_unchecked(path, copy)?;
     if let Dataset::Raster(r) = &ds {
         crate::declared::check_dataset(r)?;
     } else if let Dataset::Vector(v) = &ds {
@@ -761,7 +789,7 @@ pub(crate) fn is_vrt_location(path: &str) -> bool {
     RasterDriver::for_extension(&vfs::Location::parse(path).file_name()) == Some(RasterDriver::VRT)
 }
 
-fn open_native_unchecked(path: &str) -> Result<Dataset> {
+fn open_native_unchecked(path: &str, copy: &mut Option<vfs::LocalPath>) -> Result<Dataset> {
     if let Some(result) = crate::catalog::open_lazy(path) {
         return read_lazy_whole(result?).map(Dataset::Raster);
     }
@@ -786,7 +814,9 @@ fn open_native_unchecked(path: &str) -> Result<Dataset> {
     #[cfg(remote)]
     check_remote_copy(path, true)?;
     let local = vfs::resolve(path)?;
-    open_local(local.as_str(), &VectorOpenOptions::default()).map_err(|e| naming_resolved_dataset(e, path, &local))
+    let ds = open_local(local.as_str(), &VectorOpenOptions::default()).map_err(|e| naming_resolved_dataset(e, path, &local))?;
+    *copy = Some(local);
+    Ok(ds)
 }
 
 /// Opens a raster dataset, reading it into memory.
@@ -827,48 +857,61 @@ fn open_raster_and_copy(path: &str) -> Result<(RasterDataset, Option<vfs::LocalP
 
 /// [`crate::LazyRaster::open_whole`].
 pub(crate) fn open_raster_whole(path: &str) -> Result<crate::LazyRaster> {
-    use crate::LazyRaster;
     let _asset_scope = crate::stac::AssetReadPolicy::enter_nested(path)?;
     crate::formats::check_allowed(path, Some(crate::formats::Kind::Raster))?;
     #[cfg(feature = "gdal")]
     if crate::gdal_backend::strip_prefix(path).is_some() {
-        return open_raster(path).map(LazyRaster::from);
+        return open_raster(path).map(crate::LazyRaster::from);
     }
-    // Read through their windowed readers, which know their masks, by `open_raster` too.
-    if let Some(catalog) = crate::catalog::open_lazy(path) {
-        let catalog = catalog?;
-        crate::declared::check_lazy(&catalog)?;
-        return catalog.into_memory();
-    }
-    if is_vrt_location(path)
-        && let Ok(vrt) = LazyRaster::open(path)
-    {
-        return vrt.into_memory();
+    if let Some(raster) = open_windowed_whole(path) {
+        return raster;
     }
     let (ds, copy) = open_raster_and_copy(path)?;
-    let tiff = matches!(ds.driver, RasterDriver::GTiff | RasterDriver::Cog);
-    let mut raster = LazyRaster::from(ds);
-    match copy {
-        // The whole read of a TIFF leaves its mask out: a second look at its header finds it.
-        Some(copy) if tiff => match LazyRaster::open(copy.as_str()) {
-            Ok(mut file) if file.has_mask() => {
-                if let Some(mask) = file.read_mask(crate::Window::full(file.width(), file.height()), None)? {
-                    raster.set_mask(mask)?;
-                }
-                Ok(raster)
-            }
-            Ok(_) => Ok(raster),
-            Err(e) if e.is_resource_refusal() => Err(e),
-            // The pixels were read all the same, but any mask is missing.
-            Err(e) => {
-                let e = naming_resolved_dataset(e, path, &copy);
-                crate::warnings::warn(format!("the raster is opened without its mask, if any, whose reader refused it: {e}"));
-                Ok(raster)
-            }
-        },
-        _ => {
-            raster.find_sidecar_mask(path)?;
-            raster.into_memory()
+    with_file_mask(ds, path, copy)
+}
+
+/// A raster that [`open_raster`] too reads through its windowed reader, which knows its mask:
+/// a catalog, or a VRT unless that reader refuses it.
+fn open_windowed_whole(path: &str) -> Option<Result<crate::LazyRaster>> {
+    if let Some(catalog) = crate::catalog::open_lazy(path) {
+        return Some(catalog.and_then(|catalog| {
+            crate::declared::check_lazy(&catalog)?;
+            catalog.into_memory()
+        }));
+    }
+    if !is_vrt_location(path) {
+        return None;
+    }
+    crate::LazyRaster::open(path).ok().map(crate::LazyRaster::into_memory)
+}
+
+/// `ds`, read whole from `path`, with the mask of that file, or of `copy`, the local one it was
+/// read from.
+fn with_file_mask(ds: RasterDataset, path: &str, copy: Option<vfs::LocalPath>) -> Result<crate::LazyRaster> {
+    if let Some(copy) = &copy
+        && matches!(ds.driver, RasterDriver::GTiff | RasterDriver::Cog)
+    {
+        return match tiff_mask(path, copy)? {
+            Some(mask) => crate::LazyRaster::from_masked_dataset(ds, mask),
+            None => Ok(ds.into()),
+        };
+    }
+    let mut raster = crate::LazyRaster::from(ds);
+    raster.find_sidecar_mask(path)?;
+    raster.into_memory()
+}
+
+/// The mask of the TIFF at `path`, whose local file is `copy`: the whole read of a TIFF leaves it
+/// out, and a second look at the header finds it. A file only that read accepts is opened all the
+/// same, with a warning.
+pub(crate) fn tiff_mask(path: &str, copy: &vfs::LocalPath) -> Result<Option<Vec<u8>>> {
+    match crate::LazyRaster::open(copy.as_str()) {
+        Ok(mut file) => file.read_mask(crate::Window::full(file.width(), file.height()), None),
+        Err(e) if e.is_resource_refusal() => Err(e),
+        Err(e) => {
+            let e = naming_resolved_dataset(e, path, copy);
+            crate::warnings::warn(format!("the raster is opened without its mask, if any, whose reader refused it: {e}"));
+            Ok(None)
         }
     }
 }
