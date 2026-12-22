@@ -332,6 +332,7 @@ jobs:
           done
       - name: Compare with main's earlier runs
         id: check
+        shell: bash # pipefail
         env:
           SHA: ${{ steps.commit.outputs.sha }}
         run: |
@@ -414,6 +415,7 @@ jobs:
       # Bisection: an older commit run by hand narrows each range of the open tracker that holds it and
       # still has a line to check, and each open issue of before (one per range) that holds it.
       - name: Narrow open regressions
+        shell: bash # pipefail
         if: env.REF != ''
         env:
           SHA: ${{ steps.commit.outputs.sha }}

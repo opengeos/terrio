@@ -504,3 +504,7 @@ def test_a_rerun_reports_and_a_daily_failure_of_the_history_does_not_fail_the_be
     assert "steps.record.outputs.recorded" not in history
     # A failed `bench` run of the schedule starts claude-fix-main.yml, which can't fix this job.
     assert "\n    continue-on-error: ${{ github.event_name == 'schedule' }}\n" in history
+    # Without `shell: bash`, GitHub's shell has no pipefail: `check | tee` would hide a failed check.
+    for name in ("Compare with main's earlier runs", "Narrow open regressions"):
+        step = history[history.index(f"- name: {name}\n") :].split("        run: |")[0]
+        assert "        shell: bash" in step, name
