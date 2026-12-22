@@ -121,6 +121,16 @@ fn clean_collar_writes_alpha_and_updates_in_place_safely() {
     let updated = terrio::open_raster(d.join("scene.tif").to_str().unwrap()).unwrap();
     assert_eq!(updated.band_count(), 3);
     assert_eq!((updated.raster.get(0, 0, 0), updated.raster.get(0, 2, 2)), (0., 120.));
+    // With a nodata per band, the new file is written with a sidecar of its own: it is not left over.
+    let bands: String =
+        (1..=3).map(|b| format!("<PAMRasterBand band=\"{b}\"><NoDataValue>{}</NoDataValue></PAMRasterBand>", 6 + b)).collect();
+    std::fs::write(d.join("scene.tif.aux.xml"), format!("<PAMDataset>{bands}</PAMDataset>")).unwrap();
+    let files = || std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name()).collect::<std::collections::BTreeSet<_>>();
+    let files_before = files();
+    ok(&["clean-collar", "--update", "scene.tif", "--pixel-distance", "0"], d);
+    assert_eq!(files(), files_before, "no temporary file is left");
+    let updated = terrio::open_raster(d.join("scene.tif").to_str().unwrap()).unwrap();
+    assert_eq!(updated.band_nodata, [Some(7.), Some(8.), Some(9.)]);
     // Formats other than GeoTIFF and read-only files are refused, unchanged.
     write(&d.join("grid.asc"), 2, vec![1., 2., 3., 4.], terrio::DataType::F32, None);
     let asc = std::fs::read(d.join("grid.asc")).unwrap();
