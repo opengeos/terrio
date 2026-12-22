@@ -42,8 +42,7 @@ impl CrsInfo {
     #[cfg(feature = "crs-fallback")]
     #[cfg_attr(docsrs, doc(cfg(feature = "crs-fallback")))]
     pub fn from_wkt_with_policy(wkt: impl Into<String>, policy: EpsgIdentifyPolicy) -> Self {
-        let wkt = wkt.into();
-        Self { epsg: wbprojection::identify_epsg_from_wkt_with_policy(&wkt, policy), wkt: Some(wkt), ..Default::default() }
+        Self::identified(wkt.into(), policy == EpsgIdentifyPolicy::Strict)
     }
 
     /// Create from WKT with strict identification. With the `crs-fallback` feature, wbprojection's

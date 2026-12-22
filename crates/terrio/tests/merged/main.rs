@@ -30,6 +30,8 @@ mod compound_crs_vector;
 mod crs_compat;
 #[path = "../csv_writing.rs"]
 mod csv_writing;
+#[path = "../custom_crs_vector.rs"]
+mod custom_crs_vector;
 #[path = "../deep_wkt_sinks.rs"]
 mod deep_wkt_sinks;
 #[path = "../dem_calc_real_data.rs"]

@@ -49,8 +49,26 @@ CUSTOM = (
     'PARAMETER["scale_factor",1],PARAMETER["false_easting",0],'
     'PARAMETER["false_northing",0],UNIT["metre",1]]'
 )
+# WKT 2 without a code of its own, whose last identifier is the parameter "False northing":
+# EPSG:8807 is also a CRS in Alaska.
+CUSTOM_WKT2 = (
+    'PROJCRS["custom TM",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984",'
+    'ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],'
+    'PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]]],'
+    'CONVERSION["unnamed",METHOD["Transverse Mercator",ID["EPSG",9807]],'
+    'PARAMETER["Latitude of natural origin",0,'
+    'ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8801]],'
+    'PARAMETER["Longitude of natural origin",-93.5,'
+    'ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8802]],'
+    'PARAMETER["Scale factor at natural origin",1,SCALEUNIT["unity",1],ID["EPSG",8805]],'
+    'PARAMETER["False easting",0,LENGTHUNIT["metre",1],ID["EPSG",8806]],'
+    'PARAMETER["False northing",0,LENGTHUNIT["metre",1],ID["EPSG",8807]]],CS[Cartesian,2],'
+    'AXIS["easting",east,ORDER[1],LENGTHUNIT["metre",1]],'
+    'AXIS["northing",north,ORDER[2],LENGTHUNIT["metre",1]]]'
+)
 PROJ = "+proj=tmerc +datum=WGS84 +lon_0=-93.5 +k=1 +units=m +no_defs"
 LOCAL = 'LOCAL_CS["site grid",LOCAL_DATUM["site",32767],UNIT["metre",1]]'
+DEFINITIONS = ["EPSG:32615", "ESRI:102003", CUSTOM, CUSTOM_WKT2, PROJ, LOCAL]
 POINTS = {
     "type": "FeatureCollection",
     "features": [
@@ -63,7 +81,7 @@ POINTS = {
 }
 
 
-@pytest.mark.parametrize("definition", ["EPSG:32615", "ESRI:102003", CUSTOM, PROJ, LOCAL])
+@pytest.mark.parametrize("definition", DEFINITIONS)
 @pytest.mark.parametrize("surface", ["layer", "bytes", "convert", "cli", "pyogrio"])
 def test_geojson_never_silently_drops_a_known_crs(tmp_path, definition, surface):
     """Name authority CRSs and refuse unnamed definitions on every writing surface.
@@ -125,7 +143,7 @@ def test_geojson_never_silently_drops_a_known_crs(tmp_path, definition, surface)
         assert not output.exists()
 
 
-@pytest.mark.parametrize("definition", ["EPSG:32615", "ESRI:102003", CUSTOM, PROJ, LOCAL])
+@pytest.mark.parametrize("definition", DEFINITIONS)
 def test_rfc7946_reprojects_or_refuses_untransformable_crs(tmp_path, definition):
     """The explicit RFC 7946 option transforms coordinates, never just their label.
 

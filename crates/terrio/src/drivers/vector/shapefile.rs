@@ -2058,11 +2058,17 @@ fn read_dbf_records(d: &[u8], l: &DbfLayout, make_record: impl Fn(&[u8]) -> Vec<
 }
 
 /// The WKT of a layer's `.prj`: that of its horizontal CRS for a registered compound CRS, as the
-/// ESRI WKT of `.prj` files has no compound CRS.
+/// ESRI WKT of `.prj` files has no compound CRS. A WKT 2 without a code is written as WKT 1 when
+/// WKT 1 can describe it, as rasters' `.prj` files are: GDAL 3.13.4 reads no CRS from a WKT 2 `.prj`.
 pub(crate) fn prj_wkt(layer: &Layer) -> Option<String> {
     let wkt = super::output_wkt(layer)?;
-    let horizontal = super::trusted_epsg(layer).and_then(|_| crate::crs_fallback::compound_horizontal(&wkt)).map(str::to_string);
-    Some(horizontal.unwrap_or(wkt))
+    if super::trusted_epsg(layer).is_some() {
+        return Some(crate::crs_fallback::compound_horizontal(&wkt).map(str::to_string).unwrap_or(wkt));
+    }
+    // WKT 1 has none of these root keywords, and its definition is kept as it is.
+    let root = wkt.trim_start().split(['[', '(']).next().unwrap_or_default().trim_end().to_ascii_uppercase();
+    let wkt2 = ["PROJCRS", "PROJECTEDCRS", "GEOGCRS", "GEOGRAPHICCRS", "GEODCRS", "GEODETICCRS"].contains(&root.as_str());
+    wkt2.then(|| crate::crs::SpatialRef::from_layer(layer).to_wkt1_strict()).flatten().or(Some(wkt))
 }
 
 /// Writes a layer as a shapefile. Recognized vector or companion extensions become `.shp`;
