@@ -3482,37 +3482,89 @@ fn validity(bands: &[super::BandView], nodata: &[Option<f64>], unified: bool, cu
     bands.iter().zip(nodata).map(|(b, nd)| combine(nd.map(|nd| crate::par::map_range(b.len(), |i| !is_nodata(b.get(i), nd))))).collect()
 }
 
+/// Maximum subdivisions per cutline edge during cross-CRS densification.
+const MAX_CUTLINE_EDGE_STEPS: usize = 4096;
+
+/// Subdivides a cutline ring in the cutline CRS before transforming to the source CRS, targeting
+/// roughly one source pixel per segment (matching GDAL 3.13.3 cross-CRS cutline densification
+/// behavior). Subdivisions per edge are capped at [`MAX_CUTLINE_EDGE_STEPS`] so degenerate or
+/// very long edges cannot allocate unboundedly.
+fn densify_ring_to_src(ring: &[(f64, f64)], to_src: &Transformer, inv_gt: &[f64; 6]) -> Result<Vec<(f64, f64)>> {
+    if ring.is_empty() {
+        return Ok(Vec::new());
+    }
+    let closed = ring.len() > 1 && ring.first() == ring.last();
+    let edge_count = if closed { ring.len() - 1 } else { ring.len() };
+    let mut out = Vec::with_capacity(ring.len());
+    for i in 0..edge_count {
+        let a = ring[i];
+        let b = ring[(i + 1) % ring.len()];
+        let sa = to_src.transform(a.0, a.1)?;
+        let sb = to_src.transform(b.0, b.1)?;
+        let pa = apply_gt(inv_gt, sa.0, sa.1);
+        let pb = apply_gt(inv_gt, sb.0, sb.1);
+        let px_dist = (pb.0 - pa.0).hypot(pb.1 - pa.1);
+        let steps = if px_dist.is_finite() && px_dist > 1.0 { (px_dist.ceil() as usize).min(MAX_CUTLINE_EDGE_STEPS) } else { 1 };
+        out.push(a);
+        for k in 1..steps {
+            let f = k as f64 / steps as f64;
+            out.push((a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f));
+        }
+    }
+    if closed {
+        out.push(ring[0]);
+    }
+    Ok(out)
+}
+
 /// The transformed extent of a cutline, as `gdalwarp -crop_to_cutline` computes it.
+/// Cross-CRS cutline rings are densified in the cutline CRS targeting roughly one source pixel
+/// per segment (matching GDAL 3.13.3 behavior).
 fn cutline_extent(c: &Cutline, s: &Source, dst_srs: &SpatialRef, has_res: bool) -> Result<(f64, f64, f64, f64)> {
     let to_src: Option<Transformer> = match &c.srs {
         Some(cs) if !same_crs(cs, &s.srs) => Some(Transformer::with_options(cs, &s.srs, &s.transform_options)?),
         _ => None,
     };
     let to_dst = (!same_crs(&s.srs, dst_srs)).then(|| Transformer::with_options(&s.srs, dst_srs, &s.transform_options)).transpose()?;
+    let inv = to_src
+        .as_ref()
+        .map(|_| invert_gt(&s.grid.geo_transform).ok_or_else(|| Error::InvalidData("invalid geotransform".into())))
+        .transpose()?;
     let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
     for poly in &c.polygons {
         for ring in poly {
             if ring.is_empty() {
                 continue;
             }
-            for w in ring.windows(2).chain(std::iter::once(&ring[ring.len().saturating_sub(1)..])) {
-                // Densify each edge in the source CRS before reprojecting it.
-                let a = w[0];
-                let b = *w.get(1).unwrap_or(&w[0]);
-                let steps = if to_dst.is_some() && w.len() == 2 { 32 } else { 1 };
-                for k in 0..steps {
-                    let f = k as f64 / steps as f64;
-                    let mut p = (a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f);
-                    if let Some(t) = &to_src {
-                        p = t.transform(p.0, p.1)?;
-                    }
-                    if let Some(t) = &to_dst {
-                        p = t.transform(p.0, p.1)?;
+            if let (Some(t), Some(inv_gt)) = (&to_src, &inv) {
+                let dense = densify_ring_to_src(ring, t, inv_gt)?;
+                for &(x, y) in &dense {
+                    let mut p = t.transform(x, y)?;
+                    if let Some(td) = &to_dst {
+                        p = td.transform(p.0, p.1)?;
                     }
                     x0 = x0.min(p.0);
                     y0 = y0.min(p.1);
                     x1 = x1.max(p.0);
                     y1 = y1.max(p.1);
+                }
+            } else {
+                for w in ring.windows(2).chain(std::iter::once(&ring[ring.len().saturating_sub(1)..])) {
+                    // Densify each edge in the source CRS before reprojecting it.
+                    let a = w[0];
+                    let b = *w.get(1).unwrap_or(&w[0]);
+                    let steps = if to_dst.is_some() && w.len() == 2 { 32 } else { 1 };
+                    for k in 0..steps {
+                        let f = k as f64 / steps as f64;
+                        let mut p = (a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f);
+                        if let Some(t) = &to_dst {
+                            p = t.transform(p.0, p.1)?;
+                        }
+                        x0 = x0.min(p.0);
+                        y0 = y0.min(p.1);
+                        x1 = x1.max(p.0);
+                        y1 = y1.max(p.1);
+                    }
                 }
             }
         }
@@ -3537,19 +3589,35 @@ fn cutline_extent(c: &Cutline, s: &Source, dst_srs: &SpatialRef, has_res: bool) 
 
 /// Rasterizes the cutline in a source's pixel space: pixels whose centre is inside are valid.
 /// With `all_touched`, pixels the cutline touches are valid too.
+/// Cross-CRS cutline rings are densified in the cutline CRS targeting roughly one source pixel
+/// per segment (matching GDAL 3.13.3 behavior).
 fn cutline_mask(c: &Cutline, s: &Source, all_touched: bool) -> Result<Vec<bool>> {
     let to_src: Option<Transformer> = match &c.srs {
         Some(cs) if !same_crs(cs, &s.srs) => Some(Transformer::with_options(cs, &s.srs, &s.transform_options)?),
         _ => None,
     };
     let inv = invert_gt(&s.grid.geo_transform).ok_or_else(|| Error::InvalidData("invalid geotransform".into()))?;
-    let polys = c.map(&|x, y| {
-        let (x, y) = match &to_src {
-            Some(t) => t.transform(x, y).ok()?,
-            None => (x, y),
-        };
-        Some(apply_gt(&inv, x, y))
-    })?;
+    let polys: Polygons = match &to_src {
+        Some(t) => c
+            .polygons
+            .iter()
+            .map(|p| {
+                p.iter()
+                    .map(|r| {
+                        let dense = densify_ring_to_src(r, t, &inv)?;
+                        dense
+                            .into_iter()
+                            .map(|(x, y)| {
+                                let (sx, sy) = t.transform(x, y)?;
+                                Ok(apply_gt(&inv, sx, sy))
+                            })
+                            .collect::<Result<Vec<_>>>()
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .collect::<Result<Vec<_>>>()?,
+        None => c.map(&|x, y| Some(apply_gt(&inv, x, y)))?,
+    };
     if let Some(t) = &to_src {
         t.check_policy()?;
     }
@@ -17205,6 +17273,70 @@ mod overview_tests {
         assert_eq!(centre.iter().filter(|&&v| v).count(), 36);
         assert_eq!(touched.iter().filter(|&&v| v).count(), 43);
         assert!(centre.iter().zip(&touched).all(|(&c, &t)| !c || t));
+    }
+
+    /// Reference: GDAL 3.13.3 cross-CRS cutline densification. A sparse EPSG:4326 rectangle over
+    /// a conic CRS (EPSG:5070) has curved parallels whose midpoint lies outside the straight chord
+    /// connecting the transformed corners.
+    #[test]
+    fn sparse_cross_crs_cutline_mask_densifies_curved_edges() {
+        let dst_srs = SpatialRef::from_epsg(5070).unwrap();
+        let cut_srs = SpatialRef::from_epsg(4326).unwrap();
+        let to_src = Transformer::new(&cut_srs, &dst_srs).unwrap();
+        let corners = [(-112.0, 35.0), (-80.0, 35.0), (-80.0, 45.0), (-112.0, 45.0)];
+        let t_corners: Vec<(f64, f64)> = corners.iter().map(|&(x, y)| to_src.transform(x, y).unwrap()).collect();
+        let (min_x, max_x) = t_corners.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p.0), b.max(p.0)));
+        let (min_y, max_y) = t_corners.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p.1), b.max(p.1)));
+        let pad = 400_000.0;
+        let (w, h) = (64usize, 64usize);
+        let px = (max_x - min_x + 2.0 * pad) / w as f64;
+        let py = (max_y - min_y + 2.0 * pad) / h as f64;
+        let gt = [min_x - pad, px, 0.0, max_y + pad, 0.0, -py];
+        let src = make_byte_dataset(w, h, gt, 5070, &[&vec![1u8; w * h]], &["Gray"]);
+        let cutline = Cutline { polygons: vec![vec![corners.into_iter().chain([corners[0]]).collect()]], srs: Some(cut_srs) };
+
+        let s = Source {
+            ds: &src,
+            grid: Grid { width: w, height: h, geo_transform: gt },
+            srs: dst_srs,
+            transform_options: TransformOptions::default(),
+            gcp: None,
+            pixel_scale: (1.0, 1.0),
+            sum_scale: 1.0,
+        };
+        let dense_mask = cutline_mask(&cutline, &s, false).unwrap();
+        let inv = invert_gt(&gt).unwrap();
+        let undensified: Polygons = vec![vec![t_corners.iter().map(|&(x, y)| apply_gt(&inv, x, y)).collect()]];
+        let chord_mask = rasterize_polygons(&undensified, w, h);
+
+        assert_ne!(dense_mask, chord_mask, "densified cross-CRS mask must differ from straight-chord corners");
+    }
+
+    /// Reference: GDAL 3.13.3 cross-CRS cutline envelope calculation. With a sparse EPSG:4326
+    /// rectangle projected into EPSG:5070, the envelope must capture the curved parallel excursion
+    /// beyond the transformed corner coordinates.
+    #[test]
+    fn sparse_cross_crs_cutline_extent_captures_curved_edge() {
+        let src_srs = SpatialRef::from_epsg(5070).unwrap();
+        let cut_srs = SpatialRef::from_epsg(4326).unwrap();
+        let to_src = Transformer::new(&cut_srs, &src_srs).unwrap();
+        let corners = [(-112.0, 35.0), (-80.0, 35.0), (-80.0, 45.0), (-112.0, 45.0)];
+        let corner_min_y = corners.iter().map(|&(x, y)| to_src.transform(x, y).unwrap().1).fold(f64::INFINITY, f64::min);
+        let gt = [-2_000_000.0, 10_000.0, 0.0, 3_000_000.0, 0.0, -10_000.0];
+        let src = make_byte_dataset(400, 300, gt, 5070, &[&vec![1u8; 400 * 300]], &["Gray"]);
+        let s = Source {
+            ds: &src,
+            grid: Grid { width: 400, height: 300, geo_transform: gt },
+            srs: src_srs.clone(),
+            transform_options: TransformOptions::default(),
+            gcp: None,
+            pixel_scale: (1.0, 1.0),
+            sum_scale: 1.0,
+        };
+        let cutline = Cutline { polygons: vec![vec![corners.into_iter().chain([corners[0]]).collect()]], srs: Some(cut_srs) };
+
+        let (_x0, y0, _x1, _y1) = cutline_extent(&cutline, &s, &src_srs, true).unwrap();
+        assert!(y0 < corner_min_y - 10_000.0, "expected curved southern edge below corners: y0={y0}, corner_min_y={corner_min_y}");
     }
 
     #[test]
