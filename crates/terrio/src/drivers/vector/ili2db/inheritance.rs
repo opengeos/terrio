@@ -86,7 +86,7 @@ impl Plan {
                     return Err(unsupported(format_args!("an abstract class that extends a concrete one ({})", class.name)));
                 }
                 // Not compared with `ili2gpkg`: a class that gets a table under an abstract class that has one.
-                Some(p) if class.is_abstract && kinds.get(p) == Some(&Kind::New) => {
+                Some(p) if class.is_abstract && classes[p].is_abstract && referenced[p] => {
                     return Err(unsupported(format_args!(
                         "an abstract class under an abstract class that an association points to ({})",
                         class.name
@@ -95,7 +95,7 @@ impl Plan {
                 _ if class.is_abstract && referenced[i] => Kind::New,
                 _ if class.is_abstract => Kind::Sub,
                 None => Kind::New,
-                Some(p) if kinds.get(p) == Some(&Kind::Sub) => Kind::New,
+                Some(p) if classes[p].is_abstract && !referenced[p] => Kind::New,
                 Some(_) => Kind::Super,
             });
         }

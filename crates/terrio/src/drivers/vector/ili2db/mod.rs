@@ -182,8 +182,10 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result
         deferred.push(enums.len() - 1);
     }
     let referenced = associations::referenced(model)?;
-    // By topic and class, the table that holds its objects: the associations of a later topic refer to it.
+    // By topic and class, the inheritance plan and the table that holds its objects: the associations of a later topic refer to it.
+    let mut plans: Vec<Plan> = Vec::new();
     let mut roots: Vec<Vec<Option<String>>> = Vec::new();
+    let mut ili_names: HashSet<String> = HashSet::new();
     for (t, topic) in model.topics.iter().enumerate() {
         check_topic(topic)?;
         let at = Scope { model, topic: Some(topic) };
@@ -192,7 +194,8 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result
             enums.push(domain_table(&catalog, at, domain, name, Some(&topic.name), &model.name)?);
             deferred.push(enums.len() - 1);
         }
-        let plan = Plan::of(topic, &model.name, &referenced[t])?;
+        plans.push(Plan::of(topic, &model.name, &referenced[t])?);
+        let plan = &plans[t];
         // Every class and association has a name for its table, also those that have none: it is not free for another.
         let steps = associations::declared(topic);
         let mut named = vec![String::new(); topic.classes.len()];
@@ -206,11 +209,15 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result
             }
         }
         roots.push((0..named.len()).map(|i| (plan.kinds[i] != Kind::Sub).then(|| plan.table_of(i, &named))).collect());
-        let layout = associations::layout(model, t, &plan, &roots)?;
+        let layout = associations::layout(model, t, &plans, &roots)?;
         let ili = |i: usize| format!("{}.{}.{}", model.name, topic.name, topic.classes[i].name);
         for (i, name) in named.iter().enumerate() {
+            let qualified = ili(i);
+            if !ili_names.insert(qualified.clone()) {
+                return Err(Error::InvalidData(format!("INTERLIS model: {qualified} is defined twice")));
+            }
             let parent = plan.parents[i].map(ili);
-            members.push(Member { ili: ili(i), name: name.clone(), parent, kind: plan.kinds[i].setting() });
+            members.push(Member { ili: qualified, name: name.clone(), parent, kind: plan.kinds[i].setting() });
         }
         for (j, association) in topic.associations.iter().enumerate() {
             let (parent, kind) = match &layout.places[j] {
@@ -218,8 +225,11 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result
                 associations::Place::Embedded => (None, "embedded"),
                 associations::Place::Own { .. } => (None, "newClass"),
             };
-            let ili = format!("{}.{}.{}", model.name, topic.name, association.name);
-            members.push(Member { ili, name: association_names[j].clone(), parent, kind });
+            let qualified = format!("{}.{}.{}", model.name, topic.name, association.name);
+            if !ili_names.insert(qualified.clone()) {
+                return Err(Error::InvalidData(format!("INTERLIS model: {qualified} is defined twice")));
+            }
+            members.push(Member { ili: qualified, name: association_names[j].clone(), parent, kind });
         }
         // The names of the classes and associations that have no table are taken too: `ili2gpkg` renames an enumeration table that repeats one.
         for (name, _) in named.iter().zip(&plan.kinds).filter(|(_, k)| **k != Kind::New) {
@@ -232,7 +242,7 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result
         for step in steps {
             let table = match step {
                 Step::Class(i) if plan.kinds[i] == Kind::New => {
-                    let group = Hierarchy { plan: &plan, root: i, classes: &topic.classes, tables: &named, keys: &layout.keys[i] };
+                    let group = Hierarchy { plan, root: i, classes: &topic.classes, tables: &named, keys: &layout.keys[i] };
                     let (table, own) = class_table(&catalog, at, &topic.classes[i], group, unqualified, &mut used)?;
                     // An abstract class that several tables inherit from writes the table of an enumeration once.
                     let own: Vec<_> = own.into_iter().filter(|e| !enums.iter().any(|x: &EnumTable| x.ili == e.ili)).collect();
@@ -246,14 +256,19 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result
                 }
                 _ => continue,
             };
-            for name in [table.name.clone(), table.index.clone()] {
-                take(&name)?;
+            take(&table.name)?;
+            take(&table.index)?;
+            for key in &table.foreign_keys {
+                take(&key.index)?;
             }
             tables.push(table);
         }
     }
     let mut enum_tables = HashSet::new();
     for i in deferred {
+        if !ili_names.insert(enums[i].ili.clone()) {
+            return Err(Error::InvalidData(format!("INTERLIS model: {} is defined twice", enums[i].ili)));
+        }
         if let Err(err) = take(&enums[i].name) {
             let lower = enums[i].name.to_ascii_lowercase();
             // `ili2gpkg` gives the model and the topic to one of two enumerations that repeat a name, whichever, so it cannot be matched.
@@ -464,7 +479,6 @@ fn class_table(
          REFERENCES T_ILI2DB_BASKET DEFERRABLE INITIALLY DEFERRED{type_column}{declarations}\n)"
     );
     let (description, display_name) = (class.description.clone(), class.display_name.clone());
-    let association = false;
     Ok((
         ClassTable {
             name: table,
@@ -474,7 +488,7 @@ fn class_table(
             display_name,
             columns,
             types,
-            association,
+            association: false,
             foreign_keys,
             autoindexes: Vec::new(),
         },
@@ -918,10 +932,88 @@ mod tests {
             "ASSOCIATION ab = a -- {0..1} A; b (ORDERED) -- {0..*} B; END ab;",
             "ASSOCIATION ab = OID AS INTERLIS.UUIDOID; a -- {0..1} A; b -- {0..*} B; END ab;",
             "ASSOCIATION ab = a -- {0..1} A; b -- {0..*} B; x : MANDATORY TEXT*3; END ab;",
+            "ASSOCIATION ab = a -- {0..1} A; b -- {0..*} B; x (TRANSIENT) : TEXT*3 := \"a\"; END ab;",
         ] {
             let e = import(&format!("{ab} {body}")).err().unwrap();
             assert!(e.to_string().contains("not supported yet"), "{body}: {e}");
         }
+    }
+
+    #[test]
+    fn ili2db_classifies_forward_declared_abstract_bases_and_validates_associations() {
+        let text = |s: &str| Value::Text(s.into());
+        // A concrete class declared before its unreferenced abstract base gets its own table.
+        let (bytes, _) = import("CLASS C EXTENDS A = c : TEXT*10; END C; CLASS A (ABSTRACT) = a : TEXT*10; END A;").unwrap();
+        let trafo = rows(&bytes, "T_ILI2DB_TRAFO");
+        assert!(trafo.contains(&vec![text("M.T.C"), text("ch.ehi.ili2db.inheritance"), text("newClass")]));
+        assert!(trafo.contains(&vec![text("M.T.A"), text("ch.ehi.ili2db.inheritance"), text("subClass")]));
+        assert!(statement(&bytes, "t_c").contains(",a TEXT(10) NULL"));
+        // A concrete class declared before its referenced abstract base shares the base table.
+        let (bytes, _) = import(
+            "CLASS A1 EXTENDS A = a1 : TEXT*10; END A1; CLASS A (ABSTRACT) = a : TEXT*10; END A; \
+             CLASS B = b : TEXT*10; END B; ASSOCIATION ab = a -- {0..1} A; b -- {0..*} B; END ab;",
+        )
+        .unwrap();
+        let trafo = rows(&bytes, "T_ILI2DB_TRAFO");
+        assert!(trafo.contains(&vec![text("M.T.A"), text("ch.ehi.ili2db.inheritance"), text("newClass")]));
+        assert!(trafo.contains(&vec![text("M.T.A1"), text("ch.ehi.ili2db.inheritance"), text("superClass")]));
+        // An abstract child declared before its referenced abstract base is refused.
+        let e = import(
+            "CLASS A2 EXTENDS A1 = a2 : TEXT*10; END A2; CLASS A1 (ABSTRACT) EXTENDS A = a1 : TEXT*10; END A1; \
+             CLASS A (ABSTRACT) = a : TEXT*10; END A; CLASS B = b : TEXT*10; END B; \
+             ASSOCIATION ab = a -- {0..1} A; b -- {0..*} B; END ab;",
+        )
+        .err()
+        .unwrap();
+        assert!(e.to_string().contains("not supported yet"), "{e}");
+        // Reversed role cardinality, duplicate association attribute, descendant attribute clash, and duplicate class/association name.
+        for (topic, why) in [
+            ("CLASS A = END A; CLASS B = END B; ASSOCIATION ab = a -- {2..1} A; b -- {0..*} B; END ab;", "cardinality"),
+            ("CLASS A = END A; CLASS B = END B; ASSOCIATION ab = a -- {0..1} A; b -- {0..*} B; x : TEXT*5; x : TEXT*5; END ab;", "twice"),
+            ("CLASS A = END A; CLASS B = END B; ASSOCIATION ab = a -- {0..1} A; b -- {0..*} B; a : TEXT*5; END ab;", "already a role"),
+            (
+                "CLASS A = END A; CLASS C EXTENDS A = x : TEXT*5; END C; CLASS B = END B; \
+                 ASSOCIATION ab = x -- {1} B; aa -- {0..*} A; END ab;",
+                "attribute or role",
+            ),
+            (
+                "CLASS ab = END ab; CLASS A = END A; CLASS B = END B; ASSOCIATION ab = a -- {0..1} A; b -- {0..*} B; END ab;",
+                "defined twice",
+            ),
+        ] {
+            let e = import(topic).err().unwrap().to_string();
+            assert!(e.contains("INTERLIS model") && e.contains(why), "{topic}: {e}");
+        }
+        // Case-distinct association attributes and class/association names remain valid.
+        let (bytes, _) = import(
+            "CLASS ab = END ab; CLASS A = END A; CLASS B = END B; \
+             ASSOCIATION AB = a -- {0..1} A; b -- {0..*} B; x : TEXT*5; X : TEXT*5; END AB;",
+        )
+        .unwrap();
+        assert!(statement(&bytes, "mt_ab").contains(",x TEXT(5) NULL\n  ,x1 TEXT(5) NULL"));
+        // Foreign-key index colliding with a table name is rejected for both embedded and own-table associations.
+        let e = import(
+            "CLASS A = END A; CLASS B = END B; CLASS B_r_idx = END B_r_idx; \
+             ASSOCIATION ab = r -- {0..1} A; b -- {0..*} B; END ab;",
+        )
+        .err()
+        .unwrap();
+        assert!(e.to_string().contains("collides"), "{e}");
+        let e = import(
+            "CLASS A = END A; CLASS B = END B; CLASS ab_a_idx = END ab_a_idx; \
+             ASSOCIATION ab = a -- {0..*} A; b -- {0..*} B; END ab;",
+        )
+        .err()
+        .unwrap();
+        assert!(e.to_string().contains("collides"), "{e}");
+        // Embedded association extension and N:M association.
+        let (bytes, _) = import(
+            "CLASS A = END A; CLASS B = END B; \
+             ASSOCIATION ab = a -- {0..1} A; b -- {0..*} B; END ab; \
+             ASSOCIATION ab2 EXTENDS ab = END ab2;",
+        )
+        .unwrap();
+        assert!(rows(&bytes, "T_ILI2DB_INHERITANCE").contains(&texts(&["M.T.ab2", "M.T.ab"])));
     }
 
     #[test]

@@ -4238,7 +4238,7 @@ one role admits several objects. Anything else is an error, among it objects in 
 attribute or class, a base class of another topic, an abstract class that extends a concrete one, an abstract
 class that no concrete class extends, inheritance cycles, an `ORDERED` role, an association with `OID AS` or
 `EXTENDED`, an association of more than two roles with attributes, an attribute of an association that is mandatory,
-a boolean or an enumeration, structures, `OID AS`, imports other than
+transient, a boolean or an enumeration, structures, `OID AS`, imports other than
 `INTERLIS`, `VIEW`, `GRAPHIC`, `SIGN` and `REFSYSTEM` definitions, and names that ili2gpkg would
 change in a way terrio does not write (two enumerations whose tables have the same name, which ili2gpkg
 numbers in no fixed order; a third class that repeats a name that is cut in half, which ili2gpkg does not

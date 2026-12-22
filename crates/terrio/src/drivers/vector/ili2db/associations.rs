@@ -126,14 +126,15 @@ fn embedding(association: &Association) -> Option<(usize, usize)> {
     }
 }
 
-/// What each association of the topic at `at` becomes. `roots` has, for each topic up to this one, the table that holds
-/// the objects of each class (none for an abstract class without a table).
-pub(super) fn layout(model: &Model, at: usize, plan: &Plan, roots: &[Vec<Option<String>>]) -> Result<Layout> {
+/// What each association of the topic at `at` becomes. `plans` and `roots` have, for each topic up to this one, the inheritance
+/// plan and the table that holds the objects of each class (none for an abstract class without a table).
+pub(super) fn layout(model: &Model, at: usize, plans: &[Plan], roots: &[Vec<Option<String>>]) -> Result<Layout> {
     let topic = &model.topics[at];
+    let plan = &plans[at];
     let mut places = Vec::new();
     let mut keys: Vec<Vec<Key>> = topic.classes.iter().map(|_| Vec::new()).collect();
     // By class (topic and position): the names that its roles and attributes take.
-    let mut names: HashMap<(usize, usize), Vec<String>> = HashMap::new();
+    let mut taken: HashMap<(usize, usize), Vec<String>> = HashMap::new();
     for association in &topic.associations {
         let name = &association.name;
         if association.has_oid || association.extended {
@@ -151,7 +152,7 @@ pub(super) fn layout(model: &Model, at: usize, plan: &Plan, roots: &[Vec<Option<
             places.push(Place::Extension { base: format!("{}.{}.{base}", model.name, topic.name) });
             continue;
         }
-        check_roles(model, at, plan, association, &mut names)?;
+        check_roles(model, at, plans, association, &mut taken)?;
         if association.roles.len() > 2 && !association.attributes.is_empty() {
             return Err(unsupported(format_args!("an association of more than two roles with attributes ({name})")));
         }
@@ -292,10 +293,10 @@ pub(super) fn table(
         });
     }
     let mut autoindexes = Vec::new();
-    if let Some((column, at)) = unique_column {
+    if let Some((column, position)) = unique_column {
         let constraint = names::first_free(&format!("{key}_{}_key", names::key_table(&column)?), &mut used.keys);
         declarations.push_str(&format!("\n  ,CONSTRAINT {constraint} UNIQUE ({column})"));
-        autoindexes.push(vec![at]);
+        autoindexes.push(vec![position]);
     }
     let sql = format!(
         "CREATE TABLE {table} (\n  T_Id INTEGER NOT NULL PRIMARY KEY\n  ,T_basket INTEGER NOT NULL CONSTRAINT {fkey} \
@@ -315,13 +316,13 @@ pub(super) fn table(
     })
 }
 
-/// The errors of the model that `ili2c` finds in the roles of an association: a name that repeats in the association, one that a
-/// class that the other roles point to has as attribute or role (the roles are attributes of the classes), and a role to
-/// another topic that is not `EXTERNAL`.
+/// The errors of the model that `ili2c` finds in the roles and attributes of an association: a name that repeats in the
+/// association, a reversed cardinality, a role named like an attribute or role of an opposing class (or of its ancestors or
+/// descendants), and a role to another topic that is not `EXTERNAL`.
 fn check_roles(
     model: &Model,
     at: usize,
-    plan: &Plan,
+    plans: &[Plan],
     association: &Association,
     taken: &mut HashMap<(usize, usize), Vec<String>>,
 ) -> Result<()> {
@@ -330,22 +331,37 @@ fn check_roles(
         if association.roles[..n].iter().any(|r| r.name == role.name) {
             return Err(invalid(format!("there can not be a role {} twice", role.name)));
         }
+        if let Some(max) = role.max
+            && max < role.min
+        {
+            return Err(invalid(format!("the role {} has cardinality {}..{max}", role.name, role.min)));
+        }
         let (t, _) = target_of(model, at, role)?;
         if t != at && !role.external {
             return Err(invalid(format!("the role {} points to another topic and has to be EXTERNAL", role.name)));
         }
     }
+    for (n, attribute) in association.attributes.iter().enumerate() {
+        if association.attributes[..n].iter().any(|a| a.name == attribute.name) {
+            return Err(invalid(format!("defines the attribute {} twice", attribute.name)));
+        }
+        if association.roles.iter().any(|r| r.name == attribute.name) {
+            return Err(invalid(format!("the attribute {} is already a role", attribute.name)));
+        }
+    }
     for (n, role) in association.roles.iter().enumerate() {
         let (t, c) = target_of(model, at, role)?;
         let class = &model.topics[t].classes[c];
-        // The attributes of the class and of the classes above it, when they are in the topic being read.
-        let mut above = vec![class];
-        if t == at {
-            above.extend(std::iter::successors(plan.parents[c], |&p| plan.parents[p]).map(|p| &model.topics[t].classes[p]));
-        }
+        // The attributes and roles of the class, its ancestors and its descendants.
+        let related: Vec<usize> = match plans.get(t) {
+            Some(p) => (0..model.topics[t].classes.len()).filter(|&k| p.descends(c, k) || p.descends(k, c)).collect(),
+            None => vec![c],
+        };
         for other in association.roles.iter().enumerate().filter(|(m, _)| *m != n).map(|(_, r)| r) {
-            let clash = above.iter().any(|k| k.attributes.iter().any(|a| a.name == other.name))
-                || taken.get(&(t, c)).is_some_and(|names| names.contains(&other.name));
+            let clash = related.iter().any(|&k| {
+                model.topics[t].classes[k].attributes.iter().any(|a| a.name == other.name)
+                    || taken.get(&(t, k)).is_some_and(|names| names.contains(&other.name))
+            });
             if clash {
                 return Err(invalid(format!("the role {} is already an attribute or role of {}", other.name, class.name)));
             }
