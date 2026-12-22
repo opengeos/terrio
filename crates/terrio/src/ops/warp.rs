@@ -1883,10 +1883,10 @@ impl<'a> Plan<'a> {
             t.check_policy()?;
             te = Some(bounds?);
         }
-        // The cutline, in each source's pixel space, and its extent.
         if o.cutline_all_touched && o.cutline.is_none() {
             crate::warnings::warn("cutline_all_touched does nothing without a cutline".into());
         }
+        // The cutline, in each source's pixel space, and its extent.
         if o.crop_to_cutline {
             let c = o.cutline.as_ref().ok_or_else(|| Error::InvalidArgument("cropping to the cutline needs a cutline".into()))?;
             te = Some(cutline_extent(c, &srcs[0], &dst_srs, o.resolution.is_some())?);
