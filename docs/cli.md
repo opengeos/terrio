@@ -3671,8 +3671,10 @@ Z/M of its two segments; a vertex lying on another segment gives its own Z/M to
 the meeting.
 
 Invalid geometries are refused; repair them first with
-`make-valid`. Exact inclusion at a transformed boundary can differ from GDAL by
-a few floating-point units. Reprojection does not snap input points to the
+`make-valid`. From a local FlatGeobuf, GeoPackage or GeoParquet file, only the
+features near a `--bbox` or WKT region given in the input's CRS are read, so an
+invalid geometry far from it is not refused. Exact inclusion at a transformed
+boundary can differ from GDAL by a few floating-point units. Reprojection does not snap input points to the
 transformed boundary. If a polygon result cannot be
 reconstructed as valid geometry at floating precision, clipping returns an error
 rather than silently dropping features or accepting the coarser integer-grid result.

@@ -18,10 +18,15 @@ pub struct VectorInput {
 
 impl VectorInput {
     pub(crate) fn open_dataset(&self) -> Result<terrio::VectorDataset> {
+        self.open_dataset_near(None)
+    }
+
+    /// [`Self::open_dataset`], with only the features near the bounds when they are given.
+    pub(crate) fn open_dataset_near(&self, spatial_filter: Option<(f64, f64, f64, f64)>) -> Result<terrio::VectorDataset> {
         super::quiet(|| {
             terrio::memory::open_vector_or_geometries(
                 &self.input,
-                &terrio::VectorOpenOptions { layers: self.layers.clone(), ..Default::default() },
+                &terrio::VectorOpenOptions { layers: self.layers.clone(), spatial_filter, ..Default::default() },
             )
         })
     }
