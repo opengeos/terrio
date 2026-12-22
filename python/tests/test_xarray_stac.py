@@ -485,6 +485,191 @@ def test_a_raster_bands_nodata_is_the_value_masked(items):
     assert not np.isnan(masked[(raw == 0)]).all()
 
 
+def _told(order, grid):
+    """What a variable's sequence tells after each block of `order`."""
+    sequence = _stac._Sequence()
+    return [sequence.next(block, grid) for block in order]
+
+
+def test_the_order_of_blocks_is_known_from_the_line_before():
+    grid = (3, 4, 5)
+    lines = [[(t, y, x) for x in range(5)] for y in range(4) for t in range(3)]
+    told = dict(zip(sum(lines, []), _told(sum(lines, []), grid), strict=True))
+    # None before 6 blocks came where they were told.
+    first = [block for block, blocks in told.items() if blocks][0]
+    assert first == (1, 0, 3)
+    assert told[first] == [(1, 0, 4), (2, 0, 0), (2, 0, 1), (2, 0, 2)]
+    # Then as the line before went on: over the end of the line, and to the next y.
+    assert told[1, 2, 3][:4] == [(1, 2, 4), (2, 2, 0), (2, 2, 1), (2, 2, 2)]
+    assert told[2, 2, 3][:3] == [(2, 2, 4), (0, 3, 0), (0, 3, 1)]
+    assert told[2, 3, 4] == []
+    for block, blocks in told.items():
+        assert len(blocks) <= _stac._AHEAD_BLOCKS and block not in blocks
+        assert all(0 <= i < n for b in blocks for i, n in zip(b, grid, strict=True))
+
+
+def test_blocks_computed_last_to_first_are_told_too():
+    grid = (1, 3, 5)
+    order = [(0, y, x) for y in reversed(range(3)) for x in reversed(range(5))]
+    told = dict(zip(order, _told(order, grid), strict=True))
+    assert told[0, 1, 1][:3] == [(0, 1, 0), (0, 0, 4), (0, 0, 3)]
+    assert told[0, 0, 0] == []
+
+
+def test_a_second_computation_is_told_as_the_first():
+    grid = (2, 4, 5)
+    order = [(t, y, x) for t in range(2) for y in range(4) for x in range(5)]
+    told = _told(order * 2, grid)
+    first, second = (sum(map(len, t)) for t in (told[: len(order)], told[len(order) :]))
+    assert 0 < first <= second
+
+
+def test_windows_over_a_few_blocks_each_tell_almost_nothing():
+    rng = np.random.default_rng(3)
+    corners = [tuple(int(i) for i in rng.integers(0, (6, 3, 3))) for _ in range(40)]
+    order = [(t, y + i, x + j) for t, y, x in corners for i in (0, 1) for j in (0, 1)]
+    assert sum(map(len, _told(order, (6, 4, 4)))) < len(order) / 20
+
+
+def test_blocks_in_no_order_tell_nothing():
+    rng = np.random.default_rng(0)
+    order = [tuple(int(i) for i in rng.integers(0, 40, 3)) for _ in range(300)]
+    assert not any(_told(order, (40, 40, 40)))
+
+
+def test_the_next_blocks_are_fetched_while_one_is_computed(tmp_path, monkeypatch):
+    """The same pixels and requests, but the reads in sequence no longer wait one by one."""
+    import pickle
+
+    import dask
+
+    pixels = np.random.default_rng(1).integers(1, 60000, (1, 512, 2048)).astype("uint16")
+    transform = _transform(0, 0)
+    profile = dict(
+        driver="GTiff", width=2048, height=512, count=1, dtype="uint16", crs="EPSG:32631",
+        transform=transform, tiled=True, blockxsize=256, blockysize=256, nodata=0,
+    )  # fmt: skip
+    with rio.open(tmp_path / "a.tif", "w", **profile) as dst:
+        dst.write(pixels)
+    server = Server(tmp_path)
+    item = _item("a", "2023-07-05T00:00:00Z", lambda n, b: f"{server.url}/{n}.tif", transform)
+    item["properties"]["proj:shape"] = [512, 2048]
+    item["bbox"] = None
+    threads = set()
+    opened = _stac._opened_ahead
+
+    def recorded(*args):
+        threads.add(threading.current_thread().name)
+        return opened(*args)
+
+    def compute(**config):
+        terrio.clear_http_cache()
+        threads.clear()
+        ds = txr.open_stac([item], ["red"], chunks={"time": 1, "y": 256, "x": 256})
+        ds = pickle.loads(pickle.dumps(ds))
+        server.log.clear()
+        with dask.config.set(scheduler="sync", **config):
+            np.testing.assert_array_equal(ds.red.values[0], pixels[0])
+        assert not _stac._AHEAD._files and _stac._AHEAD._nbytes == 0
+        return len(server.log)
+
+    monkeypatch.setattr(_stac, "_opened_ahead", recorded)
+    try:
+        requests = compute()
+        assert threads and all(name.startswith("terrio-read-ahead") for name in threads)
+        with terrio.thread_limit(1):  # no thread to fetch with
+            alone = compute()
+        assert not threads
+        assert requests <= alone + 2
+        most = []
+        tell = _stac._Sequence.next
+        start = _stac._ReadAhead.start
+
+        def told(self, *args):
+            most.append(0)
+            return tell(self, *args)
+
+        def started(self, *args):
+            most[-1] += 1
+            return start(self, *args)
+
+        with monkeypatch.context() as patch, terrio.thread_limit(2):
+            patch.setattr(_stac._Sequence, "next", told)
+            patch.setattr(_stac._ReadAhead, "start", started)
+            compute()
+        assert max(most) == 2  # files opened ahead for a block, as the limit says
+
+        def fails(*args):
+            raise OSError("no connection")
+
+        monkeypatch.setattr(_stac, "_opened_ahead", fails)
+        compute()  # the read opens the file itself
+        monkeypatch.setattr(_stac, "_opened_ahead", opened)
+
+        # What a computation that fails half way leaves is let go.
+        monkeypatch.setattr(_stac, "_AHEAD_SECONDS", 0.5)
+        monkeypatch.setattr(_stac, "_AHEAD", _stac._ReadAhead())
+        blocks = []
+
+        def stops(block):
+            blocks.append(block)
+            if len(blocks) == 10:
+                raise ValueError("stopped")
+            return block
+
+        ds = txr.open_stac([item], ["red"], chunks={"time": 1, "y": 256, "x": 256})
+        cube = ds.red.data.map_blocks(stops, meta=ds.red.data._meta)
+        with dask.config.set(scheduler="sync"), pytest.raises(ValueError, match="stopped"):
+            cube.compute()
+        assert _stac._AHEAD._files
+        deadline = time.monotonic() + 20
+        while _stac._AHEAD._files and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not _stac._AHEAD._files and _stac._AHEAD._nbytes == 0
+    finally:
+        server.close()
+        terrio.clear_http_cache()
+
+
+def test_a_file_fetched_ahead_is_not_read_with_other_credentials():
+    """Another `Env` in effect, such as another user's, opens the file itself."""
+    from terrio.rio.env import Env
+
+    ahead = _stac._ReadAhead()
+    window = (0, 0, 64, 64)
+
+    def key():
+        return _stac._ahead_key("https://host/a.tif", window)
+
+    with Env(AWS_ACCESS_KEY_ID="one", AWS_SECRET_ACCESS_KEY="first"):
+        assert ahead.start(key(), 1, lambda: "the first user's")
+    assert ahead.take(key()) is None
+    with Env(AWS_ACCESS_KEY_ID="two", AWS_SECRET_ACCESS_KEY="second"):
+        assert ahead.take(key()) is None
+    with Env(AWS_ACCESS_KEY_ID="one", AWS_SECRET_ACCESS_KEY="first"):
+        deadline = time.monotonic() + 20
+        while not all(f.done() for f, _, _ in ahead._files.values()):
+            assert time.monotonic() < deadline
+        assert ahead.take(key()) == "the first user's"
+
+
+def test_nothing_is_fetched_ahead_without_a_thread_or_the_room(monkeypatch):
+    ahead = _stac._ReadAhead()
+    started = threading.Event()
+    assert ahead.start("kept", 1, started.set) and started.wait(20)
+    assert not ahead.start("large", _stac._AHEAD_BYTES + 1, lambda: "file")
+    assert list(ahead._files) == ["kept"]  # a window past the whole room takes no other's place
+
+    def no_thread(*args, **kwargs):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(_stac.ThreadPoolExecutor, "submit", no_thread)
+    assert not ahead.start("b", 1, lambda: "file") and list(ahead._files) == ["kept"]
+    monkeypatch.undo()
+    monkeypatch.setattr(_stac.threading.Timer, "start", no_thread)
+    assert _stac._ReadAhead().start("c", 1, lambda: "file")
+
+
 def test_reads_hold_the_http_cache_to_16_mib_unless_the_environment_sets_it(monkeypatch):
     from terrio.rio.env import getenv
 

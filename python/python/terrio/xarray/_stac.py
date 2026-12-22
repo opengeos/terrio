@@ -7,14 +7,17 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import itertools
 import math
 import os
 import re
 import sys
 import threading
 import warnings
-from collections.abc import Iterable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import OrderedDict, deque
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import partial
@@ -35,7 +38,7 @@ from terrio.rio.enums import Resampling
 from terrio.rio.env import Env
 from terrio.rio.env import _stack as _env_stack
 from terrio.rio.errors import CRSError, TransformError
-from terrio.rio.io import _terrio_path
+from terrio.rio.io import _is_remote, _terrio_path
 from terrio.rio.warp import _WARP_NAMES, _WINDOW_TYPES, _crs_text
 from terrio.xarray._crs import crs_from_user_input
 from terrio.xarray._io import _open_source, _RasterPool, _Source, maybe_promote
@@ -97,11 +100,162 @@ class _ExtraReads:
 _EXTRA = _ExtraReads()
 
 
+# A block of one time step is one read, and waits for the network most of its time. When blocks are
+# computed in sequence, the bytes of the next ones are fetched meanwhile: up to `_AHEAD_BLOCKS` of a
+# variable, and for all of them `_AHEAD_WINDOWS` whose pixels take `_AHEAD_BYTES`.
+_AHEAD_BLOCKS = 8
+_AHEAD_WINDOWS = 32
+_AHEAD_BYTES = 256 << 20
+_AHEAD_SECONDS = 10.0  # without a read, after which what was fetched is let go
+_SEQUENCE_BLOCKS = 4096  # how far back the order of a variable's blocks is known
+
+
+class _ReadAhead:
+    """Files opened ahead of their read, with the bytes of a window fetched."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._pool: ThreadPoolExecutor | None = None
+        # By `_ahead_key`: the file, the bytes of its pixels, and the reads before it.
+        self._files: OrderedDict[Any, tuple[Future[Any], int, int]] = OrderedDict()
+        self._nbytes = 0
+        self._reads = 0
+        self._timer: threading.Timer | None = None
+
+    def start(self, key: Any, nbytes: int, fetch: Callable[[], Any]) -> bool:
+        """Runs `fetch`, which opens the file, in the background. False: no room for it."""
+        if nbytes > _AHEAD_BYTES:
+            return False
+        with self._lock:
+            if key in self._files:
+                return True
+            while self._files and (
+                len(self._files) >= _AHEAD_WINDOWS or self._nbytes + nbytes > _AHEAD_BYTES
+            ):
+                oldest, (future, size, since) = next(iter(self._files.items()))
+                if self._reads - since <= 2 * _AHEAD_WINDOWS:
+                    return False
+                # The order turned elsewhere: it gives its place.
+                future.cancel()
+                del self._files[oldest]
+                self._nbytes -= size
+            if self._pool is None:
+                self._pool = ThreadPoolExecutor(_AHEAD_WINDOWS, "terrio-read-ahead")
+            # In a copy of this context: a `terrio.cancel_scope` in effect applies.
+            try:
+                future = self._pool.submit(contextvars.copy_context().run, fetch)
+            except RuntimeError:  # no thread to be had, or the interpreter is ending
+                return False
+            self._files[key] = (future, nbytes, self._reads)
+            self._nbytes += nbytes
+            if self._timer is None:
+                self._watch()
+            return True
+
+    def _watch(self) -> None:
+        """Lets the files go when none is read for a while: the computation ended or failed."""
+        timer = threading.Timer(_AHEAD_SECONDS, self._drop_idle, (self._reads,))
+        timer.daemon = True
+        with contextlib.suppress(RuntimeError):  # no thread to be had: the next start tries again
+            timer.start()
+            self._timer = timer
+
+    def _drop_idle(self, reads: int) -> None:
+        """Lets every file go if there was no read since `reads`, else looks again later."""
+        with self._lock:
+            self._timer = None
+            if self._reads == reads:
+                for future, _, _ in self._files.values():
+                    future.cancel()
+                self._files.clear()
+                self._nbytes = 0
+            elif self._files:
+                self._watch()
+
+    def take(self, key: Any) -> Any:
+        """The file opened for a read, or None to open it: not asked for, not started, failed."""
+        with self._lock:
+            future, nbytes, _ = self._files.pop(key, (None, 0, 0))
+            self._nbytes -= nbytes
+            self._reads += 1
+        if future is None or future.cancel():
+            return None
+        while True:
+            try:
+                return future.result(timeout=0.1)
+            except FutureTimeout:
+                _check_cancelled()
+            except Exception:  # the read meets the error again, and reports it
+                return None
+
+
+class _Sequence:
+    """The order in which the blocks of a variable were computed, to tell which come next."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._order: list[tuple[int, ...]] = []
+        self._at: dict[tuple[int, ...], int] = {}  # where each block is in `_order`
+        self._told: deque[list[tuple[int, ...]]] = deque(maxlen=2 * _AHEAD_BLOCKS)
+        self._right: deque[bool] = deque(maxlen=8)  # whether each of the last blocks was told
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return _Sequence, ()
+
+    def next(self, block: tuple[int, ...], grid: tuple[int, ...]) -> list[tuple[int, ...]]:
+        """The blocks that should follow `block`.
+
+        Those that followed its neighbour, one step further: the neighbour (next to it along one
+        axis, on either side: dask also computes blocks last to first) computed the longest ago,
+        whose followers show where the order turned to another line. On the first line, the
+        blocks after it along that line. None until 6 of the last 8 blocks came as told: windows
+        read in no order, each over a few blocks, fetch nothing they do not use.
+        """
+        with self._lock:
+            if block in self._at:  # computed again: another computation, in its own order
+                self._order.clear()
+                self._at.clear()
+                self._told.clear()
+            if len(self._order) >= 2 * _SEQUENCE_BLOCKS:
+                self._order = self._order[-_SEQUENCE_BLOCKS:]
+                self._at = {b: i for i, b in enumerate(self._order)}
+
+            def moved(b: tuple[int, ...], axis: int, by: int) -> tuple[int, ...]:
+                return (*b[:axis], b[axis] + by, *b[axis + 1 :])
+
+            self._right.append(any(block in told for told in self._told))
+            before = [
+                (at, axis, by)
+                for axis in range(len(block))
+                for by in (1, -1)
+                if (at := self._at.get(moved(block, axis, -by))) is not None
+            ]
+            self._at[block] = len(self._order)
+            self._order.append(block)
+            if not before:
+                return []
+            at, axis, by = min(before)
+            # Several blocks are computed at once, in nearly the order they were asked for.
+            after = [moved(b, axis, by) for b in self._order[at + 1 : at + 1 + 2 * _AHEAD_BLOCKS]]
+            if len(before) == 1:
+                after += [moved(block, axis, by * n) for n in range(1, _AHEAD_BLOCKS + 1)]
+            new = [
+                b for b in dict.fromkeys(after) if 0 <= b[axis] < grid[axis] and b not in self._at
+            ]
+            new = new[:_AHEAD_BLOCKS]
+            self._told.append(new)
+            return new[: 4 * max(sum(self._right) - 5, 0)]
+
+
+_AHEAD = _ReadAhead()
+
+
 def _renew_block_reads() -> None:
     """Frees all the reads in a forked child, which has none of the threads that hold them."""
-    global _BLOCK_READS, _EXTRA
+    global _BLOCK_READS, _EXTRA, _AHEAD
     _BLOCK_READS = threading.BoundedSemaphore(16)
     _EXTRA = _ExtraReads()
+    _AHEAD = _ReadAhead()
 
 
 if hasattr(os, "register_at_fork"):
@@ -177,6 +331,7 @@ class _AssetReader:
         warps: list[dict[str, Any] | None],
         ratios: list[tuple[float, float] | None],
         repeats: list[tuple[int, int]],
+        chunks: tuple[tuple[int, ...], ...],
     ) -> None:
         """Creates the reader.
 
@@ -198,7 +353,10 @@ class _AssetReader:
                 choose the overview it is warped from, or None to warp its full resolution.
             repeats: Per item that is not warped: how many (rows, cols) of the cube each of its
                 pixels fills, (1, 1) when they are the cube's.
+            chunks: The sizes of the blocks along time, y and x.
         """
+        self.edges = [[0, *itertools.accumulate(sizes)] for sizes in chunks]
+        self.sequence = _Sequence()
         self.steps = steps
         self.merged = merged
         self.parts = parts
@@ -247,6 +405,7 @@ class _AssetReader:
         Returns:
             numpy.ndarray: The block, `(time, y, x)`.
         """
+        self._read_ahead(tuple(block_info[None]["chunk-location"]))
         (t0, t1), (r0, r1), (c0, c1) = block_info[None]["array-location"]
         shape = (t1 - t0, r1 - r0, c1 - c0)
         covering = []  # (time step, its items in the block, each with the part it covers)
@@ -336,6 +495,41 @@ class _AssetReader:
             pool.shutdown(cancel_futures=True)
         return out
 
+    def _read_ahead(self, block: tuple[int, ...]) -> None:
+        """Starts to fetch the bytes of the blocks to come, when each is one window of a file."""
+        limits = (_terrio._scoped_thread_limit(), _terrio.max_threads())
+        most = min((n for n in limits if n is not None), default=_AHEAD_BLOCKS)
+        if self.merged or sys.platform == "emscripten" or most == 1:
+            return
+        for t, y, x in self.sequence.next(block, tuple(len(e) - 1 for e in self.edges))[:most]:
+            (t0, t1), (r0, r1), (c0, c1) = (
+                e[i : i + 2] for e, i in zip(self.edges, (t, y, x), strict=True)
+            )
+            if t1 - t0 != 1:  # it reads its files together
+                continue
+            (item,) = self.steps[t0]
+            pool, row, col, rows, cols = self.parts[item]
+            box = max(r0, row), min(r1, row + rows), max(c0, col), min(c1, col + cols)
+            if self.warps[item] is not None or not _is_remote(pool.path):
+                continue
+            if box[0] >= box[1] or box[2] >= box[3]:
+                continue
+            window = self._window(item, box)[0]
+            nbytes = window[2] * window[3] * self.native.itemsize
+            callers = [dict(env.options) for env in _env_stack()]
+            fetch = partial(_opened_ahead, pool.path, window, callers)
+            if not _AHEAD.start(_ahead_key(pool.path, window), nbytes, fetch):
+                return
+
+    def _window(self, item: int, box: _Box) -> tuple[tuple[int, int, int, int], int, int]:
+        """An item's own pixels under a box, and the box's first pixel in them once repeated."""
+        row, col = self.parts[item][1:3]
+        top, bottom, left, right = box
+        down, across = self.repeats[item]
+        (y, skip_y), (x, skip_x) = divmod(top - row, down), divmod(left - col, across)
+        window = (x, y, -(-(right - col) // across) - x, -(-(bottom - row) // down) - y)
+        return window, skip_y, skip_x
+
     def _held(self, item: int, box: _Box) -> int:
         """At most the bytes a read of an item's pixels in a box holds, for the reads' budget.
 
@@ -416,21 +610,21 @@ class _AssetReader:
             tuple | None: The pixels, `(1, y, x)`, and which are invalid (None when none is, or
             they are not wanted); or None when the item has no pixel there.
         """
-        pool, row, col = self.parts[item][:3]
+        pool = self.parts[item][0]
         top, bottom, left, right = box
         grid = self.warps[item]
         region = (left, top, right - left, bottom - top)
-        # The item's own pixels under the box, and the box's first pixel in them once repeated.
         down, across = self.repeats[item]
-        (y, skip_y), (x, skip_x) = divmod(top - row, down), divmod(left - col, across)
-        window = (x, y, -(-(right - col) // across) - x, -(-(bottom - row) // down) - y)
+        window, skip_y, skip_x = self._window(item, box)
         if grid is not None:
             warper = _terrio.RegionWarp(**grid)
             window = warper.source_window(region) or (0, 0, 0, 0)
             if not (window[2] and window[3]):
                 return None
         invalid, level = None, None
-        with _read_options(), pool.acquire() as raster:
+        ahead = None if grid is not None else _AHEAD.take(_ahead_key(pool.path, window))
+        opened = pool.acquire() if ahead is None else contextlib.nullcontext(ahead)
+        with _read_options(), opened as raster:
             if raster.count != 1:
                 raise ValueError(
                     f"{_redact(pool.path)} has {raster.count} bands: open_stac reads "
@@ -457,7 +651,7 @@ class _AssetReader:
                 init = grid["dst_nodata"] or 0.0
                 data, valid = warper._warp_from(raster, level, region, window, [1], init)
                 invalid = ~valid[None]
-        del raster  # its cached bytes go now, not after the next read
+        del raster, ahead, opened  # its cached bytes go now, not after the next read
         data = np.asarray(data)
         if grid is None and (self.masked or merged):
             invalid = self._at_nodata(data, item)
@@ -470,6 +664,34 @@ class _AssetReader:
             if invalid is not None:
                 invalid = invalid.take(cols, axis=2).take(rows, axis=1)
         return data, invalid
+
+
+def _ahead_key(path: str, window: tuple[int, ...]) -> tuple[Any, ...]:
+    """What a file opened ahead is kept under: its window, and the options of the `Env`s in effect.
+
+    A read with other options, such as another user's credentials, opens the file itself.
+    """
+    options = [sorted((k, repr(v)) for k, v in env.options.items()) for env in _env_stack()]
+    return path, window, repr(options)
+
+
+def _opened_ahead(path: str, window: tuple[int, ...], callers: list[dict[str, Any]]) -> Any:
+    """A file with the bytes of a window fetched, None when it is not read lazily.
+
+    Args:
+        path: The file.
+        window: The window, (x, y, width, height).
+        callers: The options of the `Env`s the read was asked for in.
+    """
+    with contextlib.ExitStack() as scope:
+        for options in callers:
+            scope.enter_context(Env(**options))
+        scope.enter_context(_read_options())
+        raster = _terrio.open_raster(path, lazy=True)
+        if not raster.is_lazy:
+            return None
+        raster._prefetch_window(window)
+        return raster
 
 
 def _on_level(grid: dict[str, Any], size: tuple[int, int]) -> dict[str, Any]:
@@ -1592,6 +1814,7 @@ def open_stac(
                 warps,
                 ratios,
                 repeats,
+                norm,
             ),
             chunks=norm,
             dtype=out_dtype,
