@@ -21,10 +21,10 @@ use terrio::{Error, Result};
 /// `terrio convert` streams), otherwise on whole layers.
 fn run_op(input: &VectorInput, output: &VectorOutput, op: GeometryOp) -> Result<()> {
     op.validate()?;
-    // The declared type is what these options ask for: it is written, not inferred from the
-    // features. Elsewhere the type inferred from the converted features is already the target.
+    // A type given by name for the declaration (GEOMETRY fits any feature) is written, not inferred
+    // from the features. `--multi` and the like start from the input's type, which may be unknown.
     let declare = matches!(&op, GeometryOp::SetGeomType(o)
-        if !o.feature_only && (o.layer_only || o.geometry_type.is_some_and(|t| t.base.is_none())));
+        if !o.feature_only && o.geometry_type.is_some_and(|t| o.layer_only || t.base.is_none()));
     let driver = output
         .format
         .as_deref()

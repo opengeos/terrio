@@ -581,9 +581,10 @@ fn set_geom_type_writes_the_requested_declaration_to_a_geopackage() {
         ("polygons.geojson", &["--geometry-type", "GEOMETRY"], Ok(None)),
         ("polygons.geojson", &["--layer-only", "--geometry-type", "POLYGON"], Ok(Some(Polygon))),
         ("polygons.geojson", &["--layer-only", "--geometry-type", "POINT"], Err("does not match declared Point")),
-        // From the input's declared type, which a GeoJSON file does not have.
-        ("two.gpkg", &["--layer-only", "--multi", "--layer", "polygons"], Err("does not match declared MultiPolygon")),
-        ("polygons.geojson", &["--layer-only", "--multi"], Ok(None)),
+        // Without a type by name, the features' type is declared, also for an input that has none.
+        ("polygons.geojson", &["--layer-only"], Ok(Some(Polygon))),
+        ("polygons.geojson", &["--layer-only", "--multi"], Ok(Some(Polygon))),
+        ("polygons.geojson", &["--layer-only", "--dim", "XYZ"], Ok(Some(Polygon))),
         ("polygons.geojson", &["--multi"], Ok(Some(MultiPolygon))),
         ("polygons.geojson", &["--feature-only", "--multi"], Ok(Some(MultiPolygon))),
         ("polygons.geojson", &["--feature-only", "--geometry-type", "GEOMETRY"], Ok(Some(Polygon))),
