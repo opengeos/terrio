@@ -524,9 +524,17 @@ pub(crate) fn output_wkt(layer: &Layer) -> Option<String> {
 }
 
 /// The EPSG code naming a layer's CRS in formats that can only name it by code (GeoJSON, GML):
-/// the trusted code, or else the identified one.
+/// the trusted code, the identified code, or for an unregistered compound CRS its horizontal CRS's
+/// code.
 pub(crate) fn naming_epsg(layer: &Layer) -> Option<u32> {
-    trusted_epsg(layer).or_else(|| crate::crs::SpatialRef::from_layer(layer).epsg)
+    trusted_epsg(layer).or_else(|| crate::crs::SpatialRef::from_layer(layer).epsg).or_else(|| {
+        layer
+            .crs_wkt()
+            .map(terrio_crs::until_nul)
+            .and_then(crate::crs_fallback::compound_horizontal)
+            .and_then(terrio_crs::identify_epsg)
+            .filter(|c| !crate::crs::is_esri_code(*c))
+    })
 }
 
 /// The geometry type every feature has, as GDAL declares a layer it writes; `None` when they
@@ -687,10 +695,21 @@ mod byte_writer_layer_tests {
         assert_ne!(mismatched, wkt_32611);
         assert_eq!(trusted_epsg(&layer_with_wkt(&mismatched)), None);
 
-        // An unregistered compound CRS must not downgrade to its horizontal EPSG code.
+        // An unregistered compound CRS must not downgrade to its horizontal EPSG code in
+        // trusted_epsg (so formats that store WKT keep the full COMPD_CS), while naming_epsg falls
+        // back to its horizontal EPSG code for code-only formats like GeoJSON.
         let vert = crate::crs::SpatialRef::from_epsg(5703).unwrap().to_wkt().unwrap();
         let compound_unnamed = format!(r#"COMPD_CS["WGS 84 / UTM zone 11N + NAVD88 height",{wkt_32611},{vert}]"#);
-        assert_eq!(trusted_epsg(&layer_with_wkt(&compound_unnamed)), None);
+        let compound_layer = layer_with_wkt(&compound_unnamed);
+        assert_eq!(trusted_epsg(&compound_layer), None);
+        assert_eq!(naming_epsg(&compound_layer), Some(32611));
+
+        // An unregistered compound CRS whose horizontal CRS is custom has no naming_epsg either.
+        let custom_horiz = wkt2_unnamed.replace("-93,", "-93.5,");
+        let custom_compound = format!(r#"COMPOUNDCRS["custom + NAVD88",{custom_horiz},{vert}]"#);
+        let custom_compound_layer = layer_with_wkt(&custom_compound);
+        assert_eq!(trusted_epsg(&custom_compound_layer), None);
+        assert_eq!(naming_epsg(&custom_compound_layer), None);
 
         // A registered compound CRS declaring its root code keeps it.
         let compound_named = crate::crs::SpatialRef::from_epsg(7415).unwrap().to_wkt().unwrap();
