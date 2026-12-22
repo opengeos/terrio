@@ -19,14 +19,18 @@ Authors@R: c(
     person(given = "The authors of the dependency Rust crates",
            role = "cph",
            comment = "see inst/AUTHORS for details"))
-Description: Reads and writes geospatial rasters and vectors, and reprojects,
-    crops, masks and summarises them, through the pure 'Rust' 'terrio' engine
-    via 'savvy'. Needs no 'GDAL', 'PROJ' or 'GEOS' system libraries; results
-    follow 'GDAL'. Supports lazy windowed and overview reads of Cloud Optimized
-    'GeoTIFF' ('COG'), 'GeoPackage', 'FlatGeobuf', 'GeoJSON' and 'Shapefile',
-    coordinate transformations, raster warping, polygon crops and masks, zonal
-    statistics and terrain products, and conversion to and from 'terra' and
-    'sf' objects.
+Description: Reads and writes geospatial rasters, vectors and
+    multidimensional arrays, and reprojects, clips, masks and summarizes
+    them, through the pure 'Rust' 'terrio' engine via 'savvy'. Needs no
+    'GDAL', 'PROJ', 'GEOS', 'HDF5' or 'SQLite' system libraries; results
+    follow 'GDAL'. Supports lazy windowed, overview and HTTP or cloud
+    byte-range reads of Cloud Optimized 'GeoTIFF' ('COG'), 'Zarr',
+    'GeoZarr', 'NetCDF', 'HDF5', 'GeoPackage', 'FlatGeobuf', 'GeoParquet',
+    'PMTiles', 'MBTiles', 'GeoJSON' and 'Shapefile', coordinate and vector
+    reprojection, raster warping, contours, rasterization, pixel sampling,
+    nodata interpolation, zonal statistics, terrain derivatives, 'COG'
+    validation, 'GeoArrow' streams, and conversion to and from 'terra',
+    'sf', 'wk' and 'nanoarrow' objects.
 URL: https://terrio.dev, https://github.com/opengeos/terrio
 BugReports: https://github.com/opengeos/terrio/issues
 License: MIT + file LICENSE
