@@ -214,7 +214,8 @@ tr_transform_points <- function(x, src_crs, dst_crs) {
 #' @param stats Character vector of statistics: `"count"`, `"min"`, `"max"`,
 #'   `"mean"`, `"sum"`, `"stddev"` (population), `"variance"`, `"cv"`,
 #'   `"median"`, `"quantile_P"` (P from 0 to 100), `"mode"`, `"minority"`,
-#'   `"variety"`, `"frac_V"` (the share of the zone equal to the value V, such as
+#'   `"variety"`, `"valid_fraction"` (the share of the zone covered by valid
+#'   pixels), `"frac_V"` (the share of the zone equal to the value V, such as
 #'   `"frac_41"`), and with `weights`, `"weighted_mean"`, `"weighted_sum"` and
 #'   `"weighted_stddev"`.
 #' @param all_touched Logical; include every pixel the polygon touches.

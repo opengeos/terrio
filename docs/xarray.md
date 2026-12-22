@@ -314,8 +314,19 @@ too, so it no longer gives a `Layer` with `bands=`. Squeeze the dimension first
   Input dimensions or coordinates named `geometry` or `statistic` must be renamed first.
 - float32 for float32 data unless `count` or `variety` is requested, then float64
   for every statistic to preserve integer counts above 2**24 (exact through 2**53);
-  float64 for other input types. NaN where a zone has no valid pixel.
+  float64 for other input types. NaN where a zone has no valid pixel (0 for `count`, `variety`
+  and `valid_fraction`).
 - A Dataset gives one such variable per spatial variable, sharing `geometry`.
+
+`valid_fraction` is the share of each zone, from 0 to 1, that valid pixels cover: masked pixels and
+the part of a zone outside the array are missing from it. It leaves out the dates that saw too
+little of a zone:
+
+```python
+stats = cube.terrio.zonal_stats("zones.gpkg", stats=["mean", "valid_fraction"])
+seen = stats.sel(statistic="valid_fraction", drop=True)
+ndvi = stats.sel(statistic="mean", drop=True).where(seen > 0.5)  # (geometry, time)
+```
 
 The share of each class of a land-cover map is the `mean` of a `category` dimension of 0/1
 layers. It gives `frac_V` for every class V (with `fractional=True`, the covered area of V over

@@ -3,7 +3,8 @@
 
 use super::super::rasterize::{Grid, RasterizeOptions, rasterize};
 use crate::crs::{SpatialRef, Transformer};
-use crate::{DataType, Error, Feature, Layer, LazyRaster, Result};
+use crate::vector::Ring;
+use crate::{DataType, Error, Feature, Geometry, Layer, LazyRaster, Result};
 
 /// A raster grid: zones computed for one grid apply to any raster with an equal key.
 #[derive(Debug, Clone)]
@@ -45,6 +46,8 @@ pub(super) struct Zone {
     pub row_start: usize,
     pub row_end: usize,
     pub spans: Vec<Span>,
+    /// The share of its area on the grid, for [`Statistic::ValidFraction`](super::Statistic).
+    pub on_grid: f64,
 }
 
 impl Zone {
@@ -136,6 +139,8 @@ fn zone(
         return Ok(None);
     }
     let (cols, rows) = (end_col - col, end_row - row);
+    let crosses = bbox.min_x < 0.0 || bbox.max_x > grid.cols as f64 || bbox.max_y > 0.0 || -bbox.min_y > grid.rows as f64;
+    let on_grid = if crosses { share_on_grid(&geometry, grid) } else { 1.0 };
     // A pixel mask becomes spans as it is: a byte per pixel of the zone's bounding box.
     let spans = if fractional {
         #[cfg(feature = "vector-ops")]
@@ -165,7 +170,71 @@ fn zone(
     }
     let row_start = spans[0].row as usize;
     let row_end = spans.last().map_or(row_start, |s| s.row as usize + 1);
-    Ok(Some(Zone { feature, row_start, row_end, spans }))
+    Ok(Some(Zone { feature, row_start, row_end, spans, on_grid }))
+}
+
+/// The share of the area of a polygon or multipolygon in pixel space (x = column, y = -row) that
+/// is on the grid; 1 without an area, or past the edge by no more than rounding.
+fn share_on_grid(geometry: &Geometry, grid: &GridKey) -> f64 {
+    let (mut whole, mut inside) = (0.0, 0.0);
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    let mut add = |ring: &Ring, sign: f64| {
+        a.clear();
+        a.extend(ring.0.iter().map(|c| [c.x, c.y]));
+        // From a vertex of the ring itself: the clipped one can be far from the whole one's first.
+        let area = |ring: &[[f64; 2]]| ring.first().map_or(0.0, |&[x, y]| shoelace(ring, x, y).abs());
+        whole += sign * area(&a);
+        for (axis, v, keep_above) in [(0, 0.0, true), (0, grid.cols as f64, false), (1, -(grid.rows as f64), true), (1, 0.0, false)] {
+            clip(&a, &mut b, axis, v, keep_above);
+            std::mem::swap(&mut a, &mut b);
+        }
+        inside += sign * area(&a);
+    };
+    let mut polygon = |exterior: &Ring, holes: &[Ring]| {
+        add(exterior, 1.0);
+        holes.iter().for_each(|h| add(h, -1.0));
+    };
+    match geometry {
+        Geometry::Polygon { exterior, interiors } => polygon(exterior, interiors),
+        Geometry::MultiPolygon(parts) => parts.iter().for_each(|(exterior, holes)| polygon(exterior, holes)),
+        _ => {}
+    }
+    let share = inside / whole;
+    if share < 1.0 - 1e-9 { share.max(0.0) } else { 1.0 }
+}
+
+/// Sutherland–Hodgman: `ring` clipped to the half-plane `p[axis] >= v` (`keep_above`) or
+/// `p[axis] <= v`. The output may run along the clip line, but its signed area is exactly the
+/// part of the ring inside the half-plane, holes and concave rings included.
+pub(super) fn clip(ring: &[[f64; 2]], out: &mut Vec<[f64; 2]>, axis: usize, v: f64, keep_above: bool) {
+    out.clear();
+    let inside = |p: &[f64; 2]| if keep_above { p[axis] >= v } else { p[axis] <= v };
+    let Some(mut prev) = ring.last().copied() else { return };
+    for &cur in ring {
+        if inside(&prev) != inside(&cur) {
+            let t = (v - prev[axis]) / (cur[axis] - prev[axis]);
+            let mut p = [prev[0] + t * (cur[0] - prev[0]), prev[1] + t * (cur[1] - prev[1])];
+            p[axis] = v;
+            out.push(p);
+        }
+        if inside(&cur) {
+            out.push(cur);
+        }
+        prev = cur;
+    }
+}
+
+/// Signed area of a ring, relative to (`x0`, `y0`) to keep cell-sized areas precise.
+pub(super) fn shoelace(ring: &[[f64; 2]], x0: f64, y0: f64) -> f64 {
+    let Some(&last) = ring.last() else { return 0. };
+    let (mut px, mut py) = (last[0] - x0, last[1] - y0);
+    let mut twice = 0.;
+    for p in ring {
+        let (x, y) = (p[0] - x0, p[1] - y0);
+        twice += px * y - x * py;
+        (px, py) = (x, y);
+    }
+    twice / 2.
 }
 
 /// Row-major spans of a cropped coverage window at (`col`, `row`): runs of full coverage merged,
