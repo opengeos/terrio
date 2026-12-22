@@ -49,7 +49,7 @@ A \code{data.frame} with one row per polygon zone.
 \description{
 Computes statistics of a raster over polygon zones, as \verb{terrio zonal-stats}
 and Python's \code{terrio.zonal_stats()} do. By default a pixel belongs to a zone
-when its centre is inside the polygon.
+when its center is inside the polygon.
 }
 \examples{
 r <- tr_raster(matrix(seq_len(16), 4, 4, byrow = TRUE),

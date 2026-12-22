@@ -223,7 +223,7 @@ tr_transform_points <- function(x, src_crs, dst_crs) {
 #'
 #' Computes statistics of a raster over polygon zones, as `terrio zonal-stats`
 #' and Python's `terrio.zonal_stats()` do. By default a pixel belongs to a zone
-#' when its centre is inside the polygon.
+#' when its center is inside the polygon.
 #'
 #' @param x Polygon zones (`terrio_vect`, `sf`, `SpatVector`, 'wk' vector, or WKT/GeoJSON
 #'   string).

@@ -4,14 +4,18 @@
 #
 # Stage an isolated standalone offline R source tarball (`terrio_<version>.tar.gz`)
 # from the monorepo checkout without modifying any tracked repository files.
+# Optional flags:
+#   --out-dir=<dir>    Directory for the built tarball (default: ".")
+#   --stage-dir=<dir>  Persistent external directory for the standalone R package
+#                      (preserves `.git`, `*.Rproj`, `.Rproj.user`, and `cran-comments.md`)
+#   --no-build         Stage only (skip `R CMD build`; useful with `--stage-dir=`)
 
 `%||%` <- function(a, b) if (is.null(a)) b else a
 
 args <- commandArgs(trailingOnly = TRUE)
 out_arg <- grep("^--out-dir=", args, value = TRUE)
-out_dir <- if (length(out_arg)) sub("^--out-dir=", "", out_arg[1L]) else "."
-dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
-out_dir <- normalizePath(out_dir, mustWork = TRUE)
+stage_arg <- grep("^--stage-dir=", args, value = TRUE)
+no_build <- "--no-build" %in% args
 
 r_dir <- if (file.exists("DESCRIPTION") && dir.exists("../crates/terrio")) {
   normalizePath(".", mustWork = TRUE)
@@ -22,12 +26,45 @@ r_dir <- if (file.exists("DESCRIPTION") && dir.exists("../crates/terrio")) {
 }
 repo_root <- normalizePath(file.path(r_dir, ".."), mustWork = TRUE)
 
-stage_root <- tempfile("terrio_vendor_stage_")
-dir.create(stage_root, recursive = TRUE)
-on.exit(unlink(stage_root, recursive = TRUE), add = TRUE)
+if (!no_build) {
+  out_dir <- if (length(out_arg)) sub("^--out-dir=", "", out_arg[1L]) else "."
+  dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+  out_dir <- normalizePath(out_dir, mustWork = TRUE)
+}
 
-stage_pkg <- file.path(stage_root, "terrio")
-dir.create(stage_pkg, recursive = TRUE)
+work_root <- tempfile("terrio_vendor_work_")
+dir.create(work_root, recursive = TRUE)
+on.exit(unlink(work_root, recursive = TRUE), add = TRUE)
+
+if (length(stage_arg)) {
+  stage_raw <- sub("^--stage-dir=", "", stage_arg[1L])
+  if (!nzchar(stage_raw)) {
+    stop("`--stage-dir=` requires a non-empty directory path.", call. = FALSE)
+  }
+  dir.create(stage_raw, recursive = TRUE, showWarnings = FALSE)
+  stage_pkg <- normalizePath(stage_raw, mustWork = TRUE)
+  if (identical(stage_pkg, repo_root) ||
+      identical(stage_pkg, r_dir) ||
+      startsWith(paste0(repo_root, "/"), paste0(stage_pkg, "/")) ||
+      startsWith(paste0(stage_pkg, "/"), paste0(repo_root, "/"))) {
+    stop("`--stage-dir` must point to an external directory outside the `terrio` monorepo checkout.", call. = FALSE)
+  }
+  existing_entries <- list.files(stage_pkg, all.files = TRUE, no.. = TRUE)
+  if (length(existing_entries) && !file.exists(file.path(stage_pkg, "DESCRIPTION"))) {
+    stop("Refusing to overwrite non-empty `--stage-dir` without an existing `DESCRIPTION` file: ", stage_pkg, call. = FALSE)
+  }
+  keep_existing <- c(".git", ".Rproj.user", grep("\\.Rproj$", existing_entries, value = TRUE))
+  if (!file.exists(file.path(r_dir, "cran-comments.md"))) {
+    keep_existing <- c(keep_existing, "cran-comments.md")
+  }
+  to_clean <- setdiff(existing_entries, keep_existing)
+  if (length(to_clean)) {
+    unlink(file.path(stage_pkg, to_clean), recursive = TRUE, force = TRUE)
+  }
+} else {
+  stage_pkg <- file.path(work_root, "terrio")
+  dir.create(stage_pkg, recursive = TRUE)
+}
 
 # Copy clean R package files into staging (excluding build outputs)
 r_entries <- list.files(r_dir, all.files = TRUE, no.. = TRUE)
@@ -55,7 +92,7 @@ unlink(
 stage_rust <- file.path(stage_pkg, "src", "rust")
 stage_engine <- file.path(stage_rust, "engine")
 dir.create(stage_engine, recursive = TRUE)
-pkg_target <- file.path(stage_root, "pkg_target")
+pkg_target <- file.path(work_root, "pkg_target")
 
 pkg_status <- system2(
   "cargo",
@@ -295,20 +332,31 @@ if (tar_status != 0L || !file.exists(archive_path)) {
   stop("Failed to create staged vendor.tar.xz archive.", call. = FALSE)
 }
 
-r_bin <- file.path(R.home("bin"), "R")
-old_wd2 <- setwd(out_dir)
-build_status <- system2(r_bin, c("CMD", "build", "--no-manual", shQuote(stage_pkg)))
-setwd(old_wd2)
-if (build_status != 0L) {
-  stop("R CMD build failed for staged standalone package.", call. = FALSE)
-}
+if (no_build) {
+  message(sprintf(
+    "Staged standalone offline R package directory: %s (vendor.tar.xz = %.2f MiB across %d crates).",
+    stage_pkg,
+    file.info(archive_path)$size / 1024^2,
+    length(entries)
+  ))
+} else {
+  r_bin <- file.path(R.home("bin"), "R")
+  old_wd2 <- setwd(out_dir)
+  build_status <- system2(r_bin, c("CMD", "build", "--no-manual", shQuote(stage_pkg)))
+  setwd(old_wd2)
+  if (build_status != 0L) {
+    stop("R CMD build failed for staged standalone package.", call. = FALSE)
+  }
 
-pkg_ver <- read.dcf(file.path(stage_pkg, "DESCRIPTION"), fields = "Version")[1L, 1L]
-tarball <- file.path(out_dir, sprintf("terrio_%s.tar.gz", pkg_ver))
-message(sprintf(
-  "Built standalone offline source tarball: %s (%.2f MiB; vendor.tar.xz = %.2f MiB across %d crates).",
-  tarball,
-  file.info(tarball)$size / 1024^2,
-  file.info(archive_path)$size / 1024^2,
-  length(entries)
-))
+  pkg_ver <- read.dcf(file.path(stage_pkg, "DESCRIPTION"), fields = "Version")[1L, 1L]
+  tarball <- file.path(out_dir, sprintf("terrio_%s.tar.gz", pkg_ver))
+  stage_note <- if (length(stage_arg)) sprintf("; staged directory: %s", stage_pkg) else ""
+  message(sprintf(
+    "Built standalone offline source tarball: %s (%.2f MiB; vendor.tar.xz = %.2f MiB across %d crates%s).",
+    tarball,
+    file.info(tarball)$size / 1024^2,
+    file.info(archive_path)$size / 1024^2,
+    length(entries),
+    stage_note
+  ))
+}
