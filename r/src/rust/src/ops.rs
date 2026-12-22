@@ -7,7 +7,7 @@
 use savvy::{IntegerSexp, NotAvailableValue, OwnedListSexp, OwnedRealSexp, RealSexp, Sexp, StringSexp, savvy};
 use terrio::{
     DataType, RasterWriteOptions, Window, WindowOptions,
-    crs::{SpatialRef, Transformer},
+    crs::{SpatialRef, TransformOptions, Transformer},
     formats::VectorDriver,
     ops::{
         Resampling,
@@ -22,7 +22,7 @@ use terrio::{
         pixel_info::{IncludeFields, PixelInfo, PixelInfoOptions, Position, PositionCrs, pixel_info, pixel_info_layer},
         raster_clip::{BboxSnap, bbox_window_snapped, vector_bbox_window_snapped},
         rasterize::{Grid, MergeAlg, RasterizeOptions, rasterize, rasterize_on},
-        warp::{Cutline, KernelVersion, Nodata, WarpOptions, warp_lazy, warp_to_path},
+        warp::{AlphaBand, Cutline, KernelVersion, Nodata, WarpOptions, warp_lazy, warp_onto, warp_to_path},
         zonal::{Statistic, ZonalBand, ZonalOptions, ZonalRaster, ZonalSource, ZonalWeight, zonal_stats},
     },
 };
@@ -31,7 +31,31 @@ use crate::adapter::{parse_srs_opt, to_err};
 use crate::rast::TrRast;
 use crate::vect::{TrVect, layer_attributes_to_owned_list};
 
-// Reproject, resample, clip, or align a raster (`warp_to_path` / `warp_lazy`).
+fn parse_alpha_band(s: &str, name: &str) -> savvy::Result<AlphaBand> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return Ok(AlphaBand::Auto);
+    }
+    if trimmed.eq_ignore_ascii_case("none") || trimmed == "0" {
+        return Ok(AlphaBand::None);
+    }
+    if trimmed.eq_ignore_ascii_case("last") {
+        return Ok(AlphaBand::Last);
+    }
+    match trimmed.parse::<usize>() {
+        Ok(b) if b >= 1 => Ok(AlphaBand::Band(b)),
+        _ => Err(savvy::Error::new(format!("`{name}` must be \"auto\", \"none\", \"last\", or a 1-based band index"))),
+    }
+}
+
+fn zip_pairs(keys: StringSexp, vals: StringSexp, name: &str) -> savvy::Result<Vec<(String, String)>> {
+    if keys.len() != vals.len() {
+        return Err(savvy::Error::new(format!("`{name}` keys and values must have the same length")));
+    }
+    Ok(keys.iter().zip(vals.iter()).map(|(k, v)| (k.to_string(), v.to_string())).collect())
+}
+
+// Reproject, resample, clip, or align a raster (`warp_to_path` / `warp_lazy` / `warp_onto`).
 #[savvy]
 #[allow(clippy::too_many_arguments)]
 pub fn tr_warp_impl(
@@ -48,9 +72,17 @@ pub fn tr_warp_impl(
     cutline_all_touched: bool,
     src_nodata: &str,
     dst_nodata: &str,
+    src_alpha: &str,
+    dst_alpha: &str,
     datatype: &str,
     error_threshold: f64,
     overview: &str,
+    kernel_version: &str,
+    grid_invariant: i32,
+    to_keys: StringSexp,
+    to_vals: StringSexp,
+    wo_keys: StringSexp,
+    wo_vals: StringSexp,
     dst: &str,
     format: &str,
     compress: &str,
@@ -59,6 +91,7 @@ pub fn tr_warp_impl(
     co_keys: StringSexp,
     co_vals: StringSexp,
     cutline: Option<&TrVect>,
+    init: Option<&TrRast>,
 ) -> savvy::Result<TrRast> {
     let resampling = Resampling::parse(resampling).map_err(to_err)?;
     let has_dst = !dst.is_empty();
@@ -70,11 +103,28 @@ pub fn tr_warp_impl(
         if !co_keys.is_empty() {
             return Err(savvy::Error::new("creation options do not apply to a VRT output"));
         }
+        if init.is_some() {
+            return Err(savvy::Error::new("`init` is not supported for a VRT output"));
+        }
     }
     if !has_dst && (!format.is_empty() || !compress.is_empty() || tile_size > 0 || bigtiff || !co_keys.is_empty()) {
         return Err(savvy::Error::new("`format`, `compress`, `tile_size`, `bigtiff` and `options` apply when `dst` is given"));
     }
+    if cutline.is_none() && cutline_all_touched {
+        return Err(savvy::Error::new("`cutline_all_touched = TRUE` requires `cutline`"));
+    }
+    if cutline.is_none() && crop_to_cutline {
+        return Err(savvy::Error::new("`crop_to_cutline = TRUE` requires `cutline`"));
+    }
+    // Validate creation/write options before performing any warp work.
+    let wo = if has_dst {
+        Some(write_options(format, compress, tile_size, bigtiff, co_keys, co_vals)?)
+    } else {
+        None
+    };
     let nodata = |s: &str| if s.is_empty() { Ok(Nodata::Auto) } else { Nodata::parse(s).map_err(to_err) };
+    let to_pairs = zip_pairs(to_keys, to_vals, "transformer_options")?;
+    let wo_pairs = zip_pairs(wo_keys, wo_vals, "warp_options")?;
     let mut opts = WarpOptions {
         src_srs: parse_srs_opt(src_crs)?,
         dst_srs: parse_srs_opt(dst_crs)?,
@@ -85,11 +135,31 @@ pub fn tr_warp_impl(
         cutline_all_touched,
         src_nodata: nodata(src_nodata)?,
         dst_nodata: nodata(dst_nodata)?,
+        src_alpha: parse_alpha_band(src_alpha, "src_alpha")?,
+        dst_alpha: parse_alpha_band(dst_alpha, "dst_alpha")?,
         output_type: if datatype.is_empty() { None } else { Some(terrio::ops::parse_data_type(datatype).map_err(to_err)?) },
         error_threshold,
         overview: if overview.is_empty() { OverviewSelection::Auto } else { OverviewSelection::parse(overview).map_err(to_err)? },
+        kernel_version: KernelVersion::parse_or_configured(if kernel_version.is_empty() { None } else { Some(kernel_version) })
+            .map_err(to_err)?,
+        transform_options: TransformOptions::from_options(&to_pairs).map_err(to_err)?,
         ..Default::default()
     };
+    match grid_invariant {
+        -1 => {}
+        0 => opts.grid_invariant = false,
+        1 => opts.grid_invariant = true,
+        _ => return Err(savvy::Error::new("`grid_invariant` must be TRUE, FALSE, or NULL")),
+    }
+    for (k, v) in wo_pairs {
+        match k.to_ascii_uppercase().as_str() {
+            "SOURCE_EXTRA" => {
+                opts.source_extra = Some(v.trim().parse().map_err(|_| savvy::Error::new("SOURCE_EXTRA must be an integer"))?);
+            }
+            "SAMPLE_STEPS" => opts.sample_steps_all = v.eq_ignore_ascii_case("ALL"),
+            _ => {}
+        }
+    }
 
     if let Some(v) = cutline {
         let layer = v.active_layer()?;
@@ -127,19 +197,29 @@ pub fn tr_warp_impl(
         opts.size = Some((sz[0] as usize, sz[1] as usize));
     }
 
-    let wo = if has_dst {
-        let wo = write_options(format, compress, tile_size, bigtiff, co_keys, co_vals)?;
+    if let Some(init_r) = init {
+        let src_ds = r.materialize_dataset()?;
+        let init_ds = init_r.materialize_dataset()?;
+        let ds = warp_onto(&[&src_ds], &opts, &init_ds.raster.data).map_err(to_err)?;
+        if let Some(mut wo) = wo {
+            let lazy = r.to_lazy_handle()?;
+            lazy.keep_source_mask(&mut wo, dst);
+            drop(lazy);
+            terrio::write_raster_dataset(&ds, dst, &wo).map_err(to_err)?;
+            return TrRast::open_path(dst, true);
+        }
+        return Ok(TrRast::from_dataset(ds));
+    }
+
+    if let Some(wo) = wo.as_ref() {
         if let Some(src_path) = r.source_path() {
-            warp_to_path(&[src_path.to_string()], &opts, dst, &wo).map_err(to_err)?;
+            warp_to_path(&[src_path.to_string()], &opts, dst, wo).map_err(to_err)?;
             return TrRast::open_path(dst, true);
         }
         if is_vrt {
             return Err(savvy::Error::new("a VRT output requires a path-backed raster source"));
         }
-        Some(wo)
-    } else {
-        None
-    };
+    }
 
     let mut lazy = r.to_lazy_handle()?;
     let ds = warp_lazy(&mut lazy, &opts).map_err(to_err)?;

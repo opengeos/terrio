@@ -659,3 +659,30 @@ test_that("tr_warp with dst streams path-backed rasters identically to in-memory
   expect_identical(dim(vrt), dim(mem))
   expect_equal(tr_read(vrt), tr_read(mem))
 })
+
+test_that("tr_warp validates options early and exposes kernel_version, grid_invariant, alpha, and cutline guards", {
+  r <- warp_src()
+  # Cutline flags without cutline error loudly.
+  expect_error(tr_warp(r, cutline_all_touched = TRUE), "cutline")
+  expect_error(tr_warp(r, crop_to_cutline = TRUE), "cutline")
+
+  # Invalid write_options fail before warping.
+  expect_error(tr_warp(r, dst = tempfile(fileext = ".tif"), format = "NO_SUCH_FORMAT"), "NO_SUCH_FORMAT|format|unsupported")
+
+  # kernel_version accepts 3.12 and 3.13 and rejects others.
+  w312 <- tr_warp(r, "EPSG:3857", resampling = "bilinear", kernel_version = "3.12")
+  w313 <- tr_warp(r, "EPSG:3857", resampling = "bilinear", kernel_version = "3.13")
+  expect_identical(dim(w312), dim(w313))
+  expect_error(tr_warp(r, kernel_version = "2.0"), "3.12 or 3.13")
+
+  # grid_invariant accepts TRUE, FALSE, and NULL.
+  expect_identical(dim(tr_warp(r, "EPSG:3857", grid_invariant = TRUE)), dim(w313))
+  expect_identical(dim(tr_warp(r, "EPSG:3857", grid_invariant = FALSE)), dim(w313))
+  expect_identical(dim(tr_warp(r, "EPSG:3857", grid_invariant = NULL)), dim(w313))
+
+  # dst_alpha = TRUE appends an alpha band.
+  wa <- tr_warp(r, "EPSG:3857", dst_alpha = TRUE)
+  expect_identical(dim(wa)[3L], 2L)
+  # src_alpha = FALSE disables source alpha handling.
+  expect_identical(dim(tr_warp(wa, "EPSG:3857", src_alpha = FALSE, dst_alpha = FALSE))[3L], 2L)
+})

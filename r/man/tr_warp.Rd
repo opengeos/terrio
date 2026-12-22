@@ -19,9 +19,16 @@ tr_warp(
   ext_crs = NULL,
   src_nodata = NULL,
   dst_nodata = NULL,
+  src_alpha = NULL,
+  dst_alpha = NULL,
   datatype = NULL,
   error_threshold = 0.125,
   overview = NULL,
+  kernel_version = NULL,
+  grid_invariant = NULL,
+  transformer_options = NULL,
+  warp_options = NULL,
+  init = NULL,
   dst = NULL,
   format = NULL,
   compress = NULL,
@@ -55,9 +62,6 @@ used.}
 \item{target_aligned_pixels}{Logical; round the output extent to multiples of
 \code{res}.}
 
-\item{cutline_all_touched}{Logical; include every pixel touched by the
-cutline polygon, as \verb{gdalwarp -wo CUTLINE_ALL_TOUCHED=TRUE}.}
-
 \item{src_crs}{Optional source CRS. It replaces the CRS \code{x} declares, as
 \code{gdalwarp -s_srs} does.}
 
@@ -68,12 +72,25 @@ cutline polygon, as \verb{gdalwarp -wo CUTLINE_ALL_TOUCHED=TRUE}.}
 \item{crop_to_cutline}{Logical; crop the output extent to the cutline, as
 \code{gdalwarp -crop_to_cutline} does. Needs \code{cutline}.}
 
+\item{cutline_all_touched}{Logical; include every pixel touched by the
+cutline polygon, as \verb{gdalwarp -wo CUTLINE_ALL_TOUCHED=TRUE}.}
+
 \item{ext_crs}{Optional CRS of \code{ext}, as \code{gdalwarp -te_srs} (default: the
 destination CRS).}
 
 \item{src_nodata, dst_nodata}{Source and output nodata: a number (one per
 band, or one for all) or \code{"none"}, as \code{gdalwarp -srcnodata} and
 \code{-dstnodata}. By default the source's declared nodata is used for both.}
+
+\item{src_alpha}{Source alpha band handling: \code{NULL} or \code{"auto"} (default,
+uses the last band when tagged \code{"Alpha"}), \code{FALSE} / \code{0} / \code{"none"}
+(disable), \code{TRUE} / \code{"last"} (force last band as alpha), or a 1-based band
+index.}
+
+\item{dst_alpha}{Destination alpha band handling: \code{NULL} or \code{"auto"}
+(default, mirrors a tagged source alpha band), \code{FALSE} / \code{0} / \code{"none"}
+(disable), \code{TRUE} / \code{"last"} (write/append an output alpha band), or a
+1-based band index.}
 
 \item{datatype}{Output data type name (e.g. \code{"Float32"}), as \code{gdalwarp -ot}.}
 
@@ -83,8 +100,26 @@ transformer, as \code{gdalwarp -et} (default \code{0.125}; \code{0} is exact).}
 \item{overview}{Source overview selection, as \code{gdalwarp -ovr}: \code{"AUTO"}
 (default), \code{"AUTO-n"}, \code{"NONE"} or a zero-based level.}
 
+\item{kernel_version}{Optional GDAL resampling release to reproduce
+(\code{"3.12"} or \code{"3.13"}); \code{NULL} uses the configured \code{TERRIO_GDAL_COMPAT}
+option, else \code{"3.13"}.}
+
+\item{grid_invariant}{Optional logical; \code{TRUE} keeps warped values
+independent of tiling/windows, \code{FALSE} selects GDAL's chunk-dependent
+sampling, and \code{NULL} (default) follows \code{TERRIO_WARP_GRID} / core default.}
+
+\item{transformer_options}{Optional named list or named character vector of
+transformer options (matching \code{gdalwarp -to}).}
+
+\item{warp_options}{Optional named list or named character vector of warp
+options (matching \code{gdalwarp -wo}: \code{SOURCE_EXTRA}, \code{SAMPLE_STEPS}).}
+
+\item{init}{Optional \code{terrio_rast} holding initial values for the output
+grid; pixels no valid source pixel reaches keep those values.}
+
 \item{dst}{Optional output path. The result is written there and \code{tr_warp()}
-returns it opened lazily. A VRT output is not supported.}
+returns it opened lazily. Warped VRT output (\code{.vrt} or \code{format = "VRT"})
+is supported for single-source path-backed rasters.}
 
 \item{format}{Output format name for \code{dst} (e.g. \code{"GTiff"}, \code{"COG"});
 default from the file extension.}
