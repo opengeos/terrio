@@ -310,36 +310,43 @@ def main():
         else:
             g, t_img = read(wref), read(wout)
             if g['size'] == (2160, 2160, 1) and t_img['size'] == (2160, 2161, 1):
-                import numpy as np
                 meta_issues = []
-                if g['crs'] != t_img['crs']:
+                if not g['srs'].IsSame(t_img['srs']):
                     meta_issues.append('CRS differs')
                 if g['dtype'] != t_img['dtype']:
                     meta_issues.append(f'dtype GDAL {g["dtype"]} terrio {t_img["dtype"]}')
-                if g['nodata'] != t_img['nodata']:
+                if not same_nodata(g['nodata'], t_img['nodata']):
                     meta_issues.append(f'nodata GDAL {g["nodata"]} terrio {t_img["nodata"]}')
                 if g['flags'] != t_img['flags']:
                     meta_issues.append(f'mask flags GDAL {g["flags"]} terrio {t_img["flags"]}')
-                if not np.allclose((g['gt'][1], g['gt'][5]), (t_img['gt'][1], t_img['gt'][5]), rtol=0, atol=1e-12):
-                    meta_issues.append('pixel size differs')
+                if not np.allclose(
+                    (g['gt'][0], g['gt'][1], g['gt'][2], g['gt'][4], g['gt'][5]),
+                    (t_img['gt'][0], t_img['gt'][1], t_img['gt'][2], t_img['gt'][4], t_img['gt'][5]),
+                    rtol=0, atol=1e-12,
+                ):
+                    meta_issues.append(f'geotransform differs (GDAL {g["gt"]} terrio {t_img["gt"]})')
                 if meta_issues:
                     results.append(dict(name='DEM warp sparse cross-CRS cutline', status='differs', detail='; '.join(meta_issues)))
                 else:
-                    row_off = round((t_img['gt'][3] - g['gt'][3]) / abs(g['gt'][5]))
-                    overlap = t_img['data'][:, row_off:row_off + g['size'][1], :] if row_off in (0, 1) else None
+                    row_off_f = (t_img['gt'][3] - g['gt'][3]) / abs(g['gt'][5])
+                    row_off = round(row_off_f)
+                    overlap = t_img['data'][:, row_off:row_off + g['size'][1], :] if row_off in (0, 1) and abs(row_off_f - row_off) < 1e-6 else None
+                    overlap_mask = t_img['mask'][:, row_off:row_off + g['size'][1], :] if overlap is not None else None
                     if overlap is None or overlap.shape != g['data'].shape:
                         results.append(dict(
                             name='DEM warp sparse cross-CRS cutline',
                             status='differs',
-                            detail=f'unexpected row offset {row_off} for GDAL gt {g["gt"]} vs terrio gt {t_img["gt"]}'))
+                            detail=f'unexpected row offset {row_off_f} for GDAL gt {g["gt"]} vs terrio gt {t_img["gt"]}'))
                     else:
-                        bad = int(np.count_nonzero(overlap != g['data']))
+                        bad_px = int(np.count_nonzero(~np.isclose(overlap, g['data'], rtol=0, atol=0, equal_nan=True)))
+                        bad_mask = int(np.count_nonzero(overlap_mask != g['mask']))
                         results.append(dict(
                             name='DEM warp sparse cross-CRS cutline',
-                            status='not compared' if bad == 0 else 'differs',
+                            status='not compared' if (bad_px == 0 and bad_mask == 0) else 'differs',
                             detail=(f'known difference: 1-row extent difference from curved Albers EPSG:5070 -> EPSG:4269 '
                                     f'densified edge in cutline_extent; size GDAL (2160, 2160, 1) terrio (2160, 2161, 1); '
-                                    f'overlap differs in {bad} pixels (CRS, dtype, nodata, mask flags, pixel size match)')))
+                                    f'overlap differs in {bad_px} pixels and {bad_mask} mask pixels '
+                                    f'(CRS, dtype, nodata, mask flags, X origin, rotation, pixel size match)')))
             else:
                 wstatus, wdetail = compare(wref, wout)
                 results.append(dict(name='DEM warp sparse cross-CRS cutline', status=wstatus, detail=wdetail))

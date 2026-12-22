@@ -3687,8 +3687,8 @@ fn rasterize_polygons_window(polys: &[Vec<Vec<(f64, f64)>>], window: crate::Wind
                 if pair.len() < 2 {
                     break;
                 }
-                let c0 = ((pair[0] - oxf + 0.5).floor().max(0.0)) as usize;
-                let c1 = ((pair[1] - oxf + 0.5).floor().max(0.0) as usize).min(w);
+                let c0 = ((pair[0] + 0.5).floor().max(oxf) as usize).saturating_sub(ox);
+                let c1 = ((pair[1] + 0.5).floor().max(oxf) as usize).saturating_sub(ox).min(w);
                 for col in c0..c1 {
                     mask[row * w + col] = true;
                 }
