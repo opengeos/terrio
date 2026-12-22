@@ -977,13 +977,8 @@ mod tests {
     }
 
     #[test]
-    fn fallback_methods_require_the_feature() {
-        let result = from_proj("+proj=hammer +ellps=WGS84 +units=m");
-        if cfg!(feature = "wbprojection-fallback") {
-            let w = result.unwrap();
-            assert!(w.contains("PROJECTION[\"custom_proj4\"]") && w.contains("+proj=hammer +ellps=WGS84 +units=m +wktext +no_defs"), "{w}");
-        } else {
-            assert!(result.is_none());
-        }
+    fn methods_without_a_wkt1_name_are_written_as_their_proj_string() {
+        let w = from_proj("+proj=hammer +ellps=WGS84 +units=m").unwrap();
+        assert!(w.contains("PROJECTION[\"custom_proj4\"]") && w.contains("+proj=hammer +ellps=WGS84 +units=m +wktext +no_defs"), "{w}");
     }
 }
