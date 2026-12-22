@@ -39,7 +39,7 @@ pub fn run(a: Args) -> terrio::Result<()> {
     if a.output.is_none() && !a.equalize {
         return Err(terrio::Error::InvalidArgument("give an output, or --equalize to write lookup tables".into()));
     }
-    if a.output.is_none() && a.config.as_ref().is_some_and(|config| same_file(&a.input, config)) {
+    if a.output.is_none() && a.config.as_ref().is_some_and(|config| terrio::ops::same_file(&a.input, config)) {
         return Err(terrio::Error::InvalidArgument("the config output must not be the input".into()));
     }
     if a.output.is_some() && a.equalize && a.config.is_some() {

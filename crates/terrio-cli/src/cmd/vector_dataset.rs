@@ -277,7 +277,7 @@ pub fn export_schema(a: ExportSchemaArgs) -> Result<()> {
     let json = schema.to_json();
     match a.output {
         Some(path) => {
-            if path == a.input || super::rasterout::same_file(&path, &a.input) {
+            if path == a.input || terrio::ops::same_file(&path, &a.input) {
                 return Err(Error::InvalidArgument("the output would overwrite the input".into()));
             }
             existing_output(&path, a.overwrite)?;
