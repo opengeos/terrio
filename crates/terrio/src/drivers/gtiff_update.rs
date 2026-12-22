@@ -708,7 +708,7 @@ pub(crate) fn stage_replace<T>(path: &Path, write: impl FnOnce(&mut std::fs::Fil
     let mut file = std::fs::OpenOptions::new().read(true).write(true).truncate(true).open(&tmp.path)?;
     let out = write(&mut file)?;
     if let Some(permissions) = permissions {
-        file.set_permissions(permissions)?;
+        crate::vsi::keep_permissions(&file, permissions)?;
     }
     file.sync_all()?;
     drop(file);
