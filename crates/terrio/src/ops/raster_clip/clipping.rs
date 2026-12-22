@@ -217,7 +217,9 @@ impl Plan {
         if rect && !o.add_alpha {
             src_env = bounds_in(env, &from, &ds_crs)?;
         } else if !from.is_unknown() && !ds_crs.is_unknown() && !from.same_as(&ds_crs) {
-            // The envelope from the transformed vertices, as GDAL takes it.
+            // The envelope from the transformed vertices, as GDAL takes it. A rectangle with `add_alpha`
+            // comes here too, so its edges are not densified as on the rectangle path; the follow-up
+            // that densifies warp cutlines revisits it.
             let t = Transformer::new(&from, &ds_crs)?;
             let mut pts: Vec<(f64, f64)> = polygons.iter().flatten().flatten().copied().collect();
             t.transform_slice(&mut pts)?;
