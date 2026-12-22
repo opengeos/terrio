@@ -25,7 +25,8 @@ leave nodata outside the convex hull of the valid pixels.}
 \item{mask}{Optional \code{terrio_rast} of the size of \code{x}, or a path, matrix or
 other input of \code{\link[=tr_raster]{tr_raster()}}, whose first band is zero (\code{FALSE} in a matrix)
 at the pixels to fill and nonzero at the valid ones. It replaces the nodata
-value and the mask of \code{x}, which are used by default.}
+value and the mask of the file \code{x} reads, which are used by default. A raster
+opened with \code{lazy = FALSE} does not keep the file's mask.}
 
 \item{nan_missing}{Logical; also fill \code{NaN} pixels, whatever \code{mask} and the
 nodata value say. Otherwise a \code{NaN} that is not the nodata value counts as
@@ -44,7 +45,8 @@ Python's \code{terrio.interpolate_na()} do.
 \details{
 Distances are in the raster's coordinates, so pixels that are not square are
 taken into account. Rotated rasters are supported; sheared ones and complex
-bands are not. Only the band to fill is read from a lazy \code{x}.
+bands are not. From a lazy \code{x}, only the band to fill and, without \code{mask}, the
+file's mask are read.
 }
 \examples{
 m <- outer(1:5, 1:5, function(i, j) 10 * i + j)

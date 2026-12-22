@@ -39,12 +39,13 @@ test_that("tr_interpolate_na takes the nearest pixel in map units, and keeps the
 test_that("tr_interpolate_na fills the chosen band of lazy and eager rasters alike", {
   path <- tempfile(fileext = ".tif")
   on.exit(unlink(path))
-  tr_write(tr_raster(array(c(plane * 0, holed), c(7, 8, 2)), ext = wide, crs = "EPSG:32631"), path)
+  tr_write(tr_raster(array(c(plane * 0, holed), c(7, 8, 2)), ext = wide, crs = "EPSG:32631", names = c("zero", "elev")), path)
   expected <- tr_read(tr_interpolate_na(tr_raster(holed, ext = wide), "linear"))
   for (x in list(path, tr_raster(path), tr_raster(path, lazy = FALSE))) {
     out <- tr_interpolate_na(x, "linear", band = 2)
     expect_identical(dim(out), c(7L, 8L, 1L))
     expect_equal(c(tr_read(out)), c(expected))
+    expect_identical(names(out), "elev")
   }
   expect_error(tr_interpolate_na(path, band = 3), "band")
   expect_error(tr_interpolate_na(tr_raster(path, lazy = FALSE), band = 3), "band")
@@ -72,7 +73,11 @@ test_that("tr_interpolate_na uses the mask of a file by default", {
   tr_write(tr_raster(ifelse(values == 0, 0, 255), ext = wide, datatype = "uint8"), msk)
   file.rename(msk, paste0(path, ".msk"))
   expect_equal(unname(as.matrix(tr_interpolate_na(path, "linear"))), plane, tolerance = 1e-9)
-  # A mask given instead replaces it.
+  # An eager raster has lost the mask, as `tr_read()` of it shows, but takes one given.
+  eager <- tr_raster(path, lazy = FALSE)
+  expect_identical(unname(as.matrix(tr_interpolate_na(eager))), values)
+  expect_equal(unname(as.matrix(tr_interpolate_na(eager, "linear", mask = values != 0))), plane, tolerance = 1e-9)
+  # A mask given instead replaces the file's.
   expect_identical(unname(as.matrix(tr_interpolate_na(path, mask = matrix(1, 7, 8)))), values)
 })
 

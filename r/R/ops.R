@@ -379,7 +379,8 @@ tr_dem <- function(
 #'
 #' Distances are in the raster's coordinates, so pixels that are not square are
 #' taken into account. Rotated rasters are supported; sheared ones and complex
-#' bands are not. Only the band to fill is read from a lazy `x`.
+#' bands are not. From a lazy `x`, only the band to fill and, without `mask`, the
+#' file's mask are read.
 #'
 #' @param x A `terrio_rast` or raster file path / URL.
 #' @param method Interpolation method: `"nearest"` (default), which keeps the
@@ -390,7 +391,8 @@ tr_dem <- function(
 #' @param mask Optional `terrio_rast` of the size of `x`, or a path, matrix or
 #'   other input of [tr_raster()], whose first band is zero (`FALSE` in a matrix)
 #'   at the pixels to fill and nonzero at the valid ones. It replaces the nodata
-#'   value and the mask of `x`, which are used by default.
+#'   value and the mask of the file `x` reads, which are used by default. A raster
+#'   opened with `lazy = FALSE` does not keep the file's mask.
 #' @param nan_missing Logical; also fill `NaN` pixels, whatever `mask` and the
 #'   nodata value say. Otherwise a `NaN` that is not the nodata value counts as
 #'   valid, and spreads to the pixels filled from it. The `NA` and `NaN` of a

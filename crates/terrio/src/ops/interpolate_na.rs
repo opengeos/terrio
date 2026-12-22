@@ -148,7 +148,7 @@ pub fn interpolate_na(ds: &RasterDataset, o: &InterpolateNaOptions<'_>) -> Resul
     Ok(described_band(ds, o.band, RasterData::F64(values)))
 }
 
-/// [`single_band`], with what gives the values of the band (from 1) their meaning.
+/// [`single_band`], with the description, unit, scale and offset of the band (from 1).
 fn described_band(ds: &RasterDataset, band: usize, data: RasterData) -> RasterDataset {
     let mut out = single_band(ds, band, data);
     if let Some(m) = ds.band_metadata.get(band - 1) {
