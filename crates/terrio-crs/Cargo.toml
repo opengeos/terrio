@@ -35,7 +35,7 @@ default = []
 # Zstandard TIFF grids, with the zstd C library (off by default: the crate is otherwise pure Rust).
 # PROJ's grids are DEFLATE-compressed.
 libzstd = ["tiff/zstd"]
-# Additional projection methods and legacy identification through wbprojection.
+# Legacy identification and WKT reading through wbprojection.
 wbprojection-fallback = ["dep:wbprojection"]
 # A transport supplied by an embedding application; no networking dependency.
 grid-transport = ["dep:tempfile"]

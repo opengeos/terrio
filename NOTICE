@@ -360,6 +360,7 @@ Terrio files derived from PROJ source files (each file's header names them):
   crates/terrio-crs/src/projections.rs
   crates/terrio-crs/src/projections/perspective.rs
   crates/terrio-crs/src/projections/polyhedral.rs
+  crates/terrio-crs/src/projections/spherical.rs
   crates/terrio-crs/src/proj_write.rs
   crates/terrio-crs/src/rotation.rs
   crates/terrio-crs/src/route.rs
@@ -393,6 +394,7 @@ The copyright notices of those source files:
   Copyright (c) 2025 Javier Jimenez Shaw
   Copyright (c) 2026 Weston James Renoud
   Copyright (c) 1995, Gerald Evenden
+  Copyright (c) 2016, Kristian Evers
   Copyright (c) 2003   Gerald I. Evenden
   Changes to handle +over are: Copyright 2011-2014 Morelli Informatik
   Copyright (c) 2003, 2006   Gerald I. Evenden
@@ -1641,6 +1643,18 @@ crates/terrio/src/drivers/vector/esripbf.rs reads the format that Esri's Feature
 No code is copied from it.
 
   Copyright 2021 Esri
+
+Licensed under the Apache License, Version 2.0, reproduced at the end of this file.
+
+-------------------------------------------------------------------------------
+Patterson cylindrical projection (through PROJ)
+-------------------------------------------------------------------------------
+
+`patterson` in crates/terrio-crs/src/projections/spherical.rs is translated from PROJ 9.9.0's
+src/projections/patterson.cpp, derived from the Java Map Projection Library
+(https://github.com/OSUCartography/JMapProjLib).
+
+  Copyright (c) 2014 Bojan Savric
 
 Licensed under the Apache License, Version 2.0, reproduced at the end of this file.
 

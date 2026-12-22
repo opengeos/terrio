@@ -3043,7 +3043,7 @@ impl ShpSink {
         dbf.write_all(&enc.dbf_header(0))?;
         std::fs::write(base.with_extension("cpg"), "UTF-8")?;
         let prj_path = base.with_extension("prj");
-        let prj = crate::drivers::vector::output_wkt(layer);
+        let prj = shapefile::prj_wkt(layer);
         let has_prj = prj.is_some();
         match prj {
             Some(wkt) => std::fs::write(prj_path, wkt)?,

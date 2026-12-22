@@ -46,71 +46,8 @@ const UNSUPPORTED: &[&str] = &[
     "wag7",
 ];
 
-/// Methods supplied by the optional fallback in the 117-method conformance inventory.
-const FALLBACK_ONLY: &[&str] = &[
-    "aitoff",
-    "collg",
-    "crast",
-    "eck1",
-    "eck2",
-    "eck3",
-    "eck5",
-    "eck6",
-    "euler",
-    "fahey",
-    "fouc",
-    "hammer",
-    "hatano",
-    "kav5",
-    "kav7",
-    "lagrng",
-    "loxim",
-    "mbt_s",
-    "mbtfpp",
-    "mbtfpq",
-    "murd1",
-    "murd3",
-    "natearth2",
-    "nell",
-    "nell_h",
-    "patterson",
-    "putp1",
-    "putp2",
-    "putp3",
-    "putp3p",
-    "putp5",
-    "putp5p",
-    "putp6",
-    "putp6p",
-    "qua_aut",
-    "tcea",
-    "times",
-    "tobmerc",
-    "tpeqd",
-    "vitk1",
-    "wag1",
-    "wag2",
-    "wag3",
-    "wag6",
-];
-
 fn unsupported(name: &str) -> bool {
-    UNSUPPORTED.contains(&name) || (!cfg!(feature = "wbprojection-fallback") && FALLBACK_ONLY.contains(&name))
-}
-
-#[test]
-fn optional_fallback_has_an_explicit_public_boundary() {
-    let definition = "+proj=hammer +R=6371000 +units=m";
-    let parsed = SpatialRef::from_proj4(definition);
-    #[cfg(feature = "wbprojection-fallback")]
-    {
-        let geographic = SpatialRef::from_proj4("+proj=longlat +R=6371000").unwrap();
-        let transform = Transformer::new(&geographic, &parsed.unwrap()).unwrap();
-        let (x, y) = transform.transform(20.0, 30.0).unwrap();
-        assert!(x.is_finite() && y.is_finite());
-    }
-    #[cfg(not(feature = "wbprojection-fallback"))]
-    assert!(parsed.unwrap_err().to_string().contains("wbprojection-fallback"));
+    UNSUPPORTED.contains(&name)
 }
 
 /// PROJ strings terrio transforms differently from PROJ, on both figures: `(projection, why)`.
@@ -328,9 +265,6 @@ fn proj_methods_keep_the_crs_figure_and_units() {
     let all = cases();
     let template = all.iter().find(|c| c.name == "hammer" && c.earth == "wgs84").unwrap();
     for name in ["moll", "hammer"] {
-        if name == "hammer" && !cfg!(feature = "wbprojection-fallback") {
-            continue;
-        }
         let case = all.iter().find(|c| c.name == name && c.earth == "wgs84").unwrap();
         let method = format!("METHOD[\"PROJ {name}\"]");
         let wkt = template.encodings["wkt2"].replace("METHOD[\"PROJ hammer\"]", &method);

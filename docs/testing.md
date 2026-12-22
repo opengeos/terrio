@@ -1721,7 +1721,7 @@ change:
 | `cargo publish --dry-run` (`API docs and packaging` in `ci.yml`) | Label `ci:packaging` or `ci:all`, or changes to manifests, `LICENSE*`, `NOTICE` or `README.md` | 03:00 UTC (`ci.yml`) |
 | macOS and Windows (`ci-platforms.yml`) | Label `ci:macos`, `ci:windows` or `ci:all` | 04:00 UTC |
 | `npm package`, `HEC-RAS corpus`, `point clouds and conformance vs GDAL` (`ci-extended.yml`) | Label `ci:npm`, `ci:hecras`, `ci:conformance` (or `ci:conformance-subset` for changed-file suites only) or `ci:all` | 05:00 UTC |
-| Instruction-count benchmarks (`bench.yml`) | Label `ci:bench` or `ci:all` (when Rust sources/manifests change) | 06:00 UTC |
+| Instruction-count benchmarks (`bench.yml`) | Label `ci:bench` or `ci:all` (when Rust sources/manifests change) | 06:00 UTC, recorded in the [benchmark history](#benchmark-history-on-main) (`history` job) |
 | Docs & `terrio.dev/web` (`docs.yml`) | Changes to `docs/`, `lite/`, `web/`, `ROADMAP.md`, `zensical.toml` (also on `push` to `main` for those paths) | 06:30 UTC |
 
 For `ci-extended.yml`, `ci-platforms.yml`, and `bench.yml`, adding a `ci:*` label starts its jobs
@@ -1763,9 +1763,14 @@ slope and hillshade, a DEFLATE + floating-point-predictor GeoTIFF read, and zona
 1024 polygons, each on 1 M synthetic pixels. `crates/terrio-cli/benches/cases.txt`: terrio
 commands run in-process on 512 x 512 synthetic rasters and 1024 synthetic polygons
 (`cli <case>` in the comment): reprojection, terrain, raster analysis, GeoTIFF decoding and
-encoding in each compression, COG, Zarr and netCDF, vector conversions and geometry operations. A
-case is one line, `<name> <terrio arguments>`, whose placeholders (`{dem}`, `{classes_lzw}`,
-`{zones_fgb}`, `{out}`...) `crates/terrio-cli/benches/commands.rs` documents. CPU is the
+encoding in each compression, COG, Zarr and netCDF, vector conversions and geometry operations,
+and a matrix of `matrix_*` cells over the input axes (UInt16 with 4 bands and nodata, Int16, COG
+windows and overviews, Blosc and rechunked Zarr, Zarr overviews at 2048 px, warp options, mosaics
+and VRTs, integer calc), so that a speed-up falls into a cell instead of needing a case of its own.
+A case is one line, `<name> <terrio arguments>`, whose placeholders (`{dem}`, `{classes_lzw}`,
+`{s2@2048}`, `{zones_fgb}`, `{out}`...) `crates/terrio-cli/benches/commands.rs` documents; a line
+`input <name> <terrio arguments>` makes an input with a command, uncounted, and words
+`KEY=VALUE` before a case's command set its environment. CPU is the
 instructions executed and speed the estimated
 cycles (instructions plus cache and RAM misses), both from Callgrind; memory is the peak heap of the
 operation, the most heap memory it holds at once beyond its input, its output included (a counting
@@ -1786,7 +1791,7 @@ EPSG table, starts the thread pool and fills caches), with one worker thread. To
 locally, install `valgrind` and the runner of the `gungraun` dev-dependency's version:
 
 ```sh
-cargo install gungraun-runner --version 0.20.0 --locked
+cargo install gungraun-runner --version 0.20.1 --locked
 cargo bench -p terrio --bench instructions -- --save-baseline=main   # on main
 cargo bench -p terrio --bench instructions -- --baseline=main        # on the branch
 cargo bench -p terrio-cli --bench commands                           # the commands, likewise
@@ -1794,6 +1799,73 @@ cargo bench -p terrio-cli --bench commands                           # the comma
 
 Instructions are not time: memory stalls, SIMD width and contention are not counted. Confirm a
 flagged change with a timing on real data before acting on it.
+
+## Benchmark history on main
+
+The daily `bench` run on main also keeps its results, so main can be compared with an earlier
+main, not only a pull request with its base. Its `history` job, which alone holds `contents: write`
+and `issues: write` and runs only on the schedule or by hand on main, runs
+`scripts/bench_history.py`:
+
+- **Record.** It turns the run's JSON into one record per commit, `runs/<sha>-<environment>.json`
+  on the orphan `bench-data` branch: the commit, its committer date, its position on main's
+  first-parent history, `git describe --tags` and its latest release tag, the run's date and link,
+  the environment, and each benchmark's instructions, estimated cycles and peak heap. It then
+  rebuilds `history.json`, every record in the order of main's first-parent history, with the
+  release tags. A commit already recorded in that environment keeps its first record.
+- **Environment.** The Rust toolchain (`rustc -V`), the gungraun and Valgrind versions, the
+  architecture, and the CPU flags run-time dispatch reads (AVX2, BMI2, FMA, ERMS...; AVX-512 is
+  left out, as Valgrind hides it). Any of these changes the counts without the code changing. The
+  CPU vendor and model are recorded and shown, but runners of one feature set count alike, since
+  Callgrind simulates fixed caches (an Intel Xeon 6973P-C and an AMD EPYC 9V74 matched on 64 of 66
+  benchmarks within 3%). A comparison of runs on different machine models (on the page, in the
+  issue and on a pull request) says so: the metrics can be noisier.
+- **Check.** It compares the run with the latest earlier run of main **in the same
+  environment**, at 2% for instructions, 5% for estimated cycles and 5% and 64 KiB for peak heap
+  (`--threshold`, `--cycles-threshold`, `--memory-threshold`, `--memory-floor`): counts repeat
+  within 0.01%, 0.1% and exactly, but a change elsewhere can move the code's layout and the
+  simulated cache misses by 1 to 2%, and a small heap change is rarely worth an issue. A step across an environment change is reported as one, with what moved, and is not a
+  regression. The job summary also lists what moved since the latest release: from the first run
+  of the environment after the tag.
+- **Issue.** Regressions go to one open issue labelled `perf-regression`, "Performance
+  regressions on main": a section per commit range, with a compare link and a line to check per
+  benchmark that got worse (`- [ ] cli clip: CPU +4.8%, speed +6.4%, memory +29%`). Check a line
+  once it is inspected: fixed, accepted, or not a real regression. Each new range also comes as a
+  comment with the full table, which notifies the issue's watchers. A hidden marker,
+  `<!-- terrio-bench-item: <first old> <first new> <old> <new> -->`, keeps a range from being added
+  twice, in an open or closed tracker; the job edits only
+  its own lines and re-reads the body just before writing it, so ticks and notes stay. Once the
+  tracker is closed, or near GitHub's limit of 65,536 characters for a body, the next regression
+  opens a new one.
+- **Bisection.** Run the workflow on main (`Run workflow`) with `ref` set to a commit of main's
+  first-parent history in a range of the tracker (7 to 40 hex digits): it benchmarks and records
+  that commit and narrows each range that holds it and still has a line to check, on the
+  benchmarks still to check (a ticked one no longer counts), with a comment
+  on the tracker: the range narrowed to the
+  side where the regressed measures changed, and the next commit to try. About log2(n) runs find
+  the commit among n. When measures moved at different commits (two steps), the range keeps the
+  first and the comment names the range of the later one, to bisect separately. The commit must be in the environment of the range's ends; when the runner's
+  differs, run the ends again with `ref` first.
+
+The [benchmark history dashboard](bench/index.html) reads `history.json` in three views: a list of
+the benchmarks with their CPU, speed and memory change since a release and the commits of their
+steps (worst first, with a benchmark's charts on a click), a heatmap of benchmarks by runs with the
+number of benchmarks each run made worse, and one chart of every benchmark with the movers in
+colour. Filters choose regressions, improvements, benchmarks that regressed then recovered, a
+release, an area or a name. A step compares a run with the previous run of its environment, as
+`check`; the change over a range is carried across an environment change only through a commit
+recorded in both, and otherwise starts again at 0. The dashboard reads
+`raw.githubusercontent.com/<repo>/bench-data/history.json`, another repository's with
+`?repo=<owner>/<name>` or any file with `?data=<url>`. To try it on a fork, enable the scheduled
+workflows in the fork's Actions tab (GitHub disables them on forks), or run `bench` by hand on main.
+
+```sh
+# Record a run and compare it, as the history job does (bench-data checked out at ../bench-data):
+cargo bench -p terrio --bench instructions -- --output-format=json > main.json
+python3 scripts/bench_history.py record main.json --sha "$(git rev-parse HEAD)" --data ../bench-data
+python3 scripts/bench_history.py check --sha "$(git rev-parse HEAD)" --data ../bench-data
+python -m pytest scripts/tests/test_bench_history.py
+```
 
 ## Native thread budget
 

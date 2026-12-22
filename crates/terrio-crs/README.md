@@ -31,20 +31,18 @@ assert_eq!(found[0].authority_code(), "EPSG:3577");
 ## Features and supported scope
 
 The default configuration works offline and uses the native projection engine.
-In the checked-in 117-method PROJ conformance inventory it supports 45 methods,
-including Eckert IV and Natural Earth; `wbprojection-fallback` adds 44 methods,
-including Hammer, Aitoff and the other Eckerts.
+In the checked-in 117-method PROJ conformance inventory it supports 89 methods.
 The inventory is a test corpus, not an exhaustive list of EPSG CRSs. The remaining
 28 methods are explicitly refused. Known Krovak inverse differences off Bessel's
 ellipsoid are recorded in the conformance tests.
 
 | Feature | Default | Effect |
 | --- | --- | --- |
-| `wbprojection-fallback` | Off | Additional projection methods and legacy identification/WKT fallback |
+| `wbprojection-fallback` | Off | Legacy identification/WKT fallback |
 | `grid-transport` | Off | Host-provided seekable grid transport, without an HTTP dependency |
 | `libzstd` | Off | Zstandard TIFF grids, with the zstd C library |
 
-Terrio enables `wbprojection-fallback` through its `crs-fallback` feature (on by default) to retain its existing projection coverage.
+Terrio enables `wbprojection-fallback` through its `crs-fallback` feature (on by default).
 A method requiring the feature returns an error naming the feature when it is
 disabled. Canonical authority references, including versioned EPSG URNs/URLs, use the same
 parser in both configurations. Permissive legacy authority fragments remain a

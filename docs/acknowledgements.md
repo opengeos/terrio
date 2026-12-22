@@ -90,6 +90,9 @@ coordinates and point clouds with theirs.
   ellipsoidal gnomonic, as PROJ's, uses Charles Karney's geodesic algorithms, from
   [`geographiclib-rs`](https://crates.io/crates/geographiclib-rs) (MIT licence), a port of
   [GeographicLib](https://geographiclib.sourceforge.io).
+- The Patterson cylindrical projection (`crates/terrio-crs/src/projections/spherical.rs`) is ported
+  from PROJ 9.9.0's, which derives from Bojan Šavrič's in the
+  [Java Map Projection Library](https://github.com/OSUCartography/JMapProjLib) (Apache-2.0).
 - ISEA (`crates/terrio-crs/src/projections/polyhedral.rs`) is ported from PROJ 9.9.0's polyhedral
   Snyder equal-area projections by Felix Palmer, which derive from
   [A5](https://github.com/felixpalmer/a5) (Apache-2.0) and, for Snyder's triangle mapping, from
