@@ -3785,8 +3785,11 @@ impl LazyRaster {
             Inner::Memory(ds) => Arc::unwrap_or_clone(ds),
             _ => {
                 let mut ds = self.read()?;
-                // A window read leaves out the items that describe the whole raster.
+                // A window read leaves out the items and named domains that describe the whole raster.
                 ds.raster.metadata = self.metadata();
+                if let Inner::Tiff(t) = &self.inner {
+                    ds.metadata_domains.extend(t.tags.metadata_domains.iter().cloned());
+                }
                 ds
             }
         };
@@ -7410,6 +7413,24 @@ mod tests {
         assert_eq!(part.read_mask(Window::full(20, 10), None).unwrap(), lazy.read_mask(window, None).unwrap());
         assert_eq!(values(&part.read().unwrap()), values(&lazy.read_window(window, &WindowOptions::default()).unwrap()));
         assert!(!LazyRaster::from(eager).into_memory().unwrap().has_mask());
+
+        // Named dataset and band metadata domains from a PAM sidecar survive `into_memory()` and `open_whole()`.
+        let dir = tempfile::tempdir().unwrap();
+        let dom_path = dir.path().join("domains.tif");
+        let dom_str = dom_path.to_str().unwrap();
+        std::fs::copy(path, &dom_path).unwrap();
+        std::fs::write(
+            format!("{dom_str}.aux.xml"),
+            r#"<PAMDataset><Metadata domain="DOM"><MDI key="DK">dv</MDI></Metadata><PAMRasterBand band="1"><Metadata domain="BDOM"><MDI key="BDK">bv</MDI></Metadata></PAMRasterBand></PAMDataset>"#,
+        )
+        .unwrap();
+        let eager_dom = crate::open_raster(dom_str).unwrap();
+        assert!(eager_dom.metadata_domains.iter().any(|(b, d, _)| b.is_none() && d == "DOM"));
+        assert!(eager_dom.metadata_domains.iter().any(|(b, d, _)| *b == Some(0) && d == "BDOM"));
+        let mem_dom = LazyRaster::open(dom_str).unwrap().into_memory().unwrap();
+        assert_eq!(mem_dom.dataset().unwrap().metadata_domains, eager_dom.metadata_domains);
+        let whole_dom = LazyRaster::open_whole(dom_str).unwrap();
+        assert_eq!(whole_dom.dataset().unwrap().metadata_domains, eager_dom.metadata_domains);
     }
 
     /// The sample overview's pixels are filtered with that overview's own mask (GDAL's overview

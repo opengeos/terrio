@@ -906,7 +906,10 @@ fn with_file_mask(ds: RasterDataset, path: &str, copy: Option<vfs::LocalPath>) -
 /// same, with a warning.
 pub(crate) fn tiff_mask(path: &str, copy: &vfs::LocalPath) -> Result<Option<Vec<u8>>> {
     match crate::LazyRaster::open(copy.as_str()) {
-        Ok(mut file) => file.read_mask(crate::Window::full(file.width(), file.height()), None),
+        // A mask that is there but cannot be read is an error: its pixels would pass for valid.
+        Ok(mut file) => {
+            file.read_mask(crate::Window::full(file.width(), file.height()), None).map_err(|e| naming_resolved_dataset(e, path, copy))
+        }
         Err(e) if e.is_resource_refusal() => Err(e),
         Err(e) => {
             let e = naming_resolved_dataset(e, path, copy);
