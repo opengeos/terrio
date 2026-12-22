@@ -1899,9 +1899,9 @@ The next three tests compare what they measure with a table in the repository. I
 daily (`schedule`) and manual (`workflow_dispatch`) runs, and on a pull request labelled `ci:all`
 or from a `ci-fix/` branch (`ci.yml` has no `labeled` trigger, so adding `ci:all` to an open pull
 request takes effect on the next push or re-run). In `ci-platforms.yml`, they run on daily and
-manual runs, and on a pull request labelled `ci:all` or from a `ci-fix/` branch that also carries
-`ci:macos` or `ci:windows` (those labels are needed to start platform jobs; `ci:macos` or
-`ci:windows` alone runs with the `pr` profile). Other pull requests and pushes leave them out via
+manual runs, on a pull request labelled `ci:all`, which starts both platforms, and on one from a
+`ci-fix/` branch labelled `ci:macos` or `ci:windows`. On another pull request, those two labels
+start their platform with the `pr` profile, without the tables. Other pull requests and pushes leave them out via
 nextest's `pr` profile (`.config/nextest.toml`) and `PYTEST_ADDOPTS`. Locally, `cargo test -p terrio --test remote_budget`
 and `cargo test -p terrio-cli --test memory_scaling` run them with default features, as does a plain
 `cargo test` of each crate, as long as the `gdal` feature is not enabled (so `--all-features` skips
