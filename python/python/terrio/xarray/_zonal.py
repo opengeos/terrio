@@ -159,6 +159,7 @@ def zonal_cube(
     fractional: bool = False,
     batch_bytes: int | None = None,
     weights: xarray.DataArray | None = None,
+    geometry_format: str = "shapely",
 ) -> list[xarray.DataArray]:
     """The zonal statistics of every 2-D slice of each of `arrays`.
 
@@ -169,10 +170,11 @@ def zonal_cube(
     non-spatial dim, about `batch_bytes` held). A lazy array reads only those strips; a dask
     array computes each chunk near a zone once, and no other. Arrays on the same grid, dims and
     chunks are read in one dask computation, so what they share (a mask...) is computed once.
+    `geometry_format` is that of `_geometries`.
     """
     if batch_bytes is not None and batch_bytes < 1:
         raise ValueError(f"batch_bytes must be at least 1 byte, not {batch_bytes}")
-    shapely = _shapely()
+    _geometries([], geometry_format)  # an unknown format or no Shapely, before a long computation
     prepared = [_prepared(da) for da in arrays]
     weight: tuple | None = None  # read only for weighted statistics, as a 2-D array's are
     groups: dict = {}
@@ -221,7 +223,7 @@ def zonal_cube(
         for i, out in zip(members, outs, strict=True):
             values[i] = out
     names = next(iter(reducers.values())).stats if reducers else []
-    geometry = shapely.from_wkb(zones.to_wkb())
+    geometry = _geometries(zones.to_wkb(), geometry_format)
     columns = zones.columns()
     # One naming of the attributes for every array, so the variables of a Dataset agree on it.
     reserved = {"geometry", "statistic", "spatial_ref"}  # the grid mapping coordinate
@@ -264,11 +266,20 @@ def _shapely() -> Any:
         import shapely  # type: ignore[import-untyped, unused-ignore]
     except ImportError as e:
         raise ImportError(
-            "zonal statistics of an array with more than its two spatial dimensions return the "
-            "zones' geometries as Shapely geometries: pip install 'terrio[zonal]' (or pip "
-            "install shapely)"
+            "the geometries of zonal cubes are Shapely geometries by default: pip install "
+            "'terrio[zonal]' (or pip install shapely), or get WKB with geometry_format='wkb'"
         ) from e
     return shapely
+
+
+def _geometries(wkb: Sequence[bytes | None], geometry_format: str) -> np.ndarray:
+    """An object array of the geometries, `shapely` ones or `wkb` bytes."""
+    if geometry_format not in ("shapely", "wkb"):
+        raise ValueError(f"geometry_format is 'shapely' or 'wkb', not {geometry_format!r}")
+    if geometry_format == "shapely":
+        return np.asarray(_shapely().from_wkb(wkb), dtype=object)
+    # Never a bytes dtype, which drops trailing zeros.
+    return np.array(wkb, dtype=object)
 
 
 # The variables and dimensions of the zones' CF encoding, as the Zarr writer of zonal cubes
@@ -293,13 +304,21 @@ def encode_geometry(ds: xarray.Dataset) -> xarray.Dataset:
     clash &= {*ds.variables, *ds.dims}
     if clash:
         raise ValueError(f"the encoded geometries need the names {sorted(clash)}: rename them")
-    shapely = _shapely()
-    geometries = ds["geometry"].values
-    missing = np.flatnonzero(~shapely.is_geometry(geometries))
-    if missing.size:
-        raise ValueError(f"geometry {missing[0]} is missing: CF geometries cannot store it")
-    wkb = shapely.to_wkb(geometries, output_dimension=2, include_srid=False)
-    arrays = _terrio._polygons_to_cf(wkb.tolist())
+    geometries = ds["geometry"].values.astype(object)
+    missing = np.array([g is None for g in geometries], dtype=bool)
+    objects = np.array([not isinstance(g, bytes) for g in geometries], dtype=bool) & ~missing
+    if objects.any():
+        shapely = _shapely()
+        missing[objects] = ~shapely.is_geometry(geometries[objects])
+    if missing.any():
+        raise ValueError(
+            f"geometry {np.flatnonzero(missing)[0]} is missing: CF geometries cannot store it"
+        )
+    if objects.any():
+        geometries[objects] = shapely.to_wkb(
+            geometries[objects], output_dimension=2, include_srid=False
+        )
+    arrays = _terrio._polygons_to_cf(geometries.tolist())
 
     out = ds.drop_vars("geometry").copy()
     along = [v for v in out.data_vars if "geometry" in out[v].dims]
@@ -337,8 +356,8 @@ def encode_geometry(ds: xarray.Dataset) -> xarray.Dataset:
     return out
 
 
-def decode_geometry(ds: xarray.Dataset) -> xarray.Dataset:
-    """`ds` with the CF polygons `encode_geometry` or the Zarr writer stored as Shapely ones."""
+def decode_geometry(ds: xarray.Dataset, geometry_format: str = "shapely") -> xarray.Dataset:
+    """`ds` with the CF polygons `encode_geometry` or the Zarr writer stored, as `_geometries`."""
     containers = [v for v in ds.variables if _field(ds[v], "geometry_type") == "polygon"]
     if len(containers) != 1:
         raise ValueError(f"expected one CF polygon geometry container, found {len(containers)}")
@@ -372,7 +391,7 @@ def decode_geometry(ds: xarray.Dataset) -> xarray.Dataset:
                 del holder["geometry"]
     if mapping in out.variables:
         out = out.set_coords(mapping)
-    return out.assign_coords({dim: np.asarray(_shapely().from_wkb(wkb), dtype=object)})
+    return out.assign_coords({dim: _geometries(wkb, geometry_format)})
 
 
 def _cf_int32(values: np.ndarray, name: str) -> np.ndarray:

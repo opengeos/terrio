@@ -28,7 +28,7 @@ plot = ["matplotlib>=3.5"]
 # For terrio.xarray (dask for chunked arrays).
 # interpolate_na(engine="scipy") also needs scipy.
 xarray = ["xarray>=2024.1", "dask[array]>=2024.1"]
-# For zonal statistics of cubes with terrio.xarray, whose zones are Shapely geometries.
+# For zonal statistics of cubes with terrio.xarray, whose geometries are Shapely ones by default.
 zonal = ["shapely>=2"]
 
 [project.scripts]
