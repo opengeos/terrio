@@ -708,6 +708,11 @@ def _reduce(arrays, other, shape, fills, reducer, boxes, budget, weight=None) ->
     if not jobs:  # an empty first dim
         return outs
 
+    def follow_limit() -> None:
+        """Has the reader's thread read under the limit of the calling one."""
+        if limit is not None:
+            _terrio._enter_thread_limit(limit)
+
     def forget() -> None:
         if planned:
             from terrio.xarray._stac import _AHEAD
@@ -719,10 +724,7 @@ def _reduce(arrays, other, shape, fills, reducer, boxes, budget, weight=None) ->
     with (
         contextlib.ExitStack() as after,
         ThreadPoolExecutor() as pool,
-        # The limit is the calling thread's: its reads follow it too.
-        ThreadPoolExecutor(
-            1, initializer=limit and _terrio._enter_thread_limit, initargs=(limit,)
-        ) as reader,
+        ThreadPoolExecutor(1, initializer=follow_limit) as reader,
     ):
         after.callback(forget)  # what a computation that failed left
         future = reader.submit(read, 0)

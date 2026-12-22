@@ -953,7 +953,8 @@ def _plan_reads(arrays: Iterable[Any], owner: Any = None) -> list[Any]:
     if get_scheduler(collections=arrays) not in (dask.threaded.get, dask.local.get_sync):
         return []
     graph = _scheduled_graph(arrays)
-    windows = _windows_of(_blocks_in(graph[key]) for key in sorted(graph, key=order(graph).get))
+    rank = order(graph)
+    windows = _windows_of(_blocks_in(graph[key]) for key in sorted(graph, key=rank.__getitem__))
     _AHEAD.plan(windows.values(), owner=owner)
     return list(windows)
 

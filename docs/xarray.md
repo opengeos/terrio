@@ -217,7 +217,7 @@ cube.red.mean("time").compute()
   and up to 48 more while the extra ones hold under 512 MiB.
 - When chunks of one time step each, of remote `.tif` or `.tiff` files, are computed, the bytes of
   the next ones are fetched meanwhile: up to 128 chunks, whose pixels take 256 MiB at most, in the
-  order dask will read them. When dask computes in other processes or on a cluster, or terrio's
+  order dask is expected to read them. When dask computes in other processes or on a cluster, or terrio's
   threads are limited, the next ones are guessed from those read, up to 32 of them. Items in another
   CRS and those of `merge_days` are not fetched ahead, nor is anything with
   `terrio.set_max_threads(1)`.
