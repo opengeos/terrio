@@ -22,8 +22,36 @@ use terrio::{
 use crate::adapter::{dataset_from_values, extent_to_r, nan_vec_to_real_sxp, parse_raster_driver, parse_srs_opt, srs_to_sexp, to_err};
 use crate::vect::TrVect;
 
+/// Source path and optional local file stamp recorded when opening a lazy raster.
+pub(crate) struct SourcePath {
+    path: String,
+    stamp: Option<(u64, Option<std::time::SystemTime>)>,
+}
+
+fn local_file_stamp(path: &str) -> Option<(u64, Option<std::time::SystemTime>)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
+impl SourcePath {
+    fn from_open_path(path: &str) -> Self {
+        let resolved = std::fs::canonicalize(path).ok().and_then(|p| p.into_os_string().into_string().ok());
+        let stamp = resolved.as_deref().and_then(local_file_stamp);
+        Self { path: resolved.unwrap_or_else(|| path.to_string()), stamp }
+    }
+
+    fn as_fresh_str(&self) -> Option<&str> {
+        if let Some(expected) = self.stamp
+            && local_file_stamp(&self.path) != Some(expected)
+        {
+            return None;
+        }
+        Some(&self.path)
+    }
+}
+
 pub(crate) enum RastInner {
-    Lazy { lazy: Mutex<LazyRaster> },
+    Lazy { lazy: Mutex<LazyRaster>, source: Option<SourcePath> },
     Eager { ds: Box<RasterDataset> },
 }
 
@@ -64,7 +92,18 @@ impl TrRast {
     }
 
     pub(crate) fn from_lazy(lazy: LazyRaster) -> Self {
-        Self { inner: RastInner::Lazy { lazy: Mutex::new(lazy) } }
+        Self { inner: RastInner::Lazy { lazy: Mutex::new(lazy), source: None } }
+    }
+
+    pub(crate) fn from_lazy_with_source(lazy: LazyRaster, source: SourcePath) -> Self {
+        Self { inner: RastInner::Lazy { lazy: Mutex::new(lazy), source: Some(source) } }
+    }
+
+    pub(crate) fn source_path(&self) -> Option<&str> {
+        match &self.inner {
+            RastInner::Lazy { source: Some(s), .. } => s.as_fresh_str(),
+            _ => None,
+        }
     }
 
     // A raster in memory: without a mask, as its dataset, which holds everything.
@@ -89,7 +128,7 @@ impl TrRast {
     ) -> savvy::Result<T> {
         match &self.inner {
             RastInner::Eager { ds } => eager(ds),
-            RastInner::Lazy { lazy: m } => {
+            RastInner::Lazy { lazy: m, .. } => {
                 let mut guard = m.lock().map_err(|_| savvy::Error::new("Poisoned LazyRaster lock"))?;
                 lazy(&mut guard)
             }
@@ -183,7 +222,7 @@ impl TrRast {
     pub fn open_path(path: &str, lazy: bool) -> savvy::Result<Self> {
         // Core reads formats without a windowed reader whole, so its errors are real ones.
         if lazy {
-            Ok(Self::from_lazy(LazyRaster::open(path).map_err(to_err)?))
+            Ok(Self::from_lazy_with_source(LazyRaster::open(path).map_err(to_err)?, SourcePath::from_open_path(path)))
         } else {
             Self::from_memory(LazyRaster::open_whole(path).map_err(to_err)?)
         }

@@ -613,3 +613,41 @@ test_that("guards reject integer overflow, bad dst, wrong product flags, and non
   expect_error(tr_dem(r, "hillshade", percent = TRUE), "slope")
   expect_error(tr_dem(r, "slope", trigonometric = TRUE), "aspect")
 })
+
+test_that("tr_warp with dst streams path-backed rasters identically to in-memory warp", {
+  src <- warp_src()
+  src_file <- tempfile(fileext = ".tif")
+  out_file <- tempfile(fileext = ".tif")
+  cut_file <- tempfile(fileext = ".tif")
+  names_file <- tempfile(fileext = ".tif")
+  on.exit(unlink(c(src_file, out_file, cut_file, names_file)), add = TRUE)
+  tr_write(src, src_file)
+
+  r_lazy <- tr_raster(src_file)
+  mem <- tr_warp(r_lazy, "EPSG:3857", resampling = "bilinear", dst_nodata = -9999)
+  disk <- tr_warp(r_lazy, "EPSG:3857", resampling = "bilinear", dst_nodata = -9999, dst = out_file)
+
+  expect_true(file.exists(out_file))
+  expect_identical(dim(disk), dim(mem))
+  expect_equal(as.numeric(tr_bounds(disk)), as.numeric(tr_bounds(mem)))
+  expect_identical(tr_crs(disk), tr_crs(mem))
+  expect_identical(tr_read(disk, unscale = FALSE), tr_read(mem, unscale = FALSE))
+  expect_equal(tr_read(disk), tr_read(mem))
+
+  # Metadata override drops source_path so names/CRS overrides are preserved.
+  names(r_lazy) <- "elev"
+  named <- tr_warp(r_lazy, "EPSG:3857", dst = names_file)
+  expect_identical(names(named), "elev")
+
+  # Cutline on a path-backed lazy raster falls back cleanly inside warp_to_path.
+  poly <- tr_vector("POLYGON ((1 1, 3 1, 3 3, 1 3, 1 1))", crs = "EPSG:4326")
+  cut_mem <- tr_warp(tr_raster(src_file), cutline = poly, crop_to_cutline = TRUE)
+  cut_disk <- tr_warp(tr_raster(src_file), cutline = poly, crop_to_cutline = TRUE, dst = cut_file)
+  expect_identical(dim(cut_disk), dim(cut_mem))
+  expect_equal(tr_read(cut_disk), tr_read(cut_mem))
+
+  # In-place overwrite on a path-backed lazy raster succeeds.
+  ow <- tr_warp(tr_raster(src_file), resampling = "bilinear", dst = src_file)
+  expect_identical(dim(ow), dim(src))
+  expect_equal(tr_read(ow), tr_read(src))
+})

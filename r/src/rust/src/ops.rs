@@ -22,7 +22,7 @@ use terrio::{
         pixel_info::{IncludeFields, PixelInfo, PixelInfoOptions, Position, PositionCrs, pixel_info, pixel_info_layer},
         raster_clip::{BboxSnap, bbox_window_snapped, vector_bbox_window_snapped},
         rasterize::{Grid, MergeAlg, RasterizeOptions, rasterize, rasterize_on},
-        warp::{Cutline, KernelVersion, Nodata, WarpOptions, warp_lazy},
+        warp::{Cutline, KernelVersion, Nodata, WarpOptions, warp_lazy, warp_to_path},
         zonal::{Statistic, ZonalBand, ZonalOptions, ZonalRaster, ZonalSource, ZonalWeight, zonal_stats},
     },
 };
@@ -31,7 +31,7 @@ use crate::adapter::{parse_srs_opt, to_err};
 use crate::rast::TrRast;
 use crate::vect::{TrVect, layer_attributes_to_owned_list};
 
-// Reproject, resample, clip, or align a raster (`terrio::ops::warp::warp_lazy`).
+// Reproject, resample, clip, or align a raster (`warp_to_path` / `warp_lazy`).
 #[savvy]
 #[allow(clippy::too_many_arguments)]
 pub fn tr_warp_impl(
@@ -62,7 +62,7 @@ pub fn tr_warp_impl(
 ) -> savvy::Result<TrRast> {
     let resampling = Resampling::parse(resampling).map_err(to_err)?;
     let has_dst = !dst.is_empty();
-    // A warped VRT needs a single source path, which a handle does not have.
+    // Warped VRT output is intentionally unsupported by `tr_warp()`.
     if format.eq_ignore_ascii_case("VRT") || dst.to_ascii_lowercase().ends_with(".vrt") {
         if !co_keys.is_empty() {
             return Err(savvy::Error::new("creation options do not apply to a VRT output"));
@@ -125,10 +125,20 @@ pub fn tr_warp_impl(
         opts.size = Some((sz[0] as usize, sz[1] as usize));
     }
 
+    let wo = if has_dst {
+        let wo = write_options(format, compress, tile_size, bigtiff, co_keys, co_vals)?;
+        if let Some(src_path) = r.source_path() {
+            warp_to_path(&[src_path.to_string()], &opts, dst, &wo).map_err(to_err)?;
+            return TrRast::open_path(dst, true);
+        }
+        Some(wo)
+    } else {
+        None
+    };
+
     let mut lazy = r.to_lazy_handle()?;
     let ds = warp_lazy(&mut lazy, &opts).map_err(to_err)?;
-    if has_dst {
-        let mut wo = write_options(format, compress, tile_size, bigtiff, co_keys, co_vals)?;
+    if let Some(mut wo) = wo {
         lazy.keep_source_mask(&mut wo, dst);
         drop(lazy);
         terrio::write_raster_dataset(&ds, dst, &wo).map_err(to_err)?;
