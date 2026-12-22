@@ -108,9 +108,9 @@ A \code{terrio_rast}: in memory, or opened lazily from \code{dst}.
 Computes terrain products of a \code{terrio_rast} as \code{gdaldem} does
 (\code{"hillshade"}, \code{"slope"}, \code{"aspect"}, \code{"TRI"}, \code{"TPI"}, \code{"roughness"},
 \code{"color-relief"}). As in GDAL, cells at the raster edge and next to nodata
-are nodata unless \code{compute_edges = TRUE}. With \code{dst}, the source is read and
-the result written a strip of rows at a time, and the written file is
-returned opened lazily.
+are nodata unless \code{compute_edges = TRUE}. With \code{dst}, GeoTIFF output is
+read and written a strip of rows at a time (other formats are written
+whole), and the written file is returned opened lazily.
 }
 \examples{
 m <- outer(seq(-2, 2, length.out = 16), seq(-2, 2, length.out = 16),

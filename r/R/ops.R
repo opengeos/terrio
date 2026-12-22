@@ -179,12 +179,18 @@ tr_warp <- function(
   opt_str <- function(v) if (is.null(v)) "" else as.character(v)[1L]
   nodata_str <- function(v, name) {
     if (is.null(v)) return("")
-    if (is.character(v)) return(v[1L])
-    if (!is.numeric(v) || !length(v) || anyNA(v)) stop(sprintf("`%s` must be numbers or \"none\".", name), call. = FALSE)
-    paste(format(v, digits = 17L, trim = TRUE), collapse = " ")
+    if (is.character(v)) {
+      if (length(v) != 1L || is.na(v)) stop(sprintf("`%s` must be a single non-missing string or numbers.", name), call. = FALSE)
+      return(v)
+    }
+    if (!is.numeric(v) || !length(v) || any(is.na(v) & !is.nan(v))) {
+      stop(sprintf("`%s` must be numbers or \"none\".", name), call. = FALSE)
+    }
+    vals <- ifelse(is.nan(v), "nan", format(v, digits = 17L, trim = TRUE))
+    paste(vals, collapse = " ")
   }
-  if (!is.numeric(error_threshold) || length(error_threshold) != 1L || is.na(error_threshold)) {
-    stop("`error_threshold` must be a single number.", call. = FALSE)
+  if (!is.numeric(error_threshold) || length(error_threshold) != 1L || !is.finite(error_threshold) || error_threshold < 0) {
+    stop("`error_threshold` must be a single non-negative finite number.", call. = FALSE)
   }
   .check_tile_size(tile_size)
   co <- .pack_write_options(options)
@@ -285,9 +291,9 @@ tr_transform_points <- function(x, src_crs, dst_crs) {
 #' belongs to a zone when its center is inside the polygon (GDAL's rule); see
 #' `all_touched` and `fractional`. Rasters are read lazily, by block.
 #'
-#' @param zones Polygon zones (`terrio_vect`, `sf`, `SpatVector`, 'wk' vector, or WKT/GeoJSON
+#' @param x Polygon zones (`terrio_vect`, `sf`, `SpatVector`, 'wk' vector, or WKT/GeoJSON
 #'   string).
-#' @param rasters A `terrio_rast`, or a list of them.
+#' @param y A `terrio_rast`, or a list of them.
 #' @param bands Integer vector of band numbers (from 1) to summarize in each
 #'   raster. `NULL` (default) is band 1.
 #' @param prefixes Character vector with one field prefix per raster. `NULL`
@@ -306,11 +312,12 @@ tr_transform_points <- function(x, src_crs, dst_crs) {
 #'   reproject the output geometries to after the analysis.
 #' @param decimal_places Optional non-negative integer; round the new statistic
 #'   fields to this many decimals.
-#' @param layer Optional name of the layer of `zones` to use.
+#' @param layer Optional name of the layer of `x` to use.
 #' @param fractional Logical; weight pixels by the fraction of the cell the
 #'   polygon covers. Cannot be combined with `all_touched`.
 #' @param weights Optional `terrio_rast` of per-pixel weights on the same grid
-#'   as `rasters`, for the weighted statistics.
+#'   as `y`, for the weighted statistics. Ignored when no weighted statistic is
+#'   requested.
 #' @param weight_band Band of `weights` to use (from 1).
 #' @return A `terrio_vect`: the zones with one field per raster, band and
 #'   statistic, named as core names them.
@@ -322,8 +329,8 @@ tr_transform_points <- function(x, src_crs, dst_crs) {
 #'              crs = "EPSG:4326")
 #' as.data.frame(tr_zonal_stats(z, r, stats = c("mean", "min", "max", "quantile_50"), fractional = TRUE))
 tr_zonal_stats <- function(
-    zones,
-    rasters,
+    x,
+    y,
     bands = NULL,
     prefixes = NULL,
     stats = NULL,
@@ -334,10 +341,11 @@ tr_zonal_stats <- function(
     fractional = FALSE,
     weights = NULL,
     weight_band = 1L) {
-  zones <- if (inherits(zones, "terrio_vect")) zones else tr_vector(zones)
+  zones <- if (inherits(x, "terrio_vect")) x else tr_vector(x)
+  rasters <- y
   if (inherits(rasters, "terrio_rast")) rasters <- list(rasters)
   if (!is.list(rasters) || length(rasters) == 0L || !all(vapply(rasters, inherits, logical(1), "terrio_rast"))) {
-    stop("`rasters` must be a `terrio_rast` or a list of them.", call. = FALSE)
+    stop("`y` must be a `terrio_rast` or a list of them.", call. = FALSE)
   }
   bands <- if (is.null(bands)) 1L else as.integer(bands)
   if (anyNA(bands) || length(bands) == 0L || any(bands < 1L)) {
@@ -387,9 +395,9 @@ tr_zonal_stats <- function(
 #' Computes terrain products of a `terrio_rast` as `gdaldem` does
 #' (`"hillshade"`, `"slope"`, `"aspect"`, `"TRI"`, `"TPI"`, `"roughness"`,
 #' `"color-relief"`). As in GDAL, cells at the raster edge and next to nodata
-#' are nodata unless `compute_edges = TRUE`. With `dst`, the source is read and
-#' the result written a strip of rows at a time, and the written file is
-#' returned opened lazily.
+#' are nodata unless `compute_edges = TRUE`. With `dst`, GeoTIFF output is
+#' read and written a strip of rows at a time (other formats are written
+#' whole), and the written file is returned opened lazily.
 #'
 #' @param x A `terrio_rast`.
 #' @param processing Required. Terrain product: `"hillshade"`, `"slope"`,
@@ -469,6 +477,12 @@ tr_dem <- function(
     options = NULL,
     kernel_version = "3.12",
     max_memory_mib = NULL) {
+  if (!is.null(dst) && (!is.character(dst) || length(dst) != 1L || is.na(dst))) {
+    stop("`dst` must be a single file path; pass `band` and later options by name.", call. = FALSE)
+  }
+  if (!is.null(color_file) && (!is.character(color_file) || length(color_file) != 1L || is.na(color_file))) {
+    stop("`color_file` must be a single non-missing file path or `NULL`.", call. = FALSE)
+  }
   if (missing(processing)) {
     stop("`processing` is required, e.g. \"slope\" or \"color-relief\".", call. = FALSE)
   }

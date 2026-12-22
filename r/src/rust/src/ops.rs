@@ -130,6 +130,7 @@ pub fn tr_warp_impl(
     if has_dst {
         let mut wo = write_options(format, compress, tile_size, bigtiff, co_keys, co_vals)?;
         lazy.keep_source_mask(&mut wo, dst);
+        drop(lazy);
         terrio::write_raster_dataset(&ds, dst, &wo).map_err(to_err)?;
         return TrRast::open_path(dst, true);
     }

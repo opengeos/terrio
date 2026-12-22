@@ -499,9 +499,12 @@ test_that("tr_warp resampling \"near\" is the default and \"nearest\" is the sam
 
 test_that("tr_warp(src_nodata =) treats that value as missing", {
   r <- warp_src()
-  v <- tr_read(tr_warp(r, src_nodata = 6, dst_nodata = -1, res = 1))
-  expect_true(anyNA(v) || any(v == -1))
+  w <- tr_warp(r, src_nodata = 6, dst_nodata = -1, res = 1)
+  expect_identical(tr_info(w)$bands$nodata, -1)
+  v <- tr_read(w)
+  expect_true(anyNA(v))
   expect_false(any(v == 6, na.rm = TRUE))
+  expect_no_error(tr_warp(r, src_nodata = NaN, res = 1))
 })
 
 test_that("tr_warp(dst_nodata =) fills pixels outside the source", {
@@ -521,7 +524,8 @@ test_that("tr_warp(error_threshold =) accepts an exact transformer", {
   a <- tr_warp(r, "EPSG:3857", error_threshold = 0)
   b <- tr_warp(r, "EPSG:3857")
   expect_identical(dim(a), dim(b))
-  expect_error(tr_warp(r, error_threshold = "x"), "single number")
+  expect_error(tr_warp(r, error_threshold = "x"), "non-negative finite number")
+  expect_error(tr_warp(r, error_threshold = -1), "non-negative finite number")
 })
 
 test_that("tr_warp(overview =) validates the selection", {
@@ -572,7 +576,7 @@ test_that("tr_warp(cutline_all_touched = TRUE) and tr_clip(mask = TRUE, all_touc
   w_def <- tr_warp(r, cutline = poly, crop_to_cutline = TRUE, dst_nodata = -99)
   w_all <- tr_warp(r, cutline = poly, crop_to_cutline = TRUE, cutline_all_touched = TRUE, dst_nodata = -99)
   c_all <- tr_clip(r, poly, mask = TRUE, all_touched = TRUE)
-  expect_gte(sum(tr_read(w_all) != -99, na.rm = TRUE), sum(tr_read(w_def) != -99, na.rm = TRUE))
+  expect_gt(sum(tr_read(w_all) != -99, na.rm = TRUE), sum(tr_read(w_def) != -99, na.rm = TRUE))
   expect_identical(dim(c_all), dim(w_all))
 })
 

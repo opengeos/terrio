@@ -5,8 +5,8 @@
 \title{Zonal Statistics}
 \usage{
 tr_zonal_stats(
-  zones,
-  rasters,
+  x,
+  y,
   bands = NULL,
   prefixes = NULL,
   stats = NULL,
@@ -20,10 +20,10 @@ tr_zonal_stats(
 )
 }
 \arguments{
-\item{zones}{Polygon zones (\code{terrio_vect}, \code{sf}, \code{SpatVector}, 'wk' vector, or WKT/GeoJSON
+\item{x}{Polygon zones (\code{terrio_vect}, \code{sf}, \code{SpatVector}, 'wk' vector, or WKT/GeoJSON
 string).}
 
-\item{rasters}{A \code{terrio_rast}, or a list of them.}
+\item{y}{A \code{terrio_rast}, or a list of them.}
 
 \item{bands}{Integer vector of band numbers (from 1) to summarize in each
 raster. \code{NULL} (default) is band 1.}
@@ -49,13 +49,14 @@ reproject the output geometries to after the analysis.}
 \item{decimal_places}{Optional non-negative integer; round the new statistic
 fields to this many decimals.}
 
-\item{layer}{Optional name of the layer of \code{zones} to use.}
+\item{layer}{Optional name of the layer of \code{x} to use.}
 
 \item{fractional}{Logical; weight pixels by the fraction of the cell the
 polygon covers. Cannot be combined with \code{all_touched}.}
 
 \item{weights}{Optional \code{terrio_rast} of per-pixel weights on the same grid
-as \code{rasters}, for the weighted statistics.}
+as \code{y}, for the weighted statistics. Ignored when no weighted statistic is
+requested.}
 
 \item{weight_band}{Band of \code{weights} to use (from 1).}
 }
