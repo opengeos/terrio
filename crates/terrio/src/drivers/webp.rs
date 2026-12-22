@@ -98,9 +98,9 @@ fn encode_with_bands(r: &Raster, options: &[(String, String)]) -> Result<(Vec<u8
         return Err(Error::InvalidArgument(format!("EXACT={e} is not a legal value.")));
     }
     let lossless = match option(options, "LOSSLESS").map(str::trim) {
-        Some(value) if ["YES", "TRUE", "ON", "1"].iter().any(|v| value.eq_ignore_ascii_case(v)) => true,
-        Some(value) if ["NO", "FALSE", "OFF", "0"].iter().any(|v| value.eq_ignore_ascii_case(v)) => false,
-        Some(value) => return Err(Error::InvalidArgument(format!("LOSSLESS={value} is not a legal value."))),
+        Some(value) => {
+            crate::config::parse_bool(value).ok_or_else(|| Error::InvalidArgument(format!("LOSSLESS={value} is not a legal value.")))?
+        }
         None => option(options, "QUALITY").is_none(),
     };
     let n = r.cols * r.rows;
@@ -384,6 +384,27 @@ mod tests {
         }
         let r = raster(8, 8, 3, vec![10; 3 * 64]);
         assert_eq!(encode(&r, &co(&[("LOSSLESS", " YES ")])).unwrap(), encode(&r, &[]).unwrap());
+    }
+
+    /// `LOSSLESS` reads GDAL's boolean words without regard to case, after trimming; an unknown or
+    /// empty value is refused, a missing one follows `QUALITY`.
+    #[test]
+    fn lossless_reads_gdal_words_trimmed() {
+        let r = raster(8, 8, 3, vec![10; 3 * 64]);
+        let lossless = encode(&r, &[]).unwrap();
+        let lossy = encode(&r, &co(&[("LOSSLESS", "NO")])).unwrap();
+        assert_ne!(lossless, lossy);
+        for v in ["YES", "true", "On", "1", " yes\t"] {
+            assert_eq!(encode(&r, &co(&[("QUALITY", "5"), ("LOSSLESS", v)])).unwrap(), lossless, "{v:?}");
+        }
+        for v in ["NO", "false", "Off", "0", " no "] {
+            assert_eq!(encode(&r, &co(&[("LOSSLESS", v)])).unwrap(), lossy, "{v:?}");
+        }
+        for v in ["maybe", "", "  ", "2"] {
+            let err = encode(&r, &co(&[("LOSSLESS", v)])).unwrap_err().to_string();
+            assert!(err.contains(&format!("LOSSLESS={} is not a legal value.", v.trim())), "{v:?}: {err}");
+        }
+        assert_eq!(encode(&r, &co(&[("QUALITY", "75")])).unwrap(), encode(&r, &co(&[("QUALITY", "75"), ("LOSSLESS", "NO")])).unwrap());
     }
 
     /// A WebP file, not another format's bytes, holding the raster's exact RGB samples: the

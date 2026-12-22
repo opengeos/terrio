@@ -63,7 +63,7 @@ const RESERVED: &str = "\
 
 /// The names taken by the class tables, and by the keys and the indexes of their `T_basket` column, which `ili2gpkg` numbers when they repeat.
 #[derive(Default)]
-struct Used {
+struct TakenNames {
     tables: HashSet<String>,
     keys: HashSet<String>,
     indexes: HashSet<String>,
@@ -159,7 +159,7 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result
     let mut names: HashSet<String> = system::taken_names().collect();
     let mut tables = Vec::new();
     let mut enums = Vec::new();
-    let mut used = Used::default();
+    let mut used = TakenNames::default();
     // SQLite keeps tables and indexes in one namespace.
     let mut take = |name: &str| {
         if names.insert(name.to_ascii_lowercase()) {
@@ -169,12 +169,12 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result
         }
     };
     // The tables of the enumerations, of domains and of attributes, are named after those of the classes.
-    let mut late = Vec::new();
+    let mut deferred = Vec::new();
     for domain in &model.domains {
         let at = Scope { model, topic: None };
         let name = names::model_table(&domain.name)?;
         enums.push(domain_table(&catalog, at, domain, name, None, &model.name)?);
-        late.push(enums.len() - 1);
+        deferred.push(enums.len() - 1);
     }
     for topic in &model.topics {
         check_topic(topic)?;
@@ -182,7 +182,7 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result
         for domain in &topic.domains {
             let name = names::table(&topic.name, &domain.name)?;
             enums.push(domain_table(&catalog, at, domain, name, Some(&topic.name), &model.name)?);
-            late.push(enums.len() - 1);
+            deferred.push(enums.len() - 1);
         }
         for class in &topic.classes {
             let unqualified = model.imports.iter().any(|i| i.unqualified && i.model == "INTERLIS");
@@ -190,13 +190,13 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result
             for name in [table.name.clone(), table.index.clone()] {
                 take(&name)?;
             }
-            late.extend(enums.len()..enums.len() + own.len());
+            deferred.extend(enums.len()..enums.len() + own.len());
             enums.extend(own);
             tables.push(table);
         }
     }
     let mut enum_tables = HashSet::new();
-    for i in late {
+    for i in deferred {
         if let Err(err) = take(&enums[i].name) {
             let lower = enums[i].name.to_ascii_lowercase();
             // `ili2gpkg` gives the model and the topic to one of two enumerations that repeat a name, whichever, so it cannot be matched.
@@ -272,7 +272,7 @@ fn class_table(
     at: Scope<'_>,
     class: &Class,
     interlis_unqualified: bool,
-    used: &mut Used,
+    used: &mut TakenNames,
 ) -> Result<(ClassTable, Vec<EnumTable>)> {
     let (model, topic) = (at.model.name.as_str(), at.topic.expect("a class of a topic"));
     let of = &class.name;
@@ -283,12 +283,12 @@ fn class_table(
     let mut table = names::table(&topic.name, of)?;
     if used.tables.contains(&table) {
         table = names::table_of_model(model, &topic.name, of)?;
-        // A third class gets a number, which `ili2gpkg` does not return from when the names have no vowel to remove.
+        // A third class is numbered unless its name is cut in half, which `ili2gpkg` does not return from.
         if used.tables.contains(&table) {
-            if model.len() + topic.name.len() + 1 + of.len() > names::MAX_NAME && !names::has_removable_vowel(of) {
-                return Err(unsupported(format_args!("a third class whose table name repeats ({of}) and has no vowel to remove")));
+            if names::needs_half_cut(model.len() + topic.name.len(), &of.to_ascii_lowercase()) {
+                return Err(unsupported(format_args!("a third class whose table name repeats ({of}) and is cut in half")));
             }
-            table = names::free(&table, &mut used.tables);
+            table = names::first_free(&table, &mut used.tables);
         }
     }
     check_table(&table)?;
@@ -317,7 +317,8 @@ fn class_table(
         }
         // A reserved word gets an `a` before it, a long name is cut and a repeated one is numbered.
         let reserved = RESERVED.split_ascii_whitespace().any(|w| w == wanted);
-        let column = names::free(&names::shorten(&if reserved { format!("a{wanted}") } else { wanted }, names::MAX_NAME)?, &mut seen);
+        let wanted = if reserved { format!("a{wanted}") } else { wanted };
+        let column = names::first_free(&names::shorten(&wanted, names::MAX_NAME)?, &mut seen);
         let mut mandatory = attribute.mandatory;
         let (sql_type, kind) = match &attribute.ty {
             _ if attribute.extended || attribute.only_mandatory => {
@@ -367,8 +368,10 @@ fn class_table(
         columns.push(Column { ili: attribute.name.clone(), name: column, kind, display_name: attribute.display_name.clone() });
     }
     let key = names::key_table(&table)?;
-    let (fkey, index) =
-        (names::free(&format!("{key}_T_basket_fkey"), &mut used.keys), names::free(&format!("{key}_t_basket_idx"), &mut used.indexes));
+    let (fkey, index) = (
+        names::first_free(&format!("{key}_T_basket_fkey"), &mut used.keys),
+        names::first_free(&format!("{key}_t_basket_idx"), &mut used.indexes),
+    );
     let sql = format!(
         "CREATE TABLE {table} (\n  T_Id INTEGER NOT NULL PRIMARY KEY\n  ,T_basket INTEGER NOT NULL CONSTRAINT {fkey} \
          REFERENCES T_ILI2DB_BASKET DEFERRABLE INITIALLY DEFERRED{declarations}\n)"
@@ -758,6 +761,20 @@ mod tests {
         let three =
             "TOPIC T = CLASS A_B_C = END A_B_C; END T; TOPIC T_A = CLASS B_C = END B_C; END T_A; TOPIC T_A_B = CLASS C = END C; END T_A_B;";
         assert_eq!(tables(three), ["t_a_b_c", "mt_a_b_c", "mt_a_b_c1"]);
+        // Three classes of one topic cut to the same name, in half: `ili2gpkg` does not return, so it is refused.
+        let long = |letter: &str| {
+            let name = format!("Cbdfghjklmnpqrstvwxzbcdfghjklmnpqrs{letter}tvwxzbcdfghjklmnpqrstvwxzbcdfghjk");
+            format!("CLASS {name} = END {name};")
+        };
+        let refused = import_model("", &format!("TOPIC T = {} {} {} END T;", long("b"), long("c"), long("d")));
+        assert!(refused.err().unwrap().to_string().contains("is cut in half"));
+        // The same with one vowel that is removed and does not leave the name short enough (V10).
+        let vowel = |letter: &str| {
+            let name = format!("Cbdfghjklmapqrstvwxzbcdfghjklmnpqrs{letter}vwxzbcdfghjklmnpqrstvwxzbcdfghjk");
+            format!("CLASS {name} = END {name};")
+        };
+        let refused = import_model("", &format!("TOPIC T = {} {} {} END T;", vowel("b"), vowel("c"), vowel("d")));
+        assert!(refused.err().unwrap().to_string().contains("is cut in half"));
         let two = "TOPIC T = CLASS A_B = E : (a, b); END A_B; END T; TOPIC T_A = CLASS B = E : (a, b); END B; END T_A;";
         assert!(import_model("", two).err().unwrap().to_string().contains("two enumerations"));
         // The attribute is cut to what the class leaves, in half if it has no vowel to remove.

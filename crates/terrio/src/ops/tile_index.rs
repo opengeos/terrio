@@ -790,7 +790,7 @@ impl DatasetIndex {
         let mut temp = builder.tempfile_in(parent)?;
         temp.write_all(&bytes)?;
         if let Some(permissions) = existing_permissions {
-            temp.as_file().set_permissions(permissions)?;
+            crate::vsi::keep_permissions(temp.as_file(), permissions)?;
         }
         temp.flush()?;
         temp.as_file().sync_all()?;
@@ -841,7 +841,7 @@ impl DatasetIndex {
                 } else {
                     std::fs::metadata(source)?.permissions()
                 };
-                temp.as_file().set_permissions(permissions)?;
+                crate::vsi::keep_permissions(temp.as_file(), permissions)?;
                 if overwrite && parts.len() == 1 {
                     temp.persist(&destination).map_err(|e| Error::Io(e.error))?;
                 } else {
