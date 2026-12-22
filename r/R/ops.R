@@ -63,10 +63,7 @@ tr_clip <- function(x, y, mask = FALSE, all_touched = FALSE, snap = c("out", "in
     if (!identical(snap, "out")) {
       stop("`snap` applies only to unmasked clips (`mask = FALSE`); `mask = TRUE` warps with `crop_to_cutline = TRUE`.", call. = FALSE)
     }
-    if (isTRUE(all_touched)) {
-      stop("`all_touched = TRUE` is not supported for cutline masks yet", call. = FALSE)
-    }
-    return(tr_warp(x, cutline = v, crop_to_cutline = TRUE))
+    return(tr_warp(x, cutline = v, crop_to_cutline = TRUE, cutline_all_touched = isTRUE(all_touched)))
   }
   h <- .with_rast_io(x, function(rh) tr_crop_vect_impl(rh, .vect_handle(v), snap))
   .new_terrio_rast(h)
@@ -140,6 +137,7 @@ tr_warp <- function(
     src_crs = NULL,
     cutline = NULL,
     crop_to_cutline = FALSE,
+    cutline_all_touched = FALSE,
     ext_crs = NULL,
     src_nodata = NULL,
     dst_nodata = NULL,
@@ -205,6 +203,7 @@ tr_warp <- function(
       as.character(resampling)[1L],
       isTRUE(target_aligned_pixels),
       isTRUE(crop_to_cutline),
+      isTRUE(cutline_all_touched),
       nodata_str(src_nodata, "src_nodata"),
       nodata_str(dst_nodata, "dst_nodata"),
       str(datatype),
