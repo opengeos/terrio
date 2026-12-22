@@ -22,9 +22,11 @@ SCHEMA = 1
 
 
 def rows(out):
-    """The results in `out/<cell>.jsonl`: {key: [terrio s, GDAL s, terrio / GDAL, terrio's counts]},
-    None where a tool failed, and the machine of the first file. The counts are of a read over HTTP
-    only, and None otherwise: requests, bytes received and peak memory in MB."""
+    """The results in `out/<cell>.jsonl`: {key: [terrio s, GDAL s, terrio / GDAL, terrio's counts,
+    values]}, None where a tool failed (in one sample or more), and the machine of the first file.
+    The counts are of a read over HTTP only, and None otherwise: requests, bytes received and peak
+    memory in MB. `values` compares terrio's output with GDAL's: "exact", "within_tol",
+    "checksum_match", or how it differs."""
     cells, machine = {}, {}
     for path in sorted(Path(out).glob("*.jsonl")):
         cell = path.stem
@@ -33,11 +35,13 @@ def rows(out):
             if "machine" in r:
                 machine = machine or r["machine"]
                 continue
-            seconds = lambda tool: r[tool]["total_s"] if isinstance(r.get(tool), dict) else None
+            # A tool that failed after a first sample has both a time, of that sample, and an error.
+            ok = lambda tool: isinstance(r.get(tool), dict) and f"{tool}_error" not in r
+            seconds = lambda tool: r[tool]["total_s"] if ok(tool) else None
             key = f"{cell} {r['format']} {r['fixture']} {r['access']} {r['source']}"
             t = r.get("terrio")
-            counts = [t["requests"], t["read_bytes"], round(t["rss_mb"])] if isinstance(t, dict) and "requests" in t else None
-            cells[key] = [seconds("terrio"), seconds("gdal"), r.get("time_ratio"), counts]
+            counts = [t["requests"], t["read_bytes"], round(t["rss_mb"])] if ok("terrio") and "requests" in t else None
+            cells[key] = [seconds("terrio"), seconds("gdal"), r.get("time_ratio"), counts, r.get("values")]
     return cells, machine
 
 
