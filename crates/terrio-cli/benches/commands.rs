@@ -15,10 +15,18 @@
 //!   of 128, whose coordinate statistics a bbox read can skip by;
 //! - `{<raster>}` or `{<raster>_<format>}`: a raster of 512 x 512 pixels, `dem` (Float32 in UTM
 //!   zone 31N, with a nodata block), `dem4326` (the same in EPSG:4326), `int16` (the DEM in whole
-//!   metres), `classes` (Byte, 4 classes: 1, 3, 5, 7) or `rgb` (three Byte bands); as a tiled (256 x 256)
+//!   metres), `classes` (Byte, 4 classes: 1, 3, 5, 7), `rgb` (three Byte bands) or `s2` (four UInt16
+//!   bands of reflectances, nodata 0 in a corner block, as a Sentinel-2 scene); as a tiled (256 x 256)
 //!   GeoTIFF with a compression (`none` by default, `deflate`, `deflate_p2` for DEFLATE with
-//!   predictor 2...), or `zarr` or `nc`;
+//!   predictor 2...), or `zarr` or `nc`. `<raster>@<side>` is the same raster with `side` pixels on a
+//!   side: `{s2@2048}`, `{dem@1024_zarr}`;
+//! - `{<name>}` of a line `input <name> <terrio arguments>`: the output `{out}` of that command, run
+//!   once before the case and not counted, for inputs the writer above does not make (a COG, Zarr
+//!   with other chunks or codecs, a mosaic, a VRT);
 //! - `{fresh_<input>}`: a copy of the input for each run, for commands that change their input.
+//!
+//! Words `KEY=VALUE` at the start of a case's command are environment variables of its process:
+//! `TERRIO_WARP_GRID=GDAL warp ...` (`build.rs` reads them).
 //!
 //! Each case runs its command twice, with one worker thread (`RAYON_NUM_THREADS=1`): first to load
 //! the EPSG table, start the thread pool and fill caches, then counted, on every thread. Valgrind
@@ -120,14 +128,17 @@ fn client_request(request: usize, arg: usize) {
     let _ = (request, arg);
 }
 
-/// Pixels on a side of every raster input, 262 144 pixels in all.
+/// Pixels on a side of a raster input without `@<side>`, 262 144 pixels in all.
 const SIDE: usize = 512;
+/// The lines of `cases.txt`, for the inputs made by a command.
+const CASES: &str = include_str!("cases.txt");
 const NODATA: f64 = -9999.0;
 /// 30 m pixels in UTM zone 31N.
 const UTM: [f64; 6] = [400_000.0, 30.0, 0.0, 5_100_000.0, 0.0, -30.0];
 
-/// A `SIDE` x `SIDE` raster of `bands` bands on `gt` in `epsg`, `value(band, row, col)` per pixel.
+/// A `side` x `side` raster of `bands` bands on `gt` in `epsg`, `value(band, row, col)` per pixel.
 fn grid(
+    side: usize,
     data_type: DataType,
     bands: usize,
     nodata: Option<f64>,
@@ -135,10 +146,10 @@ fn grid(
     gt: [f64; 6],
     value: impl Fn(usize, usize, usize) -> f64,
 ) -> RasterDataset {
-    let values = (0..bands * SIDE * SIDE).map(|i| value(i / (SIDE * SIDE), i / SIDE % SIDE, i % SIDE)).collect();
+    let values = (0..bands * side * side).map(|i| value(i / (side * side), i / side % side, i % side)).collect();
     let cfg = RasterConfig {
-        cols: SIDE,
-        rows: SIDE,
+        cols: side,
+        rows: side,
         bands,
         data_type,
         nodata: nodata.unwrap_or(NODATA),
@@ -159,20 +170,32 @@ fn elevation(row: usize, col: usize) -> f64 {
     }
 }
 
-/// The raster input `name`.
+/// The raster input `name`, or `name@<side>`.
 fn raster(name: &str) -> RasterDataset {
-    let step = 1.0 / SIDE as f64;
+    let (name, side) =
+        name.split_once('@').map_or((name, SIDE), |(n, s)| (n, s.parse().unwrap_or_else(|_| panic!("cases.txt: '{s}' is not a side"))));
+    let step = 1.0 / side as f64;
     match name {
-        "dem" => grid(DataType::F32, 1, Some(NODATA), 32631, UTM, |_, row, col| elevation(row, col)),
+        "dem" => grid(side, DataType::F32, 1, Some(NODATA), 32631, UTM, |_, row, col| elevation(row, col)),
         // One degree over France (2° to 3° E, 45° to 46° N), in EPSG:4326.
-        "dem4326" => grid(DataType::F32, 1, Some(NODATA), 4326, [2.0, step, 0.0, 46.0, 0.0, -step], |_, row, col| elevation(row, col)),
-        "int16" => grid(DataType::I16, 1, Some(NODATA), 32631, UTM, |_, row, col| elevation(row, col).round()),
-        "classes" => grid(DataType::U8, 1, None, 32631, UTM, |_, row, col| {
+        "dem4326" => {
+            grid(side, DataType::F32, 1, Some(NODATA), 4326, [2.0, step, 0.0, 46.0, 0.0, -step], |_, row, col| elevation(row, col))
+        }
+        "int16" => grid(side, DataType::I16, 1, Some(NODATA), 32631, UTM, |_, row, col| elevation(row, col).round()),
+        "classes" => grid(side, DataType::U8, 1, None, 32631, UTM, |_, row, col| {
             ((col as f64 / 37.0).sin() + (row as f64 / 29.0).cos() + 2.0).floor() * 2.0 + 1.0
         }),
-        "rgb" => grid(DataType::U8, 3, None, 32631, UTM, |band, row, col| {
+        "rgb" => grid(side, DataType::U8, 3, None, 32631, UTM, |band, row, col| {
             let (fx, fy) = (19.0 + 7.0 * band as f64, 13.0 + 5.0 * band as f64);
             (128.0 + 100.0 * (col as f64 / fx).sin() * (row as f64 / fy).cos()).round()
+        }),
+        // Reflectances from 200 to 3400, nodata (0) only in the top-left 64 x 64 block.
+        "s2" => grid(side, DataType::U16, 4, Some(0.0), 32631, UTM, |band, row, col| {
+            if row < 64 && col < 64 {
+                return 0.0;
+            }
+            let (fx, fy) = (23.0 + 5.0 * band as f64, 17.0 + 3.0 * band as f64);
+            (1200.0 + 400.0 * band as f64 + 1000.0 * (col as f64 / fx).sin() * (row as f64 / fy).cos()).round()
         }),
         other => panic!("cases.txt: unknown raster '{other}'"),
     }
@@ -219,8 +242,25 @@ fn write_geoarrow(layer: &Layer, path: &Path) {
     writer.close().expect("GeoArrow input");
 }
 
+/// The command of the line `input <name> <command>` of `cases.txt`.
+fn made_by(name: &str) -> Option<&'static str> {
+    CASES.lines().find_map(|line| line.trim().strip_prefix("input ")?.trim_start().strip_prefix(name)?.strip_prefix(char::is_whitespace))
+}
+
 /// The path of input `name` in `dir`, written there the first time.
 fn input(dir: &Path, name: &str) -> PathBuf {
+    if let Some(command) = made_by(name) {
+        // The output's extension, from `{out}.<ext>` in the command.
+        let ext =
+            command.split_once("{out}").and_then(|(_, tail)| tail.split_whitespace().next()).filter(|e| e.starts_with('.')).unwrap_or("");
+        let path = dir.join(format!("{name}{ext}"));
+        if !path.exists() {
+            let line = expand(dir, command, &dir.join(name), dir);
+            let shown = format!("{line:?}");
+            assert_eq!(terrio_cli::run(line), 0, "input {name}: {shown}");
+        }
+        return path;
+    }
     let (base, format) = name.split_once('_').unwrap_or((name, "none"));
     let ext = match format {
         "gpkg" | "fgb" | "parquet" | "zarr" | "nc" => format,
@@ -256,9 +296,15 @@ fn input(dir: &Path, name: &str) -> PathBuf {
 fn command_line(dir: &Path, command: &str, k: usize) -> Vec<OsString> {
     let run = dir.join(format!("run{k}"));
     std::fs::create_dir(&run).expect("run directory");
+    expand(dir, command, &run.join("out"), &run)
+}
+
+/// `command` as a command line, `{out}` replaced by `out`, the inputs by their paths in `dir` and
+/// their fresh copies in `run`.
+fn expand(dir: &Path, command: &str, out: &Path, run: &Path) -> Vec<OsString> {
     let path = |name: &str| {
         if name == "out" {
-            return run.join("out");
+            return out.to_path_buf();
         }
         let Some(name) = name.strip_prefix("fresh_") else { return input(dir, name) };
         let src = input(dir, name);

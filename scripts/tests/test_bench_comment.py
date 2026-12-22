@@ -9,6 +9,8 @@ import sys
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "bench_comment.py"
+sys.path.insert(0, str(SCRIPT.parent))
+import bench_comment  # noqa: E402
 
 
 def summary(name, new, old=None, cycles=None, function="warp_f32", memory=None):
@@ -98,6 +100,22 @@ def test_commands_show_their_command_line_and_section(tmp_path):
     out = comment(tmp_path, summary("write_zstd_u8", 1200, 1000, function="cli"))
     assert "| ⚠️ | `terrio translate --compress ZSTD`<br><sub>GeoTIFF encoding · `cli write_zstd_u8`</sub> | CPU |" in out
     assert "| ⚠️ GeoTIFF encoding | 1 |" in out
+
+
+def test_input_lines_are_not_cases_and_environment_goes_first(tmp_path, monkeypatch):
+    cases = tmp_path / "cases.txt"
+    cases.write_text(
+        "# Matrix: cells.\n"
+        "input s2_cog translate -f COG {s2} {out}.tif\n"
+        "matrix_grid TERRIO_WARP_GRID=GDAL warp -r lanczos {rgb} {out}.tif\n"
+        "matrix_cog translate {s2_cog} {out}.tif\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(bench_comment, "CASES", cases)
+    assert bench_comment.commands() == {
+        "matrix_grid": ("Matrix", "TERRIO_WARP_GRID=GDAL terrio warp -r lanczos"),
+        "matrix_cog": ("Matrix", "terrio translate"),
+    }
 
 
 def test_known_benchmarks_say_what_they_run(tmp_path):

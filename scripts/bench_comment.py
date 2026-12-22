@@ -151,8 +151,14 @@ def commands():
             area = re.split(r"[,.:]", line[2:], maxsplit=1)[0]
         elif line and not line.startswith("#"):
             name, _, args = line.partition(" ")
-            shown = (re.sub(r"\{[^}]*\}\S*", "…", a) for a in args.split() if not a.startswith("{"))
-            out[name] = (area, " ".join(["terrio", *shown]))
+            if name == "input":  # an input made by a command, not a case
+                continue
+            words = args.split()
+            env = []  # leading KEY=VALUE words: the case's environment
+            while words and re.fullmatch(r"[A-Z][A-Z0-9_]*=\S*", words[0]):
+                env.append(words.pop(0))
+            shown = (re.sub(r"\{[^}]*\}\S*", "…", a) for a in words if not a.startswith("{"))
+            out[name] = (area, " ".join([*env, "terrio", *shown]))
     return out
 
 
