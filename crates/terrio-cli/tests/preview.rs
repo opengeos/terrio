@@ -65,6 +65,47 @@ fn overwrite_replaces_the_file_and_leaves_nothing_beside_it() {
     assert_eq!(names, ["grid.asc", "grid.png"]);
 }
 
+/// `--overwrite` through a link updates the link's target and keeps its permissions; a file left
+/// at the temporary name by a killed run (the shell becomes terrio, so it has the same process id)
+/// is no obstacle, and a link there is not written through.
+#[test]
+#[cfg(unix)]
+fn overwrite_keeps_links_and_permissions_and_ignores_leftovers() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut failures = Vec::new();
+    for leftover in ["nothing", "a file", "a link"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        grid(root);
+        std::fs::write(root.join("real.png"), b"old").unwrap();
+        std::fs::set_permissions(root.join("real.png"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink("real.png", root.join("link.png")).unwrap();
+        std::fs::write(root.join("victim.bin"), b"keep me").unwrap();
+        let script = match leftover {
+            "a link" => r#"ln -s victim.bin ".link.png.$$.tmp"; exec "$0" "$@""#,
+            "a file" => r#"echo keep me > ".link.png.$$.tmp"; exec "$0" "$@""#,
+            _ => r#"exec "$0" "$@""#,
+        };
+        let made = Command::new("sh")
+            .args(["-c", script, env!("CARGO_BIN_EXE_terrio"), "preview", "grid.asc", "-o", "link.png", "--overwrite", "--width", "8"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        let what = format!("leftover: {leftover}");
+        let mut check = |ok: bool, claim: &str| {
+            if !ok {
+                failures.push(format!("{what}: {claim}"));
+            }
+        };
+        check(made.status.success(), &format!("the command works: {}", String::from_utf8_lossy(&made.stderr)));
+        check(std::fs::symlink_metadata(root.join("link.png")).unwrap().file_type().is_symlink(), "the link stays");
+        check(std::fs::read(root.join("real.png")).is_ok_and(|b| b.starts_with(b"\x89PNG")), "its target is updated");
+        check(std::fs::metadata(root.join("link.png")).unwrap().permissions().mode() & 0o777 == 0o600, "permissions are kept");
+        check(std::fs::read(root.join("victim.bin")).is_ok_and(|b| b == b"keep me"), "the file the leftover linked to is untouched");
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 #[test]
 fn sends_png_bytes_or_terminal_drawing_to_standard_output() {
     let dir = tempfile::tempdir().unwrap();
