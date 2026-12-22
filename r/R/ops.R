@@ -192,8 +192,8 @@ tr_warp <- function(
   if (!is.numeric(error_threshold) || length(error_threshold) != 1L || !is.finite(error_threshold) || error_threshold < 0) {
     stop("`error_threshold` must be a single non-negative finite number.", call. = FALSE)
   }
-  if (!is.null(dst) && (!is.character(dst) || length(dst) != 1L || is.na(dst))) {
-    stop("`dst` must be a single non-missing file path or `NULL`.", call. = FALSE)
+  if (!is.null(dst) && (!is.character(dst) || length(dst) != 1L || is.na(dst) || !nzchar(dst))) {
+    stop("`dst` must be a single non-missing, non-empty file path or `NULL`.", call. = FALSE)
   }
   .check_tile_size(tile_size)
   co <- .pack_write_options(options)
@@ -228,7 +228,7 @@ tr_warp <- function(
       cut_h
     )
   })
-  .new_terrio_rast(h)
+  .wrap_dst_rast(h, dst)
 }
 
 #' Transform Point Coordinates Between Coordinate Reference Systems
@@ -480,11 +480,11 @@ tr_dem <- function(
     options = NULL,
     kernel_version = "3.12",
     max_memory_mib = NULL) {
-  if (!is.null(dst) && (!is.character(dst) || length(dst) != 1L || is.na(dst))) {
-    stop("`dst` must be a single file path; pass `band` and later options by name.", call. = FALSE)
+  if (!is.null(dst) && (!is.character(dst) || length(dst) != 1L || is.na(dst) || !nzchar(dst))) {
+    stop("`dst` must be a single non-missing, non-empty file path; pass `band` and later options by name.", call. = FALSE)
   }
-  if (!is.null(color_file) && (!is.character(color_file) || length(color_file) != 1L || is.na(color_file))) {
-    stop("`color_file` must be a single non-missing file path or `NULL`.", call. = FALSE)
+  if (!is.null(color_file) && (!is.character(color_file) || length(color_file) != 1L || is.na(color_file) || !nzchar(color_file))) {
+    stop("`color_file` must be a single non-missing, non-empty file path or `NULL`.", call. = FALSE)
   }
   if (missing(processing)) {
     stop("`processing` is required, e.g. \"slope\" or \"color-relief\".", call. = FALSE)
@@ -536,7 +536,7 @@ tr_dem <- function(
       num(max_memory_mib, "max_memory_mib")
     )
   })
-  .new_terrio_rast(h)
+  .wrap_dst_rast(h, dst)
 }
 
 #' Fill Missing Pixels by Interpolation
@@ -1090,7 +1090,7 @@ tr_sample <- function(
       if (is.null(v) || length(v) != 1L || is.na(v)) {
         stop("each value in `options` must be one non-missing string or number.", call. = FALSE)
       }
-      as.character(v)
+      if (is.numeric(v)) format(v, scientific = FALSE, digits = 15L, trim = TRUE) else as.character(v)
     }, character(1), USE.NAMES = FALSE)
   )
 }
@@ -1099,4 +1099,12 @@ tr_sample <- function(
   if (!is.null(tile_size) && (!is.numeric(tile_size) || length(tile_size) != 1L || !is.finite(tile_size) || tile_size <= 0 || tile_size > .Machine$integer.max || tile_size != floor(tile_size))) {
     stop("`tile_size` must be a positive integer or `NULL`.", call. = FALSE)
   }
+}
+
+.wrap_dst_rast <- function(h, dst) {
+  if (is.null(dst)) {
+    return(.new_terrio_rast(h))
+  }
+  p <- normalizePath(dst, mustWork = FALSE)
+  .new_terrio_rast(h, path = p, lazy = TRUE, file_stamp = .file_stamp(p))
 }
