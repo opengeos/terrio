@@ -854,6 +854,22 @@ mod tests {
     }
 
     #[test]
+    fn ili2db_orders_the_columns_of_several_embedded_associations_by_the_name_of_the_role() {
+        let bytes = import_model(
+            "",
+            "TOPIC T = CLASS Z = z : TEXT*10; END Z; CLASS Q = q : TEXT*10; END Q; CLASS B = b : TEXT*10; END B; \
+             ASSOCIATION za = zz -- {1} Z; bb -- {0..*} B; END za; ASSOCIATION qa = qq -- {1} Q; b2 -- {0..*} B; END qa; END T;",
+        )
+        .unwrap();
+        // `ili2gpkg` 5.3.1 writes `qq` before `zz`, whatever the order of the associations.
+        let table = statement(&bytes, "t_b");
+        assert!(table.find(",qq INTEGER").unwrap() < table.find(",zz INTEGER").unwrap(), "{table}");
+        let schema = Db::new(bytes).unwrap().schema().unwrap();
+        let indexes: Vec<&str> = schema.iter().map(|(_, n, ..)| n.as_str()).filter(|n| n.starts_with("t_b_")).collect();
+        assert_eq!(indexes, ["t_b_t_basket_idx", "t_b_qq_idx", "t_b_zz_idx"]);
+    }
+
+    #[test]
     fn ili2db_gives_a_table_to_an_abstract_class_that_a_role_points_to() {
         let bytes = import_model(
             "",
@@ -883,6 +899,13 @@ mod tests {
             let e = import(&ili).err().unwrap().to_string();
             assert!(e.contains("INTERLIS model") && !e.contains("not supported yet"), "{what}: {e}");
         }
+        // An abstract class that nothing concrete extends is refused by `ili2c` even when a role points to it.
+        let e = import(
+            "CLASS A (ABSTRACT) = a : TEXT*10; END A; CLASS B = b : TEXT*10; END B; ASSOCIATION ab = a -- {0..1} A; b -- {0..*} B; END ab;",
+        )
+        .err()
+        .unwrap();
+        assert!(e.to_string().contains("no concrete class"), "{e}");
         let e = import_model(
             "",
             "TOPIC T1 = CLASS A = a : TEXT*10; END A; END T1; TOPIC T2 = DEPENDS ON M.T1; CLASS B = b : TEXT*10; END B; \

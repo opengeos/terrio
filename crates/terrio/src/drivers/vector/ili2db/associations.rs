@@ -195,6 +195,8 @@ pub(super) fn layout(model: &Model, at: usize, plan: &Plan, roots: &[Vec<Option<
         }
         places.push(Place::Embedded);
     }
+    // `ili2gpkg` writes the columns of the embedded associations of a class in the order of the names of their roles, by byte.
+    keys.iter_mut().for_each(|k| k.sort_by(|a, b| a.role.cmp(&b.role)));
     Ok(Layout { places, keys })
 }
 
