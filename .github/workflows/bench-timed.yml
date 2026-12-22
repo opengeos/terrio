@@ -1,0 +1,171 @@
+name: bench timed
+
+# The timed slice of the benchmark matrix: wall time of terrio and GDAL 3.13.3 on the same runner,
+# for the cells whose gains come from threads, which Valgrind runs one at a time
+# and so cannot show. Each cell's figure is terrio's time over GDAL's in the same run, which
+# leaves out most of the runner's speed. Display only: nothing here opens or updates an issue.
+on:
+  # Daily on main, after bench.yml (06:00 UTC); by hand on any branch to try a change (recorded on
+  # main only).
+  schedule:
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+    inputs:
+      cells:
+        description: "Cells to run (space-separated: t1 t2 t3 t5 t6 t7), empty for all"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-timed-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  timed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Reclaim runner disk
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: mamba-org/setup-micromamba@v3
+        with:
+          environment-name: perf
+          # As perf-matrix.yml: GDAL 3.13.3 and the readers the harness compares with.
+          create-args: python=3.12 gdal=3.13.3 libgdal-core=3.13.3 libgdal-arrow-parquet pyogrio pyarrow zarr>=3 numpy>=1.21 affine>=2.3 xarray dask-core shapely pip maturin
+          cache-environment: true
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+      - name: Restore the fixtures
+        id: fixtures
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/matrix
+          key: bench-timed-v1-fixtures-${{ hashFiles('scripts/perf_matrix.py') }}
+      - name: Make the fixtures
+        if: steps.fixtures.outputs.cache-hit != 'true'
+        shell: micromamba-shell {0}
+        run: |
+          for f in geotiff zarr zarr-convert warp warped-vrt flatgeobuf stac-cube; do
+            start=$(date +%s)
+            python scripts/perf_matrix.py fixtures --format "$f" --dir "$RUNNER_TEMP/matrix"
+            echo "$f fixtures: $(( $(date +%s) - start )) s"
+          done
+      - if: steps.fixtures.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/matrix
+          key: ${{ steps.fixtures.outputs.cache-primary-key }}
+      - name: Build terrio
+        shell: micromamba-shell {0}
+        run: |
+          maturin build --release -m python/Cargo.toml -o dist
+          python -m pip install --no-deps dist/*.whl
+      - name: Run the cells
+        shell: micromamba-shell {0}
+        env:
+          CELLS: ${{ inputs.cells }}
+        run: |
+          echo "cores: $(nproc)"
+          threads=$(nproc)
+          mkdir -p out
+          cell() {
+            name=$1; shift
+            case " ${CELLS:-t1 t2 t3 t5 t6 t7} " in *" ${name%[ab]} "*) ;; *) return 0 ;; esac
+            start=$(date +%s)
+            python scripts/perf_matrix.py run --samples 3 "$@" --threads "$threads" --dir "$RUNNER_TEMP/matrix" \
+              --out "out/$name.jsonl" > "out/$name.log" 2>&1 || { tail -n 20 "out/$name.log"; exit 1; }
+            echo "$name: $(( $(date +%s) - start )) s"
+          }
+          cell t1 --format geotiff-write --only u16_deflate_p2_t512 --access gtiff cog
+          # Over HTTP only: the local reads take 14 to 60 ms, and their ratio moved by up to a third between runs.
+          cell t2 --format zarr --only v3_shard2048_c256 v3_blosc_lz4_shuffle --access full windows16 threads4 --source http
+          cell t3 --format zarr-convert --only u16_c512 f32_c512 --access zstd
+          cell t5a --format warped-vrt --access tiles threads4
+          cell t5b --format warp --access bilinear
+          cell t6 --format flatgeobuf --only poly_index --access full
+          # The delay of a server near the data, and of a far one. One sample of the second: it waits
+          # for most of its time, which is the same from run to run.
+          cell t7a --format stac-cube --latency-ms 30
+          cell t7b --format stac-cube --latency-ms 500 --samples 1
+      - name: Summary
+        if: always()
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import glob, json
+          print("| cell | fixture | access | source | terrio s | GDAL s | terrio / GDAL |")
+          print("|---|---|---|---|---|---|---|")
+          for f in sorted(glob.glob("out/*.jsonl")):
+              for line in open(f):
+                  r = json.loads(line)
+                  t, g = r.get("terrio"), r.get("gdal")
+                  if not isinstance(t, dict):
+                      continue
+                  gs = f"{g['total_s']:.3f}" if isinstance(g, dict) else "-"
+                  ratio = f"{r['time_ratio']:.2f}" if r.get("time_ratio") else r.get("terrio_error", "-")
+                  print(f"| {f[4:-6]} | {r['fixture']} | {r['access']} | {r['source']} | {t['total_s']:.3f} | {gs} | {ratio} |")
+          PY
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: bench-timed
+          path: out
+
+  # Records main's run on the `bench-data` branch (scripts/bench_timed.py), which the dashboard
+  # shows. Main only: a branch's run is in its summary and artifact.
+  history:
+    needs: timed
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: bench-history
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: bench-timed
+          path: ${{ runner.temp }}/in
+      - name: Check out bench-data
+        run: |
+          git init -q "$RUNNER_TEMP/data"
+          cd "$RUNNER_TEMP/data"
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          git config "http.$GITHUB_SERVER_URL/.extraheader" "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch -q --depth=1 origin bench-data
+          git checkout -q -B bench-data FETCH_HEAD
+      - name: Record
+        run: |
+          data=$RUNNER_TEMP/data
+          record() { python3 scripts/bench_timed.py record "$RUNNER_TEMP/in" --sha "$GITHUB_SHA" --data "$data" --url "$RUN_URL"; }
+          record
+          # Push, starting again from the branch's head when another run pushed first, as bench.yml does.
+          for attempt in 1 2 3 4; do
+            git -C "$data" add -A
+            git -C "$data" commit -q -m "Timed run of ${GITHUB_SHA:0:12}"
+            if git -C "$data" push -q origin HEAD:refs/heads/bench-data; then
+              break
+            fi
+            [ "$attempt" = 4 ] && { echo "::error::Could not push bench-data"; exit 1; }
+            sleep $((attempt * 5))
+            git -C "$data" fetch -q --depth=1 origin bench-data
+            git -C "$data" reset -q --hard FETCH_HEAD
+            record
+          done
+          echo "Dashboard: https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/bench/" >> "$GITHUB_STEP_SUMMARY"
