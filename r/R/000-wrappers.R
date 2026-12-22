@@ -54,16 +54,16 @@ NULL
 }
 
 
-`tr_crop_bbox_impl` <- function(`r`, `ext`) {
+`tr_crop_bbox_impl` <- function(`r`, `ext`, `snap`) {
   `r` <- .savvy_extract_ptr(`r`, "terrio::TrRast")
-  .savvy_wrap_TrRast(.Call(savvy_tr_crop_bbox_impl__impl, `r`, `ext`))
+  .savvy_wrap_TrRast(.Call(savvy_tr_crop_bbox_impl__impl, `r`, `ext`, `snap`))
 }
 
 
-`tr_crop_vect_impl` <- function(`r`, `v`) {
+`tr_crop_vect_impl` <- function(`r`, `v`, `snap`) {
   `r` <- .savvy_extract_ptr(`r`, "terrio::TrRast")
   `v` <- .savvy_extract_ptr(`v`, "terrio::TrVect")
-  .savvy_wrap_TrRast(.Call(savvy_tr_crop_vect_impl__impl, `r`, `v`))
+  .savvy_wrap_TrRast(.Call(savvy_tr_crop_vect_impl__impl, `r`, `v`, `snap`))
 }
 
 

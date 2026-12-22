@@ -4,7 +4,7 @@
 \alias{tr_clip}
 \title{Clip a Raster to an Extent or Vector, Optionally Masking}
 \usage{
-tr_clip(x, y, mask = FALSE, all_touched = FALSE)
+tr_clip(x, y, mask = FALSE, all_touched = FALSE, snap = c("out", "in", "near"))
 }
 \arguments{
 \item{x}{A \code{terrio_rast}.}
@@ -20,24 +20,35 @@ nodata and crop to them. A raster with no nodata value keeps \code{0} there.}
 
 \item{all_touched}{Logical; include every pixel the polygons touch when
 \code{mask = TRUE}. Not supported yet.}
+
+\item{snap}{Grid snapping rule for unmasked clips (\code{mask = FALSE}): \code{"out"}
+(default, matching \verb{gdal raster clip --bbox}), \code{"in"} (whole pixels inside
+the extent), or \code{"near"} (nearest pixel boundary for an in-bounds extent,
+breaking half-pixel ties outward). Overhangs beyond GDAL's 0.001-pixel
+boundary tolerance are rejected in all modes, and the snapped window must
+cover at least one whole pixel.}
 }
 \value{
 A clipped \code{terrio_rast}.
 }
 \description{
-Clips a \code{terrio_rast} to an extent, snapped outward to the source grid as
-\verb{gdal raster clip --bbox} does (the extent must lie within the raster), or
-to the bounds of a vector (\code{terrio_vect}, \code{sf}, \code{SpatVector}, 'wk' vector, WKT/GeoJSON
-string) as \verb{gdal raster clip --geometry --only-bbox} does, using lazy window
-reads. With \code{mask = TRUE} and a polygon vector \code{y}, the raster is instead
-warped with the polygons as a cutline and cropped to them, as
-\code{gdalwarp -cutline -crop_to_cutline} does (see \code{\link[=tr_warp]{tr_warp()}}): pixels outside
-the polygon(s) become nodata, and a raster with no nodata value keeps \code{0}
-there.
+Clips a \code{terrio_rast} to an extent, snapped to the source grid according to
+\code{snap} (\code{"out"} by default, matching \verb{gdal raster clip --bbox}; \code{"in"} keeps
+only whole pixels inside the extent; \code{"near"} snaps each in-bounds edge to
+the nearest pixel boundary, breaking half-pixel ties outward), or to the
+bounds of a vector (\code{terrio_vect}, \code{sf}, \code{SpatVector}, 'wk' vector,
+WKT/GeoJSON string) as \verb{gdal raster clip --geometry --only-bbox} does, using
+lazy window reads (overhangs beyond GDAL's 0.001-pixel boundary tolerance are
+rejected in all \code{snap} modes). With \code{mask = TRUE} and a polygon vector
+\code{y}, the raster is instead warped with the polygons as a cutline and cropped
+to them, as \code{gdalwarp -cutline -crop_to_cutline} does (see \code{\link[=tr_warp]{tr_warp()}}):
+pixels outside the polygon(s) become nodata, and a raster with no nodata
+value keeps \code{0} there.
 }
 \examples{
 r <- tr_raster(matrix(seq_len(100), 10, 10, byrow = TRUE),
                ext = c(xmin = 0, ymin = 0, xmax = 10, ymax = 10), crs = "EPSG:4326")
+tr_clip(r, c(xmin = 2.2, ymin = 2.2, xmax = 7.8, ymax = 7.8), snap = "in")
 poly <- tr_vector("POLYGON ((2 2, 8 2, 8 8, 2 8, 2 2))", crs = "EPSG:4326")
 rc <- tr_clip(r, poly, mask = TRUE)
 dim(rc)

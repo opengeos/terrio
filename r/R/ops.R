@@ -3,15 +3,18 @@
 
 #' Clip a Raster to an Extent or Vector, Optionally Masking
 #'
-#' Clips a `terrio_rast` to an extent, snapped outward to the source grid as
-#' `gdal raster clip --bbox` does (the extent must lie within the raster), or
-#' to the bounds of a vector (`terrio_vect`, `sf`, `SpatVector`, 'wk' vector, WKT/GeoJSON
-#' string) as `gdal raster clip --geometry --only-bbox` does, using lazy window
-#' reads. With `mask = TRUE` and a polygon vector `y`, the raster is instead
-#' warped with the polygons as a cutline and cropped to them, as
-#' `gdalwarp -cutline -crop_to_cutline` does (see [tr_warp()]): pixels outside
-#' the polygon(s) become nodata, and a raster with no nodata value keeps `0`
-#' there.
+#' Clips a `terrio_rast` to an extent, snapped to the source grid according to
+#' `snap` (`"out"` by default, matching `gdal raster clip --bbox`; `"in"` keeps
+#' only whole pixels inside the extent; `"near"` snaps each in-bounds edge to
+#' the nearest pixel boundary, breaking half-pixel ties outward), or to the
+#' bounds of a vector (`terrio_vect`, `sf`, `SpatVector`, 'wk' vector,
+#' WKT/GeoJSON string) as `gdal raster clip --geometry --only-bbox` does, using
+#' lazy window reads (overhangs beyond GDAL's 0.001-pixel boundary tolerance are
+#' rejected in all `snap` modes). With `mask = TRUE` and a polygon vector
+#' `y`, the raster is instead warped with the polygons as a cutline and cropped
+#' to them, as `gdalwarp -cutline -crop_to_cutline` does (see [tr_warp()]):
+#' pixels outside the polygon(s) become nodata, and a raster with no nodata
+#' value keeps `0` there.
 #'
 #' @param x A `terrio_rast`.
 #' @param y A named numeric extent `c(xmin = , ymin = , xmax = , ymax = )`,
@@ -23,15 +26,26 @@
 #'   nodata and crop to them. A raster with no nodata value keeps `0` there.
 #' @param all_touched Logical; include every pixel the polygons touch when
 #'   `mask = TRUE`. Not supported yet.
+#' @param snap Grid snapping rule for unmasked clips (`mask = FALSE`): `"out"`
+#'   (default, matching `gdal raster clip --bbox`), `"in"` (whole pixels inside
+#'   the extent), or `"near"` (nearest pixel boundary for an in-bounds extent,
+#'   breaking half-pixel ties outward). Overhangs beyond GDAL's 0.001-pixel
+#'   boundary tolerance are rejected in all modes, and the snapped window must
+#'   cover at least one whole pixel.
 #' @return A clipped `terrio_rast`.
 #' @export
 #' @examples
 #' r <- tr_raster(matrix(seq_len(100), 10, 10, byrow = TRUE),
 #'                ext = c(xmin = 0, ymin = 0, xmax = 10, ymax = 10), crs = "EPSG:4326")
+#' tr_clip(r, c(xmin = 2.2, ymin = 2.2, xmax = 7.8, ymax = 7.8), snap = "in")
 #' poly <- tr_vector("POLYGON ((2 2, 8 2, 8 8, 2 8, 2 2))", crs = "EPSG:4326")
 #' rc <- tr_clip(r, poly, mask = TRUE)
 #' dim(rc)
-tr_clip <- function(x, y, mask = FALSE, all_touched = FALSE) {
+tr_clip <- function(x, y, mask = FALSE, all_touched = FALSE, snap = c("out", "in", "near")) {
+  snap <- if (missing(snap)) "out" else tolower(trimws(.scalar_str(snap, "snap")))
+  if (!snap %in% c("out", "in", "near")) {
+    stop("`snap` must be `\"out\"`, `\"in\"`, or `\"near\"`.", call. = FALSE)
+  }
   .check_bbox_crs(y, x)
   if (inherits(y, "terrio_rast") && !.same_crs(tr_crs(y), tr_crs(x))) {
     stop("`y`'s CRS differs from `x`'s; reproject it first, e.g. with `tr_warp()`.", call. = FALSE)
@@ -41,17 +55,20 @@ tr_clip <- function(x, y, mask = FALSE, all_touched = FALSE) {
     if (isTRUE(mask)) {
       stop("`mask = TRUE` needs polygons for `y`; an extent or a raster only clips.", call. = FALSE)
     }
-    h <- .with_rast_io(x, function(rh) tr_crop_bbox_impl(rh, ext))
+    h <- .with_rast_io(x, function(rh) tr_crop_bbox_impl(rh, ext, snap))
     return(.new_terrio_rast(h))
   }
   v <- if (inherits(y, "terrio_vect")) y else tr_vector(y)
   if (isTRUE(mask)) {
+    if (!identical(snap, "out")) {
+      stop("`snap` applies only to unmasked clips (`mask = FALSE`); `mask = TRUE` warps with `crop_to_cutline = TRUE`.", call. = FALSE)
+    }
     if (isTRUE(all_touched)) {
       stop("`all_touched = TRUE` is not supported for cutline masks yet", call. = FALSE)
     }
     return(tr_warp(x, cutline = v, crop_to_cutline = TRUE))
   }
-  h <- .with_rast_io(x, function(rh) tr_crop_vect_impl(rh, .vect_handle(v)))
+  h <- .with_rast_io(x, function(rh) tr_crop_vect_impl(rh, .vect_handle(v), snap))
   .new_terrio_rast(h)
 }
 

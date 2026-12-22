@@ -14,7 +14,7 @@ use terrio::{
         contour::{ContourOptions, contour_lazy, parse_level},
         dem::{DemOptions, DemProduct, GradientAlg, Shading, TriAlg, dem},
         pixel_info::{IncludeFields, PixelInfo, PixelInfoOptions, Position, PositionCrs, pixel_info, pixel_info_layer},
-        raster_clip::{bbox_window, vector_bbox_window},
+        raster_clip::{BboxSnap, bbox_window_snapped, vector_bbox_window_snapped},
         rasterize::{Grid, MergeAlg, RasterizeOptions, rasterize, rasterize_on},
         warp::{Cutline, WarpOptions, warp_lazy},
         zonal::{Statistic, ZonalBand, ZonalOptions, ZonalRaster, ZonalSource, ZonalWeight, zonal_stats},
@@ -97,28 +97,29 @@ fn read_window_as_raster(r: &TrRast, w: terrio::Window) -> savvy::Result<TrRast>
     Ok(TrRast::from_dataset(ds))
 }
 
-fn crop_bbox_inner(r: &TrRast, bbox: [f64; 4]) -> savvy::Result<TrRast> {
-    // `gdal raster clip --bbox`: snapped outward; the bbox must lie within the raster.
+fn crop_bbox_inner(r: &TrRast, bbox: [f64; 4], snap: BboxSnap) -> savvy::Result<TrRast> {
     let (gt, width, height, _) = r.grid_metadata()?;
-    let w = bbox_window(&gt, width, height, bbox).map_err(to_err)?;
+    let w = bbox_window_snapped(&gt, width, height, bbox, snap).map_err(to_err)?;
     read_window_as_raster(r, Window::new(w.x, w.y, w.width, w.height))
 }
 
-// Crop a raster to `[xmin, xmax, ymin, ymax]` using lazy window reads, with optional polygon masking.
+// Crop a raster to `[xmin, xmax, ymin, ymax]` using lazy window reads with `snap` (`out`, `in`, `near`).
 #[savvy]
-pub fn tr_crop_bbox_impl(r: &TrRast, ext: RealSexp) -> savvy::Result<TrRast> {
+pub fn tr_crop_bbox_impl(r: &TrRast, ext: RealSexp, snap: &str) -> savvy::Result<TrRast> {
     let e = ext.as_slice();
     if e.len() != 4 {
         return Err(savvy::Error::new("`ext` must have 4 values"));
     }
-    crop_bbox_inner(r, [e[0], e[2], e[1], e[3]])
+    let snap = BboxSnap::parse(snap).map_err(to_err)?;
+    crop_bbox_inner(r, [e[0], e[2], e[1], e[3]], snap)
 }
 
-// Crop a raster to a vector layer's extent (`gdal raster clip --geometry --only-bbox`).
+// Crop a raster to a vector layer's extent (`gdal raster clip --geometry --only-bbox`) with `snap`.
 #[savvy]
-pub fn tr_crop_vect_impl(r: &TrRast, v: &TrVect) -> savvy::Result<TrRast> {
+pub fn tr_crop_vect_impl(r: &TrRast, v: &TrVect, snap: &str) -> savvy::Result<TrRast> {
+    let snap = BboxSnap::parse(snap).map_err(to_err)?;
     let (gt, width, height, srs) = r.grid_metadata()?;
-    let w = vector_bbox_window(&gt, width, height, &srs, v.active_layer()?).map_err(to_err)?;
+    let w = vector_bbox_window_snapped(&gt, width, height, &srs, v.active_layer()?, snap).map_err(to_err)?;
     read_window_as_raster(r, Window::new(w.x, w.y, w.width, w.height))
 }
 

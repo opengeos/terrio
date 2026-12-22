@@ -14,10 +14,38 @@ use crate::crs::{SpatialRef, Transformer};
 use crate::vector::{Geometry, Layer};
 use crate::{Error, Result, Window};
 
+/// How a bounding-box clip rounds its edges to the source pixel grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BboxSnap {
+    /// Round outward so every pixel overlapping the bbox (beyond GDAL's 0.001-pixel boundary
+    /// tolerance) is included, as `gdal raster clip --bbox` does (reference: GDAL 3.13.3).
+    #[default]
+    Out,
+    /// Round inward so only whole pixels lying inside the bbox (within a symmetric 0.001-pixel
+    /// boundary tolerance) are included.
+    In,
+    /// Snap each in-bounds edge to the nearest pixel boundary, breaking half-pixel ties
+    /// outward (within a scale-aware floating-point tolerance of at least `1e-7` pixels for
+    /// coordinate inversion; keeping every pixel whose center lies within or on the bbox).
+    Near,
+}
+
+impl BboxSnap {
+    /// Parses `"out"`, `"in"` or `"near"` (case-insensitive).
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "out" => Ok(Self::Out),
+            "in" => Ok(Self::In),
+            "near" => Ok(Self::Near),
+            other => Err(Error::InvalidArgument(format!("unknown snap mode '{other}': expected 'out', 'in' or 'near'"))),
+        }
+    }
+}
+
 /// The window of a north-up `width` x `height` grid with geotransform `gt` that covers `bbox`
 /// (`[xmin, ymin, xmax, ymax]`), rounded to whole pixels: an edge within GDAL's 0.001-pixel
 /// tolerance of a pixel boundary snaps to that boundary (inward or outward), and other edges
-/// round outward.
+/// round outward (reference: GDAL 3.13.3).
 ///
 /// # Errors
 ///
@@ -25,6 +53,21 @@ use crate::{Error, Result, Window};
 /// not north-up, when the bbox is inverted, when it does not lie within the grid, or when it
 /// snaps to an empty window.
 pub fn bbox_window(gt: &[f64; 6], width: usize, height: usize, bbox: [f64; 4]) -> Result<Window> {
+    bbox_window_snapped(gt, width, height, bbox, BboxSnap::Out)
+}
+
+/// [`bbox_window`] with an explicit [`BboxSnap`] rule (`Out`, `In` or `Near`).
+///
+/// The bbox must lie within the source grid (overhangs beyond GDAL's 0.001-pixel boundary
+/// tolerance are rejected in every mode, even when `In` or `Near` would otherwise snap inside)
+/// and cover at least one whole pixel after snapping.
+///
+/// # Errors
+///
+/// [`Error::InvalidArgument`] when the geotransform is not finite, when the grid is rotated or
+/// not north-up, when the bbox is inverted, when it does not lie within the grid, or when it
+/// snaps to an empty window.
+pub fn bbox_window_snapped(gt: &[f64; 6], width: usize, height: usize, bbox: [f64; 4], snap: BboxSnap) -> Result<Window> {
     let invalid = |s: &str| Error::InvalidArgument(s.to_string());
     if !gt.iter().all(|v| v.is_finite()) {
         return Err(invalid("raster bbox clip requires a finite geotransform"));
@@ -35,10 +78,33 @@ pub fn bbox_window(gt: &[f64; 6], width: usize, height: usize, bbox: [f64; 4]) -
     if !bbox.iter().all(|v| v.is_finite()) || bbox[2] <= bbox[0] || bbox[3] <= bbox[1] {
         return Err(invalid("raster clip bbox must be finite with xmin < xmax and ymin < ymax"));
     }
-    let x0 = ((bbox[0] - gt[0]) / gt[1] + 0.001).floor();
-    let y0 = ((bbox[3] - gt[3]) / gt[5] + 0.001).floor();
-    let x1 = ((bbox[2] - gt[0]) / gt[1] - 0.001).ceil();
-    let y1 = ((bbox[1] - gt[3]) / gt[5] - 0.001).ceil();
+    let u0 = (bbox[0] - gt[0]) / gt[1];
+    let v0 = (bbox[3] - gt[3]) / gt[5];
+    let u1 = (bbox[2] - gt[0]) / gt[1];
+    let v1 = (bbox[1] - gt[3]) / gt[5];
+    let out_x0 = (u0 + 0.001).floor();
+    let out_y0 = (v0 + 0.001).floor();
+    let out_x1 = (u1 - 0.001).ceil();
+    let out_y1 = (v1 - 0.001).ceil();
+    if out_x0 < 0. || out_y0 < 0. || out_x1 > width as f64 || out_y1 > height as f64 {
+        return Err(invalid("raster clip bbox must lie within the source"));
+    }
+    // Scale the half-pixel tie tolerance per axis with coordinate magnitude and pixel size
+    // (retaining 1e-7 px as a floor) so binary64 coordinate-inversion round-trip error does
+    // not drop boundary pixels at large coordinate-to-resolution ratios.
+    let near_eps = |origin: f64, lo: f64, hi: f64, step: f64| {
+        let scale = origin.abs().max(lo.abs()).max(hi.abs()) / step.abs();
+        (8.0 * f64::EPSILON * scale).clamp(1e-7, 0.25)
+    };
+    let (x0, y0, x1, y1) = match snap {
+        BboxSnap::Out => (out_x0, out_y0, out_x1, out_y1),
+        BboxSnap::In => ((u0 - 0.001).ceil(), (v0 - 0.001).ceil(), (u1 + 0.001).floor(), (v1 + 0.001).floor()),
+        BboxSnap::Near => {
+            let ex = near_eps(gt[0], bbox[0], bbox[2], gt[1]);
+            let ey = near_eps(gt[3], bbox[1], bbox[3], gt[5]);
+            ((u0 - 0.5 - ex).ceil(), (v0 - 0.5 - ey).ceil(), (u1 + 0.5 + ex).floor(), (v1 + 0.5 + ey).floor())
+        }
+    };
     if x0 < 0. || y0 < 0. || x1 > width as f64 || y1 > height as f64 {
         return Err(invalid("raster clip bbox must lie within the source"));
     }
@@ -71,6 +137,23 @@ pub fn bbox_window(gt: &[f64; 6], width: usize, height: usize, bbox: [f64; 4]) -
 /// [`Error::InvalidArgument`] when the layer has no areal feature, an areal feature is invalid,
 /// or the window is rejected by [`bbox_window`]; a CRS transformation error otherwise.
 pub fn vector_bbox_window(gt: &[f64; 6], width: usize, height: usize, raster_srs: &SpatialRef, layer: &Layer) -> Result<Window> {
+    vector_bbox_window_snapped(gt, width, height, raster_srs, layer, BboxSnap::Out)
+}
+
+/// [`vector_bbox_window`] with an explicit [`BboxSnap`] rule (`Out`, `In` or `Near`).
+///
+/// # Errors
+///
+/// [`Error::InvalidArgument`] when the layer has no areal feature, an areal feature is invalid,
+/// or the window is rejected by [`bbox_window_snapped`]; a CRS transformation error otherwise.
+pub fn vector_bbox_window_snapped(
+    gt: &[f64; 6],
+    width: usize,
+    height: usize,
+    raster_srs: &SpatialRef,
+    layer: &Layer,
+    snap: BboxSnap,
+) -> Result<Window> {
     // The template rules of GDAL's clip: areal features only, valid, at least one.
     // Validity needs the vector-ops geometry engine; without it only the areal filter applies.
     #[cfg(feature = "vector-ops")]
@@ -81,7 +164,7 @@ pub fn vector_bbox_window(gt: &[f64; 6], width: usize, height: usize, raster_srs
     let layer_srs = SpatialRef::from_layer(layer);
     warn_if_raster_has_no_crs(&layer_srs, raster_srs);
     let ext = bounds_in(ext, &layer_srs, raster_srs)?;
-    bbox_window(gt, width, height, [ext.0, ext.1, ext.2, ext.3])
+    bbox_window_snapped(gt, width, height, [ext.0, ext.1, ext.2, ext.3], snap)
 }
 
 /// Whether `g` is areal, as GDAL's clip template tests `getDimension() == 2`: a collection is
@@ -202,6 +285,69 @@ mod tests {
     fn empty_layer_is_invalid_argument() {
         let utm = SpatialRef::from_epsg(32613).unwrap();
         assert!(matches!(vector_bbox_window(&UTM_GT, 1200, 600, &utm, &Layer::new("e")), Err(Error::InvalidArgument(_))));
+    }
+
+    #[test]
+    fn bbox_snap_modes_match_out_near_and_in() {
+        use super::{BboxSnap, bbox_window_snapped, vector_bbox_window_snapped};
+
+        assert_eq!(BboxSnap::parse("out").unwrap(), BboxSnap::Out);
+        assert_eq!(BboxSnap::parse("IN").unwrap(), BboxSnap::In);
+        assert_eq!(BboxSnap::parse(" near ").unwrap(), BboxSnap::Near);
+        assert!(BboxSnap::parse("invalid").is_err());
+
+        // [112, 148, 138, 173] over GT [100, 10, 0, 200, 0, -10]:
+        // u0=1.2, u1=3.8, v0=2.7, v1=5.2
+        let bbox = [112.0, 148.0, 138.0, 173.0];
+        let w_out = bbox_window_snapped(&GT, 10, 10, bbox, BboxSnap::Out).unwrap();
+        assert_eq!((w_out.x, w_out.y, w_out.width, w_out.height), (1, 2, 3, 4));
+        let w_near = bbox_window_snapped(&GT, 10, 10, bbox, BboxSnap::Near).unwrap();
+        assert_eq!((w_near.x, w_near.y, w_near.width, w_near.height), (1, 3, 3, 2));
+        let w_in = bbox_window_snapped(&GT, 10, 10, bbox, BboxSnap::In).unwrap();
+        assert_eq!((w_in.x, w_in.y, w_in.width, w_in.height), (2, 3, 1, 2));
+
+        // Half-pixel tie-breaking in Near: exact 0.5 breaks outward, >0.5 rounds inward.
+        let w_tie = bbox_window_snapped(&GT, 10, 10, [115.0, 145.0, 135.0, 175.0], BboxSnap::Near).unwrap();
+        assert_eq!((w_tie.x, w_tie.y, w_tie.width, w_tie.height), (1, 2, 3, 4));
+        let w_past = bbox_window_snapped(&GT, 10, 10, [115.01, 145.01, 134.99, 174.99], BboxSnap::Near).unwrap();
+        assert_eq!((w_past.x, w_past.y, w_past.width, w_past.height), (2, 3, 1, 2));
+        // Fractional-resolution half-pixel tie where `(bbox - gt[0]) / gt[1]` incurs binary64 round-trip error.
+        let gt_frac = [100.0, 0.1, 0.0, 200.0, 0.0, -10.0];
+        let w_frac_tie = bbox_window_snapped(&gt_frac, 10, 10, [100.15, 145.0, 100.35, 175.0], BboxSnap::Near).unwrap();
+        assert_eq!((w_frac_tie.x, w_frac_tie.y, w_frac_tie.width, w_frac_tie.height), (1, 2, 3, 4));
+        // Large coordinate-to-resolution ratios (sub-mm UTM easting and mm UTM northing).
+        let gt_east = [500000.0, 0.0001, 0.0, 200.0, 0.0, -10.0];
+        let w_east_tie = bbox_window_snapped(&gt_east, 10, 10, [500000.00015, 145.0, 500000.00035, 175.0], BboxSnap::Near).unwrap();
+        assert_eq!((w_east_tie.x, w_east_tie.y, w_east_tie.width, w_east_tie.height), (1, 2, 3, 4));
+        let w_east_past = bbox_window_snapped(&gt_east, 10, 10, [500000.0001501, 145.01, 500000.0003499, 174.99], BboxSnap::Near).unwrap();
+        assert_eq!((w_east_past.x, w_east_past.y, w_east_past.width, w_east_past.height), (2, 3, 1, 2));
+
+        let gt_north = [100.0, 10.0, 0.0, 4480000.0, 0.0, -0.001];
+        let w_north_tie = bbox_window_snapped(&gt_north, 10, 10, [115.0, 4479999.9945, 135.0, 4479999.9975], BboxSnap::Near).unwrap();
+        assert_eq!((w_north_tie.x, w_north_tie.y, w_north_tie.width, w_north_tie.height), (1, 2, 3, 4));
+        let w_north_past =
+            bbox_window_snapped(&gt_north, 10, 10, [115.01, 4479999.994501, 134.99, 4479999.997499], BboxSnap::Near).unwrap();
+        assert_eq!((w_north_past.x, w_north_past.y, w_north_past.width, w_north_past.height), (2, 3, 1, 2));
+
+        // Symmetric 0.001-pixel edge tolerance in In.
+        let w_in_tol = bbox_window_snapped(&GT, 10, 10, [110.005, 149.995, 129.995, 180.005], BboxSnap::In).unwrap();
+        assert_eq!((w_in_tol.x, w_in_tol.y, w_in_tol.width, w_in_tol.height), (1, 2, 2, 3));
+
+        // Empty snapped windows error in In and Near.
+        assert!(bbox_window_snapped(&GT, 10, 10, [112.0, 152.0, 118.0, 158.0], BboxSnap::In).is_err());
+        assert!(bbox_window_snapped(&GT, 10, 10, [115.1, 155.1, 124.9, 164.9], BboxSnap::Near).is_err());
+
+        // Out-of-bounds bbox rejected across all 3 modes.
+        for snap in [BboxSnap::Out, BboxSnap::In, BboxSnap::Near] {
+            assert!(bbox_window_snapped(&GT, 10, 10, [96.0, 150.0, 130.0, 180.0], snap).is_err());
+        }
+
+        // vector_bbox_window_snapped across Out, Near, In.
+        let layer = poly_layer(Some(32613), &[(112.0, 148.0), (138.0, 148.0), (138.0, 173.0), (112.0, 173.0), (112.0, 148.0)]);
+        let srs = SpatialRef::from_epsg(32613).unwrap();
+        assert_eq!(vector_bbox_window_snapped(&GT, 10, 10, &srs, &layer, BboxSnap::Out).unwrap(), w_out);
+        assert_eq!(vector_bbox_window_snapped(&GT, 10, 10, &srs, &layer, BboxSnap::Near).unwrap(), w_near);
+        assert_eq!(vector_bbox_window_snapped(&GT, 10, 10, &srs, &layer, BboxSnap::In).unwrap(), w_in);
     }
 
     #[test]
