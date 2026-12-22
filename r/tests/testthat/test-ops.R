@@ -667,7 +667,7 @@ test_that("tr_warp validates options early and exposes kernel_version, grid_inva
   expect_error(tr_warp(r, crop_to_cutline = TRUE), "cutline")
 
   # Invalid write_options fail before warping.
-  expect_error(tr_warp(r, dst = tempfile(fileext = ".tif"), format = "NO_SUCH_FORMAT"), "NO_SUCH_FORMAT|format|unsupported")
+  expect_error(tr_warp(r, dst = tempfile(fileext = ".tif"), format = "NO_SUCH_FORMAT"), "NO_SUCH_FORMAT|unknown.*format|unsupported")
 
   # kernel_version accepts 3.12 and 3.13 and rejects others.
   w312 <- tr_warp(r, "EPSG:3857", resampling = "bilinear", kernel_version = "3.12")
@@ -698,9 +698,11 @@ test_that("tr_warp validates options early and exposes kernel_version, grid_inva
   # Explicit non-VRT format with a .vrt destination is rejected.
   expect_error(tr_warp(r, dst = tempfile(fileext = ".vrt"), format = "GTiff"), "format")
 
-  # init warps onto an initial raster, and rejects VRT output.
+  # init warps onto an initial raster, rejects mismatched grids, and rejects VRT output.
   init_r <- tr_raster(matrix(-1, dim(w313)[1L], dim(w313)[2L]), ext = tr_bounds(w313), crs = "EPSG:3857")
   wi <- tr_warp(r, "EPSG:3857", init = init_r)
   expect_identical(dim(wi), dim(init_r))
+  bad_init <- tr_raster(matrix(-1, dim(w313)[2L], dim(w313)[1L]), ext = c(xmin = 0, ymin = 0, xmax = 1, ymax = 1), crs = "EPSG:3857")
+  expect_error(tr_warp(r, "EPSG:3857", init = bad_init), "output grid")
   expect_error(tr_warp(r, dst = tempfile(fileext = ".vrt"), init = init_r), "init")
 })

@@ -129,12 +129,16 @@ tr_clip <- function(x, y, mask = FALSE, all_touched = FALSE, snap = c("out", "in
 #' @param transformer_options Optional named list or named character vector of
 #'   transformer options (matching `gdalwarp -to`).
 #' @param warp_options Optional named list or named character vector of warp
-#'   options (matching `gdalwarp -wo`: `SOURCE_EXTRA`, `SAMPLE_STEPS`).
+#'   options (matching `gdalwarp -wo`): `SOURCE_EXTRA` (integer) and
+#'   `SAMPLE_STEPS` (only `"ALL"` is accepted). Unsupported keys or values
+#'   error.
 #' @param init Optional `terrio_rast` holding initial values for the output
 #'   grid; pixels no valid source pixel reaches keep those values.
 #' @param dst Optional output path. The result is written there and `tr_warp()`
 #'   returns it opened lazily. Warped VRT output (`.vrt` or `format = "VRT"`)
-#'   is supported for single-source path-backed rasters.
+#'   is supported for single-source path-backed rasters without `cutline`,
+#'   `compress`, `tile_size`, `bigtiff`, `options`, or `init`; note that
+#'   `VirtualRaster::warped()` maps `"auto"` alpha handling to `"none"`.
 #' @param format Output format name for `dst` (e.g. `"GTiff"`, `"COG"`);
 #'   default from the file extension.
 #' @param compress Output compression for `dst` (e.g. `"DEFLATE"`).
