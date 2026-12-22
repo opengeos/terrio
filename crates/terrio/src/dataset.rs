@@ -857,8 +857,14 @@ pub(crate) fn open_raster_whole(path: &str) -> Result<crate::LazyRaster> {
                 }
                 Ok(raster)
             }
+            Ok(_) => Ok(raster),
             Err(e) if e.is_resource_refusal() => Err(e),
-            _ => Ok(raster),
+            // The pixels were read all the same, but any mask is missing.
+            Err(e) => {
+                let e = naming_resolved_dataset(e, path, &copy);
+                crate::warnings::warn(format!("the raster is opened without its mask, if any, whose reader refused it: {e}"));
+                Ok(raster)
+            }
         },
         _ => {
             raster.find_sidecar_mask(path)?;

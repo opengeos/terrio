@@ -751,7 +751,7 @@ nearest = terrio.fill_nodata("image.tif", band=2, mask="validity.tif",
 
 Inputs and masks may also be `terrio.Raster` objects. The result is a new, single-band
 raster, retaining the selected band's type, nodata, georeferencing, description, unit,
-scale, offset and color table. The mask is zero
+scale, offset, color interpretation, color table, categories and attribute table. The mask is zero
 at holes and nonzero at donors; without it, the source mask or nodata defines holes.
 Distances are in pixels; zero searches the whole image. Smoothing affects only filled
 pixels and preserves the first/last rows. Valid source samples remain unchanged.

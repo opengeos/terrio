@@ -644,7 +644,8 @@ tr_info <- function(x, stats = FALSE) {
 #'   [tr_overviews()] (`NULL` for full resolution).
 #' @param unscale Logical; apply band scale/offset metadata when `TRUE` (returns
 #'   `float64` bands).
-#' @return A `terrio_rast` covering the requested window, with the mask of its pixels.
+#' @return A `terrio_rast` covering the requested window. The pixels that `x`
+#'   masks are `NA` in it too.
 #' @export
 #' @examples
 #' r <- tr_raster(matrix(seq_len(100), 10, 10, byrow = TRUE), crs = "EPSG:4326")

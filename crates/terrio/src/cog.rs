@@ -3776,7 +3776,7 @@ impl LazyRaster {
 
     /// Opens a raster and reads it whole into memory, as [`crate::open_raster`] and as fast, with
     /// its per-dataset mask, which a [`RasterDataset`] does not hold. Overviews are left out. A
-    /// remote file is downloaded once.
+    /// remote file is downloaded once. A raster read through GDAL has no internal mask.
     pub fn open_whole(path: &str) -> Result<Self> {
         crate::dataset::open_raster_whole(path)
     }
