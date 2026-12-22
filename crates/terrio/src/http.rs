@@ -2992,19 +2992,10 @@ pub(crate) fn request_response(
             )));
         }
         if matches!(status, 429 | 500 | 502 | 503 | 504) && attempt < options.max_retry && !cancelled() {
-            // A rate limit's `Retry-After` (seconds or a date, at most a minute), else the backoff.
-            let retry_after = response.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(retry_after_seconds);
-            let delay = match retry_after {
-                Some(secs) => {
-                    let delay = Duration::from_secs(secs.min(60));
-                    retry_warning(status, &url, delay, 0);
-                    delay
-                }
-                None => {
-                    retry_warning(status, &url, options.retry_delay, attempt);
-                    options.retry_delay.saturating_mul(1 << attempt.min(16))
-                }
-            };
+            // A `Retry-After` (at most a minute) is the least wait; the backoff is never shorter.
+            let asked_wait = retry_asked(response.headers().get("retry-after").and_then(|v| v.to_str().ok()));
+            let delay = asked_wait.max(options.retry_delay.saturating_mul(1 << attempt.min(16)));
+            retry_warning(status, &url, delay, 0);
             sleep_unless_cancelled(delay);
             // Cancelled while backing off: this answer is the result, and the request is not sent again.
             if !cancelled() {
@@ -7549,6 +7540,27 @@ pub(crate) mod tests {
         let times = times.lock().unwrap();
         assert_eq!(times.len(), 3, "the first request and two retries");
         assert!(times[2] - times[0] >= Duration::from_millis(300), "asked again after {:?}", times[2] - times[0]);
+    }
+
+    /// A JSON request (a STAC search, a page of an OGC API) waits as a range read does: a
+    /// `Retry-After` is the least wait, and one of zero keeps the retry delay.
+    #[test]
+    fn a_json_request_waits_for_retry_after_and_at_least_the_retry_delay() {
+        let send = |url: &str, body: Option<&[u8]>, delay: &str| {
+            crate::config::with_options(&[("TERRIO_HTTP_MAX_RETRY", "2"), ("TERRIO_HTTP_RETRY_DELAY", delay)], || {
+                request(if body.is_some() { "POST" } else { "GET" }, url, body, &[], 1000, Redirects::Any)
+            })
+        };
+        for body in [None, Some(&b"{}"[..])] {
+            let (url, times) = serve_busy("0", Duration::from_secs(60));
+            assert!(send(&url, body, "0.1").is_err());
+            let times = times.lock().unwrap();
+            assert_eq!(times.len(), 3, "the first request and two retries");
+            assert!(times[2] - times[0] >= Duration::from_millis(300), "asked again after {:?}", times[2] - times[0]);
+        }
+        let (url, times) = serve_busy("1", Duration::from_millis(900));
+        assert_eq!(send(&url, None, "0.001").unwrap().len(), 100);
+        assert_eq!(times.lock().unwrap().len(), 2, "one 429, then the retry");
     }
 
     /// A cancelled read does not sit out a long `Retry-After`.
