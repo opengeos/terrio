@@ -2570,10 +2570,10 @@ impl WarpSource for crate::LazyRaster {
 
 /// Warps one raster as [`warp`] does, reading from it only the source window each chunk of the
 /// output needs: for a lazy raster (a GeoTIFF or COG read on demand), a small output costs the
-/// pixels it reads, not the whole source. The result is [`warp`]'s, bit for bit. Without a
-/// cutline, which masks the whole source.
+/// pixels it reads, not the whole source. The result is [`warp`]'s, bit for bit, including when a
+/// cutline is set.
 pub fn warp_lazy(src: &mut crate::LazyRaster, o: &WarpOptions) -> Result<RasterDataset> {
-    warp_sources(&mut [src], o)
+    warp_reader(src, o)
 }
 
 /// Windowed renderer for one source; reads its dataset mask when it carries one.
@@ -2608,11 +2608,8 @@ fn warp_reader_selected(
     supplied_rpc: Option<std::sync::Arc<super::rpc::RpcTransformer>>,
     dst_alpha_bits: Option<u16>,
 ) -> Result<RasterDataset> {
-    if o.cutline.is_some() {
-        if selection.is_some() || working.is_some() {
-            return Err(Error::Unsupported("a serialized working warp cannot use a cutline".into()));
-        }
-        return warp_sources_with_alpha_bits(&mut [src], o, dst_alpha_bits);
+    if o.cutline.is_some() && (selection.is_some() || working.is_some()) {
+        return Err(Error::Unsupported("a serialized working warp cannot use a cutline".into()));
     }
     let info = src.info()?;
     let mut header = info.raster;
@@ -2655,6 +2652,7 @@ fn warp_reader_selected(
     if working.is_none() {
         p.place_overview(0, overview, overview.and_then(|i| src.overview_geo_transform(i)), o);
     }
+    let cutline_polys = o.cutline.as_ref().map(|c| cutline_pixel_polygons(c, &p.srcs[0])).transpose()?;
     let read_options = crate::WindowOptions { bands: selection.map_or_else(Vec::new, |v| v.to_vec()), overview };
     let (grid, bands, out_bands, out_type) = (p.grid, p.bands, p.alpha.out_bands, p.out_type);
     let n = band_len(grid.width, grid.height, out_bands, out_type)?;
@@ -2706,7 +2704,9 @@ fn warp_reader_selected(
         let src_bands: Vec<super::BandView> = alpha_layout.data_src.iter().map(|&sb| super::BandView::of(&data.raster, sb)).collect();
         let mask = source_mask(src, window, read_options.overview)?;
         let masked = mask.is_some();
-        let combined = combine_masks(mask, alpha_valid.clone());
+        let cut_mask = cutline_polys.as_ref().map(|polys| rasterize_cutline_window(polys, window, o.cutline_all_touched));
+        let cut_and_mask = combine_masks(cut_mask, mask);
+        let combined = combine_masks(cut_and_mask, alpha_valid.clone());
         let valid = validity(&src_bands, &nodata, unified, combined.as_deref());
         Ok::<_, Error>((data, valid, src_density, alpha_valid, combined, masked))
     };
@@ -3592,11 +3592,10 @@ fn cutline_extent(c: &Cutline, s: &Source, dst_srs: &SpatialRef, has_res: bool) 
     Ok((x0, y0, x1, y1))
 }
 
-/// Rasterizes the cutline in a source's pixel space: pixels whose centre is inside are valid.
-/// With `all_touched`, pixels the cutline touches are valid too.
+/// Transforms and densifies a cutline's polygons into a source's pixel coordinate space.
 /// Cross-CRS cutline rings are densified in the cutline CRS targeting roughly one source pixel
 /// per segment (matching GDAL 3.13.3 behavior).
-fn cutline_mask(c: &Cutline, s: &Source, all_touched: bool) -> Result<Vec<bool>> {
+fn cutline_pixel_polygons(c: &Cutline, s: &Source) -> Result<Polygons> {
     let to_src: Option<Transformer> = match &c.srs {
         Some(cs) if !same_crs(cs, &s.srs) => Some(Transformer::with_options(cs, &s.srs, &s.transform_options)?),
         _ => None,
@@ -3626,16 +3625,34 @@ fn cutline_mask(c: &Cutline, s: &Source, all_touched: bool) -> Result<Vec<bool>>
     if let Some(t) = &to_src {
         t.check_policy()?;
     }
-    let (w, h) = (s.grid.width, s.grid.height);
+    Ok(polys)
+}
+
+/// Rasterizes pre-transformed cutline pixel-space polygons into a boolean mask for `window`.
+fn rasterize_cutline_window(polys: &Polygons, window: crate::Window, all_touched: bool) -> Vec<bool> {
+    let (w, h) = (window.width, window.height);
     if !all_touched {
-        return Ok(rasterize_polygons(&polys, w, h));
+        let shifted: Polygons = polys
+            .iter()
+            .map(|p| p.iter().map(|r| r.iter().map(|&(x, y)| (x - window.x as f64, y - window.y as f64)).collect()).collect())
+            .collect();
+        return rasterize_polygons(&shifted, w, h);
     }
     use crate::vector::{Coord, Geometry, Ring};
     let ring = |r: &Vec<(f64, f64)>| Ring::new(r.iter().map(|&(x, y)| Coord::xy(x, y)).collect());
     let parts = polys.iter().filter(|p| !p.is_empty()).map(|p| (ring(&p[0]), p[1..].iter().map(ring).collect())).collect();
     let g = Geometry::MultiPolygon(parts);
-    let burned = super::rasterize::burn_geometries([(&g, 1.0)], [0.0, 1.0, 0.0, 0.0, 0.0, 1.0], (w, h), 0.0, true);
-    Ok(burned.into_iter().map(|v| v != 0.0).collect())
+    let burned = super::rasterize::burn_geometries([(&g, 1.0)], [window.x as f64, 1.0, 0.0, window.y as f64, 0.0, 1.0], (w, h), 0.0, true);
+    burned.into_iter().map(|v| v != 0.0).collect()
+}
+
+/// Rasterizes the cutline in a source's pixel space: pixels whose centre is inside are valid.
+/// With `all_touched`, pixels the cutline touches are valid too.
+/// Cross-CRS cutline rings are densified in the cutline CRS targeting roughly one source pixel
+/// per segment (matching GDAL 3.13.3 behavior).
+fn cutline_mask(c: &Cutline, s: &Source, all_touched: bool) -> Result<Vec<bool>> {
+    let polys = cutline_pixel_polygons(c, s)?;
+    Ok(rasterize_cutline_window(&polys, crate::Window::full(s.grid.width, s.grid.height), all_touched))
 }
 
 /// Burns polygons (in pixel coordinates) into a mask with GDAL's pixel-centre rule (even-odd
@@ -17405,6 +17422,60 @@ mod overview_tests {
     /// Reference: GDAL 3.13.3 cross-CRS cutline envelope calculation. With a sparse EPSG:4326
     /// rectangle projected into EPSG:5070, the envelope must capture the curved parallel excursion
     /// beyond the transformed corner coordinates.
+    #[test]
+    fn warp_lazy_cutline_reads_only_cutline_window() {
+        struct CountingSource {
+            inner: crate::LazyRaster,
+            bytes_read: usize,
+        }
+        impl WarpSource for CountingSource {
+            fn info(&mut self) -> Result<WarpSourceInfo> {
+                self.inner.info()
+            }
+            fn has_mask(&mut self) -> Result<bool> {
+                Ok(self.inner.has_mask())
+            }
+            fn read_mask(&mut self, window: crate::Window, overview: Option<usize>) -> Result<Option<Vec<u8>>> {
+                self.inner.read_mask(window, overview)
+            }
+            fn overview_geo_transform(&mut self, overview: usize) -> Option<[f64; 6]> {
+                self.inner.overview_geo_transform(overview)
+            }
+            fn read_window(&mut self, window: crate::Window, options: &crate::WindowOptions) -> Result<RasterDataset> {
+                let ds = self.inner.read_window(window, options)?;
+                self.bytes_read += ds.raster.cols * ds.raster.rows * ds.band_count() * ds.raster.data_type.size_bytes();
+                Ok(ds)
+            }
+        }
+
+        let (w, h) = (100usize, 100usize);
+        let values: Vec<u8> = (0..w * h).map(|i| ((i % 250) + 1) as u8).collect();
+        let src = make_byte_dataset(w, h, [0.0, 1.0, 0.0, 100.0, 0.0, -1.0], 4326, &[&values], &["Gray"]);
+        let cutline = Cutline { polygons: vec![vec![vec![(20.0, 60.0), (40.0, 60.0), (30.0, 80.0), (20.0, 60.0)]]], srs: None };
+        let full_level_bytes = w * h;
+
+        for all_touched in [false, true] {
+            let o = WarpOptions {
+                cutline: Some(cutline.clone()),
+                crop_to_cutline: true,
+                cutline_all_touched: all_touched,
+                ..Default::default()
+            };
+            let expected = warp(&[&src], &o).unwrap();
+            let mut counting = CountingSource { inner: crate::LazyRaster::from(src.clone()), bytes_read: 0 };
+            let actual = warp_reader(&mut counting, &o).unwrap();
+            assert!(
+                counting.bytes_read < full_level_bytes,
+                "all_touched={all_touched}: fetched {} bytes, expected strictly less than full level {full_level_bytes}",
+                counting.bytes_read
+            );
+            assert_eq!(actual.raster.cols, expected.raster.cols, "all_touched={all_touched}");
+            assert_eq!(actual.raster.rows, expected.raster.rows, "all_touched={all_touched}");
+            assert_eq!(actual.geo_transform(), expected.geo_transform(), "all_touched={all_touched}");
+            assert_eq!(actual.raster.data.to_f64_vec(), expected.raster.data.to_f64_vec(), "all_touched={all_touched}");
+        }
+    }
+
     #[test]
     fn sparse_cross_crs_cutline_extent_captures_curved_edge() {
         let src_srs = SpatialRef::from_epsg(5070).unwrap();
