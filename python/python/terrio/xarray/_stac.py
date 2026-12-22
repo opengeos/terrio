@@ -129,13 +129,22 @@ class _ReadAhead:
         # The windows known to come: those not started, in order, and all that were not read yet.
         self._to_start: OrderedDict[Any, tuple[int, Callable[[], Any]]] = OrderedDict()
         self._planned: set[Any] = set()
+        self._owners: dict[Any, set[Any]] = {}
+        # Running fetches dropped before they finished; they keep their budget until done.
+        self._draining = 0
+        self._draining_bytes = 0
+        self._advancing = False
 
-    def plan(self, windows: Iterable[tuple[Any, int, Callable[[], Any]]]) -> None:
+    def plan(
+        self, windows: Iterable[tuple[Any, int, Callable[[], Any]]], owner: Any = None
+    ) -> None:
         """Fetches these windows after those planned before, as room comes."""
         with self._lock:
             for key, nbytes, fetch in windows:
                 if nbytes <= _AHEAD_BYTES:
-                    self._to_start[key] = nbytes, fetch
+                    if key not in self._files:
+                        self._to_start[key] = nbytes, fetch
+                    self._owners.setdefault(key, set()).add(owner)
                     self._planned.add(key)
             self._advance()
 
@@ -143,25 +152,49 @@ class _ReadAhead:
         """Whether a window is one of a plan, and was not read yet."""
         return key in self._planned
 
-    def forget(self, keys: Iterable[Any]) -> None:
+    def forget(self, keys: Iterable[Any], owner: Any = None) -> None:
         """Lets go of the windows of a plan that were not read."""
         with self._lock:
+            draining: list[tuple[Future[Any], int]] = []
             for key in self._planned.intersection(keys):
+                owners = self._owners.get(key)
+                if owners is not None:
+                    owners.discard(owner)
+                    if owners:
+                        continue
+                    del self._owners[key]
                 self._planned.discard(key)
                 self._to_start.pop(key, None)
                 future, nbytes, _ = self._files.pop(key, (None, 0, 0))
                 self._nbytes -= nbytes
-                if future is not None:
-                    future.cancel()
+                if future is not None and not future.cancel() and not future.done():
+                    self._draining += 1
+                    self._draining_bytes += nbytes
+                    draining.append((future, nbytes))
+            for future, nbytes in draining:
+                future.add_done_callback(partial(self._drained, nbytes))
+            self._advance()
+
+    def _drained(self, nbytes: int, _future: Future[Any]) -> None:
+        """Releases the budget held by a dropped fetch once it ends."""
+        with self._lock:
+            self._draining -= 1
+            self._draining_bytes -= nbytes
             self._advance()
 
     def _advance(self) -> None:
         """Starts the next planned windows there is room for."""
-        while self._to_start:
-            key, (nbytes, fetch) = next(iter(self._to_start.items()))
-            if not self.start(key, nbytes, fetch, _PLANNED_WINDOWS):
-                return
-            del self._to_start[key]
+        if self._advancing:
+            return
+        self._advancing = True
+        try:
+            while self._to_start:
+                key, (nbytes, fetch) = next(iter(self._to_start.items()))
+                if not self.start(key, nbytes, fetch, _PLANNED_WINDOWS):
+                    return
+                del self._to_start[key]
+        finally:
+            self._advancing = False
 
     def start(
         self, key: Any, nbytes: int, fetch: Callable[[], Any], most: int = _AHEAD_WINDOWS
@@ -172,16 +205,30 @@ class _ReadAhead:
         with self._lock:
             if key in self._files:
                 return True
+            draining: list[tuple[Future[Any], int]] = []
             while self._files and (
-                len(self._files) >= most or self._nbytes + nbytes > _AHEAD_BYTES
+                len(self._files) + self._draining >= most
+                or self._nbytes + self._draining_bytes + nbytes > _AHEAD_BYTES
             ):
                 oldest, (future, size, since) = next(iter(self._files.items()))
                 if oldest in self._planned or self._reads - since <= 2 * most:
+                    for pending, pending_bytes in draining:
+                        pending.add_done_callback(partial(self._drained, pending_bytes))
                     return False
                 # The order turned elsewhere: it gives its place.
-                future.cancel()
                 del self._files[oldest]
                 self._nbytes -= size
+                if not future.cancel() and not future.done():
+                    self._draining += 1
+                    self._draining_bytes += size
+                    draining.append((future, size))
+            for pending, pending_bytes in draining:
+                pending.add_done_callback(partial(self._drained, pending_bytes))
+            if (
+                len(self._files) + self._draining >= most
+                or self._nbytes + self._draining_bytes + nbytes > _AHEAD_BYTES
+            ):
+                return False
             if self._pool is None:
                 self._pool = ThreadPoolExecutor(_AHEAD_THREADS, "terrio-read-ahead")
             # In a copy of this context: a `terrio.cancel_scope` in effect applies.
@@ -208,10 +255,16 @@ class _ReadAhead:
         with self._lock:
             self._timer = None
             if self._reads == reads and not self._planned:  # `forget` ends a plan
-                for future, _, _ in self._files.values():
-                    future.cancel()
+                draining: list[tuple[Future[Any], int]] = []
+                for future, size, _ in self._files.values():
+                    if not future.cancel() and not future.done():
+                        self._draining += 1
+                        self._draining_bytes += size
+                        draining.append((future, size))
                 self._files.clear()
                 self._nbytes = 0
+                for future, size in draining:
+                    future.add_done_callback(partial(self._drained, size))
             elif self._files:
                 self._watch()
 
@@ -221,6 +274,7 @@ class _ReadAhead:
             future, nbytes, _ = self._files.pop(key, (None, 0, 0))
             self._to_start.pop(key, None)
             self._planned.discard(key)
+            self._owners.pop(key, None)
             self._nbytes -= nbytes
             self._reads += 1
             self._advance()
@@ -746,7 +800,7 @@ def _scheduled_graph(arrays: list[Any]) -> dict[Any, Any]:
     return dict(graph if isinstance(graph, Mapping) else graph.__dask_graph__())
 
 
-def _plan_reads(arrays: Iterable[Any]) -> list[Any]:
+def _plan_reads(arrays: Iterable[Any], owner: Any = None) -> list[Any]:
     """Has the windows of remote cubes that computing dask arrays reads fetched ahead, in order.
 
     Without it, `_Sequence` guesses the next blocks from those read, and loses track where the
@@ -784,12 +838,12 @@ def _plan_reads(arrays: Iterable[Any]) -> list[Any]:
             if key in seen:
                 continue
             seen.add(key)
-            stack += needs[key]
+            stack += sorted(needs[key], key=lambda dep: rank.get(dep, len(rank)), reverse=True)
             reader = _READERS.get(key[0]) if isinstance(key, tuple) else None
             window = None if reader is None or reader.merged else reader._to_fetch(key[1:])
             if window is not None:
                 windows[window[0]] = window
-    _AHEAD.plan(windows.values())
+    _AHEAD.plan(windows.values(), owner=owner)
     return list(windows)
 
 

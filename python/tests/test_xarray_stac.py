@@ -645,6 +645,8 @@ def test_zonal_stats_has_the_windows_it_reads_fetched_in_order(tmp_path, monkeyp
     for name in names:
         with rio.open(tmp_path / f"{name}.tif", "w", **profile) as dst:
             dst.write(rng.integers(1, 60000, (1, 1024, 1024)).astype("uint16"))
+    with rio.open(tmp_path / "weight.tif", "w", **profile) as dst:
+        dst.write(rng.integers(1, 100, (1, 1024, 1024)).astype("uint16"))
     server = Server(tmp_path)
     items = []
     for day in range(3):
@@ -653,6 +655,10 @@ def test_zonal_stats_has_the_windows_it_reads_fetched_in_order(tmp_path, monkeyp
         item["properties"]["proj:shape"] = [1024, 1024]
         item["bbox"] = None
         items.append(item)
+    weight_url = f"{server.url}/weight.tif"
+    weight_item = _item("w0", "2023-07-01T00:00:00Z", lambda n, b: weight_url, transform)
+    weight_item["properties"]["proj:shape"] = [1024, 1024]
+    weight_item["bbox"] = None
     x, y, size = transform.c, transform.f, transform.a
     # Every tile but the last column's, and of the last row only the first.
     features = []
@@ -666,7 +672,8 @@ def test_zonal_stats_has_the_windows_it_reads_fetched_in_order(tmp_path, monkeyp
     zones = terrio.Layer.from_geojson(
         {"type": "FeatureCollection", "features": features}, crs="EPSG:32631"
     )
-    wanted = 3 * 2 * (3 * 3 + 1)
+    weight_wanted = 3 * 3 + 1
+    wanted = 3 * 2 * weight_wanted
     chunks = {"time": 1, "y": 256, "x": 256}
     opened, take, tell = _stac._opened_ahead, _stac._ReadAhead.take, _stac._Sequence.next
     plan = _stac._ReadAhead.plan
@@ -686,10 +693,10 @@ def test_zonal_stats_has_the_windows_it_reads_fetched_in_order(tmp_path, monkeyp
         guessed.append(args)
         return tell(self, *args)
 
-    def in_order(self, windows):
+    def in_order(self, windows, owner=None):
         windows = list(windows)
         planned.extend(window[0][:2] for window in windows)
-        plan(self, windows)
+        plan(self, windows, owner=owner)
 
     monkeypatch.setattr(_stac, "_opened_ahead", recorded)
     monkeypatch.setattr(_stac._ReadAhead, "take", taken)
@@ -705,8 +712,11 @@ def test_zonal_stats_has_the_windows_it_reads_fetched_in_order(tmp_path, monkeyp
         ndvi = (ds.nir - ds.red) / (ds.nir + ds.red)
         weights = None
         if weighted:
-            weights = xr.ones_like(ndvi.isel(time=0, drop=True).astype("float32"))
+            w_ds = txr.open_stac([weight_item], ["red"], chunks=chunks, masked=True)
+            weights = w_ds.red.isel(time=0, drop=True).astype("float32")
             weights = weights.compute() if numpy_weights else weights
+        terrio.clear_http_cache()
+        monkeypatch.setattr(_stac, "_AHEAD", _stac._ReadAhead())
         for seen in (fetched, read, ahead, guessed, planned):
             seen.clear()
         with dask.config.set(scheduler=scheduler, num_workers=2):
@@ -723,7 +733,7 @@ def test_zonal_stats_has_the_windows_it_reads_fetched_in_order(tmp_path, monkeyp
 
     try:
         with monkeypatch.context() as patch:
-            patch.setattr(_stac, "_plan_reads", lambda arrays: [])
+            patch.setattr(_stac, "_plan_reads", lambda *args, **kwargs: [])
             alone = stats()
             assert guessed
         for options in (
@@ -740,9 +750,17 @@ def test_zonal_stats_has_the_windows_it_reads_fetched_in_order(tmp_path, monkeyp
             at = {key: i for i, key in enumerate(planned)}
             # Reversed, it would be 10 at least. (One read can come late: its worker waits.)
             assert np.mean([abs(at[key] - i) for i, key in enumerate(read)]) <= 5, options
+        with monkeypatch.context() as patch:
+            patch.setattr(_stac, "_plan_reads", lambda *args, **kwargs: [])
+            weighted_alone = stats(True)
         for numpy_weights in (False, True):
-            np.testing.assert_array_equal(stats(True, numpy_weights)[..., :2], alone)
-            assert not guessed and len(read) == wanted
+            np.testing.assert_array_equal(stats(True, numpy_weights), weighted_alone)
+            expected = wanted + (0 if numpy_weights else weight_wanted)
+            assert not guessed and len(read) == len(set(read)) == expected
+            assert sorted(set(fetched)) == sorted(read) and len(fetched) == expected
+            if not numpy_weights:
+                assert sum(path == weight_url for path, _ in planned) == weight_wanted
+                assert sum(path == weight_url for path, _ in fetched) == weight_wanted
 
         # Zones that take longer to reduce than files are kept without a read: still read once.
         with monkeypatch.context() as patch:
@@ -795,7 +813,9 @@ def test_a_plan_fetches_in_order_as_room_comes_and_can_be_forgotten(monkeypatch)
     started = []
 
     def fetched(name):
-        ahead._files[name][0].result(20)
+        with ahead._lock:
+            future = ahead._files[name][0]
+        future.result(20)
         return ahead.take(name)
 
     def windows(names):
@@ -810,6 +830,8 @@ def test_a_plan_fetches_in_order_as_room_comes_and_can_be_forgotten(monkeypatch)
     assert fetched("b") == "b" and fetched("c") == "c"
     assert list(ahead._files) == ["e"] and "d" not in started
     ahead.plan(windows("fgh"))
+    ahead._files["e"][0].result(20)
+    ahead._files["f"][0].result(20)
     ahead.forget(["e", "f", "g"])
     assert list(ahead._files) == ["h"] and ahead._nbytes == 1  # started in the place they left
     assert ahead._planned == {"h"}
@@ -819,6 +841,138 @@ def test_a_plan_fetches_in_order_as_room_comes_and_can_be_forgotten(monkeypatch)
     ahead._reads += 1000
     assert not ahead.start("guess", 1, lambda: "guess", 1)
     assert fetched("h") == "h" and ahead.start("guess", 1, lambda: "guess", 1)
+    assert fetched("guess") == "guess"
+
+    # Plan-scoped ownership: one plan exiting does not drop a window still owned by another.
+    owner_a, owner_b = object(), object()
+    ahead.plan(windows(["shared", "only_a"]), owner=owner_a)
+    ahead.plan(windows(["shared"]), owner=owner_b)
+    ahead._files["shared"][0].result(20)
+    ahead._files["only_a"][0].result(20)
+    ahead.forget(["shared", "only_a"], owner=owner_a)
+    assert list(ahead._files) == ["shared"] and ahead.is_planned("shared")
+    assert fetched("shared") == "shared"
+    # Re-planned by owner_b after owner_a consumed it: owner_a's cleanup leaves owner_b intact.
+    ahead.plan(windows(["reused"]), owner=owner_a)
+    assert fetched("reused") == "reused"
+    ahead.plan(windows(["reused"]), owner=owner_b)
+    ahead._files["reused"][0].result(20)
+    ahead.forget(["reused"], owner=owner_a)
+    assert list(ahead._files) == ["reused"] and ahead.is_planned("reused")
+    ahead.forget(["reused"], owner=owner_b)
+    assert not ahead._files and not ahead._planned
+
+    # A running fetch that cannot be cancelled keeps its budget until completion.
+    monkeypatch.setattr(_stac, "_PLANNED_WINDOWS", 1)
+    busy_started = threading.Event()
+    busy_release = threading.Event()
+    next_started = threading.Event()
+
+    def slow_fetch():
+        busy_started.set()
+        busy_release.wait(10)
+        return "busy"
+
+    def next_fetch():
+        next_started.set()
+        return "next"
+
+    owner_x, owner_y = object(), object()
+    ahead.plan([("busy", 1, slow_fetch)], owner=owner_x)
+    assert busy_started.wait(10)
+    ahead.plan([("next", 1, next_fetch)], owner=owner_y)
+    assert list(ahead._files) == ["busy"] and list(ahead._to_start) == ["next"]
+    ahead.forget(["busy"], owner=owner_x)
+    assert not ahead._files and ahead._nbytes == 0
+    assert ahead._draining == 1 and ahead._draining_bytes == 1
+    assert not next_started.is_set() and list(ahead._to_start) == ["next"]
+    busy_release.set()
+    assert next_started.wait(10)
+    assert fetched("next") == "next"
+    assert ahead._draining == 0 and ahead._draining_bytes == 0
+
+
+def test_plan_reads_orders_dependencies_above_window_limit(tmp_path, monkeypatch):
+    """A single output over >128 source windows still plans them in dask's execution order."""
+    from datetime import datetime, timedelta, timezone
+
+    import dask
+
+    transform = _transform(0, 0)
+    profile = dict(
+        driver="GTiff", width=32, height=32, count=1, dtype="uint16", crs="EPSG:32631",
+        transform=transform, tiled=True, blockxsize=16, blockysize=16, nodata=0,
+    )  # fmt: skip
+    with rio.open(tmp_path / "red.tif", "w", **profile) as dst:
+        dst.write(np.full((1, 32, 32), 100, dtype="uint16"))
+    server = Server(tmp_path)
+    n_days = _stac._PLANNED_WINDOWS + 32
+    t0 = datetime(2023, 1, 1, tzinfo=timezone.utc)
+    items = []
+    for day in range(n_days):
+        when = (t0 + timedelta(days=day)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        url = f"{server.url}/red.tif?t={day}"
+        item = _item(f"d{day}", when, lambda n, b, url=url: url, transform)
+        item["properties"]["proj:shape"] = [32, 32]
+        item["bbox"] = None
+        items.append(item)
+    x, y, size = transform.c, transform.f, transform.a
+    ring = [
+        [x, y - 32 * size],
+        [x + 32 * size, y - 32 * size],
+        [x + 32 * size, y],
+        [x, y],
+        [x, y - 32 * size],
+    ]
+    zones = terrio.Layer.from_geojson(
+        {
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {},
+                    "geometry": {"type": "Polygon", "coordinates": [ring]},
+                }
+            ],
+        },
+        crs="EPSG:32631",
+    )
+    take, tell, plan = _stac._ReadAhead.take, _stac._Sequence.next, _stac._ReadAhead.plan
+    read, guessed, planned = [], [], []
+
+    def taken(self, key):
+        read.append(key[:2])
+        return take(self, key)
+
+    def told(self, *args):
+        guessed.append(args)
+        return tell(self, *args)
+
+    def in_order(self, windows, owner=None):
+        windows = list(windows)
+        planned.extend(window[0][:2] for window in windows)
+        plan(self, windows, owner=owner)
+
+    monkeypatch.setattr(_stac._ReadAhead, "take", taken)
+    monkeypatch.setattr(_stac._Sequence, "next", told)
+    monkeypatch.setattr(_stac._ReadAhead, "plan", in_order)
+    monkeypatch.setattr(_stac, "_AHEAD", _stac._ReadAhead())
+    try:
+        terrio.clear_http_cache()
+        ds = txr.open_stac(items, ["red"], chunks={"time": 1, "y": 32, "x": 32}, masked=True)
+        with dask.config.set(scheduler="sync"):
+            out = (
+                ds.red.mean("time").expand_dims(band=[0]).terrio.zonal_stats(zones, stats=["mean"])
+            )
+        np.testing.assert_allclose(out.values, [[[100.0]]])
+        assert not guessed
+        assert len(planned) == len(read) == n_days
+        assert planned[: _stac._PLANNED_WINDOWS] == read[: _stac._PLANNED_WINDOWS]
+        assert not _stac._AHEAD._planned and not _stac._AHEAD._to_start
+        assert not _stac._AHEAD._files and _stac._AHEAD._nbytes == 0
+    finally:
+        server.close()
+        terrio.clear_http_cache()
 
 
 def test_a_file_read_whole_when_opened_is_fetched_once(tmp_path):

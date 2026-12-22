@@ -649,34 +649,43 @@ def _reduce(arrays, other, shape, fills, reducer, boxes, budget, weight=None) ->
             ]
         return arrays_read
 
-    planned: list = []  # what `_plan_reads` gave
+    planned: dict[int, list] = {}  # what `_plan_reads` gave for the active jobs
+    plan_owner = object()
     lazies: dict[int, list] = {}
     # Many files are fetched at once: not when the caller limits the threads.
     limited = _terrio._scoped_thread_limit() is not None or _terrio.max_threads() is not None
 
-    def plan(lazy_arrays: list) -> None:
+    def plan(k: int, lazy_arrays: list) -> None:
         """Has the remote files that these arrays read fetched ahead, if any."""
         from terrio.xarray._stac import _plan_reads
 
         # It rests on how dask orders a graph. Failing that, the reads are only slower.
         with contextlib.suppress(Exception):
-            planned.extend(_plan_reads(lazy_arrays))
+            keys = _plan_reads(lazy_arrays, owner=(plan_owner, k))
+            if keys:
+                planned[k] = keys
 
     def read(k: int) -> list:
         """The pixels of a job; the remote files of the next one are fetched meanwhile."""
-        now = lazies.pop(k, None) or lazy(k)
+        now = lazies.pop(k) if k in lazies else lazy(k)
         if boxes is None:
             return [np.asarray(a) for a in now]
         import dask
 
         if "terrio.xarray._stac" in sys.modules and not limited:  # else no cube is remote
             if k == 0:
-                plan(now)
+                plan(0, now)
             if k + 1 < len(jobs):
                 lazies[k + 1] = lazy(k + 1)
-                plan(lazies[k + 1])
+                plan(k + 1, lazies[k + 1])
         # One computation: shared inputs computed once.
-        return [np.asarray(a) for a in dask.compute(*now)]
+        result = [np.asarray(a) for a in dask.compute(*now)]
+        done = planned.pop(k, None)
+        if done:
+            from terrio.xarray._stac import _AHEAD
+
+            _AHEAD.forget(done, owner=(plan_owner, k))
+        return result
 
     def put(start: int, streams: list) -> None:
         for v, idx, stream in streams:
@@ -702,7 +711,9 @@ def _reduce(arrays, other, shape, fills, reducer, boxes, budget, weight=None) ->
         if planned:
             from terrio.xarray._stac import _AHEAD
 
-            _AHEAD.forget(planned)
+            for k, keys in list(planned.items()):
+                _AHEAD.forget(keys, owner=(plan_owner, k))
+            planned.clear()
 
     with (
         contextlib.ExitStack() as after,
