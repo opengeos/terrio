@@ -35,16 +35,6 @@ pub(crate) fn wkt_epsg(wkt: &str, strict: bool) -> Option<u32> {
     }
 }
 
-/// The EPSG code a layer's WKT is written with when it has none of its own (see
-/// `drivers::vector::trusted_epsg`): wbprojection's registry match, or terrio-crs's. A compound
-/// CRS without a code of its own gives its horizontal CRS's, as wbprojection matches it.
-pub(crate) fn registry_epsg(wkt: &str) -> Option<u32> {
-    #[cfg(feature = "crs-fallback")]
-    return wbprojection::epsg::epsg_from_wkt(wkt);
-    #[cfg(not(feature = "crs-fallback"))]
-    return terrio_crs::identify_epsg(wkt).or_else(|| compound_horizontal(wkt).and_then(terrio_crs::identify_epsg));
-}
-
 /// The horizontal CRS node of a compound CRS's WKT (`COMPD_CS`, `COMPOUNDCRS`): its first
 /// projected or geographic CRS, brackets in quoted names left out of the nesting.
 pub(crate) fn compound_horizontal(wkt: &str) -> Option<&str> {
@@ -52,7 +42,10 @@ pub(crate) fn compound_horizontal(wkt: &str) -> Option<&str> {
     if !(upper.starts_with("COMPD_CS[") || upper.starts_with("COMPOUNDCRS[")) {
         return None;
     }
-    let start = ["PROJCS[", "GEOGCS[", "PROJCRS[", "GEOGCRS[", "GEODCRS["].iter().filter_map(|k| wkt.to_ascii_uppercase().find(k)).min()?;
+    let start = ["PROJCS[", "GEOGCS[", "PROJCRS[", "PROJECTEDCRS[", "GEOGCRS[", "GEOGRAPHICCRS[", "GEODCRS[", "GEODETICCRS["]
+        .iter()
+        .filter_map(|k| wkt.to_ascii_uppercase().find(k))
+        .min()?;
     let (mut depth, mut quoted) = (0usize, false);
     for (i, c) in wkt[start..].char_indices() {
         match c {
@@ -135,20 +128,15 @@ mod tests {
         assert!(registered_kind_matches(5498, false, true) && !registered_kind_matches(5498, true, false));
     }
 
-    /// Without the CRS fallback, WKT is identified by terrio's EPSG registry; PROJ strings are
-    /// kept as they are, as terrio-crs keeps them; a compound CRS without a code of its own is
-    /// written with its horizontal CRS's.
+    /// Without the CRS fallback, WKT is identified by terrio's EPSG registry and PROJ strings are
+    /// kept as they are, as terrio-crs keeps them.
     #[cfg(not(feature = "crs-fallback"))]
     #[test]
     fn the_registry_identifies_wkt_alone() {
         let wkt = SpatialRef::from_epsg(32611).unwrap().wkt.unwrap();
         assert_eq!(wkt_epsg(&wkt, false), Some(32611));
         assert_eq!(wkt_epsg(&wkt, true), Some(32611));
-        assert_eq!(registry_epsg(&wkt), Some(32611));
         assert_eq!(proj4_epsg("+proj=utm +zone=11 +datum=WGS84 +units=m +no_defs"), None);
-        let vertical = SpatialRef::from_epsg(5703).unwrap().to_wkt().unwrap();
-        let compound = format!("COMPD_CS[\"WGS 84 / UTM zone 11N + NAVD88 height\",{wkt},{vertical}]");
-        assert_eq!(registry_epsg(&compound), Some(32611));
     }
 
     /// Strict identification takes the code a WKT declares, however its identifier is spelled,

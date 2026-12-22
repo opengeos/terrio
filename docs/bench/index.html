@@ -174,6 +174,25 @@ label { color: var(--ink-2); display: inline-flex; gap: 6px; align-items: center
 .big svg { width: 100%; height: auto; display: block; overflow: visible; }
 .note { color: var(--ink-2); font-size: 12px; margin-top: 6px; }
 code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+
+/* Exact measures */
+#suites { display: grid; gap: 14px; margin-top: 8px; }
+#suites .panel { padding: 12px 14px; overflow-x: auto; }
+#suites table { border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+#suites th { text-align: right; color: var(--ink-2); font-weight: 600; padding: 3px 10px; white-space: nowrap; }
+#suites th:first-child, #suites td:first-child { text-align: left; }
+#suites td { text-align: right; padding: 3px 10px; border-top: 1px solid var(--grid); white-space: nowrap; }
+#suites td:first-child { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+#suites td.worse { background: var(--worse-bg); }
+#suites td.better { background: var(--better-bg); }
+#suites td .was { display: block; color: var(--ink-2); font-size: 10px; }
+#suites ul { margin: 8px 0 0; padding-left: 18px; font-size: 12px; }
+#timed { padding: 12px 14px; }
+#timed table { border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+#timed th { text-align: right; color: var(--ink-2); font-weight: 600; padding: 3px 10px; white-space: nowrap; }
+#timed td { text-align: right; padding: 3px 10px; border-top: 1px solid var(--grid); white-space: nowrap; }
+#timed th:nth-child(-n+4), #timed td:nth-child(-n+4) { text-align: left; }
+#timed td.slower { background: var(--worse-bg); }
 </style>
 </head>
 <body>
@@ -199,6 +218,21 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
   <div id="status">Loading…</div>
   <div id="out"></div>
 
+  <h2 style="margin-top: 22px">Exact measures</h2>
+  <p class="sub">Requests, bytes and round trips of remote reads, and the peak memory of commands and Python
+    operations at two sizes. They are exact, checked every day on main, and kept in tables in the
+    repository; each change below is the commit that wrote a table again.</p>
+  <div id="suites">Loading…</div>
+
+  <h2 style="margin-top: 22px">Timed against GDAL</h2>
+  <p class="sub">Wall time of terrio and GDAL 3.13.3 on one GitHub runner, for operations whose gains come from
+    threads, which Valgrind runs one at a time. The figure is terrio's time over GDAL's in the same run (below 1:
+    terrio is faster), which leaves out most of the runner's speed. Requests, bytes and memory are terrio's, of the
+    reads over HTTP; “output” compares terrio's result with GDAL's. The cells t7a and t7b are one time series of remote images, from a server that answers after
+    30 ms and after 500 ms. Shown only: shared runners move these by more
+    than the thresholds above, so no change here opens an issue.</p>
+  <div id="timed" class="panel" style="overflow-x: auto">Loading…</div>
+
   <details class="about">
     <summary>How to read this</summary>
     <p class="sub">CPU instructions, estimated cycles (speed) and peak heap of terrio's benchmarks on <code>main</code>, under
@@ -209,6 +243,176 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
   </details>
 </main>
 <div id="tip" role="status"></div>
+<script>
+"use strict";
+// The timed slice: timed.json on the bench-data branch (scripts/bench_timed.py).
+(function () {
+  const params = new URLSearchParams(location.search);
+  const repo = params.get("repo") || (location.hostname.endsWith(".github.io")
+    ? `${location.hostname.split(".")[0]}/${location.pathname.split("/")[1] || "terrio"}` : "opengeos/terrio");
+  const url = params.get("timed") || `https://raw.githubusercontent.com/${repo}/bench-data/timed.json`;
+  const out = document.getElementById("timed");
+  const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+  const s = (v) => (v == null ? "–" : v < 1 ? `${(v * 1000).toFixed(0)} ms` : `${v.toFixed(2)} s`);
+  const x = (v) => (v == null ? "–" : `×${v.toFixed(2)}`);
+
+  function show(runs) {
+    out.textContent = "";
+    if (!runs.length) { out.append("No timed run yet."); return; }
+    const last = runs[runs.length - 1];
+    const table = el("table"), head = el("tr");
+    for (const h of ["cell", "operation", "access", "source", "terrio", "GDAL", "terrio / GDAL", "range", "runs", "requests", "received", "peak memory", "output"]) head.append(el("th", null, h));
+    table.append(head);
+    // Runs recorded before the counts and the comparison of outputs were added have fewer values per cell.
+    const OUTPUT = { exact: "same", checksum_match: "checksum match", within_tol: "same within tolerance" };
+    for (const [key, [t, g, r, counts, values]] of Object.entries(last.cells)) {
+      const [cell, format, fixture, access, source] = key.split(" ");
+      const seen = runs.map((run) => run.cells[key]).filter((c) => c && c[2] != null).map((c) => c[2]);
+      const tr = el("tr");
+      tr.append(el("td", null, cell), el("td", null, `${format} ${fixture}`), el("td", null, access), el("td", null, source),
+        el("td", null, t == null ? "failed" : s(t)), el("td", null, g == null ? "failed" : s(g)));
+      const ratio = el("td", null, x(r));
+      if (r != null && r > 1) ratio.className = "slower";
+      tr.append(ratio, el("td", null, seen.length > 1 ? `${x(Math.min(...seen))} to ${x(Math.max(...seen))}` : "–"),
+        el("td", null, String(seen.length)));
+      const [requests, bytes, memory] = counts || [];
+      tr.append(el("td", null, requests == null ? "–" : String(Math.round(requests))),
+        el("td", null, bytes == null ? "–" : `${(bytes / 1e6).toFixed(1)} MB`), el("td", null, memory == null ? "–" : `${memory} MB`));
+      const output = el("td", null, values == null ? "–" : OUTPUT[values] || "differs");
+      if (values === "checksum_match") output.title = "Count and sum match within 1e-6 relative tolerance";
+      if (values != null && !OUTPUT[values]) { output.className = "slower"; output.title = values; }
+      tr.append(output);
+      table.append(tr);
+    }
+    out.append(table);
+    const note = el("p", "note");
+    const a = el("a", null, last.sha.slice(0, 8));
+    a.href = `https://github.com/${repo}/commit/${last.sha}`;
+    note.append(`Latest run ${last.time.slice(0, 10)} on `, a, `, ${last.cpu || "unknown CPU"}, ${last.threads} threads;`,
+      ` range over the ${runs.length} runs since ${runs[0].time.slice(0, 10)}. Shaded: terrio slower than GDAL, or another output.`);
+    // The data can come from any repository (?repo=) or URL (?timed=): link to http(s) only.
+    if (/^https?:\/\//.test(last.url || "")) { const run = el("a", null, "run"); run.href = last.url; note.append(" ", run, "."); }
+    if (params.get("timed")) note.append(` Source: ${url}.`);
+    out.append(note);
+  }
+
+  fetch(url, { cache: "no-cache" })
+    .then((r) => { if (!r.ok) throw new Error(`${r.status} ${r.statusText}`); return r.json(); })
+    .then((d) => show(d.runs))
+    .catch((e) => { out.textContent = `No timed runs yet (${url}: ${e.message}).`; });
+})();
+</script>
+<script>
+"use strict";
+// The exact measures: suites.json on the bench-data branch (scripts/bench_suites.py).
+(function () {
+  const params = new URLSearchParams(location.search);
+  // On <owner>.github.io/<repo>/, the site's own repository: a fork's page reads the fork's data.
+  const repo = params.get("repo") || (location.hostname.endsWith(".github.io")
+    ? `${location.hostname.split(".")[0]}/${location.pathname.split("/")[1] || "terrio"}` : "opengeos/terrio");
+  const url = params.get("suites") || `https://raw.githubusercontent.com/${repo}/bench-data/suites.json`;
+  const LABELS = { requests: "requests", bytes: "bytes", round_trips: "round trips",
+    peak_small_MiB: "1024² MiB", peak_large_MiB: "4096² MiB" };
+  const out = document.getElementById("suites");
+  const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+  const fmt = (col, v) => {
+    if (v == null) return "–";
+    if (col === "bytes") return v >= 1e6 ? `${(v / 1e6).toFixed(2)} MB` : `${(v / 1e3).toFixed(1)} KB`;
+    return col.endsWith("MiB") ? v.toFixed(1) : String(v);
+  };
+  const commit = (v) => { const a = el("a", null, v.sha.slice(0, 8)); a.href = `https://github.com/${repo}/commit/${v.sha}`; return a; };
+
+  function suite(s) {
+    const box = el("section", "panel");
+    const versions = s.versions;
+    box.append(el("h2", null, s.title));
+    if (!versions.length) { box.append(el("p", "note", "No table on main yet.")); return box; }
+    const last = versions[versions.length - 1], first = versions[0];
+    if (last.removed) {
+      const removed = el("p", "note");
+      removed.append("Table removed on main in ", commit(last), ` (${last.date}).`);
+      box.append(removed);
+    } else {
+      const cols = last.columns;
+      const smallIdx = cols.indexOf("peak_small_MiB"), largeIdx = cols.indexOf("peak_large_MiB");
+      const growth = smallIdx >= 0 && largeIdx >= 0;
+      const table = el("table"), head = el("tr");
+      head.append(el("th", null, "case"));
+      for (const c of cols) head.append(el("th", null, LABELS[c] || c));
+      if (growth) head.append(el("th", null, "growth"));
+      table.append(head);
+      for (const [name, values] of Object.entries(last.rows)) {
+        const tr = el("tr");
+        tr.append(el("td", null, name));
+        const was = first.rows[name];
+        cols.forEach((c, k) => {
+          const td = el("td", null, fmt(c, values[k]));
+          const j = first.columns.indexOf(c), before = was && j >= 0 ? was[j] : null;
+          if (before != null && values[k] != null && before !== values[k]) {
+            td.className = values[k] < before ? "better" : "worse";
+            td.append(el("span", "was", `was ${fmt(c, before)}`));
+          }
+          tr.append(td);
+        });
+        if (growth) {
+          const small = values[smallIdx], large = values[largeIdx];
+          tr.append(el("td", null, small > 0 && large != null ? `×${(large / small).toFixed(1)}` : "–"));
+        }
+        table.append(tr);
+      }
+      box.append(table);
+      const since = el("p", "note");
+      since.append(`${versions.length === 1 ? "One version" : `${versions.length} versions`} since `, commit(first),
+        ` (${first.date}); colours and “was” compare with that first version. Lower is better.`);
+      box.append(since);
+    }
+    if (versions.length > 1) {
+      const list = el("ul");
+      for (let i = versions.length - 1; i > 0; i--) {
+        const v = versions[i], p = versions[i - 1], li = el("li");
+        if (v.removed) {
+          li.append(`${v.date} `, commit(v), ` ${v.subject}: removed table`);
+          list.append(li);
+          continue;
+        }
+        if (p.removed) {
+          li.append(`${v.date} `, commit(v), ` ${v.subject}: restored table`);
+          list.append(li);
+          continue;
+        }
+        // Cases whose shared columns changed, and the cases or columns this version added or removed.
+        const same = (n) => p.columns.every((c, k) => v.columns.indexOf(c) < 0 || p.rows[n][k] === v.rows[n][v.columns.indexOf(c)]);
+        const addedCases = Object.keys(v.rows).filter((n) => !(n in p.rows));
+        const moved = Object.keys(v.rows).filter((n) => n in p.rows && !same(n));
+        const gone = Object.keys(p.rows).filter((n) => !(n in v.rows));
+        const parts = [];
+        const added = v.columns.filter((c) => !p.columns.includes(c)), dropped = p.columns.filter((c) => !v.columns.includes(c));
+        if (added.length) parts.push(`new ${added.map((c) => LABELS[c] || c).join(", ")}`);
+        if (dropped.length) parts.push(`no more ${dropped.map((c) => LABELS[c] || c).join(", ")}`);
+        if (addedCases.length) parts.push(`added ${addedCases.join(", ")}`);
+        if (moved.length) parts.push(moved.join(", "));
+        if (gone.length) parts.push(`removed ${gone.join(", ")}`);
+        li.append(`${v.date} `, commit(v), ` ${v.subject}: ${parts.join("; ") || "no change in values"}`);
+        list.append(li);
+      }
+      box.append(list);
+    }
+    const file = el("p", "note");
+    file.append("Table: ", el("code", null, s.file));
+    box.append(file);
+    return box;
+  }
+
+  fetch(url, { cache: "no-cache" })
+    .then((r) => { if (!r.ok) throw new Error(`${r.status} ${r.statusText}`); return r.json(); })
+    .then((d) => {
+      out.textContent = "";
+      for (const s of d.suites || []) out.append(suite(s));
+      if (params.get("suites")) out.append(el("p", "note", `Source: ${url}.`));
+    })
+    .catch((e) => { out.textContent = `No exact measures yet (${url}: ${e.message}).`; });
+})();
+</script>
 <script>
 "use strict";
 (function () {

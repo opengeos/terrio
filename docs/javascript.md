@@ -506,7 +506,7 @@ const again = terrio.enhance(image, { config: lut });
 
 These are `terrio neighbors`, `clean-collar`, `nearblack` and `enhance` (see
 [neighbors](cli.md#neighbors), [clean-collar](cli.md#clean-collar-and-nearblack) and
-[enhance](cli.md#enhance)), on rasters in memory. Datasets hold no mask: `addMask` is refused,
+[enhance](cli.md#enhance)), on rasters in memory. Their results hold no mask: `addMask` is refused,
 and an input's mask is not kept (use `addAlpha`). There is no in-place update; LUT files are
 passed and returned as text.
 
