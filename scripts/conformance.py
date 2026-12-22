@@ -5026,8 +5026,13 @@ def suite_raster_clip(ctx):
                   "of a source clipped by a polygon (which terrio applies and GDAL's cutline warp ignores), and a "
                   "1-row extent difference on a sparse cross-CRS `warp` cutline from the curved Albers "
                   "`EPSG:5070 -> EPSG:4269` densified edge in `cutline_extent` (overlap pixels and metadata match).")
-    if missing_modules("osgeo", "numpy") or not shutil.which("gdal") or run(["gdal", "raster", "clip", "--help"])[0] != 0:
-        suite.skipped = "needs GDAL 3.13 with the raster clip command and numpy"
+    if (
+        missing_modules("osgeo", "numpy")
+        or not shutil.which("gdal")
+        or not shutil.which("gdalwarp")
+        or run(["gdal", "raster", "clip", "--help"])[0] != 0
+    ):
+        suite.skipped = "needs GDAL 3.13 with the raster clip command, gdalwarp, and numpy"
         return suite
     needed = ("TN_Counties.geojson", "usgs_dem.tif")
     if any(not os.path.isfile(os.path.join(ctx.data, name)) for name in needed):

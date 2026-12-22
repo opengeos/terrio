@@ -3489,33 +3489,46 @@ fn validity(bands: &[super::BandView], nodata: &[Option<f64>], unified: bool, cu
 
 /// Maximum subdivisions per cutline edge during cross-CRS densification.
 const MAX_CUTLINE_EDGE_STEPS: usize = 4096;
+/// Maximum total output vertices per cutline ring during cross-CRS densification.
+const MAX_CUTLINE_RING_POINTS: usize = 65_536;
 
 /// Subdivides a cutline ring in the cutline CRS and returns the densified vertices transformed
 /// into the source CRS, targeting roughly one source pixel per segment (matching GDAL 3.13.3
 /// cross-CRS cutline densification behavior). Subdivisions per edge are capped at
-/// [`MAX_CUTLINE_EDGE_STEPS`] so degenerate or very long edges cannot allocate unboundedly.
-fn densify_ring_to_src(ring: &[(f64, f64)], to_src: &Transformer, inv_gt: &[f64; 6]) -> Result<Vec<(f64, f64)>> {
+/// [`MAX_CUTLINE_EDGE_STEPS`] and total output vertices per ring are capped at
+/// [`MAX_CUTLINE_RING_POINTS`] (falling back to one segment per edge once spent).
+/// `min_steps` sets a floor per edge (e.g. `32` for `cutline_extent` when reprojecting to a
+/// different destination CRS). Intermediate points outside the projection domain are skipped.
+fn densify_ring_to_src(ring: &[(f64, f64)], to_src: &Transformer, inv_gt: &[f64; 6], min_steps: usize) -> Result<Vec<(f64, f64)>> {
     if ring.is_empty() {
         return Ok(Vec::new());
     }
     let closed = ring.len() > 1 && ring.first() == ring.last();
     let edge_count = if closed { ring.len() - 1 } else { ring.len() };
     let mut out = Vec::with_capacity(ring.len());
-    let mut prev = to_src.transform(ring[0].0, ring[0].1)?;
+    let mut budget = MAX_CUTLINE_RING_POINTS.saturating_sub(edge_count + usize::from(closed));
+    let map_err = |_| Error::Crs("cannot transform the cutline".into());
+    let mut prev = to_src.transform(ring[0].0, ring[0].1).map_err(map_err)?;
     let first_src = prev;
     for i in 0..edge_count {
         let a = ring[i];
         let b = ring[(i + 1) % ring.len()];
         let sa = prev;
-        let sb = if i + 1 == edge_count { first_src } else { to_src.transform(b.0, b.1)? };
+        let sb = if i + 1 == edge_count { first_src } else { to_src.transform(b.0, b.1).map_err(map_err)? };
         let pa = apply_gt(inv_gt, sa.0, sa.1);
         let pb = apply_gt(inv_gt, sb.0, sb.1);
         let px_dist = (pb.0 - pa.0).hypot(pb.1 - pa.1);
-        let steps = if px_dist.is_finite() && px_dist > 1.0 { (px_dist.ceil() as usize).min(MAX_CUTLINE_EDGE_STEPS) } else { 1 };
+        let want = if px_dist.is_finite() && px_dist > 1.0 { (px_dist.ceil() as usize).min(MAX_CUTLINE_EDGE_STEPS) } else { 1 };
+        let want = want.max(min_steps.max(1));
+        let extra = want.saturating_sub(1).min(budget);
+        let steps = extra + 1;
+        budget -= extra;
         out.push(sa);
         for k in 1..steps {
             let f = k as f64 / steps as f64;
-            out.push(to_src.transform(a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f)?);
+            if let Ok(p) = to_src.transform(a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f) {
+                out.push(p);
+            }
         }
         prev = sb;
     }
@@ -3556,7 +3569,8 @@ fn cutline_extent(c: &Cutline, s: &Source, dst_srs: &SpatialRef, has_res: bool) 
                 continue;
             }
             if let (Some(t), Some(inv_gt)) = (&to_src, &inv) {
-                for p in densify_ring_to_src(ring, t, inv_gt)? {
+                let min_steps = if to_dst.is_some() { 32 } else { 1 };
+                for p in densify_ring_to_src(ring, t, inv_gt, min_steps)? {
                     push(p)?;
                 }
             } else {
@@ -3606,7 +3620,7 @@ fn cutline_pixel_polygons(c: &Cutline, s: &Source) -> Result<Polygons> {
             .iter()
             .map(|p| {
                 p.iter()
-                    .map(|r| Ok(densify_ring_to_src(r, t, &inv)?.into_iter().map(|(sx, sy)| apply_gt(&inv, sx, sy)).collect()))
+                    .map(|r| Ok(densify_ring_to_src(r, t, &inv, 1)?.into_iter().map(|(sx, sy)| apply_gt(&inv, sx, sy)).collect()))
                     .collect::<Result<Vec<_>>>()
             })
             .collect::<Result<Vec<_>>>()?,
@@ -3643,6 +3657,7 @@ fn cutline_mask(c: &Cutline, s: &Source, all_touched: bool) -> Result<Vec<bool>>
 
 /// Burns polygons (in pixel coordinates) into a mask with GDAL's pixel-centre rule (even-odd
 /// filling of all rings).
+#[cfg(test)]
 pub(crate) fn rasterize_polygons(polys: &[Vec<Vec<(f64, f64)>>], w: usize, h: usize) -> Vec<bool> {
     rasterize_polygons_window(polys, crate::Window::full(w, h))
 }
@@ -17325,7 +17340,11 @@ mod overview_tests {
         let undensified: Polygons = vec![vec![t_corners.iter().map(|&(x, y)| apply_gt(&inv, x, y)).collect()]];
         let chord_mask = rasterize_polygons(&undensified, w, h);
 
-        assert_ne!(dense_mask, chord_mask, "densified cross-CRS mask must differ from straight-chord corners");
+        let mid_s = to_src.transform(-96.0, 35.0).unwrap();
+        let mid_px = apply_gt(&inv, mid_s.0, mid_s.1);
+        let (mc, mr) = (mid_px.0.floor() as usize, mid_px.1.floor() as usize);
+        assert!(dense_mask[mr * w + mc], "southern parallel midpoint ({mc}, {mr}) must be inside densified mask");
+        assert!(!chord_mask[mr * w + mc], "southern parallel midpoint ({mc}, {mr}) must lie outside straight chord");
     }
 
     fn make_triangle_cutline() -> Cutline {
