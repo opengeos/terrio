@@ -464,12 +464,16 @@ pub(crate) fn break_cog_layout<F: Read + Write + Seek>(f: &mut F, big: bool, all
 /// and read-only files are not updated in place.
 pub(crate) fn writable_local_file(path: &str) -> Result<PathBuf> {
     let p = local_file(path)?;
-    let metadata = std::fs::metadata(&p)?;
-    // WASI reports no permissions, which would read as read-only: an open for writing tells.
+    // WASI reports no permission bits, which Permissions::readonly() reads as read-only;
+    // opening for writing without creating or truncating checks writability instead.
     let read_only = if cfg!(target_os = "wasi") {
-        std::fs::OpenOptions::new().write(true).open(&p).is_err()
+        match std::fs::OpenOptions::new().write(true).open(&p) {
+            Ok(_) => false,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem) => true,
+            Err(e) => return Err(Error::Io(e)),
+        }
     } else {
-        metadata.permissions().readonly()
+        std::fs::metadata(&p)?.permissions().readonly()
     };
     if read_only {
         return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("'{}' is read-only", p.display()))));
