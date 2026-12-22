@@ -182,8 +182,7 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result
         deferred.push(enums.len() - 1);
     }
     let referenced = associations::referenced(model)?;
-    // By topic and class, the inheritance plan and the table that holds its objects: the associations of a later topic refer to it.
-    let mut plans: Vec<Plan> = Vec::new();
+    // By topic and class, the table that holds its objects: the associations of a later topic refer to it.
     let mut roots: Vec<Vec<Option<String>>> = Vec::new();
     let mut ili_names: HashSet<String> = HashSet::new();
     for (t, topic) in model.topics.iter().enumerate() {
@@ -194,8 +193,7 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result
             enums.push(domain_table(&catalog, at, domain, name, Some(&topic.name), &model.name)?);
             deferred.push(enums.len() - 1);
         }
-        plans.push(Plan::of(topic, &model.name, &referenced[t])?);
-        let plan = &plans[t];
+        let plan = Plan::of(topic, &model.name, &referenced[t])?;
         // Every class and association has a name for its table, also those that have none: it is not free for another.
         let steps = associations::declared(topic);
         let mut named = vec![String::new(); topic.classes.len()];
@@ -209,7 +207,7 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result
             }
         }
         roots.push((0..named.len()).map(|i| (plan.kinds[i] != Kind::Sub).then(|| plan.table_of(i, &named))).collect());
-        let layout = associations::layout(model, t, &plans, &roots)?;
+        let layout = associations::layout(model, t, &plan, &roots)?;
         let ili = |i: usize| format!("{}.{}.{}", model.name, topic.name, topic.classes[i].name);
         for (i, name) in named.iter().enumerate() {
             let qualified = ili(i);
@@ -242,7 +240,7 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result
         for step in steps {
             let table = match step {
                 Step::Class(i) if plan.kinds[i] == Kind::New => {
-                    let group = Hierarchy { plan, root: i, classes: &topic.classes, tables: &named, keys: &layout.keys[i] };
+                    let group = Hierarchy { plan: &plan, root: i, classes: &topic.classes, tables: &named, keys: &layout.keys[i] };
                     let (table, own) = class_table(&catalog, at, &topic.classes[i], group, unqualified, &mut used)?;
                     // An abstract class that several tables inherit from writes the table of an enumeration once.
                     let own: Vec<_> = own.into_iter().filter(|e| !enums.iter().any(|x: &EnumTable| x.ili == e.ili)).collect();
@@ -1006,14 +1004,23 @@ mod tests {
         .err()
         .unwrap();
         assert!(e.to_string().contains("collides"), "{e}");
-        // Embedded association extension and N:M association.
+        // Embedded association extension (including when declared before its base) and cross-topic EXTERNAL role.
         let (bytes, _) = import(
             "CLASS A = END A; CLASS B = END B; \
-             ASSOCIATION ab = a -- {0..1} A; b -- {0..*} B; END ab; \
-             ASSOCIATION ab2 EXTENDS ab = END ab2;",
+             ASSOCIATION ab2 EXTENDS ab = END ab2; \
+             ASSOCIATION ab = a -- {0..1} A; b -- {0..*} B; END ab;",
         )
         .unwrap();
         assert!(rows(&bytes, "T_ILI2DB_INHERITANCE").contains(&texts(&["M.T.ab2", "M.T.ab"])));
+        let bytes = import_model(
+            "",
+            "TOPIC T1 = CLASS Root = x : TEXT*5; END Root; CLASS A EXTENDS Root = y : TEXT*5; END A; END T1; \
+             TOPIC T2 = DEPENDS ON M.T1; CLASS B = END B; \
+             ASSOCIATION ab = a (EXTERNAL) -- {1} M.T1.A; x -- {0..*} B; END ab; \
+             ASSOCIATION ab2 = a2 (EXTERNAL) -- {1} M.T1.A; y -- {0..*} B; END ab2; END T2;",
+        )
+        .unwrap();
+        assert!(statement(&bytes, "t2_b").contains(",a INTEGER NOT NULL CONSTRAINT t2_b_a_fkey REFERENCES t1_root"));
     }
 
     #[test]

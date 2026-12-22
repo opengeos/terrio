@@ -126,11 +126,10 @@ fn embedding(association: &Association) -> Option<(usize, usize)> {
     }
 }
 
-/// What each association of the topic at `at` becomes. `plans` and `roots` have, for each topic up to this one, the inheritance
-/// plan and the table that holds the objects of each class (none for an abstract class without a table).
-pub(super) fn layout(model: &Model, at: usize, plans: &[Plan], roots: &[Vec<Option<String>>]) -> Result<Layout> {
+/// What each association of the topic at `at` becomes. `roots` has, for each topic up to this one, the table that holds
+/// the objects of each class (none for an abstract class without a table).
+pub(super) fn layout(model: &Model, at: usize, plan: &Plan, roots: &[Vec<Option<String>>]) -> Result<Layout> {
     let topic = &model.topics[at];
-    let plan = &plans[at];
     let mut places = Vec::new();
     let mut keys: Vec<Vec<Key>> = topic.classes.iter().map(|_| Vec::new()).collect();
     // By class (topic and position): the names that its roles and attributes take.
@@ -143,8 +142,12 @@ pub(super) fn layout(model: &Model, at: usize, plans: &[Plan], roots: &[Vec<Opti
         if let Some(base) = &association.extends {
             // `ili2gpkg` writes the same thing as for the association it extends, which was only seen when that one is embedded.
             let base = local_name(&model.name, &topic.name, base);
-            let embedded = topic.associations.iter().position(|a| a.name == base).and_then(|i| places.get(i));
-            if !(association.roles.is_empty() && association.attributes.is_empty() && matches!(embedded, Some(Place::Embedded))) {
+            let embedded = topic
+                .associations
+                .iter()
+                .find(|a| a.name == base)
+                .is_some_and(|b| !b.has_oid && !b.extended && b.extends.is_none() && embedding(b).is_some());
+            if !(association.roles.is_empty() && association.attributes.is_empty() && embedded) {
                 return Err(unsupported(format_args!(
                     "an association that extends another and adds something, or extends one with a table ({name})"
                 )));
@@ -152,7 +155,7 @@ pub(super) fn layout(model: &Model, at: usize, plans: &[Plan], roots: &[Vec<Opti
             places.push(Place::Extension { base: format!("{}.{}.{base}", model.name, topic.name) });
             continue;
         }
-        check_roles(model, at, plans, association, &mut taken)?;
+        check_roles(model, at, plan, association, &mut taken)?;
         if association.roles.len() > 2 && !association.attributes.is_empty() {
             return Err(unsupported(format_args!("an association of more than two roles with attributes ({name})")));
         }
@@ -322,7 +325,7 @@ pub(super) fn table(
 fn check_roles(
     model: &Model,
     at: usize,
-    plans: &[Plan],
+    plan: &Plan,
     association: &Association,
     taken: &mut HashMap<(usize, usize), Vec<String>>,
 ) -> Result<()> {
@@ -351,12 +354,13 @@ fn check_roles(
     }
     for (n, role) in association.roles.iter().enumerate() {
         let (t, c) = target_of(model, at, role)?;
+        // `ili2c` checks role-name clashes only on target classes in the association's own topic.
+        if t != at {
+            continue;
+        }
         let class = &model.topics[t].classes[c];
         // The attributes and roles of the class, its ancestors and its descendants.
-        let related: Vec<usize> = match plans.get(t) {
-            Some(p) => (0..model.topics[t].classes.len()).filter(|&k| p.descends(c, k) || p.descends(k, c)).collect(),
-            None => vec![c],
-        };
+        let related: Vec<usize> = (0..model.topics[t].classes.len()).filter(|&k| plan.descends(c, k) || plan.descends(k, c)).collect();
         for other in association.roles.iter().enumerate().filter(|(m, _)| *m != n).map(|(_, r)| r) {
             let clash = related.iter().any(|&k| {
                 model.topics[t].classes[k].attributes.iter().any(|a| a.name == other.name)
@@ -369,6 +373,9 @@ fn check_roles(
     }
     for (n, role) in association.roles.iter().enumerate() {
         let (t, c) = target_of(model, at, role)?;
+        if t != at {
+            continue;
+        }
         for other in association.roles.iter().enumerate().filter(|(m, _)| *m != n).map(|(_, r)| r) {
             taken.entry((t, c)).or_default().push(other.name.clone());
         }
