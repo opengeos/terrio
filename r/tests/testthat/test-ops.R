@@ -557,3 +557,19 @@ test_that("tr_warp rejects a VRT output, write options without dst, and duplicat
   expect_error(tr_warp(r, compress = "DEFLATE"), "apply when `dst`")
   expect_error(tr_warp(r, dst = tempfile(fileext = ".tif"), options = c(A = "1", a = "2")), "duplicate")
 })
+
+test_that("tr_warp(cutline_all_touched = TRUE) and tr_clip(mask = TRUE, all_touched = TRUE) include touched cells", {
+  r <- tr_raster(
+    matrix(seq_len(16), 4, 4, byrow = TRUE),
+    ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4),
+    crs = "EPSG:4326"
+  )
+  # Small polygon inside cell centers misses all pixel centers except none,
+  # but touches multiple cells.
+  poly <- tr_vector("POLYGON ((0.1 0.1, 0.9 0.1, 0.9 0.4, 0.1 0.4, 0.1 0.1))", crs = "EPSG:4326")
+  w_def <- tr_warp(r, cutline = poly, crop_to_cutline = TRUE, dst_nodata = -99)
+  w_all <- tr_warp(r, cutline = poly, crop_to_cutline = TRUE, cutline_all_touched = TRUE, dst_nodata = -99)
+  c_all <- tr_clip(r, poly, mask = TRUE, all_touched = TRUE)
+  expect_gte(sum(tr_read(w_all) != -99, na.rm = TRUE), sum(tr_read(w_def) != -99, na.rm = TRUE))
+  expect_identical(dim(c_all), dim(w_all))
+})

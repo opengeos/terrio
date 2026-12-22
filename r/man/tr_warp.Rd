@@ -15,6 +15,7 @@ tr_warp(
   src_crs = NULL,
   cutline = NULL,
   crop_to_cutline = FALSE,
+  cutline_all_touched = FALSE,
   ext_crs = NULL,
   src_nodata = NULL,
   dst_nodata = NULL,
@@ -53,6 +54,9 @@ used.}
 
 \item{target_aligned_pixels}{Logical; round the output extent to multiples of
 \code{res}.}
+
+\item{cutline_all_touched}{Logical; include every pixel touched by the
+cutline polygon, as \verb{gdalwarp -wo CUTLINE_ALL_TOUCHED=TRUE}.}
 
 \item{src_crs}{Optional source CRS. It replaces the CRS \code{x} declares, as
 \code{gdalwarp -s_srs} does.}

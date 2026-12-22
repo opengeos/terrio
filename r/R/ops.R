@@ -25,7 +25,7 @@
 #' @param mask Logical; when `TRUE`, set pixels outside the polygons in `y` to
 #'   nodata and crop to them. A raster with no nodata value keeps `0` there.
 #' @param all_touched Logical; include every pixel the polygons touch when
-#'   `mask = TRUE`. Not supported yet.
+#'   `mask = TRUE` (passed as `cutline_all_touched` to [tr_warp()]).
 #' @param snap Grid snapping rule for unmasked clips (`mask = FALSE`): `"out"`
 #'   (default, matching `gdal raster clip --bbox`), `"in"` (whole pixels inside
 #'   the extent), or `"near"` (nearest pixel boundary for an in-bounds extent,
@@ -102,6 +102,8 @@ tr_clip <- function(x, y, mask = FALSE, all_touched = FALSE, snap = c("out", "in
 #'   `gdalwarp -cutline` does. A raster with no nodata value keeps `0` there.
 #' @param crop_to_cutline Logical; crop the output extent to the cutline, as
 #'   `gdalwarp -crop_to_cutline` does. Needs `cutline`.
+#' @param cutline_all_touched Logical; include every pixel touched by the
+#'   cutline polygon, as `gdalwarp -wo CUTLINE_ALL_TOUCHED=TRUE`.
 #' @param src_nodata,dst_nodata Source and output nodata: a number (one per
 #'   band, or one for all) or `"none"`, as `gdalwarp -srcnodata` and
 #'   `-dstnodata`. By default the source's declared nodata is used for both.
