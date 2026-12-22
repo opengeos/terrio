@@ -136,6 +136,13 @@ NULL
 }
 
 
+`tr_sample_impl` <- function(`r`, `x`, `y`, `position_crs`, `resampling`, `bands`, `overview`, `unscale`, `bind`, `use_bit64`, `v` = NULL) {
+  `r` <- .savvy_extract_ptr(`r`, "terrio::TrRast")
+  `v` <- .savvy_extract_ptr(`v`, "terrio::TrVect")
+  .Call(savvy_tr_sample_impl__impl, `r`, `x`, `y`, `position_crs`, `resampling`, `bands`, `overview`, `unscale`, `bind`, `use_bit64`, `v`)
+}
+
+
 `tr_set_path_specific_option_impl` <- function(`prefix`, `key`, `value`, `clear`) {
   invisible(.Call(savvy_tr_set_path_specific_option_impl__impl, `prefix`, `key`, `value`, `clear`))
 }
