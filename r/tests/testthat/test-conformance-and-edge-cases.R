@@ -87,18 +87,18 @@ test_that("zonal mean/sd, masks, overrides, filters and input validation hold", 
   expected_mean <- mean(expected_cells)
   expected_pop_sd <- sqrt(mean((expected_cells - expected_mean)^2))
 
-  z_unw <- tr_zonal_stats(poly, r, stats = c("mean", "stddev"))
-  expect_equal(z_unw[[1L]], expected_mean, tolerance = 1e-6)
-  expect_equal(z_unw[[2L]], expected_pop_sd, tolerance = 1e-6)
+  z_unw <- as.data.frame(tr_zonal_stats(poly, r, stats = c("mean", "stddev")))
+  expect_equal(z_unw$raster1_b1_mean, expected_mean, tolerance = 1e-6)
+  expect_equal(z_unw$raster1_b1_stddev, expected_pop_sd, tolerance = 1e-6)
 
-  z_area <- tr_zonal_stats(poly, r, stats = c("mean", "stddev"), fractional = TRUE)
-  expect_equal(z_area[[1L]], expected_mean, tolerance = 1e-6)
-  expect_equal(z_area[[2L]], expected_pop_sd, tolerance = 1e-6)
+  z_area <- as.data.frame(tr_zonal_stats(poly, r, stats = c("mean", "stddev"), fractional = TRUE))
+  expect_equal(z_area$raster1_b1_mean, expected_mean, tolerance = 1e-6)
+  expect_equal(z_area$raster1_b1_stddev, expected_pop_sd, tolerance = 1e-6)
 
   w_rast <- tr_raster(matrix(2.0, 4, 4), ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4), crs = "EPSG:4326")
-  z_wr <- tr_zonal_stats(poly, r, stats = c("weighted_mean", "weighted_stddev"), fractional = TRUE, weights = w_rast)
-  expect_equal(z_wr[[1L]], expected_mean, tolerance = 1e-6)
-  expect_equal(z_wr[[2L]], expected_pop_sd, tolerance = 1e-6)
+  z_wr <- as.data.frame(tr_zonal_stats(poly, r, stats = c("weighted_mean", "weighted_stddev"), fractional = TRUE, weights = w_rast))
+  expect_equal(z_wr$raster1_b1_weighted_mean, expected_mean, tolerance = 1e-6)
+  expect_equal(z_wr$raster1_b1_weighted_stddev, expected_pop_sd, tolerance = 1e-6)
 
   # 4. tr_transform_points preserves leading non-coordinate columns in data.frame
   df_in <- data.frame(id = 7L, x = -99.1332, y = 19.4326, tag = "cdmx", stringsAsFactors = FALSE)
