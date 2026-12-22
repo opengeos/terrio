@@ -1881,7 +1881,7 @@ pub fn format_geometry(geom: &Geometry, options: &GmlGeometryOptions) -> Result<
         None => (String::new(), false),
     };
     let ns = if options.namespace_decl { GML32_NS_ATTR } else { "" };
-    let ctx = WriteCtx { ns, srs: &srs, swap, compound_curve: options.compound_curve };
+    let ctx = WriteCtx { ns, srs: &srs, swap, compound_curve: options.compound_curve, explicit_2d: false };
     let mut s = String::new();
     let mut counter = 0;
     write_geometry(&mut s, geom, ctx, options.gml_id.as_deref(), &mut counter);
@@ -2057,7 +2057,8 @@ pub fn to_string_with_options(layer: &Layer, schema: &str, options: &GmlWriteOpt
             let mut counter = 0;
             let gid = format!("{name}.geom.{n}");
             let srs = if g.has_z() { &srs } else { &srs_2d };
-            let ctx = WriteCtx { ns: "", srs, swap, compound_curve: options.compound_curve };
+            let ctx =
+                WriteCtx { ns: "", srs, swap, compound_curve: options.compound_curve, explicit_2d: reference.has_height() && g.has_z() };
             write_geometry(&mut gs, g, ctx, Some(&gid), &mut counter);
             let _ = writeln!(s, "      <ogr:geometryProperty>{gs}</ogr:geometryProperty>");
         }
@@ -2086,11 +2087,12 @@ struct WriteCtx<'a> {
     srs: &'a str,
     swap: bool,
     compound_curve: GmlCompoundCurve,
+    explicit_2d: bool,
 }
 
 impl WriteCtx<'_> {
     fn child(self) -> WriteCtx<'static> {
-        WriteCtx { ns: "", srs: "", swap: self.swap, compound_curve: self.compound_curve }
+        WriteCtx { ns: "", srs: "", swap: self.swap, compound_curve: self.compound_curve, explicit_2d: self.explicit_2d }
     }
 }
 
@@ -2121,19 +2123,26 @@ fn pos_list(s: &mut String, cs: &[Coord], close: bool, swap: bool) {
     }
 }
 
-fn dim_attr(has_z: bool) -> &'static str {
-    if has_z { r#" srsDimension="3""# } else { "" }
+fn dim_attr(has_z: bool, explicit_2d: bool) -> &'static str {
+    if has_z {
+        r#" srsDimension="3""#
+    } else if explicit_2d {
+        r#" srsDimension="2""#
+    } else {
+        ""
+    }
 }
 
 fn write_polygon(s: &mut String, exterior: &Ring, interiors: &[Ring], ctx: WriteCtx<'_>, id: Option<&str>) {
     let z = exterior.0.iter().any(|c| c.z.is_some());
     let _ = write!(s, "<gml:Polygon{}{}", ctx.ns, ctx.srs);
     write_id_attr(s, id);
-    let _ = write!(s, "><gml:exterior><gml:LinearRing><gml:posList{}>", dim_attr(z));
+    let _ = write!(s, "><gml:exterior><gml:LinearRing><gml:posList{}>", dim_attr(z, ctx.explicit_2d));
     pos_list(s, &exterior.0, true, ctx.swap);
     s.push_str("</gml:posList></gml:LinearRing></gml:exterior>");
     for r in interiors {
-        let _ = write!(s, "<gml:interior><gml:LinearRing><gml:posList{}>", dim_attr(z));
+        let iz = r.0.iter().any(|c| c.z.is_some());
+        let _ = write!(s, "<gml:interior><gml:LinearRing><gml:posList{}>", dim_attr(iz, ctx.explicit_2d));
         pos_list(s, &r.0, true, ctx.swap);
         s.push_str("</gml:posList></gml:LinearRing></gml:interior>");
     }
@@ -2179,14 +2188,14 @@ fn three_point_circle_points(cs: &[Coord]) -> Option<[Coord; 3]> {
     Some([p0.clone(), mid, p1.clone()])
 }
 
-fn write_circular_segment(s: &mut String, cs: &[Coord], swap: bool) {
+fn write_circular_segment(s: &mut String, cs: &[Coord], swap: bool, explicit_2d: bool) {
     let z = cs.iter().any(|c| c.z.is_some());
     if let Some(circle) = three_point_circle_points(cs) {
-        let _ = write!(s, "<gml:Circle><gml:posList{}>", dim_attr(z));
+        let _ = write!(s, "<gml:Circle><gml:posList{}>", dim_attr(z, explicit_2d));
         pos_list(s, &circle, false, swap);
         s.push_str("</gml:posList></gml:Circle>");
     } else {
-        let _ = write!(s, "<gml:ArcString><gml:posList{}>", dim_attr(z));
+        let _ = write!(s, "<gml:ArcString><gml:posList{}>", dim_attr(z, explicit_2d));
         pos_list(s, cs, false, swap);
         s.push_str("</gml:posList></gml:ArcString>");
     }
@@ -2196,20 +2205,20 @@ fn write_circular_string(s: &mut String, cs: &[Coord], ctx: WriteCtx<'_>, id: Op
     let _ = write!(s, "<gml:Curve{}{}", ctx.ns, ctx.srs);
     write_id_attr(s, id);
     s.push_str("><gml:segments>");
-    write_circular_segment(s, cs, ctx.swap);
+    write_circular_segment(s, cs, ctx.swap, ctx.explicit_2d);
     s.push_str("</gml:segments></gml:Curve>");
 }
 
-fn write_curve_segments(s: &mut String, segs: &[CurveSegment], swap: bool) {
+fn write_curve_segments(s: &mut String, segs: &[CurveSegment], swap: bool, explicit_2d: bool) {
     for seg in segs {
         match seg {
             CurveSegment::LineString(cs) => {
                 let z = cs.iter().any(|c| c.z.is_some());
-                let _ = write!(s, "<gml:LineStringSegment><gml:posList{}>", dim_attr(z));
+                let _ = write!(s, "<gml:LineStringSegment><gml:posList{}>", dim_attr(z, explicit_2d));
                 pos_list(s, cs, false, swap);
                 s.push_str("</gml:posList></gml:LineStringSegment>");
             }
-            CurveSegment::CircularString(cs) => write_circular_segment(s, cs, swap),
+            CurveSegment::CircularString(cs) => write_circular_segment(s, cs, swap, explicit_2d),
         }
     }
 }
@@ -2220,7 +2229,7 @@ fn write_curve_segment(s: &mut String, seg: &CurveSegment, ctx: WriteCtx<'_>, id
             let z = cs.iter().any(|c| c.z.is_some());
             s.push_str("<gml:LineString");
             write_id_attr(s, id);
-            let _ = write!(s, "><gml:posList{}>", dim_attr(z));
+            let _ = write!(s, "><gml:posList{}>", dim_attr(z, ctx.explicit_2d));
             pos_list(s, cs, false, ctx.swap);
             s.push_str("</gml:posList></gml:LineString>");
         }
@@ -2247,7 +2256,7 @@ fn write_compound_curve(s: &mut String, segs: &[CurveSegment], ctx: WriteCtx<'_>
             let _ = write!(s, "<gml:Curve{}{}", ctx.ns, ctx.srs);
             write_id_attr(s, id);
             s.push_str("><gml:segments>");
-            write_curve_segments(s, segs, ctx.swap);
+            write_curve_segments(s, segs, ctx.swap, ctx.explicit_2d);
             s.push_str("</gml:segments></gml:Curve>");
         }
     }
@@ -2258,7 +2267,7 @@ fn write_curve_ring(s: &mut String, c: &Curve, ctx: WriteCtx<'_>, id: Option<&st
     match c {
         Curve::LineString(cs) => {
             let z = cs.iter().any(|p| p.z.is_some());
-            let _ = write!(s, "<gml:LinearRing><gml:posList{}>", dim_attr(z));
+            let _ = write!(s, "<gml:LinearRing><gml:posList{}>", dim_attr(z, ctx.explicit_2d));
             pos_list(s, cs, true, ctx.swap);
             s.push_str("</gml:posList></gml:LinearRing>");
         }
@@ -2309,14 +2318,14 @@ fn write_geometry(s: &mut String, g: &Geometry, ctx: WriteCtx<'_>, id: Option<&s
         Geometry::Point(c) => {
             let _ = write!(s, "<gml:Point{}{}", ctx.ns, ctx.srs);
             write_id_attr(s, id);
-            let _ = write!(s, "><gml:pos{}>", dim_attr(c.z.is_some()));
+            let _ = write!(s, "><gml:pos{}>", dim_attr(c.z.is_some(), ctx.explicit_2d));
             pos_list(s, std::slice::from_ref(c), false, ctx.swap);
             s.push_str("</gml:pos></gml:Point>");
         }
         Geometry::LineString(cs) => {
             let _ = write!(s, "<gml:LineString{}{}", ctx.ns, ctx.srs);
             write_id_attr(s, id);
-            let _ = write!(s, "><gml:posList{}>", dim_attr(cs.iter().any(|c| c.z.is_some())));
+            let _ = write!(s, "><gml:posList{}>", dim_attr(cs.iter().any(|c| c.z.is_some()), ctx.explicit_2d));
             pos_list(s, cs, false, ctx.swap);
             s.push_str("</gml:posList></gml:LineString>");
         }
@@ -3320,5 +3329,34 @@ mod tests {
             <gml:exterior><gml:LinearRing srsName="EPSG:4326"><gml:posList>12 43 13 43 13 44 12 43</gml:posList></gml:LinearRing></gml:exterior>
         </gml:Polygon>"#;
         assert!(matches!(Geometry::from_gml(conflicting_child), Err(Error::InvalidData(_))));
+    }
+
+    #[test]
+    fn compound_crs_mixed_dimension_geometries_roundtrip() {
+        let collection = Geometry::GeometryCollection(vec![Geometry::point_z(5.0, 52.0, 7.0), Geometry::point(6.0, 53.0)]);
+        let multiline = Geometry::MultiLineString(vec![
+            vec![Coord::xyz(5.0, 52.0, 7.0), Coord::xyz(5.5, 52.5, 8.0)],
+            vec![Coord::xy(6.0, 53.0), Coord::xy(6.5, 53.5)],
+        ]);
+        let poly = Geometry::Polygon {
+            exterior: Ring(vec![
+                Coord::xyz(0.0, 0.0, 1.0),
+                Coord::xyz(10.0, 0.0, 1.0),
+                Coord::xyz(10.0, 10.0, 1.0),
+                Coord::xyz(0.0, 10.0, 1.0),
+            ]),
+            interiors: vec![Ring(vec![Coord::xy(2.0, 2.0), Coord::xy(4.0, 2.0), Coord::xy(4.0, 4.0), Coord::xy(2.0, 4.0)])],
+        };
+        let mut layer = Layer::new("mixed");
+        layer.set_crs_epsg(Some(7415));
+        for (fid, g) in [collection.clone(), multiline.clone(), poly.clone()].into_iter().enumerate() {
+            layer.push(Feature { fid: fid as u64, geometry: Some(g), attributes: vec![] });
+        }
+        let text = to_string(&layer, "").unwrap();
+        let restored = parse(&xml::parse(&text).unwrap(), None).unwrap();
+        assert_eq!(restored[0].crs_epsg(), Some(7415));
+        assert_eq!(restored[0].features[0].geometry, Some(collection));
+        assert_eq!(restored[0].features[1].geometry, Some(multiline));
+        assert_eq!(restored[0].features[2].geometry, Some(poly));
     }
 }

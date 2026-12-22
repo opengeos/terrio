@@ -3,6 +3,7 @@
 
 //! Vector layers read from a file in a compound CRS keep it in the files written from them, as
 //! GDAL 3.13.3 does, whatever the dimension of their geometries.
+#![cfg(all(feature = "sqlite", feature = "flatgeobuf", feature = "parquet"))]
 
 use terrio::vector::{Coord, Geometry, Layer};
 
