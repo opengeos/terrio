@@ -558,6 +558,84 @@ fn vector_geometry_commands_stream_and_write_whole_layers() {
 }
 
 #[test]
+fn set_geom_type_writes_the_requested_declaration_to_a_geopackage() {
+    use terrio::GeometryType::{MultiPolygon, Point, Polygon};
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let square = r#"{"type":"Feature","properties":{},"geometry":{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,0]]]}}"#;
+    let point = r#"{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1,1]}}"#;
+    let collection = |f: &str| format!(r#"{{"type":"FeatureCollection","features":[{f}]}}"#);
+    std::fs::write(d.join("polygons.geojson"), collection(square)).unwrap();
+    std::fs::write(d.join("mixed.geojson"), collection(&format!("{square},{point}"))).unwrap();
+    let source = |name: &str| {
+        let mut l = terrio::open_vector(d.join(name).to_str().unwrap(), &Default::default()).unwrap().layers.remove(0);
+        l.name = name.split('.').next().unwrap().into();
+        l
+    };
+    terrio::write_vector(&[source("polygons.geojson"), source("mixed.geojson")], d.join("two.gpkg").to_str().unwrap(), &Default::default())
+        .unwrap();
+    // (input, options, the declared type or the refusal); the feature types stay with --layer-only.
+    type Declared = Result<Option<terrio::GeometryType>, &'static str>;
+    let cases: &[(&str, &[&str], Declared)] = &[
+        ("polygons.geojson", &["--layer-only", "--geometry-type", "GEOMETRY"], Ok(None)),
+        ("polygons.geojson", &["--geometry-type", "GEOMETRY"], Ok(None)),
+        ("polygons.geojson", &["--layer-only", "--geometry-type", "POLYGON"], Ok(Some(Polygon))),
+        ("polygons.geojson", &["--layer-only", "--geometry-type", "POINT"], Err("does not match declared Point")),
+        // Without a type by name, the features' type is declared, also for an input that has none.
+        ("polygons.geojson", &["--layer-only"], Ok(Some(Polygon))),
+        ("polygons.geojson", &["--layer-only", "--multi"], Ok(Some(Polygon))),
+        ("polygons.geojson", &["--layer-only", "--dim", "XYZ"], Ok(Some(Polygon))),
+        ("polygons.geojson", &["--multi"], Ok(Some(MultiPolygon))),
+        ("polygons.geojson", &["--feature-only", "--multi"], Ok(Some(MultiPolygon))),
+        ("polygons.geojson", &["--feature-only", "--geometry-type", "GEOMETRY"], Ok(Some(Polygon))),
+        ("mixed.geojson", &["--layer-only", "--geometry-type", "GEOMETRY"], Ok(None)),
+        // Features that cannot be converted are kept, and the inferred type covers them.
+        ("mixed.geojson", &["--geometry-type", "POLYGON"], Ok(None)),
+        ("mixed.geojson", &["--geometry-type", "POINT", "--skip"], Ok(Some(Point))),
+        ("two.gpkg", &["--layer-only", "--geometry-type", "GEOMETRY"], Ok(None)),
+    ];
+    for (input, options, expected) in cases {
+        // Without a flag features are streamed; --overwrite and --append write whole layers.
+        for mode in [None, Some("--overwrite"), Some("--append")] {
+            let output = d.join("out.gpkg");
+            let _ = std::fs::remove_file(&output);
+            match mode {
+                None => std::fs::write(&output, "old").unwrap(),
+                // Replaces the layers of the same names.
+                Some("--overwrite") => {
+                    let existing = terrio::open_vector(d.join(input).to_str().unwrap(), &Default::default()).unwrap();
+                    terrio::write_vector(&existing.layers, output.to_str().unwrap(), &Default::default()).unwrap();
+                }
+                _ => {}
+            }
+            let before = std::fs::read(&output).ok();
+            let mut args = vec!["set-geom-type", input, "out.gpkg"];
+            args.extend(options.iter());
+            args.extend(mode);
+            let run = run(&args, d);
+            let stderr = String::from_utf8_lossy(&run.stderr);
+            match expected {
+                Ok(declared) => {
+                    assert!(run.status.success(), "{args:?}: {stderr}");
+                    let out = terrio::open_vector(output.to_str().unwrap(), &Default::default()).unwrap();
+                    assert_eq!(out.layers.len(), if *input == "two.gpkg" { 2 } else { 1 }, "{args:?}");
+                    for l in &out.layers {
+                        assert_eq!(l.geom_type, *declared, "{args:?}");
+                    }
+                }
+                Err(message) => {
+                    assert!(!run.status.success(), "{args:?}");
+                    assert!(stderr.contains(message), "{args:?}: {stderr}");
+                    assert_eq!(std::fs::read(&output).ok(), before, "{args:?}: a refusal keeps the existing file");
+                }
+            }
+        }
+    }
+    // The other formats have no such declaration and are written as before.
+    ok(&["set-geom-type", "polygons.geojson", "out.geojson", "--layer-only", "--geometry-type", "POINT"], d);
+}
+
+#[test]
 fn standalone_simplify_propagates_errors_on_streamed_and_whole_layer_paths() {
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path();
