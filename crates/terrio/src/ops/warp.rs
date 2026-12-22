@@ -3550,7 +3550,7 @@ fn densify_ring_to_src(ring: &[(f64, f64)], to_src: &Transformer, inv_gt: &[f64;
     if skipped > 0 {
         // Interior samples outside the projection domain are skipped rather than aborting a cutline
         // whose vertices transformed successfully.
-        crate::warnings::warn(format!("skipped {skipped} densified cutline point(s) outside the target projection domain"));
+        crate::warnings::warn(format!("skipped {skipped} densified cutline point(s) outside the source projection domain"));
     }
     if closed {
         out.push(first_src);
@@ -17585,7 +17585,7 @@ mod overview_tests {
 
         let (densified, warnings) = crate::warnings::capture(|| densify_ring_to_src(&ring, &to_src, &inv_gt, 1).unwrap());
         assert!(
-            warnings.iter().any(|w| w.contains("skipped") && w.contains("densified cutline point")),
+            warnings.iter().any(|w| w.contains("skipped") && w.contains("source projection domain")),
             "expected warning for skipped interior points, got: {warnings:?}"
         );
         assert!(densified.len() >= ring.len(), "endpoints must be preserved");
