@@ -46,10 +46,10 @@ impl CrsInfo {
         Self::identified(wkt.into(), policy == EpsgIdentifyPolicy::Strict)
     }
 
-    /// Create from WKT with strict identification: the EPSG code the WKT declares for itself,
-    /// unless its content is another CRS. For a WKT without any EPSG identifier, wbprojection's
-    /// match by parameters with the `crs-fallback` feature, unless several codes share it; none
-    /// without the feature.
+    /// Create from WKT with strict identification: the EPSG code the WKT declares for itself when
+    /// its content is that CRS. For a WKT without any EPSG identifier, wbprojection's match by
+    /// parameters with the `crs-fallback` feature, unless several codes share it; none without the
+    /// feature.
     pub fn from_wkt_strict(wkt: impl Into<String>) -> Self {
         Self::identified(wkt.into(), true)
     }
