@@ -26,9 +26,8 @@ unchanged if the band has no nodata value.}
 \item{mask}{Optional \code{terrio_rast} of the size of \code{x}, or a path, matrix or
 other input of \code{\link[=tr_raster]{tr_raster()}}, whose first band is zero (\code{FALSE} in a matrix)
 at the pixels to fill and nonzero at the valid ones. Its values are rounded and
-clamped to 0-255, as GDAL reads a mask, so -1 and 0.1 are zero. It replaces the nodata
-value and the mask of the file \code{x} reads, which are used by default. A raster
-opened with \code{lazy = FALSE} does not keep the file's mask.}
+clamped to 0-255, as GDAL reads a mask, so -1, 0.1 and \code{NA} are zero. It replaces the nodata
+value and the mask of \code{x}, which are used by default.}
 
 \item{nan_missing}{Logical; also fill \code{NaN} pixels, whatever \code{mask} and the
 nodata value say. Otherwise a \code{NaN} that is not the nodata value counts as
@@ -37,7 +36,7 @@ matrix given to \code{\link[=tr_raster]{tr_raster()}} are nodata, so they need n
 }
 \value{
 A single-band \code{terrio_rast}, with the band's nodata value, name, unit,
-scale and offset.
+scale and offset, and its color table with \code{"nearest"}.
 }
 \description{
 Fills the missing pixels of one band from all its valid ones, without a search

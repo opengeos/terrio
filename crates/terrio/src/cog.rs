@@ -3749,12 +3749,56 @@ impl LazyRaster {
     /// Carries a materialized operation result and its full-resolution validity mask together.
     pub(crate) fn from_masked_dataset(dataset: RasterDataset, mask: Vec<u8>) -> Result<Self> {
         let mut raster = Self::from(dataset);
-        if raster.width().checked_mul(raster.height()) != Some(mask.len()) {
+        raster.set_mask(mask)?;
+        Ok(raster)
+    }
+
+    /// Sets the per-dataset mask, a full-resolution one in memory.
+    pub(crate) fn set_mask(&mut self, mask: Vec<u8>) -> Result<()> {
+        if self.width().checked_mul(self.height()) != Some(mask.len()) {
             return Err(Error::InvalidArgument("mask must contain one byte per pixel".into()));
         }
-        let dataset = crate::ops::derived(&raster.header(), crate::raster::RasterData::U8(mask), 1)?;
-        raster.sidecar_mask = Some(Box::new(Self::from(dataset)));
-        Ok(raster)
+        let mask = crate::ops::derived(&self.header(), crate::raster::RasterData::U8(mask), 1)?;
+        self.sidecar_mask = Some(Box::new(Self::from(mask)));
+        Ok(())
+    }
+
+    /// Reads a window into memory, as [`LazyRaster::read_window`], with the per-dataset mask of
+    /// its pixels ([`LazyRaster::read_mask`]), which a [`RasterDataset`] does not hold.
+    pub fn read_window_masked(&mut self, window: Window, options: &WindowOptions) -> Result<Self> {
+        let mask = self.read_mask(window, options.overview)?;
+        let ds = self.read_window(window, options)?;
+        match mask {
+            Some(mask) => Self::from_masked_dataset(ds, mask),
+            None => Ok(Self::from(ds)),
+        }
+    }
+
+    /// Opens a raster and reads it whole into memory, as [`crate::open_raster`] and as fast, with
+    /// its per-dataset mask, which a [`RasterDataset`] does not hold. Overviews are left out. A
+    /// remote file is downloaded once.
+    pub fn open_whole(path: &str) -> Result<Self> {
+        crate::dataset::open_raster_whole(path)
+    }
+
+    /// The whole full-resolution raster in memory, with its per-dataset mask, whichever way it
+    /// was opened. Overviews are left out. A raster already in memory is not copied. From a file,
+    /// [`LazyRaster::open_whole`] is faster.
+    pub fn into_memory(mut self) -> Result<Self> {
+        let mask = self.read_mask(Window::full(self.width(), self.height()), None)?;
+        let ds = match self.inner {
+            Inner::Memory(ds) => Arc::unwrap_or_clone(ds),
+            _ => {
+                let mut ds = self.read()?;
+                // A window read leaves out the items that describe the whole raster.
+                ds.raster.metadata = self.metadata();
+                ds
+            }
+        };
+        match mask {
+            Some(mask) => Self::from_masked_dataset(ds, mask),
+            None => Ok(Self::from(ds)),
+        }
     }
 
     /// Whether the raster has a per-dataset mask (GDAL's `GMF_PER_DATASET`): a GeoTIFF's
@@ -7341,6 +7385,34 @@ mod tests {
         assert!(r.has_mask());
         assert_eq!(r.band_nodata(1), None);
         assert_eq!(r.approx_min_max(1).unwrap(), Some((20.0, 80.0)));
+    }
+
+    /// A raster read into memory holds what [`crate::open_raster`] reads, and the file's mask.
+    #[test]
+    fn rasters_read_into_memory_keep_their_mask() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/approx_min_max_mask_blocks.tif");
+        let path = path.to_str().unwrap();
+        let mut lazy = LazyRaster::open(path).unwrap();
+        let full = Window::full(lazy.width(), lazy.height());
+        let mask = lazy.read_mask(full, None).unwrap().unwrap();
+        assert!(mask.contains(&0));
+        let mut whole = lazy.shared().into_memory().unwrap();
+        assert!(!whole.is_lazy() && whole.has_mask());
+        assert_eq!(whole.read_mask(full, None).unwrap().unwrap(), mask);
+        let (read, eager) = (whole.dataset().unwrap(), crate::open_raster(path).unwrap());
+        let values = |ds: &RasterDataset| ds.raster.data.to_f64_vec();
+        assert_eq!((values(read), read.geo_transform()), (values(&eager), eager.geo_transform()));
+        assert_eq!((&read.raster.metadata, &read.metadata_domains), (&eager.raster.metadata, &eager.metadata_domains));
+        let mut opened = LazyRaster::open_whole(path).unwrap();
+        assert_eq!(opened.read_mask(full, None).unwrap().unwrap(), mask);
+        assert_eq!(values(opened.dataset().unwrap()), values(read));
+        // Already in memory: kept, with its mask.
+        assert_eq!(whole.into_memory().unwrap().read_mask(full, None).unwrap().unwrap(), mask);
+        let window = Window::new(1, 2, 20, 10);
+        let mut part = lazy.read_window_masked(window, &WindowOptions::default()).unwrap();
+        assert_eq!(part.read_mask(Window::full(20, 10), None).unwrap(), lazy.read_mask(window, None).unwrap());
+        assert_eq!(values(&part.read().unwrap()), values(&lazy.read_window(window, &WindowOptions::default()).unwrap()));
+        assert!(!LazyRaster::from(eager).into_memory().unwrap().has_mask());
     }
 
     /// The sample overview's pixels are filtered with that overview's own mask (GDAL's overview

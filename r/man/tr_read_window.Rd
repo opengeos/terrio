@@ -31,7 +31,7 @@ tr_read_window(
 \code{float64} bands).}
 }
 \value{
-A \code{terrio_rast} covering the requested window.
+A \code{terrio_rast} covering the requested window, with the mask of its pixels.
 }
 \description{
 \code{tr_read_window()} reads a rectangular pixel window without decoding the full

@@ -813,11 +813,58 @@ pub fn open_raster(path: &str) -> Result<RasterDataset> {
     if let Some(rest) = crate::gdal_backend::strip_prefix(path) {
         return crate::gdal_backend::open_raster(rest);
     }
+    open_raster_and_copy(path).map(|(ds, _)| ds)
+}
+
+/// [`open_raster`] past its checks, with the local file it read `path` from, if a single one.
+fn open_raster_and_copy(path: &str) -> Result<(RasterDataset, Option<vfs::LocalPath>)> {
     // A missing file, or a directory, is named in the error.
     let result = open_raster_native(path).map_err(|e| e.naming_local_file(path));
     #[cfg(feature = "gdal")]
-    let result = gdal_fallback(path, result, crate::gdal_backend::open_raster);
+    let result = gdal_fallback(path, result, |path| Ok((crate::gdal_backend::open_raster(path)?, None)));
     result
+}
+
+/// [`crate::LazyRaster::open_whole`].
+pub(crate) fn open_raster_whole(path: &str) -> Result<crate::LazyRaster> {
+    use crate::LazyRaster;
+    let _asset_scope = crate::stac::AssetReadPolicy::enter_nested(path)?;
+    crate::formats::check_allowed(path, Some(crate::formats::Kind::Raster))?;
+    #[cfg(feature = "gdal")]
+    if crate::gdal_backend::strip_prefix(path).is_some() {
+        return open_raster(path).map(LazyRaster::from);
+    }
+    // Read through their windowed readers, which know their masks, by `open_raster` too.
+    if let Some(catalog) = crate::catalog::open_lazy(path) {
+        let catalog = catalog?;
+        crate::declared::check_lazy(&catalog)?;
+        return catalog.into_memory();
+    }
+    if is_vrt_location(path)
+        && let Ok(vrt) = LazyRaster::open(path)
+    {
+        return vrt.into_memory();
+    }
+    let (ds, copy) = open_raster_and_copy(path)?;
+    let tiff = matches!(ds.driver, RasterDriver::GTiff | RasterDriver::Cog);
+    let mut raster = LazyRaster::from(ds);
+    match copy {
+        // The whole read of a TIFF leaves its mask out: a second look at its header finds it.
+        Some(copy) if tiff => match LazyRaster::open(copy.as_str()) {
+            Ok(mut file) if file.has_mask() => {
+                if let Some(mask) = file.read_mask(crate::Window::full(file.width(), file.height()), None)? {
+                    raster.set_mask(mask)?;
+                }
+                Ok(raster)
+            }
+            Err(e) if e.is_resource_refusal() => Err(e),
+            _ => Ok(raster),
+        },
+        _ => {
+            raster.find_sidecar_mask(path)?;
+            raster.into_memory()
+        }
+    }
 }
 
 /// Reads a native TIFF dataset into memory with an explicit decoder limit.
@@ -833,10 +880,11 @@ pub fn open_raster_with_tiff_limits(path: &str, limits: crate::TiffReadLimits) -
     crate::geotiff::read_geotiff_with_limits(Path::new(local.as_str()), limits)
 }
 
-fn open_raster_native(path: &str) -> Result<RasterDataset> {
-    let ds = read_raster_native(path)?;
+fn open_raster_native(path: &str) -> Result<(RasterDataset, Option<vfs::LocalPath>)> {
+    let mut copy = None;
+    let ds = read_raster_native(path, &mut copy)?;
     crate::declared::check_dataset(&ds)?;
-    Ok(ds)
+    Ok((ds, copy))
 }
 
 /// A raster opened to be read by window (an indexed raster catalog, a STAC mosaic or tiled item),
@@ -846,7 +894,8 @@ pub(crate) fn read_lazy_whole(mut r: crate::LazyRaster) -> Result<RasterDataset>
     r.read()
 }
 
-fn read_raster_native(path: &str) -> Result<RasterDataset> {
+/// Reads a raster whole, giving in `copy` the local file it was read from, if a single one.
+fn read_raster_native(path: &str, copy: &mut Option<vfs::LocalPath>) -> Result<RasterDataset> {
     if let Some(result) = crate::catalog::open_lazy(path) {
         return read_lazy_whole(result?);
     }
@@ -874,7 +923,9 @@ fn read_raster_native(path: &str) -> Result<RasterDataset> {
     #[cfg(remote)]
     check_remote_copy(path, false)?;
     let local = vfs::resolve(path)?;
-    read_raster_local(local.as_str()).map_err(|e| naming_resolved_dataset(e, path, &local))
+    let ds = read_raster_local(local.as_str()).map_err(|e| naming_resolved_dataset(e, path, &local))?;
+    *copy = Some(local);
+    Ok(ds)
 }
 
 /// Refuses a remote file that [`vfs::resolve`] would download whole for the whole read of a raster

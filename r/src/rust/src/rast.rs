@@ -3,7 +3,7 @@
 
 //! Eager and lazy windowed raster bindings (`TrRast`).
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use savvy::IntoExtPtrSexp;
 use savvy::{
@@ -38,6 +38,21 @@ impl TrRast {
 
     pub(crate) fn from_lazy(lazy: LazyRaster) -> Self {
         Self { inner: RastInner::Lazy { lazy: Mutex::new(lazy) } }
+    }
+
+    // A raster in memory: without a mask, as its dataset, which holds everything.
+    fn from_memory(raster: LazyRaster) -> savvy::Result<Self> {
+        if raster.has_mask() {
+            return Ok(Self::from_lazy(raster));
+        }
+        let ds = raster.shared_dataset().ok_or_else(|| savvy::Error::new("the raster is not in memory"))?;
+        drop(raster);
+        Ok(Self::from_dataset(Arc::unwrap_or_clone(ds)))
+    }
+
+    // A window with its mask, in memory.
+    pub(crate) fn window(&self, window: Window, options: &WindowOptions) -> savvy::Result<Self> {
+        Self::from_memory(self.to_lazy_handle()?.read_window_masked(window, options).map_err(to_err)?)
     }
 
     pub(crate) fn dispatch<T>(
@@ -76,7 +91,13 @@ impl TrRast {
     }
 
     pub(crate) fn materialize_dataset(&self) -> savvy::Result<RasterDataset> {
-        self.dispatch(|ds| Ok(ds.clone()), |g| g.read().map_err(to_err))
+        self.dispatch(
+            |ds| Ok(ds.clone()),
+            |g| match g.dataset() {
+                Some(ds) => Ok(ds.clone()),
+                None => g.read().map_err(to_err),
+            },
+        )
     }
 
     // A window-capable `LazyRaster` sharing this one's reader, without reading pixels.
@@ -137,8 +158,7 @@ impl TrRast {
         if lazy {
             Ok(Self::from_lazy(LazyRaster::open(path).map_err(to_err)?))
         } else {
-            let ds = terrio::open_raster(path).map_err(to_err)?;
-            Ok(Self::from_dataset(ds))
+            Self::from_memory(LazyRaster::open_whole(path).map_err(to_err)?)
         }
     }
 
@@ -147,8 +167,7 @@ impl TrRast {
         if lazy {
             Ok(Self::from_lazy(terrio::memory::open_raster_lazy_bytes(bytes, name).map_err(to_err)?))
         } else {
-            let ds = terrio::memory::open_raster_bytes(bytes, name).map_err(to_err)?;
-            Ok(Self::from_dataset(ds))
+            Self::from_memory(terrio::memory::open_raster_whole_bytes(bytes, name).map_err(to_err)?)
         }
     }
 
@@ -351,8 +370,7 @@ impl TrRast {
 
         if !unscale {
             let wopts = WindowOptions { bands: band_vec, overview: ov };
-            let ds = lazy.read_window(win, &wopts).map_err(to_err)?;
-            return Ok(Self::from_dataset(ds));
+            return self.window(win, &wopts);
         }
 
         let fopts = FloatReadOptions { bands: chosen_bands.clone(), overview: ov, unscale: true };
@@ -439,12 +457,11 @@ enum OpenedBytes {
 // Open a raster or vector dataset from an in-memory raw byte buffer (`terrio::memory`).
 #[savvy]
 pub fn tr_open_bytes_impl(raw: RawSexp, filename: &str, lazy: bool) -> savvy::Result<Sexp> {
-    let bytes = raw.as_slice().to_vec();
-    let opened = if lazy {
-        let r = terrio::memory::open_raster_lazy_bytes(bytes, filename).map_err(to_err)?;
-        OpenedBytes::Raster(TrRast::from_lazy(r))
+    // A TIFF is a raster, whose mask `Dataset` does not hold.
+    let opened = if lazy || terrio::memory::is_tiff(raw.as_slice()) {
+        OpenedBytes::Raster(TrRast::open_bytes(raw, filename, lazy)?)
     } else {
-        match terrio::memory::open_bytes(bytes, filename).map_err(to_err)? {
+        match terrio::memory::open_bytes(raw.as_slice().to_vec(), filename).map_err(to_err)? {
             Dataset::Raster(ds) => OpenedBytes::Raster(TrRast::from_dataset(ds)),
             Dataset::Vector(ds) => OpenedBytes::Vector(TrVect { ds, layer_idx: 0 }),
         }

@@ -360,6 +360,17 @@ pub fn open_raster_bytes(bytes: Vec<u8>, name: &str) -> Result<RasterDataset> {
     }
 }
 
+/// Whether the bytes start with a TIFF or BigTIFF signature.
+pub fn is_tiff(bytes: &[u8]) -> bool {
+    codec::is_tiff(bytes)
+}
+
+/// Opens a raster from its bytes, read whole as by [`open_raster_bytes`], with the per-dataset mask
+/// of a TIFF, which a [`RasterDataset`] does not hold (see [`LazyRaster::open_whole`]).
+pub fn open_raster_whole_bytes(bytes: Vec<u8>, name: &str) -> Result<LazyRaster> {
+    if is_tiff(&bytes) { open_raster_lazy_bytes(bytes, name)?.into_memory() } else { open_raster_bytes(bytes, name).map(LazyRaster::from) }
+}
+
 /// Opens a raster from its bytes for reading by window. GeoTIFF, ERDAS Imagine (`.img`), JPEG 2000,
 /// PNG, JPEG, GRIB and tile archives are decoded on demand; other formats are decoded whole.
 pub fn open_raster_lazy_bytes(bytes: Vec<u8>, name: &str) -> Result<LazyRaster> {

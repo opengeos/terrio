@@ -116,3 +116,44 @@ test_that("tr_validate_cog() validates COG paths and raw bytes under rio-cogeo a
 
   expect_error(tr_validate_cog(r), "not a `terrio_rast`")
 })
+
+test_that("rasters opened whole keep the mask of their file", {
+  path <- tempfile(fileext = ".tif")
+  out <- tempfile(fileext = ".tif")
+  rds <- tempfile(fileext = ".rds")
+  msk <- tempfile(fileext = ".tif")
+  on.exit(unlink(c(path, paste0(path, ".msk"), out, paste0(out, ".msk"), rds, msk)))
+  ext <- c(xmin = 5e5, ymin = 4e6, xmax = 5e5 + 80, ymax = 4e6 + 80)
+  values <- matrix(as.numeric(1:64), 8, byrow = TRUE)
+  tr_write(tr_raster(values, ext = ext, crs = "EPSG:32631"), path)
+  expect_identical(unname(as.matrix(tr_raster(path, lazy = FALSE))), values)
+  valid <- matrix(255, 8, 8)
+  valid[3:4, 3:4] <- 0
+  tr_write(tr_raster(valid, ext = ext, datatype = "uint8"), msk)
+  file.rename(msk, paste0(path, ".msk"))
+  masked <- ifelse(valid == 0, NA, values)
+
+  bytes <- tr_to_bytes(tr_raster(path))
+  for (r in list(
+    tr_raster(path, lazy = FALSE), tr_raster(bytes, lazy = FALSE),
+    tr_open_bytes(bytes, "a.tif"), tr_open_bytes(bytes, "a.tif", lazy = TRUE)
+  )) {
+    expect_identical(unname(as.matrix(r)), masked)
+    expect_identical(unname(as.matrix(tr_raster(tr_to_bytes(r)))), masked)
+    tr_write(r, out, overwrite = TRUE)
+    expect_identical(unname(as.matrix(tr_raster(out))), masked)
+    # Windows and crops keep the mask of their pixels.
+    for (unscale in c(TRUE, FALSE)) {
+      window <- tr_read_window(r, col = 2, row = 3, width = 4, height = 5, unscale = unscale)
+      expect_identical(unname(as.matrix(window)), masked[3:7, 2:5])
+    }
+    clipped <- tr_clip(r, c(xmin = 5e5 + 10, ymin = 4e6, xmax = 5e5 + 40, ymax = 4e6 + 70))
+    expect_identical(unname(as.matrix(clipped)), masked[2:8, 2:4])
+    saveRDS(r, rds)
+    expect_identical(unname(as.matrix(readRDS(rds))), masked)
+    names(r) <- "elev"
+    expect_identical(unname(as.matrix(r)), masked)
+    expect_identical(names(r), "elev")
+  }
+  expect_output(print(tr_raster(path, lazy = FALSE)), "in-memory")
+})

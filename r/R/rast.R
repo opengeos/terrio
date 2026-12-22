@@ -85,7 +85,8 @@
 #' @param ... Additional arguments passed to methods.
 #' @param lazy Logical; when `TRUE` (default), opens window-capable formats
 #'   lazily without decoding full pixel arrays into memory, and reads other
-#'   formats whole. An error opening the file is reported, not retried.
+#'   formats whole. When `FALSE`, the pixels and their mask are read when opening.
+#'   An error opening the file is reported, not retried.
 #' @param ext Extent when constructing from a `matrix` or `array`: a named numeric
 #'   `c(xmin = , ymin = , xmax = , ymax = )` (in any order), `terra::ext()`,
 #'   `sf::st_bbox()` or `terrio_bounds`, in `crs`. Unnamed numerics are an error.
@@ -643,7 +644,7 @@ tr_info <- function(x, stats = FALSE) {
 #'   [tr_overviews()] (`NULL` for full resolution).
 #' @param unscale Logical; apply band scale/offset metadata when `TRUE` (returns
 #'   `float64` bands).
-#' @return A `terrio_rast` covering the requested window.
+#' @return A `terrio_rast` covering the requested window, with the mask of its pixels.
 #' @export
 #' @examples
 #' r <- tr_raster(matrix(seq_len(100), 10, 10, byrow = TRUE), crs = "EPSG:4326")
