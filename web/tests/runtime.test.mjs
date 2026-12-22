@@ -336,6 +336,13 @@ test("a GeoTIFF is changed in place", { skip: !module && "set TERRIO_WASM" }, ()
   run("update-raster", "other.tif", "in.tif");
   assert.match(run("xyz", "in.tif"), /^500\S* -500\S* 7$/m);
   root.entries.delete("other.tif");
+  // A read-only file is refused, and left as it was.
+  const file = root.entries.get("in.tif");
+  Object.defineProperty(file, "readonly", { value: true });
+  const refused = terrio(root, "edit-raster", "in.tif", "--nodata", "6");
+  assert.equal(refused.code, 1);
+  assert.match(refused.stderr, /'\/in\.tif' is read-only/);
+  assert.equal(root.entries.get("in.tif"), file);
   assert.deepEqual([...root.entries.keys()], ["in.tif"], "temporary files left");
 });
 
