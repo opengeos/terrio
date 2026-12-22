@@ -10,15 +10,9 @@
 //! `gdal raster clip` (reference: GDAL 3.13.3): [`clip`], and the pixel window of a bounding-box
 //! clip, as `gdal raster clip --bbox` computes it.
 
-#[cfg(feature = "vector-ops")]
-use super::translate::{TranslateOptions, translate};
-#[cfg(feature = "vector-ops")]
-use super::warp::{AlphaBand, Cutline, Polygons, WarpOptions, WarpSource, WarpSourceInfo, warp, warp_sources};
 use crate::crs::{SpatialRef, Transformer};
 use crate::vector::{Geometry, Layer};
 use crate::{Error, Result, Window};
-#[cfg(feature = "vector-ops")]
-use crate::{LazyRaster, RasterDataset, WindowOptions};
 
 /// The window of a north-up `width` x `height` grid with geotransform `gt` that covers `bbox`
 /// (`[xmin, ymin, xmax, ymax]`), rounded to whole pixels: an edge within GDAL's 0.001-pixel
@@ -27,8 +21,9 @@ use crate::{LazyRaster, RasterDataset, WindowOptions};
 ///
 /// # Errors
 ///
-/// [`Error::InvalidArgument`] when the geotransform is not finite, when the grid is rotated or not north-up, when the bbox is
-/// inverted, when it does not lie within the grid, or when it snaps to an empty window.
+/// [`Error::InvalidArgument`] when the geotransform is not finite, when the grid is rotated or
+/// not north-up, when the bbox is inverted, when it does not lie within the grid, or when it
+/// snaps to an empty window.
 pub fn bbox_window(gt: &[f64; 6], width: usize, height: usize, bbox: [f64; 4]) -> Result<Window> {
     let invalid = |s: &str| Error::InvalidArgument(s.to_string());
     if !gt.iter().all(|v| v.is_finite()) {
@@ -104,308 +99,9 @@ fn bounds_in(ext: (f64, f64, f64, f64), from: &SpatialRef, to: &SpatialRef) -> R
 }
 
 #[cfg(feature = "vector-ops")]
-/// What [`clip`] keeps of a raster.
-#[derive(Debug, Clone)]
-pub enum ClipExtent {
-    /// A bounding box `[xmin, ymin, xmax, ymax]` in the given CRS, the raster's when `None`
-    /// (`--bbox`, `--bbox-crs`).
-    Bbox([f64; 4], Option<SpatialRef>),
-    /// A polygon or multipolygon, in its own CRS when it has one, else the raster's
-    /// (`--geometry`, `--like`).
-    Region(super::vector_clip::ClipRegion),
-}
-
+mod clipping;
 #[cfg(feature = "vector-ops")]
-/// Options for [`clip`], named after `gdal raster clip`'s.
-#[derive(Debug, Clone)]
-pub struct RasterClipOptions {
-    /// What to keep.
-    pub extent: ClipExtent,
-    /// Clip to the extent's bounding box instead of masking by the polygon (`--only-bbox`).
-    pub only_bbox: bool,
-    /// Let the extent reach beyond the raster (`--allow-bbox-outside-source`); an error otherwise.
-    pub allow_outside: bool,
-    /// Add an alpha band that is 0 outside the polygon (`--add-alpha`).
-    pub add_alpha: bool,
-}
-
-#[cfg(feature = "vector-ops")]
-/// Clips a north-up raster as `gdal raster clip` does (reference: GDAL 3.13.3).
-///
-/// A rectangle (a bbox, an `only_bbox` region, or a region that is itself an axis-aligned
-/// rectangle) is a [`translate`] of the window it covers, with the extent's corners transformed
-/// with 21 points per edge. Any other region, and any extent with `add_alpha`, is a [`warp`] at the
-/// source resolution onto the region's envelope snapped to whole pixels (within 0.001 pixel),
-/// with every pixel the region touches kept and the others set to nodata, or to 0 without one.
-///
-/// A bottom-up raster is not supported.
-///
-/// # Errors
-///
-/// [`Error::InvalidArgument`] for a raster without a finite north-up geotransform, a bottom-up
-/// raster, an empty region, or an extent not inside the raster unless `allow_outside`.
-pub fn clip(ds: &RasterDataset, o: &RasterClipOptions) -> Result<RasterDataset> {
-    let plan = Plan::new(&ds.geo_transform(), ds.crs(), o)?;
-    plan.check_inside(&ds.raster.extent(), ds.raster.cols, ds.raster.rows, o)?;
-    plan.run(ds, o, None)
-}
-
-#[cfg(feature = "vector-ops")]
-/// [`clip`] of a raster read by window: only the pixels the clip needs are read, and the result
-/// is that of [`clip`] on the whole raster, plus the source's dataset mask.
-///
-/// A rectangle clip returns the mask of the result's grid (255 valid, 0 invalid, row by row;
-/// pixels outside the source, when `allow_outside` pads, are 0), or `None` when the source has
-/// none. A polygon or `add_alpha` clip applies the mask as `gdalwarp` does: masked source pixels
-/// become nodata, or alpha 0, and the mask returned is `None`.
-///
-/// # Errors
-///
-/// As [`clip`], plus any error of reading the window.
-pub fn clip_lazy(src: &mut LazyRaster, o: &RasterClipOptions) -> Result<(RasterDataset, Option<Vec<u8>>)> {
-    let h = src.header();
-    let (cols, rows) = (h.raster.cols, h.raster.rows);
-    let gt = h.geo_transform();
-    let plan = Plan::new(&gt, h.crs(), o)?;
-    plan.check_inside(&h.raster.extent(), cols, rows, o)?;
-    // The envelope in pixels, a margin around it for the rounding of translate and of the warp's
-    // snapping, clamped to the grid. Outside the grid the in-memory path pads, as `clip` does.
-    const MARGIN: f64 = 2.;
-    let (px, py) = (gt[1], -gt[5]);
-    let e = plan.src_env;
-    let lo = |v: f64, n: usize| (v.floor() - MARGIN).clamp(0., n as f64);
-    let hi = |v: f64, n: usize| (v.ceil() + MARGIN).clamp(0., n as f64);
-    let (x0, x1) = (lo((e.0 - gt[0]) / px, cols), hi((e.2 - gt[0]) / px, cols));
-    let (y0, y1) = (lo((gt[3] - e.3) / py, rows), hi((gt[3] - e.1) / py, rows));
-    // A window that misses the grid reads one pixel, which the path pads away.
-    let (x0, y0) = (x0.min(cols as f64 - 1.) as usize, y0.min(rows as f64 - 1.) as usize);
-    let window =
-        Window { x: x0, y: y0, width: ((x1 as usize).saturating_sub(x0)).max(1), height: ((y1 as usize).saturating_sub(y0)).max(1) };
-    let ds = src.read_window(window, &WindowOptions::default())?;
-    let rect = plan.rect && !o.add_alpha;
-    // A source that reports a mask must give one: a polygon clip never drops it silently.
-    let window_mask = if rect || !LazyRaster::has_mask(src) {
-        None
-    } else {
-        Some(src.read_mask(window, None)?.ok_or_else(|| Error::InvalidData("the source's mask vanished".into()))?)
-    };
-    let mut out = plan.run(&ds, o, window_mask)?;
-    // The result sits whole pixels from the window; place it whole pixels from the source's origin,
-    // as GDAL does (`origin + offset * size`), not by adding the window's rounded origin.
-    let (w, mut r) = (ds.geo_transform(), out.geo_transform());
-    r[0] = gt[0] + (x0 as f64 + ((r[0] - w[0]) / gt[1]).round()) * gt[1];
-    r[3] = gt[3] + (y0 as f64 + ((r[3] - w[3]) / gt[5]).round()) * gt[5];
-    out.set_geo_transform(r);
-    let mask = if rect && LazyRaster::has_mask(src) { Some(result_mask(src, &out, cols, rows)?) } else { None };
-    Ok((out, mask))
-}
-
-#[cfg(feature = "vector-ops")]
-/// The source's mask over the grid of `out`, a window of the source possibly reaching past it:
-/// 255 or 0 from the source, 0 outside it.
-fn result_mask(src: &mut LazyRaster, out: &RasterDataset, cols: usize, rows: usize) -> Result<Vec<u8>> {
-    let (gt, r) = (src.header().geo_transform(), out.geo_transform());
-    let (w, h) = (out.raster.cols as i64, out.raster.rows as i64);
-    let (c0, r0) = (((r[0] - gt[0]) / gt[1]).round() as i64, ((r[3] - gt[3]) / gt[5]).round() as i64);
-    let (x0, y0, x1, y1) = (c0.max(0), r0.max(0), (c0 + w).min(cols as i64), (r0 + h).min(rows as i64));
-    let mut mask = vec![0u8; (w * h) as usize];
-    if x1 > x0 && y1 > y0 {
-        let win = Window::new(x0 as usize, y0 as usize, (x1 - x0) as usize, (y1 - y0) as usize);
-        let inner = src.read_mask(win, None)?.ok_or_else(|| Error::InvalidData("the source's mask vanished".into()))?;
-        for (i, row) in inner.chunks((x1 - x0) as usize).enumerate() {
-            let at = ((y0 - r0) as usize + i) * w as usize + (x0 - c0) as usize;
-            mask[at..at + row.len()].copy_from_slice(row);
-        }
-    }
-    Ok(mask)
-}
-
-#[cfg(feature = "vector-ops")]
-/// A window already read, with its dataset mask, as a warp source: the warp applies the mask
-/// without reading the rest of the source.
-struct MaskedWindow<'a> {
-    ds: &'a RasterDataset,
-    mask: Vec<u8>,
-    /// The window as a reader, made on the first partial read (a warp split into chunks).
-    parts: Option<LazyRaster>,
-}
-
-#[cfg(feature = "vector-ops")]
-impl WarpSource for MaskedWindow<'_> {
-    fn info(&mut self) -> Result<WarpSourceInfo> {
-        Ok(WarpSourceInfo { raster: self.ds.clone(), overviews: Vec::new() })
-    }
-    fn has_mask(&mut self) -> Result<bool> {
-        Ok(true)
-    }
-    fn read_mask(&mut self, window: Window, _overview: Option<usize>) -> Result<Option<Vec<u8>>> {
-        let cols = self.ds.raster.cols;
-        let mut out = Vec::with_capacity(window.width * window.height);
-        for row in window.y..window.y + window.height {
-            out.extend_from_slice(&self.mask[row * cols + window.x..row * cols + window.x + window.width]);
-        }
-        Ok(Some(out))
-    }
-    fn read_window(&mut self, window: Window, options: &WindowOptions) -> Result<RasterDataset> {
-        if window == Window::full(self.ds.raster.cols, self.ds.raster.rows) {
-            return Ok(self.ds.clone());
-        }
-        self.parts.get_or_insert_with(|| LazyRaster::from(self.ds.clone())).read_window(window, options)
-    }
-}
-
-#[cfg(feature = "vector-ops")]
-/// What a clip keeps, worked out from the geotransform and CRS alone.
-struct Plan {
-    polygons: Polygons,
-    /// The extent's CRS, `None` for the raster's.
-    crs: Option<SpatialRef>,
-    /// The extent's envelope, in `crs`.
-    env: (f64, f64, f64, f64),
-    /// The envelope in the raster's CRS.
-    src_env: (f64, f64, f64, f64),
-    gt: [f64; 6],
-    rect: bool,
-}
-
-#[cfg(feature = "vector-ops")]
-impl Plan {
-    fn new(gt: &[f64; 6], ds_crs: SpatialRef, o: &RasterClipOptions) -> Result<Plan> {
-        let invalid = |s: &str| Error::InvalidArgument(s.to_string());
-        if !gt.iter().all(|v| v.is_finite()) {
-            return Err(invalid("raster clip requires a finite geotransform"));
-        }
-        if gt[2] != 0. || gt[4] != 0. {
-            return Err(invalid("raster clip of a raster whose geotransform has rotation terms is not supported"));
-        }
-        if gt[1] <= 0. || gt[5] > 0. {
-            return Err(invalid("raster clip of a bottom-up raster is not supported"));
-        }
-        let (mut polygons, crs, extra) = match &o.extent {
-            ClipExtent::Bbox(b, crs) => {
-                let r = super::vector_clip::ClipRegion::bbox(*b, crs.clone())?;
-                (region_polygons(&r.geometry), r.crs, None)
-            }
-            ClipExtent::Region(r) => (region_polygons(&r.geometry), r.crs.clone(), r.dropped_extent),
-        };
-        let mut env = envelope(&polygons).ok_or_else(|| invalid("the clip region has no polygon"))?;
-        // GDAL's template is the union of its features, so a collection's points and lines stay in
-        // it: they widen the bounding box, and a cutline of such a union cannot be opened.
-        if let Some(x) = extra {
-            if !o.only_bbox {
-                return Err(invalid("the clip template has points or lines in a collection, which cannot be a cutline; use only_bbox"));
-            }
-            env = (env.0.min(x.0), env.1.min(x.1), env.2.max(x.2), env.3.max(x.3));
-        }
-        if o.only_bbox {
-            polygons = vec![vec![rect_ring(env)]];
-        }
-        let from = crs.clone().unwrap_or_else(|| ds_crs.clone());
-        let rect = polygons.len() == 1 && polygons[0].len() == 1 && is_rectangle(&polygons[0][0]);
-        let mut src_env = env;
-        if rect && !o.add_alpha {
-            src_env = bounds_in(env, &from, &ds_crs)?;
-        } else if !from.is_unknown() && !ds_crs.is_unknown() && !from.same_as(&ds_crs) {
-            // The envelope from the transformed vertices, as GDAL takes it.
-            let t = Transformer::new(&from, &ds_crs)?;
-            let mut pts: Vec<(f64, f64)> = polygons.iter().flatten().flatten().copied().collect();
-            t.transform_slice(&mut pts)?;
-            src_env = envelope(&vec![vec![pts]]).ok_or_else(|| invalid("the clip region has no polygon"))?;
-        }
-        Ok(Plan { polygons, crs, env, src_env, gt: *gt, rect })
-    }
-
-    /// The refusal of an extent reaching past the raster, unless `allow_outside`.
-    fn check_inside(&self, r: &crate::raster::Extent, cols: usize, rows: usize, o: &RasterClipOptions) -> Result<()> {
-        if o.allow_outside {
-            return Ok(());
-        }
-        if self.rect && !o.add_alpha {
-            let e = self.src_env;
-            bbox_window(&self.gt, cols, rows, [e.0, e.1, e.2, e.3])?;
-        } else {
-            let env = self.src_env;
-            if !(r.x_min <= env.0 && r.y_min <= env.1 && env.2 <= r.x_max && env.3 <= r.y_max) {
-                return Err(Error::InvalidArgument(
-                    "the clip region is partially or totally outside the extent of the raster; allow the extent outside the source to proceed".to_string(),
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    fn run(self, ds: &RasterDataset, o: &RasterClipOptions, mask: Option<Vec<u8>>) -> Result<RasterDataset> {
-        let Plan { polygons, crs, env, src_env, rect, .. } = self;
-        if rect && !o.add_alpha {
-            let t = TranslateOptions { proj_win: Some((env.0, env.3, env.2, env.1)), proj_win_srs: crs, ..Default::default() };
-            return translate(ds, &t);
-        }
-        // A window's geotransform is the raster's shifted by whole pixels, so the snapping is the same.
-        let gt = ds.geo_transform();
-        let env = src_env;
-        const EPS: f64 = 1e-3;
-        let (px, py) = (gt[1], -gt[5]);
-        let min_x = gt[0] + ((env.0 - gt[0]) / px + EPS).floor() * px;
-        let max_x = gt[0] + ((env.2 - gt[0]) / px - EPS).ceil() * px;
-        let max_y = gt[3] - ((gt[3] - env.3) / py + EPS).floor() * py;
-        let min_y = gt[3] - ((gt[3] - env.1) / py - EPS).ceil() * py;
-        let w = WarpOptions {
-            extent: Some((min_x, min_y, max_x, max_y)),
-            resolution: Some((px, py)),
-            cutline: Some(Cutline { polygons, srs: crs }),
-            // GDAL 3.13.3's warp ignores the source's dataset mask when a cutline is set, with or without
-            // all-touched; terrio applies it, as `terrio warp` does, so masked pixels stay hidden.
-            cutline_all_touched: true,
-            dst_alpha: if o.add_alpha { AlphaBand::Last } else { AlphaBand::Auto },
-            ..Default::default()
-        };
-        match mask {
-            Some(mask) => warp_sources(&mut [&mut MaskedWindow { ds, mask, parts: None }], &w),
-            None => warp(&[ds], &w),
-        }
-    }
-}
-
-#[cfg(feature = "vector-ops")]
-fn region_polygons(g: &Geometry) -> Polygons {
-    match g {
-        Geometry::Polygon { exterior, interiors } => {
-            vec![
-                std::iter::once(exterior)
-                    .chain(interiors)
-                    .filter(|r| !r.0.is_empty())
-                    .map(|r| r.0.iter().map(|c| (c.x, c.y)).collect())
-                    .collect(),
-            ]
-        }
-        Geometry::MultiPolygon(ps) => {
-            ps.iter().flat_map(|(e, i)| region_polygons(&Geometry::Polygon { exterior: e.clone(), interiors: i.clone() })).collect()
-        }
-        Geometry::GeometryCollection(gs) => gs.iter().flat_map(region_polygons).collect(),
-        _ => vec![],
-    }
-}
-
-#[cfg(feature = "vector-ops")]
-fn envelope(polygons: &Polygons) -> Option<(f64, f64, f64, f64)> {
-    let mut it = polygons.iter().flatten().flatten().copied();
-    let (x, y) = it.next()?;
-    Some(it.fold((x, y, x, y), |e, (x, y)| (e.0.min(x), e.1.min(y), e.2.max(x), e.3.max(y))))
-}
-
-#[cfg(feature = "vector-ops")]
-fn rect_ring(e: (f64, f64, f64, f64)) -> Vec<(f64, f64)> {
-    vec![(e.0, e.1), (e.2, e.1), (e.2, e.3), (e.0, e.3), (e.0, e.1)]
-}
-
-#[cfg(feature = "vector-ops")]
-/// GDAL's `IsRectangle`: a closed ring of four axis-aligned sides.
-fn is_rectangle(r: &[(f64, f64)]) -> bool {
-    r.len() == 5
-        && r[0] == r[4]
-        && ((r[0].0 == r[1].0 && r[1].1 == r[2].1 && r[2].0 == r[3].0 && r[3].1 == r[0].1)
-            || (r[0].1 == r[1].1 && r[1].0 == r[2].0 && r[2].1 == r[3].1 && r[3].0 == r[0].0))
-}
+pub use clipping::{ClipExtent, RasterClipOptions, clip, clip_lazy};
 
 // The tests build clips and clip regions, which need vector-ops.
 #[cfg(all(test, feature = "vector-ops"))]
@@ -620,6 +316,16 @@ mod tests {
         assert_eq!(summary(&clip(&utm_raster(), &allowed).unwrap()), (36, 30, 1, (499900.0, 4439900.0), 520, 191420.0));
     }
 
+    /// GDAL 3.13.3's `gdal raster clip --geometry` compares a polygon's envelope with the raster's
+    /// extent exactly: an envelope on the edge is accepted, and one past it by 1e-9 m is refused.
+    #[test]
+    fn a_polygon_envelope_past_the_raster_edge_by_float_noise_is_refused() {
+        let triangle = |west: f64| region(&format!("POLYGON(({west} 4439800,500200 4439990,500300 4439750,{west} 4439800))"), 32613);
+        assert!(clip(&utm_raster(), &opts(triangle(500000.0))).is_ok());
+        let e = clip(&utm_raster(), &opts(triangle(500000.0 - 1e-9))).unwrap_err();
+        assert!(e.to_string().contains("outside"), "{e}");
+    }
+
     #[test]
     fn clip_mask_outside_the_raster_errors_unless_allowed() {
         // gdal raster clip --geometry <triangle reaching x=499950> --geometry-crs EPSG:32613:
@@ -632,11 +338,17 @@ mod tests {
     }
 
     #[test]
-    fn clip_bottom_up_raster_is_not_supported() {
-        let mut d = utm_raster();
-        d.set_geo_transform([500000.0, 10.0, 0.0, 4439700.0, 0.0, 10.0]);
-        let e = clip(&d, &opts(ClipExtent::Bbox([500055.0, 4439720.0, 500255.0, 4439900.0], None))).unwrap_err();
-        assert!(e.to_string().contains("bottom-up raster is not supported"), "{e}");
+    fn clip_of_a_bottom_up_or_east_to_west_raster_is_not_supported() {
+        let bbox = opts(ClipExtent::Bbox([500055.0, 4439720.0, 500255.0, 4439900.0], None));
+        for (gt, message) in [
+            ([500000.0, 10.0, 0.0, 4439700.0, 0.0, 10.0], "bottom-up raster"),
+            ([500400.0, -10.0, 0.0, 4440000.0, 0.0, -10.0], "columns do not run west to east"),
+        ] {
+            let mut d = utm_raster();
+            d.set_geo_transform(gt);
+            let e = clip(&d, &bbox).unwrap_err();
+            assert!(e.to_string().contains(message), "{e}");
+        }
     }
 
     #[test]
@@ -838,10 +550,32 @@ mod tests {
                 let (a, b) = (clip(&whole, o), super::clip_lazy(&mut lazy, o));
                 let what = format!("{name} mask={with_mask}");
                 match (a, b) {
-                    // A masked source is applied by the polygon and alpha paths, which differ from `clip`
-                    // (see `clip_lazy_applies_the_source_mask_to_a_polygon_clip`).
-                    (Ok(a), Ok((b, _))) if with_mask && (name.contains("alpha") || name.starts_with("mask_")) => {
-                        assert_eq!((a.raster.cols, a.raster.rows), (b.raster.cols, b.raster.rows), "{what}");
+                    // The polygon and alpha paths apply a masked source's mask, which `clip` (no mask) does not:
+                    // the grids are the same, and the pixels too except where the source mask hides them,
+                    // which `clip_lazy` leaves empty (alpha 0, or nodata).
+                    (Ok(a), Ok((b, none))) if with_mask && (name.contains("alpha") || name.starts_with("mask_")) => {
+                        assert!(none.is_none(), "{what}");
+                        assert_eq!(
+                            (a.raster.cols, a.raster.rows, a.raster.bands),
+                            (b.raster.cols, b.raster.rows, b.raster.bands),
+                            "{what}"
+                        );
+                        assert_eq!(a.geo_transform(), b.geo_transform(), "{what}");
+                        let (cols, rows, bands) = (b.raster.cols, b.raster.rows, b.raster.bands);
+                        let gt = b.geo_transform();
+                        let (c0, r0) = (((gt[0] - 500000.0) / 10.0).round() as i64, ((4440000.0 - gt[3]) / 10.0).round() as i64);
+                        let (av, bv) = (a.raster.data.to_f64_vec(), b.raster.data.to_f64_vec());
+                        let plane = cols * rows;
+                        for i in 0..plane {
+                            let (c, r) = ((i % cols) as i64, (i / cols) as i64);
+                            if valid(c + c0, r + r0) != 0 {
+                                assert!((0..bands).all(|k| av[k * plane + i] == bv[k * plane + i]), "{what} ({c}, {r})");
+                            } else if bands == 2 {
+                                assert_eq!(bv[plane + i], 0.0, "{what} ({c}, {r}) alpha");
+                            } else {
+                                assert_eq!(bv[i], b.raster.nodata, "{what} ({c}, {r}) nodata");
+                            }
+                        }
                     }
                     (Ok(a), Ok((b, mask))) => {
                         same(&a, &b, &what);
@@ -917,7 +651,8 @@ mod tests {
     /// A warp that splits its output into chunks reads the masked window in parts.
     #[test]
     fn a_masked_window_warped_in_chunks_equals_one_warp() {
-        use super::{WarpOptions, Window, WindowOptions, warp_sources};
+        use crate::ops::warp::{WarpOptions, warp_sources};
+        use crate::{Window, WindowOptions};
         let mut src = crate::memory::open_raster_lazy_bytes(tiff(true), "a.tif").unwrap();
         let (cols, rows) = (src.width(), src.height());
         let full = Window::full(cols, rows);
@@ -927,7 +662,7 @@ mod tests {
         let base = WarpOptions { resolution: Some((gt[1], -gt[5])), ..Default::default() };
         let warp_with = |memory_limit: f64| {
             let o = WarpOptions { memory_limit, ..base.clone() };
-            warp_sources(&mut [&mut super::MaskedWindow { ds: &ds, mask: mask.clone(), parts: None }], &o).unwrap()
+            warp_sources(&mut [&mut super::clipping::MaskedWindow { ds: &ds, mask: mask.clone(), parts: None }], &o).unwrap()
         };
         let (whole, chunked) = (warp_with(64.0 * 1024.0 * 1024.0), warp_with(1.0));
         assert_eq!(whole.raster.data.to_f64_vec(), chunked.raster.data.to_f64_vec());

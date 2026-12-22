@@ -15,8 +15,9 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 /// Clips a raster to a bounding box or polygon, like `terrio raster-clip` (GDAL's
 /// `gdal raster clip`).
 ///
-/// A bounding box, or a polygon with `only_bbox`, keeps the window it covers. Any other polygon
-/// keeps the pixels it touches and sets the rest to nodata (0 when the raster has none).
+/// A bounding box, any region with `only_bbox`, or a polygon that is an axis-aligned rectangle
+/// keeps the window it covers. Any other polygon keeps the pixels it touches and sets the rest to
+/// nodata (0 when the raster has none).
 ///
 /// A source path with a dataset mask (an internal mask or a `.msk` sidecar) is handled as
 /// `terrio.convert` handles it. A bounding-box clip keeps the mask of the window it covers, in a
@@ -89,20 +90,21 @@ fn clip_raster(
         return Err(invalid("like_layer/where/sql require like"));
     }
     let path = raster_path(src)?;
-    let ds = if path.is_none() { Some(input_raster(py, src)?) } else { None };
-    let region = clip_region(py, bbox, geometry, like, bbox_crs.clone().or(geometry_crs), like_layer, like_where, like_sql)?;
+    // Core validates a bbox; a geometry or template becomes a region here.
     let extent = match bbox {
         Some(b) => ClipExtent::Bbox(b, srs(bbox_crs.as_deref())?),
-        None => ClipExtent::Region(region),
+        None => ClipExtent::Region(clip_region(py, None, geometry, like, geometry_crs, like_layer, like_where, like_sql)?),
     };
     let o = RasterClipOptions { extent, only_bbox, allow_outside: allow_bbox_outside_source, add_alpha };
     // Every input, as the CLI: writing over a `{dst}.msk` or `.ovr` that one of them is must not delete it.
     let inputs: Vec<&Bound<'_, PyAny>> = std::iter::once(src).chain(like).collect();
-    let (out, mask) = crate::with_warnings(py, || match (&path, &ds) {
-        (Some(p), _) => clip_lazy(&mut terrio::open_raster_lazy(p)?, &o),
-        (None, Some(ds)) => Ok((clip(ds, &o)?, None)),
-        (None, None) => unreachable!(),
-    })?;
+    let (out, mask) = match &path {
+        Some(p) => crate::with_warnings(py, || clip_lazy(&mut terrio::open_raster_lazy(p)?, &o))?,
+        None => {
+            let ds = input_raster(py, src)?;
+            (crate::with_warnings(py, || clip(&ds, &o))?, None)
+        }
+    };
     // As `terrio.convert` and the CLI: a path source's mask is never dropped silently. A Raster
     // object carries no dataset mask, so its clip has none to keep.
     if mask.is_some() {

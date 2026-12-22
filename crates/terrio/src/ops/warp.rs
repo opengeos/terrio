@@ -1884,6 +1884,9 @@ impl<'a> Plan<'a> {
             te = Some(bounds?);
         }
         // The cutline, in each source's pixel space, and its extent.
+        if o.cutline_all_touched && o.cutline.is_none() {
+            crate::warnings::warn("cutline_all_touched does nothing without a cutline".into());
+        }
         if o.crop_to_cutline {
             let c = o.cutline.as_ref().ok_or_else(|| Error::InvalidArgument("cropping to the cutline needs a cutline".into()))?;
             te = Some(cutline_extent(c, &srcs[0], &dst_srs, o.resolution.is_some())?);
@@ -17202,6 +17205,16 @@ mod overview_tests {
         assert_eq!(centre.iter().filter(|&&v| v).count(), 36);
         assert_eq!(touched.iter().filter(|&&v| v).count(), 43);
         assert!(centre.iter().zip(&touched).all(|(&c, &t)| !c || t));
+    }
+
+    #[test]
+    fn cutline_all_touched_without_a_cutline_warns_and_changes_nothing() {
+        let src = make_byte_dataset(10, 10, [0.0, 1.0, 0.0, 10.0, 0.0, -1.0], 4326, &[&[1u8; 100]], &["Gray"]);
+        let plain = warp(&[&src], &WarpOptions::default()).unwrap();
+        let o = WarpOptions { cutline_all_touched: true, ..Default::default() };
+        let (out, warnings) = crate::warnings::capture(|| warp(&[&src], &o).unwrap());
+        assert_eq!(as_u8(&out), as_u8(&plain));
+        assert!(warnings.iter().any(|w| w.contains("cutline_all_touched does nothing without a cutline")), "{warnings:?}");
     }
 
     /// Reference: GDAL 3.13.3 (`alg/gdalwarpoperation.cpp`). With `UNIFIED_SRC_NODATA=NO` and

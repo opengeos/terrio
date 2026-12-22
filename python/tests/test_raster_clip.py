@@ -96,6 +96,12 @@ def test_bbox_with_add_alpha_has_alpha_band(src):
     assert (a.shape, int((a[1] != 0).sum())) == ((2, 18, 21), 378)
 
 
+def test_an_inverted_or_empty_bbox_is_refused(src):
+    for bbox in ([500255, 4439720, 500055, 4439900], [500055, 4439720, 500055, 4439900]):
+        with pytest.raises(ValueError):
+            terrio.clip_raster(src, bbox=bbox)
+
+
 def test_bbox_outside_the_raster_errors_unless_allowed(src):
     bbox = [499900, 4439600, 500255, 4439900]
     with pytest.raises(ValueError, match="within the source|outside"):
