@@ -23,6 +23,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # As in ci.yml: the exact table of remote reads runs in daily and manual runs only.
+  NEXTEST_PROFILE: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'ci-fix/') || contains(github.event.pull_request.labels.*.name, 'ci:all')) && 'default' || 'pr' }}
 
 jobs:
   # The runners the labels or the manual run ask for: a JSON list, empty for none.

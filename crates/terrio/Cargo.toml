@@ -465,6 +465,10 @@ name = "remote_vector_response"
 path = "tests/remote_vector_response.rs"
 
 [[test]]
+name = "remote_budget"
+path = "tests/remote_budget.rs"
+
+[[test]]
 name = "remote_zarr"
 path = "tests/remote_zarr.rs"
 

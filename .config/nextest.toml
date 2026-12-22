@@ -2,3 +2,8 @@
 [profile.default]
 slow-timeout = "30s"
 final-status-level = "slow"
+
+# Pull requests and pushes (ci.yml sets NEXTEST_PROFILE=pr): the exact table of remote reads runs
+# daily instead, and locally with every run.
+[profile.pr]
+default-filter = "not binary(remote_budget)"

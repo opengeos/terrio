@@ -21,6 +21,10 @@ permissions:
   contents: read
 
 env:
+  # The exact table of remote reads (docs/testing.md) runs in the daily and manual runs, and in a
+  # fix of a daily failure (a `ci-fix/` branch) or a `ci:all` pull request; nextest's `pr` profile
+  # leaves it out of other pull requests and pushes.
+  NEXTEST_PROFILE: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'ci-fix/') || contains(github.event.pull_request.labels.*.name, 'ci:all')) && 'default' || 'pr' }}
   # Keep the sidecar rasterio wheel compatible with this reference; see docs/testing.md.
   GDAL_REFERENCE_VERSION: "3.12.2"
   CARGO_TERM_COLOR: always
@@ -331,6 +335,9 @@ jobs:
     name: GDAL backend (feature build)
     needs: changes
     if: needs.changes.outputs.gdal == 'true'
+    env:
+      # The exact table runs once a day, in the ubuntu-latest job.
+      NEXTEST_PROFILE: pr
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -718,6 +725,9 @@ jobs:
     name: real data vs GDAL
     needs: [changes, python]
     if: needs.changes.outputs.real-data == 'true'
+    env:
+      # The exact table runs once a day, in the ubuntu-latest job.
+      NEXTEST_PROFILE: pr
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

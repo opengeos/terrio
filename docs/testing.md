@@ -1821,6 +1821,36 @@ thread. Choose a raster with enough chunks that its full reads span many small-r
 The timings include contention with the full reader and vary with the file, machine and cache
 state. The general `scripts/perf_matrix.py` threaded read cases compare the default path.
 
+## Exact tables, checked daily
+
+The next test compares what it measures with a table in the repository. It runs in the daily and
+manual runs of `ci.yml` and `ci-platforms.yml`, in a pull request labelled `ci:all` or from a
+`ci-fix/` branch, and with every local `cargo test`, but not in other pull requests or pushes:
+nextest's `pr` profile (`.config/nextest.toml`) leaves it out there. A pull request that changes a
+value should still write its table again, with the command below; otherwise the next daily run
+fails on it.
+
+## Requests and bytes of remote reads
+
+`crates/terrio/tests/remote_budget.rs` reads COGs (bands interleaved, and one plane per band), Zarr
+stores (chunked, sharded, and with shards under 1 MiB), a GeoParquet file, FlatGeobuf files (opened,
+streamed with a date field, and converted in a box) and a GeoPackage of 20 KB rows (converted) by URL
+from a local port, and compares the requests and bytes each read
+takes with the table in `crates/terrio/tests/data/remote_budget.txt`. The counts are exact: each case
+has its own server, so caches start cold, and runs on one thread. The requests are every one
+answered, a "not found" to a probe for a file the store does not have included. The server answers
+each request after 100 ms, and the table also has each read's round trips: its longest chain of requests each
+sent after an earlier one's answer. On a cloud store a read takes about its round trips times the
+store's latency, plus its bytes over its bandwidth. Any change fails the test (where a read's
+requests overlap, its round trips may differ by one; they are checked on Linux only, as other systems
+schedule overlapping requests less evenly), so a pull request that changes how much a
+remote read fetches, or how many answers it waits for, writes the table again, and the table's
+diff shows what it saves or costs:
+
+```sh
+TERRIO_UPDATE_REMOTE_BUDGET=1 cargo test -p terrio --features remote --test remote_budget
+```
+
 ## Benchmark harness regressions
 
 ### CRS benchmark regressions (#266, #268)
