@@ -61,12 +61,14 @@ jobs:
       features: ${{ steps.pick.outputs.features }}
       msrv: ${{ steps.pick.outputs.msrv }}
       fuzz: ${{ steps.pick.outputs.fuzz }}
+      nextest_profile: ${{ steps.pick.outputs.nextest_profile }}
     steps:
       - id: pick
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
           PR: ${{ github.event.pull_request.number }}
+          HEAD_REF: ${{ github.head_ref }}
           EVENT_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: |
           emit() {
@@ -82,6 +84,11 @@ jobs:
           has_label() {
             echo "$LABELS" | jq -e --arg l "$1" 'index($l) != null or index("ci:all") != null' > /dev/null 2>&1
           }
+          if [ "$EVENT" = schedule ] || [ "$EVENT" = workflow_dispatch ] || { [ "$EVENT" = pull_request ] && { [[ "$HEAD_REF" == ci-fix/* ]] || has_label ci:all; }; }; then
+            emit nextest_profile default
+          else
+            emit nextest_profile pr
+          fi
           if [ "$EVENT" = schedule ] || [ "$EVENT" = workflow_dispatch ]; then
             for k in code python wasm wasm_variants wasm_release publish_dry_run real-data gdal features msrv fuzz; do
               emit "$k" true
@@ -284,6 +291,9 @@ jobs:
     name: ubuntu-latest
     needs: changes
     if: needs.changes.outputs.code == 'true'
+    env:
+      # Honour live `ci:all` labels fetched by `changes`, matching the job router.
+      NEXTEST_PROFILE: ${{ needs.changes.outputs.nextest_profile }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

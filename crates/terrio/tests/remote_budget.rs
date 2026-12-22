@@ -3,8 +3,10 @@
 
 //! The requests and bytes that remote reads take, from a local port, against the table in
 //! `tests/data/remote_budget.txt`: COGs, Zarr stores, a GeoParquet file, FlatGeobuf files and a
-//! GeoPackage opened by URL. Any change fails the test, so a pull request that changes them updates the table,
-//! and its diff shows what it saves or costs. Write the table again with
+//! GeoPackage opened by URL. Any change in requests or bytes fails the test (and any change in
+//! round trips on Linux, with ±1 allowed where requests overlap), so a pull request that changes
+//! them updates the table on Linux, and its diff shows what it saves or costs. Write the table
+//! again on Linux with
 //! `TERRIO_UPDATE_REMOTE_BUDGET=1 cargo test -p terrio --features remote --test remote_budget`.
 //!
 //! Each case has its own server, so caches start cold, and runs on one thread, so the counts are
@@ -228,6 +230,11 @@ fn round_trips(log: &[(std::time::Instant, std::time::Instant)]) -> usize {
 
 #[test]
 fn remote_reads_take_the_requests_and_bytes_of_the_table() {
+    let update = std::env::var_os("TERRIO_UPDATE_REMOTE_BUDGET").is_some();
+    assert!(
+        !update || cfg!(target_os = "linux"),
+        "TERRIO_UPDATE_REMOTE_BUDGET must run on Linux so the table's round trips match Linux CI"
+    );
     terrio::set_max_threads(1).unwrap();
     let dir = tempfile::tempdir().unwrap();
     inputs(dir.path());
@@ -235,10 +242,11 @@ fn remote_reads_take_the_requests_and_bytes_of_the_table() {
     for (name, file, read) in cases() {
         let (url, requests, sent, log) = serve::serve_slow(dir.path().to_path_buf(), LATENCY);
         read(&format!("{url}/{file}"));
-        let counts = (requests.load(Ordering::SeqCst), sent.load(Ordering::SeqCst));
+        let snapshot = || (requests.load(Ordering::SeqCst), sent.load(Ordering::SeqCst), log.lock().unwrap().len());
+        let counts = snapshot();
         // Nothing may still be on its way: a request after the read would make the count vary.
         std::thread::sleep(std::time::Duration::from_millis(200));
-        assert_eq!(counts, (requests.load(Ordering::SeqCst), sent.load(Ordering::SeqCst)), "{name}: requests after the read");
+        assert_eq!(counts, snapshot(), "{name}: requests after the read");
         let whole = size(&dir.path().join(file));
         // At most one download of the file, whatever the case, and the indexes of a sharded store's
         // small shards again: a whole read asks for each one's index with its first bytes.
@@ -250,7 +258,7 @@ fn remote_reads_take_the_requests_and_bytes_of_the_table() {
         }
         table.push_str(&row(name, counts.1, &log.lock().unwrap()));
     }
-    if std::env::var_os("TERRIO_UPDATE_REMOTE_BUDGET").is_some() {
+    if update {
         std::fs::write(BUDGET, &table).unwrap();
         return;
     }

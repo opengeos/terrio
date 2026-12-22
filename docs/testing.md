@@ -1823,12 +1823,18 @@ state. The general `scripts/perf_matrix.py` threaded read cases compare the defa
 
 ## Exact tables, checked daily
 
-The next test compares what it measures with a table in the repository. It runs in the daily and
-manual runs of `ci.yml` and `ci-platforms.yml`, in a pull request labelled `ci:all` or from a
-`ci-fix/` branch, and with every local `cargo test`, but not in other pull requests or pushes:
-nextest's `pr` profile (`.config/nextest.toml`) leaves it out there. A pull request that changes a
-value should still write its table again, with the command below; otherwise the next daily run
-fails on it.
+The next test compares what it measures with a table in the repository. In `ci.yml`, it runs on
+daily (`schedule`) and manual (`workflow_dispatch`) runs, and on a pull request labelled `ci:all`
+or from a `ci-fix/` branch (`ci.yml` has no `labeled` trigger, so adding `ci:all` to an open pull
+request takes effect on the next push or re-run). In `ci-platforms.yml`, it runs on daily and
+manual runs, and on a pull request labelled `ci:all` or from a `ci-fix/` branch that also carries
+`ci:macos` or `ci:windows` (those labels are needed to start platform jobs; `ci:macos` or
+`ci:windows` alone runs with the `pr` profile). Other pull requests and pushes leave it out via
+nextest's `pr` profile (`.config/nextest.toml`). Locally, `cargo test -p terrio` or
+`cargo test -p terrio --test remote_budget` runs it with default features (and `--features remote`
+works too), as long as the `gdal` feature is not enabled (so `--all-features` skips it). A pull
+request that changes a value should write its table again on Linux with the command below;
+otherwise the next daily run fails on it.
 
 ## Requests and bytes of remote reads
 
@@ -1844,8 +1850,9 @@ sent after an earlier one's answer. On a cloud store a read takes about its roun
 store's latency, plus its bytes over its bandwidth. Any change fails the test (where a read's
 requests overlap, its round trips may differ by one; they are checked on Linux only, as other systems
 schedule overlapping requests less evenly), so a pull request that changes how much a
-remote read fetches, or how many answers it waits for, writes the table again, and the table's
-diff shows what it saves or costs:
+remote read fetches, or how many answers it waits for, writes the table again on Linux, and the
+table's diff shows what it saves or costs (updating requires Linux so non-Linux round-trip timing
+cannot overwrite the Linux baseline):
 
 ```sh
 TERRIO_UPDATE_REMOTE_BUDGET=1 cargo test -p terrio --features remote --test remote_budget

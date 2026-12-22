@@ -21,13 +21,19 @@ def evaluate(expression, event, head_ref="", labels=()):
     py = re.sub(r"contains\(([^,]+), ([^)]+)\)", r"((\2) in (\1))", py)
     for name, value in context.items():
         py = py.replace(name, value)
-    py = py.replace("&&", " and ").replace("||", " or ").replace("!(", " not (")
+    py = py.replace("&&", " and ").replace("||", " or ")
     return eval(py)  # noqa: S307 - the workflow's own text, with constants only
 
 
 def env(workflow, name):
     match = re.search(rf"^  {name}: \$\{{\{{ (.+) \}}\}}$", workflow.read_text(), re.M)
     assert match, f"{workflow.name}: no workflow-level {name}"
+    return match.group(1)
+
+
+def job_block(text, job):
+    match = re.search(rf"^  {job}:\n(.*?)(?=^  \S|\Z)", text, re.M | re.S)
+    assert match, f"missing job {job}"
     return match.group(1)
 
 
@@ -45,3 +51,11 @@ def test_the_tables_run_daily_and_in_fixes_only():
         profile = env(workflow, "NEXTEST_PROFILE")
         for args, run in cases:
             assert evaluate(profile, *args) == ("default" if run else "pr"), (workflow.name, args)
+
+
+def test_ci_job_level_nextest_profile_overrides():
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    assert "nextest_profile: ${{ steps.pick.outputs.nextest_profile }}" in job_block(ci, "changes")
+    assert "NEXTEST_PROFILE: ${{ needs.changes.outputs.nextest_profile }}" in job_block(ci, "check")
+    for job in ("gdal", "real-data"):
+        assert "NEXTEST_PROFILE: pr" in job_block(ci, job), job
