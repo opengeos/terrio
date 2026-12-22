@@ -835,7 +835,7 @@ fn gml_georeferencing(xml: &str) -> (Option<[f64; 6]>, Option<CrsInfo>) {
             .map(|t| t.split([' ', ',', '\n', '\t']).filter_map(|v| v.trim().parse().ok()).collect())
             .collect()
     };
-    let crs = epsg.map(crate::crs::epsg_crs_info);
+    let crs = epsg.map(crate::raster::CrsInfo::from_epsg);
     let origin = numbers("pos").into_iter().next().or_else(|| numbers("coordinates").into_iter().next());
     let vectors = numbers("offsetVector");
     let (Some(o), [v1, v2, ..]) = (origin, vectors.as_slice()) else {

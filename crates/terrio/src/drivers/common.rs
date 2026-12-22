@@ -570,7 +570,7 @@ pub(crate) fn crs_from_text(text: &str) -> Option<CrsInfo> {
             s.epsg = None;
         }
     }
-    Some(CrsInfo { epsg: s.epsg, wkt: s.wkt.or_else(|| s.epsg.and_then(|c| crate::crs::epsg_crs_info(c).wkt)), proj4: s.proj4 })
+    Some(CrsInfo { epsg: s.epsg, wkt: s.wkt.or_else(|| s.epsg.and_then(|c| crate::raster::CrsInfo::from_epsg(c).wkt)), proj4: s.proj4 })
 }
 
 /// The EPSG code in the identifier that closes a WKT's outermost node.

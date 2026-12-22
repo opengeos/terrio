@@ -1,7 +1,7 @@
 //! Rasters whose CRS is declared by an EPSG code alone (a GeoTIFF's `ProjectedCSTypeGeoKey`, a
 //! raster built with `CrsInfo::from_epsg`) export the WKT of terrio's EPSG registry, which GDAL
-//! 3.13 writes for the code. wbraster's generated WKT, exported before, described some codes
-//! otherwise: MGA zone 55 without its false northing (Melbourne at 52°N), NY Long Island in metres
+//! 3.13 writes for the code. The WKT generated from wbprojection's parameters, exported before,
+//! described some codes otherwise: MGA zone 55 without its false northing (Melbourne at 52°N), NY Long Island in metres
 //! with other standard parallels, Web Mercator on the ellipsoid.
 
 use terrio::crs::{SpatialRef, Transformer};
@@ -86,12 +86,10 @@ fn code_only_geotiff_exports_registry_wkt() {
 }
 
 #[test]
-fn wbraster_epsg_crs_exports_registry_wkt() {
-    // wbraster's own WKT for the code, as `CrsInfo::from_epsg` builds it (and wbraster's
-    // readers): read as the code, not as the definition a file stores.
+fn crs_info_from_epsg_exports_registry_wkt() {
     for &(code, x, y) in CODES {
         let crs = terrio::raster::CrsInfo::from_epsg(code);
-        assert!(crs.wkt.is_some(), "EPSG:{code}");
+        assert_eq!(crs.wkt, SpatialRef::from_epsg(code).unwrap().to_wkt(), "EPSG:{code}");
         assert_registry_wkt(&dataset(crs, x, y).crs(), code, x, y);
     }
 }
