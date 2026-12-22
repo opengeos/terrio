@@ -13,7 +13,7 @@
 use super::super::translate::{TranslateOptions, translate};
 use super::super::vector_clip::ClipRegion;
 use super::super::warp::{AlphaBand, Cutline, Polygons, WarpOptions, WarpSource, WarpSourceInfo, warp, warp_sources};
-use super::{bbox_window, bounds_in};
+use super::{bbox_window, bounds_in, warn_if_raster_has_no_crs};
 use crate::crs::{SpatialRef, Transformer};
 use crate::vector::Geometry;
 use crate::{Error, LazyRaster, RasterDataset, Result, Window, WindowOptions};
@@ -213,6 +213,7 @@ impl Plan {
             polygons = vec![vec![rect_ring(env)]];
         }
         let from = crs.clone().unwrap_or_else(|| ds_crs.clone());
+        warn_if_raster_has_no_crs(&from, &ds_crs);
         let rect = polygons.len() == 1 && polygons[0].len() == 1 && is_rectangle(&polygons[0][0]);
         let mut src_env = env;
         if rect && !o.add_alpha {

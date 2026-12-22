@@ -79,6 +79,7 @@ pub fn vector_bbox_window(gt: &[f64; 6], width: usize, height: usize, raster_srs
     let ext = crate::vector::extent_of(areal.filter_map(|g| g.bbox()).map(|b| (b.min_x, b.min_y, b.max_x, b.max_y)))
         .ok_or_else(|| Error::InvalidArgument("no clipping geometry found: the layer has no polygons".to_string()))?;
     let layer_srs = SpatialRef::from_layer(layer);
+    warn_if_raster_has_no_crs(&layer_srs, raster_srs);
     let ext = bounds_in(ext, &layer_srs, raster_srs)?;
     bbox_window(gt, width, height, [ext.0, ext.1, ext.2, ext.3])
 }
@@ -90,6 +91,14 @@ pub(crate) fn is_areal(g: &Geometry) -> bool {
         Geometry::Polygon { .. } | Geometry::MultiPolygon(_) | Geometry::CurvePolygon { .. } | Geometry::MultiSurface(_) => true,
         Geometry::GeometryCollection(gs) => gs.iter().any(is_areal),
         _ => false,
+    }
+}
+
+/// Warns, as GDAL 3.13.3 does, when an extent with a CRS clips a raster without one: the extent's
+/// coordinates are then used as the raster's.
+fn warn_if_raster_has_no_crs(extent: &SpatialRef, raster: &SpatialRef) {
+    if !extent.is_unknown() && raster.is_unknown() {
+        crate::warnings::warn("the clip extent has a CRS but the raster has none; the extent is taken in the raster's coordinates".into());
     }
 }
 
@@ -201,8 +210,10 @@ mod tests {
         let unknown = SpatialRef::default();
         assert!(unknown.is_unknown());
         // GDAL 3.13.3 ignores -projwin_srs here and gives 100x100 at origin (500000, 4440000).
-        let w = vector_bbox_window(&UTM_GT, 1200, 600, &unknown, &layer).unwrap();
+        // GDAL warns: "-projwin_srs ignored since the dataset has no projection."
+        let (w, warnings) = crate::warnings::capture(|| vector_bbox_window(&UTM_GT, 1200, 600, &unknown, &layer).unwrap());
         assert_eq!((w.x, w.y, w.width, w.height), (600, 400, 100, 100));
+        assert!(warnings.iter().any(|w| w.contains("the raster has none")), "{warnings:?}");
     }
 
     #[test]
@@ -300,6 +311,24 @@ mod tests {
             // gdal raster clip --bbox 500055,4439720,500255,4439900
             let out = clip(&utm_raster(), &opts(ClipExtent::Bbox([500055.0, 4439720.0, 500255.0, 4439900.0], None))).unwrap();
             assert_eq!(summary(&out), (21, 18, 1, (500050.0, 4439900.0), 378, 33768.0));
+        }
+
+        /// GDAL 3.13.3 warns and clips in the raster's coordinates: "-projwin_srs ignored since the
+        /// dataset has no projection" for a bbox, "the input vector layer has a SRS, but the source
+        /// raster dataset does not" for a polygon.
+        #[test]
+        fn an_extent_with_a_crs_on_a_raster_without_one_warns() {
+            let mut ds = utm_raster();
+            ds.raster.crs = Default::default();
+            let bbox = ClipExtent::Bbox([500050.0, 4439720.0, 500250.0, 4439900.0], Some(SpatialRef::from_epsg(32613).unwrap()));
+            for extent in [bbox, region("POLYGON((500050 4439720,500250 4439720,500150 4439900,500050 4439720))", 32613)] {
+                let (out, warnings) = crate::warnings::capture(|| clip(&ds, &opts(extent)).unwrap());
+                assert_eq!(out.geo_transform()[0], 500050.0);
+                assert!(warnings.iter().any(|w| w.contains("the raster has none")), "{warnings:?}");
+            }
+            let (_, warnings) =
+                crate::warnings::capture(|| clip(&ds, &opts(ClipExtent::Bbox([500050.0, 4439720.0, 500250.0, 4439900.0], None))).unwrap());
+            assert!(warnings.is_empty(), "{warnings:?}");
         }
 
         #[test]
