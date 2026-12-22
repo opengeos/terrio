@@ -52,6 +52,7 @@ Suites:
     vsi               terrio vsi list/copy/sync/move/delete vs gdal vsi, locally, in archives and on S3
                       (compare_vsi_with_gdal.py)
     vector-clip       points/lines/polygons against bbox, geometry and template clips vs GDAL
+    raster-clip       raster bbox, polygon mask and template clips, cross-CRS, alpha and outside extents vs GDAL
     topology          buffer, polygon overlay/dissolve, validity, repair and cleanup vs GEOS
     pipeline          composed raster/vector operations and saved GDALG definitions
     layer-algebra     seven polygon/line/point operations with schema and GDAL comparisons
@@ -5013,6 +5014,42 @@ def suite_vector_clip(ctx):
     return suite
 
 
+def suite_raster_clip(ctx):
+    """Raster clipping by bbox, polygon mask and template, on a real DEM and synthetic rasters."""
+    suite = Suite("raster-clip", "Raster clipping", "GDAL 3.13.3 gdal raster clip",
+                  "usgs_dem.tif with a Tennessee county moved onto it, plus synthetic UTM, internal-mask and "
+                  "orthographic rasters: bbox and bbox CRS, geometry and template with --only-bbox and as a mask "
+                  "(same and other CRS), --add-alpha, outside extents refused and allowed, point/line/mixed "
+                  "templates. Size, geotransform, CRS, band count, data type, nodata, mask flags and masks, and "
+                  "every pixel are exact. Both refusing is an expected rejection. Not compared, with the "
+                  "differing pixels counted: an all-touched edge through pixel corners, a cutline in another CRS "
+                  "(terrio's warp does not densify it as GDALWARP_DENSIFY_CUTLINE does), and the dataset mask "
+                  "of a source clipped by a polygon, which terrio applies and GDAL's cutline warp ignores.")
+    if missing_modules("osgeo", "numpy") or not shutil.which("gdal") or run(["gdal", "raster", "clip", "--help"])[0] != 0:
+        suite.skipped = "needs GDAL 3.13 with the raster clip command and numpy"
+        return suite
+    needed = ("TN_Counties.geojson", "usgs_dem.tif")
+    if any(not os.path.isfile(os.path.join(ctx.data, name)) for name in needed):
+        suite.skipped = "needs " + ", ".join(needed)
+        return suite
+    code, out, err = run([sys.executable, str(SCRIPTS / "compare_raster_clip_with_gdal.py"), ctx.data,
+                          "--terrio", ctx.terrio, "--json"])
+    try:
+        rows = json.loads(out)
+    except (ValueError, TypeError) as error:
+        suite.error = str(error) + ": " + tail(err or out)
+        return suite
+    if len(rows) != 39:
+        suite.error = f"expected 39 raster clip comparisons, got {len(rows)}"
+        return suite
+    statuses = {"identical": IDENTICAL, "expected rejection": EXPECTED_REJECTION, "not compared": NOT_COMPARED}
+    for row in rows:
+        suite.cases.append(Case("raster-clip", row["name"], statuses.get(row["status"], DIFFERS), row.get("detail", "")))
+    if code and not any(case.status == DIFFERS for case in suite.cases):
+        suite.error = tail(err or out)
+    return suite
+
+
 def suite_coverage(ctx):
     """Polygon coverage errors against GDAL on real county boundaries."""
     suite = Suite("coverage", "Polygon coverage validation", "GDAL 3.13.3 gdal vector check-coverage",
@@ -5496,6 +5533,7 @@ SUITES = OrderedDict(
         ("vector-geom", suite_vector_geom),
         ("curves", suite_curves),
         ("vector-clip", suite_vector_clip),
+        ("raster-clip", suite_raster_clip),
         ("vector-dataset", suite_vector_dataset),
         ("schema-dimensions", suite_schema_dimensions),
         ("flatgeobuf-output", suite_flatgeobuf_output),

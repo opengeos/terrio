@@ -66,6 +66,11 @@ impl ByteSource {
     /// Reads `len` bytes at `offset`.
     pub(crate) fn read_at(&mut self, offset: u64, len: u64) -> Result<Vec<u8>> {
         let bad = || crate::Error::InvalidData(format!("read of {len} bytes at {offset} is past the end of the file"));
+        // `len` and the source's own length can be claims of a header or a server.
+        let usable = || {
+            let len = usize::try_from(len).ok();
+            crate::dataset::fallible::check_usable(len, || "a part of a tile archive".into()).map_err(crate::Error::ResourceLimit)
+        };
         match self {
             ByteSource::Memory(b) => {
                 let end = offset.checked_add(len).filter(|e| *e <= b.len() as u64).ok_or_else(bad)?;
@@ -76,7 +81,7 @@ impl ByteSource {
                     return Err(bad());
                 }
                 f.seek(SeekFrom::Start(offset))?;
-                let mut buf = vec![0u8; len as usize];
+                let mut buf = crate::dataset::fallible::filled(usable()?, 0u8, "a part of a tile archive")?;
                 f.read_exact(&mut buf)?;
                 Ok(buf)
             }
@@ -86,7 +91,7 @@ impl ByteSource {
                     return Err(bad());
                 }
                 r.seek(SeekFrom::Start(offset))?;
-                let mut buf = vec![0u8; len as usize];
+                let mut buf = crate::dataset::fallible::filled(usable()?, 0u8, "a part of a tile archive")?;
                 r.read_exact(&mut buf)?;
                 Ok(buf)
             }
@@ -94,7 +99,7 @@ impl ByteSource {
                 if offset.checked_add(len).is_none_or(|e| e > s.len()) {
                     return Err(bad());
                 }
-                Ok(s.read_exact_at(offset, len as usize)?)
+                Ok(s.read_exact_at(offset, usable()?)?)
             }
         }
     }
@@ -109,5 +114,25 @@ impl ByteSource {
             s.prefetch(ranges)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A length a header claims, within a file that claims to be as long, is refused before it is
+    /// allocated when the process cannot hold it: the allocation would abort the process.
+    #[test]
+    fn a_claimed_length_beyond_the_usable_memory_is_refused() {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(64 << 20).unwrap();
+        let mut source = ByteSource::File(file, 64 << 20);
+        crate::dataset::fallible::with_usable_memory(Some(20 << 20), || {
+            assert_eq!(source.read_at(1 << 20, 100).unwrap(), [0; 100]);
+            let error = source.read_at(0, 32 << 20).unwrap_err();
+            assert!(matches!(error, crate::Error::ResourceLimit(_)), "{error}");
+            assert!(matches!(source.read_at(1, 64 << 20), Err(crate::Error::InvalidData(_))), "past the end");
+        });
     }
 }

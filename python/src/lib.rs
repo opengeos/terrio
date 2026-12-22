@@ -28,6 +28,7 @@ mod pointcloud;
 mod pyogrio;
 mod query;
 mod raster;
+mod raster_clip;
 mod raster_tile;
 mod render;
 mod rio;
@@ -296,6 +297,7 @@ fn _terrio(m: &Bound<'_, PyModule>) -> PyResult<()> {
     multidim::register(m)?;
     terrain::register(m)?;
     tile_index::register(m)?;
+    raster_clip::register(m)?;
     raster_tile::register(m)?;
     render::register(m)?;
     rpftoc::register(m)?;

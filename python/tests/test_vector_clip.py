@@ -53,6 +53,17 @@ def test_bbox_and_geometry_keep_attributes_boundaries_and_interpolated_z(options
     assert output[1]["geometry"] == {"type": "Point", "coordinates": [0, 2, 7]}
 
 
+def test_a_template_without_polygons_is_refused():
+    # GDAL 3.13.3: "No clipping geometry found"; points are skipped with a warning.
+    points = {"type": "FeatureCollection", "features": [feature("Point", [1, 1], "p")]}
+    with pytest.warns(UserWarning), pytest.raises(ValueError, match="no clipping geometry found"):
+        terrio.clip_vector(source(), like=points)
+    square = feature("Polygon", [[[0, 0], [2, 0], [2, 2], [0, 2], [0, 0]]], "keep")
+    mask = {"type": "FeatureCollection", "features": [square]}
+    with pytest.raises(ValueError, match="no clipping geometry found"):
+        terrio.clip_vector(source(), like=mask, like_where="name='none'")
+
+
 def test_vector_template_filter_and_paths(tmp_path):
     mask = {
         "type": "FeatureCollection",

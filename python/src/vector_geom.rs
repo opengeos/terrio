@@ -286,37 +286,7 @@ fn clip_vector(
     like_where: Option<String>,
     like_sql: Option<String>,
 ) -> PyResult<PyLayer> {
-    use terrio::ops::vector_clip::{ClipRegion, ClipTemplateOptions};
-    if usize::from(bbox.is_some()) + usize::from(geometry.is_some()) + usize::from(like.is_some()) != 1 {
-        return Err(invalid("provide exactly one of bbox, geometry or like"));
-    }
-    if like.is_none() && (like_layer.is_some() || like_where.is_some() || like_sql.is_some()) {
-        return Err(invalid("like_layer/where/sql require like"));
-    }
-    if like.is_some() && crs.is_some() {
-        return Err(invalid("crs applies only to bbox/geometry"));
-    }
-    let crs = crs.as_deref().map(terrio::crs::SpatialRef::parse_literal).transpose().py()?;
-    let template = ClipTemplateOptions { layer: like_layer, where_clause: like_where, sql: like_sql };
-    let region = if let Some(bbox) = bbox {
-        ClipRegion::bbox(bbox, crs).py()?
-    } else if let Some(geometry) = geometry {
-        ClipRegion::parse(&crate::vector::geometry_text(geometry)?, crs).py()?
-    } else {
-        let like = like.unwrap();
-        if let Ok(raster) = like.cast::<crate::raster::PyRaster>() {
-            if template.layer.is_some() || template.where_clause.is_some() || template.sql.is_some() {
-                return Err(invalid("like_layer/where/sql require a vector template"));
-            }
-            ClipRegion::from_raster(&raster.borrow().inner.header()).py()?
-        } else if let Some(layers) = clip_inline_geojson(like) {
-            ClipRegion::from_layers(&layers?, &template).py()?
-        } else if let Some(path) = crate::vector::vector_path(like)? {
-            native_clip_template(py, &path, &template)?
-        } else {
-            ClipRegion::from_layers(&input_layers(py, like, None)?, &template).py()?
-        }
-    };
+    let region = clip_region(py, bbox, geometry, like, crs, like_layer, like_where, like_sql)?;
     let input = if let Some(layers) = clip_inline_geojson(src) {
         let mut layers = layers?;
         if let Some(name) = layer {
@@ -349,6 +319,74 @@ fn clip_vector(
         one_layer(py, src, layer)?
     };
     Ok(PyLayer::from(py.detach_result(|| terrio::ops::vector_clip::clip(&input, &region)).py()?))
+}
+
+/// The clip region of `bbox`, `geometry` or `like` (exactly one), in `crs` when given, as
+/// `clip_vector` and `clip_raster` read it.
+///
+/// The warnings its construction records (a template's skipped points and lines) are issued here,
+/// whether it succeeds or fails. As in `with_warnings`, those left by earlier calls are dropped first.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn clip_region(
+    py: Python<'_>,
+    bbox: Option<[f64; 4]>,
+    geometry: Option<&Bound<'_, PyAny>>,
+    like: Option<&Bound<'_, PyAny>>,
+    crs: Option<String>,
+    like_layer: Option<String>,
+    like_where: Option<String>,
+    like_sql: Option<String>,
+) -> PyResult<terrio::ops::vector_clip::ClipRegion> {
+    let _ = terrio::warnings::take();
+    let region = build_clip_region(py, bbox, geometry, like, crs, like_layer, like_where, like_sql);
+    let warned = crate::issue_warnings(py, terrio::warnings::take());
+    let region = region?;
+    warned.map(|()| region)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_clip_region(
+    py: Python<'_>,
+    bbox: Option<[f64; 4]>,
+    geometry: Option<&Bound<'_, PyAny>>,
+    like: Option<&Bound<'_, PyAny>>,
+    crs: Option<String>,
+    like_layer: Option<String>,
+    like_where: Option<String>,
+    like_sql: Option<String>,
+) -> PyResult<terrio::ops::vector_clip::ClipRegion> {
+    use terrio::ops::vector_clip::{ClipRegion, ClipTemplateOptions};
+    if usize::from(bbox.is_some()) + usize::from(geometry.is_some()) + usize::from(like.is_some()) != 1 {
+        return Err(invalid("provide exactly one of bbox, geometry or like"));
+    }
+    if like.is_none() && (like_layer.is_some() || like_where.is_some() || like_sql.is_some()) {
+        return Err(invalid("like_layer/where/sql require like"));
+    }
+    if like.is_some() && crs.is_some() {
+        return Err(invalid("crs applies only to bbox/geometry"));
+    }
+    let crs = crs.as_deref().map(terrio::crs::SpatialRef::parse_literal).transpose().py()?;
+    let template = ClipTemplateOptions { layer: like_layer, where_clause: like_where, sql: like_sql };
+    let region = if let Some(bbox) = bbox {
+        ClipRegion::bbox(bbox, crs).py()?
+    } else if let Some(geometry) = geometry {
+        ClipRegion::parse(&crate::vector::geometry_text(geometry)?, crs).py()?
+    } else {
+        let like = like.unwrap();
+        if let Ok(raster) = like.cast::<crate::raster::PyRaster>() {
+            if template.layer.is_some() || template.where_clause.is_some() || template.sql.is_some() {
+                return Err(invalid("like_layer/where/sql require a vector template"));
+            }
+            ClipRegion::from_raster(&raster.borrow().inner.header()).py()?
+        } else if let Some(layers) = clip_inline_geojson(like) {
+            ClipRegion::from_layers(&layers?, &template).py()?
+        } else if let Some(path) = crate::vector::vector_path(like)? {
+            native_clip_template(py, &path, &template)?
+        } else {
+            ClipRegion::from_layers(&input_layers(py, like, None)?, &template).py()?
+        }
+    };
+    Ok(region)
 }
 
 fn clip_inline_geojson(value: &Bound<'_, PyAny>) -> Option<PyResult<Vec<Layer>>> {

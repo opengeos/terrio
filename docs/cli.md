@@ -84,6 +84,7 @@ Every command, in alphabetical order. `terrio --help` prints this list, and
 | [`polygonize`](#polygonize) | Turn a raster band into polygons |
 | [`preview`](#preview) | Draw a raster or vector dataset as a PNG or in the terminal |
 | [`proximity`](#proximity) | Compute the distance to the nearest target pixel |
+| [`raster-clip`](#raster-clipping) | Clip a raster to a bbox, geometry or template |
 | [`raster-index`](#rastervector-indexes-and-gti-creation) | Create a raster footprint index, with optional GTI metadata |
 | [`rasterize`](#rasterize) | Burn vector geometries into a raster |
 | [`reclassify`](#reclassify) | Map values or ranges of values to new values |
@@ -1242,8 +1243,10 @@ RPC transformer when they have neither a geotransform nor GCPs, or with `--rpc` 
 for a source with RPCs, 5 more source pixels are read around each chunk, an RPC DEM makes the
 transformations exact (`--et 0`) and samples every edge point, and a GeoTIFF output is warped only
 where the source's footprint falls. `--wo SOURCE_EXTRA=n`, `--wo SAMPLE_STEPS=ALL` and
-`--wo SKIP_NOSOURCE=NO` set those warp options (other warp options are ignored, with a warning). On ICEYE images with a Copernicus DEM, the output
-grids and pixels follow `gdalwarp`. `--overview` (`--ovr`) selects `AUTO` (the default),
+`--wo SKIP_NOSOURCE=NO` set those warp options, and `--wo CUTLINE_ALL_TOUCHED=YES` keeps
+every pixel a `--cutline` touches (other warp options are ignored, with a warning).
+On ICEYE images with a Copernicus DEM, the output grids and pixels follow `gdalwarp`.
+`--overview` (`--ovr`) selects `AUTO` (the default),
 `AUTO-n` (n levels finer), `NONE` (full resolution), or a stored level numbered from 0.
 The target grid is always planned from full-resolution metadata before choosing source
 overviews. Downsampling remote COGs therefore fetches coarse tiles instead of full-resolution
@@ -3659,6 +3662,39 @@ Not supported: GDAL's `--active-layer`, `--active-geometry` and `--geometry-fiel
 layers have one geometry), `--use-tempfile` for `sort`, and the `--skip-errors`, `--upsert`
 and creation-option flags of `gdal vector` writes.
 
+## Raster clipping
+
+`terrio raster-clip` follows `gdal raster clip` (GDAL 3.13.3). It keeps the part of a
+north-up raster inside a bounding box, a polygon/multipolygon (WKT or GeoJSON) or a
+template dataset:
+
+```sh
+terrio raster-clip dem.tif clipped.tif --bbox 500055,4439720,500255,4439900
+terrio raster-clip dem.tif clipped.tif --bbox=-105,40,-104.9,40.1 --bbox-crs EPSG:4326
+terrio raster-clip dem.tif clipped.tif --geometry 'POLYGON ((...))' --geometry-crs EPSG:32613
+terrio raster-clip dem.tif clipped.tif --like counties.gpkg --like-where "NAME = 'Davidson'" --add-alpha
+```
+
+Supply exactly one of `--bbox`, `--geometry` or `--like` (with `--like-layer`,
+`--like-where` or `--like-sql`); CRS rules are those of `vector-clip`. A rectangle
+(a bbox, `--only-bbox`, or a polygon that is an axis-aligned rectangle) selects the
+pixel window it covers. A polygon masks the
+window of its envelope: pixels the polygon touches keep their values and the others
+become nodata (0 when the raster has none). `--add-alpha` adds an alpha band that is 0
+outside the polygon. A region reaching beyond the raster is an error unless
+`--allow-bbox-outside-source`. Rotated and bottom-up rasters, and rasters whose columns
+run east to west, are not supported. An extent with a CRS on a raster without one is
+taken in the raster's coordinates, with a warning, as in GDAL. When a polygon edge
+passes exactly through a pixel corner, the pixels kept can differ from GDAL's (by one
+pixel in the conformance case). A source with a dataset mask keeps the window's mask in
+a GeoTIFF or COG output and is refused for any other format (as `convert`); a polygon
+clip applies the mask instead (masked pixels become nodata or alpha 0), which GDAL's
+cutline warp does not.
+
+Known gaps: a raster without a geotransform is clipped in the fallback pixel grid
+terrio's reader gives it, where GDAL refuses it; custom dataset metadata is not kept,
+nor band metadata on a polygon clip, where GDAL keeps both.
+
 ## Vector clipping
 
 `terrio vector-clip` clips points, lines and polygons to a bounding box, a
@@ -3680,9 +3716,10 @@ without densification, so edges are straight in the input CRS after reprojection
 as in GDAL vector clipping. `--layer` selects input
 layers. A vector template's polygons are unioned, with `--like-layer`,
 `--like-where` or `--like-sql` selecting/filtering its features. SQL uses Terrio's
-existing documented vector SELECT subset. A filter selecting no polygonal features,
-or a template containing only null geometries, produces an empty output with
-success status. Raster templates use rectangular
+existing documented vector SELECT subset. A template point or line is skipped with a
+warning, as in GDAL. A template with no polygon, including a filter selecting no
+polygonal features or a template of only null geometries, is an error ("no clipping
+geometry found", as GDAL's), and nothing is written. Raster templates use rectangular
 bounds, including rotated-grid bounds; lazy raster pixels are not decoded.
 
 Polygon holes and boundary points/lines are included. Null/empty intersections

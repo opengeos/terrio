@@ -113,7 +113,7 @@ impl PyRaster {
     /// Runs `read` on the raster's reader or, while another thread reads the raster, on another
     /// reader of its path (see [`Readers`]). A raster opened otherwise has one reader, which one
     /// thread at a time reads: an overlapping read raises, as before.
-    fn with_reader<T>(slf: &Bound<'_, Self>, read: impl FnOnce(&mut LazyRaster) -> PyResult<T>) -> PyResult<T> {
+    pub(crate) fn with_reader<T>(slf: &Bound<'_, Self>, read: impl FnOnce(&mut LazyRaster) -> PyResult<T>) -> PyResult<T> {
         let busy = match slf.try_borrow_mut() {
             Ok(mut this) => return read(&mut this.inner),
             Err(busy) => busy,
