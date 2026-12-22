@@ -1064,6 +1064,11 @@ tr_sample <- function(
   }
   list(
     keys = as.character(keys),
-    vals = vapply(options, function(v) as.character(v)[1L], character(1), USE.NAMES = FALSE)
+    vals = vapply(options, function(v) {
+      if (is.null(v) || length(v) != 1L || is.na(v)) {
+        stop("each value in `options` must be one non-missing string or number.", call. = FALSE)
+      }
+      as.character(v)
+    }, character(1), USE.NAMES = FALSE)
   )
 }

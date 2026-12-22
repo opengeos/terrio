@@ -244,7 +244,7 @@ impl TrZonalPlan {
         let stats = if stats.is_empty() {
             ZonalOptions::default().stats
         } else {
-            stats.iter().map(Statistic::parse).collect::<terrio::Result<Vec<_>>>().map_err(to_err)?
+            stats.iter().map(|s| Statistic::parse(s.trim())).collect::<terrio::Result<Vec<_>>>().map_err(to_err)?
         };
         let weights = match weights {
             Some(w) if stats.iter().any(|s| s.uses_weights()) => {
