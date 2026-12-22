@@ -65,7 +65,6 @@ def test_two_runs_of_one_commit_are_both_kept_oldest_first(tmp_path):
     assert json.loads((data / "timed.json").read_text()) == doc
 
 
-
 def test_the_page_links_only_to_http_urls():
     """Each link of the dashboard is a fixed https:// address, or a URL from the data checked to be
     http(s): the data can come from any repository or URL, and a javascript: link would run there."""
