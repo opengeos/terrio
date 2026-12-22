@@ -4,63 +4,11 @@
 
 #![cfg(all(not(target_family = "wasm"), feature = "remote"))]
 
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+#[path = "common/serve.rs"]
+mod serve;
+use serve::serve;
+use std::sync::atomic::Ordering;
 use terrio::{Window, WindowOptions};
-
-/// Serves the files of `root` on a local port, with range requests (`a-b`). Returns the base URL
-/// and the body bytes sent.
-fn serve(root: PathBuf) -> (String, Arc<AtomicU64>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let sent = Arc::new(AtomicU64::new(0));
-    let counter = sent.clone();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { continue };
-            let (root, counter) = (root.clone(), counter.clone());
-            std::thread::spawn(move || {
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut first = String::new();
-                if reader.read_line(&mut first).unwrap_or(0) == 0 {
-                    return;
-                }
-                let mut range = None;
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
-                        break;
-                    }
-                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
-                        let (a, b) = v.trim().split_once('-').unwrap();
-                        range = Some((a.parse::<u64>().unwrap(), b.parse::<u64>().ok()));
-                    }
-                }
-                let name = first.split_whitespace().nth(1).unwrap_or("/").trim_start_matches('/').to_string();
-                let Ok(data) = std::fs::read(root.join(name)) else {
-                    let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                    return;
-                };
-                let len = data.len() as u64;
-                let (status, a, b) = match range {
-                    Some((a, b)) => ("206 Partial Content", a, b.unwrap_or(len - 1).min(len - 1)),
-                    None => ("200 OK", 0, len - 1),
-                };
-                let body = data[a as usize..=b as usize].to_vec();
-                counter.fetch_add(body.len() as u64, Ordering::SeqCst);
-                let head = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Range: bytes {a}-{b}/{len}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = stream.write_all(&[head.into_bytes(), body].concat());
-            });
-        }
-    });
-    (url, sent)
-}
 
 /// A 1" tile (3601 x 3601 Int16 samples, 25.9 MB) whose samples are their row minus their column.
 fn tile_bytes() -> Vec<u8> {
@@ -79,7 +27,7 @@ fn remote_tiles_are_read_by_range() {
     let local = dir.path().join("N37W120.hgt");
     std::fs::write(&local, tile_bytes()).unwrap();
     let whole = terrio::open_raster(local.to_str().unwrap()).unwrap();
-    let (base, sent) = serve(dir.path().to_path_buf());
+    let (base, _, sent) = serve(dir.path().to_path_buf());
     let url = format!("{base}/N37W120.hgt");
 
     // A summary fetches the first block, not the tile.
