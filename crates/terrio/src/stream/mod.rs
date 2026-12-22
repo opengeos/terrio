@@ -669,7 +669,8 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
         // As the download it replaces checked it: by name and by content.
         crate::formats::check_allowed(path, Some(crate::formats::Kind::Vector))?;
         let (reader, http) = open_remote_gpkg(&remote)?;
-        return open_gpkg(path, options, batch, || sqlite::FileDb::open_remote(reader.clone(), &http));
+        // Pinned, as the download rejects a file that changes while it is read.
+        return open_gpkg(path, options, batch, || sqlite::FileDb::open_remote_with(reader.clone(), &http, None, true));
     }
     // A remote shapefile read without a box streams its `.shp` and `.dbf`; with one, its `.qix`
     // comes first (see `open_vector`).

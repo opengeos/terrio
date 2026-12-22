@@ -195,7 +195,8 @@ impl FileDb {
     /// Reads a database's header and schema from its pages; `len` is the file's length.
     fn read(mut file: Pages, len: u64, metadata_bytes: Option<&mut usize>) -> Result<Self> {
         let mut h = [0u8; 100];
-        file.read_exact_at(0, &mut h).map_err(|_| bad("not an SQLite database"))?;
+        // Not a request that failed, or a remote file that changed.
+        file.read_exact_at(0, &mut h).map_err(|e| if crate::error::is_http_io(&e) { e.into() } else { bad("not an SQLite database") })?;
         if !h.starts_with(b"SQLite format 3\0") {
             return Err(bad("not an SQLite database"));
         }

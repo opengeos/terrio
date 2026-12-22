@@ -1724,7 +1724,7 @@ fn remote_geopackage_bbox_open_vector_reads_by_range() {
 /// layer by the file's name, not by the query's last `/` segment, as the download does.
 #[cfg(all(remote, feature = "sqlite"))]
 #[test]
-fn remote_geopackage_bbox_read_by_range_is_pinned_and_ignores_the_query() {
+fn remote_geopackage_read_by_range_is_pinned_and_ignores_the_query() {
     use std::sync::atomic::Ordering;
     let _guard = crate::http::cache_test_guard();
     let mut layer = Layer::new("pts");
@@ -1756,6 +1756,32 @@ fn remote_geopackage_bbox_read_by_range_is_pinned_and_ignores_the_query() {
         *served.change_at.lock().unwrap() = Some((before + counts[0], "W/\"2\"".to_string()));
         let error = crate::open_vector(&url, &small).unwrap_err();
         assert!(error.to_string().contains("changed while it was being read"), "{error}");
+        // The rows streamed in batches, as a conversion reads them.
+        let streamed = || {
+            let mut rows = 0;
+            for reader in open_layers(&url, &Default::default(), 1000)? {
+                rows += reader.read_all()?.features.len();
+            }
+            crate::Result::Ok(rows)
+        };
+        crate::http::clear_cache();
+        let before = served.requests.load(Ordering::SeqCst);
+        assert_eq!(streamed().unwrap(), 20_000);
+        let count = served.requests.load(Ordering::SeqCst) - before;
+        assert!(count > 2, "read by range: {count}");
+        crate::http::clear_cache();
+        let before = served.requests.load(Ordering::SeqCst);
+        *served.change_at.lock().unwrap() = Some((before + count, "W/\"3\"".to_string()));
+        let error = streamed().unwrap_err();
+        assert!(error.to_string().contains("changed while it was being read"), "{error}");
+        // Opened again after the change, as for the next layer: not a file of another format.
+        crate::http::clear_cache();
+        let (mut reader, http) = open_remote_gpkg(&crate::http::Remote::Url(url.clone())).unwrap();
+        *served.change_at.lock().unwrap() = Some((0, "W/\"4\"".to_string()));
+        std::io::Seek::seek(&mut reader, std::io::SeekFrom::End(-1)).unwrap();
+        std::io::Read::read_exact(&mut reader, &mut [0]).unwrap();
+        let error = sqlite::FileDb::open_remote_with(reader, &http, None, true).err().unwrap();
+        assert!(error.to_string().contains("changed while it was being read"), "{error:?}");
     });
     let (base, seen) = crate::http::test_server(bytes);
     let url = format!("{base}/points.gpkg?sig=a/y");
