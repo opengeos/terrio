@@ -1782,6 +1782,7 @@ def interpolate_na(
     band: int = 1,
     mask: _RasterSource | os.PathLike[str] | None = None,
     method: str = "nearest",
+    nan_missing: bool = False,
     format: str | None = None,
     compress: str | None = None,
     tile_size: int | None = None,

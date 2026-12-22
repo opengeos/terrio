@@ -762,7 +762,8 @@ filled = terrio.interpolate_na("dem.tif", "filled.tif", method="linear")  # or n
 ```
 
 `nearest`, the default, keeps the band's type. `linear` and `cubic` return Float64 and leave nodata
-outside the convex hull of the valid pixels. `band` and `mask` are as above. See
+outside the convex hull of the valid pixels. `band` and `mask` are as above, and
+`nan_missing=True` also fills NaN pixels. See
 [CLI](cli.md#interpolate-na), and [xarray](xarray.md#interpolating-nodata) for DataArrays.
 
 ### Pansharpening

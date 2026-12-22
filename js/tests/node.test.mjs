@@ -3084,6 +3084,10 @@ test("interpolateNa: methods, masks and invalid options", { skip: needs("vector-
   assert.deepEqual(filled({ bytes, filename: "holes.tif" }, {}), filled(src));
   const mask = terrio.open(new TextEncoder().encode("ncols 3\nnrows 3\nxllcorner 0\nyllcorner 0\ncellsize 1\n1 0 1\n1 1 1\n1 1 1\n"), "mask.asc");
   assert.deepEqual(filled(src, { mask }), [0, 0, 2, 3, -9999, 5, -9999, 7, 8]);
+  const withNan = terrio.open(new TextEncoder().encode("ncols 3\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 1\nNODATA_value -9999\n0.5 nan 2.5\n0.5 -9999 2.5\n"), "nan.asc");
+  assert.ok(Number.isNaN(filled(withNan, { method: "linear" })[1]));
+  assert.deepEqual(filled(withNan, { method: "linear", nanMissing: true }), [0.5, 1.5, 2.5, 0.5, 1.5, 2.5]);
+  withNan.free();
   assert.throws(() => terrio.interpolateNa(src, { method: "quintic" }), /nearest, linear, cubic/);
   assert.throws(() => terrio.interpolateNa(src, { maxDistance: 1 }), /maxDistance/);
   src.free(); mask.free();

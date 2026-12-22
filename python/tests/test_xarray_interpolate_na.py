@@ -206,3 +206,45 @@ def test_nothing_to_use_and_bad_arguments():
         full.terrio.interpolate_na(engine="gdal")
     with pytest.raises(ValueError, match="finite"):
         full.assign_coords(x=np.where(x == x[3], np.nan, x)).terrio.interpolate_na()
+
+
+@pytest.mark.parametrize("dtype", ["float32", "complex64"])
+@pytest.mark.parametrize("method", METHODS)
+def test_nan_pixels(method, dtype):
+    """NaN pixels beside a numeric nodata value are data by default, and filled on request."""
+    values, x, y = surface()
+    valid = holes()
+    nan = np.zeros_like(valid)
+    nan[5, 40:44] = nan[20:32, 24] = True  # alone, and in the block of nodata pixels
+    data = np.where(valid, values, -9999).astype(dtype)
+    expected = array(np.where(nan, -9999, data), x, y, -9999.0).terrio.interpolate_na(method)
+    data[nan] = np.nan
+    da = array(data, x, y, -9999.0)
+    out = da.terrio.interpolate_na(method, nan_missing=True)
+    assert out.dtype == expected.dtype
+    np.testing.assert_array_equal(out.values, expected.values)
+    assert np.isnan(da.terrio.interpolate_na(method).values).sum() >= nan.sum()
+    # The same without NaN pixels, and when the nodata value is NaN itself.
+    masked = array(np.where(valid, data, np.nan), x, y, np.nan)
+    np.testing.assert_array_equal(
+        masked.terrio.interpolate_na(method, nan_missing=True).values,
+        masked.terrio.interpolate_na(method).values,
+    )
+    both = xr.Dataset({"a": da, "b": da}).terrio.interpolate_na(method, nan_missing=True)
+    np.testing.assert_array_equal(both["b"].values, expected.values)
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_nan_pixels_of_rasters_and_scipy(method, tmp_path):
+    values, x, y = surface()
+    data = np.where(holes(), values, -9999).astype("float32")
+    data[5, 40:44] = np.nan
+    da = array(data, x, y, -9999.0)
+    expected = da.terrio.interpolate_na(method, nan_missing=True).values
+    path = str(tmp_path / "nan.tif")
+    da.terrio.to_raster(path)
+    out = terrio.interpolate_na(path, method=method, nan_missing=True)
+    np.testing.assert_allclose(out.read(1), expected, rtol=1e-6)
+    pytest.importorskip("scipy.interpolate")
+    scipys = da.terrio.interpolate_na(method, engine="scipy", nan_missing=True).values
+    assert not np.isnan(scipys).any()

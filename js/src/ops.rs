@@ -1266,19 +1266,21 @@ fn raster_and_validity(src: &JsValue, mask: Option<&JsValue>) -> Result<(RasterD
 struct InterpolateNaArgs {
     band: usize,
     method: String,
+    nan_missing: bool,
 }
 
 #[cfg(feature = "vector-ops")]
 impl Default for InterpolateNaArgs {
     fn default() -> Self {
-        Self { band: 1, method: "nearest".into() }
+        Self { band: 1, method: "nearest".into(), nan_missing: false }
     }
 }
 
 /// Fills the missing pixels of a band from all its valid ones, returning a single-band raster.
 /// Options: `band`, `mask` (a raster with zero at the pixels to fill), `method` (`nearest`, the
 /// default, `linear` or `cubic`; the last two return Float64, and leave nodata outside the convex
-/// hull of the valid pixels). Without a mask, uses the source's mask or nodata.
+/// hull of the valid pixels), `nanMissing` (also fill the NaN pixels, whatever the mask and the
+/// nodata value say). Without a mask, uses the source's mask or nodata.
 #[wasm_bindgen(js_name = interpolateNa)]
 pub fn interpolate_na(src: JsValue, options: JsValue) -> Result<Dataset, JsError> {
     #[cfg(feature = "vector-ops")]
@@ -1288,7 +1290,7 @@ pub fn interpolate_na(src: JsValue, options: JsValue) -> Result<Dataset, JsError
         let a: InterpolateNaArgs = parse_options(&rest)?;
         let method = InterpolateNaMethod::parse(&a.method).map_err(js_err)?;
         let (ds, bytes) = raster_and_validity(&src, taken[0].as_ref())?;
-        let o = InterpolateNaOptions { band: a.band, mask: bytes.as_deref(), method };
+        let o = InterpolateNaOptions { band: a.band, mask: bytes.as_deref(), method, nan_missing: a.nan_missing };
         Ok(Dataset::from_raster(terrio::ops::interpolate_na::interpolate_na(&ds, &o).map_err(js_err)?))
     }
     #[cfg(not(feature = "vector-ops"))]
