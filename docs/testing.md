@@ -1912,6 +1912,44 @@ leaves out most of the runner's speed; `scripts/bench_timed.py` keeps every run 
 runs on four CPU models most ratios moved by 3 to 21%, so they are shown and not checked: nothing
 here opens or updates an issue.
 
+## Exact tables, checked daily
+
+The next test compares what it measures with a table in the repository. In `ci.yml`, it runs on
+daily (`schedule`) and manual (`workflow_dispatch`) runs, and on a pull request labelled `ci:all`
+or from a `ci-fix/` branch (`ci.yml` has no `labeled` trigger, so adding `ci:all` to an open pull
+request takes effect on the next push or re-run). In `ci-platforms.yml`, it runs on daily and
+manual runs, on a pull request labelled `ci:all` (which starts both platform jobs on its own), and
+on a `ci-fix/` branch that also carries `ci:macos` or `ci:windows` (one of those labels is needed
+to start a platform job for `ci-fix/`; `ci:macos` or `ci:windows` alone runs with the `pr`
+profile). Other pull requests and pushes leave it out via
+nextest's `pr` profile (`.config/nextest.toml`). Locally, `cargo test -p terrio` or
+`cargo test -p terrio --test remote_budget` runs it with default features (and `--features remote`
+works too), as long as the `gdal` feature is not enabled (so `--all-features` skips it). A pull
+request that changes a value should write its table again on Linux with the command below;
+otherwise the next daily run fails on it.
+
+## Requests and bytes of remote reads
+
+`crates/terrio/tests/remote_budget.rs` reads COGs (bands interleaved, and one plane per band), Zarr
+stores (chunked, sharded, and with shards under 1 MiB), a GeoParquet file, FlatGeobuf files (opened,
+streamed with a date field, and converted in a box) and a GeoPackage of 20 KB rows (converted) by URL
+from a local port, and compares the requests and bytes each read
+takes with the table in `crates/terrio/tests/data/remote_budget.txt`. The counts are exact: each case
+has its own server, so caches start cold, and runs on one thread. The requests are every one
+answered, a "not found" to a probe for a file the store does not have included. The server answers
+each request after 100 ms, and the table also has each read's round trips: its longest chain of requests each
+sent after an earlier one's answer. On a cloud store a read takes about its round trips times the
+store's latency, plus its bytes over its bandwidth. Any change fails the test (where a read's
+requests overlap, its round trips may differ by one; they are checked on Linux only, as other systems
+schedule overlapping requests less evenly), so a pull request that changes how much a
+remote read fetches, or how many answers it waits for, writes the table again on Linux, and the
+table's diff shows what it saves or costs (updating requires Linux so non-Linux round-trip timing
+cannot overwrite the Linux baseline):
+
+```sh
+TERRIO_UPDATE_REMOTE_BUDGET=1 cargo test -p terrio --features remote --test remote_budget
+```
+
 ## Benchmark harness regressions
 
 ### CRS benchmark regressions (#266, #268)
