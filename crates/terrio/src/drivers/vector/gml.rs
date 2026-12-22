@@ -1881,7 +1881,8 @@ pub fn format_geometry(geom: &Geometry, options: &GmlGeometryOptions) -> Result<
         None => (String::new(), false),
     };
     let ns = if options.namespace_decl { GML32_NS_ATTR } else { "" };
-    let ctx = WriteCtx { ns, srs: &srs, swap, compound_curve: options.compound_curve, explicit_2d: false };
+    let explicit_2d = options.crs.as_ref().is_some_and(SpatialRef::has_height);
+    let ctx = WriteCtx { ns, srs: &srs, swap, compound_curve: options.compound_curve, explicit_2d };
     let mut s = String::new();
     let mut counter = 0;
     write_geometry(&mut s, geom, ctx, options.gml_id.as_deref(), &mut counter);
@@ -3355,8 +3356,14 @@ mod tests {
         let text = to_string(&layer, "").unwrap();
         let restored = parse(&xml::parse(&text).unwrap(), None).unwrap();
         assert_eq!(restored[0].crs_epsg(), Some(7415));
-        assert_eq!(restored[0].features[0].geometry, Some(collection));
+        assert_eq!(restored[0].features[0].geometry.as_ref(), Some(&collection));
         assert_eq!(restored[0].features[1].geometry, Some(multiline));
         assert_eq!(restored[0].features[2].geometry, Some(poly));
+
+        let opts = GmlGeometryOptions { crs: Some(SpatialRef::from_epsg(7415).unwrap()), ..Default::default() };
+        for geom in [Geometry::point(6.0, 53.0), collection] {
+            let xml = geom.to_gml(&opts).unwrap();
+            assert_eq!(Geometry::from_gml(&xml).unwrap(), geom, "{xml}");
+        }
     }
 }
