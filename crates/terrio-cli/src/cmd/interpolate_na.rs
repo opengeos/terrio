@@ -21,6 +21,9 @@ pub struct Args {
     /// Raster whose band 1 is zero at the pixels to fill and nonzero at valid ones.
     #[arg(long)]
     mask: Option<String>,
+    /// Also fill the NaN pixels, whatever the mask and the nodata value say.
+    #[arg(long)]
+    nan_missing: bool,
     #[command(flatten)]
     out: OutputArgs,
 }
@@ -34,7 +37,7 @@ pub fn run(a: Args) -> terrio::Result<()> {
         None => input.read_mask(terrio::Window::new(0, 0, w, h), None)?,
     };
     let ds = input.read()?;
-    let options = InterpolateNaOptions { band: a.band, mask: mask.as_deref(), method };
+    let options = InterpolateNaOptions { band: a.band, mask: mask.as_deref(), method, nan_missing: a.nan_missing };
     let mut write_options = a.out.options()?;
     input.keep_source_mask(&mut write_options, &a.output);
     if let Some(mask_path) = &a.mask {

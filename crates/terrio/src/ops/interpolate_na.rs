@@ -73,11 +73,15 @@ pub struct InterpolateNaOptions<'a> {
     pub mask: Option<&'a [u8]>,
     /// The interpolation.
     pub method: InterpolateNaMethod,
+    /// Also fill the NaN pixels, whatever the mask and the nodata value say. Otherwise they are valid
+    /// unless the mask excludes them or, without a mask, the nodata value is NaN, and spread to the
+    /// pixels filled from them, as in rioxarray.
+    pub nan_missing: bool,
 }
 
 impl Default for InterpolateNaOptions<'_> {
     fn default() -> Self {
-        Self { band: 1, mask: None, method: InterpolateNaMethod::default() }
+        Self { band: 1, mask: None, method: InterpolateNaMethod::default(), nan_missing: false }
     }
 }
 
@@ -119,7 +123,15 @@ pub fn interpolate_na(ds: &RasterDataset, o: &InterpolateNaOptions<'_>) -> Resul
     }
     let axis = |n: usize, step: f64| -> Vec<f64> { (0..n).map(|i| i as f64 * step).collect() };
     let (x, y) = (axis(r.cols, dx), axis(r.rows, dy));
-    let valid = valid_pixels(ds, o.band, o.mask);
+    let mut valid = valid_pixels(ds, o.band, o.mask);
+    let band = super::BandView::of(r, o.band - 1);
+    if o.nan_missing && !super::is_integer(r.data_type) {
+        crate::par::chunks_mut_coarse(&mut valid, r.cols, |i, row| {
+            for (j, valid) in row.iter_mut().enumerate() {
+                *valid &= !band.get(i * r.cols + j).is_nan();
+            }
+        });
+    }
     let start = (o.band - 1) * n;
     let method = match o.method {
         InterpolateNaMethod::Nearest => {
@@ -130,7 +142,6 @@ pub fn interpolate_na(ds: &RasterDataset, o: &InterpolateNaOptions<'_>) -> Resul
         InterpolateNaMethod::Linear => ScatteredMethod::Linear,
         InterpolateNaMethod::Cubic => ScatteredMethod::Cubic,
     };
-    let band = super::BandView::of(r, o.band - 1);
     let mut values: Vec<f64> = (0..n).map(|k| band.get(k)).collect();
     interpolate(&mut values, &valid, &x, &y, method, ds.band_nodata(o.band))?;
     Ok(single_band(ds, o.band, RasterData::F64(values)))
@@ -1016,7 +1027,7 @@ mod tests {
         let mut ds = RasterDataset::new(crate::Raster::from_data(config, data).unwrap(), true);
         // Rotated, with pixels twice as high as wide.
         ds.set_geo_transform([10.0, 0.6, 1.6, 20.0, 0.8, -1.2]);
-        let options = |method, mask| InterpolateNaOptions { band: 2, method, mask };
+        let options = |method, mask| InterpolateNaOptions { band: 2, method, mask, ..Default::default() };
         let values = |out: &RasterDataset| (0..9).map(|k| out.raster.get(0, k / 3, k % 3)).collect::<Vec<_>>();
         let nearest = interpolate_na(&ds, &options(InterpolateNaMethod::Nearest, None)).unwrap();
         assert_eq!((nearest.raster.bands, nearest.raster.data_type), (1, crate::DataType::I16));
@@ -1035,6 +1046,30 @@ mod tests {
         ds.set_geo_transform([0.0, 1.0, 0.5, 0.0, 0.0, -1.0]);
         assert!(bad(&ds, InterpolateNaOptions::default()));
         assert!(InterpolateNaMethod::parse("quintic").is_err());
+    }
+
+    #[test]
+    fn nan_pixels_are_missing_on_request() {
+        const NAN: f64 = f64::NAN;
+        let config = |nodata| crate::RasterConfig { cols: 4, rows: 2, data_type: crate::DataType::F32, nodata, ..Default::default() };
+        // The last NaN pixel is outside the convex hull of the valid ones.
+        let data = vec![1.0, NAN, 3.0, NAN, 1.0, -9.0, 3.0, 4.0];
+        let ds = RasterDataset::new(crate::Raster::from_data(config(-9.0), data.clone()).unwrap(), true);
+        let run = |ds: &RasterDataset, method, mask, nan_missing| {
+            let out = interpolate_na(ds, &InterpolateNaOptions { method, mask, nan_missing, ..Default::default() }).unwrap();
+            (0..8).map(|k| out.raster.get(0, k / 4, k % 4)).collect::<Vec<_>>()
+        };
+        let (nearest, linear) = (InterpolateNaMethod::Nearest, InterpolateNaMethod::Linear);
+        assert_eq!(run(&ds, nearest, None, true), [1.0, 1.0, 3.0, 3.0, 1.0, 1.0, 3.0, 4.0]);
+        assert_eq!(run(&ds, linear, None, true), [1.0, 2.0, 3.0, -9.0, 1.0, 2.0, 3.0, 4.0]);
+        let kept = run(&ds, linear, None, false);
+        assert!(kept[1].is_nan() && kept[3].is_nan());
+        // A mask that calls every pixel valid, and a raster without nodata.
+        let masked = run(&ds, linear, Some(&[1; 8]), true);
+        assert_eq!((masked[1], masked[5]), (2.0, -9.0));
+        let plain = RasterDataset::new(crate::Raster::from_data(config(-9.0), data).unwrap(), false);
+        let plain = run(&plain, linear, None, true);
+        assert!(plain[1] == 2.0 && plain[3].is_nan() && plain[5] == -9.0);
     }
 
     #[test]

@@ -647,6 +647,7 @@ fn raster_and_validity<'py>(
 ///     method: "nearest", "linear" (over the Delaunay triangulation of the valid pixels) or
 ///         "cubic" (Clough-Tocher). The last two leave nodata outside the convex hull of the
 ///         valid pixels.
+///     nan_missing: Also fill the NaN pixels, whatever the mask and the nodata value say.
 ///     format: Output format for dst.
 ///     compress: GeoTIFF compression for dst.
 ///     tile_size: GeoTIFF tile size for dst.
@@ -657,8 +658,8 @@ fn raster_and_validity<'py>(
 ///     Raster: One band, with the source's nodata and georeferencing, and its type for "nearest"
 ///         or Float64 for the other methods.
 #[pyfunction]
-#[pyo3(signature = (src, dst=None, *, band=1, mask=None, method="nearest", format=None, compress=None,
-    tile_size=None, bigtiff=false, options=None))]
+#[pyo3(signature = (src, dst=None, *, band=1, mask=None, method="nearest", nan_missing=false, format=None,
+    compress=None, tile_size=None, bigtiff=false, options=None))]
 #[allow(clippy::too_many_arguments)]
 fn interpolate_na(
     py: Python<'_>,
@@ -667,6 +668,7 @@ fn interpolate_na(
     band: usize,
     mask: Option<&Bound<'_, PyAny>>,
     method: &str,
+    nan_missing: bool,
     format: Option<&str>,
     compress: Option<String>,
     tile_size: Option<u32>,
@@ -676,7 +678,7 @@ fn interpolate_na(
     use terrio::ops::interpolate_na::{InterpolateNaMethod, InterpolateNaOptions};
     let method = InterpolateNaMethod::parse(method).py()?;
     let (ds, bytes) = raster_and_validity(py, src, mask)?;
-    let interpolation = InterpolateNaOptions { band, mask: bytes.as_deref(), method };
+    let interpolation = InterpolateNaOptions { band, mask: bytes.as_deref(), method, nan_missing };
     let out = crate::with_warnings(py, || terrio::ops::interpolate_na::interpolate_na(&ds, &interpolation))?;
     let mut sources = vec![src];
     sources.extend(mask);

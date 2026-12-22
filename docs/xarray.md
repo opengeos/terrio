@@ -315,6 +315,9 @@ whose width and height differ by less than a billionth as square, so that roundi
 Coordinates may be in any order. When all the valid pixels are on one line, `linear` and `cubic`
 interpolate along it (`cubic` as a natural cubic spline), where SciPy raises an error.
 
+When the nodata value is a number, NaN pixels count as valid, as in rioxarray: they stay, and spread
+to the pixels filled from them. `nan_missing=True` fills them too, with either engine.
+
 ### Zonal statistics of cubes
 
 On an array with other dimensions than its spatial ones (`time`, `band`...), `zonal_stats`

@@ -1956,6 +1956,7 @@ class TerrioArray(XRasterBase):
         *,
         method: Literal["linear", "nearest", "cubic"] = "nearest",
         engine: Literal["terrio", "scipy"] = "terrio",
+        nan_missing: bool = False,
     ) -> np.ndarray:
         """Interpolates the nodata pixels of a 2-D array.
 
@@ -1963,6 +1964,7 @@ class TerrioArray(XRasterBase):
             src_data: The array.
             method: The interpolation method, named as in `scipy.interpolate.griddata`.
             engine: `terrio` or `scipy`.
+            nan_missing: Also fill the NaN pixels.
 
         Returns:
             numpy.ndarray: The filled array.
@@ -1975,6 +1977,8 @@ class TerrioArray(XRasterBase):
         except TypeError:
             isnan = False
         valid = ~np.isnan(src_data) if isnan else src_data != self.nodata
+        if nan_missing and not isnan:
+            valid &= ~np.isnan(src_data)
         if engine == "scipy":
             return self._interpolate_na_scipy(src_data, valid, method)
         # As SciPy's, linear and cubic results are float64 (complex128 for complex data).
@@ -2027,6 +2031,7 @@ class TerrioArray(XRasterBase):
         method: Literal["linear", "nearest", "cubic"] = "nearest",
         *,
         engine: Literal["terrio", "scipy"] = "terrio",
+        nan_missing: bool = False,
     ) -> xarray.DataArray:
         """Fills nodata pixels by interpolating the others.
 
@@ -2039,6 +2044,10 @@ class TerrioArray(XRasterBase):
                 without valid pixels keep their data type). Where several pixels are equally near,
                 or the triangulation is not unique (as on regular grids), they can choose
                 differently.
+            nan_missing: Also fill the NaN pixels when the nodata value is another number. By
+                default they are valid, as in rioxarray: they stay, and spread to the pixels
+                filled from them. An array without a nodata value still raises `RioXarrayError`
+                (set one with `write_nodata` first).
 
         Returns:
             xarray.DataArray: The filled array.
@@ -2061,13 +2070,18 @@ class TerrioArray(XRasterBase):
             interp: Any = np.array(
                 [
                     self._interpolate_na(
-                        sub.squeeze(dim=extra_dim).values, method=method, engine=engine
+                        sub.squeeze(dim=extra_dim).values,
+                        method=method,
+                        engine=engine,
+                        nan_missing=nan_missing,
                     )
                     for _, sub in self._obj.groupby(extra_dim)
                 ]
             )
         else:
-            interp = self._interpolate_na(self._obj.values, method=method, engine=engine)
+            interp = self._interpolate_na(
+                self._obj.values, method=method, engine=engine, nan_missing=nan_missing
+            )
         out = xarray.DataArray(
             name=self._obj.name,
             data=interp,
@@ -2626,17 +2640,23 @@ class TerrioDataset(XRasterBase):
         method: Literal["linear", "nearest", "cubic"] = "nearest",
         *,
         engine: Literal["terrio", "scipy"] = "terrio",
+        nan_missing: bool = False,
     ) -> xarray.Dataset:
         """Fills the nodata pixels of every variable by interpolation.
 
         Args:
             method: `nearest`, `linear` or `cubic`.
             engine: `terrio` or `scipy`, as for a DataArray.
+            nan_missing: Also fill the NaN pixels, as for a DataArray.
 
         Returns:
             xarray.Dataset: The filled Dataset.
         """
-        out = self._per_var(lambda da: da.terrio.interpolate_na(method=method, engine=engine))
+        out = self._per_var(
+            lambda da: da.terrio.interpolate_na(
+                method=method, engine=engine, nan_missing=nan_missing
+            )
+        )
         return out.terrio.set_spatial_dims(x_dim=self.x_dim, y_dim=self.y_dim, inplace=True)  # type: ignore[no-any-return]
 
     # terrio's raster operations, on each spatial variable (see `TerrioArray`).
