@@ -96,7 +96,11 @@ pub fn tr_warp_impl(
     let resampling = Resampling::parse(resampling).map_err(to_err)?;
     let has_dst = !dst.is_empty();
     let fmt_trimmed = format.trim();
-    let is_vrt = fmt_trimmed.eq_ignore_ascii_case("VRT") || (fmt_trimmed.is_empty() && dst.to_ascii_lowercase().ends_with(".vrt"));
+    let ends_vrt = dst.to_ascii_lowercase().ends_with(".vrt");
+    let is_vrt = fmt_trimmed.eq_ignore_ascii_case("VRT") || (fmt_trimmed.is_empty() && ends_vrt);
+    if ends_vrt && !is_vrt {
+        return Err(savvy::Error::new("a `.vrt` output needs `format = \"VRT\"` or no format"));
+    }
     if is_vrt {
         if !has_dst {
             return Err(savvy::Error::new("a VRT output requires `dst`"));
@@ -118,11 +122,7 @@ pub fn tr_warp_impl(
         return Err(savvy::Error::new("`crop_to_cutline = TRUE` requires `cutline`"));
     }
     // Validate creation/write options before performing any warp work.
-    let wo = if has_dst {
-        Some(write_options(format, compress, tile_size, bigtiff, co_keys, co_vals)?)
-    } else {
-        None
-    };
+    let wo = if has_dst { Some(write_options(format, compress, tile_size, bigtiff, co_keys, co_vals)?) } else { None };
     let nodata = |s: &str| if s.is_empty() { Ok(Nodata::Auto) } else { Nodata::parse(s).map_err(to_err) };
     let to_pairs = zip_pairs(to_keys, to_vals, "transformer_options")?;
     let wo_pairs = zip_pairs(wo_keys, wo_vals, "warp_options")?;
@@ -157,8 +157,8 @@ pub fn tr_warp_impl(
             "SOURCE_EXTRA" => {
                 opts.source_extra = Some(v.trim().parse().map_err(|_| savvy::Error::new("SOURCE_EXTRA must be an integer"))?);
             }
-            "SAMPLE_STEPS" => opts.sample_steps_all = v.eq_ignore_ascii_case("ALL"),
-            _ => {}
+            "SAMPLE_STEPS" if v.trim().eq_ignore_ascii_case("ALL") => opts.sample_steps_all = true,
+            _ => return Err(savvy::Error::new(format!("unsupported warp option '{k}'"))),
         }
     }
 
@@ -216,7 +216,8 @@ pub fn tr_warp_impl(
     }
 
     if let Some(wo) = wo.as_ref() {
-        if let Some(src_path) = r.source_path() {
+        // Keep cutline non-VRT warps on warp_lazy() so only the cutline window is read.
+        if let Some(src_path) = r.source_path().filter(|_| is_vrt || cutline.is_none()) {
             warp_to_path(&[src_path.to_string()], &opts, dst, wo).map_err(to_err)?;
             return TrRast::open_path(dst, true);
         }

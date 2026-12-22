@@ -639,7 +639,7 @@ test_that("tr_warp with dst streams path-backed rasters identically to in-memory
   named <- tr_warp(r_lazy, "EPSG:3857", dst = names_file)
   expect_identical(names(named), "elev")
 
-  # Cutline on a path-backed lazy raster falls back cleanly inside warp_to_path.
+  # Cutline on a path-backed lazy raster stays on warp_lazy() for windowed reads.
   poly <- tr_vector("POLYGON ((1 1, 3 1, 3 3, 1 3, 1 1))", crs = "EPSG:4326")
   cut_mem <- tr_warp(tr_raster(src_file), cutline = poly, crop_to_cutline = TRUE)
   cut_disk <- tr_warp(tr_raster(src_file), cutline = poly, crop_to_cutline = TRUE, dst = cut_file)
@@ -689,9 +689,14 @@ test_that("tr_warp validates options early and exposes kernel_version, grid_inva
   expect_error(tr_warp(r, src_alpha = 3e9), "non-negative integer")
   expect_error(tr_warp(r, dst_alpha = Inf), "non-negative integer")
 
-  # warp_options validates SOURCE_EXTRA and accepts SAMPLE_STEPS.
+  # warp_options validates SOURCE_EXTRA, accepts SAMPLE_STEPS = ALL, and rejects unsupported keys/values.
   expect_identical(dim(tr_warp(r, "EPSG:3857", warp_options = c(SOURCE_EXTRA = "1", SAMPLE_STEPS = "ALL"))), dim(w313))
   expect_error(tr_warp(r, warp_options = c(SOURCE_EXTRA = "bad")), "SOURCE_EXTRA")
+  expect_error(tr_warp(r, warp_options = c(CUTLINE_ALL_TOUCHED = "TRUE")), "unsupported warp option")
+  expect_error(tr_warp(r, warp_options = c(SAMPLE_STEPS = "5")), "unsupported warp option")
+
+  # Explicit non-VRT format with a .vrt destination is rejected.
+  expect_error(tr_warp(r, dst = tempfile(fileext = ".vrt"), format = "GTiff"), "format")
 
   # init warps onto an initial raster, and rejects VRT output.
   init_r <- tr_raster(matrix(-1, dim(w313)[1L], dim(w313)[2L]), ext = tr_bounds(w313), crs = "EPSG:3857")
