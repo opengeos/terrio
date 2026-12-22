@@ -685,4 +685,17 @@ test_that("tr_warp validates options early and exposes kernel_version, grid_inva
   expect_identical(dim(wa)[3L], 2L)
   # src_alpha = FALSE disables source alpha handling.
   expect_identical(dim(tr_warp(wa, "EPSG:3857", src_alpha = FALSE, dst_alpha = FALSE))[3L], 2L)
+  # Numeric overflow / Inf are rejected cleanly.
+  expect_error(tr_warp(r, src_alpha = 3e9), "non-negative integer")
+  expect_error(tr_warp(r, dst_alpha = Inf), "non-negative integer")
+
+  # warp_options validates SOURCE_EXTRA and accepts SAMPLE_STEPS.
+  expect_identical(dim(tr_warp(r, "EPSG:3857", warp_options = c(SOURCE_EXTRA = "1", SAMPLE_STEPS = "ALL"))), dim(w313))
+  expect_error(tr_warp(r, warp_options = c(SOURCE_EXTRA = "bad")), "SOURCE_EXTRA")
+
+  # init warps onto an initial raster, and rejects VRT output.
+  init_r <- tr_raster(matrix(-1, dim(w313)[1L], dim(w313)[2L]), ext = tr_bounds(w313), crs = "EPSG:3857")
+  wi <- tr_warp(r, "EPSG:3857", init = init_r)
+  expect_identical(dim(wi), dim(init_r))
+  expect_error(tr_warp(r, dst = tempfile(fileext = ".vrt"), init = init_r), "init")
 })

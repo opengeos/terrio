@@ -95,7 +95,8 @@ pub fn tr_warp_impl(
 ) -> savvy::Result<TrRast> {
     let resampling = Resampling::parse(resampling).map_err(to_err)?;
     let has_dst = !dst.is_empty();
-    let is_vrt = format.eq_ignore_ascii_case("VRT") || (format.is_empty() && dst.to_ascii_lowercase().ends_with(".vrt"));
+    let fmt_trimmed = format.trim();
+    let is_vrt = fmt_trimmed.eq_ignore_ascii_case("VRT") || (fmt_trimmed.is_empty() && dst.to_ascii_lowercase().ends_with(".vrt"));
     if is_vrt {
         if !has_dst {
             return Err(savvy::Error::new("a VRT output requires `dst`"));
@@ -205,6 +206,9 @@ pub fn tr_warp_impl(
             let lazy = r.to_lazy_handle()?;
             lazy.keep_source_mask(&mut wo, dst);
             drop(lazy);
+            let init_lazy = init_r.to_lazy_handle()?;
+            init_lazy.keep_source_mask(&mut wo, dst);
+            drop(init_lazy);
             terrio::write_raster_dataset(&ds, dst, &wo).map_err(to_err)?;
             return TrRast::open_path(dst, true);
         }

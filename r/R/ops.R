@@ -230,7 +230,7 @@ tr_warp <- function(
       return(if (isTRUE(v)) "last" else "none")
     }
     if (is.numeric(v)) {
-      if (length(v) != 1L || is.na(v) || v < 0 || v != as.integer(v)) {
+      if (length(v) != 1L || !is.finite(v) || v < 0 || v > .Machine$integer.max || v != floor(v)) {
         stop(sprintf("`%s` must be a non-negative integer band index.", name), call. = FALSE)
       }
       return(as.character(as.integer(v)))
