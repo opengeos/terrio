@@ -70,3 +70,8 @@ def test_zonal_statistics():
     with pytest.raises(ImportError, match="geometry_format='wkb'"):
         encoded.terrio.decode_geometry()
     xr.testing.assert_equal(encoded.terrio.decode_geometry("wkb")["n"], stats)
+    for gap in (None, np.nan):
+        geometry = np.array([*stats.geometry.values, gap], dtype=object)
+        gaps = xr.DataArray(np.ones(2), coords={"geometry": geometry}, dims="geometry", name="n")
+        with pytest.raises(ValueError, match="geometry 1 is missing"):
+            gaps.terrio.encode_geometry()

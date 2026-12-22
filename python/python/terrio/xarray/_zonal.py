@@ -267,7 +267,8 @@ def _shapely() -> Any:
     except ImportError as e:
         raise ImportError(
             "the geometries of zonal cubes are Shapely geometries by default: pip install "
-            "'terrio[zonal]' (or pip install shapely), or get WKB with geometry_format='wkb'"
+            "'terrio[zonal]' (or pip install shapely), or use WKB ones, as zonal_stats and "
+            "decode_geometry give with geometry_format='wkb'"
         ) from e
     return shapely
 
@@ -307,9 +308,9 @@ def encode_geometry(ds: xarray.Dataset) -> xarray.Dataset:
     geometries = ds["geometry"].values.astype(object)
     buffers = (bytes, bytearray, memoryview)  # WKB, as databases return it
     kinds = set(map(type, geometries))
-    if kinds <= {*buffers, type(None)}:
-        missing = np.flatnonzero([g is None for g in geometries])
-        wkb = [bytes(g or b"") for g in geometries]
+    if kinds <= {*buffers, type(None), float}:  # xarray fills gaps with NaN
+        missing = np.flatnonzero([not isinstance(g, buffers) for g in geometries])
+        wkb = [] if missing.size else [bytes(g) for g in geometries]
     else:
         shapely = _shapely()
         if not kinds.isdisjoint(buffers):
