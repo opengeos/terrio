@@ -161,7 +161,7 @@ fn zone_spans(
     let mut spans = Spans::default();
     if fractional {
         #[cfg(feature = "vector-ops")]
-        super::fractional::coverage(geometry, col, row, cols, rows, |r, c, len, v| spans.push(r, c, len, v));
+        super::fractional::coverage(geometry, col, row, cols, rows, |r, c, len, v| spans.push(r, c, len, v))?;
         #[cfg(not(feature = "vector-ops"))]
         return Err(Error::disabled("vector-ops"));
     } else {

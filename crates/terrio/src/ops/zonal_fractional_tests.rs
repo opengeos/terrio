@@ -184,7 +184,8 @@ pub(crate) fn dense(geometry: &Geometry, col: usize, row: usize, cols: usize, ro
         assert!(last.is_none_or(|l| l <= at), "cells out of order");
         last = Some(at + len);
         out[at..at + len].fill(v);
-    });
+    })
+    .unwrap();
     out
 }
 
@@ -470,8 +471,8 @@ fn slivers_corridors_and_degenerate_rings() {
     }
     // Empty windows emit nothing.
     let g = Geometry::polygon(ring(&shapes[2]), vec![]);
-    coverage(&g, 0, 0, 0, 5, |_, _, _, _| panic!("no cells"));
-    coverage(&g, 0, 0, 5, 0, |_, _, _, _| panic!("no cells"));
+    coverage(&g, 0, 0, 0, 5, |_, _, _, _| panic!("no cells")).unwrap();
+    coverage(&g, 0, 0, 5, 0, |_, _, _, _| panic!("no cells")).unwrap();
 }
 
 #[test]
@@ -535,7 +536,7 @@ fn random_valid_polygons_match_the_oracle() {
 /// The cells `coverage` emits, as given.
 fn emitted(g: &Geometry, (col, row, cols, rows): (usize, usize, usize, usize)) -> Vec<(usize, usize, usize, f64)> {
     let mut out = Vec::new();
-    coverage(g, col, row, cols, rows, |r, c, len, v| out.push((r, c, len, v)));
+    coverage(g, col, row, cols, rows, |r, c, len, v| out.push((r, c, len, v))).unwrap();
     out
 }
 
@@ -599,4 +600,24 @@ fn rows_far_from_the_origin_keep_their_precision() {
     let total: f64 = b.iter().sum();
     let area = window_area(&near, 0, 0, 16, 20);
     assert!((total - area).abs() <= 1e-12, "{total} != {area}");
+}
+
+#[test]
+fn stamps_of_tall_windows_and_rows_too_wide_to_hold() {
+    // A 32-bit usize would wrap `2 * (y + 1) + 1` from row 2^31 - 1 on: in 64 bits each row's
+    // stamps stay above every earlier row's, up to the grid's u32::MAX rows.
+    let last = u32::MAX as usize - 1;
+    for y in [0, (1usize << 31) - 2, (1 << 31) - 1, 1 << 31, last - 1, last] {
+        let (step, partial) = stamps(y);
+        assert_eq!((step, partial), (2 * (y as u64 + 1), 2 * (y as u64 + 1) + 1));
+        if y > 0 {
+            assert!(step > stamps(y - 1).1, "row {y}");
+        }
+    }
+    // A row whose working cells cannot be held is an error, not an aborted process.
+    let g = Geometry::polygon(ring(&[(0.5, -0.5), (3.5, -0.5), (3.5, -2.5), (0.5, -0.5)]), vec![]);
+    for cols in [usize::MAX, usize::MAX / 8 + 1] {
+        let e = coverage(&g, 0, 0, cols, 3, |_, _, _, _| panic!("no cells")).unwrap_err();
+        assert!(matches!(e, Error::ResourceLimit(_)), "{e}");
+    }
 }

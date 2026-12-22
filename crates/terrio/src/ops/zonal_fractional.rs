@@ -7,7 +7,7 @@
 //! crosses cell columns: a piece inside a column adds its trapezoid to that cell and `-dy` to
 //! every cell right of it (a running sum, as scanline font rasterizers accumulate coverage).
 //! A row costs its crossing edges plus the cells they touch, never the whole bounding box.
-use crate::Geometry;
+use crate::{Error, Geometry, Result};
 use geo::Winding;
 use geo::algorithm::winding_order::WindingOrder;
 
@@ -32,6 +32,9 @@ struct Edge {
 /// runs along the side of) are exactly 0 or 1, and so are crossed cells within rounding of them.
 /// Invalid input (a bowtie, overlapping parts) is refused before this: its coverage here would
 /// be the winding-number integral, which can differ from a clip of each ring.
+///
+/// A window row too wide for its working rows (three values a cell) to be held is an error,
+/// not an aborted process.
 pub(super) fn coverage(
     geometry: &Geometry,
     col: usize,
@@ -39,7 +42,7 @@ pub(super) fn coverage(
     cols: usize,
     rows: usize,
     mut emit: impl FnMut(usize, usize, usize, f64),
-) {
+) -> Result<()> {
     let polygons = match super::super::topology::to_geo(geometry) {
         geo::Geometry::Polygon(p) => vec![p],
         geo::Geometry::MultiPolygon(p) => p.0,
@@ -75,11 +78,12 @@ pub(super) fn coverage(
         }
     }
     edges.sort_unstable_by_key(|e| e.first);
-    let mut area = vec![0.0; cols];
-    let mut cover = vec![0.0; cols + 1];
+    let mut area = zeroed(cols)?;
+    let mut cover = zeroed(cols.checked_add(1).ok_or_else(|| row_too_wide(cols))?)?;
     // When each cell was last touched: `2 * (y + 1)` in row `y` if an edge only runs along its
     // left side (a step in the running sum), plus one if an edge crosses it. No reset per row.
-    let mut stamp = vec![0usize; cols];
+    // In 64 bits: a window can have 2^31 rows or more, whose stamps would wrap a 32-bit usize.
+    let mut stamp = zeroed::<u64>(cols)?;
     let mut touched = Vec::new();
     let mut active: Vec<usize> = Vec::new();
     let mut next = 0;
@@ -97,10 +101,10 @@ pub(super) fn coverage(
         }
         // The strip is `0 <= y <= 1` from here: cell areas keep their precision on any row.
         let bottom = -((row + y + 1) as f64);
-        let (step, partial) = (2 * (y + 1), 2 * (y + 1) + 1);
+        let (step, partial) = stamps(y);
         let mut carry = 0.0;
         touched.clear();
-        let mut touch = |c: usize, kind: usize, touched: &mut Vec<usize>| {
+        let mut touch = |c: usize, kind: u64, touched: &mut Vec<usize>| {
             if stamp[c] < step {
                 touched.push(c);
             }
@@ -212,6 +216,26 @@ pub(super) fn coverage(
         }
         cover[cols] = 0.0;
     }
+    Ok(())
+}
+
+/// The stamps of window row `y`: a step along a cell's left side, and a partial cell. Both
+/// exceed every stamp of the rows before, for any `y` below `u32::MAX` (the grid's limit).
+fn stamps(y: usize) -> (u64, u64) {
+    let step = 2 * (y as u64 + 1);
+    (step, step + 1)
+}
+
+/// `n` zeros, or an error when they cannot be held.
+fn zeroed<T: Clone + Default>(n: usize) -> Result<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).map_err(|_| row_too_wide(n))?;
+    v.resize(n, T::default());
+    Ok(v)
+}
+
+fn row_too_wide(cols: usize) -> Error {
+    Error::ResourceLimit(format!("a zone row of {cols} cells is too wide to hold"))
 }
 
 /// A crossed cell's coverage in `0..=1`, rounding error near 0 or 1 dropped: sums of a few
