@@ -668,27 +668,12 @@ pub fn escape_nul(text: &str) -> std::borrow::Cow<'_, str> {
     if text.contains('\0') { text.replace('\0', "\\u0000").into() } else { text.into() }
 }
 
-/// A raster CRS known only by its EPSG code, as the raster model stores it: the code and the WKT
-/// of terrio's EPSG registry, which GDAL 3.13 writes for the code. Drivers use it in place of
-/// `crate::raster::CrsInfo::from_epsg`, whose generated WKT describes some codes otherwise (MGA zones
-/// without their false northing, US-foot State Plane CRSs in metres, Web Mercator on the
-/// ellipsoid) and drops the EPSG authority and datum names. A code the registry does not know
-/// has no WKT, as with wbraster's constructor. The enabled `wbprojection-fallback` retains codes known only to
-/// wbprojection. Like wbraster 0.2.1's constructor, `proj4` is absent for a code-only CRS.
-pub(crate) fn epsg_crs_info(code: u32) -> crate::raster::CrsInfo {
-    crate::raster::CrsInfo { epsg: Some(code), wkt: SpatialRef::from_epsg(code).ok().and_then(|s| s.wkt), proj4: None }
-}
-
-/// The WKT of a raster CRS: the registry's (see [`epsg_crs_info`]) in place of the WKT
-/// `crate::raster::CrsInfo::from_epsg` generates for its EPSG code, as wbraster's readers and callers
-/// building rasters store it, otherwise the stored WKT (which a file holds) unchanged.
+/// The WKT of a raster CRS, as stored; the registry's when it is that of its EPSG code up to its
+/// first NUL (a tag padded with NULs is still the registry's WKT).
 pub(crate) fn raster_crs_wkt(c: &crate::raster::CrsInfo) -> Option<String> {
-    let (Some(code), Some(wkt)) = (c.epsg, c.wkt.as_deref()) else { return c.wkt.clone() };
-    let Some(registry) = epsg_crs_info(code).wkt else { return c.wkt.clone() };
-    // As a file's text, up to its first NUL (a tag padded with NULs is still the registry's WKT).
-    let wkt = terrio_crs::until_nul(wkt);
-    let same = registry == wkt || crate::crs_fallback::model_epsg_wkt(code).is_some_and(|generated| generated == wkt);
-    if same { Some(registry) } else { c.wkt.clone() }
+    let wkt = c.wkt.as_deref()?;
+    let registry = c.epsg.and_then(|code| crate::raster::CrsInfo::from_epsg(code).wkt);
+    Some(registry.filter(|r| r == terrio_crs::until_nul(wkt)).unwrap_or_else(|| wkt.to_string()))
 }
 
 /// Options of a [`Transformer`].

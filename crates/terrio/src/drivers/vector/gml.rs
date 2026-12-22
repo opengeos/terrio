@@ -2036,15 +2036,16 @@ pub fn to_string_with_options(layer: &Layer, schema: &str, options: &GmlWriteOpt
             )
         }
     );
+    // A CRS with heights implies three values per position: the envelope and 2D geometries declare their two.
+    let srs_2d = if reference.has_height() { format!(r#"{srs} srsDimension="2""#) } else { srs.clone() };
     if let Some(e) = crate::vector::layer_extent(layer) {
         let (a, b) = if swap { ((e.1, e.0), (e.3, e.2)) } else { ((e.0, e.1), (e.2, e.3)) };
         let _ = writeln!(
             s,
-            "  <gml:boundedBy><gml:Envelope{srs}><gml:lowerCorner>{} {}</gml:lowerCorner><gml:upperCorner>{} {}</gml:upperCorner></gml:Envelope></gml:boundedBy>",
+            "  <gml:boundedBy><gml:Envelope{srs_2d}><gml:lowerCorner>{} {}</gml:lowerCorner><gml:upperCorner>{} {}</gml:upperCorner></gml:Envelope></gml:boundedBy>",
             a.0, a.1, b.0, b.1
         );
     }
-    let geom_ctx = WriteCtx { ns: "", srs: &srs, swap, compound_curve: options.compound_curve };
     for (n, f) in layer.features.iter().enumerate() {
         let _ = writeln!(
             s,
@@ -2055,7 +2056,9 @@ pub fn to_string_with_options(layer: &Layer, schema: &str, options: &GmlWriteOpt
             let mut gs = String::new();
             let mut counter = 0;
             let gid = format!("{name}.geom.{n}");
-            write_geometry(&mut gs, g, geom_ctx, Some(&gid), &mut counter);
+            let srs = if g.has_z() { &srs } else { &srs_2d };
+            let ctx = WriteCtx { ns: "", srs, swap, compound_curve: options.compound_curve };
+            write_geometry(&mut gs, g, ctx, Some(&gid), &mut counter);
             let _ = writeln!(s, "      <ogr:geometryProperty>{gs}</ogr:geometryProperty>");
         }
         for (i, fname) in &fields {

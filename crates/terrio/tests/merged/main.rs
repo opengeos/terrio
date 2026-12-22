@@ -24,6 +24,8 @@ mod cog_copy_overviews;
 mod cog_statistics;
 #[path = "../color_table_categories_rat.rs"]
 mod color_table_categories_rat;
+#[path = "../compound_crs_vector.rs"]
+mod compound_crs_vector;
 #[path = "../crs_compat.rs"]
 mod crs_compat;
 #[path = "../csv_writing.rs"]
