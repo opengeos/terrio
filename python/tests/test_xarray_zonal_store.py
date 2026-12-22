@@ -98,9 +98,9 @@ def test_wkb_geometries(tmp_path):
     expected = cube.terrio.zonal_stats(zones, stats=["mean"])
     stats = cube.terrio.zonal_stats(zones, stats=["mean"], geometry_format="wkb")
     assert all(type(g) is bytes for g in stats.geometry.values)
-    assert shapely.equals_identical(
-        shapely.from_wkb(stats.geometry.values), expected.geometry.values
-    ).all()
+    parsed = shapely.from_wkb(stats.geometry.values)
+    assert shapely.to_wkb(parsed).tolist() == shapely.to_wkb(expected.geometry.values).tolist()
+    assert shapely.has_z(parsed).tolist() == [False, False, True, False]
     xr.testing.assert_identical(stats.assign_coords(geometry=expected.geometry), expected)
     np.testing.assert_array_equal(
         stats.sel(geometry=stats.geometry.values[1]).values, expected[1].values
@@ -112,6 +112,10 @@ def test_wkb_geometries(tmp_path):
     mixed[::2] = expected.geometry.values[::2]
     mixed = stats.assign_coords(geometry=("geometry", mixed, stats.geometry.attrs))
     xr.testing.assert_identical(mixed.terrio.encode_geometry(), encoded)
+    buffers = np.array([memoryview(g) for g in stats.geometry.values], dtype=object)
+    buffers[0] = bytearray(buffers[0])
+    buffers = stats.assign_coords(geometry=("geometry", buffers, stats.geometry.attrs))
+    xr.testing.assert_identical(buffers.terrio.encode_geometry(), encoded)
     pytest.importorskip("zarr")
     encoded.to_zarr(tmp_path / "cube.zarr")
     opened = xr.open_zarr(tmp_path / "cube.zarr").terrio

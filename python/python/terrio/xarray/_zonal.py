@@ -305,20 +305,21 @@ def encode_geometry(ds: xarray.Dataset) -> xarray.Dataset:
     if clash:
         raise ValueError(f"the encoded geometries need the names {sorted(clash)}: rename them")
     geometries = ds["geometry"].values.astype(object)
-    missing = np.array([g is None for g in geometries], dtype=bool)
-    objects = np.array([not isinstance(g, bytes) for g in geometries], dtype=bool) & ~missing
-    if objects.any():
+    buffers = (bytes, bytearray, memoryview)  # WKB, as databases return it
+    kinds = set(map(type, geometries))
+    if kinds <= {*buffers, type(None)}:
+        missing = np.flatnonzero([g is None for g in geometries])
+        wkb = [bytes(g or b"") for g in geometries]
+    else:
         shapely = _shapely()
-        missing[objects] = ~shapely.is_geometry(geometries[objects])
-    if missing.any():
-        raise ValueError(
-            f"geometry {np.flatnonzero(missing)[0]} is missing: CF geometries cannot store it"
-        )
-    if objects.any():
-        geometries[objects] = shapely.to_wkb(
-            geometries[objects], output_dimension=2, include_srid=False
-        )
-    arrays = _terrio._polygons_to_cf(geometries.tolist())
+        if not kinds.isdisjoint(buffers):
+            at = np.array([isinstance(g, buffers) for g in geometries])
+            geometries[at] = shapely.from_wkb([bytes(g) for g in geometries[at]])
+        missing = np.flatnonzero(~shapely.is_geometry(geometries))
+        wkb = shapely.to_wkb(geometries, output_dimension=2, include_srid=False).tolist()
+    if missing.size:
+        raise ValueError(f"geometry {missing[0]} is missing: CF geometries cannot store it")
+    arrays = _terrio._polygons_to_cf(wkb)
 
     out = ds.drop_vars("geometry").copy()
     along = [v for v in out.data_vars if "geometry" in out[v].dims]
