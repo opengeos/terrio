@@ -2214,7 +2214,16 @@ pub(crate) fn select_layers(layers: Vec<Layer>, path: &str, options: &VectorOpen
 /// Missing requests use one diagnostic across readers and operations. Unlike GDAL 3.13.3,
 /// Terrio also accepts this file-stem alias. SQLite table lookup remains case-insensitive.
 pub(crate) fn layer_selection(requested: &[String], available: &[&str], path: Option<&str>, ignore_case: bool) -> Result<Vec<bool>> {
-    let stem = path.and_then(|p| Path::new(p).file_stem()).and_then(|s| s.to_str()).filter(|s| !s.is_empty());
+    // A remote file's name, as a download names it: without its query or fragment (a signed query may
+    // hold a `/`). A location with no file name (a trailing `/`) keeps the path.
+    let name = path.map(|p| {
+        let location = crate::vfs::Location::parse(p);
+        match location.file_name() {
+            n if !location.is_local_backed() && !n.is_empty() => n,
+            _ => p.to_string(),
+        }
+    });
+    let stem = name.as_deref().and_then(|p| Path::new(p).file_stem()).and_then(|s| s.to_str()).filter(|s| !s.is_empty());
     let matches = |layer: &str, name: &str| {
         layer == name || (ignore_case && layer.eq_ignore_ascii_case(name)) || (available.len() == 1 && stem == Some(name))
     };
@@ -4069,6 +4078,23 @@ mod tests {
         let single = super::select_layers(vec![crate::Layer::new("layer")], "/data/map.geojson", &options(&["map"])).unwrap();
         assert_eq!(single.len(), 1);
         assert!(super::layer_selection(&["roads".into(), "x".into()], &["roads"], None, false).is_err());
+    }
+
+    #[test]
+    fn layer_selection_names_a_remote_file_without_its_query() {
+        let select = |name: &str, path: &str| super::layer_selection(&[name.to_string()], &["pts"], Some(path), false).is_ok();
+        for path in [
+            "https://h/data.gpkg",
+            "https://h/data.gpkg?v=1.2",
+            "https://h/data.gpkg?sig=a/y#p",
+            "https://h/data.zip?sig=a/y",
+            "https://h/data.gdb/",
+        ] {
+            assert!(select("data", path), "{path}");
+        }
+        // A local name keeps its `?` and `#`.
+        assert!(select("data#1", "dir/data#1.gpkg") && select("data?1", "dir/data?1.gpkg"));
+        assert!(!select("data", "https://h/other.gpkg?sig=a/data"));
     }
 
     #[test]

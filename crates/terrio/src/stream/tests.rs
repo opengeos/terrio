@@ -3663,3 +3663,86 @@ mod remote_write {
         });
     }
 }
+
+/// A layer is chosen by the file's name, or by its table's, whatever query or fragment the URL
+/// carries (a signed URL may hold a `/`): the same layers come back, whole, in a bounding-box read
+/// and as a stream, as from the file read locally. A name that no layer has is refused without
+/// showing the query.
+#[cfg(all(remote, feature = "sqlite", feature = "flatgeobuf"))]
+#[test]
+fn remote_layer_is_chosen_by_name_whatever_the_urls_query() {
+    let _guard = crate::http::cache_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let points = |rows: i64| {
+        let mut layer = Layer::new("pts");
+        layer.add_field(FieldDef::new("name", FieldType::Text));
+        for i in 0..rows {
+            layer.push(Feature {
+                fid: i as u64,
+                geometry: Some(Geometry::point(i as f64, 0.0)),
+                attributes: vec![FieldValue::Text(format!("row {i} {}", "x".repeat(100)))],
+            });
+        }
+        layer
+    };
+    let suffixes = ["", "?v=1.2", "?sig=a/y", "?sig=a%2Fy", "#part", "?sig=a/y#part"];
+    let mut wrong = Vec::new();
+    for (ext, rows, near) in [("gpkg", 20_000, (5000.0, -1.0, 5400.0, 1.0)), ("fgb", 4_000, (1000.0, -1.0, 1400.0, 1.0))] {
+        let local = dir.path().join(format!("points.{ext}")).to_string_lossy().into_owned();
+        crate::write_vector(&[points(rows)], &local, &Default::default()).unwrap();
+        let (base, seen) = crate::http::test_server(std::fs::read(&local).unwrap());
+        // What a read gives: its feature count, or its error.
+        let outcomes = |path: &str, options: &VectorOpenOptions, k: usize| -> Vec<std::result::Result<usize, String>> {
+            crate::http::clear_cache();
+            let out = dir.path().join(format!("out{k}.geojsonl"));
+            let converted = convert(path, out.to_str().unwrap(), &ConvertOptions { open: options.clone(), ..Default::default() })
+                .map(|_| std::fs::read_to_string(&out).unwrap().lines().count());
+            let _ = std::fs::remove_file(&out);
+            crate::http::clear_cache();
+            let streamed = open_layers(path, options, 100).and_then(|readers| {
+                readers.into_iter().map(|r| r.read_all().map(|l| l.features.len())).sum::<crate::error::Result<usize>>()
+            });
+            crate::http::clear_cache();
+            let opened = crate::open_vector(path, options).map(|d| d.layers.iter().map(|l| l.features.len()).sum());
+            [converted, streamed, opened].map(|r| r.map_err(|e| e.to_string())).to_vec()
+        };
+        for (i, name) in [None, Some("points"), Some("pts"), Some("nope")].into_iter().enumerate() {
+            for bbox in [None, Some(near)] {
+                let options = VectorOpenOptions {
+                    layers: name.map(|n| vec![n.to_string()]).unwrap_or_default(),
+                    spatial_filter: bbox,
+                    ..Default::default()
+                };
+                let want = outcomes(&local, &options, 0);
+                for (j, suffix) in suffixes.iter().enumerate() {
+                    let url = format!("{base}/{i}{}/points.{ext}{suffix}", bbox.is_some() as u8);
+                    for (op, (got, want)) in outcomes(&url, &options, j + 1).iter().zip(&want).enumerate() {
+                        let same = match (got, want) {
+                            (Ok(a), Ok(b)) => a == b,
+                            (Err(a), Err(b)) => a.contains("no layer named") == b.contains("no layer named"),
+                            _ => false,
+                        };
+                        let shows_query = matches!(got, Err(e) if e.contains("sig=") || e.contains("v=1.2") || e.contains("#part"));
+                        if !same || shows_query {
+                            let op = ["convert", "open_layers", "open_vector"][op];
+                            wrong.push(format!("{ext} {op} layer {name:?} bbox {} {suffix:?}: {got:?}, not {want:?}", bbox.is_some()));
+                        }
+                    }
+                }
+            }
+        }
+        // The requests are those of the same read without a query.
+        let options = VectorOpenOptions { layers: vec!["points".into()], spatial_filter: Some(near), ..Default::default() };
+        let mut counts = Vec::new();
+        for suffix in ["", "?sig=a/y"] {
+            crate::http::clear_cache();
+            seen.lock().unwrap().clear();
+            crate::open_vector(&format!("{base}/count{ext}/points.{ext}{suffix}"), &options).unwrap();
+            counts.push(seen.lock().unwrap().len());
+        }
+        if counts[0] != counts[1] {
+            wrong.push(format!("{ext} requests differ with a query: {counts:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
