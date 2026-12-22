@@ -260,3 +260,62 @@ test_that("as_terrio() of a file-backed SpatRaster with a reassigned CRS keeps t
   expect_s3_class(out, "terrio_rast")
   expect_identical(tr_crs(out)$epsg, 3857L)
 })
+
+test_that("as_terra() makes the cells a dataset mask marks invalid NA, as an eager raster does", {
+  skip_if_not_installed("terra")
+  path <- tempfile(fileext = ".tif")
+  internal <- tempfile(fileext = ".tif")
+  msk <- tempfile(fileext = ".tif")
+  on.exit(unlink(c(path, paste0(path, ".msk"), internal, msk)))
+  ext <- c(xmin = 5e5, ymin = 4e6, xmax = 5e5 + 50, ymax = 4e6 + 40)
+  values <- array(as.numeric(1:40), c(4, 5, 2))
+  tr_write(tr_raster(values, ext = ext, crs = "EPSG:32631", names = c("a", "b")), path)
+  # Without a mask, terra still reads the file.
+  expect_false(any(terra::inMemory(as_terra(tr_raster(path)))))
+
+  valid <- matrix(255, 4, 5)
+  valid[1, 2] <- 0
+  valid[4, 5] <- 0
+  tr_write(tr_raster(valid, ext = ext, datatype = "uint8"), msk)
+  file.rename(msk, paste0(path, ".msk"))
+  tr_write(tr_raster(path), internal)
+  masked <- values
+  masked[valid == 0] <- NA
+  for (file in c(path, internal)) {
+    r <- tr_raster(file)
+    sr <- as_terra(r)
+    expect_identical(unname(terra::as.array(sr)), masked)
+    expect_identical(names(sr), names(r))
+    expect_identical(unname(terra::values(sr)) + 0, unname(terra::values(as_terra(tr_raster(file, lazy = FALSE)))))
+  }
+
+  # A mask valid throughout leaves the file to terra.
+  tr_write(tr_raster(matrix(255, 4, 5), ext = ext, datatype = "uint8"), msk)
+  all_valid <- tempfile(fileext = ".tif")
+  on.exit(unlink(c(all_valid, paste0(all_valid, ".msk"))), add = TRUE)
+  tr_write(tr_raster(values, ext = ext, crs = "EPSG:32631"), all_valid)
+  file.rename(msk, paste0(all_valid, ".msk"))
+  sr <- as_terra(tr_raster(all_valid))
+  expect_false(any(terra::inMemory(sr)))
+  expect_identical(unname(terra::as.array(sr)), values)
+})
+
+test_that("as_terra() orders the mask of a south-up file as terra orders its rows", {
+  skip_if_not_installed("terra")
+  skip_if_not_installed("sf")
+  path <- tempfile(fileext = ".tif")
+  south_up <- tempfile(fileext = ".tif")
+  msk <- tempfile(fileext = ".tif")
+  on.exit(unlink(c(path, south_up, paste0(south_up, ".msk"), msk)))
+  cells <- matrix(as.numeric(1:20), 4, 5)
+  valid <- matrix(255, 4, 5)
+  valid[1, 2] <- 0
+  valid[4, 5] <- 0
+  tr_write(tr_raster(cells, crs = "EPSG:32631", ext = c(xmin = 5e5, ymin = 4e6, xmax = 5e5 + 50, ymax = 4e6 + 40)), path)
+  sf::gdal_utils("translate", path, south_up, options = c("-a_ullr", "500000", "4000000", "500050", "4000040"))
+  tr_write(tr_raster(valid, datatype = "uint8"), msk)
+  file.rename(msk, paste0(south_up, ".msk"))
+  sr <- as_terra(tr_raster(south_up))
+  expect_identical(unname(terra::as.array(sr))[, , 1], ifelse(valid == 0, NA, cells)[4:1, ])
+  expect_equal(as.vector(terra::ext(sr)), c(xmin = 5e5, xmax = 5e5 + 50, ymin = 4e6, ymax = 4e6 + 40))
+})

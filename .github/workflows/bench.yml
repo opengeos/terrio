@@ -311,6 +311,10 @@ jobs:
           record() {
             python3 scripts/bench_history.py record "$in/main.json" --sha "$SHA" --data "$data" \
               --env "$in/main.env" --cpuinfo "$in/main.cpuinfo" --url "$RUN_URL"
+            # The exact tables' history along main, which the dashboard shows too: up to main's head,
+            # not $SHA, which is older when bisecting; a failure here leaves the record to be pushed.
+            python3 scripts/bench_suites.py --rev origin/main --out "$data/suites.json" ||
+              echo "::warning::suites.json not updated"
           }
           record
           # Push, starting again from the branch's head when another run pushed first: a record is

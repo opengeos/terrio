@@ -572,7 +572,7 @@ pub fn nearblack(ds: &RasterDataset, o: &NearblackOptions) -> Result<Collar> {
         }
     }
     out.raster.data = RasterData::U8(planar);
-    Ok(Collar { dataset: out, mask })
+    Ok(Collar { dataset: out.unreferenced_as(ds), mask })
 }
 
 /// Cleans the collar of a raster in place, as `nearblack` does without `-o` (or

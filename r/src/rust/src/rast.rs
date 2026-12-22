@@ -3,7 +3,7 @@
 
 //! Eager and lazy windowed raster bindings (`TrRast`).
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use savvy::IntoExtPtrSexp;
 use savvy::{
@@ -11,11 +11,12 @@ use savvy::{
     RawSexp, RealSexp, Sexp, StringSexp, savvy,
 };
 use terrio::{
-    CogValidation, CogValidationOptions, CogValidationProfile, Dataset, FloatReadOptions, LazyRaster, RasterDataset, RasterWriteOptions,
-    Window, WindowOptions,
+    CogValidation, CogValidationOptions, CogValidationProfile, DataType, FloatReadOptions, GeoTiffWriter, LazyRaster, Raster,
+    RasterDataset, RasterWriteOptions, WholeDataset, Window, WindowOptions,
     crs::SpatialRef,
     formats::RasterDriver,
     info::{InfoOptions, lazy_raster_info, raster_info},
+    raster::RasterData,
 };
 
 use crate::adapter::{dataset_from_values, extent_to_r, nan_vec_to_real_sxp, parse_raster_driver, parse_srs_opt, srs_to_sexp, to_err};
@@ -24,6 +25,32 @@ use crate::vect::TrVect;
 pub(crate) enum RastInner {
     Lazy { lazy: Mutex<LazyRaster> },
     Eager { ds: Box<RasterDataset> },
+}
+
+/// Rows of a mask read and written at once by [`write_mask`].
+const MASK_ROWS: usize = 256;
+
+/// Writes the per-dataset mask of `g` as a one-band GeoTIFF; returns whether a cell is invalid.
+fn write_mask(g: &mut LazyRaster, path: &str) -> terrio::Result<bool> {
+    if !g.has_mask() {
+        return Ok(false);
+    }
+    let (cols, rows) = (g.width(), g.height());
+    let raster = Raster { bands: 1, data_type: DataType::U8, metadata: Vec::new(), data: RasterData::U8(Vec::new()), ..g.header().raster };
+    let mut header = RasterDataset::new(raster, false);
+    header.set_geo_transform(g.geo_transform());
+    header.geotransform_present = Some(g.geotransform_present());
+    let mut writer = GeoTiffWriter::create(path, &header, &RasterWriteOptions::default())?;
+    let mut invalid = false;
+    for y in (0..rows).step_by(MASK_ROWS) {
+        let h = MASK_ROWS.min(rows - y);
+        let window = Window::new(0, y, cols, h);
+        let mask = g.read_mask(window, None)?.unwrap_or_else(|| vec![255; cols * h]);
+        invalid |= mask.contains(&0);
+        writer.write_rows(&RasterData::U8(mask), h, None)?;
+    }
+    writer.finish()?;
+    Ok(invalid)
 }
 
 #[savvy]
@@ -38,6 +65,21 @@ impl TrRast {
 
     pub(crate) fn from_lazy(lazy: LazyRaster) -> Self {
         Self { inner: RastInner::Lazy { lazy: Mutex::new(lazy) } }
+    }
+
+    // A raster in memory: without a mask, as its dataset, which holds everything.
+    fn from_memory(raster: LazyRaster) -> savvy::Result<Self> {
+        if raster.has_mask() {
+            return Ok(Self::from_lazy(raster));
+        }
+        let ds = raster.shared_dataset().ok_or_else(|| savvy::Error::new("the raster is not in memory"))?;
+        drop(raster);
+        Ok(Self::from_dataset(Arc::unwrap_or_clone(ds)))
+    }
+
+    // A window with its mask, in memory.
+    pub(crate) fn window(&self, window: Window, options: &WindowOptions) -> savvy::Result<Self> {
+        Self::from_memory(self.to_lazy_handle()?.read_window_masked(window, options).map_err(to_err)?)
     }
 
     pub(crate) fn dispatch<T>(
@@ -76,7 +118,13 @@ impl TrRast {
     }
 
     pub(crate) fn materialize_dataset(&self) -> savvy::Result<RasterDataset> {
-        self.dispatch(|ds| Ok(ds.clone()), |g| g.read().map_err(to_err))
+        self.dispatch(
+            |ds| Ok(ds.clone()),
+            |g| match g.dataset() {
+                Some(ds) => Ok(ds.clone()),
+                None => g.read().map_err(to_err),
+            },
+        )
     }
 
     // A window-capable `LazyRaster` sharing this one's reader, without reading pixels.
@@ -137,8 +185,7 @@ impl TrRast {
         if lazy {
             Ok(Self::from_lazy(LazyRaster::open(path).map_err(to_err)?))
         } else {
-            let ds = terrio::open_raster(path).map_err(to_err)?;
-            Ok(Self::from_dataset(ds))
+            Self::from_memory(LazyRaster::open_whole(path).map_err(to_err)?)
         }
     }
 
@@ -147,8 +194,7 @@ impl TrRast {
         if lazy {
             Ok(Self::from_lazy(terrio::memory::open_raster_lazy_bytes(bytes, name).map_err(to_err)?))
         } else {
-            let ds = terrio::memory::open_raster_bytes(bytes, name).map_err(to_err)?;
-            Ok(Self::from_dataset(ds))
+            Self::from_memory(terrio::memory::open_raster_whole_bytes(bytes, name).map_err(to_err)?)
         }
     }
 
@@ -308,6 +354,15 @@ impl TrRast {
         Ok(out.into())
     }
 
+    // Writes the per-dataset mask (0 for invalid cells) as a one-band Byte GeoTIFF on the raster's
+    // grid, some rows at a time. `FALSE` when no cell is invalid (without a mask, no file is written).
+    pub fn write_mask(&self, path: &str) -> savvy::Result<Sexp> {
+        let invalid = self.dispatch(|_| Ok(false), |g| write_mask(g, path).map_err(to_err))?;
+        let mut out = OwnedLogicalSexp::new(1)?;
+        out.set_elt(0, invalid)?;
+        Ok(out.into())
+    }
+
     // Read all pixel values as `f64` (band-major, row-major top-down; nodata & masks mapped to `NA_real_`).
     pub fn values(&self, unscale: bool) -> savvy::Result<Sexp> {
         let opts = FloatReadOptions { bands: Vec::new(), overview: None, unscale };
@@ -342,18 +397,17 @@ impl TrRast {
         }
         let ov = if overview >= 0 { Some(overview as usize) } else { None };
 
+        if !unscale {
+            let wopts = WindowOptions { bands: band_vec, overview: ov };
+            return self.window(win, &wopts);
+        }
+
         let all_names = self.descriptions()?;
         let srs = self.srs()?;
         let mut lazy = self.to_lazy_handle()?;
         let total_bands = lazy.band_count();
-        let chosen_bands: Vec<usize> = if band_vec.is_empty() { (1..=total_bands).collect() } else { band_vec.clone() };
+        let chosen_bands: Vec<usize> = if band_vec.is_empty() { (1..=total_bands).collect() } else { band_vec };
         let chosen_names: Vec<String> = chosen_bands.iter().map(|&b1| all_names.get(b1 - 1).cloned().unwrap_or_default()).collect();
-
-        if !unscale {
-            let wopts = WindowOptions { bands: band_vec, overview: ov };
-            let ds = lazy.read_window(win, &wopts).map_err(to_err)?;
-            return Ok(Self::from_dataset(ds));
-        }
 
         let fopts = FloatReadOptions { bands: chosen_bands.clone(), overview: ov, unscale: true };
         let vals = lazy.read_window_f64(win, &fopts).map_err(to_err)?;
@@ -439,14 +493,12 @@ enum OpenedBytes {
 // Open a raster or vector dataset from an in-memory raw byte buffer (`terrio::memory`).
 #[savvy]
 pub fn tr_open_bytes_impl(raw: RawSexp, filename: &str, lazy: bool) -> savvy::Result<Sexp> {
-    let bytes = raw.as_slice().to_vec();
     let opened = if lazy {
-        let r = terrio::memory::open_raster_lazy_bytes(bytes, filename).map_err(to_err)?;
-        OpenedBytes::Raster(TrRast::from_lazy(r))
+        OpenedBytes::Raster(TrRast::open_bytes(raw, filename, lazy)?)
     } else {
-        match terrio::memory::open_bytes(bytes, filename).map_err(to_err)? {
-            Dataset::Raster(ds) => OpenedBytes::Raster(TrRast::from_dataset(ds)),
-            Dataset::Vector(ds) => OpenedBytes::Vector(TrVect { ds, layer_idx: 0 }),
+        match terrio::memory::open_whole_bytes(raw.as_slice().to_vec(), filename).map_err(to_err)? {
+            WholeDataset::Raster(raster) => OpenedBytes::Raster(TrRast::from_memory(*raster)?),
+            WholeDataset::Vector(ds) => OpenedBytes::Vector(TrVect { ds, layer_idx: 0 }),
         }
     };
     let kind_str = match &opened {
@@ -535,14 +587,14 @@ mod bytes_tests {
   <Folder><name>layer_a</name><Placemark><name>a</name><Point><coordinates>0,0</coordinates></Point></Placemark></Folder>
   <Folder><name>layer_b</name><Placemark><name>b</name><Point><coordinates>1,1</coordinates></Point></Placemark></Folder>
 </Document></kml>"#;
-        let Dataset::Vector(ds) = terrio::memory::open_bytes(kml.to_vec(), "multi.kml").unwrap() else {
+        let terrio::Dataset::Vector(ds) = terrio::memory::open_bytes(kml.to_vec(), "multi.kml").unwrap() else {
             panic!("expected vector dataset");
         };
         let names: Vec<&str> = ds.layers.iter().map(|l| l.name.as_str()).collect();
         assert_eq!(names, vec!["layer_a", "layer_b"]);
 
         let gpkg_all = terrio::memory::write_vector_bytes(&ds.layers, "all.gpkg", &terrio::VectorWriteOptions::default()).unwrap();
-        let Dataset::Vector(back_all) = terrio::memory::open_bytes(gpkg_all, "all.gpkg").unwrap() else {
+        let terrio::Dataset::Vector(back_all) = terrio::memory::open_bytes(gpkg_all, "all.gpkg").unwrap() else {
             panic!("expected vector dataset");
         };
         let back_names: Vec<&str> = back_all.layers.iter().map(|l| l.name.as_str()).collect();

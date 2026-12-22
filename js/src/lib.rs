@@ -614,9 +614,9 @@ pub fn open(bytes: Vec<u8>, filename: &str) -> Result<Dataset, JsError> {
     if terrio::tiles::is_archive(filename) && !terrio::tiles::TileArchive::from_bytes(bytes.clone()).map_err(js_err)?.is_vector() {
         return Ok(Dataset::from_lazy(terrio::memory::open_raster_lazy_bytes(bytes, filename).map_err(js_err)?));
     }
-    Ok(match terrio::memory::open_bytes(bytes, filename).map_err(js_err)? {
-        terrio::Dataset::Raster(r) => Dataset::from_raster(r),
-        terrio::Dataset::Vector(v) => Dataset::from_vector(v),
+    Ok(match terrio::memory::open_whole_bytes(bytes, filename).map_err(js_err)? {
+        terrio::WholeDataset::Raster(r) => Dataset::from_lazy(*r),
+        terrio::WholeDataset::Vector(v) => Dataset::from_vector(v),
     })
 }
 

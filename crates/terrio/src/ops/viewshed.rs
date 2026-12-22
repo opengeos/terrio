@@ -109,7 +109,8 @@ pub fn viewshed(ds: &RasterDataset, o: &ViewshedOptions) -> Result<RasterDataset
     let mut output = Vec::new();
     let grid = execute(ds, o, &mut elevations, &mut output)?;
     drop(elevations);
-    build_raster(grid, vec![output], if o.mode == ViewshedMode::Normal { DataType::U8 } else { DataType::F64 }, None, &ds.crs(), |v, _| v)
+    let output_type = if o.mode == ViewshedMode::Normal { DataType::U8 } else { DataType::F64 };
+    Ok(build_raster(grid, vec![output], output_type, None, &ds.crs(), |v, _| v)?.unreferenced_as(ds))
 }
 
 /// Runs one observer into reusable elevation and visibility buffers.
@@ -274,14 +275,8 @@ fn cumulative(ds: &RasterDataset, o: &ViewshedOptions) -> Result<RasterDataset> 
     }
     let max = sums.iter().copied().max().unwrap_or(0);
     let factor = if max == 0 { 0.0 } else { 255.0 / f64::from(max) };
-    build_raster(
-        Grid::of(&ds.raster),
-        vec![sums.into_iter().map(|n| (factor * f64::from(n)).floor()).collect()],
-        DataType::U8,
-        None,
-        &ds.crs(),
-        |v, _| v,
-    )
+    let scaled = sums.into_iter().map(|n| (factor * f64::from(n)).floor()).collect();
+    Ok(build_raster(Grid::of(&ds.raster), vec![scaled], DataType::U8, None, &ds.crs(), |v, _| v)?.unreferenced_as(ds))
 }
 
 #[cfg(test)]
