@@ -198,6 +198,10 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result
             let parent = plan.parents[i].map(ili);
             members.push(Member { ili: ili(i), name: name.clone(), parent, kind: plan.kinds[i].setting() });
         }
+        // The names of the classes that have no table are taken too: `ili2gpkg` renames an enumeration table that repeats one.
+        for (name, _) in named.iter().zip(&plan.kinds).filter(|(_, k)| **k != Kind::New) {
+            take(name)?;
+        }
         for (i, class) in topic.classes.iter().enumerate().filter(|(i, _)| plan.kinds[*i] == Kind::New) {
             let unqualified = model.imports.iter().any(|i| i.unqualified && i.model == "INTERLIS");
             let group = Hierarchy { plan: &plan, root: i, classes: &topic.classes, tables: &named };
@@ -352,7 +356,9 @@ fn class_table(
         }
         // `ili2gpkg` fails on an attribute with the name of one of the columns it adds.
         let wanted = attribute.name.to_ascii_lowercase();
-        if !is_plain(&wanted) || wanted == "t_id" || wanted == "t_basket" {
+        // `T_Type` is one of them in a hierarchy that shares a table.
+        let added = wanted == "t_id" || wanted == "t_basket" || (wanted == "t_type" && !group.merged.is_empty());
+        if !is_plain(&wanted) || added {
             return Err(unsupported(format_args!("the column name '{wanted}' ({of}), which would be changed")));
         }
         // A reserved word gets an `a` before it, a long name is cut and a repeated one is numbered.
@@ -905,6 +911,12 @@ mod tests {
         let sibling_attrs = rows(&siblings, "T_ILI2DB_ATTRNAME");
         assert!(sibling_attrs.contains(&texts(&["M.T.B.x", "x", "t_a", ""])), "{sibling_attrs:?}");
         assert!(sibling_attrs.contains(&texts(&["M.T.C.x", "x1", "t_a", ""])), "{sibling_attrs:?}");
+        // The table of an enumeration that repeats the name of a class without a table gets the model and the topic before it.
+        let (named, _) = import("CLASS R = END R; CLASS a_b EXTENDS R = END a_b; CLASS a = b : (u, v); END a;").unwrap();
+        let tables: Vec<_> = Db::new(named).unwrap().schema().unwrap().into_iter().filter(|(k, ..)| k == "table").map(|r| r.1).collect();
+        assert!(tables.contains(&"mt_a_b".to_string()) && !tables.contains(&"t_a_b".to_string()), "{tables:?}");
+        // A table of a class that is not in a hierarchy keeps a `T_Type` attribute.
+        assert!(import("CLASS C = T_Type : TEXT; END C;").is_ok());
         // An abstract class inherited by two tables writes the table of its inline enumeration once.
         let (shared_enum, _) =
             import("CLASS A (ABSTRACT) = e : (u, v); END A; CLASS B EXTENDS A = END B; CLASS C EXTENDS A = END C;").unwrap();
@@ -932,6 +944,7 @@ mod tests {
             ("CLASS B EXTENDS Z = b : TEXT; END B;", "outside its topic"),
             ("CLASS A = x : TEXT; END A; CLASS B EXTENDS A = x (EXTENDED) : TEXT; END B;", "extends another"),
             ("CLASS A = x : TEXT; END A; CLASS B EXTENDS A = x : TEXT; END B;", "extends another"),
+            ("CLASS A = x : TEXT; END A; CLASS B EXTENDS A = T_Type : TEXT; END B;", "would be changed"),
             (
                 "CLASS A = x (TRANSIENT) : TEXT := \"a\"; END A; CLASS B EXTENDS A = x (EXTENDED, TRANSIENT) : TEXT := \"b\"; END B;",
                 "extends another",
