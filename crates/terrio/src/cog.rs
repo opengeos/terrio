@@ -3792,8 +3792,13 @@ impl LazyRaster {
                 let mut ds = self.read()?;
                 // A window read leaves out the items and named domains that describe the whole raster.
                 ds.raster.metadata = self.metadata();
-                if let Inner::Tiff(t) = &self.inner {
-                    ds.metadata_domains.extend(t.tags.metadata_domains.iter().cloned());
+                match &self.inner {
+                    Inner::Tiff(t) => ds.metadata_domains.extend(t.tags.metadata_domains.iter().cloned()),
+                    Inner::Source(header, _) if matches!(header.driver, RasterDriver::GTiff | RasterDriver::Cog) => {
+                        let named = header.metadata_domains.iter().filter(|(_, name, _)| !name.eq_ignore_ascii_case("IMAGE_STRUCTURE"));
+                        ds.metadata_domains.extend(named.cloned());
+                    }
+                    _ => {}
                 }
                 ds
             }
@@ -7432,6 +7437,8 @@ mod tests {
         assert!(eager_dom.metadata_domains.iter().any(|(b, d, _)| *b == Some(0) && d == "BDOM"));
         let mem_dom = LazyRaster::open(dom_str).unwrap().into_memory().unwrap();
         assert_eq!(mem_dom.dataset().unwrap().metadata_domains, eager_dom.metadata_domains);
+        let shared_dom = LazyRaster::open(dom_str).unwrap().shared().into_memory().unwrap();
+        assert_eq!(shared_dom.dataset().unwrap().metadata_domains, eager_dom.metadata_domains);
         let whole_dom = LazyRaster::open_whole(dom_str).unwrap();
         assert_eq!(whole_dom.dataset().unwrap().metadata_domains, eager_dom.metadata_domains);
     }
