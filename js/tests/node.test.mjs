@@ -4547,12 +4547,13 @@ function storedZip(name, bytes) {
 test("a masked GeoTIFF in a zip archive keeps its mask", () => {
   const bytes = readFileSync(new URL("../../crates/terrio/tests/data/approx_min_max_mask_blocks.tif", import.meta.url));
   const plain = terrio.open(bytes, "masked.tif");
-  const masks = plain.readResampledMasks({});
+  const options = {size: [plain.width, plain.height]};
+  const masks = plain.readResampledMasks(options);
   assert.ok(masks.includes(0) && masks.includes(255));
   const zipped = terrio.open(storedZip("masked.tif", bytes), "masked.zip");
-  assert.deepEqual(zipped.readResampledMasks({}), masks);
+  assert.deepEqual(zipped.readResampledMasks(options), masks);
   const copy = terrio.open(zipped.toBytes("copy.tif"), "copy.tif");
-  assert.deepEqual(copy.readResampledMasks({}), masks);
+  assert.deepEqual(copy.readResampledMasks(options), masks);
   for (const dataset of [plain, zipped, copy]) dataset.free();
 });
 

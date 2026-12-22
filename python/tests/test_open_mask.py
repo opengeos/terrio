@@ -16,7 +16,9 @@ MASK = np.where(PIXELS % 5 == 0, 0, 255).astype(np.uint8)
 def tif(tmp_path):
     path = tmp_path / "masked.tif"
     transform = (500000.0, 10.0, 0.0, 4500000.0, 0.0, -10.0)
-    writer = terrio.GeoTiffWriter(str(path), 8, 6, 1, "uint8", transform, crs="EPSG:32631", mask=True)
+    writer = terrio.GeoTiffWriter(
+        str(path), 8, 6, 1, "uint8", transform, crs="EPSG:32631", mask=True
+    )
     writer.write(PIXELS[None], MASK)
     writer.close()
     return path

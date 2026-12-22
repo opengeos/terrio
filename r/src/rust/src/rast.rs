@@ -461,7 +461,7 @@ pub fn tr_open_bytes_impl(raw: RawSexp, filename: &str, lazy: bool) -> savvy::Re
         OpenedBytes::Raster(TrRast::open_bytes(raw, filename, lazy)?)
     } else {
         match terrio::memory::open_whole_bytes(raw.as_slice().to_vec(), filename).map_err(to_err)? {
-            WholeDataset::Raster(raster) => OpenedBytes::Raster(TrRast::from_memory(*raster)),
+            WholeDataset::Raster(raster) => OpenedBytes::Raster(TrRast::from_memory(*raster)?),
             WholeDataset::Vector(ds) => OpenedBytes::Vector(TrVect { ds, layer_idx: 0 }),
         }
     };
