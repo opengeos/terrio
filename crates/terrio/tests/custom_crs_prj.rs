@@ -92,3 +92,29 @@ fn a_raster_prj_does_not_give_the_crs_of_a_parameter_code() {
     assert_eq!(raster.raster.crs.epsg, None);
     assert_eq!(raster.raster.crs.wkt.as_deref(), Some(CUSTOM));
 }
+
+/// UTM zone 15N + Belfast height, which EPSG has no compound CRS of: the raster keeps both, and so
+/// does the `.prj` written from it.
+#[test]
+fn a_raster_prj_keeps_the_height_of_an_unregistered_compound_crs() {
+    let dir = tempfile::tempdir().unwrap();
+    let grid = dir.path().join("grid.grd");
+    let horizontal = CUSTOM
+        .replace("natural origin\",1,", "natural origin\",0.9996,")
+        .replace("easting\",0,", "easting\",500000,")
+        .replace("-93.5", "-93")
+        .replace("custom TM", "WGS 84 / UTM zone 15N");
+    let horizontal = format!(r#"{},ID["EPSG",32615]]"#, horizontal.strip_suffix(']').unwrap());
+    let vertical = concat!(
+        r#"VERTCRS["Belfast height",VDATUM["Belfast Lough"],CS[vertical,1],"#,
+        r#"AXIS["gravity-related height (H)",up,LENGTHUNIT["metre",1]],ID["EPSG",5732]]"#
+    );
+    std::fs::write(&grid, "DSAA\n2 2\n0 1\n0 1\n1 4\n1 2\n3 4\n").unwrap();
+    std::fs::write(dir.path().join("grid.prj"), format!(r#"COMPOUNDCRS["mixed",{horizontal},{vertical}]"#)).unwrap();
+    let raster = terrio::open_raster(grid.to_str().unwrap()).unwrap();
+    assert_eq!(raster.raster.crs.epsg, None);
+    let out = dir.path().join("out.asc");
+    terrio::write_raster_dataset(&raster, out.to_str().unwrap(), &Default::default()).unwrap();
+    let prj = std::fs::read_to_string(dir.path().join("out.prj")).unwrap();
+    assert!(prj.starts_with("COMPD_CS[") && prj.contains(r#"VERT_CS["Belfast height""#) && prj.contains(r#""32615""#), "{prj}");
+}

@@ -64,7 +64,9 @@ pub(crate) fn gdal_wkt(crs: &SpatialRef) -> Option<String> {
         if is_wkt1 {
             return Some(w);
         }
-        if let Some(wkt1) = crs.to_wkt1_strict() {
+        // A WKT 2 compound CRS no code covers, of two registered CRSs: the WKT 1 of the two.
+        let compound = || crs.compound_parts().and_then(|(h, v)| SpatialRef::compound(h, v).ok()?.to_wkt1_strict());
+        if let Some(wkt1) = crs.to_wkt1_strict().or_else(compound) {
             return Some(wkt1);
         }
     }
