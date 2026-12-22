@@ -74,8 +74,8 @@ pub struct InterpolateNaOptions<'a> {
     /// The interpolation.
     pub method: InterpolateNaMethod,
     /// Also fill the NaN pixels, whatever the mask and the nodata value say. Otherwise they are valid
-    /// when the nodata value is another number or there is none, and spread to the pixels filled from
-    /// them, as in rioxarray.
+    /// unless the mask excludes them or, without a mask, the nodata value is NaN, and spread to the
+    /// pixels filled from them, as in rioxarray.
     pub nan_missing: bool,
 }
 

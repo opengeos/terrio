@@ -2046,7 +2046,8 @@ class TerrioArray(XRasterBase):
                 differently.
             nan_missing: Also fill the NaN pixels when the nodata value is another number. By
                 default they are valid, as in rioxarray: they stay, and spread to the pixels
-                filled from them.
+                filled from them. An array without a nodata value still raises `RioXarrayError`
+                (set one with `write_nodata` first).
 
         Returns:
             xarray.DataArray: The filled array.
