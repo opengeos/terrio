@@ -3048,6 +3048,22 @@ test("warp from subsampled pixel-center geolocation arrays", () => {
   assert.throws(() => terrio.warp(source, { geoloc: true }), /no geolocation arrays/);
 });
 
+test("operations write a geotransform only when the source has one", () => {
+  // Whether the first image of a little-endian TIFF has a ModelTiepoint tag.
+  const referenced = (bytes) => {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const ifd = view.getUint32(4, true);
+    return Array.from({ length: view.getUint16(ifd, true) }, (_, i) => view.getUint16(ifd + 2 + 12 * i, true)).includes(33922);
+  };
+  const grid = terrio.open(new TextEncoder().encode("ncols 3\nnrows 3\nxllcorner 0\nyllcorner 0\ncellsize 1\nNODATA_value -9999\n0 1 2\n3 -9999 5\n6 7 8\n"), "holes.asc");
+  for (const [creationOptions, expected] of [[{ GEOREFERENCED: "NO" }, false], [{}, true]]) {
+    const src = terrio.open(grid.toBytes("source.tif", { creationOptions }), "source.tif");
+    assert.equal(referenced(src.toBytes("copy.tif")), expected);
+    assert.equal(referenced(src.toBytes("copy.tif", { format: "COG" })), expected);
+    assert.equal(referenced(terrio.fillNodata(src).toBytes("filled.tif")), expected);
+  }
+});
+
 test("fillNodata: holes, nearest ties, explicit masks and invalid options", () => {
   const src = terrio.open(new TextEncoder().encode("ncols 3\nnrows 3\nxllcorner 0\nyllcorner 0\ncellsize 1\nNODATA_value -9999\n0 1 2\n3 -9999 5\n6 7 8\n"), "holes.asc");
   const out = terrio.fillNodata(src, { maxDistance: 1 });

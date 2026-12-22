@@ -1448,6 +1448,11 @@ pub(crate) fn georeferenced(creation_options: &[(String, String)]) -> bool {
 /// Preserve a source's absent transform unless the output explicitly assigns one.
 pub(crate) fn keep_unreferenced(options: &mut crate::RasterWriteOptions, path: &str, present: bool) {
     let driver = options.driver.or_else(|| crate::formats::RasterDriver::for_extension(path));
+    keep_unreferenced_as(options, driver, present);
+}
+
+/// [`keep_unreferenced`] for an output of a known driver.
+pub(crate) fn keep_unreferenced_as(options: &mut crate::RasterWriteOptions, driver: Option<crate::formats::RasterDriver>, present: bool) {
     if matches!(
         driver,
         Some(

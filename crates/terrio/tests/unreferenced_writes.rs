@@ -586,3 +586,41 @@ fn netcdf_reports_geotransform_presence() {
     .unwrap();
     assert!(!terrio::open_raster_lazy(plain_tif.to_str().unwrap()).unwrap().geotransform_present());
 }
+
+/// An eager or lazy read of an unreferenced GeoTIFF, or a dataset without a geotransform, is
+/// written back without one, with its CRS; a real unit-pixel grid and one the write assigns are kept.
+#[test]
+fn a_tiff_read_without_a_geotransform_is_written_back_without_one() {
+    use terrio::formats::RasterDriver;
+    for driver in [RasterDriver::GTiff, RasterDriver::Cog] {
+        for epsg in [None, Some(32611)] {
+            for referenced in [false, true] {
+                let options = if referenced { RasterWriteOptions::default() } else { unreferenced() };
+                let (_dir, source) = write(&raster(epsg), "tif", &options);
+                for ds in [terrio::open_raster(&source).unwrap(), terrio::open_raster_lazy(&source).unwrap().read().unwrap()] {
+                    let plain = RasterWriteOptions { driver: Some(driver), ..Default::default() };
+                    let (_dir, path) = write(&ds, "tif", &plain);
+                    let back = terrio::open_raster(&path).unwrap();
+                    assert_eq!(back.geotransform_present, Some(referenced), "{driver:?} {epsg:?}");
+                    assert_eq!(back.crs().epsg, epsg, "{driver:?}");
+                    let assigned = RasterWriteOptions { geo_transform: Some([5.0, 2.0, 0.0, 9.0, 0.0, -2.0]), ..plain };
+                    let (_dir, path) = write(&ds, "tif", &assigned);
+                    let back = terrio::open_raster(&path).unwrap();
+                    assert_eq!((back.geotransform_present, back.geo_transform()), (Some(true), [5.0, 2.0, 0.0, 9.0, 0.0, -2.0]));
+                }
+            }
+        }
+    }
+}
+
+/// A lazy raster read whole has the metadata items of an eager read; a window leaves them out.
+#[test]
+fn a_whole_lazy_read_of_a_tiff_keeps_the_dataset_items() {
+    let items = vec![("SOURCE".to_string(), "survey".to_string())];
+    let (_dir, path) = write(&raster(None), "tif", &RasterWriteOptions { metadata: items.clone(), ..Default::default() });
+    let mut lazy = terrio::open_raster_lazy(&path).unwrap();
+    assert_eq!(lazy.read().unwrap().raster.metadata, terrio::open_raster(&path).unwrap().raster.metadata);
+    assert!(items.iter().all(|item| lazy.read().unwrap().raster.metadata.contains(item)));
+    let window = lazy.read_window(terrio::Window::new(0, 0, 4, 4), &Default::default()).unwrap();
+    assert!(window.raster.metadata.is_empty());
+}

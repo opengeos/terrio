@@ -517,6 +517,12 @@ class(`TrMdimArray`) <- c("terrio::TrMdimArray__bundle", "savvy_terrio__sealed")
   }
 }
 
+`TrRast_write_mask` <- function(self) {
+  function(`path`) {
+    .Call(savvy_TrRast_write_mask__impl, `self`, `path`)
+  }
+}
+
 `TrRast_write_path` <- function(self) {
   function(`path`, `driver`, `compress`, `cog`, `tile_size`, `overviews`, `co_keys`, `co_vals`) {
     invisible(.Call(savvy_TrRast_write_path__impl, `self`, `path`, `driver`, `compress`, `cog`, `tile_size`, `overviews`, `co_keys`, `co_vals`))
@@ -542,6 +548,7 @@ class(`TrMdimArray`) <- c("terrio::TrMdimArray__bundle", "savvy_terrio__sealed")
   e$`values` <- `TrRast_values`(ptr)
   e$`with_band_names` <- `TrRast_with_band_names`(ptr)
   e$`with_crs` <- `TrRast_with_crs`(ptr)
+  e$`write_mask` <- `TrRast_write_mask`(ptr)
   e$`write_path` <- `TrRast_write_path`(ptr)
 
   class(e) <- c("terrio::TrRast", "TrRast", "savvy_terrio__sealed")
