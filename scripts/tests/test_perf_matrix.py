@@ -1835,7 +1835,7 @@ def test_changed_files_choose_the_formats_to_measure():
     assert perf_matrix.touched(["Cargo.lock"]) == ["geotiff", "zarr", "geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
                                                    "geojsonseq", "csv", "geotiff-write", "zarr-write", "zarr-convert",
                                                    "geoparquet-write", "flatgeobuf-write", "geopackage-write", "rasterize", "zonal", "warp", "terrain", "vectorize", "vector-ops",
-                                                   "cli", "cli-vector", "mcp", "mcp-vector", "geotiff-real", "geoparquet-real", "osm", "geopackage-tiles", "warped-vrt", "xarray-reproject", "grib",
+                                                   "cli", "cli-vector", "mcp", "mcp-vector", "geotiff-real", "geoparquet-real", "osm", "geopackage-tiles", "warped-vrt", "xarray-reproject", "stac-cube", "grib",
                                                    "netcdf", "hdf5", "jpeg2000"]
     assert perf_matrix.touched(["crates/terrio/src/stream/sqlite.rs"]) == ["geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
                                                                          "geojsonseq", "csv", "cli-vector", "geoparquet-real"]
@@ -1848,11 +1848,11 @@ def test_changed_files_choose_the_formats_to_measure():
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/geojson_lists.rs"]) == ["geojson", "geojsonseq"]
     assert perf_matrix.touched(["crates/terrio/src/ops/sql/select.rs"]) == ["geopackage"]
     assert perf_matrix.touched(["python/src/raster.rs"]) == ["geotiff", "zarr", "geotiff-write", "zarr-write", "geotiff-real", "geopackage-tiles",
-                                                         "warped-vrt", "grib", "netcdf", "hdf5", "jpeg2000"]
+                                                         "warped-vrt", "stac-cube", "grib", "netcdf", "hdf5", "jpeg2000"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/grib/remote.rs"]) == ["grib"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/jp2.rs"]) == ["grib", "jpeg2000"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/jp2/tile_index.rs"]) == ["grib", "jpeg2000"]
-    assert perf_matrix.touched(["crates/terrio/src/cog.rs"]) == ["geotiff", "geotiff-write", "zarr-convert", "cli", "geotiff-real", "warped-vrt", "grib", "jpeg2000"]
+    assert perf_matrix.touched(["crates/terrio/src/cog.rs"]) == ["geotiff", "geotiff-write", "zarr-convert", "cli", "geotiff-real", "warped-vrt", "stac-cube", "grib", "jpeg2000"]
     assert perf_matrix.touched(["crates/terrio/src/geotiff.rs"]) == ["geotiff", "cli", "geotiff-real", "warped-vrt", "grib", "jpeg2000"]
     assert perf_matrix.touched(["crates/terrio/src/formats.rs"]) == ["grib", "netcdf", "hdf5"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/netcdf.rs"]) == ["netcdf"]
@@ -1874,7 +1874,7 @@ def test_changed_files_choose_the_formats_to_measure():
                                                        "vector-ops", "osm", "xarray-reproject"]
     assert perf_matrix.touched(["crates/terrio-crs/src/bodies.rs"]) == ["warp", "vector-ops", "warped-vrt", "xarray-reproject"]
     assert perf_matrix.touched(["crates/terrio/src/ops/warp/window.rs"]) == ["warp", "warped-vrt", "xarray-reproject"]
-    assert perf_matrix.touched(["python/python/terrio/xarray/_accessor.py"]) == ["xarray-reproject"]
+    assert perf_matrix.touched(["python/python/terrio/xarray/_accessor.py"]) == ["xarray-reproject", "stac-cube"]
     assert perf_matrix.touched(["crates/terrio/src/ops/dem.rs", "crates/terrio/src/ops/calc/eval.rs"]) == ["terrain"]
     assert perf_matrix.touched(["crates/terrio/src/ops/contour.rs", "python/src/analysis.rs"]) == ["zonal", "vectorize", "vector-ops"]
     assert perf_matrix.touched(["crates/terrio/src/ops/vector_clip.rs"]) == ["vector-ops"]
@@ -4013,7 +4013,7 @@ def test_gdals_second_configuration_reads_with_gdal(monkeypatch):
 def test_rasterize_and_zonal_are_chosen_by_their_operations():
     """The rasterizer picks both formats, as zonal statistics grid their zones with it."""
     assert perf_matrix.touched(["crates/terrio/src/ops/rasterize.rs"]) == ["rasterize", "zonal"]
-    assert perf_matrix.touched(["crates/terrio/src/ops/zonal_reduce.rs", "python/src/analysis.rs"]) == ["zonal", "vectorize", "vector-ops"]
+    assert perf_matrix.touched(["crates/terrio/src/ops/zonal_reduce.rs", "python/src/analysis.rs"]) == ["zonal", "vectorize", "vector-ops", "stac-cube"]
 
 
 def _polygons(ogr, osr, path, rings, points=False):
@@ -4669,6 +4669,37 @@ def test_xarray_reprojections_agree_with_rioxarray(tmp_path, monkeypatch, tool, 
     r = perf_matrix.worker({"format": "xarray-reproject", "tool": tool, "src": meta["path"], "access": access, "meta": meta})
     assert r["sum"] == 0 and (r["n"] == WIN * WIN if access == "dask_window" else r["n"] > 0.9 * 800 * 800)
     assert tool == "gdal" or (r["compare"]["mismatch"], r["compare"]["beyond_tol"]) == ("", 0)
+
+
+@pytest.mark.parametrize("tool", ["terrio", "gdal"])
+@pytest.mark.parametrize("access", ["zonal", "time_mean", "windows"])
+def test_time_cubes_agree_with_gdal(tmp_path, monkeypatch, tool, access):
+    """A small cube's results equal those computed from GDAL's reads, and hold values and NaN."""
+    np = pytest.importorskip("numpy")
+    for module in ("osgeo.gdal", "terrio.xarray", "dask.array", "shapely"):
+        pytest.importorskip(module)
+    cube = perf_matrix.StacCube
+    monkeypatch.setattr(cube, "FIXTURES", {"small": (3, 512)})
+    monkeypatch.setattr(cube, "CHUNK", 256)
+    cube.make(tmp_path)
+    meta = cube.meta(tmp_path / "small.json", access)
+    assert 0 < meta["need_bytes"] < 10 * sum(f.stat().st_size for f in tmp_path.glob("small-*.tif"))
+    r = perf_matrix.worker({"format": "stac-cube", "tool": tool, "src": meta["path"], "access": access, "meta": meta})
+    assert r["sum"] == 0 and r["n"] == {"zonal": 3 * 16, "time_mean": 512**2, "windows": 16 * 256**2}[access]
+    assert tool == "gdal" or (r["compare"]["mismatch"], r["compare"]["beyond_tol"]) == ("", 0)
+    items = json.loads((tmp_path / "small.json").read_text())
+    out = cube.op(tool, access)(items, f"{tmp_path}/")
+    assert np.isfinite(out).any() and (access == "zonal" or np.isnan(out).any())
+
+
+def test_a_time_cube_that_differs_from_gdals_is_seen():
+    np = pytest.importorskip("numpy")
+    ref = np.array([[1.0, np.nan, 3.0]])
+    compare = perf_matrix.StacCube.compare
+    assert compare(ref.copy(), ref, 0.0)["beyond_tol"] == 0
+    assert compare(ref + 0.5, ref, 0.1)["beyond_tol"] == 2
+    assert compare(np.nan_to_num(ref), ref, 0.1)["mismatch"] == "NaN"
+    assert compare(ref[:, :2], ref, 0.1)["beyond_tol"] == ref.size
 
 
 def test_arrays_compare_by_pixel_and_allow_a_rounded_footprint_edge():
