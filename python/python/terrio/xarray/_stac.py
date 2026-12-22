@@ -609,9 +609,12 @@ class _AssetReader:
         if self.merged or sys.platform == "emscripten" or most == 1:
             return
         window = self._to_fetch(block)
-        if window is not None:
+        if window is None:  # nothing to fetch for it, but the plan may hold those that follow
+            planned = bool(_EXPECTED or _BEGUN)
+        else:
             _begin_plans(window[0])
-        if window is not None and _AHEAD.is_planned(window[0]):  # so are those that follow
+            planned = _AHEAD.is_planned(window[0])
+        if planned:
             return
         for at in self.sequence.next(block, tuple(len(e) - 1 for e in self.edges))[:most]:
             window = self._to_fetch(at)
@@ -626,18 +629,58 @@ class _AssetReader:
         (item,) = self.steps[t0]
         pool, row, col, rows, cols = self.parts[item]
         box = max(r0, row), min(r1, row + rows), max(c0, col), min(c1, col + cols)
-        if self.warps[item] is not None or not _is_remote(pool.path):
+        if not _is_remote(pool.path):
             return None
         # Only a TIFF's window is fetched alone: opening another file can be reading it whole.
         if not pool.path.partition("?")[0].lower().endswith((".tif", ".tiff")):
             return None
         if box[0] >= box[1] or box[2] >= box[3]:
             return None
-        window = self._window(item, box)[0]
+        region = (box[2], box[0], box[3] - box[2], box[1] - box[0])
+        warper, window = self._source(item, box)
+        if not (window[2] and window[3]):
+            return None
         nbytes = window[2] * window[3] * self.native.itemsize
+        on_level, ratio = None, self.ratios[item]
+        if ratio is not None:
+            # The overview read has up to twice the cube's pixels along the finer of x and y.
+            nbytes = min(nbytes, math.ceil(4 * nbytes / min(ratio) ** 2))
+            on_level = partial(self._on_overview, item, region, warper, window)
         callers = [dict(env.options) for env in _env_stack()]
-        fetch = partial(_opened_ahead, pool.path, window, callers)
-        return _ahead_key(pool.path, window), nbytes, fetch
+        fetch = partial(_opened_ahead, pool.path, window, callers, on_level, nbytes)
+        return _ahead_key(pool.path, window, warper and region), nbytes, fetch
+
+    def _source(self, item: int, box: _Box) -> tuple[Any, tuple[int, int, int, int]]:
+        """What warps an item, None when it is on the grid, and its own pixels under a box."""
+        grid = self.warps[item]
+        if grid is None:
+            return None, self._window(item, box)[0]
+        warper = _terrio.RegionWarp(**grid)
+        top, bottom, left, right = box
+        return warper, warper.source_window((left, top, right - left, bottom - top)) or (0, 0, 0, 0)
+
+    def _on_overview(
+        self,
+        item: int,
+        region: tuple[int, int, int, int],
+        warper: Any,
+        window: tuple[int, int, int, int],
+        raster: Any,
+    ) -> tuple[Any, tuple[int, int, int, int], int | None]:
+        """What warps an item from the overview for the cube's pixels, its window and which it is.
+
+        Without one that fits: `warper` and `window` as they were given, and None.
+        """
+        grid, ratio = self.warps[item], self.ratios[item]
+        if grid is None or ratio is None:
+            return warper, window, None
+        (w, h), sizes = grid["src_size"], raster.overviews
+        # As `gdalwarp` does, whatever the method.
+        level = best_overview(sizes, w, h, w, h, w / ratio[0], h / ratio[1], False)
+        if level is None:
+            return warper, window, None
+        warper = _terrio.RegionWarp(**_on_level(grid, sizes[level]))
+        return warper, warper.source_window(region) or (0, 0, 0, 0), level
 
     def _window(self, item: int, box: _Box) -> tuple[tuple[int, int, int, int], int, int]:
         """An item's own pixels under a box, and the box's first pixel in them once repeated."""
@@ -667,8 +710,7 @@ class _AssetReader:
             per += 2 * self.dtype.itemsize + masks
         held = (bottom - top) * (right - left) * per + _READ_OVERHEAD
         if grid is not None:
-            region = (left, top, right - left, bottom - top)
-            window = _terrio.RegionWarp(**grid).source_window(region) or (0, 0, 0, 0)
+            window = self._source(item, box)[1]
             held += window[2] * window[3] * (self.native.itemsize + 1)
         return held
 
@@ -733,14 +775,12 @@ class _AssetReader:
         grid = self.warps[item]
         region = (left, top, right - left, bottom - top)
         down, across = self.repeats[item]
-        window, skip_y, skip_x = self._window(item, box)
-        if grid is not None:
-            warper = _terrio.RegionWarp(**grid)
-            window = warper.source_window(region) or (0, 0, 0, 0)
-            if not (window[2] and window[3]):
-                return None
-        invalid, level = None, None
-        ahead = None if grid is not None else _AHEAD.take(_ahead_key(pool.path, window))
+        _, skip_y, skip_x = self._window(item, box)
+        warper, window = self._source(item, box)
+        if not (window[2] and window[3]):
+            return None
+        invalid = None
+        ahead = _AHEAD.take(_ahead_key(pool.path, window, warper and region))
         opened = pool.acquire() if ahead is None else contextlib.nullcontext(ahead)
         with _read_options(), opened as raster:
             if raster.count != 1:
@@ -756,16 +796,9 @@ class _AssetReader:
             if grid is None:
                 data = raster.read([1], window=window, overview=None)
             else:
-                ratio = self.ratios[item]
-                if ratio is not None:
-                    (w, h), sizes = grid["src_size"], raster.overviews
-                    # As `gdalwarp` does, whatever the method.
-                    level = best_overview(sizes, w, h, w, h, w / ratio[0], h / ratio[1], False)
-                if level is not None:
-                    warper = _terrio.RegionWarp(**_on_level(grid, sizes[level]))
-                    window = warper.source_window(region) or (0, 0, 0, 0)
-                    if not (window[2] and window[3]):
-                        return None
+                warper, window, level = self._on_overview(item, region, warper, window, raster)
+                if not (window[2] and window[3]):
+                    return None
                 init = grid["dst_nodata"] or 0.0
                 data, valid = warper._warp_from(raster, level, region, window, [1], init)
                 invalid = ~valid[None]
@@ -959,17 +992,24 @@ def _plan_reads(arrays: Iterable[Any], owner: Any = None) -> list[Any]:
     return list(windows)
 
 
-def _ahead_key(path: str, window: tuple[int, ...]) -> tuple[Any, ...]:
+def _ahead_key(
+    path: str, window: tuple[int, ...], region: tuple[int, ...] | None = None
+) -> tuple[Any, ...]:
     """What a file opened ahead is kept under: its window, and the options of the `Env`s in effect.
 
-    A read with other options, such as another user's credentials, opens the file itself.
+    A read with other options, such as another user's credentials, opens the file itself. Of an
+    item that is warped, also the `region` of the cube: several can have the same window.
     """
     options = [sorted((k, repr(v)) for k, v in env.options.items()) for env in _env_stack()]
-    return path, window, repr(options)
+    return path, window, repr(options), region
 
 
 def _opened_ahead(
-    path: str, window: tuple[int, int, int, int], callers: list[dict[str, Any]]
+    path: str,
+    window: tuple[int, int, int, int],
+    callers: list[dict[str, Any]],
+    on_level: Callable[[Any], tuple[Any, tuple[int, int, int, int], int | None]] | None = None,
+    nbytes: int = 0,
 ) -> Any:
     """A file with the bytes of a window fetched, None when it is not read lazily.
 
@@ -977,6 +1017,8 @@ def _opened_ahead(
         path: The file.
         window: The window, (x, y, width, height).
         callers: The options of the `Env`s the read was asked for in.
+        on_level: `_AssetReader._on_overview`, when it is an overview's window that is read.
+        nbytes: The bytes of the pixels it was given room for.
     """
     with contextlib.ExitStack() as scope:
         for options in callers:
@@ -985,7 +1027,14 @@ def _opened_ahead(
         raster = _terrio.open_raster(path, lazy=True)
         if not raster.is_lazy:
             return None
-        raster._prefetch_window(window)
+        level = None
+        if on_level is not None:
+            _, window, level = on_level(raster)
+            # No overview near: the read fetches what it needs itself.
+            size = np.dtype(raster.dtype).itemsize
+            if not window[2] * window[3] or window[2] * window[3] * size > 2 * nbytes:
+                return raster
+        raster._prefetch_window(window, level)
         return raster
 
 
