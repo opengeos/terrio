@@ -342,6 +342,11 @@ pub struct WarpOptions {
     /// The output data type (`-ot`). By default, the first source's.
     pub output_type: Option<DataType>,
     /// Mask the sources outside these polygons (`-cutline`).
+    ///
+    /// Reference: GDAL 3.13.3 (`gdalwarp`). When a source has no declared nodata and neither
+    /// `dst_nodata` nor `dst_alpha` is set, cells outside the cutline are filled with `0` with
+    /// no nodata value or alpha band (matching `gdalwarp`'s default output). Pass `dst_nodata`
+    /// or `dst_alpha` to distinguish outside cells from valid data zeros.
     pub cutline: Option<Cutline>,
     /// Set the output extent to the cutline's (`-crop_to_cutline`).
     pub crop_to_cutline: bool,
@@ -17310,6 +17315,91 @@ mod overview_tests {
         let chord_mask = rasterize_polygons(&undensified, w, h);
 
         assert_ne!(dense_mask, chord_mask, "densified cross-CRS mask must differ from straight-chord corners");
+    }
+
+    fn make_triangle_cutline() -> Cutline {
+        Cutline { polygons: vec![vec![vec![(1.0, 1.0), (9.0, 1.0), (5.0, 9.0), (1.0, 1.0)]]], srs: None }
+    }
+
+    fn make_no_nodata_cutline_source(dtype: DataType) -> RasterDataset {
+        let (w, h) = (10usize, 10usize);
+        let mut data = vec![42.0f64; w * h];
+        // Valid data zeros inside the triangle (rows 6..8, cols 4..6 -> y in 2..4, x in 4..6).
+        for r in 6..8 {
+            for c in 4..6 {
+                data[r * w + c] = 0.0;
+            }
+        }
+        let mut ds = make_byte_dataset(w, h, [0.0, 1.0, 0.0, 10.0, 0.0, -1.0], 4326, &[&vec![0u8; w * h]], &["Gray"]);
+        ds.has_nodata = false;
+        ds.band_nodata = vec![None];
+        ds.raster.data_type = dtype;
+        ds.raster.data = match dtype {
+            DataType::U8 => RasterData::U8(data.iter().map(|&v| v as u8).collect()),
+            DataType::I16 => RasterData::I16(data.iter().map(|&v| v as i16).collect()),
+            DataType::F32 => RasterData::F32(data.iter().map(|&v| v as f32).collect()),
+            _ => unreachable!("unsupported test dtype"),
+        };
+        ds
+    }
+
+    fn read_band_f64(ds: &RasterDataset, band: usize) -> Vec<f64> {
+        let n = ds.raster.cols * ds.raster.rows;
+        let off = band * n;
+        match &ds.raster.data {
+            RasterData::U8(v) => v[off..off + n].iter().map(|&x| x as f64).collect(),
+            RasterData::I16(v) => v[off..off + n].iter().map(|&x| x as f64).collect(),
+            RasterData::F32(v) => v[off..off + n].iter().map(|&x| x as f64).collect(),
+            other => panic!("unexpected data variant: {other:?}"),
+        }
+    }
+
+    /// Reference: GDAL 3.13.3 (`gdalwarp`). On no-nodata `UInt8`, `Int16`, and `Float32` sources
+    /// with a triangular cutline and no explicit `dst_nodata`/`dst_alpha`, `gdalwarp` writes a
+    /// single band with `nodata=None`, `GMF_ALL_VALID`, and `0` outside the cutline.
+    #[test]
+    fn cutline_no_nodata_matches_gdal_default_fill() {
+        let cutline = make_triangle_cutline();
+        for dtype in [DataType::U8, DataType::I16, DataType::F32] {
+            let src = make_no_nodata_cutline_source(dtype);
+            let o = WarpOptions { cutline: Some(cutline.clone()), ..Default::default() };
+            let out = warp(&[&src], &o).unwrap();
+            assert_eq!(out.band_count(), 1, "dtype={dtype:?}");
+            assert!(!out.has_nodata, "dtype={dtype:?}");
+            assert_eq!(out.band_nodata, vec![None], "dtype={dtype:?}");
+            let b0 = read_band_f64(&out, 0);
+            assert_eq!(b0[0], 0.0, "outside corner should be 0 for {dtype:?}");
+            assert_eq!(b0[7 * 10 + 5], 0.0, "inside data zero should be 0 for {dtype:?}");
+            assert_eq!(b0[3 * 10 + 5], 42.0, "inside value should be 42 for {dtype:?}");
+        }
+    }
+
+    /// Reference: GDAL 3.13.3 (`gdalwarp`). With explicit `dst_nodata` or `dst_alpha`, cells
+    /// outside a cutline on a no-nodata source are distinguishable from valid data zeros.
+    #[test]
+    fn cutline_no_nodata_explicit_dst_nodata_and_dst_alpha_distinguish_outside() {
+        let cutline = make_triangle_cutline();
+        for (dtype, full_alpha) in [(DataType::U8, 255.0), (DataType::I16, 32767.0), (DataType::F32, 255.0)] {
+            let src = make_no_nodata_cutline_source(dtype);
+
+            let o_nd = WarpOptions { cutline: Some(cutline.clone()), dst_nodata: Nodata::Values(vec![255.0]), ..Default::default() };
+            let out_nd = warp(&[&src], &o_nd).unwrap();
+            assert_eq!(out_nd.band_count(), 1, "dst_nodata dtype={dtype:?}");
+            assert!(out_nd.has_nodata, "dst_nodata dtype={dtype:?}");
+            assert_eq!(out_nd.band_nodata, vec![Some(255.0)], "dst_nodata dtype={dtype:?}");
+            let b0 = read_band_f64(&out_nd, 0);
+            assert_eq!(b0[0], 255.0, "outside corner should be dst_nodata for {dtype:?}");
+            assert_eq!(b0[7 * 10 + 5], 0.0, "inside data zero must stay 0 for {dtype:?}");
+            assert_eq!(b0[3 * 10 + 5], 42.0, "inside value should be 42 for {dtype:?}");
+
+            let o_a = WarpOptions { cutline: Some(cutline.clone()), dst_alpha: AlphaBand::Last, ..Default::default() };
+            let out_a = warp(&[&src], &o_a).unwrap();
+            assert_eq!(out_a.band_count(), 2, "dst_alpha dtype={dtype:?}");
+            let a = read_band_f64(&out_a, 1);
+            assert_eq!(a[0], 0.0, "outside corner alpha should be 0 for {dtype:?}");
+            assert_eq!(a[7 * 10 + 5], full_alpha, "inside data zero alpha should be opaque for {dtype:?}");
+            assert_eq!(a[3 * 10 + 5], full_alpha, "inside value alpha should be opaque for {dtype:?}");
+        }
     }
 
     /// Reference: GDAL 3.13.3 cross-CRS cutline envelope calculation. With a sparse EPSG:4326
