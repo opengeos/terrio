@@ -94,9 +94,7 @@ pub fn tr_warp_impl(
 }
 
 fn read_window_as_raster(r: &TrRast, w: terrio::Window) -> savvy::Result<TrRast> {
-    let mut lazy = r.to_lazy_handle()?;
-    let ds = lazy.read_window(w, &WindowOptions { bands: Vec::new(), overview: None }).map_err(to_err)?;
-    Ok(TrRast::from_dataset(ds))
+    r.window(w, &WindowOptions { bands: Vec::new(), overview: None })
 }
 
 fn crop_bbox_inner(r: &TrRast, bbox: [f64; 4], snap: BboxSnap) -> savvy::Result<TrRast> {
