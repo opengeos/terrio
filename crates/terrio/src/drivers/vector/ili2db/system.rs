@@ -69,8 +69,9 @@ pub(super) enum ColumnKind {
 
 /// A column of an attribute.
 pub(super) struct Column {
-    /// The name of the attribute, and the qualified name of the class that declares it.
+    /// The name of the attribute.
     pub ili: String,
+    /// The qualified name of the class that declares it (`Model.Topic.Class`).
     pub owner: String,
     /// The table of the `superClass` that declares it, if it does.
     pub subtype: Option<String>,

@@ -4152,7 +4152,8 @@ terrio writes them by name. A class hierarchy is written as ili2gpkg does with i
 class has no table, a class with no base class or with an abstract one has its own, and a class with a concrete
 base class keeps its columns in the table of the class above it, which gets a `T_Type` column. Anything else is
 an error, among it objects in the file, `--epsg`, geometries, domains that are not enumerations, an `EXTENDED`
-attribute or class, a base class of another topic, an abstract class that extends a concrete one, associations,
+attribute or class, a base class of another topic, an abstract class that extends a concrete one, an abstract
+class that no concrete class extends, inheritance cycles, associations,
 structures, `OID AS`, imports other than
 `INTERLIS`, `VIEW`, `GRAPHIC`, `SIGN` and `REFSYSTEM` definitions, and names that ili2gpkg would
 change in a way terrio does not write (two enumerations whose tables have the same name, which ili2gpkg

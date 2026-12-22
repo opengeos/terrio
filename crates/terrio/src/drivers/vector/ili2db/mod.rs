@@ -336,6 +336,9 @@ fn class_table(
     for (owner_at, attribute) in order.iter().flat_map(|&i| classes[i].attributes.iter().map(move |a| (i, a))) {
         let of = &classes[owner_at].name;
         let path = format!("{of}.{}", attribute.name);
+        if attribute.extended || attribute.only_mandatory {
+            return Err(unsupported(format_args!("an attribute that extends another ({path})")));
+        }
         if let Type::Enumeration(e) = &attribute.ty {
             let name = names::enumeration_table(&topic.name, of, &attribute.name)?;
             check_table(&name)?;
@@ -358,9 +361,6 @@ fn class_table(
         let column = names::first_free(&names::shorten(&wanted, names::MAX_NAME)?, &mut seen);
         let mut mandatory = attribute.mandatory;
         let (sql_type, kind) = match &attribute.ty {
-            _ if attribute.extended || attribute.only_mandatory => {
-                return Err(unsupported(format_args!("an attribute that extends another ({path})")));
-            }
             Type::String { max, multiline } => {
                 (format!("TEXT{}", max.map(|n| format!("({n})")).unwrap_or_default()), ColumnKind::Text { multiline: *multiline })
             }
@@ -899,7 +899,18 @@ mod tests {
         // The column of a class without a table says which one; a boolean has a row of its domain for each table that has it.
         assert!(props.contains(&texts(&["t_b", "t_c", "c1", &tag("typeKind"), "TEXT"])));
         assert!(props.contains(&texts(&["t_b", "t_d", "x", &tag("enumDomain"), "INTERLIS.BOOLEAN"])));
-        // Two columns of one name are numbered, and the attribute of each class says which.
+        // Two columns of one name across sibling subclasses are numbered, and the attribute of each class says which.
+        let (siblings, _) =
+            import("CLASS A = END A; CLASS B EXTENDS A = x : TEXT*10; END B; CLASS C EXTENDS A = x : TEXT*10; END C;").unwrap();
+        let sibling_attrs = rows(&siblings, "T_ILI2DB_ATTRNAME");
+        assert!(sibling_attrs.contains(&texts(&["M.T.B.x", "x", "t_a", ""])), "{sibling_attrs:?}");
+        assert!(sibling_attrs.contains(&texts(&["M.T.C.x", "x1", "t_a", ""])), "{sibling_attrs:?}");
+        // An abstract class inherited by two tables writes the table of its inline enumeration once.
+        let (shared_enum, _) =
+            import("CLASS A (ABSTRACT) = e : (u, v); END A; CLASS B EXTENDS A = END B; CLASS C EXTENDS A = END C;").unwrap();
+        let enum_tables: Vec<_> =
+            Db::new(shared_enum).unwrap().schema().unwrap().into_iter().filter(|(k, n, ..)| k == "table" && n == "t_a_e").collect();
+        assert_eq!(enum_tables.len(), 1);
         let attributes = rows(&bytes, "T_ILI2DB_ATTRNAME");
         assert!(attributes.contains(&texts(&["M.T.A.a", "a", "t_b", ""])), "{attributes:?}");
     }
@@ -920,6 +931,8 @@ mod tests {
                 "CLASS A = x (TRANSIENT) : TEXT := \"a\"; END A; CLASS B EXTENDS A = x (EXTENDED, TRANSIENT) : TEXT := \"b\"; END B;",
                 "extends another",
             ),
+            ("CLASS C = x (EXTENDED, TRANSIENT) : TEXT := \"a\"; END C;", "extends another"),
+            ("CLASS C = x (TRANSIENT) : MANDATORY; END C;", "extends another"),
             ("CLASS A (ABSTRACT) EXTENDS A = a : TEXT; END A; CLASS B = b : TEXT; END B;", "inheritance cycle"),
             ("CLASS A EXTENDS B = a : TEXT; END A; CLASS B EXTENDS A = b : TEXT; END B; CLASS D = d : TEXT; END D;", "inheritance cycle"),
         ] {
