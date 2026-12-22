@@ -1,7 +1,8 @@
 //! The world projections terrio ports from PROJ's spherical ones (Robinson, the three Winkels,
 //! Gall, Gauss-Schreiber transverse Mercator, Foucaut sinusoidal, McBryde-Thomas flat-polar
 //! sinusoidal, Putniņš P4′, Eckert IV, Natural Earth, Murdoch II and Tissot) against PROJ, on a
-//! sphere and on WGS 84. The reference points are pyproj's (PROJ 9.9.0), from
+//! sphere and on WGS 84 (those of `spherical.rs` have theirs in `proj_strings.rs`; here, the whole
+//! globe and beyond). The reference points are pyproj's (PROJ 9.9.0), from
 //! `scripts/gen_world_projection_points.py`, from the geographic CRS on the same figure, so that
 //! no datum transformation is involved: forward within 1 mm, and the inverse of PROJ's projected
 //! points within 1e-9°.
@@ -308,7 +309,111 @@ fn invalid_parameters_are_refused() {
         "+proj=murd2 +lat_1=-20 +lat_2=20 +R=6371000",
         "+proj=fouc_s +n=1.5 +R=6371000",
         "+proj=fouc_s +n=-0.1 +R=6371000",
+        "+proj=hammer +W=0 +R=6371000",
+        "+proj=hammer +M=0 +R=6371000",
+        "+proj=lagrng +W=0 +R=6371000",
+        "+proj=lagrng +lat_1=90 +R=6371000",
+        "+proj=loxim +lat_1=90 +R=6371000",
+        "+proj=tpeqd +lat_1=40 +lon_1=10 +lat_2=40 +lon_2=10 +R=6371000",
     ] {
         assert!(SpatialRef::from_proj4(crs).is_err(), "{crs} was accepted");
     }
+}
+
+/// The projections of `spherical.rs` and the conics and sinusoidal of `projections.rs` ported with
+/// them.
+const SPHERICAL: &[&str] = &[
+    "aitoff",
+    "collg",
+    "crast",
+    "eck1",
+    "eck2",
+    "eck3",
+    "eck5",
+    "eck6",
+    "fahey",
+    "fouc",
+    "hammer",
+    "hammer +W=0.25 +M=1.5",
+    "hatano",
+    "kav5",
+    "kav7",
+    "lagrng",
+    "lagrng +W=3 +lat_1=30",
+    "loxim +lat_1=40",
+    "mbt_s",
+    "mbtfpp",
+    "mbtfpq",
+    "natearth2",
+    "nell",
+    "nell_h",
+    "patterson",
+    "putp1",
+    "putp2",
+    "putp3",
+    "putp3p",
+    "putp5",
+    "putp5p",
+    "putp6",
+    "putp6p",
+    "qua_aut",
+    "times",
+    "tobmerc",
+    "wag1",
+    "wag2",
+    "wag3 +lat_ts=35",
+    "wag6",
+    "tpeqd +lat_1=40 +lon_1=-100 +lat_2=45 +lon_2=-80",
+    "euler +lat_1=30 +lat_2=50",
+    "murd1 +lat_1=30 +lat_2=50",
+    "murd3 +lat_1=30 +lat_2=50",
+    "vitk1 +lat_1=30 +lat_2=50",
+];
+
+/// Both ways over the whole globe, up to its edges. (The conics and the two-point equidistant are
+/// not one to one there: a hemisphere of them, away from the pole and the cut.)
+#[test]
+fn spherical_projections_read_back_the_points_they_project() {
+    for proj in SPHERICAL {
+        let conic = ["euler", "murd", "vitk", "tpeqd"].iter().any(|m| proj.starts_with(m));
+        let (lon_0, lons, lats) = if conic { (-90.0, 80, 5..=80) } else { (0.0, 179, -88..=88) };
+        let crs = format!("+proj={proj} +lon_0={lon_0} +R=6371000 +units=m +no_defs");
+        let (geog, crs) = (SpatialRef::from_proj4("+proj=longlat +R=6371000 +no_defs").unwrap(), SpatialRef::from_proj4(&crs).unwrap());
+        let (fwd, inv) = (Transformer::new(&geog, &crs).unwrap(), Transformer::new(&crs, &geog).unwrap());
+        for lat in lats.step_by(4) {
+            for dlon in (-lons..=lons).step_by(8) {
+                let (lon, lat) = (lon_0 + f64::from(dlon), f64::from(lat));
+                let (x, y) = fwd.transform(lon, lat).unwrap_or_else(|e| panic!("{proj} {lon} {lat}: {e}"));
+                let (lon2, lat2) = inv.transform(x, y).unwrap_or_else(|e| panic!("{proj} {lon} {lat} from {x} {y}: {e}"));
+                assert!(dlon_m(lon2, lon, lat) < 1e-2 && (lat2 - lat).abs() < 1e-7, "{proj} {lon} {lat}: {lon2} {lat2}");
+            }
+        }
+    }
+}
+
+fn dlon_m(a: f64, b: f64, lat: f64) -> f64 {
+    dlon(a, b).abs().to_radians() * lat.to_radians().cos() * 6371000.0
+}
+
+/// Far outside the map, as PROJ 9.9.0, and without looping.
+#[test]
+fn spherical_projections_refuse_points_far_outside_their_map() {
+    for proj in ["eck6", "qua_aut", "kav5", "mbt_s", "crast", "mbtfpp", "mbtfpq", "hatano", "collg", "putp2", "tcea"] {
+        let crs = SpatialRef::from_proj4(&format!("+proj={proj} +R=6371000 +units=m +no_defs")).unwrap();
+        let inv = Transformer::new(&crs, &SpatialRef::from_proj4("+proj=longlat +R=6371000 +no_defs").unwrap()).unwrap();
+        for (x, y) in [(3.2e7, 3.1e7), (-3.2e7, 2.9e7), (3.2e7, -3.3e7)] {
+            assert!(inv.transform(x, y).is_err(), "{proj}: {x} {y}");
+        }
+    }
+}
+
+/// Around the Aitoff map, PROJ reads the world a second time; GDAL's warp leaves it empty.
+#[test]
+fn aitoff_refuses_the_ring_around_its_map() {
+    let geog = SpatialRef::from_proj4("+proj=longlat +R=6371000 +no_defs").unwrap();
+    let edge = 6371000.0 * std::f64::consts::PI;
+    let inv = |s: &str| Transformer::new(&SpatialRef::from_proj4(&format!("+proj=aitoff +R=6371000 {s}")).unwrap(), &geog).unwrap();
+    assert!(dlon(inv("").transform(edge, 0.0).unwrap().0, 180.0).abs() < 1e-9);
+    assert!(inv("").transform(edge * 1.01, 0.0).is_err());
+    assert!(dlon(inv("+over").transform(edge * 1.01, 0.0).unwrap().0, 181.8).abs() < 1e-9);
 }

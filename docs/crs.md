@@ -157,8 +157,9 @@ can be preserved by format adapters without being supported by the shared parser
 Of PROJ's 117 projections, terrio computes 89 as PROJ does (within 1 mm, on a sphere and on WGS 84,
 as PROJ strings with typical parameters and as pyproj's WKT1 and WKT2 of them:
 `crates/terrio-crs/tests/proj_strings.rs`) and refuses the 28 others (`airy`, `bacon`, `goode`,
-`vandg2` and others) rather than computing something else. The known difference is
-Krovak off Bessel's ellipsoid, where PROJ's inverse is not the inverse of its forward.
+`vandg2` and others) rather than computing something else. The known differences are
+Krovak off Bessel's ellipsoid and Hammer with `+M`, where PROJ's inverse is not the inverse of its
+forward, and Aitoff outside its map, where terrio refuses the points PROJ wraps.
 
 Polar Stereographic (variant C), EPSG method 9830, puts its false origin on the standard parallel
 φF rather than at the pole, and no `+proj=` string names it. terrio reads it, from EPSG:2985 and
@@ -220,13 +221,10 @@ terrio-crs = "0.5.0"
 ```
 
 The [published crate](https://crates.io/crates/terrio-crs/0.5.0) works offline by
-default. Enable `wbprojection-fallback` when Terrio's wider projection coverage
-is required; the feature matrix below describes the supported configurations.
-Since 0.2.4, Eckert IV and Natural Earth are in the default build; 0.2.3 and earlier
-provide them only through that feature. The native method counts in the matrix below
-count the 117-method test corpus only. They are the same in 0.3.0 as in 0.2.4: neither the
-Transverse Mercator Zoned Grid System that 0.3.0 adds nor `isea`, which now follows PROJ 9.9.0's
-algorithm, is in that corpus.
+default; the feature matrix below describes the supported configurations.
+Up to 0.5.0, 44 projections (Hammer, Aitoff, Eckert I to III, V and VI and others) needed the
+`wbprojection-fallback` feature; later releases compute them in every build. The method count in the
+matrix below is of the 117-method test corpus only.
 
 ```rust
 use terrio_crs::{SpatialRef, Transformer};
@@ -240,8 +238,8 @@ let (easting, northing) = transform.transform(-105.0, 40.0)?;
 
 | Configuration | Behavior |
 |---|---|
-| Default | EPSG/ESRI tables, WKT and PROJ strings, 45 native methods from the 117-method test corpus, datum operations, epochs, and local or registered grids; offline |
-| `wbprojection-fallback` | 44 additional projection methods and legacy WKT/identification fallback; enabled by Terrio |
+| Default | EPSG/ESRI tables, WKT and PROJ strings, 89 methods of the 117-method test corpus, datum operations, epochs, and local or registered grids; offline |
+| `wbprojection-fallback` | Legacy WKT/identification fallback; enabled by Terrio |
 | `grid-transport` (native) | An application supplies `network::GridTransport` with seekable readers; the engine retains lazy TIFF block decoding |
 | Terrio's `remote` feature | Supplies Terrio's existing HTTP range reader, request controls and cache to the shared engine |
 | WebAssembly | Register grid bytes with `register_grid`; the host handles network access |
