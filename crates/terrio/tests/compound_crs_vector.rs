@@ -77,3 +77,21 @@ fn a_parameter_code_is_not_the_crs_of_a_written_layer() {
         }
     }
 }
+
+/// ArcGIS's `.prj` names no code: the one terrio finds for it is written.
+#[test]
+fn a_shapefile_with_an_esri_prj_is_converted_with_its_code() {
+    let prj = r#"PROJCS["WGS_1984_UTM_Zone_31N",GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["False_Easting",500000.0],PARAMETER["False_Northing",0.0],PARAMETER["Central_Meridian",3.0],PARAMETER["Scale_Factor",0.9996],PARAMETER["Latitude_Of_Origin",0.0],UNIT["Meter",1.0]]"#;
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    let mut layer = Layer::new("points");
+    layer.add_feature(Some(Geometry::Point(Coord { x: 5e5, y: 5e6, z: None, m: None })), &[]).unwrap();
+    layer.set_crs_epsg(Some(32631));
+    write(&layer, &path("source.shp"));
+    std::fs::write(path("source.prj"), prj).unwrap();
+    for ext in ["gpkg", "fgb", "parquet", "geojson", "gml"] {
+        let out = path(&format!("out.{ext}"));
+        write(&read(&path("source.shp")), &out);
+        assert_eq!(read(&out).crs_epsg(), Some(32631), "{ext}");
+    }
+}
