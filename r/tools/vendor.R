@@ -16,6 +16,9 @@ args <- commandArgs(trailingOnly = TRUE)
 out_arg <- grep("^--out-dir=", args, value = TRUE)
 stage_arg <- grep("^--stage-dir=", args, value = TRUE)
 no_build <- "--no-build" %in% args
+if (no_build && !length(stage_arg)) {
+  stop("`--no-build` requires `--stage-dir=<dir>`; without it the staged package is deleted on exit.", call. = FALSE)
+}
 
 r_dir <- if (file.exists("DESCRIPTION") && dir.exists("../crates/terrio")) {
   normalizePath(".", mustWork = TRUE)
@@ -32,14 +35,43 @@ if (!no_build) {
   out_dir <- normalizePath(out_dir, mustWork = TRUE)
 }
 
+resolve_stage_path <- function(p) {
+  parts <- character()
+  cur <- p
+  while (!dir.exists(cur)) {
+    parent <- dirname(cur)
+    if (identical(parent, cur)) break
+    parts <- c(basename(cur), parts)
+    cur <- parent
+  }
+  out <- normalizePath(cur, mustWork = TRUE)
+  for (seg in parts) {
+    if (identical(seg, ".") || !nzchar(seg)) next
+    if (identical(seg, "..")) {
+      out <- dirname(out)
+    } else {
+      out <- file.path(out, seg)
+    }
+  }
+  out
+}
+
 work_root <- tempfile("terrio_vendor_work_")
 dir.create(work_root, recursive = TRUE)
-on.exit(unlink(work_root, recursive = TRUE), add = TRUE)
+on.exit(unlink(work_root, recursive = TRUE, expand = FALSE), add = TRUE)
 
+preserved_existing <- character(0)
 if (length(stage_arg)) {
   stage_raw <- sub("^--stage-dir=", "", stage_arg[1L])
   if (!nzchar(stage_raw)) {
     stop("`--stage-dir=` requires a non-empty directory path.", call. = FALSE)
+  }
+  candidate_pkg <- resolve_stage_path(stage_raw)
+  if (identical(candidate_pkg, repo_root) ||
+      identical(candidate_pkg, r_dir) ||
+      startsWith(paste0(repo_root, "/"), paste0(candidate_pkg, "/")) ||
+      startsWith(paste0(candidate_pkg, "/"), paste0(repo_root, "/"))) {
+    stop("`--stage-dir` must point to an external directory outside the `terrio` monorepo checkout.", call. = FALSE)
   }
   dir.create(stage_raw, recursive = TRUE, showWarnings = FALSE)
   stage_pkg <- normalizePath(stage_raw, mustWork = TRUE)
@@ -50,41 +82,56 @@ if (length(stage_arg)) {
     stop("`--stage-dir` must point to an external directory outside the `terrio` monorepo checkout.", call. = FALSE)
   }
   existing_entries <- list.files(stage_pkg, all.files = TRUE, no.. = TRUE)
-  if (length(existing_entries) && !file.exists(file.path(stage_pkg, "DESCRIPTION"))) {
-    stop("Refusing to overwrite non-empty `--stage-dir` without an existing `DESCRIPTION` file: ", stage_pkg, call. = FALSE)
+  if (length(existing_entries)) {
+    desc_pkg <- tryCatch(
+      unname(read.dcf(file.path(stage_pkg, "DESCRIPTION"), fields = "Package")[1L, 1L]),
+      error = function(e) NA_character_
+    )
+    if (!identical(desc_pkg, "terrio")) {
+      stop(
+        "Refusing to overwrite non-empty `--stage-dir` that is not a staged `terrio` package: ",
+        stage_pkg,
+        call. = FALSE
+      )
+    }
   }
   keep_existing <- c(".git", ".Rproj.user", grep("\\.Rproj$", existing_entries, value = TRUE))
   if (!file.exists(file.path(r_dir, "cran-comments.md"))) {
     keep_existing <- c(keep_existing, "cran-comments.md")
   }
+  preserved_existing <- intersect(existing_entries, keep_existing)
   to_clean <- setdiff(existing_entries, keep_existing)
   if (length(to_clean)) {
-    unlink(file.path(stage_pkg, to_clean), recursive = TRUE, force = TRUE)
+    unlink(file.path(stage_pkg, to_clean), recursive = TRUE, force = TRUE, expand = FALSE)
   }
 } else {
   stage_pkg <- file.path(work_root, "terrio")
   dir.create(stage_pkg, recursive = TRUE)
 }
 
-# Copy clean R package files into staging (excluding build outputs)
+# Copy clean R package files into staging (excluding build outputs and preserved stage files)
 r_entries <- list.files(r_dir, all.files = TRUE, no.. = TRUE)
-r_entries <- setdiff(r_entries, c(".Rproj.user", ".Rhistory", ".RData"))
+r_entries <- setdiff(r_entries, c(".Rproj.user", ".Rhistory", ".RData", preserved_existing))
 for (ent in r_entries) {
   file.copy(file.path(r_dir, ent), stage_pkg, recursive = TRUE)
 }
+stage_src_artifacts <- list.files(
+  file.path(stage_pkg, "src"),
+  pattern = "\\.(o|so|dll)$",
+  full.names = TRUE
+)
 unlink(
   c(
     file.path(stage_pkg, "src", "Makevars"),
     file.path(stage_pkg, "src", "Makevars.win"),
-    Sys.glob(file.path(stage_pkg, "src", "*.o")),
-    Sys.glob(file.path(stage_pkg, "src", "*.so")),
-    Sys.glob(file.path(stage_pkg, "src", "*.dll")),
+    stage_src_artifacts,
     file.path(stage_pkg, "src", "rust", "target"),
     file.path(stage_pkg, "src", "rust", "vendor"),
     file.path(stage_pkg, "src", "rust", "engine"),
     file.path(stage_pkg, "src", "rust", ".cargo")
   ),
-  recursive = TRUE
+  recursive = TRUE,
+  expand = FALSE
 )
 
 # Package local `crates/terrio` and `crates/terrio-crs` via `cargo package --no-verify`
@@ -120,12 +167,12 @@ if (pkg_status != 0L) {
   stop("cargo package --no-verify failed for local terrio crates with exit code ", pkg_status, call. = FALSE)
 }
 
-crate_archives <- Sys.glob(file.path(pkg_target, "package", "*.crate"))
+crate_archives <- list.files(file.path(pkg_target, "package"), pattern = "\\.crate$", full.names = TRUE)
 for (arch in crate_archives) {
   utils::untar(arch, exdir = stage_engine)
 }
-terrio_unpacked <- Sys.glob(file.path(stage_engine, "terrio-[0-9]*"))[1L]
-crs_unpacked <- Sys.glob(file.path(stage_engine, "terrio-crs-[0-9]*"))[1L]
+terrio_unpacked <- list.files(stage_engine, pattern = "^terrio-[0-9]", full.names = TRUE)[1L]
+crs_unpacked <- list.files(stage_engine, pattern = "^terrio-crs-[0-9]", full.names = TRUE)[1L]
 if (is.na(terrio_unpacked) || !file.rename(terrio_unpacked, file.path(stage_engine, "terrio"))) {
   stop("Failed to stage the terrio crate from its cargo package archive.", call. = FALSE)
 }
@@ -135,7 +182,11 @@ if (is.na(crs_unpacked) || !file.rename(crs_unpacked, file.path(stage_engine, "t
 
 for (cname in c("terrio", "terrio-crs")) {
   cpath <- file.path(stage_engine, cname)
-  unlink(file.path(cpath, c("tests", "benches", "examples", ".github", "Cargo.toml.orig", ".cargo_vcs_info.json")), recursive = TRUE)
+  unlink(
+    file.path(cpath, c("tests", "benches", "examples", ".github", "Cargo.toml.orig", ".cargo_vcs_info.json")),
+    recursive = TRUE,
+    expand = FALSE
+  )
   ctoml <- file.path(cpath, "Cargo.toml")
   clines <- readLines(ctoml, warn = FALSE, encoding = "UTF-8")
   clines <- clines[!grepl("^\\s*readme\\s*=", clines)]
@@ -277,7 +328,7 @@ for (crate_path in crates) {
 
   prune_dirs <- file.path(crate_path, c("tests", "benches", "examples", ".github"))
   pruned_any <- any(dir.exists(prune_dirs))
-  unlink(prune_dirs[dir.exists(prune_dirs)], recursive = TRUE)
+  unlink(prune_dirs[dir.exists(prune_dirs)], recursive = TRUE, expand = FALSE)
 
   csum_path <- file.path(crate_path, ".cargo-checksum.json")
   if (pruned_any && file.exists(csum_path)) {
@@ -322,10 +373,10 @@ archive_path <- file.path(stage_rust, "vendor.tar.xz")
 old_wd <- setwd(stage_rust)
 tar_status <- system2("tar", c("--owner=0", "--group=0", "--numeric-owner", "-cJf", "vendor.tar.xz", "vendor", "engine"))
 if (tar_status != 0L) {
-  unlink("vendor.tar.xz", force = TRUE)
+  unlink("vendor.tar.xz", force = TRUE, expand = FALSE)
   tar_status <- system2("tar", c("-cJf", "vendor.tar.xz", "vendor", "engine"))
 }
-unlink(c("vendor", "engine"), recursive = TRUE)
+unlink(c("vendor", "engine"), recursive = TRUE, expand = FALSE)
 setwd(old_wd)
 
 if (tar_status != 0L || !file.exists(archive_path)) {

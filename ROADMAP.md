@@ -57,9 +57,8 @@ statistics, terrain); batch and file-to-file workflows belong to the CLI.
       `nanoarrow::as_nanoarrow_array_stream()`), with numerical conformance tests against
       `terra`/`sf`/GDAL.
 
-The R interface should reflect capabilities available in `terrio` core; additional core
-features (such as GeoArrow/GeoParquet, multidimensional Zarr cubes, and remote range reads)
-can be exposed in follow-up PRs rather than re-implemented on the R side.
+The R interface reflects capabilities available in `terrio` core; additional core operations
+are exposed as thin wrappers over `crates/terrio` rather than re-implemented on the R side.
 
 ## Hyperspectral data I/O (#1414)
 
