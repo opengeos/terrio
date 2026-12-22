@@ -455,6 +455,7 @@ class Raster:
     def _tiff_block_range(
         self, band: int, x: int, y: int, overview: int | None = None
     ) -> tuple[int, int] | None: ...
+    def _prefetch_window(self, window: _Window) -> None: ...
     def read(
         self,
         band: int | Sequence[int] | None = None,

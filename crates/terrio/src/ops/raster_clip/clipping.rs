@@ -63,7 +63,7 @@ pub struct RasterClipOptions {
 pub fn clip(ds: &RasterDataset, o: &RasterClipOptions) -> Result<RasterDataset> {
     let plan = Plan::new(&ds.geo_transform(), ds.crs(), o)?;
     plan.check_inside(&ds.raster.extent(), ds.raster.cols, ds.raster.rows, o)?;
-    plan.run(ds, o, None)
+    Ok(plan.run(ds, o, None)?.unreferenced_as(ds))
 }
 
 /// [`clip`] of a raster read by window: only the pixels the clip needs are read, and the result
@@ -113,6 +113,7 @@ pub fn clip_lazy(src: &mut LazyRaster, o: &RasterClipOptions) -> Result<(RasterD
     r[0] = gt[0] + (x0 as f64 + ((r[0] - w[0]) / gt[1]).round()) * gt[1];
     r[3] = gt[3] + (y0 as f64 + ((r[3] - w[3]) / gt[5]).round()) * gt[5];
     out.set_geo_transform(r);
+    let out = out.unreferenced_as(&ds);
     let mask = if rect && LazyRaster::has_mask(src) { Some(result_mask(src, &out, cols, rows)?) } else { None };
     Ok((out, mask))
 }

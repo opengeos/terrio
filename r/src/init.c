@@ -414,6 +414,11 @@ SEXP savvy_TrRast_with_crs__impl(SEXP self__, SEXP c_arg__crs) {
     return handle_result(res);
 }
 
+SEXP savvy_TrRast_write_mask__impl(SEXP self__, SEXP c_arg__path) {
+    SEXP res = savvy_TrRast_write_mask__ffi(self__, c_arg__path);
+    return handle_result(res);
+}
+
 SEXP savvy_TrRast_write_path__impl(SEXP self__, SEXP c_arg__path, SEXP c_arg__driver, SEXP c_arg__compress, SEXP c_arg__cog, SEXP c_arg__tile_size, SEXP c_arg__overviews, SEXP c_arg__co_keys, SEXP c_arg__co_vals) {
     SEXP res = savvy_TrRast_write_path__ffi(self__, c_arg__path, c_arg__driver, c_arg__compress, c_arg__cog, c_arg__tile_size, c_arg__overviews, c_arg__co_keys, c_arg__co_vals);
     return handle_result(res);
@@ -620,6 +625,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"savvy_TrRast_values__impl", (DL_FUNC) &savvy_TrRast_values__impl, 2},
     {"savvy_TrRast_with_band_names__impl", (DL_FUNC) &savvy_TrRast_with_band_names__impl, 2},
     {"savvy_TrRast_with_crs__impl", (DL_FUNC) &savvy_TrRast_with_crs__impl, 2},
+    {"savvy_TrRast_write_mask__impl", (DL_FUNC) &savvy_TrRast_write_mask__impl, 2},
     {"savvy_TrRast_write_path__impl", (DL_FUNC) &savvy_TrRast_write_path__impl, 9},
     {"savvy_TrVect_active_layer_name__impl", (DL_FUNC) &savvy_TrVect_active_layer_name__impl, 1},
     {"savvy_TrVect_attributes_df__impl", (DL_FUNC) &savvy_TrVect_attributes_df__impl, 2},

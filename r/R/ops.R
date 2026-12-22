@@ -392,15 +392,14 @@ tr_dem <- function(
 #' @param mask Optional `terrio_rast` of the size of `x`, or a path, matrix or
 #'   other input of [tr_raster()], whose first band is zero (`FALSE` in a matrix)
 #'   at the pixels to fill and nonzero at the valid ones. Its values are rounded and
-#'   clamped to 0-255, as GDAL reads a mask, so -1 and 0.1 are zero. It replaces the nodata
-#'   value and the mask of the file `x` reads, which are used by default. A raster
-#'   opened with `lazy = FALSE` does not keep the file's mask.
+#'   clamped to 0-255, as GDAL reads a mask, so -1, 0.1 and `NA` are zero. It replaces the nodata
+#'   value and the mask of `x`, which are used by default.
 #' @param nan_missing Logical; also fill `NaN` pixels, whatever `mask` and the
 #'   nodata value say. Otherwise a `NaN` that is not the nodata value counts as
 #'   valid, and spreads to the pixels filled from it. The `NA` and `NaN` of a
 #'   matrix given to [tr_raster()] are nodata, so they need no `nan_missing`.
 #' @return A single-band `terrio_rast`, with the band's nodata value, name, unit,
-#'   scale and offset.
+#'   scale and offset, and its color table with `"nearest"`.
 #' @export
 #' @examples
 #' m <- outer(1:5, 1:5, function(i, j) 10 * i + j)

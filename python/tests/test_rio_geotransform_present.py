@@ -458,3 +458,28 @@ def test_header_and_container_formats_match_rasterio(tmp_path: Path) -> None:
         for path in referenced:
             with rasterio.open(path) as ref, rio.open(path) as ds:
                 assert ds.transform == ref.transform == expected, str(path)
+
+
+@pytest.mark.parametrize("referenced", [False, True])
+def test_operations_write_a_transform_only_when_the_source_has_one(tmp_path, referenced):
+    """A raster is written with a transform, the unit grid included, only if its source has one."""
+    source = str(tmp_path / "source.tif")
+    options = None if referenced else {"GEOREFERENCED": "NO"}
+    grid = np.arange(48, dtype="float32").reshape(6, 8)
+    raster = terrio.Raster.from_array(grid, (0.0, 1.0, 0.0, 6.0, 0.0, -1.0), nodata=5.0)
+    raster.write(source, options=options)
+    assert terrio.open_raster(source).has_transform is referenced
+
+    outputs = {
+        "read": terrio.open_raster(source),
+        "lazy": terrio.open_raster(source, lazy=True),
+        "fill": terrio.fill_nodata(source),
+        "slope": terrio.dem(source, "slope"),
+        "calc": terrio.calc("A*2", A=source),
+        "translate": terrio.translate(source, srcwin=(1, 1, 4, 4)),
+    }
+    for name, out in outputs.items():
+        for driver in ("GTiff", "COG"):
+            path = str(tmp_path / f"{name}-{driver}.tif")
+            out.write(path, driver=driver)
+            assert terrio.open_raster(path).has_transform is referenced, (name, driver)

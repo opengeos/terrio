@@ -721,7 +721,7 @@ fn translate_pixels(
     res.raster.metadata = translated_items(&ds.raster.metadata, o, win, (full_cols, full_rows), &bands, r.bands, overview);
     profile.apply_to(&mut res);
     res.driver = ds.driver;
-    Ok(res)
+    Ok(if o.assign_ullr.is_none() { res.unreferenced_as(ds) } else { res })
 }
 
 /// [`translate`] of a raster read on demand, as `gdal_translate` reads it: the window into the
@@ -1381,7 +1381,15 @@ impl LazyRead {
             .collect();
         let mut out = translate_owned(resized, &self.values)?;
         out.raster.metadata.clone_from(&self.metadata);
+        self.keep_unreferenced(src, &mut out);
         Ok(out)
+    }
+
+    /// Marks `out` as having no geotransform when `src` has none and `-a_ullr` gives it none.
+    fn keep_unreferenced(&self, src: &LazyRaster, out: &mut RasterDataset) {
+        if self.values.assign_ullr.is_none() && !src.geotransform_present() {
+            out.geotransform_present = Some(false);
+        }
     }
 
     /// Rows `y..y + h` of the output's per-dataset mask, resampled by nearest neighbour as
@@ -1410,6 +1418,7 @@ impl LazyRead {
             None => self.gt,
         };
         header.set_geo_transform(gt);
+        self.keep_unreferenced(src, &mut header);
         // `-a_ullr` drops the GCPs, as `translate` does.
         if self.values.assign_ullr.is_none() {
             header.gcps = self.gcps.clone();
