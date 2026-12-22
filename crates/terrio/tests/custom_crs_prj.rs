@@ -38,6 +38,24 @@ fn a_shapefile_prj_holds_a_custom_wkt2_crs_as_wkt1() {
     }
 }
 
+#[test]
+fn a_shapefile_prj_keeps_the_name_of_a_custom_geographic_crs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("points.shp").to_str().unwrap().to_string();
+    let wkt = concat!(
+        r#"GEOGCRS["Survey 7",DATUM["Survey datum",ELLIPSOID["Survey ellipsoid",6378100,298.5,LENGTHUNIT["metre",1]]],"#,
+        r#"PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]],CS[ellipsoidal,2],"#,
+        r#"AXIS["longitude",east,ORDER[1],ANGLEUNIT["degree",0.0174532925199433]],"#,
+        r#"AXIS["latitude",north,ORDER[2],ANGLEUNIT["degree",0.0174532925199433]]]"#
+    );
+    let mut layer = Layer::new("points");
+    layer.add_feature(Some(Geometry::Point(Coord { x: 5.0, y: 45.0, z: None, m: None })), &[]).unwrap();
+    layer.set_crs_wkt(Some(wkt.into()));
+    terrio::write_vector(&[layer], &path, &Default::default()).unwrap();
+    let prj = std::fs::read_to_string(dir.path().join("points.prj")).unwrap();
+    assert!(prj.starts_with(r#"GEOGCS["Survey 7","#) && prj.contains("6378100,298.5"), "{prj}");
+}
+
 /// EPSG:8807 is the parameter "False northing", and NAD83 / Alaska zone 5 + NAVD88 height.
 #[test]
 fn a_raster_prj_does_not_give_the_crs_of_a_parameter_code() {

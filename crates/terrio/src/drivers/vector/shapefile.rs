@@ -2070,10 +2070,11 @@ pub(crate) fn prj_wkt(layer: &Layer) -> Option<String> {
     let crs = crate::crs::SpatialRef::parse_literal(&wkt).ok();
     let Some((wkt1, name)) = crs.and_then(|crs| Some((crs.to_wkt1_strict()?, crs.name()))) else { return Some(wkt) };
     // The conversion leaves a CRS without a code unnamed.
-    match (wkt1.strip_prefix("PROJCS[\"unknown\""), name) {
-        (Some(body), Some(name)) if !name.contains(['"', '\0']) => Some(format!("PROJCS[\"{name}\"{body}")),
-        _ => Some(wkt1),
-    }
+    let named = name.filter(|n| !n.contains(['"', '\0'])).and_then(|name| {
+        let (root, body) = wkt1.split_once("[\"unknown\"")?;
+        ["PROJCS", "GEOGCS", "GEOCCS"].contains(&root).then(|| format!("{root}[\"{name}\"{body}"))
+    });
+    Some(named.unwrap_or(wkt1))
 }
 
 /// Writes a layer as a shapefile. Recognized vector or companion extensions become `.shp`;
