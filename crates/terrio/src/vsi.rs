@@ -1714,10 +1714,17 @@ pub(crate) fn write_local_atomic_with_replace(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    // Closed to others until it gets the permissions of the file it replaces.
+    #[cfg(unix)]
+    if permissions.is_some() {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
     let mut n = 0u32;
     let (tmp, mut file) = loop {
         let tmp = dir.join(format!(".terrio-partial-{}-{n}", crate::process_id()));
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+        match options.open(&tmp) {
             Ok(f) => break (tmp, f),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => n += 1,
             Err(e) => return Err(e.into()),
