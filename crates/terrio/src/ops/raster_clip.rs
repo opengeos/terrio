@@ -407,7 +407,8 @@ fn is_rectangle(r: &[(f64, f64)]) -> bool {
             || (r[0].1 == r[1].1 && r[1].0 == r[2].0 && r[2].1 == r[3].1 && r[3].0 == r[0].0))
 }
 
-#[cfg(test)]
+// The tests build clips and clip regions, which need vector-ops.
+#[cfg(all(test, feature = "vector-ops"))]
 mod tests {
     use super::{ClipExtent, RasterClipOptions, bbox_window, clip, vector_bbox_window};
     use crate::crs::SpatialRef;
