@@ -215,12 +215,12 @@ cube.red.mean("time").compute()
   all in one, `chunks={"time": -1, "y": 1024, "x": 1024}`: a chunk reads up to 8 files at once (or
   `terrio.set_max_threads`, if lower), and the chunks computed at the same time share 16 such reads,
   and up to 48 more while the extra ones hold under 512 MiB.
-- When chunks of one time step each, of remote `.tif` or `.tiff` files, are computed in a regular
-  order, as for a mean or a copy, the bytes of the next ones are fetched while one is computed: up
-  to 32 chunks, whose pixels take 256 MiB at most. `zonal_stats` knows which chunks it will read, and
-  has up to 128 fetched, in dask's order, when dask computes in this process and terrio's threads are
-  not limited. Items in another CRS and those of
-  `merge_days` are not fetched ahead, nor is anything with `terrio.set_max_threads(1)`.
+- When chunks of one time step each, of remote `.tif` or `.tiff` files, are computed, the bytes of
+  the next ones are fetched meanwhile: up to 128 chunks, whose pixels take 256 MiB at most, in the
+  order dask is expected to read them. When dask computes in other processes or on a cluster, or terrio's
+  threads are limited, the next ones are guessed from those read, up to 32 of them. Items in another
+  CRS and those of `merge_days` are not fetched ahead, nor is anything with
+  `terrio.set_max_threads(1)`.
 - `masked=True` masks nodata values (each item's `raster:bands` nodata, else that of the first
   item's file; not alpha bands or internal masks) and pixels no item covers with NaN: integers
   of up to 16 bits become float32, as with `open_rasterio(masked=True)`. `mask_and_scale=True`

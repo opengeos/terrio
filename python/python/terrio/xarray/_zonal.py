@@ -653,7 +653,8 @@ def _reduce(arrays, other, shape, fills, reducer, boxes, budget, weight=None) ->
     plan_owner = object()
     lazies: dict[int, list] = {}
     # Many files are fetched at once: not when the caller limits the threads.
-    limited = _terrio._scoped_thread_limit() is not None or _terrio.max_threads() is not None
+    limit = _terrio._scoped_thread_limit()
+    limited = limit is not None or _terrio.max_threads() is not None
 
     def plan(k: int, lazy_arrays: list) -> None:
         """Has the remote files that these arrays read fetched ahead, if any."""
@@ -707,6 +708,11 @@ def _reduce(arrays, other, shape, fills, reducer, boxes, budget, weight=None) ->
     if not jobs:  # an empty first dim
         return outs
 
+    def follow_limit() -> None:
+        """Has the reader's thread read under the limit of the calling one."""
+        if limit is not None:
+            _terrio._enter_thread_limit(limit)
+
     def forget() -> None:
         if planned:
             from terrio.xarray._stac import _AHEAD
@@ -718,7 +724,7 @@ def _reduce(arrays, other, shape, fills, reducer, boxes, budget, weight=None) ->
     with (
         contextlib.ExitStack() as after,
         ThreadPoolExecutor() as pool,
-        ThreadPoolExecutor(1) as reader,
+        ThreadPoolExecutor(1, initializer=follow_limit) as reader,
     ):
         after.callback(forget)  # what a computation that failed left
         future = reader.submit(read, 0)

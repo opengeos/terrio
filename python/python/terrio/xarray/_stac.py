@@ -352,10 +352,13 @@ _AHEAD = _ReadAhead()
 
 def _renew_block_reads() -> None:
     """Frees all the reads in a forked child, which has none of the threads that hold them."""
-    global _BLOCK_READS, _EXTRA, _AHEAD
+    global _BLOCK_READS, _EXTRA, _AHEAD, _PLANS_LOCK
     _BLOCK_READS = threading.BoundedSemaphore(16)
     _EXTRA = _ExtraReads()
     _AHEAD = _ReadAhead()
+    _PLANS_LOCK = threading.Lock()
+    _EXPECTED.clear()
+    _BEGUN.clear()
 
 
 if hasattr(os, "register_at_fork"):
@@ -496,17 +499,17 @@ class _AssetReader:
             np.add(out, offset, out=out)
         return out
 
-    def __call__(self, block_info: Any = None) -> np.ndarray[Any, Any]:
+    def __call__(self, block: tuple[int, ...]) -> np.ndarray[Any, Any]:
         """Reads a block.
 
         Args:
-            block_info: dask's description of the block.
+            block: Its place among the blocks along time, y and x.
 
         Returns:
             numpy.ndarray: The block, `(time, y, x)`.
         """
-        self._read_ahead(tuple(block_info[None]["chunk-location"]))
-        (t0, t1), (r0, r1), (c0, c1) = block_info[None]["array-location"]
+        self._read_ahead(block)
+        (t0, t1), (r0, r1), (c0, c1) = self._bounds(block)
         shape = (t1 - t0, r1 - r0, c1 - c0)
         covering = []  # (time step, its items in the block, each with the part it covers)
         for step in range(t0, t1):
@@ -595,6 +598,10 @@ class _AssetReader:
             pool.shutdown(cancel_futures=True)
         return out
 
+    def _bounds(self, block: tuple[int, ...]) -> Iterable[list[int]]:
+        """The first and the last pixel, not included, of a block along time, y and x."""
+        return (e[i : i + 2] for e, i in zip(self.edges, block, strict=True))
+
     def _read_ahead(self, block: tuple[int, ...]) -> None:
         """Starts to fetch the bytes of the blocks to come, when each is one window of a file."""
         limits = (_terrio._scoped_thread_limit(), _terrio.max_threads())
@@ -602,6 +609,8 @@ class _AssetReader:
         if self.merged or sys.platform == "emscripten" or most == 1:
             return
         window = self._to_fetch(block)
+        if window is not None:
+            _begin_plans(window[0])
         if window is not None and _AHEAD.is_planned(window[0]):  # so are those that follow
             return
         for at in self.sequence.next(block, tuple(len(e) - 1 for e in self.edges))[:most]:
@@ -611,10 +620,7 @@ class _AssetReader:
 
     def _to_fetch(self, block: tuple[int, ...]) -> tuple[Any, int, Callable[[], Any]] | None:
         """The key, bytes and fetch of a block that is one window of a remote TIFF, else None."""
-        t, y, x = block
-        (t0, t1), (r0, r1), (c0, c1) = (
-            e[i : i + 2] for e, i in zip(self.edges, (t, y, x), strict=True)
-        )
+        (t0, t1), (r0, r1), (c0, c1) = self._bounds(block)
         if t1 - t0 != 1:  # it reads its files together
             return None
         (item,) = self.steps[t0]
@@ -778,8 +784,132 @@ class _AssetReader:
         return data, invalid
 
 
-# The readers of remote cubes, by the name of their dask array.
-_READERS: weakref.WeakValueDictionary[str, _AssetReader] = weakref.WeakValueDictionary()
+# The readers of remote cubes in use.
+_READERS: weakref.WeakSet[_AssetReader] = weakref.WeakSet()
+# The windows that the computations under way read, by computation, until its first read.
+_EXPECTED: dict[int, dict[Any, tuple[Any, int, Callable[[], Any]]]] = {}
+_BEGUN: dict[int, list[Any]] = {}  # and from then on, what `_AHEAD.forget` takes
+_PLANS_LOCK = threading.Lock()  # a computation that fails ends while its other tasks still run
+
+
+class _Block:
+    """A block of a cube, in the task that reads it: `_blocks_in` finds it once tasks are fused."""
+
+    __slots__ = ("at", "reader")
+
+    def __init__(self, reader: _AssetReader, at: tuple[int, ...]) -> None:
+        self.reader = reader
+        self.at = at
+
+
+def _read_block(block: _Block) -> np.ndarray[Any, Any]:
+    """The pixels of a block of a cube."""
+    return block.reader(block.at)
+
+
+def _cube_array(reader: _AssetReader, name: str, chunks: tuple[tuple[int, ...], ...]) -> Any:
+    """The dask array of a variable, whose tasks each hold their `_Block`."""
+    from dask.array.core import Array
+    from dask.blockwise import BlockwiseDepDict, blockwise
+    from dask.highlevelgraph import HighLevelGraph
+
+    numblocks = tuple(len(sizes) for sizes in chunks)
+    blocks = {at: _Block(reader, at) for at in np.ndindex(numblocks)}
+    layer = blockwise(
+        _read_block, name, "tyx", BlockwiseDepDict(blocks, numblocks), "tyx", numblocks={}
+    )
+    graph = HighLevelGraph.from_collections(name, layer)
+    meta = np.empty((0, 0, 0), reader.dtype)
+    return Array(graph, name, chunks, dtype=reader.dtype, meta=meta)
+
+
+def _blocks_in(task: Any) -> list[_Block]:
+    """The blocks of cubes that a task of dask reads, however it was fused."""
+    found = []
+    stack = [task]
+    while stack:
+        part = stack.pop()
+        if isinstance(part, _Block):
+            found.append(part)
+        elif isinstance(part, dict):
+            stack.extend(part.values())
+        elif isinstance(part, (tuple, list)):
+            stack.extend(part)
+        elif type(part).__module__ == "dask._task_spec":  # the tasks of dask 2024.12 and later
+            value = getattr(part, "value", None)
+            if isinstance(value, _Block):  # else data, which can be large
+                found.append(value)
+            stack.extend(getattr(part, "args", ()))
+            stack.extend((getattr(part, "kwargs", None) or {}).values())
+    return found
+
+
+def _windows_of(tasks: Iterable[list[_Block]]) -> dict[Any, tuple[Any, int, Callable[[], Any]]]:
+    """What to fetch for the blocks of these tasks, in order, by `_ahead_key`."""
+    windows = {}
+    for block in itertools.chain.from_iterable(tasks):
+        window = None if block.reader.merged else block.reader._to_fetch(block.at)
+        if window is not None:
+            windows[window[0]] = window
+    return windows
+
+
+def _expect_reads(dsk: Any, state: Any) -> None:
+    """Lists the windows a computation will read, in order: dask calls it before the first task.
+
+    They are fetched from the first read on (`_begin_plans`): never, when other processes read.
+    """
+    if not _READERS or sys.platform == "emscripten":
+        return
+    if _terrio._scoped_thread_limit() is not None or _terrio.max_threads() is not None:
+        return  # many files are fetched at once
+    # It rests on what dask keeps in `state`. Failing that, the reads are only slower.
+    with contextlib.suppress(Exception):
+        blocks = {key: found for key, task in dsk.items() if (found := _blocks_in(task))}
+        if not blocks:
+            return
+        # dask runs the last task of `ready`, then puts there those that only waited for it.
+        ready = list(state["ready"])
+        waiting = {key: len(needs) for key, needs in state["waiting"].items()}
+        order = []
+        while ready:
+            key = ready.pop()
+            if key in blocks:
+                order.append(blocks[key])
+            for after in state["dependents"][key]:
+                waiting[after] -= 1
+                if not waiting[after]:
+                    ready.append(after)
+        if windows := _windows_of(order):
+            with _PLANS_LOCK:
+                _EXPECTED[id(state)] = windows
+
+
+def _begin_plans(key: Any) -> None:
+    """Has the windows of the computations that expect this one fetched ahead."""
+    if not _EXPECTED:
+        return
+    with _PLANS_LOCK:
+        for owner in [owner for owner, windows in _EXPECTED.items() if key in windows]:
+            windows = _EXPECTED[owner]
+            _BEGUN[owner] = list(windows)
+            _AHEAD.plan(windows.values(), owner=owner)
+            del _EXPECTED[owner]  # last: until then the other reads wait for the lock
+
+
+def _forget_reads(dsk: Any, state: Any, failed: bool) -> None:
+    """Lets go of what a computation did not read: dask calls it at its end."""
+    with _PLANS_LOCK:
+        _EXPECTED.pop(id(state), None)
+        if begun := _BEGUN.pop(id(state), None):
+            _AHEAD.forget(begun, owner=id(state))
+
+
+def _follow_computations() -> None:
+    """Has dask tell of each computation of this process. Again does nothing."""
+    from dask.callbacks import Callback
+
+    Callback.active.add((None, _expect_reads, None, None, _forget_reads))
 
 
 class _NotRun(Exception):
@@ -812,37 +942,19 @@ def _plan_reads(arrays: Iterable[Any], owner: Any = None) -> list[Any]:
     import dask.local
     import dask.threaded
     from dask.base import get_scheduler
-    from dask.core import flatten
-    from dask.highlevelgraph import HighLevelGraph
     from dask.order import order
 
-    if sys.platform == "emscripten":  # no thread to fetch with
+    if not _READERS or sys.platform == "emscripten":  # no thread to fetch with
         return []
     arrays = [a for a in arrays if dask.is_dask_collection(a)]
-    layers = {name for a in arrays for name in getattr(a.__dask_graph__(), "layers", ())}
-    if not any(str(name).startswith("open_stac-") for name in layers):
+    if not arrays:
         return []
     # A process or a cluster reads elsewhere.
     if get_scheduler(collections=arrays) not in (dask.threaded.get, dask.local.get_sync):
         return []
-    keys = list(flatten([a.__dask_keys__() for a in arrays]))
-    graph = HighLevelGraph.merge(*(a.__dask_graph__() for a in arrays))
-    needs = graph.cull(set(keys)).get_all_dependencies()
-    rank = order(_scheduled_graph(arrays))  # as the scheduler does
-    windows = {}
-    seen = set()
-    for output in sorted(keys, key=lambda key: rank.get(key, len(rank))):
-        stack = [output]
-        while stack:
-            key = stack.pop()
-            if key in seen:
-                continue
-            seen.add(key)
-            stack += sorted(needs[key], key=lambda dep: rank.get(dep, len(rank)), reverse=True)
-            reader = _READERS.get(key[0]) if isinstance(key, tuple) else None
-            window = None if reader is None or reader.merged else reader._to_fetch(key[1:])
-            if window is not None:
-                windows[window[0]] = window
+    graph = _scheduled_graph(arrays)
+    rank = order(graph)
+    windows = _windows_of(_blocks_in(graph[key]) for key in sorted(graph, key=rank.__getitem__))
     _AHEAD.plan(windows.values(), owner=owner)
     return list(windows)
 
@@ -1679,7 +1791,7 @@ def open_stac(
     """
     if chunks in (None, 0):  # False too
         raise ValueError("open_stac is lazy and needs chunks (dask)")
-    import dask.array  # before any file is opened
+    import dask.array  # noqa: F401 (before any file is opened)
     from dask.base import tokenize
 
     masked = masked or mask_and_scale
@@ -1998,15 +2110,10 @@ def open_stac(
             repeats,
             norm,
         )
-        array = dask.array.map_blocks(  # type: ignore[no-untyped-call]
-            reader,
-            chunks=norm,
-            dtype=out_dtype,
-            meta=np.empty((0, 0, 0), out_dtype),
-            name=f"open_stac-{name}-{token}",
-        )
+        array = _cube_array(reader, f"open_stac-{name}-{token}", norm)
         if any(_is_remote(part[0].path) for part in parts):
-            _READERS[array.name] = reader
+            _READERS.add(reader)
+            _follow_computations()
         attrs: dict[str, Any] = {}
         if nodata0 is not None and not masked:
             attrs["_FillValue"] = dtype.type(nodata0)
