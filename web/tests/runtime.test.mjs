@@ -321,6 +321,24 @@ test("appending to a vector tile archive keeps its other layers", { skip: !modul
   assert.match(info.stdout, /Layer: parks/);
 });
 
+test("a GeoTIFF is changed in place", { skip: !module && "set TERRIO_WASM" }, () => {
+  const root = new MemDir();
+  root.entries.set("in.tif", new MemFile(new Uint8Array(readFileSync(fixture))));
+  const run = (...args) => {
+    const { code, stdout, stderr } = terrio(root, ...args);
+    assert.equal(code, 0, `${args.join(" ")}: ${stderr}`);
+    return stdout;
+  };
+  run("overviews", "in.tif", "2");
+  run("edit-raster", "in.tif", "--nodata", "5");
+  assert.match(run("info", "in.tif"), /nodata.*5/i);
+  run("calc", "-A", "in.tif", "--calc", "A+7", "other.tif");
+  run("update-raster", "other.tif", "in.tif");
+  assert.match(run("xyz", "in.tif"), /^500\S* -500\S* 7$/m);
+  root.entries.delete("other.tif");
+  assert.deepEqual([...root.entries.keys()], ["in.tif"], "temporary files left");
+});
+
 test("sidecars of a URL with a query are not asked for", () => {
   const url = "https://example.com/a.tif?X-Amz-Signature=abc";
   const log = serve({ [url]: big });
