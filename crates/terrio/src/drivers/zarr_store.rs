@@ -19,7 +19,7 @@ enum Backend {
     /// Objects fetched by the caller (terrio-js, with `fetch`): see [`crate::sparse::SparseObjects`].
     Sparse(Arc<crate::sparse::SparseObjects>),
     /// The nodes and chunks of an Icechunk repository: see [`super::icechunk`].
-    Icechunk(super::icechunk::Repository),
+    Icechunk(Box<super::icechunk::Repository>),
     #[cfg(remote)]
     Remote {
         base: RemoteBase,
@@ -550,7 +550,7 @@ impl Node {
     /// when they are not a repository's.
     fn icechunk(files: Store, name: String, key: String, revision: Revision) -> Result<Option<Node>> {
         let Some((repository, documents)) = super::icechunk::Repository::open(files, revision)? else { return Ok(None) };
-        let mut store = Store::new(Backend::Icechunk(repository), name);
+        let mut store = Store::new(Backend::Icechunk(Box::new(repository)), name);
         store.consolidated = Some(documents);
         store.v3 = true;
         Ok(Some(Node { store: Arc::new(store), key }))
