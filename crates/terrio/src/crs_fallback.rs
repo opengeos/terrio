@@ -36,11 +36,20 @@ pub(crate) fn wkt_epsg(wkt: &str, strict: bool) -> Option<u32> {
 }
 
 /// The EPSG code a layer's WKT is written with when it has none of its own (see
-/// `drivers::vector::trusted_epsg`): wbprojection's registry match, or terrio-crs's. A compound
-/// CRS without a code of its own gives its horizontal CRS's, as wbprojection matches it.
+/// `drivers::vector::trusted_epsg`): the one the WKT declares for itself, or terrio-crs's match
+/// without the `crs-fallback` feature. A compound CRS without a code of its own gives its
+/// horizontal CRS's.
 pub(crate) fn registry_epsg(wkt: &str) -> Option<u32> {
     #[cfg(feature = "crs-fallback")]
-    return wbprojection::epsg::epsg_from_wkt(wkt);
+    {
+        // A reference such as `EPSG:4326`, not a definition.
+        if !wkt.contains(['[', '(']) {
+            return wbprojection::epsg::epsg_from_wkt(wkt);
+        }
+        // Not wbprojection's code of a definition: the last one of the text, which in WKT 2 can be a
+        // parameter's (8807, "False northing", is also a CRS in Alaska).
+        terrio_crs::declared_epsg(wkt).or_else(|| compound_horizontal(wkt).and_then(terrio_crs::declared_epsg))
+    }
     #[cfg(not(feature = "crs-fallback"))]
     return terrio_crs::identify_epsg(wkt).or_else(|| compound_horizontal(wkt).and_then(terrio_crs::identify_epsg));
 }
@@ -119,6 +128,29 @@ mod tests {
             }
         }
         assert!(wkts.is_empty() && codes.is_empty(), "{} WKTs: {wkts:?}; {} codes: {codes:?}", wkts.len(), codes.len());
+    }
+
+    /// A layer's code is one its CRS declares, not one of its datum, units, method or parameters.
+    #[test]
+    fn a_nested_code_is_not_the_crs_code() {
+        let utm = |northing: u32, id: &str| {
+            format!(
+                r#"PROJCRS["x",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563]],ID["EPSG",4326]],CONVERSION["c",METHOD["Transverse Mercator",ID["EPSG",9807]],PARAMETER["Latitude of natural origin",0,ID["EPSG",8801]],PARAMETER["Longitude of natural origin",3,ID["EPSG",8802]],PARAMETER["Scale factor at natural origin",0.9996,ID["EPSG",8805]],PARAMETER["False easting",500000,ID["EPSG",8806]],PARAMETER["False northing",{northing},ID["EPSG",8807]]],CS[Cartesian,2],AXIS["(E)",east],AXIS["(N)",north],LENGTHUNIT["metre",1]{id}]"#
+            )
+        };
+        let vertical =
+            r#"VERTCRS["NAP height",VDATUM["Normaal Amsterdams Peil"],CS[vertical,1],AXIS["up",up],LENGTHUNIT["metre",1],ID["EPSG",5709]]"#;
+        let own = r#",ID["EPSG",32631]"#;
+        let written = |wkt: String| {
+            let mut layer = crate::vector::Layer::new("layer");
+            layer.set_crs_wkt(Some(wkt));
+            crate::drivers::vector::trusted_epsg(&layer)
+        };
+        assert_eq!(written(utm(7, "")), None);
+        assert_eq!(written(utm(0, own)), Some(32631));
+        // A compound CRS without a code: its horizontal CRS's, never a parameter's or the vertical one's.
+        assert_eq!(written(format!(r#"COMPOUNDCRS["c",{},{vertical}]"#, utm(0, own))), Some(32631));
+        assert_eq!(written(format!(r#"COMPOUNDCRS["c",{},{vertical}]"#, utm(7, ""))), None);
     }
 
     #[test]

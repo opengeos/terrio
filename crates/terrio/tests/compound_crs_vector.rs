@@ -40,3 +40,40 @@ fn a_converted_layer_keeps_its_compound_crs() {
         }
     }
 }
+
+/// The WKT 2 pyproj 3.8.0 gives a Transverse Mercator without an EPSG code. Its last identifier,
+/// 8807, is the parameter "False northing", and also the code of a CRS in Alaska.
+const CUSTOM_WKT2: &str = r#"PROJCRS["custom TM",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1,ID["EPSG",9001]]]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]]],CONVERSION["unnamed",METHOD["Transverse Mercator",ID["EPSG",9807]],PARAMETER["Latitude of natural origin",0,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8801]],PARAMETER["Longitude of natural origin",-93.5,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8802]],PARAMETER["Scale factor at natural origin",1,SCALEUNIT["unity",1],ID["EPSG",8805]],PARAMETER["False easting",0,LENGTHUNIT["metre",1],ID["EPSG",8806]],PARAMETER["False northing",0,LENGTHUNIT["metre",1],ID["EPSG",8807]]],CS[Cartesian,2],AXIS["(E)",east,ORDER[1],LENGTHUNIT["metre",1]],AXIS["(N)",north,ORDER[2],LENGTHUNIT["metre",1]]]"#;
+
+#[test]
+fn a_parameter_code_is_not_the_crs_of_a_written_layer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut layer = Layer::new("points");
+    layer.add_feature(Some(Geometry::Point(Coord { x: 12_000.0, y: 34_000.0, z: None, m: None })), &[]).unwrap();
+    // Without a code of its own, then with one.
+    let named = [
+        ("custom TM", "WGS 84 / UTM zone 31N"),
+        ("-93.5", "3"),
+        (r#"origin",1,"#, r#"origin",0.9996,"#),
+        (r#"easting",0,"#, r#"easting",500000,"#),
+        (r#"["metre",1]]]"#, r#"["metre",1]],ID["EPSG",32631]]"#),
+    ]
+    .iter()
+    .fold(CUSTOM_WKT2.to_string(), |wkt, (from, to)| wkt.replace(from, to));
+    for (wkt, code) in [(CUSTOM_WKT2, None), (named.as_str(), Some(32631))] {
+        layer.set_crs_wkt(Some(wkt.to_string()));
+        for ext in ["gpkg", "fgb", "parquet", "shp", "geojson", "gml"] {
+            let out = dir.path().join(format!("{}.{ext}", code.unwrap_or(0))).to_str().unwrap().to_string();
+            if code.is_none() && matches!(ext, "geojson" | "gml") {
+                // These formats hold a name only: refused, not written as another CRS.
+                let refused = terrio::write_vector(std::slice::from_ref(&layer), &out, &Default::default());
+                assert!(matches!(refused, Err(terrio::Error::Unsupported(_))), "{ext}: {refused:?}");
+                continue;
+            }
+            write(&layer, &out);
+            let back = read(&out);
+            assert_eq!(back.crs_epsg(), code, "{ext}");
+            assert!(code.is_some() || back.crs_wkt().is_some_and(|w| w.contains("custom")), "{ext}: {:?}", back.crs_wkt());
+        }
+    }
+}
