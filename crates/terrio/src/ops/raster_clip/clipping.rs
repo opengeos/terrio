@@ -68,8 +68,9 @@ pub fn clip(ds: &RasterDataset, o: &RasterClipOptions) -> Result<RasterDataset> 
 ///
 /// A rectangle clip returns the mask of the result's grid (255 valid, 0 invalid, row by row;
 /// pixels outside the source, when `allow_outside` pads, are 0), or `None` when the source has
-/// none. A polygon or `add_alpha` clip applies the mask as `gdalwarp` does: masked source pixels
-/// become nodata, or alpha 0, and the mask returned is `None`.
+/// none. A polygon or `add_alpha` clip applies the mask, as `terrio warp` does (GDAL 3.13.3's warp
+/// ignores it when a cutline is set): masked source pixels become nodata, or alpha 0, and the mask
+/// returned is `None`.
 ///
 /// # Errors
 ///

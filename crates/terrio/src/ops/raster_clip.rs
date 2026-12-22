@@ -661,6 +661,7 @@ mod tests {
                 assert!(hidden > 0, "the mask hides some pixels the polygon keeps");
             }
         }
+
         /// A warp that splits its output into chunks reads the masked window in parts.
         #[test]
         fn a_masked_window_warped_in_chunks_equals_one_warp() {
