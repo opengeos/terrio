@@ -2064,7 +2064,7 @@ pub(crate) fn prj_wkt(layer: &Layer) -> Option<String> {
     let wkt = super::output_wkt(layer)?;
     let wkt = crate::crs_fallback::compound_horizontal(&wkt).map(str::to_string).unwrap_or(wkt);
     let root = wkt.trim_start().split(['[', '(']).next().unwrap_or_default().trim_end().to_ascii_uppercase();
-    if !["PROJCRS", "PROJECTEDCRS", "GEOGCRS", "GEOGRAPHICCRS", "GEODCRS", "GEODETICCRS"].contains(&root.as_str()) {
+    if !["PROJCRS", "PROJECTEDCRS", "GEOGCRS", "GEOGRAPHICCRS", "GEODCRS", "GEODETICCRS", "BOUNDCRS"].contains(&root.as_str()) {
         return Some(wkt);
     }
     let Some(wkt1) = crate::crs::SpatialRef::parse_literal(&wkt).ok().and_then(|crs| crs.to_wkt1_strict()) else { return Some(wkt) };
@@ -2076,7 +2076,8 @@ pub(crate) fn prj_wkt(layer: &Layer) -> Option<String> {
     Some(named.unwrap_or(wkt1))
 }
 
-/// The name of a WKT's root node as it is written: with its quotes, a quote in it doubled.
+/// The first name in a WKT, its root's (a bound CRS's source CRS's), as it is written: with its
+/// quotes, a quote in it doubled.
 fn root_name(wkt: &str) -> Option<&str> {
     let start = wkt.find('"')?;
     let mut end = start + 1;

@@ -21,16 +21,17 @@ pub(crate) fn knows_epsg(code: u32) -> bool {
 /// `crs-fallback`, wbprojection's match by parameters when no node has an EPSG identifier, which
 /// rejects a match several codes share; without it, no code.
 pub(crate) fn wkt_epsg(wkt: &str, strict: bool) -> Option<u32> {
-    // The code the WKT declares, or its horizontal CRS's for a compound CRS without one; else
-    // wbprojection's match by parameters, or terrio-crs's. wbprojection's own search for a code
-    // takes the last EPSG identifier in the text, whatever node holds it, and EPSG numbers
-    // parameters apart from CRSs: 8807 is "False northing", and NAD83 / Alaska zone 5 + NAVD88
-    // height.
+    // The code the WKT declares, or for a compound CRS without one, the code of the registered compound
+    // CRS of its two parts, or else its horizontal CRS's; else wbprojection's match by parameters, or
+    // terrio-crs's. wbprojection's own search for a code takes the last EPSG identifier in the
+    // text, whatever node holds it, and EPSG numbers parameters apart from CRSs: 8807 is "False
+    // northing", and NAD83 / Alaska zone 5 + NAVD88 height.
     #[cfg(feature = "crs-fallback")]
     {
         let policy = if strict { wbprojection::EpsgIdentifyPolicy::Strict } else { wbprojection::EpsgIdentifyPolicy::Lenient };
         let declared = |w: &str| terrio_crs::declared_epsg(w).filter(|c| terrio_crs::identify_epsg(w).is_none_or(|own| own == *c));
-        declared(wkt).or_else(|| compound_horizontal(wkt).and_then(declared)).or_else(|| {
+        let compound = |horizontal: &str| terrio_crs::identify_epsg(wkt).or_else(|| declared(horizontal));
+        declared(wkt).or_else(|| compound_horizontal(wkt).and_then(compound)).or_else(|| {
             let report = wbprojection::identify_epsg_from_wkt_report(wkt, policy)?;
             match report.used_embedded_epsg {
                 true if strict => None,
@@ -168,6 +169,19 @@ mod tests {
         assert_eq!(codes(&utm("-93", r#",ID["EPSG",32615]"#)), (Some(32615), Some(32615)));
         // A declared code whose CRS is not the content (UTM zone 16N) does not count.
         assert_eq!(codes(&utm("-93", r#",ID["EPSG",32616]"#)), (Some(32615), None));
+    }
+
+    /// British National Grid + ODN height without its own code is EPSG:7405, not EPSG:27700; with a
+    /// height no registered compound CRS has, the horizontal CRS's code is left.
+    #[cfg(feature = "crs-fallback")]
+    #[test]
+    fn a_compound_crs_without_a_code_is_the_registered_one_of_its_parts() {
+        let part = |code| SpatialRef::from_epsg(code).unwrap().to_wkt().unwrap();
+        let compound = |vertical| format!(r#"COMPD_CS["unnamed",{},{}]"#, part(27700), part(vertical));
+        for strict in [false, true] {
+            assert_eq!(wkt_epsg(&compound(5701), strict), Some(7405));
+            assert_eq!(wkt_epsg(&compound(5703), strict), Some(27700));
+        }
     }
 
     /// Without the CRS fallback, WKT is identified by terrio's EPSG registry and PROJ strings are
