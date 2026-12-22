@@ -4,9 +4,9 @@ Both programs clip the same inputs. For each case the output size, geotransform,
 nodata, mask flags and masks, and every pixel must be identical. Cases where both programs refuse are
 expected rejections. Three known differences are reported as "not compared" with their counted pixels:
 the all-touched mask on a polygon edge through pixel corners, the cutline that terrio does not densify
-before reprojecting it, and the dataset mask of a source clipped by a polygon: GDAL's cutline warp with
-CUTLINE_ALL_TOUCHED=YES, which `gdal raster clip` uses, ignores it (the hidden pixels keep their values and read as valid), terrio applies it as `terrio warp` does, so the
-differing pixels are checked to be empty in terrio. A bbox clip keeps the window's mask and is compared exactly.
+before reprojecting it, and the dataset mask of a source clipped by a polygon: GDAL's warp ignores
+a dataset mask whenever a cutline is set (the hidden pixels keep their values and read as valid);
+terrio applies it as `terrio warp` does, so the differing pixels are checked to be empty in terrio. A bbox clip keeps the window's mask and is compared exactly.
 
 Inputs: usgs_dem.tif and TN_Counties.geojson from DATA, plus synthetic rasters and templates written to a
 temporary directory.
@@ -120,7 +120,7 @@ def compare(ref, out, known=None, src=None):
                                     f"(GDAL 3.13.3 GDALWARP_DENSIFY_CUTLINE=YES, gdalwarp_lib.cpp:5289-5345); "
                                     f"{pixels} of {g['data'].size} pixels differ, {masks} mask values differ")
         if known == 'mask' and not flags:
-            # GDAL's all-touched cutline warp ignores a dataset mask; terrio applies it, as `terrio warp` does.
+            # GDAL's warp ignores a dataset mask when a cutline is set; terrio applies it, as `terrio warp` does.
             # Only pixels the source's mask marks invalid may differ (pixel values and mask values, every
             # band), and terrio's result must be empty there (alpha 0, else nodata or 0).
             sm = read(src)
@@ -139,7 +139,7 @@ def compare(ref, out, known=None, src=None):
             if int(((g['data'] != t['data']).any(axis=0) & ~empty).sum()):
                 return 'differs', 'pixels differ where terrio is not empty; ' + detail
             return 'not compared', (f"known difference: terrio applies the source's dataset mask to a polygon clip and "
-                                    f"GDAL's all-touched cutline warp ignores it; {pixels} of {g['data'].size} pixels differ, "
+                                    f"GDAL's cutline warp ignores it; {pixels} of {g['data'].size} pixels differ, "
                                     f"all at source-masked pixels and empty in terrio, {masks} mask values differ")
         if known == 'corner' and not flags and pixels <= 1:
 
