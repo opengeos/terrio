@@ -876,37 +876,26 @@ pub fn update(src: &[Layer], output: &str, o: &UpdateOptions) -> Result<UpdateCo
             ge::update_features(d, &name, source, &o.key, mode)
         });
     }
-    // A link is followed once: the new files go beside its target. A shapefile is read from there
-    // too: when only its .shp is a link, the other parts sit beside the target.
+    // A link is followed once: the new files go beside its target. A shapefile whose .shp alone is a
+    // link has its other parts there too.
     let target = std::fs::canonicalize(output)?;
     let target = target.to_string_lossy();
-    let shapefile = VectorDriver::for_extension(output) == Some(VectorDriver::Shapefile);
-    if shapefile {
-        // Parts of the link that are not the target's would keep the old attributes.
-        for extension in ["shx", "dbf"] {
-            let part = std::path::Path::new(output).with_extension(extension);
-            let beside = std::path::Path::new(&*target).with_extension(extension);
-            if part.exists() && std::fs::canonicalize(&part)? != std::fs::canonicalize(&beside).unwrap_or(beside) {
-                return Err(Error::Unsupported(format!(
-                    "'{output}' links to '{target}', but '{}' is not beside it: update the files themselves, or a copy",
-                    part.display()
-                )));
-            }
-        }
-    }
-    let ds = crate::open_vector(if shapefile { &target } else { output }, &Default::default())?;
+    let main_alone = VectorDriver::for_extension(output) == Some(VectorDriver::Shapefile)
+        && !std::path::Path::new(output).with_extension("dbf").exists();
+    let ds = crate::open_vector(if main_alone { &target } else { output }, &Default::default())?;
     let driver = ds.driver;
     let mut layers = ds.into_resolved_layers();
     let counts = update_layers(&mut layers, src, o)?;
-    replace_dataset(&layers, &target, &crate::VectorWriteOptions { driver: Some(driver), ..Default::default() })?;
+    replace_dataset(&layers, &target, output, &crate::VectorWriteOptions { driver: Some(driver), ..Default::default() })?;
     Ok(counts)
 }
 
 /// Stages a replacement beside the original, then renames its files into place, each over the
-/// one of the same name (a shapefile's parts too), with its permissions. `path` is not a link.
+/// one of the same name (a shapefile's parts too), with its permissions. `path` is not a link;
+/// `name`, the path given, may be one to it.
 /// Multi-file formats are not atomic across sidecars; an error can leave a partial replacement.
 #[cfg(not(target_family = "wasm"))]
-fn replace_dataset(layers: &[Layer], path: &str, write: &crate::VectorWriteOptions) -> Result<()> {
+fn replace_dataset(layers: &[Layer], path: &str, name: &str, write: &crate::VectorWriteOptions) -> Result<()> {
     let p = std::path::Path::new(path);
     if std::fs::metadata(p)?.permissions().readonly() {
         return Err(Error::Unsupported(format!("'{path}' is read-only")));
@@ -920,6 +909,20 @@ fn replace_dataset(layers: &[Layer], path: &str, write: &crate::VectorWriteOptio
         crate::write_vector(layers, &target.to_string_lossy(), write)?;
         let staged: std::collections::HashSet<_> =
             std::fs::read_dir(tmp)?.map(|entry| entry.map(|entry| entry.file_name())).collect::<std::io::Result<_>>()?;
+        // A part beside the link that is not the target's would stay old, and be read with the new ones.
+        for part in &staged {
+            let new = parent.join(part);
+            let beside = std::path::Path::new(name).with_extension(new.extension().unwrap_or_default());
+            if part != file && beside.exists() && std::fs::canonicalize(&beside)? != std::fs::canonicalize(&new).unwrap_or(new) {
+                return Err(Error::Unsupported(format!(
+                    "'{name}' links to '{path}', but '{}' is not beside it: update the files themselves, or a copy",
+                    beside.display()
+                )));
+            }
+        }
+        if !staged.contains(file) {
+            return Err(Error::Unsupported(format!("'{name}' links to '{path}', a name its format is not written under")));
+        }
         // Each new file has the permissions of the one it replaces; a new part, those of the main file.
         let main = std::fs::metadata(p)?.permissions();
         for e in std::fs::read_dir(tmp)? {
@@ -947,7 +950,7 @@ fn replace_dataset(layers: &[Layer], path: &str, write: &crate::VectorWriteOptio
 }
 
 #[cfg(target_family = "wasm")]
-fn replace_dataset(_layers: &[Layer], _path: &str, _write: &crate::VectorWriteOptions) -> Result<()> {
+fn replace_dataset(_layers: &[Layer], _path: &str, _name: &str, _write: &crate::VectorWriteOptions) -> Result<()> {
     Err(Error::Unsupported("file updates are unavailable in WebAssembly; use update_layers".into()))
 }
 
@@ -1018,44 +1021,59 @@ mod tests {
         for extension in ["qix", "sbn", "sbx", "prj"] {
             std::fs::write(path.with_extension(extension), b"stale").unwrap();
         }
-        replace_dataset(&[layer], path.to_str().unwrap(), &write).unwrap();
+        replace_dataset(&[layer], path.to_str().unwrap(), path.to_str().unwrap(), &write).unwrap();
         for extension in ["qix", "sbn", "sbx", "prj"] {
             assert!(!path.with_extension(extension).exists(), "{extension}");
         }
         assert_eq!(crate::open_vector(path.to_str().unwrap(), &Default::default()).unwrap().layers[0].len(), 1);
     }
 
-    /// A shapefile's link whose attributes are not beside its target is refused, every file left as it
-    /// was: the new geometry would be read with the old attributes.
+    /// A link to the main file of a dataset whose other parts are not beside its target is refused,
+    /// every file left as it was: the new part would be read with the old ones.
     #[cfg(all(unix, not(target_family = "wasm")))]
     #[test]
-    fn update_refuses_a_shapefile_link_whose_parts_are_elsewhere() {
+    fn update_refuses_a_link_whose_parts_are_elsewhere() {
         use std::os::unix::fs::symlink;
         let json = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"id":1},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#;
         let layers = [crate::drivers::vector::geojson::parse(json.as_bytes(), "layer").unwrap()];
-        for linked in [true, false] {
+        // The main file, the name of the link's target, and whether the parts beside the link are links.
+        for (extension, target, linked) in [
+            ("shp", "x.shp", true),
+            ("shp", "x.shp", false),
+            ("shp", "x.dat", false),
+            ("tab", "x.tab", true),
+            ("tab", "x.tab", false),
+            ("mif", "x.mif", false),
+            ("gml", "x.gml", false),
+        ] {
+            let case = format!("{extension} -> {target}, parts linked: {linked}");
             let dir = tempfile::tempdir().unwrap();
             let d = dir.path();
-            for folder in ["a", "b", "links"] {
+            for folder in ["main", "parts", "links"] {
                 std::fs::create_dir(d.join(folder)).unwrap();
             }
-            crate::write_vector(&layers, d.join("a/x.shp").to_str().unwrap(), &Default::default()).unwrap();
-            let link = d.join("links/d.shp");
-            for part in ["shp", "shx"] {
-                symlink(d.join("a/x").with_extension(part), link.with_extension(part)).unwrap();
+            crate::write_vector(&layers, d.join("parts/d").with_extension(extension).to_str().unwrap(), &Default::default()).unwrap();
+            let (link, target) = (d.join("links/d").with_extension(extension), d.join("main").join(target));
+            std::fs::rename(d.join("parts/d").with_extension(extension), &target).unwrap();
+            symlink(&target, &link).unwrap();
+            for part in std::fs::read_dir(d.join("parts")).unwrap().map(|e| e.unwrap()) {
+                let beside = d.join("links").join(part.file_name());
+                if linked { symlink(part.path(), beside).unwrap() } else { std::fs::rename(part.path(), beside).unwrap() }
             }
-            // The attributes beside the link are a link to a third folder, or a file.
-            let dbf = if linked { d.join("b/x.dbf") } else { link.with_extension("dbf") };
-            std::fs::rename(d.join("a/x.dbf"), &dbf).unwrap();
-            if linked {
-                symlink(&dbf, link.with_extension("dbf")).unwrap();
-            }
-            let bytes = || (std::fs::read(d.join("a/x.shp")).unwrap(), std::fs::read(&dbf).unwrap());
-            let before = bytes();
+            let files = || {
+                let mut files: Vec<_> = ["main", "parts", "links"]
+                    .iter()
+                    .flat_map(|folder| std::fs::read_dir(d.join(folder)).unwrap().map(|e| e.unwrap().path()))
+                    .map(|path| (std::fs::read(&path).unwrap(), std::fs::symlink_metadata(&path).unwrap().is_symlink(), path))
+                    .collect();
+                files.sort();
+                files
+            };
+            let before = files();
+            assert!(before.len() > 2, "{case}");
             let error = update(&layers, link.to_str().unwrap(), &UpdateOptions::default()).unwrap_err().to_string();
-            assert!(error.contains("d.dbf") && error.contains("is not beside"), "{error}");
-            assert_eq!(bytes(), before);
-            assert!(!d.join("a/x.dbf").exists() && std::fs::symlink_metadata(&link).unwrap().is_symlink());
+            assert!(error.contains("links to") && error.contains("is not beside it"), "{case}: {error}");
+            assert!(files() == before, "{case}: a file changed");
         }
     }
 
