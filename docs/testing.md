@@ -1918,9 +1918,10 @@ The next test compares what it measures with a table in the repository. In `ci.y
 daily (`schedule`) and manual (`workflow_dispatch`) runs, and on a pull request labelled `ci:all`
 or from a `ci-fix/` branch (`ci.yml` has no `labeled` trigger, so adding `ci:all` to an open pull
 request takes effect on the next push or re-run). In `ci-platforms.yml`, it runs on daily and
-manual runs, and on a pull request labelled `ci:all` or from a `ci-fix/` branch that also carries
-`ci:macos` or `ci:windows` (those labels are needed to start platform jobs; `ci:macos` or
-`ci:windows` alone runs with the `pr` profile). Other pull requests and pushes leave it out via
+manual runs, on a pull request labelled `ci:all` (which starts both platform jobs on its own), and
+on a `ci-fix/` branch that also carries `ci:macos` or `ci:windows` (one of those labels is needed
+to start a platform job for `ci-fix/`; `ci:macos` or `ci:windows` alone runs with the `pr`
+profile). Other pull requests and pushes leave it out via
 nextest's `pr` profile (`.config/nextest.toml`). Locally, `cargo test -p terrio` or
 `cargo test -p terrio --test remote_budget` runs it with default features (and `--features remote`
 works too), as long as the `gdal` feature is not enabled (so `--all-features` skips it). A pull
