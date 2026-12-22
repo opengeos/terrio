@@ -17,8 +17,11 @@ measures nothing, so the daily `bench` run takes no longer.
 
 import argparse
 import json
+import math
+import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 SCHEMA = 1
@@ -43,7 +46,10 @@ def _number(value):
     try:
         return int(value)
     except ValueError:
-        return float(value)
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError(f"not a finite number: {value}")
+        return number
 
 
 def parse(text):
@@ -66,15 +72,34 @@ def history(repo, rev, path):
     versions = []
     for line in log.splitlines():
         sha, date, subject = line.split("\t", 2)
-        try:
-            text = git(repo, "show", f"{sha}:{path}")
-        except subprocess.CalledProcessError:
-            continue  # the commit removed the table
+        if not git(repo, "ls-tree", "--name-only", sha, "--", path).strip():
+            if versions and not versions[-1].get("removed"):
+                versions.append({"sha": sha, "date": date, "subject": subject, "columns": [], "rows": {}, "removed": True})
+            continue
+        text = git(repo, "show", f"{sha}:{path}")
         columns, rows = parse(text)
-        if versions and versions[-1]["columns"] == columns and versions[-1]["rows"] == rows:
+        if (
+            versions
+            and not versions[-1].get("removed")
+            and versions[-1]["columns"] == columns
+            and versions[-1]["rows"] == rows
+        ):
             continue
         versions.append({"sha": sha, "date": date, "subject": subject, "columns": columns, "rows": rows})
     return versions
+
+
+def _write_atomic(path, payload):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def main(argv=None):
@@ -87,8 +112,8 @@ def main(argv=None):
         {"id": id_, "title": title, "file": path, "versions": history(args.repo, args.rev, path)}
         for id_, title, path in SUITES
     ]
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps({"schema": SCHEMA, "suites": suites}, indent=1) + "\n", encoding="utf-8")
+    payload = json.dumps({"schema": SCHEMA, "suites": suites}, indent=1, allow_nan=False) + "\n"
+    _write_atomic(args.out, payload)
     return 0
 
 

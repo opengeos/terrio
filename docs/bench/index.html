@@ -328,42 +328,58 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
     box.append(el("h2", null, s.title));
     if (!versions.length) { box.append(el("p", "note", "No table on main yet.")); return box; }
     const last = versions[versions.length - 1], first = versions[0];
-    const cols = last.columns;
-    const smallIdx = cols.indexOf("peak_small_MiB"), largeIdx = cols.indexOf("peak_large_MiB");
-    const growth = smallIdx >= 0 && largeIdx >= 0;
-    const table = el("table"), head = el("tr");
-    head.append(el("th", null, "case"));
-    for (const c of cols) head.append(el("th", null, LABELS[c] || c));
-    if (growth) head.append(el("th", null, "growth"));
-    table.append(head);
-    for (const [name, values] of Object.entries(last.rows)) {
-      const tr = el("tr");
-      tr.append(el("td", null, name));
-      const was = first.rows[name];
-      cols.forEach((c, k) => {
-        const td = el("td", null, fmt(c, values[k]));
-        const j = first.columns.indexOf(c), before = was && j >= 0 ? was[j] : null;
-        if (before != null && values[k] != null && before !== values[k]) {
-          td.className = values[k] < before ? "better" : "worse";
-          td.append(el("span", "was", `was ${fmt(c, before)}`));
+    if (last.removed) {
+      const removed = el("p", "note");
+      removed.append("Table removed on main in ", commit(last), ` (${last.date}).`);
+      box.append(removed);
+    } else {
+      const cols = last.columns;
+      const smallIdx = cols.indexOf("peak_small_MiB"), largeIdx = cols.indexOf("peak_large_MiB");
+      const growth = smallIdx >= 0 && largeIdx >= 0;
+      const table = el("table"), head = el("tr");
+      head.append(el("th", null, "case"));
+      for (const c of cols) head.append(el("th", null, LABELS[c] || c));
+      if (growth) head.append(el("th", null, "growth"));
+      table.append(head);
+      for (const [name, values] of Object.entries(last.rows)) {
+        const tr = el("tr");
+        tr.append(el("td", null, name));
+        const was = first.rows[name];
+        cols.forEach((c, k) => {
+          const td = el("td", null, fmt(c, values[k]));
+          const j = first.columns.indexOf(c), before = was && j >= 0 ? was[j] : null;
+          if (before != null && values[k] != null && before !== values[k]) {
+            td.className = values[k] < before ? "better" : "worse";
+            td.append(el("span", "was", `was ${fmt(c, before)}`));
+          }
+          tr.append(td);
+        });
+        if (growth) {
+          const small = values[smallIdx], large = values[largeIdx];
+          tr.append(el("td", null, small > 0 && large != null ? `×${(large / small).toFixed(1)}` : "–"));
         }
-        tr.append(td);
-      });
-      if (growth) {
-        const small = values[smallIdx], large = values[largeIdx];
-        tr.append(el("td", null, small > 0 && large != null ? `×${(large / small).toFixed(1)}` : "–"));
+        table.append(tr);
       }
-      table.append(tr);
+      box.append(table);
+      const since = el("p", "note");
+      since.append(`${versions.length === 1 ? "One version" : `${versions.length} versions`} since `, commit(first),
+        ` (${first.date}); colours and “was” compare with that first version. Lower is better.`);
+      box.append(since);
     }
-    box.append(table);
-    const since = el("p", "note");
-    since.append(`${versions.length === 1 ? "One version" : `${versions.length} versions`} since `, commit(first),
-      ` (${first.date}); colours and “was” compare with that first version. Lower is better.`);
-    box.append(since);
     if (versions.length > 1) {
       const list = el("ul");
       for (let i = versions.length - 1; i > 0; i--) {
         const v = versions[i], p = versions[i - 1], li = el("li");
+        if (v.removed) {
+          li.append(`${v.date} `, commit(v), ` ${v.subject}: removed table`);
+          list.append(li);
+          continue;
+        }
+        if (p.removed) {
+          li.append(`${v.date} `, commit(v), ` ${v.subject}: restored table`);
+          list.append(li);
+          continue;
+        }
         // Cases whose shared columns changed, and the cases or columns this version added or removed.
         const same = (n) => p.columns.every((c, k) => v.columns.indexOf(c) < 0 || p.rows[n][k] === v.rows[n][v.columns.indexOf(c)]);
         const addedCases = Object.keys(v.rows).filter((n) => !(n in p.rows));

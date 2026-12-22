@@ -6,6 +6,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import bench_suites as bs
 
@@ -63,6 +65,31 @@ def test_parse_handles_integers_floats_and_scientific_notation():
     assert columns == ["requests", "bytes", "peak_small_MiB"]
     assert rows == {"cog": [2, 1_000_000.0, 8.5]}
     assert isinstance(rows["cog"][0], int)
+
+
+@pytest.mark.parametrize("bad", ["nan", "inf", "-inf"])
+def test_parse_rejects_non_finite_numbers(bad):
+    with pytest.raises(ValueError, match="not a finite number"):
+        bs.parse(f"# case requests: note\ncog {bad}\n")
+
+
+def test_table_deletion_and_identical_restoration_are_recorded(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    table = "# case requests bytes: written by the test\ncog 2 100\n"
+    added = commit(repo, {REMOTE: table}, "add table")
+    # Comment-only edit should still be suppressed.
+    commit(repo, {REMOTE: "# case requests bytes: updated comment\ncog 2 100\n"}, "comment only")
+    git(repo, "rm", "-q", REMOTE)
+    git(repo, "commit", "-q", "-m", "remove table")
+    removed = git(repo, "rev-parse", "HEAD")
+    restored = commit(repo, {REMOTE: table}, "restore table")
+
+    versions = bs.history(repo, "main", REMOTE)
+    assert [v["sha"] for v in versions] == [added, removed, restored]
+    assert versions[1]["removed"] is True and versions[1]["columns"] == [] and versions[1]["rows"] == {}
+    assert "removed" not in versions[2] and versions[2]["rows"] == {"cog": [2, 100]}
 
 
 def test_the_history_job_writes_main_s_tables_and_goes_on_when_it_fails():
