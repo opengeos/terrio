@@ -1,0 +1,6 @@
+# case peak_small_MiB peak_large_MiB: written by tests/memory_scaling.rs
+warp 16.4 187.8
+zarr 4.8 70.4
+polygonize 7.7 122.3
+geojson_to_fgb 4.4 40.2
+zarr_to_cog 15.4 149.2

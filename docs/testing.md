@@ -1895,18 +1895,18 @@ state. The general `scripts/perf_matrix.py` threaded read cases compare the defa
 
 ## Exact tables, checked daily
 
-The next test compares what it measures with a table in the repository. In `ci.yml`, it runs on
+The next two tests compare what they measure with a table in the repository. In `ci.yml`, they run on
 daily (`schedule`) and manual (`workflow_dispatch`) runs, and on a pull request labelled `ci:all`
 or from a `ci-fix/` branch (`ci.yml` has no `labeled` trigger, so adding `ci:all` to an open pull
-request takes effect on the next push or re-run). In `ci-platforms.yml`, it runs on daily and
+request takes effect on the next push or re-run). In `ci-platforms.yml`, they run on daily and
 manual runs, and on a pull request labelled `ci:all` or from a `ci-fix/` branch that also carries
 `ci:macos` or `ci:windows` (those labels are needed to start platform jobs; `ci:macos` or
-`ci:windows` alone runs with the `pr` profile). Other pull requests and pushes leave it out via
-nextest's `pr` profile (`.config/nextest.toml`). Locally, `cargo test -p terrio` or
-`cargo test -p terrio --test remote_budget` runs it with default features (and `--features remote`
-works too), as long as the `gdal` feature is not enabled (so `--all-features` skips it). A pull
-request that changes a value should write its table again on Linux with the command below;
-otherwise the next daily run fails on it.
+`ci:windows` alone runs with the `pr` profile). Other pull requests and pushes leave them out via
+nextest's `pr` profile (`.config/nextest.toml`). Locally, `cargo test -p terrio --test remote_budget`
+and `cargo test -p terrio-cli --test memory_scaling` run them with default features, as does a plain
+`cargo test` of each crate, as long as the `gdal` feature is not enabled (so `--all-features` skips
+them). A pull request that changes a value should write its table again on Linux with the commands
+below; otherwise the next daily run fails on it.
 
 ## Requests and bytes of remote reads
 
@@ -1929,6 +1929,21 @@ cannot overwrite the Linux baseline):
 ```sh
 TERRIO_UPDATE_REMOTE_BUDGET=1 cargo test -p terrio --features remote --test remote_budget
 ```
+
+## Peak memory at two sizes
+
+`crates/terrio-cli/tests/memory_scaling.rs` runs commands (warp, Zarr, polygonize, GeoJSON to
+FlatGeobuf, Zarr to COG) in its process on inputs of 1,024 and 4,096 pixels on a side, and
+compares the peak heap of each with the table in `crates/terrio-cli/tests/data/memory_scaling.txt`.
+The peak counts every thread, with one worker thread and a 4 MiB block cache. A peak that moves by
+more than 5% and 0.25 MiB fails the test; a pull request that changes one writes the table again:
+
+```sh
+TERRIO_UPDATE_MEMORY_SCALING=1 cargo test -p terrio-cli --test memory_scaling
+```
+
+The two sizes show how a command's memory grows: one that holds its input grows 16 times, one that
+works piece by piece would keep about the same peak. All five grow today, between 9 and 16 times.
 
 ## Benchmark harness regressions
 

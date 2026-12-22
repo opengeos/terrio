@@ -23,7 +23,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # As in ci.yml: the exact table of remote reads runs in daily and manual runs, and in a
+  # As in ci.yml: the exact tables of remote reads and memory run in daily and manual runs, and in a
   # `ci:all` pull request or a `ci-fix/` branch whose platform label (`ci:macos` / `ci:windows`)
   # starts a runner.
   NEXTEST_PROFILE: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'ci-fix/') || contains(github.event.pull_request.labels.*.name, 'ci:all')) && 'default' || 'pr' }}
