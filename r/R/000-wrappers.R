@@ -190,18 +190,18 @@ NULL
 }
 
 
-`tr_zonal_impl` <- function(`r`, `zones`, `stats`, `fractional`, `all_touched`) {
+`tr_zonal_impl` <- function(`r`, `zones`, `stats`, `fractional`, `all_touched`, `use_bit64`) {
   `r` <- .savvy_extract_ptr(`r`, "terrio::TrRast")
   `zones` <- .savvy_extract_ptr(`zones`, "terrio::TrVect")
-  .Call(savvy_tr_zonal_impl__impl, `r`, `zones`, `stats`, `fractional`, `all_touched`)
+  .Call(savvy_tr_zonal_impl__impl, `r`, `zones`, `stats`, `fractional`, `all_touched`, `use_bit64`)
 }
 
 
-`tr_zonal_weighted_impl` <- function(`r`, `zones`, `weights`, `stats`, `fractional`, `all_touched`) {
+`tr_zonal_weighted_impl` <- function(`r`, `zones`, `weights`, `stats`, `fractional`, `all_touched`, `use_bit64`) {
   `r` <- .savvy_extract_ptr(`r`, "terrio::TrRast")
   `zones` <- .savvy_extract_ptr(`zones`, "terrio::TrVect")
   `weights` <- .savvy_extract_ptr(`weights`, "terrio::TrRast")
-  .Call(savvy_tr_zonal_weighted_impl__impl, `r`, `zones`, `weights`, `stats`, `fractional`, `all_touched`)
+  .Call(savvy_tr_zonal_weighted_impl__impl, `r`, `zones`, `weights`, `stats`, `fractional`, `all_touched`, `use_bit64`)
 }
 
 ### wrapper functions for TrMdim
@@ -569,8 +569,8 @@ class(`TrRast`) <- c("terrio::TrRast__bundle", "savvy_terrio__sealed")
 }
 
 `TrVect_attributes_df` <- function(self) {
-  function() {
-    .Call(savvy_TrVect_attributes_df__impl, `self`)
+  function(`use_bit64`) {
+    .Call(savvy_TrVect_attributes_df__impl, `self`, `use_bit64`)
   }
 }
 

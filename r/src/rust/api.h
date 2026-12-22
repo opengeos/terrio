@@ -27,8 +27,8 @@ SEXP savvy_tr_vect_to_arrow_ipc_impl__ffi(SEXP c_arg__v, SEXP c_arg__geometry_en
 SEXP savvy_tr_vect_to_arrow_stream_impl__ffi(SEXP c_arg__v, SEXP c_arg__stream_xptr, SEXP c_arg__geometry_encoding, SEXP c_arg__coordinates, SEXP c_arg__geometry_column, SEXP c_arg__fid_column);
 SEXP savvy_tr_version_impl__ffi(void);
 SEXP savvy_tr_warp_impl__ffi(SEXP c_arg__r, SEXP c_arg__dst_crs, SEXP c_arg__src_crs, SEXP c_arg__res, SEXP c_arg__extent, SEXP c_arg__size, SEXP c_arg__resampling, SEXP c_arg__target_aligned_pixels, SEXP c_arg__crop_to_cutline, SEXP c_arg__cutline);
-SEXP savvy_tr_zonal_impl__ffi(SEXP c_arg__r, SEXP c_arg__zones, SEXP c_arg__stats, SEXP c_arg__fractional, SEXP c_arg__all_touched);
-SEXP savvy_tr_zonal_weighted_impl__ffi(SEXP c_arg__r, SEXP c_arg__zones, SEXP c_arg__weights, SEXP c_arg__stats, SEXP c_arg__fractional, SEXP c_arg__all_touched);
+SEXP savvy_tr_zonal_impl__ffi(SEXP c_arg__r, SEXP c_arg__zones, SEXP c_arg__stats, SEXP c_arg__fractional, SEXP c_arg__all_touched, SEXP c_arg__use_bit64);
+SEXP savvy_tr_zonal_weighted_impl__ffi(SEXP c_arg__r, SEXP c_arg__zones, SEXP c_arg__weights, SEXP c_arg__stats, SEXP c_arg__fractional, SEXP c_arg__all_touched, SEXP c_arg__use_bit64);
 
 // methods and associated functions for TrMdim
 SEXP savvy_TrMdim_array__ffi(SEXP self__, SEXP c_arg__name);
@@ -81,7 +81,7 @@ SEXP savvy_TrRast_write_path__ffi(SEXP self__, SEXP c_arg__path, SEXP c_arg__dri
 
 // methods and associated functions for TrVect
 SEXP savvy_TrVect_active_layer_name__ffi(SEXP self__);
-SEXP savvy_TrVect_attributes_df__ffi(SEXP self__);
+SEXP savvy_TrVect_attributes_df__ffi(SEXP self__, SEXP c_arg__use_bit64);
 SEXP savvy_TrVect_crs_info__ffi(SEXP self__);
 SEXP savvy_TrVect_dims__ffi(SEXP self__);
 SEXP savvy_TrVect_driver_name__ffi(SEXP self__);

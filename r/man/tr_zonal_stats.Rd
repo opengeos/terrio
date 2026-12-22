@@ -36,7 +36,11 @@ polygon covers. Cannot be combined with \code{all_touched}.}
 for the weighted statistics.}
 
 \item{bind}{Logical; when \code{TRUE}, return the zone attributes as well as the
-statistic columns.}
+statistic columns. 64-bit integer attributes outside \code{[-2^53, 2^53]}
+return \code{bit64::integer64} if optional 'bit64' is installed (or lossless
+\code{character} when 'bit64' is absent, when \code{options(terrio.use_bit64 = FALSE)}
+is set, or when a column contains \code{-2^63}, which 'bit64' reserves for
+\code{NA_integer64_}).}
 }
 \value{
 A \code{data.frame} with one row per polygon zone.
