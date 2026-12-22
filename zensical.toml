@@ -42,6 +42,7 @@ nav = [
     { "Testing Against GDAL" = "testing.md" },
     { "Conformance" = "conformance.md" },
     { "Benchmarks" = "benchmarks.md" },
+    { "Benchmark History" = "bench/index.html" },
     { "Benchmark Parity" = "benchmark-parity.md" },
   ] },
   { "Project" = [
