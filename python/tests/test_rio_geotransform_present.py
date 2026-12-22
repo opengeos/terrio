@@ -386,7 +386,7 @@ def test_georeferenced_flipped_identity_kept_across_formats(
     ) as dst:
         dst.write(pixels)
 
-    assert terrio.open_raster(str(path)).has_transform is True
+    assert terrio.open(str(path)).has_transform is True
     with rio.open(path) as ds:
         assert ds._georeferenced is True
         assert ds.transform == transform
@@ -412,7 +412,7 @@ def test_unreferenced_images_and_tiff_keep_identity_transform(
     with rio.open(path, "w", driver=driver, width=8, height=6, count=3, dtype="uint8") as dst:
         dst.write(pixels)
 
-    assert terrio.open_raster(str(path)).has_transform is False
+    assert terrio.open(str(path)).has_transform is False
     with rio.open(path) as ds:
         assert ds._georeferenced is False
         assert ds.transform == Affine.identity()
@@ -424,20 +424,20 @@ def test_unreferenced_and_referenced_header_and_container_formats(tmp_path: Path
     unreferenced, referenced = _write_header_and_container_fixtures(tmp_path)
 
     for index, path in enumerate(unreferenced):
-        assert terrio.open_raster(str(path)).has_transform is False, str(path)
+        assert terrio.open(str(path)).has_transform is False, str(path)
         with rio.open(path) as ds:
             assert ds._georeferenced is False, str(path)
             assert ds.transform == Affine.identity(), str(path)
         # Copying an unreferenced source to GeoTIFF keeps it unreferenced.
         copy = tmp_path / f"unreferenced-copy-{index}.tif"
         rio.shutil.copy(path, copy)
-        assert terrio.open_raster(str(copy)).has_transform is False, str(path)
+        assert terrio.open(str(copy)).has_transform is False, str(path)
         with rio.open(copy) as copied:
             assert copied._georeferenced is False, str(path)
             assert copied.transform == Affine.identity(), str(path)
 
     for path in referenced:
-        assert terrio.open_raster(str(path)).has_transform is True, str(path)
+        assert terrio.open(str(path)).has_transform is True, str(path)
         with rio.open(path) as ds:
             assert ds._georeferenced is True, str(path)
             assert ds.transform == expected, str(path)

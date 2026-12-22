@@ -6,7 +6,8 @@
 #' `as_terra()` is an S3 generic converting a `terrio_rast` into a
 #' `terra::SpatRaster` (using zero-copy file handoff when disk-backed, while
 #' preserving in-session CRS and band-name overrides; cells invalid in the
-#' dataset mask, which 'terra' does not read, become `NA`) and a `terrio_vect` into a
+#' dataset mask, which 'terra' does not read, become `NA`, through a temporary
+#' file that holds the mask) and a `terrio_vect` into a
 #' `terra::SpatVector`. `as_sf()` is an S3 generic converting a `terrio_vect`
 #' into an `sf::sf` data frame via WKB. `as_terrio()` converts `SpatRaster`,
 #' `SpatVector`, `sf`, `sfc`, 'wk' vectors (`wk::wkb()`, `wk::wkt()`,
