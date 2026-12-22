@@ -50,6 +50,7 @@ pub struct RasterDataset {
     /// Whether the source explicitly reports an affine geotransform. `None` for an in-memory
     /// raster or a driver that does not report presence separately from its fallback pixel grid.
     /// GDAL-backed whole reads preserve this distinction; setting a transform marks it present.
+    /// `Some(false)` writes GeoTIFF, COG, JPEG 2000, PNG, JPEG and WebP outputs without one.
     pub geotransform_present: Option<bool>,
     /// Whether the bands hold complex numbers, as GDAL's `CInt16`, `CInt32`, `CFloat32` and
     /// `CFloat64` bands: each complex band is two bands of `raster`, its real parts then its
@@ -376,6 +377,16 @@ impl RasterDataset {
         r.cell_size_x = if r.cols > 0 { (max_x - min_x) / w } else { gt[1].hypot(gt[4]) };
         r.cell_size_y = if r.rows > 0 { (max_y - min_y) / h } else { gt[2].hypot(gt[5]) };
         self.affine = Some(gt);
+    }
+
+    /// This raster, on the pixel grid of `source`: without a geotransform when `source` reports
+    /// none ([`geotransform_present`](Self::geotransform_present) `Some(false)`), so that the
+    /// fallback unit-pixel grid of an unreferenced raster is not written as if it were one.
+    pub(crate) fn unreferenced_as(mut self, source: &Self) -> Self {
+        if source.geotransform_present == Some(false) {
+            self.geotransform_present = Some(false);
+        }
+        self
     }
 
     /// Wraps a raster read by a driver: real-valued bands, without geolocation arrays.
@@ -2664,12 +2675,6 @@ pub fn write_raster_dataset(ds: &RasterDataset, path: &str, options: &RasterWrit
     let derived = color_options(ds, path, options);
     let options = derived.as_ref().unwrap_or(options);
     let driver = options.driver.or_else(|| RasterDriver::for_extension(path));
-    let mut options = std::borrow::Cow::Borrowed(options);
-    if ds.geotransform_present == Some(false)
-        && matches!(driver, Some(RasterDriver::JP2 | RasterDriver::PNG | RasterDriver::JPEG | RasterDriver::WEBP))
-    {
-        crate::drivers::common::keep_unreferenced(options.to_mut(), path, false);
-    }
     let options = options.inherited_from(ds, driver);
     let pam = needs_nodata_pam(ds) && matches!(driver, Some(RasterDriver::GTiff | RasterDriver::Cog));
     let tag = if matches!(driver, Some(RasterDriver::GTiff | RasterDriver::Cog)) { tiff_nodata(ds) } else { ds.nodata() };
@@ -3458,14 +3463,12 @@ impl RasterWriteOptions {
                 creation_options.push(("NBITS".into(), bits.to_string()));
             }
         }
-        Self {
-            geo_transform: self.geo_transform.or(ds.affine),
-            gcps: self.inherited_gcps(ds, driver),
-            color_table,
-            band_metadata,
-            creation_options,
-            ..self.clone()
-        }
+        let mut inherited = Self { color_table, band_metadata, creation_options, ..self.clone() };
+        // Before the raster's own geotransform is given: only one the caller assigns counts.
+        crate::drivers::common::keep_unreferenced_as(&mut inherited, driver, ds.geotransform_present != Some(false));
+        inherited.geo_transform = self.geo_transform.or(ds.affine);
+        inherited.gcps = self.inherited_gcps(ds, driver);
+        inherited
     }
     /// Refuses supplied overviews and metadata items for a write that terrio's GeoTIFF and COG
     /// writer does not make (another format, or a compression only wbraster encodes), which would

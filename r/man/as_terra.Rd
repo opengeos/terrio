@@ -27,7 +27,8 @@ as_terrio(x, ...)
 \description{
 \code{as_terra()} is an S3 generic converting a \code{terrio_rast} into a
 \code{terra::SpatRaster} (using zero-copy file handoff when disk-backed, while
-preserving in-session CRS and band-name overrides) and a \code{terrio_vect} into a
+preserving in-session CRS and band-name overrides; cells invalid in the
+dataset mask, which 'terra' does not read, become \code{NA}) and a \code{terrio_vect} into a
 \code{terra::SpatVector}. \code{as_sf()} is an S3 generic converting a \code{terrio_vect}
 into an \code{sf::sf} data frame via WKB. \code{as_terrio()} converts \code{SpatRaster},
 \code{SpatVector}, \code{sf}, \code{sfc}, 'wk' vectors (\code{wk::wkb()}, \code{wk::wkt()},

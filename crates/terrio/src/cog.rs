@@ -2494,16 +2494,19 @@ impl LazyRaster {
     pub fn read(&mut self) -> Result<RasterDataset> {
         let window = Window::full(self.width(), self.height());
         let mut ds = self.read_window(window, &WindowOptions::default())?;
-        // The whole image of a source read whole with its dataset's metadata items (which a
-        // window leaves out), as its driver reads it eagerly.
+        // The whole image of a GeoTIFF, or of a source read whole, with its dataset's metadata
+        // items (which a window leaves out), as its driver reads it eagerly.
         // The metadata domains a VRT declares describe the whole image too, as GDAL reports them,
         // as do the named domains of a JPEG 2000 file and of its bands, from its GDAL metadata
         // box and its `.aux.xml` sidecar, as its eager read gives them (but `IMAGE_STRUCTURE`, which describes
         // how the image read is stored). Domains go by driver rather than by
         // `whole_read_keeps_metadata`, which most sources set without their eager reads giving the
         // header's domains.
+        if let Inner::Tiff(t) = &self.inner {
+            ds.raster.metadata = t.tags.metadata.clone();
+        }
         if let Inner::Source(header, source) = &self.inner {
-            if source.whole_read_keeps_metadata() {
+            if source.whole_read_keeps_metadata() || matches!(header.driver, RasterDriver::GTiff | RasterDriver::Cog) {
                 ds.raster.metadata = header.raster.metadata.clone();
             }
             if header.driver == RasterDriver::VRT {

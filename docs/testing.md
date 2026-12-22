@@ -1543,6 +1543,11 @@ these cases on the real USGS terrain, with holes and explicit validity masks:
 python scripts/compare_dem_calc_with_gdal.py ../terrio-data --only fill-nodata
 ```
 
+With GDAL 3.13 or later, they also compare what `gdal raster fill-nodata` keeps of a raster
+without a geotransform: its description, scale, offset, color table, categories and metadata
+items. Two differences are intended: Terrio keeps the unit, which GDAL 3.13.4 drops, and drops
+the `STATISTICS_*` items, which GDAL keeps although they describe the unfilled band.
+
 The catalog suite also supplies a lazy HTTP reader and a deferred URL through Python's
 source mapping. Catalog construction transfers zero additional tile bytes; an 8x8 real-DEM
 query must match GDAL exactly and transfer less than half of the 1.6 MB tile.

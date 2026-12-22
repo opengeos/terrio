@@ -79,6 +79,7 @@ SEXP savvy_TrRast_to_bytes__ffi(SEXP self__, SEXP c_arg__filename, SEXP c_arg__d
 SEXP savvy_TrRast_values__ffi(SEXP self__, SEXP c_arg__unscale);
 SEXP savvy_TrRast_with_band_names__ffi(SEXP self__, SEXP c_arg__names);
 SEXP savvy_TrRast_with_crs__ffi(SEXP self__, SEXP c_arg__crs);
+SEXP savvy_TrRast_write_mask__ffi(SEXP self__, SEXP c_arg__path);
 SEXP savvy_TrRast_write_path__ffi(SEXP self__, SEXP c_arg__path, SEXP c_arg__driver, SEXP c_arg__compress, SEXP c_arg__cog, SEXP c_arg__tile_size, SEXP c_arg__overviews, SEXP c_arg__co_keys, SEXP c_arg__co_vals);
 
 // methods and associated functions for TrVect

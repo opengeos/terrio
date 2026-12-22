@@ -255,10 +255,16 @@ impl PansharpenVrt {
             PansharpenExtent::Intersection => "Intersection",
             PansharpenExtent::None => "None",
         };
-        let gt = layout.pan.grid.geo_transform.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",");
+        // A panchromatic band without a geotransform gives an output without one.
+        let gt = if pan.geotransform_present == Some(false) && !layout.pan.adjusted {
+            String::new()
+        } else {
+            let gt = layout.pan.grid.geo_transform.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",");
+            format!("<GeoTransform>{gt}</GeoTransform>")
+        };
         let srs = pan.crs().to_file_wkt().map(|v| format!("<SRS>{}</SRS>", xml::escape(&v))).unwrap_or_default();
         let text = format!(
-            "<VRTDataset subClass=\"VRTPansharpenedDataset\" rasterXSize=\"{}\" rasterYSize=\"{}\">{srs}<GeoTransform>{gt}</GeoTransform>{bands}<BlockXSize>512</BlockXSize><BlockYSize>512</BlockYSize><PansharpeningOptions><Algorithm>WeightedBrovey</Algorithm><AlgorithmOptions><Weights>{}</Weights></AlgorithmOptions><Resampling>{}</Resampling>{bits}{nd}<SpatialExtentAdjustment>{extent}</SpatialExtentAdjustment><PanchroBand><SourceFilename relativeToVRT=\"0\">{}</SourceFilename><SourceBand>{}</SourceBand></PanchroBand>{sources}</PansharpeningOptions></VRTDataset>",
+            "<VRTDataset subClass=\"VRTPansharpenedDataset\" rasterXSize=\"{}\" rasterYSize=\"{}\">{srs}{gt}{bands}<BlockXSize>512</BlockXSize><BlockYSize>512</BlockYSize><PansharpeningOptions><Algorithm>WeightedBrovey</Algorithm><AlgorithmOptions><Weights>{}</Weights></AlgorithmOptions><Resampling>{}</Resampling>{bits}{nd}<SpatialExtentAdjustment>{extent}</SpatialExtentAdjustment><PanchroBand><SourceFilename relativeToVRT=\"0\">{}</SourceFilename><SourceBand>{}</SourceBand></PanchroBand>{sources}</PansharpeningOptions></VRTDataset>",
             layout.pan.grid.width,
             layout.pan.grid.height,
             weights.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(","),

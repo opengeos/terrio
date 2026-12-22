@@ -11,11 +11,12 @@ use savvy::{
     RawSexp, RealSexp, Sexp, StringSexp, savvy,
 };
 use terrio::{
-    CogValidation, CogValidationOptions, CogValidationProfile, FloatReadOptions, LazyRaster, RasterDataset, RasterWriteOptions,
-    WholeDataset, Window, WindowOptions,
+    CogValidation, CogValidationOptions, CogValidationProfile, DataType, FloatReadOptions, GeoTiffWriter, LazyRaster, Raster,
+    RasterDataset, RasterWriteOptions, WholeDataset, Window, WindowOptions,
     crs::SpatialRef,
     formats::RasterDriver,
     info::{InfoOptions, lazy_raster_info, raster_info},
+    raster::RasterData,
 };
 
 use crate::adapter::{dataset_from_values, extent_to_r, nan_vec_to_real_sxp, parse_raster_driver, parse_srs_opt, srs_to_sexp, to_err};
@@ -24,6 +25,32 @@ use crate::vect::TrVect;
 pub(crate) enum RastInner {
     Lazy { lazy: Mutex<LazyRaster> },
     Eager { ds: Box<RasterDataset> },
+}
+
+/// Rows of a mask read and written at once by [`write_mask`].
+const MASK_ROWS: usize = 256;
+
+/// Writes the per-dataset mask of `g` as a one-band GeoTIFF; returns whether a cell is invalid.
+fn write_mask(g: &mut LazyRaster, path: &str) -> terrio::Result<bool> {
+    if !g.has_mask() {
+        return Ok(false);
+    }
+    let (cols, rows) = (g.width(), g.height());
+    let raster = Raster { bands: 1, data_type: DataType::U8, metadata: Vec::new(), data: RasterData::U8(Vec::new()), ..g.header().raster };
+    let mut header = RasterDataset::new(raster, false);
+    header.set_geo_transform(g.geo_transform());
+    header.geotransform_present = Some(g.geotransform_present());
+    let mut writer = GeoTiffWriter::create(path, &header, &RasterWriteOptions::default())?;
+    let mut invalid = false;
+    for y in (0..rows).step_by(MASK_ROWS) {
+        let h = MASK_ROWS.min(rows - y);
+        let window = Window::new(0, y, cols, h);
+        let mask = g.read_mask(window, None)?.unwrap_or_else(|| vec![255; cols * h]);
+        invalid |= mask.contains(&0);
+        writer.write_rows(&RasterData::U8(mask), h, None)?;
+    }
+    writer.finish()?;
+    Ok(invalid)
 }
 
 #[savvy]
@@ -324,6 +351,15 @@ impl TrRast {
         let text = terrio::info::Info::Raster(Box::new(rinfo)).to_text();
         let mut out = OwnedStringSexp::new(1)?;
         out.set_elt(0, &text)?;
+        Ok(out.into())
+    }
+
+    // Writes the per-dataset mask (0 for invalid cells) as a one-band Byte GeoTIFF on the raster's
+    // grid, some rows at a time. `FALSE` when no cell is invalid (without a mask, no file is written).
+    pub fn write_mask(&self, path: &str) -> savvy::Result<Sexp> {
+        let invalid = self.dispatch(|_| Ok(false), |g| write_mask(g, path).map_err(to_err))?;
+        let mut out = OwnedLogicalSexp::new(1)?;
+        out.set_elt(0, invalid)?;
         Ok(out.into())
     }
 

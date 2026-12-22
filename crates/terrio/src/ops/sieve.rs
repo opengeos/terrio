@@ -126,7 +126,7 @@ pub fn sieve(ds: &RasterDataset, o: &SieveOptions) -> Result<RasterDataset> {
         BandView::F32(v) => RasterData::F32(quiet(s.run(v, |x| store(x, DataType::I64) as i64, |k| k)?)),
         BandView::F64(v) => RasterData::F64(s.run(v, wide, |k| k)?),
     };
-    build_raster_data(Grid::of(r), data, 1, ds.band_nodata(o.band), &ds.crs())
+    Ok(build_raster_data(Grid::of(r), data, 1, ds.band_nodata(o.band), &ds.crs())?.unreferenced_as(ds))
 }
 
 /// Quiets signaling NaNs, as the conversions of `Float32` samples through `f64` and back did (so

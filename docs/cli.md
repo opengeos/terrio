@@ -1169,7 +1169,9 @@ An input without a geotransform of its own (an unreferenced GeoTIFF or JPEG 2000
 output without one, unless `--a-ullr` assigns bounds: a GeoTIFF or COG without a tie point, a JPEG
 2000 file without a GeoJP2 box, and a PNG, JPEG or WebP file without a world file. A CRS alone
 (`--a-srs`) is still written, in a JPEG 2000 file's GeoJP2 box or beside a world file. `convert`
-(unless `--t-srs` reprojects) and pipelines write such inputs the same way. An unreferenced
+(unless `--t-srs` reprojects), pipelines and the commands whose output is on the grid of their
+input (`fill-nodata`, `dem`, `calc`, `sieve`, `raster-clip`, ...) write such inputs the same way;
+`warp`, `mosaic` and `retile`, which place their outputs on a grid, do write it. An unreferenced
 PNG, JPEG or WebP write removes any existing `<stem>.wld` after the image is successfully written,
 including a world file shared with a sibling image of the same stem. Failure to remove it reports
 an error after the image write; an image write that fails leaves the world file alone.
