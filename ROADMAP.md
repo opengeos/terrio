@@ -120,7 +120,8 @@ and drivers below.
       pixel distance and smoothing, preserving valid source pixels. Done in
       [#239](https://github.com/opengeos/terrio/pull/239), through Rust, CLI/MCP, Python and JavaScript.
 - [x] Interpolate missing pixels from all the valid ones, like rioxarray's `interpolate_na`: nearest,
-      linear and cubic methods, without SciPy (`interpolate-na`, and `.terrio.interpolate_na`).
+      linear and cubic methods, without SciPy (`interpolate-na`, `.terrio.interpolate_na`, and
+      `tr_interpolate_na()` in R).
 - [x] Overview creation progress and cancellation in Rust/Python, and external overview
       add/refresh/delete beside read-only GeoTIFFs (#612, #618). Cancellation preserves
       the source and any existing sidecar.

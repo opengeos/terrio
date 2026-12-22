@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 //! GDAL 3.13.3 conformance geospatial operations (`warp`, `crop`, `project_xy`,
-//! `zonal`, `dem`, `contour`, `rasterize`, `sample`).
+//! `zonal`, `dem`, `contour`, `rasterize`, `sample`). `interpolate_na` has no GDAL equivalent.
 
 use savvy::{IntegerSexp, NotAvailableValue, OwnedListSexp, OwnedRealSexp, RealSexp, Sexp, StringSexp, savvy};
 use terrio::{
@@ -13,6 +13,8 @@ use terrio::{
         Resampling,
         contour::{ContourOptions, contour_lazy, parse_level},
         dem::{DemOptions, DemProduct, GradientAlg, Shading, TriAlg, dem},
+        fill_nodata::raster_mask,
+        interpolate_na::{InterpolateNaMethod, InterpolateNaOptions, interpolate_na},
         pixel_info::{IncludeFields, PixelInfo, PixelInfoOptions, Position, PositionCrs, pixel_info, pixel_info_layer},
         raster_clip::{BboxSnap, bbox_window_snapped, vector_bbox_window_snapped},
         rasterize::{Grid, MergeAlg, RasterizeOptions, rasterize, rasterize_on},
@@ -270,6 +272,36 @@ pub fn tr_dem_impl(
     let ds = r.materialize_dataset()?;
     let out_ds = dem(&ds, product, &opts).map_err(to_err)?;
     Ok(TrRast::from_dataset(out_ds))
+}
+
+// Fill the missing pixels of a band from all its valid ones (`terrio::ops::interpolate_na`).
+#[savvy]
+pub fn tr_interpolate_na_impl(r: &TrRast, method: &str, band: i32, nan_missing: bool, mask: Option<&TrRast>) -> savvy::Result<TrRast> {
+    if band <= 0 {
+        return Err(savvy::Error::new("`band` must be >= 1"));
+    }
+    let band = band as usize;
+    let method = InterpolateNaMethod::parse(method).map_err(to_err)?;
+    let (_, cols, rows, _) = r.grid_metadata()?;
+    let mask = mask.map(|m| raster_mask(&m.materialize_dataset()?, cols, rows).map_err(to_err)).transpose()?;
+    let fill = |ds: &terrio::RasterDataset, band, own: Option<&[u8]>| {
+        interpolate_na(ds, &InterpolateNaOptions { band, mask: mask.as_deref().or(own), method, nan_missing }).map_err(to_err)
+    };
+    let out = r.dispatch(
+        |ds| fill(ds, band, None),
+        |g| {
+            // One plane read alone would pass for a real band.
+            if g.is_complex() {
+                return Err(savvy::Error::new("interpolate_na requires real-valued bands"));
+            }
+            let window = Window::full(cols, rows);
+            // Only the band to fill is read, and it becomes band 1.
+            let ds = g.read_window(window, &WindowOptions { bands: vec![band], overview: None }).map_err(to_err)?;
+            let own = if mask.is_none() { g.read_mask(window, None).map_err(to_err)? } else { None };
+            fill(&ds, 1, own.as_deref())
+        },
+    )?;
+    Ok(TrRast::from_dataset(out))
 }
 
 fn opt_scalar_f64(v: RealSexp, name: &str) -> savvy::Result<Option<f64>> {

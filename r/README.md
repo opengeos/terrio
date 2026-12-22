@@ -24,7 +24,8 @@ This package is experimental and its API may change before the first release.
   (`tr_to_arrow()`, `tr_from_arrow()`).
 - Reproject (`tr_warp()`, `tr_transform_points()`), crop and mask
   (`tr_clip()`), sample pixel values (`tr_sample()`), zonal statistics
-  (`tr_zonal_stats()`) and terrain products (`tr_dem()`).
+  (`tr_zonal_stats()`), terrain products (`tr_dem()`) and interpolated missing
+  pixels (`tr_interpolate_na()`).
 - Convert to and from `terra` and `sf` (`as_terra()`, `as_sf()`, `as_terrio()`).
 
 ## Installation

@@ -371,6 +371,71 @@ tr_dem <- function(
   .new_terrio_rast(h)
 }
 
+#' Fill Missing Pixels by Interpolation
+#'
+#' Fills the missing pixels of one band from all its valid ones, without a search
+#' distance (`terrio::ops::interpolate_na`), as `terrio interpolate-na` and
+#' Python's `terrio.interpolate_na()` do.
+#'
+#' Distances are in the raster's coordinates, so pixels that are not square are
+#' taken into account. Rotated rasters are supported; sheared ones and complex
+#' bands are not. From a lazy `x`, only the band to fill and, without `mask`, the
+#' file's mask are read.
+#'
+#' @param x A `terrio_rast` or raster file path / URL.
+#' @param method Interpolation method: `"nearest"` (default), which keeps the
+#'   band's type; `"linear"` over the Delaunay triangulation of the valid pixels;
+#'   or `"cubic"` (Clough-Tocher). `"linear"` and `"cubic"` give `"float64"` and
+#'   give nodata outside the convex hull of the valid pixels, or leave these pixels
+#'   unchanged if the band has no nodata value.
+#' @param band 1-based index of the band to fill (default `1L`).
+#' @param mask Optional `terrio_rast` of the size of `x`, or a path, matrix or
+#'   other input of [tr_raster()], whose first band is zero (`FALSE` in a matrix)
+#'   at the pixels to fill and nonzero at the valid ones. Its values are rounded and
+#'   clamped to 0-255, as GDAL reads a mask, so -1 and 0.1 are zero. It replaces the nodata
+#'   value and the mask of the file `x` reads, which are used by default. A raster
+#'   opened with `lazy = FALSE` does not keep the file's mask.
+#' @param nan_missing Logical; also fill `NaN` pixels, whatever `mask` and the
+#'   nodata value say. Otherwise a `NaN` that is not the nodata value counts as
+#'   valid, and spreads to the pixels filled from it. The `NA` and `NaN` of a
+#'   matrix given to [tr_raster()] are nodata, so they need no `nan_missing`.
+#' @return A single-band `terrio_rast`, with the band's nodata value, name, unit,
+#'   scale and offset.
+#' @export
+#' @examples
+#' m <- outer(1:5, 1:5, function(i, j) 10 * i + j)
+#' m[3, 2:4] <- NA
+#' r <- tr_raster(m, ext = c(xmin = 0, ymin = 0, xmax = 5, ymax = 5), crs = "EPSG:3857")
+#' as.matrix(tr_interpolate_na(r, "linear"))
+tr_interpolate_na <- function(
+    x,
+    method = c("nearest", "linear", "cubic"),
+    band = 1L,
+    mask = NULL,
+    nan_missing = FALSE) {
+  method <- match.arg(method)
+  if (!is.numeric(band) || length(band) != 1L || !is.finite(band) || band < 1 ||
+      band != floor(band) || band > .Machine$integer.max) {
+    stop("`band` must be a 1-based integer.", call. = FALSE)
+  }
+  if (!is.logical(nan_missing) || length(nan_missing) != 1L || is.na(nan_missing)) {
+    stop("`nan_missing` must be `TRUE` or `FALSE`.", call. = FALSE)
+  }
+  if (!inherits(x, "terrio_rast")) {
+    x <- tr_raster(x)
+  }
+  if (!is.null(mask) && !inherits(mask, "terrio_rast")) {
+    mask <- tr_raster(mask)
+  }
+  fill <- function(mask_h) {
+    .with_rast_io(x, function(rh) {
+      tr_interpolate_na_impl(rh, method, as.integer(band), nan_missing, mask_h)
+    })
+  }
+  h <- if (is.null(mask)) fill(NULL) else .with_rast_io(mask, fill)
+  .new_terrio_rast(h)
+}
+
 # A length-2 input whose order is ambiguous, read only by name.
 .named_pair <- function(v, nms, arg) {
   if (length(v) != 2L || !all(nms %in% names(v))) {

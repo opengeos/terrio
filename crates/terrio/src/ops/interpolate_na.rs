@@ -26,7 +26,7 @@
 
 use super::fill_nodata::{single_band, valid_pixels};
 use crate::raster::RasterData;
-use crate::{Error, RasterDataset, Result};
+use crate::{BandMetadata, Error, RasterDataset, Result};
 use spade::handles::{FixedVertexHandle, InnerTag};
 use spade::{HasPosition, Point2, PositionInTriangulation, Triangulation as _};
 
@@ -87,8 +87,9 @@ impl Default for InterpolateNaOptions<'_> {
 
 /// Fills the missing pixels of a band from all its valid ones, without a search distance.
 ///
-/// Returns a single-band raster with the source's nodata and georeferencing. `Nearest` keeps the
-/// band's type, and the other methods return Float64. These leave the pixels outside the convex
+/// Returns a single-band raster with the source's nodata and georeferencing, and the band's
+/// description, unit, scale and offset. `Nearest` keeps the band's type, and the other methods
+/// return Float64. These leave the pixels outside the convex
 /// hull of the valid ones at the band's nodata value, or unchanged when it has no nodata value.
 /// Distances are in the raster's coordinates, so they account for pixels that are not square.
 ///
@@ -137,14 +138,29 @@ pub fn interpolate_na(ds: &RasterDataset, o: &InterpolateNaOptions<'_>) -> Resul
         InterpolateNaMethod::Nearest => {
             let nearest = nearest_valid(&valid, &x, &y)?;
             let data = crate::pixel::map_data!(&r.data, v => nearest.iter().map(|k| v[start + k]).collect());
-            return Ok(single_band(ds, o.band, data));
+            return Ok(described_band(ds, o.band, data));
         }
         InterpolateNaMethod::Linear => ScatteredMethod::Linear,
         InterpolateNaMethod::Cubic => ScatteredMethod::Cubic,
     };
     let mut values: Vec<f64> = (0..n).map(|k| band.get(k)).collect();
     interpolate(&mut values, &valid, &x, &y, method, ds.band_nodata(o.band))?;
-    Ok(single_band(ds, o.band, RasterData::F64(values)))
+    Ok(described_band(ds, o.band, RasterData::F64(values)))
+}
+
+/// [`single_band`], with the description, unit, scale and offset of the band (from 1).
+fn described_band(ds: &RasterDataset, band: usize, data: RasterData) -> RasterDataset {
+    let mut out = single_band(ds, band, data);
+    if let Some(m) = ds.band_metadata.get(band - 1) {
+        out.band_metadata = vec![BandMetadata {
+            description: m.description.clone(),
+            scale: m.scale,
+            offset: m.offset,
+            unit: m.unit.clone(),
+            ..Default::default()
+        }];
+    }
+    out
 }
 
 /// How far from the cells to fill points are kept to estimate gradients, in cells. SciPy uses all
@@ -1019,7 +1035,7 @@ mod tests {
     }
 
     #[test]
-    fn rasters_keep_their_georeferencing() {
+    fn rasters_keep_their_georeferencing_and_units() {
         let config =
             crate::RasterConfig { cols: 3, rows: 3, bands: 2, data_type: crate::DataType::I16, nodata: -9.0, ..Default::default() };
         let mut data = vec![7.0; 9];
@@ -1027,6 +1043,16 @@ mod tests {
         let mut ds = RasterDataset::new(crate::Raster::from_data(config, data).unwrap(), true);
         // Rotated, with pixels twice as high as wide.
         ds.set_geo_transform([10.0, 0.6, 1.6, 20.0, 0.8, -1.2]);
+        let described = BandMetadata {
+            description: Some("t2m".into()),
+            scale: Some(0.1),
+            offset: Some(5.0),
+            unit: Some("K".into()),
+            ..Default::default()
+        };
+        // The band's statistics do not describe the filled one.
+        let source = BandMetadata { items: vec![("STATISTICS_MEAN".into(), "4.7".into())], ..described.clone() };
+        ds.band_metadata = vec![BandMetadata::default(), source];
         let options = |method, mask| InterpolateNaOptions { band: 2, method, mask, ..Default::default() };
         let values = |out: &RasterDataset| (0..9).map(|k| out.raster.get(0, k / 3, k % 3)).collect::<Vec<_>>();
         let nearest = interpolate_na(&ds, &options(InterpolateNaMethod::Nearest, None)).unwrap();
@@ -1037,6 +1063,7 @@ mod tests {
         let linear = interpolate_na(&ds, &options(InterpolateNaMethod::Linear, None)).unwrap();
         assert_eq!(linear.raster.data_type, crate::DataType::F64);
         assert_eq!(values(&linear), [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, -9.0, 8.0, 9.0]);
+        assert_eq!((&nearest.band_metadata, &linear.band_metadata), (&vec![described.clone()], &vec![described]));
         let mask = [1, 1, 1, 1, 1, 1, 1, 0, 1];
         let masked = interpolate_na(&ds, &options(InterpolateNaMethod::Linear, Some(&mask))).unwrap();
         assert_eq!(values(&masked)[7], 0.0);

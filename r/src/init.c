@@ -89,6 +89,11 @@ SEXP savvy_tr_info_path_impl__impl(SEXP c_arg__path, SEXP c_arg__stats) {
     return handle_result(res);
 }
 
+SEXP savvy_tr_interpolate_na_impl__impl(SEXP c_arg__r, SEXP c_arg__method, SEXP c_arg__band, SEXP c_arg__nan_missing, SEXP c_arg__mask) {
+    SEXP res = savvy_tr_interpolate_na_impl__ffi(c_arg__r, c_arg__method, c_arg__band, c_arg__nan_missing, c_arg__mask);
+    return handle_result(res);
+}
+
 SEXP savvy_tr_is_geometry_text_impl__impl(SEXP c_arg__text) {
     SEXP res = savvy_tr_is_geometry_text_impl__ffi(c_arg__text);
     return handle_result(res);
@@ -550,6 +555,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"savvy_tr_drivers_impl__impl", (DL_FUNC) &savvy_tr_drivers_impl__impl, 1},
     {"savvy_tr_get_path_specific_option_impl__impl", (DL_FUNC) &savvy_tr_get_path_specific_option_impl__impl, 2},
     {"savvy_tr_info_path_impl__impl", (DL_FUNC) &savvy_tr_info_path_impl__impl, 2},
+    {"savvy_tr_interpolate_na_impl__impl", (DL_FUNC) &savvy_tr_interpolate_na_impl__impl, 5},
     {"savvy_tr_is_geometry_text_impl__impl", (DL_FUNC) &savvy_tr_is_geometry_text_impl__impl, 1},
     {"savvy_tr_is_null_xptr_impl__impl", (DL_FUNC) &savvy_tr_is_null_xptr_impl__impl, 1},
     {"savvy_tr_list_layers_impl__impl", (DL_FUNC) &savvy_tr_list_layers_impl__impl, 1},

@@ -2499,7 +2499,8 @@ type), `linear` over the Delaunay triangulation of the valid pixels, or `cubic` 
 (pixels without a nodata value to write stay unchanged). When the valid pixels are all on a line,
 they interpolate along it. Of equally near pixels, `nearest` takes the leftmost, then the uppermost.
 NaN pixels count as valid unless a mask excludes them or, without a mask, NaN is the nodata
-value, and spread to the pixels filled from them; `--nan-missing` fills them too.
+value, and spread to the pixels filled from them; `--nan-missing` fills them too. The output keeps
+the band's nodata, description, unit, scale and offset: stored values are interpolated.
 
 Distances are in the raster's coordinates, so non-square pixels are taken into account. Rotated
 rasters are supported, sheared ones and complex bands are not. The mask, the output and its options
