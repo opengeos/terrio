@@ -50,7 +50,7 @@ patch = b04.read(1, window=(2000, 6000, 1024, 1024))
 # cli.md#serialized-virtual-rasters).
 mosaic = terrio.open_raster("mosaic.vrt", lazy=True)
 preview = mosaic.read_resampled((512, 512), resampling="average")
-mask = terrio.open_raster("masked.tif", lazy=True).read_mask()  # a GeoTIFF's internal mask, or None
+mask = terrio.open_raster("masked.tif").read_mask()  # a GeoTIFF's internal mask, or None; lazy or not
 
 # A GeoTIFF larger than memory, written in rows (band after band, from the top).
 w = terrio.GeoTiffWriter("big.tif", 100000, 80000, 1, "uint16", transform, crs="EPSG:32610",
@@ -750,7 +750,8 @@ nearest = terrio.fill_nodata("image.tif", band=2, mask="validity.tif",
 ```
 
 Inputs and masks may also be `terrio.Raster` objects. The result is a new, single-band
-raster, retaining the selected band's type, nodata and georeferencing. The mask is zero
+raster, retaining the selected band's type, nodata, georeferencing, description, unit,
+scale, offset, color interpretation, color table, categories and attribute table. The mask is zero
 at holes and nonzero at donors; without it, the source mask or nodata defines holes.
 Distances are in pixels; zero searches the whole image. Smoothing affects only filled
 pixels and preserves the first/last rows. Valid source samples remain unchanged.
@@ -975,8 +976,8 @@ aliases are protected. Operations materialize the input/output. See
 GDAL differences.
 
 Python `Raster.write` and `to_bytes` retain dataset masks for GeoTIFF/COG
-outputs. Other writers omit separate dataset masks, as before; explicit masks
-passed to unsupported writers are rejected. Any raster with a dataset mask, including materialized
+outputs, whether the raster was opened lazily or whole. Other writers omit separate
+dataset masks, as before; explicit masks passed to unsupported writers are rejected. Any raster with a dataset mask, including materialized
 results, is refused for PMTiles/MBTiles writes and their byte serialization,
 since that streaming path supports alpha bands rather than separate masks.
 Normal raster writes materialize the full raster and its mask; remote inputs
@@ -1009,11 +1010,10 @@ keeps the pixels the polygon touches and sets the rest to nodata (0 without one)
 band with `add_alpha=True`. A region reaching beyond the raster is an error unless
 `allow_bbox_outside_source=True`, which pads with nodata (0 without one). A template collection
 holding a point or line beside its polygon widens the `only_bbox` window, as in GDAL, and cannot be a
-polygon mask. A source path with a dataset mask keeps the window's mask on the rectangle path, in a
-GeoTIFF or COG `dst` (padding is masked), and raises for another format or without `dst`. The
-returned `Raster` does not carry that mask: reopen `dst` to keep it. The polygon and alpha path applies the
-mask instead. A lazily opened `Raster` is clipped by window with its mask, as its path is; a
-`Raster` held in memory has no mask. `warp(cutline_all_touched=True)` masks with the same
+polygon mask. A source with a dataset mask, a path or a `Raster` opened lazily or whole, keeps the
+window's mask on the rectangle path (padding is masked): the returned `Raster` has it, and so has a
+GeoTIFF or COG `dst`; another format raises. The polygon and alpha path applies the
+mask instead. `warp(cutline_all_touched=True)` masks with the same
 all-touched rule.
 
 ## Analysis and topology

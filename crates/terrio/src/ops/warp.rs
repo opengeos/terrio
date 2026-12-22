@@ -8207,24 +8207,7 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
     /// weights renormalized.
     fn bilinear(&self, b: usize, sx: f64, sy: f64) -> Option<f64> {
         let (w, h) = (self.win.sw as i64, self.win.sh as i64);
-        let mut ix = floor_i(sx - 0.5);
-        let mut iy = floor_i(sy - 0.5);
-        let mut rx = 1.5 - (sx - ix as f64);
-        let mut ry = 1.5 - (sy - iy as f64);
-        // Clamped at the source's first column or row, the sample takes that one only: the next
-        // one, of weight zero, lies outside its footprint ([`WarpContext::tap_box`]) and is not read,
-        // so a non-finite value there cannot reach it whatever window the chunk holds.
-        let (mut last_x, mut last_y) = (1, 1);
-        if ix == -1 && !self.periodic_x {
-            ix = 0;
-            rx = 1.0;
-            last_x = 0;
-        }
-        if iy == -1 {
-            iy = 0;
-            ry = 1.0;
-            last_y = 0;
-        }
+        let ((ix, rx, last_x), (iy, ry, last_y)) = (bilinear_start(sx, !self.periodic_x), bilinear_start(sy, true));
         // The taps' indexes from one base, instead of `index()` per tap per check: `row0` is the
         // index of column 0 on row `iy`, so tap `(x, iy + dy)` is `row0 + dy * width + x`.
         let band = self.src.bands[b];
@@ -8263,13 +8246,7 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
         if (!self.periodic_x && (ix - 1 < 0 || ix + 2 >= self.win.sw as i64)) || iy - 1 < 0 || iy + 2 >= self.win.sh as i64 {
             return self.bilinear(b, sx, sy);
         }
-        let weights = |x: f64| {
-            let half = 0.5 * x;
-            let three = 3.0 * x;
-            let half2 = half * x;
-            [half * (-1.0 + x * (2.0 - x)), 1.0 + half2 * (-5.0 + three), half * (1.0 + x * (4.0 - three)), half2 * (-1.0 + x)]
-        };
-        let cx = weights(sx - 0.5 - ix as f64);
+        let cx = cubic_weights(sx - 0.5 - ix as f64);
         let mut rows = [0.0; 4];
         for (j, r) in rows.iter_mut().enumerate() {
             let y = (iy - 1 + j as i64) as usize;
@@ -8283,8 +8260,69 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
             }
             *r = acc;
         }
-        let cy = weights(sy - 0.5 - iy as f64);
+        let cy = cubic_weights(sy - 0.5 - iy as f64);
         Some(cy[0] * rows[0] + cy[1] * rows[1] + cy[2] * rows[2] + cy[3] * rows[3])
+    }
+
+    /// The source pixels [`Self::general`] weighs for a sample, cut to the window.
+    #[inline(always)]
+    fn footprint(&self, sx: f64, sy: f64) -> Footprint {
+        let (ix, iy) = (floor_i(sx - 0.5), floor_i(sy - 0.5));
+        let (dx, dy) = (sx - 0.5 - ix as f64, sy - 0.5 - iy as f64);
+        let ((mut i0, mut j0), (mut i1, mut j1)) = (self.init, self.reach);
+        j0 = if iy + j0 < 0 { -iy } else { j0 };
+        j1 = j1.min(self.win.sh as i64 - iy - 1);
+        if !self.periodic_x {
+            i0 = if ix + i0 < 0 { -ix } else { i0 };
+            i1 = i1.min(self.win.sw as i64 - ix - 1);
+        }
+        if self.method == Resampling::Lanczos {
+            // GWKResampleOptimizedLanczos(): only taps within the kernel's support.
+            let (fx, fy) = (self.xscale.min(1.0), self.yscale.min(1.0));
+            while (i0 as f64 - dx) * fx < -3.0 {
+                i0 += 1;
+            }
+            while (i1 as f64 - dx) * fx > 3.0 {
+                i1 -= 1;
+            }
+            while (j0 as f64 - dy) * fy < -3.0 {
+                j0 += 1;
+            }
+            while (j1 as f64 - dy) * fy > 3.0 {
+                j1 -= 1;
+            }
+        }
+        Footprint { ix, iy, dx, dy, i0, i1, j0, j1 }
+    }
+
+    /// GWKResampleOptimizedLanczos(): no value when fewer than half of the taps are valid.
+    #[inline(always)]
+    fn enough_valid(&self, b: usize, f: &Footprint) -> bool {
+        if self.method != Resampling::Lanczos || self.src.valid[b].is_none() || self.has_alpha {
+            return true;
+        }
+        let mut count = 0;
+        for j in f.j0..=f.j1 {
+            for i in f.i0..=f.i1 {
+                if self.valid(b, self.column(f.ix + i) as usize, (f.iy + j) as usize) {
+                    count += 1;
+                }
+            }
+        }
+        count >= (f.j1 - f.j0 + 1) * (f.i1 - f.i0 + 1) / 2
+    }
+
+    /// The weights of the taps from `first`, `d` being the sample's offset from tap 0.
+    #[inline(always)]
+    fn fill_weights(&self, first: i64, d: f64, scale: f64, out: &mut [f64], weight: impl Fn(f64) -> f64) {
+        if self.method == Resampling::Lanczos && self.gdal_lanczos {
+            return LanczosTaps::fill(first, d, scale, out);
+        }
+        // Counted loops: inclusive ranges compile to slow iterators here.
+        for (n, w) in out.iter_mut().enumerate() {
+            let d = (first + n as i64) as f64 - d;
+            *w = if scale < 1.0 { weight(d * scale) } else { weight(d) };
+        }
     }
 
     /// `GWKResample()`, and for Lanczos `GWKResampleOptimizedLanczos()`: a separable kernel,
@@ -8301,57 +8339,11 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
 
     #[inline(always)]
     fn general_with(&self, b: usize, sx: f64, sy: f64, weight: impl Fn(f64) -> f64) -> Option<f64> {
-        let ((xr, yr), (init_x, init_y)) = (self.reach, self.init);
-        let ix = floor_i(sx - 0.5);
-        let iy = floor_i(sy - 0.5);
-        let dx = sx - 0.5 - ix as f64;
-        let dy = sy - 0.5 - iy as f64;
-        let (w, h) = (self.win.sw as i64, self.win.sh as i64);
-        let (mut j0, mut j1) = (init_y, yr);
-        if iy + j0 < 0 {
-            j0 = -iy;
+        let footprint = self.footprint(sx, sy);
+        if !self.enough_valid(b, &footprint) {
+            return None;
         }
-        if iy + j1 >= h {
-            j1 = h - iy - 1;
-        }
-        let (mut i0, mut i1) = (init_x, xr);
-        if !self.periodic_x && ix + i0 < 0 {
-            i0 = -ix;
-        }
-        if !self.periodic_x && ix + i1 >= w {
-            i1 = w - ix - 1;
-        }
-        let masked = self.src.valid[b].is_some();
-        if self.method == Resampling::Lanczos {
-            // GWKResampleOptimizedLanczos(): only taps within the kernel's support, and no value
-            // when fewer than half of them are valid.
-            let (fx, fy) = (self.xscale.min(1.0), self.yscale.min(1.0));
-            while (i0 as f64 - dx) * fx < -3.0 {
-                i0 += 1;
-            }
-            while (i1 as f64 - dx) * fx > 3.0 {
-                i1 -= 1;
-            }
-            while (j0 as f64 - dy) * fy < -3.0 {
-                j0 += 1;
-            }
-            while (j1 as f64 - dy) * fy > 3.0 {
-                j1 -= 1;
-            }
-            if masked && !self.has_alpha {
-                let mut count = 0;
-                for j in j0..=j1 {
-                    for i in i0..=i1 {
-                        if self.valid(b, self.column(ix + i) as usize, (iy + j) as usize) {
-                            count += 1;
-                        }
-                    }
-                }
-                if count < (j1 - j0 + 1) * (i1 - i0 + 1) / 2 {
-                    return None;
-                }
-            }
-        }
+        let Footprint { ix, iy, dx, dy, i0, i1, j0, j1 } = footprint;
         let wfn = |d: f64, s: f64| if s < 1.0 { weight(d * s) } else { weight(d) };
         let lanczos = self.method == Resampling::Lanczos && self.gdal_lanczos;
         // The column weights are the same on every row: computed once (the same values, summed
@@ -8359,13 +8351,8 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
         let mut wxs = [0.0f64; 64];
         let nx = (i1 - i0 + 1).max(0) as usize;
         let hoisted = nx <= wxs.len();
-        if hoisted && lanczos {
-            LanczosTaps::fill(i0, dx, self.xscale, &mut wxs[..nx]);
-        } else if hoisted {
-            // Counted loops: inclusive ranges compile to slow iterators here.
-            for (n, w) in wxs[..nx].iter_mut().enumerate() {
-                *w = wfn((i0 + n as i64) as f64 - dx, self.xscale);
-            }
+        if hoisted {
+            self.fill_weights(i0, dx, self.xscale, &mut wxs[..nx], &weight);
         }
         let mut rows = lanczos.then(|| LanczosTaps::new(j0, dy, self.yscale));
         let (data, valid) = (self.src.bands[b], self.src.valid[b].as_deref());
@@ -8456,21 +8443,7 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
             }
             return true;
         }
-        let mut ix = floor_i(xa);
-        let mut iy = floor_i(ya);
-        let mut rx = 1.5 - (sx - ix as f64);
-        let mut ry = 1.5 - (sy - iy as f64);
-        let (mut last_x, mut last_y) = (1, 1);
-        if ix == -1 && !self.periodic_x {
-            ix = 0;
-            rx = 1.0;
-            last_x = 0;
-        }
-        if iy == -1 {
-            iy = 0;
-            ry = 1.0;
-            last_y = 0;
-        }
+        let ((ix, rx, last_x), (iy, ry, last_y)) = (bilinear_start(sx, !self.periodic_x), bilinear_start(sy, true));
         let width = self.src.width as i64;
         let row0 = (self.win.sy as i64 + iy - self.src.origin.1 as i64) * width + self.win.sx as i64 - self.src.origin.0 as i64;
         let direct = sink.direct_out::<O>();
@@ -8513,14 +8486,8 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
         if (!self.periodic_x && (ix - 1 < 0 || ix + 2 >= self.win.sw as i64)) || iy - 1 < 0 || iy + 2 >= self.win.sh as i64 {
             return self.bilinear_unmasked(sx, sy, sink, bands, out_i);
         }
-        let weights = |x: f64| {
-            let half = 0.5 * x;
-            let three = 3.0 * x;
-            let half2 = half * x;
-            [half * (-1.0 + x * (2.0 - x)), 1.0 + half2 * (-5.0 + three), half * (1.0 + x * (4.0 - three)), half2 * (-1.0 + x)]
-        };
-        let cx = weights(sx - 0.5 - ix as f64);
-        let cy = weights(sy - 0.5 - iy as f64);
+        let cx = cubic_weights(sx - 0.5 - ix as f64);
+        let cy = cubic_weights(sy - 0.5 - iy as f64);
         let direct = sink.direct_out::<O>();
         let split = !self.seq_accum && T::ALWAYS_FINITE && T::SIZE <= 4 && O::DATA_TYPE != DataType::F64;
         if !self.periodic_x {
@@ -8572,47 +8539,12 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
         out_i: usize,
         weight: impl Fn(f64) -> f64,
     ) -> bool {
-        let ((xr, yr), (init_x, init_y)) = (self.reach, self.init);
-        let ix = floor_i(sx - 0.5);
-        let iy = floor_i(sy - 0.5);
-        let dx = sx - 0.5 - ix as f64;
-        let dy = sy - 0.5 - iy as f64;
-        let (w, h) = (self.win.sw as i64, self.win.sh as i64);
-        let (mut j0, mut j1) = (init_y, yr);
-        if iy + j0 < 0 {
-            j0 = -iy;
-        }
-        if iy + j1 >= h {
-            j1 = h - iy - 1;
-        }
-        let (mut i0, mut i1) = (init_x, xr);
-        if !self.periodic_x && ix + i0 < 0 {
-            i0 = -ix;
-        }
-        if !self.periodic_x && ix + i1 >= w {
-            i1 = w - ix - 1;
-        }
-        if self.method == Resampling::Lanczos {
-            let (fx, fy) = (self.xscale.min(1.0), self.yscale.min(1.0));
-            while (i0 as f64 - dx) * fx < -3.0 {
-                i0 += 1;
-            }
-            while (i1 as f64 - dx) * fx > 3.0 {
-                i1 -= 1;
-            }
-            while (j0 as f64 - dy) * fy < -3.0 {
-                j0 += 1;
-            }
-            while (j1 as f64 - dy) * fy > 3.0 {
-                j1 -= 1;
-            }
-        }
+        let Footprint { ix, iy, dx, dy, i0, i1, j0, j1 } = self.footprint(sx, sy);
         let nx = (i1 - i0 + 1).max(0) as usize;
         let ny = (j1 - j0 + 1).max(0) as usize;
         if nx == 0 || ny == 0 {
             return false;
         }
-        let wfn = |d: f64, s: f64| if s < 1.0 { weight(d * s) } else { weight(d) };
         if !T::ALWAYS_FINITE && !self.periodic_x {
             // A float source's footprints of bilinear and cubic below a scale of 1 (2, 4 or 6
             // taps), and of Lanczos, their sizes known so that their loops unroll: the weights
@@ -8620,17 +8552,8 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
             macro_rules! fixed {
                 ($nx:literal, $ny:literal) => {{
                     let (mut wxs, mut wys) = ([0.0f64; $nx], [0.0f64; $ny]);
-                    if self.method == Resampling::Lanczos && self.gdal_lanczos {
-                        LanczosTaps::fill(i0, dx, self.xscale, &mut wxs);
-                        LanczosTaps::fill(j0, dy, self.yscale, &mut wys);
-                    } else {
-                        for (n, w) in wxs.iter_mut().enumerate() {
-                            *w = wfn((i0 + n as i64) as f64 - dx, self.xscale);
-                        }
-                        for (n, w) in wys.iter_mut().enumerate() {
-                            *w = wfn((j0 + n as i64) as f64 - dy, self.yscale);
-                        }
-                    }
+                    self.fill_weights(i0, dx, self.xscale, &mut wxs, &weight);
+                    self.fill_weights(j0, dy, self.yscale, &mut wys, &weight);
                     return self.apply_float_weights(ix + i0, iy + j0, &wxs, &wys, sink, bands, out_i);
                 }};
             }
@@ -8648,33 +8571,15 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
             // Keep the common small footprint in 64-byte arrays (no 1 KB stack zeroing per pixel).
             let mut wxs = [0.0f64; 8];
             let mut wys = [0.0f64; 8];
-            if self.method == Resampling::Lanczos && self.gdal_lanczos {
-                LanczosTaps::fill(i0, dx, self.xscale, &mut wxs[..nx]);
-                LanczosTaps::fill(j0, dy, self.yscale, &mut wys[..ny]);
-            } else {
-                for (n, w) in wxs[..nx].iter_mut().enumerate() {
-                    *w = wfn((i0 + n as i64) as f64 - dx, self.xscale);
-                }
-                for (n, w) in wys[..ny].iter_mut().enumerate() {
-                    *w = wfn((j0 + n as i64) as f64 - dy, self.yscale);
-                }
-            }
+            self.fill_weights(i0, dx, self.xscale, &mut wxs[..nx], &weight);
+            self.fill_weights(j0, dy, self.yscale, &mut wys[..ny], &weight);
             return self.apply_unmasked_weights(ix + i0, iy + j0, &wxs[..nx], &wys[..ny], sink, bands, out_i);
         }
         if !self.periodic_x && nx <= 64 && ny <= 64 {
             let mut wxs = [0.0f64; 64];
             let mut wys = [0.0f64; 64];
-            if self.method == Resampling::Lanczos && self.gdal_lanczos {
-                LanczosTaps::fill(i0, dx, self.xscale, &mut wxs[..nx]);
-                LanczosTaps::fill(j0, dy, self.yscale, &mut wys[..ny]);
-            } else {
-                for (n, w) in wxs[..nx].iter_mut().enumerate() {
-                    *w = wfn((i0 + n as i64) as f64 - dx, self.xscale);
-                }
-                for (n, w) in wys[..ny].iter_mut().enumerate() {
-                    *w = wfn((j0 + n as i64) as f64 - dy, self.yscale);
-                }
-            }
+            self.fill_weights(i0, dx, self.xscale, &mut wxs[..nx], &weight);
+            self.fill_weights(j0, dy, self.yscale, &mut wys[..ny], &weight);
             return self.apply_unmasked_weights(ix + i0, iy + j0, &wxs[..nx], &wys[..ny], sink, bands, out_i);
         }
         let mut found = false;
@@ -8838,21 +8743,7 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
     /// (GDAL 3.13.3's `GWKBilinearResample4Sample()` with `pafUnifiedSrcDensity`).
     fn bilinear_with_density(&self, b: usize, sx: f64, sy: f64) -> Option<(f64, f64)> {
         let (w, h) = (self.win.sw as i64, self.win.sh as i64);
-        let mut ix = floor_i(sx - 0.5);
-        let mut iy = floor_i(sy - 0.5);
-        let mut rx = 1.5 - (sx - ix as f64);
-        let mut ry = 1.5 - (sy - iy as f64);
-        let (mut last_x, mut last_y) = (1, 1);
-        if ix == -1 && !self.periodic_x {
-            ix = 0;
-            rx = 1.0;
-            last_x = 0;
-        }
-        if iy == -1 {
-            iy = 0;
-            ry = 1.0;
-            last_y = 0;
-        }
+        let ((ix, rx, last_x), (iy, ry, last_y)) = (bilinear_start(sx, !self.periodic_x), bilinear_start(sy, true));
         let band = self.src.bands[b];
         let mask = self.src.valid[b].as_ref();
         let density = self.src.density;
@@ -8894,13 +8785,7 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
         if (!self.periodic_x && (ix - 1 < 0 || ix + 2 >= self.win.sw as i64)) || iy - 1 < 0 || iy + 2 >= self.win.sh as i64 {
             return self.bilinear_with_density(b, sx, sy);
         }
-        let weights = |x: f64| {
-            let half = 0.5 * x;
-            let three = 3.0 * x;
-            let half2 = half * x;
-            [half * (-1.0 + x * (2.0 - x)), 1.0 + half2 * (-5.0 + three), half * (1.0 + x * (4.0 - three)), half2 * (-1.0 + x)]
-        };
-        let cx = weights(sx - 0.5 - ix as f64);
+        let cx = cubic_weights(sx - 0.5 - ix as f64);
         let mut rows = [0.0; 4];
         let mut d_rows = [0.0; 4];
         for j in 0..4 {
@@ -8921,7 +8806,7 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
             rows[j] = acc;
             d_rows[j] = d_acc;
         }
-        let cy = weights(sy - 0.5 - iy as f64);
+        let cy = cubic_weights(sy - 0.5 - iy as f64);
         let v = cy[0] * rows[0] + cy[1] * rows[1] + cy[2] * rows[2] + cy[3] * rows[3];
         let d = cy[0] * d_rows[0] + cy[1] * d_rows[1] + cy[2] * d_rows[2] + cy[3] * d_rows[3];
         Some((v, d))
@@ -8939,66 +8824,18 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
 
     #[inline(always)]
     fn general_with_density_fn(&self, b: usize, sx: f64, sy: f64, weight: impl Fn(f64) -> f64) -> Option<(f64, f64)> {
-        let ((xr, yr), (init_x, init_y)) = (self.reach, self.init);
-        let ix = floor_i(sx - 0.5);
-        let iy = floor_i(sy - 0.5);
-        let dx = sx - 0.5 - ix as f64;
-        let dy = sy - 0.5 - iy as f64;
-        let (w, h) = (self.win.sw as i64, self.win.sh as i64);
-        let (mut j0, mut j1) = (init_y, yr);
-        if iy + j0 < 0 {
-            j0 = -iy;
+        let footprint = self.footprint(sx, sy);
+        if !self.enough_valid(b, &footprint) {
+            return None;
         }
-        if iy + j1 >= h {
-            j1 = h - iy - 1;
-        }
-        let (mut i0, mut i1) = (init_x, xr);
-        if !self.periodic_x && ix + i0 < 0 {
-            i0 = -ix;
-        }
-        if !self.periodic_x && ix + i1 >= w {
-            i1 = w - ix - 1;
-        }
-        let masked = self.src.valid[b].is_some();
-        if self.method == Resampling::Lanczos {
-            let (fx, fy) = (self.xscale.min(1.0), self.yscale.min(1.0));
-            while (i0 as f64 - dx) * fx < -3.0 {
-                i0 += 1;
-            }
-            while (i1 as f64 - dx) * fx > 3.0 {
-                i1 -= 1;
-            }
-            while (j0 as f64 - dy) * fy < -3.0 {
-                j0 += 1;
-            }
-            while (j1 as f64 - dy) * fy > 3.0 {
-                j1 -= 1;
-            }
-            if masked && !self.has_alpha {
-                let mut count = 0;
-                for j in j0..=j1 {
-                    for i in i0..=i1 {
-                        if self.valid(b, self.column(ix + i) as usize, (iy + j) as usize) {
-                            count += 1;
-                        }
-                    }
-                }
-                if count < (j1 - j0 + 1) * (i1 - i0 + 1) / 2 {
-                    return None;
-                }
-            }
-        }
+        let Footprint { ix, iy, dx, dy, i0, i1, j0, j1 } = footprint;
         let wfn = |d: f64, s: f64| if s < 1.0 { weight(d * s) } else { weight(d) };
         let lanczos = self.method == Resampling::Lanczos && self.gdal_lanczos;
         let mut wxs = [0.0f64; 64];
         let nx = (i1 - i0 + 1).max(0) as usize;
         let hoisted = nx <= wxs.len();
-        if hoisted && lanczos {
-            LanczosTaps::fill(i0, dx, self.xscale, &mut wxs[..nx]);
-        } else if hoisted {
-            for (n, w) in wxs[..nx].iter_mut().enumerate() {
-                *w = wfn((i0 + n as i64) as f64 - dx, self.xscale);
-            }
+        if hoisted {
+            self.fill_weights(i0, dx, self.xscale, &mut wxs[..nx], &weight);
         }
         let mut rows = lanczos.then(|| LanczosTaps::new(j0, dy, self.yscale));
         let (data, valid, density) = (self.src.bands[b], self.src.valid[b].as_deref(), self.src.density);
@@ -9040,6 +8877,38 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
         }
         if !(0.99999..=1.00001).contains(&wsum) { Some((acc / wsum, d_acc / wsum)) } else { Some((acc, d_acc)) }
     }
+}
+
+/// The taps of a separable kernel: columns `ix + i0..=ix + i1` and rows `iy + j0..=iy + j1` of the
+/// window, for a sample `(dx, dy)` past the centre of pixel `(ix, iy)`.
+struct Footprint {
+    ix: i64,
+    iy: i64,
+    dx: f64,
+    dy: f64,
+    i0: i64,
+    i1: i64,
+    j0: i64,
+    j1: i64,
+}
+
+/// Along one axis, a bilinear sample's first tap, that tap's weight, and the offset of its last tap.
+/// Clamped at the source's first column or row, the sample takes that one only: the next one, of
+/// weight zero, lies outside its footprint ([`WarpContext::tap_box`]) and is not read, so a
+/// non-finite value there cannot reach it whatever window the chunk holds.
+#[inline(always)]
+fn bilinear_start(s: f64, clamp: bool) -> (i64, f64, i64) {
+    let i = floor_i(s - 0.5);
+    if i == -1 && clamp { (0, 1.0, 0) } else { (i, 1.5 - (s - i as f64), 1) }
+}
+
+/// The weights of the four taps around a cubic sample `x` past the second one.
+#[inline(always)]
+fn cubic_weights(x: f64) -> [f64; 4] {
+    let half = 0.5 * x;
+    let three = 3.0 * x;
+    let half2 = half * x;
+    [half * (-1.0 + x * (2.0 - x)), 1.0 + half2 * (-5.0 + three), half * (1.0 + x * (4.0 - three)), half2 * (-1.0 + x)]
 }
 
 /// Sequential left-to-right separable 2D convolution matching `Kernel::general_with` and GDAL's

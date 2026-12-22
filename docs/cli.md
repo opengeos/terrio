@@ -2473,7 +2473,9 @@ terrio fill-nodata image.tif filled.tif --band 2 --mask validity.tif --interpola
 
 Fills holes in one band using GDAL's four-quadrant inverse-distance (`inv_dist`, the
 default) or nearest interpolation. The output contains the selected band, retaining its
-type, nodata and georeferencing. Valid source pixels are preserved exactly. The mask's
+type, nodata, georeferencing, description, unit, scale, offset, color table and metadata items,
+except the statistics, which no longer describe it (GDAL 3.13.4 keeps them, and drops the unit).
+Valid source pixels are preserved exactly. The mask's
 first band is zero at holes and nonzero at donor pixels; without `--mask`, the source's
 internal/sidecar validity mask is used, otherwise its nodata value. Mask dimensions must
 match the input; mask georeferencing is ignored. `--max-distance` is in pixels (100 by
@@ -2500,7 +2502,8 @@ type), `linear` over the Delaunay triangulation of the valid pixels, or `cubic` 
 they interpolate along it. Of equally near pixels, `nearest` takes the leftmost, then the uppermost.
 NaN pixels count as valid unless a mask excludes them or, without a mask, NaN is the nodata
 value, and spread to the pixels filled from them; `--nan-missing` fills them too. The output keeps
-the band's nodata, description, unit, scale and offset: stored values are interpolated.
+the band's nodata, description, unit, scale and offset: stored values are interpolated. With
+`nearest`, it also keeps the band's color table and categories.
 
 Distances are in the raster's coordinates, so non-square pixels are taken into account. Rotated
 rasters are supported, sheared ones and complex bands are not. The mask, the output and its options
