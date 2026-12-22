@@ -467,9 +467,16 @@ pub(crate) fn writable_local_file(path: &str) -> Result<PathBuf> {
     // WASI reports no permission bits, which Permissions::readonly() reads as read-only;
     // opening for writing without creating or truncating checks writability instead.
     let read_only = if cfg!(target_os = "wasi") {
+        // WASI preview 1 ENOTCAPABLE (76) maps to ErrorKind::Uncategorized in Rust std.
+        const WASI_ENOTCAPABLE: i32 = 76;
         match std::fs::OpenOptions::new().write(true).open(&p) {
             Ok(_) => false,
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem) => true,
+            Err(e)
+                if matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem)
+                    || e.raw_os_error() == Some(WASI_ENOTCAPABLE) =>
+            {
+                true
+            }
             Err(e) => return Err(Error::Io(e)),
         }
     } else {

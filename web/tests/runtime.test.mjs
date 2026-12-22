@@ -330,6 +330,7 @@ test("a GeoTIFF is changed in place", { skip: !module && "set TERRIO_WASM" }, ()
     return stdout;
   };
   run("overviews", "in.tif", "2");
+  assert.match(run("info", "in.tif"), /Overviews: 1x1/);
   run("edit-raster", "in.tif", "--nodata", "5");
   assert.match(run("info", "in.tif"), /nodata.*5/i);
   run("calc", "-A", "in.tif", "--calc", "A+7", "other.tif");
