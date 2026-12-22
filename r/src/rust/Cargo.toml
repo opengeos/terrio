@@ -21,7 +21,9 @@ crate-type = ["staticlib", "lib"]
 doctest = false
 
 [features]
-default = ["remote", "zarr", "netcdf-hdf5", "flatgeobuf", "tiles", "webp", "crs-fallback", "vector-ops"]
+default = ["parquet", "remote", "zarr", "netcdf-hdf5", "flatgeobuf", "tiles", "webp", "crs-fallback", "vector-ops"]
+# Pure-Rust GeoParquet and Parquet vector reader & writer (WASM-safe).
+parquet = ["terrio/parquet"]
 # HTTP(S), S3, GCS and Azure inputs, range reads of remote COGs, GeoParquet, FlatGeobuf, Zarr and PMTiles (native builds only).
 remote = ["terrio/remote"]
 # Pure-Rust Zarr v2/v3 and GeoZarr (adds only lz4_flex, WASM-safe).
@@ -43,7 +45,7 @@ vector-ops = ["terrio/vector-ops"]
 arrow-array = { version = "60", features = ["ffi"] }
 savvy = "0.11.0"
 serde_json = "1"
-terrio = { path = "../../../crates/terrio", default-features = false, features = ["parquet"] }
+terrio = { path = "../../../crates/terrio", default-features = false }
 
 [profile.release]
 panic = "unwind"

@@ -15,3 +15,5 @@
 ^.*\.Rproj$
 ^\.Rproj\.user$
 ^tests/testthat/_problems$
+^cran-comments\.md$
+^CRAN-SUBMISSION$

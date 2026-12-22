@@ -27,6 +27,23 @@ pub(super) struct ClassTable {
     pub columns: Vec<Column>,
     /// With a `T_Type` column: the tables of the classes that share this one, itself included.
     pub types: Option<Vec<String>>,
+    /// The table of an association, not of a class.
+    pub association: bool,
+    /// The columns that refer to another table: the roles of an association, or the associations embedded in a class.
+    pub foreign_keys: Vec<ForeignKey>,
+    /// The columns, by position, of the constraints that SQLite gives an index to.
+    pub autoindexes: Vec<Vec<usize>>,
+}
+
+/// A column that refers to the table of another class.
+pub(super) struct ForeignKey {
+    /// The qualified name of the role, `Model.Topic.Association.role`.
+    pub ili: String,
+    pub column: String,
+    pub target: String,
+    pub index: String,
+    /// The position of the column in its table.
+    pub position: usize,
 }
 
 /// A class of a model, with the table it is named after (which an abstract class or a `superClass` does not have).
@@ -189,9 +206,19 @@ pub(super) fn database(source: &Source, classes: Vec<ClassTable>, members: Vec<M
             let list = types.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(",");
             column_props.push(vec![text(table), Value::Null, text("T_Type"), text("ch.ehi.ili2db.types"), text(format!("[{list}]"))]);
         }
-        table_props.push(vec![text(table), text("ch.ehi.ili2db.tableKind"), text("CLASS")]);
+        table_props.push(vec![text(table), text("ch.ehi.ili2db.tableKind"), text(if class.association { "ASSOCIATION" } else { "CLASS" })]);
         if let Some(name) = &class.display_name {
             table_props.push(vec![text(table), text("ch.ehi.ili2db.dispName"), text(name.as_str())]);
+        }
+        for key in &class.foreign_keys {
+            attribute_names.push(vec![text(key.ili.as_str()), text(key.column.as_str()), text(table), text(key.target.as_str())]);
+            column_props.push(vec![
+                text(table),
+                Value::Null,
+                text(key.column.as_str()),
+                text("ch.ehi.ili2db.foreignKey"),
+                text(key.target.as_str()),
+            ]);
         }
         for column in &class.columns {
             attribute_names.push(vec![
@@ -278,7 +305,11 @@ pub(super) fn database(source: &Source, classes: Vec<ClassTable>, members: Vec<M
         let index = class.index;
         let sql = format!("CREATE INDEX {index} ON {} ( t_basket )", class.name);
         indexes.push(Index { name: index, table: class.name.clone(), sql, columns: vec![1] });
-        tables.push(Table { name: class.name, sql: class.sql, rows: Vec::new(), autoindexes: Vec::new() });
+        for key in class.foreign_keys {
+            let sql = format!("CREATE INDEX {} ON {} ( {} )", key.index, class.name, key.column);
+            indexes.push(Index { name: key.index, table: class.name.clone(), sql, columns: vec![key.position] });
+        }
+        tables.push(Table { name: class.name, sql: class.sql, rows: Vec::new(), autoindexes: class.autoindexes });
     }
     indexes.push(Index { name: BASKET_INDEX_NAME.into(), table: "T_ILI2DB_BASKET".into(), sql: BASKET_INDEX.into(), columns: vec![1] });
     let mut system: Vec<Table> = SYSTEM.iter().zip(system_rows).map(|(t, rows)| declared(t, numbered(rows))).collect();

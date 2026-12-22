@@ -98,9 +98,9 @@ test_that("tr_vector() and tr_clip() accept wk vectors preserving and overriding
   rw <- tr_warp(r, cutline = wk_poly, crop_to_cutline = TRUE)
   expect_identical(dim(rw), c(6L, 6L, 1L))
 
-  zs <- tr_zonal_stats(wk_poly, r, stats = "mean")
+  zs <- as.data.frame(tr_zonal_stats(wk_poly, r, stats = "mean"))
   expect_identical(nrow(zs), 1L)
-  expect_true(is.finite(zs$mean))
+  expect_true(is.finite(zs$raster1_b1_mean))
 })
 
 test_that("a custom PROJ CRS without an authority code still reaches wk_crs()", {

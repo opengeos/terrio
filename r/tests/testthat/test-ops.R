@@ -78,7 +78,7 @@ test_that("tr_clip(mask = TRUE) (gdalwarp -cutline -crop_to_cutline) and all 6 t
   # 1. Slope: exact degrees = atan(5) * 180 / pi, exact percent = 500%
   slp_deg <- as.matrix(tr_dem(dem_plane, "slope"))[3:18, 3:18]
   expect_equal(slp_deg, matrix(atan(5.0) * 180.0 / pi, 16L, 16L), tolerance = 1e-4)
-  slp_pct <- as.matrix(tr_dem(dem_plane, "slope", slope_percent = TRUE))[3:18, 3:18]
+  slp_pct <- as.matrix(tr_dem(dem_plane, "slope", percent = TRUE))[3:18, 3:18]
   expect_equal(slp_pct, matrix(500.0, 16L, 16L), tolerance = 1e-3)
 
   # 2. Aspect: uphill is NE (atan2(3, 4) = 36.8698976 deg), so downslope aspect = 216.8698976 deg
@@ -123,27 +123,76 @@ test_that("tr_clip(mask = TRUE) (gdalwarp -cutline -crop_to_cutline) and all 6 t
   }
 })
 
-test_that("tr_zonal computes exact fractional pixel-area coverage reductions", {
-  r <- tr_raster(matrix(c(10, 30, 20, 40), nrow = 2, ncol = 2, byrow = TRUE),
-               ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:3857")
-  zone <- tr_vector("POLYGON ((0 1, 1.5 1, 1.5 2, 0 2, 0 1))", crs = "EPSG:3857")
-  zres <- tr_zonal_stats(zone, r, stats = c("mean", "sum", "min", "max", "quantile_50"), fractional = TRUE)
-  expect_equal(zres$mean, (1.0 * 10 + 0.5 * 30) / 1.5, tolerance = 1e-6)
-  expect_equal(zres$sum, 1.0 * 10 + 0.5 * 30, tolerance = 1e-6)
-  expect_equal(zres$min, 10)
-  expect_equal(zres$max, 30)
+zonal_fixture <- function() {
+  list(
+    r = tr_raster(matrix(c(10, 30, 20, 40), nrow = 2, ncol = 2, byrow = TRUE),
+                  ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:3857"),
+    zone = tr_vector("POLYGON ((0 1, 1.5 1, 1.5 2, 0 2, 0 1))", crs = "EPSG:3857")
+  )
+}
+
+test_that("tr_zonal_stats computes exact fractional pixel-area coverage reductions", {
+  f <- zonal_fixture()
+  zres <- as.data.frame(tr_zonal_stats(f$zone, f$r, stats = c("mean", "sum", "min", "max", "quantile_50"), fractional = TRUE))
+  expect_equal(zres$raster1_b1_mean, (1.0 * 10 + 0.5 * 30) / 1.5, tolerance = 1e-6)
+  expect_equal(zres$raster1_b1_sum, 1.0 * 10 + 0.5 * 30, tolerance = 1e-6)
+  expect_equal(zres$raster1_b1_min, 10)
+  expect_equal(zres$raster1_b1_max, 30)
 })
 
-test_that("bind = TRUE refuses a statistic named like an attribute", {
-  r <- tr_raster(matrix(c(10, 30, 20, 40), nrow = 2, ncol = 2, byrow = TRUE),
-               ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:3857")
-  zone <- tr_vector("POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))", crs = "EPSG:3857",
-                  attrs = data.frame(id = 1L, mean = -1))
-  expect_error(tr_zonal_stats(zone, r, stats = "mean", bind = TRUE), "'mean'")
-  zb <- tr_zonal_stats(zone, r, stats = c("sum", "max"), bind = TRUE)
-  expect_identical(names(zb), c("id", "mean", "sum", "max"))
-  expect_equal(zb$mean, -1)
-  expect_equal(zb$sum, 100)
+test_that("tr_zonal_stats returns a terrio_vect with the zone attributes and core's field names", {
+  r <- zonal_fixture()$r
+  zone <- tr_vector("POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))", crs = "EPSG:3857", attrs = data.frame(id = 1L, mean = -1))
+  z <- tr_zonal_stats(zone, r)
+  expect_s3_class(z, "terrio_vect")
+  expect_identical(names(z), c("id", "mean", paste0("raster1_b1_", c("count", "min", "max", "mean", "sum", "stddev"))))
+  df <- as.data.frame(z)
+  expect_equal(df$raster1_b1_sum, 100)
+  expect_equal(df$mean, -1)
+})
+
+test_that("tr_zonal_stats names fields after prefixes for a list of rasters and each requested band", {
+  f <- zonal_fixture()
+  r2 <- tr_raster(array(c(1, 2, 3, 4, 5, 6, 7, 8), c(2, 2, 2)), ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:3857")
+  z <- tr_zonal_stats(f$zone, list(f$r, r2), prefixes = c("a", "b"), bands = 1L, stats = "max")
+  expect_identical(names(z), c("a_b1_max", "b_b1_max"))
+  z2 <- tr_zonal_stats(f$zone, r2, bands = 1:2, stats = "sum")
+  expect_identical(names(z2), c("raster1_b1_sum", "raster1_b2_sum"))
+  z_all <- tr_zonal_stats(f$zone, r2, stats = "sum")
+  expect_identical(names(z_all), c("raster1_b1_sum", "raster1_b2_sum"))
+  expect_error(tr_zonal_stats(f$zone, list(f$r, r2), prefixes = "a"), "one prefix per raster")
+  expect_error(tr_zonal_stats(f$zone, f$r, prefixes = " "), "non-empty")
+  expect_error(tr_zonal_stats(f$zone, list(f$r, r2), prefixes = c("a", "a")), "unique")
+  expect_error(tr_zonal_stats(f$zone, r2, bands = c(1L, 1L)), "unique")
+  expect_error(tr_zonal_stats(f$zone, f$r, bands = 0L), "bands")
+})
+
+test_that("tr_zonal_stats rounds statistics to decimal_places", {
+  r <- tr_raster(matrix(c(1, 2, 2, 2), 2, 2), ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:3857")
+  zone <- tr_vector("POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))", crs = "EPSG:3857")
+  z <- as.data.frame(tr_zonal_stats(zone, r, stats = "mean", decimal_places = 1L))
+  expect_equal(z$raster1_b1_mean, 1.8)
+})
+
+test_that("tr_zonal_stats weighted statistics use weights and weight_band", {
+  f <- zonal_fixture()
+  w <- tr_raster(array(c(1, 1, 1, 1, 3, 1, 1, 1), c(2, 2, 2)), ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:3857")
+  z1 <- as.data.frame(tr_zonal_stats(f$zone, f$r, stats = "weighted_mean", weights = w, weight_band = 1L))
+  z2 <- as.data.frame(tr_zonal_stats(f$zone, f$r, stats = "weighted_mean", weights = w, weight_band = 2L))
+  expect_equal(z1$raster1_b1_weighted_mean, 20, tolerance = 1e-6)
+  expect_equal(z2$raster1_b1_weighted_mean, (10 * 3 + 30 * 1) / 4, tolerance = 1e-6)
+  expect_error(tr_zonal_stats(f$zone, f$r, stats = "weighted_mean", weights = w, weight_band = 3L))
+})
+
+test_that("tr_zonal_stats reprojects output geometries to dst_crs", {
+  f <- zonal_fixture()
+  z <- tr_zonal_stats(f$zone, f$r, stats = "sum", dst_crs = "EPSG:4326")
+  expect_true(all(abs(unname(tr_bounds(z))) < 1))
+})
+
+test_that("tr_zonal_stats uses the named layer of the zones", {
+  f <- zonal_fixture()
+  expect_error(tr_zonal_stats(f$zone, f$r, layer = "no_such_layer"), "not found")
 })
 
 test_that("an unknown vector creation option is an error and writes nothing", {
@@ -164,6 +213,51 @@ test_that("tr_dem leaves edge cells as nodata unless compute_edges = TRUE, as gd
   expect_false(anyNA(as.matrix(tr_dem(dem, "slope", compute_edges = TRUE))))
   expect_error(tr_dem(dem, "slope", alg = "Wilson"), "gradient")
   expect_error(tr_dem(dem, "TPI", alg = "Horn"), "alg")
+})
+
+test_that("tr_dem validates exclusive options and a required processing, as terrio.dem does", {
+  m <- outer(1:6, 1:6, function(i, j) 3 * i + 4 * j)
+  dem <- tr_raster(m, ext = c(xmin = 0, ymin = 0, xmax = 60, ymax = 60), crs = "EPSG:3857")
+  expect_error(tr_dem(dem), "processing")
+  expect_error(tr_dem(dem, "hillshade", combined = TRUE, igor = TRUE), "exclude each other")
+  expect_error(tr_dem(dem, "hillshade", multidirectional = TRUE, azimuth = 10), "azimuth")
+  expect_error(tr_dem(dem, "hillshade", igor = TRUE, altitude = 10), "altitude")
+  expect_error(tr_dem(dem, "color-relief"), "color_file")
+  expect_error(tr_dem(dem, "slope", color_file = "x.txt"), "color_file")
+  expect_error(tr_dem(dem, "slope", max_memory_mib = 8), "dst")
+  expect_error(tr_dem(dem, "slope", dst = tempfile(fileext = ".vrt")), "VRT")
+  expect_error(tr_dem(dem, "slope", dst = tempfile(fileext = ".tif"), format = "nope"), "driver")
+  expect_error(tr_dem(dem, "slope", dst = tempfile(fileext = ".tif"), options = list(1)), "named")
+  expect_error(
+    tr_dem(dem, "slope", dst = tempfile(fileext = ".tif"), options = c(COMPRESS = "NONE", compress = "LZW")),
+    "duplicate"
+  )
+  expect_true(is.finite(max(as.matrix(tr_dem(dem, "slope", xscale = 2, yscale = 3, compute_edges = TRUE)))))
+})
+
+test_that("tr_dem color-relief maps elevations through a gdaldem color file", {
+  m <- matrix(seq(0, 100, length.out = 25), 5, 5)
+  dem <- tr_raster(m, ext = c(xmin = 0, ymin = 0, xmax = 50, ymax = 50), crs = "EPSG:3857")
+  cf <- tempfile(fileext = ".txt")
+  on.exit(unlink(cf), add = TRUE)
+  writeLines(c("0 0 0 0", "100 255 255 255"), cf)
+  out <- tr_dem(dem, "color-relief", color_file = cf)
+  expect_identical(dim(out)[3L], 3L)
+  a <- tr_read(out)
+  expect_equal(as.numeric(a[1L, 1L, 1L]), 0)
+  expect_equal(as.numeric(a[5L, 5L, 1L]), 255)
+  expect_identical(dim(tr_dem(dem, "color-relief", color_file = cf, alpha = TRUE))[3L], 4L)
+})
+
+test_that("tr_dem with dst writes the file and returns a lazy raster equal to the in-memory result", {
+  m <- outer(1:12, 1:12, function(i, j) 3 * i^1.5 + 4 * j)
+  dem <- tr_raster(m, ext = c(xmin = 0, ymin = 0, xmax = 120, ymax = 120), crs = "EPSG:3857")
+  tf <- tempfile(fileext = ".tif")
+  on.exit(unlink(tf), add = TRUE)
+  out <- tr_dem(dem, "slope", dst = tf, compress = "DEFLATE", tile_size = 16L, options = list(PREDICTOR = 3))
+  expect_true(file.exists(tf))
+  expect_s3_class(out, "terrio_rast")
+  expect_equal(as.matrix(out), as.matrix(tr_dem(dem, "slope")))
 })
 
 test_that("coordinates and grid sizes are read by name, never by guessed position", {
@@ -259,11 +353,11 @@ test_that("geom_cols must name columns, numeric coordinates stay exact, cog with
   expect_error(tr_write(r, tempfile(fileext = ".png"), driver = "PNG", cog = TRUE), "conflicts")
 })
 
-test_that("multi-band weights and arguments a file read would drop are refused", {
+test_that("an out-of-range weight_band and arguments a file read would drop are refused", {
   r <- tr_raster(matrix(1:100, 10, 10), ext = c(xmin = 0, ymin = 0, xmax = 10, ymax = 10), crs = "EPSG:4326")
   w2 <- tr_raster(array(1, c(10, 10, 2)), ext = c(xmin = 0, ymin = 0, xmax = 10, ymax = 10), crs = "EPSG:4326")
   zones <- tr_vector("POLYGON ((1 1, 9 1, 9 9, 1 9, 1 1))", crs = "EPSG:4326")
-  expect_error(tr_zonal_stats(zones, r, weights = w2), "single-band")
+  expect_error(tr_zonal_stats(zones, r, stats = "weighted_mean", weights = w2, weight_band = 3L))
 
   f <- tempfile(fileext = ".tif")
   tr_write(r, f)
@@ -393,4 +487,146 @@ test_that("tr_write() dispatches to the raster and vector writers", {
   expect_equal(as.array(tr_raster(fr2)), as.array(tr_raster(fr)))
   expect_identical(as.data.frame(tr_vector(fv2))$a, "p")
   expect_error(tr_write(v, tempfile(fileext = ".fgb"), cog = TRUE), "unused argument")
+})
+
+warp_src <- function() {
+  tr_raster(matrix(as.double(1:16), 4, 4, byrow = TRUE), ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4), crs = "EPSG:4326")
+}
+
+test_that("tr_warp resampling \"near\" is the default and \"nearest\" is the same method", {
+  r <- warp_src()
+  expect_identical(tr_read(tr_warp(r, res = 0.5)), tr_read(tr_warp(r, res = 0.5, resampling = "near")))
+  expect_identical(tr_read(tr_warp(r, res = 0.5, resampling = "nearest")), tr_read(tr_warp(r, res = 0.5)))
+})
+
+test_that("tr_warp(src_nodata =) treats that value as missing", {
+  r <- warp_src()
+  w <- tr_warp(r, src_nodata = 6, dst_nodata = -1, res = 1)
+  expect_identical(tr_info(w)$bands$nodata, -1)
+  v <- tr_read(w)
+  expect_true(anyNA(v))
+  expect_false(any(v == 6, na.rm = TRUE))
+  expect_no_error(tr_warp(r, src_nodata = NaN, res = 1))
+})
+
+test_that("tr_warp(dst_nodata =) fills pixels outside the source", {
+  r <- warp_src()
+  w <- tr_warp(r, ext = c(xmin = 0, ymin = 0, xmax = 8, ymax = 4), res = 1, dst_nodata = -7)
+  expect_identical(tr_info(w)$bands$nodata, -7)
+  expect_true(all(is.na(tr_read(w)[, 5:8, 1])))
+})
+
+test_that("tr_warp(datatype =) sets the output type", {
+  w <- tr_warp(warp_src(), datatype = "Float32", res = 1)
+  expect_identical(tr_info(w)$bands$data_type, "Float32")
+})
+
+test_that("tr_warp(error_threshold =) accepts an exact transformer", {
+  r <- warp_src()
+  a <- tr_warp(r, "EPSG:3857", error_threshold = 0)
+  b <- tr_warp(r, "EPSG:3857")
+  expect_identical(dim(a), dim(b))
+  expect_error(tr_warp(r, error_threshold = "x"), "non-negative finite number")
+  expect_error(tr_warp(r, error_threshold = -1), "non-negative finite number")
+})
+
+test_that("tr_warp(overview =) validates the selection", {
+  r <- warp_src()
+  expect_identical(dim(tr_warp(r, overview = "NONE", res = 1)), c(4L, 4L, 1L))
+  expect_error(tr_warp(r, overview = "bogus"))
+})
+
+test_that("tr_warp(ext_crs =) reads ext in that CRS", {
+  r <- warp_src()
+  a <- tr_warp(r, "EPSG:4326", ext = c(xmin = 1, ymin = 1, xmax = 3, ymax = 3), ext_crs = "EPSG:4326", res = 1)
+  expect_equal(as.numeric(tr_bounds(a)), c(1, 1, 3, 3))
+  m <- unname(tr_transform_points(cbind(c(1, 3), c(1, 3)), src_crs = "EPSG:4326", dst_crs = "EPSG:3857"))
+  b <- tr_warp(r, "EPSG:3857", ext = c(xmin = m[1, 1], ymin = m[1, 2], xmax = m[2, 1], ymax = m[2, 2]), res = 111319)
+  c2 <- tr_warp(r, "EPSG:3857", ext = c(xmin = 1, ymin = 1, xmax = 3, ymax = 3), ext_crs = "EPSG:4326", res = 111319)
+  expect_equal(as.numeric(tr_bounds(c2)), as.numeric(tr_bounds(b)), tolerance = 1e-6)
+})
+
+test_that("tr_warp(dst =) writes the result and returns it opened from the file", {
+  r <- warp_src()
+  f <- tempfile(fileext = ".tif")
+  w <- tr_warp(r, res = 0.5, dst = f, compress = "DEFLATE", tile_size = 16L, options = c(PREDICTOR = "2"))
+  expect_true(file.exists(f))
+  expect_identical(dim(w), c(8L, 8L, 1L))
+  expect_identical(tr_read(w), tr_read(tr_warp(r, res = 0.5)))
+  f2 <- tempfile(fileext = ".tif")
+  tr_warp(r, dst = f2, bigtiff = TRUE)
+  expect_true(file.exists(f2))
+})
+
+test_that("tr_warp rejects a VRT output, write options without dst, and duplicate options", {
+  r <- warp_src()
+  expect_error(tr_warp(r, dst = tempfile(fileext = ".vrt")), "VRT")
+  expect_error(tr_warp(r, dst = tempfile(), format = "VRT", options = c(A = "1")), "creation options")
+  expect_error(tr_warp(r, compress = "DEFLATE"), "apply when `dst`")
+  expect_error(tr_warp(r, dst = tempfile(fileext = ".tif"), options = c(A = "1", a = "2")), "duplicate")
+})
+
+test_that("tr_warp(cutline_all_touched = TRUE) and tr_clip(mask = TRUE, all_touched = TRUE) include touched cells", {
+  r <- tr_raster(
+    matrix(seq_len(16), 4, 4, byrow = TRUE),
+    ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4),
+    crs = "EPSG:4326"
+  )
+  # Small polygon inside the bottom row misses all pixel centers (y = 0.5)
+  # but touches the cell.
+  poly <- tr_vector("POLYGON ((0.1 0.1, 0.9 0.1, 0.9 0.4, 0.1 0.4, 0.1 0.1))", crs = "EPSG:4326")
+  w_def <- tr_warp(r, cutline = poly, crop_to_cutline = TRUE, dst_nodata = -99)
+  w_all <- tr_warp(r, cutline = poly, crop_to_cutline = TRUE, cutline_all_touched = TRUE, dst_nodata = -99)
+  c_all <- tr_clip(r, poly, mask = TRUE, all_touched = TRUE)
+  expect_gt(sum(tr_read(w_all) != -99, na.rm = TRUE), sum(tr_read(w_def) != -99, na.rm = TRUE))
+  expect_identical(dim(c_all), dim(w_all))
+})
+
+test_that("tr_dem rejects color-relief flags for other products and treats NA as unset", {
+  r <- tr_raster(
+    matrix(seq_len(16), 4, 4, byrow = TRUE),
+    ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4),
+    crs = "EPSG:3857"
+  )
+  expect_error(tr_dem(r, "slope", alpha = TRUE), "color-relief")
+  expect_error(tr_dem(r, "slope", exact_color_entry = TRUE), "color-relief")
+  expect_error(tr_dem(r, "slope", nearest_color_entry = TRUE), "color-relief")
+  expect_identical(
+    tr_read(tr_dem(r, "slope", scale = NA_real_)),
+    tr_read(tr_dem(r, "slope"))
+  )
+})
+
+test_that("guards reject integer overflow, bad dst, wrong product flags, and non-scalar processing", {
+  r <- tr_raster(
+    matrix(seq_len(16), 4, 4, byrow = TRUE),
+    ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4),
+    crs = "EPSG:3857"
+  )
+  z <- tr_vector("POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0))", crs = "EPSG:3857")
+  expect_error(tr_warp(r, dst = tempfile(fileext = ".tif"), tile_size = 3e9), "tile_size")
+  expect_error(tr_warp(r, dst = c("a.tif", "b.tif")), "dst")
+  expect_error(tr_warp(r, dst = NA_character_), "dst")
+  expect_error(tr_zonal_stats(z, r, decimal_places = 16L), "0 and 15")
+  expect_error(tr_zonal_stats(z, r, decimal_places = 3e9), "0 and 15")
+  expect_error(tr_zonal_stats(z, r, weight_band = 3e9), "weight_band")
+  expect_error(tr_dem(r, c("slope", "aspect")), "processing")
+  expect_error(tr_dem(r, "slope", combined = TRUE), "hillshade")
+  expect_error(tr_dem(r, "hillshade", percent = TRUE), "slope")
+  expect_error(tr_dem(r, "slope", trigonometric = TRUE), "aspect")
+})
+
+test_that("tr_warp and tr_dem refuse to overwrite existing dst unless overwrite = TRUE", {
+  r <- tr_raster(
+    matrix(seq_len(16), 4, 4, byrow = TRUE),
+    ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4),
+    crs = "EPSG:3857"
+  )
+  out <- tempfile(fileext = ".tif")
+  on.exit(unlink(out), add = TRUE)
+  tr_write(r, out)
+  expect_error(tr_warp(r, dst = out), "overwrite = TRUE")
+  expect_error(tr_dem(r, "slope", dst = out), "overwrite = TRUE")
+  expect_no_error(tr_warp(r, dst = out, overwrite = TRUE))
+  expect_no_error(tr_dem(r, "slope", dst = out, overwrite = TRUE))
 })
