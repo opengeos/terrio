@@ -298,7 +298,7 @@ tr_transform_points <- function(x, src_crs, dst_crs) {
 #'   string).
 #' @param y A `terrio_rast`, or a list of them.
 #' @param bands Integer vector of band numbers (from 1) to summarize in each
-#'   raster. `NULL` (default) is band 1.
+#'   raster. `NULL` (default) summarizes all bands.
 #' @param prefixes Character vector with one field prefix per raster. `NULL`
 #'   (default) is `"raster1"`, `"raster2"`, ... Fields are named
 #'   `PREFIX_bN_STATISTIC`, for example `raster1_b1_mean`.
@@ -350,12 +350,17 @@ tr_zonal_stats <- function(
   if (!is.list(rasters) || length(rasters) == 0L || !all(vapply(rasters, inherits, logical(1), "terrio_rast"))) {
     stop("`y` must be a `terrio_rast` or a list of them.", call. = FALSE)
   }
-  bands <- if (is.null(bands)) 1L else bands
-  if (!is.numeric(bands) || length(bands) == 0L || anyNA(bands) || any(!is.finite(bands)) ||
-      any(bands != floor(bands)) || any(bands < 1) || any(bands > .Machine$integer.max)) {
-    stop("`bands` must be integers >= 1.", call. = FALSE)
+  user_bands <- bands
+  if (!is.null(user_bands)) {
+    if (!is.numeric(user_bands) || length(user_bands) == 0L || anyNA(user_bands) || any(!is.finite(user_bands)) ||
+        any(user_bands != floor(user_bands)) || any(user_bands < 1) || any(user_bands > .Machine$integer.max)) {
+      stop("`bands` must be integers >= 1.", call. = FALSE)
+    }
+    user_bands <- as.integer(user_bands)
+    if (anyDuplicated(user_bands)) {
+      stop("`bands` must be unique.", call. = FALSE)
+    }
   }
-  bands <- as.integer(bands)
   prefixes <- if (is.null(prefixes)) paste0("raster", seq_along(rasters)) else as.character(prefixes)
   if (length(prefixes) != length(rasters)) {
     stop("give one prefix per raster, or omit prefixes", call. = FALSE)
@@ -366,9 +371,6 @@ tr_zonal_stats <- function(
   if (anyDuplicated(prefixes)) {
     stop("`prefixes` must be unique.", call. = FALSE)
   }
-  if (anyDuplicated(bands)) {
-    stop("`bands` must be unique.", call. = FALSE)
-  }
   if (!is.null(decimal_places) && (!is.numeric(decimal_places) || length(decimal_places) != 1L || !is.finite(decimal_places) || decimal_places < 0 || decimal_places > 15 || decimal_places != floor(decimal_places))) {
     stop("`decimal_places` must be an integer between 0 and 15.", call. = FALSE)
   }
@@ -377,7 +379,8 @@ tr_zonal_stats <- function(
   }
   plan <- TrZonalPlan$new()
   for (i in seq_along(rasters)) {
-    plan$add(.rast_handle(rasters[[i]]), bands, prefixes[[i]])
+    b <- if (is.null(user_bands)) seq_len(dim(rasters[[i]])[3L]) else user_bands
+    plan$add(.rast_handle(rasters[[i]]), b, prefixes[[i]])
   }
   wh <- if (is.null(weights)) NULL else .rast_handle(weights)
   h <- plan$run(

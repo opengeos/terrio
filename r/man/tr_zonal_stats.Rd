@@ -26,7 +26,7 @@ string).}
 \item{y}{A \code{terrio_rast}, or a list of them.}
 
 \item{bands}{Integer vector of band numbers (from 1) to summarize in each
-raster. \code{NULL} (default) is band 1.}
+raster. \code{NULL} (default) summarizes all bands.}
 
 \item{prefixes}{Character vector with one field prefix per raster. \code{NULL}
 (default) is \code{"raster1"}, \code{"raster2"}, ... Fields are named
