@@ -1763,9 +1763,14 @@ slope and hillshade, a DEFLATE + floating-point-predictor GeoTIFF read, and zona
 1024 polygons, each on 1 M synthetic pixels. `crates/terrio-cli/benches/cases.txt`: terrio
 commands run in-process on 512 x 512 synthetic rasters and 1024 synthetic polygons
 (`cli <case>` in the comment): reprojection, terrain, raster analysis, GeoTIFF decoding and
-encoding in each compression, COG, Zarr and netCDF, vector conversions and geometry operations. A
-case is one line, `<name> <terrio arguments>`, whose placeholders (`{dem}`, `{classes_lzw}`,
-`{zones_fgb}`, `{out}`...) `crates/terrio-cli/benches/commands.rs` documents. CPU is the
+encoding in each compression, COG, Zarr and netCDF, vector conversions and geometry operations,
+and a matrix of `matrix_*` cells over the input axes (UInt16 with 4 bands and nodata, Int16, COG
+windows and overviews, Blosc and rechunked Zarr, Zarr overviews at 2048 px, warp options, mosaics
+and VRTs, integer calc), so that a speed-up falls into a cell instead of needing a case of its own.
+A case is one line, `<name> <terrio arguments>`, whose placeholders (`{dem}`, `{classes_lzw}`,
+`{s2@2048}`, `{zones_fgb}`, `{out}`...) `crates/terrio-cli/benches/commands.rs` documents; a line
+`input <name> <terrio arguments>` makes an input with a command, uncounted, and words
+`KEY=VALUE` before a case's command set its environment. CPU is the
 instructions executed and speed the estimated
 cycles (instructions plus cache and RAM misses), both from Callgrind; memory is the peak heap of the
 operation, the most heap memory it holds at once beyond its input, its output included (a counting

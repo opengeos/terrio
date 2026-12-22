@@ -133,8 +133,8 @@ jobs:
         run: |
           cargo bench -p terrio --bench instructions --no-run
           cargo bench -p terrio-cli --bench commands --no-run
-          # Three Valgrind runs at once on the runner's 4 cores (counts do not depend on it): the
-          # library, and the commands split by the first letter of their name, about half each.
+          # Four Valgrind runs at once on the runner's 4 cores (counts do not depend on it): the
+          # library, and the commands split in three by the first letter of their name.
           # Callgrind simulates fixed caches, not the host's, so that the estimated cycles of main
           # and the pull request compare across runners.
           export GUNGRAUN_CALLGRIND_ARGS='--I1=32768,8,64 --D1=32768,8,64 --LL=8388608,16,64'
@@ -142,7 +142,8 @@ jobs:
           mkdir -p "$out"
           pids=()
           cargo bench -p terrio --bench instructions -- --output-format=json > "$out/lib.part" & pids+=($!)
-          cargo bench -p terrio-cli --bench commands -- '*::cli::[!r-z]*' --output-format=json > "$out/aq.part" & pids+=($!)
+          cargo bench -p terrio-cli --bench commands -- '*::cli::[!m-z]*' --output-format=json > "$out/al.part" & pids+=($!)
+          cargo bench -p terrio-cli --bench commands -- '*::cli::[m-q]*' --output-format=json > "$out/mq.part" & pids+=($!)
           cargo bench -p terrio-cli --bench commands -- '*::cli::[r-z]*' --output-format=json > "$out/rz.part" & pids+=($!)
           for pid in "${pids[@]}"; do wait "$pid"; done
           cat "$out"/*.part > "$out/$SIDE.json"
