@@ -473,6 +473,8 @@ impl PipelineResult {
                         // An unreferenced output stays so; only pipeline outputs, so other writers
                         // that share `prepare_output_mask` (such as `palette`) keep theirs.
                         r.keep_unreferenced(&mut options, &spec.path);
+                        // The overviews of a COG are computed in the source's blocks, as `write` does.
+                        options.source_block_size = r.block_size();
                         r.prepare_output_mask(&spec.path, &mut options, Window::full(r.width(), r.height()), None)?;
                         crate::memory::write_raster_bytes(&r.read()?, &spec.path, &options)?
                     }

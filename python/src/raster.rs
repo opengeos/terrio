@@ -163,6 +163,8 @@ impl PyRaster {
             // never before `LazyRaster::write` (where `copy_decision` would mistake it for a
             // caller-supplied destination mask).
             self.inner.keep_source_mask(&mut options, path);
+            // The overviews of a COG are computed in the source's blocks, as `LazyRaster::write` does.
+            options.source_block_size = options.source_block_size.or(self.inner.block_size());
             self.inner.prepare_output_mask(path, &mut options, Window::full(self.inner.width(), self.inner.height()), None)?;
             self.with_dataset(|ds| terrio::write_raster_dataset(ds, path, &options))
         })

@@ -2984,18 +2984,24 @@ impl LazyRaster {
     /// The options as they are otherwise. The overviews of a masked source, or of one whose
     /// overviews alone have masks, are not copied this way, as their masks would be lost: they are
     /// computed, with a warning (an error with `OVERVIEWS=FORCE_USE_EXISTING`). A handle of
-    /// [`LazyRaster::shared`] copies those of the raster it shares.
+    /// [`LazyRaster::shared`] copies those of the raster it shares. The options also take the
+    /// raster's block as [`crate::RasterWriteOptions::source_block_size`] (a block set by the
+    /// caller wins), which the overviews a COG computes are chunked by, as
+    /// [`LazyRaster::write`] sets it.
     pub fn with_copied_overviews(&mut self, path: &str, options: &crate::RasterWriteOptions) -> Result<crate::RasterWriteOptions> {
-        if let Inner::Source(_, source) = &self.inner
+        let mut options = if let Inner::Source(_, source) = &self.inner
             && let Some(reader) = source.shared_reader()
         {
             let mut reader = reader.lock().map_err(|_| Error::InvalidData("shared raster lock poisoned".into()))?;
-            return reader.with_copied_overviews(path, options);
-        }
-        match self.copy_decision(path, options, true, true, false)? {
-            Some(copy) => self.options_with_overview_data(&copy, options),
-            None => Ok(options.clone()),
-        }
+            reader.with_copied_overviews(path, options)?
+        } else {
+            match self.copy_decision(path, options, true, true, false)? {
+                Some(copy) => self.options_with_overview_data(&copy, options)?,
+                None => options.clone(),
+            }
+        };
+        options.source_block_size = options.source_block_size.or(self.block_size());
+        Ok(options)
     }
 
     /// [`LazyRaster::overviews_to_copy`], for a writer that gives the COG rows only (`translate`):

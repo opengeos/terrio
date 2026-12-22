@@ -93,9 +93,6 @@ impl TrRast {
 
     pub(crate) fn to_bytes_vec(&self, filename: &str, mut opts: RasterWriteOptions) -> savvy::Result<Vec<u8>> {
         let mut lazy = self.to_lazy_handle()?;
-        if opts.source_block_size.is_none() {
-            opts.source_block_size = lazy.block_size();
-        }
         opts = lazy.with_copied_overviews(filename, &opts).map_err(to_err)?;
         lazy.prepare_output_mask(filename, &mut opts, Window::full(lazy.width(), lazy.height()), None).map_err(to_err)?;
         let ds = self.materialize_dataset()?;
