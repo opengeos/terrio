@@ -63,8 +63,9 @@ when \code{bind = TRUE}).
 \description{
 Queries pixel values of a \code{terrio_rast} at coordinate positions or vector
 geometries (\code{terrio::ops::pixel_info}, matching \code{gdal raster pixel-info} and
-\code{GDALRasterInterpolateAtPoint} in GDAL 3.13.3). Only the 64 x 64 pixel
-blocks around the queried positions are read.
+\code{GDALRasterInterpolateAtPoint} in GDAL 3.13.3). For window-capable raster
+formats, only the 64 x 64 pixel blocks around the queried positions are
+read (formats without a windowed reader are read whole when opened).
 }
 \examples{
 r <- tr_raster(matrix(seq_len(12), 3, 4, byrow = TRUE),

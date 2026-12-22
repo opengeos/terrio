@@ -608,8 +608,9 @@ tr_rasterize <- function(
 #'
 #' Queries pixel values of a `terrio_rast` at coordinate positions or vector
 #' geometries (`terrio::ops::pixel_info`, matching `gdal raster pixel-info` and
-#' `GDALRasterInterpolateAtPoint` in GDAL 3.13.3). Only the 64 x 64 pixel
-#' blocks around the queried positions are read.
+#' `GDALRasterInterpolateAtPoint` in GDAL 3.13.3). For window-capable raster
+#' formats, only the 64 x 64 pixel blocks around the queried positions are
+#' read (formats without a windowed reader are read whole when opened).
 #'
 #' @param x A `terrio_rast` or raster file path / URL.
 #' @param y Positions to query: a `terrio_vect` (or `sf`, `sfc`, `SpatVector`,
