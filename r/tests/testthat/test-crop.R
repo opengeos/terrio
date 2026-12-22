@@ -46,3 +46,83 @@ test_that("tr_clip() to a vector partly beyond the raster CRS's domain covers th
   expect_identical(dim(out)[1:2], c(53L, 32L))
   expect_equal(unname(tr_bounds(out)), c(4750000, 550000, 6350000, 3200000), tolerance = 1e-9)
 })
+
+test_that("tr_clip(snap = ) supports 'out', 'in', and 'near' on extents and raster templates", {
+  r <- tr_raster(matrix(seq_len(100), 10L, 10L, byrow = TRUE),
+                 ext = c(xmin = 100, ymin = 100, xmax = 200, ymax = 200), crs = "EPSG:3857")
+  ext <- c(xmin = 112, ymin = 148, xmax = 138, ymax = 173)
+
+  c_out <- tr_clip(r, ext, snap = "out")
+  expect_identical(dim(c_out)[1:2], c(4L, 3L))
+  expect_equal(as.numeric(tr_bounds(c_out)), c(110, 140, 140, 180))
+  expect_equal(as.matrix(c_out), as.matrix(r)[3:6, 2:4], ignore_attr = TRUE)
+
+  c_near <- tr_clip(r, ext, snap = "near")
+  expect_identical(dim(c_near)[1:2], c(2L, 3L))
+  expect_equal(as.numeric(tr_bounds(c_near)), c(110, 150, 140, 170))
+  expect_equal(as.matrix(c_near), as.matrix(r)[4:5, 2:4], ignore_attr = TRUE)
+
+  c_in <- tr_clip(r, ext, snap = "in")
+  expect_identical(dim(c_in)[1:2], c(2L, 1L))
+  expect_equal(as.numeric(tr_bounds(c_in)), c(120, 150, 130, 170))
+  expect_equal(as.matrix(c_in), as.matrix(r)[4:5, 3L, drop = FALSE], ignore_attr = TRUE)
+
+  # Half-pixel tie-breaking in "near" and 0.001-pixel tolerance in "in"
+  expect_equal(as.numeric(tr_bounds(tr_clip(r, c(xmin = 115, ymin = 145, xmax = 135, ymax = 175), snap = "near"))),
+               c(110, 140, 140, 180))
+  expect_equal(as.numeric(tr_bounds(tr_clip(r, c(xmin = 115.01, ymin = 145.01, xmax = 134.99, ymax = 174.99), snap = "near"))),
+               c(120, 150, 130, 170))
+  expect_equal(as.numeric(tr_bounds(tr_clip(r, c(xmin = 110.005, ymin = 149.995, xmax = 129.995, ymax = 180.005), snap = "in"))),
+               c(110, 150, 130, 180))
+
+  # Raster template input
+  tmpl <- tr_raster(matrix(1, 2L, 2L), ext = ext, crs = "EPSG:3857")
+  expect_equal(as.numeric(tr_bounds(tr_clip(r, tmpl, snap = "in"))), c(120, 150, 130, 170))
+})
+
+test_that("tr_clip(snap = ) supports 'out', 'in', and 'near' on same-CRS and cross-CRS vector bounds", {
+  r <- tr_raster(matrix(seq_len(100), 10L, 10L, byrow = TRUE),
+                 ext = c(xmin = 100, ymin = 100, xmax = 200, ymax = 200), crs = "EPSG:32613")
+  poly <- tr_vector("POLYGON ((112 148, 138 148, 138 173, 112 173, 112 148))", crs = "EPSG:32613")
+
+  expect_equal(as.numeric(tr_bounds(tr_clip(r, poly, snap = "out"))), c(110, 140, 140, 180))
+  expect_equal(as.numeric(tr_bounds(tr_clip(r, poly, snap = "near"))), c(110, 150, 140, 170))
+  expect_equal(as.numeric(tr_bounds(tr_clip(r, poly, snap = "in"))), c(120, 150, 130, 170))
+
+  r_utm <- utm_raster()
+  poly_wgs <- tr_vector("POLYGON ((-105 40, -104.7 40.1, -104.6 40.3, -104.9 40.35, -105 40))", crs = "EPSG:4326")
+  b_out <- as.numeric(tr_bounds(tr_clip(r_utm, poly_wgs, snap = "out")))
+  b_in <- as.numeric(tr_bounds(tr_clip(r_utm, poly_wgs, snap = "in")))
+  expect_gte(b_in[1L], b_out[1L])
+  expect_gte(b_in[2L], b_out[2L])
+  expect_lte(b_in[3L], b_out[3L])
+  expect_lte(b_in[4L], b_out[4L])
+})
+
+test_that("tr_clip(snap = ) rejects empty snapped windows, out-of-bounds extents, invalid snap values, and mask = TRUE", {
+  r <- tr_raster(matrix(seq_len(100), 10L, 10L, byrow = TRUE),
+                 ext = c(xmin = 100, ymin = 100, xmax = 200, ymax = 200), crs = "EPSG:3857")
+  poly <- tr_vector("POLYGON ((112 148, 138 148, 138 173, 112 173, 112 148))", crs = "EPSG:3857")
+
+  expect_error(tr_clip(r, c(xmin = 112, ymin = 152, xmax = 118, ymax = 158), snap = "in"), "no whole pixel")
+  expect_error(tr_clip(r, c(xmin = 115.1, ymin = 155.1, xmax = 124.9, ymax = 164.9), snap = "near"), "no whole pixel")
+  expect_error(tr_clip(r, c(xmin = 96, ymin = 150, xmax = 130, ymax = 180), snap = "near"), "within the source")
+  expect_error(tr_clip(r, c(xmin = 112, ymin = 148, xmax = 138, ymax = 173), snap = "invalid"), "snap")
+  expect_error(tr_clip(r, poly, mask = TRUE, snap = "in"), "mask = FALSE")
+})
+
+test_that("tr_clip(snap = ) agrees with terra::crop(snap = ) across 'out', 'in', and 'near'", {
+  skip_if_not_installed("terra")
+  r <- tr_raster(matrix(seq_len(100), 10L, 10L, byrow = TRUE),
+                 ext = c(xmin = 100, ymin = 100, xmax = 200, ymax = 200), crs = "EPSG:3857")
+  sr <- as_terra(r)
+  ext <- c(xmin = 112, ymin = 148, xmax = 138, ymax = 173)
+  te <- terra::ext(112, 138, 148, 173)
+
+  for (mode in c("out", "in", "near")) {
+    tr_out <- tr_clip(r, ext, snap = mode)
+    te_out <- terra::crop(sr, te, snap = mode)
+    expect_equal(as.numeric(tr_bounds(tr_out)), as.numeric(as.vector(terra::ext(te_out)))[c(1L, 3L, 2L, 4L)], tolerance = 1e-9)
+    expect_equal(as.matrix(tr_out), matrix(terra::values(te_out), nrow = terra::nrow(te_out), ncol = terra::ncol(te_out), byrow = TRUE), ignore_attr = TRUE)
+  }
+})

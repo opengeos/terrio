@@ -59,13 +59,13 @@ SEXP savvy_tr_contour_impl__impl(SEXP c_arg__r, SEXP c_arg__band, SEXP c_arg__in
     return handle_result(res);
 }
 
-SEXP savvy_tr_crop_bbox_impl__impl(SEXP c_arg__r, SEXP c_arg__ext) {
-    SEXP res = savvy_tr_crop_bbox_impl__ffi(c_arg__r, c_arg__ext);
+SEXP savvy_tr_crop_bbox_impl__impl(SEXP c_arg__r, SEXP c_arg__ext, SEXP c_arg__snap) {
+    SEXP res = savvy_tr_crop_bbox_impl__ffi(c_arg__r, c_arg__ext, c_arg__snap);
     return handle_result(res);
 }
 
-SEXP savvy_tr_crop_vect_impl__impl(SEXP c_arg__r, SEXP c_arg__v) {
-    SEXP res = savvy_tr_crop_vect_impl__ffi(c_arg__r, c_arg__v);
+SEXP savvy_tr_crop_vect_impl__impl(SEXP c_arg__r, SEXP c_arg__v, SEXP c_arg__snap) {
+    SEXP res = savvy_tr_crop_vect_impl__ffi(c_arg__r, c_arg__v, c_arg__snap);
     return handle_result(res);
 }
 
@@ -544,8 +544,8 @@ static const R_CallMethodDef CallEntries[] = {
     {"savvy_tr_clear_http_cache_impl__impl", (DL_FUNC) &savvy_tr_clear_http_cache_impl__impl, 0},
     {"savvy_tr_clear_path_specific_options_impl__impl", (DL_FUNC) &savvy_tr_clear_path_specific_options_impl__impl, 2},
     {"savvy_tr_contour_impl__impl", (DL_FUNC) &savvy_tr_contour_impl__impl, 14},
-    {"savvy_tr_crop_bbox_impl__impl", (DL_FUNC) &savvy_tr_crop_bbox_impl__impl, 2},
-    {"savvy_tr_crop_vect_impl__impl", (DL_FUNC) &savvy_tr_crop_vect_impl__impl, 2},
+    {"savvy_tr_crop_bbox_impl__impl", (DL_FUNC) &savvy_tr_crop_bbox_impl__impl, 3},
+    {"savvy_tr_crop_vect_impl__impl", (DL_FUNC) &savvy_tr_crop_vect_impl__impl, 3},
     {"savvy_tr_dem_impl__impl", (DL_FUNC) &savvy_tr_dem_impl__impl, 12},
     {"savvy_tr_drivers_impl__impl", (DL_FUNC) &savvy_tr_drivers_impl__impl, 1},
     {"savvy_tr_get_path_specific_option_impl__impl", (DL_FUNC) &savvy_tr_get_path_specific_option_impl__impl, 2},
