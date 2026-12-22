@@ -244,14 +244,14 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
     const table = el("table"), head = el("tr");
     for (const h of ["cell", "operation", "access", "source", "terrio", "GDAL", "terrio / GDAL", "range", "runs", "requests", "received", "peak memory", "output"]) head.append(el("th", null, h));
     table.append(head);
-    // Runs recorded before the counts and the comparison of outputs were have fewer values a cell.
+    // Runs recorded before the counts and the comparison of outputs were added have fewer values per cell.
     const OUTPUT = { exact: "same", checksum_match: "same", within_tol: "same within tolerance" };
     for (const [key, [t, g, r, counts, values]] of Object.entries(last.cells)) {
       const [cell, format, fixture, access, source] = key.split(" ");
       const seen = runs.map((run) => run.cells[key]).filter((c) => c && c[2] != null).map((c) => c[2]);
       const tr = el("tr");
       tr.append(el("td", null, cell), el("td", null, `${format} ${fixture}`), el("td", null, access), el("td", null, source),
-        el("td", null, t == null ? "failed" : s(t)), el("td", null, s(g)));
+        el("td", null, t == null ? "failed" : s(t)), el("td", null, g == null ? "failed" : s(g)));
       const ratio = el("td", null, x(r));
       if (r != null && r > 1) ratio.className = "slower";
       tr.append(ratio, el("td", null, seen.length > 1 ? `${x(Math.min(...seen))} to ${x(Math.max(...seen))}` : "–"),
@@ -272,6 +272,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
       ` range over the ${runs.length} runs since ${runs[0].time.slice(0, 10)}. Shaded: terrio slower than GDAL, or another output.`);
     // The data can come from any repository (?repo=) or URL (?timed=): link to http(s) only.
     if (/^https?:\/\//.test(last.url || "")) { const run = el("a", null, "run"); run.href = last.url; note.append(" ", run, "."); }
+    if (params.get("timed")) note.append(` Source: ${url}.`);
     out.append(note);
   }
 
