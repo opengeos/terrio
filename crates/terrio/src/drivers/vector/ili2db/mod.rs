@@ -10,13 +10,15 @@
 //! the definitions the model reader takes as not describing data, have their syntax checked, but
 //! their meaning is not.
 
+mod inheritance;
 mod names;
 mod system;
 mod tables;
 
 use std::collections::HashSet;
 
-use self::system::{ClassTable, Column, ColumnKind, EnumTable, Source};
+use self::inheritance::{Kind, Plan};
+use self::system::{ClassTable, Column, ColumnKind, EnumTable, Member, Source};
 use super::ili::{self, Catalog, Class, Domain, Origin, Scope, Topic, Type};
 use super::interlis;
 use super::interlis_gpkg::InterlisImport;
@@ -158,6 +160,7 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result
     }
     let mut names: HashSet<String> = system::taken_names().collect();
     let mut tables = Vec::new();
+    let mut members = Vec::new();
     let mut enums = Vec::new();
     let mut used = TakenNames::default();
     // SQLite keeps tables and indexes in one namespace.
@@ -184,12 +187,26 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result
             enums.push(domain_table(&catalog, at, domain, name, Some(&topic.name), &model.name)?);
             deferred.push(enums.len() - 1);
         }
+        let plan = Plan::of(topic, &model.name)?;
+        // Every class has a name for its table, also those that have none: it is not free for another.
+        let mut named = Vec::new();
         for class in &topic.classes {
+            named.push(table_name(&model.name, &topic.name, &class.name, &mut used)?);
+        }
+        let ili = |i: usize| format!("{}.{}.{}", model.name, topic.name, topic.classes[i].name);
+        for (i, name) in named.iter().enumerate() {
+            let parent = plan.parents[i].map(ili);
+            members.push(Member { ili: ili(i), name: name.clone(), parent, kind: plan.kinds[i].setting() });
+        }
+        for (i, class) in topic.classes.iter().enumerate().filter(|(i, _)| plan.kinds[*i] == Kind::New) {
             let unqualified = model.imports.iter().any(|i| i.unqualified && i.model == "INTERLIS");
-            let (table, own) = class_table(&catalog, at, class, unqualified, &mut used)?;
+            let group = Hierarchy { plan: &plan, root: i, classes: &topic.classes, tables: &named };
+            let (table, own) = class_table(&catalog, at, class, group, unqualified, &mut used)?;
             for name in [table.name.clone(), table.index.clone()] {
                 take(&name)?;
             }
+            // An abstract class that several tables inherit from writes the table of an enumeration once.
+            let own: Vec<_> = own.into_iter().filter(|e| !enums.iter().any(|x: &EnumTable| x.ili == e.ili)).collect();
             deferred.extend(enums.len()..enums.len() + own.len());
             enums.extend(own);
             tables.push(table);
@@ -219,7 +236,7 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result
     let file_name = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
     // `ili2gpkg` 5.3.1 writes the name of a model that imports INTERLIS as `M{ INTERLIS}` (the other imports are refused above).
     let recorded = if model.imports.is_empty() { name.clone() } else { format!("{name}{{ INTERLIS}}") };
-    Ok((system::database(&Source { name: &recorded, file_name, content }, tables, enums)?, report))
+    Ok((system::database(&Source { name: &recorded, file_name, content }, tables, members, enums)?, report))
 }
 
 fn check_topic(topic: &Topic) -> Result<()> {
@@ -266,26 +283,14 @@ fn check_table(table: &str) -> Result<()> {
     Ok(())
 }
 
-/// The table of a class and the tables of the enumerations written in its attributes.
-fn class_table(
-    catalog: &Catalog,
-    at: Scope<'_>,
-    class: &Class,
-    interlis_unqualified: bool,
-    used: &mut TakenNames,
-) -> Result<(ClassTable, Vec<EnumTable>)> {
-    let (model, topic) = (at.model.name.as_str(), at.topic.expect("a class of a topic"));
-    let of = &class.name;
-    if class.is_structure || class.is_abstract || class.extended || class.extends.is_some() || class.has_oid {
-        return Err(unsupported(format_args!("structures, inheritance and OID AS ({of})")));
-    }
-    // A class whose table name is taken gets the model and the topic before it.
-    let mut table = names::table(&topic.name, of)?;
+/// The name of the table of a class: where it is taken, the model and the topic go before it.
+fn table_name(model: &str, topic: &str, of: &str, used: &mut TakenNames) -> Result<String> {
+    let mut table = names::table(topic, of)?;
     if used.tables.contains(&table) {
-        table = names::table_of_model(model, &topic.name, of)?;
+        table = names::table_of_model(model, topic, of)?;
         // A third class is numbered unless its name is cut in half, which `ili2gpkg` does not return from.
         if used.tables.contains(&table) {
-            if names::needs_half_cut(model.len() + topic.name.len(), &of.to_ascii_lowercase()) {
+            if names::needs_half_cut(model.len() + topic.len(), &of.to_ascii_lowercase()) {
                 return Err(unsupported(format_args!("a third class whose table name repeats ({of}) and is cut in half")));
             }
             table = names::first_free(&table, &mut used.tables);
@@ -293,11 +298,43 @@ fn class_table(
     }
     check_table(&table)?;
     used.tables.insert(table.clone());
+    Ok(table)
+}
+
+/// The classes whose attributes are columns of the table of the class at `root`.
+struct Hierarchy<'a> {
+    plan: &'a Plan,
+    root: usize,
+    classes: &'a [Class],
+    /// The name of the table of each class of the topic.
+    tables: &'a [String],
+}
+
+/// The table of a class and the tables of the enumerations written in its attributes.
+fn class_table(
+    catalog: &Catalog,
+    at: Scope<'_>,
+    class: &Class,
+    hierarchy: Hierarchy<'_>,
+    interlis_unqualified: bool,
+    used: &mut TakenNames,
+) -> Result<(ClassTable, Vec<EnumTable>)> {
+    let (model, topic) = (at.model.name.as_str(), at.topic.expect("a class of a topic"));
+    let Hierarchy { plan, root, classes, tables } = hierarchy;
+    let table = tables[root].clone();
+    let group = plan.group(root);
+    // Its own attributes, those of the abstract classes above it and those of the classes below it that have no table.
+    let order: Vec<usize> = std::iter::once(root).chain(group.abstracts.iter().copied()).chain(group.merged.iter().copied()).collect();
+    let shared: Vec<usize> = std::iter::once(root).chain(group.merged.iter().copied()).collect();
     let mut columns: Vec<Column> = Vec::new();
     let mut enums = Vec::new();
     let mut seen: HashSet<String> = ["t_id".into(), "t_basket".into()].into();
+    if !group.merged.is_empty() {
+        seen.insert("t_type".into());
+    }
     let mut declarations = String::new();
-    for attribute in &class.attributes {
+    for (owner_at, attribute) in order.iter().flat_map(|&i| classes[i].attributes.iter().map(move |a| (i, a))) {
+        let of = &classes[owner_at].name;
         let path = format!("{of}.{}", attribute.name);
         if let Type::Enumeration(e) = &attribute.ty {
             let name = names::enumeration_table(&topic.name, of, &attribute.name)?;
@@ -365,20 +402,37 @@ fn class_table(
         };
         let null = if mandatory { "NOT NULL" } else { "NULL" };
         declarations.push_str(&format!("\n  ,{column} {sql_type} {null}"));
-        columns.push(Column { ili: attribute.name.clone(), name: column, kind, display_name: attribute.display_name.clone() });
+        // The classes with a table that have the column: the declaring one and those below it.
+        let tables_with = shared.iter().filter(|&&j| plan.descends(j, owner_at)).map(|&j| tables[j].clone()).collect();
+        let subtype = group.merged.contains(&owner_at).then(|| tables[owner_at].clone());
+        let owner = format!("{model}.{}.{of}", topic.name);
+        columns.push(Column {
+            ili: attribute.name.clone(),
+            owner,
+            subtype,
+            tables: tables_with,
+            name: column,
+            kind,
+            display_name: attribute.display_name.clone(),
+        });
     }
     let key = names::key_table(&table)?;
     let (fkey, index) = (
         names::first_free(&format!("{key}_T_basket_fkey"), &mut used.keys),
         names::first_free(&format!("{key}_t_basket_idx"), &mut used.indexes),
     );
+    let types = (!group.merged.is_empty()).then(|| {
+        let mut types: Vec<String> = shared.iter().map(|&j| tables[j].clone()).collect();
+        types.sort();
+        types
+    });
+    let type_column = if types.is_some() { "\n  ,T_Type TEXT(60) NOT NULL" } else { "" };
     let sql = format!(
         "CREATE TABLE {table} (\n  T_Id INTEGER NOT NULL PRIMARY KEY\n  ,T_basket INTEGER NOT NULL CONSTRAINT {fkey} \
-         REFERENCES T_ILI2DB_BASKET DEFERRABLE INITIALLY DEFERRED{declarations}\n)"
+         REFERENCES T_ILI2DB_BASKET DEFERRABLE INITIALLY DEFERRED{type_column}{declarations}\n)"
     );
-    let ili = format!("{model}.{}.{of}", topic.name);
     let (description, display_name) = (class.description.clone(), class.display_name.clone());
-    Ok((ClassTable { ili, name: table, index, sql, description, display_name, columns }, enums))
+    Ok((ClassTable { name: table, index, sql, description, display_name, columns, types }, enums))
 }
 
 /// Whether a name can be written in a statement as it is.
@@ -804,6 +858,58 @@ mod tests {
         let found = columns(&format!("{} {} {}", class("a"), class("e"), class("o")));
         let numbered = |suffix: &str| found.iter().filter(|n| n.ends_with(suffix)).count();
         assert_eq!((numbered("_idx"), numbered("_idx1"), numbered("_idx2")), (1, 1, 1), "{found:?}");
+    }
+
+    #[test]
+    fn ili2db_maps_a_hierarchy_as_ili2gpkg_does() {
+        let tag = |t: &str| format!("ch.ehi.ili2db.{t}");
+        // An abstract class has no table; `B` has one, and `C` and `D` keep their columns in it.
+        let (bytes, report) = import(
+            "CLASS A (ABSTRACT) = a : TEXT*10; END A; CLASS B EXTENDS A = b : TEXT*10; END B; \
+             CLASS C EXTENDS B = c1 : TEXT*10; END C; CLASS D EXTENDS B = x : BOOLEAN; END D; CLASS E = x : TEXT; END E;",
+        )
+        .unwrap();
+        assert_eq!(report.tables, 2);
+        let schema = Db::new(bytes.clone()).unwrap().schema().unwrap();
+        let sql = |name: &str| schema.iter().find(|(_, n, ..)| n == name).map(|r| r.4.clone()).unwrap();
+        assert_eq!(
+            sql("t_b"),
+            "CREATE TABLE t_b (\n  T_Id INTEGER NOT NULL PRIMARY KEY\n  ,T_basket INTEGER NOT NULL CONSTRAINT t_b_T_basket_fkey \
+             REFERENCES T_ILI2DB_BASKET DEFERRABLE INITIALLY DEFERRED\n  ,T_Type TEXT(60) NOT NULL\n  ,b TEXT(10) NULL\n  ,a TEXT(10) NULL\n  \
+             ,c1 TEXT(10) NULL\n  ,x BOOLEAN NULL\n)"
+        );
+        assert!(!sql("t_e").contains("T_Type"));
+        let kinds: Vec<_> = rows(&bytes, "T_ILI2DB_TRAFO").into_iter().map(|r| format!("{:?}", r[2])).collect();
+        assert_eq!(kinds.iter().filter(|k| k.contains("subClass")).count(), 1);
+        assert_eq!(kinds.iter().filter(|k| k.contains("superClass")).count(), 2);
+        let inheritance = rows(&bytes, "T_ILI2DB_INHERITANCE");
+        assert!(inheritance.contains(&texts(&["M.T.C", "M.T.B"])) && inheritance.contains(&texts(&["M.T.A", ""])));
+        let props = rows(&bytes, "T_ILI2DB_COLUMN_PROP");
+        let types = texts(&["t_b", "", "T_Type", &tag("types"), r#"["t_b","t_c","t_d"]"#]);
+        assert!(props.contains(&types), "{props:?}");
+        // The column of a class without a table says which one; a boolean has a row of its domain for each table that has it.
+        assert!(props.contains(&texts(&["t_b", "t_c", "c1", &tag("typeKind"), "TEXT"])));
+        assert!(props.contains(&texts(&["t_b", "t_d", "x", &tag("enumDomain"), "INTERLIS.BOOLEAN"])));
+        // Two columns of one name are numbered, and the attribute of each class says which.
+        let attributes = rows(&bytes, "T_ILI2DB_ATTRNAME");
+        assert!(attributes.contains(&texts(&["M.T.A.a", "a", "t_b", ""])), "{attributes:?}");
+    }
+
+    #[test]
+    fn ili2db_refuses_the_hierarchies_it_does_not_write() {
+        for (topic, why) in [
+            // `ili2gpkg` leaves the columns of the base class out of `D`.
+            (
+                "CLASS B = b : TEXT; END B; CLASS C (ABSTRACT) EXTENDS B = c1 : TEXT; END C; CLASS D EXTENDS C = d : TEXT; END D;",
+                "extends a concrete one",
+            ),
+            ("CLASS A (ABSTRACT) = a : TEXT; END A;", "no concrete class extends"),
+            ("CLASS B EXTENDS Z = b : TEXT; END B;", "outside its topic"),
+            ("CLASS A = x : TEXT; END A; CLASS B EXTENDS A = x (EXTENDED) : TEXT; END B;", "extends another"),
+        ] {
+            let e = import(topic).err().unwrap().to_string();
+            assert!(e.contains(why), "{topic}: {e}");
+        }
     }
 
     #[test]

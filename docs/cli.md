@@ -4148,8 +4148,12 @@ enumeration, written in the attribute or in a domain of the model or of a topic 
 another), is a `TEXT(255)` column and gives a table of its values as ili2gpkg writes it: a hierarchy is
 flattened to its leaves (`b.b1`), the `/** */` comment before a value is its description, and `ORDERED` and
 `CIRCULAR` number the values. ili2gpkg writes the tables of the enumerations in no fixed order, and
-terrio writes them by name. Anything else is an error, among it objects in the file, `--epsg`, geometries,
-domains that are not enumerations, inheritance, associations, structures, `OID AS`, imports other than
+terrio writes them by name. A class hierarchy is written as ili2gpkg does with its default strategy: an abstract
+class has no table, a class with no base class or with an abstract one has its own, and a class with a concrete
+base class keeps its columns in the table of the class above it, which gets a `T_Type` column. Anything else is
+an error, among it objects in the file, `--epsg`, geometries, domains that are not enumerations, an `EXTENDED`
+attribute or class, a base class of another topic, an abstract class that extends a concrete one, associations,
+structures, `OID AS`, imports other than
 `INTERLIS`, `VIEW`, `GRAPHIC`, `SIGN` and `REFSYSTEM` definitions, and names that ili2gpkg would
 change in a way terrio does not write (two enumerations whose tables have the same name, which ili2gpkg
 numbers in no fixed order; a third class that repeats a name that is cut in half, which ili2gpkg does not
