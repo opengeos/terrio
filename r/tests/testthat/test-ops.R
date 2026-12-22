@@ -556,9 +556,9 @@ test_that("tr_warp(dst =) writes the result and returns it opened from the file"
   expect_true(file.exists(f2))
 })
 
-test_that("tr_warp rejects a VRT output, write options without dst, and duplicate options", {
+test_that("tr_warp rejects VRT output without a path-backed source or with creation options, write options without dst, and duplicate options", {
   r <- warp_src()
-  expect_error(tr_warp(r, dst = tempfile(fileext = ".vrt")), "VRT")
+  expect_error(tr_warp(r, dst = tempfile(fileext = ".vrt")), "path-backed")
   expect_error(tr_warp(r, dst = tempfile(), format = "VRT", options = c(A = "1")), "creation options")
   expect_error(tr_warp(r, compress = "DEFLATE"), "apply when `dst`")
   expect_error(tr_warp(r, dst = tempfile(fileext = ".tif"), options = c(A = "1", a = "2")), "duplicate")
@@ -650,4 +650,12 @@ test_that("tr_warp with dst streams path-backed rasters identically to in-memory
   ow <- tr_warp(tr_raster(src_file), resampling = "bilinear", dst = src_file)
   expect_identical(dim(ow), dim(src))
   expect_equal(tr_read(ow), tr_read(src))
+
+  # Warped VRT output works for a path-backed lazy raster.
+  vrt_file <- tempfile(fileext = ".vrt")
+  on.exit(unlink(vrt_file), add = TRUE)
+  vrt <- tr_warp(tr_raster(src_file), "EPSG:3857", resampling = "bilinear", dst = vrt_file)
+  expect_true(file.exists(vrt_file))
+  expect_identical(dim(vrt), dim(mem))
+  expect_equal(tr_read(vrt), tr_read(mem))
 })

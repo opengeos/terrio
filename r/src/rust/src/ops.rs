@@ -62,12 +62,14 @@ pub fn tr_warp_impl(
 ) -> savvy::Result<TrRast> {
     let resampling = Resampling::parse(resampling).map_err(to_err)?;
     let has_dst = !dst.is_empty();
-    // Warped VRT output is intentionally unsupported by `tr_warp()`.
-    if format.eq_ignore_ascii_case("VRT") || dst.to_ascii_lowercase().ends_with(".vrt") {
+    let is_vrt = format.eq_ignore_ascii_case("VRT") || (format.is_empty() && dst.to_ascii_lowercase().ends_with(".vrt"));
+    if is_vrt {
+        if !has_dst {
+            return Err(savvy::Error::new("a VRT output requires `dst`"));
+        }
         if !co_keys.is_empty() {
             return Err(savvy::Error::new("creation options do not apply to a VRT output"));
         }
-        return Err(savvy::Error::new("a VRT output is not supported by `tr_warp()`"));
     }
     if !has_dst && (!format.is_empty() || !compress.is_empty() || tile_size > 0 || bigtiff || !co_keys.is_empty()) {
         return Err(savvy::Error::new("`format`, `compress`, `tile_size`, `bigtiff` and `options` apply when `dst` is given"));
@@ -130,6 +132,9 @@ pub fn tr_warp_impl(
         if let Some(src_path) = r.source_path() {
             warp_to_path(&[src_path.to_string()], &opts, dst, &wo).map_err(to_err)?;
             return TrRast::open_path(dst, true);
+        }
+        if is_vrt {
+            return Err(savvy::Error::new("a VRT output requires a path-backed raster source"));
         }
         Some(wo)
     } else {
