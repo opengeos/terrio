@@ -100,18 +100,18 @@ jobs:
         run: |
           python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
           import glob, json
-          print("| cell | fixture | access | source | terrio s | GDAL s | terrio / GDAL |")
-          print("|---|---|---|---|---|---|---|")
+          print("| cell | fixture | access | source | terrio s | GDAL s | terrio / GDAL | output against GDAL |")
+          print("|---|---|---|---|---|---|---|---|")
           for f in sorted(glob.glob("out/*.jsonl")):
               for line in open(f):
                   r = json.loads(line)
                   t, g = r.get("terrio"), r.get("gdal")
                   if "machine" in r:
                       continue
-                  ts = f"{t['total_s']:.3f}" if isinstance(t, dict) else "failed"
-                  gs = f"{g['total_s']:.3f}" if isinstance(g, dict) else "-"
-                  ratio = f"{r['time_ratio']:.2f}" if r.get("time_ratio") else r.get("terrio_error", "-")
-                  print(f"| {f[4:-6]} | {r['fixture']} | {r['access']} | {r['source']} | {ts} | {gs} | {ratio} |")
+                  ts = f"{t['total_s']:.3f}" if isinstance(t, dict) and "terrio_error" not in r else "failed"
+                  gs = f"{g['total_s']:.3f}" if isinstance(g, dict) and "gdal_error" not in r else "failed"
+                  ratio = f"{r['time_ratio']:.2f}" if r.get("time_ratio") else r.get("terrio_error") or r.get("gdal_error", "-")
+                  print(f"| {f[4:-6]} | {r['fixture']} | {r['access']} | {r['source']} | {ts} | {gs} | {ratio} | {r.get('values', '-')} |")
           PY
       - if: always()
         uses: actions/upload-artifact@v7

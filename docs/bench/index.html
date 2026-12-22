@@ -228,7 +228,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
   <p class="sub">Wall time of terrio and GDAL 3.13.3 on one GitHub runner, for operations whose gains come from
     threads, which Valgrind runs one at a time. The figure is terrio's time over GDAL's in the same run (below 1:
     terrio is faster), which leaves out most of the runner's speed. Requests, bytes and memory are terrio's, of the
-    reads over HTTP. The cells t7a and t7b are one time series of remote images, from a server that answers after
+    reads over HTTP; “output” compares terrio's result with GDAL's. The cells t7a and t7b are one time series of remote images, from a server that answers after
     30 ms and after 500 ms. Shown only: shared runners move these by more
     than the thresholds above, so no change here opens an issue.</p>
   <div id="timed" class="panel" style="overflow-x: auto">Loading…</div>
@@ -261,10 +261,11 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
     if (!runs.length) { out.append("No timed run yet."); return; }
     const last = runs[runs.length - 1];
     const table = el("table"), head = el("tr");
-    for (const h of ["cell", "operation", "access", "source", "terrio", "GDAL", "terrio / GDAL", "range", "runs", "requests", "received", "peak memory"]) head.append(el("th", null, h));
+    for (const h of ["cell", "operation", "access", "source", "terrio", "GDAL", "terrio / GDAL", "range", "runs", "requests", "received", "peak memory", "output"]) head.append(el("th", null, h));
     table.append(head);
-    // Runs recorded before the counts were have three values a cell.
-    for (const [key, [t, g, r, counts]] of Object.entries(last.cells)) {
+    // Runs recorded before the counts and the comparison of outputs were have fewer values a cell.
+    const OUTPUT = { exact: "same", checksum_match: "same", within_tol: "same within tolerance" };
+    for (const [key, [t, g, r, counts, values]] of Object.entries(last.cells)) {
       const [cell, format, fixture, access, source] = key.split(" ");
       const seen = runs.map((run) => run.cells[key]).filter((c) => c && c[2] != null).map((c) => c[2]);
       const tr = el("tr");
@@ -277,6 +278,9 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
       const [requests, bytes, memory] = counts || [];
       tr.append(el("td", null, requests == null ? "–" : String(Math.round(requests))),
         el("td", null, bytes == null ? "–" : `${(bytes / 1e6).toFixed(1)} MB`), el("td", null, memory == null ? "–" : `${memory} MB`));
+      const output = el("td", null, values == null ? "–" : OUTPUT[values] || "differs");
+      if (values != null && !OUTPUT[values]) { output.className = "slower"; output.title = values; }
+      tr.append(output);
       table.append(tr);
     }
     out.append(table);
@@ -284,7 +288,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
     const a = el("a", null, last.sha.slice(0, 8));
     a.href = `https://github.com/${repo}/commit/${last.sha}`;
     note.append(`Latest run ${last.time.slice(0, 10)} on `, a, `, ${last.cpu || "unknown CPU"}, ${last.threads} threads;`,
-      ` range over the ${runs.length} runs since ${runs[0].time.slice(0, 10)}. Shaded: terrio slower than GDAL.`);
+      ` range over the ${runs.length} runs since ${runs[0].time.slice(0, 10)}. Shaded: terrio slower than GDAL, or another output.`);
     // The data can come from any repository (?repo=) or URL (?timed=): link to http(s) only.
     if (/^https?:\/\//.test(last.url || "")) { const run = el("a", null, "run"); run.href = last.url; note.append(" ", run, "."); }
     out.append(note);
