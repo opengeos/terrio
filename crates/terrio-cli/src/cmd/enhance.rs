@@ -5,7 +5,7 @@
 
 //! `terrio enhance`.
 
-use super::rasterout::{OutputArgs, open_lazy, same_file};
+use super::rasterout::{OutputArgs, open_lazy};
 use terrio::ops::enhance::{BandLut, EnhanceOptions, enhance_to_path, equalization_luts_from_path, format_luts, linear_luts, parse_luts};
 
 #[derive(clap::Args)]
@@ -67,7 +67,7 @@ pub fn run(a: Args) -> terrio::Result<()> {
             }
         };
     };
-    if same_file(&a.input, &output) {
+    if terrio::ops::same_file(&a.input, &output) {
         return Err(terrio::Error::InvalidArgument("the output must not be the input".into()));
     }
     super::quiet(|| enhance_to_path(&mut src, &luts, &o, &output, &a.out.options()?))
