@@ -229,12 +229,15 @@ fn has_non_areal_member(g: &Geometry) -> bool {
 
 fn areal_polygons(g: &Geometry, fid: u64) -> Result<geo::MultiPolygon<f64>> {
     match g {
+        // A collection's members are validated one by one and may overlap: union them, as the
+        // features of a template are unioned.
         Geometry::GeometryCollection(gs) => {
-            let mut out = Vec::new();
-            for m in gs.iter().filter(|m| is_areal(m)) {
-                out.extend(areal_polygons(m, fid)?.0);
+            let mut parts = gs.iter().filter(|m| is_areal(m)).map(|m| areal_polygons(m, fid)).collect::<Result<Vec<_>>>()?;
+            parts.retain(|p| !p.0.is_empty());
+            match parts.len() {
+                0 | 1 => Ok(parts.pop().unwrap_or(geo::MultiPolygon(vec![]))),
+                _ => union_regions(&parts),
             }
-            Ok(geo::MultiPolygon(out))
         }
         _ => polygons(g, fid),
     }
@@ -1181,6 +1184,14 @@ mod tests {
         // An empty polygon clips nothing, so a template of only empty polygons is the same error.
         template.features.push(Feature { fid: 3, geometry: Some(Geometry::MultiPolygon(vec![])), attributes: vec![] });
         assert!(ClipRegion::from_layer(&template).unwrap_err().to_string().contains("no clipping geometry found"));
+    }
+
+    #[test]
+    fn a_template_collection_of_overlapping_polygons_is_unioned() {
+        let template = layer("GEOMETRYCOLLECTION (POLYGON ((0 0,2 0,2 2,0 2,0 0)),POLYGON ((1 0,3 0,3 2,1 2,1 0)))", None);
+        let out = clip(&layer("LINESTRING (-1 1,4 1)", None), &ClipRegion::from_layer(&template).unwrap()).unwrap();
+        assert_eq!(out.features.len(), 1);
+        assert_eq!(out.features[0].geometry, Some(geometry("LINESTRING (0 1,3 1)")));
     }
     #[test]
     fn bbox_and_geometry_validation_and_known_unknown_crs_mismatches() {

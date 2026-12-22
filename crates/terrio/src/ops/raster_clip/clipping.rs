@@ -89,7 +89,8 @@ pub fn clip_lazy(src: &mut LazyRaster, o: &RasterClipOptions) -> Result<(RasterD
     let hi = |v: f64, n: usize| (v.ceil() + MARGIN).clamp(0., n as f64);
     let (x0, x1) = (lo((e.0 - gt[0]) / px, cols), hi((e.2 - gt[0]) / px, cols));
     let (y0, y1) = (lo((gt[3] - e.3) / py, rows), hi((gt[3] - e.1) / py, rows));
-    // A window that misses the grid reads one pixel, which the path pads away.
+    // A window that misses the grid reads one pixel. Translate then refuses a rectangle wholly
+    // outside the raster, as in `clip`; only the window in its message differs.
     let (x0, y0) = (x0.min(cols as f64 - 1.) as usize, y0.min(rows as f64 - 1.) as usize);
     let window =
         Window { x: x0, y: y0, width: ((x1 as usize).saturating_sub(x0)).max(1), height: ((y1 as usize).saturating_sub(y0)).max(1) };
