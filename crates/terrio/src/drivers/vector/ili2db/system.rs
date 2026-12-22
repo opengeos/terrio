@@ -18,8 +18,6 @@ const SPATIAL_REF_SYS: &str = include_str!("spatial_ref_sys.tsv");
 
 /// The table of a class.
 pub(super) struct ClassTable {
-    /// The qualified name in the model, `Model.Topic.Class`.
-    pub ili: String,
     pub name: String,
     /// The index of its `T_basket` column.
     pub index: String,
@@ -27,6 +25,16 @@ pub(super) struct ClassTable {
     pub description: Option<String>,
     pub display_name: Option<String>,
     pub columns: Vec<Column>,
+    /// With a `T_Type` column: the tables of the classes that share this one, itself included.
+    pub types: Option<Vec<String>>,
+}
+
+/// A class of a model, with the table it is named after (which an abstract class or a `superClass` does not have).
+pub(super) struct Member {
+    pub ili: String,
+    pub name: String,
+    pub parent: Option<String>,
+    pub kind: &'static str,
 }
 
 /// The table of the values of an enumeration: a domain, or an attribute with an enumeration of its own.
@@ -63,6 +71,12 @@ pub(super) enum ColumnKind {
 pub(super) struct Column {
     /// The name of the attribute.
     pub ili: String,
+    /// The qualified name of the class that declares it (`Model.Topic.Class`).
+    pub owner: String,
+    /// The table of the `superClass` that declares it, if it does.
+    pub subtype: Option<String>,
+    /// The tables of the classes that have it, which each have a row of the domain of a boolean or an enumeration.
+    pub tables: Vec<String>,
     pub name: String,
     pub kind: ColumnKind,
     pub display_name: Option<String>,
@@ -126,7 +140,7 @@ fn declared((name, sql, autoindexes): &Declared, rows: Vec<(i64, Vec<Value>)>) -
 }
 
 /// The GeoPackage of the empty tables of `classes`, as `ili2gpkg --schemaimport` leaves it.
-pub(super) fn database(source: &Source, classes: Vec<ClassTable>, enums: Vec<EnumTable>) -> Result<Vec<u8>> {
+pub(super) fn database(source: &Source, classes: Vec<ClassTable>, members: Vec<Member>, enums: Vec<EnumTable>) -> Result<Vec<u8>> {
     let changed = now();
     let mut srs: Vec<(i64, Vec<Value>)> = SPATIAL_REF_SYS
         .lines()
@@ -164,21 +178,34 @@ pub(super) fn database(source: &Source, classes: Vec<ClassTable>, enums: Vec<Enu
 
     let (mut inheritance, mut trafo, mut class_names, mut attribute_names, mut column_props, mut table_props) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for m in &members {
+        inheritance.push(vec![text(m.ili.as_str()), m.parent.as_deref().map_or(Value::Null, text)]);
+        trafo.push(vec![text(m.ili.as_str()), text("ch.ehi.ili2db.inheritance"), text(m.kind)]);
+        class_names.push(vec![text(m.ili.as_str()), text(m.name.as_str())]);
+    }
     for class in &classes {
-        let (ili, table) = (class.ili.as_str(), class.name.as_str());
-        inheritance.push(vec![text(ili), Value::Null]);
-        trafo.push(vec![text(ili), text("ch.ehi.ili2db.inheritance"), text("newClass")]);
-        class_names.push(vec![text(ili), text(table)]);
+        let table = class.name.as_str();
+        if let Some(types) = &class.types {
+            let list = types.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(",");
+            column_props.push(vec![text(table), Value::Null, text("T_Type"), text("ch.ehi.ili2db.types"), text(format!("[{list}]"))]);
+        }
         table_props.push(vec![text(table), text("ch.ehi.ili2db.tableKind"), text("CLASS")]);
         if let Some(name) = &class.display_name {
             table_props.push(vec![text(table), text("ch.ehi.ili2db.dispName"), text(name.as_str())]);
         }
         for column in &class.columns {
-            attribute_names.push(vec![text(format!("{ili}.{}", column.ili)), text(column.name.as_str()), text(table), Value::Null]);
-            let mut prop = |subtype: Value, tag: &str, setting: &str| {
+            attribute_names.push(vec![
+                text(format!("{}.{}", column.owner, column.ili)),
+                text(column.name.as_str()),
+                text(table),
+                Value::Null,
+            ]);
+            let own = column.subtype.as_deref().map_or(Value::Null, text);
+            // `None` is the subtype of the column: that of the `superClass` that declares it, if it does.
+            let mut prop = |subtype: Option<&str>, tag: &str, setting: &str| {
                 column_props.push(vec![
                     text(table),
-                    subtype,
+                    subtype.map_or(own.clone(), text),
                     text(column.name.as_str()),
                     text(format!("ch.ehi.ili2db.{tag}")),
                     text(setting),
@@ -188,33 +215,37 @@ pub(super) fn database(source: &Source, classes: Vec<ClassTable>, enums: Vec<Enu
                 ColumnKind::Text { multiline } => {
                     let kind = if *multiline { "MTEXT" } else { "TEXT" };
                     if *multiline {
-                        prop(Value::Null, "textKind", kind);
+                        prop(None, "textKind", kind);
                     }
-                    prop(Value::Null, "typeKind", kind);
+                    prop(None, "typeKind", kind);
                 }
                 ColumnKind::Numeric { unit } => {
-                    prop(Value::Null, "typeKind", "NUMERIC");
+                    prop(None, "typeKind", "NUMERIC");
                     if let Some(unit) = unit {
-                        prop(Value::Null, "unit", unit);
+                        prop(None, "unit", unit);
                     }
                 }
                 ColumnKind::Boolean => {
-                    prop(Value::Null, "typeKind", "BOOLEAN");
-                    // The subtype is the table of the class, as `ili2gpkg` writes it.
-                    prop(text(table), "enumDomain", "INTERLIS.BOOLEAN");
+                    prop(None, "typeKind", "BOOLEAN");
+                    // The subtype is the table of each class that has the column, as `ili2gpkg` writes it.
+                    for t in &column.tables {
+                        prop(Some(t), "enumDomain", "INTERLIS.BOOLEAN");
+                    }
                 }
-                ColumnKind::Date => prop(Value::Null, "typeKind", "DATE"),
-                ColumnKind::DateTime => prop(Value::Null, "typeKind", "DATETIME"),
-                ColumnKind::Time => prop(Value::Null, "typeKind", "TIMEOFDAY"),
+                ColumnKind::Date => prop(None, "typeKind", "DATE"),
+                ColumnKind::DateTime => prop(None, "typeKind", "DATETIME"),
+                ColumnKind::Time => prop(None, "typeKind", "TIMEOFDAY"),
                 ColumnKind::Enumeration { domain, tree } => {
                     if let Some(domain) = domain.as_ref().filter(|_| !tree) {
-                        prop(text(table), "enumDomain", domain);
+                        for t in &column.tables {
+                            prop(Some(t), "enumDomain", domain);
+                        }
                     }
-                    prop(Value::Null, "typeKind", if *tree { "ENUMTREE" } else { "ENUM" });
+                    prop(None, "typeKind", if *tree { "ENUMTREE" } else { "ENUM" });
                 }
             }
             if let Some(name) = &column.display_name {
-                prop(Value::Null, "dispName", name);
+                prop(None, "dispName", name);
             }
         }
     }
