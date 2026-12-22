@@ -1918,14 +1918,16 @@ The next three tests compare what they measure with a table in the repository. I
 daily (`schedule`) and manual (`workflow_dispatch`) runs, and on a pull request labelled `ci:all`
 or from a `ci-fix/` branch (`ci.yml` has no `labeled` trigger, so adding `ci:all` to an open pull
 request takes effect on the next push or re-run). In `ci-platforms.yml`, they run on daily and
-manual runs, and on a pull request labelled `ci:all` or from a `ci-fix/` branch that also carries
-`ci:macos` or `ci:windows` (those labels are needed to start platform jobs; `ci:macos` or
-`ci:windows` alone runs with the `pr` profile). Other pull requests and pushes leave them out via
-nextest's `pr` profile (`.config/nextest.toml`) and `PYTEST_ADDOPTS`. Locally, `cargo test -p terrio --test remote_budget`
+manual runs, on a pull request labelled `ci:all` (which starts both platform jobs on its own), and
+on a `ci-fix/` branch that also carries `ci:macos` or `ci:windows` (one of those labels is needed
+to start a platform job for `ci-fix/`; `ci:macos` or `ci:windows` alone runs with the `pr`
+profile). Other pull requests and pushes leave them out via nextest's `pr` profile
+(`.config/nextest.toml`) and `PYTEST_ADDOPTS`. Locally, `cargo test -p terrio --test remote_budget`
 and `cargo test -p terrio-cli --test memory_scaling` run them with default features, as does a plain
 `cargo test` of each crate, as long as the `gdal` feature is not enabled (so `--all-features` skips
-them); every local pytest run on Linux runs the Python one. A pull request that changes a value should write its table again on Linux with the commands
-below; otherwise the next daily run fails on it.
+them); every local pytest run on Linux runs the Python one. A pull request that changes a value
+should write its table again with the commands below (on Linux for `remote_budget` and the Python
+table); otherwise the next daily run fails on it.
 
 ## Requests and bytes of remote reads
 

@@ -6,10 +6,11 @@
 //! Written to match the output of `ili2gpkg` 5.3.1 with `--nameByTopic --createBasketCol
 //! --createFk --createFkIdx --createEnumTabs --schemaimport`, without translating its code. So far
 //! it writes the system tables and the tables of classes with scalar attributes (text, numbers,
-//! booleans, dates, times and enumerations), empty; other classes, types and topics are errors. Constraints, and
+//! booleans, dates, times and enumerations) and of associations, empty; other classes, types and topics are errors. Constraints, and
 //! the definitions the model reader takes as not describing data, have their syntax checked, but
 //! their meaning is not.
 
+mod associations;
 mod inheritance;
 mod names;
 mod system;
@@ -17,9 +18,10 @@ mod tables;
 
 use std::collections::HashSet;
 
+use self::associations::Step;
 use self::inheritance::{Kind, Plan};
-use self::system::{ClassTable, Column, ColumnKind, EnumTable, Member, Source};
-use super::ili::{self, Catalog, Class, Domain, Origin, Scope, Topic, Type};
+use self::system::{ClassTable, Column, ColumnKind, EnumTable, ForeignKey, Member, Source};
+use super::ili::{self, Attribute, Catalog, Class, Domain, Origin, Scope, Topic, Type};
 use super::interlis;
 use super::interlis_gpkg::InterlisImport;
 use crate::{Error, Result};
@@ -179,7 +181,11 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result
         enums.push(domain_table(&catalog, at, domain, name, None, &model.name)?);
         deferred.push(enums.len() - 1);
     }
-    for topic in &model.topics {
+    let referenced = associations::referenced(model)?;
+    // By topic and class, the table that holds its objects: the associations of a later topic refer to it.
+    let mut roots: Vec<Vec<Option<String>>> = Vec::new();
+    let mut ili_names: HashSet<String> = HashSet::new();
+    for (t, topic) in model.topics.iter().enumerate() {
         check_topic(topic)?;
         let at = Scope { model, topic: Some(topic) };
         for domain in &topic.domains {
@@ -187,37 +193,80 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result
             enums.push(domain_table(&catalog, at, domain, name, Some(&topic.name), &model.name)?);
             deferred.push(enums.len() - 1);
         }
-        let plan = Plan::of(topic, &model.name)?;
-        // Every class has a name for its table, also those that have none: it is not free for another.
-        let mut named = Vec::new();
-        for class in &topic.classes {
-            named.push(table_name(&model.name, &topic.name, &class.name, &mut used)?);
+        let plan = Plan::of(topic, &model.name, &referenced[t])?;
+        // Every class and association has a name for its table, also those that have none: it is not free for another.
+        let steps = associations::declared(topic);
+        let mut named = vec![String::new(); topic.classes.len()];
+        let mut association_names = vec![String::new(); topic.associations.len()];
+        for step in &steps {
+            match *step {
+                Step::Class(i) => named[i] = table_name(&model.name, &topic.name, &topic.classes[i].name, &mut used)?,
+                Step::Association(j) => {
+                    association_names[j] = table_name(&model.name, &topic.name, &topic.associations[j].name, &mut used)?
+                }
+            }
         }
+        roots.push((0..named.len()).map(|i| (plan.kinds[i] != Kind::Sub).then(|| plan.table_of(i, &named))).collect());
+        let layout = associations::layout(model, t, &plan, &roots)?;
         let ili = |i: usize| format!("{}.{}.{}", model.name, topic.name, topic.classes[i].name);
         for (i, name) in named.iter().enumerate() {
+            let qualified = ili(i);
+            if !ili_names.insert(qualified.clone()) {
+                return Err(Error::InvalidData(format!("INTERLIS model: {qualified} is defined twice")));
+            }
             let parent = plan.parents[i].map(ili);
-            members.push(Member { ili: ili(i), name: name.clone(), parent, kind: plan.kinds[i].setting() });
+            members.push(Member { ili: qualified, name: name.clone(), parent, kind: plan.kinds[i].setting() });
         }
-        // The names of the classes that have no table are taken too: `ili2gpkg` renames an enumeration table that repeats one.
+        for (j, association) in topic.associations.iter().enumerate() {
+            let (parent, kind) = match &layout.places[j] {
+                associations::Place::Extension { base } => (Some(base.clone()), "embedded"),
+                associations::Place::Embedded => (None, "embedded"),
+                associations::Place::Own { .. } => (None, "newClass"),
+            };
+            let qualified = format!("{}.{}.{}", model.name, topic.name, association.name);
+            if !ili_names.insert(qualified.clone()) {
+                return Err(Error::InvalidData(format!("INTERLIS model: {qualified} is defined twice")));
+            }
+            members.push(Member { ili: qualified, name: association_names[j].clone(), parent, kind });
+        }
+        // The names of the classes and associations that have no table are taken too: `ili2gpkg` renames an enumeration table that repeats one.
         for (name, _) in named.iter().zip(&plan.kinds).filter(|(_, k)| **k != Kind::New) {
             take(name)?;
         }
-        for (i, class) in topic.classes.iter().enumerate().filter(|(i, _)| plan.kinds[*i] == Kind::New) {
-            let unqualified = model.imports.iter().any(|i| i.unqualified && i.model == "INTERLIS");
-            let group = Hierarchy { plan: &plan, root: i, classes: &topic.classes, tables: &named };
-            let (table, own) = class_table(&catalog, at, class, group, unqualified, &mut used)?;
-            for name in [table.name.clone(), table.index.clone()] {
-                take(&name)?;
+        for (name, _) in association_names.iter().zip(&layout.places).filter(|(_, p)| !matches!(p, associations::Place::Own { .. })) {
+            take(name)?;
+        }
+        let unqualified = model.imports.iter().any(|i| i.unqualified && i.model == "INTERLIS");
+        for step in steps {
+            let table = match step {
+                Step::Class(i) if plan.kinds[i] == Kind::New => {
+                    let group = Hierarchy { plan: &plan, root: i, classes: &topic.classes, tables: &named, keys: &layout.keys[i] };
+                    let (table, own) = class_table(&catalog, at, &topic.classes[i], group, unqualified, &mut used)?;
+                    // An abstract class that several tables inherit from writes the table of an enumeration once.
+                    let own: Vec<_> = own.into_iter().filter(|e| !enums.iter().any(|x: &EnumTable| x.ili == e.ili)).collect();
+                    deferred.extend(enums.len()..enums.len() + own.len());
+                    enums.extend(own);
+                    table
+                }
+                Step::Association(j) if matches!(layout.places[j], associations::Place::Own { .. }) => {
+                    let (association, name) = (&topic.associations[j], association_names[j].clone());
+                    associations::table(&catalog, at, association, &layout.places[j], name, unqualified, &mut used)?
+                }
+                _ => continue,
+            };
+            take(&table.name)?;
+            take(&table.index)?;
+            for key in &table.foreign_keys {
+                take(&key.index)?;
             }
-            // An abstract class that several tables inherit from writes the table of an enumeration once.
-            let own: Vec<_> = own.into_iter().filter(|e| !enums.iter().any(|x: &EnumTable| x.ili == e.ili)).collect();
-            deferred.extend(enums.len()..enums.len() + own.len());
-            enums.extend(own);
             tables.push(table);
         }
     }
     let mut enum_tables = HashSet::new();
     for i in deferred {
+        if !ili_names.insert(enums[i].ili.clone()) {
+            return Err(Error::InvalidData(format!("INTERLIS model: {} is defined twice", enums[i].ili)));
+        }
         if let Err(err) = take(&enums[i].name) {
             let lower = enums[i].name.to_ascii_lowercase();
             // `ili2gpkg` gives the model and the topic to one of two enumerations that repeat a name, whichever, so it cannot be matched.
@@ -250,8 +299,6 @@ fn check_topic(topic: &Topic) -> Result<()> {
         "topic inheritance"
     } else if topic.has_oid {
         "OID AS"
-    } else if !topic.associations.is_empty() {
-        "associations"
     } else {
         return Ok(());
     };
@@ -312,6 +359,14 @@ struct Hierarchy<'a> {
     classes: &'a [Class],
     /// The name of the table of each class of the topic.
     tables: &'a [String],
+    /// The columns of the associations embedded in the table.
+    keys: &'a [associations::Key],
+}
+
+/// What follows in the columns of a table: an attribute, or the column of an association embedded in the class.
+enum Item<'a> {
+    Attribute(usize, &'a Attribute),
+    Key(&'a associations::Key),
 }
 
 /// The table of a class and the tables of the enumerations written in its attributes.
@@ -324,12 +379,13 @@ fn class_table(
     used: &mut TakenNames,
 ) -> Result<(ClassTable, Vec<EnumTable>)> {
     let (model, topic) = (at.model.name.as_str(), at.topic.expect("a class of a topic"));
-    let Hierarchy { plan, root, classes, tables } = hierarchy;
+    let Hierarchy { plan, root, classes, tables, keys } = hierarchy;
     let table = tables[root].clone();
     let group = plan.group(root);
     // Its own attributes, those of the abstract classes above it and those of the classes below it that have no table.
     let order: Vec<usize> = std::iter::once(root).chain(group.abstracts.iter().copied()).chain(group.merged.iter().copied()).collect();
-    let shared: Vec<usize> = std::iter::once(root).chain(group.merged.iter().copied()).collect();
+    // An abstract class that has a table holds no objects of its own: the tables of the classes under it are the types.
+    let shared: Vec<usize> = std::iter::once(root).filter(|_| !classes[root].is_abstract).chain(group.merged.iter().copied()).collect();
     let mut columns: Vec<Column> = Vec::new();
     let mut enums = Vec::new();
     let mut seen: HashSet<String> = ["t_id".into(), "t_basket".into()].into();
@@ -337,7 +393,38 @@ fn class_table(
         seen.insert("t_type".into());
     }
     let mut declarations = String::new();
-    for (owner_at, attribute) in order.iter().flat_map(|&i| classes[i].attributes.iter().map(move |a| (i, a))) {
+    // The position of the next column: after `T_Id`, `T_basket` and, in a hierarchy, `T_Type`.
+    let mut width = 2 + usize::from(!group.merged.is_empty());
+    let key = names::key_table(&table)?;
+    // The columns of the associations embedded in the table follow the attributes of the class they are embedded in.
+    let mut foreign_keys = Vec::new();
+    let items = order.iter().flat_map(|&i| {
+        let attributes = classes[i].attributes.iter().map(move |a| Item::Attribute(i, a));
+        attributes.chain(keys.iter().filter(move |k| k.holder == i).map(Item::Key))
+    });
+    for item in items {
+        let (owner_at, attribute) = match item {
+            Item::Attribute(i, a) => (i, a),
+            Item::Key(embedded) => {
+                let column = column_name(&embedded.role, &classes[root].name, &mut seen, !group.merged.is_empty())?;
+                let constraint = names::first_free(&format!("{key}_{}_fkey", names::key_table(&column)?), &mut used.keys);
+                let key_index = names::first_free(&format!("{key}_{}_idx", names::key_table(&column)?), &mut used.indexes);
+                let null = if embedded.not_null { "NOT NULL" } else { "NULL" };
+                declarations.push_str(&format!(
+                    "\n  ,{column} INTEGER {null} CONSTRAINT {constraint} REFERENCES {} DEFERRABLE INITIALLY DEFERRED",
+                    embedded.target
+                ));
+                foreign_keys.push(ForeignKey {
+                    ili: embedded.ili.clone(),
+                    column,
+                    target: embedded.target.clone(),
+                    index: key_index,
+                    position: width,
+                });
+                width += 1;
+                continue;
+            }
+        };
         let of = &classes[owner_at].name;
         let path = format!("{of}.{}", attribute.name);
         if attribute.extended || attribute.only_mandatory {
@@ -354,61 +441,13 @@ fn class_table(
         if attribute.transient {
             continue;
         }
-        // `ili2gpkg` fails on an attribute with the name of one of the columns it adds.
-        let wanted = attribute.name.to_ascii_lowercase();
-        // `T_Type` is one of them in a hierarchy that shares a table.
-        let added = wanted == "t_id" || wanted == "t_basket" || (wanted == "t_type" && !group.merged.is_empty());
-        if !is_plain(&wanted) || added {
-            return Err(unsupported(format_args!("the column name '{wanted}' ({of}), which would be changed")));
-        }
-        // A reserved word gets an `a` before it, a long name is cut and a repeated one is numbered.
-        let reserved = RESERVED.split_ascii_whitespace().any(|w| w == wanted);
-        let wanted = if reserved { format!("a{wanted}") } else { wanted };
-        let column = names::first_free(&names::shorten(&wanted, names::MAX_NAME)?, &mut seen);
+        let column = column_name(&attribute.name, of, &mut seen, !group.merged.is_empty())?;
         let mut mandatory = attribute.mandatory;
-        let (sql_type, kind) = match &attribute.ty {
-            Type::String { max, multiline } => {
-                (format!("TEXT{}", max.map(|n| format!("({n})")).unwrap_or_default()), ColumnKind::Text { multiline: *multiline })
-            }
-            // Whole bounds give an integer, as `ili2gpkg` does, however large.
-            Type::Numeric { integer, unit } => {
-                (if *integer { "INTEGER" } else { "DOUBLE" }.into(), ColumnKind::Numeric { unit: unit.clone() })
-            }
-            Type::Boolean => ("BOOLEAN".into(), ColumnKind::Boolean),
-            Type::Enumeration(_) => ("TEXT(255)".into(), ColumnKind::Enumeration { domain: None, tree: false }),
-            // Only the types of the predefined model, which `ili2gpkg` maps as the types they are, and the
-            // enumeration domains of the model.
-            Type::Named(name) => {
-                // A definition of the model hides the predefined one of the same name.
-                let predefined = interlis_unqualified && !name.contains('.') && !catalog.defines(at, name);
-                match (if predefined { format!("INTERLIS.{name}") } else { name.clone() }).as_str() {
-                    "INTERLIS.BOOLEAN" => ("BOOLEAN".into(), ColumnKind::Boolean),
-                    "INTERLIS.XMLDate" => ("DATE".into(), ColumnKind::Date),
-                    "INTERLIS.XMLDateTime" => ("DATETIME".into(), ColumnKind::DateTime),
-                    "INTERLIS.XMLTime" => ("TIME".into(), ColumnKind::Time),
-                    _ => match catalog.enumeration_domain(at, name)? {
-                        Some((domain, values)) if domain.starts_with(&format!("{model}.")) => {
-                            mandatory |= catalog.mandatory_domain(at, &attribute.ty);
-                            ("TEXT(255)".into(), ColumnKind::Enumeration { domain: Some(domain), tree: values.tree })
-                        }
-                        Some(_) => return Err(unsupported(format_args!("a domain of another model ({path})"))),
-                        None => {
-                            return Err(unsupported(format_args!(
-                                "an attribute typed by a domain or a structure that is not an enumeration ({path})"
-                            )));
-                        }
-                    },
-                }
-            }
-            _ => {
-                return Err(unsupported(format_args!(
-                    "an attribute that is not text, a number, a boolean, a date, a time or an enumeration ({path})"
-                )));
-            }
-        };
+        let (sql_type, kind) = column_type(catalog, at, attribute, &path, interlis_unqualified, &mut mandatory)?;
         // Columns of merged subclasses must be nullable so rows of the base or sibling classes fit in the shared table.
         let null = if mandatory && plan.descends(root, owner_at) { "NOT NULL" } else { "NULL" };
         declarations.push_str(&format!("\n  ,{column} {sql_type} {null}"));
+        width += 1;
         // The classes with a table that have the column: the declaring one and those below it.
         let tables_with = shared.iter().filter(|&&j| plan.descends(j, owner_at)).map(|&j| tables[j].clone()).collect();
         let subtype = group.merged.contains(&owner_at).then(|| tables[owner_at].clone());
@@ -423,7 +462,6 @@ fn class_table(
             display_name: attribute.display_name.clone(),
         });
     }
-    let key = names::key_table(&table)?;
     let (fkey, index) = (
         names::first_free(&format!("{key}_T_basket_fkey"), &mut used.keys),
         names::first_free(&format!("{key}_t_basket_idx"), &mut used.indexes),
@@ -439,7 +477,84 @@ fn class_table(
          REFERENCES T_ILI2DB_BASKET DEFERRABLE INITIALLY DEFERRED{type_column}{declarations}\n)"
     );
     let (description, display_name) = (class.description.clone(), class.display_name.clone());
-    Ok((ClassTable { name: table, index, sql, description, display_name, columns, types }, enums))
+    Ok((
+        ClassTable {
+            name: table,
+            index,
+            sql,
+            description,
+            display_name,
+            columns,
+            types,
+            association: false,
+            foreign_keys,
+            autoindexes: Vec::new(),
+        },
+        enums,
+    ))
+}
+
+/// The name of the column of an attribute or a role in the table of `of`: a reserved word gets an `a` before it, a long name is
+/// cut and a repeated one is numbered. `with_type` is whether the table has a `T_Type` column.
+fn column_name(name: &str, of: &str, seen: &mut HashSet<String>, with_type: bool) -> Result<String> {
+    // `ili2gpkg` fails on an attribute with the name of one of the columns it adds.
+    let wanted = name.to_ascii_lowercase();
+    let added = wanted == "t_id" || wanted == "t_basket" || (wanted == "t_type" && with_type);
+    if !is_plain(&wanted) || added {
+        return Err(unsupported(format_args!("the column name '{wanted}' ({of}), which would be changed")));
+    }
+    let reserved = RESERVED.split_ascii_whitespace().any(|w| w == wanted);
+    let wanted = if reserved { format!("a{wanted}") } else { wanted };
+    Ok(names::first_free(&names::shorten(&wanted, names::MAX_NAME)?, seen))
+}
+
+/// The SQL type and the kind of the column of an attribute; a domain that is `MANDATORY` makes `mandatory` true.
+fn column_type(
+    catalog: &Catalog,
+    at: Scope<'_>,
+    attribute: &Attribute,
+    path: &str,
+    interlis_unqualified: bool,
+    mandatory: &mut bool,
+) -> Result<(String, ColumnKind)> {
+    Ok(match &attribute.ty {
+        Type::String { max, multiline } => {
+            (format!("TEXT{}", max.map(|n| format!("({n})")).unwrap_or_default()), ColumnKind::Text { multiline: *multiline })
+        }
+        // Whole bounds give an integer, as `ili2gpkg` does, however large.
+        Type::Numeric { integer, unit } => (if *integer { "INTEGER" } else { "DOUBLE" }.into(), ColumnKind::Numeric { unit: unit.clone() }),
+        Type::Boolean => ("BOOLEAN".into(), ColumnKind::Boolean),
+        Type::Enumeration(_) => ("TEXT(255)".into(), ColumnKind::Enumeration { domain: None, tree: false }),
+        // Only the types of the predefined model, which `ili2gpkg` maps as the types they are, and the
+        // enumeration domains of the model.
+        Type::Named(name) => {
+            // A definition of the model hides the predefined one of the same name.
+            let predefined = interlis_unqualified && !name.contains('.') && !catalog.defines(at, name);
+            match (if predefined { format!("INTERLIS.{name}") } else { name.clone() }).as_str() {
+                "INTERLIS.BOOLEAN" => ("BOOLEAN".into(), ColumnKind::Boolean),
+                "INTERLIS.XMLDate" => ("DATE".into(), ColumnKind::Date),
+                "INTERLIS.XMLDateTime" => ("DATETIME".into(), ColumnKind::DateTime),
+                "INTERLIS.XMLTime" => ("TIME".into(), ColumnKind::Time),
+                _ => match catalog.enumeration_domain(at, name)? {
+                    Some((domain, values)) if domain.starts_with(&format!("{}.", at.model.name)) => {
+                        *mandatory |= catalog.mandatory_domain(at, &attribute.ty);
+                        ("TEXT(255)".into(), ColumnKind::Enumeration { domain: Some(domain), tree: values.tree })
+                    }
+                    Some(_) => return Err(unsupported(format_args!("a domain of another model ({path})"))),
+                    None => {
+                        return Err(unsupported(format_args!(
+                            "an attribute typed by a domain or a structure that is not an enumeration ({path})"
+                        )));
+                    }
+                },
+            }
+        }
+        _ => {
+            return Err(unsupported(format_args!(
+                "an attribute that is not text, a number, a boolean, a date, a time or an enumeration ({path})"
+            )));
+        }
+    })
 }
 
 /// Whether a name can be written in a statement as it is.
@@ -692,6 +807,220 @@ mod tests {
 
     fn texts(row: &[&str]) -> Vec<Value> {
         row.iter().map(|&v| if v.is_empty() { Value::Null } else { Value::Text(v.into()) }).collect()
+    }
+
+    /// The statements of the table `name` of the GeoPackage in `bytes`.
+    fn statement(bytes: &[u8], name: &str) -> String {
+        Db::new(bytes.to_vec()).unwrap().schema().unwrap().iter().find(|(_, n, ..)| n == name).map(|r| r.4.clone()).unwrap()
+    }
+
+    #[test]
+    fn ili2db_embeds_an_association_with_a_single_role_in_the_table_of_the_other_class() {
+        let bytes = import_model(
+            "",
+            "TOPIC T = CLASS A = a : TEXT*10; END A; CLASS B = b : TEXT*10; END B; \
+             ASSOCIATION ab = a -- {1} A; b -- {0..*} B; END ab; END T;",
+        )
+        .unwrap();
+        // The statements `ili2gpkg` 5.3.1 writes: no table for the association, a column after the attributes.
+        let table = "CREATE TABLE t_b (\n  T_Id INTEGER NOT NULL PRIMARY KEY\n  ,T_basket INTEGER NOT NULL CONSTRAINT t_b_T_basket_fkey \
+                     REFERENCES T_ILI2DB_BASKET DEFERRABLE INITIALLY DEFERRED\n  ,b TEXT(10) NULL\n  ,a INTEGER NOT NULL CONSTRAINT \
+                     t_b_a_fkey REFERENCES t_a DEFERRABLE INITIALLY DEFERRED\n)";
+        assert_eq!(statement(&bytes, "t_b"), table);
+        assert_eq!(statement(&bytes, "t_b_a_idx"), "CREATE INDEX t_b_a_idx ON t_b ( a )");
+        let schema = Db::new(bytes.clone()).unwrap().schema().unwrap();
+        assert!(!schema.iter().any(|(_, n, ..)| n == "t_ab"));
+        let text = |s: &str| Value::Text(s.into());
+        assert!(rows(&bytes, "T_ILI2DB_TRAFO").contains(&vec![text("M.T.ab"), text("ch.ehi.ili2db.inheritance"), text("embedded")]));
+        assert!(rows(&bytes, "T_ILI2DB_CLASSNAME").contains(&vec![text("M.T.ab"), text("t_ab")]));
+        assert!(rows(&bytes, "T_ILI2DB_ATTRNAME").contains(&vec![text("M.T.ab.a"), text("a"), text("t_b"), text("t_a")]));
+        assert!(rows(&bytes, "T_ILI2DB_COLUMN_PROP").contains(&vec![
+            text("t_b"),
+            Value::Null,
+            text("a"),
+            text("ch.ehi.ili2db.foreignKey"),
+            text("t_a")
+        ]));
+    }
+
+    #[test]
+    fn ili2db_gives_a_table_to_an_association_with_attributes_and_makes_the_role_that_admits_several_unique() {
+        let bytes = import_model(
+            "",
+            "TOPIC T = CLASS A = a : TEXT*10; END A; CLASS B = b : TEXT*10; END B; \
+             ASSOCIATION ab = a -- {0..1} A; b -- {0..*} B; x : TEXT*10; END ab; END T;",
+        )
+        .unwrap();
+        let table = "CREATE TABLE t_ab (\n  T_Id INTEGER NOT NULL PRIMARY KEY\n  ,T_basket INTEGER NOT NULL CONSTRAINT t_ab_T_basket_fkey \
+                     REFERENCES T_ILI2DB_BASKET DEFERRABLE INITIALLY DEFERRED\n  ,a INTEGER NOT NULL CONSTRAINT t_ab_a_fkey REFERENCES \
+                     t_a DEFERRABLE INITIALLY DEFERRED\n  ,b INTEGER NOT NULL CONSTRAINT t_ab_b_fkey REFERENCES t_b DEFERRABLE INITIALLY \
+                     DEFERRED\n  ,x TEXT(10) NULL\n  ,CONSTRAINT t_ab_b_key UNIQUE (b)\n)";
+        assert_eq!(statement(&bytes, "t_ab"), table);
+        let schema = Db::new(bytes.clone()).unwrap().schema().unwrap();
+        let names: Vec<&str> =
+            schema.iter().map(|(_, n, ..)| n.as_str()).filter(|n| n.starts_with("t_ab") || n.contains("t_ab_")).collect();
+        assert_eq!(names, ["t_ab", "sqlite_autoindex_t_ab_1", "t_ab_t_basket_idx", "t_ab_a_idx", "t_ab_b_idx"]);
+        let text = |s: &str| Value::Text(s.into());
+        let props = rows(&bytes, "T_ILI2DB_TABLE_PROP");
+        assert!(props.contains(&vec![text("t_ab"), text("ch.ehi.ili2db.tableKind"), text("ASSOCIATION")]));
+    }
+
+    #[test]
+    fn ili2db_orders_the_columns_of_several_embedded_associations_by_the_name_of_the_role() {
+        let bytes = import_model(
+            "",
+            "TOPIC T = CLASS Z = z : TEXT*10; END Z; CLASS Q = q : TEXT*10; END Q; CLASS B = b : TEXT*10; END B; \
+             ASSOCIATION za = zz -- {1} Z; bb -- {0..*} B; END za; ASSOCIATION qa = qq -- {1} Q; b2 -- {0..*} B; END qa; END T;",
+        )
+        .unwrap();
+        // `ili2gpkg` 5.3.1 writes `qq` before `zz`, whatever the order of the associations.
+        let table = statement(&bytes, "t_b");
+        assert!(table.find(",qq INTEGER").unwrap() < table.find(",zz INTEGER").unwrap(), "{table}");
+        let schema = Db::new(bytes).unwrap().schema().unwrap();
+        let indexes: Vec<&str> = schema.iter().map(|(_, n, ..)| n.as_str()).filter(|n| n.starts_with("t_b_")).collect();
+        assert_eq!(indexes, ["t_b_t_basket_idx", "t_b_qq_idx", "t_b_zz_idx"]);
+    }
+
+    #[test]
+    fn ili2db_gives_a_table_to_an_abstract_class_that_a_role_points_to() {
+        let bytes = import_model(
+            "",
+            "TOPIC T = CLASS A (ABSTRACT) = a : TEXT*10; END A; CLASS A1 EXTENDS A = a1 : TEXT*10; END A1; \
+             CLASS B = b : TEXT*10; END B; ASSOCIATION ab = a -- {0..1} A; b -- {0..*} B; END ab; END T;",
+        )
+        .unwrap();
+        let text = |s: &str| Value::Text(s.into());
+        let trafo = rows(&bytes, "T_ILI2DB_TRAFO");
+        let kind = |class: &str, kind: &str| trafo.contains(&vec![text(class), text("ch.ehi.ili2db.inheritance"), text(kind)]);
+        assert!(kind("M.T.A", "newClass") && kind("M.T.A1", "superClass"));
+        // The table of the abstract class lists the tables of its classes, and not its own.
+        let props = rows(&bytes, "T_ILI2DB_COLUMN_PROP");
+        assert!(props.iter().any(|r| r[0] == text("t_a") && r[2] == text("T_Type") && r[4] == text("[\"t_a1\"]")));
+        assert!(statement(&bytes, "t_b").contains(",a INTEGER NULL CONSTRAINT t_b_a_fkey REFERENCES t_a "));
+    }
+
+    #[test]
+    fn ili2db_refuses_the_associations_ili2c_refuses_and_those_it_does_not_write() {
+        let ab = "CLASS A = a : TEXT*10; END A; CLASS B = b : TEXT*10; END B;";
+        for (body, what) in [
+            ("ASSOCIATION ab = r -- {0..1} A; r -- {0..*} B; END ab;", "twice"),
+            ("ASSOCIATION ab = a -- {0..1} A; b -- {0..*} B; END ab;", "attribute or role"),
+        ] {
+            // The second reuses the name of the attribute of `B`, which `ili2c` refuses.
+            let ili = if what == "twice" { format!("{ab} {body}") } else { format!("{} {body}", ab.replace("b : TEXT", "a : TEXT")) };
+            let e = import(&ili).err().unwrap().to_string();
+            assert!(e.contains("INTERLIS model") && !e.contains("not supported yet"), "{what}: {e}");
+        }
+        // An abstract class that nothing concrete extends is refused by `ili2c` even when a role points to it.
+        let e = import(
+            "CLASS A (ABSTRACT) = a : TEXT*10; END A; CLASS B = b : TEXT*10; END B; ASSOCIATION ab = a -- {0..1} A; b -- {0..*} B; END ab;",
+        )
+        .err()
+        .unwrap();
+        assert!(e.to_string().contains("no concrete class"), "{e}");
+        let e = import_model(
+            "",
+            "TOPIC T1 = CLASS A = a : TEXT*10; END A; END T1; TOPIC T2 = DEPENDS ON M.T1; CLASS B = b : TEXT*10; END B; \
+             ASSOCIATION ab = a -- {0..1} M.T1.A; b -- {0..*} B; END ab; END T2;",
+        )
+        .err()
+        .unwrap();
+        assert!(e.to_string().contains("EXTERNAL"), "{e}");
+        for body in [
+            "ASSOCIATION ab = a -- {0..1} A; b (ORDERED) -- {0..*} B; END ab;",
+            "ASSOCIATION ab = OID AS INTERLIS.UUIDOID; a -- {0..1} A; b -- {0..*} B; END ab;",
+            "ASSOCIATION ab = a -- {0..1} A; b -- {0..*} B; x : MANDATORY TEXT*3; END ab;",
+            "ASSOCIATION ab = a -- {0..1} A; b -- {0..*} B; x (TRANSIENT) : TEXT*3 := \"a\"; END ab;",
+        ] {
+            let e = import(&format!("{ab} {body}")).err().unwrap();
+            assert!(e.to_string().contains("not supported yet"), "{body}: {e}");
+        }
+    }
+
+    #[test]
+    fn ili2db_classifies_forward_declared_abstract_bases_and_validates_associations() {
+        let text = |s: &str| Value::Text(s.into());
+        // A concrete class declared before its unreferenced abstract base gets its own table.
+        let (bytes, _) = import("CLASS C EXTENDS A = c : TEXT*10; END C; CLASS A (ABSTRACT) = a : TEXT*10; END A;").unwrap();
+        let trafo = rows(&bytes, "T_ILI2DB_TRAFO");
+        assert!(trafo.contains(&vec![text("M.T.C"), text("ch.ehi.ili2db.inheritance"), text("newClass")]));
+        assert!(trafo.contains(&vec![text("M.T.A"), text("ch.ehi.ili2db.inheritance"), text("subClass")]));
+        assert!(statement(&bytes, "t_c").contains(",a TEXT(10) NULL"));
+        // A concrete class declared before its referenced abstract base shares the base table.
+        let (bytes, _) = import(
+            "CLASS A1 EXTENDS A = a1 : TEXT*10; END A1; CLASS A (ABSTRACT) = a : TEXT*10; END A; \
+             CLASS B = b : TEXT*10; END B; ASSOCIATION ab = a -- {0..1} A; b -- {0..*} B; END ab;",
+        )
+        .unwrap();
+        let trafo = rows(&bytes, "T_ILI2DB_TRAFO");
+        assert!(trafo.contains(&vec![text("M.T.A"), text("ch.ehi.ili2db.inheritance"), text("newClass")]));
+        assert!(trafo.contains(&vec![text("M.T.A1"), text("ch.ehi.ili2db.inheritance"), text("superClass")]));
+        // An abstract child declared before its referenced abstract base is refused.
+        let e = import(
+            "CLASS A2 EXTENDS A1 = a2 : TEXT*10; END A2; CLASS A1 (ABSTRACT) EXTENDS A = a1 : TEXT*10; END A1; \
+             CLASS A (ABSTRACT) = a : TEXT*10; END A; CLASS B = b : TEXT*10; END B; \
+             ASSOCIATION ab = a -- {0..1} A; b -- {0..*} B; END ab;",
+        )
+        .err()
+        .unwrap();
+        assert!(e.to_string().contains("not supported yet"), "{e}");
+        // Reversed role cardinality, duplicate association attribute, descendant attribute clash, and duplicate class/association name.
+        for (topic, why) in [
+            ("CLASS A = END A; CLASS B = END B; ASSOCIATION ab = a -- {2..1} A; b -- {0..*} B; END ab;", "cardinality"),
+            ("CLASS A = END A; CLASS B = END B; ASSOCIATION ab = a -- {0..1} A; b -- {0..*} B; x : TEXT*5; x : TEXT*5; END ab;", "twice"),
+            ("CLASS A = END A; CLASS B = END B; ASSOCIATION ab = a -- {0..1} A; b -- {0..*} B; a : TEXT*5; END ab;", "already a role"),
+            (
+                "CLASS A = END A; CLASS C EXTENDS A = x : TEXT*5; END C; CLASS B = END B; \
+                 ASSOCIATION ab = x -- {1} B; aa -- {0..*} A; END ab;",
+                "attribute or role",
+            ),
+            (
+                "CLASS ab = END ab; CLASS A = END A; CLASS B = END B; ASSOCIATION ab = a -- {0..1} A; b -- {0..*} B; END ab;",
+                "defined twice",
+            ),
+        ] {
+            let e = import(topic).err().unwrap().to_string();
+            assert!(e.contains("INTERLIS model") && e.contains(why), "{topic}: {e}");
+        }
+        // Case-distinct association attributes and class/association names remain valid.
+        let (bytes, _) = import(
+            "CLASS ab = END ab; CLASS A = END A; CLASS B = END B; \
+             ASSOCIATION AB = a -- {0..1} A; b -- {0..*} B; x : TEXT*5; X : TEXT*5; END AB;",
+        )
+        .unwrap();
+        assert!(statement(&bytes, "mt_ab").contains(",x TEXT(5) NULL\n  ,x1 TEXT(5) NULL"));
+        // Foreign-key index colliding with a table name is rejected for both embedded and own-table associations.
+        let e = import(
+            "CLASS A = END A; CLASS B = END B; CLASS B_r_idx = END B_r_idx; \
+             ASSOCIATION ab = r -- {0..1} A; b -- {0..*} B; END ab;",
+        )
+        .err()
+        .unwrap();
+        assert!(e.to_string().contains("collides"), "{e}");
+        let e = import(
+            "CLASS A = END A; CLASS B = END B; CLASS ab_a_idx = END ab_a_idx; \
+             ASSOCIATION ab = a -- {0..*} A; b -- {0..*} B; END ab;",
+        )
+        .err()
+        .unwrap();
+        assert!(e.to_string().contains("collides"), "{e}");
+        // Embedded association extension (including when declared before its base) and cross-topic EXTERNAL role.
+        let (bytes, _) = import(
+            "CLASS A = END A; CLASS B = END B; \
+             ASSOCIATION ab2 EXTENDS ab = END ab2; \
+             ASSOCIATION ab = a -- {0..1} A; b -- {0..*} B; END ab;",
+        )
+        .unwrap();
+        assert!(rows(&bytes, "T_ILI2DB_INHERITANCE").contains(&texts(&["M.T.ab2", "M.T.ab"])));
+        let bytes = import_model(
+            "",
+            "TOPIC T1 = CLASS Root = x : TEXT*5; END Root; CLASS A EXTENDS Root = y : TEXT*5; END A; END T1; \
+             TOPIC T2 = DEPENDS ON M.T1; CLASS B = END B; \
+             ASSOCIATION ab = a (EXTERNAL) -- {1} M.T1.A; x -- {0..*} B; END ab; \
+             ASSOCIATION ab2 = a2 (EXTERNAL) -- {1} M.T1.A; y -- {0..*} B; END ab2; END T2;",
+        )
+        .unwrap();
+        assert!(statement(&bytes, "t2_b").contains(",a INTEGER NOT NULL CONSTRAINT t2_b_a_fkey REFERENCES t1_root"));
     }
 
     #[test]

@@ -19,7 +19,7 @@ error.}
 nodata and crop to them. A raster with no nodata value keeps \code{0} there.}
 
 \item{all_touched}{Logical; include every pixel the polygons touch when
-\code{mask = TRUE}. Not supported yet.}
+\code{mask = TRUE} (passed as \code{cutline_all_touched} to \code{\link{tr_warp}}).}
 
 \item{snap}{Grid snapping rule for unmasked clips (\code{mask = FALSE}): \code{"out"}
 (default, matching \verb{gdal raster clip --bbox}), \code{"in"} (whole pixels inside
