@@ -482,7 +482,7 @@ def test_native_image_copies_preserve_absent_georeferencing(tmp_path, gdal, exte
 
 
 @pytest.mark.parametrize("driver", ["GTiff", "COG"])
-def test_crs_only_tiff_native_copies_keep_existing_unit_grid(tmp_path, gdal, driver):
+def test_crs_only_tiff_native_copies_preserve_absent_geotransform(tmp_path, gdal, driver):
     source = tmp_path / "crs-only.tif"
     reference = gdal.GetDriverByName("GTiff").Create(str(source), 32, 24, 1, gdal.GDT_Byte)
     reference.SetProjection("EPSG:32633")
@@ -493,6 +493,7 @@ def test_crs_only_tiff_native_copies_keep_existing_unit_grid(tmp_path, gdal, dri
     target = tmp_path / "copy.tif"
     raster.write(str(target), driver=driver)
     reference = gdal.Open(str(target))
-    assert reference.GetGeoTransform(can_return_null=True) == (0.0, 1.0, 0.0, 24.0, 0.0, -1.0)
+    assert reference.GetGeoTransform(can_return_null=True) is None
     assert reference.GetSpatialRef().GetAuthorityCode(None) == "32633"
     np.testing.assert_array_equal(reference.ReadAsArray(), 7)
+    assert not terrio.open_raster(str(target), lazy=True).has_transform
