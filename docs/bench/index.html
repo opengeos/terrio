@@ -328,12 +328,13 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
     box.append(el("h2", null, s.title));
     if (!versions.length) { box.append(el("p", "note", "No table on main yet.")); return box; }
     const last = versions[versions.length - 1], first = versions[0];
-    const memory = last.columns.some((c) => c.endsWith("MiB"));
     const cols = last.columns;
+    const smallIdx = cols.indexOf("peak_small_MiB"), largeIdx = cols.indexOf("peak_large_MiB");
+    const growth = smallIdx >= 0 && largeIdx >= 0;
     const table = el("table"), head = el("tr");
     head.append(el("th", null, "case"));
     for (const c of cols) head.append(el("th", null, LABELS[c] || c));
-    if (memory) head.append(el("th", null, "growth"));
+    if (growth) head.append(el("th", null, "growth"));
     table.append(head);
     for (const [name, values] of Object.entries(last.rows)) {
       const tr = el("tr");
@@ -342,13 +343,16 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
       cols.forEach((c, k) => {
         const td = el("td", null, fmt(c, values[k]));
         const j = first.columns.indexOf(c), before = was && j >= 0 ? was[j] : null;
-        if (before != null && before !== values[k]) {
+        if (before != null && values[k] != null && before !== values[k]) {
           td.className = values[k] < before ? "better" : "worse";
           td.append(el("span", "was", `was ${fmt(c, before)}`));
         }
         tr.append(td);
       });
-      if (memory) tr.append(el("td", null, values[0] ? `×${(values[1] / values[0]).toFixed(1)}` : "–"));
+      if (growth) {
+        const small = values[smallIdx], large = values[largeIdx];
+        tr.append(el("td", null, small > 0 && large != null ? `×${(large / small).toFixed(1)}` : "–"));
+      }
       table.append(tr);
     }
     box.append(table);
@@ -360,14 +364,16 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
       const list = el("ul");
       for (let i = versions.length - 1; i > 0; i--) {
         const v = versions[i], p = versions[i - 1], li = el("li");
-        // Cases whose shared columns changed, and the columns this version added or removed.
-        const same = (n) => p.rows[n] && p.columns.every((c, k) => v.columns.indexOf(c) < 0 || p.rows[n][k] === v.rows[n][v.columns.indexOf(c)]);
-        const moved = Object.keys(v.rows).filter((n) => !same(n));
+        // Cases whose shared columns changed, and the cases or columns this version added or removed.
+        const same = (n) => p.columns.every((c, k) => v.columns.indexOf(c) < 0 || p.rows[n][k] === v.rows[n][v.columns.indexOf(c)]);
+        const addedCases = Object.keys(v.rows).filter((n) => !(n in p.rows));
+        const moved = Object.keys(v.rows).filter((n) => n in p.rows && !same(n));
         const gone = Object.keys(p.rows).filter((n) => !(n in v.rows));
         const parts = [];
         const added = v.columns.filter((c) => !p.columns.includes(c)), dropped = p.columns.filter((c) => !v.columns.includes(c));
         if (added.length) parts.push(`new ${added.map((c) => LABELS[c] || c).join(", ")}`);
         if (dropped.length) parts.push(`no more ${dropped.map((c) => LABELS[c] || c).join(", ")}`);
+        if (addedCases.length) parts.push(`added ${addedCases.join(", ")}`);
         if (moved.length) parts.push(moved.join(", "));
         if (gone.length) parts.push(`removed ${gone.join(", ")}`);
         li.append(`${v.date} `, commit(v), ` ${v.subject}: ${parts.join("; ") || "no change in values"}`);
@@ -383,7 +389,11 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
 
   fetch(url, { cache: "no-cache" })
     .then((r) => { if (!r.ok) throw new Error(`${r.status} ${r.statusText}`); return r.json(); })
-    .then((d) => { out.textContent = ""; for (const s of d.suites) out.append(suite(s)); })
+    .then((d) => {
+      out.textContent = "";
+      for (const s of d.suites || []) out.append(suite(s));
+      if (params.get("suites")) out.append(el("p", "note", `Source: ${url}.`));
+    })
     .catch((e) => { out.textContent = `No exact measures yet (${url}: ${e.message}).`; });
 })();
 </script>

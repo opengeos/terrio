@@ -30,7 +30,20 @@ SUITES = (
 
 
 def git(repo, *args):
-    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    ).stdout
+
+
+def _number(value):
+    try:
+        return int(value)
+    except ValueError:
+        return float(value)
 
 
 def parse(text):
@@ -42,7 +55,7 @@ def parse(text):
     for line in lines:
         if line.strip() and not line.startswith("#"):
             name, *values = line.split()
-            rows[name] = [float(v) if "." in v else int(v) for v in values]
+            rows[name] = [_number(v) for v in values]
     return columns, rows
 
 
@@ -74,7 +87,8 @@ def main(argv=None):
         {"id": id_, "title": title, "file": path, "versions": history(args.repo, args.rev, path)}
         for id_, title, path in SUITES
     ]
-    args.out.write_text(json.dumps({"schema": SCHEMA, "suites": suites}, indent=1) + "\n")
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps({"schema": SCHEMA, "suites": suites}, indent=1) + "\n", encoding="utf-8")
     return 0
 
 

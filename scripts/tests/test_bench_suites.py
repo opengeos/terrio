@@ -58,6 +58,13 @@ def test_the_versions_of_each_table_along_main(tmp_path):
     assert [v["sha"] for v in json.loads(out.read_text())["suites"][0]["versions"]] == [added, changed]
 
 
+def test_parse_handles_integers_floats_and_scientific_notation():
+    columns, rows = bs.parse("# case requests bytes peak_small_MiB: note\ncog 2 1e6 8.5\n")
+    assert columns == ["requests", "bytes", "peak_small_MiB"]
+    assert rows == {"cog": [2, 1_000_000.0, 8.5]}
+    assert isinstance(rows["cog"][0], int)
+
+
 def test_the_history_job_writes_main_s_tables_and_goes_on_when_it_fails():
     # A bisection run records an older commit; the tables still end at main's head, and a failure
     # of this extra must not stop the record.
