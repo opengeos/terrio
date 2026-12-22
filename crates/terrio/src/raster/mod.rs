@@ -244,6 +244,50 @@ impl RasterData {
         }
     }
 
+    /// Rows `range` of every band of this band-major image of `rows` rows of `cols` columns and
+    /// `bands` bands, band after band.
+    pub(crate) fn band_rows(&self, rows: usize, range: std::ops::Range<usize>, cols: usize, bands: usize) -> Self {
+        crate::pixel::map_data!(self, v => {
+            let mut out = Vec::with_capacity(range.len() * cols * bands);
+            for b in 0..bands {
+                out.extend_from_slice(&v[(b * rows + range.start) * cols..(b * rows + range.end) * cols]);
+            }
+            out
+        })
+    }
+
+    /// Rows `a_range` of `a` (band-major, `a_rows` rows) followed by the `b_rows` rows of `b`, band
+    /// after band, in images of `cols` columns and `bands` bands.
+    ///
+    /// # Errors
+    /// When `a` and `b` are not of one data type.
+    pub(crate) fn join_band_rows(
+        a: &Self,
+        a_rows: usize,
+        a_range: std::ops::Range<usize>,
+        b: &Self,
+        b_rows: usize,
+        cols: usize,
+        bands: usize,
+    ) -> crate::Result<Self> {
+        macro_rules! join {
+            ($($v:ident),*) => {
+                match (a, b) {
+                    $((Self::$v(a), Self::$v(b)) => {
+                        let mut out = Vec::with_capacity(cols * (a_range.len() + b_rows) * bands);
+                        for band in 0..bands {
+                            out.extend_from_slice(&a[(band * a_rows + a_range.start) * cols..(band * a_rows + a_range.end) * cols]);
+                            out.extend_from_slice(&b[band * cols * b_rows..(band + 1) * cols * b_rows]);
+                        }
+                        Ok(Self::$v(out))
+                    })*
+                    _ => Err(crate::Error::InvalidArgument("the rows are not of the raster's data type".into())),
+                }
+            };
+        }
+        join!(U8, I8, U16, I16, U32, I32, U64, I64, F32, F64)
+    }
+
     /// Number of stored cells.
     pub fn len(&self) -> usize {
         match self {
@@ -1343,5 +1387,27 @@ mod extent_tests {
     fn extent_of_rotated_grid_covers_all_four_corners() {
         let e = Extent::from_geo_transform(&[100.0, 2.0, 1.0, 200.0, 1.0, -2.0], 10, 5);
         assert_eq!((e.x_min, e.y_min, e.x_max, e.y_max), (100.0, 190.0, 125.0, 210.0));
+    }
+}
+
+#[cfg(test)]
+mod band_rows_tests {
+    use super::RasterData;
+
+    fn u16s(data: RasterData) -> Vec<u16> {
+        let RasterData::U16(v) = data else { panic!("not UInt16") };
+        v
+    }
+
+    #[test]
+    fn rows_of_every_band_are_taken_and_joined_band_after_band() {
+        // Two bands of 3 rows of 2 columns: band 0 holds 0..6, band 1 holds 10..16.
+        let a = RasterData::U16((0..6).chain(10..16).collect());
+        assert_eq!(u16s(a.band_rows(3, 1..3, 2, 2)), [2, 3, 4, 5, 12, 13, 14, 15]);
+        // The rows of `a` from row 2 on, then the one row of `b`, in each band.
+        let b = RasterData::U16(vec![100, 101, 200, 201]);
+        assert_eq!(u16s(RasterData::join_band_rows(&a, 3, 2..3, &b, 1, 2, 2).unwrap()), [4, 5, 100, 101, 14, 15, 200, 201]);
+        // Rows of another data type are refused.
+        assert!(RasterData::join_band_rows(&a, 3, 2..3, &RasterData::F32(vec![0.0; 4]), 1, 2, 2).is_err());
     }
 }
