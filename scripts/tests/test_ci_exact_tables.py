@@ -1,5 +1,5 @@
-"""The exact table of remote reads runs daily, in daily-failure fixes and `ci:all` pull requests,
-and nowhere else (docs/testing.md, "Exact tables, checked daily")."""
+"""The exact tables of remote reads and command memory run daily, in daily-failure fixes and
+`ci:all` pull requests, and nowhere else (docs/testing.md, "Exact tables, checked daily")."""
 
 import re
 from pathlib import Path
