@@ -144,6 +144,10 @@ node --test js/tests/node.test.mjs
 
 The R package lives in `r/`; its Rust crate, `r/src/rust`, is a separate Cargo workspace.
 
+The R bindings are designed from `terrio` core and GDAL rather than adapted from other R
+packages: algorithms live in `crates/terrio`, function names follow Python's with a `tr_`
+prefix, and documentation describes behavior and GDAL semantics directly.
+
 ```sh
 R CMD INSTALL r
 Rscript -e 'testthat::test_local("r")'

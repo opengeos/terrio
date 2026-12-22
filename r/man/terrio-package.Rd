@@ -6,7 +6,7 @@
 \alias{terrio-package}
 \title{terrio: Geospatial Raster and Vector I/O and Operations in Pure 'Rust'}
 \description{
-Reads and writes geospatial rasters and vectors, and reprojects, crops, masks and summarises them, through the pure 'Rust' 'terrio' engine via 'savvy'. Needs no 'GDAL', 'PROJ' or 'GEOS' system libraries; results follow 'GDAL'. Supports lazy windowed and overview reads of Cloud Optimized 'GeoTIFF' ('COG'), 'GeoPackage', 'FlatGeobuf', 'GeoJSON' and 'Shapefile', coordinate transformations, raster warping, polygon crops and masks, zonal statistics and terrain products, and conversion to and from 'terra' and 'sf' objects.
+Reads and writes geospatial rasters, vectors and multidimensional arrays, and reprojects, clips, masks and summarizes them, through the pure 'Rust' 'terrio' engine via 'savvy'. Needs no 'GDAL', 'PROJ', 'GEOS', 'HDF5' or 'SQLite' system libraries; results follow 'GDAL'. Supports lazy windowed, overview and HTTP or cloud byte-range reads of Cloud Optimized 'GeoTIFF' ('COG'), 'Zarr', 'GeoZarr', 'NetCDF', 'HDF5', 'GeoPackage', 'FlatGeobuf', 'GeoParquet', 'PMTiles', 'MBTiles', 'GeoJSON' and 'Shapefile', coordinate and vector reprojection, raster warping, contours, rasterization, pixel sampling, nodata interpolation, zonal statistics, terrain derivatives, 'COG' validation, 'GeoArrow' streams, and conversion to and from 'terra', 'sf', 'wk' and 'nanoarrow' objects.
 }
 \seealso{
 Useful links:

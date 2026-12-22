@@ -33,27 +33,33 @@ in-process into R objects, converting between R (`matrix`, `array`, `sf`, `terra
 `terrio`, running in WebR, and a small set of in-memory operations (crop, warp, zonal
 statistics, terrain); batch and file-to-file workflows belong to the CLI.
 
-- [ ] Workspace & build hygiene: depend on local `crates/terrio` without mutating tracked
-      `Cargo.lock` files during `R CMD INSTALL`, support `R CMD check`, and accurately
-      document bundled crate licenses in `DESCRIPTION` and `inst/COPYRIGHTS`.
-- [ ] Minimal initial R API (`terrio_*` S3 classes with copy-on-modify semantics and consistent
+- [x] Workspace & build hygiene: depend on local `crates/terrio` without mutating tracked
+      `Cargo.lock` files during `R CMD INSTALL`, support standalone offline tarball staging
+      (`r/tools/vendor.R`), lockfile parity (`r/tools/check-sync.R`) and 3-OS `R CMD check`,
+      and accurately document bundled crate licenses in `DESCRIPTION` and `inst/COPYRIGHTS`.
+- [x] Minimal initial R API (`terrio_*` S3 classes with copy-on-modify semantics and consistent
       extent/bbox coordinate ordering): raster/vector I/O (`tr_raster`, `tr_vector`, `tr_write`,
-      `tr_write_raster`, `tr_write_vector`,
+      `tr_write_raster`, `tr_write_vector`, `tr_open_bytes`, `tr_to_bytes`, `tr_validate_cog`,
       `tr_info`, `tr_list_layers`, `tr_drivers`, `tr_version`, `tr_set_max_threads`,
       `tr_max_threads`), metadata & lazy window/overview reads (`tr_bounds`, `tr_res`, `tr_crs`,
       `tr_assign_crs`, `tr_overviews`, `tr_read_window`, `tr_read`, `dim`, `names`, `as.array`, `as.matrix`,
-      `as.data.frame`), and safe dead-pointer handling across `readRDS()`.
-- [ ] Core spatial operations as thin wrappers over `crates/terrio`: `tr_transform_points`,
-      `tr_warp`, `tr_clip`, `tr_dem`, and `tr_zonal_stats`.
-- [ ] Optional ecosystem bridges (`Suggests:`): S3 generics `as_terrio()`, `as_terra()`
-      (preserving in-memory CRS/name overrides), and `as_sf()`, with numerical conformance
-      tests against `terra`/`sf`/GDAL.
-- [ ] `wk` bridge (`Suggests:`): a `terrio_vect` is a `wk` handleable (`wk::as_wkb()`,
-      `wk::wk_crs()`, `wk::wk_handle()`), and `as_terrio()` reads `wk` vectors.
+      `as.data.frame`), lossless `bit64::integer64` attributes, and safe dead-pointer handling across `readRDS()`.
+- [x] Core spatial operations as thin wrappers over `crates/terrio`: `tr_transform_points`,
+      `tr_to_crs`, `tr_warp`, `tr_clip` (including `snap = c("out", "in", "near")`), `tr_sample`,
+      `tr_contour`, `tr_rasterize`, `tr_interpolate_na`, `tr_dem`, and `tr_zonal_stats`.
+- [x] Multidimensional scientific datasets (`tr_multidim`, `tr_groups`, `tr_arrays`, `tr_isel`,
+      `tr_slice`) over Zarr v2/v3, GeoZarr, NetCDF and HDF5 datasets, with `tr_to_zarr_store`
+      writing a numeric Zarr v2 snapshot, remote HTTP(S) and cloud (`s3://`, `gs://`, `az://`)
+      byte-range reads (`tr_network_stats`, `tr_set_path_specific_option`), and PMTiles/MBTiles
+      archives (`open_options`).
+- [x] Optional ecosystem bridges (`Suggests:`): S3 generics `as_terrio()`, `as_terra()`,
+      and `as_sf()`, `wk` geometry handlers (`wk::as_wkb()`, `wk::wk_crs()`, `wk::wk_handle()`),
+      and GeoArrow C Data Stream / IPC exchange (`tr_to_arrow()`, `tr_from_arrow()`,
+      `nanoarrow::as_nanoarrow_array_stream()`), with numerical conformance tests against
+      `terra`/`sf`/GDAL.
 
-The R interface should reflect capabilities available in `terrio` core; additional core
-features (such as GeoArrow/GeoParquet, multidimensional Zarr cubes, and remote range reads)
-can be exposed in follow-up PRs rather than re-implemented on the R side.
+The R interface reflects capabilities available in `terrio` core; additional core operations
+are exposed as thin wrappers over `crates/terrio` rather than re-implemented on the R side.
 
 ## Hyperspectral data I/O (#1414)
 
