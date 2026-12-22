@@ -183,7 +183,12 @@ pub fn clip_lazy(src: &mut LazyRaster, o: &RasterClipOptions) -> Result<(RasterD
         Window { x: x0, y: y0, width: ((x1 as usize).saturating_sub(x0)).max(1), height: ((y1 as usize).saturating_sub(y0)).max(1) };
     let ds = src.read_window(window, &WindowOptions::default())?;
     let rect = plan.rect && !o.add_alpha;
-    let window_mask = if rect { None } else { src.read_mask(window, None)? };
+    // A source that reports a mask must give one: a polygon clip never drops it silently.
+    let window_mask = if rect || !LazyRaster::has_mask(src) {
+        None
+    } else {
+        Some(src.read_mask(window, None)?.ok_or_else(|| Error::InvalidData("the source's mask vanished".into()))?)
+    };
     let mut out = plan.run(&ds, o, window_mask)?;
     // The result sits whole pixels from the window; place it whole pixels from the source's origin,
     // as GDAL does (`origin + offset * size`), not by adding the window's rounded origin.

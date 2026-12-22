@@ -1244,7 +1244,8 @@ transformations exact (`--et 0`) and samples every edge point, and a GeoTIFF out
 where the source's footprint falls. `--wo SOURCE_EXTRA=n`, `--wo SAMPLE_STEPS=ALL` and
 `--wo SKIP_NOSOURCE=NO` set those warp options, and `--wo CUTLINE_ALL_TOUCHED=YES` keeps
 every pixel a `--cutline` touches (other warp options are ignored, with a warning).
-On ICEYE images with a Copernicus DEM, the output grids and pixels follow `gdalwarp`. `--overview` (`--ovr`) selects `AUTO` (the default),
+On ICEYE images with a Copernicus DEM, the output grids and pixels follow `gdalwarp`.
+`--overview` (`--ovr`) selects `AUTO` (the default),
 `AUTO-n` (n levels finer), `NONE` (full resolution), or a stored level numbered from 0.
 The target grid is always planned from full-resolution metadata before choosing source
 overviews. Downsampling remote COGs therefore fetches coarse tiles instead of full-resolution

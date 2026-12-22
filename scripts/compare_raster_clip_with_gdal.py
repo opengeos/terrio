@@ -142,6 +142,7 @@ def compare(ref, out, known=None, src=None):
                                     f"GDAL's all-touched cutline warp ignores it; {pixels} of {g['data'].size} pixels differ, "
                                     f"all at source-masked pixels and empty in terrio, {masks} mask values differ")
         if known == 'corner' and not flags and pixels <= 1:
+
             def valid(d):
                 return int((d['mask'] != 0).sum())
 
@@ -202,6 +203,7 @@ def main():
         make_raster(utm, values, gt, UTM, nodata=255)
         masked = root / 'utm_mask.tif'
         make_raster(masked, values, gt, UTM, mask=((np.arange(1200).reshape(30, 40) % 7) != 0).astype(np.uint8) * 255)
+
         def wgs(wkt):
             return transform_wkt(wkt, UTM, 'EPSG:4326')
 
