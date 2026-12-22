@@ -432,9 +432,9 @@ date) are not supported; reduce each slice with its own weights.
 
 #### Save and open a cube
 
-xarray cannot store these geometries, Shapely or WKB ones. `encode_geometry` replaces them by the arrays of a CF-1.8
-polygon container, in a Dataset that `to_zarr`, `to_netcdf` or an Icechunk store takes;
-`decode_geometry` gives the cube back, its values still lazy (with WKB bytes for
+xarray cannot store these geometries, Shapely or WKB ones. `encode_geometry` replaces them by the
+arrays of a CF-1.8 polygon container, in a Dataset that `to_zarr`, `to_netcdf` or an Icechunk store
+takes; `decode_geometry` gives the cube back, its values still lazy (with WKB bytes for
 `decode_geometry("wkb")`, which does not need Shapely):
 
 ```python

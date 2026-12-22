@@ -1,7 +1,7 @@
 """Zonal statistics of every 2-D slice of a cube, streamed with `terrio.ZonalReducer`.
 
 The result is a vector data cube: a `geometry` dimension indexed by the zones' geometries
-(Shapely, in their own CRS, recorded as the grid mapping), the array's other dimensions, and
+(Shapely or WKB, in their own CRS, recorded as the grid mapping), the array's other dimensions, and
 `statistic`. The zones' attributes are coordinates along `geometry`.
 """
 
@@ -358,6 +358,7 @@ def encode_geometry(ds: xarray.Dataset) -> xarray.Dataset:
 
 def decode_geometry(ds: xarray.Dataset, geometry_format: str = "shapely") -> xarray.Dataset:
     """`ds` with the CF polygons `encode_geometry` or the Zarr writer stored, as `_geometries`."""
+    _geometries([], geometry_format)  # an unknown format or no Shapely, before the arrays are read
     containers = [v for v in ds.variables if _field(ds[v], "geometry_type") == "polygon"]
     if len(containers) != 1:
         raise ValueError(f"expected one CF polygon geometry container, found {len(containers)}")

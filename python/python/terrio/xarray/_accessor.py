@@ -2746,7 +2746,7 @@ class TerrioDataset(XRasterBase):
     def decode_geometry(
         self, geometry_format: Literal["shapely", "wkb"] = "shapely"
     ) -> xarray.Dataset:
-        """The Dataset with its CF polygons as a `geometry` coordinate of Shapely geometries.
+        """The Dataset with its CF polygons as a `geometry` coordinate, Shapely geometries or WKB.
 
         It takes an opened store of `encode_geometry`'s Dataset, or a Zarr cube of
         `terrio zonal-stats`. The other variables stay lazy.
