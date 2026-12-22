@@ -105,7 +105,7 @@ pub fn tr_warp_impl(
         if !has_dst {
             return Err(savvy::Error::new("a VRT output requires `dst`"));
         }
-        if !co_keys.is_empty() {
+        if !compress.trim().is_empty() || tile_size > 0 || bigtiff || !co_keys.is_empty() {
             return Err(savvy::Error::new("creation options do not apply to a VRT output"));
         }
         if init.is_some() {
@@ -202,11 +202,14 @@ pub fn tr_warp_impl(
         let src_ds = r.materialize_dataset()?;
         let init_ds = init_r.materialize_dataset()?;
         let ds = warp_onto(&[&src_ds], &opts, &init_ds.raster.data).map_err(to_err)?;
+        let (init_crs, ds_crs) = (init_ds.crs(), ds.crs());
+        let same_crs = (init_crs.is_unknown() && ds_crs.is_unknown()) || init_crs.same_as(&ds_crs);
         let same_grid = init_ds.raster.cols == ds.raster.cols
             && init_ds.raster.rows == ds.raster.rows
+            && same_crs
             && init_ds.geo_transform().iter().zip(ds.geo_transform().iter()).all(|(a, b)| (a - b).abs() <= 1e-9 * a.abs().max(1.0));
         if !same_grid {
-            return Err(savvy::Error::new("`init` must be on the output grid: same size, extent and resolution"));
+            return Err(savvy::Error::new("`init` must be on the output grid: same size, extent, resolution and CRS"));
         }
         if let Some(mut wo) = wo {
             let lazy = r.to_lazy_handle()?;
