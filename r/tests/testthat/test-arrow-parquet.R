@@ -108,13 +108,9 @@ test_that("nanoarrow C Data Stream bridge preserves GeoArrow extension metadata 
     label = nanoarrow::na_string(),
     geometry = geom_child
   ))
-  if (requireNamespace("arrow", quietly = TRUE)) {
-    s_cast <- nanoarrow::as_nanoarrow_array_stream(v, schema = bad_schema)
-    on.exit(try(s_cast$release(), silent = TRUE), add = TRUE)
-    expect_equal(as.data.frame(s_cast)$id, c(1, 2))
-  } else {
-    expect_error(nanoarrow::as_nanoarrow_array_stream(v, schema = bad_schema))
-  }
+  # nanoarrow cannot cast an existing nanoarrow_array_stream to another schema, and
+  # we intentionally avoid a fallback that casts only when `arrow` is installed.
+  expect_error(nanoarrow::as_nanoarrow_array_stream(v, schema = bad_schema))
   expect_error(nanoarrow::as_nanoarrow_array_stream(v, schema = nanoarrow::na_struct(list(wrong = nanoarrow::na_double()))))
 
   expect_error(tr_to_arrow(v, geometry_column = NA_character_), "character")
