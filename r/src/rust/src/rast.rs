@@ -22,15 +22,54 @@ use terrio::{
 use crate::adapter::{dataset_from_values, extent_to_r, nan_vec_to_real_sxp, parse_raster_driver, parse_srs_opt, srs_to_sexp, to_err};
 use crate::vect::TrVect;
 
+#[derive(Clone, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    unix: (u64, u64, i64, i64),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct LocalFileStamp {
+    main: FileStamp,
+    aux_xml: Option<FileStamp>,
+}
+
+fn file_stamp(path: &str) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let unix = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+    };
+    Some(FileStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        #[cfg(unix)]
+        unix,
+    })
+}
+
+fn local_file_stamp(path: &str) -> Option<LocalFileStamp> {
+    Some(LocalFileStamp { main: file_stamp(path)?, aux_xml: file_stamp(&format!("{path}.aux.xml")) })
+}
+
+fn is_remote_path(path: &str) -> bool {
+    path.contains("://")
+        || path.starts_with("/vsicurl/")
+        || path.starts_with("/vsis3/")
+        || path.starts_with("/vsigs/")
+        || path.starts_with("/vsiaz/")
+        || path.starts_with("/vsioss/")
+        || path.starts_with("/vsiswift/")
+        || path.starts_with("/vsihttp/")
+}
+
 /// Source path and optional local file stamp recorded when opening a lazy raster.
 pub(crate) struct SourcePath {
     path: String,
-    stamp: Option<(u64, Option<std::time::SystemTime>)>,
-}
-
-fn local_file_stamp(path: &str) -> Option<(u64, Option<std::time::SystemTime>)> {
-    let meta = std::fs::metadata(path).ok()?;
-    Some((meta.len(), meta.modified().ok()))
+    stamp: Option<LocalFileStamp>,
 }
 
 impl SourcePath {
@@ -50,17 +89,24 @@ impl SourcePath {
     }
 
     fn as_fresh_str(&self) -> Option<&str> {
-        if let Some(expected) = self.stamp
-            && local_file_stamp(&self.path) != Some(expected)
+        if let Some(expected) = &self.stamp
+            && local_file_stamp(&self.path).as_ref() != Some(expected)
         {
             return None;
         }
         Some(&self.path)
     }
+
+    fn as_stream_str(&self) -> Option<&str> {
+        if self.stamp.is_none() && !is_remote_path(&self.path) {
+            return None;
+        }
+        self.as_fresh_str()
+    }
 }
 
 pub(crate) enum RastInner {
-    Lazy { lazy: Mutex<LazyRaster>, source: Option<SourcePath> },
+    Lazy { lazy: Mutex<LazyRaster>, source: Option<Box<SourcePath>> },
     Eager { ds: Box<RasterDataset> },
 }
 
@@ -105,12 +151,19 @@ impl TrRast {
     }
 
     pub(crate) fn from_lazy_with_source(lazy: LazyRaster, source: SourcePath) -> Self {
-        Self { inner: RastInner::Lazy { lazy: Mutex::new(lazy), source: Some(source) } }
+        Self { inner: RastInner::Lazy { lazy: Mutex::new(lazy), source: Some(Box::new(source)) } }
     }
 
     pub(crate) fn source_path(&self) -> Option<&str> {
         match &self.inner {
             RastInner::Lazy { source: Some(s), .. } => s.as_fresh_str(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn stream_source_path(&self) -> Option<&str> {
+        match &self.inner {
+            RastInner::Lazy { source: Some(s), .. } => s.as_stream_str(),
             _ => None,
         }
     }
@@ -651,5 +704,31 @@ mod bytes_tests {
         let err = terrio::memory::open_raster_lazy_bytes(b"{\"type\":\"FeatureCollection\",\"features\":[]}".to_vec(), "pts.geojson")
             .unwrap_err();
         assert!(err.to_string().contains("vector dataset, not a raster"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn source_path_tracks_sidecars_and_filters_relative_subdatasets() {
+        let dir = std::env::temp_dir().join(format!("terrio_r_source_path_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tif = dir.join("src.tif");
+        std::fs::write(&tif, b"abc").unwrap();
+        let sp = SourcePath::from_open_path(tif.to_str().unwrap());
+        assert!(sp.as_stream_str().is_some());
+
+        // Creating an .aux.xml sidecar invalidates the stamp.
+        let aux = dir.join("src.tif.aux.xml");
+        std::fs::write(&aux, b"<PAMDataset/>").unwrap();
+        assert!(sp.as_fresh_str().is_none());
+        assert!(sp.as_stream_str().is_none());
+
+        // Remote URLs keep streaming; relative subdataset strings fall back on non-VRT warps.
+        let url = SourcePath::from_open_path("https://example.com/a.tif");
+        assert_eq!(url.as_stream_str(), Some("https://example.com/a.tif"));
+        let sub = SourcePath::from_open_path("NETCDF:\"data/x.nc\":temp");
+        assert_eq!(sub.as_fresh_str(), Some("NETCDF:\"data/x.nc\":temp"));
+        assert!(sub.as_stream_str().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

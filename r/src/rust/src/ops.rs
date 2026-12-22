@@ -22,6 +22,7 @@ use terrio::{
         pixel_info::{IncludeFields, PixelInfo, PixelInfoOptions, Position, PositionCrs, pixel_info, pixel_info_layer},
         raster_clip::{BboxSnap, bbox_window_snapped, vector_bbox_window_snapped},
         rasterize::{Grid, MergeAlg, RasterizeOptions, rasterize, rasterize_on},
+        rpc::RpcOptions,
         warp::{AlphaBand, Cutline, KernelVersion, Nodata, WarpOptions, warp_lazy, warp_onto, warp_to_path},
         zonal::{Statistic, ZonalBand, ZonalOptions, ZonalRaster, ZonalSource, ZonalWeight, zonal_stats},
     },
@@ -144,6 +145,7 @@ pub fn tr_warp_impl(
         kernel_version: KernelVersion::parse_or_configured(if kernel_version.is_empty() { None } else { Some(kernel_version) })
             .map_err(to_err)?,
         transform_options: TransformOptions::from_options(&to_pairs).map_err(to_err)?,
+        rpc_options: RpcOptions::from_options(&to_pairs).map_err(to_err)?,
         ..Default::default()
     };
     match grid_invariant {
@@ -208,10 +210,18 @@ pub fn tr_warp_impl(
         let ds = warp_onto(&[&src_ds], &opts, &init_ds.raster.data).map_err(to_err)?;
         let (init_crs, ds_crs) = (init_ds.crs(), ds.crs());
         let same_crs = (init_crs.is_unknown() && ds_crs.is_unknown()) || init_crs.same_as(&ds_crs);
-        let same_grid = init_ds.raster.cols == ds.raster.cols
-            && init_ds.raster.rows == ds.raster.rows
-            && same_crs
-            && init_ds.geo_transform().iter().zip(ds.geo_transform().iter()).all(|(a, b)| (a - b).abs() <= 1e-9 * a.abs().max(1.0));
+        let (init_gt, ds_gt) = (init_ds.geo_transform(), ds.geo_transform());
+        let px = ds_gt[1].hypot(ds_gt[4]);
+        let py = ds_gt[2].hypot(ds_gt[5]);
+        let origin_tol = |origin: f64, pixel: f64| (1e-6 * pixel).max(1e-12 * origin.abs()).max(1e-12);
+        let coeff_tol = |c: f64| 1e-9 * c.abs().max(1e-12);
+        let same_gt = (init_gt[0] - ds_gt[0]).abs() <= origin_tol(ds_gt[0], px)
+            && (init_gt[3] - ds_gt[3]).abs() <= origin_tol(ds_gt[3], py)
+            && (init_gt[1] - ds_gt[1]).abs() <= coeff_tol(ds_gt[1])
+            && (init_gt[2] - ds_gt[2]).abs() <= coeff_tol(ds_gt[2])
+            && (init_gt[4] - ds_gt[4]).abs() <= coeff_tol(ds_gt[4])
+            && (init_gt[5] - ds_gt[5]).abs() <= coeff_tol(ds_gt[5]);
+        let same_grid = init_ds.raster.cols == ds.raster.cols && init_ds.raster.rows == ds.raster.rows && same_crs && same_gt;
         if !same_grid {
             return Err(savvy::Error::new("`init` must be on the output grid: same size, extent, resolution and CRS"));
         }
@@ -229,8 +239,16 @@ pub fn tr_warp_impl(
     }
 
     if let Some(wo) = wo.as_ref() {
-        // Keep cutline non-VRT warps on warp_lazy() so only the cutline window is read.
-        if let Some(src_path) = r.source_path().filter(|_| is_vrt || cutline.is_none()) {
+        // Keep cutline non-VRT warps on warp_lazy() so only the cutline window is read,
+        // and only stream non-VRT outputs from stamped local files or remote URLs.
+        let stream_src = if is_vrt {
+            r.source_path()
+        } else if cutline.is_none() {
+            r.stream_source_path()
+        } else {
+            None
+        };
+        if let Some(src_path) = stream_src {
             warp_to_path(&[src_path.to_string()], &opts, dst, wo).map_err(to_err)?;
             return TrRast::open_path(dst, true);
         }

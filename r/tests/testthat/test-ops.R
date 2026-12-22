@@ -710,6 +710,10 @@ test_that("tr_warp validates options early and exposes kernel_version, grid_inva
   expect_error(tr_warp(r, src_alpha = 3e9), "non-negative integer")
   expect_error(tr_warp(r, dst_alpha = Inf), "non-negative integer")
 
+  # transformer_options parses RPC options alongside coordinate-operation options.
+  expect_identical(dim(tr_warp(r, "EPSG:3857", transformer_options = c(RPC_HEIGHT = "100"))), dim(w313))
+  expect_error(tr_warp(r, "EPSG:3857", transformer_options = c(RPC_HEIGHT = "bad")), "RPC_HEIGHT")
+
   # warp_options validates SOURCE_EXTRA, accepts SAMPLE_STEPS = ALL, and rejects unsupported keys/values.
   expect_identical(dim(tr_warp(r, "EPSG:3857", warp_options = c(SOURCE_EXTRA = "1", SAMPLE_STEPS = "ALL"))), dim(w313))
   expect_error(tr_warp(r, warp_options = c(SOURCE_EXTRA = "bad")), "SOURCE_EXTRA")
