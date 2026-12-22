@@ -3004,7 +3004,8 @@ Default statistics are `count,min,max,mean,sum,stddev`. Also available: `varianc
 (standard deviation over mean, null when the mean is 0), `median`, `quantile_P` for a
 percentage P from 0 to 100 (`quantile_25`, `quantile_2.5`), `mode` (alias `majority`: the value
 covering most of the zone, ties to the larger value), `minority` (ties to the smaller value),
-`variety` (the number of distinct values) and `frac_V` (the share of the zone's valid pixels,
+`variety` (the number of distinct values), `valid_fraction` (the share of the zone that its valid
+pixels cover, from 0 to 1: see below) and `frac_V` (the share of the zone's valid pixels,
 or of their coverage with `--fractional`, equal to the value V: `frac_41` for a land-cover
 class, 0 when V is absent, as exactextract's `frac`; V is compared exactly, so a Float32
 raster's non-integer value must be given as its Float32 value). Quantiles interpolate linearly between the
@@ -3023,8 +3024,14 @@ boundary rules. `--all-touched` includes every touched pixel. Holes are excluded
 zones are evaluated independently, so a pixel can contribute to multiple zones. Declared nodata
 and non-finite values are excluded; alpha bands and external masks are not applied implicitly.
 With no valid contributing pixels, including null/empty geometries and zones outside the raster,
-`count` and `variety` are 0 and every other statistic is null. Source geometry, Z/M, attributes and CRS remain
+`count`, `variety` and `valid_fraction` are 0 and every other statistic is null. Source geometry, Z/M, attributes and CRS remain
 unchanged by default. All non-null geometries must be polygons or multipolygons.
+
+`valid_fraction` tells how much of a zone the other statistics saw: the share of its pixels (of
+their coverage with `--fractional`) that are valid. The part of a zone outside the raster is missing
+from it too: across the raster's edge, that share is multiplied by the share of the zone's area that
+is on the raster. A zone half covered by clouds, or cut in half by the edge, gets 0.5, and 1 means
+that the whole zone is on the raster and every pixel valid.
 
 `--t-srs CRS` reprojects output zones after statistics are computed, so it does not change
 pixel membership or the analytical grid. The input must declare a CRS, and output reprojection
@@ -3596,8 +3603,14 @@ or `25D` suffix), or a combination of `--multi`/`--single`, `--linear`/`--curve`
 `--dim XY|XYZ|XYM|XYZM` (added Z and M values are 0). Conversions that cannot be made leave the
 geometry type as it is (OGR may still apply the target's dimensions); `--skip` drops those
 features. `--layer-only` changes only the declared layer type, `--feature-only` only the
-geometries. `--linear` approximates circular arcs at GDAL's default 4° step; `--curve` promotes
-linear lines and polygons to `COMPOUNDCURVE`, `CURVEPOLYGON`, `MULTICURVE` or `MULTISURFACE`.
+geometries. With `--layer-only --geometry-type TYPE` or `--geometry-type GEOMETRY`, a
+GeoPackage output declares that type; a feature that does not fit it is an error (GDAL writes
+such a file with a warning, although the GeoPackage specification does not allow it). With
+`--layer-only` and another option (`--multi`, `--dim`...), it declares the type its features
+share. `--append` to an existing layer keeps that layer's declaration, and other formats
+declare the type their features share. `--linear` approximates circular arcs at GDAL's default
+4° step; `--curve` promotes linear lines and polygons to `COMPOUNDCURVE`, `CURVEPOLYGON`,
+`MULTICURVE` or `MULTISURFACE`.
 Polyhedral/TIN types (`TIN`, `TRIANGLE`, `POLYHEDRALSURFACE`) are refused. GeoPackage writers,
 WKB exports and GeoArrow exports store M values (writers for formats without measure support drop
 them, and Shapefile ZIP writing refuses M coordinates), and the declared Z/M of a layer follows
@@ -3702,8 +3715,10 @@ Z/M of its two segments; a vertex lying on another segment gives its own Z/M to
 the meeting.
 
 Invalid geometries are refused; repair them first with
-`make-valid`. Exact inclusion at a transformed boundary can differ from GDAL by
-a few floating-point units. Reprojection does not snap input points to the
+`make-valid`. From a local FlatGeobuf, GeoPackage or GeoParquet file, only the
+features near a `--bbox` or WKT region given in the input's CRS are read, so an
+invalid geometry far from it is not refused. Exact inclusion at a transformed
+boundary can differ from GDAL by a few floating-point units. Reprojection does not snap input points to the
 transformed boundary. If a polygon result cannot be
 reconstructed as valid geometry at floating precision, clipping returns an error
 rather than silently dropping features or accepting the coarser integer-grid result.
@@ -3817,9 +3832,9 @@ Ordinary updates retain the in-place transaction path, with the
 existing atomic rewrite fallback when in-place editing is unsupported.
 
 General CLI writers currently infer geometry declarations and do not expose a
-`preserve_declared_geometry_type` flag. `simplify-coverage` enables declaration
-preservation for its GeoPackage output. This is a scope limit of the general
-CLI/MCP writer options; the simplification operation itself preserves declarations
+`preserve_declared_geometry_type` flag. `simplify-coverage`, and `set-geom-type` with
+`--layer-only --geometry-type TYPE` or `--geometry-type GEOMETRY`, enable declaration
+preservation for their GeoPackage output. This is a scope limit of the general CLI/MCP writer options; the simplification operation itself preserves declarations
 across all public surfaces.
 
 Retained simplified vertices keep their Z values; GEOS drops M values from active

@@ -658,12 +658,17 @@ pub fn nearblack_file(input: &str, o: &NearblackOptions, write: &crate::RasterWr
     if options.driver.is_none() {
         options.driver = Some(driver);
     }
-    let temporary = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(std::path::Path::new(".")))?;
-    let filename = temporary.path().to_str().ok_or_else(|| Error::InvalidArgument("temporary path must be UTF-8".into()))?;
+    // In a folder of its own, removed with the `.aux.xml` the write may put beside the file: the
+    // one beside `path` is kept.
+    let staging = tempfile::tempdir_in(path.parent().unwrap_or(std::path::Path::new(".")))?;
+    let temporary = staging.path().join("nearblack.tif");
+    let filename = temporary.to_str().ok_or_else(|| Error::InvalidArgument("temporary path must be UTF-8".into()))?;
     crate::write_raster_dataset(&ds, filename, &options)?;
-    temporary.as_file().set_permissions(metadata.permissions())?;
-    temporary.as_file().sync_all()?;
-    temporary.persist(path).map_err(|e| Error::Io(e.error))?;
+    let file = std::fs::OpenOptions::new().write(true).open(&temporary)?;
+    file.set_permissions(metadata.permissions())?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&temporary, path)?;
     Ok(())
 }
 

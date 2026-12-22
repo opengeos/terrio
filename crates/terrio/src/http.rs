@@ -250,10 +250,8 @@ impl HttpOptions {
             cache_size: var("TERRIO_HTTP_CACHE_SIZE", "CPL_VSIL_CURL_CACHE_SIZE").and_then(|v| v.parse().ok()).unwrap_or(d.cache_size),
             user_agent: var("TERRIO_HTTP_USERAGENT", "GDAL_HTTP_USERAGENT").unwrap_or(d.user_agent),
             ca_bundle: crate::config::get_any(&["TERRIO_HTTP_CAINFO", "GDAL_HTTP_CAINFO"]).map(Into::into),
-            unsafe_ssl: var("TERRIO_HTTP_UNSAFESSL", "GDAL_HTTP_UNSAFESSL")
-                .is_some_and(|v| matches!(v.to_ascii_uppercase().as_str(), "YES" | "ON" | "TRUE" | "1")),
-            log: var("TERRIO_HTTP_LOG", "CPL_CURL_VERBOSE")
-                .is_some_and(|v| matches!(v.to_ascii_uppercase().as_str(), "YES" | "ON" | "TRUE" | "1")),
+            unsafe_ssl: var("TERRIO_HTTP_UNSAFESSL", "GDAL_HTTP_UNSAFESSL").is_some_and(|v| crate::config::is_yes(&v)),
+            log: var("TERRIO_HTTP_LOG", "CPL_CURL_VERBOSE").is_some_and(|v| crate::config::is_yes(&v)),
             // At most 64 MiB: a header, not a download.
             ingested_bytes_at_open: var("TERRIO_INGESTED_BYTES_AT_OPEN", "GDAL_INGESTED_BYTES_AT_OPEN")
                 .and_then(|v| v.parse::<u64>().ok())
@@ -792,9 +790,7 @@ impl Redirects {
     /// origin too.
     pub(crate) fn for_reads_with(get: impl Fn(&str) -> Option<String>) -> Self {
         match get(FOLLOW_CROSS_ORIGIN) {
-            Some(v) if !v.trim().is_empty() && !matches!(v.trim().to_ascii_uppercase().as_str(), "YES" | "TRUE" | "ON" | "1") => {
-                Redirects::SameOriginRead
-            }
+            Some(v) if !v.trim().is_empty() && !crate::config::is_yes(v.trim()) => Redirects::SameOriginRead,
             _ => Redirects::Any,
         }
     }
@@ -9217,6 +9213,39 @@ pub(crate) mod tests {
                 get_with_headers_capped(url, &[("X-Read".to_string(), "1".to_string())], json_max_size(), Redirects::for_reads())
             }),
         ]
+    }
+
+    /// The yes/no options read GDAL's words after trimming, in any case. An unknown word leaves TLS
+    /// verified and requests not printed, and keeps redirects on their origin; a blank one is unset.
+    #[test]
+    fn yes_no_options_read_gdal_words() {
+        for (value, yes) in [
+            ("YES", true),
+            ("true", true),
+            ("On", true),
+            ("1", true),
+            (" yes ", true),
+            ("NO", false),
+            ("False", false),
+            ("off", false),
+            ("0", false),
+            ("y", false),
+            ("2", false),
+            ("never", false),
+        ] {
+            for (ssl, log) in [("TERRIO_HTTP_UNSAFESSL", "TERRIO_HTTP_LOG"), ("GDAL_HTTP_UNSAFESSL", "CPL_CURL_VERBOSE")] {
+                let o = crate::config::with_options(&[(ssl, value), (log, value)], HttpOptions::from_env);
+                assert_eq!((o.unsafe_ssl, o.log), (yes, yes), "{ssl}, {log}: {value:?}");
+            }
+            let expected = if yes { Redirects::Any } else { Redirects::SameOriginRead };
+            assert_eq!(Redirects::for_reads_with(|_| Some(value.to_string())), expected, "{value:?}");
+        }
+        for value in ["", "  "] {
+            let o = crate::config::with_options(&[("TERRIO_HTTP_UNSAFESSL", value), ("TERRIO_HTTP_LOG", value)], HttpOptions::from_env);
+            assert!(!o.unsafe_ssl && !o.log, "{value:?}");
+            assert_eq!(Redirects::for_reads_with(|_| Some(value.to_string())), Redirects::Any, "{value:?}");
+        }
+        assert_eq!(Redirects::for_reads_with(|_| None), Redirects::Any);
     }
 
     /// A read follows a redirect to another origin (another port), unless

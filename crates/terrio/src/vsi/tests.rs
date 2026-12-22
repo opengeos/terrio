@@ -391,6 +391,35 @@ fn atomic_copy_follows_destination_links_keeps_modes_and_handles_long_names() {
     assert_eq!(fs::read(long).unwrap(), b"new");
 }
 
+/// While it is written, the new version of a file is closed to others, whatever the old one's mode;
+/// it gets that mode at the end. A new file has the usual permissions throughout.
+#[cfg(unix)]
+#[test]
+fn a_file_is_private_while_it_replaces_another() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let mode = |m: fs::Metadata| m.permissions().mode() & 0o777;
+    let usual = tmp.path().join("usual");
+    fs::write(&usual, "").unwrap();
+    let usual = mode(fs::metadata(usual).unwrap());
+    let path = tmp.path().join("out");
+    for (old, during, after) in
+        [(None, usual, usual), (Some(0o600), 0o600, 0o600), (Some(0o640), 0o600, 0o640), (Some(0o666), 0o600, 0o666)]
+    {
+        let _ = fs::remove_file(&path);
+        if let Some(old) = old {
+            fs::write(&path, "old").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(old)).unwrap();
+        }
+        super::write_local_atomic(&path, |file| {
+            assert_eq!(mode(file.metadata()?), during, "{old:?}: while written");
+            Ok(std::io::Write::write_all(file, b"new")?)
+        })
+        .unwrap();
+        assert_eq!((fs::read(&path).unwrap(), mode(fs::metadata(&path).unwrap())), (b"new".to_vec(), after), "{old:?}");
+    }
+}
+
 #[cfg(not(target_family = "wasm"))]
 #[test]
 fn tar_tree_extraction_reads_the_archive_once() {

@@ -182,7 +182,13 @@ test_that("zonal mean/sd, masks, overrides, filters and input validation hold", 
     '{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"id":9007199254740993},"geometry":{"type":"Point","coordinates":[0,0]}}]}',
     tf_i64
   )
-  expect_identical(as.data.frame(tr_vector(tf_i64))$id, "9007199254740993")
+  id_col <- as.data.frame(tr_vector(tf_i64))$id
+  if (requireNamespace("bit64", quietly = TRUE)) {
+    expect_s3_class(id_col, "integer64")
+    expect_identical(as.character(id_col), "9007199254740993")
+  } else {
+    expect_identical(id_col, "9007199254740993")
+  }
 
   # 11. Scalar/NULL guards on crs and tr_dem scale
   expect_s3_class(tr_raster(matrix(1:4, 2, 2), crs = NULL), "terrio_rast")

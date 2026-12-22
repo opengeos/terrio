@@ -214,7 +214,8 @@ tr_transform_points <- function(x, src_crs, dst_crs) {
 #' @param stats Character vector of statistics: `"count"`, `"min"`, `"max"`,
 #'   `"mean"`, `"sum"`, `"stddev"` (population), `"variance"`, `"cv"`,
 #'   `"median"`, `"quantile_P"` (P from 0 to 100), `"mode"`, `"minority"`,
-#'   `"variety"`, `"frac_V"` (the share of the zone equal to the value V, such as
+#'   `"variety"`, `"valid_fraction"` (the share of the zone covered by valid
+#'   pixels), `"frac_V"` (the share of the zone equal to the value V, such as
 #'   `"frac_41"`), and with `weights`, `"weighted_mean"`, `"weighted_sum"` and
 #'   `"weighted_stddev"`.
 #' @param all_touched Logical; include every pixel the polygon touches.
@@ -223,7 +224,11 @@ tr_transform_points <- function(x, src_crs, dst_crs) {
 #' @param weights Optional `terrio_rast` of per-pixel weights, aligned to `y`,
 #'   for the weighted statistics.
 #' @param bind Logical; when `TRUE`, return the zone attributes as well as the
-#'   statistic columns.
+#'   statistic columns. 64-bit integer attributes outside `[-2^53, 2^53]`
+#'   return `bit64::integer64` if optional 'bit64' is installed (or lossless
+#'   `character` when 'bit64' is absent, when `options(terrio.use_bit64 = FALSE)`
+#'   is set, or when a column contains `-2^63`, which 'bit64' reserves for
+#'   `NA_integer64_`).
 #' @return A `data.frame` with one row per polygon zone.
 #' @export
 #' @examples
@@ -243,12 +248,13 @@ tr_zonal_stats <- function(
   zones <- if (inherits(x, "terrio_vect")) x else tr_vector(x)
   orig_cols <- names(zones)
   stats <- as.character(stats)
+  use_b64 <- .use_bit64()
   lst <- .with_rast_io(y, function(rh) {
     if (is.null(weights)) {
-      tr_zonal_impl(rh, .vect_handle(zones), stats, isTRUE(fractional), isTRUE(all_touched))
+      tr_zonal_impl(rh, .vect_handle(zones), stats, isTRUE(fractional), isTRUE(all_touched), use_b64)
     } else {
       .with_rast_io(weights, function(wh) {
-        tr_zonal_weighted_impl(rh, .vect_handle(zones), wh, stats, isTRUE(fractional), isTRUE(all_touched))
+        tr_zonal_weighted_impl(rh, .vect_handle(zones), wh, stats, isTRUE(fractional), isTRUE(all_touched), use_b64)
       })
     }
   })

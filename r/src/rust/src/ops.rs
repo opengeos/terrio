@@ -156,8 +156,15 @@ pub fn tr_project_xy_impl(x: RealSexp, y: RealSexp, from_crs: &str, to_crs: &str
 
 // Zonal statistics (`terrio::ops::zonal::zonal_stats`, as `terrio zonal-stats`).
 #[savvy]
-pub fn tr_zonal_impl(r: &TrRast, zones: &TrVect, stats: StringSexp, fractional: bool, all_touched: bool) -> savvy::Result<Sexp> {
-    zonal(r, zones, stats, fractional, all_touched, None)
+pub fn tr_zonal_impl(
+    r: &TrRast,
+    zones: &TrVect,
+    stats: StringSexp,
+    fractional: bool,
+    all_touched: bool,
+    use_bit64: bool,
+) -> savvy::Result<Sexp> {
+    zonal(r, zones, stats, fractional, all_touched, None, use_bit64)
 }
 
 // Zonal statistics with a weighting raster (`--weights`).
@@ -169,8 +176,9 @@ pub fn tr_zonal_weighted_impl(
     stats: StringSexp,
     fractional: bool,
     all_touched: bool,
+    use_bit64: bool,
 ) -> savvy::Result<Sexp> {
-    zonal(r, zones, stats, fractional, all_touched, Some(weights))
+    zonal(r, zones, stats, fractional, all_touched, Some(weights), use_bit64)
 }
 
 fn zonal(
@@ -180,6 +188,7 @@ fn zonal(
     fractional: bool,
     all_touched: bool,
     weights: Option<&TrRast>,
+    use_bit64: bool,
 ) -> savvy::Result<Sexp> {
     let stats = stats.iter().map(|s| Statistic::parse(s.trim())).collect::<terrio::Result<Vec<_>>>().map_err(to_err)?;
     let weights = match weights {
@@ -213,7 +222,7 @@ fn zonal(
     let mut sources = vec![ZonalSource { raster: ZonalRaster::Open(lazy), bands: zbands }];
     let opts = ZonalOptions { fractional, weights, stats, all_touched, dst_srs: None, decimal_places: None };
     let res_layer = zonal_stats(&zone_work, &mut sources, &opts).map_err(to_err)?;
-    layer_attributes_to_sexp(&res_layer)
+    layer_attributes_to_sexp(&res_layer, use_bit64)
 }
 
 // Compute DEM terrain derivatives (`hillshade`, `slope`, `aspect`, `TRI`, `TPI`, `roughness`).
