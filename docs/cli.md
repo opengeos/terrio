@@ -3593,8 +3593,14 @@ or `25D` suffix), or a combination of `--multi`/`--single`, `--linear`/`--curve`
 `--dim XY|XYZ|XYM|XYZM` (added Z and M values are 0). Conversions that cannot be made leave the
 geometry type as it is (OGR may still apply the target's dimensions); `--skip` drops those
 features. `--layer-only` changes only the declared layer type, `--feature-only` only the
-geometries. `--linear` approximates circular arcs at GDAL's default 4° step; `--curve` promotes
-linear lines and polygons to `COMPOUNDCURVE`, `CURVEPOLYGON`, `MULTICURVE` or `MULTISURFACE`.
+geometries. With `--layer-only --geometry-type TYPE` or `--geometry-type GEOMETRY`, a
+GeoPackage output declares that type; a feature that does not fit it is an error (GDAL writes
+such a file with a warning, although the GeoPackage specification does not allow it). With
+`--layer-only` and another option (`--multi`, `--dim`...), it declares the type its features
+share. `--append` to an existing layer keeps that layer's declaration, and other formats
+declare the type their features share. `--linear` approximates circular arcs at GDAL's default
+4° step; `--curve` promotes linear lines and polygons to `COMPOUNDCURVE`, `CURVEPOLYGON`,
+`MULTICURVE` or `MULTISURFACE`.
 Polyhedral/TIN types (`TIN`, `TRIANGLE`, `POLYHEDRALSURFACE`) are refused. GeoPackage writers,
 WKB exports and GeoArrow exports store M values (writers for formats without measure support drop
 them, and Shapefile ZIP writing refuses M coordinates), and the declared Z/M of a layer follows
@@ -3788,9 +3794,9 @@ Ordinary updates retain the in-place transaction path, with the
 existing atomic rewrite fallback when in-place editing is unsupported.
 
 General CLI writers currently infer geometry declarations and do not expose a
-`preserve_declared_geometry_type` flag. `simplify-coverage` enables declaration
-preservation for its GeoPackage output. This is a scope limit of the general
-CLI/MCP writer options; the simplification operation itself preserves declarations
+`preserve_declared_geometry_type` flag. `simplify-coverage`, and `set-geom-type` with
+`--layer-only --geometry-type TYPE` or `--geometry-type GEOMETRY`, enable declaration
+preservation for their GeoPackage output. This is a scope limit of the general CLI/MCP writer options; the simplification operation itself preserves declarations
 across all public surfaces.
 
 Retained simplified vertices keep their Z values; GEOS drops M values from active
