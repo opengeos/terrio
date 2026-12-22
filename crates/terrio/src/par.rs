@@ -599,11 +599,28 @@ impl CallerSettings {
     /// policy no longer allows reads.
     pub(crate) fn run<R>(&self, f: impl FnOnce() -> crate::Result<R>) -> crate::Result<R> {
         let _context = self.context.enter()?;
-        match self.limit {
-            Some(limit) => with_thread_limit(limit, f),
-            None => f(),
-        }
+        with_optional_limit(self.limit, f)
     }
+}
+
+/// Runs `f` with the thread limit `limit` captured on the thread that started this one, if it had one.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn with_optional_limit<R>(limit: Option<usize>, f: impl FnOnce() -> R) -> R {
+    match limit {
+        Some(limit) => with_thread_limit(limit, f),
+        None => f(),
+    }
+}
+
+/// What helper threads under test saw: the value of the option `tag` and the thread limit, noted by
+/// [`note_helper`].
+#[cfg(test)]
+pub(crate) static HELPERS: std::sync::Mutex<Vec<(Option<String>, Option<usize>)>> = std::sync::Mutex::new(Vec::new());
+
+/// Notes, in a helper thread under test, the option `tag` and the thread limit it runs with.
+#[cfg(test)]
+pub(crate) fn note_helper(tag: &str) {
+    HELPERS.lock().unwrap().push((crate::config::get(tag), scoped_thread_limit()));
 }
 
 /// Enters a scoped thread limit on the calling thread and returns an opaque token to pass to

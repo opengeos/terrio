@@ -7173,10 +7173,12 @@ fn alongside<R>(background: impl FnOnce() + Send, foreground: impl FnOnce() -> R
         // Keep ownership outside the spawned closure so a failed spawn can run the same task
         // on the caller instead. A resource-constrained process still completes sequentially.
         let pending = std::sync::Mutex::new(Some(background));
+        // The caller's scoped thread limit is thread-local: the background thread takes it too.
+        let limit = crate::par::scoped_thread_limit();
         let run_background = || {
             let task = pending.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(task) = task {
-                task();
+                crate::par::with_optional_limit(limit, task);
             }
         };
         std::thread::scope(|s| {
@@ -16327,6 +16329,21 @@ mod tests {
             assert!(seen.lock().unwrap().iter().any(|fraction| *fraction >= stop));
             assert!(!output.exists(), "late cancellation must remove the partial output");
         }
+    }
+
+    /// The thread that sums a strip while the next is read takes the caller's thread limit, a limit of
+    /// 1 included; without one it has none.
+    #[test]
+    fn the_summing_thread_takes_the_callers_thread_limit() {
+        let background_limit = || {
+            let seen = std::sync::Mutex::new(None);
+            let ran = alongside(|| *seen.lock().unwrap() = Some(crate::par::scoped_thread_limit()), || Ok(()));
+            assert!(ran.is_ok());
+            seen.into_inner().unwrap()
+        };
+        assert_eq!(crate::par::with_thread_limit(1, background_limit), Some(Some(1)));
+        assert_eq!(crate::par::with_thread_limit(2, background_limit), Some(Some(2)));
+        assert_eq!(background_limit(), Some(None));
     }
 }
 

@@ -639,6 +639,8 @@ pub fn zonal_stats_with(
     // it were taken first and still run, so the error reported is the same.
     let failure: Mutex<Option<(usize, Error)>> = Mutex::new(None);
     let reduce_one = |s: usize, source: &mut ZonalSource| -> Result<()> {
+        #[cfg(test)]
+        crate::par::note_helper("TERRIO_TEST_HELPER");
         let Some(grid) = source_grid[s] else { return Ok(()) };
         if failure.lock().is_ok_and(|f| f.as_ref().is_some_and(|(first, _)| *first < s)) {
             return Ok(());
@@ -742,25 +744,24 @@ pub fn zonal_stats_with(
             }
         } else {
             let queue = Mutex::new(sources.iter_mut().enumerate());
-            // These threads do not inherit the calling thread's options (an `Env`'s driver
-            // allow-list among them) or its STAC asset read policy: each enters them. One that
+            // These threads do not inherit the calling thread's thread limit, options (an `Env`'s
+            // driver allow-list among them) or STAC asset read policy: each enters them. One that
             // cannot fails the next source it takes.
-            let context = crate::stac::AssetReadContext::capture(crate::stac::AssetReadPolicy::current());
+            let settings = crate::par::CallerSettings::capture();
             std::thread::scope(|scope| {
                 for _ in 0..drivers {
                     scope.spawn(|| {
-                        let _context = match context.enter() {
-                            Ok(entered) => entered,
-                            Err(e) => {
-                                if let Some((s, _)) = queue.lock().ok().and_then(|mut q| q.next()) {
-                                    record(s, Err(e));
-                                }
-                                return;
+                        let entered = settings.run(|| {
+                            while let Some((s, source)) = queue.lock().ok().and_then(|mut q| q.next()) {
+                                record(s, reduce_one(s, source));
+                                release_freed_memory();
                             }
-                        };
-                        while let Some((s, source)) = queue.lock().ok().and_then(|mut q| q.next()) {
-                            record(s, reduce_one(s, source));
-                            release_freed_memory();
+                            Ok(())
+                        });
+                        if let Err(e) = entered
+                            && let Some((s, _)) = queue.lock().ok().and_then(|mut q| q.next())
+                        {
+                            record(s, Err(e));
                         }
                     });
                 }
@@ -1084,6 +1085,32 @@ mod tests {
             assert_eq!(second.join().unwrap(), 40);
         });
         assert_eq!(*budget.0.lock().unwrap(), 0);
+    }
+
+    /// The threads that reduce sources take the caller's thread limit and options; with a limit of 1
+    /// the calling thread reduces them all.
+    #[test]
+    fn source_threads_take_the_callers_thread_limit() {
+        let source = || {
+            let cfg = RasterConfig { cols: 8, rows: 8, bands: 1, data_type: DataType::U8, ..Default::default() };
+            let mut ds = RasterDataset::new(Raster::from_data(cfg, vec![1.0; 64]).unwrap(), false);
+            ds.set_geo_transform([0.0, 1.0, 0.0, 8.0, 0.0, -1.0]);
+            ZonalSource { raster: LazyRaster::from(ds).into(), bands: vec![ZonalBand::new(1, "v")] }
+        };
+        let ring = vec![Coord::xy(0., 0.), Coord::xy(4., 0.), Coord::xy(4., 4.), Coord::xy(0., 4.), Coord::xy(0., 0.)];
+        let mut zones = Layer::new("zones");
+        zones.features.push(Feature { fid: 0, geometry: Some(Geometry::polygon(ring, vec![])), attributes: vec![] });
+        let options = ZonalOptions { stats: vec![Statistic::Count], ..Default::default() };
+        for limit in [1, 2] {
+            let marker = format!("zonal-{limit}");
+            let out = crate::config::with_options(&[("TERRIO_TEST_HELPER", marker.as_str())], || {
+                crate::par::with_thread_limit(limit, || zonal_stats(&zones, &mut [source(), source(), source(), source()], &options))
+            });
+            assert_eq!(out.unwrap().features[0].attributes.len(), 4);
+            let helpers = crate::par::HELPERS.lock().unwrap();
+            let seen: Vec<_> = helpers.iter().filter(|(o, _)| o.as_deref() == Some(marker.as_str())).map(|(_, l)| *l).collect();
+            assert_eq!(seen, vec![Some(limit); 4], "limit {limit}");
+        }
     }
 
     #[test]
