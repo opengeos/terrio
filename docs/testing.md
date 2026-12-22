@@ -1828,7 +1828,7 @@ and `issues: write` and runs only on the schedule or by hand on main, runs
   once it is inspected: fixed, accepted, or not a real regression. Each new range also comes as a
   comment with the full table, which notifies the issue's watchers. A hidden marker,
   `<!-- terrio-bench-item: <first old> <first new> <old> <new> -->`, keeps a range from being added
-  twice, in an open or closed tracker or in an issue of before (one per range); the job edits only
+  twice, in an open or closed tracker; the job edits only
   its own lines and re-reads the body just before writing it, so ticks and notes stay. Once the
   tracker is closed, or near GitHub's limit of 65,536 characters for a body, the next regression
   opens a new one.

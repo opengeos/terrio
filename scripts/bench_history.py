@@ -543,7 +543,7 @@ def tracker_narrow(runs, sha, body, repo=None, **thresholds):
         if not unchecked:
             continue
         first, now = m.groups()[:2], m.groups()[2:]
-        text, rng = narrow(runs, sha, *now, repo=repo, only=unchecked, **thresholds)
+        text, rng = narrow(runs, sha, *now, repo=repo, only=unchecked, base_sha=first[0], **thresholds)
         if not text:
             continue
         text = "\n".join(l for l in text.split("\n") if not l.startswith("<!-- terrio-bench-range: "))
@@ -554,14 +554,17 @@ def tracker_narrow(runs, sha, body, repo=None, **thresholds):
     return "\n".join(lines).rstrip("\n") + "\n", "\n\n".join(notes) + ("\n" if notes else "")
 
 
-def narrow(runs, sha, old_sha, new_sha, repo=None, only=None, **thresholds):
+def narrow(runs, sha, old_sha, new_sha, repo=None, only=None, base_sha=None, **thresholds):
     """(Markdown, new range or None) after benchmarking `sha` between `old_sha` and `new_sha`:
-    the range keeps the side where the regressed measures of old → new changed."""
+    the range keeps the side where the regressed measures of old → new changed. They are measured
+    from `base_sha`, the start of the range first found: once narrowed, a range's own ends can differ
+    by less than the threshold."""
     olds, news = find_run(runs, old_sha), find_run(runs, new_sha)
     mids = find_run(runs, sha)
     if not (olds and news and mids):
         return None, None
-    mid = mids[-1]
+    ends = {r["env"] for r in olds} & {r["env"] for r in news}
+    mid = next((r for r in reversed(mids) if r["env"] in ends), mids[-1])
     if not olds[0]["position"] < mid["position"] < news[0]["position"]:
         return None, None
     by_env = {r["env"]: r for r in olds}
@@ -573,10 +576,11 @@ def narrow(runs, sha, old_sha, new_sha, repo=None, only=None, **thresholds):
             " Its environment differs from the range's ends, so it cannot place the regression: "
             "run the ends again with `ref` (they are recorded in the new environment too), then this commit.\n"
         ), None
-    regressed = {(r[0], r[1]) for r in compare(old, new, **thresholds) if r[5] > 0 and (only is None or r[0] in only)}
+    base = next((r for r in find_run(runs, base_sha or old_sha) if r["env"] == mid["env"]), old)
+    regressed = {(r[0], r[1]) for r in compare(base, new, **thresholds) if r[5] > 0 and (only is None or r[0] in only)}
     if not regressed:
         return head + " The range's ends no longer differ in this environment.\n", None
-    at_mid = {(r[0], r[1]) for r in compare(old, mid, **thresholds) if r[5] > 0} & regressed
+    at_mid = {(r[0], r[1]) for r in compare(base, mid, **thresholds) if r[5] > 0} & regressed
     if at_mid == regressed:
         rng = (old["sha"], mid["sha"])
         verdict = "All the regressed measures are already worse there: the regression is at or before it."
@@ -651,6 +655,7 @@ def main(argv=None):
     p = sub.add_parser("check", help="compare a recorded run with main's earlier runs")
     p.add_argument("--sha", required=True)
     p.add_argument("--data", required=True)
+    p.add_argument("--env-key", help="the environment of the run, as `record` outputs it (default: the one recorded last)")
     p.add_argument("--issue", help="write the issue body here on a regression")
     p.add_argument("--section", help="write the regression's section of the tracker issue here")
     p.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY"))
@@ -691,12 +696,12 @@ def main(argv=None):
             text = Path(args.results).read_text(encoding="utf-8")
             added = record(text, info, env, args.data, url=args.url)
             print(f"{'Recorded' if added else 'Already recorded'} {info['sha']} in environment {env_key(env)}.")
-            github_output(recorded=str(added).lower(), sha=info["sha"])
+            github_output(recorded=str(added).lower(), sha=info["sha"], env=env_key(env))
         write_history(args.data, release_tags(args.git_dir), args.repo)
         return 0
     runs = load_runs(args.data)
     if args.command == "check":
-        mine = find_run(runs, args.sha)
+        mine = [r for r in find_run(runs, args.sha) if args.env_key in (None, r["env"])]
         if not mine:
             raise SystemExit(f"error: {args.sha} has no record in {args.data}")
         summary, issue, pair = report(runs, mine[-1], args.repo, **thresholds(args))

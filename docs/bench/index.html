@@ -512,12 +512,18 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
   }
   const keep = (status) => state.show === "all" || (state.show === "worse" ? worseish(status) : status === state.show);
 
+  // The buttons of a group are made again at each render: the one in use keeps the keyboard focus.
+  function buttons(id, made) {
+    const at = [...$(id).children].indexOf(document.activeElement);
+    $(id).replaceChildren(...made);
+    if (at >= 0) made[at].focus();
+  }
   function controls(counts) {
-    $("view").replaceChildren(...VIEWS.map(([k, l]) => h("button", { type: "button", "aria-pressed": String(state.view === k), onclick: () => { state.view = k; render(); } }, l)));
-    $("show").replaceChildren(...SHOWS.map(([k, l]) => h("button", { type: "button", "aria-pressed": String(state.show === k), onclick: () => { state.show = k; render(); } },
+    buttons("view", VIEWS.map(([k, l]) => h("button", { type: "button", "aria-pressed": String(state.view === k), onclick: () => { state.view = k; render(); } }, l)));
+    buttons("show", SHOWS.map(([k, l]) => h("button", { type: "button", "aria-pressed": String(state.show === k), onclick: () => { state.show = k; render(); } },
       k === "all" ? l : `${l} · ${counts[k]}`)));
     $("measure").hidden = state.view === "list";
-    $("measure").replaceChildren(...MEASURES.map((l, k) => h("button", { type: "button", "aria-pressed": String(state.m === k), onclick: () => { state.m = k; render(); } }, l)));
+    buttons("measure", MEASURES.map((l, k) => h("button", { type: "button", "aria-pressed": String(state.m === k), onclick: () => { state.m = k; render(); } }, l)));
   }
 
   function summary(runs, counts, what) {
@@ -550,7 +556,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
     for (const it of shown) {
       const toggle = () => { state.open.has(it.i) ? state.open.delete(it.i) : state.open.add(it.i); render(); const again = document.querySelector(`.row[data-i="${it.i}"]`); if (again) again.focus(); };
       const row = h("div", { class: "row", tabindex: 0, role: "button", "data-i": it.i, "aria-expanded": String(state.open.has(it.i)), onclick: toggle,
-        onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } } },
+        onkeydown: (e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); toggle(); } } },
         h("div", {}, h("div", { class: "name" }, it.b.name), h("div", { class: "area" }, `${it.b.area}${it.b.what ? " · " + it.b.what : ""}`)),
         ...it.as.map((a, m) => h("div", { class: "meas" + (a.status === "same" ? " quiet" : "") }, h("span", { class: "k" }, MEASURES[m]),
           h("span", { class: "n " + (worseish(a.status) ? "worse" : a.status === "better" ? "better" : "") }, pct(a.net)), sparkline(a, xs))),

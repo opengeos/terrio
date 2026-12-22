@@ -329,6 +329,38 @@ def test_narrow_needs_the_same_environment(tmp_path):
     assert rng is None and "environment differs" in text
 
 
+def test_narrow_measures_from_the_first_baseline(tmp_path):
+    # Two steps of 1.5% (3% in all) between 10 and 50: once the range starts after the first step,
+    # its own ends differ by less than the threshold, and the commit must still be found.
+    a = names()[0]
+    old, at, before, new = put(tmp_path, 10), put(tmp_path, 20, scaled({a: 1.015})), put(tmp_path, 30, scaled({a: 1.015})), put(tmp_path, 50, scaled({a: 1.03}))
+    body = bh.tracker_add("", regression(tmp_path, old, new))[0]
+    runs = bh.load_runs(tmp_path)
+    body, _ = bh.tracker_narrow(runs, at, body)
+    assert bh.item_marker((old, new), (at, new)) in body
+    body, comment = bh.tracker_narrow(runs, before, body)
+    assert "no longer differ" not in comment
+    assert bh.item_marker((old, new), (before, new)) in body
+
+
+def test_a_rerun_uses_the_record_of_its_environment(tmp_path):
+    # The range was run in A; the commit within it in A, then in B: A's record places the step.
+    a = names()[0]
+    old, new = put(tmp_path, 10), put(tmp_path, 30, scaled({a: 1.10}))
+    mid = put(tmp_path, 20, scaled({a: 1.10}), ran="2026-12-17T10:00:00+00:00")
+    put(tmp_path, 20, env=ENV_B, ran="2026-12-18T10:00:00+00:00")
+    assert bh.narrow(bh.load_runs(tmp_path), mid, old, new)[1] == (old, mid)
+    # `check` compares the run of the environment it is given, not the one recorded last.
+    out = tmp_path / "out"
+    for env, regression_found in ((ENV_A, "true"), (ENV_B, "false")):
+        out.write_text("")
+        subprocess.run(
+            [sys.executable, SCRIPT, "check", "--sha", mid, "--data", tmp_path, "--env-key", bh.env_key(env)],
+            env={**os.environ, "GITHUB_OUTPUT": str(out)}, check=True, capture_output=True,
+        )
+        assert f"regression={regression_found}\n" in out.read_text()
+
+
 def test_environment_from_cpuinfo(tmp_path):
     cpuinfo = tmp_path / "cpuinfo"
     cpuinfo.write_text(
@@ -505,6 +537,7 @@ def test_a_rerun_reports_and_a_daily_failure_of_the_history_does_not_fail_the_be
     # A failed `bench` run of the schedule starts claude-fix-main.yml, which can't fix this job.
     assert "\n    continue-on-error: ${{ github.event_name == 'schedule' }}\n" in history
     # Without `shell: bash`, GitHub's shell has no pipefail: `check | tee` would hide a failed check.
-    for name in ("Compare with main's earlier runs", "Narrow open regressions"):
-        step = history[history.index(f"- name: {name}\n") :].split("        run: |")[0]
-        assert "        shell: bash" in step, name
+    step = history[history.index("- name: Compare with main's earlier runs\n") :].split("\n      - ")[0]
+    assert "        shell: bash" in step
+    # The run just made, not another environment's record of the same commit.
+    assert '--env-key "$ENV_KEY"' in step and "ENV_KEY: ${{ steps.record.outputs.env }}" in step

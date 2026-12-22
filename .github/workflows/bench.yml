@@ -335,8 +335,9 @@ jobs:
         shell: bash # pipefail
         env:
           SHA: ${{ steps.commit.outputs.sha }}
+          ENV_KEY: ${{ steps.record.outputs.env }}
         run: |
-          python3 scripts/bench_history.py check --sha "$SHA" --data "$RUNNER_TEMP/data" --issue "$RUNNER_TEMP/issue.md" \
+          python3 scripts/bench_history.py check --sha "$SHA" --env-key "$ENV_KEY" --data "$RUNNER_TEMP/data" --issue "$RUNNER_TEMP/issue.md" \
             --section "$RUNNER_TEMP/section.md" | tee -a "$GITHUB_STEP_SUMMARY"
           echo "Dashboard: https://terrio.dev/bench/?repo=$GITHUB_REPOSITORY" >> "$GITHUB_STEP_SUMMARY"
       # One open tracker issue for every regression of main's head: a section per commit range, once
@@ -413,34 +414,12 @@ jobs:
           fi
           echo "Added to the tracker: $url" | tee -a "$GITHUB_STEP_SUMMARY"
       # Bisection: an older commit run by hand narrows each range of the open tracker that holds it and
-      # still has a line to check, and each open issue of before (one per range) that holds it.
+      # still has a line to check.
       - name: Narrow open regressions
-        shell: bash # pipefail
         if: env.REF != ''
         env:
           SHA: ${{ steps.commit.outputs.sha }}
         run: |
-          gh api "repos/$GITHUB_REPOSITORY/issues?labels=perf-regression&state=open&per_page=100" \
-            -q '.[] | select(.body != null and (.body | contains("<!-- terrio-bench-range: "))) | .number' |
-          while read -r number; do
-            body=$(gh api "repos/$GITHUB_REPOSITORY/issues/$number" -q .body | tr -d '\r')
-            read -r old new < <(echo "$body" | sed -n 's/^<!-- terrio-bench-range: \([0-9a-f]\{40\}\) \([0-9a-f]\{40\}\) -->$/\1 \2/p' | head -n 1)
-            [ -n "$old" ] || continue
-            : > "$GITHUB_OUTPUT.narrow"
-            GITHUB_OUTPUT=$GITHUB_OUTPUT.narrow python3 scripts/bench_history.py narrow --sha "$SHA" --range "$old" "$new" \
-              --data "$RUNNER_TEMP/data" > "$RUNNER_TEMP/narrow.md"
-            [ -s "$RUNNER_TEMP/narrow.md" ] || continue
-            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$number/comments" -F body=@"$RUNNER_TEMP/narrow.md" > /dev/null
-            printf '#%s: ' "$number" >> "$GITHUB_STEP_SUMMARY"
-            cat "$RUNNER_TEMP/narrow.md" >> "$GITHUB_STEP_SUMMARY"
-            if grep -qx 'narrowed=true' "$GITHUB_OUTPUT.narrow"; then
-              n_old=$(sed -n 's/^old=//p' "$GITHUB_OUTPUT.narrow")
-              n_new=$(sed -n 's/^new=//p' "$GITHUB_OUTPUT.narrow")
-              echo "$body" | sed "s/^<!-- terrio-bench-range: .* -->$/<!-- terrio-bench-range: $n_old $n_new -->/" > "$RUNNER_TEMP/body.md"
-              gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/$number" -F body=@"$RUNNER_TEMP/body.md" \
-                -f title="Performance regression on main: ${n_old:0:7}..${n_new:0:7}" > /dev/null
-            fi
-          done
           tracker=$(gh api "repos/$GITHUB_REPOSITORY/issues?labels=perf-regression&state=open&per_page=100" \
             -q '[.[] | select(.pull_request == null and ((.body // "") | contains("<!-- terrio-bench-tracker -->")))] | .[0].number // empty')
           if [ -n "$tracker" ]; then
