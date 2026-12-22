@@ -2067,14 +2067,26 @@ pub(crate) fn prj_wkt(layer: &Layer) -> Option<String> {
     if !["PROJCRS", "PROJECTEDCRS", "GEOGCRS", "GEOGRAPHICCRS", "GEODCRS", "GEODETICCRS"].contains(&root.as_str()) {
         return Some(wkt);
     }
-    let crs = crate::crs::SpatialRef::parse_literal(&wkt).ok();
-    let Some((wkt1, name)) = crs.and_then(|crs| Some((crs.to_wkt1_strict()?, crs.name()))) else { return Some(wkt) };
+    let Some(wkt1) = crate::crs::SpatialRef::parse_literal(&wkt).ok().and_then(|crs| crs.to_wkt1_strict()) else { return Some(wkt) };
     // The conversion leaves a CRS without a code unnamed.
-    let named = name.filter(|n| !n.contains(['"', '\0'])).and_then(|name| {
-        let (root, body) = wkt1.split_once("[\"unknown\"")?;
-        ["PROJCS", "GEOGCS", "GEOCCS"].contains(&root).then(|| format!("{root}[\"{name}\"{body}"))
+    let named = wkt1.split_once("[\"unknown\"").and_then(|(root, body)| {
+        let name = root_name(&wkt)?;
+        ["PROJCS", "GEOGCS", "GEOCCS"].contains(&root).then(|| format!("{root}[{name}{body}"))
     });
     Some(named.unwrap_or(wkt1))
+}
+
+/// The name of a WKT's root node as it is written: with its quotes, a quote in it doubled.
+fn root_name(wkt: &str) -> Option<&str> {
+    let start = wkt.find('"')?;
+    let mut end = start + 1;
+    loop {
+        end += wkt[end..].find('"')? + 1;
+        if !wkt[end..].starts_with('"') {
+            return Some(&wkt[start..end]);
+        }
+        end += 1;
+    }
 }
 
 /// Writes a layer as a shapefile. Recognized vector or companion extensions become `.shp`;
