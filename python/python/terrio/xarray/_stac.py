@@ -675,7 +675,9 @@ def _ahead_key(path: str, window: tuple[int, ...]) -> tuple[Any, ...]:
     return path, window, repr(options)
 
 
-def _opened_ahead(path: str, window: tuple[int, ...], callers: list[dict[str, Any]]) -> Any:
+def _opened_ahead(
+    path: str, window: tuple[int, int, int, int], callers: list[dict[str, Any]]
+) -> Any:
     """A file with the bytes of a window fetched, None when it is not read lazily.
 
     Args:
