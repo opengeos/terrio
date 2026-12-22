@@ -251,6 +251,9 @@ jobs:
   history:
     needs: [files, bench]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    # A daily failure here, such as GitHub's API, is not a benchmark's: the run stays green, as a
+    # failed one starts claude-fix-main.yml. Rerunning the job is safe.
+    continue-on-error: ${{ github.event_name == 'schedule' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -329,7 +332,6 @@ jobs:
           done
       - name: Compare with main's earlier runs
         id: check
-        if: steps.record.outputs.recorded == 'true'
         env:
           SHA: ${{ steps.commit.outputs.sha }}
         run: |

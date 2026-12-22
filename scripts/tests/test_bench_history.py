@@ -495,3 +495,12 @@ def test_tracker_command_line(tmp_path):
     subprocess.run([sys.executable, str(SCRIPT), "tracker-narrow", "--sha", mid, "--body", str(body), "--out", str(body),
                     "--data", str(data), "--repo", "o/r"], check=True, capture_output=True, text=True, env=env)
     assert "changed=true" in out.read_text() and body.read_text() == new_body.read_text()
+
+
+def test_a_rerun_reports_and_a_daily_failure_of_the_history_does_not_fail_the_benchmark():
+    workflow = (Path(__file__).resolve().parents[2] / ".github" / "workflows" / "bench.yml").read_text()
+    history = workflow[workflow.index("\n  history:\n") :]
+    # A rerun finds its commit recorded already: the comparison and the tracker must still run.
+    assert "steps.record.outputs.recorded" not in history
+    # A failed `bench` run of the schedule starts claude-fix-main.yml, which can't fix this job.
+    assert "\n    continue-on-error: ${{ github.event_name == 'schedule' }}\n" in history
