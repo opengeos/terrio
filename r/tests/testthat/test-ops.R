@@ -159,7 +159,9 @@ test_that("tr_zonal_stats names fields after prefixes for a list of rasters and 
   z2 <- tr_zonal_stats(f$zone, r2, bands = 1:2, stats = "sum")
   expect_identical(names(z2), c("raster1_b1_sum", "raster1_b2_sum"))
   expect_error(tr_zonal_stats(f$zone, list(f$r, r2), prefixes = "a"), "one prefix per raster")
-  expect_error(tr_zonal_stats(f$zone, f$r, prefixes = " "), "prefixes cannot be empty")
+  expect_error(tr_zonal_stats(f$zone, f$r, prefixes = " "), "non-empty")
+  expect_error(tr_zonal_stats(f$zone, list(f$r, r2), prefixes = c("a", "a")), "unique")
+  expect_error(tr_zonal_stats(f$zone, r2, bands = c(1L, 1L)), "unique")
   expect_error(tr_zonal_stats(f$zone, f$r, bands = 0L), "bands")
 })
 
@@ -572,4 +574,19 @@ test_that("tr_warp(cutline_all_touched = TRUE) and tr_clip(mask = TRUE, all_touc
   c_all <- tr_clip(r, poly, mask = TRUE, all_touched = TRUE)
   expect_gte(sum(tr_read(w_all) != -99, na.rm = TRUE), sum(tr_read(w_def) != -99, na.rm = TRUE))
   expect_identical(dim(c_all), dim(w_all))
+})
+
+test_that("tr_dem rejects color-relief flags for other products and treats NA as unset", {
+  r <- tr_raster(
+    matrix(seq_len(16), 4, 4, byrow = TRUE),
+    ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4),
+    crs = "EPSG:3857"
+  )
+  expect_error(tr_dem(r, "slope", alpha = TRUE), "color-relief")
+  expect_error(tr_dem(r, "slope", exact_color_entry = TRUE), "color-relief")
+  expect_error(tr_dem(r, "slope", nearest_color_entry = TRUE), "color-relief")
+  expect_identical(
+    tr_read(tr_dem(r, "slope", scale = NA_real_)),
+    tr_read(tr_dem(r, "slope"))
+  )
 })

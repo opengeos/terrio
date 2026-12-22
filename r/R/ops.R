@@ -176,7 +176,7 @@ tr_warp <- function(
   }
   sz_vec <- if (is.null(size)) integer() else as.integer(.named_pair(size, c("width", "height"), "size"))
 
-  str <- function(v) if (is.null(v)) "" else as.character(v)[1L]
+  opt_str <- function(v) if (is.null(v)) "" else as.character(v)[1L]
   nodata_str <- function(v, name) {
     if (is.null(v)) return("")
     if (is.character(v)) return(v[1L])
@@ -186,9 +186,7 @@ tr_warp <- function(
   if (!is.numeric(error_threshold) || length(error_threshold) != 1L || is.na(error_threshold)) {
     stop("`error_threshold` must be a single number.", call. = FALSE)
   }
-  if (!is.null(tile_size) && (!is.numeric(tile_size) || length(tile_size) != 1L || !is.finite(tile_size) || tile_size <= 0 || tile_size != floor(tile_size))) {
-    stop("`tile_size` must be a positive integer or `NULL`.", call. = FALSE)
-  }
+  .check_tile_size(tile_size)
   co <- .pack_write_options(options)
   keys <- co$keys
   vals <- co$vals
@@ -201,19 +199,19 @@ tr_warp <- function(
       res_vec,
       ext_vec,
       sz_vec,
-      str(ext_crs),
+      opt_str(ext_crs),
       as.character(resampling)[1L],
       isTRUE(target_aligned_pixels),
       isTRUE(crop_to_cutline),
       isTRUE(cutline_all_touched),
       nodata_str(src_nodata, "src_nodata"),
       nodata_str(dst_nodata, "dst_nodata"),
-      str(datatype),
+      opt_str(datatype),
       as.double(error_threshold),
-      str(overview),
-      str(dst),
-      str(format),
-      str(compress),
+      opt_str(overview),
+      opt_str(dst),
+      opt_str(format),
+      opt_str(compress),
       if (is.null(tile_size)) 0L else as.integer(tile_size),
       isTRUE(bigtiff),
       keys,
@@ -352,6 +350,12 @@ tr_zonal_stats <- function(
   if (anyNA(prefixes) || any(!nzchar(trimws(prefixes)))) {
     stop("`prefixes` must be non-empty, non-missing strings.", call. = FALSE)
   }
+  if (anyDuplicated(prefixes)) {
+    stop("`prefixes` must be unique.", call. = FALSE)
+  }
+  if (anyDuplicated(bands)) {
+    stop("`bands` must be unique.", call. = FALSE)
+  }
   if (!is.null(decimal_places) && (!is.numeric(decimal_places) || length(decimal_places) != 1L || !is.finite(decimal_places) || decimal_places < 0 || decimal_places != floor(decimal_places))) {
     stop("`decimal_places` must be a non-negative integer.", call. = FALSE)
   }
@@ -469,14 +473,12 @@ tr_dem <- function(
     stop("`processing` is required, e.g. \"slope\" or \"color-relief\".", call. = FALSE)
   }
   num <- function(v, name) {
-    if (is.null(v)) return(NaN)
-    if (!is.numeric(v) || length(v) != 1L || is.na(v)) stop(sprintf("`%s` must be a single numeric value or `NULL`.", name), call. = FALSE)
+    if (is.null(v) || (length(v) == 1L && is.na(v))) return(NaN)
+    if (!is.numeric(v) || length(v) != 1L) stop(sprintf("`%s` must be a single numeric value or `NULL`.", name), call. = FALSE)
     as.double(v)
   }
-  if (!is.null(tile_size) && (!is.numeric(tile_size) || length(tile_size) != 1L || !is.finite(tile_size) || tile_size <= 0 || tile_size != floor(tile_size))) {
-    stop("`tile_size` must be a positive integer or `NULL`.", call. = FALSE)
-  }
-  str <- function(v) if (is.null(v)) "" else as.character(v)[1L]
+  .check_tile_size(tile_size)
+  opt_str <- function(v) if (is.null(v)) "" else as.character(v)[1L]
   co <- .pack_write_options(options)
   keys <- co$keys
   vals <- co$vals
@@ -484,8 +486,8 @@ tr_dem <- function(
     tr_dem_impl(
       rh,
       as.character(processing)[1L],
-      str(dst),
-      str(color_file),
+      opt_str(dst),
+      opt_str(color_file),
       as.integer(band)[1L],
       as.double(z)[1L],
       num(scale, "scale"),
@@ -496,7 +498,7 @@ tr_dem <- function(
       isTRUE(combined),
       isTRUE(multidirectional),
       isTRUE(igor),
-      str(alg),
+      opt_str(alg),
       isTRUE(percent),
       isTRUE(trigonometric),
       isTRUE(zero_for_flat),
@@ -504,8 +506,8 @@ tr_dem <- function(
       isTRUE(alpha),
       isTRUE(exact_color_entry),
       isTRUE(nearest_color_entry),
-      str(format),
-      str(compress),
+      opt_str(format),
+      opt_str(compress),
       if (is.null(tile_size)) 0L else as.integer(tile_size)[1L],
       isTRUE(bigtiff),
       keys,
@@ -1071,4 +1073,10 @@ tr_sample <- function(
       as.character(v)
     }, character(1), USE.NAMES = FALSE)
   )
+}
+
+.check_tile_size <- function(tile_size) {
+  if (!is.null(tile_size) && (!is.numeric(tile_size) || length(tile_size) != 1L || !is.finite(tile_size) || tile_size <= 0 || tile_size != floor(tile_size))) {
+    stop("`tile_size` must be a positive integer or `NULL`.", call. = FALSE)
+  }
 }

@@ -128,7 +128,8 @@ pub fn tr_warp_impl(
     let mut lazy = r.to_lazy_handle()?;
     let ds = warp_lazy(&mut lazy, &opts).map_err(to_err)?;
     if has_dst {
-        let wo = write_options(format, compress, tile_size, bigtiff, co_keys, co_vals)?;
+        let mut wo = write_options(format, compress, tile_size, bigtiff, co_keys, co_vals)?;
+        lazy.keep_source_mask(&mut wo, dst);
         terrio::write_raster_dataset(&ds, dst, &wo).map_err(to_err)?;
         return TrRast::open_path(dst, true);
     }
@@ -358,6 +359,9 @@ pub fn tr_dem_impl(
         return invalid("`exact_color_entry` and `nearest_color_entry` exclude each other");
     }
     let color = processing.eq_ignore_ascii_case("color-relief");
+    if !color && (alpha || exact_color_entry || nearest_color_entry) {
+        return invalid("`alpha`, `exact_color_entry` and `nearest_color_entry` apply to \"color-relief\" only");
+    }
     let product = if color { None } else { Some(DemProduct::parse(processing).map_err(to_err)?) };
     if color != !color_file.is_empty() {
         return invalid("`color_file` is needed by \"color-relief\", and only by it");
