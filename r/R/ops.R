@@ -121,6 +121,8 @@ tr_clip <- function(x, y, mask = FALSE, all_touched = FALSE, snap = c("out", "in
 #' @param bigtiff Logical; write a BigTIFF to `dst`.
 #' @param options Named list or named character vector of creation options
 #'   for `dst`; names are case-insensitive and must be unique.
+#' @param overwrite Logical; when `FALSE` (default), refuse to replace an
+#'   existing file at `dst`.
 #' @return A warped `terrio_rast`: in memory, or opened lazily from `dst`.
 #' @export
 #' @examples
@@ -151,7 +153,8 @@ tr_warp <- function(
     compress = NULL,
     tile_size = NULL,
     bigtiff = FALSE,
-    options = NULL) {
+    options = NULL,
+    overwrite = FALSE) {
   if (inherits(dst_crs, "terrio_rast")) {
     tmpl <- dst_crs
     dst_crs <- tr_crs(tmpl)$wkt
@@ -195,6 +198,7 @@ tr_warp <- function(
   if (!is.null(dst) && (!is.character(dst) || length(dst) != 1L || is.na(dst) || !nzchar(dst))) {
     stop("`dst` must be a single non-missing, non-empty file path or `NULL`.", call. = FALSE)
   }
+  .check_dst_overwrite(dst, overwrite)
   .check_tile_size(tile_size)
   co <- .pack_write_options(options)
   keys <- co$keys
@@ -443,6 +447,8 @@ tr_zonal_stats <- function(
 #' @param bigtiff Logical; write a BigTIFF to `dst`.
 #' @param options Named list or named character vector of creation options
 #'   for `dst`; names are case-insensitive and must be unique.
+#' @param overwrite Logical; when `FALSE` (default), refuse to replace an
+#'   existing file at `dst`.
 #' @param kernel_version GDAL version whose terrain kernel to follow
 #'   (default `"3.12"`).
 #' @param max_memory_mib Memory budget in MiB for the strips read when
@@ -484,10 +490,12 @@ tr_dem <- function(
     bigtiff = FALSE,
     options = NULL,
     kernel_version = "3.12",
-    max_memory_mib = NULL) {
+    max_memory_mib = NULL,
+    overwrite = FALSE) {
   if (!is.null(dst) && (!is.character(dst) || length(dst) != 1L || is.na(dst) || !nzchar(dst))) {
     stop("`dst` must be a single non-missing, non-empty file path; pass `band` and later options by name.", call. = FALSE)
   }
+  .check_dst_overwrite(dst, overwrite)
   if (!is.null(color_file) && (!is.character(color_file) || length(color_file) != 1L || is.na(color_file) || !nzchar(color_file))) {
     stop("`color_file` must be a single non-missing, non-empty file path or `NULL`.", call. = FALSE)
   }
@@ -1112,4 +1120,10 @@ tr_sample <- function(
   }
   p <- normalizePath(dst, mustWork = FALSE)
   .new_terrio_rast(h, path = p, lazy = TRUE, file_stamp = .file_stamp(p))
+}
+
+.check_dst_overwrite <- function(dst, overwrite) {
+  if (!is.null(dst) && file.exists(dst) && !isTRUE(overwrite)) {
+    stop(sprintf("File already exists: %s (set `overwrite = TRUE` to replace it).", dst), call. = FALSE)
+  }
 }

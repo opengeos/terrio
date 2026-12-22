@@ -158,6 +158,8 @@ test_that("tr_zonal_stats names fields after prefixes for a list of rasters and 
   expect_identical(names(z), c("a_b1_max", "b_b1_max"))
   z2 <- tr_zonal_stats(f$zone, r2, bands = 1:2, stats = "sum")
   expect_identical(names(z2), c("raster1_b1_sum", "raster1_b2_sum"))
+  z_all <- tr_zonal_stats(f$zone, r2, stats = "sum")
+  expect_identical(names(z_all), c("raster1_b1_sum", "raster1_b2_sum"))
   expect_error(tr_zonal_stats(f$zone, list(f$r, r2), prefixes = "a"), "one prefix per raster")
   expect_error(tr_zonal_stats(f$zone, f$r, prefixes = " "), "non-empty")
   expect_error(tr_zonal_stats(f$zone, list(f$r, r2), prefixes = c("a", "a")), "unique")
@@ -612,4 +614,19 @@ test_that("guards reject integer overflow, bad dst, wrong product flags, and non
   expect_error(tr_dem(r, "slope", combined = TRUE), "hillshade")
   expect_error(tr_dem(r, "hillshade", percent = TRUE), "slope")
   expect_error(tr_dem(r, "slope", trigonometric = TRUE), "aspect")
+})
+
+test_that("tr_warp and tr_dem refuse to overwrite existing dst unless overwrite = TRUE", {
+  r <- tr_raster(
+    matrix(seq_len(16), 4, 4, byrow = TRUE),
+    ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4),
+    crs = "EPSG:3857"
+  )
+  out <- tempfile(fileext = ".tif")
+  on.exit(unlink(out), add = TRUE)
+  tr_write(r, out)
+  expect_error(tr_warp(r, dst = out), "overwrite = TRUE")
+  expect_error(tr_dem(r, "slope", dst = out), "overwrite = TRUE")
+  expect_no_error(tr_warp(r, dst = out, overwrite = TRUE))
+  expect_no_error(tr_dem(r, "slope", dst = out, overwrite = TRUE))
 })
