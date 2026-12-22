@@ -24,9 +24,9 @@ pub enum BboxSnap {
     /// Round inward so only whole pixels lying inside the bbox (within a symmetric 0.001-pixel
     /// boundary tolerance) are included.
     In,
-    /// Snap each edge to the nearest pixel boundary, breaking half-pixel ties outward (within a
-    /// 1e-7-pixel tolerance for floating-point coordinate inversion; keeping every pixel whose
-    /// center lies within or on the bbox).
+    /// Snap each in-bounds edge to the nearest pixel boundary, breaking half-pixel ties
+    /// outward (within a scale-aware floating-point tolerance of at least `1e-7` pixels for
+    /// coordinate inversion; keeping every pixel whose center lies within or on the bbox).
     Near,
 }
 
@@ -58,8 +58,9 @@ pub fn bbox_window(gt: &[f64; 6], width: usize, height: usize, bbox: [f64; 4]) -
 
 /// [`bbox_window`] with an explicit [`BboxSnap`] rule (`Out`, `In` or `Near`).
 ///
-/// The bbox must lie within the source grid (within GDAL's 0.001-pixel boundary tolerance) and
-/// cover at least one whole pixel after snapping.
+/// The bbox must lie within the source grid (overhangs beyond GDAL's 0.001-pixel boundary
+/// tolerance are rejected in every mode, even when `In` or `Near` would otherwise snap inside)
+/// and cover at least one whole pixel after snapping.
 ///
 /// # Errors
 ///
@@ -88,18 +89,21 @@ pub fn bbox_window_snapped(gt: &[f64; 6], width: usize, height: usize, bbox: [f6
     if out_x0 < 0. || out_y0 < 0. || out_x1 > width as f64 || out_y1 > height as f64 {
         return Err(invalid("raster clip bbox must lie within the source"));
     }
-    // Absorb binary64 coordinate-inversion round-trip error at half-pixel ties without
-    // shifting coordinates deliberately past a pixel center (e.g. 1e-3 px).
-    const NEAR_TIE_EPS: f64 = 1e-7;
+    // Scale the half-pixel tie tolerance per axis with coordinate magnitude and pixel size
+    // (retaining 1e-7 px as a floor) so binary64 coordinate-inversion round-trip error does
+    // not drop boundary pixels at large coordinate-to-resolution ratios.
+    let near_eps = |origin: f64, lo: f64, hi: f64, step: f64| {
+        let scale = origin.abs().max(lo.abs()).max(hi.abs()) / step.abs();
+        (8.0 * f64::EPSILON * scale).clamp(1e-7, 0.25)
+    };
     let (x0, y0, x1, y1) = match snap {
         BboxSnap::Out => (out_x0, out_y0, out_x1, out_y1),
         BboxSnap::In => ((u0 - 0.001).ceil(), (v0 - 0.001).ceil(), (u1 + 0.001).floor(), (v1 + 0.001).floor()),
-        BboxSnap::Near => (
-            (u0 - 0.5 - NEAR_TIE_EPS).ceil(),
-            (v0 - 0.5 - NEAR_TIE_EPS).ceil(),
-            (u1 + 0.5 + NEAR_TIE_EPS).floor(),
-            (v1 + 0.5 + NEAR_TIE_EPS).floor(),
-        ),
+        BboxSnap::Near => {
+            let ex = near_eps(gt[0], bbox[0], bbox[2], gt[1]);
+            let ey = near_eps(gt[3], bbox[1], bbox[3], gt[5]);
+            ((u0 - 0.5 - ex).ceil(), (v0 - 0.5 - ey).ceil(), (u1 + 0.5 + ex).floor(), (v1 + 0.5 + ey).floor())
+        }
     };
     if x0 < 0. || y0 < 0. || x1 > width as f64 || y1 > height as f64 {
         return Err(invalid("raster clip bbox must lie within the source"));
@@ -311,6 +315,19 @@ mod tests {
         let gt_frac = [100.0, 0.1, 0.0, 200.0, 0.0, -10.0];
         let w_frac_tie = bbox_window_snapped(&gt_frac, 10, 10, [100.15, 145.0, 100.35, 175.0], BboxSnap::Near).unwrap();
         assert_eq!((w_frac_tie.x, w_frac_tie.y, w_frac_tie.width, w_frac_tie.height), (1, 2, 3, 4));
+        // Large coordinate-to-resolution ratios (sub-mm UTM easting and mm UTM northing).
+        let gt_east = [500000.0, 0.0001, 0.0, 200.0, 0.0, -10.0];
+        let w_east_tie = bbox_window_snapped(&gt_east, 10, 10, [500000.00015, 145.0, 500000.00035, 175.0], BboxSnap::Near).unwrap();
+        assert_eq!((w_east_tie.x, w_east_tie.y, w_east_tie.width, w_east_tie.height), (1, 2, 3, 4));
+        let w_east_past = bbox_window_snapped(&gt_east, 10, 10, [500000.0001501, 145.01, 500000.0003499, 174.99], BboxSnap::Near).unwrap();
+        assert_eq!((w_east_past.x, w_east_past.y, w_east_past.width, w_east_past.height), (2, 3, 1, 2));
+
+        let gt_north = [100.0, 10.0, 0.0, 4480000.0, 0.0, -0.001];
+        let w_north_tie = bbox_window_snapped(&gt_north, 10, 10, [115.0, 4479999.9945, 135.0, 4479999.9975], BboxSnap::Near).unwrap();
+        assert_eq!((w_north_tie.x, w_north_tie.y, w_north_tie.width, w_north_tie.height), (1, 2, 3, 4));
+        let w_north_past =
+            bbox_window_snapped(&gt_north, 10, 10, [115.01, 4479999.994501, 134.99, 4479999.997499], BboxSnap::Near).unwrap();
+        assert_eq!((w_north_past.x, w_north_past.y, w_north_past.width, w_north_past.height), (2, 3, 1, 2));
 
         // Symmetric 0.001-pixel edge tolerance in In.
         let w_in_tol = bbox_window_snapped(&GT, 10, 10, [110.005, 149.995, 129.995, 180.005], BboxSnap::In).unwrap();

@@ -23,10 +23,10 @@ nodata and crop to them. A raster with no nodata value keeps \code{0} there.}
 
 \item{snap}{Grid snapping rule for unmasked clips (\code{mask = FALSE}): \code{"out"}
 (default, matching \verb{gdal raster clip --bbox}), \code{"in"} (whole pixels inside
-the extent), or \code{"near"} (nearest pixel boundary, breaking half-pixel ties
-outward). In all modes the input extent must lie within \code{x} (within GDAL's
-0.001-pixel boundary tolerance) and cover at least one whole pixel after
-snapping.}
+the extent), or \code{"near"} (nearest pixel boundary for an in-bounds extent,
+breaking half-pixel ties outward). Overhangs beyond GDAL's 0.001-pixel
+boundary tolerance are rejected in all modes, and the snapped window must
+cover at least one whole pixel.}
 }
 \value{
 A clipped \code{terrio_rast}.
@@ -34,11 +34,12 @@ A clipped \code{terrio_rast}.
 \description{
 Clips a \code{terrio_rast} to an extent, snapped to the source grid according to
 \code{snap} (\code{"out"} by default, matching \verb{gdal raster clip --bbox}; \code{"in"} keeps
-only whole pixels inside the extent; \code{"near"} snaps each edge to the nearest
-pixel boundary, breaking half-pixel ties outward), or to the bounds of a
-vector (\code{terrio_vect}, \code{sf}, \code{SpatVector}, 'wk' vector, WKT/GeoJSON string) as
-\verb{gdal raster clip --geometry --only-bbox} does, using lazy window reads (the
-extent must lie within the raster). With \code{mask = TRUE} and a polygon vector
+only whole pixels inside the extent; \code{"near"} snaps each in-bounds edge to
+the nearest pixel boundary, breaking half-pixel ties outward), or to the
+bounds of a vector (\code{terrio_vect}, \code{sf}, \code{SpatVector}, 'wk' vector,
+WKT/GeoJSON string) as \verb{gdal raster clip --geometry --only-bbox} does, using
+lazy window reads (overhangs beyond GDAL's 0.001-pixel boundary tolerance are
+rejected in all \code{snap} modes). With \code{mask = TRUE} and a polygon vector
 \code{y}, the raster is instead warped with the polygons as a cutline and cropped
 to them, as \code{gdalwarp -cutline -crop_to_cutline} does (see \code{\link[=tr_warp]{tr_warp()}}):
 pixels outside the polygon(s) become nodata, and a raster with no nodata

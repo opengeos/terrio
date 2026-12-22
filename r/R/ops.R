@@ -5,11 +5,12 @@
 #'
 #' Clips a `terrio_rast` to an extent, snapped to the source grid according to
 #' `snap` (`"out"` by default, matching `gdal raster clip --bbox`; `"in"` keeps
-#' only whole pixels inside the extent; `"near"` snaps each edge to the nearest
-#' pixel boundary, breaking half-pixel ties outward), or to the bounds of a
-#' vector (`terrio_vect`, `sf`, `SpatVector`, 'wk' vector, WKT/GeoJSON string) as
-#' `gdal raster clip --geometry --only-bbox` does, using lazy window reads (the
-#' extent must lie within the raster). With `mask = TRUE` and a polygon vector
+#' only whole pixels inside the extent; `"near"` snaps each in-bounds edge to
+#' the nearest pixel boundary, breaking half-pixel ties outward), or to the
+#' bounds of a vector (`terrio_vect`, `sf`, `SpatVector`, 'wk' vector,
+#' WKT/GeoJSON string) as `gdal raster clip --geometry --only-bbox` does, using
+#' lazy window reads (overhangs beyond GDAL's 0.001-pixel boundary tolerance are
+#' rejected in all `snap` modes). With `mask = TRUE` and a polygon vector
 #' `y`, the raster is instead warped with the polygons as a cutline and cropped
 #' to them, as `gdalwarp -cutline -crop_to_cutline` does (see [tr_warp()]):
 #' pixels outside the polygon(s) become nodata, and a raster with no nodata
@@ -27,10 +28,10 @@
 #'   `mask = TRUE`. Not supported yet.
 #' @param snap Grid snapping rule for unmasked clips (`mask = FALSE`): `"out"`
 #'   (default, matching `gdal raster clip --bbox`), `"in"` (whole pixels inside
-#'   the extent), or `"near"` (nearest pixel boundary, breaking half-pixel ties
-#'   outward). In all modes the input extent must lie within `x` (within GDAL's
-#'   0.001-pixel boundary tolerance) and cover at least one whole pixel after
-#'   snapping.
+#'   the extent), or `"near"` (nearest pixel boundary for an in-bounds extent,
+#'   breaking half-pixel ties outward). Overhangs beyond GDAL's 0.001-pixel
+#'   boundary tolerance are rejected in all modes, and the snapped window must
+#'   cover at least one whole pixel.
 #' @return A clipped `terrio_rast`.
 #' @export
 #' @examples
