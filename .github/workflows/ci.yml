@@ -21,9 +21,9 @@ permissions:
   contents: read
 
 env:
-  # The exact tables of remote reads and command memory (docs/testing.md) run in the daily and manual
-  # runs, and in a fix of a daily failure (a `ci-fix/` branch) or a `ci:all` pull request; nextest's
-  # `pr` profile leaves them out of other pull requests and pushes.
+  # The exact tables of remote reads and memory (docs/testing.md) run in the daily and manual runs,
+  # and in a fix of a daily failure (a `ci-fix/` branch) or a `ci:all` pull request; nextest's `pr`
+  # profile, and a pytest option in the python job, leave them out of other pull requests and pushes.
   NEXTEST_PROFILE: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'ci-fix/') || contains(github.event.pull_request.labels.*.name, 'ci:all')) && 'default' || 'pr' }}
   # Keep the sidecar rasterio wheel compatible with this reference; see docs/testing.md.
   GDAL_REFERENCE_VERSION: "3.12.2"
@@ -668,6 +668,8 @@ jobs:
     name: python (ubuntu-latest)
     needs: changes
     if: needs.changes.outputs.python == 'true'
+    env:
+      PYTEST_ADDOPTS: ${{ needs.changes.outputs.nextest_profile == 'pr' && '--ignore=tests/test_memory_scaling.py' || '' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -736,8 +738,9 @@ jobs:
     needs: [changes, python]
     if: needs.changes.outputs.real-data == 'true'
     env:
-      # The exact tables run once a day, in the ubuntu-latest job.
+      # The exact tables run once a day, in the ubuntu-latest and python jobs.
       NEXTEST_PROFILE: pr
+      PYTEST_ADDOPTS: --ignore=tests/test_memory_scaling.py
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

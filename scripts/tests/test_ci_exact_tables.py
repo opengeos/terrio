@@ -1,11 +1,13 @@
-"""The exact tables of remote reads and command memory run daily, in daily-failure fixes and
-`ci:all` pull requests, and nowhere else (docs/testing.md, "Exact tables, checked daily")."""
+"""The exact tables of remote reads and memory run daily, in daily-failure fixes and `ci:all` pull
+requests, and nowhere else (docs/testing.md, "Exact tables, checked daily")."""
 
 import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = [ROOT / ".github" / "workflows" / name for name in ("ci.yml", "ci-platforms.yml")]
+
+LEFT_OUT = "--ignore=tests/test_memory_scaling.py"
 
 
 def evaluate(expression, event, head_ref="", labels=()):
@@ -21,6 +23,7 @@ def evaluate(expression, event, head_ref="", labels=()):
     py = re.sub(r"contains\(([^,]+), ([^)]+)\)", r"((\2) in (\1))", py)
     for name, value in context.items():
         py = py.replace(name, value)
+    py = re.sub(r"!(?=\()", "not ", py)
     py = py.replace("&&", " and ").replace("||", " or ")
     return eval(py)  # noqa: S307 - the workflow's own text, with constants only
 
@@ -51,6 +54,10 @@ def test_the_tables_run_daily_and_in_fixes_only():
         profile = env(workflow, "NEXTEST_PROFILE")
         for args, run in cases:
             assert evaluate(profile, *args) == ("default" if run else "pr"), (workflow.name, args)
+    # The Python table: in ci.yml, the python job takes the choice of the `changes` job (below).
+    addopts = env(WORKFLOWS[1], "PYTEST_ADDOPTS")
+    for args, run in cases:
+        assert evaluate(addopts, *args) == ("" if run else LEFT_OUT), args
 
 
 def test_ci_job_level_nextest_profile_overrides():
@@ -59,3 +66,7 @@ def test_ci_job_level_nextest_profile_overrides():
     assert "NEXTEST_PROFILE: ${{ needs.changes.outputs.nextest_profile }}" in job_block(ci, "check")
     for job in ("gdal", "real-data"):
         assert "NEXTEST_PROFILE: pr" in job_block(ci, job), job
+    assert (
+        "PYTEST_ADDOPTS: ${{ needs.changes.outputs.nextest_profile == 'pr' && '%s' || '' }}" % LEFT_OUT
+    ) in job_block(ci, "python")
+    assert f"PYTEST_ADDOPTS: {LEFT_OUT}\n" in job_block(ci, "real-data")
