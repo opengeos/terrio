@@ -2573,7 +2573,7 @@ impl WarpSource for crate::LazyRaster {
 /// pixels it reads, not the whole source. The result is [`warp`]'s, bit for bit, including when a
 /// cutline is set.
 pub fn warp_lazy(src: &mut crate::LazyRaster, o: &WarpOptions) -> Result<RasterDataset> {
-    warp_reader(src, o)
+    warp_sources(&mut [src], o)
 }
 
 /// Windowed renderer for one source; reads its dataset mask when it carries one.
@@ -2889,8 +2889,8 @@ fn warp_reader_selected(
 
 /// Warps multiple lazy rasters, selecting a stored source resolution for each one.
 /// The target grid is computed from full-resolution headers before selection.
-/// Single sources without cutlines use windowed reads; mosaics and cutlines load
-/// only the selected source levels into memory before rendering.
+/// Single sources (including cutlines) use windowed reads; mosaics load only the
+/// selected source levels into memory before rendering.
 ///
 /// ```no_run
 /// let mut a = terrio::open_raster_lazy("a.tif")?;
@@ -2904,7 +2904,7 @@ pub fn warp_lazy_many(sources: &mut [&mut crate::LazyRaster], o: &WarpOptions) -
 }
 
 /// Warps window-readable sources, retaining stored overviews across language bindings.
-/// A single source without a cutline is read by chunk. Multiple sources and cutlines
+/// A single source (including with a cutline) is read by chunk. Multiple sources
 /// currently load the selected source levels before compositing; the target grid is
 /// always computed from full-resolution metadata.
 ///
@@ -2956,7 +2956,7 @@ fn warp_sources_with_alpha_bits(
     {
         return Ok(output);
     }
-    if sources.len() == 1 && o.cutline.is_none() {
+    if sources.len() == 1 {
         return warp_reader_selected(sources[0], o, None, None, false, None, None, dst_alpha_bits);
     }
     let info = sources.iter_mut().map(|s| s.info()).collect::<Result<Vec<_>>>()?;
@@ -3507,7 +3507,7 @@ fn densify_ring_to_src(ring: &[(f64, f64)], to_src: &Transformer, inv_gt: &[f64;
         let a = ring[i];
         let b = ring[(i + 1) % ring.len()];
         let sa = prev;
-        let sb = if closed && i + 1 == edge_count { first_src } else { to_src.transform(b.0, b.1)? };
+        let sb = if i + 1 == edge_count { first_src } else { to_src.transform(b.0, b.1)? };
         let pa = apply_gt(inv_gt, sa.0, sa.1);
         let pb = apply_gt(inv_gt, sb.0, sb.1);
         let px_dist = (pb.0 - pa.0).hypot(pb.1 - pa.1);
@@ -3525,9 +3525,10 @@ fn densify_ring_to_src(ring: &[(f64, f64)], to_src: &Transformer, inv_gt: &[f64;
     Ok(out)
 }
 
-/// The transformed extent of a cutline, as `gdalwarp -crop_to_cutline` computes it.
-/// Cross-CRS cutline rings are densified in the cutline CRS targeting roughly one source pixel
-/// per segment (matching GDAL 3.13.3 behavior).
+/// The transformed extent of a cutline, as `gdalwarp -crop_to_cutline` computes it, except that
+/// cross-CRS cutline rings are densified in the cutline CRS targeting roughly one source pixel
+/// per segment so the envelope captures curved projection edges (which can differ by a row on
+/// sparse polygons compared with GDAL 3.13.3's `-crop_to_cutline`).
 fn cutline_extent(c: &Cutline, s: &Source, dst_srs: &SpatialRef, has_res: bool) -> Result<(f64, f64, f64, f64)> {
     let to_src: Option<Transformer> = match &c.srs {
         Some(cs) if !same_crs(cs, &s.srs) => Some(Transformer::with_options(cs, &s.srs, &s.transform_options)?),
@@ -3621,11 +3622,7 @@ fn cutline_pixel_polygons(c: &Cutline, s: &Source) -> Result<Polygons> {
 fn rasterize_cutline_window(polys: &Polygons, window: crate::Window, all_touched: bool) -> Vec<bool> {
     let (w, h) = (window.width, window.height);
     if !all_touched {
-        let shifted: Polygons = polys
-            .iter()
-            .map(|p| p.iter().map(|r| r.iter().map(|&(x, y)| (x - window.x as f64, y - window.y as f64)).collect()).collect())
-            .collect();
-        return rasterize_polygons(&shifted, w, h);
+        return rasterize_polygons_window(polys, window);
     }
     use crate::vector::{Coord, Geometry, Ring};
     let ring = |r: &Vec<(f64, f64)>| Ring::new(r.iter().map(|&(x, y)| Coord::xy(x, y)).collect());
@@ -3647,6 +3644,14 @@ fn cutline_mask(c: &Cutline, s: &Source, all_touched: bool) -> Result<Vec<bool>>
 /// Burns polygons (in pixel coordinates) into a mask with GDAL's pixel-centre rule (even-odd
 /// filling of all rings).
 pub(crate) fn rasterize_polygons(polys: &[Vec<Vec<(f64, f64)>>], w: usize, h: usize) -> Vec<bool> {
+    rasterize_polygons_window(polys, crate::Window::full(w, h))
+}
+
+/// Burns polygons (in global source pixel coordinates) into a mask for `window` without shifting
+/// vertices per chunk, avoiding per-window allocations and 1-ULP shift drift.
+fn rasterize_polygons_window(polys: &[Vec<Vec<(f64, f64)>>], window: crate::Window) -> Vec<bool> {
+    let (ox, oy, w, h) = (window.x, window.y, window.width, window.height);
+    let (oxf, oyf) = (ox as f64, oy as f64);
     let mut mask = vec![false; w * h];
     let mut xs = Vec::new();
     for poly in polys {
@@ -3658,10 +3663,10 @@ pub(crate) fn rasterize_polygons(polys: &[Vec<Vec<(f64, f64)>>], w: usize, h: us
         if !ymin.is_finite() {
             continue;
         }
-        let r0 = (ymin.floor().max(0.0)) as usize;
-        let r1 = (ymax.ceil().max(0.0) as usize).min(h);
+        let r0 = (ymin.floor().max(oyf) as usize).saturating_sub(oy);
+        let r1 = (ymax.ceil().max(oyf) as usize).saturating_sub(oy).min(h);
         for row in r0..r1 {
-            let y = row as f64 + 0.5;
+            let y = (oy + row) as f64 + 0.5;
             xs.clear();
             for ring in poly {
                 let n = ring.len();
@@ -3682,8 +3687,8 @@ pub(crate) fn rasterize_polygons(polys: &[Vec<Vec<(f64, f64)>>], w: usize, h: us
                 if pair.len() < 2 {
                     break;
                 }
-                let c0 = ((pair[0] + 0.5).floor().max(0.0)) as usize;
-                let c1 = ((pair[1] + 0.5).floor().max(0.0) as usize).min(w);
+                let c0 = ((pair[0] - oxf + 0.5).floor().max(0.0)) as usize;
+                let c1 = ((pair[1] - oxf + 0.5).floor().max(0.0) as usize).min(w);
                 for col in c0..c1 {
                     mask[row * w + col] = true;
                 }
@@ -17449,7 +17454,7 @@ mod overview_tests {
             };
             let expected = warp(&[&src], &o).unwrap();
             let mut counting = CountingSource { inner: crate::LazyRaster::from(src.clone()), bytes_read: 0 };
-            let actual = warp_reader(&mut counting, &o).unwrap();
+            let actual = warp_sources(&mut [&mut counting], &o).unwrap();
             assert!(
                 counting.bytes_read < full_level_bytes,
                 "all_touched={all_touched}: fetched {} bytes, expected strictly less than full level {full_level_bytes}",
