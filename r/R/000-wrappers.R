@@ -88,6 +88,13 @@ NULL
 }
 
 
+`tr_interpolate_na_impl` <- function(`r`, `method`, `band`, `nan_missing`, `mask` = NULL) {
+  `r` <- .savvy_extract_ptr(`r`, "terrio::TrRast")
+  `mask` <- .savvy_extract_ptr(`mask`, "terrio::TrRast")
+  .savvy_wrap_TrRast(.Call(savvy_tr_interpolate_na_impl__impl, `r`, `method`, `band`, `nan_missing`, `mask`))
+}
+
+
 `tr_is_geometry_text_impl` <- function(`text`) {
   .Call(savvy_tr_is_geometry_text_impl__impl, `text`)
 }
@@ -750,4 +757,3 @@ class(`TrVect`) <- c("terrio::TrVect__bundle", "savvy_terrio__sealed")
 `print.terrio::TrVect__bundle` <- function(x, ...) {
   cat('terrio::TrVect\n')
 }
-

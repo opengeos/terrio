@@ -8,6 +8,7 @@ SEXP savvy_tr_dem_impl__ffi(SEXP c_arg__r, SEXP c_arg__mode, SEXP c_arg__band, S
 SEXP savvy_tr_drivers_impl__ffi(SEXP c_arg__available_only);
 SEXP savvy_tr_get_path_specific_option_impl__ffi(SEXP c_arg__path, SEXP c_arg__key);
 SEXP savvy_tr_info_path_impl__ffi(SEXP c_arg__path, SEXP c_arg__stats);
+SEXP savvy_tr_interpolate_na_impl__ffi(SEXP c_arg__r, SEXP c_arg__method, SEXP c_arg__band, SEXP c_arg__nan_missing, SEXP c_arg__mask);
 SEXP savvy_tr_is_geometry_text_impl__ffi(SEXP c_arg__text);
 SEXP savvy_tr_is_null_xptr_impl__ffi(SEXP c_arg__xptr);
 SEXP savvy_tr_list_layers_impl__ffi(SEXP c_arg__path);

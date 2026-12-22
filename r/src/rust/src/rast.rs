@@ -40,7 +40,7 @@ impl TrRast {
         Self { inner: RastInner::Lazy { lazy: Mutex::new(lazy) } }
     }
 
-    fn dispatch<T>(
+    pub(crate) fn dispatch<T>(
         &self,
         eager: impl FnOnce(&RasterDataset) -> savvy::Result<T>,
         lazy: impl FnOnce(&mut LazyRaster) -> savvy::Result<T>,
