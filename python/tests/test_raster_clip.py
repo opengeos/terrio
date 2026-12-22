@@ -214,6 +214,25 @@ def test_polygon_clip_of_a_masked_source_makes_the_masked_pixels_nodata(masked_p
     assert (got[~sub] != 0).any()
 
 
+def test_a_lazy_raster_clips_with_its_mask_as_its_path_does(masked_path, tmp_path):
+    import terrio.rio as rio
+
+    path, pixels, mask = masked_path
+    lazy = terrio.open_raster(path, lazy=True)
+    with pytest.raises(Exception, match="pass dst"):
+        terrio.clip_raster(lazy, bbox=BBOX)
+    out = str(tmp_path / "lazy.tif")
+    terrio.clip_raster(lazy, out, bbox=BBOX)
+    with rio.open(out) as d:
+        assert np.array_equal(d.read(1), pixels[10:30, 5:25])
+        assert np.array_equal(d.read_masks(1), mask[10:30, 5:25])
+    tri = "POLYGON((500000 4499600,500300 4499600,500000 4499900,500000 4499600))"
+    a = terrio.clip_raster(lazy, geometry=tri, geometry_crs="EPSG:32631").read(1)
+    b = terrio.clip_raster(path, geometry=tri, geometry_crs="EPSG:32631").read(1)
+    assert np.array_equal(a, b)
+    assert (a[mask[10:40, 0:30] == 0] == 0).all()
+
+
 def test_writing_dst_keeps_a_template_that_is_its_mask_sidecar(src, tmp_path):
     # The template is `{dst}.msk`, which writing `dst` deletes unless it is an input of the clip.
     template = tmp_path / "o.tif.msk"

@@ -1001,7 +1001,8 @@ holding a point or line beside its polygon widens the `only_bbox` window, as in 
 polygon mask. A source path with a dataset mask keeps the window's mask on the rectangle path, in a
 GeoTIFF or COG `dst` (padding is masked), and raises for another format or without `dst`. The
 returned `Raster` does not carry that mask: reopen `dst` to keep it. The polygon and alpha path applies the
-mask instead (a `Raster` object's mask is not read). `warp(cutline_all_touched=True)` masks with the same
+mask instead. A lazily opened `Raster` is clipped by window with its mask, as its path is; a
+`Raster` held in memory has no mask. `warp(cutline_all_touched=True)` masks with the same
 all-touched rule.
 
 ## Analysis and topology
