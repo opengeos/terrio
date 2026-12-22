@@ -57,10 +57,17 @@ def test_the_counts_of_a_remote_read_are_kept(tmp_path):
 
 def test_a_tool_that_fails_after_a_sample_has_no_time(tmp_path):
     out = tmp_path / "out"
-    r = result("u16", "tiles", "local", terrio=0.2, gdal=0.4, gdal_error="timeout: over 120 s")
-    del r["time_ratio"], r["values"]
-    write(out, "t5a", [r])
-    assert bt.rows(out)[0] == {"t5a geotiff-write u16 tiles local": [0.2, None, None, None, None]}
+    gdal_partial = result("u16", "tiles", "local", terrio=0.2, gdal=0.4, gdal_error="timeout: over 120 s")
+    del gdal_partial["time_ratio"], gdal_partial["values"]
+    terrio_partial = result("u16_6dates", "zonal", "http", terrio=0.2, gdal=0.4, terrio_error="timeout: over 120 s")
+    terrio_partial["terrio"] |= {"requests": 95, "read_bytes": 34_000_000, "rss_mb": 298.7}
+    del terrio_partial["time_ratio"], terrio_partial["values"]
+    write(out, "t5a", [gdal_partial])
+    write(out, "t7a", [terrio_partial])
+    assert bt.rows(out)[0] == {
+        "t5a geotiff-write u16 tiles local": [0.2, None, None, None, None],
+        "t7a geotiff-write u16_6dates zonal http": [None, 0.4, None, None, None],
+    }
 
 
 def test_another_output_than_gdal_s_is_recorded(tmp_path):

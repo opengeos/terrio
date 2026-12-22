@@ -48,6 +48,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/matrix
+          # Bump v1 if the pinned micromamba environment changes how fixtures are written.
           key: bench-timed-v1-fixtures-${{ hashFiles('scripts/perf_matrix.py') }}
       - name: Make the fixtures
         if: steps.fixtures.outputs.cache-hit != 'true'
@@ -110,7 +111,7 @@ jobs:
                       continue
                   ts = f"{t['total_s']:.3f}" if isinstance(t, dict) and "terrio_error" not in r else "failed"
                   gs = f"{g['total_s']:.3f}" if isinstance(g, dict) and "gdal_error" not in r else "failed"
-                  ratio = f"{r['time_ratio']:.2f}" if r.get("time_ratio") else r.get("terrio_error") or r.get("gdal_error", "-")
+                  ratio = f"{r['time_ratio']:.2f}" if r.get("time_ratio") is not None else r.get("terrio_error") or r.get("gdal_error", "-")
                   print(f"| {f[4:-6]} | {r['fixture']} | {r['access']} | {r['source']} | {ts} | {gs} | {ratio} | {r.get('values', '-')} |")
           PY
       - if: always()
@@ -127,8 +128,10 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    # Separate from bench.yml's `bench-history` group so a timed run cannot cancel a pending
+    # Valgrind history job; the push retry loop below handles concurrent pushes to bench-data.
     concurrency:
-      group: bench-history
+      group: bench-timed-history
       cancel-in-progress: false
     env:
       GH_TOKEN: ${{ github.token }}
