@@ -3510,6 +3510,7 @@ fn densify_ring_to_src(ring: &[(f64, f64)], to_src: &Transformer, inv_gt: &[f64;
     let map_err = |_| Error::Crs("cannot transform the cutline".into());
     let mut prev = to_src.transform(ring[0].0, ring[0].1).map_err(map_err)?;
     let first_src = prev;
+    let mut skipped = 0usize;
     for i in 0..edge_count {
         let a = ring[i];
         let b = ring[(i + 1) % ring.len()];
@@ -3520,17 +3521,24 @@ fn densify_ring_to_src(ring: &[(f64, f64)], to_src: &Transformer, inv_gt: &[f64;
         let px_dist = (pb.0 - pa.0).hypot(pb.1 - pa.1);
         let want = if px_dist.is_finite() && px_dist > 1.0 { (px_dist.ceil() as usize).min(MAX_CUTLINE_EDGE_STEPS) } else { 1 };
         let want = want.max(min_steps.max(1));
-        let extra = want.saturating_sub(1).min(budget);
+        let remaining_edges = edge_count - i;
+        let extra = want.saturating_sub(1).min(budget / remaining_edges);
         let steps = extra + 1;
         budget -= extra;
         out.push(sa);
         for k in 1..steps {
             let f = k as f64 / steps as f64;
-            if let Ok(p) = to_src.transform(a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f) {
-                out.push(p);
+            match to_src.transform(a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f) {
+                Ok(p) => out.push(p),
+                Err(_) => skipped += 1,
             }
         }
         prev = sb;
+    }
+    if skipped > 0 {
+        // Interior samples outside the projection domain are skipped rather than aborting a cutline
+        // whose vertices transformed successfully.
+        crate::warnings::warn(format!("skipped {skipped} densified cutline point(s) outside the target projection domain"));
     }
     if closed {
         out.push(first_src);
