@@ -453,30 +453,65 @@ pub(crate) fn trusted_epsg(layer: &Layer) -> Option<u32> {
     let code = match (layer.crs_epsg(), layer.crs_wkt().map(terrio_crs::until_nul)) {
         (code, None) => code,
         (Some(code), Some(wkt)) if crate::raster::CrsInfo::from_epsg(code).wkt.is_some_and(|w| w == wkt) => Some(code),
-        // Only CRS codes: the registry can return a datum's or prime meridian's. And only of the
-        // WKT's kind: for a projected CRS without a code, it can return its geographic CRS's
-        // (WGS 84 for an Albers on WGS 84), which would be written in place of the projection.
-        (_, Some(wkt)) => crate::crs_fallback::registry_epsg(wkt).filter(|c| crate::crs_fallback::knows_epsg(*c) && same_kind(wkt, *c)),
+        // Only a code the WKT's root node declares for itself (never an inner parameter, unit,
+        // datum, or base CRS identifier), validated against the WKT's content, and only a
+        // registered CRS of the WKT's own kind.
+        (_, Some(wkt)) => terrio_crs::declared_epsg(wkt)
+            .filter(|c| crate::crs::identify_epsg(wkt) == Some(*c) && crate::crs_fallback::knows_epsg(*c) && same_kind(wkt, *c)),
     };
     code.filter(|c| !crate::crs::is_esri_code(*c))
 }
 
-/// Whether an EPSG code is a CRS of a WKT's kind: projected for a projected CRS, geographic for a
-/// geographic one.
+/// Whether an EPSG code is a CRS of a WKT's kind: projected for a projected CRS, geographic or
+/// geocentric for the matching geodetic CRS, vertical for a vertical CRS, or compound with a
+/// matching horizontal kind for a compound CRS. Engineering and unrecognized kinds (`LOCAL_CS`,
+/// `ENGCRS`) match no registered EPSG CRS.
 fn same_kind(wkt: &str, code: u32) -> bool {
-    // By the first horizontal CRS node, a compound CRS's horizontal CRS's.
-    let projected = |w: &str| {
-        let upper = w.to_ascii_uppercase();
-        let first = |keys: &[&str]| keys.iter().filter_map(|k| upper.find(&format!("{k}["))).min();
-        match (
-            first(&["PROJCS", "PROJCRS", "PROJECTEDCRS"]),
-            first(&["GEOGCS", "GEOGCRS", "GEOGRAPHICCRS", "GEOCCS", "GEODCRS", "GEODETICCRS"]),
-        ) {
-            (Some(p), Some(g)) => p < g,
-            (p, _) => p.is_some(),
-        }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Kind {
+        Projected,
+        Geographic,
+        Geocentric,
+        Geodetic,
+        Vertical,
+        Compound(bool),
+        Other,
+    }
+    let head = |w: &str| w.trim_start().split(['[', '(']).next().unwrap_or_default().trim().to_ascii_uppercase();
+    let horizontal_head = |w: &str| {
+        let mut quoted = false;
+        let after_name = w.char_indices().find_map(|(i, c)| match c {
+            '"' => {
+                quoted = !quoted;
+                None
+            }
+            ',' if !quoted => Some(&w[i + 1..]),
+            _ => None,
+        })?;
+        Some(head(after_name))
     };
-    crate::raster::CrsInfo::from_epsg(code).wkt.is_some_and(|c| projected(&c) == projected(wkt))
+    let kind = |w: &str| match head(w).as_str() {
+        "PROJCS" | "PROJCRS" | "PROJECTEDCRS" => Kind::Projected,
+        "GEOGCS" | "GEOGCRS" | "GEOGRAPHICCRS" => Kind::Geographic,
+        "GEOCCS" => Kind::Geocentric,
+        "GEODCRS" | "GEODETICCRS" => Kind::Geodetic,
+        "VERT_CS" | "VERTCS" | "VERTCRS" | "VERTICALCRS" => Kind::Vertical,
+        "COMPD_CS" | "COMPOUNDCRS" => match horizontal_head(w).as_deref() {
+            Some("PROJCS" | "PROJCRS" | "PROJECTEDCRS") => Kind::Compound(true),
+            Some("GEOGCS" | "GEOGCRS" | "GEOGRAPHICCRS" | "GEOCCS" | "GEODCRS" | "GEODETICCRS") => Kind::Compound(false),
+            _ => Kind::Other,
+        },
+        _ => Kind::Other,
+    };
+    let compatible = |a: Kind, b: Kind| match (a, b) {
+        (Kind::Other, _) | (_, Kind::Other) => false,
+        (Kind::Geodetic, Kind::Geographic | Kind::Geocentric | Kind::Geodetic) | (Kind::Geographic | Kind::Geocentric, Kind::Geodetic) => {
+            true
+        }
+        _ => a == b,
+    };
+    let wkt_kind = kind(wkt);
+    wkt_kind != Kind::Other && crate::raster::CrsInfo::from_epsg(code).wkt.is_some_and(|c| compatible(wkt_kind, kind(&c)))
 }
 
 /// The WKT to write for a layer's CRS: GDAL-style WKT with the EPSG authority when the code is
@@ -489,9 +524,17 @@ pub(crate) fn output_wkt(layer: &Layer) -> Option<String> {
 }
 
 /// The EPSG code naming a layer's CRS in formats that can only name it by code (GeoJSON, GML):
-/// the trusted code, or else the identified one.
+/// the trusted code, the identified code, or for an unregistered compound CRS its horizontal CRS's
+/// code.
 pub(crate) fn naming_epsg(layer: &Layer) -> Option<u32> {
-    trusted_epsg(layer).or_else(|| crate::crs::SpatialRef::from_layer(layer).epsg)
+    trusted_epsg(layer).or_else(|| crate::crs::SpatialRef::from_layer(layer).epsg).or_else(|| {
+        layer
+            .crs_wkt()
+            .map(terrio_crs::until_nul)
+            .and_then(crate::crs_fallback::compound_horizontal)
+            .and_then(terrio_crs::identify_epsg)
+            .filter(|c| !crate::crs::is_esri_code(*c))
+    })
 }
 
 /// The geometry type every feature has, as GDAL declares a layer it writes; `None` when they
@@ -618,5 +661,78 @@ mod byte_writer_layer_tests {
         assert!(
             matches!(polygons_from_rings(vec![vertical]), Some(crate::vector::Geometry::Polygon { exterior, .. }) if exterior.0.len() == 3)
         );
+    }
+
+    #[test]
+    fn trusted_epsg_uses_root_declared_code_and_matching_kind() {
+        let layer_with_wkt = |wkt: &str| {
+            let mut layer = Layer::new("p");
+            layer.set_crs_wkt(Some(wkt.to_string()));
+            layer
+        };
+        // WKT 2 with root ID resolves; nested parameter/unit IDs without a root ID do not.
+        let wkt2_named = concat!(
+            r#"PROJCRS["WGS 84 / UTM zone 15N",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984","#,
+            r#"ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],"#,
+            r#"PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]]],"#,
+            r#"CONVERSION["UTM zone 15N",METHOD["Transverse Mercator",ID["EPSG",9807]],"#,
+            r#"PARAMETER["Latitude of natural origin",0,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8801]],"#,
+            r#"PARAMETER["Longitude of natural origin",-93,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8802]],"#,
+            r#"PARAMETER["Scale factor at natural origin",0.9996,SCALEUNIT["unity",1],ID["EPSG",8805]],"#,
+            r#"PARAMETER["False easting",500000,LENGTHUNIT["metre",1],ID["EPSG",8806]],"#,
+            r#"PARAMETER["False northing",0,LENGTHUNIT["metre",1],ID["EPSG",8807]]],"#,
+            r#"CS[Cartesian,2],AXIS["(E)",east,ORDER[1],LENGTHUNIT["metre",1]],AXIS["(N)",north,ORDER[2],LENGTHUNIT["metre",1]],"#,
+            r#"ID["EPSG",32615]]"#,
+        );
+        assert_eq!(trusted_epsg(&layer_with_wkt(wkt2_named)), Some(32615));
+
+        let wkt2_unnamed = wkt2_named.replace(r#",ID["EPSG",32615]]"#, "]");
+        assert_eq!(trusted_epsg(&layer_with_wkt(&wkt2_unnamed)), None);
+
+        // A root EPSG code whose WKT content describes a different CRS is not trusted.
+        let wkt_32611 = crate::crs::SpatialRef::from_epsg(32611).unwrap().to_wkt().unwrap();
+        let mismatched = wkt_32611.replace(r#"AUTHORITY["EPSG","32611"]]"#, r#"AUTHORITY["EPSG","32615"]]"#);
+        assert_ne!(mismatched, wkt_32611);
+        assert_eq!(trusted_epsg(&layer_with_wkt(&mismatched)), None);
+
+        // An unregistered compound CRS must not downgrade to its horizontal EPSG code in
+        // trusted_epsg (so formats that store WKT keep the full COMPD_CS), while naming_epsg falls
+        // back to its horizontal EPSG code for code-only formats like GeoJSON.
+        let vert = crate::crs::SpatialRef::from_epsg(5703).unwrap().to_wkt().unwrap();
+        let compound_unnamed = format!(r#"COMPD_CS["WGS 84 / UTM zone 11N + NAVD88 height",{wkt_32611},{vert}]"#);
+        let compound_layer = layer_with_wkt(&compound_unnamed);
+        assert_eq!(trusted_epsg(&compound_layer), None);
+        assert_eq!(naming_epsg(&compound_layer), Some(32611));
+
+        // An unregistered compound CRS whose horizontal CRS is custom has no naming_epsg either.
+        let custom_horiz = wkt2_unnamed.replace("-93,", "-93.5,");
+        let custom_compound = format!(r#"COMPOUNDCRS["custom + NAVD88",{custom_horiz},{vert}]"#);
+        let custom_compound_layer = layer_with_wkt(&custom_compound);
+        assert_eq!(trusted_epsg(&custom_compound_layer), None);
+        assert_eq!(naming_epsg(&custom_compound_layer), None);
+
+        // A registered compound CRS declaring its root code keeps it.
+        let compound_named = crate::crs::SpatialRef::from_epsg(7415).unwrap().to_wkt().unwrap();
+        assert_eq!(trusted_epsg(&layer_with_wkt(&compound_named)), Some(7415));
+
+        // Mismatched root kinds are refused even when the code exists in the registry.
+        // EPSG:8807 is both the "False northing" parameter ID and a registered compound CRS
+        // (NAD83 / Alaska zone 5 + NAVD88 height).
+        assert!(crate::crs_fallback::knows_epsg(8807));
+        assert!(!same_kind(&wkt2_unnamed, 8807)); // 2D projected vs compound (8807)
+        assert!(!same_kind(&wkt2_unnamed, 7415)); // 2D projected vs compound (7415)
+        assert!(!same_kind(&wkt2_unnamed, 4326)); // projected vs geographic
+        assert!(!same_kind(r#"LOCAL_CS["site",UNIT["metre",1]]"#, 4326)); // engineering vs geographic
+        assert!(!same_kind(r#"VERT_CS["NAVD88",VERT_DATUM["NAVD88",2005],UNIT["metre",1]]"#, 4326)); // vertical vs geographic
+        assert!(!same_kind(r#"GEOGCS["WGS 84",UNIT["degree",0.0174532925199433]]"#, 4978)); // geographic vs geocentric
+        assert!(!same_kind(&compound_unnamed, 32611)); // compound vs 2D projected
+        assert!(!same_kind(&compound_unnamed, 5498)); // compound(projected) vs compound(geographic)
+
+        // Matching kinds succeed.
+        assert!(same_kind(&wkt2_unnamed, 32615));
+        assert!(same_kind(r#"GEODCRS["WGS 84",CS[ellipsoidal,2]]"#, 4326));
+        assert!(same_kind(r#"GEODCRS["WGS 84",CS[Cartesian,3]]"#, 4978));
+        assert!(same_kind(r#"VERT_CS["NAVD88",VERT_DATUM["NAVD88",2005],UNIT["metre",1]]"#, 5703));
+        assert!(same_kind(&compound_named, 7415));
     }
 }

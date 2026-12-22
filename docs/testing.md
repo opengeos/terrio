@@ -1543,6 +1543,11 @@ these cases on the real USGS terrain, with holes and explicit validity masks:
 python scripts/compare_dem_calc_with_gdal.py ../terrio-data --only fill-nodata
 ```
 
+With GDAL 3.13 or later, they also compare what `gdal raster fill-nodata` keeps of a raster
+without a geotransform: its description, scale, offset, color table, categories and metadata
+items. Two differences are intended: Terrio keeps the unit, which GDAL 3.13.4 drops, and drops
+the `STATISTICS_*` items, which GDAL keeps although they describe the unfilled band.
+
 The catalog suite also supplies a lazy HTTP reader and a deferred URL through Python's
 source mapping. Catalog construction transfers zero additional tile bytes; an 8x8 real-DEM
 query must match GDAL exactly and transfer less than half of the 1.6 MB tile.
@@ -1892,6 +1897,20 @@ samples it at roughly 1 ms intervals between reads while the first band is read 
 thread. Choose a raster with enough chunks that its full reads span many small-read samples.
 The timings include contention with the full reader and vary with the file, machine and cache
 state. The general `scripts/perf_matrix.py` threaded read cases compare the default path.
+
+The dashboard also shows each exact table (remote reads, the memory of commands and of Python
+operations), with every commit of main that changed one. `scripts/bench_suites.py` reads them from
+main's history in the daily run and writes `suites.json` on `bench-data`; it measures nothing.
+
+Valgrind runs one thread at a time, so it cannot show a gain from threads. `bench-timed.yml` times
+those operations daily on main (07:00 UTC, 20 to 30 minutes): GeoTIFF and COG writes, Zarr reads
+over HTTP and conversions, warped VRT reads and warps, FlatGeobuf reads, and a time series of remote
+images read as one cube, each with terrio and GDAL 3.13.3 on the same runner, on every thread
+(`scripts/perf_matrix.py` cells). Each figure is terrio's time over GDAL's in the same run, which
+leaves out most of the runner's speed; `scripts/bench_timed.py` keeps every run in `timed.json` on
+`bench-data`, and the dashboard shows the latest ratios with their range over the runs. Over five
+runs on four CPU models most ratios moved by 3 to 21%, so they are shown and not checked: nothing
+here opens or updates an issue.
 
 ## Benchmark harness regressions
 

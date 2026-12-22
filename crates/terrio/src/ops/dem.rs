@@ -1389,7 +1389,7 @@ impl Terrain {
         if let Some(gt) = ds.affine {
             out.set_geo_transform(gt);
         }
-        Ok(out)
+        Ok(out.unreferenced_as(ds))
     }
 
     /// Computes rows `out_rows` from rows `src_rows` of the band, in the output's type.
@@ -2181,7 +2181,7 @@ pub fn color_relief(ds: &RasterDataset, colors: &ColorMap, o: &DemOptions) -> Re
     let r = &ds.raster;
     super::north_up(&Grid::of(r))?;
     let data = relief.colors(&super::BandView::of(r, o.band - 1));
-    super::build_raster_data(Grid::of(r), data, relief.nbands, None, &ds.crs())
+    Ok(super::build_raster_data(Grid::of(r), data, relief.nbands, None, &ds.crs())?.unreferenced_as(ds))
 }
 
 /// Colors a DEM band with a color map as [`color_relief`] does and writes the result to `path`,
@@ -2229,7 +2229,7 @@ fn color_relief_in_strips(
     let relief = Relief::new(&header, colors, o)?;
     let grid = Grid::of(&header.raster);
     super::north_up(&grid)?;
-    let out_header = super::raster_header(grid, DataType::U8, relief.nbands, None, &header.crs())?;
+    let out_header = super::raster_header(grid, DataType::U8, relief.nbands, None, &header.crs())?.unreferenced_as(&header);
     let mut out = super::strips::StripWriter::create(&out_header, path, options)?;
     let (w, h) = (header.raster.cols, header.raster.rows);
     let read = crate::WindowOptions { bands: vec![o.band], ..Default::default() };

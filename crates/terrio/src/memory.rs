@@ -34,7 +34,10 @@
 
 use crate::formats::{Kind, RasterDriver, VectorDriver, extension};
 use crate::vector::Layer;
-use crate::{Dataset, Error, LazyRaster, RasterDataset, RasterWriteOptions, Result, VectorDataset, VectorOpenOptions, VectorWriteOptions};
+use crate::{
+    Dataset, Error, LazyRaster, RasterDataset, RasterWriteOptions, Result, VectorDataset, VectorOpenOptions, VectorWriteOptions,
+    WholeDataset,
+};
 
 pub use crate::drivers::vector::geojson::parse as parse_geojson_layer;
 pub use crate::drivers::vector::shapefile::to_zip_bytes as write_shapefile_zip_bytes;
@@ -189,6 +192,28 @@ pub fn open_bytes(bytes: Vec<u8>, name: &str) -> Result<Dataset> {
     crate::dataset::typed_lists_of(|| open_bytes_of_kind(bytes, name, None))
 }
 
+/// [`open_bytes`], keeping the mask of a TIFF, alone or in a zip archive (see
+/// [`crate::open_whole`]). The other formats have none in a single file.
+pub fn open_whole_bytes(bytes: Vec<u8>, name: &str) -> Result<WholeDataset> {
+    if codec::is_tiff(&bytes) {
+        let raster = open_raster_lazy_bytes_or_whole(bytes, name)?.into_lazy().into_memory()?;
+        return Ok(WholeDataset::Raster(Box::new(raster)));
+    }
+    open_masked_bytes_of_kind(bytes, name, None)
+}
+
+/// [`open_bytes_of_kind`], with the mask of a TIFF in a zip archive.
+fn open_masked_bytes_of_kind(bytes: Vec<u8>, name: &str, kind: Option<Kind>) -> Result<WholeDataset> {
+    let mut mask = None;
+    Ok(match crate::dataset::typed_lists_of(|| open_masked_bytes(bytes, name, kind, Some(&mut mask)))? {
+        Dataset::Raster(ds) => WholeDataset::Raster(Box::new(match mask {
+            Some(mask) => LazyRaster::from_masked_dataset(ds, mask)?,
+            None => LazyRaster::from(ds),
+        })),
+        Dataset::Vector(ds) => WholeDataset::Vector(ds),
+    })
+}
+
 /// A vector filename extension suggested by the shared byte identifiers, without opening a
 /// dataset. Unrecognizable content, including unsigned CSV, needs a filename from the caller.
 /// Identification is only a hint: the ordinary reader still validates the data and driver policy.
@@ -322,21 +347,35 @@ fn vector_extension_hint(bytes: &[u8]) -> Option<&'static str> {
 /// [`open_bytes`] for a dataset of `kind`: its name and content must pass that kind's allowed
 /// drivers (see [`crate::formats::set_allowed_drivers`]), as a file's must.
 fn open_bytes_of_kind(bytes: Vec<u8>, name: &str, kind: Option<Kind>) -> Result<Dataset> {
+    open_masked_bytes(bytes, name, kind, None)
+}
+
+/// [`open_bytes_of_kind`], giving in `mask` that of a TIFF in a zip archive, when asked for.
+fn open_masked_bytes(bytes: Vec<u8>, name: &str, kind: Option<Kind>, mask: Option<&mut Option<Vec<u8>>>) -> Result<Dataset> {
     #[cfg(not(target_family = "wasm"))]
     {
         let (_dir, path) = native::spill(&bytes, name)?;
         crate::formats::check_allowed(&path, kind)?;
         check_vector_archive_filename(&bytes, name)?;
-        let result = crate::dataset::open_native(&path);
+        let mut member = None;
+        let result = crate::dataset::open_native(&path, &mut member);
         // What terrio cannot read, GDAL reads from memory (`/vsimem/`).
         #[cfg(feature = "gdal")]
-        let result = crate::dataset::gdal_fallback(&path, result, |_| crate::gdal_backend::open_bytes(bytes, name));
+        let result = crate::dataset::gdal_fallback(&path, result, |_| {
+            member = None;
+            crate::gdal_backend::open_bytes(bytes, name)
+        });
+        if let (Some(mask), Ok(Dataset::Raster(ds)), Some(member)) = (mask, &result, member)
+            && matches!(ds.driver, RasterDriver::GTiff | RasterDriver::Cog)
+        {
+            *mask = crate::dataset::tiff_mask(name, &member)?;
+        }
         result
     }
     #[cfg(target_family = "wasm")]
     {
         crate::formats::check_allowed_bytes(name, &bytes, kind)?;
-        let ds = codec::open(bytes, name, &VectorOpenOptions::default())?;
+        let ds = codec::open_masked(bytes, name, &VectorOpenOptions::default(), mask)?;
         if let Dataset::Raster(raster) = &ds {
             crate::declared::check_dataset(raster)?;
         }
@@ -358,6 +397,22 @@ pub fn open_raster_bytes(bytes: Vec<u8>, name: &str) -> Result<RasterDataset> {
         Dataset::Raster(r) => Ok(r),
         Dataset::Vector(_) => Err(Error::Unsupported(format!("'{name}' is a vector dataset, not a raster"))),
     }
+}
+
+/// Opens a raster from its bytes, read whole as by [`open_raster_bytes`], with the per-dataset mask
+/// of a TIFF, alone or in a zip archive, which a [`RasterDataset`] does not hold (see
+/// [`LazyRaster::open_whole`]).
+pub fn open_raster_whole_bytes(bytes: Vec<u8>, name: &str) -> Result<LazyRaster> {
+    if codec::is_tiff(&bytes) {
+        return open_raster_lazy_bytes_or_whole(bytes, name)?.into_lazy().into_memory();
+    }
+    if codec::is_zip(&bytes) {
+        return match open_masked_bytes_of_kind(bytes, name, Some(Kind::Raster))? {
+            WholeDataset::Raster(r) => Ok(*r),
+            WholeDataset::Vector(_) => Err(Error::Unsupported(format!("'{name}' is a vector dataset, not a raster"))),
+        };
+    }
+    open_raster_bytes(bytes, name).map(LazyRaster::from)
 }
 
 /// Opens a raster from its bytes for reading by window. GeoTIFF, ERDAS Imagine (`.img`), JPEG 2000,
@@ -427,7 +482,7 @@ fn open_raster_lazy_bytes_unchecked(bytes: Vec<u8>, name: &str) -> Result<LazyRa
         }
         return Err(Error::InvalidData(format!("'{name}' is not a valid TIFF")));
     }
-    open_raster_bytes(bytes, name).map(LazyRaster::from)
+    open_raster_whole_bytes(bytes, name)
 }
 
 /// Backwards-compatible name for the input opened by the shared translate policy.
@@ -526,16 +581,6 @@ pub fn write_raster_bytes(ds: &RasterDataset, name: &str, options: &RasterWriteO
             let shown = crate::vfs::shown_local_path(name);
             return Err(Error::InvalidArgument(format!("cannot tell the output format of '{shown}': give it explicitly")));
         }
-    };
-    // JP2 byte exports, including WASM, retain the source's absent transform just as
-    // file conversion does. An explicit output transform/GEOREFERENCED still wins.
-    let mut jp2_options;
-    let options = if driver == RasterDriver::JP2 {
-        jp2_options = options.clone();
-        crate::drivers::common::keep_unreferenced(&mut jp2_options, name, ds.geotransform_present.unwrap_or(true));
-        &jp2_options
-    } else {
-        options
     };
     // A Zarr store is a directory: written in memory and zipped, on every platform.
     if driver == RasterDriver::Zarr {
@@ -778,6 +823,16 @@ pub(crate) mod codec {
 
     /// Opens a dataset from bytes with the in-memory codecs.
     pub(crate) fn open(bytes: Vec<u8>, name: &str, options: &VectorOpenOptions) -> Result<Dataset> {
+        open_masked(bytes, name, options, None)
+    }
+
+    /// [`open`], giving in `mask` that of a TIFF, when asked for.
+    pub(crate) fn open_masked(
+        bytes: Vec<u8>,
+        name: &str,
+        options: &VectorOpenOptions,
+        mask: Option<&mut Option<Vec<u8>>>,
+    ) -> Result<Dataset> {
         // Bytes never designate a service, even when their caller-supplied label does.
         options.oapif.validate_source("in-memory dataset")?;
         check_vector_archive_filename(&bytes, name)?;
@@ -829,6 +884,9 @@ pub(crate) mod codec {
         }
         if is_tiff(&bytes) {
             let mut r = LazyRaster::from_tiff_bytes(bytes)?.ok_or_else(|| Error::InvalidData(format!("'{name}' is not a valid TIFF")))?;
+            if let Some(mask) = mask {
+                *mask = r.read_mask(crate::Window::full(r.width(), r.height()), None)?;
+            }
             return r.read().map(Dataset::Raster);
         }
         let ext = extension(name).unwrap_or_default();
@@ -867,7 +925,7 @@ pub(crate) mod codec {
         #[cfg(not(feature = "xlsx"))]
         let workbook = false;
         if is_zip(&bytes) && ext != "kmz" && !workbook {
-            return open_zip(&bytes, name, options);
+            return open_zip(&bytes, name, options, mask);
         }
         if RasterDriver::for_extension(name) == Some(RasterDriver::AAIGrid) {
             crate::drivers::declared_header::check_ascii_bytes(&bytes)?;
@@ -902,7 +960,7 @@ pub(crate) mod codec {
     ///
     /// Its members are read within the archive limits (`crate::vfs::ZipLimits`), as `/vsizip/`
     /// reads the same archive on disk.
-    fn open_zip(bytes: &[u8], name: &str, options: &VectorOpenOptions) -> Result<Dataset> {
+    fn open_zip(bytes: &[u8], name: &str, options: &VectorOpenOptions, mask: Option<&mut Option<Vec<u8>>>) -> Result<Dataset> {
         let mut zip = crate::vfs::LimitedZip::open(Cursor::new(bytes))?;
         let mut names = Vec::new();
         for i in 0..zip.archive().len() {
@@ -962,7 +1020,7 @@ pub(crate) mod codec {
             return finish_vector(layers, &main, driver, options);
         }
         // An archive in the member shares what is left of this one's limits.
-        let mut ds = zip.nested(|| open(member, &main, options))?;
+        let mut ds = zip.nested(|| open_masked(member, &main, options, mask))?;
         // A raster's `.aux.xml` sidecar (a JPEG 2000's nodata value).
         let aux = format!("{main}.aux.xml");
         if let Dataset::Raster(r) = &mut ds
@@ -2237,6 +2295,34 @@ mod tests {
                 assert_eq!(l.features[0].attributes[i], crate::vector::FieldValue::Text("Zürich".into()), "{name}");
             }
         }
+    }
+
+    #[test]
+    fn whole_reads_from_bytes_keep_a_tiff_mask() {
+        let tif = include_bytes!("../tests/data/approx_min_max_mask_blocks.tif").to_vec();
+        let mut lazy = LazyRaster::from_tiff_bytes(tif.clone()).unwrap().unwrap();
+        let full = crate::Window::full(lazy.width(), lazy.height());
+        let want = lazy.read_mask(full, None).unwrap().unwrap();
+        assert!(want.contains(&0) && want.contains(&255));
+        let mut buf = std::io::Cursor::new(Vec::new());
+        let mut writer = zip::ZipWriter::new(&mut buf);
+        writer.start_file("masked.tif", zip::write::SimpleFileOptions::default()).unwrap();
+        std::io::Write::write_all(&mut writer, &tif).unwrap();
+        writer.finish().unwrap();
+        let zip = buf.into_inner();
+        for (bytes, name) in [(tif, "masked.tif"), (zip.clone(), "masked.zip")] {
+            let WholeDataset::Raster(mut either) = open_whole_bytes(bytes.clone(), name).unwrap() else { panic!("{name}") };
+            let mut raster = open_raster_whole_bytes(bytes, name).unwrap();
+            assert!(!either.is_lazy() && !raster.is_lazy(), "{name}");
+            assert_eq!(either.read_mask(full, None).unwrap().unwrap(), want, "{name}");
+            assert_eq!(raster.read_mask(full, None).unwrap().unwrap(), want, "{name}");
+        }
+        // The reader of builds without a file system.
+        let mut mask = None;
+        codec::open_masked(zip, "masked.zip", &Default::default(), Some(&mut mask)).unwrap();
+        assert_eq!(mask.unwrap(), want);
+        let points = br#"{"type":"FeatureCollection","features":[]}"#.to_vec();
+        assert!(matches!(open_whole_bytes(points, "p.geojson").unwrap(), WholeDataset::Vector(_)));
     }
 
     /// A zip archive opened from memory reads its members within the archive limits, as

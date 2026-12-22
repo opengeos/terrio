@@ -386,7 +386,8 @@ pub(crate) fn plan(pan: &RasterDataset, spectral: &[SpectralBand<'_>], o: &Pansh
 pub fn pansharpen(pan: &RasterDataset, spectral: &[SpectralBand<'_>], o: &PansharpenOptions) -> Result<RasterDataset> {
     let plan = plan(pan, spectral, o)?;
     let data = blocks::in_memory(pan, spectral, o, &plan)?;
-    super::build_raster_data(plan.pan.grid, data, plan.output.len(), plan.nodata, &pan.crs())
+    let out = super::build_raster_data(plan.pan.grid, data, plan.output.len(), plan.nodata, &pan.crs())?;
+    Ok(if plan.pan.adjusted { out } else { out.unreferenced_as(pan) })
 }
 
 fn process_aligned(

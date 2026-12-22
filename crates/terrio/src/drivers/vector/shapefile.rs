@@ -2057,11 +2057,11 @@ fn read_dbf_records(d: &[u8], l: &DbfLayout, make_record: impl Fn(&[u8]) -> Vec<
     Ok(records)
 }
 
-/// The WKT of a layer's `.prj`: that of its horizontal CRS for a registered compound CRS, as the
-/// ESRI WKT of `.prj` files has no compound CRS.
+/// The WKT of a layer's `.prj`: that of its horizontal CRS for a compound CRS, as the ESRI WKT of
+/// `.prj` files has no compound CRS.
 pub(crate) fn prj_wkt(layer: &Layer) -> Option<String> {
     let wkt = super::output_wkt(layer)?;
-    let horizontal = super::trusted_epsg(layer).and_then(|_| crate::crs_fallback::compound_horizontal(&wkt)).map(str::to_string);
+    let horizontal = crate::crs_fallback::compound_horizontal(&wkt).map(str::to_string);
     Some(horizontal.unwrap_or(wkt))
 }
 
@@ -3023,6 +3023,18 @@ mod tests {
         let back = read(path, &ShapefileOptions::default()).unwrap();
         assert_eq!(back.crs_epsg(), None);
         assert_eq!(back.crs_wkt(), Some(custom));
+    }
+
+    #[test]
+    fn prj_writes_horizontal_crs_for_unregistered_compound_crs() {
+        let horiz = crate::crs::SpatialRef::from_epsg(32611).unwrap().to_wkt().unwrap();
+        let vert = crate::crs::SpatialRef::from_epsg(5703).unwrap().to_wkt().unwrap();
+        let compound = format!(r#"COMPD_CS["WGS 84 / UTM zone 11N + NAVD88 height",{horiz},{vert}]"#);
+        let mut layer = Layer::new("p");
+        layer.set_crs_wkt(Some(compound.clone()));
+        assert_eq!(super::super::trusted_epsg(&layer), None);
+        assert_eq!(super::super::output_wkt(&layer).as_deref(), Some(compound.as_str()));
+        assert_eq!(prj_wkt(&layer).as_deref(), Some(horiz.as_str()));
     }
 
     #[test]

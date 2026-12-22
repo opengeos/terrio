@@ -21,7 +21,7 @@ use terrio::ops::translate::{Scale, Size, TranslateOptions};
 use terrio::ops::vector_filter::{GeometryConversion, VectorTranslateOptions, WriteMode};
 use terrio::ops::warp::{AlphaBand, Cutline, Nodata, ProgressCallback, RegionWarp, WarpOptions, window as warp_window};
 use terrio::raster::RasterData;
-use terrio::{DataType, Dataset, RasterDataset, VectorOpenOptions, VectorWriteOptions, Window, WindowOptions};
+use terrio::{DataType, Dataset, RasterDataset, VectorOpenOptions, VectorWriteOptions, WholeDataset, Window, WindowOptions};
 
 /// Registers the functions in the module.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -91,10 +91,10 @@ pub(crate) fn parse_citygml_lod0_surface(value: Option<&str>) -> PyResult<Option
 }
 
 /// Wraps a dataset in its Python class.
-fn dataset_to_py(py: Python<'_>, ds: Dataset) -> PyResult<Py<PyAny>> {
+fn whole_to_py(py: Python<'_>, ds: WholeDataset) -> PyResult<Py<PyAny>> {
     Ok(match ds {
-        Dataset::Raster(r) => Py::new(py, PyRaster::from_dataset(r))?.into_any(),
-        Dataset::Vector(v) => Py::new(py, PyVectorDataset::new(py, v)?)?.into_any(),
+        WholeDataset::Raster(r) => Py::new(py, PyRaster { inner: *r })?.into_any(),
+        WholeDataset::Vector(v) => Py::new(py, PyVectorDataset::new(py, v)?)?.into_any(),
     })
 }
 
@@ -117,7 +117,7 @@ pub(crate) fn data_type(name: &str) -> PyResult<DataType> {
 
 /// Opens a dataset, raster or vector, detecting its format.
 ///
-/// The whole dataset is read into memory; use `open_raster(path, lazy=True)` to read GeoTIFFs by
+/// The whole dataset is read into memory, a raster with its mask (`Raster.read_mask`); use `open_raster(path, lazy=True)` to read GeoTIFFs by
 /// window.
 ///
 /// Args:
@@ -133,8 +133,8 @@ pub(crate) fn data_type(name: &str) -> PyResult<DataType> {
 #[pyfunction]
 fn open(py: Python<'_>, path: &str) -> PyResult<Py<PyAny>> {
     // Warnings are issued whether the open succeeds or not, so none is left for a later call.
-    let ds = crate::with_warnings(py, || terrio::open(path))?;
-    dataset_to_py(py, ds)
+    let ds = crate::with_warnings(py, || terrio::open_whole(path))?;
+    whole_to_py(py, ds)
 }
 
 /// Opens a serialized VRT with source names mapped to file bytes or paths.
@@ -170,7 +170,8 @@ fn open_vrt(py: Python<'_>, xml: &str, sources: &Bound<'_, PyDict>) -> PyResult<
 ///         local or remote, fetched with HTTP range requests) are read in place, and so are
 ///         SRTM tiles (local or remote), local raw-layout rasters (EHdr, ENVI, SAGA, ERS, Idrisi
 ///         and Surfer 6 grids), JPEG 2000, GRIB and Zarr. Other formats, and remote raw-layout
-///         rasters other than SRTM tiles, are read whole either way.
+///         rasters other than SRTM tiles, are read whole either way. The raster has the file's
+///         mask (`Raster.read_mask`) in both cases.
 ///
 /// Returns:
 ///     Raster: The raster.
@@ -210,8 +211,8 @@ fn open_raster<'py>(py: Python<'py>, path: &str, lazy: bool) -> PyResult<Bound<'
         }
         return Ok(r);
     }
-    let ds = crate::with_warnings(py, || terrio::open_raster(path))?;
-    Bound::new(py, PyRaster::from_dataset(ds))
+    let inner = crate::with_warnings(py, || terrio::LazyRaster::open_whole(path))?;
+    Bound::new(py, PyRaster { inner })
 }
 
 /// Opens a vector dataset.
@@ -293,8 +294,8 @@ fn open_bytes(py: Python<'_>, data: Vec<u8>, filename: &str, lazy: bool) -> PyRe
         let r = py.detach_result(|| terrio::memory::open_raster_lazy_bytes(data, filename)).py()?;
         return Ok(Py::new(py, PyRaster { inner: r })?.into_any());
     }
-    let ds = crate::with_warnings(py, || terrio::memory::open_bytes(data, filename))?;
-    dataset_to_py(py, ds)
+    let ds = crate::with_warnings(py, || terrio::memory::open_whole_bytes(data, filename))?;
+    whole_to_py(py, ds)
 }
 
 /// Lists the layers of a vector dataset, without reading the features when the format allows.

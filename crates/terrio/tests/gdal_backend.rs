@@ -82,6 +82,9 @@ fn translate_input_policy_falls_back_to_whole_gdal_reads() {
     // The original public type and function remain compatible after policy consolidation.
     let legacy = terrio::memory::open_raster_lazy_bytes_or_whole(std::fs::read(path).unwrap(), "input.tif").unwrap();
     assert!(matches!(legacy, terrio::memory::OpenedRasterBytes::Whole(_)));
+    let whole = terrio::memory::open_raster_whole_bytes(std::fs::read(path).unwrap(), "input.tif").unwrap();
+    assert_same_raster(whole.dataset().unwrap(), &original, "bytes opened whole");
+    assert_same_raster(terrio::LazyRaster::open_whole(path).unwrap().dataset().unwrap(), &original, "path opened whole");
 }
 
 #[test]

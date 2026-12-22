@@ -58,6 +58,9 @@ test_that("tr_interpolate_na uses a mask instead of the nodata value", {
   out <- as.matrix(tr_interpolate_na(r, "linear", mask = valid))
   expect_equal(out[-1, ], plane[-1, ], tolerance = 1e-9, ignore_attr = TRUE)
   expect_identical(as.matrix(tr_interpolate_na(r, "linear", mask = tr_raster(valid))), out)
+  # `NA` in a mask is a pixel to fill.
+  expect_identical(as.matrix(tr_interpolate_na(r, "linear", mask = ifelse(valid, 1, NA))), out)
+  expect_identical(as.matrix(tr_interpolate_na(r, "linear", mask = ifelse(valid, TRUE, NA))), out)
   # The nodata pixels a mask says are valid are kept.
   expect_identical(unname(as.matrix(tr_interpolate_na(r, mask = matrix(1, 7, 8)))), holed)
   expect_error(tr_interpolate_na(r, mask = valid[-1, ]), "size")
@@ -73,10 +76,7 @@ test_that("tr_interpolate_na uses the mask of a file by default", {
   tr_write(tr_raster(ifelse(values == 0, 0, 255), ext = wide, datatype = "uint8"), msk)
   file.rename(msk, paste0(path, ".msk"))
   expect_equal(unname(as.matrix(tr_interpolate_na(path, "linear"))), plane, tolerance = 1e-9)
-  # An eager raster has lost the mask, as `tr_read()` of it shows, but takes one given.
-  eager <- tr_raster(path, lazy = FALSE)
-  expect_identical(unname(as.matrix(tr_interpolate_na(eager))), values)
-  expect_equal(unname(as.matrix(tr_interpolate_na(eager, "linear", mask = values != 0))), plane, tolerance = 1e-9)
+  expect_equal(unname(as.matrix(tr_interpolate_na(tr_raster(path, lazy = FALSE), "linear"))), plane, tolerance = 1e-9)
   # The file has no nodata value, so pixels outside the hull are unchanged.
   corner <- matrix(TRUE, nrow(values), ncol(values))
   corner[1, 1] <- FALSE
@@ -111,10 +111,25 @@ test_that("tr_interpolate_na keeps the scale and offset, so that the values stay
       <NoDataValue>-99</NoDataValue><Offset>5</Offset><Scale>0.1</Scale>
       <SimpleSource><SourceFilename>%s</SourceFilename><SourceBand>1</SourceBand></SimpleSource>
       </VRTRasterBand></VRTDataset>', path), vrt)
-  out <- tr_interpolate_na(vrt, "linear")
-  expect_equal(unname(as.matrix(out))[-1, ], plane[-1, ] * 0.1 + 5)
-  expect_equal(tr_read(out, unscale = FALSE)[-1, , 1], plane[-1, ])
-  expect_identical(names(out), "t2m")
+  # The second band of a file read lazily, or opened whole.
+  two <- tempfile(fileext = ".vrt")
+  on.exit(unlink(two), add = TRUE)
+  first <- sprintf('<VRTRasterBand dataType="Int16" band="1"><SimpleSource><SourceFilename>%s</SourceFilename><SourceBand>1</SourceBand></SimpleSource></VRTRasterBand>', path)
+  text <- sub('<VRTRasterBand dataType="Int16" band="1"><Desc', paste0(first, '<VRTRasterBand dataType="Int16" band="2"><Desc'), readLines(vrt), fixed = TRUE)
+  writeLines(text, two)
+  tif <- tempfile(fileext = ".tif")
+  on.exit(unlink(tif), add = TRUE)
+  tr_write(tr_raster(two), tif)
+  for (out in list(
+    tr_interpolate_na(vrt, "linear"),
+    tr_interpolate_na(tr_raster(tif), "linear", band = 2),
+    tr_interpolate_na(tr_raster(tif, lazy = FALSE), "linear", band = 2)
+  )) {
+    expect_equal(unname(as.matrix(out))[-1, ], plane[-1, ] * 0.1 + 5)
+    expect_equal(tr_read(out, unscale = FALSE)[-1, , 1], plane[-1, ])
+    expect_identical(names(out), "t2m")
+    expect_identical(tr_info(out)$bands$unit, "K")
+  }
 })
 
 test_that("tr_interpolate_na refuses bad arguments", {

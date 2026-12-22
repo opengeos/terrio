@@ -875,6 +875,16 @@ impl PyRaster {
         })
     }
 
+    /// Fetches the bytes of a remote raster's window, which the next read of it decodes without
+    /// a request (as far as the raster's block cache holds them).
+    fn _prefetch_window(&mut self, py: Python<'_>, window: &Bound<'_, PyAny>) -> PyResult<()> {
+        let window = parse_window(window, "window")?;
+        let (width, height) = level_size(&self.inner, None)?;
+        let window = window.resolve_window(width, height).py()?;
+        let options = WindowOptions { bands: Vec::new(), overview: None };
+        py.detach_result(|| self.inner.prefetch_window(window, &options)).py()
+    }
+
     /// Reads the pixels at some columns of some rows, as nearest-neighbour resampling picks them,
     /// from the blocks that hold them alone (GDAL's decimated read), when the format's reader can
     /// (Zarr).

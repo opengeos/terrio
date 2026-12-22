@@ -1,9 +1,9 @@
 //! `clip_raster`: GDAL's `gdal raster clip`.
 
-use crate::invalid;
 use crate::ops::{finish_raster_from, input_raster, keep_py_source_mask, raster_path, srs};
 use crate::raster::PyRaster;
 use crate::vector_geom::clip_region;
+use crate::{PyResultExt, invalid};
 use pyo3::prelude::*;
 use terrio::formats::RasterDriver;
 use terrio::ops::raster_clip::{ClipExtent, RasterClipOptions, clip, clip_lazy};
@@ -19,11 +19,10 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 /// keeps the window it covers. Any other polygon keeps the pixels it touches and sets the rest to
 /// nodata (0 when the raster has none).
 ///
-/// A source path or lazily opened `Raster` with a dataset mask (an internal mask or a `.msk`
-/// sidecar) is handled as `terrio.convert` handles a path. A bounding-box clip keeps the mask of
-/// the window it covers, in a GeoTIFF or COG `dst`; a `Raster` cannot carry it, so without `dst`
-/// this raises, and any other format raises. A polygon clip applies the mask: masked pixels become
-/// nodata (alpha 0 with `add_alpha`). A `Raster` held in memory has no mask.
+/// The dataset mask of the source (an internal mask or a `.msk` sidecar) is kept by a bounding-box
+/// clip: the returned `Raster` has the mask of the window it covers, and so has a GeoTIFF or COG
+/// `dst`; any other format raises. A polygon clip applies the mask: masked pixels become nodata
+/// (alpha 0 with `add_alpha`).
 ///
 /// Args:
 ///     src: The raster: a path or a `Raster`.
@@ -98,13 +97,12 @@ fn clip_raster(
     let o = RasterClipOptions { extent, only_bbox, allow_outside: allow_bbox_outside_source, add_alpha };
     // Every input, as the CLI: writing over a `{dst}.msk` or `.ovr` that one of them is must not delete it.
     let inputs: Vec<&Bound<'_, PyAny>> = std::iter::once(src).chain(like).collect();
-    // A path or a lazily opened Raster is clipped by window, with its dataset mask; a Raster in
-    // memory carries no mask.
-    let lazy = match src.cast::<PyRaster>() {
-        Ok(r) if r.borrow().inner.is_lazy() => Some(r),
+    // A path, or a Raster read lazily or with a dataset mask, is clipped by window, with that mask.
+    let windowed = match src.cast::<PyRaster>() {
+        Ok(r) if r.borrow().inner.is_lazy() || r.borrow().inner.has_mask() => Some(r),
         _ => None,
     };
-    let (out, mask) = match (&path, lazy) {
+    let (out, mask) = match (&path, windowed) {
         (Some(p), _) => crate::with_warnings(py, || clip_lazy(&mut terrio::open_raster_lazy(p)?, &o))?,
         (None, Some(r)) => PyRaster::with_reader(r, |reader| crate::with_warnings(py, || clip_lazy(reader, &o)))?,
         (None, None) => {
@@ -112,19 +110,20 @@ fn clip_raster(
             (crate::with_warnings(py, || clip(&ds, &o))?, None)
         }
     };
-    // As `terrio.convert` and the CLI: a source's mask is never dropped silently.
-    if mask.is_some() {
-        let Some(dst) = dst else {
-            return Err(invalid("the source has a dataset mask that a Raster cannot hold; pass dst, a GeoTIFF or COG"));
-        };
+    let Some(mask) = mask else {
+        return finish_raster_from(py, out, dst, format, compress, tile_size, bigtiff, options, &inputs);
+    };
+    let out = terrio::LazyRaster::from_masked_dataset(out, mask.clone()).py()?;
+    if let Some(dst) = dst {
         let mut write = crate::raster::write_options_with_creation(format, compress, tile_size, bigtiff, options)?;
+        // As `terrio.convert` and the CLI: a source's mask is never dropped silently.
         if !matches!(write.driver.or_else(|| RasterDriver::for_extension(dst)), Some(RasterDriver::GTiff | RasterDriver::Cog)) {
             return Err(invalid("this output format does not preserve dataset masks; write GeoTIFF or COG"));
         }
-        write.mask = mask;
+        write.mask = Some(mask);
         keep_py_source_mask(&mut write, dst, &inputs);
-        crate::with_warnings(py, || terrio::write_raster_dataset(&out, dst, &write))?;
-        return Ok(PyRaster::from_dataset(out));
+        let ds = out.dataset().ok_or_else(|| invalid("the clipped raster is not in memory"))?;
+        crate::with_warnings(py, || terrio::write_raster_dataset(ds, dst, &write))?;
     }
-    finish_raster_from(py, out, dst, format, compress, tile_size, bigtiff, options, &inputs)
+    Ok(PyRaster { inner: out })
 }
