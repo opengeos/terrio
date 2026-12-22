@@ -67,7 +67,7 @@ jobs:
       - name: Test the wheel
         if: matrix.platform.test
         working-directory: python
-        run: python -m pytest -q
+        run: python -m pytest -q --ignore=tests/test_memory_scaling.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheels-${{ matrix.platform.os }}-${{ matrix.platform.target }}-${{ matrix.platform.manylinux }}

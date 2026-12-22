@@ -70,3 +70,10 @@ def test_ci_job_level_nextest_profile_overrides():
         "PYTEST_ADDOPTS: ${{ needs.changes.outputs.nextest_profile == 'pr' && '%s' || '' }}" % LEFT_OUT
     ) in job_block(ci, "python")
     assert f"PYTEST_ADDOPTS: {LEFT_OUT}\n" in job_block(ci, "real-data")
+
+
+def test_a_release_leaves_the_python_table_out():
+    """Its wheels are another build than the one the table was written with."""
+    text = (ROOT / ".github/workflows/release-build.yml").read_text()
+    runs = [line for line in text.splitlines() if "run: python -m pytest" in line]
+    assert runs and all(LEFT_OUT in line for line in runs)
