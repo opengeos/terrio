@@ -895,30 +895,23 @@ fn replace_dataset(layers: &[Layer], path: &str, write: &crate::VectorWriteOptio
     if std::fs::metadata(p)?.permissions().readonly() {
         return Err(Error::Unsupported(format!("'{path}' is read-only")));
     }
+    let parent = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
     let file = p.file_name().ok_or_else(|| Error::InvalidArgument(format!("'{path}' has no file name")))?;
-    let folder = |p: &std::path::Path| match p.parent() {
-        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
-        _ => ".".into(),
-    };
-    // The dataset written in a folder of its own beside `target`, and the names of its files.
-    let stage = |target: &std::path::Path| -> Result<(tempfile::TempDir, std::collections::HashSet<std::ffi::OsString>)> {
-        let staging = tempfile::tempdir_in(folder(target))?;
-        crate::write_vector(layers, &staging.path().join(file).to_string_lossy(), write)?;
-        let names = std::fs::read_dir(staging.path())?.map(|entry| entry.map(|entry| entry.file_name())).collect::<std::io::Result<_>>()?;
-        Ok((staging, names))
-    };
-    let mut link = if std::fs::symlink_metadata(p)?.is_symlink() { Some(std::fs::canonicalize(p)?) } else { None };
-    let (mut staging, mut staged) = stage(link.as_deref().unwrap_or(p))?;
-    if link.is_some() && staged.len() > 1 {
-        link = None;
-        (staging, staged) = stage(p)?;
-    }
-    let permissions = std::fs::metadata(p)?.permissions();
+    let staging = tempfile::tempdir_in(parent)?;
+    let tmp = staging.path();
     (|| -> Result<()> {
+        let target = tmp.join(file);
+        crate::write_vector(layers, &target.to_string_lossy(), write)?;
+        let staged: std::collections::HashSet<_> =
+            std::fs::read_dir(tmp)?.map(|entry| entry.map(|entry| entry.file_name())).collect::<std::io::Result<_>>()?;
+        if staged.len() == 1 && std::fs::symlink_metadata(p)?.is_symlink() {
+            return crate::vsi::write_local_atomic(p, |new| Ok(std::io::copy(&mut std::fs::File::open(&target)?, new).map(|_| ())?));
+        }
+        // A part that was not there gets the permissions of the main file.
+        let main = std::fs::metadata(p)?.permissions();
         for name in &staged {
-            let (new, old) = (staging.path().join(name), link.clone().unwrap_or_else(|| folder(p).join(name)));
-            // A part that was not there gets the permissions of the main file.
-            let permissions = std::fs::metadata(&old).map_or_else(|_| permissions.clone(), |m| m.permissions());
+            let (new, old) = (tmp.join(name), parent.join(name));
+            let permissions = std::fs::metadata(&old).map_or_else(|_| main.clone(), |m| m.permissions());
             crate::vsi::keep_permissions(&std::fs::OpenOptions::new().write(true).open(&new)?, permissions)?;
             std::fs::rename(new, old)?;
         }
@@ -1011,7 +1004,16 @@ mod tests {
                 };
                 let before = targets();
                 let o = UpdateOptions { key: vec!["id".into()], ..Default::default() };
-                let counts = update(&layer(2), output.to_str().unwrap(), &o).unwrap();
+                // The folders the links of several files lead to are not written to: they may be read-only.
+                let folders = |mode| {
+                    for folder in ["main", "parts"] {
+                        std::fs::set_permissions(d.join(folder), std::fs::Permissions::from_mode(mode)).unwrap();
+                    }
+                };
+                folders(if one_file { 0o755 } else { 0o555 });
+                let counts = update(&layer(2), output.to_str().unwrap(), &o);
+                folders(0o755);
+                let counts = counts.unwrap();
                 assert_eq!(counts.appended, 1, "{case}");
                 let ds = crate::open_vector(output.to_str().unwrap(), &Default::default()).unwrap();
                 assert_eq!(ds.layers[0].features.len(), 2, "{case}");
