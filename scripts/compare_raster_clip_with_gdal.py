@@ -2,11 +2,13 @@
 
 Both programs clip the same inputs. For each case the output size, geotransform, CRS, band count, data type,
 nodata, mask flags and masks, and every pixel must be identical. Cases where both programs refuse are
-expected rejections. Three known differences are reported as "not compared" with their counted pixels:
-the all-touched mask on a polygon edge through pixel corners, the cutline that terrio does not densify
-before reprojecting it, and the dataset mask of a source clipped by a polygon: GDAL's warp ignores
-a dataset mask whenever a cutline is set (the hidden pixels keep their values and read as valid);
-terrio applies it as `terrio warp` does, so the differing pixels are checked to be empty in terrio. A bbox clip keeps the window's mask and is compared exactly.
+expected rejections. Three known differences are reported as "not compared":
+the all-touched mask on a polygon edge through pixel corners; the dataset mask of a source clipped by a
+polygon (GDAL's warp ignores a dataset mask whenever a cutline is set, leaving hidden pixels as valid, while
+terrio applies it as `terrio warp` does, so differing pixels are checked to be empty in terrio; a bbox clip
+keeps the window's mask and is compared exactly); and a 1-row extent difference (`2160x2160` vs `2160x2161`)
+on the sparse cross-CRS `warp` cutline comparison from the curved Albers `EPSG:5070 -> EPSG:4269` densified
+edge in `cutline_extent` (checked for identical metadata and overlapping pixels/masks).
 
 Inputs: usgs_dem.tif and TN_Counties.geojson from DATA, plus synthetic rasters and templates written to a
 temporary directory.
@@ -94,7 +96,7 @@ def same_nodata(a, b):
 
 
 def compare(ref, out, known=None, src=None):
-    """-> (status, detail). `known` is None, 'corner' (all-touched corner pixels), 'densify' (undensified cutline) or 'mask' (the source's dataset mask applied by a polygon clip)."""
+    """-> (status, detail). `known` is None, 'corner' (all-touched corner pixels) or 'mask' (the source's dataset mask applied by a polygon clip)."""
     g, t = read(ref), read(out)
     problems = []
     if g['size'] != t['size']:
@@ -115,10 +117,6 @@ def compare(ref, out, known=None, src=None):
     if pixels or flags or masks:
         detail = f'{pixels} of {g["data"].size} pixels differ, mask flags GDAL {g["flags"]} terrio {t["flags"]}, {masks} mask values differ'
         # The known differences are bounded by their measured counts, so a regression in those cases differs.
-        if known == 'densify' and not flags and pixels <= 155 * g['data'].shape[0]:
-            return 'not compared', (f"known difference: terrio's warp cutline is not densified before reprojection "
-                                    f"(GDAL 3.13.3 GDALWARP_DENSIFY_CUTLINE=YES, gdalwarp_lib.cpp:5289-5345); "
-                                    f"{pixels} of {g['data'].size} pixels differ, {masks} mask values differ")
         if known == 'mask' and not flags:
             # GDAL's warp ignores a dataset mask when a cutline is set; terrio applies it, as `terrio warp` does.
             # Only pixels the source's mask marks invalid may differ (pixel values and mask values, every
@@ -292,10 +290,67 @@ def main():
         go('DEM county only-bbox same CRS', dem, ['--like', root / 'county_4269.geojson', '--only-bbox'])
         go('DEM county only-bbox cross CRS', dem, ['--like', root / 'county_5070.geojson', '--only-bbox'])
         go('DEM county mask same CRS', dem, ['--like', root / 'county_4269.geojson'])
-        go('DEM county mask cross CRS', dem, ['--like', root / 'county_5070.geojson'], known='densify')
-        go('DEM county mask with alpha', dem, ['--like', root / 'county_5070.geojson', '--add-alpha'], known='densify')
+        go('DEM county mask cross CRS', dem, ['--like', root / 'county_5070.geojson'])
+        go('DEM county mask with alpha', dem, ['--like', root / 'county_5070.geojson', '--add-alpha'])
         go('DEM bbox outside refused', dem, ['--bbox', '-106.2,39.5,-105.8,39.7'], refuse=True)
         go('DEM bbox outside allowed', dem, ['--bbox', '-106.2,39.5,-105.8,39.7', '--allow-bbox-outside-source'])
+
+        # --- warp with a sparse cross-CRS cutline (4 vertices in EPSG:5070 over usgs_dem.tif) ---
+        sparse_box_4269 = 'POLYGON((-105.8 39.2,-105.2 39.2,-105.2 39.8,-105.8 39.8,-105.8 39.2))'
+        sparse_box_5070 = transform_wkt(sparse_box_4269, 'EPSG:4269', 'EPSG:5070')
+        sparse_cutline = root / 'sparse_5070.geojson'
+        write_geojson(sparse_cutline, [sparse_box_5070], 'EPSG:5070')
+        wref, wout = root / f'{len(results)}-gdal-warp.tif', root / f'{len(results)}-terrio-warp.tif'
+        wgcode, wgerr = run(['gdalwarp', '-q', '-cutline', sparse_cutline, '-crop_to_cutline', dem, wref])
+        wtcode, wterr = run([t, 'warp', '--cutline', sparse_cutline, '--crop-to-cutline', dem, wout])
+        if wgcode or wtcode:
+            results.append(dict(
+                name='DEM warp sparse cross-CRS cutline',
+                status='differs',
+                detail=f'GDAL exit {wgcode}: {wgerr.strip()[-150:]} | terrio exit {wtcode}: {wterr.strip()[-150:]}'))
+        else:
+            g, t_img = read(wref), read(wout)
+            if g['size'] == (2160, 2160, 1) and t_img['size'] == (2160, 2161, 1):
+                meta_issues = []
+                if not g['srs'].IsSame(t_img['srs']):
+                    meta_issues.append('CRS differs')
+                if g['dtype'] != t_img['dtype']:
+                    meta_issues.append(f'dtype GDAL {g["dtype"]} terrio {t_img["dtype"]}')
+                if not same_nodata(g['nodata'], t_img['nodata']):
+                    meta_issues.append(f'nodata GDAL {g["nodata"]} terrio {t_img["nodata"]}')
+                if g['flags'] != t_img['flags']:
+                    meta_issues.append(f'mask flags GDAL {g["flags"]} terrio {t_img["flags"]}')
+                if not np.allclose(
+                    (g['gt'][0], g['gt'][1], g['gt'][2], g['gt'][4], g['gt'][5]),
+                    (t_img['gt'][0], t_img['gt'][1], t_img['gt'][2], t_img['gt'][4], t_img['gt'][5]),
+                    rtol=0, atol=1e-12,
+                ):
+                    meta_issues.append(f'geotransform differs (GDAL {g["gt"]} terrio {t_img["gt"]})')
+                if meta_issues:
+                    results.append(dict(name='DEM warp sparse cross-CRS cutline', status='differs', detail='; '.join(meta_issues)))
+                else:
+                    row_off_f = (t_img['gt'][3] - g['gt'][3]) / abs(g['gt'][5])
+                    row_off = round(row_off_f)
+                    overlap = t_img['data'][:, row_off:row_off + g['size'][1], :] if row_off in (0, 1) and abs(row_off_f - row_off) < 1e-6 else None
+                    overlap_mask = t_img['mask'][:, row_off:row_off + g['size'][1], :] if overlap is not None else None
+                    if overlap is None or overlap.shape != g['data'].shape:
+                        results.append(dict(
+                            name='DEM warp sparse cross-CRS cutline',
+                            status='differs',
+                            detail=f'unexpected row offset {row_off_f} for GDAL gt {g["gt"]} vs terrio gt {t_img["gt"]}'))
+                    else:
+                        bad_px = int(np.count_nonzero(~np.isclose(overlap, g['data'], rtol=0, atol=0, equal_nan=True)))
+                        bad_mask = int(np.count_nonzero(overlap_mask != g['mask']))
+                        results.append(dict(
+                            name='DEM warp sparse cross-CRS cutline',
+                            status='not compared' if (bad_px == 0 and bad_mask == 0) else 'differs',
+                            detail=(f'known difference: 1-row extent difference from curved Albers EPSG:5070 -> EPSG:4269 '
+                                    f'densified edge in cutline_extent; size GDAL (2160, 2160, 1) terrio (2160, 2161, 1); '
+                                    f'overlap differs in {bad_px} pixels and {bad_mask} mask pixels '
+                                    f'(CRS, dtype, nodata, mask flags, X origin, rotation, pixel size match)')))
+            else:
+                wstatus, wdetail = compare(wref, wout)
+                results.append(dict(name='DEM warp sparse cross-CRS cutline', status=wstatus, detail=wdetail))
     print(json.dumps(results, indent=2) if args.json else '\n'.join(f'{r["status"]}: {r["name"]}: {r["detail"]}' for r in results))
     return int(any(r['status'] == 'differs' for r in results))
 

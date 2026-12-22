@@ -342,6 +342,17 @@ pub struct WarpOptions {
     /// The output data type (`-ot`). By default, the first source's.
     pub output_type: Option<DataType>,
     /// Mask the sources outside these polygons (`-cutline`).
+    ///
+    /// Reference: GDAL 3.13.3 (`gdalwarp`). When a source has no declared nodata and neither
+    /// `dst_nodata` nor `dst_alpha` is set, cells outside the cutline are filled with `0` with
+    /// no nodata value or alpha band (matching `gdalwarp`'s default output). Pass `dst_nodata`
+    /// or `dst_alpha` to distinguish outside cells from valid data zeros.
+    ///
+    /// Cross-CRS cutline edges are densified before reprojection (capped per edge and per ring).
+    /// Interpolated interior samples outside the source projection's domain are skipped with a
+    /// warning (connecting the neighbouring transformed samples with a chord), whereas vertex
+    /// failures and strict CRS policy errors (`ONLY_BEST=YES`, `ALLOW_BALLPARK=NO`) return an
+    /// error.
     pub cutline: Option<Cutline>,
     /// Set the output extent to the cutline's (`-crop_to_cutline`).
     pub crop_to_cutline: bool,
@@ -2565,8 +2576,8 @@ impl WarpSource for crate::LazyRaster {
 
 /// Warps one raster as [`warp`] does, reading from it only the source window each chunk of the
 /// output needs: for a lazy raster (a GeoTIFF or COG read on demand), a small output costs the
-/// pixels it reads, not the whole source. The result is [`warp`]'s, bit for bit. Without a
-/// cutline, which masks the whole source.
+/// pixels it reads, not the whole source. The result is [`warp`]'s, bit for bit, including when a
+/// cutline is set.
 pub fn warp_lazy(src: &mut crate::LazyRaster, o: &WarpOptions) -> Result<RasterDataset> {
     warp_sources(&mut [src], o)
 }
@@ -2603,11 +2614,8 @@ fn warp_reader_selected(
     supplied_rpc: Option<std::sync::Arc<super::rpc::RpcTransformer>>,
     dst_alpha_bits: Option<u16>,
 ) -> Result<RasterDataset> {
-    if o.cutline.is_some() {
-        if selection.is_some() || working.is_some() {
-            return Err(Error::Unsupported("a serialized working warp cannot use a cutline".into()));
-        }
-        return warp_sources_with_alpha_bits(&mut [src], o, dst_alpha_bits);
+    if o.cutline.is_some() && (selection.is_some() || working.is_some()) {
+        return Err(Error::Unsupported("a serialized working warp cannot use a cutline".into()));
     }
     let info = src.info()?;
     let mut header = info.raster;
@@ -2650,6 +2658,7 @@ fn warp_reader_selected(
     if working.is_none() {
         p.place_overview(0, overview, overview.and_then(|i| src.overview_geo_transform(i)), o);
     }
+    let cutline_polys = o.cutline.as_ref().map(|c| cutline_pixel_polygons(c, &p.srcs[0])).transpose()?;
     let read_options = crate::WindowOptions { bands: selection.map_or_else(Vec::new, |v| v.to_vec()), overview };
     let (grid, bands, out_bands, out_type) = (p.grid, p.bands, p.alpha.out_bands, p.out_type);
     let n = band_len(grid.width, grid.height, out_bands, out_type)?;
@@ -2701,7 +2710,9 @@ fn warp_reader_selected(
         let src_bands: Vec<super::BandView> = alpha_layout.data_src.iter().map(|&sb| super::BandView::of(&data.raster, sb)).collect();
         let mask = source_mask(src, window, read_options.overview)?;
         let masked = mask.is_some();
-        let combined = combine_masks(mask, alpha_valid.clone());
+        let cut_mask = cutline_polys.as_ref().map(|polys| rasterize_cutline_window(polys, window, o.cutline_all_touched));
+        let cut_and_mask = combine_masks(cut_mask, mask);
+        let combined = combine_masks(cut_and_mask, alpha_valid.clone());
         let valid = validity(&src_bands, &nodata, unified, combined.as_deref());
         Ok::<_, Error>((data, valid, src_density, alpha_valid, combined, masked))
     };
@@ -2884,8 +2895,8 @@ fn warp_reader_selected(
 
 /// Warps multiple lazy rasters, selecting a stored source resolution for each one.
 /// The target grid is computed from full-resolution headers before selection.
-/// Single sources without cutlines use windowed reads; mosaics and cutlines load
-/// only the selected source levels into memory before rendering.
+/// Single sources (including cutlines) use windowed reads; mosaics load only the
+/// selected source levels into memory before rendering.
 ///
 /// ```no_run
 /// let mut a = terrio::open_raster_lazy("a.tif")?;
@@ -2899,7 +2910,7 @@ pub fn warp_lazy_many(sources: &mut [&mut crate::LazyRaster], o: &WarpOptions) -
 }
 
 /// Warps window-readable sources, retaining stored overviews across language bindings.
-/// A single source without a cutline is read by chunk. Multiple sources and cutlines
+/// A single source (including with a cutline) is read by chunk. Multiple sources
 /// currently load the selected source levels before compositing; the target grid is
 /// always computed from full-resolution metadata.
 ///
@@ -2951,7 +2962,7 @@ fn warp_sources_with_alpha_bits(
     {
         return Ok(output);
     }
-    if sources.len() == 1 && o.cutline.is_none() {
+    if sources.len() == 1 {
         return warp_reader_selected(sources[0], o, None, None, false, None, None, dst_alpha_bits);
     }
     let info = sources.iter_mut().map(|s| s.info()).collect::<Result<Vec<_>>>()?;
@@ -3482,37 +3493,116 @@ fn validity(bands: &[super::BandView], nodata: &[Option<f64>], unified: bool, cu
     bands.iter().zip(nodata).map(|(b, nd)| combine(nd.map(|nd| crate::par::map_range(b.len(), |i| !is_nodata(b.get(i), nd))))).collect()
 }
 
-/// The transformed extent of a cutline, as `gdalwarp -crop_to_cutline` computes it.
+/// Maximum subdivisions per cutline edge during cross-CRS densification.
+const MAX_CUTLINE_EDGE_STEPS: usize = 4096;
+/// Maximum total output vertices per cutline ring during cross-CRS densification.
+const MAX_CUTLINE_RING_POINTS: usize = 65_536;
+
+/// Subdivides a cutline ring in the cutline CRS and returns the densified vertices transformed
+/// into the source CRS, targeting roughly one source pixel per segment (matching GDAL 3.13.3
+/// cross-CRS cutline densification behavior). Subdivisions per edge are capped at
+/// [`MAX_CUTLINE_EDGE_STEPS`] and total output vertices per ring are capped at
+/// [`MAX_CUTLINE_RING_POINTS`], with the remaining budget spread evenly across remaining edges.
+/// `min_steps` sets a floor per edge (e.g. `32` for `cutline_extent` when reprojecting to a
+/// different destination CRS). Interpolated interior points outside the projection domain are
+/// skipped with a warning (leaving a chord between neighbouring points); vertex failures and
+/// strict CRS policy errors (`ONLY_BEST=YES`, `ALLOW_BALLPARK=NO`) return an error.
+fn densify_ring_to_src(ring: &[(f64, f64)], to_src: &Transformer, inv_gt: &[f64; 6], min_steps: usize) -> Result<Vec<(f64, f64)>> {
+    if ring.is_empty() {
+        return Ok(Vec::new());
+    }
+    let closed = ring.len() > 1 && ring.first() == ring.last();
+    let edge_count = if closed { ring.len() - 1 } else { ring.len() };
+    let mut out = Vec::with_capacity(ring.len());
+    let mut budget = MAX_CUTLINE_RING_POINTS.saturating_sub(edge_count + usize::from(closed));
+    let mut prev = to_src.transform(ring[0].0, ring[0].1)?;
+    let first_src = prev;
+    let mut skipped = 0usize;
+    for i in 0..edge_count {
+        let a = ring[i];
+        let b = ring[(i + 1) % ring.len()];
+        let sa = prev;
+        let sb = if i + 1 == edge_count { first_src } else { to_src.transform(b.0, b.1)? };
+        let pa = apply_gt(inv_gt, sa.0, sa.1);
+        let pb = apply_gt(inv_gt, sb.0, sb.1);
+        let px_dist = (pb.0 - pa.0).hypot(pb.1 - pa.1);
+        let want = if a == b {
+            1
+        } else if px_dist.is_finite() && px_dist > 1.0 {
+            (px_dist.ceil() as usize).min(MAX_CUTLINE_EDGE_STEPS).max(min_steps.max(1))
+        } else {
+            min_steps.max(1)
+        };
+        let remaining_edges = edge_count - i;
+        let extra = want.saturating_sub(1).min(budget / remaining_edges);
+        let steps = extra + 1;
+        budget -= extra;
+        out.push(sa);
+        for k in 1..steps {
+            let f = k as f64 / steps as f64;
+            match to_src.transform_domain(a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f)? {
+                Some(p) => out.push(p),
+                None => skipped += 1,
+            }
+        }
+        prev = sb;
+    }
+    if skipped > 0 {
+        // Interior samples outside the projection domain are skipped rather than aborting a cutline
+        // whose vertices transformed successfully.
+        crate::warnings::warn(format!("skipped {skipped} densified cutline point(s) outside the source projection domain"));
+    }
+    if closed {
+        out.push(first_src);
+    }
+    Ok(out)
+}
+
+/// The transformed extent of a cutline, as `gdalwarp -crop_to_cutline` computes it, except that
+/// cross-CRS cutline rings are densified in the cutline CRS targeting roughly one source pixel
+/// per segment so the envelope captures curved projection edges (which can differ by a row on
+/// sparse polygons compared with GDAL 3.13.3's `-crop_to_cutline`).
 fn cutline_extent(c: &Cutline, s: &Source, dst_srs: &SpatialRef, has_res: bool) -> Result<(f64, f64, f64, f64)> {
     let to_src: Option<Transformer> = match &c.srs {
         Some(cs) if !same_crs(cs, &s.srs) => Some(Transformer::with_options(cs, &s.srs, &s.transform_options)?),
         _ => None,
     };
     let to_dst = (!same_crs(&s.srs, dst_srs)).then(|| Transformer::with_options(&s.srs, dst_srs, &s.transform_options)).transpose()?;
+    let inv = to_src
+        .as_ref()
+        .map(|_| invert_gt(&s.grid.geo_transform).ok_or_else(|| Error::InvalidData("invalid geotransform".into())))
+        .transpose()?;
     let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    let mut push = |mut p: (f64, f64)| -> Result<()> {
+        if let Some(td) = &to_dst {
+            p = td.transform(p.0, p.1)?;
+        }
+        x0 = x0.min(p.0);
+        y0 = y0.min(p.1);
+        x1 = x1.max(p.0);
+        y1 = y1.max(p.1);
+        Ok(())
+    };
     for poly in &c.polygons {
         for ring in poly {
             if ring.is_empty() {
                 continue;
             }
-            for w in ring.windows(2).chain(std::iter::once(&ring[ring.len().saturating_sub(1)..])) {
-                // Densify each edge in the source CRS before reprojecting it.
-                let a = w[0];
-                let b = *w.get(1).unwrap_or(&w[0]);
-                let steps = if to_dst.is_some() && w.len() == 2 { 32 } else { 1 };
-                for k in 0..steps {
-                    let f = k as f64 / steps as f64;
-                    let mut p = (a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f);
-                    if let Some(t) = &to_src {
-                        p = t.transform(p.0, p.1)?;
+            if let (Some(t), Some(inv_gt)) = (&to_src, &inv) {
+                let min_steps = if to_dst.is_some() { 32 } else { 1 };
+                for p in densify_ring_to_src(ring, t, inv_gt, min_steps)? {
+                    push(p)?;
+                }
+            } else {
+                for w in ring.windows(2).chain(std::iter::once(&ring[ring.len().saturating_sub(1)..])) {
+                    // Densify each edge in the source CRS before reprojecting it.
+                    let a = w[0];
+                    let b = *w.get(1).unwrap_or(&w[0]);
+                    let steps = if to_dst.is_some() && w.len() == 2 { 32 } else { 1 };
+                    for k in 0..steps {
+                        let f = k as f64 / steps as f64;
+                        push((a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f))?;
                     }
-                    if let Some(t) = &to_dst {
-                        p = t.transform(p.0, p.1)?;
-                    }
-                    x0 = x0.min(p.0);
-                    y0 = y0.min(p.1);
-                    x1 = x1.max(p.0);
-                    y1 = y1.max(p.1);
                 }
             }
         }
@@ -3535,39 +3625,67 @@ fn cutline_extent(c: &Cutline, s: &Source, dst_srs: &SpatialRef, has_res: bool) 
     Ok((x0, y0, x1, y1))
 }
 
-/// Rasterizes the cutline in a source's pixel space: pixels whose centre is inside are valid.
-/// With `all_touched`, pixels the cutline touches are valid too.
-fn cutline_mask(c: &Cutline, s: &Source, all_touched: bool) -> Result<Vec<bool>> {
+/// Transforms and densifies a cutline's polygons into a source's pixel coordinate space.
+/// Cross-CRS cutline rings are densified in the cutline CRS targeting roughly one source pixel
+/// per segment (matching GDAL 3.13.3 behavior).
+fn cutline_pixel_polygons(c: &Cutline, s: &Source) -> Result<Polygons> {
     let to_src: Option<Transformer> = match &c.srs {
         Some(cs) if !same_crs(cs, &s.srs) => Some(Transformer::with_options(cs, &s.srs, &s.transform_options)?),
         _ => None,
     };
     let inv = invert_gt(&s.grid.geo_transform).ok_or_else(|| Error::InvalidData("invalid geotransform".into()))?;
-    let polys = c.map(&|x, y| {
-        let (x, y) = match &to_src {
-            Some(t) => t.transform(x, y).ok()?,
-            None => (x, y),
-        };
-        Some(apply_gt(&inv, x, y))
-    })?;
+    let polys: Polygons = match &to_src {
+        Some(t) => c
+            .polygons
+            .iter()
+            .map(|p| {
+                p.iter()
+                    .map(|r| Ok(densify_ring_to_src(r, t, &inv, 1)?.into_iter().map(|(sx, sy)| apply_gt(&inv, sx, sy)).collect()))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .collect::<Result<Vec<_>>>()?,
+        None => c.map(&|x, y| Some(apply_gt(&inv, x, y)))?,
+    };
     if let Some(t) = &to_src {
         t.check_policy()?;
     }
-    let (w, h) = (s.grid.width, s.grid.height);
+    Ok(polys)
+}
+
+/// Rasterizes pre-transformed cutline pixel-space polygons into a boolean mask for `window`.
+fn rasterize_cutline_window(polys: &Polygons, window: crate::Window, all_touched: bool) -> Vec<bool> {
+    let (w, h) = (window.width, window.height);
     if !all_touched {
-        return Ok(rasterize_polygons(&polys, w, h));
+        return rasterize_polygons_window(polys, window);
     }
     use crate::vector::{Coord, Geometry, Ring};
     let ring = |r: &Vec<(f64, f64)>| Ring::new(r.iter().map(|&(x, y)| Coord::xy(x, y)).collect());
     let parts = polys.iter().filter(|p| !p.is_empty()).map(|p| (ring(&p[0]), p[1..].iter().map(ring).collect())).collect();
     let g = Geometry::MultiPolygon(parts);
-    let burned = super::rasterize::burn_geometries([(&g, 1.0)], [0.0, 1.0, 0.0, 0.0, 0.0, 1.0], (w, h), 0.0, true);
-    Ok(burned.into_iter().map(|v| v != 0.0).collect())
+    let burned = super::rasterize::burn_geometries([(&g, 1.0)], [window.x as f64, 1.0, 0.0, window.y as f64, 0.0, 1.0], (w, h), 0.0, true);
+    burned.into_iter().map(|v| v != 0.0).collect()
 }
 
-/// Burns polygons (in pixel coordinates) into a mask with GDAL's pixel-centre rule (even-odd
-/// filling of all rings).
+/// Rasterizes the cutline in a source's pixel space: pixels whose centre is inside are valid.
+/// With `all_touched`, pixels the cutline touches are valid too.
+/// Cross-CRS cutline rings are densified in the cutline CRS targeting roughly one source pixel
+/// per segment (matching GDAL 3.13.3 behavior).
+fn cutline_mask(c: &Cutline, s: &Source, all_touched: bool) -> Result<Vec<bool>> {
+    let polys = cutline_pixel_polygons(c, s)?;
+    Ok(rasterize_cutline_window(&polys, crate::Window::full(s.grid.width, s.grid.height), all_touched))
+}
+
+/// Test wrapper around [`rasterize_polygons_window`] for a full `(0, 0, w, h)` grid.
+#[cfg(test)]
 pub(crate) fn rasterize_polygons(polys: &[Vec<Vec<(f64, f64)>>], w: usize, h: usize) -> Vec<bool> {
+    rasterize_polygons_window(polys, crate::Window::full(w, h))
+}
+
+/// Burns polygons (in global source pixel coordinates) into a mask for `window` without shifting
+/// vertices per chunk, avoiding per-window allocations and 1-ULP shift drift.
+fn rasterize_polygons_window(polys: &[Vec<Vec<(f64, f64)>>], window: crate::Window) -> Vec<bool> {
+    let (ox, oy, w, h) = (window.x, window.y, window.width, window.height);
+    let (oxf, oyf) = (ox as f64, oy as f64);
     let mut mask = vec![false; w * h];
     let mut xs = Vec::new();
     for poly in polys {
@@ -3579,10 +3697,10 @@ pub(crate) fn rasterize_polygons(polys: &[Vec<Vec<(f64, f64)>>], w: usize, h: us
         if !ymin.is_finite() {
             continue;
         }
-        let r0 = (ymin.floor().max(0.0)) as usize;
-        let r1 = (ymax.ceil().max(0.0) as usize).min(h);
+        let r0 = (ymin.floor().max(oyf) as usize).saturating_sub(oy);
+        let r1 = (ymax.ceil().max(oyf) as usize).saturating_sub(oy).min(h);
         for row in r0..r1 {
-            let y = row as f64 + 0.5;
+            let y = (oy + row) as f64 + 0.5;
             xs.clear();
             for ring in poly {
                 let n = ring.len();
@@ -3603,8 +3721,8 @@ pub(crate) fn rasterize_polygons(polys: &[Vec<Vec<(f64, f64)>>], w: usize, h: us
                 if pair.len() < 2 {
                     break;
                 }
-                let c0 = ((pair[0] + 0.5).floor().max(0.0)) as usize;
-                let c1 = ((pair[1] + 0.5).floor().max(0.0) as usize).min(w);
+                let c0 = ((pair[0] + 0.5).floor().max(oxf) as usize).saturating_sub(ox);
+                let c1 = ((pair[1] + 0.5).floor().max(oxf) as usize).saturating_sub(ox).min(w);
                 for col in c0..c1 {
                     mask[row * w + col] = true;
                 }
@@ -17222,6 +17340,289 @@ mod overview_tests {
         assert_eq!(centre.iter().filter(|&&v| v).count(), 36);
         assert_eq!(touched.iter().filter(|&&v| v).count(), 43);
         assert!(centre.iter().zip(&touched).all(|(&c, &t)| !c || t));
+    }
+
+    /// Reference: GDAL 3.13.3 cross-CRS cutline densification. A sparse EPSG:4326 rectangle over
+    /// a conic CRS (EPSG:5070) has curved parallels whose midpoint lies outside the straight chord
+    /// connecting the transformed corners.
+    #[test]
+    fn sparse_cross_crs_cutline_mask_densifies_curved_edges() {
+        let dst_srs = SpatialRef::from_epsg(5070).unwrap();
+        let cut_srs = SpatialRef::from_epsg(4326).unwrap();
+        let to_src = Transformer::new(&cut_srs, &dst_srs).unwrap();
+        let corners = [(-112.0, 35.0), (-80.0, 35.0), (-80.0, 45.0), (-112.0, 45.0)];
+        let t_corners: Vec<(f64, f64)> = corners.iter().map(|&(x, y)| to_src.transform(x, y).unwrap()).collect();
+        let (min_x, max_x) = t_corners.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p.0), b.max(p.0)));
+        let (min_y, max_y) = t_corners.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p.1), b.max(p.1)));
+        let pad = 400_000.0;
+        let (w, h) = (64usize, 64usize);
+        let px = (max_x - min_x + 2.0 * pad) / w as f64;
+        let py = (max_y - min_y + 2.0 * pad) / h as f64;
+        let gt = [min_x - pad, px, 0.0, max_y + pad, 0.0, -py];
+        let src = make_byte_dataset(w, h, gt, 5070, &[&vec![1u8; w * h]], &["Gray"]);
+        let cutline = Cutline { polygons: vec![vec![corners.into_iter().chain([corners[0]]).collect()]], srs: Some(cut_srs) };
+
+        let s = Source {
+            ds: &src,
+            grid: Grid { width: w, height: h, geo_transform: gt },
+            srs: dst_srs,
+            transform_options: TransformOptions::default(),
+            gcp: None,
+            pixel_scale: (1.0, 1.0),
+            sum_scale: 1.0,
+        };
+        let dense_mask = cutline_mask(&cutline, &s, false).unwrap();
+        let inv = invert_gt(&gt).unwrap();
+        let undensified: Polygons = vec![vec![t_corners.iter().map(|&(x, y)| apply_gt(&inv, x, y)).collect()]];
+        let chord_mask = rasterize_polygons(&undensified, w, h);
+
+        let mid_s = to_src.transform(-96.0, 35.0).unwrap();
+        let mid_px = apply_gt(&inv, mid_s.0, mid_s.1);
+        let (mc, mr) = (mid_px.0.floor() as usize, mid_px.1.floor() as usize);
+        assert!(dense_mask[mr * w + mc], "southern parallel midpoint ({mc}, {mr}) must be inside densified mask");
+        assert!(!chord_mask[mr * w + mc], "southern parallel midpoint ({mc}, {mr}) must lie outside straight chord");
+    }
+
+    fn make_triangle_cutline() -> Cutline {
+        Cutline { polygons: vec![vec![vec![(1.0, 1.0), (9.0, 1.0), (5.0, 9.0), (1.0, 1.0)]]], srs: None }
+    }
+
+    fn make_no_nodata_cutline_source(dtype: DataType) -> RasterDataset {
+        let (w, h) = (10usize, 10usize);
+        let mut data = vec![42.0f64; w * h];
+        // Valid data zeros inside the triangle (rows 6..8, cols 4..6 -> y in 2..4, x in 4..6).
+        for r in 6..8 {
+            for c in 4..6 {
+                data[r * w + c] = 0.0;
+            }
+        }
+        let mut ds = make_byte_dataset(w, h, [0.0, 1.0, 0.0, 10.0, 0.0, -1.0], 4326, &[&vec![0u8; w * h]], &["Gray"]);
+        ds.has_nodata = false;
+        ds.band_nodata = vec![None];
+        ds.raster.data_type = dtype;
+        ds.raster.data = match dtype {
+            DataType::U8 => RasterData::U8(data.iter().map(|&v| v as u8).collect()),
+            DataType::I16 => RasterData::I16(data.iter().map(|&v| v as i16).collect()),
+            DataType::F32 => RasterData::F32(data.iter().map(|&v| v as f32).collect()),
+            _ => unreachable!("unsupported test dtype"),
+        };
+        ds
+    }
+
+    fn read_band_f64(ds: &RasterDataset, band: usize) -> Vec<f64> {
+        let n = ds.raster.cols * ds.raster.rows;
+        let off = band * n;
+        match &ds.raster.data {
+            RasterData::U8(v) => v[off..off + n].iter().map(|&x| x as f64).collect(),
+            RasterData::I16(v) => v[off..off + n].iter().map(|&x| x as f64).collect(),
+            RasterData::F32(v) => v[off..off + n].iter().map(|&x| x as f64).collect(),
+            other => panic!("unexpected data variant: {other:?}"),
+        }
+    }
+
+    /// Reference: GDAL 3.13.3 (`gdalwarp`). On no-nodata `UInt8`, `Int16`, and `Float32` sources
+    /// with a triangular cutline and no explicit `dst_nodata`/`dst_alpha`, `gdalwarp` writes a
+    /// single band with `nodata=None`, `GMF_ALL_VALID`, and `0` outside the cutline.
+    #[test]
+    fn cutline_no_nodata_matches_gdal_default_fill() {
+        let cutline = make_triangle_cutline();
+        for dtype in [DataType::U8, DataType::I16, DataType::F32] {
+            let src = make_no_nodata_cutline_source(dtype);
+            let o = WarpOptions { cutline: Some(cutline.clone()), ..Default::default() };
+            let out = warp(&[&src], &o).unwrap();
+            assert_eq!(out.band_count(), 1, "dtype={dtype:?}");
+            assert!(!out.has_nodata, "dtype={dtype:?}");
+            assert_eq!(out.band_nodata, vec![None], "dtype={dtype:?}");
+            let b0 = read_band_f64(&out, 0);
+            assert_eq!(b0[0], 0.0, "outside corner should be 0 for {dtype:?}");
+            assert_eq!(b0[7 * 10 + 5], 0.0, "inside data zero should be 0 for {dtype:?}");
+            assert_eq!(b0[3 * 10 + 5], 42.0, "inside value should be 42 for {dtype:?}");
+        }
+    }
+
+    /// Reference: GDAL 3.13.3 (`gdalwarp`). With explicit `dst_nodata` or `dst_alpha`, cells
+    /// outside a cutline on a no-nodata source are distinguishable from valid data zeros.
+    #[test]
+    fn cutline_no_nodata_explicit_dst_nodata_and_dst_alpha_distinguish_outside() {
+        let cutline = make_triangle_cutline();
+        for (dtype, full_alpha) in [(DataType::U8, 255.0), (DataType::I16, 32767.0), (DataType::F32, 255.0)] {
+            let src = make_no_nodata_cutline_source(dtype);
+
+            let o_nd = WarpOptions { cutline: Some(cutline.clone()), dst_nodata: Nodata::Values(vec![255.0]), ..Default::default() };
+            let out_nd = warp(&[&src], &o_nd).unwrap();
+            assert_eq!(out_nd.band_count(), 1, "dst_nodata dtype={dtype:?}");
+            assert!(out_nd.has_nodata, "dst_nodata dtype={dtype:?}");
+            assert_eq!(out_nd.band_nodata, vec![Some(255.0)], "dst_nodata dtype={dtype:?}");
+            let b0 = read_band_f64(&out_nd, 0);
+            assert_eq!(b0[0], 255.0, "outside corner should be dst_nodata for {dtype:?}");
+            assert_eq!(b0[7 * 10 + 5], 0.0, "inside data zero must stay 0 for {dtype:?}");
+            assert_eq!(b0[3 * 10 + 5], 42.0, "inside value should be 42 for {dtype:?}");
+
+            let o_a = WarpOptions { cutline: Some(cutline.clone()), dst_alpha: AlphaBand::Last, ..Default::default() };
+            let out_a = warp(&[&src], &o_a).unwrap();
+            assert_eq!(out_a.band_count(), 2, "dst_alpha dtype={dtype:?}");
+            let a = read_band_f64(&out_a, 1);
+            assert_eq!(a[0], 0.0, "outside corner alpha should be 0 for {dtype:?}");
+            assert_eq!(a[7 * 10 + 5], full_alpha, "inside data zero alpha should be opaque for {dtype:?}");
+            assert_eq!(a[3 * 10 + 5], full_alpha, "inside value alpha should be opaque for {dtype:?}");
+        }
+    }
+
+    #[test]
+    fn warp_lazy_cutline_reads_only_cutline_window() {
+        struct CountingSource {
+            inner: crate::LazyRaster,
+            bytes_read: usize,
+        }
+        impl WarpSource for CountingSource {
+            fn info(&mut self) -> Result<WarpSourceInfo> {
+                self.inner.info()
+            }
+            fn has_mask(&mut self) -> Result<bool> {
+                Ok(self.inner.has_mask())
+            }
+            fn read_mask(&mut self, window: crate::Window, overview: Option<usize>) -> Result<Option<Vec<u8>>> {
+                self.inner.read_mask(window, overview)
+            }
+            fn overview_geo_transform(&mut self, overview: usize) -> Option<[f64; 6]> {
+                self.inner.overview_geo_transform(overview)
+            }
+            fn read_window(&mut self, window: crate::Window, options: &crate::WindowOptions) -> Result<RasterDataset> {
+                let ds = self.inner.read_window(window, options)?;
+                self.bytes_read += ds.raster.cols * ds.raster.rows * ds.band_count() * ds.raster.data_type.size_bytes();
+                Ok(ds)
+            }
+        }
+
+        let (w, h) = (100usize, 100usize);
+        let values: Vec<u8> = (0..w * h).map(|i| ((i % 250) + 1) as u8).collect();
+        let src = make_byte_dataset(w, h, [0.0, 1.0, 0.0, 100.0, 0.0, -1.0], 4326, &[&values], &["Gray"]);
+        let cutline = Cutline { polygons: vec![vec![vec![(20.0, 60.0), (40.0, 60.0), (30.0, 80.0), (20.0, 60.0)]]], srs: None };
+        let full_level_bytes = w * h;
+
+        for all_touched in [false, true] {
+            let o = WarpOptions {
+                cutline: Some(cutline.clone()),
+                crop_to_cutline: true,
+                cutline_all_touched: all_touched,
+                ..Default::default()
+            };
+            let expected = warp(&[&src], &o).unwrap();
+            let mut counting = CountingSource { inner: crate::LazyRaster::from(src.clone()), bytes_read: 0 };
+            let actual = warp_sources(&mut [&mut counting], &o).unwrap();
+            assert!(
+                counting.bytes_read < full_level_bytes,
+                "all_touched={all_touched}: fetched {} bytes, expected strictly less than full level {full_level_bytes}",
+                counting.bytes_read
+            );
+            assert_eq!(actual.raster.cols, expected.raster.cols, "all_touched={all_touched}");
+            assert_eq!(actual.raster.rows, expected.raster.rows, "all_touched={all_touched}");
+            assert_eq!(actual.geo_transform(), expected.geo_transform(), "all_touched={all_touched}");
+            assert_eq!(actual.raster.data.to_f64_vec(), expected.raster.data.to_f64_vec(), "all_touched={all_touched}");
+        }
+    }
+
+    /// Reference: GDAL 3.13.3 cross-CRS cutline envelope calculation. With a sparse EPSG:4326
+    /// rectangle projected into EPSG:5070, the envelope must capture the curved parallel excursion
+    /// beyond the transformed corner coordinates.
+    #[test]
+    fn sparse_cross_crs_cutline_extent_captures_curved_edge() {
+        let src_srs = SpatialRef::from_epsg(5070).unwrap();
+        let cut_srs = SpatialRef::from_epsg(4326).unwrap();
+        let to_src = Transformer::new(&cut_srs, &src_srs).unwrap();
+        let corners = [(-112.0, 35.0), (-80.0, 35.0), (-80.0, 45.0), (-112.0, 45.0)];
+        let corner_min_y = corners.iter().map(|&(x, y)| to_src.transform(x, y).unwrap().1).fold(f64::INFINITY, f64::min);
+        let gt = [-2_000_000.0, 10_000.0, 0.0, 3_000_000.0, 0.0, -10_000.0];
+        let src = make_byte_dataset(400, 300, gt, 5070, &[&vec![1u8; 400 * 300]], &["Gray"]);
+        let s = Source {
+            ds: &src,
+            grid: Grid { width: 400, height: 300, geo_transform: gt },
+            srs: src_srs.clone(),
+            transform_options: TransformOptions::default(),
+            gcp: None,
+            pixel_scale: (1.0, 1.0),
+            sum_scale: 1.0,
+        };
+        let cutline = Cutline { polygons: vec![vec![corners.into_iter().chain([corners[0]]).collect()]], srs: Some(cut_srs) };
+
+        let (_x0, y0, _x1, _y1) = cutline_extent(&cutline, &s, &src_srs, true).unwrap();
+        assert!(y0 < corner_min_y - 10_000.0, "expected curved southern edge below corners: y0={y0}, corner_min_y={corner_min_y}");
+    }
+
+    #[test]
+    fn warp_lazy_cutline_with_mask_and_multi_chunk_matches_warp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("masked.tif");
+        let (w, h) = (64usize, 64usize);
+        let values: Vec<u8> = (0..w * h).map(|i| ((i % 250) + 1) as u8).collect();
+        let mut mask = vec![255u8; w * h];
+        // Mask out a vertical strip crossing the cutline so both dataset mask and cutline apply.
+        for r in 0..h {
+            for c in 24..32 {
+                mask[r * w + c] = 0;
+            }
+        }
+        let src = make_byte_dataset(w, h, [0.0, 1.0, 0.0, h as f64, 0.0, -1.0], 4326, &[&values], &["Gray"]);
+        let write_opts = crate::RasterWriteOptions { mask: Some(mask.clone()), ..Default::default() };
+        crate::write_raster_dataset(&src, path.to_str().unwrap(), &write_opts).unwrap();
+
+        let cutline = Cutline { polygons: vec![vec![vec![(12.0, 12.0), (52.0, 12.0), (32.0, 52.0), (12.0, 12.0)]]], srs: None };
+        let bool_mask: Vec<bool> = mask.iter().map(|&v| v != 0).collect();
+
+        for all_touched in [false, true] {
+            let o = WarpOptions {
+                cutline: Some(cutline.clone()),
+                crop_to_cutline: true,
+                cutline_all_touched: all_touched,
+                dst_alpha: AlphaBand::Last,
+                memory_limit: 2048.0,
+                ..Default::default()
+            };
+            let p = Plan::new(&[&src], &o).unwrap();
+            let expected = warp_data_masked(&p, &[&src], &o, None, p.out_type, &[Some(bool_mask.clone())], None).unwrap();
+            let mut lazy = crate::open_raster_lazy(path.to_str().unwrap()).unwrap();
+            assert!(lazy.has_mask());
+            let actual = warp_lazy(&mut lazy, &o).unwrap();
+            assert_eq!(actual.raster.cols, expected.raster.cols, "all_touched={all_touched}");
+            assert_eq!(actual.raster.rows, expected.raster.rows, "all_touched={all_touched}");
+            assert_eq!(actual.geo_transform(), expected.geo_transform(), "all_touched={all_touched}");
+            assert_eq!(actual.raster.data.to_f64_vec(), expected.raster.data.to_f64_vec(), "all_touched={all_touched}");
+        }
+    }
+
+    #[test]
+    fn densify_ring_to_src_warns_on_out_of_domain_interior_and_respects_budget() {
+        // Orthographic projection centered at (180, 0): both (-170, 0) and (170, 0) are within 10 deg
+        // of the center (visible), while the linear midpoint in EPSG:4326 is (0, 0) on the far side.
+        let cut_srs = SpatialRef::from_epsg(4326).unwrap();
+        let src_srs = SpatialRef::parse("+proj=ortho +lat_0=0 +lon_0=180 +R=6371000 +units=m +no_defs").unwrap();
+        let to_src = Transformer::new(&cut_srs, &src_srs).unwrap();
+        let inv_gt = invert_gt(&[-2_000_000.0, 10_000.0, 0.0, 2_000_000.0, 0.0, -10_000.0]).unwrap();
+        let ring = vec![(-170.0, 0.0), (170.0, 0.0), (170.0, 5.0), (-170.0, 0.0)];
+
+        let (densified, warnings) = crate::warnings::capture(|| densify_ring_to_src(&ring, &to_src, &inv_gt, 1).unwrap());
+        assert!(
+            warnings.iter().any(|w| w.contains("skipped") && w.contains("source projection domain")),
+            "expected warning for skipped interior points, got: {warnings:?}"
+        );
+        assert!(densified.len() >= ring.len(), "endpoints must be preserved");
+
+        // Budget check: a 200-edge ring whose edges each span > 1000 source pixels stays within
+        // MAX_CUTLINE_RING_POINTS and distributes subdivisions across all edges.
+        let src_5070 = SpatialRef::from_epsg(5070).unwrap();
+        let to_5070 = Transformer::new(&cut_srs, &src_5070).unwrap();
+        let fine_inv = invert_gt(&[-2_000_000.0, 100.0, 0.0, 3_000_000.0, 0.0, -100.0]).unwrap();
+        let n_edges = 200usize;
+        let mut big_ring: Vec<(f64, f64)> = (0..n_edges)
+            .map(|i| {
+                let angle = 2.0 * std::f64::consts::PI * (i as f64) / (n_edges as f64);
+                (-96.0 + 10.0 * angle.cos(), 40.0 + 5.0 * angle.sin())
+            })
+            .collect();
+        big_ring.push(big_ring[0]);
+        let capped = densify_ring_to_src(&big_ring, &to_5070, &fine_inv, 1).unwrap();
+        assert!(capped.len() <= MAX_CUTLINE_RING_POINTS, "len {} exceeded cap {MAX_CUTLINE_RING_POINTS}", capped.len());
+        assert!(capped.len() > n_edges * 100, "expected substantial densification within budget, got {}", capped.len());
     }
 
     #[test]
