@@ -2068,7 +2068,13 @@ pub(crate) fn prj_wkt(layer: &Layer) -> Option<String> {
     // WKT 1 has none of these root keywords, and its definition is kept as it is.
     let root = wkt.trim_start().split(['[', '(']).next().unwrap_or_default().trim_end().to_ascii_uppercase();
     let wkt2 = ["PROJCRS", "PROJECTEDCRS", "GEOGCRS", "GEOGRAPHICCRS", "GEODCRS", "GEODETICCRS"].contains(&root.as_str());
-    wkt2.then(|| crate::crs::SpatialRef::from_layer(layer).to_wkt1_strict()).flatten().or(Some(wkt))
+    let crs = crate::crs::SpatialRef::from_layer(layer);
+    let Some(wkt1) = wkt2.then(|| crs.to_wkt1_strict()).flatten() else { return Some(wkt) };
+    // The conversion leaves the CRS unnamed.
+    match (wkt1.strip_prefix("PROJCS[\"unknown\""), crs.name()) {
+        (Some(body), Some(name)) if !name.contains(['"', '\0']) => Some(format!("PROJCS[\"{name}\"{body}")),
+        _ => Some(wkt1),
+    }
 }
 
 /// Writes a layer as a shapefile. Recognized vector or companion extensions become `.shp`;
