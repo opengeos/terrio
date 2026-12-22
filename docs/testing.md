@@ -1893,6 +1893,16 @@ thread. Choose a raster with enough chunks that its full reads span many small-r
 The timings include contention with the full reader and vary with the file, machine and cache
 state. The general `scripts/perf_matrix.py` threaded read cases compare the default path.
 
+Valgrind runs one thread at a time, so it cannot show a gain from threads. `bench-timed.yml` times
+those operations daily on main (07:00 UTC, 20 to 30 minutes): GeoTIFF and COG writes, Zarr reads
+over HTTP and conversions, warped VRT reads and warps, FlatGeobuf reads, and a time series of remote
+images read as one cube, each with terrio and GDAL 3.13.3 on the same runner, on every thread
+(`scripts/perf_matrix.py` cells). Each figure is terrio's time over GDAL's in the same run, which
+leaves out most of the runner's speed; `scripts/bench_timed.py` keeps every run in `timed.json` on
+`bench-data`, and the dashboard shows the latest ratios with their range over the runs. Over five
+runs on four CPU models most ratios moved by 3 to 21%, so they are shown and not checked: nothing
+here opens or updates an issue.
+
 ## Benchmark harness regressions
 
 ### CRS benchmark regressions (#266, #268)
