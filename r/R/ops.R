@@ -186,20 +186,12 @@ tr_warp <- function(
   if (!is.numeric(error_threshold) || length(error_threshold) != 1L || is.na(error_threshold)) {
     stop("`error_threshold` must be a single number.", call. = FALSE)
   }
-  if (!is.null(tile_size) && (length(tile_size) != 1L || is.na(tile_size))) {
-    stop("`tile_size` must be a single number or `NULL`.", call. = FALSE)
+  if (!is.null(tile_size) && (!is.numeric(tile_size) || length(tile_size) != 1L || !is.finite(tile_size) || tile_size <= 0 || tile_size != floor(tile_size))) {
+    stop("`tile_size` must be a positive integer or `NULL`.", call. = FALSE)
   }
-  if (is.null(options)) {
-    keys <- character(0)
-    vals <- character(0)
-  } else {
-    keys <- names(options)
-    if (length(options) > 0L && (is.null(keys) || anyNA(keys) || any(!nzchar(keys)))) {
-      stop("`options` must be a named list or named character vector.", call. = FALSE)
-    }
-    keys <- as.character(keys)
-    vals <- vapply(options, function(v) as.character(v)[1L], character(1), USE.NAMES = FALSE)
-  }
+  co <- .pack_write_options(options)
+  keys <- co$keys
+  vals <- co$vals
   cut_h <- if (is.null(cutline)) NULL else .vect_handle(if (inherits(cutline, "terrio_vect")) cutline else tr_vector(cutline))
   h <- .with_rast_io(x, function(rh) {
     tr_warp_impl(
@@ -356,8 +348,14 @@ tr_zonal_stats <- function(
   if (length(prefixes) != length(rasters)) {
     stop("give one prefix per raster, or omit prefixes", call. = FALSE)
   }
-  if (!is.null(decimal_places) && (!is.numeric(decimal_places) || length(decimal_places) != 1L || is.na(decimal_places) || decimal_places < 0)) {
+  if (anyNA(prefixes) || any(!nzchar(trimws(prefixes)))) {
+    stop("`prefixes` must be non-empty, non-missing strings.", call. = FALSE)
+  }
+  if (!is.null(decimal_places) && (!is.numeric(decimal_places) || length(decimal_places) != 1L || !is.finite(decimal_places) || decimal_places < 0 || decimal_places != floor(decimal_places))) {
     stop("`decimal_places` must be a non-negative integer.", call. = FALSE)
+  }
+  if (!is.numeric(weight_band) || length(weight_band) != 1L || !is.finite(weight_band) || weight_band < 1 || weight_band != floor(weight_band)) {
+    stop("`weight_band` must be an integer >= 1.", call. = FALSE)
   }
   plan <- TrZonalPlan$new()
   for (i in seq_along(rasters)) {
@@ -474,18 +472,13 @@ tr_dem <- function(
     if (length(v) != 1L || is.na(v)) stop(sprintf("`%s` must be a single numeric value or `NULL`.", name), call. = FALSE)
     as.double(v)
   }
-  str <- function(v) if (is.null(v)) "" else as.character(v)[1L]
-  if (is.null(options)) {
-    keys <- character(0)
-    vals <- character(0)
-  } else {
-    keys <- names(options)
-    if (length(options) > 0L && (is.null(keys) || anyNA(keys) || any(!nzchar(keys)))) {
-      stop("`options` must be a named list or named character vector.", call. = FALSE)
-    }
-    keys <- as.character(keys)
-    vals <- vapply(options, function(v) as.character(v)[1L], character(1), USE.NAMES = FALSE)
+  if (!is.null(tile_size) && (!is.numeric(tile_size) || length(tile_size) != 1L || !is.finite(tile_size) || tile_size <= 0 || tile_size != floor(tile_size))) {
+    stop("`tile_size` must be a positive integer or `NULL`.", call. = FALSE)
   }
+  str <- function(v) if (is.null(v)) "" else as.character(v)[1L]
+  co <- .pack_write_options(options)
+  keys <- co$keys
+  vals <- co$vals
   h <- .with_rast_io(x, function(rh) {
     tr_dem_impl(
       rh,
@@ -1058,4 +1051,18 @@ tr_sample <- function(
     stop(sprintf("`%s` must be a single non-missing character string.", arg), call. = FALSE)
   }
   v
+}
+
+.pack_write_options <- function(options) {
+  if (is.null(options)) {
+    return(list(keys = character(0), vals = character(0)))
+  }
+  keys <- names(options)
+  if (length(options) > 0L && (is.null(keys) || anyNA(keys) || any(!nzchar(keys)))) {
+    stop("`options` must be a named list or named character vector.", call. = FALSE)
+  }
+  list(
+    keys = as.character(keys),
+    vals = vapply(options, function(v) as.character(v)[1L], character(1), USE.NAMES = FALSE)
+  )
 }

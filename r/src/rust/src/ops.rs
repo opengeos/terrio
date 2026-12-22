@@ -29,7 +29,7 @@ use terrio::{
 
 use crate::adapter::{parse_srs_opt, to_err};
 use crate::rast::TrRast;
-use crate::vect::{TrVect, layer_attributes_to_owned_list, layer_attributes_to_sexp};
+use crate::vect::{TrVect, layer_attributes_to_owned_list};
 
 // Reproject, resample, clip, or align a raster (`terrio::ops::warp::warp_lazy`).
 #[savvy]
@@ -363,6 +363,9 @@ pub fn tr_dem_impl(
     let has_dst = !dst.is_empty();
     if !has_dst && !max_memory_mib.is_nan() {
         return invalid("`max_memory_mib` applies when `dst` is given");
+    }
+    if !has_dst && (!format.is_empty() || !compress.is_empty() || tile_size > 0 || bigtiff || !co_keys.is_empty()) {
+        return invalid("`format`, `compress`, `tile_size`, `bigtiff` and `options` apply when `dst` is given");
     }
     if format.eq_ignore_ascii_case("VRT") || dst.to_ascii_lowercase().ends_with(".vrt") {
         return invalid("a VRT output is not supported by `tr_dem()`");

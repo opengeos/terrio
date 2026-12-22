@@ -20,7 +20,7 @@ tr_zonal_stats(
 )
 }
 \arguments{
-\item{zones}{Polygon zones (\code{terrio_vect}, \code{sf}, \code{SpatVector}, or WKT/GeoJSON
+\item{zones}{Polygon zones (\code{terrio_vect}, \code{sf}, \code{SpatVector}, 'wk' vector, or WKT/GeoJSON
 string).}
 
 \item{rasters}{A \code{terrio_rast}, or a list of them.}
@@ -35,7 +35,9 @@ raster. \code{NULL} (default) is band 1.}
 \item{stats}{Character vector of statistics: \code{"count"}, \code{"min"}, \code{"max"},
 \code{"mean"}, \code{"sum"}, \code{"stddev"} (population), \code{"variance"}, \code{"cv"},
 \code{"median"}, \code{"quantile_P"} (P from 0 to 100), \code{"mode"}, \code{"minority"},
-\code{"variety"}, and with \code{weights}, \code{"weighted_mean"}, \code{"weighted_sum"} and
+\code{"variety"}, \code{"valid_fraction"} (the share of the zone covered by valid
+pixels), \code{"frac_V"} (the share of the zone equal to the value V, such as
+\code{"frac_41"}), and with \code{weights}, \code{"weighted_mean"}, \code{"weighted_sum"} and
 \code{"weighted_stddev"}. \code{NULL} (default) is count, min, max, mean, sum and
 stddev.}
 
