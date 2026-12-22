@@ -814,6 +814,16 @@ impl Transformer {
     pub fn transform(&self, x: f64, y: f64) -> Result<(f64, f64)> {
         self.inner.transform(x, y).map_err(Into::into)
     }
+    /// Transform an x/y coordinate pair, returning `Ok(None)` when the point is outside the
+    /// projection domain (`terrio_crs::Error::Crs`) while propagating strict policy errors
+    /// (`ONLY_BEST=YES`, `ALLOW_BALLPARK=NO`) and I/O errors.
+    pub(crate) fn transform_domain(&self, x: f64, y: f64) -> Result<Option<(f64, f64)>> {
+        match self.inner.transform(x, y) {
+            Ok(p) => Ok(Some(p)),
+            Err(terrio_crs::Error::Crs(_)) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
     /// Transform points in place, stopping at the first that fails (see
     /// [`terrio_crs::Transformer::transform_slice`]).
     pub fn transform_slice(&self, xy: &mut [(f64, f64)]) -> Result<()> {

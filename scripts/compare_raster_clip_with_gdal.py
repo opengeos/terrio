@@ -2,12 +2,13 @@
 
 Both programs clip the same inputs. For each case the output size, geotransform, CRS, band count, data type,
 nodata, mask flags and masks, and every pixel must be identical. Cases where both programs refuse are
-expected rejections. Two known differences are reported as "not compared" with their counted pixels:
-the all-touched mask on a polygon edge through pixel corners, and the dataset mask of a source clipped by a polygon: GDAL's warp ignores
-a dataset mask whenever a cutline is set (the hidden pixels keep their values and read as valid);
-terrio applies it as `terrio warp` does, so the differing pixels are checked to be empty in terrio. A bbox clip keeps the window's mask and is compared exactly.
-The sparse cross-CRS `warp` cutline comparison also reports a 1-row extent difference (`2160x2160` vs `2160x2161`) as "not compared",
-from the curved Albers `EPSG:5070 -> EPSG:4269` densified edge in `cutline_extent`.
+expected rejections. Three known differences are reported as "not compared":
+the all-touched mask on a polygon edge through pixel corners; the dataset mask of a source clipped by a
+polygon (GDAL's warp ignores a dataset mask whenever a cutline is set, leaving hidden pixels as valid, while
+terrio applies it as `terrio warp` does, so differing pixels are checked to be empty in terrio; a bbox clip
+keeps the window's mask and is compared exactly); and a 1-row extent difference (`2160x2160` vs `2160x2161`)
+on the sparse cross-CRS `warp` cutline comparison from the curved Albers `EPSG:5070 -> EPSG:4269` densified
+edge in `cutline_extent` (checked for identical metadata and overlapping pixels/masks).
 
 Inputs: usgs_dem.tif and TN_Counties.geojson from DATA, plus synthetic rasters and templates written to a
 temporary directory.
