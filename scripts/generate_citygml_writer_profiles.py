@@ -110,7 +110,8 @@ def generate(root, version):
         for owner, declared in groups(qname(node, node.get('type'))):
             if found := entries(declared):
                 names.append(f'V{version[0]}_{prefixes[owner[0]]}_{re.sub("(?<=[a-z])(?=[A-Z])", "_", owner[1])}'.upper())
-                assert shared.setdefault(names[-1], found) == found, names[-1]
+                if shared.setdefault(names[-1], found) != found:
+                    raise ValueError(f'{names[-1]} names two schema types with different properties')
         ancestors = []
         current = key
         while current in elements and current[0] in prefixes:
