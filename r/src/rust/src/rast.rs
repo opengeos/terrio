@@ -361,17 +361,17 @@ impl TrRast {
         }
         let ov = if overview >= 0 { Some(overview as usize) } else { None };
 
-        let all_names = self.descriptions()?;
-        let srs = self.srs()?;
-        let mut lazy = self.to_lazy_handle()?;
-        let total_bands = lazy.band_count();
-        let chosen_bands: Vec<usize> = if band_vec.is_empty() { (1..=total_bands).collect() } else { band_vec.clone() };
-        let chosen_names: Vec<String> = chosen_bands.iter().map(|&b1| all_names.get(b1 - 1).cloned().unwrap_or_default()).collect();
-
         if !unscale {
             let wopts = WindowOptions { bands: band_vec, overview: ov };
             return self.window(win, &wopts);
         }
+
+        let all_names = self.descriptions()?;
+        let srs = self.srs()?;
+        let mut lazy = self.to_lazy_handle()?;
+        let total_bands = lazy.band_count();
+        let chosen_bands: Vec<usize> = if band_vec.is_empty() { (1..=total_bands).collect() } else { band_vec };
+        let chosen_names: Vec<String> = chosen_bands.iter().map(|&b1| all_names.get(b1 - 1).cloned().unwrap_or_default()).collect();
 
         let fopts = FloatReadOptions { bands: chosen_bands.clone(), overview: ov, unscale: true };
         let vals = lazy.read_window_f64(win, &fopts).map_err(to_err)?;

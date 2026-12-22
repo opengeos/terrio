@@ -852,7 +852,10 @@ pub(crate) fn open_raster_whole(path: &str) -> Result<crate::LazyRaster> {
         // The whole read of a TIFF leaves its mask out: a second look at its header finds it.
         Some(copy) if tiff => match LazyRaster::open(copy.as_str()) {
             Ok(mut file) if file.has_mask() => {
-                if let Some(mask) = file.read_mask(crate::Window::full(file.width(), file.height()), None)? {
+                if let Some(mask) = file
+                    .read_mask(crate::Window::full(file.width(), file.height()), None)
+                    .map_err(|e| naming_resolved_dataset(e, path, &copy))?
+                {
                     raster.set_mask(mask)?;
                 }
                 Ok(raster)
