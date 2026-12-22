@@ -5,11 +5,12 @@
 //! (see `scripts/fetch_test_data.sh`). The tests reading public archives are ignored by default:
 //! run them with `cargo test -- --ignored`.
 
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use terrio::{Dataset, Window, WindowOptions};
+
+#[path = "common/serve.rs"]
+mod serve;
+use serve::serve;
 
 #[path = "common/test_data.rs"]
 mod test_data;
@@ -143,42 +144,6 @@ fn vector_archives_round_trip() {
     }
 }
 
-/// Serves `data` at `/x.pmtiles` on a local port, with range requests. Returns the URL and the
-/// counter of requests.
-fn serve(data: Vec<u8>) -> (String, Arc<AtomicU64>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/x.pmtiles", listener.local_addr().unwrap());
-    let count = Arc::new(AtomicU64::new(0));
-    let counter = count.clone();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { continue };
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut range = None;
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
-                    break;
-                }
-                if let Some(v) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
-                    let (a, b) = v.trim().split_once('-').unwrap();
-                    range = Some((a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()));
-                }
-            }
-            counter.fetch_add(1, Ordering::SeqCst);
-            let (a, b) = range.unwrap_or((0, data.len() - 1));
-            let b = b.min(data.len() - 1);
-            let head = format!(
-                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {a}-{b}/{}\r\nConnection: close\r\n\r\n",
-                b - a + 1,
-                data.len()
-            );
-            let _ = stream.write_all(&[head.into_bytes(), data[a..=b].to_vec()].concat());
-        }
-    });
-    (url, count)
-}
-
 #[test]
 fn remote_pmtiles_are_read_in_place() {
     // A larger raster, so that the archive is much larger than what a window needs.
@@ -207,7 +172,10 @@ fn remote_pmtiles_are_read_in_place() {
     let bytes = terrio::memory::write_raster_bytes(&ds, "big.pmtiles", &Default::default()).unwrap();
     let len = bytes.len() as u64;
     let mut local = terrio::memory::open_raster_lazy_bytes(bytes.clone(), "big.pmtiles").unwrap();
-    let (url, count) = serve(bytes);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("x.pmtiles"), bytes).unwrap();
+    let (base, count, _) = serve(dir.path().to_path_buf());
+    let url = format!("{base}/x.pmtiles");
     let before = terrio::http::fetch_stats();
     let mut remote = terrio::open_raster_lazy(&url).unwrap();
     assert_eq!((remote.width(), remote.height(), remote.overviews().len()), (2048, 2048, 3));
