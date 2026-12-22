@@ -61,7 +61,19 @@ pub(crate) fn compound_horizontal(wkt: &str) -> Option<&str> {
     if !(upper.starts_with("COMPD_CS[") || upper.starts_with("COMPOUNDCRS[")) {
         return None;
     }
-    let start = ["PROJCS[", "GEOGCS[", "PROJCRS[", "GEOGCRS[", "GEODCRS["].iter().filter_map(|k| wkt.to_ascii_uppercase().find(k)).min()?;
+    // By whole keywords: `BASEGEOGCRS[` is not `GEOGCRS[`.
+    let mut quoted = false;
+    let start = wkt
+        .char_indices()
+        .filter(|&(_, c)| {
+            quoted ^= c == '"';
+            c == '[' && !quoted
+        })
+        .find_map(|(open, _)| {
+            let head = wkt[..open].trim_end();
+            let at = head.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_').len();
+            ["PROJCS", "GEOGCS", "PROJCRS", "GEOGCRS", "GEODCRS"].iter().any(|k| head[at..].eq_ignore_ascii_case(k)).then_some(at)
+        })?;
     let (mut depth, mut quoted) = (0usize, false);
     for (i, c) in wkt[start..].char_indices() {
         match c {
@@ -151,6 +163,9 @@ mod tests {
         // A compound CRS without a code: its horizontal CRS's, never a parameter's or the vertical one's.
         assert_eq!(written(format!(r#"COMPOUNDCRS["c",{},{vertical}]"#, utm(0, own))), Some(32631));
         assert_eq!(written(format!(r#"COMPOUNDCRS["c",{},{vertical}]"#, utm(7, ""))), None);
+        // Nor its base CRS's (4326), when a space follows the keyword.
+        let spaced = utm(0, own).replace("PROJCRS[", "PROJCRS [");
+        assert_eq!(written(format!(r#"COMPOUNDCRS["c",{spaced},{vertical}]"#)), None);
     }
 
     #[test]
