@@ -451,10 +451,10 @@ rasters; `vector_filter` (with the `sql` parser), `rasterize` and `polygonize`; 
 options struct mirroring the command-line options.
 
 Other modules follow the matching sections of the [CLI reference](cli.md): `ops::{blend,
-compare, contour, coverage, coverage_clean, coverage_simplify, edit, fill_nodata, layer_algebra,
-lineref, overview, palette, pansharpen, pipeline, pixel_info, raster_clip, raster_retile,
-raster_tile, render, rpftoc, tile_index, topology, update, vector_clip, vector_geom, vector_grid,
-viewshed, xyz, zonal}`
+compare, contour, coverage, coverage_clean, coverage_simplify, edit, fill_nodata, interpolate_na,
+layer_algebra, lineref, overview, palette, pansharpen, pipeline, pixel_info, raster_clip,
+raster_retile, raster_tile, render, rpftoc, tile_index, topology, update, vector_clip, vector_geom,
+vector_grid, viewshed, xyz, zonal}`
 and the top-level `dataset_files`, `gpkg_maintenance`, `parquet_metadata`, `inspection`, `catalog`
 and `check`. `ops::render::{render_raster, render_vector}` draws a `LazyRaster` or vector
 `Layer`s into an RGBA `Image` (`width`, `height`, `rgba`, and `Image::to_png()` for PNG bytes)

@@ -385,6 +385,11 @@ enum Command {
     Sieve(cmd::sieve::Args),
     /// Fill raster holes by interpolation, as gdal_fillnodata.
     FillNodata(cmd::fill_nodata::Args),
+    /// Fill missing pixels from all the valid ones.
+    ///
+    /// Uses nearest, linear or cubic interpolation without a search distance (like rioxarray's
+    /// interpolate_na).
+    InterpolateNa(cmd::interpolate_na::Args),
     /// Apply band scales and offsets.
     ///
     /// Produces physical values (like gdal raster unscale).
@@ -667,6 +672,7 @@ fn run_on_this_thread(args: Vec<OsString>, terrio: Option<Vec<OsString>>, on_thr
         Command::UpdateRaster(a) => cmd::update::run(a),
         Command::Sieve(a) => cmd::sieve::run(a),
         Command::FillNodata(a) => cmd::fill_nodata::run(a),
+        Command::InterpolateNa(a) => cmd::interpolate_na::run(a),
         Command::Unscale(a) => cmd::pixel::unscale(a),
         Command::Blend(a) => cmd::pixel::blend(a),
         Command::NodataToAlpha(a) => cmd::pixel::nodata_to_alpha(a),

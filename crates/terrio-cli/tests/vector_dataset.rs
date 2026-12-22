@@ -164,3 +164,30 @@ fn nlt_none_drops_the_geometry() {
 
     assert!(fails(&["convert", "places.geojson", "bad.csv", "--nlt", "NOTHING"], d).contains("unknown geometry type"));
 }
+
+/// `terrio update` of a file reached through a link updates the link's target, leaves the link and
+/// keeps the file's permissions.
+#[test]
+#[cfg(unix)]
+fn update_keeps_links_and_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::write(d.join("changes.geojson"), PLACES.replace("\"n\":2", "\"n\":20")).unwrap();
+    std::fs::write(d.join("data.geojson"), PLACES).unwrap();
+    std::fs::set_permissions(d.join("data.geojson"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::os::unix::fs::symlink("data.geojson", d.join("link.geojson")).unwrap();
+    ok(&["update", "changes.geojson", "link.geojson", "--key", "n"], d);
+    assert!(std::fs::symlink_metadata(d.join("link.geojson")).unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::metadata(d.join("data.geojson")).unwrap().permissions().mode() & 0o777, 0o600);
+    // n = 20 matches nothing and is appended.
+    assert_eq!(layers(&d.join("data.geojson"))[0].features.len(), 4);
+    assert!(std::fs::read_to_string(d.join("data.geojson")).unwrap().contains("20"));
+    // The format comes from the name given, not from the target's: a link `.geojson` to a `.dat` file.
+    std::fs::write(d.join("target.dat"), PLACES).unwrap();
+    std::os::unix::fs::symlink("target.dat", d.join("odd.geojson")).unwrap();
+    ok(&["update", "changes.geojson", "odd.geojson", "--key", "n"], d);
+    assert!(std::fs::symlink_metadata(d.join("odd.geojson")).unwrap().file_type().is_symlink());
+    assert_eq!(layers(&d.join("odd.geojson"))[0].features.len(), 4);
+    assert!(std::fs::read_to_string(d.join("target.dat")).unwrap().contains("20"));
+}

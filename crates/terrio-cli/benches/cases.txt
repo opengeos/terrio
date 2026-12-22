@@ -20,6 +20,7 @@ rasterize rasterize --burn 1 --tr 30 30 {zones_fgb} {out}.tif
 proximity proximity --values 1 {classes} {out}.tif
 sieve sieve --st 50 {classes} {out}.tif
 fill_nodata fill-nodata {dem} {out}.tif
+interpolate_na interpolate-na --method linear {dem} {out}.tif
 contour contour -i 250 {dem} {out}.fgb
 overviews overviews -r average {fresh_dem} 2 4 8
 calc calc --input A={dem} --input B={int16} --calc A-B {out}.tif

@@ -555,7 +555,7 @@ impl TrVect {
     }
 }
 
-pub(crate) fn layer_attributes_to_sexp(l: &Layer, use_bit64: bool) -> savvy::Result<Sexp> {
+pub(crate) fn layer_attributes_to_owned_list(l: &Layer, use_bit64: bool) -> savvy::Result<OwnedListSexp> {
     let n_rows = l.features.len();
     let fields = l.schema.fields();
     let n_cols = fields.len();
@@ -678,7 +678,11 @@ pub(crate) fn layer_attributes_to_sexp(l: &Layer, use_bit64: bool) -> savvy::Res
             }
         }
     }
-    Ok(out.into())
+    Ok(out)
+}
+
+pub(crate) fn layer_attributes_to_sexp(l: &Layer, use_bit64: bool) -> savvy::Result<Sexp> {
+    Ok(layer_attributes_to_owned_list(l, use_bit64)?.into())
 }
 
 // Whether `text` is inline geometry (JSON or WKT, not an existing file), as core reads it.

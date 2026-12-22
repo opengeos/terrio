@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 //! GDAL 3.13.3 conformance geospatial operations (`warp`, `crop`, `project_xy`,
-//! `zonal`, `dem`, `contour`, `rasterize`).
+//! `zonal`, `dem`, `contour`, `rasterize`, `sample`).
 
 use savvy::{IntegerSexp, NotAvailableValue, OwnedListSexp, OwnedRealSexp, RealSexp, Sexp, StringSexp, savvy};
 use terrio::{
@@ -13,6 +13,7 @@ use terrio::{
         Resampling,
         contour::{ContourOptions, contour_lazy, parse_level},
         dem::{DemOptions, DemProduct, GradientAlg, Shading, TriAlg, dem},
+        pixel_info::{IncludeFields, PixelInfo, PixelInfoOptions, Position, PositionCrs, pixel_info, pixel_info_layer},
         raster_clip::{bbox_window, vector_bbox_window},
         rasterize::{Grid, MergeAlg, RasterizeOptions, rasterize, rasterize_on},
         warp::{Cutline, WarpOptions, warp_lazy},
@@ -22,7 +23,7 @@ use terrio::{
 
 use crate::adapter::{parse_srs_opt, to_err};
 use crate::rast::TrRast;
-use crate::vect::{TrVect, layer_attributes_to_sexp};
+use crate::vect::{TrVect, layer_attributes_to_owned_list, layer_attributes_to_sexp};
 
 // Reproject, resample, clip, or align a raster (`terrio::ops::warp::warp_lazy`).
 #[savvy]
@@ -446,4 +447,140 @@ pub fn tr_rasterize_impl(
         None => rasterize(layers, &opts).map_err(to_err)?,
     };
     Ok(TrRast::from_dataset(out))
+}
+
+fn sample_band_list(info: &PixelInfo, display_names: &[String], unscale: bool, missing: Option<&[bool]>) -> savvy::Result<OwnedListSexp> {
+    let n_rows = missing.map_or(info.locations.len(), <[bool]>::len);
+    let mut band_list = OwnedListSexp::new(info.bands.len(), true)?;
+    for (j, &b1) in info.bands.iter().enumerate() {
+        let fallback;
+        let col_name = match b1.checked_sub(1).and_then(|idx| display_names.get(idx)) {
+            Some(s) if !s.is_empty() => s.as_str(),
+            _ => {
+                fallback = format!("lyr.{b1}");
+                fallback.as_str()
+            }
+        };
+        let mut col = OwnedRealSexp::new(n_rows)?;
+        match missing {
+            None => {
+                for (i, loc) in info.locations.iter().enumerate() {
+                    let val = loc.bands.get(j).and_then(|bv| if unscale { bv.unscaled } else { bv.value });
+                    match val {
+                        Some(val) if !val.is_nan() => col.set_elt(i, val)?,
+                        _ => col.set_na(i)?,
+                    }
+                }
+            }
+            Some(missing) => {
+                let mut loc_idx = 0usize;
+                for (row, &is_na) in missing.iter().enumerate() {
+                    if is_na {
+                        col.set_na(row)?;
+                    } else {
+                        let val = info
+                            .locations
+                            .get(loc_idx)
+                            .and_then(|loc| loc.bands.get(j))
+                            .and_then(|bv| if unscale { bv.unscaled } else { bv.value });
+                        loc_idx += 1;
+                        match val {
+                            Some(val) if !val.is_nan() => col.set_elt(row, val)?,
+                            _ => col.set_na(row)?,
+                        }
+                    }
+                }
+            }
+        }
+        band_list.set_name_and_value(j, col_name, col)?;
+    }
+    Ok(band_list)
+}
+
+// Query raster pixel values at coordinate positions or vector geometries
+// (`terrio::ops::pixel_info::{pixel_info, pixel_info_layer}`).
+#[savvy]
+#[allow(clippy::too_many_arguments)]
+pub fn tr_sample_impl(
+    r: &TrRast,
+    x: RealSexp,
+    y: RealSexp,
+    position_crs: &str,
+    resampling: &str,
+    bands: IntegerSexp,
+    overview: i32,
+    unscale: bool,
+    bind: bool,
+    use_bit64: bool,
+    v: Option<&TrVect>,
+) -> savvy::Result<Sexp> {
+    let mut band_vec = Vec::with_capacity(bands.len());
+    for &b in bands.iter() {
+        if b.is_na() || b <= 0 {
+            return Err(savvy::Error::new("`bands` must contain 1-based integers >= 1"));
+        }
+        band_vec.push(b as usize);
+    }
+    let ov = if overview >= 0 {
+        Some(overview as usize)
+    } else if overview == -1 {
+        None
+    } else {
+        return Err(savvy::Error::new("`overview` must be >= 0"));
+    };
+    let resampling = Resampling::parse(resampling).map_err(to_err)?;
+    let pos_crs = if position_crs.trim().is_empty() { None } else { Some(PositionCrs::parse(position_crs).map_err(to_err)?) };
+    let opts = PixelInfoOptions {
+        bands: band_vec,
+        overview: ov,
+        position_crs: pos_crs,
+        resampling,
+        promote_pixel_value_to_z: false,
+        include_fields: if v.is_some() && bind { IncludeFields::All } else { IncludeFields::None },
+    };
+
+    let display_names = r.display_names()?;
+    let mut lazy = r.to_lazy_handle()?;
+
+    if let Some(vect) = v {
+        let info = pixel_info_layer(&mut lazy, vect.active_layer()?, &opts).map_err(to_err)?;
+        let band_list = sample_band_list(&info, &display_names, unscale, None)?;
+        let mut out = OwnedListSexp::new(if bind { 2 } else { 1 }, true)?;
+        out.set_name_and_value(0, "bands", band_list)?;
+        if bind {
+            let mut attr_layer = terrio::Layer::new("sample_attrs");
+            for f in &info.fields {
+                attr_layer.add_field(f.clone());
+            }
+            attr_layer.features = info
+                .locations
+                .into_iter()
+                .enumerate()
+                .map(|(i, loc)| terrio::Feature { fid: i as u64 + 1, geometry: None, attributes: loc.attributes })
+                .collect();
+            let attrs = layer_attributes_to_owned_list(&attr_layer, use_bit64)?;
+            out.set_name_and_value(1, "attrs", attrs)?;
+        }
+        return Ok(out.into());
+    }
+
+    if x.len() != y.len() {
+        return Err(savvy::Error::new("`x` and `y` must have equal length"));
+    }
+    let n_rows = x.len();
+    let mut missing = Vec::with_capacity(n_rows);
+    let mut positions = Vec::with_capacity(n_rows);
+    for (&xi, &yi) in x.iter().zip(y.iter()) {
+        if xi.is_na() || yi.is_na() || xi.is_nan() || yi.is_nan() {
+            missing.push(true);
+        } else {
+            missing.push(false);
+            positions.push(Position::new(xi, yi));
+        }
+    }
+    let info = pixel_info(&mut lazy, &positions, &opts).map_err(to_err)?;
+    let band_list = sample_band_list(&info, &display_names, unscale, Some(&missing))?;
+    let mut out = OwnedListSexp::new(1, true)?;
+    out.set_name_and_value(0, "bands", band_list)?;
+    Ok(out.into())
 }

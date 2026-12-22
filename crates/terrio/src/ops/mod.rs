@@ -65,6 +65,9 @@ pub mod geometry;
 #[cfg_attr(docsrs, doc(cfg(feature = "vector-ops")))]
 pub mod hull;
 #[cfg(feature = "vector-ops")]
+#[cfg_attr(docsrs, doc(cfg(feature = "vector-ops")))]
+pub mod interpolate_na;
+#[cfg(feature = "vector-ops")]
 pub(crate) mod jts_cdt;
 #[cfg(feature = "vector-ops")]
 pub(crate) mod jts_delaunay;

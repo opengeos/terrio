@@ -100,6 +100,7 @@ __all__ = [
     "lineref_subline",
     "sieve",
     "fill_nodata",
+    "interpolate_na",
     "compare",
     "pixel_info",
     "xyz",
@@ -208,6 +209,8 @@ __all__ = [
     "CogWriter",
     "ZarrWriter",
     "_panic_for_tests",
+    "_interpolate_na",
+    "_nearest_valid",
     "_redact_diagnostic_location",
     "usable_memory",
     "_set_http_retry_logger",
@@ -1131,6 +1134,7 @@ def pyogrio_read(
     layer: str | None = None,
     encoding: str | None = None,
     where: str | None = None,
+    summarize: bool = False,
 ) -> dict[str, Any]: ...
 def open_bytes(
     data: bytes | bytearray, filename: str, lazy: bool = False
@@ -1729,6 +1733,17 @@ def xyz(
     """Raster pixels as XYZ text, as ``gdal2xyz.py``: lines written to ``dst``, or the text."""
     ...
 
+def _nearest_valid(
+    valid: NDArray[np.bool_], x: NDArray[np.float64], y: NDArray[np.float64]
+) -> NDArray[np.int64]: ...
+def _interpolate_na(
+    values: NDArray[np.float64],
+    valid: NDArray[np.bool_],
+    x: NDArray[np.float64],
+    y: NDArray[np.float64],
+    method: str,
+    fill: float,
+) -> NDArray[np.float64]: ...
 def proximity(
     src: _RasterSource,
     dst: str | None = None,
@@ -1756,6 +1771,19 @@ def fill_nodata(
     max_distance: float = 100.0,
     interpolation: str = "inv_dist",
     smoothing_iterations: int = 0,
+    format: str | None = None,
+    compress: str | None = None,
+    tile_size: int | None = None,
+    bigtiff: bool = False,
+    options: dict[str, str] | None = None,
+) -> Raster: ...
+def interpolate_na(
+    src: _RasterSource | os.PathLike[str],
+    dst: str | None = None,
+    *,
+    band: int = 1,
+    mask: _RasterSource | os.PathLike[str] | None = None,
+    method: str = "nearest",
     format: str | None = None,
     compress: str | None = None,
     tile_size: int | None = None,

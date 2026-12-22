@@ -23,8 +23,8 @@ This package is experimental and its API may change before the first release.
 - Exchange vector layers via GeoArrow C Data Streams and Arrow IPC
   (`tr_to_arrow()`, `tr_from_arrow()`).
 - Reproject (`tr_warp()`, `tr_transform_points()`), crop and mask
-  (`tr_clip()`), zonal statistics (`tr_zonal_stats()`) and terrain products
-  (`tr_dem()`).
+  (`tr_clip()`), sample pixel values (`tr_sample()`), zonal statistics
+  (`tr_zonal_stats()`) and terrain products (`tr_dem()`).
 - Convert to and from `terra` and `sf` (`as_terra()`, `as_sf()`, `as_terrio()`).
 
 ## Installation

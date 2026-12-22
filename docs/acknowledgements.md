@@ -193,6 +193,8 @@ terrio's Python package borrows its shape from [rasterio](https://rasterio.readt
 [xarray](https://xarray.dev) and [rioxarray](https://corteva.github.io/rioxarray), so that code
 written for them carries over. `terrio.rio` follows rasterio's API and several of its algorithms
 (BSD-3-Clause, copyright Mapbox), and `terrio.xarray` is adapted from rioxarray (Apache-2.0).
+The cubic method of `interpolate_na` (`crates/terrio/src/ops/interpolate_na.rs`) is translated
+from [SciPy](https://scipy.org)'s Clough-Tocher interpolator (BSD-3-Clause).
 
 ## Pure-Rust codecs and format crates
 

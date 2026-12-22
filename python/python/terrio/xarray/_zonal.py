@@ -265,7 +265,8 @@ def _shapely() -> Any:
     except ImportError as e:
         raise ImportError(
             "zonal statistics of an array with more than its two spatial dimensions return the "
-            "zones' geometries as Shapely geometries: install shapely"
+            "zones' geometries as Shapely geometries: pip install 'terrio[zonal]' (or pip "
+            "install shapely)"
         ) from e
     return shapely
 
@@ -449,9 +450,9 @@ def _zone_boxes(zones: _terrio.Layer, transform: Sequence[float], crs: str | Non
             # Geocentric: `to_crs` takes the heights of the vertices, the reducer none.
             return np.array([[-np.inf, -np.inf, np.inf, np.inf]])
         zones = zones.to_crs(crs)  # its vertices, as the reducer does
-    shapely = _shapely()
-    bounds = shapely.bounds(shapely.from_wkb(zones.to_wkb()))
-    bounds = bounds[np.isfinite(bounds).all(axis=1)]  # not the empty ones
+    boxes = _terrio.wkb_bounds(zones.to_wkb(), warn_unclosed_ring=False)
+    bounds = np.array([b for b in boxes if b is not None], dtype="float64").reshape(-1, 4)
+    bounds = bounds[np.isfinite(bounds).all(axis=1)]
     inverse = ~Affine.from_gdal(*transform)
     xs, ys = bounds[:, [0, 0, 2, 2]], bounds[:, [1, 3, 1, 3]]  # corners: the grid may be rotated
     cols = inverse.a * xs + inverse.b * ys + inverse.c

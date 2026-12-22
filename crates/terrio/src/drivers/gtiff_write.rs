@@ -3646,7 +3646,7 @@ impl TiffRows {
             let part = if y == 0 && count == rows {
                 std::borrow::Cow::Borrowed(data)
             } else {
-                std::borrow::Cow::Owned(slice_rows(data, rows, y..y + count, self.cols, self.bands))
+                std::borrow::Cow::Owned(data.band_rows(rows, y..y + count, self.cols, self.bands))
             };
             self.append_block_rows(&part, count, mask.map(|m| &m[y * self.cols..(y + count) * self.cols]))?;
             y += count;
@@ -4316,7 +4316,7 @@ impl TiffRows {
         let data_type = self.data_type;
         let empty = || RasterData::new_filled(data_type, 0, 0.0);
         let all = if old > 0 {
-            let joined = append_rows(&self.pending, old, 0, data, rows, cols, bands)?;
+            let joined = RasterData::join_band_rows(&self.pending, old, 0..old, data, rows, cols, bands)?;
             // Freed once copied.
             self.pending = empty();
             std::borrow::Cow::Owned(joined)
@@ -4336,7 +4336,7 @@ impl TiffRows {
             self.flush_block_rows(&all, start)
         } else {
             // Freed before the rows left over are copied.
-            let slab = slice_rows(&all, total, 0..start, cols, bands);
+            let slab = all.band_rows(total, 0..start, cols, bands);
             self.flush_block_rows(&slab, start)
         };
         if let Err(e) = written {
@@ -4350,7 +4350,7 @@ impl TiffRows {
         self.pending = match start {
             0 => all.into_owned(),
             _ if start == total => empty(),
-            _ => slice_rows(&all, total, start..total, cols, bands),
+            _ => all.band_rows(total, start..total, cols, bands),
         };
         if self.mask.is_some() {
             self.pending_mask.drain(..start * cols);
@@ -4511,22 +4511,11 @@ impl FillChunkCache {
     }
 }
 
-/// Rows `range` of band-major `data`, which holds `total` rows of `bands` bands of `cols` columns.
-fn slice_rows(data: &RasterData, total: usize, range: std::ops::Range<usize>, cols: usize, bands: usize) -> RasterData {
-    map_data!(data, v => {
-        let mut out = Vec::with_capacity(range.len() * cols * bands);
-        for b in 0..bands {
-            out.extend_from_slice(&v[(b * total + range.start) * cols..(b * total + range.end) * cols]);
-        }
-        out
-    })
-}
-
 /// Refuses, before its file is created, a row writer ([`TiffRows`], [`CogWriter`]) of a raster
 /// whose rows it would hold cannot fit in the memory the process can use
 /// ([`crate::dataset::fallible::check_usable`]): it keeps the rows of a row of its blocks
 /// (`block_rows` rows, or the raster's rows when it has fewer) of every band until the row is
-/// complete, and holds them twice while a strip is appended to them ([`append_rows`] copies them
+/// complete, and holds them twice while a strip is appended to them ([`RasterData::join_band_rows`] copies them
 /// with the strip into a new buffer). A raster of a few rows and thousands of bands written as a
 /// COG, whose 512-row tiles hold every band, is held whole.
 fn check_rows_held(r: &Raster, block_rows: usize) -> Result<()> {
@@ -4541,35 +4530,6 @@ fn check_rows_held(r: &Raster, block_rows: usize) -> Result<()> {
     })
     .map(|_| ())
     .map_err(Error::ResourceLimit)
-}
-
-/// The rows of `a` (`a_rows` rows) from `a_from` on, followed by the `b_rows` rows of `b`, band
-/// after band.
-fn append_rows(
-    a: &RasterData,
-    a_rows: usize,
-    a_from: usize,
-    b: &RasterData,
-    b_rows: usize,
-    cols: usize,
-    bands: usize,
-) -> Result<RasterData> {
-    macro_rules! join {
-        ($($v:ident),*) => {
-            match (a, b) {
-                $((RasterData::$v(a), RasterData::$v(b)) => {
-                    let mut out = Vec::with_capacity(cols * (a_rows - a_from + b_rows) * bands);
-                    for band in 0..bands {
-                        out.extend_from_slice(&a[(band * a_rows + a_from) * cols..(band + 1) * cols * a_rows]);
-                        out.extend_from_slice(&b[band * cols * b_rows..(band + 1) * cols * b_rows]);
-                    }
-                    Ok(RasterData::$v(out))
-                })*
-                _ => Err(Error::InvalidArgument("the rows are not of the raster's data type".into())),
-            }
-        };
-    }
-    join!(U8, I8, U16, I16, U32, I32, U64, I64, F32, F64)
 }
 
 /// Where a COG level's compressed chunks (with their leaders and trailers) wait until the file is
@@ -5207,7 +5167,11 @@ impl CogWriter {
             let bd = &mut self.builds[b];
             // The rows held that later blocks read, then the new ones (every row held, except those a block row computed in place dropped).
             let live = bd.buf_rows - bd.spent;
-            let appended = if live == 0 { data.clone() } else { append_rows(&bd.buf, bd.buf_rows, bd.spent, &data, rows, cols, bands)? };
+            let appended = if live == 0 {
+                data.clone()
+            } else {
+                RasterData::join_band_rows(&bd.buf, bd.buf_rows, bd.spent..bd.buf_rows, &data, rows, cols, bands)?
+            };
             bd.buf = std::sync::Arc::new(appended);
             if let Some(mask) = &mask {
                 let RasterData::U8(held) = &*bd.mask else { unreachable!("a Byte mask") };
@@ -5272,7 +5236,7 @@ impl CogWriter {
                     bd.spent = keep - bd.buf_row0;
                 } else if keep > bd.buf_row0 {
                     let drop = keep - bd.buf_row0;
-                    bd.buf = std::sync::Arc::new(slice_rows(&bd.buf, bd.buf_rows, drop..bd.buf_rows, cols, bands));
+                    bd.buf = std::sync::Arc::new(bd.buf.band_rows(bd.buf_rows, drop..bd.buf_rows, cols, bands));
                     bd.buf_rows -= drop;
                     bd.buf_row0 = keep;
                 }
@@ -5291,7 +5255,7 @@ impl CogWriter {
         if l.pending_rows == 0 {
             l.pending = data;
         } else {
-            l.pending = append_rows(&l.pending, l.pending_rows, 0, &data, rows, cols, bands)?;
+            l.pending = RasterData::join_band_rows(&l.pending, l.pending_rows, 0..l.pending_rows, &data, rows, cols, bands)?;
         }
         l.pending_rows += rows;
         if let (Some(pending), Some(mask)) = (&mut l.mask, mask) {
@@ -5307,7 +5271,7 @@ impl CogWriter {
             let (slab, rest) = if ready == total {
                 (std::mem::replace(&mut l.pending, RasterData::new_filled(self.data_type, 0, 0.0)), None)
             } else {
-                (slice_rows(&l.pending, total, 0..ready, cols, bands), Some(slice_rows(&l.pending, total, ready..total, cols, bands)))
+                (l.pending.band_rows(total, 0..ready, cols, bands), Some(l.pending.band_rows(total, ready..total, cols, bands)))
             };
             if let Some(rest) = rest {
                 l.pending = rest;
@@ -6789,22 +6753,22 @@ mod tests {
         let path = dir.path().join("failed.tif");
         let options = crate::RasterWriteOptions { creation_options: vec![("BLOCKYSIZE".into(), "16".into())], ..Default::default() };
         let mut w = TiffRows::create(path.to_str().unwrap(), &header, &options, None).unwrap();
-        w.write_rows(&slice_rows(&raster.data, 35, 0..10, 65, 1), 10, None).unwrap();
+        w.write_rows(&raster.data.band_rows(35, 0..10, 65, 1), 10, None).unwrap();
         // Past what a classic TIFF addresses: the block row is refused once written.
         let pos = std::mem::replace(&mut w.pos, u64::from(u32::MAX));
-        assert!(w.write_rows(&slice_rows(&raster.data, 35, 10..20, 65, 1), 10, None).is_err());
+        assert!(w.write_rows(&raster.data.band_rows(35, 10..20, 65, 1), 10, None).is_err());
         assert_eq!((w.rows_written(), w.pending_rows, w.pending.len()), (16, 16, 65 * 16));
         // Within the limit again, the writer still refuses: the file may hold part of the row.
         w.pos = pos;
-        assert!(w.write_rows(&slice_rows(&raster.data, 35, 20..35, 65, 1), 15, None).is_err());
+        assert!(w.write_rows(&raster.data.band_rows(35, 20..35, 65, 1), 15, None).is_err());
         assert_eq!(w.rows_written(), 16);
         drop(w);
         // A later flush fails with the rows of the caller slab it holds: all of them here, 19 rows
         // of 65 bytes in a flush of 16 MiB.
         let mut w = TiffRows::create(path.to_str().unwrap(), &header, &options, None).unwrap();
-        w.write_rows(&slice_rows(&raster.data, 35, 0..16, 65, 1), 16, None).unwrap();
+        w.write_rows(&raster.data.band_rows(35, 0..16, 65, 1), 16, None).unwrap();
         w.pos = u64::from(u32::MAX);
-        assert!(w.write_rows(&slice_rows(&raster.data, 35, 16..35, 65, 1), 19, None).is_err());
+        assert!(w.write_rows(&raster.data.band_rows(35, 16..35, 65, 1), 19, None).is_err());
         // A flush of several block rows takes the slab whole; with one thread it is a block row.
         assert_eq!(w.rows_written(), if crate::par::threads() > 1 { 35 } else { 32 });
         assert!(w.finish().is_err());
@@ -6858,7 +6822,7 @@ mod tests {
             let write = |per_call: usize| {
                 let mut w = TiffRows::create(path.to_str().unwrap(), &header, &options, None).unwrap();
                 for y in (0..rows).step_by(per_call) {
-                    w.write_rows(&slice_rows(&data, rows, y..y + per_call, cols, 1), per_call, None).unwrap();
+                    w.write_rows(&data.band_rows(rows, y..y + per_call, cols, 1), per_call, None).unwrap();
                 }
                 w.finish().unwrap();
                 std::fs::read(&path).unwrap()
@@ -6906,7 +6870,7 @@ mod tests {
                     let mut w = TiffRows::create(path.to_str().unwrap(), &header, &options, None).unwrap();
                     for y in (0..rows).step_by(per_call) {
                         let m = masked.then(|| &mask[y * cols..(y + per_call) * cols]);
-                        w.write_rows(&slice_rows(&data, rows, y..y + per_call, cols, bands), per_call, m).unwrap();
+                        w.write_rows(&data.band_rows(rows, y..y + per_call, cols, bands), per_call, m).unwrap();
                     }
                     w.finish().unwrap();
                     std::fs::read(&path).unwrap()
@@ -7056,12 +7020,12 @@ mod tests {
             let path = dir.path().join("typed.tif");
             let mut writer = CogWriter::create(path.to_str().unwrap(), &raster, &opts).unwrap();
             assert!(matches!(writer.write_rows(RasterData::F32(vec![1.0; 65]), 1), Err(Error::InvalidArgument(_))));
-            writer.write_rows(slice_rows(&raster.data, 35, 0..16, 65, 1), 16).unwrap();
+            writer.write_rows(raster.data.band_rows(35, 0..16, 65, 1), 16).unwrap();
             assert!(matches!(writer.write_rows(RasterData::F32(vec![1.0; 65]), 1), Err(Error::InvalidArgument(_))));
             assert!(matches!(writer.write_rows(RasterData::F32(Vec::new()), 0), Err(Error::InvalidArgument(_))));
             // More rows than the raster has left, however many.
             assert!(matches!(writer.write_rows(RasterData::U8(Vec::new()), usize::MAX), Err(Error::InvalidArgument(_))));
-            writer.write_rows(slice_rows(&raster.data, 35, 16..35, 65, 1), 19).unwrap();
+            writer.write_rows(raster.data.band_rows(35, 16..35, 65, 1), 19).unwrap();
             writer.finish().unwrap();
             assert_eq!(std::fs::read(path).unwrap(), encode(&raster, &opts).unwrap(), "{method:?}");
         }
@@ -7087,8 +7051,8 @@ mod tests {
         };
         let valid = vec![255u8; 65 * 35];
         let mut w = GeoTiffWriter::create(path.to_str().unwrap(), &header, &options).unwrap();
-        w.write_rows(&slice_rows(&raster.data, 35, 0..16, 65, 1), 16, Some(&valid[..65 * 16])).unwrap();
-        let rest = slice_rows(&raster.data, 35, 16..35, 65, 1);
+        w.write_rows(&raster.data.band_rows(35, 0..16, 65, 1), 16, Some(&valid[..65 * 16])).unwrap();
+        let rest = raster.data.band_rows(35, 16..35, 65, 1);
         let job = |holds| BlockRowJob { rows: 0, result: std::sync::mpsc::sync_channel(1).1, holds };
         let huge = std::sync::Arc::new(RasterData::U8(Vec::new()));
         {
@@ -7143,7 +7107,7 @@ mod tests {
         let path = dir.path().join("held.tif");
         let mut cog = CogWriter::create(path.to_str().unwrap(), &raster, &opts).unwrap();
         let give = |cog: &mut CogWriter, r: std::ops::Range<usize>| {
-            let values = slice_rows(&data, rows, r.clone(), cols, 1);
+            let values = data.band_rows(rows, r.clone(), cols, 1);
             cog.write_rows_masked(values, r.len(), Some(mask[r.start * cols..r.end * cols].to_vec())).unwrap();
         };
         // The source rows of the first overview's first two block rows.
@@ -7298,7 +7262,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("given.tif");
         let mut cog = CogWriter::create(path.to_str().unwrap(), &raster, &opts).unwrap();
-        let give = |r: std::ops::Range<usize>| (slice_rows(&raster.data, 35, r.clone(), 65, 1), mask[r.start * 65..r.end * 65].to_vec());
+        let give = |r: std::ops::Range<usize>| (raster.data.band_rows(35, r.clone(), 65, 1), mask[r.start * 65..r.end * 65].to_vec());
         let (rows, rows_mask) = give(0..16);
         cog.write_rows_masked(rows, 16, Some(rows_mask)).unwrap();
         let (values, masks) = (65 * 19, 65 * 19);
@@ -7630,7 +7594,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("past.tif");
         let mut w = GeoTiffWriter::create(path.to_str().unwrap(), &header, &options).unwrap();
-        w.write_rows(&slice_rows(&raster.data, 35, 0..16, 65, 1), 16, Some(&valid[..65 * 16])).unwrap();
+        w.write_rows(&raster.data.band_rows(35, 0..16, 65, 1), 16, Some(&valid[..65 * 16])).unwrap();
         let invalid = |r: Result<()>| matches!(r, Err(Error::InvalidArgument(_)));
         assert!(invalid(w.write_rows(&RasterData::U8(vec![7; 65 * 20]), 20, Some(&valid[..65 * 20]))));
         assert!(invalid(w.write_rows(&RasterData::U8(Vec::new()), usize::MAX, Some(&[]))));
@@ -7639,7 +7603,7 @@ mod tests {
             assert_eq!(c.get_mut().unwrap().call_bytes(0, 0, usize::MAX, true), None);
         }
         assert_eq!(w.rows_written(), 16);
-        w.write_rows(&slice_rows(&raster.data, 35, 16..35, 65, 1), 19, Some(&valid[65 * 16..])).unwrap();
+        w.write_rows(&raster.data.band_rows(35, 16..35, 65, 1), 19, Some(&valid[65 * 16..])).unwrap();
         w.finish().unwrap();
     }
 
@@ -7850,7 +7814,7 @@ mod tests {
                 let mut y = 0;
                 while y < rows {
                     let h = step.min(rows - y);
-                    w.write_rows(slice_rows(&data, rows, y..y + h, cols, bands), h).unwrap();
+                    w.write_rows(data.band_rows(rows, y..y + h, cols, bands), h).unwrap();
                     y += h;
                 }
                 w.finish().unwrap();
@@ -7893,14 +7857,14 @@ mod tests {
                     for step in [1, 37, rows] {
                         let path = dir.path().join("masked.tif");
                         let mut writer = CogWriter::create(path.to_str().unwrap(), &raster, &opts).unwrap();
-                        assert!(writer.write_rows_masked(slice_rows(&data, rows, 0..1, cols, bands), 1, None).is_err());
-                        assert!(writer.write_rows_masked(slice_rows(&data, rows, 0..1, cols, bands), 1, Some(vec![255])).is_err());
+                        assert!(writer.write_rows_masked(data.band_rows(rows, 0..1, cols, bands), 1, None).is_err());
+                        assert!(writer.write_rows_masked(data.band_rows(rows, 0..1, cols, bands), 1, Some(vec![255])).is_err());
                         assert_eq!(writer.rows_written(), 0);
                         for y in (0..rows).step_by(step) {
                             let end = (y + step).min(rows);
                             writer
                                 .write_rows_masked(
-                                    slice_rows(&data, rows, y..end, cols, bands),
+                                    data.band_rows(rows, y..end, cols, bands),
                                     end - y,
                                     Some(mask[y * cols..end * cols].to_vec()),
                                 )
@@ -9702,7 +9666,7 @@ following conditions:
                 let write = || {
                     let mut cog = CogWriter::create(path.to_str().unwrap(), &raster, &opts).unwrap();
                     for r in (0..rows).step_by(96).map(|y| y..(y + 96).min(rows)) {
-                        let values = slice_rows(&data, rows, r.clone(), cols, 1);
+                        let values = data.band_rows(rows, r.clone(), cols, 1);
                         let slab_mask = masked.then(|| mask[r.start * cols..r.end * cols].to_vec());
                         cog.write_rows_masked(values, r.len(), slab_mask).unwrap();
                     }
@@ -9749,7 +9713,7 @@ following conditions:
             let write = || -> Result<Vec<u8>> {
                 let mut cog = CogWriter::create(path.to_str().unwrap(), &raster, &opts)?;
                 for y in (0..rows).step_by(strip) {
-                    cog.write_rows(slice_rows(&data, rows, y..y + strip, cols, 1), strip)?;
+                    cog.write_rows(data.band_rows(rows, y..y + strip, cols, 1), strip)?;
                 }
                 cog.finish()?;
                 Ok(std::fs::read(&path).unwrap())
@@ -9802,7 +9766,7 @@ following conditions:
                 let write = || {
                     let mut cog = CogWriter::create(path.to_str().unwrap(), &raster, &opts).unwrap();
                     for r in (0..rows).step_by(160).map(|y| y..(y + 160).min(rows)) {
-                        cog.write_rows(slice_rows(&data, rows, r.clone(), cols, 2), r.len()).unwrap();
+                        cog.write_rows(data.band_rows(rows, r.clone(), cols, 2), r.len()).unwrap();
                     }
                     cog.finish().unwrap();
                     std::fs::read(&path).unwrap()
@@ -9839,7 +9803,7 @@ following conditions:
             let write = || {
                 let mut cog = CogWriter::create(out.to_str().unwrap(), &raster, &opts).unwrap();
                 for r in (0..rows).step_by(256).map(|y| y..(y + 256).min(rows)) {
-                    cog.write_rows(slice_rows(&data, rows, r.clone(), cols, 1), r.len()).unwrap();
+                    cog.write_rows(data.band_rows(rows, r.clone(), cols, 1), r.len()).unwrap();
                 }
                 cog.finish().unwrap();
                 std::fs::read(&out).unwrap()
@@ -9881,7 +9845,7 @@ following conditions:
             let write = |mixed: bool| {
                 let mut cog = CogWriter::create(path.to_str().unwrap(), &raster, &opts).unwrap();
                 for (k, r) in (0..rows).step_by(64).map(|y| y..y + 64).enumerate() {
-                    let values = slice_rows(&data, rows, r.clone(), cols, 1);
+                    let values = data.band_rows(rows, r.clone(), cols, 1);
                     let mask = Some(mask[r.start * cols..r.end * cols].to_vec());
                     if mixed && k % 2 == 1 {
                         crate::with_thread_limit(1, || cog.write_rows_masked(values, 64, mask)).unwrap();
@@ -10072,7 +10036,7 @@ following conditions:
         let whole = encode(&raster, &opts).unwrap();
         let path = dir.path().join("masked.tif");
         let mut writer = CogWriter::create(path.to_str().unwrap(), &raster, &opts).unwrap();
-        writer.write_rows_masked(slice_rows(&data, rows, 0..rows, cols, 1), rows, Some(mask)).unwrap();
+        writer.write_rows_masked(data.band_rows(rows, 0..rows, cols, 1), rows, Some(mask)).unwrap();
         writer.finish().unwrap();
         assert_eq!(std::fs::read(path).unwrap(), whole);
     }
@@ -10398,7 +10362,7 @@ following conditions:
             let mut writer = CogWriter::create(path.to_str().unwrap(), &raster, &opts).unwrap();
             for y in (0..rows).step_by(step) {
                 let h = step.min(rows - y);
-                writer.write_rows(slice_rows(&raster.data, rows, y..y + h, cols, bands), h).unwrap();
+                writer.write_rows(raster.data.band_rows(rows, y..y + h, cols, bands), h).unwrap();
             }
             writer.finish().unwrap();
             assert!(std::fs::read(path).unwrap() == whole, "{data_type:?}, {bands} bands, rows by {step}");
@@ -10581,7 +10545,7 @@ following conditions:
             let path = dir.path().join("uint64.tif");
             let mut writer = CogWriter::create(path.to_str().unwrap(), &raster, &opts).unwrap();
             for y in 0..35 {
-                writer.write_rows(slice_rows(&raster.data, 35, y..y + 1, 65, 1), 1).unwrap();
+                writer.write_rows(raster.data.band_rows(35, y..y + 1, 65, 1), 1).unwrap();
             }
             writer.finish().unwrap();
             assert_eq!(std::fs::read(path).unwrap(), whole, "{method}");
@@ -10618,7 +10582,7 @@ following conditions:
             let mut writer = CogWriter::create(path.to_str().unwrap(), &raster, &opts).unwrap();
             for y in (0..rows).step_by(step) {
                 let h = step.min(rows - y);
-                writer.write_rows(slice_rows(&raster.data, rows, y..y + h, cols, 1), h).unwrap();
+                writer.write_rows(raster.data.band_rows(rows, y..y + h, cols, 1), h).unwrap();
             }
             writer.finish().unwrap();
             let mut lazy = crate::LazyRaster::from_tiff_bytes(std::fs::read(path).unwrap()).unwrap().unwrap();

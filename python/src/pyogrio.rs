@@ -27,9 +27,13 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 /// feature, without M values, None for no geometry; None when `read_geometry` is false), `fids`,
 /// and `geometry_type`: the layer geometry type GDAL's GeoJSON drivers declare for a GeoJSON or
 /// GeoJSONSeq layer (as pyogrio names it), None for other drivers.
+///
+/// With `summarize`, `wkb` is None, `geometry_type` is that of the features where the driver
+/// declares none (None without geometries), and `total_bounds` holds the bounds of all the
+/// geometries (None without geometries, NaNs without coordinates).
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (path, skip_features=0, max_features=None, read_geometry=true, layer=None, encoding=None, r#where=None))]
+#[pyo3(signature = (path, skip_features=0, max_features=None, read_geometry=true, layer=None, encoding=None, r#where=None, summarize=false))]
 fn pyogrio_read<'py>(
     py: Python<'py>,
     path: &str,
@@ -39,6 +43,7 @@ fn pyogrio_read<'py>(
     layer: Option<String>,
     encoding: Option<String>,
     r#where: Option<String>,
+    summarize: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     // The range is read by the driver: the Shapefile driver decodes only those records. A named
     // layer is the only one read, and the range is that layer's. With a filter, the range is that
@@ -111,7 +116,13 @@ fn pyogrio_read<'py>(
     out.set_item("layer", &layer.name)?;
     out.set_item("layers", names)?;
     out.set_item("feature_count", total)?;
-    out.set_item("geometry_type", geometry_type)?;
+    if summarize {
+        let (types, bounds) = py.detach_value(|| summary(layer.features.iter().filter_map(|f| f.geometry.as_ref())))?;
+        out.set_item("geometry_type", geometry_type.or(types))?;
+        out.set_item("total_bounds", bounds)?;
+    } else {
+        out.set_item("geometry_type", geometry_type)?;
+    }
     let fields: Vec<(String, &str, usize, usize)> =
         layer.schema.fields().iter().map(|f| (f.name.clone(), f.field_type.as_str(), f.width, f.precision)).collect();
     out.set_item("fields", fields)?;
@@ -122,7 +133,7 @@ fn pyogrio_read<'py>(
         columns.append(PyList::new(py, values)?)?;
     }
     out.set_item("columns", columns)?;
-    if read_geometry {
+    if read_geometry && !summarize {
         let wkb: Vec<Bound<'py, PyAny>> = layer
             .features
             .iter()
@@ -142,6 +153,43 @@ fn pyogrio_read<'py>(
     // OGR FIDs are signed: a GeoPackage rowid of -1 is -1, not u64::MAX.
     out.set_item("fids", layer.features.iter().map(terrio::signed_fid).collect::<Vec<i64>>())?;
     Ok(out)
+}
+
+/// `(min_x, min_y, max_x, max_y)`.
+type Bounds = (f64, f64, f64, f64);
+
+/// The type of geometries, as pyogrio names a layer's (`"Unknown"` for several types, with `" Z"`
+/// when one has heights), and their bounds: both None without geometries.
+///
+/// Curves have the type of the linear geometries they are read as.
+fn summary<'a>(geometries: impl Iterator<Item = &'a Geometry>) -> (Option<String>, Option<Bounds>) {
+    let (mut name, mut has_z) = (None, false);
+    let (mut min, mut max) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    for g in geometries {
+        let this = match g {
+            Geometry::Point(_) => "Point",
+            Geometry::LineString(_) | Geometry::CircularString(_) | Geometry::CompoundCurve(_) => "LineString",
+            Geometry::Polygon { .. } | Geometry::CurvePolygon { .. } => "Polygon",
+            Geometry::MultiPoint(_) => "MultiPoint",
+            Geometry::MultiLineString(_) | Geometry::MultiCurve(_) => "MultiLineString",
+            Geometry::MultiPolygon(_) | Geometry::MultiSurface(_) => "MultiPolygon",
+            Geometry::GeometryCollection(_) => "GeometryCollection",
+        };
+        name = Some(if name.is_none_or(|n| n == this) { this } else { "Unknown" });
+        has_z = has_z || terrio::vector::geometry_has_z(g);
+        if let Some(b) = g.bbox() {
+            min = [min[0].min(b.min_x), min[1].min(b.min_y)];
+            max = [max[0].max(b.max_x), max[1].max(b.max_y)];
+        }
+    }
+    for (min, max) in min.iter_mut().zip(&mut max) {
+        if *min > *max {
+            (*min, *max) = (f64::NAN, f64::NAN);
+        }
+    }
+    let name = name.map(|n| if has_z { format!("{n} Z") } else { n.to_string() });
+    let bounds = name.is_some().then_some((min[0], min[1], max[0], max[1]));
+    (name, bounds)
 }
 
 /// ISO WKB, little endian, as GDAL exports geometries to pyogrio: Z kept, M dropped (pyogrio
