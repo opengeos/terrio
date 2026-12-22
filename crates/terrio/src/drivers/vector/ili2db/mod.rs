@@ -400,7 +400,8 @@ fn class_table(
                 )));
             }
         };
-        let null = if mandatory { "NOT NULL" } else { "NULL" };
+        // The table of a class holds the objects of the classes above it, which have no value for this one.
+        let null = if mandatory && plan.descends(root, owner_at) { "NOT NULL" } else { "NULL" };
         declarations.push_str(&format!("\n  ,{column} {sql_type} {null}"));
         // The classes with a table that have the column: the declaring one and those below it.
         let tables_with = shared.iter().filter(|&&j| plan.descends(j, owner_at)).map(|&j| tables[j].clone()).collect();
@@ -879,6 +880,14 @@ mod tests {
              ,c1 TEXT(10) NULL\n  ,x BOOLEAN NULL\n)"
         );
         assert!(!sql("t_e").contains("T_Type"));
+        // A mandatory attribute of a class that has no table is null for the objects of the class above it, but not one of an abstract class.
+        let (other, _) = import(
+            "CLASS A (ABSTRACT) = a : MANDATORY TEXT; END A; CLASS B EXTENDS A = END B; CLASS C EXTENDS B = x : MANDATORY TEXT; END C;",
+        )
+        .unwrap();
+        let found = Db::new(other).unwrap().schema().unwrap();
+        let t_b = found.iter().find(|(_, n, ..)| n == "t_b").map(|r| r.4.clone()).unwrap();
+        assert!(t_b.ends_with(",a TEXT NOT NULL\n  ,x TEXT NULL\n)"), "{t_b}");
         let kinds: Vec<_> = rows(&bytes, "T_ILI2DB_TRAFO").into_iter().map(|r| format!("{:?}", r[2])).collect();
         assert_eq!(kinds.iter().filter(|k| k.contains("subClass")).count(), 1);
         assert_eq!(kinds.iter().filter(|k| k.contains("superClass")).count(), 2);
@@ -906,6 +915,13 @@ mod tests {
             ("CLASS A (ABSTRACT) = a : TEXT; END A;", "no concrete class extends"),
             ("CLASS B EXTENDS Z = b : TEXT; END B;", "outside its topic"),
             ("CLASS A = x : TEXT; END A; CLASS B EXTENDS A = x (EXTENDED) : TEXT; END B;", "extends another"),
+            ("CLASS A = x : TEXT; END A; CLASS B EXTENDS A = x : TEXT; END B;", "extends another"),
+            (
+                "CLASS A = x (TRANSIENT) : TEXT := \"a\"; END A; CLASS B EXTENDS A = x (EXTENDED, TRANSIENT) : TEXT := \"b\"; END B;",
+                "extends another",
+            ),
+            ("CLASS A (ABSTRACT) EXTENDS A = a : TEXT; END A; CLASS B = b : TEXT; END B;", "inheritance cycle"),
+            ("CLASS A EXTENDS B = a : TEXT; END A; CLASS B EXTENDS A = b : TEXT; END B; CLASS D = d : TEXT; END D;", "inheritance cycle"),
         ] {
             let e = import(topic).err().unwrap().to_string();
             assert!(e.contains(why), "{topic}: {e}");

@@ -61,6 +61,18 @@ impl Plan {
             };
             parents.push(parent);
         }
+        // A cycle would make the walks below go on forever, and nothing else on this path refuses one.
+        if (0..classes.len()).any(|i| std::iter::successors(Some(i), |&c| parents[c]).take(classes.len() + 1).count() > classes.len()) {
+            return Err(unsupported("an inheritance cycle"));
+        }
+        // An attribute that repeats one of a base class has to say it extends it, which is not written yet.
+        for (i, class) in classes.iter().enumerate() {
+            let above = std::iter::successors(parents[i], |&c| parents[c]).flat_map(|c| &classes[c].attributes);
+            let repeated = above.map(|a| &a.name).find(|n| class.attributes.iter().any(|a| a.name.eq_ignore_ascii_case(n)));
+            if let Some(name) = repeated {
+                return Err(unsupported(format_args!("an attribute that extends another ({}.{name})", class.name)));
+            }
+        }
         let mut kinds = Vec::new();
         for (i, class) in classes.iter().enumerate() {
             let concrete_above = std::iter::successors(parents[i], |&p| parents[p]).any(|p| !classes[p].is_abstract);
