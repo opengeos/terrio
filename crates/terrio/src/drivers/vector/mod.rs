@@ -454,8 +454,10 @@ pub(crate) fn trusted_epsg(layer: &Layer) -> Option<u32> {
         (code, None) => code,
         (Some(code), Some(wkt)) if crate::raster::CrsInfo::from_epsg(code).wkt.is_some_and(|w| w == wkt) => Some(code),
         // Only a code the WKT's root node declares for itself (never an inner parameter, unit,
-        // datum, or base CRS identifier), and only a registered CRS of the WKT's own kind.
-        (_, Some(wkt)) => terrio_crs::declared_epsg(wkt).filter(|c| crate::crs_fallback::knows_epsg(*c) && same_kind(wkt, *c)),
+        // datum, or base CRS identifier), validated against the WKT's content, and only a
+        // registered CRS of the WKT's own kind.
+        (_, Some(wkt)) => terrio_crs::declared_epsg(wkt)
+            .filter(|c| crate::crs::identify_epsg(wkt) == Some(*c) && crate::crs_fallback::knows_epsg(*c) && same_kind(wkt, *c)),
     };
     code.filter(|c| !crate::crs::is_esri_code(*c))
 }
@@ -666,6 +668,10 @@ mod byte_writer_layer_tests {
             r#"ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],"#,
             r#"PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]]],"#,
             r#"CONVERSION["UTM zone 15N",METHOD["Transverse Mercator",ID["EPSG",9807]],"#,
+            r#"PARAMETER["Latitude of natural origin",0,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8801]],"#,
+            r#"PARAMETER["Longitude of natural origin",-93,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8802]],"#,
+            r#"PARAMETER["Scale factor at natural origin",0.9996,SCALEUNIT["unity",1],ID["EPSG",8805]],"#,
+            r#"PARAMETER["False easting",500000,LENGTHUNIT["metre",1],ID["EPSG",8806]],"#,
             r#"PARAMETER["False northing",0,LENGTHUNIT["metre",1],ID["EPSG",8807]]],"#,
             r#"CS[Cartesian,2],AXIS["(E)",east,ORDER[1],LENGTHUNIT["metre",1]],AXIS["(N)",north,ORDER[2],LENGTHUNIT["metre",1]],"#,
             r#"ID["EPSG",32615]]"#,
@@ -675,10 +681,15 @@ mod byte_writer_layer_tests {
         let wkt2_unnamed = wkt2_named.replace(r#",ID["EPSG",32615]]"#, "]");
         assert_eq!(trusted_epsg(&layer_with_wkt(&wkt2_unnamed)), None);
 
+        // A root EPSG code whose WKT content describes a different CRS is not trusted.
+        let wkt_32611 = crate::crs::SpatialRef::from_epsg(32611).unwrap().to_wkt().unwrap();
+        let mismatched = wkt_32611.replace(r#"AUTHORITY["EPSG","32611"]]"#, r#"AUTHORITY["EPSG","32615"]]"#);
+        assert_ne!(mismatched, wkt_32611);
+        assert_eq!(trusted_epsg(&layer_with_wkt(&mismatched)), None);
+
         // An unregistered compound CRS must not downgrade to its horizontal EPSG code.
-        let horiz = crate::crs::SpatialRef::from_epsg(32611).unwrap().to_wkt().unwrap();
         let vert = crate::crs::SpatialRef::from_epsg(5703).unwrap().to_wkt().unwrap();
-        let compound_unnamed = format!(r#"COMPD_CS["WGS 84 / UTM zone 11N + NAVD88 height",{horiz},{vert}]"#);
+        let compound_unnamed = format!(r#"COMPD_CS["WGS 84 / UTM zone 11N + NAVD88 height",{wkt_32611},{vert}]"#);
         assert_eq!(trusted_epsg(&layer_with_wkt(&compound_unnamed)), None);
 
         // A registered compound CRS declaring its root code keeps it.
@@ -686,7 +697,11 @@ mod byte_writer_layer_tests {
         assert_eq!(trusted_epsg(&layer_with_wkt(&compound_named)), Some(7415));
 
         // Mismatched root kinds are refused even when the code exists in the registry.
-        assert!(!same_kind(&wkt2_unnamed, 8807)); // 2D projected vs compound
+        // EPSG:8807 is both the "False northing" parameter ID and a registered compound CRS
+        // (NAD83 / Alaska zone 5 + NAVD88 height).
+        assert!(crate::crs_fallback::knows_epsg(8807));
+        assert!(!same_kind(&wkt2_unnamed, 8807)); // 2D projected vs compound (8807)
+        assert!(!same_kind(&wkt2_unnamed, 7415)); // 2D projected vs compound (7415)
         assert!(!same_kind(&wkt2_unnamed, 4326)); // projected vs geographic
         assert!(!same_kind(r#"LOCAL_CS["site",UNIT["metre",1]]"#, 4326)); // engineering vs geographic
         assert!(!same_kind(r#"VERT_CS["NAVD88",VERT_DATUM["NAVD88",2005],UNIT["metre",1]]"#, 4326)); // vertical vs geographic
