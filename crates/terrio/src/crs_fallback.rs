@@ -20,12 +20,15 @@ pub(crate) fn knows_epsg(code: u32) -> bool {
 /// identification: with `crs-fallback`, wbprojection's, which rejects a match several codes
 /// share; without it, only the code the WKT declares, so a WKT that declares none has no code.
 pub(crate) fn wkt_epsg(wkt: &str, strict: bool) -> Option<u32> {
-    // wbprojection takes the last EPSG identifier of a WKT for its code, whatever node holds it (see
-    // `written_epsg`): its match counts only when it comes from the parameters.
+    // The code the WKT declares, or its horizontal CRS's for a compound CRS without one; else
+    // wbprojection's match by parameters. Its own search for a code takes the last EPSG identifier
+    // in the text, whatever node holds it, and EPSG numbers parameters apart from CRSs: 8807 is
+    // "False northing", and NAD83 / Alaska zone 5 + NAVD88 height.
     #[cfg(feature = "crs-fallback")]
     {
         let policy = if strict { wbprojection::EpsgIdentifyPolicy::Strict } else { wbprojection::EpsgIdentifyPolicy::Lenient };
-        written_epsg(wkt).or_else(|| {
+        let declared = terrio_crs::declared_epsg(wkt).or_else(|| compound_horizontal(wkt).and_then(terrio_crs::declared_epsg));
+        declared.or_else(|| {
             let report = wbprojection::identify_epsg_from_wkt_report(wkt, policy)?;
             match report.used_embedded_epsg {
                 true if strict => None,
@@ -44,25 +47,6 @@ pub(crate) fn wkt_epsg(wkt: &str, strict: bool) -> Option<u32> {
     }
 }
 
-/// The EPSG code a layer's WKT is written with when it has none of its own (see
-/// `drivers::vector::trusted_epsg`): the one the WKT declares, or without the `crs-fallback` feature
-/// terrio-crs's match. A compound CRS without a code of its own gives its horizontal CRS's.
-pub(crate) fn registry_epsg(wkt: &str) -> Option<u32> {
-    #[cfg(feature = "crs-fallback")]
-    return written_epsg(wkt);
-    #[cfg(not(feature = "crs-fallback"))]
-    return terrio_crs::identify_epsg(wkt).or_else(|| compound_horizontal(wkt).and_then(terrio_crs::identify_epsg));
-}
-
-/// The EPSG code a WKT declares for its CRS, or for its horizontal CRS when it is a compound CRS
-/// without one: never the code of another node. EPSG numbers its parameters, units and datums apart
-/// from its CRSs, so a parameter's code can be a CRS's too: 8807 is "False northing", and NAD83 /
-/// Alaska zone 5 + NAVD88 height.
-#[cfg(feature = "crs-fallback")]
-fn written_epsg(wkt: &str) -> Option<u32> {
-    terrio_crs::declared_epsg(wkt).or_else(|| compound_horizontal(wkt).and_then(terrio_crs::declared_epsg))
-}
-
 /// The horizontal CRS node of a compound CRS's WKT (`COMPD_CS`, `COMPOUNDCRS`): its first
 /// projected or geographic CRS, brackets in quoted names left out of the nesting.
 pub(crate) fn compound_horizontal(wkt: &str) -> Option<&str> {
@@ -70,7 +54,10 @@ pub(crate) fn compound_horizontal(wkt: &str) -> Option<&str> {
     if !(upper.starts_with("COMPD_CS[") || upper.starts_with("COMPOUNDCRS[")) {
         return None;
     }
-    let start = ["PROJCS[", "GEOGCS[", "PROJCRS[", "GEOGCRS[", "GEODCRS["].iter().filter_map(|k| wkt.to_ascii_uppercase().find(k)).min()?;
+    let start = ["PROJCS[", "GEOGCS[", "PROJCRS[", "PROJECTEDCRS[", "GEOGCRS[", "GEOGRAPHICCRS[", "GEODCRS[", "GEODETICCRS["]
+        .iter()
+        .filter_map(|k| wkt.to_ascii_uppercase().find(k))
+        .min()?;
     let (mut depth, mut quoted) = (0usize, false);
     for (i, c) in wkt[start..].char_indices() {
         match c {
@@ -153,11 +140,11 @@ mod tests {
         assert!(registered_kind_matches(5498, false, true) && !registered_kind_matches(5498, true, false));
     }
 
-    /// A WKT 2 without a code of its own has none, whatever its parameters' identifiers: the last
-    /// one, 8807 ("False northing"), is also the code of a CRS in Alaska.
+    /// A WKT 2 without a code of its own is identified by its content, or not at all when strict,
+    /// whatever its parameters' identifiers.
     #[test]
     fn a_parameter_code_is_not_the_crs_code() {
-        let custom = |lon: &str, tail: &str| {
+        let utm = |lon: &str, tail: &str| {
             format!(
                 concat!(
                     r#"PROJCRS["custom TM",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,"#,
@@ -173,34 +160,21 @@ mod tests {
                 lon, tail
             )
         };
-        assert!(knows_epsg(8807));
-        let bare = custom("-93.5", "");
-        assert_eq!((registry_epsg(&bare), wkt_epsg(&bare, false), wkt_epsg(&bare, true)), (None, None, None));
-        // The parameters of UTM zone 15N, identified by its content where a match is allowed.
-        let utm = custom("-93", "");
-        assert_eq!((wkt_epsg(&utm, false), wkt_epsg(&utm, true)), (Some(32615), None));
-        // Its own code, and its horizontal CRS's in a compound CRS.
-        let coded = custom("-93", r#",ID["EPSG",32615]"#);
-        assert_eq!((registry_epsg(&coded), wkt_epsg(&coded, false), wkt_epsg(&coded, true)), (Some(32615), Some(32615), Some(32615)));
-        let height = r#"VERTCRS["h",VDATUM["d"],CS[vertical,1],AXIS["up",up,LENGTHUNIT["metre",1]],ID["EPSG",5703]]"#;
-        assert_eq!(registry_epsg(&format!(r#"COMPOUNDCRS["c",{coded},{height}]"#)), Some(32615));
-        assert_eq!(registry_epsg(&format!(r#"COMPOUNDCRS["c",{bare},{height}]"#)), None);
+        let codes = |wkt: &str| (wkt_epsg(wkt, false), wkt_epsg(wkt, true));
+        assert_eq!(codes(&utm("-93.5", "")), (None, None));
+        assert_eq!(codes(&utm("-93", "")), (Some(32615), None));
+        assert_eq!(codes(&utm("-93", r#",ID["EPSG",32615]"#)), (Some(32615), Some(32615)));
     }
 
-    /// Without the CRS fallback, WKT is identified by terrio's EPSG registry; PROJ strings are
-    /// kept as they are, as terrio-crs keeps them; a compound CRS without a code of its own is
-    /// written with its horizontal CRS's.
+    /// Without the CRS fallback, WKT is identified by terrio's EPSG registry and PROJ strings are
+    /// kept as they are, as terrio-crs keeps them.
     #[cfg(not(feature = "crs-fallback"))]
     #[test]
     fn the_registry_identifies_wkt_alone() {
         let wkt = SpatialRef::from_epsg(32611).unwrap().wkt.unwrap();
         assert_eq!(wkt_epsg(&wkt, false), Some(32611));
         assert_eq!(wkt_epsg(&wkt, true), Some(32611));
-        assert_eq!(registry_epsg(&wkt), Some(32611));
         assert_eq!(proj4_epsg("+proj=utm +zone=11 +datum=WGS84 +units=m +no_defs"), None);
-        let vertical = SpatialRef::from_epsg(5703).unwrap().to_wkt().unwrap();
-        let compound = format!("COMPD_CS[\"WGS 84 / UTM zone 11N + NAVD88 height\",{wkt},{vertical}]");
-        assert_eq!(registry_epsg(&compound), Some(32611));
     }
 
     /// Strict identification takes the code a WKT declares, however its identifier is spelled,

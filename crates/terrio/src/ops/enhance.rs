@@ -227,7 +227,7 @@ fn header(src: &RasterDataset, o: &EnhanceOptions) -> Result<RasterDataset> {
             crate::BandMetadata { description: m.description, color_interp: m.color_interp, ..Default::default() }
         })
         .collect();
-    Ok(out)
+    Ok(out.unreferenced_as(src))
 }
 
 // Define the Float32-to-Byte conversion observed in GDAL 3.13.3 on the reference

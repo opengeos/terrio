@@ -582,16 +582,6 @@ pub fn write_raster_bytes(ds: &RasterDataset, name: &str, options: &RasterWriteO
             return Err(Error::InvalidArgument(format!("cannot tell the output format of '{shown}': give it explicitly")));
         }
     };
-    // JP2 byte exports, including WASM, retain the source's absent transform just as
-    // file conversion does. An explicit output transform/GEOREFERENCED still wins.
-    let mut jp2_options;
-    let options = if driver == RasterDriver::JP2 {
-        jp2_options = options.clone();
-        crate::drivers::common::keep_unreferenced(&mut jp2_options, name, ds.geotransform_present.unwrap_or(true));
-        &jp2_options
-    } else {
-        options
-    };
     // A Zarr store is a directory: written in memory and zipped, on every platform.
     if driver == RasterDriver::Zarr {
         let stem = std::path::Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or("raster");

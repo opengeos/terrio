@@ -1,0 +1,51 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+// SPDX-License-Identifier: MIT
+
+//! A WKT 2 CRS without an EPSG code of its own, read from or written to a `.prj` file.
+
+use terrio::vector::{Coord, Geometry, Layer};
+
+/// WGS 84 / a transverse Mercator at 93.5°W, as pyproj 3.8.0 (PROJ 9.8.1) writes it.
+const CUSTOM: &str = concat!(
+    r#"PROJCRS["custom TM",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563,"#,
+    r#"LENGTHUNIT["metre",1]]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]]],"#,
+    r#"CONVERSION["unnamed",METHOD["Transverse Mercator",ID["EPSG",9807]],"#,
+    r#"PARAMETER["Latitude of natural origin",0,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8801]],"#,
+    r#"PARAMETER["Longitude of natural origin",-93.5,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8802]],"#,
+    r#"PARAMETER["Scale factor at natural origin",1,SCALEUNIT["unity",1],ID["EPSG",8805]],"#,
+    r#"PARAMETER["False easting",0,LENGTHUNIT["metre",1],ID["EPSG",8806]],"#,
+    r#"PARAMETER["False northing",0,LENGTHUNIT["metre",1],ID["EPSG",8807]]],CS[Cartesian,2],"#,
+    r#"AXIS["easting",east,ORDER[1],LENGTHUNIT["metre",1]],AXIS["northing",north,ORDER[2],LENGTHUNIT["metre",1]]]"#
+);
+
+#[test]
+fn a_shapefile_prj_holds_a_custom_wkt2_crs_as_wkt1() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("points.shp").to_str().unwrap().to_string();
+    // The CRS alone, and as the horizontal CRS of a compound one, which a `.prj` leaves out.
+    let height =
+        r#"VERTCRS["NAVD88 height",VDATUM["North American Vertical Datum 1988"],CS[vertical,1],AXIS["up",up,LENGTHUNIT["metre",1]]]"#;
+    for wkt in [CUSTOM.to_string(), format!(r#"COMPOUNDCRS["custom TM + NAVD88 height",{CUSTOM},{height}]"#)] {
+        let mut layer = Layer::new("points");
+        layer.add_feature(Some(Geometry::Point(Coord { x: 12000.0, y: 34000.0, z: None, m: None })), &[]).unwrap();
+        layer.set_crs_wkt(Some(wkt));
+        terrio::write_vector(std::slice::from_ref(&layer), &path, &Default::default()).unwrap();
+        // GDAL 3.13.4 reads no CRS from a WKT 2 `.prj`.
+        let prj = std::fs::read_to_string(dir.path().join("points.prj")).unwrap();
+        assert!(prj.starts_with(r#"PROJCS["custom TM","#) && prj.contains(r#"PARAMETER["central_meridian",-93.5]"#), "{prj}");
+        let back = terrio::open_vector(&path, &Default::default()).unwrap().layers.remove(0);
+        assert_eq!(back.crs_epsg(), None);
+    }
+}
+
+/// EPSG:8807 is the parameter "False northing", and NAD83 / Alaska zone 5 + NAVD88 height.
+#[test]
+fn a_raster_prj_does_not_give_the_crs_of_a_parameter_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let grid = dir.path().join("grid.grd");
+    std::fs::write(&grid, "DSAA\n2 2\n0 1\n0 1\n1 4\n1 2\n3 4\n").unwrap();
+    std::fs::write(dir.path().join("grid.prj"), CUSTOM).unwrap();
+    let raster = terrio::open_raster(grid.to_str().unwrap()).unwrap();
+    assert_eq!(raster.raster.crs.epsg, None);
+    assert_eq!(raster.raster.crs.wkt.as_deref(), Some(CUSTOM));
+}

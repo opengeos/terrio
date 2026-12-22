@@ -2057,21 +2057,20 @@ fn read_dbf_records(d: &[u8], l: &DbfLayout, make_record: impl Fn(&[u8]) -> Vec<
     Ok(records)
 }
 
-/// The WKT of a layer's `.prj`: that of its horizontal CRS for a registered compound CRS, as the
-/// ESRI WKT of `.prj` files has no compound CRS. A WKT 2 without a code is written as WKT 1 when
-/// WKT 1 can describe it, as rasters' `.prj` files are: GDAL 3.13.4 reads no CRS from a WKT 2 `.prj`.
+/// The WKT of a layer's `.prj`: that of its horizontal CRS for a compound CRS, as the ESRI WKT of
+/// `.prj` files has no compound CRS. WKT 2 is written as WKT 1 when WKT 1 can describe it, as in
+/// rasters' `.prj` files: GDAL 3.13.4 reads no CRS from a WKT 2 `.prj`.
 pub(crate) fn prj_wkt(layer: &Layer) -> Option<String> {
     let wkt = super::output_wkt(layer)?;
-    if super::trusted_epsg(layer).is_some() {
-        return Some(crate::crs_fallback::compound_horizontal(&wkt).map(str::to_string).unwrap_or(wkt));
-    }
-    // WKT 1 has none of these root keywords, and its definition is kept as it is.
+    let wkt = crate::crs_fallback::compound_horizontal(&wkt).map(str::to_string).unwrap_or(wkt);
     let root = wkt.trim_start().split(['[', '(']).next().unwrap_or_default().trim_end().to_ascii_uppercase();
-    let wkt2 = ["PROJCRS", "PROJECTEDCRS", "GEOGCRS", "GEOGRAPHICCRS", "GEODCRS", "GEODETICCRS"].contains(&root.as_str());
-    let crs = crate::crs::SpatialRef::from_layer(layer);
-    let Some(wkt1) = wkt2.then(|| crs.to_wkt1_strict()).flatten() else { return Some(wkt) };
-    // The conversion leaves the CRS unnamed.
-    match (wkt1.strip_prefix("PROJCS[\"unknown\""), crs.name()) {
+    if !["PROJCRS", "PROJECTEDCRS", "GEOGCRS", "GEOGRAPHICCRS", "GEODCRS", "GEODETICCRS"].contains(&root.as_str()) {
+        return Some(wkt);
+    }
+    let crs = crate::crs::SpatialRef::parse_literal(&wkt).ok();
+    let Some((wkt1, name)) = crs.and_then(|crs| Some((crs.to_wkt1_strict()?, crs.name()))) else { return Some(wkt) };
+    // The conversion leaves a CRS without a code unnamed.
+    match (wkt1.strip_prefix("PROJCS[\"unknown\""), name) {
         (Some(body), Some(name)) if !name.contains(['"', '\0']) => Some(format!("PROJCS[\"{name}\"{body}")),
         _ => Some(wkt1),
     }
@@ -3035,6 +3034,18 @@ mod tests {
         let back = read(path, &ShapefileOptions::default()).unwrap();
         assert_eq!(back.crs_epsg(), None);
         assert_eq!(back.crs_wkt(), Some(custom));
+    }
+
+    #[test]
+    fn prj_writes_horizontal_crs_for_unregistered_compound_crs() {
+        let horiz = crate::crs::SpatialRef::from_epsg(32611).unwrap().to_wkt().unwrap();
+        let vert = crate::crs::SpatialRef::from_epsg(5703).unwrap().to_wkt().unwrap();
+        let compound = format!(r#"COMPD_CS["WGS 84 / UTM zone 11N + NAVD88 height",{horiz},{vert}]"#);
+        let mut layer = Layer::new("p");
+        layer.set_crs_wkt(Some(compound.clone()));
+        assert_eq!(super::super::trusted_epsg(&layer), None);
+        assert_eq!(super::super::output_wkt(&layer).as_deref(), Some(compound.as_str()));
+        assert_eq!(prj_wkt(&layer).as_deref(), Some(horiz.as_str()));
     }
 
     #[test]
