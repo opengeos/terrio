@@ -37,18 +37,19 @@ impl CrsInfo {
         Self::identified(wkt.into(), false)
     }
 
-    /// Create from a WKT string with explicit identification policy (wbprojection's, with the
-    /// `crs-fallback` feature).
+    /// Create from a WKT string with explicit identification policy, for the match by parameters
+    /// of a WKT that declares no EPSG code: `Lenient` as [`from_wkt`](Self::from_wkt), `Strict` as
+    /// [`from_wkt_strict`](Self::from_wkt_strict).
     #[cfg(feature = "crs-fallback")]
     #[cfg_attr(docsrs, doc(cfg(feature = "crs-fallback")))]
     pub fn from_wkt_with_policy(wkt: impl Into<String>, policy: EpsgIdentifyPolicy) -> Self {
-        let wkt = wkt.into();
-        Self { epsg: wbprojection::identify_epsg_from_wkt_with_policy(&wkt, policy), wkt: Some(wkt), ..Default::default() }
+        Self::identified(wkt.into(), policy == EpsgIdentifyPolicy::Strict)
     }
 
-    /// Create from WKT with strict identification. With the `crs-fallback` feature, wbprojection's
-    /// strict policy rejects a match several codes share; without it, the EPSG code is the one the
-    /// WKT declares for itself, when its content is that CRS, and none for a WKT that declares none.
+    /// Create from WKT with strict identification: the EPSG code the WKT declares for itself when
+    /// its content is that CRS. For a WKT without any EPSG identifier, wbprojection's match by
+    /// parameters with the `crs-fallback` feature, unless several codes share it; none without the
+    /// feature.
     pub fn from_wkt_strict(wkt: impl Into<String>) -> Self {
         Self::identified(wkt.into(), true)
     }

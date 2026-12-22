@@ -629,7 +629,22 @@ pub(crate) fn spatial_ref(crs: &CrsInfo) -> SpatialRef {
 
 /// The CRS as WKT that GDAL recognizes.
 pub(crate) fn esri_wkt(crs: &CrsInfo) -> Option<String> {
-    super::wkt::gdal_wkt(&spatial_ref(crs))
+    let crs = spatial_ref(crs);
+    compound_wkt1(&crs).or_else(|| super::wkt::gdal_wkt(&crs))
+}
+
+/// The WKT 1 of a WKT 2 compound CRS without a code, made of two registered CRSs: GDAL 3.13.4 reads
+/// no CRS from a WKT 2 `.prj`. `None` for one with a datum shift of its own, which its codes leave
+/// out.
+fn compound_wkt1(crs: &SpatialRef) -> Option<String> {
+    let wkt = crs.wkt.as_deref().filter(|_| crs.epsg.is_none())?.trim_start().to_ascii_uppercase();
+    if !wkt.starts_with("COMPOUNDCRS") || wkt.contains("BOUNDCRS") {
+        return None;
+    }
+    crs.to_wkt1_strict().or_else(|| {
+        let (horizontal, vertical) = crs.compound_parts()?;
+        SpatialRef::compound(horizontal, vertical).ok()?.to_wkt1_strict()
+    })
 }
 
 /// Writes a `.prj` file next to `path` when the CRS is known.
