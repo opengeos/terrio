@@ -52,7 +52,7 @@ def test_layer_type_and_bounds(tmp_path, wkts, geometry_type, bounds):
 def test_zonal_statistics():
     xr = pytest.importorskip("xarray")
     pytest.importorskip("dask")
-    import terrio.xarray  # noqa: F401
+    import terrio.xarray
 
     zone = "POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))"
     coords = {"y": [3.5, 2.5, 1.5, 0.5], "x": [0.5, 1.5, 2.5, 3.5]}
@@ -63,3 +63,15 @@ def test_zonal_statistics():
     cube = xr.concat([da, da], "time")
     with pytest.raises(ImportError, match=r"terrio\[zonal\]"):
         cube.terrio.zonal_stats(zone, stats=["count"])
+    stats = cube.chunk().terrio.zonal_stats(zone, stats=["count"], geometry_format="wkb")
+    assert stats.values.ravel().tolist() == [4, 4]
+    assert stats.geometry.values.tolist() == [terrio.Geometry.from_wkt(zone).to_wkb()]
+    encoded = stats.rename("n").terrio.encode_geometry()
+    with pytest.raises(ImportError, match="geometry_format='wkb'"):
+        encoded.terrio.decode_geometry()
+    xr.testing.assert_equal(encoded.terrio.decode_geometry("wkb")["n"], stats)
+    for gap in (None, np.nan, np.float64("nan"), np.float32("nan")):
+        geometry = np.array([*stats.geometry.values, gap], dtype=object)
+        gaps = xr.DataArray(np.ones(2), coords={"geometry": geometry}, dims="geometry", name="n")
+        with pytest.raises(ValueError, match="geometry 1 is missing"):
+            gaps.terrio.encode_geometry()

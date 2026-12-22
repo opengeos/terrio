@@ -92,6 +92,50 @@ def test_a_stored_cube_comes_back(tmp_path, crs, dataset, decode_coords, target)
     opened.close()
 
 
+def test_wkb_geometries(tmp_path):
+    """`geometry_format="wkb"` gives the WKB of the Shapely geometries, in and out of a store."""
+    cube, zones = _cube("EPSG:32631"), _zones("EPSG:32631")
+    expected = cube.terrio.zonal_stats(zones, stats=["mean"])
+    stats = cube.terrio.zonal_stats(zones, stats=["mean"], geometry_format="wkb")
+    assert all(type(g) is bytes for g in stats.geometry.values)
+    parsed = shapely.from_wkb(stats.geometry.values)
+    assert shapely.to_wkb(parsed).tolist() == shapely.to_wkb(expected.geometry.values).tolist()
+    assert shapely.has_z(parsed).tolist() == [False, False, True, False]
+    xr.testing.assert_identical(stats.assign_coords(geometry=expected.geometry), expected)
+    np.testing.assert_array_equal(
+        stats.sel(geometry=stats.geometry.values[1]).values, expected[1].values
+    )
+    # The heights are dropped, as those of Shapely geometries, and the two kinds can be mixed.
+    encoded = stats.terrio.encode_geometry()
+    xr.testing.assert_identical(encoded, expected.terrio.encode_geometry())
+    mixed = stats.geometry.values.copy()
+    mixed[::2] = expected.geometry.values[::2]
+    mixed = stats.assign_coords(geometry=("geometry", mixed, stats.geometry.attrs))
+    xr.testing.assert_identical(mixed.terrio.encode_geometry(), encoded)
+    buffers = np.array([memoryview(g) for g in stats.geometry.values], dtype=object)
+    buffers[0] = bytearray(buffers[0])
+    buffers = stats.assign_coords(geometry=("geometry", buffers, stats.geometry.attrs))
+    xr.testing.assert_identical(buffers.terrio.encode_geometry(), encoded)
+    ewkb = shapely.to_wkb(shapely.set_srid(expected.geometry.values, 32631), include_srid=True)
+    ewkb = stats.assign_coords(geometry=("geometry", ewkb, stats.geometry.attrs))
+    xr.testing.assert_identical(ewkb.terrio.encode_geometry(), encoded)
+    pytest.importorskip("zarr")
+    encoded.to_zarr(tmp_path / "cube.zarr")
+    opened = xr.open_zarr(tmp_path / "cube.zarr").terrio
+    got = opened.decode_geometry("wkb").geometry.values
+    assert got.tolist() == shapely.to_wkb(opened.decode_geometry().geometry.values).tolist()
+    missing = stats.geometry.values.copy()
+    missing[1] = None
+    with pytest.raises(ValueError, match="geometry 1 is missing"):
+        stats.assign_coords(geometry=missing).terrio.encode_geometry()
+    for call in (
+        lambda: cube.terrio.zonal_stats(zones, geometry_format="wkt"),
+        lambda: encoded.terrio.decode_geometry("wkt"),
+    ):
+        with pytest.raises(ValueError, match="'shapely' or 'wkb', not 'wkt'"):
+            call()
+
+
 def test_a_reduced_cube_without_a_crs_comes_back():
     """The result of an operation has no grid mapping in its encoding, a cube may have no CRS."""
     stats = _cube("EPSG:32631").terrio.zonal_stats(_zones("EPSG:32631"), stats=["mean"])
@@ -159,6 +203,7 @@ def test_what_cf_polygons_cannot_store_is_refused():
         stats.rename(None).terrio.encode_geometry()
     for bad, error in [
         (None, "geometry 1 is missing"),
+        (np.nan, "geometry 1 is missing"),
         (shapely.Point(1, 2), "geometry 1 is not a polygon"),
         (shapely.Polygon(), "geometry 1 is empty"),
     ]:
