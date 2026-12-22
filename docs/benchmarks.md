@@ -253,6 +253,22 @@ vector feature differences, and a deliberately corrupted GDAL statistics summary
 python -m unittest discover -s scripts/tests -v
 ```
 
+## Benchmark history on main
+
+The timings above are snapshots on one machine. To follow main over time, the daily `bench` run
+counts the CPU instructions, estimated cycles and peak heap of the instruction-count benchmarks
+(`crates/terrio/benches/instructions.rs` and the commands of `crates/terrio-cli/benches/cases.txt`)
+under Valgrind, and keeps every run on the `bench-data` branch. The
+[benchmark history dashboard](bench/index.html) shows them as a list of the benchmarks that moved,
+worst first, a heatmap of each run's steps, or one chart of all of them, filtered by regressions,
+improvements, release, area or name. Counts repeat between runs, where timings on shared
+runners vary by 10–30%, so a step of 2% in instructions, or 5% in estimated cycles or peak heap, is a real change; a step between two environments (another
+Rust release, Valgrind, or CPU feature set) is shown as such and not compared. Each regression of
+main adds a line to check per benchmark to one open `perf-regression` issue, and running `bench`
+by hand with `ref` set to an older commit of main narrows its range there. See
+[Testing: benchmark history on main](testing.md#benchmark-history-on-main) for what is recorded and
+how runs are compared. Counts are not time: confirm a step with a timing on real data, as above.
+
 ## Performance matrix
 
 `scripts/perf_matrix.py` looks for slow cases across a whole format in one run, rather than

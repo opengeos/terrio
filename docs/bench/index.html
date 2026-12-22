@@ -1,0 +1,800 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Benchmark history</title>
+<meta name="description" content="CPU instructions, estimated cycles and peak heap of terrio's benchmarks on main, commit by commit: what got worse, where, and how.">
+<!--
+  The history of main's benchmarks (scripts/bench_history.py, bench.yml's `history` job), read from
+  history.json on the bench-data branch. No external dependency: vanilla JavaScript and SVG.
+  ?repo=<owner>/<name> reads another repository's bench-data branch (a fork);
+  ?data=<url> reads a history.json elsewhere (a local file served over HTTP, for instance).
+-->
+<style>
+:root {
+  color-scheme: light;
+  --page: #f9f9f9;
+  --surface: #ffffff;
+  --ink: #191919;
+  --ink-2: #666666;
+  --grid: #e7e7e7;
+  --axis: #c2c2c2;
+  --border: rgba(11, 11, 11, 0.10);
+  --series: #257de0;
+  --warning: #dc3c3d;
+  --good: #006c10;
+  --ref: #666666;
+  --wash: rgba(37, 125, 224, 0.08);
+  --worse-bg: rgba(220, 60, 61, 0.12);
+  --better-bg: rgba(0, 108, 16, 0.10);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --page: #0b0b0b;
+    --surface: #191919;
+    --ink: #efefef;
+    --ink-2: #9c9c9c;
+    --grid: #303030;
+    --axis: #474747;
+    --border: rgba(255, 255, 255, 0.10);
+    --series: #338ced;
+    --warning: #eb6263;
+    --good: #53c556;
+    --ref: #9c9c9c;
+    --wash: rgba(51, 140, 237, 0.14);
+    --worse-bg: rgba(235, 98, 99, 0.16);
+    --better-bg: rgba(83, 197, 86, 0.14);
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --page: #0b0b0b;
+  --surface: #191919;
+  --ink: #efefef;
+  --ink-2: #9c9c9c;
+  --grid: #303030;
+  --axis: #474747;
+  --border: rgba(255, 255, 255, 0.10);
+  --series: #338ced;
+  --warning: #eb6263;
+  --good: #53c556;
+  --ref: #9c9c9c;
+  --wash: rgba(51, 140, 237, 0.14);
+  --worse-bg: rgba(235, 98, 99, 0.16);
+  --better-bg: rgba(83, 197, 86, 0.14);
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--page);
+  color: var(--ink);
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+main { max-width: 1240px; margin: 0 auto; padding: 24px 16px 48px; }
+/* The docs site's top bar (page background, a thin line, "terrio" in bold), so the page reads as part of the site. */
+.site { background: var(--page); color: var(--ink); border-bottom: 1px solid var(--border); }
+.site nav { max-width: 1240px; margin: 0 auto; padding: 0 16px; height: 56px; display: flex; align-items: center; gap: 16px; }
+.site a { color: inherit; text-decoration: none; }
+.site .home { font-weight: 700; font-size: 20px; }
+.site .back { margin-left: auto; font-size: 14px; color: var(--ink-2); }
+.site a:hover, .site a:focus-visible { text-decoration: underline; opacity: 1; }
+h1 { font-size: 22px; margin: 0 0 4px; }
+h2 { font-size: 14px; margin: 0 0 8px; }
+p { margin: 0 0 8px; }
+a { color: inherit; }
+.sub { color: var(--ink-2); max-width: 80ch; }
+.about { margin-top: 32px; border-top: 1px solid var(--border); padding-top: 12px; }
+.about summary { cursor: pointer; color: var(--ink-2); }
+.controls { display: flex; flex-wrap: wrap; gap: 10px 12px; align-items: center; margin: 16px 0 8px; }
+.seg { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--surface); }
+.seg button { font: inherit; color: var(--ink-2); background: none; border: 0; padding: 6px 12px; cursor: pointer; }
+.seg button[aria-pressed="true"] { color: var(--ink); background: var(--wash); font-weight: 600; }
+.seg[hidden] { display: none; }
+select, input[type="search"] {
+  font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--border);
+  border-radius: 8px; padding: 5px 8px; min-width: 0;
+}
+label { color: var(--ink-2); display: inline-flex; gap: 6px; align-items: center; }
+.summary { font-size: 15px; margin: 12px 0 8px; }
+.worse { color: var(--warning); font-weight: 600; }
+.better { color: var(--good); font-weight: 600; }
+.muted { color: var(--ink-2); }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+#status { color: var(--ink-2); margin: 12px 0; }
+#tip {
+  position: fixed; pointer-events: none; z-index: 10; display: none; max-width: 340px;
+  background: var(--surface); color: var(--ink); border: 1px solid var(--border); border-radius: 8px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.16); padding: 8px 10px; font-size: 12px; font-variant-numeric: tabular-nums;
+}
+#tip .m { color: var(--ink-2); }
+.panel { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; min-width: 0; }
+:focus-visible { outline: 2px solid var(--series); outline-offset: 1px; }
+
+/* List */
+.row { display: grid; grid-template-columns: minmax(200px, 1.4fr) repeat(3, 150px) minmax(220px, 1.6fr); gap: 10px; align-items: center;
+  padding: 8px 12px; border-bottom: 1px solid var(--grid); cursor: pointer; }
+.row:hover { background: var(--wash); }
+.row.head { cursor: default; color: var(--ink-2); font-size: 12px; font-weight: 600; background: none; }
+.row .name { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; overflow-wrap: anywhere; }
+.row .area { color: var(--ink-2); font-size: 11px; overflow-wrap: anywhere; }
+.meas { display: flex; align-items: center; gap: 6px; font-size: 12px; font-variant-numeric: tabular-nums; }
+.meas .n { min-width: 46px; text-align: right; }
+.meas.quiet { opacity: 0.45; }
+.meas .k { display: none; color: var(--ink-2); }
+.moved { display: flex; flex-wrap: wrap; gap: 4px; font-size: 11px; }
+.chip { border: 1px solid var(--border); border-radius: 6px; padding: 1px 6px; text-decoration: none; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.chip.worse { border-color: var(--worse-bg); background: var(--worse-bg); font-weight: 500; }
+.chip.better { border-color: var(--better-bg); background: var(--better-bg); font-weight: 500; }
+.detail { padding: 6px 12px 14px; border-bottom: 1px solid var(--grid); background: var(--page); display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 10px; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px 6px; min-width: 0; }
+.card h3 { font-size: 12px; margin: 0 0 4px; color: var(--ink-2); font-weight: 600; }
+.card svg { display: block; width: 100%; height: auto; overflow: visible; touch-action: none; }
+.rest { color: var(--ink-2); padding: 10px 12px; }
+.spark { display: block; flex: none; }
+@media (max-width: 900px) {
+  .row { grid-template-columns: 1fr 1fr; }
+  .row > :first-child, .row .moved { grid-column: 1 / -1; }
+  .row.head { display: none; }
+  .meas .k { display: inline; }
+}
+
+/* Heatmap */
+.hmwrap { padding: 10px 12px; overflow-x: auto; }
+.hm { border-collapse: separate; border-spacing: 2px; font-size: 12px; }
+.hm td { padding: 0; border: 0; }
+.hm td.lab { text-align: left; padding-right: 10px; white-space: nowrap; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.hm tr.area td { padding: 10px 0 2px; font-weight: 600; color: var(--ink-2); font-family: inherit; }
+.hm td.c { width: 14px; min-width: 14px; height: 16px; border-radius: 3px; background: var(--grid); opacity: 0.35; cursor: pointer; }
+.hm td.c.small { opacity: 0.8; }
+.hm td.c.env { box-shadow: inset 2px 0 0 var(--ink-2); }
+.hm td.c.none { background: none; cursor: default; }
+.hm td.c.cur { outline: 2px solid var(--ink); outline-offset: 0; }
+.hm td.net { padding-left: 10px; text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.hm tr.bars td { vertical-align: bottom; height: 46px; }
+.hm tr.bars td.lab { color: var(--ink-2); font-family: inherit; font-size: 11px; }
+.hm tr.tags td { height: 18px; font-size: 10px; color: var(--ink-2); position: relative; white-space: nowrap; }
+.hm tr.tags td span { position: absolute; left: 0; bottom: 0; transform: rotate(-35deg); transform-origin: left bottom; }
+.bar { width: 14px; border-radius: 2px 2px 0 0; background: var(--warning); }
+.legend { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; color: var(--ink-2); font-size: 12px; margin: 0 0 8px; }
+.sw { display: inline-block; width: 14px; height: 14px; border-radius: 3px; vertical-align: middle; margin-right: 4px; background: var(--grid); }
+
+/* Chart */
+.layout { display: grid; grid-template-columns: minmax(300px, 380px) 1fr; gap: 14px; align-items: start; }
+@media (max-width: 960px) { .layout { grid-template-columns: 1fr; } }
+.layout .panel { padding: 10px 12px; }
+.barlist { display: grid; grid-template-columns: auto 1fr; gap: 3px 8px; font-size: 12px; align-items: center; }
+.barlist .n { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 170px; cursor: pointer; }
+.barlist .n.on { font-weight: 700; }
+.track { position: relative; height: 16px; cursor: pointer; }
+.track .zero { position: absolute; left: 50%; top: -2px; bottom: -2px; width: 1px; background: var(--axis); }
+.track .b { position: absolute; top: 2px; height: 12px; border-radius: 2px; }
+.track .v { position: absolute; top: 0; font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.big svg { width: 100%; height: auto; display: block; overflow: visible; }
+.note { color: var(--ink-2); font-size: 12px; margin-top: 6px; }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+</style>
+</head>
+<body>
+<header class="site">
+  <nav aria-label="terrio documentation">
+    <a class="home" href="../">terrio</a>
+    <a class="back" href="../benchmarks/">&larr; Documentation</a>
+  </nav>
+</header>
+<main>
+  <h1>Benchmark history</h1>
+  <p class="sub">terrio's benchmarks on <code>main</code>, commit by commit: what got worse, where, and by how much.</p>
+
+  <div class="controls" role="group" aria-label="Filters">
+    <div class="seg" id="view" role="group" aria-label="View"></div>
+    <div class="seg" id="show" role="group" aria-label="Show"></div>
+    <div class="seg" id="measure" role="group" aria-label="Measure"></div>
+    <label>Since <select id="since"></select></label>
+    <label>Area <select id="area"><option value="">all</option></select></label>
+    <label>Find <input type="search" id="find" placeholder="benchmark name" size="16"></label>
+  </div>
+  <p class="summary" id="summary"></p>
+  <div id="status">Loading…</div>
+  <div id="out"></div>
+
+  <details class="about">
+    <summary>How to read this</summary>
+    <p class="sub">CPU instructions, estimated cycles (speed) and peak heap of terrio's benchmarks on <code>main</code>, under
+      Valgrind, one point per benchmarked commit. A step is the change from the previous run in the same environment
+      (toolchain, Valgrind, CPU features); it is flagged from 2% for CPU and 5% for speed and memory (and 64 KiB for memory). Changes over a range are
+      carried across an environment change only through a commit recorded in both; otherwise the line starts again at 0.</p>
+    <p class="sub" id="source"></p>
+  </details>
+</main>
+<div id="tip" role="status"></div>
+<script>
+"use strict";
+(function () {
+  const params = new URLSearchParams(location.search);
+  // On <owner>.github.io/<repo>/, the site's own repository: a fork's page reads the fork's data.
+  const repo = params.get("repo") || (location.hostname.endsWith(".github.io")
+    ? `${location.hostname.split(".")[0]}/${location.pathname.split("/")[1] || "terrio"}` : "opengeos/terrio");
+  const dataUrl = params.get("data") || `https://raw.githubusercontent.com/${repo}/bench-data/history.json`;
+  const THRESHOLDS = [2, 5, 5], MEMORY_FLOOR = 64 * 1024; // percent for CPU, speed, memory: scripts/bench_history.py
+  const MEASURES = ["CPU", "Speed", "Memory"];
+  const LONG = ["CPU (instructions)", "speed (est. cycles)", "memory (peak heap)"];
+  const VIEWS = [["list", "List"], ["heatmap", "Heatmap"], ["chart", "Chart"]];
+  const SHOWS = [["all", "Everything"], ["worse", "Regressions"], ["better", "Improvements"], ["recovered", "Recovered"]];
+  const NS = "http://www.w3.org/2000/svg";
+  const state = { view: "list", show: "all", m: 0, since: "release", area: "", find: "", open: new Set() };
+  let D = null;
+  const cache = new Map();
+
+  // ---- helpers
+  const $ = (id) => document.getElementById(id);
+  const svgEl = (name, attrs, parent) => {
+    const e = document.createElementNS(NS, name);
+    for (const k in attrs) e.setAttribute(k, attrs[k]);
+    if (parent) parent.appendChild(e);
+    return e;
+  };
+  const h = (tag, attrs, ...kids) => {
+    const e = document.createElement(tag);
+    for (const k in attrs || {}) {
+      if (k === "class") e.className = attrs[k];
+      else if (k.startsWith("on")) e.addEventListener(k.slice(2), attrs[k]);
+      else e.setAttribute(k, attrs[k]);
+    }
+    for (const c of kids) if (c != null) e.append(c);
+    return e;
+  };
+  function count(n, m) {
+    const unit = m === 2 ? "B" : "";
+    for (const [div, p] of [[1e9, " G"], [1e6, " M"], [1e3, " k"]]) {
+      if (Number((n / div).toPrecision(3)) >= 1) return `${Number((n / div).toPrecision(3))}${p}${unit}`;
+    }
+    return `${n}${unit ? " " + unit : ""}`;
+  }
+  function pct(p) {
+    if (p == null || !isFinite(p)) return "—";
+    const t = Math.abs(p) < 0.005 ? "0%" : Math.abs(p) < 1 ? `${p > 0 ? "+" : ""}${p.toFixed(2)}%` : Math.abs(p) < 10 ? `${p > 0 ? "+" : ""}${p.toFixed(1)}%` : `${p > 0 ? "+" : ""}${p.toFixed(0)}%`;
+    return t.replace("-", "−");
+  }
+  function flagged(m, a, b) {
+    if (a == null || b == null || a === 0) return 0;
+    const p = (b - a) / a * 100;
+    const hit = Math.abs(p) >= THRESHOLDS[m] && (m !== 2 || Math.abs(b - a) >= MEMORY_FLOOR);
+    return hit ? (b > a ? 1 : -1) : 0;
+  }
+  const short = (sha) => sha.slice(0, 7);
+  const day = (iso) => (iso || "").slice(0, 10);
+  const commitUrl = (sha) => `https://github.com/${D.repo || repo}/commit/${sha}`;
+  const compareUrl = (a, b) => `https://github.com/${D.repo || repo}/compare/${a}...${b}`;
+  const open = (url) => window.open(url, "_blank", "noopener");
+  const worseish = (s) => s === "worse" || s === "drift";
+  const colorOf = (s) => (worseish(s) ? "var(--warning)" : s === "better" ? "var(--good)" : s === "recovered" ? "var(--series)" : "var(--axis)");
+
+  const tipBox = $("tip");
+  function showTip(lines, x, y) {
+    tipBox.replaceChildren(...lines.map(([t, cls]) => h("div", cls ? { class: cls } : {}, t)));
+    tipBox.style.display = "block";
+    const tw = tipBox.offsetWidth, th = tipBox.offsetHeight;
+    tipBox.style.left = `${Math.max(8, Math.min(x + 12, innerWidth - tw - 8))}px`;
+    tipBox.style.top = `${y - th - 12 < 8 ? y + 16 : y - th - 12}px`;
+  }
+  const hideTip = () => { tipBox.style.display = "none"; };
+  const tipAt = (node) => { const b = node.getBoundingClientRect(); return [b.left + b.width / 2, b.top]; };
+
+  // ---- the runs in view
+  function startTag(runs) {
+    if (state.since === "release") return D.tags.filter((t) => t.position <= runs[runs.length - 1].position).pop() || null;
+    return D.tags.find((t) => t.name === state.since) || null;
+  }
+  function visibleRuns() {
+    const runs = D.runs;
+    if (state.since === "all" || !runs.length) return runs;
+    if (/^\d+$/.test(state.since)) {
+      const cut = Date.now() - Number(state.since) * 86400e3;
+      return runs.filter((r) => Date.parse(r.date) >= cut);
+    }
+    const tag = startTag(runs);
+    if (!tag) return runs;
+    // From the last run at or before the tag, so the view starts at the release.
+    const before = runs.filter((r) => r.position <= tag.position).pop();
+    return runs.filter((r) => r.position >= (before ? before.position : tag.position));
+  }
+  function startLabel(runs) {
+    const tag = state.since === "all" || /^\d+$/.test(state.since) ? null : startTag(runs);
+    return tag ? tag.name : runs[0].describe || short(runs[0].sha);
+  }
+
+  // ---- one benchmark, one measure
+  // Steps compare a run with the previous run of its environment, as `bench_history.py check`.
+  // The change over the view is chained across environments only through a commit recorded in both
+  // (its two records differ by the environment alone); environments with no such link form separate
+  // series, each from its own first point.
+  function analyse(runs, i, m) {
+    const key = `${i}:${m}`;
+    if (cache.has(key)) return cache.get(key);
+    const pts = [];
+    for (const r of runs) {
+      const v = r.values[i] ? r.values[i][m] : null;
+      if (v != null && v > 0) pts.push({ run: r, v });
+    }
+    // Anchors: env -> {series, scale}; index of a point = scale * v.
+    const anchor = new Map();
+    const bySha = new Map();
+    for (const p of pts) { if (!bySha.has(p.run.sha)) bySha.set(p.run.sha, []); bySha.get(p.run.sha).push(p); }
+    let nseries = 0;
+    for (const p of pts) {
+      if (anchor.has(p.run.env)) continue;
+      const root = { series: nseries++, scale: 1 / p.v };
+      anchor.set(p.run.env, root);
+      // Spread through commits recorded in two environments, breadth first.
+      const queue = [p.run.env];
+      while (queue.length) {
+        const env = queue.shift();
+        const a = anchor.get(env);
+        for (const q of pts) {
+          if (q.run.env !== env) continue;
+          for (const t of bySha.get(q.run.sha)) {
+            if (anchor.has(t.run.env)) continue;
+            anchor.set(t.run.env, { series: a.series, scale: a.scale * q.v / t.v });
+            queue.push(t.run.env);
+          }
+        }
+      }
+    }
+    const lastByEnv = {};
+    const steps = [];
+    let prevPt = null;
+    for (const p of pts) {
+      const a = anchor.get(p.run.env);
+      p.series = a.series;
+      p.rel = (a.scale * p.v - 1) * 100;
+      const prev = lastByEnv[p.run.env];
+      lastByEnv[p.run.env] = p;
+      if (prev) {
+        p.prev = prev;
+        p.step = (p.v - prev.v) / prev.v * 100;
+        p.flag = flagged(m, prev.v, p.v);
+        if (p.flag) steps.push(p);
+      }
+      if (prevPt && prevPt.run.env !== p.run.env) p.envChange = prevPt.run.sha === p.run.sha ? "same" : prevPt.series === p.series ? "linked" : "new";
+      prevPt = p;
+    }
+    // Each series' change from its first point to its last.
+    const series = [];
+    for (let s = 0; s < nseries; s++) {
+      const sp = pts.filter((p) => p.series === s);
+      const first = sp[0], last = sp[sp.length - 1];
+      const ratio = (1 + last.rel / 100) / (1 + first.rel / 100);
+      const net = (ratio - 1) * 100;
+      const flag = flagged(m, last.v / ratio, last.v);
+      const worse = steps.filter((p) => p.series === s && p.flag > 0).length;
+      series.push({ s, first, last, net, flag, status: flag > 0 ? (worse ? "worse" : "drift") : flag < 0 ? "better" : worse ? "recovered" : "same" });
+    }
+    const pick = series.find((x) => worseish(x.status)) || series.find((x) => x.status === "better") || series.find((x) => x.status === "recovered") || series[series.length - 1];
+    const res = { pts, steps, series, status: pick ? pick.status : "same", net: pick ? pick.net : null, main: pick };
+    cache.set(key, res);
+    return res;
+  }
+  // A benchmark over its three measures: the worst first.
+  function verdict(as) {
+    for (const s of ["worse", "drift", "recovered", "better"]) if (as.some((a) => a.status === s)) return s === "drift" ? "worse" : s;
+    return "same";
+  }
+
+  // A note when the runs shown used more than one machine model.
+  function machines(runs) {
+    const n = new Set(runs.map((r) => r.cpu || "unknown")).size;
+    return n > 1 ? ` These runs used ${n} machine models, so the metrics can be noisier.` : "";
+  }
+
+  function runLines(p, m, name) {
+    const out = [];
+    if (name) out.push([name]);
+    out.push([`${short(p.run.sha)} · ${day(p.run.date)}${p.run.describe ? " · " + p.run.describe : ""}`]);
+    if (p.run.subject) out.push([p.run.subject, "m"]);
+    out.push([`${LONG[m]}: ${count(p.v, m)} (${p.v.toLocaleString("en")})`]);
+    if (p.prev) out.push([`${p.flag > 0 ? "▲ worse: " : p.flag < 0 ? "▼ better: " : ""}${pct(p.step)} vs ${short(p.prev.run.sha)}, same environment`, p.flag > 0 ? "worse" : p.flag < 0 ? "better" : "m"]);
+    else out.push(["First run in this environment", "m"]);
+    if (p.prev && p.prev.run.cpu !== p.run.cpu) out.push([`Another machine model than ${short(p.prev.run.sha)} (${p.prev.run.cpu || "unknown"}): the step can be noisier`, "m"]);
+    if (p.envChange === "same") out.push(["Environment change on this commit: its two records give the link", "m"]);
+    else if (p.envChange === "new") out.push(["New environment, no commit recorded in both: its line starts again at 0", "m"]);
+    out.push([`${pct(p.rel)} since the start of its line`, "m"], [`${p.run.cpu || "CPU unknown"} · env ${p.run.env}`, "m"]);
+    return out;
+  }
+
+  function sparkline(a, xs) {
+    const W = 90, H = 24, P = 3;
+    const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H, class: "spark", "aria-hidden": "true" });
+    if (a.pts.length < 2) return svg;
+    const vals = a.pts.map((p) => p.rel);
+    let lo = Math.min(0, ...vals), hi = Math.max(0, ...vals);
+    const span = Math.max(hi - lo, 4), mid = (hi + lo) / 2;
+    lo = mid - span / 2; hi = mid + span / 2;
+    const x = (pos) => P + (xs.max === xs.min ? (W - 2 * P) / 2 : (pos - xs.min) / (xs.max - xs.min) * (W - 2 * P));
+    const y = (r) => P + (hi - r) / (hi - lo) * (H - 2 * P);
+    svgEl("line", { x1: P, x2: W - P, y1: y(0), y2: y(0), stroke: "var(--axis)", "stroke-width": 1 }, svg);
+    for (const s of a.series) {
+      const sp = a.pts.filter((p) => p.series === s.s);
+      if (sp.length > 1) svgEl("polyline", { points: sp.map((p) => `${x(p.run.position)},${y(p.rel)}`).join(" "), fill: "none", stroke: colorOf(a.status), "stroke-width": 1.5, "stroke-linejoin": "round" }, svg);
+    }
+    for (const p of a.steps) svgEl("circle", { cx: x(p.run.position), cy: y(p.rel), r: 2.5, fill: p.flag > 0 ? "var(--warning)" : "var(--good)" }, svg);
+    return svg;
+  }
+
+  // A measure's chart, with tags, environment changes, step markers, a crosshair and keyboard steps.
+  function chart(card, b, a, m, xs) {
+    const W = 320, H = 110, PAD = { l: 38, r: 8, t: 8, b: 14 };
+    const pts = a.pts;
+    if (!pts.length) { card.appendChild(h("div", { class: "note" }, "Not measured in this range.")); return; }
+    let lo = Math.min(0, ...pts.map((p) => p.rel)), hi = Math.max(0, ...pts.map((p) => p.rel));
+    const pad = Math.max((hi - lo) * 0.15, 0.5);
+    lo -= pad; hi += pad;
+    const x = (pos) => PAD.l + (xs.max === xs.min ? (W - PAD.l - PAD.r) / 2 : (pos - xs.min) / (xs.max - xs.min) * (W - PAD.l - PAD.r));
+    const y = (r) => PAD.t + (hi - r) / (hi - lo) * (H - PAD.t - PAD.b);
+    const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": `${b.name}: ${LONG[m]}, ${pct(a.net)}, ${pts.length} runs` }, card);
+    for (const t of niceTicks(lo, hi)) {
+      svgEl("line", { x1: PAD.l, x2: W - PAD.r, y1: y(t), y2: y(t), stroke: t === 0 ? "var(--axis)" : "var(--grid)", "stroke-width": 1 }, svg);
+      svgEl("text", { x: PAD.l - 4, y: y(t) + 3, "text-anchor": "end", "font-size": 9, fill: "var(--ink-2)" }, svg).textContent = `${t > 0 ? "+" : ""}${t}%`.replace("-", "−");
+    }
+    for (const t of D.tags || []) {
+      if (t.position < xs.min || t.position > xs.max) continue;
+      svgEl("line", { x1: x(t.position), x2: x(t.position), y1: PAD.t, y2: H - PAD.b, stroke: "var(--ref)", "stroke-width": 1.5, "stroke-dasharray": "3 2" }, svg);
+      svgEl("text", { x: x(t.position) + 2, y: H - 3, "font-size": 9, fill: "var(--ink-2)" }, svg).textContent = t.name;
+    }
+    pts.forEach((p, k) => {
+      if (!p.envChange) return;
+      const xm = (x(pts[k - 1].run.position) + x(p.run.position)) / 2;
+      svgEl("line", { x1: xm, x2: xm, y1: PAD.t, y2: H - PAD.b, stroke: "var(--ref)", "stroke-width": 1.5, "stroke-dasharray": "1 2" }, svg);
+    });
+    for (const s of a.series) {
+      const sp = pts.filter((p) => p.series === s.s);
+      if (sp.length > 1) svgEl("polyline", { points: sp.map((p) => `${x(p.run.position)},${y(p.rel)}`).join(" "), fill: "none", stroke: "var(--series)", "stroke-width": 2, "stroke-linejoin": "round" }, svg);
+    }
+    for (const p of pts) {
+      const cx = x(p.run.position), cy = y(p.rel);
+      if (p.flag > 0) svgEl("path", { d: `M${cx} ${cy - 6} L${cx + 5} ${cy + 3} L${cx - 5} ${cy + 3} Z`, fill: "var(--warning)", stroke: "var(--surface)", "stroke-width": 1.5 }, svg);
+      else if (p.flag < 0) svgEl("path", { d: `M${cx} ${cy + 6} L${cx + 5} ${cy - 3} L${cx - 5} ${cy - 3} Z`, fill: "var(--good)", stroke: "var(--surface)", "stroke-width": 1.5 }, svg);
+      else svgEl("circle", { cx, cy, r: pts.length > 60 ? 2 : 3, fill: "var(--series)", stroke: "var(--surface)", "stroke-width": 1 }, svg);
+    }
+    const cross = svgEl("line", { y1: PAD.t, y2: H - PAD.b, stroke: "var(--ink-2)", "stroke-width": 1, visibility: "hidden" }, svg);
+    const ring = svgEl("circle", { r: 5, fill: "none", stroke: "var(--ink)", "stroke-width": 1.5, visibility: "hidden" }, svg);
+    const hit = svgEl("rect", { x: PAD.l - 6, y: 0, width: W - PAD.l - PAD.r + 12, height: H, fill: "transparent", tabindex: 0, style: "cursor:pointer;outline:none" }, svg);
+    let current = null;
+    function nearest(evt) {
+      const box = svg.getBoundingClientRect();
+      const px = (evt.clientX - box.left) / box.width * W;
+      let best = pts[0];
+      // On a tie (one commit in two environments), the later record.
+      for (const p of pts) if (Math.abs(x(p.run.position) - px) <= Math.abs(x(best.run.position) - px)) best = p;
+      return best;
+    }
+    function show(p, evt) {
+      current = p;
+      const cx = x(p.run.position), cy = y(p.rel);
+      cross.setAttribute("x1", cx); cross.setAttribute("x2", cx); cross.setAttribute("visibility", "visible");
+      ring.setAttribute("cx", cx); ring.setAttribute("cy", cy); ring.setAttribute("visibility", "visible");
+      const box = svg.getBoundingClientRect();
+      showTip(runLines(p, m), evt && evt.clientX != null ? evt.clientX : box.left + cx / W * box.width, evt && evt.clientY != null ? evt.clientY : box.top + cy / H * box.height);
+    }
+    function hide() {
+      current = null;
+      cross.setAttribute("visibility", "hidden"); ring.setAttribute("visibility", "hidden");
+      hideTip();
+    }
+    hit.addEventListener("pointermove", (e) => show(nearest(e), e));
+    hit.addEventListener("pointerleave", hide);
+    hit.addEventListener("blur", hide);
+    hit.addEventListener("click", (e) => open(commitUrl(nearest(e).run.sha)));
+    hit.addEventListener("focus", () => show(pts[pts.length - 1]));
+    hit.addEventListener("keydown", (e) => {
+      const k = current ? pts.indexOf(current) : pts.length - 1;
+      if (e.key === "ArrowLeft") { show(pts[Math.max(0, k - 1)]); e.preventDefault(); }
+      else if (e.key === "ArrowRight") { show(pts[Math.min(pts.length - 1, k + 1)]); e.preventDefault(); }
+      else if (e.key === "Enter" && current) open(commitUrl(current.run.sha));
+    });
+  }
+  function niceTicks(lo, hi) {
+    const span = hi - lo || 1;
+    const raw = span / 3;
+    const mag = Math.pow(10, Math.floor(Math.log10(raw)));
+    const step = [1, 2, 2.5, 5, 10].map((s) => s * mag).find((s) => s >= raw);
+    const out = [];
+    for (let v = Math.ceil(lo / step) * step; v <= hi + 1e-9; v += step) out.push(Number(v.toFixed(6)));
+    return out;
+  }
+
+  // ---- filters shared by the views
+  function benchmarks() {
+    return D.benchmarks.map((b, i) => ({ b, i })).filter(({ b }) =>
+      (!state.area || b.area === state.area) &&
+      (!state.find || b.name.toLowerCase().includes(state.find) || (b.what || "").toLowerCase().includes(state.find)));
+  }
+  const keep = (status) => state.show === "all" || (state.show === "worse" ? worseish(status) : status === state.show);
+
+  function controls(counts) {
+    $("view").replaceChildren(...VIEWS.map(([k, l]) => h("button", { type: "button", "aria-pressed": String(state.view === k), onclick: () => { state.view = k; render(); } }, l)));
+    $("show").replaceChildren(...SHOWS.map(([k, l]) => h("button", { type: "button", "aria-pressed": String(state.show === k), onclick: () => { state.show = k; render(); } },
+      k === "all" ? l : `${l} · ${counts[k]}`)));
+    $("measure").hidden = state.view === "list";
+    $("measure").replaceChildren(...MEASURES.map((l, k) => h("button", { type: "button", "aria-pressed": String(state.m === k), onclick: () => { state.m = k; render(); } }, l)));
+  }
+
+  function summary(runs, counts, what) {
+    const drift = counts.drift ? ` (${counts.drift} by slow drift, no step over the threshold)` : "";
+    $("summary").replaceChildren(`Since ${startLabel(runs)} (${runs.length} runs, ${short(runs[0].sha)} → ${short(runs[runs.length - 1].sha)}), ${what}: `,
+      h("span", { class: counts.worse ? "worse" : "" }, `${counts.worse} worse`), drift,
+      `, `, h("span", { class: counts.better ? "better" : "" }, `${counts.better} better`), `, ${counts.recovered} regressed then recovered, ${counts.same} unchanged.`);
+  }
+  function tally(statuses) {
+    const c = { worse: 0, drift: 0, better: 0, recovered: 0, same: 0 };
+    for (const s of statuses) { if (worseish(s)) c.worse++; else c[s]++; if (s === "drift") c.drift++; }
+    return c;
+  }
+
+  // ---- list: every benchmark, its three measures, the commits where it moved
+  function listView(runs, xs) {
+    const ORDER = { worse: 0, recovered: 1, better: 2, same: 3 };
+    const items = benchmarks().map(({ b, i }) => {
+      const as = [0, 1, 2].map((m) => analyse(runs, i, m));
+      const v = verdict(as);
+      const worst = Math.max(0, ...as.filter((a) => worseish(a.status)).map((a) => a.net));
+      const best = Math.min(0, ...as.filter((a) => a.status === "better").map((a) => a.net));
+      return { b, i, as, v, key: v === "better" ? best : -worst };
+    });
+    const counts = tally(items.map((it) => (it.as.some((a) => a.status === "drift") && it.v === "worse" && !it.as.some((a) => a.status === "worse") ? "drift" : it.v)));
+    controls(counts);
+    summary(runs, counts, `${items.length} benchmarks, any measure`);
+    const shown = items.filter((it) => keep(it.v)).sort((p, q) => ORDER[p.v] - ORDER[q.v] || p.key - q.key || p.i - q.i);
+    const list = h("div", { class: "panel" }, h("div", { class: "row head" }, h("div", {}, "benchmark"), ...MEASURES.map((l) => h("div", {}, `${l}, change`)), h("div", {}, "where it moved (steps from 2% for CPU, 5% for speed and memory)")));
+    for (const it of shown) {
+      const toggle = () => { state.open.has(it.i) ? state.open.delete(it.i) : state.open.add(it.i); render(); const again = document.querySelector(`.row[data-i="${it.i}"]`); if (again) again.focus(); };
+      const row = h("div", { class: "row", tabindex: 0, role: "button", "data-i": it.i, "aria-expanded": String(state.open.has(it.i)), onclick: toggle,
+        onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } } },
+        h("div", {}, h("div", { class: "name" }, it.b.name), h("div", { class: "area" }, `${it.b.area}${it.b.what ? " · " + it.b.what : ""}`)),
+        ...it.as.map((a, m) => h("div", { class: "meas" + (a.status === "same" ? " quiet" : "") }, h("span", { class: "k" }, MEASURES[m]),
+          h("span", { class: "n " + (worseish(a.status) ? "worse" : a.status === "better" ? "better" : "") }, pct(a.net)), sparkline(a, xs))),
+        h("div", { class: "moved" }, ...chips(it.as)));
+      list.appendChild(row);
+      if (state.open.has(it.i)) {
+        const det = h("div", { class: "detail" });
+        it.as.forEach((a, m) => { const c = h("div", { class: "card" }, h("h3", {}, `${LONG[m]} · ${pct(a.net)}`)); chart(c, it.b, a, m, xs); det.appendChild(c); });
+        list.appendChild(det);
+      }
+    }
+    const hidden = items.length - shown.length;
+    if (hidden) list.appendChild(h("div", { class: "rest" }, `${hidden} other benchmarks not shown. `,
+      h("a", { href: "#", onclick: (e) => { e.preventDefault(); state.show = "all"; render(); } }, "Show everything")));
+    return list;
+  }
+  function chips(as) {
+    const out = [];
+    as.forEach((a, m) => {
+      for (const p of a.steps) {
+        out.push(h("a", { class: `chip ${p.flag > 0 ? "worse" : "better"}`, href: compareUrl(p.prev.run.sha, p.run.sha), target: "_blank", rel: "noopener",
+          title: `${LONG[m]} ${pct(p.step)} from ${short(p.prev.run.sha)} to ${short(p.run.sha)}${p.run.subject ? ": " + p.run.subject : ""}`, onclick: (e) => e.stopPropagation() },
+          `${p.flag > 0 ? "▲" : "▼"} ${MEASURES[m]} ${pct(p.step)} · ${short(p.run.sha)}`));
+      }
+      for (const s of a.series) if (s.status === "drift") out.push(h("span", { class: "chip worse" }, `${MEASURES[m]} drift: ${pct(s.net)}, no step of ${THRESHOLDS[m]}%`));
+    });
+    return out;
+  }
+
+  // ---- heatmap: benchmarks × runs, each cell the step of the run
+  function heatmapView(runs) {
+    const m = state.m;
+    const col = new Map(runs.map((r, k) => [r, k]));
+    const rows = benchmarks().map(({ b, i }) => ({ b, i, a: analyse(runs, i, m) }));
+    const counts = tally(rows.map((r) => r.a.status));
+    controls(counts);
+    summary(runs, counts, `${rows.length} benchmarks, ${LONG[m]}`);
+    const perRun = runs.map(() => 0);
+    for (const r of rows) for (const p of r.a.steps) if (p.flag > 0) perRun[col.get(p.run)]++;
+    const maxBar = Math.max(1, ...perRun);
+    const t = h("table", { class: "hm", tabindex: 0, "aria-label": `Steps of ${LONG[m]}, benchmarks by runs; arrow keys move, Enter opens the commit` });
+    const tags = h("tr", { class: "tags" }, h("td", { class: "lab" }));
+    runs.forEach((r, k) => {
+      const prev = k ? runs[k - 1].position : -Infinity;
+      const tag = D.tags.filter((x) => x.position <= r.position && x.position > prev).pop();
+      tags.appendChild(h("td", {}, tag ? h("span", {}, `◆ ${tag.name}`) : ""));
+    });
+    const bars = h("tr", { class: "bars" }, h("td", { class: "lab" }, "benchmarks this run made worse"));
+    runs.forEach((r, k) => {
+      const n = perRun[k];
+      bars.appendChild(h("td", { title: `${short(r.sha)} ${r.subject || ""}: ${n} worse` }, n ? h("div", { class: "bar", style: `height:${4 + 40 * n / maxBar}px` }) : ""));
+    });
+    t.append(tags, bars);
+    const grid = []; // [row][col] -> {td, p, b}
+    let area = null;
+    for (const { b, a } of rows) {
+      if (!keep(a.status)) continue;
+      if (b.area !== area) { area = b.area; t.appendChild(h("tr", { class: "area" }, h("td", { colspan: runs.length + 2 }, area))); }
+      const tr = h("tr", {}, h("td", { class: "lab", title: b.what || "" }, b.name));
+      const byRun = new Map(a.pts.map((p) => [p.run, p]));
+      const line = [];
+      for (const r of runs) {
+        const p = byRun.get(r);
+        if (!p) { tr.appendChild(h("td", { class: "c none" })); line.push(null); continue; }
+        const td = h("td", { class: "c" + (p.envChange ? " env" : "") + (p.step != null && Math.abs(p.step) >= 0.3 && !p.flag ? " small" : "") });
+        if (p.flag) { td.style.background = p.flag > 0 ? "var(--warning)" : "var(--good)"; td.style.opacity = Math.min(1, 0.4 + Math.abs(p.step) / 15); }
+        td.addEventListener("pointermove", (e) => showTip(runLines(p, m, b.name), e.clientX, e.clientY));
+        td.addEventListener("pointerleave", hideTip);
+        td.addEventListener("click", () => open(commitUrl(r.sha)));
+        tr.appendChild(td);
+        line.push({ td, p, b });
+      }
+      tr.appendChild(h("td", { class: "net " + (worseish(a.status) ? "worse" : a.status === "better" ? "better" : "muted") },
+        `${pct(a.net)}${a.status === "drift" ? " drift" : a.status === "recovered" ? " recovered" : ""}`));
+      t.appendChild(tr);
+      grid.push(line);
+    }
+    // Keyboard: one tab stop, arrows move over the cells with a value.
+    let cur = null;
+    const move = (r, c) => {
+      if (!grid.length) return;
+      r = Math.max(0, Math.min(grid.length - 1, r)); c = Math.max(0, Math.min(runs.length - 1, c));
+      if (cur) cur.td.classList.remove("cur");
+      cur = grid[r][c] ? { ...grid[r][c], r, c } : { td: { classList: { remove() {} } }, r, c };
+      if (grid[r][c]) { cur.td.classList.add("cur"); showTip(runLines(cur.p, m, cur.b.name), ...tipAt(cur.td)); } else hideTip();
+    };
+    t.addEventListener("focus", () => move(cur ? cur.r : 0, cur ? cur.c : runs.length - 1));
+    t.addEventListener("blur", () => { if (cur) cur.td.classList.remove("cur"); hideTip(); });
+    t.addEventListener("keydown", (e) => {
+      if (!cur) return;
+      const d = { ArrowLeft: [0, -1], ArrowRight: [0, 1], ArrowUp: [-1, 0], ArrowDown: [1, 0] }[e.key];
+      if (d) { move(cur.r + d[0], cur.c + d[1]); e.preventDefault(); }
+      else if (e.key === "Enter" && cur.p) open(commitUrl(cur.p.run.sha));
+    });
+    const legend = h("div", { class: "legend" },
+      h("span", {}, h("span", { class: "sw", style: "background:var(--warning)" }), "worse, darker = larger"),
+      h("span", {}, h("span", { class: "sw", style: "background:var(--good)" }), "better"),
+      h("span", {}, h("span", { class: "sw", style: "opacity:.8" }), `moved under ${THRESHOLDS[m]}%`),
+      h("span", {}, h("span", { class: "sw", style: "opacity:.35" }), "no change"),
+      h("span", {}, h("span", { class: "sw", style: "opacity:.35;box-shadow:inset 2px 0 0 var(--ink-2)" }), "environment change: no step"));
+    return h("div", { class: "panel hmwrap" }, legend, grid.length ? t : h("div", { class: "rest" }, "No benchmark matches."),
+      h("div", { class: "note" }, "Right column: the change over the view. Click a cell to open its commit."));
+  }
+
+  // ---- chart: the change since the start, as bars, and every benchmark on one chart
+  function chartView(runs, xs) {
+    const m = state.m;
+    const all = benchmarks().map(({ b, i }) => ({ b, i, a: analyse(runs, i, m) }));
+    const counts = tally(all.map((r) => r.a.status));
+    controls(counts);
+    summary(runs, counts, `${all.length} benchmarks, ${LONG[m]}`);
+    const moved = (r) => r.a.status !== "same";
+    const movers = all.filter((r) => moved(r) && keep(r.a.status)).sort((p, q) => q.a.net - p.a.net);
+    const lines = new Map(), names = new Map();
+    function highlight(i) {
+      for (const [k, ls] of lines) for (const l of ls) {
+        const on = i === k;
+        l.setAttribute("stroke-width", on ? 3 : l.dataset.moved ? 1.6 : 1);
+        l.setAttribute("opacity", i == null ? (l.dataset.moved ? 1 : 0.7) : on ? 1 : 0.15);
+        if (on) l.parentNode.appendChild(l);
+      }
+      for (const [k, n] of names) n.classList.toggle("on", k === i);
+    }
+    const bars = h("div", { class: "barlist" });
+    const lim = Math.max(5, ...movers.map((r) => Math.abs(r.a.net)));
+    for (const r of movers) {
+      const n = h("div", { class: "n", title: `${r.b.name}${r.b.what ? ": " + r.b.what : ""}`, tabindex: 0 }, r.b.name);
+      const w = Math.abs(r.a.net) / lim * 46, neg = r.a.net < 0;
+      const track = h("div", { class: "track" }, h("div", { class: "zero" }),
+        h("div", { class: "b", style: `background:${colorOf(r.a.status)};${neg ? "right" : "left"}:50%;width:${Math.max(w, 0.8)}%` }),
+        h("div", { class: "v", style: `${neg ? "right" : "left"}:${52 + w}%` }, pct(r.a.net) + (r.a.status === "drift" ? " drift" : r.a.status === "recovered" ? " recovered" : "")));
+      const go = () => { state.view = "list"; state.show = "all"; state.find = r.b.name.toLowerCase(); $("find").value = r.b.name; state.open.add(r.i); render(); };
+      for (const e of [n, track]) {
+        e.addEventListener("pointerenter", () => highlight(r.i));
+        e.addEventListener("pointerleave", () => highlight(null));
+        e.addEventListener("click", go);
+      }
+      n.addEventListener("focus", () => highlight(r.i));
+      n.addEventListener("blur", () => highlight(null));
+      n.addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
+      names.set(r.i, n);
+      bars.append(n, track);
+    }
+    const from = startLabel(runs);
+    const left = h("div", { class: "panel" }, h("h2", {}, `${LONG[m]}: change since ${from}`), movers.length ? bars : h("div", { class: "note" }, `Nothing moved by ${THRESHOLDS[m]}% or more.`),
+      h("div", { class: "note" }, `${all.length - movers.length} benchmarks not listed. Click one to open it in the list.`));
+
+    const W = 760, H = 360, P = { l: 44, r: 160, t: 16, b: 24 };
+    const vals = all.flatMap((r) => r.a.pts.map((p) => p.rel));
+    let lo = Math.min(-THRESHOLDS[m], ...vals), hi = Math.max(THRESHOLDS[m], ...vals);
+    const pad = (hi - lo) * 0.06; lo -= pad; hi += pad;
+    const x = (pos) => P.l + (xs.max === xs.min ? (W - P.l - P.r) / 2 : (pos - xs.min) / (xs.max - xs.min) * (W - P.l - P.r));
+    const y = (v) => P.t + (hi - v) / (hi - lo) * (H - P.t - P.b);
+    const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": `${LONG[m]} of ${all.length} benchmarks since ${from}; ${counts.worse} worse, ${counts.better} better` });
+    const step = [0.5, 1, 2, 5, 10, 20, 50, 100].find((s) => (hi - lo) / s <= 7) || 200;
+    for (let t = Math.ceil(lo / step) * step; t <= hi; t += step) {
+      svgEl("line", { x1: P.l, x2: W - P.r, y1: y(t), y2: y(t), stroke: Math.abs(t) < 1e-9 ? "var(--axis)" : "var(--grid)" }, svg);
+      svgEl("text", { x: P.l - 6, y: y(t) + 3, "text-anchor": "end", "font-size": 10, fill: "var(--ink-2)" }, svg).textContent = pct(t);
+    }
+    svgEl("rect", { x: P.l, y: y(THRESHOLDS[m]), width: W - P.l - P.r, height: y(-THRESHOLDS[m]) - y(THRESHOLDS[m]), fill: "var(--wash)" }, svg);
+    for (const t of D.tags) if (t.position >= xs.min && t.position <= xs.max) {
+      svgEl("line", { x1: x(t.position), x2: x(t.position), y1: P.t, y2: H - P.b, stroke: "var(--ref)", "stroke-dasharray": "3 2" }, svg);
+      svgEl("text", { x: x(t.position) + 3, y: H - P.b + 14, "font-size": 10, fill: "var(--ink-2)" }, svg).textContent = t.name;
+    }
+    runs.forEach((r, k) => {
+      if (!k || r.env === runs[k - 1].env) return;
+      const xm = (x(runs[k - 1].position) + x(r.position)) / 2;
+      svgEl("line", { x1: xm, x2: xm, y1: P.t, y2: H - P.b, stroke: "var(--ref)", "stroke-dasharray": "1 3" }, svg);
+    });
+    for (const r of [...all].sort((p, q) => (moved(p) && keep(p.a.status)) - (moved(q) && keep(q.a.status)))) {
+      const ls = [];
+      const lit = moved(r) && keep(r.a.status);
+      const color = lit ? colorOf(r.a.status) : "var(--axis)";
+      for (const s of r.a.series) {
+        const sp = r.a.pts.filter((p) => p.series === s.s);
+        if (sp.length < 2) continue;
+        const l = svgEl("polyline", { points: sp.map((p) => `${x(p.run.position)},${y(p.rel)}`).join(" "), fill: "none", stroke: color, "stroke-width": lit ? 1.6 : 1, "stroke-linejoin": "round", "pointer-events": "none" }, svg);
+        if (lit) l.dataset.moved = "1";
+        ls.push(l);
+      }
+      lines.set(r.i, ls);
+    }
+    // Labels at the end of the movers' lines, spread so they do not overlap.
+    const labs = movers.slice(0, 16).filter((r) => r.a.main).map((r) => ({ r, y: y(r.a.main.last.rel) })).sort((p, q) => p.y - q.y);
+    for (let k = 1; k < labs.length; k++) labs[k].y = Math.max(labs[k].y, labs[k - 1].y + 12);
+    for (const L of labs) {
+      const t = svgEl("text", { x: W - P.r + 6, y: L.y + 3, "font-size": 10, fill: colorOf(L.r.a.status) }, svg);
+      t.textContent = `${L.r.b.name} ${pct(L.r.a.net)}`;
+      t.addEventListener("pointerenter", () => highlight(L.r.i));
+      t.addEventListener("pointerleave", () => highlight(null));
+    }
+    const hit = svgEl("rect", { x: P.l, y: P.t, width: W - P.l - P.r, height: H - P.t - P.b, fill: "transparent", style: "cursor:pointer" }, svg);
+    const nearest = (e) => {
+      const b = svg.getBoundingClientRect();
+      const px = (e.clientX - b.left) / b.width * W, py = (e.clientY - b.top) / b.height * H;
+      let best = null, bd = Infinity;
+      for (const r of all) {
+        if (!r.a.pts.length) continue;
+        let p = r.a.pts[0];
+        for (const q of r.a.pts) if (Math.abs(x(q.run.position) - px) <= Math.abs(x(p.run.position) - px)) p = q;
+        const d = Math.abs(y(p.rel) - py) - (moved(r) ? 4 : 0);
+        if (d < bd) { bd = d; best = { r, p }; }
+      }
+      return best;
+    };
+    hit.addEventListener("pointermove", (e) => { const n = nearest(e); if (!n) return; highlight(n.r.i); showTip(runLines(n.p, m, n.r.b.name), e.clientX, e.clientY); });
+    hit.addEventListener("pointerleave", () => { highlight(null); hideTip(); });
+    hit.addEventListener("click", (e) => { const n = nearest(e); if (n) open(commitUrl(n.p.run.sha)); });
+    highlight(null);
+    const right = h("div", { class: "panel big" }, h("h2", {}, `${LONG[m]}, % since ${from}, ${runs.length} runs`), svg,
+      h("div", { class: "note" }, `Grey: benchmarks under the threshold; shaded band: ±${THRESHOLDS[m]}%. Dashed lines are releases, dotted ones environment changes. Hover a line or a bar to pick one out.${machines(runs)}`));
+    return h("div", { class: "layout" }, left, right);
+  }
+
+  function render() {
+    cache.clear();
+    hideTip();
+    const runs = visibleRuns();
+    const out = $("out");
+    out.replaceChildren();
+    if (!runs.length) { $("status").textContent = "No runs in this range."; $("summary").textContent = ""; controls(tally([])); return; }
+    $("status").textContent = "";
+    const xs = { min: runs[0].position, max: runs[runs.length - 1].position };
+    out.appendChild(state.view === "heatmap" ? heatmapView(runs) : state.view === "chart" ? chartView(runs, xs) : listView(runs, xs));
+  }
+
+  function bind() {
+    const sel = $("since");
+    const tags = D.tags.filter((t) => D.runs.length && t.position >= D.runs[0].position && t.position <= D.runs[D.runs.length - 1].position).reverse();
+    for (const [v, l] of [["release", "last release"], ...tags.slice(1).map((t) => [t.name, t.name]), ["all", "all runs"], ["90", "last 90 days"], ["30", "last 30 days"]]) sel.appendChild(h("option", { value: v }, l));
+    sel.addEventListener("change", () => { state.since = sel.value; render(); });
+    for (const a of new Set(D.benchmarks.map((b) => b.area))) $("area").appendChild(h("option", { value: a }, a));
+    $("area").addEventListener("change", (e) => { state.area = e.target.value; render(); });
+    $("find").addEventListener("input", (e) => { state.find = e.target.value.trim().toLowerCase(); render(); });
+  }
+
+  const src = $("source");
+  const web = (() => { try { return /^https?:$/.test(new URL(dataUrl, location.href).protocol); } catch (e) { return false; } })();
+  src.append("Data: ", web ? h("a", { href: dataUrl }, dataUrl) : dataUrl);
+  fetch(dataUrl, { cache: "no-cache" })
+    .then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
+    .then((data) => { D = data; D.tags = D.tags || []; bind(); render(); })
+    .catch((err) => { $("status").textContent = `Could not load ${dataUrl}: ${err.message}.`; });
+})();
+</script>
+</body>
+</html>
