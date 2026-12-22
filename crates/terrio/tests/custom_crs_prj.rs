@@ -56,11 +56,8 @@ fn a_shapefile_prj_keeps_the_name_of_a_custom_geographic_crs() {
     assert!(prj.starts_with(r#"GEOGCS["Survey ""7"" grid","#) && prj.contains("6378100,298.5"), "{prj}");
 }
 
-/// A bound CRS, as PROJ writes a CRS with a `+towgs84` shift: WKT 1 holds the shift in `TOWGS84`.
-#[test]
-fn a_shapefile_prj_holds_a_bound_crs_as_wkt1() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("points.shp").to_str().unwrap().to_string();
+/// `source` bound to WGS 84 by a shift, as PROJ writes a CRS with `+towgs84`.
+fn bound(source: &str) -> String {
     let target = concat!(
         r#"GEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],"#,
         r#"PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]],CS[ellipsoidal,2],"#,
@@ -72,10 +69,18 @@ fn a_shapefile_prj_holds_a_bound_crs_as_wkt1() {
         r#"PARAMETER["X-axis translation",598.1,ID["EPSG",8605]],PARAMETER["Y-axis translation",73.7,ID["EPSG",8606]],"#,
         r#"PARAMETER["Z-axis translation",418.2,ID["EPSG",8607]]]"#
     );
+    format!("BOUNDCRS[SOURCECRS[{source}],TARGETCRS[{target}],{shift}]")
+}
+
+/// A bound CRS, as PROJ writes a CRS with a `+towgs84` shift: WKT 1 holds the shift in `TOWGS84`.
+#[test]
+fn a_shapefile_prj_holds_a_bound_crs_as_wkt1() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("points.shp").to_str().unwrap().to_string();
     let source = CUSTOM.replace("World Geodetic System 1984", "Survey datum").replace(r#"BASEGEOGCRS["WGS 84""#, r#"BASEGEOGCRS["Survey""#);
     let mut layer = Layer::new("points");
     layer.add_feature(Some(Geometry::Point(Coord { x: 12000.0, y: 34000.0, z: None, m: None })), &[]).unwrap();
-    layer.set_crs_wkt(Some(format!("BOUNDCRS[SOURCECRS[{source}],TARGETCRS[{target}],{shift}]")));
+    layer.set_crs_wkt(Some(bound(&source)));
     terrio::write_vector(&[layer], &path, &Default::default()).unwrap();
     let prj = std::fs::read_to_string(dir.path().join("points.prj")).unwrap();
     assert!(prj.starts_with(r#"PROJCS["custom TM","#) && prj.contains("TOWGS84[598.1,73.7,418.2"), "{prj}");
@@ -117,4 +122,11 @@ fn a_raster_prj_keeps_the_height_of_an_unregistered_compound_crs() {
     terrio::write_raster_dataset(&raster, out.to_str().unwrap(), &Default::default()).unwrap();
     let prj = std::fs::read_to_string(dir.path().join("out.prj")).unwrap();
     assert!(prj.starts_with("COMPD_CS[") && prj.contains(r#"VERT_CS["Belfast height""#) && prj.contains(r#""32615""#), "{prj}");
+
+    // A shift to WGS 84 is no part of the two codes: the definition is kept whole.
+    let shifted = format!(r#"COMPOUNDCRS["shifted",{},{vertical}]"#, bound(&horizontal));
+    std::fs::write(dir.path().join("grid.prj"), &shifted).unwrap();
+    let raster = terrio::open_raster(grid.to_str().unwrap()).unwrap();
+    terrio::write_raster_dataset(&raster, out.to_str().unwrap(), &Default::default()).unwrap();
+    assert_eq!(std::fs::read_to_string(dir.path().join("out.prj")).unwrap(), shifted);
 }
