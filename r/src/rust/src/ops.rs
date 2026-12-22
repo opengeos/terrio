@@ -155,7 +155,7 @@ pub fn tr_warp_impl(
     for (k, v) in wo_pairs {
         match k.to_ascii_uppercase().as_str() {
             "SOURCE_EXTRA" => {
-                opts.source_extra = Some(v.trim().parse().map_err(|_| savvy::Error::new("SOURCE_EXTRA must be an integer"))?);
+                opts.source_extra = Some(v.trim().parse().map_err(|_| savvy::Error::new("SOURCE_EXTRA must be a non-negative integer"))?);
             }
             "SAMPLE_STEPS" if v.trim().eq_ignore_ascii_case("ALL") => opts.sample_steps_all = true,
             _ => return Err(savvy::Error::new(format!("unsupported warp option '{k}'"))),

@@ -35,7 +35,12 @@ fn local_file_stamp(path: &str) -> Option<(u64, Option<std::time::SystemTime>)> 
 
 impl SourcePath {
     fn from_open_path(path: &str) -> Self {
-        let resolved = std::fs::canonicalize(path).ok().and_then(|p| p.into_os_string().into_string().ok());
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut resolved = std::fs::canonicalize(path).ok().and_then(|p| p.into_os_string().into_string().ok());
+        #[cfg(windows)]
+        if let Some(s) = resolved.as_deref().and_then(|s| s.strip_prefix(r"\\?\")) {
+            resolved = Some(s.to_string());
+        }
         let stamp = resolved.as_deref().and_then(local_file_stamp);
         Self { path: resolved.unwrap_or_else(|| path.to_string()), stamp }
     }

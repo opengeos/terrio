@@ -112,14 +112,18 @@ sampling, and \code{NULL} (default) follows \code{TERRIO_WARP_GRID} / core defau
 transformer options (matching \code{gdalwarp -to}).}
 
 \item{warp_options}{Optional named list or named character vector of warp
-options (matching \code{gdalwarp -wo}: \code{SOURCE_EXTRA}, \code{SAMPLE_STEPS}).}
+options (matching \code{gdalwarp -wo}): \code{SOURCE_EXTRA} (integer) and
+\code{SAMPLE_STEPS} (only \code{"ALL"} is accepted). Unsupported keys or values
+error.}
 
 \item{init}{Optional \code{terrio_rast} holding initial values for the output
 grid; pixels no valid source pixel reaches keep those values.}
 
 \item{dst}{Optional output path. The result is written there and \code{tr_warp()}
 returns it opened lazily. Warped VRT output (\code{.vrt} or \code{format = "VRT"})
-is supported for single-source path-backed rasters.}
+is supported for single-source path-backed rasters without \code{cutline},
+\code{compress}, \code{tile_size}, \code{bigtiff}, \code{options}, or \code{init};
+VRT output maps \code{"auto"} alpha handling to \code{"none"}.}
 
 \item{format}{Output format name for \code{dst} (e.g. \code{"GTiff"}, \code{"COG"});
 default from the file extension.}

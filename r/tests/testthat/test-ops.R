@@ -653,11 +653,14 @@ test_that("tr_warp with dst streams path-backed rasters identically to in-memory
 
   # Warped VRT output works for a path-backed lazy raster.
   vrt_file <- tempfile(fileext = ".vrt")
-  on.exit(unlink(vrt_file), add = TRUE)
-  vrt <- tr_warp(tr_raster(src_file), "EPSG:3857", resampling = "bilinear", dst = vrt_file)
+  vrt_trim <- tempfile(fileext = ".txt")
+  on.exit(unlink(c(vrt_file, vrt_trim)), add = TRUE)
+  vrt <- tr_warp(tr_raster(src_file), "EPSG:3857", resampling = "bilinear", dst_nodata = -9999, dst = vrt_file)
   expect_true(file.exists(vrt_file))
   expect_identical(dim(vrt), dim(mem))
   expect_equal(tr_read(vrt), tr_read(mem))
+  vrt2 <- tr_warp(tr_raster(src_file), "EPSG:3857", resampling = "bilinear", dst_nodata = -9999, dst = vrt_trim, format = " VRT ")
+  expect_identical(dim(vrt2), dim(mem))
 })
 
 test_that("tr_warp validates options early and exposes kernel_version, grid_invariant, alpha, and cutline guards", {
