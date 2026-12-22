@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 //! GDAL 3.13.3 conformance geospatial operations (`warp`, `crop`, `project_xy`,
-//! `zonal`, `dem`, `contour`, `rasterize`, `sample`), and `interpolate_na`.
+//! `zonal`, `dem`, `contour`, `rasterize`, `sample`). `interpolate_na` has no GDAL equivalent.
 
 use savvy::{IntegerSexp, NotAvailableValue, OwnedListSexp, OwnedRealSexp, RealSexp, Sexp, StringSexp, savvy};
 use terrio::{
@@ -290,6 +290,10 @@ pub fn tr_interpolate_na_impl(r: &TrRast, method: &str, band: i32, nan_missing: 
     let out = r.dispatch(
         |ds| fill(ds, band, None),
         |g| {
+            // One plane read alone would pass for a real band.
+            if g.is_complex() {
+                return Err(savvy::Error::new("interpolate_na requires real-valued bands"));
+            }
             let window = Window::full(cols, rows);
             // Only the band to fill is read, and it becomes band 1.
             let ds = g.read_window(window, &WindowOptions { bands: vec![band], overview: None }).map_err(to_err)?;

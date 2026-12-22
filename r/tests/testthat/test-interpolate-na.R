@@ -77,6 +77,10 @@ test_that("tr_interpolate_na uses the mask of a file by default", {
   eager <- tr_raster(path, lazy = FALSE)
   expect_identical(unname(as.matrix(tr_interpolate_na(eager))), values)
   expect_equal(unname(as.matrix(tr_interpolate_na(eager, "linear", mask = values != 0))), plane, tolerance = 1e-9)
+  # The file has no nodata value, so pixels outside the hull are unchanged.
+  corner <- matrix(TRUE, nrow(values), ncol(values))
+  corner[1, 1] <- FALSE
+  expect_identical(unname(as.matrix(tr_interpolate_na(path, "linear", mask = corner))), values)
   # A mask given instead replaces the file's.
   expect_identical(unname(as.matrix(tr_interpolate_na(path, mask = matrix(1, 7, 8)))), values)
 })
@@ -120,4 +124,31 @@ test_that("tr_interpolate_na refuses bad arguments", {
     expect_error(tr_interpolate_na(r, band = band), "1-based integer")
   }
   expect_error(tr_interpolate_na(r, nan_missing = NA), "`TRUE` or `FALSE`")
+})
+
+test_that("tr_interpolate_na refuses complex rasters, lazy or eager", {
+  path <- tempfile(fileext = ".tif")
+  on.exit(unlink(path))
+  # A 2 x 1 complex64 TIFF, which `tr_write()` cannot make.
+  tags <- rbind(
+    c(256, 3, 1, 2), c(257, 3, 1, 1), c(258, 3, 1, 64), c(259, 3, 1, 1), c(262, 3, 1, 1),
+    c(273, 4, 1, 0), c(277, 3, 1, 1), c(278, 3, 1, 1), c(279, 4, 1, 16), c(339, 3, 1, 6)
+  )
+  # The pixels follow the 8 bytes of the header and the directory.
+  tags[tags[, 1] == 273, 4] <- 8 + 2 + nrow(tags) * 12 + 4
+  con <- file(path, "wb")
+  writeBin(charToRaw("II"), con)
+  writeBin(42L, con, size = 2, endian = "little")
+  writeBin(8L, con, size = 4, endian = "little")
+  writeBin(nrow(tags), con, size = 2, endian = "little")
+  for (i in seq_len(nrow(tags))) {
+    writeBin(as.integer(tags[i, 1:2]), con, size = 2, endian = "little")
+    writeBin(as.integer(tags[i, 3:4]), con, size = 4, endian = "little")
+  }
+  writeBin(0L, con, size = 4, endian = "little")
+  writeBin(c(1, 100, 2, 100), con, size = 4, endian = "little")
+  close(con)
+  for (lazy in c(TRUE, FALSE)) {
+    expect_error(tr_interpolate_na(tr_raster(path, lazy = lazy)), "real-valued")
+  }
 })

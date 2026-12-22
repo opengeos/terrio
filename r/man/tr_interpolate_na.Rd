@@ -18,13 +18,15 @@ tr_interpolate_na(
 \item{method}{Interpolation method: \code{"nearest"} (default), which keeps the
 band's type; \code{"linear"} over the Delaunay triangulation of the valid pixels;
 or \code{"cubic"} (Clough-Tocher). \code{"linear"} and \code{"cubic"} give \code{"float64"} and
-leave nodata outside the convex hull of the valid pixels.}
+give nodata outside the convex hull of the valid pixels, or leave these pixels
+unchanged if the band has no nodata value.}
 
 \item{band}{1-based index of the band to fill (default \code{1L}).}
 
 \item{mask}{Optional \code{terrio_rast} of the size of \code{x}, or a path, matrix or
 other input of \code{\link[=tr_raster]{tr_raster()}}, whose first band is zero (\code{FALSE} in a matrix)
-at the pixels to fill and nonzero at the valid ones. It replaces the nodata
+at the pixels to fill and nonzero at the valid ones. Its values are rounded and
+clamped to 0-255, as GDAL reads a mask, so -1 and 0.1 are zero. It replaces the nodata
 value and the mask of the file \code{x} reads, which are used by default. A raster
 opened with \code{lazy = FALSE} does not keep the file's mask.}
 
