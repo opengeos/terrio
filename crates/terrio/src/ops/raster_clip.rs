@@ -18,14 +18,15 @@ use crate::{Error, Result, Window};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BboxSnap {
     /// Round outward so every pixel overlapping the bbox (beyond GDAL's 0.001-pixel boundary
-    /// tolerance) is included, as `gdal raster clip --bbox` does.
+    /// tolerance) is included, as `gdal raster clip --bbox` does (reference: GDAL 3.13.3).
     #[default]
     Out,
     /// Round inward so only whole pixels lying inside the bbox (within a symmetric 0.001-pixel
     /// boundary tolerance) are included.
     In,
-    /// Snap each edge to the nearest pixel boundary, breaking half-pixel ties outward (keeping
-    /// every pixel whose center lies within or on the bbox).
+    /// Snap each edge to the nearest pixel boundary, breaking half-pixel ties outward (within a
+    /// 1e-7-pixel tolerance for floating-point coordinate inversion; keeping every pixel whose
+    /// center lies within or on the bbox).
     Near,
 }
 
@@ -44,7 +45,7 @@ impl BboxSnap {
 /// The window of a north-up `width` x `height` grid with geotransform `gt` that covers `bbox`
 /// (`[xmin, ymin, xmax, ymax]`), rounded to whole pixels: an edge within GDAL's 0.001-pixel
 /// tolerance of a pixel boundary snaps to that boundary (inward or outward), and other edges
-/// round outward.
+/// round outward (reference: GDAL 3.13.3).
 ///
 /// # Errors
 ///
@@ -87,10 +88,18 @@ pub fn bbox_window_snapped(gt: &[f64; 6], width: usize, height: usize, bbox: [f6
     if out_x0 < 0. || out_y0 < 0. || out_x1 > width as f64 || out_y1 > height as f64 {
         return Err(invalid("raster clip bbox must lie within the source"));
     }
+    // Absorb binary64 coordinate-inversion round-trip error at half-pixel ties without
+    // shifting coordinates deliberately past a pixel center (e.g. 1e-3 px).
+    const NEAR_TIE_EPS: f64 = 1e-7;
     let (x0, y0, x1, y1) = match snap {
         BboxSnap::Out => (out_x0, out_y0, out_x1, out_y1),
         BboxSnap::In => ((u0 - 0.001).ceil(), (v0 - 0.001).ceil(), (u1 + 0.001).floor(), (v1 + 0.001).floor()),
-        BboxSnap::Near => ((u0 - 0.5).ceil(), (v0 - 0.5).ceil(), (u1 + 0.5).floor(), (v1 + 0.5).floor()),
+        BboxSnap::Near => (
+            (u0 - 0.5 - NEAR_TIE_EPS).ceil(),
+            (v0 - 0.5 - NEAR_TIE_EPS).ceil(),
+            (u1 + 0.5 + NEAR_TIE_EPS).floor(),
+            (v1 + 0.5 + NEAR_TIE_EPS).floor(),
+        ),
     };
     if x0 < 0. || y0 < 0. || x1 > width as f64 || y1 > height as f64 {
         return Err(invalid("raster clip bbox must lie within the source"));
@@ -298,6 +307,10 @@ mod tests {
         assert_eq!((w_tie.x, w_tie.y, w_tie.width, w_tie.height), (1, 2, 3, 4));
         let w_past = bbox_window_snapped(&GT, 10, 10, [115.01, 145.01, 134.99, 174.99], BboxSnap::Near).unwrap();
         assert_eq!((w_past.x, w_past.y, w_past.width, w_past.height), (2, 3, 1, 2));
+        // Fractional-resolution half-pixel tie where `(bbox - gt[0]) / gt[1]` incurs binary64 round-trip error.
+        let gt_frac = [100.0, 0.1, 0.0, 200.0, 0.0, -10.0];
+        let w_frac_tie = bbox_window_snapped(&gt_frac, 10, 10, [100.15, 145.0, 100.35, 175.0], BboxSnap::Near).unwrap();
+        assert_eq!((w_frac_tie.x, w_frac_tie.y, w_frac_tie.width, w_frac_tie.height), (1, 2, 3, 4));
 
         // Symmetric 0.001-pixel edge tolerance in In.
         let w_in_tol = bbox_window_snapped(&GT, 10, 10, [110.005, 149.995, 129.995, 180.005], BboxSnap::In).unwrap();

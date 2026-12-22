@@ -28,7 +28,9 @@
 #' @param snap Grid snapping rule for unmasked clips (`mask = FALSE`): `"out"`
 #'   (default, matching `gdal raster clip --bbox`), `"in"` (whole pixels inside
 #'   the extent), or `"near"` (nearest pixel boundary, breaking half-pixel ties
-#'   outward).
+#'   outward). In all modes the input extent must lie within `x` (within GDAL's
+#'   0.001-pixel boundary tolerance) and cover at least one whole pixel after
+#'   snapping.
 #' @return A clipped `terrio_rast`.
 #' @export
 #' @examples

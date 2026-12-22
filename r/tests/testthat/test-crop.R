@@ -75,6 +75,12 @@ test_that("tr_clip(snap = ) supports 'out', 'in', and 'near' on extents and rast
   expect_equal(as.numeric(tr_bounds(tr_clip(r, c(xmin = 110.005, ymin = 149.995, xmax = 129.995, ymax = 180.005), snap = "in"))),
                c(110, 150, 130, 180))
 
+  # Fractional-resolution half-pixel tie under IEEE-754 round-trip error
+  r_frac <- tr_raster(matrix(seq_len(100), 10L, 10L, byrow = TRUE),
+                      ext = c(xmin = 100, ymin = 100, xmax = 101, ymax = 200), crs = "EPSG:3857")
+  expect_equal(as.numeric(tr_bounds(tr_clip(r_frac, c(xmin = 100.15, ymin = 145, xmax = 100.35, ymax = 175), snap = "near"))),
+               c(100.1, 140, 100.4, 180), tolerance = 1e-9)
+
   # Raster template input
   tmpl <- tr_raster(matrix(1, 2L, 2L), ext = ext, crs = "EPSG:3857")
   expect_equal(as.numeric(tr_bounds(tr_clip(r, tmpl, snap = "in"))), c(120, 150, 130, 170))
@@ -92,11 +98,11 @@ test_that("tr_clip(snap = ) supports 'out', 'in', and 'near' on same-CRS and cro
   r_utm <- utm_raster()
   poly_wgs <- tr_vector("POLYGON ((-105 40, -104.7 40.1, -104.6 40.3, -104.9 40.35, -105 40))", crs = "EPSG:4326")
   b_out <- as.numeric(tr_bounds(tr_clip(r_utm, poly_wgs, snap = "out")))
+  b_near <- as.numeric(tr_bounds(tr_clip(r_utm, poly_wgs, snap = "near")))
   b_in <- as.numeric(tr_bounds(tr_clip(r_utm, poly_wgs, snap = "in")))
-  expect_gte(b_in[1L], b_out[1L])
-  expect_gte(b_in[2L], b_out[2L])
-  expect_lte(b_in[3L], b_out[3L])
-  expect_lte(b_in[4L], b_out[4L])
+  expect_equal(b_out, c(500000, 4427700, 534200, 4466700), tolerance = 1e-9)
+  expect_equal(b_near, c(500000, 4427800, 534100, 4466700), tolerance = 1e-9)
+  expect_equal(b_in, c(500000, 4427800, 534100, 4466600), tolerance = 1e-9)
 })
 
 test_that("tr_clip(snap = ) rejects empty snapped windows, out-of-bounds extents, invalid snap values, and mask = TRUE", {

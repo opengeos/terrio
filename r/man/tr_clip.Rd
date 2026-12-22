@@ -24,7 +24,9 @@ nodata and crop to them. A raster with no nodata value keeps \code{0} there.}
 \item{snap}{Grid snapping rule for unmasked clips (\code{mask = FALSE}): \code{"out"}
 (default, matching \verb{gdal raster clip --bbox}), \code{"in"} (whole pixels inside
 the extent), or \code{"near"} (nearest pixel boundary, breaking half-pixel ties
-outward).}
+outward). In all modes the input extent must lie within \code{x} (within GDAL's
+0.001-pixel boundary tolerance) and cover at least one whole pixel after
+snapping.}
 }
 \value{
 A clipped \code{terrio_rast}.
