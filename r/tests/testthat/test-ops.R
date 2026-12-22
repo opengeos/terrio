@@ -570,8 +570,8 @@ test_that("tr_warp(cutline_all_touched = TRUE) and tr_clip(mask = TRUE, all_touc
     ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4),
     crs = "EPSG:4326"
   )
-  # Small polygon inside cell centers misses all pixel centers except none,
-  # but touches multiple cells.
+  # Small polygon inside the bottom row misses all pixel centers (y = 0.5)
+  # but touches the cell.
   poly <- tr_vector("POLYGON ((0.1 0.1, 0.9 0.1, 0.9 0.4, 0.1 0.4, 0.1 0.1))", crs = "EPSG:4326")
   w_def <- tr_warp(r, cutline = poly, crop_to_cutline = TRUE, dst_nodata = -99)
   w_all <- tr_warp(r, cutline = poly, crop_to_cutline = TRUE, cutline_all_touched = TRUE, dst_nodata = -99)
@@ -593,4 +593,23 @@ test_that("tr_dem rejects color-relief flags for other products and treats NA as
     tr_read(tr_dem(r, "slope", scale = NA_real_)),
     tr_read(tr_dem(r, "slope"))
   )
+})
+
+test_that("guards reject integer overflow, bad dst, wrong product flags, and non-scalar processing", {
+  r <- tr_raster(
+    matrix(seq_len(16), 4, 4, byrow = TRUE),
+    ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4),
+    crs = "EPSG:3857"
+  )
+  z <- tr_vector("POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0))", crs = "EPSG:3857")
+  expect_error(tr_warp(r, dst = tempfile(fileext = ".tif"), tile_size = 3e9), "tile_size")
+  expect_error(tr_warp(r, dst = c("a.tif", "b.tif")), "dst")
+  expect_error(tr_warp(r, dst = NA_character_), "dst")
+  expect_error(tr_zonal_stats(z, r, decimal_places = 16L), "0 and 15")
+  expect_error(tr_zonal_stats(z, r, decimal_places = 3e9), "0 and 15")
+  expect_error(tr_zonal_stats(z, r, weight_band = 3e9), "weight_band")
+  expect_error(tr_dem(r, c("slope", "aspect")), "processing")
+  expect_error(tr_dem(r, "slope", combined = TRUE), "hillshade")
+  expect_error(tr_dem(r, "hillshade", percent = TRUE), "slope")
+  expect_error(tr_dem(r, "slope", trigonometric = TRUE), "aspect")
 })

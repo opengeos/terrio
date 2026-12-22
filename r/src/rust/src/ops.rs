@@ -364,6 +364,15 @@ pub fn tr_dem_impl(
         return invalid("`alpha`, `exact_color_entry` and `nearest_color_entry` apply to \"color-relief\" only");
     }
     let product = if color { None } else { Some(DemProduct::parse(processing).map_err(to_err)?) };
+    if product != Some(DemProduct::Slope) && percent {
+        return invalid("`percent` applies to \"slope\" only");
+    }
+    if product != Some(DemProduct::Aspect) && (trigonometric || zero_for_flat) {
+        return invalid("`trigonometric` and `zero_for_flat` apply to \"aspect\" only");
+    }
+    if product != Some(DemProduct::Hillshade) && (combined || multidirectional || igor || !azimuth.is_nan() || !altitude.is_nan()) {
+        return invalid("`combined`, `multidirectional`, `igor`, `azimuth` and `altitude` apply to \"hillshade\" only");
+    }
     if color != !color_file.is_empty() {
         return invalid("`color_file` is needed by \"color-relief\", and only by it");
     }

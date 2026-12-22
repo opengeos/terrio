@@ -192,6 +192,9 @@ tr_warp <- function(
   if (!is.numeric(error_threshold) || length(error_threshold) != 1L || !is.finite(error_threshold) || error_threshold < 0) {
     stop("`error_threshold` must be a single non-negative finite number.", call. = FALSE)
   }
+  if (!is.null(dst) && (!is.character(dst) || length(dst) != 1L || is.na(dst))) {
+    stop("`dst` must be a single non-missing file path or `NULL`.", call. = FALSE)
+  }
   .check_tile_size(tile_size)
   co <- .pack_write_options(options)
   keys <- co$keys
@@ -364,10 +367,10 @@ tr_zonal_stats <- function(
   if (anyDuplicated(bands)) {
     stop("`bands` must be unique.", call. = FALSE)
   }
-  if (!is.null(decimal_places) && (!is.numeric(decimal_places) || length(decimal_places) != 1L || !is.finite(decimal_places) || decimal_places < 0 || decimal_places != floor(decimal_places))) {
-    stop("`decimal_places` must be a non-negative integer.", call. = FALSE)
+  if (!is.null(decimal_places) && (!is.numeric(decimal_places) || length(decimal_places) != 1L || !is.finite(decimal_places) || decimal_places < 0 || decimal_places > 15 || decimal_places != floor(decimal_places))) {
+    stop("`decimal_places` must be an integer between 0 and 15.", call. = FALSE)
   }
-  if (!is.numeric(weight_band) || length(weight_band) != 1L || !is.finite(weight_band) || weight_band < 1 || weight_band != floor(weight_band)) {
+  if (!is.numeric(weight_band) || length(weight_band) != 1L || !is.finite(weight_band) || weight_band < 1 || weight_band > .Machine$integer.max || weight_band != floor(weight_band)) {
     stop("`weight_band` must be an integer >= 1.", call. = FALSE)
   }
   plan <- TrZonalPlan$new()
@@ -485,6 +488,9 @@ tr_dem <- function(
   }
   if (missing(processing)) {
     stop("`processing` is required, e.g. \"slope\" or \"color-relief\".", call. = FALSE)
+  }
+  if (!is.character(processing) || length(processing) != 1L || is.na(processing)) {
+    stop("`processing` must be a single non-missing character string.", call. = FALSE)
   }
   num <- function(v, name) {
     if (is.null(v) || (length(v) == 1L && is.na(v))) return(NaN)
@@ -1090,7 +1096,7 @@ tr_sample <- function(
 }
 
 .check_tile_size <- function(tile_size) {
-  if (!is.null(tile_size) && (!is.numeric(tile_size) || length(tile_size) != 1L || !is.finite(tile_size) || tile_size <= 0 || tile_size != floor(tile_size))) {
+  if (!is.null(tile_size) && (!is.numeric(tile_size) || length(tile_size) != 1L || !is.finite(tile_size) || tile_size <= 0 || tile_size > .Machine$integer.max || tile_size != floor(tile_size))) {
     stop("`tile_size` must be a positive integer or `NULL`.", call. = FALSE)
   }
 }
