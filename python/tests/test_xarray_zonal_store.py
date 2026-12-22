@@ -203,6 +203,7 @@ def test_what_cf_polygons_cannot_store_is_refused():
         stats.rename(None).terrio.encode_geometry()
     for bad, error in [
         (None, "geometry 1 is missing"),
+        (np.nan, "geometry 1 is missing"),
         (shapely.Point(1, 2), "geometry 1 is not a polygon"),
         (shapely.Polygon(), "geometry 1 is empty"),
     ]:

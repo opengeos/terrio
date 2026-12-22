@@ -308,17 +308,21 @@ def encode_geometry(ds: xarray.Dataset) -> xarray.Dataset:
     geometries = ds["geometry"].values.astype(object)
     buffers = (bytes, bytearray, memoryview)  # WKB, as databases return it
     kinds = set(map(type, geometries))
-    # xarray fills gaps with NaN, as a float or a NumPy float64, which is a float too.
-    if all(issubclass(kind, (*buffers, type(None), float)) for kind in kinds):
+    # xarray fills gaps with NaN (Python float or NumPy floating scalar).
+    if all(issubclass(kind, (*buffers, type(None), float, np.floating)) for kind in kinds):
         missing = np.flatnonzero([not isinstance(g, buffers) for g in geometries])
         wkb = [] if missing.size else [bytes(g) for g in geometries]
     else:
         shapely = _shapely()
-        if not kinds.isdisjoint(buffers):
+        if any(issubclass(kind, buffers) for kind in kinds):
             at = np.array([isinstance(g, buffers) for g in geometries])
             geometries[at] = shapely.from_wkb([bytes(g) for g in geometries[at]])
         missing = np.flatnonzero(~shapely.is_geometry(geometries))
-        wkb = shapely.to_wkb(geometries, output_dimension=2, include_srid=False).tolist()
+        wkb = (
+            []
+            if missing.size
+            else shapely.to_wkb(geometries, output_dimension=2, include_srid=False).tolist()
+        )
     if missing.size:
         raise ValueError(f"geometry {missing[0]} is missing: CF geometries cannot store it")
     arrays = _terrio._polygons_to_cf(wkb)
