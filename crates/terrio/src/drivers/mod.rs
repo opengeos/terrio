@@ -1223,6 +1223,8 @@ mod remote_range_tests {
 
     /// A remote file named for netCDF or HDF5 whose first bytes show another format is refused after
     /// them, as before: one request of at most 16 KiB, not a search for a superblock by range.
+    // Without the GDAL backend: with it, what terrio refuses goes on to GDAL (gdal_fallback).
+    #[cfg(not(feature = "gdal"))]
     #[test]
     fn a_misnamed_remote_file_is_refused_after_its_first_bytes() {
         let _serial = crate::http::cache_test_guard();
