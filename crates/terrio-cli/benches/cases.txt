@@ -72,3 +72,33 @@ buffer buffer -d 20 --quad-segs 8 {zones_fgb} {out}.fgb
 simplify simplify --tolerance 20 {zones_fgb} {out}.fgb
 clip vector-clip --bbox 404000,5090000,410000,5096000 {zones_fgb} {out}.fgb
 zonal_stats zonal-stats --raster {dem} {zones_fgb} {out}.fgb
+
+# Matrix: raster commands over type, bands, nodata, layout and size, so a speed-up falls into a cell.
+input s2_cog translate -f COG --compress DEFLATE --tile-size 256 --co OVERVIEW_RESAMPLING=AVERAGE {s2@1024} {out}.tif
+input s2_blosc translate --co COMPRESS=BLOSC --co BLOSC_CNAME=zstd --co BLOSC_SHUFFLE=BYTE {s2} {out}.zarr
+input s2_rows translate --co BLOCKSIZE=1,1024,2048 {s2@2048} {out}.zarr
+input s2_west translate --srcwin 0 0 320 512 {s2} {out}.tif
+input s2_east translate --srcwin 192 0 320 512 {s2} {out}.tif
+input s2_q1 translate --srcwin 0 0 256 256 {s2} {out}.tif
+input s2_q2 translate --srcwin 256 0 256 256 {s2} {out}.tif
+input s2_q3 translate --srcwin 0 256 256 256 {s2} {out}.tif
+input s2_q4 translate --srcwin 256 256 256 256 {s2} {out}.tif
+input s2_vrt mosaic {s2_q1} {s2_q2} {s2_q3} {s2_q4} {out}.vrt
+input s2_warped_vrt warp -f VRT -r bilinear --t-srs EPSG:3857 {s2} {out}.vrt
+matrix_read_lzw_u16x4 translate {s2_lzw} {out}.tif
+matrix_cog_window_u16x4 translate --srcwin 384 384 128 128 {s2_cog} {out}.tif
+matrix_cog_overview_u16x4 translate --overview 0 {s2_cog} {out}.tif
+matrix_zarr_blosc_u16x4 translate {s2_blosc} {out}.tif
+matrix_cog_write_u16x4 translate -f COG --compress DEFLATE --tile-size 256 --co OVERVIEW_RESAMPLING=AVERAGE {s2@1024} {out}.tif
+matrix_zarr_overviews_u16x4 translate --co BLOCKSIZE=1,512,512 --co OVERVIEW_LEVELS=2,4,8,16 --co OVERVIEW_RESAMPLING=AVERAGE {s2@2048} {out}.zarr
+matrix_zarr_rechunk_u16x4 translate --co BLOCKSIZE=1,256,256 {s2_rows} {out}.zarr
+matrix_warp_near_u16x4 warp -r near --t-srs EPSG:3857 {s2} {out}.tif
+matrix_warp_bilinear_u16x4 warp -r bilinear --t-srs EPSG:3857 {s2} {out}.tif
+matrix_warp_lanczos_gdal_grid_rgb TERRIO_WARP_GRID=GDAL warp -r lanczos --t-srs EPSG:3857 {rgb} {out}.tif
+matrix_warp_bilinear_gdal313_f32 TERRIO_GDAL_COMPAT=3.13 warp -r bilinear --t-srs EPSG:32631 --tr 360 360 {dem4326} {out}.tif
+matrix_mosaic_cog_u16x4 mosaic -r bilinear --tr 45 45 -f COG --compress DEFLATE {s2_west} {s2_east} {out}.tif
+matrix_vrt_mosaic_u16x4 translate {s2_vrt} {out}.tif
+matrix_vrt_warped_u16x4 translate {s2_warped_vrt} {out}.tif
+matrix_calc_abs_i16 calc --input A={int16} --calc abs(A)>1000 --type Byte {out}.tif
+matrix_calc_clamp_i16 calc --input A={int16} --calc A --type Byte {out}.tif
+matrix_calc_ndi_to_i16 calc --input A={s2} --input-band A=4 --input B={s2} --input-band B=3 --calc (A.astype(float32)-B)/(A.astype(float32)+B)*10000 --type Int16 {out}.tif

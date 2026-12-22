@@ -1357,7 +1357,7 @@ impl Plan {
         if let Some(gt) = header.affine {
             out.set_geo_transform(gt);
         }
-        Ok(out)
+        Ok(out.unreferenced_as(header))
     }
 
     /// The output rows `out` (absolute) from `strip`, which holds rows `s0..` of the input bands

@@ -2057,6 +2057,14 @@ fn read_dbf_records(d: &[u8], l: &DbfLayout, make_record: impl Fn(&[u8]) -> Vec<
     Ok(records)
 }
 
+/// The WKT of a layer's `.prj`: that of its horizontal CRS for a compound CRS, as the ESRI WKT of
+/// `.prj` files has no compound CRS.
+pub(crate) fn prj_wkt(layer: &Layer) -> Option<String> {
+    let wkt = super::output_wkt(layer)?;
+    let horizontal = crate::crs_fallback::compound_horizontal(&wkt).map(str::to_string);
+    Some(horizontal.unwrap_or(wkt))
+}
+
 /// Writes a layer as a shapefile. Recognized vector or companion extensions become `.shp`;
 /// other names get `.shp` appended. Companion files are written next to that geometry file.
 pub fn write(layer: &Layer, path: &str) -> Result<()> {
@@ -2068,7 +2076,7 @@ pub fn write(layer: &Layer, path: &str) -> Result<()> {
     std::fs::write(base.with_extension("dbf"), encode_dbf(layer)?)?;
     std::fs::write(base.with_extension("cpg"), "UTF-8")?;
     // The source definition when there is one; GDAL reads OGC WKT in `.prj` files too.
-    let prj = super::output_wkt(layer);
+    let prj = prj_wkt(layer);
     let has_prj = prj.is_some();
     let prj_path = base.with_extension("prj");
     match prj {
@@ -2143,7 +2151,7 @@ pub fn to_zip_bytes(layer: &Layer, stem: &str) -> Result<Vec<u8>> {
     }
     let (shp, shx) = encode_shapes(layer)?;
     let mut members = vec![("shp", shp), ("shx", shx), ("dbf", encode_dbf(layer)?), ("cpg", b"UTF-8".to_vec())];
-    if let Some(wkt) = super::output_wkt(layer) {
+    if let Some(wkt) = prj_wkt(layer) {
         members.push(("prj", wkt.into_bytes()));
     }
     members.sort_by_key(|(ext, _)| *ext);
@@ -3015,6 +3023,18 @@ mod tests {
         let back = read(path, &ShapefileOptions::default()).unwrap();
         assert_eq!(back.crs_epsg(), None);
         assert_eq!(back.crs_wkt(), Some(custom));
+    }
+
+    #[test]
+    fn prj_writes_horizontal_crs_for_unregistered_compound_crs() {
+        let horiz = crate::crs::SpatialRef::from_epsg(32611).unwrap().to_wkt().unwrap();
+        let vert = crate::crs::SpatialRef::from_epsg(5703).unwrap().to_wkt().unwrap();
+        let compound = format!(r#"COMPD_CS["WGS 84 / UTM zone 11N + NAVD88 height",{horiz},{vert}]"#);
+        let mut layer = Layer::new("p");
+        layer.set_crs_wkt(Some(compound.clone()));
+        assert_eq!(super::super::trusted_epsg(&layer), None);
+        assert_eq!(super::super::output_wkt(&layer).as_deref(), Some(compound.as_str()));
+        assert_eq!(prj_wkt(&layer).as_deref(), Some(horiz.as_str()));
     }
 
     #[test]

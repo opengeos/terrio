@@ -29,7 +29,8 @@ Formats: geotiff, zarr, geoparquet, flatgeobuf, geopackage, shapefile, geojson, 
 geopackage-tiles (GeoPackage tile pyramids, PNG and WebP files), grib, netcdf, hdf5 (a variable
 of a netCDF-4 file read as HDF5), jpeg2000, warped-vrt (a warped VRT of a mosaic VRT of a GeoTIFF,
 read as rows of small tiles by 1 to 8 threads, a handle each); xarray-reproject (a NumPy or dask
-DataArray reprojected by terrio, rioxarray and odc-geo); geotiff-write, zarr-write,
+DataArray reprojected by terrio, rioxarray and odc-geo); stac-cube (a time series of remote COGs
+read as one cube with `open_stac` and dask, over HTTP); geotiff-write, zarr-write,
 geoparquet-write, flatgeobuf-write and geopackage-write: writes of the GeoTIFF and GeoParquet
 fixtures, each compared with GDAL's output; zarr-convert: Zarr stores converted to stores of other
 chunks, compared the same way; the operations
@@ -5497,6 +5498,253 @@ PATHS["xarray-reproject"] = [
     "python/python/terrio/rio/warp.py",
     "python/python/terrio/xarray/*",
     "python/src/ops.rs",
+]
+
+
+class StacCube(_Operation):
+    """A time series of remote images as one cube: `open_stac`, xarray and dask.
+
+    The cube is 6 dates of 2 bands of 2048 x 2048 uint16 pixels and a class band at half their
+    resolution, one COG each, a corner of every date without data. terrio opens the items as dask
+    chunks of one date and 512 x 512 pixels. The `gdal` tool reads the same chunks from the same
+    files, in as many threads as dask has workers, and computes the result in NumPy: `zonal`, the
+    mean NDVI of the pixels of two classes in 256 zones at each date; `time_mean`, a band's mean
+    over the dates; `windows`, 16 windows of 256 x 256 pixels in no order, one after another. It
+    runs over HTTP, where a chunk's read waits for the server: `--latency-ms` sets for how long.
+
+    Reference: GDAL 3.13.3.
+    """
+
+    DIR = "stac-cube"
+    EXT = ".json"  # the items, their files beside them
+    SOURCES = ["http"]
+    FIXTURES = {"u16_6dates": (6, 2048)}  # dates, pixels a side
+    CASES = {"zonal": (1e-6,), "time_mean": (1e-2,), "windows": (0.0,)}  # access: (tolerance,)
+    ACCESS = list(CASES)
+    CHUNK, ZONE, WINDOW = 512, 128, 256
+    CLASSES = (1, 2)
+    threads = staticmethod(XarrayReproject.threads)
+
+    @staticmethod
+    def axes(name: str) -> dict:
+        """The values of the matrix's axes for a fixture.
+
+        Args:
+            name: The fixture's name.
+
+        Returns:
+            Its `codec`, `dtype` and `layout`.
+        """
+        return {"codec": "DEFLATE+p2", "dtype": "uint16", "layout": f"cog/{StacCube.FIXTURES[name][0]} dates"}
+
+    @classmethod
+    def make(cls, out: Path) -> None:
+        """Writes the fixtures that are not there yet, and the warm-up cube, of one date.
+
+        Args:
+            out: The directory of the format's fixtures.
+        """
+        import numpy as np
+        from osgeo import gdal
+
+        gdal.UseExceptions()
+        for name, (dates, size) in {"_warmup": (1, 256), **cls.FIXTURES}.items():
+            path = out / f"{name}.json"
+            if path.exists():
+                continue
+            bands = terrain(np, size, 2, "uint16")
+            classes = np.add.outer(np.arange(size // 2), np.arange(size // 2)) // 50 % 4
+            y, x = np.mgrid[0:size, 0:size]
+            items = []
+            for k in range(dates):
+                assets = {}
+                valid = x + y > size // 8 * (k + 1)
+                for band, values, res in (("red", (bands[0] // 2 + 100 * k) * valid, 10), ("nir", (bands[1] + 1000) * valid, 10),
+                                          ("scl", np.roll(classes, 37 * k, 0), 20)):
+                    mem = gdal.GetDriverByName("MEM").Create("", *values.shape[::-1], 1, gdal.GDT_Byte if band == "scl" else gdal.GDT_UInt16)
+                    mem.SetGeoTransform((500000, res, 0, 5000000, 0, -res))
+                    mem.SetProjection("EPSG:32631")
+                    mem.GetRasterBand(1).WriteArray(values)
+                    if band != "scl":
+                        mem.GetRasterBand(1).SetNoDataValue(0)
+                    file = out / f"{name}-{k}-{band}.tif"
+                    opts = ["COMPRESS=DEFLATE", "PREDICTOR=2", f"BLOCKSIZE={cls.CHUNK}", "OVERVIEWS=NONE"]
+                    publish(file, lambda tmp, mem=mem: gdal.Translate(str(tmp), mem, format="COG", creationOptions=opts))
+                    assets[band] = {"href": file.name, "type": "image/tiff; application=geotiff; profile=cloud-optimized",
+                                    "proj:shape": list(values.shape), "proj:transform": [res, 0, 500000, 0, -res, 5000000]}
+                items.append({"type": "Feature", "stac_version": "1.0.0", "id": f"{name}-{k}", "geometry": None, "bbox": None, "links": [],
+                              "properties": {"datetime": f"2024-06-{k + 1:02}T00:00:00Z", "proj:code": "EPSG:32631"}, "assets": assets})
+            publish(path, lambda tmp, items=items: Path(tmp).write_text(json.dumps(items)))  # last: with it the fixture is whole
+            print(f"{path.name}: {sum(f.stat().st_size for f in out.glob(f'{name}-*.tif')) >> 20} MB", flush=True)
+
+    @staticmethod
+    def meta(path: Path, access: str) -> dict:
+        """What a case reads: the files of its bands, or the share of them that the chunks `windows` touches are.
+
+        Args:
+            path: The items.
+            access: The case.
+
+        Returns:
+            `need_bytes` and the items' `path`.
+        """
+        items = json.loads(path.read_text())
+        sizes = [[(path.parent / a["href"]).stat().st_size for a in item["assets"].values()] for item in items]
+        if access == "windows":
+            n = StacCube.CHUNK
+            touched = sum(math.prod((a + side - 1) // n - a // n + 1 for a, side in ((x, w), (y, h))) for _, x, y, w, h in StacCube.windows(items))
+            need = sum(s[0] for s in sizes) * touched * n**2 // (len(items) * math.prod(items[0]["assets"]["red"]["proj:shape"]))
+        else:
+            need = sum(sum(s) if access == "zonal" else s[0] for s in sizes)
+        return {"need_bytes": need, "path": str(path)}
+
+    @classmethod
+    def windows(cls, items: list[dict]) -> list[tuple[int, int, int, int, int]]:
+        """The windows of `windows`, in no order.
+
+        Args:
+            items: The cube's items.
+
+        Returns:
+            The date, first column, first row, width and height of each.
+        """
+        import random
+
+        rng, room = random.Random(1), items[0]["assets"]["red"]["proj:shape"][0] - cls.WINDOW
+        return [(rng.randrange(len(items)), rng.randint(0, room), rng.randint(0, room), cls.WINDOW, cls.WINDOW) for _ in range(16)]
+
+    @classmethod
+    def op(cls, tool: str, access: str):
+        """A tool's computation.
+
+        Args:
+            tool: `terrio` or `gdal`.
+            access: The case.
+
+        Returns:
+            `op(items, base)`, which returns its result in memory, the items' files under `base`.
+        """
+        import numpy as np
+
+        if tool == "terrio":
+            import dask
+            import terrio.xarray as txr
+
+            dask.config.set(scheduler="threads", num_workers=cls.threads())
+
+            def op(items, base):
+                items = [{**i, "assets": {b: {**a, "href": base + a["href"]} for b, a in i["assets"].items()}} for i in items]
+                ds = txr.open_stac(items, ["red", "nir", "scl"] if access == "zonal" else ["red"],
+                                   chunks={"time": 1, "y": cls.CHUNK, "x": cls.CHUNK}, masked=True)
+                if access == "time_mean":
+                    return ds.red.mean("time").values
+                if access == "windows":
+                    return np.stack([ds.red.isel(time=t, y=slice(y, y + h), x=slice(x, x + w)).values for t, x, y, w, h in cls.windows(items)])
+                ndvi = ((ds.nir - ds.red) / (ds.nir + ds.red)).where(ds.scl.isin(cls.CLASSES))
+                x0, y0, side = float(ds.x[0]) - 5, float(ds.y[0]) + 5, cls.ZONE * 10
+                corners = ((0, 0), (1, 0), (1, 1), (0, 1), (0, 0))
+                zones = [{"type": "Polygon", "coordinates": [[(x0 + (c + dx) * side, y0 - (r + dy) * side) for dx, dy in corners]]}
+                         for r in range(ds.sizes["y"] // cls.ZONE) for c in range(ds.sizes["x"] // cls.ZONE)]
+                means = ndvi.terrio.write_crs("EPSG:32631").terrio.zonal_stats(zones, stats=["mean"])
+                return means.sel(statistic="mean").transpose("time", "geometry").values
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+
+            from osgeo import gdal
+
+            gdal.UseExceptions()
+
+            def op(items, base):
+                base = f"/vsicurl/{base}" if "://" in base else base
+                size, n = items[0]["assets"]["red"]["proj:shape"][0], cls.CHUNK
+
+                def read(k, band, x, y, w, h):
+                    with gdal.Open(base + items[k]["assets"][band]["href"]) as ds:
+                        v = ds.ReadAsArray(x, y, w, h)
+                    return v if band == "scl" else np.where(v == 0, np.nan, v.astype("float32"))
+
+                def ndvi(chunk):  # the sum and count of each zone
+                    k, x, y = chunk
+                    red, nir = read(k, "red", x, y, n, n), read(k, "nir", x, y, n, n)
+                    scl = read(k, "scl", x // 2, y // 2, n // 2, n // 2).repeat(2, 0).repeat(2, 1)
+                    v = np.where(np.isin(scl, cls.CLASSES), (nir - red) / (nir + red), np.nan).astype("float64")
+                    v = v.reshape(n // cls.ZONE, cls.ZONE, n // cls.ZONE, cls.ZONE)
+                    return np.nansum(v, (1, 3)), (~np.isnan(v)).sum((1, 3))
+
+                if access == "windows":
+                    return np.stack([read(k, "red", *w) for k, *w in cls.windows(items)])
+                n = min(n, size)  # the warm-up's image is smaller than a chunk
+                chunks = [(k, x, y) for k in range(len(items)) for y in range(0, size, n) for x in range(0, size, n)]
+                per = 1 if access == "time_mean" else cls.ZONE
+                total = np.zeros((1 if access == "time_mean" else len(items), size // per, size // per))
+                count = np.zeros(total.shape, "int64")
+                with ThreadPoolExecutor(cls.threads()) as pool:
+                    parts = pool.map(ndvi if access == "zonal" else lambda c: read(c[0], "red", *c[1:], n, n), chunks)
+                    for (k, x, y), part in zip(chunks, parts, strict=True):
+                        at = (k if access == "zonal" else 0, slice(y // per, (y + n) // per), slice(x // per, (x + n) // per))
+                        part, valid = part if access == "zonal" else (np.nan_to_num(part), ~np.isnan(part))
+                        total[at] += part
+                        count[at] += valid
+                with np.errstate(invalid="ignore"):
+                    mean = total / count
+                return mean.reshape(len(items), -1) if access == "zonal" else mean[0].astype("float32")
+
+        return op
+
+    @staticmethod
+    def compare(out, ref, tol: float) -> dict:
+        """terrio's result against GDAL's, value by value; NaN agrees with NaN alone.
+
+        Args:
+            out: terrio's result.
+            ref: GDAL's.
+            tol: The largest difference a value may have.
+
+        Returns:
+            As `compare_raster`.
+        """
+        import numpy as np
+
+        res = {"n": int(ref.size), "tol": tol, "mismatch": ""}
+        if out.shape != ref.shape or (np.isnan(out) != np.isnan(ref)).any():
+            res["mismatch"] = f"{out.shape} vs {ref.shape}" if out.shape != ref.shape else "NaN"
+            return {**res, "differing": res["n"], "beyond_tol": res["n"], "max_diff": math.inf}
+        diff = np.nan_to_num(np.abs(out - ref))
+        return {**res, "differing": int(np.count_nonzero(diff)), "beyond_tol": int((diff > tol).sum()), "max_diff": float(diff.max())}
+
+    @classmethod
+    def reader(cls, tool: str, access: str, meta: dict):
+        """How a tool computes a case's result.
+
+        Args:
+            tool: `terrio` or `gdal`.
+            access: The case.
+            meta: What `meta` returned for the fixture.
+
+        Returns:
+            As `_Operation.reader`.
+        """
+        run, path = cls.op(tool, access), Path(meta["path"])
+        items, small = (json.loads(p.read_text()) for p in (path, path.with_name("_warmup.json")))
+
+        def check(out):
+            if tool == "gdal":
+                return 0.0, out.size
+            c = cls.compare(out, cls.op("gdal", access)(items, f"{path.parent}/"), cls.CASES[access][-1])
+            return float(c["beyond_tol"]), c["n"], c
+
+        def base(src):
+            return src.rsplit("/", 1)[0] + "/"
+
+        return base, [lambda b: run(items, b)], check, (base, lambda b: run(small, b))
+
+
+FORMATS["stac-cube"] = StacCube
+PATHS["stac-cube"] = [
+    "crates/terrio/src/cog.rs",
+    "crates/terrio/src/ops/zonal*",
+    "python/python/terrio/xarray/*",
+    "python/src/raster.rs",
 ]
 
 

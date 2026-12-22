@@ -650,7 +650,12 @@ fn calc_with(inputs: &[CalcInput], o: &CalcOptions, compiled: bool) -> Result<Ra
         Val::Float(f) => f,
         Val::Arr(_) => unreachable!("Python number"),
     });
-    build_raster_data(grid, data, band_count, nodata, &first.crs())
+    // The grid of the first input, or one computed from inputs that all lack a geotransform.
+    let mut out = build_raster_data(grid, data, band_count, nodata, &first.crs())?.unreferenced_as(&sources[0]);
+    if inputs.iter().all(|a| a.ds.geotransform_present == Some(false)) {
+        out.geotransform_present = Some(false);
+    }
+    Ok(out)
 }
 
 /// The pixels of a band.

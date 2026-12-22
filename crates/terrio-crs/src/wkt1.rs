@@ -1009,6 +1009,25 @@ pub(crate) fn convert(input: &Wkt1Input, geogcs: &Node) -> Option<Converted> {
             push(&mut out, "lat_1", sp1.or(lat_0));
             push(&mut out, "lon_0", lon_0);
         }
+        "transversecylindricalequalarea" => {
+            out.push("+proj=tcea".into());
+            push(&mut out, "lat_0", lat_0);
+            push(&mut out, "lon_0", lon_0);
+            push(&mut out, "k", k);
+        }
+        "twopointequidistant" => {
+            out.push("+proj=tpeqd".into());
+            push(&mut out, "lat_1", angle(&["latitudeof1stpoint"]));
+            push(&mut out, "lon_1", angle(&["longitudeof1stpoint"]));
+            push(&mut out, "lat_2", angle(&["latitudeof2ndpoint"]));
+            push(&mut out, "lon_2", angle(&["longitudeof2ndpoint"]));
+        }
+        // GDAL's latitude of origin is the latitude of true scale.
+        "wagneriii" => {
+            out.push("+proj=wag3".into());
+            push(&mut out, "lat_ts", lat_0);
+            push(&mut out, "lon_0", lon_0);
+        }
         // World projections terrio ports from PROJ, as GDAL names them (wbprojection reads them as
         // others).
         "gallstereographic" | "flatpolarquartic" | "werenskioldi" => {

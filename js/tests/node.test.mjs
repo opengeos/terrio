@@ -10,6 +10,7 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
+import { crc32 } from "node:zlib";
 
 const require = createRequire(import.meta.url);
 // TERRIO_JS_LOAD: the npm package's `load.js` (js/pkg, built by js/build.mjs), whose module the
@@ -3047,6 +3048,22 @@ test("warp from subsampled pixel-center geolocation arrays", () => {
   assert.throws(() => terrio.warp(source, { geoloc: true }), /no geolocation arrays/);
 });
 
+test("operations write a geotransform only when the source has one", () => {
+  // Whether the first image of a little-endian TIFF has a ModelTiepoint tag.
+  const referenced = (bytes) => {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const ifd = view.getUint32(4, true);
+    return Array.from({ length: view.getUint16(ifd, true) }, (_, i) => view.getUint16(ifd + 2 + 12 * i, true)).includes(33922);
+  };
+  const grid = terrio.open(new TextEncoder().encode("ncols 3\nnrows 3\nxllcorner 0\nyllcorner 0\ncellsize 1\nNODATA_value -9999\n0 1 2\n3 -9999 5\n6 7 8\n"), "holes.asc");
+  for (const [creationOptions, expected] of [[{ GEOREFERENCED: "NO" }, false], [{}, true]]) {
+    const src = terrio.open(grid.toBytes("source.tif", { creationOptions }), "source.tif");
+    assert.equal(referenced(src.toBytes("copy.tif")), expected);
+    assert.equal(referenced(src.toBytes("copy.tif", { format: "COG" })), expected);
+    assert.equal(referenced(terrio.fillNodata(src).toBytes("filled.tif")), expected);
+  }
+});
+
 test("fillNodata: holes, nearest ties, explicit masks and invalid options", () => {
   const src = terrio.open(new TextEncoder().encode("ncols 3\nnrows 3\nxllcorner 0\nyllcorner 0\ncellsize 1\nNODATA_value -9999\n0 1 2\n3 -9999 5\n6 7 8\n"), "holes.asc");
   const out = terrio.fillNodata(src, { maxDistance: 1 });
@@ -4521,6 +4538,40 @@ test("palette conversion APIs preserve colors, masks and serialized tables", () 
   for (const ds of [source, indexed, expanded, attached, masked, rgba]) ds.free();
 });
 
+
+/** A zip archive of one stored file. */
+function storedZip(name, bytes) {
+  const encoded = Buffer.from(name);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32LE(crc32(bytes));
+  // The version needed, flags, method, time and date, then the checksum, sizes and name length.
+  const fields = Buffer.concat([Buffer.from([20, 0, 0, 0, 0, 0, 0, 0, 0x21, 0]), crc, Buffer.alloc(12)]);
+  fields.writeUInt32LE(bytes.length, 14);
+  fields.writeUInt32LE(bytes.length, 18);
+  fields.writeUInt16LE(encoded.length, 22);
+  const local = Buffer.concat([Buffer.from("PK\x03\x04", "latin1"), fields, encoded, bytes]);
+  const central = Buffer.concat([Buffer.from("PK\x01\x02\x14\x00", "latin1"), fields, Buffer.alloc(14), encoded]);
+  const end = Buffer.alloc(22);
+  end.write("PK\x05\x06", "latin1");
+  end.writeUInt16LE(1, 8);
+  end.writeUInt16LE(1, 10);
+  end.writeUInt32LE(central.length, 12);
+  end.writeUInt32LE(local.length, 16);
+  return new Uint8Array(Buffer.concat([local, central, end]));
+}
+
+test("a masked GeoTIFF in a zip archive keeps its mask", () => {
+  const bytes = readFileSync(new URL("../../crates/terrio/tests/data/approx_min_max_mask_blocks.tif", import.meta.url));
+  const plain = terrio.open(bytes, "masked.tif");
+  const options = {size: [plain.width, plain.height]};
+  const masks = plain.readResampledMasks(options);
+  assert.ok(masks.includes(0) && masks.includes(255));
+  const zipped = terrio.open(storedZip("masked.tif", bytes), "masked.zip");
+  assert.deepEqual(zipped.readResampledMasks(options), masks);
+  const copy = terrio.open(zipped.toBytes("copy.tif"), "copy.tif");
+  assert.deepEqual(copy.readResampledMasks(options), masks);
+  for (const dataset of [plain, zipped, copy]) dataset.free();
+});
 
 test("masked sources warp with their mask and refuse reprojection", () => {
   const bytes = new Uint8Array(Buffer.from("SUkqAAgAAAANAAABAwABAAAAAgAAAAEBAwABAAAAAgAAAAIBAwABAAAACAAAAAMBAwABAAAAAQAAAAYBAwABAAAAAQAAABEBBAABAAAA8gAAABUBAwABAAAAAQAAABYBAwABAAAAAgAAABcBBAABAAAABAAAABwBAwABAAAAAQAAAFMBAwABAAAAAQAAAA6DDAADAAAAqgAAAIKEDAAGAAAAwgAAAPYAAAAAAAAAAADwPwAAAAAAAPA/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAABAQEBDQD+AAQAAQAAAAQAAAAAAQMAAQAAAAIAAAABAQMAAQAAAAIAAAACAQMAAQAAAAEAAAADAQMAAQAAAAgAAAAGAQMAAQAAAAQAAAARAQQAAQAAAJgBAAAVAQMAAQAAAAEAAAAWAQMAAQAAAAIAAAAXAQQAAQAAAA0AAAAcAQMAAQAAAAEAAAA9AQMAAQAAAAEAAABTAQMAAQAAAAEAAAAAAAAAeJwBAgD9/0DAAUIBAQ==", "base64"));

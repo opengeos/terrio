@@ -26,9 +26,10 @@ impl CrsInfo {
         Self::default()
     }
 
-    /// Create from an EPSG code alone.
+    /// Create from an EPSG code alone, with the WKT of terrio's EPSG registry, which GDAL 3.13 writes
+    /// for the code. A code the registry does not know has no WKT. `proj4` is not set.
     pub fn from_epsg(code: u32) -> Self {
-        Self { epsg: Some(code), wkt: crate::crs_fallback::model_epsg_wkt(code), ..Default::default() }
+        Self { epsg: Some(code), wkt: crate::crs::SpatialRef::from_epsg(code).ok().and_then(|s| s.wkt), proj4: None }
     }
 
     /// Create from a WKT string.
@@ -60,7 +61,7 @@ impl CrsInfo {
     pub fn from_proj4(proj4: impl Into<String>) -> Self {
         let proj4 = proj4.into();
         let epsg = crate::crs_fallback::proj4_epsg(&proj4);
-        Self { epsg, wkt: epsg.and_then(crate::crs_fallback::model_epsg_wkt), proj4: Some(proj4) }
+        Self { epsg, wkt: epsg.and_then(|code| Self::from_epsg(code).wkt), proj4: Some(proj4) }
     }
 
     /// Returns `true` if no CRS information is stored.

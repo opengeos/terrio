@@ -824,7 +824,7 @@ impl GeoTags {
         if let Some(crs) = &self.crs {
             return crs.clone();
         }
-        self.epsg.map(crate::crs::epsg_crs_info).unwrap_or_default()
+        self.epsg.map(crate::raster::CrsInfo::from_epsg).unwrap_or_default()
     }
 }
 

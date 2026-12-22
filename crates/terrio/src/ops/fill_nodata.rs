@@ -106,32 +106,40 @@ pub(super) fn valid_pixels(ds: &RasterDataset, band: usize, mask: Option<&[u8]>)
     }
 }
 
-/// A raster of one band, with the georeferencing and nodata of a band (from 1) of `ds`.
-pub(super) fn single_band(ds: &RasterDataset, band: usize, data: RasterData) -> RasterDataset {
-    let r = &ds.raster;
+/// A raster of one band, with the georeferencing of `ds` and the nodata, description, unit, scale,
+/// offset and metadata items of a band (from 1), but its statistics. With `classes`, for values of
+/// the band's own type, also its color interpretation, color table, categories and attribute table.
+pub(super) fn single_band(ds: &RasterDataset, band: usize, data: RasterData, classes: bool) -> Result<RasterDataset> {
+    let mut out = super::derived(ds, data, 1)?;
     let nodata = ds.band_nodata(band);
-    let raster = crate::raster::Raster {
-        cols: r.cols,
-        rows: r.rows,
-        bands: 1,
-        x_min: r.x_min,
-        y_min: r.y_min,
-        cell_size_x: r.cell_size_x,
-        cell_size_y: r.cell_size_y,
-        nodata: nodata.unwrap_or(r.nodata),
-        data_type: data.data_type(),
-        crs: r.crs.clone(),
-        metadata: r.metadata.clone(),
-        data,
-    };
-    let mut out = RasterDataset::with_driver(raster, ds.driver, nodata.is_some());
-    out.affine = ds.affine;
-    out.geolocation = ds.geolocation.clone();
-    out
+    out.has_nodata = nodata.is_some();
+    out.raster.nodata = nodata.unwrap_or(ds.raster.nodata);
+    if let Some(m) = ds.band_metadata.get(band - 1) {
+        let mut kept = crate::BandMetadata {
+            description: m.description.clone(),
+            scale: m.scale,
+            offset: m.offset,
+            unit: m.unit.clone(),
+            items: m.items.iter().filter(|(key, _)| !key.starts_with("STATISTICS_")).cloned().collect(),
+            ..Default::default()
+        };
+        if classes {
+            kept.color_interp.clone_from(&m.color_interp);
+            kept.categories.clone_from(&m.categories);
+            kept.rat.clone_from(&m.rat);
+        }
+        out.band_metadata = vec![kept];
+    }
+    if classes {
+        out.color_table = ds.band_color_table(band).to_vec();
+    }
+    Ok(out)
 }
 
 /// Fills holes in one band using GDAL's four-quadrant search. Returns a single-band
-/// raster with the source's type, nodata and georeferencing. Pixels without donors
+/// raster with the source's type, nodata and georeferencing, and what describes the band
+/// (description, unit, scale, offset, color table...), as `gdal raster fill-nodata` gives
+/// (GDAL 3.13.4, which drops the unit) but without its statistics. Pixels without donors
 /// within the search fringe are unchanged. As in GDAL, nearest interpolation
 /// writes zero when a quadrant candidate lies just beyond the distance limit
 /// (but less than one pixel beyond it). Complex bands are rejected.
@@ -171,7 +179,7 @@ fn fill_nodata_in_bands(ds: &RasterDataset, o: &FillNodataOptions<'_>, rows: Opt
     let mut valid = valid_pixels(ds, o.band, o.mask);
     // Copy only the selected band, rather than cloning every input band and
     // immediately discarding the others (important for large multispectral inputs).
-    let mut out = single_band(ds, o.band, crate::pixel::map_data!(&r.data, v => v[start..start + n].to_vec()));
+    let mut out = single_band(ds, o.band, crate::pixel::map_data!(&r.data, v => v[start..start + n].to_vec()), true)?;
     if valid.iter().all(|v| *v) || valid.iter().all(|v| !*v) {
         return Ok(out);
     }
@@ -507,6 +515,31 @@ mod tests {
             panic!("dtype changed");
         };
         assert_eq!(v, &[9_007_199_254_740_993, 0, 9_007_199_254_740_995]);
+    }
+
+    #[test]
+    fn keeps_what_describes_the_band() {
+        let config = crate::RasterConfig { cols: 3, rows: 1, bands: 2, data_type: crate::DataType::U8, nodata: 0.0, ..Default::default() };
+        let mut ds = RasterDataset::new(crate::Raster::from_data(config, vec![7.0, 7.0, 7.0, 1.0, 0.0, 1.0]).unwrap(), true);
+        let table = vec![[0, 0, 0, 255], [9, 8, 7, 255]];
+        let described = crate::BandMetadata {
+            description: Some("t2m".into()),
+            scale: Some(0.1),
+            offset: Some(5.0),
+            unit: Some("K".into()),
+            color_interp: Some("Palette".into()),
+            categories: vec!["sea".into(), "land".into()],
+            items: vec![("SENSOR".into(), "a".into())],
+            ..Default::default()
+        };
+        let mut source = described.clone();
+        source.color_table.clone_from(&table);
+        source.items.push(("STATISTICS_MEAN".into(), "4.7".into()));
+        ds.band_metadata = vec![Default::default(), source];
+        ds.gcps = vec![crate::Gcp { pixel: 1.0, line: 2.0, x: 3.0, y: 4.0, ..Default::default() }];
+        let filled = fill_nodata(&ds, &FillNodataOptions { band: 2, ..Default::default() }).unwrap();
+        assert_eq!((filled.raster.data_type, filled.raster.data.to_f64_vec()), (crate::DataType::U8, vec![1.0; 3]));
+        assert_eq!((filled.band_metadata, filled.color_table, filled.gcps), (vec![described], table, ds.gcps));
     }
 
     /// Sequential single-scan reference (the pre-band algorithm) used to pin outputs independently

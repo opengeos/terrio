@@ -4194,7 +4194,7 @@ fn crs_attribute<const ENGINE: bool>(v: &Value) -> Option<CrsInfo> {
     if ENGINE && let Some(crs) = v["wkt"].as_str().and_then(common::crs_from_text) {
         return Some(crs);
     }
-    let info = |code: u32| if ENGINE { crate::crs::epsg_crs_info(code) } else { epsg_only(code) };
+    let info = |code: u32| if ENGINE { crate::raster::CrsInfo::from_epsg(code) } else { epsg_only(code) };
     if let Some(code) = v["url"].as_str().and_then(epsg_code) {
         return Some(info(code));
     }

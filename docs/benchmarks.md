@@ -253,6 +253,23 @@ vector feature differences, and a deliberately corrupted GDAL statistics summary
 python -m unittest discover -s scripts/tests -v
 ```
 
+## Benchmark history on main
+
+The timings above are snapshots on one machine. To follow main over time, the daily `bench` run
+counts the CPU instructions, estimated cycles and peak heap of the instruction-count benchmarks
+(`crates/terrio/benches/instructions.rs` and the commands of `crates/terrio-cli/benches/cases.txt`)
+under Valgrind, and keeps every run on the `bench-data` branch. The [benchmark history
+dashboard](bench/index.html) shows them as a list of the benchmarks that moved, worst first, a
+heatmap of each run's steps, or one chart of all of them, filtered by regressions, improvements,
+release, area or name. Counts repeat between runs, where timings on shared runners vary by 10–30%,
+so a step of 2% in instructions, or 5% in estimated cycles or peak heap, is worth checking; a step
+between two environments (another Rust release, Valgrind, or CPU feature set) is shown as such and
+not compared. Each regression of main adds a line to check per benchmark to one open
+`perf-regression` issue, and running `bench` by hand with `ref` set to an older commit of main
+narrows its range there. See [Testing: benchmark history on
+main](testing.md#benchmark-history-on-main) for what is recorded and how runs are compared. Counts
+are not time: confirm a step with a timing on real data, as above.
+
 ## Performance matrix
 
 `scripts/perf_matrix.py` looks for slow cases across a whole format in one run, rather than
@@ -270,6 +287,7 @@ one file at a time. Each format lists the ways its files vary and the ways they 
 | GeoPackage tiles, PNG, WebP (`geopackage-tiles`) | one 4096 x 4096 RGB image: GeoPackage tiles (PNG, JPEG or WebP, 256 x 256, five zoom levels), a PNG file, a lossless or lossy WebP file | as GeoTIFF's; 8x decimated for the GeoPackages only |
 | Warped VRT (`warped-vrt`) | one 14400 x 7200 RGB uint8 LZW GeoTIFF, each band in its own plane, in one-row strips, 128-row strips or 256 x 256 tiles; a bilinear mosaic VRT of it, warped to EPSG:3857 in a VRT | 8 rows of 12 tiles of 235 x 235 pixels, through one handle or by 1, 2, 4 and 8 threads each with its own handle |
 | xarray reprojection (`xarray-reproject`) | one float32 DEM of 4096 x 4096 pixels, mirrored to 8192 x 8192, as a NumPy or a dask array | the whole array (NumPy); the whole dask array, or 512 x 512 pixels of the result |
+| Time cube (`stac-cube`) | 6 dates of two 2048 x 2048 uint16 bands and a class band at half their resolution, one COG each, 512 x 512 tiles | mean NDVI of 256 zones at each date, mean of a band over the dates, 16 windows one after another |
 | GRIB | GRIB2 data representation (simple, complex, complex with second-order spatial differencing, IEEE, PNG, JPEG 2000), 3 or 12 messages of 2048 x 2048 float32 values packed at GDAL's bit width (11 to 16 bits; IEEE float32), read as float64 | as GeoTIFF's, with one message (`band`) in place of an overview |
 | netCDF, HDF5 (`netcdf`, `hdf5`) | classic or netCDF-4 file; contiguous, or chunks of 512 or 256 pixels, of one row, or of 512 pixels spanning the three time steps; DEFLATE with shuffle or none; float32 or int16. `hdf5`: three of the netCDF-4 files named `.h5` | of variable `b` (three 2048 x 2048 time steps as bands): as GeoTIFF's, with one time step (`band`) in place of an overview |
 | JPEG 2000 | reversible 5/3 (lossless) or irreversible 9/7 (`QUALITY=25`), tiles of 512 or 1024 pixels or one tile, 6, 3 or 1 resolution levels, 1 or 3 bands, uint16 or uint8 | as GeoTIFF's; the 8x decimated read decodes a resolution level |
@@ -526,6 +544,15 @@ to 6.14 between them). Pixel centres must match to 1e-6 pixel, and pixels on the
 NaN for one tool only are allowed up to 1 in 100,000. The report adds terrio's time and peak
 memory against the lowest of the other tools'. It needs rioxarray, odc-geo and dask, with a rasterio that uses the environment's GDAL
 (conda-forge's, not PyPI's wheel), and runs locally: `/perf-matrix` does not offer it.
+
+The `stac-cube` format reads a time series of remote COGs as one cube: STAC items opened with
+`terrio.xarray.open_stac` in dask chunks of one date and 512 x 512 pixels, computed by as many dask
+workers as `--threads`. The `gdal` tool reads the same chunks with GDAL in as many threads and computes the
+result in NumPy: the mean NDVI, over the pixels of two classes, of 256 zones at each date (`zonal`), a
+band's mean over the dates (`time_mean`), and 16 windows of 256 x 256 pixels in no order, one after
+another (`windows`). terrio's values are compared with those, to within 1e-6, 0.01 and exactly. It
+runs over HTTP only, as most of the time is spent waiting for the server: `--latency-ms` sets how
+long each answer takes. It needs xarray, dask and Shapely: `/perf-matrix` does not offer it.
 
 GRIB fixtures are GRIB2 files that GDAL's GRIB driver writes from `terrain` data (float32,
 2048 x 2048) on a regular latitude/longitude grid in EPSG:4326, one message per band, in
@@ -1474,7 +1501,7 @@ On a pull request, a maintainer's comment `/perf-matrix` runs the matrix on a Gi
 format but the vector writes, `vector-ops`, `mcp`, `mcp-vector`, `warped-vrt` and the real-data formats (`geotiff-real`, `geoparquet-real`,
 `osm`) with one sample per tool
 (`geotiff-large`, `zarr-large` and `geoparquet-large` are meant to run locally, with
-`--memory-max`, and `xarray-reproject` needs more packages: the workflow does not offer them);
+`--memory-max`, and `xarray-reproject` and `stac-cube` need more packages: the workflow does not offer them);
 `/perf-matrix geoparquet --only geoarrow` runs one format with the options of `run`; options
 alone (`/perf-matrix --samples 5`) run the read formats except the real-data ones and `warped-vrt`;
 `/perf-matrix warp`, `/perf-matrix terrain`, `/perf-matrix rasterize`, `/perf-matrix zonal`,

@@ -562,7 +562,7 @@ pub(crate) fn apply_gt(gt: &[f64; 6], x: f64, y: f64) -> (f64, f64) {
 pub(crate) fn crs_info(srs: &SpatialRef) -> CrsInfo {
     match srs.epsg {
         Some(code) => {
-            let mut c = crate::crs::epsg_crs_info(code);
+            let mut c = crate::raster::CrsInfo::from_epsg(code);
             c.wkt = crate::crs::raster_crs_wkt(&srs.to_crs_info()).or(c.wkt);
             c
         }
@@ -792,8 +792,8 @@ pub(crate) fn bands_data(bands: &[Vec<f64>], n: usize, data_type: DataType, conv
     data
 }
 
-/// A raster with the size, georeferencing (rotated geotransforms, GCPs and geolocation arrays
-/// included), CRS and dataset metadata of `ds`, and new bands: `data` holds `nbands` bands of
+/// A raster with the size, georeferencing (rotated geotransforms, an absent one, GCPs and geolocation
+/// arrays included), CRS and dataset metadata of `ds`, and new bands: `data` holds `nbands` bands of
 /// `ds`'s size. Band properties and nodata values are left for the caller to set.
 pub(crate) fn derived(ds: &RasterDataset, data: RasterData, nbands: usize) -> Result<RasterDataset> {
     let r = &ds.raster;
@@ -818,7 +818,7 @@ pub(crate) fn derived(ds: &RasterDataset, data: RasterData, nbands: usize) -> Re
     out.affine = ds.affine;
     out.gcps = ds.gcps.clone();
     out.geolocation = ds.geolocation.clone();
-    Ok(out)
+    Ok(out.unreferenced_as(ds))
 }
 
 /// Builds a raster dataset from its values (`nbands` bands, band after band), of their type.
