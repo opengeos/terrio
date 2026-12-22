@@ -470,7 +470,7 @@ tr_dem <- function(
   }
   num <- function(v, name) {
     if (is.null(v)) return(NaN)
-    if (length(v) != 1L || is.na(v)) stop(sprintf("`%s` must be a single numeric value or `NULL`.", name), call. = FALSE)
+    if (!is.numeric(v) || length(v) != 1L || is.na(v)) stop(sprintf("`%s` must be a single numeric value or `NULL`.", name), call. = FALSE)
     as.double(v)
   }
   if (!is.null(tile_size) && (!is.numeric(tile_size) || length(tile_size) != 1L || !is.finite(tile_size) || tile_size <= 0 || tile_size != floor(tile_size))) {
