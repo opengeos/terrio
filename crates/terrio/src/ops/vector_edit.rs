@@ -881,6 +881,19 @@ pub fn update(src: &[Layer], output: &str, o: &UpdateOptions) -> Result<UpdateCo
     let target = std::fs::canonicalize(output)?;
     let target = target.to_string_lossy();
     let shapefile = VectorDriver::for_extension(output) == Some(VectorDriver::Shapefile);
+    if shapefile {
+        // Parts of the link that are not the target's would keep the old attributes.
+        for extension in ["shx", "dbf"] {
+            let part = std::path::Path::new(output).with_extension(extension);
+            let beside = std::path::Path::new(&*target).with_extension(extension);
+            if part.exists() && std::fs::canonicalize(&part)? != std::fs::canonicalize(&beside).unwrap_or(beside) {
+                return Err(Error::Unsupported(format!(
+                    "'{output}' links to '{target}', but '{}' is not beside it: update the files themselves, or a copy",
+                    part.display()
+                )));
+            }
+        }
+    }
     let ds = crate::open_vector(if shapefile { &target } else { output }, &Default::default())?;
     let driver = ds.driver;
     let mut layers = ds.into_resolved_layers();
@@ -1010,6 +1023,40 @@ mod tests {
             assert!(!path.with_extension(extension).exists(), "{extension}");
         }
         assert_eq!(crate::open_vector(path.to_str().unwrap(), &Default::default()).unwrap().layers[0].len(), 1);
+    }
+
+    /// A shapefile's link whose attributes are not beside its target is refused, every file left as it
+    /// was: the new geometry would be read with the old attributes.
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    #[test]
+    fn update_refuses_a_shapefile_link_whose_parts_are_elsewhere() {
+        use std::os::unix::fs::symlink;
+        let json = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"id":1},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#;
+        let layers = [crate::drivers::vector::geojson::parse(json.as_bytes(), "layer").unwrap()];
+        for linked in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let d = dir.path();
+            for folder in ["a", "b", "links"] {
+                std::fs::create_dir(d.join(folder)).unwrap();
+            }
+            crate::write_vector(&layers, d.join("a/x.shp").to_str().unwrap(), &Default::default()).unwrap();
+            let link = d.join("links/d.shp");
+            for part in ["shp", "shx"] {
+                symlink(d.join("a/x").with_extension(part), link.with_extension(part)).unwrap();
+            }
+            // The attributes beside the link are a link to a third folder, or a file.
+            let dbf = if linked { d.join("b/x.dbf") } else { link.with_extension("dbf") };
+            std::fs::rename(d.join("a/x.dbf"), &dbf).unwrap();
+            if linked {
+                symlink(&dbf, link.with_extension("dbf")).unwrap();
+            }
+            let bytes = || (std::fs::read(d.join("a/x.shp")).unwrap(), std::fs::read(&dbf).unwrap());
+            let before = bytes();
+            let error = update(&layers, link.to_str().unwrap(), &UpdateOptions::default()).unwrap_err().to_string();
+            assert!(error.contains("d.dbf") && error.contains("is not beside"), "{error}");
+            assert_eq!(bytes(), before);
+            assert!(!d.join("a/x.dbf").exists() && std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        }
     }
 
     /// Updating in place through a link updates the link's target and leaves the link; every file
