@@ -1908,6 +1908,10 @@ and `cargo test -p terrio-cli --test memory_scaling` run them with default featu
 them); every local pytest run on Linux runs the Python one. A pull request that changes a value should write its table again on Linux with the commands
 below; otherwise the next daily run fails on it.
 
+`exact-tables.yml` runs the three alone on Linux, macOS and Windows in 10 to 15 minutes, where the
+full macOS run takes an hour and a half: by hand on any branch (`gh workflow run exact-tables.yml
+--ref <branch>`), and at each push to a `ci-fix/` branch.
+
 ## Requests and bytes of remote reads
 
 `crates/terrio/tests/remote_budget.rs` reads COGs (bands interleaved, and one plane per band), Zarr

@@ -70,3 +70,12 @@ def test_ci_job_level_nextest_profile_overrides():
         "PYTEST_ADDOPTS: ${{ needs.changes.outputs.nextest_profile == 'pr' && '%s' || '' }}" % LEFT_OUT
     ) in job_block(ci, "python")
     assert f"PYTEST_ADDOPTS: {LEFT_OUT}\n" in job_block(ci, "real-data")
+
+
+def test_the_exact_tables_workflow_installs_what_the_python_table_needs():
+    """A module the Python memory test skips without is installed, or the job passes unchecked."""
+    test = (ROOT / "python" / "tests" / "test_memory_scaling.py").read_text()
+    workflow = (ROOT / ".github" / "workflows" / "exact-tables.yml").read_text()
+    needed = re.findall(r'importorskip\("([^"]+)"\)', test)
+    install = re.search(r"pip install (.+)", workflow).group(1).split()
+    assert needed and not set(needed) - set(install), (needed, install)
