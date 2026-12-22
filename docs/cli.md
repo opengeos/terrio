@@ -3660,12 +3660,18 @@ pixel window it covers. A polygon masks the
 window of its envelope: pixels the polygon touches keep their values and the others
 become nodata (0 when the raster has none). `--add-alpha` adds an alpha band that is 0
 outside the polygon. A region reaching beyond the raster is an error unless
-`--allow-bbox-outside-source`. Bottom-up and rotated rasters are not supported. When a
-polygon edge passes exactly through a pixel corner, the pixels kept can differ from
-GDAL's by one or two. A source with a dataset mask keeps the window's mask in a GeoTIFF
-or COG output and is refused for any other format (as `convert`); a polygon clip
-applies the mask instead (masked pixels become nodata or alpha 0), which GDAL's
+`--allow-bbox-outside-source`. Rotated and bottom-up rasters, and rasters whose columns
+run east to west, are not supported. An extent with a CRS on a raster without one is
+taken in the raster's coordinates, with a warning, as in GDAL. When a polygon edge
+passes exactly through a pixel corner, the pixels kept can differ from GDAL's (by one
+pixel in the conformance case). A source with a dataset mask keeps the window's mask in
+a GeoTIFF or COG output and is refused for any other format (as `convert`); a polygon
+clip applies the mask instead (masked pixels become nodata or alpha 0), which GDAL's
 cutline warp does not.
+
+Known gaps: a raster without a geotransform is clipped in the fallback pixel grid
+terrio's reader gives it, where GDAL refuses it; custom dataset metadata is not kept,
+nor band metadata on a polygon clip, where GDAL keeps both.
 
 ## Vector clipping
 
