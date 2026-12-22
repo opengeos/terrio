@@ -117,13 +117,14 @@ fn inputs(dir: &Path, side: usize) {
 
 /// The peak, in bytes, of one run of `command`.
 fn peak(command: &str, inputs: &Path, out: &Path) -> usize {
-    let line = command.replace("{in}", inputs.to_str().unwrap()).replace("{out}", out.to_str().unwrap());
-    let args: Vec<OsString> = std::iter::once("terrio").chain(line.split_whitespace()).map(OsString::from).collect();
+    // Split first: a path can hold a space.
+    let path = |arg: &str| arg.replace("{in}", inputs.to_str().unwrap()).replace("{out}", out.to_str().unwrap());
+    let args: Vec<OsString> = std::iter::once("terrio").chain(command.split_whitespace()).map(|a| path(a).into()).collect();
     // Each run starts with an empty cache, so that a case does not depend on the one before.
     terrio::block_cache::clear();
     let start = HELD.load(Ordering::Relaxed);
     PEAK.store(start, Ordering::Relaxed);
-    assert_eq!(terrio_cli::run(args), 0, "{line}");
+    assert_eq!(terrio_cli::run(args), 0, "{command}");
     PEAK.load(Ordering::Relaxed) - start
 }
 
