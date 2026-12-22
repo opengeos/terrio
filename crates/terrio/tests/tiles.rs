@@ -442,6 +442,56 @@ fn vector_archives_are_updated() {
     }
 }
 
+/// Updating an archive through a link keeps the link and the file's permissions, and touches no
+/// file that happens to be called like the temporary one.
+#[test]
+#[cfg(unix)]
+fn archive_update_keeps_links_and_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let all = points_layer();
+    let mut first = all.clone();
+    first.features.truncate(2);
+    let mut second = all.clone();
+    second.features.drain(..2);
+    let mut failures = Vec::new();
+    for ext in ["pmtiles", "mbtiles"] {
+        for staged_is_link in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let real = dir.path().join(format!("real.{ext}"));
+            let link = dir.path().join(format!("link.{ext}"));
+            let (real, link) = (real.to_str().unwrap(), link.to_str().unwrap());
+            let mut o = terrio::VectorWriteOptions::default();
+            o.tiles.max_zoom = Some(4);
+            terrio::write_vector(std::slice::from_ref(&first), real, &o).unwrap();
+            std::fs::set_permissions(real, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::os::unix::fs::symlink(real, link).unwrap();
+            // Something already at the old temporary name.
+            let victim = dir.path().join("victim.bin");
+            std::fs::write(&victim, b"keep me").unwrap();
+            let staged = format!("{link}.terrio-update");
+            if staged_is_link {
+                std::os::unix::fs::symlink(&victim, &staged).unwrap();
+            } else {
+                std::fs::write(&staged, b"keep me").unwrap();
+            }
+            let mode = terrio::ops::vector_filter::WriteMode::Append;
+            terrio::ops::vector_filter::write_vector_with_mode(std::slice::from_ref(&second), link, &o, mode).unwrap();
+            let what = format!("{ext}, staged name is a link: {staged_is_link}");
+            let mut check = |ok: bool, claim: &str| {
+                if !ok {
+                    failures.push(format!("{what}: {claim}"));
+                }
+            };
+            check(std::fs::symlink_metadata(link).unwrap().file_type().is_symlink(), "the link stays");
+            check(std::fs::metadata(link).unwrap().permissions().mode() & 0o777 == 0o600, "permissions are kept");
+            check(terrio::open_vector(real, &Default::default()).unwrap().layers[0].len() == 4, "its target is updated");
+            check(std::fs::read(&victim).is_ok_and(|b| b == b"keep me"), "the file the temporary name linked to is untouched");
+            check(std::fs::read(&staged).is_ok_and(|b| b == b"keep me"), "the file at the temporary name is untouched");
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 /// A raster added to an archive of image tiles: laid over the existing tiles at the archive's
 /// highest zoom level, the extent grown, the lower zoom levels computed again.
 #[test]
