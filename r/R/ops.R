@@ -350,10 +350,12 @@ tr_zonal_stats <- function(
   if (!is.list(rasters) || length(rasters) == 0L || !all(vapply(rasters, inherits, logical(1), "terrio_rast"))) {
     stop("`y` must be a `terrio_rast` or a list of them.", call. = FALSE)
   }
-  bands <- if (is.null(bands)) 1L else as.integer(bands)
-  if (anyNA(bands) || length(bands) == 0L || any(bands < 1L)) {
+  bands <- if (is.null(bands)) 1L else bands
+  if (!is.numeric(bands) || length(bands) == 0L || anyNA(bands) || any(!is.finite(bands)) ||
+      any(bands != floor(bands)) || any(bands < 1) || any(bands > .Machine$integer.max)) {
     stop("`bands` must be integers >= 1.", call. = FALSE)
   }
+  bands <- as.integer(bands)
   prefixes <- if (is.null(prefixes)) paste0("raster", seq_along(rasters)) else as.character(prefixes)
   if (length(prefixes) != length(rasters)) {
     stop("give one prefix per raster, or omit prefixes", call. = FALSE)
