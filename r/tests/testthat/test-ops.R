@@ -714,7 +714,7 @@ test_that("tr_warp validates options early and exposes kernel_version, grid_inva
   expect_identical(dim(tr_warp(r, "EPSG:3857", warp_options = c(SOURCE_EXTRA = "1", SAMPLE_STEPS = "ALL"))), dim(w313))
   expect_error(tr_warp(r, warp_options = c(SOURCE_EXTRA = "bad")), "SOURCE_EXTRA")
   expect_error(tr_warp(r, warp_options = c(CUTLINE_ALL_TOUCHED = "TRUE")), "unsupported warp option")
-  expect_error(tr_warp(r, warp_options = c(SAMPLE_STEPS = "5")), "unsupported warp option")
+  expect_error(tr_warp(r, warp_options = c(SAMPLE_STEPS = "5")), "only accepts")
 
   # Explicit non-VRT format or creation options with a .vrt destination are rejected.
   expect_error(tr_warp(r, dst = tempfile(fileext = ".vrt"), format = "GTiff"), "format")

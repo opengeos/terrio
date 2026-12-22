@@ -158,6 +158,7 @@ pub fn tr_warp_impl(
                 opts.source_extra = Some(v.trim().parse().map_err(|_| savvy::Error::new("SOURCE_EXTRA must be a non-negative integer"))?);
             }
             "SAMPLE_STEPS" if v.trim().eq_ignore_ascii_case("ALL") => opts.sample_steps_all = true,
+            "SAMPLE_STEPS" => return Err(savvy::Error::new("SAMPLE_STEPS only accepts \"ALL\"")),
             _ => return Err(savvy::Error::new(format!("unsupported warp option '{k}'"))),
         }
     }
@@ -199,6 +200,9 @@ pub fn tr_warp_impl(
     }
 
     if let Some(init_r) = init {
+        if r.to_lazy_handle()?.has_mask() {
+            return Err(savvy::Error::new("`init` is not supported for a masked raster source"));
+        }
         let src_ds = r.materialize_dataset()?;
         let init_ds = init_r.materialize_dataset()?;
         let ds = warp_onto(&[&src_ds], &opts, &init_ds.raster.data).map_err(to_err)?;
