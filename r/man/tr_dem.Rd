@@ -33,7 +33,8 @@ tr_dem(
   bigtiff = FALSE,
   options = NULL,
   kernel_version = "3.12",
-  max_memory_mib = NULL
+  max_memory_mib = NULL,
+  overwrite = FALSE
 )
 }
 \arguments{
@@ -94,6 +95,9 @@ default from the file extension.}
 
 \item{options}{Named list or named character vector of creation options
 for \code{dst}; names are case-insensitive and must be unique.}
+
+\item{overwrite}{Logical; when \code{FALSE} (default), refuse to replace an
+existing file at \code{dst}.}
 
 \item{kernel_version}{GDAL version whose terrain kernel to follow
 (default \code{"3.12"}).}

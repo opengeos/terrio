@@ -34,7 +34,8 @@ tr_warp(
   compress = NULL,
   tile_size = NULL,
   bigtiff = FALSE,
-  options = NULL
+  options = NULL,
+  overwrite = FALSE
 )
 }
 \arguments{
@@ -136,6 +137,9 @@ default from the file extension.}
 
 \item{options}{Named list or named character vector of creation options
 for \code{dst}; names are case-insensitive and must be unique.}
+
+\item{overwrite}{Logical; when \code{FALSE} (default), refuse to replace an
+existing file at \code{dst}.}
 }
 \value{
 A warped \code{terrio_rast}: in memory, or opened lazily from \code{dst}.

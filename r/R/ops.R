@@ -146,6 +146,8 @@ tr_clip <- function(x, y, mask = FALSE, all_touched = FALSE, snap = c("out", "in
 #' @param bigtiff Logical; write a BigTIFF to `dst`.
 #' @param options Named list or named character vector of creation options
 #'   for `dst`; names are case-insensitive and must be unique.
+#' @param overwrite Logical; when `FALSE` (default), refuse to replace an
+#'   existing file at `dst`.
 #' @return A warped `terrio_rast`: in memory, or opened lazily from `dst`.
 #' @export
 #' @examples
@@ -183,7 +185,8 @@ tr_warp <- function(
     compress = NULL,
     tile_size = NULL,
     bigtiff = FALSE,
-    options = NULL) {
+    options = NULL,
+    overwrite = FALSE) {
   if (inherits(dst_crs, "terrio_rast")) {
     tmpl <- dst_crs
     dst_crs <- tr_crs(tmpl)$wkt
@@ -227,6 +230,7 @@ tr_warp <- function(
   if (!is.null(dst) && (!is.character(dst) || length(dst) != 1L || is.na(dst) || !nzchar(dst))) {
     stop("`dst` must be a single non-missing, non-empty file path or `NULL`.", call. = FALSE)
   }
+  .check_dst_overwrite(dst, overwrite)
   alpha_str <- function(v, name) {
     if (is.null(v)) return("")
     if (is.logical(v)) {
@@ -370,7 +374,7 @@ tr_transform_points <- function(x, src_crs, dst_crs) {
 #'   string).
 #' @param y A `terrio_rast`, or a list of them.
 #' @param bands Integer vector of band numbers (from 1) to summarize in each
-#'   raster. `NULL` (default) is band 1.
+#'   raster. `NULL` (default) summarizes all bands.
 #' @param prefixes Character vector with one field prefix per raster. `NULL`
 #'   (default) is `"raster1"`, `"raster2"`, ... Fields are named
 #'   `PREFIX_bN_STATISTIC`, for example `raster1_b1_mean`.
@@ -422,12 +426,17 @@ tr_zonal_stats <- function(
   if (!is.list(rasters) || length(rasters) == 0L || !all(vapply(rasters, inherits, logical(1), "terrio_rast"))) {
     stop("`y` must be a `terrio_rast` or a list of them.", call. = FALSE)
   }
-  bands <- if (is.null(bands)) 1L else bands
-  if (!is.numeric(bands) || length(bands) == 0L || anyNA(bands) || any(!is.finite(bands)) ||
-      any(bands != floor(bands)) || any(bands < 1) || any(bands > .Machine$integer.max)) {
-    stop("`bands` must be integers >= 1.", call. = FALSE)
+  user_bands <- bands
+  if (!is.null(user_bands)) {
+    if (!is.numeric(user_bands) || length(user_bands) == 0L || anyNA(user_bands) || any(!is.finite(user_bands)) ||
+        any(user_bands != floor(user_bands)) || any(user_bands < 1) || any(user_bands > .Machine$integer.max)) {
+      stop("`bands` must be integers >= 1.", call. = FALSE)
+    }
+    user_bands <- as.integer(user_bands)
+    if (anyDuplicated(user_bands)) {
+      stop("`bands` must be unique.", call. = FALSE)
+    }
   }
-  bands <- as.integer(bands)
   prefixes <- if (is.null(prefixes)) paste0("raster", seq_along(rasters)) else as.character(prefixes)
   if (length(prefixes) != length(rasters)) {
     stop("give one prefix per raster, or omit prefixes", call. = FALSE)
@@ -438,9 +447,6 @@ tr_zonal_stats <- function(
   if (anyDuplicated(prefixes)) {
     stop("`prefixes` must be unique.", call. = FALSE)
   }
-  if (anyDuplicated(bands)) {
-    stop("`bands` must be unique.", call. = FALSE)
-  }
   if (!is.null(decimal_places) && (!is.numeric(decimal_places) || length(decimal_places) != 1L || !is.finite(decimal_places) || decimal_places < 0 || decimal_places > 15 || decimal_places != floor(decimal_places))) {
     stop("`decimal_places` must be an integer between 0 and 15.", call. = FALSE)
   }
@@ -449,7 +455,8 @@ tr_zonal_stats <- function(
   }
   plan <- TrZonalPlan$new()
   for (i in seq_along(rasters)) {
-    plan$add(.rast_handle(rasters[[i]]), bands, prefixes[[i]])
+    b <- if (is.null(user_bands)) seq_len(dim(rasters[[i]])[3L]) else user_bands
+    plan$add(.rast_handle(rasters[[i]]), b, prefixes[[i]])
   }
   wh <- if (is.null(weights)) NULL else .rast_handle(weights)
   h <- plan$run(
@@ -512,6 +519,8 @@ tr_zonal_stats <- function(
 #' @param bigtiff Logical; write a BigTIFF to `dst`.
 #' @param options Named list or named character vector of creation options
 #'   for `dst`; names are case-insensitive and must be unique.
+#' @param overwrite Logical; when `FALSE` (default), refuse to replace an
+#'   existing file at `dst`.
 #' @param kernel_version GDAL version whose terrain kernel to follow
 #'   (default `"3.12"`).
 #' @param max_memory_mib Memory budget in MiB for the strips read when
@@ -553,10 +562,12 @@ tr_dem <- function(
     bigtiff = FALSE,
     options = NULL,
     kernel_version = "3.12",
-    max_memory_mib = NULL) {
+    max_memory_mib = NULL,
+    overwrite = FALSE) {
   if (!is.null(dst) && (!is.character(dst) || length(dst) != 1L || is.na(dst) || !nzchar(dst))) {
     stop("`dst` must be a single non-missing, non-empty file path; pass `band` and later options by name.", call. = FALSE)
   }
+  .check_dst_overwrite(dst, overwrite)
   if (!is.null(color_file) && (!is.character(color_file) || length(color_file) != 1L || is.na(color_file) || !nzchar(color_file))) {
     stop("`color_file` must be a single non-missing, non-empty file path or `NULL`.", call. = FALSE)
   }
@@ -1181,4 +1192,10 @@ tr_sample <- function(
   }
   p <- normalizePath(dst, mustWork = FALSE)
   .new_terrio_rast(h, path = p, lazy = TRUE, file_stamp = .file_stamp(p))
+}
+
+.check_dst_overwrite <- function(dst, overwrite) {
+  if (!is.null(dst) && file.exists(dst) && !isTRUE(overwrite)) {
+    stop(sprintf("File already exists: %s (set `overwrite = TRUE` to replace it).", dst), call. = FALSE)
+  }
 }
