@@ -1893,6 +1893,10 @@ thread. Choose a raster with enough chunks that its full reads span many small-r
 The timings include contention with the full reader and vary with the file, machine and cache
 state. The general `scripts/perf_matrix.py` threaded read cases compare the default path.
 
+The dashboard also shows each exact table (remote reads, the memory of commands and of Python
+operations), with every commit of main that changed one. `scripts/bench_suites.py` reads them from
+main's history in the daily run and writes `suites.json` on `bench-data`; it measures nothing.
+
 Valgrind runs one thread at a time, so it cannot show a gain from threads. `bench-timed.yml` times
 those operations daily on main (07:00 UTC, 20 to 30 minutes): GeoTIFF and COG writes, Zarr reads
 over HTTP and conversions, warped VRT reads and warps, FlatGeobuf reads, and a time series of remote

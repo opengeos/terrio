@@ -174,6 +174,19 @@ label { color: var(--ink-2); display: inline-flex; gap: 6px; align-items: center
 .big svg { width: 100%; height: auto; display: block; overflow: visible; }
 .note { color: var(--ink-2); font-size: 12px; margin-top: 6px; }
 code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+
+/* Exact measures */
+#suites { display: grid; gap: 14px; margin-top: 8px; }
+#suites .panel { padding: 12px 14px; overflow-x: auto; }
+#suites table { border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+#suites th { text-align: right; color: var(--ink-2); font-weight: 600; padding: 3px 10px; white-space: nowrap; }
+#suites th:first-child, #suites td:first-child { text-align: left; }
+#suites td { text-align: right; padding: 3px 10px; border-top: 1px solid var(--grid); white-space: nowrap; }
+#suites td:first-child { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+#suites td.worse { background: var(--worse-bg); }
+#suites td.better { background: var(--better-bg); }
+#suites td .was { display: block; color: var(--ink-2); font-size: 10px; }
+#suites ul { margin: 8px 0 0; padding-left: 18px; font-size: 12px; }
 #timed { padding: 12px 14px; }
 #timed table { border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
 #timed th { text-align: right; color: var(--ink-2); font-weight: 600; padding: 3px 10px; white-space: nowrap; }
@@ -204,6 +217,12 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
   <p class="summary" id="summary"></p>
   <div id="status">Loading…</div>
   <div id="out"></div>
+
+  <h2 style="margin-top: 22px">Exact measures</h2>
+  <p class="sub">Requests, bytes and round trips of remote reads, and the peak memory of commands and Python
+    operations at two sizes. They are exact, checked every day on main, and kept in tables in the
+    repository; each change below is the commit that wrote a table again.</p>
+  <div id="suites">Loading…</div>
 
   <h2 style="margin-top: 22px">Timed against GDAL</h2>
   <p class="sub">Wall time of terrio and GDAL 3.13.3 on one GitHub runner, for operations whose gains come from
@@ -275,6 +294,91 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
     .then((r) => { if (!r.ok) throw new Error(`${r.status} ${r.statusText}`); return r.json(); })
     .then((d) => show(d.runs))
     .catch((e) => { out.textContent = `No timed runs yet (${url}: ${e.message}).`; });
+})();
+</script>
+<script>
+"use strict";
+// The exact measures: suites.json on the bench-data branch (scripts/bench_suites.py).
+(function () {
+  const params = new URLSearchParams(location.search);
+  // On <owner>.github.io/<repo>/, the site's own repository: a fork's page reads the fork's data.
+  const repo = params.get("repo") || (location.hostname.endsWith(".github.io")
+    ? `${location.hostname.split(".")[0]}/${location.pathname.split("/")[1] || "terrio"}` : "opengeos/terrio");
+  const url = params.get("suites") || `https://raw.githubusercontent.com/${repo}/bench-data/suites.json`;
+  const LABELS = { requests: "requests", bytes: "bytes", round_trips: "round trips",
+    peak_small_MiB: "1024² MiB", peak_large_MiB: "4096² MiB" };
+  const out = document.getElementById("suites");
+  const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+  const fmt = (col, v) => {
+    if (v == null) return "–";
+    if (col === "bytes") return v >= 1e6 ? `${(v / 1e6).toFixed(2)} MB` : `${(v / 1e3).toFixed(1)} KB`;
+    return col.endsWith("MiB") ? v.toFixed(1) : String(v);
+  };
+  const commit = (v) => { const a = el("a", null, v.sha.slice(0, 8)); a.href = `https://github.com/${repo}/commit/${v.sha}`; return a; };
+
+  function suite(s) {
+    const box = el("section", "panel");
+    const versions = s.versions;
+    box.append(el("h2", null, s.title));
+    if (!versions.length) { box.append(el("p", "note", "No table on main yet.")); return box; }
+    const last = versions[versions.length - 1], first = versions[0];
+    const memory = last.columns.some((c) => c.endsWith("MiB"));
+    const cols = last.columns;
+    const table = el("table"), head = el("tr");
+    head.append(el("th", null, "case"));
+    for (const c of cols) head.append(el("th", null, LABELS[c] || c));
+    if (memory) head.append(el("th", null, "growth"));
+    table.append(head);
+    for (const [name, values] of Object.entries(last.rows)) {
+      const tr = el("tr");
+      tr.append(el("td", null, name));
+      const was = first.rows[name];
+      cols.forEach((c, k) => {
+        const td = el("td", null, fmt(c, values[k]));
+        const j = first.columns.indexOf(c), before = was && j >= 0 ? was[j] : null;
+        if (before != null && before !== values[k]) {
+          td.className = values[k] < before ? "better" : "worse";
+          td.append(el("span", "was", `was ${fmt(c, before)}`));
+        }
+        tr.append(td);
+      });
+      if (memory) tr.append(el("td", null, values[0] ? `×${(values[1] / values[0]).toFixed(1)}` : "–"));
+      table.append(tr);
+    }
+    box.append(table);
+    const since = el("p", "note");
+    since.append(`${versions.length === 1 ? "One version" : `${versions.length} versions`} since `, commit(first),
+      ` (${first.date}); colours and “was” compare with that first version. Lower is better.`);
+    box.append(since);
+    if (versions.length > 1) {
+      const list = el("ul");
+      for (let i = versions.length - 1; i > 0; i--) {
+        const v = versions[i], p = versions[i - 1], li = el("li");
+        // Cases whose shared columns changed, and the columns this version added or removed.
+        const same = (n) => p.rows[n] && p.columns.every((c, k) => v.columns.indexOf(c) < 0 || p.rows[n][k] === v.rows[n][v.columns.indexOf(c)]);
+        const moved = Object.keys(v.rows).filter((n) => !same(n));
+        const gone = Object.keys(p.rows).filter((n) => !(n in v.rows));
+        const parts = [];
+        const added = v.columns.filter((c) => !p.columns.includes(c)), dropped = p.columns.filter((c) => !v.columns.includes(c));
+        if (added.length) parts.push(`new ${added.map((c) => LABELS[c] || c).join(", ")}`);
+        if (dropped.length) parts.push(`no more ${dropped.map((c) => LABELS[c] || c).join(", ")}`);
+        if (moved.length) parts.push(moved.join(", "));
+        if (gone.length) parts.push(`removed ${gone.join(", ")}`);
+        li.append(`${v.date} `, commit(v), ` ${v.subject}: ${parts.join("; ") || "no change in values"}`);
+        list.append(li);
+      }
+      box.append(list);
+    }
+    const file = el("p", "note");
+    file.append("Table: ", el("code", null, s.file));
+    box.append(file);
+    return box;
+  }
+
+  fetch(url, { cache: "no-cache" })
+    .then((r) => { if (!r.ok) throw new Error(`${r.status} ${r.statusText}`); return r.json(); })
+    .then((d) => { out.textContent = ""; for (const s of d.suites) out.append(suite(s)); })
+    .catch((e) => { out.textContent = `No exact measures yet (${url}: ${e.message}).`; });
 })();
 </script>
 <script>
