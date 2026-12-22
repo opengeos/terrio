@@ -1741,6 +1741,8 @@ impl WarpCallbackError {
 ///     ot: The output data type.
 ///     cutline: Polygons masking the sources, as vector data (a path, a `Layer`, a GeoDataFrame,
 ///         GeoJSON, WKT, Shapely geometries...; see "Vector inputs" in the Python guide).
+///     cutline_all_touched: Keep every pixel the cutline touches, not only those whose centre it
+///         covers (GDAL's `-wo CUTLINE_ALL_TOUCHED=YES`).
 ///     crop_to_cutline: Set the output extent to the cutline's.
 ///     et: The maximum error of the approximate transformer, in pixels (0 for exact).
 ///         A `sum` transforms its output pixels' corners exactly, whatever the threshold.
@@ -1787,7 +1789,7 @@ impl WarpCallbackError {
 #[pyfunction]
 #[pyo3(signature = (
     src, dst=None, *, s_srs=None, t_srs=None, tr=None, te=None, te_srs=None, ts=None, dst_transform=None, tap=false,
-    resampling="near", overview=None, srcnodata=None, dstnodata=None, src_alpha=None, dst_alpha=None, ot=None, cutline=None, crop_to_cutline=false, et=0.125,
+    resampling="near", overview=None, srcnodata=None, dstnodata=None, src_alpha=None, dst_alpha=None, ot=None, cutline=None, cutline_all_touched=false, crop_to_cutline=false, et=0.125,
     format=None, compress=None, tile_size=None, bigtiff=false, options=None, gcps=None, order=0, gcp_method="auto",
     rpc=None, to=None, wo=None, geoloc=false, geolocation=None, kernel_version=None, grid_invariant=None, init=None, _sum_scale=1.0, periodic_longitude=None, progress=None
 ))]
@@ -1812,6 +1814,7 @@ fn warp(
     dst_alpha: Option<&Bound<'_, PyAny>>,
     ot: Option<&str>,
     cutline: Option<&Bound<'_, PyAny>>,
+    cutline_all_touched: bool,
     crop_to_cutline: bool,
     et: f64,
     format: Option<&str>,
@@ -1885,6 +1888,7 @@ fn warp(
         dst_alpha: alpha_arg(dst_alpha)?,
         output_type: ot.map(terrio::ops::parse_data_type).transpose().py()?,
         cutline,
+        cutline_all_touched,
         crop_to_cutline,
         error_threshold: et,
         gcps: crate::raster::parse_gcps(gcps),

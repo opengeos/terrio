@@ -20,14 +20,17 @@ pub struct Args {
     // A fixed 4-tuple, unlike open-ended comma lists, so a second occurrence is an error (Set).
     #[arg(action = clap::ArgAction::Set, long, value_delimiter = ',', allow_hyphen_values = true)]
     bbox: Option<Vec<f64>>,
+    /// The CRS of --bbox (EPSG code, WKT, PROJ string or authority:code).
     #[arg(long, requires = "bbox")]
     bbox_crs: Option<String>,
     /// Polygon/multipolygon as WKT (input CRS) or GeoJSON (WGS84 by default).
     #[arg(long)]
     geometry: Option<String>,
+    /// The CRS of --geometry, overriding the input's CRS (WKT) or WGS84 (GeoJSON).
     #[arg(long, requires = "geometry")]
     geometry_crs: Option<String>,
-    /// Polygon vector template (unioned), or a raster's rectangular bounds.
+    /// Vector template whose polygons are unioned (points and lines are skipped with a warning),
+    /// or a raster's rectangular bounds.
     #[arg(long)]
     like: Option<String>,
     #[arg(long, requires = "like")]

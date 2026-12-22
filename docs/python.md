@@ -1000,10 +1000,25 @@ of a STAC, STACTA or STACIT document are refused.
 lazily. The [serialized VRT support](cli.md#serialized-virtual-rasters) lists the
 supported transformers, built-in functions, kernels and masks.
 
+`clip_raster(src, bbox=...)` clips a raster as `gdal raster clip` does: a bounding box (`bbox`,
+in `bbox_crs`), or a polygon (`geometry`, in `geometry_crs`, or the areal features of `like`).
+A bounding box, any region with `only_bbox=True`, or a polygon that is an axis-aligned rectangle, keeps the
+window it covers (the rectangle path); another polygon, or any region with `add_alpha=True`, is warped: it
+keeps the pixels the polygon touches and sets the rest to nodata (0 without one), or to 0 in a new alpha
+band with `add_alpha=True`. A region reaching beyond the raster is an error unless
+`allow_bbox_outside_source=True`, which pads with nodata (0 without one). A template collection
+holding a point or line beside its polygon widens the `only_bbox` window, as in GDAL, and cannot be a
+polygon mask. A source path with a dataset mask keeps the window's mask on the rectangle path, in a
+GeoTIFF or COG `dst` (padding is masked), and raises for another format or without `dst`. The
+returned `Raster` does not carry that mask: reopen `dst` to keep it. The polygon and alpha path applies the
+mask instead. A lazily opened `Raster` is clipped by window with its mask, as its path is; a
+`Raster` held in memory has no mask. `warp(cutline_all_touched=True)` masks with the same
+all-touched rule.
+
 ## Analysis and topology
 
 `contour`, `footprint`, `zonal_stats`, `buffer`, `dissolve`, `make_valid`, `check_geometry`,
-`singlepart`, `clip_vector`, `layer_algebra`, `check_coverage`, `simplify_coverage`,
+`singlepart`, `clip_vector`, `clip_raster`, `layer_algebra`, `check_coverage`, `simplify_coverage`,
 `clean_coverage`, `blend`, `identify`, `check_dataset`, `pipeline`, `raster_tiles`, `retile`,
 `raster_index`, `vector_index` and `rpftoc_create` follow the matching
 [commands](cli.md); see `help(terrio.contour)` for each one's arguments. `list_layers(path)` and
