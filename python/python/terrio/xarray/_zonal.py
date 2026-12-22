@@ -308,7 +308,8 @@ def encode_geometry(ds: xarray.Dataset) -> xarray.Dataset:
     geometries = ds["geometry"].values.astype(object)
     buffers = (bytes, bytearray, memoryview)  # WKB, as databases return it
     kinds = set(map(type, geometries))
-    if kinds <= {*buffers, type(None), float}:  # xarray fills gaps with NaN
+    # xarray fills gaps with NaN, as a float or a NumPy float64, which is a float too.
+    if all(issubclass(kind, (*buffers, type(None), float)) for kind in kinds):
         missing = np.flatnonzero([not isinstance(g, buffers) for g in geometries])
         wkb = [] if missing.size else [bytes(g) for g in geometries]
     else:

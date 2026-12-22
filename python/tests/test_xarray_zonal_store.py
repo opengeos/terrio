@@ -116,6 +116,9 @@ def test_wkb_geometries(tmp_path):
     buffers[0] = bytearray(buffers[0])
     buffers = stats.assign_coords(geometry=("geometry", buffers, stats.geometry.attrs))
     xr.testing.assert_identical(buffers.terrio.encode_geometry(), encoded)
+    ewkb = shapely.to_wkb(shapely.set_srid(expected.geometry.values, 32631), include_srid=True)
+    ewkb = stats.assign_coords(geometry=("geometry", ewkb, stats.geometry.attrs))
+    xr.testing.assert_identical(ewkb.terrio.encode_geometry(), encoded)
     pytest.importorskip("zarr")
     encoded.to_zarr(tmp_path / "cube.zarr")
     opened = xr.open_zarr(tmp_path / "cube.zarr").terrio
