@@ -631,6 +631,44 @@ def test_the_next_blocks_are_fetched_while_one_is_computed(tmp_path, monkeypatch
         terrio.clear_http_cache()
 
 
+def test_a_file_read_whole_when_opened_is_fetched_once(tmp_path):
+    """ASCII grids, after a GeoTIFF that gives the CRS: the blocks of a file share it."""
+    import dask
+
+    pixels = np.random.default_rng(2).integers(1, 9000, (1, 32, 128)).astype("int32")
+    transform = _transform(0, 0)
+    server = Server(tmp_path)
+    items = []
+    for day in range(1, 9):
+        name, ext = f"d{day}", "tif" if day == 1 else "asc"
+        profile = dict(
+            driver="GTiff" if day == 1 else "AAIGrid", width=128, height=32, count=1, dtype="int32",
+            crs="EPSG:32631", transform=transform,
+        )  # fmt: skip
+        with rio.open(tmp_path / f"{name}.{ext}", "w", **profile) as dst:
+            dst.write(pixels + day)
+        href = f"{server.url}/{name}.{ext}"
+        item = _item(name, f"2023-07-0{day}T00:00:00Z", lambda n, b, href=href: href, transform)
+        item["properties"]["proj:shape"] = [32, 128]
+        item["bbox"] = None
+        items.append(item)
+
+    def requests(limit):
+        terrio.clear_http_cache()
+        ds = txr.open_stac(items, ["red"], chunks={"time": 1, "y": 32, "x": 16})
+        server.log.clear()
+        with dask.config.set(scheduler="sync"), terrio.thread_limit(limit):
+            for day in range(8):
+                np.testing.assert_array_equal(ds.red[day].values, pixels[0] + day + 1)
+        return len(server.log)
+
+    try:
+        assert requests(8) == requests(1)
+    finally:
+        server.close()
+        terrio.clear_http_cache()
+
+
 def test_a_file_fetched_ahead_is_not_read_with_other_credentials():
     """Another `Env` in effect, such as another user's, opens the file itself."""
     from terrio.rio.env import Env

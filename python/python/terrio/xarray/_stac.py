@@ -208,7 +208,7 @@ class _Sequence:
         Those that followed its neighbour, one step further: the neighbour (next to it along one
         axis, on either side: dask also computes blocks last to first) computed the longest ago,
         whose followers show where the order turned to another line. On the first line, the
-        blocks after it along that line. None until 6 of the last 8 blocks came as told: windows
+        blocks after it along that line. Nothing until 6 of the last 8 blocks came as told: windows
         read in no order, each over a few blocks, fetch nothing they do not use.
         """
         with self._lock:
@@ -511,6 +511,9 @@ class _AssetReader:
             pool, row, col, rows, cols = self.parts[item]
             box = max(r0, row), min(r1, row + rows), max(c0, col), min(c1, col + cols)
             if self.warps[item] is not None or not _is_remote(pool.path):
+                continue
+            # Only a TIFF's window is fetched alone: opening another file can be reading it whole.
+            if not pool.path.partition("?")[0].lower().endswith((".tif", ".tiff")):
                 continue
             if box[0] >= box[1] or box[2] >= box[3]:
                 continue
