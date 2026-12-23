@@ -1687,6 +1687,149 @@ def test_reprojected_and_coarser_items_are_fetched_ahead(
         terrio.clear_http_cache()
 
 
+@pytest.mark.parametrize("scheduler", ["threads", "sync"])
+@pytest.mark.parametrize("dtype", ["uint16", "float32"])
+@pytest.mark.parametrize("resolution", [None, 40])
+def test_the_items_a_merged_day_is_sure_to_read_are_fetched_ahead(
+    tmp_path, monkeypatch, scheduler, dtype, resolution
+):
+    """The pixels of local files, and no window that is not read."""
+    import shutil
+
+    import dask
+
+    from terrio.rio.warp import transform
+
+    (x,), (y,) = transform("EPSG:32631", "EPSG:32632", [X0 + 2000.0], [Y0 - 300.0])
+    zone = Affine(10.0, 0.0, round(x, -1), 0.0, -10.0, round(y, -1))
+    # Side by side with a gap, one over both with a hole in it, and one of the next zone.
+    grids = {
+        "left": ("EPSG:32631", _transform(0, 0)),
+        "right": ("EPSG:32631", _transform(350, 40)),
+        "over": ("EPSG:32631", _transform(150, 100)),
+        "zone": ("EPSG:32632", zone),
+    }
+    for k, (name, (crs, grid)) in enumerate(grids.items()):
+        _write(tmp_path / f"{name}_red.tif", k, grid, crs=crs, dtype=dtype)
+        with rio.open(tmp_path / f"{name}_red.tif", "r+") as dst:
+            hole = np.zeros((1, 90, 90), dtype)
+            dst.write(hole, window=rio.windows.Window(100, 60, 90, 90))
+    days = (["left", "right"], ["over", "left", "right"], ["zone", "over"], ["zone"], ["left"])
+    for day, names in enumerate(days, 1):  # its own files, so that a window is of one day
+        for name in names:
+            shutil.copy(tmp_path / f"{name}_red.tif", tmp_path / f"{name}{day}_red.tif")
+    server = Server(tmp_path)
+
+    def cube(root):
+        items = [
+            _item(f"{name}{day}", f"2023-07-0{day}T0{hour}:00:00Z",
+                  lambda n, b: f"{root}/{n}_{b}.tif", grid, crs=crs)
+            for day, names in enumerate(days, 1) for hour, name in enumerate(names)
+            for crs, grid in [grids[name]]
+        ]  # fmt: skip
+        for item in items:
+            item["bbox"] = None
+        options = {} if resolution is None else {"resolution": resolution}
+        return txr.open_stac(
+            items, ["red"], geometry=(X0, Y0 - 5000, X0 + 7000, Y0), crs="EPSG:32631",
+            dst_crs="EPSG:32631", chunks={"time": 1, "y": 64, "x": 64}, masked=True,
+            merge_days=True, **options,
+        ).red  # fmt: skip
+
+    plan, take, start = (getattr(_stac._ReadAhead, n) for n in ("plan", "take", "start"))
+    planned, read, fetched = [], [], []
+
+    def in_order(self, windows, owner=None):
+        windows = list(windows)
+        planned.extend(window[0] for window in windows)
+        plan(self, windows, owner=owner)
+
+    def taken(self, key):
+        read.append(key)
+        return take(self, key)
+
+    def recorded(self, key, *args):  # started, as a read can come before its fetch runs
+        new = key not in self._files
+        started = start(self, key, *args)
+        if new and started:
+            fetched.append(key)
+        return started
+
+    monkeypatch.setattr(_stac._ReadAhead, "plan", in_order)
+    monkeypatch.setattr(_stac._ReadAhead, "take", taken)
+    monkeypatch.setattr(_stac._ReadAhead, "start", recorded)
+    monkeypatch.setattr(_stac, "_AHEAD", _stac._ReadAhead())
+    try:
+        with dask.config.set(scheduler=scheduler, num_workers=2):
+            expected = cube(tmp_path).values
+            for seen in (planned, read, fetched):
+                seen.clear()
+            terrio.clear_http_cache()
+            np.testing.assert_array_equal(cube(server.url).values, expected)
+        assert np.isnan(expected).any() and np.isfinite(expected).any(axis=(1, 2)).all()
+        # What is not planned is an item under another one, whose pixels say what is read of it.
+        assert planned and set(planned) <= set(read) and len(set(planned)) < len(set(read))
+        assert len(fetched) == len(set(fetched)) >= len(planned) // 2
+        assert set(fetched) <= set(planned)
+        left = _stac._AHEAD
+        assert not (left._planned or left._to_start or left._files or left._nbytes)
+    finally:
+        server.close()
+        terrio.clear_http_cache()
+
+
+def test_each_item_of_a_merged_day_counts_in_what_is_fetched_ahead(tmp_path, monkeypatch):
+    """In the limit of threads, and in the plan, also after the read of a file of another day."""
+    import dask
+
+    grids = {"left": _transform(0, 0), "right": _transform(250, 0)}
+    for k, name in enumerate(grids):
+        _write(tmp_path / f"{name}_red.tif", k, grids[name])
+    server = Server(tmp_path)
+    files = f"{server.url}/{{}}_{{}}.tif".format
+    items = [
+        _item(name, f"2023-07-{day:02}T0{hour}:00:00Z", files, grid)
+        for day in range(1, 13)
+        for hour, (name, grid) in enumerate(grids.items())
+    ]
+    for item in items[1::2]:  # the first file is the same for all days, the second one is not
+        day = item["properties"]["datetime"][8:10]
+        item["assets"]["red"]["href"] += f"?day={day}"
+    start, tell = _stac._ReadAhead.start, _stac._Sequence.next
+    told = []
+
+    def tells(self, *args):
+        told.append(0)
+        return tell(self, *args)
+
+    def started(self, *args):
+        if told:
+            told[-1] += 1
+        return start(self, *args)
+
+    monkeypatch.setattr(_stac._Sequence, "next", tells)
+    monkeypatch.setattr(_stac._ReadAhead, "start", started)
+    monkeypatch.setattr(_stac, "_AHEAD", _stac._ReadAhead())
+
+    def compute():
+        terrio.clear_http_cache()
+        chunks = {"time": 1, "y": 512, "x": 512}
+        cube = txr.open_stac(items, ["red"], chunks=chunks, merge_days=True).red
+        assert cube.sizes["time"] == cube.data.npartitions == 12
+        return cube.values
+
+    try:
+        with dask.config.set(scheduler="sync"):
+            planned = compute()
+            assert not told  # nothing is guessed next to the plan
+            with terrio.thread_limit(2):
+                np.testing.assert_array_equal(compute(), planned)
+        assert max(told) == 2
+    finally:
+        server.close()
+        terrio.clear_http_cache()
+
+
 def test_the_window_of_an_overview_is_fetched_ahead_when_it_has_the_room(tmp_path):
     """Then its read asks for nothing. Without an overview near, a coarse window can be large."""
     _write(tmp_path / "a.tif", 1, _transform(0, 0))

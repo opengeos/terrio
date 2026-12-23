@@ -115,6 +115,10 @@ _AHEAD_SECONDS = 10.0  # without a read, after which what was fetched is let go
 _SEQUENCE_BLOCKS = 4096  # how far back the order of a variable's blocks is known
 
 
+# A window to fetch: its `_ahead_key`, the bytes of its pixels, and what fetches it.
+_Fetch = tuple[Any, int, Callable[[], Any]]
+
+
 class _ReadAhead:
     """Files opened ahead of their read, with the bytes of a window fetched."""
 
@@ -135,9 +139,7 @@ class _ReadAhead:
         self._draining_bytes = 0
         self._advancing = False
 
-    def plan(
-        self, windows: Iterable[tuple[Any, int, Callable[[], Any]]], owner: Any = None
-    ) -> None:
+    def plan(self, windows: Iterable[_Fetch], owner: Any = None) -> None:
         """Fetches these windows after those planned before, as room comes."""
         with self._lock:
             for key, nbytes, fetch in windows:
@@ -603,38 +605,57 @@ class _AssetReader:
         return (e[i : i + 2] for e, i in zip(self.edges, block, strict=True))
 
     def _read_ahead(self, block: tuple[int, ...]) -> None:
-        """Starts to fetch the bytes of the blocks to come, when each is one window of a file."""
+        """Starts to fetch the bytes of the blocks to come, when each is of one time step."""
         limits = (_terrio._scoped_thread_limit(), _terrio.max_threads())
         most = min((n for n in limits if n is not None), default=_AHEAD_BLOCKS)
-        if self.merged or sys.platform == "emscripten" or most == 1:
+        if sys.platform == "emscripten" or most == 1:
             return
-        window = self._to_fetch(block)
-        if window is None:  # nothing to fetch for it, but the plan may hold those that follow
+        windows = self._to_fetch(block)
+        if windows:
+            for key, _, _ in windows:
+                _begin_plans(key)
+            planned = any(_AHEAD.is_planned(key) for key, _, _ in windows)
+        else:  # nothing to fetch for it, but the plan may hold those that follow
             planned = bool(_EXPECTED or _BEGUN)
-        else:
-            _begin_plans(window[0])
-            planned = _AHEAD.is_planned(window[0])
         if planned:
             return
-        for at in self.sequence.next(block, tuple(len(e) - 1 for e in self.edges))[:most]:
-            window = self._to_fetch(at)
-            if window is not None and not _AHEAD.start(*window):
+        blocks = self.sequence.next(block, tuple(len(e) - 1 for e in self.edges))[:most]
+        for window in itertools.islice((w for at in blocks for w in self._to_fetch(at)), most):
+            if not _AHEAD.start(*window):
                 return
 
-    def _to_fetch(self, block: tuple[int, ...]) -> tuple[Any, int, Callable[[], Any]] | None:
-        """The key, bytes and fetch of a block that is one window of a remote TIFF, else None."""
+    def _to_fetch(self, block: tuple[int, ...]) -> list[_Fetch]:
+        """The windows of remote TIFFs that a block of one time step is sure to read.
+
+        Of a merged day, the items that no earlier one overlaps there: which part of another is
+        read depends on the pixels of those before it.
+        """
         (t0, t1), (r0, r1), (c0, c1) = self._bounds(block)
         if t1 - t0 != 1:  # it reads its files together
-            return None
-        (item,) = self.steps[t0]
-        pool, row, col, rows, cols = self.parts[item]
-        box = max(r0, row), min(r1, row + rows), max(c0, col), min(c1, col + cols)
+            return []
+        fetches: list[_Fetch] = []
+        before: list[_Box] = []
+        for item in self.steps[t0]:
+            _, row, col, rows, cols = self.parts[item]
+            top, bottom, left, right = box = (
+                max(r0, row), min(r1, row + rows), max(c0, col), min(c1, col + cols)
+            )  # fmt: skip
+            if top >= bottom or left >= right:
+                continue
+            if not any(top < b and a < bottom and left < d and c < right for a, b, c, d in before):
+                fetch = self._fetch(item, box)
+                if fetch is not None:
+                    fetches.append(fetch)
+            before.append(box)
+        return fetches
+
+    def _fetch(self, item: int, box: _Box) -> _Fetch | None:
+        """The fetch of an item's pixels under a box, None when it is not of a remote TIFF."""
+        pool = self.parts[item][0]
         if not _is_remote(pool.path):
             return None
         # Only a TIFF's window is fetched alone: opening another file can be reading it whole.
         if not pool.path.partition("?")[0].lower().endswith((".tif", ".tiff")):
-            return None
-        if box[0] >= box[1] or box[2] >= box[3]:
             return None
         region = (box[2], box[0], box[3] - box[2], box[1] - box[0])
         warper, window = self._source(item, box)
@@ -820,7 +841,7 @@ class _AssetReader:
 # The readers of remote cubes in use.
 _READERS: weakref.WeakSet[_AssetReader] = weakref.WeakSet()
 # The windows that the computations under way read, by computation, until its first read.
-_EXPECTED: dict[int, dict[Any, tuple[Any, int, Callable[[], Any]]]] = {}
+_EXPECTED: dict[int, dict[Any, _Fetch]] = {}
 _BEGUN: dict[int, list[Any]] = {}  # and from then on, what `_AHEAD.forget` takes
 _PLANS_LOCK = threading.Lock()  # a computation that fails ends while its other tasks still run
 
@@ -877,12 +898,11 @@ def _blocks_in(task: Any) -> list[_Block]:
     return found
 
 
-def _windows_of(tasks: Iterable[list[_Block]]) -> dict[Any, tuple[Any, int, Callable[[], Any]]]:
+def _windows_of(tasks: Iterable[list[_Block]]) -> dict[Any, _Fetch]:
     """What to fetch for the blocks of these tasks, in order, by `_ahead_key`."""
     windows = {}
     for block in itertools.chain.from_iterable(tasks):
-        window = None if block.reader.merged else block.reader._to_fetch(block.at)
-        if window is not None:
+        for window in block.reader._to_fetch(block.at):
             windows[window[0]] = window
     return windows
 
