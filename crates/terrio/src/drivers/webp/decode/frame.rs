@@ -23,6 +23,7 @@ use super::color::{Converter, Planes};
 use super::filter::{self, Chroma, Limits, Luma};
 use super::predict::{self, DC, HORIZONTAL, STRIDE, TRUE_MOTION, VERTICAL};
 use super::sse2::{Avx2, Baseline, Cpu};
+use crate::dataset::fallible::{filled_now, reserve};
 
 /// Probabilities of the coefficient tokens, by plane, band and context.
 type CoefficientProbs = [[[[u8; 11]; 3]; 8]; 4];
@@ -415,20 +416,50 @@ struct Above {
 
 /// Decodes a key frame of `width` x `height` pixels into `out`, `S` samples a pixel: RGB, then
 /// opaque alpha if `S` is 4. False, with `out` left in any state, when the frame is damaged or of
-/// another size, or needs numbers beyond the ones kept here.
+/// another size, needs numbers beyond the ones kept here, or more memory than the allocator gives.
 pub(super) fn decode<const S: usize>(data: &[u8], width: usize, height: usize, out: &mut [u8]) -> bool {
+    let Some(buffers) = Buffers::new(width, height) else { return false };
     match Avx2::detect() {
         // SAFETY: the CPU has these instructions.
-        Some(cpu) => unsafe { decode_avx2::<S>(cpu, data, width, height, out) },
-        None => decode_frame::<S>(Baseline, data, width, height, out),
+        Some(cpu) => unsafe { decode_avx2::<S>(cpu, data, width, height, buffers, out) },
+        None => decode_frame::<S>(Baseline, data, width, height, buffers, out),
     }
     .is_some()
 }
 
+/// What [`decode_frame`] allocates, outside it: with the paths of a refused allocation among its
+/// own, it is compiled to slower code.
+pub(super) struct Buffers<const S: usize> {
+    /// A row of macroblocks and the lines kept above it, of the three planes.
+    planes: Vec<u8>,
+    converter: Converter<S>,
+    // One for each macroblock of a row.
+    contexts: Vec<Context>,
+    above: Vec<Above>,
+    filters: Vec<(Option<[Limits; 2]>, bool)>,
+}
+
+impl<const S: usize> Buffers<S> {
+    /// `None` when the allocator refuses one.
+    pub(super) fn new(width: usize, height: usize) -> Option<Self> {
+        const WHAT: &str = "a WebP image";
+        let columns = width.div_ceil(16);
+        let mut filters = Vec::new();
+        reserve(&mut filters, columns, WHAT).ok()?;
+        Some(Self {
+            planes: filled_now(16 * columns * (16 + KEPT) / 2 * 3, 0u8, WHAT).ok()?,
+            converter: Converter::new(width, height)?,
+            contexts: filled_now(columns, Context::default(), WHAT).ok()?,
+            above: filled_now(columns, Above { y: [127; 16], u: [127; 8], v: [127; 8] }, WHAT).ok()?,
+            filters,
+        })
+    }
+}
+
 /// [`decode_frame`] compiled for a newer CPU: decisions take fewer instructions there.
 #[target_feature(enable = "avx2,ssse3,bmi1,bmi2,lzcnt")]
-fn decode_avx2<const S: usize>(cpu: Avx2, data: &[u8], width: usize, height: usize, out: &mut [u8]) -> Option<()> {
-    decode_frame::<S>(cpu, data, width, height, out)
+fn decode_avx2<const S: usize>(cpu: Avx2, data: &[u8], width: usize, height: usize, buffers: Buffers<S>, out: &mut [u8]) -> Option<()> {
+    decode_frame::<S>(cpu, data, width, height, buffers, out)
 }
 
 /// How many luma lines above a row of macroblocks are kept with it, and half as many of chroma. The
@@ -437,23 +468,26 @@ fn decode_avx2<const S: usize>(cpu: Avx2, data: &[u8], width: usize, height: usi
 const KEPT: usize = 10;
 
 #[inline(always)]
-pub(super) fn decode_frame<const S: usize>(cpu: impl Cpu, data: &[u8], width: usize, height: usize, out: &mut [u8]) -> Option<()> {
+pub(super) fn decode_frame<const S: usize>(
+    cpu: impl Cpu,
+    data: &[u8],
+    width: usize,
+    height: usize,
+    buffers: Buffers<S>,
+    out: &mut [u8],
+) -> Option<()> {
     let mut h = header(data)?;
     if (h.width, h.height) != (width, height) || out.len() != width.checked_mul(height)?.checked_mul(S)? {
         return None;
     }
     let (columns, rows) = (width.div_ceil(16), height.div_ceil(16));
     let (stride, half) = (16 * columns, 8 * columns);
-    // A row of macroblocks and the lines kept above it, of the three planes.
-    let mut planes = crate::dataset::fallible::filled_now(stride * (16 + KEPT) / 2 * 3, 0u8, "a WebP image").ok()?;
+    let Buffers { mut planes, mut converter, mut contexts, mut above, mut filters } = buffers;
     let (y, uv) = planes.split_at_mut(stride * (16 + KEPT));
     let (u, v) = uv.split_at_mut(half * (16 + KEPT) / 2);
-    let mut converter = Converter::<S>::new(width, height);
     let mut written = 0;
 
-    let mut contexts = vec![Context::default(); columns];
-    let mut above = vec![Above { y: [127; 16], u: [127; 8], v: [127; 8] }; columns];
-    let mut filters: Vec<(Option<[Limits; 2]>, bool)> = Vec::with_capacity(columns);
+    let (contexts, above) = (&mut contexts[..columns], &mut above[..columns]);
     let mut residual = Residual { blocks: [[0; 16]; 24], kind: [0; 24] };
     let mut luma = [0u8; STRIDE * 17];
     let mut chroma = [0u8; STRIDE * 9];
