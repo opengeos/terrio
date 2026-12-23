@@ -42,6 +42,7 @@ use crate::raster::RasterData;
 use crate::{BandMetadata, Error, RasterDataset, Result};
 use std::path::Path;
 
+pub(crate) mod decode;
 mod vp8;
 
 /// The largest width and height GDAL's WEBP driver writes.
@@ -283,7 +284,7 @@ pub(crate) fn read(path: &Path) -> Result<RasterDataset> {
     // The sizes come from the header: allocated fallibly.
     let size = decoder.output_buffer_size().ok_or_else(|| webp_err(path, "image too large"))?;
     let mut buf = fallible::filled(size, 0u8, "the WEBP image")?;
-    decoder.read_image(&mut buf).map_err(|e| webp_err(path, e))?;
+    decode::read_image(&bytes, &mut decoder, &mut buf).map_err(|e| webp_err(path, e))?;
     let n = cols * rows;
     let mut data = fallible::filled(fallible::len(&[n, bands], "the WEBP raster")?, 0u8, "the WEBP raster")?;
     for (i, px) in buf.chunks_exact(bands).enumerate() {
