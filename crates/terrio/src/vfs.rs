@@ -2051,6 +2051,29 @@ fn split_stac_source(rest: &str, options_have_equals: bool) -> (&str, Option<&st
     (rest, None, false)
 }
 
+/// Splits the unquoted body after `ZARR:` into `(store, optional_array_path)`,
+/// skipping any leading URL scheme (`://`) or Windows drive prefix (`C:`).
+pub(crate) fn split_unquoted_zarr(rest: &str) -> (&str, Option<&str>) {
+    let bytes = rest.as_bytes();
+    let after_prefix = if let Some(scheme_end) = rest.find("://") {
+        scheme_end + 3
+    } else if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        2
+    } else {
+        0
+    };
+    if let Some(rel) = rest[after_prefix..].find(":/") {
+        let at = after_prefix + rel;
+        if at > 0 {
+            let array = &rest[at + 1..];
+            if !array.starts_with("//") {
+                return (&rest[..at], Some(array));
+            }
+        }
+    }
+    (rest, None)
+}
+
 /// Resolves a local path for a reader that a language binding reopens later (or the local backing
 /// path inside a supported lazy raster selector such as `NETCDF:`, `HDF5:`, `ZARR:`, `GPKG:`,
 /// `GTI:`, `STACTA:`, `STACIT:`, `STAC:`, or `item.json!asset`, or the archive of a member of a
@@ -2135,16 +2158,18 @@ pub fn absolutize_reader_path(path: &str) -> (String, bool) {
                 return (path.to_owned(), !is_relative_local(store));
             }
         } else {
-            if let Some(abs) = absolutize_local(rest) {
-                if !abs.starts_with('"') {
-                    return (format!("{prefix}{abs}"), true);
+            let (store, array) = split_unquoted_zarr(rest);
+            let suffix = array.map_or(String::new(), |a| format!(":{a}"));
+            if let Some(abs) = absolutize_local(store) {
+                if !abs.starts_with('"') && (array.is_none() || !abs.contains(":/")) {
+                    return (format!("{prefix}{abs}{suffix}"), true);
                 }
                 if !abs.contains('"') {
-                    return (format!("{prefix}\"{abs}\""), true);
+                    return (format!("{prefix}\"{abs}\"{suffix}"), true);
                 }
                 return (path.to_owned(), false);
             }
-            return (path.to_owned(), !is_relative_local(rest));
+            return (path.to_owned(), !is_relative_local(store));
         }
     } else if let Some(rest) = path.get(..5).filter(|p| p.eq_ignore_ascii_case("GPKG:")).map(|_| &path[5..]) {
         if let Some((file, table)) = rest.rsplit_once(':')
@@ -3159,5 +3184,31 @@ mod tests {
         assert_eq!(shown_local_path(&chain), chain);
         assert!(wraps_location("AA:a:b:ftp://user:SECRET@host/file.tif"));
         assert!(!wraps_location("C:\\data\\file.tif"));
+    }
+
+    #[test]
+    fn split_unquoted_zarr_handles_local_drive_and_url_selectors() {
+        assert_eq!(split_unquoted_zarr("rel.zarr:/arr"), ("rel.zarr", Some("/arr")));
+        assert_eq!(split_unquoted_zarr("/tmp/store.zarr:/grp/arr"), ("/tmp/store.zarr", Some("/grp/arr")));
+        assert_eq!(split_unquoted_zarr("C:/data/store.zarr:/var"), ("C:/data/store.zarr", Some("/var")));
+        assert_eq!(split_unquoted_zarr("https://host:8080/a.zarr:/v"), ("https://host:8080/a.zarr", Some("/v")));
+        assert_eq!(split_unquoted_zarr("/vsicurl/https://host/a.zarr:/v"), ("/vsicurl/https://host/a.zarr", Some("/v")));
+        assert_eq!(split_unquoted_zarr("https://host/a.zarr"), ("https://host/a.zarr", None));
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("rel.zarr");
+        std::fs::create_dir_all(&store).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        struct Restore(std::path::PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+        let _restore = Restore(cwd);
+        std::env::set_current_dir(dir.path()).unwrap();
+        let (resolved, can_reopen) = absolutize_reader_path("ZARR:rel.zarr:/v");
+        assert!(can_reopen);
+        assert_eq!(resolved, format!("ZARR:{}:/v", store.display()));
     }
 }

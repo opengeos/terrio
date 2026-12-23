@@ -157,3 +157,43 @@ test_that("rasters opened whole keep the mask of their file", {
   }
   expect_output(print(tr_raster(path, lazy = FALSE)), "in-memory")
 })
+
+test_that("tr_read_window(unscale = TRUE) preserves integer dtype when no band is scaled", {
+  d <- tempfile("terrio_win_dtype_")
+  dir.create(d)
+  on.exit(unlink(d, recursive = TRUE), add = TRUE)
+
+  u8_path <- file.path(d, "u8.tif")
+  r_u8 <- tr_raster(matrix(c(1, 2, 3, 4), 2, 2, byrow = TRUE), datatype = "uint8")
+  tr_write(r_u8, u8_path)
+  w_u8 <- tr_read_window(tr_raster(u8_path), col = 1L, row = 1L, width = 2L, height = 2L, unscale = TRUE)
+  expect_identical(w_u8$handle$data_type(), "uint8")
+
+  i16_path <- file.path(d, "i16.tif")
+  arr <- array(c(10, 20, 30, 40, 100, 200, 300, 400), dim = c(2L, 2L, 2L))
+  r_i16 <- tr_raster(arr, datatype = "int16")
+  tr_write(r_i16, i16_path)
+
+  w_plain <- tr_read_window(tr_raster(i16_path), col = 1L, row = 1L, width = 2L, height = 2L, unscale = TRUE)
+  expect_identical(w_plain$handle$data_type(), "int16")
+
+  writeLines(c(
+    "<PAMDataset>",
+    "  <PAMRasterBand band=\"2\">",
+    "    <Scale>0.01</Scale>",
+    "    <Offset>-1</Offset>",
+    "  </PAMRasterBand>",
+    "</PAMDataset>"
+  ), paste0(i16_path, ".aux.xml"))
+
+  r_scaled <- tr_raster(i16_path)
+  w_b1 <- tr_read_window(r_scaled, col = 1L, row = 1L, width = 2L, height = 2L, bands = 1L, unscale = TRUE)
+  expect_identical(w_b1$handle$data_type(), "int16")
+
+  w_b2_raw <- tr_read_window(r_scaled, col = 1L, row = 1L, width = 2L, height = 2L, bands = 2L, unscale = FALSE)
+  expect_identical(w_b2_raw$handle$data_type(), "int16")
+
+  w_b2 <- tr_read_window(r_scaled, col = 1L, row = 1L, width = 2L, height = 2L, bands = 2L, unscale = TRUE)
+  expect_identical(w_b2$handle$data_type(), "float64")
+  expect_equal(as.numeric(as.matrix(w_b2)), c(100, 200, 300, 400) * 0.01 - 1)
+})

@@ -17,6 +17,17 @@ use crate::adapter::to_err;
 const MAX_EXACT_F64_INT: u64 = 1u64 << 53;
 
 #[savvy]
+pub fn tr_mdim_local_source_path_impl(path: &str) -> savvy::Result<Sexp> {
+    let mut out = OwnedStringSexp::new(1)?;
+    if let Some(p) = multidim::local_source_path(path) {
+        out.set_elt(0, &p.to_string_lossy())?;
+    } else {
+        out.set_na(0)?;
+    }
+    Ok(out.into())
+}
+
+#[savvy]
 pub struct TrMdim {
     inner: multidim::Dataset,
 }

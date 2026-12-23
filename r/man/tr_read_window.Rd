@@ -27,8 +27,9 @@ tr_read_window(
 \item{overview}{Optional overview level, counted from 0 as in GDAL and
 \code{\link[=tr_overviews]{tr_overviews()}} (\code{NULL} for full resolution).}
 
-\item{unscale}{Logical; apply band scale/offset metadata when \code{TRUE} (returns
-\code{float64} bands).}
+\item{unscale}{Logical; apply band scale/offset metadata when \code{TRUE} (promotes
+to \code{float64} when any selected band has non-identity scale or offset,
+preserving the source pixel type otherwise).}
 }
 \value{
 A \code{terrio_rast} covering the requested window. The pixels that \code{x}

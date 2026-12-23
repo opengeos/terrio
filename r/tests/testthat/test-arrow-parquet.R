@@ -124,6 +124,27 @@ test_that("nanoarrow C Data Stream bridge preserves GeoArrow extension metadata 
   expect_true(nanoarrow::nanoarrow_pointer_is_valid(s_retry))
   v_recovered <- tr_from_arrow(s_retry)
   expect_identical(dim(v_recovered), c(2L, 2L))
+
+  s_active <- tr_to_arrow(v, format = "stream")
+  expect_error(
+    terrio:::tr_vect_to_arrow_stream_impl(v$handle, s_active, "wkb", "separated", "geometry", ""),
+    "still active"
+  )
+  expect_identical(dim(tr_from_arrow(s_active)), c(2L, 2L))
+  expect_false(nanoarrow::nanoarrow_pointer_is_valid(s_active))
+  terrio:::tr_vect_to_arrow_stream_impl(v$handle, s_active, "wkb", "separated", "geometry", "")
+  expect_true(nanoarrow::nanoarrow_pointer_is_valid(s_active))
+  expect_identical(dim(tr_from_arrow(s_active)), c(2L, 2L))
+
+  expect_error(nanoarrow::as_nanoarrow_array_stream(v, format = "ipc"), "only supports")
+  expect_error(nanoarrow::infer_nanoarrow_schema(v, format = "ipc"), "only supports")
+  s_fmt <- nanoarrow::as_nanoarrow_array_stream(v, format = "stream")
+  on.exit(try(s_fmt$release(), silent = TRUE), add = TRUE)
+  expect_true(nanoarrow::nanoarrow_pointer_is_valid(s_fmt))
+  expect_identical(
+    nanoarrow::infer_nanoarrow_schema(v, format = "stream")$children$geometry$metadata[["ARROW:extension:name"]],
+    "geoarrow.wkb"
+  )
 })
 
 test_that("Arrow and GeoParquet preserve +/-Inf floats, fid_column, empty/NA geometries, and parent Struct nulls", {

@@ -642,6 +642,46 @@ impl Buffer {
         })
     }
 }
+/// Returns the local filesystem path backing `name` when `name` designates an existing local
+/// file, Zarr store directory, or `ZARR:` / `ICECHUNK:` dataset selector (quoted
+/// `ZARR:"store":/array` or unquoted `ZARR:store:/array`), or `None` for remote, virtual, or
+/// nonexistent locations.
+pub fn local_source_path(name: &str) -> Option<std::path::PathBuf> {
+    let existing_local = |candidate: &str| match crate::vfs::Location::parse(candidate) {
+        crate::vfs::Location::Local(p) if p.exists() => Some(p),
+        _ => None,
+    };
+    if let Some(p) = existing_local(name) {
+        return Some(p);
+    }
+    let t = name.trim();
+    if t.get(..9).is_some_and(|p| p.eq_ignore_ascii_case("ICECHUNK:")) {
+        let repo = t[9..].split('?').next().unwrap_or(&t[9..]);
+        return existing_local(repo);
+    }
+    if t.len() > 5 && t.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("ZARR:")) {
+        let rest = &t[5..];
+        if let Some((inner, after)) = rest.strip_prefix("\"/vsiicechunk/{").and_then(|s| s.split_once("}\"")) {
+            if !after.is_empty() && !after.starts_with(':') {
+                return None;
+            }
+            let repo = inner.strip_prefix("ICECHUNK:").unwrap_or(inner);
+            let repo = repo.split('?').next().unwrap_or(repo);
+            return existing_local(repo);
+        }
+        if let Some(q) = rest.strip_prefix('"') {
+            let (store, after) = q.split_once('"')?;
+            if !after.is_empty() && !after.starts_with(':') {
+                return None;
+            }
+            return existing_local(store);
+        }
+        let (store, _) = crate::vfs::split_unquoted_zarr(rest);
+        return existing_local(store);
+    }
+    None
+}
+
 /// Opens local or remote netCDF/HDF5 or a local/remote Zarr store without reading array payloads.
 pub fn open(name: &str) -> Result<Dataset> {
     #[cfg(feature = "zarr")]

@@ -497,8 +497,10 @@ impl TrRast {
             band_vec.push(b as usize);
         }
         let ov = if overview >= 0 { Some(overview as usize) } else { None };
+        let needs_unscale =
+            unscale && self.dispatch_ok(|ds| has_non_identity_scale(ds, &band_vec), |g| has_non_identity_scale(&g.header(), &band_vec))?;
 
-        if !unscale {
+        if !needs_unscale {
             let wopts = WindowOptions { bands: band_vec, overview: ov };
             return self.window(win, &wopts);
         }
@@ -552,6 +554,15 @@ impl TrRast {
         let mut out = OwnedRawSexp::new(bytes.len())?;
         out.as_mut_slice().copy_from_slice(&bytes);
         Ok(out.into())
+    }
+}
+
+fn has_non_identity_scale(header: &RasterDataset, bands: &[usize]) -> bool {
+    let total = header.band_count();
+    if bands.is_empty() {
+        (1..=total).any(|b| terrio::ops::pixel::band_scale_offset(header, b) != (1.0, 0.0))
+    } else {
+        bands.iter().copied().filter(|&b| (1..=total).contains(&b)).any(|b| terrio::ops::pixel::band_scale_offset(header, b) != (1.0, 0.0))
     }
 }
 

@@ -5,24 +5,11 @@
   if (is.null(path) || !nzchar(path)) {
     return(NULL)
   }
-  if (file.exists(path) || dir.exists(path)) {
-    return(normalizePath(path, mustWork = TRUE))
+  resolved <- tr_mdim_local_source_path_impl(path)
+  if (is.na(resolved) || !nzchar(resolved)) {
+    return(NULL)
   }
-  trimmed <- trimws(path)
-  if (nchar(trimmed) > 5L && identical(toupper(substr(trimmed, 1L, 5L)), "ZARR:")) {
-    rest <- substr(trimmed, 6L, nchar(trimmed))
-    store <- if (startsWith(rest, "\"")) {
-      after <- substr(rest, 2L, nchar(rest))
-      qpos <- regexpr("\"", after, fixed = TRUE)[1L]
-      if (qpos > 1L) substr(after, 1L, qpos - 1L) else ""
-    } else {
-      rest
-    }
-    if (nzchar(store) && (file.exists(store) || dir.exists(store))) {
-      return(normalizePath(store, mustWork = TRUE))
-    }
-  }
-  NULL
+  normalizePath(resolved, mustWork = TRUE)
 }
 
 .mdim_source_stamp <- function(path) {
@@ -144,9 +131,10 @@
 #' lazy multidimensional dataset (`terrio_mdim`). Array views (`terrio_mdim_array`)
 #' index, slice, and transpose lazily without reading array payloads until
 #' `as.array()` or `tr_read(..., unscale = FALSE)` is called; numeric reads
-#' preserve packed source values (with `Int32` values equal to `-2147483648`
-#' promoted to `double`, and `Int64`/`UInt64` values outside `[-2^53, 2^53]`
-#' warning on conversion to `double`).
+#' preserve packed source values, passing `_FillValue` sentinels through
+#' unchanged rather than converting them to `NA` (with `Int32` values equal to
+#' `-2147483648` promoted to `double`, and `Int64`/`UInt64` values outside
+#' `[-2^53, 2^53]` warning on conversion to `double`).
 #'
 #' @param x A file/Zarr path or URL, a `raw` vector (NetCDF/HDF5 bytes), or a
 #'   named `list` of `raw` vectors representing Zarr key/value entries.
