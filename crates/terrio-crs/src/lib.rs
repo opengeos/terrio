@@ -3678,34 +3678,34 @@ impl Transformer {
         if self.motion.is_some() && self.src.vertical().is_none() && self.dst.vertical().is_none() {
             return self.transform_2d(x, y, z, t);
         }
-        // Compound CRSs with the same vertical CRS, or vertical CRSs of one datum: heights only
-        // change unit.
+        // Compound CRSs with the same vertical CRS, or vertical CRSs of one datum: PROJ's
+        // pipeline converts the vertical unit and axis direction before the horizontal datum
+        // shift, which runs at that converted vertical coordinate and preserves it.
         if let (Some(a), Some(b)) = (self.src.vertical(), self.dst.vertical())
             && a.code.is_some()
             && (a.code == b.code || self.same_vertical_datum)
         {
-            let (tx, ty, _) = self.transform_2d(x, y, 0.0, t)?;
-            return Ok((tx, ty, b.height_of(a.to_metres(z))));
+            let hz = b.height_of(a.to_metres(z));
+            let (tx, ty, _) = self.transform_2d(x, y, hz, t)?;
+            return Ok((tx, ty, hz));
         }
-        // A transformation between the vertical CRSs (as PROJ prefers it to geoid models).
+        // A transformation between the vertical CRSs (as PROJ prefers it to geoid models): PROJ's
+        // pipeline runs the vertical step before the horizontal datum shift.
         if let (Some(a), Some(b), false) = (self.src.vertical(), self.dst.vertical(), self.vertical_ops.is_empty()) {
-            let (tx, ty, _) = self.transform_2d(x, y, 0.0, t)?;
             let (lon, lat) = self.src.unproject(x, y).ok_or_else(|| Error::Crs(format!("cannot transform ({x}, {y}, {z})")))?;
             // In metres, in the source's axis direction: the steps turn heights into depths.
             let p = datum::Point { lon, lat, h: z * a.to_meter, t };
-            return Ok((
-                tx,
-                ty,
-                match self.vertical_height(x, y, p)? {
-                    Some(h) => h / b.to_meter,
-                    // None applies: heights are kept, as by PROJ's ballpark.
-                    None => {
-                        self.check_vertical_policy(true)?;
-                        route::note(None, false, route::OpKind::Vertical);
-                        b.height_of(a.to_metres(z))
-                    }
-                },
-            ));
+            let hz = match self.vertical_height(x, y, p)? {
+                Some(h) => h / b.to_meter,
+                // None applies: heights are kept, as by PROJ's ballpark.
+                None => {
+                    self.check_vertical_policy(true)?;
+                    route::note(None, false, route::OpKind::Vertical);
+                    b.height_of(a.to_metres(z))
+                }
+            };
+            let (tx, ty, _) = self.transform_2d(x, y, hz, t)?;
+            return Ok((tx, ty, hz));
         }
         let fail = || Error::Crs(format!("cannot transform ({x}, {y}, {z})"));
         let (lon, lat) = self.src.unproject(x, y).ok_or_else(fail)?;
