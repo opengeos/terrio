@@ -5,6 +5,20 @@ use crate::vector::{Coord, Ring};
 use crate::{Error, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Result};
 use std::borrow::Cow;
 
+/// Computes the planar 2D centroid of `g`, returning `Ok(None)` when `g` has no coordinates and
+/// an `InvalidArgument` error (without feature prefix) when any XY coordinate is non-finite.
+pub(crate) fn centroid_of(g: &Geometry) -> Result<Option<Geometry>> {
+    let coords = g.all_coords();
+    if coords.iter().any(|c| !c.x.is_finite() || !c.y.is_finite()) {
+        return Err(Error::InvalidArgument("has non-finite XY coordinates".into()));
+    }
+    Ok(coords.first().and_then(|origin| {
+        let mut a = Centroid { origin: (origin.x, origin.y), ..Default::default() };
+        a.geometry(g);
+        a.point().map(Geometry::Point)
+    }))
+}
+
 /// One planar, two-dimensional centroid per input feature. Polygon centroids are weighted by
 /// area (subtracting holes), line centroids by length, and point centroids equally. Collections
 /// use their highest non-degenerate dimension. Empty and null geometries produce null geometry;
@@ -19,20 +33,17 @@ use std::borrow::Cow;
 pub fn centroids(layer: &Layer) -> Result<Layer> {
     let mut out = header(layer, Some(GeometryType::Point));
     for f in &layer.features {
-        let geometry = match &f.geometry {
-            Some(g) => {
-                let coords = g.all_coords();
-                if coords.iter().any(|c| !c.x.is_finite() || !c.y.is_finite()) {
-                    return Err(Error::InvalidArgument(format!("feature {} has non-finite XY coordinates", f.fid)));
-                }
-                coords.first().and_then(|origin| {
-                    let mut a = Centroid { origin: (origin.x, origin.y), ..Default::default() };
-                    a.geometry(g);
-                    a.point().map(Geometry::Point)
+        let geometry = f
+            .geometry
+            .as_ref()
+            .map(|g| {
+                centroid_of(g).map_err(|e| match e {
+                    Error::InvalidArgument(m) => Error::InvalidArgument(format!("feature {} {m}", f.fid)),
+                    other => other,
                 })
-            }
-            None => None,
-        };
+            })
+            .transpose()?
+            .flatten();
         out.features.push(Feature { fid: f.fid, geometry, attributes: f.attributes.clone() });
     }
     Ok(out)

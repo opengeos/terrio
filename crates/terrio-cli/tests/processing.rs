@@ -749,3 +749,90 @@ fn translate_reports_wider_packed_clipping_but_keeps_bilevel_silent() {
         }
     }
 }
+
+#[test]
+fn streamed_centroid_make_valid_and_buffer_match_whole_layer_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::write(
+        d.join("mixed.geojson"),
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"id":1},"geometry":{"type":"Polygon","coordinates":[[[0,0],[2,0],[2,2],[0,2],[0,0]]]}},{"type":"Feature","properties":{"id":2},"geometry":{"type":"LineString","coordinates":[]}},{"type":"Feature","properties":{"id":3},"geometry":null}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("repair.geojson"),
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"name":"bowtie"},"geometry":{"type":"Polygon","coordinates":[[[0,0],[2,2],[0,2],[2,0],[0,0]]]}},{"type":"Feature","properties":{"name":"ok_z"},"geometry":{"type":"Point","coordinates":[5,6,7]}}]}"#,
+    )
+    .unwrap();
+    ok(&["convert", "mixed.geojson", "mixed.gpkg"], d);
+    ok(&["convert", "repair.geojson", "repair.gpkg"], d);
+
+    let assert_same_layer = |left: &terrio::Layer, right: &terrio::Layer| {
+        assert_eq!(left.geom_type, right.geom_type);
+        let fields = |l: &terrio::Layer| l.schema.fields().iter().map(|f| (f.name.clone(), f.field_type)).collect::<Vec<_>>();
+        assert_eq!(fields(left), fields(right));
+        assert_eq!(left.crs.as_ref().map(|c| (c.epsg, c.wkt.as_deref())), right.crs.as_ref().map(|c| (c.epsg, c.wkt.as_deref())));
+        assert_eq!(left.features.len(), right.features.len());
+        for (a, b) in left.features.iter().zip(&right.features) {
+            assert_eq!((a.fid, &a.geometry, &a.attributes), (b.fid, &b.geometry, &b.attributes));
+        }
+    };
+
+    // Streamed vs whole-layer (--overwrite) parity for centroid (including empty & null).
+    ok(&["centroid", "mixed.gpkg", "c_stream.gpkg"], d);
+    ok(&["centroid", "mixed.gpkg", "c_whole.gpkg", "--overwrite"], d);
+    assert_same_layer(&first(&d.join("c_stream.gpkg")), &first(&d.join("c_whole.gpkg")));
+
+    // Streamed vs whole-layer parity for make-valid.
+    ok(&["make-valid", "repair.gpkg", "mv_stream.gpkg"], d);
+    ok(&["make-valid", "repair.gpkg", "mv_whole.gpkg", "--overwrite"], d);
+    assert_same_layer(&first(&d.join("mv_stream.gpkg")), &first(&d.join("mv_whole.gpkg")));
+
+    // Streamed vs whole-layer parity for buffer + error parity leaving no output.
+    ok(&["buffer", "mixed.gpkg", "buf_stream.gpkg", "--distance", "0.25", "--quad-segs", "8"], d);
+    ok(&["buffer", "mixed.gpkg", "buf_whole.gpkg", "--distance", "0.25", "--quad-segs", "8", "--overwrite"], d);
+    assert_same_layer(&first(&d.join("buf_stream.gpkg")), &first(&d.join("buf_whole.gpkg")));
+
+    let invalid_stream = run(&["buffer", "repair.gpkg", "buf_invalid.gpkg", "--distance", "0.25"], d);
+    let invalid_whole = run(&["buffer", "repair.gpkg", "buf_invalid_whole.gpkg", "--distance", "0.25", "--overwrite"], d);
+    assert!(!invalid_stream.status.success());
+    assert!(!invalid_whole.status.success());
+    assert_eq!(String::from_utf8_lossy(&invalid_stream.stderr), String::from_utf8_lossy(&invalid_whole.stderr));
+    assert!(String::from_utf8_lossy(&invalid_stream.stderr).contains("feature 1 is invalid"));
+    assert!(!d.join("buf_invalid.gpkg").exists());
+    assert!(!d.join("buf_invalid_whole.gpkg").exists());
+
+    let mut a = terrio::Layer::new("a");
+    a.push(terrio::Feature { fid: 1, geometry: Some(terrio::Geometry::point(0., 0.)), attributes: vec![] });
+    let mut b = a.clone();
+    b.name = "b".into();
+    terrio::write_vector(&[a, b], d.join("multi.gpkg").to_str().unwrap(), &Default::default()).unwrap();
+    let bad = run(&["buffer", "multi.gpkg", "bad.gpkg", "--distance", "1", "--nln", "one"], d);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("single input layer"));
+    assert!(!d.join("bad.gpkg").exists());
+
+    // Multi-layer GeoPackage must still validate the destination before opening a sink.
+    let remote = run(&["centroid", "multi.gpkg", "http://example.com/out.gpkg"], d);
+    assert!(!remote.status.success());
+    let remote_err = String::from_utf8_lossy(&remote.stderr);
+    assert!(remote_err.contains("http://example.com/out.gpkg") || remote_err.contains("local"), "{remote_err}");
+
+    // Existing hard-linked destination must survive a failed buffer command intact and still
+    // succeed when the input is valid.
+    #[cfg(unix)]
+    {
+        let keep = d.join("keep.geojson");
+        let link = d.join("keep_link.geojson");
+        let original = b"{\"type\":\"FeatureCollection\",\"features\":[]}\n";
+        std::fs::write(&keep, original).unwrap();
+        std::fs::hard_link(&keep, &link).unwrap();
+        let failed = run(&["buffer", "repair.gpkg", "keep.geojson", "--distance", "0.25"], d);
+        assert!(!failed.status.success());
+        assert_eq!(std::fs::read(&keep).unwrap(), original);
+        assert_eq!(std::fs::read(&link).unwrap(), original);
+
+        ok(&["centroid", "mixed.gpkg", "keep.geojson"], d);
+        assert_eq!(first(&keep).features.len(), 3);
+    }
+}
