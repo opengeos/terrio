@@ -43,8 +43,10 @@ pub struct FillNodataOptions<'a> {
     /// The band to fill, from 1. The output contains only this band.
     pub band: usize,
     /// Validity mask, row by row: zero marks holes; nonzero marks donors.
-    /// Overrides nodata. Without it, the selected band's nodata defines holes.
-    /// A caller with a lazy raster can pass its [`crate::LazyRaster::read_mask`] result.
+    /// Overrides nodata. Without it, [`fill_nodata`] and [`fill_nodata_in_place`] use the selected
+    /// band's nodata, while [`fill_nodata_lazy`] uses the source's per-dataset validity mask when
+    /// present and otherwise falls back to the band's nodata. A caller with a lazy raster can also
+    /// pass its [`crate::LazyRaster::read_mask`] result explicitly.
     pub mask: Option<&'a [u8]>,
     /// Maximum search distance in pixels (100 by default); 0 searches the whole image.
     pub max_distance: f64,
@@ -161,7 +163,7 @@ fn check_options(complex: bool, cols: usize, rows: usize, bands: usize, o: &Fill
     if !o.max_distance.is_finite() || o.max_distance < 0.0 {
         return Err(Error::InvalidArgument("maximum search distance must be finite and nonnegative".into()));
     }
-    if o.mask.is_some_and(|m| m.len() != cols * rows) {
+    if o.mask.is_some_and(|m| cols.checked_mul(rows) != Some(m.len())) {
         return Err(Error::InvalidArgument("the mask's size differs from the raster's".into()));
     }
     if rows > u32::MAX as usize {
@@ -255,9 +257,6 @@ fn fill_nodata_in_place_bands(ds: &mut RasterDataset, o: &FillNodataOptions<'_>,
     let original = valid_pixels(ds, o.band, o.mask);
     if original.iter().all(|v| *v) || original.iter().all(|v| !*v) {
         return Ok(());
-    }
-    if let Some(m) = ds.band_metadata.get_mut(o.band - 1) {
-        m.items.retain(|(key, _)| !key.starts_with("STATISTICS_"));
     }
     let n = w * h;
     let start = (o.band - 1) * n;
@@ -359,6 +358,12 @@ fn fill_nodata_in_place_bands(ds: &mut RasterDataset, o: &FillNodataOptions<'_>,
     // Free search index buffers before optional smoothing clones `values`.
     drop(top);
     drop(original);
+    if !filled.iter().any(|f| *f) {
+        return Ok(());
+    }
+    if let Some(m) = ds.band_metadata.get_mut(o.band - 1) {
+        m.items.retain(|(key, _)| !key.starts_with("STATISTICS_"));
+    }
     // An implicit nodata mask is recomputed from the interpolated band by GDAL.
     // An explicit mask instead keeps the donor flags set by the search (notably
     // for zero values in nearest interpolation's search fringe).
@@ -897,26 +902,47 @@ mod tests {
             assert_eq!(in_place.band_metadata[0].items, vec![("STATISTICS_MEAN".into(), "10".into())]);
         }
 
-        // Unchanged bands (no holes or no donors) keep their STATISTICS_* items in place.
+        // Unchanged bands (no holes, no donors, or holes beyond max_distance) keep STATISTICS_*.
         let mut untouched = ds.clone();
         fill_nodata_in_place(&mut untouched, &FillNodataOptions { band: 1, ..Default::default() }).unwrap();
         assert_eq!(untouched.band_metadata[0].items, vec![("STATISTICS_MEAN".into(), "10".into())]);
+
+        let mut no_donors = ds.clone();
+        fill_nodata_in_place(&mut no_donors, &FillNodataOptions { band: 2, mask: Some(&[0; 12]), ..Default::default() }).unwrap();
+        assert_eq!(no_donors.band_metadata[1].items, vec![("STATISTICS_MEAN".into(), "6".into()), ("KEEP".into(), "yes".into())]);
+
+        let mut too_far = ds.clone();
+        fill_nodata_in_place(&mut too_far, &FillNodataOptions { band: 2, max_distance: 0.5, ..Default::default() }).unwrap();
+        assert_eq!(
+            super::super::band_f64(&too_far.raster, 1).iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            b2.iter().map(|v| (*v as f32 as f64).to_bits()).collect::<Vec<_>>()
+        );
+        assert_eq!(too_far.band_metadata[1].items, vec![("STATISTICS_MEAN".into(), "6".into()), ("KEEP".into(), "yes".into())]);
     }
 
     #[test]
     fn fill_nodata_lazy_matches_eager_and_preserves_band_metadata() {
-        let dir = std::env::temp_dir().join(format!("terrio-fill-nodata-lazy-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let src_path = dir.join("multi.tif");
-        let mask_path = dir.join("mask.tif");
+        let dir = tempfile::tempdir().unwrap();
+        let src_path = dir.path().join("multi.tif");
+        let masked_path = dir.path().join("masked.tif");
+        let mask_path = dir.path().join("mask.tif");
 
+        let custom_wkt = concat!(
+            r#"PROJCS["Custom_Albers","#,
+            r#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],"#,
+            r#"PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],"#,
+            r#"PROJECTION["Albers_Conic_Equal_Area"],"#,
+            r#"PARAMETER["standard_parallel_1",29.5],PARAMETER["standard_parallel_2",45.5],"#,
+            r#"PARAMETER["latitude_of_center",23],PARAMETER["longitude_of_center",-96],"#,
+            r#"PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1]]"#
+        );
         let config = crate::RasterConfig {
             cols: 5,
             rows: 4,
             bands: 2,
             data_type: DataType::U8,
             nodata: 0.0,
-            crs: crate::ops::SpatialRef::from_epsg(4326).unwrap().to_crs_info(),
+            crs: crate::raster::CrsInfo { epsg: None, wkt: Some(custom_wkt.into()), proj4: None },
             metadata: vec![("SOURCE_TAG".into(), "sensor".into()), ("AREA_OR_POINT".into(), "Point".into())],
             ..Default::default()
         };
@@ -943,6 +969,7 @@ mod tests {
                 ..Default::default()
             },
         ];
+        ds.metadata_domains.push((None, "CUSTOM".into(), vec![("KEY".into(), "val".into())]));
         crate::write_raster_dataset(&ds, src_path.to_str().unwrap(), &Default::default()).unwrap();
 
         let mask_cfg = crate::RasterConfig { cols: 5, rows: 4, bands: 2, data_type: DataType::U8, nodata: 0.0, ..Default::default() };
@@ -953,16 +980,29 @@ mod tests {
         let mask_ds = RasterDataset::new(crate::Raster::from_data(mask_cfg, mask_vals).unwrap(), false);
         crate::write_raster_dataset(&mask_ds, mask_path.to_str().unwrap(), &Default::default()).unwrap();
 
+        let internal_mask: Vec<u8> = (0..20).map(|i| if i == 2 || i == 7 { 0 } else { 255 }).collect();
+        let masked_opts = crate::RasterWriteOptions { mask: Some(internal_mask.clone()), ..Default::default() };
+        crate::write_raster_dataset(&ds, masked_path.to_str().unwrap(), &masked_opts).unwrap();
+
         let eager_src = crate::open_raster(src_path.to_str().unwrap()).unwrap();
         let eager_mask = raster_mask(&crate::open_raster(mask_path.to_str().unwrap()).unwrap(), 5, 4).unwrap();
         let lazy_mask = raster_mask_lazy(&mut crate::open_raster_lazy(mask_path.to_str().unwrap()).unwrap(), 5, 4).unwrap();
         assert_eq!(lazy_mask, eager_mask);
+
+        // `whole_read_header` matches `read()` CRS (including non-EPSG WKT), metadata, and domains.
+        let mut lazy_check = crate::open_raster_lazy(src_path.to_str().unwrap()).unwrap();
+        let header = lazy_check.whole_read_header();
+        let whole = lazy_check.read().unwrap();
+        assert_eq!(header.raster.crs, whole.raster.crs);
+        assert_eq!(header.raster.metadata, whole.raster.metadata);
+        assert_eq!(header.metadata_domains, whole.metadata_domains);
 
         for (mask_opt, smoothing_iterations) in [(None, 0), (None, 1), (Some(lazy_mask.as_slice()), 0), (Some(lazy_mask.as_slice()), 1)] {
             let opts = FillNodataOptions { band: 2, mask: mask_opt, smoothing_iterations, ..Default::default() };
             let eager = fill_nodata(&eager_src, &opts).unwrap();
             let lazy = fill_nodata_lazy(&mut crate::open_raster_lazy(src_path.to_str().unwrap()).unwrap(), &opts).unwrap();
             assert_eq!(lazy.raster.data.to_f64_vec(), eager.raster.data.to_f64_vec());
+            assert_eq!(lazy.raster.crs, eager.raster.crs);
             assert_eq!(lazy.raster.metadata, eager.raster.metadata);
             assert_eq!(lazy.affine, eager.affine);
             assert_eq!(lazy.band_nodata, eager.band_nodata);
@@ -970,6 +1010,82 @@ mod tests {
             assert_eq!(lazy.color_table, eager.color_table);
         }
 
-        let _ = std::fs::remove_dir_all(&dir);
+        // Source with an internal validity mask: `fill_nodata_lazy` applies it when `mask: None`,
+        // matching eager `fill_nodata` with that mask for both `smoothing_iterations == 0` and `> 0`.
+        for smoothing_iterations in [0, 2] {
+            let eager_masked = fill_nodata(
+                &eager_src,
+                &FillNodataOptions { band: 2, mask: Some(&internal_mask), smoothing_iterations, ..Default::default() },
+            )
+            .unwrap();
+            let lazy_masked = fill_nodata_lazy(
+                &mut crate::open_raster_lazy(masked_path.to_str().unwrap()).unwrap(),
+                &FillNodataOptions { band: 2, smoothing_iterations, ..Default::default() },
+            )
+            .unwrap();
+            assert_eq!(lazy_masked.raster.data.to_f64_vec(), eager_masked.raster.data.to_f64_vec());
+        }
+
+        // Verify via SparseFile that a 4-band planar-separate GeoTIFF only fetches the selected band.
+        let (sw, sh) = (128, 128);
+        let plane = sw * sh;
+        let mut bands_data = vec![10.0; plane * 4];
+        bands_data[plane + 10] = 0.0;
+        let sparse_cfg = crate::RasterConfig { cols: sw, rows: sh, bands: 4, data_type: DataType::F32, nodata: 0.0, ..Default::default() };
+        let sparse_ds = RasterDataset::new(crate::Raster::from_data(sparse_cfg, bands_data).unwrap(), true);
+        let write_planar = crate::RasterWriteOptions {
+            creation_options: vec![("INTERLEAVE".into(), "BAND".into()), ("COMPRESS".into(), "NONE".into())],
+            ..Default::default()
+        };
+        let bytes = crate::memory::write_raster_bytes(&sparse_ds, "planar.tif", &write_planar).unwrap();
+        let file = crate::sparse::SparseFile::with_block_size(bytes.len() as u64, 4096);
+        let mut lazy = crate::sparse::read_with(
+            &file,
+            32,
+            |o, n| Ok(bytes[o as usize..(o + n) as usize].to_vec()),
+            || crate::LazyRaster::from_sparse(file.clone()).transpose().expect("tiff"),
+        )
+        .unwrap();
+        let after_open = file.fetched().0;
+        let filled = crate::sparse::read_with(
+            &file,
+            32,
+            |o, n| Ok(bytes[o as usize..(o + n) as usize].to_vec()),
+            || fill_nodata_lazy(&mut lazy, &FillNodataOptions { band: 2, ..Default::default() }),
+        )
+        .unwrap();
+        let band_bytes_fetched = file.fetched().0 - after_open;
+        let single_band_bytes = (plane * 4) as u64;
+        assert!(
+            band_bytes_fetched < single_band_bytes * 2,
+            "expected only band 2 (~{single_band_bytes} B) to be fetched, got {band_bytes_fetched} B of {} B",
+            bytes.len()
+        );
+        assert_eq!(filled.raster.get(0, 0, 10), 10.0);
+
+        // And `raster_mask_lazy` fetches only band 1 of a 4-band planar-separate mask.
+        let mask_file = crate::sparse::SparseFile::with_block_size(bytes.len() as u64, 4096);
+        let mut lazy_mask_src = crate::sparse::read_with(
+            &mask_file,
+            32,
+            |o, n| Ok(bytes[o as usize..(o + n) as usize].to_vec()),
+            || crate::LazyRaster::from_sparse(mask_file.clone()).transpose().expect("tiff"),
+        )
+        .unwrap();
+        let mask_after_open = mask_file.fetched().0;
+        let fetched_mask = crate::sparse::read_with(
+            &mask_file,
+            32,
+            |o, n| Ok(bytes[o as usize..(o + n) as usize].to_vec()),
+            || raster_mask_lazy(&mut lazy_mask_src, sw, sh),
+        )
+        .unwrap();
+        let mask_bytes_fetched = mask_file.fetched().0 - mask_after_open;
+        assert!(
+            mask_bytes_fetched < single_band_bytes * 2,
+            "expected only band 1 (~{single_band_bytes} B) to be fetched for mask, got {mask_bytes_fetched} B of {} B",
+            bytes.len()
+        );
+        assert_eq!(fetched_mask.len(), plane);
     }
 }
