@@ -6,10 +6,10 @@
 //! copied as they are.
 
 use super::{FgbGeometry, FgbHeader, FgbType, bad, to_geometry, validate_geometry, verifier};
+use crate::Error;
 use crate::arrow::{ArrowEncoder, Kind};
 use crate::drivers::vector::datetime;
 use crate::drivers::vector::wkb::write_iso_wkb;
-use crate::{Error, Result};
 use arrow_array::builder::{BinaryBuilder, BooleanBuilder, Float64Builder, Int64Builder, StringBuilder, TimestampMillisecondBuilder};
 use arrow_array::{ArrayRef, BinaryArray, Int64Array, RecordBatch};
 use flatgeobuf::ColumnType;
@@ -146,9 +146,9 @@ pub(crate) fn record_batch(
     keep: Option<&[usize]>,
     first: u64,
     enc: &ArrowEncoder,
-) -> Result<RecordBatch> {
+) -> std::result::Result<RecordBatch, (usize, Error)> {
     let rows = starts.len();
-    let mut columns = new_columns(enc, h, keep, rows).ok_or_else(|| bad("columns differ from the schema"))?;
+    let mut columns = new_columns(enc, h, keep, rows).ok_or_else(|| (0, bad("columns differ from the schema")))?;
     let mut values = vec![None; h.columns.len()];
     let mut wkb = Vec::with_capacity(starts.first().map_or(0, |start| data.len() - start));
     let mut offsets = Vec::with_capacity(rows + 1);
@@ -158,16 +158,17 @@ pub(crate) fn record_batch(
         let fid = first + k as u64;
         let fbuf = &data[start..starts.get(k + 1).copied().unwrap_or(data.len())];
         let f = flatgeobuf::size_prefixed_root_as_feature_with_opts(&verifier(fbuf.len()), fbuf)
-            .map_err(|e| bad(&format!("feature {fid}: {e}")))?;
+            .map_err(|e| (k, bad(&format!("feature {fid}: {e}"))))?;
         valid.push(match f.geometry() {
             Some(g) => {
-                validate_geometry(&g, h, &mut fbuf.len().max(1024))?;
+                validate_geometry(&g, h, &mut fbuf.len().max(1024)).map_err(|e| (k, e))?;
                 write_wkb(&mut wkb, &g, h)
             }
             None => false,
         });
-        offsets.push(i32::try_from(wkb.len()).map_err(|_| Error::Unsupported("geometries too large for one Arrow batch".into()))?);
-        find_values(f.properties().map_or(&[], |p| p.bytes()), &h.columns, &mut values).map_err(|e| bad(&format!("feature {fid}: {e}")))?;
+        offsets.push(i32::try_from(wkb.len()).map_err(|_| (k, Error::Unsupported("geometries too large for one Arrow batch".into())))?);
+        find_values(f.properties().map_or(&[], |p| p.bytes()), &h.columns, &mut values)
+            .map_err(|e| (k, bad(&format!("feature {fid}: {e}"))))?;
         for (i, column) in &mut columns {
             column.append(values[*i]);
         }
@@ -180,8 +181,8 @@ pub(crate) fn record_batch(
     wkb.shrink_to_fit();
     let nulls = valid.contains(&false).then(|| arrow_buffer::NullBuffer::from(valid));
     let geometry = BinaryArray::try_new(arrow_buffer::OffsetBuffer::new(offsets.into()), wkb.into(), nulls);
-    arrays.push(Arc::new(geometry.map_err(|e| Error::InvalidData(format!("Arrow: {e}")))?));
-    RecordBatch::try_new(enc.schema(), arrays).map_err(|e| Error::InvalidData(format!("Arrow: {e}")))
+    arrays.push(Arc::new(geometry.map_err(|e| (0, Error::InvalidData(format!("Arrow: {e}"))))?));
+    RecordBatch::try_new(enc.schema(), arrays).map_err(|e| (0, Error::InvalidData(format!("Arrow: {e}"))))
 }
 
 /// Appends a checked geometry as ISO WKB, the bytes [`crate::vector::to_wkb`] gives for what
@@ -545,7 +546,7 @@ mod tests {
         // The last feature's table, after its size.
         let last = file(&mut Random(3), FgbType::Polygon, false, false, 39).len();
         wrong[last + 4..].fill(0xff);
-        for bytes in cuts.into_iter().chain([more, garbage, wrong]) {
+        for bytes in cuts.into_iter().chain([more, garbage, wrong.clone()]) {
             std::fs::write(&path, &bytes).unwrap();
             let expected = parse(&bytes).err().unwrap().to_string();
             let batch_size = 1 + r.below(50);
@@ -562,6 +563,21 @@ mod tests {
             // No features or spurious empty batch follow a failure.
             assert!(stream.next_batch().unwrap().is_none());
         }
+        // Complete batches before a malformed feature inside the same piece are delivered first.
+        std::fs::write(&path, &wrong).unwrap();
+        let mut reader = crate::stream::open_layers(&path, &Default::default(), 7).unwrap().remove(0);
+        reader.narrow(&[0]).unwrap();
+        let mut stream = ArrowStream::new(reader, None, &ArrowWriteOptions { batch_size: 7, ..Default::default() }).unwrap();
+        let mut delivered = 0;
+        let err = loop {
+            match stream.next_batch() {
+                Ok(Some(batch)) => delivered += batch.num_rows(),
+                Ok(None) => panic!("expected error on feature 39"),
+                Err(e) => break e.to_string(),
+            }
+        };
+        assert_eq!(delivered, 35);
+        assert_eq!(err, parse(&wrong).unwrap_err().to_string());
     }
 
     #[test]
@@ -617,5 +633,6 @@ mod tests {
         assert!(reader.next_record_batch(&enc, 7).unwrap().unwrap().is_some());
         assert!(!reader.narrow(&[0]).unwrap());
         assert!(!reader.skip_geometry().unwrap());
+        assert!(reader.select_fields(&["c0".to_string()], 7).is_err());
     }
 }

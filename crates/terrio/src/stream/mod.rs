@@ -337,6 +337,8 @@ pub struct FeatureReader {
     buffer: VecDeque<(Feature, usize)>,
     buffered: usize,
     started: bool,
+    #[cfg(feature = "parquet")]
+    batched: bool,
     done: bool,
     /// The most a chunk holds, about, in bytes, and the most read ahead.
     chunk_bytes: usize,
@@ -354,6 +356,8 @@ impl FeatureReader {
             buffer: VecDeque::new(),
             buffered: 0,
             started: false,
+            #[cfg(feature = "parquet")]
+            batched: false,
             done: false,
             chunk_bytes: CHUNK_BYTES,
             list_types: BTreeMap::new(),
@@ -484,6 +488,10 @@ impl FeatureReader {
     ///
     /// If a name matches no field.
     pub fn select_fields(mut self, columns: &[String], batch: usize) -> Result<Self> {
+        #[cfg(feature = "parquet")]
+        if self.batched {
+            return Err(Error::InvalidArgument("cannot select fields after reading record batches".into()));
+        }
         let keep = self.field_indices(columns)?;
         if self.narrow(&keep)? {
             return Ok(self);
@@ -578,6 +586,7 @@ impl FeatureReader {
         }
         let batch = self.source.next_record_batch(enc, max)?;
         self.started = true;
+        self.batched = true;
         Some(batch)
     }
 
@@ -1800,9 +1809,31 @@ impl FgbSource {
         let (h, keep) = (&self.header, self.keep.as_deref());
         let decoded = crate::par::map_range_coarse(pieces.len(), |i| {
             let (data, starts, first) = &pieces[i];
-            fgb::columns::record_batch(data, starts, h, keep, *first, enc)
+            match fgb::columns::record_batch(data, starts, h, keep, *first, enc) {
+                Ok(batch) => (Some(batch), None),
+                Err((k, err)) => {
+                    // On the cold error path, keep complete `rows`-sized batches before the
+                    // failing feature so callers still receive the valid prefix in file order.
+                    let good = (k / rows) * rows;
+                    let prefix = (good > 0)
+                        .then(|| fgb::columns::record_batch(&data[..starts[good]], &starts[..good], h, keep, *first, enc).ok())
+                        .flatten();
+                    (prefix, Some(err))
+                }
+            }
         });
-        self.ahead.batches.extend(decoded.into_iter().chain(failed.map(Err)));
+        for (batch, error) in decoded {
+            if let Some(batch) = batch {
+                self.ahead.batches.push_back(Ok(batch));
+            }
+            if let Some(e) = error {
+                self.ahead.batches.push_back(Err(e));
+                return;
+            }
+        }
+        if let Some(e) = failed {
+            self.ahead.batches.push_back(Err(e));
+        }
     }
 
     /// The next piece of the file, of about half of `batch_bytes`, and where each of its features
