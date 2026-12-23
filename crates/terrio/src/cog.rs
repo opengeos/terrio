@@ -2488,6 +2488,43 @@ impl LazyRaster {
         ds
     }
 
+    /// Header metadata matching [`Self::read`] without allocating pixel buffers.
+    pub(crate) fn whole_read_header(&self) -> RasterDataset {
+        let mut ds = self.header();
+        let all_bands: Vec<usize> = (1..=self.band_count()).collect();
+        match &self.inner {
+            Inner::Tiff(t) => {
+                ds.raster.crs = t.tags.crs_info();
+                ds.metadata_domains = crate::dataset::selected_nbits(self.metadata_domains(), &all_bands);
+            }
+            Inner::Source(header, source) => {
+                if !source.whole_read_keeps_metadata() && !matches!(header.driver, RasterDriver::GTiff | RasterDriver::Cog) {
+                    ds.raster.metadata.retain(|(k, _)| k == "AREA_OR_POINT");
+                }
+                ds.metadata_domains = if header.driver == RasterDriver::VRT {
+                    header.metadata_domains.clone()
+                } else {
+                    let mut domains = crate::dataset::selected_nbits(self.metadata_domains(), &all_bands);
+                    if header.driver == RasterDriver::JP2 {
+                        let named = header.metadata_domains.iter().filter(|(_, name, _)| !name.eq_ignore_ascii_case("IMAGE_STRUCTURE"));
+                        domains.extend(named.cloned());
+                    }
+                    domains
+                };
+                ds.geolocation = None;
+            }
+            Inner::Memory(_) => {
+                ds.raster.metadata.retain(|(k, _)| k == "AREA_OR_POINT");
+                ds.metadata_domains = crate::dataset::selected_nbits(self.metadata_domains(), &all_bands);
+                ds.geolocation = None;
+            }
+        }
+        if let Some(bits) = self.level_sample_bits(None) {
+            ds.set_sample_bits(bits);
+        }
+        ds
+    }
+
     /// Reads the whole full-resolution image. An image that the process cannot hold (more than
     /// [`crate::usable_memory`]) is refused with [`Error::ResourceLimit`] before it is allocated,
     /// as any of its windows is.
