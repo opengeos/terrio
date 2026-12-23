@@ -1201,8 +1201,7 @@ pub(crate) const KEPT_BYTES: usize = std::mem::size_of::<Matchfinder>() + SEQ_CA
 /// The padded windows ([`Pads`]) a call holds while it compresses: at most three.
 pub(crate) const PAD_BYTES: usize = 3 * SPAN;
 
-/// The bytes a thread holds for deflate while it compresses a chunk: what it keeps
-/// ([`KEPT_BYTES`]) and the padded windows of the call ([`PAD_BYTES`]).
+/// Test-only sum of [`KEPT_BYTES`] and [`PAD_BYTES`].
 #[cfg(test)]
 pub(crate) const SCRATCH_BYTES: usize = KEPT_BYTES + PAD_BYTES;
 

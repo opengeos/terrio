@@ -4277,7 +4277,7 @@ impl TiffRows {
                 let pool = crate::par::pool_threads();
                 if pool > 1 { pool.saturating_add(1) } else { 1 }
             } else {
-                crate::par::pool_threads().max(active)
+                crate::par::pool_threads()
             };
             deflaters.zip(mask_deflaters).and_then(|(image, mask)| {
                 let total_chunks = image.saturating_add(mask);
@@ -6956,6 +6956,13 @@ mod tests {
             assert!(zstd >= none + 4 * (2 << 20), "{zstd} bytes against {none}");
             let (masked, plain) = (total("NONE", true, 32), total("NONE", false, 32));
             assert!(masked >= plain + 4 * crate::deflate_compress::SCRATCH_BYTES, "{masked} bytes against {plain}");
+            // Under scoped thread limits, `TiffRows` charges `PAD_BYTES` only for active threads
+            // while retaining `KEPT_BYTES` across warm pool workers (plus the caller when `<= 1`).
+            let diff_4 = masked - plain;
+            let diff_2 = crate::with_thread_limit(2, || total("NONE", true, 32) - total("NONE", false, 32));
+            assert_eq!(diff_4 - diff_2, 2 * crate::deflate_compress::PAD_BYTES);
+            let diff_1 = crate::with_thread_limit(1, || total("NONE", true, 32) - total("NONE", false, 32));
+            assert_eq!(diff_1 - diff_2, crate::deflate_compress::KEPT_BYTES - crate::deflate_compress::PAD_BYTES);
             // The padded samples of four threads' chunks: tiles of 256 x 256 UInt16 on a raster 64
             // rows high are mostly padding, where its own rows are small.
             let options = crate::RasterWriteOptions {
