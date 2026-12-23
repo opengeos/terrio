@@ -107,13 +107,38 @@ tr_clip <- function(x, y, mask = FALSE, all_touched = FALSE, snap = c("out", "in
 #' @param src_nodata,dst_nodata Source and output nodata: a number (one per
 #'   band, or one for all) or `"none"`, as `gdalwarp -srcnodata` and
 #'   `-dstnodata`. By default the source's declared nodata is used for both.
+#' @param src_alpha Source alpha band handling: `NULL` or `"auto"` (default,
+#'   uses the last band when tagged `"Alpha"`), `FALSE` / `0` / `"none"`
+#'   (disable), `TRUE` / `"last"` (force last band as alpha), or a 1-based band
+#'   index.
+#' @param dst_alpha Destination alpha band handling: `NULL` or `"auto"`
+#'   (default, mirrors a tagged source alpha band), `FALSE` / `0` / `"none"`
+#'   (disable), `TRUE` / `"last"` (write/append an output alpha band), or a
+#'   1-based band index.
 #' @param datatype Output data type name (e.g. `"Float32"`), as `gdalwarp -ot`.
 #' @param error_threshold Maximum error, in pixels, of the approximate
 #'   transformer, as `gdalwarp -et` (default `0.125`; `0` is exact).
 #' @param overview Source overview selection, as `gdalwarp -ovr`: `"AUTO"`
 #'   (default), `"AUTO-n"`, `"NONE"` or a zero-based level.
+#' @param kernel_version Optional GDAL resampling release to reproduce
+#'   (`"3.12"` or `"3.13"`); `NULL` uses the configured `TERRIO_GDAL_COMPAT`
+#'   option, else `"3.13"`.
+#' @param grid_invariant Optional logical; `TRUE` keeps warped values
+#'   independent of tiling/windows, `FALSE` selects GDAL's chunk-dependent
+#'   sampling, and `NULL` (default) follows `TERRIO_WARP_GRID` / core default.
+#' @param transformer_options Optional named list or named character vector of
+#'   transformer options (matching `gdalwarp -to`).
+#' @param warp_options Optional named list or named character vector of warp
+#'   options (matching `gdalwarp -wo`): `SOURCE_EXTRA` (integer) and
+#'   `SAMPLE_STEPS` (only `"ALL"` is accepted). Unsupported keys or values
+#'   error.
+#' @param init Optional `terrio_rast` holding initial values for the output
+#'   grid; pixels no valid source pixel reaches keep those values.
 #' @param dst Optional output path. The result is written there and `tr_warp()`
-#'   returns it opened lazily. A VRT output is not supported.
+#'   returns it opened lazily. Warped VRT output (`.vrt` or `format = "VRT"`)
+#'   is supported for single-source path-backed rasters without `cutline`,
+#'   `compress`, `tile_size`, `bigtiff`, `options`, or `init`; VRT output maps
+#'   `"auto"` alpha handling to `"none"`.
 #' @param format Output format name for `dst` (e.g. `"GTiff"`, `"COG"`);
 #'   default from the file extension.
 #' @param compress Output compression for `dst` (e.g. `"DEFLATE"`).
@@ -145,9 +170,16 @@ tr_warp <- function(
     ext_crs = NULL,
     src_nodata = NULL,
     dst_nodata = NULL,
+    src_alpha = NULL,
+    dst_alpha = NULL,
     datatype = NULL,
     error_threshold = 0.125,
     overview = NULL,
+    kernel_version = NULL,
+    grid_invariant = NULL,
+    transformer_options = NULL,
+    warp_options = NULL,
+    init = NULL,
     dst = NULL,
     format = NULL,
     compress = NULL,
@@ -199,6 +231,37 @@ tr_warp <- function(
     stop("`dst` must be a single non-missing, non-empty file path or `NULL`.", call. = FALSE)
   }
   .check_dst_overwrite(dst, overwrite)
+  alpha_str <- function(v, name) {
+    if (is.null(v)) return("")
+    if (is.logical(v)) {
+      if (length(v) != 1L || is.na(v)) stop(sprintf("`%s` must be TRUE, FALSE, NULL, a string, or a band index.", name), call. = FALSE)
+      return(if (isTRUE(v)) "last" else "none")
+    }
+    if (is.numeric(v)) {
+      if (length(v) != 1L || !is.finite(v) || v < 0 || v > .Machine$integer.max || v != floor(v)) {
+        stop(sprintf("`%s` must be a non-negative integer band index.", name), call. = FALSE)
+      }
+      return(as.character(as.integer(v)))
+    }
+    if (is.character(v) && length(v) == 1L && !is.na(v)) return(v)
+    stop(sprintf("`%s` must be \"auto\", \"none\", \"last\", logical, or a 1-based band index.", name), call. = FALSE)
+  }
+  gi_int <- if (is.null(grid_invariant)) {
+    -1L
+  } else if (is.logical(grid_invariant) && length(grid_invariant) == 1L && !is.na(grid_invariant)) {
+    if (isTRUE(grid_invariant)) 1L else 0L
+  } else {
+    stop("`grid_invariant` must be TRUE, FALSE, or NULL.", call. = FALSE)
+  }
+  if (!is.null(kernel_version) && (!is.character(kernel_version) || length(kernel_version) != 1L || is.na(kernel_version))) {
+    stop("`kernel_version` must be \"3.12\", \"3.13\", or NULL.", call. = FALSE)
+  }
+  if (!is.null(init) && !inherits(init, "terrio_rast")) {
+    stop("`init` must be a `terrio_rast` or NULL.", call. = FALSE)
+  }
+  to_kv <- .pack_write_options(transformer_options)
+  wo_kv <- .pack_write_options(warp_options)
+  init_h <- if (is.null(init)) NULL else .rast_handle(init)
   .check_tile_size(tile_size)
   co <- .pack_write_options(options)
   keys <- co$keys
@@ -219,9 +282,17 @@ tr_warp <- function(
       isTRUE(cutline_all_touched),
       nodata_str(src_nodata, "src_nodata"),
       nodata_str(dst_nodata, "dst_nodata"),
+      alpha_str(src_alpha, "src_alpha"),
+      alpha_str(dst_alpha, "dst_alpha"),
       opt_str(datatype),
       as.double(error_threshold),
       opt_str(overview),
+      opt_str(kernel_version),
+      gi_int,
+      to_kv$keys,
+      to_kv$vals,
+      wo_kv$keys,
+      wo_kv$vals,
       opt_str(dst),
       opt_str(format),
       opt_str(compress),
@@ -229,7 +300,8 @@ tr_warp <- function(
       isTRUE(bigtiff),
       keys,
       vals,
-      cut_h
+      cut_h,
+      init_h
     )
   })
   .wrap_dst_rast(h, dst)
