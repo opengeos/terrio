@@ -387,13 +387,16 @@ pub fn concat_to_file(inputs: &[String], layers: &[String], dst: &str, o: &Conca
     crate::write_vector(&out, dst, write)
 }
 
-/// The inputs kept open between reading their fields and their features; the others are opened again.
-const OPEN_INPUTS: usize = 64;
+/// The layer readers kept open between reading their fields and their features; the others are opened again.
+const OPEN_READERS: usize = 64;
 
 /// [`concat_to_file`] as a stream; `false`, `dst` left as it was, when it cannot be one.
 fn concat_stream(inputs: &[String], layers: &[String], dst: &str, o: &ConcatOptions, write: &crate::VectorWriteOptions) -> Result<bool> {
     use crate::formats::VectorDriver;
     use crate::stream::{self, DEFAULT_CHUNK, FeatureReader};
+    for input in inputs {
+        crate::formats::check_allowed(input, Some(crate::formats::Kind::Vector))?;
+    }
     let convert = stream::ConvertOptions { write: write.clone(), ..Default::default() };
     let streams = |input: &String| {
         crate::vfs::Location::parse(input).is_local()
@@ -415,6 +418,7 @@ fn concat_stream(inputs: &[String], layers: &[String], dst: &str, o: &ConcatOpti
     };
     let mut readers: Vec<Vec<Option<FeatureReader>>> = Vec::with_capacity(inputs.len());
     let mut members = Vec::new();
+    let mut retained = 0usize;
     for (ds, name) in inputs.iter().enumerate() {
         let mut opened = open(name)?;
         for (index, r) in opened.iter().flatten().enumerate() {
@@ -424,7 +428,9 @@ fn concat_stream(inputs: &[String], layers: &[String], dst: &str, o: &ConcatOpti
             let types = (0..r.layer().schema.len()).map(field_type).collect();
             members.push(Member { ds, ds_name: name, index, layer: r.layer().clone(), types });
         }
-        if ds >= OPEN_INPUTS {
+        if retained + opened.len() <= OPEN_READERS {
+            retained += opened.len();
+        } else {
             opened.clear();
         }
         readers.push(opened);
@@ -438,18 +444,34 @@ fn concat_stream(inputs: &[String], layers: &[String], dst: &str, o: &ConcatOpti
     let past_int32 = &std::sync::atomic::AtomicBool::new(false);
     let narrow = OgrType::new(vs::OgrFieldType::Integer);
     let narrow: &Vec<Vec<usize>> = &merge.members.iter().map(|m| (0..m.types.len()).filter(|&i| m.types[i] == narrow).collect()).collect();
+    // A pipe or device (such as `/dev/stdout`) cannot be discarded if an integer past 32 bits
+    // triggers the whole-layer fallback after chunks were already written.
+    let unrewindable = matches!(
+        crate::vfs::Location::parse(dst),
+        crate::vfs::Location::Local(local) if std::fs::metadata(&local).is_ok_and(|m| !m.is_file())
+    );
+    if unrewindable && !stream::profile_first(driver, &merge.schema, write) && narrow.iter().any(|fields| !fields.is_empty()) {
+        return Ok(false);
+    }
     let features = |mut readers: Vec<Vec<Option<FeatureReader>>>| {
         let (mut k, mut last) = (0, 0);
         let mut reader: Option<FeatureReader> = None;
         move || -> Result<Option<Layer>> {
             while let Some(m) = merge.members.get(k) {
+                let changed = || Error::InvalidData(format!("'{}' changed while it was read", m.ds_name));
                 if reader.is_none() {
-                    if readers[m.ds].is_empty() {
+                    let reopened = readers[m.ds].is_empty();
+                    if reopened {
                         readers[m.ds] = open(m.ds_name)?;
                     }
                     reader = readers[m.ds].get_mut(m.index).and_then(Option::take);
+                    if reopened
+                        && let Some(r) = reader.as_ref()
+                        && !same_reader(r, m, o.src_crs.is_none())
+                    {
+                        return Err(changed());
+                    }
                 }
-                let changed = || Error::InvalidData(format!("'{}' changed while it was read", m.ds_name));
                 let r = reader.as_mut().ok_or_else(changed)?;
                 r.set_chunk_bytes(stream::AHEAD_CHUNK_BYTES);
                 let Some(chunk) = r.read_chunk(DEFAULT_CHUNK)? else {
@@ -496,6 +518,24 @@ fn concat_stream(inputs: &[String], layers: &[String], dst: &str, o: &ConcatOpti
         Err(_) if past_int32.load(std::sync::atomic::Ordering::Relaxed) => Ok(false),
         written => written,
     }
+}
+
+/// Whether a reopened reader still exposes the layer schema captured during the first pass.
+fn same_reader(r: &crate::stream::FeatureReader, m: &Member, check_crs: bool) -> bool {
+    let a = r.layer();
+    let b = &m.layer;
+    let wide = OgrType::new(vs::OgrFieldType::Integer64);
+    let field_type = |i: usize| if r.ogr_type(i) == wide { wide } else { vs::ogr_type(a, i) };
+    a.name == b.name
+        && a.geom_type == b.geom_type
+        && a.schema.fields().len() == b.schema.fields().len()
+        && a.schema
+            .fields()
+            .iter()
+            .zip(b.schema.fields())
+            .all(|(x, y)| x.name == y.name && x.field_type == y.field_type && x.width == y.width && x.precision == y.precision)
+        && (!check_crs || a.crs.as_ref().map(|c| (c.epsg, c.wkt.as_deref())) == b.crs.as_ref().map(|c| (c.epsg, c.wkt.as_deref())))
+        && (0..a.schema.len()).all(|i| field_type(i) == m.types[i])
 }
 
 #[cfg(test)]
@@ -707,10 +747,22 @@ mod tests {
         let inputs = written_sources(dir.path(), "geojson", false, [4326, 4326]);
         let out = dir.path().join("many.geojson").to_str().unwrap().to_string();
         let single = ConcatOptions { mode: ConcatMode::Single, ..Default::default() };
-        let many: Vec<String> = inputs.iter().cycle().take(OPEN_INPUTS + 7).cloned().collect();
+        let many: Vec<String> = inputs.iter().cycle().take(OPEN_READERS + 7).cloned().collect();
         assert!(concat_stream(&many, &[], &out, &single, &Default::default()).unwrap());
         let read = |path: &str| crate::open_vector(path, &Default::default()).unwrap().layers;
         assert_eq!(read(&out)[0].len(), 23 * 68 + 65);
+        #[cfg(feature = "sqlite")]
+        {
+            // Multi-layer GeoPackages bound retained readers by layer count, not dataset count.
+            let gpkg = dir.path().join("multi.gpkg").to_str().unwrap().to_string();
+            let multi: Vec<Layer> =
+                (0..4).map(|i| layer(&format!("l{i}"), &[("id", FieldType::Integer)], &[vec![FieldValue::Integer(i)]])).collect();
+            crate::write_vector(&multi, &gpkg, &Default::default()).unwrap();
+            let many_gpkg = vec![gpkg; OPEN_READERS / 4 + 3];
+            let gpkg_out = dir.path().join("many_gpkg.geojson").to_str().unwrap().to_string();
+            assert!(concat_stream(&many_gpkg, &[], &gpkg_out, &single, &Default::default()).unwrap());
+            assert_eq!(read(&gpkg_out)[0].len(), many_gpkg.len() * 4);
+        }
         assert!(!concat_stream(&inputs, &[], &out, &Default::default(), &Default::default()).unwrap(), "two layers");
         assert!(!concat_stream(&inputs, &[], &inputs[0], &single, &Default::default()).unwrap(), "an input is the output");
         concat_to_file(&inputs, &[], &inputs[0], &single, &Default::default()).unwrap();
