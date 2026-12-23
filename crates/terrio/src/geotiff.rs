@@ -1962,6 +1962,18 @@ fn decode_channel_capacity(workers: usize, batch: usize) -> usize {
     (workers * 2 / batch.max(1)).max(2)
 }
 
+/// The decoded bytes a worker of [`decode_in_threads`] hands over at once, about.
+#[cfg(not(target_family = "wasm"))]
+const CHANNEL_BATCH_BYTES: usize = 512 * 1024;
+
+/// The chunks a worker of [`decode_in_threads`] claims at once, of at most `batch`, when one takes
+/// `bytes` decoded: as many as it hands over at once. A large tile takes milliseconds to decode, and
+/// a thread left with several at the end of a read would keep the others waiting.
+#[cfg(not(target_family = "wasm"))]
+fn claim_of(batch: usize, bytes: usize) -> usize {
+    (CHANNEL_BATCH_BYTES / bytes.max(1)).clamp(1, batch)
+}
+
 /// Decodes chunks on several threads, each with its own decoder over the file, handing them to
 /// `place` on the calling thread: as many threads as the chunks, up to [`crate::par::threads`],
 /// within those left free in the budget that all reads share ([`DECODE_WORKERS`]). An explicit
@@ -2021,9 +2033,9 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
     // consent against them, as `par::map_waiting`'s threads do.
     let context = Arc::new(crate::stac::AssetReadContext::capture(crate::stac::AssetReadPolicy::current()));
     // Claim contiguous runs of chunks per worker so striped files keep `NearSeek` buffer hits
-    // and avoid per-strip channel wakeups; small chunk counts keep batch = 1 for load balance.
+    // and avoid per-strip channel wakeups; small chunk counts keep batch = 1 for load balance, and
+    // so do large chunks (see `claim_of`).
     let batch = (chunks.len() / (workers * 4)).clamp(1, 32);
-    const CHANNEL_BATCH_BYTES: usize = 512 * 1024;
     // A bounded queue: decoding never runs far ahead of placing. Each slot holds up to `batch`
     // chunks (or `CHANNEL_BATCH_BYTES`), so scale the slot count down with `batch` instead of
     // buffering `workers * 2` full batches in flight at once.
@@ -2078,12 +2090,14 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
             let mut failed = false;
             let mut out_batch: Vec<DecodedChunk> = Vec::with_capacity(batch);
             let mut batch_bytes = 0usize;
+            // One chunk at first, whose size gives how many to claim next.
+            let mut claim = 1;
             'outer: while !stop.load(Ordering::Relaxed) && !cancel_worker.as_ref().is_some_and(crate::cancel::Cancellation::is_cancelled) {
-                let start = next.fetch_add(batch, Ordering::Relaxed);
+                let start = next.fetch_add(claim, Ordering::Relaxed);
                 if start >= chunks.len() {
                     break;
                 }
-                let end = (start + batch).min(chunks.len());
+                let end = (start + claim).min(chunks.len());
                 for &idx in &chunks[start..end] {
                     if stop.load(Ordering::Relaxed) || cancel_worker.as_ref().is_some_and(crate::cancel::Cancellation::is_cancelled) {
                         break 'outer;
@@ -2094,7 +2108,9 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
                             if let Some(log) = RECORDED_DECODE_WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
                                 log.push(std::thread::current().id());
                             }
-                            batch_bytes += crate::block_cache::samples_bytes(&decoded.1);
+                            let bytes = crate::block_cache::samples_bytes(&decoded.1);
+                            claim = claim_of(batch, bytes);
+                            batch_bytes += bytes;
                             out_batch.push(decoded);
                             if out_batch.len() >= batch || batch_bytes >= CHANNEL_BATCH_BYTES {
                                 let send = std::mem::replace(&mut out_batch, Vec::with_capacity(batch));
@@ -2688,6 +2704,17 @@ impl<R: Seek> Seek for PatchedReader<R> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn workers_claim_large_chunks_one_at_a_time() {
+        // Strips of 4 KiB in runs, tiles of 256 x 256 bytes a few at a time.
+        assert_eq!(super::claim_of(32, 4 << 10), 32);
+        assert_eq!(super::claim_of(32, 64 << 10), 8);
+        // Tiles of 512 x 512 RGB pixels.
+        assert_eq!(super::claim_of(4, 3 * 512 * 512), 1);
+        assert_eq!(super::claim_of(4, 0), 4);
+    }
+
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn decode_channel_capacity_scales_with_batch_size() {
