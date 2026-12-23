@@ -111,8 +111,7 @@ pub struct GeometryArgs {
 }
 
 pub fn centroid(a: GeometryArgs) -> Result<()> {
-    let layers = a.input.open()?.iter().map(terrio::ops::geometry::centroids).collect::<Result<Vec<_>>>()?;
-    a.output.write(layers)
+    super::vector_geom::run_op(&a.input, &a.output, terrio::ops::vector_geom::GeometryOp::Centroid)
 }
 
 pub fn singlepart(a: GeometryArgs) -> Result<()> {
@@ -140,9 +139,11 @@ pub struct BufferArgs {
 }
 
 pub fn buffer(a: BufferArgs) -> Result<()> {
-    let options = terrio::ops::topology::BufferOptions { distance: a.distance, quadrant_segments: a.quadrant_segments };
-    let layers = a.input.open()?.iter().map(|l| terrio::ops::topology::buffer(l, &options)).collect::<Result<_>>()?;
-    a.output.write(layers)
+    super::vector_geom::run_op(
+        &a.input,
+        &a.output,
+        terrio::ops::vector_geom::GeometryOp::Buffer { distance: a.distance, quadrant_segments: a.quadrant_segments },
+    )
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -209,8 +210,7 @@ pub fn validity(a: GeometryArgs) -> Result<()> {
 }
 
 pub fn make_valid(a: GeometryArgs) -> Result<()> {
-    let layers = a.input.open()?.iter().map(terrio::ops::topology::make_valid).collect::<Result<_>>()?;
-    a.output.write(layers)
+    super::vector_geom::run_op(&a.input, &a.output, terrio::ops::vector_geom::GeometryOp::MakeValid)
 }
 
 #[derive(clap::Args)]

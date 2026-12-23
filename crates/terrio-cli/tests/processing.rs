@@ -749,3 +749,57 @@ fn translate_reports_wider_packed_clipping_but_keeps_bilevel_silent() {
         }
     }
 }
+
+#[test]
+fn streamed_centroid_make_valid_and_buffer_match_whole_layer_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::write(
+        d.join("mixed.geojson"),
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"id":1},"geometry":{"type":"Polygon","coordinates":[[[0,0],[2,0],[2,2],[0,2],[0,0]]]}},{"type":"Feature","properties":{"id":2},"geometry":{"type":"LineString","coordinates":[]}},{"type":"Feature","properties":{"id":3},"geometry":null}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("repair.geojson"),
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"name":"bowtie"},"geometry":{"type":"Polygon","coordinates":[[[0,0],[2,2],[0,2],[2,0],[0,0]]]}},{"type":"Feature","properties":{"name":"ok_z"},"geometry":{"type":"Point","coordinates":[5,6,7]}}]}"#,
+    )
+    .unwrap();
+    ok(&["convert", "mixed.geojson", "mixed.gpkg"], d);
+    ok(&["convert", "repair.geojson", "repair.gpkg"], d);
+
+    let assert_same_layer = |left: &terrio::Layer, right: &terrio::Layer| {
+        assert_eq!(left.geom_type, right.geom_type);
+        assert_eq!(left.features.len(), right.features.len());
+        for (a, b) in left.features.iter().zip(&right.features) {
+            assert_eq!((a.fid, &a.geometry, &a.attributes), (b.fid, &b.geometry, &b.attributes));
+        }
+    };
+
+    // Streamed vs whole-layer (--overwrite) parity for centroid (including empty & null).
+    ok(&["centroid", "mixed.gpkg", "c_stream.gpkg"], d);
+    ok(&["centroid", "mixed.gpkg", "c_whole.gpkg"], d);
+    ok(&["centroid", "mixed.gpkg", "c_whole.gpkg", "--overwrite"], d);
+    assert_same_layer(&first(&d.join("c_stream.gpkg")), &first(&d.join("c_whole.gpkg")));
+
+    // Streamed vs whole-layer parity for make-valid.
+    ok(&["make-valid", "repair.gpkg", "mv_stream.gpkg"], d);
+    ok(&["make-valid", "repair.gpkg", "mv_whole.gpkg"], d);
+    ok(&["make-valid", "repair.gpkg", "mv_whole.gpkg", "--overwrite"], d);
+    assert_same_layer(&first(&d.join("mv_stream.gpkg")), &first(&d.join("mv_whole.gpkg")));
+
+    // Streamed vs whole-layer parity for buffer + multi-layer --nln error leaving no output.
+    ok(&["buffer", "mixed.gpkg", "buf_stream.gpkg", "--distance", "0.25", "--quad-segs", "8"], d);
+    ok(&["buffer", "mixed.gpkg", "buf_whole.gpkg", "--distance", "0.25", "--quad-segs", "8"], d);
+    ok(&["buffer", "mixed.gpkg", "buf_whole.gpkg", "--distance", "0.25", "--quad-segs", "8", "--overwrite"], d);
+    assert_same_layer(&first(&d.join("buf_stream.gpkg")), &first(&d.join("buf_whole.gpkg")));
+
+    let mut a = terrio::Layer::new("a");
+    a.push(terrio::Feature { fid: 1, geometry: Some(terrio::Geometry::point(0., 0.)), attributes: vec![] });
+    let mut b = a.clone();
+    b.name = "b".into();
+    terrio::write_vector(&[a, b], d.join("multi.gpkg").to_str().unwrap(), &Default::default()).unwrap();
+    let bad = run(&["buffer", "multi.gpkg", "bad.gpkg", "--distance", "1", "--nln", "one"], d);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("single input layer"));
+    assert!(!d.join("bad.gpkg").exists());
+}

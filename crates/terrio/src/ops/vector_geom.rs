@@ -271,6 +271,18 @@ pub enum GeometryOp {
     SwapXy,
     /// `gdal vector set-geom-type`: geometry type and dimension conversions.
     SetGeomType(SetGeomTypeOptions),
+    /// Planar 2D centroid of each feature (see [`crate::ops::geometry::centroids`]).
+    Centroid,
+    /// Repairs invalid geometries while keeping already-valid ones (see
+    /// [`crate::ops::topology::make_valid`]).
+    MakeValid,
+    /// Planar XY buffer around valid geometries (see [`crate::ops::topology::buffer`]).
+    Buffer {
+        /// Buffer offset in CRS coordinate units (finite; negative erodes polygons).
+        distance: f64,
+        /// Segments per quadrant of round caps and joins, from 1 to 4096.
+        quadrant_segments: usize,
+    },
 }
 
 impl GeometryOp {
@@ -307,7 +319,7 @@ impl GeometryOp {
     /// Checks the operation's parameters.
     pub fn validate(&self) -> Result<()> {
         #[cfg(not(feature = "vector-ops"))]
-        if matches!(self, Self::Simplify { .. } | Self::ConvexHull | Self::ConcaveHull(_)) {
+        if matches!(self, Self::Simplify { .. } | Self::ConvexHull | Self::ConcaveHull(_) | Self::MakeValid | Self::Buffer { .. }) {
             return Err(Error::disabled("vector-ops"));
         }
         match self {
@@ -322,6 +334,9 @@ impl GeometryOp {
             Self::ConcaveHull(o) if !(0.0..=1.0).contains(&o.ratio) => {
                 Err(Error::InvalidArgument("the concave hull ratio must be between 0 and 1".into()))
             }
+            Self::Buffer { distance, quadrant_segments } if !distance.is_finite() || !(1..=4096).contains(quadrant_segments) => {
+                Err(Error::InvalidArgument("buffer needs a finite distance and 1..=4096 quadrant segments".into()))
+            }
             Self::SetGeomType(o) => o.validate(),
             _ => Ok(()),
         }
@@ -333,7 +348,9 @@ impl GeometryOp {
     /// `MultiLineString`, `MultiPolygon`).
     pub fn layer_type(&self, t: Option<GeometryType>) -> Option<GeometryType> {
         match self {
-            Self::ConvexHull => None,
+            Self::ConvexHull | Self::MakeValid => None,
+            Self::Centroid => Some(GeometryType::Point),
+            Self::Buffer { .. } => Some(GeometryType::MultiPolygon),
             Self::ConcaveHull(_) => t.filter(|t| matches!(t, GeometryType::Polygon | GeometryType::MultiPolygon)),
             Self::Simplify { .. } | Self::SimplifyDouglasPeucker { .. } | Self::Segmentize { .. } => t.map(GeometryType::to_linear),
             Self::SetGeomType(o) if !o.feature_only => o.convert_type(GeometryTypeSpec { base: t, z: false, m: false }).base,
@@ -342,7 +359,8 @@ impl GeometryOp {
     }
 
     /// Applies the operation to a geometry, for a layer declared as `layer_type` (the input's).
-    /// `None` drops the feature (`set-geom-type --skip`).
+    /// `None` means no output geometry (an empty input to [`GeometryOp::Centroid`], or a skipped
+    /// feature in [`GeometryOp::SetGeomType`]).
     pub fn apply_geometry(&self, g: Geometry, layer_type: Option<GeometryType>) -> Result<Option<Geometry>> {
         Ok(Some(match self {
             #[cfg(feature = "vector-ops")]
@@ -399,6 +417,16 @@ impl GeometryOp {
                 }
                 out
             }
+            Self::Centroid => return super::geometry::centroid_of(&g),
+            #[cfg(feature = "vector-ops")]
+            Self::MakeValid => super::topology::repair_geometry(&g)?,
+            #[cfg(feature = "vector-ops")]
+            Self::Buffer { distance, quadrant_segments } => super::topology::buffer_single_geometry(&g, 0, *distance, *quadrant_segments)?,
+            #[cfg(not(feature = "vector-ops"))]
+            Self::MakeValid | Self::Buffer { .. } => {
+                let _ = layer_type;
+                return Err(Error::disabled("vector-ops"));
+            }
         }))
     }
 
@@ -406,16 +434,120 @@ impl GeometryOp {
     /// stay null. Errors name the feature.
     pub fn apply_feature(&self, mut f: Feature, layer_type: Option<GeometryType>) -> Result<Option<Feature>> {
         let Some(g) = f.geometry.take() else { return Ok(Some(f)) };
-        match self.apply_geometry(g, layer_type) {
-            Ok(Some(g)) => {
-                f.geometry = Some(g);
-                Ok(Some(f))
+        match self {
+            Self::Centroid => match super::geometry::centroid_of(&g) {
+                Ok(geom) => {
+                    f.geometry = geom;
+                    Ok(Some(f))
+                }
+                Err(Error::InvalidArgument(m)) => Err(Error::InvalidArgument(format!("feature {} {m}", f.fid))),
+                Err(e) => Err(e),
+            },
+            Self::Buffer { distance, quadrant_segments } => {
+                #[cfg(feature = "vector-ops")]
+                match super::topology::buffer_single_geometry(&g, f.fid, *distance, *quadrant_segments) {
+                    Ok(geom) => {
+                        f.geometry = Some(geom);
+                        Ok(Some(f))
+                    }
+                    Err(Error::InvalidArgument(m)) if !m.starts_with("feature ") => {
+                        Err(Error::InvalidArgument(format!("feature {}: {m}", f.fid)))
+                    }
+                    Err(Error::InvalidData(m)) if !m.starts_with("feature ") => Err(Error::InvalidData(format!("feature {}: {m}", f.fid))),
+                    Err(e) => Err(e),
+                }
+                #[cfg(not(feature = "vector-ops"))]
+                {
+                    let _ = (g, distance, quadrant_segments);
+                    Err(Error::disabled("vector-ops"))
+                }
             }
-            Ok(None) => Ok(None),
-            Err(Error::InvalidArgument(m)) => Err(Error::InvalidArgument(format!("feature {}: {m}", f.fid))),
-            Err(Error::InvalidData(m)) => Err(Error::InvalidData(format!("feature {}: {m}", f.fid))),
-            Err(e) => Err(e),
+            _ => match self.apply_geometry(g, layer_type) {
+                Ok(Some(g)) => {
+                    f.geometry = Some(g);
+                    Ok(Some(f))
+                }
+                Ok(None) => Ok(None),
+                Err(Error::InvalidArgument(m)) => Err(Error::InvalidArgument(format!("feature {}: {m}", f.fid))),
+                Err(Error::InvalidData(m)) => Err(Error::InvalidData(format!("feature {}: {m}", f.fid))),
+                Err(e) => Err(e),
+            },
         }
+    }
+
+    /// Applies the operation to a chunk of features without cloning attributes unnecessarily.
+    pub(crate) fn apply_chunk(&self, features: Vec<Feature>, layer_type: Option<GeometryType>, strict: bool) -> Result<Vec<Feature>> {
+        if features.is_empty() {
+            return Ok(features);
+        }
+        if let Self::Simplify { tolerance } = self
+            && !strict
+        {
+            #[cfg(feature = "vector-ops")]
+            {
+                let mut out = Vec::with_capacity(features.len());
+                for mut f in features {
+                    if let Some(g) = &f.geometry
+                        && let Ok(simple) = crate::ops::simplify::simplify_preserve_topology(g, *tolerance)
+                    {
+                        f.geometry = Some(simple);
+                    }
+                    out.push(f);
+                }
+                return Ok(out);
+            }
+            #[cfg(not(feature = "vector-ops"))]
+            {
+                let _ = tolerance;
+                return Err(Error::disabled("vector-ops"));
+            }
+        }
+        #[cfg(feature = "vector-ops")]
+        if let Self::Buffer { distance, quadrant_segments } = self {
+            let geoms = super::topology::buffer_geometries_chunk(&features, *distance, *quadrant_segments)?;
+            return Ok(features
+                .into_iter()
+                .zip(geoms)
+                .map(|(mut f, geom)| {
+                    f.geometry = geom;
+                    f
+                })
+                .collect());
+        }
+        if matches!(self, Self::Centroid | Self::MakeValid) && features.len() > 1 {
+            let geoms: Vec<Option<Geometry>> = crate::par::map_range(features.len(), |i| {
+                let f = &features[i];
+                let Some(g) = &f.geometry else { return Ok(None) };
+                match self {
+                    Self::Centroid => super::geometry::centroid_of(g)
+                        .map_err(|_| Error::InvalidArgument(format!("feature {} has non-finite XY coordinates", f.fid))),
+                    #[cfg(feature = "vector-ops")]
+                    Self::MakeValid => super::topology::repair_geometry(g).map(Some).map_err(|e| match e {
+                        Error::InvalidArgument(m) => Error::InvalidArgument(format!("feature {}: {m}", f.fid)),
+                        Error::InvalidData(m) => Error::InvalidData(format!("feature {}: {m}", f.fid)),
+                        other => other,
+                    }),
+                    _ => unreachable!(),
+                }
+            })
+            .into_iter()
+            .collect::<Result<_>>()?;
+            return Ok(features
+                .into_iter()
+                .zip(geoms)
+                .map(|(mut f, geom)| {
+                    f.geometry = geom;
+                    f
+                })
+                .collect());
+        }
+        let mut out = Vec::with_capacity(features.len());
+        for f in features {
+            if let Some(f) = self.apply_feature(f, layer_type)? {
+                out.push(f);
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -423,14 +555,16 @@ impl GeometryOp {
 pub fn apply(layer: &Layer, op: &GeometryOp) -> Result<Layer> {
     op.validate()?;
     let mut out = super::geometry::header(layer, op.layer_type(layer.geom_type));
-    out.features.reserve(layer.features.len());
-    for f in &layer.features {
-        let mut f = f.clone();
-        f.attributes.resize(layer.schema.len(), FieldValue::Null);
-        if let Some(f) = op.apply_feature(f, layer.geom_type)? {
-            out.features.push(f);
-        }
-    }
+    let features: Vec<Feature> = layer
+        .features
+        .iter()
+        .map(|f| {
+            let mut f = f.clone();
+            f.attributes.resize(layer.schema.len(), FieldValue::Null);
+            f
+        })
+        .collect();
+    out.features = op.apply_chunk(features, layer.geom_type, true)?;
     Ok(out)
 }
 
@@ -1581,6 +1715,8 @@ mod tests {
             GeometryOp::Simplify { tolerance: 0.1 },
             GeometryOp::ConvexHull,
             GeometryOp::ConcaveHull(ConcaveHullOptions { ratio: 0.5, allow_holes: false, tight: false }),
+            GeometryOp::MakeValid,
+            GeometryOp::Buffer { distance: 1.0, quadrant_segments: 8 },
         ] {
             let err = apply(&l, &op).unwrap_err();
             assert!(err.to_string().contains("built without the `vector-ops` feature"), "{op:?}: {err}");
@@ -1591,8 +1727,9 @@ mod tests {
             .unwrap_err();
             assert!(filter_err.to_string().contains("built without the `vector-ops` feature"), "{op:?}: {filter_err}");
         }
-        // Douglas-Peucker and segmentize still work without `vector-ops`.
+        // Douglas-Peucker, segmentize and centroid still work without `vector-ops`.
         assert!(apply(&l, &GeometryOp::SimplifyDouglasPeucker { tolerance: 0.1, collapse: Default::default() }).is_ok());
         assert!(apply(&l, &GeometryOp::Segmentize { max_length: 0.5 }).is_ok());
+        assert!(apply(&l, &GeometryOp::Centroid).is_ok());
     }
 }

@@ -238,6 +238,8 @@ impl Translator {
                 crate::ops::vector_geom::GeometryOp::Simplify { .. }
                     | crate::ops::vector_geom::GeometryOp::ConvexHull
                     | crate::ops::vector_geom::GeometryOp::ConcaveHull(_)
+                    | crate::ops::vector_geom::GeometryOp::MakeValid
+                    | crate::ops::vector_geom::GeometryOp::Buffer { .. }
             )
         {
             return Err(Error::disabled("vector-ops"));
@@ -345,33 +347,9 @@ impl Translator {
     fn finish(&self, mut out: Layer) -> Result<Layer> {
         let o = &self.options;
         if let Some(op) = &o.geometry_op {
-            use crate::ops::vector_geom::GeometryOp;
             let layer_type = out.geom_type;
             let features = std::mem::take(&mut out.features);
-            out.features.reserve(features.len());
-            for f in features {
-                if let GeometryOp::Simplify { tolerance } = op
-                    && !o.strict_geometry_op
-                {
-                    #[cfg(feature = "vector-ops")]
-                    {
-                        let mut f = f;
-                        if let Some(g) = &f.geometry
-                            && let Ok(simple) = crate::ops::simplify::simplify_preserve_topology(g, *tolerance)
-                        {
-                            f.geometry = Some(simple);
-                        }
-                        out.features.push(f);
-                    }
-                    #[cfg(not(feature = "vector-ops"))]
-                    {
-                        let _ = (f, tolerance);
-                        return Err(Error::disabled("vector-ops"));
-                    }
-                } else {
-                    out.features.extend(op.apply_feature(f, layer_type)?);
-                }
-            }
+            out.features = op.apply_chunk(features, layer_type, o.strict_geometry_op)?;
             out.geom_type = op.layer_type(layer_type);
         }
         if let Some(conv) = o.geometry_type {

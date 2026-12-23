@@ -19,7 +19,7 @@ use terrio::{Error, Result};
 
 /// Runs a per-feature operation: a chunk of features at a time when the formats allow it (as
 /// `terrio convert` streams), otherwise on whole layers.
-fn run_op(input: &VectorInput, output: &VectorOutput, op: GeometryOp) -> Result<()> {
+pub(crate) fn run_op(input: &VectorInput, output: &VectorOutput, op: GeometryOp) -> Result<()> {
     op.validate()?;
     // A type given by name for the declaration (GEOMETRY fits any feature) is written, not inferred
     // from the features. `--multi` and the like start from the input's type, which may be unknown.
