@@ -2104,8 +2104,9 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
             let mut failed = false;
             let mut out_batch: Vec<DecodedChunk> = Vec::with_capacity(batch);
             let mut batch_bytes = 0usize;
-            // One chunk at first, whose size gives how many to claim next.
-            let mut claim = 1;
+            // By a byte a pixel at first, then by the size of the chunks decoded.
+            let (width, height) = d.chunk_dimensions();
+            let mut claim = claim_of(batch, width as usize * height as usize);
             'outer: while !stop.load(Ordering::Relaxed) && !cancel_worker.as_ref().is_some_and(crate::cancel::Cancellation::is_cancelled) {
                 let start = next.fetch_add(claim, Ordering::Relaxed);
                 if start >= chunks.len() {
