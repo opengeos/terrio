@@ -1,0 +1,239 @@
+{
+ "schema": 1,
+ "suites": [
+  {
+   "id": "remote",
+   "title": "Remote reads",
+   "file": "crates/terrio/tests/data/remote_budget.txt",
+   "versions": [
+    {
+     "sha": "fc998b48d2f489beadd87a8214b88c6232f36577",
+     "date": "2026-12-22",
+     "subject": "test(remote): an exact table of the requests, bytes and round trips of remote reads, checked daily (#2217)",
+     "columns": [
+      "requests",
+      "bytes",
+      "round_trips"
+     ],
+     "rows": {
+      "cog_open": [
+       1,
+       16384,
+       1
+      ],
+      "cog_tile": [
+       2,
+       212992,
+       2
+      ],
+      "cog_tile_4_bands": [
+       2,
+       212992,
+       2
+      ],
+      "cog_window_9_tiles": [
+       5,
+       2113536,
+       2
+      ],
+      "cog_overview_whole": [
+       2,
+       606208,
+       2
+      ],
+      "cog_band_planes_tile": [
+       13,
+       1523712,
+       2
+      ],
+      "zarr_open": [
+       8,
+       34449,
+       6
+      ],
+      "zarr_chunk": [
+       9,
+       165521,
+       7
+      ],
+      "zarr_window_9_chunks": [
+       24,
+       2131601,
+       7
+      ],
+      "zarr_sharded_chunk": [
+       10,
+       166248,
+       8
+      ],
+      "zarr_sharded_window_9_chunks": [
+       11,
+       2132328,
+       8
+      ],
+      "zarr_sharded_overlapping_windows": [
+       13,
+       1345896,
+       9
+      ],
+      "zarr_sharded_clone": [
+       13,
+       1345896,
+       9
+      ],
+      "zarr_small_shards_all": [
+       16,
+       2116226,
+       7
+      ],
+      "parquet_layers": [
+       2,
+       531972,
+       2
+      ],
+      "parquet_bbox": [
+       4,
+       728580,
+       4
+      ],
+      "parquet_all": [
+       10,
+       2350596,
+       10
+      ],
+      "fgb_layers": [
+       1,
+       16384,
+       1
+      ],
+      "fgb_bbox": [
+       8,
+       589824,
+       4
+      ],
+      "fgb_all": [
+       2,
+       10502064,
+       2
+      ],
+      "fgb_stream_dated_all": [
+       2,
+       11550640,
+       2
+      ],
+      "fgb_convert_bbox": [
+       8,
+       589824,
+       4
+      ],
+      "gpkg_long_rows_all": [
+       29,
+       41082880,
+       9
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "id": "commands",
+   "title": "Command memory",
+   "file": "crates/terrio-cli/tests/data/memory_scaling.txt",
+   "versions": [
+    {
+     "sha": "cc3d3213a0bec2d63a78192c208b4f74a9a463da",
+     "date": "2026-12-22",
+     "subject": "test(memory_scaling): an exact table of the peak memory of commands at two sizes, checked daily (#2221)",
+     "columns": [
+      "peak_small_MiB",
+      "peak_large_MiB"
+     ],
+     "rows": {
+      "warp": [
+       16.4,
+       187.8
+      ],
+      "zarr": [
+       4.8,
+       70.4
+      ],
+      "polygonize": [
+       7.7,
+       122.3
+      ],
+      "geojson_to_fgb": [
+       4.4,
+       40.2
+      ],
+      "zarr_to_cog": [
+       15.4,
+       149.2
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "id": "python",
+   "title": "Python memory",
+   "file": "python/tests/data/memory_scaling.txt",
+   "versions": [
+    {
+     "sha": "78576498ad043fcc505e9b51dda2ffd395de57db",
+     "date": "2026-12-23",
+     "subject": "test(python): an exact table of the peak memory of Python operations at two sizes, checked daily (#2222)",
+     "columns": [
+      "peak_small_MiB",
+      "peak_large_MiB"
+     ],
+     "rows": {
+      "convert_cog": [
+       12.4,
+       150.5
+      ],
+      "warp": [
+       8.7,
+       127.1
+      ],
+      "mosaic": [
+       9.2,
+       128.0
+      ],
+      "polygonize": [
+       8.4,
+       122.3
+      ],
+      "open_geojson": [
+       3.4,
+       27.5
+      ],
+      "xarray_to_zarr": [
+       12.0,
+       191.8
+      ],
+      "mosaic_cog_resampled": [
+       14.9,
+       150.0
+      ],
+      "mosaic_vrt": [
+       0.1,
+       0.1
+      ],
+      "open_fgb": [
+       2.6,
+       38.9
+      ],
+      "reproject_numpy": [
+       8.6,
+       140.3
+      ],
+      "write_gpkg": [
+       2.8,
+       22.1
+      ]
+     }
+    }
+   ]
+  }
+ ]
+}
