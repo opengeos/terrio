@@ -1929,6 +1929,10 @@ them); every local pytest run on Linux runs the Python one. A pull request that 
 should write its table again with the commands below (on Linux for `remote_budget` and the Python
 table); otherwise the next daily run fails on it.
 
+`exact-tables.yml` runs the two Rust tables alone on Linux, macOS and Windows, and the Python table
+on Linux, in 10 to 15 minutes, where the full macOS run takes an hour and a half: by hand on any
+branch (`gh workflow run exact-tables.yml --ref <branch>`), and at each push to a `ci-fix/` branch.
+
 ## Requests and bytes of remote reads
 
 `crates/terrio/tests/remote_budget.rs` reads COGs (bands interleaved, and one plane per band), Zarr
