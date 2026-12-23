@@ -1249,8 +1249,8 @@ where the source's footprint falls. `--wo SOURCE_EXTRA=n`, `--wo SAMPLE_STEPS=AL
 every pixel a `--cutline` touches (other warp options are ignored, with a warning).
 With `--crop-to-cutline` too, the output of a source neither reprojected nor rotated grows to the
 source's pixel edges. With `--tr` it still starts from them, where `gdalwarp` starts from multiples of the
-resolution and can miss touched pixels; `--tap` gives its grid. The other sources take those multiples
-with `--tr`.
+resolution and can miss touched pixels; `--tap` takes those multiples. So do the other sources with
+`--tr`.
 On ICEYE images with a Copernicus DEM, the output grids and pixels follow `gdalwarp`.
 `--overview` (`--ovr`) selects `AUTO` (the default),
 `AUTO-n` (n levels finer), `NONE` (full resolution), or a stored level numbered from 0.
