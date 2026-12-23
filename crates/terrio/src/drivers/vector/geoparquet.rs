@@ -871,14 +871,15 @@ impl ParquetStream {
         Ok(true)
     }
 
-    /// Authoritative planar bounds from `geo` metadata or Parquet geospatial statistics across all
-    /// non-empty row groups, when available and unfiltered.
+    /// Planar bounds from `geo` metadata or Parquet geospatial statistics across all non-empty row
+    /// groups, when available and unfiltered.
     pub(crate) fn stored_extent(&self) -> crate::stream::StoredExtent {
         use crate::stream::StoredExtent;
+        // `self.fids` is set both by spatial selection and by `filter_attributes`.
         if self.geometry_rect.is_some() || self.fids.is_some() || self.fid != 0 || self.drop_geometry {
             return StoredExtent::Unknown;
         }
-        if self.meta.file_metadata().num_rows() == 0 {
+        if self.geom_index.is_none() || self.meta.file_metadata().num_rows() == 0 {
             return StoredExtent::Empty;
         }
         let geo = effective_geo(&self.meta);
@@ -906,7 +907,8 @@ impl ParquetStream {
             return StoredExtent::Unknown;
         }
         let descr = self.meta.file_metadata().schema_descr();
-        let Some(geom_leaf) = (0..descr.num_columns()).find(|&i| descr.column(i).path().parts() == [primary]) else {
+        let mut geom_leaves = (0..descr.num_columns()).filter(|&i| descr.column(i).path().parts() == [primary]);
+        let (Some(geom_leaf), None) = (geom_leaves.next(), geom_leaves.next()) else {
             return StoredExtent::Unknown;
         };
         let mut combined: Option<(f64, f64, f64, f64)> = None;

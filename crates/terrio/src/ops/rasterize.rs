@@ -140,9 +140,11 @@ pub fn rasterize(layers: &[Layer], options: &RasterizeOptions) -> Result<RasterD
 /// Burns the streamed layers' geometries into a new raster without materializing whole vector
 /// layers in memory.
 ///
-/// The grid, CRS, nodata and pixel output match [`rasterize`]. When the grid needs the layers'
-/// extent, [`crate::stream::FeatureReader::extent`] uses authoritative header bounds when present
-/// and otherwise scans geometries in bounded chunks before burning.
+/// The grid, CRS, nodata and pixel output match [`rasterize`] when stored header/metadata bounds
+/// match the features. When the grid needs the layers' extent,
+/// [`crate::stream::FeatureReader::extent`] uses stored header/metadata bounds when available
+/// (matching GDAL's `OGRLayer::GetExtent`; set [`RasterizeOptions::extent`] if a file's stored
+/// bounds may be stale) and otherwise scans geometries in bounded chunks before burning.
 pub fn rasterize_stream(readers: &mut [crate::stream::FeatureReader], options: &RasterizeOptions) -> Result<RasterDataset> {
     validate_options(readers.len(), options)?;
     let first_crs = SpatialRef::from_layer(readers[0].layer());
@@ -2187,5 +2189,44 @@ mod tests {
         crate::write_raster_dataset(&expected, tif_path.to_str().unwrap(), &Default::default()).unwrap();
         let lazy = crate::open_raster_lazy(tif_path.to_str().unwrap()).unwrap();
         assert_eq!(Grid::like_lazy(&lazy), Grid::like(&expected));
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn stream_uses_gpkg_stored_extent_and_allows_explicit_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut l = Layer::new("pts");
+        crate::crs::SpatialRef::from_epsg(4326).unwrap().apply_to_layer(&mut l);
+        l.features.push(Feature { fid: 1, geometry: Some(Geometry::point(1.25, 2.25)), attributes: vec![] });
+        l.features.push(Feature { fid: 2, geometry: Some(Geometry::point(3.25, 4.25)), attributes: vec![] });
+
+        let path = dir.path().join("wide_header.gpkg");
+        crate::write_vector(&[l], path.to_str().unwrap(), &Default::default()).unwrap();
+
+        // Widen `gpkg_contents` bounds in place to mirror a GeoPackage whose stored bounds are
+        // looser than its current features (e.g. after deletes): matching GDAL's
+        // `OGRGeoPackageTableLayer::IGetExtent`, `FeatureReader::extent` uses the stored bounds
+        // and explicit `options.extent` overrides them.
+        let mut bytes = std::fs::read(&path).unwrap();
+        let old: Vec<u8> = [1.25f64, 2.25, 3.25, 4.25].into_iter().flat_map(f64::to_be_bytes).collect();
+        let wide: Vec<u8> = [0.0f64, 0.0, 10.0, 10.0].into_iter().flat_map(f64::to_be_bytes).collect();
+        let pos = bytes.windows(old.len()).position(|w| w == old).expect("gpkg_contents bounds bytes");
+        bytes[pos..pos + wide.len()].copy_from_slice(&wide);
+        std::fs::write(&path, bytes).unwrap();
+
+        let mut readers = crate::stream::open_layers(path.to_str().unwrap(), &Default::default(), 64).unwrap();
+        assert_eq!(readers[0].extent(64).unwrap(), Some((0.0, 0.0, 10.0, 10.0)));
+        let from_header =
+            rasterize_stream(&mut readers, &RasterizeOptions { burn_values: vec![1.0], size: Some((10, 10)), ..Default::default() })
+                .unwrap();
+        assert_eq!(from_header.geo_transform(), [0.0, 1.0, 0.0, 10.0, 0.0, -1.0]);
+
+        let mut readers = crate::stream::open_layers(path.to_str().unwrap(), &Default::default(), 64).unwrap();
+        let explicit = rasterize_stream(
+            &mut readers,
+            &RasterizeOptions { burn_values: vec![1.0], size: Some((4, 4)), extent: Some((1.25, 2.25, 3.25, 4.25)), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(explicit.geo_transform(), [1.25, 0.5, 0.0, 4.25, 0.0, -0.5]);
     }
 }

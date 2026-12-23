@@ -4003,8 +4003,9 @@ terrio rasterize edits.shp adjusted_dem.tif --background dem.tif --attribute Off
 
 `--like` copies only a raster's grid (for GeoTIFF, reading only its header); `--background` copies its pixels, grid, type, metadata
 and nodata declarations. Without `--sql`, streamed vector formats are burned chunk by chunk
-without loading the whole vector dataset into memory (using stored header bounds when available
-or a streamed bounds pass when `--te` is omitted and the grid needs the layer extent). The input
+without loading the whole vector dataset into memory (using stored header/metadata bounds when
+available, as GDAL does, or a streamed bounds pass when `--te` is omitted and the grid needs the
+layer extent; pass `--te` if a file's stored bounds may be stale). The input
 remains unchanged; the output is written
 as a whole new raster, not updated tile by tile. Background rasters are read into memory.
 Cached statistics are removed because the edits can change them.

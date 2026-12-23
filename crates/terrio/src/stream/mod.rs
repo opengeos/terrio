@@ -90,12 +90,13 @@ fn feature_size(f: &Feature) -> usize {
         + f.attributes.len() * std::mem::size_of::<FieldValue>()
 }
 
-/// Layer bounds recorded in format headers or metadata, when authoritative for the whole source.
+/// Layer bounds recorded in format headers or metadata (matching GDAL's `OGRLayer::GetExtent`),
+/// when unfiltered and available without scanning features.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum StoredExtent {
     /// The format stores no extent, or a filter/range subsets the features.
     Unknown,
-    /// Header metadata proves the layer has zero geometries.
+    /// Header metadata indicates the layer has zero geometries.
     Empty,
     /// Finite bounds `(min_x, min_y, max_x, max_y)` with `min_x <= max_x` and `min_y <= max_y`.
     Bounds((f64, f64, f64, f64)),
@@ -113,7 +114,7 @@ trait FeatureSource: Send {
     fn filter_attributes(&mut self, _expression: &crate::ops::sql::Expression) -> Result<()> {
         Ok(())
     }
-    /// Authoritative layer bounds from headers/metadata when known and unfiltered.
+    /// Stored layer bounds from format headers/metadata when known and unfiltered.
     fn stored_extent(&self) -> Result<StoredExtent> {
         Ok(StoredExtent::Unknown)
     }
@@ -209,10 +210,7 @@ impl FeatureSource for UrlSource {
     }
 
     fn stored_extent(&self) -> Result<StoredExtent> {
-        self.inner.stored_extent().map_err(|e| match &self.copy {
-            Some(copy) => crate::dataset::naming_resolved_dataset(e, &self.url, copy),
-            None => crate::dataset::naming_remote_dataset(e, &self.url),
-        })
+        self.inner.stored_extent().map_err(|e| self.naming(e))
     }
 
     fn next_batch(&mut self) -> Result<Option<Vec<Feature>>> {
@@ -307,7 +305,7 @@ struct SelectedFields {
 
 impl FeatureSource for SelectedFields {
     fn stored_extent(&self) -> Result<StoredExtent> {
-        if !self.inner.buffer.is_empty() || self.inner.done {
+        if self.inner.started || !self.inner.buffer.is_empty() || self.inner.done {
             return Ok(StoredExtent::Unknown);
         }
         self.inner.source.stored_extent()
@@ -510,8 +508,10 @@ impl FeatureReader {
     }
 
     /// Computes the layer's bounding box `(min_x, min_y, max_x, max_y)`, or `None` when it has
-    /// no geometries, from header/metadata bounds when authoritative or via a streamed scan of
-    /// at most `batch` features per chunk.
+    /// no geometries, using stored format header/metadata bounds when available (matching GDAL's
+    /// `OGRLayer::GetExtent`) or a streamed geometry scan of at most `batch` features per chunk.
+    ///
+    /// Call before pushing attribute filters or reading features.
     ///
     /// # Errors
     ///
