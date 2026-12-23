@@ -788,7 +788,7 @@ fn nodes(keyword: &'static str) -> impl Iterator<Item = crate::wkt1::Node> {
     })
 }
 
-/// An EPSG geodetic or vertical datum's anchor epoch, as PROJ 9.9.0's database gives it
+/// An EPSG geodetic or vertical datum's anchor epoch, as PROJ 9.9.1's database gives it
 /// (`scripts/gen_datum_anchor_epochs.py`), which PROJ writes in PROJJSON (#1012 item 65).
 pub(crate) fn anchor_epoch(datum: u32) -> Option<f64> {
     static EPOCHS: OnceLock<HashMap<u32, f64>> = OnceLock::new();
