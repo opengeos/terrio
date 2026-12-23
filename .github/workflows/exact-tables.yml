@@ -21,7 +21,7 @@ env:
 
 jobs:
   tables:
-    name: ${{ matrix.os }}
+    name: exact-tables (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -48,7 +48,7 @@ jobs:
 
   # The memory table of Python operations, as the daily Linux Python job runs it.
   python:
-    name: python (ubuntu-latest)
+    name: exact-tables (python, ubuntu-latest)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
