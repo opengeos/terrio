@@ -146,6 +146,8 @@ def test_warp_crop_to_cutline_all_touched_grows_to_the_touched_pixels(src):
     assert summary(centre) == (19, 17, 1, (500060.0, 4439930.0), 148, 58799)
     touched = terrio.warp(src, cutline_all_touched=True, **kwargs)
     assert summary(touched) == (21, 17, 1, (500050.0, 4439930.0), 183, 61904)
+    # The centre pixels are among the touched ones, one column in from the wider grid's edges.
+    assert (touched.read(1)[:, 1:-1] != 255)[centre.read(1) != 255].all()
 
 
 def test_path_src_clips_like_the_raster(src, tmp_path):

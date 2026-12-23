@@ -17346,15 +17346,18 @@ mod overview_tests {
     }
 
     /// These sources cover the same ground as the north-up one, so they give its grids and counts at a set
-    /// size or resolution, and the south-up one without either (a mirrored one then gets a single column,
-    /// as in GDAL). A deliberate difference from GDAL 3.13.3, which gives the south-up one 6x4 pixels, 17
+    /// size or resolution, and the south-up one without either (a north-up mirrored one then gets a single
+    /// column, as in GDAL). A deliberate difference from GDAL 3.13.3, which gives the south-up one 6x4 pixels, 17
     /// of them valid.
     #[test]
     fn crop_to_cutline_all_touched_grows_outwards_on_flipped_sources() {
         let plain = crop_options(CROP_TRIANGLE, true);
         let south_up = [0.3, 1.0, 0.0, 0.3, 0.0, 1.0];
         check_crop(&make_crop_source(south_up), &plain, (6, 6), (1.3, 7.3), 1.0, 25);
-        for gt in [south_up, [8.3, -1.0, 0.0, 8.3, 0.0, -1.0], [8.3, -1.0, 0.0, 0.3, 0.0, 1.0]] {
+        let mirrored = [8.3, -1.0, 0.0, 8.3, 0.0, -1.0];
+        let out = warp(&[&make_crop_source(mirrored)], &plain).unwrap();
+        assert_eq!((out.raster.cols, out.raster.rows), (1, 6));
+        for gt in [south_up, mirrored, [8.3, -1.0, 0.0, 0.3, 0.0, 1.0]] {
             let src = make_crop_source(gt);
             check_crop(&src, &WarpOptions { size: Some((12, 12)), ..plain.clone() }, (12, 12), (1.3, 7.3), 0.5, 100);
             for (r, n, valid) in [(1.0, 6, 25), (0.5, 12, 100)] {
