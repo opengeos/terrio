@@ -303,7 +303,7 @@ pub struct WarpOptions {
     pub homography: Option<[f64; 9]>,
     /// The output CRS (`-t_srs`). By default, the first source's.
     pub dst_srs: Option<SpatialRef>,
-    /// The output resolution `(x, y)`, both positive (`-tr`).
+    /// The output resolution `(x, y)`, both positive (`-tr`). A zero in either leaves it unset.
     pub resolution: Option<(f64, f64)>,
     /// The output extent `(min_x, min_y, max_x, max_y)` (`-te`).
     pub extent: Option<(f64, f64, f64, f64)>,
@@ -3630,7 +3630,9 @@ fn cutline_extent(c: &Cutline, s: &Source, dst_srs: &SpatialRef, o: &WarpOptions
             }
         }
     }
-    if to_dst.is_none() && (o.resolution.is_none() || crops_on_source_edges(s, dst_srs, o)) {
+    // A zero resolution is an unset one, as in `output_grid`.
+    let resolution = o.resolution.filter(|&(x, y)| x != 0.0 && y != 0.0);
+    if to_dst.is_none() && (resolution.is_none() || crops_on_source_edges(s, dst_srs, o)) {
         // No reprojection: snap on the source's pixel boundaries.
         let gt = s.grid.geo_transform;
         const REL: f64 = 1e-3;
@@ -3645,7 +3647,7 @@ fn cutline_extent(c: &Cutline, s: &Source, dst_srs: &SpatialRef, o: &WarpOptions
             };
             (x0, x1) = grow(x0, x1, gt[0], gt[1]);
             (y0, y1) = grow(y0, y1, gt[3], gt[5]);
-            if let Some((xres, yres)) = o.resolution {
+            if let Some((xres, yres)) = resolution {
                 // Whole output pixels from the top-left corner, covering the last touched source pixels.
                 x1 = x0 + ((x1 - x0 - REL * gt[1].abs().min(xres)) / xres).ceil().max(1.0) * xres;
                 y0 = y1 - ((y1 - y0 - REL * gt[5].abs().min(yres)) / yres).ceil().max(1.0) * yres;
@@ -17406,6 +17408,18 @@ mod overview_tests {
         check_crop(&a, &tr(CROP_TRIANGLE), (6, 5), (1.5, 6.9), 1.0, 11);
         check_crop(&a, &WarpOptions { target_aligned_pixels: true, ..tr(CROP_TRIANGLE) }, (6, 6), (1.0, 7.0), 1.0, 17);
         check_crop(&a, &WarpOptions { target_aligned_pixels: true, ..tr(CROP_OVERHANG) }, (11, 11), (-5.0, 7.0), 1.0, 27);
+    }
+
+    /// A zero resolution is an unset one, so the crop still takes the source's pixel edges. GDAL 3.13.3
+    /// refuses one.
+    #[test]
+    fn crop_to_cutline_with_a_zero_resolution_equals_no_resolution() {
+        let a = make_crop_source(CROP_OFF_GRID);
+        for res in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)] {
+            let zero = |touched| WarpOptions { resolution: Some(res), ..crop_options(CROP_TRIANGLE, touched) };
+            check_crop(&a, &zero(false), (4, 4), (2.3, 6.3), 1.0, 11);
+            check_crop(&a, &zero(true), (6, 6), (1.3, 7.3), 1.0, 25);
+        }
     }
 
     /// Reference: GDAL 3.13.3 `gdalwarp -cutline c.geojson -crop_to_cutline -wo CUTLINE_ALL_TOUCHED=YES`.
