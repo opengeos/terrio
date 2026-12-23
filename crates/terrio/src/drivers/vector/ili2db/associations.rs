@@ -55,6 +55,8 @@ pub(super) struct Key {
     pub role: String,
     pub target: String,
     pub not_null: bool,
+    /// A column of a structure that follows all its attributes, and not those of one class.
+    pub last: bool,
 }
 
 /// The associations of a topic: what each becomes, and the columns they add to the tables of the classes.
@@ -195,6 +197,7 @@ pub(super) fn layout(model: &Model, at: usize, plan: &Plan, roots: &[Vec<Option<
                 role: naming.name.clone(),
                 target: target.clone(),
                 not_null: naming.min >= 1 && j == holder_class,
+                last: false,
             });
         }
         places.push(Place::Embedded);
@@ -313,7 +316,7 @@ pub(super) fn table(
         display_name: None,
         columns,
         types: None,
-        association: true,
+        kind: "ASSOCIATION",
         foreign_keys,
         autoindexes,
     })
@@ -339,7 +342,10 @@ fn check_roles(
         {
             return Err(invalid(format!("the role {} has cardinality {}..{max}", role.name, role.min)));
         }
-        let (t, _) = target_of(model, at, role)?;
+        let (t, c) = target_of(model, at, role)?;
+        if model.topics[t].classes[c].is_structure {
+            return Err(invalid(format!("the role {} points to the structure {}", role.name, model.topics[t].classes[c].name)));
+        }
         if t != at && !role.external {
             return Err(invalid(format!("the role {} points to another topic and has to be EXTERNAL", role.name)));
         }

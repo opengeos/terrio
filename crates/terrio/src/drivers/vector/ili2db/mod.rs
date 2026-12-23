@@ -6,13 +6,14 @@
 //! Written to match the output of `ili2gpkg` 5.3.1 with `--nameByTopic --createBasketCol
 //! --createFk --createFkIdx --createEnumTabs --schemaimport`, without translating its code. So far
 //! it writes the system tables and the tables of classes with scalar attributes (text, numbers,
-//! booleans, dates, times and enumerations) and of associations, empty; other classes, types and topics are errors. Constraints, and
+//! booleans, dates, times and enumerations), of associations and of structures, empty; other classes, types and topics are errors. Constraints, and
 //! the definitions the model reader takes as not describing data, have their syntax checked, but
 //! their meaning is not.
 
 mod associations;
 mod inheritance;
 mod names;
+mod structures;
 mod system;
 mod tables;
 
@@ -207,7 +208,10 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result
             }
         }
         roots.push((0..named.len()).map(|i| (plan.kinds[i] != Kind::Sub).then(|| plan.table_of(i, &named))).collect());
-        let layout = associations::layout(model, t, &plan, &roots)?;
+        let mut layout = associations::layout(model, t, &plan, &roots)?;
+        for (k, own) in structures::keys(topic, &model.name, &plan, &named)?.into_iter().enumerate() {
+            layout.keys[k].extend(own);
+        }
         let ili = |i: usize| format!("{}.{}.{}", model.name, topic.name, topic.classes[i].name);
         for (i, name) in named.iter().enumerate() {
             let qualified = ili(i);
@@ -392,16 +396,24 @@ fn class_table(
     if !group.merged.is_empty() {
         seen.insert("t_type".into());
     }
+    // A structure has a `T_Seq` column, the one that orders the structures of a list.
+    let structure = classes[root].is_structure;
     let mut declarations = String::new();
-    // The position of the next column: after `T_Id`, `T_basket` and, in a hierarchy, `T_Type`.
-    let mut width = 2 + usize::from(!group.merged.is_empty());
+    if structure {
+        seen.insert("t_seq".into());
+        declarations.push_str("\n  ,T_Seq INTEGER NULL");
+    }
+    // The position of the next column: after `T_Id`, `T_basket` and, in a hierarchy, `T_Type` and, in a structure, `T_Seq`.
+    let mut width = 2 + usize::from(!group.merged.is_empty()) + usize::from(structure);
     let key = names::key_table(&table)?;
     // The columns of the associations embedded in the table follow the attributes of the class they are embedded in.
     let mut foreign_keys = Vec::new();
     let items = order.iter().flat_map(|&i| {
         let attributes = classes[i].attributes.iter().map(move |a| Item::Attribute(i, a));
-        attributes.chain(keys.iter().filter(move |k| k.holder == i).map(Item::Key))
+        attributes.chain(keys.iter().filter(move |k| !k.last && k.holder == i).map(Item::Key))
     });
+    // The columns that refer to the classes that use a structure come after all its attributes.
+    let items = items.chain(keys.iter().filter(|k| k.last).map(Item::Key));
     for item in items {
         let (owner_at, attribute) = match item {
             Item::Attribute(i, a) => (i, a),
@@ -440,6 +452,13 @@ fn class_table(
         // `ili2gpkg` writes no column for it, but the table of its enumeration.
         if attribute.transient {
             continue;
+        }
+        // An attribute typed by a structure is a column of the structure's table, not of this one.
+        if structures::target(at.topic.expect("a class of a topic"), model, attribute).is_some() {
+            continue;
+        }
+        if structure && attribute.name.eq_ignore_ascii_case("t_seq") {
+            return Err(unsupported(format_args!("the column name 't_seq' ({path}), which would be changed")));
         }
         let column = column_name(&attribute.name, of, &mut seen, !group.merged.is_empty())?;
         let mut mandatory = attribute.mandatory;
@@ -486,7 +505,7 @@ fn class_table(
             display_name,
             columns,
             types,
-            association: false,
+            kind: if class.is_structure { "STRUCTURE" } else { "CLASS" },
             foreign_keys,
             autoindexes: Vec::new(),
         },
@@ -938,6 +957,97 @@ mod tests {
     }
 
     #[test]
+    fn ili2db_gives_a_table_to_a_structure_and_a_column_to_the_attributes_that_use_it_as_ili2gpkg() {
+        // E1, E2 and E3 of the probe: `s : S`, `BAG {0..*} OF S` and `LIST OF S` write the same, whatever the cardinality.
+        let table = "CREATE TABLE t_s (\n  T_Id INTEGER NOT NULL PRIMARY KEY\n  ,T_basket INTEGER NOT NULL CONSTRAINT t_s_T_basket_fkey \
+                     REFERENCES T_ILI2DB_BASKET DEFERRABLE INITIALLY DEFERRED\n  ,T_Seq INTEGER NULL\n  ,x TEXT(10) NULL\n  ,t_c_s INTEGER NULL \
+                     CONSTRAINT t_s_t_c_s_fkey REFERENCES t_c DEFERRABLE INITIALLY DEFERRED\n)";
+        let text = |s: &str| Value::Text(s.into());
+        for attribute in ["s : S", "s : BAG {0..*} OF S", "s : LIST {1..3} OF S"] {
+            let (bytes, _) = import(&format!("STRUCTURE S = x : TEXT*10; END S; CLASS C = a : TEXT*10; {attribute}; END C;")).unwrap();
+            assert_eq!(statement(&bytes, "t_s"), table, "{attribute}");
+            assert_eq!(statement(&bytes, "t_s_t_c_s_idx"), "CREATE INDEX t_s_t_c_s_idx ON t_s ( t_c_s )");
+            // The class has no column for the attribute.
+            assert!(!statement(&bytes, "t_c").contains("s "), "{attribute}");
+            assert!(rows(&bytes, "T_ILI2DB_TABLE_PROP").contains(&vec![text("t_s"), text("ch.ehi.ili2db.tableKind"), text("STRUCTURE")]));
+            assert!(rows(&bytes, "T_ILI2DB_ATTRNAME").contains(&vec![text("M.T.C.s"), text("t_c_s"), text("t_s"), text("t_c")]));
+            assert!(rows(&bytes, "T_ILI2DB_COLUMN_PROP").contains(&vec![
+                text("t_s"),
+                Value::Null,
+                text("t_c_s"),
+                text("ch.ehi.ili2db.foreignKey"),
+                text("t_c")
+            ]));
+        }
+        // Two attributes of a class, and a structure inside a structure (E5, E7).
+        let (bytes, _) =
+            import("STRUCTURE In = z : TEXT*5; END In; STRUCTURE S = i : BAG {0..*} OF In; END S; CLASS C = a : S; b : S; END C;").unwrap();
+        assert!(statement(&bytes, "t_s").contains(",T_Seq INTEGER NULL\n  ,t_c_a INTEGER NULL"));
+        assert!(statement(&bytes, "t_s").contains(",t_c_b INTEGER NULL"));
+        assert!(statement(&bytes, "t_in").contains(",z TEXT(5) NULL\n  ,t_s_i INTEGER NULL"));
+        // A column of the structure that repeats the name of one of its own is numbered (E21).
+        let (bytes, _) = import("STRUCTURE S = t_c_s : TEXT*10; END S; CLASS C = s : BAG {0..*} OF S; END C;").unwrap();
+        assert!(statement(&bytes, "t_s").contains(",t_c_s TEXT(10) NULL\n  ,t_c_s1 INTEGER NULL"), "{}", statement(&bytes, "t_s"));
+    }
+
+    #[test]
+    fn ili2db_maps_the_structures_of_a_hierarchy_as_ili2gpkg_does() {
+        // E8: a structure that extends a concrete one is a row of its table, with `T_Type`.
+        let (bytes, _) =
+            import("STRUCTURE S = x : TEXT*10; END S; STRUCTURE S2 EXTENDS S = y : TEXT*5; END S2; CLASS C = s : BAG {0..*} OF S; END C;")
+                .unwrap();
+        let table = statement(&bytes, "t_s");
+        assert!(
+            table.contains(",T_Type TEXT(60) NOT NULL\n  ,T_Seq INTEGER NULL\n  ,x TEXT(10) NULL\n  ,y TEXT(5) NULL\n  ,t_c_s"),
+            "{table}"
+        );
+        // E9: an abstract structure has no table, and each structure under it has its own column.
+        let (bytes, _) = import(
+            "STRUCTURE S (ABSTRACT) = x : TEXT*10; END S; STRUCTURE S1 EXTENDS S = y : TEXT*5; END S1; \
+             STRUCTURE S2 EXTENDS S = w : TEXT*5; END S2; CLASS C = s : BAG {0..*} OF S; END C;",
+        )
+        .unwrap();
+        let schema = Db::new(bytes.clone()).unwrap().schema().unwrap();
+        assert!(!schema.iter().any(|(_, n, ..)| n == "t_s"));
+        assert!(statement(&bytes, "t_s1").contains(",y TEXT(5) NULL\n  ,x TEXT(10) NULL\n  ,t_c_s INTEGER NULL"));
+        assert!(statement(&bytes, "t_s2").contains(",w TEXT(5) NULL\n  ,x TEXT(10) NULL\n  ,t_c_s INTEGER NULL"));
+        // E19: an abstract class that has a structure has one column for each class under it that has a table.
+        let (bytes, _) = import(
+            "STRUCTURE S = x : TEXT*10; END S; CLASS B (ABSTRACT) = s : BAG {0..*} OF S; END B; CLASS D1 EXTENDS B = END D1; CLASS D2 EXTENDS B = END D2;",
+        )
+        .unwrap();
+        let table = statement(&bytes, "t_s");
+        assert!(table.contains(",t_d1_s INTEGER NULL") && table.contains(",t_d2_s INTEGER NULL"), "{table}");
+    }
+
+    #[test]
+    fn ili2db_refuses_a_translation_because_ili2gpkg_writes_the_model_it_translates_too() {
+        let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" TRANSLATION OF O [\"1\"] = TOPIC T = CLASS C = x : TEXT; END C; END T; END M.";
+        let e = import_interlis_ili2db_bytes(EMPTY.as_bytes(), None, &[("m.ili".into(), ili.as_bytes().to_vec())]).err().unwrap();
+        assert!(e.to_string().contains("TRANSLATION OF"), "{e}");
+    }
+
+    #[test]
+    fn ili2db_refuses_the_structures_ili2c_refuses_and_those_it_does_not_write() {
+        for (topic, why) in [
+            ("STRUCTURE S = s : BAG {0..*} OF S; END S; CLASS C = c : BAG {0..*} OF S; END C;", "holds itself"),
+            ("STRUCTURE S = x : TEXT; END S; CLASS C = c : TEXT; END C; ASSOCIATION a = r -- {0..1} S; c -- {0..*} C; END a;", "structure"),
+            ("STRUCTURE S EXTENDS C = x : TEXT; END S; CLASS C = c : TEXT; END C;", "extends the class"),
+            ("CLASS C = c : TEXT; END C; CLASS D EXTENDS S = x : TEXT; END D; STRUCTURE S = y : TEXT; END S;", "extends the structure"),
+            ("STRUCTURE S = T_Seq : TEXT; END S; CLASS C = c : S; END C;", "would be changed"),
+            ("CLASS C = c : BAG {0..*} OF ANYSTRUCTURE; END C;", "not supported yet"),
+            (
+                "STRUCTURE S = x : TEXT; END S; CLASS C = c : S; END C; CLASS D = d : TEXT; END D; \
+              ASSOCIATION a = c -- {0..1} C; d -- {0..*} D; q : S; END a;",
+                "not supported yet",
+            ),
+        ] {
+            let e = import(topic).err().unwrap_or_else(|| panic!("{topic}: accepted")).to_string();
+            assert!(e.contains(why), "{topic}: {e}");
+        }
+    }
+
+    #[test]
     fn ili2db_classifies_forward_declared_abstract_bases_and_validates_associations() {
         let text = |s: &str| Value::Text(s.into());
         // A concrete class declared before its unreferenced abstract base gets its own table.
@@ -1294,7 +1404,6 @@ mod tests {
             "CLASS C = T_Basket : TEXT; END C;",
             "CLASS C (ABSTRACT) = x : TEXT; END C;",
             "BASKET OID AS INTERLIS.UUIDOID; CLASS C = x : TEXT; END C;",
-            "STRUCTURE S = x : TEXT; END S;",
             "DOMAIN D = TEXT*5;",
             "OID AS INTERLIS.UUIDOID; CLASS C = x : TEXT; END C;",
         ] {

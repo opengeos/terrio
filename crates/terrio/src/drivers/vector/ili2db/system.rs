@@ -27,9 +27,10 @@ pub(super) struct ClassTable {
     pub columns: Vec<Column>,
     /// With a `T_Type` column: the tables of the classes that share this one, itself included.
     pub types: Option<Vec<String>>,
-    /// The table of an association, not of a class.
-    pub association: bool,
-    /// The columns that refer to another table: the roles of an association, or the associations embedded in a class.
+    /// `tableKind`: `CLASS`, `ASSOCIATION` or `STRUCTURE`.
+    pub kind: &'static str,
+    /// The columns that refer to another table: the roles of an association, the associations embedded in a class, or the
+    /// attributes that a structure is the type of.
     pub foreign_keys: Vec<ForeignKey>,
     /// The columns, by position, of the constraints that SQLite gives an index to.
     pub autoindexes: Vec<Vec<usize>>,
@@ -206,7 +207,7 @@ pub(super) fn database(source: &Source, classes: Vec<ClassTable>, members: Vec<M
             let list = types.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(",");
             column_props.push(vec![text(table), Value::Null, text("T_Type"), text("ch.ehi.ili2db.types"), text(format!("[{list}]"))]);
         }
-        table_props.push(vec![text(table), text("ch.ehi.ili2db.tableKind"), text(if class.association { "ASSOCIATION" } else { "CLASS" })]);
+        table_props.push(vec![text(table), text("ch.ehi.ili2db.tableKind"), text(class.kind)]);
         if let Some(name) = &class.display_name {
             table_props.push(vec![text(table), text("ch.ehi.ili2db.dispName"), text(name.as_str())]);
         }
