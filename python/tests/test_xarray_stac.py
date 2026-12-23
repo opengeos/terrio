@@ -1841,6 +1841,7 @@ def test_the_window_of_an_overview_is_fetched_ahead_when_it_has_the_room(tmp_pat
             (None, 1.0, True),
             (1, 1 / 16, True),
             (None, 1 / 16, False),
+            (None, 0.6, False),
         ):
             size = SIZE if level is None else -(-SIZE // 4)
             whole = (0, 0, size, size)

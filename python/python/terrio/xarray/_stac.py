@@ -1052,7 +1052,7 @@ def _opened_ahead(
             _, window, level = on_level(raster)
             # No overview near: the read fetches what it needs itself.
             size = np.dtype(raster.dtype).itemsize
-            if not window[2] * window[3] or window[2] * window[3] * size > 2 * nbytes:
+            if not window[2] * window[3] or window[2] * window[3] * size > nbytes:
                 return raster
         raster._prefetch_window(window, level)
         return raster
