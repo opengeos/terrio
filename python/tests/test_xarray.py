@@ -746,6 +746,105 @@ def test_clip_reproject_pad(files):
         xr.DataArray(np.zeros((3, 3)), dims=("y", "x")).terrio.reproject("EPSG:4326")
 
 
+@pytest.mark.parametrize(
+    ("dtype", "expected_nodata"),
+    [
+        ("uint8", 255),
+        ("int8", -128),
+        ("uint16", 65535),
+        ("int16", -32768),
+        ("uint32", 4294967295),
+        ("int32", -2147483648),
+        ("uint64", 18446744073709551615),
+        ("int64", -9223372036854775808),
+    ],
+)
+def test_clip_integer_without_nodata_uses_dtype_default(dtype, expected_nodata):
+    """Clipping an integer array without nodata fills with the dtype default and _FillValue."""
+    import warnings
+
+    top_row = [1, 2]
+    if dtype == "uint64":
+        top_row = [2**53 + 1, 2**53 + 3]
+    elif dtype == "int64":
+        top_row = [-(2**53 + 1), 2**53 + 3]
+    da = xr.DataArray(
+        np.array([top_row, [3, 4]], dtype=dtype),
+        dims=("y", "x"),
+        coords={"x": [0.5, 1.5], "y": [1.5, 0.5]},
+    ).terrio.write_crs("EPSG:4326")
+    geometries = [
+        {
+            "type": "Polygon",
+            "coordinates": [[[0, 1], [0, 2], [2, 2], [2, 1], [0, 1]]],
+        }
+    ]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        clipped = da.terrio.clip(geometries, drop=False)
+    assert clipped.dtype == np.dtype(dtype)
+    assert clipped.terrio.nodata == expected_nodata
+    assert clipped.attrs["_FillValue"] == expected_nodata
+    expected = np.full((2, 2), expected_nodata, dtype=dtype)
+    expected[0, :] = top_row
+    np.testing.assert_array_equal(clipped.values, expected)
+
+    # Inverted clip and drop=True also fill with the dtype default and write _FillValue.
+    inverted = da.terrio.clip(geometries, invert=True, drop=False)
+    assert inverted.dtype == np.dtype(dtype)
+    assert inverted.terrio.nodata == expected_nodata
+    expected_inv = np.full((2, 2), expected_nodata, dtype=dtype)
+    expected_inv[1, :] = [3, 4]
+    np.testing.assert_array_equal(inverted.values, expected_inv)
+
+    dropped = da.terrio.clip(geometries, drop=True)
+    assert dropped.dtype == np.dtype(dtype)
+    assert dropped.terrio.nodata == expected_nodata
+    np.testing.assert_array_equal(dropped.values, np.array([top_row], dtype=dtype))
+
+
+def test_clip_integer_without_nodata_dask_and_explicit_nodata():
+    """Chunked integer clip without nodata stays lazy; explicit nodata is preserved."""
+    pytest.importorskip("dask")
+    geometries = [
+        {
+            "type": "Polygon",
+            "coordinates": [[[0, 1], [0, 2], [2, 2], [2, 1], [0, 1]]],
+        }
+    ]
+    da = (
+        xr.DataArray(
+            np.array([[1, 2], [3, 4]], dtype="uint16"),
+            dims=("y", "x"),
+            coords={"x": [0.5, 1.5], "y": [1.5, 0.5]},
+        )
+        .chunk({"y": 1, "x": 1})
+        .terrio.write_crs("EPSG:4326")
+    )
+    clipped = da.terrio.clip(geometries, drop=False)
+    assert clipped.chunks is not None
+    assert clipped.dtype == np.dtype("uint16")
+    assert clipped.terrio.nodata == 65535
+    np.testing.assert_array_equal(
+        clipped.compute().values, np.array([[1, 2], [65535, 65535]], dtype="uint16")
+    )
+
+    with_nodata = (
+        xr.DataArray(
+            np.array([[1, 2], [3, 4]], dtype="uint16"),
+            dims=("y", "x"),
+            coords={"x": [0.5, 1.5], "y": [1.5, 0.5]},
+        )
+        .terrio.write_crs("EPSG:4326")
+        .terrio.write_nodata(0)
+    )
+    clipped_explicit = with_nodata.terrio.clip(geometries, drop=False)
+    assert clipped_explicit.terrio.nodata == 0
+    np.testing.assert_array_equal(
+        clipped_explicit.values, np.array([[1, 2], [0, 0]], dtype="uint16")
+    )
+
+
 def test_south_up_reproject_and_write(tmp_path):
     data = np.arange(12, dtype="float32").reshape(3, 4)
     da = xr.DataArray(
