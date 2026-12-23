@@ -2486,8 +2486,9 @@ first band is zero at holes and nonzero at donor pixels; without `--mask`, the s
 internal/sidecar validity mask is used, otherwise its nodata value. Mask dimensions must
 match the input; mask georeferencing is ignored. `--max-distance` is in pixels (100 by
 default, 0 for unlimited search). `--smoothing-iterations` applies 3×3 mean-filter passes
-only to filled pixels, leaving the first/last rows unchanged as GDAL does. Inputs are
-processed in memory; interpolation uses Float32 samples, including for Float64 rasters.
+only to filled pixels, leaving the first/last rows unchanged as GDAL does. Only the selected
+band is read into memory and filled in place; interpolation uses Float32 samples, including
+for Float64 rasters.
 For nearest interpolation, GDAL's search fringe can write zero where the closest
 quadrant candidate is less than one pixel beyond the distance limit; Terrio follows
 that behavior. Complex bands are unsupported. Standard raster output

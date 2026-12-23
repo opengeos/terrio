@@ -70,6 +70,21 @@ pub fn raster_mask(mask: &RasterDataset, width: usize, height: usize) -> Result<
     Ok(super::proximity::read_ints(mask, 1, crate::raster::DataType::U8).into_iter().map(|v| v as u8).collect())
 }
 
+/// Converts band 1 of a lazy validity-mask raster to bytes without reading extra bands.
+/// Rejects a different size. The georeferencing is deliberately ignored.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidArgument`] if the mask is complex, has zero bands, or differs in
+/// dimensions from `width` × `height`, or propagates read errors from `mask`.
+pub fn raster_mask_lazy(mask: &mut crate::LazyRaster, width: usize, height: usize) -> Result<Vec<u8>> {
+    if mask.is_complex() || mask.band_count() == 0 || (mask.width(), mask.height()) != (width, height) {
+        return Err(Error::InvalidArgument("the mask must be a real raster of the input's size".into()));
+    }
+    let ds = mask.read_window(crate::Window::full(width, height), &crate::WindowOptions { bands: vec![1], overview: None })?;
+    raster_mask(&ds, width, height)
+}
+
 /// Which pixels of a band (from 1) are valid: those that are not zero in `mask`, or else not nodata.
 pub(super) fn valid_pixels(ds: &RasterDataset, band: usize, mask: Option<&[u8]>) -> Vec<bool> {
     let r = &ds.raster;
@@ -136,6 +151,25 @@ pub(super) fn single_band(ds: &RasterDataset, band: usize, data: RasterData, cla
     Ok(out)
 }
 
+fn check_options(complex: bool, cols: usize, rows: usize, bands: usize, o: &FillNodataOptions<'_>) -> Result<()> {
+    if complex {
+        return Err(Error::Unsupported("fill nodata requires real-valued bands".into()));
+    }
+    if o.band == 0 || o.band > bands || cols == 0 || rows == 0 {
+        return Err(Error::InvalidArgument("fill nodata needs a nonempty raster and an existing band (from 1)".into()));
+    }
+    if !o.max_distance.is_finite() || o.max_distance < 0.0 {
+        return Err(Error::InvalidArgument("maximum search distance must be finite and nonnegative".into()));
+    }
+    if o.mask.is_some_and(|m| m.len() != cols * rows) {
+        return Err(Error::InvalidArgument("the mask's size differs from the raster's".into()));
+    }
+    if rows > u32::MAX as usize {
+        return Err(Error::Unsupported("fill nodata supports up to 4294967295 rows".into()));
+    }
+    Ok(())
+}
+
 /// Fills holes in one band using GDAL's four-quadrant search. Returns a single-band
 /// raster with the source's type, nodata and georeferencing, and what describes the band
 /// (description, unit, scale, offset, color table...), as `gdal raster fill-nodata` gives
@@ -155,46 +189,94 @@ pub fn fill_nodata(ds: &RasterDataset, o: &FillNodataOptions<'_>) -> Result<Rast
     fill_nodata_in_bands(ds, o, None)
 }
 
+/// Fills holes in one band of `ds` in place using GDAL's four-quadrant search, leaving all other
+/// bands untouched and clearing stale `STATISTICS_*` items from the modified band.
+///
+/// # Errors
+///
+/// Returns an error if `ds` is complex, `o.band` is out of range, dimensions are empty or exceed
+/// `u32::MAX` rows, `o.max_distance` is negative or non-finite, or `o.mask` length differs from
+/// `cols * rows`.
+///
+/// # Examples
+///
+/// ```no_run
+/// use terrio::ops::fill_nodata::{fill_nodata_in_place, FillNodataOptions};
+/// let mut ds = terrio::open_raster("dem.tif")?;
+/// fill_nodata_in_place(&mut ds, &FillNodataOptions::default())?;
+/// terrio::write_raster_dataset(&ds, "filled.tif", &Default::default())?;
+/// # Ok::<(), terrio::Error>(())
+/// ```
+pub fn fill_nodata_in_place(ds: &mut RasterDataset, o: &FillNodataOptions<'_>) -> Result<()> {
+    fill_nodata_in_place_bands(ds, o, None)
+}
+
+/// Reads only `o.band` from `src` and fills its holes in place, returning the single-band result.
+///
+/// Uses `o.mask` when provided, otherwise `src`'s per-dataset validity mask if present, otherwise
+/// `o.band`'s nodata value.
+///
+/// # Errors
+///
+/// Propagates validation errors from [`fill_nodata_in_place`] as well as I/O errors from reading
+/// `src` or its validity mask.
+pub fn fill_nodata_lazy(src: &mut crate::LazyRaster, o: &FillNodataOptions<'_>) -> Result<RasterDataset> {
+    let (w, h) = (src.width(), src.height());
+    check_options(src.is_complex(), w, h, src.band_count(), o)?;
+    let window = crate::Window::full(w, h);
+    let src_mask = if o.mask.is_none() { src.read_mask(window, None)? } else { None };
+    let mask = o.mask.or(src_mask.as_deref());
+    let header = src.whole_read_header();
+    let data = src.read_window_samples(window, &crate::WindowOptions { bands: vec![o.band], overview: None })?;
+    let mut out = single_band(&header, o.band, data, true)?;
+    fill_nodata_in_place(&mut out, &FillNodataOptions { band: 1, mask, ..*o })?;
+    Ok(out)
+}
+
 /// [`fill_nodata`], searching bands of `rows` rows in parallel (by default about 16 bands per
 /// thread, at most one per 8 rows, or one band when the raster has fewer than 8 rows).
 fn fill_nodata_in_bands(ds: &RasterDataset, o: &FillNodataOptions<'_>, rows: Option<usize>) -> Result<RasterDataset> {
     let r = &ds.raster;
-    let (w, h) = (r.cols, r.rows);
-    if ds.complex {
-        return Err(Error::Unsupported("fill nodata requires real-valued bands".into()));
-    }
-    if o.band == 0 || o.band > r.bands || w == 0 || h == 0 {
-        return Err(Error::InvalidArgument("fill nodata needs a nonempty raster and an existing band (from 1)".into()));
-    }
-    if !o.max_distance.is_finite() || o.max_distance < 0.0 {
-        return Err(Error::InvalidArgument("maximum search distance must be finite and nonnegative".into()));
-    }
-    if o.mask.is_some_and(|m| m.len() != w * h) {
-        return Err(Error::InvalidArgument("the mask's size differs from the raster's".into()));
-    }
-    let n = w * h;
+    check_options(ds.complex, r.cols, r.rows, r.bands, o)?;
+    let n = r.cols * r.rows;
     let start = (o.band - 1) * n;
-    let view = super::BandView::of(r, o.band - 1);
-    let band_nodata = ds.band_nodata(o.band);
-    let mut valid = valid_pixels(ds, o.band, o.mask);
     // Copy only the selected band, rather than cloning every input band and
     // immediately discarding the others (important for large multispectral inputs).
     let mut out = single_band(ds, o.band, crate::pixel::map_data!(&r.data, v => v[start..start + n].to_vec()), true)?;
-    if valid.iter().all(|v| *v) || valid.iter().all(|v| !*v) {
-        return Ok(out);
+    fill_nodata_in_place_bands(&mut out, &FillNodataOptions { band: 1, ..*o }, rows)?;
+    Ok(out)
+}
+
+/// [`fill_nodata_in_place`], searching bands of `rows` rows in parallel.
+fn fill_nodata_in_place_bands(ds: &mut RasterDataset, o: &FillNodataOptions<'_>, rows: Option<usize>) -> Result<()> {
+    let (w, h) = (ds.raster.cols, ds.raster.rows);
+    check_options(ds.complex, w, h, ds.raster.bands, o)?;
+    if let Some(m) = ds.band_metadata.get_mut(o.band - 1) {
+        m.items.retain(|(key, _)| !key.starts_with("STATISTICS_"));
     }
-    let original = valid.clone();
-    // The band as Float32, as GDAL searches and smooths it. `samples` keeps the donors' values
-    // while the search writes `values`.
-    let mut samples = vec![0.0f32; n];
-    let sample_chunk = crate::par::chunk_len(n, 1 << 16);
-    crate::par::chunks_mut(&mut samples, sample_chunk, |i, dst| {
-        let base = i * sample_chunk;
-        for (k, slot) in dst.iter_mut().enumerate() {
-            *slot = view.get(base + k) as f32;
-        }
-    });
-    let mut values = samples.clone();
+    let original = valid_pixels(ds, o.band, o.mask);
+    if original.iter().all(|v| *v) || original.iter().all(|v| !*v) {
+        return Ok(());
+    }
+    let n = w * h;
+    let start = (o.band - 1) * n;
+    let dt = ds.raster.data_type;
+    let band_nodata = ds.band_nodata(o.band);
+    let view = super::BandView::of(&ds.raster, o.band - 1);
+    // The band as Float32, as GDAL smooths it. When smoothing is disabled, `values` is only
+    // read at `filled[p]` slots written by `Search::fill_rows`, so pre-populating donor values
+    // and keeping `valid` can be skipped.
+    let mut values = vec![0.0f32; n];
+    if o.smoothing_iterations > 0 {
+        let sample_chunk = crate::par::chunk_len(n, 1 << 16);
+        crate::par::chunks_mut(&mut values, sample_chunk, |i, dst| {
+            let base = i * sample_chunk;
+            for (k, slot) in dst.iter_mut().enumerate() {
+                *slot = view.get(base + k) as f32;
+            }
+        });
+    }
+    let mut valid = (o.smoothing_iterations > 0).then(|| original.clone());
     let max = if o.max_distance == 0.0 { w.max(h) as f64 + 1.0 } else { o.max_distance };
     // A donor beyond the image diagonal can never improve a result. Bounding the
     // scan also avoids converting an unbounded user distance to an integer.
@@ -216,9 +298,6 @@ fn fill_nodata_in_bands(ds: &RasterDataset, o: &FillNodataOptions<'_>, rows: Opt
     // per column, from a scan of each band of rows starting from the nearest donors above it.
     // Values always come from original donors: interpolated pixels must not propagate into the
     // second scan.
-    if h > u32::MAX as usize {
-        return Err(Error::Unsupported("fill nodata supports up to 4294967295 rows".into()));
-    }
     let mut last = vec![NONE; w];
     let mut above = Vec::with_capacity(h.div_ceil(rows));
     for y in 0..h {
@@ -259,73 +338,74 @@ fn fill_nodata_in_bands(ds: &RasterDataset, o: &FillNodataOptions<'_>, rows: Opt
     }
     drop(last);
     starts.reverse();
-    let bands: Vec<_> = values
-        .chunks_mut(rows * w)
-        .zip(valid.chunks_mut(rows * w))
-        .zip(filled.chunks_mut(rows * w))
-        .zip(starts)
-        .map(|(((v, a), f), below)| (v, a, f, below))
-        .collect();
-    let search = Search {
-        w,
-        max,
-        limit,
-        interpolation: o.interpolation,
-        data_type: r.data_type,
-        band: &samples,
-        original: &original,
-        top: &top,
-        height: h,
+    let bands: Vec<_> = match valid.as_deref_mut() {
+        Some(valid_slice) => values
+            .chunks_mut(rows * w)
+            .zip(valid_slice.chunks_mut(rows * w))
+            .zip(filled.chunks_mut(rows * w))
+            .zip(starts)
+            .map(|(((v, a), f), below)| (v, Some(a), f, below))
+            .collect(),
+        None => {
+            values.chunks_mut(rows * w).zip(filled.chunks_mut(rows * w)).zip(starts).map(|((v, f), below)| (v, None, f, below)).collect()
+        }
     };
+    let search =
+        Search { w, max, limit, interpolation: o.interpolation, data_type: dt, band: view, original: &original, top: &top, height: h };
     crate::par::for_each_owned_coarse(bands, |i, (values, valid, filled, below)| {
         search.fill_rows(i * rows, below, values, valid, filled);
     });
+    // Free search index buffers before optional smoothing clones `values`.
+    drop(top);
+    drop(original);
     // An implicit nodata mask is recomputed from the interpolated band by GDAL.
     // An explicit mask instead keeps the donor flags set by the search (notably
     // for zero values in nearest interpolation's search fringe).
-    if o.mask.is_none() {
-        match band_nodata {
-            Some(nd) => {
-                let chunk = crate::par::chunk_len(n, 1 << 16);
-                crate::par::chunks_mut(&mut valid, chunk, |i, dst| {
-                    let base = i * chunk;
-                    for (k, slot) in dst.iter_mut().enumerate() {
-                        *slot = super::gdal_nodata_valid(values[base + k] as f64, nd, r.data_type);
-                    }
-                });
-            }
-            None => valid.fill(true),
-        }
-    }
-    for _ in 0..o.smoothing_iterations {
-        let mut next = values.clone();
-        crate::par::chunks_mut_coarse(&mut next, rows * w, |i, next| {
-            for (k, next) in next.chunks_mut(w).enumerate() {
-                let y = i * rows + k;
-                if y == 0 || y + 1 >= h {
-                    continue;
+    if let Some(mut valid) = valid {
+        if o.mask.is_none() {
+            match band_nodata {
+                Some(nd) => {
+                    let chunk = crate::par::chunk_len(n, 1 << 16);
+                    crate::par::chunks_mut(&mut valid, chunk, |i, dst| {
+                        let base = i * chunk;
+                        for (k, slot) in dst.iter_mut().enumerate() {
+                            *slot = super::gdal_nodata_valid(values[base + k] as f64, nd, dt);
+                        }
+                    });
                 }
-                for (x, next) in next.iter_mut().enumerate() {
-                    let p = y * w + x;
-                    if !filled[p] {
+                None => valid.fill(true),
+            }
+        }
+        for _ in 0..o.smoothing_iterations {
+            let mut next = values.clone();
+            crate::par::chunks_mut_coarse(&mut next, rows * w, |i, next| {
+                for (k, next) in next.chunks_mut(w).enumerate() {
+                    let y = i * rows + k;
+                    if y == 0 || y + 1 >= h {
                         continue;
                     }
-                    let (mut sum, mut count) = (0f32, 0f32);
-                    for cy in y - 1..=y + 1 {
-                        for cx in x.saturating_sub(1)..=x.saturating_add(1).min(w - 1) {
-                            if valid[cy * w + cx] {
-                                sum += values[cy * w + cx];
-                                count += 1.0;
+                    for (x, next) in next.iter_mut().enumerate() {
+                        let p = y * w + x;
+                        if !filled[p] {
+                            continue;
+                        }
+                        let (mut sum, mut count) = (0f32, 0f32);
+                        for cy in y - 1..=y + 1 {
+                            for cx in x.saturating_sub(1)..=x.saturating_add(1).min(w - 1) {
+                                if valid[cy * w + cx] {
+                                    sum += values[cy * w + cx];
+                                    count += 1.0;
+                                }
                             }
                         }
-                    }
-                    if count > 0.0 {
-                        *next = sum / count;
+                        if count > 0.0 {
+                            *next = sum / count;
+                        }
                     }
                 }
-            }
-        });
-        values = next;
+            });
+            values = next;
+        }
     }
     // The filled pixels, in the band's type (`convert_value` rounds and saturates integers).
     fn write<T: crate::pixel::Pixel + Send>(out: &mut [T], values: &[f32], filled: &[bool], dt: crate::raster::DataType) {
@@ -339,8 +419,8 @@ fn fill_nodata_in_bands(ds: &RasterDataset, o: &FillNodataOptions<'_>, rows: Opt
             }
         });
     }
-    crate::pixel::with_data!(&mut out.raster.data, v => write(v, &values, &filled, r.data_type));
-    Ok(out)
+    crate::pixel::with_data!(&mut ds.raster.data, v => write(&mut v[start..start + n], &values, &filled, dt));
+    Ok(())
 }
 
 /// Sentinel row index meaning no donor has been found in a column yet.
@@ -353,8 +433,8 @@ struct Search<'a> {
     limit: usize,
     interpolation: Interpolation,
     data_type: crate::raster::DataType,
-    /// The band's values as Float32.
-    band: &'a [f32],
+    /// The band's original donor values.
+    band: super::BandView<'a>,
     original: &'a [bool],
     top: &'a [u32],
     /// The raster's height.
@@ -364,7 +444,7 @@ struct Search<'a> {
 impl Search<'_> {
     /// Fills the rows from `y0` of `values`, `valid` and `filled` (whole rows), from the last up.
     /// `below` holds, for each column, the row of the nearest original donor below the band.
-    fn fill_rows(&self, y0: usize, mut below: Vec<u32>, values: &mut [f32], valid: &mut [bool], filled: &mut [bool]) {
+    fn fill_rows(&self, y0: usize, mut below: Vec<u32>, values: &mut [f32], mut valid: Option<&mut [bool]>, filled: &mut [bool]) {
         let Self { w, max, limit, interpolation, data_type, band, original, top, height } = *self;
         let (off, end) = (y0 * w, y0 + values.len() / w);
         for y in (y0..end).rev() {
@@ -392,7 +472,7 @@ impl Search<'_> {
                         let sq = dx * dx + dy * dy;
                         if sq < distances[q] * distances[q] {
                             distances[q] = sq.sqrt();
-                            samples[q] = band[cy * w + cx];
+                            samples[q] = band.get(cy * w + cx) as f32;
                         }
                     }
                     if step != 0 && step & 3 == 0 {
@@ -437,7 +517,9 @@ impl Search<'_> {
                 if let Some(value) = result {
                     // GDAL stores the interpolation into the destination type before smoothing.
                     values[p - off] = super::convert_value(value as f64, data_type) as f32;
-                    valid[p - off] = accepted;
+                    if let Some(valid) = valid.as_deref_mut() {
+                        valid[p - off] = accepted;
+                    }
                     filled[p - off] = true;
                 }
             }
@@ -775,5 +857,113 @@ mod tests {
         assert!(fill_nodata(&ds, &FillNodataOptions { band: 0, ..Default::default() }).is_err());
         assert!(fill_nodata(&ds, &FillNodataOptions { mask: Some(&[]), ..Default::default() }).is_err());
         assert!(Interpolation::parse("cubic").is_err());
+    }
+
+    #[test]
+    fn fill_nodata_in_place_matches_fill_nodata_on_single_and_multiband() {
+        let config = crate::RasterConfig { cols: 4, rows: 3, bands: 3, data_type: DataType::F32, nodata: -9999.0, ..Default::default() };
+        let b1 = vec![10.0; 12];
+        let b2 = vec![1.0, -9999.0, 3.0, 4.0, 5.0, -9999.0, 7.0, 8.0, 9.0, 10.0, -9999.0, 12.0];
+        let b3 = vec![20.0; 12];
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&b1);
+        raw.extend_from_slice(&b2);
+        raw.extend_from_slice(&b3);
+        let mut ds = RasterDataset::new(crate::Raster::from_data(config, raw).unwrap(), true);
+        ds.band_metadata = vec![
+            crate::BandMetadata { items: vec![("STATISTICS_MEAN".into(), "10".into())], ..Default::default() },
+            crate::BandMetadata {
+                description: Some("b2".into()),
+                items: vec![("STATISTICS_MEAN".into(), "6".into()), ("KEEP".into(), "yes".into())],
+                ..Default::default()
+            },
+            crate::BandMetadata::default(),
+        ];
+
+        for (interpolation, smoothing_iterations) in [(Interpolation::InverseDistance, 0), (Interpolation::Nearest, 2)] {
+            let opts = FillNodataOptions { band: 2, max_distance: 4.0, interpolation, smoothing_iterations, ..Default::default() };
+            let expected = fill_nodata(&ds, &opts).unwrap();
+            let mut in_place = ds.clone();
+            fill_nodata_in_place(&mut in_place, &opts).unwrap();
+
+            assert_eq!(super::super::band_f64(&in_place.raster, 0), b1);
+            assert_eq!(super::super::band_f64(&in_place.raster, 2), b3);
+            assert_eq!(
+                super::super::band_f64(&in_place.raster, 1).iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                super::super::band_f64(&expected.raster, 0).iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+            assert_eq!(in_place.band_metadata[1].items, vec![("KEEP".into(), "yes".into())]);
+            assert_eq!(in_place.band_metadata[0].items, vec![("STATISTICS_MEAN".into(), "10".into())]);
+        }
+    }
+
+    #[test]
+    fn fill_nodata_lazy_reads_only_target_band_and_matches_eager() {
+        let dir = std::env::temp_dir().join(format!("terrio-fill-nodata-lazy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("multi.tif");
+        let mask_path = dir.join("mask.tif");
+
+        let config = crate::RasterConfig {
+            cols: 5,
+            rows: 4,
+            bands: 2,
+            data_type: DataType::U8,
+            nodata: 0.0,
+            crs: crate::ops::SpatialRef::from_epsg(4326).unwrap().to_crs_info(),
+            metadata: vec![("SOURCE_TAG".into(), "sensor".into()), ("AREA_OR_POINT".into(), "Point".into())],
+            ..Default::default()
+        };
+        let b1 = vec![99.0; 20];
+        let b2 = vec![
+            10.0, 0.0, 30.0, 40.0, 50.0, //
+            20.0, 0.0, 0.0, 60.0, 70.0, //
+            30.0, 40.0, 50.0, 0.0, 80.0, //
+            40.0, 50.0, 60.0, 70.0, 90.0,
+        ];
+        let mut raw = b1;
+        raw.extend_from_slice(&b2);
+        let mut ds = RasterDataset::new(crate::Raster::from_data(config, raw).unwrap(), true);
+        ds.set_geo_transform([10.0, 2.0, 0.5, 50.0, -0.5, -2.0]);
+        ds.band_metadata = vec![
+            crate::BandMetadata::default(),
+            crate::BandMetadata {
+                description: Some("target".into()),
+                unit: Some("m".into()),
+                scale: Some(0.5),
+                offset: Some(1.0),
+                color_table: vec![[1, 2, 3, 255], [4, 5, 6, 255]],
+                items: vec![("BAND_TAG".into(), "b2".into())],
+                ..Default::default()
+            },
+        ];
+        crate::write_raster_dataset(&ds, src_path.to_str().unwrap(), &Default::default()).unwrap();
+
+        let mask_cfg = crate::RasterConfig { cols: 5, rows: 4, bands: 2, data_type: DataType::U8, nodata: 0.0, ..Default::default() };
+        let mut mask_vals = vec![1.0; 20];
+        mask_vals[1] = 0.0;
+        mask_vals[6] = 0.0;
+        mask_vals.extend(vec![0.0; 20]);
+        let mask_ds = RasterDataset::new(crate::Raster::from_data(mask_cfg, mask_vals).unwrap(), false);
+        crate::write_raster_dataset(&mask_ds, mask_path.to_str().unwrap(), &Default::default()).unwrap();
+
+        let eager_src = crate::open_raster(src_path.to_str().unwrap()).unwrap();
+        let eager_mask = raster_mask(&crate::open_raster(mask_path.to_str().unwrap()).unwrap(), 5, 4).unwrap();
+        let lazy_mask = raster_mask_lazy(&mut crate::open_raster_lazy(mask_path.to_str().unwrap()).unwrap(), 5, 4).unwrap();
+        assert_eq!(lazy_mask, eager_mask);
+
+        for mask_opt in [None, Some(lazy_mask.as_slice())] {
+            let opts = FillNodataOptions { band: 2, mask: mask_opt, smoothing_iterations: 1, ..Default::default() };
+            let eager = fill_nodata(&eager_src, &opts).unwrap();
+            let lazy = fill_nodata_lazy(&mut crate::open_raster_lazy(src_path.to_str().unwrap()).unwrap(), &opts).unwrap();
+            assert_eq!(lazy.raster.data.to_f64_vec(), eager.raster.data.to_f64_vec());
+            assert_eq!(lazy.raster.metadata, eager.raster.metadata);
+            assert_eq!(lazy.affine, eager.affine);
+            assert_eq!(lazy.band_nodata, eager.band_nodata);
+            assert_eq!(lazy.band_metadata, eager.band_metadata);
+            assert_eq!(lazy.color_table, eager.color_table);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

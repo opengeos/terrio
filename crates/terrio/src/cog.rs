@@ -2488,6 +2488,25 @@ impl LazyRaster {
         ds
     }
 
+    /// Header metadata matching [`Self::read`] without allocating pixel buffers.
+    pub(crate) fn whole_read_header(&self) -> RasterDataset {
+        let mut ds = self.header();
+        match &self.inner {
+            Inner::Tiff(_) => {}
+            Inner::Source(header, source) => {
+                if !source.whole_read_keeps_metadata() && !matches!(header.driver, RasterDriver::GTiff | RasterDriver::Cog) {
+                    ds.raster.metadata.retain(|(k, _)| k == "AREA_OR_POINT");
+                }
+                ds.geolocation = None;
+            }
+            Inner::Memory(_) => {
+                ds.raster.metadata.retain(|(k, _)| k == "AREA_OR_POINT");
+                ds.geolocation = None;
+            }
+        }
+        ds
+    }
+
     /// Reads the whole full-resolution image. An image that the process cannot hold (more than
     /// [`crate::usable_memory`]) is refused with [`Error::ResourceLimit`] before it is allocated,
     /// as any of its windows is.
