@@ -124,17 +124,15 @@ pub fn quiet_write<T>(output: &str, f: impl FnOnce() -> T) -> T {
     if writes_stdout(output) { f() } else { quiet(f) }
 }
 
-/// Refuses an argument naming standard output when that is a file with content (`>> file`): the
-/// writers start an output from its beginning, so the content would be lost.
+/// Refuses an argument naming standard output (see [`writes_stdout`]) when that is a file with
+/// content (`>> file`): the writers start an output from its beginning, so the content would be lost.
 pub fn check_stdout_is_new(args: &[std::ffi::OsString]) -> terrio::Result<()> {
-    let names = ["/dev/stdout", "/dev/fd/1", "/proc/self/fd/1", "/proc/thread-self/fd/1"];
-    let named = args.iter().find(|a| names.iter().any(|n| *a == n));
-    match named {
-        Some(path) if std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0) => Err(terrio::Error::InvalidArgument(format!(
-            "'{}' is a file that has content, which would be replaced: redirect to a new file, or append with `| cat >>`",
-            path.to_string_lossy()
+    let has_content = |path: &&str| std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0);
+    match args.iter().filter_map(|a| a.to_str()).find(|a| writes_stdout(a) && has_content(a)) {
+        Some(path) => Err(terrio::Error::InvalidArgument(format!(
+            "'{path}' is a file that has content, which would be replaced: redirect to a new file, or append with `| cat >>`"
         ))),
-        _ => Ok(()),
+        None => Ok(()),
     }
 }
 

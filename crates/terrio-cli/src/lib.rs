@@ -559,10 +559,7 @@ fn run_on_this_thread(args: Vec<OsString>, terrio: Option<Vec<OsString>>, on_thr
         }
         return 0;
     }
-    if let Err(error) = cmd::check_stdout_is_new(&args) {
-        eprintln!("terrio: {error}");
-        return 1;
-    }
+    let stdout_is_new = cmd::check_stdout_is_new(args.get(1..).unwrap_or_default());
     let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
         Err(e) => {
@@ -571,6 +568,10 @@ fn run_on_this_thread(args: Vec<OsString>, terrio: Option<Vec<OsString>>, on_thr
             return e.exit_code();
         }
     };
+    if let Err(error) = stdout_is_new {
+        eprintln!("terrio: {error}");
+        return 1;
+    }
     if cli._json_usage {
         eprintln!("JSON usage is not available for this command");
         return 2;
