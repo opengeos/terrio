@@ -532,7 +532,7 @@ impl FeatureReader {
         }
         let mut first =
             self.reopen().ok_or_else(|| Error::Unsupported("the vector stream cannot be reopened to compute its extent".into()))??;
-        let _ = first.narrow(&[]);
+        first.narrow(&[])?;
         let mut extent = None;
         while let Some(c) = first.read_chunk(batch.max(1))? {
             let boxes = c.features.iter().filter_map(|f| f.geometry.as_ref()?.bbox()).map(|b| (b.min_x, b.min_y, b.max_x, b.max_y));
@@ -774,7 +774,7 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
             geoparquet::open_remote(&path_owned, bbox, batch)?
                 .ok_or_else(|| Error::InvalidData("remote GeoParquet source is no longer available".into()))
         });
-        return Ok(vec![FeatureReader::new(layer, Box::new(ParquetSource { stream: s, reopen })).with_range(options)]);
+        return Ok(vec![FeatureReader::new(layer, Box::new(ParquetSource::new(s, reopen))).with_range(options)]);
     }
     // A remote GeoPackage (named so by its URL's file name, a query string aside) is read in
     // place, its pages by range requests.
@@ -852,7 +852,7 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
             let reopen: ReopenParquet = std::sync::Arc::new(move || {
                 geoparquet::ParquetStream::open(|| geoparquet::open_file(&path_owned), &stem_owned, None, bbox, batch, None, None)
             });
-            (s.layer.clone(), Box::new(ParquetSource { stream: s, reopen }))
+            (s.layer.clone(), Box::new(ParquetSource::new(s, reopen)))
         }
         d => return Err(Error::Unsupported(format!("the {} driver is not read as a stream", d.name()))),
     };
@@ -2353,6 +2353,16 @@ fn file_names_stac_member(path: &std::path::Path) -> Result<bool> {
 struct ParquetSource {
     stream: geoparquet::ParquetStream,
     reopen: ReopenParquet,
+    keep: Option<Vec<usize>>,
+    skip_geometry: bool,
+    filtered: bool,
+}
+
+#[cfg(feature = "parquet")]
+impl ParquetSource {
+    fn new(stream: geoparquet::ParquetStream, reopen: ReopenParquet) -> Self {
+        Self { stream, reopen, keep: None, skip_geometry: false, filtered: false }
+    }
 }
 
 #[cfg(feature = "parquet")]
@@ -2362,23 +2372,44 @@ impl FeatureSource for ParquetSource {
     }
 
     fn reopen(&self) -> Option<Result<Box<dyn FeatureSource>>> {
-        let reopen = self.reopen.clone();
-        Some((reopen)().map(|stream| Box::new(ParquetSource { stream, reopen }) as Box<dyn FeatureSource>))
+        if self.filtered {
+            return None;
+        }
+        let (reopen, keep, skip_geometry) = (self.reopen.clone(), self.keep.clone(), self.skip_geometry);
+        Some((reopen)().and_then(|mut stream| {
+            if let Some(keep) = &keep {
+                stream.select_columns(keep)?;
+            }
+            if skip_geometry {
+                stream.skip_geometry()?;
+            }
+            Ok(Box::new(ParquetSource { stream, reopen, keep, skip_geometry, filtered: false }) as Box<dyn FeatureSource>)
+        }))
     }
 
     fn filter_attributes(&mut self, expression: &crate::ops::sql::Expression) -> Result<()> {
-        self.stream.filter_attributes(expression)
+        self.stream.filter_attributes(expression)?;
+        self.filtered = true;
+        Ok(())
     }
     fn next_batch(&mut self) -> Result<Option<Vec<Feature>>> {
         self.stream.next_batch()
     }
 
     fn select_columns(&mut self, keep: &[usize]) -> Result<bool> {
-        self.stream.select_columns(keep)
+        if !self.stream.select_columns(keep)? {
+            return Ok(false);
+        }
+        self.keep = Some(keep.iter().map(|&i| self.keep.as_ref().map_or(i, |kept| kept[i])).collect());
+        Ok(true)
     }
 
     fn skip_geometry(&mut self) -> Result<bool> {
-        self.stream.skip_geometry()
+        if !self.stream.skip_geometry()? {
+            return Ok(false);
+        }
+        self.skip_geometry = true;
+        Ok(true)
     }
 }
 
@@ -2436,6 +2467,9 @@ impl FeatureSource for GpkgSource {
     }
 
     fn reopen(&self) -> Option<Result<Box<dyn FeatureSource>>> {
+        if self.filter.is_some() {
+            return None;
+        }
         Some((self.reopen)())
     }
 
