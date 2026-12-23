@@ -17,7 +17,7 @@ test_that("tr_clip() of a raster to a vector in another CRS covers the transform
   # GDAL 3.13.3: gdal raster clip --like poly.geojson --only-bbox
   # (1200x600 EPSG:32613 raster at 100 m): 342x390, origin (500000, 4466700).
   expect_identical(dim(out)[1:2], c(390L, 342L))
-  expect_equal(unname(tr_bounds(out)), c(500000, 4427700, 534200, 4466700), tolerance = 1e-9)
+  expect_equal(as.numeric(tr_bounds(out)), c(500000, 4427700, 534200, 4466700), tolerance = 1e-9)
   # Values and nodata are those of the source window: rows 134-523, columns 601-942.
   expect_equal(as.matrix(out), as.matrix(r)[134:523, 601:942], ignore_attr = TRUE)
   expect_identical(tr_info(out)$bands$nodata, -9999)
@@ -29,7 +29,7 @@ test_that("tr_clip() of a raster to a vector in the same CRS snaps to whole pixe
                     crs = "EPSG:32613")
   out <- tr_clip(r, poly)
   expect_identical(dim(out)[1:2], c(100L, 100L))
-  expect_equal(unname(tr_bounds(out)), c(500000, 4450000, 510000, 4460000), tolerance = 1e-9)
+  expect_equal(as.numeric(tr_bounds(out)), c(500000, 4450000, 510000, 4460000), tolerance = 1e-9)
 })
 
 test_that("tr_clip() to a vector partly beyond the raster CRS's domain covers the part that transforms", {
@@ -44,7 +44,7 @@ test_that("tr_clip() to a vector partly beyond the raster CRS's domain covers th
   # GDAL 3.13.3 gdal raster clip --like --only-bbox: 32x53, origin (4750000, 3200000); its
   # TransformBounds ignores the samples that do not transform.
   expect_identical(dim(out)[1:2], c(53L, 32L))
-  expect_equal(unname(tr_bounds(out)), c(4750000, 550000, 6350000, 3200000), tolerance = 1e-9)
+  expect_equal(as.numeric(tr_bounds(out)), c(4750000, 550000, 6350000, 3200000), tolerance = 1e-9)
 })
 
 test_that("tr_clip(snap = ) supports 'out', 'in', and 'near' on extents and raster templates", {

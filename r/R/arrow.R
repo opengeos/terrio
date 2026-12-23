@@ -134,7 +134,13 @@ tr_from_arrow <- function(x, layer = NULL, crs = NULL) {
 }
 
 #' @exportS3Method nanoarrow::as_nanoarrow_array_stream
-as_nanoarrow_array_stream.terrio_vect <- function(x, ..., schema = NULL) {
+as_nanoarrow_array_stream.terrio_vect <- function(x, ..., schema = NULL, format = "stream") {
+  if (!identical(format, "stream")) {
+    stop(
+      "`as_nanoarrow_array_stream()` only supports `format = \"stream\"`; use `tr_to_arrow(x, format = \"ipc\")` for raw IPC bytes.",
+      call. = FALSE
+    )
+  }
   stream <- tr_to_arrow(x, ..., format = "stream")
   if (!is.null(schema)) {
     return(tryCatch(
@@ -149,7 +155,10 @@ as_nanoarrow_array_stream.terrio_vect <- function(x, ..., schema = NULL) {
 }
 
 #' @exportS3Method nanoarrow::infer_nanoarrow_schema
-infer_nanoarrow_schema.terrio_vect <- function(x, ...) {
+infer_nanoarrow_schema.terrio_vect <- function(x, ..., format = "stream") {
+  if (!identical(format, "stream")) {
+    stop("`infer_nanoarrow_schema()` only supports `format = \"stream\"`.", call. = FALSE)
+  }
   stream <- tr_to_arrow(x, ..., format = "stream")
   on.exit(try(stream$release(), silent = TRUE), add = TRUE)
   stream$get_schema()

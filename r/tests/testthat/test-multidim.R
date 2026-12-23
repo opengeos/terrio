@@ -232,6 +232,11 @@ test_that("tr_write(), saveRDS()/readRDS(), tr_info(), and validation guards wor
     expect_identical(inf_raw$root$unsupported_arrays$path, "/text")
     inf_arr <- tr_info(ds_unsup[["/temp"]])
     expect_identical(inf_arr$path, "/temp")
+    view_info <- tr_info(aperm(tr_slice(ds_unsup[["/temp"]], "x", 2L, 2L), c("x", "y")))
+    expect_identical(view_info$path, "/temp")
+    expect_identical(view_info$chunks, c(3L, 4L))
+    expect_identical(view_info$dimensions$name, c("x", "y"))
+    expect_identical(view_info$dimensions$size, c(2L, 3L))
   }
 
   # Clean numeric store for write round-trips
@@ -271,9 +276,13 @@ test_that("tr_write(), saveRDS()/readRDS(), tr_info(), and validation guards wor
   v_z_open <- ds_z_open[["/temp"]]
   ds_z_gdal <- tr_multidim(sprintf('ZARR:"%s"', z_path))
   v_z_gdal <- ds_z_gdal[["/temp"]]
+  ds_z_unquoted <- tr_multidim(sprintf("ZARR:%s:/temp", z_path))
+  v_z_unquoted <- ds_z_unquoted[["/array"]]
+  expect_identical(unname(as.array(v_z_unquoted)), expected)
   tr_write(ds2, z_path, overwrite = TRUE)
   expect_error(as.array(v_z_open), "reopen")
   expect_error(as.array(v_z_gdal), "reopen")
+  expect_error(as.array(v_z_unquoted), "reopen")
   expect_identical(unname(as.array(tr_multidim(z_path)[["/temp"]])), expected2)
 
   # saveRDS / readRDS rehydration on file, raw bytes, zarr_store, and chained view
@@ -296,6 +305,25 @@ test_that("tr_write(), saveRDS()/readRDS(), tr_info(), and validation guards wor
   expect_identical(unname(as.array(readRDS(rds_raw)[["/temp"]])), expected)
   expect_identical(unname(as.array(readRDS(rds_zarr)[["/temp"]])), expected)
   expect_identical(unname(as.array(readRDS(rds_view))), array(expected[2L, 2:4], dim = 3L))
+
+  # Relative unquoted Zarr selector stays anchored across working-directory changes after readRDS()
+  old_wd <- getwd()
+  on.exit(setwd(old_wd), add = TRUE)
+  rel_dir1 <- tempfile("terrio_rel_z1_")
+  rel_dir2 <- tempfile("terrio_rel_z2_")
+  dir.create(rel_dir1)
+  dir.create(rel_dir2)
+  on.exit(unlink(c(rel_dir1, rel_dir2), recursive = TRUE), add = TRUE)
+  tr_write(ds, file.path(rel_dir1, "rel.zarr"))
+  tr_write(ds2, file.path(rel_dir2, "rel.zarr"))
+  rds_rel_zarr <- tempfile(fileext = ".rds")
+  on.exit(unlink(rds_rel_zarr), add = TRUE)
+  setwd(rel_dir1)
+  v_rel_zarr <- tr_multidim("ZARR:rel.zarr:/temp")[["/array"]]
+  saveRDS(v_rel_zarr, rds_rel_zarr)
+  setwd(rel_dir2)
+  expect_identical(unname(as.array(readRDS(rds_rel_zarr))), expected)
+  setwd(old_wd)
 
   # Input validation guards
   a <- ds[["/temp"]]
