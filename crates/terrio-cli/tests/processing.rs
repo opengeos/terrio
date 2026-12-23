@@ -1011,6 +1011,25 @@ fn streamed_singlepart_and_vertices_match_whole_layer_across_chunks() {
         for (a, b) in s.features.iter().zip(&w.features) {
             assert_eq!((a.fid, &a.geometry, &a.attributes), (b.fid, &b.geometry, &b.attributes));
         }
+
+        // Exercise real chunk boundaries through `stream::convert` with `chunk_size: 1`.
+        let op = if cmd == "singlepart" {
+            terrio::ops::vector_geom::GeometryOp::Singlepart
+        } else {
+            terrio::ops::vector_geom::GeometryOp::Vertices
+        };
+        let chunked_out = d.join(format!("{cmd}_chunk1.gpkg"));
+        let opts = terrio::stream::ConvertOptions {
+            chunk_size: 1,
+            translate: terrio::ops::vector_filter::VectorTranslateOptions { geometry_op: Some(op), ..Default::default() },
+            ..Default::default()
+        };
+        terrio::stream::convert(d.join("in.gpkg").to_str().unwrap(), chunked_out.to_str().unwrap(), &opts).unwrap();
+        let c = first(&chunked_out);
+        assert_eq!(c.features.len(), w.features.len());
+        for (a, b) in c.features.iter().zip(&w.features) {
+            assert_eq!((a.fid, &a.geometry, &a.attributes), (b.fid, &b.geometry, &b.attributes));
+        }
     }
 
     // MultiCurve falls back cleanly to infer uniform single-part curve type.
