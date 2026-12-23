@@ -94,11 +94,11 @@ pub(super) trait Cpu: Copy {
     fn store_rgb(self, to: &mut [u8; 16], rgba: __m128i);
 }
 
-/// Any x86-64 CPU.
+/// What every x86-64 CPU has.
 #[derive(Clone, Copy)]
-pub(super) struct Any;
+pub(super) struct Baseline;
 
-impl Cpu for Any {
+impl Cpu for Baseline {
     #[inline(always)]
     fn store_rgb(self, to: &mut [u8; 16], rgba: __m128i) {
         let mut pixels = [0; 16];
@@ -109,7 +109,7 @@ impl Cpu for Any {
     }
 }
 
-/// A CPU with AVX2, BMI1, BMI2 and LZCNT, as those since 2013 to 2015 have.
+/// A CPU with AVX2, SSSE3, BMI1, BMI2 and LZCNT, as those since 2013 to 2015 have.
 #[derive(Clone, Copy)]
 pub(super) struct Avx2(());
 
@@ -117,6 +117,7 @@ impl Avx2 {
     /// None on another CPU.
     pub(super) fn detect() -> Option<Self> {
         let has = is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("ssse3")
             && is_x86_feature_detected!("bmi1")
             && is_x86_feature_detected!("bmi2")
             && is_x86_feature_detected!("lzcnt");
@@ -128,7 +129,7 @@ impl Cpu for Avx2 {
     #[inline(always)]
     fn store_rgb(self, to: &mut [u8; 16], rgba: __m128i) {
         let places = load(&[0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 128, 128, 128, 128]);
-        // SAFETY: a CPU with AVX2, the only one `self` is made on, has SSSE3.
+        // SAFETY: `detect`, which alone makes `self`, found SSSE3.
         store(to, unsafe { arch::_mm_shuffle_epi8(rgba, places) });
     }
 }

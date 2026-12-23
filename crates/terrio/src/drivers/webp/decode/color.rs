@@ -47,7 +47,8 @@ impl<const S: usize> Converter<S> {
         Self { width, height, u: [line(), line()], v: [line(), line()] }
     }
 
-    /// Writes the frame's `lines` to `out`, the whole frame's pixels. They start at the frame's
+    /// Writes the pixels of the frame's `lines` to their place in `out`, which holds the whole frame.
+    /// They start at the frame's
     /// first line or an odd one, and end after its last or an even one; `planes` has them, and the
     /// chroma lines around them.
     #[inline(always)]

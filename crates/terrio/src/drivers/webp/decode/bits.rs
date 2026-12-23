@@ -106,7 +106,8 @@ impl<'a> Bits<'a> {
     #[inline(always)]
     pub(super) fn upper(&mut self, split: u32) {
         self.value -= u64::from(split + 1) << self.bits;
-        // Never 0, which the compiler is told so.
+        // The range is above the split. `| 1` shows the compiler that the difference is not 0, for
+        // which `leading_zeros` would need a branch without LZCNT.
         self.normalize(((self.range >> 24) - split) | 1, (self.range >> 24) - split);
     }
 

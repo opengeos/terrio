@@ -22,7 +22,7 @@ use super::bits::{Bits, decide};
 use super::color::{Converter, Planes};
 use super::filter::{self, Chroma, Limits, Luma};
 use super::predict::{self, DC, HORIZONTAL, STRIDE, TRUE_MOTION, VERTICAL};
-use super::sse2::{Any, Avx2, Cpu};
+use super::sse2::{Avx2, Baseline, Cpu};
 
 /// Probabilities of the coefficient tokens, by plane, band and context.
 type CoefficientProbs = [[[[u8; 11]; 3]; 8]; 4];
@@ -420,13 +420,13 @@ pub(super) fn decode<const S: usize>(data: &[u8], width: usize, height: usize, o
     match Avx2::detect() {
         // SAFETY: the CPU has these instructions.
         Some(cpu) => unsafe { decode_avx2::<S>(cpu, data, width, height, out) },
-        None => decode_frame::<S>(Any, data, width, height, out),
+        None => decode_frame::<S>(Baseline, data, width, height, out),
     }
     .is_some()
 }
 
 /// [`decode_frame`] compiled for a newer CPU: decisions take fewer instructions there.
-#[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+#[target_feature(enable = "avx2,ssse3,bmi1,bmi2,lzcnt")]
 fn decode_avx2<const S: usize>(cpu: Avx2, data: &[u8], width: usize, height: usize, out: &mut [u8]) -> Option<()> {
     decode_frame::<S>(cpu, data, width, height, out)
 }
@@ -445,7 +445,7 @@ pub(super) fn decode_frame<const S: usize>(cpu: impl Cpu, data: &[u8], width: us
     let (columns, rows) = (width.div_ceil(16), height.div_ceil(16));
     let (stride, half) = (16 * columns, 8 * columns);
     // A row of macroblocks and the lines kept above it, of the three planes.
-    let mut planes = vec![0u8; stride * (16 + KEPT) / 2 * 3];
+    let mut planes = crate::dataset::fallible::filled_now(stride * (16 + KEPT) / 2 * 3, 0u8, "a WebP image").ok()?;
     let (y, uv) = planes.split_at_mut(stride * (16 + KEPT));
     let (u, v) = uv.split_at_mut(half * (16 + KEPT) / 2);
     let mut converter = Converter::<S>::new(width, height);
