@@ -947,3 +947,85 @@ fn streamed_is_valid_matches_whole_layer_and_handles_field_collisions() {
         es.schema.fields().iter().map(|f| (f.name.clone(), f.field_type)).collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn streamed_singlepart_and_vertices_match_whole_layer_across_chunks() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+
+    let mut layer = terrio::Layer::new("multi");
+    layer.geom_type = Some(terrio::GeometryType::MultiPolygon);
+    terrio::crs::SpatialRef::from_epsg(4326).unwrap().apply_to_layer(&mut layer);
+    layer.schema.add_field(terrio::FieldDef::new("source_fid", terrio::FieldType::Integer));
+    layer.schema.add_field(terrio::FieldDef::new("vertex_index", terrio::FieldType::Text));
+    layer.push(terrio::Feature {
+        fid: 1,
+        geometry: Some(terrio::Geometry::MultiPolygon(vec![
+            (
+                terrio::vector::Ring(vec![
+                    terrio::vector::Coord::xyz(0., 0., 1.),
+                    terrio::vector::Coord::xyz(2., 0., 1.),
+                    terrio::vector::Coord::xyz(2., 2., 1.),
+                    terrio::vector::Coord::xyz(0., 2., 1.),
+                    terrio::vector::Coord::xyz(0., 0., 1.),
+                ]),
+                vec![],
+            ),
+            (
+                terrio::vector::Ring(vec![
+                    terrio::vector::Coord::xyz(4., 0., 2.),
+                    terrio::vector::Coord::xyz(5., 0., 2.),
+                    terrio::vector::Coord::xyz(5., 1., 2.),
+                    terrio::vector::Coord::xyz(4., 1., 2.),
+                    terrio::vector::Coord::xyz(4., 0., 2.),
+                ]),
+                vec![],
+            ),
+        ])),
+        attributes: vec![terrio::FieldValue::Integer(101), terrio::FieldValue::Text("a".into())],
+    });
+    layer.push(terrio::Feature {
+        fid: 2,
+        geometry: Some(terrio::Geometry::MultiPolygon(vec![])),
+        attributes: vec![terrio::FieldValue::Integer(102), terrio::FieldValue::Text("b".into())],
+    });
+    layer.push(terrio::Feature {
+        fid: 3,
+        geometry: None,
+        attributes: vec![terrio::FieldValue::Integer(103), terrio::FieldValue::Text("c".into())],
+    });
+    terrio::write_vector(&[layer], d.join("in.gpkg").to_str().unwrap(), &Default::default()).unwrap();
+
+    for cmd in ["singlepart", "vertices"] {
+        ok(&[cmd, "in.gpkg", &format!("{cmd}_stream.gpkg")], d);
+        ok(&[cmd, "in.gpkg", &format!("{cmd}_whole.gpkg"), "--overwrite"], d);
+        let s = first(&d.join(format!("{cmd}_stream.gpkg")));
+        let w = first(&d.join(format!("{cmd}_whole.gpkg")));
+        assert_eq!(s.geom_type, w.geom_type);
+        assert_eq!(
+            s.schema.fields().iter().map(|f| (f.name.clone(), f.field_type)).collect::<Vec<_>>(),
+            w.schema.fields().iter().map(|f| (f.name.clone(), f.field_type)).collect::<Vec<_>>()
+        );
+        assert_eq!(s.crs.as_ref().map(|c| (c.epsg, c.wkt.as_deref())), w.crs.as_ref().map(|c| (c.epsg, c.wkt.as_deref())));
+        assert_eq!(s.features.len(), w.features.len());
+        for (a, b) in s.features.iter().zip(&w.features) {
+            assert_eq!((a.fid, &a.geometry, &a.attributes), (b.fid, &b.geometry, &b.attributes));
+        }
+    }
+
+    // MultiCurve falls back cleanly to infer uniform single-part curve type.
+    let mut mc = terrio::Layer::new("curves");
+    mc.geom_type = Some(terrio::GeometryType::MultiCurve);
+    mc.push(terrio::Feature {
+        fid: 1,
+        geometry: Some(terrio::Geometry::MultiCurve(vec![terrio::vector::Curve::CircularString(vec![
+            terrio::vector::Coord::xy(0., 0.),
+            terrio::vector::Coord::xy(1., 1.),
+            terrio::vector::Coord::xy(2., 0.),
+        ])])),
+        attributes: vec![],
+    });
+    terrio::write_vector(&[mc], d.join("mc.gpkg").to_str().unwrap(), &Default::default()).unwrap();
+    ok(&["singlepart", "mc.gpkg", "mc_out.gpkg"], d);
+    assert_eq!(first(&d.join("mc_out.gpkg")).geom_type, Some(terrio::GeometryType::CircularString));
+}

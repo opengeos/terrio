@@ -3,7 +3,6 @@
 
 use crate::vector::{Coord, Ring};
 use crate::{Error, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Result};
-use std::borrow::Cow;
 
 /// Computes the planar 2D centroid of `g`, returning `Ok(None)` when `g` has no coordinates and
 /// an `InvalidArgument` error (without feature prefix) when any XY coordinate is non-finite.
@@ -49,6 +48,55 @@ pub fn centroids(layer: &Layer) -> Result<Layer> {
     Ok(out)
 }
 
+pub(crate) fn singlepart_layer_type(t: Option<GeometryType>) -> Option<GeometryType> {
+    use GeometryType as T;
+    t.and_then(|t| match t {
+        T::MultiPoint => Some(T::Point),
+        T::MultiLineString => Some(T::LineString),
+        T::MultiPolygon => Some(T::Polygon),
+        T::MultiCurve => None,
+        T::MultiSurface => Some(T::CurvePolygon),
+        T::GeometryCollection => None,
+        t => Some(t),
+    })
+}
+
+pub(crate) fn infer_multicurve_singlepart_type(features: &[Feature]) -> Option<GeometryType> {
+    let mut uniform: Option<GeometryType> = None;
+    for g in features.iter().filter_map(|f| f.geometry.as_ref()) {
+        let gt = g.geom_type();
+        match uniform {
+            None => uniform = Some(gt),
+            Some(prev) if prev != gt => return None,
+            Some(_) => {}
+        }
+    }
+    uniform
+}
+
+pub(crate) fn expand_singleparts_chunk(features: Vec<Feature>, next_fid: &mut u64) -> Vec<Feature> {
+    let mut out = Vec::with_capacity(features.len());
+    for f in features {
+        let mut attrs = f.attributes;
+        match f.geometry {
+            None => {
+                out.push(Feature { fid: *next_fid, geometry: None, attributes: attrs });
+                *next_fid += 1;
+            }
+            Some(g) => {
+                let parts = super::vector_filter::explode(&g);
+                let len = parts.len();
+                for (idx, part) in parts.into_iter().enumerate() {
+                    let attributes = if idx + 1 == len { std::mem::take(&mut attrs) } else { attrs.clone() };
+                    out.push(Feature { fid: *next_fid, geometry: Some(part), attributes });
+                    *next_fid += 1;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Recursively splits multipart geometries and collections, keeping each part's attributes,
 /// Z/M coordinates and CRS. Null geometries and empty single geometries are retained; empty
 /// multipart geometries produce no features. Output feature IDs are sequential, starting at 1.
@@ -60,95 +108,50 @@ pub fn centroids(layer: &Layer) -> Result<Layer> {
 /// # Ok::<(), terrio::Error>(())
 /// ```
 pub fn singleparts(layer: &Layer) -> Layer {
-    use GeometryType as T;
-    let ty = layer.geom_type.and_then(|t| match t {
-        T::MultiPoint => Some(T::Point),
-        T::MultiLineString => Some(T::LineString),
-        T::MultiPolygon => Some(T::Polygon),
-        T::MultiCurve => None,
-        T::MultiSurface => Some(T::CurvePolygon),
-        T::GeometryCollection => None,
-        t => Some(t),
-    });
-    let mut out = header(layer, ty);
-    for f in &layer.features {
-        let parts = f.geometry.as_ref().map_or_else(|| vec![None], |g| super::vector_filter::explode(g).into_iter().map(Some).collect());
-        for geometry in parts {
-            out.features.push(Feature { fid: out.features.len() as u64 + 1, geometry, attributes: f.attributes.clone() });
-        }
-    }
-    if layer.geom_type == Some(T::MultiCurve) {
-        let mut uniform: Option<T> = None;
-        let mut mixed = false;
-        for g in out.features.iter().filter_map(|f| f.geometry.as_ref()) {
-            let gt = g.geom_type();
-            match uniform {
-                None => uniform = Some(gt),
-                Some(prev) if prev != gt => {
-                    mixed = true;
-                    break;
-                }
-                Some(_) => {}
-            }
-        }
-        out.geom_type = if mixed { None } else { uniform };
+    let mut out = header(layer, singlepart_layer_type(layer.geom_type));
+    let mut next_fid = 1u64;
+    out.features = expand_singleparts_chunk(layer.features.clone(), &mut next_fid);
+    if layer.geom_type == Some(GeometryType::MultiCurve) {
+        out.geom_type = infer_multicurve_singlepart_type(&out.features);
     }
     out
 }
 
-/// Extracts every vertex, including each ring's repeated closing vertex, into a point
-/// layer. Z/M and source attributes are preserved. Added fields are `source_fid` (text, to retain
-/// all u64 IDs), `part_index`, `ring_index` (null outside polygons) and `vertex_index`, all indices
-/// starting at 0. Parts are numbered in recursive traversal order; polygon exteriors are ring 0.
-/// Field name collisions are resolved with `_2`, `_3`, etc. Empty/null geometries yield no points.
-/// Each output point owns its source attributes; the returned layer's memory use therefore
-/// grows with the number of vertices and the size of those attributes.
-///
-/// ```no_run
-/// let ds = terrio::open_vector("roads.gpkg", &Default::default())?;
-/// let nodes = terrio::ops::geometry::vertices(&ds.layers[0]);
-/// terrio::write_vector(&[nodes], "nodes.gpkg", &Default::default())?;
-/// # Ok::<(), terrio::Error>(())
-/// ```
-pub fn vertices(layer: &Layer) -> Layer {
-    let mut out = header(layer, Some(GeometryType::Point));
+pub(crate) fn extend_vertices_schema(out: &mut Layer) {
     for (name, ty) in [
         ("source_fid", FieldType::Text),
         ("part_index", FieldType::Integer),
         ("ring_index", FieldType::Integer),
         ("vertex_index", FieldType::Integer),
     ] {
-        let name = unique_field(&out, name);
+        let name = unique_field(out, name);
         out.schema.add_field(FieldDef::new(name, ty));
     }
-    for f in &layer.features {
-        let Some(g) = &f.geometry else { continue };
-        let base_attributes = if f.attributes.len() == layer.schema.len() {
-            Cow::Borrowed(f.attributes.as_slice())
-        } else {
-            let mut attributes = f.attributes.clone();
-            attributes.resize(layer.schema.len(), FieldValue::Null);
-            Cow::Owned(attributes)
-        };
-        for (part, g) in super::vector_filter::explode(g).iter().enumerate() {
+}
+
+pub(crate) fn expand_vertices_chunk(features: Vec<Feature>, base_fields: usize, next_fid: &mut u64) -> Vec<Feature> {
+    let mut out = Vec::new();
+    for f in features {
+        let Some(g) = f.geometry else { continue };
+        let mut base_attributes = f.attributes;
+        base_attributes.resize(base_fields, FieldValue::Null);
+        let fid_str = f.fid.to_string();
+        for (part, g) in super::vector_filter::explode(&g).iter().enumerate() {
             let mut emit = |coords: &[Coord], ring: Option<usize>| {
                 // Drivers may omit a ring's closing coordinate in the data model. Include it
                 // consistently, whether or not the source format stored it explicitly.
                 let close = ring.is_some() && crate::vector::ring_needs_closing(coords);
                 for (vertex, c) in coords.iter().chain(coords.first().filter(|_| close)).enumerate() {
-                    let mut attributes = Vec::with_capacity(out.schema.len());
-                    attributes.extend_from_slice(base_attributes.as_ref());
+                    let mut attributes = Vec::with_capacity(base_fields + 4);
+                    attributes.extend_from_slice(&base_attributes);
                     attributes.extend([
-                        FieldValue::Text(f.fid.to_string()),
+                        FieldValue::Text(fid_str.clone()),
                         FieldValue::Integer(part as i64),
                         ring.map_or(FieldValue::Null, |i| FieldValue::Integer(i as i64)),
                         FieldValue::Integer(vertex as i64),
                     ]);
-                    out.features.push(Feature {
-                        fid: out.features.len() as u64 + 1,
-                        geometry: Some(Geometry::Point(c.clone())),
-                        attributes,
-                    });
+                    out.push(Feature { fid: *next_fid, geometry: Some(Geometry::Point(c.clone())), attributes });
+                    *next_fid += 1;
                 }
             };
             match g {
@@ -173,6 +176,28 @@ pub fn vertices(layer: &Layer) -> Layer {
             }
         }
     }
+    out
+}
+
+/// Extracts every vertex, including each ring's repeated closing vertex, into a point
+/// layer. Z/M and source attributes are preserved. Added fields are `source_fid` (text, to retain
+/// all u64 IDs), `part_index`, `ring_index` (null outside polygons) and `vertex_index`, all indices
+/// starting at 0. Parts are numbered in recursive traversal order; polygon exteriors are ring 0.
+/// Field name collisions are resolved with `_2`, `_3`, etc. Empty/null geometries yield no points.
+/// Each output point owns its source attributes; the returned layer's memory use therefore
+/// grows with the number of vertices and the size of those attributes.
+///
+/// ```no_run
+/// let ds = terrio::open_vector("roads.gpkg", &Default::default())?;
+/// let nodes = terrio::ops::geometry::vertices(&ds.layers[0]);
+/// terrio::write_vector(&[nodes], "nodes.gpkg", &Default::default())?;
+/// # Ok::<(), terrio::Error>(())
+/// ```
+pub fn vertices(layer: &Layer) -> Layer {
+    let mut out = header(layer, Some(GeometryType::Point));
+    extend_vertices_schema(&mut out);
+    let mut next_fid = 1u64;
+    out.features = expand_vertices_chunk(layer.features.clone(), layer.schema.len(), &mut next_fid);
     out
 }
 

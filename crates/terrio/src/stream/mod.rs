@@ -3520,6 +3520,13 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     if options.translate.layer_name.is_some() && readers.len() > 1 {
         return Err(Error::InvalidArgument("a new layer name needs a single input layer: choose one".into()));
     }
+    if options.translate.geometry_op == Some(crate::ops::vector_geom::GeometryOp::Singlepart)
+        && options.translate.geometry_type.is_none()
+        && readers.iter().any(|r| r.layer().geom_type == Some(crate::GeometryType::MultiCurve))
+    {
+        drop(readers);
+        return convert_whole(src, dst, options);
+    }
     match readers.len() {
         0 => return Err(Error::InvalidArgument("no layers to write".into())),
         1 => {}

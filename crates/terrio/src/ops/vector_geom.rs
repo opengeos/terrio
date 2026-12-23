@@ -287,6 +287,13 @@ pub enum GeometryOp {
     /// preserving each feature's geometry, Z/M and attributes (see
     /// [`crate::ops::topology::validity`]).
     Validity,
+    /// Recursively splits multipart geometries and collections into single-part features with
+    /// sequential 1-based feature IDs (see [`crate::ops::geometry::singleparts`]).
+    Singlepart,
+    /// Extracts every vertex as a point feature with `source_fid`, `part_index`, `ring_index`,
+    /// and `vertex_index` provenance fields and sequential 1-based feature IDs (see
+    /// [`crate::ops::geometry::vertices`]).
+    Vertices,
 }
 
 impl GeometryOp {
@@ -350,17 +357,21 @@ impl GeometryOp {
 
     /// Appends any fields added by the operation to `out.schema`.
     pub(crate) fn extend_schema(&self, out: &mut Layer) -> Result<()> {
-        if matches!(self, Self::Validity) {
-            #[cfg(feature = "vector-ops")]
-            {
-                super::topology::extend_validity_schema(out);
-                return Ok(());
+        match self {
+            Self::Validity => {
+                #[cfg(feature = "vector-ops")]
+                {
+                    super::topology::extend_validity_schema(out);
+                    return Ok(());
+                }
+                #[cfg(not(feature = "vector-ops"))]
+                {
+                    let _ = out;
+                    return Err(Error::disabled("vector-ops"));
+                }
             }
-            #[cfg(not(feature = "vector-ops"))]
-            {
-                let _ = out;
-                return Err(Error::disabled("vector-ops"));
-            }
+            Self::Vertices => super::geometry::extend_vertices_schema(out),
+            _ => {}
         }
         Ok(())
     }
@@ -372,7 +383,8 @@ impl GeometryOp {
     pub fn layer_type(&self, t: Option<GeometryType>) -> Option<GeometryType> {
         match self {
             Self::ConvexHull | Self::MakeValid => None,
-            Self::Centroid => Some(GeometryType::Point),
+            Self::Centroid | Self::Vertices => Some(GeometryType::Point),
+            Self::Singlepart => super::geometry::singlepart_layer_type(t),
             Self::Buffer { .. } => Some(GeometryType::MultiPolygon),
             Self::ConcaveHull(_) => t.filter(|t| matches!(t, GeometryType::Polygon | GeometryType::MultiPolygon)),
             Self::Simplify { .. } | Self::SimplifyDouglasPeucker { .. } | Self::Segmentize { .. } => t.map(GeometryType::to_linear),
@@ -454,6 +466,9 @@ impl GeometryOp {
                 let _ = layer_type;
                 return Err(Error::disabled("vector-ops"));
             }
+            Self::Singlepart | Self::Vertices => {
+                return Err(Error::Unsupported("this operation produces multiple features per input: use apply or stream::convert".into()));
+            }
         }))
     }
 
@@ -463,6 +478,9 @@ impl GeometryOp {
     /// `f.attributes` already matches the layer's base field width (or use [`apply`], which pads
     /// missing attributes with [`FieldValue::Null`] first).
     pub fn apply_feature(&self, mut f: Feature, layer_type: Option<GeometryType>) -> Result<Option<Feature>> {
+        if matches!(self, Self::Singlepart | Self::Vertices) {
+            return Err(Error::Unsupported("this operation produces multiple features per input: use apply or stream::convert".into()));
+        }
         if matches!(self, Self::Validity) {
             #[cfg(feature = "vector-ops")]
             {
@@ -562,9 +580,16 @@ impl GeometryOp {
         &self,
         features: Vec<Feature>,
         base_fields: usize,
+        next_fid: &mut u64,
         layer_type: Option<GeometryType>,
         strict: bool,
     ) -> Result<Vec<Feature>> {
+        if matches!(self, Self::Singlepart) {
+            return Ok(super::geometry::expand_singleparts_chunk(features, next_fid));
+        }
+        if matches!(self, Self::Vertices) {
+            return Ok(super::geometry::expand_vertices_chunk(features, base_fields, next_fid));
+        }
         if matches!(self, Self::Validity) {
             #[cfg(feature = "vector-ops")]
             {
@@ -634,6 +659,12 @@ impl GeometryOp {
 /// Applies a per-feature operation to every feature of a layer.
 pub fn apply(layer: &Layer, op: &GeometryOp) -> Result<Layer> {
     op.validate()?;
+    if matches!(op, GeometryOp::Singlepart) {
+        return Ok(super::geometry::singleparts(layer));
+    }
+    if matches!(op, GeometryOp::Vertices) {
+        return Ok(super::geometry::vertices(layer));
+    }
     let base_fields = layer.schema.len();
     let mut out = super::geometry::header(layer, op.layer_type(layer.geom_type));
     op.extend_schema(&mut out)?;
@@ -1903,6 +1934,57 @@ mod tests {
         assert!(matches!(GeometryOp::Validity.apply_geometry(Geometry::point(0., 0.), None), Err(Error::Unsupported(_))));
     }
 
+    #[test]
+    fn singlepart_and_vertices_stream_sequential_fids_across_chunks() {
+        let mut src = layer(&[
+            (
+                "poly",
+                Some(Geometry::MultiPolygon(vec![
+                    (Ring(vec![Coord::xy(0., 0.), Coord::xy(1., 0.), Coord::xy(1., 1.), Coord::xy(0., 1.), Coord::xy(0., 0.)]), vec![]),
+                    (Ring(vec![Coord::xy(2., 0.), Coord::xy(3., 0.), Coord::xy(3., 1.), Coord::xy(2., 1.)]), vec![]),
+                ])),
+            ),
+            ("null", None),
+            ("empty_mp", Some(Geometry::MultiPoint(vec![]))),
+            ("pt", Some(Geometry::Point(Coord::xyz(4., 5., 6.)))),
+        ]);
+        src.geom_type = Some(GeometryType::MultiPolygon);
+        src.schema.add_field(crate::FieldDef::new("source_fid", crate::FieldType::Integer));
+        src.features[0].attributes.push(FieldValue::Integer(10));
+        src.features[1].attributes.push(FieldValue::Integer(20));
+        src.features[2].attributes.push(FieldValue::Integer(30));
+        src.features[3].attributes.push(FieldValue::Integer(40));
+
+        for op in [GeometryOp::Singlepart, GeometryOp::Vertices] {
+            let expected = apply(&src, &op).unwrap();
+            let mut tr = crate::ops::vector_filter::Translator::new(
+                &src,
+                &crate::ops::vector_filter::VectorTranslateOptions { geometry_op: Some(op.clone()), ..Default::default() },
+            )
+            .unwrap();
+            let mut c1 = crate::ops::geometry::header(&src, src.geom_type);
+            c1.features = src.features[..2].to_vec();
+            let mut c2 = crate::ops::geometry::header(&src, src.geom_type);
+            c2.features = src.features[2..].to_vec();
+            let out1 = tr.apply(c1).unwrap();
+            let out2 = tr.apply(c2).unwrap();
+            let combined: Vec<_> = out1.features.into_iter().chain(out2.features).collect();
+            assert_eq!(
+                tr.schema().schema.fields().iter().map(|f| (&f.name, f.field_type)).collect::<Vec<_>>(),
+                expected.schema.fields().iter().map(|f| (&f.name, f.field_type)).collect::<Vec<_>>()
+            );
+            assert_eq!(combined.len(), expected.features.len());
+            for (a, b) in combined.iter().zip(&expected.features) {
+                assert_eq!((a.fid, &a.geometry, &a.attributes), (b.fid, &b.geometry, &b.attributes));
+            }
+            assert!(matches!(op.apply_geometry(Geometry::point(0., 0.), None), Err(Error::Unsupported(_))));
+            assert!(matches!(
+                op.apply_feature(Feature { fid: 1, geometry: Some(Geometry::point(0., 0.)), attributes: vec![] }, None),
+                Err(Error::Unsupported(_))
+            ));
+        }
+    }
+
     #[cfg(not(feature = "vector-ops"))]
     #[test]
     fn disabled_vector_ops_geometry_ops_report_the_feature() {
@@ -1924,9 +2006,11 @@ mod tests {
             .unwrap_err();
             assert!(filter_err.to_string().contains("built without the `vector-ops` feature"), "{op:?}: {filter_err}");
         }
-        // Douglas-Peucker, segmentize and centroid still work without `vector-ops`.
+        // Douglas-Peucker, segmentize, centroid, singlepart and vertices still work without `vector-ops`.
         assert!(apply(&l, &GeometryOp::SimplifyDouglasPeucker { tolerance: 0.1, collapse: Default::default() }).is_ok());
         assert!(apply(&l, &GeometryOp::Segmentize { max_length: 0.5 }).is_ok());
         assert!(apply(&l, &GeometryOp::Centroid).is_ok());
+        assert!(apply(&l, &GeometryOp::Singlepart).is_ok());
+        assert!(apply(&l, &GeometryOp::Vertices).is_ok());
     }
 }
