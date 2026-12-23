@@ -247,7 +247,8 @@ fn write_contours(
     write: &crate::VectorWriteOptions,
     chunk: usize,
 ) -> Result<()> {
-    let own = super::strips::overwrites(path, &src.input_paths()?);
+    // A source that cannot list its files (a tile archive) may be the output: it is written whole.
+    let own = src.input_paths().map_or(true, |inputs| super::strips::overwrites(path, &inputs));
     with_source(src, options.band, |source| {
         let schema = source.schema(options)?;
         let output = if own { None } else { crate::stream::ChunkedOutput::new(path, write)? };

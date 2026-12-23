@@ -494,6 +494,31 @@ fn zarr_cube_errors_name_the_files_and_come_before_reading() {
     fails(&["zonal-stats", "null.geojson", "null.zarr", "--raster", "missing.tif"], "no geometry");
 }
 
+/// A tile archive does not list its files, so its contours are written whole: they are those of the
+/// archive's pixels in memory.
+#[test]
+fn contour_reads_a_raster_tile_archive() {
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path();
+    let res = 2.0 * 6378137.0 * std::f64::consts::PI / 256.0 / 1024.0;
+    let values = (0..64 * 64).map(|i| ((i % 64) as f64 - 31.5).hypot((i / 64) as f64 - 31.5) * 4.0).collect();
+    let cfg = terrio::RasterConfig { cols: 64, rows: 64, bands: 1, data_type: terrio::DataType::U8, ..Default::default() };
+    let mut dem = terrio::RasterDataset::new(terrio::Raster::from_data(cfg, values).unwrap(), false);
+    dem.set_geo_transform([1000.0 * res, res, 0.0, 3000.0 * res, 0.0, -res]);
+    dem.raster.crs.epsg = Some(3857);
+    for archive in ["dem.mbtiles", "dem.pmtiles"] {
+        let path = d.join(archive);
+        let path = path.to_str().unwrap();
+        terrio::write_raster_dataset(&dem, path, &Default::default()).unwrap();
+        let output = format!("{archive}.gpkg");
+        ok(&["contour", archive, &output, "--levels", "40,80"], d);
+        let options = terrio::ops::contour::ContourOptions { levels: vec![40.0, 80.0], ..Default::default() };
+        let expected = terrio::ops::contour::contour(&terrio::open_raster(path).unwrap(), &options).unwrap();
+        assert!(!expected.is_empty());
+        assert_eq!(format!("{:?}", layer(&d.join(output)).features), format!("{:?}", expected.features), "{archive}");
+    }
+}
+
 #[test]
 fn contour_writes_new_replaced_appended_and_named_outputs() {
     let temp = tempfile::tempdir().unwrap();
