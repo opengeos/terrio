@@ -198,9 +198,9 @@ impl SetGeomTypeOptions {
             out.base = out.base.map(GeometryType::to_curve);
         }
         if self.multi {
-            out.base = out.base.map(promote);
+            out.base = out.base.map(GeometryType::to_multi);
         } else if self.single {
-            out.base = out.base.map(single);
+            out.base = out.base.map(GeometryType::to_single);
         }
         match self.dim {
             Some(Dimension::Xy) => (out.z, out.m) = (false, false),
@@ -210,28 +210,6 @@ impl SetGeomTypeOptions {
             None => {}
         }
         out
-    }
-}
-
-fn promote(t: GeometryType) -> GeometryType {
-    match t {
-        GeometryType::Point => GeometryType::MultiPoint,
-        GeometryType::LineString => GeometryType::MultiLineString,
-        GeometryType::Polygon => GeometryType::MultiPolygon,
-        GeometryType::CircularString | GeometryType::CompoundCurve => GeometryType::MultiCurve,
-        GeometryType::CurvePolygon => GeometryType::MultiSurface,
-        t => t,
-    }
-}
-
-fn single(t: GeometryType) -> GeometryType {
-    match t {
-        GeometryType::MultiPoint => GeometryType::Point,
-        GeometryType::MultiLineString => GeometryType::LineString,
-        GeometryType::MultiPolygon => GeometryType::Polygon,
-        GeometryType::MultiCurve => GeometryType::CompoundCurve,
-        GeometryType::MultiSurface => GeometryType::CurvePolygon,
-        t => t,
     }
 }
 
@@ -849,7 +827,7 @@ pub fn force_to(g: Geometry, target: GeometryTypeSpec) -> Geometry {
         return with_dims(Geometry::GeometryCollection(members(g)), target);
     }
     // Promote a single geometry to a collection.
-    if !is_collection(st) && is_subclass(promote(st), tt) {
+    if !is_collection(st) && is_subclass(st.to_multi(), tt) {
         let multi = match (tt, g) {
             (T::MultiPoint, Geometry::Point(c)) => Geometry::MultiPoint(vec![c]),
             (T::MultiLineString, Geometry::LineString(l)) => Geometry::MultiLineString(vec![l]),
@@ -1258,7 +1236,7 @@ pub fn combine(layer: &Layer, options: &CombineOptions) -> Result<Layer> {
         identical: Vec<bool>,
         values: Vec<String>,
     }
-    let typed = layer.geom_type.filter(|t| !is_collection(*t)).map(promote);
+    let typed = layer.geom_type.filter(|t| !is_collection(*t)).map(GeometryType::to_multi);
     let mut out_type = typed.unwrap_or(GeometryType::GeometryCollection);
     let mut groups: BTreeMap<Vec<String>, Group> = BTreeMap::new();
     let (mut has_z, mut has_m) = (false, false);
@@ -1293,7 +1271,7 @@ pub fn combine(layer: &Layer, options: &CombineOptions) -> Result<Layer> {
                     matches!(p.geom_type(), GeometryType::LineString | GeometryType::CircularString | GeometryType::CompoundCurve)
                 }
                 GeometryType::MultiSurface => matches!(p.geom_type(), GeometryType::Polygon | GeometryType::CurvePolygon),
-                _ => p.geom_type() == single(out_type),
+                _ => p.geom_type() == out_type.to_single(),
             };
             if let Some(bad) = parts.iter().find(|p| !member_ok(p)) {
                 return Err(Error::InvalidArgument(format!(

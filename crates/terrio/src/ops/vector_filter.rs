@@ -365,11 +365,11 @@ impl Translator {
                 GeometryConversion::To(t) => Some(t),
                 GeometryConversion::Any => None,
                 GeometryConversion::Keep => out.geom_type,
-                GeometryConversion::PromoteToMulti => out.geom_type.map(promote_type),
+                GeometryConversion::PromoteToMulti => out.geom_type.map(GeometryType::to_multi),
                 GeometryConversion::NoGeometry => None,
             };
         } else if o.explode_collections {
-            out.geom_type = out.geom_type.map(single_type);
+            out.geom_type = out.geom_type.map(GeometryType::to_single);
         }
         if let Some(s) = &o.src_srs {
             s.apply_to_layer(&mut out);
@@ -620,28 +620,6 @@ pub fn explode(g: &Geometry) -> Vec<Geometry> {
     }
 }
 
-fn promote_type(t: GeometryType) -> GeometryType {
-    match t {
-        GeometryType::Point => GeometryType::MultiPoint,
-        GeometryType::LineString => GeometryType::MultiLineString,
-        GeometryType::Polygon => GeometryType::MultiPolygon,
-        GeometryType::CircularString | GeometryType::CompoundCurve => GeometryType::MultiCurve,
-        GeometryType::CurvePolygon => GeometryType::MultiSurface,
-        t => t,
-    }
-}
-
-fn single_type(t: GeometryType) -> GeometryType {
-    match t {
-        GeometryType::MultiPoint => GeometryType::Point,
-        GeometryType::MultiLineString => GeometryType::LineString,
-        GeometryType::MultiPolygon => GeometryType::Polygon,
-        GeometryType::MultiCurve => GeometryType::CompoundCurve,
-        GeometryType::MultiSurface => GeometryType::CurvePolygon,
-        t => t,
-    }
-}
-
 /// Converts a geometry as `ogr2ogr -nlt` does (OGR's `forceTo`): conversions that cannot be made
 /// leave the geometry unchanged. [`GeometryConversion::NoGeometry`] is not a conversion of one
 /// geometry: the caller drops the geometries (as [`translate`] does), and this returns `g`
@@ -653,7 +631,7 @@ pub fn convert_geometry(g: Geometry, conv: GeometryConversion) -> Geometry {
         // `translate` removes the geometries before converting: one geometry is left as it is.
         GeometryConversion::NoGeometry => return g,
         GeometryConversion::PromoteToMulti => match g.geom_type() {
-            T::Point | T::LineString | T::Polygon | T::CircularString | T::CompoundCurve | T::CurvePolygon => promote_type(g.geom_type()),
+            T::Point | T::LineString | T::Polygon | T::CircularString | T::CompoundCurve | T::CurvePolygon => g.geom_type().to_multi(),
             _ => return g,
         },
         GeometryConversion::To(t) => t,
