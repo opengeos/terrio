@@ -26,7 +26,8 @@ use super::projections::{self, Proj, Setup};
 use super::rotation::{ObTran, Rotation};
 use super::{SpatialRef, epsg, grid, keywords, route, wkt1, wkt2};
 use crate::{Error, Result};
-use std::sync::Arc;
+use std::collections::{HashMap, hash_map::RandomState};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// A CRS ready for coordinate transformations.
 #[derive(Debug, Clone)]
@@ -450,20 +451,25 @@ impl Proj for WbProj {
 #[derive(Default)]
 struct Memo {
     epoch: (u64, u64),
-    defs: std::collections::HashMap<u64, Vec<(SpatialRef, Arc<Def>)>>,
+    defs: HashMap<u64, Vec<(SpatialRef, Arc<Def>)>>,
     bytes: usize,
 }
 
 /// The keys of the memo's hash, drawn once per process. Drawn after the host's `before_lock`,
 /// and by [`hold_for_fork`] before a fork, so that no child starts while they are being drawn.
-pub(crate) fn memo_keys() -> &'static std::collections::hash_map::RandomState {
+pub(crate) fn memo_keys() -> &'static RandomState {
     MEMO_KEYS.get().unwrap_or_else(|| {
         crate::host::before_lock();
         MEMO_KEYS.get_or_init(Default::default)
     })
 }
 
-static MEMO_KEYS: std::sync::OnceLock<std::collections::hash_map::RandomState> = std::sync::OnceLock::new();
+static MEMO_KEYS: OnceLock<RandomState> = OnceLock::new();
+
+#[cfg(test)]
+thread_local! {
+    static ON_BUILD: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+}
 
 /// The hash of a CRS in the memo.
 fn memo_hash(s: &SpatialRef) -> u64 {
@@ -471,9 +477,9 @@ fn memo_hash(s: &SpatialRef) -> u64 {
     memo_keys().hash_one(s)
 }
 
-fn memo() -> &'static std::sync::Mutex<Memo> {
+fn memo() -> &'static Mutex<Memo> {
     crate::host::before_lock();
-    static M: std::sync::OnceLock<std::sync::Mutex<Memo>> = std::sync::OnceLock::new();
+    static M: OnceLock<Mutex<Memo>> = OnceLock::new();
     M.get_or_init(Default::default)
 }
 
@@ -481,7 +487,7 @@ fn memo() -> &'static std::sync::Mutex<Memo> {
 /// so that the grids they hold are let go, without waiting for the next definition built.
 /// Dropped after the lock is released.
 pub(crate) fn forget_definitions() {
-    let old = std::mem::take(&mut *memo().lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    let old = std::mem::take(&mut *memo().lock().unwrap_or_else(PoisonError::into_inner));
     drop(old);
 }
 
@@ -490,7 +496,7 @@ pub(crate) fn forget_definitions() {
 #[cfg(all(unix, not(target_family = "wasm")))]
 pub(crate) fn hold_for_fork(held: &mut Vec<Box<dyn std::any::Any>>) {
     memo_keys();
-    held.push(Box::new(memo().lock().unwrap_or_else(std::sync::PoisonError::into_inner)));
+    held.push(Box::new(memo().lock().unwrap_or_else(PoisonError::into_inner)));
 }
 
 impl Def {
@@ -508,10 +514,12 @@ impl Def {
     /// depend on those grids. A change of `TERRIO_NETWORK` or `PROJ_NETWORK` is seen at the next
     /// reset, as by the grids' availability cache.
     ///
-    /// The memo holds up to 1 MiB, counting the WKT and PROJ text, the definition's own size and
-    /// its lists of transformations. It does not count what definitions share (transformations,
-    /// projections) nor a projection's parameters. When full, it is emptied and fills again. A
-    /// definition larger than that, one built under `grid::without_grids` (where no grid counts
+    /// The memo holds up to an estimated 1 MiB, counting the WKT and PROJ text,
+    /// `size_of::<Def>()`, and the `Arc<Op>` pointer slots of its lists of transformations. It does
+    /// not count private heap inside a definition (such as projection parameters), shared `Arc`
+    /// targets, or lazily loaded grids retained by a definition's transformations until the next
+    /// cache reset, grid registration, or memo overflow. When full, it is emptied and fills again.
+    /// A definition larger than that, one built under `grid::without_grids` (where no grid counts
     /// as found), and a failure are not kept.
     pub(crate) fn shared(s: &SpatialRef) -> Result<Arc<Self>> {
         if grid::without_grids_active() {
@@ -519,7 +527,7 @@ impl Def {
         }
         let (epoch, hash) = (grid::epoch(), memo_hash(s));
         {
-            let m = memo().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let m = memo().lock().unwrap_or_else(PoisonError::into_inner);
             if m.epoch == epoch
                 && let Some((_, d)) = m.defs.get(&hash).and_then(|v| v.iter().find(|(k, _)| k == s))
             {
@@ -539,7 +547,7 @@ impl Def {
         // The definitions forgotten are dropped after the lock is released.
         let mut forgotten = None;
         {
-            let mut m = memo().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut m = memo().lock().unwrap_or_else(PoisonError::into_inner);
             // Not kept when the grids changed meanwhile: it may hold transformations they no
             // longer give.
             if epoch == grid::epoch() {
@@ -559,6 +567,10 @@ impl Def {
 
     /// The definition of a CRS, built anew (see [`Def::new`]).
     fn build(s: &SpatialRef) -> Result<Self> {
+        #[cfg(test)]
+        if let Some(hook) = ON_BUILD.with(std::cell::Cell::take) {
+            hook();
+        }
         // A retained engineering definition must not become an Earth CRS just because
         // its root carries a registered identifier. Keep explicit PROJ extensions handled
         // by the WKT path, before considering the authority registry.
@@ -2164,8 +2176,8 @@ impl Def {
     /// again.
     fn record_proj_resolution(&mut self, w: &str, code: Option<u32>) {
         // By code, then by WKT (looked up without allocating), with the bytes of WKT text held.
-        type Seen = (std::collections::HashMap<Option<u32>, std::collections::HashMap<String, Option<Resolution>>>, usize);
-        static SEEN: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
+        type Seen = (HashMap<Option<u32>, HashMap<String, Option<Resolution>>>, usize);
+        static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
         let known = SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|s| s.0.get(&code)?.get(w).copied());
         let r = known.unwrap_or_else(|| {
             // A CRS PROJ finds by the name of a WKT terrio reads as no code: the WKT matches it
@@ -2221,8 +2233,8 @@ fn axis_directions(n: &wkt1::Node, north_first: bool) -> Vec<String> {
 
 /// The directions of an EPSG CRS's axes, parsed once per code.
 fn registered_axes(code: u32) -> Option<Vec<String>> {
-    type Seen = std::collections::HashMap<u32, Option<Vec<String>>>;
-    static SEEN: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
+    type Seen = HashMap<u32, Option<Vec<String>>>;
+    static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     seen.get_or_insert_with(Default::default)
         .entry(code)
@@ -3018,6 +3030,40 @@ mod memo_tests {
         assert!(!Arc::ptr_eq(&first, &Def::shared(&s).unwrap()));
     }
 
+    /// When the memo overflows its 1 MiB bound, earlier definitions are forgotten.
+    #[test]
+    fn evicts_earlier_definitions_when_the_memo_overflows() {
+        let mk = |pad: usize| SpatialRef { proj4: Some(format!("+proj=longlat +datum=WGS84{}", " ".repeat(pad))), ..Default::default() };
+        let (s1, s2, s3) = (mk(400_000), mk(400_001), mk(400_002));
+        assert!((0..50).any(|_| {
+            forget_definitions();
+            let epoch = grid::epoch();
+            let a1 = Def::shared(&s1).unwrap();
+            let a2 = Def::shared(&s2).unwrap();
+            if !Arc::ptr_eq(&a1, &Def::shared(&s1).unwrap()) || !Arc::ptr_eq(&a2, &Def::shared(&s2).unwrap()) {
+                return false;
+            }
+            let a3 = Def::shared(&s3).unwrap();
+            Arc::ptr_eq(&a3, &Def::shared(&s3).unwrap()) && !Arc::ptr_eq(&a1, &Def::shared(&s1).unwrap()) && epoch == grid::epoch()
+        }));
+        forget_definitions();
+    }
+
+    /// A definition built across a grid-epoch change is discarded instead of being memoized.
+    #[test]
+    fn discards_a_definition_built_across_an_epoch_change() {
+        let s = SpatialRef { proj4: Some("+proj=longlat +datum=WGS84   ".into()), ..Default::default() };
+        assert!((0..50).any(|_| {
+            forget_definitions();
+            ON_BUILD.with(|cell| cell.set(Some(|| crate::register_grid("terrio-memo-test-epoch-race.gsb", vec![0; 16]))));
+            let discarded = Def::shared(&s).unwrap();
+            let epoch = grid::epoch();
+            let kept = Def::shared(&s).unwrap();
+            !Arc::ptr_eq(&discarded, &kept) && Arc::ptr_eq(&kept, &Def::shared(&s).unwrap()) && epoch == grid::epoch()
+        }));
+        forget_definitions();
+    }
+
     /// The memo's lock is one `host::hold_for_fork` takes across a fork, and its hash keys are
     /// drawn before it.
     #[cfg(all(unix, not(target_family = "wasm")))]
@@ -3028,7 +3074,7 @@ mod memo_tests {
         assert!(MEMO_KEYS.get().is_some());
         drop(held);
         crate::host::assert_held_for_fork("definitions", |wait| {
-            let _g = memo().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _g = memo().lock().unwrap_or_else(PoisonError::into_inner);
             wait();
         });
     }

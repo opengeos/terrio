@@ -721,59 +721,34 @@ impl Route {
         let at = At::new(src, x, y, p, false);
         match &self.kind {
             Kind::Same => Some(p),
-            // No transformation at all (a CRS of an unknown datum, defined by its ellipsoid alone):
-            // no shift, PROJ's ballpark transformation.
-            Kind::List(list) if list.is_empty() => report(Some(p), None, false, false),
-            Kind::List(list) => {
-                let c = self.candidates(src, false).expect("a list");
-                datum::transform_with(
-                    &c.ops,
-                    |_, i| c.inside(&at, i),
-                    |i| {
-                        report(
-                            datum::run_op(&list[i].op, p, list[i].reverse, three_d),
-                            Some(&list[i].op),
-                            list[i].reverse,
-                            !c.inside(&at, i),
-                        )
-                    },
-                )
-            }
-            // PROJ's ballpark alone: no shift.
-            Kind::Chains { chains, .. } if chains.is_empty() => report(Some(p), None, false, false),
-            Kind::Chains { chains, ballpark } => {
-                // Heights go through both transformations, as in PROJ's pipeline for the chain (the
-                // conversion to geodetic coordinates and back between them cancelling out), and
-                // are restored after them when the chain keeps them.
-                let run = |c: &Chain| {
+            Kind::List(_) | Kind::Chains { .. } => {
+                let run_chain = |c: &Chain| {
                     let r = c.run(p, three_d)?;
                     Some(if three_d || !c.rank.keeps_height { r } else { Point { h: p.h, ..r } })
                 };
-                let c = self.candidates(src, true).expect("chains");
-                // A single operation is used for every point, whatever its area, as PROJ does.
-                if chains.len() == 1 && ballpark.is_none() {
-                    return report(run(&chains[0]), Some(&chains[0].rank), false, !c.inside(&at, 0));
-                }
-                for i in c.tries(&at) {
-                    // The ballpark (more accurate than the chains between CRSs that differ by
-                    // their prime meridians alone): no shift.
-                    let Some(chain) = chains.get(i) else { return report(Some(p), None, false, false) };
-                    if let Some(r) = run(chain) {
-                        return report(Some(r), Some(&chain.rank), false, !c.inside(&at, i));
+                match self.pick_candidate(
+                    src,
+                    &at,
+                    true,
+                    |i| {
+                        let Kind::List(list) = &self.kind else { unreachable!() };
+                        datum::run_op(&list[i].op, p, list[i].reverse, three_d)
+                    },
+                    |i| {
+                        let Kind::Chains { chains, .. } = &self.kind else { unreachable!() };
+                        run_chain(&chains[i])
+                    },
+                )? {
+                    Picked::Ballpark => report(Some(p), None, false, false),
+                    Picked::List { index, value, outside } => {
+                        let Kind::List(list) = &self.kind else { unreachable!() };
+                        report(Some(value), Some(&list[index].op), list[index].reverse, outside)
                     }
-                    // A grid the network did not give: PROJ stops on the network error.
-                    if chain.legs.iter().any(|l| l.op.network_failed()) {
-                        return None;
+                    Picked::Chain { index, value, outside } => {
+                        let Kind::Chains { chains, .. } = &self.kind else { unreachable!() };
+                        report(Some(value), Some(&chains[index].rank), false, outside)
                     }
                 }
-                if ballpark.is_some() {
-                    // The ballpark holds every point: no shift.
-                    return report(Some(p), None, false, false);
-                }
-                // No transformation for the point: the first that needs no grid, as PROJ's
-                // `proj_trans`.
-                let i = c.first_without_grids()?;
-                report(run(&chains[i]), Some(&chains[i].rank), false, !c.inside(&at, i))
             }
             Kind::Hub => match self.hub_pick(src, &at) {
                 (Some(s), Some(d)) => {
@@ -793,7 +768,75 @@ impl Route {
     }
 }
 
+/// The candidate chosen by [`Route::pick_candidate`] for a list or chain route.
+enum Picked<T> {
+    List { index: usize, value: T, outside: bool },
+    Chain { index: usize, value: T, outside: bool },
+    Ballpark,
+}
+
 impl Route {
+    /// Shares the `Kind::List` and `Kind::Chains` candidate selection and up-to-three-picks
+    /// fallback between [`Route::apply_reporting`] and [`Route::grid_operations_at`].
+    fn pick_candidate<T>(
+        &self,
+        src: &Def,
+        at: &At,
+        fallback_without_grids: bool,
+        mut try_list: impl FnMut(usize) -> Option<T>,
+        mut try_chain: impl FnMut(usize) -> Option<T>,
+    ) -> Option<Picked<T>> {
+        match &self.kind {
+            Kind::List(list) if list.is_empty() => Some(Picked::Ballpark),
+            Kind::List(list) => {
+                let c = self.candidates(src, false).expect("a list");
+                for i in c.tries(at) {
+                    if let Some(value) = try_list(i) {
+                        return Some(Picked::List { index: i, value, outside: !c.inside(at, i) });
+                    }
+                    if list[i].op.network_failed() {
+                        return None;
+                    }
+                }
+                if !fallback_without_grids {
+                    return None;
+                }
+                let i = c.first_without_grids()?;
+                try_list(i).map(|value| Picked::List { index: i, value, outside: !c.inside(at, i) })
+            }
+            Kind::Chains { chains, .. } if chains.is_empty() => Some(Picked::Ballpark),
+            Kind::Chains { chains, ballpark } => {
+                let c = self.candidates(src, true).expect("chains");
+                // A single operation is used for every point, whatever its area, as PROJ does.
+                if chains.len() == 1 && ballpark.is_none() {
+                    return try_chain(0).map(|value| Picked::Chain { index: 0, value, outside: !c.inside(at, 0) });
+                }
+                for i in c.tries(at) {
+                    // The ballpark (more accurate than the chains between CRSs that differ by
+                    // their prime meridians alone): no shift.
+                    let Some(chain) = chains.get(i) else { return Some(Picked::Ballpark) };
+                    if let Some(value) = try_chain(i) {
+                        return Some(Picked::Chain { index: i, value, outside: !c.inside(at, i) });
+                    }
+                    // A grid the network did not give: PROJ stops on the network error.
+                    if chain.legs.iter().any(|l| l.op.network_failed()) {
+                        return None;
+                    }
+                }
+                if ballpark.is_some() {
+                    // The ballpark holds every point: no shift.
+                    return Some(Picked::Ballpark);
+                }
+                if !fallback_without_grids {
+                    return None;
+                }
+                let i = c.first_without_grids()?;
+                try_chain(i).map(|value| Picked::Chain { index: i, value, outside: !c.inside(at, i) })
+            }
+            Kind::Same | Kind::Hub => unreachable!("handled by caller"),
+        }
+    }
+
     /// The transformations whose grids a point needs, as [`Route::apply_reporting`] tries them:
     /// the best one for the point, and while it does not apply (the point is outside its grid),
     /// the next best, up to three. The first whose grid is missing, else the one that applies.
@@ -804,36 +847,37 @@ impl Route {
         let at = At::new(src, x, y, p, false);
         match &self.kind {
             Kind::Same => Vec::new(),
-            Kind::List(list) => {
-                let c = self.candidates(src, false).expect("a list");
-                for i in c.tries(&at) {
-                    let op = c.ops[i];
-                    // A grid the network did not give, before or by this run, stops the point there, as
-                    // in `apply_reporting`.
-                    if !op.available() || datum::run_op(op, p, list[i].reverse, false).is_some() || op.network_failed() {
-                        return vec![op];
-                    }
+            Kind::List(_) | Kind::Chains { .. } => {
+                let single_chain = matches!(&self.kind, Kind::Chains { chains, ballpark } if chains.len() == 1 && ballpark.is_none());
+                match self.pick_candidate(
+                    src,
+                    &at,
+                    false,
+                    |i| {
+                        let Kind::List(list) = &self.kind else { unreachable!() };
+                        let op = list[i].op.as_ref();
+                        // A grid the network did not give, before or by this run, stops the point
+                        // there, as in `apply_reporting`.
+                        (!op.available() || datum::run_op(op, p, list[i].reverse, false).is_some() || op.network_failed()).then(|| vec![op])
+                    },
+                    |i| {
+                        let Kind::Chains { chains, .. } = &self.kind else { unreachable!() };
+                        let chain = &chains[i];
+                        let legs = || chain.legs.iter().map(|l| l.op.as_ref()).collect::<Vec<_>>();
+                        if single_chain
+                            || chain.legs.iter().any(|l| !l.op.available())
+                            || chain.run(p, false).is_some()
+                            || chain.legs.iter().any(|l| l.op.network_failed())
+                        {
+                            Some(legs())
+                        } else {
+                            None
+                        }
+                    },
+                ) {
+                    Some(Picked::List { value, .. } | Picked::Chain { value, .. }) => value,
+                    Some(Picked::Ballpark) | None => Vec::new(),
                 }
-                // Then the point goes through the first transformation that needs no grid, so no
-                // grid is returned.
-                Vec::new()
-            }
-            Kind::Chains { chains, ballpark } => {
-                let legs = |c: &'a Chain| c.legs.iter().map(|l| l.op.as_ref()).collect::<Vec<_>>();
-                if chains.len() == 1 && ballpark.is_none() {
-                    return legs(&chains[0]);
-                }
-                let c = self.candidates(src, true).expect("chains");
-                for i in c.tries(&at) {
-                    let Some(chain) = chains.get(i) else { return Vec::new() };
-                    if chain.legs.iter().any(|l| !l.op.available())
-                        || chain.run(p, false).is_some()
-                        || chain.legs.iter().any(|l| l.op.network_failed())
-                    {
-                        return legs(chain);
-                    }
-                }
-                Vec::new()
             }
             // Both, or the ballpark (no shift).
             Kind::Hub => match self.hub_pick(src, &at) {

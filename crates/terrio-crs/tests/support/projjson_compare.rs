@@ -78,7 +78,7 @@ fn element_key(field: &str, i: usize, v: &Value) -> String {
 }
 
 /// The leaves of a PROJJSON value by path, values with a unit in metres, degrees or unity.
-fn flatten(v: &Value, path: &str, field: &str, out: &mut BTreeMap<String, Leaf>) {
+fn flatten(v: &Value, path: &str, field: &str, out: &mut BTreeMap<String, Vec<Leaf>>) {
     match v {
         Value::Object(o) => {
             // A value with its unit, `{"value": 3, "unit": "metre"}`, compared as the bare number in
@@ -86,7 +86,7 @@ fn flatten(v: &Value, path: &str, field: &str, out: &mut BTreeMap<String, Leaf>)
             if let (Some(value), Some(u)) = (o.get("value").and_then(Value::as_f64), o.get("unit"))
                 && let Some((factor, kind)) = unit(u)
             {
-                out.insert(path.to_string(), Leaf::Quantity(value * factor, kind));
+                out.entry(path.to_string()).or_default().push(Leaf::Quantity(value * factor, kind));
                 return;
             }
             let is_crs = o.get("type").and_then(Value::as_str).is_some_and(|t| t.ends_with("CRS"));
@@ -107,8 +107,8 @@ fn flatten(v: &Value, path: &str, field: &str, out: &mut BTreeMap<String, Leaf>)
                 if k == "unit"
                     && let Some((factor, kind)) = unit(x)
                 {
-                    out.insert(format!("{p}.factor"), Leaf::Number(factor));
-                    out.insert(p, Leaf::Text(kind));
+                    out.entry(format!("{p}.factor")).or_default().push(Leaf::Number(factor));
+                    out.entry(p).or_default().push(Leaf::Text(kind));
                     continue;
                 }
                 flatten(x, &p, k, out);
@@ -120,16 +120,16 @@ fn flatten(v: &Value, path: &str, field: &str, out: &mut BTreeMap<String, Leaf>)
             }
         }
         Value::Number(n) => {
-            out.insert(path.to_string(), Leaf::Number(n.as_f64().unwrap()));
+            out.entry(path.to_string()).or_default().push(Leaf::Number(n.as_f64().unwrap()));
         }
         Value::String(s) => {
-            out.insert(path.to_string(), Leaf::Text(s.clone()));
+            out.entry(path.to_string()).or_default().push(Leaf::Text(s.clone()));
         }
         Value::Bool(b) => {
-            out.insert(path.to_string(), Leaf::Bool(*b));
+            out.entry(path.to_string()).or_default().push(Leaf::Bool(*b));
         }
         Value::Null => {
-            out.insert(path.to_string(), Leaf::Null);
+            out.entry(path.to_string()).or_default().push(Leaf::Null);
         }
     }
 }
@@ -142,14 +142,14 @@ pub fn compare(ours: &Value, proj: &Value) -> String {
     let mut paths: Vec<&str> = a.keys().chain(b.keys()).map(String::as_str).collect();
     paths.sort_unstable();
     paths.dedup();
-    paths.retain(|p| match (a.get(*p), b.get(*p)) {
-        (Some(x), Some(y)) => !x.same(y),
-        _ => true,
-    });
-    // A number that differs carries the decade of the difference (`~-3` for millimetres to
-    // centimetres), so that a larger error at a path that already differs shows too.
-    let decade = |p: &str| match (a.get(p), b.get(p)) {
-        (Some(Leaf::Number(x) | Leaf::Quantity(x, _)), Some(Leaf::Number(y) | Leaf::Quantity(y, _))) if x != y => {
+    paths.retain(
+        |p| !matches!((a.get(*p), b.get(*p)), (Some(xs), Some(ys)) if xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| x.same(y))),
+    );
+    // A path collision on terrio's side is surfaced explicitly (`*N`), and a single differing
+    // number carries the decade of the difference (`~-3` for millimetres to centimetres).
+    let decade = |p: &str| match (a.get(p).map(Vec::as_slice), b.get(p).map(Vec::as_slice)) {
+        (Some(xs), _) if xs.len() > 1 => format!("{p}*{}", xs.len()),
+        (Some([Leaf::Number(x) | Leaf::Quantity(x, _)]), Some([Leaf::Number(y) | Leaf::Quantity(y, _)])) if x != y => {
             format!("{p}~{}", (x - y).abs().log10().floor())
         }
         _ => p.to_string(),
@@ -233,5 +233,114 @@ pub fn check_recorded(path: &str, found: &str) {
             gone.iter().take(20).map(|l| l.as_str()).collect::<Vec<_>>().join("\n"),
             came.iter().take(20).map(|l| l.as_str()).collect::<Vec<_>>().join("\n")
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Map, json};
+
+    /// Mirrors `scripts/gen_projjson_corpus.py::strip` to verify both filter rules agree.
+    fn strip(value: &Value, field: &str) -> Value {
+        match value {
+            Value::Object(o) => {
+                let is_crs = o.get("type").and_then(Value::as_str).is_some_and(|t| t.ends_with("CRS"));
+                let kept = |k: &str| -> bool {
+                    if matches!(k, "id" | "ids") {
+                        return is_crs || matches!(field, "method" | "parameters");
+                    }
+                    if k == "name" {
+                        return !matches!(field, "axis" | "conversion");
+                    }
+                    !LEFT_OUT.contains(&k) && !matches!(k, "abbreviation" | "members" | "accuracy")
+                };
+                let mut out = Map::new();
+                for (k, v) in o {
+                    if kept(k) {
+                        out.insert(k.clone(), strip(v, k));
+                    }
+                }
+                Value::Object(out)
+            }
+            Value::Array(a) => Value::Array(a.iter().map(|v| strip(v, field)).collect()),
+            _ => value.clone(),
+        }
+    }
+
+    #[test]
+    fn path_collision_is_not_hidden_by_matching_second_leaf() {
+        let ours = json!({
+            "type": "ProjectedCRS",
+            "conversion": {
+                "parameters": [
+                    { "name": "lat_1", "value": 10.0, "unit": "degree" },
+                    { "name": "lat_1", "value": 20.0, "unit": "degree" }
+                ]
+            }
+        });
+        let proj = json!({
+            "type": "ProjectedCRS",
+            "conversion": {
+                "parameters": [
+                    { "name": "lat_1", "value": 20.0, "unit": "degree" }
+                ]
+            }
+        });
+        assert_eq!(compare(&ours, &proj), "conversion.parameters[lat_1]*2");
+    }
+
+    #[test]
+    fn strip_and_flatten_agree_on_left_out_fields() {
+        let raw = json!({
+            "$schema": "https://proj.org/schemas/v0.7/projjson.schema.json",
+            "type": "ProjectedCRS",
+            "name": "Example CRS",
+            "id": { "authority": "EPSG", "code": 9999 },
+            "ids": [{ "authority": "EPSG", "code": 9999 }],
+            "usages": [{ "scope": "Engineering", "area": "World", "bbox": [-90, -180, 90, 180] }],
+            "scope": "Engineering",
+            "area": "World",
+            "bbox": { "south_latitude": -90 },
+            "remarks": "CRS remark",
+            "remark": "singular remark",
+            "base_crs": {
+                "type": "GeographicCRS",
+                "name": "WGS 84",
+                "id": { "authority": "EPSG", "code": 4326 },
+                "datum_ensemble": {
+                    "name": "WGS 84 ensemble",
+                    "id": { "authority": "EPSG", "code": 6326 },
+                    "members": [{ "name": "WGS 84 (G2139)" }],
+                    "accuracy": "2.0"
+                },
+                "datum": {
+                    "type": "GeodeticReferenceFrame",
+                    "name": "World Geodetic System 1984",
+                    "id": { "authority": "EPSG", "code": 6326 },
+                    "ellipsoid": {
+                        "name": "WGS 84",
+                        "id": { "authority": "EPSG", "code": 7030 },
+                        "semi_major_axis": 6378137,
+                        "inverse_flattening": 298.257223563
+                    }
+                }
+            },
+            "conversion": {
+                "name": "Ignored conversion name",
+                "id": { "authority": "EPSG", "code": 16001 },
+                "method": { "name": "Transverse Mercator", "id": { "authority": "EPSG", "code": 9807 } },
+                "parameters": [
+                    { "name": "Latitude of natural origin", "value": 0.0, "unit": "degree", "id": { "authority": "EPSG", "code": 8801 } }
+                ]
+            },
+            "coordinate_system": {
+                "subtype": "Cartesian",
+                "axis": [
+                    { "name": "Easting", "abbreviation": "E", "direction": "east", "unit": "metre", "id": { "authority": "EPSG", "code": 1 } }
+                ]
+            }
+        });
+        assert_eq!(compare(&raw, &strip(&raw, "")), "");
     }
 }
