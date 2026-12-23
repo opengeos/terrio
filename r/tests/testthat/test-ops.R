@@ -897,6 +897,13 @@ test_that("tr_warp and tr_dem warn before computing when in-memory output exceed
   on.exit(unlink(c(dst_w, dst_d)), add = TRUE)
   expect_no_warning(tr_warp(r, "EPSG:3857", dst = dst_w))
   expect_no_warning(tr_dem(r, "slope", dst = dst_d))
+
+  # Invalid options (including dst-only options) error before emitting the memory warning
+  options(warn = 2L)
+  expect_error(tr_warp(r, format = "GTiff"), "apply when `dst` is given")
+  expect_error(tr_dem(r, "slope", format = "GTiff"), "apply when `dst` is given")
+  expect_error(tr_dem(r, "slope", max_memory_mib = 64), "apply when `dst` is given")
   expect_error(tr_dem(r, "slope", alpha = TRUE), "color-relief")
   expect_error(tr_dem(r, "slope", band = 2L), "band #2")
+  options(warn = old_warn)
 })

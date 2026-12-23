@@ -301,7 +301,13 @@ tr_warp <- function(
   et_val <- as.double(error_threshold)
   ovr_str <- opt_str(overview)
   kv_str <- opt_str(kernel_version)
+  fmt_str <- opt_str(format)
+  cmp_str <- opt_str(compress)
+  ts_int <- if (is.null(tile_size)) 0L else as.integer(tile_size)
   if (is.null(dst)) {
+    if (nzchar(fmt_str) || nzchar(cmp_str) || ts_int > 0L || bigtiff || length(keys) > 0L) {
+      stop("`format`, `compress`, `tile_size`, `bigtiff` and `options` apply when `dst` is given", call. = FALSE)
+    }
     est_bytes <- .with_rast_io(x, function(rh) {
       tr_warp_planned_bytes_impl(
         rh,
@@ -361,9 +367,9 @@ tr_warp <- function(
       wo_kv$keys,
       wo_kv$vals,
       opt_str(dst),
-      opt_str(format),
-      opt_str(compress),
-      if (is.null(tile_size)) 0L else as.integer(tile_size),
+      fmt_str,
+      cmp_str,
+      ts_int,
       bigtiff,
       keys,
       vals,
@@ -686,7 +692,17 @@ tr_dem <- function(
   alt_d <- num(altitude, "altitude")
   alg_str <- opt_str(alg)
   kv_str <- as.character(kernel_version)[1L]
+  fmt_str <- opt_str(format)
+  cmp_str <- opt_str(compress)
+  ts_int <- if (is.null(tile_size)) 0L else as.integer(tile_size)[1L]
+  mm_d <- num(max_memory_mib, "max_memory_mib")
   if (is.null(dst)) {
+    if (!is.nan(mm_d)) {
+      stop("`max_memory_mib` applies when `dst` is given", call. = FALSE)
+    }
+    if (nzchar(fmt_str) || nzchar(cmp_str) || ts_int > 0L || bigtiff || length(keys) > 0L) {
+      stop("`format`, `compress`, `tile_size`, `bigtiff` and `options` apply when `dst` is given", call. = FALSE)
+    }
     est_bytes <- .with_rast_io(x, function(rh) {
       tr_dem_planned_bytes_impl(
         rh,
@@ -739,14 +755,14 @@ tr_dem <- function(
       alpha,
       exact_color_entry,
       nearest_color_entry,
-      opt_str(format),
-      opt_str(compress),
-      if (is.null(tile_size)) 0L else as.integer(tile_size)[1L],
+      fmt_str,
+      cmp_str,
+      ts_int,
       bigtiff,
       keys,
       vals,
       kv_str,
-      num(max_memory_mib, "max_memory_mib")
+      mm_d
     )
   })
   .wrap_dst_rast(h, dst)
