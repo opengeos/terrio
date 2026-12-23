@@ -994,9 +994,25 @@ fn streamed_singlepart_and_vertices_match_whole_layer_across_chunks() {
         geometry: None,
         attributes: vec![terrio::FieldValue::Integer(103), terrio::FieldValue::Text("c".into())],
     });
+    layer.push(terrio::Feature {
+        fid: 4,
+        geometry: Some(terrio::Geometry::MultiPolygon(vec![(
+            terrio::vector::Ring(vec![
+                terrio::vector::Coord::xyz(6., 0., 3.),
+                terrio::vector::Coord::xyz(7., 0., 3.),
+                terrio::vector::Coord::xyz(7., 1., 3.),
+                terrio::vector::Coord::xyz(6., 1., 3.),
+                terrio::vector::Coord::xyz(6., 0., 3.),
+            ]),
+            vec![],
+        )])),
+        attributes: vec![terrio::FieldValue::Integer(104), terrio::FieldValue::Text("d".into())],
+    });
     terrio::write_vector(&[layer], d.join("in.gpkg").to_str().unwrap(), &Default::default()).unwrap();
 
-    for cmd in ["singlepart", "vertices"] {
+    for (cmd, op) in
+        [("singlepart", terrio::ops::vector_geom::GeometryOp::Singlepart), ("vertices", terrio::ops::vector_geom::GeometryOp::Vertices)]
+    {
         ok(&[cmd, "in.gpkg", &format!("{cmd}_stream.gpkg")], d);
         ok(&[cmd, "in.gpkg", &format!("{cmd}_whole.gpkg"), "--overwrite"], d);
         let s = first(&d.join(format!("{cmd}_stream.gpkg")));
@@ -1012,23 +1028,33 @@ fn streamed_singlepart_and_vertices_match_whole_layer_across_chunks() {
             assert_eq!((a.fid, &a.geometry, &a.attributes), (b.fid, &b.geometry, &b.attributes));
         }
 
-        // Exercise real chunk boundaries through `stream::convert` with `chunk_size: 1`.
-        let op = if cmd == "singlepart" {
-            terrio::ops::vector_geom::GeometryOp::Singlepart
-        } else {
-            terrio::ops::vector_geom::GeometryOp::Vertices
-        };
-        let chunked_out = d.join(format!("{cmd}_chunk1.gpkg"));
-        let opts = terrio::stream::ConvertOptions {
-            chunk_size: 1,
-            translate: terrio::ops::vector_filter::VectorTranslateOptions { geometry_op: Some(op), ..Default::default() },
-            ..Default::default()
-        };
-        terrio::stream::convert(d.join("in.gpkg").to_str().unwrap(), chunked_out.to_str().unwrap(), &opts).unwrap();
-        let c = first(&chunked_out);
-        assert_eq!(c.features.len(), w.features.len());
-        for (a, b) in c.features.iter().zip(&w.features) {
-            assert_eq!((a.fid, &a.geometry, &a.attributes), (b.fid, &b.geometry, &b.attributes));
+        // Exercise actual chunk boundaries through `stream::convert` (chunk_size = 1).
+        for ext in ["gpkg", "geojson"] {
+            let chunked = d.join(format!("{cmd}_chunk1.{ext}"));
+            let whole_ext = d.join(format!("{cmd}_whole_cmp.{ext}"));
+            ok(&[cmd, "in.gpkg", whole_ext.file_name().unwrap().to_str().unwrap(), "--overwrite"], d);
+            let opts = terrio::stream::ConvertOptions {
+                chunk_size: 1,
+                translate: terrio::ops::vector_filter::VectorTranslateOptions {
+                    geometry_op: Some(op.clone()),
+                    strict_geometry_op: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            terrio::stream::convert(d.join("in.gpkg").to_str().unwrap(), chunked.to_str().unwrap(), &opts).unwrap();
+            let c = first(&chunked);
+            let we = first(&whole_ext);
+            assert_eq!(c.geom_type, we.geom_type);
+            assert_eq!(c.crs.as_ref().map(|c| (c.epsg, c.wkt.as_deref())), we.crs.as_ref().map(|c| (c.epsg, c.wkt.as_deref())));
+            assert_eq!(
+                c.schema.fields().iter().map(|f| (f.name.clone(), f.field_type)).collect::<Vec<_>>(),
+                we.schema.fields().iter().map(|f| (f.name.clone(), f.field_type)).collect::<Vec<_>>()
+            );
+            assert_eq!(c.features.len(), we.features.len());
+            for (a, b) in c.features.iter().zip(&we.features) {
+                assert_eq!((a.fid, &a.geometry, &a.attributes), (b.fid, &b.geometry, &b.attributes));
+            }
         }
     }
 

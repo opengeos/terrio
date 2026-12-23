@@ -3,6 +3,7 @@
 
 use crate::vector::{Coord, Ring};
 use crate::{Error, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Result};
+use std::borrow::Cow;
 
 /// Computes the planar 2D centroid of `g`, returning `Ok(None)` when `g` has no coordinates and
 /// an `InvalidArgument` error (without feature prefix) when any XY coordinate is non-finite.
@@ -61,6 +62,7 @@ pub(crate) fn singlepart_layer_type(t: Option<GeometryType>) -> Option<GeometryT
     })
 }
 
+// Used by `singleparts`, `vector_filter::translate_layer`, and guarded in `stream::convert`.
 pub(crate) fn infer_multicurve_singlepart_type(features: &[Feature]) -> Option<GeometryType> {
     let mut uniform: Option<GeometryType> = None;
     for g in features.iter().filter_map(|f| f.geometry.as_ref()) {
@@ -74,24 +76,41 @@ pub(crate) fn infer_multicurve_singlepart_type(features: &[Feature]) -> Option<G
     uniform
 }
 
-pub(crate) fn expand_singleparts_chunk(features: Vec<Feature>, next_fid: &mut u64) -> Vec<Feature> {
-    let mut out = Vec::with_capacity(features.len());
-    for f in features {
-        let mut attrs = f.attributes;
-        match f.geometry {
-            None => {
-                out.push(Feature { fid: *next_fid, geometry: None, attributes: attrs });
-                *next_fid += 1;
-            }
-            Some(g) => {
-                let parts = super::vector_filter::explode(&g);
-                let len = parts.len();
-                for (idx, part) in parts.into_iter().enumerate() {
-                    let attributes = if idx + 1 == len { std::mem::take(&mut attrs) } else { attrs.clone() };
-                    out.push(Feature { fid: *next_fid, geometry: Some(part), attributes });
-                    *next_fid += 1;
+pub(crate) fn expand_singleparts_chunk<'a>(features: impl IntoIterator<Item = Cow<'a, Feature>>, next_fid: &mut u64) -> Vec<Feature> {
+    let iter = features.into_iter();
+    let mut out = Vec::with_capacity(iter.size_hint().0);
+    for f in iter {
+        match f {
+            Cow::Owned(f) => {
+                let mut attrs = f.attributes;
+                match f.geometry {
+                    None => {
+                        out.push(Feature { fid: *next_fid, geometry: None, attributes: attrs });
+                        *next_fid += 1;
+                    }
+                    Some(g) => {
+                        let parts = super::vector_filter::explode(&g);
+                        let len = parts.len();
+                        for (idx, part) in parts.into_iter().enumerate() {
+                            let attributes = if idx + 1 == len { std::mem::take(&mut attrs) } else { attrs.clone() };
+                            out.push(Feature { fid: *next_fid, geometry: Some(part), attributes });
+                            *next_fid += 1;
+                        }
+                    }
                 }
             }
+            Cow::Borrowed(f) => match &f.geometry {
+                None => {
+                    out.push(Feature { fid: *next_fid, geometry: None, attributes: f.attributes.clone() });
+                    *next_fid += 1;
+                }
+                Some(g) => {
+                    for part in super::vector_filter::explode(g) {
+                        out.push(Feature { fid: *next_fid, geometry: Some(part), attributes: f.attributes.clone() });
+                        *next_fid += 1;
+                    }
+                }
+            },
         }
     }
     out
@@ -110,7 +129,7 @@ pub(crate) fn expand_singleparts_chunk(features: Vec<Feature>, next_fid: &mut u6
 pub fn singleparts(layer: &Layer) -> Layer {
     let mut out = header(layer, singlepart_layer_type(layer.geom_type));
     let mut next_fid = 1u64;
-    out.features = expand_singleparts_chunk(layer.features.clone(), &mut next_fid);
+    out.features = expand_singleparts_chunk(layer.features.iter().map(Cow::Borrowed), &mut next_fid);
     if layer.geom_type == Some(GeometryType::MultiCurve) {
         out.geom_type = infer_multicurve_singlepart_type(&out.features);
     }
@@ -129,21 +148,40 @@ pub(crate) fn extend_vertices_schema(out: &mut Layer) {
     }
 }
 
-pub(crate) fn expand_vertices_chunk(features: Vec<Feature>, base_fields: usize, next_fid: &mut u64) -> Vec<Feature> {
+pub(crate) fn expand_vertices_chunk<'a>(
+    features: impl IntoIterator<Item = Cow<'a, Feature>>,
+    base_fields: usize,
+    next_fid: &mut u64,
+) -> Vec<Feature> {
     let mut out = Vec::new();
     for f in features {
-        let Some(g) = f.geometry else { continue };
-        let mut base_attributes = f.attributes;
-        base_attributes.resize(base_fields, FieldValue::Null);
+        let Some(g) = f.geometry.as_ref() else { continue };
+        let parts = super::vector_filter::explode(g);
+        if parts.is_empty() {
+            continue;
+        }
         let fid_str = f.fid.to_string();
-        for (part, g) in super::vector_filter::explode(&g).iter().enumerate() {
+        let base_attributes: Cow<'_, [FieldValue]> = match f {
+            Cow::Owned(f) => {
+                let mut attrs = f.attributes;
+                attrs.resize(base_fields, FieldValue::Null);
+                Cow::Owned(attrs)
+            }
+            Cow::Borrowed(f) if f.attributes.len() == base_fields => Cow::Borrowed(f.attributes.as_slice()),
+            Cow::Borrowed(f) => {
+                let mut attrs = f.attributes.clone();
+                attrs.resize(base_fields, FieldValue::Null);
+                Cow::Owned(attrs)
+            }
+        };
+        for (part, g) in parts.iter().enumerate() {
             let mut emit = |coords: &[Coord], ring: Option<usize>| {
                 // Drivers may omit a ring's closing coordinate in the data model. Include it
                 // consistently, whether or not the source format stored it explicitly.
                 let close = ring.is_some() && crate::vector::ring_needs_closing(coords);
                 for (vertex, c) in coords.iter().chain(coords.first().filter(|_| close)).enumerate() {
                     let mut attributes = Vec::with_capacity(base_fields + 4);
-                    attributes.extend_from_slice(&base_attributes);
+                    attributes.extend_from_slice(base_attributes.as_ref());
                     attributes.extend([
                         FieldValue::Text(fid_str.clone()),
                         FieldValue::Integer(part as i64),
@@ -197,7 +235,7 @@ pub fn vertices(layer: &Layer) -> Layer {
     let mut out = header(layer, Some(GeometryType::Point));
     extend_vertices_schema(&mut out);
     let mut next_fid = 1u64;
-    out.features = expand_vertices_chunk(layer.features.clone(), layer.schema.len(), &mut next_fid);
+    out.features = expand_vertices_chunk(layer.features.iter().map(Cow::Borrowed), layer.schema.len(), &mut next_fid);
     out
 }
 

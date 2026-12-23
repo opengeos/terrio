@@ -235,7 +235,7 @@ fn single(t: GeometryType) -> GeometryType {
     }
 }
 
-/// A per-feature geometry operation.
+/// A feature-wise or one-to-many geometry operation applied per layer or chunk.
 #[derive(Debug, Clone, PartialEq)]
 pub enum GeometryOp {
     /// `gdal vector simplify`: topology-preserving simplification (JTS's
@@ -467,7 +467,9 @@ impl GeometryOp {
                 return Err(Error::disabled("vector-ops"));
             }
             Self::Singlepart | Self::Vertices => {
-                return Err(Error::Unsupported("this operation produces multiple features per input: use apply or stream::convert".into()));
+                return Err(Error::Unsupported(
+                    "this operation produces multiple features per input: use apply, Translator, or stream::convert".into(),
+                ));
             }
         }))
     }
@@ -479,7 +481,9 @@ impl GeometryOp {
     /// missing attributes with [`FieldValue::Null`] first).
     pub fn apply_feature(&self, mut f: Feature, layer_type: Option<GeometryType>) -> Result<Option<Feature>> {
         if matches!(self, Self::Singlepart | Self::Vertices) {
-            return Err(Error::Unsupported("this operation produces multiple features per input: use apply or stream::convert".into()));
+            return Err(Error::Unsupported(
+                "this operation produces multiple features per input: use apply, Translator, or stream::convert".into(),
+            ));
         }
         if matches!(self, Self::Validity) {
             #[cfg(feature = "vector-ops")]
@@ -585,10 +589,10 @@ impl GeometryOp {
         strict: bool,
     ) -> Result<Vec<Feature>> {
         if matches!(self, Self::Singlepart) {
-            return Ok(super::geometry::expand_singleparts_chunk(features, next_fid));
+            return Ok(super::geometry::expand_singleparts_chunk(features.into_iter().map(std::borrow::Cow::Owned), next_fid));
         }
         if matches!(self, Self::Vertices) {
-            return Ok(super::geometry::expand_vertices_chunk(features, base_fields, next_fid));
+            return Ok(super::geometry::expand_vertices_chunk(features.into_iter().map(std::borrow::Cow::Owned), base_fields, next_fid));
         }
         if matches!(self, Self::Validity) {
             #[cfg(feature = "vector-ops")]
@@ -656,7 +660,7 @@ impl GeometryOp {
     }
 }
 
-/// Applies a per-feature operation to every feature of a layer.
+/// Applies a geometry operation to every feature of a layer.
 pub fn apply(layer: &Layer, op: &GeometryOp) -> Result<Layer> {
     op.validate()?;
     if matches!(op, GeometryOp::Singlepart) {
@@ -1983,6 +1987,30 @@ mod tests {
                 Err(Error::Unsupported(_))
             ));
         }
+
+        // Direct `Translator` with `Singlepart` on `MultiCurve` declares an unspecified
+        // geometry type (`None`) rather than `MultiCurve`, while expanding curve parts.
+        let mut mc = Layer::new("curves");
+        mc.geom_type = Some(GeometryType::MultiCurve);
+        mc.push(Feature {
+            fid: 1,
+            geometry: Some(Geometry::MultiCurve(vec![crate::vector::Curve::CircularString(vec![
+                Coord::xy(0., 0.),
+                Coord::xy(1., 1.),
+                Coord::xy(2., 0.),
+            ])])),
+            attributes: vec![],
+        });
+        let mut tr = crate::ops::vector_filter::Translator::new(
+            &mc,
+            &crate::ops::vector_filter::VectorTranslateOptions { geometry_op: Some(GeometryOp::Singlepart), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(tr.schema().geom_type, None);
+        let out = tr.apply(mc).unwrap();
+        assert_eq!(out.geom_type, None);
+        assert_eq!(out.features.len(), 1);
+        assert_eq!(out.features[0].geometry.as_ref().map(Geometry::geom_type), Some(GeometryType::CircularString));
     }
 
     #[cfg(not(feature = "vector-ops"))]

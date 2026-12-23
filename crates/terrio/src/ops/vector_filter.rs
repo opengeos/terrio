@@ -205,6 +205,7 @@ fn translate_layer<'a>(
 ) -> Result<Layer> {
     let mut t = Translator::with_limit(layer, o, sql_limit)?;
     let mut out = t.apply_iter(features)?;
+    // Matches `ops::geometry::singleparts`; `stream::convert` falls back here for `MultiCurve`.
     if o.geometry_op == Some(crate::ops::vector_geom::GeometryOp::Singlepart)
         && o.geometry_type.is_none()
         && layer.geom_type == Some(GeometryType::MultiCurve)
