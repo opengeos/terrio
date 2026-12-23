@@ -21,6 +21,8 @@
 //! grids and swaths, COSMO-SkyMed, ODIM, GCPs from latitude and longitude arrays) is not read.
 
 use super::common::{self, Interleave, Layout};
+#[cfg(any(unix, windows))]
+use super::hdf5_contiguous::{Contiguous, SharedFile};
 use super::hdfeos::{Eos, FieldKind};
 use crate::dataset::fallible;
 use crate::formats::RasterDriver;
@@ -594,6 +596,15 @@ pub(crate) fn open_lazy(path: &Path, name: &str, subdataset: Option<&str>, keep:
     // memory there: it is read whole so the copy is released after decoding instead of being
     // retained inside `Hdf5Window`.
     let by_window = cfg!(any(unix, windows)) || !signature_offset(path).is_some_and(|offset| offset > 0);
+    #[cfg(any(unix, windows))]
+    {
+        // One open file for the metadata and the pixels, so that both are of the same file.
+        let file = std::sync::Arc::new(std::fs::File::open(path).map_err(|e| err(path, hdf5_reader::error::Error::Io(e)))?);
+        let storage = SharedFile::new(file.clone()).map_err(|e| err(path, hdf5_reader::error::Error::Io(e)))?;
+        let f = open_storage(std::sync::Arc::new(storage), path)?;
+        open_lazy_from(f, Some(file), path, name, subdataset, by_window, keep)
+    }
+    #[cfg(not(any(unix, windows)))]
     open_lazy_file(open_file(path)?, path, name, subdataset, by_window, keep)
 }
 
@@ -607,12 +618,42 @@ pub(crate) fn open_lazy_file(
     by_window: bool,
     keep: Box<dyn Send + Sync>,
 ) -> Result<Opened> {
+    open_lazy_from(f, None, path, name, subdataset, by_window, keep)
+}
+
+/// [`open_lazy_file`], with the local file `f` was opened from, when it is one.
+fn open_lazy_from(
+    f: Hdf5File,
+    file: Option<std::sync::Arc<std::fs::File>>,
+    path: &Path,
+    name: &str,
+    subdataset: Option<&str>,
+    by_window: bool,
+    keep: Box<dyn Send + Sync>,
+) -> Result<Opened> {
     match read_selected(&f, path, name, subdataset, by_window, true)? {
         Read::Window(ds, plan) => {
             let dataset = f.dataset(&plan.path).map_err(|e| err(path, e))?;
             let inputs = vec![name.to_string()];
+            #[cfg(any(unix, windows))]
+            let contiguous = file
+                // A plan can cover fewer values than the dataset (one band over a 3-D swath dataset).
+                .filter(|_| {
+                    dataset_bytes(&[plan.cols, plan.rows, plan.bands], Some(plan.t.element_size()), &plan.path).ok() == Some(plan.whole_len)
+                })
+                .and_then(|file| Contiguous::new(&f, &dataset, plan.whole_len, file));
+            #[cfg(not(any(unix, windows)))]
+            let _ = file;
             let mut window = Hdf5Window {
-                inner: std::sync::Arc::new(Hdf5WindowInner { dataset, _file: f, path: path.to_path_buf(), plan, _keep: keep }),
+                inner: std::sync::Arc::new(Hdf5WindowInner {
+                    dataset,
+                    #[cfg(any(unix, windows))]
+                    contiguous,
+                    _file: f,
+                    path: path.to_path_buf(),
+                    plan,
+                    _keep: keep,
+                }),
                 inputs,
             };
             // The first pixel, and (when that pixel fell in an unwritten fill-value chunk) the first
@@ -1004,6 +1045,9 @@ fn read_dataset(
 
 struct Hdf5WindowInner {
     dataset: hdf5_reader::dataset::Dataset,
+    /// The stored values, for a contiguous dataset of a local file.
+    #[cfg(any(unix, windows))]
+    contiguous: Option<Contiguous>,
     /// Keeps the file's metadata and chunk cache beside the dataset.
     _file: Hdf5File,
     path: std::path::PathBuf,
@@ -1247,6 +1291,43 @@ impl Hdf5Window {
         })
     }
 
+    /// A window of a contiguous dataset of a local file whose stored bytes are already the pixels
+    /// (the host's byte order and size), read straight into them. `None` for any other dataset.
+    #[cfg(any(unix, windows))]
+    fn read_stored(&self, w: crate::Window, bands: &[usize], cancel: Option<&crate::cancel::Cancellation>) -> Result<Option<RasterData>> {
+        use hdf5_reader::H5Type;
+        let p = &self.inner.plan;
+        let Some(contiguous) = &self.inner.contiguous else { return Ok(None) };
+        let n = fallible::len(&[w.width, w.height, bands.len()], "an HDF5 window")?;
+        macro_rules! stored {
+            ($t:ty, $variant:ident) => {{
+                if size_of::<$t>() != p.t.element_size() || !<$t as H5Type>::native_copy_compatible(self.inner.dataset.dtype()) {
+                    return Ok(None);
+                }
+                checked_peak_bytes(&[dataset_bytes(&[n], Some(size_of::<$t>()), &p.path)?], fallible::usable_memory(), &p.path)?;
+                let mut out: Vec<$t> = fallible::filled(n, 0 as $t, "an HDF5 window")?;
+                contiguous.read((p.cols, p.rows), w, bands, &mut out, cancel).map_err(|e| match e {
+                    Error::Io(e) => err(&self.inner.path, e),
+                    e => e,
+                })?;
+                RasterData::$variant(out)
+            }};
+        }
+        use crate::raster::DataType as D;
+        Ok(Some(match p.t.data_type {
+            D::U8 => stored!(u8, U8),
+            D::I8 => stored!(i8, I8),
+            D::U16 => stored!(u16, U16),
+            D::I16 => stored!(i16, I16),
+            D::U32 => stored!(u32, U32),
+            D::I32 => stored!(i32, I32),
+            D::U64 => stored!(u64, U64),
+            D::I64 => stored!(i64, I64),
+            D::F32 => stored!(f32, F32),
+            D::F64 => stored!(f64, F64),
+        }))
+    }
+
     /// The whole of a non-chunked dataset whose stored bytes are already the pixels (the host's
     /// byte order and size), read straight into them: no raw buffer, and no sample-by-sample copy
     /// of it into a second one (`decode_parts`).
@@ -1340,6 +1421,10 @@ impl crate::cog::WindowSource for Hdf5Window {
         let bands_of_dataset = p.bands;
         let bands = crate::cog::read_bands(bands, bands_of_dataset)?;
         fallible::check_raster_buffer("a window", window.width, window.height, bands.len(), p.t.data_type)?;
+        #[cfg(any(unix, windows))]
+        if let Some(data) = self.read_stored(window, &bands, cancel)? {
+            return Ok(data);
+        }
         if window == crate::Window::full(p.cols, p.rows) && bands.iter().copied().eq(1..=bands_of_dataset) {
             // The whole dataset. A non-chunked one of a host-order type is read straight into the
             // pixels (`read_whole_into_pixels`). Any other is read as the whole read reads it: its
@@ -1946,7 +2031,15 @@ mod tests {
             };
             plan.bands = bands.unwrap_or(plan.bands);
             let dataset = f.dataset(&plan.path).unwrap();
-            let inner = Hdf5WindowInner { dataset, _file: f, path: path.clone(), plan, _keep: Box::new(()) };
+            let inner = Hdf5WindowInner {
+                dataset,
+                #[cfg(any(unix, windows))]
+                contiguous: None,
+                _file: f,
+                path: path.clone(),
+                plan,
+                _keep: Box::new(()),
+            };
             (Hdf5Window { inner: std::sync::Arc::new(inner), inputs: Vec::new() }, read(&path, file, Some(&sub)).unwrap())
         };
         let full_read = |source: &mut Hdf5Window| {
@@ -2009,7 +2102,15 @@ mod tests {
             plan.bands = 1;
             let layer = plan.cols * plan.rows;
             let dataset_in_file = f.dataset(&plan.path).unwrap();
-            let inner = Hdf5WindowInner { dataset: dataset_in_file, _file: f, path: path.clone(), plan, _keep: Box::new(()) };
+            let inner = Hdf5WindowInner {
+                dataset: dataset_in_file,
+                #[cfg(any(unix, windows))]
+                contiguous: None,
+                _file: f,
+                path: path.clone(),
+                plan,
+                _keep: Box::new(()),
+            };
             let mut source = Hdf5Window { inner: std::sync::Arc::new(inner), inputs: Vec::new() };
             assert!(source.read_whole_into_pixels().unwrap().is_none(), "{dataset}");
             let window = crate::Window::full(source.inner.plan.cols, source.inner.plan.rows);
@@ -2042,6 +2143,92 @@ mod tests {
         // Drop the last row (4 bytes) so headers and the first row remain intact.
         std::fs::write(&path, &full[..full.len() - 4]).unwrap();
         assert!(open_lazy(&path, path.to_str().unwrap(), None, Box::new(())).is_err());
+    }
+
+    /// Windows of contiguous datasets of a local file are read from it straight into the pixels, with
+    /// the values of the reads through `hdf5-reader`: any window and order of bands, after a user
+    /// block too. A big-endian, compact, chunked or never written dataset is not read that way.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn windows_of_contiguous_datasets_are_read_into_the_pixels() {
+        use crate::cog::WindowSource;
+        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+        let cases = [
+            ("hdf5_layouts.h5", "written_f4", true),
+            ("hdf5_layouts.h5", "written_i2", true),
+            ("hdf5_user_block.h5", "d", true),
+            ("hdf5_layouts.h5", "fill_f4", false),
+            ("hdf5_layouts.h5", "compact_i2", false),
+            ("hdf5_big_endian.h5", "f4_contiguous", false),
+            ("hdf5_big_endian.h5", "f4_chunked", false),
+            ("hdf5_user_block.h5", "chunked", false),
+        ];
+        for (file, dataset, stored) in cases {
+            let path = data.join(file);
+            let sub = format!("//{dataset}");
+            let source = |lazy: Option<std::sync::Arc<std::fs::File>>| {
+                let f = open_file(&path).unwrap();
+                let Read::Window(_, plan) = read_selected(&f, &path, file, Some(&sub), true, true).unwrap() else {
+                    panic!("{dataset}: not by window")
+                };
+                let dataset = f.dataset(&plan.path).unwrap();
+                let contiguous = lazy.and_then(|file| Contiguous::new(&f, &dataset, plan.whole_len, file));
+                let inner = Hdf5WindowInner { dataset, contiguous, _file: f, path: path.clone(), plan, _keep: Box::new(()) };
+                Hdf5Window { inner: std::sync::Arc::new(inner), inputs: Vec::new() }
+            };
+            let mut by_library = source(None);
+            let mut direct = source(Some(std::sync::Arc::new(std::fs::File::open(&path).unwrap())));
+            let (cols, rows, bands) = (direct.inner.plan.cols, direct.inner.plan.rows, direct.inner.plan.bands);
+            let full = crate::Window::full(cols, rows);
+            assert_eq!(direct.read_stored(full, &[1], None).unwrap().is_some(), stored, "{dataset}");
+            for y in 0..rows {
+                for x in 0..cols {
+                    for (width, height) in [(1, 1), (cols - x, 1), (1, rows - y), (cols - x, rows - y)] {
+                        let w = crate::Window { x, y, width, height };
+                        for order in [(1..=bands).collect::<Vec<_>>(), (1..=bands).rev().collect(), vec![bands, 1, bands]] {
+                            let expected = by_library.read(0, w, &order).unwrap();
+                            assert_eq!(direct.read(0, w, &order).unwrap().to_f64_vec(), expected.to_f64_vec(), "{dataset} {w:?} {order:?}");
+                        }
+                    }
+                }
+            }
+            assert!(direct.read(0, crate::Window { x: 1, ..full }, &[1]).is_err());
+            assert!(direct.read(0, full, &[bands + 1]).is_err());
+        }
+    }
+
+    /// A contiguous dataset large enough for several threads, opened as a user opens it.
+    #[test]
+    fn a_large_contiguous_dataset_reads_its_values() {
+        use super::super::hdf5_write::{Dataset, File, H5Type, Storage};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.h5");
+        let (bands, rows, cols) = (3, 700, 1100);
+        let value = |b: usize, y: usize, x: usize| ((b * rows + y) * cols + x) as f32;
+        let values = (0..bands * rows * cols).flat_map(|v| (v as f32).to_le_bytes()).collect();
+        let dataset = Dataset {
+            name: "cube".into(),
+            fill: vec![0; 4],
+            dtype: H5Type::Float { size: 4 },
+            shape: Some(vec![bands as u64, rows as u64, cols as u64]),
+            max_shape: None,
+            data: values,
+            storage: Storage::default(),
+            attrs: Vec::new(),
+        };
+        let f = File { attrs: Vec::new(), group_attrs: Vec::new(), datatypes: Vec::new(), datasets: vec![dataset] };
+        std::fs::write(&path, super::super::hdf5_write::encode(&f)).unwrap();
+        let Opened::Window(_, mut source) = open_lazy(&path, path.to_str().unwrap(), None, Box::new(())).unwrap() else {
+            panic!("not by window")
+        };
+        for w in [crate::Window::full(cols, rows), crate::Window { x: 13, y: 7, width: 1000, height: 650 }] {
+            let got = crate::cog::WindowSource::read(&mut *source, 0, w, &[2, 3, 1]).unwrap();
+            let RasterData::F32(got) = got else { panic!("not f32") };
+            let expected = [1, 2, 0]
+                .into_iter()
+                .flat_map(|b| (w.y..w.y + w.height).flat_map(move |y| (w.x..w.x + w.width).map(move |x| value(b, y, x))));
+            assert!(got.into_iter().eq(expected), "{w:?}");
+        }
     }
 
     #[test]
