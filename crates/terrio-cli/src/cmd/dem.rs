@@ -165,7 +165,7 @@ pub fn run(a: Args) -> terrio::Result<()> {
         (None, Some(product)) if same_file(input, output) => return a.out.write_from(&dem(&open(input)?, product, &o)?, output, &[input]),
         (None, Some(product)) => {
             let mut src = open_lazy(input)?;
-            return super::quiet(|| dem_to_path(&mut src, product, &o, output, &a.out.options()?)).map_err(cli_flag_names);
+            return super::quiet_write(output, || dem_to_path(&mut src, product, &o, output, &a.out.options()?)).map_err(cli_flag_names);
         }
         (Some(colors), None) => colors,
         _ => unreachable!("color-relief alone takes a color file"),
@@ -177,7 +177,7 @@ pub fn run(a: Args) -> terrio::Result<()> {
         let map = ColorMap::parse_lazy(&text, &mut src, o.band, pam_statistics(input, o.band), o.max_memory_mib)
             .map_err(super::redact_color_parse_error)
             .map_err(cli_flag_names)?;
-        return super::quiet(|| color_relief_to_path(&mut src, &map, &o, output, &a.out.options()?)).map_err(cli_flag_names);
+        return super::quiet_write(output, || color_relief_to_path(&mut src, &map, &o, output, &a.out.options()?)).map_err(cli_flag_names);
     }
     let ds = open(input)?;
     let map = ColorMap::parse(&text, &ds, o.band, pam_statistics(input, o.band)).map_err(super::redact_color_parse_error)?;

@@ -499,7 +499,7 @@ pub fn edit(a: EditArgs) -> Result<()> {
         Some(out) => {
             existing_output(out, a.overwrite)?;
             let options = terrio::VectorWriteOptions { driver: driver(a.format.as_deref())?, ..Default::default() };
-            super::quiet(|| ve::edit_to(&a.input, out, &o, &options))
+            super::quiet_write(out, || ve::edit_to(&a.input, out, &o, &options))
         }
     }
 }

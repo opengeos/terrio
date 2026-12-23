@@ -559,6 +559,10 @@ fn run_on_this_thread(args: Vec<OsString>, terrio: Option<Vec<OsString>>, on_thr
         }
         return 0;
     }
+    if let Err(error) = cmd::check_stdout_is_new(&args) {
+        eprintln!("terrio: {error}");
+        return 1;
+    }
     let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
         Err(e) => {
