@@ -4276,14 +4276,12 @@ attribute or class, a base class of another topic, an abstract class that extend
 class that no concrete class extends, inheritance cycles, an `ORDERED` role, an association with `OID AS` or
 `EXTENDED`, an association of more than two roles with attributes, an attribute of an association that is mandatory,
 transient, a boolean or an enumeration, a structure outside a topic or of another topic than the class that uses it, `ANYSTRUCTURE`,
-a structure that holds itself, `OID AS`, imports other than
-`INTERLIS`, `VIEW`, `GRAPHIC`, `SIGN` and `REFSYSTEM` definitions, and names that ili2gpkg would
+a structure that holds itself, `OID AS`, a class, a structure, an association or a non-enumeration domain used from an imported model, `VIEW`, `GRAPHIC`, `SIGN` and `REFSYSTEM` definitions, and names that ili2gpkg would
 change in a way terrio does not write (two enumerations whose tables have the same name, which ili2gpkg
 numbers in no fixed order; a third class that repeats a name that is cut in half, which ili2gpkg does not
 return from; a model and a topic of more than 17 letters on a repeated table, or a repeated enumeration table name that would be
 cut; `T_Basket` or `T_Id` as an attribute, and `T_Seq` as an attribute of a structure, with which ili2gpkg fails). Long, reserved and repeated names are
-written as ili2gpkg writes them. The model file must hold one model, in UTF-8 without a byte order mark,
-and no other file given may define that model differently.
+written as ili2gpkg writes them. The header may name several models, each in a file of its own, in UTF-8 without a byte order mark; the models they import must be among the files given, are recorded in `T_ILI2DB_MODEL` as `ili2gpkg` records them (`M{ I1 I2}`, the imports in the order of their names), and give a table only to the enumeration domains the classes use. No other file given may define a model differently.
 Constraints are accepted without being checked, and a `TRANSIENT` attribute has no column, as in
 ili2gpkg.
 

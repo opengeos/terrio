@@ -1962,11 +1962,19 @@ pub(crate) struct Catalog {
     pub models: Vec<Model>,
 }
 
+/// Whether `from` may refer to definitions in `target` (same model or declared in `IMPORTS`).
+fn imports_model(from: &Model, target: &Model) -> bool {
+    target.name == from.name || from.imports.iter().any(|i| i.model == target.name)
+}
+
 /// The file a model was read from, and how many models that file holds.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Origin {
     pub file: usize,
     pub models_in_file: usize,
+    /// Another file defines the same model with identical tokens (e.g. different comments)
+    /// but different bytes.
+    pub different_copy: bool,
 }
 
 impl Catalog {
@@ -2043,7 +2051,11 @@ impl Catalog {
             for mut model in parsed {
                 match catalog.models.iter().position(|m| m.name == model.name) {
                     // The same model twice (copies of one file) is kept once.
-                    Some(at) if catalog.models[at].digest == model.digest => {}
+                    Some(at) if catalog.models[at].digest == model.digest => {
+                        if files[catalog.models[at].origin.file].1 != *bytes {
+                            catalog.models[at].origin.different_copy = true;
+                        }
+                    }
                     Some(at) if sources[at] == name => {
                         return Err(Error::InvalidData(format!("the model {} is twice in {name}, with different contents", model.name)));
                     }
@@ -2055,7 +2067,7 @@ impl Catalog {
                     }
                     None => {
                         sources.push(name);
-                        model.origin = Origin { file, models_in_file: count };
+                        model.origin = Origin { file, models_in_file: count, different_copy: false };
                         catalog.models.push(model);
                     }
                 }
@@ -2130,17 +2142,34 @@ impl Catalog {
     /// topic, of the topics it extends, of the model and of the models imported `UNQUALIFIED`
     /// are in scope unqualified; `Topic.X`, `Model.X` and `Model.Topic.X` name the rest.
     fn lookup<'a>(&'a self, scope: Scope<'a>, name: &str) -> std::result::Result<Defined<'a>, Unresolved> {
-        let in_topic = |m: &'a Model, t: &'a Topic, x: &str| -> Option<Defined<'a>> {
-            self.topic_chain(m, t).into_iter().find_map(|(m, t)| {
-                t.domains.iter().find(|d| d.name == x).map(|d| Defined::Domain(Scope { model: m, topic: Some(t) }, d)).or_else(|| {
-                    t.classes.iter().find(|c| c.name == x).map(|class| Defined::Structure(ClassRef { model: m, topic: Some(t), class }))
+        self.lookup_with_topic(scope, name).map(|(defined, _)| defined)
+    }
+
+    /// [`Self::lookup`], also returning the entry topic named by `name` (before `topic_chain`
+    /// walks any `TOPIC ... EXTENDS`) when the match came from a topic.
+    fn lookup_with_topic<'a>(&'a self, scope: Scope<'a>, name: &str) -> std::result::Result<(Defined<'a>, Option<&'a Topic>), Unresolved> {
+        let in_topic = |m: &'a Model, t: &'a Topic, x: &str| -> Option<(Defined<'a>, Option<&'a Topic>)> {
+            self.topic_chain(m, t)
+                .into_iter()
+                .find_map(|(m, tt)| {
+                    tt.domains.iter().find(|d| d.name == x).map(|d| Defined::Domain(Scope { model: m, topic: Some(tt) }, d)).or_else(|| {
+                        tt.classes
+                            .iter()
+                            .find(|c| c.name == x)
+                            .map(|class| Defined::Structure(ClassRef { model: m, topic: Some(tt), class }))
+                    })
                 })
-            })
+                .map(|defined| (defined, Some(t)))
         };
-        let in_model = |m: &'a Model, x: &str| -> Option<Defined<'a>> {
-            m.domains.iter().find(|d| d.name == x).map(|d| Defined::Domain(Scope { model: m, topic: None }, d)).or_else(|| {
-                m.classes.iter().find(|c| c.name == x).map(|class| Defined::Structure(ClassRef { model: m, topic: None, class }))
-            })
+        let in_model = |m: &'a Model, x: &str| -> Option<(Defined<'a>, Option<&'a Topic>)> {
+            m.domains
+                .iter()
+                .find(|d| d.name == x)
+                .map(|d| Defined::Domain(Scope { model: m, topic: None }, d))
+                .or_else(|| {
+                    m.classes.iter().find(|c| c.name == x).map(|class| Defined::Structure(ClassRef { model: m, topic: None, class }))
+                })
+                .map(|defined| (defined, None))
         };
         let parts: Vec<&str> = name.split('.').collect();
         let found = match parts.as_slice() {
@@ -2539,37 +2568,80 @@ impl Catalog {
         }
     }
 
-    /// The enumeration domain `name` names in `scope`: its name qualified by model and topic, and its values.
-    /// `None` when `name` is not a domain that ends in an enumeration.
-    pub(crate) fn enumeration_domain(&self, scope: Scope<'_>, name: &str) -> Result<Option<(String, EnumValues)>> {
-        match self.lookup(scope, name) {
-            Ok(Defined::Domain(at, domain)) => Ok(self.enum_values(at, domain)?.map(|values| (qualified(at, &domain.name), values))),
+    /// The enumeration domain `name` names in `scope`: its name qualified by model and topic, its
+    /// values, and every topic touched while resolving it (including entry topics of `TOPIC ... EXTENDS`
+    /// and any `EXTENDS` / `ALL OF` dependencies). `None` when `name` is not a domain that ends in an enumeration.
+    pub(crate) fn enumeration_domain<'a>(&'a self, scope: Scope<'a>, name: &str) -> Result<Option<(String, EnumValues, Vec<&'a Topic>)>> {
+        match self.lookup_with_topic(scope, name) {
+            Ok((Defined::Domain(at, domain), entry_topic)) => Ok(self.enum_values(at, domain)?.map(|(values, mut topics)| {
+                if let Some(topic) = entry_topic {
+                    topics.push(topic);
+                }
+                if let Some(topic) = at.topic {
+                    topics.push(topic);
+                }
+                (qualified(at, &domain.name), values, topics)
+            })),
             _ => Ok(None),
         }
     }
 
-    /// The values of a domain: those of the enumeration it is, with its extensions applied.
-    pub(crate) fn enum_values(&self, at: Scope<'_>, domain: &Domain) -> Result<Option<EnumValues>> {
+    /// The values of a domain: those of the enumeration it is, with its extensions applied,
+    /// together with every topic touched across its `EXTENDS` and `ALL OF` dependencies.
+    pub(crate) fn enum_values<'a>(&'a self, at: Scope<'a>, domain: &'a Domain) -> Result<Option<(EnumValues, Vec<&'a Topic>)>> {
+        let mut topics = Vec::new();
         if let Some(Type::AllOf(name)) = &domain.ty {
-            let Ok(Defined::Domain(base_at, base)) = self.lookup(at, name) else { return Ok(None) };
-            return Ok(self.enum_tree(base_at, base, 0)?.map(|e| EnumValues::of(&e.elements, true, false)));
+            let Ok((Defined::Domain(base_at, base), entry_topic)) = self.lookup_with_topic(at, name) else { return Ok(None) };
+            if !imports_model(at.model, base_at.model) {
+                return Err(Error::InvalidData(format!(
+                    "INTERLIS model: the domain {} refers to model {}, which {} does not import",
+                    domain.name, base_at.model.name, at.model.name
+                )));
+            }
+            if let Some(topic) = entry_topic {
+                topics.push(topic);
+            }
+            if let Some(topic) = base_at.topic {
+                topics.push(topic);
+            }
+            return Ok(self.enum_tree(base_at, base, 0, &mut topics)?.map(|e| (EnumValues::of(&e.elements, true, false), topics)));
         }
-        Ok(self.enum_tree(at, domain, 0)?.map(|e| EnumValues::of(&e.elements, false, e.ordered)))
+        Ok(self.enum_tree(at, domain, 0, &mut topics)?.map(|e| (EnumValues::of(&e.elements, false, e.ordered), topics)))
     }
 
     /// The enumeration a domain is, with the elements it adds to those of its base.
-    fn enum_tree(&self, at: Scope<'_>, domain: &Domain, depth: usize) -> Result<Option<Enumeration>> {
+    fn enum_tree<'a>(
+        &'a self,
+        at: Scope<'a>,
+        domain: &'a Domain,
+        depth: usize,
+        topics: &mut Vec<&'a Topic>,
+    ) -> Result<Option<Enumeration>> {
         if depth > MAX_NESTING {
             return Err(Error::InvalidData(format!("INTERLIS model: the domain {} extends itself or nests too deep", domain.name)));
         }
         // `ili2gpkg` cannot map the domain that is `= MANDATORY;` alone: it is not read as an enumeration.
         let Some(Type::Enumeration(own)) = &domain.ty else { return Ok(None) };
         let base = match &domain.extends {
-            Some(name) => match self.lookup(at, name) {
-                Ok(Defined::Domain(_, base)) if base.is_final => {
+            Some(name) => match self.lookup_with_topic(at, name) {
+                Ok((Defined::Domain(base_at, _), _)) if !imports_model(at.model, base_at.model) => {
+                    return Err(Error::InvalidData(format!(
+                        "INTERLIS model: the domain {} extends {name}, which {} does not import",
+                        domain.name, at.model.name
+                    )));
+                }
+                Ok((Defined::Domain(_, base), _)) if base.is_final => {
                     return Err(Error::InvalidData(format!("INTERLIS model: the domain {} extends {name}, which is FINAL", domain.name)));
                 }
-                Ok(Defined::Domain(base_at, base)) => self.enum_tree(base_at, base, depth + 1)?,
+                Ok((Defined::Domain(base_at, base), entry_topic)) => {
+                    if let Some(topic) = entry_topic {
+                        topics.push(topic);
+                    }
+                    if let Some(topic) = base_at.topic {
+                        topics.push(topic);
+                    }
+                    self.enum_tree(base_at, base, depth + 1, topics)?
+                }
                 _ => return Ok(None),
             },
             None => None,
