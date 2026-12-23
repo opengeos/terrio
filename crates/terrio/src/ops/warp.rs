@@ -3431,6 +3431,13 @@ pub(crate) fn virtual_header(source: &RasterDataset, o: &WarpOptions) -> Result<
     Ok(header)
 }
 
+/// Estimate the uncompressed byte size (`width * height * out_bands * dtype_bytes`) of a
+/// single-source warp from metadata alone, without reading or computing any pixels.
+pub fn planned_output_bytes(source: &RasterDataset, o: &WarpOptions) -> Result<u128> {
+    let p = Plan::new(&[source], o)?;
+    Ok((p.grid.width as u128) * (p.grid.height as u128) * (p.alpha.out_bands as u128) * (p.out_type.size_bytes() as u128))
+}
+
 /// Returns whether alpha-band warping is active for `source` under `o`.
 pub(crate) fn has_active_alpha(source: &RasterDataset, o: &WarpOptions) -> Result<bool> {
     let alpha = AlphaLayout::resolve(source, o)?;

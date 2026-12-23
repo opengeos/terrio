@@ -37,8 +37,8 @@ tr_write_vector(
 \code{.nc} or \code{.zarr} suffix selects NetCDF-4 or Zarr v2 output.}
 
 \item{...}{Arguments passed to \code{tr_write_raster()} or \code{tr_write_vector()}.
-For a \code{terrio_mdim} dataset, only \code{overwrite} is accepted (raster and
-vector options do not apply).}
+For a \code{terrio_mdim} dataset, only \code{overwrite} is accepted (raster and vector
+options do not apply).}
 
 \item{driver}{Optional explicit driver name (e.g. \code{"GTiff"}, \code{"COG"},
 \code{"Zarr"}, \code{"FlatGeobuf"}, \code{"GPKG"}, \code{"GeoJSON"}, \code{"Shapefile"}). Inferred
@@ -57,8 +57,9 @@ from \code{path} extension when \code{NULL}.}
 \item{overviews}{Optional integer vector of overview decimation factors (e.g.
 \code{c(2L, 4L, 8L)}).}
 
-\item{creation_options}{Optional named character vector of driver creation options
-(e.g. \code{c(FORMAT = "ZARR_V3", GEOREFERENCING_CONVENTION = "SPATIAL_PROJ")}).}
+\item{creation_options}{Optional named list, named vector (e.g.
+\code{c(FORMAT = "ZARR_V3", GEOREFERENCING_CONVENTION = "SPATIAL_PROJ")}), or
+\code{"KEY=VALUE"} character strings of driver creation options.}
 
 \item{overwrite}{Logical; replace an existing target. By default an
 existing target is an error, as in GDAL. A \code{terrio_rast} already open on

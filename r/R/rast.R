@@ -712,8 +712,9 @@ tr_read_window <- function(
 #'   `512L`).
 #' @param overviews Optional integer vector of overview decimation factors (e.g.
 #'   `c(2L, 4L, 8L)`).
-#' @param creation_options Optional named character vector of driver creation options
-#'   (e.g. `c(FORMAT = "ZARR_V3", GEOREFERENCING_CONVENTION = "SPATIAL_PROJ")`).
+#' @param creation_options Optional named list, named vector (e.g.
+#'   `c(FORMAT = "ZARR_V3", GEOREFERENCING_CONVENTION = "SPATIAL_PROJ")`), or
+#'   `"KEY=VALUE"` character strings of driver creation options.
 #' @param overwrite Logical; replace an existing target. By default an
 #'   existing target is an error, as in GDAL. A `terrio_rast` already open on
 #'   the replaced file should be reopened to see the new contents (on Unix an
@@ -932,8 +933,24 @@ tr_write_vector <- function(
   if (is.null(options)) {
     return(list(keys = character(), vals = character()))
   }
+  if (is.list(options) && !is.data.frame(options)) {
+    if (!length(options)) {
+      return(list(keys = character(), vals = character()))
+    }
+    nms <- names(options)
+    if (is.null(nms) || anyNA(nms) || any(!nzchar(nms))) {
+      stop(sprintf("`%s` must be a named list, named vector, or `'KEY=VALUE'` character strings.", arg_name), call. = FALSE)
+    }
+    vals <- vapply(options, function(v) {
+      if (is.null(v) || !is.atomic(v) || length(v) != 1L || is.na(v)) {
+        stop(sprintf("each value in `%s` must be one non-missing string, number, or logical.", arg_name), call. = FALSE)
+      }
+      if (is.numeric(v)) format(v, scientific = FALSE, digits = 15L, trim = TRUE) else as.character(v)
+    }, character(1L), USE.NAMES = FALSE)
+    return(list(keys = as.character(nms), vals = vals))
+  }
   if (!is.atomic(options) || anyNA(options)) {
-    stop(sprintf("`%s` must be a named vector or `'KEY=VALUE'` character strings.", arg_name), call. = FALSE)
+    stop(sprintf("`%s` must be a named list, named vector, or `'KEY=VALUE'` character strings.", arg_name), call. = FALSE)
   }
   if (!length(options)) {
     return(list(keys = character(), vals = character()))
@@ -944,19 +961,24 @@ tr_write_vector <- function(
       stop(sprintf("`%s` names must not contain `NA`.", arg_name), call. = FALSE)
     }
     if (all(nzchar(nms))) {
-      return(list(keys = as.character(nms), vals = as.character(unname(options))))
+      vals <- if (is.numeric(options)) {
+        vapply(unname(options), function(v) format(v, scientific = FALSE, digits = 15L, trim = TRUE), character(1L))
+      } else {
+        as.character(unname(options))
+      }
+      return(list(keys = as.character(nms), vals = vals))
     }
     if (any(nzchar(nms))) {
       stop(sprintf("`%s` must not mix named and unnamed entries.", arg_name), call. = FALSE)
     }
   }
   if (!is.character(options)) {
-    stop(sprintf("`%s` must be a named vector or `'KEY=VALUE'` character strings.", arg_name), call. = FALSE)
+    stop(sprintf("`%s` must be a named list, named vector, or `'KEY=VALUE'` character strings.", arg_name), call. = FALSE)
   }
   # Also accept "KEY=VALUE" strings
   eq <- regexpr("=", options, fixed = TRUE)
   if (any(eq <= 1L)) {
-    stop(sprintf("`%s` must be a named vector or `'KEY=VALUE'` character strings.", arg_name), call. = FALSE)
+    stop(sprintf("`%s` must be a named list, named vector, or `'KEY=VALUE'` character strings.", arg_name), call. = FALSE)
   }
   list(
     keys = substr(options, 1L, eq - 1L),

@@ -28,7 +28,9 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: r/src/rust
+          workspaces: |
+            .
+            r/src/rust
       - name: Check Rust formatting, Clippy and unit tests (--locked)
         run: |
           sh r/tools/sync-lock.sh r/src/rust
@@ -45,6 +47,11 @@ jobs:
         run: |
           CARGO_JOBS=2 R CMD INSTALL --no-multiarch r
           git diff --exit-code Cargo.lock
+      - name: Build terrio CLI for core-fidelity tests
+        run: |
+          cargo build -p terrio-cli --locked
       - name: Run testthat suite
+        env:
+          TERRIO_CLI: ${{ github.workspace }}/target/debug/terrio
         run: |
           Rscript -e 'testthat::test_local("r", stop_on_failure = TRUE)'
