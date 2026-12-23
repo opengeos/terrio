@@ -553,7 +553,7 @@ fn burn_into<T: Pixel>(layers: &[Layer], options: &RasterizeOptions, grid: &Grid
             None => None,
         };
         for (feat_idx, f) in layer.features.iter().enumerate() {
-            let Some(g) = &f.geometry else { continue };
+            let Some(g) = f.geometry.as_ref().filter(|g| !g.is_empty()) else { continue };
             if filter.as_ref().is_some_and(|e| !e.matches(f)) {
                 continue;
             }
@@ -581,7 +581,7 @@ fn burn_into<T: Pixel>(layers: &[Layer], options: &RasterizeOptions, grid: &Grid
                 values.push(val);
                 prepare_shape(g, options.merge, &inv, values.len() - 1, &mut shapes);
                 batch_coords += coords;
-                if shapes.len() >= SHAPE_BATCH_FEATURES || batch_coords >= SHAPE_BATCH_COORDS {
+                if values.len().max(shapes.len()) >= SHAPE_BATCH_FEATURES || batch_coords >= SHAPE_BATCH_COORDS {
                     flush_shapes(bufs, &mut values, &mut shapes, &mut batch_coords, (grid.cols, grid.rows), dtype, options);
                 }
             }
@@ -659,7 +659,7 @@ fn burn_stream_into<T: Pixel>(
                 for f in &mut chunk.features {
                     let idx = feat_idx;
                     feat_idx += 1;
-                    if f.geometry.is_none() || filter.as_ref().is_some_and(|e| !e.matches(f)) {
+                    if f.geometry.as_ref().is_none_or(Geometry::is_empty) || filter.as_ref().is_some_and(|e| !e.matches(f)) {
                         continue;
                     }
                     let Some(g) = f.geometry.take() else { continue };
@@ -675,7 +675,7 @@ fn burn_stream_into<T: Pixel>(
                     for ((_, g), v) in geoms.into_iter().zip(vals) {
                         values.push(v);
                         prepare_shape(&g, options.merge, &inv, values.len() - 1, &mut shapes);
-                        if shapes.len() >= SHAPE_BATCH_FEATURES || batch_coords >= SHAPE_BATCH_COORDS {
+                        if values.len().max(shapes.len()) >= SHAPE_BATCH_FEATURES || batch_coords >= SHAPE_BATCH_COORDS {
                             flush_shapes(bufs, &mut values, &mut shapes, &mut batch_coords, (grid.cols, grid.rows), dtype, options);
                         }
                     }
@@ -683,7 +683,7 @@ fn burn_stream_into<T: Pixel>(
             } else {
                 for f in &chunk.features {
                     feat_idx += 1;
-                    let Some(g) = &f.geometry else { continue };
+                    let Some(g) = f.geometry.as_ref().filter(|g| !g.is_empty()) else { continue };
                     if filter.as_ref().is_some_and(|e| !e.matches(f)) {
                         continue;
                     }
@@ -693,7 +693,7 @@ fn burn_stream_into<T: Pixel>(
                     });
                     batch_coords += crate::vector::coord_count(g);
                     prepare_shape(g, options.merge, &inv, values.len() - 1, &mut shapes);
-                    if shapes.len() >= SHAPE_BATCH_FEATURES || batch_coords >= SHAPE_BATCH_COORDS {
+                    if values.len().max(shapes.len()) >= SHAPE_BATCH_FEATURES || batch_coords >= SHAPE_BATCH_COORDS {
                         flush_shapes(bufs, &mut values, &mut shapes, &mut batch_coords, (grid.cols, grid.rows), dtype, options);
                     }
                 }

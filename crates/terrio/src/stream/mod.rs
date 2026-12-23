@@ -1829,6 +1829,7 @@ impl FeatureSource for FgbSource {
             && [x0, y0, x1, y1].iter().all(|v| v.is_finite())
             && x0 <= x1
             && y0 <= y1
+            && (x0, y0, x1, y1) != (0.0, 0.0, 0.0, 0.0)
         {
             return Ok(StoredExtent::Bounds((x0, y0, x1, y1)));
         }
@@ -2411,6 +2412,8 @@ impl FeatureSource for GpkgSource {
         if count == Some(0) {
             return Ok(StoredExtent::Empty);
         }
+        // Matches GDAL's OGRGeoPackageTableLayer::IGetExtent and avoids a second pass over large
+        // GeoPackages when `gpkg_contents` records bounds.
         if let Some((x0, y0, x1, y1)) = gpkg_read::stored_extent(&self.db, &self.def.layer.name)?
             && x0 <= x1
             && y0 <= y1
