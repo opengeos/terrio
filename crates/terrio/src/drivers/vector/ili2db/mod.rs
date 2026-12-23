@@ -133,36 +133,68 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
     if !empty {
         return Err(unsupported("the objects of a file"));
     }
-    let [name] = header else {
-        return Err(unsupported("a file that does not name exactly one model"));
-    };
-    let found = catalog.models.iter().position(|m| &m.name == name);
-    let at = found.ok_or_else(|| Error::InvalidArgument(format!("the model '{name}' was not given")))?;
-    let model = &catalog.models[at];
-    let Origin { file, models_in_file } = model.origin;
-    // ili2gpkg refuses to compile an annotation it cannot parse, in the model it imports and not in
-    // the other files it is given; the other imports ignore it.
-    if let Some(m) = &model.malformed {
-        return Err(Error::InvalidData(format!("{}: INTERLIS model: {m}", files[file].0)));
+    if header.is_empty() {
+        return Err(unsupported("a file that names no model"));
     }
-    if models_in_file != 1 {
-        return Err(unsupported("a model file that holds several models"));
+    let mut mains: Vec<usize> = Vec::new();
+    for name in header {
+        let found = catalog.models.iter().position(|m| &m.name == name);
+        let at = found.ok_or_else(|| Error::InvalidArgument(format!("the model '{name}' was not given")))?;
+        if !mains.contains(&at) {
+            mains.push(at);
+        }
     }
-    let (path, bytes) = &files[file];
-    // The catalog keeps one of two copies that differ in comments, which the system tables record.
-    let defines = |other: &[u8]| ili::parse(other).is_ok_and(|models| models.iter().any(|m| &m.name == name));
-    if files.iter().any(|(_, other)| other != bytes && defines(other)) {
-        return Err(Error::InvalidData(format!("the model {name} is in two model files that differ")));
+    // The models the main ones import, and those they import, as `ili2gpkg` records them in `T_ILI2DB_MODEL`.
+    let mut listed = mains.clone();
+    let mut next = 0;
+    while next < listed.len() {
+        for import in catalog.models[listed[next]].imports.iter().filter(|i| i.model != "INTERLIS") {
+            let found = catalog.models.iter().position(|m| m.name == import.model);
+            let at = found.ok_or_else(|| Error::InvalidArgument(format!("the model '{}' was not given", import.model)))?;
+            if !listed.contains(&at) {
+                listed.push(at);
+            }
+        }
+        next += 1;
     }
-    // `ili2gpkg` keeps the text of the file, and reads neither other encodings nor a byte order mark.
-    let Some(content) = std::str::from_utf8(bytes).ok().filter(|c| !c.starts_with('\u{feff}')) else {
-        return Err(unsupported("a model file that is not UTF-8 without a byte order mark"));
-    };
-    if model.imports.iter().any(|i| i.model != "INTERLIS") {
-        return Err(unsupported("IMPORTS"));
+    let mut sources = Vec::new();
+    for &at in &listed {
+        let model = &catalog.models[at];
+        let Origin { file, models_in_file } = model.origin;
+        // ili2gpkg refuses to compile an annotation it cannot parse, in the model it imports and not in
+        // the other files it is given; the other imports ignore it.
+        if let Some(m) = model.malformed.as_ref().filter(|_| mains.contains(&at)) {
+            return Err(Error::InvalidData(format!("{}: INTERLIS model: {m}", files[file].0)));
+        }
+        if models_in_file != 1 {
+            return Err(unsupported("a model file that holds several models"));
+        }
+        let (path, bytes) = &files[file];
+        // The catalog keeps one of two copies that differ in comments, which the system tables record.
+        let defines = |other: &[u8]| ili::parse(other).is_ok_and(|models| models.iter().any(|m| m.name == model.name));
+        if files.iter().any(|(_, other)| other != bytes && defines(other)) {
+            return Err(Error::InvalidData(format!("the model {} is in two model files that differ", model.name)));
+        }
+        // `ili2gpkg` keeps the text of the file, and reads neither other encodings nor a byte order mark.
+        let Some(content) = std::str::from_utf8(bytes).ok().filter(|c| !c.starts_with('\u{feff}')) else {
+            return Err(unsupported("a model file that is not UTF-8 without a byte order mark"));
+        };
+        // `M{ I1 I2}`: the models it imports, in the order of their names (not the order it declares them).
+        let mut imports: Vec<&str> = Vec::new();
+        for import in &model.imports {
+            if !imports.contains(&import.model.as_str()) {
+                imports.push(&import.model);
+            }
+        }
+        imports.sort_unstable();
+        let name = if imports.is_empty() { model.name.clone() } else { format!("{}{{ {}}}", model.name, imports.join(" ")) };
+        let file_name = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
+        sources.push((name, file_name, content));
     }
-    if !model.classes.is_empty() {
-        return Err(unsupported("classes and structures outside a topic"));
+    for &at in &mains {
+        if !catalog.models[at].classes.is_empty() {
+            return Err(unsupported("classes and structures outside a topic"));
+        }
     }
     let mut names: HashSet<String> = system::taken_names().collect();
     let mut tables = Vec::new();
@@ -179,103 +211,140 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
     };
     // The tables of the enumerations, of domains and of attributes, are named after those of the classes.
     let mut deferred = Vec::new();
-    for domain in &model.domains {
-        let at = Scope { model, topic: None };
-        let name = names::model_table(&domain.name)?;
-        if let Some(table) = domain_table(&catalog, at, domain, name, None, &model.name)? {
-            enums.push(table);
-            deferred.push(enums.len() - 1);
-        }
-    }
-    let referenced = associations::referenced(model)?;
-    // By topic and class, the table that holds its objects: the associations of a later topic refer to it.
-    let mut roots: Vec<Vec<Option<String>>> = Vec::new();
     let mut ili_names: HashSet<String> = HashSet::new();
-    for (t, topic) in model.topics.iter().enumerate() {
-        check_topic(topic)?;
-        let at = Scope { model, topic: Some(topic) };
-        for domain in &topic.domains {
-            let name = names::table(&topic.name, &domain.name)?;
-            if let Some(table) = domain_table(&catalog, at, domain, name, Some(&topic.name), &model.name)? {
+    for &at in &mains {
+        let model = &catalog.models[at];
+        for domain in &model.domains {
+            let at = Scope { model, topic: None };
+            let name = names::model_table(&domain.name)?;
+            if let Some(table) = domain_table(&catalog, at, domain, name, None, &model.name)? {
                 enums.push(table);
                 deferred.push(enums.len() - 1);
             }
         }
-        let plan = Plan::of(topic, &model.name, &referenced[t])?;
-        // Every class and association has a name for its table, also those that have none: it is not free for another.
-        let steps = associations::declared(topic);
-        let mut named = vec![String::new(); topic.classes.len()];
-        let mut association_names = vec![String::new(); topic.associations.len()];
-        for step in &steps {
-            match *step {
-                Step::Class(i) => named[i] = table_name(&model.name, &topic.name, &topic.classes[i].name, &mut used)?,
-                Step::Association(j) => {
-                    association_names[j] = table_name(&model.name, &topic.name, &topic.associations[j].name, &mut used)?
+        let referenced = associations::referenced(model)?;
+        // By topic and class, the table that holds its objects: the associations of a later topic refer to it.
+        let mut roots: Vec<Vec<Option<String>>> = Vec::new();
+        for (t, topic) in model.topics.iter().enumerate() {
+            check_topic(topic)?;
+            let at = Scope { model, topic: Some(topic) };
+            for domain in &topic.domains {
+                let name = names::table(&topic.name, &domain.name)?;
+                if let Some(table) = domain_table(&catalog, at, domain, name, Some(&topic.name), &model.name)? {
+                    enums.push(table);
+                    deferred.push(enums.len() - 1);
                 }
             }
-        }
-        roots.push((0..named.len()).map(|i| (plan.kinds[i] != Kind::Sub).then(|| plan.table_of(i, &named))).collect());
-        let mut layout = associations::layout(model, t, &plan, &roots)?;
-        for (k, own) in structures::keys(topic, &model.name, &plan, &named)?.into_iter().enumerate() {
-            layout.keys[k].extend(own);
-        }
-        let ili = |i: usize| format!("{}.{}.{}", model.name, topic.name, topic.classes[i].name);
-        for (i, name) in named.iter().enumerate() {
-            let qualified = ili(i);
-            if !ili_names.insert(qualified.clone()) {
-                return Err(Error::InvalidData(format!("INTERLIS model: {qualified} is defined twice")));
-            }
-            let parent = plan.parents[i].map(ili);
-            members.push(Member { ili: qualified, name: name.clone(), parent, kind: plan.kinds[i].setting() });
-        }
-        for (j, association) in topic.associations.iter().enumerate() {
-            let (parent, kind) = match &layout.places[j] {
-                associations::Place::Extension { base } => (Some(base.clone()), "embedded"),
-                associations::Place::Embedded => (None, "embedded"),
-                associations::Place::Own { .. } => (None, "newClass"),
-            };
-            let qualified = format!("{}.{}.{}", model.name, topic.name, association.name);
-            if !ili_names.insert(qualified.clone()) {
-                return Err(Error::InvalidData(format!("INTERLIS model: {qualified} is defined twice")));
-            }
-            members.push(Member { ili: qualified, name: association_names[j].clone(), parent, kind });
-        }
-        // The names of the classes and associations that have no table are taken too: `ili2gpkg` renames an enumeration table that repeats one.
-        for (name, _) in named.iter().zip(&plan.kinds).filter(|(_, k)| **k != Kind::New) {
-            take(name)?;
-        }
-        for (name, _) in association_names.iter().zip(&layout.places).filter(|(_, p)| !matches!(p, associations::Place::Own { .. })) {
-            take(name)?;
-        }
-        let unqualified = model.imports.iter().any(|i| i.unqualified && i.model == "INTERLIS");
-        for step in steps {
-            let table = match step {
-                Step::Class(i) if plan.kinds[i] == Kind::New => {
-                    let group = Hierarchy { plan: &plan, root: i, classes: &topic.classes, tables: &named, keys: &layout.keys[i] };
-                    let (table, sides, own) = class_table(&catalog, at, &topic.classes[i], group, unqualified, epsg, &mut used)?;
-                    for side in sides {
-                        take(&side.name)?;
-                        take(&side.index)?;
-                        tables.push(side);
+            let plan = Plan::of(topic, &model.name, &referenced[t])?;
+            // Every class and association has a name for its table, also those that have none: it is not free for another.
+            let steps = associations::declared(topic);
+            let mut named = vec![String::new(); topic.classes.len()];
+            let mut association_names = vec![String::new(); topic.associations.len()];
+            for step in &steps {
+                match *step {
+                    Step::Class(i) => named[i] = table_name(&model.name, &topic.name, &topic.classes[i].name, &mut used)?,
+                    Step::Association(j) => {
+                        association_names[j] = table_name(&model.name, &topic.name, &topic.associations[j].name, &mut used)?
                     }
-                    // An abstract class that several tables inherit from writes the table of an enumeration once.
-                    let own: Vec<_> = own.into_iter().filter(|e| !enums.iter().any(|x: &EnumTable| x.ili == e.ili)).collect();
-                    deferred.extend(enums.len()..enums.len() + own.len());
-                    enums.extend(own);
-                    table
                 }
-                Step::Association(j) if matches!(layout.places[j], associations::Place::Own { .. }) => {
-                    let (association, name) = (&topic.associations[j], association_names[j].clone());
-                    associations::table(&catalog, at, association, &layout.places[j], name, unqualified, &mut used)?
-                }
-                _ => continue,
-            };
-            take(&table.name)?;
-            take(&table.index)?;
-            for key in &table.foreign_keys {
-                take(&key.index)?;
             }
-            tables.push(table);
+            roots.push((0..named.len()).map(|i| (plan.kinds[i] != Kind::Sub).then(|| plan.table_of(i, &named))).collect());
+            let mut layout = associations::layout(model, t, &plan, &roots)?;
+            for (k, own) in structures::keys(topic, &model.name, &plan, &named)?.into_iter().enumerate() {
+                layout.keys[k].extend(own);
+            }
+            let ili = |i: usize| format!("{}.{}.{}", model.name, topic.name, topic.classes[i].name);
+            for (i, name) in named.iter().enumerate() {
+                let qualified = ili(i);
+                if !ili_names.insert(qualified.clone()) {
+                    return Err(Error::InvalidData(format!("INTERLIS model: {qualified} is defined twice")));
+                }
+                let parent = plan.parents[i].map(ili);
+                members.push(Member { ili: qualified, name: name.clone(), parent, kind: plan.kinds[i].setting() });
+            }
+            for (j, association) in topic.associations.iter().enumerate() {
+                let (parent, kind) = match &layout.places[j] {
+                    associations::Place::Extension { base } => (Some(base.clone()), "embedded"),
+                    associations::Place::Embedded => (None, "embedded"),
+                    associations::Place::Own { .. } => (None, "newClass"),
+                };
+                let qualified = format!("{}.{}.{}", model.name, topic.name, association.name);
+                if !ili_names.insert(qualified.clone()) {
+                    return Err(Error::InvalidData(format!("INTERLIS model: {qualified} is defined twice")));
+                }
+                members.push(Member { ili: qualified, name: association_names[j].clone(), parent, kind });
+            }
+            // The names of the classes and associations that have no table are taken too: `ili2gpkg` renames an enumeration table that repeats one.
+            for (name, _) in named.iter().zip(&plan.kinds).filter(|(_, k)| **k != Kind::New) {
+                take(name)?;
+            }
+            for (name, _) in association_names.iter().zip(&layout.places).filter(|(_, p)| !matches!(p, associations::Place::Own { .. })) {
+                take(name)?;
+            }
+            let unqualified = model.imports.iter().any(|i| i.unqualified && i.model == "INTERLIS");
+            for step in steps {
+                let table = match step {
+                    Step::Class(i) if plan.kinds[i] == Kind::New => {
+                        let group = Hierarchy { plan: &plan, root: i, classes: &topic.classes, tables: &named, keys: &layout.keys[i] };
+                        let (table, sides, own) = class_table(&catalog, at, &topic.classes[i], group, unqualified, epsg, &mut used)?;
+                        for side in sides {
+                            take(&side.name)?;
+                            take(&side.index)?;
+                            tables.push(side);
+                        }
+                        // An abstract class that several tables inherit from writes the table of an enumeration once.
+                        let own: Vec<_> = own.into_iter().filter(|e| !enums.iter().any(|x: &EnumTable| x.ili == e.ili)).collect();
+                        deferred.extend(enums.len()..enums.len() + own.len());
+                        enums.extend(own);
+                        table
+                    }
+                    Step::Association(j) if matches!(layout.places[j], associations::Place::Own { .. }) => {
+                        let (association, name) = (&topic.associations[j], association_names[j].clone());
+                        associations::table(&catalog, at, association, &layout.places[j], name, unqualified, &mut used)?
+                    }
+                    _ => continue,
+                };
+                take(&table.name)?;
+                take(&table.index)?;
+                for key in &table.foreign_keys {
+                    take(&key.index)?;
+                }
+                tables.push(table);
+            }
+        }
+    }
+    // The domains of the imported models that the tables use get a table too; the others do not.
+    let used_domains: HashSet<&str> = tables
+        .iter()
+        .flat_map(|t| &t.columns)
+        .filter_map(|c| match &c.kind {
+            ColumnKind::Enumeration { domain: Some(d), .. } => Some(d.as_str()),
+            _ => None,
+        })
+        .collect();
+    for &at in listed.iter().filter(|at| !mains.contains(at)) {
+        let model = &catalog.models[at];
+        let qualified = |topic: Option<&Topic>, domain: &Domain| match topic {
+            Some(t) => format!("{}.{}.{}", model.name, t.name, domain.name),
+            None => format!("{}.{}", model.name, domain.name),
+        };
+        for domain in model.domains.iter().filter(|d| used_domains.contains(qualified(None, d).as_str())) {
+            let scope = Scope { model, topic: None };
+            let name = names::model_table(&domain.name)?;
+            if let Some(table) = domain_table(&catalog, scope, domain, name, None, &model.name)? {
+                enums.push(table);
+                deferred.push(enums.len() - 1);
+            }
+        }
+        for topic in &model.topics {
+            let scope = Scope { model, topic: Some(topic) };
+            for domain in topic.domains.iter().filter(|d| used_domains.contains(qualified(Some(topic), d).as_str())) {
+                let name = names::table(&topic.name, &domain.name)?;
+                if let Some(table) = domain_table(&catalog, scope, domain, name, Some(&topic.name), &model.name)? {
+                    enums.push(table);
+                    deferred.push(enums.len() - 1);
+                }
+            }
         }
     }
     let mut enum_tables = HashSet::new();
@@ -298,14 +367,12 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
         }
         enum_tables.insert(enums[i].name.to_ascii_lowercase());
     }
-    if let Some(what) = model.unmapped {
+    if let Some(what) = mains.iter().find_map(|&at| catalog.models[at].unmapped) {
         return Err(unsupported(what));
     }
     let report = InterlisImport { tables: tables.len(), empty_tables: tables.len(), ..Default::default() };
-    let file_name = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
-    // `ili2gpkg` 5.3.1 writes the name of a model that imports INTERLIS as `M{ INTERLIS}` (the other imports are refused above).
-    let recorded = if model.imports.is_empty() { name.clone() } else { format!("{name}{{ INTERLIS}}") };
-    Ok((system::database(&Source { name: &recorded, file_name, content }, tables, members, enums, epsg)?, report))
+    let sources: Vec<Source> = sources.iter().map(|(name, file_name, content)| Source { name, file_name, content }).collect();
+    Ok((system::database(&sources, tables, members, enums, epsg)?, report))
 }
 
 fn check_topic(topic: &Topic) -> Result<()> {
@@ -667,11 +734,10 @@ fn column_type(
                 "INTERLIS.XMLDateTime" => ("DATETIME".into(), ColumnKind::DateTime),
                 "INTERLIS.XMLTime" => ("TIME".into(), ColumnKind::Time),
                 _ => match catalog.enumeration_domain(at, name)? {
-                    Some((domain, values)) if domain.starts_with(&format!("{}.", at.model.name)) => {
+                    Some((domain, values)) => {
                         *mandatory |= catalog.mandatory_domain(at, &attribute.ty);
                         ("TEXT(255)".into(), ColumnKind::Enumeration { domain: Some(domain), tree: values.tree })
                     }
-                    Some(_) => return Err(unsupported(format_args!("a domain of another model ({path})"))),
                     None => {
                         return Err(unsupported(format_args!(
                             "an attribute typed by a domain or a structure that is not an enumeration ({path})"
@@ -800,6 +866,41 @@ mod tests {
     fn import_model(imports: &str, body: &str) -> Result<Vec<u8>> {
         let ili = format!("INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = {imports} {body} END M.");
         Ok(import_interlis_ili2db_bytes(EMPTY.as_bytes(), None, &[("m.ili".into(), ili.into_bytes())])?.0)
+    }
+
+    #[test]
+    fn ili2db_writes_several_models_and_the_domains_they_import_as_ili2gpkg() {
+        let model = |name: &str, imports: &str, body: &str| {
+            (
+                format!("{name}.ili"),
+                format!("INTERLIS 2.3; MODEL {name} (en) AT \"u\" VERSION \"1\" = {imports} {body} END {name}.").into_bytes(),
+            )
+        };
+        let xtf = |models: &[&str]| {
+            let list: String = models.iter().map(|m| format!(r#"<MODEL NAME="{m}" VERSION="1" URI="u"/>"#)).collect();
+            format!(
+                r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION VERSION="2.3" SENDER="s"><MODELS>{list}</MODELS></HEADERSECTION><DATASECTION><A.T BID="b"/></DATASECTION></TRANSFER>"#
+            )
+        };
+        let a = model("A", "IMPORTS C; IMPORTS B;", "TOPIC T = CLASS X = c : C.Color; END X; END T;");
+        let b = model("B", "", "TOPIC T = CLASS X = y : TEXT*5; END X; END T;");
+        let c = model("C", "", "DOMAIN Color = (red, green); DOMAIN Unused = (u1);");
+        // Two models in the header: the imported ones are recorded in the order of their names, and the repeated topic name takes the model.
+        let (bytes, _) = import_interlis_ili2db_bytes(xtf(&["A", "B"]).as_bytes(), None, &[a.clone(), b.clone(), c.clone()]).unwrap();
+        let recorded: Vec<_> = rows(&bytes, "T_ILI2DB_MODEL").into_iter().map(|r| r[2].clone()).collect();
+        let mut recorded: Vec<_> = recorded.iter().map(|v| format!("{v:?}")).collect();
+        recorded.sort();
+        assert_eq!(recorded, ["Text(\"A{ B C}\")", "Text(\"B\")", "Text(\"C\")"]);
+        // Only the domain that a class uses gets a table.
+        assert_eq!(rows(&bytes, "color").len(), 2);
+        assert!(Db::new(bytes.clone()).unwrap().table("unused").is_err());
+        assert!(Db::new(bytes.clone()).unwrap().table("t_x").is_ok() && Db::new(bytes).unwrap().table("bt_x").is_ok());
+        // A model of the header that was not given is an error.
+        let e = import_interlis_ili2db_bytes(xtf(&["A", "Z"]).as_bytes(), None, &[a.clone(), b, c]).unwrap_err();
+        assert!(e.to_string().contains("'Z' was not given"), "{e}");
+        // An imported model that was not given is an error.
+        let e = import_interlis_ili2db_bytes(xtf(&["A"]).as_bytes(), None, &[a]).unwrap_err();
+        assert!(e.to_string().contains("was not given"), "{e}");
     }
 
     #[test]

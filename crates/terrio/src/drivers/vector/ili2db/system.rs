@@ -142,7 +142,7 @@ pub(super) struct Column {
     pub display_name: Option<String>,
 }
 
-/// The model the tables come from.
+/// A model the tables come from, or that one of them imports.
 pub(super) struct Source<'a> {
     pub name: &'a str,
     pub file_name: &'a str,
@@ -201,7 +201,7 @@ fn declared((name, sql, autoindexes): &Declared, rows: Vec<(i64, Vec<Value>)>) -
 
 /// The GeoPackage of the empty tables of `classes`, as `ili2gpkg --schemaimport` leaves it.
 pub(super) fn database(
-    source: &Source,
+    sources: &[Source],
     classes: Vec<ClassTable>,
     members: Vec<Member>,
     enums: Vec<EnumTable>,
@@ -383,12 +383,14 @@ pub(super) fn database(
         .collect();
     // `importDate` is an integer (epoch milliseconds), as ili2gpkg 5.3.1 stores it, unlike the ISO
     // text of `gpkg_contents.last_change`.
-    let model = vec![text(source.file_name), text("2.3"), text(source.name), text(source.content), Value::Int(now_ms())];
+    let at = now_ms();
+    let model: Vec<_> =
+        sources.iter().map(|s| vec![text(s.file_name), text("2.3"), text(s.name), text(s.content), Value::Int(at)]).collect();
 
     // One entry per table: a different count does not compile.
     let gpkg_rows: [_; GEOPACKAGE.len()] = [srs, numbered(contents), numbered(geometry_columns), numbered(extensions), vec![], vec![]];
     let system_rows: [_; SYSTEM.len()] =
-        [vec![], vec![], inheritance, settings, trafo, vec![model], class_names, attribute_names, column_props, table_props, vec![]];
+        [vec![], vec![], inheritance, settings, trafo, model, class_names, attribute_names, column_props, table_props, vec![]];
     let mut tables: Vec<Table> = GEOPACKAGE.iter().zip(gpkg_rows).map(|(t, rows)| declared(t, rows)).collect();
     let mut indexes = Vec::new();
     for class in classes {
