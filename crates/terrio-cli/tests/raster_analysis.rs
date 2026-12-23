@@ -494,6 +494,35 @@ fn zarr_cube_errors_name_the_files_and_come_before_reading() {
     fails(&["zonal-stats", "null.geojson", "null.zarr", "--raster", "missing.tif"], "no geometry");
 }
 
+#[test]
+fn contour_writes_new_replaced_appended_and_named_outputs() {
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path();
+    let values = (0..400).map(|i| ((i % 20) as f64 - 9.5).hypot((i / 20) as f64 - 9.5)).collect();
+    let cfg = terrio::RasterConfig { cols: 20, rows: 20, bands: 1, data_type: terrio::DataType::F32, ..Default::default() };
+    let dem = terrio::RasterDataset::new(terrio::Raster::from_data(cfg, values).unwrap(), false);
+    terrio::write_raster_dataset(&dem, d.join("dem.tif").to_str().unwrap(), &Default::default()).unwrap();
+    let count = |file: &str| -> Vec<(String, usize)> {
+        let layers = terrio::open_vector(d.join(file).to_str().unwrap(), &Default::default()).unwrap().layers;
+        layers.iter().map(|l| (l.name.clone(), l.len())).collect()
+    };
+    let named = |name: &str, n: usize| (name.to_string(), n);
+    ok(&["contour", "dem.tif", "out.gpkg", "--levels", "3,5"], d);
+    assert_eq!(count("out.gpkg"), [named("contour", 2)]);
+    ok(&["contour", "dem.tif", "out.gpkg", "--levels", "4", "--append"], d);
+    assert_eq!(count("out.gpkg"), [named("contour", 3)]);
+    ok(&["contour", "dem.tif", "out.gpkg", "--levels", "4", "--append", "--nln", "four"], d);
+    assert_eq!(count("out.gpkg"), [named("contour", 3), named("four", 1)]);
+    ok(&["contour", "dem.tif", "out.gpkg", "--levels", "3,5", "--overwrite", "--nln", "four"], d);
+    assert_eq!(count("out.gpkg"), [named("contour", 3), named("four", 2)]);
+    // Without a mode, the file is replaced.
+    ok(&["contour", "dem.tif", "out.gpkg", "--levels", "4", "--nln", "only"], d);
+    assert_eq!(count("out.gpkg"), [named("only", 1)]);
+    // The format given, not the extension's.
+    ok(&["contour", "dem.tif", "out.dat", "--levels", "4", "-f", "GeoJSON"], d);
+    assert!(std::fs::read_to_string(d.join("out.dat")).unwrap().contains("FeatureCollection"));
+}
+
 #[cfg(feature = "gdal")]
 #[test]
 fn contour_of_a_gdal_path_matches_the_native_read() {

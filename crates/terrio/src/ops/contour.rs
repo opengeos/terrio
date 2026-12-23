@@ -205,8 +205,9 @@ pub fn contour_lazy(src: &mut crate::LazyRaster, options: &ContourOptions) -> Re
 }
 
 /// Contours a raster as [`contour_lazy`] and writes the layer to `path`, each line as soon as it is
-/// finished, so that neither the raster nor the output is held in memory: only the strips in
+/// finished, so that neither the raster nor the output layer is held in memory: only the strips in
 /// flight, the lines not yet finished and the few chunks of about 16 MiB waiting to be written.
+/// GeoPackage and FlatGeobuf outputs also keep the bounds of each line for their spatial index.
 /// With [`ContourOptions::polygons`], the rings of every band are held until the last row is read,
 /// as in GDAL, and the bands are then written one at a time.
 ///
@@ -228,7 +229,9 @@ pub fn contour_lazy(src: &mut crate::LazyRaster, options: &ContourOptions) -> Re
 ///
 /// # Errors
 ///
-/// Those of [`contour_lazy`] and of writing the output.
+/// Those of [`contour_lazy`] and of writing the output, and [`Error::ResourceLimit`] when a
+/// GeoParquet or Shapefile output written this way gets more than 2^31 contours, whose IDs its
+/// 32-bit column cannot hold.
 pub fn contour_to_path(src: &mut crate::LazyRaster, options: &ContourOptions, path: &str, write: &crate::VectorWriteOptions) -> Result<()> {
     write_contours(src, options, path, write, CHUNK_BYTES)
 }
@@ -482,7 +485,7 @@ fn generate(
         return Ok(());
     }
     let mut count = 0i64;
-    let mut emit = |geometry: Geometry, levels: &[f64]| {
+    let mut contour = |geometry: Geometry, levels: &[f64]| {
         let id = count;
         count += 1;
         let values = levels.iter().map(|&v| FieldValue::Float(v));
@@ -511,7 +514,7 @@ fn generate(
                 Ring(coords)
             };
             let parts = parts.into_iter().map(|(exterior, holes)| (ring(exterior), holes.into_iter().map(ring).collect())).collect();
-            emit(Geometry::MultiPolygon(parts), &[lower, upper])
+            contour(Geometry::MultiPolygon(parts), &[lower, upper])
         })?;
     } else {
         let mut generator = Generator::new(r.cols, &levels, LineMerger::new(levels.len()));
@@ -519,7 +522,7 @@ fn generate(
             for (slot, line) in lines.drain(..) {
                 let level = levels[slot];
                 let coords = line.into_iter().map(|p| coord(p, level)).collect();
-                emit(Geometry::LineString(coords), &[level])?;
+                contour(Geometry::LineString(coords), &[level])?;
             }
             Ok(())
         };
@@ -1271,7 +1274,12 @@ mod tests {
         let entries = std::fs::read_dir(path.parent().unwrap()).unwrap().map(|e| e.unwrap().path());
         let mut files: Vec<_> = entries
             .filter(|p| p.file_stem() == Some(stem))
-            .map(|p| (p.extension().unwrap().to_owned(), std::fs::read(&p).unwrap()))
+            .map(|p| {
+                let mut bytes = std::fs::read(&p).unwrap();
+                // A GeoPackage records when it was written, to the second.
+                crate::stream::tests::blank_timestamps(&mut bytes);
+                (p.extension().unwrap().to_owned(), bytes)
+            })
             .collect();
         files.sort();
         files
@@ -1370,6 +1378,7 @@ mod tests {
             });
             assert!(done.is_err() && sent > 1, "{path}: {done:?} after {sent} lines");
         };
+        let mut kept = 0;
         for ext in ["geojson", "csv", "shp", "gpkg", "fgb", "parquet"] {
             if crate::formats::VectorDriver::for_extension(&format!("a.{ext}")).unwrap().missing_feature().is_some() {
                 continue;
@@ -1381,21 +1390,21 @@ mod tests {
                 std::fs::write(&path, "kept").unwrap();
                 run(&path);
                 assert_eq!(std::fs::read(&path).unwrap(), b"kept", "{ext}");
+                kept += 1;
             }
         }
         // An existing Shapefile is written whole, once every contour is known.
         let shp = dir.path().join("old.shp");
         std::fs::write(&shp, "kept").unwrap();
         assert!(crate::stream::ChunkedOutput::new(shp.to_str().unwrap(), &Default::default()).unwrap().is_none());
-        // No temporary file is left.
-        let left = std::fs::read_dir(dir.path()).unwrap().count();
-        assert!(left <= 7, "{left} files");
+        // The raster, the outputs kept and the Shapefile: no temporary file is left.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), kept + 2);
     }
 
     #[test]
     fn an_integer_wider_than_the_columns_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("out.csv");
+        let path = dir.path().join("out.shp");
         let options = ContourOptions { interval: Some(2.5), ..Default::default() };
         let layer = contour(&dem(), &options).unwrap();
         let schema = output_layer(&dem(), &options).unwrap();

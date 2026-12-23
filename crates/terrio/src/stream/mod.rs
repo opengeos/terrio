@@ -3741,7 +3741,8 @@ fn prepare_staged_output(dst: &str, driver: VectorDriver) -> Result<StagedDestin
 /// A layer written to a file in chunks, by an operation that finishes its features one after another
 /// and whose features are all alike: their geometry type, their dimensions and the types of their
 /// values are those of the first chunk, which stands for the profile ([`needs_profile`]) of all. An
-/// integer past 32 bits after a first chunk without one, which its columns may not hold, is refused.
+/// integer past 32 bits after a first chunk without one is refused where the columns declared from
+/// that chunk may not hold it (GeoParquet, Shapefile).
 pub(crate) struct ChunkedOutput<'a> {
     dst: &'a str,
     driver: VectorDriver,
@@ -3795,8 +3796,11 @@ impl<'a> ChunkedOutput<'a> {
         let mut has_output = false;
         let beyond_int32 = |chunk: &Layer| LayerProfile::of(chunk).fields.iter().any(|f| !f.no_int_beyond_int32);
         let mut narrow = false;
+        // The other writers need no profile, or gather their own as they write (GeoPackage).
+        let profiled = profile_first(driver, schema, &write);
         let mut create = |chunk: &Layer| -> Result<FeatureWriter> {
-            let writer = FeatureWriter::create(path, schema, Some(&LayerProfile::of(chunk)), &write)?;
+            let profile = profiled.then(|| LayerProfile::of(chunk));
+            let writer = FeatureWriter::create(path, schema, profile.as_ref(), &write)?;
             has_output = writer.sink.has_output();
             Ok(writer)
         };
@@ -3809,7 +3813,8 @@ impl<'a> ChunkedOutput<'a> {
                 }
                 Some(w) => w,
                 None => {
-                    narrow = !beyond_int32(&chunk);
+                    // CSV columns have no width.
+                    narrow = profiled && driver != VectorDriver::CSV && !beyond_int32(&chunk);
                     writer.insert(create(&chunk)?)
                 }
             };
@@ -4034,4 +4039,4 @@ fn convert_sorted_osm(data: &mut File, src: &str, dst: &str, options: &ConvertOp
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
