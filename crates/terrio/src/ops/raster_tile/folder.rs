@@ -275,7 +275,8 @@ pub fn generate(source: &mut dyn WarpSource, options: &TileOptions, sink: &mut d
     };
     let palette = !info.raster.color_table.is_empty();
     let bands = info.raster.raster.bands.max(if palette { 3 } else { 1 });
-    let mut workers = ahead::workers(options.grid.tile_size, bands);
+    let resident = !settings.color && source.with_dataset(&mut |_| {})?;
+    let mut workers = if resident { 1 } else { ahead::workers(options.grid.tile_size, bands) };
     workers = ahead::Leaves::new(&plan, options).take(workers).count();
     let mut generator = Generator {
         source,
@@ -294,7 +295,6 @@ pub fn generate(source: &mut dyn WarpSource, options: &TileOptions, sink: &mut d
         let shared = ahead::Shared {
             settings: &settings,
             info: &info,
-            masked: generator.source.has_mask()?,
             overview_transforms: (0..info.overviews.len()).map(|o| generator.source.overview_geo_transform(o)).collect(),
             fixed_alpha: generator.publication.fixed_alpha(),
             bands,

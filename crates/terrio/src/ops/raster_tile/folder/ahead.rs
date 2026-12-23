@@ -24,12 +24,17 @@ fn working_bytes(pixels: usize, bands: usize) -> usize {
     pixels.saturating_mul(bands).saturating_mul(24)
 }
 
-/// How many tiles of `size` pixels a side to render at once; 1 to render them in turn.
-pub(super) fn workers(size: usize, bands: usize) -> usize {
-    if cfg!(target_family = "wasm") || crate::ops::strips::strips_in_turn(crate::usable_memory()) {
+/// How many tiles of `size` pixels a side to render at once given `threads` and `usable` memory.
+fn workers_for(size: usize, bands: usize, threads: usize, usable: Option<u64>) -> usize {
+    if cfg!(target_family = "wasm") || crate::ops::strips::strips_in_turn(usable) {
         return 1;
     }
-    crate::par::threads().min(MAX_BYTES / working_bytes(size.saturating_mul(size), bands).max(1)).max(1)
+    threads.min(MAX_BYTES / working_bytes(size.saturating_mul(size), bands).max(1)).max(1)
+}
+
+/// How many tiles of `size` pixels a side to render at once; 1 to render them in turn.
+pub(super) fn workers(size: usize, bands: usize) -> usize {
+    workers_for(size, bands, crate::par::threads(), crate::usable_memory())
 }
 
 /// A tile visited without children.
@@ -45,6 +50,8 @@ type Read = Box<dyn FnOnce(&mut dyn WarpSource) + Send>;
 pub(super) enum Event {
     /// Tile number, working memory of the window, and the read, which answers the worker itself.
     Read(usize, usize, Read),
+    /// Lazy per-dataset mask probe answered and cached on the calling thread.
+    HasMask(mpsc::SyncSender<Result<bool>>),
     Done(usize, Box<Done>),
 }
 
@@ -61,7 +68,6 @@ pub(super) struct Job {
 pub(super) struct Shared<'a> {
     pub settings: &'a Settings<'a>,
     pub info: &'a WarpSourceInfo,
-    pub masked: bool,
     pub overview_transforms: Vec<Option<[f64; 6]>>,
     pub fixed_alpha: bool,
     /// Bands of the source, three for a palette, whose colors are rendered.
@@ -105,9 +111,12 @@ struct RemoteSource<'a> {
 }
 
 impl RemoteSource<'_> {
-    fn ask<R: Send + 'static>(&self, window: Window, read: impl FnOnce(&mut dyn WarpSource) -> Result<R> + Send + 'static) -> Result<R> {
+    fn ask_bytes<R: Send + 'static>(
+        &self,
+        bytes: usize,
+        read: impl FnOnce(&mut dyn WarpSource) -> Result<R> + Send + 'static,
+    ) -> Result<R> {
         let stopped = || Error::InvalidData("tile generation stopped".into());
-        let bytes = working_bytes(window.width.saturating_mul(window.height), self.shared.bands);
         let (reply, answer) = mpsc::sync_channel(1);
         let read: Read = Box::new(move |source| drop(reply.send(read(source))));
         self.events.send(Event::Read(self.number, bytes, read)).map_err(|_| stopped())?;
@@ -120,20 +129,22 @@ impl WarpSource for RemoteSource<'_> {
         Ok(self.shared.info.clone())
     }
     fn has_mask(&mut self) -> Result<bool> {
-        Ok(self.shared.masked)
+        let stopped = || Error::InvalidData("tile generation stopped".into());
+        let (reply, answer) = mpsc::sync_channel(1);
+        self.events.send(Event::HasMask(reply)).map_err(|_| stopped())?;
+        answer.recv().map_err(|_| stopped())?
     }
     fn read_mask(&mut self, window: Window, overview: Option<usize>) -> Result<Option<Vec<u8>>> {
-        if !self.shared.masked {
-            return Ok(None);
-        }
-        self.ask(window, move |source| source.read_mask(window, overview))
+        let bytes = window.width.saturating_mul(window.height);
+        self.ask_bytes(bytes, move |source| source.read_mask(window, overview))
     }
     fn overview_geo_transform(&mut self, overview: usize) -> Option<[f64; 6]> {
         self.shared.overview_transforms.get(overview).copied().flatten()
     }
     fn read_window(&mut self, window: Window, options: &WindowOptions) -> Result<RasterDataset> {
         let options = options.clone();
-        self.ask(window, move |source| source.read_window(window, &options))
+        let bytes = working_bytes(window.width.saturating_mul(window.height), self.shared.bands);
+        self.ask_bytes(bytes, move |source| source.read_window(window, &options))
     }
 }
 
@@ -146,16 +157,18 @@ pub(super) struct Ahead<'a> {
     /// The next tiles to visit, `None` while they are rendered; `first` is the number of the front one.
     queue: VecDeque<Option<(Result<Leaf>, Vec<String>)>>,
     first: usize,
-    /// Working memory of the window each tile being rendered read last.
+    /// Working memory of the windows each tile being rendered has read so far.
     held: HashMap<usize, usize>,
     /// Reads put off until others have finished with their windows.
     deferred: VecDeque<(usize, usize, Read)>,
+    /// Cached result of `source.has_mask()`, probed lazily when a worker asks.
+    masked: Option<bool>,
 }
 
 impl<'a> Ahead<'a> {
     pub(super) fn new(leaves: Leaves<'a>, workers: usize, jobs: mpsc::Sender<Job>, events: mpsc::Receiver<Event>) -> Self {
         let (queue, held, deferred) = Default::default();
-        Self { leaves, workers, jobs, events, queue, first: 0, held, deferred }
+        Self { leaves, workers, jobs, events, queue, first: 0, held, deferred, masked: None }
     }
 
     /// The next tile without children, reading for the workers until it is there.
@@ -179,6 +192,13 @@ impl<'a> Ahead<'a> {
         while matches!(self.queue.front(), Some(None)) {
             match self.events.recv().map_err(|_| Error::InvalidData("the tile workers stopped".into()))? {
                 Event::Read(number, bytes, read) => self.deferred.push_back((number, bytes, read)),
+                Event::HasMask(reply) => {
+                    let result = match self.masked {
+                        Some(masked) => Ok(masked),
+                        None => source.has_mask().inspect(|&masked| self.masked = Some(masked)),
+                    };
+                    drop(reply.send(result));
+                }
                 Event::Done(number, done) => {
                     self.held.remove(&number);
                     let Done(leaf, warnings) = *done;
@@ -204,7 +224,8 @@ impl<'a> Ahead<'a> {
             let ready = |(number, bytes, _): &(usize, usize, Read)| self.held.contains_key(number) || room(*bytes);
             let next = self.deferred.iter().position(ready).and_then(|i| self.deferred.remove(i));
             let Some((number, bytes, read)) = next else { return };
-            self.held.insert(number, bytes);
+            let entry = self.held.entry(number).or_insert(0);
+            *entry = entry.saturating_add(bytes);
             read(source);
         }
     }
@@ -350,7 +371,12 @@ mod tests {
             let present: Vec<String> = alone.0.iter().step_by(3).map(|(name, _)| name.clone()).collect();
             assert!(run(4, 1, &present) == run(1, MAX_BYTES, &present), "{label}, resumed");
         }
-        assert_eq!(crate::par::with_thread_limit(4, || workers(32, 3)), 4);
+        assert_eq!(workers_for(32, 3, 4, None), 4);
+        assert_eq!(workers_for(8192, 3, 4, None), 1);
+        assert_eq!(workers_for(32, 3, 4, Some(512 << 20)), 1);
+        assert_eq!(workers_for(32, 3, 1, None), 1);
+        let expected = if crate::ops::strips::strips_in_turn(crate::usable_memory()) { 1 } else { crate::par::pool_threads().min(4) };
+        assert_eq!(crate::par::with_thread_limit(4, || workers(32, 3)), expected);
         assert_eq!(crate::par::with_thread_limit(4, || workers(8192, 3)), 1);
     }
 
@@ -365,7 +391,8 @@ mod tests {
             let (_, warnings) = crate::warnings::capture(tiles);
             warnings.iter().filter(|w| *w == "a tile was rendered ahead").count()
         };
-        assert_eq!((run(1), run(4)), (0, 1));
+        let expected = usize::from(crate::par::with_thread_limit(4, || workers(16, 3)) >= 2);
+        assert_eq!((run(1), run(4)), (0, expected));
     }
 
     /// Windows wait for room, except those of a tile that holds one: it would keep it for as long.
@@ -376,18 +403,159 @@ mod tests {
         let options = TileOptions::default();
         let mut ahead = Ahead::new(Leaves::new(&plan, &options), 4, mpsc::channel().0, mpsc::channel().1);
         let mut from = source(1, DataType::U8, false, false);
-        let mut ask = |ahead: &mut Ahead, asked: &[usize]| {
-            for &number in asked {
+        let mut ask = |ahead: &mut Ahead, asked: &[(usize, usize)]| {
+            for &(number, bytes) in asked {
                 let served = served.clone();
-                ahead.deferred.push_back((number, 80 << 20, Box::new(move |_| served.lock().unwrap().push(number))));
+                ahead.deferred.push_back((number, bytes, Box::new(move |_| served.lock().unwrap().push(number))));
             }
             ahead.answer(&mut from);
             std::mem::take(&mut *served.lock().unwrap())
         };
-        assert_eq!(ask(&mut ahead, &[0, 1, 2]), [0]);
-        assert_eq!(ask(&mut ahead, &[3, 0]), [0], "the second window of a tile passes before new tiles");
+        assert_eq!(ask(&mut ahead, &[(0, 80 << 20), (1, 80 << 20), (2, 80 << 20)]), [0]);
+        assert_eq!(ask(&mut ahead, &[(3, 80 << 20), (0, 80 << 20)]), [0], "the second window of a tile passes before new tiles");
         ahead.held.remove(&0);
         assert_eq!(ask(&mut ahead, &[]), [1]);
+        ahead.held.remove(&1);
+        assert_eq!(ask(&mut ahead, &[]), [2]);
+        ahead.held.remove(&2);
+        assert_eq!(ask(&mut ahead, &[]), [3]);
+        ahead.held.remove(&3);
+        // Follow-up reads for a held tile add to its reserved memory rather than replacing it.
+        assert_eq!(ask(&mut ahead, &[(4, 48 << 20), (4, 48 << 20), (5, 48 << 20)]), [4, 4]);
+        ahead.held.remove(&4);
+        assert_eq!(ask(&mut ahead, &[]), [5]);
+    }
+
+    /// A fully resumed PNG run never probes source pixels or masks.
+    #[test]
+    fn fully_resumed_png_run_does_not_probe_source_mask() {
+        struct Unreadable(WarpSourceInfo);
+        impl WarpSource for Unreadable {
+            fn info(&mut self) -> Result<WarpSourceInfo> {
+                Ok(self.0.clone())
+            }
+            fn read_mask(&mut self, _: Window, _: Option<usize>) -> Result<Option<Vec<u8>>> {
+                Err(Error::InvalidData("mask should not be probed on a resumed run".into()))
+            }
+            fn read_window(&mut self, _: Window, _: &WindowOptions) -> Result<RasterDataset> {
+                Err(Error::InvalidData("pixels should not be read on a resumed run".into()))
+            }
+        }
+        let options = options("PNG", "WebMercatorQuad", "cubic");
+        let mut from = source(3, DataType::U8, false, false);
+        let mut initial = Collect::default();
+        crate::par::with_thread_limit(1, || generate(&mut from, &options, &mut initial)).unwrap();
+        let present: Vec<String> = initial.tiles.iter().map(|(name, _)| name.clone()).collect();
+        let mut probe_failing = Unreadable(from.info().unwrap());
+        let mut resumed = Collect { present, ..Default::default() };
+        let report = crate::par::with_thread_limit(4, || generate(&mut probe_failing, &options, &mut resumed)).unwrap();
+        assert_eq!(report.written, 0);
+        assert_eq!(report.resumed as usize, initial.tiles.len());
+    }
+
+    /// An overview with its own mask on a raster without a base mask matches sequential output.
+    #[test]
+    fn overview_only_mask_matches_sequential_output() {
+        struct OverviewMasked {
+            inner: crate::LazyRaster,
+            overview_masks_read: usize,
+        }
+        impl WarpSource for OverviewMasked {
+            fn info(&mut self) -> Result<WarpSourceInfo> {
+                let mut info = WarpSource::info(&mut self.inner)?;
+                let (w, h) = (info.raster.raster.cols, info.raster.raster.rows);
+                info.overviews = vec![(w / 2, h / 2)];
+                Ok(info)
+            }
+            fn has_mask(&mut self) -> Result<bool> {
+                Ok(false)
+            }
+            fn read_mask(&mut self, w: Window, overview: Option<usize>) -> Result<Option<Vec<u8>>> {
+                if overview.is_none() {
+                    return Ok(None);
+                }
+                self.overview_masks_read += 1;
+                let at = |x: usize, y: usize| if (x + y).is_multiple_of(2) { 0 } else { 255 };
+                Ok(Some((w.y..w.y + w.height).flat_map(|y| (w.x..w.x + w.width).map(move |x| at(x, y))).collect()))
+            }
+            fn read_window(&mut self, window: Window, options: &WindowOptions) -> Result<RasterDataset> {
+                if options.overview.is_none() {
+                    return self.inner.read_window(window, options);
+                }
+                let header = self.inner.header();
+                let cell_size = header.raster.cell_size_x * 2.0;
+                let config = crate::raster::RasterConfig {
+                    cols: window.width,
+                    rows: window.height,
+                    bands: header.raster.bands,
+                    data_type: header.raster.data_type,
+                    x_min: header.raster.x_min + window.x as f64 * cell_size,
+                    y_min: header.raster.y_min + ((header.raster.rows / 2) - window.y - window.height) as f64 * cell_size,
+                    cell_size,
+                    nodata: header.raster.nodata,
+                    ..Default::default()
+                };
+                let values = vec![180.0; window.width * window.height * config.bands];
+                let mut ds = RasterDataset::new(crate::raster::Raster::from_data(config, values).unwrap(), false);
+                ds.raster.crs = header.raster.crs.clone();
+                Ok(ds)
+            }
+        }
+        let options = TileOptions {
+            overview_source: OverviewSource::Source,
+            grid: GridOptions { tile_size: 8, min_zoom: Some(13), max_zoom: Some(15), ..Default::default() },
+            ..options("PNG", "WebMercatorQuad", "nearest")
+        };
+        let run = |threads| {
+            let mut from = OverviewMasked { inner: source(3, DataType::U8, false, false).inner, overview_masks_read: 0 };
+            let mut to = Collect::default();
+            crate::par::with_thread_limit(threads, || generate(&mut from, &options, &mut to)).unwrap();
+            (to.tiles, from.overview_masks_read)
+        };
+        let (alone, masks_1) = run(1);
+        let (parallel, masks_4) = run(4);
+        assert!(alone.len() > 4 && masks_1 > 0);
+        assert_eq!(masks_4, masks_1);
+        assert_eq!(parallel, alone);
+    }
+
+    /// Already-loaded sources preserve zero-copy plain GeoTIFF rendering and match 1-thread output.
+    #[test]
+    fn resident_sources_match_sequential_and_preserve_zero_copy() {
+        struct Loaded(RasterDataset);
+        impl WarpSource for Loaded {
+            fn with_dataset(&self, visit: &mut dyn FnMut(&RasterDataset)) -> Result<bool> {
+                visit(&self.0);
+                Ok(true)
+            }
+            fn info(&mut self) -> Result<WarpSourceInfo> {
+                Ok(WarpSourceInfo { raster: self.0.clone(), overviews: Vec::new() })
+            }
+            fn read_window(&mut self, _: Window, _: &WindowOptions) -> Result<RasterDataset> {
+                panic!("resident plain GeoTIFF source must not copy windows")
+            }
+        }
+        let gtiff = TileOptions { overview_source: OverviewSource::Source, ..options("GTiff", "WebMercatorQuad", "cubic") };
+        let ds = source(2, DataType::F32, false, false).inner.dataset().unwrap().clone();
+        let run_loaded = |threads| {
+            let mut from = Loaded(ds.clone());
+            let mut to = Collect::default();
+            crate::par::with_thread_limit(threads, || generate(&mut from, &gtiff, &mut to)).unwrap();
+            to.tiles
+        };
+        let alone = run_loaded(1);
+        assert!(alone.len() > 4);
+        assert_eq!(run_loaded(4), alone);
+
+        let png = options("PNG", "WebMercatorQuad", "cubic");
+        let png_ds = source(3, DataType::U8, false, false).inner.dataset().unwrap().clone();
+        let run_lazy = |threads| {
+            let mut from = crate::LazyRaster::from(png_ds.clone());
+            let mut to = Collect::default();
+            crate::par::with_thread_limit(threads, || generate(&mut from, &png, &mut to)).unwrap();
+            to.tiles
+        };
+        assert_eq!(run_lazy(4), run_lazy(1));
     }
 
     /// A failure of the source or of the sink ends the run with its error and no tile after it.
