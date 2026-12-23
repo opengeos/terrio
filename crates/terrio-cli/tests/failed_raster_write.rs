@@ -156,3 +156,32 @@ fn a_write_over_an_existing_file_that_fails_leaves_it() {
         }
     }
 }
+
+/// `terrio calc` writing to `/dev/stdout` (or `/proc/self/fd/1` on Linux) redirected to a file
+/// writes the GeoTIFF rather than discarding it through `quiet`'s stdout gag.
+#[cfg(unix)]
+#[test]
+fn calc_writes_to_redirected_stdout() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let made = terrio(dir, &["create-raster", "src.tif", "--size", "16,16", "--burn", "4"]);
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    let mut targets = vec!["/dev/stdout"];
+    if Path::new("/proc/self/fd/1").exists() {
+        targets.push("/proc/self/fd/1");
+    }
+    for (i, target) in targets.iter().enumerate() {
+        let out_path = dir.join(format!("stdout_{i}.tif"));
+        let file = std::fs::File::create(&out_path).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_terrio"))
+            .current_dir(dir)
+            .args(["calc", "-A", "src.tif", "--calc", "A+1", "-f", "GTiff", target])
+            .stdout(std::process::Stdio::from(file))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{target}: {}", String::from_utf8_lossy(&output.stderr));
+        let ds = terrio::open_raster(out_path.to_str().unwrap()).unwrap();
+        assert_eq!((ds.raster.cols, ds.raster.rows), (16, 16), "{target}");
+        assert_eq!(ds.raster.get(0, 0, 0), 5.0, "{target}");
+    }
+}

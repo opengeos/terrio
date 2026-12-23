@@ -445,8 +445,9 @@ fn calc_with(inputs: &[CalcInput], o: &CalcOptions, compiled: bool) -> Result<Ra
 /// held whole (outputs of other formats are gathered, then written whole). The values are those of
 /// [`calc`]. The sources are read whole when one is of another format (a window of a VRT that
 /// resamples can differ from the whole), when they must be aligned (inputs of different extents with
-/// [`CalcExtent::Union`] or [`CalcExtent::Intersect`], or a [`CalcOptions::projwin`]) and when
-/// `path` is one of their files.
+/// [`CalcExtent::Union`] or [`CalcExtent::Intersect`], or a [`CalcOptions::projwin`]), when an
+/// existing output cannot be staged so a failed write would empty it (for example a hard-linked
+/// file), and when `path` is one of their files.
 ///
 /// # Examples
 ///
@@ -492,18 +493,6 @@ fn calc_in_strips(
     let headers: Vec<RasterDataset> = sources.iter().map(LazyRaster::whole_read_header).collect();
     let header_inputs = named(inputs, &headers);
     let plan = Plan::new(&header_inputs, o)?;
-    let mut options = options.clone();
-    let mut whole = plan.align.is_some();
-    for s in sources.iter() {
-        s.keep_source_mask(&mut options, path);
-        // A window of another driver's raster can differ from the whole (a VRT that resamples).
-        whole = whole || !s.windows_are_whole_slices() || super::strips::overwrites(path, &s.input_paths()?);
-    }
-    if whole {
-        let read = sources.iter_mut().map(LazyRaster::read).collect::<Result<Vec<_>>>()?;
-        return crate::write_raster_dataset(&calc(&named(inputs, &read), o)?, path, &options);
-    }
-
     // The bands read of each source, each once, whichever inputs and output bands take them.
     let mut read: Vec<Vec<usize>> = vec![Vec::new(); sources.len()];
     for b in 0..plan.band_count {
@@ -513,6 +502,31 @@ fn calc_in_strips(
                 read[a.source].push(band);
             }
         }
+    }
+    let mut options = options.clone();
+    // An existing output that a failed strip write cannot stage (e.g. a hard-linked file or a
+    // directory where creating a temporary file is refused) is computed whole before touching it.
+    let mut whole = plan.align.is_some() || !crate::drivers::gtiff_update::existing_file_survives_a_failed_write(path);
+    for (s, bands) in sources.iter().zip(&read) {
+        if bands.is_empty() {
+            continue;
+        }
+        s.keep_source_mask(&mut options, path);
+        // A window of another driver's raster can differ from the whole (a VRT that resamples).
+        whole = whole || !s.windows_are_whole_slices() || super::strips::overwrites(path, &s.input_paths()?);
+    }
+    if whole {
+        let mut datasets: Vec<Option<RasterDataset>> = vec![None; sources.len()];
+        for (s, (bands, slot)) in sources.iter_mut().zip(read.iter().zip(&mut datasets)) {
+            if !bands.is_empty() {
+                *slot = Some(s.read()?);
+            }
+        }
+        let whole_inputs: Vec<CalcInput<'_>> = inputs
+            .iter()
+            .map(|a| CalcInput { name: a.name.clone(), ds: datasets[a.source].as_ref().expect("a source read"), band: a.band })
+            .collect();
+        return crate::write_raster_dataset(&calc(&whole_inputs, o)?, path, &options);
     }
     let (w, h) = plan.dims;
     let rows = rows.unwrap_or_else(|| {
@@ -1253,6 +1267,57 @@ mod tests {
         }
         calc_to_path(&mut sources, &[band("A", 0, 1)], &o, &path, &Default::default()).unwrap();
         assert_eq!(crate::open_raster(&path).unwrap().raster.data.to_f64_vec(), want);
+    }
+
+    /// A failed calculation leaves an existing destination intact even when it cannot be staged
+    /// (for example a hard-linked file on Unix).
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_calc_leaves_an_unstaged_destination_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        files(dir.path(), 0.0);
+        let src_path = dir.path().join("one.tif");
+        let out_path = dir.path().join("out.tif");
+        let link_path = dir.path().join("out_link.tif");
+        std::fs::copy(dir.path().join("two.tif"), &out_path).unwrap();
+        std::fs::hard_link(&out_path, &link_path).unwrap();
+        let before = std::fs::read(&out_path).unwrap();
+        let mut sources = [crate::open_raster_lazy(src_path.to_str().unwrap()).unwrap()];
+        let bad = CalcOptions { calc: vec!["unknown(A)".into()], ..Default::default() };
+        assert!(calc_to_path(&mut sources, &[band("A", 0, 1)], &bad, out_path.to_str().unwrap(), &Default::default()).is_err());
+        assert!(std::fs::read(&out_path).unwrap() == before);
+        assert!(std::fs::read(&link_path).unwrap() == before);
+        let ok = CalcOptions { calc: vec!["A + 1".into()], ..Default::default() };
+        calc_to_path(&mut sources, &[band("A", 0, 1)], &ok, out_path.to_str().unwrap(), &Default::default()).unwrap();
+        assert!(std::fs::read(&out_path).unwrap() != before);
+    }
+
+    /// Sources that no input names are neither checked for streaming nor read in the whole path.
+    #[test]
+    fn unused_sources_are_not_read() {
+        struct FailOnRead;
+        impl crate::cog::WindowSource for FailOnRead {
+            fn overviews(&self) -> Vec<(usize, usize)> {
+                Vec::new()
+            }
+            fn read(&mut self, _level: usize, _window: Window, _bands: &[usize]) -> Result<RasterData> {
+                Err(Error::InvalidData("unused source was read".into()))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        files(dir.path(), 0.0);
+        let used_path = dir.path().join("one.tif");
+        let header = crate::open_raster_lazy(used_path.to_str().unwrap()).unwrap().whole_read_header();
+        let mut sources =
+            [crate::open_raster_lazy(used_path.to_str().unwrap()).unwrap(), LazyRaster::from_source(header, Box::new(FailOnRead))];
+        // Strip path: the unused non-GeoTIFF source must not force whole reads or be read.
+        let o = CalcOptions { calc: vec!["A + 1".into()], ..Default::default() };
+        let out_strip = dir.path().join("strip.tif");
+        calc_in_strips(&mut sources, &[band("A", 0, 1)], &o, out_strip.to_str().unwrap(), &Default::default(), Some(4)).unwrap();
+        // Whole path (`projwin`): the unused source must still not be read.
+        let o_whole = CalcOptions { projwin: Some((500_020.0, 3_999_980.0, 500_060.0, 3_999_930.0)), ..o };
+        let out_whole = dir.path().join("whole.tif");
+        calc_to_path(&mut sources, &[band("A", 0, 1)], &o_whole, out_whole.to_str().unwrap(), &Default::default()).unwrap();
     }
 
     #[test]

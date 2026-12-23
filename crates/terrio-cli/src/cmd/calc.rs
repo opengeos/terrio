@@ -251,7 +251,30 @@ pub fn run(a: Args) -> terrio::Result<()> {
         projection_check: a.projection_check,
     };
     let _ = (a.overwrite, a.quiet);
-    super::quiet(|| calc_to_path(&mut sources, &inputs, &o, &output, &a.out.options()?))
+    let mut write = || calc_to_path(&mut sources, &inputs, &o, &output, &a.out.options()?);
+    if writes_stdout(&output) { write() } else { super::quiet(write) }
+}
+
+/// Whether `path` names standard output (fd 1, such as `/dev/stdout`, `/dev/fd/1`,
+/// `/proc/self/fd/1`, or a symlink to them), so `super::quiet` must not redirect fd 1 to
+/// `/dev/null` during the write.
+fn writes_stdout(path: &str) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if matches!(path, "/dev/stdout" | "/dev/fd/1" | "/proc/self/fd/1" | "/proc/thread-self/fd/1") {
+            return true;
+        }
+        let Ok(out) = std::fs::metadata(path) else { return false };
+        ["/dev/stdout", "/dev/fd/1", "/proc/self/fd/1"]
+            .iter()
+            .any(|p| std::fs::metadata(p).is_ok_and(|s| (s.dev(), s.ino()) == (out.dev(), out.ino())))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 #[cfg(test)]
