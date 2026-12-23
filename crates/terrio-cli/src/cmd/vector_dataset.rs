@@ -172,14 +172,13 @@ pub fn partition(a: PartitionArgs) -> Result<()> {
         PartitionWriteMode::Create
     };
     let given = driver(a.format.as_deref())?;
-    let options = |driver| terrio::VectorWriteOptions { driver: Some(driver), ..Default::default() };
+    let options = |driver| terrio::VectorWriteOptions { driver, ..Default::default() };
     let writes = |d: &VectorDriver| d.info().write && !d.info().extensions.is_empty();
-    let streamed = match given.or_else(|| VectorDriver::for_extension(&a.input.input).filter(writes)) {
-        Some(d) if !terrio::memory::is_geometry_text(&a.input.input) => {
-            let open = terrio::VectorOpenOptions { layers: a.input.layers.clone(), ..Default::default() };
-            super::quiet(|| terrio::ops::partition::partition_file_to_dir(&a.input.input, &open, &a.output, &o, &options(d), mode))?
-        }
-        _ => None,
+    let streamed = if !terrio::memory::is_geometry_text(&a.input.input) {
+        let open = terrio::VectorOpenOptions { layers: a.input.layers.clone(), ..Default::default() };
+        super::quiet(|| terrio::ops::partition::partition_file_to_dir(&a.input.input, &open, &a.output, &o, &options(given), mode))?
+    } else {
+        None
     };
     let written = match streamed {
         Some(written) => written,
@@ -187,7 +186,7 @@ pub fn partition(a: PartitionArgs) -> Result<()> {
             let ds = a.input.open_dataset()?;
             let driver = given.or(Some(ds.driver).filter(writes));
             let driver = driver.ok_or_else(|| Error::InvalidArgument("cannot infer the output format: give it with --format".into()))?;
-            terrio::ops::partition::partition_to_dir(&ds.into_resolved_layers(), &a.output, &o, &options(driver), mode)?
+            terrio::ops::partition::partition_to_dir(&ds.into_resolved_layers(), &a.output, &o, &options(Some(driver)), mode)?
         }
     };
     eprintln!("terrio: wrote {} file(s)", written.len());

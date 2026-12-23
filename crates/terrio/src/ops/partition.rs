@@ -396,7 +396,7 @@ impl<'a> Splitter<'a> {
             0
         };
         let full = o.feature_limit.is_some_and(|l| group.count >= l) || o.max_file_size.is_some_and(|m| group.size + index >= m);
-        if group.parts.is_empty() || full && count > 0 {
+        if group.parts.is_empty() || (full && count > 0) {
             group.parts.push(new);
             group.count = 0;
             group.size = MIN_FILE_SIZE;
@@ -523,8 +523,11 @@ pub fn partition_to_dir(
 
 /// [`partition_to_dir`] of the layers of the dataset `src` that `open` selects, read a chunk of
 /// features at a time and set aside in a temporary file ([`crate::config`] tells where) beyond 16
-/// MiB. The input is read to its end before `dir` is changed. `None`, with nothing written, when the
-/// formats do not stream (see [`crate::stream::can_convert_stream`]).
+/// MiB. The input is read to its end before `dir` is changed, and `Overwrite` refuses a `dir` that
+/// contains `src`. When `options.driver` is `None`, the output format is inferred from `src` if
+/// that format can write and stream. `None`, with nothing written, when the formats do not stream
+/// (see [`crate::stream::can_convert_stream`]) or when an inferred format differs from the dataset
+/// actually opened.
 #[cfg(fs)]
 pub fn partition_file_to_dir(
     src: &str,
@@ -536,14 +539,33 @@ pub fn partition_file_to_dir(
 ) -> Result<Option<Vec<String>>> {
     use crate::ops::vector_schema::{has_past_int32, reader_types};
     use crate::stream::{self, DEFAULT_CHUNK};
-    let rules = Rules::new(o, output_driver(dir, options)?)?;
+    if mode == PartitionWriteMode::Overwrite {
+        check_input_directory(src, dir)?;
+    }
+    let inferred = options.driver.is_none();
+    let mut options = options.clone();
+    if inferred {
+        let writes = |d: &VectorDriver| d.info().write && !d.info().extensions.is_empty();
+        let Some(driver) = VectorDriver::for_extension(src).filter(writes) else {
+            return Ok(None);
+        };
+        options.driver = Some(driver);
+    }
+    let driver = output_driver(dir, &options)?;
+    let rules = Rules::new(o, driver)?;
     crate::formats::check_allowed(src, Some(crate::formats::Kind::Vector))?;
     let convert = stream::ConvertOptions { open: open.clone(), write: options.clone(), ..Default::default() };
     if VectorDriver::for_extension(src) == Some(VectorDriver::OSM) || !stream::can_convert_stream(src, dir, &convert) {
         return Ok(None);
     }
+    let readers = stream::open_layers(src, open, DEFAULT_CHUNK)?;
+    // A `.geojson` file can hold CityJSON: when inferring the output format, fall back to the
+    // whole-dataset path if the opened dataset's actual driver differs from the guessed one.
+    if inferred && readers.iter().any(|r| r.driver().is_some_and(|d| d != driver)) {
+        return Ok(None);
+    }
     let mut sorted = Sorted::default();
-    for (n, mut reader) in stream::open_layers(src, open, DEFAULT_CHUNK)?.into_iter().enumerate() {
+    for (n, mut reader) in readers.into_iter().enumerate() {
         let mut types = reader_types(&reader);
         // The estimated size of an integer depends on all the values of its field.
         if o.max_file_size.is_some() && types.contains(&OgrType::new(OgrFieldType::Integer)) {
@@ -567,7 +589,7 @@ pub fn partition_file_to_dir(
         stream::write_ahead(|| reader.read_chunk(DEFAULT_CHUNK), |chunk| sorted.add(&mut splitter, &chunk.features))?;
         sorted.splitters.push(splitter);
     }
-    sorted.write(dir, o.scheme, options, mode, STREAM_OVER).map(Some)
+    sorted.write(dir, o.scheme, &options, mode, STREAM_OVER).map(Some)
 }
 
 #[cfg(fs)]
@@ -644,36 +666,61 @@ impl<'a> Sorted<'a> {
             }
         }
         // In append mode, part numbers continue those in the directory.
+        // Names that differ only by case can refer to the same file or directory on
+        // case-insensitive filesystems: resolve append targets and write in turn so each group
+        // sees earlier parts already written.
+        let mut seen_dirs: std::collections::HashMap<String, &str> = Default::default();
+        let mut seen_paths: std::collections::HashMap<String, &str> = Default::default();
+        let case_collision = parts.iter().any(|(_, rel, _)| {
+            let dir = Path::new(rel).parent().and_then(Path::to_str).unwrap_or("");
+            let dir_clash = *seen_dirs.entry(dir.to_lowercase()).or_insert(dir) != dir;
+            let path_clash = *seen_paths.entry(rel.to_lowercase()).or_insert(rel.as_str()) != rel.as_str();
+            dir_clash || path_clash
+        });
         let mut appended_keys: std::collections::HashMap<String, usize> = Default::default();
         let mut paths = Vec::with_capacity(parts.len());
-        for (_, path, _) in &parts {
-            let mut path = root.join(path);
-            if mode == PartitionWriteMode::Append {
-                path = append_target(&path, &mut appended_keys);
+        if case_collision {
+            for (part, rel, template) in parts {
+                let mut path = root.join(rel);
+                if mode == PartitionWriteMode::Append {
+                    path = append_target(&path, &mut appended_keys);
+                }
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let s = path.to_string_lossy().into_owned();
+                write_part(&self.held, part, template, &s, driver, options, stream_over)?;
+                paths.push(s);
             }
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
+        } else {
+            for (_, path, _) in &parts {
+                let mut path = root.join(path);
+                if mode == PartitionWriteMode::Append {
+                    path = append_target(&path, &mut appended_keys);
+                }
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                paths.push(path.to_string_lossy().into_owned());
             }
-            paths.push(path.to_string_lossy().into_owned());
-        }
-        // Names that differ by their case are one file on some systems: written in turn.
-        let distinct = paths.iter().map(|p| p.to_lowercase()).collect::<std::collections::HashSet<_>>().len();
-        let at_once = if distinct == paths.len() { crate::par::threads().min(AT_ONCE) } else { 1 };
-        // The thread limit and the warnings are kept per thread.
-        let limit = crate::par::scoped_thread_limit();
-        let write = |i: usize| {
-            let (part, _, template) = parts[i];
-            let write = || write_part(&self.held, part, template, &paths[i], driver, options, stream_over);
-            let (done, warnings) = crate::warnings::capture(|| match limit {
-                Some(limit) => crate::par::with_thread_limit(limit, write),
-                None => write(),
-            });
-            done.map(|()| warnings)
-        };
-        for warnings in crate::par::map_waiting(paths.len(), at_once, write)? {
-            warnings.into_iter().for_each(crate::warnings::warn);
+            let at_once = crate::par::threads().min(AT_ONCE);
+            // The thread limit and the warnings are kept per thread.
+            let limit = crate::par::scoped_thread_limit();
+            let write = |i: usize| {
+                let (part, _, template) = parts[i];
+                let write = || write_part(&self.held, part, template, &paths[i], driver, options, stream_over);
+                let (done, warnings) = crate::warnings::capture(|| match limit {
+                    Some(limit) => crate::par::with_thread_limit(limit, write),
+                    None => write(),
+                });
+                done.map(|()| warnings)
+            };
+            for warnings in crate::par::map_waiting(paths.len(), at_once, write)? {
+                warnings.into_iter().for_each(crate::warnings::warn);
+            }
         }
         if new_root || mode == PartitionWriteMode::Overwrite {
+            std::fs::create_dir_all(root)?;
             std::fs::write(marker, signature)?;
         }
         Ok(paths)
@@ -700,20 +747,24 @@ fn write_part(
         layer
     };
     // A file there (of a name that differs by its case, on some systems) is added to, by the layer
-    // written whole.
-    if held.size(part) > stream_over && stream::can_write_stream(driver) && !std::path::Path::new(path).exists() {
-        let mut profile = None;
-        if stream::profile_first(driver, template, options) {
-            let mut at = 0;
-            let profile = profile.insert(crate::drivers::vector::profile::LayerProfile::new(template));
-            while let Some(features) = held.next(part, &mut at)? {
-                profile.add(&features);
+    // written whole. Hold the update lock across the existence check and streamed publication, as
+    // `write_vector_with_mode` does, so concurrent appends cannot overwrite the same part.
+    if held.size(part) > stream_over && stream::can_write_stream(driver) {
+        let _lock = crate::update_lock::UpdateLock::beside(path)?;
+        if !std::path::Path::new(path).exists() {
+            let mut profile = None;
+            if stream::profile_first(driver, template, options) {
+                let mut at = 0;
+                let profile = profile.insert(crate::drivers::vector::profile::LayerProfile::new(template));
+                while let Some(features) = held.next(part, &mut at)? {
+                    profile.add(&features);
+                }
             }
-        }
-        let mut at = 0;
-        let next = || Ok(held.next(part, &mut at)?.map(with));
-        if stream::write_layer(path, driver, template, profile.as_ref(), options, next)? {
-            return Ok(());
+            let mut at = 0;
+            let next = || Ok(held.next(part, &mut at)?.map(with));
+            if stream::write_layer(path, driver, template, profile.as_ref(), options, next)? {
+                return Ok(());
+            }
         }
     }
     let (mut at, mut features) = (0, Vec::new());
@@ -1070,5 +1121,127 @@ mod tests {
         let options = PartitionOptions { scheme: PartitionScheme::Flat, feature_limit: Some(2), ..Default::default() };
         assert!(partition_to_dir(&[layer()], root.to_str().unwrap(), &options, &write, PartitionWriteMode::Overwrite).is_err());
         assert_eq!(std::fs::read_to_string(notes).unwrap(), "keep me");
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn empty_input_creates_and_overwrites_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("parts");
+        let mut empty = Layer::new("empty").with_epsg(4326);
+        empty.add_field(FieldDef::new("state", FieldType::Text));
+        let o = PartitionOptions { fields: vec!["state".into()], ..Default::default() };
+        let write = crate::VectorWriteOptions { driver: Some(VectorDriver::GeoJSON), ..Default::default() };
+        assert!(partition_to_dir(&[empty.clone()], root.to_str().unwrap(), &o, &write, PartitionWriteMode::Create).unwrap().is_empty());
+        assert!(root.join(".terrio-partition").is_file());
+        // Overwriting an existing partitioned directory with an empty layer preserves a valid marker.
+        partition_to_dir(&[layer()], root.to_str().unwrap(), &o, &write, PartitionWriteMode::Overwrite).unwrap();
+        assert!(partition_to_dir(&[empty], root.to_str().unwrap(), &o, &write, PartitionWriteMode::Overwrite).unwrap().is_empty());
+        assert!(root.join(".terrio-partition").is_file());
+        // A follow-up overwrite recognizes the marker.
+        assert!(!partition_to_dir(&[layer()], root.to_str().unwrap(), &o, &write, PartitionWriteMode::Overwrite).unwrap().is_empty());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn partition_file_to_dir_refuses_overwriting_input_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("parts");
+        let o = PartitionOptions { fields: vec!["state".into()], ..Default::default() };
+        let write = crate::VectorWriteOptions { driver: Some(VectorDriver::GeoJSON), ..Default::default() };
+        let written = partition_to_dir(&[layer()], root.to_str().unwrap(), &o, &write, PartitionWriteMode::Create).unwrap();
+        let before = std::fs::read(&written[0]).unwrap();
+        let err =
+            partition_file_to_dir(&written[0], &Default::default(), root.to_str().unwrap(), &o, &write, PartitionWriteMode::Overwrite)
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("contains the input dataset"), "{err}");
+        assert_eq!(std::fs::read(&written[0]).unwrap(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn streamed_write_respects_update_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("parts");
+        let o = PartitionOptions { fields: vec!["state".into()], ..Default::default() };
+        let write = crate::VectorWriteOptions { driver: Some(VectorDriver::GeoJSON), ..Default::default() };
+        let rules = Rules::new(&o, VectorDriver::GeoJSON).unwrap();
+        let l = layer();
+        let mut sorted = Sorted::default();
+        let mut splitter = Splitter::new(&rules, &l, &types_of(&l)).unwrap();
+        sorted.add(&mut splitter, &l.features).unwrap();
+        sorted.splitters.push(splitter);
+        let target = root.join("my%20layer/state=TN/part_0000000001.json");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let _lock = crate::update_lock::UpdateLock::beside(target.to_str().unwrap()).unwrap().unwrap();
+        let err = sorted.write(root.to_str().unwrap(), o.scheme, &write, PartitionWriteMode::Append, 0).unwrap_err().to_string();
+        assert!(err.contains("is being updated by another"), "{err}");
+        assert!(!target.exists());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn append_mode_handles_case_colliding_groups() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("parts");
+        let mut l = Layer::new("states").with_epsg(4326);
+        l.add_field(FieldDef::new("state", FieldType::Text));
+        for (i, s) in ["TN", "tn"].iter().enumerate() {
+            l.push(Feature {
+                fid: i as u64,
+                geometry: Some(Geometry::point(i as f64, 0.0)),
+                attributes: vec![FieldValue::Text((*s).into())],
+            });
+        }
+        let o = PartitionOptions { fields: vec!["state".into()], feature_limit: Some(1), ..Default::default() };
+        let write = crate::VectorWriteOptions { driver: Some(VectorDriver::GeoJSON), ..Default::default() };
+        let written = partition_to_dir(&[l], root.to_str().unwrap(), &o, &write, PartitionWriteMode::Append).unwrap();
+        assert_eq!(written.len(), 2);
+        for p in &written {
+            let layers = crate::open_vector(p, &Default::default()).unwrap().into_resolved_layers();
+            assert_eq!(layers[0].len(), 1, "{p}");
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn cityjson_with_geojson_extension_falls_back_when_inferring_driver() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("model.geojson");
+        let city = r#"{"type":"CityJSON","version":"2.0","transform":{"scale":[1,1,1],"translate":[0,0,0]},"vertices":[[0,0,0],[1,0,0],[1,1,0]],"CityObjects":{"b1":{"type":"Building","geometry":[{"type":"MultiSurface","lod":"1","boundaries":[[[0,1,2]]]}]}}}"#;
+        std::fs::write(&src, city).unwrap();
+        let o = PartitionOptions { feature_limit: Some(1), ..Default::default() };
+        // Without an explicit output driver, a CityJSON file named `.geojson` falls back so the
+        // caller writes CityJSON rather than mislabeling it as GeoJSON.
+        assert!(
+            partition_file_to_dir(
+                src.to_str().unwrap(),
+                &Default::default(),
+                tmp.path().join("inferred").to_str().unwrap(),
+                &o,
+                &Default::default(),
+                PartitionWriteMode::Create,
+            )
+            .unwrap()
+            .is_none()
+        );
+        // With an explicit GeoJSON output driver, CityJSON features are parsed as CityJSON and
+        // written as GeoJSON.
+        let write = crate::VectorWriteOptions { driver: Some(VectorDriver::GeoJSON), ..Default::default() };
+        let written = partition_file_to_dir(
+            src.to_str().unwrap(),
+            &Default::default(),
+            tmp.path().join("explicit").to_str().unwrap(),
+            &o,
+            &write,
+            PartitionWriteMode::Create,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(written.len(), 1);
+        let out = crate::open_vector(&written[0], &Default::default()).unwrap().into_resolved_layers();
+        assert_eq!(out[0].name, "CityJSON");
+        assert_eq!(out[0].len(), 1);
     }
 }

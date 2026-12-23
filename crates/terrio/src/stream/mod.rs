@@ -379,6 +379,8 @@ pub struct FeatureReader {
     list_types: BTreeMap<String, OgrType>,
     /// The `Integer` fields whose values, read whole before the stream, go beyond 32 bits.
     int64_fields: BTreeSet<String>,
+    /// The driver that opened the source, when known.
+    driver: Option<VectorDriver>,
 }
 
 impl FeatureReader {
@@ -395,7 +397,18 @@ impl FeatureReader {
             chunk_bytes: CHUNK_BYTES,
             list_types: BTreeMap::new(),
             int64_fields: BTreeSet::new(),
+            driver: None,
         }
+    }
+
+    fn with_driver(mut self, driver: VectorDriver) -> Self {
+        self.driver = Some(driver);
+        self
+    }
+
+    /// The driver that opened this stream, when known.
+    pub(crate) fn driver(&self) -> Option<VectorDriver> {
+        self.driver
     }
 
     /// A stream of the features of a layer read whole, whose `Integer` fields are typed from
@@ -570,9 +583,11 @@ impl FeatureReader {
             layer.schema.add_field(fields[i].clone());
         }
         let chunk_bytes = self.chunk_bytes;
+        let driver = self.driver;
         let (list_types, int64_fields) = (self.list_types.clone(), self.int64_fields.clone());
         let mut reader = FeatureReader::new(layer, Box::new(SelectedFields { inner: self, keep, batch }));
         reader.chunk_bytes = chunk_bytes;
+        reader.driver = driver;
         (reader.list_types, reader.int64_fields) = (list_types, int64_fields);
         Ok(reader)
     }
@@ -814,8 +829,7 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
         return Ok(vec![reader]);
     }
     let Some(driver) = driver.filter(|d| local && can_read_stream(*d)) else {
-        let ds = crate::open_vector(path, options)?;
-        return Ok(ds.into_resolved_layers().into_iter().map(|l| FeatureReader::whole(l, batch)).collect());
+        return open_layers_whole(path, options, batch);
     };
     // Read by the driver its extension names, as `open_vector` would read it: judged as that open
     // judges a dataset, by its name and its first bytes.
@@ -833,9 +847,20 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
         return open_interlis(path, options, batch);
     }
     let stem = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
+    if driver == VectorDriver::GeoJSON {
+        let Some((layer, source)) = open_geojson(path, stem, batch)? else {
+            return open_layers_whole(path, options, batch);
+        };
+        let source = match options.spatial_filter {
+            Some(rect) => Box::new(EnvelopeSource { inner: source, rect }) as Box<dyn FeatureSource>,
+            None => source,
+        };
+        crate::dataset::layer_selection(&options.layers, &[layer.name.as_str()], Some(path), false)?;
+        let layer = crate::dataset::fix_layer(layer, path, driver);
+        return Ok(vec![FeatureReader::new(layer, source).with_range(options).with_driver(driver)]);
+    }
     let mut has_geometry_field = true;
     let (layer, source): (Layer, Box<dyn FeatureSource>) = match driver {
-        VectorDriver::GeoJSON => open_geojson(path, stem, batch)?,
         VectorDriver::GeoJSONSeq => open_geojson_seq(path, stem, batch)?,
         VectorDriver::CSV => {
             let s = csv::CsvStream::open(path, &options.csv)?;
@@ -868,7 +893,7 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
     // `open_vector` selects it (the stem selects a single layer either way).
     crate::dataset::layer_selection(&options.layers, &[layer.name.as_str()], Some(path), false)?;
     let layer = crate::dataset::fix_layer(layer, path, driver);
-    Ok(vec![FeatureReader::new(layer, source).with_range(options)])
+    Ok(vec![FeatureReader::new(layer, source).with_range(options).with_driver(driver)])
 }
 
 // OpenStreetMap
@@ -1264,19 +1289,15 @@ fn reopen_geojson(path: String, decoder: std::sync::Arc<geojson::FeatureDecoder>
     }))
 }
 
-fn open_geojson(path: &str, stem: &str, batch: usize) -> Result<(Layer, Box<dyn FeatureSource>)> {
+fn open_geojson(path: &str, stem: &str, batch: usize) -> Result<Option<(Layer, Box<dyn FeatureSource>)>> {
     let Some((layer, scan, mut source)) = scan_geojson(|| Ok(File::open(path)?), stem, batch)? else {
-        // A single feature or geometry, small enough to read whole, or a document the whole read
-        // answers otherwise.
-        let mut l = geojson::read(path)?;
-        let features = std::mem::take(&mut l.features);
-        return Ok((l, Box::new(MemorySource { features: features.into_iter(), batch })));
+        return Ok(None);
     };
     geojson::declare_lists(&layer, &scan);
     let path_owned = path.to_string();
     let decoder = source.decoder.clone();
     source.reopen = Some(std::sync::Arc::new(move || reopen_geojson(path_owned.clone(), decoder.clone(), batch)));
-    Ok((layer, Box::new(source)))
+    Ok(Some((layer, Box::new(source))))
 }
 
 /// The layer of a GeoJSON FeatureCollection, read feature by feature as [`open_geojson`] streams
@@ -2718,7 +2739,8 @@ pub(crate) fn read_remote_gpkg_in(path: &str, options: &VectorOpenOptions) -> Re
 
 fn open_layers_whole(path: &str, options: &VectorOpenOptions, batch: usize) -> Result<Vec<FeatureReader>> {
     let ds = crate::open_vector(path, options)?;
-    Ok(ds.into_resolved_layers().into_iter().map(|l| FeatureReader::whole(l, batch)).collect())
+    let driver = ds.driver;
+    Ok(ds.into_resolved_layers().into_iter().map(|l| FeatureReader::whole(l, batch).with_driver(driver)).collect())
 }
 
 // Writers
