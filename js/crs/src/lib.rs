@@ -43,8 +43,8 @@ pub fn describe_crs(crs: &str) -> Result<JsValue, JsError> {
 }
 
 /// The CRSs of the registries the module carries (EPSG, ESRI and IAU_2015), for searchable CRS
-/// pickers, as GDAL's `OSRGetCRSInfoListFromDatabase` describes them (PROJ 9.9.0's database, EPSG
-/// v13.102): `[{ authority, code, name, kind, deprecated, replaced_by, area_name, bounds,
+/// pickers, as GDAL's `OSRGetCRSInfoListFromDatabase` describes them (PROJ 9.9.1's database, EPSG
+/// v13.108): `[{ authority, code, name, kind, deprecated, replaced_by, area_name, bounds,
 /// projection_method, celestial_body }]`, in order of authority and code, `bounds` being `[west,
 /// south, east, north]` in degrees and `replaced_by` the codes of the CRSs that replace a
 /// deprecated EPSG CRS (`[5105]` for EPSG:4855). `` `${authority}:${code}` `` is a CRS the
@@ -66,7 +66,7 @@ pub fn crs_to_projjson(crs: &str) -> Result<String, JsError> {
     terrio_crs_js_bindings::crs_to_projjson::<Standalone>(crs)
 }
 
-/// The PROJ string of a CRS as PROJ 9.9.0 writes it (`projinfo -o PROJ`), `undefined` for a CRS
+/// The PROJ string of a CRS as PROJ 9.9.1 writes it (`projinfo -o PROJ`), `undefined` for a CRS
 /// PROJ has none for (an engineering CRS). Like PROJ's, it leaves out the datum transformation of
 /// an EPSG CRS: keep the code or WKT to keep the CRS.
 #[wasm_bindgen(js_name = crsToProj4)]
@@ -85,7 +85,7 @@ pub fn crs_to_proj4_gdal(crs: &str) -> Result<Option<String>, JsError> {
 }
 
 /// The WKT 1 of a CRS without GDAL's `EXTENSION["PROJ4", ...]`, for formats whose readers ignore
-/// it (a `.prj` file), as PROJ 9.9.0 exports `WKT1_GDAL`; `undefined` where WKT 1 needs the
+/// it (a `.prj` file), as PROJ 9.9.1 exports `WKT1_GDAL`; `undefined` where WKT 1 needs the
 /// extension (a datum grid) or PROJ writes no WKT 1 (a geographic 3D CRS).
 #[wasm_bindgen(js_name = crsToWkt1Strict)]
 pub fn crs_to_wkt1_strict(crs: &str) -> Result<Option<String>, JsError> {
@@ -112,7 +112,7 @@ pub fn version() -> String {
     env!("CARGO_PKG_VERSION").into()
 }
 
-/// The version of the EPSG registry the module carries (`v13.102`).
+/// The version of the EPSG registry the module carries (`v13.108`).
 #[wasm_bindgen(js_name = epsgVersion)]
 pub fn epsg_version() -> String {
     terrio_crs::EPSG_VERSION.into()

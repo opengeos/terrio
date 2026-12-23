@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
 // SPDX-License-Identifier: MIT
-//! The comparison of a PROJJSON with PROJ 9.9.0's over the #1066 corpus, shared by
+//! The comparison of a PROJJSON with PROJ 9.9.1's over the #1066 corpus, shared by
 //! `tests/projjson_corpus.rs` (terrio's PROJJSON writer) and the CRS model's unit test
 //! (`src/model/oracle_tests.rs`, #1058 step 2). See `projjson_corpus.rs` for what is compared.
 
@@ -227,7 +227,7 @@ pub fn check_recorded(path: &str, found: &str) {
         gone.sort_unstable();
         came.sort_unstable();
         panic!(
-            "differences from PROJ 9.9.0 changed: {} recorded lines gone, {} new (record a deliberate change with TERRIO_RECORD=1)\nno longer:\n{}\nnew:\n{}",
+            "differences from PROJ 9.9.1 changed: {} recorded lines gone, {} new (record a deliberate change with TERRIO_RECORD=1)\nno longer:\n{}\nnew:\n{}",
             gone.len(),
             came.len(),
             gone.iter().take(20).map(|l| l.as_str()).collect::<Vec<_>>().join("\n"),

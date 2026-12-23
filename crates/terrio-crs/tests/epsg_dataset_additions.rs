@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
 // SPDX-License-Identifier: MIT
-//! CRSs of the EPSG dataset v13.102 (PROJ 9.9.0's database), which terrio-crs's tables come from.
+//! CRSs EPSG added in v13.102 (PROJ 9.9.0's database) and v13.108 (PROJ 9.9.1's), the dataset
+//! terrio-crs's tables come from.
 
 use terrio_crs::{CrsQuery, SpatialRef, Transformer, list_crs};
 
@@ -124,4 +125,33 @@ fn a_zone_width_is_read_as_proj_reads_an_angle() {
     let dms = SpatialRef::from_proj4("+proj=tmerczoned +ellps=WGS84 +width=6d00'00\"").unwrap();
     let (x, _) = Transformer::new(&wgs84, &dms).unwrap().transform(9.0, 45.0).unwrap();
     assert!((x - 2_000_000.0).abs() < 1e-3, "{x}");
+}
+
+/// The US State Plane Coordinate System of 2022 (EPSG v13.108, on NATRF2022 epoch 2020.00): a zone
+/// on each of its projections (Transverse Mercator, Lambert Conic Conformal with one parallel,
+/// Hotine Oblique Mercator variant B), in metres and in feet, places a point as PROJ 9.9.1 does
+/// (`Transformer.from_crs(4326, code, always_xy=True)`, pyproj 3.8.0, network off) within 1 mm,
+/// by a transformation of its datum rather than a ballpark.
+#[test]
+fn state_plane_2022_zones_project_as_proj_does() {
+    terrio_crs::set_grid_search_paths(Some(vec![]));
+    terrio_crs::set_network_enabled(Some(false));
+    let wgs84 = SpatialRef::from_epsg(4326).unwrap();
+    for (code, name, (lon, lat), (e, n)) in [
+        (21607, "Alabama", (-86.7, 32.6), (1219200.0, 487713.43067819637)),
+        (10984, "Gulf West (ft)", (-96.2, 26.8), (2553760.0888279807, 9734722.242703527)),
+        (10979, "Gulf", (-89.2, 27.0), (1679583.5717881774, 422887.47357328254)),
+        (10980, "Gulf (ft)", (-89.2, 27.0), (5510444.78933129, 1387426.094400533)),
+        (21971, "California", (-119.3, 37.3), (1732228.6709302098, 681006.337602447)),
+        (21972, "California (ft)", (-119.3, 37.3), (5683164.930873391, 2234272.7611628836)),
+    ] {
+        let zone = SpatialRef::from_epsg(code).unwrap();
+        let t = Transformer::new(&wgs84, &zone).unwrap();
+        let (x, y) = t.transform(lon, lat).unwrap();
+        assert!((x - e).abs() < 1e-3 && (y - n).abs() < 1e-3, "EPSG:{code}: ({x}, {y})");
+        let op = t.operation_at(lon, lat, 0.0).unwrap().unwrap();
+        assert_eq!((op.name.as_str(), op.ballpark), ("Inverse of NATRF2022e2020 to WGS 84 (1)", false), "EPSG:{code}");
+        let listed = list_crs(&CrsQuery { text: Some(format!("EPSG:{code}")), ..Default::default() });
+        assert!(listed.iter().any(|c| c.code == code && c.name == format!("NATRF2022e2020 / {name}")), "EPSG:{code}");
+    }
 }

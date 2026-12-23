@@ -28,6 +28,8 @@ pub(crate) mod gtiff_update;
 pub(crate) mod gtiff_write;
 #[cfg(feature = "netcdf-hdf5")]
 pub(crate) mod hdf5;
+#[cfg(all(feature = "netcdf-hdf5", any(unix, windows)))]
+mod hdf5_contiguous;
 #[cfg(feature = "netcdf-hdf5")]
 pub(crate) mod hdf5_write;
 #[cfg(feature = "netcdf-hdf5")]

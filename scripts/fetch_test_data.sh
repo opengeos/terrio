@@ -501,7 +501,7 @@ if [ ! -e grids_legacy/egm96_15.gtx ]; then
 fi
 # GDAL's transformations for every EPSG CRS, which terrio's are checked against, without grids
 # and with those of grids/. They need pyproj, NumPy and GDAL's Python bindings on the PROJ of
-# terrio-crs's EPSG table: GDAL 3.13.3 and PROJ 9.9.0. TERRIO_EPSG_POINTS_PYTHON names the
+# terrio-crs's EPSG table: GDAL 3.13.3 and PROJ 9.9.1. TERRIO_EPSG_POINTS_PYTHON names the
 # Python to run them with, when that GDAL is in another environment (`micromamba run -n NAME
 # python`). 50 points of each kind per CRS: about 950,000 lines and 85 MB per file, and 10 CPU
 # minutes each to compute.

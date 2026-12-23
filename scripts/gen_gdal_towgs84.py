@@ -28,7 +28,7 @@ its additions.
 
 Usage: python scripts/gen_gdal_towgs84.py
 
-Needs GDAL 3.13.3 on PROJ 9.9.0 (conda-forge), its Python bindings and the ``zstd`` command.
+Needs GDAL 3.13.3 on PROJ 9.9.1 (conda-forge), its Python bindings and the ``zstd`` command.
 """
 
 import os
@@ -70,7 +70,7 @@ def export(code):
 
 def main():
     assert gdal.__version__ == "3.13.3", gdal.__version__
-    assert (osr.GetPROJVersionMajor(), osr.GetPROJVersionMinor(), osr.GetPROJVersionMicro()) == (9, 9, 0)
+    assert (osr.GetPROJVersionMajor(), osr.GetPROJVersionMinor(), osr.GetPROJVersionMicro()) == (9, 9, 1)
     osr.UseExceptions()
     osr.SetPROJEnableNetwork(False)
     gdal.SetConfigOption("OSR_USE_NON_DEPRECATED", "NO")

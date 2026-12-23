@@ -1,7 +1,7 @@
 // Written to match the behavior of:
 //   GDAL v3.13.3:
 //     ogr/ogr_srs_api.h (OSRGetCRSInfoListFromDatabase)
-//   PROJ 9.9.0:
+//   PROJ 9.9.1:
 //     src/iso19111/c_api.cpp (proj_get_crs_info_list_from_database)
 // No code is translated from these sources.
 
@@ -22,8 +22,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 static DATA: &[u8] = include_bytes!("../data/crs_catalog.tsv.zst");
 
 /// The version of the EPSG Geodetic Parameter Dataset whose CRSs terrio carries and
-/// [`list_crs`] lists: that of PROJ 9.9.0's database.
-pub const EPSG_VERSION: &str = "v13.102";
+/// [`list_crs`] lists: that of PROJ 9.9.1's database.
+pub const EPSG_VERSION: &str = "v13.108";
 
 /// The authorities [`list_crs`] lists, in the order it lists them.
 pub const AUTHORITIES: [&str; 3] = ["EPSG", "ESRI", "IAU_2015"];
@@ -699,7 +699,7 @@ pub fn lookup_crs(authority: &str, code: u32) -> Option<CrsEntry> {
 
 /// The CRSs of the registries terrio carries that a query selects, by authority (EPSG, ESRI,
 /// IAU_2015) and code, as GDAL's `OSRGetCRSInfoListFromDatabase` describes them (EPSG
-/// [`EPSG_VERSION`], from PROJ 9.9.0's database).
+/// [`EPSG_VERSION`], from PROJ 9.9.1's database).
 ///
 /// Listed are the CRSs terrio resolves without network or PROJ installation: the EPSG geographic,
 /// geocentric, projected, vertical and compound CRSs of its table (not engineering CRSs, compound
@@ -820,17 +820,17 @@ mod tests {
                 .filter(|e| e.authority == auth && kind.is_none_or(|k| e.kind == k) && deprecated.is_none_or(|d| e.deprecated == d))
                 .count()
         };
-        // PROJ 9.9.0 (GDAL 3.13.3's `OSRGetCRSInfoListFromDatabase`) lists 8021 EPSG usage rows,
-        // including 17 duplicate codes. Its 8004 distinct codes include 43 codes our table does
+        // PROJ 9.9.1 (GDAL 3.13.3's `OSRGetCRSInfoListFromDatabase`) lists 9499 EPSG usage rows,
+        // including 17 duplicate codes. Its 9482 distinct codes include 43 codes our table does
         // not resolve (16 other, 27 projected, EPSG:3752 among them). The catalog stores one row
-        // per distinct code, 7961, and lists them all.
-        assert_eq!(count("EPSG", None, None), 7961);
-        assert_eq!(count("EPSG", Some(CrsKind::Geographic2D), None), 718);
-        assert_eq!(count("EPSG", Some(CrsKind::Geographic3D), None), 300);
-        assert_eq!(count("EPSG", Some(CrsKind::Geocentric), None), 296);
-        assert_eq!(count("EPSG", Some(CrsKind::Projected), None), 5754);
+        // per distinct code, 9439, and lists them all.
+        assert_eq!(count("EPSG", None, None), 9439);
+        assert_eq!(count("EPSG", Some(CrsKind::Geographic2D), None), 726);
+        assert_eq!(count("EPSG", Some(CrsKind::Geographic3D), None), 309);
+        assert_eq!(count("EPSG", Some(CrsKind::Geocentric), None), 305);
+        assert_eq!(count("EPSG", Some(CrsKind::Projected), None), 7205);
         assert_eq!(count("EPSG", Some(CrsKind::Vertical), None), 309);
-        assert_eq!(count("EPSG", Some(CrsKind::Compound), None), 584);
+        assert_eq!(count("EPSG", Some(CrsKind::Compound), None), 585);
         assert_eq!(count("EPSG", None, Some(true)), 530);
         // 2591 in the catalog, less those on projections terrio does not compute: Wagner VII,
         // Compact Miller, Goode Homolosine Ocean, Peirce quincuncial and Spilhaus.
@@ -899,7 +899,7 @@ mod tests {
     #[test]
     fn epsg_version_is_the_catalogs() {
         let text = crate::epsg::decompress(DATA);
-        assert!(text.lines().any(|l| l == format!("#\tEPSG\t{EPSG_VERSION}\t2026-08-27")), "{}", &text[..300]);
+        assert!(text.lines().any(|l| l == format!("#\tEPSG\t{EPSG_VERSION}\t2026-11-30")), "{}", &text[..300]);
     }
 
     /// The embedded catalog text matches the decompressed compressed source byte for byte.
@@ -935,7 +935,7 @@ mod tests {
         assert!(CATALOG.get().is_some());
     }
 
-    /// GDAL 3.13.3 / PROJ 9.9.0 reference values independently pin each authority's mappings.
+    /// GDAL 3.13.3 / PROJ 9.9.1 reference values independently pin each authority's mappings.
     #[test]
     fn direct_lookup_retains_registered_method_area_and_body() {
         let utm = lookup_crs("EPSG", 32631).unwrap();
@@ -960,7 +960,7 @@ mod tests {
         assert_eq!(mars.celestial_body.as_deref(), Some("Mars"));
     }
 
-    /// Upstream Esri ArcGIS Pro 3.6 / PROJ 9.9.0 copies zone 3N's extent (EPSG:2133) onto
+    /// Upstream Esri ArcGIS Pro 3.6 / PROJ 9.9.1 copies zone 3N's extent (EPSG:2133) onto
     /// `ESRI:102404` (`NAD_1983_CORS96_UTM_Zone_4N`). Terrio overrides it with zone 4N's extent
     /// (EPSG:2134) in both the CRS catalog and the ESRI table.
     #[test]

@@ -7,8 +7,8 @@ Writes ``crates/terrio-crs/data/crs_catalog.tsv.zst``, a zstd-compressed text ta
 lines:
 
 - ``#`` comments, the first giving the PROJ and GDAL versions, and ``#<TAB>authority<TAB>version<TAB>date``
-  lines with the version of each registry in PROJ's database (``EPSG``, ``v13.102``,
-  ``2026-08-27``).
+  lines with the version of each registry in PROJ's database (``EPSG``, ``v13.108``,
+  ``2026-11-30``).
 - ``U<TAB>id<TAB>west,south,east,north<TAB>name``: an area of use, with its bounding box in
   degrees (empty when PROJ gives none).
 - ``M<TAB>id<TAB>name``: a projection method (``Albers Equal Area``).
@@ -79,7 +79,7 @@ def table_codes(name, kinds, column=1):
     return codes
 
 
-# Upstream Esri Projection Engine data (ArcGIS Pro 3.6, carried verbatim into PROJ 9.9.0's
+# Upstream Esri Projection Engine data (ArcGIS Pro 3.6, carried verbatim into PROJ 9.9.1's
 # proj.db) assigns ESRI:102404 (NAD_1983_CORS96_UTM_Zone_4N, central meridian 159°W) the area of
 # use of zone 3N (EPSG:2133, 168°W to 162°W) instead of zone 4N (EPSG:2134, 162°W to 156°W, used
 # by EPSG:6333, EPSG:3711, EPSG:26704 and ESRI:102051). Override that copied zone 3N area with
