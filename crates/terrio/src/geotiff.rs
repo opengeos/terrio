@@ -1362,6 +1362,18 @@ impl<D: Read + Seek + Send + 'static> DecoderPool<D> {
 /// holds.
 pub(crate) type DecodedChunk = (u32, tiff::decoder::DecodingResult, (usize, usize));
 
+/// The bytes a chunk takes decoded.
+fn chunk_bytes<R: Read + Seek>(
+    dec: &mut tiff::decoder::Decoder<R>,
+    codec: Option<&crate::tiff_codecs::ChunkCodec>,
+    idx: u32,
+) -> tiff::TiffResult<usize> {
+    match codec {
+        Some(codec) => codec.allocation_bytes(dec, idx),
+        None => Ok(dec.image_chunk_buffer_layout(idx)?.len),
+    }
+}
+
 /// Decodes one chunk as [`read_chunk`] does, turning a panic in a decoder (a bug that a corrupt
 /// file reaches) into an error: the file is refused, the caller and its other threads go on.
 fn decode_chunk<R: Read + Seek>(
@@ -1372,16 +1384,10 @@ fn decode_chunk<R: Read + Seek>(
     err: &(dyn Fn(tiff::TiffError) -> crate::Error + Sync),
 ) -> crate::Result<DecodedChunk> {
     let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let bytes = match codec {
-            Some(codec) => codec.allocation_bytes(dec, idx).map_err(err)?,
-            None => {
-                let bytes = dec.image_chunk_buffer_layout(idx).map_err(err)?.len;
-                if bytes > limit {
-                    return Err(err(tiff::TiffError::LimitsExceeded));
-                }
-                bytes
-            }
-        };
+        let bytes = chunk_bytes(dec, codec, idx).map_err(err)?;
+        if codec.is_none() && bytes > limit {
+            return Err(err(tiff::TiffError::LimitsExceeded));
+        }
         // Even unlimited chunk limits cannot make an unusable allocation safe: a one-pixel
         // window can require a whole tile. Check before any decoder fills its chunk buffer.
         let addressable = (bytes <= isize::MAX as usize).then_some(bytes);
@@ -1485,8 +1491,8 @@ fn chunk_buffer(t: Option<tiff::decoder::DecodingSampleType>, bytes: usize) -> t
 /// Decodes chunks (tiles or strips) of the image `ifd`, handing each to `place`, in no particular
 /// order, with `codec` when the `tiff` crate does not decode the image's compression (alone). With
 /// `reopen`, several threads decode, each with its own decoder over the file, while the calling
-/// thread places the chunks; `dec`, positioned on the image, decodes the chunks no thread did (all
-/// of them without `reopen`). A chunk taking more than `limit` bytes
+/// thread places the chunks, and decodes some while other reads run; `dec`, positioned on the image,
+/// decodes those and the chunks no thread did (all of them without `reopen`). A chunk taking more than `limit` bytes
 /// ([`crate::TiffReadLimits::chunk_bytes`]) is refused, whichever decodes it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_chunks<R: Read + Seek, D: Read + Seek + Send + 'static>(
@@ -1549,15 +1555,16 @@ pub(crate) fn decode_chunks<R: Read + Seek, D: Read + Seek + Send + 'static>(
 
 /// Resolves `(want, minimum, worker_limit)` for [`decode_in_threads`], or `None` to decode
 /// serially. Early returns for a single chunk, a limit of 1, or a CPU-pool codec happen before
-/// `start_pool` so they do not start the pool; once `start_pool` runs, `read_explicit` is checked
-/// again so a concurrent `set_max_threads` that won the pool-startup race is respected.
+/// `default_threads`, which settles the number of threads for the process without starting the pool;
+/// once it has run, `read_explicit` is checked again so a concurrent `set_max_threads` that came
+/// first is respected.
 #[cfg(not(target_family = "wasm"))]
 fn resolve_decode_budget(
     chunks: usize,
     codec_uses_cpu_pool: bool,
     scoped: Option<usize>,
     mut read_explicit: impl FnMut() -> Option<usize>,
-    start_pool: impl FnOnce() -> usize,
+    default_threads: impl FnOnce() -> usize,
 ) -> Option<(usize, usize, usize)> {
     if chunks < 2 {
         return None;
@@ -1569,7 +1576,7 @@ fn resolve_decode_budget(
         return None;
     }
     let pool_threads = if explicit.is_none() {
-        let threads = start_pool();
+        let threads = default_threads();
         explicit = read_explicit();
         Some(threads)
     } else {
@@ -1986,6 +1993,20 @@ fn claim_of(batch: usize, bytes: usize) -> usize {
     (CHANNEL_BATCH_BYTES / bytes.max(1)).clamp(1, batch)
 }
 
+/// The chunks a worker claims before it has decoded any, by the size chunk `idx` takes decoded: one
+/// when that cannot be told, which decoding it reports.
+#[cfg(not(target_family = "wasm"))]
+fn first_claim<R: Read + Seek>(
+    dec: &mut tiff::decoder::Decoder<R>,
+    codec: Option<&crate::tiff_codecs::ChunkCodec>,
+    idx: u32,
+    batch: usize,
+) -> usize {
+    // The `tiff` crate may panic on a damaged file (see `decode_chunk`).
+    let bytes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| chunk_bytes(dec, codec, idx)));
+    claim_of(batch, bytes.ok().and_then(Result::ok).unwrap_or(usize::MAX))
+}
+
 /// Decodes chunks on several threads, each with its own decoder over the file, handing them to
 /// `place` on the calling thread: as many threads as the chunks, up to [`crate::par::threads`],
 /// within those left free in the budget that all reads share ([`DECODE_WORKERS`]). An explicit
@@ -2104,9 +2125,7 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
             let mut failed = false;
             let mut out_batch: Vec<DecodedChunk> = Vec::with_capacity(batch);
             let mut batch_bytes = 0usize;
-            // By a byte a pixel at first, then by the size of the chunks decoded.
-            let (width, height) = d.chunk_dimensions();
-            let mut claim = claim_of(batch, width as usize * height as usize);
+            let mut claim = first_claim(&mut d, codec_ref, chunks[0], batch);
             'outer: while !stop.load(Ordering::Relaxed) && !cancel_worker.as_ref().is_some_and(crate::cancel::Cancellation::is_cancelled) {
                 let start = next.fetch_add(claim, Ordering::Relaxed);
                 if start >= chunks.len() {
@@ -2261,10 +2280,11 @@ impl Drop for ActiveDecodeReader {
 ///
 /// A lone reader keeps its full `want`. When several callers decode concurrently, reserve one
 /// logical CPU per active caller thread and split the remaining budget evenly so no single reader
-/// starves its peers or oversubscribes the machine (and on Windows, fewer workers contend on each
-/// reader's shared file handle). Without an explicit cap, readers whose share then falls below
-/// `minimum` still get that many while the budget has them for every reader: the callers mostly wait
-/// for their workers, and two readers on four cores would leave half of them idle. Returns `None`
+/// starves its peers (and on Windows, fewer workers contend on each reader's shared file handle).
+/// Without an explicit cap, readers whose share then falls below `minimum` still get that many while
+/// the budget has them for every reader, so that callers and workers together may exceed the cores
+/// (two readers on four cores make six threads): the callers mostly wait for their workers, and
+/// two readers would leave half of the cores idle. Returns `None`
 /// when the fair share is below `minimum` all the same, letting the caller threads decode directly on
 /// their own threads.
 #[cfg(not(target_family = "wasm"))]
@@ -2754,6 +2774,28 @@ mod tests {
         // Tiles of 512 x 512 RGB pixels.
         assert_eq!(super::claim_of(4, 3 * 512 * 512), 1);
         assert_eq!(super::claim_of(4, 0), 4);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_first_claim_counts_the_bytes_of_the_samples() {
+        fn first_claim<C: tiff::encoder::colortype::ColorType>(pixels: &[C::Inner]) -> usize
+        where
+            [C::Inner]: tiff::encoder::TiffValue,
+        {
+            let mut file = std::io::Cursor::new(Vec::new());
+            let mut encoder = tiff::encoder::TiffEncoder::new(&mut file).unwrap();
+            let mut image = encoder.new_image::<C>(256, 512).unwrap();
+            image.rows_per_strip(256).unwrap();
+            image.write_data(pixels).unwrap();
+            let file = std::io::Cursor::new(file.into_inner());
+            super::first_claim(&mut tiff::decoder::Decoder::new(file).unwrap(), None, 0, 32)
+        }
+        use tiff::encoder::colortype::{Gray8, Gray32Float, RGB8};
+        // Strips of 256 x 256 pixels: 64, 192 and 256 KiB.
+        assert_eq!(first_claim::<Gray8>(&[0; 256 * 512]), 8);
+        assert_eq!(first_claim::<RGB8>(&[0; 3 * 256 * 512]), 2);
+        assert_eq!(first_claim::<Gray32Float>(&[0.0; 256 * 512]), 2);
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -4552,8 +4594,8 @@ mod tests {
     fn fair_decode_want_splits_budget_across_concurrent_readers() {
         // Default 12-core budget (`worker_limit = 12`, `minimum = 2`):
         // a lone reader keeps full parallelism; concurrent readers divide remaining cores evenly
-        // so `active_readers * (1 + per_reader) <= worker_limit`, falling back to serial once
-        // `minimum` workers a reader exceed the budget.
+        // so `active_readers * (1 + per_reader) <= worker_limit`. Readers decode serially when the
+        // budget does not hold `minimum` workers for each.
         assert_eq!(fair_decode_want(12, 12, 2, 1, false), Some(12));
         assert_eq!(fair_decode_want(12, 12, 2, 2, false), Some(5));
         assert_eq!(fair_decode_want(12, 12, 2, 3, false), Some(3));

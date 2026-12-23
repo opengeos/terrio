@@ -80,7 +80,7 @@ mod native {
         }
         THREAD_LIMIT.compare_exchange(0, threads, Ordering::Relaxed, Ordering::Relaxed).map_err(|state| {
             crate::Error::InvalidArgument(if state == DEFAULT_THREADS {
-                "terrio's native thread pool has already started".into()
+                "terrio's default number of threads is already in use: set the limit before the first parallel operation".into()
             } else {
                 "terrio's native thread limit has already been set".into()
             })
