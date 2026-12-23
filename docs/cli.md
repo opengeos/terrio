@@ -3262,6 +3262,9 @@ integers, Float32 values are doubles, UUIDs text, times text (`HH:MM:SS[.sss]`),
 Integer field changed to Boolean holds 0 or 1 where GDAL keeps the integer. List types are not
 supported.
 
+A layer written to a new dataset is changed a chunk of features at a time, for the formats `convert`
+streams. Several layers, and `--append` or `--overwrite`, are held in memory.
+
 Numeric-prefix conversion of unusually long text values currently involves repeated parsing
 and can be expensive.
 

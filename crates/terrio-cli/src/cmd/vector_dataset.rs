@@ -213,6 +213,17 @@ pub fn set_field_type(a: SetFieldTypeArgs) -> Result<()> {
         (None, Some(t)) => FieldSelector::Type(OgrType::parse(t)?),
         (None, None) => return Err(Error::InvalidArgument("give --field-name or --src-field-type".into())),
     };
+    if !a.output.append && !a.output.overwrite {
+        let options = terrio::stream::ConvertOptions {
+            open: terrio::VectorOpenOptions { layers: a.input.layers.clone(), ..Default::default() },
+            translate: terrio::ops::vector_filter::VectorTranslateOptions { layer_name: a.output.nln.clone(), ..Default::default() },
+            write: terrio::VectorWriteOptions { driver: driver(a.output.format.as_deref())?, ..Default::default() },
+            ..Default::default()
+        };
+        if vs::set_field_type_stream(&a.input.input, &a.output.output, &selector, to, a.active_layer.as_deref(), &options)? {
+            return Ok(());
+        }
+    }
     let layers = a.input.open()?;
     let layers = vs::set_field_type_in(&layers, &selector, to, a.active_layer.as_deref())?;
     a.output.write(layers)

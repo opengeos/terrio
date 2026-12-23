@@ -4304,6 +4304,12 @@ fn is_staged_single_file(driver: VectorDriver) -> bool {
     matches!(driver, VectorDriver::GeoJSON | VectorDriver::GeoJSONSeq | VectorDriver::CSV | VectorDriver::GPKG | VectorDriver::Parquet)
 }
 
+/// Whether an output can be written again from its start: not a pipe or a device.
+pub(crate) fn can_start_over(dst: &str) -> bool {
+    let crate::vfs::Location::Local(local) = crate::vfs::Location::parse(dst) else { return true };
+    std::fs::metadata(local).map_or(true, |m| m.is_file())
+}
+
 enum StagedDestination {
     Direct,
     Staged(Staged),
