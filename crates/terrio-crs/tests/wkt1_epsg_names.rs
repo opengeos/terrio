@@ -1,6 +1,6 @@
 //! A WKT 1 projected CRS whose parameters have EPSG's names (`Latitude of false origin`,
 //! `Longitude of projection centre`, `Angle from Rectified to Skew Grid`, `Latitude of standard
-//! parallel`) is read as PROJ 9.9.0 reads it, not without them; one PROJ refuses is refused, as is
+//! parallel`) is read as PROJ 9.9.1 reads it, not without them; one PROJ refuses is refused, as is
 //! GDAL's `Polar_Stereographic` without `latitude_of_origin`. A `PROJCS` with two `UNIT` nodes is
 //! in the first, as PROJ takes it (opengeos/terrio#1012, items 25 and 31).
 //!

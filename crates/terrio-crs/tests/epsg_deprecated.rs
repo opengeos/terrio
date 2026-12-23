@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
 // SPDX-License-Identifier: MIT
 
-//! A deprecated EPSG code keeps its own definition, as PROJ 9.9.0 gives it (`CRS.from_epsg`), not
+//! A deprecated EPSG code keeps its own definition, as PROJ 9.9.1 gives it (`CRS.from_epsg`), not
 //! its replacement's, which GDAL substitutes by default (`OSR_USE_NON_DEPRECATED=YES`): EPSG:4855,
 //! the deprecated ETRS89 / NTM zone 5, has a false northing of 1,000,000 m and a latitude of origin
 //! of 0, where its replacement EPSG:5105 has 0 and 58°N, 6,431 km apart.
@@ -24,7 +24,7 @@ fn offline() {
 fn cases() -> Vec<Value> {
     let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/epsg_deprecated.json")).unwrap();
     let data: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(data["proj_version"], "9.9.0");
+    assert_eq!(data["proj_version"], "9.9.1");
     data["cases"].as_array().unwrap().clone()
 }
 
@@ -213,7 +213,7 @@ fn geokeys_of_deprecated_codes_read_as_their_own_definition() {
 
 /// EPSG:6986 (IGD05/12, 3D) is written to GeoKeys as PROJ's WKT 2 in an ESRI PE citation, whose
 /// root `ID` comes before a `REMARK`: read back, it is EPSG:6986 again and places the case's point
-/// where PROJ 9.9.0 does (`data/epsg_deprecated.json`; 1e-8°).
+/// where PROJ 9.9.1 does (`data/epsg_deprecated.json`; 1e-8°).
 #[test]
 fn igd05_12_reads_back_from_geokeys_as_its_code() {
     offline();

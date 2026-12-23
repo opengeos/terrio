@@ -1,4 +1,4 @@
-//! WKT that PROJ 9.9.0 reads is read, and places points where PROJ does: ESRI's
+//! WKT that PROJ 9.9.1 reads is read, and places points where PROJ does: ESRI's
 //! `Mercator_Variant_A` (EPSG Guidance Note 7-2's Makassar / NEIEZ example, EPSG:3002, as an ESRI
 //! `.prj` names its method) and EPSG's `Mercator (variant A)` in WKT 1, as PROJ's Mercator (1SP),
 //! GDAL's `Mercator_1SP` with a latitude of origin (and a scale of 1) as Mercator (variant B) with

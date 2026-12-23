@@ -35,7 +35,7 @@ The table crates/terrio-crs/data/grids.tsv (scripts/gen_grid_catalog.py) is draw
 9.9.1's database (data/sql/grid_alternatives.sql): each grid's names, download URL, and whether
 the URL gives the file and the grid has an open licence.
 
-The test data crates/terrio-crs/tests/data/proj_ellipsoid_shape.json is PROJ 9.9.0's output
+The test data crates/terrio-crs/tests/data/proj_ellipsoid_shape.json is PROJ 9.9.1's output
 (pyproj 3.8.0, scripts/gen_proj_ellipsoid_shape.py): the coordinates and ellipsoids PROJ gives
 PROJ strings and WKTs, by its ellipsoid and datum definitions (src/ellps.cpp, src/datums.cpp)
 and, through its database, EPSG's transformations (EPSG dataset, see below).
@@ -154,22 +154,22 @@ same dataset, through PROJ 9.9.1's database (scripts/gen_crs_names.py), under th
 So are the EPSG datums' anchor epochs in crates/terrio-crs/data/datum_anchor_epochs.tsv, through
 PROJ 9.9.1's database (scripts/gen_datum_anchor_epochs.py).
 So are the EPSG WKTs and points of the test data crates/terrio-crs/tests/data/wkt_unresolved.json
-(PROJ 9.9.0's WKTs of EPSG CRSs and its placements of points in them, by
+(PROJ 9.9.1's WKTs of EPSG CRSs and its placements of points in them, by
 scripts/gen_wkt_unresolved.py).
 So are the EPSG WKTs, datums and transformations of the test data in
 crates/terrio-crs/tests/data/: grads_and_prime_meridians.json, wkt_datum_shift.json,
-wkt1_axes.json, wkt1_proj_reads.json, wkt2_bound.json and proj_ellipsoid_shape.json (PROJ 9.9.0's
+wkt1_axes.json, wkt1_proj_reads.json, wkt2_bound.json and proj_ellipsoid_shape.json (PROJ 9.9.1's
 WKTs and placements of points, by scripts/gen_grads_and_prime_meridians.py,
 gen_wkt_datum_shift.py, gen_wkt1_axes.py, gen_wkt1_proj_reads.py, gen_wkt2_bound.py and
 gen_proj_ellipsoid_shape.py).
 So are the EPSG codes, names and replacements of the deprecated EPSG CRSs in the test data
-crates/terrio-crs/tests/data/epsg_deprecated.json (PROJ 9.9.0's placements of points in them, by
+crates/terrio-crs/tests/data/epsg_deprecated.json (PROJ 9.9.1's placements of points in them, by
 scripts/gen_epsg_deprecated.py).
 The EPSG rows of the test data crates/terrio-crs/tests/data/proj_string_export.tsv and
 wkt1_strict_export.tsv (PROJ 9.9.1's PROJ strings and WKT 1 of EPSG CRSs, by
 scripts/gen_proj_string_export.py and scripts/gen_wkt1_strict_export.py) and geokeys_gdal.tsv
 (GDAL 3.12.1's GeoKeys and WKT 1 of EPSG CRSs, by scripts/gen_geokeys_gdal.py) are derived from
-the same dataset, under the same terms, as are the EPSG rows of crs_accessors.tsv (PROJ 9.9.0's
+the same dataset, under the same terms, as are the EPSG rows of crs_accessors.tsv (PROJ 9.9.1's
 axis orders, ellipsoids and conversion parameters of EPSG CRSs, by scripts/gen_crs_accessors.py).
 The EPSG rows of crates/terrio-crs/data/gdal_towgs84.tsv.zst and of the test data
 crates/terrio-crs/tests/data/gdal_proj4_export.tsv and gdal_proj4_export_inputs.tsv (GDAL
@@ -180,11 +180,11 @@ The EPSG rows of the test data crates/terrio-crs/tests/data/crs_list_changes.jso
 deprecation, areas of use and bounds of EPSG CRSs added or changed between PROJ 9.8.1's and PROJ 9.9.1's
 databases, by scripts/gen_crs_list_changes.py) are derived from the same dataset, under the same
 terms.
-The test data crates/terrio-crs/tests/data/helmert_to_wgs84.tsv (PROJ 9.9.0's datum
+The test data crates/terrio-crs/tests/data/helmert_to_wgs84.tsv (PROJ 9.9.1's datum
 transformations to WGS 84 of EPSG geographic CRSs, by scripts/gen_helmert_to_wgs84.py) is derived
 from the same dataset, under the same terms.
 The EPSG codes and areas of use in the height reference data
-crates/terrio-crs/tests/data/compound_heights.tsv and geodetic_3d.tsv (PROJ 9.9.0's placements,
+crates/terrio-crs/tests/data/compound_heights.tsv and geodetic_3d.tsv (PROJ 9.9.1's placements,
 by scripts/gen_compound_heights.py and scripts/gen_geodetic_3d.py) derive from the same dataset,
 under the same terms.
 
@@ -200,10 +200,10 @@ crates/terrio-crs/data/crs_catalog.tsv.zst and the ESRI aliases in
 crates/terrio-crs/data/crs_names.tsv.zst are derived from the same documentation (ArcGIS Pro
 3.6), through PROJ 9.9.1's database. The ESRI WKTs of the test data
 crates/terrio-crs/tests/data/grads_and_prime_meridians.json, wkt_unresolved.json and
-wkt_datum_shift.json are derived from it through PROJ 9.9.0's database, as are the ESRI rows of the test data
+wkt_datum_shift.json are derived from it through PROJ 9.9.1's database, as are the ESRI rows of the test data
 crates/terrio-crs/tests/data/proj_string_export.tsv and wkt1_strict_export.tsv (PROJ 9.9.1's
 PROJ strings and WKT 1 of ESRI CRSs), geokeys_gdal.tsv (GDAL 3.12.1's GeoKeys of ESRI CRSs) and
-crs_accessors.tsv (PROJ 9.9.0's axis orders, ellipsoids and conversion parameters of ESRI CRSs).
+crs_accessors.tsv (PROJ 9.9.1's axis orders, ellipsoids and conversion parameters of ESRI CRSs).
 So are the ESRI rows of crates/terrio-crs/data/gdal_towgs84.tsv.zst and of the test data
 crates/terrio-crs/tests/data/gdal_proj4_export.tsv and gdal_proj4_export_inputs.tsv (GDAL 3.13.3's
 datum transformations to WGS 84 of ESRI CRSs in their PROJ strings, and their WKT, by

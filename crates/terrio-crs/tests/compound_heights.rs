@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
 // SPDX-License-Identifier: MIT
 //! Points between EPSG compound CRSs and ellipsoidal heights, without grids, are placed as PROJ
-//! 9.9.0 places them (#1012 item 47).
+//! 9.9.1 places them (#1012 item 47).
 //!
 //! Without a geoid model's grid, PROJ goes between ellipsoidal heights and a vertical CRS by its
 //! ballpark vertical transformation, which keeps the height. Chained with it, every horizontal
@@ -10,7 +10,7 @@
 //! (-2°, 54°) by OSGB36 to WGS 84 (3), 5.2 m from (6), the most accurate. From WGS 84 (2D), which
 //! has no heights, there is no vertical transformation, and (6) is used.
 //!
-//! `data/compound_heights.tsv` (`scripts/gen_compound_heights.py`, PROJ 9.9.0, no grids,
+//! `data/compound_heights.tsv` (`scripts/gen_compound_heights.py`, PROJ 9.9.1, no grids,
 //! `PROJ_NETWORK=OFF`): every EPSG compound CRS that is not deprecated and has an area of use
 //! (and that PROJ places), from WGS 84 (3D) at the
 //! centre of its area at 100 m and back; for a sample, from WGS 84 (geocentric) and WGS 84 (2D),

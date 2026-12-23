@@ -103,7 +103,7 @@ See [CAD drawings](formats.md#cad-drawings-dwg-and-dxf) for the native subset.
 
 ## Intentional divergences from GDAL
 
-Terrio aims for GDAL/PROJ parity by default, verified against GDAL 3.13.3 and PROJ 9.9.0 in
+Terrio aims for GDAL/PROJ parity by default, verified against GDAL 3.13.3 and PROJ 9.9.1 in
 CI conformance suites. The table below is the central registry of cases where terrio
 deliberately differs from GDAL, why, and how to select GDAL's behavior where an opt-in exists.
 

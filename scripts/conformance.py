@@ -3319,6 +3319,18 @@ PROJ_CASES = {
         "the_ellipsoidal_cea_inverse_fails_past_the_pole_line": (
             "Ellipsoidal cea inverse past the pole line", TOLERANCE, "PROJ 9.9.0: refused (NaN); within 1e-9 degrees",
         ),
+        "the_krovak_inverse_keeps_a_false_easting_other_than_the_northing": (
+            "Krovak inverse with a false easting other than the false northing", TOLERANCE,
+            "PROJ 9.9.1: within 1e-9 degrees (PROJ up to 9.9.0 swaps them, OSGeo/PROJ#4915)",
+        ),
+        "the_ellipsoidal_orthographic_inverse_follows_alpha_and_k": (
+            "Ellipsoidal orthographic inverse with +alpha and +k", TOLERANCE,
+            "PROJ 9.9.1: within 1e-9 degrees (PROJ up to 9.9.0 fails or finds another point, OSGeo/PROJ#4916)",
+        ),
+        "spherical_transverse_mercator_keeps_precision_near_the_equator": (
+            "Spherical Transverse Mercator within 1e-7 degrees of the equator", TOLERANCE,
+            "PROJ 9.9.1: easting within 1e-6 m, northing within 1e-12 m (PROJ up to 9.9.0 gives a northing of 0, OSGeo/PROJ#4945)",
+        ),
         "polar_laea_has_polar_axes_and_a_vertical_crs_no_body": (
             "Polar LAEA axis order, vertical CRS body", IDENTICAL, "PROJ 9.9.0 (pyproj 3.8.0)",
         ),
@@ -3550,8 +3562,8 @@ PROJ_CASES = {
     },
     "compound_heights": {
         "compound_crss_are_placed_as_proj_places_them": (
-            "EPSG compound CRSs to and from WGS 84 (3D, geocentric, 2D) and between compound CRSs of one horizontal CRS, without grids (1,766 cases)",
-            TOLERANCE, "PROJ 9.9.0 (pyproj, no grids): within 1 mm, heights too, Belfast height to Malin Head height (1) outside its area, which PROJ runs as the only operation",
+            "EPSG compound CRSs to and from WGS 84 (3D, geocentric, 2D) and between compound CRSs of one horizontal CRS, without grids (1,768 cases)",
+            TOLERANCE, "PROJ 9.9.1 (pyproj, no grids): within 1 mm, heights too, Belfast height to Malin Head height (1) outside its area, which PROJ runs as the only operation",
         ),
         "heights_through_the_ballpark_make_every_transformation_of_unknown_accuracy": (
             "EPSG:7405 from WGS 84 (3D) and (2D): the point, in 2D too, and the operation's accuracy and ballpark flag", IDENTICAL,
@@ -3667,8 +3679,8 @@ PROJ_CASES = {
             "PROJ 9.7.1 (offline): ellipsoidal height preserved within 1 mm",
         ),
         "geodetic_3d_crss_are_placed_as_proj_places_them": (
-            "EPSG geocentric and geographic 3D CRSs from and into WGS 84 (2D) and (3D) (2,068 cases)", TOLERANCE,
-            "PROJ 9.9.0 (no grids): within 1 mm; heights kept through the datum shift beside WGS 84 (2D); PROJ's "
+            "EPSG geocentric and geographic 3D CRSs from and into WGS 84 (2D) and (3D) (2,140 cases)", TOLERANCE,
+            "PROJ 9.9.1 (no grids): within 1 mm; heights kept through the datum shift beside WGS 84 (2D); PROJ's "
             "transformations for each direction (GDA94 (geocentric), ONGD14, LUREF)",
         ),
         "heights_beside_wgs_84_2d_are_kept_through_the_shift": (
@@ -3684,12 +3696,12 @@ PROJ_CASES = {
     "epsg_deprecated": {
         "deprecated_codes_are_placed_by_their_own_definition_as_proj_does": (
             "Deprecated EPSG CRSs by their own definition (501 cases)", TOLERANCE,
-            "PROJ 9.9.0 (pyproj 3.8.0, no grids): within 1 mm (1e-8 degrees geographic)",
+            "PROJ 9.9.1 (pyproj 3.8.0, no grids): within 1 mm (1e-8 degrees geographic)",
         ),
-        "replacements_are_those_proj_lists": "Deprecated EPSG CRSs: their replacements are PROJ 9.9.0's, GDAL's substitution of a single one",
+        "replacements_are_those_proj_lists": "Deprecated EPSG CRSs: their replacements are PROJ 9.9.1's, GDAL's substitution of a single one",
         "codes_proj_cannot_transform": (
             "Deprecated EPSG CRSs PROJ cannot transform (8 cases)", NOT_COMPARED,
-            "PROJ 9.9.0 refuses them; terrio refuses the 6 it cannot write as PROJ strings and transforms the RRAF 1991 "
+            "PROJ 9.9.1 refuses them; terrio refuses the 6 it cannot write as PROJ strings and transforms the RRAF 1991 "
             "geocentric CRSs (EPSG:4384, 4972) by their datum's ballpark",
         ),
         "geokeys_of_deprecated_codes_read_as_their_own_definition": (
