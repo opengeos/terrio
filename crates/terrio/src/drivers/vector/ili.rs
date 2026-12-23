@@ -810,6 +810,8 @@ impl Parser {
         self.expect_kw("VERSION")?;
         self.string()?;
         if self.eat_kw("TRANSLATION") {
+            // `ili2gpkg` also writes the model that it translates.
+            self.unmapped = self.unmapped.or(Some("TRANSLATION OF"));
             self.expect_kw("OF")?;
             self.ident()?;
             if self.eat_sym("[") {

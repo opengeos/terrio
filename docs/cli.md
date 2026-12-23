@@ -4234,16 +4234,19 @@ base class keeps its columns in the table of the class above it, which gets a `T
 a role points to has a table too. An association with two roles, no attributes and one role that admits a single object
 is a column of the table of the class on the other side that refers to the class of the role; any other association
 has a table with one `NOT NULL` column per role and its attributes, and a `UNIQUE` column when it has attributes and
-one role admits several objects. Anything else is an error, among it objects in the file, `--epsg`, geometries, domains that are not enumerations, an `EXTENDED`
+one role admits several objects. A structure has a table with a `T_Seq` column, and an attribute that has it as its type, alone or in a
+`BAG` or a `LIST`, is no column of the class: the table of the structure gets a `NULL` column, named after the table of
+the class and the attribute, that refers to the class. Anything else is an error, among it objects in the file, `--epsg`, geometries, domains that are not enumerations, an `EXTENDED`
 attribute or class, a base class of another topic, an abstract class that extends a concrete one, an abstract
 class that no concrete class extends, inheritance cycles, an `ORDERED` role, an association with `OID AS` or
 `EXTENDED`, an association of more than two roles with attributes, an attribute of an association that is mandatory,
-transient, a boolean or an enumeration, structures, `OID AS`, imports other than
+transient, a boolean or an enumeration, a structure outside a topic or of another topic than the class that uses it, `ANYSTRUCTURE`,
+a structure that holds itself, `OID AS`, imports other than
 `INTERLIS`, `VIEW`, `GRAPHIC`, `SIGN` and `REFSYSTEM` definitions, and names that ili2gpkg would
 change in a way terrio does not write (two enumerations whose tables have the same name, which ili2gpkg
 numbers in no fixed order; a third class that repeats a name that is cut in half, which ili2gpkg does not
 return from; a model and a topic of more than 17 letters on a repeated table, or a repeated enumeration table name that would be
-cut; `T_Basket` or `T_Id` as an attribute, with which ili2gpkg fails). Long, reserved and repeated names are
+cut; `T_Basket` or `T_Id` as an attribute, and `T_Seq` as an attribute of a structure, with which ili2gpkg fails). Long, reserved and repeated names are
 written as ili2gpkg writes them. The model file must hold one model, in UTF-8 without a byte order mark,
 and no other file given may define that model differently.
 Constraints are accepted without being checked, and a `TRANSIENT` attribute has no column, as in

@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::inheritance::{Kind, Plan};
+use super::inheritance::Plan;
 use super::system::{ClassTable, Column, ColumnKind, ForeignKey};
 use super::{Result, TakenNames, column_name, column_type, names, unsupported};
 use crate::Error;
@@ -55,6 +55,8 @@ pub(super) struct Key {
     pub role: String,
     pub target: String,
     pub not_null: bool,
+    /// A column of a structure that follows all its attributes, and not those of one class.
+    pub last: bool,
 }
 
 /// The associations of a topic: what each becomes, and the columns they add to the tables of the classes.
@@ -178,13 +180,7 @@ pub(super) fn layout(model: &Model, at: usize, plan: &Plan, roots: &[Vec<Option<
             .and_then(|t| t[ref_class].clone())
             .ok_or_else(|| unsupported(format_args!("a role that points to a class of a topic that comes later ({})", naming.name)))?;
         // The tables that have the classes: that of the class, or those of the classes under an abstract one.
-        let tables: Vec<usize> = (0..plan.kinds.len())
-            .filter(|&j| plan.kinds[j] == Kind::New)
-            .filter(|&j| {
-                let group = plan.group(j);
-                j == holder_class || group.abstracts.contains(&holder_class) || group.merged.contains(&holder_class)
-            })
-            .collect();
+        let tables = plan.tables_holding(holder_class);
         if tables.is_empty() {
             return Err(unsupported(format_args!("an association that is embedded in a class with no table ({name})")));
         }
@@ -195,6 +191,7 @@ pub(super) fn layout(model: &Model, at: usize, plan: &Plan, roots: &[Vec<Option<
                 role: naming.name.clone(),
                 target: target.clone(),
                 not_null: naming.min >= 1 && j == holder_class,
+                last: false,
             });
         }
         places.push(Place::Embedded);
@@ -313,7 +310,7 @@ pub(super) fn table(
         display_name: None,
         columns,
         types: None,
-        association: true,
+        kind: "ASSOCIATION",
         foreign_keys,
         autoindexes,
     })
@@ -339,7 +336,10 @@ fn check_roles(
         {
             return Err(invalid(format!("the role {} has cardinality {}..{max}", role.name, role.min)));
         }
-        let (t, _) = target_of(model, at, role)?;
+        let (t, c) = target_of(model, at, role)?;
+        if model.topics[t].classes[c].is_structure {
+            return Err(invalid(format!("the role {} points to the structure {}", role.name, model.topics[t].classes[c].name)));
+        }
         if t != at && !role.external {
             return Err(invalid(format!("the role {} points to another topic and has to be EXTERNAL", role.name)));
         }
