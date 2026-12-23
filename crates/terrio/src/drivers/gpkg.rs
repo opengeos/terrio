@@ -219,7 +219,7 @@ fn decode_tile(b: &[u8], mut check: impl FnMut(TileLayout) -> Result<()>) -> Res
         let size = d.output_buffer_size().ok_or_else(|| err(&"too large"))?;
         check(TileLayout::new(w as usize, h as usize, bands, Some(size), Some(0)))?;
         let mut buf = fallible::filled(size, 0u8, "a GeoPackage WebP tile")?;
-        d.read_image(&mut buf).map_err(|e| err(&e))?;
+        super::webp::decode::read_image(b, &mut d, &mut buf).map_err(|e| err(&e))?;
         return Ok((w as usize, h as usize, bands, tile_values(buf.len(), buf.into_iter().map(f64::from))?));
     }
     Err(err(&"unsupported tile format (PNG, JPEG, WebP and TIFF are supported)"))

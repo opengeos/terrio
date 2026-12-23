@@ -41,6 +41,52 @@ https://github.com/opengeos/terrio/issues/973
 It is a Terrio contribution under this repository's MIT license (see LICENSE).
 
 -------------------------------------------------------------------------------
+image-webp 0.2.5 (https://github.com/image-rs/image-webp)
+libwebp 1.6.0 (https://chromium.googlesource.com/webm/libwebp)
+-------------------------------------------------------------------------------
+
+crates/terrio/src/drivers/webp/decode/{bits,color,filter,frame,predict}.rs, the
+decoder of lossy WebP images, adapt the files of image-webp's src/lossy/ and of
+libwebp's src/dec/, src/dsp/ and src/utils/ that their headers name. The SSE2
+kernels follow libwebp's.
+
+image-webp: Copyright (c) The image-webp developers
+Licensed under the MIT License (see LICENSES/MIT.txt), one of the crate's MIT and
+Apache-2.0 license options.
+
+libwebp:
+
+Copyright (c) 2010, Google Inc. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+  * Redistributions of source code must retain the above copyright
+    notice, this list of conditions and the following disclaimer.
+
+  * Redistributions in binary form must reproduce the above copyright
+    notice, this list of conditions and the following disclaimer in
+    the documentation and/or other materials provided with the
+    distribution.
+
+  * Neither the name of Google nor the names of its contributors may
+    be used to endorse or promote products derived from this software
+    without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+-------------------------------------------------------------------------------
 zune-jpegxl 0.5.2 (https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpegxl)
 -------------------------------------------------------------------------------
 
