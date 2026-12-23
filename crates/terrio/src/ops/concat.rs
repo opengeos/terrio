@@ -460,17 +460,14 @@ fn concat_stream(inputs: &[String], layers: &[String], dst: &str, o: &ConcatOpti
             while let Some(m) = merge.members.get(k) {
                 let changed = || Error::InvalidData(format!("'{}' changed while it was read", m.ds_name));
                 if reader.is_none() {
-                    let reopened = readers[m.ds].is_empty();
-                    if reopened {
+                    if readers[m.ds].is_empty() {
                         readers[m.ds] = open(m.ds_name)?;
                     }
-                    reader = readers[m.ds].get_mut(m.index).and_then(Option::take);
-                    if reopened
-                        && let Some(r) = reader.as_ref()
-                        && !same_reader(r, m, o.src_crs.is_none())
-                    {
+                    let taken = readers[m.ds].get_mut(m.index).and_then(Option::take).ok_or_else(changed)?;
+                    if !same_reader(&taken, m, o.src_crs.is_none()) {
                         return Err(changed());
                     }
+                    reader = Some(taken);
                 }
                 let r = reader.as_mut().ok_or_else(changed)?;
                 r.set_chunk_bytes(stream::AHEAD_CHUNK_BYTES);
