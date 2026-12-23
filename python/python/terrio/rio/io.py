@@ -637,7 +637,7 @@ class DatasetBase(WindowMethodsMixin, TransformMethodsMixin):
         self._georeferenced = True
         self._nodatavals: list[float | None] | None = None
         self._gcps: list[Any] = []
-        self._gcp_crs: CRS | None = None
+        self._gcp_crs_or_lookup: CRS | _FileCrs | None = None
         self._rpcs: Any = None
 
     # Context manager and state.
@@ -846,6 +846,26 @@ class DatasetBase(WindowMethodsMixin, TransformMethodsMixin):
             value: The CRS.
         """
         self._crs_or_lookup = value
+
+    @property
+    def _gcp_crs(self) -> CRS | None:
+        """The GCPs' coordinate reference system, read from the file at the first use.
+
+        Returns:
+            CRS | None: The CRS.
+        """
+        # Nothing is stored here: another thread may be setting a CRS.
+        crs = self._gcp_crs_or_lookup
+        return crs.get() if isinstance(crs, _FileCrs) else crs
+
+    @_gcp_crs.setter
+    def _gcp_crs(self, value: CRS | None) -> None:
+        """Sets the GCPs' coordinate reference system in place of the file's.
+
+        Args:
+            value: The CRS.
+        """
+        self._gcp_crs_or_lookup = value
 
     @property
     def crs(self) -> CRS | None:
@@ -1634,8 +1654,8 @@ class DatasetReader(DatasetBase):
                 for i, (pixel, line, x, y, z) in enumerate(structure.gcps)
             ]
             # GDAL reports the CRS as the GCPs' and the dataset as not georeferenced.
-            self._gcp_crs = self._crs
-            self._crs = None
+            self._gcp_crs_or_lookup = self._crs_or_lookup
+            self._crs_or_lookup = None
         if structure.rpc_tag is not None:
             self._rpcs = RPC.from_tiff_tag(structure.rpc_tag)
         elif not _is_remote(self._path) and os.path.isfile(self._path):
