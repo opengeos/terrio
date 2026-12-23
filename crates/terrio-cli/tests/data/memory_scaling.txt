@@ -7,4 +7,5 @@ polygonize 7.7 122.3
 geojson_to_fgb 4.4 40.2
 concat 5.3 45.5
 set_field_type 4.6 41.2
+partition 3.9 37.3
 zarr_to_cog 15.4 149.2

@@ -156,13 +156,6 @@ pub fn partition(a: PartitionArgs) -> Result<()> {
     if a.overwrite && !terrio::memory::is_geometry_text(&a.input.input) {
         terrio::ops::partition::check_input_directory(&a.input.input, &a.output)?;
     }
-    let ds = a.input.open_dataset()?;
-    let driver = match driver(a.format.as_deref())? {
-        Some(d) => d,
-        None if ds.driver.info().write && !ds.driver.info().extensions.is_empty() => ds.driver,
-        None => return Err(Error::InvalidArgument("cannot infer the output format: give it with --format".into())),
-    };
-    let layers = ds.into_resolved_layers();
     let o = PartitionOptions {
         fields: a.fields,
         scheme: PartitionScheme::parse(&a.scheme)?,
@@ -178,8 +171,25 @@ pub fn partition(a: PartitionArgs) -> Result<()> {
     } else {
         PartitionWriteMode::Create
     };
-    let options = terrio::VectorWriteOptions { driver: Some(driver), ..Default::default() };
-    let written = terrio::ops::partition::partition_to_dir(&layers, &a.output, &o, &options, mode)?;
+    let given = driver(a.format.as_deref())?;
+    let options = |driver| terrio::VectorWriteOptions { driver: Some(driver), ..Default::default() };
+    let writes = |d: &VectorDriver| d.info().write && !d.info().extensions.is_empty();
+    let streamed = match given.or_else(|| VectorDriver::for_extension(&a.input.input).filter(writes)) {
+        Some(d) if !terrio::memory::is_geometry_text(&a.input.input) => {
+            let open = terrio::VectorOpenOptions { layers: a.input.layers.clone(), ..Default::default() };
+            super::quiet(|| terrio::ops::partition::partition_file_to_dir(&a.input.input, &open, &a.output, &o, &options(d), mode))?
+        }
+        _ => None,
+    };
+    let written = match streamed {
+        Some(written) => written,
+        None => {
+            let ds = a.input.open_dataset()?;
+            let driver = given.or(Some(ds.driver).filter(writes));
+            let driver = driver.ok_or_else(|| Error::InvalidArgument("cannot infer the output format: give it with --format".into()))?;
+            terrio::ops::partition::partition_to_dir(&ds.into_resolved_layers(), &a.output, &o, &options(driver), mode)?
+        }
+    };
     eprintln!("terrio: wrote {} file(s)", written.len());
     Ok(())
 }

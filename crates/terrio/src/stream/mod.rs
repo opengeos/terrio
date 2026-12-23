@@ -4245,7 +4245,10 @@ pub(crate) fn write_layer(
 /// Writes the chunks `next` gives with `write` until `next` gives `None`: the next chunk is read
 /// on another thread while one is written (in turn on WebAssembly), so that writing, often
 /// serial, does not keep the threads reading idle. At most one chunk waits to be written.
-fn write_ahead(mut next: impl FnMut() -> Result<Option<Layer>> + Send, mut write: impl FnMut(Layer) -> Result<()>) -> Result<()> {
+pub(crate) fn write_ahead(
+    mut next: impl FnMut() -> Result<Option<Layer>> + Send,
+    mut write: impl FnMut(Layer) -> Result<()>,
+) -> Result<()> {
     #[cfg(target_family = "wasm")]
     {
         while let Some(c) = next()? {
