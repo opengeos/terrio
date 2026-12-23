@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
 // SPDX-License-Identifier: MIT
-//! `terrio_crs::helmert_to_wgs84` gives the Helmert transformation PROJ 9.9.0 picks first without
+//! `terrio_crs::helmert_to_wgs84` gives the Helmert transformation PROJ 9.9.1 picks first without
 //! grids from each EPSG geographic 2D CRS to WGS 84: `data/helmert_to_wgs84.tsv`
 //! (`scripts/gen_helmert_to_wgs84.py`, pyproj's `TransformerGroup` with the network off and no
 //! grids) holds its parameters as `+towgs84` carries them, or `-` and the kind of the first
@@ -51,8 +51,8 @@ fn every_geographic_crs_has_proj_s_helmert_transformation() {
         assert_eq!(rows, 1, "{code}");
     }
     assert!(wrong.is_empty(), "{} of {} differ:\n{}", wrong.len(), helmert + none, wrong.join("\n"));
-    // 717 CRSs other than WGS 84, MGI (Ferro) apart.
-    assert_eq!((helmert, none), (474, 242));
+    // 725 CRSs other than WGS 84, MGI (Ferro) apart.
+    assert_eq!((helmert, none), (482, 242));
 }
 
 #[test]

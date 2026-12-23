@@ -2510,7 +2510,7 @@ them) and compound references, character for character, and reads back as the sa
 
 Projected CRSs given by WKT 1 and by PROJ's WKT 2 of them, with each order of an east-west and a
 north-south `AXIS` (Transverse Mercator, south-orientated Transverse Mercator, Lambert Conformal
-Conic, Krovak, Mercator and Polar Stereographic, 54 CRSs), place a point where PROJ 9.9.0 does with `always_xy`, as GDAL 3.10's
+Conic, Krovak, Mercator and Polar Stereographic, 54 CRSs), place a point where PROJ 9.9.1 does with `always_xy`, as GDAL 3.10's
 `gdaltransform` also does, within 1 mm. Both WKT versions write the `+axis` PROJ writes. Eighteen
 geographic and geographic BOUNDCRS exports also match PROJ, including omission of their CS axes
 and preservation of the bound datum shift (`cargo test -p
@@ -2518,7 +2518,7 @@ terrio-crs --test wkt1_axes`; regenerate with `scripts/gen_wkt1_axes.py`, pyproj
 
 WKT 1 projected CRSs with EPSG's parameter names (Albers, Equidistant Conic, Lambert 2SP, Hotine
 variants A and B, polar stereographic variant B) and a `PROJCS` with two `UNIT` nodes place a point
-where PROJ 9.9.0 does within 1 mm, or are refused where PROJ refuses (`--test wkt1_epsg_names`;
+where PROJ 9.9.1 does within 1 mm, or are refused where PROJ refuses (`--test wkt1_epsg_names`;
 regenerate with `scripts/gen_wkt1_epsg_names.py`, pyproj 3.8.0).
 
 WKT 2 `BOUNDCRS`s with a Helmert transformation, to WGS 84 and to ED50 and OSGB36 (with and
@@ -2528,7 +2528,7 @@ sources (GDAL's and Esri's, with and without a `TOWGS84` of their own, which the
 transformation replaces), to a datum without transformations, each of the 25 Helmert methods
 PROJ applies by its EPSG code alone, coordinate frame's full matrix with Saba to WGS 84's
 rotations of hundreds of arc-seconds, Molodensky-Badekas about an evaluation point, and methods
-by name alone), place points where PROJ 9.9.0 does, in WGS 84 and, both ways, in CRSs on the
+by name alone), place points where PROJ 9.9.1 does, in WGS 84 and, both ways, in CRSs on the
 target's datum (and without the shift in CRSs on the source's datum and in other CRSs of the
 target's ellipsoid), within 1 mm. A time-dependent one's rates are left out, as PROJ leaves them
 out; a time-specific Helmert transformation and a `BOUNDCRS` without its transformation are
@@ -2538,7 +2538,7 @@ refused, as PROJ refuses them (`cargo test -p terrio-crs --test wkt2_bound`; reg
 WKTs whose root code is not the CRS their nodes describe (British National Grid declaring
 EPSG:4277, a Lo19 declaring EPSG:1, a 2D NTF (Paris) in degrees declaring the compound EPSG:7400,
 an unknown method declaring EPSG:27700) and ESRI's Monte Mario on a renamed datum are read and
-identified by their content, placing points where PROJ 9.9.0 does within 1 mm, or refused where
+identified by their content, placing points where PROJ 9.9.1 does within 1 mm, or refused where
 PROJ refuses (`cargo test -p terrio-crs --test wkt_root_code`; regenerate with
 `scripts/gen_wkt_root_code.py`, pyproj 3.8.0). WKT 2 Robinson, Sinusoidal, Mollweide, Eckert IV and
 Natural Earth with an unused latitude of natural origin, on WGS 84 and a sphere, match PROJ's PROJ
@@ -2547,7 +2547,7 @@ South-orientated Transverse Mercator with a false easting and northing, which PR
 checked against EPSG method 9808 from its placement without them, in WKT 1, WKT 2, its strict WKT 1
 and GeoKeys (`--test south_orientated_offsets`).
 
-WKT read in full as PROJ 9.9.0 reads it (#1058 step 1b), each against values from pyproj 3.8.0
+WKT read in full as PROJ 9.9.1 reads it (#1058 step 1b), each against values from pyproj 3.8.0
 with `PROJ_NETWORK=OFF`:
 - **Ellipsoids in another unit:** the 32 EPSG CRSs whose WKT 2 PROJ writes with an ellipsoid in
   another unit (EPSG:4157's Clarke 1858 in Clarke's feet), with and without their root `ID`, give
@@ -2572,7 +2572,7 @@ with `PROJ_NETWORK=OFF`:
   counts, whatever its keyword; British National Grid on such base CRSs places points as PROJ does
   within 1 mm (`--test keyword_order`; `scripts/gen_keyword_order.py`).
 
-WKT that PROJ 9.9.0 reads, 26 CRSs (20 of which terrio refused), is read and places a point where
+WKT that PROJ 9.9.1 reads, 26 CRSs (20 of which terrio refused), is read and places a point where
 PROJ does, within 1 mm (1e-9 degrees for geographic CRSs), with PROJ's PROJ string (values within a
 relative 1e-12) and PROJ's EPSG code where PROJ identifies one: ESRI's `Mercator_Variant_A` (EPSG
 Guidance Note 7-2's Makassar / NEIEZ example, in metres and US survey feet, without a scale factor,
@@ -2595,7 +2595,7 @@ of origin other than 0, which PROJ neither transforms nor writes as a PROJ strin
 (`cargo test -p terrio-crs --test wkt1_proj_reads`; regenerate with
 `scripts/gen_wkt1_proj_reads.py`, pyproj 3.8.0).
 
-WKTs that PROJ 9.9.0 does not resolve to their EPSG CRS place points where PROJ does: ESRI WKT 1,
+WKTs that PROJ 9.9.1 does not resolve to their EPSG CRS place points where PROJ does: ESRI WKT 1,
 renamed CRSs, renamed WKT 2 `GEODCRS`s with an ellipsoidal CS, ESRI compound CRSs, renamed WKT 2
 CRSs on the WGS 84 and ETRS89 ensembles with their IDs, WKT 2 CRSs named by an alias (lon-first
 Monte Mario (Rome); NAD83(2011) on a renamed datum, which terrio reads as no code), and custom
@@ -2623,7 +2623,7 @@ WKTs whose geographic CRS has no EPSG code of its own, with the datum known by i
 2 without IDs, or by ESRI's name (`D_Monte_Mario`, with and without the datum's or the CRS's code,
 and under another `GEOGCS` name), of 20 EPSG CRSs on OSGB36, Monte Mario, ED50, DHDN, Amersfoort,
 GGRS87, CH1903, Tokyo, HD72, AGD66 and NZGD49, and the two WKTs of opengeos/terrio#1012, place a
-point in WGS 84 where PROJ 9.9.0 does without grids, by the transformation it uses, within 1 mm (178
+point in WGS 84 where PROJ 9.9.1 does without grids, by the transformation it uses, within 1 mm (178
 cases). For OSGB36, DHDN and some CH1903 cases (37), PROJ's best transformation needs a grid (OSTN15,
 BETA2007, CHENyx06), so with those grids installed PROJ may place these
 points otherwise; the cases record it. Seven WKTs PROJ does not resolve to their code and places
@@ -2632,9 +2632,9 @@ through other datums or CRSs (the ESRI WKT 1 of EPSG:4806, 5132 and 7373, and of
 Amersfoort's by "Amersfoort to WGS 84 (4)" where its code goes through ETRS89-NLD [AGRS2010] (`cargo test -p
 terrio-crs --test wkt_datum_shift`; regenerate with `scripts/gen_wkt_datum_shift.py`, pyproj 3.8.0).
 
-Geocentric and geographic 3D CRSs beside a CRS without heights are placed as PROJ 9.9.0 places
+Geocentric and geographic 3D CRSs beside a CRS without heights are placed as PROJ 9.9.1 places
 them, without grids: every EPSG geocentric and geographic 3D CRS that is not deprecated, from
-WGS 84 (2D) and (3D) at the centre of its area of use at 100 m and back into both (2,068 cases),
+WGS 84 (2D) and (3D) at the centre of its area of use at 100 m and back into both (2,140 cases),
 within 1 mm. Beside WGS 84 (2D), PROJ keeps the height through the datum shift (`push v_3` and
 `pop v_3`) and runs only the transformations between geocentric CRSs on geocentric coordinates;
 before opengeos/terrio#1012, item 8, 108 cases were off, by up to 48 m. Since item 70, a
@@ -2642,9 +2642,9 @@ geocentric CRS goes by the transformations PROJ lists for it, and each CRS by th
 each direction (GDA94 (geocentric), ONGD14 and LUREF were placed by other transformations, 2 mm to
 1.7 m), and between 3D CRSs the height is kept across a leg PROJ keeps it across (PZ-90.11, 1 m)
 (`cargo test -p terrio-crs --test geodetic_3d`; regenerate with
-`scripts/gen_geodetic_3d.py`, PROJ 9.9.0).
+`scripts/gen_geodetic_3d.py`, PROJ 9.9.1).
 
-Deprecated EPSG codes keep their own definition, as PROJ 9.9.0 gives it (`CRS.from_epsg`), not their
+Deprecated EPSG codes keep their own definition, as PROJ 9.9.1 gives it (`CRS.from_epsg`), not their
 replacement's, which GDAL substitutes by default: every deprecated EPSG geographic, geocentric and
 projected CRS with an area of use (509, of 524: 15 have none) places the centre of its area of use
 from WGS 84 where PROJ does without grids, within 1 mm (1e-8 degrees for geographic longitudes and
@@ -2666,7 +2666,7 @@ its own (`geokeys_read_gdal`). The EPSG table itself is generated with
 `OSR_USE_NON_DEPRECATED=NO` (`scripts/gen_epsg_table.py`), and so are the GDAL reference points of
 `epsg_accuracy` (`scripts/gen_epsg_points.py`).
 
-CRSs in grads, and prime meridians, place points where PROJ 9.9.0 does, both ways, within 1 mm and
+CRSs in grads, and prime meridians, place points where PROJ 9.9.1 does, both ways, within 1 mm and
 1e-9 of a degree or grad: in WKT 1, NTF (Paris) (EPSG:4807) and its sixteen projected CRSs
 (EPSG:27561-27594) as GDAL and ESRI write them, with their codes and without; geographic CRSs in
 grads written by hand, with Paris, Ferro, Lisbon and Copenhagen meridians in grads, in degrees and
@@ -2682,7 +2682,7 @@ PROJ places the code. A WKT 2 prime meridian unit without its size is refused, a
 (`cargo test -p terrio-crs --test grads_and_prime_meridians`; regenerate with
 `scripts/gen_grads_and_prime_meridians.py`, pyproj 3.8.0).
 
-PROJ-string parameter values are refused where PROJ 9.9.0 refuses them: each method with each
+PROJ-string parameter values are refused where PROJ 9.9.1 refuses them: each method with each
 common parameter unreadable (`abc`) or in radians (`0.5r`), scale factors PROJ may refuse, and
 `+to_meter`, `+units`, `+vto_meter`, `+towgs84`, `+pm` and rotated-pole cases, 3,350 unique strings
 in all, against whether PROJ accepts them (`cargo test -p terrio-crs --test proj_param_values`; regenerate with
@@ -2701,7 +2701,7 @@ rows, edit only the approved rows in `proj_param_value_differences.tsv` (definit
 PROJ's `OK`/`ERR` outcome), keep them sorted, and update the count in the test. Rerun the focused
 test with default features and `--all-features`; unexpected changes require investigation.
 
-PROJ-string ellipsoids are compared with PROJ 9.9.0 in 484 strings. Each of `laea`, `tmerc`,
+PROJ-string ellipsoids are compared with PROJ 9.9.1 in 484 strings. Each of `laea`, `tmerc`,
 `merc`, `ortho`, `geocent` and `longlat` (with a null `+towgs84`) is combined with `+R`,
 `+ellps`, `+datum`, `+a`, `+b`, `+rf`, `+f`, `+es`, `+e` and the spherification flags, alone
 and together. A few strings cover spherical orthographic (`+f=0`), `mill`, `cea`, the latitude of
@@ -2746,13 +2746,13 @@ which must still give a string (`cargo test -p terrio-crs --test gdal_proj4_expo
 table and both fixtures with `scripts/gen_gdal_towgs84.py`, GDAL 3.13.3 on PROJ 9.9.1 from
 conda-forge and the `zstd` command).
 
-The datum shift `terrio_crs::helmert_to_wgs84` gives is compared with PROJ 9.9.0's own pipelines
+The datum shift `terrio_crs::helmert_to_wgs84` gives is compared with PROJ 9.9.1's own pipelines
 (pyproj 3.8.0's `TransformerGroup`, and `Transformer.from_crs` where the ballpark comes first,
-network off, no grids) for the 717 EPSG geographic 2D CRSs other than WGS 84, deprecated ones too:
-474 Helmert or zero shifts within 1e-12 times the larger of 1 and the parameter's magnitude, and
+network off, no grids) for the 725 EPSG geographic 2D CRSs other than WGS 84, deprecated ones too:
+482 Helmert or zero shifts within 1e-12 times the larger of 1 and the parameter's magnitude, and
 242 without one; MGI (Ferro) is the one known difference (`cargo test -p terrio-crs --test
 helmert_to_wgs84`; regenerate with `scripts/gen_helmert_to_wgs84.py`, conda-forge `pyproj=3.8.0
-proj=9.9.0`).
+proj=9.9.1`).
 
 GeoTIFF GeoKeys (`SpatialRef::from_geokeys`, `SpatialRef::to_geokeys`) are compared with GDAL 3.12.1
 (rasterio 1.5.0) on 376 CRSs (every 20th EPSG projected and geographic 2D code, rule codes, PROJ
@@ -2767,7 +2767,7 @@ place a point where GDAL 3.12.2's reading of them does, within 1 mm (`--test geo
 regenerate with `scripts/gen_geokeys_read_gdal.py`, GDAL 3.12.2 and pyproj).
 
 Axis orders, conversion parameters and celestial bodies (`SpatialRef::axis_order`,
-`projection_params`, `body`, `is_earth`) are compared with PROJ 9.9.0 on 777 CRSs:
+`projection_params`, `body`, `is_earth`) are compared with PROJ 9.9.1 on 866 CRSs:
 - every 20th EPSG and ESRI code, and the codes behind each rule;
 - custom PROJ strings and WKTs;
 - compound references, every 20th IAU_2015 CRS and a CRS of every IAU_2015 body.
@@ -2886,7 +2886,7 @@ python scripts/conformance.py ../terrio-data --only perspective --strict
 `igh_benchmark.json` retains `seed-igh` from rust-proj-capability revision
 `ddd9fac70ec370acd9651ebb8b46035207347ad5`, with its PROJ 9.9.0 oracle.
 `igh_reference.json` is generated by `scripts/gen_igh_reference.py` with pyproj
-3.8.0 / PROJ 9.9.0, without network access: 8 configurations on a sphere and on
+3.8.0 / PROJ 9.9.1, without network access: 8 configurations on a sphere and on
 WGS 84 (central meridians 0, 147, -160 and 20; metres, kilometres and US survey
 feet; false offsets) and 5,120 geographic samples, every 10 degrees of longitude
 from the central meridian at 17 latitudes including the poles and each side of
@@ -2917,7 +2917,7 @@ python scripts/conformance.py ../terrio-data --only igh --strict
 `ob_tran_benchmark.json` retains `seed-ob_tran-moll` from rust-proj-capability revision
 `ddd9fac70ec370acd9651ebb8b46035207347ad5`, with its PROJ 9.9.0 oracle.
 `ob_tran_reference.json` is generated by `scripts/gen_ob_tran_reference.py` with pyproj
-3.8.0 / PROJ 9.9.0, without network access: 15 configurations on a sphere and on WGS 84 of
+3.8.0 / PROJ 9.9.1, without network access: 15 configurations on a sphere and on WGS 84 of
 eight rotated projections (`moll`, `merc` with `lat_ts`, `eqc`, `sinu`, `ortho` with `lat_0`,
 `robin`, `lcc` with two parallels, and `utm` on WGS 84 only, which PROJ refuses on a sphere),
 with the pole given as `o_lat_p`/`o_lon_p`, as a centre and azimuth and as two equator points,
@@ -2955,7 +2955,7 @@ python scripts/conformance.py ../terrio-data --only ob_tran --strict
 `qsc_benchmark.json` retains `method-qsc` from rust-proj-capability revision
 `ddd9fac70ec370acd9651ebb8b46035207347ad5`, with its PROJ 9.9.0 oracle.
 `qsc_reference.json` is generated by `scripts/gen_qsc_reference.py` with pyproj 3.8.0 / PROJ
-9.9.0, without network access: 16 configurations on a sphere and on WGS 84, the six cube face
+9.9.1, without network access: 16 configurations on a sphere and on WGS 84, the six cube face
 centres, and two centres off them, in the front and back faces (PROJ picks the face and keeps
 the central meridian), with metres, kilometres and US survey feet and false offsets. Each has 268
 geographic samples, every 30 degrees from the central meridian at 17 latitudes including the
@@ -2986,7 +2986,7 @@ python scripts/conformance.py ../terrio-data --only qsc --strict
 `healpix_benchmark.json` retains `method-healpix` and `method-rhealpix` from rust-proj-capability
 revision `ddd9fac70ec370acd9651ebb8b46035207347ad5`, with their PROJ 9.9.0 oracles.
 `healpix_reference.json` is generated by `scripts/gen_healpix_reference.py` with pyproj 3.8.0 /
-PROJ 9.9.0, without network access: 10 configurations (`healpix` with `rot_xy` 0, 30, -45 and
+PROJ 9.9.1, without network access: 10 configurations (`healpix` with `rot_xy` 0, 30, -45 and
 90; `rhealpix` with each polar square; central meridians; metres, kilometres and US survey feet;
 false offsets) on a sphere and on WGS 84, and two on an ellipsoid of flattening 1/40, where PROJ
 computes the authalic latitude in closed form and refines its inverse. Each has 300 geographic
@@ -3017,9 +3017,9 @@ python scripts/conformance.py ../terrio-data --only healpix --strict
 ## ISEA coverage (#272)
 
 `isea_reference.json` is generated by `scripts/gen_isea_reference.py` with pyproj 3.8.0 on
-conda-forge's PROJ 9.9.0, without network access: 12 configurations, each on two figures (24 cases)
+conda-forge's PROJ 9.9.1, without network access: 12 configurations, each on two figures (24 cases)
 (the default; `+orient=pole`; `+lon_0=10`; `+orient=pole` with `+lon_0` and `+lat_0`; `+azi=30`;
-`+resolution=5 +aperture=4`, which PROJ 9.9.0 ignores; `+lon_0=11.25`; `+orient_lat`, `+orient_lon`
+`+resolution=5 +aperture=4`, which PROJ 9.9.1 ignores; `+lon_0=11.25`; `+orient_lat`, `+orient_lon`
 and `+azi`; `+dual`; `+dual +net=a5 +lat_0=-30`; `+dual +net=crescent`; and `+dual +net=flower
 +orient=pole`, whose `+orient` PROJ ignores) with metres, kilometres and US survey feet and false
 offsets, on the authalic sphere of WGS 84 and on WGS 84. Each has 556 geographic samples, every 15

@@ -1,5 +1,5 @@
 {
- "proj_version": "9.9.0",
+ "proj_version": "9.9.1",
  "cases": [
   {
    "name": "EPSG:4807 WKT1_GDAL",

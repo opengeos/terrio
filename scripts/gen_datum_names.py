@@ -81,7 +81,7 @@ def rows():
         names.append((int(code), 0, name))
     # A name GDAL writes in WKT 1 that is another datum's official name is read as that datum by
     # PROJ: `Greenland_1996`, written for the Greenland Reference 1996 ensemble since PROJ 9.8,
-    # is Greenland 1996 (6747) to PROJ 9.9.0, even in GDAL's WKT 1 of GR96 (EPSG:4747).
+    # is Greenland 1996 (6747) to PROJ 9.9.1, even in GDAL's WKT 1 of GR96 (EPSG:4747).
     official = {normalize(name): code for code, _, name in names}
     for code, name in wkt1_names(db).items():
         if official.get(normalize(name), int(code)) == int(code):

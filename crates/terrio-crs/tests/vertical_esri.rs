@@ -1,4 +1,4 @@
-//! ESRI's vertical CRS (`VERTCS`) is read as a vertical CRS, as PROJ 9.9.0 reads it
+//! ESRI's vertical CRS (`VERTCS`) is read as a vertical CRS, as PROJ 9.9.1 reads it
 //! (opengeos/terrio#1012, item 59): a code it declares is kept when its unit and direction are the
 //! code's, its axis points down by `PARAMETER["Direction",-1]`, and it is the vertical CRS of a
 //! `COMPD_CS` and of ESRI's compound CRS, a `GEOGCS` or `PROJCS` followed by a `VERTCS` (ESRI's

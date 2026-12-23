@@ -1,4 +1,4 @@
-//! A PROJ string's ellipsoid is read as PROJ 9.9.0 reads it, with `+type=crs`: `+R` first, then
+//! A PROJ string's ellipsoid is read as PROJ 9.9.1 reads it, with `+type=crs`: `+R` first, then
 //! `+datum`'s ellipsoid or else `+ellps`', with `+a` for its size, and the first of `+rf`, `+f`,
 //! `+es`, `+e` and `+b` for its shape (PROJ drops the others). A named ellipsoid or datum keeps
 //! its shape under `+f`, `+es` and `+e`. An ellipsoid PROJ defines by its semi-minor axis

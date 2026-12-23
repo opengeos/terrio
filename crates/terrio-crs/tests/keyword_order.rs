@@ -1,6 +1,6 @@
 //! Of two datum nodes (`TRF`, `GEODETICDATUM`, `DATUM`), two ellipsoid nodes (`SPHEROID`,
 //! `ELLIPSOID`) or two base CRSs (`BASEGEODCRS`, `BASEGEOGCRS`), a WKT 2 CRS is read by the first
-//! in its own order, whatever their keywords, as PROJ 9.9.0 reads it (opengeos/terrio#1058 step
+//! in its own order, whatever their keywords, as PROJ 9.9.1 reads it (opengeos/terrio#1058 step
 //! 1b).
 //!
 //! `data/keyword_order.json` (`scripts/gen_keyword_order.py`, pyproj 3.8.0, `PROJ_NETWORK=OFF`,

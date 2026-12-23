@@ -752,7 +752,7 @@ step's own definition (no shift without NAD27's grids).
 
 The CRS still reports the ellipsoid of the first rules (`projection_params`, WKT); a WKT with
 an extension, its `SPHEROID`, as PROJ reports it, whatever the extension computes on.
-`tests/proj_ellipsoid_shape.rs` checks these rules against PROJ 9.9.0 on 484 strings, 27 WKT
+`tests/proj_ellipsoid_shape.rs` checks these rules against PROJ 9.9.1 on 484 strings, 27 WKT
 extensions and 9 extensions terrio writes. Not covered: other parameters that PROJ's parser does
 not take, which also make it compute on the string as a step reads it.
 
@@ -840,7 +840,7 @@ let op = t.operation_at(530000.0, 180000.0, 0.0)?;   // "OSGB36 to WGS 84 (9)", 
 ```
 
 `Transformer::has_non_ballpark_operation()` tells whether any transformation but PROJ's ballpark
-links the two CRSs within their extents, as PROJ 9.9.0's candidate operations
+links the two CRSs within their extents, as PROJ 9.9.1's candidate operations
 (`proj_create_operations`) do. It is false when only the ballpark does, so that no datum
 transformation is known between them in those extents: for a datum known by its ellipsoid alone,
 for example. It is true between CRSs of one datum. A transformation whose grid is missing counts
@@ -1272,7 +1272,7 @@ deprecated code has its own definition's, as GDAL with `OSR_USE_NON_DEPRECATED=N
 
 `terrio_crs::helmert_to_wgs84(code)` gives the datum shift to WGS 84 of an EPSG geographic CRS (of
 a projected or compound CRS's base geographic CRS) as `+towgs84` carries it, also where GDAL writes
-none: the first transformation PROJ 9.9.0 picks without grids, when PROJ runs it as a single Helmert
+none: the first transformation PROJ 9.9.1 picks without grids, when PROJ runs it as a single Helmert
 transformation of 3 or 7 parameters (ED50 has `-87,-98,-121,0,0,0,0`, from ED50 to WGS 84 (1)).
 `None` otherwise: a Molodensky-Badekas, time-dependent or exact-rotation Helmert transformation, a
 geographic offset, several shifts, PROJ's ballpark. A transformation that shifts nothing (NAD83 to
@@ -1552,7 +1552,7 @@ method, linear unit and projection parameters, and read back as the CRS. Known d
 
 ### Axis order, conversion parameters, vertical axis and body
 
-Five accessors describe a CRS as PROJ 9.9.0 reads it, for programs that show CRS details or
+Five accessors describe a CRS as PROJ 9.9.1 reads it, for programs that show CRS details or
 choose map behaviour from them: `terrio_crs::SpatialRef` and `terrio::crs::SpatialRef` in Rust,
 and the `Axis order`, `Body`, `Method` and `Vertical axis` lines (and `--json` output) of
 `terrio crs CRS` (and its MCP tool).
@@ -1599,7 +1599,7 @@ and the `Axis order`, `Body`, `Method` and `Vertical axis` lines (and `--json` o
   depths such as EPSG:5715). Returns `None` for 2D, geographic 3D (ellipsoidal height) and
   geocentric CRSs.
 
-`tests/crs_accessors.rs` compares them with PROJ 9.9.0 (pyproj 3.8.0) on 777 CRSs, frozen by
+`tests/crs_accessors.rs` compares them with PROJ 9.9.1 (pyproj 3.8.0) on 866 CRSs, frozen by
 `scripts/gen_crs_accessors.py`:
 - every 20th EPSG and ESRI code and the codes behind each rule;
 - 46 PROJ strings and 49 WKTs (WKT 1, WKT 2 and ESRI's);
@@ -1752,7 +1752,7 @@ the first, as GDAL does. ESRI's `Goode_Homolosine` without `Option` 1 and WKT2
 `igh`. PROJJSON export refuses `igh`, as for other projections without an EPSG
 method.
 
-The `seed-igh` fixture keeps its PROJ 9.9.0 oracle. A PROJ 9.9.0 corpus covers
+The `seed-igh` fixture keeps its PROJ 9.9.0 oracle. A PROJ 9.9.1 corpus covers
 8 configurations and 5,120 samples (see Testing). Allowances are 1 mm projected
 and 1e-8 degrees inverse.
 
@@ -1776,7 +1776,7 @@ PROJ's spherical sinusoidal inverse returns a latitude past a pole, which its ro
 a point, and terrio's refuses it; terrio's Mercator refuses the poles. Where terrio is more
 lenient, that applies rotated too: its `utm` accepts a sphere, which PROJ refuses.
 
-The `seed-ob_tran-moll` fixture keeps its PROJ 9.9.0 oracle. A PROJ 9.9.0 corpus covers
+The `seed-ob_tran-moll` fixture keeps its PROJ 9.9.0 oracle. A PROJ 9.9.1 corpus covers
 15 configurations and 4,680 samples (see Testing). Allowances are 1 mm projected and 1e-8
 degrees inverse.
 
@@ -1797,7 +1797,7 @@ GDAL's and ESRI's WKT1 `Quadrilateralized_Spherical_Cube` and WKT2 `Quadrilatera
 Cube` are read, and terrio writes the WKT1 form, as GDAL does. PROJJSON export refuses `qsc`, as
 for other projections without an EPSG method.
 
-The `method-qsc` fixture keeps its PROJ 9.9.0 oracle. A PROJ 9.9.0 corpus covers 16
+The `method-qsc` fixture keeps its PROJ 9.9.0 oracle. A PROJ 9.9.1 corpus covers 16
 configurations and 4,288 samples (see Testing). Allowances are 1 mm projected and 1e-8 degrees
 inverse. At the point opposite the face centre the inverse is allowed 1e-5 degrees, and must
 project back within 1 mm.
@@ -1828,7 +1828,7 @@ in these methods' own `+units` as 0.304800609601219 m, and terrio, as PROJ's `un
 other methods, as 1200/3937 m.
 
 The `method-healpix` and `method-rhealpix` fixtures keep their PROJ 9.9.0 oracles. A PROJ
-9.9.0 corpus covers 22 configurations and 6,600 samples (see Testing). Allowances are 1 mm
+9.9.1 corpus covers 22 configurations and 6,600 samples (see Testing). Allowances are 1 mm
 projected and 1e-8 degrees inverse.
 
 ## Icosahedral Snyder Equal Area
@@ -1861,7 +1861,7 @@ without an EPSG method.
 
 PROJ 9.8 and earlier computed another method (`isea.cpp`: another orientation by `+lon_0`, the
 geodetic latitude on an ellipsoid, an inverse only for its default grid), which terrio computed
-before. On the default sphere the two agree within a millimetre. A PROJ 9.9.0 corpus covers 24
+before. On the default sphere the two agree within a millimetre. A PROJ 9.9.1 corpus covers 24
 configurations and 13,344 samples (see Testing). Allowances are 1 mm projected and 1e-8 degrees
 inverse (1e-5 within 0.001° of a pole, where the latitude is the arcsine of a number near 1).
 

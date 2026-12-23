@@ -350,18 +350,18 @@
   "10831 wkt2 datum id, datum renamed": "GEOGCRS[\"Georgia Geodetic Datum\",DATUM[\"Local datum\",ELLIPSOID[\"GRS 1980\",6378137,298.257222101,LENGTHUNIT[\"metre\",1]],ID[\"EPSG\",1404]],PRIMEM[\"Greenwich\",0,ANGLEUNIT[\"degree\",0.0174532925199433]],CS[ellipsoidal,2],AXIS[\"geodetic latitude (Lat)\",north,ORDER[1],ANGLEUNIT[\"degree\",0.0174532925199433]],AXIS[\"geodetic longitude (Lon)\",east,ORDER[2],ANGLEUNIT[\"degree\",0.0174532925199433]]]",
   "10831 wkt2 datum id, renamed": "GEOGCRS[\"Local\",DATUM[\"Local datum\",ELLIPSOID[\"GRS 1980\",6378137,298.257222101,LENGTHUNIT[\"metre\",1]],ID[\"EPSG\",1404]],PRIMEM[\"Greenwich\",0,ANGLEUNIT[\"degree\",0.0174532925199433]],CS[ellipsoidal,2],AXIS[\"geodetic latitude (Lat)\",north,ORDER[1],ANGLEUNIT[\"degree\",0.0174532925199433]],AXIS[\"geodetic longitude (Lon)\",east,ORDER[2],ANGLEUNIT[\"degree\",0.0174532925199433]]]",
   "10831 wkt1 datum authority": "GEOGCS[\"Georgia Geodetic Datum\",DATUM[\"Georgia_Geodetic_Datum\",SPHEROID[\"GRS 1980\",6378137,298.257222101],AUTHORITY[\"EPSG\",\"1404\"]],PRIMEM[\"Greenwich\",0],UNIT[\"degree\",0.0174532925199433]]",
-  "10952 esri": "GEOGCS[\"CSRN_epoch_2025.0_(ITRF2020)\",DATUM[\"California_Spatial_Reference_Network_epoch_2025.0_(ITRF2020)\",SPHEROID[\"GRS_1980\",6378137.0,298.257222101]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]]",
-  "10952 esri gcs renamed": "GEOGCS[\"GCS_Local\",DATUM[\"California_Spatial_Reference_Network_epoch_2025.0_(ITRF2020)\",SPHEROID[\"GRS_1980\",6378137.0,298.257222101]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]]",
-  "10952 wkt2 no ids": "GEOGCRS[\"CSRN epoch 2025.0 (ITRF2020)\",DATUM[\"California Spatial Reference Network epoch 2025.0 (ITRF2020) \",ELLIPSOID[\"GRS 1980\",6378137,298.257222101,LENGTHUNIT[\"metre\",1]],ANCHOREPOCH[2025]],PRIMEM[\"Greenwich\",0,ANGLEUNIT[\"degree\",0.0174532925199433]],CS[ellipsoidal,2],AXIS[\"geodetic latitude (Lat)\",north,ORDER[1],ANGLEUNIT[\"degree\",0.0174532925199433]],AXIS[\"geodetic longitude (Lon)\",east,ORDER[2],ANGLEUNIT[\"degree\",0.0174532925199433]],REMARK[\"Californian 'snapshot' of ITRF2020 taking into account local tectonic plate movement and deformation. Supersedes CSRS epoch 2017.5 (ITRF2014) from 2025-06-15.\"]]",
-  "10952 wkt2 datum id": "GEOGCRS[\"CSRN epoch 2025.0 (ITRF2020)\",DATUM[\"California Spatial Reference Network epoch 2025.0 (ITRF2020) \",ELLIPSOID[\"GRS 1980\",6378137,298.257222101,LENGTHUNIT[\"metre\",1]],ANCHOREPOCH[2025],ID[\"EPSG\",1418]],PRIMEM[\"Greenwich\",0,ANGLEUNIT[\"degree\",0.0174532925199433]],CS[ellipsoidal,2],AXIS[\"geodetic latitude (Lat)\",north,ORDER[1],ANGLEUNIT[\"degree\",0.0174532925199433]],AXIS[\"geodetic longitude (Lon)\",east,ORDER[2],ANGLEUNIT[\"degree\",0.0174532925199433]],REMARK[\"Californian 'snapshot' of ITRF2020 taking into account local tectonic plate movement and deformation. Supersedes CSRS epoch 2017.5 (ITRF2014) from 2025-06-15.\"]]",
-  "10952 wkt2 datum id, renamed": "GEOGCRS[\"Local\",DATUM[\"Local datum\",ELLIPSOID[\"GRS 1980\",6378137,298.257222101,LENGTHUNIT[\"metre\",1]],ANCHOREPOCH[2025],ID[\"EPSG\",1418]],PRIMEM[\"Greenwich\",0,ANGLEUNIT[\"degree\",0.0174532925199433]],CS[ellipsoidal,2],AXIS[\"geodetic latitude (Lat)\",north,ORDER[1],ANGLEUNIT[\"degree\",0.0174532925199433]],AXIS[\"geodetic longitude (Lon)\",east,ORDER[2],ANGLEUNIT[\"degree\",0.0174532925199433]],REMARK[\"Californian 'snapshot' of ITRF2020 taking into account local tectonic plate movement and deformation. Supersedes CSRS epoch 2017.5 (ITRF2014) from 2025-06-15.\"]]",
-  "10952 wkt1 datum authority": "GEOGCS[\"CSRN epoch 2025.0 (ITRF2020)\",DATUM[\"California_Spatial_Reference_Network_epoch_2025_0_ITRF2020\",SPHEROID[\"GRS 1980\",6378137,298.257222101],AUTHORITY[\"EPSG\",\"1418\"]],PRIMEM[\"Greenwich\",0],UNIT[\"degree\",0.0174532925199433]]",
-  "11199 esri": "GEOGCS[\"GCS_ETRS89-DEU_ETRS89_DREF91_2025\",DATUM[\"D_ETRS89_DREF91_Realization_2025\",SPHEROID[\"GRS_1980\",6378137.0,298.257222101]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]]",
-  "11199 esri gcs renamed": "GEOGCS[\"GCS_Local\",DATUM[\"D_ETRS89_DREF91_Realization_2025\",SPHEROID[\"GRS_1980\",6378137.0,298.257222101]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]]",
-  "11199 wkt2 no ids": "GEOGCRS[\"ETRS89-DEU [ETRS89/DREF91/2025]\",DATUM[\"ETRS89/DREF91 Realization 2025\",ELLIPSOID[\"GRS 1980\",6378137,298.257222101,LENGTHUNIT[\"metre\",1]],ANCHOREPOCH[2021.48]],PRIMEM[\"Greenwich\",0,ANGLEUNIT[\"degree\",0.0174532925199433]],CS[ellipsoidal,2],AXIS[\"geodetic latitude (Lat)\",north,ORDER[1],ANGLEUNIT[\"degree\",0.0174532925199433]],AXIS[\"geodetic longitude (Lon)\",east,ORDER[2],ANGLEUNIT[\"degree\",0.0174532925199433]],REMARK[\"German national realization of ETRS89. Replaces ETRS89/DREF91 Realization 2025 from 2025-07-01.\"]]",
-  "11199 wkt2 datum id": "GEOGCRS[\"ETRS89-DEU [ETRS89/DREF91/2025]\",DATUM[\"ETRS89/DREF91 Realization 2025\",ELLIPSOID[\"GRS 1980\",6378137,298.257222101,LENGTHUNIT[\"metre\",1]],ANCHOREPOCH[2021.48],ID[\"EPSG\",1446]],PRIMEM[\"Greenwich\",0,ANGLEUNIT[\"degree\",0.0174532925199433]],CS[ellipsoidal,2],AXIS[\"geodetic latitude (Lat)\",north,ORDER[1],ANGLEUNIT[\"degree\",0.0174532925199433]],AXIS[\"geodetic longitude (Lon)\",east,ORDER[2],ANGLEUNIT[\"degree\",0.0174532925199433]],REMARK[\"German national realization of ETRS89. Replaces ETRS89/DREF91 Realization 2025 from 2025-07-01.\"]]",
-  "11199 wkt2 datum id, renamed": "GEOGCRS[\"Local\",DATUM[\"Local datum\",ELLIPSOID[\"GRS 1980\",6378137,298.257222101,LENGTHUNIT[\"metre\",1]],ANCHOREPOCH[2021.48],ID[\"EPSG\",1446]],PRIMEM[\"Greenwich\",0,ANGLEUNIT[\"degree\",0.0174532925199433]],CS[ellipsoidal,2],AXIS[\"geodetic latitude (Lat)\",north,ORDER[1],ANGLEUNIT[\"degree\",0.0174532925199433]],AXIS[\"geodetic longitude (Lon)\",east,ORDER[2],ANGLEUNIT[\"degree\",0.0174532925199433]],REMARK[\"German national realization of ETRS89. Replaces ETRS89/DREF91 Realization 2025 from 2025-07-01.\"]]",
-  "11199 wkt1 datum authority": "GEOGCS[\"ETRS89-DEU [ETRS89/DREF91/2025]\",DATUM[\"ETRS89_DREF91_Realization_2025\",SPHEROID[\"GRS 1980\",6378137,298.257222101],AUTHORITY[\"EPSG\",\"1446\"]],PRIMEM[\"Greenwich\",0],UNIT[\"degree\",0.0174532925199433]]",
+  "10898 esri": "GEOGCS[\"Asse_2025\",DATUM[\"Asse_geodetic_datum_2025\",SPHEROID[\"Bessel_1841\",6377397.155,299.1528128]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]]",
+  "10898 esri gcs renamed": "GEOGCS[\"GCS_Local\",DATUM[\"Asse_geodetic_datum_2025\",SPHEROID[\"Bessel_1841\",6377397.155,299.1528128]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]]",
+  "10898 wkt2 no ids": "GEOGCRS[\"Asse 2025\",DATUM[\"Asse geodetic datum 2025\",ELLIPSOID[\"Bessel 1841\",6377397.155,299.1528128,LENGTHUNIT[\"metre\",1]]],PRIMEM[\"Greenwich\",0,ANGLEUNIT[\"degree\",0.0174532925199433]],CS[ellipsoidal,2],AXIS[\"geodetic latitude (Lat)\",north,ORDER[1],ANGLEUNIT[\"degree\",0.0174532925199433]],AXIS[\"geodetic longitude (Lon)\",east,ORDER[2],ANGLEUNIT[\"degree\",0.0174532925199433]],REMARK[\"Defined through 3-dimensional transformation from ETRS89/DREF91 Realization 2016 (see CT 10905). Coordinate values are close to but not identical to DHDN.\"]]",
+  "10898 wkt2 datum id": "GEOGCRS[\"Asse 2025\",DATUM[\"Asse geodetic datum 2025\",ELLIPSOID[\"Bessel 1841\",6377397.155,299.1528128,LENGTHUNIT[\"metre\",1]],ID[\"EPSG\",1413]],PRIMEM[\"Greenwich\",0,ANGLEUNIT[\"degree\",0.0174532925199433]],CS[ellipsoidal,2],AXIS[\"geodetic latitude (Lat)\",north,ORDER[1],ANGLEUNIT[\"degree\",0.0174532925199433]],AXIS[\"geodetic longitude (Lon)\",east,ORDER[2],ANGLEUNIT[\"degree\",0.0174532925199433]],REMARK[\"Defined through 3-dimensional transformation from ETRS89/DREF91 Realization 2016 (see CT 10905). Coordinate values are close to but not identical to DHDN.\"]]",
+  "10898 wkt2 datum id, renamed": "GEOGCRS[\"Local\",DATUM[\"Local datum\",ELLIPSOID[\"Bessel 1841\",6377397.155,299.1528128,LENGTHUNIT[\"metre\",1]],ID[\"EPSG\",1413]],PRIMEM[\"Greenwich\",0,ANGLEUNIT[\"degree\",0.0174532925199433]],CS[ellipsoidal,2],AXIS[\"geodetic latitude (Lat)\",north,ORDER[1],ANGLEUNIT[\"degree\",0.0174532925199433]],AXIS[\"geodetic longitude (Lon)\",east,ORDER[2],ANGLEUNIT[\"degree\",0.0174532925199433]],REMARK[\"Defined through 3-dimensional transformation from ETRS89/DREF91 Realization 2016 (see CT 10905). Coordinate values are close to but not identical to DHDN.\"]]",
+  "10898 wkt1 datum authority": "GEOGCS[\"Asse 2025\",DATUM[\"Asse_geodetic_datum_2025\",SPHEROID[\"Bessel 1841\",6377397.155,299.1528128],AUTHORITY[\"EPSG\",\"1413\"]],PRIMEM[\"Greenwich\",0],UNIT[\"degree\",0.0174532925199433]]",
+  "11134 esri": "GEOGCS[\"GCS_ETRS_1989\",DATUM[\"D_ETRS_1989\",SPHEROID[\"GRS_1980\",6378137.0,298.257222101]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]]",
+  "11134 esri gcs renamed": "GEOGCS[\"GCS_Local\",DATUM[\"D_ETRS_1989\",SPHEROID[\"GRS_1980\",6378137.0,298.257222101]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]]",
+  "11134 wkt2 no ids": "GEOGCRS[\"ETRS89-ESP [REGENTE]\",DATUM[\"ETRS89-ESP [REGENTE]\",ELLIPSOID[\"GRS 1980\",6378137,298.257222101,LENGTHUNIT[\"metre\",1]],ANCHOREPOCH[1995.4]],PRIMEM[\"Greenwich\",0,ANGLEUNIT[\"degree\",0.0174532925199433]],CS[ellipsoidal,2],AXIS[\"geodetic latitude (Lat)\",north,ORDER[1],ANGLEUNIT[\"degree\",0.0174532925199433]],AXIS[\"geodetic longitude (Lon)\",east,ORDER[2],ANGLEUNIT[\"degree\",0.0174532925199433]],REMARK[\"Horizontal component of national realization of ETRS89 in Spain. For GNSS CORS services, replaced by ETRS89-ESP [ERGNSS] (code 11128) from 2018-03-25. For most purposes the offset of approximately 2cm is considered insignificant.\"]]",
+  "11134 wkt2 datum id": "GEOGCRS[\"ETRS89-ESP [REGENTE]\",DATUM[\"ETRS89-ESP [REGENTE]\",ELLIPSOID[\"GRS 1980\",6378137,298.257222101,LENGTHUNIT[\"metre\",1]],ANCHOREPOCH[1995.4],ID[\"EPSG\",1441]],PRIMEM[\"Greenwich\",0,ANGLEUNIT[\"degree\",0.0174532925199433]],CS[ellipsoidal,2],AXIS[\"geodetic latitude (Lat)\",north,ORDER[1],ANGLEUNIT[\"degree\",0.0174532925199433]],AXIS[\"geodetic longitude (Lon)\",east,ORDER[2],ANGLEUNIT[\"degree\",0.0174532925199433]],REMARK[\"Horizontal component of national realization of ETRS89 in Spain. For GNSS CORS services, replaced by ETRS89-ESP [ERGNSS] (code 11128) from 2018-03-25. For most purposes the offset of approximately 2cm is considered insignificant.\"]]",
+  "11134 wkt2 datum id, renamed": "GEOGCRS[\"Local\",DATUM[\"Local datum\",ELLIPSOID[\"GRS 1980\",6378137,298.257222101,LENGTHUNIT[\"metre\",1]],ANCHOREPOCH[1995.4],ID[\"EPSG\",1441]],PRIMEM[\"Greenwich\",0,ANGLEUNIT[\"degree\",0.0174532925199433]],CS[ellipsoidal,2],AXIS[\"geodetic latitude (Lat)\",north,ORDER[1],ANGLEUNIT[\"degree\",0.0174532925199433]],AXIS[\"geodetic longitude (Lon)\",east,ORDER[2],ANGLEUNIT[\"degree\",0.0174532925199433]],REMARK[\"Horizontal component of national realization of ETRS89 in Spain. For GNSS CORS services, replaced by ETRS89-ESP [ERGNSS] (code 11128) from 2018-03-25. For most purposes the offset of approximately 2cm is considered insignificant.\"]]",
+  "11134 wkt1 datum authority": "GEOGCS[\"ETRS89-ESP [REGENTE]\",DATUM[\"ETRS89-ESP_REGENTE\",SPHEROID[\"GRS 1980\",6378137,298.257222101],AUTHORITY[\"EPSG\",\"1441\"]],PRIMEM[\"Greenwich\",0],UNIT[\"degree\",0.0174532925199433]]",
   "3003 projected esri": "PROJCS[\"Monte_Mario_Italy_1\",GEOGCS[\"GCS_Monte_Mario\",DATUM[\"D_Monte_Mario\",SPHEROID[\"International_1924\",6378388.0,297.0]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]],PROJECTION[\"Transverse_Mercator\"],PARAMETER[\"False_Easting\",1500000.0],PARAMETER[\"False_Northing\",0.0],PARAMETER[\"Central_Meridian\",9.0],PARAMETER[\"Scale_Factor\",0.9996],PARAMETER[\"Latitude_Of_Origin\",0.0],UNIT[\"Meter\",1.0]]",
   "3003 projected esri gcs renamed": "PROJCS[\"Monte_Mario_Italy_1\",GEOGCS[\"GCS_Local\",DATUM[\"D_Monte_Mario\",SPHEROID[\"International_1924\",6378388.0,297.0]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]],PROJECTION[\"Transverse_Mercator\"],PARAMETER[\"False_Easting\",1500000.0],PARAMETER[\"False_Northing\",0.0],PARAMETER[\"Central_Meridian\",9.0],PARAMETER[\"Scale_Factor\",0.9996],PARAMETER[\"Latitude_Of_Origin\",0.0],UNIT[\"Meter\",1.0]]",
   "31467 projected esri": "PROJCS[\"DHDN_3_Degree_Gauss_Zone_3\",GEOGCS[\"GCS_Deutsches_Hauptdreiecksnetz\",DATUM[\"D_Deutsches_Hauptdreiecksnetz\",SPHEROID[\"Bessel_1841\",6377397.155,299.1528128]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]],PROJECTION[\"Gauss_Kruger\"],PARAMETER[\"False_Easting\",3500000.0],PARAMETER[\"False_Northing\",0.0],PARAMETER[\"Central_Meridian\",9.0],PARAMETER[\"Scale_Factor\",1.0],PARAMETER[\"Latitude_Of_Origin\",0.0],UNIT[\"Meter\",1.0]]",
@@ -20333,841 +20333,841 @@
    "pending": false
   },
   {
-   "name": "10952 esri -> 4326",
-   "wkt": "10952 esri",
+   "name": "10898 esri -> 4326",
+   "wkt": "10898 esri",
    "other": 4326,
    "reverse": false,
    "point": [
-    -119.28501705928241,
-    37.27000209378676
+    10.649999999999999,
+    52.135
    ],
    "proj": [
-    -119.28500000000213,
-    37.27000000000091
+    10.649999999999999,
+    52.135
    ],
    "by_code": [
-    -119.28500000000213,
-    37.27000000000091
+    10.649999999999999,
+    52.135
    ],
    "geographic": true,
    "pending": false
   },
   {
-   "name": "10952 esri <- 4326",
-   "wkt": "10952 esri",
+   "name": "10898 esri <- 4326",
+   "wkt": "10898 esri",
    "other": 4326,
    "reverse": true,
    "point": [
-    -119.28500000000213,
-    37.27000000000091
+    10.649999999999999,
+    52.135
    ],
    "proj": [
-    -119.28501705928453,
-    37.270002093787674
+    10.649999999999999,
+    52.135
    ],
    "by_code": [
-    -119.28501705928453,
-    37.270002093787674
+    10.649999999999999,
+    52.135
    ],
    "geographic": true,
    "pending": false
   },
   {
-   "name": "10952 esri -> 4258",
-   "wkt": "10952 esri",
+   "name": "10898 esri -> 4258",
+   "wkt": "10898 esri",
    "other": 4258,
    "reverse": false,
    "point": [
-    -119.28501705928241,
-    37.27000209378676
+    10.649999999999999,
+    52.135
    ],
    "proj": [
-    -119.28501705928241,
-    37.27000209378676
+    10.649999999999999,
+    52.135
    ],
    "by_code": [
-    -119.28501705928241,
-    37.27000209378676
+    10.649999999999999,
+    52.135
    ],
    "geographic": true,
    "pending": false
   },
   {
-   "name": "10952 esri -> 4269",
-   "wkt": "10952 esri",
+   "name": "10898 esri -> 4269",
+   "wkt": "10898 esri",
    "other": 4269,
    "reverse": false,
    "point": [
-    -119.28501705928241,
-    37.27000209378676
+    10.649999999999999,
+    52.135
    ],
    "proj": [
-    -119.28501705928241,
-    37.27000209378676
+    10.649999999999999,
+    52.135
    ],
    "by_code": [
-    -119.28501705928241,
-    37.27000209378676
+    10.649999999999999,
+    52.135
    ],
    "geographic": true,
    "pending": false
   },
   {
-   "name": "10952 esri -> 25832",
-   "wkt": "10952 esri",
+   "name": "10898 esri -> 25832",
+   "wkt": "10898 esri",
    "other": 25832,
    "reverse": false,
    "point": [
-    -119.28501705928241,
-    37.27000209378676
+    10.649999999999999,
+    52.135
    ],
    "proj": [
-    -4176688.0063878894,
-    14356302.879896343
+    612928.5085535591,
+    5777337.3290050505
    ],
    "by_code": [
-    -4176688.0063878894,
-    14356302.879896343
+    612928.5085535591,
+    5777337.3290050505
    ],
    "geographic": false,
    "pending": false
   },
   {
-   "name": "10952 esri gcs renamed -> 4326",
-   "wkt": "10952 esri gcs renamed",
+   "name": "10898 esri gcs renamed -> 4326",
+   "wkt": "10898 esri gcs renamed",
    "other": 4326,
    "reverse": false,
    "point": [
-    -119.28501705928241,
-    37.27000209378676
+    10.649999999999999,
+    52.135
    ],
    "proj": [
-    -119.28500000000213,
-    37.27000000000091
+    10.649999999999999,
+    52.135
    ],
    "by_code": [
-    -119.28500000000213,
-    37.27000000000091
+    10.649999999999999,
+    52.135
    ],
    "geographic": true,
    "pending": false
   },
   {
-   "name": "10952 esri gcs renamed <- 4326",
-   "wkt": "10952 esri gcs renamed",
+   "name": "10898 esri gcs renamed <- 4326",
+   "wkt": "10898 esri gcs renamed",
    "other": 4326,
    "reverse": true,
    "point": [
-    -119.28500000000213,
-    37.27000000000091
+    10.649999999999999,
+    52.135
    ],
    "proj": [
-    -119.28501705928453,
-    37.270002093787674
+    10.649999999999999,
+    52.135
    ],
    "by_code": [
-    -119.28501705928453,
-    37.270002093787674
+    10.649999999999999,
+    52.135
    ],
    "geographic": true,
    "pending": false
   },
   {
-   "name": "10952 esri gcs renamed -> 4258",
-   "wkt": "10952 esri gcs renamed",
+   "name": "10898 esri gcs renamed -> 4258",
+   "wkt": "10898 esri gcs renamed",
    "other": 4258,
    "reverse": false,
    "point": [
-    -119.28501705928241,
-    37.27000209378676
+    10.649999999999999,
+    52.135
    ],
    "proj": [
-    -119.28501705928241,
-    37.27000209378676
+    10.649999999999999,
+    52.135
    ],
    "by_code": [
-    -119.28501705928241,
-    37.27000209378676
+    10.649999999999999,
+    52.135
    ],
    "geographic": true,
    "pending": false
   },
   {
-   "name": "10952 esri gcs renamed -> 4269",
-   "wkt": "10952 esri gcs renamed",
+   "name": "10898 esri gcs renamed -> 4269",
+   "wkt": "10898 esri gcs renamed",
    "other": 4269,
    "reverse": false,
    "point": [
-    -119.28501705928241,
-    37.27000209378676
+    10.649999999999999,
+    52.135
    ],
    "proj": [
-    -119.28501705928241,
-    37.27000209378676
+    10.649999999999999,
+    52.135
    ],
    "by_code": [
-    -119.28501705928241,
-    37.27000209378676
+    10.649999999999999,
+    52.135
    ],
    "geographic": true,
    "pending": false
   },
   {
-   "name": "10952 esri gcs renamed -> 25832",
-   "wkt": "10952 esri gcs renamed",
+   "name": "10898 esri gcs renamed -> 25832",
+   "wkt": "10898 esri gcs renamed",
    "other": 25832,
    "reverse": false,
    "point": [
-    -119.28501705928241,
-    37.27000209378676
+    10.649999999999999,
+    52.135
    ],
    "proj": [
-    -4176688.0063878894,
-    14356302.879896343
+    612928.5085535591,
+    5777337.3290050505
    ],
    "by_code": [
-    -4176688.0063878894,
-    14356302.879896343
+    612928.5085535591,
+    5777337.3290050505
    ],
    "geographic": false,
    "pending": false
   },
   {
-   "name": "10952 wkt2 no ids -> 4326",
-   "wkt": "10952 wkt2 no ids",
+   "name": "10898 wkt2 no ids -> 4326",
+   "wkt": "10898 wkt2 no ids",
    "other": 4326,
    "reverse": false,
    "point": [
-    -119.28501705928241,
-    37.27000209378676
+    10.649999999999999,
+    52.135
    ],
    "proj": [
-    -119.28500000000213,
-    37.27000000000091
+    10.649999999999999,
+    52.135
    ],
    "by_code": [
-    -119.28500000000213,
-    37.27000000000091
+    10.649999999999999,
+    52.135
    ],
    "geographic": true,
    "pending": false
   },
   {
-   "name": "10952 wkt2 no ids <- 4326",
-   "wkt": "10952 wkt2 no ids",
+   "name": "10898 wkt2 no ids <- 4326",
+   "wkt": "10898 wkt2 no ids",
    "other": 4326,
    "reverse": true,
    "point": [
-    -119.28500000000213,
-    37.27000000000091
+    10.649999999999999,
+    52.135
    ],
    "proj": [
-    -119.28501705928453,
-    37.270002093787674
+    10.649999999999999,
+    52.135
    ],
    "by_code": [
-    -119.28501705928453,
-    37.270002093787674
+    10.649999999999999,
+    52.135
    ],
    "geographic": true,
    "pending": false
   },
   {
-   "name": "10952 wkt2 no ids -> 4258",
-   "wkt": "10952 wkt2 no ids",
+   "name": "10898 wkt2 no ids -> 4258",
+   "wkt": "10898 wkt2 no ids",
    "other": 4258,
    "reverse": false,
    "point": [
-    -119.28501705928241,
-    37.27000209378676
+    10.649999999999999,
+    52.135
    ],
    "proj": [
-    -119.28501705928241,
-    37.27000209378676
+    10.649999999999999,
+    52.135
    ],
    "by_code": [
-    -119.28501705928241,
-    37.27000209378676
+    10.649999999999999,
+    52.135
    ],
    "geographic": true,
    "pending": false
   },
   {
-   "name": "10952 wkt2 no ids -> 4269",
-   "wkt": "10952 wkt2 no ids",
+   "name": "10898 wkt2 no ids -> 4269",
+   "wkt": "10898 wkt2 no ids",
    "other": 4269,
    "reverse": false,
    "point": [
-    -119.28501705928241,
-    37.27000209378676
+    10.649999999999999,
+    52.135
    ],
    "proj": [
-    -119.28501705928241,
-    37.27000209378676
+    10.649999999999999,
+    52.135
    ],
    "by_code": [
-    -119.28501705928241,
-    37.27000209378676
+    10.649999999999999,
+    52.135
    ],
    "geographic": true,
    "pending": false
   },
   {
-   "name": "10952 wkt2 no ids -> 25832",
-   "wkt": "10952 wkt2 no ids",
+   "name": "10898 wkt2 no ids -> 25832",
+   "wkt": "10898 wkt2 no ids",
    "other": 25832,
    "reverse": false,
    "point": [
-    -119.28501705928241,
-    37.27000209378676
+    10.649999999999999,
+    52.135
    ],
    "proj": [
-    -4176688.0063878894,
-    14356302.879896343
+    612928.5085535591,
+    5777337.3290050505
    ],
    "by_code": [
-    -4176688.0063878894,
-    14356302.879896343
+    612928.5085535591,
+    5777337.3290050505
    ],
    "geographic": false,
    "pending": false
   },
   {
-   "name": "10952 wkt2 datum id -> 4326",
-   "wkt": "10952 wkt2 datum id",
+   "name": "10898 wkt2 datum id -> 4326",
+   "wkt": "10898 wkt2 datum id",
    "other": 4326,
    "reverse": false,
    "point": [
-    -119.28501705928241,
-    37.27000209378676
+    10.649999999999999,
+    52.135
    ],
    "proj": [
-    -119.28500000000213,
-    37.27000000000091
+    10.649999999999999,
+    52.135
    ],
    "by_code": [
-    -119.28500000000213,
-    37.27000000000091
+    10.649999999999999,
+    52.135
    ],
    "geographic": true,
    "pending": false
   },
   {
-   "name": "10952 wkt2 datum id <- 4326",
-   "wkt": "10952 wkt2 datum id",
+   "name": "10898 wkt2 datum id <- 4326",
+   "wkt": "10898 wkt2 datum id",
    "other": 4326,
    "reverse": true,
    "point": [
-    -119.28500000000213,
-    37.27000000000091
+    10.649999999999999,
+    52.135
    ],
    "proj": [
-    -119.28501705928453,
-    37.270002093787674
+    10.649999999999999,
+    52.135
    ],
    "by_code": [
-    -119.28501705928453,
-    37.270002093787674
+    10.649999999999999,
+    52.135
    ],
    "geographic": true,
    "pending": false
   },
   {
-   "name": "10952 wkt2 datum id, renamed -> 4326",
-   "wkt": "10952 wkt2 datum id, renamed",
+   "name": "10898 wkt2 datum id, renamed -> 4326",
+   "wkt": "10898 wkt2 datum id, renamed",
    "other": 4326,
    "reverse": false,
    "point": [
-    -119.28501705928241,
-    37.27000209378676
+    10.649999999999999,
+    52.135
    ],
    "proj": [
-    -119.28500000000213,
-    37.27000000000091
+    10.649999999999999,
+    52.135
    ],
    "by_code": [
-    -119.28500000000213,
-    37.27000000000091
+    10.649999999999999,
+    52.135
    ],
    "geographic": true,
    "pending": false
   },
   {
-   "name": "10952 wkt2 datum id, renamed <- 4326",
-   "wkt": "10952 wkt2 datum id, renamed",
+   "name": "10898 wkt2 datum id, renamed <- 4326",
+   "wkt": "10898 wkt2 datum id, renamed",
    "other": 4326,
    "reverse": true,
    "point": [
-    -119.28500000000213,
-    37.27000000000091
+    10.649999999999999,
+    52.135
    ],
    "proj": [
-    -119.28501705928453,
-    37.270002093787674
+    10.649999999999999,
+    52.135
    ],
    "by_code": [
-    -119.28501705928453,
-    37.270002093787674
+    10.649999999999999,
+    52.135
    ],
    "geographic": true,
    "pending": false
   },
   {
-   "name": "10952 wkt1 datum authority -> 4326",
-   "wkt": "10952 wkt1 datum authority",
+   "name": "10898 wkt1 datum authority -> 4326",
+   "wkt": "10898 wkt1 datum authority",
    "other": 4326,
    "reverse": false,
    "point": [
-    -119.28501705928241,
-    37.27000209378676
+    10.649999999999999,
+    52.135
    ],
    "proj": [
-    -119.28500000000213,
-    37.27000000000091
+    10.649999999999999,
+    52.135
    ],
    "by_code": [
-    -119.28500000000213,
-    37.27000000000091
+    10.649999999999999,
+    52.135
    ],
    "geographic": true,
    "pending": false
   },
   {
-   "name": "10952 wkt1 datum authority <- 4326",
-   "wkt": "10952 wkt1 datum authority",
+   "name": "10898 wkt1 datum authority <- 4326",
+   "wkt": "10898 wkt1 datum authority",
    "other": 4326,
    "reverse": true,
    "point": [
-    -119.28500000000213,
-    37.27000000000091
+    10.649999999999999,
+    52.135
    ],
    "proj": [
-    -119.28501705928453,
-    37.270002093787674
+    10.649999999999999,
+    52.135
    ],
    "by_code": [
-    -119.28501705928453,
-    37.270002093787674
+    10.649999999999999,
+    52.135
    ],
    "geographic": true,
    "pending": false
   },
   {
-   "name": "11199 esri -> 4326",
-   "wkt": "11199 esri",
+   "name": "11134 esri -> 4326",
+   "wkt": "11134 esri",
    "other": 4326,
    "reverse": false,
    "point": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "proj": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "by_code": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "geographic": true,
    "pending": false
   },
   {
-   "name": "11199 esri <- 4326",
-   "wkt": "11199 esri",
+   "name": "11134 esri <- 4326",
+   "wkt": "11134 esri",
    "other": 4326,
    "reverse": true,
    "point": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "proj": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "by_code": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "geographic": true,
    "pending": false
   },
   {
-   "name": "11199 esri -> 4258",
-   "wkt": "11199 esri",
+   "name": "11134 esri -> 4258",
+   "wkt": "11134 esri",
    "other": 4258,
    "reverse": false,
    "point": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "proj": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "by_code": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "geographic": true,
    "pending": false
   },
   {
-   "name": "11199 esri -> 4269",
-   "wkt": "11199 esri",
+   "name": "11134 esri -> 4269",
+   "wkt": "11134 esri",
    "other": 4269,
    "reverse": false,
    "point": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "proj": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "by_code": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "geographic": true,
    "pending": false
   },
   {
-   "name": "11199 esri -> 25832",
-   "wkt": "11199 esri",
+   "name": "11134 esri -> 25832",
+   "wkt": "11134 esri",
    "other": 25832,
    "reverse": false,
    "point": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "proj": [
-    513160.97764644236,
-    5716011.619465348
+    -579986.5567805758,
+    4591466.26963488
    ],
    "by_code": [
-    513160.97764644236,
-    5716011.619465348
+    -579986.5567805758,
+    4591466.26963488
    ],
    "geographic": false,
    "pending": false
   },
   {
-   "name": "11199 esri gcs renamed -> 4326",
-   "wkt": "11199 esri gcs renamed",
+   "name": "11134 esri gcs renamed -> 4326",
+   "wkt": "11134 esri gcs renamed",
    "other": 4326,
    "reverse": false,
    "point": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "proj": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "by_code": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "geographic": true,
    "pending": false
   },
   {
-   "name": "11199 esri gcs renamed <- 4326",
-   "wkt": "11199 esri gcs renamed",
+   "name": "11134 esri gcs renamed <- 4326",
+   "wkt": "11134 esri gcs renamed",
    "other": 4326,
    "reverse": true,
    "point": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "proj": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "by_code": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "geographic": true,
    "pending": false
   },
   {
-   "name": "11199 esri gcs renamed -> 4258",
-   "wkt": "11199 esri gcs renamed",
+   "name": "11134 esri gcs renamed -> 4258",
+   "wkt": "11134 esri gcs renamed",
    "other": 4258,
    "reverse": false,
    "point": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "proj": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "by_code": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "geographic": true,
    "pending": false
   },
   {
-   "name": "11199 esri gcs renamed -> 4269",
-   "wkt": "11199 esri gcs renamed",
+   "name": "11134 esri gcs renamed -> 4269",
+   "wkt": "11134 esri gcs renamed",
    "other": 4269,
    "reverse": false,
    "point": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "proj": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "by_code": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "geographic": true,
    "pending": false
   },
   {
-   "name": "11199 esri gcs renamed -> 25832",
-   "wkt": "11199 esri gcs renamed",
+   "name": "11134 esri gcs renamed -> 25832",
+   "wkt": "11134 esri gcs renamed",
    "other": 25832,
    "reverse": false,
    "point": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "proj": [
-    513160.97764644236,
-    5716011.619465348
+    -579986.5567805758,
+    4591466.26963488
    ],
    "by_code": [
-    513160.97764644236,
-    5716011.619465348
+    -579986.5567805758,
+    4591466.26963488
    ],
    "geographic": false,
    "pending": false
   },
   {
-   "name": "11199 wkt2 no ids -> 4326",
-   "wkt": "11199 wkt2 no ids",
+   "name": "11134 wkt2 no ids -> 4326",
+   "wkt": "11134 wkt2 no ids",
    "other": 4326,
    "reverse": false,
    "point": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "proj": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "by_code": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "geographic": true,
    "pending": false
   },
   {
-   "name": "11199 wkt2 no ids <- 4326",
-   "wkt": "11199 wkt2 no ids",
+   "name": "11134 wkt2 no ids <- 4326",
+   "wkt": "11134 wkt2 no ids",
    "other": 4326,
    "reverse": true,
    "point": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "proj": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "by_code": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "geographic": true,
    "pending": false
   },
   {
-   "name": "11199 wkt2 no ids -> 4258",
-   "wkt": "11199 wkt2 no ids",
+   "name": "11134 wkt2 no ids -> 4258",
+   "wkt": "11134 wkt2 no ids",
    "other": 4258,
    "reverse": false,
    "point": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "proj": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "by_code": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "geographic": true,
    "pending": false
   },
   {
-   "name": "11199 wkt2 no ids -> 4269",
-   "wkt": "11199 wkt2 no ids",
+   "name": "11134 wkt2 no ids -> 4269",
+   "wkt": "11134 wkt2 no ids",
    "other": 4269,
    "reverse": false,
    "point": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "proj": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "by_code": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "geographic": true,
    "pending": false
   },
   {
-   "name": "11199 wkt2 no ids -> 25832",
-   "wkt": "11199 wkt2 no ids",
+   "name": "11134 wkt2 no ids -> 25832",
+   "wkt": "11134 wkt2 no ids",
    "other": 25832,
    "reverse": false,
    "point": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "proj": [
-    513160.97764644236,
-    5716011.619465348
+    -579986.5567805758,
+    4591466.26963488
    ],
    "by_code": [
-    513160.97764644236,
-    5716011.619465348
+    -579986.5567805758,
+    4591466.26963488
    ],
    "geographic": false,
    "pending": false
   },
   {
-   "name": "11199 wkt2 datum id -> 4326",
-   "wkt": "11199 wkt2 datum id",
+   "name": "11134 wkt2 datum id -> 4326",
+   "wkt": "11134 wkt2 datum id",
    "other": 4326,
    "reverse": false,
    "point": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "proj": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "by_code": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "geographic": true,
    "pending": false
   },
   {
-   "name": "11199 wkt2 datum id <- 4326",
-   "wkt": "11199 wkt2 datum id",
+   "name": "11134 wkt2 datum id <- 4326",
+   "wkt": "11134 wkt2 datum id",
    "other": 4326,
    "reverse": true,
    "point": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "proj": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "by_code": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "geographic": true,
    "pending": false
   },
   {
-   "name": "11199 wkt2 datum id, renamed -> 4326",
-   "wkt": "11199 wkt2 datum id, renamed",
+   "name": "11134 wkt2 datum id, renamed -> 4326",
+   "wkt": "11134 wkt2 datum id, renamed",
    "other": 4326,
    "reverse": false,
    "point": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "proj": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "by_code": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "geographic": true,
    "pending": false
   },
   {
-   "name": "11199 wkt2 datum id, renamed <- 4326",
-   "wkt": "11199 wkt2 datum id, renamed",
+   "name": "11134 wkt2 datum id, renamed <- 4326",
+   "wkt": "11134 wkt2 datum id, renamed",
    "other": 4326,
    "reverse": true,
    "point": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "proj": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "by_code": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "geographic": true,
    "pending": false
   },
   {
-   "name": "11199 wkt1 datum authority -> 4326",
-   "wkt": "11199 wkt1 datum authority",
+   "name": "11134 wkt1 datum authority -> 4326",
+   "wkt": "11134 wkt1 datum authority",
    "other": 4326,
    "reverse": false,
    "point": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "proj": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "by_code": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "geographic": true,
    "pending": false
   },
   {
-   "name": "11199 wkt1 datum authority <- 4326",
-   "wkt": "11199 wkt1 datum authority",
+   "name": "11134 wkt1 datum authority <- 4326",
+   "wkt": "11134 wkt1 datum authority",
    "other": 4326,
    "reverse": true,
    "point": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "proj": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "by_code": [
-    9.19,
-    51.595
+    -3.78,
+    40.76
    ],
    "geographic": true,
    "pending": false

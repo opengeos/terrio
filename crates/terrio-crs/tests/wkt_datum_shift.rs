@@ -1,5 +1,5 @@
 //! A WKT whose geographic CRS has no EPSG code of its own gets the datum transformations of the
-//! EPSG datum it names, as PROJ 9.9.0 transforms it to WGS 84: a datum known by its ID alone
+//! EPSG datum it names, as PROJ 9.9.1 transforms it to WGS 84: a datum known by its ID alone
 //! (WKT 2 `DATUM[...,ID["EPSG",6277]]`, WKT 1 `AUTHORITY["EPSG","6277"]` on the `DATUM`), under
 //! another CRS and datum name too, by its name in a WKT 2 without IDs, or by ESRI's name
 //! (`D_Monte_Mario`, `D_OSGB_1936`), with or without the datum's or the CRS's code. The two cases

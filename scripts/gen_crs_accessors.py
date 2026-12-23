@@ -1,7 +1,7 @@
 """Freeze PROJ's axis orders, celestial bodies and conversion parameters of CRSs for
 ``SpatialRef::axis_order``, ``body`` and ``projection_params`` (``tests/crs_accessors.rs``).
 
-PROJ 9.9.0 (pyproj 3.8.0, network off) reads each CRS:
+PROJ 9.9.1 (pyproj 3.8.0, network off) reads each CRS:
 
 - the axis order is the direction of its first two axes (``CRS.axis_info``): ``EN`` for east then
   north, ``NE`` for north then east, ``OTHER`` for any other;
@@ -337,7 +337,7 @@ def main():
     args = parser.parse_args()
     warnings.simplefilter("ignore")
     pyproj.network.set_network_enabled(False)
-    assert pyproj.proj_version_str == "9.9.0", pyproj.proj_version_str
+    assert pyproj.proj_version_str == "9.9.1", pyproj.proj_version_str
     proj = Proj()
     if args.all:
         write_all(proj, args.all)
