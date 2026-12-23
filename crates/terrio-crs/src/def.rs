@@ -466,11 +466,6 @@ pub(crate) fn memo_keys() -> &'static RandomState {
 
 static MEMO_KEYS: OnceLock<RandomState> = OnceLock::new();
 
-#[cfg(test)]
-thread_local! {
-    static ON_BUILD: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
-}
-
 /// The hash of a CRS in the memo.
 fn memo_hash(s: &SpatialRef) -> u64 {
     use std::hash::BuildHasher;
@@ -525,9 +520,18 @@ impl Def {
         if grid::without_grids_active() {
             return Self::build(s).map(Arc::new);
         }
-        let (epoch, hash) = (grid::epoch(), memo_hash(s));
+        Self::shared_in(s, memo(), grid::epoch, Self::build)
+    }
+
+    fn shared_in(
+        s: &SpatialRef,
+        cache: &Mutex<Memo>,
+        current_epoch: impl Fn() -> (u64, u64),
+        build: impl FnOnce(&SpatialRef) -> Result<Self>,
+    ) -> Result<Arc<Self>> {
+        let (epoch, hash) = (current_epoch(), memo_hash(s));
         {
-            let m = memo().lock().unwrap_or_else(PoisonError::into_inner);
+            let m = cache.lock().unwrap_or_else(PoisonError::into_inner);
             if m.epoch == epoch
                 && let Some((_, d)) = m.defs.get(&hash).and_then(|v| v.iter().find(|(k, _)| k == s))
             {
@@ -535,7 +539,7 @@ impl Def {
             }
         }
         // Built without the lock: a definition may need others (a compound CRS's horizontal one).
-        let d = Arc::new(Self::build(s)?);
+        let d = Arc::new(build(s)?);
         let ops = d.ops.len() + d.all_ops.as_ref().map_or(0, Vec::len);
         let size = s.wkt.as_ref().map_or(0, String::len)
             + s.proj4.as_ref().map_or(0, String::len)
@@ -547,10 +551,10 @@ impl Def {
         // The definitions forgotten are dropped after the lock is released.
         let mut forgotten = None;
         {
-            let mut m = memo().lock().unwrap_or_else(PoisonError::into_inner);
+            let mut m = cache.lock().unwrap_or_else(PoisonError::into_inner);
             // Not kept when the grids changed meanwhile: it may hold transformations they no
             // longer give.
-            if epoch == grid::epoch() {
+            if epoch == current_epoch() {
                 if m.epoch != epoch || m.bytes + size > 1 << 20 {
                     forgotten = Some(std::mem::replace(&mut *m, Memo { epoch, ..Default::default() }));
                 }
@@ -567,10 +571,6 @@ impl Def {
 
     /// The definition of a CRS, built anew (see [`Def::new`]).
     fn build(s: &SpatialRef) -> Result<Self> {
-        #[cfg(test)]
-        if let Some(hook) = ON_BUILD.with(std::cell::Cell::take) {
-            hook();
-        }
         // A retained engineering definition must not become an Earth CRS just because
         // its root carries a registered identifier. Keep explicit PROJ extensions handled
         // by the WKT path, before considering the authority registry.
@@ -3030,53 +3030,50 @@ mod memo_tests {
         assert!(!Arc::ptr_eq(&first, &Def::shared(&s).unwrap()));
     }
 
-    /// Serializes memo tests that call `forget_definitions()` so they cannot clear each other's
-    /// entries concurrently.
-    static MEMO_TEST_LOCK: Mutex<()> = Mutex::new(());
-
     /// When the memo overflows its 1 MiB bound, earlier definitions are forgotten.
     #[test]
     fn evicts_earlier_definitions_when_the_memo_overflows() {
-        let _guard = MEMO_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let cache = Mutex::new(Memo::default());
+        let epoch = || (1, 0);
         let mk = |pad: usize| SpatialRef { proj4: Some(format!("+proj=longlat +datum=WGS84{}", " ".repeat(pad))), ..Default::default() };
         let (s1, s2, s3) = (mk(400_000), mk(400_001), mk(400_002));
-        assert!((0..50).any(|_| {
-            forget_definitions();
-            let epoch = grid::epoch();
-            let a1 = Def::shared(&s1).unwrap();
-            let a2 = Def::shared(&s2).unwrap();
-            if !Arc::ptr_eq(&a1, &Def::shared(&s1).unwrap()) || !Arc::ptr_eq(&a2, &Def::shared(&s2).unwrap()) {
-                return false;
-            }
-            let a3 = Def::shared(&s3).unwrap();
-            Arc::ptr_eq(&a3, &Def::shared(&s3).unwrap()) && !Arc::ptr_eq(&a1, &Def::shared(&s1).unwrap()) && epoch == grid::epoch()
-        }));
-        forget_definitions();
+        let a1 = Def::shared_in(&s1, &cache, epoch, Def::build).unwrap();
+        let a2 = Def::shared_in(&s2, &cache, epoch, Def::build).unwrap();
+        assert!(Arc::ptr_eq(&a1, &Def::shared_in(&s1, &cache, epoch, Def::build).unwrap()));
+        assert!(Arc::ptr_eq(&a2, &Def::shared_in(&s2, &cache, epoch, Def::build).unwrap()));
+        let a3 = Def::shared_in(&s3, &cache, epoch, Def::build).unwrap();
+        assert!(Arc::ptr_eq(&a3, &Def::shared_in(&s3, &cache, epoch, Def::build).unwrap()));
+        {
+            let m = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(!m.defs.values().flatten().any(|(k, _)| k == &s1 || k == &s2), "earlier definitions remained in memo after overflow");
+            assert!(m.defs.values().flatten().any(|(k, _)| k == &s3), "triggering definition was not kept after overflow");
+        }
+        assert!(!Arc::ptr_eq(&a1, &Def::shared_in(&s1, &cache, epoch, Def::build).unwrap()));
     }
 
     /// A definition built across a grid-epoch change is discarded instead of being memoized.
     #[test]
     fn discards_a_definition_built_across_an_epoch_change() {
-        let _guard = MEMO_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let cache = Mutex::new(Memo::default());
+        let epoch = std::cell::Cell::new((1u64, 0u64));
         let s = SpatialRef { proj4: Some("+proj=longlat +datum=WGS84   ".into()), ..Default::default() };
-        assert!((0..50).any(|_| {
-            forget_definitions();
-            let before = grid::epoch();
-            ON_BUILD.with(|cell| cell.set(Some(|| crate::register_grid("terrio-memo-test-epoch-race.gsb", vec![0; 16]))));
-            let discarded = Def::shared(&s).unwrap();
-            let after_build = grid::epoch();
-            if after_build != (before.0, before.1 + 1) {
-                return false;
-            }
-            let stored_stale = {
-                let m = memo().lock().unwrap_or_else(PoisonError::into_inner);
-                m.defs.values().flatten().any(|(k, _)| k == &s)
-            };
-            assert!(!stored_stale, "stale definition built across an epoch change was memoized");
-            let kept = Def::shared(&s).unwrap();
-            !Arc::ptr_eq(&discarded, &kept) && Arc::ptr_eq(&kept, &Def::shared(&s).unwrap()) && grid::epoch() == after_build
-        }));
-        forget_definitions();
+        let discarded = Def::shared_in(
+            &s,
+            &cache,
+            || epoch.get(),
+            |crs| {
+                epoch.set((1, 1));
+                Def::build(crs)
+            },
+        )
+        .unwrap();
+        {
+            let m = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(!m.defs.values().flatten().any(|(k, _)| k == &s), "stale definition built across an epoch change was memoized");
+        }
+        let kept = Def::shared_in(&s, &cache, || epoch.get(), Def::build).unwrap();
+        assert!(!Arc::ptr_eq(&discarded, &kept));
+        assert!(Arc::ptr_eq(&kept, &Def::shared_in(&s, &cache, || epoch.get(), Def::build).unwrap()));
     }
 
     /// The memo's lock is one `host::hold_for_fork` takes across a fork, and its hash keys are

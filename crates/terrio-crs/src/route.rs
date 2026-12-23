@@ -838,6 +838,18 @@ impl Route {
         }
     }
 
+    /// Maps a [`Route::pick_candidate`] result to the grid-bearing operations returned by
+    /// [`Route::grid_operations_at`], retaining the stopped candidate when a network failure halts
+    /// selection.
+    fn grid_ops_from_picked<'a>(picked: Option<Picked<'a, Vec<&'a Op>>>) -> Vec<&'a Op> {
+        match picked {
+            Some(Picked::List { value, .. } | Picked::Chain { value, .. }) => value,
+            Some(Picked::StoppedList(leg)) => vec![leg.op.as_ref()],
+            Some(Picked::StoppedChain(chain)) => chain.legs.iter().map(|l| l.op.as_ref()).collect(),
+            Some(Picked::Ballpark) | None => Vec::new(),
+        }
+    }
+
     /// The transformations whose grids a point needs, as [`Route::apply_reporting`] tries them:
     /// the best one for the point, and while it does not apply (the point is outside its grid),
     /// the next best, up to three. The first whose grid is missing, else the one that applies.
@@ -848,36 +860,29 @@ impl Route {
         let at = At::new(src, x, y, p, false);
         match &self.kind {
             Kind::Same => Vec::new(),
-            Kind::List(_) | Kind::Chains { .. } => {
-                match self.pick_candidate(
-                    src,
-                    &at,
-                    WithoutGridsFallback::None,
-                    |leg| {
-                        let op = leg.op.as_ref();
-                        // A grid the network did not give, before or by this run, stops the point
-                        // there, as in `apply_reporting`.
-                        (!op.available() || datum::run_op(op, p, leg.reverse, false).is_some() || op.network_failed()).then(|| vec![op])
-                    },
-                    |chain, single_chain| {
-                        let legs = || chain.legs.iter().map(|l| l.op.as_ref()).collect::<Vec<_>>();
-                        if single_chain
-                            || chain.legs.iter().any(|l| !l.op.available())
-                            || chain.run(p, false).is_some()
-                            || chain.legs.iter().any(|l| l.op.network_failed())
-                        {
-                            Some(legs())
-                        } else {
-                            None
-                        }
-                    },
-                ) {
-                    Some(Picked::List { value, .. } | Picked::Chain { value, .. }) => value,
-                    Some(Picked::StoppedList(leg)) => vec![leg.op.as_ref()],
-                    Some(Picked::StoppedChain(chain)) => chain.legs.iter().map(|l| l.op.as_ref()).collect(),
-                    Some(Picked::Ballpark) | None => Vec::new(),
-                }
-            }
+            Kind::List(_) | Kind::Chains { .. } => Self::grid_ops_from_picked(self.pick_candidate(
+                src,
+                &at,
+                WithoutGridsFallback::None,
+                |leg| {
+                    let op = leg.op.as_ref();
+                    // A grid the network did not give, before or by this run, stops the point
+                    // there, as in `apply_reporting`.
+                    (!op.available() || datum::run_op(op, p, leg.reverse, false).is_some() || op.network_failed()).then(|| vec![op])
+                },
+                |chain, single_chain| {
+                    let legs = || chain.legs.iter().map(|l| l.op.as_ref()).collect::<Vec<_>>();
+                    if single_chain
+                        || chain.legs.iter().any(|l| !l.op.available())
+                        || chain.run(p, false).is_some()
+                        || chain.legs.iter().any(|l| l.op.network_failed())
+                    {
+                        Some(legs())
+                    } else {
+                        None
+                    }
+                },
+            )),
             // Both, or the ballpark (no shift).
             Kind::Hub => match self.hub_pick(src, &at) {
                 (Some(s), Some(d)) => vec![s, d],
@@ -2087,6 +2092,84 @@ mod tests {
         assert_eq!(name(7844, 7842), "Conversion from GDA2020 (geog2D) to GDA2020 (geocentric)");
         assert_eq!(name(4258, 4937), "Null geographic offset from ETRS89 (geog2D) to ETRS89 (geog3D)");
         assert_eq!(name(10310, 10312), "axis order change (2D)");
+    }
+
+    #[test]
+    fn pick_candidate_stops_on_post_callback_network_failure_and_keeps_grids() {
+        let src = Def::new(&SpatialRef::parse("EPSG:4230").unwrap()).unwrap();
+        let p = Point { lon: 10_f64.to_radians(), lat: 50_f64.to_radians(), h: 0.0, t: None };
+        let at = At::new(&src, 10.0, 50.0, p, false);
+
+        // List path: post-callback network failure stops selection and preserves the failed leg's grid.
+        let list_grid = "terrio-route-stop-list.tif";
+        let failed_leg = Leg {
+            op: Arc::new(Op {
+                name: "failed_list".into(),
+                accuracy: 1.0,
+                steps: datum::nadgrids_steps(list_grid),
+                ..Op::world(Vec::new())
+            }),
+            reverse: false,
+        };
+        let fallback_leg =
+            Leg { op: Arc::new(Op { name: "fallback_list".into(), accuracy: 2.0, ..Op::world(Vec::new()) }), reverse: false };
+        let list_route = route_of(Kind::List(vec![failed_leg, fallback_leg]));
+        crate::grid::with_fetch_failure(list_grid, || {
+            let mut tried = Vec::new();
+            let picked = list_route.pick_candidate(
+                &src,
+                &at,
+                WithoutGridsFallback::None,
+                |leg| {
+                    tried.push(leg.op.name.as_str());
+                    None::<Vec<&Op>>
+                },
+                |_, _| unreachable!("list route"),
+            );
+            assert_eq!(tried, ["failed_list"]);
+            assert!(matches!(picked, Some(Picked::StoppedList(leg)) if leg.op.name == "failed_list"));
+            let kept: Vec<&str> = Route::grid_ops_from_picked(picked).into_iter().map(|op| op.name.as_str()).collect();
+            assert_eq!(kept, ["failed_list"]);
+            let direct: Vec<&str> = list_route.grid_operations_at(&src, 10.0, 50.0, p).into_iter().map(|op| op.name.as_str()).collect();
+            assert_eq!(direct, ["failed_list"]);
+            assert!(list_route.apply(&src, 10.0, 50.0, p, false).is_none());
+        });
+
+        // Multi-chain path: post-callback network failure stops selection and preserves all legs of the failed chain.
+        let chain_grid = "terrio-route-stop-chain.tif";
+        let leg_ok = Leg { op: Arc::new(Op { name: "chain_leg_ok".into(), ..Op::world(Vec::new()) }), reverse: false };
+        let leg_failed = Leg {
+            op: Arc::new(Op { name: "chain_leg_failed".into(), steps: datum::nadgrids_steps(chain_grid), ..Op::world(Vec::new()) }),
+            reverse: false,
+        };
+        let failed_chain =
+            Chain { legs: vec![leg_ok, leg_failed], rank: Op { name: "failed_chain".into(), accuracy: 1.0, ..Op::world(Vec::new()) } };
+        let fallback_chain = Chain {
+            legs: vec![Leg { op: Arc::new(Op { name: "fallback_chain_leg".into(), ..Op::world(Vec::new()) }), reverse: false }],
+            rank: Op { name: "fallback_chain".into(), accuracy: 2.0, ..Op::world(Vec::new()) },
+        };
+        let chain_route = route_of(Kind::Chains { chains: vec![failed_chain, fallback_chain], ballpark: None });
+        crate::grid::with_fetch_failure(chain_grid, || {
+            let mut tried = Vec::new();
+            let picked = chain_route.pick_candidate(
+                &src,
+                &at,
+                WithoutGridsFallback::None,
+                |_| unreachable!("chain route"),
+                |chain, single| {
+                    assert!(!single);
+                    tried.push(chain.rank.name.as_str());
+                    None::<Vec<&Op>>
+                },
+            );
+            assert_eq!(tried, ["failed_chain"]);
+            assert!(matches!(picked, Some(Picked::StoppedChain(chain)) if chain.rank.name == "failed_chain"));
+            let kept: Vec<&str> = Route::grid_ops_from_picked(picked).into_iter().map(|op| op.name.as_str()).collect();
+            assert_eq!(kept, ["chain_leg_ok", "chain_leg_failed"]);
+            let direct: Vec<&str> = chain_route.grid_operations_at(&src, 10.0, 50.0, p).into_iter().map(|op| op.name.as_str()).collect();
+            assert_eq!(direct, ["chain_leg_ok", "chain_leg_failed"]);
+            assert!(chain_route.apply(&src, 10.0, 50.0, p, false).is_none());
+        });
     }
 
     #[test]
