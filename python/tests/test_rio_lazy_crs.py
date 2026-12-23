@@ -64,11 +64,29 @@ def test_a_file_without_a_crs_has_none(tmp_path):
         assert src.crs is None
 
 
-def test_a_crs_set_while_updating_replaces_the_files(tmp_path, lookups):
+def test_a_crs_set_while_updating_replaces_the_one_in_the_file(tmp_path, lookups):
     write(tmp_path / "a.tif", "EPSG:32631")
     lookups.clear()
     with rio.open(tmp_path / "a.tif", "r+") as dst:
         dst.crs = "EPSG:32632"
         assert dst.crs == CRS.from_epsg(32632)
+    with rio.open(tmp_path / "a.tif") as src:
+        assert src.crs == CRS.from_epsg(32632)
+
+
+def test_a_crs_set_during_the_lookup_is_kept(tmp_path, monkeypatch):
+    write(tmp_path / "a.tif", "EPSG:32631")
+    file_crs = io._file_crs
+    with rio.open(tmp_path / "a.tif", "r+") as dst:
+
+        def set_meanwhile(*source):
+            # What another thread may do while this one looks the file's CRS up.
+            dst.crs = "EPSG:32632"
+            return file_crs(*source)
+
+        monkeypatch.setattr(io, "_file_crs", set_meanwhile)
+        assert dst.crs == CRS.from_epsg(32631)
+        assert dst.crs == CRS.from_epsg(32632)
+    monkeypatch.undo()
     with rio.open(tmp_path / "a.tif") as src:
         assert src.crs == CRS.from_epsg(32632)

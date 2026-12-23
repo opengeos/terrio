@@ -581,6 +581,36 @@ def _file_crs(crs: str | None, crs_wkt: str | None, driver: str) -> CRS | None:
     return out
 
 
+class _FileCrs:
+    """A file's CRS, looked up when it is first asked for."""
+
+    __slots__ = ("_source", "_value")
+
+    def __init__(self, crs: str | None, crs_wkt: str | None, driver: str) -> None:
+        """Keeps what the lookup needs.
+
+        Args:
+            crs: The CRS the file was read with.
+            crs_wkt: Its WKT.
+            driver: The file's driver.
+        """
+        self._source: tuple[str | None, str | None, str] | None = (crs, crs_wkt, driver)
+        self._value: CRS | None = None
+
+    def get(self) -> CRS | None:
+        """The CRS.
+
+        Returns:
+            CRS | None: The CRS, or None for a file without one.
+        """
+        source = self._source
+        if source is not None:
+            # The value first: another thread may be reading it.
+            self._value = _file_crs(*source)
+            self._source = None
+        return self._value
+
+
 class DatasetBase(WindowMethodsMixin, TransformMethodsMixin):
     """What every dataset has: its shape, georeferencing and metadata."""
 
@@ -596,9 +626,8 @@ class DatasetBase(WindowMethodsMixin, TransformMethodsMixin):
         # GDAL's CInt16 bands, which rasterio names `complex_int16` (read as complex64).
         self._complex_int = False
         self._nodata: float | None = None
-        self._crs_value: CRS | None = None
-        # The file's CRS, WKT and driver until `_crs` is first asked for: many reads never do.
-        self._crs_source: tuple[str | None, str | None, str] | None = None
+        # Many reads never ask for a file's CRS, so it is looked up at the first use.
+        self._crs_or_lookup: CRS | _FileCrs | None = None
         self._transform: Affine = Affine.identity()
         self._structure: _tiff.Structure | None = None
         self._subdatasets: list[str] | None = None
@@ -800,17 +829,14 @@ class DatasetBase(WindowMethodsMixin, TransformMethodsMixin):
 
     @property
     def _crs(self) -> CRS | None:
-        """The coordinate reference system, taken from the file's at the first use.
+        """The coordinate reference system, read from the file at the first use.
 
         Returns:
             CRS | None: The CRS.
         """
-        source = self._crs_source
-        if source is not None:
-            # The value first: another thread may be reading it.
-            self._crs_value = _file_crs(*source)
-            self._crs_source = None
-        return self._crs_value
+        # Nothing is stored here: another thread may be setting a CRS.
+        crs = self._crs_or_lookup
+        return crs.get() if isinstance(crs, _FileCrs) else crs
 
     @_crs.setter
     def _crs(self, value: CRS | None) -> None:
@@ -819,8 +845,7 @@ class DatasetBase(WindowMethodsMixin, TransformMethodsMixin):
         Args:
             value: The CRS.
         """
-        self._crs_value = value
-        self._crs_source = None
+        self._crs_or_lookup = value
 
     @property
     def crs(self) -> CRS | None:
@@ -1561,7 +1586,7 @@ class DatasetReader(DatasetBase):
         )
         self._complex_int = sample_type == "CInt16"
         self._nodata = raster.nodata
-        self._crs_source = (raster.crs, raster.crs_wkt, self.driver)
+        self._crs_or_lookup = _FileCrs(raster.crs, raster.crs_wkt, self.driver)
         self._transform = Affine.from_gdal(*raster.transform)
         self._overview_sizes = list(raster.overviews)
         structure = None
