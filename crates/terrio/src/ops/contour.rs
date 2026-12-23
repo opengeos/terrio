@@ -1395,12 +1395,15 @@ mod tests {
                 kept += 1;
             }
         }
-        // An existing Shapefile is written whole, once every contour is known.
-        let shp = dir.path().join("old.shp");
-        std::fs::write(&shp, "kept").unwrap();
-        assert!(crate::stream::ChunkedOutput::new(shp.to_str().unwrap(), &Default::default()).unwrap().is_none());
-        // The raster, the outputs kept and the Shapefile: no temporary file is left.
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), kept + 2);
+        // An existing Shapefile, whatever the case of its extensions, or a part of one is written
+        // whole, once every contour is known.
+        for (k, ext) in ["shp", "SHP", "dbf", "Prj", "qix"].into_iter().enumerate() {
+            std::fs::write(dir.path().join(format!("old{k}.{ext}")), "kept").unwrap();
+            let shp = dir.path().join(format!("old{k}.shp"));
+            assert!(crate::stream::ChunkedOutput::new(shp.to_str().unwrap(), &Default::default()).unwrap().is_none(), "{ext}");
+        }
+        // The raster, the outputs kept and the Shapefile parts: no temporary file is left.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), kept + 6);
     }
 
     #[test]
@@ -1421,6 +1424,29 @@ mod tests {
             .unwrap_err();
         assert!(matches!(failed, Error::ResourceLimit(_)), "{failed}");
         assert!(!path.exists());
+    }
+
+    /// Levels past 32 bits are real numbers, which no output column narrows: only IDs are refused.
+    #[test]
+    fn levels_beyond_32_bits_are_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let values = (0..32 * 32).map(|i| (i / 32) as f64 * 1e9).collect();
+        let cfg = crate::RasterConfig { cols: 32, rows: 32, bands: 1, data_type: crate::DataType::F64, ..Default::default() };
+        let ds = RasterDataset::new(crate::Raster::from_data(cfg, values).unwrap(), false);
+        let options = ContourOptions { levels: vec![0.5e9, 1.5e9, 5.5e9, 20.5e9], ..Default::default() };
+        let expected = contour(&ds, &options).unwrap();
+        assert_eq!(expected.features.len(), 4);
+        for ext in ["shp", "parquet"] {
+            if crate::formats::VectorDriver::for_extension(&format!("a.{ext}")).unwrap().missing_feature().is_some() {
+                continue;
+            }
+            let path = dir.path().join(format!("out.{ext}"));
+            let path = path.to_str().unwrap();
+            write_contours(&mut crate::LazyRaster::from(ds.clone()), &options, path, &Default::default(), 1).unwrap();
+            let read = crate::open_vector(path, &Default::default()).unwrap().layers.remove(0);
+            let levels = |l: &Layer| l.features.iter().map(|f| f.attributes[1].as_f64().unwrap()).collect::<Vec<_>>();
+            assert_eq!(levels(&read), levels(&expected), "{ext}");
+        }
     }
 
     #[test]

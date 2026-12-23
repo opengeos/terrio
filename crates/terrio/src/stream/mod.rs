@@ -3767,7 +3767,7 @@ impl<'a> ChunkedOutput<'a> {
         if let crate::vfs::Location::Local(local) = crate::vfs::Location::parse(dst) {
             let existing = |path: &std::path::Path| std::fs::metadata(path).ok();
             // A pipe or a device cannot be removed or written again from its start.
-            if existing(&local).is_some_and(|m| !m.is_file()) || shapefile && existing(&shapefile::output_path(dst)).is_some() {
+            if existing(&local).is_some_and(|m| !m.is_file()) || shapefile && shapefile::any_component_exists(dst) {
                 return Ok(None);
             }
         }
@@ -3794,12 +3794,17 @@ impl<'a> ChunkedOutput<'a> {
         let path = written_path(&staged, dst);
         let mut writer: Option<FeatureWriter> = None;
         let mut has_output = false;
-        let beyond_int32 = |chunk: &Layer| LayerProfile::of(chunk).fields.iter().any(|f| !f.no_int_beyond_int32);
+        let beyond_int32 = |chunk: &Layer| {
+            let mut values = chunk.features.iter().flat_map(|f| &f.attributes);
+            values.any(|v| matches!(v, FieldValue::Integer(x) if i32::try_from(*x).is_err()))
+        };
         let mut narrow = false;
         // The other writers need no profile, or gather their own as they write (GeoPackage).
         let profiled = profile_first(driver, schema, &write);
         let mut create = |chunk: &Layer| -> Result<FeatureWriter> {
             let profile = profiled.then(|| LayerProfile::of(chunk));
+            // A Shapefile is several files, some of which are there when creating another fails.
+            has_output = driver == VectorDriver::Shapefile;
             let writer = FeatureWriter::create(path, schema, profile.as_ref(), &write)?;
             has_output = writer.sink.has_output();
             Ok(writer)
