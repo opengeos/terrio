@@ -5509,8 +5509,10 @@ class StacCube(_Operation):
     chunks of one date and 512 x 512 pixels. The `gdal` tool reads the same chunks from the same
     files, in as many threads as dask has workers, and computes the result in NumPy: `zonal`, the
     mean NDVI of the pixels of two classes in 256 zones at each date; `time_mean`, a band's mean
-    over the dates; `windows`, 16 windows of 256 x 256 pixels in no order, one after another. It
-    runs over HTTP, where a chunk's read waits for the server: `--latency-ms` sets for how long.
+    over the dates; `next_zone`, that mean on a grid of the next UTM zone (bilinear); `merge_days`, that mean
+    with every two dates taken as two images of one day, the second one read where the first has no
+    data; `windows`, 16 windows of 256 x 256 pixels in no order, one after another. It runs over
+    HTTP, where a chunk's read waits for the server: `--latency-ms` sets for how long.
 
     Reference: GDAL 3.13.3.
     """
@@ -5519,10 +5521,11 @@ class StacCube(_Operation):
     EXT = ".json"  # the items, their files beside them
     SOURCES = ["http"]
     FIXTURES = {"u16_6dates": (6, 2048)}  # dates, pixels a side
-    CASES = {"zonal": (1e-6,), "time_mean": (1e-2,), "windows": (0.0,)}  # access: (tolerance,)
+    CASES = {"zonal": (1e-6,), "time_mean": (1e-2,), "next_zone": (2.0,), "merge_days": (1e-2,), "windows": (0.0,)}  # access: (tolerance,)
     ACCESS = list(CASES)
     CHUNK, ZONE, WINDOW = 512, 128, 256
     CLASSES = (1, 2)
+    NEXT_ZONE = (27600, 5016770)  # the upper left corner of a grid in EPSG:32632 that the images, turned by 4 degrees, nearly fill
     threads = staticmethod(XarrayReproject.threads)
 
     @staticmethod
@@ -5613,6 +5616,18 @@ class StacCube(_Operation):
         rng, room = random.Random(1), items[0]["assets"]["red"]["proj:shape"][0] - cls.WINDOW
         return [(rng.randrange(len(items)), rng.randint(0, room), rng.randint(0, room), cls.WINDOW, cls.WINDOW) for _ in range(16)]
 
+    @staticmethod
+    def days(items: list[dict]) -> list[list[dict]]:
+        """The images of each day of `merge_days`: every two dates, the later one first, as `make` gives it less data.
+
+        Args:
+            items: The cube's items.
+
+        Returns:
+            The items of each day, each read where those before it have no data.
+        """
+        return [items[k : k + 2][::-1] for k in range(0, len(items), 2)]
+
     @classmethod
     def op(cls, tool: str, access: str):
         """A tool's computation.
@@ -5629,14 +5644,25 @@ class StacCube(_Operation):
         if tool == "terrio":
             import dask
             import terrio.xarray as txr
+            import xarray
 
             dask.config.set(scheduler="threads", num_workers=cls.threads())
 
             def op(items, base):
+                options = {}
+                if access == "merge_days":
+                    items = [{**i, "properties": {**i["properties"], "datetime": f"2024-06-{d + 1:02}T0{h}:00:00Z"}}
+                             for d, day in enumerate(cls.days(items)) for h, i in enumerate(day)]
+                    options = {"merge_days": True}
+                elif access == "next_zone":
+                    (x, y), side = cls.NEXT_ZONE, items[0]["assets"]["red"]["proj:shape"][0]
+                    centres = {"y": y - 10 * np.arange(side) - 5.0, "x": x + 10 * np.arange(side) + 5.0}
+                    grid = xarray.DataArray(np.broadcast_to(np.uint8(0), (side, side)), centres, ("y", "x"))
+                    options = {"like": grid.terrio.write_crs("EPSG:32632"), "resampling": "bilinear"}
                 items = [{**i, "assets": {b: {**a, "href": base + a["href"]} for b, a in i["assets"].items()}} for i in items]
                 ds = txr.open_stac(items, ["red", "nir", "scl"] if access == "zonal" else ["red"],
-                                   chunks={"time": 1, "y": cls.CHUNK, "x": cls.CHUNK}, masked=True)
-                if access == "time_mean":
+                                   chunks={"time": 1, "y": cls.CHUNK, "x": cls.CHUNK}, masked=True, **options)
+                if access in ("time_mean", "next_zone", "merge_days"):
                     return ds.red.mean("time").values
                 if access == "windows":
                     return np.stack([ds.red.isel(time=t, y=slice(y, y + h), x=slice(x, x + w)).values for t, x, y, w, h in cls.windows(items)])
@@ -5660,8 +5686,21 @@ class StacCube(_Operation):
 
                 def read(k, band, x, y, w, h):
                     with gdal.Open(base + items[k]["assets"][band]["href"]) as ds:
-                        v = ds.ReadAsArray(x, y, w, h)
+                        if access == "next_zone":
+                            (x0, y0), res = cls.NEXT_ZONE, 10
+                            with gdal.Warp("", ds, format="VRT", dstSRS="EPSG:32632", outputBounds=(x0, y0 - size * res, x0 + size * res, y0),
+                                           xRes=res, yRes=res, resampleAlg="bilinear") as warped:
+                                v = warped.ReadAsArray(x, y, w, h)
+                        else:
+                            v = ds.ReadAsArray(x, y, w, h)
                     return v if band == "scl" else np.where(v == 0, np.nan, v.astype("float32"))
+
+                def merged(d, *window):
+                    first, *others = (items.index(i) for i in cls.days(items)[d])
+                    v = read(first, "red", *window)
+                    for k in others if np.isnan(v).any() else ():
+                        v = np.where(np.isnan(v), read(k, "red", *window), v)
+                    return v
 
                 def ndvi(chunk):  # the sum and count of each zone
                     k, x, y = chunk
@@ -5674,12 +5713,13 @@ class StacCube(_Operation):
                 if access == "windows":
                     return np.stack([read(k, "red", *w) for k, *w in cls.windows(items)])
                 n = min(n, size)  # the warm-up's image is smaller than a chunk
-                chunks = [(k, x, y) for k in range(len(items)) for y in range(0, size, n) for x in range(0, size, n)]
-                per = 1 if access == "time_mean" else cls.ZONE
-                total = np.zeros((1 if access == "time_mean" else len(items), size // per, size // per))
+                chunks = [(k, x, y) for k in range(len(cls.days(items) if access == "merge_days" else items)) for y in range(0, size, n) for x in range(0, size, n)]
+                per = cls.ZONE if access == "zonal" else 1
+                total = np.zeros((len(items) if access == "zonal" else 1, size // per, size // per))
                 count = np.zeros(total.shape, "int64")
                 with ThreadPoolExecutor(cls.threads()) as pool:
-                    parts = pool.map(ndvi if access == "zonal" else lambda c: read(c[0], "red", *c[1:], n, n), chunks)
+                    chunk = {"zonal": ndvi, "merge_days": lambda c: merged(*c, n, n)}.get(access, lambda c: read(c[0], "red", *c[1:], n, n))
+                    parts = pool.map(chunk, chunks)
                     for (k, x, y), part in zip(chunks, parts, strict=True):
                         at = (k if access == "zonal" else 0, slice(y // per, (y + n) // per), slice(x // per, (x + n) // per))
                         part, valid = part if access == "zonal" else (np.nan_to_num(part), ~np.isnan(part))
@@ -5692,13 +5732,16 @@ class StacCube(_Operation):
         return op
 
     @staticmethod
-    def compare(out, ref, tol: float) -> dict:
+    def compare(out, ref, tol: float, edge: float = 0.0) -> dict:
         """terrio's result against GDAL's, value by value; NaN agrees with NaN alone.
 
         Args:
             out: terrio's result.
             ref: GDAL's.
             tol: The largest difference a value may have.
+            edge: The share of the values that may be NaN in one result only or beyond `tol`: on the
+                edge of a reprojected image, a mean can lack a date in one result only, as each tool
+                rounds that edge its own way.
 
         Returns:
             As `compare_raster`.
@@ -5706,11 +5749,17 @@ class StacCube(_Operation):
         import numpy as np
 
         res = {"n": int(ref.size), "tol": tol, "mismatch": ""}
-        if out.shape != ref.shape or (np.isnan(out) != np.isnan(ref)).any():
-            res["mismatch"] = f"{out.shape} vs {ref.shape}" if out.shape != ref.shape else "NaN"
+        if out.shape != ref.shape:
+            res["mismatch"] = f"{out.shape} vs {ref.shape}"
+            return {**res, "differing": res["n"], "beyond_tol": res["n"], "max_diff": math.inf}
+        nan_diff = int(np.count_nonzero(np.isnan(out) != np.isnan(ref)))
+        if nan_diff > edge * ref.size:
+            res["mismatch"] = "NaN"
             return {**res, "differing": res["n"], "beyond_tol": res["n"], "max_diff": math.inf}
         diff = np.nan_to_num(np.abs(out - ref))
-        return {**res, "differing": int(np.count_nonzero(diff)), "beyond_tol": int((diff > tol).sum()), "max_diff": float(diff.max())}
+        beyond = int((diff > tol).sum()) + nan_diff
+        return {**res, "differing": int(np.count_nonzero(diff)) + nan_diff,
+                "beyond_tol": beyond if beyond > edge * ref.size else 0, "max_diff": float(diff.max())}
 
     @classmethod
     def reader(cls, tool: str, access: str, meta: dict):
@@ -5730,7 +5779,8 @@ class StacCube(_Operation):
         def check(out):
             if tool == "gdal":
                 return 0.0, out.size
-            c = cls.compare(out, cls.op("gdal", access)(items, f"{path.parent}/"), cls.CASES[access][-1])
+            c = cls.compare(out, cls.op("gdal", access)(items, f"{path.parent}/"), cls.CASES[access][-1],
+                            edge=1e-5 if access == "next_zone" else 0.0)
             return float(c["beyond_tol"]), c["n"], c
 
         def base(src):

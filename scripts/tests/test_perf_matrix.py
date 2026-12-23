@@ -4672,7 +4672,7 @@ def test_xarray_reprojections_agree_with_rioxarray(tmp_path, monkeypatch, tool, 
 
 
 @pytest.mark.parametrize("tool", ["terrio", "gdal"])
-@pytest.mark.parametrize("access", ["zonal", "time_mean", "windows"])
+@pytest.mark.parametrize("access", ["zonal", "time_mean", "next_zone", "merge_days", "windows"])
 def test_time_cubes_agree_with_gdal(tmp_path, monkeypatch, tool, access):
     """A small cube's results equal those computed from GDAL's reads, and hold values and NaN."""
     np = pytest.importorskip("numpy")
@@ -4685,7 +4685,7 @@ def test_time_cubes_agree_with_gdal(tmp_path, monkeypatch, tool, access):
     meta = cube.meta(tmp_path / "small.json", access)
     assert 0 < meta["need_bytes"] < 10 * sum(f.stat().st_size for f in tmp_path.glob("small-*.tif"))
     r = perf_matrix.worker({"format": "stac-cube", "tool": tool, "src": meta["path"], "access": access, "meta": meta})
-    assert r["sum"] == 0 and r["n"] == {"zonal": 3 * 16, "time_mean": 512**2, "windows": 16 * 256**2}[access]
+    assert r["sum"] == 0 and r["n"] == {"zonal": 3 * 16, "windows": 16 * 256**2}.get(access, 512**2)
     assert tool == "gdal" or (r["compare"]["mismatch"], r["compare"]["beyond_tol"]) == ("", 0)
     items = json.loads((tmp_path / "small.json").read_text())
     out = cube.op(tool, access)(items, f"{tmp_path}/")
@@ -4699,6 +4699,12 @@ def test_a_time_cube_that_differs_from_gdals_is_seen():
     assert compare(ref.copy(), ref, 0.0)["beyond_tol"] == 0
     assert compare(ref + 0.5, ref, 0.1)["beyond_tol"] == 2
     assert compare(np.nan_to_num(ref), ref, 0.1)["mismatch"] == "NaN"
+    assert compare(np.nan_to_num(ref), ref, 0.1, edge=0.3)["mismatch"] == "NaN"
+    edge_nan = compare(np.nan_to_num(ref), ref, 0.1, edge=0.4)
+    assert (edge_nan["differing"], edge_nan["beyond_tol"]) == (1, 0)
+    assert perf_matrix._compare_values(edge_nan) == "within_tol"
+    assert compare(np.array([[1.5, 0.0, 3.0]]), ref, 0.1, edge=0.4)["beyond_tol"] == 2
+    assert compare(ref + 0.5, ref, 0.1, edge=0.4)["beyond_tol"] == 2
     assert compare(ref[:, :2], ref, 0.1)["beyond_tol"] == ref.size
 
 
