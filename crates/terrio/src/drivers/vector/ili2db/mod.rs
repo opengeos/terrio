@@ -408,9 +408,12 @@ fn domain_table(
     if topic.is_none() && RESERVED.split_ascii_whitespace().any(|w| w == name) {
         return Err(unsupported(format_args!("the table name '{name}', which would be changed")));
     }
-    let Some(values) = catalog.enum_values(at, domain)? else {
+    let Some((values, topics)) = catalog.enum_values(at, domain)? else {
         return Err(unsupported(format_args!("a domain that is not an enumeration ({})", domain.name)));
     };
+    for topic in topics {
+        check_topic(topic)?;
+    }
     let ili = match topic {
         Some(t) => format!("{model}.{t}.{}", domain.name),
         None => format!("{model}.{}", domain.name),
@@ -734,12 +737,12 @@ fn column_type(
                 "INTERLIS.XMLDateTime" => ("DATETIME".into(), ColumnKind::DateTime),
                 "INTERLIS.XMLTime" => ("TIME".into(), ColumnKind::Time),
                 _ => match catalog.enumeration_domain(at, name)? {
-                    Some((domain, values)) => {
+                    Some((domain, values, topics)) => {
                         let owner = domain.split('.').next().unwrap_or("");
                         if owner != at.model.name && !at.model.imports.iter().any(|i| i.model == owner) {
                             return Err(unsupported(format_args!("a domain of another model ({path})")));
                         }
-                        if let Some(topic) = referenced_imported_topic(catalog, at, name) {
+                        for topic in topics {
                             check_topic(topic)?;
                         }
                         *mandatory |= catalog.mandatory_domain(at, &attribute.ty);
@@ -759,24 +762,6 @@ fn column_type(
             )));
         }
     })
-}
-
-/// The topic of another model that `name` names (`Model.Topic.Domain`, or `Topic.Domain` via an
-/// `UNQUALIFIED` import), if any.
-fn referenced_imported_topic<'a>(catalog: &'a Catalog, at: Scope<'a>, name: &str) -> Option<&'a Topic> {
-    let parts: Vec<&str> = name.split('.').collect();
-    match parts.as_slice() {
-        [a, x] => {
-            if at.model.topics.iter().any(|t| t.name == *a && t.domains.iter().any(|d| d.name == *x))
-                || catalog.model(a).is_some_and(|m| m.domains.iter().any(|d| d.name == *x))
-            {
-                return None;
-            }
-            at.model.imports.iter().filter(|i| i.unqualified).find_map(|i| catalog.model(&i.model)?.topics.iter().find(|t| t.name == *a))
-        }
-        [m, t, _] if *m != at.model.name => catalog.model(m)?.topics.iter().find(|topic| topic.name == *t),
-        _ => None,
-    }
 }
 
 /// Whether a name can be written in a statement as it is.
@@ -990,17 +975,30 @@ mod tests {
         let m_plain = model("M", "", "TOPIC T = CLASS C = x : TEXT*5; END C; END T;");
         assert!(import_interlis_ili2db_bytes(xtf.as_bytes(), None, &[m_plain, trans]).is_ok());
 
-        // Used imported domains from a TOPIC ... EXTENDS (declared or inherited) are refused.
+        // Used imported domains from a TOPIC ... EXTENDS (declared, inherited, or through local EXTENDS / ALL OF) are refused.
         let ext_topic = model("ExtT", "", "TOPIC T1 = DOMAIN Base = (a, b); END T1; TOPIC T2 EXTENDS T1 = DOMAIN Extra = (x, y); END T2;");
         for body in [
             "IMPORTS ExtT; TOPIC T = CLASS C = x : ExtT.T2.Extra; END C; END T;",
             "IMPORTS ExtT; TOPIC T = CLASS C = x : ExtT.T2.Base; END C; END T;",
             "IMPORTS UNQUALIFIED ExtT; TOPIC T = CLASS C = x : T2.Extra; END C; END T;",
+            "IMPORTS ExtT; DOMAIN Ext EXTENDS ExtT.T2.Base = (c); TOPIC T = CLASS C = x : Ext; END C; END T;",
+            "IMPORTS ExtT; DOMAIN Tree = ALL OF ExtT.T2.Base; TOPIC T = CLASS C = x : Tree; END C; END T;",
         ] {
             let m = model("M", "", body);
             let e = import_interlis_ili2db_bytes(xtf.as_bytes(), None, &[m, ext_topic.clone()]).unwrap_err();
             assert!(e.to_string().contains("topic inheritance"), "{body}: {e}");
         }
+
+        // Competing unqualified imported topic names validate the topic that actually defines the domain, not an earlier unrelated one.
+        let a_abs = model("AbsShared", "", "TOPIC Shared (ABSTRACT) = END Shared;");
+        let b_plain = model("PlainShared", "", "TOPIC Shared = DOMAIN Color = (red, green); END Shared;");
+        let m_comp = model(
+            "M",
+            "",
+            "IMPORTS UNQUALIFIED AbsShared; IMPORTS UNQUALIFIED PlainShared; TOPIC T = CLASS C = x : Shared.Color; END C; END T;",
+        );
+        let (bytes, _) = import_interlis_ili2db_bytes(xtf.as_bytes(), None, &[m_comp, a_abs, b_plain]).unwrap();
+        assert_eq!(rows(&bytes, "shared_color").len(), 2);
 
         // Two supplied files defining the same listed model with comment-only differences are still rejected.
         let lib_comment = (
