@@ -582,7 +582,7 @@ fn has_mixed_band_types(g: &LazyRaster, bands: &[usize]) -> bool {
 }
 
 fn has_inexact_64bit_nodata(g: &LazyRaster, bands: &[usize], overview: Option<usize>) -> bool {
-    if g.has_mask() {
+    if overview.is_none() && g.has_mask() {
         return false;
     }
     const MAX_EXACT_F64_INT: f64 = (1u64 << 53) as f64;

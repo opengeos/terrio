@@ -2052,19 +2052,35 @@ fn split_stac_source(rest: &str, options_have_equals: bool) -> (&str, Option<&st
 }
 
 fn url_scheme_end(rest: &str) -> Option<usize> {
-    if has_url_scheme(rest) {
-        return rest.find("://").map(|i| i + 3);
-    }
-    if has_vsi_prefix(rest)
-        && let Some(slash) = rest[1..].find('/')
-    {
-        let start = slash + 2;
-        let inner = &rest[start..];
-        if has_url_scheme(inner) {
-            return inner.find("://").map(|i| start + i + 3);
+    let mut offset = 0;
+    loop {
+        let tail = &rest[offset..];
+        if has_url_scheme(tail) {
+            return tail.find("://").map(|i| offset + i + 3);
         }
+        if has_vsi_prefix(tail)
+            && let Some(slash) = tail[1..].find('/')
+        {
+            offset += slash + 2;
+            continue;
+        }
+        return None;
     }
-    None
+}
+
+pub(crate) fn is_existing_zarr_store(path: &Path) -> bool {
+    #[cfg(feature = "zarr")]
+    {
+        crate::drivers::zarr::is_zarr(path)
+    }
+    #[cfg(not(feature = "zarr"))]
+    {
+        path.exists()
+    }
+}
+
+pub(crate) fn strip_icechunk_prefix(s: &str) -> &str {
+    if s.get(..9).is_some_and(|p| p.eq_ignore_ascii_case("ICECHUNK:")) { &s[9..] } else { s }
 }
 
 /// Splits the unquoted body after `ZARR:` into `(store, optional_array_path)`,
@@ -2163,7 +2179,7 @@ pub fn absolutize_reader_path(path: &str) -> (String, bool) {
         .filter(|p| p.eq_ignore_ascii_case("ZARR:"))
         .and_then(|_| trimmed[5..].strip_prefix("\"/vsiicechunk/{")?.split_once("}\""))
     {
-        let repository = repository.strip_prefix("ICECHUNK:").unwrap_or(repository);
+        let repository = strip_icechunk_prefix(repository);
         let (name, reopens) = absolutize_reader_path(&format!("ICECHUNK:{repository}"));
         return (format!("{}\"/vsiicechunk/{{{}}}\"{array}", &trimmed[..5], &name[9..]), reopens);
     } else if let Some(rest) = trimmed.get(..5).filter(|p| p.eq_ignore_ascii_case("ZARR:")).map(|_| &trimmed[5..])
@@ -2181,8 +2197,11 @@ pub fn absolutize_reader_path(path: &str) -> (String, bool) {
                 return (path.to_owned(), !is_relative_local(store));
             }
         } else {
-            let (store, array) =
-                if matches!(Location::parse(rest), Location::Local(p) if p.exists()) { (rest, None) } else { split_unquoted_zarr(rest) };
+            let (store, array) = if matches!(Location::parse(rest), Location::Local(p) if is_existing_zarr_store(&p)) {
+                (rest, None)
+            } else {
+                split_unquoted_zarr(rest)
+            };
             let suffix = array.map_or(String::new(), |a| format!(":{a}"));
             if let Some(abs) = absolutize_local(store) {
                 let unquoted = format!("{abs}{suffix}");
@@ -3218,33 +3237,56 @@ mod tests {
         assert_eq!(split_unquoted_zarr("C:/data/store.zarr:/var"), ("C:/data/store.zarr", Some("/var")));
         assert_eq!(split_unquoted_zarr("https://host:8080/a.zarr:/v"), ("https://host:8080/a.zarr", Some("/v")));
         assert_eq!(split_unquoted_zarr("/vsicurl/https://host/a.zarr:/v"), ("/vsicurl/https://host/a.zarr", Some("/v")));
+        assert_eq!(split_unquoted_zarr("/vsicurl//vsicurl/https://host/a.zarr:/v"), ("/vsicurl//vsicurl/https://host/a.zarr", Some("/v")));
         assert_eq!(split_unquoted_zarr("https://host/a.zarr"), ("https://host/a.zarr", None));
         assert_eq!(split_unquoted_zarr("https://host/a.zarr?token=a:/b"), ("https://host/a.zarr?token=a:/b", None));
         assert_eq!(split_unquoted_zarr("https://host/a.zarr#frag:/v"), ("https://host/a.zarr#frag:/v", None));
         assert_eq!(split_unquoted_zarr("/vsicurl/https://host/a.zarr?sig=x:/y"), ("/vsicurl/https://host/a.zarr?sig=x:/y", None));
+        assert_eq!(
+            split_unquoted_zarr("/vsicurl//vsicurl/https://host/a.zarr?sig=x:/y"),
+            ("/vsicurl//vsicurl/https://host/a.zarr?sig=x:/y", None)
+        );
         #[cfg(not(windows))]
         assert_eq!(split_unquoted_zarr("a:/temp"), ("a", Some("/temp")));
 
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path().join("rel.zarr");
         std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join(".zgroup"), b"{\"zarr_format\":2}").unwrap();
         let Some(rel) = pathdiff_relative(&store) else { return };
         let abs = std::path::absolute(&rel).unwrap();
         let (resolved, can_reopen) = absolutize_reader_path(&format!("ZARR:{}:/v", rel.display()));
         assert!(can_reopen);
         assert_eq!(resolved, format!("ZARR:{}:/v", abs.display()));
 
+        let ic = dir.path().join("repo.icechunk");
+        std::fs::create_dir_all(&ic).unwrap();
+        if let Some(rel_ic) = pathdiff_relative(&ic) {
+            let abs_ic = std::path::absolute(&rel_ic).unwrap();
+            let (resolved_ic, can_reopen_ic) =
+                absolutize_reader_path(&format!("ZARR:\"/vsiicechunk/{{icechunk:{}?tag=v1}}\":/dem", rel_ic.display()));
+            assert!(can_reopen_ic);
+            assert_eq!(resolved_ic, format!("ZARR:\"/vsiicechunk/{{{}?tag=v1}}\":/dem", abs_ic.display()));
+        }
+
         #[cfg(unix)]
         {
             let colon_parent = dir.path().join("run:");
             let colon_store = colon_parent.join("cube.zarr");
             std::fs::create_dir_all(&colon_store).unwrap();
+            std::fs::write(colon_store.join(".zgroup"), b"{\"zarr_format\":2}").unwrap();
             if let Some(rel_colon) = pathdiff_relative(&colon_store) {
                 let abs_colon = std::path::absolute(&rel_colon).unwrap();
                 let (resolved_colon, can_reopen_colon) = absolutize_reader_path(&format!("ZARR:{}", rel_colon.display()));
                 assert!(can_reopen_colon);
                 assert_eq!(resolved_colon, format!("ZARR:\"{}\"", abs_colon.display()));
             }
+            // A non-Zarr directory whose name matches `<store>:/v` must not shadow the selector.
+            let decoy_dir = dir.path().join("rel.zarr:/v");
+            std::fs::create_dir_all(&decoy_dir).unwrap();
+            let (resolved_sel, can_reopen_sel) = absolutize_reader_path(&format!("ZARR:{}:/v", rel.display()));
+            assert!(can_reopen_sel);
+            assert_eq!(resolved_sel, format!("ZARR:{}:/v", abs.display()));
         }
     }
 }

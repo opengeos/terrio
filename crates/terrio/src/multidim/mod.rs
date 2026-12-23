@@ -665,7 +665,7 @@ pub fn local_source_path(name: &str) -> Option<std::path::PathBuf> {
             if !after.is_empty() && !after.starts_with(':') {
                 return None;
             }
-            let repo = inner.strip_prefix("ICECHUNK:").unwrap_or(inner);
+            let repo = crate::vfs::strip_icechunk_prefix(inner);
             let repo = repo.split('?').next().unwrap_or(repo);
             return existing_local(repo);
         }
@@ -676,7 +676,9 @@ pub fn local_source_path(name: &str) -> Option<std::path::PathBuf> {
             }
             return existing_local(store);
         }
-        if let Some(p) = existing_local(rest) {
+        if let crate::vfs::Location::Local(p) = crate::vfs::Location::parse(rest)
+            && crate::vfs::is_existing_zarr_store(&p)
+        {
             return Some(p);
         }
         let (store, _) = crate::vfs::split_unquoted_zarr(rest);
@@ -859,7 +861,8 @@ mod local_source_path_tests {
         assert_eq!(local_source_path(&format!("ICECHUNK:{}", repo.display())), Some(repo.clone()));
         assert_eq!(local_source_path(&format!("ICECHUNK:{}?branch=main", repo.display())), Some(repo.clone()));
         assert_eq!(local_source_path(&format!("ZARR:\"/vsiicechunk/{{{}?tag=v1}}\":/temp", repo.display())), Some(repo.clone()));
-        assert_eq!(local_source_path(&format!("ZARR:\"/vsiicechunk/{{ICECHUNK:{}?tag=v1}}\":/temp", repo.display())), Some(repo));
+        assert_eq!(local_source_path(&format!("ZARR:\"/vsiicechunk/{{ICECHUNK:{}?tag=v1}}\":/temp", repo.display())), Some(repo.clone()));
+        assert_eq!(local_source_path(&format!("ZARR:\"/vsiicechunk/{{icechunk:{}?tag=v1}}\":/temp", repo.display())), Some(repo));
         assert_eq!(local_source_path("ICECHUNK:https://example.com/repo.icechunk?branch=main"), None);
         assert_eq!(local_source_path("ZARR:\"https://example.com/store.zarr\":/temp"), None);
     }
