@@ -658,7 +658,7 @@ def _reduce(arrays, other, shape, fills, reducer, boxes, budget, weight=None) ->
 
     def plan(k: int, lazy_arrays: list) -> None:
         """Has the remote files that these arrays read fetched ahead, if any."""
-        from terrio.xarray._stac import _plan_reads
+        from terrio.xarray._ahead import _plan_reads
 
         # It rests on how dask orders a graph. Failing that, the reads are only slower.
         with contextlib.suppress(Exception):
@@ -683,7 +683,7 @@ def _reduce(arrays, other, shape, fills, reducer, boxes, budget, weight=None) ->
         result = [np.asarray(a) for a in dask.compute(*now)]
         done = planned.pop(k, None)
         if done:
-            from terrio.xarray._stac import _AHEAD
+            from terrio.xarray._ahead import _AHEAD
 
             _AHEAD.forget(done, owner=(plan_owner, k))
         return result
@@ -715,7 +715,7 @@ def _reduce(arrays, other, shape, fills, reducer, boxes, budget, weight=None) ->
 
     def forget() -> None:
         if planned:
-            from terrio.xarray._stac import _AHEAD
+            from terrio.xarray._ahead import _AHEAD
 
             for k, keys in list(planned.items()):
                 _AHEAD.forget(keys, owner=(plan_owner, k))
