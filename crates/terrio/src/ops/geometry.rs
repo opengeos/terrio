@@ -36,7 +36,12 @@ pub fn centroids(layer: &Layer) -> Result<Layer> {
         let geometry = f
             .geometry
             .as_ref()
-            .map(|g| centroid_of(g).map_err(|_| Error::InvalidArgument(format!("feature {} has non-finite XY coordinates", f.fid))))
+            .map(|g| {
+                centroid_of(g).map_err(|e| match e {
+                    Error::InvalidArgument(m) => Error::InvalidArgument(format!("feature {} {m}", f.fid)),
+                    other => other,
+                })
+            })
             .transpose()?
             .flatten();
         out.features.push(Feature { fid: f.fid, geometry, attributes: f.attributes.clone() });

@@ -334,9 +334,8 @@ impl GeometryOp {
             Self::ConcaveHull(o) if !(0.0..=1.0).contains(&o.ratio) => {
                 Err(Error::InvalidArgument("the concave hull ratio must be between 0 and 1".into()))
             }
-            Self::Buffer { distance, quadrant_segments } if !distance.is_finite() || !(1..=4096).contains(quadrant_segments) => {
-                Err(Error::InvalidArgument("buffer needs a finite distance and 1..=4096 quadrant segments".into()))
-            }
+            #[cfg(feature = "vector-ops")]
+            Self::Buffer { distance, quadrant_segments } => super::topology::validate_buffer_options(*distance, *quadrant_segments),
             Self::SetGeomType(o) => o.validate(),
             _ => Ok(()),
         }
@@ -419,9 +418,11 @@ impl GeometryOp {
             }
             Self::Centroid => return super::geometry::centroid_of(&g),
             #[cfg(feature = "vector-ops")]
-            Self::MakeValid => super::topology::repair_geometry(&g)?,
+            Self::MakeValid => super::topology::repair(&g)?,
             #[cfg(feature = "vector-ops")]
-            Self::Buffer { distance, quadrant_segments } => super::topology::buffer_single_geometry(&g, 0, *distance, *quadrant_segments)?,
+            Self::Buffer { distance, quadrant_segments } => {
+                super::topology::buffer_single_geometry(&g, None, *distance, *quadrant_segments)?
+            }
             #[cfg(not(feature = "vector-ops"))]
             Self::MakeValid | Self::Buffer { .. } => {
                 let _ = layer_type;
@@ -445,7 +446,7 @@ impl GeometryOp {
             },
             Self::Buffer { distance, quadrant_segments } => {
                 #[cfg(feature = "vector-ops")]
-                match super::topology::buffer_single_geometry(&g, f.fid, *distance, *quadrant_segments) {
+                match super::topology::buffer_single_geometry(&g, Some(f.fid), *distance, *quadrant_segments) {
                     Ok(geom) => {
                         f.geometry = Some(geom);
                         Ok(Some(f))
@@ -475,6 +476,45 @@ impl GeometryOp {
         }
     }
 
+    /// Runs the geometry transform in parallel across `features` for operations that benefit from
+    /// chunk-level parallelism, borrowing input geometries without cloning attributes or inputs.
+    fn apply_geometries_parallel(&self, features: &[Feature]) -> Option<Result<Vec<Option<Geometry>>>> {
+        #[cfg(not(feature = "vector-ops"))]
+        if matches!(self, Self::MakeValid | Self::Buffer { .. }) {
+            return Some(Err(Error::disabled("vector-ops")));
+        }
+        #[cfg(feature = "vector-ops")]
+        if let Self::Buffer { distance, quadrant_segments } = self {
+            return Some(super::topology::buffer_geometries_chunk(features, *distance, *quadrant_segments));
+        }
+        if matches!(self, Self::Centroid | Self::MakeValid) && features.len() > 1 {
+            return Some(
+                crate::par::map_range(features.len(), |i| {
+                    let f = &features[i];
+                    let Some(g) = &f.geometry else { return Ok(None) };
+                    match self {
+                        Self::Centroid => super::geometry::centroid_of(g).map_err(|e| match e {
+                            Error::InvalidArgument(m) => Error::InvalidArgument(format!("feature {} {m}", f.fid)),
+                            other => other,
+                        }),
+                        #[cfg(feature = "vector-ops")]
+                        Self::MakeValid => super::topology::repair(g).map(Some).map_err(|e| match e {
+                            Error::InvalidArgument(m) => Error::InvalidArgument(format!("feature {}: {m}", f.fid)),
+                            Error::InvalidData(m) => Error::InvalidData(format!("feature {}: {m}", f.fid)),
+                            other => other,
+                        }),
+                        #[cfg(not(feature = "vector-ops"))]
+                        Self::MakeValid => Err(Error::disabled("vector-ops")),
+                        _ => unreachable!(),
+                    }
+                })
+                .into_iter()
+                .collect(),
+            );
+        }
+        None
+    }
+
     /// Applies the operation to a chunk of features without cloning attributes unnecessarily.
     pub(crate) fn apply_chunk(&self, features: Vec<Feature>, layer_type: Option<GeometryType>, strict: bool) -> Result<Vec<Feature>> {
         if features.is_empty() {
@@ -502,36 +542,8 @@ impl GeometryOp {
                 return Err(Error::disabled("vector-ops"));
             }
         }
-        #[cfg(feature = "vector-ops")]
-        if let Self::Buffer { distance, quadrant_segments } = self {
-            let geoms = super::topology::buffer_geometries_chunk(&features, *distance, *quadrant_segments)?;
-            return Ok(features
-                .into_iter()
-                .zip(geoms)
-                .map(|(mut f, geom)| {
-                    f.geometry = geom;
-                    f
-                })
-                .collect());
-        }
-        if matches!(self, Self::Centroid | Self::MakeValid) && features.len() > 1 {
-            let geoms: Vec<Option<Geometry>> = crate::par::map_range(features.len(), |i| {
-                let f = &features[i];
-                let Some(g) = &f.geometry else { return Ok(None) };
-                match self {
-                    Self::Centroid => super::geometry::centroid_of(g)
-                        .map_err(|_| Error::InvalidArgument(format!("feature {} has non-finite XY coordinates", f.fid))),
-                    #[cfg(feature = "vector-ops")]
-                    Self::MakeValid => super::topology::repair_geometry(g).map(Some).map_err(|e| match e {
-                        Error::InvalidArgument(m) => Error::InvalidArgument(format!("feature {}: {m}", f.fid)),
-                        Error::InvalidData(m) => Error::InvalidData(format!("feature {}: {m}", f.fid)),
-                        other => other,
-                    }),
-                    _ => unreachable!(),
-                }
-            })
-            .into_iter()
-            .collect::<Result<_>>()?;
+        if let Some(res) = self.apply_geometries_parallel(&features) {
+            let geoms = res?;
             return Ok(features
                 .into_iter()
                 .zip(geoms)
@@ -555,16 +567,28 @@ impl GeometryOp {
 pub fn apply(layer: &Layer, op: &GeometryOp) -> Result<Layer> {
     op.validate()?;
     let mut out = super::geometry::header(layer, op.layer_type(layer.geom_type));
-    let features: Vec<Feature> = layer
-        .features
-        .iter()
-        .map(|f| {
-            let mut f = f.clone();
-            f.attributes.resize(layer.schema.len(), FieldValue::Null);
-            f
-        })
-        .collect();
-    out.features = op.apply_chunk(features, layer.geom_type, true)?;
+    if let Some(res) = op.apply_geometries_parallel(&layer.features) {
+        let geoms = res?;
+        out.features = layer
+            .features
+            .iter()
+            .zip(geoms)
+            .map(|(f, geometry)| {
+                let mut attributes = f.attributes.clone();
+                attributes.resize(layer.schema.len(), FieldValue::Null);
+                Feature { fid: f.fid, geometry, attributes }
+            })
+            .collect();
+        return Ok(out);
+    }
+    out.features.reserve(layer.features.len());
+    for f in &layer.features {
+        let mut f = f.clone();
+        f.attributes.resize(layer.schema.len(), FieldValue::Null);
+        if let Some(f) = op.apply_feature(f, layer.geom_type)? {
+            out.features.push(f);
+        }
+    }
     Ok(out)
 }
 
@@ -1705,6 +1729,35 @@ mod tests {
         let combined_surfaces = combine(&mixed_surfaces, &CombineOptions::default()).unwrap();
         assert_eq!(combined_surfaces.geom_type, Some(GeometryType::MultiSurface));
         assert!(matches!(&combined_surfaces.features[0].geometry, Some(Geometry::MultiSurface(ss)) if ss.len() == 2));
+    }
+
+    #[cfg(feature = "vector-ops")]
+    #[test]
+    fn buffer_apply_geometry_omits_fake_fid_and_apply_feature_names_fid() {
+        let bowtie = Geometry::polygon(
+            vec![Coord::xy(0.0, 0.0), Coord::xy(2.0, 2.0), Coord::xy(0.0, 2.0), Coord::xy(2.0, 0.0), Coord::xy(0.0, 0.0)],
+            vec![],
+        );
+        let op = GeometryOp::Buffer { distance: 0.5, quadrant_segments: 8 };
+        let geom_err = op.apply_geometry(bowtie.clone(), Some(GeometryType::Polygon)).unwrap_err().to_string();
+        assert!(geom_err.starts_with("geometry is invalid:"), "{geom_err}");
+        assert!(!geom_err.contains("feature 0"), "{geom_err}");
+
+        let feat = Feature { fid: 7, geometry: Some(bowtie), attributes: vec![] };
+        let feat_err = op.apply_feature(feat, Some(GeometryType::Polygon)).unwrap_err().to_string();
+        assert!(feat_err.starts_with("feature 7 is invalid:"), "{feat_err}");
+    }
+
+    #[test]
+    fn centroid_apply_feature_preserves_empty_and_names_non_finite_fid() {
+        let empty = Feature { fid: 3, geometry: Some(Geometry::LineString(vec![])), attributes: vec![] };
+        let out = GeometryOp::Centroid.apply_feature(empty, Some(GeometryType::LineString)).unwrap().unwrap();
+        assert_eq!(out.fid, 3);
+        assert!(out.geometry.is_none());
+
+        let bad = Feature { fid: 9, geometry: Some(Geometry::point(f64::NAN, 1.0)), attributes: vec![] };
+        let err = GeometryOp::Centroid.apply_feature(bad, Some(GeometryType::Point)).unwrap_err().to_string();
+        assert_eq!(err, "feature 9 has non-finite XY coordinates");
     }
 
     #[cfg(not(feature = "vector-ops"))]

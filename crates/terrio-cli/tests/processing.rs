@@ -769,6 +769,9 @@ fn streamed_centroid_make_valid_and_buffer_match_whole_layer_outputs() {
 
     let assert_same_layer = |left: &terrio::Layer, right: &terrio::Layer| {
         assert_eq!(left.geom_type, right.geom_type);
+        let fields = |l: &terrio::Layer| l.schema.fields().iter().map(|f| (f.name.clone(), f.field_type)).collect::<Vec<_>>();
+        assert_eq!(fields(left), fields(right));
+        assert_eq!(left.crs.as_ref().map(|c| (c.epsg, c.wkt.as_deref())), right.crs.as_ref().map(|c| (c.epsg, c.wkt.as_deref())));
         assert_eq!(left.features.len(), right.features.len());
         for (a, b) in left.features.iter().zip(&right.features) {
             assert_eq!((a.fid, &a.geometry, &a.attributes), (b.fid, &b.geometry, &b.attributes));
@@ -777,21 +780,27 @@ fn streamed_centroid_make_valid_and_buffer_match_whole_layer_outputs() {
 
     // Streamed vs whole-layer (--overwrite) parity for centroid (including empty & null).
     ok(&["centroid", "mixed.gpkg", "c_stream.gpkg"], d);
-    ok(&["centroid", "mixed.gpkg", "c_whole.gpkg"], d);
     ok(&["centroid", "mixed.gpkg", "c_whole.gpkg", "--overwrite"], d);
     assert_same_layer(&first(&d.join("c_stream.gpkg")), &first(&d.join("c_whole.gpkg")));
 
     // Streamed vs whole-layer parity for make-valid.
     ok(&["make-valid", "repair.gpkg", "mv_stream.gpkg"], d);
-    ok(&["make-valid", "repair.gpkg", "mv_whole.gpkg"], d);
     ok(&["make-valid", "repair.gpkg", "mv_whole.gpkg", "--overwrite"], d);
     assert_same_layer(&first(&d.join("mv_stream.gpkg")), &first(&d.join("mv_whole.gpkg")));
 
-    // Streamed vs whole-layer parity for buffer + multi-layer --nln error leaving no output.
+    // Streamed vs whole-layer parity for buffer + error parity leaving no output.
     ok(&["buffer", "mixed.gpkg", "buf_stream.gpkg", "--distance", "0.25", "--quad-segs", "8"], d);
-    ok(&["buffer", "mixed.gpkg", "buf_whole.gpkg", "--distance", "0.25", "--quad-segs", "8"], d);
     ok(&["buffer", "mixed.gpkg", "buf_whole.gpkg", "--distance", "0.25", "--quad-segs", "8", "--overwrite"], d);
     assert_same_layer(&first(&d.join("buf_stream.gpkg")), &first(&d.join("buf_whole.gpkg")));
+
+    let invalid_stream = run(&["buffer", "repair.gpkg", "buf_invalid.gpkg", "--distance", "0.25"], d);
+    let invalid_whole = run(&["buffer", "repair.gpkg", "buf_invalid_whole.gpkg", "--distance", "0.25", "--overwrite"], d);
+    assert!(!invalid_stream.status.success());
+    assert!(!invalid_whole.status.success());
+    assert_eq!(String::from_utf8_lossy(&invalid_stream.stderr), String::from_utf8_lossy(&invalid_whole.stderr));
+    assert!(String::from_utf8_lossy(&invalid_stream.stderr).contains("feature 1 is invalid"));
+    assert!(!d.join("buf_invalid.gpkg").exists());
+    assert!(!d.join("buf_invalid_whole.gpkg").exists());
 
     let mut a = terrio::Layer::new("a");
     a.push(terrio::Feature { fid: 1, geometry: Some(terrio::Geometry::point(0., 0.)), attributes: vec![] });
@@ -802,4 +811,22 @@ fn streamed_centroid_make_valid_and_buffer_match_whole_layer_outputs() {
     assert!(!bad.status.success());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("single input layer"));
     assert!(!d.join("bad.gpkg").exists());
+
+    // Multi-layer GeoPackage must still validate the destination before opening a sink.
+    let remote = run(&["centroid", "multi.gpkg", "http://example.com/out.gpkg"], d);
+    assert!(!remote.status.success());
+
+    // Existing hard-linked destination must survive a failed buffer command intact.
+    #[cfg(unix)]
+    {
+        let keep = d.join("keep.geojson");
+        let link = d.join("keep_link.geojson");
+        let original = b"{\"type\":\"FeatureCollection\",\"features\":[]}\n";
+        std::fs::write(&keep, original).unwrap();
+        std::fs::hard_link(&keep, &link).unwrap();
+        let failed = run(&["buffer", "repair.gpkg", "keep.geojson", "--distance", "0.25"], d);
+        assert!(!failed.status.success());
+        assert_eq!(std::fs::read(&keep).unwrap(), original);
+        assert_eq!(std::fs::read(&link).unwrap(), original);
+    }
 }

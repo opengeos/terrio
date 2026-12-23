@@ -39,8 +39,15 @@ pub(crate) fn validate_buffer_options(distance: f64, quadrant_segments: usize) -
     Ok(())
 }
 
-fn buffer_with_style(g: &Geometry, fid: u64, style: &BufferStyle<f64>) -> Result<Geometry> {
-    require_valid(g, fid)?;
+fn buffer_with_style(g: &Geometry, fid: Option<u64>, style: &BufferStyle<f64>) -> Result<Geometry> {
+    match fid {
+        Some(fid) => require_valid(g, fid)?,
+        None => {
+            if let Some(reason) = invalid_reason(g) {
+                return Err(Error::InvalidArgument(format!("geometry is invalid: {reason}; run make-valid first")));
+            }
+        }
+    }
     if g.all_coords().is_empty() {
         return Ok(Geometry::MultiPolygon(vec![]));
     }
@@ -48,7 +55,7 @@ fn buffer_with_style(g: &Geometry, fid: u64, style: &BufferStyle<f64>) -> Result
     checked_output(from_polygons(result))
 }
 
-pub(crate) fn buffer_single_geometry(g: &Geometry, fid: u64, distance: f64, quadrant_segments: usize) -> Result<Geometry> {
+pub(crate) fn buffer_single_geometry(g: &Geometry, fid: Option<u64>, distance: f64, quadrant_segments: usize) -> Result<Geometry> {
     validate_buffer_options(distance, quadrant_segments)?;
     let angle = std::f64::consts::FRAC_PI_2 / quadrant_segments as f64;
     let style = BufferStyle::new(distance).line_cap(LineCap::Round(angle)).line_join(LineJoin::Round(angle));
@@ -59,7 +66,7 @@ pub(crate) fn buffer_geometries_chunk(features: &[Feature], distance: f64, quadr
     validate_buffer_options(distance, quadrant_segments)?;
     let angle = std::f64::consts::FRAC_PI_2 / quadrant_segments as f64;
     let new_style = || BufferStyle::new(distance).line_cap(LineCap::Round(angle)).line_join(LineJoin::Round(angle));
-    crate::par::map_init(features, new_style, |style, f| f.geometry.as_ref().map(|g| buffer_with_style(g, f.fid, style)).transpose())
+    crate::par::map_init(features, new_style, |style, f| f.geometry.as_ref().map(|g| buffer_with_style(g, Some(f.fid), style)).transpose())
         .into_iter()
         .collect()
 }
@@ -262,10 +269,6 @@ pub fn validity(layer: &Layer) -> Layer {
     out
 }
 
-pub(crate) fn repair_geometry(g: &Geometry) -> Result<Geometry> {
-    repair(g)
-}
-
 /// Repairs invalid polygons with an odd-even triangulated fill, possibly returning a
 /// MultiPolygon. Collapsed area parts are dropped; fully collapsed polygons become empty
 /// MultiPolygons. Degenerate lines become empty lines. Collections are repaired recursively.
@@ -439,7 +442,7 @@ pub(super) fn union<'a>(shapes: impl Iterator<Item = &'a geo::MultiPolygon<f64>>
     geo::unary_union(&oriented)
 }
 
-fn repair(g: &Geometry) -> Result<Geometry> {
+pub(crate) fn repair(g: &Geometry) -> Result<Geometry> {
     finite(g)?;
     if invalid_reason(g).is_none() {
         return Ok(g.clone());

@@ -3395,6 +3395,7 @@ pub fn can_convert_stream(src: &str, dst: &str, options: &ConvertOptions) -> boo
             }
         })
         && !same_dataset(src, dst, output_driver(dst, options))
+        && (!out.is_some_and(is_staged_single_file) || crate::drivers::gtiff_update::existing_file_survives_a_failed_write(dst))
         && !raster_only_gpkg()
         && (input != Some(VectorDriver::Interlis) || starts_as_transfer(src))
 }
@@ -3473,7 +3474,9 @@ pub(crate) fn same_dataset(src: &str, dst: &str, output: VectorDriver) -> bool {
 /// id (as osmium, Geofabrik and the planet write them) are read a block at a time.
 pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     options.open.oapif.validate_source(src)?;
-    crate::dataset::ensure_vector_options_apply(&options.write, options.write.driver.or_else(|| VectorDriver::for_extension(dst)))?;
+    let dst_driver = options.write.driver.or_else(|| VectorDriver::for_extension(dst));
+    crate::dataset::ensure_vector_options_apply(&options.write, dst_driver)?;
+    crate::dataset::ensure_vector_output(dst, dst_driver)?;
 
     // The source is read by the driver its name points to (OpenStreetMap files by a reader of their
     // own), as `open_vector` reads it: judged as that open judges a dataset.
@@ -3682,15 +3685,17 @@ fn one_layer_only(driver: VectorDriver) -> Error {
     Error::InvalidArgument(format!("the {} format holds one layer: choose a layer, or write a GeoPackage", driver.name()))
 }
 
+fn is_staged_single_file(driver: VectorDriver) -> bool {
+    matches!(driver, VectorDriver::GeoJSON | VectorDriver::GeoJSONSeq | VectorDriver::CSV | VectorDriver::GPKG | VectorDriver::Parquet)
+}
+
 /// The temporary file beside an output that is already there, where a streamed conversion to a
 /// driver that writes one file goes, renamed over it by [`finish_output`] once written: a conversion
 /// that fails then leaves that file as it was. The drivers left out do not need it: a FlatGeobuf is
 /// staged by its own writer, tiles are written when the features are all read, and a Shapefile is
 /// several files (its profile pass reads the source before they are created).
 fn stage_output(dst: &str, driver: VectorDriver) -> Result<Option<Staged>> {
-    let one_file =
-        matches!(driver, VectorDriver::GeoJSON | VectorDriver::GeoJSONSeq | VectorDriver::CSV | VectorDriver::GPKG | VectorDriver::Parquet);
-    if one_file { stage_existing(dst) } else { Ok(None) }
+    if is_staged_single_file(driver) { stage_existing(dst) } else { Ok(None) }
 }
 
 /// Where a conversion to `dst` writes: the staged file, when there is one.
