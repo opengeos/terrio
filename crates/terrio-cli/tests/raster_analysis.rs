@@ -494,6 +494,60 @@ fn zarr_cube_errors_name_the_files_and_come_before_reading() {
     fails(&["zonal-stats", "null.geojson", "null.zarr", "--raster", "missing.tif"], "no geometry");
 }
 
+/// A tile archive does not list its files, so its contours are written whole: they are those of the
+/// archive's pixels in memory.
+#[test]
+fn contour_reads_a_raster_tile_archive() {
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path();
+    let res = 2.0 * 6378137.0 * std::f64::consts::PI / 256.0 / 1024.0;
+    let values = (0..64 * 64).map(|i| ((i % 64) as f64 - 31.5).hypot((i / 64) as f64 - 31.5) * 4.0).collect();
+    let cfg = terrio::RasterConfig { cols: 64, rows: 64, bands: 1, data_type: terrio::DataType::U8, ..Default::default() };
+    let mut dem = terrio::RasterDataset::new(terrio::Raster::from_data(cfg, values).unwrap(), false);
+    dem.set_geo_transform([1000.0 * res, res, 0.0, 3000.0 * res, 0.0, -res]);
+    dem.raster.crs.epsg = Some(3857);
+    for archive in ["dem.mbtiles", "dem.pmtiles"] {
+        let path = d.join(archive);
+        let path = path.to_str().unwrap();
+        terrio::write_raster_dataset(&dem, path, &Default::default()).unwrap();
+        let output = format!("{archive}.gpkg");
+        ok(&["contour", archive, &output, "--levels", "40,80"], d);
+        let options = terrio::ops::contour::ContourOptions { levels: vec![40.0, 80.0], ..Default::default() };
+        let expected = terrio::ops::contour::contour(&terrio::open_raster(path).unwrap(), &options).unwrap();
+        assert!(!expected.is_empty());
+        assert_eq!(format!("{:?}", layer(&d.join(output)).features), format!("{:?}", expected.features), "{archive}");
+    }
+}
+
+#[test]
+fn contour_writes_new_replaced_appended_and_named_outputs() {
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path();
+    let values = (0..400).map(|i| ((i % 20) as f64 - 9.5).hypot((i / 20) as f64 - 9.5)).collect();
+    let cfg = terrio::RasterConfig { cols: 20, rows: 20, bands: 1, data_type: terrio::DataType::F32, ..Default::default() };
+    let dem = terrio::RasterDataset::new(terrio::Raster::from_data(cfg, values).unwrap(), false);
+    terrio::write_raster_dataset(&dem, d.join("dem.tif").to_str().unwrap(), &Default::default()).unwrap();
+    let count = |file: &str| -> Vec<(String, usize)> {
+        let layers = terrio::open_vector(d.join(file).to_str().unwrap(), &Default::default()).unwrap().layers;
+        layers.iter().map(|l| (l.name.clone(), l.len())).collect()
+    };
+    let named = |name: &str, n: usize| (name.to_string(), n);
+    ok(&["contour", "dem.tif", "out.gpkg", "--levels", "3,5"], d);
+    assert_eq!(count("out.gpkg"), [named("contour", 2)]);
+    ok(&["contour", "dem.tif", "out.gpkg", "--levels", "4", "--append"], d);
+    assert_eq!(count("out.gpkg"), [named("contour", 3)]);
+    ok(&["contour", "dem.tif", "out.gpkg", "--levels", "4", "--append", "--nln", "four"], d);
+    assert_eq!(count("out.gpkg"), [named("contour", 3), named("four", 1)]);
+    ok(&["contour", "dem.tif", "out.gpkg", "--levels", "3,5", "--overwrite", "--nln", "four"], d);
+    assert_eq!(count("out.gpkg"), [named("contour", 3), named("four", 2)]);
+    // Without a mode, the file is replaced.
+    ok(&["contour", "dem.tif", "out.gpkg", "--levels", "4", "--nln", "only"], d);
+    assert_eq!(count("out.gpkg"), [named("only", 1)]);
+    // The format given, not the extension's.
+    ok(&["contour", "dem.tif", "out.dat", "--levels", "4", "-f", "GeoJSON"], d);
+    assert!(std::fs::read_to_string(d.join("out.dat")).unwrap().contains("FeatureCollection"));
+}
+
 #[cfg(feature = "gdal")]
 #[test]
 fn contour_of_a_gdal_path_matches_the_native_read() {

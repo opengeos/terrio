@@ -1495,9 +1495,28 @@ of values, 342 MB on disk), against the previous whole-raster read and GDAL 3.13
 | `-i 50` to FlatGeobuf | as above | | 905 MiB | |
 | `-p -i 100` to GeoPackage | 29 bands, 9,265,190 vertices | | 998 MiB | 1,355 MiB |
 
-Memory no longer grows with the raster: what remains is the output layer, which is built before
-it is written, and for polygons the rings, which are nested after the last row as in GDAL. Line
-and band counts and vertex totals equal GDAL's on this DEM.
+Memory no longer grows with the raster: what remained was the output layer, built before it was
+written, and for polygons the rings, which are nested after the last row as in GDAL. Line and band
+counts and vertex totals equal GDAL's on this DEM.
+
+Since then `ops::contour::contour_to_path`, which the CLI uses for a new or replaced file, writes the lines as
+they are finished. The unit test `chunks_of_any_size_write_the_file_of_the_whole_layer` checks that
+chunks of a line, of 5,000 bytes and of the whole layer give the file `write_vector` writes (for
+GeoParquet, the same features: its pages can end elsewhere), and
+`a_failed_read_leaves_the_output_as_it_was` that a read failing partway leaves no new file and
+keeps an existing one. Peak resident memory with `-i 50`, on `usgs_dem.tif` resampled to 8192 x 8192
+and 16384 x 16384 and on a synthetic 4096 x 4096 noisy DEM with `-i 10`, which gives a 1.6 GB file
+of tiny lines:
+
+| Output | Layer first | As finished |
+| --- | --- | --- |
+| 8192 x 8192 to GeoPackage | 414 MiB | 256 MiB |
+| 8192 x 8192 to GeoJSON | 1,185 MiB | 423 MiB |
+| 16384 x 16384 to GeoPackage | 673 MiB | 339 MiB |
+| 16384 x 16384 to Shapefile | 911 MiB | 344 MiB |
+| 4096 x 4096 noise to GeoPackage | 4,605 MiB | 547 MiB |
+
+GeoPackage and FlatGeobuf keep the bounds of each line for the spatial index.
 
 Bytes read over HTTP, measured with the optimized CLI against a local range server that counts
 response bytes (each run in a new process, so caches start cold). The DEM was not read whole: only

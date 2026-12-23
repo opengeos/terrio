@@ -2,6 +2,7 @@
 warp 16.4 187.8
 zarr 4.8 70.4
 calc 9.1 103.2
+contour 9.5 61.3
 polygonize 7.7 122.3
 geojson_to_fgb 4.4 40.2
 zarr_to_cog 15.4 149.2

@@ -73,6 +73,13 @@ pub(crate) fn sidecar(path: &Path, ext: &str) -> Option<PathBuf> {
     component_variants(path, ext).find(|p| p.exists())
 }
 
+/// Whether a file that writing the Shapefile at `path` replaces or removes exists, whatever the case
+/// of its extension: the geometry, a companion or a spatial index.
+pub(crate) fn any_component_exists(path: &str) -> bool {
+    let base = output_path(path);
+    ["shp", "shx", "dbf", "prj", "cpg", "qix"].iter().any(|ext| sidecar(&base, ext).is_some())
+}
+
 /// Reads a `.cpg` sidecar next to the `.shp`, if present.
 pub(crate) fn read_cpg(base: &Path) -> Option<String> {
     sidecar(base, "cpg").and_then(|p| std::fs::read(p).ok()).map(|b| String::from_utf8_lossy(&b).into_owned())

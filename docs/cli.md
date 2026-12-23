@@ -2857,14 +2857,19 @@ The raster is read by window a strip of rows at a time (about 8 MiB of values, o
 blocks when that is larger and at most 64 MiB), as `gdal_contour` reads scanlines, so a DEM larger
 than memory can be contoured. Levels that depend on the range (an interval, an exponential base,
 `min`/`max`, or polygons) take a first pass over the band unless `STATISTICS_*` metadata gives the
-range; on a remote raster larger than the HTTP block cache, that pass fetches the band once more,
-as GDAL does. Lines are finished as the rows are read and polygon rings are kept until the last
-row, then nested, as in GDAL; the output layer is held in memory until it is written, so memory
-grows with the output as well as the strips. An input the window reader refuses (a TIFF it cannot
-read by window, or with the GDAL backend a `GDAL:` path or a format only GDAL reads) is decoded
-whole, as `open_raster` does, so it must fit in memory, and a VRT of resampled sources is read
-whole as `translate` reads it. At most 100,000 levels are allowed.
-Complex bands and geolocation arrays are unsupported. Standard vector output options apply.
+range; on a remote raster larger than the HTTP block cache, that pass fetches the band once more, as
+GDAL does. Lines are finished as the rows are read and polygon rings are kept until the last row,
+then nested, as in GDAL. Lines are written as they are finished, without holding the layer, for a
+GeoPackage, FlatGeobuf, GeoJSON, GeoJSON text sequence, CSV, Shapefile or GeoParquet file, new or
+replaced. Without `-p`, memory then does not grow with the number of lines, except that GeoPackage
+and FlatGeobuf keep each line's bounds for the spatial index. A GeoParquet output holds at most
+2^31 contours, and a Shapefile 4 GB. Other formats, `--append`, `--overwrite`, and an existing
+Shapefile or hard-linked file are written once the whole layer is in memory. A run that fails
+leaves an existing output as it was. An input the window reader refuses (a TIFF it cannot read by
+window, or with the GDAL backend a `GDAL:` path or a format only GDAL reads) is decoded whole, as
+`open_raster` does, so it must fit in memory, and a VRT of resampled sources is read whole as
+`translate` reads it. At most 100,000 levels are allowed. Complex bands and geolocation arrays are
+unsupported. Standard vector output options apply.
 
 ## footprint
 

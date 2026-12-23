@@ -716,6 +716,7 @@ pub fn contour(a: ContourArgs) -> Result<()> {
     // Read by window a strip of rows at a time: a large DEM is never held whole. An input the
     // lazy reader refuses, or a `GDAL:` path, is read whole, as `terrio translate` opens inputs.
     let mut src = super::quiet(|| terrio::open_raster_lazy_or_whole(&a.input))?.into_lazy();
+    let defaults = terrio::ops::contour::ContourOptions::default();
     let options = terrio::ops::contour::ContourOptions {
         band: a.band,
         interval: a.interval,
@@ -729,9 +730,16 @@ pub fn contour(a: ContourArgs) -> Result<()> {
         with_z: a.with_z,
         nodata: a.nodata,
         ignore_nodata: a.ignore_nodata,
-        ..Default::default()
+        layer_name: a.output.nln.clone().unwrap_or(defaults.layer_name),
     };
-    a.output.write(vec![terrio::ops::contour::contour_lazy(&mut src, &options)?])
+    // `--append` and `--overwrite` update an existing file with the whole layer; otherwise the file is
+    // created, or replaced, as the lines are finished.
+    if a.output.append || a.output.overwrite {
+        return a.output.write(vec![terrio::ops::contour::contour_lazy(&mut src, &options)?]);
+    }
+    let driver = a.output.driver()?;
+    let write = terrio::VectorWriteOptions { driver, ..Default::default() };
+    terrio::ops::contour::contour_to_path(&mut src, &options, &a.output.output, &write)
 }
 
 #[cfg(test)]

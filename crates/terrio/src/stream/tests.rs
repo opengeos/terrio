@@ -2040,8 +2040,7 @@ fn remote_geopackage_scan_delivers_the_rows_before_a_failing_page() {
 /// Zeroes every `YYYY-MM-DDTHH:MM:SS.000Z` in `bytes`, such as a GeoPackage's `last_change`, and
 /// counts them. The text keeps its length, so the files' layouts still compare byte for byte. The
 /// shape is what `geopackage::now` writes: whole seconds, `.000Z`.
-#[cfg(all(remote, feature = "flatgeobuf"))]
-fn blank_timestamps(bytes: &mut [u8]) -> usize {
+pub(crate) fn blank_timestamps(bytes: &mut [u8]) -> usize {
     const SHAPE: &[u8; 24] = b"dddd-dd-ddTdd:dd:dd.000Z";
     let fits = |w: &[u8]| w.iter().zip(SHAPE).all(|(b, s)| if *s == b'd' { b.is_ascii_digit() } else { b == s });
     let (mut i, mut found) = (0, 0);
