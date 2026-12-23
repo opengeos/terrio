@@ -330,9 +330,7 @@ fn domain_table(
     topic: Option<&str>,
     model: &str,
 ) -> Result<Option<EnumTable>> {
-    if let Some(ty) = &domain.ty
-        && let Some(shape) = catalog.geometry(at, ty)?
-    {
+    if let Some(shape) = catalog.geometry_domain(at, domain)? {
         if shape.foreign {
             return Err(unsupported(format_args!("a domain of another model ({})", domain.name)));
         }
@@ -1699,21 +1697,30 @@ mod tests {
 
     #[test]
     fn ili2db_applies_mandatory_geometry_domains_local_shadowing_and_model_boundaries() {
-        // A `MANDATORY` geometry domain makes primary and side columns `NOT NULL`, while merged subclasses stay `NULL`.
+        // A `MANDATORY` geometry domain (direct or inherited via `EXTENDS ... = MANDATORY;`) makes primary
+        // and side columns `NOT NULL`, while merged subclasses stay `NULL`.
         let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = \
-                   DOMAIN Pt = MANDATORY COORD 0.0 .. 10.0, 0.0 .. 10.0; \
-                   TOPIC T = CLASS A = a : Pt; b : Pt; END A; CLASS B EXTENDS A = c : Pt; END B; END T; END M.";
+                   DOMAIN Pt = COORD 0.0 .. 10.0, 0.0 .. 10.0; \
+                   DOMAIN RequiredPt EXTENDS Pt = MANDATORY; \
+                   TOPIC T = CLASS A = a : RequiredPt; b : RequiredPt; END A; CLASS B EXTENDS A = c : RequiredPt; END B; END T; END M.";
         let bytes = import_interlis_ili2db_bytes(EMPTY.as_bytes(), Some(9377), &[("m.ili".into(), ili.as_bytes().to_vec())]).unwrap().0;
         assert!(statement(&bytes, "t_a").contains(",a POINT NOT NULL"), "{}", statement(&bytes, "t_a"));
         assert!(statement(&bytes, "t_a_b").contains(",b POINT NOT NULL"), "{}", statement(&bytes, "t_a_b"));
         assert!(statement(&bytes, "t_a_c").contains(",ac POINT NULL"), "{}", statement(&bytes, "t_a_c"));
 
-        // A local geometry domain hides a predefined `INTERLIS` type of the same name when imported unqualified.
-        let shadowed = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = IMPORTS UNQUALIFIED INTERLIS; \
-                        DOMAIN XMLDate = COORD 0.0 .. 10.0, 0.0 .. 10.0; \
-                        TOPIC T = CLASS C = p : XMLDate; d : INTERLIS.XMLDate; END C; END T; END M.";
+        // A local domain (geometry or scalar) hides a predefined `INTERLIS` type of the same name when imported unqualified.
+        let scalar_shadow = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = IMPORTS UNQUALIFIED INTERLIS; \
+                             DOMAIN XMLDate = TEXT*10; \
+                             TOPIC T = CLASS C = p : XMLDate; d : INTERLIS.XMLDate; END C; END T; END M.";
+        let catalog = Catalog::from_files(&[("m.ili".into(), scalar_shadow.as_bytes().to_vec())]).unwrap();
+        let scope = Scope { model: &catalog.models[0], topic: Some(&catalog.models[0].topics[0]) };
+        assert_eq!(catalog.kind(scope, &Type::Named("XMLDate".into())).unwrap(), ili::Kind::Text);
+        assert_eq!(catalog.kind(scope, &Type::Named("INTERLIS.XMLDate".into())).unwrap(), ili::Kind::Date);
+        let geom_shadow = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = IMPORTS UNQUALIFIED INTERLIS; \
+                           DOMAIN XMLDate = COORD 0.0 .. 10.0, 0.0 .. 10.0; \
+                           TOPIC T = CLASS C = p : XMLDate; d : INTERLIS.XMLDate; END C; END T; END M.";
         let bytes =
-            import_interlis_ili2db_bytes(EMPTY.as_bytes(), Some(9377), &[("m.ili".into(), shadowed.as_bytes().to_vec())]).unwrap().0;
+            import_interlis_ili2db_bytes(EMPTY.as_bytes(), Some(9377), &[("m.ili".into(), geom_shadow.as_bytes().to_vec())]).unwrap().0;
         let sql = statement(&bytes, "t_c");
         assert!(sql.contains(",p POINT NULL") && sql.contains(",d DATE NULL"), "{sql}");
 
@@ -1722,12 +1729,19 @@ mod tests {
         let bytes = import_interlis_ili2db_bytes(EMPTY.as_bytes(), Some(9377), &[("m.ili".into(), plain.as_bytes().to_vec())]).unwrap().0;
         assert!(rows(&bytes, "T_ILI2DB_SETTINGS").contains(&texts(&["ch.ehi.ili2db.defaultSrsCode", "9377"])));
 
-        // A geometry domain defined in another supplied model without `IMPORTS` is refused, directly and through `VERTEX`.
-        let other = "INTERLIS 2.3; MODEL Other (en) AT \"u\" VERSION \"1\" = DOMAIN Pt = COORD 0.0 .. 10.0, 0.0 .. 10.0; END Other.";
+        // A geometry domain touching another supplied model without `IMPORTS` is refused: directly, through `VERTEX`,
+        // through a foreign `EXTENDS` back into `M`, or through a local domain extending a foreign base.
+        let other = "INTERLIS 2.3; MODEL Other (en) AT \"u\" VERSION \"1\" = \
+                     DOMAIN Pt = MANDATORY COORD 0.0 .. 10.0, 0.0 .. 10.0; \
+                     DOMAIN BackToM EXTENDS M.Local = MANDATORY; \
+                     END Other.";
         for body in [
             "TOPIC T = CLASS C = g : Other.Pt; END C; END T;",
             "TOPIC T = CLASS C = g : POLYLINE WITH (STRAIGHTS) VERTEX Other.Pt; END C; END T;",
             "DOMAIN L = POLYLINE WITH (STRAIGHTS) VERTEX Other.Pt; TOPIC T = CLASS C = g : L; END C; END T;",
+            "DOMAIN Local = COORD 0.0 .. 10.0, 0.0 .. 10.0; TOPIC T = CLASS C = g : Other.BackToM; END C; END T;",
+            "DOMAIN Local = COORD 0.0 .. 10.0, 0.0 .. 10.0; TOPIC T = CLASS C = g : POLYLINE WITH (STRAIGHTS) VERTEX Other.BackToM; END C; END T;",
+            "DOMAIN Local EXTENDS Other.Pt = COORD 0.0 .. 10.0, 0.0 .. 10.0; TOPIC T = CLASS C = g : Local; END C; END T;",
         ] {
             let m = format!("INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = {body} END M.");
             let files = vec![("m.ili".into(), m.into_bytes()), ("other.ili".into(), other.as_bytes().to_vec())];

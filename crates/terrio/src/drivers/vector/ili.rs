@@ -2433,6 +2433,22 @@ impl Catalog {
         self.kind_at(scope, ty, 0)
     }
 
+    /// The geometry `domain` ends in, following `EXTENDS` when it has no type of its own (`= MANDATORY;`).
+    pub(crate) fn geometry_domain<'a>(&'a self, scope: Scope<'a>, domain: &'a Domain) -> Result<Option<GeometryShape>> {
+        self.resolve_domain(scope, domain, &domain.name, &scope.model.name)
+            .and_then(|resolved| match resolved {
+                Named::Domain(at, Some(ty), foreign) => Ok(self.geometry_at(at, ty, 1)?.map(|mut shape| {
+                    shape.foreign |= foreign;
+                    shape
+                })),
+                _ => Ok(None),
+            })
+            .map_err(|u| match u.why {
+                Why::Invalid(e) => e,
+                _ => Error::InvalidData(format!("INTERLIS model: '{}' cannot be resolved to a type", u.name)),
+            })
+    }
+
     /// The geometry the type ends in, through its domains: its kind and the axes of its coordinate, the
     /// one a line type names after `VERTEX` (none if it names none). `None` when it is not a geometry.
     pub(crate) fn geometry(&self, scope: Scope<'_>, ty: &Type) -> Result<Option<GeometryShape>> {
@@ -2472,12 +2488,28 @@ impl Catalog {
         depth: usize,
     ) -> std::result::Result<Option<GeometryShape>, Unresolved> {
         match self.named(scope, name)? {
-            Named::Domain(at, Some(ty)) => Ok(self.geometry_at(at, ty, depth + 1)?.map(|mut shape| {
-                shape.foreign |= at.model.name != scope.model.name;
+            Named::Domain(at, Some(ty), foreign) => Ok(self.geometry_at(at, ty, depth + 1)?.map(|mut shape| {
+                shape.foreign |= foreign;
                 shape
             })),
             _ => Ok(None),
         }
+    }
+
+    fn extends_foreign<'a>(&'a self, mut at: Scope<'a>, mut domain: &'a Domain, root_model: &str) -> bool {
+        for _ in 0..=MAX_NESTING {
+            let Some(base) = &domain.extends else { return false };
+            match self.lookup(at, base) {
+                Ok(Defined::Domain(s, d)) => {
+                    if s.model.name != root_model {
+                        return true;
+                    }
+                    (at, domain) = (s, d);
+                }
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// Whether the type is a domain that is `MANDATORY`, or extends one (manual 2.8: an attribute
@@ -2567,7 +2599,7 @@ impl Catalog {
             Type::Collection(_) | Type::AnyStructure => Kind::Json,
             Type::Text | Type::String { .. } | Type::Enumeration(_) | Type::AllOf(_) => Kind::Text,
             Type::Named(name) => match self.named(scope, name)? {
-                Named::Domain(scope, ty) => match ty {
+                Named::Domain(scope, ty, _) => match ty {
                     Some(ty) => self.kind_at(scope, ty, depth + 1)?,
                     None => Kind::Text,
                 },
@@ -2592,30 +2624,43 @@ impl Catalog {
         };
         match defined {
             Defined::Structure(_) => Ok(Named::Structure),
-            Defined::Domain(mut at, mut domain) => {
-                // A domain without a type of its own (`= MANDATORY;`) has that of its base.
-                for _ in 0..=MAX_NESTING {
-                    if let Some(ty) = &domain.ty {
-                        return Ok(Named::Domain(at, Some(ty)));
-                    }
-                    let Some(base) = &domain.extends else { return Ok(Named::Domain(at, None)) };
-                    // A domain may extend one of the predefined model, as `INTERLIS.XMLDate` (manual 2.8.7).
-                    if (base.starts_with("INTERLIS.") || !self.defines(at, base))
-                        && let Some(kind) = builtin(base, at.model)
-                    {
-                        return Ok(Named::Builtin(kind));
-                    }
-                    if predefined(base, at.model) && self.lookup(at, base).is_err() {
-                        return Ok(Named::Builtin(Kind::Text));
-                    }
-                    match self.lookup(at, base)? {
-                        Defined::Domain(s, d) => (at, domain) = (s, d),
-                        Defined::Structure(_) => return Ok(Named::Structure),
-                    }
+            Defined::Domain(at, domain) => self.resolve_domain(at, domain, name, &scope.model.name),
+        }
+    }
+
+    fn resolve_domain<'a>(
+        &'a self,
+        mut at: Scope<'a>,
+        mut domain: &'a Domain,
+        name: &str,
+        root_model: &str,
+    ) -> std::result::Result<Named<'a>, Unresolved> {
+        let mut foreign = at.model.name != root_model;
+        // A domain without a type of its own (`= MANDATORY;`) has that of its base.
+        for _ in 0..=MAX_NESTING {
+            if let Some(ty) = &domain.ty {
+                foreign |= self.extends_foreign(at, domain, root_model);
+                return Ok(Named::Domain(at, Some(ty), foreign));
+            }
+            let Some(base) = &domain.extends else { return Ok(Named::Domain(at, None, foreign)) };
+            // A domain may extend one of the predefined model, as `INTERLIS.XMLDate` (manual 2.8.7).
+            if (base.starts_with("INTERLIS.") || !self.defines(at, base))
+                && let Some(kind) = builtin(base, at.model)
+            {
+                return Ok(Named::Builtin(kind));
+            }
+            if predefined(base, at.model) && self.lookup(at, base).is_err() {
+                return Ok(Named::Builtin(Kind::Text));
+            }
+            match self.lookup(at, base)? {
+                Defined::Domain(s, d) => {
+                    foreign |= s.model.name != root_model;
+                    (at, domain) = (s, d);
                 }
-                Err(Unresolved::limit(format!("{name} (it extends itself)")))
+                Defined::Structure(_) => return Ok(Named::Structure),
             }
         }
+        Err(Unresolved::limit(format!("{name} (it extends itself)")))
     }
 
     /// Whether a type holds geometry: a geometry type, a domain of one, or a structure whose
@@ -2644,7 +2689,7 @@ impl Catalog {
                 };
                 match defined {
                     Defined::Domain(..) => match self.named(scope, name)? {
-                        Named::Domain(at, Some(ty)) => self.is_geometry(at, ty, depth + 1, memo),
+                        Named::Domain(at, Some(ty), _) => self.is_geometry(at, ty, depth + 1, memo),
                         _ => Ok(false),
                     },
                     Defined::Structure(class) => {
@@ -2678,7 +2723,7 @@ impl Catalog {
 }
 
 enum Named<'a> {
-    Domain(Scope<'a>, Option<&'a Type>),
+    Domain(Scope<'a>, Option<&'a Type>, bool),
     Structure,
     Builtin(Kind),
 }
