@@ -1,4 +1,4 @@
-//! EPSG's null transformations to WGS 84 are reported by their names, as PROJ 9.9.0 reports
+//! EPSG's null transformations to WGS 84 are reported by their names, as PROJ 9.9.1 reports
 //! them, not as ballparks: they are transformations, with an accuracy, that move no point.
 
 use terrio_crs::{Error, SpatialRef, TransformOptions, Transformer};

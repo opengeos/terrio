@@ -3,7 +3,7 @@
 Coordinate reference systems and transformations in WebAssembly, for browsers and Node.js: the
 CRS engine of [terrio](https://terrio.dev) alone, in pure Rust, without PROJ or GDAL. The module
 carries the EPSG (v13.108), ESRI and IAU_2015 registries, reads WKT 1, WKT 2, PROJ strings and
-PROJJSON, and selects datum operations as PROJ 9.9.0 does. It is about 5 MB (2 MB gzipped).
+PROJJSON, and selects datum operations as PROJ 9.9.1 does. It is about 5 MB (2 MB gzipped).
 
 ```sh
 npm install terrio-crs
@@ -34,7 +34,7 @@ In Node.js the module is `node_modules/terrio-crs/terrio_crs_bg.wasm`
 | `describeCrs(crs)` | `{ epsg, esri, authority, name, geographic, geocentric, wkt }` |
 | `listCrs(text?, options?)` | The registry's CRSs matching `text`, for searchable CRS pickers |
 | `crsToProjjson(crs)` | PROJJSON v0.7 |
-| `crsToProj4(crs)` | The PROJ string PROJ 9.9.0 writes, or `undefined` |
+| `crsToProj4(crs)` | The PROJ string PROJ 9.9.1 writes, or `undefined` |
 | `crsToProj4Gdal(crs)` | The PROJ string GDAL 3.13.3 writes (`+towgs84`, `+geoidgrids`), or `undefined` |
 | `crsToWkt1Strict(crs)` | WKT 1 without GDAL's `EXTENSION["PROJ4", ...]`, for a `.prj` file, or `undefined` |
 | `crsEquals(a, b, ignoreAxisOrder?)` | Whether `a` and `b` describe the same CRS (GDAL 3.12.1 `OSRIsSameEx`) |
@@ -56,7 +56,7 @@ as GDAL's coordinate transformation options. `listCrs` options: `authority`, `ki
 ## The catalog without WebAssembly: `crs.json`
 
 The package also holds the catalog as plain JSON, for a CRS picker or a lookup that needs no
-transformation and so no module: `crs.json`, the 12,744 CRSs of the three registries as
+transformation and so no module: `crs.json`, the 14,222 CRSs of the three registries as
 `listCrs(undefined, { includeDeprecated: true })` returns them, in order of authority and code.
 
 ```js
@@ -73,7 +73,7 @@ const utm33 = catalog.find((crs) => crs.authority === "EPSG" && crs.code === 326
 `kind` is `geographic_2d`, `geographic_3d`, `geocentric`, `projected`, `vertical`, `compound` or
 `other`; `bounds` is `[west, south, east, north]` in degrees, west greater than east across the
 antimeridian; `replaced_by` holds the codes that replace a deprecated EPSG CRS. The file is
-4.3 MB (0.47 MB gzipped, 0.17 MB with Brotli). It names and describes the CRSs; their definitions
+4.8 MB (0.50 MB gzipped, 0.19 MB with Brotli). It names and describes the CRSs; their definitions
 (WKT, PROJ strings, PROJJSON) come from the module.
 
 ## Datum grids

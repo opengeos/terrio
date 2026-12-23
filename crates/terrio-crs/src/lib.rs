@@ -930,7 +930,7 @@ impl SpatialRef {
         proj_write::write(self)
     }
 
-    /// The PROJ string GDAL writes for the CRS (`OSRExportToProj4`, GDAL 3.13.3 on PROJ 9.9.0):
+    /// The PROJ string GDAL writes for the CRS (`OSRExportToProj4`, GDAL 3.13.3 on PROJ 9.9.1):
     /// [`Self::to_proj4`] without `+type=crs`, and for an EPSG or ESRI code's own definition (from
     /// [`Self::from_epsg`] or [`Self::from_esri`]), with what GDAL adds to it: the datum
     /// transformation to WGS 84 as `+towgs84`, when PROJ finds a single one for the CRS's area of

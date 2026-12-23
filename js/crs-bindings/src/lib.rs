@@ -239,7 +239,7 @@ pub fn crs_to_projjson<B: CrsBackend>(crs: &str) -> Result<String, JsError> {
     B::parse_literal(crs).map_err(B::map_error)?.to_projjson().map_err(js_err)
 }
 
-/// Exports a CRS to a PROJ string as PROJ 9.9.0 writes it.
+/// Exports a CRS to a PROJ string as PROJ 9.9.1 writes it.
 pub fn crs_to_proj4<B: CrsBackend>(crs: &str) -> Result<Option<String>, JsError> {
     B::parse_literal(crs).map(|s| s.to_proj4()).map_err(B::map_error)
 }

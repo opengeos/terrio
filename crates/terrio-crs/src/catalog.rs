@@ -1,7 +1,7 @@
 // Written to match the behavior of:
 //   GDAL v3.13.3:
 //     ogr/ogr_srs_api.h (OSRGetCRSInfoListFromDatabase)
-//   PROJ 9.9.0:
+//   PROJ 9.9.1:
 //     src/iso19111/c_api.cpp (proj_get_crs_info_list_from_database)
 // No code is translated from these sources.
 
@@ -935,7 +935,7 @@ mod tests {
         assert!(CATALOG.get().is_some());
     }
 
-    /// GDAL 3.13.3 / PROJ 9.9.0 reference values independently pin each authority's mappings.
+    /// GDAL 3.13.3 / PROJ 9.9.1 reference values independently pin each authority's mappings.
     #[test]
     fn direct_lookup_retains_registered_method_area_and_body() {
         let utm = lookup_crs("EPSG", 32631).unwrap();

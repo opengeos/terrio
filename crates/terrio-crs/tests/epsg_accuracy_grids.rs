@@ -23,8 +23,9 @@ fn epsg_transformations_with_grids_match_gdal() {
     // distance. With GDAL 3.13.3 and PROJ 9.9.1 and 50 points of each kind per CRS, deprecated
     // codes by their own definition (`OSR_USE_NON_DEPRECATED=NO`, as PROJ), every point of the
     // 7917 CRSs is within 1 cm forward and inverse, and 7888 of 7891 pairs are within 1 m (7885
-    // within 1 cm). The other three go from or to RRAF 1991 (EPSG:4640 and 2989), deprecated CRSs whose own datum PROJ chains through its
-    // RRAFG transformation, where terrio uses its ballpark (#153, opengeos/terrio#1012).
+    // within 1 cm). The other three go from or to RRAF 1991 (EPSG:4640 and 2989), deprecated CRSs
+    // whose own datum PROJ chains through its RRAFG transformation, where terrio uses its
+    // ballpark (#153, opengeos/terrio#1012).
     let n = fwd.errors.len();
     assert!(n >= 7917, "only {n} forward CRSs (an older reference? run scripts/gen_epsg_points.py with PROJ 9.9.1)");
     assert!(fwd.points > 300_000, "only {} forward points (an older reference? run scripts/gen_epsg_points.py)", fwd.points);

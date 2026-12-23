@@ -1,4 +1,4 @@
-//! `SpatialRef::to_proj4` against the PROJ strings PROJ 9.9.0 writes (pyproj 3.8.0's
+//! `SpatialRef::to_proj4` against the PROJ strings PROJ 9.9.1 writes (pyproj 3.8.0's
 //! `CRS.to_proj4()`, `proj_as_proj_string` with `PJ_PROJ_4`), frozen in
 //! `data/proj_string_export.tsv` by `scripts/gen_proj_string_export.py`: every 20th EPSG and ESRI
 //! code, the codes behind each rule of the writer, custom PROJ strings and WKT (bound CRSs among

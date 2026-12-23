@@ -314,10 +314,10 @@ compares the two modules' results and errors. One message differs: an option tha
 finite number is refused by its name (`options: sCoordEpoch is not a finite number`).
 
 The package also holds `crs.json`, the catalog as plain JSON for use without the module (a CRS
-picker, a lookup of a code's name or area): the 12,744 CRSs that
+picker, a lookup of a code's name or area): the 14,222 CRSs that
 `listCrs(undefined, { includeDeprecated: true })` returns, written by the package's build from
-the module it built, which the package's test compares it with. It is 4.33 MB (0.47 MB gzipped,
-0.17 MB with Brotli), and holds no definition: WKT, PROJ strings and PROJJSON come from the
+the module it built, which the package's test compares it with. It is 4.77 MB (0.50 MB gzipped,
+0.19 MB with Brotli), and holds no definition: WKT, PROJ strings and PROJJSON come from the
 module.
 
 ```js
@@ -507,6 +507,24 @@ geographic CRS on an EPSG datum (GeogGeodeticDatumGeoKey) keeps that datum, as G
 GeoKeys of PDAL's `autzen_trim.las`, on NAD83(HARN), give NAD83(HARN) / Oregon GIC Lambert (ft)
 (EPSG:2994), not the same projection on NAD83, and a UTM zone on such a datum is that datum's.
 The same GeoKeys are read in LAS files.
+
+### Codes EPSG has assigned since
+
+The `wbprojection` fallback, which Terrio enables, numbers some UTM zones that EPSG never registered.
+EPSG v13.108 gave 68 of those numbers to US state plane zones of 2022, and terrio reads them as EPSG
+defines them, as PROJ 9.9.1 does:
+
+| Codes | Before, by the fallback | Now |
+|---|---|---|
+| 44 of 23005 to 23060 (such as 23014) | ED50 / UTM zones (14N) | NATRF2022e2020 zones (New York West (ft)) |
+| 22323, 22324, 22423, 22424, 22507 to 22520, 22623, 22624, 22723, 22724, 22823, 22824 | NAD83(CSRS)v3 to v8 / UTM zones | NATRF2022e2020 zones |
+
+A file or setting that holds only such a number does not tell which of the two is meant. The UTM
+zones EPSG does register (ED50 / UTM zones 28N to 38N, EPSG:23028 to 23038) are unchanged. If data
+was written with one of these codes for a UTM zone, give its CRS as a PROJ string or WKT
+(`+proj=utm +zone=14 +ellps=intl` with the datum shift that applies) and compute again what was
+transformed under the wrong CRS. For the new zones, exchange the CRS as WKT or PROJJSON with programs
+whose EPSG dataset is older than v13.108.
 
 ## Listing registry CRSs
 
@@ -1064,9 +1082,9 @@ compares random points through every grid of `scripts/proj_grids.txt`, legacy NT
 geoid models, compound CRSs and epochs: 250 cases, 50,000 points, the largest difference 0.02 mm).
 For every EPSG CRS, GDAL's reference points computed with those grids
 (`gen_epsg_points.py --grids`, 50 points of each kind per CRS spread over its area of use,
-checked by `crates/terrio-crs/tests/epsg_accuracy_grids.rs`, GDAL 3.13.3 and PROJ 9.9.0) are
-matched within 1 cm forward and inverse; from CRS to CRS, every point of 6,434 of the 6,440 pairs is
-within 1 cm and of 6,437 within 1 m: the three others go from or to RRAF 1991 (EPSG:4640 and 2989),
+checked by `crates/terrio-crs/tests/epsg_accuracy_grids.rs`, GDAL 3.13.3 and PROJ 9.9.1) are
+matched within 1 cm forward and inverse; from CRS to CRS, every point of 7,885 of the 7,891 pairs is
+within 1 cm and of 7,888 within 1 m: the three others go from or to RRAF 1991 (EPSG:4640 and 2989),
 deprecated CRSs whose own datum PROJ chains through its RRAFG transformation, where terrio uses its
 ballpark (#153).
 
@@ -1218,7 +1236,7 @@ This prevents silent loss of datum, axis, unit or operation information.
 
 ### Writing PROJ strings
 
-`SpatialRef::to_proj4` writes the PROJ string PROJ 9.9.0 writes (`projinfo -o PROJ`, pyproj's
+`SpatialRef::to_proj4` writes the PROJ string PROJ 9.9.1 writes (`projinfo -o PROJ`, pyproj's
 `CRS.to_proj4()`): `terrio crs CRS --proj4`, Python `terrio._terrio.crs_to_proj4(crs)`,
 JavaScript `crsToProj4(crs)`. (Python's `terrio.rio.CRS.to_proj4()` and `to_dict()` use
 `crs_to_proj4_gdal` below, formatting enabled boolean flags without `=True`.) It is `None` for
@@ -1282,8 +1300,8 @@ dropping some, such as polar stereographic's `+k=1`). A WKT's PROJ4 extension (G
 `EXTENSION["PROJ4", ...]`) is written as it is, as PROJ writes it. A planetocentric CRS on an
 ellipsoid (`+geoc`) has none, as in PROJ.
 
-For every EPSG and ESRI code terrio reads (8,329 in the default build) and every IAU_2015 CRS
-(2,201), the string is PROJ 9.9.0's character for character. `tests/proj_string_export.rs`
+For every EPSG and ESRI code terrio reads (10,171 in the default build) and every IAU_2015 CRS
+(2,201), the string is PROJ 9.9.1's character for character. `tests/proj_string_export.rs`
 checks every 20th of these codes, the codes behind each rule, custom definitions and compound
 references, frozen by `scripts/gen_proj_string_export.py`; the whole tables are compared, as a
 manual check that CI does not run, with
@@ -1317,7 +1335,7 @@ Known differences, all of WKTs and PROJ strings without a code:
 
 `SpatialRef::to_wkt` writes GDAL's WKT 1, which keeps what WKT 1 cannot describe in an
 `EXTENSION["PROJ4", ...]`. Formats whose readers ignore that extension (a shapefile `.prj`)
-need `SpatialRef::to_wkt1_strict`, as PROJ 9.9.0 exports `WKT1_GDAL`: `terrio crs CRS
+need `SpatialRef::to_wkt1_strict`, as PROJ 9.9.1 exports `WKT1_GDAL`: `terrio crs CRS
 --wkt1-strict`, Python `rio.CRS.to_wkt1_strict()` and `terrio._terrio.crs_to_wkt1_strict(crs)`,
 JavaScript `crsToWkt1Strict(crs)`. It is the WKT 1 of `to_wkt`, or `None`:
 

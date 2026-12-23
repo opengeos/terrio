@@ -687,7 +687,7 @@ class CRS(Mapping[str, Any]):
         Lambert Conic Conformal (West Orientated), Polar Stereographic (variant C), or
         Tunisia Mining Grid). For custom definitions that the native GDAL exporter cannot
         parse, falls back to the WKT1 parameter parser. ``terrio._terrio.crs_to_proj4``
-        writes the string PROJ 9.9.0 writes (``pyproj.CRS.to_proj4()``), ``None`` when
+        writes the string PROJ 9.9.1 writes (``pyproj.CRS.to_proj4()``), ``None`` when
         PROJ has none.
 
         Returns:
@@ -726,7 +726,7 @@ class CRS(Mapping[str, Any]):
     def to_wkt1_strict(self) -> str | None:
         """The CRS in WKT 1 without GDAL's ``EXTENSION["PROJ4", ...]``.
 
-        As PROJ 9.9.0 exports ``WKT1_GDAL``, for formats whose readers ignore the extension
+        As PROJ 9.9.1 exports ``WKT1_GDAL``, for formats whose readers ignore the extension
         (a ``.prj`` file).
 
         Returns:

@@ -54,10 +54,10 @@ none is changed to agree with the older database:
 - **ISEA** (`--only isea`): PROJ 9.9 replaced the method, so the comparison runs only on a GDAL
   whose PROJ computes isea as the frozen corpus's PROJ does, and reports its cases as not compared
   on another.
-- **Frozen GDAL fixtures** (GeoKeys, the PROJJSON, geocentric and projection references): they stay
+- **Frozen GDAL fixtures** (GeoKeys, GDAL's PROJJSON, geocentric and projection references): they stay
   on GDAL 3.12.x and PROJ 9.8.1, and none differs because EPSG changed.
 
-Moving the remaining GDAL 3.12.2 jobs to GDAL 3.13.3 on PROJ 9.9.0 is a separate decision.
+Moving the remaining GDAL 3.12.2 jobs to GDAL 3.13.3 on PROJ 9.9.1 is a separate decision.
 
 ## Polygon ring vertex preservation
 
@@ -1020,10 +1020,10 @@ GDAL:
 - GDAL's transformations of points of every EPSG CRS, without and with the grids of
   `scripts/proj_grids.txt` (`epsg_points.tsv`, `epsg_points_grids.tsv`, from
   `scripts/gen_epsg_points.py`), which `epsg_accuracy` and `epsg_accuracy_grids` check terrio
-  against. They need PROJ 9.9.0, which terrio-crs's EPSG table comes from, with GDAL 3.13.3
+  against. They need PROJ 9.9.1, which terrio-crs's EPSG table comes from, with GDAL 3.13.3
   (the raster and vector comparisons stay on GDAL 3.12.2 and PROJ 9.8.1). When that GDAL is in
   another environment, `TERRIO_EPSG_POINTS_PYTHON` names its Python (`micromamba run -n NAME
-  python`), as CI does. Points of PROJ 9.8.1 are refused: delete them, and run the script again.
+  python`), as CI does. Points of an older PROJ are refused: delete them, and run the script again.
 
 ### Datum shift grids and PROJ directories
 
@@ -1328,7 +1328,7 @@ compared and how many came out identical, within tolerance or different, with th
 cases that are not identical. The [Conformance](conformance.md) page preserves a historical
 snapshot of that report; write fresh local reports to a new file under `target/`:
 
-Run in an isolated Python environment with GDAL 3.13.3 / PROJ 9.9.0 and the reference
+Run in an isolated Python environment with GDAL 3.13.3 / PROJ 9.9.1 and the reference
 packages used by [extended CI](https://github.com/opengeos/terrio/blob/main/.github/workflows/ci-extended.yml).
 That workflow lists the micromamba environment, reference packages and data-fetch steps.
 Install those prerequisites first, then build and install this checkout's Python bindings in
@@ -2389,8 +2389,8 @@ cargo check -p terrio --target wasm32-unknown-unknown --no-default-features --fe
 ## CRS reading against PROJ's PROJJSON (#1058)
 
 `projjson_corpus_epsg.jsonl.zst` and `projjson_corpus_esri.jsonl.zst` hold every CRS of terrio's EPSG table (geographic,
-geocentric, projected, vertical and compound) and ESRI table, as PROJ 9.9.0
-writes it in WKT 2 (`WKT2_2019`), GDAL WKT 1 and ESRI WKT 1: 30,938 texts, each
+geocentric, projected, vertical and compound) and ESRI table, as PROJ 9.9.1
+writes it in WKT 2 (`WKT2_2019`), GDAL WKT 1 and ESRI WKT 1: 35,354 texts, each
 with the PROJJSON PROJ writes for it (pyproj 3.8.0, network off). The test reads
 each text with `SpatialRef::from_wkt`, writes it with `to_projjson`, and compares
 what the CRS is field by field: types, the IDs and names of CRSs, the names and
@@ -2501,7 +2501,7 @@ The complete installed grid set is checked against WKT behavior. A child process
 `us_noaa_conus.tif` for the frozen GDAL coordinates, so additional NADCON5 grids cannot change
 the operation behind that independent oracle.
 
-PROJ-string export (`SpatialRef::to_proj4`) is compared with PROJ 9.9.0's strings of every 20th
+PROJ-string export (`SpatialRef::to_proj4`) is compared with PROJ 9.9.1's strings of every 20th
 EPSG, ESRI and IAU_2015 code, the codes behind each rule, custom definitions (bound CRSs among
 them) and compound references, character for character, and reads back as the same conversion
 (`cargo test -p terrio-crs --test proj_string_export`; regenerate with
@@ -2725,7 +2725,7 @@ with other axes than its WKT's are pinned bit for bit to the axes terrio read be
 PROJ's `bess_nam`, `walbeck` and `clrk66`, and EPSG:3139 in links (`cargo test -p terrio-crs --test
 proj_ellipsoid_registry`).
 
-Strict WKT 1 export (`SpatialRef::to_wkt1_strict`) is compared with PROJ 9.9.0's `WKT1_GDAL`
+Strict WKT 1 export (`SpatialRef::to_wkt1_strict`) is compared with PROJ 9.9.1's `WKT1_GDAL`
 (with GDAL's axes) of every 20th EPSG and ESRI code and every one PROJ refuses, character for
 character, and of custom definitions and every 20th IAU_2015 CRS by whether PROJ has a WKT 1
 without extension and by reading it back (`cargo test -p terrio-crs --test wkt1_strict_export`;
@@ -2736,14 +2736,14 @@ points must transform as from the original within 1 mm or 1e-8 degrees
 (`scripts/compare_wkt1_strict_with_proj.py`, needs pyproj).
 
 The PROJ string GDAL exports (`SpatialRef::to_proj4_gdal`) is compared with GDAL 3.13.3 on PROJ
-9.9.0 (`OSRExportToProj4`, `OSR_USE_NON_DEPRECATED=NO`, network off), character for character. The
-fixture holds GDAL's string of 1,298 EPSG and ESRI codes (every fifth of the 5,130 GDAL adds a
+9.9.1 (`OSRExportToProj4`, `OSR_USE_NON_DEPRECATED=NO`, network off), character for character. The
+fixture holds GDAL's string of 1,595 EPSG and ESRI codes (every fifth of the 6,596 GDAL adds a
 `+towgs84` or geoid model to, every twentieth other one and those RustGIS named); all are compared
-but the 6 ESRI codes terrio does not carry, which the test lists. A second fixture holds 13 of them
+but the 5 ESRI codes terrio does not carry, which the test lists. A second fixture holds 13 of them
 given as GDAL's WKT 1 and WKT 2, the WKT 1 without its root identifier or with a datum shift of its
 own, ESRI's WKT and the PROJ string (76 cases); all are compared but 7 listed compound-CRS cases,
 which must still give a string (`cargo test -p terrio-crs --test gdal_proj4_export`; regenerate the
-table and both fixtures with `scripts/gen_gdal_towgs84.py`, GDAL 3.13.3 on PROJ 9.9.0 from
+table and both fixtures with `scripts/gen_gdal_towgs84.py`, GDAL 3.13.3 on PROJ 9.9.1 from
 conda-forge and the `zstd` command).
 
 The datum shift `terrio_crs::helmert_to_wgs84` gives is compared with PROJ 9.9.0's own pipelines
@@ -2788,7 +2788,7 @@ original transforms as `differs`.
 
 Its keys are in PROJ's order without serde_json's `preserve_order` feature, which terrio-crs leaves
 off (`cargo test -p terrio-crs --test projjson_key_order`). The key order of every kind of object
-PROJ 9.9.0 writes for its registry CRSs is frozen in
+PROJ 9.9.1 writes for its registry CRSs is frozen in
 `crates/terrio-crs/tests/data/projjson_key_order.txt`; regenerate it with
 `scripts/gen_projjson_key_order.py` (pyproj 3.8.0, `PROJ_NETWORK=OFF`).
 
@@ -2796,7 +2796,7 @@ PROJ 9.9.0 writes for its registry CRSs is frozen in
 
 `iau-source.json` records the registry version, PROJ source revision and
 attribution. `scripts/gen_iau_table.py` exports all 2,201 definitions from the
-pinned PROJ 9.9.0 database, retaining their full WKT2 and celestial-body IDs.
+pinned PROJ 9.9.1 database, retaining their full WKT2 and celestial-body IDs.
 `iau_benchmark.json` separately retains `pair-mars-iau` and its PROJ 9.9.0 oracle
 from rust-proj-capability revision `ddd9fac70ec370acd9651ebb8b46035207347ad5`.
 

@@ -1,4 +1,4 @@
-//! `SpatialRef::to_projjson` writes each object's keys in the order PROJ 9.9.0 writes them,
+//! `SpatialRef::to_projjson` writes each object's keys in the order PROJ 9.9.1 writes them,
 //! whether or not serde_json's `preserve_order` feature is on in the build. The key orders of
 //! PROJ's objects are `data/projjson_key_order.txt` (`scripts/gen_projjson_key_order.py`).
 

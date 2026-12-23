@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
 // SPDX-License-Identifier: MIT
-//! `SpatialRef::to_proj4_gdal` writes the PROJ string GDAL 3.13.3 (PROJ 9.9.0) exports
+//! `SpatialRef::to_proj4_gdal` writes the PROJ string GDAL 3.13.3 (PROJ 9.9.1) exports
 //! (`osr.SpatialReference().SetFromUserInput(code).ExportToProj4()`, `OSR_USE_NON_DEPRECATED=NO`),
 //! with its `+towgs84` and a compound CRS's geoid model: `data/gdal_proj4_export.tsv`
 //! (`scripts/gen_gdal_towgs84.py`) holds GDAL's string for every fifth CRS GDAL adds either to,
