@@ -729,25 +729,13 @@ impl Route {
                 match self.pick_candidate(
                     src,
                     &at,
-                    true,
-                    |i| {
-                        let Kind::List(list) = &self.kind else { unreachable!() };
-                        datum::run_op(&list[i].op, p, list[i].reverse, three_d)
-                    },
-                    |i| {
-                        let Kind::Chains { chains, .. } = &self.kind else { unreachable!() };
-                        run_chain(&chains[i])
-                    },
+                    WithoutGridsFallback::First,
+                    |leg| datum::run_op(&leg.op, p, leg.reverse, three_d),
+                    |chain, _| run_chain(chain),
                 )? {
                     Picked::Ballpark => report(Some(p), None, false, false),
-                    Picked::List { index, value, outside } => {
-                        let Kind::List(list) = &self.kind else { unreachable!() };
-                        report(Some(value), Some(&list[index].op), list[index].reverse, outside)
-                    }
-                    Picked::Chain { index, value, outside } => {
-                        let Kind::Chains { chains, .. } = &self.kind else { unreachable!() };
-                        report(Some(value), Some(&chains[index].rank), false, outside)
-                    }
+                    Picked::List { leg, value, outside } => report(Some(value), Some(&leg.op), leg.reverse, outside),
+                    Picked::Chain { chain, value, outside } => report(Some(value), Some(&chain.rank), false, outside),
                 }
             }
             Kind::Hub => match self.hub_pick(src, &at) {
@@ -769,54 +757,62 @@ impl Route {
 }
 
 /// The candidate chosen by [`Route::pick_candidate`] for a list or chain route.
-enum Picked<T> {
-    List { index: usize, value: T, outside: bool },
-    Chain { index: usize, value: T, outside: bool },
+enum Picked<'a, T> {
+    List { leg: &'a Leg, value: T, outside: bool },
+    Chain { chain: &'a Chain, value: T, outside: bool },
     Ballpark,
+}
+
+/// How [`Route::pick_candidate`] behaves after up to three in-area candidates fail.
+enum WithoutGridsFallback {
+    First,
+    None,
 }
 
 impl Route {
     /// Shares the `Kind::List` and `Kind::Chains` candidate selection and up-to-three-picks
     /// fallback between [`Route::apply_reporting`] and [`Route::grid_operations_at`].
-    fn pick_candidate<T>(
-        &self,
+    fn pick_candidate<'a, T>(
+        &'a self,
         src: &Def,
         at: &At,
-        fallback_without_grids: bool,
-        mut try_list: impl FnMut(usize) -> Option<T>,
-        mut try_chain: impl FnMut(usize) -> Option<T>,
-    ) -> Option<Picked<T>> {
+        fallback: WithoutGridsFallback,
+        mut try_list: impl FnMut(&'a Leg) -> Option<T>,
+        mut try_chain: impl FnMut(&'a Chain, bool) -> Option<T>,
+    ) -> Option<Picked<'a, T>> {
         match &self.kind {
             Kind::List(list) if list.is_empty() => Some(Picked::Ballpark),
             Kind::List(list) => {
                 let c = self.candidates(src, false).expect("a list");
                 for i in c.tries(at) {
-                    if let Some(value) = try_list(i) {
-                        return Some(Picked::List { index: i, value, outside: !c.inside(at, i) });
+                    if let Some(value) = try_list(&list[i]) {
+                        return Some(Picked::List { leg: &list[i], value, outside: !c.inside(at, i) });
                     }
                     if list[i].op.network_failed() {
                         return None;
                     }
                 }
-                if !fallback_without_grids {
-                    return None;
+                match fallback {
+                    WithoutGridsFallback::None => None,
+                    WithoutGridsFallback::First => {
+                        let i = c.first_without_grids()?;
+                        try_list(&list[i]).map(|value| Picked::List { leg: &list[i], value, outside: !c.inside(at, i) })
+                    }
                 }
-                let i = c.first_without_grids()?;
-                try_list(i).map(|value| Picked::List { index: i, value, outside: !c.inside(at, i) })
             }
             Kind::Chains { chains, .. } if chains.is_empty() => Some(Picked::Ballpark),
             Kind::Chains { chains, ballpark } => {
                 let c = self.candidates(src, true).expect("chains");
                 // A single operation is used for every point, whatever its area, as PROJ does.
                 if chains.len() == 1 && ballpark.is_none() {
-                    return try_chain(0).map(|value| Picked::Chain { index: 0, value, outside: !c.inside(at, 0) });
+                    return try_chain(&chains[0], true).map(|value| Picked::Chain { chain: &chains[0], value, outside: !c.inside(at, 0) });
                 }
                 for i in c.tries(at) {
                     // The ballpark (more accurate than the chains between CRSs that differ by
                     // their prime meridians alone): no shift.
                     let Some(chain) = chains.get(i) else { return Some(Picked::Ballpark) };
-                    if let Some(value) = try_chain(i) {
-                        return Some(Picked::Chain { index: i, value, outside: !c.inside(at, i) });
+                    if let Some(value) = try_chain(chain, false) {
+                        return Some(Picked::Chain { chain, value, outside: !c.inside(at, i) });
                     }
                     // A grid the network did not give: PROJ stops on the network error.
                     if chain.legs.iter().any(|l| l.op.network_failed()) {
@@ -827,11 +823,13 @@ impl Route {
                     // The ballpark holds every point: no shift.
                     return Some(Picked::Ballpark);
                 }
-                if !fallback_without_grids {
-                    return None;
+                match fallback {
+                    WithoutGridsFallback::None => None,
+                    WithoutGridsFallback::First => {
+                        let i = c.first_without_grids()?;
+                        try_chain(&chains[i], false).map(|value| Picked::Chain { chain: &chains[i], value, outside: !c.inside(at, i) })
+                    }
                 }
-                let i = c.first_without_grids()?;
-                try_chain(i).map(|value| Picked::Chain { index: i, value, outside: !c.inside(at, i) })
             }
             Kind::Same | Kind::Hub => unreachable!("handled by caller"),
         }
@@ -848,21 +846,17 @@ impl Route {
         match &self.kind {
             Kind::Same => Vec::new(),
             Kind::List(_) | Kind::Chains { .. } => {
-                let single_chain = matches!(&self.kind, Kind::Chains { chains, ballpark } if chains.len() == 1 && ballpark.is_none());
                 match self.pick_candidate(
                     src,
                     &at,
-                    false,
-                    |i| {
-                        let Kind::List(list) = &self.kind else { unreachable!() };
-                        let op = list[i].op.as_ref();
+                    WithoutGridsFallback::None,
+                    |leg| {
+                        let op = leg.op.as_ref();
                         // A grid the network did not give, before or by this run, stops the point
                         // there, as in `apply_reporting`.
-                        (!op.available() || datum::run_op(op, p, list[i].reverse, false).is_some() || op.network_failed()).then(|| vec![op])
+                        (!op.available() || datum::run_op(op, p, leg.reverse, false).is_some() || op.network_failed()).then(|| vec![op])
                     },
-                    |i| {
-                        let Kind::Chains { chains, .. } = &self.kind else { unreachable!() };
-                        let chain = &chains[i];
+                    |chain, single_chain| {
                         let legs = || chain.legs.iter().map(|l| l.op.as_ref()).collect::<Vec<_>>();
                         if single_chain
                             || chain.legs.iter().any(|l| !l.op.available())

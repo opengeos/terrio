@@ -3055,11 +3055,20 @@ mod memo_tests {
         let s = SpatialRef { proj4: Some("+proj=longlat +datum=WGS84   ".into()), ..Default::default() };
         assert!((0..50).any(|_| {
             forget_definitions();
+            let before = grid::epoch();
             ON_BUILD.with(|cell| cell.set(Some(|| crate::register_grid("terrio-memo-test-epoch-race.gsb", vec![0; 16]))));
             let discarded = Def::shared(&s).unwrap();
-            let epoch = grid::epoch();
+            let after_build = grid::epoch();
+            if after_build != (before.0, before.1 + 1) {
+                return false;
+            }
+            let stored_stale = {
+                let m = memo().lock().unwrap_or_else(PoisonError::into_inner);
+                m.defs.values().flatten().any(|(k, _)| k == &s)
+            };
+            assert!(!stored_stale, "stale definition built across an epoch change was memoized");
             let kept = Def::shared(&s).unwrap();
-            !Arc::ptr_eq(&discarded, &kept) && Arc::ptr_eq(&kept, &Def::shared(&s).unwrap()) && epoch == grid::epoch()
+            !Arc::ptr_eq(&discarded, &kept) && Arc::ptr_eq(&kept, &Def::shared(&s).unwrap()) && grid::epoch() == after_build
         }));
         forget_definitions();
     }

@@ -241,7 +241,8 @@ mod tests {
     use super::*;
     use serde_json::{Map, json};
 
-    /// Mirrors `scripts/gen_projjson_corpus.py::strip` to verify both filter rules agree.
+    /// Rust copy of `scripts/gen_projjson_corpus.py::strip`, used to check that its filter rules
+    /// agree with `flatten`.
     fn strip(value: &Value, field: &str) -> Value {
         match value {
             Value::Object(o) => {
@@ -291,7 +292,7 @@ mod tests {
     }
 
     #[test]
-    fn strip_and_flatten_agree_on_left_out_fields() {
+    fn rust_strip_copy_and_flatten_agree_on_left_out_fields() {
         let raw = json!({
             "$schema": "https://proj.org/schemas/v0.7/projjson.schema.json",
             "type": "ProjectedCRS",
