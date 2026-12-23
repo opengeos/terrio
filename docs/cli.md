@@ -3431,7 +3431,9 @@ terrio singlepart countries.gpkg parts.gpkg --layer countries
 terrio vertices roads.gpkg nodes.gpkg
 ```
 
-All three preserve the input attributes and CRS. `centroid` (alias `centroids`) computes a 2D,
+All three preserve the input attributes and CRS and stream batches of features when the input
+and output formats allow it, as `convert` does. `MultiCurve` inputs to `singlepart`, as well as
+`--append` and `--overwrite`, process whole layers. `centroid` (alias `centroids`) computes a 2D,
 planar centroid: area-weighted for polygons with holes subtracted, length-weighted for lines,
 and equally weighted for points. Collections use the highest non-degenerate dimension. Empty
 and null geometries yield null centroids, retaining the feature. The calculation uses the input
@@ -3447,7 +3449,9 @@ are ring 0, while non-polygons have a null ring index. Parts follow recursive tr
 The repeated closing vertex of each polygon ring is included, including when the format reader
 omits it internally. Null and empty geometries yield no vertices. Field name collisions are
 resolved case-insensitively with `_2`, `_3`, etc.
-The result is held in memory, with a separate copy of the source attributes for each vertex.
+Each output point receives a copy of the source feature's attributes; when streamed to disk,
+batches of input features are expanded and written incrementally (all vertices of a single
+source feature are still emitted in one batch).
 
 Vector inputs accept repeated `--layer`/`-l`. These commands, `footprint` and `sample` accept
 `-f FORMAT`, `--nln NAME` (one output layer), `--append` and `--overwrite`. As with `convert`,
