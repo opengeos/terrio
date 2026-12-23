@@ -97,11 +97,11 @@ test_that("core operations match analytical terrio core results without system G
     ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4),
     crs = "EPSG:4326"
   )
-  zs <- tr_zonal_stats(z, r4, stats = c("count", "min", "max", "mean", "stddev"), fractional = TRUE)
+  zs <- as.data.frame(tr_zonal_stats(z, r4, stats = c("count", "min", "max", "mean", "stddev"), fractional = TRUE))
   # Covered cells: rows 1-2 (y in 2..4), cols 3-4 (x in 2..4) -> values 3, 4, 7, 8
-  expect_lte(abs(zs$count - 4), 1e-9)
-  expect_lte(abs(zs$min - 3), 1e-9)
-  expect_lte(abs(zs$max - 8), 1e-9)
-  expect_lte(abs(zs$mean - 5.5), 1e-9)
-  expect_lte(abs(zs$stddev - sqrt(mean((c(3, 4, 7, 8) - 5.5)^2))), 1e-9)
+  expect_lte(abs(zs$raster1_b1_count - 4), 1e-9)
+  expect_lte(abs(zs$raster1_b1_min - 3), 1e-9)
+  expect_lte(abs(zs$raster1_b1_max - 8), 1e-9)
+  expect_lte(abs(zs$raster1_b1_mean - 5.5), 1e-9)
+  expect_lte(abs(zs$raster1_b1_stddev - sqrt(mean((c(3, 4, 7, 8) - 5.5)^2))), 1e-9)
 })

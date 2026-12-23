@@ -7,6 +7,7 @@ The result is a vector data cube: a `geometry` dimension indexed by the zones' g
 
 from __future__ import annotations
 
+import contextlib
 import itertools
 import math
 import os
@@ -613,15 +614,16 @@ def _reduce(arrays, other, shape, fills, reducer, boxes, budget, weight=None) ->
         )
     ]
 
-    def read(vs: list, batch: tuple[int, int] | None, block: tuple) -> list:
-        """The block of each of `vs` in `batch`, then (with `weight`) the block's weights."""
-        rows, cols, _ = block
+    def lazy(k: int) -> list:
+        """A job's block of each of its variables, then (with `weight`) the block's weights."""
+        vs, batch, b = jobs[k]
+        rows, cols, _ = blocks[b]
         subs = [arrays[v] for v in vs]
         subs = [a if batch is None else a.isel({other[0]: slice(*batch)}) for a in subs]
         if weight is not None:
             subs.append(weight[0])
         if boxes is None:
-            return [np.asarray(s[..., rows, cols].data) for s in subs]
+            return [s[..., rows, cols].data for s in subs]
         import dask.array
 
         parts = _parts(boxes, rows, arrays[0].chunks[-2:])
@@ -645,8 +647,46 @@ def _reduce(arrays, other, shape, fills, reducer, boxes, budget, weight=None) ->
                 )
                 for s in subs
             ]
+        return arrays_read
+
+    planned: dict[int, list] = {}  # what `_plan_reads` gave for the active jobs
+    plan_owner = object()
+    lazies: dict[int, list] = {}
+    # Many files are fetched at once: not when the caller limits the threads.
+    limit = _terrio._scoped_thread_limit()
+    limited = limit is not None or _terrio.max_threads() is not None
+
+    def plan(k: int, lazy_arrays: list) -> None:
+        """Has the remote files that these arrays read fetched ahead, if any."""
+        from terrio.xarray._stac import _plan_reads
+
+        # It rests on how dask orders a graph. Failing that, the reads are only slower.
+        with contextlib.suppress(Exception):
+            keys = _plan_reads(lazy_arrays, owner=(plan_owner, k))
+            if keys:
+                planned[k] = keys
+
+    def read(k: int) -> list:
+        """The pixels of a job; the remote files of the next one are fetched meanwhile."""
+        now = lazies.pop(k) if k in lazies else lazy(k)
+        if boxes is None:
+            return [np.asarray(a) for a in now]
+        import dask
+
+        if "terrio.xarray._stac" in sys.modules and not limited:  # else no cube is remote
+            if k == 0:
+                plan(0, now)
+            if k + 1 < len(jobs):
+                lazies[k + 1] = lazy(k + 1)
+                plan(k + 1, lazies[k + 1])
         # One computation: shared inputs computed once.
-        return [np.asarray(a) for a in dask.compute(*arrays_read)]
+        result = [np.asarray(a) for a in dask.compute(*now)]
+        done = planned.pop(k, None)
+        if done:
+            from terrio.xarray._stac import _AHEAD
+
+            _AHEAD.forget(done, owner=(plan_owner, k))
+        return result
 
     def put(start: int, streams: list) -> None:
         for v, idx, stream in streams:
@@ -667,15 +707,34 @@ def _reduce(arrays, other, shape, fills, reducer, boxes, budget, weight=None) ->
     weight_nodata = None if weight is None else weight[1]
     if not jobs:  # an empty first dim
         return outs
-    with ThreadPoolExecutor() as pool, ThreadPoolExecutor(1) as reader:
-        future = reader.submit(read, *jobs[0][:2], blocks[0])
+
+    def follow_limit() -> None:
+        """Has the reader's thread read under the limit of the calling one."""
+        if limit is not None:
+            _terrio._enter_thread_limit(limit)
+
+    def forget() -> None:
+        if planned:
+            from terrio.xarray._stac import _AHEAD
+
+            for k, keys in list(planned.items()):
+                _AHEAD.forget(keys, owner=(plan_owner, k))
+            planned.clear()
+
+    with (
+        contextlib.ExitStack() as after,
+        ThreadPoolExecutor() as pool,
+        ThreadPoolExecutor(1, initializer=follow_limit) as reader,
+    ):
+        after.callback(forget)  # what a computation that failed left
+        future = reader.submit(read, 0)
         for k, (vs, batch, b) in enumerate(jobs):
             values = future.result()
             weights = values.pop() if weight is not None else None
             data = dict(zip(vs, values, strict=True))
             following = jobs[k + 1] if k + 1 < len(jobs) else None
             if following and ahead:
-                future = reader.submit(read, *following[:2], blocks[following[2]])
+                future = reader.submit(read, k + 1)
             if b == 0:
                 streams = [
                     (v, idx, reducer.stream(fills[v]))
@@ -703,5 +762,5 @@ def _reduce(arrays, other, shape, fills, reducer, boxes, budget, weight=None) ->
             del values
             if following and not ahead:
                 del future  # its result is the block just reduced
-                future = reader.submit(read, *following[:2], blocks[following[2]])
+                future = reader.submit(read, k + 1)
     return outs

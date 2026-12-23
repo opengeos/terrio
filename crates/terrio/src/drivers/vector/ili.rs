@@ -139,6 +139,8 @@ pub(crate) struct Association {
     pub extends: Option<String>,
     pub roles: Vec<Role>,
     pub attributes: Vec<Attribute>,
+    /// How many classes the topic had written before it, which places it among them.
+    pub after: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -148,6 +150,12 @@ pub(crate) struct Role {
     pub targets: Vec<String>,
     /// The most objects a role admits; `None` is unbounded.
     pub max: Option<u32>,
+    /// The fewest objects a role admits.
+    pub min: u32,
+    /// `(ORDERED)`: the objects of the role keep an order.
+    pub ordered: bool,
+    /// `(EXTERNAL)`: the role may point to a class of another topic.
+    pub external: bool,
     /// The cardinality is written; an extension that does not write it keeps the inherited one (manual 2.7.3).
     pub stated: bool,
 }
@@ -802,6 +810,8 @@ impl Parser {
         self.expect_kw("VERSION")?;
         self.string()?;
         if self.eat_kw("TRANSLATION") {
+            // `ili2gpkg` also writes the model that it translates.
+            self.unmapped = self.unmapped.or(Some("TRANSLATION OF"));
             self.expect_kw("OF")?;
             self.ident()?;
             if self.eat_sym("[") {
@@ -1005,7 +1015,11 @@ impl Parser {
                     }
                     "DEPENDS" => self.skip_statement()?,
                     "STRUCTURE" | "CLASS" => topic.classes.push(self.class()?),
-                    "ASSOCIATION" => topic.associations.push(self.association()?),
+                    "ASSOCIATION" => {
+                        let mut association = self.association()?;
+                        association.after = topic.classes.len();
+                        topic.associations.push(association);
+                    }
                     _ => self.definition(&mut topic.domains)?,
                 },
                 Some(_) => return self.fail("unexpected token in a topic"),
@@ -1222,7 +1236,8 @@ impl Parser {
     fn role(&mut self) -> Res<Role> {
         self.reads();
         let name = self.name()?;
-        self.properties(&["ABSTRACT", "EXTENDED", "FINAL", "HIDING", "ORDERED", "EXTERNAL"])?;
+        let properties = self.properties(&["ABSTRACT", "EXTENDED", "FINAL", "HIDING", "ORDERED", "EXTERNAL"])?;
+        let (ordered, external) = (properties.iter().any(|p| p == "ORDERED"), properties.iter().any(|p| p == "EXTERNAL"));
         let composition = self.is_sym("-<#>");
         if !(self.eat_sym("--") || self.eat_sym("-<>") || self.eat_sym("-<#>")) {
             return self.fail("expected a role (`--`, `-<>` or `-<#>`)");
@@ -1230,12 +1245,14 @@ impl Parser {
         // Manual 2.7.3: `{*}` is `{0..*}`; without cardinality `{0..*}`, and `{0..1}` for a
         // composition.
         let mut max = if composition { Some(1) } else { None };
+        let mut min = 0;
         let stated = self.is_sym("{");
         if self.eat_sym("{") {
             if self.eat_sym("*") {
                 max = None;
             } else {
                 let low = self.count()?;
+                min = low;
                 max = Some(low);
                 if self.eat_sym("..") {
                     max = if self.eat_sym("*") { None } else { Some(self.count()?) };
@@ -1270,7 +1287,7 @@ impl Parser {
         } else {
             self.expect_sym(";")?;
         }
-        Ok(Role { name, targets, max, stated })
+        Ok(Role { name, targets, max, min, ordered, external, stated })
     }
 
     fn count(&mut self) -> Res<u32> {
@@ -2270,6 +2287,9 @@ impl Catalog {
                         let restated = Role {
                             targets: if role.targets.is_empty() { base.targets.clone() } else { role.targets.clone() },
                             max: if role.stated { role.max } else { base.max },
+                            min: if role.stated { role.min } else { base.min },
+                            ordered: role.ordered || base.ordered,
+                            external: role.external || base.external,
                             ..role.clone()
                         };
                         let at_scope = if role.targets.is_empty() { *base_scope } else { scope };

@@ -4,9 +4,13 @@
 //! How `ili2gpkg` 5.3.1 maps a class hierarchy with its default strategy (`smart1`), deduced from
 //! its output: an abstract class has no table (`subClass`); a class with no base class, or with an
 //! abstract one, has a table of its own (`newClass`); a class with a concrete base class has none
-//! (`superClass`) and its attributes are columns of the table of the `newClass` above it.
+//! (`superClass`) and its attributes are columns of the table of the `newClass` above it. An abstract
+//! class that a role of an association points to has a table too, so the roles can refer to it: it is a
+//! `newClass` and the classes under it are `superClass`. A structure follows the same rules, and an attribute that has it as its
+//! type does not make it referenced.
 
 use super::{Result, unsupported};
+use crate::Error;
 use crate::drivers::vector::ili::Topic;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -40,12 +44,13 @@ pub(super) struct Group {
 }
 
 impl Plan {
-    pub(super) fn of(topic: &Topic, model: &str) -> Result<Plan> {
+    /// `referenced[i]` tells whether a role of an association points to the class `i` of the topic.
+    pub(super) fn of(topic: &Topic, model: &str, referenced: &[bool]) -> Result<Plan> {
         let classes = &topic.classes;
         let mut parents = Vec::new();
         for class in classes {
-            if class.is_structure || class.extended || class.has_oid {
-                return Err(unsupported(format_args!("structures, EXTENDED classes and OID AS ({})", class.name)));
+            if class.extended || class.has_oid {
+                return Err(unsupported(format_args!("EXTENDED classes and OID AS ({})", class.name)));
             }
             let parent = match &class.extends {
                 None => None,
@@ -56,7 +61,12 @@ impl Plan {
                         .find_map(|p| base.strip_prefix(p.as_str()))
                         .unwrap_or(base);
                     let found = classes.iter().position(|c| c.name == name);
-                    Some(found.ok_or_else(|| unsupported(format_args!("a base class outside its topic ({base})")))?)
+                    let found = found.ok_or_else(|| unsupported(format_args!("a base class outside its topic ({base})")))?;
+                    if classes[found].is_structure != class.is_structure {
+                        let (of, kind) = if class.is_structure { ("structure", "class") } else { ("class", "structure") };
+                        return Err(Error::InvalidData(format!("INTERLIS model: the {of} {} extends the {kind} {base}", class.name)));
+                    }
+                    Some(found)
                 }
             };
             parents.push(parent);
@@ -82,16 +92,24 @@ impl Plan {
                 _ if class.is_abstract && concrete_above => {
                     return Err(unsupported(format_args!("an abstract class that extends a concrete one ({})", class.name)));
                 }
+                // Not compared with `ili2gpkg`: a class that gets a table under an abstract class that has one.
+                Some(p) if class.is_abstract && classes[p].is_abstract && referenced[p] => {
+                    return Err(unsupported(format_args!(
+                        "an abstract class under an abstract class that an association points to ({})",
+                        class.name
+                    )));
+                }
+                _ if class.is_abstract && referenced[i] => Kind::New,
                 _ if class.is_abstract => Kind::Sub,
                 None => Kind::New,
-                Some(p) if classes[p].is_abstract => Kind::New,
+                Some(p) if classes[p].is_abstract && !referenced[p] => Kind::New,
                 Some(_) => Kind::Super,
             });
         }
         let plan = Plan { kinds, parents };
         // `ili2c` refuses an abstract class that nothing concrete extends, in a topic that is not abstract.
-        for (i, class) in classes.iter().enumerate().filter(|(i, _)| plan.kinds[*i] == Kind::Sub) {
-            if !(0..classes.len()).any(|j| plan.kinds[j] != Kind::Sub && plan.descends(j, i)) {
+        for (i, class) in classes.iter().enumerate().filter(|(_, c)| c.is_abstract) {
+            if !(0..classes.len()).any(|j| !classes[j].is_abstract && plan.descends(j, i)) {
                 return Err(unsupported(format_args!("an abstract class that no concrete class extends ({})", class.name)));
             }
         }
@@ -106,11 +124,27 @@ impl Plan {
         Group { abstracts, merged }
     }
 
+    /// The table that holds the objects of `class`, given the names of the tables of the classes of the topic.
+    pub(super) fn table_of(&self, class: usize, tables: &[String]) -> String {
+        tables[self.root_of(class)].clone()
+    }
+
     fn root_of(&self, mut class: usize) -> usize {
         while self.kinds[class] == Kind::Super {
             class = self.parents[class].expect("a class that has a concrete base class");
         }
         class
+    }
+
+    /// The tables that hold the objects of `class`: its own, or those of the classes under it when it has none.
+    pub(super) fn tables_holding(&self, class: usize) -> Vec<usize> {
+        (0..self.kinds.len())
+            .filter(|&j| self.kinds[j] == Kind::New)
+            .filter(|&j| {
+                let group = self.group(j);
+                j == class || group.abstracts.contains(&class) || group.merged.contains(&class)
+            })
+            .collect()
     }
 
     /// Whether `class` is `ancestor` or has it above.

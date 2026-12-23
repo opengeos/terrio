@@ -81,7 +81,7 @@ test_that("bit64::integer64 vector attributes round-trip losslessly across forma
     ext = c(xmin = 0, ymin = 0, xmax = 6, ymax = 1),
     crs = "EPSG:4326"
   )
-  zs <- tr_zonal_stats(v, r, stats = "mean", bind = TRUE)
+  zs <- as.data.frame(tr_zonal_stats(v, r, stats = "mean"))
   expect_s3_class(zs$id64, "integer64")
   expect_identical(as.character(zs$id64), vals_str)
 
@@ -122,7 +122,7 @@ test_that("64-bit integers fall back losslessly to character when disabled or co
     ext = c(xmin = 0, ymin = 0, xmax = 1, ymax = 1),
     crs = "EPSG:4326"
   )
-  zs <- tr_zonal_stats(v_poly, r, stats = "mean", bind = TRUE)
+  zs <- as.data.frame(tr_zonal_stats(v_poly, r, stats = "mean"))
   expect_identical(zs$id64, "9007199254740993")
   options(old_opt)
 
@@ -140,7 +140,7 @@ test_that("64-bit integers fall back losslessly to character when disabled or co
     as.data.frame(v_min)$big_id,
     c("9007199254740993", "-9223372036854775808")
   )
-  zs_min <- tr_zonal_stats(v_min, r, stats = "mean", bind = TRUE)
+  zs_min <- as.data.frame(tr_zonal_stats(v_min, r, stats = "mean"))
   expect_identical(
     zs_min$big_id,
     c("9007199254740993", "-9223372036854775808")

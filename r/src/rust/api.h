@@ -4,7 +4,7 @@ SEXP savvy_tr_clear_path_specific_options_impl__ffi(SEXP c_arg__prefix, SEXP c_a
 SEXP savvy_tr_contour_impl__ffi(SEXP c_arg__r, SEXP c_arg__band, SEXP c_arg__interval, SEXP c_arg__offset, SEXP c_arg__exp_base, SEXP c_arg__levels, SEXP c_arg__nodata, SEXP c_arg__ignore_nodata, SEXP c_arg__with_z, SEXP c_arg__field_name, SEXP c_arg__polygons, SEXP c_arg__min_field_name, SEXP c_arg__max_field_name, SEXP c_arg__layer_name);
 SEXP savvy_tr_crop_bbox_impl__ffi(SEXP c_arg__r, SEXP c_arg__ext, SEXP c_arg__snap);
 SEXP savvy_tr_crop_vect_impl__ffi(SEXP c_arg__r, SEXP c_arg__v, SEXP c_arg__snap);
-SEXP savvy_tr_dem_impl__ffi(SEXP c_arg__r, SEXP c_arg__mode, SEXP c_arg__band, SEXP c_arg__z_factor, SEXP c_arg__scale, SEXP c_arg__has_scale, SEXP c_arg__azimuth, SEXP c_arg__altitude, SEXP c_arg__alg, SEXP c_arg__shading, SEXP c_arg__slope_percent, SEXP c_arg__compute_edges);
+SEXP savvy_tr_dem_impl__ffi(SEXP c_arg__r, SEXP c_arg__processing, SEXP c_arg__dst, SEXP c_arg__color_file, SEXP c_arg__band, SEXP c_arg__z, SEXP c_arg__scale, SEXP c_arg__xscale, SEXP c_arg__yscale, SEXP c_arg__azimuth, SEXP c_arg__altitude, SEXP c_arg__combined, SEXP c_arg__multidirectional, SEXP c_arg__igor, SEXP c_arg__alg, SEXP c_arg__percent, SEXP c_arg__trigonometric, SEXP c_arg__zero_for_flat, SEXP c_arg__compute_edges, SEXP c_arg__alpha, SEXP c_arg__exact_color_entry, SEXP c_arg__nearest_color_entry, SEXP c_arg__format, SEXP c_arg__compress, SEXP c_arg__tile_size, SEXP c_arg__bigtiff, SEXP c_arg__co_keys, SEXP c_arg__co_vals, SEXP c_arg__kernel_version, SEXP c_arg__max_memory_mib);
 SEXP savvy_tr_drivers_impl__ffi(SEXP c_arg__available_only);
 SEXP savvy_tr_get_path_specific_option_impl__ffi(SEXP c_arg__path, SEXP c_arg__key);
 SEXP savvy_tr_info_path_impl__ffi(SEXP c_arg__path, SEXP c_arg__stats);
@@ -28,9 +28,7 @@ SEXP savvy_tr_vect_from_arrow_stream_impl__ffi(SEXP c_arg__stream_xptr, SEXP c_a
 SEXP savvy_tr_vect_to_arrow_ipc_impl__ffi(SEXP c_arg__v, SEXP c_arg__geometry_encoding, SEXP c_arg__coordinates, SEXP c_arg__geometry_column, SEXP c_arg__fid_column);
 SEXP savvy_tr_vect_to_arrow_stream_impl__ffi(SEXP c_arg__v, SEXP c_arg__stream_xptr, SEXP c_arg__geometry_encoding, SEXP c_arg__coordinates, SEXP c_arg__geometry_column, SEXP c_arg__fid_column);
 SEXP savvy_tr_version_impl__ffi(void);
-SEXP savvy_tr_warp_impl__ffi(SEXP c_arg__r, SEXP c_arg__dst_crs, SEXP c_arg__src_crs, SEXP c_arg__res, SEXP c_arg__extent, SEXP c_arg__size, SEXP c_arg__resampling, SEXP c_arg__target_aligned_pixels, SEXP c_arg__crop_to_cutline, SEXP c_arg__cutline);
-SEXP savvy_tr_zonal_impl__ffi(SEXP c_arg__r, SEXP c_arg__zones, SEXP c_arg__stats, SEXP c_arg__fractional, SEXP c_arg__all_touched, SEXP c_arg__use_bit64);
-SEXP savvy_tr_zonal_weighted_impl__ffi(SEXP c_arg__r, SEXP c_arg__zones, SEXP c_arg__weights, SEXP c_arg__stats, SEXP c_arg__fractional, SEXP c_arg__all_touched, SEXP c_arg__use_bit64);
+SEXP savvy_tr_warp_impl__ffi(SEXP c_arg__r, SEXP c_arg__dst_crs, SEXP c_arg__src_crs, SEXP c_arg__res, SEXP c_arg__extent, SEXP c_arg__size, SEXP c_arg__ext_crs, SEXP c_arg__resampling, SEXP c_arg__target_aligned_pixels, SEXP c_arg__crop_to_cutline, SEXP c_arg__cutline_all_touched, SEXP c_arg__src_nodata, SEXP c_arg__dst_nodata, SEXP c_arg__src_alpha, SEXP c_arg__dst_alpha, SEXP c_arg__datatype, SEXP c_arg__error_threshold, SEXP c_arg__overview, SEXP c_arg__kernel_version, SEXP c_arg__grid_invariant, SEXP c_arg__to_keys, SEXP c_arg__to_vals, SEXP c_arg__wo_keys, SEXP c_arg__wo_vals, SEXP c_arg__dst, SEXP c_arg__format, SEXP c_arg__compress, SEXP c_arg__tile_size, SEXP c_arg__bigtiff, SEXP c_arg__co_keys, SEXP c_arg__co_vals, SEXP c_arg__cutline, SEXP c_arg__init);
 
 // methods and associated functions for TrMdim
 SEXP savvy_TrMdim_array__ffi(SEXP self__, SEXP c_arg__name);
@@ -108,3 +106,8 @@ SEXP savvy_TrVect_with_crs__ffi(SEXP self__, SEXP c_arg__crs);
 SEXP savvy_TrVect_wkb_list__ffi(SEXP self__);
 SEXP savvy_TrVect_wkt_vec__ffi(SEXP self__);
 SEXP savvy_TrVect_write_path__ffi(SEXP self__, SEXP c_arg__path, SEXP c_arg__driver, SEXP c_arg__co_keys, SEXP c_arg__co_vals, SEXP c_arg__all_layers);
+
+// methods and associated functions for TrZonalPlan
+SEXP savvy_TrZonalPlan_add__ffi(SEXP self__, SEXP c_arg__r, SEXP c_arg__bands, SEXP c_arg__prefix);
+SEXP savvy_TrZonalPlan_new__ffi(void);
+SEXP savvy_TrZonalPlan_run__ffi(SEXP self__, SEXP c_arg__zones, SEXP c_arg__layer, SEXP c_arg__stats, SEXP c_arg__all_touched, SEXP c_arg__dst_crs, SEXP c_arg__decimal_places, SEXP c_arg__fractional, SEXP c_arg__weight_band, SEXP c_arg__weights);

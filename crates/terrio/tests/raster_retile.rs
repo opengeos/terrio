@@ -140,22 +140,53 @@ fn invalid_plans_and_resume_preserve_existing_files() {
     assert_eq!(std::fs::read(protected).unwrap(), b"keep bytes");
 }
 
+struct Metadata(RasterDataset);
+impl terrio::ops::warp::WarpSource for Metadata {
+    fn info(&mut self) -> terrio::Result<terrio::ops::warp::WarpSourceInfo> {
+        Ok(terrio::ops::warp::WarpSourceInfo { raster: self.0.clone(), overviews: Vec::new() })
+    }
+    fn read_window(&mut self, _: Window, _: &WindowOptions) -> terrio::Result<RasterDataset> {
+        panic!("unexpected pixel read")
+    }
+}
+
 #[test]
 fn planning_reads_only_metadata_and_zero_pyramid_dimensions_fail_early() {
-    struct Metadata(RasterDataset);
-    impl terrio::ops::warp::WarpSource for Metadata {
-        fn info(&mut self) -> terrio::Result<terrio::ops::warp::WarpSourceInfo> {
-            Ok(terrio::ops::warp::WarpSourceInfo { raster: self.0.clone(), overviews: Vec::new() })
-        }
-        fn read_window(&mut self, _: Window, _: &WindowOptions) -> terrio::Result<RasterDataset> {
-            panic!("plan read pixels")
-        }
-    }
     let mut source = Metadata(source(7, 5, 0., (0..35).collect()).header());
     let mut inputs = [RetileSource { name: "input.tif".into(), source: &mut source }];
     assert_eq!(re::plan(&mut inputs, &RetileOptions { tile_size: [3, 3], levels: 1, ..Default::default() }).unwrap().planned, 7);
     assert!(re::plan(&mut inputs, &RetileOptions { levels: 3, ..Default::default() }).is_err());
     assert!(re::plan(&mut inputs, &RetileOptions { prefix: Some("../escape".into()), ..Default::default() }).is_err());
+}
+
+#[test]
+fn rotated_and_south_up_inputs_are_rejected_before_output_planning() {
+    let north_up = source(4, 4, 0., vec![7; 16]).header();
+    for transform in [[0., 1., 0.25, 4., 0.15, -1.], [0., 1., 0., 0., 0., 1.]] {
+        let mut header = north_up.clone();
+        header.set_geo_transform(transform);
+        let mut input = Metadata(header);
+        let mut inputs = [RetileSource { name: "invalid.tif".into(), source: &mut input }];
+        let options = RetileOptions { source_srs: Some("EPSG:3857".into()), ..Default::default() };
+        let error = re::plan(&mut inputs, &options).unwrap_err();
+        assert_eq!(error.to_string(), "retile requires nonempty, north-up affine, non-complex inputs");
+
+        let mut sink = Collect::default();
+        let error = re::generate(&mut inputs, &options, &mut sink).unwrap_err();
+        assert_eq!(error.to_string(), "retile requires nonempty, north-up affine, non-complex inputs");
+        assert!(sink.0.is_empty());
+    }
+
+    let mut first = Metadata(north_up.clone());
+    let mut rotated = north_up;
+    rotated.set_geo_transform([0., 1., 0.25, 4., 0.15, -1.]);
+    let mut second = Metadata(rotated);
+    let mut inputs =
+        [RetileSource { name: "valid.tif".into(), source: &mut first }, RetileSource { name: "rotated.tif".into(), source: &mut second }];
+    let mut sink = Collect::default();
+    let error = re::generate(&mut inputs, &RetileOptions::default(), &mut sink).unwrap_err();
+    assert_eq!(error.to_string(), "retile requires nonempty, north-up affine, non-complex inputs");
+    assert!(sink.0.is_empty());
 }
 
 #[test]
@@ -263,15 +294,6 @@ fn shapefile_index_field_names_must_fit_without_truncation() {
 
 #[test]
 fn oversized_csv_fails_during_planning_before_pixels_or_output() {
-    struct Metadata(RasterDataset);
-    impl terrio::ops::warp::WarpSource for Metadata {
-        fn info(&mut self) -> terrio::Result<terrio::ops::warp::WarpSourceInfo> {
-            Ok(terrio::ops::warp::WarpSourceInfo { raster: self.0.clone(), overviews: vec![] })
-        }
-        fn read_window(&mut self, _: Window, _: &WindowOptions) -> terrio::Result<RasterDataset> {
-            panic!("CSV budget must fail before reading pixels")
-        }
-    }
     let mut header = source(1, 1, -180., vec![1]).header();
     header.raster.cols = 316_000;
     header.raster.rows = 316_000;
@@ -288,15 +310,6 @@ fn oversized_csv_fails_during_planning_before_pixels_or_output() {
 
 #[test]
 fn direct_base_copy_budget_is_checked_before_output_directory_creation() {
-    struct Metadata(RasterDataset);
-    impl terrio::ops::warp::WarpSource for Metadata {
-        fn info(&mut self) -> terrio::Result<terrio::ops::warp::WarpSourceInfo> {
-            Ok(terrio::ops::warp::WarpSourceInfo { raster: self.0.clone(), overviews: vec![] })
-        }
-        fn read_window(&mut self, _: Window, _: &WindowOptions) -> terrio::Result<RasterDataset> {
-            panic!("oversized base window must fail before pixels are read")
-        }
-    }
     let mut header = source(1, 1, 0., vec![1]).header();
     header.raster.cols = 4096;
     header.raster.rows = 4096;

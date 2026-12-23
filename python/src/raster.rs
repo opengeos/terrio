@@ -875,13 +875,14 @@ impl PyRaster {
         })
     }
 
-    /// Fetches the bytes of a remote raster's window, which the next read of it decodes without
-    /// a request (as far as the raster's block cache holds them).
-    fn _prefetch_window(&mut self, py: Python<'_>, window: &Bound<'_, PyAny>) -> PyResult<()> {
+    /// Fetches the bytes of a window of a remote raster, or of one of its overviews, which the
+    /// next read of it decodes without a request (as far as the raster's block cache holds them).
+    #[pyo3(signature = (window, overview=None))]
+    fn _prefetch_window(&mut self, py: Python<'_>, window: &Bound<'_, PyAny>, overview: Option<usize>) -> PyResult<()> {
         let window = parse_window(window, "window")?;
-        let (width, height) = level_size(&self.inner, None)?;
+        let (width, height) = level_size(&self.inner, overview)?;
         let window = window.resolve_window(width, height).py()?;
-        let options = WindowOptions { bands: Vec::new(), overview: None };
+        let options = WindowOptions { bands: Vec::new(), overview };
         py.detach_result(|| self.inner.prefetch_window(window, &options)).py()
     }
 
