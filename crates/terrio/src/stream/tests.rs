@@ -3902,3 +3902,26 @@ fn fgb_direct_arrow_handles_zero_batch_bytes_and_io_error_prefix() {
     assert!(err.contains("simulated reset"), "{err}");
     assert!(stream.next_batch().unwrap().is_none());
 }
+
+#[cfg(feature = "parquet")]
+#[test]
+fn geoparquet_reopen_preserves_selected_fields_and_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sel.parquet").to_string_lossy().into_owned();
+    crate::write_vector(&[sample(20)], &path, &Default::default()).unwrap();
+
+    let reader = open_layers(&path, &Default::default(), 8).unwrap().remove(0).select_fields(&["name".into(), "i".into()], 8).unwrap();
+    let reopened = reader.reopen().unwrap().unwrap();
+    assert_eq!(reopened.layer().schema.len(), 2);
+
+    let profile = reader.profile(8, || unreachable!("ParquetSource::reopen should avoid fallback")).unwrap();
+    let original = reader.read_all().unwrap();
+    let again = reopened.read_all().unwrap();
+    assert_eq!(original.features.len(), 20);
+    assert_eq!(again.features.len(), 20);
+    for (a, b) in original.features.iter().zip(&again.features) {
+        assert_eq!(a.attributes.len(), 2);
+        assert_eq!(a.attributes, b.attributes);
+    }
+    assert_eq!(profile, LayerProfile::of(&original));
+}

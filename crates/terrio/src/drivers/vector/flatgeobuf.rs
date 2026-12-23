@@ -105,7 +105,7 @@ pub(crate) struct FgbHeader {
     /// The node size of the packed R-tree spatial index, 0 without one.
     index_node_size: u16,
     /// The extent `[min_x, min_y, max_x, max_y]`, when the header has it.
-    extent: Option<[f64; 4]>,
+    pub(crate) extent: Option<[f64; 4]>,
     /// The size of the spatial index following the header, in bytes.
     pub index_size: u64,
 }

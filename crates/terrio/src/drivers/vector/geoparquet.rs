@@ -871,6 +871,76 @@ impl ParquetStream {
         Ok(true)
     }
 
+    /// Planar bounds from `geo` metadata or Parquet geospatial statistics across all non-empty row
+    /// groups, when available and unfiltered.
+    pub(crate) fn stored_extent(&self) -> crate::stream::StoredExtent {
+        use crate::stream::StoredExtent;
+        // `self.fids` is set both by spatial selection and by `filter_attributes`.
+        if self.geometry_rect.is_some() || self.fids.is_some() || self.fid != 0 || self.drop_geometry {
+            return StoredExtent::Unknown;
+        }
+        if self.geom_index.is_none() || self.meta.file_metadata().num_rows() == 0 {
+            return StoredExtent::Empty;
+        }
+        let geo = effective_geo(&self.meta);
+        let primary = geo["primary_column"].as_str().unwrap_or("geometry");
+        let col = &geo["columns"][primary];
+        if col["edges"].as_str().is_some_and(|e| !e.eq_ignore_ascii_case("planar")) {
+            return StoredExtent::Unknown;
+        }
+        if let Some(arr) = col["bbox"].as_array() {
+            let bounds = match arr.as_slice() {
+                [x0, y0, x1, y1] => Some((x0.as_f64(), y0.as_f64(), x1.as_f64(), y1.as_f64())),
+                [x0, y0, _, x1, y1, _] => Some((x0.as_f64(), y0.as_f64(), x1.as_f64(), y1.as_f64())),
+                _ => None,
+            };
+            if let Some((Some(x0), Some(y0), Some(x1), Some(y1))) = bounds
+                && [x0, y0, x1, y1].iter().all(|v| v.is_finite())
+                && x0 <= x1
+                && y0 <= y1
+            {
+                return StoredExtent::Bounds((x0, y0, x1, y1));
+            }
+        }
+        let encoding = col["encoding"].as_str().unwrap_or("WKB");
+        if !encoding.eq_ignore_ascii_case("WKB") {
+            return StoredExtent::Unknown;
+        }
+        let descr = self.meta.file_metadata().schema_descr();
+        let mut geom_leaves = (0..descr.num_columns()).filter(|&i| descr.column(i).path().parts() == [primary]);
+        let (Some(geom_leaf), None) = (geom_leaves.next(), geom_leaves.next()) else {
+            return StoredExtent::Unknown;
+        };
+        let mut combined: Option<(f64, f64, f64, f64)> = None;
+        let mut saw_non_empty = false;
+        for rg in self.meta.row_groups() {
+            let num_rows = rg.num_rows();
+            if num_rows == 0 {
+                continue;
+            }
+            let col_meta = rg.column(geom_leaf);
+            if col_meta.statistics().and_then(|s| s.null_count_opt()) == Some(num_rows as u64) {
+                continue;
+            }
+            saw_non_empty = true;
+            let Some(bbox) = col_meta.geo_statistics().and_then(|g| g.bounding_box()) else {
+                return StoredExtent::Unknown;
+            };
+            let b = [bbox.get_xmin(), bbox.get_ymin(), bbox.get_xmax(), bbox.get_ymax()];
+            if !b.iter().all(|v| v.is_finite()) || b[0] > b[2] || b[1] > b[3] {
+                return StoredExtent::Unknown;
+            }
+            combined = Some(match combined {
+                None => (b[0], b[1], b[2], b[3]),
+                Some((ax0, ay0, ax1, ay1)) => (ax0.min(b[0]), ay0.min(b[1]), ax1.max(b[2]), ay1.max(b[3])),
+            });
+        }
+        if !saw_non_empty {
+            return StoredExtent::Empty;
+        }
+        combined.map_or(StoredExtent::Unknown, StoredExtent::Bounds)
+    }
+
     /// The layer with all its features.
     pub(crate) fn read_all(mut self) -> Result<Layer> {
         let mut layer = std::mem::replace(&mut self.layer, Layer::new(""));

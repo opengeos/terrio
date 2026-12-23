@@ -1074,3 +1074,37 @@ fn streamed_singlepart_and_vertices_match_whole_layer_across_chunks() {
     ok(&["singlepart", "mc.gpkg", "mc_out.gpkg"], d);
     assert_eq!(first(&d.join("mc_out.gpkg")).geom_type, Some(terrio::GeometryType::CircularString));
 }
+
+#[test]
+fn rasterize_cli_streams_and_matches_like_and_background() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+
+    let mut l1 = terrio::Layer::new("first");
+    l1.schema.add_field(terrio::FieldDef::new("v", terrio::FieldType::Integer));
+    l1.push(terrio::Feature {
+        fid: 1,
+        geometry: Some(terrio::Geometry::line_string(vec![terrio::vector::Coord::xy(0.5, 0.5), terrio::vector::Coord::xy(3.5, 3.5)])),
+        attributes: vec![terrio::FieldValue::Integer(7)],
+    });
+    let mut l2 = terrio::Layer::new("second");
+    l2.push(terrio::Feature { fid: 1, geometry: Some(terrio::Geometry::point(1.5, 1.5)), attributes: vec![] });
+    terrio::write_vector(&[l1.clone()], d.join("one.geojson").to_str().unwrap(), &Default::default()).unwrap();
+    terrio::write_vector(&[l1, l2], d.join("two.gpkg").to_str().unwrap(), &Default::default()).unwrap();
+
+    // Multi-layer dataset without --layer or --sql reports the layer selection error.
+    let err = run(&["rasterize", "two.gpkg", "err.tif", "--burn", "1", "--ts", "4", "4"], d);
+    assert!(!err.status.success());
+    let stderr = String::from_utf8_lossy(&err.stderr);
+    assert!(stderr.contains("the dataset has 2 layers: choose with --layer or --sql"), "{stderr}");
+
+    ok(&["rasterize", "two.gpkg", "base.tif", "-l", "first", "-a", "v", "--ts", "4", "4", "--te", "0", "0", "4", "4"], d);
+    ok(&["rasterize", "one.geojson", "like.tif", "--like", "base.tif", "--burn", "3"], d);
+    ok(&["rasterize", "two.gpkg", "bg.tif", "-l", "second", "--background", "base.tif", "--burn", "10", "--add"], d);
+
+    let base = terrio::open_raster(d.join("base.tif").to_str().unwrap()).unwrap();
+    let like = terrio::open_raster(d.join("like.tif").to_str().unwrap()).unwrap();
+    let bg = terrio::open_raster(d.join("bg.tif").to_str().unwrap()).unwrap();
+    assert_eq!(like.geo_transform(), base.geo_transform());
+    assert_eq!(bg.raster.band_to_vec_f64(0)[9], base.raster.band_to_vec_f64(0)[9] + 10.0);
+}
