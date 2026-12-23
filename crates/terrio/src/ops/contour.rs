@@ -215,9 +215,10 @@ pub fn contour_lazy(src: &mut crate::LazyRaster, options: &ContourOptions) -> Re
 /// GeoParquet file may be split elsewhere). GeoPackage,
 /// FlatGeobuf, GeoJSON, GeoJSON text sequence, CSV, Shapefile and GeoParquet outputs are written
 /// this way. The layer is built whole first for other formats, for options that need every feature
-/// (`sort_by_bbox`, `preserve_fid`), when `path` is the raster's own file, and when a failure
-/// partway would lose what is already at `path` (an existing Shapefile, a hard-linked file). An
-/// existing file is replaced once the new one is complete.
+/// (`sort_by_bbox`, `preserve_fid`), when `path` is the raster's own file or the raster cannot list
+/// its input files (such as a tile archive), and when a failure partway would lose what is already
+/// at `path` (an existing Shapefile, a hard-linked file). An existing file is replaced once the new
+/// one is complete.
 ///
 /// ```no_run
 /// use terrio::ops::contour::{contour_to_path, ContourOptions};
