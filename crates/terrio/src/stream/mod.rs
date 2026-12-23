@@ -517,7 +517,7 @@ impl FeatureReader {
     ///
     /// If features have already been read from the stream, or reopening/reading fails.
     pub fn extent(&self, batch: usize) -> Result<Option<(f64, f64, f64, f64)>> {
-        if !self.buffer.is_empty() || self.done {
+        if self.started || !self.buffer.is_empty() || self.done {
             return Err(Error::InvalidArgument("cannot compute extent of a partially read stream".into()));
         }
         match self.source.stored_extent()? {
@@ -635,6 +635,7 @@ impl FeatureReader {
             n += 1;
         }
         self.buffered -= size;
+        self.started = true;
         let mut chunk = schema_of(&self.layer);
         chunk.features = self.buffer.drain(..n).map(|(f, _)| f).collect();
         Ok(Some(chunk))
@@ -686,6 +687,7 @@ impl Iterator for FeatureReader {
         }
         let (f, size) = self.buffer.pop_front()?;
         self.buffered -= size;
+        self.started = true;
         Some(Ok(f))
     }
 }
@@ -1705,6 +1707,9 @@ fn shapefile_source(files: ShpFiles, options: &crate::VectorOpenOptions, batch: 
     let dbf_count = dbf.as_ref().map(|(_, _, c)| *c);
     let extent = if shp_len <= 100 || shape_type == 0 || dbf_count == Some(0) {
         StoredExtent::Empty
+    } else if dbf.is_some() {
+        // Shapefile headers can include geometries whose DBF records are marked deleted ('*').
+        StoredExtent::Unknown
     } else {
         let b = |i: usize| f64::from_le_bytes(head[36 + 8 * i..44 + 8 * i].try_into().expect("8 bytes of a 100-byte header"));
         let (x0, y0, x1, y1) = (b(0), b(1), b(2), b(3));
@@ -1750,6 +1755,7 @@ fn remote_shapefile(path: &str, options: &VectorOpenOptions, batch: usize) -> Re
     let Some(remote) = crate::drivers::vector::shapefile_remote::streamed(path)? else { return Ok(None) };
     let layer = shapefile::header_layer(&remote.head, &remote.name)?;
     let prj = remote.prj.and_then(|bytes| shapefile::decode_prj(bytes, &format!("{}.prj", remote.name)));
+    let (path_owned, opts_owned) = (path.to_string(), options.clone());
     let files = ShpFiles {
         head: remote.head,
         layer,
@@ -1759,7 +1765,11 @@ fn remote_shapefile(path: &str, options: &VectorOpenOptions, batch: usize) -> Re
         shp_len: remote.shp_len,
         dbf: Some((Box::new(remote.dbf), remote.dbf_len)),
         candidates: None,
-        reopen: None,
+        reopen: Some(std::sync::Arc::new(move || {
+            remote_shapefile(&path_owned, &opts_owned, batch)?
+                .map(|r| r.source)
+                .ok_or_else(|| Error::InvalidData("remote shapefile source is no longer available".into()))
+        })),
     };
     let (layer, source) = shapefile_source(files, options, batch.max(1))?;
     let shown = path.trim().split(['?', '#']).next().unwrap_or(path);
@@ -2412,18 +2422,15 @@ impl FeatureSource for GpkgSource {
         if count == Some(0) {
             return Ok(StoredExtent::Empty);
         }
-        // Matches GDAL's OGRGeoPackageTableLayer::IGetExtent and avoids a second pass over large
-        // GeoPackages when `gpkg_contents` records bounds.
-        if let Some((x0, y0, x1, y1)) = gpkg_read::stored_extent(&self.db, &self.def.layer.name)?
+        // Matches GDAL's OGRGeoPackageTableLayer::IGetExtent when `gpkg_ogr_contents` records a
+        // non-zero count alongside `gpkg_contents` bounds; tables without a count fall back to
+        // scanning so all-NULL geometry tables are handled identically to eager reads.
+        if count.is_some()
+            && let Some((x0, y0, x1, y1)) = gpkg_read::stored_extent(&self.db, &self.def.layer.name)?
             && x0 <= x1
             && y0 <= y1
         {
-            if count.is_some() {
-                return Ok(StoredExtent::Bounds((x0, y0, x1, y1)));
-            }
-            let (root, _) = self.db.table_root(&self.def.layer.name)?;
-            let has_rows = self.db.cursor(root).next_leaf(&self.db)?.is_some_and(|leaf| !leaf.is_empty());
-            return Ok(if has_rows { StoredExtent::Bounds((x0, y0, x1, y1)) } else { StoredExtent::Empty });
+            return Ok(StoredExtent::Bounds((x0, y0, x1, y1)));
         }
         Ok(StoredExtent::Unknown)
     }

@@ -901,7 +901,12 @@ impl ParquetStream {
                 return StoredExtent::Bounds((x0, y0, x1, y1));
             }
         }
-        let Some(geom) = self.geom_index else {
+        let encoding = col["encoding"].as_str().unwrap_or("WKB");
+        if !encoding.eq_ignore_ascii_case("WKB") {
+            return StoredExtent::Unknown;
+        }
+        let descr = self.meta.file_metadata().schema_descr();
+        let Some(geom_leaf) = (0..descr.num_columns()).find(|&i| descr.column(i).path().parts() == [primary]) else {
             return StoredExtent::Unknown;
         };
         let mut combined: Option<(f64, f64, f64, f64)> = None;
@@ -911,7 +916,7 @@ impl ParquetStream {
             if num_rows == 0 {
                 continue;
             }
-            let col_meta = rg.column(geom);
+            let col_meta = rg.column(geom_leaf);
             if col_meta.statistics().and_then(|s| s.null_count_opt()) == Some(num_rows as u64) {
                 continue;
             }

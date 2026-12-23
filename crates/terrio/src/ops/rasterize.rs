@@ -202,18 +202,21 @@ pub fn rasterize_on(background: &RasterDataset, layers: &[Layer], options: &Rast
 }
 
 /// Burns geometries in place into an existing raster, with the same rules as [`rasterize_on`].
+///
+/// If an error occurs after earlier features have been drawn, `target` retains those partial pixel
+/// edits with `STATISTICS_*` metadata cleared and `NBITS` updated.
 pub fn rasterize_in_place(target: &mut RasterDataset, layers: &[Layer], options: &RasterizeOptions) -> Result<()> {
     validate_options(layers.len(), options)?;
     let mut options = options.clone();
     let (grid, bands, n, dtype) = validate_background_options(target, &mut options)?;
     validate_layers(layers, &options, &grid.crs)?;
-    crate::pixel::with_data!(&mut target.raster.data, samples => {
+    let res = crate::pixel::with_data!(&mut target.raster.data, samples => {
         let mut bufs: Vec<_> = samples.chunks_exact_mut(n).collect();
         debug_assert_eq!(bufs.len(), bands);
-        burn_into(layers, &options, &grid, dtype, &mut bufs)?;
+        burn_into(layers, &options, &grid, dtype, &mut bufs)
     });
     finalize_edited_raster(target, n);
-    Ok(())
+    res
 }
 
 /// Burns streamed vector geometries over a copy of an existing raster, matching [`rasterize_on`].
@@ -228,6 +231,9 @@ pub fn rasterize_stream_on(
 }
 
 /// Burns streamed vector geometries in place into an existing raster, matching [`rasterize_on`].
+///
+/// If an error occurs after earlier batches have been drawn, `target` retains those partial pixel
+/// edits with `STATISTICS_*` metadata cleared and `NBITS` updated.
 pub fn rasterize_stream_in_place(
     target: &mut RasterDataset,
     readers: &mut [crate::stream::FeatureReader],
@@ -237,13 +243,13 @@ pub fn rasterize_stream_in_place(
     let mut options = options.clone();
     let (grid, bands, n, dtype) = validate_background_options(target, &mut options)?;
     validate_readers(readers, &options, &grid.crs)?;
-    crate::pixel::with_data!(&mut target.raster.data, samples => {
+    let res = crate::pixel::with_data!(&mut target.raster.data, samples => {
         let mut bufs: Vec<_> = samples.chunks_exact_mut(n).collect();
         debug_assert_eq!(bufs.len(), bands);
-        burn_stream_into(readers, &options, &grid, dtype, &mut bufs)?;
+        burn_stream_into(readers, &options, &grid, dtype, &mut bufs)
     });
     finalize_edited_raster(target, n);
-    Ok(())
+    res
 }
 
 fn validate_options(layer_count: usize, options: &RasterizeOptions) -> Result<()> {
@@ -398,6 +404,9 @@ fn inv_geo_transform(grid: &Grid) -> Result<[f64; 4]> {
 }
 
 fn alloc_burn_buffers<T: Pixel>(options: &RasterizeOptions, grid: &Grid, bands: usize, dtype: DataType) -> Result<Vec<T>> {
+    if grid.cols == 0 || grid.rows == 0 {
+        return Err(Error::InvalidArgument("the output grid must have positive width and height".into()));
+    }
     validate_grid_dimensions(grid)?;
     let n = crate::dataset::fallible::len(&[grid.cols, grid.rows], "the rasterized output")?;
     let total = crate::dataset::fallible::len(&[n, bands], "the rasterized output")?;
@@ -669,16 +678,22 @@ fn burn_stream_into<T: Pixel>(
                     });
                     batch_coords += crate::vector::coord_count(&g);
                     geoms.push((idx, g));
+                    if geoms.len() >= SHAPE_BATCH_FEATURES || batch_coords >= SHAPE_BATCH_COORDS {
+                        reproject_batch(&layer_name, &mut geoms, t, *cartesian)?;
+                        for ((_, g), v) in geoms.drain(..).zip(vals.drain(..)) {
+                            values.push(v);
+                            prepare_shape(&g, options.merge, &inv, values.len() - 1, &mut shapes);
+                        }
+                        flush_shapes(bufs, &mut values, &mut shapes, &mut batch_coords, (grid.cols, grid.rows), dtype, options);
+                    }
                 }
                 if !geoms.is_empty() {
                     reproject_batch(&layer_name, &mut geoms, t, *cartesian)?;
                     for ((_, g), v) in geoms.into_iter().zip(vals) {
                         values.push(v);
                         prepare_shape(&g, options.merge, &inv, values.len() - 1, &mut shapes);
-                        if values.len().max(shapes.len()) >= SHAPE_BATCH_FEATURES || batch_coords >= SHAPE_BATCH_COORDS {
-                            flush_shapes(bufs, &mut values, &mut shapes, &mut batch_coords, (grid.cols, grid.rows), dtype, options);
-                        }
                     }
+                    flush_shapes(bufs, &mut values, &mut shapes, &mut batch_coords, (grid.cols, grid.rows), dtype, options);
                 }
             } else {
                 for f in &chunk.features {
