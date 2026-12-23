@@ -892,6 +892,8 @@ fn streamed_is_valid_matches_whole_layer_and_handles_field_collisions() {
     let s = first(&d.join("v_stream.gpkg"));
     let w = first(&d.join("v_whole.gpkg"));
     assert_eq!(s.geom_type, w.geom_type);
+    assert_eq!(s.crs.as_ref().map(|c| (c.epsg, c.wkt.as_deref())), w.crs.as_ref().map(|c| (c.epsg, c.wkt.as_deref())));
+    assert_eq!(s.crs.as_ref().and_then(|c| c.epsg), Some(4326));
     assert_eq!(
         s.schema.fields().iter().map(|f| (f.name.clone(), f.field_type)).collect::<Vec<_>>(),
         vec![
@@ -918,4 +920,30 @@ fn streamed_is_valid_matches_whole_layer_and_handles_field_collisions() {
     assert_eq!(g.features[0].attributes[2], terrio::FieldValue::Boolean(true));
     assert_eq!(g.features[1].attributes[2], terrio::FieldValue::Boolean(false));
     assert_eq!(g.features[3].attributes[2], terrio::FieldValue::Null);
+
+    // Empty layer keeps CRS, geometry type and appended validity fields in streamed mode.
+    let mut empty = terrio::Layer::new("empty_polys");
+    empty.geom_type = Some(terrio::GeometryType::Polygon);
+    terrio::crs::SpatialRef::from_epsg(4326).unwrap().apply_to_layer(&mut empty);
+    empty.schema.add_field(terrio::FieldDef::new("name", terrio::FieldType::Text));
+    terrio::write_vector(&[empty], d.join("empty.gpkg").to_str().unwrap(), &Default::default()).unwrap();
+    ok(&["is-valid", "empty.gpkg", "empty_stream.gpkg"], d);
+    ok(&["is-valid", "empty.gpkg", "empty_whole.gpkg", "--overwrite"], d);
+    let es = first(&d.join("empty_stream.gpkg"));
+    let ew = first(&d.join("empty_whole.gpkg"));
+    assert_eq!(es.features.len(), 0);
+    assert_eq!(es.geom_type, ew.geom_type);
+    assert_eq!(es.crs.as_ref().and_then(|c| c.epsg), Some(4326));
+    assert_eq!(
+        es.schema.fields().iter().map(|f| (f.name.clone(), f.field_type)).collect::<Vec<_>>(),
+        vec![
+            ("name".into(), terrio::FieldType::Text),
+            ("is_valid".into(), terrio::FieldType::Boolean),
+            ("valid_reason".into(), terrio::FieldType::Text),
+        ]
+    );
+    assert_eq!(
+        ew.schema.fields().iter().map(|f| (f.name.clone(), f.field_type)).collect::<Vec<_>>(),
+        es.schema.fields().iter().map(|f| (f.name.clone(), f.field_type)).collect::<Vec<_>>()
+    );
 }
