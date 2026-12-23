@@ -681,9 +681,9 @@ def test_zonal_stats_has_the_windows_it_reads_fetched_in_order(tmp_path, monkeyp
     plan = _stac._ReadAhead.plan
     fetched, read, ahead, guessed, planned = [], [], [], [], []
 
-    def recorded(path, window, callers):
+    def recorded(path, window, *args):
         fetched.append((path, window))
-        return opened(path, window, callers)
+        return opened(path, window, *args)
 
     def taken(self, key):
         read.append(key[:2])  # before the wait
@@ -839,13 +839,16 @@ def test_any_computation_has_the_windows_it_reads_fetched_in_order(
         item["properties"]["proj:shape"] = [512, 512]
         item["bbox"] = None
         items.append(item)
-    opened, plan, tell = _stac._opened_ahead, _stac._ReadAhead.plan, _stac._Sequence.next
+    start, plan, tell = _stac._ReadAhead.start, _stac._ReadAhead.plan, _stac._Sequence.next
     take = _stac._ReadAhead.take
     fetched, planned, read, guessed = [], [], [], []
 
-    def recorded(path, window, *args):
-        fetched.append((path, window))
-        return opened(path, window, *args)
+    def recorded(self, key, *args):  # started, as a read can come before its fetch runs
+        new = key not in self._files
+        started = start(self, key, *args)
+        if new and started:
+            fetched.append(key[:2])
+        return started
 
     def in_order(self, windows, owner=None):
         windows = list(windows)
@@ -860,7 +863,7 @@ def test_any_computation_has_the_windows_it_reads_fetched_in_order(
         guessed.append(args)
         return tell(self, *args)
 
-    monkeypatch.setattr(_stac, "_opened_ahead", recorded)
+    monkeypatch.setattr(_stac._ReadAhead, "start", recorded)
     monkeypatch.setattr(_stac._ReadAhead, "plan", in_order)
     monkeypatch.setattr(_stac._ReadAhead, "take", taken)
     monkeypatch.setattr(_stac._Sequence, "next", told)
@@ -909,7 +912,7 @@ def test_any_computation_has_the_windows_it_reads_fetched_in_order(
                 )
                 assert len(planned) == len(set(planned)) == len(read) == count, name
                 assert sorted(planned) == sorted(read), name
-                # Those whose turn came before a thread was free are read without it.
+                # Those whose turn came before there was room are read without it.
                 assert len(fetched) == len(set(fetched)) >= count // 2, name
                 assert set(fetched) <= set(planned), name
                 assert not guessed, name
@@ -1595,6 +1598,123 @@ def _reprojected(ds, path, resampling="nearest"):
             resampling=Resampling[resampling],
         )
     return out
+
+
+@pytest.mark.parametrize("overviews", [True, False])
+@pytest.mark.parametrize("resolution", [None, 45, 200])
+@pytest.mark.parametrize("resampling", ["nearest", "bilinear", "average"])
+def test_reprojected_and_coarser_items_are_fetched_ahead(
+    tmp_path, monkeypatch, overviews, resolution, resampling
+):
+    """The pixels of local files, each window fetched once and before its read."""
+    from terrio.rio.warp import transform
+
+    (x,), (y,) = transform("EPSG:32631", "EPSG:32632", [X0 + 600.0], [Y0 - 300.0])
+    grids = {"a": ("EPSG:32631", _transform(0, 0))}
+    grids["y"] = grids["z"] = (
+        "EPSG:32632",
+        Affine(10.0, 0.0, round(x, -1), 0.0, -10.0, round(y, -1)),
+    )
+    for k, (name, (crs, grid)) in enumerate(grids.items()):
+        _write(tmp_path / f"{name}_red.tif", k, grid, crs=crs, size=700)
+        if overviews:
+            with rio.open(tmp_path / f"{name}_red.tif", "r+") as dst:
+                dst.build_overviews([2, 4, 8], rio.enums.Resampling.average)
+    server = Server(tmp_path)
+
+    def cube(root):
+        items = [
+            _item(name, f"2023-07-0{day}T00:00:00Z", lambda n, b: f"{root}/{n}_{b}.tif", grid,
+                  crs=crs, size=700)
+            for day, name in enumerate("azy", 1) for crs, grid in [grids[name]]
+        ]  # fmt: skip
+        for item in items:
+            item["bbox"] = None
+        options = {} if resolution is None else {"resolution": resolution}
+        chunks = {"time": 1, "y": 128, "x": 128}
+        return txr.open_stac(
+            items, ["red"], geometry=(X0, Y0 - 9000, X0 + 9000, Y0), crs="EPSG:32631",
+            dst_crs="EPSG:32631", chunks=chunks, resampling=resampling, masked=True, **options,
+        ).red  # fmt: skip
+
+    plan, take = _stac._ReadAhead.plan, _stac._ReadAhead.take
+    start = _stac._ReadAhead.start
+    planned, read, fetched, on = [], [], [], [True]
+
+    def planned_too(self, windows, owner=None):
+        windows = list(windows) if on[0] else []
+        planned.extend(window[0] for window in windows)
+        plan(self, windows, owner=owner)
+
+    def taken(self, key):
+        read.append(key)
+        return take(self, key)
+
+    def recorded(self, key, *args):  # started, as a read can come before its fetch runs
+        new = key not in self._files
+        started = on[0] and start(self, key, *args)
+        if new and started:
+            fetched.append(key)
+        return started
+
+    monkeypatch.setattr(_stac._ReadAhead, "plan", planned_too)
+    monkeypatch.setattr(_stac._ReadAhead, "take", taken)
+    monkeypatch.setattr(_stac._ReadAhead, "start", recorded)
+    monkeypatch.setattr(_stac, "_AHEAD", _stac._ReadAhead())
+    try:
+        expected = cube(tmp_path).values
+        assert np.isfinite(expected).any(axis=(1, 2)).all()
+        for seen in (planned, read, fetched):
+            seen.clear()
+        requests = []
+        for ahead in (False, True):
+            on[0] = ahead
+            terrio.clear_http_cache()
+            remote = cube(server.url)
+            server.log.clear()
+            np.testing.assert_array_equal(remote.values, expected)
+            requests.append(len(server.log))
+            if not ahead:
+                read.clear()
+        assert planned and set(planned) == set(read)
+        assert len(fetched) == len(set(fetched)) >= len(planned) // 2
+        # The window fetched is the one read: opening each file is all that is added.
+        assert requests[1] <= requests[0] + 2 * len(planned)
+        ahead = _stac._AHEAD
+        assert not (ahead._planned or ahead._to_start or ahead._files or ahead._nbytes)
+    finally:
+        server.close()
+        terrio.clear_http_cache()
+
+
+def test_the_window_of_an_overview_is_fetched_ahead_when_it_has_the_room(tmp_path):
+    """Then its read asks for nothing. Without an overview near, a coarse window can be large."""
+    _write(tmp_path / "a.tif", 1, _transform(0, 0))
+    with rio.open(tmp_path / "a.tif", "r+") as dst:
+        dst.build_overviews([2, 4], rio.enums.Resampling.average)
+    server = Server(tmp_path)
+    try:
+        for level, room, is_fetched in (
+            (None, 1.0, True),
+            (1, 1 / 16, True),
+            (None, 1 / 16, False),
+        ):
+            size = SIZE if level is None else -(-SIZE // 4)
+            whole = (0, 0, size, size)
+            terrio.clear_http_cache()
+            raster = _stac._opened_ahead(
+                f"{server.url}/a.tif", (0, 0, SIZE, SIZE), [],
+                lambda raster, whole=whole, level=level: (None, whole, level),
+                int(SIZE * SIZE * 2 * room),
+            )  # fmt: skip
+            server.log.clear()
+            raster.read([1], window=whole, overview=level)
+            assert (not server.log) == is_fetched
+        with pytest.raises(terrio.InvalidArgumentError):
+            raster._prefetch_window((0, 0, 1, 1), 2)
+    finally:
+        server.close()
+        terrio.clear_http_cache()
 
 
 @pytest.mark.parametrize("when", ["2023-07-01T00:00:00Z", "2023-07-09T00:00:00Z"])

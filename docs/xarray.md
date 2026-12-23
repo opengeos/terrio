@@ -218,9 +218,8 @@ cube.red.mean("time").compute()
 - When chunks of one time step each, of remote `.tif` or `.tiff` files, are computed, the bytes of
   the next ones are fetched meanwhile: up to 128 chunks, whose pixels take 256 MiB at most, in the
   order dask is expected to read them. When dask computes in other processes or on a cluster, or terrio's
-  threads are limited, the next ones are guessed from those read, up to 32 of them. Items in another
-  CRS and those of `merge_days` are not fetched ahead, nor is anything with
-  `terrio.set_max_threads(1)`.
+  threads are limited, the next ones are guessed from those read, up to 32 of them. The items of
+  `merge_days` are not fetched ahead, nor is anything with `terrio.set_max_threads(1)`.
 - `masked=True` masks nodata values (each item's `raster:bands` nodata, else that of the first
   item's file; not alpha bands or internal masks) and pixels no item covers with NaN: integers
   of up to 16 bits become float32, as with `open_rasterio(masked=True)`. `mask_and_scale=True`
