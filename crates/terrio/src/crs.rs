@@ -802,8 +802,18 @@ impl Transformer {
     /// Transform an x/y coordinate pair, returning `Ok(None)` when the point is outside the
     /// projection domain (`terrio_crs::Error::Crs`) while propagating strict policy errors
     /// (`ONLY_BEST=YES`, `ALLOW_BALLPARK=NO`) and I/O errors.
-    pub(crate) fn transform_domain(&self, x: f64, y: f64) -> Result<Option<(f64, f64)>> {
+    pub fn transform_domain(&self, x: f64, y: f64) -> Result<Option<(f64, f64)>> {
         match self.inner.transform(x, y) {
+            Ok(p) => Ok(Some(p)),
+            Err(terrio_crs::Error::Crs(_)) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+    /// Transform an x/y/z coordinate, returning `Ok(None)` when the point is outside the
+    /// projection domain (`terrio_crs::Error::Crs`) while propagating strict policy errors
+    /// (`ONLY_BEST=YES`, `ALLOW_BALLPARK=NO`) and I/O errors.
+    pub fn transform_3d_domain(&self, x: f64, y: f64, z: f64) -> Result<Option<(f64, f64, f64)>> {
+        match self.inner.transform_3d(x, y, z) {
             Ok(p) => Ok(Some(p)),
             Err(terrio_crs::Error::Crs(_)) => Ok(None),
             Err(err) => Err(err.into()),
@@ -1317,5 +1327,29 @@ mod vertical_axis_tests {
 
         let projjson_back = SpatialRef::from_projjson(&compound.to_projjson().unwrap()).unwrap();
         assert_vertical_axis(&projjson_back, Some(6358), FT_US, true, "PROJJSON round-trip");
+    }
+
+    #[test]
+    fn transform_domain_propagates_strict_policy_refusals() {
+        use super::{TransformOptions, Transformer};
+
+        // Projection-domain failure yields Ok(None).
+        let merc = Transformer::new(&SpatialRef::from_epsg(4326).unwrap(), &SpatialRef::from_epsg(3857).unwrap()).unwrap();
+        assert_eq!(merc.transform_domain(0.0, 95.0).unwrap(), None);
+        assert_eq!(merc.transform_3d_domain(0.0, 95.0, 10.0).unwrap(), None);
+
+        // Per-point vertical ballpark refusal propagates as Err (outside NAVD88 coverage).
+        let no_ballpark = TransformOptions { allow_ballpark: Some(false), ..Default::default() };
+        let navd88 = SpatialRef::parse("EPSG:4326+5703").unwrap();
+        let wgs84_3d = SpatialRef::from_epsg(4979).unwrap();
+        let v_no_ballpark = Transformer::with_options(&navd88, &wgs84_3d, &no_ballpark).unwrap();
+        let err = v_no_ballpark.transform_3d_domain(0.0, 0.0, 100.0).unwrap_err().to_string();
+        assert!(err.contains("ALLOW_BALLPARK"), "unexpected error: {err}");
+
+        // Per-point vertical ONLY_BEST refusal propagates as Err (outside NAVD88 coverage).
+        let only_best = TransformOptions { only_best: true, ..Default::default() };
+        let v_only_best = Transformer::with_options(&navd88, &wgs84_3d, &only_best).unwrap();
+        let err = v_only_best.transform_3d_domain(0.0, 0.0, 100.0).unwrap_err().to_string();
+        assert!(err.contains("ONLY_BEST"), "unexpected error: {err}");
     }
 }

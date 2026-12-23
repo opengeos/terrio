@@ -907,3 +907,88 @@ test_that("tr_warp and tr_dem warn before computing when in-memory output exceed
   expect_error(tr_dem(r, "slope", band = 2L), "band #2")
   options(warn = old_warn)
 })
+
+test_that("tr_transform_points transforms 3D coordinates, epochs, and operation policy flags", {
+  # 3D geographic (EPSG:4979) <-> geocentric (EPSG:4978) across all supported input shapes
+  llh <- c(x = 0, y = 0, z = 1000)
+  ecef <- tr_transform_points(llh, "EPSG:4979", "EPSG:4978")
+  expect_equal(as.numeric(ecef), c(6378137 + 1000, 0, 0), tolerance = 1e-6)
+  back <- tr_transform_points(ecef[1L, ], "EPSG:4978", "EPSG:4979")
+  expect_equal(as.numeric(back), c(0, 0, 1000), tolerance = 1e-6)
+
+  df3 <- data.frame(id = 1L, z = 1000, y = 0, x = 0, stringsAsFactors = FALSE)
+  df_ecef <- tr_transform_points(df3, "EPSG:4979", "EPSG:4978")
+  expect_identical(names(df_ecef), c("id", "z", "y", "x"))
+  expect_identical(df_ecef$id, 1L)
+  expect_equal(c(df_ecef$x, df_ecef$y, df_ecef$z), c(6378137 + 1000, 0, 0), tolerance = 1e-6)
+
+  mat_named <- matrix(c(1000, 0, 0), nrow = 1L, dimnames = list(NULL, c("z", "y", "x")))
+  mat_ecef <- tr_transform_points(mat_named, "EPSG:4979", "EPSG:4978")
+  expect_identical(colnames(mat_ecef), c("z", "y", "x"))
+  expect_equal(as.numeric(mat_ecef[1L, c("x", "y", "z")]), c(6378137 + 1000, 0, 0), tolerance = 1e-6)
+
+  mat_unnamed <- matrix(c(0, 0, 1000), nrow = 1L)
+  mat_u_ecef <- tr_transform_points(mat_unnamed, "EPSG:4979", "EPSG:4978")
+  expect_identical(colnames(mat_u_ecef), c("x", "y", "z"))
+  expect_equal(as.numeric(mat_u_ecef), c(6378137 + 1000, 0, 0), tolerance = 1e-6)
+
+  # Dynamic CRS coordinate epochs (ITRF2014 -> GDA2020)
+  p2000 <- tr_transform_points(c(x = 135, y = -25, z = 0), "EPSG:9000", "EPSG:7844", src_epoch = 2000)
+  p2020 <- tr_transform_points(c(x = 135, y = -25, z = 0), "EPSG:9000", "EPSG:7844", src_epoch = 2020)
+  expect_gt(abs(p2000[1L, "y"] - p2020[1L, "y"]), 1e-6)
+
+  # promote_to_3d lifts 2D CRSs so geoid/ellipsoid height shifts apply
+  p_flat <- tr_transform_points(c(x = 8, y = 47, z = 100), "EPSG:4258", "EPSG:4326", promote_to_3d = FALSE)
+  p_3d <- tr_transform_points(c(x = 8, y = 47, z = 100), "EPSG:4258", "EPSG:4326", promote_to_3d = TRUE)
+  expect_equal(unname(p_flat[1L, "z"]), 100)
+  expect_equal(unname(p_3d[1L, "z"]), 100, tolerance = 5)
+
+  # allow_ballpark = FALSE refuses ballpark-only datum shifts (constructor-time and per-point)
+  expect_error(tr_transform_points(c(x = 110, y = 35), "EPSG:4610", "EPSG:4326", allow_ballpark = FALSE))
+  # Per-point vertical ballpark and ONLY_BEST refusals propagate as errors rather than returning NA
+  expect_error(tr_transform_points(c(x = 0, y = 0, z = 100), "EPSG:4326+5703", "EPSG:4979", allow_ballpark = FALSE), "ALLOW_BALLPARK")
+  expect_error(tr_transform_points(c(x = 0, y = 0, z = 100), "EPSG:4326+5703", "EPSG:4979", only_best = TRUE), "ONLY_BEST")
+  expect_error(tr_transform_points(c(x = 0, y = 0), "EPSG:4326", "EPSG:3857", only_best = "yes"), "TRUE.*FALSE")
+  expect_error(tr_transform_points(c(x = 0, y = 0), "EPSG:4326", "EPSG:3857", src_epoch = "2020"), "epoch")
+
+  # Zero-row inputs preserve Z column/shape, NA height keeps 2D x/y, and non-numeric data.frame z is kept verbatim
+  df0 <- data.frame(x = numeric(), y = numeric(), z = numeric())
+  expect_identical(names(tr_transform_points(df0, "EPSG:4326", "EPSG:3857")), c("x", "y", "z"))
+  m0_named <- matrix(numeric(), nrow = 0L, ncol = 3L, dimnames = list(NULL, c("x", "y", "z")))
+  expect_identical(colnames(tr_transform_points(m0_named, "EPSG:4326", "EPSG:3857")), c("x", "y", "z"))
+  m0_unnamed <- matrix(numeric(), nrow = 0L, ncol = 3L)
+  expect_identical(colnames(tr_transform_points(m0_unnamed, "EPSG:4326", "EPSG:3857")), c("x", "y", "z"))
+
+  na_z <- tr_transform_points(c(x = 0, y = 0, z = NA_real_), "EPSG:4326", "EPSG:3857")
+  expect_equal(as.numeric(na_z[1L, c("x", "y")]), c(0, 0))
+  expect_true(is.na(na_z[1L, "z"]))
+  na_z_geo <- tr_transform_points(c(x = -120, y = 38, z = NA_real_), "EPSG:4267", "EPSG:4326")
+  expect_true(all(is.finite(na_z_geo[1L, c("x", "y")])))
+  expect_true(is.na(na_z_geo[1L, "z"]))
+  na_z_ecef <- tr_transform_points(c(x = 0, y = 0, z = NA_real_), "EPSG:4979", "EPSG:4978")
+  expect_true(all(is.na(na_z_ecef)))
+
+  df_attr_z <- data.frame(x = 0, y = 0, z = "zone_a", stringsAsFactors = FALSE)
+  out_attr_z <- tr_transform_points(df_attr_z, "EPSG:4326", "EPSG:3857")
+  expect_identical(out_attr_z$z, "zone_a")
+})
+
+test_that("tr_dem() without dst streams lazy multi-band GeoTIFFs by strip and matches eager outputs", {
+  b1 <- matrix(as.double(seq_len(64)), 8, 8, byrow = TRUE)
+  b2 <- matrix(as.double(rev(seq_len(64)) * 2), 8, 8, byrow = TRUE)
+  arr <- array(c(as.double(b1), as.double(b2)), dim = c(8L, 8L, 2L))
+  eager <- tr_raster(arr, ext = c(xmin = 0, ymin = 0, xmax = 240, ymax = 240), crs = "EPSG:3857")
+  tf <- tempfile(fileext = ".tif")
+  cf <- tempfile(fileext = ".txt")
+  on.exit(unlink(c(tf, cf)), add = TRUE)
+  tr_write(eager, tf)
+  lazy <- tr_raster(tf, lazy = TRUE)
+
+  expect_equal(tr_read(tr_dem(lazy, "slope", band = 2L)), tr_read(tr_dem(eager, "slope", band = 2L)))
+
+  writeLines(c("2 0 0 255", "128 255 255 0"), cf)
+  expect_equal(
+    tr_read(tr_dem(lazy, "color-relief", color_file = cf, band = 2L)),
+    tr_read(tr_dem(eager, "color-relief", color_file = cf, band = 2L))
+  )
+})

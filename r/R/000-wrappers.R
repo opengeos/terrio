@@ -141,8 +141,8 @@ NULL
 }
 
 
-`tr_project_xy_impl` <- function(`x`, `y`, `from_crs`, `to_crs`) {
-  .Call(savvy_tr_project_xy_impl__impl, `x`, `y`, `from_crs`, `to_crs`)
+`tr_project_xy_impl` <- function(`x`, `y`, `z`, `has_z`, `from_crs`, `to_crs`, `src_epoch`, `dst_epoch`, `allow_ballpark`, `only_best`, `promote_to_3d`) {
+  .Call(savvy_tr_project_xy_impl__impl, `x`, `y`, `z`, `has_z`, `from_crs`, `to_crs`, `src_epoch`, `dst_epoch`, `allow_ballpark`, `only_best`, `promote_to_3d`)
 }
 
 

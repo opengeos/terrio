@@ -2648,13 +2648,24 @@ fn warp_reader_selected(
         header.raster.rows = height;
         header.set_geo_transform([gt[0], gt[1] * sx, gt[2] * sy, gt[3], gt[4] * sx, gt[5] * sy]);
     }
-    let src_bands = header.band_count();
+    let src_planes = header.raster.bands;
+    let src_complex = header.complex;
+    let is_complex_component = |dt| matches!(dt, DataType::I16 | DataType::I32 | DataType::F32 | DataType::F64);
+    let effective_type = o.output_type.or(working).unwrap_or(header.raster.data_type);
+    let valid_complex_type = is_complex_component(effective_type) && working.is_none_or(is_complex_component);
     if let Some(bands) = selection {
         header.band_nodata = bands.iter().map(|b| header.band_nodata(*b)).collect();
         header.has_nodata = header.band_nodata[0].is_some();
         header.raster.nodata = header.band_nodata[0].unwrap_or(-9999.);
         header.raster.bands = bands.len();
         header.raster.data = RasterData::new_filled(header.raster.data_type, 0, 0.);
+        if header.complex {
+            header.complex = valid_complex_type
+                && bands.len().is_multiple_of(2)
+                && bands.as_chunks::<2>().0.iter().all(|p| p[0] % 2 == 1 && p[1] == p[0] + 1);
+        }
+    } else if header.complex && !valid_complex_type {
+        header.complex = false;
     }
     // A window converted to another working type is held at once in its source type, as f64
     // values and, unless that type is Float64 (whose values those are), in it.
@@ -2888,6 +2899,7 @@ fn warp_reader_selected(
     }
     t.check_policy()?;
     let mut ds = output_dataset(grid, out, out_bands, p.dst_nodata, &p.dst_srs)?;
+    ds.complex = header.complex && p.alpha.src_alpha.is_none() && p.alpha.dst_alpha.is_none();
     ds.raster.metadata = p.srcs[0].ds.raster.metadata.iter().filter(|(k, _)| k == "AREA_OR_POINT").cloned().collect();
     ds.band_nodata = p.dst_nodata_all.clone();
     // The table belongs to the source's first band: another selected band keeps none.
@@ -2902,7 +2914,7 @@ fn warp_reader_selected(
     // The selected sources keep the whole source's band_metadata while their band_count is the
     // selection's, so the inner count check always passes here: the outer check, comparing the
     // selection with the source's own band count, is what excludes a subset.
-    if selection.is_none_or(|bands| bands.len() == src_bands) {
+    if ds.complex == src_complex && selection.is_none_or(|bands| bands.len() == src_planes) {
         inherit_band_descriptions_and_units(&mut ds, &p.datasets());
     }
     Ok(ds)

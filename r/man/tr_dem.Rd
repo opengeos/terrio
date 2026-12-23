@@ -119,7 +119,8 @@ are nodata unless \code{compute_edges = TRUE}. With \code{dst}, GeoTIFF output i
 read and written a strip of rows at a time, and the written file is returned
 opened lazily. For a non-GeoTIFF \code{dst} (that does not overwrite the input),
 the input is read in strips and the writer holds the output whole. Without
-\code{dst}, the whole input raster and result are held in memory, and results
+\code{dst}, a lazy input's selected band is read in strips while the output
+raster is held in memory (an eager input is already in memory), and results
 larger than \code{getOption("terrio.warn_memory_bytes", 2 * 1024^3)} (2 GiB by
 default) emit a warning before computing pixels.
 }
