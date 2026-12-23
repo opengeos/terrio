@@ -313,6 +313,7 @@ pub(super) fn table(
         kind: "ASSOCIATION",
         foreign_keys,
         autoindexes,
+        side: None,
     })
 }
 
