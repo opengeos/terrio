@@ -98,9 +98,13 @@ class Server:
 
             def serve(self, body):
                 came = time.monotonic()
-                time.sleep(latency)
-                self.answer(body)
+                if latency:
+                    time.sleep(latency)
+                # Recorded before the response is written: a request sent once this answer is read
+                # arrives later, a client that has its answers finds them all in `times`, and an
+                # error while writing the response cannot drop the entry.
                 server.times.append((came, time.monotonic()))
+                self.answer(body)
 
             def answer(self, body):
                 rng = self.headers.get("Range")

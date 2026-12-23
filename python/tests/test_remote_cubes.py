@@ -84,7 +84,12 @@ def _zones():
 # case: (what is computed, the most round trips it may take)
 CASES = {
     "mean": (lambda url: _cube(url).mean("time"), 15),
-    "zonal_stats": (lambda url: _cube(url).terrio.zonal_stats(list(_zones()), stats=["mean"]), 15),
+    "zonal_stats": (
+        lambda url: _cube(url).terrio.zonal_stats(
+            list(_zones()), stats=["mean"], geometry_format="wkb"
+        ),
+        15,
+    ),
     "from an overview": (lambda url: _cube(url, resolution=20).mean("time"), 6),
     "next zone": (lambda url: _cube(url, like=_next_zone()).mean("time"), 15),
     "merged days": (lambda url: _cube(url, merge_days=True).mean("time"), 15),
@@ -123,7 +128,7 @@ def test_a_remote_cube_waits_for_the_server_a_few_times_only(images, case):
         server.close()
         terrio.clear_http_cache()
     print(f"{case}: {trips} round trips, {len(server.log)} requests")
-    assert trips <= most
+    assert 1 <= trips <= most
 
 
 def test_round_trips_are_the_longest_chain_of_requests():
