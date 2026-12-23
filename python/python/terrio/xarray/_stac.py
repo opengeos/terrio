@@ -1077,10 +1077,9 @@ def _read_options() -> contextlib.AbstractContextManager[Any]:
     A window read is one dask task, and tasks already run in parallel: splitting each run of
     tiles into pieces of at least 1 MiB fetched at once by threads of their own (the default)
     costs requests and threads, and with them memory, so the runs are requested one after
-    another. And each item's window is read once, so the HTTP cache is held to 16 MiB (from
-    64 MiB, which only re-reads use): measured on Sentinel-2, it takes 46 MB off the peak with
-    the same requests. A choice made in the environment (`TERRIO_HTTP_MULTIRANGE`,
-    `GDAL_HTTP_MULTIRANGE`, `TERRIO_HTTP_CACHE_SIZE`, `CPL_VSIL_CURL_CACHE_SIZE`) is kept.
+    another. A choice made in the environment (`TERRIO_HTTP_MULTIRANGE`,
+    `GDAL_HTTP_MULTIRANGE`) is kept. The HTTP cache keeps its default size: chunks share the
+    tiles their edges cut, and a smaller cache drops them before the next chunk reads them.
     """
     # The `Env`s of this thread count too (a read in the caller's thread: dask's sync scheduler).
     active: dict[str, Any] = {}
@@ -1090,12 +1089,9 @@ def _read_options() -> contextlib.AbstractContextManager[Any]:
     def chosen(*names: str) -> bool:
         return any(os.environ.get(n) or active.get(n) is not None for n in names)
 
-    options: dict[str, Any] = {}
-    if not chosen("TERRIO_HTTP_MULTIRANGE", "GDAL_HTTP_MULTIRANGE"):
-        options["TERRIO_HTTP_MULTIRANGE"] = "SERIAL"
-    if not chosen("TERRIO_HTTP_CACHE_SIZE", "CPL_VSIL_CURL_CACHE_SIZE"):
-        options["TERRIO_HTTP_CACHE_SIZE"] = str(16 << 20)
-    return Env(**options) if options else contextlib.nullcontext()
+    if chosen("TERRIO_HTTP_MULTIRANGE", "GDAL_HTTP_MULTIRANGE"):
+        return contextlib.nullcontext()
+    return Env(TERRIO_HTTP_MULTIRANGE="SERIAL")
 
 
 def _close_all(pools: list[_RasterPool]) -> None:

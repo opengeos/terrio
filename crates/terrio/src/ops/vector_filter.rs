@@ -240,6 +240,7 @@ impl Translator {
                     | crate::ops::vector_geom::GeometryOp::ConcaveHull(_)
                     | crate::ops::vector_geom::GeometryOp::MakeValid
                     | crate::ops::vector_geom::GeometryOp::Buffer { .. }
+                    | crate::ops::vector_geom::GeometryOp::Validity
             )
         {
             return Err(Error::disabled("vector-ops"));
@@ -347,9 +348,11 @@ impl Translator {
     fn finish(&self, mut out: Layer) -> Result<Layer> {
         let o = &self.options;
         if let Some(op) = &o.geometry_op {
+            let base_fields = out.schema.len();
+            op.extend_schema(&mut out)?;
             let layer_type = out.geom_type;
             let features = std::mem::take(&mut out.features);
-            out.features = op.apply_chunk(features, layer_type, o.strict_geometry_op)?;
+            out.features = op.apply_chunk(features, base_fields, layer_type, o.strict_geometry_op)?;
             out.geom_type = op.layer_type(layer_type);
         }
         if let Some(conv) = o.geometry_type {

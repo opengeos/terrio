@@ -2404,6 +2404,12 @@ numbers adapt to the array's type. A repeated `--calc` gives one band each. Opti
 `--allBands NAME`, `--projectionCheck`, and the output format options. Any input pixel equal to
 its nodata value gives an output nodata pixel.
 
+GeoTIFF inputs (COGs included) are read, and a GeoTIFF or COG is written, a strip of rows at a time,
+so memory does not grow with the raster's height. The inputs are held whole when one is of another
+format (a VRT, for example), when they must be aligned (`--projwin`, or `--extent union|intersect`
+with inputs of different extents) and when the output is one of them; outputs of other formats are
+gathered before they are written.
+
 ## reclassify
 
 ```sh
@@ -2486,8 +2492,10 @@ first band is zero at holes and nonzero at donor pixels; without `--mask`, the s
 internal/sidecar validity mask is used, otherwise its nodata value. Mask dimensions must
 match the input; mask georeferencing is ignored. `--max-distance` is in pixels (100 by
 default, 0 for unlimited search). `--smoothing-iterations` applies 3×3 mean-filter passes
-only to filled pixels, leaving the first/last rows unchanged as GDAL does. Inputs are
-processed in memory; interpolation uses Float32 samples, including for Float64 rasters.
+only to filled pixels, leaving the first/last rows unchanged as GDAL does. Formats that support
+lazy band reads load only the selected band into memory and fill it in place (formats that
+decode eagerly still load every band before filling); interpolation uses Float32 samples,
+including for Float64 rasters.
 For nearest interpolation, GDAL's search fringe can write zero where the closest
 quadrant candidate is less than one pixel beyond the distance limit; Terrio follows
 that behavior. Complex bands are unsupported. Standard raster output
@@ -3463,7 +3471,9 @@ terrio clean roads.gpkg cleaned.gpkg --snap-grid 0.01
 These operations use planar XY coordinates in the source CRS. Buffer distances and cleanup
 spacings are in metres for metre-based CRSs, and **degrees for geographic CRSs**; reproject
 with `convert --t-srs` first when a linear distance is needed. They use pure Rust and require
-no GDAL or GEOS installation. Inputs and outputs are held in memory. All accept the vector
+no GDAL or GEOS installation. The per-feature commands (`buffer`, `is-valid`, `make-valid`)
+stream a chunk of features at a time when the input and output formats allow it, as `convert`
+does; `overlay`, `dissolve` and `clean` hold whole layers in memory. All accept the vector
 layer selection and output options described above, including append and overwrite.
 
 `buffer` retains attributes, source IDs and null geometries. Other outputs are XY
