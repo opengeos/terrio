@@ -69,8 +69,8 @@ tr_open_bytes <- function(data, filename, lazy = FALSE) {
 #' @param tile_size Optional internal TIFF/COG tile dimension (rasters only).
 #' @param overviews Optional integer vector of overview decimation factors
 #'   (e.g. `c(2L, 4L)`, rasters only).
-#' @param creation_options Optional named character vector of driver creation
-#'   options (or `"KEY=VALUE"` strings).
+#' @param creation_options Optional named list, named vector, or `"KEY=VALUE"`
+#'   character strings of driver creation options.
 #' @param all_layers Logical; when `TRUE` and `x` is a multi-layer
 #'   `terrio_vect`, write all layers in the dataset rather than only the active
 #'   layer (vectors only).

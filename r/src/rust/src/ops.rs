@@ -56,11 +56,8 @@ fn zip_pairs(keys: StringSexp, vals: StringSexp, name: &str) -> savvy::Result<Ve
     Ok(keys.iter().zip(vals.iter()).map(|(k, v)| (k.to_string(), v.to_string())).collect())
 }
 
-// Reproject, resample, clip, or align a raster (`warp_to_path` / `warp_lazy` / `warp_onto`).
-#[savvy]
 #[allow(clippy::too_many_arguments)]
-pub fn tr_warp_impl(
-    r: &TrRast,
+fn build_warp_options(
     dst_crs: &str,
     src_crs: &str,
     res: RealSexp,
@@ -89,11 +86,10 @@ pub fn tr_warp_impl(
     compress: &str,
     tile_size: i32,
     bigtiff: bool,
-    co_keys: StringSexp,
-    co_vals: StringSexp,
+    has_creation_options: bool,
     cutline: Option<&TrVect>,
-    init: Option<&TrRast>,
-) -> savvy::Result<TrRast> {
+    has_init: bool,
+) -> savvy::Result<(WarpOptions, bool)> {
     let resampling = Resampling::parse(resampling).map_err(to_err)?;
     let has_dst = !dst.is_empty();
     let fmt_trimmed = format.trim();
@@ -102,19 +98,19 @@ pub fn tr_warp_impl(
     if ends_vrt && !is_vrt {
         return Err(savvy::Error::new("a `.vrt` output needs `format = \"VRT\"` or no format"));
     }
+    if !has_dst && (!format.is_empty() || !compress.is_empty() || tile_size > 0 || bigtiff || has_creation_options) {
+        return Err(savvy::Error::new("`format`, `compress`, `tile_size`, `bigtiff` and `options` apply when `dst` is given"));
+    }
     if is_vrt {
         if !has_dst {
             return Err(savvy::Error::new("a VRT output requires `dst`"));
         }
-        if !compress.trim().is_empty() || tile_size > 0 || bigtiff || !co_keys.is_empty() {
+        if !compress.trim().is_empty() || tile_size > 0 || bigtiff || has_creation_options {
             return Err(savvy::Error::new("creation options do not apply to a VRT output"));
         }
-        if init.is_some() {
+        if has_init {
             return Err(savvy::Error::new("`init` is not supported for a VRT output"));
         }
-    }
-    if !has_dst && (!format.is_empty() || !compress.is_empty() || tile_size > 0 || bigtiff || !co_keys.is_empty()) {
-        return Err(savvy::Error::new("`format`, `compress`, `tile_size`, `bigtiff` and `options` apply when `dst` is given"));
     }
     if cutline.is_none() && cutline_all_touched {
         return Err(savvy::Error::new("`cutline_all_touched = TRUE` requires `cutline`"));
@@ -122,8 +118,6 @@ pub fn tr_warp_impl(
     if cutline.is_none() && crop_to_cutline {
         return Err(savvy::Error::new("`crop_to_cutline = TRUE` requires `cutline`"));
     }
-    // Validate creation/write options before performing any warp work.
-    let wo = if has_dst { Some(write_options(format, compress, tile_size, bigtiff, co_keys, co_vals)?) } else { None };
     let nodata = |s: &str| if s.is_empty() { Ok(Nodata::Auto) } else { Nodata::parse(s).map_err(to_err) };
     let to_pairs = zip_pairs(to_keys, to_vals, "transformer_options")?;
     let wo_pairs = zip_pairs(wo_keys, wo_vals, "warp_options")?;
@@ -200,6 +194,163 @@ pub fn tr_warp_impl(
         }
         opts.size = Some((sz[0] as usize, sz[1] as usize));
     }
+
+    Ok((opts, is_vrt))
+}
+
+// Estimate uncompressed output bytes for a single-source warp without reading pixels.
+#[savvy]
+#[allow(clippy::too_many_arguments)]
+pub fn tr_warp_planned_bytes_impl(
+    r: &TrRast,
+    dst_crs: &str,
+    src_crs: &str,
+    res: RealSexp,
+    extent: RealSexp,
+    size: IntegerSexp,
+    ext_crs: &str,
+    resampling: &str,
+    target_aligned_pixels: bool,
+    crop_to_cutline: bool,
+    cutline_all_touched: bool,
+    src_nodata: &str,
+    dst_nodata: &str,
+    src_alpha: &str,
+    dst_alpha: &str,
+    datatype: &str,
+    error_threshold: f64,
+    overview: &str,
+    kernel_version: &str,
+    grid_invariant: i32,
+    to_keys: StringSexp,
+    to_vals: StringSexp,
+    wo_keys: StringSexp,
+    wo_vals: StringSexp,
+    has_init: bool,
+    cutline: Option<&TrVect>,
+) -> savvy::Result<Sexp> {
+    let (opts, _) = build_warp_options(
+        dst_crs,
+        src_crs,
+        res,
+        extent,
+        size,
+        ext_crs,
+        resampling,
+        target_aligned_pixels,
+        crop_to_cutline,
+        cutline_all_touched,
+        src_nodata,
+        dst_nodata,
+        src_alpha,
+        dst_alpha,
+        datatype,
+        error_threshold,
+        overview,
+        kernel_version,
+        grid_invariant,
+        to_keys,
+        to_vals,
+        wo_keys,
+        wo_vals,
+        "",
+        "",
+        "",
+        0,
+        false,
+        false,
+        cutline,
+        has_init,
+    )?;
+    let bytes = r.dispatch(
+        |ds| terrio::ops::warp::planned_output_bytes(ds, &opts).map_err(to_err),
+        |g| {
+            if has_init && g.has_mask() {
+                return Err(savvy::Error::new("`init` is not supported for a masked raster source"));
+            }
+            let header = g.header();
+            terrio::ops::warp::planned_output_bytes(&header, &opts).map_err(to_err)
+        },
+    )?;
+    let mut out = OwnedRealSexp::new(1)?;
+    out.set_elt(0, bytes as f64)?;
+    Ok(out.into())
+}
+
+// Reproject, resample, clip, or align a raster (`warp_to_path` / `warp_lazy` / `warp_onto`).
+#[savvy]
+#[allow(clippy::too_many_arguments)]
+pub fn tr_warp_impl(
+    r: &TrRast,
+    dst_crs: &str,
+    src_crs: &str,
+    res: RealSexp,
+    extent: RealSexp,
+    size: IntegerSexp,
+    ext_crs: &str,
+    resampling: &str,
+    target_aligned_pixels: bool,
+    crop_to_cutline: bool,
+    cutline_all_touched: bool,
+    src_nodata: &str,
+    dst_nodata: &str,
+    src_alpha: &str,
+    dst_alpha: &str,
+    datatype: &str,
+    error_threshold: f64,
+    overview: &str,
+    kernel_version: &str,
+    grid_invariant: i32,
+    to_keys: StringSexp,
+    to_vals: StringSexp,
+    wo_keys: StringSexp,
+    wo_vals: StringSexp,
+    dst: &str,
+    format: &str,
+    compress: &str,
+    tile_size: i32,
+    bigtiff: bool,
+    co_keys: StringSexp,
+    co_vals: StringSexp,
+    cutline: Option<&TrVect>,
+    init: Option<&TrRast>,
+) -> savvy::Result<TrRast> {
+    let has_dst = !dst.is_empty();
+    let (opts, is_vrt) = build_warp_options(
+        dst_crs,
+        src_crs,
+        res,
+        extent,
+        size,
+        ext_crs,
+        resampling,
+        target_aligned_pixels,
+        crop_to_cutline,
+        cutline_all_touched,
+        src_nodata,
+        dst_nodata,
+        src_alpha,
+        dst_alpha,
+        datatype,
+        error_threshold,
+        overview,
+        kernel_version,
+        grid_invariant,
+        to_keys,
+        to_vals,
+        wo_keys,
+        wo_vals,
+        dst,
+        format,
+        compress,
+        tile_size,
+        bigtiff,
+        !co_keys.is_empty(),
+        cutline,
+        init.is_some(),
+    )?;
+    // Validate creation/write options before performing any warp work.
+    let wo = if has_dst { Some(write_options(format, compress, tile_size, bigtiff, co_keys, co_vals)?) } else { None };
 
     if let Some(init_r) = init {
         if r.to_lazy_handle()?.has_mask() {
@@ -440,10 +591,8 @@ fn read_color_file(file: &str) -> savvy::Result<String> {
 
 // Terrain products and color relief (`terrio::ops::dem`). An empty string or NaN is an unset option.
 // With `dst`, the source is read and the result written by strips, and `dst` is reopened lazily.
-#[savvy]
 #[allow(clippy::too_many_arguments)]
-pub fn tr_dem_impl(
-    r: &TrRast,
+fn build_dem_options(
     processing: &str,
     dst: &str,
     color_file: &str,
@@ -469,11 +618,10 @@ pub fn tr_dem_impl(
     compress: &str,
     tile_size: i32,
     bigtiff: bool,
-    co_keys: StringSexp,
-    co_vals: StringSexp,
+    has_creation_options: bool,
     kernel_version: &str,
     max_memory_mib: f64,
-) -> savvy::Result<TrRast> {
+) -> savvy::Result<(Option<DemProduct>, DemOptions)> {
     let invalid = |m: &str| Err(savvy::Error::new(m));
     if band <= 0 {
         return invalid("`band` must be >= 1");
@@ -511,7 +659,7 @@ pub fn tr_dem_impl(
     if !has_dst && !max_memory_mib.is_nan() {
         return invalid("`max_memory_mib` applies when `dst` is given");
     }
-    if !has_dst && (!format.is_empty() || !compress.is_empty() || tile_size > 0 || bigtiff || !co_keys.is_empty()) {
+    if !has_dst && (!format.is_empty() || !compress.is_empty() || tile_size > 0 || bigtiff || has_creation_options) {
         return invalid("`format`, `compress`, `tile_size`, `bigtiff` and `options` apply when `dst` is given");
     }
     if format.eq_ignore_ascii_case("VRT") || dst.to_ascii_lowercase().ends_with(".vrt") {
@@ -557,6 +705,145 @@ pub fn tr_dem_impl(
             _ => return invalid("`alg` applies to hillshade, slope, aspect and TRI"),
         }
     }
+    Ok((product, o))
+}
+
+// Estimate uncompressed output bytes for a DEM product without reading pixels.
+#[savvy]
+#[allow(clippy::too_many_arguments)]
+pub fn tr_dem_planned_bytes_impl(
+    r: &TrRast,
+    processing: &str,
+    color_file: &str,
+    band: i32,
+    z: f64,
+    scale: f64,
+    xscale: f64,
+    yscale: f64,
+    azimuth: f64,
+    altitude: f64,
+    combined: bool,
+    multidirectional: bool,
+    igor: bool,
+    alg: &str,
+    percent: bool,
+    trigonometric: bool,
+    zero_for_flat: bool,
+    compute_edges: bool,
+    alpha: bool,
+    exact_color_entry: bool,
+    nearest_color_entry: bool,
+    kernel_version: &str,
+) -> savvy::Result<Sexp> {
+    let (product, o) = build_dem_options(
+        processing,
+        "",
+        color_file,
+        band,
+        z,
+        scale,
+        xscale,
+        yscale,
+        azimuth,
+        altitude,
+        combined,
+        multidirectional,
+        igor,
+        alg,
+        percent,
+        trigonometric,
+        zero_for_flat,
+        compute_edges,
+        alpha,
+        exact_color_entry,
+        nearest_color_entry,
+        "",
+        "",
+        0,
+        false,
+        false,
+        kernel_version,
+        f64::NAN,
+    )?;
+    if product.is_none() {
+        let _ = read_color_file(color_file)?;
+    }
+    let plan = |ds: &terrio::RasterDataset| match product {
+        Some(p) => terrio::ops::dem::planned_output_bytes(ds, p, &o).map_err(to_err),
+        None => terrio::ops::dem::planned_color_relief_output_bytes(ds, &o).map_err(to_err),
+    };
+    let bytes = r.dispatch(plan, |g| plan(&g.header()))?;
+    let mut out = OwnedRealSexp::new(1)?;
+    out.set_elt(0, bytes as f64)?;
+    Ok(out.into())
+}
+
+// Terrain derivatives (`terrio::ops::dem::{dem, dem_to_path, color_relief, color_relief_to_path}`).
+#[savvy]
+#[allow(clippy::too_many_arguments)]
+pub fn tr_dem_impl(
+    r: &TrRast,
+    processing: &str,
+    dst: &str,
+    color_file: &str,
+    band: i32,
+    z: f64,
+    scale: f64,
+    xscale: f64,
+    yscale: f64,
+    azimuth: f64,
+    altitude: f64,
+    combined: bool,
+    multidirectional: bool,
+    igor: bool,
+    alg: &str,
+    percent: bool,
+    trigonometric: bool,
+    zero_for_flat: bool,
+    compute_edges: bool,
+    alpha: bool,
+    exact_color_entry: bool,
+    nearest_color_entry: bool,
+    format: &str,
+    compress: &str,
+    tile_size: i32,
+    bigtiff: bool,
+    co_keys: StringSexp,
+    co_vals: StringSexp,
+    kernel_version: &str,
+    max_memory_mib: f64,
+) -> savvy::Result<TrRast> {
+    let (product, o) = build_dem_options(
+        processing,
+        dst,
+        color_file,
+        band,
+        z,
+        scale,
+        xscale,
+        yscale,
+        azimuth,
+        altitude,
+        combined,
+        multidirectional,
+        igor,
+        alg,
+        percent,
+        trigonometric,
+        zero_for_flat,
+        compute_edges,
+        alpha,
+        exact_color_entry,
+        nearest_color_entry,
+        format,
+        compress,
+        tile_size,
+        bigtiff,
+        !co_keys.is_empty(),
+        kernel_version,
+        max_memory_mib,
+    )?;
+    let has_dst = !dst.is_empty();
 
     if has_dst {
         let options = write_options(format, compress, tile_size, bigtiff, co_keys, co_vals)?;
@@ -694,6 +981,7 @@ pub fn tr_rasterize_impl(
     all_touched: bool,
     add: bool,
     crs: &str,
+    layers: StringSexp,
     like: Option<&TrRast>,
     background: Option<&TrRast>,
 ) -> savvy::Result<TrRast> {
@@ -783,11 +1071,18 @@ pub fn tr_rasterize_impl(
         assign_srs,
     };
 
-    let layer = v.active_layer()?.clone();
-    let layers = std::slice::from_ref(&layer);
-    let out = match &bg_ds {
-        Some(bg) => rasterize_on(bg, layers, &opts).map_err(to_err)?,
-        None => rasterize(layers, &opts).map_err(to_err)?,
+    let out = if layers.is_empty() {
+        let single = std::slice::from_ref(v.active_layer()?);
+        match &bg_ds {
+            Some(bg) => rasterize_on(bg, single, &opts).map_err(to_err)?,
+            None => rasterize(single, &opts).map_err(to_err)?,
+        }
+    } else {
+        let selected = layers.iter().map(|name| v.layer_by_name(name).cloned()).collect::<savvy::Result<Vec<_>>>()?;
+        match &bg_ds {
+            Some(bg) => rasterize_on(bg, &selected, &opts).map_err(to_err)?,
+            None => rasterize(&selected, &opts).map_err(to_err)?,
+        }
     };
     Ok(TrRast::from_dataset(out))
 }

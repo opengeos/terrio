@@ -8,6 +8,7 @@
     raw_name = "memory.fgb",
     open_layer = "",
     active_layer = "",
+    layer_selected = nzchar(trimws(open_layer)),
     filter_bbox = numeric(),
     skip = 0L,
     max_features = -1L,
@@ -21,6 +22,7 @@
   env$raw_name <- raw_name
   env$open_layer <- open_layer
   env$active_layer <- active_layer
+  env$layer_selected <- isTRUE(layer_selected)
   env$filter_bbox <- filter_bbox
   env$skip <- as.integer(skip)[1L]
   env$max_features <- as.integer(max_features)[1L]
@@ -38,7 +40,12 @@
   x$crs_overrides %||% list()
 }
 
-.clone_terrio_vect_meta <- function(x, handle, active_layer = x$active_layer %||% "", crs_overrides = .vect_crs_overrides(x)) {
+.clone_terrio_vect_meta <- function(
+    x,
+    handle,
+    active_layer = x$active_layer %||% "",
+    layer_selected = isTRUE(x$layer_selected) || nzchar(trimws(x$open_layer %||% "")),
+    crs_overrides = .vect_crs_overrides(x)) {
   .new_terrio_vect(
     handle,
     path = x$path,
@@ -46,6 +53,7 @@
     raw_name = x$raw_name %||% "memory.fgb",
     open_layer = x$open_layer %||% "",
     active_layer = active_layer,
+    layer_selected = layer_selected,
     filter_bbox = x$filter_bbox %||% numeric(),
     skip = x$skip %||% 0L,
     max_features = x$max_features %||% -1L,
@@ -164,10 +172,11 @@
 #'   `options(terrio.use_bit64 = FALSE)` is set, or when a column contains
 #'   `-2^63`, which 'bit64' reserves for `NA_integer64_`).
 #' @param name Virtual filename hint when `x` is a `raw` vector.
-#' @param open_options Driver open options as a named vector (coerced to
-#'   character) or `"KEY=VALUE"` strings (e.g. `c(ZOOM_LEVEL = "2", CLIP = "NO")`
-#'   for `PMTiles`/`MBTiles`, `X_POSSIBLE_NAMES`/`Y_POSSIBLE_NAMES` for `CSV`).
-#'   Applies only when reading a file, URL or raw bytes.
+#' @param open_options Driver open options as a named list, named vector
+#'   (coerced to character), or `"KEY=VALUE"` character strings (e.g.
+#'   `c(ZOOM_LEVEL = "2", CLIP = "NO")` for `PMTiles`/`MBTiles`,
+#'   `X_POSSIBLE_NAMES`/`Y_POSSIBLE_NAMES` for `CSV`). Applies only when
+#'   reading a file, URL or raw bytes.
 #' @return An object of class `"terrio_vect"`. Saving a file- or URL-backed
 #'   vector with `saveRDS()` stores the source location and `open_options`
 #'   verbatim in plaintext (including any query-string or option credentials) so
@@ -199,7 +208,14 @@ tr_vector <- function(
     }
     if (nzchar(layer)) {
       lyr_nm <- as.character(layer)[1L]
-      return(.clone_terrio_vect_meta(x, .vect_handle(x)$with_active_layer(lyr_nm), active_layer = lyr_nm))
+      h <- .vect_handle(x)
+      explicit <- nzchar(trimws(lyr_nm)) || (lyr_nm %in% h$layer_names())
+      return(.clone_terrio_vect_meta(
+        x,
+        h$with_active_layer(lyr_nm),
+        active_layer = lyr_nm,
+        layer_selected = if (explicit) TRUE else isTRUE(x$layer_selected)
+      ))
     }
     return(x)
   }
@@ -261,6 +277,7 @@ tr_vector <- function(
       raw_name = nm_str,
       open_layer = lyr_str,
       active_layer = h$active_layer_name(),
+      layer_selected = nzchar(trimws(lyr_str)) || (nzchar(lyr_str) && lyr_str %in% h$layer_names()),
       filter_bbox = bbox_vec,
       skip = sk_int,
       max_features = mf_int,
@@ -320,6 +337,7 @@ tr_vector <- function(
       path = norm_path,
       open_layer = lyr_str,
       active_layer = h$active_layer_name(),
+      layer_selected = nzchar(trimws(lyr_str)) || (nzchar(lyr_str) && lyr_str %in% h$layer_names()),
       filter_bbox = bbox_vec,
       skip = sk_int,
       max_features = mf_int,
