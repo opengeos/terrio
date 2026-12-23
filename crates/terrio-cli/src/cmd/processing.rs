@@ -115,13 +115,11 @@ pub fn centroid(a: GeometryArgs) -> Result<()> {
 }
 
 pub fn singlepart(a: GeometryArgs) -> Result<()> {
-    let layers = a.input.open()?.iter().map(terrio::ops::geometry::singleparts).collect();
-    a.output.write(layers)
+    super::vector_geom::run_op(&a.input, &a.output, terrio::ops::vector_geom::GeometryOp::Singlepart)
 }
 
 pub fn vertices(a: GeometryArgs) -> Result<()> {
-    let layers = a.input.open()?.iter().map(terrio::ops::geometry::vertices).collect();
-    a.output.write(layers)
+    super::vector_geom::run_op(&a.input, &a.output, terrio::ops::vector_geom::GeometryOp::Vertices)
 }
 
 #[derive(clap::Args)]

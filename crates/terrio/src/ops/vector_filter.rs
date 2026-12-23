@@ -204,7 +204,15 @@ fn translate_layer<'a>(
     sql_limit: Option<usize>,
 ) -> Result<Layer> {
     let mut t = Translator::with_limit(layer, o, sql_limit)?;
-    t.apply_iter(features)
+    let mut out = t.apply_iter(features)?;
+    // Matches `ops::geometry::singleparts`; `stream::convert` falls back here for `MultiCurve`.
+    if o.geometry_op == Some(crate::ops::vector_geom::GeometryOp::Singlepart)
+        && o.geometry_type.is_none()
+        && layer.geom_type == Some(GeometryType::MultiCurve)
+    {
+        out.geom_type = super::geometry::infer_multicurve_singlepart_type(&out.features);
+    }
+    Ok(out)
 }
 
 /// [`translate`] applied to a layer chunk by chunk, for layers read and written as streams: the
@@ -217,6 +225,7 @@ pub struct Translator {
     spatial: Option<SpatialFilter>,
     limit: Option<usize>,
     taken: usize,
+    next_fid: u64,
     mapping: Option<Vec<usize>>,
     schema: Layer,
 }
@@ -281,7 +290,8 @@ impl Translator {
         if let Some(op) = &o.geometry_op {
             op.validate()?;
         }
-        let mut t = Self { src, options: o.clone(), filter, spatial, limit, taken: 0, mapping, schema: Layer::new(String::new()) };
+        let mut t =
+            Self { src, options: o.clone(), filter, spatial, limit, taken: 0, next_fid: 1, mapping, schema: Layer::new(String::new()) };
         t.schema = t.finish(t.empty())?;
         Ok(t)
     }
@@ -345,14 +355,14 @@ impl Translator {
     }
 
     /// The geometry conversion, reprojection, CRS assignment and renaming of a chunk.
-    fn finish(&self, mut out: Layer) -> Result<Layer> {
+    fn finish(&mut self, mut out: Layer) -> Result<Layer> {
         let o = &self.options;
         if let Some(op) = &o.geometry_op {
             let base_fields = out.schema.len();
             op.extend_schema(&mut out)?;
             let layer_type = out.geom_type;
             let features = std::mem::take(&mut out.features);
-            out.features = op.apply_chunk(features, base_fields, layer_type, o.strict_geometry_op)?;
+            out.features = op.apply_chunk(features, base_fields, &mut self.next_fid, layer_type, o.strict_geometry_op)?;
             out.geom_type = op.layer_type(layer_type);
         }
         if let Some(conv) = o.geometry_type {

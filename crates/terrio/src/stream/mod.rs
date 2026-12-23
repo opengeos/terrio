@@ -3691,13 +3691,25 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     if options.translate.layer_name.is_some() && readers.len() > 1 {
         return Err(Error::InvalidArgument("a new layer name needs a single input layer: choose one".into()));
     }
+    // Whole-layer fallback so MultiCurve uniform single-part type inference matches
+    // `ops::geometry::singleparts` and `vector_filter::translate_layer`.
+    if options.translate.geometry_op == Some(crate::ops::vector_geom::GeometryOp::Singlepart)
+        && options.translate.geometry_type.is_none()
+        && readers.iter().any(|r| r.layer().geom_type == Some(crate::GeometryType::MultiCurve))
+    {
+        drop(readers);
+        return convert_whole(src, dst, options);
+    }
+    // `Vertices` expands each coordinate into a Point feature with copied attributes and four
+    // provenance fields, so cap input chunk bytes to keep expanded chunks bounded.
+    let vertices_scale = if options.translate.geometry_op == Some(crate::ops::vector_geom::GeometryOp::Vertices) { 8 } else { 1 };
     match readers.len() {
         0 => return Err(Error::InvalidArgument("no layers to write".into())),
         1 => {}
         #[cfg(feature = "sqlite")]
         _ if driver == VectorDriver::GPKG => {
             for r in &mut readers {
-                r.set_chunk_bytes(AHEAD_CHUNK_BYTES);
+                r.set_chunk_bytes(AHEAD_CHUNK_BYTES / vertices_scale);
             }
             let mut translators = readers.iter().map(|r| Translator::new(r.layer(), &options.translate)).collect::<Result<Vec<_>>>()?;
             let schemas: Vec<Layer> = translators.iter().map(|t| t.schema().clone()).collect();
@@ -3732,7 +3744,7 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
         #[cfg(all(feature = "tiles", not(target_family = "wasm")))]
         _ if matches!(driver, VectorDriver::PMTiles | VectorDriver::MBTiles | VectorDriver::MVT) => {
             for r in &mut readers {
-                r.set_chunk_bytes(AHEAD_CHUNK_BYTES);
+                r.set_chunk_bytes(AHEAD_CHUNK_BYTES / vertices_scale);
                 select_early(r, &options.translate)?;
             }
             let mut translators = readers.iter().map(|r| Translator::new(r.layer(), &options.translate)).collect::<Result<Vec<_>>>()?;
@@ -3752,7 +3764,7 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     }
     let ahead =
         matches!(driver, VectorDriver::GPKG | VectorDriver::FlatGeobuf | VectorDriver::PMTiles | VectorDriver::MBTiles | VectorDriver::MVT);
-    let chunk_bytes = if ahead { AHEAD_CHUNK_BYTES } else { CHUNK_BYTES };
+    let chunk_bytes = (if ahead { AHEAD_CHUNK_BYTES } else { CHUNK_BYTES }) / vertices_scale;
     let mut reader = readers.remove(0);
     // A layer that needs a profile is read again from the source it was opened from (a GML layer
     // without the first pass that found its fields, a remote FlatGeobuf file from its one download),

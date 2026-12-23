@@ -5,10 +5,10 @@
 
 //! `terrio calc`.
 
-use super::rasterout::{OutputArgs, open};
+use super::rasterout::{OutputArgs, open_lazy};
 use std::ffi::OsString;
 use terrio::Error;
-use terrio::ops::calc::{CalcExtent, CalcInput, CalcNodata, CalcOptions, calc};
+use terrio::ops::calc::{CalcBand, CalcExtent, CalcNodata, CalcOptions, calc_to_path};
 use terrio::ops::parse_data_type;
 
 #[derive(clap::Args)]
@@ -220,12 +220,21 @@ pub fn run(a: Args) -> terrio::Result<()> {
         }
         bands.push((n, b));
     }
-    let datasets = named.iter().map(|(_, p)| open(p)).collect::<terrio::Result<Vec<_>>>()?;
-    let inputs: Vec<CalcInput> = named
-        .iter()
-        .zip(&datasets)
-        .map(|((n, _), ds)| CalcInput { name: n.clone(), ds, band: bands.iter().rev().find(|(m, _)| m == n).map_or(1, |(_, b)| *b) })
-        .collect();
+    // Each file is opened once, whichever inputs name it.
+    let mut paths: Vec<&str> = Vec::new();
+    let mut sources = Vec::new();
+    let mut inputs = Vec::new();
+    for (n, p) in &named {
+        let source = match paths.iter().position(|q| q == p) {
+            Some(i) => i,
+            None => {
+                sources.push(open_lazy(p)?);
+                paths.push(p);
+                paths.len() - 1
+            }
+        };
+        inputs.push(CalcBand { name: n.clone(), source, band: bands.iter().rev().find(|(m, _)| m == n).map_or(1, |(_, b)| *b) });
+    }
     let nodata = match a.nodata.as_deref() {
         None => CalcNodata::Default,
         Some(s) if s.eq_ignore_ascii_case("none") => CalcNodata::None,
@@ -242,9 +251,30 @@ pub fn run(a: Args) -> terrio::Result<()> {
         projection_check: a.projection_check,
     };
     let _ = (a.overwrite, a.quiet);
-    let out = calc(&inputs, &o)?;
-    let sources: Vec<&str> = named.iter().map(|(_, p)| p.as_str()).collect();
-    a.out.write_from(&out, &output, &sources)
+    let mut write = || calc_to_path(&mut sources, &inputs, &o, &output, &a.out.options()?);
+    if writes_stdout(&output) { write() } else { super::quiet(write) }
+}
+
+/// Whether `path` names standard output (fd 1, such as `/dev/stdout`, `/dev/fd/1`,
+/// `/proc/self/fd/1`, or a symlink to them), so `super::quiet` must not redirect fd 1 to
+/// `/dev/null` during the write.
+fn writes_stdout(path: &str) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if matches!(path, "/dev/stdout" | "/dev/fd/1" | "/proc/self/fd/1" | "/proc/thread-self/fd/1") {
+            return true;
+        }
+        let Ok(out) = std::fs::metadata(path) else { return false };
+        ["/dev/stdout", "/dev/fd/1", "/proc/self/fd/1"]
+            .iter()
+            .any(|p| std::fs::metadata(p).is_ok_and(|s| (s.dev(), s.ino()) == (out.dev(), out.ino())))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 #[cfg(test)]
