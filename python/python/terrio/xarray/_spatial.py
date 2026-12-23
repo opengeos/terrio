@@ -1,9 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2019-2025, Corteva Agriscience™
+# SPDX-FileCopyrightText: Copyright (c) 2019-2026, Vylor™
 # SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
 # SPDX-License-Identifier: MIT AND Apache-2.0
 #
 # Derived from (adapted and modified):
-#   rioxarray 0.23.0:
+#   rioxarray 0.23.0, 0.25.3:
 #     rioxarray/_spatial_utils.py
 #     rioxarray/raster_array.py
 
@@ -355,7 +356,7 @@ def add_attrs_proj(
         new_acc._x_dim = src_acc.x_dim
     if new_acc._y_dim is None:
         new_acc._y_dim = src_acc.y_dim
-    new_attrs = generate_attrs(src_data_array=src_data_array, dst_nodata=None)
+    new_attrs = generate_attrs(src_data_array=src_data_array, dst_nodata=new_acc.nodata)
     if "_FillValue" in new_data_array.encoding:
         new_attrs.pop("_FillValue", None)
     new_acc.set_attrs(new_attrs, inplace=True)
@@ -527,8 +528,18 @@ def clip_xarray(
         invert=not invert,
         all_touched=all_touched,
     )
+    default_nodata: int | None = None
+    if (
+        acc.nodata is None
+        and np.issubdtype(xds.dtype, np.integer)
+        and isinstance(mapped := NODATA_DTYPE_MAP.get(xds.dtype.name), int)
+    ):
+        default_nodata = mapped
     clip_mask_xray = xarray.DataArray(clip_mask_arr, dims=(acc.y_dim, acc.x_dim))
-    cropped_ds = target.where(clip_mask_xray)
+    if default_nodata is not None:
+        cropped_ds = target.where(clip_mask_xray, xds.dtype.type(default_nodata))
+    else:
+        cropped_ds = target.where(clip_mask_xray)
     if drop:
         cropped_ds.terrio.set_spatial_dims(x_dim=acc.x_dim, y_dim=acc.y_dim, inplace=True)
         cropped_ds = cropped_ds.terrio.isel_window(
@@ -536,4 +547,7 @@ def clip_xarray(
         )
     if acc.nodata is not None and not np.isnan(acc.nodata):
         cropped_ds = cropped_ds.fillna(acc.nodata)
-    return cropped_ds.astype(xds.dtype)
+    cropped_ds = cropped_ds.astype(xds.dtype)
+    if default_nodata is not None:
+        cropped_ds.terrio.write_nodata(default_nodata, inplace=True)
+    return cropped_ds
