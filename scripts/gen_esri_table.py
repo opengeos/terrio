@@ -30,7 +30,7 @@ from pyproj.enums import PJType  # noqa: E402
 
 OUT = os.path.join(os.path.dirname(__file__), "..", "crates", "terrio-crs", "data", "esri.tsv.zst")
 
-# Upstream Esri Projection Engine data (ArcGIS Pro 3.6, carried verbatim into PROJ 9.9.0's
+# Upstream Esri Projection Engine data (ArcGIS Pro 3.6, carried verbatim into PROJ 9.9.1's
 # proj.db) assigns ESRI:102404 (NAD_1983_CORS96_UTM_Zone_4N, central meridian 159°W) the bounds of
 # zone 3N (EPSG:2133, 168°W to 162°W) instead of zone 4N (EPSG:2134, 162°W to 156°W). Kept in sync
 # with AREA_OVERRIDES in scripts/gen_crs_catalog.py.

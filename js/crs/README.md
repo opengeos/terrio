@@ -2,7 +2,7 @@
 
 Coordinate reference systems and transformations in WebAssembly, for browsers and Node.js: the
 CRS engine of [terrio](https://terrio.dev) alone, in pure Rust, without PROJ or GDAL. The module
-carries the EPSG (v13.102), ESRI and IAU_2015 registries, reads WKT 1, WKT 2, PROJ strings and
+carries the EPSG (v13.108), ESRI and IAU_2015 registries, reads WKT 1, WKT 2, PROJ strings and
 PROJJSON, and selects datum operations as PROJ 9.9.0 does. It is about 5 MB (2 MB gzipped).
 
 ```sh

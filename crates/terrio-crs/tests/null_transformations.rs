@@ -3,11 +3,11 @@
 
 use terrio_crs::{Error, SpatialRef, TransformOptions, Transformer};
 
-/// PROJ 9.9.0 (pyproj 3.8.0, network off): `Transformer.from_crs(CRS, "EPSG:4326")` at a point of
+/// PROJ 9.9.1 (pyproj 3.8.0, network off): `Transformer.from_crs(CRS, "EPSG:4326")` at a point of
 /// each CRS uses EPSG's null transformation ("ETRS89 to WGS 84 (1)", "NZGD2000 to WGS 84 (1)",
-/// "REGVEN to WGS 84 (1)", "SIRGAS 2000 to WGS 84 (1)", and "ETRS89-SWE [SWEREF 99] to WGS 84 (1)", as PROJ 9.9.0 names it
-/// since EPSG v13.102), and its inverse the other way. RustGIS
-/// reads `ballpark` as "no transformation to WGS 84".
+/// "SIRGAS 2000 to WGS 84 (1)", "ETRS89-SWE [SWEREF 99] to WGS 84 (1)", so named since EPSG
+/// v13.102, and "SIRGAS-REGVEN to WGS 84 (1)", so named since v13.108), and its inverse the other
+/// way. RustGIS reads `ballpark` as "no transformation to WGS 84".
 #[test]
 fn null_transformations_are_named_not_ballparks() {
     offline();
@@ -16,7 +16,7 @@ fn null_transformations_are_named_not_ballparks() {
         (3006, 609_924.0, 6_877_630.0, "ETRS89-SWE [SWEREF 99] to WGS 84 (1)"),
         (4258, 10.0, 50.0, "ETRS89 to WGS 84 (1)"),
         (4167, 174.0, -41.0, "NZGD2000 to WGS 84 (1)"),
-        (4189, -66.0, 8.0, "REGVEN to WGS 84 (1)"),
+        (4189, -66.0, 8.0, "SIRGAS-REGVEN to WGS 84 (1)"),
         (4674, -52.4937196, -28.937041400000002, "SIRGAS 2000 to WGS 84 (1)"),
     ] {
         let crs = SpatialRef::from_epsg(code).unwrap();

@@ -32,7 +32,7 @@ fn registry_crss_are_written_as_gdal_exports_them() {
     }
     assert!(compared > 1250, "only {compared} compared");
     // The ESRI CRSs terrio does not carry: CRSs of other bodies.
-    let expected = ["ESRI:103880", "ESRI:104902", "ESRI:104922", "ESRI:104942", "ESRI:104962", "ESRI:104982"];
+    let expected = ["ESRI:104874", "ESRI:104910", "ESRI:104930", "ESRI:104950", "ESRI:104970"];
     assert_eq!(unread, expected);
 }
 
@@ -104,7 +104,8 @@ fn a_bare_code_is_bound_and_a_proj_string_over_a_wkt_is_not() {
 
 #[test]
 fn projected_methods_grads_and_unsupported_epsg_crss_match_gdal() {
-    // Reference: GDAL 3.13.3 / PROJ 9.9.0 (`OSRExportToProj4`, network off).
+    // Reference: GDAL 3.13.3 / PROJ 9.9.1 (`OSRExportToProj4`, network off). EPSG:2046 (Walvis
+    // Bay) has no `+towgs84`: EPSG v13.108 limits Hartebeesthoek94 to WGS 84 (1) to South Africa.
     let expected = [
         (
             2056,
@@ -122,7 +123,7 @@ fn projected_methods_grads_and_unsupported_epsg_crss_match_gdal() {
             3139,
             "+proj=cass +hyperbolic +lat_0=-16.25 +lon_0=179.333333333333 +x_0=251727.9155424 +y_0=334519.953768 +a=6378306.3696 +b=6356571.996 +towgs84=51,391,-36,0,0,0,0 +units=link +no_defs",
         ),
-        (2046, "+proj=tmerc +axis=wsu +lat_0=0 +lon_0=15 +k=1 +x_0=0 +y_0=0 +ellps=WGS84 +towgs84=0,0,0,0,0,0,0 +units=m +no_defs"),
+        (2046, "+proj=tmerc +axis=wsu +lat_0=0 +lon_0=15 +k=1 +x_0=0 +y_0=0 +ellps=WGS84 +units=m +no_defs"),
         (6933, "+proj=cea +lat_ts=30 +lon_0=0 +x_0=0 +y_0=0 +datum=WGS84 +units=m +no_defs"),
         (8857, "+proj=eqearth +lon_0=0 +x_0=0 +y_0=0 +datum=WGS84 +units=m +no_defs"),
         (5472, "+proj=poly +lat_0=8.25 +lon_0=-81 +x_0=914391.7962 +y_0=999404.721715486 +ellps=clrk66 +to_meter=0.9143917962 +no_defs"),

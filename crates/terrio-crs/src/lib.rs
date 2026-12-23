@@ -5270,7 +5270,7 @@ mod gdal_proj4_tests {
         }
         // Every one is in terrio's tables, ESRI:102151 and 102964 too.
         assert!(skipped.is_empty(), "{skipped:?}");
-        assert_eq!(checked, 5130);
+        assert_eq!(checked, 6596);
     }
 
     #[test]

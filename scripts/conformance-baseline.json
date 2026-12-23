@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "description": "Explicitly documented known conformance differences and CI skips on GDAL 3.13.3 / PROJ 9.9.0. Keys are formatted as 'group::case' when a case has a group. Any new differs case, errored suite, duplicate differing key, or unlisted skipped suite fails CI.",
+  "description": "Explicitly documented known conformance differences and CI skips on GDAL 3.13.3 / PROJ 9.9.1. Keys are formatted as 'group::case' when a case has a group. Any new differs case, errored suite, duplicate differing key, or unlisted skipped suite fails CI.",
   "allowed_skips": {
     "citygml": "prepare fixtures and schemas with scripts/compare_citygml.py DATA --fetch",
     "citygml-write": "prepare CityGML and CityJSON fixtures/schemas with their comparison scripts' --fetch options",

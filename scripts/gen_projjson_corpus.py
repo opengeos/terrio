@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 """Generate crates/terrio-crs/tests/data/projjson_corpus_{epsg,esri}.jsonl.zst: every CRS of terrio's EPSG table
-(geographic, geocentric, projected, vertical and compound) and ESRI table, as PROJ 9.9.0 writes it
+(geographic, geocentric, projected, vertical and compound) and ESRI table, as PROJ 9.9.1 writes it
 in WKT 2 (`WKT2_2019`), GDAL WKT 1 (`WKT1_GDAL`) and ESRI WKT 1 (`WKT1_ESRI`), each with the
 PROJJSON PROJ writes for that text (`CRS.from_wkt(text).to_json_dict()`), without the fields the
 test leaves out. A form PROJ cannot write is left out. One JSON array per line:
@@ -58,7 +58,7 @@ def strip(value, field=""):
 
 
 def main():
-    assert pyproj.proj_version_str == "9.9.0", pyproj.proj_version_str
+    assert pyproj.proj_version_str == "9.9.1", pyproj.proj_version_str
     assert pyproj.__version__ == "3.8.0", pyproj.__version__
     pyproj.network.set_network_enabled(False)
     assert os.environ.get("PROJ_NETWORK") == "OFF"
@@ -85,11 +85,12 @@ def main():
                 unread.append(f"{authority}:{code} {form}")
                 continue
             lines.append(json.dumps([f"{authority}:{code}", form, text, projjson], separators=(",", ":"), ensure_ascii=False))
-    # One file per authority, each under the repository's 1 MiB limit.
+    # One file per authority, each under the repository's 1 MiB limit: the long window finds the
+    # repeats between CRSs (64 MiB, within what the tests' decoder allows).
     for authority in ("EPSG", "ESRI"):
         data = "".join(f"{line}\n" for line in lines if line.startswith(f'["{authority}:')).encode()
         out = OUT / f"projjson_corpus_{authority.lower()}.jsonl.zst"
-        out.write_bytes(subprocess.run(["zstd", "-19", "-c"], input=data, check=True, capture_output=True).stdout)
+        out.write_bytes(subprocess.run(["zstd", "--ultra", "-22", "--long=26", "-c"], input=data, check=True, capture_output=True).stdout)
         print(f"{out.name}: {out.stat().st_size} bytes")
     print(f"{len(codes)} CRSs, {len(lines)} texts")
     print(f"PROJ has no CRS for {len(skipped)}: {' '.join(skipped)}")

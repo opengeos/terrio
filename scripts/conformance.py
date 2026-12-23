@@ -3105,7 +3105,7 @@ def suite_crs(ctx):
     s = Suite(
         "crs",
         "Coordinate transformations",
-        "GDAL 3.13.3 and PROJ 9.9.0 (EPSG reference points), PROJ (`gdaltransform`)",
+        "GDAL 3.13.3 and PROJ 9.9.1 (EPSG reference points), PROJ (`gdaltransform`)",
         "50 reference points per EPSG geographic and projected CRS (the centre of its area of use "
         "and random points of it), transformed from WGS 84 (forward), 50 more back (inverse), and "
         "50 between the CRS and another whose area holds them, compared with GDAL's results, "
@@ -3738,7 +3738,7 @@ def suite_crs_grids(ctx):
     s = Suite(
         "crs-grids",
         "Datum shift grids, geoid models and coordinate epochs",
-        "GDAL 3.13.3 and PROJ 9.9.0 (EPSG reference points), GDAL 3.12 and PROJ, with the same grids",
+        "GDAL 3.13.3 and PROJ 9.9.1 (EPSG reference points), GDAL 3.12 and PROJ, with the same grids",
         "The EPSG reference points again, GDAL and terrio both using the grids of "
         "`scripts/proj_grids.txt` (crates/terrio-crs/tests/epsg_accuracy_grids.rs); then random "
         "points through every horizontal shift grid (NTv2 and GeoTIFF, forward and inverse), "

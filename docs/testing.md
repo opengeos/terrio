@@ -23,9 +23,9 @@ The CI jobs use different reference environments:
 | Checks | GDAL / PROJ | When they run |
 |---|---|---|
 | Native GDAL backend and real-data Rust/Python tests (`ci.yml`) | 3.12.2 / 9.8.1 | Daily on `main` and manual runs; PRs selected by changed backend paths or `ci:gdal` / `ci:all` (backend), and `ci:real-data` / `ci:all` (real-data) |
-| Frozen EPSG point generation (`ci.yml`) | 3.13.3 / 9.9.0 | In the real-data job when reference points are not cached |
-| Full conformance (`ci-extended.yml`) | 3.13.3 / 9.9.0 | Daily on `main`, manual runs, or PRs labeled `ci:conformance` or `ci:all` |
-| Conformance subset (`ci-extended.yml`) | 3.13.3 / 9.9.0 | PRs labeled `ci:conformance-subset`, selecting suites from changed paths |
+| Frozen EPSG point generation (`ci.yml`) | 3.13.3 / 9.9.1 | In the real-data job when reference points are not cached |
+| Full conformance (`ci-extended.yml`) | 3.13.3 / 9.9.1 | Daily on `main`, manual runs, or PRs labeled `ci:conformance` or `ci:all` |
+| Conformance subset (`ci-extended.yml`) | 3.13.3 / 9.9.1 | PRs labeled `ci:conformance-subset`, selecting suites from changed paths |
 
 Suites that require GDAL 3.13 run in extended CI or locally with that version. The Python
 tests set `TERRIO_GDAL_COMPAT=3.12` when rasterio's (or `osgeo.gdal`'s) GDAL is 3.12 or older, so that
@@ -34,23 +34,23 @@ pull requests compares the point cloud filters with PDAL's on `autzen_trim.las` 
 scheduled and manual full runs include the Madison lidar (4 million points) too
 (`scripts/compare_pointclouds.py --quick` skips it).
 
-## terrio-crs on PROJ 9.9.0, the GDAL reference on PROJ 9.8.1
+## terrio-crs on PROJ 9.9.1, the GDAL reference on PROJ 9.8.1
 
-terrio-crs's tables and PROJ references come from PROJ 9.9.0 (EPSG v13.102). The native
+terrio-crs's tables and PROJ references come from PROJ 9.9.1 (EPSG v13.108). The native
 GDAL backend and real-data Rust/Python jobs retain GDAL 3.12.2 on PROJ 9.8.1
-(opengeos/terrio#1076); extended conformance uses GDAL 3.13.3 on PROJ 9.9.0.
+(opengeos/terrio#1076); extended conformance uses GDAL 3.13.3 on PROJ 9.9.1.
 A comparison whose CRS answer depends on the registry or PROJ version is handled as follows;
 none is changed to agree with the older database:
 - **EPSG points** (`epsg_accuracy`, `epsg_accuracy_grids`): generated with GDAL 3.13.3 on PROJ
-  9.9.0 (`scripts/gen_epsg_points.py`); the tests compare terrio with those frozen values.
+  9.9.1 (`scripts/gen_epsg_points.py`); the tests compare terrio with those frozen values.
 - **CRS listing** (`--only crs-list`, `scripts/compare_crs_list_with_gdal.py`): with GDAL on PROJ
   9.8.1, the CRSs EPSG and ESRI added or changed since (in a name, deprecation, an area of use or
-  its bounds, for example) are compared with PROJ 9.9.0's values instead of GDAL's, and reported as "not compared"
-  against GDAL: GDAL must have each changed field's PROJ 9.8.1 value and terrio its PROJ 9.9.0
-  value, and an added CRS must match PROJ 9.9.0's entry
+  its bounds, for example) are compared with PROJ 9.9.1's values instead of GDAL's, and reported as "not compared"
+  against GDAL: GDAL must have each changed field's PROJ 9.8.1 value and terrio its PROJ 9.9.1
+  value, and an added CRS must match PROJ 9.9.1's entry
   (`crates/terrio-crs/tests/data/crs_list_changes.json`, regenerated with
   `scripts/gen_crs_list_changes.py` from a dump of each PROJ). Any other field difference is
-  reported as one. With GDAL on PROJ 9.9.0 all are compared with GDAL.
+  reported as one. With GDAL on PROJ 9.9.1 all are compared with GDAL.
 - **ISEA** (`--only isea`): PROJ 9.9 replaced the method, so the comparison runs only on a GDAL
   whose PROJ computes isea as the frozen corpus's PROJ does, and reports its cases as not compared
   on another.

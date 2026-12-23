@@ -13,11 +13,11 @@ Usage:
     python scripts/compare_crs_list_with_gdal.py [--terrio target/release/terrio] [--json]
 
 Needs GDAL's Python bindings, with the PROJ version terrio's catalog was generated with
-(``scripts/gen_crs_catalog.py``, PROJ 9.9.0) for identical results. With GDAL on PROJ 9.8.1 (CI's
+(``scripts/gen_crs_catalog.py``, PROJ 9.9.1) for identical results. With GDAL on PROJ 9.8.1 (CI's
 reference, GDAL 3.12.2), the fields EPSG and ESRI changed between the two
 (``crates/terrio-crs/tests/data/crs_list_changes.json``, ``scripts/gen_crs_list_changes.py``) are
-reported as such and compared with PROJ 9.9.0's values: GDAL must have each changed field's PROJ
-9.8.1 value and terrio its PROJ 9.9.0 value, and a CRS added since is compared with PROJ 9.9.0's
+reported as such and compared with PROJ 9.9.1's values: GDAL must have each changed field's PROJ
+9.8.1 value and terrio its PROJ 9.9.1 value, and a CRS added since is compared with PROJ 9.9.1's
 entry. Known upstream PROJ/Esri area-of-use errors corrected in ``scripts/gen_crs_catalog.py``
 (``AREA_OVERRIDES``) are checked against the corrected values and reported apart. Any other
 difference is reported as one.
@@ -46,10 +46,10 @@ class _Missing:
 MISSING = _Missing()
 CHANGES = ROOT / "crates" / "terrio-crs" / "tests" / "data" / "crs_list_changes.json"
 
-# Pinned catalog counts for the CLI's wbprojection-fallback build (PROJ 9.9.0 snapshot, EPSG
-# v13.102). Missing registry entries must fail even if a newer GDAL database lists additional
+# Pinned catalog counts for the CLI's wbprojection-fallback build (PROJ 9.9.1 snapshot, EPSG
+# v13.108). Missing registry entries must fail even if a newer GDAL database lists additional
 # codes.
-EXPECTED_COUNTS = {"EPSG": 7961, "ESRI": 2582, "IAU_2015": 2201}
+EXPECTED_COUNTS = {"EPSG": 9439, "ESRI": 2582, "IAU_2015": 2201}
 
 # Intentional area-of-use corrections for upstream PROJ/Esri database errors (kept in sync with
 # AREA_OVERRIDES in scripts/gen_crs_catalog.py).
@@ -155,7 +155,7 @@ def main():
                 # and not counted as checked when GDAL lists it (a difference reported before the loop).
                 if expected is not None:
                     stale = ["listed"]
-                expected = added
+                expected = {"authority": authority, "code": int(e["code"]), **added}
             elif e["code"] in removed:
                 # A CRS the registry removed since GDAL's PROJ that terrio still lists.
                 differs.append(f"{authority}:{e['code']} is listed, though {changes['to']} removed it")

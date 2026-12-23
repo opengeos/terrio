@@ -66,7 +66,7 @@ precedence = "override"
 SPDX-FileCopyrightText = "Copyright (c) 2026 Qiusheng Wu and Terrio contributors"
 SPDX-License-Identifier = "MIT"
 
-# The EPSG Geodetic Parameter Dataset, owned by IOGP, through PROJ 9.9.0 and GDAL.
+# The EPSG Geodetic Parameter Dataset, owned by IOGP, through PROJ 9.9.1 and GDAL.
 [[annotations]]
 path = [
     "crates/terrio-crs/data/epsg.tsv.zst",
@@ -79,7 +79,7 @@ precedence = "override"
 SPDX-FileCopyrightText = ["International Association of Oil & Gas Producers (IOGP)", "Copyright (c) 2026 Qiusheng Wu and Terrio contributors"]
 SPDX-License-Identifier = "LicenseRef-EPSG AND MIT"
 
-# The grids of PROJ 9.9.0's database (data/sql/grid_alternatives.sql): names, download URLs and
+# The grids of PROJ 9.9.1's database (data/sql/grid_alternatives.sql): names, download URLs and
 # licence flags (scripts/gen_grid_catalog.py).
 [[annotations]]
 path = "crates/terrio-crs/data/grids.tsv"
@@ -95,9 +95,9 @@ precedence = "override"
 SPDX-FileCopyrightText = ["International Association of Oil & Gas Producers (IOGP)", "Copyright (c) 2026 Qiusheng Wu and Terrio contributors"]
 SPDX-License-Identifier = "LicenseRef-EPSG AND MIT"
 
-# Every EPSG and ESRI CRS in PROJ 9.9.0's WKT 2, GDAL WKT 1 and ESRI WKT 1 and PROJ's PROJJSON
+# Every EPSG and ESRI CRS in PROJ 9.9.1's WKT 2, GDAL WKT 1 and ESRI WKT 1 and PROJ's PROJJSON
 # of each: the EPSG Geodetic Parameter Dataset (IOGP) and Esri projection engine data (Apache-2.0),
-# through PROJ 9.9.0 (scripts/gen_projjson_corpus.py), and the differences terrio records from them.
+# through PROJ 9.9.1 (scripts/gen_projjson_corpus.py), and the differences terrio records from them.
 [[annotations]]
 path = [
     "crates/terrio-crs/tests/data/projjson_corpus_epsg.jsonl.zst",
@@ -111,14 +111,14 @@ SPDX-FileCopyrightText = ["International Association of Oil & Gas Producers (IOG
 SPDX-License-Identifier = "LicenseRef-EPSG AND Apache-2.0 AND MIT"
 
 # The names, deprecation, areas of use and bounds of the EPSG and ESRI CRSs added or changed between
-# PROJ 9.8.1's and PROJ 9.9.0's databases, as GDAL lists them (scripts/gen_crs_list_changes.py).
+# PROJ 9.8.1's and PROJ 9.9.1's databases, as GDAL lists them (scripts/gen_crs_list_changes.py).
 [[annotations]]
 path = "crates/terrio-crs/tests/data/crs_list_changes.json"
 precedence = "override"
 SPDX-FileCopyrightText = ["International Association of Oil & Gas Producers (IOGP)", "Copyright © 2010-2025 Esri", "Copyright (c) 2026 Qiusheng Wu and Terrio contributors"]
 SPDX-License-Identifier = "LicenseRef-EPSG AND Apache-2.0 AND MIT"
 
-# EPSG datums with the Esri datum names (Esri projection engine data, Apache-2.0, via PROJ 9.9.0).
+# EPSG datums with the Esri datum names (Esri projection engine data, Apache-2.0, via PROJ 9.9.1).
 [[annotations]]
 path = "crates/terrio-crs/data/datums.tsv.zst"
 precedence = "override"
@@ -131,8 +131,8 @@ precedence = "override"
 SPDX-FileCopyrightText = ["Copyright © 2010-2025 Esri", "International Association of Oil & Gas Producers (IOGP)", "Copyright (c) 2026 Qiusheng Wu and Terrio contributors"]
 SPDX-License-Identifier = "Apache-2.0 AND LicenseRef-EPSG AND MIT"
 
-# The registry CRSs terrio lists: EPSG v13.102 (IOGP), ESRI (Esri projection engine data,
-# Apache-2.0) and IAU_2015 (PROJ, MIT) names and areas of use, through PROJ 9.9.0's database and
+# The registry CRSs terrio lists: EPSG v13.108 (IOGP), ESRI (Esri projection engine data,
+# Apache-2.0) and IAU_2015 (PROJ, MIT) names and areas of use, through PROJ 9.9.1's database and
 # GDAL (scripts/gen_crs_catalog.py).
 [[annotations]]
 path = "crates/terrio-crs/data/crs_catalog.tsv.zst"
@@ -164,16 +164,16 @@ precedence = "override"
 SPDX-FileCopyrightText = ["International Association of Oil & Gas Producers (IOGP)", "Copyright © 2010-2025 Esri", "Copyright (c) 2026 Qiusheng Wu and Terrio contributors"]
 SPDX-License-Identifier = "LicenseRef-EPSG AND Apache-2.0 AND MIT"
 
-# The EPSG names and aliases and the ESRI aliases of CRSs PROJ 9.9.0 looks CRSs up by, with the
-# EPSG codes they stand for, from PROJ 9.9.0's database (scripts/gen_crs_names.py).
+# The EPSG names and aliases and the ESRI aliases of CRSs PROJ 9.9.1 looks CRSs up by, with the
+# EPSG codes they stand for, from PROJ 9.9.1's database (scripts/gen_crs_names.py).
 [[annotations]]
 path = "crates/terrio-crs/data/crs_names.tsv.zst"
 precedence = "override"
 SPDX-FileCopyrightText = ["International Association of Oil & Gas Producers (IOGP)", "Copyright © 2010-2025 Esri", "Copyright (c) 2026 Qiusheng Wu and Terrio contributors"]
 SPDX-License-Identifier = "LicenseRef-EPSG AND Apache-2.0 AND MIT"
 
-# The EPSG names and aliases and the ESRI aliases of vertical CRSs and datums PROJ 9.9.0
-# identifies vertical CRSs by, with the EPSG codes they stand for, from PROJ 9.9.0's database
+# The EPSG names and aliases and the ESRI aliases of vertical CRSs and datums PROJ 9.9.1
+# identifies vertical CRSs by, with the EPSG codes they stand for, from PROJ 9.9.1's database
 # (scripts/gen_vertical_names.py).
 [[annotations]]
 path = "crates/terrio-crs/data/vertical_names.tsv.zst"
@@ -226,7 +226,7 @@ precedence = "override"
 SPDX-FileCopyrightText = ["International Association of Oil & Gas Producers (IOGP)", "Copyright (c) 2026 Qiusheng Wu and Terrio contributors"]
 SPDX-License-Identifier = "LicenseRef-EPSG AND MIT"
 
-# IAU_2015 definitions from PROJ 9.9.0's data/sql/iau.sql (scripts/build_db_from_iau.py).
+# IAU_2015 definitions from PROJ 9.9.1's data/sql/iau.sql (scripts/build_db_from_iau.py).
 [[annotations]]
 path = ["crates/terrio-crs/data/iau.tsv.zst", "crates/terrio-crs/data/iau-source.json"]
 precedence = "override"
