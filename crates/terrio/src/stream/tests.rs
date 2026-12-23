@@ -3825,3 +3825,80 @@ fn remote_layer_is_chosen_by_name_whatever_the_urls_query() {
     }
     assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
 }
+
+#[cfg(all(feature = "flatgeobuf", feature = "parquet"))]
+#[test]
+fn fgb_direct_arrow_handles_zero_batch_bytes_and_io_error_prefix() {
+    use std::io::{Cursor, ErrorKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pts.fgb").to_string_lossy().into_owned();
+    let mut layer = Layer::new("pts");
+    layer.geom_type = Some(crate::vector::GeometryType::Point);
+    layer.add_field(FieldDef::new("id", FieldType::Integer));
+    for i in 0..25 {
+        layer.push(Feature { fid: i as u64, geometry: Some(Geometry::point(i as f64, 0.0)), attributes: vec![FieldValue::Integer(i)] });
+    }
+    let bytes =
+        fgb::to_bytes(&layer, &crate::drivers::vector::flatgeobuf::FlatGeobufOptions { spatial_index: false, ..Default::default() })
+            .unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+
+    // `batch_bytes == 0` must clamp the piece size to at least 1 byte instead of ending early,
+    // and `batch_size == 1` slices decoded pieces into single-row batches.
+    let mut reader = open_layers(&path, &Default::default(), 1).unwrap().remove(0);
+    reader.set_chunk_bytes(0);
+    let options = crate::arrow::ArrowWriteOptions { batch_size: 1, ..Default::default() };
+    let mut stream = ArrowStream::new(reader, None, &options).unwrap();
+    let mut rows = 0;
+    while let Some(batch) = stream.next_batch().unwrap() {
+        assert_eq!(batch.num_rows(), 1);
+        rows += 1;
+    }
+    assert_eq!(rows, 25);
+
+    // An I/O error mid-piece still delivers complete features already read, then fails once and
+    // does not emit a spurious empty batch on subsequent polls.
+    struct FailAfter {
+        inner: Cursor<Vec<u8>>,
+        limit: usize,
+    }
+    impl Read for FailAfter {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let pos = self.inner.position() as usize;
+            if pos >= self.limit {
+                return Err(std::io::Error::new(ErrorKind::ConnectionReset, "simulated reset"));
+            }
+            let max = (self.limit - pos).min(buf.len());
+            self.inner.read(&mut buf[..max])
+        }
+    }
+    let header_end = fgb::header_len(&bytes).unwrap();
+    let data = bytes[header_end..].to_vec();
+    let (_, header) = fgb::parse_header(&bytes).unwrap();
+    // Allow at least 5 complete features before failing mid-feature.
+    let mut off = 0usize;
+    for _ in 0..5 {
+        let len = u32::from_le_bytes(data[off..off + 4].try_into().unwrap()) as usize;
+        off += 4 + len;
+    }
+    let reader = FailAfter { inner: Cursor::new(data), limit: off + 2 };
+    let source = FgbSource::new(&path, BufReader::with_capacity(64, Box::new(reader) as Box<dyn Read + Send>), header, 2, None);
+    let mut stream = ArrowStream::new(
+        FeatureReader::new(layer, Box::new(source)),
+        None,
+        &crate::arrow::ArrowWriteOptions { batch_size: 2, ..Default::default() },
+    )
+    .unwrap();
+    let mut delivered = 0;
+    let err = loop {
+        match stream.next_batch() {
+            Ok(Some(batch)) => delivered += batch.num_rows(),
+            Ok(None) => panic!("expected I/O error after {delivered} rows"),
+            Err(e) => break e.to_string(),
+        }
+    };
+    assert_eq!(delivered, 5);
+    assert!(err.contains("simulated reset"), "{err}");
+    assert!(stream.next_batch().unwrap().is_none());
+}

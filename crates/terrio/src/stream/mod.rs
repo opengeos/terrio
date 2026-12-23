@@ -112,8 +112,16 @@ trait FeatureSource: Send {
         Ok(false)
     }
 
-    /// The same source from its first feature, as it was opened (before any batch was read or
-    /// column selected), when it can start over without opening the dataset again.
+    /// The next features as a record batch of `enc`, of at most `max` rows, for a source that
+    /// decodes its features into Arrow columns without a [`Feature`] each: `Some(Ok(None))` at the
+    /// end, and `None` when it cannot for this encoder, always or never from its first batch on.
+    #[cfg(feature = "parquet")]
+    fn next_record_batch(&mut self, _enc: &crate::arrow::ArrowEncoder, _max: usize) -> Option<Result<Option<arrow_array::RecordBatch>>> {
+        None
+    }
+
+    /// The same source from its first feature, with the fields selected so far, when it can start
+    /// over without opening the dataset again.
     fn reopen(&self) -> Option<Result<Box<dyn FeatureSource>>> {
         None
     }
@@ -164,16 +172,28 @@ struct UrlSource {
     url: std::sync::Arc<str>,
 }
 
+impl UrlSource {
+    /// An error of the source, naming the URL.
+    fn naming(&self, e: Error) -> Error {
+        match &self.copy {
+            Some(copy) => crate::dataset::naming_resolved_dataset(e, &self.url, copy),
+            None => crate::dataset::naming_remote_dataset(e, &self.url),
+        }
+    }
+}
+
 impl FeatureSource for UrlSource {
     fn filter_attributes(&mut self, expression: &crate::ops::sql::Expression) -> Result<()> {
         self.inner.filter_attributes(expression)
     }
 
     fn next_batch(&mut self) -> Result<Option<Vec<Feature>>> {
-        self.inner.next_batch().map_err(|e| match &self.copy {
-            Some(copy) => crate::dataset::naming_resolved_dataset(e, &self.url, copy),
-            None => crate::dataset::naming_remote_dataset(e, &self.url),
-        })
+        self.inner.next_batch().map_err(|e| self.naming(e))
+    }
+
+    #[cfg(feature = "parquet")]
+    fn next_record_batch(&mut self, enc: &crate::arrow::ArrowEncoder, max: usize) -> Option<Result<Option<arrow_array::RecordBatch>>> {
+        Some(self.inner.next_record_batch(enc, max)?.map_err(|e| self.naming(e)))
     }
 
     fn set_batch_bytes(&mut self, bytes: usize) {
@@ -264,21 +284,17 @@ impl FeatureSource for SelectedFields {
     }
 
     fn next_batch(&mut self) -> Result<Option<Vec<Feature>>> {
-        let Some(chunk) = self.inner.read_chunk(self.batch)? else { return Ok(None) };
-        let keep = &self.keep;
-        Ok(Some(
-            chunk
-                .features
-                .into_iter()
-                .map(|mut f| {
-                    f.attributes = keep
-                        .iter()
-                        .map(|&i| f.attributes.get_mut(i).map_or(FieldValue::Null, |v| std::mem::replace(v, FieldValue::Null)))
-                        .collect();
-                    f
-                })
-                .collect(),
-        ))
+        let Some(mut chunk) = self.inner.read_chunk(self.batch)? else { return Ok(None) };
+        keep_fields(&mut chunk.features, &self.keep);
+        Ok(Some(chunk.features))
+    }
+}
+
+/// Keeps only the attributes `keep` (indices into the features' fields) of features.
+fn keep_fields(features: &mut [Feature], keep: &[usize]) {
+    for f in features {
+        f.attributes =
+            keep.iter().map(|&i| f.attributes.get_mut(i).map_or(FieldValue::Null, |v| std::mem::replace(v, FieldValue::Null))).collect();
     }
 }
 
@@ -320,6 +336,9 @@ pub struct FeatureReader {
     /// The features read ahead, with their sizes (see [`feature_size`]), and the sum of those.
     buffer: VecDeque<(Feature, usize)>,
     buffered: usize,
+    started: bool,
+    #[cfg(feature = "parquet")]
+    batched: bool,
     done: bool,
     /// The most a chunk holds, about, in bytes, and the most read ahead.
     chunk_bytes: usize,
@@ -336,6 +355,9 @@ impl FeatureReader {
             source,
             buffer: VecDeque::new(),
             buffered: 0,
+            started: false,
+            #[cfg(feature = "parquet")]
+            batched: false,
             done: false,
             chunk_bytes: CHUNK_BYTES,
             list_types: BTreeMap::new(),
@@ -466,6 +488,10 @@ impl FeatureReader {
     ///
     /// If a name matches no field.
     pub fn select_fields(mut self, columns: &[String], batch: usize) -> Result<Self> {
+        #[cfg(feature = "parquet")]
+        if self.batched {
+            return Err(Error::InvalidArgument("cannot select fields after reading record batches".into()));
+        }
         let keep = self.field_indices(columns)?;
         if self.narrow(&keep)? {
             return Ok(self);
@@ -493,7 +519,7 @@ impl FeatureReader {
     /// (see [`FeatureSource::skip_geometry`]) and no feature is read yet; `false` otherwise, and
     /// the features keep their geometries.
     pub(crate) fn skip_geometry(&mut self) -> Result<bool> {
-        if !self.buffer.is_empty() || self.done {
+        if self.started || !self.buffer.is_empty() || self.done {
             return Ok(false);
         }
         self.source.skip_geometry()
@@ -502,7 +528,7 @@ impl FeatureReader {
     /// Keeps only the fields `keep` when the source reads only those from now on (see
     /// [`FeatureSource::select_columns`]) and no feature is read yet; `false` otherwise.
     pub(crate) fn narrow(&mut self, keep: &[usize]) -> Result<bool> {
-        if !self.buffer.is_empty() || self.done || !self.source.select_columns(keep)? {
+        if self.started || !self.buffer.is_empty() || self.done || !self.source.select_columns(keep)? {
             return Ok(false);
         }
         let fields = std::mem::replace(&mut self.layer.schema, crate::vector::Schema::new());
@@ -514,6 +540,7 @@ impl FeatureReader {
 
     fn fill(&mut self, n: usize) -> Result<()> {
         while !self.done && self.buffer.len() < n && self.buffered < self.chunk_bytes {
+            self.started = true;
             match self.source.next_batch()? {
                 Some(batch) => {
                     let sizes = crate::par::map_range(batch.len(), |i| feature_size(&batch[i]));
@@ -544,6 +571,23 @@ impl FeatureReader {
         let mut chunk = schema_of(&self.layer);
         chunk.features = self.buffer.drain(..n).map(|(f, _)| f).collect();
         Ok(Some(chunk))
+    }
+
+    /// The next features as a record batch, when the source decodes them into Arrow columns
+    /// itself (see [`FeatureSource::next_record_batch`]) and no feature is read yet.
+    #[cfg(feature = "parquet")]
+    pub(crate) fn next_record_batch(
+        &mut self,
+        enc: &crate::arrow::ArrowEncoder,
+        max: usize,
+    ) -> Option<Result<Option<arrow_array::RecordBatch>>> {
+        if !self.buffer.is_empty() || self.done {
+            return None;
+        }
+        let batch = self.source.next_record_batch(enc, max)?;
+        self.started = true;
+        self.batched = true;
+        Some(batch)
     }
 
     /// Pushes an attribute predicate into the source before the first batch: a GeoParquet file
@@ -1557,6 +1601,11 @@ struct FgbSource {
     batch: usize,
     batch_bytes: usize,
     bbox: Option<(f64, f64, f64, f64)>,
+    /// The file's columns to read, all without it.
+    keep: Option<Vec<usize>>,
+    /// The record batches decoded ahead and what they are decoded from.
+    #[cfg(feature = "parquet")]
+    ahead: FgbAhead,
     /// Set for a remote file read in place, from `data_start`: see [`FgbSource::open_remote`].
     #[cfg(remote)]
     remote: Option<FgbRemote>,
@@ -1566,6 +1615,19 @@ struct FgbSource {
     /// Whether a batch was asked for.
     #[cfg(remote)]
     started: bool,
+}
+
+/// The record batches a [`FgbSource`] decoded ahead, in the file's order.
+#[cfg(all(feature = "flatgeobuf", feature = "parquet"))]
+#[derive(Default)]
+struct FgbAhead {
+    batches: VecDeque<Result<arrow_array::RecordBatch>>,
+    /// The decoded piece currently being sliced into `rows`-sized batches, with the next row offset.
+    current: Option<(arrow_array::RecordBatch, usize)>,
+    /// The bytes read beyond the last piece decoded.
+    cut: Vec<u8>,
+    /// Whether the last feature was read.
+    ended: bool,
 }
 
 /// What a [`FgbSource`] reading a remote file in place knows of it.
@@ -1598,10 +1660,12 @@ impl FeatureSource for FgbSource {
             };
             return Some(FgbSource::open(copy.as_str(), self.batch, self.bbox).map(|(_, mut source)| {
                 source._copy = Some(copy);
+                source.keep = self.keep.clone();
                 Box::new(source) as Box<dyn FeatureSource>
             }));
         }
         Some(FgbSource::open(&self.path, self.batch, self.bbox).map(|(_, source)| {
+            let source = Self { keep: self.keep.clone(), ..source };
             // Read from the copy of the remote file this source reads.
             #[cfg(remote)]
             let source = Self { _copy: self._copy.clone(), ..source };
@@ -1609,16 +1673,48 @@ impl FeatureSource for FgbSource {
         }))
     }
 
-    fn next_batch(&mut self) -> Result<Option<Vec<Feature>>> {
-        #[cfg(remote)]
-        if !std::mem::replace(&mut self.started, true)
-            && let Some(remote) = &self.remote
-            && let Some(copy) = remote.copy.get()
-        {
-            let mut file = File::open(copy.as_str())?;
-            file.seek(SeekFrom::Start(remote.data_start))?;
-            (self.r, self._copy) = (BufReader::with_capacity(1 << 20, Box::new(file) as Box<dyn Read + Send>), Some(copy.clone()));
+    fn select_columns(&mut self, keep: &[usize]) -> Result<bool> {
+        self.keep = Some(keep.iter().map(|&i| self.keep.as_ref().map_or(i, |kept| kept[i])).collect());
+        Ok(true)
+    }
+
+    #[cfg(feature = "parquet")]
+    fn next_record_batch(&mut self, enc: &crate::arrow::ArrowEncoder, max: usize) -> Option<Result<Option<arrow_array::RecordBatch>>> {
+        // Under a bbox, the envelopes of decoded geometries choose the features.
+        if self.bbox.is_some() || !fgb::columns::fits(enc, &self.header, self.keep.as_deref()) {
+            return None;
         }
+        let rows = self.batch.min(max).max(1);
+        if let Some((batch, offset)) = &mut self.ahead.current {
+            let take = rows.min(batch.num_rows() - *offset);
+            let slice = batch.slice(*offset, take);
+            *offset += take;
+            if *offset == batch.num_rows() {
+                self.ahead.current = None;
+            }
+            return Some(Ok(Some(slice)));
+        }
+        if self.ahead.batches.is_empty() && !self.ahead.ended {
+            self.decode_ahead(enc, rows);
+        }
+        let batch = match self.ahead.batches.pop_front() {
+            Some(Ok(batch)) if batch.num_rows() > rows => {
+                let slice = batch.slice(0, rows);
+                self.ahead.current = Some((batch, rows));
+                Ok(Some(slice))
+            }
+            Some(Ok(batch)) => Ok(Some(batch)),
+            Some(Err(e)) => {
+                self.ahead = FgbAhead { ended: true, ..Default::default() };
+                Err(e)
+            }
+            None => Ok(None),
+        };
+        Some(batch)
+    }
+
+    fn next_batch(&mut self) -> Result<Option<Vec<Feature>>> {
+        self.start()?;
         let (mut raw, mut bytes) = (Vec::new(), 0);
         while raw.len() < self.batch && bytes < self.batch_bytes {
             let mut len = [0u8; 4];
@@ -1651,6 +1747,9 @@ impl FeatureSource for FgbSource {
         if let Some(rect) = self.bbox {
             features.retain(|feature| fgb::intersects(feature, rect));
         }
+        if let Some(keep) = &self.keep {
+            keep_fields(&mut features, keep);
+        }
         Ok(Some(features))
     }
 }
@@ -1663,6 +1762,139 @@ fn open_fgb(path: &str, batch: usize, bbox: Option<(f64, f64, f64, f64)>) -> Res
 
 #[cfg(feature = "flatgeobuf")]
 impl FgbSource {
+    /// Turns a remote file read in place to the copy of it made since it was opened, if any,
+    /// before the first batch is read.
+    fn start(&mut self) -> Result<()> {
+        #[cfg(remote)]
+        if !std::mem::replace(&mut self.started, true)
+            && let Some(remote) = &self.remote
+            && let Some(copy) = remote.copy.get()
+        {
+            let mut file = File::open(copy.as_str())?;
+            file.seek(SeekFrom::Start(remote.data_start))?;
+            (self.r, self._copy) = (BufReader::with_capacity(1 << 20, Box::new(file) as Box<dyn Read + Send>), Some(copy.clone()));
+        }
+        Ok(())
+    }
+
+    /// Decodes the next record batches of `enc`, one per piece and up to one piece per thread
+    /// (capped at `MAX_PIECES`), of about half of `batch_bytes` in the file each. An error follows
+    /// the batches read before it.
+    #[cfg(feature = "parquet")]
+    fn decode_ahead(&mut self, enc: &crate::arrow::ArrowEncoder, rows: usize) {
+        /// The most pieces of the file held at once, on hosts of many cores.
+        const MAX_PIECES: usize = 8;
+        let mut pieces: Vec<(Vec<u8>, Vec<usize>, u64)> = Vec::new();
+        let mut failed = None;
+        while pieces.len() < crate::par::threads().clamp(1, MAX_PIECES) && !self.ahead.ended {
+            match self.read_piece(rows) {
+                Ok((data, starts, error)) => {
+                    if !starts.is_empty() {
+                        let first = self.fid;
+                        self.fid += starts.len() as u64;
+                        pieces.push((data, starts, first));
+                    }
+                    self.ahead.ended |= error.is_some();
+                    failed = error;
+                }
+                Err(e) => (failed, self.ahead.ended) = (Some(e), true),
+            }
+        }
+        if self.ahead.ended
+            && failed.is_none()
+            && let Err(e) = fgb::check_count(self.fid, self.header.features_count)
+        {
+            failed = Some(e);
+        }
+        let (h, keep) = (&self.header, self.keep.as_deref());
+        let decoded = crate::par::map_range_coarse(pieces.len(), |i| {
+            let (data, starts, first) = &pieces[i];
+            match fgb::columns::record_batch(data, starts, h, keep, *first, enc) {
+                Ok(batch) => (Some(batch), None),
+                Err((k, err)) => {
+                    // On the cold error path, keep complete `rows`-sized batches before the
+                    // failing feature so callers still receive the valid prefix in file order.
+                    let good = (k / rows) * rows;
+                    let prefix = (good > 0)
+                        .then(|| fgb::columns::record_batch(&data[..starts[good]], &starts[..good], h, keep, *first, enc).ok())
+                        .flatten();
+                    (prefix, Some(err))
+                }
+            }
+        });
+        for (batch, error) in decoded {
+            if let Some(batch) = batch {
+                self.ahead.batches.push_back(Ok(batch));
+            }
+            if let Some(e) = error {
+                self.ahead.batches.push_back(Err(e));
+                return;
+            }
+        }
+        if let Some(e) = failed {
+            self.ahead.batches.push_back(Err(e));
+        }
+    }
+
+    /// The next piece of the file, of about `rows` features but no more than about half of
+    /// `batch_bytes` (and not so few that threads have little to do), and where each of its features
+    /// starts: a multiple of `rows` features when it holds as many, so that the batches made of it
+    /// are full. The last one when `ahead.ended` is then set, with an error if the file is cut
+    /// short or an I/O error occurs after these features.
+    #[cfg(feature = "parquet")]
+    fn read_piece(&mut self, rows: usize) -> Result<(Vec<u8>, Vec<usize>, Option<Error>)> {
+        self.start()?;
+        /// The least a piece holds, in bytes, when `batch_bytes` allows as much.
+        const LEAST: usize = 256 << 10;
+        // Half of what a batch may take, as the pieces of every thread are held together.
+        let most = self.batch_bytes.div_ceil(2).max(1);
+        let mut data = std::mem::take(&mut self.ahead.cut);
+        let (mut starts, mut at, mut cut_short) = (Vec::new(), 0, None);
+        loop {
+            // The size of the feature at `at`, once its prefix is read.
+            let size = data.get(at..).and_then(|b| b.first_chunk()).map(|b| u32::from_le_bytes(*b) as usize);
+            let end = size.map_or(at.checked_add(4), |n| at.checked_add(4)?.checked_add(n));
+            let end = end.ok_or_else(|| Error::InvalidData("FlatGeobuf: a feature too large for this platform".into()))?;
+            if size.is_some() && end <= data.len() {
+                starts.push(at);
+                at = end;
+                continue;
+            }
+            // What `rows` features take, by the size of those read so far.
+            let piece = at.checked_div(starts.len()).map_or(0, |size| rows.saturating_mul(size + 1)).max(LEAST).min(most);
+            if self.ahead.ended || at >= piece {
+                if self.ahead.ended && cut_short.is_none() && data.len() > at {
+                    let what = if size.is_none() { "feature size" } else { "feature" };
+                    cut_short = Some(Error::InvalidData(format!("FlatGeobuf: truncated {what}")));
+                }
+                break;
+            }
+            // Read as it comes rather than allocated from the (untrusted) size: the rest of a
+            // piece, or of a feature that goes beyond it.
+            let want = end.max(piece) - data.len();
+            data.reserve(want.min(piece));
+            match (&mut self.r).take(want as u64).read_to_end(&mut data) {
+                Ok(got) if got < want => self.ahead.ended = true,
+                Ok(_) => {}
+                Err(e) => {
+                    self.ahead.ended = true;
+                    cut_short = Some(e.into());
+                }
+            }
+        }
+        if self.ahead.ended {
+            data.truncate(at);
+        } else {
+            if starts.len() > rows {
+                let full = starts.len() - starts.len() % rows;
+                at = starts.get(full).copied().unwrap_or(at);
+                starts.truncate(full);
+            }
+            self.ahead.cut = data.split_off(at);
+        }
+        Ok((data, starts, cut_short))
+    }
+
     /// The features whose bounding box intersects `bbox`, as the eager reader keeps them (through
     /// the index when there is one): found while scanning, without the index.
     fn open(path: &str, batch: usize, bbox: Option<(f64, f64, f64, f64)>) -> Result<(Layer, Self)> {
@@ -1689,6 +1921,9 @@ impl FgbSource {
             batch,
             batch_bytes: source_bytes(CHUNK_BYTES),
             bbox,
+            keep: None,
+            #[cfg(feature = "parquet")]
+            ahead: FgbAhead::default(),
             #[cfg(remote)]
             remote: None,
             #[cfg(remote)]
@@ -3284,10 +3519,21 @@ impl ArrowStream {
 
     /// The next record batch; `None` at the end. A layer without features gives one empty batch.
     pub fn next_batch(&mut self) -> Result<Option<arrow_array::RecordBatch>> {
-        match self.reader.read_chunk(self.batch)? {
-            Some(c) => {
+        let result = match self.reader.next_record_batch(&self.enc, self.batch) {
+            Some(batch) => batch,
+            None => self.reader.read_chunk(self.batch).and_then(|c| c.map(|c| self.enc.encode(&c.features)).transpose()),
+        };
+        let batch = match result {
+            Ok(batch) => batch,
+            Err(e) => {
                 self.started = true;
-                self.enc.encode(&c.features).map(Some)
+                return Err(e);
+            }
+        };
+        match batch {
+            Some(batch) => {
+                self.started = true;
+                Ok(Some(batch))
             }
             None if !self.started => {
                 self.started = true;
