@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
@@ -29,7 +30,7 @@ import terrio  # noqa: E402
 import terrio.rio as rio  # noqa: E402
 import terrio.xarray as txr  # noqa: E402
 from terrio import _terrio  # noqa: E402
-from terrio.xarray import _io, _stac  # noqa: E402
+from terrio.xarray import _io, _stac, _zonal  # noqa: E402
 from terrio.xarray.exceptions import NoDataInBounds  # noqa: E402
 
 
@@ -606,7 +607,8 @@ def test_the_next_blocks_are_fetched_while_one_is_computed(tmp_path, monkeypatch
         compute()  # the read opens the file itself
         monkeypatch.setattr(_stac, "_opened_ahead", opened)
 
-        # What a computation that fails half way leaves is let go.
+        # What a computation that fails half way leaves is let go, also without a plan.
+        monkeypatch.setattr(_stac, "_begin_plans", lambda key: None)
         monkeypatch.setattr(_stac, "_AHEAD_SECONDS", 0.5)
         monkeypatch.setattr(_stac, "_AHEAD", _stac._ReadAhead())
         blocks = []
@@ -625,6 +627,546 @@ def test_the_next_blocks_are_fetched_while_one_is_computed(tmp_path, monkeypatch
         deadline = time.monotonic() + 20
         while _stac._AHEAD._files and time.monotonic() < deadline:
             time.sleep(0.05)
+        assert not _stac._AHEAD._files and _stac._AHEAD._nbytes == 0
+    finally:
+        server.close()
+        terrio.clear_http_cache()
+
+
+def test_zonal_stats_has_the_windows_it_reads_fetched_in_order(tmp_path, monkeypatch):
+    """Each window once, in dask's order, those near a zone only, whatever is computed from them."""
+    import dask
+
+    transform = _transform(0, 0)
+    profile = dict(
+        driver="GTiff", width=1024, height=1024, count=1, dtype="uint16", crs="EPSG:32631",
+        transform=transform, tiled=True, blockxsize=256, blockysize=256, nodata=0,
+    )  # fmt: skip
+    rng = np.random.default_rng(1)
+    names = [f"{band}{day}" for day in range(3) for band in ("red", "nir")]
+    for name in names:
+        with rio.open(tmp_path / f"{name}.tif", "w", **profile) as dst:
+            dst.write(rng.integers(1, 60000, (1, 1024, 1024)).astype("uint16"))
+    with rio.open(tmp_path / "weight.tif", "w", **profile) as dst:
+        dst.write(rng.integers(1, 100, (1, 1024, 1024)).astype("uint16"))
+    server = Server(tmp_path)
+    items = []
+    for day in range(3):
+        href = lambda n, b, day=day: f"{server.url}/{b}{day}.tif"  # noqa: E731
+        item = _item(f"i{day}", f"2023-07-0{day + 1}T00:00:00Z", href, transform)
+        item["properties"]["proj:shape"] = [1024, 1024]
+        item["bbox"] = None
+        items.append(item)
+    weight_url = f"{server.url}/weight.tif"
+    weight_item = _item("w0", "2023-07-01T00:00:00Z", lambda n, b: weight_url, transform)
+    weight_item["properties"]["proj:shape"] = [1024, 1024]
+    weight_item["bbox"] = None
+    x, y, size = transform.c, transform.f, transform.a
+    # Every tile but the last column's, and of the last row only the first.
+    features = []
+    for r in range(20, 1024, 128):
+        for c in range(20, 700, 128):
+            if r < 700 or c < 200:
+                w, e, n, s = x + c * size, x + (c + 60) * size, y - r * size, y - (r + 60) * size
+                ring = [[w, s], [e, s], [e, n], [w, n], [w, s]]
+                geometry = {"type": "Polygon", "coordinates": [ring]}
+                features.append({"type": "Feature", "properties": {}, "geometry": geometry})
+    zones = terrio.Layer.from_geojson(
+        {"type": "FeatureCollection", "features": features}, crs="EPSG:32631"
+    )
+    weight_wanted = 3 * 3 + 1
+    wanted = 3 * 2 * weight_wanted
+    chunks = {"time": 1, "y": 256, "x": 256}
+    opened, take, tell = _stac._opened_ahead, _stac._ReadAhead.take, _stac._Sequence.next
+    plan = _stac._ReadAhead.plan
+    fetched, read, ahead, guessed, planned = [], [], [], [], []
+
+    def recorded(path, window, *args):
+        fetched.append((path, window))
+        return opened(path, window, *args)
+
+    def taken(self, key):
+        read.append(key[:2])  # before the wait
+        found = take(self, key)
+        ahead.append(found is not None)
+        return found
+
+    def told(self, *args):
+        guessed.append(args)
+        return tell(self, *args)
+
+    def in_order(self, windows, owner=None):
+        windows = list(windows)
+        planned.extend(window[0][:2] for window in windows)
+        plan(self, windows, owner=owner)
+
+    monkeypatch.setattr(_stac, "_begin_plans", lambda key: None)  # that of any computation
+    monkeypatch.setattr(_stac, "_opened_ahead", recorded)
+    monkeypatch.setattr(_stac._ReadAhead, "take", taken)
+    monkeypatch.setattr(_stac._Sequence, "next", told)
+    monkeypatch.setattr(_stac._ReadAhead, "plan", in_order)
+
+    def stats(weighted=False, numpy_weights=False, batch_bytes=None, scheduler="threads"):
+        terrio.clear_http_cache()
+        monkeypatch.setattr(_stac, "_AHEAD", _stac._ReadAhead())
+        for seen in (fetched, read, ahead, guessed, planned):
+            seen.clear()
+        ds = txr.open_stac(items, ["red", "nir"], chunks=chunks, masked=True)
+        ndvi = (ds.nir - ds.red) / (ds.nir + ds.red)
+        weights = None
+        if weighted:
+            w_ds = txr.open_stac([weight_item], ["red"], chunks=chunks, masked=True)
+            weights = w_ds.red.isel(time=0, drop=True).astype("float32")
+            weights = weights.compute() if numpy_weights else weights
+        terrio.clear_http_cache()
+        monkeypatch.setattr(_stac, "_AHEAD", _stac._ReadAhead())
+        for seen in (fetched, read, ahead, guessed, planned):
+            seen.clear()
+        with dask.config.set(scheduler=scheduler, num_workers=2):
+            out = ndvi.terrio.zonal_stats(
+                zones,
+                stats=["mean", "count", *["weighted_mean"] * weighted],
+                weights=weights,
+                batch_bytes=batch_bytes,
+            )
+        if not guessed:  # a guess can be wrong
+            assert not _stac._AHEAD._files and _stac._AHEAD._nbytes == 0
+        assert not _stac._AHEAD._planned and not _stac._AHEAD._to_start
+        return out.values
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(_stac, "_plan_reads", lambda *args, **kwargs: [])
+            alone = stats()
+            assert guessed
+        for options in (
+            {},
+            {"batch_bytes": 1 << 20},  # several computations
+            {"batch_bytes": 1 << 30},
+            {"scheduler": "sync"},
+        ):
+            np.testing.assert_array_equal(stats(**options), alone, err_msg=str(options))
+            assert not guessed, options
+            assert len(read) == len(set(read)) == wanted, options
+            assert sorted(set(fetched)) == sorted(read) and len(fetched) == wanted
+            assert sum(ahead) >= 0.5 * wanted, options  # a slow thread can be late
+            at = {key: i for i, key in enumerate(planned)}
+            # Reversed, it would be 10 at least. (One read can come late: its worker waits.)
+            assert np.mean([abs(at[key] - i) for i, key in enumerate(read)]) <= 5, options
+        with monkeypatch.context() as patch:
+            patch.setattr(_stac, "_plan_reads", lambda *args, **kwargs: [])
+            weighted_alone = stats(True)
+        for numpy_weights in (False, True):
+            np.testing.assert_array_equal(stats(True, numpy_weights), weighted_alone)
+            expected = wanted + (0 if numpy_weights else weight_wanted)
+            assert not guessed and len(read) == len(set(read)) == expected
+            assert sorted(set(fetched)) == sorted(read) and len(fetched) == expected
+            if not numpy_weights:
+                assert sum(path == weight_url for path, _ in planned) == weight_wanted
+                assert sum(path == weight_url for path, _ in fetched) == weight_wanted
+
+        # Zones that take longer to reduce than files are kept without a read: still read once.
+        with monkeypatch.context() as patch:
+            patch.setattr(_stac, "_AHEAD_SECONDS", 0.05)
+            slow = _zonal._parts
+            patch.setattr(_zonal, "_parts", lambda *args: time.sleep(0.3) or slow(*args))
+            np.testing.assert_array_equal(stats(batch_bytes=1 << 20), alone)
+            assert len(fetched) == len(set(fetched)) == wanted and not guessed
+
+        # A plan that cannot be made only costs its gain.
+        def broken(arrays):
+            raise AttributeError("another version of dask")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(_stac, "_scheduled_graph", broken)
+            np.testing.assert_array_equal(stats(), alone)
+            assert guessed and not planned
+
+        # A computation that fails lets go of what was planned.
+        def fails(block):
+            raise ValueError("stopped")
+
+        planned.clear()
+        monkeypatch.setattr(_stac, "_AHEAD", _stac._ReadAhead())
+        red = txr.open_stac(items, ["red"], chunks=chunks).red
+        bad = red.copy(data=red.data.map_blocks(fails, meta=red.data._meta))
+        with pytest.raises(ValueError, match="stopped"):
+            bad.terrio.zonal_stats(zones, stats=["mean"])
+        assert planned and not _stac._AHEAD._planned and not _stac._AHEAD._to_start
+        assert not _stac._AHEAD._files and _stac._AHEAD._nbytes == 0
+
+        # With a limit on the threads, or read by another process: not planned.
+        with monkeypatch.context() as patch:
+            patch.setattr(_terrio, "max_threads", lambda: 2)
+            np.testing.assert_array_equal(stats(), alone)
+            assert not planned and guessed
+        with terrio.thread_limit(2):
+            np.testing.assert_array_equal(stats(), alone)
+            assert not planned
+        np.testing.assert_array_equal(stats(scheduler="processes"), alone)
+        assert not planned
+    finally:
+        server.close()
+        terrio.clear_http_cache()
+
+
+@pytest.mark.parametrize("scheduler", ["threads", "sync"])
+def test_any_computation_has_the_windows_it_reads_fetched_in_order(
+    tmp_path, monkeypatch, scheduler
+):
+    import dask
+
+    rng = np.random.default_rng(1)
+    transform = _transform(0, 0)
+    profile = dict(
+        driver="GTiff", width=512, height=512, count=1, dtype="uint16", crs="EPSG:32631",
+        transform=transform, tiled=True, blockxsize=128, blockysize=128, nodata=0,
+    )  # fmt: skip
+    pixels = {}
+    for name in ("red", "nir", "scl"):
+        pixels[name] = rng.integers(1, 1000, (6, 512, 512)).astype("uint16")
+        for day in range(6):
+            with rio.open(tmp_path / f"{name}{day}.tif", "w", **profile) as dst:
+                dst.write(pixels[name][day : day + 1])
+    server = Server(tmp_path)
+    items = []
+    for day in range(6):
+        url = f"{server.url}/{{}}{day}.tif".format
+        item = _item(
+            f"a{day}", f"2023-07-{day + 1:02}T00:00:00Z", lambda n, b, u=url: u(b), transform
+        )
+        item["assets"] = {n: {**item["assets"]["red"], "href": url(n)} for n in pixels}
+        item["properties"]["proj:shape"] = [512, 512]
+        item["bbox"] = None
+        items.append(item)
+    start, plan, tell = _stac._ReadAhead.start, _stac._ReadAhead.plan, _stac._Sequence.next
+    take = _stac._ReadAhead.take
+    fetched, planned, read, guessed = [], [], [], []
+
+    def recorded(self, key, *args):  # started, as a read can come before its fetch runs
+        new = key not in self._files
+        started = start(self, key, *args)
+        if new and started:
+            fetched.append(key[:2])
+        return started
+
+    def in_order(self, windows, owner=None):
+        windows = list(windows)
+        planned.extend(window[0][:2] for window in windows)
+        plan(self, windows, owner=owner)
+
+    def taken(self, key):
+        read.append(key[:2])
+        return take(self, key)
+
+    def told(self, *args):
+        guessed.append(args)
+        return tell(self, *args)
+
+    monkeypatch.setattr(_stac._ReadAhead, "start", recorded)
+    monkeypatch.setattr(_stac._ReadAhead, "plan", in_order)
+    monkeypatch.setattr(_stac._ReadAhead, "take", taken)
+    monkeypatch.setattr(_stac._Sequence, "next", told)
+    monkeypatch.setattr(_stac, "_AHEAD", _stac._ReadAhead())
+
+    def cube():
+        terrio.clear_http_cache()
+        for seen in (fetched, planned, read, guessed):
+            seen.clear()
+        chunks = {"time": 1, "y": 128, "x": 128}
+        return txr.open_stac(items, list(pixels), chunks=chunks, masked=True)
+
+    def nothing_left():
+        ahead = _stac._AHEAD
+        assert not (ahead._planned or ahead._to_start or ahead._files or ahead._nbytes)
+        assert not (_stac._EXPECTED or _stac._BEGUN)
+
+    red, nir, scl = (pixels[name].astype("float32") for name in ("red", "nir", "scl"))
+    masked = [np.where(scl > 300, band, np.nan) for band in (red, nir)]
+    ndvi = (masked[1] - masked[0]) / (masked[1] + masked[0])
+    clear = lambda ds: ds[["red", "nir"]].where(ds.scl > 300)  # noqa: E731
+    calculations = {
+        "as they are": (lambda ds: ds.red, red, 96),
+        "a mean": (lambda ds: ds.red.mean("time"), red.mean(0), 96),
+        "an index, its mask fused in both bands": (
+            lambda ds: ((ds.nir - ds.red) / (ds.nir + ds.red)).where(ds.scl > 300).mean("time"),
+            np.nanmean(ndvi, 0),
+            288,
+        ),
+        "a median of bands that share a mask": (
+            lambda ds: clear(ds).chunk(time=-1).median("time").nir,
+            np.nanmedian(masked[1], 0),
+            192,
+        ),
+        "a part": (lambda ds: ds.red[2:4, 100:200, 300:301], red[2:4, 100:200, 300:301], 4),
+        "over y": (lambda ds: ds.nir.transpose("x", "y", "time").sum("y"), None, 96),
+    }
+    try:
+        with dask.config.set(scheduler=scheduler, num_workers=2):
+            for name, (calculation, expected, count) in calculations.items():
+                if expected is None:
+                    expected = nir.transpose(2, 1, 0).sum(1)
+                ds = cube()
+                np.testing.assert_allclose(
+                    calculation(ds).values, expected, rtol=1e-5, atol=1e-6, err_msg=name
+                )
+                assert len(planned) == len(set(planned)) == len(read) == count, name
+                assert sorted(planned) == sorted(read), name
+                # Those whose turn came before there was room are read without it.
+                assert len(fetched) == len(set(fetched)) >= count // 2, name
+                assert set(fetched) <= set(planned), name
+                assert not guessed, name
+                at = {key: i for i, key in enumerate(planned)}
+                far = np.mean([abs(at[key] - i) for i, key in enumerate(read)])
+                # On one thread, but for the order of the blocks that one task reads.
+                assert far <= (2 if scheduler == "sync" and "share" not in name else 8), name
+                nothing_left()
+
+            # Two computations at once: dask may tell of the first one only.
+            ds = cube()
+            with ThreadPoolExecutor(2) as pool:
+                both = [pool.submit(lambda v=v: ds[v].values) for v in ("red", "nir")]
+                for future, band in zip(both, (red, nir), strict=True):
+                    np.testing.assert_array_equal(future.result(), band)
+            assert not (_stac._AHEAD._planned or _stac._EXPECTED or _stac._BEGUN)
+
+            # A computation that fails lets go of what was planned.
+            def fail(block, block_info=None):
+                if block_info[0]["chunk-location"] == (3, 1, 1):
+                    raise ValueError("stopped here")
+                return block
+
+            ds = cube()
+            with pytest.raises(ValueError, match="stopped here"):
+                ds.red.data.map_blocks(fail, meta=np.empty((0, 0, 0), "float32")).compute()
+            assert planned and not _stac._EXPECTED and not _stac._BEGUN
+            assert not _stac._AHEAD._planned
+
+            # Many files are fetched at once: not when the caller limits the threads.
+            ds = cube()
+            with terrio.thread_limit(2):
+                np.testing.assert_array_equal(ds.red.values, red)
+            assert not planned and guessed
+
+            # A state of dask that is not as expected only costs the gain.
+            ds = cube()
+            with monkeypatch.context() as patch:
+                patch.setattr(_stac, "_blocks_in", lambda task: 1 / 0)
+                np.testing.assert_array_equal(ds.red.values, red)
+            assert not planned and guessed
+
+        # Where other processes read, this one fetches nothing.
+        ds = cube()
+        np.testing.assert_array_equal(ds.red[:1].compute(scheduler="processes"), red[:1])
+        assert not planned and not fetched and not _stac._EXPECTED
+    finally:
+        server.close()
+        terrio.clear_http_cache()
+
+
+def test_a_plan_under_way_is_waited_for_and_not_kept_in_a_forked_child(monkeypatch):
+    """A read that comes while another thread starts the plan is one of the plan too."""
+    for name in ("_EXPECTED", "_BEGUN", "_PLANS_LOCK", "_AHEAD", "_BLOCK_READS", "_EXTRA"):
+        monkeypatch.setattr(_stac, name, getattr(_stac, name))
+    planning, go_on = threading.Event(), threading.Event()
+
+    class Slow(_stac._ReadAhead):
+        def plan(self, windows, owner=None):
+            planning.set()
+            assert go_on.wait(20)
+            super().plan(windows, owner=owner)
+
+    _stac._AHEAD = Slow()
+    _stac._EXPECTED = {1: {name: (name, 1, lambda: None) for name in "ab"}}
+    _stac._BEGUN = {}
+    seen = []
+
+    def second():
+        _stac._begin_plans("b")
+        seen.append(_stac._AHEAD.is_planned("b"))
+
+    threads = [threading.Thread(target=_stac._begin_plans, args="a")]
+    threads[0].start()
+    assert planning.wait(20)
+    threads.append(threading.Thread(target=second))
+    threads[1].start()
+    threads[1].join(0.2)
+    assert not seen
+    go_on.set()
+    for thread in threads:
+        thread.join(20)
+    assert seen == [True] and not _stac._EXPECTED and list(_stac._BEGUN) == [1]
+
+    # A fork can come while a thread holds the lock.
+    _stac._EXPECTED[2] = {}
+    with _stac._PLANS_LOCK:
+        _stac._renew_block_reads()
+        assert not _stac._PLANS_LOCK.locked() and not (_stac._EXPECTED or _stac._BEGUN)
+
+
+def test_a_plan_fetches_in_order_as_room_comes_and_can_be_forgotten(monkeypatch):
+    monkeypatch.setattr(_stac, "_PLANNED_WINDOWS", 2)
+    ahead = _stac._ReadAhead()
+    started = []
+
+    def fetched(name):
+        with ahead._lock:
+            future = ahead._files[name][0]
+        future.result(20)
+        return ahead.take(name)
+
+    def windows(names):
+        return [(n, 1, lambda n=n: started.append(n) or n) for n in names]
+
+    ahead.plan([("large", _stac._AHEAD_BYTES + 1, lambda: "never"), *windows("abcde")])
+    assert list(ahead._files) == ["a", "b"] and not ahead.is_planned("large")
+    assert ahead.is_planned("a") and ahead.is_planned("e")
+    assert fetched("a") == "a" and not ahead.is_planned("a")
+    assert list(ahead._files) == ["b", "c"]
+    assert ahead.take("d") is None  # read before its turn: not fetched any more
+    assert fetched("b") == "b" and fetched("c") == "c"
+    assert list(ahead._files) == ["e"] and "d" not in started
+    ahead.plan(windows("fgh"))
+    ahead._files["e"][0].result(20)
+    ahead._files["f"][0].result(20)
+    ahead.forget(["e", "f", "g"])
+    assert list(ahead._files) == ["h"] and ahead._nbytes == 1  # started in the place they left
+    assert ahead._planned == {"h"}
+
+    # A guess, however late, does not take the place of a planned window.
+    monkeypatch.setattr(_stac, "_AHEAD_WINDOWS", 1)
+    ahead._reads += 1000
+    assert not ahead.start("guess", 1, lambda: "guess", 1)
+    assert fetched("h") == "h" and ahead.start("guess", 1, lambda: "guess", 1)
+    assert fetched("guess") == "guess"
+
+    # Plan-scoped ownership: one plan exiting does not drop a window still owned by another.
+    owner_a, owner_b = object(), object()
+    ahead.plan(windows(["shared", "only_a"]), owner=owner_a)
+    ahead.plan(windows(["shared"]), owner=owner_b)
+    ahead._files["shared"][0].result(20)
+    ahead._files["only_a"][0].result(20)
+    ahead.forget(["shared", "only_a"], owner=owner_a)
+    assert list(ahead._files) == ["shared"] and ahead.is_planned("shared")
+    assert fetched("shared") == "shared"
+    # Re-planned by owner_b after owner_a consumed it: owner_a's cleanup leaves owner_b intact.
+    ahead.plan(windows(["reused"]), owner=owner_a)
+    assert fetched("reused") == "reused"
+    ahead.plan(windows(["reused"]), owner=owner_b)
+    ahead._files["reused"][0].result(20)
+    ahead.forget(["reused"], owner=owner_a)
+    assert list(ahead._files) == ["reused"] and ahead.is_planned("reused")
+    ahead.forget(["reused"], owner=owner_b)
+    assert not ahead._files and not ahead._planned
+
+    # A running fetch that cannot be cancelled keeps its budget until completion.
+    monkeypatch.setattr(_stac, "_PLANNED_WINDOWS", 1)
+    busy_started = threading.Event()
+    busy_release = threading.Event()
+    next_started = threading.Event()
+
+    def slow_fetch():
+        busy_started.set()
+        busy_release.wait(10)
+        return "busy"
+
+    def next_fetch():
+        next_started.set()
+        return "next"
+
+    owner_x, owner_y = object(), object()
+    ahead.plan([("busy", 1, slow_fetch)], owner=owner_x)
+    assert busy_started.wait(10)
+    ahead.plan([("next", 1, next_fetch)], owner=owner_y)
+    assert list(ahead._files) == ["busy"] and list(ahead._to_start) == ["next"]
+    ahead.forget(["busy"], owner=owner_x)
+    assert not ahead._files and ahead._nbytes == 0
+    assert ahead._draining == 1 and ahead._draining_bytes == 1
+    assert not next_started.is_set() and list(ahead._to_start) == ["next"]
+    busy_release.set()
+    assert next_started.wait(10)
+    assert fetched("next") == "next"
+    assert ahead._draining == 0 and ahead._draining_bytes == 0
+
+
+def test_plan_reads_orders_dependencies_above_window_limit(tmp_path, monkeypatch):
+    """A single output over >128 source windows still plans them in dask's execution order."""
+    from datetime import datetime, timedelta, timezone
+
+    import dask
+
+    transform = _transform(0, 0)
+    profile = dict(
+        driver="GTiff", width=32, height=32, count=1, dtype="uint16", crs="EPSG:32631",
+        transform=transform, tiled=True, blockxsize=16, blockysize=16, nodata=0,
+    )  # fmt: skip
+    with rio.open(tmp_path / "red.tif", "w", **profile) as dst:
+        dst.write(np.full((1, 32, 32), 100, dtype="uint16"))
+    server = Server(tmp_path)
+    n_days = _stac._PLANNED_WINDOWS + 32
+    t0 = datetime(2023, 1, 1, tzinfo=timezone.utc)
+    items = []
+    for day in range(n_days):
+        when = (t0 + timedelta(days=day)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        url = f"{server.url}/red.tif?t={day}"
+        item = _item(f"d{day}", when, lambda n, b, url=url: url, transform)
+        item["properties"]["proj:shape"] = [32, 32]
+        item["bbox"] = None
+        items.append(item)
+    x, y, size = transform.c, transform.f, transform.a
+    ring = [
+        [x, y - 32 * size],
+        [x + 32 * size, y - 32 * size],
+        [x + 32 * size, y],
+        [x, y],
+        [x, y - 32 * size],
+    ]
+    zones = terrio.Layer.from_geojson(
+        {
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {},
+                    "geometry": {"type": "Polygon", "coordinates": [ring]},
+                }
+            ],
+        },
+        crs="EPSG:32631",
+    )
+    take, tell, plan = _stac._ReadAhead.take, _stac._Sequence.next, _stac._ReadAhead.plan
+    read, guessed, planned = [], [], []
+
+    def taken(self, key):
+        read.append(key[:2])
+        return take(self, key)
+
+    def told(self, *args):
+        guessed.append(args)
+        return tell(self, *args)
+
+    def in_order(self, windows, owner=None):
+        windows = list(windows)
+        planned.extend(window[0][:2] for window in windows)
+        plan(self, windows, owner=owner)
+
+    monkeypatch.setattr(_stac, "_begin_plans", lambda key: None)  # that of any computation
+    monkeypatch.setattr(_stac._ReadAhead, "take", taken)
+    monkeypatch.setattr(_stac._Sequence, "next", told)
+    monkeypatch.setattr(_stac._ReadAhead, "plan", in_order)
+    monkeypatch.setattr(_stac, "_AHEAD", _stac._ReadAhead())
+    try:
+        terrio.clear_http_cache()
+        ds = txr.open_stac(items, ["red"], chunks={"time": 1, "y": 32, "x": 32}, masked=True)
+        with dask.config.set(scheduler="sync"):
+            out = (
+                ds.red.mean("time").expand_dims(band=[0]).terrio.zonal_stats(zones, stats=["mean"])
+            )
+        np.testing.assert_allclose(out.values, [[[100.0]]])
+        assert not guessed
+        assert len(planned) == len(read) == n_days
+        assert planned[: _stac._PLANNED_WINDOWS] == read[: _stac._PLANNED_WINDOWS]
+        assert not _stac._AHEAD._planned and not _stac._AHEAD._to_start
         assert not _stac._AHEAD._files and _stac._AHEAD._nbytes == 0
     finally:
         server.close()
@@ -1056,6 +1598,123 @@ def _reprojected(ds, path, resampling="nearest"):
             resampling=Resampling[resampling],
         )
     return out
+
+
+@pytest.mark.parametrize("overviews", [True, False])
+@pytest.mark.parametrize("resolution", [None, 45, 200])
+@pytest.mark.parametrize("resampling", ["nearest", "bilinear", "average"])
+def test_reprojected_and_coarser_items_are_fetched_ahead(
+    tmp_path, monkeypatch, overviews, resolution, resampling
+):
+    """The pixels of local files, each window fetched once and before its read."""
+    from terrio.rio.warp import transform
+
+    (x,), (y,) = transform("EPSG:32631", "EPSG:32632", [X0 + 600.0], [Y0 - 300.0])
+    grids = {"a": ("EPSG:32631", _transform(0, 0))}
+    grids["y"] = grids["z"] = (
+        "EPSG:32632",
+        Affine(10.0, 0.0, round(x, -1), 0.0, -10.0, round(y, -1)),
+    )
+    for k, (name, (crs, grid)) in enumerate(grids.items()):
+        _write(tmp_path / f"{name}_red.tif", k, grid, crs=crs, size=700)
+        if overviews:
+            with rio.open(tmp_path / f"{name}_red.tif", "r+") as dst:
+                dst.build_overviews([2, 4, 8], rio.enums.Resampling.average)
+    server = Server(tmp_path)
+
+    def cube(root):
+        items = [
+            _item(name, f"2023-07-0{day}T00:00:00Z", lambda n, b: f"{root}/{n}_{b}.tif", grid,
+                  crs=crs, size=700)
+            for day, name in enumerate("azy", 1) for crs, grid in [grids[name]]
+        ]  # fmt: skip
+        for item in items:
+            item["bbox"] = None
+        options = {} if resolution is None else {"resolution": resolution}
+        chunks = {"time": 1, "y": 128, "x": 128}
+        return txr.open_stac(
+            items, ["red"], geometry=(X0, Y0 - 9000, X0 + 9000, Y0), crs="EPSG:32631",
+            dst_crs="EPSG:32631", chunks=chunks, resampling=resampling, masked=True, **options,
+        ).red  # fmt: skip
+
+    plan, take = _stac._ReadAhead.plan, _stac._ReadAhead.take
+    start = _stac._ReadAhead.start
+    planned, read, fetched, on = [], [], [], [True]
+
+    def planned_too(self, windows, owner=None):
+        windows = list(windows) if on[0] else []
+        planned.extend(window[0] for window in windows)
+        plan(self, windows, owner=owner)
+
+    def taken(self, key):
+        read.append(key)
+        return take(self, key)
+
+    def recorded(self, key, *args):  # started, as a read can come before its fetch runs
+        new = key not in self._files
+        started = on[0] and start(self, key, *args)
+        if new and started:
+            fetched.append(key)
+        return started
+
+    monkeypatch.setattr(_stac._ReadAhead, "plan", planned_too)
+    monkeypatch.setattr(_stac._ReadAhead, "take", taken)
+    monkeypatch.setattr(_stac._ReadAhead, "start", recorded)
+    monkeypatch.setattr(_stac, "_AHEAD", _stac._ReadAhead())
+    try:
+        expected = cube(tmp_path).values
+        assert np.isfinite(expected).any(axis=(1, 2)).all()
+        for seen in (planned, read, fetched):
+            seen.clear()
+        requests = []
+        for ahead in (False, True):
+            on[0] = ahead
+            terrio.clear_http_cache()
+            remote = cube(server.url)
+            server.log.clear()
+            np.testing.assert_array_equal(remote.values, expected)
+            requests.append(len(server.log))
+            if not ahead:
+                read.clear()
+        assert planned and set(planned) == set(read)
+        assert len(fetched) == len(set(fetched)) >= len(planned) // 2
+        # The window fetched is the one read: opening each file is all that is added.
+        assert requests[1] <= requests[0] + 2 * len(planned)
+        ahead = _stac._AHEAD
+        assert not (ahead._planned or ahead._to_start or ahead._files or ahead._nbytes)
+    finally:
+        server.close()
+        terrio.clear_http_cache()
+
+
+def test_the_window_of_an_overview_is_fetched_ahead_when_it_has_the_room(tmp_path):
+    """Then its read asks for nothing. Without an overview near, a coarse window can be large."""
+    _write(tmp_path / "a.tif", 1, _transform(0, 0))
+    with rio.open(tmp_path / "a.tif", "r+") as dst:
+        dst.build_overviews([2, 4], rio.enums.Resampling.average)
+    server = Server(tmp_path)
+    try:
+        for level, room, is_fetched in (
+            (None, 1.0, True),
+            (1, 1 / 16, True),
+            (None, 1 / 16, False),
+        ):
+            size = SIZE if level is None else -(-SIZE // 4)
+            whole = (0, 0, size, size)
+            terrio.clear_http_cache()
+            raster = _stac._opened_ahead(
+                f"{server.url}/a.tif", (0, 0, SIZE, SIZE), [],
+                lambda raster, whole=whole, level=level: (None, whole, level),
+                int(SIZE * SIZE * 2 * room),
+            )  # fmt: skip
+            server.log.clear()
+            raster.read([1], window=whole, overview=level)
+            assert (not server.log) == is_fetched
+        with pytest.raises(terrio.InvalidArgumentError):
+            raster._prefetch_window((0, 0, 1, 1), 2)
+    finally:
+        server.close()
+        terrio.clear_http_cache()
 
 
 @pytest.mark.parametrize("when", ["2023-07-01T00:00:00Z", "2023-07-09T00:00:00Z"])

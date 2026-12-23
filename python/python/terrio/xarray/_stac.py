@@ -14,6 +14,7 @@ import re
 import sys
 import threading
 import warnings
+import weakref
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
@@ -106,6 +107,10 @@ _EXTRA = _ExtraReads()
 _AHEAD_BLOCKS = 8
 _AHEAD_WINDOWS = 32
 _AHEAD_BYTES = 256 << 20
+# `zonal_stats` knows the windows it will read (`_plan_reads`), and has more of them fetched: a
+# connection to a cloud store across an ocean brings 1 to 2 MB/s, so it takes many to fill a link.
+_PLANNED_WINDOWS = 128
+_AHEAD_THREADS = 48  # 128 are no faster on Sentinel-2 on S3, and hold about 190 MB more
 _AHEAD_SECONDS = 10.0  # without a read, after which what was fetched is let go
 _SEQUENCE_BLOCKS = 4096  # how far back the order of a variable's blocks is known
 
@@ -114,33 +119,118 @@ class _ReadAhead:
     """Files opened ahead of their read, with the bytes of a window fetched."""
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()  # `plan`, `take` and `forget` call `start` with it held
         self._pool: ThreadPoolExecutor | None = None
         # By `_ahead_key`: the file, the bytes of its pixels, and the reads before it.
         self._files: OrderedDict[Any, tuple[Future[Any], int, int]] = OrderedDict()
         self._nbytes = 0
         self._reads = 0
         self._timer: threading.Timer | None = None
+        # The windows known to come: those not started, in order, and all that were not read yet.
+        self._to_start: OrderedDict[Any, tuple[int, Callable[[], Any]]] = OrderedDict()
+        self._planned: set[Any] = set()
+        self._owners: dict[Any, set[Any]] = {}
+        # Running fetches dropped before they finished; they keep their budget until done.
+        self._draining = 0
+        self._draining_bytes = 0
+        self._advancing = False
 
-    def start(self, key: Any, nbytes: int, fetch: Callable[[], Any]) -> bool:
+    def plan(
+        self, windows: Iterable[tuple[Any, int, Callable[[], Any]]], owner: Any = None
+    ) -> None:
+        """Fetches these windows after those planned before, as room comes."""
+        with self._lock:
+            for key, nbytes, fetch in windows:
+                if nbytes <= _AHEAD_BYTES:
+                    if key not in self._files:
+                        self._to_start[key] = nbytes, fetch
+                    self._owners.setdefault(key, set()).add(owner)
+                    self._planned.add(key)
+            self._advance()
+
+    def is_planned(self, key: Any) -> bool:
+        """Whether a window is one of a plan, and was not read yet."""
+        return key in self._planned
+
+    def forget(self, keys: Iterable[Any], owner: Any = None) -> None:
+        """Lets go of the windows of a plan that were not read."""
+        with self._lock:
+            draining: list[tuple[Future[Any], int]] = []
+            for key in self._planned.intersection(keys):
+                owners = self._owners.get(key)
+                if owners is not None:
+                    owners.discard(owner)
+                    if owners:
+                        continue
+                    del self._owners[key]
+                self._planned.discard(key)
+                self._to_start.pop(key, None)
+                future, nbytes, _ = self._files.pop(key, (None, 0, 0))
+                self._nbytes -= nbytes
+                if future is not None and not future.cancel() and not future.done():
+                    self._draining += 1
+                    self._draining_bytes += nbytes
+                    draining.append((future, nbytes))
+            for future, nbytes in draining:
+                future.add_done_callback(partial(self._drained, nbytes))
+            self._advance()
+
+    def _drained(self, nbytes: int, _future: Future[Any]) -> None:
+        """Releases the budget held by a dropped fetch once it ends."""
+        with self._lock:
+            self._draining -= 1
+            self._draining_bytes -= nbytes
+            self._advance()
+
+    def _advance(self) -> None:
+        """Starts the next planned windows there is room for."""
+        if self._advancing:
+            return
+        self._advancing = True
+        try:
+            while self._to_start:
+                key, (nbytes, fetch) = next(iter(self._to_start.items()))
+                if not self.start(key, nbytes, fetch, _PLANNED_WINDOWS):
+                    return
+                del self._to_start[key]
+        finally:
+            self._advancing = False
+
+    def start(
+        self, key: Any, nbytes: int, fetch: Callable[[], Any], most: int = _AHEAD_WINDOWS
+    ) -> bool:
         """Runs `fetch`, which opens the file, in the background. False: no room for it."""
         if nbytes > _AHEAD_BYTES:
             return False
         with self._lock:
             if key in self._files:
                 return True
+            draining: list[tuple[Future[Any], int]] = []
             while self._files and (
-                len(self._files) >= _AHEAD_WINDOWS or self._nbytes + nbytes > _AHEAD_BYTES
+                len(self._files) + self._draining >= most
+                or self._nbytes + self._draining_bytes + nbytes > _AHEAD_BYTES
             ):
                 oldest, (future, size, since) = next(iter(self._files.items()))
-                if self._reads - since <= 2 * _AHEAD_WINDOWS:
+                if oldest in self._planned or self._reads - since <= 2 * most:
+                    for pending, pending_bytes in draining:
+                        pending.add_done_callback(partial(self._drained, pending_bytes))
                     return False
                 # The order turned elsewhere: it gives its place.
-                future.cancel()
                 del self._files[oldest]
                 self._nbytes -= size
+                if not future.cancel() and not future.done():
+                    self._draining += 1
+                    self._draining_bytes += size
+                    draining.append((future, size))
+            for pending, pending_bytes in draining:
+                pending.add_done_callback(partial(self._drained, pending_bytes))
+            if (
+                len(self._files) + self._draining >= most
+                or self._nbytes + self._draining_bytes + nbytes > _AHEAD_BYTES
+            ):
+                return False
             if self._pool is None:
-                self._pool = ThreadPoolExecutor(_AHEAD_WINDOWS, "terrio-read-ahead")
+                self._pool = ThreadPoolExecutor(_AHEAD_THREADS, "terrio-read-ahead")
             # In a copy of this context: a `terrio.cancel_scope` in effect applies.
             try:
                 future = self._pool.submit(contextvars.copy_context().run, fetch)
@@ -164,11 +254,17 @@ class _ReadAhead:
         """Lets every file go if there was no read since `reads`, else looks again later."""
         with self._lock:
             self._timer = None
-            if self._reads == reads:
-                for future, _, _ in self._files.values():
-                    future.cancel()
+            if self._reads == reads and not self._planned:  # `forget` ends a plan
+                draining: list[tuple[Future[Any], int]] = []
+                for future, size, _ in self._files.values():
+                    if not future.cancel() and not future.done():
+                        self._draining += 1
+                        self._draining_bytes += size
+                        draining.append((future, size))
                 self._files.clear()
                 self._nbytes = 0
+                for future, size in draining:
+                    future.add_done_callback(partial(self._drained, size))
             elif self._files:
                 self._watch()
 
@@ -176,8 +272,12 @@ class _ReadAhead:
         """The file opened for a read, or None to open it: not asked for, not started, failed."""
         with self._lock:
             future, nbytes, _ = self._files.pop(key, (None, 0, 0))
+            self._to_start.pop(key, None)
+            self._planned.discard(key)
+            self._owners.pop(key, None)
             self._nbytes -= nbytes
             self._reads += 1
+            self._advance()
         if future is None or future.cancel():
             return None
         while True:
@@ -252,10 +352,13 @@ _AHEAD = _ReadAhead()
 
 def _renew_block_reads() -> None:
     """Frees all the reads in a forked child, which has none of the threads that hold them."""
-    global _BLOCK_READS, _EXTRA, _AHEAD
+    global _BLOCK_READS, _EXTRA, _AHEAD, _PLANS_LOCK
     _BLOCK_READS = threading.BoundedSemaphore(16)
     _EXTRA = _ExtraReads()
     _AHEAD = _ReadAhead()
+    _PLANS_LOCK = threading.Lock()
+    _EXPECTED.clear()
+    _BEGUN.clear()
 
 
 if hasattr(os, "register_at_fork"):
@@ -396,17 +499,17 @@ class _AssetReader:
             np.add(out, offset, out=out)
         return out
 
-    def __call__(self, block_info: Any = None) -> np.ndarray[Any, Any]:
+    def __call__(self, block: tuple[int, ...]) -> np.ndarray[Any, Any]:
         """Reads a block.
 
         Args:
-            block_info: dask's description of the block.
+            block: Its place among the blocks along time, y and x.
 
         Returns:
             numpy.ndarray: The block, `(time, y, x)`.
         """
-        self._read_ahead(tuple(block_info[None]["chunk-location"]))
-        (t0, t1), (r0, r1), (c0, c1) = block_info[None]["array-location"]
+        self._read_ahead(block)
+        (t0, t1), (r0, r1), (c0, c1) = self._bounds(block)
         shape = (t1 - t0, r1 - r0, c1 - c0)
         covering = []  # (time step, its items in the block, each with the part it covers)
         for step in range(t0, t1):
@@ -495,34 +598,89 @@ class _AssetReader:
             pool.shutdown(cancel_futures=True)
         return out
 
+    def _bounds(self, block: tuple[int, ...]) -> Iterable[list[int]]:
+        """The first and the last pixel, not included, of a block along time, y and x."""
+        return (e[i : i + 2] for e, i in zip(self.edges, block, strict=True))
+
     def _read_ahead(self, block: tuple[int, ...]) -> None:
         """Starts to fetch the bytes of the blocks to come, when each is one window of a file."""
         limits = (_terrio._scoped_thread_limit(), _terrio.max_threads())
         most = min((n for n in limits if n is not None), default=_AHEAD_BLOCKS)
         if self.merged or sys.platform == "emscripten" or most == 1:
             return
-        for t, y, x in self.sequence.next(block, tuple(len(e) - 1 for e in self.edges))[:most]:
-            (t0, t1), (r0, r1), (c0, c1) = (
-                e[i : i + 2] for e, i in zip(self.edges, (t, y, x), strict=True)
-            )
-            if t1 - t0 != 1:  # it reads its files together
-                continue
-            (item,) = self.steps[t0]
-            pool, row, col, rows, cols = self.parts[item]
-            box = max(r0, row), min(r1, row + rows), max(c0, col), min(c1, col + cols)
-            if self.warps[item] is not None or not _is_remote(pool.path):
-                continue
-            # Only a TIFF's window is fetched alone: opening another file can be reading it whole.
-            if not pool.path.partition("?")[0].lower().endswith((".tif", ".tiff")):
-                continue
-            if box[0] >= box[1] or box[2] >= box[3]:
-                continue
-            window = self._window(item, box)[0]
-            nbytes = window[2] * window[3] * self.native.itemsize
-            callers = [dict(env.options) for env in _env_stack()]
-            fetch = partial(_opened_ahead, pool.path, window, callers)
-            if not _AHEAD.start(_ahead_key(pool.path, window), nbytes, fetch):
+        window = self._to_fetch(block)
+        if window is None:  # nothing to fetch for it, but the plan may hold those that follow
+            planned = bool(_EXPECTED or _BEGUN)
+        else:
+            _begin_plans(window[0])
+            planned = _AHEAD.is_planned(window[0])
+        if planned:
+            return
+        for at in self.sequence.next(block, tuple(len(e) - 1 for e in self.edges))[:most]:
+            window = self._to_fetch(at)
+            if window is not None and not _AHEAD.start(*window):
                 return
+
+    def _to_fetch(self, block: tuple[int, ...]) -> tuple[Any, int, Callable[[], Any]] | None:
+        """The key, bytes and fetch of a block that is one window of a remote TIFF, else None."""
+        (t0, t1), (r0, r1), (c0, c1) = self._bounds(block)
+        if t1 - t0 != 1:  # it reads its files together
+            return None
+        (item,) = self.steps[t0]
+        pool, row, col, rows, cols = self.parts[item]
+        box = max(r0, row), min(r1, row + rows), max(c0, col), min(c1, col + cols)
+        if not _is_remote(pool.path):
+            return None
+        # Only a TIFF's window is fetched alone: opening another file can be reading it whole.
+        if not pool.path.partition("?")[0].lower().endswith((".tif", ".tiff")):
+            return None
+        if box[0] >= box[1] or box[2] >= box[3]:
+            return None
+        region = (box[2], box[0], box[3] - box[2], box[1] - box[0])
+        warper, window = self._source(item, box)
+        if not (window[2] and window[3]):
+            return None
+        nbytes = window[2] * window[3] * self.native.itemsize
+        on_level, ratio = None, self.ratios[item]
+        if ratio is not None:
+            # The overview read has up to twice the cube's pixels along the finer of x and y.
+            nbytes = min(nbytes, math.ceil(4 * nbytes / min(ratio) ** 2))
+            on_level = partial(self._on_overview, item, region, warper, window)
+        callers = [dict(env.options) for env in _env_stack()]
+        fetch = partial(_opened_ahead, pool.path, window, callers, on_level, nbytes)
+        return _ahead_key(pool.path, window, warper and region), nbytes, fetch
+
+    def _source(self, item: int, box: _Box) -> tuple[Any, tuple[int, int, int, int]]:
+        """What warps an item, None when it is on the grid, and its own pixels under a box."""
+        grid = self.warps[item]
+        if grid is None:
+            return None, self._window(item, box)[0]
+        warper = _terrio.RegionWarp(**grid)
+        top, bottom, left, right = box
+        return warper, warper.source_window((left, top, right - left, bottom - top)) or (0, 0, 0, 0)
+
+    def _on_overview(
+        self,
+        item: int,
+        region: tuple[int, int, int, int],
+        warper: Any,
+        window: tuple[int, int, int, int],
+        raster: Any,
+    ) -> tuple[Any, tuple[int, int, int, int], int | None]:
+        """What warps an item from the overview for the cube's pixels, its window and which it is.
+
+        Without one that fits: `warper` and `window` as they were given, and None.
+        """
+        grid, ratio = self.warps[item], self.ratios[item]
+        if grid is None or ratio is None:
+            return warper, window, None
+        (w, h), sizes = grid["src_size"], raster.overviews
+        # As `gdalwarp` does, whatever the method.
+        level = best_overview(sizes, w, h, w, h, w / ratio[0], h / ratio[1], False)
+        if level is None:
+            return warper, window, None
+        warper = _terrio.RegionWarp(**_on_level(grid, sizes[level]))
+        return warper, warper.source_window(region) or (0, 0, 0, 0), level
 
     def _window(self, item: int, box: _Box) -> tuple[tuple[int, int, int, int], int, int]:
         """An item's own pixels under a box, and the box's first pixel in them once repeated."""
@@ -552,8 +710,7 @@ class _AssetReader:
             per += 2 * self.dtype.itemsize + masks
         held = (bottom - top) * (right - left) * per + _READ_OVERHEAD
         if grid is not None:
-            region = (left, top, right - left, bottom - top)
-            window = _terrio.RegionWarp(**grid).source_window(region) or (0, 0, 0, 0)
+            window = self._source(item, box)[1]
             held += window[2] * window[3] * (self.native.itemsize + 1)
         return held
 
@@ -618,14 +775,12 @@ class _AssetReader:
         grid = self.warps[item]
         region = (left, top, right - left, bottom - top)
         down, across = self.repeats[item]
-        window, skip_y, skip_x = self._window(item, box)
-        if grid is not None:
-            warper = _terrio.RegionWarp(**grid)
-            window = warper.source_window(region) or (0, 0, 0, 0)
-            if not (window[2] and window[3]):
-                return None
-        invalid, level = None, None
-        ahead = None if grid is not None else _AHEAD.take(_ahead_key(pool.path, window))
+        _, skip_y, skip_x = self._window(item, box)
+        warper, window = self._source(item, box)
+        if not (window[2] and window[3]):
+            return None
+        invalid = None
+        ahead = _AHEAD.take(_ahead_key(pool.path, window, warper and region))
         opened = pool.acquire() if ahead is None else contextlib.nullcontext(ahead)
         with _read_options(), opened as raster:
             if raster.count != 1:
@@ -641,16 +796,9 @@ class _AssetReader:
             if grid is None:
                 data = raster.read([1], window=window, overview=None)
             else:
-                ratio = self.ratios[item]
-                if ratio is not None:
-                    (w, h), sizes = grid["src_size"], raster.overviews
-                    # As `gdalwarp` does, whatever the method.
-                    level = best_overview(sizes, w, h, w, h, w / ratio[0], h / ratio[1], False)
-                if level is not None:
-                    warper = _terrio.RegionWarp(**_on_level(grid, sizes[level]))
-                    window = warper.source_window(region) or (0, 0, 0, 0)
-                    if not (window[2] and window[3]):
-                        return None
+                warper, window, level = self._on_overview(item, region, warper, window, raster)
+                if not (window[2] and window[3]):
+                    return None
                 init = grid["dst_nodata"] or 0.0
                 data, valid = warper._warp_from(raster, level, region, window, [1], init)
                 invalid = ~valid[None]
@@ -669,17 +817,199 @@ class _AssetReader:
         return data, invalid
 
 
-def _ahead_key(path: str, window: tuple[int, ...]) -> tuple[Any, ...]:
+# The readers of remote cubes in use.
+_READERS: weakref.WeakSet[_AssetReader] = weakref.WeakSet()
+# The windows that the computations under way read, by computation, until its first read.
+_EXPECTED: dict[int, dict[Any, tuple[Any, int, Callable[[], Any]]]] = {}
+_BEGUN: dict[int, list[Any]] = {}  # and from then on, what `_AHEAD.forget` takes
+_PLANS_LOCK = threading.Lock()  # a computation that fails ends while its other tasks still run
+
+
+class _Block:
+    """A block of a cube, in the task that reads it: `_blocks_in` finds it once tasks are fused."""
+
+    __slots__ = ("at", "reader")
+
+    def __init__(self, reader: _AssetReader, at: tuple[int, ...]) -> None:
+        self.reader = reader
+        self.at = at
+
+
+def _read_block(block: _Block) -> np.ndarray[Any, Any]:
+    """The pixels of a block of a cube."""
+    return block.reader(block.at)
+
+
+def _cube_array(reader: _AssetReader, name: str, chunks: tuple[tuple[int, ...], ...]) -> Any:
+    """The dask array of a variable, whose tasks each hold their `_Block`."""
+    from dask.array.core import Array
+    from dask.blockwise import BlockwiseDepDict, blockwise
+    from dask.highlevelgraph import HighLevelGraph
+
+    numblocks = tuple(len(sizes) for sizes in chunks)
+    blocks = {at: _Block(reader, at) for at in np.ndindex(numblocks)}
+    layer = blockwise(
+        _read_block, name, "tyx", BlockwiseDepDict(blocks, numblocks), "tyx", numblocks={}
+    )
+    graph = HighLevelGraph.from_collections(name, layer)
+    meta = np.empty((0, 0, 0), reader.dtype)
+    return Array(graph, name, chunks, dtype=reader.dtype, meta=meta)
+
+
+def _blocks_in(task: Any) -> list[_Block]:
+    """The blocks of cubes that a task of dask reads, however it was fused."""
+    found = []
+    stack = [task]
+    while stack:
+        part = stack.pop()
+        if isinstance(part, _Block):
+            found.append(part)
+        elif isinstance(part, dict):
+            stack.extend(part.values())
+        elif isinstance(part, (tuple, list)):
+            stack.extend(part)
+        elif type(part).__module__ == "dask._task_spec":  # the tasks of dask 2024.12 and later
+            value = getattr(part, "value", None)
+            if isinstance(value, _Block):  # else data, which can be large
+                found.append(value)
+            stack.extend(getattr(part, "args", ()))
+            stack.extend((getattr(part, "kwargs", None) or {}).values())
+    return found
+
+
+def _windows_of(tasks: Iterable[list[_Block]]) -> dict[Any, tuple[Any, int, Callable[[], Any]]]:
+    """What to fetch for the blocks of these tasks, in order, by `_ahead_key`."""
+    windows = {}
+    for block in itertools.chain.from_iterable(tasks):
+        window = None if block.reader.merged else block.reader._to_fetch(block.at)
+        if window is not None:
+            windows[window[0]] = window
+    return windows
+
+
+def _expect_reads(dsk: Any, state: Any) -> None:
+    """Lists the windows a computation will read, in order: dask calls it before the first task.
+
+    They are fetched from the first read on (`_begin_plans`): never, when other processes read.
+    """
+    if not _READERS or sys.platform == "emscripten":
+        return
+    if _terrio._scoped_thread_limit() is not None or _terrio.max_threads() is not None:
+        return  # many files are fetched at once
+    # It rests on what dask keeps in `state`. Failing that, the reads are only slower.
+    with contextlib.suppress(Exception):
+        blocks = {key: found for key, task in dsk.items() if (found := _blocks_in(task))}
+        if not blocks:
+            return
+        # dask runs the last task of `ready`, then puts there those that only waited for it.
+        ready = list(state["ready"])
+        waiting = {key: len(needs) for key, needs in state["waiting"].items()}
+        order = []
+        while ready:
+            key = ready.pop()
+            if key in blocks:
+                order.append(blocks[key])
+            for after in state["dependents"][key]:
+                waiting[after] -= 1
+                if not waiting[after]:
+                    ready.append(after)
+        if windows := _windows_of(order):
+            with _PLANS_LOCK:
+                _EXPECTED[id(state)] = windows
+
+
+def _begin_plans(key: Any) -> None:
+    """Has the windows of the computations that expect this one fetched ahead."""
+    if not _EXPECTED:
+        return
+    with _PLANS_LOCK:
+        for owner in [owner for owner, windows in _EXPECTED.items() if key in windows]:
+            windows = _EXPECTED[owner]
+            _BEGUN[owner] = list(windows)
+            _AHEAD.plan(windows.values(), owner=owner)
+            del _EXPECTED[owner]  # last: until then the other reads wait for the lock
+
+
+def _forget_reads(dsk: Any, state: Any, failed: bool) -> None:
+    """Lets go of what a computation did not read: dask calls it at its end."""
+    with _PLANS_LOCK:
+        _EXPECTED.pop(id(state), None)
+        if begun := _BEGUN.pop(id(state), None):
+            _AHEAD.forget(begun, owner=id(state))
+
+
+def _follow_computations() -> None:
+    """Has dask tell of each computation of this process. Again does nothing."""
+    from dask.callbacks import Callback
+
+    Callback.active.add((None, _expect_reads, None, None, _forget_reads))
+
+
+class _NotRun(Exception):
+    """Carries the graph of a computation that `_scheduled_graph` stops."""
+
+
+def _scheduled_graph(arrays: list[Any]) -> dict[Any, Any]:
+    """The graph dask's scheduler gets to compute these arrays, optimized and with its last step."""
+    import dask
+
+    def stop(graph: Any, keys: Any, **kwargs: Any) -> Any:
+        raise _NotRun(graph)
+
+    try:
+        dask.compute(*arrays, scheduler=stop)
+    except _NotRun as stopped:
+        graph = stopped.args[0]
+    return dict(graph if isinstance(graph, Mapping) else graph.__dask_graph__())
+
+
+def _plan_reads(arrays: Iterable[Any], owner: Any = None) -> list[Any]:
+    """Has the windows of remote cubes that computing dask arrays reads fetched ahead, in order.
+
+    Without it, `_Sequence` guesses the next blocks from those read, and loses track where the
+    order turns to another line or another computation starts.
+
+    Returns:
+        list: What `_AHEAD.forget` takes to let go of those not read.
+    """
+    import dask.local
+    import dask.threaded
+    from dask.base import get_scheduler
+    from dask.order import order
+
+    if not _READERS or sys.platform == "emscripten":  # no thread to fetch with
+        return []
+    arrays = [a for a in arrays if dask.is_dask_collection(a)]
+    if not arrays:
+        return []
+    # A process or a cluster reads elsewhere.
+    if get_scheduler(collections=arrays) not in (dask.threaded.get, dask.local.get_sync):
+        return []
+    graph = _scheduled_graph(arrays)
+    rank = order(graph)
+    windows = _windows_of(_blocks_in(graph[key]) for key in sorted(graph, key=rank.__getitem__))
+    _AHEAD.plan(windows.values(), owner=owner)
+    return list(windows)
+
+
+def _ahead_key(
+    path: str, window: tuple[int, ...], region: tuple[int, ...] | None = None
+) -> tuple[Any, ...]:
     """What a file opened ahead is kept under: its window, and the options of the `Env`s in effect.
 
-    A read with other options, such as another user's credentials, opens the file itself.
+    A read with other options, such as another user's credentials, opens the file itself. Of an
+    item that is warped, also the `region` of the cube: several can have the same window.
     """
     options = [sorted((k, repr(v)) for k, v in env.options.items()) for env in _env_stack()]
-    return path, window, repr(options)
+    return path, window, repr(options), region
 
 
 def _opened_ahead(
-    path: str, window: tuple[int, int, int, int], callers: list[dict[str, Any]]
+    path: str,
+    window: tuple[int, int, int, int],
+    callers: list[dict[str, Any]],
+    on_level: Callable[[Any], tuple[Any, tuple[int, int, int, int], int | None]] | None = None,
+    nbytes: int = 0,
 ) -> Any:
     """A file with the bytes of a window fetched, None when it is not read lazily.
 
@@ -687,6 +1017,8 @@ def _opened_ahead(
         path: The file.
         window: The window, (x, y, width, height).
         callers: The options of the `Env`s the read was asked for in.
+        on_level: `_AssetReader._on_overview`, when it is an overview's window that is read.
+        nbytes: The bytes of the pixels it was given room for.
     """
     with contextlib.ExitStack() as scope:
         for options in callers:
@@ -695,7 +1027,14 @@ def _opened_ahead(
         raster = _terrio.open_raster(path, lazy=True)
         if not raster.is_lazy:
             return None
-        raster._prefetch_window(window)
+        level = None
+        if on_level is not None:
+            _, window, level = on_level(raster)
+            # No overview near: the read fetches what it needs itself.
+            size = np.dtype(raster.dtype).itemsize
+            if not window[2] * window[3] or window[2] * window[3] * size > 2 * nbytes:
+                return raster
+        raster._prefetch_window(window, level)
         return raster
 
 
@@ -1501,7 +1840,7 @@ def open_stac(
     """
     if chunks in (None, 0):  # False too
         raise ValueError("open_stac is lazy and needs chunks (dask)")
-    import dask.array  # before any file is opened
+    import dask.array  # noqa: F401 (before any file is opened)
     from dask.base import tokenize
 
     masked = masked or mask_and_scale
@@ -1806,26 +2145,24 @@ def open_stac(
             ratios,
             repeats,
         )
-        array = dask.array.map_blocks(  # type: ignore[no-untyped-call]
-            _AssetReader(
-                order,
-                merge_days,
-                parts,
-                out_dtype,
-                fill,
-                dtype,
-                masked,
-                decode,
-                warps,
-                ratios,
-                repeats,
-                norm,
-            ),
-            chunks=norm,
-            dtype=out_dtype,
-            meta=np.empty((0, 0, 0), out_dtype),
-            name=f"open_stac-{name}-{token}",
+        reader = _AssetReader(
+            order,
+            merge_days,
+            parts,
+            out_dtype,
+            fill,
+            dtype,
+            masked,
+            decode,
+            warps,
+            ratios,
+            repeats,
+            norm,
         )
+        array = _cube_array(reader, f"open_stac-{name}-{token}", norm)
+        if any(_is_remote(part[0].path) for part in parts):
+            _READERS.add(reader)
+            _follow_computations()
         attrs: dict[str, Any] = {}
         if nodata0 is not None and not masked:
             attrs["_FillValue"] = dtype.type(nodata0)

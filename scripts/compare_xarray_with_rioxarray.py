@@ -1443,6 +1443,19 @@ def _poly(a: Any) -> dict[str, Any]:
     return {"type": "Polygon", "coordinates": [ring]}
 
 
+def _rioxarray_version() -> tuple[int, ...]:
+    """The installed rioxarray version as a tuple of leading integer components."""
+    import rioxarray
+
+    parts: list[int] = []
+    for part in rioxarray.__version__.split("."):
+        m = re.match(r"\d+", part)
+        if not m:
+            break
+        parts.append(int(m.group(0)))
+    return tuple(parts)
+
+
 def _clip(name: str, **kw: Any) -> Callable[[Flavor, Ctx], Any]:
     """A check of clip.
 
@@ -1461,13 +1474,24 @@ def _clip(name: str, **kw: Any) -> Callable[[Flavor, Ctx], Any]:
         a = fl.acc(da)
         poly = _poly(a)
         poly4326 = transform_geom(a.crs.to_wkt(), "EPSG:4326", poly)
-        out = {
-            "polygon": a.clip([poly]),
-            "all_touched": a.clip([poly], all_touched=True),
-            "invert drop=False": a.clip([poly], invert=True, drop=False),
-            "drop=False": a.clip([poly], drop=False),
-            "crs=EPSG:4326": a.clip([poly4326], crs="EPSG:4326"),
-        }
+        out: dict[str, Any] = {}
+        # rioxarray < 0.25.3 cast NaN directly to the integer dtype when clipping an integer
+        # raster without nodata (rioxarray #717, fixed in 0.25.3 / #973); terrio fills with
+        # NODATA_DTYPE_MAP and writes _FillValue as rioxarray >= 0.25.3 does.
+        if not (
+            np.issubdtype(da.dtype, np.integer)
+            and a.nodata is None
+            and _rioxarray_version() < (0, 25, 3)
+        ):
+            out.update(
+                {
+                    "polygon": a.clip([poly]),
+                    "all_touched": a.clip([poly], all_touched=True),
+                    "invert drop=False": a.clip([poly], invert=True, drop=False),
+                    "drop=False": a.clip([poly], drop=False),
+                    "crs=EPSG:4326": a.clip([poly4326], crs="EPSG:4326"),
+                }
+            )
         # rioxarray's _clip_from_disk reads raw pixels through rasterio.mask.mask without
         # applying CF scale_factor/add_offset, returning unscaled float64 values when
         # mask_and_scale=True; terrio clips from disk and applies the CF scaling.

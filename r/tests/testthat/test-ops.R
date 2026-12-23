@@ -558,9 +558,9 @@ test_that("tr_warp(dst =) writes the result and returns it opened from the file"
   expect_true(file.exists(f2))
 })
 
-test_that("tr_warp rejects a VRT output, write options without dst, and duplicate options", {
+test_that("tr_warp rejects VRT output without a path-backed source or with creation options, write options without dst, and duplicate options", {
   r <- warp_src()
-  expect_error(tr_warp(r, dst = tempfile(fileext = ".vrt")), "VRT")
+  expect_error(tr_warp(r, dst = tempfile(fileext = ".vrt")), "path-backed")
   expect_error(tr_warp(r, dst = tempfile(), format = "VRT", options = c(A = "1")), "creation options")
   expect_error(tr_warp(r, compress = "DEFLATE"), "apply when `dst`")
   expect_error(tr_warp(r, dst = tempfile(fileext = ".tif"), options = c(A = "1", a = "2")), "duplicate")
@@ -629,4 +629,114 @@ test_that("tr_warp and tr_dem refuse to overwrite existing dst unless overwrite 
   expect_error(tr_dem(r, "slope", dst = out), "overwrite = TRUE")
   expect_no_error(tr_warp(r, dst = out, overwrite = TRUE))
   expect_no_error(tr_dem(r, "slope", dst = out, overwrite = TRUE))
+})
+
+test_that("tr_warp with dst streams path-backed rasters identically to in-memory warp", {
+  src <- warp_src()
+  src_file <- tempfile(fileext = ".tif")
+  out_file <- tempfile(fileext = ".tif")
+  cut_file <- tempfile(fileext = ".tif")
+  names_file <- tempfile(fileext = ".tif")
+  on.exit(unlink(c(src_file, out_file, cut_file, names_file)), add = TRUE)
+  tr_write(src, src_file)
+
+  r_lazy <- tr_raster(src_file)
+  mem <- tr_warp(r_lazy, "EPSG:3857", resampling = "bilinear", dst_nodata = -9999)
+  disk <- tr_warp(r_lazy, "EPSG:3857", resampling = "bilinear", dst_nodata = -9999, dst = out_file)
+
+  expect_true(file.exists(out_file))
+  expect_identical(dim(disk), dim(mem))
+  expect_equal(as.numeric(tr_bounds(disk)), as.numeric(tr_bounds(mem)))
+  expect_identical(tr_crs(disk), tr_crs(mem))
+  expect_identical(tr_read(disk, unscale = FALSE), tr_read(mem, unscale = FALSE))
+  expect_equal(tr_read(disk), tr_read(mem))
+
+  # Metadata override drops source_path so names/CRS overrides are preserved.
+  names(r_lazy) <- "elev"
+  named <- tr_warp(r_lazy, "EPSG:3857", dst = names_file)
+  expect_identical(names(named), "elev")
+
+  # Cutline on a path-backed lazy raster stays on warp_lazy() for windowed reads.
+  poly <- tr_vector("POLYGON ((1 1, 3 1, 3 3, 1 3, 1 1))", crs = "EPSG:4326")
+  cut_mem <- tr_warp(tr_raster(src_file), cutline = poly, crop_to_cutline = TRUE)
+  cut_disk <- tr_warp(tr_raster(src_file), cutline = poly, crop_to_cutline = TRUE, dst = cut_file)
+  expect_identical(dim(cut_disk), dim(cut_mem))
+  expect_equal(tr_read(cut_disk), tr_read(cut_mem))
+
+  # In-place overwrite on a path-backed lazy raster requires overwrite = TRUE.
+  expect_error(tr_warp(tr_raster(src_file), resampling = "bilinear", dst = src_file), "overwrite = TRUE")
+  ow <- tr_warp(tr_raster(src_file), resampling = "bilinear", dst = src_file, overwrite = TRUE)
+  expect_identical(dim(ow), dim(src))
+  expect_equal(tr_read(ow), tr_read(src))
+
+  # Warped VRT output works for a path-backed lazy raster.
+  vrt_file <- tempfile(fileext = ".vrt")
+  vrt_trim <- tempfile(fileext = ".txt")
+  on.exit(unlink(c(vrt_file, vrt_trim)), add = TRUE)
+  vrt <- tr_warp(tr_raster(src_file), "EPSG:3857", resampling = "bilinear", dst_nodata = -9999, dst = vrt_file)
+  expect_true(file.exists(vrt_file))
+  expect_identical(dim(vrt), dim(mem))
+  expect_equal(tr_read(vrt), tr_read(mem))
+  vrt2 <- tr_warp(tr_raster(src_file), "EPSG:3857", resampling = "bilinear", dst_nodata = -9999, dst = vrt_trim, format = " VRT ")
+  expect_identical(dim(vrt2), dim(mem))
+})
+
+test_that("tr_warp validates options early and exposes kernel_version, grid_invariant, alpha, and cutline guards", {
+  r <- warp_src()
+  # Cutline flags without cutline error loudly.
+  expect_error(tr_warp(r, cutline_all_touched = TRUE), "cutline")
+  expect_error(tr_warp(r, crop_to_cutline = TRUE), "cutline")
+
+  # Invalid write_options fail before warping.
+  expect_error(tr_warp(r, dst = tempfile(fileext = ".tif"), format = "NO_SUCH_FORMAT"), "NO_SUCH_FORMAT|unknown.*format|unsupported")
+
+  # kernel_version accepts 3.12 and 3.13 and rejects others.
+  w312 <- tr_warp(r, "EPSG:3857", resampling = "bilinear", kernel_version = "3.12")
+  w313 <- tr_warp(r, "EPSG:3857", resampling = "bilinear", kernel_version = "3.13")
+  expect_identical(dim(w312), dim(w313))
+  expect_error(tr_warp(r, kernel_version = "2.0"), "3.12 or 3.13")
+
+  # grid_invariant accepts TRUE, FALSE, and NULL.
+  expect_identical(dim(tr_warp(r, "EPSG:3857", grid_invariant = TRUE)), dim(w313))
+  expect_identical(dim(tr_warp(r, "EPSG:3857", grid_invariant = FALSE)), dim(w313))
+  expect_identical(dim(tr_warp(r, "EPSG:3857", grid_invariant = NULL)), dim(w313))
+
+  # dst_alpha = TRUE appends an alpha band.
+  wa <- tr_warp(r, "EPSG:3857", dst_alpha = TRUE)
+  expect_identical(dim(wa)[3L], 2L)
+  # src_alpha = FALSE disables source alpha handling.
+  expect_identical(dim(tr_warp(wa, "EPSG:3857", src_alpha = FALSE, dst_alpha = FALSE))[3L], 2L)
+  # Numeric overflow / Inf are rejected cleanly.
+  expect_error(tr_warp(r, src_alpha = 3e9), "non-negative integer")
+  expect_error(tr_warp(r, dst_alpha = Inf), "non-negative integer")
+
+  # transformer_options parses RPC options alongside coordinate-operation options.
+  expect_identical(dim(tr_warp(r, "EPSG:3857", transformer_options = c(RPC_HEIGHT = "100"))), dim(w313))
+  expect_error(tr_warp(r, "EPSG:3857", transformer_options = c(RPC_HEIGHT = "bad")), "RPC_HEIGHT")
+
+  # warp_options validates SOURCE_EXTRA, accepts SAMPLE_STEPS = ALL, and rejects unsupported keys/values.
+  expect_identical(dim(tr_warp(r, "EPSG:3857", warp_options = c(SOURCE_EXTRA = "1", SAMPLE_STEPS = "ALL"))), dim(w313))
+  expect_error(tr_warp(r, warp_options = c(SOURCE_EXTRA = "bad")), "SOURCE_EXTRA")
+  expect_error(tr_warp(r, warp_options = c(CUTLINE_ALL_TOUCHED = "TRUE")), "unsupported warp option")
+  expect_error(tr_warp(r, warp_options = c(SAMPLE_STEPS = "5")), "only accepts")
+
+  # Explicit non-VRT format or creation options with a .vrt destination are rejected.
+  expect_error(tr_warp(r, dst = tempfile(fileext = ".vrt"), format = "GTiff"), "format")
+  expect_error(tr_warp(r, dst = tempfile(fileext = ".vrt"), compress = "DEFLATE"), "creation options")
+  expect_error(tr_warp(r, dst = tempfile(fileext = ".vrt"), tile_size = 16L), "creation options")
+
+  # init warps onto an initial raster, writes to dst, rejects mismatched grids/CRS, and rejects VRT output.
+  init_r <- tr_raster(matrix(-1, dim(w313)[1L], dim(w313)[2L]), ext = tr_bounds(w313), crs = "EPSG:3857")
+  wi <- tr_warp(r, "EPSG:3857", init = init_r)
+  expect_identical(dim(wi), dim(init_r))
+  init_dst <- tempfile(fileext = ".tif")
+  on.exit(unlink(init_dst), add = TRUE)
+  wi_disk <- tr_warp(r, "EPSG:3857", init = init_r, dst = init_dst)
+  expect_true(file.exists(init_dst))
+  expect_equal(tr_read(wi_disk), tr_read(wi))
+  bad_init <- tr_raster(matrix(-1, dim(w313)[2L], dim(w313)[1L]), ext = c(xmin = 0, ymin = 0, xmax = 1, ymax = 1), crs = "EPSG:3857")
+  expect_error(tr_warp(r, "EPSG:3857", init = bad_init), "output grid")
+  bad_crs_init <- tr_raster(matrix(-1, dim(w313)[1L], dim(w313)[2L]), ext = tr_bounds(w313), crs = "EPSG:4326")
+  expect_error(tr_warp(r, "EPSG:3857", init = bad_crs_init), "output grid")
+  expect_error(tr_warp(r, dst = tempfile(fileext = ".vrt"), init = init_r), "init")
 })
