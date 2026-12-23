@@ -1507,9 +1507,8 @@ pub fn planned_output_bytes(ds: &RasterDataset, product: DemProduct, o: &DemOpti
 }
 
 /// Estimates the uncompressed byte size (`width * height * bands`) of a `color-relief` output
-/// without reading or computing pixels, validating options and band bounds.
+/// without reading or computing pixels, validating band bounds as [`color_relief`] does.
 pub fn planned_color_relief_output_bytes(ds: &RasterDataset, o: &DemOptions) -> Result<u128> {
-    o.validate()?;
     if o.band == 0 || o.band > ds.raster.bands {
         return Err(Error::InvalidArgument(format!("unable to fetch band #{}", o.band)));
     }
@@ -2897,6 +2896,11 @@ nv 10 20 30 0
         let rgba_actual = (rgba.raster.cols * rgba.raster.rows * rgba.raster.bands * rgba.raster.data_type.size_bytes()) as u128;
         assert_eq!(planned_color_relief_output_bytes(&ds, &alpha_opts).unwrap(), rgba_actual);
         assert_eq!(rgba_actual, 96);
+
+        // Terrain-only options like `z = 0` do not fail in-memory color-relief planning.
+        let zero_z = DemOptions { z: 0.0, ..opts.clone() };
+        assert_eq!(planned_color_relief_output_bytes(&ds, &zero_z).unwrap(), rgb_actual);
+        assert_eq!(color_relief(&ds, &cmap, &zero_z).unwrap().raster.bands, 3);
 
         // Out-of-range band errors before returning a byte estimate.
         let bad_band = DemOptions { band: 2, ..opts };

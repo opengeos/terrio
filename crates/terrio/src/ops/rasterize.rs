@@ -102,6 +102,18 @@ pub struct RasterizeOptions {
     pub assign_srs: Option<SpatialRef>,
 }
 
+fn layer_extent_in_grid_crs(
+    layer: &Layer,
+    raw_extent: (f64, f64, f64, f64),
+    grid_crs: &SpatialRef,
+    assign_srs: Option<&SpatialRef>,
+) -> Result<(f64, f64, f64, f64)> {
+    match layer_transformer(layer, grid_crs, assign_srs)? {
+        Some((tr, _)) => tr.transform_bounds(raw_extent),
+        None => Ok(raw_extent),
+    }
+}
+
 /// Burns the layers' geometries into a new raster.
 ///
 /// The output grid comes from `options.grid`, or else from the extent (`-te`, or the layers'
@@ -110,13 +122,21 @@ pub struct RasterizeOptions {
 /// another CRS than the grid's are reprojected, unless `assign_srs` is set.
 pub fn rasterize(layers: &[Layer], options: &RasterizeOptions) -> Result<RasterDataset> {
     validate_options(layers.len(), options)?;
+    let first_crs = SpatialRef::from_layer(&layers[0]);
+    let grid_crs = options.assign_srs.clone().unwrap_or_else(|| first_crs.clone());
     let grid = resolve_grid(options, || {
-        compute_grid_with(SpatialRef::from_layer(&layers[0]), options, || {
-            layers
-                .iter()
-                .filter_map(crate::vector::layer_extent)
-                .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))
-                .ok_or_else(|| Error::InvalidArgument("could not determine bounds: the layers have no geometries".into()))
+        compute_grid_with(first_crs.clone(), options, || {
+            let mut combined: Option<(f64, f64, f64, f64)> = None;
+            for layer in layers {
+                if let Some(raw) = crate::vector::layer_extent(layer) {
+                    let e = layer_extent_in_grid_crs(layer, raw, &grid_crs, options.assign_srs.as_ref())?;
+                    combined = Some(match combined {
+                        None => e,
+                        Some(a) => (a.0.min(e.0), a.1.min(e.1), a.2.max(e.2), a.3.max(e.3)),
+                    });
+                }
+            }
+            combined.ok_or_else(|| Error::InvalidArgument("could not determine bounds: the layers have no geometries".into()))
         })
     })?;
     let bands = options.burn_values.len().max(1);
@@ -148,6 +168,7 @@ pub fn rasterize(layers: &[Layer], options: &RasterizeOptions) -> Result<RasterD
 pub fn rasterize_stream(readers: &mut [crate::stream::FeatureReader], options: &RasterizeOptions) -> Result<RasterDataset> {
     validate_options(readers.len(), options)?;
     let first_crs = SpatialRef::from_layer(readers[0].layer());
+    let grid_crs = options.assign_srs.clone().unwrap_or_else(|| first_crs.clone());
     let mut cached_extent: Option<(f64, f64, f64, f64)> = None;
     let grid = resolve_grid(options, || {
         compute_grid_with(first_crs.clone(), options, || {
@@ -156,7 +177,8 @@ pub fn rasterize_stream(readers: &mut [crate::stream::FeatureReader], options: &
             }
             let mut combined: Option<(f64, f64, f64, f64)> = None;
             for reader in readers.iter() {
-                if let Some(e) = reader.extent(crate::stream::DEFAULT_CHUNK)? {
+                if let Some(raw) = reader.extent(crate::stream::DEFAULT_CHUNK)? {
+                    let e = layer_extent_in_grid_crs(reader.layer(), raw, &grid_crs, options.assign_srs.as_ref())?;
                     combined = Some(match combined {
                         None => e,
                         Some(a) => (a.0.min(e.0), a.1.min(e.1), a.2.max(e.2), a.3.max(e.3)),
@@ -2228,5 +2250,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(explicit.geo_transform(), [1.25, 0.5, 0.0, 4.25, 0.0, -0.5]);
+    }
+
+    #[test]
+    fn mixed_crs_layers_combine_bounds_in_output_crs() {
+        let ring = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            vec![Coord::xy(x0, y0), Coord::xy(x1, y0), Coord::xy(x1, y1), Coord::xy(x0, y1), Coord::xy(x0, y0)]
+        };
+        let mut merc = Layer::new("merc");
+        crate::crs::SpatialRef::from_epsg(3857).unwrap().apply_to_layer(&mut merc);
+        merc.features.push(Feature {
+            fid: 1,
+            geometry: Some(Geometry::polygon(ring(0.0, 0.0, 20_000.0, 20_000.0), vec![])),
+            attributes: vec![],
+        });
+
+        let mut wgs = Layer::new("wgs");
+        crate::crs::SpatialRef::from_epsg(4326).unwrap().apply_to_layer(&mut wgs);
+        // Roughly x in [111_319, 222_639] m, y in [111_325, 222_684] m in EPSG:3857.
+        wgs.features.push(Feature { fid: 1, geometry: Some(Geometry::polygon(ring(1.0, 1.0, 2.0, 2.0), vec![])), attributes: vec![] });
+
+        let out = rasterize(
+            &[merc, wgs],
+            &RasterizeOptions { burn_values: vec![1.0], resolution: Some((10_000.0, 10_000.0)), ..Default::default() },
+        )
+        .unwrap();
+        let gt = out.geo_transform();
+        let xmax = gt[0] + gt[1] * out.raster.cols as f64;
+        let ymax = gt[3];
+        assert!(xmax > 200_000.0, "expected EPSG:3857 xmax to cover reprojected EPSG:4326 layer, got {xmax}");
+        assert!(ymax > 200_000.0, "expected EPSG:3857 ymax to cover reprojected EPSG:4326 layer, got {ymax}");
+        // Verify pixels from the second (reprojected) layer were actually burned.
+        let col = ((150_000.0 - gt[0]) / gt[1]) as isize;
+        let row = ((gt[3] - 150_000.0) / -gt[5]) as isize;
+        assert_eq!(out.raster.get(0, row, col), 1.0);
     }
 }

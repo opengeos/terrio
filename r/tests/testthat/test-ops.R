@@ -793,6 +793,8 @@ test_that("tr_rasterize refuses multi-layer inputs unless layer is specified", {
   expect_equal(max(tr_read(r_explicit), na.rm = TRUE), 3)
 
   v_all <- tr_vector(kml)
+  expect_error(tr_rasterize(tr_vector(v_all, layer = " "), burn = 1, res = 1, ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4)), "2 layers")
+  expect_error(tr_rasterize(tr_vector(kml, layer = " "), burn = 1, res = 1, ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4)), "2 layers")
   v_switched <- tr_vector(v_all, layer = "b")
   expect_identical(tr_list_layers(v_switched), c("a", "b"))
   r_switched <- tr_rasterize(v_switched, burn = 5, res = 1, ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4))
@@ -881,6 +883,14 @@ test_that("tr_warp and tr_dem warn before computing when in-memory output exceed
   expect_no_warning(tr_dem(r, "hillshade"))
   options(terrio.warn_memory_bytes = 15)
   expect_warning(tr_dem(r, "hillshade"), "pass `dst =")
+  poly_clip <- tr_vector("POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0))", crs = "EPSG:3857")
+  expect_warning(tr_clip(r, poly_clip, mask = TRUE), "tr_clip\\(mask = TRUE\\).*tr_warp\\(")
+
+  # Terrain-only options like z = 0 do not fail in-memory color-relief planning
+  cf <- tempfile(fileext = ".txt")
+  on.exit(unlink(cf), add = TRUE)
+  writeLines(c("1 0 0 0", "16 255 255 255"), cf)
+  expect_warning(tr_dem(r, "color-relief", color_file = cf, z = 0), "pass `dst =")
 
   dst_w <- tempfile(fileext = ".tif")
   dst_d <- tempfile(fileext = ".tif")

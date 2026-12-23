@@ -68,6 +68,9 @@ tr_clip <- function(x, y, mask = FALSE, all_touched = FALSE, snap = c("out", "in
     if (!identical(snap, "out")) {
       stop("`snap` applies only to unmasked clips (`mask = FALSE`); `mask = TRUE` warps with `crop_to_cutline = TRUE`.", call. = FALSE)
     }
+    old_caller <- .warn_context$caller
+    .warn_context$caller <- "tr_clip"
+    on.exit(.warn_context$caller <- old_caller, add = TRUE)
     return(tr_warp(x, cutline = v, crop_to_cutline = TRUE, cutline_all_touched = all_touched))
   }
   h <- .with_rast_io(x, function(rh) tr_crop_vect_impl(rh, .vect_handle(v), snap))
@@ -1001,7 +1004,7 @@ tr_rasterize <- function(
       tr_vector(x)
     }
   }
-  explicit_layer <- isTRUE(x$layer_selected) || nzchar(x$open_layer %||% "")
+  explicit_layer <- isTRUE(x$layer_selected) || nzchar(trimws(x$open_layer %||% ""))
   all_layers <- .vect_handle(x)$layer_names()
   if (is.null(layer) && !explicit_layer && length(all_layers) > 1L) {
     stop(
@@ -1335,19 +1338,26 @@ tr_sample <- function(
   v
 }
 
+.warn_context <- new.env(parent = emptyenv())
+
 .warn_large_in_memory <- function(bytes, fn_label) {
   limit <- getOption("terrio.warn_memory_bytes", 2 * 1024^3)
   if (is.numeric(bytes) && length(bytes) == 1L && is.finite(bytes) &&
       is.numeric(limit) && length(limit) == 1L && is.finite(limit) && bytes > limit) {
     gib <- bytes / 1024^3
-    warning(
+    msg <- if (identical(.warn_context$caller, "tr_clip")) {
+      sprintf(
+        "tr_clip(mask = TRUE) will allocate about %.2f GiB in memory; use `tr_warp(..., cutline = ..., crop_to_cutline = TRUE, dst = \"...\")` to write to disk instead.",
+        gib
+      )
+    } else {
       sprintf(
         "%s will allocate about %.2f GiB in memory without `dst`; pass `dst = \"...\"` to write to disk instead.",
         fn_label,
         gib
-      ),
-      call. = FALSE
-    )
+      )
+    }
+    warning(msg, call. = FALSE)
   }
 }
 

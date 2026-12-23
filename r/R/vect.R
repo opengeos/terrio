@@ -8,7 +8,7 @@
     raw_name = "memory.fgb",
     open_layer = "",
     active_layer = "",
-    layer_selected = nzchar(open_layer),
+    layer_selected = nzchar(trimws(open_layer)),
     filter_bbox = numeric(),
     skip = 0L,
     max_features = -1L,
@@ -44,7 +44,7 @@
     x,
     handle,
     active_layer = x$active_layer %||% "",
-    layer_selected = isTRUE(x$layer_selected) || nzchar(x$open_layer %||% ""),
+    layer_selected = isTRUE(x$layer_selected) || nzchar(trimws(x$open_layer %||% "")),
     crs_overrides = .vect_crs_overrides(x)) {
   .new_terrio_vect(
     handle,
@@ -208,7 +208,14 @@ tr_vector <- function(
     }
     if (nzchar(layer)) {
       lyr_nm <- as.character(layer)[1L]
-      return(.clone_terrio_vect_meta(x, .vect_handle(x)$with_active_layer(lyr_nm), active_layer = lyr_nm, layer_selected = TRUE))
+      h <- .vect_handle(x)
+      explicit <- nzchar(trimws(lyr_nm)) || (lyr_nm %in% h$layer_names())
+      return(.clone_terrio_vect_meta(
+        x,
+        h$with_active_layer(lyr_nm),
+        active_layer = lyr_nm,
+        layer_selected = if (explicit) TRUE else isTRUE(x$layer_selected)
+      ))
     }
     return(x)
   }
@@ -270,6 +277,7 @@ tr_vector <- function(
       raw_name = nm_str,
       open_layer = lyr_str,
       active_layer = h$active_layer_name(),
+      layer_selected = nzchar(trimws(lyr_str)) || (nzchar(lyr_str) && lyr_str %in% h$layer_names()),
       filter_bbox = bbox_vec,
       skip = sk_int,
       max_features = mf_int,
@@ -329,6 +337,7 @@ tr_vector <- function(
       path = norm_path,
       open_layer = lyr_str,
       active_layer = h$active_layer_name(),
+      layer_selected = nzchar(trimws(lyr_str)) || (nzchar(lyr_str) && lyr_str %in% h$layer_names()),
       filter_bbox = bbox_vec,
       skip = sk_int,
       max_features = mf_int,
