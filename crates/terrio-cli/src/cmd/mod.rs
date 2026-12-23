@@ -128,7 +128,9 @@ pub fn quiet_write<T>(output: &str, f: impl FnOnce() -> T) -> T {
 /// content (`>> file`): the writers start an output from its beginning, so the content would be lost.
 pub fn check_stdout_is_new(args: &[std::ffi::OsString]) -> terrio::Result<()> {
     let has_content = |path: &&str| std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0);
-    match args.iter().filter_map(|a| a.to_str()).find(|a| writes_stdout(a) && has_content(a)) {
+    // As an argument, or as the value of an option (`--outfile=/dev/stdout`).
+    let values = |a| std::iter::once(a).chain(str::split_once(a, '=').map(|(_, value)| value));
+    match args.iter().filter_map(|a| a.to_str()).flat_map(values).find(|a| writes_stdout(a) && has_content(a)) {
         Some(path) => Err(terrio::Error::InvalidArgument(format!(
             "'{path}' is a file that has content, which would be replaced: redirect to a new file, or append with `| cat >>`"
         ))),

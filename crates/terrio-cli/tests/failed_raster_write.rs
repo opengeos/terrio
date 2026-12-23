@@ -241,10 +241,11 @@ fn standard_output_appended_to_a_file_keeps_its_content() {
     assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
     std::fs::write(dir.join("a.geojson"), r#"{"type":"FeatureCollection","features":[]}"#).unwrap();
     std::os::unix::fs::symlink("/dev/stdout", dir.join("alias")).unwrap();
-    let commands: [&[&str]; 4] = [
+    let commands: [&[&str]; 5] = [
         &["translate", "src.tif", "/dev/stdout", "-f", "GTiff"],
         &["translate", "src.tif", "alias", "-f", "PNG"],
         &["calc", "-A", "src.tif", "--calc", "A+1", "-f", "GTiff", "/dev/stdout"],
+        &["calc", "-A", "src.tif", "--calc", "A+1", "-f", "GTiff", "--outfile=/dev/stdout"],
         &["convert", "a.geojson", "/dev/stdout", "-f", "GeoJSON"],
     ];
     for command in commands {
