@@ -303,7 +303,8 @@ pub struct WarpOptions {
     pub homography: Option<[f64; 9]>,
     /// The output CRS (`-t_srs`). By default, the first source's.
     pub dst_srs: Option<SpatialRef>,
-    /// The output resolution `(x, y)`, both positive (`-tr`). A zero in either leaves it unset.
+    /// The output resolution `(x, y)`, both positive (`-tr`). A crop to the cutline takes one with a zero as
+    /// unset.
     pub resolution: Option<(f64, f64)>,
     /// The output extent `(min_x, min_y, max_x, max_y)` (`-te`).
     pub extent: Option<(f64, f64, f64, f64)>,
@@ -1319,16 +1320,22 @@ impl Source<'_> {
     }
 }
 
+/// The output resolution, `None` when unset, as a crop to the cutline takes one with a zero.
+fn set_resolution(o: &WarpOptions) -> Option<(f64, f64)> {
+    o.resolution.filter(|&(x, y)| !o.crop_to_cutline || (x != 0.0 && y != 0.0))
+}
+
 /// The output grid `gdalwarp` would create (`GDALWarpCreateOutput()`).
 fn output_grid(sources: &[Source], dst_srs: &SpatialRef, o: &WarpOptions, te: Option<(f64, f64, f64, f64)>) -> Result<Grid> {
     let (mut min_x, mut min_y, mut max_x, mut max_y) = te.unwrap_or((0.0, 0.0, 0.0, 0.0));
     let mut have_te = te.is_some();
-    let (mut xres, mut yres) = o.resolution.unwrap_or((0.0, 0.0));
+    let (xres, yres) = o.resolution.unwrap_or((0.0, 0.0));
     let (force_w, force_h) = o.size.unwrap_or((0, 0));
     // An infinite, NaN or negative resolution clamps to a side of one pixel below. Zero is an unset one.
     if !(xres.is_finite() && yres.is_finite() && xres >= 0.0 && yres >= 0.0) {
         return Err(Error::InvalidArgument(format!("invalid output resolution: {xres} x {yres}")));
     }
+    let (mut xres, mut yres) = set_resolution(o).unwrap_or((0.0, 0.0));
 
     // Geographic to Mercator: clamp the latitudes to ±85.0511°.
     if sources.len() == 1 && !have_te && is_mercator(dst_srs) && sources[0].srs.is_geographic() && sources[0].gcp.is_none() {
@@ -1957,7 +1964,7 @@ impl<'a> Plan<'a> {
         let ratio = if matches!(o.overview, OverviewSelection::Auto | OverviewSelection::AutoOffset(_)) {
             let t = self.transformer(k)?;
             let explicit_grid = o.dst_transform.is_some()
-                || (o.extent.is_some() && (o.resolution.is_some() || o.size.is_some_and(|(w, h)| w != 0 && h != 0)));
+                || (o.extent.is_some() && (set_resolution(o).is_some() || o.size.is_some_and(|(w, h)| w != 0 && h != 0)));
             if explicit_grid {
                 let (mut minx, mut miny, mut maxx, mut maxy) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
                 for x in 0..10 {
@@ -3630,8 +3637,7 @@ fn cutline_extent(c: &Cutline, s: &Source, dst_srs: &SpatialRef, o: &WarpOptions
             }
         }
     }
-    // A zero resolution is an unset one, as in `output_grid`.
-    let resolution = o.resolution.filter(|&(x, y)| x != 0.0 && y != 0.0);
+    let resolution = set_resolution(o);
     if to_dst.is_none() && (resolution.is_none() || crops_on_source_edges(s, dst_srs, o)) {
         // No reprojection: snap on the source's pixel boundaries.
         let gt = s.grid.geo_transform;
@@ -17436,6 +17442,21 @@ mod overview_tests {
             let zero = |touched| WarpOptions { resolution: Some(res), ..crop_options(CROP_TRIANGLE, touched) };
             check_crop(&a, &zero(false), (4, 4), (2.3, 6.3), 1.0, 11);
             check_crop(&a, &zero(true), (6, 6), (1.3, 7.3), 1.0, 25);
+            // Rotated, and south-up with pixels that are not square: the pixel size and the overview read are
+            // the unset one's too.
+            for gt in [[0.0, 0.08, 0.06, 0.8, 0.06, -0.08], [0.3, 0.07, 0.0, 0.3, 0.0, 0.13]] {
+                let src = make_byte_dataset(100, 100, gt, 3857, &[&[1u8; 10000]], &["Gray"]);
+                for touched in [false, true] {
+                    let unset = crop_options(CROP_TRIANGLE, touched);
+                    let grid = |o: &WarpOptions| warp(&[&src], o).unwrap().geo_transform();
+                    assert_eq!(grid(&zero(touched)), grid(&unset), "{res:?} {gt:?} {touched}");
+                    let level = |o: WarpOptions| {
+                        let o = WarpOptions { extent: Some((0.0, 0.0, 9.0, 9.0)), size: Some((20, 0)), ..o };
+                        virtual_source_overview(&src, &[(50, 50), (25, 25)], &o).unwrap()
+                    };
+                    assert_eq!(level(zero(touched)), level(unset), "{res:?} {gt:?} {touched}");
+                }
+            }
         }
     }
 
