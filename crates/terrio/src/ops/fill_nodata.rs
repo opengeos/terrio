@@ -997,6 +997,18 @@ mod tests {
         assert_eq!(header.raster.metadata, whole.raster.metadata);
         assert_eq!(header.metadata_domains, whole.metadata_domains);
 
+        // Packed 1-bit TIFF without PAM metadata: `whole_read_header` keeps synthesized `NBITS=1`.
+        let packed_cfg = crate::RasterConfig { cols: 8, rows: 1, bands: 1, data_type: DataType::U8, nodata: 0.0, ..Default::default() };
+        let packed_ds =
+            RasterDataset::new(crate::Raster::from_data(packed_cfg, vec![1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]).unwrap(), false);
+        let packed_opts = crate::RasterWriteOptions { creation_options: vec![("NBITS".into(), "1".into())], ..Default::default() };
+        let packed_bytes = crate::memory::write_raster_bytes(&packed_ds, "packed.tif", &packed_opts).unwrap();
+        let mut packed_lazy = crate::LazyRaster::from_tiff_bytes(packed_bytes).unwrap().unwrap();
+        let packed_header = packed_lazy.whole_read_header();
+        let packed_whole = packed_lazy.read().unwrap();
+        assert_eq!(packed_header.band_sample_bits(0), Some(1));
+        assert_eq!(packed_header.metadata_domains, packed_whole.metadata_domains);
+
         for (mask_opt, smoothing_iterations) in [(None, 0), (None, 1), (Some(lazy_mask.as_slice()), 0), (Some(lazy_mask.as_slice()), 1)] {
             let opts = FillNodataOptions { band: 2, mask: mask_opt, smoothing_iterations, ..Default::default() };
             let eager = fill_nodata(&eager_src, &opts).unwrap();

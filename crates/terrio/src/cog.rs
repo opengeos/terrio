@@ -2519,6 +2519,9 @@ impl LazyRaster {
                 ds.geolocation = None;
             }
         }
+        if let Some(bits) = self.level_sample_bits(None) {
+            ds.set_sample_bits(bits);
+        }
         ds
     }
 
