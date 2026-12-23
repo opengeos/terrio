@@ -4471,14 +4471,20 @@ fn finish_output(dst: &str, driver: VectorDriver, staged: Option<Staged>, writte
 }
 
 /// A conversion that fails partway leaves no truncated output behind (one that fails before the
-/// output is created leaves what was there).
+/// output is created leaves what was there). Non-regular files (such as symlinks like
+/// `/dev/stdout`, pipes, or devices) are never unlinked.
 fn remove_on_error(dst: &str, driver: VectorDriver, written: Result<()>) -> Result<()> {
     if written.is_err() {
+        let remove = |p: &std::path::Path| {
+            if std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()) {
+                let _ = std::fs::remove_file(p);
+            }
+        };
         let path = if driver == VectorDriver::Shapefile { shapefile::output_path(dst) } else { dst.into() };
-        let _ = std::fs::remove_file(&path);
+        remove(&path);
         if driver == VectorDriver::Shapefile {
             for ext in ["shx", "dbf", "prj", "cpg"] {
-                let _ = std::fs::remove_file(path.with_extension(ext));
+                remove(&path.with_extension(ext));
             }
         }
     }
