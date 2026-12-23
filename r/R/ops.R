@@ -385,55 +385,99 @@ tr_warp <- function(
 #' Transforms coordinates from `src_crs` to `dst_crs`, as Python's
 #' `terrio.transform_points()` does.
 #'
-#' @param x A matrix or `data.frame` with columns named `x` and `y` (other
-#'   columns are kept), an unnamed 2-column numeric matrix read as `(x, y)`, or
-#'   a length-2 numeric vector `c(x, y)`.
+#' @param x A matrix or `data.frame` with columns named `x` and `y` (and optional
+#'   `z`; other columns are kept), an unnamed 2- or 3-column numeric matrix
+#'   read as `(x, y)` or `(x, y, z)`, or a length-2 or length-3 numeric vector.
 #' @param src_crs,dst_crs Source and destination CRS strings (`"EPSG:4326"`,
 #'   WKT, PROJ, PROJJSON).
-#' @return `x` with its `x` and `y` columns transformed: a `data.frame` for a
-#'   `data.frame`, a matrix with the same columns in the same order for a named matrix, and
-#'   otherwise a 2-column numeric matrix with columns `"x"` and `"y"`.
+#' @param src_epoch,dst_epoch Optional decimal-year coordinate epochs for dynamic
+#'   CRSs (e.g. `2020.0`).
+#' @param allow_ballpark Optional logical; `FALSE` refuses ballpark datum
+#'   operations that lack accuracy information.
+#' @param only_best Logical; when `TRUE`, refuse fallback operations when a
+#'   higher-accuracy transformation requires an unavailable grid.
+#' @param promote_to_3d Logical; when `TRUE`, promote 2D CRSs to 3D so geoid or
+#'   ellipsoid height shifts apply.
+#' @return `x` with its `x`, `y` (and `z`, when present) columns transformed: a
+#'   `data.frame` for a `data.frame`, a matrix with the same columns in the same
+#'   order for a named matrix, and otherwise a 2- or 3-column numeric matrix
+#'   with columns `"x"`, `"y"` (and `"z"`).
 #' @export
 #' @examples
 #' tr_transform_points(c(x = -99.1332, y = 19.4326), src_crs = "EPSG:4326", dst_crs = "EPSG:3857")
-tr_transform_points <- function(x, src_crs, dst_crs) {
+tr_transform_points <- function(
+    x,
+    src_crs,
+    dst_crs,
+    src_epoch = NULL,
+    dst_epoch = NULL,
+    allow_ballpark = NULL,
+    only_best = FALSE,
+    promote_to_3d = FALSE) {
+  src_crs <- .scalar_str(src_crs, "src_crs")
+  dst_crs <- .scalar_str(dst_crs, "dst_crs")
+  epoch_num <- function(v, arg) {
+    if (is.null(v)) return(NaN)
+    if (!is.numeric(v) || length(v) != 1L || !is.finite(v)) {
+      stop(sprintf("`%s` must be a single finite numeric coordinate epoch or `NULL`.", arg), call. = FALSE)
+    }
+    as.double(v)
+  }
+  src_ep <- epoch_num(src_epoch, "src_epoch")
+  dst_ep <- epoch_num(dst_epoch, "dst_epoch")
+  ab_int <- if (is.null(allow_ballpark)) -1L else as.integer(.scalar_lgl(allow_ballpark, "allow_ballpark"))
+  only_best <- .scalar_lgl(only_best, "only_best")
+  promote_to_3d <- .scalar_lgl(promote_to_3d, "promote_to_3d")
+
   xy <- x
   is_df <- is.data.frame(xy)
   from_vector <- is.numeric(xy) && is.null(dim(xy))
-  if (is.numeric(xy) && is.null(dim(xy)) && length(xy) == 2L) {
+  if (from_vector && length(xy) %in% c(2L, 3L)) {
     nv <- names(xy)
-    xy <- matrix(xy, nrow = 1L, ncol = 2L, dimnames = if (!is.null(nv)) list(NULL, nv) else NULL)
+    xy <- matrix(xy, nrow = 1L, ncol = length(xy), dimnames = if (!is.null(nv)) list(NULL, nv) else NULL)
   }
   if (!is_df && !(is.matrix(xy) && is.numeric(xy) && ncol(xy) >= 2L)) {
-    stop("`x` must be a matrix, data.frame, or length-2 numeric vector `c(x, y)`.", call. = FALSE)
+    stop("`x` must be a matrix, data.frame, or length-2 / length-3 numeric vector.", call. = FALSE)
   }
   nms <- colnames(xy)
-  xy_cols <- if (is.null(nms) && !is_df && ncol(xy) == 2L) {
-    c(1L, 2L)
+  if (is.null(nms) && !is_df && ncol(xy) %in% c(2L, 3L)) {
+    xy_cols <- c(1L, 2L)
+    z_col <- if (ncol(xy) == 3L) 3L else NA_integer_
   } else if (!is.null(nms) && all(c("x", "y") %in% nms)) {
-    c(match("x", nms), match("y", nms))
+    if (from_vector && ncol(xy) == 3L && !("z" %in% nms)) {
+      stop("`x` needs names `x`, `y`, and `z`.", call. = FALSE)
+    }
+    xy_cols <- c(match("x", nms), match("y", nms))
+    z_col <- match("z", nms)
   } else {
     stop(
-      "`x` needs columns named `x` and `y`; only an unnamed 2-column matrix is read by position.",
+      "`x` needs columns named `x` and `y`; only an unnamed 2- or 3-column matrix is read by position.",
       call. = FALSE
     )
   }
   xs <- .coord_double(xy[, xy_cols[1L], drop = TRUE])
   ys <- .coord_double(xy[, xy_cols[2L], drop = TRUE])
-  out <- tr_project_xy_impl(xs, ys, as.character(src_crs)[1L], as.character(dst_crs)[1L])
+  zs <- if (is.na(z_col)) numeric() else .coord_double(xy[, z_col, drop = TRUE])
+  out <- tr_project_xy_impl(xs, ys, zs, src_crs, dst_crs, src_ep, dst_ep, ab_int, only_best, promote_to_3d)
   if (is_df) {
     res_df <- xy
     res_df[[xy_cols[1L]]] <- out$x
     res_df[[xy_cols[2L]]] <- out$y
+    if (!is.na(z_col)) {
+      res_df[[z_col]] <- out$z
+    }
     return(res_df)
   }
   if (!is.null(nms) && !from_vector) {
     res_mat <- xy
     res_mat[, xy_cols[1L]] <- out$x
     res_mat[, xy_cols[2L]] <- out$y
+    if (!is.na(z_col)) {
+      res_mat[, z_col] <- out$z
+    }
     return(res_mat)
   }
-  cbind(x = out$x, y = out$y)
+  if (is.na(z_col)) cbind(x = out$x, y = out$y) else cbind(x = out$x, y = out$y, z = out$z)
 }
 
 #' Zonal Statistics
@@ -558,7 +602,8 @@ tr_zonal_stats <- function(
 #' read and written a strip of rows at a time, and the written file is returned
 #' opened lazily. For a non-GeoTIFF `dst` (that does not overwrite the input),
 #' the input is read in strips and the writer holds the output whole. Without
-#' `dst`, the whole input raster and result are held in memory, and results
+#' `dst`, a lazy input's selected band is read in strips while the output
+#' raster is held in memory (an eager input is already in memory), and results
 #' larger than `getOption("terrio.warn_memory_bytes", 2 * 1024^3)` (2 GiB by
 #' default) emit a warning before computing pixels.
 #'

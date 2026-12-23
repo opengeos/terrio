@@ -1599,6 +1599,23 @@ fn strip_rows(src: &crate::LazyRaster, o: &DemOptions, out_bytes: usize) -> usiz
     budget_rows(src, o.max_memory_mib, src.width().max(1) * (3 * value + 8 + 4 + 3 * out_bytes))
 }
 
+/// Computes a terrain product of a DEM band from a [`LazyRaster`](crate::LazyRaster) without
+/// writing to disk, reading only the selected band a strip of rows at a time into the output
+/// [`RasterDataset`]. The values are those of [`dem`].
+pub fn dem_lazy(src: &mut crate::LazyRaster, product: DemProduct, o: &DemOptions) -> Result<RasterDataset> {
+    o.validate()?;
+    let header = src.header();
+    if header.raster.cols == 0 || header.raster.rows == 0 {
+        return dem(&header, product, o);
+    }
+    let out_bytes = if product == DemProduct::Hillshade { 1 } else { 4 };
+    let rows = strip_rows(src, o, out_bytes);
+    let t = Terrain::new(&header, product, o)?;
+    let mut out = super::strips::StripWriter::in_memory(&t.header(&header)?)?;
+    write_dem_strips(src, &t, o.band, &mut out, rows)?;
+    out.into_dataset()
+}
+
 /// [`dem_to_path`] in strips of `rows` rows.
 fn dem_in_strips(
     src: &mut crate::LazyRaster,
@@ -1610,9 +1627,20 @@ fn dem_in_strips(
 ) -> Result<()> {
     let header = src.header();
     let t = Terrain::new(&header, product, o)?;
-    let (w, h) = (t.width, t.height);
     let mut out = super::strips::StripWriter::create(&t.header(&header)?, path, options)?;
-    let read = crate::WindowOptions { bands: vec![o.band], ..Default::default() };
+    write_dem_strips(src, &t, o.band, &mut out, rows)?;
+    out.finish()
+}
+
+fn write_dem_strips(
+    src: &mut crate::LazyRaster,
+    t: &Terrain,
+    band: usize,
+    out: &mut super::strips::StripWriter,
+    rows: usize,
+) -> Result<()> {
+    let (w, h) = (t.width, t.height);
+    let read = crate::WindowOptions { bands: vec![band], ..Default::default() };
     // Rows `y0..y1` of strip `i`, read with a row more on each side, for the 3×3 window.
     let span = |i: usize| {
         let (y0, y1) = (i * rows, ((i + 1) * rows).min(h));
@@ -1628,8 +1656,7 @@ fn dem_in_strips(
             let (y0, y1, s0, s1) = span(i);
             out.write(t.compute(&read_band(&strip, 1)?, s0..s1, y0..y1), y1 - y0)
         },
-    )?;
-    out.finish()
+    )
 }
 
 /// GDAL's conversion of a `Float32` value to a byte: NaN becomes 0, others are rounded half up
@@ -2233,6 +2260,27 @@ pub fn color_relief_to_path(
     color_relief_in_strips(src, colors, o, path, options, rows)
 }
 
+/// Colors a DEM band from a [`LazyRaster`](crate::LazyRaster) without writing to disk, reading
+/// only the selected band a strip of rows at a time into the output [`RasterDataset`]. The values
+/// are those of [`color_relief`].
+pub fn color_relief_lazy(src: &mut crate::LazyRaster, colors: &ColorMap, o: &DemOptions) -> Result<RasterDataset> {
+    if o.max_memory_mib.is_some_and(|m| m.is_nan() || m <= 0.0) {
+        return Err(Error::InvalidArgument("invalid max_memory_mib".into()));
+    }
+    let header = src.header();
+    if header.raster.cols == 0 || header.raster.rows == 0 {
+        return color_relief(&header, colors, o);
+    }
+    let rows = strip_rows(src, o, if o.alpha { 4 } else { 3 });
+    let relief = Relief::new(&header, colors, o)?;
+    let grid = Grid::of(&header.raster);
+    super::north_up(&grid)?;
+    let out_header = super::raster_header(grid, DataType::U8, relief.nbands, None, &header.crs())?.unreferenced_as(&header);
+    let mut out = super::strips::StripWriter::in_memory(&out_header)?;
+    write_color_relief_strips(src, &relief, o.band, header.raster.cols, header.raster.rows, &mut out, rows)?;
+    out.into_dataset()
+}
+
 /// [`color_relief_to_path`] in strips of `rows` rows.
 fn color_relief_in_strips(
     src: &mut crate::LazyRaster,
@@ -2248,8 +2296,20 @@ fn color_relief_in_strips(
     super::north_up(&grid)?;
     let out_header = super::raster_header(grid, DataType::U8, relief.nbands, None, &header.crs())?.unreferenced_as(&header);
     let mut out = super::strips::StripWriter::create(&out_header, path, options)?;
-    let (w, h) = (header.raster.cols, header.raster.rows);
-    let read = crate::WindowOptions { bands: vec![o.band], ..Default::default() };
+    write_color_relief_strips(src, &relief, o.band, header.raster.cols, header.raster.rows, &mut out, rows)?;
+    out.finish()
+}
+
+fn write_color_relief_strips(
+    src: &mut crate::LazyRaster,
+    relief: &Relief,
+    band: usize,
+    w: usize,
+    h: usize,
+    out: &mut super::strips::StripWriter,
+    rows: usize,
+) -> Result<()> {
+    let read = crate::WindowOptions { bands: vec![band], ..Default::default() };
     super::strips::pipelined(
         h.div_ceil(rows),
         |i| {
@@ -2257,8 +2317,7 @@ fn color_relief_in_strips(
             src.read_window(crate::Window::new(0, y0, w, y1 - y0), &read)
         },
         |_, strip| out.write(relief.colors(&super::BandView::of(&strip.raster, 0)), strip.raster.rows),
-    )?;
-    out.finish()
+    )
 }
 
 #[cfg(test)]
@@ -2906,5 +2965,34 @@ nv 10 20 30 0
         let bad_band = DemOptions { band: 2, ..opts };
         assert!(planned_output_bytes(&ds, DemProduct::Slope, &bad_band).is_err());
         assert!(planned_color_relief_output_bytes(&ds, &bad_band).is_err());
+    }
+
+    #[test]
+    fn dem_lazy_and_color_relief_lazy_match_whole_raster_outputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("multi.tif");
+        let grid = Grid { width: 8, height: 10, geo_transform: [0.0, 30.0, 0.0, 300.0, 0.0, -30.0] };
+        let b1: Vec<f64> = (0..80).map(|i| 100.0 + i as f64).collect();
+        let b2: Vec<f64> = (0..80).map(|i| 50.0 + (i % 9) as f64 * 7.5 + (i / 8) as f64 * 3.0).collect();
+        let whole =
+            build_raster(grid, vec![b1, b2], DataType::F32, Some(-9999.0), &crate::crs::SpatialRef::default(), super::super::convert_value)
+                .unwrap();
+        crate::write_raster_dataset(&whole, path.to_str().unwrap(), &Default::default()).unwrap();
+
+        let opts = DemOptions { band: 2, max_memory_mib: Some(0.0001), z: 0.0, ..Default::default() };
+        let slp_opts = DemOptions { band: 2, max_memory_mib: Some(0.0001), ..Default::default() };
+        let mut lazy = crate::open_raster_lazy(path.to_str().unwrap()).unwrap();
+        let slp_lazy = dem_lazy(&mut lazy, DemProduct::Slope, &slp_opts).unwrap();
+        let slp_whole = dem(&whole, DemProduct::Slope, &slp_opts).unwrap();
+        assert_eq!(slp_lazy.raster.data.data_type(), slp_whole.raster.data.data_type());
+        assert!(slp_lazy.raster.data.to_f64_vec().iter().zip(slp_whole.raster.data.to_f64_vec()).all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert_eq!(slp_lazy.raster.cols, slp_whole.raster.cols);
+        assert_eq!(slp_lazy.raster.rows, slp_whole.raster.rows);
+
+        let cmap_lazy = ColorMap::parse_lazy("50 0 0 255\n150 255 255 0", &mut lazy, 2, None, None).unwrap();
+        let cr_lazy = color_relief_lazy(&mut lazy, &cmap_lazy, &opts).unwrap();
+        let cr_whole = color_relief(&whole, &cmap_lazy, &opts).unwrap();
+        assert_eq!(cr_lazy.raster.data.to_f64_vec(), cr_whole.raster.data.to_f64_vec());
+        assert_eq!(cr_lazy.raster.bands, 3);
     }
 }

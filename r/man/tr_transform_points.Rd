@@ -4,20 +4,43 @@
 \alias{tr_transform_points}
 \title{Transform Point Coordinates Between Coordinate Reference Systems}
 \usage{
-tr_transform_points(x, src_crs, dst_crs)
+tr_transform_points(
+  x,
+  src_crs,
+  dst_crs,
+  src_epoch = NULL,
+  dst_epoch = NULL,
+  allow_ballpark = NULL,
+  only_best = FALSE,
+  promote_to_3d = FALSE
+)
 }
 \arguments{
-\item{x}{A matrix or \code{data.frame} with columns named \code{x} and \code{y} (other
-columns are kept), an unnamed 2-column numeric matrix read as \verb{(x, y)}, or
-a length-2 numeric vector \code{c(x, y)}.}
+\item{x}{A matrix or \code{data.frame} with columns named \code{x} and \code{y} (and
+optional \code{z}; other columns are kept), an unnamed 2- or 3-column
+numeric matrix read as \verb{(x, y)} or \verb{(x, y, z)}, or a length-2 or
+length-3 numeric vector.}
 
 \item{src_crs, dst_crs}{Source and destination CRS strings (\code{"EPSG:4326"},
 WKT, PROJ, PROJJSON).}
+
+\item{src_epoch, dst_epoch}{Optional decimal-year coordinate epochs for dynamic
+CRSs (e.g. \code{2020.0}).}
+
+\item{allow_ballpark}{Optional logical; \code{FALSE} refuses ballpark datum
+operations that lack accuracy information.}
+
+\item{only_best}{Logical; when \code{TRUE}, refuse fallback operations when a
+higher-accuracy transformation requires an unavailable grid.}
+
+\item{promote_to_3d}{Logical; when \code{TRUE}, promote 2D CRSs to 3D so geoid or
+ellipsoid height shifts apply.}
 }
 \value{
-\code{x} with its \code{x} and \code{y} columns transformed: a \code{data.frame} for a
-\code{data.frame}, a matrix with the same columns in the same order for a named matrix, and
-otherwise a 2-column numeric matrix with columns \code{"x"} and \code{"y"}.
+\code{x} with its \code{x}, \code{y} (and \code{z}, when present) columns
+transformed: a \code{data.frame} for a \code{data.frame}, a matrix with the
+same columns in the same order for a named matrix, and otherwise a 2- or
+3-column numeric matrix with columns \code{"x"}, \code{"y"} (and \code{"z"}).
 }
 \description{
 Transforms coordinates from \code{src_crs} to \code{dst_crs}, as Python's
