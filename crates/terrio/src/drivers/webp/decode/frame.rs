@@ -18,13 +18,17 @@
 use webp_rust::decoder::quant::{AC_TABLE, DC_TABLE};
 use webp_rust::decoder::tree::{BMODES_PROBA, COEFFS_PROBA0, COEFFS_UPDATE_PROBA};
 
-use super::bits::Bits;
-use super::color;
+use super::bits::{Bits, decide};
+use super::color::{Converter, Planes};
 use super::filter::{self, Chroma, Limits, Luma};
 use super::predict::{self, DC, HORIZONTAL, STRIDE, TRUE_MOTION, VERTICAL};
+use super::sse2::{Any, Avx2, Cpu};
 
 /// Probabilities of the coefficient tokens, by plane, band and context.
 type CoefficientProbs = [[[[u8; 11]; 3]; 8]; 4];
+/// The same of a plane, by the coefficient's place rather than its band (one more after the last),
+/// each padded to a power of two.
+type PlaceProbs = [[[u8; 16]; 4]; 17];
 
 static DEFAULT_PROBS: CoefficientProbs = COEFFS_PROBA0;
 static UPDATE_PROBS: CoefficientProbs = COEFFS_UPDATE_PROBA;
@@ -71,7 +75,7 @@ struct Header<'a> {
     /// The thresholds of the edges of a macroblock and inside it, by segment, then whether its
     /// luma is predicted by subblocks.
     limits: [[Option<[Limits; 2]>; 2]; 4],
-    probs: Box<CoefficientProbs>,
+    probs: Box<[PlaceProbs; 4]>,
     /// The probability that a macroblock has coefficients, when each one tells it.
     skip: Option<u8>,
 }
@@ -158,7 +162,7 @@ fn header(data: &[u8]) -> Option<Header<'_>> {
 
     // Whether the probabilities outlive the frame.
     b.flag();
-    let mut probs = Box::new(DEFAULT_PROBS);
+    let mut probs = DEFAULT_PROBS;
     for (p, update) in probs.as_flattened_mut().iter_mut().zip(UPDATE_PROBS.as_flattened()) {
         for (p, update) in p.as_flattened_mut().iter_mut().zip(update.as_flattened()) {
             if b.get(*update) {
@@ -166,11 +170,19 @@ fn header(data: &[u8]) -> Option<Header<'_>> {
             }
         }
     }
+    let mut by_place = Box::new([[[[0; 16]; 4]; 17]; 4]);
+    for (places, bands) in by_place.iter_mut().zip(&probs) {
+        for (place, band) in places.iter_mut().zip(BANDS) {
+            for (to, from) in place.iter_mut().zip(&bands[usize::from(band)]) {
+                to[..11].copy_from_slice(from);
+            }
+        }
+    }
     let skip = b.flag().then(|| b.literal(8));
     if b.overrun() {
         return None;
     }
-    Some(Header { width, height, first: b, partitions, segment_tree, steps, simple_filter, limits, probs, skip })
+    Some(Header { width, height, first: b, partitions, segment_tree, steps, simple_filter, limits, probs: by_place, skip })
 }
 
 /// The thresholds of a filter level, of the edges of a macroblock and of those inside it; None
@@ -209,6 +221,7 @@ struct Macroblock {
 }
 
 /// Reads a macroblock's header (section 11 and 19.3).
+#[inline(always)]
 fn macroblock(h: &mut Header, above: &mut Context, left: &mut Context) -> Macroblock {
     let mut b = h.first;
     let segment = h.segment_tree.map_or(0, |p| if b.get(p[0]) { 2 + usize::from(b.get(p[2])) } else { b.get(p[1]).into() });
@@ -245,58 +258,62 @@ fn macroblock(h: &mut Header, above: &mut Context, left: &mut Context) -> Macrob
 
 #[inline(always)]
 fn subblock_mode(b: &mut Bits, p: &[u8; 9]) -> u8 {
-    match () {
-        _ if !b.get(p[0]) => DC,
-        _ if !b.get(p[1]) => TRUE_MOTION,
-        _ if !b.get(p[2]) => VERTICAL,
-        _ if !b.get(p[3]) => match () {
-            _ if !b.get(p[4]) => HORIZONTAL,
-            _ if !b.get(p[5]) => 4,
-            _ => 5,
-        },
-        _ if !b.get(p[6]) => 6,
-        _ if !b.get(p[7]) => 7,
-        _ if !b.get(p[8]) => 8,
-        _ => 9,
-    }
+    decide!(b, p[0], {}, return DC);
+    decide!(b, p[1], {}, return TRUE_MOTION);
+    decide!(b, p[2], {}, return VERTICAL);
+    decide!(b, p[3], {}, {
+        decide!(b, p[4], {}, return HORIZONTAL);
+        return decide!(b, p[5], 5, 4);
+    });
+    decide!(b, p[6], {}, return 6);
+    decide!(b, p[7], {}, return 7);
+    decide!(b, p[8], 9, 8)
 }
 
 /// Reads the coefficients of a block from the `n`th on (section 13), multiplied by the quantizer
 /// `steps`, and gives how many there are up to the last coded: `n` when there are none.
 #[inline(always)]
-fn coefficients<T: TryFrom<i32>>(
+fn coefficients<T: TryFrom<i32> + From<i16>>(
     bits: &mut Bits,
-    probs: &[[[u8; 11]; 3]; 8],
+    probs: &PlaceProbs,
     context: u8,
     steps: [i32; 2],
     mut n: usize,
     out: &mut [T; 16],
 ) -> Option<usize> {
     let mut b = *bits;
-    let band = |n: usize| &probs[usize::from(BANDS[n]) & 7];
-    let mut p = &band(n)[usize::from(context)];
+    let mut p = &probs[n][usize::from(context) & 3];
     let count = 'read: loop {
-        if n == 16 || !b.get(p[0]) {
+        if n >= 16 {
             break n;
         }
-        while !b.get(p[1]) {
-            n += 1;
-            if n == 16 {
-                break 'read 16;
-            }
-            p = &band(n)[0];
+        decide!(b, p[0], {}, break n);
+        loop {
+            decide!(b, p[1], break, {
+                n += 1;
+                if n >= 16 {
+                    break 'read 16;
+                }
+                p = &probs[n][0];
+            });
         }
-        let next = band(n + 1);
-        let v = if b.get(p[2]) {
-            let v = large(&mut b, p);
-            p = &next[2];
-            v
-        } else {
-            p = &next[1];
-            1
-        };
-        out[usize::from(ZIGZAG[n])] = T::try_from(b.signed(v) * steps[usize::from(n > 0)]).ok()?;
+        let step = steps[usize::from(n > 0)];
+        let to = &mut out[usize::from(ZIGZAG[n]) & 15];
         n += 1;
+        decide!(
+            b,
+            p[2],
+            {
+                let v = large(&mut b, p);
+                p = &probs[n][2];
+                *to = T::try_from(b.signed(v) * step).ok()?;
+            },
+            {
+                p = &probs[n][1];
+                // A step is at most 440: 284 * 155 / 100.
+                *to = T::from(b.signed(step) as i16);
+            }
+        );
     };
     *bits = b;
     Some(count)
@@ -304,14 +321,16 @@ fn coefficients<T: TryFrom<i32>>(
 
 /// The value of a coefficient of 2 or more.
 #[inline(always)]
-fn large(b: &mut Bits, p: &[u8; 11]) -> i32 {
-    if !b.get(p[3]) {
-        return if b.get(p[4]) { 3 + i32::from(b.get(p[5])) } else { 2 };
-    }
+fn large(b: &mut Bits, p: &[u8; 16]) -> i32 {
+    decide!(b, p[3], {}, {
+        decide!(b, p[4], {}, return 2);
+        return 3 + i32::from(b.get(p[5]));
+    });
     let extra = |b: &mut Bits, base: i32, probs: &[u8]| base + probs.iter().fold(0, |v, &p| 2 * v + i32::from(b.get(p)));
-    if !b.get(p[6]) {
-        return if b.get(p[7]) { extra(b, 7, &[165, 145]) } else { extra(b, 5, &[159]) };
-    }
+    decide!(b, p[6], {}, {
+        decide!(b, p[7], {}, return extra(b, 5, &[159]));
+        return extra(b, 7, &[165, 145]);
+    });
     let longer = b.get(p[8]);
     match (longer, b.get(p[9 + usize::from(longer)])) {
         (false, false) => extra(b, 11, &[173, 148, 140]),
@@ -330,6 +349,7 @@ struct Residual {
 
 impl Residual {
     /// Reads them; whether any block has coefficients, None if one is out of range.
+    #[inline(always)]
     fn read(&mut self, h: &mut Header, partition: usize, m: &Macroblock, above: &mut Context, left: &mut Context) -> Option<bool> {
         let (b, steps, probs) = (&mut h.partitions[partition], h.steps[m.segment], &h.probs);
         let mut any = false;
@@ -397,20 +417,39 @@ struct Above {
 /// opaque alpha if `S` is 4. False, with `out` left in any state, when the frame is damaged or of
 /// another size, or needs numbers beyond the ones kept here.
 pub(super) fn decode<const S: usize>(data: &[u8], width: usize, height: usize, out: &mut [u8]) -> bool {
-    decode_frame::<S>(data, width, height, out).is_some()
+    match Avx2::detect() {
+        // SAFETY: the CPU has these instructions.
+        Some(cpu) => unsafe { decode_avx2::<S>(cpu, data, width, height, out) },
+        None => decode_frame::<S>(Any, data, width, height, out),
+    }
+    .is_some()
 }
 
-fn decode_frame<const S: usize>(data: &[u8], width: usize, height: usize, out: &mut [u8]) -> Option<()> {
+/// [`decode_frame`] compiled for a newer CPU: decisions take fewer instructions there.
+#[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+fn decode_avx2<const S: usize>(cpu: Avx2, data: &[u8], width: usize, height: usize, out: &mut [u8]) -> Option<()> {
+    decode_frame::<S>(cpu, data, width, height, out)
+}
+
+/// How many luma lines above a row of macroblocks are kept with it, and half as many of chroma. The
+/// filters of the row's upper edge change up to 3 lines of each plane, from 4: the lines before the
+/// last 9 of luma, and the chroma around them, stay as they are.
+const KEPT: usize = 10;
+
+#[inline(always)]
+pub(super) fn decode_frame<const S: usize>(cpu: impl Cpu, data: &[u8], width: usize, height: usize, out: &mut [u8]) -> Option<()> {
     let mut h = header(data)?;
     if (h.width, h.height) != (width, height) || out.len() != width.checked_mul(height)?.checked_mul(S)? {
         return None;
     }
     let (columns, rows) = (width.div_ceil(16), height.div_ceil(16));
     let (stride, half) = (16 * columns, 8 * columns);
-    // One allocation of the three planes.
-    let mut planes = crate::dataset::fallible::filled_now(stride * rows * 24, 0u8, "a WebP image").ok()?;
-    let (y, uv) = planes.split_at_mut(stride * 16 * rows);
-    let (u, v) = uv.split_at_mut(half * 8 * rows);
+    // A row of macroblocks and the lines kept above it, of the three planes.
+    let mut planes = vec![0u8; stride * (16 + KEPT) / 2 * 3];
+    let (y, uv) = planes.split_at_mut(stride * (16 + KEPT));
+    let (u, v) = uv.split_at_mut(half * (16 + KEPT) / 2);
+    let mut converter = Converter::<S>::new(width, height);
+    let mut written = 0;
 
     let mut contexts = vec![Context::default(); columns];
     let mut above = vec![Above { y: [127; 16], u: [127; 8], v: [127; 8] }; columns];
@@ -482,12 +521,12 @@ fn decode_frame<const S: usize>(data: &[u8], width: usize, height: usize, out: &
                 }
             }
 
-            let to = &mut y[(row * stride + column) * 16..][..15 * stride + 16];
+            let to = &mut y[KEPT * stride + column * 16..][..15 * stride + 16];
             for r in 0..16 {
                 to[r * stride..][..16].copy_from_slice(&luma[Y + r * STRIDE..][..16]);
             }
             for (plane, at) in [(&mut *u, U), (&mut *v, V)] {
-                let to = &mut plane[(row * half + column) * 8..][..7 * half + 8];
+                let to = &mut plane[KEPT / 2 * half + column * 8..][..7 * half + 8];
                 for r in 0..8 {
                     to[r * half..][..8].copy_from_slice(&chroma[at + r * STRIDE..][..8]);
                 }
@@ -507,10 +546,11 @@ fn decode_frame<const S: usize>(data: &[u8], width: usize, height: usize, out: &
         if h.first.overrun() || h.partitions[partition].overrun() {
             return None;
         }
-        // The next row is predicted from `above`: this one can be filtered while it is in cache.
+        // The next row is predicted from `above`: this one can be filtered and written while it is in
+        // cache.
         for (column, &(limits, inside)) in filters.iter().enumerate() {
             let Some([edges, inner]) = limits else { continue };
-            let at = (row * stride + column) * 16;
+            let at = KEPT * stride + column * 16;
             let mut plane = Luma(&mut *y);
             if h.simple_filter {
                 if column > 0 {
@@ -531,7 +571,7 @@ fn decode_frame<const S: usize>(data: &[u8], width: usize, height: usize, out: &
                 }
                 continue;
             }
-            let half_at = (row * half + column) * 8;
+            let half_at = KEPT / 2 * half + column * 8;
             let mut planes = Chroma(&mut *u, &mut *v);
             if column > 0 {
                 filter::beside::<true>(&mut plane, at, stride, edges);
@@ -554,7 +594,12 @@ fn decode_frame<const S: usize>(data: &[u8], width: usize, height: usize, out: &
                 filter::below::<false>(&mut planes, half_at + 4 * half, half, inner);
             }
         }
+        let end = if row + 1 == rows { height } else { 16 * row + 16 - 9 };
+        converter.write(&Planes { y, u, v, stride, top: 16 * row, above: KEPT }, written..end, out, cpu);
+        written = end;
+        y.copy_within(16 * stride.., 0);
+        u.copy_within(8 * half.., 0);
+        v.copy_within(8 * half.., 0);
     }
-    color::to_rgb::<S>(&color::Planes { y, u, v, stride }, width, height, out);
     Some(())
 }

@@ -11,6 +11,24 @@
 
 //! VP8's boolean entropy decoder (section 7 of RFC 6386), 56 bits read at a time.
 
+/// `$yes` or `$no`, by a decision of [`Bits`] whose probability of being false is `$prob / 256`.
+/// Each goes on from its own copy of what follows the decision, which the processor then starts on
+/// before it knows the outcome: written as a function that returns the outcome, the compiler
+/// computes both and picks one, and each decision waits for the one before.
+macro_rules! decide {
+    ($bits:expr, $prob:expr, $yes:expr, $no:expr) => {{
+        let split = $bits.split($prob);
+        if $bits.above(split) {
+            $bits.upper(split);
+            $yes
+        } else {
+            $bits.lower(split);
+            $no
+        }
+    }};
+}
+pub(super) use decide;
+
 /// A partition's boolean decoder. It reads zeros past the partition's end, which [`Bits::overrun`]
 /// tells afterwards.
 #[derive(Clone, Copy)]
@@ -18,7 +36,7 @@ pub(super) struct Bits<'a> {
     rest: &'a [u8],
     /// The `bits + 8` bits read and not consumed.
     value: u64,
-    /// The range, less one: 127 to 254.
+    /// The range, less one, in the highest 8 bits: 127 to 254.
     range: u32,
     /// How many bits are left beyond the 8 a decision compares: more are read below 0.
     bits: i32,
@@ -30,7 +48,7 @@ impl<'a> Bits<'a> {
     /// None for a partition no encoder writes: its number, below the range of 255 at first, cannot
     /// start with a byte of 255.
     pub(super) fn new(partition: &'a [u8]) -> Option<Self> {
-        (partition.first() != Some(&255)).then_some(Self { rest: partition, value: 0, range: 254, bits: -8, made_up: 0 })
+        (partition.first() != Some(&255)).then_some(Self { rest: partition, value: 0, range: 254 << 24, bits: -8, made_up: 0 })
     }
 
     /// Whether bits past the partition's end were consumed.
@@ -45,13 +63,14 @@ impl<'a> Bits<'a> {
             self.rest = &self.rest[7..];
             self.bits += 56;
         } else {
-            self.load_last();
+            *self = self.load_last();
         }
     }
 
+    /// By value, so that the decoder's numbers stay in registers where it is inlined.
     #[cold]
     #[inline(never)]
-    fn load_last(&mut self) {
+    fn load_last(mut self) -> Self {
         let byte = match self.rest.split_first() {
             Some((&byte, rest)) => {
                 self.rest = rest;
@@ -64,27 +83,53 @@ impl<'a> Bits<'a> {
         };
         self.value = (self.value << 8) | u64::from(byte);
         self.bits += 8;
+        self
     }
 
-    /// A decision whose probability of being false is `prob / 256`.
+    /// Where a decision whose probability of being false is `prob / 256` splits the range.
     #[inline(always)]
-    pub(super) fn get(&mut self, prob: u8) -> bool {
+    pub(super) fn split(&mut self, prob: u8) -> u32 {
         if self.bits < 0 {
             self.load();
         }
-        let split = (self.range * u32::from(prob)) >> 8;
-        let taken = (self.value >> self.bits) as u32 > split;
-        let range = if taken {
-            self.value -= u64::from(split + 1) << self.bits;
-            self.range - split
-        } else {
-            split + 1
-        };
-        // The range is 1 to 255: back to 128 or more.
-        let shift = range.leading_zeros() - 24;
-        self.range = (range << shift) - 1;
-        self.bits -= shift as i32;
-        taken
+        // The range's 24 bits of zeros, and the product over 256.
+        ((u64::from(self.range) * u64::from(prob)) >> 32) as u32
+    }
+
+    /// Whether the decision that splits the range there is true.
+    #[inline(always)]
+    pub(super) fn above(&self, split: u32) -> bool {
+        (self.value >> self.bits) as u32 > split
+    }
+
+    /// Goes on after a true decision.
+    #[inline(always)]
+    pub(super) fn upper(&mut self, split: u32) {
+        self.value -= u64::from(split + 1) << self.bits;
+        // Never 0, which the compiler is told so.
+        self.normalize(((self.range >> 24) - split) | 1, (self.range >> 24) - split);
+    }
+
+    /// Goes on after a false decision.
+    #[inline(always)]
+    pub(super) fn lower(&mut self, split: u32) {
+        self.normalize(split + 1, split + 1);
+    }
+
+    /// Doubles a range of 1 to 255 until it is 128 or more. `like` has as many leading zeros.
+    #[inline(always)]
+    fn normalize(&mut self, like: u32, range: u32) {
+        let zeros = like.leading_zeros();
+        // Moved up by the 24 bits it is kept at too.
+        self.range = (range << zeros).wrapping_sub(1 << 24);
+        self.bits += 24 - zeros as i32;
+    }
+
+    /// A decision whose probability of being false is `prob / 256`. [`decide`] is faster where the
+    /// outcome can be guessed.
+    #[inline(always)]
+    pub(super) fn get(&mut self, prob: u8) -> bool {
+        decide!(self, prob, true, false)
     }
 
     /// `v` or `-v`, by a decision of probability one half.
@@ -93,12 +138,12 @@ impl<'a> Bits<'a> {
         if self.bits < 0 {
             self.load();
         }
-        let split = self.range >> 1;
+        let split = self.range >> 25;
         // All ones when negative, zero otherwise.
         let mask = (split.wrapping_sub((self.value >> self.bits) as u32) as i32) >> 31;
         self.value -= u64::from((split + 1) & mask as u32) << self.bits;
         self.bits -= 1;
-        self.range = self.range.wrapping_add(mask as u32) | 1;
+        self.range = self.range.wrapping_add((mask << 24) as u32) | 1 << 24;
         (v ^ mask) - mask
     }
 
