@@ -2488,7 +2488,8 @@ impl LazyRaster {
         ds
     }
 
-    /// Header metadata matching [`Self::read`] without allocating pixel buffers.
+    /// Header dataset metadata matching [`Self::read`] without allocating pixel buffers (for
+    /// callers such as `derived` that inherit `raster.metadata`, georeferencing, and band metadata).
     pub(crate) fn whole_read_header(&self) -> RasterDataset {
         let mut ds = self.header();
         match &self.inner {

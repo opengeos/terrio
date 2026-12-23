@@ -211,7 +211,8 @@ pub fn fill_nodata_in_place(ds: &mut RasterDataset, o: &FillNodataOptions<'_>) -
     fill_nodata_in_place_bands(ds, o, None)
 }
 
-/// Reads only `o.band` from `src` and fills its holes in place, returning the single-band result.
+/// Reads only `o.band` (plus `src`'s per-dataset validity mask when `o.mask` is `None`) and
+/// fills its holes in place, returning the single-band result.
 ///
 /// Uses `o.mask` when provided, otherwise `src`'s per-dataset validity mask if present, otherwise
 /// `o.band`'s nodata value.
@@ -251,12 +252,12 @@ fn fill_nodata_in_bands(ds: &RasterDataset, o: &FillNodataOptions<'_>, rows: Opt
 fn fill_nodata_in_place_bands(ds: &mut RasterDataset, o: &FillNodataOptions<'_>, rows: Option<usize>) -> Result<()> {
     let (w, h) = (ds.raster.cols, ds.raster.rows);
     check_options(ds.complex, w, h, ds.raster.bands, o)?;
-    if let Some(m) = ds.band_metadata.get_mut(o.band - 1) {
-        m.items.retain(|(key, _)| !key.starts_with("STATISTICS_"));
-    }
     let original = valid_pixels(ds, o.band, o.mask);
     if original.iter().all(|v| *v) || original.iter().all(|v| !*v) {
         return Ok(());
+    }
+    if let Some(m) = ds.band_metadata.get_mut(o.band - 1) {
+        m.items.retain(|(key, _)| !key.starts_with("STATISTICS_"));
     }
     let n = w * h;
     let start = (o.band - 1) * n;
@@ -895,10 +896,15 @@ mod tests {
             assert_eq!(in_place.band_metadata[1].items, vec![("KEEP".into(), "yes".into())]);
             assert_eq!(in_place.band_metadata[0].items, vec![("STATISTICS_MEAN".into(), "10".into())]);
         }
+
+        // Unchanged bands (no holes or no donors) keep their STATISTICS_* items in place.
+        let mut untouched = ds.clone();
+        fill_nodata_in_place(&mut untouched, &FillNodataOptions { band: 1, ..Default::default() }).unwrap();
+        assert_eq!(untouched.band_metadata[0].items, vec![("STATISTICS_MEAN".into(), "10".into())]);
     }
 
     #[test]
-    fn fill_nodata_lazy_reads_only_target_band_and_matches_eager() {
+    fn fill_nodata_lazy_matches_eager_and_preserves_band_metadata() {
         let dir = std::env::temp_dir().join(format!("terrio-fill-nodata-lazy-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let src_path = dir.join("multi.tif");
@@ -952,8 +958,8 @@ mod tests {
         let lazy_mask = raster_mask_lazy(&mut crate::open_raster_lazy(mask_path.to_str().unwrap()).unwrap(), 5, 4).unwrap();
         assert_eq!(lazy_mask, eager_mask);
 
-        for mask_opt in [None, Some(lazy_mask.as_slice())] {
-            let opts = FillNodataOptions { band: 2, mask: mask_opt, smoothing_iterations: 1, ..Default::default() };
+        for (mask_opt, smoothing_iterations) in [(None, 0), (None, 1), (Some(lazy_mask.as_slice()), 0), (Some(lazy_mask.as_slice()), 1)] {
+            let opts = FillNodataOptions { band: 2, mask: mask_opt, smoothing_iterations, ..Default::default() };
             let eager = fill_nodata(&eager_src, &opts).unwrap();
             let lazy = fill_nodata_lazy(&mut crate::open_raster_lazy(src_path.to_str().unwrap()).unwrap(), &opts).unwrap();
             assert_eq!(lazy.raster.data.to_f64_vec(), eager.raster.data.to_f64_vec());
