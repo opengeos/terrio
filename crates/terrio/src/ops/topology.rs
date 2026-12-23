@@ -239,6 +239,30 @@ pub fn dissolve(layer: &Layer, fields: &[String]) -> Result<Layer> {
     Ok(out)
 }
 
+pub(crate) fn extend_validity_schema(out: &mut Layer) {
+    for (name, ty) in [("is_valid", FieldType::Boolean), ("valid_reason", FieldType::Text)] {
+        let name = unique_field(out, name);
+        out.schema.add_field(FieldDef::new(name, ty));
+    }
+}
+
+pub(crate) fn validity_fields(geometry: Option<&Geometry>) -> [FieldValue; 2] {
+    match geometry {
+        None => [FieldValue::Null, FieldValue::Null],
+        Some(g) => {
+            let reason = invalid_reason(g);
+            [FieldValue::Boolean(reason.is_none()), FieldValue::Text(reason.unwrap_or_else(|| "Valid Geometry".into()))]
+        }
+    }
+}
+
+pub(crate) fn validity_fields_chunk(features: &[Feature]) -> Vec<[FieldValue; 2]> {
+    if features.len() <= 1 {
+        return features.iter().map(|f| validity_fields(f.geometry.as_ref())).collect();
+    }
+    crate::par::map_range(features.len(), |i| validity_fields(features[i].geometry.as_ref()))
+}
+
 /// Appends collision-safe `is_valid` (Boolean) and `valid_reason` (Text) fields. Geometry,
 /// attributes, feature IDs, Z/M and CRS are preserved. Null geometry has null status/reason;
 /// empty geometry is valid. Rings are logically closed even if a driver omits the repeated
@@ -251,21 +275,18 @@ pub fn dissolve(layer: &Layer, fields: &[String]) -> Result<Layer> {
 /// ```
 pub fn validity(layer: &Layer) -> Layer {
     let mut out = header(layer, layer.geom_type);
-    for (name, ty) in [("is_valid", FieldType::Boolean), ("valid_reason", FieldType::Text)] {
-        let name = unique_field(&out, name);
-        out.schema.add_field(FieldDef::new(name, ty));
-    }
-    for f in &layer.features {
-        let mut values = attributes(layer, f);
-        match &f.geometry {
-            None => values.extend([FieldValue::Null, FieldValue::Null]),
-            Some(g) => {
-                let reason = invalid_reason(g);
-                values.extend([FieldValue::Boolean(reason.is_none()), FieldValue::Text(reason.unwrap_or_else(|| "Valid Geometry".into()))]);
-            }
-        }
-        out.features.push(Feature { fid: f.fid, geometry: f.geometry.clone(), attributes: values });
-    }
+    extend_validity_schema(&mut out);
+    let pairs = validity_fields_chunk(&layer.features);
+    out.features = layer
+        .features
+        .iter()
+        .zip(pairs)
+        .map(|(f, pair)| {
+            let mut values = attributes(layer, f);
+            values.extend(pair);
+            Feature { fid: f.fid, geometry: f.geometry.clone(), attributes: values }
+        })
+        .collect();
     out
 }
 

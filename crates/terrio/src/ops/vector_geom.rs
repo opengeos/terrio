@@ -283,6 +283,10 @@ pub enum GeometryOp {
         /// Segments per quadrant of round caps and joins, from 1 to 4096.
         quadrant_segments: usize,
     },
+    /// Appends collision-safe `is_valid` (Boolean) and `valid_reason` (Text) fields while
+    /// preserving each feature's geometry, Z/M and attributes (see
+    /// [`crate::ops::topology::validity`]).
+    Validity,
 }
 
 impl GeometryOp {
@@ -319,7 +323,10 @@ impl GeometryOp {
     /// Checks the operation's parameters.
     pub fn validate(&self) -> Result<()> {
         #[cfg(not(feature = "vector-ops"))]
-        if matches!(self, Self::Simplify { .. } | Self::ConvexHull | Self::ConcaveHull(_) | Self::MakeValid | Self::Buffer { .. }) {
+        if matches!(
+            self,
+            Self::Simplify { .. } | Self::ConvexHull | Self::ConcaveHull(_) | Self::MakeValid | Self::Buffer { .. } | Self::Validity
+        ) {
             return Err(Error::disabled("vector-ops"));
         }
         match self {
@@ -339,6 +346,23 @@ impl GeometryOp {
             Self::SetGeomType(o) => o.validate(),
             _ => Ok(()),
         }
+    }
+
+    /// Appends any fields added by the operation to `out.schema`.
+    pub(crate) fn extend_schema(&self, out: &mut Layer) -> Result<()> {
+        if matches!(self, Self::Validity) {
+            #[cfg(feature = "vector-ops")]
+            {
+                super::topology::extend_validity_schema(out);
+                return Ok(());
+            }
+            #[cfg(not(feature = "vector-ops"))]
+            {
+                let _ = out;
+                return Err(Error::disabled("vector-ops"));
+            }
+        }
+        Ok(())
     }
 
     /// The declared geometry type of a layer of type `t` after the operation.
@@ -423,8 +447,10 @@ impl GeometryOp {
             Self::Buffer { distance, quadrant_segments } => {
                 super::topology::buffer_single_geometry(&g, None, *distance, *quadrant_segments)?
             }
+            #[cfg(feature = "vector-ops")]
+            Self::Validity => g,
             #[cfg(not(feature = "vector-ops"))]
-            Self::MakeValid | Self::Buffer { .. } => {
+            Self::MakeValid | Self::Buffer { .. } | Self::Validity => {
                 let _ = layer_type;
                 return Err(Error::disabled("vector-ops"));
             }
@@ -434,6 +460,19 @@ impl GeometryOp {
     /// Applies the operation to a feature of a layer declared as `layer_type`. Null geometries
     /// stay null. Errors name the feature.
     pub fn apply_feature(&self, mut f: Feature, layer_type: Option<GeometryType>) -> Result<Option<Feature>> {
+        if matches!(self, Self::Validity) {
+            #[cfg(feature = "vector-ops")]
+            {
+                let pair = super::topology::validity_fields(f.geometry.as_ref());
+                f.attributes.extend(pair);
+                return Ok(Some(f));
+            }
+            #[cfg(not(feature = "vector-ops"))]
+            {
+                let _ = layer_type;
+                return Err(Error::disabled("vector-ops"));
+            }
+        }
         let Some(g) = f.geometry.take() else { return Ok(Some(f)) };
         match self {
             Self::Centroid => match super::geometry::centroid_of(&g) {
@@ -516,7 +555,29 @@ impl GeometryOp {
     }
 
     /// Applies the operation to a chunk of features without cloning attributes unnecessarily.
-    pub(crate) fn apply_chunk(&self, features: Vec<Feature>, layer_type: Option<GeometryType>, strict: bool) -> Result<Vec<Feature>> {
+    pub(crate) fn apply_chunk(
+        &self,
+        mut features: Vec<Feature>,
+        base_fields: usize,
+        layer_type: Option<GeometryType>,
+        strict: bool,
+    ) -> Result<Vec<Feature>> {
+        if matches!(self, Self::Validity) {
+            #[cfg(feature = "vector-ops")]
+            {
+                if features.is_empty() {
+                    return Ok(features);
+                }
+                let pairs = super::topology::validity_fields_chunk(&features);
+                for (f, pair) in features.iter_mut().zip(pairs) {
+                    f.attributes.resize(base_fields, FieldValue::Null);
+                    f.attributes.extend(pair);
+                }
+                return Ok(features);
+            }
+            #[cfg(not(feature = "vector-ops"))]
+            return Err(Error::disabled("vector-ops"));
+        }
         if features.is_empty() {
             return Ok(features);
         }
@@ -566,7 +627,29 @@ impl GeometryOp {
 /// Applies a per-feature operation to every feature of a layer.
 pub fn apply(layer: &Layer, op: &GeometryOp) -> Result<Layer> {
     op.validate()?;
+    let base_fields = layer.schema.len();
     let mut out = super::geometry::header(layer, op.layer_type(layer.geom_type));
+    op.extend_schema(&mut out)?;
+    if matches!(op, GeometryOp::Validity) {
+        #[cfg(feature = "vector-ops")]
+        {
+            let pairs = super::topology::validity_fields_chunk(&layer.features);
+            out.features = layer
+                .features
+                .iter()
+                .zip(pairs)
+                .map(|(f, pair)| {
+                    let mut attributes = f.attributes.clone();
+                    attributes.resize(base_fields, FieldValue::Null);
+                    attributes.extend(pair);
+                    Feature { fid: f.fid, geometry: f.geometry.clone(), attributes }
+                })
+                .collect();
+            return Ok(out);
+        }
+        #[cfg(not(feature = "vector-ops"))]
+        return Err(Error::disabled("vector-ops"));
+    }
     if let Some(res) = op.apply_geometries_parallel(&layer.features) {
         let geoms = res?;
         out.features = layer
@@ -575,7 +658,7 @@ pub fn apply(layer: &Layer, op: &GeometryOp) -> Result<Layer> {
             .zip(geoms)
             .map(|(f, geometry)| {
                 let mut attributes = f.attributes.clone();
-                attributes.resize(layer.schema.len(), FieldValue::Null);
+                attributes.resize(base_fields, FieldValue::Null);
                 Feature { fid: f.fid, geometry, attributes }
             })
             .collect();
@@ -584,7 +667,7 @@ pub fn apply(layer: &Layer, op: &GeometryOp) -> Result<Layer> {
     out.features.reserve(layer.features.len());
     for f in &layer.features {
         let mut f = f.clone();
-        f.attributes.resize(layer.schema.len(), FieldValue::Null);
+        f.attributes.resize(base_fields, FieldValue::Null);
         if let Some(f) = op.apply_feature(f, layer.geom_type)? {
             out.features.push(f);
         }
@@ -1760,6 +1843,56 @@ mod tests {
         assert_eq!(err, "feature 9 has non-finite XY coordinates");
     }
 
+    #[cfg(feature = "vector-ops")]
+    #[test]
+    fn validity_matches_topology_with_null_empty_short_attrs_and_field_collisions() {
+        let mut src = layer(&[
+            (
+                "ok",
+                Some(Geometry::Polygon {
+                    exterior: Ring(vec![
+                        Coord::xyz(0., 0., 5.),
+                        Coord::xyz(2., 0., 5.),
+                        Coord::xyz(2., 2., 5.),
+                        Coord::xyz(0., 2., 5.),
+                        Coord::xyz(0., 0., 5.),
+                    ]),
+                    interiors: vec![],
+                }),
+            ),
+            (
+                "bowtie",
+                Some(Geometry::Polygon {
+                    exterior: Ring(vec![Coord::xy(0., 0.), Coord::xy(2., 2.), Coord::xy(0., 2.), Coord::xy(2., 0.), Coord::xy(0., 0.)]),
+                    interiors: vec![],
+                }),
+            ),
+            ("empty", Some(Geometry::LineString(vec![]))),
+            ("null", None),
+        ]);
+        src.schema.add_field(crate::FieldDef::new("is_valid", crate::FieldType::Text));
+        src.schema.add_field(crate::FieldDef::new("valid_reason", crate::FieldType::Integer));
+        src.features[0].attributes.extend([FieldValue::Text("keep".into()), FieldValue::Integer(42)]);
+        // Leave features[1] short (len 1 < schema.len() 3) to verify Null padding before appending.
+
+        let expected = crate::ops::topology::validity(&src);
+        let actual = apply(&src, &GeometryOp::Validity).unwrap();
+        assert_eq!(actual.geom_type, expected.geom_type);
+        assert_eq!(
+            actual.schema.fields().iter().map(|f| (&f.name, f.field_type)).collect::<Vec<_>>(),
+            expected.schema.fields().iter().map(|f| (&f.name, f.field_type)).collect::<Vec<_>>()
+        );
+        assert_eq!(actual.features.len(), expected.features.len());
+        for (a, b) in actual.features.iter().zip(&expected.features) {
+            assert_eq!((a.fid, &a.geometry, &a.attributes), (b.fid, &b.geometry, &b.attributes));
+        }
+
+        // Null geometry in apply_feature still appends [Null, Null].
+        let null_feat = Feature { fid: 11, geometry: None, attributes: vec![FieldValue::Text("a".into())] };
+        let out_null = GeometryOp::Validity.apply_feature(null_feat, Some(GeometryType::Polygon)).unwrap().unwrap();
+        assert_eq!(out_null.attributes, vec![FieldValue::Text("a".into()), FieldValue::Null, FieldValue::Null]);
+    }
+
     #[cfg(not(feature = "vector-ops"))]
     #[test]
     fn disabled_vector_ops_geometry_ops_report_the_feature() {
@@ -1770,6 +1903,7 @@ mod tests {
             GeometryOp::ConcaveHull(ConcaveHullOptions { ratio: 0.5, allow_holes: false, tight: false }),
             GeometryOp::MakeValid,
             GeometryOp::Buffer { distance: 1.0, quadrant_segments: 8 },
+            GeometryOp::Validity,
         ] {
             let err = apply(&l, &op).unwrap_err();
             assert!(err.to_string().contains("built without the `vector-ops` feature"), "{op:?}: {err}");

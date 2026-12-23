@@ -836,3 +836,86 @@ fn streamed_centroid_make_valid_and_buffer_match_whole_layer_outputs() {
         assert_eq!(first(&keep).features.len(), 3);
     }
 }
+
+#[test]
+fn streamed_is_valid_matches_whole_layer_and_handles_field_collisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+
+    let mut layer = terrio::Layer::new("polys");
+    layer.geom_type = Some(terrio::GeometryType::Polygon);
+    terrio::crs::SpatialRef::from_epsg(4326).unwrap().apply_to_layer(&mut layer);
+    layer.schema.add_field(terrio::FieldDef::new("is_valid", terrio::FieldType::Text));
+    layer.schema.add_field(terrio::FieldDef::new("valid_reason", terrio::FieldType::Integer));
+    layer.push(terrio::Feature {
+        fid: 1,
+        geometry: Some(terrio::Geometry::Polygon {
+            exterior: terrio::vector::Ring(vec![
+                terrio::vector::Coord::xyz(0., 0., 5.),
+                terrio::vector::Coord::xyz(2., 0., 5.),
+                terrio::vector::Coord::xyz(2., 2., 5.),
+                terrio::vector::Coord::xyz(0., 2., 5.),
+                terrio::vector::Coord::xyz(0., 0., 5.),
+            ]),
+            interiors: vec![],
+        }),
+        attributes: vec![terrio::FieldValue::Text("keep".into()), terrio::FieldValue::Integer(10)],
+    });
+    layer.push(terrio::Feature {
+        fid: 2,
+        geometry: Some(terrio::Geometry::Polygon {
+            exterior: terrio::vector::Ring(vec![
+                terrio::vector::Coord::xy(0., 0.),
+                terrio::vector::Coord::xy(2., 2.),
+                terrio::vector::Coord::xy(0., 2.),
+                terrio::vector::Coord::xy(2., 0.),
+                terrio::vector::Coord::xy(0., 0.),
+            ]),
+            interiors: vec![],
+        }),
+        attributes: vec![terrio::FieldValue::Text("bowtie".into()), terrio::FieldValue::Integer(20)],
+    });
+    layer.push(terrio::Feature {
+        fid: 3,
+        geometry: Some(terrio::Geometry::Polygon { exterior: terrio::vector::Ring(vec![]), interiors: vec![] }),
+        attributes: vec![terrio::FieldValue::Text("empty".into()), terrio::FieldValue::Integer(30)],
+    });
+    layer.push(terrio::Feature {
+        fid: 4,
+        geometry: None,
+        attributes: vec![terrio::FieldValue::Text("null".into()), terrio::FieldValue::Integer(40)],
+    });
+    terrio::write_vector(&[layer], d.join("in.gpkg").to_str().unwrap(), &Default::default()).unwrap();
+
+    ok(&["is-valid", "in.gpkg", "v_stream.gpkg"], d);
+    ok(&["is-valid", "in.gpkg", "v_whole.gpkg", "--overwrite"], d);
+    let s = first(&d.join("v_stream.gpkg"));
+    let w = first(&d.join("v_whole.gpkg"));
+    assert_eq!(s.geom_type, w.geom_type);
+    assert_eq!(
+        s.schema.fields().iter().map(|f| (f.name.clone(), f.field_type)).collect::<Vec<_>>(),
+        vec![
+            ("is_valid".into(), terrio::FieldType::Text),
+            ("valid_reason".into(), terrio::FieldType::Integer),
+            ("is_valid_2".into(), terrio::FieldType::Boolean),
+            ("valid_reason_2".into(), terrio::FieldType::Text),
+        ]
+    );
+    assert_eq!(
+        w.schema.fields().iter().map(|f| (f.name.clone(), f.field_type)).collect::<Vec<_>>(),
+        s.schema.fields().iter().map(|f| (f.name.clone(), f.field_type)).collect::<Vec<_>>()
+    );
+    assert_eq!(s.features.len(), w.features.len());
+    for (a, b) in s.features.iter().zip(&w.features) {
+        assert_eq!((a.fid, &a.geometry, &a.attributes), (b.fid, &b.geometry, &b.attributes));
+    }
+
+    // GeoJSON -> GPKG also streams cleanly.
+    ok(&["convert", "in.gpkg", "in.geojson"], d);
+    ok(&["is-valid", "in.geojson", "v_geojson.gpkg"], d);
+    let g = first(&d.join("v_geojson.gpkg"));
+    assert_eq!(g.features.len(), 4);
+    assert_eq!(g.features[0].attributes[2], terrio::FieldValue::Boolean(true));
+    assert_eq!(g.features[1].attributes[2], terrio::FieldValue::Boolean(false));
+    assert_eq!(g.features[3].attributes[2], terrio::FieldValue::Null);
+}
