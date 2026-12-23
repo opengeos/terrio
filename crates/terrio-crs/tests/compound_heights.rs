@@ -204,3 +204,50 @@ fn ballpark_heights_list_the_geographic_ballpark_too() {
     let op = t.operation_at(2.6, 50.0, 0.0).unwrap().unwrap();
     assert_eq!(op.name, "Transformation from EGM96 height to EGM2008 height (ballpark vertical transformation) + NTF (Paris) to NTF (1)");
 }
+
+/// Between two compound CRSs of different horizontal datums, PROJ 9.9.1 converts the vertical
+/// coordinate (unit, depth/height direction, or a direct vertical operation) before running the
+/// horizontal datum shift at that coordinate rather than at height 0 (#1012).
+#[test]
+fn compound_to_compound_horizontal_datum_shift_uses_point_height() {
+    offline();
+    const FT_US: f64 = 0.30480060960121924;
+    type Case = (&'static str, &'static str, (f64, f64, f64), (f64, f64, f64));
+    let deg_cases: &[Case] = &[
+        // Same vertical CRS (metres): NAD27 + NAVD88 -> NAD83 + NAVD88, OSGB36 + ODN -> WGS 84 + ODN.
+        ("EPSG:4267+5703", "EPSG:4269+5703", (-120.0, 38.0, 3000.0), (-120.00098355160048, 37.99990595611282, 3000.0)),
+        ("EPSG:4277+5701", "EPSG:4326+5701", (-2.0, 53.0, 3000.0), (-2.001448088535277, 53.00030784435932, 3000.0)),
+        // Same vertical datum, unit conversion before Helmert (m <-> ftUS, ftUS -> ftUS).
+        ("EPSG:4267+5703", "EPSG:4269+6360", (-120.0, 38.0, 100.0), (-120.00098396308441, 37.999905916601044, 100.0 / FT_US)),
+        ("EPSG:4267+6360", "EPSG:4269+5703", (-120.0, 38.0, 100.0 / FT_US), (-120.00098399822595, 37.999905913226705, 100.0)),
+        ("EPSG:4267+6360", "EPSG:4269+6360", (-120.0, 38.0, 100.0 / FT_US), (-120.00098396308441, 37.999905916601044, 100.0 / FT_US)),
+        // Depth axes: depth -> depth runs at +3000; depth <-> height flips sign before Helmert (-3000).
+        ("EPSG:4267+6357", "EPSG:4269+6357", (-120.0, 38.0, 3000.0), (-120.00098355160048, 37.99990595611282, 3000.0)),
+        ("EPSG:4267+6357", "EPSG:4269+5703", (-120.0, 38.0, 3000.0), (-120.00098447610195, 37.99990586734102, -3000.0)),
+        ("EPSG:4267+5703", "EPSG:4269+6357", (-120.0, 38.0, 3000.0), (-120.00098447610195, 37.99990586734102, -3000.0)),
+        // Direct vertical transformation (Belfast height -> Malin Head height, -0.037 m) before Helmert.
+        ("EPSG:4299+5732", "EPSG:4173+5731", (-6.0, 54.5, 3000.0), (-6.001008815377746, 54.50009501625369, 2999.963)),
+    ];
+    for &(src, dst, (x, y, z), (ex, ey, ez)) in deg_cases {
+        let t = transformer(src, dst, &TransformOptions::default()).unwrap();
+        let (gx, gy, gz) = t.transform_3d(x, y, z).unwrap();
+        assert!(
+            (gx - ex).abs() < 1e-8 && (gy - ey).abs() < 1e-8 && (gz - ez).abs() < 1e-10,
+            "{src} -> {dst}: got ({gx}, {gy}, {gz}), PROJ ({ex}, {ey}, {ez})"
+        );
+    }
+
+    // Projected compound CRSs with a direct vertical transformation, and `operation_at` step order.
+    let t_proj = transformer("EPSG:29902+5732", "EPSG:2157+5731", &TransformOptions::default()).unwrap();
+    let (px, py, pz) = t_proj.transform_3d(300_000.0, 350_000.0, 3000.0).unwrap();
+    assert!(
+        (px - 699_930.019_279_563_2).abs() < 1e-3 && (py - 850_001.471_237_771_3).abs() < 1e-3 && (pz - 2999.963).abs() < 1e-10,
+        "got ({px}, {py}, {pz})"
+    );
+    let op = transformer("EPSG:4299+5732", "EPSG:4173+5731", &TransformOptions::default())
+        .unwrap()
+        .operation_at(-6.0, 54.5, 3000.0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(op.name, "Belfast height to Malin Head height (1) + TM65 to WGS 84 (2) + Inverse of ETRS89-IRE [ETRF2000] to WGS 84 (1)");
+}
