@@ -947,6 +947,27 @@ test_that("tr_transform_points transforms 3D coordinates, epochs, and operation 
   expect_error(tr_transform_points(c(x = 110, y = 35), "EPSG:4610", "EPSG:4326", allow_ballpark = FALSE))
   expect_error(tr_transform_points(c(x = 0, y = 0), "EPSG:4326", "EPSG:3857", only_best = "yes"), "TRUE.*FALSE")
   expect_error(tr_transform_points(c(x = 0, y = 0), "EPSG:4326", "EPSG:3857", src_epoch = "2020"), "epoch")
+
+  # Zero-row inputs preserve Z column/shape, NA height keeps 2D x/y, and non-numeric data.frame z is kept verbatim
+  df0 <- data.frame(x = numeric(), y = numeric(), z = numeric())
+  expect_identical(names(tr_transform_points(df0, "EPSG:4326", "EPSG:3857")), c("x", "y", "z"))
+  m0_named <- matrix(numeric(), nrow = 0L, ncol = 3L, dimnames = list(NULL, c("x", "y", "z")))
+  expect_identical(colnames(tr_transform_points(m0_named, "EPSG:4326", "EPSG:3857")), c("x", "y", "z"))
+  m0_unnamed <- matrix(numeric(), nrow = 0L, ncol = 3L)
+  expect_identical(colnames(tr_transform_points(m0_unnamed, "EPSG:4326", "EPSG:3857")), c("x", "y", "z"))
+
+  na_z <- tr_transform_points(c(x = 0, y = 0, z = NA_real_), "EPSG:4326", "EPSG:3857")
+  expect_equal(as.numeric(na_z[1L, c("x", "y")]), c(0, 0))
+  expect_true(is.na(na_z[1L, "z"]))
+  na_z_geo <- tr_transform_points(c(x = -120, y = 38, z = NA_real_), "EPSG:4267", "EPSG:4326")
+  expect_true(all(is.finite(na_z_geo[1L, c("x", "y")])))
+  expect_true(is.na(na_z_geo[1L, "z"]))
+  na_z_ecef <- tr_transform_points(c(x = 0, y = 0, z = NA_real_), "EPSG:4979", "EPSG:4978")
+  expect_true(all(is.na(na_z_ecef)))
+
+  df_attr_z <- data.frame(x = 0, y = 0, z = "zone_a", stringsAsFactors = FALSE)
+  out_attr_z <- tr_transform_points(df_attr_z, "EPSG:4326", "EPSG:3857")
+  expect_identical(out_attr_z$z, "zone_a")
 })
 
 test_that("tr_dem() without dst streams lazy multi-band GeoTIFFs by strip and matches eager outputs", {

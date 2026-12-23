@@ -17,9 +17,9 @@ tr_transform_points(
 }
 \arguments{
 \item{x}{A matrix or \code{data.frame} with columns named \code{x} and \code{y} (and
-optional \code{z}; other columns are kept), an unnamed 2- or 3-column
-numeric matrix read as \verb{(x, y)} or \verb{(x, y, z)}, or a length-2 or
-length-3 numeric vector.}
+optional numeric \code{z}; non-numeric \code{z} columns in a \code{data.frame} and
+other columns are kept unchanged), an unnamed 2- or 3-column numeric matrix
+read as \verb{(x, y)} or \verb{(x, y, z)}, or a length-2 or length-3 numeric vector.}
 
 \item{src_crs, dst_crs}{Source and destination CRS strings (\code{"EPSG:4326"},
 WKT, PROJ, PROJJSON).}

@@ -456,6 +456,7 @@ pub fn tr_project_xy_impl(
     x: RealSexp,
     y: RealSexp,
     z: RealSexp,
+    has_z: bool,
     from_crs: &str,
     to_crs: &str,
     src_epoch: f64,
@@ -467,12 +468,12 @@ pub fn tr_project_xy_impl(
     if x.len() != y.len() {
         return Err(savvy::Error::new("`x` and `y` must have equal length"));
     }
-    let has_z = !z.is_empty();
     if has_z && z.len() != x.len() {
         return Err(savvy::Error::new("`z` must have the same length as `x` and `y`"));
     }
     let src = SpatialRef::parse(from_crs).map_err(to_err)?;
     let dst = SpatialRef::parse(to_crs).map_err(to_err)?;
+    let geocentric = src.is_geocentric() || dst.is_geocentric();
     let opts = TransformOptions {
         source_coordinate_epoch: opt_f64(src_epoch),
         target_coordinate_epoch: opt_f64(dst_epoch),
@@ -493,22 +494,34 @@ pub fn tr_project_xy_impl(
         let mut out_z = OwnedRealSexp::new(n)?;
         for i in 0..n {
             let (xi, yi, zi) = (xs[i], ys[i], zs[i]);
-            if xi.is_na() || xi.is_nan() || yi.is_na() || yi.is_nan() || zi.is_na() || zi.is_nan() {
+            if xi.is_na() || xi.is_nan() || yi.is_na() || yi.is_nan() {
                 out_x.set_na(i)?;
                 out_y.set_na(i)?;
                 out_z.set_na(i)?;
                 continue;
             }
-            match tx.transform_3d(xi, yi, zi) {
+            let z_missing = zi.is_na() || zi.is_nan();
+            if z_missing && geocentric {
+                out_x.set_na(i)?;
+                out_y.set_na(i)?;
+                out_z.set_na(i)?;
+                continue;
+            }
+            let res = if z_missing { tx.transform(xi, yi).map(|(nx, ny)| (nx, ny, f64::NAN)) } else { tx.transform_3d(xi, yi, zi) };
+            match res {
                 Ok((nx, ny, nz)) => {
-                    if nx.is_nan() || ny.is_nan() || nz.is_nan() {
+                    if nx.is_nan() || ny.is_nan() {
                         out_x.set_na(i)?;
                         out_y.set_na(i)?;
                         out_z.set_na(i)?;
                     } else {
                         out_x.set_elt(i, nx)?;
                         out_y.set_elt(i, ny)?;
-                        out_z.set_elt(i, nz)?;
+                        if z_missing || nz.is_nan() {
+                            out_z.set_na(i)?;
+                        } else {
+                            out_z.set_elt(i, nz)?;
+                        }
                     }
                 }
                 Err(terrio::Error::Crs(_)) => {

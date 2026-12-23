@@ -2898,7 +2898,7 @@ fn warp_reader_selected(
     }
     t.check_policy()?;
     let mut ds = output_dataset(grid, out, out_bands, p.dst_nodata, &p.dst_srs)?;
-    ds.complex = header.complex && p.alpha.dst_alpha.is_none();
+    ds.complex = header.complex && p.alpha.src_alpha.is_none() && p.alpha.dst_alpha.is_none();
     ds.raster.metadata = p.srcs[0].ds.raster.metadata.iter().filter(|(k, _)| k == "AREA_OR_POINT").cloned().collect();
     ds.band_nodata = p.dst_nodata_all.clone();
     // The table belongs to the source's first band: another selected band keeps none.

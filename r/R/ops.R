@@ -386,8 +386,9 @@ tr_warp <- function(
 #' `terrio.transform_points()` does.
 #'
 #' @param x A matrix or `data.frame` with columns named `x` and `y` (and optional
-#'   `z`; other columns are kept), an unnamed 2- or 3-column numeric matrix
-#'   read as `(x, y)` or `(x, y, z)`, or a length-2 or length-3 numeric vector.
+#'   numeric `z`; non-numeric `z` columns in a `data.frame` and other columns are
+#'   kept unchanged), an unnamed 2- or 3-column numeric matrix read as `(x, y)`
+#'   or `(x, y, z)`, or a length-2 or length-3 numeric vector.
 #' @param src_crs,dst_crs Source and destination CRS strings (`"EPSG:4326"`,
 #'   WKT, PROJ, PROJJSON).
 #' @param src_epoch,dst_epoch Optional decimal-year coordinate epochs for dynamic
@@ -449,6 +450,9 @@ tr_transform_points <- function(
     }
     xy_cols <- c(match("x", nms), match("y", nms))
     z_col <- match("z", nms)
+    if (is_df && !is.na(z_col) && !is.numeric(xy[[z_col]])) {
+      z_col <- NA_integer_
+    }
   } else {
     stop(
       "`x` needs columns named `x` and `y`; only an unnamed 2- or 3-column matrix is read by position.",
@@ -457,8 +461,9 @@ tr_transform_points <- function(
   }
   xs <- .coord_double(xy[, xy_cols[1L], drop = TRUE])
   ys <- .coord_double(xy[, xy_cols[2L], drop = TRUE])
-  zs <- if (is.na(z_col)) numeric() else .coord_double(xy[, z_col, drop = TRUE])
-  out <- tr_project_xy_impl(xs, ys, zs, src_crs, dst_crs, src_ep, dst_ep, ab_int, only_best, promote_to_3d)
+  has_z <- !is.na(z_col)
+  zs <- if (has_z) .coord_double(xy[, z_col, drop = TRUE]) else numeric()
+  out <- tr_project_xy_impl(xs, ys, zs, has_z, src_crs, dst_crs, src_ep, dst_ep, ab_int, only_best, promote_to_3d)
   if (is_df) {
     res_df <- xy
     res_df[[xy_cols[1L]]] <- out$x
