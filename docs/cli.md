@@ -4272,7 +4272,7 @@ attribute or class, a base class of another topic, an abstract class that extend
 class that no concrete class extends, inheritance cycles, an `ORDERED` role, an association with `OID AS` or
 `EXTENDED`, an association of more than two roles with attributes, an attribute of an association that is mandatory,
 transient, a boolean or an enumeration, a structure outside a topic or of another topic than the class that uses it, `ANYSTRUCTURE`,
-a structure that holds itself, `OID AS`, a class, a structure or an association of an imported model other than a domain that a class uses, `VIEW`, `GRAPHIC`, `SIGN` and `REFSYSTEM` definitions, and names that ili2gpkg would
+a structure that holds itself, `OID AS`, a class, a structure, an association or a non-enumeration domain used from an imported model, `VIEW`, `GRAPHIC`, `SIGN` and `REFSYSTEM` definitions, and names that ili2gpkg would
 change in a way terrio does not write (two enumerations whose tables have the same name, which ili2gpkg
 numbers in no fixed order; a third class that repeats a name that is cut in half, which ili2gpkg does not
 return from; a model and a topic of more than 17 letters on a repeated table, or a repeated enumeration table name that would be

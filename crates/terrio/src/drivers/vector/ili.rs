@@ -1963,10 +1963,18 @@ pub(crate) struct Catalog {
 }
 
 /// The file a model was read from, and how many models that file holds.
+/// Whether `from` may refer to definitions in `target` (same model or declared in `IMPORTS`).
+fn imports_model(from: &Model, target: &Model) -> bool {
+    target.name == from.name || from.imports.iter().any(|i| i.model == target.name)
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Origin {
     pub file: usize,
     pub models_in_file: usize,
+    /// Another file defines the same model with identical tokens (e.g. different comments)
+    /// but different bytes.
+    pub different_copy: bool,
 }
 
 impl Catalog {
@@ -2043,7 +2051,11 @@ impl Catalog {
             for mut model in parsed {
                 match catalog.models.iter().position(|m| m.name == model.name) {
                     // The same model twice (copies of one file) is kept once.
-                    Some(at) if catalog.models[at].digest == model.digest => {}
+                    Some(at) if catalog.models[at].digest == model.digest => {
+                        if files[catalog.models[at].origin.file].1 != *bytes {
+                            catalog.models[at].origin.different_copy = true;
+                        }
+                    }
                     Some(at) if sources[at] == name => {
                         return Err(Error::InvalidData(format!("the model {} is twice in {name}, with different contents", model.name)));
                     }
@@ -2055,7 +2067,7 @@ impl Catalog {
                     }
                     None => {
                         sources.push(name);
-                        model.origin = Origin { file, models_in_file: count };
+                        model.origin = Origin { file, models_in_file: count, different_copy: false };
                         catalog.models.push(model);
                     }
                 }
@@ -2552,6 +2564,12 @@ impl Catalog {
     pub(crate) fn enum_values(&self, at: Scope<'_>, domain: &Domain) -> Result<Option<EnumValues>> {
         if let Some(Type::AllOf(name)) = &domain.ty {
             let Ok(Defined::Domain(base_at, base)) = self.lookup(at, name) else { return Ok(None) };
+            if !imports_model(at.model, base_at.model) {
+                return Err(Error::InvalidData(format!(
+                    "INTERLIS model: the domain {} refers to model {}, which {} does not import",
+                    domain.name, base_at.model.name, at.model.name
+                )));
+            }
             return Ok(self.enum_tree(base_at, base, 0)?.map(|e| EnumValues::of(&e.elements, true, false)));
         }
         Ok(self.enum_tree(at, domain, 0)?.map(|e| EnumValues::of(&e.elements, false, e.ordered)))
@@ -2566,6 +2584,12 @@ impl Catalog {
         let Some(Type::Enumeration(own)) = &domain.ty else { return Ok(None) };
         let base = match &domain.extends {
             Some(name) => match self.lookup(at, name) {
+                Ok(Defined::Domain(base_at, _)) if !imports_model(at.model, base_at.model) => {
+                    return Err(Error::InvalidData(format!(
+                        "INTERLIS model: the domain {} extends {name}, which {} does not import",
+                        domain.name, at.model.name
+                    )));
+                }
                 Ok(Defined::Domain(_, base)) if base.is_final => {
                     return Err(Error::InvalidData(format!("INTERLIS model: the domain {} extends {name}, which is FINAL", domain.name)));
                 }

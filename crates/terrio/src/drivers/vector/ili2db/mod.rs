@@ -160,7 +160,7 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
     let mut sources = Vec::new();
     for &at in &listed {
         let model = &catalog.models[at];
-        let Origin { file, models_in_file } = model.origin;
+        let Origin { file, models_in_file, different_copy } = model.origin;
         // ili2gpkg refuses to compile an annotation it cannot parse, in the model it imports and not in
         // the other files it is given; the other imports ignore it.
         if let Some(m) = model.malformed.as_ref().filter(|_| mains.contains(&at)) {
@@ -171,8 +171,7 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
         }
         let (path, bytes) = &files[file];
         // The catalog keeps one of two copies that differ in comments, which the system tables record.
-        let defines = |other: &[u8]| ili::parse(other).is_ok_and(|models| models.iter().any(|m| m.name == model.name));
-        if files.iter().any(|(_, other)| other != bytes && defines(other)) {
+        if different_copy {
             return Err(Error::InvalidData(format!("the model {} is in two model files that differ", model.name)));
         }
         // `ili2gpkg` keeps the text of the file, and reads neither other encodings nor a byte order mark.
@@ -215,9 +214,9 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
     for &at in &mains {
         let model = &catalog.models[at];
         for domain in &model.domains {
-            let at = Scope { model, topic: None };
+            let scope = Scope { model, topic: None };
             let name = names::model_table(&domain.name)?;
-            if let Some(table) = domain_table(&catalog, at, domain, name, None, &model.name)? {
+            if let Some(table) = domain_table(&catalog, scope, domain, name, None, &model.name)? {
                 enums.push(table);
                 deferred.push(enums.len() - 1);
             }
@@ -227,10 +226,10 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
         let mut roots: Vec<Vec<Option<String>>> = Vec::new();
         for (t, topic) in model.topics.iter().enumerate() {
             check_topic(topic)?;
-            let at = Scope { model, topic: Some(topic) };
+            let scope = Scope { model, topic: Some(topic) };
             for domain in &topic.domains {
                 let name = names::table(&topic.name, &domain.name)?;
-                if let Some(table) = domain_table(&catalog, at, domain, name, Some(&topic.name), &model.name)? {
+                if let Some(table) = domain_table(&catalog, scope, domain, name, Some(&topic.name), &model.name)? {
                     enums.push(table);
                     deferred.push(enums.len() - 1);
                 }
@@ -286,7 +285,7 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
                 let table = match step {
                     Step::Class(i) if plan.kinds[i] == Kind::New => {
                         let group = Hierarchy { plan: &plan, root: i, classes: &topic.classes, tables: &named, keys: &layout.keys[i] };
-                        let (table, sides, own) = class_table(&catalog, at, &topic.classes[i], group, unqualified, epsg, &mut used)?;
+                        let (table, sides, own) = class_table(&catalog, scope, &topic.classes[i], group, unqualified, epsg, &mut used)?;
                         for side in sides {
                             take(&side.name)?;
                             take(&side.index)?;
@@ -300,7 +299,7 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
                     }
                     Step::Association(j) if matches!(layout.places[j], associations::Place::Own { .. }) => {
                         let (association, name) = (&topic.associations[j], association_names[j].clone());
-                        associations::table(&catalog, at, association, &layout.places[j], name, unqualified, &mut used)?
+                        associations::table(&catalog, scope, association, &layout.places[j], name, unqualified, &mut used)?
                     }
                     _ => continue,
                 };
@@ -339,6 +338,7 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
         for topic in &model.topics {
             let scope = Scope { model, topic: Some(topic) };
             for domain in topic.domains.iter().filter(|d| used_domains.contains(qualified(Some(topic), d).as_str())) {
+                check_topic(topic)?;
                 let name = names::table(&topic.name, &domain.name)?;
                 if let Some(table) = domain_table(&catalog, scope, domain, name, Some(&topic.name), &model.name)? {
                     enums.push(table);
@@ -367,7 +367,7 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
         }
         enum_tables.insert(enums[i].name.to_ascii_lowercase());
     }
-    if let Some(what) = mains.iter().find_map(|&at| catalog.models[at].unmapped) {
+    if let Some(what) = listed.iter().find_map(|&at| catalog.models[at].unmapped) {
         return Err(unsupported(what));
     }
     let report = InterlisImport { tables: tables.len(), empty_tables: tables.len(), ..Default::default() };
@@ -735,6 +735,13 @@ fn column_type(
                 "INTERLIS.XMLTime" => ("TIME".into(), ColumnKind::Time),
                 _ => match catalog.enumeration_domain(at, name)? {
                     Some((domain, values)) => {
+                        let owner = domain.split('.').next().unwrap_or("");
+                        if owner != at.model.name && !at.model.imports.iter().any(|i| i.model == owner) {
+                            return Err(unsupported(format_args!("a domain of another model ({path})")));
+                        }
+                        if let Some(topic) = referenced_imported_topic(catalog, at, name) {
+                            check_topic(topic)?;
+                        }
                         *mandatory |= catalog.mandatory_domain(at, &attribute.ty);
                         ("TEXT(255)".into(), ColumnKind::Enumeration { domain: Some(domain), tree: values.tree })
                     }
@@ -752,6 +759,24 @@ fn column_type(
             )));
         }
     })
+}
+
+/// The topic of another model that `name` names (`Model.Topic.Domain`, or `Topic.Domain` via an
+/// `UNQUALIFIED` import), if any.
+fn referenced_imported_topic<'a>(catalog: &'a Catalog, at: Scope<'a>, name: &str) -> Option<&'a Topic> {
+    let parts: Vec<&str> = name.split('.').collect();
+    match parts.as_slice() {
+        [a, x] => {
+            if at.model.topics.iter().any(|t| t.name == *a && t.domains.iter().any(|d| d.name == *x))
+                || catalog.model(a).is_some_and(|m| m.domains.iter().any(|d| d.name == *x))
+            {
+                return None;
+            }
+            at.model.imports.iter().filter(|i| i.unqualified).find_map(|i| catalog.model(&i.model)?.topics.iter().find(|t| t.name == *a))
+        }
+        [m, t, _] if *m != at.model.name => catalog.model(m)?.topics.iter().find(|topic| topic.name == *t),
+        _ => None,
+    }
 }
 
 /// Whether a name can be written in a statement as it is.
@@ -901,6 +926,90 @@ mod tests {
         // An imported model that was not given is an error.
         let e = import_interlis_ili2db_bytes(xtf(&["A"]).as_bytes(), None, &[a]).unwrap_err();
         assert!(e.to_string().contains("was not given"), "{e}");
+    }
+
+    #[test]
+    fn ili2db_enforces_import_closure_and_refusals_across_imported_models() {
+        let model = |name: &str, head: &str, body: &str| {
+            (
+                format!("{name}.ili"),
+                format!("INTERLIS 2.3; MODEL {name} (en) AT \"u\" VERSION \"1\" {head}= {body} END {name}.").into_bytes(),
+            )
+        };
+        let xtf = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION VERSION="2.3" SENDER="s"><MODELS><MODEL NAME="M" VERSION="1" URI="u"/></MODELS></HEADERSECTION><DATASECTION><M.T BID="b"/></DATASECTION></TRANSFER>"#;
+
+        // Unused classes/structures in an imported model produce no tables (matching ili2gpkg),
+        // while extending a class, associating with a class, or using a structure of an imported model is refused.
+        let lib = model(
+            "Lib",
+            "",
+            "DOMAIN Color = (red, green); TOPIC LT = CLASS Unused = n : TEXT*5; END Unused; STRUCTURE S = v : TEXT*5; END S; END LT;",
+        );
+        let m_ok = model("M", "", "IMPORTS Lib; TOPIC T = CLASS C = c : Lib.Color; END C; END T;");
+        let (bytes, _) = import_interlis_ili2db_bytes(xtf.as_bytes(), None, &[m_ok, lib.clone()]).unwrap();
+        assert_eq!(rows(&bytes, "color").len(), 2);
+        assert!(Db::new(bytes.clone()).unwrap().table("lt_unused").is_err());
+        assert!(Db::new(bytes).unwrap().table("lt_s").is_err());
+        for body in [
+            "IMPORTS Lib; TOPIC T = CLASS C EXTENDS Lib.LT.Unused = END C; END T;",
+            "IMPORTS Lib; TOPIC T = CLASS C = END C; ASSOCIATION A = a -- {0..*} C; b (EXTERNAL) -- {0..1} Lib.LT.Unused; END A; END T;",
+            "IMPORTS Lib; TOPIC T = CLASS C = s : Lib.LT.S; END C; END T;",
+        ] {
+            let m = model("M", "", body);
+            let e = import_interlis_ili2db_bytes(xtf.as_bytes(), None, &[m, lib.clone()]).unwrap_err();
+            assert!(e.to_string().contains("not supported yet"), "{body}: {e}");
+        }
+
+        // An enumeration domain from a supplied model not declared in IMPORTS is refused (both direct and via EXTENDS/ALL OF).
+        let unimported = model("Other", "", "DOMAIN Color = (red, green);");
+        for body in [
+            "TOPIC T = CLASS C = x : Other.Color; END C; END T;",
+            "DOMAIN Ext EXTENDS Other.Color = (blue); TOPIC T = CLASS C = x : Ext; END C; END T;",
+            "DOMAIN Tree = ALL OF Other.Color; TOPIC T = CLASS C = x : Tree; END C; END T;",
+        ] {
+            let m = model("M", "", body);
+            let e = import_interlis_ili2db_bytes(xtf.as_bytes(), None, &[m, unimported.clone()]).unwrap_err();
+            assert!(e.to_string().contains("another model") || e.to_string().contains("does not import"), "{body}: {e}");
+        }
+
+        // TRANSLATION OF and VIEW definitions in imported models are refused, while unrelated supplied models are ignored.
+        let orig = model("Orig", "", "DOMAIN Color = (red, green);");
+        let trans = model("Trans", "TRANSLATION OF Orig [\"1\"] ", "DOMAIN Color = (rot, gruen);");
+        let m_trans = model("M", "", "IMPORTS Trans; TOPIC T = CLASS C = x : Trans.Color; END C; END T;");
+        let e = import_interlis_ili2db_bytes(xtf.as_bytes(), None, &[m_trans, trans.clone(), orig]).unwrap_err();
+        assert!(e.to_string().contains("TRANSLATION OF"), "{e}");
+        let view_imp = model(
+            "WithView",
+            "",
+            "DOMAIN Color = (red, green); TOPIC VT = CLASS X = END X; VIEW V PROJECTION OF X; = ALL OF X; END V; END VT;",
+        );
+        let m_view = model("M", "", "IMPORTS WithView; TOPIC T = CLASS C = x : WithView.Color; END C; END T;");
+        let e = import_interlis_ili2db_bytes(xtf.as_bytes(), None, &[m_view, view_imp]).unwrap_err();
+        assert!(e.to_string().contains("VIEW"), "{e}");
+        // Unrelated supplied model with TRANSLATION OF does not break an import that never references it.
+        let m_plain = model("M", "", "TOPIC T = CLASS C = x : TEXT*5; END C; END T;");
+        assert!(import_interlis_ili2db_bytes(xtf.as_bytes(), None, &[m_plain, trans]).is_ok());
+
+        // Used imported domains from a TOPIC ... EXTENDS (declared or inherited) are refused.
+        let ext_topic = model("ExtT", "", "TOPIC T1 = DOMAIN Base = (a, b); END T1; TOPIC T2 EXTENDS T1 = DOMAIN Extra = (x, y); END T2;");
+        for body in [
+            "IMPORTS ExtT; TOPIC T = CLASS C = x : ExtT.T2.Extra; END C; END T;",
+            "IMPORTS ExtT; TOPIC T = CLASS C = x : ExtT.T2.Base; END C; END T;",
+            "IMPORTS UNQUALIFIED ExtT; TOPIC T = CLASS C = x : T2.Extra; END C; END T;",
+        ] {
+            let m = model("M", "", body);
+            let e = import_interlis_ili2db_bytes(xtf.as_bytes(), None, &[m, ext_topic.clone()]).unwrap_err();
+            assert!(e.to_string().contains("topic inheritance"), "{body}: {e}");
+        }
+
+        // Two supplied files defining the same listed model with comment-only differences are still rejected.
+        let lib_comment = (
+            "Lib2.ili".into(),
+            b"!! different comment\nINTERLIS 2.3; MODEL Lib (en) AT \"u\" VERSION \"1\" = DOMAIN Color = (red, green); TOPIC LT = CLASS Unused = n : TEXT*5; END Unused; STRUCTURE S = v : TEXT*5; END S; END LT; END Lib.".to_vec(),
+        );
+        let m_dup = model("M", "", "IMPORTS Lib; TOPIC T = CLASS C = c : Lib.Color; END C; END T;");
+        let e = import_interlis_ili2db_bytes(xtf.as_bytes(), None, &[m_dup, lib, lib_comment]).unwrap_err();
+        assert!(e.to_string().contains("two model files that differ"), "{e}");
     }
 
     #[test]
