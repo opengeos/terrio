@@ -6,9 +6,11 @@
 //! abstract one, has a table of its own (`newClass`); a class with a concrete base class has none
 //! (`superClass`) and its attributes are columns of the table of the `newClass` above it. An abstract
 //! class that a role of an association points to has a table too, so the roles can refer to it: it is a
-//! `newClass` and the classes under it are `superClass`.
+//! `newClass` and the classes under it are `superClass`. A structure follows the same rules, and an attribute that has it as its
+//! type does not make it referenced.
 
 use super::{Result, unsupported};
+use crate::Error;
 use crate::drivers::vector::ili::Topic;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -47,8 +49,8 @@ impl Plan {
         let classes = &topic.classes;
         let mut parents = Vec::new();
         for class in classes {
-            if class.is_structure || class.extended || class.has_oid {
-                return Err(unsupported(format_args!("structures, EXTENDED classes and OID AS ({})", class.name)));
+            if class.extended || class.has_oid {
+                return Err(unsupported(format_args!("EXTENDED classes and OID AS ({})", class.name)));
             }
             let parent = match &class.extends {
                 None => None,
@@ -59,7 +61,12 @@ impl Plan {
                         .find_map(|p| base.strip_prefix(p.as_str()))
                         .unwrap_or(base);
                     let found = classes.iter().position(|c| c.name == name);
-                    Some(found.ok_or_else(|| unsupported(format_args!("a base class outside its topic ({base})")))?)
+                    let found = found.ok_or_else(|| unsupported(format_args!("a base class outside its topic ({base})")))?;
+                    if classes[found].is_structure != class.is_structure {
+                        let (of, kind) = if class.is_structure { ("structure", "class") } else { ("class", "structure") };
+                        return Err(Error::InvalidData(format!("INTERLIS model: the {of} {} extends the {kind} {base}", class.name)));
+                    }
+                    Some(found)
                 }
             };
             parents.push(parent);
@@ -127,6 +134,17 @@ impl Plan {
             class = self.parents[class].expect("a class that has a concrete base class");
         }
         class
+    }
+
+    /// The tables that hold the objects of `class`: its own, or those of the classes under it when it has none.
+    pub(super) fn tables_holding(&self, class: usize) -> Vec<usize> {
+        (0..self.kinds.len())
+            .filter(|&j| self.kinds[j] == Kind::New)
+            .filter(|&j| {
+                let group = self.group(j);
+                j == class || group.abstracts.contains(&class) || group.merged.contains(&class)
+            })
+            .collect()
     }
 
     /// Whether `class` is `ancestor` or has it above.
