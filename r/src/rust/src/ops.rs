@@ -507,9 +507,13 @@ pub fn tr_project_xy_impl(
                 out_z.set_na(i)?;
                 continue;
             }
-            let res = if z_missing { tx.transform(xi, yi).map(|(nx, ny)| (nx, ny, f64::NAN)) } else { tx.transform_3d(xi, yi, zi) };
+            let res = if z_missing {
+                tx.transform_domain(xi, yi).map(|p| p.map(|(nx, ny)| (nx, ny, f64::NAN)))
+            } else {
+                tx.transform_3d_domain(xi, yi, zi)
+            };
             match res {
-                Ok((nx, ny, nz)) => {
+                Ok(Some((nx, ny, nz))) => {
                     if nx.is_nan() || ny.is_nan() {
                         out_x.set_na(i)?;
                         out_y.set_na(i)?;
@@ -524,8 +528,7 @@ pub fn tr_project_xy_impl(
                         }
                     }
                 }
-                Err(terrio::Error::Crs(_)) => {
-                    tx.check_policy().map_err(to_err)?;
+                Ok(None) => {
                     out_x.set_na(i)?;
                     out_y.set_na(i)?;
                     out_z.set_na(i)?;
@@ -548,8 +551,8 @@ pub fn tr_project_xy_impl(
             out_y.set_na(i)?;
             continue;
         }
-        match tx.transform(xi, yi) {
-            Ok((nx, ny)) => {
+        match tx.transform_domain(xi, yi) {
+            Ok(Some((nx, ny))) => {
                 if nx.is_nan() || ny.is_nan() {
                     out_x.set_na(i)?;
                     out_y.set_na(i)?;
@@ -558,8 +561,7 @@ pub fn tr_project_xy_impl(
                     out_y.set_elt(i, ny)?;
                 }
             }
-            Err(terrio::Error::Crs(_)) => {
-                tx.check_policy().map_err(to_err)?;
+            Ok(None) => {
                 out_x.set_na(i)?;
                 out_y.set_na(i)?;
             }

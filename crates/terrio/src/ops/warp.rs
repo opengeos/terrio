@@ -2650,8 +2650,9 @@ fn warp_reader_selected(
     }
     let src_planes = header.raster.bands;
     let src_complex = header.complex;
-    let effective_type = working.or(o.output_type).unwrap_or(header.raster.data_type);
-    let valid_complex_type = matches!(effective_type, DataType::I16 | DataType::I32 | DataType::F32 | DataType::F64);
+    let is_complex_component = |dt| matches!(dt, DataType::I16 | DataType::I32 | DataType::F32 | DataType::F64);
+    let effective_type = o.output_type.or(working).unwrap_or(header.raster.data_type);
+    let valid_complex_type = is_complex_component(effective_type) && working.is_none_or(is_complex_component);
     if let Some(bands) = selection {
         header.band_nodata = bands.iter().map(|b| header.band_nodata(*b)).collect();
         header.has_nodata = header.band_nodata[0].is_some();
@@ -2913,7 +2914,7 @@ fn warp_reader_selected(
     // The selected sources keep the whole source's band_metadata while their band_count is the
     // selection's, so the inner count check always passes here: the outer check, comparing the
     // selection with the source's own band count, is what excludes a subset.
-    if selection.is_none_or(|bands| bands.len() == src_planes && ds.complex == src_complex) {
+    if ds.complex == src_complex && selection.is_none_or(|bands| bands.len() == src_planes) {
         inherit_band_descriptions_and_units(&mut ds, &p.datasets());
     }
     Ok(ds)

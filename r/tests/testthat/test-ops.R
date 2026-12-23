@@ -943,8 +943,11 @@ test_that("tr_transform_points transforms 3D coordinates, epochs, and operation 
   expect_equal(unname(p_flat[1L, "z"]), 100)
   expect_equal(unname(p_3d[1L, "z"]), 100, tolerance = 5)
 
-  # allow_ballpark = FALSE refuses ballpark-only datum shifts
+  # allow_ballpark = FALSE refuses ballpark-only datum shifts (constructor-time and per-point)
   expect_error(tr_transform_points(c(x = 110, y = 35), "EPSG:4610", "EPSG:4326", allow_ballpark = FALSE))
+  # Per-point vertical ballpark and ONLY_BEST refusals propagate as errors rather than returning NA
+  expect_error(tr_transform_points(c(x = 0, y = 0, z = 100), "EPSG:4326+5703", "EPSG:4979", allow_ballpark = FALSE), "ALLOW_BALLPARK")
+  expect_error(tr_transform_points(c(x = 0, y = 0, z = 100), "EPSG:4326+5703", "EPSG:4979", only_best = TRUE), "ONLY_BEST")
   expect_error(tr_transform_points(c(x = 0, y = 0), "EPSG:4326", "EPSG:3857", only_best = "yes"), "TRUE.*FALSE")
   expect_error(tr_transform_points(c(x = 0, y = 0), "EPSG:4326", "EPSG:3857", src_epoch = "2020"), "epoch")
 

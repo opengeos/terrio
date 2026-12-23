@@ -2974,9 +2974,15 @@ nv 10 20 30 0
         let grid = Grid { width: 8, height: 10, geo_transform: [0.0, 30.0, 0.0, 300.0, 0.0, -30.0] };
         let b1: Vec<f64> = (0..80).map(|i| 100.0 + i as f64).collect();
         let b2: Vec<f64> = (0..80).map(|i| 50.0 + (i % 9) as f64 * 7.5 + (i / 8) as f64 * 3.0).collect();
-        let whole =
-            build_raster(grid, vec![b1, b2], DataType::F32, Some(-9999.0), &crate::crs::SpatialRef::default(), super::super::convert_value)
-                .unwrap();
+        let whole = build_raster(
+            grid,
+            vec![b1, b2],
+            DataType::F32,
+            Some(-9999.0),
+            &crate::crs::SpatialRef::from_epsg(3857).unwrap(),
+            super::super::convert_value,
+        )
+        .unwrap();
         crate::write_raster_dataset(&whole, path.to_str().unwrap(), &Default::default()).unwrap();
 
         let opts = DemOptions { band: 2, max_memory_mib: Some(0.0001), z: 0.0, ..Default::default() };
@@ -2988,11 +2994,19 @@ nv 10 20 30 0
         assert!(slp_lazy.raster.data.to_f64_vec().iter().zip(slp_whole.raster.data.to_f64_vec()).all(|(a, b)| a.to_bits() == b.to_bits()));
         assert_eq!(slp_lazy.raster.cols, slp_whole.raster.cols);
         assert_eq!(slp_lazy.raster.rows, slp_whole.raster.rows);
+        assert_eq!(slp_lazy.geo_transform(), slp_whole.geo_transform());
+        assert_eq!(slp_lazy.crs().authority_code(), slp_whole.crs().authority_code());
+        assert_eq!(slp_lazy.band_nodata(1), slp_whole.band_nodata(1));
+        assert_eq!(slp_lazy.band_metadata, slp_whole.band_metadata);
 
         let cmap_lazy = ColorMap::parse_lazy("50 0 0 255\n150 255 255 0", &mut lazy, 2, None, None).unwrap();
         let cr_lazy = color_relief_lazy(&mut lazy, &cmap_lazy, &opts).unwrap();
         let cr_whole = color_relief(&whole, &cmap_lazy, &opts).unwrap();
         assert_eq!(cr_lazy.raster.data.to_f64_vec(), cr_whole.raster.data.to_f64_vec());
         assert_eq!(cr_lazy.raster.bands, 3);
+        assert_eq!(cr_lazy.geo_transform(), cr_whole.geo_transform());
+        assert_eq!(cr_lazy.crs().authority_code(), cr_whole.crs().authority_code());
+        assert_eq!(cr_lazy.band_nodata(1), cr_whole.band_nodata(1));
+        assert_eq!(cr_lazy.band_metadata, cr_whole.band_metadata);
     }
 }
