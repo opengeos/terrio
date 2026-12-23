@@ -1499,7 +1499,7 @@ Memory no longer grows with the raster: what remained was the output layer, buil
 written, and for polygons the rings, which are nested after the last row as in GDAL. Line and band
 counts and vertex totals equal GDAL's on this DEM.
 
-Since then `ops::contour::contour_to_path`, which the CLI uses for a new file, writes the lines as
+Since then `ops::contour::contour_to_path`, which the CLI uses for a new or replaced file, writes the lines as
 they are finished. The unit test `chunks_of_any_size_write_the_file_of_the_whole_layer` checks that
 chunks of a line, of 5,000 bytes and of the whole layer give the file `write_vector` writes (for
 GeoParquet, the same features: its pages can end elsewhere), and

@@ -2860,8 +2860,8 @@ than memory can be contoured. Levels that depend on the range (an interval, an e
 range; on a remote raster larger than the HTTP block cache, that pass fetches the band once more,
 as GDAL does. Lines are finished as the rows are read and polygon rings are kept until the last
 row, then nested, as in GDAL. Lines are written as they are finished, without holding the layer,
-for a new GeoPackage, FlatGeobuf, GeoJSON, GeoJSON text sequence, CSV, Shapefile or GeoParquet
-file. Memory then does not grow with the number of lines, except that GeoPackage and FlatGeobuf
+for a GeoPackage, FlatGeobuf, GeoJSON, GeoJSON text sequence, CSV, Shapefile or GeoParquet
+file, new or replaced. Memory then does not grow with the number of lines, except that GeoPackage and FlatGeobuf
 keep each line's bounds for the spatial index. GeoParquet and Shapefile outputs hold at most 2^31
 contours. Other formats, `--append`, `--overwrite`, and an existing Shapefile
 or hard-linked file are written once the whole layer is in memory. A run that fails leaves an
