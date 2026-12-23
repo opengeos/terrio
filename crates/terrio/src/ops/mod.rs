@@ -400,13 +400,12 @@ pub(crate) fn convert_value(v: f64, dt: DataType) -> f64 {
                 return 0.0;
             }
             let (lo, hi) = type_range(dt);
-            v.round().clamp(lo, hi)
+            crate::pixel::fast_round(v).clamp(lo, hi)
         }
     }
 }
 
-/// Above or at 2^52 every IEEE-754 `f64` is already an integer.
-pub(crate) const TWO_52: f64 = 4_503_599_627_370_496.0;
+pub(crate) use crate::pixel::TWO_52;
 
 /// `x.floor() as i64` for finite `x` within `i64` range, avoiding an out-of-line libm `floor`
 /// call on baseline x86-64 builds.
