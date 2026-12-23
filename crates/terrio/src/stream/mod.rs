@@ -72,7 +72,7 @@ pub const CHUNK_BYTES: usize = 64 << 20;
 /// The chunks of conversions to GeoPackage and FlatGeobuf, whose rows are written one after
 /// another while the next chunk is read (see [`write_ahead`]): smaller chunks hold less, and cost
 /// no time there.
-const AHEAD_CHUNK_BYTES: usize = 16 << 20;
+pub(crate) const AHEAD_CHUNK_BYTES: usize = 16 << 20;
 
 /// The raw bytes (WKB and record payloads) a source reads into a batch, at most about, for
 /// chunks of `chunk_bytes`: an eighth, as a coordinate of 16 bytes in WKB takes 48 decoded, and
@@ -2812,7 +2812,7 @@ pub fn needs_profile(driver: VectorDriver, layer: &Layer) -> bool {
 /// Whether the input is profiled before the output is created: when the writer
 /// [`needs_profile`], and for a GeoPackage whose declared geometry type is preserved, so that a
 /// feature of another type is refused before an existing output is replaced.
-fn profile_first(driver: VectorDriver, layer: &Layer, options: &VectorWriteOptions) -> bool {
+pub(crate) fn profile_first(driver: VectorDriver, layer: &Layer, options: &VectorWriteOptions) -> bool {
     needs_profile(driver, layer)
         || driver == VectorDriver::GPKG && options.preserve_declared_geometry_type
         // A GeoArrow geometry column takes its type from the features.
@@ -4158,9 +4158,7 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
         }
         _ => return Err(one_layer_only(driver)),
     }
-    let ahead =
-        matches!(driver, VectorDriver::GPKG | VectorDriver::FlatGeobuf | VectorDriver::PMTiles | VectorDriver::MBTiles | VectorDriver::MVT);
-    let chunk_bytes = (if ahead { AHEAD_CHUNK_BYTES } else { CHUNK_BYTES }) / vertices_scale;
+    let chunk_bytes = (if writes_ahead(driver) { AHEAD_CHUNK_BYTES } else { CHUNK_BYTES }) / vertices_scale;
     let mut reader = readers.remove(0);
     // A layer that needs a profile is read again from the source it was opened from (a GML layer
     // without the first pass that found its fields, a remote FlatGeobuf file from its one download),
@@ -4189,20 +4187,42 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     } else {
         None
     };
+    let schema = translator.schema().clone();
+    let next = move || if translator.is_done() { Ok(None) } else { reader.read_chunk(chunk)?.map(|c| translator.apply(c)).transpose() };
+    if write_layer(dst, driver, &schema, profile.as_ref(), &options.write, next)? {
+        return Ok(());
+    }
+    convert_whole(src, dst, options)
+}
+
+/// Whether the writer takes its chunks from a thread that reads the next one meanwhile.
+fn writes_ahead(driver: VectorDriver) -> bool {
+    matches!(driver, VectorDriver::GPKG | VectorDriver::FlatGeobuf | VectorDriver::PMTiles | VectorDriver::MBTiles | VectorDriver::MVT)
+}
+
+/// Writes the chunks `next` gives, until it gives `None`, to a new dataset `dst` of one layer with
+/// the fields, geometry type and CRS of `schema`. `profile` is that of all the features, for a
+/// driver that needs one ([`profile_first`]). A write that fails leaves no output, or the file that
+/// was there. `false`, with nothing read or written, when a file there could not be kept: the
+/// caller then makes sure of the features before it writes.
+pub(crate) fn write_layer(
+    dst: &str,
+    driver: VectorDriver,
+    schema: &Layer,
+    profile: Option<&LayerProfile>,
+    options: &VectorWriteOptions,
+    mut next: impl FnMut() -> Result<Option<Layer>> + Send,
+) -> Result<bool> {
     let staged = match prepare_staged_output(dst, driver)? {
         StagedDestination::Direct => None,
         StagedDestination::Staged(s) => Some(s),
-        StagedDestination::UnsafeExisting => {
-            drop(reader);
-            return convert_whole(src, dst, options);
-        }
+        StagedDestination::UnsafeExisting => return Ok(false),
     };
-    let write = staged_options(&staged, dst, driver, &options.write);
-    let mut writer = FeatureWriter::create(written_path(&staged, dst), translator.schema(), profile.as_ref(), &write)?;
+    let write = staged_options(&staged, dst, driver, options);
+    let mut writer = FeatureWriter::create(written_path(&staged, dst), schema, profile, &write)?;
     let has_output = writer.sink.has_output();
     let written = (|| {
-        let mut next = || if translator.is_done() { Ok(None) } else { reader.read_chunk(chunk)?.map(|c| translator.apply(c)).transpose() };
-        if ahead {
+        if writes_ahead(driver) {
             write_ahead(next, |c| writer.write_owned(c))?;
         } else {
             while let Some(c) = next()? {
@@ -4213,13 +4233,13 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     })();
     #[cfg(all(feature = "tiles", not(target_family = "wasm")))]
     if matches!(driver, VectorDriver::PMTiles | VectorDriver::MBTiles | VectorDriver::MVT) {
-        return written;
+        return written.map(|()| true);
     }
     if staged.is_none() && (!has_output || driver == VectorDriver::FlatGeobuf) {
         // Buffered writers own their whole-write errors; FlatGeobuf publishes a staged file.
-        return written;
+        return written.map(|()| true);
     }
-    finish_output(dst, driver, staged, written)
+    finish_output(dst, driver, staged, written).map(|()| true)
 }
 
 /// Writes the chunks `next` gives with `write` until `next` gives `None`: the next chunk is read
@@ -4239,16 +4259,19 @@ fn write_ahead(mut next: impl FnMut() -> Result<Option<Layer>> + Send, mut write
         let settings = crate::par::CallerSettings::capture();
         s.spawn(move || {
             loop {
-                let c = settings.run(&mut next);
+                // Warnings are kept per thread: the caller's takes those of the reading.
+                let (c, warnings) = crate::warnings::capture(|| settings.run(&mut next));
                 let end = !matches!(c, Ok(Some(_)));
                 // The receiver is gone when writing failed.
-                if tx.send(c).is_err() || end {
+                if tx.send((c, warnings)).is_err() || end {
                     return;
                 }
             }
         });
         loop {
-            match rx.recv().map_err(|_| Error::InvalidData("the chunk reader stopped".into()))?? {
+            let (c, warnings) = rx.recv().map_err(|_| Error::InvalidData("the chunk reader stopped".into()))?;
+            warnings.into_iter().for_each(crate::warnings::warn);
+            match c? {
                 Some(c) => write(c)?,
                 None => return Ok(()),
             }

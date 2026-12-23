@@ -66,6 +66,19 @@ fn concat_partition_and_points() {
     assert!(fails(&["make-point", "a.geojson", "bad.gpkg", "--x", "state", "--y", "lat"], d).contains("invalid value"));
 }
 
+/// A file, or standard output, gets the same merged layer.
+#[cfg(unix)]
+#[test]
+fn concat_writes_to_standard_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::write(d.join("a.geojson"), PLACES).unwrap();
+    ok(&["concat", "a.geojson", "a.geojson", "merged.geojson"], d);
+    let out = run(&["concat", "a.geojson", "a.geojson", "/dev/stdout", "-f", "GeoJSON"], d);
+    assert!(out.status.success());
+    assert!(!out.stdout.is_empty() && out.stdout == std::fs::read(d.join("merged.geojson")).unwrap());
+}
+
 #[test]
 fn set_field_type_create_and_export_schema() {
     let dir = tempfile::tempdir().unwrap();

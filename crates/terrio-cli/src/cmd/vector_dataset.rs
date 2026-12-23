@@ -16,7 +16,7 @@
 use super::processing::{VectorInput, VectorOutput};
 use super::srs;
 use terrio::formats::VectorDriver;
-use terrio::ops::concat::{ConcatMode, ConcatOptions, ConcatSource, FieldStrategy};
+use terrio::ops::concat::{ConcatMode, ConcatOptions, FieldStrategy};
 use terrio::ops::partition::{PartitionOptions, PartitionScheme, PartitionWriteMode};
 use terrio::ops::vector_schema::{self as vs, FieldSelector, OgrSchema, OgrType};
 use terrio::{Error, Result};
@@ -74,15 +74,6 @@ pub struct ConcatArgs {
 pub fn concat(a: ConcatArgs) -> Result<()> {
     let (output, inputs) = a.paths.split_last().ok_or_else(|| Error::InvalidArgument("give inputs and an output".into()))?;
     let inputs = &super::expand_file_lists(inputs)?[..];
-    let options = terrio::VectorOpenOptions { layers: Vec::new(), ..Default::default() };
-    let mut sources = Vec::with_capacity(inputs.len());
-    for input in inputs {
-        let mut layers = super::quiet(|| terrio::open_vector(input, &options))?.into_resolved_layers();
-        if !a.layers.is_empty() {
-            layers.retain(|l| a.layers.contains(&l.name));
-        }
-        sources.push(ConcatSource { name: input.clone(), layers });
-    }
     let o = ConcatOptions {
         mode: ConcatMode::parse(&a.mode)?,
         output_layer: a.output_layer,
@@ -93,6 +84,12 @@ pub fn concat(a: ConcatArgs) -> Result<()> {
         dst_crs: srs(&a.dst_crs)?,
         ..Default::default()
     };
+    if !a.append && !a.overwrite {
+        let write = terrio::VectorWriteOptions { driver: driver(a.format.as_deref())?, ..Default::default() };
+        // Not `quiet`, which would discard an output written to `/dev/stdout`.
+        return terrio::ops::concat::concat_to_file(inputs, &a.layers, output, &o, &write);
+    }
+    let sources = super::quiet(|| terrio::ops::concat::read_sources(inputs, &a.layers))?;
     let layers = terrio::ops::concat::concat(&sources, &o)?;
     if layers.is_empty() {
         return Err(Error::InvalidArgument("no input layer".into()));

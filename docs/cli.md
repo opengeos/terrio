@@ -3201,6 +3201,9 @@ geometry type and CRS of its first source layer; features of layers in another C
 reprojected to it, or to `--dst-crs`. `-s/--src-crs` overrides the inputs' CRS. `-l` selects
 input layers; `--append`/`--overwrite` update an existing GeoPackage as elsewhere. GDAL's
 `--upsert`, `--skip-errors`, `--if`, `--oo`, `--co` and `--lco` are not supported.
+Local inputs merged into one output layer are read and written a chunk of features at a time,
+in the formats `convert` streams. Several output layers, `--append` and `--overwrite` hold the
+inputs and the output in memory.
 
 ### partition
 
@@ -3233,7 +3236,7 @@ the path input, and requires a matching marker; unmarked directories must be rem
 explicitly. Flat output accepts only the selected format's files and sidecars. Empty and
 dot-only names are escaped. The Rust `partition_to_dir` API receives materialized layers,
 so callers must keep any source files outside an overwrite target; path-based CLI/Python
-calls check that relation. Partition and concat currently materialize feature copies;
+calls check that relation. Partition currently materializes feature copies;
 large datasets can require roughly input plus output memory.
 
 ### set-field-type
