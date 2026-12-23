@@ -106,6 +106,24 @@ fn geometry_commands_write_to_standard_output() {
     }
 }
 
+/// A pipe takes one collection, whichever feature tells that a field is a 64-bit one.
+#[cfg(unix)]
+#[test]
+fn set_field_type_writes_a_late_wide_integer_to_a_pipe() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let feature = |id: i64| format!(r#"{{"type":"Feature","properties":{{"id":{id}}},"geometry":null}}"#);
+    let mut features = vec![feature(1); 140_000];
+    features.push(feature(5_000_000_000));
+    let text = format!(r#"{{"type":"FeatureCollection","features":[{}]}}"#, features.join(","));
+    std::fs::write(d.join("a.geojson"), text).unwrap();
+    let to = |output| ["set-field-type", "a.geojson", output, "-f", "GeoJSON", "--field-name", "id", "--dst-field-type", "String"];
+    ok(&to("text.geojson"), d);
+    let out = run(&to("/dev/stdout"), d);
+    assert!(out.status.success());
+    assert!(out.stdout == std::fs::read(d.join("text.geojson")).unwrap(), "{} bytes", out.stdout.len());
+}
+
 #[test]
 fn set_field_type_create_and_export_schema() {
     let dir = tempfile::tempdir().unwrap();

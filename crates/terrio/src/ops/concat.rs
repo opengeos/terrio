@@ -422,10 +422,7 @@ fn concat_stream(inputs: &[String], layers: &[String], dst: &str, o: &ConcatOpti
     for (ds, name) in inputs.iter().enumerate() {
         let mut opened = open(name)?;
         for (index, r) in opened.iter().flatten().enumerate() {
-            // As a layer read whole is typed, the values of a format read whole known.
-            let wide = OgrType::new(vs::OgrFieldType::Integer64);
-            let field_type = |i: usize| if r.ogr_type(i) == wide { wide } else { vs::ogr_type(r.layer(), i) };
-            let types = (0..r.layer().schema.len()).map(field_type).collect();
+            let types = vs::reader_types(r);
             members.push(Member { ds, ds_name: name, index, layer: r.layer().clone(), types });
         }
         if retained + opened.len() <= OPEN_READERS {
@@ -446,11 +443,10 @@ fn concat_stream(inputs: &[String], layers: &[String], dst: &str, o: &ConcatOpti
     let narrow: &Vec<Vec<usize>> = &merge.members.iter().map(|m| (0..m.types.len()).filter(|&i| m.types[i] == narrow).collect()).collect();
     // A pipe or device (such as `/dev/stdout`) cannot be discarded if an integer past 32 bits
     // triggers the whole-layer fallback after chunks were already written.
-    let unrewindable = matches!(
-        crate::vfs::Location::parse(dst),
-        crate::vfs::Location::Local(local) if std::fs::metadata(&local).is_ok_and(|m| !m.is_file())
-    );
-    if unrewindable && !stream::profile_first(driver, &merge.schema, write) && narrow.iter().any(|fields| !fields.is_empty()) {
+    if !stream::can_start_over(dst)
+        && !stream::profile_first(driver, &merge.schema, write)
+        && narrow.iter().any(|fields| !fields.is_empty())
+    {
         return Ok(false);
     }
     let features = |mut readers: Vec<Vec<Option<FeatureReader>>>| {
@@ -479,10 +475,7 @@ fn concat_stream(inputs: &[String], layers: &[String], dst: &str, o: &ConcatOpti
                     }
                     continue;
                 };
-                let wide = |f: &Feature| {
-                    narrow[k].iter().any(|&i| f.attributes.get(i).and_then(FieldValue::as_i64).is_some_and(|v| i32::try_from(v).is_err()))
-                };
-                if chunk.features.iter().any(wide) {
+                if vs::has_past_int32(&chunk.features, &narrow[k]) {
                     past_int32.store(true, std::sync::atomic::Ordering::Relaxed);
                     return Err(Error::InvalidData("an integer past 32 bits".into()));
                 }
@@ -521,8 +514,6 @@ fn concat_stream(inputs: &[String], layers: &[String], dst: &str, o: &ConcatOpti
 fn same_reader(r: &crate::stream::FeatureReader, m: &Member, check_crs: bool) -> bool {
     let a = r.layer();
     let b = &m.layer;
-    let wide = OgrType::new(vs::OgrFieldType::Integer64);
-    let field_type = |i: usize| if r.ogr_type(i) == wide { wide } else { vs::ogr_type(a, i) };
     a.name == b.name
         && a.geom_type == b.geom_type
         && a.schema.fields().len() == b.schema.fields().len()
@@ -532,11 +523,11 @@ fn same_reader(r: &crate::stream::FeatureReader, m: &Member, check_crs: bool) ->
             .zip(b.schema.fields())
             .all(|(x, y)| x.name == y.name && x.field_type == y.field_type && x.width == y.width && x.precision == y.precision)
         && (!check_crs || a.crs.as_ref().map(|c| (c.epsg, c.wkt.as_deref())) == b.crs.as_ref().map(|c| (c.epsg, c.wkt.as_deref())))
-        && (0..a.schema.len()).all(|i| field_type(i) == m.types[i])
+        && vs::reader_types(r) == m.types
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::vector::{FieldDef, FieldType, Geometry};
 
@@ -669,7 +660,7 @@ mod tests {
     }
 
     /// Every file of a folder, a GeoPackage by its layers (it records when it was written).
-    fn contents(dir: &std::path::Path) -> Vec<(String, String)> {
+    pub(crate) fn contents(dir: &std::path::Path) -> Vec<(String, String)> {
         let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()).collect();
         files.sort();
         let content = |p: &std::path::PathBuf| match p.extension().and_then(|e| e.to_str()) {
@@ -685,11 +676,9 @@ mod tests {
         files.iter().map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), content(p))).collect()
     }
 
-    /// The same files as from the layers read whole, for each input and output format, field
-    /// strategy, CRS and integer width, and a file already there replaced.
-    #[test]
-    fn a_streamed_output_is_that_of_the_layers_read_whole() {
-        let extensions: Vec<&str> = [("flatgeobuf", "fgb"), ("sqlite", "gpkg"), ("parquet", "parquet")]
+    /// The formats of this build that are read and written as streams, by their extension.
+    pub(crate) fn stream_extensions() -> Vec<&'static str> {
+        [("flatgeobuf", "fgb"), ("sqlite", "gpkg"), ("parquet", "parquet")]
             .iter()
             .filter(|(f, _)| {
                 (*f == "flatgeobuf" && cfg!(feature = "flatgeobuf"))
@@ -698,7 +687,14 @@ mod tests {
             })
             .map(|(_, e)| *e)
             .chain(["geojson", "geojsonl", "csv", "shp"])
-            .collect();
+            .collect()
+    }
+
+    /// The same files as from the layers read whole, for each input and output format, field
+    /// strategy, CRS and integer width, and a file already there replaced.
+    #[test]
+    fn a_streamed_output_is_that_of_the_layers_read_whole() {
+        let extensions = stream_extensions();
         let mut streamed = std::collections::BTreeSet::new();
         for (n, input) in extensions.iter().enumerate() {
             for (m, output) in extensions.iter().enumerate() {
