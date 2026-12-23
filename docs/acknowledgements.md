@@ -240,6 +240,12 @@ and progressive block smoothing of [libjpeg-turbo 3.2.1](https://libjpeg-turbo.o
 IJG License (this software is based in part on the work of the Independent JPEG Group); see
 `NOTICE` for the source files.
 
+Lossy WebP decoding on x86-64 adapts the frame decoder of
+[image-webp 0.2.5](https://github.com/image-rs/image-webp) (MIT) and the SSE2 prediction,
+transform, loop filter and colour conversion of
+[libwebp 1.6.0](https://chromium.googlesource.com/webm/libwebp) (BSD-3-Clause); see `NOTICE` for
+the source files.
+
 Polygon coverage simplification ports JTS's shared-edge topology construction,
 TPVW corner removal and ring rebuilding from commit
 `3460207216f3091cd7f72d48d6ddd1b561b2b8fd`, using the Eclipse Distribution License

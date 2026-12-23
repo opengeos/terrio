@@ -81,7 +81,7 @@ pub(crate) fn decode_image(b: &[u8]) -> Result<Image> {
         }
         crate::drivers::webp::validate_frames(b, w, h)?;
         let mut data = crate::dataset::fallible::filled_now(out_size, 0u8, "a WebP tile")?;
-        d.read_image(&mut data).map_err(|e| err(&e))?;
+        crate::drivers::webp::decode::read_image(b, &mut d, &mut data).map_err(|e| err(&e))?;
         return Ok(Image { w: w as usize, h: h as usize, channels, data, palette: false });
     }
     if crate::tiles::is_avif(b) {
