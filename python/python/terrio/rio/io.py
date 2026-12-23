@@ -546,6 +546,41 @@ def _sum_scale(ds: Any, width: int, height: int) -> float:
     return (full.width / width) * (full.height / height)
 
 
+def _file_crs(crs: str | None, crs_wkt: str | None, driver: str) -> CRS | None:
+    """The CRS of a file.
+
+    Args:
+        crs: The CRS terrio reads, such as `EPSG:32631`.
+        crs_wkt: Its WKT.
+        driver: The file's driver.
+
+    Returns:
+        CRS | None: The CRS, or None without one that can be read.
+    """
+    if not (crs_wkt or crs):
+        return None
+    out = None
+    if crs:
+        with contextlib.suppress(CRSError):
+            out = CRS._from_dataset(crs)
+    if out is None and crs_wkt:
+        with contextlib.suppress(CRSError):
+            out = CRS.from_wkt(crs_wkt)
+    if out is None or driver != "GTiff" or not str(crs).upper().startswith("ESRI:"):
+        return out
+    authority = f',AUTHORITY["ESRI","{str(crs)[5:]}"]]'
+    if not str(crs_wkt or "").endswith(authority):
+        # GeoKeys hold no ESRI code: GDAL 3.12.1 reads an ESRI CRS (from an ESRI PE citation)
+        # without the authority node it writes for the code itself. A citation naming the ESRI CRS
+        # is read as that code, with the node (the file's WKT has it).
+        wkt = out.to_wkt()
+        read = wkt.removesuffix(authority)
+        if read != wkt:
+            with contextlib.suppress(CRSError):
+                out = CRS._from_dataset(read + "]")
+    return out
+
+
 class DatasetBase(WindowMethodsMixin, TransformMethodsMixin):
     """What every dataset has: its shape, georeferencing and metadata."""
 
@@ -561,7 +596,9 @@ class DatasetBase(WindowMethodsMixin, TransformMethodsMixin):
         # GDAL's CInt16 bands, which rasterio names `complex_int16` (read as complex64).
         self._complex_int = False
         self._nodata: float | None = None
-        self._crs: CRS | None = None
+        self._crs_value: CRS | None = None
+        # The file's CRS, WKT and driver until `_crs` is first asked for: many reads never do.
+        self._crs_source: tuple[str | None, str | None, str] | None = None
         self._transform: Affine = Affine.identity()
         self._structure: _tiff.Structure | None = None
         self._subdatasets: list[str] | None = None
@@ -760,6 +797,30 @@ class DatasetBase(WindowMethodsMixin, TransformMethodsMixin):
         return h * w * (4 if dtype == "complex_int16" else np.dtype(dtype).itemsize)
 
     # Georeferencing.
+
+    @property
+    def _crs(self) -> CRS | None:
+        """The coordinate reference system, taken from the file's at the first use.
+
+        Returns:
+            CRS | None: The CRS.
+        """
+        source = self._crs_source
+        if source is not None:
+            # The value first: another thread may be reading it.
+            self._crs_value = _file_crs(*source)
+            self._crs_source = None
+        return self._crs_value
+
+    @_crs.setter
+    def _crs(self, value: CRS | None) -> None:
+        """Sets the coordinate reference system in place of the file's.
+
+        Args:
+            value: The CRS.
+        """
+        self._crs_value = value
+        self._crs_source = None
 
     @property
     def crs(self) -> CRS | None:
@@ -1500,33 +1561,7 @@ class DatasetReader(DatasetBase):
         )
         self._complex_int = sample_type == "CInt16"
         self._nodata = raster.nodata
-        crs = raster.crs_wkt or raster.crs
-        if crs:
-            try:
-                self._crs = CRS._from_dataset(raster.crs) if raster.crs else None
-            except CRSError:
-                self._crs = None
-            if self._crs is None and raster.crs_wkt:
-                try:
-                    self._crs = CRS.from_wkt(raster.crs_wkt)
-                except CRSError:
-                    self._crs = None
-            if (
-                self._crs is not None
-                and self.driver == "GTiff"
-                and str(raster.crs).upper().startswith("ESRI:")
-                and not str(raster.crs_wkt or "").endswith(
-                    f',AUTHORITY["ESRI","{str(raster.crs)[5:]}"]]'
-                )
-            ):
-                # GeoKeys hold no ESRI code: GDAL 3.12.1 reads an ESRI CRS (from an ESRI PE
-                # citation) without the authority node it writes for the code itself. A citation
-                # naming the ESRI CRS is read as that code, with the node (the file's WKT has it).
-                wkt = self._crs.to_wkt()
-                read = wkt.removesuffix(f',AUTHORITY["ESRI","{str(raster.crs)[5:]}"]]')
-                if read != wkt:
-                    with contextlib.suppress(CRSError):
-                        self._crs = CRS._from_dataset(read + "]")
+        self._crs_source = (raster.crs, raster.crs_wkt, self.driver)
         self._transform = Affine.from_gdal(*raster.transform)
         self._overview_sizes = list(raster.overviews)
         structure = None
