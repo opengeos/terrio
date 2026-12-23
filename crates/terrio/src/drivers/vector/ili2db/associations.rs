@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::inheritance::{Kind, Plan};
+use super::inheritance::Plan;
 use super::system::{ClassTable, Column, ColumnKind, ForeignKey};
 use super::{Result, TakenNames, column_name, column_type, names, unsupported};
 use crate::Error;
@@ -180,13 +180,7 @@ pub(super) fn layout(model: &Model, at: usize, plan: &Plan, roots: &[Vec<Option<
             .and_then(|t| t[ref_class].clone())
             .ok_or_else(|| unsupported(format_args!("a role that points to a class of a topic that comes later ({})", naming.name)))?;
         // The tables that have the classes: that of the class, or those of the classes under an abstract one.
-        let tables: Vec<usize> = (0..plan.kinds.len())
-            .filter(|&j| plan.kinds[j] == Kind::New)
-            .filter(|&j| {
-                let group = plan.group(j);
-                j == holder_class || group.abstracts.contains(&holder_class) || group.merged.contains(&holder_class)
-            })
-            .collect();
+        let tables = plan.tables_holding(holder_class);
         if tables.is_empty() {
             return Err(unsupported(format_args!("an association that is embedded in a class with no table ({name})")));
         }

@@ -136,6 +136,17 @@ impl Plan {
         class
     }
 
+    /// The tables that hold the objects of `class`: its own, or those of the classes under it when it has none.
+    pub(super) fn tables_holding(&self, class: usize) -> Vec<usize> {
+        (0..self.kinds.len())
+            .filter(|&j| self.kinds[j] == Kind::New)
+            .filter(|&j| {
+                let group = self.group(j);
+                j == class || group.abstracts.contains(&class) || group.merged.contains(&class)
+            })
+            .collect()
+    }
+
     /// Whether `class` is `ancestor` or has it above.
     pub(super) fn descends(&self, class: usize, ancestor: usize) -> bool {
         std::iter::successors(Some(class), |&c| self.parents[c]).any(|c| c == ancestor)

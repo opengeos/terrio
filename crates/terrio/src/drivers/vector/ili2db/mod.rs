@@ -985,6 +985,18 @@ mod tests {
         assert!(statement(&bytes, "t_s").contains(",T_Seq INTEGER NULL\n  ,t_c_a INTEGER NULL"));
         assert!(statement(&bytes, "t_s").contains(",t_c_b INTEGER NULL"));
         assert!(statement(&bytes, "t_in").contains(",z TEXT(5) NULL\n  ,t_s_i INTEGER NULL"));
+        // Names that ili2gpkg takes as a column when the attribute is a scalar are fine for an attribute typed by a structure (E34).
+        let (bytes, _) = import("STRUCTURE S = x : TEXT*10; END S; CLASS C = T_Id : S; T_Basket : BAG {0..*} OF S; END C;").unwrap();
+        assert!(
+            statement(&bytes, "t_s").contains(",t_c_t_id INTEGER NULL") && statement(&bytes, "t_s").contains(",t_c_t_basket INTEGER NULL")
+        );
+        // A transient attribute has no column in the class and no reference in the structure (E38).
+        let (bytes, _) =
+            import("STRUCTURE S = x : TEXT*10; END S; CLASS C = a : BAG {0..*} OF S; b (TRANSIENT) : BAG {0..*} OF S := a; END C;")
+                .unwrap();
+        let table = statement(&bytes, "t_s");
+        assert!(table.contains(",t_c_a INTEGER NULL") && !table.contains("t_c_b"), "{table}");
+        assert!(!rows(&bytes, "T_ILI2DB_ATTRNAME").iter().any(|r| r[0] == Value::Text("M.T.C.b".into())));
         // A column of the structure that repeats the name of one of its own is numbered (E21).
         let (bytes, _) = import("STRUCTURE S = t_c_s : TEXT*10; END S; CLASS C = s : BAG {0..*} OF S; END C;").unwrap();
         assert!(statement(&bytes, "t_s").contains(",t_c_s TEXT(10) NULL\n  ,t_c_s1 INTEGER NULL"), "{}", statement(&bytes, "t_s"));
