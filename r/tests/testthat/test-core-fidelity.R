@@ -108,7 +108,10 @@ test_that("core operations match analytical terrio core results without system G
 
 test_that("R operations match terrio CLI outputs when TERRIO_CLI is set", {
   cli <- Sys.getenv("TERRIO_CLI", unset = "")
-  skip_if_not(nzchar(cli) && file.exists(cli), "TERRIO_CLI not set")
+  skip_if_not(nzchar(cli), "TERRIO_CLI not set")
+  if (!file.exists(cli)) {
+    stop(sprintf("TERRIO_CLI is set to '%s', but that file does not exist.", cli), call. = FALSE)
+  }
 
   src_tif <- tempfile(fileext = ".tif")
   cli_warp_tif <- tempfile(fileext = ".tif")

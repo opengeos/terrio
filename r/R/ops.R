@@ -145,7 +145,8 @@ tr_clip <- function(x, y, mask = FALSE, all_touched = FALSE, snap = c("out", "in
 #'   grid; pixels no valid source pixel reaches keep those values. Passing
 #'   `init` reads the whole source and `init` rasters into memory.
 #' @param dst Optional output path. The result is written there and `tr_warp()`
-#'   returns it opened lazily. Without `dst`, results larger than about 2 GiB
+#'   returns it opened lazily. Without `dst`, results larger than
+#'   `getOption("terrio.warn_memory_bytes", 2 * 1024^3)` (2 GiB by default)
 #'   emit a warning before computing pixels. Warped VRT output (`.vrt` or
 #'   `format = "VRT"`) is supported for single-source path-backed rasters
 #'   without `cutline`, `compress`, `tile_size`, `bigtiff`, `options`, or `init`;
@@ -545,18 +546,20 @@ tr_zonal_stats <- function(
 #' (`"hillshade"`, `"slope"`, `"aspect"`, `"TRI"`, `"TPI"`, `"roughness"`,
 #' `"color-relief"`). As in GDAL, cells at the raster edge and next to nodata
 #' are nodata unless `compute_edges = TRUE`. With `dst`, GeoTIFF output is
-#' read and written a strip of rows at a time (other formats are written
-#' whole), and the written file is returned opened lazily. Without `dst` (or
-#' when writing a non-GeoTIFF format to `dst`), the whole input raster is read
-#' into memory; omitting `dst` warns before computing pixels when the result
-#' would exceed about 2 GiB.
+#' read and written a strip of rows at a time, and the written file is returned
+#' opened lazily. For a non-GeoTIFF `dst` (that does not overwrite the input),
+#' the input is read in strips and the writer holds the output whole. Without
+#' `dst`, the whole input raster and result are held in memory, and results
+#' larger than `getOption("terrio.warn_memory_bytes", 2 * 1024^3)` (2 GiB by
+#' default) emit a warning before computing pixels.
 #'
 #' @param x A `terrio_rast`.
 #' @param processing Required. Terrain product: `"hillshade"`, `"slope"`,
 #'   `"aspect"`, `"TRI"`, `"TPI"`, `"roughness"`, or `"color-relief"`.
 #' @param dst Optional output path; the format is taken from `format` or the
 #'   extension. A VRT output is not supported. Without `dst`, results larger
-#'   than about 2 GiB emit a warning before computing pixels.
+#'   than `getOption("terrio.warn_memory_bytes", 2 * 1024^3)` (2 GiB by
+#'   default) emit a warning before computing pixels.
 #' @param color_file Path of a `gdaldem` color text file; needed by, and only
 #'   allowed with, `"color-relief"`.
 #' @param band 1-based band index (default `1L`).
@@ -586,8 +589,9 @@ tr_zonal_stats <- function(
 #' @param compress Output compression for `dst` (e.g. `"DEFLATE"`).
 #' @param tile_size Output tile size in pixels for `dst`.
 #' @param bigtiff Logical; write a BigTIFF to `dst`.
-#' @param options Named list or named character vector of creation options
-#'   for `dst`; names are case-insensitive and must be unique.
+#' @param options Named list, named vector, or `"KEY=VALUE"` character strings
+#'   of creation options for `dst`; names are case-insensitive and must be
+#'   unique.
 #' @param overwrite Logical; when `FALSE` (default), refuse to replace an
 #'   existing file at `dst`.
 #' @param kernel_version GDAL version whose terrain kernel to follow
@@ -997,7 +1001,7 @@ tr_rasterize <- function(
       tr_vector(x)
     }
   }
-  explicit_layer <- nzchar(x$open_layer %||% "")
+  explicit_layer <- isTRUE(x$layer_selected) || nzchar(x$open_layer %||% "")
   all_layers <- .vect_handle(x)$layer_names()
   if (is.null(layer) && !explicit_layer && length(all_layers) > 1L) {
     stop(
@@ -1012,7 +1016,7 @@ tr_rasterize <- function(
   if (!is.null(like) && !is.null(background)) {
     stop("Specify either `like` or `background`, not both.", call. = FALSE)
   }
-  if (!is.null(like) && (!is.null(res) || !is.null(size) || !is.null(ext) || isTRUE(target_aligned_pixels))) {
+  if (!is.null(like) && (!is.null(res) || !is.null(size) || !is.null(ext) || target_aligned_pixels)) {
     stop(
       "`like` already sets the output grid; do not combine it with `res`, `size`, `ext`, or `target_aligned_pixels`.",
       call. = FALSE
@@ -1063,7 +1067,12 @@ tr_rasterize <- function(
     background <- tr_raster(background)
   }
   if (!is.null(ext) && is.null(background) && inherits(ext, "bbox")) {
-    out_crs <- if (nzchar(crs_str)) crs_str else tr_crs(x)$wkt
+    out_crs <- if (nzchar(crs_str)) {
+      crs_str
+    } else {
+      ref_x <- if (!is.null(layer)) tr_vector(x, layer = layer[1L]) else x
+      tr_crs(ref_x)$wkt
+    }
     .check_bbox_crs_str(ext, out_crs)
   }
 
@@ -1333,7 +1342,7 @@ tr_sample <- function(
     gib <- bytes / 1024^3
     warning(
       sprintf(
-        "%s will allocate about %.2f GiB in memory without `dst`; pass `dst = \"...\"` to stream to disk instead.",
+        "%s will allocate about %.2f GiB in memory without `dst`; pass `dst = \"...\"` to write to disk instead.",
         fn_label,
         gib
       ),

@@ -6191,3 +6191,21 @@ fn the_summing_thread_takes_the_callers_thread_limit() {
     assert_eq!(crate::par::with_thread_limit(2, background_limit), Some(Some(2)));
     assert_eq!(background_limit(), Some(None));
 }
+
+#[test]
+fn planned_output_bytes_matches_warped_buffer_size() {
+    let src = raster(12, 10, [-10.0, 0.1, 0.0, 50.0, 0.0, -0.1], 4326, |c, r| (c + r) as f64);
+    let opts = WarpOptions {
+        dst_srs: Some(SpatialRef::from_epsg(3857).unwrap()),
+        size: Some((8, 6)),
+        output_type: Some(DataType::F32),
+        dst_alpha: AlphaBand::Last,
+        ..Default::default()
+    };
+    let planned = planned_output_bytes(&src, &opts).unwrap();
+    let out = warp(&[&src], &opts).unwrap();
+    let actual =
+        (out.raster.cols as u128) * (out.raster.rows as u128) * (out.raster.bands as u128) * (out.raster.data_type.size_bytes() as u128);
+    assert_eq!(planned, actual);
+    assert_eq!(planned, 8 * 6 * 2 * 4);
+}

@@ -28,6 +28,11 @@ impl TrVect {
     pub(crate) fn active_layer(&self) -> savvy::Result<&Layer> {
         self.ds.layers.get(self.layer_idx).ok_or_else(|| savvy::Error::new("VectorDataset has no layers"))
     }
+
+    pub(crate) fn layer_by_name(&self, layer: &str) -> savvy::Result<&Layer> {
+        let idx = select_layer_index(&self.ds, layer, false)?;
+        self.ds.layers.get(idx).ok_or_else(|| savvy::Error::new("VectorDataset has no layers"))
+    }
 }
 
 fn select_layer_index(ds: &VectorDataset, requested_layer: &str, single_layer_fallback: bool) -> savvy::Result<usize> {

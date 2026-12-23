@@ -126,7 +126,8 @@ grid; pixels no valid source pixel reaches keep those values. Passing
 \code{init} reads the whole source and \code{init} rasters into memory.}
 
 \item{dst}{Optional output path. The result is written there and \code{tr_warp()}
-returns it opened lazily. Without \code{dst}, results larger than about 2 GiB
+returns it opened lazily. Without \code{dst}, results larger than
+\code{getOption("terrio.warn_memory_bytes", 2 * 1024^3)} (2 GiB by default)
 emit a warning before computing pixels. Warped VRT output (\code{.vrt} or
 \code{format = "VRT"}) is supported for single-source path-backed rasters
 without \code{cutline}, \code{compress}, \code{tile_size}, \code{bigtiff}, \code{options}, or \code{init};

@@ -1499,6 +1499,24 @@ impl Terrain {
     }
 }
 
+/// Estimates the uncompressed byte size (`width * height * dtype_bytes`) of a terrain product
+/// without reading or computing pixels, validating options and source metadata as [`dem`] does.
+pub fn planned_output_bytes(ds: &RasterDataset, product: DemProduct, o: &DemOptions) -> Result<u128> {
+    let t = Terrain::new(ds, product, o)?;
+    Ok((t.width as u128) * (t.height as u128) * (t.out_type.size_bytes() as u128))
+}
+
+/// Estimates the uncompressed byte size (`width * height * bands`) of a `color-relief` output
+/// without reading or computing pixels, validating options and band bounds.
+pub fn planned_color_relief_output_bytes(ds: &RasterDataset, o: &DemOptions) -> Result<u128> {
+    o.validate()?;
+    if o.band == 0 || o.band > ds.raster.bands {
+        return Err(Error::InvalidArgument(format!("unable to fetch band #{}", o.band)));
+    }
+    let nbands = if o.alpha { 4u128 } else { 3u128 };
+    Ok((ds.raster.cols as u128) * (ds.raster.rows as u128) * nbands)
+}
+
 /// Computes a terrain product of a DEM band, as `gdaldem` does.
 pub fn dem(ds: &RasterDataset, product: DemProduct, o: &DemOptions) -> Result<RasterDataset> {
     let t = Terrain::new(ds, product, o)?;
@@ -2851,5 +2869,38 @@ nv 10 20 30 0
         assert_eq!(wkt_unit(wkt, &["ANGLEUNIT[", "UNIT["]), Some(0.0174532925199433));
         let wkt1 = r#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],UNIT["degree",0.0174532925199433]]"#;
         assert_eq!(wkt_semi_major(wkt1), Some(6378137.0));
+    }
+
+    #[test]
+    fn planned_dem_output_bytes_match_output_buffers() {
+        let ds = dem_ds(vec![100.0; 24], 6, 4, DataType::F32, None, 30.0);
+        let opts = DemOptions::default();
+
+        let hs = dem(&ds, DemProduct::Hillshade, &opts).unwrap();
+        let hs_actual = (hs.raster.cols * hs.raster.rows * hs.raster.bands * hs.raster.data_type.size_bytes()) as u128;
+        assert_eq!(planned_output_bytes(&ds, DemProduct::Hillshade, &opts).unwrap(), hs_actual);
+        assert_eq!(hs_actual, 24);
+
+        let slp = dem(&ds, DemProduct::Slope, &opts).unwrap();
+        let slp_actual = (slp.raster.cols * slp.raster.rows * slp.raster.bands * slp.raster.data_type.size_bytes()) as u128;
+        assert_eq!(planned_output_bytes(&ds, DemProduct::Slope, &opts).unwrap(), slp_actual);
+        assert_eq!(slp_actual, 96);
+
+        let cmap = ColorMap::parse("0 0 0 0\n200 255 255 255\n", &ds, 1, None).unwrap();
+        let rgb = color_relief(&ds, &cmap, &opts).unwrap();
+        let rgb_actual = (rgb.raster.cols * rgb.raster.rows * rgb.raster.bands * rgb.raster.data_type.size_bytes()) as u128;
+        assert_eq!(planned_color_relief_output_bytes(&ds, &opts).unwrap(), rgb_actual);
+        assert_eq!(rgb_actual, 72);
+
+        let alpha_opts = DemOptions { alpha: true, ..opts.clone() };
+        let rgba = color_relief(&ds, &cmap, &alpha_opts).unwrap();
+        let rgba_actual = (rgba.raster.cols * rgba.raster.rows * rgba.raster.bands * rgba.raster.data_type.size_bytes()) as u128;
+        assert_eq!(planned_color_relief_output_bytes(&ds, &alpha_opts).unwrap(), rgba_actual);
+        assert_eq!(rgba_actual, 96);
+
+        // Out-of-range band errors before returning a byte estimate.
+        let bad_band = DemOptions { band: 2, ..opts };
+        assert!(planned_output_bytes(&ds, DemProduct::Slope, &bad_band).is_err());
+        assert!(planned_color_relief_output_bytes(&ds, &bad_band).is_err());
     }
 }

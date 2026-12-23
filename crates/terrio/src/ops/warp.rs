@@ -3432,7 +3432,8 @@ pub(crate) fn virtual_header(source: &RasterDataset, o: &WarpOptions) -> Result<
 }
 
 /// Estimate the uncompressed byte size (`width * height * out_bands * dtype_bytes`) of a
-/// single-source warp from metadata alone, without reading or computing any pixels.
+/// single-source warp without reading or computing image pixels. For swath datasets backed by
+/// geolocation arrays, planning still opens the coordinate arrays to derive the output grid.
 pub fn planned_output_bytes(source: &RasterDataset, o: &WarpOptions) -> Result<u128> {
     let p = Plan::new(&[source], o)?;
     Ok((p.grid.width as u128) * (p.grid.height as u128) * (p.alpha.out_bands as u128) * (p.out_type.size_bytes() as u128))

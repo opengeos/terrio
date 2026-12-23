@@ -758,7 +758,7 @@ test_that("logical flags reject non-boolean values and dependent options error w
   )
   poly <- tr_vector("POLYGON ((1 1, 3 1, 3 3, 1 3, 1 1))", crs = "EPSG:4326")
 
-  for (bad in list(1, 0, NA, c(TRUE, FALSE), "TRUE")) {
+  for (bad in list(NULL, 1, 0, NA, c(TRUE, FALSE), "TRUE")) {
     expect_error(tr_clip(r, poly, mask = bad), "TRUE.*FALSE")
     expect_error(tr_clip(r, poly, mask = TRUE, all_touched = bad), "TRUE.*FALSE")
     expect_error(tr_warp(r, "EPSG:3857", res = 10000, target_aligned_pixels = bad), "TRUE.*FALSE")
@@ -792,8 +792,30 @@ test_that("tr_rasterize refuses multi-layer inputs unless layer is specified", {
   r_explicit <- tr_rasterize(tr_vector(kml, layer = "b"), burn = 3, res = 1, ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4))
   expect_equal(max(tr_read(r_explicit), na.rm = TRUE), 3)
 
+  v_all <- tr_vector(kml)
+  v_switched <- tr_vector(v_all, layer = "b")
+  expect_identical(tr_list_layers(v_switched), c("a", "b"))
+  r_switched <- tr_rasterize(v_switched, burn = 5, res = 1, ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4))
+  expect_equal(max(tr_read(r_switched), na.rm = TRUE), 5)
+
   r_both <- tr_rasterize(kml, burn = 4, res = 1, ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4), layer = c("a", "b"))
   expect_equal(sum(tr_read(r_both) == 4, na.rm = TRUE), 8L)
+
+  # Selected layer CRS is used for sf::st_bbox() validation rather than the active layer's CRS
+  if (requireNamespace("sf", quietly = TRUE)) {
+    gpkg <- tempfile(fileext = ".gpkg")
+    on.exit(unlink(gpkg), add = TRUE)
+    p1 <- sf::st_sf(id = 1L, geometry = sf::st_sfc(sf::st_polygon(list(rbind(c(0, 0), c(2, 0), c(2, 2), c(0, 2), c(0, 0)))), crs = 4326))
+    p2 <- sf::st_sf(id = 2L, geometry = sf::st_sfc(sf::st_polygon(list(rbind(c(0, 0), c(2000, 0), c(2000, 2000), c(0, 2000), c(0, 0)))), crs = 3857))
+    sf::st_write(p1, gpkg, layer = "wgs84", quiet = TRUE)
+    sf::st_write(p2, gpkg, layer = "merc", append = TRUE, quiet = TRUE)
+    v_multi <- tr_vector(gpkg)
+    bb_3857 <- sf::st_bbox(c(xmin = 0, ymin = 0, xmax = 2000, ymax = 2000), crs = sf::st_crs(3857))
+    r_merc <- tr_rasterize(v_multi, burn = 7, res = 500, ext = bb_3857, layer = "merc")
+    expect_equal(max(tr_read(r_merc), na.rm = TRUE), 7)
+    bb_4326 <- sf::st_bbox(c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = sf::st_crs(4326))
+    expect_error(tr_rasterize(v_multi, burn = 7, res = 500, ext = bb_4326, layer = "merc"), "CRS")
+  }
 })
 
 test_that("creation_options and options accept named lists, named vectors, and KEY=VALUE strings", {
@@ -844,10 +866,27 @@ test_that("tr_warp and tr_dem warn before computing when in-memory output exceed
   expect_warning(tr_warp(r, "EPSG:3857"), "pass `dst =")
   expect_warning(tr_dem(r, "slope"), "pass `dst =")
 
+  # Exact threshold boundaries: 4x4 Float64 = 128 B, 4x4 slope Float32 = 64 B, 4x4 hillshade U8 = 16 B
+  options(terrio.warn_memory_bytes = 128)
+  expect_no_warning(tr_warp(r, "EPSG:3857", size = c(width = 4L, height = 4L), datatype = "Float64"))
+  options(terrio.warn_memory_bytes = 127)
+  expect_warning(tr_warp(r, "EPSG:3857", size = c(width = 4L, height = 4L), datatype = "Float64"), "pass `dst =")
+
+  options(terrio.warn_memory_bytes = 64)
+  expect_no_warning(tr_dem(r, "slope"))
+  options(terrio.warn_memory_bytes = 63)
+  expect_warning(tr_dem(r, "slope"), "pass `dst =")
+
+  options(terrio.warn_memory_bytes = 16)
+  expect_no_warning(tr_dem(r, "hillshade"))
+  options(terrio.warn_memory_bytes = 15)
+  expect_warning(tr_dem(r, "hillshade"), "pass `dst =")
+
   dst_w <- tempfile(fileext = ".tif")
   dst_d <- tempfile(fileext = ".tif")
   on.exit(unlink(c(dst_w, dst_d)), add = TRUE)
   expect_no_warning(tr_warp(r, "EPSG:3857", dst = dst_w))
   expect_no_warning(tr_dem(r, "slope", dst = dst_d))
   expect_error(tr_dem(r, "slope", alpha = TRUE), "color-relief")
+  expect_error(tr_dem(r, "slope", band = 2L), "band #2")
 })

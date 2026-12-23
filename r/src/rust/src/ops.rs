@@ -262,12 +262,16 @@ pub fn tr_warp_planned_bytes_impl(
         cutline,
         has_init,
     )?;
-    let lazy = r.to_lazy_handle()?;
-    if has_init && lazy.has_mask() {
-        return Err(savvy::Error::new("`init` is not supported for a masked raster source"));
-    }
-    let header = lazy.header();
-    let bytes = terrio::ops::warp::planned_output_bytes(&header, &opts).map_err(to_err)?;
+    let bytes = r.dispatch(
+        |ds| terrio::ops::warp::planned_output_bytes(ds, &opts).map_err(to_err),
+        |g| {
+            if has_init && g.has_mask() {
+                return Err(savvy::Error::new("`init` is not supported for a masked raster source"));
+            }
+            let header = g.header();
+            terrio::ops::warp::planned_output_bytes(&header, &opts).map_err(to_err)
+        },
+    )?;
     let mut out = OwnedRealSexp::new(1)?;
     out.set_elt(0, bytes as f64)?;
     Ok(out.into())
@@ -731,7 +735,7 @@ pub fn tr_dem_planned_bytes_impl(
     nearest_color_entry: bool,
     kernel_version: &str,
 ) -> savvy::Result<Sexp> {
-    let (product, _) = build_dem_options(
+    let (product, o) = build_dem_options(
         processing,
         "",
         color_file,
@@ -764,19 +768,11 @@ pub fn tr_dem_planned_bytes_impl(
     if product.is_none() {
         let _ = read_color_file(color_file)?;
     }
-    let (_, cols, rows, _) = r.grid_metadata()?;
-    let bytes_per_pixel = match product {
-        None => {
-            if alpha {
-                4u128
-            } else {
-                3u128
-            }
-        }
-        Some(DemProduct::Hillshade) => 1u128,
-        Some(_) => 4u128,
+    let plan = |ds: &terrio::RasterDataset| match product {
+        Some(p) => terrio::ops::dem::planned_output_bytes(ds, p, &o).map_err(to_err),
+        None => terrio::ops::dem::planned_color_relief_output_bytes(ds, &o).map_err(to_err),
     };
-    let bytes = (cols as u128) * (rows as u128) * bytes_per_pixel;
+    let bytes = r.dispatch(plan, |g| plan(&g.header()))?;
     let mut out = OwnedRealSexp::new(1)?;
     out.set_elt(0, bytes as f64)?;
     Ok(out.into())
@@ -1075,14 +1071,18 @@ pub fn tr_rasterize_impl(
         assign_srs,
     };
 
-    let selected = if layers.is_empty() {
-        vec![v.active_layer()?.clone()]
+    let out = if layers.is_empty() {
+        let single = std::slice::from_ref(v.active_layer()?);
+        match &bg_ds {
+            Some(bg) => rasterize_on(bg, single, &opts).map_err(to_err)?,
+            None => rasterize(single, &opts).map_err(to_err)?,
+        }
     } else {
-        layers.iter().map(|name| v.with_active_layer(name)?.active_layer().cloned()).collect::<savvy::Result<Vec<_>>>()?
-    };
-    let out = match &bg_ds {
-        Some(bg) => rasterize_on(bg, &selected, &opts).map_err(to_err)?,
-        None => rasterize(&selected, &opts).map_err(to_err)?,
+        let selected = layers.iter().map(|name| v.layer_by_name(name).cloned()).collect::<savvy::Result<Vec<_>>>()?;
+        match &bg_ds {
+            Some(bg) => rasterize_on(bg, &selected, &opts).map_err(to_err)?,
+            None => rasterize(&selected, &opts).map_err(to_err)?,
+        }
     };
     Ok(TrRast::from_dataset(out))
 }

@@ -3,9 +3,9 @@ name: R
 on:
   push:
     branches: [main]
-    paths: ["r/**", "crates/terrio/**", "crates/terrio-crs/**", "Cargo.toml", "Cargo.lock", ".github/workflows/r.yml"]
+    paths: ["r/**", "crates/terrio/**", "crates/terrio-cli/**", "crates/terrio-crs/**", "Cargo.toml", "Cargo.lock", ".github/workflows/r.yml"]
   pull_request:
-    paths: ["r/**", "crates/terrio/**", "crates/terrio-crs/**", "Cargo.toml", "Cargo.lock", ".github/workflows/r.yml"]
+    paths: ["r/**", "crates/terrio/**", "crates/terrio-cli/**", "crates/terrio-crs/**", "Cargo.toml", "Cargo.lock", ".github/workflows/r.yml"]
   workflow_dispatch:
 
 permissions:

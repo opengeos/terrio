@@ -45,7 +45,8 @@ tr_dem(
 
 \item{dst}{Optional output path; the format is taken from \code{format} or the
 extension. A VRT output is not supported. Without \code{dst}, results larger
-than about 2 GiB emit a warning before computing pixels.}
+than \code{getOption("terrio.warn_memory_bytes", 2 * 1024^3)} (2 GiB by
+default) emit a warning before computing pixels.}
 
 \item{color_file}{Path of a \code{gdaldem} color text file; needed by, and only
 allowed with, \code{"color-relief"}.}
@@ -94,8 +95,9 @@ default from the file extension.}
 
 \item{bigtiff}{Logical; write a BigTIFF to \code{dst}.}
 
-\item{options}{Named list or named character vector of creation options
-for \code{dst}; names are case-insensitive and must be unique.}
+\item{options}{Named list, named vector, or \code{"KEY=VALUE"} character strings
+of creation options for \code{dst}; names are case-insensitive and must be
+unique.}
 
 \item{kernel_version}{GDAL version whose terrain kernel to follow
 (default \code{"3.12"}).}
@@ -114,11 +116,12 @@ Computes terrain products of a \code{terrio_rast} as \code{gdaldem} does
 (\code{"hillshade"}, \code{"slope"}, \code{"aspect"}, \code{"TRI"}, \code{"TPI"}, \code{"roughness"},
 \code{"color-relief"}). As in GDAL, cells at the raster edge and next to nodata
 are nodata unless \code{compute_edges = TRUE}. With \code{dst}, GeoTIFF output is
-read and written a strip of rows at a time (other formats are written
-whole), and the written file is returned opened lazily. Without \code{dst} (or
-when writing a non-GeoTIFF format to \code{dst}), the whole input raster is read
-into memory; omitting \code{dst} warns before computing pixels when the result
-would exceed about 2 GiB.
+read and written a strip of rows at a time, and the written file is returned
+opened lazily. For a non-GeoTIFF \code{dst} (that does not overwrite the input),
+the input is read in strips and the writer holds the output whole. Without
+\code{dst}, the whole input raster and result are held in memory, and results
+larger than \code{getOption("terrio.warn_memory_bytes", 2 * 1024^3)} (2 GiB by
+default) emit a warning before computing pixels.
 }
 \examples{
 m <- outer(seq(-2, 2, length.out = 16), seq(-2, 2, length.out = 16),
