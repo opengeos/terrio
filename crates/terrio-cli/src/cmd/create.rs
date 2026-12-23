@@ -90,5 +90,5 @@ pub fn run(a: Args) -> terrio::Result<()> {
         copy_overviews: a.copy_overviews,
         overwrite: a.overwrite,
     };
-    super::quiet(|| create_raster_file(&a.output, a.like.as_deref(), &o, &a.out.options()?))
+    super::quiet_write(&a.output, || create_raster_file(&a.output, a.like.as_deref(), &o, &a.out.options()?))
 }

@@ -15,6 +15,7 @@
 use std::ops::Range;
 
 use super::sse2::*;
+use crate::dataset::fallible::filled_now;
 
 /// Pixels converted at once.
 const N: usize = 16;
@@ -42,15 +43,15 @@ pub(super) struct Converter<const S: usize> {
 }
 
 impl<const S: usize> Converter<S> {
-    pub(super) fn new(width: usize, height: usize) -> Self {
-        let line = || vec![0u8; 2 * width.div_ceil(2).next_multiple_of(N) + 1];
-        Self { width, height, u: [line(), line()], v: [line(), line()] }
+    /// `None` when the allocator refuses the lines.
+    pub(super) fn new(width: usize, height: usize) -> Option<Self> {
+        let line = || filled_now(2 * width.div_ceil(2).next_multiple_of(N) + 1, 0u8, "a WebP image").ok();
+        Some(Self { width, height, u: [line()?, line()?], v: [line()?, line()?] })
     }
 
     /// Writes the pixels of the frame's `lines` to their place in `out`, which holds the whole frame.
-    /// They start at the frame's
-    /// first line or an odd one, and end after its last or an even one; `planes` has them, and the
-    /// chroma lines around them.
+    /// They start at the frame's first line or an odd one, and end after its last or an even one;
+    /// `planes` has them, and the chroma lines around them.
     #[inline(always)]
     pub(super) fn write(&mut self, planes: &Planes, lines: Range<usize>, out: &mut [u8], cpu: impl Cpu) {
         let (half, chroma, last) = (planes.stride / 2, self.width.div_ceil(2), self.height.div_ceil(2) - 1);

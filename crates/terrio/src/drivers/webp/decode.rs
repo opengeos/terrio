@@ -114,11 +114,16 @@ mod tests {
             let (width, height) = (width as usize, height as usize);
             // No byte is right before.
             let mut baseline: Vec<u8> = expected.iter().map(|v| !v).collect();
-            let decoded = frame::decode_frame::<3>(sse2::Baseline, data, width, height, &mut baseline);
+            let decoded =
+                frame::decode_frame::<3>(sse2::Baseline, data, width, height, frame::Buffers::new(width, height).unwrap(), &mut baseline);
             assert_eq!(decoded.is_some(), fast);
             assert!(!fast || baseline == expected);
             let mut baseline: Vec<u8> = rgba.iter().map(|v| !v).collect();
-            assert_eq!(frame::decode_frame::<4>(sse2::Baseline, data, width, height, &mut baseline).is_some(), fast);
+            assert_eq!(
+                frame::decode_frame::<4>(sse2::Baseline, data, width, height, frame::Buffers::new(width, height).unwrap(), &mut baseline)
+                    .is_some(),
+                fast
+            );
             assert!(!fast || baseline == rgba);
         }
         fast

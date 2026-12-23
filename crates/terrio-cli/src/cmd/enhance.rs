@@ -70,5 +70,5 @@ pub fn run(a: Args) -> terrio::Result<()> {
     if terrio::ops::same_file(&a.input, &output) {
         return Err(terrio::Error::InvalidArgument("the output must not be the input".into()));
     }
-    super::quiet(|| enhance_to_path(&mut src, &luts, &o, &output, &a.out.options()?))
+    super::quiet_write(&output, || enhance_to_path(&mut src, &luts, &o, &output, &a.out.options()?))
 }

@@ -70,6 +70,7 @@ const CASES: &[(&str, &str)] = &[
     ("contour", "contour --levels 500 {in}/dem.tif {out}.fgb"),
     ("polygonize", "polygonize {in}/classes.tif {out}.fgb"),
     ("geojson_to_fgb", "convert {in}/squares.geojson {out}.fgb"),
+    ("concat", "concat {in}/squares.geojson {in}/squares.geojson {out}.fgb"),
     // The cells of the benchmark matrix. Last: the Zarr reader keeps up to 3 chunk buffers on its
     // thread once it has run, which the cases after it would start with.
     ("zarr_to_cog", "translate -f COG --compress DEFLATE {in}/dem.zarr {out}.tif"),

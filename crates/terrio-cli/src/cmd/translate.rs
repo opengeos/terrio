@@ -193,7 +193,7 @@ pub fn run(a: Args) -> terrio::Result<()> {
         assign_srs: srs(&a.a_srs)?,
         assign_ullr: four(&a.a_ullr),
     };
-    super::quiet(|| translate_path_to_file(&a.input, &o, overview, &a.output, &a.out.options()?))
+    super::quiet_write(&a.output, || translate_path_to_file(&a.input, &o, overview, &a.output, &a.out.options()?))
 }
 
 #[cfg(test)]

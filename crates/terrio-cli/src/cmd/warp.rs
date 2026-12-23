@@ -246,5 +246,5 @@ pub fn run(a: Args) -> terrio::Result<()> {
             _ => eprintln!("terrio: warning: the warp option {k} is ignored"),
         }
     }
-    super::quiet(|| warp_to_path(inputs, &o, output, &a.out.options()?))
+    super::quiet_write(output, || warp_to_path(inputs, &o, output, &a.out.options()?))
 }
