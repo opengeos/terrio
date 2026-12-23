@@ -5,10 +5,10 @@
 
 //! `terrio calc`.
 
-use super::rasterout::{OutputArgs, open};
+use super::rasterout::{OutputArgs, open_lazy};
 use std::ffi::OsString;
 use terrio::Error;
-use terrio::ops::calc::{CalcExtent, CalcInput, CalcNodata, CalcOptions, calc};
+use terrio::ops::calc::{CalcBand, CalcExtent, CalcNodata, CalcOptions, calc_to_path};
 use terrio::ops::parse_data_type;
 
 #[derive(clap::Args)]
@@ -220,12 +220,21 @@ pub fn run(a: Args) -> terrio::Result<()> {
         }
         bands.push((n, b));
     }
-    let datasets = named.iter().map(|(_, p)| open(p)).collect::<terrio::Result<Vec<_>>>()?;
-    let inputs: Vec<CalcInput> = named
-        .iter()
-        .zip(&datasets)
-        .map(|((n, _), ds)| CalcInput { name: n.clone(), ds, band: bands.iter().rev().find(|(m, _)| m == n).map_or(1, |(_, b)| *b) })
-        .collect();
+    // Each file is opened once, whichever inputs name it.
+    let mut paths: Vec<&str> = Vec::new();
+    let mut sources = Vec::new();
+    let mut inputs = Vec::new();
+    for (n, p) in &named {
+        let source = match paths.iter().position(|q| q == p) {
+            Some(i) => i,
+            None => {
+                sources.push(open_lazy(p)?);
+                paths.push(p);
+                paths.len() - 1
+            }
+        };
+        inputs.push(CalcBand { name: n.clone(), source, band: bands.iter().rev().find(|(m, _)| m == n).map_or(1, |(_, b)| *b) });
+    }
     let nodata = match a.nodata.as_deref() {
         None => CalcNodata::Default,
         Some(s) if s.eq_ignore_ascii_case("none") => CalcNodata::None,
@@ -242,9 +251,7 @@ pub fn run(a: Args) -> terrio::Result<()> {
         projection_check: a.projection_check,
     };
     let _ = (a.overwrite, a.quiet);
-    let out = calc(&inputs, &o)?;
-    let sources: Vec<&str> = named.iter().map(|(_, p)| p.as_str()).collect();
-    a.out.write_from(&out, &output, &sources)
+    super::quiet(|| calc_to_path(&mut sources, &inputs, &o, &output, &a.out.options()?))
 }
 
 #[cfg(test)]

@@ -2404,6 +2404,11 @@ numbers adapt to the array's type. A repeated `--calc` gives one band each. Opti
 `--allBands NAME`, `--projectionCheck`, and the output format options. Any input pixel equal to
 its nodata value gives an output nodata pixel.
 
+The inputs are read, and a GeoTIFF or COG is written, a strip of rows at a time, so memory does not
+grow with the raster's height. The inputs are held whole when they must be aligned (`--projwin`, or
+`--extent union|intersect` with inputs of different extents) and when the output is one of them;
+outputs of other formats are gathered before they are written.
+
 ## reclassify
 
 ```sh

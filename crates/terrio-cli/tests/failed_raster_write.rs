@@ -88,12 +88,13 @@ fn terrio_on_a_small_disk(dir: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
-/// A whole GeoTIFF or COG write (`calc` gathers its output) over an existing file is staged beside
-/// it: a write that fails (the disk full) leaves that file, its `.aux.xml` and `.msk` as they were,
-/// and one that succeeds replaces them, through a symlink too.
+/// A GeoTIFF or COG written over an existing file, whole (`calc --projwin` gathers its output) or a
+/// strip at a time (`calc`), is staged beside it: a write that fails (the disk full) leaves that
+/// file, its `.aux.xml` and `.msk` as they were, and one that succeeds replaces them, through a
+/// symlink too.
 #[cfg(unix)]
 #[test]
-fn a_whole_write_over_an_existing_file_that_fails_leaves_it() {
+fn a_write_over_an_existing_file_that_fails_leaves_it() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
     let made = terrio(dir, &["create-raster", "old.tif", "--size", "40,40", "--burn", "7"]);
@@ -103,14 +104,19 @@ fn a_whole_write_over_an_existing_file_that_fails_leaves_it() {
     assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
     let old = std::fs::read(dir.join("old.tif")).unwrap();
     let aux = "<PAMDataset><Metadata><MDI key=\"note\">kept</MDI></Metadata></PAMDataset>";
-    let calc = |out: &str, format: &str| -> Vec<String> {
-        ["calc", "-A", "src.tif", "--calc", "A+1", "--type", "Float32", "--compress", "NONE", "--overwrite", "-f", format, out]
-            .map(String::from)
-            .to_vec()
+    let calc = |out: &str, format: &str, whole: bool| -> Vec<String> {
+        let mut args =
+            ["calc", "-A", "src.tif", "--calc", "A+1", "--type", "Float32", "--compress", "NONE", "--overwrite", "-f", format, out]
+                .map(String::from)
+                .to_vec();
+        if whole {
+            args.extend(["--projwin", "0", "0", "600", "-600"].map(String::from));
+        }
+        args
     };
-    for format in ["GTiff", "COG"] {
+    for (format, whole) in [("GTiff", false), ("GTiff", true), ("COG", false), ("COG", true)] {
         // What a write to a new file gives, to compare with.
-        let fresh = terrio(dir, &calc("fresh.tif", format).iter().map(String::as_str).collect::<Vec<_>>());
+        let fresh = terrio(dir, &calc("fresh.tif", format, whole).iter().map(String::as_str).collect::<Vec<_>>());
         assert!(fresh.status.success(), "{format}: {}", String::from_utf8_lossy(&fresh.stderr));
         let fresh_bytes = std::fs::read(dir.join("fresh.tif")).unwrap();
         for symlink in [false, true] {
@@ -127,8 +133,8 @@ fn a_whole_write_over_an_existing_file_that_fails_leaves_it() {
                 std::fs::write(dir.join("out.tif.msk"), b"stale").unwrap();
                 real
             };
-            let case = format!("{format}, symlink {symlink}");
-            let args = calc("out.tif", format);
+            let case = format!("{format}, whole {whole}, symlink {symlink}");
+            let args = calc("out.tif", format, whole);
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
 
             let real = prepare();
