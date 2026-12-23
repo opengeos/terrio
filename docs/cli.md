@@ -4001,8 +4001,11 @@ terrio rasterize edits.shp edited_dem.tif --background dem.tif --attribute Eleva
 terrio rasterize edits.shp adjusted_dem.tif --background dem.tif --attribute Offset --add
 ```
 
-`--like` copies only a raster's grid; `--background` copies its pixels, grid, type, metadata
-and nodata declarations. The input remains unchanged; the output is written
+`--like` copies only a raster's grid (reading only its header); `--background` copies its pixels, grid, type, metadata
+and nodata declarations. Without `--sql`, streamed vector formats are burned chunk by chunk
+without loading the whole vector dataset into memory (using stored header bounds when available
+or a streamed bounds pass when `--te` is omitted and the grid needs the layer extent). The input
+remains unchanged; the output is written
 as a whole new raster, not updated tile by tile. Background rasters are read into memory.
 Cached statistics are removed because the edits can change them.
 All bands are edited: a single burn or attribute value applies to each, or give one burn

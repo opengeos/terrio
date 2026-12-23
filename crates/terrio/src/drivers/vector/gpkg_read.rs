@@ -154,7 +154,7 @@ pub(crate) fn read_db_named(db: &Db, options: &crate::VectorOpenOptions, path: O
 }
 
 /// JSON column declarations from the optional GeoPackage schema extension.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct JsonColumns(HashMap<String, HashSet<String>>);
 
 impl JsonColumns {
