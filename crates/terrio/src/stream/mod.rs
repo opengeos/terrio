@@ -1836,15 +1836,18 @@ impl FgbSource {
         }
     }
 
-    /// The next piece of the file, of about half of `batch_bytes`, and where each of its features
+    /// The next piece of the file, of about `rows` features but no more than about half of
+    /// `batch_bytes` (and not so few that threads have little to do), and where each of its features
     /// starts: a multiple of `rows` features when it holds as many, so that the batches made of it
     /// are full. The last one when `ahead.ended` is then set, with an error if the file is cut
     /// short or an I/O error occurs after these features.
     #[cfg(feature = "parquet")]
     fn read_piece(&mut self, rows: usize) -> Result<(Vec<u8>, Vec<usize>, Option<Error>)> {
         self.start()?;
+        /// The least a piece holds, in bytes, when `batch_bytes` allows as much.
+        const LEAST: usize = 256 << 10;
         // Half of what a batch may take, as the pieces of every thread are held together.
-        let piece = self.batch_bytes.div_ceil(2).max(1);
+        let most = self.batch_bytes.div_ceil(2).max(1);
         let mut data = std::mem::take(&mut self.ahead.cut);
         let (mut starts, mut at, mut cut_short) = (Vec::new(), 0, None);
         loop {
@@ -1857,6 +1860,8 @@ impl FgbSource {
                 at = end;
                 continue;
             }
+            // What `rows` features take, by the size of those read so far.
+            let piece = at.checked_div(starts.len()).map_or(0, |size| rows.saturating_mul(size + 1)).max(LEAST).min(most);
             if self.ahead.ended || at >= piece {
                 if self.ahead.ended && cut_short.is_none() && data.len() > at {
                     let what = if size.is_none() { "feature size" } else { "feature" };

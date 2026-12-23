@@ -525,7 +525,7 @@ mod tests {
         let path = dir.path().join("t.fgb").to_string_lossy().into_owned();
         let bytes = file(&mut Random(2), FgbType::Unknown, false, false, 60_000);
         assert!(bytes.len() > 3 * crate::stream::CHUNK_BYTES / 16);
-        for batch_size in [999, 65_536] {
+        for batch_size in [7, 999, 65_536] {
             check(&path, &bytes, &ArrowWriteOptions { batch_size, ..Default::default() }, None);
         }
     }
