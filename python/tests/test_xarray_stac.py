@@ -1250,32 +1250,50 @@ def test_nothing_is_fetched_ahead_without_a_thread_or_the_room(monkeypatch):
     assert _stac._ReadAhead().start("c", 1, lambda: "file")
 
 
-def test_reads_hold_the_http_cache_to_16_mib_unless_the_environment_sets_it(monkeypatch):
+def test_tiles_shared_by_neighbouring_chunks_are_downloaded_once(tmp_path, monkeypatch):
+    import dask
+
+    for var in ("TERRIO_HTTP_CACHE_SIZE", "CPL_VSIL_CURL_CACHE_SIZE"):
+        monkeypatch.delenv(var, raising=False)
+    width, height = 12_288, 1536  # a row of tiles is 12 MiB: two do not fit in 16 MiB
+    transform = (10.0, 0.0, 500_000.0, 0.0, -10.0, 4_600_000.0)
+    pixels = np.random.default_rng(0).integers(1, 60_000, (1, height, width), dtype=np.uint16)
+    with rio.open(
+        tmp_path / "wide.tif", "w", driver="GTiff", width=width, height=height, count=1,
+        dtype="uint16", crs="EPSG:32631", transform=rio.Affine(*transform), tiled=True,
+        blockxsize=512, blockysize=512,
+    ) as dst:  # fmt: skip
+        dst.write(pixels)
+    server = Server(tmp_path)
+    terrio.clear_http_cache()
+    try:
+        item = _item("wide", "2023-07-05T00:00:00Z", lambda n, b: f"{server.url}/{n}.tif",
+                     transform, size=height)  # fmt: skip
+        item["properties"]["proj:shape"] = [height, width]
+        ds = txr.open_stac([item], ["red"], chunks={"time": 1, "y": 768, "x": 1024})
+        with dask.config.set(scheduler="sync"):
+            np.testing.assert_array_equal(ds.red.values, pixels)
+    finally:
+        server.close()
+        terrio.clear_http_cache()
+    assert server.bytes_sent() < 1.1 * pixels.nbytes
+
+
+def test_reads_request_each_run_of_tiles_serially_unless_the_caller_chose(monkeypatch):
     from terrio.rio.env import getenv
 
-    for var in (
-        "TERRIO_HTTP_MULTIRANGE",
-        "GDAL_HTTP_MULTIRANGE",
-        "TERRIO_HTTP_CACHE_SIZE",
-        "CPL_VSIL_CURL_CACHE_SIZE",
-    ):
+    for var in ("TERRIO_HTTP_MULTIRANGE", "GDAL_HTTP_MULTIRANGE"):
         monkeypatch.delenv(var, raising=False)
     with _stac._read_options():
         options = getenv()
     assert options["TERRIO_HTTP_MULTIRANGE"] == "SERIAL"
-    assert options["TERRIO_HTTP_CACHE_SIZE"] == str(16 << 20)
-    monkeypatch.setenv("CPL_VSIL_CURL_CACHE_SIZE", "1000")
-    with _stac._read_options():
-        options = getenv()
-    assert "TERRIO_HTTP_CACHE_SIZE" not in options and options["TERRIO_HTTP_MULTIRANGE"] == "SERIAL"
-    monkeypatch.delenv("CPL_VSIL_CURL_CACHE_SIZE")
+    assert "TERRIO_HTTP_CACHE_SIZE" not in options
     from terrio.rio.env import Env
 
     with Env(TERRIO_HTTP_MULTIRANGE="PARALLEL"), Env(AWS_NO_SIGN_REQUEST="YES"):
         with _stac._read_options():
             options = getenv()
     assert "TERRIO_HTTP_MULTIRANGE" not in options  # the caller's stays in force in its thread
-    assert options["TERRIO_HTTP_CACHE_SIZE"] == str(16 << 20)
 
 
 def test_an_empty_asset_list_is_an_error(items):
