@@ -80,7 +80,7 @@ struct Header<'a> {
 fn header(data: &[u8]) -> Option<Header<'_>> {
     let (tag, rest) = data.split_first_chunk::<10>()?;
     let bits = u32::from_le_bytes([tag[0], tag[1], tag[2], 0]);
-    if bits & 1 != 0 || tag[3..6] != [0x9d, 0x01, 0x2a] {
+    if bits & 1 != 0 || (bits >> 1) & 7 > 3 || (bits >> 4) & 1 == 0 || tag[3..6] != [0x9d, 0x01, 0x2a] {
         return None;
     }
     let size = |i: usize| usize::from(u16::from_le_bytes([tag[i], tag[i + 1]]) & 0x3fff);
@@ -167,6 +167,9 @@ fn header(data: &[u8]) -> Option<Header<'_>> {
         }
     }
     let skip = b.flag().then(|| b.literal(8));
+    if b.overrun() {
+        return None;
+    }
     Some(Header { width, height, first: b, partitions, segment_tree, steps, simple_filter, limits, probs, skip })
 }
 
@@ -434,10 +437,10 @@ fn decode_frame<const S: usize>(data: &[u8], width: usize, height: usize, out: &
             let context = &mut contexts[column];
             let m = macroblock(&mut h, context, &mut left);
             let coded = if m.skipped {
-                // The context of luma's first coefficients is kept when there are none.
-                let kept = if m.luma == SUBBLOCKS { 8 } else { 9 };
-                context.coded[..kept].fill(0);
-                left.coded[..kept].fill(0);
+                // Subblock prediction has no Y2 block, so keep its context (index 8) when clearing.
+                let cleared = if m.luma == SUBBLOCKS { 8 } else { 9 };
+                context.coded[..cleared].fill(0);
+                left.coded[..cleared].fill(0);
                 residual.clear();
                 false
             } else {

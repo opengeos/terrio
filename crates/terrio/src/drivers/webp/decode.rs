@@ -1,17 +1,17 @@
 //! Decoding of a WebP image's pixels: lossy images without alpha with Terrio's own decoder
 //! ([`frame`]) on x86-64, for its speed, and the others with `image-webp`.
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod bits;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod color;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod filter;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod frame;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod predict;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod sse2;
 
 use std::io::{BufRead, Seek};
@@ -29,13 +29,13 @@ pub(crate) fn read_image<R: BufRead + Seek>(bytes: &[u8], decoder: &mut WebPDeco
 
 /// Whether [`opaque`] may take a file, by its headers.
 pub(crate) fn may_be_opaque(bytes: &[u8]) -> bool {
-    cfg!(target_arch = "x86_64") && lossy_frame(bytes).is_some()
+    cfg!(all(target_arch = "x86_64", target_feature = "sse2")) && lossy_frame(bytes).is_some()
 }
 
 /// Fills `out` with the pixels of `bytes`, of `S` samples each (opaque alpha is the fourth), when
 /// the fast decoder takes them; false, with `out` left in any state, when it does not.
 pub(crate) fn opaque<const S: usize>(bytes: &[u8], decoder: &WebPDecoder<impl BufRead + Seek>, out: &mut [u8]) -> bool {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if let Some(data) = lossy_frame(bytes) {
         let (width, height) = decoder.dimensions();
         return frame::decode::<S>(data, width as usize, height as usize, out);
@@ -114,7 +114,49 @@ mod tests {
     fn lossy_images_decode_as_image_webp_does() {
         for seed in 0..40 {
             let (file, width, height) = lossy(seed);
-            assert_eq!(check(&file), cfg!(target_arch = "x86_64"), "{width}x{height}");
+            assert_eq!(check(&file), cfg!(all(target_arch = "x86_64", target_feature = "sse2")), "{width}x{height}");
+        }
+    }
+
+    #[test]
+    fn edge_dimensions_decode_as_image_webp_does() {
+        for (i, &(width, height)) in [(1, 1), (1, 17), (17, 1), (15, 15), (16, 16), (17, 17), (31, 33)].iter().enumerate() {
+            let rgba = picture(width, height, i as u32 + 100).as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect();
+            let file = super::super::vp8::encode(&webp_rust::ImageBuffer { width, height, rgba }, 75.0).unwrap();
+            assert_eq!(check(&file), cfg!(all(target_arch = "x86_64", target_feature = "sse2")), "{width}x{height}");
+        }
+    }
+
+    #[test]
+    fn non_displayable_and_high_profile_headers_fall_back() {
+        let (base, ..) = lossy(5);
+        // Clear show_frame (bit 4 of the VP8 frame tag at offset 20).
+        let mut hidden = base.clone();
+        hidden[20] &= !(1 << 4);
+        assert!(!check(&hidden));
+
+        // Set profile/version (bits 1..=3) above 3.
+        for version in 4..=7u8 {
+            let mut bad_profile = base.clone();
+            bad_profile[20] = (bad_profile[20] & !0b1110) | (version << 1);
+            assert!(!check(&bad_profile), "version {version}");
+        }
+    }
+
+    /// Mutating bytes in the 10-byte VP8 frame tag (offsets 20..30) never produces pixels that
+    /// differ from `image-webp`.
+    #[test]
+    fn damaged_frame_tags_decode_as_image_webp_does_or_are_refused() {
+        let (base, ..) = lossy(3);
+        let mut state = 19u32;
+        let mut random = |n: usize| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 8) as usize % n
+        };
+        for _ in 0..200 {
+            let mut file = base.clone();
+            file[20 + random(10)] = random(256) as u8;
+            let _ = check(&file);
         }
     }
 
@@ -146,7 +188,7 @@ mod tests {
                 decoded += usize::from(check(&file));
             }
         }
-        assert!(decoded > 500 || cfg!(not(target_arch = "x86_64")), "{decoded}");
+        assert!(decoded > 500 || !cfg!(all(target_arch = "x86_64", target_feature = "sse2")), "{decoded}");
     }
 
     #[test]
