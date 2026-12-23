@@ -101,7 +101,11 @@ tr_clip <- function(x, y, mask = FALSE, all_touched = FALSE, snap = c("out", "in
 #'   'wk' vector, WKT/GeoJSON string) outside of which pixels become nodata, as
 #'   `gdalwarp -cutline` does. A raster with no nodata value keeps `0` there.
 #' @param crop_to_cutline Logical; crop the output extent to the cutline, as
-#'   `gdalwarp -crop_to_cutline` does. Needs `cutline`.
+#'   `gdalwarp -crop_to_cutline` does. Needs `cutline`. With
+#'   `cutline_all_touched = TRUE`, for a source neither reprojected nor rotated,
+#'   the extent grows to the source's pixel edges, also with `res` (where
+#'   `gdalwarp` takes multiples of `res`; add `target_aligned_pixels = TRUE` for
+#'   those).
 #' @param cutline_all_touched Logical; include every pixel touched by the
 #'   cutline polygon, as `gdalwarp -wo CUTLINE_ALL_TOUCHED=TRUE`.
 #' @param src_nodata,dst_nodata Source and output nodata: a number (one per

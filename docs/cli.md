@@ -1247,6 +1247,10 @@ transformations exact (`--et 0`) and samples every edge point, and a GeoTIFF out
 where the source's footprint falls. `--wo SOURCE_EXTRA=n`, `--wo SAMPLE_STEPS=ALL` and
 `--wo SKIP_NOSOURCE=NO` set those warp options, and `--wo CUTLINE_ALL_TOUCHED=YES` keeps
 every pixel a `--cutline` touches (other warp options are ignored, with a warning).
+With `--crop-to-cutline` too, the output of a source neither reprojected nor rotated grows to the
+source's pixel edges. With `--tr` it still starts from them, where `gdalwarp` starts from multiples of the
+resolution and can miss touched pixels; `--tap` gives its grid. The other sources take those multiples
+with `--tr`.
 On ICEYE images with a Copernicus DEM, the output grids and pixels follow `gdalwarp`.
 `--overview` (`--ovr`) selects `AUTO` (the default),
 `AUTO-n` (n levels finer), `NONE` (full resolution), or a stored level numbered from 0.

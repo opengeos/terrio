@@ -71,7 +71,11 @@ used.}
 \code{gdalwarp -cutline} does. A raster with no nodata value keeps \code{0} there.}
 
 \item{crop_to_cutline}{Logical; crop the output extent to the cutline, as
-\code{gdalwarp -crop_to_cutline} does. Needs \code{cutline}.}
+\code{gdalwarp -crop_to_cutline} does. Needs \code{cutline}. With
+\code{cutline_all_touched = TRUE}, for a source neither reprojected nor rotated,
+the extent grows to the source's pixel edges, also with \code{res} (where
+\code{gdalwarp} takes multiples of \code{res}; add \code{target_aligned_pixels = TRUE} for
+those).}
 
 \item{cutline_all_touched}{Logical; include every pixel touched by the
 cutline polygon, as \verb{gdalwarp -wo CUTLINE_ALL_TOUCHED=TRUE}.}

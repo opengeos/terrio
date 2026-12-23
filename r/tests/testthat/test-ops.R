@@ -580,6 +580,15 @@ test_that("tr_warp(cutline_all_touched = TRUE) and tr_clip(mask = TRUE, all_touc
   c_all <- tr_clip(r, poly, mask = TRUE, all_touched = TRUE)
   expect_gt(sum(tr_read(w_all) != -99, na.rm = TRUE), sum(tr_read(w_def) != -99, na.rm = TRUE))
   expect_identical(dim(c_all), dim(w_all))
+
+  # gdalwarp -crop_to_cutline -wo CUTLINE_ALL_TOUCHED=YES (GDAL 3.13.3): 4 columns by 3 rows from
+  # (0, 3) with 10 valid pixels; the grid is 2 columns by 1 row without the warp option.
+  tri <- tr_vector("POLYGON ((0.6 0.6, 3.4 0.7, 1.7 2.6, 0.6 0.6))", crs = "EPSG:4326")
+  t_all <- tr_warp(r, cutline = tri, crop_to_cutline = TRUE, cutline_all_touched = TRUE, dst_nodata = -99)
+  expect_equal(dim(t_all)[1:2], c(3, 4))
+  expect_equal(sum(tr_read(t_all) != -99, na.rm = TRUE), 10)
+  expect_equal(unname(tr_bounds(t_all)[c("xmin", "ymax")]), c(0, 3))
+  expect_identical(tr_bounds(tr_clip(r, tri, mask = TRUE, all_touched = TRUE)), tr_bounds(t_all))
 })
 
 test_that("tr_dem rejects color-relief flags for other products and treats NA as unset", {
