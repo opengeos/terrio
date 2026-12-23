@@ -63,13 +63,13 @@ impl Contiguous {
         if header.messages.iter().any(|m| matches!(m, HdfMessage::ExternalFiles(_))) {
             return None;
         }
-        let (address, size) = header.messages.iter().find_map(|m| match m {
-            HdfMessage::DataLayout(l) => match l.layout {
-                DataLayout::Contiguous { address, size } => Some((address, size)),
-                _ => None,
-            },
+        let &DataLayout::Contiguous { address, size } = header.messages.iter().rev().find_map(|m| match m {
+            HdfMessage::DataLayout(l) => Some(&l.layout),
             _ => None,
-        })?;
+        })?
+        else {
+            return None;
+        };
         let superblock = f.superblock();
         if size != len as u64 || Cursor::is_undefined_offset(address, superblock.offset_size) {
             return None;
@@ -84,20 +84,36 @@ impl Contiguous {
     /// band after band. `out` holds as many values as the window and the bands.
     pub(super) fn read<T: bytemuck::Pod + Send>(
         &self,
-        (cols, rows): (usize, usize),
+        dims: (usize, usize),
         w: Window,
         bands: &[usize],
         out: &mut [T],
         cancel: Option<&Cancellation>,
     ) -> Result<()> {
+        self.read_with(dims, w, bands, out, cancel, |buf, offset| read_exact_at(&self.file, buf, offset))
+    }
+
+    fn read_with<T: bytemuck::Pod + Send>(
+        &self,
+        (cols, rows): (usize, usize),
+        w: Window,
+        bands: &[usize],
+        out: &mut [T],
+        cancel: Option<&Cancellation>,
+        read_at: impl Fn(&mut [u8], u64) -> std::io::Result<()> + Sync,
+    ) -> Result<()> {
         /// The least a thread reads at a time, in bytes.
         const PART: usize = 1 << 20;
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         let row_bytes = w.width * size_of::<T>();
         if row_bytes == 0 || out.is_empty() {
             return Ok(());
         }
         let failed: Mutex<Option<Error>> = Mutex::new(None);
-        let part_rows = crate::par::chunk_len(w.height * bands.len(), PART.div_ceil(row_bytes));
+        let total_rows = w.height * bands.len();
+        let part_rows = crate::par::chunk_len(total_rows, PART.div_ceil(row_bytes)).min(total_rows);
         crate::par::chunks_mut_coarse(out, part_rows * w.width, |part, out| {
             let mut read = || -> Result<()> {
                 if let Some(c) = cancel {
@@ -111,7 +127,7 @@ impl Contiguous {
                     let run = if w.width == cols { (w.height - y).min(out.len() / row_bytes) } else { 1 };
                     let first = (band * rows + w.y + y) * cols + w.x;
                     let (head, rest) = std::mem::take(&mut out).split_at_mut(run * row_bytes);
-                    read_exact_at(&self.file, head, self.offset + (first * size_of::<T>()) as u64)?;
+                    read_at(head, self.offset + (first * size_of::<T>()) as u64)?;
                     (out, row) = (rest, row + run);
                 }
                 Ok(())
@@ -120,7 +136,13 @@ impl Contiguous {
                 failed.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(e);
             }
         });
-        failed.into_inner().unwrap_or_else(|e| e.into_inner()).map_or(Ok(()), Err)
+        if let Some(err) = failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            return Err(err);
+        }
+        if let Some(c) = cancel {
+            c.check()?;
+        }
+        Ok(())
     }
 }
 
@@ -140,4 +162,46 @@ fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::R
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CancelToken;
+
+    fn sample_contiguous() -> (tempfile::TempDir, Contiguous) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("contiguous.bin");
+        let bytes: Vec<u8> = (0..16u32).flat_map(|v| (v as f32).to_le_bytes()).collect();
+        std::fs::write(&path, bytes).unwrap();
+        let file = Arc::new(File::open(&path).unwrap());
+        (dir, Contiguous { file, offset: 0 })
+    }
+
+    #[test]
+    fn cancellation_during_final_read_returns_cancelled() {
+        let (_dir, contiguous) = sample_contiguous();
+        let token = CancelToken::new();
+        let cancel = Cancellation::from_token(token.clone());
+        let mut out = vec![0f32; 16];
+        let result = contiguous.read_with((4, 4), Window::full(4, 4), &[1], &mut out, Some(&cancel), |buf, offset| {
+            read_exact_at(&contiguous.file, buf, offset)?;
+            token.cancel();
+            Ok(())
+        });
+        assert!(matches!(result, Err(Error::Cancelled)), "expected Error::Cancelled, got {result:?}");
+    }
+
+    #[test]
+    fn io_error_precedes_post_read_cancellation() {
+        let (_dir, contiguous) = sample_contiguous();
+        let token = CancelToken::new();
+        let cancel = Cancellation::from_token(token.clone());
+        let mut out = vec![0f32; 16];
+        let result = contiguous.read_with((4, 4), Window::full(4, 4), &[1], &mut out, Some(&cancel), |_, _| {
+            token.cancel();
+            Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated"))
+        });
+        assert!(matches!(result, Err(Error::Io(_))), "expected Error::Io, got {result:?}");
+    }
 }
