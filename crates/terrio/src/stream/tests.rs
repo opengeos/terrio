@@ -29,6 +29,17 @@ fn failed_shapefile_conversion_removes_only_normalized_components() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn failed_stream_conversion_does_not_unlink_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let link = dir.path().join("stdout.geojson");
+    std::os::unix::fs::symlink("/dev/null", &link).unwrap();
+    let result = remove_on_error(link.to_str().unwrap(), VectorDriver::GeoJSON, Err(Error::InvalidData("broken pipe".into())));
+    assert!(result.is_err());
+    assert!(std::fs::symlink_metadata(&link).is_ok(), "symlink must not be unlinked on write failure");
+}
+
 #[test]
 fn abandoned_flatgeobuf_stream_keeps_the_previous_destination() {
     // `convert` drops the writer without finishing it when reading or writing fails.

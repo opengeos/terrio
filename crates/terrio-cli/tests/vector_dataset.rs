@@ -66,6 +66,29 @@ fn concat_partition_and_points() {
     assert!(fails(&["make-point", "a.geojson", "bad.gpkg", "--x", "state", "--y", "lat"], d).contains("invalid value"));
 }
 
+/// A file, or standard output, gets the same merged layer, including when a later input widens an
+/// integer field past 32 bits.
+#[cfg(unix)]
+#[test]
+fn concat_writes_to_standard_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::write(d.join("a.geojson"), PLACES).unwrap();
+    ok(&["concat", "a.geojson", "a.geojson", "merged.geojson"], d);
+    let out = run(&["concat", "a.geojson", "a.geojson", "/dev/stdout", "-f", "GeoJSON"], d);
+    assert!(out.status.success());
+    assert!(!out.stdout.is_empty() && out.stdout == std::fs::read(d.join("merged.geojson")).unwrap());
+
+    let wide = r#"{"type":"FeatureCollection","features":[
+{"type":"Feature","properties":{"state":"CA","n":1,"lon":"-122.4","lat":37.7},"geometry":{"type":"Point","coordinates":[3,3]}},
+{"type":"Feature","properties":{"state":"WA","n":5000000000,"lon":"-122.3","lat":47.6},"geometry":{"type":"Point","coordinates":[4,4]}}]}"#;
+    std::fs::write(d.join("wide.geojson"), wide).unwrap();
+    ok(&["concat", "--mode", "single", "a.geojson", "wide.geojson", "merged_wide.geojson"], d);
+    let out = run(&["concat", "--mode", "single", "a.geojson", "wide.geojson", "/dev/stdout", "-f", "GeoJSON"], d);
+    assert!(out.status.success());
+    assert!(!out.stdout.is_empty() && out.stdout == std::fs::read(d.join("merged_wide.geojson")).unwrap());
+}
+
 /// The commands that work feature by feature write to standard output what they write to a file.
 #[cfg(unix)]
 #[test]
