@@ -193,7 +193,11 @@ mod native {
     pub(super) fn pool_threads() -> usize {
         match started() {
             Some(pool) => pool.current_num_threads(),
-            None => settled_threads(FORKS.load(Ordering::Acquire)),
+            None => {
+                #[cfg(unix)]
+                register();
+                settled_threads(FORKS.load(Ordering::Acquire))
+            }
         }
     }
 
@@ -1703,6 +1707,19 @@ pub(crate) fn alone(secs: u64, scenario: impl FnOnce() -> bool) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pool_threads_registers_fork_handler_before_caching_default() {
+        alone(30, || {
+            assert!(native::started().is_none());
+            assert!(pool_threads() >= 1);
+            let before = fork_generation();
+            let exit = in_child(15, || fork_generation() > before);
+            assert_eq!(exit, Some(0));
+            true
+        });
+    }
+
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn the_default_thread_count_follows_rayons_rules() {

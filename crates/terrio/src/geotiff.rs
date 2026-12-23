@@ -4045,55 +4045,64 @@ mod tests {
 
     /// Decode workers open their decoders under the options the calling thread set for itself
     /// (a credentialed STAC asset's consent read over HTTP among them), as `par::map_waiting`'s
-    /// threads do. Workers are reserved from a budget shared with tests running alongside, so
-    /// the read is retried until one gets them.
+    /// threads do.
     #[cfg(threads)]
     #[test]
     fn decode_workers_open_under_the_callers_thread_options() {
-        use std::sync::Mutex;
-        let key = "TERRIO_TEST_DECODE_WORKER_OPTION";
-        let seen: std::sync::Arc<Mutex<Vec<Option<String>>>> = std::sync::Arc::new(Mutex::new(Vec::new()));
-        // Records the option as a worker sees it, then opens nothing: the chunks are left to
-        // the caller.
-        let seen_clone = seen.clone();
-        let reopen: Reopen<std::io::Cursor<Vec<u8>>> =
-            std::sync::Arc::new(move || -> crate::Result<tiff::decoder::Decoder<std::io::Cursor<Vec<u8>>>> {
-                seen_clone.lock().unwrap().push(crate::config::get(key));
-                Err(crate::Error::InvalidData("not opened".into()))
-            });
-        let err: std::sync::Arc<dyn Fn(tiff::TiffError) -> crate::Error + Send + Sync> =
-            std::sync::Arc::new(|e: tiff::TiffError| crate::Error::InvalidData(e.to_string()));
-        // Up to 10 s: a loaded runner's tests can hold the budget for a while.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let decoded = crate::config::with_options(&[(key, "YES")], || {
-                let mut here = |_| panic!("the caller decodes for a lone reader");
-                decode_in_threads(
-                    reopen.clone(),
-                    None,
-                    0,
-                    0,
-                    &[0, 1, 2, 3],
-                    None,
-                    usize::MAX,
-                    err.clone(),
-                    None,
-                    &mut here,
-                    &mut |_| Ok(()),
-                )
-                .unwrap()
-            });
-            assert_eq!(decoded, 0, "no worker opened a decoder");
-            if !seen.lock().unwrap().is_empty() || crate::par::threads() < 2 || std::time::Instant::now() > deadline {
-                break;
+        let run = || {
+            use std::sync::Mutex;
+            let key = "TERRIO_TEST_DECODE_WORKER_OPTION";
+            let seen: std::sync::Arc<Mutex<Vec<Option<String>>>> = std::sync::Arc::new(Mutex::new(Vec::new()));
+            // Records the option as a worker sees it, then opens nothing: the chunks are left to
+            // the caller.
+            let seen_clone = seen.clone();
+            let reopen: Reopen<std::io::Cursor<Vec<u8>>> =
+                std::sync::Arc::new(move || -> crate::Result<tiff::decoder::Decoder<std::io::Cursor<Vec<u8>>>> {
+                    seen_clone.lock().unwrap().push(crate::config::get(key));
+                    Err(crate::Error::InvalidData("not opened".into()))
+                });
+            let err: std::sync::Arc<dyn Fn(tiff::TiffError) -> crate::Error + Send + Sync> =
+                std::sync::Arc::new(|e: tiff::TiffError| crate::Error::InvalidData(e.to_string()));
+            // Up to 10 s: a loaded runner's tests can hold the budget for a while.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let decoded = crate::config::with_options(&[(key, "YES")], || {
+                    let mut here = |_| panic!("the caller decodes for a lone reader");
+                    decode_in_threads(
+                        reopen.clone(),
+                        None,
+                        0,
+                        0,
+                        &[0, 1, 2, 3],
+                        None,
+                        usize::MAX,
+                        err.clone(),
+                        None,
+                        &mut here,
+                        &mut |_| Ok(()),
+                    )
+                    .unwrap()
+                });
+                assert_eq!(decoded, 0, "no worker opened a decoder");
+                if !seen.lock().unwrap().is_empty() || crate::par::threads() < 2 || std::time::Instant::now() > deadline {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        let seen = seen.lock().unwrap().clone();
-        if crate::par::threads() > 1 {
-            assert!(!seen.is_empty(), "no read got decode workers");
-        }
-        assert!(seen.iter().all(|v| v.as_deref() == Some("YES")), "a worker lost the caller's options: {seen:?}");
+            let seen = seen.lock().unwrap().clone();
+            if crate::par::threads() > 1 {
+                assert!(!seen.is_empty(), "no read got decode workers");
+            }
+            assert!(seen.iter().all(|v| v.as_deref() == Some("YES")), "a worker lost the caller's options: {seen:?}");
+        };
+        // Isolate from concurrent tests that increment `ACTIVE_DECODE_READERS`.
+        #[cfg(not(target_family = "wasm"))]
+        crate::par::alone(30, || {
+            run();
+            true
+        });
+        #[cfg(target_family = "wasm")]
+        run();
     }
 
     #[test]
