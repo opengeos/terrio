@@ -206,7 +206,7 @@ pub fn dissolve(a: DissolveArgs) -> Result<()> {
 }
 
 pub fn validity(a: GeometryArgs) -> Result<()> {
-    a.output.write(a.input.open()?.iter().map(terrio::ops::topology::validity).collect())
+    super::vector_geom::run_op(&a.input, &a.output, terrio::ops::vector_geom::GeometryOp::Validity)
 }
 
 pub fn make_valid(a: GeometryArgs) -> Result<()> {
