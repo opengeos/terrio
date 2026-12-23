@@ -441,9 +441,10 @@ fn calc_with(inputs: &[CalcInput], o: &CalcOptions, compiled: bool) -> Result<Ra
 
 /// Evaluates expressions over bands of rasters, as [`calc`], and writes the result to `path`.
 ///
-/// The sources are read, and a GeoTIFF or COG is written, a strip of rows at a time: neither is
-/// held whole (other formats are gathered, then written whole). The values are those of [`calc`].
-/// The sources are read whole when they must be aligned (inputs of different extents with
+/// GeoTIFF sources are read, and a GeoTIFF or COG is written, a strip of rows at a time: neither is
+/// held whole (outputs of other formats are gathered, then written whole). The values are those of
+/// [`calc`]. The sources are read whole when one is of another format (a window of a VRT that
+/// resamples can differ from the whole), when they must be aligned (inputs of different extents with
 /// [`CalcExtent::Union`] or [`CalcExtent::Intersect`], or a [`CalcOptions::projwin`]) and when
 /// `path` is one of their files.
 ///
@@ -495,7 +496,8 @@ fn calc_in_strips(
     let mut whole = plan.align.is_some();
     for s in sources.iter() {
         s.keep_source_mask(&mut options, path);
-        whole = whole || super::strips::overwrites(path, &s.input_paths()?);
+        // A window of another driver's raster can differ from the whole (a VRT that resamples).
+        whole = whole || !s.windows_are_whole_slices() || super::strips::overwrites(path, &s.input_paths()?);
     }
     if whole {
         let read = sources.iter_mut().map(LazyRaster::read).collect::<Result<Vec<_>>>()?;
@@ -1192,6 +1194,29 @@ mod tests {
         ] {
             check_strips(dir.path(), &["two.tif", "one.tif"], &inputs, &o, Some(2), "tif");
         }
+    }
+
+    /// A VRT that strongly downsamples is read whole: a window of it pads its read by a fixed margin,
+    /// which the reduction exceeds, so strips of it would lose kernel taps.
+    #[test]
+    fn a_downsampling_vrt_gives_the_whole_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut values = vec![0.0; 40];
+        values[6] = 100.0;
+        let a = ds(values, 1, 40, DataType::F32, None, 0.0);
+        crate::write_raster_dataset(&a, dir.path().join("a.tif").to_str().unwrap(), &Default::default()).unwrap();
+        // Two columns: the strips of a single one are of 32,768 rows.
+        let vrt = r#"<VRTDataset rasterXSize="2" rasterYSize="4"><GeoTransform>0, 0.5, 0, 40, 0, -10</GeoTransform>
+            <VRTRasterBand dataType="Float32" band="1"><SimpleSource resampling="bilinear">
+            <SourceFilename relativeToVRT="1">a.tif</SourceFilename><SourceBand>1</SourceBand>
+            <SrcRect xOff="0" yOff="0" xSize="1" ySize="40"/><DstRect xOff="0" yOff="0" xSize="2" ySize="4"/>
+            </SimpleSource></VRTRasterBand></VRTDataset>"#;
+        std::fs::write(dir.path().join("a.vrt"), vrt).unwrap();
+        // Row 1's kernel reaches source row 6, ten source rows per VRT row.
+        let whole = crate::open_raster(dir.path().join("a.vrt").to_str().unwrap()).unwrap();
+        assert!(whole.raster.get(0, 1, 0) > 0.0);
+        let o = CalcOptions { calc: vec!["A * 2".into()], ..Default::default() };
+        check_strips(dir.path(), &["a.vrt"], &[band("A", 0, 1)], &o, Some(1), "tif");
     }
 
     /// A raster one column wide can end with a chunk of one pixel, which the interpreter takes for a
