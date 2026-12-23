@@ -23,7 +23,7 @@
 //! lists.
 
 use crate::crs::SpatialRef;
-use crate::vector::{FieldDef, FieldType, FieldValue, GeometryType, Layer};
+use crate::vector::{Feature, FieldDef, FieldType, FieldValue, GeometryType, Layer, Schema};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 
@@ -261,6 +261,19 @@ pub fn ogr_type(layer: &Layer, i: usize) -> OgrType {
     }
 }
 
+/// The types [`ogr_type`] gives the fields of the layer a reader streams, but for the integers past
+/// 32 bits only its features tell ([`has_past_int32`]).
+pub(crate) fn reader_types(r: &crate::stream::FeatureReader) -> Vec<OgrType> {
+    let wide = OgrType::new(OgrFieldType::Integer64);
+    (0..r.layer().schema.len()).map(|i| if r.ogr_type(i) == wide { wide } else { ogr_type(r.layer(), i) }).collect()
+}
+
+/// Whether one of `fields` holds an integer past 32 bits.
+pub(crate) fn has_past_int32(features: &[Feature], fields: &[usize]) -> bool {
+    let wide = |f: &Feature, i: usize| f.attributes.get(i).and_then(FieldValue::as_i64).is_some_and(|v| i32::try_from(v).is_err());
+    features.iter().any(|f| fields.iter().any(|&i| wide(f, i)))
+}
+
 /// A terrio field definition of an OGR type: `Integer64` fields declare a width of at least
 /// [`INTEGER64_WIDTH`] when they have none (so that writers keep them 64-bit), and `Integer`
 /// fields at most 9 (so that they stay 32-bit). List types have no field of their own: they
@@ -282,7 +295,7 @@ pub fn field_def(name: &str, t: OgrType, width: usize, precision: usize) -> Fiel
 // ------------------------------------------------------------------------------------------------
 
 /// Counts of the conversions that lost information, reported as warnings once per field.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Lossy {
     partial: usize,
     lossy: usize,
@@ -672,78 +685,196 @@ pub enum FieldSelector {
 /// blob to a number, a date to a blob) are left out, with a warning. Lossy conversions are
 /// reported as warnings. List types are refused.
 pub fn set_field_type(layer: &Layer, selector: &FieldSelector, to: OgrType) -> Result<Layer> {
-    if to.field_type.is_list() {
-        return Err(Error::Unsupported(format!("field type '{to}': list types are not supported")));
-    }
-    let fields = layer.schema.fields();
-    let targets: Vec<usize> = match selector {
-        FieldSelector::Name(name) => {
-            let i = layer
-                .schema
-                .field_index(name)
-                .or_else(|| fields.iter().position(|f| f.name.eq_ignore_ascii_case(name)))
-                .ok_or_else(|| Error::InvalidArgument(format!("cannot find field '{name}' in layer '{}'", layer.name)))?;
-            vec![i]
-        }
-        FieldSelector::Type(t) => (0..fields.len()).filter(|&i| ogr_type(layer, i) == *t).collect(),
-    };
-    if targets.is_empty() {
-        return Ok(layer.clone());
-    }
-    let from: Vec<OgrType> = targets.iter().map(|&i| ogr_type(layer, i)).collect();
+    let types: Vec<OgrType> = (0..layer.schema.len()).map(|i| ogr_type(layer, i)).collect();
+    let mut change = FieldTypeChange::new(layer, &types, selector, to)?;
     let mut out = layer.clone();
-    out.schema = crate::vector::Schema::new();
-    for (i, f) in fields.iter().enumerate() {
-        if targets.contains(&i) {
-            let mut def = field_def(&f.name, to, f.width, f.precision);
-            def.nullable = f.nullable;
-            out.schema.add_field(def);
-        } else {
-            out.schema.add_field(f.clone());
-        }
+    if change.targets.is_empty() {
+        return Ok(out);
     }
-    let mut lossy: Vec<Lossy> = targets.iter().map(|_| Lossy::default()).collect();
-    let mut kept = Vec::with_capacity(layer.len());
-    'features: for feature in &layer.features {
-        let mut f = feature.clone();
-        for (k, &i) in targets.iter().enumerate() {
-            let Some(v) = feature.attributes.get(i) else { continue };
-            match convert(v, &fields[i], from[k], to, &mut lossy[k]) {
-                Ok(nv) => f.attributes[i] = nv,
-                Err(()) => {
-                    lossy[k].dropped += 1;
-                    continue 'features;
-                }
+    out.schema = change.schema();
+    change.apply(&mut out.features);
+    out.extent = None;
+    change.warn();
+    Ok(out)
+}
+
+/// A change of the type of fields of a layer, its features given in one or several parts.
+#[derive(Clone)]
+struct FieldTypeChange {
+    layer: String,
+    fields: Vec<FieldDef>,
+    /// The fields to change, and their types.
+    targets: Vec<(usize, OgrType)>,
+    to: OgrType,
+    /// What was lost so far, per target.
+    lossy: Vec<Lossy>,
+}
+
+impl FieldTypeChange {
+    /// The change of the fields of `layer` that `selector` tells, `types` being those of its fields.
+    fn new(layer: &Layer, types: &[OgrType], selector: &FieldSelector, to: OgrType) -> Result<Self> {
+        if to.field_type.is_list() {
+            return Err(Error::Unsupported(format!("field type '{to}': list types are not supported")));
+        }
+        let fields = layer.schema.fields().to_vec();
+        let targets: Vec<(usize, OgrType)> = match selector {
+            FieldSelector::Name(name) => {
+                let i = layer
+                    .schema
+                    .field_index(name)
+                    .or_else(|| fields.iter().position(|f| f.name.eq_ignore_ascii_case(name)))
+                    .ok_or_else(|| Error::InvalidArgument(format!("cannot find field '{name}' in layer '{}'", layer.name)))?;
+                vec![(i, types[i])]
+            }
+            FieldSelector::Type(t) => types.iter().copied().enumerate().filter(|(_, from)| from == t).collect(),
+        };
+        Ok(Self { layer: layer.name.clone(), fields, lossy: vec![Lossy::default(); targets.len()], targets, to })
+    }
+
+    /// The fields once changed.
+    fn schema(&self) -> Schema {
+        let mut schema = Schema::new();
+        for (i, f) in self.fields.iter().enumerate() {
+            if self.targets.iter().any(|t| t.0 == i) {
+                let mut def = field_def(&f.name, self.to, f.width, f.precision);
+                def.nullable = f.nullable;
+                schema.add_field(def);
+            } else {
+                schema.add_field(f.clone());
             }
         }
-        kept.push(f);
+        schema
     }
-    out.features = kept;
-    out.extent = None;
-    for (k, &i) in targets.iter().enumerate() {
-        let l = &lossy[k];
-        let name = &fields[i].name;
-        let lname = &layer.name;
-        if l.dropped > 0 {
-            crate::warnings::warn(format!(
-                "{lname}.{name}: {} feature(s) left out, their {} values cannot be converted to {to}",
-                l.dropped, from[k]
-            ));
-        }
-        if l.partial > 0 {
-            crate::warnings::warn(format!("{lname}.{name}: {} value(s) parsed incompletely to {to}", l.partial));
-        }
-        if l.lossy > 0 {
-            crate::warnings::warn(format!("{lname}.{name}: lossy conversion of {} real value(s) to {to}", l.lossy));
-        }
-        if l.overflow > 0 {
-            crate::warnings::warn(format!("{lname}.{name}: integer overflow of {} value(s) set as 32-bit integers", l.overflow));
-        }
-        if l.boolean > 0 {
-            crate::warnings::warn(format!("{lname}.{name}: {} value(s) other than 0 or 1 taken as booleans", l.boolean));
+
+    /// Converts the values of some features, leaving out those GDAL cannot convert.
+    fn apply(&mut self, features: &mut Vec<Feature>) {
+        features.retain_mut(|f| {
+            for (&(i, from), lossy) in self.targets.iter().zip(&mut self.lossy) {
+                let Some(v) = f.attributes.get_mut(i) else { continue };
+                match convert(v, &self.fields[i], from, self.to, lossy) {
+                    Ok(converted) => *v = converted,
+                    Err(()) => {
+                        lossy.dropped += 1;
+                        return false;
+                    }
+                }
+            }
+            true
+        });
+    }
+
+    /// Warns of what was lost, once per field.
+    fn warn(&self) {
+        let (to, lname) = (self.to, &self.layer);
+        for (&(i, from), l) in self.targets.iter().zip(&self.lossy) {
+            let name = &self.fields[i].name;
+            if l.dropped > 0 {
+                crate::warnings::warn(format!(
+                    "{lname}.{name}: {} feature(s) left out, their {from} values cannot be converted to {to}",
+                    l.dropped
+                ));
+            }
+            if l.partial > 0 {
+                crate::warnings::warn(format!("{lname}.{name}: {} value(s) parsed incompletely to {to}", l.partial));
+            }
+            if l.lossy > 0 {
+                crate::warnings::warn(format!("{lname}.{name}: lossy conversion of {} real value(s) to {to}", l.lossy));
+            }
+            if l.overflow > 0 {
+                crate::warnings::warn(format!("{lname}.{name}: integer overflow of {} value(s) set as 32-bit integers", l.overflow));
+            }
+            if l.boolean > 0 {
+                crate::warnings::warn(format!("{lname}.{name}: {} value(s) other than 0 or 1 taken as booleans", l.boolean));
+            }
         }
     }
-    Ok(out)
+}
+
+/// Changes the type of fields of the only layer of `src` as [`set_field_type_in`] does, writing it
+/// to the new dataset `dst` a chunk of features at a time. `options` gives the layers to open, the
+/// new name of the layer and how to write it; its other translations do not apply. `false`, with
+/// `dst` left as it was, when the layers have to be read whole: there are several, a format does
+/// not stream ([`crate::stream::can_convert_stream`]), or an integer past 32 bits turns up in a
+/// field that declares 32-bit ones.
+pub fn set_field_type_stream(
+    src: &str,
+    dst: &str,
+    selector: &FieldSelector,
+    to: OgrType,
+    active: Option<&str>,
+    options: &crate::stream::ConvertOptions,
+) -> Result<bool> {
+    use crate::formats::VectorDriver;
+    use crate::stream;
+    let write = &options.write;
+    let Some(driver) = write.driver.or_else(|| VectorDriver::for_extension(dst)) else { return Ok(false) };
+    crate::formats::check_allowed(src, Some(crate::formats::Kind::Vector))?;
+    if VectorDriver::for_extension(src) == Some(VectorDriver::OSM) || !stream::can_convert_stream(src, dst, options) {
+        return Ok(false);
+    }
+    crate::dataset::ensure_vector_options_apply(write, Some(driver))?;
+    crate::dataset::ensure_vector_output(dst, Some(driver))?;
+    let open = || stream::open_layers(src, &options.open, options.chunk_size.max(1));
+    let mut readers = open()?;
+    if readers.len() != 1 || active.is_some_and(|name| name != readers[0].layer().name) {
+        return Ok(false);
+    }
+    let mut reader = readers.remove(0);
+    let types = reader_types(&reader);
+    let mut change = FieldTypeChange::new(reader.layer(), &types, selector, to)?;
+    let mut schema = reader.layer().clone();
+    schema.schema = change.schema();
+    schema.extent = None;
+    if let Some(name) = &options.translate.layer_name {
+        schema.name = name.clone();
+    }
+    // The fields whose type, and so their conversion or selection, depends on their values.
+    let selected = |i: usize| match selector {
+        FieldSelector::Name(_) => change.targets.iter().any(|t| t.0 == i),
+        FieldSelector::Type(t) => matches!(t.field_type, OgrFieldType::Integer | OgrFieldType::Integer64),
+    };
+    let narrow: Vec<usize> = (0..types.len()).filter(|&i| types[i] == OgrType::new(OgrFieldType::Integer) && selected(i)).collect();
+    // What went to a pipe cannot be taken back.
+    if !narrow.is_empty() && !stream::can_start_over(dst) && !stream::profile_first(driver, &schema, write) {
+        return Ok(false);
+    }
+    let past_int32 = std::sync::atomic::AtomicBool::new(false);
+    let next = |reader: &mut stream::FeatureReader, change: &mut FieldTypeChange| -> Result<Option<Layer>> {
+        reader.set_chunk_bytes(stream::AHEAD_CHUNK_BYTES);
+        let Some(mut chunk) = reader.read_chunk(options.chunk_size)? else { return Ok(None) };
+        if has_past_int32(&chunk.features, &narrow) {
+            past_int32.store(true, std::sync::atomic::Ordering::Relaxed);
+            return Err(Error::InvalidData("an integer past 32 bits".into()));
+        }
+        change.apply(&mut chunk.features);
+        let mut out = schema.clone();
+        out.features = chunk.features;
+        Ok(Some(out))
+    };
+    let mut written = || {
+        let profile = if stream::profile_first(driver, &schema, write) {
+            let mut again = match reader.reopen() {
+                Some(again) => again?,
+                None => open()?.pop().ok_or_else(|| Error::InvalidData(format!("'{src}' changed while it was read")))?,
+            };
+            let mut profile = crate::drivers::vector::profile::LayerProfile::new(&schema);
+            let mut first = change.clone();
+            while let Some(c) = next(&mut again, &mut first)? {
+                profile.add(&c.features);
+            }
+            Some(profile)
+        } else {
+            None
+        };
+        stream::write_layer(dst, driver, &schema, profile.as_ref(), write, || next(&mut reader, &mut change))
+    };
+    match written() {
+        Ok(true) => {}
+        Err(_) if past_int32.load(std::sync::atomic::Ordering::Relaxed) => return Ok(false),
+        other => return other,
+    }
+    change.warn();
+    Ok(true)
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1360,7 +1491,7 @@ pub fn parse_field_spec(spec: &str) -> Result<FieldDef> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vector::{Feature, Geometry};
+    use crate::vector::Geometry;
 
     fn layer(defs: &[(&str, FieldType)], rows: Vec<Vec<FieldValue>>) -> Layer {
         let mut l = Layer::new("t");
@@ -1526,5 +1657,96 @@ mod tests {
         let db = crate::drivers::sqlite::Db::new(std::fs::read(path).unwrap()).unwrap();
         assert!(db.table_sql("a").unwrap().contains("object_id"));
         assert!(db.table_sql("b").unwrap().contains("record_id"));
+    }
+
+    /// The files and warnings of a stream are those of the layers read whole, for each input and
+    /// output format, changed type, and way of telling the fields; an integer past 32 bits in a
+    /// field taken as a 32-bit one is left to the whole layers.
+    #[test]
+    fn a_streamed_change_is_that_of_the_layer_read_whole() {
+        use crate::ops::concat::tests::{contents, stream_extensions};
+        let extensions = stream_extensions();
+        let rows = |wide: bool| {
+            (0..40i64)
+                .map(|i| {
+                    vec![
+                        FieldValue::Integer(if wide && i == 39 { 5_000_000_000 } else { i }),
+                        if i % 6 == 0 { FieldValue::Null } else { FieldValue::Float(i as f64 + 0.25) },
+                        FieldValue::Text(if i % 3 == 0 { format!("{i}") } else { format!("{i} m") }),
+                        FieldValue::Date(format!("2024-01-{:02}", i % 28 + 1)),
+                    ]
+                })
+                .collect()
+        };
+        let named = |n: &str| FieldSelector::Name(n.into());
+        let typed = |t: &str| FieldSelector::Type(OgrType::parse(t).unwrap());
+        let changes = [
+            (named("i"), "String"),
+            (named("I"), "Integer64"),
+            (named("r"), "Integer"),
+            (named("s"), "Real"),
+            (named("d"), "String"),
+            // Refused for every date there is: the features are left out.
+            (named("d"), "Integer"),
+            (typed("Integer"), "Real"),
+            (typed("Integer64"), "Boolean"),
+            (typed("Real"), "String"),
+        ];
+        // Several chunks, whose losses add up.
+        let options = crate::stream::ConvertOptions { chunk_size: 16, ..Default::default() };
+        let mut streamed = std::collections::BTreeSet::new();
+        for input in &extensions {
+            for wide in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut l = layer(
+                    &[("i", FieldType::Integer), ("r", FieldType::Float), ("s", FieldType::Text), ("d", FieldType::Date)],
+                    rows(wide),
+                );
+                l.features.iter_mut().step_by(7).for_each(|f| f.geometry = None);
+                let l = l.with_epsg(4326);
+                let src = dir.path().join(format!("in.{input}")).to_str().unwrap().to_string();
+                crate::write_vector(&[l], &src, &Default::default()).unwrap();
+                for output in &extensions {
+                    for (n, (selector, to)) in changes.iter().enumerate() {
+                        let label = format!("{input} to {output}, wide {wide}, {selector:?} to {to}");
+                        let to = OgrType::parse(to).unwrap();
+                        let folder = |name: &str| {
+                            let d = dir.path().join(format!("{name}-{output}-{n}"));
+                            std::fs::create_dir(&d).unwrap();
+                            let file = d.join(format!("out.{output}")).to_str().unwrap().to_string();
+                            (d, file)
+                        };
+                        let (whole, file) = folder("whole");
+                        let (want, want_warnings) = crate::warnings::capture(|| {
+                            let layers = crate::open_vector(&src, &Default::default()).unwrap().into_resolved_layers();
+                            crate::write_vector(&set_field_type_in(&layers, selector, to, None)?, &file, &Default::default())
+                        });
+                        let (stream, file) = folder("stream");
+                        let (got, warnings) = crate::warnings::capture(|| set_field_type_stream(&src, &file, selector, to, None, &options));
+                        match (got, want) {
+                            (Ok(true), Ok(())) => {
+                                assert!(contents(&stream) == contents(&whole), "{label}");
+                                let sorted = |mut w: Vec<String>| {
+                                    w.sort();
+                                    w
+                                };
+                                assert_eq!(sorted(warnings), sorted(want_warnings), "{label}");
+                                streamed.insert((*input, *output, wide));
+                            }
+                            (Ok(false), _) => {
+                                assert!(wide, "{label} is not streamed");
+                                assert!(contents(&stream).is_empty(), "{label}");
+                            }
+                            (got, want) => {
+                                assert_eq!(got.map(|_| ()).map_err(|e| e.to_string()), want.map_err(|e| e.to_string()), "{label}")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (input, output) in extensions.iter().flat_map(|i| extensions.iter().map(move |o| (*i, *o))) {
+            assert!(streamed.contains(&(input, output, false)), "{input} to {output} is not streamed");
+        }
     }
 }
