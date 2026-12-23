@@ -55,5 +55,5 @@ pub fn run(a: Args) -> terrio::Result<()> {
         return a.out.write_from(&neighbors(&open(&a.input)?, &o)?, &a.output, &[&a.input]);
     }
     let mut src = open_lazy(&a.input)?;
-    super::quiet(|| neighbors_to_path(&mut src, &o, &a.output, &a.out.options()?))
+    super::quiet_write(&a.output, || neighbors_to_path(&mut src, &o, &a.output, &a.out.options()?))
 }

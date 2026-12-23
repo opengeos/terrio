@@ -83,7 +83,7 @@ pub fn run(a: Args) -> terrio::Result<()> {
     };
     if !is_vrt {
         // The inputs read by windows where they can be.
-        return super::quiet(|| mosaic_to_path(inputs, &o, output, &a.out.options()?));
+        return super::quiet_write(output, || mosaic_to_path(inputs, &o, output, &a.out.options()?));
     }
     // The XML would replace the pixels of a source it names.
     if inputs.iter().any(|p| terrio::ops::same_file(p, output)) {
