@@ -67,6 +67,7 @@ const CASES: &[(&str, &str)] = &[
     ("warp", "warp -r bilinear --t-srs EPSG:4326 {in}/dem.tif {out}.tif"),
     ("zarr", "translate -f Zarr {in}/dem.tif {out}.zarr"),
     ("calc", "calc -A {in}/dem.tif --calc A*2 {out}.tif"),
+    ("contour", "contour --levels 500 {in}/dem.tif {out}.fgb"),
     ("polygonize", "polygonize {in}/classes.tif {out}.fgb"),
     ("geojson_to_fgb", "convert {in}/squares.geojson {out}.fgb"),
     // The cells of the benchmark matrix. Last: the Zarr reader keeps up to 3 chunk buffers on its

@@ -3738,6 +3738,111 @@ fn prepare_staged_output(dst: &str, driver: VectorDriver) -> Result<StagedDestin
     if existing_non_empty { Ok(StagedDestination::UnsafeExisting) } else { Ok(StagedDestination::Direct) }
 }
 
+/// A layer written to a file in chunks, by an operation that finishes its features one after another
+/// and whose features are all alike: their geometry type, their dimensions and the types of their
+/// values are those of the first chunk, which stands for the profile ([`needs_profile`]) of all. An
+/// integer past 32 bits after a first chunk without one, which its columns may not hold, is refused.
+pub(crate) struct ChunkedOutput<'a> {
+    dst: &'a str,
+    driver: VectorDriver,
+    staged: Option<Staged>,
+    write: VectorWriteOptions,
+}
+
+impl<'a> ChunkedOutput<'a> {
+    /// `None` when the layer must be written whole: by its format or options, or because a write
+    /// that fails partway would lose what is at `dst`. Vector tiles are always written whole.
+    pub(crate) fn new(dst: &'a str, options: &VectorWriteOptions) -> Result<Option<Self>> {
+        let Some(driver) = options.driver.or_else(|| VectorDriver::for_extension(dst)) else { return Ok(None) };
+        let staged_by_writer = driver == VectorDriver::FlatGeobuf;
+        let shapefile = driver == VectorDriver::Shapefile;
+        let sorted = driver == VectorDriver::Parquet && options.parquet.sort_by_bbox;
+        if options.preserve_fid || sorted || !can_write_stream(driver) || !(staged_by_writer || shapefile || is_staged_single_file(driver))
+        {
+            return Ok(None);
+        }
+        crate::dataset::ensure_vector_output(dst, Some(driver))?;
+        crate::dataset::ensure_vector_options_apply(options, Some(driver))?;
+        if let crate::vfs::Location::Local(local) = crate::vfs::Location::parse(dst) {
+            let existing = |path: &std::path::Path| std::fs::metadata(path).ok();
+            // A pipe or a device cannot be removed or written again from its start.
+            if existing(&local).is_some_and(|m| !m.is_file()) || shapefile && existing(&shapefile::output_path(dst)).is_some() {
+                return Ok(None);
+            }
+        }
+        let staged = match prepare_staged_output(dst, driver)? {
+            StagedDestination::Direct => None,
+            StagedDestination::Staged(s) => Some(s),
+            StagedDestination::UnsafeExisting => return Ok(None),
+        };
+        let write = VectorWriteOptions { driver: Some(driver), ..staged_options(&staged, dst, driver, options) };
+        Ok(Some(Self { dst, driver, staged, write }))
+    }
+
+    /// Writes the chunks `produce` passes to its callback, to a layer of the fields, geometry type
+    /// and CRS of `schema`. `produce` runs on another thread (in turn on WebAssembly), ahead of
+    /// the writing by a chunk. The output is created with the first chunk, so a failure before it
+    /// leaves none, and a later one removes it; a file already there is replaced only once the new
+    /// one is complete.
+    pub(crate) fn write(
+        self,
+        schema: &Layer,
+        produce: impl FnOnce(&mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<()> + Send,
+    ) -> Result<()> {
+        let Self { dst, driver, staged, write } = self;
+        let path = written_path(&staged, dst);
+        let mut writer: Option<FeatureWriter> = None;
+        let mut has_output = false;
+        let beyond_int32 = |chunk: &Layer| LayerProfile::of(chunk).fields.iter().any(|f| !f.no_int_beyond_int32);
+        let mut narrow = false;
+        let mut create = |chunk: &Layer| -> Result<FeatureWriter> {
+            let writer = FeatureWriter::create(path, schema, Some(&LayerProfile::of(chunk)), &write)?;
+            has_output = writer.sink.has_output();
+            Ok(writer)
+        };
+        let mut push = |features: Vec<Feature>| -> Result<()> {
+            let mut chunk = schema_of(schema);
+            chunk.features = features;
+            let w = match &mut writer {
+                Some(_) if narrow && beyond_int32(&chunk) => {
+                    return Err(Error::ResourceLimit("an integer past 32 bits comes after the output's columns were declared".into()));
+                }
+                Some(w) => w,
+                None => {
+                    narrow = !beyond_int32(&chunk);
+                    writer.insert(create(&chunk)?)
+                }
+            };
+            w.write_owned(chunk)
+        };
+        #[cfg(target_family = "wasm")]
+        let pushed = produce(&mut push);
+        #[cfg(not(target_family = "wasm"))]
+        let pushed = std::thread::scope(|s| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(0);
+            let settings = crate::par::CallerSettings::capture();
+            let producer = s.spawn(move || {
+                let mut send = |features| tx.send(features).map_err(|_| Error::InvalidData("the feature writer stopped".into()));
+                settings.run(|| produce(&mut send))
+            });
+            // Writing that fails drops the receiver, which stops the producer.
+            for features in rx {
+                push(features)?;
+            }
+            producer.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        });
+        let written = pushed.and_then(|()| match writer {
+            Some(w) => w.finish(),
+            None => create(&schema_of(schema))?.finish(),
+        });
+        if staged.is_none() && (!has_output || driver == VectorDriver::FlatGeobuf) {
+            // Nothing was created, or the writer stages the file itself.
+            return written;
+        }
+        finish_output(dst, driver, staged, written)
+    }
+}
+
 /// Where a conversion to `dst` writes: the staged file, when there is one.
 fn written_path<'a>(staged: &'a Option<Staged>, dst: &'a str) -> &'a str {
     staged.as_ref().and_then(|s| s.path().to_str()).unwrap_or(dst)

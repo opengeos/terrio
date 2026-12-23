@@ -729,9 +729,15 @@ pub fn contour(a: ContourArgs) -> Result<()> {
         with_z: a.with_z,
         nodata: a.nodata,
         ignore_nodata: a.ignore_nodata,
-        ..Default::default()
+        layer_name: a.output.nln.clone().unwrap_or_else(|| "contour".into()),
     };
-    a.output.write(vec![terrio::ops::contour::contour_lazy(&mut src, &options)?])
+    // An existing file is updated with the whole layer; a new one is written line by line.
+    if a.output.append || a.output.overwrite {
+        return a.output.write(vec![terrio::ops::contour::contour_lazy(&mut src, &options)?]);
+    }
+    let driver = a.output.driver()?;
+    let write = terrio::VectorWriteOptions { driver, ..Default::default() };
+    terrio::ops::contour::contour_to_path(&mut src, &options, &a.output.output, &write)
 }
 
 #[cfg(test)]
