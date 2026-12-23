@@ -3639,16 +3639,19 @@ fn cutline_extent(c: &Cutline, s: &Source, dst_srs: &SpatialRef, o: &WarpOptions
         if o.cutline_all_touched {
             // Outwards, to keep every touched pixel, whichever way the rows and columns run (GDAL 3.13.3
             // rounds inwards along the flipped axis of a south-up or mirrored source).
+            // As GDAL, ignore a contact under `REL` only without a resolution. With one, allow just for rounding.
+            let min_contact = if resolution.is_some() { 1e-6 } else { REL };
             let grow = |lo: f64, hi: f64, origin: f64, step: f64| {
                 let (a, b) = ((lo - origin) / step, (hi - origin) / step);
-                let first = origin + (a.min(b) + REL).floor() * step;
-                let last = origin + (a.max(b) - REL).ceil() * step;
+                let first = origin + (a.min(b) + min_contact).floor() * step;
+                let last = origin + (a.max(b) - min_contact).ceil() * step;
                 (first.min(last), first.max(last))
             };
             (x0, x1) = grow(x0, x1, gt[0], gt[1]);
             (y0, y1) = grow(y0, y1, gt[3], gt[5]);
             if let Some((xres, yres)) = resolution {
                 // Whole output pixels from the top-left corner, covering the last touched source pixels.
+                // `REL` keeps a resolution given with few digits from adding one more.
                 x1 = x0 + ((x1 - x0 - REL * gt[1].abs().min(xres)) / xres).ceil().max(1.0) * xres;
                 y0 = y1 - ((y1 - y0 - REL * gt[5].abs().min(yres)) / yres).ceil().max(1.0) * yres;
             }
@@ -17408,6 +17411,17 @@ mod overview_tests {
         check_crop(&a, &tr(CROP_TRIANGLE), (6, 5), (1.5, 6.9), 1.0, 11);
         check_crop(&a, &WarpOptions { target_aligned_pixels: true, ..tr(CROP_TRIANGLE) }, (6, 6), (1.0, 7.0), 1.0, 17);
         check_crop(&a, &WarpOptions { target_aligned_pixels: true, ..tr(CROP_OVERHANG) }, (11, 11), (-5.0, 7.0), 1.0, 27);
+    }
+
+    /// Reaching 0.0005 pixel into the neighbours takes them at a set resolution, as in GDAL 3.13.3, which
+    /// ignores such a contact without one.
+    #[test]
+    fn crop_to_cutline_all_touched_with_a_resolution_keeps_barely_touched_pixels() {
+        let src = make_crop_source(CROP_ON_GRID);
+        let ring = [(1.9995, 1.9995), (6.0005, 1.9995), (6.0005, 6.0005), (1.9995, 6.0005), (1.9995, 1.9995)];
+        let o = crop_options(&ring, true);
+        check_crop(&src, &o, (4, 4), (2.0, 6.0), 1.0, 16);
+        check_crop(&src, &WarpOptions { resolution: Some((1.0, 1.0)), ..o }, (6, 6), (1.0, 7.0), 1.0, 36);
     }
 
     /// A zero resolution is an unset one, so the crop still takes the source's pixel edges. GDAL 3.13.3
