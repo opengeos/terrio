@@ -736,6 +736,7 @@ impl Route {
                     Picked::Ballpark => report(Some(p), None, false, false),
                     Picked::List { leg, value, outside } => report(Some(value), Some(&leg.op), leg.reverse, outside),
                     Picked::Chain { chain, value, outside } => report(Some(value), Some(&chain.rank), false, outside),
+                    Picked::StoppedList(_) | Picked::StoppedChain(_) => None,
                 }
             }
             Kind::Hub => match self.hub_pick(src, &at) {
@@ -760,6 +761,8 @@ impl Route {
 enum Picked<'a, T> {
     List { leg: &'a Leg, value: T, outside: bool },
     Chain { chain: &'a Chain, value: T, outside: bool },
+    StoppedList(&'a Leg),
+    StoppedChain(&'a Chain),
     Ballpark,
 }
 
@@ -789,7 +792,7 @@ impl Route {
                         return Some(Picked::List { leg: &list[i], value, outside: !c.inside(at, i) });
                     }
                     if list[i].op.network_failed() {
-                        return None;
+                        return Some(Picked::StoppedList(&list[i]));
                     }
                 }
                 match fallback {
@@ -816,7 +819,7 @@ impl Route {
                     }
                     // A grid the network did not give: PROJ stops on the network error.
                     if chain.legs.iter().any(|l| l.op.network_failed()) {
-                        return None;
+                        return Some(Picked::StoppedChain(chain));
                     }
                 }
                 if ballpark.is_some() {
@@ -870,6 +873,8 @@ impl Route {
                     },
                 ) {
                     Some(Picked::List { value, .. } | Picked::Chain { value, .. }) => value,
+                    Some(Picked::StoppedList(leg)) => vec![leg.op.as_ref()],
+                    Some(Picked::StoppedChain(chain)) => chain.legs.iter().map(|l| l.op.as_ref()).collect(),
                     Some(Picked::Ballpark) | None => Vec::new(),
                 }
             }

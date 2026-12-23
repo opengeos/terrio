@@ -3030,9 +3030,14 @@ mod memo_tests {
         assert!(!Arc::ptr_eq(&first, &Def::shared(&s).unwrap()));
     }
 
+    /// Serializes memo tests that call `forget_definitions()` so they cannot clear each other's
+    /// entries concurrently.
+    static MEMO_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     /// When the memo overflows its 1 MiB bound, earlier definitions are forgotten.
     #[test]
     fn evicts_earlier_definitions_when_the_memo_overflows() {
+        let _guard = MEMO_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let mk = |pad: usize| SpatialRef { proj4: Some(format!("+proj=longlat +datum=WGS84{}", " ".repeat(pad))), ..Default::default() };
         let (s1, s2, s3) = (mk(400_000), mk(400_001), mk(400_002));
         assert!((0..50).any(|_| {
@@ -3052,6 +3057,7 @@ mod memo_tests {
     /// A definition built across a grid-epoch change is discarded instead of being memoized.
     #[test]
     fn discards_a_definition_built_across_an_epoch_change() {
+        let _guard = MEMO_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let s = SpatialRef { proj4: Some("+proj=longlat +datum=WGS84   ".into()), ..Default::default() };
         assert!((0..50).any(|_| {
             forget_definitions();
