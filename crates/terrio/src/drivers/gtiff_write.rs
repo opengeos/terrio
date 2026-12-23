@@ -4269,13 +4269,20 @@ impl TiffRows {
         let mask_deflaters = if self.mask.is_some() { self.across.checked_mul(k) } else { Some(0) };
         let deflate_scratch = if k > 1 {
             // Deflate's retained scratch is thread-local on pool workers and persists after each
-            // task, so under a scoped thread limit any of `pool_threads()` workers may retain a
-            // copy; the call's padded windows live only on the active compressing threads.
+            // task, so under a scoped thread limit any of `pool_threads()` workers (and the calling
+            // thread when `active <= 1` runs sequentially) may retain a copy; the call's padded
+            // windows live only on the active compressing threads.
             let active = crate::par::threads().max(1);
-            let workers = if active <= 1 { 1 } else { crate::par::pool_threads().max(active) };
+            let workers = if active <= 1 {
+                let pool = crate::par::pool_threads();
+                if pool > 1 { pool.saturating_add(1) } else { 1 }
+            } else {
+                crate::par::pool_threads().max(active)
+            };
             deflaters.zip(mask_deflaters).and_then(|(image, mask)| {
-                let retained = image.saturating_add(mask).min(workers).checked_mul(crate::deflate_compress::KEPT_BYTES)?;
-                let pads = image.max(mask).min(active).checked_mul(crate::deflate_compress::PAD_BYTES)?;
+                let total_chunks = image.saturating_add(mask);
+                let retained = total_chunks.min(workers).checked_mul(crate::deflate_compress::KEPT_BYTES)?;
+                let pads = total_chunks.min(active).checked_mul(crate::deflate_compress::PAD_BYTES)?;
                 retained.checked_add(pads)
             })
         } else {
