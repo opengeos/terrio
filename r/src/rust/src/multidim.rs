@@ -28,6 +28,18 @@ pub fn tr_mdim_local_source_path_impl(path: &str) -> savvy::Result<Sexp> {
 }
 
 #[savvy]
+pub fn tr_mdim_reopen_path_impl(path: &str) -> savvy::Result<Sexp> {
+    let mut out = OwnedStringSexp::new(1)?;
+    let (resolved, can_reopen) = terrio::vfs::absolutize_reader_path(path);
+    if can_reopen {
+        out.set_elt(0, &resolved)?;
+    } else {
+        out.set_na(0)?;
+    }
+    Ok(out.into())
+}
+
+#[savvy]
 pub struct TrMdim {
     inner: multidim::Dataset,
 }

@@ -497,8 +497,15 @@ impl TrRast {
             band_vec.push(b as usize);
         }
         let ov = if overview >= 0 { Some(overview as usize) } else { None };
-        let needs_unscale =
-            unscale && self.dispatch_ok(|ds| has_non_identity_scale(ds, &band_vec), |g| has_non_identity_scale(&g.header(), &band_vec))?;
+        let needs_unscale = unscale
+            && self.dispatch_ok(
+                |ds| has_non_identity_scale(ds, &band_vec),
+                |g| {
+                    has_non_identity_scale(&g.header(), &band_vec)
+                        || has_mixed_band_types(g, &band_vec)
+                        || has_inexact_64bit_nodata(g, &band_vec, ov)
+                },
+            )?;
 
         if !needs_unscale {
             let wopts = WindowOptions { bands: band_vec, overview: ov };
@@ -557,13 +564,32 @@ impl TrRast {
     }
 }
 
+fn selected_bands(total: usize, bands: &[usize]) -> Vec<usize> {
+    if bands.is_empty() { (1..=total).collect() } else { bands.iter().copied().filter(|&b| (1..=total).contains(&b)).collect() }
+}
+
 fn has_non_identity_scale(header: &RasterDataset, bands: &[usize]) -> bool {
-    let total = header.band_count();
-    if bands.is_empty() {
-        (1..=total).any(|b| terrio::ops::pixel::band_scale_offset(header, b) != (1.0, 0.0))
-    } else {
-        bands.iter().copied().filter(|&b| (1..=total).contains(&b)).any(|b| terrio::ops::pixel::band_scale_offset(header, b) != (1.0, 0.0))
+    selected_bands(header.band_count(), bands).into_iter().any(|b| terrio::ops::pixel::band_scale_offset(header, b) != (1.0, 0.0))
+}
+
+fn has_mixed_band_types(g: &LazyRaster, bands: &[usize]) -> bool {
+    let chosen = selected_bands(g.band_count(), bands);
+    let Some(&first) = chosen.first() else {
+        return false;
+    };
+    let first_dt = g.band_data_type(first);
+    chosen[1..].iter().any(|&b| g.band_data_type(b) != first_dt)
+}
+
+fn has_inexact_64bit_nodata(g: &LazyRaster, bands: &[usize], overview: Option<usize>) -> bool {
+    if g.has_mask() {
+        return false;
     }
+    const MAX_EXACT_F64_INT: f64 = (1u64 << 53) as f64;
+    selected_bands(g.band_count(), bands).into_iter().any(|b| {
+        matches!(g.band_data_type(b), DataType::I64 | DataType::U64)
+            && g.band_nodata_for_type(b, overview).is_some_and(|nd| nd.abs() >= MAX_EXACT_F64_INT)
+    })
 }
 
 fn cog_validation_options(strict: bool, profile: &str, has_full_check: bool, full_check: bool) -> savvy::Result<CogValidationOptions> {

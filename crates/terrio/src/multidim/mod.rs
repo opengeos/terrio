@@ -676,6 +676,9 @@ pub fn local_source_path(name: &str) -> Option<std::path::PathBuf> {
             }
             return existing_local(store);
         }
+        if let Some(p) = existing_local(rest) {
+            return Some(p);
+        }
         let (store, _) = crate::vfs::split_unquoted_zarr(rest);
         return existing_local(store);
     }
@@ -841,4 +844,23 @@ pub(crate) fn resolve_coordinates(root: &mut Group) {
         }
     }
     visit(root, &names);
+}
+
+#[cfg(test)]
+mod local_source_path_tests {
+    use super::local_source_path;
+
+    #[test]
+    fn local_source_path_handles_icechunk_and_vsiicechunk_selectors() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo.icechunk");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        assert_eq!(local_source_path(&format!("ICECHUNK:{}", repo.display())), Some(repo.clone()));
+        assert_eq!(local_source_path(&format!("ICECHUNK:{}?branch=main", repo.display())), Some(repo.clone()));
+        assert_eq!(local_source_path(&format!("ZARR:\"/vsiicechunk/{{{}?tag=v1}}\":/temp", repo.display())), Some(repo.clone()));
+        assert_eq!(local_source_path(&format!("ZARR:\"/vsiicechunk/{{ICECHUNK:{}?tag=v1}}\":/temp", repo.display())), Some(repo));
+        assert_eq!(local_source_path("ICECHUNK:https://example.com/repo.icechunk?branch=main"), None);
+        assert_eq!(local_source_path("ZARR:\"https://example.com/store.zarr\":/temp"), None);
+    }
 }

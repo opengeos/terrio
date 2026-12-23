@@ -4102,6 +4102,9 @@ pub(crate) fn parse_name(name: &str) -> Option<(String, Option<String>)> {
             let array = after.strip_prefix(':').map(str::to_string).filter(|a| !a.is_empty());
             return Some((store.to_string(), array));
         }
+        if matches!(crate::vfs::Location::parse(rest), crate::vfs::Location::Local(p) if is_zarr(&p)) {
+            return Some((rest.to_string(), None));
+        }
         let (store, array) = crate::vfs::split_unquoted_zarr(rest);
         return Some((store.to_string(), array.filter(|a| !a.is_empty()).map(str::to_string)));
     }
@@ -10779,5 +10782,18 @@ mod tests {
         assert_eq!(crate::multidim::local_source_path(&sel), Some(zpath));
         let lazy = open_lazy(&sel).unwrap().unwrap();
         assert_eq!((lazy.width(), lazy.height()), (2, 2));
+
+        #[cfg(unix)]
+        {
+            let colon_dir = dir.path().join("run:");
+            std::fs::create_dir_all(&colon_dir).unwrap();
+            let colon_zpath = colon_dir.join("cube.zarr");
+            crate::write_raster_dataset(&ds, colon_zpath.to_str().unwrap(), &crate::RasterWriteOptions::default()).unwrap();
+            let whole_sel = format!("ZARR:{}", colon_zpath.display());
+            assert_eq!(parse_name(&whole_sel), Some((colon_zpath.to_str().unwrap().into(), None)));
+            assert_eq!(crate::multidim::local_source_path(&whole_sel), Some(colon_zpath));
+            let colon_md = crate::multidim::open(&whole_sel).unwrap();
+            assert!(colon_md.array("/cube").is_ok());
+        }
     }
 }

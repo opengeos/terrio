@@ -135,7 +135,7 @@ tr_from_arrow <- function(x, layer = NULL, crs = NULL) {
 
 #' @exportS3Method nanoarrow::as_nanoarrow_array_stream
 as_nanoarrow_array_stream.terrio_vect <- function(x, ..., schema = NULL, format = "stream") {
-  if (!is.character(format) || length(format) != 1L || is.na(format) || !identical(format, "stream")) {
+  if (!identical(format, "stream")) {
     stop(
       "`as_nanoarrow_array_stream()` only supports `format = \"stream\"`; use `tr_to_arrow(x, format = \"ipc\")` for raw IPC bytes.",
       call. = FALSE
@@ -156,7 +156,7 @@ as_nanoarrow_array_stream.terrio_vect <- function(x, ..., schema = NULL, format 
 
 #' @exportS3Method nanoarrow::infer_nanoarrow_schema
 infer_nanoarrow_schema.terrio_vect <- function(x, ..., format = "stream") {
-  if (!is.character(format) || length(format) != 1L || is.na(format) || !identical(format, "stream")) {
+  if (!identical(format, "stream")) {
     stop("`infer_nanoarrow_schema()` only supports `format = \"stream\"`.", call. = FALSE)
   }
   stream <- tr_to_arrow(x, ..., format = "stream")

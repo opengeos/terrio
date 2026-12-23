@@ -115,6 +115,11 @@ NULL
 }
 
 
+`tr_mdim_reopen_path_impl` <- function(`path`) {
+  .Call(savvy_tr_mdim_reopen_path_impl__impl, `path`)
+}
+
+
 `tr_network_stats_impl` <- function() {
   .Call(savvy_tr_network_stats_impl__impl)
 }

@@ -66,10 +66,10 @@ lazy multidimensional dataset (\code{terrio_mdim}). Array views (\code{terrio_md
 index, slice, and transpose lazily with \code{tr_isel()}, \code{tr_slice()}, and \code{aperm()}
 without reading array payloads until \code{as.array()} or \code{tr_read(..., unscale = FALSE)} is
 called. Numeric reads preserve packed source values without automatic scaling, passing
-\code{_FillValue} sentinels through unchanged rather than converting them to
-\code{NA} (\code{Int32} values equal to \code{-2147483648} are promoted to
-\code{double}, and \code{Int64}/\code{UInt64} values outside \code{[-2^53, 2^53]}
-warn on conversion to \code{double}).
+\code{_FillValue} sentinels through rather than converting them to \code{NA} (subject
+to the same \code{Int32} promotion for \code{-2147483648} and
+\code{Int64}/\code{UInt64} \code{double}-conversion rounding outside
+\code{[-2^53, 2^53]}, which warns on precision loss).
 }
 \examples{
 r <- tr_raster(array(seq_len(24), dim = c(3, 4, 2)),

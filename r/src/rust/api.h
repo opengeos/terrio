@@ -13,6 +13,7 @@ SEXP savvy_tr_is_geometry_text_impl__ffi(SEXP c_arg__text);
 SEXP savvy_tr_is_null_xptr_impl__ffi(SEXP c_arg__xptr);
 SEXP savvy_tr_list_layers_impl__ffi(SEXP c_arg__path);
 SEXP savvy_tr_mdim_local_source_path_impl__ffi(SEXP c_arg__path);
+SEXP savvy_tr_mdim_reopen_path_impl__ffi(SEXP c_arg__path);
 SEXP savvy_tr_network_stats_impl__ffi(void);
 SEXP savvy_tr_open_bytes_impl__ffi(SEXP c_arg__raw, SEXP c_arg__filename, SEXP c_arg__lazy);
 SEXP savvy_tr_parse_crs_impl__ffi(SEXP c_arg__crs);

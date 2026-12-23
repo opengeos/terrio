@@ -164,10 +164,12 @@ test_that("tr_read_window(unscale = TRUE) preserves integer dtype when no band i
   on.exit(unlink(d, recursive = TRUE), add = TRUE)
 
   u8_path <- file.path(d, "u8.tif")
-  r_u8 <- tr_raster(matrix(c(1, 2, 3, 4), 2, 2, byrow = TRUE), datatype = "uint8")
+  r_u8 <- tr_raster(matrix(c(1, 2, 3, 255), 2, 2, byrow = TRUE), datatype = "uint8", nodata = 255)
   tr_write(r_u8, u8_path)
   w_u8 <- tr_read_window(tr_raster(u8_path), col = 1L, row = 1L, width = 2L, height = 2L, unscale = TRUE)
   expect_identical(w_u8$handle$data_type(), "uint8")
+  expect_identical(tr_info(w_u8)$bands$nodata, 255)
+  expect_equal(as.numeric(as.matrix(w_u8)), c(1, 3, 2, NA))
 
   i16_path <- file.path(d, "i16.tif")
   arr <- array(c(10, 20, 30, 40, 100, 200, 300, 400), dim = c(2L, 2L, 2L))

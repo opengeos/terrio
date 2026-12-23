@@ -2051,18 +2051,41 @@ fn split_stac_source(rest: &str, options_have_equals: bool) -> (&str, Option<&st
     (rest, None, false)
 }
 
+fn url_scheme_end(rest: &str) -> Option<usize> {
+    if has_url_scheme(rest) {
+        return rest.find("://").map(|i| i + 3);
+    }
+    if has_vsi_prefix(rest)
+        && let Some(slash) = rest[1..].find('/')
+    {
+        let start = slash + 2;
+        let inner = &rest[start..];
+        if has_url_scheme(inner) {
+            return inner.find("://").map(|i| start + i + 3);
+        }
+    }
+    None
+}
+
 /// Splits the unquoted body after `ZARR:` into `(store, optional_array_path)`,
-/// skipping any leading URL scheme (`://`) or Windows drive prefix (`C:`).
+/// skipping a leading URL scheme (`scheme://` or `/vsi.../scheme://`) or Windows drive prefix
+/// (`C:`), and never splitting inside a URL query (`?`) or fragment (`#`).
 pub(crate) fn split_unquoted_zarr(rest: &str) -> (&str, Option<&str>) {
     let bytes = rest.as_bytes();
-    let after_prefix = if let Some(scheme_end) = rest.find("://") {
-        scheme_end + 3
-    } else if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        2
+    let (after_prefix, is_url) = if let Some(scheme_end) = url_scheme_end(rest) {
+        (scheme_end, true)
+    } else if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (cfg!(windows) || rest[2..].contains(":/")) {
+        (2, false)
     } else {
-        0
+        (0, false)
     };
-    if let Some(rel) = rest[after_prefix..].find(":/") {
+    let search = if is_url {
+        let limit = rest[after_prefix..].find(['?', '#']).map_or(rest.len(), |i| after_prefix + i);
+        &rest[after_prefix..limit]
+    } else {
+        &rest[after_prefix..]
+    };
+    if let Some(rel) = search.find(":/") {
         let at = after_prefix + rel;
         if at > 0 {
             let array = &rest[at + 1..];
@@ -2158,11 +2181,13 @@ pub fn absolutize_reader_path(path: &str) -> (String, bool) {
                 return (path.to_owned(), !is_relative_local(store));
             }
         } else {
-            let (store, array) = split_unquoted_zarr(rest);
+            let (store, array) =
+                if matches!(Location::parse(rest), Location::Local(p) if p.exists()) { (rest, None) } else { split_unquoted_zarr(rest) };
             let suffix = array.map_or(String::new(), |a| format!(":{a}"));
             if let Some(abs) = absolutize_local(store) {
-                if !abs.starts_with('"') && (array.is_none() || !abs.contains(":/")) {
-                    return (format!("{prefix}{abs}{suffix}"), true);
+                let unquoted = format!("{abs}{suffix}");
+                if !abs.starts_with('"') && split_unquoted_zarr(&unquoted) == (abs.as_str(), array) {
+                    return (format!("{prefix}{unquoted}"), true);
                 }
                 if !abs.contains('"') {
                     return (format!("{prefix}\"{abs}\"{suffix}"), true);
@@ -3194,21 +3219,32 @@ mod tests {
         assert_eq!(split_unquoted_zarr("https://host:8080/a.zarr:/v"), ("https://host:8080/a.zarr", Some("/v")));
         assert_eq!(split_unquoted_zarr("/vsicurl/https://host/a.zarr:/v"), ("/vsicurl/https://host/a.zarr", Some("/v")));
         assert_eq!(split_unquoted_zarr("https://host/a.zarr"), ("https://host/a.zarr", None));
+        assert_eq!(split_unquoted_zarr("https://host/a.zarr?token=a:/b"), ("https://host/a.zarr?token=a:/b", None));
+        assert_eq!(split_unquoted_zarr("https://host/a.zarr#frag:/v"), ("https://host/a.zarr#frag:/v", None));
+        assert_eq!(split_unquoted_zarr("/vsicurl/https://host/a.zarr?sig=x:/y"), ("/vsicurl/https://host/a.zarr?sig=x:/y", None));
+        #[cfg(not(windows))]
+        assert_eq!(split_unquoted_zarr("a:/temp"), ("a", Some("/temp")));
 
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path().join("rel.zarr");
         std::fs::create_dir_all(&store).unwrap();
-        let cwd = std::env::current_dir().unwrap();
-        struct Restore(std::path::PathBuf);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                let _ = std::env::set_current_dir(&self.0);
+        let Some(rel) = pathdiff_relative(&store) else { return };
+        let abs = std::path::absolute(&rel).unwrap();
+        let (resolved, can_reopen) = absolutize_reader_path(&format!("ZARR:{}:/v", rel.display()));
+        assert!(can_reopen);
+        assert_eq!(resolved, format!("ZARR:{}:/v", abs.display()));
+
+        #[cfg(unix)]
+        {
+            let colon_parent = dir.path().join("run:");
+            let colon_store = colon_parent.join("cube.zarr");
+            std::fs::create_dir_all(&colon_store).unwrap();
+            if let Some(rel_colon) = pathdiff_relative(&colon_store) {
+                let abs_colon = std::path::absolute(&rel_colon).unwrap();
+                let (resolved_colon, can_reopen_colon) = absolutize_reader_path(&format!("ZARR:{}", rel_colon.display()));
+                assert!(can_reopen_colon);
+                assert_eq!(resolved_colon, format!("ZARR:\"{}\"", abs_colon.display()));
             }
         }
-        let _restore = Restore(cwd);
-        std::env::set_current_dir(dir.path()).unwrap();
-        let (resolved, can_reopen) = absolutize_reader_path("ZARR:rel.zarr:/v");
-        assert!(can_reopen);
-        assert_eq!(resolved, format!("ZARR:{}:/v", store.display()));
     }
 }

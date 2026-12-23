@@ -31,8 +31,9 @@
   if (!is.null(x$source_stamp) && !is.null(check_path)) {
     cur <- .mdim_source_stamp(check_path)
     if (!identical(cur, x$source_stamp)) {
+      label <- if (!is.null(x$path)) x$path else check_path
       stop(
-        sprintf("The dataset source '%s' changed on disk since `tr_multidim()` opened it; reopen with `tr_multidim()`.", x$path),
+        sprintf("The dataset source '%s' changed on disk since `tr_multidim()` opened it; reopen with `tr_multidim()`.", label),
         call. = FALSE
       )
     }
@@ -132,9 +133,9 @@
 #' index, slice, and transpose lazily without reading array payloads until
 #' `as.array()` or `tr_read(..., unscale = FALSE)` is called; numeric reads
 #' preserve packed source values, passing `_FillValue` sentinels through
-#' unchanged rather than converting them to `NA` (with `Int32` values equal to
-#' `-2147483648` promoted to `double`, and `Int64`/`UInt64` values outside
-#' `[-2^53, 2^53]` warning on conversion to `double`).
+#' rather than converting them to `NA` (subject to the same `Int32` promotion
+#' for `-2147483648` and `Int64`/`UInt64` `double`-conversion rounding outside
+#' `[-2^53, 2^53]`, which warns on precision loss).
 #'
 #' @param x A file/Zarr path or URL, a `raw` vector (NetCDF/HDF5 bytes), or a
 #'   named `list` of `raw` vectors representing Zarr key/value entries.
@@ -191,11 +192,18 @@ tr_multidim <- function(x, array = NULL) {
     h <- TrMdim$open_bytes(x)
     .new_terrio_mdim(h, raw = x)
   } else if (is.character(x) && length(x) == 1L && !is.na(x) && nzchar(trimws(x))) {
-    norm_path <- if (file.exists(x) || dir.exists(x)) normalizePath(x, mustWork = TRUE) else x
+    is_local <- file.exists(x) || dir.exists(x)
+    norm_path <- if (is_local) normalizePath(x, mustWork = TRUE) else x
     src_path <- .mdim_local_source_path(norm_path)
     src_stamp <- .mdim_source_stamp(src_path)
     h <- TrMdim$open_path(norm_path)
-    .new_terrio_mdim(h, path = norm_path, source_path = src_path, source_stamp = src_stamp)
+    reopen_path <- if (is_local) {
+      norm_path
+    } else {
+      resolved_reopen <- tr_mdim_reopen_path_impl(norm_path)
+      if (is.na(resolved_reopen) || !nzchar(resolved_reopen)) NULL else resolved_reopen
+    }
+    .new_terrio_mdim(h, path = reopen_path, source_path = src_path, source_stamp = src_stamp)
   } else {
     stop("`x` must be a path/URL, a `raw` NetCDF/HDF5 vector, or a named `list` of `raw` Zarr entries.", call. = FALSE)
   }

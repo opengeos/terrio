@@ -114,6 +114,11 @@ SEXP savvy_tr_mdim_local_source_path_impl__impl(SEXP c_arg__path) {
     return handle_result(res);
 }
 
+SEXP savvy_tr_mdim_reopen_path_impl__impl(SEXP c_arg__path) {
+    SEXP res = savvy_tr_mdim_reopen_path_impl__ffi(c_arg__path);
+    return handle_result(res);
+}
+
 SEXP savvy_tr_network_stats_impl__impl(void) {
     SEXP res = savvy_tr_network_stats_impl__ffi();
     return handle_result(res);
@@ -575,6 +580,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"savvy_tr_is_null_xptr_impl__impl", (DL_FUNC) &savvy_tr_is_null_xptr_impl__impl, 1},
     {"savvy_tr_list_layers_impl__impl", (DL_FUNC) &savvy_tr_list_layers_impl__impl, 1},
     {"savvy_tr_mdim_local_source_path_impl__impl", (DL_FUNC) &savvy_tr_mdim_local_source_path_impl__impl, 1},
+    {"savvy_tr_mdim_reopen_path_impl__impl", (DL_FUNC) &savvy_tr_mdim_reopen_path_impl__impl, 1},
     {"savvy_tr_network_stats_impl__impl", (DL_FUNC) &savvy_tr_network_stats_impl__impl, 0},
     {"savvy_tr_open_bytes_impl__impl", (DL_FUNC) &savvy_tr_open_bytes_impl__impl, 3},
     {"savvy_tr_parse_crs_impl__impl", (DL_FUNC) &savvy_tr_parse_crs_impl__impl, 1},
