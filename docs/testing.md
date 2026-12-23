@@ -1955,6 +1955,16 @@ cannot overwrite the Linux baseline):
 TERRIO_UPDATE_REMOTE_BUDGET=1 cargo test -p terrio --features remote --test remote_budget
 ```
 
+## Round trips of remote cubes
+
+`python/tests/test_remote_cubes.py` computes small remote `open_stac` cubes from a local server that
+answers each request after 200 ms: a mean over the dates, `zonal_stats`, a cube at the resolution of
+an overview, one on a grid of the next UTM zone, and one of merged days. For each, it checks the
+round trips: the longest chain of requests each sent after an earlier one's answer. dask computes the
+chunks one after another, so the chain grows with each chunk that was not fetched ahead. The counts
+move by a few between runs, so each case has a limit, set in the test. A mean takes 3 to 6 round
+trips, 30 with nothing fetched ahead, and its limit is 15. It runs on Linux only.
+
 ## Peak memory at two sizes
 
 `crates/terrio-cli/tests/memory_scaling.rs` runs commands (warp, Zarr, polygonize, GeoJSON to
