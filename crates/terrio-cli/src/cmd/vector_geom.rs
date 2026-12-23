@@ -47,7 +47,8 @@ pub(crate) fn run_op(input: &VectorInput, output: &VectorOutput, op: GeometryOp)
             ..Default::default()
         };
         if terrio::stream::can_convert_stream(&input.input, &output.output, &options) {
-            return super::quiet(|| terrio::stream::convert(&input.input, &output.output, &options));
+            // Not `quiet`, which would discard an output written to `/dev/stdout`.
+            return terrio::stream::convert(&input.input, &output.output, &options);
         }
     }
     let layers = input.open()?.iter().map(|l| vector_geom::apply(l, &op)).collect::<Result<Vec<_>>>()?;
