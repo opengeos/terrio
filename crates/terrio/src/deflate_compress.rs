@@ -1196,13 +1196,13 @@ const SEQ_CAPACITY: usize = SEQ_STORE_LENGTH + 1;
 
 /// The bytes of the scratch ([`SCRATCH`]) a thread keeps once it has compressed a chunk: its
 /// matchfinder and its sequence store's reserve.
-const KEPT_BYTES: usize = std::mem::size_of::<Matchfinder>() + SEQ_CAPACITY * std::mem::size_of::<Sequence>();
+pub(crate) const KEPT_BYTES: usize = std::mem::size_of::<Matchfinder>() + SEQ_CAPACITY * std::mem::size_of::<Sequence>();
 
 /// The padded windows ([`Pads`]) a call holds while it compresses: at most three.
-const PAD_BYTES: usize = 3 * SPAN;
+pub(crate) const PAD_BYTES: usize = 3 * SPAN;
 
-/// The bytes a thread holds for deflate while it compresses a chunk: what it keeps
-/// ([`KEPT_BYTES`]) and the padded windows of the call ([`PAD_BYTES`]).
+/// Test-only sum of [`KEPT_BYTES`] and [`PAD_BYTES`].
+#[cfg(test)]
 pub(crate) const SCRATCH_BYTES: usize = KEPT_BYTES + PAD_BYTES;
 
 thread_local! {
@@ -1495,9 +1495,9 @@ mod tests {
     use super::{Level, zlib_compress, zlib_compress_rows};
 
     /// What a thread keeps once it has compressed ([`super::SCRATCH`]) is [`super::KEPT_BYTES`],
-    /// which with the padded windows ([`super::SCRATCH_BYTES`]) the COG writer's memory check
-    /// counts for each thread of the pool: a change to the scratch's types or reserve that the
-    /// constant does not follow fails here.
+    /// which the GeoTIFF and COG writers' memory checks count for each pool thread that may retain
+    /// it (while [`super::PAD_BYTES`] is counted only for threads actively compressing): a change
+    /// to the scratch's types or reserve that the constant does not follow fails here.
     #[test]
     fn a_thread_keeps_scratch_bytes_once_it_has_compressed() {
         let _ = zlib_compress(&lcg(1 << 20, 3, 4), Level::DEFAULT);

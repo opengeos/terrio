@@ -490,7 +490,9 @@ fn encoder_bytes(compression: Compression, raw: usize) -> (usize, usize) {
             let buffer = written.div_ceil(4 << 10).checked_next_power_of_two().map_or(usize::MAX, |n| n.saturating_mul(4 << 10));
             (buffer, buffer / 2 + super::tiff_lzw::Encoder::SCRATCH_BYTES)
         }
-        // Deflate's match finder, sequences and padded windows are each thread's ([`crate::deflate_compress::SCRATCH_BYTES`]).
+        // Deflate's retained match finder and sequences ([`crate::deflate_compress::KEPT_BYTES`]) and
+        // per-call padded windows ([`crate::deflate_compress::PAD_BYTES`]) are counted per thread by
+        // the row and COG working-set checks.
         Compression::Deflate => (doubled, most),
         // As measured: Zstandard's encoder holds up to 2.3 MiB besides its output (`zrip`'s, at its
         // level 4; with the `libzstd` feature, the C library's context grows with `ZSTD_LEVEL` and
@@ -4258,19 +4260,31 @@ impl TiffRows {
             Some(0)
         };
         let lzw_scratch = self.lzw_scratch_bytes(k);
-        // The match finder and sequences each thread that deflates keeps.
+        // The match finder and sequences each thread that deflates keeps, and the padded windows
+        // the active threads hold while compressing.
         // The mask's tiles are always deflated, whatever the image's codec, after its chunks; work
         // stealing may run the two phases on different threads, so both counts add up to the pool.
         let deflaters =
             if matches!(self.compression, Compression::Deflate | Compression::LercDeflate) { self.flush_chunks(k) } else { Some(0) };
         let mask_deflaters = if self.mask.is_some() { self.across.checked_mul(k) } else { Some(0) };
         let deflate_scratch = if k > 1 {
-            // Deflate scratch is thread-local on pool workers and persists after each task, so
-            // under a scoped thread limit any of `pool_threads()` workers may retain a copy.
-            let workers = if crate::par::threads() <= 1 { 1 } else { crate::par::pool_threads() };
-            deflaters
-                .zip(mask_deflaters)
-                .and_then(|(image, mask)| image.saturating_add(mask).min(workers).checked_mul(crate::deflate_compress::SCRATCH_BYTES))
+            // Deflate's retained scratch is thread-local on pool workers and persists after each
+            // task, so under a scoped thread limit any of `pool_threads()` workers (and the calling
+            // thread when `active <= 1` runs sequentially) may retain a copy; the call's padded
+            // windows live only on the active compressing threads.
+            let active = crate::par::threads().max(1);
+            let workers = if active <= 1 {
+                let pool = crate::par::pool_threads();
+                if pool > 1 { pool.saturating_add(1) } else { 1 }
+            } else {
+                crate::par::pool_threads()
+            };
+            deflaters.zip(mask_deflaters).and_then(|(image, mask)| {
+                let total_chunks = image.saturating_add(mask);
+                let retained = if total_chunks > 0 { workers.checked_mul(crate::deflate_compress::KEPT_BYTES)? } else { 0 };
+                let pads = total_chunks.min(active).checked_mul(crate::deflate_compress::PAD_BYTES)?;
+                retained.checked_add(pads)
+            })
         } else {
             Some(0)
         };
@@ -5609,26 +5623,34 @@ impl CogWriter {
         // the pool has threads. Each thread that deflates (the mask's tiles, or the chunks of a
         // DEFLATE or LERC_DEFLATE COG) keeps Deflate's scratch for the next.
         let (threads, (image, mask)) = (crate::par::threads(), self.chunk_work());
-        // Deflate scratch is thread-local on pool workers and persists after each task, so any of
-        // `pool_threads()` workers (and the calling thread when `threads <= 1` runs sequentially)
-        // may retain a copy from earlier calls even under a smaller scoped thread limit. Unmasked
-        // non-Deflate COGs (such as the default LZW 304 MiB path) charge zero scratch.
+        // Deflate's matchfinder and sequence reserve are thread-local on pool workers and persist
+        // after each task, so any of `pool_threads()` workers (and the calling thread when
+        // `threads <= 1` runs sequentially) may retain a copy from earlier calls even under a
+        // smaller scoped thread limit. Its padded windows live on the stack of active calls only.
+        // Unmasked non-Deflate COGs (such as the default LZW 304 MiB path) charge zero scratch.
         let deflate_workers = if threads <= 1 {
             let pool = crate::par::pool_threads();
             if pool > 1 { pool.saturating_add(1) } else { 1 }
         } else {
             crate::par::pool_threads().max(1)
         };
-        let deflate_scratch = if any_masked || matches!(self.encoding.0, Compression::Deflate | Compression::LercDeflate) {
-            deflate_workers.saturating_mul(crate::deflate_compress::SCRATCH_BYTES)
-        } else {
-            0
-        };
+        let uses_deflate = matches!(self.encoding.0, Compression::Deflate | Compression::LercDeflate);
+        let deflate_scratch =
+            if any_masked || uses_deflate { deflate_workers.saturating_mul(crate::deflate_compress::KEPT_BYTES) } else { 0 };
+        let image_deflaters = if uses_deflate { most_at_once(|c| c.image_chunks) } else { 0 };
+        let mask_deflaters = if any_masked { most_at_once(|c| c.mask_tiles) } else { 0 };
+        let active_deflaters =
+            if at_once <= 1 { image_deflaters.max(mask_deflaters) } else { image_deflaters.saturating_add(mask_deflaters) };
+        #[cfg(not(target_family = "wasm"))]
+        let pad_threads = if self.in_flight.is_empty() { threads } else { crate::par::pool_threads().max(threads) };
+        #[cfg(target_family = "wasm")]
+        let pad_threads = threads;
+        let deflate_pads = pad_threads.min(active_deflaters).saturating_mul(crate::deflate_compress::PAD_BYTES);
         let working = [
             image.saturating_mul(threads.min(most_at_once(|c| c.image_chunks))),
             mask.saturating_mul(threads.min(most_at_once(|c| c.mask_tiles))),
         ];
-        let compression = sum(&[most_at_once(|c| c.bytes), sum(&working)]);
+        let compression = sum(&[most_at_once(|c| c.bytes), sum(&working), deflate_pads]);
         // Per-thread Deflate scratch persists across calls, so it stays live during both block
         // work and compression without being double-counted.
         let held = sum(&terms).saturating_add(deflate_scratch);
@@ -6938,6 +6960,13 @@ mod tests {
             assert!(zstd >= none + 4 * (2 << 20), "{zstd} bytes against {none}");
             let (masked, plain) = (total("NONE", true, 32), total("NONE", false, 32));
             assert!(masked >= plain + 4 * crate::deflate_compress::SCRATCH_BYTES, "{masked} bytes against {plain}");
+            // Under scoped thread limits, `TiffRows` charges `PAD_BYTES` only for active threads
+            // while retaining `KEPT_BYTES` across warm pool workers (plus the caller when `<= 1`).
+            let diff_4 = masked - plain;
+            let diff_2 = crate::with_thread_limit(2, || total("NONE", true, 32) - total("NONE", false, 32));
+            assert_eq!(diff_4 - diff_2, 2 * crate::deflate_compress::PAD_BYTES);
+            let diff_1 = crate::with_thread_limit(1, || total("NONE", true, 32) - total("NONE", false, 32));
+            assert_eq!(diff_1 - diff_2, crate::deflate_compress::KEPT_BYTES - crate::deflate_compress::PAD_BYTES);
             // The padded samples of four threads' chunks: tiles of 256 x 256 UInt16 on a raster 64
             // rows high are mostly padding, where its own rows are small.
             let options = crate::RasterWriteOptions {
@@ -8291,7 +8320,22 @@ mod tests {
         let strip_rows = 512;
         let strip_bytes = 4096 * strip_rows * std::mem::size_of::<u16>();
         let pool = crate::par::pool_threads();
-        let expected_single = if pool > 1 { pool.saturating_add(1) } else { 1 } * crate::deflate_compress::SCRATCH_BYTES;
+        let expected_single = if pool > 1 { pool.saturating_add(1) } else { 1 } * crate::deflate_compress::KEPT_BYTES;
+        let expected_pool = pool.max(1) * crate::deflate_compress::KEPT_BYTES;
+        crate::with_thread_limit(2, || {
+            let plain_bytes = plain.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
+            let deflate_bytes = deflate.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
+            assert!(
+                deflate_bytes >= plain_bytes + expected_pool,
+                "DEFLATE under thread limit 2 ({deflate_bytes}) must reserve retained pool scratch ({expected_pool}) over uncompressed ({plain_bytes})"
+            );
+            if pool > 2 {
+                // In `runs_in_turn` mode (`2 < pool`), overview `block_work` dominates `compression`,
+                // so only retained `pool * KEPT_BYTES` is added to `held` (idle threads never add
+                // call-local `PAD_BYTES`).
+                assert_eq!(deflate_bytes - plain_bytes, expected_pool);
+            }
+        });
         crate::with_thread_limit(1, || {
             let plain_bytes = plain.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
             let deflate_bytes = deflate.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
@@ -8311,15 +8355,88 @@ mod tests {
                 "wider Float64 source strip ({expected_extra} B) must be added to admission without clamping"
             );
         });
-        let expected_pool = pool.max(1) * crate::deflate_compress::SCRATCH_BYTES;
-        crate::with_thread_limit(2, || {
-            let plain_bytes = plain.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
-            let deflate_bytes = deflate.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
-            assert!(
-                deflate_bytes >= plain_bytes + expected_pool,
-                "DEFLATE under thread limit 2 ({deflate_bytes}) must reserve retained pool scratch ({expected_pool}) over uncompressed ({plain_bytes})"
-            );
+    }
+
+    /// Under a scoped thread limit, GeoTIFF row flushes and COG compression reserve retained
+    /// Deflate scratch (`KEPT_BYTES`) for pool workers (plus the calling thread when limited to 1)
+    /// and call-local padded windows (`PAD_BYTES`) only for active compressing threads (expanding
+    /// to the pool while unrestricted COG compression jobs remain in flight).
+    #[test]
+    fn deflate_admission_separates_retained_pool_scratch_from_active_pads() {
+        let (cols, rows) = (256, 64);
+        let config = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U16, ..Default::default() };
+        let mut header = crate::RasterDataset::new(Raster::from_data_native(config, RasterData::U16(vec![0; cols * rows])).unwrap(), false);
+        header.raster.data = RasterData::U16(Vec::new());
+        let dir = tempfile::tempdir().unwrap();
+        let make_rows = |name: &str, compress: &str| {
+            let options = crate::RasterWriteOptions {
+                creation_options: vec![("COMPRESS".into(), compress.into()), ("BLOCKYSIZE".into(), "1".into())],
+                ..Default::default()
+            };
+            TiffRows::create(dir.path().join(name).to_str().unwrap(), &header, &options, None).unwrap()
+        };
+        let plain_rows = make_rows("plain_rows.tif", "NONE");
+        let deflate_rows = make_rows("deflate_rows.tif", "DEFLATE");
+        let pool = crate::par::pool_threads();
+        let single_workers = if pool > 1 { pool.saturating_add(1) } else { 1 };
+        let pool_workers = pool.max(1);
+        let results_delta = |k: usize| deflate_rows.flush_results_bytes(k).unwrap() - plain_rows.flush_results_bytes(k).unwrap();
+        crate::with_thread_limit(1, || {
+            let plain = plain_rows.row_working_set_bytes(cols * 2, 2, 0, 0, 0, 2).unwrap();
+            let deflate = deflate_rows.row_working_set_bytes(cols * 2, 2, 0, 0, 0, 2).unwrap();
+            let expected = results_delta(2) + single_workers * crate::deflate_compress::KEPT_BYTES + crate::deflate_compress::PAD_BYTES;
+            assert_eq!(deflate - plain, expected);
         });
+        crate::with_thread_limit(2, || {
+            let plain = plain_rows.row_working_set_bytes(cols * 2, 2, 0, 0, 0, 2).unwrap();
+            let deflate = deflate_rows.row_working_set_bytes(cols * 2, 2, 0, 0, 0, 2).unwrap();
+            let active = crate::par::threads().clamp(1, 2);
+            let expected =
+                results_delta(2) + pool_workers * crate::deflate_compress::KEPT_BYTES + active * crate::deflate_compress::PAD_BYTES;
+            assert_eq!(deflate - plain, expected);
+        });
+
+        let cog_cfg = crate::raster::RasterConfig { cols: 1, rows: 1, bands: 1, data_type: DataType::U16, ..Default::default() };
+        let mut cog_header = Raster::from_data_native(cog_cfg, RasterData::U16(vec![0])).unwrap();
+        cog_header.cols = 4096;
+        cog_header.rows = 1024;
+        cog_header.data = RasterData::U16(Vec::new());
+        let plain_opts =
+            TiffOptions { cog: true, tile_size: Some(512), overview_count: Some(0), compression: Compression::None, ..Default::default() };
+        let deflate_opts = TiffOptions { compression: Compression::Deflate, ..plain_opts.clone() };
+        #[cfg_attr(target_family = "wasm", allow(unused_mut))]
+        let mut plain_cog = CogWriter::create(dir.path().join("plain_cog.tif").to_str().unwrap(), &cog_header, &plain_opts).unwrap();
+        #[cfg_attr(target_family = "wasm", allow(unused_mut))]
+        let mut deflate_cog = CogWriter::create(dir.path().join("deflate_cog.tif").to_str().unwrap(), &cog_header, &deflate_opts).unwrap();
+        let strip_rows = 512;
+        let strip_bytes = 4096 * strip_rows * std::mem::size_of::<u16>();
+        let chunk_delta = deflate_cog.chunk_work().0 - plain_cog.chunk_work().0;
+        let encoded_delta = deflate_cog.encoded_bytes(0, strip_rows) - plain_cog.encoded_bytes(0, strip_rows);
+        crate::with_thread_limit(1, || {
+            let plain = plain_cog.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
+            let deflate = deflate_cog.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
+            let expected =
+                single_workers * crate::deflate_compress::KEPT_BYTES + encoded_delta + chunk_delta + crate::deflate_compress::PAD_BYTES;
+            assert_eq!(deflate - plain, expected);
+        });
+        #[cfg(not(target_family = "wasm"))]
+        if pool > 1 {
+            let (_tx_p, rx_p) = std::sync::mpsc::sync_channel(1);
+            let (_tx_d, rx_d) = std::sync::mpsc::sync_channel(1);
+            plain_cog.in_flight.push_back((0, strip_rows, rx_p));
+            deflate_cog.in_flight.push_back((0, strip_rows, rx_d));
+            crate::with_thread_limit(1, || {
+                let plain = plain_cog.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
+                let deflate = deflate_cog.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
+                let expected = single_workers * crate::deflate_compress::KEPT_BYTES
+                    + 2 * encoded_delta
+                    + chunk_delta
+                    + pool.min(16) * crate::deflate_compress::PAD_BYTES;
+                assert_eq!(deflate - plain, expected);
+            });
+            plain_cog.in_flight.clear();
+            deflate_cog.in_flight.clear();
+        }
     }
 
     /// Supplied overviews are refused where they cannot be written as given: another band count,
