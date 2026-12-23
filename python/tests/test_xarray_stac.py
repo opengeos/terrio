@@ -839,13 +839,16 @@ def test_any_computation_has_the_windows_it_reads_fetched_in_order(
         item["properties"]["proj:shape"] = [512, 512]
         item["bbox"] = None
         items.append(item)
-    opened, plan, tell = _stac._opened_ahead, _stac._ReadAhead.plan, _stac._Sequence.next
+    start, plan, tell = _stac._ReadAhead.start, _stac._ReadAhead.plan, _stac._Sequence.next
     take = _stac._ReadAhead.take
     fetched, planned, read, guessed = [], [], [], []
 
-    def recorded(path, window, *args):
-        fetched.append((path, window))
-        return opened(path, window, *args)
+    def recorded(self, key, *args):  # started, as a read can come before its fetch runs
+        new = key not in self._files
+        started = start(self, key, *args)
+        if new and started:
+            fetched.append(key[:2])
+        return started
 
     def in_order(self, windows, owner=None):
         windows = list(windows)
@@ -860,7 +863,7 @@ def test_any_computation_has_the_windows_it_reads_fetched_in_order(
         guessed.append(args)
         return tell(self, *args)
 
-    monkeypatch.setattr(_stac, "_opened_ahead", recorded)
+    monkeypatch.setattr(_stac._ReadAhead, "start", recorded)
     monkeypatch.setattr(_stac._ReadAhead, "plan", in_order)
     monkeypatch.setattr(_stac._ReadAhead, "take", taken)
     monkeypatch.setattr(_stac._Sequence, "next", told)
@@ -909,7 +912,7 @@ def test_any_computation_has_the_windows_it_reads_fetched_in_order(
                 )
                 assert len(planned) == len(set(planned)) == len(read) == count, name
                 assert sorted(planned) == sorted(read), name
-                # Those whose turn came before a thread was free are read without it.
+                # Those whose turn came before there was room are read without it.
                 assert len(fetched) == len(set(fetched)) >= count // 2, name
                 assert set(fetched) <= set(planned), name
                 assert not guessed, name
@@ -1635,7 +1638,7 @@ def test_reprojected_and_coarser_items_are_fetched_ahead(
         ).red  # fmt: skip
 
     plan, take = _stac._ReadAhead.plan, _stac._ReadAhead.take
-    prefetched = _stac._opened_ahead
+    start = _stac._ReadAhead.start
     planned, read, fetched, on = [], [], [], [True]
 
     def planned_too(self, windows, owner=None):
@@ -1647,13 +1650,16 @@ def test_reprojected_and_coarser_items_are_fetched_ahead(
         read.append(key)
         return take(self, key)
 
-    def recorded(path, window, callers, on_level=None, *args):
-        fetched.append((path, window, on_level and on_level.args[1]))
-        return prefetched(path, window, callers, on_level, *args)
+    def recorded(self, key, *args):  # started, as a read can come before its fetch runs
+        new = key not in self._files
+        started = on[0] and start(self, key, *args)
+        if new and started:
+            fetched.append(key)
+        return started
 
     monkeypatch.setattr(_stac._ReadAhead, "plan", planned_too)
     monkeypatch.setattr(_stac._ReadAhead, "take", taken)
-    monkeypatch.setattr(_stac, "_opened_ahead", recorded)
+    monkeypatch.setattr(_stac._ReadAhead, "start", recorded)
     monkeypatch.setattr(_stac, "_AHEAD", _stac._ReadAhead())
     try:
         expected = cube(tmp_path).values
@@ -1666,10 +1672,7 @@ def test_reprojected_and_coarser_items_are_fetched_ahead(
             terrio.clear_http_cache()
             remote = cube(server.url)
             server.log.clear()
-            with monkeypatch.context() as patch:
-                if not ahead:
-                    patch.setattr(_stac._ReadAhead, "start", lambda *args: False)
-                np.testing.assert_array_equal(remote.values, expected)
+            np.testing.assert_array_equal(remote.values, expected)
             requests.append(len(server.log))
             if not ahead:
                 read.clear()
