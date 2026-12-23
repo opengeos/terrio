@@ -27,6 +27,7 @@ env:
   # `ci:all` pull request or a `ci-fix/` branch whose platform label (`ci:macos` / `ci:windows`)
   # starts a runner.
   NEXTEST_PROFILE: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'ci-fix/') || contains(github.event.pull_request.labels.*.name, 'ci:all')) && 'default' || 'pr' }}
+  PYTEST_ADDOPTS: ${{ !(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'ci-fix/') || contains(github.event.pull_request.labels.*.name, 'ci:all')) && '--ignore=tests/test_memory_scaling.py' || '' }}
 
 jobs:
   # The runners the labels or the manual run ask for: a JSON list, empty for none.
