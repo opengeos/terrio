@@ -3781,8 +3781,8 @@ impl<'a> ChunkedOutput<'a> {
     }
 
     /// Writes the chunks `produce` passes to its callback, to a layer of the fields, geometry type
-    /// and CRS of `schema`. `produce` runs on another thread (in turn on WebAssembly), ahead of
-    /// the writing by a chunk. The output is created with the first chunk, so a failure before it
+    /// and CRS of `schema`. `produce` runs on another thread, ahead of the
+    /// writing by a chunk (on WebAssembly, on the caller's thread). The output is created with the first chunk, so a failure before it
     /// leaves none, and a later one removes it; a file already there is replaced only once the new
     /// one is complete.
     pub(crate) fn write(

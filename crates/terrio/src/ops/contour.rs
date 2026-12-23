@@ -229,9 +229,9 @@ pub fn contour_lazy(src: &mut crate::LazyRaster, options: &ContourOptions) -> Re
 ///
 /// # Errors
 ///
-/// Those of [`contour_lazy`] and of writing the output, and [`Error::ResourceLimit`] when a
-/// GeoParquet or Shapefile output written this way gets more than 2^31 contours, whose IDs its
-/// 32-bit column cannot hold.
+/// Those of [`contour_lazy`] and of writing the output (a Shapefile holds at most 4 GB), and
+/// [`Error::ResourceLimit`] when a GeoParquet output written this way gets more than 2^31 contours,
+/// whose IDs its 32-bit column cannot hold.
 pub fn contour_to_path(src: &mut crate::LazyRaster, options: &ContourOptions, path: &str, write: &crate::VectorWriteOptions) -> Result<()> {
     write_contours(src, options, path, write, CHUNK_BYTES)
 }
