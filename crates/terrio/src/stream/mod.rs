@@ -3395,7 +3395,6 @@ pub fn can_convert_stream(src: &str, dst: &str, options: &ConvertOptions) -> boo
             }
         })
         && !same_dataset(src, dst, output_driver(dst, options))
-        && (!out.is_some_and(is_staged_single_file) || crate::drivers::gtiff_update::existing_file_survives_a_failed_write(dst))
         && !raster_only_gpkg()
         && (input != Some(VectorDriver::Interlis) || starts_as_transfer(src))
 }
@@ -3531,7 +3530,14 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
             }
             let mut translators = readers.iter().map(|r| Translator::new(r.layer(), &options.translate)).collect::<Result<Vec<_>>>()?;
             let schemas: Vec<Layer> = translators.iter().map(|t| t.schema().clone()).collect();
-            let staged = stage_output(dst, driver)?;
+            let staged = match prepare_staged_output(dst, driver)? {
+                StagedDestination::Direct => None,
+                StagedDestination::Staged(s) => Some(s),
+                StagedDestination::UnsafeExisting => {
+                    drop(readers);
+                    return convert_whole(src, dst, options);
+                }
+            };
             let Some(mut sink) = GpkgLayersSink::create(
                 written_path(&staged, dst),
                 &schemas,
@@ -3604,7 +3610,14 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     } else {
         None
     };
-    let staged = stage_output(dst, driver)?;
+    let staged = match prepare_staged_output(dst, driver)? {
+        StagedDestination::Direct => None,
+        StagedDestination::Staged(s) => Some(s),
+        StagedDestination::UnsafeExisting => {
+            drop(reader);
+            return convert_whole(src, dst, options);
+        }
+    };
     let write = staged_options(&staged, dst, driver, &options.write);
     let mut writer = FeatureWriter::create(written_path(&staged, dst), translator.schema(), profile.as_ref(), &write)?;
     let has_output = writer.sink.has_output();
@@ -3689,13 +3702,28 @@ fn is_staged_single_file(driver: VectorDriver) -> bool {
     matches!(driver, VectorDriver::GeoJSON | VectorDriver::GeoJSONSeq | VectorDriver::CSV | VectorDriver::GPKG | VectorDriver::Parquet)
 }
 
-/// The temporary file beside an output that is already there, where a streamed conversion to a
-/// driver that writes one file goes, renamed over it by [`finish_output`] once written: a conversion
-/// that fails then leaves that file as it was. The drivers left out do not need it: a FlatGeobuf is
-/// staged by its own writer, tiles are written when the features are all read, and a Shapefile is
-/// several files (its profile pass reads the source before they are created).
-fn stage_output(dst: &str, driver: VectorDriver) -> Result<Option<Staged>> {
-    if is_staged_single_file(driver) { stage_existing(dst) } else { Ok(None) }
+enum StagedDestination {
+    Direct,
+    Staged(Staged),
+    UnsafeExisting,
+}
+
+/// Prepares staging for a single-file output that already exists. If an existing non-empty local
+/// file cannot be staged (for example, a hard-linked file, owner mismatch, or non-writable parent
+/// directory), returns [`StagedDestination::UnsafeExisting`] so the caller can fall back to
+/// whole-layer conversion and complete validation before touching `dst`.
+fn prepare_staged_output(dst: &str, driver: VectorDriver) -> Result<StagedDestination> {
+    if !is_staged_single_file(driver) {
+        return Ok(StagedDestination::Direct);
+    }
+    if let Some(staged) = stage_existing(dst)? {
+        return Ok(StagedDestination::Staged(staged));
+    }
+    let existing_non_empty = matches!(
+        crate::vfs::Location::parse(dst),
+        crate::vfs::Location::Local(local) if std::fs::metadata(&local).is_ok_and(|m| m.is_file() && m.len() > 0)
+    );
+    if existing_non_empty { Ok(StagedDestination::UnsafeExisting) } else { Ok(StagedDestination::Direct) }
 }
 
 /// Where a conversion to `dst` writes: the staged file, when there is one.
@@ -3804,7 +3832,11 @@ fn convert_sorted_osm(data: &mut File, src: &str, dst: &str, options: &ConvertOp
     #[cfg(feature = "sqlite")]
     if driver == VectorDriver::GPKG {
         let out: Vec<Layer> = translators.iter().map(|t| t.schema().clone()).collect();
-        let staged = stage_output(dst, driver)?;
+        let staged = match prepare_staged_output(dst, driver)? {
+            StagedDestination::Direct => None,
+            StagedDestination::Staged(s) => Some(s),
+            StagedDestination::UnsafeExisting => return convert_whole(src, dst, options),
+        };
         let Some(mut sink) = GpkgLayersSink::create(
             written_path(&staged, dst),
             &out,
@@ -3860,7 +3892,11 @@ fn convert_sorted_osm(data: &mut File, src: &str, dst: &str, options: &ConvertOp
         None
     };
     let translator = &mut translators[0];
-    let staged = stage_output(dst, driver)?;
+    let staged = match prepare_staged_output(dst, driver)? {
+        StagedDestination::Direct => None,
+        StagedDestination::Staged(s) => Some(s),
+        StagedDestination::UnsafeExisting => return convert_whole(src, dst, options),
+    };
     let write = staged_options(&staged, dst, driver, &options.write);
     let mut writer = FeatureWriter::create(written_path(&staged, dst), translator.schema(), profile.as_ref(), &write)?;
     let has_output = writer.sink.has_output();

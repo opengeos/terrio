@@ -815,8 +815,11 @@ fn streamed_centroid_make_valid_and_buffer_match_whole_layer_outputs() {
     // Multi-layer GeoPackage must still validate the destination before opening a sink.
     let remote = run(&["centroid", "multi.gpkg", "http://example.com/out.gpkg"], d);
     assert!(!remote.status.success());
+    let remote_err = String::from_utf8_lossy(&remote.stderr);
+    assert!(remote_err.contains("http://example.com/out.gpkg") || remote_err.contains("local"), "{remote_err}");
 
-    // Existing hard-linked destination must survive a failed buffer command intact.
+    // Existing hard-linked destination must survive a failed buffer command intact and still
+    // succeed when the input is valid.
     #[cfg(unix)]
     {
         let keep = d.join("keep.geojson");
@@ -828,5 +831,8 @@ fn streamed_centroid_make_valid_and_buffer_match_whole_layer_outputs() {
         assert!(!failed.status.success());
         assert_eq!(std::fs::read(&keep).unwrap(), original);
         assert_eq!(std::fs::read(&link).unwrap(), original);
+
+        ok(&["centroid", "mixed.gpkg", "keep.geojson"], d);
+        assert_eq!(first(&keep).features.len(), 3);
     }
 }
