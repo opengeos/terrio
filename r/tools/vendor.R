@@ -279,6 +279,107 @@ if (status != 0L) {
   stop("cargo vendor --locked failed in staging directory with exit code ", status, call. = FALSE)
 }
 
+cargo_tree_pkgs <- function(manifest_path, offline = FALSE, vdir = NULL) {
+  cmd_args <- c(
+    "tree", "--locked", "--all-features", "--target", "all",
+    "-e", "normal,build", "--prefix", "none", "-f", shQuote("{p}"),
+    "--manifest-path", shQuote(manifest_path)
+  )
+  if (isTRUE(offline)) {
+    abs_vdir <- normalizePath(vdir, winslash = "/", mustWork = TRUE)
+    cmd_args <- c(
+      cmd_args,
+      "--offline",
+      "--config", shQuote('source.crates-io.replace-with="vendored-sources"'),
+      "--config", shQuote(sprintf('source.vendored-sources.directory="%s"', abs_vdir))
+    )
+  }
+  out <- suppressWarnings(system2("cargo", cmd_args, stdout = TRUE, stderr = FALSE))
+  exit_status <- attr(out, "status")
+  if (!is.null(exit_status) && exit_status != 0L) {
+    stop(sprintf("cargo tree failed (offline=%s) with exit code %d.", offline, exit_status), call. = FALSE)
+  }
+  out <- trimws(out)
+  out <- out[nzchar(out)]
+  keys <- vapply(out, function(line) {
+    toks <- strsplit(line, "\\s+")[[1L]]
+    if (length(toks) < 2L) return("")
+    paste(toks[1L], sub("^v", "", toks[2L]))
+  }, character(1L), USE.NAMES = FALSE)
+  sort(unique(keys[nzchar(keys)]))
+}
+
+strip_unused_manifest <- function(lines) {
+  keep_line <- rep(TRUE, length(lines))
+  drop_sec <- FALSE
+  for (li in seq_along(lines)) {
+    ln <- lines[li]
+    if (grepl("^\\s*\\[", ln)) {
+      drop_sec <- grepl(
+        "^\\s*(\\[\\[(bin|example|test|bench)\\]\\]|\\[(target\\..*\\.)?dev-dependencies(\\.|\\]))",
+        ln
+      )
+    }
+    if (drop_sec) keep_line[li] <- FALSE
+  }
+  lines[keep_line]
+}
+
+extract_section_field <- function(lines, section_header, key) {
+  in_sec <- FALSE
+  for (ln in lines) {
+    if (grepl("^\\s*\\[", ln)) {
+      in_sec <- grepl(paste0("^\\s*\\[", section_header, "\\]\\s*$"), ln)
+      next
+    }
+    if (in_sec && grepl(paste0("^\\s*", key, "\\s*="), ln)) {
+      val <- sub(paste0("^\\s*", key, "\\s*=\\s*"), "", ln)
+      val <- sub("\\s*#.*$", "", val)
+      return(trimws(val))
+    }
+  }
+  ""
+}
+
+find_stub_targets <- function(lines, crate_path) {
+  targets <- character(0)
+  has_lib_sec <- any(grepl("^\\s*\\[lib\\]\\s*$", lines))
+  if (has_lib_sec) {
+    lib_path <- gsub('^"|"$|^\'|\'$', "", extract_section_field(lines, "lib", "path"))
+    targets <- c(targets, if (nzchar(lib_path)) lib_path else "src/lib.rs")
+  } else if (file.exists(file.path(crate_path, "src", "lib.rs"))) {
+    targets <- c(targets, "src/lib.rs")
+  }
+
+  raw_build <- extract_section_field(lines, "package", "build")
+  if (nzchar(raw_build)) {
+    if (!identical(raw_build, "false") && !identical(raw_build, '"false"') && !identical(raw_build, "'false'")) {
+      build_path <- gsub('^"|"$|^\'|\'$', "", raw_build)
+      if (nzchar(build_path)) targets <- c(targets, build_path)
+    }
+  } else if (file.exists(file.path(crate_path, "build.rs"))) {
+    targets <- c(targets, "build.rs")
+  }
+  unique(targets)
+}
+
+rewrite_empty_checksum <- function(csum_path) {
+  if (!file.exists(csum_path)) return(invisible(NULL))
+  if (has_jsonlite) {
+    csum_obj <- jsonlite::fromJSON(csum_path, simplifyVector = FALSE)
+    csum_obj$files <- structure(list(), names = character(0))
+    writeLines(jsonlite::toJSON(csum_obj, auto_unbox = TRUE), csum_path, useBytes = TRUE)
+  } else {
+    raw_csum <- paste(readLines(csum_path, warn = FALSE), collapse = "")
+    pkg_hash <- regmatches(raw_csum, regexpr('"package"\\s*:\\s*"[0-9a-fA-F]+"', raw_csum))
+    if (length(pkg_hash) == 1L && nzchar(pkg_hash)) {
+      writeLines(sprintf('{"files":{},%s}', pkg_hash), csum_path, useBytes = TRUE)
+    }
+  }
+}
+
+used_pkgs <- cargo_tree_pkgs(r_toml, offline = FALSE)
+
 extract_field <- function(lines, key) {
   hit <- grep(paste0("^\\s*", key, "\\s*="), lines, value = TRUE)
   if (!length(hit)) return("")
@@ -323,12 +424,14 @@ annotate_license_choice <- function(lic) {
 }
 
 has_jsonlite <- requireNamespace("jsonlite", quietly = TRUE)
+engine_crates <- file.path(stage_engine, c("terrio", "terrio-crs"))
 crates <- c(
-  file.path(stage_engine, c("terrio", "terrio-crs")),
+  engine_crates,
   sort(list.dirs(vendor_dir, full.names = TRUE, recursive = FALSE))
 )
 entries <- character(0)
 license_counts <- list()
+stub_count <- 0L
 
 for (crate_path in crates) {
   toml_path <- file.path(crate_path, "Cargo.toml")
@@ -351,31 +454,68 @@ for (crate_path in crates) {
   entries <- c(entries, sprintf("- %s %s (%s): %s", nm, ver, lic_recorded, auth))
   license_counts[[lic_recorded]] <- (license_counts[[lic_recorded]] %||% 0L) + 1L
 
-  prune_dirs <- file.path(crate_path, c("tests", "benches", "examples", ".github"))
-  pruned_any <- any(dir.exists(prune_dirs))
-  unlink(prune_dirs[dir.exists(prune_dirs)], recursive = TRUE, expand = FALSE)
-
   csum_path <- file.path(crate_path, ".cargo-checksum.json")
-  if (pruned_any && file.exists(csum_path)) {
-    if (has_jsonlite) {
-      csum_obj <- jsonlite::fromJSON(csum_path, simplifyVector = FALSE)
-      if (is.list(csum_obj$files) && length(csum_obj$files)) {
-        keep_mask <- vapply(
-          names(csum_obj$files),
-          function(rel) file.exists(file.path(crate_path, rel)),
-          logical(1L)
-        )
-        csum_obj$files <- csum_obj$files[keep_mask]
-      }
-      writeLines(jsonlite::toJSON(csum_obj, auto_unbox = TRUE), csum_path, useBytes = TRUE)
-    } else {
-      raw_csum <- paste(readLines(csum_path, warn = FALSE), collapse = "")
-      pkg_hash <- regmatches(raw_csum, regexpr('"package"\\s*:\\s*"[0-9a-fA-F]+"', raw_csum))
-      if (length(pkg_hash) == 1L && nzchar(pkg_hash)) {
-        writeLines(sprintf('{"files":{},%s}', pkg_hash), csum_path, useBytes = TRUE)
+  is_engine <- crate_path %in% engine_crates
+  pkg_key <- paste(nm, ver)
+
+  if (!is_engine && !(pkg_key %in% used_pkgs)) {
+    stub_count <- stub_count + 1L
+    stub_targets <- find_stub_targets(lines, crate_path)
+    writeLines(strip_unused_manifest(lines), toml_path, useBytes = TRUE)
+    rewrite_empty_checksum(csum_path)
+
+    existing <- list.files(crate_path, full.names = TRUE, all.files = TRUE, no.. = TRUE)
+    keep_paths <- file.path(crate_path, c("Cargo.toml", ".cargo-checksum.json"))
+    to_remove <- existing[!(existing %in% keep_paths)]
+    if (length(to_remove)) {
+      unlink(to_remove, recursive = TRUE, force = TRUE, expand = FALSE)
+    }
+
+    stub_msg <- sprintf(
+      'compile_error!("vendored crate \'%s %s\' was omitted because no build uses it");',
+      nm, ver
+    )
+    for (rel in stub_targets) {
+      target_file <- file.path(crate_path, rel)
+      dir.create(dirname(target_file), recursive = TRUE, showWarnings = FALSE)
+      writeLines(stub_msg, target_file, useBytes = TRUE)
+    }
+  } else {
+    prune_dirs <- file.path(crate_path, c("tests", "benches", "examples", ".github"))
+    pruned_any <- any(dir.exists(prune_dirs))
+    unlink(prune_dirs[dir.exists(prune_dirs)], recursive = TRUE, expand = FALSE)
+
+    if (pruned_any && file.exists(csum_path)) {
+      if (has_jsonlite) {
+        csum_obj <- jsonlite::fromJSON(csum_path, simplifyVector = FALSE)
+        if (is.list(csum_obj$files) && length(csum_obj$files)) {
+          keep_mask <- vapply(
+            names(csum_obj$files),
+            function(rel) file.exists(file.path(crate_path, rel)),
+            logical(1L)
+          )
+          csum_obj$files <- csum_obj$files[keep_mask]
+        }
+        writeLines(jsonlite::toJSON(csum_obj, auto_unbox = TRUE), csum_path, useBytes = TRUE)
+      } else {
+        rewrite_empty_checksum(csum_path)
       }
     }
   }
+}
+
+used_after <- cargo_tree_pkgs(r_toml, offline = TRUE, vdir = vendor_dir)
+if (!setequal(used_pkgs, used_after)) {
+  only_before <- setdiff(used_pkgs, used_after)
+  only_after <- setdiff(used_after, used_pkgs)
+  stop(
+    sprintf(
+      "Offline cargo tree mismatch after stubbing (missing: [%s]; extra: [%s]).",
+      paste(only_before, collapse = ", "),
+      paste(only_after, collapse = ", ")
+    ),
+    call. = FALSE
+  )
 }
 
 lic_summary <- sprintf("  * %s (%d crate(s))", names(license_counts), unlist(license_counts))
@@ -414,10 +554,11 @@ if (tar_status != 0L || !file.exists(archive_path)) {
 
 if (no_build) {
   message(sprintf(
-    "Staged standalone offline R package directory: %s (vendor.tar.xz = %.2f MiB across %d crates).",
+    "Staged standalone offline R package directory: %s (vendor.tar.xz = %.2f MiB across %d crates; %d stubbed).",
     stage_pkg,
     file.info(archive_path)$size / 1024^2,
-    length(entries)
+    length(entries),
+    stub_count
   ))
 } else {
   r_bin <- file.path(R.home("bin"), "R")
@@ -437,11 +578,12 @@ if (no_build) {
   tarball <- file.path(out_dir, sprintf("terrio_%s.tar.gz", pkg_ver))
   stage_note <- if (length(stage_arg)) sprintf("; staged directory: %s", stage_pkg) else ""
   message(sprintf(
-    "Built standalone offline source tarball: %s (%.2f MiB; vendor.tar.xz = %.2f MiB across %d crates%s).",
+    "Built standalone offline source tarball: %s (%.2f MiB; vendor.tar.xz = %.2f MiB across %d crates; %d stubbed%s).",
     tarball,
     file.info(tarball)$size / 1024^2,
     file.info(archive_path)$size / 1024^2,
     length(entries),
+    stub_count,
     stage_note
   ))
 }
