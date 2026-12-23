@@ -137,8 +137,8 @@ fn new_columns(enc: &ArrowEncoder, h: &FgbHeader, keep: Option<&[usize]>, rows: 
 }
 
 /// The record batch `enc` encodes of the features whose size-prefixed flatbuffers start at `starts`
-/// in `data`, the first being feature `first` of the file, with the file's columns `keep` (all
-/// without it).
+/// in `data`, the first being feature `first` of the file, with the file's columns `keep` (or all
+/// columns when `keep` is `None`).
 pub(crate) fn record_batch(
     data: &[u8],
     starts: &[usize],
@@ -559,8 +559,63 @@ mod tests {
                 }
             };
             assert_eq!(error, expected);
-            // No features follow, at most the empty batch of a stream that gave none.
-            assert_eq!(stream.next_batch().unwrap().map_or(0, |batch| batch.num_rows()), 0);
+            // No features or spurious empty batch follow a failure.
+            assert!(stream.next_batch().unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn narrowed_reader_keeps_columns_through_reopen_and_fallback_and_blocks_late_narrow() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("narrow.fgb").to_string_lossy().into_owned();
+        let bytes = file(&mut Random(4), FgbType::Point, false, false, 30);
+        std::fs::write(&path, &bytes).unwrap();
+        let keep = &[11, 0, 5];
+        let mut expected = parse(&bytes).unwrap();
+        let fields = std::mem::replace(&mut expected.schema, crate::vector::Schema::new());
+        keep.iter().for_each(|&i| expected.schema.add_field(fields.fields()[i].clone()));
+        for f in &mut expected.features {
+            f.attributes = keep.iter().map(|&i| f.attributes[i].clone()).collect();
+        }
+        // Narrowing persists across `reopen()`.
+        let mut reader = crate::stream::open_layers(&path, &Default::default(), 7).unwrap().remove(0);
+        assert!(reader.narrow(keep).unwrap());
+        let reopened = reader.reopen().expect("FlatGeobuf reopens").unwrap();
+        let enc =
+            ArrowEncoder::new(&expected, &LayerProfile::of(&expected), &ArrowWriteOptions { batch_size: 7, ..Default::default() }).unwrap();
+        let mut stream =
+            ArrowStream::new(reopened, Some(&LayerProfile::of(&expected)), &ArrowWriteOptions { batch_size: 7, ..Default::default() })
+                .unwrap();
+        let mut at = 0;
+        while let Some(batch) = stream.next_batch().unwrap() {
+            let n = batch.num_rows();
+            assert_eq!(batch, enc.encode(&expected.features[at..at + n]).unwrap());
+            at += n;
+        }
+        assert_eq!(at, expected.features.len());
+        // Native GeoArrow encoding falls back to decoded features while honoring selected columns.
+        let geoarrow =
+            ArrowWriteOptions { geometry_encoding: crate::arrow::GeometryEncoding::GeoArrow, batch_size: 7, ..Default::default() };
+        let mut reader = crate::stream::open_layers(&path, &Default::default(), 7).unwrap().remove(0);
+        assert!(reader.narrow(keep).unwrap());
+        let enc = ArrowEncoder::new(&expected, &LayerProfile::of(&expected), &geoarrow).unwrap();
+        let (_, h) = super::super::parse_header(&bytes).unwrap();
+        assert!(!fits(&enc, &h, Some(keep)));
+        let mut stream = ArrowStream::new(reader, Some(&LayerProfile::of(&expected)), &geoarrow).unwrap();
+        let mut at = 0;
+        while let Some(batch) = stream.next_batch().unwrap() {
+            let n = batch.num_rows();
+            assert_eq!(batch, enc.encode(&expected.features[at..at + n]).unwrap());
+            at += n;
+        }
+        assert_eq!(at, expected.features.len());
+        // After reading a record batch, `narrow` and `skip_geometry` return false.
+        let mut reader = crate::stream::open_layers(&path, &Default::default(), 7).unwrap().remove(0);
+        assert!(reader.narrow(keep).unwrap());
+        let enc =
+            ArrowEncoder::new(&expected, &LayerProfile::of(&expected), &ArrowWriteOptions { batch_size: 7, ..Default::default() }).unwrap();
+        assert!(reader.next_record_batch(&enc, 7).unwrap().unwrap().is_some());
+        assert!(!reader.narrow(&[0]).unwrap());
+        assert!(!reader.skip_geometry().unwrap());
     }
 }
