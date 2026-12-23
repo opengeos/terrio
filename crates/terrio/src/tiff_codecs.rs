@@ -868,15 +868,21 @@ impl ChunkCodec {
             return Err(invalid(format!("WebP image of {dw}x{dh}, {w}x{h} expected")));
         }
         // The sizes come from the WebP header (checked against the chunk's): allocated fallibly.
+        let mut tried_fast = false;
         if self.spp == 4 && !alpha && decode::may_be_opaque(raw) {
             let mut rgba = fallible::filled_now(fallible::len(&[w, h, 4], "a TIFF chunk")?, 0u8, "a TIFF chunk")?;
             if decode::opaque::<4>(raw, &d, &mut rgba) {
                 return Ok(rgba);
             }
+            tried_fast = true;
         }
         let size = d.output_buffer_size().ok_or_else(|| invalid("WebP image too large"))?;
         let mut data = fallible::filled_now(size, 0u8, "a TIFF chunk")?;
-        decode::read_image(raw, &mut d, &mut data).map_err(|e| invalid(format!("WebP: {e}")))?;
+        if tried_fast {
+            d.read_image(&mut data).map_err(|e| invalid(format!("WebP: {e}")))?;
+        } else {
+            decode::read_image(raw, &mut d, &mut data).map_err(|e| invalid(format!("WebP: {e}")))?;
+        }
         if self.spp == 4 && !alpha {
             let mut rgba = Vec::new();
             fallible::reserve(&mut rgba, fallible::len(&[data.len() / 3, 4], "a TIFF chunk")?, "a TIFF chunk")?;
