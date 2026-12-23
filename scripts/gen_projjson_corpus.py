@@ -61,7 +61,7 @@ def main():
     assert pyproj.proj_version_str == "9.9.1", pyproj.proj_version_str
     assert pyproj.__version__ == "3.8.0", pyproj.__version__
     pyproj.network.set_network_enabled(False)
-    assert os.environ.get("PROJ_NETWORK") == "OFF"
+    assert os.environ.get("PROJ_NETWORK") == "OFF", "run with PROJ_NETWORK=OFF"
     codes = [("EPSG", c) for c in rows("epsg.tsv.zst", {"C", "V", "K"})]
     codes += [("ESRI", c) for c in rows("esri.tsv.zst", {"C"})]
     lines, skipped, unread = [], [], []

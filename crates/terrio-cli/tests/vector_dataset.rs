@@ -89,6 +89,23 @@ fn concat_writes_to_standard_output() {
     assert!(!out.stdout.is_empty() && out.stdout == std::fs::read(d.join("merged_wide.geojson")).unwrap());
 }
 
+/// The commands that work feature by feature write to standard output what they write to a file.
+#[cfg(unix)]
+#[test]
+fn geometry_commands_write_to_standard_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::write(d.join("a.geojson"), PLACES).unwrap();
+    let commands: [&[&str]; 5] = [&["centroid"], &["buffer", "-d", "1"], &["simplify", "--tolerance", "1"], &["swap-xy"], &["vertices"]];
+    for command in commands {
+        let to = |output: &'static str| [&command[..1], &["a.geojson", output, "-f", "GeoJSON"], &command[1..]].concat();
+        ok(&to("out.geojson"), d);
+        let out = run(&to("/dev/stdout"), d);
+        assert!(out.status.success() && !out.stdout.is_empty(), "{command:?}");
+        assert!(out.stdout == std::fs::read(d.join("out.geojson")).unwrap(), "{command:?}");
+    }
+}
+
 #[test]
 fn set_field_type_create_and_export_schema() {
     let dir = tempfile::tempdir().unwrap();

@@ -2065,8 +2065,9 @@ Maximum-zoom resampling defaults to cubic; `--overview-resampling` selects the
 method at lower zooms. The maximum zoom is rendered from the source, and by
 default (`--overview-source tiles`) each lower-zoom tile resamples the four tiles
 below it, as GDAL builds its overview tiles. Tiles are generated depth first, so
-at most four tiles per zoom level are held in memory, and every source window is
-the size of one maximum-zoom tile: a mosaic without overviews (such as a VRT of
+at most four tiles per zoom level are held in memory, besides the tiles rendered ahead
+(at most two per thread: the maximum-zoom tiles by default, every tile with `--overview-source source`), and every source window is the size of one
+maximum-zoom tile: a mosaic without overviews (such as a VRT of
 thousands of files) can be tiled from zoom 0. The exception is a resumed run that
 rebuilds a missing parent from the source (see `--resume` below), whose window
 is the parent's full footprint. A tile at a resampling-kernel's

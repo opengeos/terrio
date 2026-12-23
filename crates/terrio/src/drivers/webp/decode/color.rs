@@ -12,99 +12,154 @@
 
 //! Conversion of a decoded frame to RGB(A), with libwebp's "fancy" chroma upsampling.
 
+use std::ops::Range;
+
 use super::sse2::*;
 
 /// Pixels converted at once.
 const N: usize = 16;
 
-/// The planes of a frame: chroma has half the resolution of luma, both ways.
+/// Some lines of a frame's planes: chroma has half the resolution of luma, both ways.
 pub(super) struct Planes<'a> {
     pub(super) y: &'a [u8],
     pub(super) u: &'a [u8],
     pub(super) v: &'a [u8],
-    /// The samples from a luma row to the next; half as many for chroma.
+    /// The samples from a luma line to the next; half as many for chroma.
     pub(super) stride: usize,
+    /// The frame's luma line `top` is the `above`th here. Both are even.
+    pub(super) top: usize,
+    pub(super) above: usize,
 }
 
-/// Writes the frame's first `width` x `height` pixels as `S` samples each: RGB, then opaque alpha
-/// if `S` is 4.
-pub(super) fn to_rgb<const S: usize>(planes: &Planes, width: usize, height: usize, out: &mut [u8]) {
-    let (half, chroma, last) = (planes.stride / 2, width.div_ceil(2), height.div_ceil(2) - 1);
-    // One more pixel than the row at its start, and up to a block of them at its end.
-    let size = (width + 1).next_multiple_of(N) + 2 * N;
-    let (mut u, mut v) = (vec![0u8; size], vec![0u8; size]);
-    for (r, out) in out.chunks_exact_mut(width * S).take(height).enumerate() {
-        let near = r / 2;
-        let far = if r % 2 == 0 { near.saturating_sub(1) } else { last.min(near + 1) };
-        for (plane, row) in [(planes.u, &mut u), (planes.v, &mut v)] {
-            upsample(&plane[near * half..][..chroma], &plane[far * half..][..chroma], row);
-        }
-        row::<S>(&planes.y[r * planes.stride..][..width], &u[1..], &v[1..], out);
-    }
+/// Converts a frame of `width` x `height` pixels to `S` samples each: RGB, then opaque alpha if `S`
+/// is 4.
+pub(super) struct Converter<const S: usize> {
+    width: usize,
+    height: usize,
+    /// Two lines of each chroma plane at luma's resolution, from one pixel before the frame.
+    u: [Vec<u8>; 2],
+    v: [Vec<u8>; 2],
 }
 
-/// Doubles a row of chroma from the row `near` it and the next nearest, `far`, each pixel 9/16,
-/// 3/16, 3/16 and 1/16 of the four samples around it. `out` starts one pixel before the row.
-fn upsample(near: &[u8], far: &[u8], out: &mut [u8]) {
-    let n = near.len();
-    // The samples beyond the row's ends are those at them.
-    let edge = |a: u8, c: u8| ((3 * u16::from(a) + u16::from(c) + 2) >> 2) as u8;
-    out[1] = edge(near[0], far[0]);
-    out[2 * n] = edge(near[n - 1], far[n - 1]);
-    let pairs = near.windows(9).zip(far.windows(9)).step_by(8).zip(out[2..].as_chunks_mut::<16>().0);
-    let mut done = 0;
-    for ((near, far), out) in pairs {
-        let [a, c] = [near, far].map(|s| load_wide(s.first_chunk().unwrap()));
-        let [b, d] = [near, far].map(|s| load_wide(s.last_chunk().unwrap()));
-        let (sides, ends) = (_mm_add_epi16(b, c), _mm_add_epi16(a, d));
-        let sum = _mm_add_epi16(_mm_add_epi16(sides, ends), _mm_set1_epi16(8));
-        // 9 of the nearest, 3 of each beside it and 1 of the last: one of each, 8 and 2 more.
-        let of = |nearest, sides| {
-            let more = _mm_add_epi16(_mm_slli_epi16::<3>(nearest), _mm_add_epi16(sides, sides));
-            _mm_srli_epi16::<4>(_mm_add_epi16(sum, more))
-        };
-        store(out, _mm_or_si128(of(a, sides), _mm_slli_epi16::<8>(of(b, ends))));
-        done += 8;
+impl<const S: usize> Converter<S> {
+    pub(super) fn new(width: usize, height: usize) -> Self {
+        let line = || vec![0u8; 2 * width.div_ceil(2).next_multiple_of(N) + 1];
+        Self { width, height, u: [line(), line()], v: [line(), line()] }
     }
-    for i in done..n - 1 {
-        let of = |a: u8, b: u8, c: u8, d: u8| {
-            let [a, b, c, d] = [a, b, c, d].map(u16::from);
-            ((9 * a + 3 * (b + c) + d + 8) >> 4) as u8
-        };
-        out[2 + 2 * i] = of(near[i], near[i + 1], far[i], far[i + 1]);
-        out[3 + 2 * i] = of(near[i + 1], near[i], far[i + 1], far[i]);
-    }
-}
 
-fn row<const S: usize>(y: &[u8], u: &[u8], v: &[u8], out: &mut [u8]) {
-    let mut done = 0;
-    // Each pixel is written as 4 bytes, the next over the last of them when there are 3 samples:
-    // whole blocks need one more pixel after them.
-    while done + N < y.len() {
-        let rgb = convert(y[done..].first_chunk().unwrap(), u[done..].first_chunk().unwrap(), v[done..].first_chunk().unwrap());
-        let to = &mut out[done * S..];
-        if S == 4 {
-            to[..4 * N].copy_from_slice(rgb.as_flattened());
-        } else {
-            let to: &mut [u8; 3 * N + 1] = to.first_chunk_mut().unwrap();
-            for (k, p) in rgb.iter().enumerate() {
-                to[3 * k..][..4].copy_from_slice(p);
+    /// Writes the pixels of the frame's `lines` to their place in `out`, which holds the whole frame.
+    /// They start at the frame's
+    /// first line or an odd one, and end after its last or an even one; `planes` has them, and the
+    /// chroma lines around them.
+    #[inline(always)]
+    pub(super) fn write(&mut self, planes: &Planes, lines: Range<usize>, out: &mut [u8], cpu: impl Cpu) {
+        let (half, chroma, last) = (planes.stride / 2, self.width.div_ceil(2), self.height.div_ceil(2) - 1);
+        let size = self.width * S;
+        let mut line = lines.start;
+        while line < lines.end {
+            // An odd line and the next are between the same two of chroma. The first line, and the
+            // last when it is odd, have the nearest one on both sides.
+            let near = line / 2;
+            let far = if line == 0 { 0 } else { last.min(near + 1) };
+            for (plane, to) in [(planes.u, &mut self.u), (planes.v, &mut self.v)] {
+                let [near, far] = [near, far].map(|c| &plane[(c + planes.above / 2 - planes.top / 2) * half..][..chroma]);
+                upsample(near, far, to);
             }
+            let count = if line == 0 { 1 } else { 2.min(lines.end - line) };
+            for (k, out) in out[line * size..][..count * size].chunks_exact_mut(size).enumerate() {
+                let y = &planes.y[(line + k + planes.above - planes.top) * planes.stride..][..self.width];
+                row::<S>(y, &self.u[k][1..], &self.v[k][1..], out, cpu);
+            }
+            line += count;
+        }
+    }
+}
+
+/// Doubles the lines `near` and `far` of chroma into the two lines between them: each pixel is
+/// 9/16, 3/16, 3/16 and 1/16 of the four samples around it. `out` starts one pixel before them.
+#[inline(always)]
+fn upsample(near: &[u8], far: &[u8], out: &mut [Vec<u8>; 2]) {
+    let n = near.len();
+    let [out0, out1] = out;
+    // The samples beyond the lines' ends are those at them.
+    let edge = |a: u8, c: u8| ((3 * u16::from(a) + u16::from(c) + 2) >> 2) as u8;
+    (out0[1], out1[1]) = (edge(near[0], far[0]), edge(far[0], near[0]));
+    let outs = out0[2..].chunks_mut(2 * N).zip(out1[2..].chunks_mut(2 * N));
+    let mut done = 0;
+    for (out0, out1) in outs {
+        if let (Some(near), Some(far), Ok(out0), Ok(out1)) =
+            (near[done..].first_chunk(), far[done..].first_chunk(), out0.try_into(), out1.try_into())
+        {
+            upsample_block(near, far, out0, out1);
+        } else {
+            let [near, far] = [near, far].map(|line| std::array::from_fn(|i| line[(done + i).min(n - 1)]));
+            let (mut last0, mut last1) = ([0; 2 * N], [0; 2 * N]);
+            upsample_block(&near, &far, &mut last0, &mut last1);
+            out0.copy_from_slice(&last0[..out0.len()]);
+            out1.copy_from_slice(&last1[..out1.len()]);
         }
         done += N;
     }
-    let mut last = [0u8; N];
-    let left = y.len() - done;
-    last[..left].copy_from_slice(&y[done..]);
-    let rgb = convert(&last, u[done..].first_chunk().unwrap(), v[done..].first_chunk().unwrap());
-    for (to, p) in out[done * S..].as_chunks_mut::<S>().0.iter_mut().zip(&rgb) {
-        to.copy_from_slice(&p[..S]);
+}
+
+/// The 32 pixels between 17 samples of two lines, on each of the two lines between them.
+#[inline(always)]
+fn upsample_block(near: &[u8; N + 1], far: &[u8; N + 1], out0: &mut [u8; 2 * N], out1: &mut [u8; 2 * N]) {
+    let one = _mm_set1_epi8(1);
+    let [a, c] = [near, far].map(|line| load(line.first_chunk().unwrap()));
+    let [b, d] = [near, far].map(|line| load(line.last_chunk().unwrap()));
+    // Averages of 8 bits round up: the bits below tell when that is one too many.
+    let (ad, bc) = (_mm_avg_epu8(a, d), _mm_avg_epu8(b, c));
+    let (odd_ad, odd_bc, odd) = (_mm_xor_si128(a, d), _mm_xor_si128(b, c), _mm_xor_si128(ad, bc));
+    // (a + b + c + d) / 4.
+    let up = _mm_and_si128(_mm_or_si128(_mm_or_si128(odd_ad, odd_bc), odd), one);
+    let all = _mm_sub_epi8(_mm_avg_epu8(ad, bc), up);
+    // The average of that and of a pair's: 3 of each of the pair and 1 of the others, over 8.
+    let diagonal = |pair, odd_pair| {
+        let up = _mm_and_si128(_mm_or_si128(_mm_and_si128(odd_pair, odd), _mm_xor_si128(all, pair)), one);
+        _mm_sub_epi8(_mm_avg_epu8(all, pair), up)
+    };
+    let (falling, rising) = (diagonal(ad, odd_ad), diagonal(bc, odd_bc));
+    for (out, left, right) in
+        [(out0, _mm_avg_epu8(a, rising), _mm_avg_epu8(b, falling)), (out1, _mm_avg_epu8(c, falling), _mm_avg_epu8(d, rising))]
+    {
+        let [first, last] = out.as_chunks_mut::<N>().0 else { unreachable!() };
+        store(first, _mm_unpacklo_epi8(left, right));
+        store(last, _mm_unpackhi_epi8(left, right));
     }
 }
 
-/// The pixels as RGBA, opaque.
 #[inline(always)]
-fn convert(y: &[u8; N], u: &[u8; N], v: &[u8; N]) -> [[u8; 4]; N] {
+fn row<const S: usize>(y: &[u8], u: &[u8], v: &[u8], out: &mut [u8], cpu: impl Cpu) {
+    let mut done = 0;
+    // Four pixels are written as 16 bytes, the next over the last of them when there are 3 samples:
+    // whole blocks need two more pixels after them.
+    while done + N + 1 < y.len() {
+        let rgba = convert(y[done..].first_chunk().unwrap(), u[done..].first_chunk().unwrap(), v[done..].first_chunk().unwrap());
+        let to: &mut [u8] = &mut out[done * S..][..12 * S + 16];
+        for (k, four) in rgba.into_iter().enumerate() {
+            let to = to[4 * S * k..].first_chunk_mut().unwrap();
+            if S == 4 { store(to, four) } else { cpu.store_rgb(to, four) }
+        }
+        done += N;
+    }
+    while done < y.len() {
+        let mut last = [0u8; N];
+        let left = (y.len() - done).min(N);
+        last[..left].copy_from_slice(&y[done..][..left]);
+        let rgba = convert(&last, u[done..].first_chunk().unwrap(), v[done..].first_chunk().unwrap());
+        let mut pixels = [0u8; 4 * N];
+        pixels.as_chunks_mut().0.iter_mut().zip(rgba).for_each(|(to, four)| store(to, four));
+        for (to, p) in out[done * S..].as_chunks_mut::<S>().0.iter_mut().zip(pixels.as_chunks::<4>().0) {
+            to.copy_from_slice(&p[..S]);
+        }
+        done += N;
+    }
+}
+
+/// The pixels as RGBA, opaque, four at a time.
+#[inline(always)]
+fn convert(y: &[u8; N], u: &[u8; N], v: &[u8; N]) -> [__m128i; 4] {
     let zero = _mm_setzero_si128();
     let word = |v: i32| _mm_set1_epi16(v as i16);
     let (y, u, v) = (load(y), load(u), load(v));
@@ -123,13 +178,7 @@ fn convert(y: &[u8; N], u: &[u8; N], v: &[u8; N]) -> [[u8; 4]; N] {
     let high = half(_mm_unpackhi_epi8(zero, y), _mm_unpackhi_epi8(zero, u), _mm_unpackhi_epi8(zero, v));
     let [r, g, b]: [__m128i; 3] = std::array::from_fn(|i| _mm_packus_epi16(low[i], high[i]));
     let opaque = _mm_set1_epi8(-1);
-    let mut out = [[0u8; 4]; N];
-    let quarters = out.as_flattened_mut().as_chunks_mut::<16>().0;
-    let (rg, ba) = (_mm_unpacklo_epi8(r, g), _mm_unpacklo_epi8(b, opaque));
-    store(&mut quarters[0], _mm_unpacklo_epi16(rg, ba));
-    store(&mut quarters[1], _mm_unpackhi_epi16(rg, ba));
-    let (rg, ba) = (_mm_unpackhi_epi8(r, g), _mm_unpackhi_epi8(b, opaque));
-    store(&mut quarters[2], _mm_unpacklo_epi16(rg, ba));
-    store(&mut quarters[3], _mm_unpackhi_epi16(rg, ba));
-    out
+    let (rg0, ba0) = (_mm_unpacklo_epi8(r, g), _mm_unpacklo_epi8(b, opaque));
+    let (rg1, ba1) = (_mm_unpackhi_epi8(r, g), _mm_unpackhi_epi8(b, opaque));
+    [_mm_unpacklo_epi16(rg0, ba0), _mm_unpackhi_epi16(rg0, ba0), _mm_unpacklo_epi16(rg1, ba1), _mm_unpackhi_epi16(rg1, ba1)]
 }

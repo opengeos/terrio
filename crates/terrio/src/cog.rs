@@ -6014,7 +6014,7 @@ const DECODERS_PER_COPY_THREAD: usize = 4;
 #[cfg(not(target_family = "wasm"))]
 fn copy_groups(bands: usize, chunks: usize) -> usize {
     // Two groups need twice the decoders a group keeps up with, and as many chunks: a smaller read
-    // does not ask for the thread count, which starts the pool.
+    // does not ask for the thread count.
     if bands < 2 || chunks < 2 * DECODERS_PER_COPY_THREAD {
         return 1;
     }
@@ -6336,9 +6336,9 @@ pub(crate) fn place<T: Copy>(out: &mut [T], vals: &[T], g: &ChunkGeom, w: Window
             let out = &mut out[band * band_len + dst..][..c1 - c0];
             // Whole pixels of 2 to 4 samples, as arrays: the copy is vectorized.
             match (g.spp, pixels) {
-                (2, Some(p)) if sample < 2 => sample_of::<T, 2>(out, p, sample),
-                (3, Some(p)) if sample < 3 => sample_of::<T, 3>(out, p, sample),
-                (4, Some(p)) if sample < 4 => sample_of::<T, 4>(out, p, sample),
+                (2, Some(p)) if sample < 2 => sample_of(out, p.as_chunks::<2>().0, sample),
+                (3, Some(p)) if sample < 3 => sample_of(out, p.as_chunks::<3>().0, sample),
+                (4, Some(p)) if sample < 4 => sample_of(out, p.as_chunks::<4>().0, sample),
                 _ => {
                     let src = vals.get(first + sample..).unwrap_or_default().iter().step_by(g.spp);
                     for (o, v) in out.iter_mut().zip(src) {
@@ -6350,10 +6350,12 @@ pub(crate) fn place<T: Copy>(out: &mut [T], vals: &[T], g: &ChunkGeom, w: Window
     }
 }
 
-/// Sample `sample` of each pixel of `N` samples, into `out`.
-fn sample_of<T: Copy, const N: usize>(out: &mut [T], pixels: &[T], sample: usize) {
-    for (o, p) in out.iter_mut().zip(pixels.as_chunks::<N>().0) {
-        *o = p[sample];
+crate::ops::window::avx2_rows! {
+    /// Sample `sample` of each pixel of `N` samples, into `out`.
+    fn sample_of[T: Copy, const N: usize](out: &mut [T], pixels: &[[T; N]], sample: usize) {
+        for (o, p) in out.iter_mut().zip(pixels) {
+            *o = p[sample];
+        }
     }
 }
 
