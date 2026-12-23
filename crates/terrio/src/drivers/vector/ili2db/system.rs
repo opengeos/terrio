@@ -118,11 +118,12 @@ impl GeometryColumn {
     }
 }
 
-/// Whether the file holds the reference system `code`.
+/// Whether the file holds the `EPSG` reference system `code` (excluding the GeoPackage `NONE`
+/// undefined placeholder rows `-1` and `0`).
 pub(super) fn has_srs(code: u32) -> bool {
     SPATIAL_REF_SYS.lines().any(|line| {
         let mut fields = line.split('\t');
-        fields.nth(1).and_then(|c| c.parse::<i64>().ok()) == Some(i64::from(code)) && code > 0
+        fields.nth(1).and_then(|c| c.parse::<i64>().ok()) == Some(i64::from(code)) && fields.next() == Some("EPSG")
     })
 }
 

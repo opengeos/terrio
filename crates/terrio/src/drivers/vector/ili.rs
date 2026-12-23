@@ -217,8 +217,9 @@ pub(crate) enum Type {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Geometry {
     pub kind: GeometryKind,
-    /// The `min .. max` of each axis of a `COORD`, as the model writes them; empty for a line type.
-    pub axes: Vec<Bounds>,
+    /// The `min .. max` of each axis of a `COORD` as the model writes them (`None` for an unbounded
+    /// `NUMERIC` axis); empty for a line type.
+    pub axes: Vec<Option<Bounds>>,
     /// The domain after `VERTEX` of a line type.
     pub vertex: Option<String>,
 }
@@ -226,8 +227,14 @@ pub(crate) struct Geometry {
 /// The `min .. max` of an axis, as the model writes them.
 pub(crate) type Bounds = (String, String);
 
-/// The kind of a geometry, and the bounds of the axes of its coordinate.
-pub(crate) type Shape = (GeometryKind, Vec<Bounds>);
+/// A resolved geometry type: its kind, the bounds of each axis (`None` for an unbounded `NUMERIC`
+/// axis), and whether resolving it (or its `VERTEX` domain) crossed into another model.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct GeometryShape {
+    pub kind: GeometryKind,
+    pub axes: Vec<Option<Bounds>>,
+    pub foreign: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GeometryKind {
@@ -1350,15 +1357,14 @@ impl Parser {
                 }
                 "COORD" => {
                     self.i += 1;
-                    let mut axes = Vec::new();
-                    axes.extend(self.numeric_bounds()?.2);
+                    let mut axes = vec![self.numeric_bounds()?.2];
                     while self.eat_sym(",") {
                         if self.eat_kw("ROTATION") {
                             self.number_token()?;
                             self.expect_sym("->")?;
                             self.number_token()?;
                         } else {
-                            axes.extend(self.numeric_bounds()?.2);
+                            axes.push(self.numeric_bounds()?.2);
                         }
                     }
                     Ok(Type::Geometry(Geometry { kind: GeometryKind::Coord, axes, vertex: None }))
@@ -2429,34 +2435,47 @@ impl Catalog {
 
     /// The geometry the type ends in, through its domains: its kind and the axes of its coordinate, the
     /// one a line type names after `VERTEX` (none if it names none). `None` when it is not a geometry.
-    pub(crate) fn geometry(&self, scope: Scope<'_>, ty: &Type) -> Result<Option<Shape>> {
+    pub(crate) fn geometry(&self, scope: Scope<'_>, ty: &Type) -> Result<Option<GeometryShape>> {
         self.geometry_at(scope, ty, 0).map_err(|u| match u.why {
             Why::Invalid(e) => e,
             _ => Error::InvalidData(format!("INTERLIS model: '{}' cannot be resolved to a type", u.name)),
         })
     }
 
-    fn geometry_at<'a>(&'a self, scope: Scope<'a>, ty: &'a Type, depth: usize) -> std::result::Result<Option<Shape>, Unresolved> {
+    fn geometry_at<'a>(&'a self, scope: Scope<'a>, ty: &'a Type, depth: usize) -> std::result::Result<Option<GeometryShape>, Unresolved> {
         if depth > MAX_NESTING {
             return Err(Unresolved::limit(format!("a domain (nested deeper than {MAX_NESTING})")));
         }
         match ty {
-            Type::Geometry(g) if g.kind == GeometryKind::Coord => Ok(Some((g.kind, g.axes.clone()))),
+            Type::Geometry(g) if g.kind == GeometryKind::Coord => {
+                Ok(Some(GeometryShape { kind: g.kind, axes: g.axes.clone(), foreign: false }))
+            }
             Type::Geometry(g) => {
-                let axes = match &g.vertex {
-                    Some(vertex) => self.geometry_through(scope, vertex, depth)?.map(|(_, axes)| axes).unwrap_or_default(),
-                    None => Vec::new(),
+                let (axes, foreign) = match &g.vertex {
+                    Some(vertex) => match self.geometry_through(scope, vertex, depth)? {
+                        Some(shape) => (if shape.kind == GeometryKind::Coord { shape.axes } else { Vec::new() }, shape.foreign),
+                        None => (Vec::new(), false),
+                    },
+                    None => (Vec::new(), false),
                 };
-                Ok(Some((g.kind, axes)))
+                Ok(Some(GeometryShape { kind: g.kind, axes, foreign }))
             }
             Type::Named(name) => self.geometry_through(scope, name, depth),
             _ => Ok(None),
         }
     }
 
-    fn geometry_through<'a>(&'a self, scope: Scope<'a>, name: &str, depth: usize) -> std::result::Result<Option<Shape>, Unresolved> {
+    fn geometry_through<'a>(
+        &'a self,
+        scope: Scope<'a>,
+        name: &str,
+        depth: usize,
+    ) -> std::result::Result<Option<GeometryShape>, Unresolved> {
         match self.named(scope, name)? {
-            Named::Domain(at, Some(ty)) => self.geometry_at(at, ty, depth + 1),
+            Named::Domain(at, Some(ty)) => Ok(self.geometry_at(at, ty, depth + 1)?.map(|mut shape| {
+                shape.foreign |= at.model.name != scope.model.name;
+                shape
+            })),
             _ => Ok(None),
         }
     }
@@ -2560,7 +2579,9 @@ impl Catalog {
 
     /// What a name in a type is, with a domain taken to the type it ends in.
     fn named<'a>(&'a self, scope: Scope<'a>, name: &str) -> std::result::Result<Named<'a>, Unresolved> {
-        if let Some(kind) = builtin(name, scope.model) {
+        if (name.starts_with("INTERLIS.") || !self.defines(scope, name))
+            && let Some(kind) = builtin(name, scope.model)
+        {
             return Ok(Named::Builtin(kind));
         }
         let defined = match self.lookup(scope, name) {
@@ -2579,7 +2600,9 @@ impl Catalog {
                     }
                     let Some(base) = &domain.extends else { return Ok(Named::Domain(at, None)) };
                     // A domain may extend one of the predefined model, as `INTERLIS.XMLDate` (manual 2.8.7).
-                    if let Some(kind) = builtin(base, at.model) {
+                    if (base.starts_with("INTERLIS.") || !self.defines(at, base))
+                        && let Some(kind) = builtin(base, at.model)
+                    {
                         return Ok(Named::Builtin(kind));
                     }
                     if predefined(base, at.model) && self.lookup(at, base).is_err() {
@@ -2611,7 +2634,7 @@ impl Catalog {
             Type::Geometry(_) => Ok(true),
             Type::Collection(of) => self.is_geometry(scope, of, depth + 1, memo),
             Type::Named(name) => {
-                if builtin(name, scope.model).is_some() {
+                if (name.starts_with("INTERLIS.") || !self.defines(scope, name)) && builtin(name, scope.model).is_some() {
                     return Ok(false);
                 }
                 let defined = match self.lookup(scope, name) {

@@ -331,8 +331,11 @@ fn domain_table(
     model: &str,
 ) -> Result<Option<EnumTable>> {
     if let Some(ty) = &domain.ty
-        && catalog.geometry(at, ty)?.is_some()
+        && let Some(shape) = catalog.geometry(at, ty)?
     {
+        if shape.foreign {
+            return Err(unsupported(format_args!("a domain of another model ({})", domain.name)));
+        }
         return Ok(None);
     }
     check_table(&name)?;
@@ -488,6 +491,7 @@ fn class_table(
             return Err(unsupported(format_args!("the column name 't_seq' ({path}), which would be changed")));
         }
         let geometry = geometry_column(catalog, at, attribute, &path, epsg)?;
+        let mut mandatory = attribute.mandatory || (geometry.is_some() && catalog.mandatory_domain(at, &attribute.ty));
         let subtype = group.merged.contains(&owner_at).then(|| tables[owner_at].clone());
         let owner = format!("{model}.{}.{of}", topic.name);
         if let Some(geometry) = geometry.clone().filter(|_| has_geometry) {
@@ -501,7 +505,7 @@ fn class_table(
             used.tables.insert(name.to_ascii_lowercase());
             let mut local: HashSet<String> = ["t_id".into(), "t_basket".into()].into();
             let column = column_name(&attribute.name, of, &mut local, false)?;
-            let null = if attribute.mandatory && plan.descends(root, owner_at) { "NOT NULL" } else { "NULL" };
+            let null = if mandatory && plan.descends(root, owner_at) { "NOT NULL" } else { "NULL" };
             let sql = format!(
                 "CREATE TABLE {name} (\n  T_Id INTEGER NOT NULL PRIMARY KEY CONSTRAINT {id_key} REFERENCES {table} DEFERRABLE INITIALLY DEFERRED\n  \
                  ,T_basket INTEGER NOT NULL CONSTRAINT {basket_key} REFERENCES T_ILI2DB_BASKET DEFERRABLE INITIALLY DEFERRED\n  \
@@ -534,7 +538,6 @@ fn class_table(
             continue;
         }
         let column = column_name(&attribute.name, of, &mut seen, !group.merged.is_empty())?;
-        let mut mandatory = attribute.mandatory;
         let (sql_type, kind) = match geometry {
             Some(g) => {
                 has_geometry = true;
@@ -600,15 +603,22 @@ fn geometry_column(
     path: &str,
     epsg: Option<u32>,
 ) -> Result<Option<GeometryColumn>> {
-    let Some((kind, axes)) = catalog.geometry(at, &attribute.ty)? else { return Ok(None) };
+    let Some(shape) = catalog.geometry(at, &attribute.ty)? else { return Ok(None) };
+    if shape.foreign {
+        return Err(unsupported(format_args!("a domain of another model ({path})")));
+    }
     let srid = epsg.ok_or_else(|| {
         Error::InvalidArgument(format!("the model has geometry ({path}): the ili2db layout needs the EPSG code of its coordinates"))
     })?;
-    // The box of the coordinate is the one of the file: without it, or with `PI` as a bound, there is none to write.
-    if !(2..=3).contains(&axes.len()) || axes.iter().any(|(min, max)| min.parse::<f64>().is_err() || max.parse::<f64>().is_err()) {
+    // The box of the coordinate is the one of the file: without numeric bounds on every axis (e.g. `NUMERIC` or `PI`), there is none to write.
+    let axes: Option<Vec<_>> = shape.axes.into_iter().collect();
+    let Some(axes) = axes.filter(|axes| {
+        (2..=3).contains(&axes.len())
+            && axes.iter().all(|(min, max)| min.parse::<f64>().is_ok_and(f64::is_finite) && max.parse::<f64>().is_ok_and(f64::is_finite))
+    }) else {
         return Err(unsupported(format_args!("a geometry without the numeric bounds of two or three axes in its coordinate ({path})")));
-    }
-    let (geom_type, type_kind) = match kind {
+    };
+    let (geom_type, type_kind) = match shape.kind {
         GeometryKind::Coord => ("POINT", "COORD"),
         GeometryKind::Polyline => ("COMPOUNDCURVE", "POLYLINE"),
         GeometryKind::Surface => ("CURVEPOLYGON", "SURFACE"),
@@ -1673,15 +1683,56 @@ mod tests {
     fn ili2db_needs_a_known_epsg_code_for_geometry_and_refuses_what_it_cannot_write() {
         let class = "CLASS C = g : Plano; END C;";
         assert!(import_with_geometry(class, None).unwrap_err().to_string().contains("EPSG"));
-        // `ili2gpkg` knows the reference systems of the file and no other.
+        // `ili2gpkg` knows the EPSG reference systems of the file and no other (including `NONE` row 0).
         assert!(import_with_geometry(class, Some(25832)).unwrap_err().to_string().contains("EPSG/25832"));
-        // A coordinate with no bounds has no box to write.
-        let ili =
-            "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC T = CLASS C = g : COORD NUMERIC, NUMERIC; END C; END T; END M.";
-        let e = import_interlis_ili2db_bytes(EMPTY.as_bytes(), Some(9377), &[("m.ili".into(), ili.as_bytes().to_vec())]).unwrap_err();
-        assert!(e.to_string().contains("not supported yet"), "{e}");
+        assert!(import_with_geometry(class, Some(0)).unwrap_err().to_string().contains("EPSG/0"));
+        // A coordinate with any unbounded axis (`NUMERIC`) has no complete box to write, even when other axes are bounded.
+        for coord in ["COORD NUMERIC, NUMERIC", "COORD NUMERIC, 10.0 .. 20.0, 30.0 .. 40.0", "COORD 10.0 .. 20.0, 30.0 .. 40.0, NUMERIC"] {
+            let ili = format!("INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC T = CLASS C = g : {coord}; END C; END T; END M.");
+            let e = import_interlis_ili2db_bytes(EMPTY.as_bytes(), Some(9377), &[("m.ili".into(), ili.into_bytes())]).unwrap_err();
+            assert!(e.to_string().contains("not supported yet"), "{coord}: {e}");
+        }
         // The name of the table of a geometry that another table has: the layout of `ili2gpkg` has not been matched.
         let e = import_with_geometry("CLASS C = a : Plano; b : Plano; END C; CLASS C_B = n : TEXT*3; END C_B;", Some(9377)).unwrap_err();
         assert!(e.to_string().contains("collides"), "{e}");
+    }
+
+    #[test]
+    fn ili2db_applies_mandatory_geometry_domains_local_shadowing_and_model_boundaries() {
+        // A `MANDATORY` geometry domain makes primary and side columns `NOT NULL`, while merged subclasses stay `NULL`.
+        let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = \
+                   DOMAIN Pt = MANDATORY COORD 0.0 .. 10.0, 0.0 .. 10.0; \
+                   TOPIC T = CLASS A = a : Pt; b : Pt; END A; CLASS B EXTENDS A = c : Pt; END B; END T; END M.";
+        let bytes = import_interlis_ili2db_bytes(EMPTY.as_bytes(), Some(9377), &[("m.ili".into(), ili.as_bytes().to_vec())]).unwrap().0;
+        assert!(statement(&bytes, "t_a").contains(",a POINT NOT NULL"), "{}", statement(&bytes, "t_a"));
+        assert!(statement(&bytes, "t_a_b").contains(",b POINT NOT NULL"), "{}", statement(&bytes, "t_a_b"));
+        assert!(statement(&bytes, "t_a_c").contains(",ac POINT NULL"), "{}", statement(&bytes, "t_a_c"));
+
+        // A local geometry domain hides a predefined `INTERLIS` type of the same name when imported unqualified.
+        let shadowed = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = IMPORTS UNQUALIFIED INTERLIS; \
+                        DOMAIN XMLDate = COORD 0.0 .. 10.0, 0.0 .. 10.0; \
+                        TOPIC T = CLASS C = p : XMLDate; d : INTERLIS.XMLDate; END C; END T; END M.";
+        let bytes =
+            import_interlis_ili2db_bytes(EMPTY.as_bytes(), Some(9377), &[("m.ili".into(), shadowed.as_bytes().to_vec())]).unwrap().0;
+        let sql = statement(&bytes, "t_c");
+        assert!(sql.contains(",p POINT NULL") && sql.contains(",d DATE NULL"), "{sql}");
+
+        // A model without geometry still accepts a valid `--epsg` and records `defaultSrsCode`, as `ili2gpkg` does.
+        let plain = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC T = CLASS C = n : TEXT*10; END C; END T; END M.";
+        let bytes = import_interlis_ili2db_bytes(EMPTY.as_bytes(), Some(9377), &[("m.ili".into(), plain.as_bytes().to_vec())]).unwrap().0;
+        assert!(rows(&bytes, "T_ILI2DB_SETTINGS").contains(&texts(&["ch.ehi.ili2db.defaultSrsCode", "9377"])));
+
+        // A geometry domain defined in another supplied model without `IMPORTS` is refused, directly and through `VERTEX`.
+        let other = "INTERLIS 2.3; MODEL Other (en) AT \"u\" VERSION \"1\" = DOMAIN Pt = COORD 0.0 .. 10.0, 0.0 .. 10.0; END Other.";
+        for body in [
+            "TOPIC T = CLASS C = g : Other.Pt; END C; END T;",
+            "TOPIC T = CLASS C = g : POLYLINE WITH (STRAIGHTS) VERTEX Other.Pt; END C; END T;",
+            "DOMAIN L = POLYLINE WITH (STRAIGHTS) VERTEX Other.Pt; TOPIC T = CLASS C = g : L; END C; END T;",
+        ] {
+            let m = format!("INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = {body} END M.");
+            let files = vec![("m.ili".into(), m.into_bytes()), ("other.ili".into(), other.as_bytes().to_vec())];
+            let err = import_interlis_ili2db_bytes(EMPTY.as_bytes(), Some(9377), &files).unwrap_err();
+            assert!(err.to_string().contains("another model"), "{body}: {err}");
+        }
     }
 }

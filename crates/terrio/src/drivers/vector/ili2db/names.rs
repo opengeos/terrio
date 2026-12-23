@@ -97,7 +97,9 @@ pub(super) fn enumeration_table_of_model(ili: &str) -> Result<String> {
 
 /// The name of the table of a geometry column of a class beyond the first: the table of the class, and the attribute cut to what is left.
 pub(super) fn side_table(table: &str, attribute: &str) -> Result<String> {
-    let room = MAX_NAME.saturating_sub(table.len() + 1);
+    let Some(room) = MAX_NAME.checked_sub(table.len() + 1).filter(|&r| r > 0) else {
+        return Err(unsupported(format_args!("a side geometry table for '{table}.{attribute}', whose class table leaves no room")));
+    };
     Ok(format!("{table}_{}", shorten(&attribute.to_ascii_lowercase(), room)?))
 }
 
@@ -157,5 +159,16 @@ mod tests {
         assert_eq!(first_free("ab", &mut taken), "ab3");
         assert_eq!(first_free("ab1", &mut taken), "ab11");
         assert_eq!(first_free("x", &mut taken), "x");
+    }
+
+    #[test]
+    fn side_table_refuses_a_class_table_that_leaves_no_room_for_the_attribute() {
+        assert_eq!(side_table("t_c", "Geom").unwrap(), "t_c_geom");
+        let full = "a".repeat(MAX_NAME);
+        assert!(side_table(&full, "geom").is_err());
+        let nearly_full = "a".repeat(MAX_NAME - 1);
+        assert!(side_table(&nearly_full, "geom").is_err());
+        let tight = "a".repeat(MAX_NAME - 2);
+        assert_eq!(side_table(&tight, "geom").unwrap(), format!("{tight}_m"));
     }
 }
