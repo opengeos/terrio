@@ -6014,7 +6014,7 @@ const DECODERS_PER_COPY_THREAD: usize = 4;
 #[cfg(not(target_family = "wasm"))]
 fn copy_groups(bands: usize, chunks: usize) -> usize {
     // Two groups need twice the decoders a group keeps up with, and as many chunks: a smaller read
-    // does not ask for the thread count, which starts the pool.
+    // does not ask for the thread count.
     if bands < 2 || chunks < 2 * DECODERS_PER_COPY_THREAD {
         return 1;
     }

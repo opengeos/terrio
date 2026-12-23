@@ -2227,8 +2227,11 @@ impl Drop for ActiveDecodeReader {
 /// A lone reader keeps its full `want`. When several callers decode concurrently, reserve one
 /// logical CPU per active caller thread and split the remaining budget evenly so no single reader
 /// starves its peers or oversubscribes the machine (and on Windows, fewer workers contend on each
-/// reader's shared file handle). Returns `None` when the fair share falls below `minimum`, letting
-/// the caller threads decode directly on their own threads.
+/// reader's shared file handle). Without an explicit cap, readers whose share then falls below
+/// `minimum` still get that many while the budget has them for every reader: the callers mostly wait
+/// for their workers, and two readers on four cores would leave half of them idle. Returns `None`
+/// when the fair share is below `minimum` all the same, letting the caller threads decode directly on
+/// their own threads.
 #[cfg(not(target_family = "wasm"))]
 fn fair_decode_want(want: usize, worker_limit: usize, minimum: usize, active_readers: usize, has_explicit_cap: bool) -> Option<usize> {
     let per_reader = if active_readers <= 1 {
@@ -2237,7 +2240,9 @@ fn fair_decode_want(want: usize, worker_limit: usize, minimum: usize, active_rea
         // Explicit caps already subtracted one slot for a single caller (`worker_limit = cap - 1`);
         // account for the remaining `active_readers - 1` callers. Default limits equal core count.
         let caller_slots = if has_explicit_cap { active_readers - 1 } else { active_readers };
-        want.min(worker_limit.saturating_sub(caller_slots) / active_readers)
+        let share = worker_limit.saturating_sub(caller_slots) / active_readers;
+        let enough = !has_explicit_cap && worker_limit / active_readers >= minimum;
+        want.min(if enough { share.max(minimum) } else { share })
     };
     (per_reader >= minimum).then_some(per_reader)
 }
@@ -4443,13 +4448,16 @@ mod tests {
         // Default 12-core budget (`worker_limit = 12`, `minimum = 2`):
         // a lone reader keeps full parallelism; concurrent readers divide remaining cores evenly
         // so `active_readers * (1 + per_reader) <= worker_limit`, falling back to serial once
-        // the fair share drops below `minimum`.
+        // `minimum` workers a reader exceed the budget.
         assert_eq!(fair_decode_want(12, 12, 2, 1, false), Some(12));
         assert_eq!(fair_decode_want(12, 12, 2, 2, false), Some(5));
         assert_eq!(fair_decode_want(12, 12, 2, 3, false), Some(3));
         assert_eq!(fair_decode_want(12, 12, 2, 4, false), Some(2));
-        assert_eq!(fair_decode_want(12, 12, 2, 5, false), None);
         assert_eq!(fair_decode_want(12, 12, 2, 8, false), None);
+        // Cores left idle when one is kept for each caller: every reader still gets the minimum.
+        assert_eq!(fair_decode_want(12, 12, 2, 5, false), Some(2));
+        assert_eq!(fair_decode_want(4, 4, 2, 2, false), Some(2));
+        assert_eq!(fair_decode_want(4, 4, 2, 3, false), None);
         // Explicit cap (`set_max_threads(4)` => `worker_limit = 3`, `want = 3`, `minimum = 1`).
         assert_eq!(fair_decode_want(3, 3, 1, 1, true), Some(3));
         assert_eq!(fair_decode_want(3, 3, 1, 2, true), Some(1));
