@@ -9,6 +9,8 @@
 //! along a Hilbert curve and writes the packed R-tree spatial index, as GDAL does;
 //! [`FlatGeobufOptions`] turn the index off and set the header's title and description.
 
+#[cfg(feature = "parquet")]
+pub(crate) mod columns;
 pub(crate) mod cursor;
 
 use super::profile::LayerProfile;

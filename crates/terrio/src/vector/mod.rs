@@ -115,7 +115,7 @@ pub fn to_wkb(g: &Geometry) -> Vec<u8> {
     out
 }
 
-fn ordinate_eq(a: f64, b: f64) -> bool {
+pub(crate) fn ordinate_eq(a: f64, b: f64) -> bool {
     a == b || (a.is_nan() && b.is_nan())
 }
 
