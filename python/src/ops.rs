@@ -1744,7 +1744,9 @@ impl WarpCallbackError {
 ///         GeoJSON, WKT, Shapely geometries...; see "Vector inputs" in the Python guide).
 ///     cutline_all_touched: Keep every pixel the cutline touches, not only those whose centre it
 ///         covers (GDAL's `-wo CUTLINE_ALL_TOUCHED=YES`).
-///     crop_to_cutline: Set the output extent to the cutline's.
+///     crop_to_cutline: Set the output extent to the cutline's. With `cutline_all_touched`, for a
+///         source neither reprojected nor rotated, it grows to the source's pixel edges, also with `tr`
+///         (where `gdalwarp` takes multiples of `tr`; add `tap=True` for those).
 ///     et: The maximum error of the approximate transformer, in pixels (0 for exact).
 ///         A `sum` transforms its output pixels' corners exactly, whatever the threshold.
 ///     format: The output format's short name, for `dst`.

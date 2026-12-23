@@ -139,14 +139,15 @@ def test_region_arguments_are_checked(src, kwargs):
         terrio.clip_raster(src, **kwargs)
 
 
-def test_warp_cutline_all_touched_keeps_a_superset_of_centre_pixels(src):
-    kwargs = {"cutline": TRIANGLE_UTM, "crop_to_cutline": True, "dstnodata": 255}
-    centre = terrio.warp(src, **kwargs).read(1)
-    touched = terrio.warp(src, cutline_all_touched=True, **kwargs).read(1)
-    assert centre.shape == touched.shape
-    assert ((centre != 255) <= (touched != 255)).all() and (touched != 255).sum() > (
-        centre != 255
-    ).sum()
+def test_warp_crop_to_cutline_all_touched_grows_to_the_touched_pixels(src):
+    # gdalwarp -cutline c.geojson -crop_to_cutline [-wo CUTLINE_ALL_TOUCHED=YES] (GDAL 3.13.3)
+    kwargs = {"cutline": TRIANGLE_UTM, "crop_to_cutline": True}
+    centre = terrio.warp(src, **kwargs)
+    assert summary(centre) == (19, 17, 1, (500060.0, 4439930.0), 148, 58799)
+    touched = terrio.warp(src, cutline_all_touched=True, **kwargs)
+    assert summary(touched) == (21, 17, 1, (500050.0, 4439930.0), 183, 61904)
+    # The centre pixels are among the touched ones, one column in from the wider grid's edges.
+    assert (touched.read(1)[:, 1:-1] != 255)[centre.read(1) != 255].all()
 
 
 def test_path_src_clips_like_the_raster(src, tmp_path):

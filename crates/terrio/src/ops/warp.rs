@@ -303,7 +303,8 @@ pub struct WarpOptions {
     pub homography: Option<[f64; 9]>,
     /// The output CRS (`-t_srs`). By default, the first source's.
     pub dst_srs: Option<SpatialRef>,
-    /// The output resolution `(x, y)`, both positive (`-tr`).
+    /// The output resolution `(x, y)`, both positive (`-tr`). A crop to the cutline takes one with a zero as
+    /// unset.
     pub resolution: Option<(f64, f64)>,
     /// The output extent `(min_x, min_y, max_x, max_y)` (`-te`).
     pub extent: Option<(f64, f64, f64, f64)>,
@@ -358,6 +359,11 @@ pub struct WarpOptions {
     pub crop_to_cutline: bool,
     /// Keep every pixel the cutline touches, not only those whose centre is inside it (GDAL's
     /// `CUTLINE_ALL_TOUCHED=YES` warp option, as of GDAL 3.13.3).
+    ///
+    /// With [`WarpOptions::crop_to_cutline`], the output of a source neither reprojected nor rotated grows
+    /// to the source's pixel edges. At a set resolution it still starts from them, where GDAL starts from
+    /// multiples of the resolution. The other sources, and [`WarpOptions::target_aligned_pixels`], take
+    /// those multiples.
     pub cutline_all_touched: bool,
     /// Maximum error, in pixels, of the approximate transformer (`-et`; 0 for exact transforms).
     pub error_threshold: f64,
@@ -1314,16 +1320,22 @@ impl Source<'_> {
     }
 }
 
+/// The output resolution, `None` when unset, as a crop to the cutline takes one with a zero.
+fn set_resolution(o: &WarpOptions) -> Option<(f64, f64)> {
+    o.resolution.filter(|&(x, y)| !o.crop_to_cutline || (x != 0.0 && y != 0.0))
+}
+
 /// The output grid `gdalwarp` would create (`GDALWarpCreateOutput()`).
 fn output_grid(sources: &[Source], dst_srs: &SpatialRef, o: &WarpOptions, te: Option<(f64, f64, f64, f64)>) -> Result<Grid> {
     let (mut min_x, mut min_y, mut max_x, mut max_y) = te.unwrap_or((0.0, 0.0, 0.0, 0.0));
     let mut have_te = te.is_some();
-    let (mut xres, mut yres) = o.resolution.unwrap_or((0.0, 0.0));
+    let (xres, yres) = o.resolution.unwrap_or((0.0, 0.0));
     let (force_w, force_h) = o.size.unwrap_or((0, 0));
     // An infinite, NaN or negative resolution clamps to a side of one pixel below. Zero is an unset one.
     if !(xres.is_finite() && yres.is_finite() && xres >= 0.0 && yres >= 0.0) {
         return Err(Error::InvalidArgument(format!("invalid output resolution: {xres} x {yres}")));
     }
+    let (mut xres, mut yres) = set_resolution(o).unwrap_or((0.0, 0.0));
 
     // Geographic to Mercator: clamp the latitudes to ±85.0511°.
     if sources.len() == 1 && !have_te && is_mercator(dst_srs) && sources[0].srs.is_geographic() && sources[0].gcp.is_none() {
@@ -1419,7 +1431,10 @@ fn output_grid(sources: &[Source], dst_srs: &SpatialRef, o: &WarpOptions, te: Op
             max_y = gt[3];
             min_y = gt[3] + gt[5] * lines as f64;
         }
-        if o.target_aligned_pixels {
+        // As GDAL, a crop to the touched pixels takes multiples of the resolution too, unless it starts
+        // from the source's pixel edges. It keeps blank borders: GDAL 3.13.3 enables the search for them
+        // here, but its loop starts from an empty size and never runs.
+        if o.target_aligned_pixels || (o.crop_to_cutline && o.cutline_all_touched && !crops_on_source_edges(&sources[0], dst_srs, o)) {
             if needs_suggested {
                 detect_blank = true;
             }
@@ -1900,7 +1915,7 @@ impl<'a> Plan<'a> {
         // The cutline, in each source's pixel space, and its extent.
         if o.crop_to_cutline {
             let c = o.cutline.as_ref().ok_or_else(|| Error::InvalidArgument("cropping to the cutline needs a cutline".into()))?;
-            te = Some(cutline_extent(c, &srcs[0], &dst_srs, o.resolution.is_some())?);
+            te = Some(cutline_extent(c, &srcs[0], &dst_srs, o)?);
         }
 
         let grid = match o.dst_transform {
@@ -1949,7 +1964,7 @@ impl<'a> Plan<'a> {
         let ratio = if matches!(o.overview, OverviewSelection::Auto | OverviewSelection::AutoOffset(_)) {
             let t = self.transformer(k)?;
             let explicit_grid = o.dst_transform.is_some()
-                || (o.extent.is_some() && (o.resolution.is_some() || o.size.is_some_and(|(w, h)| w != 0 && h != 0)));
+                || (o.extent.is_some() && (set_resolution(o).is_some() || o.size.is_some_and(|(w, h)| w != 0 && h != 0)));
             if explicit_grid {
                 let (mut minx, mut miny, mut maxx, mut maxy) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
                 for x in 0..10 {
@@ -3558,11 +3573,26 @@ fn densify_ring_to_src(ring: &[(f64, f64)], to_src: &Transformer, inv_gt: &[f64;
     Ok(out)
 }
 
+/// Whether a crop to the pixels a cutline touches, at a set resolution, starts from the source's
+/// pixel edges. A deliberate difference from GDAL 3.13.3, which starts from multiples of the
+/// resolution, as with `-tap`, and can miss touched pixels when the source's edges are not on them:
+/// with edges at 0.3, 1.3..., `-tr 1 1` starts at 1.0 in GDAL and at 1.3 here. `-tap`, a reprojection
+/// and a rotated source, whose edges the north-up output cannot follow, take the multiples.
+fn crops_on_source_edges(s: &Source, dst_srs: &SpatialRef, o: &WarpOptions) -> bool {
+    let gt = s.grid.geo_transform;
+    o.cutline_all_touched
+        && !o.target_aligned_pixels
+        && o.resolution.is_some_and(|(x, y)| x.is_finite() && y.is_finite() && x > 0.0 && y > 0.0)
+        && gt[2] == 0.0
+        && gt[4] == 0.0
+        && same_crs(&s.srs, dst_srs)
+}
+
 /// The transformed extent of a cutline, as `gdalwarp -crop_to_cutline` computes it, except that
 /// cross-CRS cutline rings are densified in the cutline CRS targeting roughly one source pixel
 /// per segment so the envelope captures curved projection edges (which can differ by a row on
-/// sparse polygons compared with GDAL 3.13.3's `-crop_to_cutline`).
-fn cutline_extent(c: &Cutline, s: &Source, dst_srs: &SpatialRef, has_res: bool) -> Result<(f64, f64, f64, f64)> {
+/// sparse polygons compared with GDAL 3.13.3's `-crop_to_cutline`), and for `crops_on_source_edges`.
+fn cutline_extent(c: &Cutline, s: &Source, dst_srs: &SpatialRef, o: &WarpOptions) -> Result<(f64, f64, f64, f64)> {
     let to_src: Option<Transformer> = match &c.srs {
         Some(cs) if !same_crs(cs, &s.srs) => Some(Transformer::with_options(cs, &s.srs, &s.transform_options)?),
         _ => None,
@@ -3607,14 +3637,37 @@ fn cutline_extent(c: &Cutline, s: &Source, dst_srs: &SpatialRef, has_res: bool) 
             }
         }
     }
-    if to_dst.is_none() && !has_res {
-        // No reprojection: snap inwards on the source's pixel boundaries.
+    let resolution = set_resolution(o);
+    if to_dst.is_none() && (resolution.is_none() || crops_on_source_edges(s, dst_srs, o)) {
+        // No reprojection: snap on the source's pixel boundaries.
         let gt = s.grid.geo_transform;
         const REL: f64 = 1e-3;
-        x0 = gt[0] + ((x0 - gt[0]) / gt[1] - REL).ceil() * gt[1];
-        y0 = gt[3] + ((y0 - gt[3]) / gt[5] + REL).floor() * gt[5];
-        x1 = gt[0] + ((x1 - gt[0]) / gt[1] + REL).floor() * gt[1];
-        y1 = gt[3] + ((y1 - gt[3]) / gt[5] - REL).ceil() * gt[5];
+        if o.cutline_all_touched {
+            // Outwards, to keep every touched pixel, whichever way the rows and columns run (GDAL 3.13.3
+            // rounds inwards along the flipped axis of a south-up or mirrored source).
+            // As GDAL, ignore a contact under `REL` only without a resolution. With one, allow just for rounding.
+            let min_contact = if resolution.is_some() { 1e-6 } else { REL };
+            let grow = |lo: f64, hi: f64, origin: f64, step: f64| {
+                let (a, b) = ((lo - origin) / step, (hi - origin) / step);
+                let first = origin + (a.min(b) + min_contact).floor() * step;
+                let last = origin + (a.max(b) - min_contact).ceil() * step;
+                (first.min(last), first.max(last))
+            };
+            (x0, x1) = grow(x0, x1, gt[0], gt[1]);
+            (y0, y1) = grow(y0, y1, gt[3], gt[5]);
+            if let Some((xres, yres)) = resolution {
+                // Whole output pixels from the top-left corner, covering the last touched source pixels.
+                // `REL` keeps a resolution given with few digits from adding one more.
+                x1 = x0 + ((x1 - x0 - REL * gt[1].abs().min(xres)) / xres).ceil().max(1.0) * xres;
+                y0 = y1 - ((y1 - y0 - REL * gt[5].abs().min(yres)) / yres).ceil().max(1.0) * yres;
+            }
+        } else {
+            // Inwards.
+            x0 = gt[0] + ((x0 - gt[0]) / gt[1] - REL).ceil() * gt[1];
+            y0 = gt[3] + ((y0 - gt[3]) / gt[5] + REL).floor() * gt[5];
+            x1 = gt[0] + ((x1 - gt[0]) / gt[1] + REL).floor() * gt[1];
+            y1 = gt[3] + ((y1 - gt[3]) / gt[5] - REL).ceil() * gt[5];
+        }
     }
     for t in [&to_src, &to_dst].into_iter().flatten() {
         t.check_policy()?;
@@ -17211,6 +17264,219 @@ mod overview_tests {
         assert!(centre.iter().zip(&touched).all(|(&c, &t)| !c || t));
     }
 
+    /// An 8x8 Float32 raster in EPSG:3857, nodata -9999, holding `row * 8 + col`.
+    fn make_crop_source(geo_transform: [f64; 6]) -> RasterDataset {
+        let mut ds = make_byte_dataset(8, 8, geo_transform, 3857, &[&[0u8; 64]], &["Gray"]);
+        ds.raster.data_type = DataType::F32;
+        ds.raster.data = RasterData::F32((0..64).map(|v| v as f32).collect());
+        ds.raster.nodata = -9999.0;
+        ds.has_nodata = true;
+        ds.band_nodata = vec![Some(-9999.0)];
+        ds
+    }
+
+    const CROP_OFF_GRID: [f64; 6] = [0.3, 1.0, 0.0, 8.3, 0.0, -1.0];
+    const CROP_ON_GRID: [f64; 6] = [0.0, 1.0, 0.0, 8.0, 0.0, -1.0];
+    const CROP_TRIANGLE: &[(f64, f64)] = &[(1.5, 1.5), (7.0, 1.7), (3.4, 6.9), (1.5, 1.5)];
+    const CROP_SQUARE: &[(f64, f64)] = &[(2.0, 2.0), (6.0, 2.0), (6.0, 6.0), (2.0, 6.0), (2.0, 2.0)];
+    const CROP_TINY: &[(f64, f64)] = &[(2.4, 2.4), (2.6, 2.4), (2.6, 2.6), (2.4, 2.6), (2.4, 2.4)];
+    /// Reaches past the source's left and bottom edges.
+    const CROP_OVERHANG: &[(f64, f64)] = &[(-4.5, 3.2), (5.3, -3.6), (5.1, 6.4), (-4.5, 3.2)];
+    /// Surrounds the source.
+    const CROP_AROUND: &[(f64, f64)] = &[(-5.5, -5.5), (14.5, -5.5), (14.5, 14.5), (-5.5, 14.5), (-5.5, -5.5)];
+
+    fn crop_options(ring: &[(f64, f64)], all_touched: bool) -> WarpOptions {
+        WarpOptions {
+            cutline: Some(Cutline { polygons: vec![vec![ring.to_vec()]], srs: None }),
+            crop_to_cutline: true,
+            cutline_all_touched: all_touched,
+            ..Default::default()
+        }
+    }
+
+    /// Runs the warp and checks the size, origin, pixel size and number of valid pixels.
+    fn check_crop(src: &RasterDataset, o: &WarpOptions, size: (usize, usize), origin: (f64, f64), res: f64, valid: usize) {
+        let case = format!("{:?} tr={:?} ts={:?} touched={}", o.cutline, o.resolution, o.size, o.cutline_all_touched);
+        let out = warp(&[src], o).unwrap();
+        let count = out.raster.data.to_f64_vec().iter().filter(|&&v| v != -9999.0).count();
+        assert_eq!((out.raster.cols, out.raster.rows, count), (size.0, size.1, valid), "{case}");
+        for (got, want) in out.geo_transform().iter().zip([origin.0, res, 0.0, origin.1, 0.0, -res]) {
+            assert!((got - want).abs() < 1e-9, "{case}: {:?}", out.geo_transform());
+        }
+    }
+
+    /// Reference: GDAL 3.13.3 `gdalwarp -cutline c.geojson -crop_to_cutline -wo CUTLINE_ALL_TOUCHED=YES`,
+    /// alone and with `-ts 12 12`: the crop grows to the source's pixel edges.
+    #[test]
+    fn crop_to_cutline_all_touched_grows_to_source_pixel_edges() {
+        let (a, b) = (make_crop_source(CROP_OFF_GRID), make_crop_source(CROP_ON_GRID));
+        check_crop(&a, &crop_options(CROP_TRIANGLE, true), (6, 6), (1.3, 7.3), 1.0, 25);
+        check_crop(&a, &crop_options(CROP_OVERHANG, true), (10, 11), (-4.7, 7.3), 1.0, 30);
+        check_crop(&a, &WarpOptions { size: Some((12, 12)), ..crop_options(CROP_TRIANGLE, true) }, (12, 12), (1.3, 7.3), 0.5, 100);
+        // On pixel edges already: nothing to grow.
+        check_crop(&b, &crop_options(CROP_SQUARE, true), (4, 4), (2.0, 6.0), 1.0, 16);
+        // Within one pixel.
+        check_crop(&b, &crop_options(CROP_TINY, true), (1, 1), (2.0, 3.0), 1.0, 1);
+    }
+
+    /// See `crops_on_source_edges` for the difference from GDAL. Reference for the counts: GDAL 3.13.3
+    /// `gdalwarp -cutline c.geojson -wo CUTLINE_ALL_TOUCHED=YES -tr R R -te` with the extents below.
+    #[test]
+    fn crop_to_cutline_all_touched_with_a_resolution_starts_from_source_pixel_edges() {
+        let (a, b) = (make_crop_source(CROP_OFF_GRID), make_crop_source(CROP_ON_GRID));
+        let tr = |ring, r| WarpOptions { resolution: Some((r, r)), ..crop_options(ring, true) };
+        check_crop(&a, &tr(CROP_TRIANGLE, 1.0), (6, 6), (1.3, 7.3), 1.0, 25);
+        check_crop(&a, &tr(CROP_TRIANGLE, 0.5), (12, 12), (1.3, 7.3), 0.5, 100);
+        check_crop(&a, &tr(CROP_TRIANGLE, 2.0), (3, 3), (1.3, 7.3), 2.0, 7);
+        // Not a whole number of output pixels: the last ones reach past the touched source pixels.
+        check_crop(&a, &tr(CROP_TRIANGLE, 0.7), (9, 9), (1.3, 7.3), 0.7, 59);
+        check_crop(&b, &tr(CROP_SQUARE, 0.7), (6, 6), (2.0, 6.0), 0.7, 36);
+        check_crop(&b, &tr(CROP_TINY, 1.0), (1, 1), (2.0, 3.0), 1.0, 1);
+        // Rows and columns past the source stay.
+        check_crop(&a, &tr(CROP_OVERHANG, 1.0), (10, 11), (-4.7, 7.3), 1.0, 30);
+        check_crop(&a, &tr(CROP_AROUND, 0.7), (30, 30), (-5.7, 15.3), 0.7, 121);
+    }
+
+    /// GDAL 3.13.3's `-crop_to_cutline -tr 1 1 -wo CUTLINE_ALL_TOUCHED=YES` misses pixel 60, which the
+    /// cutline touches at its lowest corner.
+    #[test]
+    fn crop_to_cutline_all_touched_at_the_source_resolution_equals_no_resolution() {
+        let a = make_crop_source(CROP_OFF_GRID);
+        let plain = crop_options(&[(1.54, 5.86), (5.16, 1.25), (6.89, 6.79), (1.54, 5.86)], true);
+        let expected = warp(&[&a], &plain).unwrap();
+        let out = warp(&[&a], &WarpOptions { resolution: Some((1.0, 1.0)), ..plain }).unwrap();
+        assert_eq!((out.raster.cols, out.raster.rows), (6, 7));
+        assert_eq!(out.geo_transform(), expected.geo_transform());
+        assert_eq!(out.raster.data.to_f64_vec(), expected.raster.data.to_f64_vec());
+        assert!(out.raster.data.to_f64_vec().contains(&60.0));
+    }
+
+    /// These sources cover the same ground as the north-up one, so they give its grids and counts at a set
+    /// size or resolution, and the south-up one without either (a north-up mirrored one then gets a single
+    /// column, as in GDAL). A deliberate difference from GDAL 3.13.3, which gives the south-up one 6x4 pixels, 17
+    /// of them valid.
+    #[test]
+    fn crop_to_cutline_all_touched_grows_outwards_on_flipped_sources() {
+        let plain = crop_options(CROP_TRIANGLE, true);
+        let south_up = [0.3, 1.0, 0.0, 0.3, 0.0, 1.0];
+        check_crop(&make_crop_source(south_up), &plain, (6, 6), (1.3, 7.3), 1.0, 25);
+        let mirrored = [8.3, -1.0, 0.0, 8.3, 0.0, -1.0];
+        let out = warp(&[&make_crop_source(mirrored)], &plain).unwrap();
+        assert_eq!((out.raster.cols, out.raster.rows), (1, 6));
+        for gt in [south_up, mirrored, [8.3, -1.0, 0.0, 0.3, 0.0, 1.0]] {
+            let src = make_crop_source(gt);
+            check_crop(&src, &WarpOptions { size: Some((12, 12)), ..plain.clone() }, (12, 12), (1.3, 7.3), 0.5, 100);
+            for (r, n, valid) in [(1.0, 6, 25), (0.5, 12, 100)] {
+                check_crop(&src, &WarpOptions { resolution: Some((r, r)), ..plain.clone() }, (n, n), (1.3, 7.3), r, valid);
+            }
+        }
+    }
+
+    /// The output covers the last touched column, however many source pixels one output pixel covers.
+    #[test]
+    fn crop_to_cutline_all_touched_covers_the_last_touched_column_at_extreme_resolutions() {
+        let src = make_byte_dataset(2100, 3, [0.0, 1.0, 0.0, 3.0, 0.0, -1.0], 3857, &[&[1u8; 6300]], &["Gray"]);
+        let ring = [(0.5, 0.5), (2000.5, 0.5), (2000.5, 2.5), (0.5, 2.5), (0.5, 0.5)];
+        let o = WarpOptions {
+            resolution: Some((2000.0, 1.0)),
+            resampling: Resampling::Sum,
+            output_type: Some(DataType::F64),
+            ..crop_options(&ring, true)
+        };
+        assert_eq!(warp(&[&src], &o).unwrap().raster.data.to_f64_vec(), [2000.0, 1.0, 2000.0, 1.0, 2000.0, 1.0]);
+
+        let o = WarpOptions { resolution: Some((0.001, 1.0)), ..crop_options(CROP_TINY, true) };
+        let out = warp(&[&make_crop_source(CROP_ON_GRID)], &o).unwrap();
+        assert_eq!((out.raster.cols, out.raster.rows), (1000, 1));
+    }
+
+    /// Reference: GDAL 3.13.3 `gdalwarp -cutline c.geojson -crop_to_cutline -wo CUTLINE_ALL_TOUCHED=YES
+    /// -tr R R`, with `-tap`, `-t_srs EPSG:32631` or a rotated source. Its search for blank borders never runs here, so
+    /// the rows and columns past the source stay.
+    #[test]
+    fn crop_to_cutline_all_touched_with_tap_reprojection_or_rotation_grows_to_resolution_multiples() {
+        let (a, b) = (make_crop_source(CROP_OFF_GRID), make_crop_source(CROP_ON_GRID));
+        let tr = |ring, r| WarpOptions { resolution: Some((r, r)), ..crop_options(ring, true) };
+        let tap = |ring, r| WarpOptions { target_aligned_pixels: true, ..tr(ring, r) };
+        check_crop(&a, &tap(CROP_TRIANGLE, 1.0), (6, 6), (1.0, 7.0), 1.0, 25);
+        check_crop(&a, &tap(CROP_TRIANGLE, 0.7), (8, 8), (1.4, 7.0), 0.7, 49);
+        check_crop(&a, &tap(CROP_TRIANGLE, 2.0), (4, 4), (0.0, 8.0), 2.0, 6);
+        check_crop(&b, &tap(CROP_SQUARE, 0.7), (7, 7), (1.4, 6.3), 0.7, 36);
+        check_crop(&a, &tap(CROP_OVERHANG, 1.0), (11, 11), (-5.0, 7.0), 1.0, 30);
+        let utm = |ring| WarpOptions { dst_srs: Some(SpatialRef::from_epsg(32631).unwrap()), ..tr(ring, 1.0) };
+        check_crop(&a, &utm(CROP_TRIANGLE), (7, 6), (166022.0, 7.0), 1.0, 25);
+        check_crop(&a, &utm(CROP_AROUND), (21, 21), (166015.0, 15.0), 1.0, 64);
+        let rotated = make_crop_source([0.3, 0.9, 0.3, 6.3, 0.3, -0.9]);
+        check_crop(&rotated, &tr(CROP_TRIANGLE, 1.0), (6, 6), (1.0, 7.0), 1.0, 24);
+        check_crop(&rotated, &tr(CROP_TRIANGLE, 0.7), (8, 8), (1.4, 7.0), 0.7, 43);
+    }
+
+    /// Reference: GDAL 3.13.3 `gdalwarp -cutline c.geojson -crop_to_cutline [-tr 1 1 [-tap]]`.
+    #[test]
+    fn crop_to_cutline_without_all_touched_keeps_its_grid() {
+        let a = make_crop_source(CROP_OFF_GRID);
+        let tr = |ring| WarpOptions { resolution: Some((1.0, 1.0)), ..crop_options(ring, false) };
+        check_crop(&a, &crop_options(CROP_TRIANGLE, false), (4, 4), (2.3, 6.3), 1.0, 11);
+        check_crop(&a, &tr(CROP_TRIANGLE), (6, 5), (1.5, 6.9), 1.0, 11);
+        check_crop(&a, &WarpOptions { target_aligned_pixels: true, ..tr(CROP_TRIANGLE) }, (6, 6), (1.0, 7.0), 1.0, 17);
+        check_crop(&a, &WarpOptions { target_aligned_pixels: true, ..tr(CROP_OVERHANG) }, (11, 11), (-5.0, 7.0), 1.0, 27);
+    }
+
+    /// Reaching 0.0005 pixel into the neighbours takes them at a set resolution, as in GDAL 3.13.3, which
+    /// ignores such a contact without one.
+    #[test]
+    fn crop_to_cutline_all_touched_with_a_resolution_keeps_barely_touched_pixels() {
+        let src = make_crop_source(CROP_ON_GRID);
+        let ring = [(1.9995, 1.9995), (6.0005, 1.9995), (6.0005, 6.0005), (1.9995, 6.0005), (1.9995, 1.9995)];
+        let o = crop_options(&ring, true);
+        check_crop(&src, &o, (4, 4), (2.0, 6.0), 1.0, 16);
+        check_crop(&src, &WarpOptions { resolution: Some((1.0, 1.0)), ..o }, (6, 6), (1.0, 7.0), 1.0, 36);
+    }
+
+    /// A zero resolution is an unset one, so the crop still takes the source's pixel edges. GDAL 3.13.3
+    /// refuses one.
+    #[test]
+    fn crop_to_cutline_with_a_zero_resolution_equals_no_resolution() {
+        let a = make_crop_source(CROP_OFF_GRID);
+        for res in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)] {
+            let zero = |touched| WarpOptions { resolution: Some(res), ..crop_options(CROP_TRIANGLE, touched) };
+            check_crop(&a, &zero(false), (4, 4), (2.3, 6.3), 1.0, 11);
+            check_crop(&a, &zero(true), (6, 6), (1.3, 7.3), 1.0, 25);
+            // Rotated, and south-up with pixels that are not square: the pixel size and the overview read are
+            // the unset one's too.
+            for gt in [[0.0, 0.08, 0.06, 0.8, 0.06, -0.08], [0.3, 0.07, 0.0, 0.3, 0.0, 0.13]] {
+                let src = make_byte_dataset(100, 100, gt, 3857, &[&[1u8; 10000]], &["Gray"]);
+                for touched in [false, true] {
+                    let unset = crop_options(CROP_TRIANGLE, touched);
+                    let grid = |o: &WarpOptions| warp(&[&src], o).unwrap().geo_transform();
+                    assert_eq!(grid(&zero(touched)), grid(&unset), "{res:?} {gt:?} {touched}");
+                    let level = |o: WarpOptions| {
+                        let o = WarpOptions { extent: Some((0.0, 0.0, 9.0, 9.0)), size: Some((20, 0)), ..o };
+                        virtual_source_overview(&src, &[(50, 50), (25, 25)], &o).unwrap()
+                    };
+                    assert_eq!(level(zero(touched)), level(unset), "{res:?} {gt:?} {touched}");
+                }
+            }
+        }
+    }
+
+    /// Reference: GDAL 3.13.3 `gdalwarp -cutline c.geojson -crop_to_cutline -wo CUTLINE_ALL_TOUCHED=YES`.
+    #[test]
+    fn crop_to_cutline_all_touched_keeps_the_touched_edge_pixels() {
+        const N: f64 = -9999.0;
+        #[rustfmt::skip]
+        let expected = [
+            N,    10.0, 11.0, N,    N,    N,
+            N,    18.0, 19.0, 20.0, N,    N,
+            N,    26.0, 27.0, 28.0, N,    N,
+            33.0, 34.0, 35.0, 36.0, 37.0, N,
+            41.0, 42.0, 43.0, 44.0, 45.0, 46.0,
+            49.0, 50.0, 51.0, 52.0, 53.0, 54.0,
+        ];
+        let a = make_crop_source(CROP_OFF_GRID);
+        assert_eq!(warp(&[&a], &crop_options(CROP_TRIANGLE, true)).unwrap().raster.data.to_f64_vec(), expected);
+    }
+
     /// Reference: GDAL 3.13.3 cross-CRS cutline densification. A sparse EPSG:4326 rectangle over
     /// a conic CRS (EPSG:5070) has curved parallels whose midpoint lies outside the straight chord
     /// connecting the transformed corners.
@@ -17366,28 +17632,38 @@ mod overview_tests {
         let (w, h) = (100usize, 100usize);
         let values: Vec<u8> = (0..w * h).map(|i| ((i % 250) + 1) as u8).collect();
         let src = make_byte_dataset(w, h, [0.0, 1.0, 0.0, 100.0, 0.0, -1.0], 4326, &[&values], &["Gray"]);
-        let cutline = Cutline { polygons: vec![vec![vec![(20.0, 60.0), (40.0, 60.0), (30.0, 80.0), (20.0, 60.0)]]], srs: None };
+        let on_edges = vec![(20.0, 60.0), (40.0, 60.0), (30.0, 80.0), (20.0, 60.0)];
+        let off_edges = vec![(20.4, 60.3), (40.6, 60.7), (30.2, 80.4), (20.4, 60.3)];
         let full_level_bytes = w * h;
 
-        for all_touched in [false, true] {
+        for (ring, resolution, all_touched) in [
+            (&on_edges, None, false),
+            (&on_edges, None, true),
+            (&off_edges, None, false),
+            (&off_edges, None, true),
+            (&off_edges, Some((0.7, 0.7)), false),
+            (&off_edges, Some((0.7, 0.7)), true),
+        ] {
             let o = WarpOptions {
-                cutline: Some(cutline.clone()),
+                cutline: Some(Cutline { polygons: vec![vec![ring.clone()]], srs: None }),
                 crop_to_cutline: true,
                 cutline_all_touched: all_touched,
+                resolution,
                 ..Default::default()
             };
+            let case = format!("{ring:?} resolution={resolution:?} all_touched={all_touched}");
             let expected = warp(&[&src], &o).unwrap();
             let mut counting = CountingSource { inner: crate::LazyRaster::from(src.clone()), bytes_read: 0 };
             let actual = warp_sources(&mut [&mut counting], &o).unwrap();
             assert!(
                 counting.bytes_read < full_level_bytes,
-                "all_touched={all_touched}: fetched {} bytes, expected strictly less than full level {full_level_bytes}",
+                "{case}: fetched {} bytes, expected strictly less than full level {full_level_bytes}",
                 counting.bytes_read
             );
-            assert_eq!(actual.raster.cols, expected.raster.cols, "all_touched={all_touched}");
-            assert_eq!(actual.raster.rows, expected.raster.rows, "all_touched={all_touched}");
-            assert_eq!(actual.geo_transform(), expected.geo_transform(), "all_touched={all_touched}");
-            assert_eq!(actual.raster.data.to_f64_vec(), expected.raster.data.to_f64_vec(), "all_touched={all_touched}");
+            assert_eq!(actual.raster.cols, expected.raster.cols, "{case}");
+            assert_eq!(actual.raster.rows, expected.raster.rows, "{case}");
+            assert_eq!(actual.geo_transform(), expected.geo_transform(), "{case}");
+            assert_eq!(actual.raster.data.to_f64_vec(), expected.raster.data.to_f64_vec(), "{case}");
         }
     }
 
@@ -17414,7 +17690,8 @@ mod overview_tests {
         };
         let cutline = Cutline { polygons: vec![vec![corners.into_iter().chain([corners[0]]).collect()]], srs: Some(cut_srs) };
 
-        let (_x0, y0, _x1, _y1) = cutline_extent(&cutline, &s, &src_srs, true).unwrap();
+        let o = WarpOptions { resolution: Some((10_000.0, 10_000.0)), ..Default::default() };
+        let (_x0, y0, _x1, _y1) = cutline_extent(&cutline, &s, &src_srs, &o).unwrap();
         assert!(y0 < corner_min_y - 10_000.0, "expected curved southern edge below corners: y0={y0}, corner_min_y={corner_min_y}");
     }
 
