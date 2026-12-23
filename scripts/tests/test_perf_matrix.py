@@ -4700,7 +4700,10 @@ def test_a_time_cube_that_differs_from_gdals_is_seen():
     assert compare(ref + 0.5, ref, 0.1)["beyond_tol"] == 2
     assert compare(np.nan_to_num(ref), ref, 0.1)["mismatch"] == "NaN"
     assert compare(np.nan_to_num(ref), ref, 0.1, edge=0.3)["mismatch"] == "NaN"
-    assert compare(np.nan_to_num(ref), ref, 0.1, edge=0.4)["beyond_tol"] == 0
+    edge_nan = compare(np.nan_to_num(ref), ref, 0.1, edge=0.4)
+    assert (edge_nan["differing"], edge_nan["beyond_tol"]) == (1, 0)
+    assert perf_matrix._compare_values(edge_nan) == "within_tol"
+    assert compare(np.array([[1.5, 0.0, 3.0]]), ref, 0.1, edge=0.4)["beyond_tol"] == 2
     assert compare(ref + 0.5, ref, 0.1, edge=0.4)["beyond_tol"] == 2
     assert compare(ref[:, :2], ref, 0.1)["beyond_tol"] == ref.size
 

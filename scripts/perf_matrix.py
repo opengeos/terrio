@@ -5688,9 +5688,11 @@ class StacCube(_Operation):
                     with gdal.Open(base + items[k]["assets"][band]["href"]) as ds:
                         if access == "next_zone":
                             (x0, y0), res = cls.NEXT_ZONE, 10
-                            ds = gdal.Warp("", ds, format="VRT", dstSRS="EPSG:32632", outputBounds=(x0, y0 - size * res, x0 + size * res, y0),
-                                           xRes=res, yRes=res, resampleAlg="bilinear")
-                        v = ds.ReadAsArray(x, y, w, h)
+                            with gdal.Warp("", ds, format="VRT", dstSRS="EPSG:32632", outputBounds=(x0, y0 - size * res, x0 + size * res, y0),
+                                           xRes=res, yRes=res, resampleAlg="bilinear") as warped:
+                                v = warped.ReadAsArray(x, y, w, h)
+                        else:
+                            v = ds.ReadAsArray(x, y, w, h)
                     return v if band == "scl" else np.where(v == 0, np.nan, v.astype("float32"))
 
                 def merged(d, *window):
@@ -5737,9 +5739,9 @@ class StacCube(_Operation):
             out: terrio's result.
             ref: GDAL's.
             tol: The largest difference a value may have.
-            edge: The share of the values that may be NaN in one result only, and the share that may
-                be beyond `tol`: on the edge of a reprojected image, a mean can lack a date in one
-                result only, as each tool rounds that edge its own way.
+            edge: The share of the values that may be NaN in one result only or beyond `tol`: on the
+                edge of a reprojected image, a mean can lack a date in one result only, as each tool
+                rounds that edge its own way.
 
         Returns:
             As `compare_raster`.
@@ -5747,12 +5749,17 @@ class StacCube(_Operation):
         import numpy as np
 
         res = {"n": int(ref.size), "tol": tol, "mismatch": ""}
-        if out.shape != ref.shape or (np.isnan(out) != np.isnan(ref)).sum() > edge * ref.size:
-            res["mismatch"] = f"{out.shape} vs {ref.shape}" if out.shape != ref.shape else "NaN"
+        if out.shape != ref.shape:
+            res["mismatch"] = f"{out.shape} vs {ref.shape}"
+            return {**res, "differing": res["n"], "beyond_tol": res["n"], "max_diff": math.inf}
+        nan_diff = int(np.count_nonzero(np.isnan(out) != np.isnan(ref)))
+        if nan_diff > edge * ref.size:
+            res["mismatch"] = "NaN"
             return {**res, "differing": res["n"], "beyond_tol": res["n"], "max_diff": math.inf}
         diff = np.nan_to_num(np.abs(out - ref))
-        beyond = int((diff > tol).sum())
-        return {**res, "differing": int(np.count_nonzero(diff)), "beyond_tol": beyond if beyond > edge * ref.size else 0, "max_diff": float(diff.max())}
+        beyond = int((diff > tol).sum()) + nan_diff
+        return {**res, "differing": int(np.count_nonzero(diff)) + nan_diff,
+                "beyond_tol": beyond if beyond > edge * ref.size else 0, "max_diff": float(diff.max())}
 
     @classmethod
     def reader(cls, tool: str, access: str, meta: dict):
