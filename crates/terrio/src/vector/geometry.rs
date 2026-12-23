@@ -977,6 +977,30 @@ impl GeometryType {
             other => other,
         }
     }
+
+    /// Returns the multi-part type that holds this single type, or `self` for the others.
+    pub(crate) fn to_multi(self) -> Self {
+        match self {
+            Self::Point => Self::MultiPoint,
+            Self::LineString => Self::MultiLineString,
+            Self::Polygon => Self::MultiPolygon,
+            Self::CircularString | Self::CompoundCurve => Self::MultiCurve,
+            Self::CurvePolygon => Self::MultiSurface,
+            other => other,
+        }
+    }
+
+    /// Returns the type of the parts of this multi-part type, or `self` for the others.
+    pub(crate) fn to_single(self) -> Self {
+        match self {
+            Self::MultiPoint => Self::Point,
+            Self::MultiLineString => Self::LineString,
+            Self::MultiPolygon => Self::Polygon,
+            Self::MultiCurve => Self::CompoundCurve,
+            Self::MultiSurface => Self::CurvePolygon,
+            other => other,
+        }
+    }
 }
 
 impl std::fmt::Display for GeometryType {

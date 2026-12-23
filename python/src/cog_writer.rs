@@ -1,8 +1,8 @@
 //! The COG writer that writes a few rows at a time: `terrio.rio`'s COG writes stream through it.
 
-use crate::raster::{GcpTuple, parse_band_metadata, parse_gcps, promote_band1_color_table, raster_array_data, string_pairs, write_options};
+use crate::raster::{GcpTuple, parse_band_metadata, parse_gcps, promote_band1_color_table, string_pairs, write_options, write_rows};
 use crate::{PyResultExt, invalid, with_warnings};
-use numpy::{PyUntypedArray, PyUntypedArrayMethods};
+use numpy::PyUntypedArray;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use terrio::crs::SpatialRef;
@@ -143,28 +143,7 @@ impl PyCogWriter {
     #[pyo3(signature = (array, mask=None))]
     fn write(&mut self, py: Python<'_>, array: &Bound<'_, PyUntypedArray>, mask: Option<numpy::PyReadonlyArray2<'_, u8>>) -> PyResult<()> {
         let w = self.inner.as_mut().ok_or_else(|| invalid("the writer is closed"))?;
-        let shape = array.shape().to_vec();
-        let (bands, rows, cols) = match shape[..] {
-            [r, c] => (1, r, c),
-            [b, r, c] => (b, r, c),
-            _ => return Err(invalid("expected a 2-D or 3-D array")),
-        };
-        if bands != self.count || cols != self.width {
-            return Err(invalid(format!("expected {} bands of {} columns, got {bands} of {cols}", self.count, self.width)));
-        }
-        let (data, complex) = raster_array_data(array, self.complex.then_some(self.data_type))?;
-        if complex != self.complex || data.data_type() != self.data_type {
-            return Err(invalid("the array's dtype is not the writer's"));
-        }
-        // Flattened, a mask of the same size in another shape would mask other pixels.
-        let mask: Option<Vec<u8>> = match mask {
-            Some(m) if m.shape() != [rows, cols].as_slice() => {
-                return Err(invalid(format!("expected a mask of {rows} rows of {cols} columns, got one of shape {:?}", m.shape())));
-            }
-            Some(m) => Some(m.as_array().iter().copied().collect()),
-            None => None,
-        };
-        with_warnings(py, || w.write_rows(&data, rows, mask.as_deref()))
+        write_rows(py, w, array, mask, (self.count, self.width), (self.data_type, self.complex))
     }
 
     /// Computes the last overview rows, lays the file out and closes it.
