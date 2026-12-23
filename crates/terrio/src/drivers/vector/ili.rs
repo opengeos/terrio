@@ -204,13 +204,37 @@ pub(crate) enum Type {
     /// `ALL OF` an enumeration domain, the name written: its values are text in the file.
     AllOf(String),
     /// `COORD`, `POLYLINE`, `SURFACE` and `AREA`.
-    Geometry,
+    Geometry(Geometry),
     /// A domain, structure or class, by the name written.
     Named(String),
     /// `BAG` or `LIST` of structures.
     Collection(Box<Type>),
     /// `ANYSTRUCTURE`.
     AnyStructure,
+}
+
+/// What of a geometry type the ili2db layout writes.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Geometry {
+    pub kind: GeometryKind,
+    /// The `min .. max` of each axis of a `COORD`, as the model writes them; empty for a line type.
+    pub axes: Vec<Bounds>,
+    /// The domain after `VERTEX` of a line type.
+    pub vertex: Option<String>,
+}
+
+/// The `min .. max` of an axis, as the model writes them.
+pub(crate) type Bounds = (String, String);
+
+/// The kind of a geometry, and the bounds of the axes of its coordinate.
+pub(crate) type Shape = (GeometryKind, Vec<Bounds>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GeometryKind {
+    Coord,
+    Polyline,
+    Surface,
+    Area,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1326,21 +1350,22 @@ impl Parser {
                 }
                 "COORD" => {
                     self.i += 1;
-                    self.numeric()?;
+                    let mut axes = Vec::new();
+                    axes.extend(self.numeric_bounds()?.2);
                     while self.eat_sym(",") {
                         if self.eat_kw("ROTATION") {
                             self.number_token()?;
                             self.expect_sym("->")?;
                             self.number_token()?;
                         } else {
-                            self.numeric()?;
+                            axes.extend(self.numeric_bounds()?.2);
                         }
                     }
-                    Ok(Type::Geometry)
+                    Ok(Type::Geometry(Geometry { kind: GeometryKind::Coord, axes, vertex: None }))
                 }
                 "DIRECTED" | "POLYLINE" | "SURFACE" | "AREA" => {
-                    self.line_type()?;
-                    Ok(Type::Geometry)
+                    let (kind, vertex) = self.line_type()?;
+                    Ok(Type::Geometry(Geometry { kind, axes: Vec::new(), vertex }))
                 }
                 "PI" | "LNBASE" => {
                     let (integer, unit) = self.numeric()?;
@@ -1514,11 +1539,17 @@ impl Parser {
 
     /// `[DIRECTED] POLYLINE|SURFACE|AREA [WITH (forms)] [VERTEX domain] [WITHOUT OVERLAPS > dec]
     /// [LINE ATTRIBUTES structure]` (manual 2.8.12.2).
-    fn line_type(&mut self) -> Res<()> {
+    fn line_type(&mut self) -> Res<(GeometryKind, Option<String>)> {
         self.eat_kw("DIRECTED");
-        if !(self.eat_kw("POLYLINE") || self.eat_kw("SURFACE") || self.eat_kw("AREA")) {
+        let kind = if self.eat_kw("POLYLINE") {
+            GeometryKind::Polyline
+        } else if self.eat_kw("SURFACE") {
+            GeometryKind::Surface
+        } else if self.eat_kw("AREA") {
+            GeometryKind::Area
+        } else {
             return self.fail("expected POLYLINE, SURFACE or AREA");
-        }
+        };
         if self.eat_kw("WITH") {
             self.expect_sym("(")?;
             loop {
@@ -1529,9 +1560,7 @@ impl Parser {
             }
             self.expect_sym(")")?;
         }
-        if self.eat_kw("VERTEX") {
-            self.qname()?;
-        }
+        let vertex = if self.eat_kw("VERTEX") { Some(self.qname()?) } else { None };
         if self.eat_kw("WITHOUT") {
             self.expect_kw("OVERLAPS")?;
             self.expect_sym(">")?;
@@ -1541,18 +1570,25 @@ impl Parser {
             self.i += 2;
             self.qname()?;
         }
-        Ok(())
+        Ok((kind, vertex))
     }
 
     /// A numeric type: `min .. max`, or `NUMERIC`, and what may follow (`CIRCULAR`, a unit, an
     /// orientation or a reference system). Whether its bounds are whole numbers, and its unit.
     fn numeric(&mut self) -> Res<(bool, Option<String>)> {
+        self.numeric_bounds().map(|(integer, unit, _)| (integer, unit))
+    }
+
+    /// [`Self::numeric`], and the bounds as written (none for `NUMERIC`).
+    fn numeric_bounds(&mut self) -> Res<(bool, Option<String>, Option<Bounds>)> {
+        let mut bounds = None;
         let integer = if self.eat_kw("NUMERIC") {
             false
         } else {
-            let low = self.bound()?;
+            let (low, low_text) = self.bound_text()?;
             self.expect_sym("..")?;
-            let high = self.bound()?;
+            let (high, high_text) = self.bound_text()?;
+            bounds = Some((low_text, high_text));
             low && high
         };
         self.eat_kw("CIRCULAR");
@@ -1576,7 +1612,7 @@ impl Parser {
             } else if self.is_sym("<") {
                 ">"
             } else {
-                return Ok((integer, unit));
+                return Ok((integer, unit, bounds));
             };
             self.i += 1;
             let start = self.line();
@@ -1587,7 +1623,7 @@ impl Parser {
                 self.i += 1;
             }
         }
-        Ok((integer, unit))
+        Ok((integer, unit, bounds))
     }
 
     /// The token of a whole number (`ROTATION 2 -> 1`).
@@ -1603,16 +1639,27 @@ impl Parser {
 
     /// A signed number, `PI` or `LNBASE`: whether it is a whole number written without scaling.
     fn bound(&mut self) -> Res<bool> {
-        let _ = self.eat_sym("-") || self.eat_sym("+");
+        self.bound_text().map(|(whole, _)| whole)
+    }
+
+    /// [`Self::bound`], and the bound as written, with its sign if it is `-`.
+    fn bound_text(&mut self) -> Res<(bool, String)> {
+        let negative = self.eat_sym("-");
+        if !negative {
+            self.eat_sym("+");
+        }
+        let sign = if negative { "-" } else { "" };
         match self.peek() {
             Some(Tok::Num(n)) => {
                 let whole = n.bytes().all(|b| b.is_ascii_digit());
+                let text = format!("{sign}{n}");
                 self.i += 1;
-                Ok(whole)
+                Ok((whole, text))
             }
             Some(Tok::Id(k)) if k == "PI" || k == "LNBASE" => {
+                let text = format!("{sign}{k}");
                 self.i += 1;
-                Ok(false)
+                Ok((false, text))
             }
             _ => self.fail("expected a number"),
         }
@@ -2380,6 +2427,40 @@ impl Catalog {
         self.kind_at(scope, ty, 0)
     }
 
+    /// The geometry the type ends in, through its domains: its kind and the axes of its coordinate, the
+    /// one a line type names after `VERTEX` (none if it names none). `None` when it is not a geometry.
+    pub(crate) fn geometry(&self, scope: Scope<'_>, ty: &Type) -> Result<Option<Shape>> {
+        self.geometry_at(scope, ty, 0).map_err(|u| match u.why {
+            Why::Invalid(e) => e,
+            _ => Error::InvalidData(format!("INTERLIS model: '{}' cannot be resolved to a type", u.name)),
+        })
+    }
+
+    fn geometry_at<'a>(&'a self, scope: Scope<'a>, ty: &'a Type, depth: usize) -> std::result::Result<Option<Shape>, Unresolved> {
+        if depth > MAX_NESTING {
+            return Err(Unresolved::limit(format!("a domain (nested deeper than {MAX_NESTING})")));
+        }
+        match ty {
+            Type::Geometry(g) if g.kind == GeometryKind::Coord => Ok(Some((g.kind, g.axes.clone()))),
+            Type::Geometry(g) => {
+                let axes = match &g.vertex {
+                    Some(vertex) => self.geometry_through(scope, vertex, depth)?.map(|(_, axes)| axes).unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                Ok(Some((g.kind, axes)))
+            }
+            Type::Named(name) => self.geometry_through(scope, name, depth),
+            _ => Ok(None),
+        }
+    }
+
+    fn geometry_through<'a>(&'a self, scope: Scope<'a>, name: &str, depth: usize) -> std::result::Result<Option<Shape>, Unresolved> {
+        match self.named(scope, name)? {
+            Named::Domain(at, Some(ty)) => self.geometry_at(at, ty, depth + 1),
+            _ => Ok(None),
+        }
+    }
+
     /// Whether the type is a domain that is `MANDATORY`, or extends one (manual 2.8: an attribute
     /// of such a domain must always be defined).
     pub(crate) fn mandatory_domain(&self, scope: Scope<'_>, ty: &Type) -> bool {
@@ -2463,7 +2544,7 @@ impl Catalog {
             Type::Boolean => Kind::Boolean,
             Type::Numeric { integer: true, .. } => Kind::Integer,
             Type::Numeric { integer: false, .. } => Kind::Float,
-            Type::Geometry => Kind::Geometry,
+            Type::Geometry(_) => Kind::Geometry,
             Type::Collection(_) | Type::AnyStructure => Kind::Json,
             Type::Text | Type::String { .. } | Type::Enumeration(_) | Type::AllOf(_) => Kind::Text,
             Type::Named(name) => match self.named(scope, name)? {
@@ -2527,7 +2608,7 @@ impl Catalog {
             return Err(Unresolved::limit(format!("a structure (nested deeper than {MAX_NESTING})")));
         }
         match ty {
-            Type::Geometry => Ok(true),
+            Type::Geometry(_) => Ok(true),
             Type::Collection(of) => self.is_geometry(scope, of, depth + 1, memo),
             Type::Named(name) => {
                 if builtin(name, scope.model).is_some() {

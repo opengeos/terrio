@@ -95,6 +95,12 @@ pub(super) fn enumeration_table_of_model(ili: &str) -> Result<String> {
         .ok_or_else(|| unsupported(format_args!("the name of the table '{ili}', which repeats another and would be cut")))
 }
 
+/// The name of the table of a geometry column of a class beyond the first: the table of the class, and the attribute cut to what is left.
+pub(super) fn side_table(table: &str, attribute: &str) -> Result<String> {
+    let room = MAX_NAME.saturating_sub(table.len() + 1);
+    Ok(format!("{table}_{}", shorten(&attribute.to_ascii_lowercase(), room)?))
+}
+
 /// The table in the name of a key or an index.
 pub(super) fn key_table(table: &str) -> Result<String> {
     shorten(table, MAX_PART)

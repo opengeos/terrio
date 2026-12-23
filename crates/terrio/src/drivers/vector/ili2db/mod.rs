@@ -21,8 +21,8 @@ use std::collections::HashSet;
 
 use self::associations::Step;
 use self::inheritance::{Kind, Plan};
-use self::system::{ClassTable, Column, ColumnKind, EnumTable, ForeignKey, Member, Source};
-use super::ili::{self, Attribute, Catalog, Class, Domain, Origin, Scope, Topic, Type};
+use self::system::{ClassTable, Column, ColumnKind, EnumTable, ForeignKey, GeometryColumn, Member, Side, Source};
+use super::ili::{self, Attribute, Catalog, Class, Domain, GeometryKind, Origin, Scope, Topic, Type};
 use super::interlis;
 use super::interlis_gpkg::InterlisImport;
 use crate::{Error, Result};
@@ -76,8 +76,8 @@ struct TakenNames {
 
 /// Writes the XTF file at `src` as the GeoPackage `dst` in the layout of `ili2gpkg`, replaced only
 /// on success. `models` are INTERLIS model files (`.ili`) or directories of them. The layout does
-/// not yet hold objects or geometries (`epsg`) and covers only classes with text, numeric, boolean,
-/// date and time attributes: anything else is an error.
+/// not yet hold objects and covers only classes with text, numeric, boolean, date, time, enumeration
+/// and geometry attributes (which need `epsg`, one of the reference systems the layout holds): anything else is an error.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub fn import_interlis_ili2db(src: &str, dst: &str, epsg: Option<u32>, models: &[String]) -> Result<InterlisImport> {
     use crate::formats::VectorDriver;
@@ -90,7 +90,7 @@ pub fn import_interlis_ili2db(src: &str, dst: &str, epsg: Option<u32>, models: &
     }
     let files = Catalog::read_files(models, ili::MAX_MODELS_BYTES)?;
     let (streams, index) = interlis::open_indexed(src)?;
-    let (bytes, report) = schema(&files, &index.models, streams.is_empty())?;
+    let (bytes, report) = schema(&files, &index.models, streams.is_empty(), epsg)?;
 
     let target = std::path::Path::new(dst);
     let existing = std::fs::canonicalize(target).unwrap_or_else(|_| target.into());
@@ -107,16 +107,19 @@ pub fn import_interlis_ili2db_bytes(bytes: &[u8], epsg: Option<u32>, models: &[(
     check_request(epsg, models.is_empty())?;
     crate::formats::check_allowed_bytes("upload.xtf", bytes, Some(crate::formats::Kind::Vector))?;
     let (layers, index) = interlis::read_indexed(bytes)?;
-    schema(models, &index.models, layers.is_empty())
+    schema(models, &index.models, layers.is_empty(), epsg)
 }
 
 fn check_request(epsg: Option<u32>, no_models: bool) -> Result<()> {
     if no_models {
         return Err(Error::InvalidArgument("the ili2db layout needs the INTERLIS models".into()));
     }
+    // `ili2gpkg` knows the reference systems it writes and no other.
     match epsg {
-        Some(_) => Err(unsupported("an EPSG code, as geometries are not written")),
-        None => Ok(()),
+        Some(code) if !system::has_srs(code) => {
+            Err(Error::InvalidArgument(format!("the ili2db layout has no reference system EPSG/{code}")))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -125,7 +128,7 @@ fn unsupported(what: impl std::fmt::Display) -> Error {
 }
 
 /// The GeoPackage of the tables of the model the file names, and what was written.
-fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result<(Vec<u8>, InterlisImport)> {
+fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Option<u32>) -> Result<(Vec<u8>, InterlisImport)> {
     let catalog = Catalog::from_files(files)?;
     if !empty {
         return Err(unsupported("the objects of a file"));
@@ -179,8 +182,10 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result
     for domain in &model.domains {
         let at = Scope { model, topic: None };
         let name = names::model_table(&domain.name)?;
-        enums.push(domain_table(&catalog, at, domain, name, None, &model.name)?);
-        deferred.push(enums.len() - 1);
+        if let Some(table) = domain_table(&catalog, at, domain, name, None, &model.name)? {
+            enums.push(table);
+            deferred.push(enums.len() - 1);
+        }
     }
     let referenced = associations::referenced(model)?;
     // By topic and class, the table that holds its objects: the associations of a later topic refer to it.
@@ -191,8 +196,10 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result
         let at = Scope { model, topic: Some(topic) };
         for domain in &topic.domains {
             let name = names::table(&topic.name, &domain.name)?;
-            enums.push(domain_table(&catalog, at, domain, name, Some(&topic.name), &model.name)?);
-            deferred.push(enums.len() - 1);
+            if let Some(table) = domain_table(&catalog, at, domain, name, Some(&topic.name), &model.name)? {
+                enums.push(table);
+                deferred.push(enums.len() - 1);
+            }
         }
         let plan = Plan::of(topic, &model.name, &referenced[t])?;
         // Every class and association has a name for its table, also those that have none: it is not free for another.
@@ -245,7 +252,12 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result
             let table = match step {
                 Step::Class(i) if plan.kinds[i] == Kind::New => {
                     let group = Hierarchy { plan: &plan, root: i, classes: &topic.classes, tables: &named, keys: &layout.keys[i] };
-                    let (table, own) = class_table(&catalog, at, &topic.classes[i], group, unqualified, &mut used)?;
+                    let (table, sides, own) = class_table(&catalog, at, &topic.classes[i], group, unqualified, epsg, &mut used)?;
+                    for side in sides {
+                        take(&side.name)?;
+                        take(&side.index)?;
+                        tables.push(side);
+                    }
                     // An abstract class that several tables inherit from writes the table of an enumeration once.
                     let own: Vec<_> = own.into_iter().filter(|e| !enums.iter().any(|x: &EnumTable| x.ili == e.ili)).collect();
                     deferred.extend(enums.len()..enums.len() + own.len());
@@ -293,7 +305,7 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result
     let file_name = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
     // `ili2gpkg` 5.3.1 writes the name of a model that imports INTERLIS as `M{ INTERLIS}` (the other imports are refused above).
     let recorded = if model.imports.is_empty() { name.clone() } else { format!("{name}{{ INTERLIS}}") };
-    Ok((system::database(&Source { name: &recorded, file_name, content }, tables, members, enums)?, report))
+    Ok((system::database(&Source { name: &recorded, file_name, content }, tables, members, enums, epsg)?, report))
 }
 
 fn check_topic(topic: &Topic) -> Result<()> {
@@ -309,8 +321,20 @@ fn check_topic(topic: &Topic) -> Result<()> {
     Err(unsupported(format_args!("{what} (topic {})", topic.name)))
 }
 
-/// The table of the values of a domain, which has to be an enumeration.
-fn domain_table(catalog: &Catalog, at: Scope<'_>, domain: &Domain, name: String, topic: Option<&str>, model: &str) -> Result<EnumTable> {
+/// The table of the values of a domain, which has to be an enumeration or a geometry (which has none).
+fn domain_table(
+    catalog: &Catalog,
+    at: Scope<'_>,
+    domain: &Domain,
+    name: String,
+    topic: Option<&str>,
+    model: &str,
+) -> Result<Option<EnumTable>> {
+    if let Some(ty) = &domain.ty
+        && catalog.geometry(at, ty)?.is_some()
+    {
+        return Ok(None);
+    }
     check_table(&name)?;
     // `ili2gpkg` writes `a` before a name of the model that is a reserved word.
     if topic.is_none() && RESERVED.split_ascii_whitespace().any(|w| w == name) {
@@ -323,7 +347,7 @@ fn domain_table(catalog: &Catalog, at: Scope<'_>, domain: &Domain, name: String,
         Some(t) => format!("{model}.{t}.{}", domain.name),
         None => format!("{model}.{}", domain.name),
     };
-    Ok(EnumTable { ili, name, values })
+    Ok(Some(EnumTable { ili, name, values }))
 }
 
 /// A table name that `ili2gpkg` would refuse.
@@ -380,8 +404,9 @@ fn class_table(
     class: &Class,
     hierarchy: Hierarchy<'_>,
     interlis_unqualified: bool,
+    epsg: Option<u32>,
     used: &mut TakenNames,
-) -> Result<(ClassTable, Vec<EnumTable>)> {
+) -> Result<(ClassTable, Vec<ClassTable>, Vec<EnumTable>)> {
     let (model, topic) = (at.model.name.as_str(), at.topic.expect("a class of a topic"));
     let Hierarchy { plan, root, classes, tables, keys } = hierarchy;
     let table = tables[root].clone();
@@ -392,6 +417,8 @@ fn class_table(
     let shared: Vec<usize> = std::iter::once(root).filter(|_| !classes[root].is_abstract).chain(group.merged.iter().copied()).collect();
     let mut columns: Vec<Column> = Vec::new();
     let mut enums = Vec::new();
+    // A GeoPackage table has one geometry column: the first one, and a table for each of the others.
+    let (mut sides, mut has_geometry) = (Vec::<ClassTable>::new(), false);
     let mut seen: HashSet<String> = ["t_id".into(), "t_basket".into()].into();
     if !group.merged.is_empty() {
         seen.insert("t_type".into());
@@ -460,17 +487,67 @@ fn class_table(
         if structure && attribute.name.eq_ignore_ascii_case("t_seq") {
             return Err(unsupported(format_args!("the column name 't_seq' ({path}), which would be changed")));
         }
+        let geometry = geometry_column(catalog, at, attribute, &path, epsg)?;
+        let subtype = group.merged.contains(&owner_at).then(|| tables[owner_at].clone());
+        let owner = format!("{model}.{}.{of}", topic.name);
+        if let Some(geometry) = geometry.clone().filter(|_| has_geometry) {
+            let name = names::side_table(&table, &attribute.name)?;
+            check_table(&name)?;
+            let (ili, root_ili) = (format!("{owner}.{}", attribute.name), format!("{model}.{}.{}", topic.name, classes[root].name));
+            let side_key = names::key_table(&name)?;
+            let id_key = names::first_free(&format!("{side_key}_T_Id_fkey"), &mut used.keys);
+            let basket_key = names::first_free(&format!("{side_key}_T_basket_fkey"), &mut used.keys);
+            let index = names::first_free(&format!("{side_key}_t_basket_idx"), &mut used.indexes);
+            used.tables.insert(name.to_ascii_lowercase());
+            let mut local: HashSet<String> = ["t_id".into(), "t_basket".into()].into();
+            let column = column_name(&attribute.name, of, &mut local, false)?;
+            let null = if attribute.mandatory && plan.descends(root, owner_at) { "NOT NULL" } else { "NULL" };
+            let sql = format!(
+                "CREATE TABLE {name} (\n  T_Id INTEGER NOT NULL PRIMARY KEY CONSTRAINT {id_key} REFERENCES {table} DEFERRABLE INITIALLY DEFERRED\n  \
+                 ,T_basket INTEGER NOT NULL CONSTRAINT {basket_key} REFERENCES T_ILI2DB_BASKET DEFERRABLE INITIALLY DEFERRED\n  \
+                 ,{column} {} {null}\n)",
+                geometry.geom_type
+            );
+            let srid = geometry.srid;
+            let column = Column {
+                ili: attribute.name.clone(),
+                owner,
+                subtype,
+                tables: vec![name.clone()],
+                name: column,
+                kind: ColumnKind::Geometry(geometry),
+                display_name: attribute.display_name.clone(),
+            };
+            sides.push(ClassTable {
+                name,
+                index,
+                sql,
+                description: None,
+                display_name: None,
+                columns: vec![column],
+                types: None,
+                kind: "",
+                foreign_keys: Vec::new(),
+                autoindexes: Vec::new(),
+                side: Some(Side { parent: table.clone(), trafo: format!("{ili}:{srid}({root_ili})"), ili: format!("{ili}({root_ili})") }),
+            });
+            continue;
+        }
         let column = column_name(&attribute.name, of, &mut seen, !group.merged.is_empty())?;
         let mut mandatory = attribute.mandatory;
-        let (sql_type, kind) = column_type(catalog, at, attribute, &path, interlis_unqualified, &mut mandatory)?;
+        let (sql_type, kind) = match geometry {
+            Some(g) => {
+                has_geometry = true;
+                (g.geom_type.to_string(), ColumnKind::Geometry(g))
+            }
+            None => column_type(catalog, at, attribute, &path, interlis_unqualified, &mut mandatory)?,
+        };
         // Columns of merged subclasses must be nullable so rows of the base or sibling classes fit in the shared table.
         let null = if mandatory && plan.descends(root, owner_at) { "NOT NULL" } else { "NULL" };
         declarations.push_str(&format!("\n  ,{column} {sql_type} {null}"));
         width += 1;
         // The classes with a table that have the column: the declaring one and those below it.
         let tables_with = shared.iter().filter(|&&j| plan.descends(j, owner_at)).map(|&j| tables[j].clone()).collect();
-        let subtype = group.merged.contains(&owner_at).then(|| tables[owner_at].clone());
-        let owner = format!("{model}.{}.{of}", topic.name);
         columns.push(Column {
             ili: attribute.name.clone(),
             owner,
@@ -508,9 +585,36 @@ fn class_table(
             kind: if class.is_structure { "STRUCTURE" } else { "CLASS" },
             foreign_keys,
             autoindexes: Vec::new(),
+            side: None,
         },
+        sides,
         enums,
     ))
+}
+
+/// The geometry column of an attribute that ends in a geometry type, written in the reference system `epsg`.
+fn geometry_column(
+    catalog: &Catalog,
+    at: Scope<'_>,
+    attribute: &Attribute,
+    path: &str,
+    epsg: Option<u32>,
+) -> Result<Option<GeometryColumn>> {
+    let Some((kind, axes)) = catalog.geometry(at, &attribute.ty)? else { return Ok(None) };
+    let srid = epsg.ok_or_else(|| {
+        Error::InvalidArgument(format!("the model has geometry ({path}): the ili2db layout needs the EPSG code of its coordinates"))
+    })?;
+    // The box of the coordinate is the one of the file: without it, or with `PI` as a bound, there is none to write.
+    if !(2..=3).contains(&axes.len()) || axes.iter().any(|(min, max)| min.parse::<f64>().is_err() || max.parse::<f64>().is_err()) {
+        return Err(unsupported(format_args!("a geometry without the numeric bounds of two or three axes in its coordinate ({path})")));
+    }
+    let (geom_type, type_kind) = match kind {
+        GeometryKind::Coord => ("POINT", "COORD"),
+        GeometryKind::Polyline => ("COMPOUNDCURVE", "POLYLINE"),
+        GeometryKind::Surface => ("CURVEPOLYGON", "SURFACE"),
+        GeometryKind::Area => ("CURVEPOLYGON", "AREA"),
+    };
+    Ok(Some(GeometryColumn { geom_type, type_kind, axes, srid }))
 }
 
 /// The name of the column of an attribute or a role in the table of `of`: a reserved word gets an `a` before it, a long name is
@@ -1471,5 +1575,113 @@ mod tests {
         let with_object = EMPTY.replace(r#"<M.T BID="b"/>"#, r#"<M.T BID="b"><M.T.C TID="1"/></M.T>"#);
         let e = import_interlis_ili2db_bytes(with_object.as_bytes(), None, &[("m.ili".into(), ili.to_vec())]).err().unwrap();
         assert!(e.to_string().contains("objects"), "{e}");
+    }
+
+    fn import_with_geometry(topic: &str, epsg: Option<u32>) -> Result<Vec<u8>> {
+        let ili = format!(
+            "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = DOMAIN Plano = COORD 2460000.000 .. 2870000.000 [INTERLIS.m], \
+             1045000.000 .. 1310000.000 [INTERLIS.m], ROTATION 2 -> 1; TOPIC T = {topic} END T; END M."
+        );
+        Ok(import_interlis_ili2db_bytes(EMPTY.as_bytes(), epsg, &[("m.ili".into(), ili.into_bytes())])?.0)
+    }
+
+    #[test]
+    fn ili2db_writes_the_first_geometry_in_the_table_and_a_table_for_each_other_as_ili2gpkg() {
+        let line = "POLYLINE WITH (STRAIGHTS, ARCS) VERTEX Plano";
+        let surface = "SURFACE WITH (STRAIGHTS) VERTEX Plano WITHOUT OVERLAPS > 0.001";
+        let bytes =
+            import_with_geometry(&format!("CLASS C = a : MANDATORY Plano; b : MANDATORY {surface}; c : {line}; END C;"), Some(9377))
+                .unwrap();
+        // The domain of a coordinate has no table of values, and the column of the first geometry is in the table of the class.
+        assert!(rows(&bytes, "T_ILI2DB_CLASSNAME").iter().all(|r| r[0] != Value::Text("M.Plano".into())));
+        assert!(statement(&bytes, "t_c").contains(",a POINT NOT NULL"));
+        // The others have a table of their own, whose key refers to the table of the class; a reserved name gets an `a`.
+        assert_eq!(
+            statement(&bytes, "t_c_b"),
+            "CREATE TABLE t_c_b (\n  T_Id INTEGER NOT NULL PRIMARY KEY CONSTRAINT t_c_b_T_Id_fkey REFERENCES t_c DEFERRABLE INITIALLY DEFERRED\n  \
+             ,T_basket INTEGER NOT NULL CONSTRAINT t_c_b_T_basket_fkey REFERENCES T_ILI2DB_BASKET DEFERRABLE INITIALLY DEFERRED\n  \
+             ,b CURVEPOLYGON NOT NULL\n)"
+        );
+        assert!(statement(&bytes, "t_c_c").ends_with(",ac COMPOUNDCURVE NULL\n)"));
+        assert_eq!(statement(&bytes, "t_c_b_t_basket_idx"), "CREATE INDEX t_c_b_t_basket_idx ON t_c_b ( t_basket )");
+        let geometry = |table: &str, column: &str, kind: &str| {
+            vec![
+                Value::Text(table.into()),
+                Value::Text(column.into()),
+                Value::Text(kind.into()),
+                Value::Int(9377),
+                Value::Int(0),
+                Value::Int(0),
+            ]
+        };
+        let mut found = rows(&bytes, "gpkg_geometry_columns");
+        found.sort_by_key(|r| format!("{:?}", r[0]));
+        assert_eq!(
+            found,
+            [geometry("t_c", "a", "POINT"), geometry("t_c_b", "b", "CURVEPOLYGON"), geometry("t_c_c", "ac", "COMPOUNDCURVE")]
+        );
+        let contents = rows(&bytes, "gpkg_contents");
+        let features = contents.iter().find(|r| r[0] == Value::Text("t_c_b".into())).unwrap();
+        assert_eq!(features[1], Value::Text("features".into()));
+        assert_eq!(
+            features[5..],
+            [Value::Real(2460000.0), Value::Real(1045000.0), Value::Real(2870000.0), Value::Real(1310000.0), Value::Int(9377)]
+        );
+        let tag = |t: &str| format!("ch.ehi.ili2db.{t}");
+        let props = rows(&bytes, "T_ILI2DB_COLUMN_PROP");
+        for (table, column, name, setting) in [
+            ("t_c", "a", "typeKind", "COORD"),
+            ("t_c", "a", "geomType", "POINT"),
+            ("t_c", "a", "srid", "9377"),
+            ("t_c", "a", "coordDimension", "2"),
+            ("t_c", "a", "c1Min", "2460000.000"),
+            ("t_c_b", "T_Id", "foreignKey", "t_c"),
+            ("t_c_b", "b", "typeKind", "SURFACE"),
+            ("t_c_c", "ac", "typeKind", "POLYLINE"),
+        ] {
+            let name = tag(name);
+            assert!(props.contains(&texts(&[table, "", column, &name, setting])), "{table}.{column} {name}: {props:?}");
+        }
+        assert!(rows(&bytes, "T_ILI2DB_TRAFO").contains(&texts(&["M.T.C.b:9377(M.T.C)", &tag("secondaryTable"), "t_c_b"])));
+        assert!(rows(&bytes, "T_ILI2DB_CLASSNAME").contains(&texts(&["M.T.C.b(M.T.C)", "t_c_b"])));
+        assert!(rows(&bytes, "T_ILI2DB_SETTINGS").contains(&texts(&[&tag("defaultSrsCode"), "9377"])));
+        // The table of a side geometry is no class of the model: it has no `tableKind`.
+        assert!(rows(&bytes, "T_ILI2DB_TABLE_PROP").iter().all(|r| r[0] != Value::Text("t_c_b".into())));
+    }
+
+    #[test]
+    fn ili2db_declares_three_axes_and_areas_as_ili2gpkg() {
+        let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = DOMAIN Alto = COORD 0.000 .. 100.000, 0.000 .. 100.000, -5.000 .. 50.000; \
+                   TOPIC T = CLASS C = g : AREA WITH (STRAIGHTS) VERTEX Alto WITHOUT OVERLAPS > 0.001; p : Alto; END C; END T; END M.";
+        let bytes = import_interlis_ili2db_bytes(EMPTY.as_bytes(), Some(3116), &[("m.ili".into(), ili.as_bytes().to_vec())]).unwrap().0;
+        let tag = |t: &str| format!("ch.ehi.ili2db.{t}");
+        let props = rows(&bytes, "T_ILI2DB_COLUMN_PROP");
+        for (table, column, name, setting) in
+            [("t_c", "g", "typeKind", "AREA"), ("t_c_p", "p", "c3Min", "-5.000"), ("t_c_p", "p", "c3Max", "50.000")]
+        {
+            assert!(props.contains(&texts(&[table, "", column, &tag(name), setting])), "{table}.{column} {name}: {props:?}");
+        }
+        // Three axes: `z` is 1 in the GeoPackage tables, and the rest stays 2D.
+        let found = rows(&bytes, "gpkg_geometry_columns");
+        assert!(found.iter().any(|r| r[0] == Value::Text("t_c_p".into()) && r[3] == Value::Int(3116) && r[4] == Value::Int(1)));
+        assert!(
+            found.iter().any(|r| r[0] == Value::Text("t_c".into()) && r[2] == Value::Text("CURVEPOLYGON".into()) && r[4] == Value::Int(1))
+        );
+    }
+
+    #[test]
+    fn ili2db_needs_a_known_epsg_code_for_geometry_and_refuses_what_it_cannot_write() {
+        let class = "CLASS C = g : Plano; END C;";
+        assert!(import_with_geometry(class, None).unwrap_err().to_string().contains("EPSG"));
+        // `ili2gpkg` knows the reference systems of the file and no other.
+        assert!(import_with_geometry(class, Some(25832)).unwrap_err().to_string().contains("EPSG/25832"));
+        // A coordinate with no bounds has no box to write.
+        let ili =
+            "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC T = CLASS C = g : COORD NUMERIC, NUMERIC; END C; END T; END M.";
+        let e = import_interlis_ili2db_bytes(EMPTY.as_bytes(), Some(9377), &[("m.ili".into(), ili.as_bytes().to_vec())]).unwrap_err();
+        assert!(e.to_string().contains("not supported yet"), "{e}");
+        // The name of the table of a geometry that another table has: the layout of `ili2gpkg` has not been matched.
+        let e = import_with_geometry("CLASS C = a : Plano; b : Plano; END C; CLASS C_B = n : TEXT*3; END C_B;", Some(9377)).unwrap_err();
+        assert!(e.to_string().contains("collides"), "{e}");
     }
 }

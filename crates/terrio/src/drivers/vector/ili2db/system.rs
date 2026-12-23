@@ -34,6 +34,18 @@ pub(super) struct ClassTable {
     pub foreign_keys: Vec<ForeignKey>,
     /// The columns, by position, of the constraints that SQLite gives an index to.
     pub autoindexes: Vec<Vec<usize>>,
+    /// A table of a second geometry column, which a GeoPackage table cannot have.
+    pub side: Option<Side>,
+}
+
+/// The table that holds a geometry column of a class beyond the first one, and refers to the table of the class.
+pub(super) struct Side {
+    /// The table of the class.
+    pub parent: String,
+    /// `Model.Topic.Class.attribute(Model.Topic.Root)`, the name of the table in `T_ILI2DB_CLASSNAME`.
+    pub ili: String,
+    /// The same with the code of the reference system: `Model.Topic.Class.attribute:code(Model.Topic.Root)`.
+    pub trafo: String,
 }
 
 /// A column that refers to the table of another class.
@@ -83,6 +95,35 @@ pub(super) enum ColumnKind {
         /// `ALL OF` a domain.
         tree: bool,
     },
+    Geometry(GeometryColumn),
+}
+
+/// A geometry column, and what its metadata records.
+#[derive(Clone)]
+pub(super) struct GeometryColumn {
+    /// The type of the column: `POINT`, `COMPOUNDCURVE` or `CURVEPOLYGON`.
+    pub geom_type: &'static str,
+    /// `COORD`, `POLYLINE`, `SURFACE` or `AREA`.
+    pub type_kind: &'static str,
+    /// The `min .. max` of each axis, as the model writes them: two or three.
+    pub axes: Vec<(String, String)>,
+    pub srid: u32,
+}
+
+impl GeometryColumn {
+    /// The bounds of the first two axes, which are numbers: a box of `gpkg_contents`.
+    fn bounds(&self) -> Vec<Value> {
+        let number = |s: &str| s.parse::<f64>().map_or(Value::Null, Value::Real);
+        vec![number(&self.axes[0].0), number(&self.axes[1].0), number(&self.axes[0].1), number(&self.axes[1].1)]
+    }
+}
+
+/// Whether the file holds the reference system `code`.
+pub(super) fn has_srs(code: u32) -> bool {
+    SPATIAL_REF_SYS.lines().any(|line| {
+        let mut fields = line.split('\t');
+        fields.nth(1).and_then(|c| c.parse::<i64>().ok()) == Some(i64::from(code)) && code > 0
+    })
 }
 
 /// A column of an attribute.
@@ -158,7 +199,13 @@ fn declared((name, sql, autoindexes): &Declared, rows: Vec<(i64, Vec<Value>)>) -
 }
 
 /// The GeoPackage of the empty tables of `classes`, as `ili2gpkg --schemaimport` leaves it.
-pub(super) fn database(source: &Source, classes: Vec<ClassTable>, members: Vec<Member>, enums: Vec<EnumTable>) -> Result<Vec<u8>> {
+pub(super) fn database(
+    source: &Source,
+    classes: Vec<ClassTable>,
+    members: Vec<Member>,
+    enums: Vec<EnumTable>,
+    epsg: Option<u32>,
+) -> Result<Vec<u8>> {
     let changed = now();
     let mut srs: Vec<(i64, Vec<Value>)> = SPATIAL_REF_SYS
         .lines()
@@ -173,15 +220,38 @@ pub(super) fn database(source: &Source, classes: Vec<ClassTable>, members: Vec<M
     srs.sort_by_key(|(id, _)| *id);
 
     let boolean = classes.iter().flat_map(|c| &c.columns).any(|c| matches!(c.kind, ColumnKind::Boolean));
+    let geometry_of = |c: &ClassTable| {
+        c.columns.iter().find_map(|column| match &column.kind {
+            ColumnKind::Geometry(g) => Some((column.name.clone(), g.clone())),
+            _ => None,
+        })
+    };
+    let mut geometry_columns = Vec::new();
     let contents = classes
         .iter()
-        .map(|c| (c.name.as_str(), c.description.as_deref()))
-        .chain(SYSTEM.iter().map(|t| (t.0, None)))
-        .chain(boolean.then_some((BOOLEAN_TABLE, None)))
-        .chain(enums.iter().map(|e| (e.name.as_str(), None)))
-        .map(|(name, description)| {
-            let mut row = vec![text(name), text("attributes"), text(name), description.map_or(Value::Null, text), text(changed.clone())];
-            row.resize(10, Value::Null);
+        .map(|c| (c.name.as_str(), c.description.as_deref(), geometry_of(c)))
+        .chain(SYSTEM.iter().map(|t| (t.0, None, None)))
+        .chain(boolean.then_some((BOOLEAN_TABLE, None, None)))
+        .chain(enums.iter().map(|e| (e.name.as_str(), None, None)))
+        .map(|(name, description, geometry)| {
+            let kind = if geometry.is_some() { "features" } else { "attributes" };
+            let mut row = vec![text(name), text(kind), text(name), description.map_or(Value::Null, text), text(changed.clone())];
+            match geometry {
+                Some((column, g)) => {
+                    row.extend(g.bounds());
+                    row.push(Value::Int(i64::from(g.srid)));
+                    let z = i64::from(g.axes.len() == 3);
+                    geometry_columns.push(vec![
+                        text(name),
+                        text(column),
+                        text(g.geom_type),
+                        Value::Int(i64::from(g.srid)),
+                        Value::Int(z),
+                        Value::Int(0),
+                    ]);
+                }
+                None => row.resize(10, Value::Null),
+            }
             row
         })
         .collect();
@@ -207,7 +277,13 @@ pub(super) fn database(source: &Source, classes: Vec<ClassTable>, members: Vec<M
             let list = types.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(",");
             column_props.push(vec![text(table), Value::Null, text("T_Type"), text("ch.ehi.ili2db.types"), text(format!("[{list}]"))]);
         }
-        table_props.push(vec![text(table), text("ch.ehi.ili2db.tableKind"), text(class.kind)]);
+        if let Some(side) = &class.side {
+            class_names.push(vec![text(side.ili.as_str()), text(table)]);
+            trafo.push(vec![text(side.trafo.as_str()), text("ch.ehi.ili2db.secondaryTable"), text(table)]);
+            column_props.push(vec![text(table), Value::Null, text("T_Id"), text("ch.ehi.ili2db.foreignKey"), text(side.parent.as_str())]);
+        } else {
+            table_props.push(vec![text(table), text("ch.ehi.ili2db.tableKind"), text(class.kind)]);
+        }
         if let Some(name) = &class.display_name {
             table_props.push(vec![text(table), text("ch.ehi.ili2db.dispName"), text(name.as_str())]);
         }
@@ -260,6 +336,16 @@ pub(super) fn database(source: &Source, classes: Vec<ClassTable>, members: Vec<M
                         prop(Some(t), "enumDomain", "INTERLIS.BOOLEAN");
                     }
                 }
+                ColumnKind::Geometry(g) => {
+                    prop(None, "coordDimension", &g.axes.len().to_string());
+                    for (i, (min, max)) in g.axes.iter().enumerate() {
+                        prop(None, &format!("c{}Min", i + 1), min);
+                        prop(None, &format!("c{}Max", i + 1), max);
+                    }
+                    prop(None, "geomType", g.geom_type);
+                    prop(None, "typeKind", g.type_kind);
+                    prop(None, "srid", &g.srid.to_string());
+                }
                 ColumnKind::Date => prop(None, "typeKind", "DATE"),
                 ColumnKind::DateTime => prop(None, "typeKind", "DATETIME"),
                 ColumnKind::Time => prop(None, "typeKind", "TIMEOFDAY"),
@@ -291,13 +377,15 @@ pub(super) fn database(source: &Source, classes: Vec<ClassTable>, members: Vec<M
             let value = if tag == SENDER { format!("terrio-{}", env!("CARGO_PKG_VERSION")) } else { value.to_string() };
             vec![text(tag), text(value)]
         })
+        // `ili2gpkg` records the code it was given for the reference system of the geometries.
+        .chain(epsg.map(|code| vec![text("ch.ehi.ili2db.defaultSrsCode"), text(code.to_string())]))
         .collect();
     // `importDate` is an integer (epoch milliseconds), as ili2gpkg 5.3.1 stores it, unlike the ISO
     // text of `gpkg_contents.last_change`.
     let model = vec![text(source.file_name), text("2.3"), text(source.name), text(source.content), Value::Int(now_ms())];
 
     // One entry per table: a different count does not compile.
-    let gpkg_rows: [_; GEOPACKAGE.len()] = [srs, numbered(contents), vec![], numbered(extensions), vec![], vec![]];
+    let gpkg_rows: [_; GEOPACKAGE.len()] = [srs, numbered(contents), numbered(geometry_columns), numbered(extensions), vec![], vec![]];
     let system_rows: [_; SYSTEM.len()] =
         [vec![], vec![], inheritance, settings, trafo, vec![model], class_names, attribute_names, column_props, table_props, vec![]];
     let mut tables: Vec<Table> = GEOPACKAGE.iter().zip(gpkg_rows).map(|(t, rows)| declared(t, rows)).collect();

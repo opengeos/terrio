@@ -4240,7 +4240,11 @@ is a column of the table of the class on the other side that refers to the class
 has a table with one `NOT NULL` column per role and its attributes, and a `UNIQUE` column when it has attributes and
 one role admits several objects. A structure has a table with a `T_Seq` column, and an attribute that has it as its type, alone or in a
 `BAG` or a `LIST`, is no column of the class: the table of the structure gets a `NULL` column, named after the table of
-the class and the attribute, that refers to the class. Anything else is an error, among it objects in the file, `--epsg`, geometries, domains that are not enumerations, an `EXTENDED`
+the class and the attribute, that refers to the class. A geometry attribute (`COORD`, `POLYLINE`, `SURFACE`, `AREA`, also through a
+domain) needs `--epsg`, one of the codes of the file (2056, 3116, 4326, 4686, 9377, 21781, 32635), which is recorded as
+`defaultSrsCode`; its column is `POINT`, `COMPOUNDCURVE` or `CURVEPOLYGON`, with the box of its coordinate domain in `gpkg_contents` and
+its metadata in `gpkg_geometry_columns` and `T_ILI2DB_COLUMN_PROP`. A GeoPackage table has one geometry column: the first one a class declares stays in
+its table, and each other one has a table named after the class and the attribute, with its own `T_Id` that refers to the class. Anything else is an error, among it objects in the file, domains that are neither enumerations nor geometries, an `EXTENDED`
 attribute or class, a base class of another topic, an abstract class that extends a concrete one, an abstract
 class that no concrete class extends, inheritance cycles, an `ORDERED` role, an association with `OID AS` or
 `EXTENDED`, an association of more than two roles with attributes, an attribute of an association that is mandatory,
