@@ -319,6 +319,86 @@ fn converts_as_streams_like_whole_conversions() {
     }
 }
 
+/// An overwrite of a file of one layer writes what a new file would hold, a chunk at a time, whatever
+/// is there: the same layer, another one, a damaged file or nothing. A failure leaves the file as it was.
+#[test]
+fn overwrites_of_files_of_one_layer_stream_as_new_files() {
+    use crate::ops::vector_filter::{WriteMode, write_vector_with_mode};
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let src = path("src.gpkg");
+    crate::write_vector(&[sample(300)], &src, &Default::default()).unwrap();
+    let overwrite = ConvertOptions { chunk_size: 16, mode: WriteMode::Overwrite, ..Default::default() };
+    let create = ConvertOptions { mode: WriteMode::Create, ..overwrite.clone() };
+    for ext in ["parquet", "fgb", "geojson", "geojsonl", "csv"] {
+        // The layer of some formats is named after the file.
+        std::fs::create_dir(path(ext)).unwrap();
+        let (new, out) = (path(&format!("{ext}/out.{ext}")), path(&format!("out.{ext}")));
+        convert(&src, &new, &create).unwrap();
+        let expected = std::fs::read(&new).unwrap();
+        let mut other = sample(3);
+        other.name = "other".into();
+        for existing in ["same", "other", "damaged", "none"] {
+            let before = |path: &str| match existing {
+                "same" => crate::write_vector(&[sample(5)], path, &Default::default()).unwrap(),
+                "other" => crate::write_vector(&[other.clone()], path, &Default::default()).unwrap(),
+                "damaged" => std::fs::write(path, "not a file of this format").unwrap(),
+                _ => std::fs::remove_file(path).unwrap(),
+            };
+            before(&out);
+            assert!(can_convert_stream(&src, &out, &overwrite), "{ext}");
+            convert(&src, &out, &overwrite).unwrap();
+            assert!(std::fs::read(&out).unwrap() == expected, "{ext} over {existing}");
+            // Layers in memory too.
+            before(&out);
+            write_vector_with_mode(&[sample(7)], &out, &Default::default(), WriteMode::Overwrite).unwrap();
+            assert_eq!(crate::open_vector(&out, &Default::default()).unwrap().layers[0].features.len(), 7, "{ext} over {existing}");
+        }
+        let before = std::fs::read(&out).unwrap();
+        let held = crate::update_lock::UpdateLock::beside(&out).unwrap();
+        assert!(convert(&src, &out, &overwrite).unwrap_err().to_string().contains("is being updated by another"), "{ext}");
+        drop(held);
+        let bad = path("bad.geojsonl");
+        std::fs::write(&bad, [r#"{"type":"Feature","geometry":null,"properties":{"a":1}}"#, "{"].join("\n")).unwrap();
+        convert(&bad, &out, &overwrite).unwrap_err();
+        assert!(std::fs::read(&out).unwrap() == before, "{ext}");
+        assert!(!can_convert_stream(&src, &out, &ConvertOptions { mode: WriteMode::Append, ..create.clone() }), "{ext}");
+    }
+    // A file with another name (a hard link) keeps it, and a link is judged by the file it points to.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        for ext in ["parquet", "fgb", "geojson", "geojsonl", "csv"] {
+            let (out, link) = (path(&format!("out.{ext}")), path(&format!("link.{ext}")));
+            std::fs::hard_link(&out, &link).unwrap();
+            crate::write_vector(&[sample(5)], &out, &Default::default()).unwrap();
+            assert_eq!(std::fs::metadata(&out).unwrap().nlink(), 2, "{ext}");
+            convert(&src, &out, &overwrite).unwrap();
+            assert_eq!(std::fs::metadata(&out).unwrap().nlink(), 2, "{ext}");
+            assert_eq!(crate::open_vector(&link, &Default::default()).unwrap().layers[0].features.len(), 300, "{ext}");
+        }
+        let model = r#"{"type":"CityJSON","version":"2.0","CityObjects":{},"vertices":[]}"#;
+        std::fs::write(path("model.city.json"), model).unwrap();
+        std::os::unix::fs::symlink("model.city.json", path("model.geojson")).unwrap();
+        assert!(convert(&src, &path("model.geojson"), &overwrite).unwrap_err().to_string().contains("CityJSON"));
+        write_vector_with_mode(&[sample(7)], &path("model.geojson"), &Default::default(), WriteMode::Overwrite).unwrap_err();
+        assert_eq!(std::fs::read_to_string(path("model.city.json")).unwrap(), model);
+    }
+    // What a GeoPackage or a `.json` file holds is looked at first.
+    for name in ["out.gpkg", "out.json", "out.pmtiles"] {
+        assert!(!can_convert_stream(&src, &path(name), &overwrite), "{name}");
+    }
+    let out = path("two.gpkg");
+    let mut other = sample(3);
+    other.name = "other".into();
+    crate::write_vector(&[sample(5), other], &out, &Default::default()).unwrap();
+    convert(&src, &out, &overwrite).unwrap();
+    let layers = crate::open_vector(&out, &Default::default()).unwrap().layers;
+    let mut sizes: Vec<_> = layers.iter().map(|l| (l.name.as_str(), l.features.len())).collect();
+    sizes.sort();
+    assert_eq!(sizes, [("other", 3), (sample(1).name.as_str(), 300)]);
+}
+
 /// A conversion of GeoParquet with `-select` reads only the selected columns, and writes what a
 /// whole conversion writes: fields in the selection's order (into a GeoParquet output too, whose
 /// writer profiles the values), and `-where` on a field left out still filters.

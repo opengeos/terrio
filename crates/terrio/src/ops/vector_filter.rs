@@ -8,6 +8,7 @@
 //! reprojection, simple SQL, and appending to or overwriting existing outputs.
 
 use crate::crs::{SpatialRef, Transformer};
+use crate::formats::VectorDriver;
 use crate::ops::sql::{Expression, Select, field_index};
 use crate::vector::{Coord, Feature, FieldValue, Geometry, GeometryType, Layer, Ring};
 use crate::{Error, Result, VectorWriteOptions};
@@ -809,6 +810,26 @@ pub(crate) fn check_write_mode(path: &str, options: &VectorWriteOptions, mode: W
     Ok(())
 }
 
+/// Whether an overwrite of `path` writes a new file: these formats hold one layer, so nothing of the
+/// file there is kept, nor read. Only for a file (the one a symbolic link points to) named as its
+/// format, and not `.json`: one that turns out to be a city model is not replaced, so it is read first.
+pub(crate) fn overwrite_replaces_file(path: &str, driver: Option<VectorDriver>) -> bool {
+    let target = std::fs::canonicalize(path).map_or_else(|_| path.into(), |p| p.to_string_lossy().into_owned());
+    let driver = driver.or_else(|| VectorDriver::for_extension(path));
+    let one_layer = match driver {
+        Some(VectorDriver::GeoJSON | VectorDriver::GeoJSONSeq | VectorDriver::CSV | VectorDriver::Parquet) => true,
+        // Its writer renames a new file over the old one also where that changes what the file is: one
+        // with other hard links, say.
+        #[cfg(fs)]
+        Some(VectorDriver::FlatGeobuf) => crate::drivers::gtiff_update::existing_file_survives_a_failed_write(path),
+        _ => false,
+    };
+    one_layer
+        && VectorDriver::for_extension(&target) == driver
+        && crate::formats::extension(&target).as_deref() != Some("json")
+        && crate::vsi::Node::writable_prefix(path).is_none()
+}
+
 /// Writes layers, appending to or overwriting the layers of an existing output as `mode` says.
 ///
 /// One append or overwrite of a file runs at a time: another started meanwhile fails, as it would
@@ -847,6 +868,9 @@ pub fn write_vector_with_mode(layers: &[Layer], path: &str, options: &VectorWrit
         d.ensure_built()?;
     }
     crate::dataset::ensure_vector_options_apply(options, driver)?;
+    if mode == WriteMode::Overwrite && overwrite_replaces_file(path, options.driver) {
+        return crate::write_vector(layers, path, options);
+    }
     #[cfg(feature = "sqlite")]
     if driver == Some(crate::formats::VectorDriver::GPKG) {
         use crate::drivers::vector::gpkg_update::{UpdateMode, update_with_options};
