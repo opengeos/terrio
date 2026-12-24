@@ -2322,12 +2322,13 @@ pub(crate) fn release_tiles(chunks: Vec<std::sync::Arc<crate::block_cache::Cache
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn spare_tile(like: &tiff::decoder::DecodingResult, bytes: usize, copied: bool) -> Option<tiff::decoder::DecodingResult> {
     let kind = crate::spare_tiles::Kind::new(like, bytes)?;
-    let less = if copied { crate::par::threads() } else { 0 };
+    // And two for what the allocator keeps to itself beside them.
+    let less = 2 + if copied { crate::par::threads() } else { 0 };
     let mut dropped = Vec::new();
     let spare = {
         let mut state = DECODE_POOL.lock();
         state.renew(crate::par::fork_generation());
-        state.spares.take(kind, less, std::time::Instant::now(), &mut dropped)
+        state.spares.take(kind, less, copied, std::time::Instant::now(), &mut dropped)
     };
     drop(dropped);
     spare

@@ -1133,17 +1133,22 @@ impl ChunkCodec {
                 Ok(())
             }
         };
+        // The stored bytes are dropped once inflated, before the tile is decoded beside them.
         let blob = match self.lerc_wrapper {
             0 => raw,
             1 => {
                 let mut out = Vec::new();
                 flate2::read::ZlibDecoder::new(&raw[..]).take(bound as u64).read_to_end(&mut out)?;
+                drop(raw);
                 check(out.len())?;
                 out
             }
             // In one pass, into a buffer of the stream's size, rather than read as a stream.
             2 => match zrip::decompress_with_limit(&raw, bound) {
-                Ok(out) => check(out.len()).map(|_| out)?,
+                Ok(out) => {
+                    drop(raw);
+                    check(out.len()).map(|_| out)?
+                }
                 // Past `bound`, so past the blob's size or the limit: `check` says which.
                 Err(zrip::DecompressError::OutputTooSmall) => {
                     check(bound)?;

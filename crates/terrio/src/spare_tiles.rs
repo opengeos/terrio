@@ -4,7 +4,7 @@
 //! system, and the tiles of a file opened right after fault each page in again: a fifth to a
 //! quarter of the time of reading 4096 x 4096 Float32 or JPEG files window by window, one after
 //! another. A program that does so gets the buffers back: [`SpareTiles`] holds them between two files, for
-//! [`KEEP`] at most, and only once a file closed was followed within that time by one that decodes tiles of
+//! [`KEEP`] at most, less a few, and only once a file closed was followed within that time by one that decodes tiles of
 //! the same type and size. Together with the chunks in the block cache, they take no more than it may
 //! hold. Not beside the tiles of another open file: programs that read several at once would hold more.
 //!
@@ -85,10 +85,17 @@ impl SpareTiles {
 
     /// A buffer for a tile of `kind`, with the samples of an earlier tile. The buffers to drop, when
     /// they are of another kind or were held for long enough, are put in `dropped`, for the caller to
-    /// drop once it holds no lock. So are `less` of them at a file's first tile: those that make room for the
-    /// buffers its decoder allocates itself, copied to the ones handed out.
-    pub(crate) fn take(&mut self, kind: Kind, less: usize, now: Instant, dropped: &mut Vec<DecodingResult>) -> Option<DecodingResult> {
-        if less > 0 && self.reused {
+    /// drop once it holds no lock. So are `less` of them at a file's first tile, among them those that make
+    /// room for the buffers its decoder allocates itself, when the tile is `copied` to the one handed out.
+    pub(crate) fn take(
+        &mut self,
+        kind: Kind,
+        less: usize,
+        copied: bool,
+        now: Instant,
+        dropped: &mut Vec<DecodingResult>,
+    ) -> Option<DecodingResult> {
+        if copied && self.reused {
             // Its decoder gets the memory of the tile dropped before, without a copy.
             return None;
         }
@@ -182,18 +189,18 @@ mod tests {
         let mut first = tiles(3, SIZE);
         spares.release(&mut first, ROOM, true, now);
         assert_eq!((first.len(), spares.until()), (3, None));
-        assert!(spares.take(kind(SIZE), 0, now, &mut dropped).is_none());
+        assert!(spares.take(kind(SIZE), 0, false, now, &mut dropped).is_none());
         // One did: the tiles of the next are held, and handed out.
         let mut second = tiles(3, SIZE);
         spares.release(&mut second, ROOM, true, now);
         assert_eq!((second.len(), spares.until()), (0, Some(now + KEEP)));
-        assert!(matches!(spares.take(kind(SIZE), 0, now, &mut dropped), Some(DecodingResult::U16(v)) if v.len() == SIZE));
+        assert!(matches!(spares.take(kind(SIZE), 0, false, now, &mut dropped), Some(DecodingResult::U16(v)) if v.len() == SIZE));
         // From the last one used on: reading a file takes longer.
         let later = now + KEEP * 3 / 4;
-        assert!(spares.take(kind(SIZE), 0, later, &mut dropped).is_some());
+        assert!(spares.take(kind(SIZE), 0, false, later, &mut dropped).is_some());
         assert_eq!(spares.until(), Some(later + KEEP));
         // A tile of another size, or of another type, drops them.
-        assert!(spares.take(kind(SIZE * 2), 0, now, &mut dropped).is_none());
+        assert!(spares.take(kind(SIZE * 2), 0, false, now, &mut dropped).is_none());
         assert_eq!((dropped.len(), spares.until()), (1, None));
         // The last file closed was followed; one that is not ends it.
         spares.release(&mut tiles(3, SIZE), ROOM, true, now);
@@ -208,8 +215,8 @@ mod tests {
     fn fewer_held_for_tiles_that_are_copied() {
         let (now, mut dropped) = (Instant::now(), Vec::new());
         let mut spares = SpareTiles { tiles: tiles(5, SIZE), last: Some((kind(SIZE), now)), followed: false, reused: false };
-        assert!(spares.take(kind(SIZE), 2, now, &mut dropped).is_some());
-        assert!(spares.take(kind(SIZE), 2, now, &mut dropped).is_some());
+        assert!(spares.take(kind(SIZE), 2, true, now, &mut dropped).is_some());
+        assert!(spares.take(kind(SIZE), 2, true, now, &mut dropped).is_some());
         assert_eq!((dropped.len(), spares.tiles.len()), (2, 1));
     }
 
@@ -222,8 +229,8 @@ mod tests {
         for (dropped, tile) in [0, 0, 1].into_iter().zip(tiles(3, SIZE)) {
             assert_eq!(spares.reuse(tile, 2, now).len(), dropped);
         }
-        assert!(spares.take(kind(SIZE), 1, now, &mut dropped).is_none());
-        assert!(spares.take(kind(SIZE), 0, now, &mut dropped).is_some());
+        assert!(spares.take(kind(SIZE), 1, true, now, &mut dropped).is_none());
+        assert!(spares.take(kind(SIZE), 0, false, now, &mut dropped).is_some());
         assert_eq!((dropped.len(), spares.tiles.len()), (0, 1));
         // One of another size takes their place, and a small one is not held.
         assert_eq!(spares.reuse(tiles(1, 2 * SIZE).remove(0), 2, now).len(), 1);
@@ -239,7 +246,7 @@ mod tests {
         let mut dropped = Vec::new();
         let mut spares = followed(now);
         spares.release(&mut tiles(3, SIZE), ROOM, true, now);
-        assert!(spares.take(kind(SIZE), 0, late, &mut dropped).is_none());
+        assert!(spares.take(kind(SIZE), 0, false, late, &mut dropped).is_none());
         assert_eq!((dropped.len(), spares.followed), (3, false));
         for (room, hold, left) in [(5 * SIZE as u64, true, 1), (0, true, 3), (ROOM, false, 3)] {
             let (mut spares, mut closed) = (followed(now), tiles(3, SIZE));

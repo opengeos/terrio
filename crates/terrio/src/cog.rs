@@ -5467,6 +5467,12 @@ impl TiffRaster {
         let whole = whole_uncached && blocks_beyond_one && w == Window::full(lw, lh) && (planar || bands.iter().copied().eq(1..=spp));
         let keep = caching && !whole && !crate::block_cache::reading_once();
         let _reused = (!keep).then(crate::geotiff::ReusedTiles::new);
+        #[cfg(not(target_family = "wasm"))]
+        if whole && w.width.saturating_mul(w.height).saturating_mul(parts * bands.len() * self.data_type.size_bytes()) >= RELEASE_BYTES {
+            // The memory of the tiles of earlier reads, which each thread's arena keeps: beside a whole
+            // image, for which it is of no use, it would add to the peak.
+            crate::ops::zonal::release_freed_memory();
+        }
         let mut misses: Vec<u32> = if caching {
             let mut misses = Vec::new();
             crate::dataset::fallible::reserve(&mut misses, wanted.len(), what)?;
@@ -5702,7 +5708,8 @@ impl TiffRaster {
         // the end, while it copies the last ones.
         #[cfg(not(target_family = "wasm"))]
         if tiled && compression != 1 && can_reopen {
-            let places = ChunkPlaces { planes: planes.clone(), per_plane, across, chunk: (cw, ch), window: w, spp };
+            let places =
+                ChunkPlaces { planes: planes.clone(), per_plane, across, chunk: (cw, ch), window: w, spp, lerc: compression == 34887 };
             let cached = keep.then_some((handle, ifd));
             // SAFETY: `out` is not used before `decode_chunks` returned, which drops the value or leaves
             // it to no thread by then (see there), and `misses` lists a chunk once.
@@ -6402,7 +6409,13 @@ struct ChunkPlaces {
     chunk: (usize, usize),
     window: Window,
     spp: usize,
+    /// Whether they are LERC's.
+    lerc: bool,
 }
+
+/// The smallest whole image before whose read the memory freed by earlier ones is given back.
+#[cfg(not(target_family = "wasm"))]
+const RELEASE_BYTES: usize = 16 << 20;
 
 #[cfg(not(target_family = "wasm"))]
 impl ChunkPlaces {
@@ -6432,6 +6445,8 @@ impl ChunkPlaces {
             }
             match cached {
                 Some((handle, ifd)) => crate::block_cache::insert_many(handle, ifd, chunks),
+                // A LERC decoder allocates its own.
+                None if self.lerc => {}
                 None => crate::geotiff::reuse_tiles(chunks),
             }
             Ok(())
