@@ -281,7 +281,7 @@ pub(super) fn check_las_allowed(name: &str) -> Result<()> {
 
 /// The point cloud format of a path, by its name: `ept.json` (or an `ept://` path) is EPT,
 /// `.vpc` a virtual point cloud, `.ply` PLY, `.e57` E57; others are read as LAS, LAZ or COPC.
-fn format_of(path: &str) -> &'static str {
+pub(super) fn format_of(path: &str) -> &'static str {
     if path.starts_with("ept://") {
         return "EPT";
     }
@@ -394,7 +394,7 @@ impl PointCloudReader {
         &self.name
     }
 
-    /// The format: `COPC`, `LAZ`, `LAS`, `EPT`, `PLY` or `E57`.
+    /// The format: `COPC`, `LAZ`, `LAS`, `EPT`, `VPC`, `PLY` or `E57`.
     pub fn format_name(&self) -> &'static str {
         self.inner.format_name()
     }

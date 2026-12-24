@@ -16,6 +16,20 @@ use crate::{Error, Result};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Whether VPC tile `href`s are confined to the VPC's own directory tree (for restricted MCP calls).
+static CONFINED_VPC_TILES: AtomicBool = AtomicBool::new(false);
+
+/// Confines `.vpc` tile `href`s in this process to relative paths inside the VPC's own directory
+/// tree, refusing absolute paths, cross-location URLs and escaping symlinks.
+pub fn confine_vpc_tiles() {
+    CONFINED_VPC_TILES.store(true, Ordering::Relaxed);
+}
+
+fn vpc_tiles_confined() -> bool {
+    CONFINED_VPC_TILES.load(Ordering::Relaxed)
+}
 
 /// The order PDAL lists the LAS dimensions in.
 const PDAL_ORDER: &[&str] = &[
@@ -384,6 +398,12 @@ pub(crate) struct VpcReader {
     dims: Vec<(String, ValueType)>,
     /// The tiles, in the order their points are read.
     tiles: Vec<Tile>,
+    /// The VPC's own location, for confining tile reads when required.
+    vpc_path: String,
+    /// Remote-document provenance for tiles opened from a remote VPC.
+    asset_policy: Option<crate::stac::AssetReadPolicy>,
+    /// Whether tile `href`s are confined to the VPC's own directory tree.
+    confined: bool,
     /// Whether the first tile's dimensions and vertical CRS have been adopted.
     adopted: bool,
     /// Where a chunked read is: the tile being read and the tiles left.
@@ -415,8 +435,14 @@ impl VpcReader {
     /// `pc:schemas`. No tile is opened.
     pub(crate) fn open(path: &str) -> Result<Self> {
         check_driver("VPC", path)?;
+        let _inherited = crate::stac::AssetReadPolicy::enter_nested(path)?;
+        let asset_policy = crate::stac::AssetReadPolicy::for_document(path)?;
+        let confined = vpc_tiles_confined();
         let shown = redact_diagnostic_location(path);
-        let local = crate::vfs::resolve(path)?;
+        let local = {
+            let _observe = asset_policy.as_ref().map(crate::stac::AssetReadPolicy::observe_transport);
+            crate::vfs::resolve(path)?
+        };
         let bytes = std::fs::read(local.path()).map_err(|e| Error::Io(std::io::Error::new(e.kind(), format!("'{shown}': {e}"))))?;
         let doc: Value = serde_json::from_slice(&bytes).map_err(|e| Error::InvalidData(format!("{shown}: not a VPC: {e}")))?;
         if doc["type"] != "FeatureCollection" {
@@ -434,13 +460,23 @@ impl VpcReader {
         let mut count = 0u64;
         let mut bounds = [f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
         for (i, feature) in features.iter().enumerate() {
-            let href = feature["assets"]["data"]["href"]
+            let raw_href = feature["assets"]["data"]["href"]
                 .as_str()
                 .ok_or_else(|| Error::InvalidData(format!("{shown}: item {i} has no assets.data.href")))?;
-            let href = resolve_href(&vpc_location, href);
+            if confined && !is_confined_relative_href(raw_href) {
+                return Err(Error::InvalidArgument(format!(
+                    "{shown}: item {i} tile href must stay within the VPC directory in restricted mode"
+                )));
+            }
+            let href = resolve_href(path, &vpc_location, raw_href);
+            if super::read::format_of(&href) == "VPC" {
+                return Err(Error::InvalidData(format!("{shown}: item {i} links another VPC, which is not supported")));
+            }
             let bbox = bbox_of(feature, &shown, i)?;
-            let n = feature["properties"]["pc:count"].as_u64().unwrap_or(0);
-            count += n;
+            let n = feature["properties"]["pc:count"]
+                .as_u64()
+                .ok_or_else(|| Error::InvalidData(format!("{shown}: item {i} has no pc:count")))?;
+            count = count.checked_add(n).ok_or_else(|| Error::InvalidData(format!("{shown}: item {i} pc:count overflows")))?;
             bounds = [
                 bounds[0].min(bbox[0]),
                 bounds[1].min(bbox[1]),
@@ -449,7 +485,7 @@ impl VpcReader {
                 bounds[4].max(bbox[4]),
                 bounds[5].max(bbox[5]),
             ];
-            tiles.push(Tile { href: href.to_string(), bbox });
+            tiles.push(Tile { href, bbox });
         }
         let header = made_up_header(&dims, count, Some(bounds), &crs, None);
         Ok(Self {
@@ -457,6 +493,9 @@ impl VpcReader {
             crs: LasCrs { horizontal: crs, vertical_epsg: None, vertical_name: None },
             dims,
             tiles,
+            vpc_path: path.to_string(),
+            asset_policy,
+            confined,
             adopted: false,
             cursor: None,
         })
@@ -465,9 +504,17 @@ impl VpcReader {
     /// Opens the tile `href`; the first tile opened sets the VPC's dimensions and vertical CRS,
     /// the later ones must have the same dimensions.
     fn open_tile(&mut self, href: &str) -> Result<PointCloudReader> {
+        if self.confined || vpc_tiles_confined() {
+            check_confined_tile(href, &self.vpc_path)?;
+        }
+        let _doc_scope = self.asset_policy.as_ref().map(crate::stac::AssetReadPolicy::enter).transpose()?;
+        let asset_target = href.strip_prefix("ept://").unwrap_or(href);
+        let _tile_scope = crate::stac::AssetReadPolicy::enter_nested(asset_target)?;
         let shown = redact_diagnostic_location(href);
-        let reader =
-            open_points(href).map_err(|e| Error::InvalidData(format!("{shown}: {}", redact_diagnostic_location(&e.to_string()))))?;
+        let reader = open_points(href).map_err(|e| match e {
+            Error::Unsupported(_) | Error::InvalidArgument(_) | Error::Cancelled | Error::ResourceLimit(_) => e,
+            other => Error::InvalidData(format!("{shown}: {}", redact_diagnostic_location(&other.to_string()))),
+        })?;
         let dims = reader.dimensions();
         if self.adopted {
             if dims != self.dims {
@@ -539,10 +586,17 @@ impl FormatReader for VpcReader {
         let Some(mut cursor) = self.cursor.take() else { return Ok(None) };
         loop {
             if let Some(cloud) = cursor.reader.next_chunk()? {
+                let n = cloud.len() as u64;
                 let out = apply_options(cloud.dimensions, &PointFilter::default(), cursor.stride, cursor.done);
-                cursor.done += out.len() as u64;
-                self.cursor = Some(cursor);
-                return Ok(Some(out));
+                cursor.done += n;
+                if out.first().is_some_and(|d| !d.values.is_empty()) {
+                    self.cursor = Some(cursor);
+                    return Ok(Some(out));
+                }
+                continue;
+            }
+            while cursor.next < self.tiles.len() && !tile_meets(&self.tiles[cursor.next].bbox, &cursor.options.filter) {
+                cursor.next += 1;
             }
             if cursor.next >= self.tiles.len() {
                 return Ok(None);
@@ -558,8 +612,13 @@ impl FormatReader for VpcReader {
 
 /// The VPC's horizontal CRS: the first item's `proj:projjson`, else its `proj:wkt2`.
 fn crs_of(properties: &Value, shown: &str) -> Result<SpatialRef> {
-    if let Some(projjson) = properties["proj:projjson"].as_str()
-        && let Ok(crs) = SpatialRef::from_projjson(projjson)
+    let projjson_text = match &properties["proj:projjson"] {
+        Value::Object(_) => Some(properties["proj:projjson"].to_string()),
+        Value::String(s) => Some(s.clone()),
+        _ => None,
+    };
+    if let Some(projjson) = projjson_text
+        && let Ok(crs) = SpatialRef::from_projjson(&projjson)
         && !crs.is_unknown()
     {
         return Ok(crs);
@@ -651,58 +710,79 @@ fn tile_meets(bbox: &[f64; 6], filter: &PointFilter) -> bool {
 
 /// Where a tile's `href` points: an `ept://` path, URL, object or absolute path as it is; a
 /// relative path against the folder of the VPC itself, as `build_vpc` links local tiles.
-fn resolve_href(vpc: &Location, href: &str) -> String {
+fn resolve_href(vpc_path: &str, vpc: &Location, href: &str) -> String {
     if href.starts_with("ept://") || Path::new(href).is_absolute() || !matches!(Location::parse(href), Location::Local(_)) {
         return href.to_string();
     }
     match vpc {
         Location::Local(path) => path.parent().unwrap_or(Path::new("")).join(href).to_string_lossy().into_owned(),
-        Location::Url(url) => join_url(url, href),
-        Location::S3 { bucket, key } => {
-            let joined = join_key(key, href);
-            format!("s3://{bucket}/{joined}")
-        }
+        Location::Url(_) | Location::S3 { .. } => crate::stac::resolve_href(vpc_path, href),
         _ => href.to_string(),
     }
 }
 
-/// `href` (a relative path) against the folder of the URL `base` (its directory, the part before
-/// the last `/`, its query string kept).
-fn join_url(base: &str, href: &str) -> String {
-    let (base, query) = base.split_once('?').map_or((base, ""), |(b, q)| (b, q));
-    let mut parts: Vec<&str> = base.split('/').collect();
-    parts.pop();
-    for segment in href.split('/') {
-        match segment {
-            "." | "" => {}
+/// Whether `raw_href` is a relative path that lexically stays within the VPC's directory tree
+/// (no scheme, no `/vsi` prefix, no `ept://`, no absolute path, no `..` climbing above root).
+fn is_confined_relative_href(raw_href: &str) -> bool {
+    if raw_href.is_empty()
+        || raw_href.starts_with("ept://")
+        || raw_href.contains("://")
+        || raw_href.starts_with("/vsi")
+        || raw_href.starts_with('/')
+        || raw_href.starts_with('\\')
+        || Path::new(raw_href).is_absolute()
+        || !matches!(Location::parse(raw_href), Location::Local(_))
+    {
+        return false;
+    }
+    let path_part = raw_href.split(['?', '#']).next().unwrap_or(raw_href);
+    let mut depth: isize = 0;
+    for seg in path_part.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
             ".." => {
-                parts.pop();
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
             }
-            part => parts.push(part),
+            _ => depth += 1,
         }
     }
-    let mut joined = parts.join("/");
-    if !query.is_empty() {
-        joined.push('?');
-        joined.push_str(query);
-    }
-    joined
+    depth > 0
 }
 
-/// `href` (a relative path) against the folder of the object key `key`.
-fn join_key(key: &str, href: &str) -> String {
-    let mut parts: Vec<&str> = key.split('/').collect();
-    parts.pop();
-    for segment in href.split('/') {
-        match segment {
-            "." | "" => {}
-            ".." => {
-                parts.pop();
+/// Verifies that a resolved tile stays within the VPC's directory tree (blocking symlink escapes
+/// for local VPCs and cross-location or parent escapes for remote VPCs).
+fn check_confined_tile(href: &str, vpc_path: &str) -> Result<()> {
+    let shown_vpc = redact_diagnostic_location(vpc_path);
+    match (Location::parse(href), Location::parse(vpc_path)) {
+        (Location::Local(tile), Location::Local(vpc)) => {
+            let parent = vpc.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            let dir = std::fs::canonicalize(parent)?;
+            let target = std::fs::canonicalize(&tile).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    Error::InvalidArgument(format!("{shown_vpc}: VPC tile does not exist"))
+                } else {
+                    e.into()
+                }
+            })?;
+            if !target.starts_with(&dir) {
+                return Err(Error::InvalidArgument(format!(
+                    "{shown_vpc}: VPC tile resolves outside the VPC directory, which is not allowed in restricted mode"
+                )));
             }
-            part => parts.push(part),
+            Ok(())
+        }
+        _ => {
+            if !crate::vsi::dataset::in_source_tree(href, vpc_path)? {
+                return Err(Error::InvalidArgument(format!(
+                    "{shown_vpc}: VPC tile is outside the VPC directory, which is not allowed in restricted mode"
+                )));
+            }
+            Ok(())
         }
     }
-    parts.join("/")
 }
 
 #[cfg(test)]
@@ -715,5 +795,39 @@ mod tests {
         assert_eq!(unique_id(r"\\?\C:\Users\runner\tiles\a.laz", &mut taken), "a");
         assert_eq!(unique_id(r"\\?\UNC\server\share\tiles\a.las", &mut taken), "a-2");
         assert_eq!(unique_id("https://example.com/tiles/b.copc.laz?sig=secret#frag", &mut taken), "b.copc");
+    }
+
+    #[test]
+    fn resolve_href_preserves_url_authority_and_query() {
+        let base = "https://example.com/a/b/index.vpc";
+        let loc = Location::parse(base);
+        assert_eq!(resolve_href(base, &loc, "./tile.laz"), "https://example.com/a/b/tile.laz");
+        assert_eq!(resolve_href(base, &loc, "../../../../tile.laz"), "https://example.com/tile.laz");
+        assert_eq!(resolve_href(base, &loc, "tile.laz?k=a/b"), "https://example.com/a/b/tile.laz?k=a/b");
+        let s3 = "s3://bucket/dir/index.vpc";
+        let s3_loc = Location::parse(s3);
+        assert_eq!(resolve_href(s3, &s3_loc, "./tile.laz"), "s3://bucket/dir/tile.laz");
+        assert_eq!(resolve_href(s3, &s3_loc, "../../../tile.laz"), "s3://bucket/tile.laz");
+    }
+
+    #[test]
+    fn confined_relative_href_rejects_escapes_and_cross_locations() {
+        assert!(is_confined_relative_href("./a.laz"));
+        assert!(is_confined_relative_href("sub/a.laz"));
+        assert!(is_confined_relative_href("./sub/../a.laz"));
+        assert!(!is_confined_relative_href("../a.laz"));
+        assert!(!is_confined_relative_href("/etc/passwd"));
+        assert!(!is_confined_relative_href("https://example.com/a.laz"));
+        assert!(!is_confined_relative_href("s3://bucket/a.laz"));
+        assert!(!is_confined_relative_href("ept:///tmp/ept.json"));
+        assert!(!is_confined_relative_href("/vsicurl/https://example.com/a.laz"));
+    }
+
+    #[test]
+    fn crs_of_reads_projjson_object() {
+        let projjson: Value = serde_json::from_str(&SpatialRef::from_epsg(32617).unwrap().to_projjson().unwrap()).unwrap();
+        let props = json!({ "proj:projjson": projjson });
+        let crs = crs_of(&props, "test.vpc").unwrap();
+        assert_eq!(crs.epsg, Some(32617));
     }
 }

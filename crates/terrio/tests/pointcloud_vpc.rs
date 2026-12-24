@@ -253,7 +253,130 @@ fn vpc_read_refuses_an_empty_feature_collection() {
     std::fs::write(&vpc, br#"{"type":"FeatureCollection","features":[]}"#).unwrap();
 
     let error = pointcloud::open_points(vpc.to_str().unwrap()).unwrap_err().to_string();
-    assert!(error.contains("no"), "{error}");
+    assert!(error.contains("no point clouds"), "{error}");
+}
+
+#[test]
+fn vpc_read_never_opens_non_meeting_tiles_in_either_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = write(&shifted(&common::cloud(100, 1), 0.0, 0.0), &dir.path().join("a.laz"));
+    let b = write(&shifted(&common::cloud(50, 2), 10_000.0, 0.0), &dir.path().join("b.las"));
+    let vpc = dir.path().join("index.vpc").to_str().unwrap().to_string();
+    // Put the matching tile FIRST and the non-matching tile SECOND, then delete the non-matching tile.
+    pointcloud::build_vpc(&[b.clone(), a.clone()], &vpc).unwrap();
+    let b_cloud = pointcloud::read_points(&b, &Default::default()).unwrap();
+    std::fs::remove_file(&a).unwrap();
+
+    let bx = b_cloud.coords("x").unwrap();
+    let by = b_cloud.coords("y").unwrap();
+    let (x0, x1) = (bx.iter().copied().fold(f64::INFINITY, f64::min), bx.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+    let (y0, y1) = (by.iter().copied().fold(f64::INFINITY, f64::min), by.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+    let options = pointcloud::PointReadOptions {
+        filter: pointcloud::PointFilter { bounds: Some([x0 - 1.0, y0 - 1.0, x1 + 1.0, y1 + 1.0]), ..Default::default() },
+        ..Default::default()
+    };
+    let read = pointcloud::open_points(&vpc).unwrap().read(&options).unwrap();
+    assert_eq!(read.len(), 50);
+    assert_eq!(read.coords("x").unwrap(), bx);
+}
+
+#[test]
+fn vpc_read_thins_across_tiles_with_max_points() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = write(&shifted(&common::cloud(100, 1), 0.0, 0.0), &dir.path().join("a.laz"));
+    let b = write(&shifted(&common::cloud(100, 2), 10_000.0, 0.0), &dir.path().join("b.las"));
+    let vpc = dir.path().join("index.vpc").to_str().unwrap().to_string();
+    pointcloud::build_vpc(&[a, b], &vpc).unwrap();
+
+    // 200 total points, max_points=25 -> stride=8 -> 25 kept points (indices 0, 8, 16, ..., 192).
+    let options = pointcloud::PointReadOptions { max_points: Some(25), ..Default::default() };
+    let mut reader = pointcloud::open_points(&vpc).unwrap();
+    // Read in small chunks (17 points per chunk) to verify stride continuity across chunks and tiles.
+    let mut total = 0usize;
+    for chunk in reader.chunks(&options, 17).unwrap() {
+        let c = chunk.unwrap();
+        assert!(!c.is_empty());
+        total += c.len();
+    }
+    assert_eq!(total, 25);
+}
+
+#[test]
+fn vpc_read_accepts_projjson_object_without_wkt2() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = write(&common::cloud(10, 1), &dir.path().join("a.las"));
+    let vpc = dir.path().join("index.vpc");
+    pointcloud::build_vpc(&[a], vpc.to_str().unwrap()).unwrap();
+
+    let mut doc = read(vpc.to_str().unwrap());
+    doc["features"][0]["properties"].as_object_mut().unwrap().remove("proj:wkt2");
+    assert!(doc["features"][0]["properties"]["proj:projjson"].is_object());
+    std::fs::write(&vpc, serde_json::to_vec(&doc).unwrap()).unwrap();
+
+    let reader = pointcloud::open_points(vpc.to_str().unwrap()).unwrap();
+    assert_eq!(reader.crs().epsg, Some(32617));
+}
+
+#[test]
+fn vpc_read_refuses_missing_pc_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = write(&common::cloud(10, 1), &dir.path().join("a.las"));
+    let vpc = dir.path().join("index.vpc");
+    pointcloud::build_vpc(&[a], vpc.to_str().unwrap()).unwrap();
+
+    let mut doc = read(vpc.to_str().unwrap());
+    doc["features"][0]["properties"].as_object_mut().unwrap().remove("pc:count");
+    std::fs::write(&vpc, serde_json::to_vec(&doc).unwrap()).unwrap();
+
+    let error = pointcloud::open_points(vpc.to_str().unwrap()).unwrap_err().to_string();
+    assert!(error.contains("item 0") && error.contains("pc:count"), "{error}");
+}
+
+#[test]
+fn vpc_read_refuses_nested_vpc_tile() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = write(&common::cloud(10, 1), &dir.path().join("a.las"));
+    let vpc = dir.path().join("index.vpc");
+    pointcloud::build_vpc(&[a], vpc.to_str().unwrap()).unwrap();
+
+    let mut doc = read(vpc.to_str().unwrap());
+    doc["features"][0]["assets"]["data"]["href"] = json!("./index.vpc");
+    std::fs::write(&vpc, serde_json::to_vec(&doc).unwrap()).unwrap();
+
+    let error = pointcloud::open_points(vpc.to_str().unwrap()).unwrap_err().to_string();
+    assert!(error.contains("VPC"), "{error}");
+}
+
+#[test]
+fn vpc_info_stats_matches_tile_dimensions() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = write(&shifted(&common::cloud(20, 1), 0.0, 0.0), &dir.path().join("a.laz"));
+    let b = write(&shifted(&common::cloud(10, 2), 500.0, 0.0), &dir.path().join("b.las"));
+    let vpc = dir.path().join("index.vpc");
+    pointcloud::build_vpc(&[a, b], vpc.to_str().unwrap()).unwrap();
+
+    let mut reader = pointcloud::open_points(vpc.to_str().unwrap()).unwrap();
+    let info = pointcloud::info::point_cloud_info(&mut reader, true).unwrap();
+    let stats = info.statistics.expect("statistics");
+    let x_stat = stats.dimensions.iter().find(|d| d.name == "x").expect("x stats");
+    assert!((x_stat.min - info.bounds[0]).abs() < 0.01, "{x_stat:?} vs {:?}", info.bounds);
+    assert!((x_stat.max - info.bounds[3]).abs() < 0.01, "{x_stat:?} vs {:?}", info.bounds);
+}
+
+#[test]
+fn vpc_convert_preserves_extra_dimension_types() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = common::cloud(10, 1);
+    c.dimensions.push(Dimension::new("temperature", Values::U16(vec![250; 10])));
+    let a = write(&c, &dir.path().join("a.las"));
+    let vpc = dir.path().join("index.vpc");
+    let out = dir.path().join("out.las");
+    pointcloud::build_vpc(&[a], vpc.to_str().unwrap()).unwrap();
+
+    pointcloud::convert(vpc.to_str().unwrap(), out.to_str().unwrap(), &Default::default()).unwrap();
+    let converted = pointcloud::read_points(out.to_str().unwrap(), &Default::default()).unwrap();
+    let temp = converted.dim("temperature").expect("temperature extra dim");
+    assert!(matches!(temp.values, Values::U16(ref v) if v.len() == 10 && v.iter().all(|&x| x == 250)), "{temp:?}");
 }
 
 #[cfg(unix)]

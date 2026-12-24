@@ -581,6 +581,9 @@ fn run_on_this_thread(args: Vec<OsString>, terrio: Option<Vec<OsString>>, on_thr
     if std::env::var_os("TERRIO_MCP_TOOL").is_some() {
         terrio::crs::confine_grid_search_paths();
     }
+    if cmd::is_mcp_restricted() {
+        terrio::pointcloud::confine_vpc_tiles();
+    }
     let threads = cli.threads;
     let run_command = || match cli.command {
         Command::Info(a) => cmd::info::run(a),

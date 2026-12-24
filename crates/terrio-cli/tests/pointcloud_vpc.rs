@@ -85,3 +85,70 @@ fn filter_merge_reads_a_vpc_and_a_tile() {
     let merged = pointcloud::read_points(dir.path().join("merged.las").to_str().unwrap(), &Default::default()).unwrap();
     assert_eq!(merged.len(), 25);
 }
+
+#[test]
+fn restricted_mcp_confines_vpc_tile_hrefs_to_vpc_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    tiles(dir.path());
+    let external_tile = outside.path().join("ext.las");
+    pointcloud::write_points(&cloud(5, 0.0), external_tile.to_str().unwrap(), &Default::default()).unwrap();
+
+    // Relative tiles inside the VPC's own directory still work in restricted MCP calls.
+    let ok = Command::new(env!("CARGO_BIN_EXE_terrio"))
+        .args(["convert", "index.vpc", "local.las"])
+        .current_dir(dir.path())
+        .env("TERRIO_MCP_TOOL", "1")
+        .env_remove("TERRIO_UI_TOOL")
+        .output()
+        .unwrap();
+    assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+
+    // Rewrite the VPC with an absolute tile href outside its folder.
+    let vpc_path = dir.path().join("abs.vpc");
+    let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.path().join("index.vpc")).unwrap()).unwrap();
+    doc["features"][0]["assets"]["data"]["href"] = serde_json::Value::String(external_tile.to_str().unwrap().to_string());
+    std::fs::write(&vpc_path, serde_json::to_vec(&doc).unwrap()).unwrap();
+
+    let blocked = Command::new(env!("CARGO_BIN_EXE_terrio"))
+        .args(["info", "--json", "abs.vpc"])
+        .current_dir(dir.path())
+        .env("TERRIO_MCP_TOOL", "1")
+        .env_remove("TERRIO_UI_TOOL")
+        .output()
+        .unwrap();
+    assert!(!blocked.status.success(), "expected restricted MCP call to refuse absolute VPC tile href");
+    let stderr = String::from_utf8_lossy(&blocked.stderr);
+    assert!(stderr.contains("restricted"), "{stderr}");
+
+    // Local UI sessions (TERRIO_UI_TOOL=1) are not restricted.
+    let ui_ok = Command::new(env!("CARGO_BIN_EXE_terrio"))
+        .args(["info", "--json", "abs.vpc"])
+        .current_dir(dir.path())
+        .env("TERRIO_MCP_TOOL", "1")
+        .env("TERRIO_UI_TOOL", "1")
+        .output()
+        .unwrap();
+    assert!(ui_ok.status.success(), "{}", String::from_utf8_lossy(&ui_ok.stderr));
+
+    // A symlink inside the VPC folder pointing outside it is refused when opened in restricted MCP mode.
+    #[cfg(unix)]
+    {
+        let link = dir.path().join("escape.las");
+        std::os::unix::fs::symlink(&external_tile, &link).unwrap();
+        let sym_vpc = dir.path().join("sym.vpc");
+        let mut sym_doc = doc.clone();
+        sym_doc["features"][0]["assets"]["data"]["href"] = serde_json::Value::String("./escape.las".to_string());
+        std::fs::write(&sym_vpc, serde_json::to_vec(&sym_doc).unwrap()).unwrap();
+        let sym_blocked = Command::new(env!("CARGO_BIN_EXE_terrio"))
+            .args(["convert", "sym.vpc", "escaped.las"])
+            .current_dir(dir.path())
+            .env("TERRIO_MCP_TOOL", "1")
+            .env_remove("TERRIO_UI_TOOL")
+            .output()
+            .unwrap();
+        assert!(!sym_blocked.status.success(), "expected restricted MCP call to refuse escaping symlink tile");
+        let sym_stderr = String::from_utf8_lossy(&sym_blocked.stderr);
+        assert!(sym_stderr.contains("restricted"), "{sym_stderr}");
+    }
+}
