@@ -66,6 +66,12 @@ SEXP savvy_TrMdimArray_slice_name__ffi(SEXP self__, SEXP c_arg__dimension, SEXP 
 SEXP savvy_TrMdimArray_transpose_axes__ffi(SEXP self__, SEXP c_arg__order0);
 SEXP savvy_TrMdimArray_transpose_names__ffi(SEXP self__, SEXP c_arg__names);
 
+// methods and associated functions for TrMosaicPlan
+SEXP savvy_TrMosaicPlan_add_path__ffi(SEXP self__, SEXP c_arg__path);
+SEXP savvy_TrMosaicPlan_add_rast__ffi(SEXP self__, SEXP c_arg__r, SEXP c_arg__allow_path);
+SEXP savvy_TrMosaicPlan_new__ffi(void);
+SEXP savvy_TrMosaicPlan_run__ffi(SEXP self__, SEXP c_arg__dst, SEXP c_arg__resolution, SEXP c_arg__res, SEXP c_arg__extent, SEXP c_arg__ext_crs, SEXP c_arg__target_aligned_pixels, SEXP c_arg__separate, SEXP c_arg__bands, SEXP c_arg__nodata, SEXP c_arg__src_nodata, SEXP c_arg__dst_nodata, SEXP c_arg__resampling, SEXP c_arg__dst_crs, SEXP c_arg__format, SEXP c_arg__compress, SEXP c_arg__tile_size, SEXP c_arg__bigtiff, SEXP c_arg__co_keys, SEXP c_arg__co_vals);
+
 // methods and associated functions for TrRast
 SEXP savvy_TrRast_band_names__ffi(SEXP self__);
 SEXP savvy_TrRast_crs_info__ffi(SEXP self__);

@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
 // SPDX-License-Identifier: MIT
 
-//! GDAL 3.13.3 conformance geospatial operations (`warp`, `crop`, `clip_vector`, `project_xy`,
+//! GDAL 3.13.3 conformance geospatial operations (`warp`, `crop`, `clip_vector`, `mosaic`, `project_xy`,
 //! `zonal`, `dem`, `contour`, `rasterize`, `polygonize`, `sample`, `fill_nodata`). `interpolate_na` has no GDAL equivalent.
 
 use savvy::{IntegerSexp, NotAvailableValue, OwnedListSexp, OwnedRealSexp, OwnedStringSexp, RealSexp, Sexp, StringSexp, savvy};
 use terrio::{
     DataType, RasterWriteOptions, VectorWriteOptions, Window, WindowOptions,
     crs::{SpatialRef, TransformOptions, Transformer},
-    formats::VectorDriver,
+    formats::{RasterDriver, VectorDriver},
     ops::{
         Resampling,
         contour::{ContourOptions, contour_lazy, parse_level},
@@ -18,6 +18,7 @@ use terrio::{
         },
         fill_nodata::{FillNodataOptions, Interpolation, fill_nodata, fill_nodata_lazy, raster_mask, raster_mask_lazy},
         interpolate_na::{InterpolateNaMethod, InterpolateNaOptions, interpolate_na},
+        mosaic::{MosaicOptions, MosaicSource, ResolutionStrategy, build_vrt, mosaic, mosaic_to_path, output_survives_a_failed_mosaic},
         overview::OverviewSelection,
         pixel_info::{IncludeFields, PixelInfo, PixelInfoOptions, Position, PositionCrs, pixel_info, pixel_info_layer},
         polygonize::{PolygonizeOptions, polygonize},
@@ -1708,4 +1709,295 @@ pub fn tr_clip_vector_impl(
 
     let out = clip_vector(input_layer, &region).map_err(to_err)?;
     Ok(TrVect::from_layer(out, VectorDriver::GeoJSON))
+}
+
+fn stores_pixels_exactly(write: &RasterWriteOptions) -> bool {
+    const LOSSLESS: [&str; 9] = ["NONE", "DEFLATE", "ZIP", "LZW", "ZSTD", "PACKBITS", "LERC", "LERC_DEFLATE", "LERC_ZSTD"];
+    const NEUTRAL: [&str; 14] = [
+        "TILED",
+        "BLOCKXSIZE",
+        "BLOCKYSIZE",
+        "BLOCKSIZE",
+        "BIGTIFF",
+        "PREDICTOR",
+        "ZLEVEL",
+        "ZSTD_LEVEL",
+        "NUM_THREADS",
+        "INTERLEAVE",
+        "OVERVIEWS",
+        "OVERVIEW_RESAMPLING",
+        "RESAMPLING",
+        "SPARSE_OK",
+    ];
+    let lossless = |name: &str| LOSSLESS.contains(&name.to_ascii_uppercase().as_str());
+    write.compression.as_deref().is_none_or(lossless)
+        && write.creation_options.iter().all(|(key, value)| {
+            let key = key.to_ascii_uppercase();
+            if key == "COMPRESS" { lossless(value) } else { NEUTRAL.contains(&key.as_str()) }
+        })
+}
+
+fn writes_by_strips(path: &str, write: &RasterWriteOptions) -> bool {
+    let name = path.to_ascii_lowercase();
+    let readable = terrio::formats::allowed_drivers(Some(terrio::formats::Kind::Raster))
+        .is_none_or(|list| list.iter().any(|d| terrio::formats::canonical_driver_name(d) == "GTIFF"));
+    readable
+        && matches!(write.driver.or_else(|| RasterDriver::for_extension(path)), Some(RasterDriver::GTiff | RasterDriver::Cog))
+        && stores_pixels_exactly(write)
+        && (name.ends_with(".tif") || name.ends_with(".tiff"))
+        && output_survives_a_failed_mosaic(path)
+}
+
+enum MosaicInput {
+    Path(String),
+    Rast { lazy: Box<terrio::LazyRaster>, source_path: Option<String>, stream_path: Option<String> },
+}
+
+// Raster mosaic (`terrio::ops::mosaic::{build_vrt, mosaic, mosaic_to_path}`).
+// Inputs are added via `add_path` / `add_rast`, then mosaicked in `run`.
+#[savvy]
+pub struct TrMosaicPlan {
+    inputs: Vec<MosaicInput>,
+}
+
+#[savvy]
+impl TrMosaicPlan {
+    pub fn new() -> savvy::Result<Self> {
+        Ok(Self { inputs: Vec::new() })
+    }
+
+    pub fn add_path(&mut self, path: &str) -> savvy::Result<()> {
+        if path.trim().is_empty() {
+            return Err(savvy::Error::new("source paths cannot be empty"));
+        }
+        self.inputs.push(MosaicInput::Path(path.to_string()));
+        Ok(())
+    }
+
+    pub fn add_rast(&mut self, r: &TrRast, allow_path: bool) -> savvy::Result<()> {
+        let source_path = if allow_path { r.source_path().map(str::to_string) } else { None };
+        let stream_path = if allow_path { r.stream_source_path().map(str::to_string) } else { None };
+        let lazy = r.to_lazy_handle()?;
+        self.inputs.push(MosaicInput::Rast { lazy: Box::new(lazy), source_path, stream_path });
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run(
+        &mut self,
+        dst: &str,
+        resolution: &str,
+        res: RealSexp,
+        extent: RealSexp,
+        ext_crs: &str,
+        target_aligned_pixels: bool,
+        separate: bool,
+        bands: IntegerSexp,
+        nodata: &str,
+        src_nodata: &str,
+        dst_nodata: &str,
+        resampling: &str,
+        dst_crs: &str,
+        format: &str,
+        compress: &str,
+        tile_size: i32,
+        bigtiff: bool,
+        co_keys: StringSexp,
+        co_vals: StringSexp,
+    ) -> savvy::Result<TrRast> {
+        let _ = terrio::warnings::take();
+        if self.inputs.is_empty() {
+            return Err(savvy::Error::new("`x` must contain at least one source raster"));
+        }
+
+        let resolution = if !res.is_empty() {
+            let s = res.as_slice();
+            match s.len() {
+                1 => ResolutionStrategy::User(s[0], s[0]),
+                2 => ResolutionStrategy::User(s[0], s[1]),
+                _ => return Err(savvy::Error::new("`res` must have length 1 or 2")),
+            }
+        } else {
+            ResolutionStrategy::parse(resolution).map_err(to_err)?
+        };
+
+        let ext_opt = if extent.is_empty() {
+            None
+        } else if extent.len() == 4 {
+            let e = extent.as_slice();
+            Some((e[0], e[2], e[1], e[3]))
+        } else {
+            return Err(savvy::Error::new("`ext` must be length 4 `c(xmin, xmax, ymin, ymax)`"));
+        };
+
+        let mut band_vec = Vec::with_capacity(bands.len());
+        for &b in bands.iter() {
+            if b.is_na() || b < 1 {
+                return Err(savvy::Error::new("`bands` must contain 1-based integers >= 1"));
+            }
+            band_vec.push(b as usize);
+        }
+
+        let base_nd = if nodata.is_empty() { None } else { Some(Nodata::parse(nodata).map_err(to_err)?) };
+        let pick_nd = |s: &str| -> savvy::Result<Nodata> {
+            if !s.is_empty() {
+                Nodata::parse(s).map_err(to_err)
+            } else if let Some(nd) = &base_nd {
+                Ok(nd.clone())
+            } else {
+                Ok(Nodata::Auto)
+            }
+        };
+
+        let ext_srs = parse_srs_opt(ext_crs)?;
+        let o = MosaicOptions {
+            resolution,
+            extent: ext_opt,
+            target_aligned_pixels,
+            separate,
+            bands: band_vec,
+            src_nodata: pick_nd(src_nodata)?,
+            dst_nodata: pick_nd(dst_nodata)?,
+            resampling: Resampling::parse(resampling).map_err(to_err)?,
+            dst_srs: parse_srs_opt(dst_crs)?,
+        };
+
+        if let (Some(ext_s), Some(dst_s)) = (&ext_srs, &o.dst_srs)
+            && !ext_s.is_unknown()
+            && !dst_s.is_unknown()
+            && !ext_s.same_as(dst_s)
+        {
+            return Err(savvy::Error::new("`ext`'s CRS differs from `dst_crs`; transform `ext` first"));
+        }
+
+        let has_dst = !dst.is_empty();
+        if !has_dst && (!format.is_empty() || !compress.is_empty() || tile_size > 0 || bigtiff || !co_keys.is_empty()) {
+            return Err(savvy::Error::new("`format`, `compress`, `tile_size`, `bigtiff` and `options` apply when `dst` is given"));
+        }
+        if has_dst {
+            terrio::__private::ensure_vrt_local_output(dst, (!format.trim().is_empty()).then_some(format.trim())).map_err(to_err)?;
+        }
+
+        let drv_opt = crate::adapter::parse_raster_driver(format)?;
+        let is_vrt = match drv_opt {
+            Some(d) => d == RasterDriver::VRT,
+            None => has_dst && dst.to_ascii_lowercase().ends_with(".vrt"),
+        };
+
+        let check_ext_against_first = |first_crs: &SpatialRef| -> savvy::Result<()> {
+            if o.dst_srs.is_none()
+                && let Some(ext_s) = &ext_srs
+                && !ext_s.is_unknown()
+                && !first_crs.is_unknown()
+                && !ext_s.same_as(first_crs)
+            {
+                return Err(savvy::Error::new("`ext`'s CRS differs from the output mosaic's CRS; transform `ext` first"));
+            }
+            Ok(())
+        };
+
+        if is_vrt {
+            if !compress.trim().is_empty() || tile_size > 0 || bigtiff || !co_keys.is_empty() {
+                return Err(savvy::Error::new("creation options do not apply to a VRT output"));
+            }
+            for inp in &self.inputs {
+                match inp {
+                    MosaicInput::Path(src_path) | MosaicInput::Rast { source_path: Some(src_path), .. } => {
+                        if src_path == dst || terrio::ops::overwrites(dst, std::slice::from_ref(src_path)) {
+                            return Err(savvy::Error::new("a virtual mosaic cannot overwrite one of its sources"));
+                        }
+                    }
+                    MosaicInput::Rast { source_path: None, .. } => {
+                        return Err(savvy::Error::new(
+                            "a virtual mosaic references its sources: give them as paths or path-backed rasters",
+                        ));
+                    }
+                }
+            }
+            let mut headers = Vec::with_capacity(self.inputs.len());
+            for inp in &self.inputs {
+                match inp {
+                    MosaicInput::Path(src_path) => {
+                        let ds = terrio::open_raster_lazy_or_whole(src_path).map_err(to_err)?.into_lazy().header();
+                        headers.push((src_path.clone(), ds));
+                    }
+                    MosaicInput::Rast { lazy, source_path: Some(src_path), .. } => {
+                        headers.push((src_path.clone(), lazy.header()));
+                    }
+                    MosaicInput::Rast { source_path: None, .. } => unreachable!(),
+                }
+            }
+            check_ext_against_first(&headers[0].1.crs())?;
+            if let Some(target_srs) = &o.dst_srs
+                && !target_srs.is_unknown()
+            {
+                for (src_path, ds) in &headers {
+                    if !ds.crs().is_unknown() && !ds.crs().same_as(target_srs) {
+                        return Err(savvy::Error::new(format!(
+                            "'{src_path}' is in another CRS ({}, not {target_srs}): reproject it, or write a raster instead of a VRT",
+                            ds.crs()
+                        )));
+                    }
+                }
+            }
+            let sources: Vec<MosaicSource> = headers.iter().map(|(p, ds)| MosaicSource { path: p.clone(), ds }).collect();
+            let dir = std::path::Path::new(dst).parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+            let mut vrt = build_vrt(&sources, &o, Some(dir)).map_err(to_err)?;
+            if vrt.srs.is_none() && o.dst_srs.as_ref().is_some_and(|s| !s.is_unknown()) {
+                vrt.srs = o.dst_srs.clone();
+            }
+            vrt.write(dst).map_err(to_err)?;
+            return TrRast::open_path(dst, true);
+        }
+
+        let wo = if has_dst { Some(write_options(format, compress, tile_size, bigtiff, co_keys, co_vals)?) } else { None };
+        if let Some(wo_ref) = wo.as_ref()
+            && writes_by_strips(dst, wo_ref)
+        {
+            let stream_paths: Option<Vec<String>> = self
+                .inputs
+                .iter()
+                .map(|inp| match inp {
+                    MosaicInput::Path(p) => Some(p.clone()),
+                    MosaicInput::Rast { stream_path, .. } => stream_path.clone(),
+                })
+                .collect();
+            if let Some(paths) = stream_paths {
+                if ext_srs.is_some() && o.dst_srs.is_none() {
+                    let first_hdr = terrio::open_raster_lazy_or_whole(&paths[0]).map_err(to_err)?.into_lazy().header();
+                    check_ext_against_first(&first_hdr.crs())?;
+                }
+                mosaic_to_path(&paths, &o, dst, wo_ref).map_err(to_err)?;
+                return TrRast::open_path(dst, true);
+            }
+        }
+
+        let mut loaded = Vec::with_capacity(self.inputs.len());
+        for (idx, inp) in self.inputs.iter_mut().enumerate() {
+            match inp {
+                MosaicInput::Path(p) => loaded.push((p.clone(), terrio::open_raster(p).map_err(to_err)?)),
+                MosaicInput::Rast { lazy, source_path, .. } => {
+                    let ds = match lazy.dataset() {
+                        Some(ds) => ds.clone(),
+                        None => lazy.read().map_err(to_err)?,
+                    };
+                    loaded.push((source_path.clone().unwrap_or_else(|| format!("source_{}", idx + 1)), ds));
+                }
+            }
+        }
+        check_ext_against_first(&loaded[0].1.crs())?;
+        let sources: Vec<MosaicSource> = loaded.iter().map(|(p, ds)| MosaicSource { path: p.clone(), ds }).collect();
+        let out = mosaic(&sources, &o).map_err(to_err)?;
+        if let Some(mut wo_val) = wo {
+            for inp in &self.inputs {
+                match inp {
+                    MosaicInput::Path(p) => wo_val.keep_source_mask(dst, std::slice::from_ref(p)),
+                    MosaicInput::Rast { lazy, .. } => lazy.keep_source_mask(&mut wo_val, dst),
+                }
+            }
+            terrio::write_raster_dataset(&out, dst, &wo_val).map_err(to_err)?;
+            return TrRast::open_path(dst, true);
+        }
+        Ok(TrRast::from_dataset(out))
+    }
 }
