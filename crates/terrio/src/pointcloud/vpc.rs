@@ -410,10 +410,16 @@ pub(crate) struct VpcReader {
     cursor: Option<VpcCursor>,
 }
 
-/// One tile of a VPC: where it is, and the box of its points in the tiles' CRS.
+/// The horizontal box and optional z range of a tile's points in the tiles' CRS.
+struct TileBounds {
+    xy: [f64; 4],
+    z: Option<(f64, f64)>,
+}
+
+/// One tile of a VPC: where it is, and its footprint in the tiles' CRS.
 struct Tile {
     href: String,
-    bbox: [f64; 6],
+    bounds: TileBounds,
 }
 
 /// Where a chunked read of a VPC is.
@@ -458,7 +464,8 @@ impl VpcReader {
         let vpc_location = Location::parse(path);
         let mut tiles = Vec::with_capacity(features.len());
         let mut count = 0u64;
-        let mut bounds = [f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        let mut xy = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        let mut z_bounds: Option<(f64, f64)> = None;
         for (i, feature) in features.iter().enumerate() {
             let raw_href = feature["assets"]["data"]["href"]
                 .as_str()
@@ -472,21 +479,22 @@ impl VpcReader {
             if super::read::format_of(&href) == "VPC" {
                 return Err(Error::InvalidData(format!("{shown}: item {i} links another VPC, which is not supported")));
             }
-            let bbox = bbox_of(feature, &shown, i)?;
+            let tile_bounds = bbox_of(feature, &shown, i)?;
             let n = feature["properties"]["pc:count"]
                 .as_u64()
                 .ok_or_else(|| Error::InvalidData(format!("{shown}: item {i} has no pc:count")))?;
             count = count.checked_add(n).ok_or_else(|| Error::InvalidData(format!("{shown}: item {i} pc:count overflows")))?;
-            bounds = [
-                bounds[0].min(bbox[0]),
-                bounds[1].min(bbox[1]),
-                bounds[2].min(bbox[2]),
-                bounds[3].max(bbox[3]),
-                bounds[4].max(bbox[4]),
-                bounds[5].max(bbox[5]),
-            ];
-            tiles.push(Tile { href, bbox });
+            xy = [xy[0].min(tile_bounds.xy[0]), xy[1].min(tile_bounds.xy[1]), xy[2].max(tile_bounds.xy[2]), xy[3].max(tile_bounds.xy[3])];
+            if let Some((z0, z1)) = tile_bounds.z {
+                z_bounds = Some(match z_bounds {
+                    Some((lo, hi)) => (lo.min(z0), hi.max(z1)),
+                    None => (z0, z1),
+                });
+            }
+            tiles.push(Tile { href, bounds: tile_bounds });
         }
+        let (z0, z1) = z_bounds.unwrap_or((0.0, 0.0));
+        let bounds = [xy[0], xy[1], z0, xy[2], xy[3], z1];
         let header = made_up_header(&dims, count, Some(bounds), &crs, None);
         Ok(Self {
             header,
@@ -512,11 +520,20 @@ impl VpcReader {
         let _tile_scope = crate::stac::AssetReadPolicy::enter_nested(asset_target)?;
         let shown = redact_diagnostic_location(href);
         let reader = open_points(href).map_err(|e| match e {
-            Error::Unsupported(_) | Error::InvalidArgument(_) | Error::Cancelled | Error::ResourceLimit(_) => e,
+            Error::Unsupported(_) | Error::InvalidArgument(_) | Error::Crs(_) | Error::Cancelled | Error::ResourceLimit(_) => e,
             other => Error::InvalidData(format!("{shown}: {}", redact_diagnostic_location(&other.to_string()))),
         })?;
+        if !reader.crs().same_as(&self.crs.horizontal) {
+            return Err(Error::Crs(format!("{shown}: its CRS differs from the VPC's CRS, which a VPC's tiles must share")));
+        }
         let dims = reader.dimensions();
+        let (vertical_epsg, vertical_name) = reader.vertical_crs();
         if self.adopted {
+            if vertical_epsg != self.crs.vertical_epsg || vertical_name != self.crs.vertical_name {
+                return Err(Error::Crs(format!(
+                    "{shown}: its vertical CRS differs from the VPC's first tile, which a VPC's tiles must share"
+                )));
+            }
             if dims != self.dims {
                 return Err(Error::InvalidData(format!(
                     "{shown}: its dimensions differ from the VPC's first tile, which a VPC's tiles must share"
@@ -525,7 +542,6 @@ impl VpcReader {
         } else {
             // The first tile's own dimensions and vertical CRS are the VPC's.
             self.dims = dims;
-            let (vertical_epsg, vertical_name) = reader.vertical_crs();
             self.crs.vertical_epsg = vertical_epsg;
             self.crs.vertical_name = vertical_name;
             self.header = made_up_header(&self.dims, self.header.point_count, Some(self.header_bounds()), &self.crs.horizontal, None);
@@ -559,7 +575,7 @@ impl FormatReader for VpcReader {
 
     fn start(&mut self, options: &PointReadOptions, chunk: usize) -> Result<()> {
         let mut next = 0;
-        while next < self.tiles.len() && !tile_meets(&self.tiles[next].bbox, &options.filter) {
+        while next < self.tiles.len() && !tile_meets(&self.tiles[next], &options.filter) {
             next += 1;
         }
         self.cursor = if next < self.tiles.len() {
@@ -595,7 +611,7 @@ impl FormatReader for VpcReader {
                 }
                 continue;
             }
-            while cursor.next < self.tiles.len() && !tile_meets(&self.tiles[cursor.next].bbox, &cursor.options.filter) {
+            while cursor.next < self.tiles.len() && !tile_meets(&self.tiles[cursor.next], &cursor.options.filter) {
                 cursor.next += 1;
             }
             if cursor.next >= self.tiles.len() {
@@ -652,25 +668,38 @@ fn schemas_of(properties: &Value, shown: &str) -> Result<Vec<(String, ValueType)
     Ok(dims)
 }
 
-/// The box of a tile's points in the tiles' CRS: `proj:bbox` when present, else the box of its
-/// `proj:geometry` polygon.
-fn bbox_of(feature: &Value, shown: &str, index: usize) -> Result<[f64; 6]> {
-    if let Some(b) = feature["properties"]["proj:bbox"].as_array()
-        && b.len() == 6
-        && let (Some(x0), Some(y0), Some(z0), Some(x1), Some(y1), Some(z1)) =
-            (b[0].as_f64(), b[1].as_f64(), b[2].as_f64(), b[3].as_f64(), b[4].as_f64(), b[5].as_f64())
-    {
-        return Ok([x0, y0, z0, x1, y1, z1]);
+/// The 2D box and optional z range of a tile's points in the tiles' CRS: `proj:bbox` when
+/// present (6 values for 3D, 4 values for 2D), else the box of its `proj:geometry` polygon.
+/// A 2D footprint leaves its z range unknown (`None`) so `z_range` filters do not skip the tile.
+fn bbox_of(feature: &Value, shown: &str, index: usize) -> Result<TileBounds> {
+    if let Some(b) = feature["properties"]["proj:bbox"].as_array() {
+        if b.len() == 6
+            && let (Some(x0), Some(y0), Some(z0), Some(x1), Some(y1), Some(z1)) =
+                (b[0].as_f64(), b[1].as_f64(), b[2].as_f64(), b[3].as_f64(), b[4].as_f64(), b[5].as_f64())
+        {
+            return Ok(TileBounds { xy: [x0, y0, x1, y1], z: Some((z0, z1)) });
+        }
+        if b.len() == 4
+            && let (Some(x0), Some(y0), Some(x1), Some(y1)) = (b[0].as_f64(), b[1].as_f64(), b[2].as_f64(), b[3].as_f64())
+        {
+            return Ok(TileBounds { xy: [x0, y0, x1, y1], z: None });
+        }
     }
     if let Some(ring) = feature["properties"]["proj:geometry"]["coordinates"].get(0).and_then(Value::as_array) {
-        let mut bbox = [f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        let mut xy = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        let mut z_bounds: Option<(f64, f64)> = None;
         for p in ring {
             let (Some(x), Some(y)) = (p.get(0).and_then(Value::as_f64), p.get(1).and_then(Value::as_f64)) else { continue };
-            let z = p.get(2).and_then(Value::as_f64).unwrap_or(0.0);
-            bbox = [bbox[0].min(x), bbox[1].min(y), bbox[2].min(z), bbox[3].max(x), bbox[4].max(y), bbox[5].max(z)];
+            xy = [xy[0].min(x), xy[1].min(y), xy[2].max(x), xy[3].max(y)];
+            if let Some(z) = p.get(2).and_then(Value::as_f64) {
+                z_bounds = Some(match z_bounds {
+                    Some((lo, hi)) => (lo.min(z), hi.max(z)),
+                    None => (z, z),
+                });
+            }
         }
-        if bbox[0].is_finite() {
-            return Ok(bbox);
+        if xy[0].is_finite() {
+            return Ok(TileBounds { xy, z: z_bounds });
         }
     }
     Err(Error::InvalidData(format!("{shown}: item {index} has no proj:bbox nor proj:geometry")))
@@ -694,14 +723,14 @@ fn value_type_of(kind: &str, size: usize) -> Option<ValueType> {
 }
 
 /// Whether a tile's box meets a filter's bounds and z range, in the tiles' CRS.
-fn tile_meets(bbox: &[f64; 6], filter: &PointFilter) -> bool {
+fn tile_meets(tile: &Tile, filter: &PointFilter) -> bool {
     if let Some([x0, y0, x1, y1]) = filter.bounds
-        && (bbox[0] > x1 || bbox[3] < x0 || bbox[1] > y1 || bbox[4] < y0)
+        && (tile.bounds.xy[0] > x1 || tile.bounds.xy[2] < x0 || tile.bounds.xy[1] > y1 || tile.bounds.xy[3] < y0)
     {
         return false;
     }
-    if let Some((z0, z1)) = filter.z_range
-        && (bbox[2] > z1 || bbox[5] < z0)
+    if let (Some((z0, z1)), Some((tz0, tz1))) = (filter.z_range, tile.bounds.z)
+        && (tz0 > z1 || tz1 < z0)
     {
         return false;
     }

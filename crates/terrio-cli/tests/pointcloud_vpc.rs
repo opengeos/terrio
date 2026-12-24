@@ -87,6 +87,33 @@ fn filter_merge_reads_a_vpc_and_a_tile() {
 }
 
 #[test]
+fn filter_range_preserves_tile_schema_and_info_stays_metadata_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cloud(10, 0.0);
+    c.dimensions.push(Dimension::new("scan_angle_rank", Values::I8(vec![12; 10])));
+    c.dimensions.push(Dimension::new("temperature", Values::U16(vec![300; 10])));
+    pointcloud::write_points(&c, dir.path().join("a.las").to_str().unwrap(), &Default::default()).unwrap();
+    pointcloud::build_vpc(&[dir.path().join("a.las").to_str().unwrap().to_string()], dir.path().join("index.vpc").to_str().unwrap())
+        .unwrap();
+
+    // `filter range` adopts the tile's actual dimensions before creating the output writer.
+    let out = run(dir.path(), &["filter", "range", "--limits", "Classification[2:2]", "index.vpc", "filtered.las"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let filtered = pointcloud::read_points(dir.path().join("filtered.las").to_str().unwrap(), &Default::default()).unwrap();
+    assert_eq!(filtered.len(), 10);
+    let temp = filtered.dim("temperature").expect("temperature");
+    assert!(matches!(temp.values, Values::U16(ref v) if v.len() == 10 && v.iter().all(|&x| x == 300)), "{temp:?}");
+
+    // `info --json` without `--stats` reads VPC metadata only without opening tiles.
+    std::fs::remove_file(dir.path().join("a.las")).unwrap();
+    let info = run(dir.path(), &["info", "--json", "index.vpc"]);
+    assert!(info.status.success(), "{}", String::from_utf8_lossy(&info.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&info.stdout).unwrap();
+    assert_eq!(v["driver"], "VPC");
+    assert_eq!(v["point_count"], 10);
+}
+
+#[test]
 fn restricted_mcp_confines_vpc_tile_hrefs_to_vpc_directory() {
     let dir = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();

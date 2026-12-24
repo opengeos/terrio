@@ -379,6 +379,58 @@ fn vpc_convert_preserves_extra_dimension_types() {
     assert!(matches!(temp.values, Values::U16(ref v) if v.len() == 10 && v.iter().all(|&x| x == 250)), "{temp:?}");
 }
 
+#[test]
+fn vpc_read_2d_proj_geometry_not_excluded_by_z_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = common::cloud(10, 1);
+    if let Values::F64(zs) = &mut c.dim_mut("z").unwrap().values {
+        zs.fill(150.0);
+    }
+    let a = write(&c, &dir.path().join("a.las"));
+    let vpc = dir.path().join("index.vpc");
+    pointcloud::build_vpc(&[a], vpc.to_str().unwrap()).unwrap();
+
+    // Strip proj:bbox and turn proj:geometry into a 2D polygon (no z coordinates).
+    let mut doc = read(vpc.to_str().unwrap());
+    let props = doc["features"][0]["properties"].as_object_mut().unwrap();
+    let b = props.remove("proj:bbox").unwrap();
+    let (x0, y0, x1, y1) = (b[0].as_f64().unwrap(), b[1].as_f64().unwrap(), b[3].as_f64().unwrap(), b[4].as_f64().unwrap());
+    props.insert("proj:geometry".into(), json!({ "type": "Polygon", "coordinates": [[[x0, y0], [x0, y1], [x1, y1], [x1, y0], [x0, y0]]] }));
+    std::fs::write(&vpc, serde_json::to_vec(&doc).unwrap()).unwrap();
+
+    let mut reader = pointcloud::open_points(vpc.to_str().unwrap()).unwrap();
+    assert!(reader.header().min.iter().all(|v| v.is_finite()) && reader.header().max.iter().all(|v| v.is_finite()));
+    let options = pointcloud::PointReadOptions {
+        filter: pointcloud::PointFilter { z_range: Some((100.0, 200.0)), ..Default::default() },
+        ..Default::default()
+    };
+    let read = reader.read(&options).unwrap();
+    assert_eq!(read.len(), 10);
+}
+
+#[test]
+fn vpc_read_refuses_tile_with_different_crs() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = write(&common::cloud(10, 1), &dir.path().join("a.las"));
+    let mut other = common::cloud(10, 2);
+    other.crs = terrio::crs::SpatialRef::from_epsg(32618).unwrap();
+    write(&other, &dir.path().join("b.las"));
+
+    let vpc = dir.path().join("index.vpc");
+    pointcloud::build_vpc(&[a], vpc.to_str().unwrap()).unwrap();
+    let mut doc = read(vpc.to_str().unwrap());
+    let mut second = doc["features"][0].clone();
+    second["id"] = json!("b");
+    second["assets"]["data"]["href"] = json!("./b.las");
+    doc["features"].as_array_mut().unwrap().push(second);
+    std::fs::write(&vpc, serde_json::to_vec(&doc).unwrap()).unwrap();
+
+    let error = pointcloud::open_points(vpc.to_str().unwrap()).unwrap().read(&Default::default()).unwrap_err();
+    assert!(matches!(error, terrio::Error::Crs(_)), "{error:?}");
+    let msg = error.to_string();
+    assert!(msg.contains("b.las") && msg.contains("CRS"), "{msg}");
+}
+
 #[cfg(unix)]
 #[test]
 fn vpc_resolves_symlinks_before_parent_components() {

@@ -1071,10 +1071,10 @@ pub fn run(a: Args) -> terrio::Result<()> {
             // Ranges look at one point at a time: read and write in chunks.
             let ranges = DimRange::parse_list(&limits)?;
             let mut reader = pointcloud::open_points(&io.input)?;
+            reader.start_chunks(&io.points.to_options()?, io.write.chunk_points)?;
             let mut template = reader.template()?;
             assign_srs(&io.a_srs, &mut template)?;
             let mut writer = PointWriter::create(&io.output, &template, &io.write.to_options(None)?)?;
-            reader.start_chunks(&io.points.to_options()?, io.write.chunk_points)?;
             while let Some(chunk) = reader.next_chunk()? {
                 writer.write(&filters::range(&chunk, &ranges)?)?;
             }
@@ -1188,10 +1188,10 @@ pub fn run(a: Args) -> terrio::Result<()> {
             // A condition looks at one point at a time: read and write in chunks.
             let condition = filters::expr::Condition::parse(&expression)?;
             let mut reader = pointcloud::open_points(&io.input)?;
+            reader.start_chunks(&io.points.to_options()?, io.write.chunk_points)?;
             let mut template = reader.template()?;
             assign_srs(&io.a_srs, &mut template)?;
             let mut writer = PointWriter::create(&io.output, &template, &io.write.to_options(None)?)?;
-            reader.start_chunks(&io.points.to_options()?, io.write.chunk_points)?;
             while let Some(chunk) = reader.next_chunk()? {
                 writer.write(&chunk.select(&condition.mask(&chunk)?))?;
             }

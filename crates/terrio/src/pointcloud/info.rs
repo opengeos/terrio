@@ -48,7 +48,8 @@ pub struct PointCloudInfo {
     pub global_encoding: u16,
     /// The project id.
     pub guid: String,
-    /// The dimensions.
+    /// The dimensions. For a VPC summarized without `statistics`, these come from the VPC's
+    /// `pc:schemas` metadata without opening any tiles.
     pub dimensions: Vec<DimensionInfo>,
     /// The variable-length records.
     pub vlrs: Vec<VlrInfo>,

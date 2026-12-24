@@ -1301,9 +1301,9 @@ pub fn append_points(dataset: &str, inputs: &[&str], options: &super::ConvertOpt
     let mut appender = EptAppender::open(dataset, &options.write)?;
     for input in inputs {
         let mut reader = super::open_points(input)?;
+        reader.start_chunks(&options.read, options.chunk_points)?;
         let (template, transformer) = super::source_template(&mut reader, options)?;
         appender.start_source(input, &template)?;
-        reader.start_chunks(&options.read, options.chunk_points)?;
         while let Some(mut chunk) = reader.next_chunk()? {
             if let Some(t) = &transformer {
                 chunk.transform_coords(t)?;
