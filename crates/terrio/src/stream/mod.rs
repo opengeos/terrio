@@ -145,7 +145,13 @@ trait FeatureSource: Send {
     /// Keeps the fields' columns for a GeoParquet writer to write as the source file stores them
     /// (see [`geoparquet::ParquetStream::store_columns`]); `None` when the source has none.
     #[cfg(feature = "parquet")]
-    fn store_columns(&mut self, _used: &[usize], _written: &[(usize, String)], _options: &ParquetOptions) -> Option<StoredColumns> {
+    fn store_columns(
+        &mut self,
+        _used: &[usize],
+        _written: &[(usize, String)],
+        _whole_structs: bool,
+        _options: &ParquetOptions,
+    ) -> Option<StoredColumns> {
         None
     }
 
@@ -235,8 +241,14 @@ impl FeatureSource for UrlSource {
     }
 
     #[cfg(feature = "parquet")]
-    fn store_columns(&mut self, used: &[usize], written: &[(usize, String)], options: &ParquetOptions) -> Option<StoredColumns> {
-        self.inner.store_columns(used, written, options)
+    fn store_columns(
+        &mut self,
+        used: &[usize],
+        written: &[(usize, String)],
+        whole_structs: bool,
+        options: &ParquetOptions,
+    ) -> Option<StoredColumns> {
+        self.inner.store_columns(used, written, whole_structs, options)
     }
 
     fn stored_bytes(&self) -> usize {
@@ -2455,9 +2467,14 @@ impl FeatureSource for ParquetSource {
         Ok(true)
     }
 
-    fn store_columns(&mut self, used: &[usize], written: &[(usize, String)], options: &ParquetOptions) -> Option<StoredColumns> {
-        // The members of a struct that were selected keep the names they were selected by.
-        self.stream.store_columns(used, written, self.keep.is_none(), options)
+    fn store_columns(
+        &mut self,
+        used: &[usize],
+        written: &[(usize, String)],
+        whole_structs: bool,
+        options: &ParquetOptions,
+    ) -> Option<StoredColumns> {
+        self.stream.store_columns(used, written, whole_structs, options)
     }
 
     fn stored_bytes(&self) -> usize {
@@ -2855,7 +2872,8 @@ fn store_columns(reader: &mut FeatureReader, translator: &Translator, options: &
     let schema = &reader.layer.schema;
     let used: Vec<usize> =
         expression.iter().flat_map(|e| e.fields()).filter_map(|name| crate::ops::sql::field_index(schema, name)).collect();
-    Ok(reader.source.store_columns(&used, &translator.source_fields(), &options.write.parquet))
+    // The members of a struct that were selected with `--select` keep the names they were selected by.
+    Ok(reader.source.store_columns(&used, &translator.source_fields(), options.translate.select.is_none(), &options.write.parquet))
 }
 
 /// Whether the writer of a driver needs a [`LayerProfile`] of the features of `layer` (its

@@ -1894,9 +1894,9 @@ geometry-column options to distinguish it from coordinate-like attributes.
   of each attribute column, as GDAL does: lists (such as embeddings, `fixed_size_list<float>[768]`)
   and maps, `Float32` and small integers, decimals, dictionaries, and timestamps with their unit
   and time zone. A struct column (`names` of Overture Maps, say) stays one column. Its members are
-  columns of their own (`names.primary`), each with its type, where `--select` names them, and
-  when the struct has the name of the geometry or covering column
-  written. The columns are written from the features instead, with the types terrio's vector model
+  columns of their own (`names.primary`), each with its type, when `--select` names them, or when
+  the struct's name would collide with the geometry, covering, or another output column. The columns
+  are written from the features instead, with the types terrio's vector model
   has (a list is JSON text, a `Float32` a `Float64`, a struct a column per member), with a range of
   features, with `--sql` or `SORT_BY_BBOX=YES`, by the operations that split features or add fields
   (`singlepart`, `vertices`, `is-valid`), by the commands that combine or cut features
