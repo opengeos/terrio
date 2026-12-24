@@ -25,12 +25,13 @@ const CSF_VERSION_2: u16 = 2;
 
 const PT_YDECT2B: u16 = 1;
 
-const VS_BOOLEAN: u16 = 0x00;
-const VS_NOMINAL: u16 = 0x01;
-const VS_ORDINAL: u16 = 0x02;
+// The value scales of CSF version 2, as in GDAL 3.13.3's `csftypes.h`.
+const VS_BOOLEAN: u16 = 0xE0;
+const VS_NOMINAL: u16 = 0xE2;
+const VS_ORDINAL: u16 = 0xF2;
 const VS_SCALAR: u16 = 0xEB;
-const VS_DIRECTION: u16 = 0xEE;
-const VS_LDD: u16 = 0xF2;
+const VS_DIRECTION: u16 = 0xFB;
+const VS_LDD: u16 = 0xF0;
 
 const CR_UINT1: u16 = 0x00;
 const CR_INT4: u16 = 0x26;
@@ -417,13 +418,15 @@ fn parse_value_scale(s: &str) -> RasterResult<u16> {
     }
 }
 
+/// The second code of a scale is one that terrio used to write, still read. It wrote `ldd` with the
+/// code of `ordinal`, which is read as such.
 fn value_scale_name(value_scale: u16) -> Option<&'static str> {
     match value_scale {
-        VS_BOOLEAN => Some("boolean"),
-        VS_NOMINAL => Some("nominal"),
-        VS_ORDINAL => Some("ordinal"),
+        VS_BOOLEAN | 0x00 => Some("boolean"),
+        VS_NOMINAL | 0x01 => Some("nominal"),
+        VS_ORDINAL | 0x02 => Some("ordinal"),
         VS_SCALAR => Some("scalar"),
-        VS_DIRECTION => Some("direction"),
+        VS_DIRECTION | 0xEE => Some("direction"),
         VS_LDD => Some("ldd"),
         _ => None,
     }
@@ -537,6 +540,27 @@ mod tests {
         assert_eq!(r2.data_type, DataType::U8);
         assert_eq!(r2.get(0, 0, 0), 1.0);
         assert!(r2.is_nodata(r2.get(0, 0, 2)));
+    }
+
+    #[test]
+    fn the_value_scale_codes_are_those_of_csf() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.map");
+        let path = path.to_str().unwrap();
+        for (data_type, scale, code) in [
+            (DataType::U8, "boolean", 0xE0),
+            (DataType::I32, "nominal", 0xE2),
+            (DataType::I32, "ordinal", 0xF2),
+            (DataType::F32, "scalar", 0xEB),
+            (DataType::F32, "direction", 0xFB),
+            (DataType::U8, "ldd", 0xF0),
+        ] {
+            let metadata = vec![("pcraster_valuescale".into(), scale.into())];
+            let cfg = RasterConfig { cols: 1, rows: 1, cell_size: 1.0, data_type, metadata, ..Default::default() };
+            write(&Raster::from_data(cfg, vec![1.0]).unwrap(), path).unwrap();
+            assert_eq!(std::fs::read(path).unwrap()[64..66], [code, 0], "{scale}");
+            assert_eq!(metadata_lookup(&read(path).unwrap(), "pcraster_valuescale"), Some(scale));
+        }
     }
 
     /// References: the PCRaster driver of GDAL 3.13.3, but for the types and scales of

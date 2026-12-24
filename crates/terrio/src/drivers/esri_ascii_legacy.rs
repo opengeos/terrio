@@ -274,8 +274,8 @@ pub(crate) fn read_prj_sidecar(source: &str) -> Option<String> {
     read_bounded_text(Path::new(&prj_path), MAX_PRJ_BYTES)
 }
 
-/// Write a `.prj` sidecar next to `path`: `raster.crs.wkt`, or without one the text of a `.prj` that
-/// is not WKT, which the reader keeps in `metadata_key`.
+/// Write a `.prj` sidecar next to `path`: `raster.crs.wkt`, or without one the text of the `.prj` the
+/// raster was read with, which the reader keeps in `metadata_key` (it may not be WKT).
 pub(crate) fn write_prj_sidecar(raster: &Raster, path: &str, metadata_key: &str) -> RasterResult<()> {
     let kept = || raster.metadata.iter().find(|(k, _)| k.eq_ignore_ascii_case(metadata_key)).map(|(_, v)| v.as_str());
     let prj_text = raster.crs.wkt.as_deref().or_else(kept);
