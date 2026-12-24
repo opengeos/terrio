@@ -106,3 +106,28 @@ def test_the_row_groups_away_from_the_area_are_not_read(folder, tmp_path):
     for columns in (None, ["i"]):
         read = tpg.read_dataframe(path, bbox=(0.1, 0.1, 2.1, 1.1), columns=columns)
         assert list(read["i"]) == [0, 1, 2, 20, 21, 22]
+
+
+@pytest.mark.parametrize("extension", ["parquet", "gpkg"])
+def test_nullable_integer_dtype_depends_on_area(tmp_path, extension):
+    """As pyogrio, a nullable integer column is integer when no null falls in the read area."""
+    features = [
+        {
+            "type": "Feature",
+            "properties": {"v": None if i == 0 else i},
+            "geometry": {"type": "Point", "coordinates": [i * 10.0, 0.0]},
+        }
+        for i in range(4)
+    ]
+    src = tmp_path / "nullable.geojson"
+    src.write_text(json.dumps({"type": "FeatureCollection", "features": features}))
+    path = tmp_path / f"nullable.{extension}"
+    terrio.convert(str(src), str(path))
+
+    with_null = tpg.read_dataframe(path, bbox=(-1.0, -1.0, 11.0, 1.0))
+    assert str(with_null["v"].dtype) == "float64"
+    assert with_null["v"].isna().tolist() == [True, False]
+
+    without_null = tpg.read_dataframe(path, bbox=(19.0, -1.0, 31.0, 1.0))
+    assert str(without_null["v"].dtype) in {"int32", "int64"}
+    assert without_null["v"].tolist() == [2, 3]
