@@ -2012,17 +2012,24 @@ impl LazyRaster {
     /// Assigns `srs` as the raster's CRS without reprojecting, as `gdal_translate -of VRT -a_srs`
     /// does (reference: GDAL 3.13.3). An unknown CRS removes it. Pixels are not read. Windows,
     /// overviews, [`LazyRaster::header`], [`LazyRaster::shared`] handles and writes report the
-    /// assigned CRS; the source file is unchanged.
+    /// assigned CRS; the source file is unchanged. Items that hold the text of a source's `.prj`
+    /// (`pcraster_prj_text`, `grass_ascii_prj_text` and the like) are dropped: it is no longer the CRS.
     pub fn assign_crs(&mut self, srs: &SpatialRef) {
         let known = !srs.is_unknown();
         let info = if known { srs.to_crs_info() } else { crate::raster::CrsInfo::default() };
+        let drop_text = |items: &mut Vec<(String, String)>| items.retain(|(k, _)| !k.ends_with("_prj_text"));
         match &mut self.inner {
             Inner::Tiff(t) => {
                 let tags = Arc::make_mut(&mut t.tags);
                 tags.epsg = info.epsg;
                 tags.crs = known.then_some(info);
+                drop_text(&mut tags.metadata);
             }
-            Inner::Memory(ds) | Inner::Source(ds, _) => Arc::make_mut(ds).raster.crs = info,
+            Inner::Memory(ds) | Inner::Source(ds, _) => {
+                let raster = &mut Arc::make_mut(ds).raster;
+                raster.crs = info;
+                drop_text(&mut raster.metadata);
+            }
         }
     }
 
