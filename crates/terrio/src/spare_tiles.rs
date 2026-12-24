@@ -6,7 +6,7 @@
 //! another. A program that does so gets the buffers back: [`SpareTiles`] holds them between two files, for
 //! [`KEEP`] at most, and only once a file closed was followed within that time by one that decodes tiles of
 //! the same type and size. Together with the chunks in the block cache, they take no more than it may
-//! hold.
+//! hold. Not beside the tiles of another open file: programs that read several at once would hold more.
 //!
 //! A read that keeps no tile, of a whole image, hands the tiles it has copied to its next ones the same way
 //! ([`SpareTiles::reuse`]), a few at a time, and drops them at its end.

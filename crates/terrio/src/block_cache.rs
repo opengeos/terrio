@@ -922,10 +922,11 @@ pub(crate) fn take_handle(handle: u64) -> Vec<Arc<CachedChunk>> {
     evicted
 }
 
-/// The bytes that the cache could still take.
+/// The bytes that the cache could still take, and whether it holds any.
 #[cfg(not(target_family = "wasm"))]
-pub(crate) fn room() -> u64 {
-    max_bytes().saturating_sub(cache().bytes)
+pub(crate) fn room() -> (u64, bool) {
+    let held = cache().bytes;
+    (max_bytes().saturating_sub(held), held > 0)
 }
 
 /// How long a reader waits at most for the chunks another reader is decoding ([`wait_decoded`])

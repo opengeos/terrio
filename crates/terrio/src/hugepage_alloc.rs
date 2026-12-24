@@ -54,11 +54,36 @@ fn advise(_p: *mut u8, _size: usize) {}
 #[cfg(target_os = "linux")]
 const MIN_POPULATED: usize = 256 << 10;
 
+thread_local! {
+    /// Whether [`populate`] asks for pages on this thread.
+    static POPULATES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, [`populate`] asks for pages on this thread: for a read that this thread does alone. The
+/// threads of a read of several tiles would wait for one another in the kernel, and fault in the pages of
+/// the output that they share out sooner than one of them gets them all.
+pub(crate) struct Populating(bool);
+
+impl Populating {
+    pub(crate) fn new() -> Self {
+        Self(POPULATES.replace(true))
+    }
+}
+
+impl Drop for Populating {
+    fn drop(&mut self) {
+        POPULATES.set(self.0);
+    }
+}
+
 /// Asks for the pages of `buffer`'s capacity at once (`madvise(MADV_POPULATE_WRITE)`), for one that is
-/// about to be written whole: a page fault for each 4 KiB takes about twice as long, 0.16 ms rather than
-/// 0.09 ms for 768 KiB. Not one of [`MIN_SIZE`] or more, which has huge pages.
+/// about to be written whole, within a [`Populating`]: a page fault for each 4 KiB takes about twice as
+/// long, 0.16 ms rather than 0.09 ms for 768 KiB. Not one of [`MIN_SIZE`] or more, which has huge pages.
 #[cfg(target_os = "linux")]
 pub(crate) fn populate<T>(buffer: &mut Vec<T>) {
+    if !POPULATES.get() {
+        return;
+    }
     let size = buffer.capacity().saturating_mul(size_of::<T>());
     if !(MIN_POPULATED..MIN_SIZE).contains(&size) {
         return;
@@ -158,6 +183,9 @@ mod tests {
     /// The pages of a buffer are there before it is written, and what it holds is kept.
     #[test]
     fn a_populated_buffer_keeps_its_contents() {
+        let _populating = Populating::new();
+        drop(Populating::new());
+        assert!(POPULATES.get(), "the outer one still lives");
         for size in [0, 1, MIN_POPULATED - 1, MIN_POPULATED, (1 << 20) + 5, MIN_SIZE] {
             let mut buffer: Vec<u8> = Vec::with_capacity(size);
             buffer.extend((0..size / 2).map(|i| (i % 251) as u8));

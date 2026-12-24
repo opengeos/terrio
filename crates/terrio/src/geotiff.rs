@@ -2304,13 +2304,13 @@ pub(crate) fn release_tiles(chunks: Vec<std::sync::Arc<crate::block_cache::Cache
     }
     // Those that no read holds any longer.
     let mut tiles: Vec<_> = chunks.into_iter().filter_map(std::sync::Arc::into_inner).map(|chunk| chunk.samples).collect();
-    let room = crate::block_cache::room();
+    let (room, others_cached) = crate::block_cache::room();
     {
         let mut state = DECODE_POOL.lock();
         state.renew(crate::par::fork_generation());
-        // Held only while a worker is there to drop them, and not while another file is read, beside whose
-        // tiles they would take memory: that one does not wait for them.
-        let hold = state.watching > 0 && ACTIVE_DECODE_READERS.load(std::sync::atomic::Ordering::Relaxed) == 0;
+        // Held only while a worker is there to drop them, and for files read one after another: not beside
+        // the tiles of another file, cached or being decoded, to whose memory they would add.
+        let hold = state.watching > 0 && !others_cached && ACTIVE_DECODE_READERS.load(std::sync::atomic::Ordering::Relaxed) == 0;
         state.spares.release(&mut tiles, room, hold, std::time::Instant::now());
     }
     drop(tiles);

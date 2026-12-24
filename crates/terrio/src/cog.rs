@@ -5450,6 +5450,8 @@ impl TiffRaster {
             }
             t.push((x0, y0, map));
         }
+        // One tile, which this thread decodes: it writes all of its buffers.
+        let _populating = (wanted.len() == 1 && !sparse).then(crate::hugepage_alloc::Populating::new);
         if !sparse {
             crate::pixel::with_data!(&mut out, values => crate::hugepage_alloc::populate(values));
         }
