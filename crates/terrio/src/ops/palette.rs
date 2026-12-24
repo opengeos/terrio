@@ -380,6 +380,7 @@ pub fn rgb_to_palette(source: &RasterDataset, options: &PaletteOptions) -> Resul
     // An all-invalid input retains the reserved nodata entry, matching GDAL.
     let pixels = map_pixels(&rgb, &valid, source.raster.cols, &table, options, nodata, nd.map(|v| v as u8));
     let mut out = super::derived(source, RasterData::U8(pixels), 1)?;
+    super::pixel::clear_packing(&mut out);
     out.color_table = table;
     out.has_nodata = nodata.is_some();
     out.band_nodata = vec![nodata.map(f64::from)];
@@ -418,6 +419,7 @@ pub fn palette_to_rgb(source: &RasterDataset, alpha: bool) -> Result<RasterDatas
         }
     }
     let mut out = super::derived(source, RasterData::U8(data), bands)?;
+    super::pixel::clear_packing(&mut out);
     out.band_metadata = ["Red", "Green", "Blue", "Alpha"]
         .iter()
         .take(bands)
@@ -823,5 +825,30 @@ mod tests {
         assert_eq!(median_cut(&rgb, &[true; 3], 256, 8), [[250, 1, 2, 255], [4, 5, 6, 255]]);
         assert_eq!(nearest([10, 0, 0], &[[0, 0, 0, 255], [20, 0, 0, 255]], None), 0);
         assert_eq!(nearest([10, 0, 0], &[[0, 0, 0, 255], [20, 0, 0, 255]], Some(0)), 1);
+    }
+
+    #[test]
+    fn palette_conversions_drop_internal_packing_items() {
+        let mut indexed = super::super::build_raster_data(
+            super::super::Grid { width: 2, height: 1, geo_transform: [0., 1., 0., 1., 0., -1.] },
+            RasterData::U8(vec![0, 1]),
+            1,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
+        indexed.color_table = vec![[10, 20, 30, 255], [40, 50, 60, 255]];
+        indexed.raster.metadata = vec![
+            ("SENSOR".into(), "ETM".into()),
+            (format!("{}BAND_1_SCALE", crate::info::INTERNAL), "2".into()),
+            (format!("{}BAND_1_OFFSET", crate::info::INTERNAL), "5".into()),
+        ];
+        let mut rgb = palette_to_rgb(&indexed, false).unwrap();
+        assert_eq!(crate::ops::pixel::band_scale_offset(&rgb, 1), (1.0, 0.0));
+        assert!(rgb.raster.metadata.contains(&("SENSOR".into(), "ETM".into())));
+        rgb.raster.metadata.push((format!("{}BAND_1_SCALE", crate::info::INTERNAL), "3".into()));
+        let back = rgb_to_palette(&rgb, &PaletteOptions::default()).unwrap();
+        assert_eq!(crate::ops::pixel::band_scale_offset(&back, 1), (1.0, 0.0));
+        assert!(back.raster.metadata.contains(&("SENSOR".into(), "ETM".into())));
     }
 }

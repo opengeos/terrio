@@ -1217,12 +1217,13 @@ mod tests {
         assert_eq!(resized.read().unwrap().raster.data.to_f64_vec(), expected.raster.data.to_f64_vec());
         assert!(resized.has_mask());
     }
+
     /// Reference: `gdal raster pipeline` 3.13.3, but GDAL keeps the dataset's `STATISTICS_*` in every
     /// step. The text of a source's `.prj` is terrio's own item.
     #[test]
     fn steps_that_hold_a_raster_in_memory_keep_the_dataset_items() {
         let dir = tempfile::tempdir().unwrap();
-        let path = |name: &str| dir.path().join(name).to_str().unwrap().replace('\\', "/");
+        let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
         let grid = crate::ops::Grid { width: 8, height: 8, geo_transform: [500000., 30., 0., 4500000., 0., -30.] };
         let crs = crate::crs::SpatialRef::parse("EPSG:32613").unwrap();
         let mut ds = crate::ops::build_raster_data(grid, crate::raster::RasterData::U8(vec![1; 64]), 1, None, &crs).unwrap();
@@ -1230,18 +1231,44 @@ mod tests {
         ds.raster.metadata = items.map(|(k, v)| (k.into(), v.into())).to_vec();
         crate::write_raster_dataset(&ds, &path("in.tif"), &Default::default()).unwrap();
         for (step, expected) in [
-            ("resize --size 4,4", vec!["SENSOR", "pcraster_prj_text"]),
-            ("reproject -d EPSG:4326", vec!["SENSOR"]),
-            ("set-type --ot Float32", vec!["SENSOR", "pcraster_prj_text"]),
-            ("materialize", vec!["SENSOR", "STATISTICS_MEAN", "pcraster_prj_text"]),
+            (&["resize", "--size", "4,4"][..], vec!["SENSOR", "pcraster_prj_text"]),
+            (&["reproject", "-d", "EPSG:4326"][..], vec!["SENSOR"]),
+            (&["set-type", "--ot", "Float32"][..], vec!["SENSOR", "pcraster_prj_text"]),
+            (&["materialize"][..], vec!["SENSOR", "STATISTICS_MEAN", "pcraster_prj_text"]),
         ] {
-            let text = format!("read {} ! {step} ! write --overwrite {}", path("in.tif"), path("out.tif"));
-            Pipeline::parse(&text).unwrap().run().unwrap().write_outputs().unwrap();
+            let mut tokens: Vec<String> = vec!["read".into(), path("in.tif"), "!".into()];
+            tokens.extend(step.iter().map(|s| (*s).into()));
+            tokens.extend(["!".into(), "write".into(), "--overwrite".into(), path("out.tif")]);
+            Pipeline::from_tokens(&tokens).unwrap().run().unwrap().write_outputs().unwrap();
             let items = crate::open_raster(&path("out.tif")).unwrap().raster.metadata;
             let mut keys: Vec<_> = items.iter().map(|(k, _)| k.as_str()).filter(|k| *k != "AREA_OR_POINT").collect();
             keys.sort_unstable();
-            assert_eq!(keys, expected, "{step}");
+            assert_eq!(keys, expected, "{step:?}");
         }
+    }
+
+    #[test]
+    fn selecting_bands_remaps_internal_packing_items() {
+        let grid = crate::ops::Grid { width: 2, height: 2, geo_transform: [0., 1., 0., 2., 0., -1.] };
+        let mut ds = crate::ops::build_raster_data(grid, crate::raster::RasterData::U8(vec![1; 8]), 2, None, &Default::default()).unwrap();
+        ds.raster.metadata = vec![
+            (format!("{}BAND_1_SCALE", crate::info::INTERNAL), "2".into()),
+            (format!("{}BAND_2_OFFSET", crate::info::INTERNAL), "5".into()),
+        ];
+        let run = |bands: &str| {
+            let tokens: Vec<String> = ["read", "src", "!", "materialize", "!", "select", bands].into_iter().map(String::from).collect();
+            let result = Pipeline::from_tokens(&tokens)
+                .unwrap()
+                .evaluate_with(|_| Ok(PipelineData::Raster(LazyRaster::from(ds.clone())).into()))
+                .unwrap();
+            let Dataset::Raster(out) = result.data.unwrap().into_dataset().unwrap() else { panic!("raster") };
+            out
+        };
+        let band2 = run("2");
+        assert_eq!(crate::ops::pixel::band_scale_offset(&band2, 1), (1.0, 5.0));
+        let swapped = run("2,1");
+        assert_eq!(crate::ops::pixel::band_scale_offset(&swapped, 1), (1.0, 5.0));
+        assert_eq!(crate::ops::pixel::band_scale_offset(&swapped, 2), (2.0, 0.0));
     }
     #[test]
     fn crop_and_band_selection_only_read_requested_source_window() {
