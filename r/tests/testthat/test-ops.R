@@ -996,23 +996,26 @@ test_that("tr_dem() without dst streams lazy multi-band GeoTIFFs by strip and ma
 test_that("`$` accesses vector attribute columns and raster bands, and matrix attrs are rejected", {
   v <- tr_vector(
     c("POINT (1 1)", "POINT (3 3)"),
-    attrs = data.frame(id = c(10L, 20L), label = c("a", "b"), stringsAsFactors = FALSE),
+    attrs = data.frame(id = c(10L, 20L), label = c("a", "b"), handle = c("h1", "h2"), stringsAsFactors = FALSE),
     crs = "EPSG:3857"
   )
   expect_identical(v$id, c(10L, 20L))
   expect_identical(v$label, c("a", "b"))
+  expect_identical(v$handle, c("h1", "h2"))
+  expect_null(v$i)
   expect_null(v$does_not_exist)
 
   r <- tr_raster(
     array(as.double(1:8), dim = c(2L, 2L, 2L)),
     ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4),
     crs = "EPSG:3857",
-    names = c("red", "nir")
+    names = c("red", "path")
   )
-  nir <- r$nir
-  expect_s3_class(nir, "terrio_rast")
-  expect_identical(names(nir), "nir")
-  expect_equal(as.numeric(tr_read(nir)), c(5, 6, 7, 8))
+  p_band <- r$path
+  expect_s3_class(p_band, "terrio_rast")
+  expect_identical(names(p_band), "path")
+  expect_equal(as.numeric(tr_read(p_band)), c(5, 6, 7, 8))
+  expect_null(r$re)
   expect_null(r$missing_band)
 
   poly <- tr_vector("POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0))", crs = "EPSG:3857")
@@ -1027,11 +1030,36 @@ test_that("`$` accesses vector attribute columns and raster bands, and matrix at
   )
 })
 
+test_that("tr_assign_crs() preserves per-layer CRS overrides across layers and readRDS()", {
+  kml <- tempfile(fileext = ".kml")
+  rds <- tempfile(fileext = ".rds")
+  on.exit(unlink(c(kml, rds)), add = TRUE)
+  writeLines(c(
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<kml xmlns="http://www.opengis.net/kml/2.2"><Document>',
+    '<Folder><name>layer_a</name><Placemark><name>a</name><Point><coordinates>0,0</coordinates></Point></Placemark></Folder>',
+    '<Folder><name>layer_b</name><Placemark><name>b</name><Point><coordinates>1,1</coordinates></Point></Placemark></Folder>',
+    '</Document></kml>'
+  ), kml)
+
+  v <- tr_vector(kml)
+  v <- tr_assign_crs(v, "EPSG:32615")
+  vb <- tr_vector(v, layer = "layer_b")
+  vb <- tr_assign_crs(vb, "EPSG:32616")
+
+  saveRDS(vb, rds)
+  vb_back <- readRDS(rds)
+  expect_identical(tr_crs(vb_back)$epsg, 32616L)
+  expect_identical(tr_crs(tr_vector(vb_back, layer = "layer_a"))$epsg, 32615L)
+})
+
 test_that("every function taking `ext` rejects unnamed numeric and inverted extents", {
-  unnamed <- c(0, 0, 2, 2)
-  wrong_names <- c(a = 0, b = 0, c = 2, d = 2)
-  inverted_x <- c(xmin = 2, ymin = 0, xmax = 0, ymax = 2)
-  inverted_y <- c(xmin = 0, ymin = 2, xmax = 2, ymax = 0)
+  cases <- list(
+    list(ext = c(0, 0, 2, 2), pattern = "Numeric extents must be named"),
+    list(ext = c(a = 0, b = 0, c = 2, d = 2), pattern = "Numeric extents must be named"),
+    list(ext = c(xmin = 2, ymin = 0, xmax = 0, ymax = 2), pattern = "Invalid extent"),
+    list(ext = c(xmin = 0, ymin = 2, xmax = 2, ymax = 0), pattern = "Invalid extent")
+  )
 
   r <- tr_raster(matrix(1:4, 2, 2), ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4), crs = "EPSG:3857")
   v <- tr_vector("POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))", crs = "EPSG:3857")
@@ -1040,13 +1068,13 @@ test_that("every function taking `ext` rejects unnamed numeric and inverted exte
   tr_write(v, fgb)
   raw_fgb <- readBin(fgb, "raw", file.info(fgb)$size)
 
-  for (bad in list(unnamed, wrong_names, inverted_x, inverted_y)) {
-    expect_error(tr_raster(matrix(1:4, 2, 2), ext = bad))
-    expect_error(tr_rasterize(v, burn = 1, res = 1, ext = bad))
-    expect_error(tr_warp(r, dst_crs = "EPSG:3857", res = 1, ext = bad))
-    expect_error(tr_clip(r, bad))
-    expect_error(tr_vector(fgb, ext = bad))
-    expect_error(tr_vector(raw_fgb, name = "mem.fgb", ext = bad))
-    expect_error(tr_bounds(bad))
+  for (tc in cases) {
+    expect_error(tr_raster(matrix(1:4, 2, 2), ext = tc$ext), tc$pattern)
+    expect_error(tr_rasterize(v, burn = 1, res = 1, ext = tc$ext), tc$pattern)
+    expect_error(tr_warp(r, dst_crs = "EPSG:3857", res = 1, ext = tc$ext), tc$pattern)
+    expect_error(tr_clip(r, tc$ext), tc$pattern)
+    expect_error(tr_vector(fgb, ext = tc$ext), tc$pattern)
+    expect_error(tr_vector(raw_fgb, name = "mem.fgb", ext = tc$ext), tc$pattern)
+    expect_error(tr_bounds(tc$ext), tc$pattern)
   }
 })

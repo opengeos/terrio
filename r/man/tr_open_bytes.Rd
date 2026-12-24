@@ -2,7 +2,7 @@
 % Please edit documentation in R/bytes.R
 \name{tr_open_bytes}
 \alias{tr_open_bytes}
-\title{Open a Raster or Vector Dataset from Raw Bytes (\verb{terrio::memory::open_bytes})}
+\title{Open a Raster or Vector Dataset from Raw Bytes (\code{terrio::memory::open_bytes})}
 \usage{
 tr_open_bytes(data, filename, lazy = FALSE)
 }

@@ -127,12 +127,12 @@ test_that("nanoarrow C Data Stream bridge preserves GeoArrow extension metadata 
 
   s_active <- tr_to_arrow(v, format = "stream")
   expect_error(
-    terrio:::tr_vect_to_arrow_stream_impl(v[["handle"]], s_active, "wkb", "separated", "geometry", ""),
+    terrio:::tr_vect_to_arrow_stream_impl(terrio:::.env_field(v, "handle"), s_active, "wkb", "separated", "geometry", ""),
     "still active"
   )
   expect_identical(dim(tr_from_arrow(s_active)), c(2L, 2L))
   expect_false(nanoarrow::nanoarrow_pointer_is_valid(s_active))
-  terrio:::tr_vect_to_arrow_stream_impl(v[["handle"]], s_active, "wkb", "separated", "geometry", "")
+  terrio:::tr_vect_to_arrow_stream_impl(terrio:::.env_field(v, "handle"), s_active, "wkb", "separated", "geometry", "")
   expect_true(nanoarrow::nanoarrow_pointer_is_valid(s_active))
   expect_identical(dim(tr_from_arrow(s_active)), c(2L, 2L))
 
@@ -224,5 +224,5 @@ test_that("Arrow and GeoParquet preserve +/-Inf floats, fid_column, empty/NA geo
   expect_identical(df_root_null$a[2L], 9L)
   expect_identical(df_root_null$b[2L], 9L)
   expect_identical(df_root_null$geometry[2L], "POINT (2 3)")
-  expect_identical(v_root_null[["handle"]]$geom_type(), "Point")
+  expect_identical(terrio:::.env_field(v_root_null, "handle")$geom_type(), "Point")
 })

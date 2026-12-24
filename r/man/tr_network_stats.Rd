@@ -32,23 +32,19 @@ tr_clear_path_specific_options(prefix = NULL)
 }
 \value{
 \itemize{
-\item \code{tr_network_stats()}: Named list with \code{request_count}, \code{received_bytes},
-\code{sent_bytes}, \code{hosts}, and \code{files}.
-\item \code{tr_get_path_specific_option()}: Character string or \code{NA_character_}.
-\item \code{tr_reset_network_stats()}, \code{tr_clear_http_cache()},
-\code{tr_set_path_specific_option()}, \code{tr_clear_path_specific_options()}:
-\code{NULL} invisibly.
+  \item \code{tr_network_stats()}: Named list with \code{request_count}, \code{received_bytes}, \code{sent_bytes}, \code{hosts}, and \code{files}.
+  \item \code{tr_get_path_specific_option()}: Character string or \code{NA_character_}.
+  \item \code{tr_reset_network_stats()}, \code{tr_clear_http_cache()}, \code{tr_set_path_specific_option()}, \code{tr_clear_path_specific_options()}: \code{NULL} invisibly.
 }
 }
 \description{
 Inspects and resets process-wide HTTP range-request statistics, clears the
-\verb{/vsicurl/} HTTP cache, and manages prefix-scoped HTTP options (such as
+\code{/vsicurl/} HTTP cache, and manages prefix-scoped HTTP options (such as
 \code{GDAL_HTTP_HEADERS}), matching Python's \code{network_stats()},
 \code{reset_network_stats()}, \code{clear_http_cache()}, and
-\code{set_path_specific_option()}. \code{GDAL_HTTP_HEADERS} bound via
-\code{tr_set_path_specific_option()} is resolved against the initial request URL
-or \verb{/vsi*} name, retained across same-origin redirects, and stripped on
-cross-origin redirects.
+\code{set_path_specific_option()}. \code{GDAL_HTTP_HEADERS} bound via \code{tr_set_path_specific_option()} is
+resolved against the initial request URL or \code{/vsi*} name, retained across
+same-origin redirects, and stripped on cross-origin redirects.
 }
 \examples{
 tr_reset_network_stats()

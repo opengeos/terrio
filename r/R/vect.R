@@ -134,7 +134,7 @@
   h <- .vect_handle(x)
   h_new <- h$with_crs(crs_str)
   lyr <- h$active_layer_name()
-  ov <- x$crs_overrides %||% list()
+  ov <- .env_field(x, "crs_overrides") %||% list()
   # Replace by position, not `ov[[lyr]] <-`, which cannot address a layer named "".
   ov <- c(ov[!(names(ov) %in% lyr)], structure(list(crs_str), names = lyr))
   .clone_terrio_vect_meta(x, h_new, crs_overrides = ov)
