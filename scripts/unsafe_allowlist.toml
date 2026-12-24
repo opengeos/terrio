@@ -113,9 +113,9 @@ origin = "added"
 reason = "Arrow C data import for WKB arrays: named live PyCapsules retain the borrowed schema; FFI_ArrowArray::from_raw moves the array out and leaves a released value, transferring its release callback once to Arrow's owned ArrayData"
 
 [files."crates/terrio/src/hugepage_alloc.rs"]
-count = 11
+count = 13
 origin = "added"
-reason = "HugePageAllocator, the global allocator of the Python extension and the terrio command: forwards every call to System, and madvise(MADV_HUGEPAGE) on whole pages (sysconf's page size) of large allocations, as NumPy does"
+reason = "HugePageAllocator, the global allocator of the Python extension and the terrio command: forwards every call to System, and madvise(MADV_HUGEPAGE) on whole pages (sysconf's page size) of large allocations, as NumPy does; populate: madvise(MADV_POPULATE_WRITE) on the whole pages of a vector's own allocation"
 
 [files."crates/terrio/src/ops/window.rs"]
 count = 1

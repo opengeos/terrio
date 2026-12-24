@@ -5438,8 +5438,10 @@ impl TiffRaster {
         // GDAL's count of a read's blocks: those of the window, in each plane read; a chunk listed
         // twice (a band asked twice) counts once.
         let blocks_beyond_one = chunks.first().is_some_and(|f| chunks.iter().any(|c| c.0 != f.0));
+        let mut sparse = false;
         for (idx, x0, y0, map) in chunks {
             if tables.counts.get(idx).copied().unwrap_or(0) == 0 {
+                sparse = true;
                 continue;
             }
             let t = targets.entry(idx as u32).or_default();
@@ -5447,6 +5449,9 @@ impl TiffRaster {
                 wanted.push(idx as u32);
             }
             t.push((x0, y0, map));
+        }
+        if !sparse {
+            crate::pixel::with_data!(&mut out, values => crate::hugepage_alloc::populate(values));
         }
         // Chunks decoded by earlier reads are placed from the cache; only the others are fetched
         // and decoded.

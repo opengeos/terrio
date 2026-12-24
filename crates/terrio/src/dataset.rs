@@ -3554,6 +3554,7 @@ pub(crate) mod fallible {
     pub(crate) fn filled_now<T: Clone>(len: usize, value: T, what: &str) -> std::io::Result<Vec<T>> {
         let mut v = Vec::new();
         reserve(&mut v, len, what)?;
+        crate::hugepage_alloc::populate(&mut v);
         v.resize(len, value);
         Ok(v)
     }

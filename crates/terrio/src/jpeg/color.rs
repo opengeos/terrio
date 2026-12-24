@@ -29,7 +29,10 @@ pub(super) fn output(width: usize, height: usize, comps: &[Component], color: Co
     let resource = |e: std::io::Error| DecodeError::Resource(e.to_string());
     let len = fallible::len(&[width, height, n], "a JPEG image").map_err(resource)?;
     data.clear();
-    fallible::reserve(&mut data, len, "a JPEG image").map_err(resource)?;
+    if data.capacity() < len {
+        fallible::reserve(&mut data, len, "a JPEG image").map_err(resource)?;
+        crate::hugepage_alloc::populate(&mut data);
+    }
     // A row of each component at the image's width, when it is not one of its plane's rows.
     let mut bufs: Vec<Vec<u8>> = comps.iter().map(|_| zeroed(&[width], "a JPEG component")).collect::<Result<_>>()?;
     let mut scratch = Vec::new();

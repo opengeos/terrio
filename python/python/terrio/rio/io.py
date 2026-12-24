@@ -1770,10 +1770,10 @@ class DatasetReader(DatasetBase):
             from terrio.rio.rpc import RPC
 
             self._rpcs = RPC.from_tiff_tag(structure.rpc_tag)
-        elif not _is_remote(self._path) and os.path.isfile(self._path):
+        elif _sidecars_allowed(self._path) and os.path.isfile(self._path):
             stem = os.path.splitext(self._path)[0]
             for side in (stem + "_rpc.txt", stem + "_RPC.TXT", stem + ".RPB", stem + ".rpb"):
-                if not (_sidecars_allowed(self._path) and os.path.isfile(side)):
+                if not os.path.isfile(side):
                     continue
                 from terrio.rio.rpc import RPC, read_rpc_file
 

@@ -73,6 +73,7 @@ pub(super) fn decode_frame(data: &[u8], color: Color) -> Result<(usize, usize, V
                     c.w = (width * c.h).div_ceil(hmax);
                     c.hgt = (height * c.v).div_ceil(vmax);
                     c.plane = zeroed(&[c.bw * 8, c.bh * 8], "a JPEG component")?;
+                    crate::hugepage_alloc::populate(&mut c.plane);
                 }
                 frame = Some((width, height, metas, comps));
             }
