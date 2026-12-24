@@ -1460,9 +1460,28 @@ impl MemberReader {
                 return Err(Error::Unsupported(format!("zip: '{}' is a symbolic link", e.name)));
             }
             let normalized = e.name.replace('\\', "/");
-            let enclosed = !normalized.contains('\0')
-                && !normalized.starts_with('/')
-                && Path::new(&normalized).components().all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir));
+            let enclosed = !normalized.contains('\0') && !normalized.starts_with('/') && {
+                let mut depth = 0usize;
+                let mut ok = true;
+                for c in Path::new(&normalized).components() {
+                    match c {
+                        std::path::Component::Normal(_) => depth += 1,
+                        std::path::Component::CurDir => {}
+                        std::path::Component::ParentDir => match depth.checked_sub(1) {
+                            Some(next) => depth = next,
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        },
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                ok
+            };
             if !enclosed {
                 return Err(Error::InvalidData(format!("not a valid zip archive: '{}' is not a relative path within the archive", e.name)));
             }

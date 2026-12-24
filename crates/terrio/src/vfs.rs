@@ -1258,7 +1258,8 @@ fn select_entries(names: &[String], inner: &str) -> Option<Vec<usize>> {
     if let Some(i) = names.iter().position(|n| n == inner) {
         let (dir, file) = split(inner);
         let stem = Path::new(&file).file_stem().and_then(|s| s.to_str()).unwrap_or(&file).to_string();
-        let sidecar = |(d, f): (String, String)| d == dir && (f == stem || f.starts_with(&format!("{stem}.")));
+        let sidecar =
+            |(d, f): (String, String)| d == dir && (f == stem || f.starts_with(&format!("{stem}.")) || f == format!("{stem}_rpc.txt"));
         let siblings = names.iter().enumerate().filter(|&(j, n)| j != i && !n.ends_with('/') && sidecar(split(n))).map(|(j, _)| j);
         return Some(std::iter::once(i).chain(siblings).collect());
     }

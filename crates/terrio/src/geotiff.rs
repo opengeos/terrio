@@ -390,6 +390,8 @@ pub(crate) fn read_remote_geo_tags(path: &str) -> crate::Result<Option<RemoteGeo
         }
     }
     let file_len = reader.seek(SeekFrom::End(0))?;
+    // Match `vfs`: only direct remote downloads check filename vs header signature
+    // (`/vsisubfile/` slices can differ in format from the outer container's filename).
     if is_direct_remote {
         let name = crate::vfs::download_file_name(&loc.file_name());
         crate::formats::check_remote_head(&name, &loc.shown(), &head[..n], file_len)?;

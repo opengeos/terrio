@@ -228,6 +228,16 @@ mod remote_tests {
         std::fs::write(&rpc_file, &rpb).unwrap();
         let want = terrio::ops::rpc::read_rpc(tif.to_str().unwrap()).unwrap().unwrap();
 
+        let mut rpc_txt = String::from("LINE_OFF: 50\nSAMP_OFF: 60\nLAT_OFF: 45\nLONG_OFF: 10\nHEIGHT_OFF: 100\n");
+        rpc_txt.push_str("LINE_SCALE: 50\nSAMP_SCALE: 60\nLAT_SCALE: 0.1\nLONG_SCALE: 0.2\nHEIGHT_SCALE: 500\n");
+        for (name, one) in [("LINE_NUM_COEFF", 3), ("LINE_DEN_COEFF", 1), ("SAMP_NUM_COEFF", 2), ("SAMP_DEN_COEFF", 1)] {
+            for i in 1..=20 {
+                rpc_txt.push_str(&format!("{name}_{i}: {}\n", u8::from(i == one)));
+            }
+        }
+        let rpc_txt_file = dir.path().join("img_RPC.TXT");
+        std::fs::write(&rpc_txt_file, &rpc_txt).unwrap();
+
         let stored_zip = dir.path().join("stored.zip");
         {
             let mut zw = zip::ZipWriter::new(std::fs::File::create(&stored_zip).unwrap());
@@ -236,6 +246,17 @@ mod remote_tests {
             zw.write_all(&std::fs::read(&tif).unwrap()).unwrap();
             zw.start_file("img.RPB", opts).unwrap();
             zw.write_all(rpb.as_bytes()).unwrap();
+            zw.finish().unwrap();
+        }
+
+        let stored_txt_zip = dir.path().join("stored_txt.zip");
+        {
+            let mut zw = zip::ZipWriter::new(std::fs::File::create(&stored_txt_zip).unwrap());
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("img.tif", opts).unwrap();
+            zw.write_all(&std::fs::read(&tif).unwrap()).unwrap();
+            zw.start_file("img_RPC.TXT", opts).unwrap();
+            zw.write_all(rpc_txt.as_bytes()).unwrap();
             zw.finish().unwrap();
         }
 
@@ -254,11 +275,19 @@ mod remote_tests {
                 .any(|m| m.name == "img.tif" && m.sozip_chunk_size == Some(4096))
         );
 
+        let sozip_txt_zip = dir.path().join("sozip_txt.zip");
+        terrio::vsi::sozip::create(&[tif.to_str().unwrap(), rpc_txt_file.to_str().unwrap()], sozip_txt_zip.to_str().unwrap(), &sozip_opts)
+            .unwrap();
+
         let (base, _requests, _sent) = serve::serve(dir.path().to_path_buf());
         let stored_url = format!("/vsizip/{{{base}/stored.zip}}/img.tif");
+        let stored_txt_url = format!("/vsizip/{{{base}/stored_txt.zip}}/img.tif");
         let sozip_url = format!("/vsizip/{{{base}/sozip.zip}}/img.tif");
+        let sozip_txt_url = format!("/vsizip/{{{base}/sozip_txt.zip}}/img.tif");
         assert_eq!(terrio::ops::rpc::read_rpc(&stored_url).unwrap().as_ref(), Some(&want));
+        assert_eq!(terrio::ops::rpc::read_rpc(&stored_txt_url).unwrap().as_ref(), Some(&want));
         assert_eq!(terrio::ops::rpc::read_rpc(&sozip_url).unwrap().as_ref(), Some(&want));
+        assert_eq!(terrio::ops::rpc::read_rpc(&sozip_txt_url).unwrap().as_ref(), Some(&want));
     }
 
     #[test]
@@ -482,6 +511,23 @@ mod remote_tests {
         let missing_url = format!("/vsizip/{{{base}/dots.zip}}/only_dot.tif");
         let err = terrio::ops::rpc::read_rpc(&missing_url).unwrap_err();
         assert!(matches!(err, terrio::Error::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound), "{err}");
+
+        // Internal `..` components that stay inside the archive are enclosed, while escaping ones are refused.
+        let parent_zip = dir.path().join("parent.zip");
+        {
+            let mut zw = zip::ZipWriter::new(std::fs::File::create(&parent_zip).unwrap());
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("a/../nested.tif", opts).unwrap();
+            zw.write_all(&tiff_bytes).unwrap();
+            zw.start_file("../escape.tif", opts).unwrap();
+            zw.write_all(&tiff_bytes).unwrap();
+            zw.finish().unwrap();
+        }
+        let enclosed_url = format!("/vsizip/{{{base}/parent.zip}}/a/../nested.tif");
+        assert_eq!(terrio::read_gcps(&enclosed_url).unwrap().len(), 1);
+        assert_eq!(terrio::ops::rpc::read_rpc(&enclosed_url).unwrap().unwrap().line_off, 50.0);
+        let escaping_url = format!("/vsizip/{{{base}/parent.zip}}/../escape.tif");
+        assert!(matches!(terrio::read_gcps(&escaping_url), Err(terrio::Error::InvalidData(_))));
     }
 
     #[test]
