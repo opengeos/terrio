@@ -248,3 +248,116 @@ fn appended_features_keep_the_lists_of_the_same_type() {
     let values: Vec<_> = ds.layers[0].features.iter().map(|f| f.attributes[i].clone()).collect();
     assert_eq!(values, [text("[1]"), text("[\"b\"]")]);
 }
+
+#[test]
+fn appending_int16_subtype_and_spaced_empty_arrays_keeps_lists() {
+    use terrio::ops::vector_filter::write_vector_with_mode;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("o.parquet");
+    let path = path.to_str().unwrap();
+
+    // Write a list<int16> column, then append a source with the same Int16 subtype.
+    let mut write = VectorWriteOptions::default();
+    write.parquet.list_types.insert("v".into(), list(OgrFieldType::IntegerList, OgrFieldSubType::Int16));
+    terrio::write_vector(&[layer(&[Some("[1,2]")])], path, &write).unwrap();
+    write_vector_with_mode(&[layer(&[Some("[3,4]")])], path, &write, WriteMode::Append).unwrap();
+    let DataType::List(field) = &columns(path)["v"] else { panic!("expected list column") };
+    assert_eq!(field.data_type(), &DataType::Int32);
+    assert_eq!(lists(&read(path))["v"].1, [FieldValue::Text("[1,2]".into()), FieldValue::Text("[3,4]".into())]);
+
+    // Whitespace-padded empty JSON arrays without incoming list metadata keep the list column.
+    let empty_opts = VectorWriteOptions::default();
+    write_vector_with_mode(&[layer(&[Some("[ ]"), Some(" [ \n\t ] ")])], path, &empty_opts, WriteMode::Append).unwrap();
+    assert!(matches!(columns(path)["v"], DataType::List(_)));
+    let ds = read(path);
+    assert_eq!(ds.layers[0].features.len(), 4);
+    assert_eq!(lists(&ds)["v"].1[2..], [FieldValue::Text("[]".into()), FieldValue::Text("[]".into())]);
+
+    // A non-empty value without matching list metadata still falls back to text.
+    write_vector_with_mode(&[layer(&[Some("[5]")])], path, &empty_opts, WriteMode::Append).unwrap();
+    assert_eq!(columns(path)["v"], DataType::Utf8);
+}
+
+#[test]
+fn appending_multilayer_gml_checks_every_layer() {
+    let dir = tempfile::tempdir().unwrap();
+    let dst = dir.path().join("o.parquet");
+    let dst = dst.to_str().unwrap();
+    let seed = dir.path().join("seed.geojson");
+    std::fs::write(
+        &seed,
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"v":[1,2]},"geometry":{"type":"Point","coordinates":[0,0]}}]}"#,
+    )
+    .unwrap();
+
+    // Multi-layer GML where layer A has integer lists and layer B has string lists for `v`.
+    let mixed_gml = dir.path().join("mixed.gml");
+    std::fs::write(
+        &mixed_gml,
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<ogr:FeatureCollection xmlns:ogr="http://ogr.maptools.org/" xmlns:gml="http://www.opengis.net/gml/3.2" gml:id="fc">
+  <ogr:featureMember>
+    <ogr:LayerA gml:id="a.0">
+      <ogr:geometryProperty><gml:Point gml:id="ga.0"><gml:pos>1 0</gml:pos></gml:Point></ogr:geometryProperty>
+      <ogr:v>3</ogr:v><ogr:v>4</ogr:v>
+    </ogr:LayerA>
+  </ogr:featureMember>
+  <ogr:featureMember>
+    <ogr:LayerB gml:id="b.0">
+      <ogr:geometryProperty><gml:Point gml:id="gb.0"><gml:pos>2 0</gml:pos></gml:Point></ogr:geometryProperty>
+      <ogr:v>x</ogr:v><ogr:v>y</ogr:v>
+    </ogr:LayerB>
+  </ogr:featureMember>
+</ogr:FeatureCollection>"#,
+    )
+    .unwrap();
+    convert(seed.to_str().unwrap(), dst, &Default::default()).unwrap();
+    convert(mixed_gml.to_str().unwrap(), dst, &options(|o| o.mode = WriteMode::Append)).unwrap();
+    assert_eq!(columns(dst)["v"], DataType::Utf8);
+    assert_eq!(read(dst).layers[0].features.len(), 3);
+
+    // Multi-layer GML where every layer carrying `v` has integer lists keeps `v` as list<int32>.
+    let compat_gml = dir.path().join("compat.gml");
+    std::fs::write(
+        &compat_gml,
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<ogr:FeatureCollection xmlns:ogr="http://ogr.maptools.org/" xmlns:gml="http://www.opengis.net/gml/3.2" gml:id="fc">
+  <ogr:featureMember>
+    <ogr:LayerA gml:id="a.0">
+      <ogr:geometryProperty><gml:Point gml:id="ga.0"><gml:pos>1 0</gml:pos></gml:Point></ogr:geometryProperty>
+      <ogr:v>3</ogr:v><ogr:v>4</ogr:v>
+    </ogr:LayerA>
+  </ogr:featureMember>
+  <ogr:featureMember>
+    <ogr:LayerB gml:id="b.0">
+      <ogr:geometryProperty><gml:Point gml:id="gb.0"><gml:pos>2 0</gml:pos></gml:Point></ogr:geometryProperty>
+      <ogr:v>5</ogr:v><ogr:v>6</ogr:v>
+    </ogr:LayerB>
+  </ogr:featureMember>
+  <ogr:featureMember>
+    <ogr:LayerC gml:id="c.0">
+      <ogr:geometryProperty><gml:Point gml:id="gc.0"><gml:pos>3 0</gml:pos></gml:Point></ogr:geometryProperty>
+      <ogr:other>ok</ogr:other>
+    </ogr:LayerC>
+  </ogr:featureMember>
+</ogr:FeatureCollection>"#,
+    )
+    .unwrap();
+    std::fs::remove_file(dst).unwrap();
+    convert(seed.to_str().unwrap(), dst, &Default::default()).unwrap();
+    convert(compat_gml.to_str().unwrap(), dst, &options(|o| o.mode = WriteMode::Append)).unwrap();
+    let DataType::List(field) = &columns(dst)["v"] else { panic!("expected list column") };
+    assert_eq!(field.data_type(), &DataType::Int32);
+    assert_eq!(read(dst).layers[0].features.len(), 4);
+}
+
+#[test]
+fn sql_conversion_writes_lists_as_json_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("sql.parquet");
+    let out = out.to_str().unwrap();
+    convert(&data("cases.geojson"), out, &options(|o| o.translate.sql = Some("SELECT ints, strings FROM cases".into()))).unwrap();
+    let cols = columns(out);
+    assert_eq!(cols["ints"], DataType::Utf8);
+    assert_eq!(cols["strings"], DataType::Utf8);
+}

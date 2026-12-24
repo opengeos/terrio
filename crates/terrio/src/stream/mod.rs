@@ -4449,10 +4449,45 @@ fn convert_whole(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
         return write_vector_with_mode(&layers, dst, &write, options.mode);
     }
     // An SQL statement can give the name of a list field to other values.
-    let lists = ds.layers.first().filter(|_| options.translate.sql.is_none()).and_then(|l| ds.list_types.get(&l.name));
-    let write = with_list_types(&options.write, lists);
+    let lists = options.translate.sql.is_none().then(|| combined_list_types(&ds));
+    let write = with_list_types(&options.write, lists.as_ref());
     let layers = crate::ops::vector_filter::translate_owned(ds.into_resolved_layers(), &options.translate)?;
     write_vector_with_mode(&layers, dst, &write, options.mode)
+}
+
+/// List types agreed on by every layer of a dataset: for a single layer, its own; for several
+/// layers (such as a multi-layer GML source appended to a single-layer GeoParquet file), only
+/// fields whose normalized list type is consistent across every layer carrying non-empty values.
+fn combined_list_types(ds: &crate::VectorDataset) -> BTreeMap<String, OgrType> {
+    if ds.layers.len() <= 1 {
+        return ds.layers.first().and_then(|l| ds.list_types.get(&l.name)).cloned().unwrap_or_default();
+    }
+    let mut combined = BTreeMap::new();
+    for layer in &ds.layers {
+        let Some(types) = ds.list_types.get(&layer.name) else { continue };
+        for (name, &t) in types {
+            if combined.keys().any(|k: &String| k.eq_ignore_ascii_case(name)) {
+                continue;
+            }
+            let Some(want) = crate::ops::vector_filter::normalize_parquet_list_type(t) else { continue };
+            let consistent = ds.layers.iter().all(|other| {
+                let Some(i) = crate::ops::sql::field_index(&other.schema, name) else { return true };
+                let other_name = &other.schema.fields()[i].name;
+                let other_type = ds
+                    .list_types
+                    .get(&other.name)
+                    .and_then(|m| m.get(other_name))
+                    .copied()
+                    .and_then(crate::ops::vector_filter::normalize_parquet_list_type);
+                other_type == Some(want)
+                    || other.features.iter().all(|f| f.attributes.get(i).is_none_or(crate::ops::vector_filter::is_null_or_empty_list))
+            });
+            if consistent {
+                combined.insert(name.clone(), want);
+            }
+        }
+    }
+    combined
 }
 
 fn output_driver(dst: &str, options: &ConvertOptions) -> VectorDriver {

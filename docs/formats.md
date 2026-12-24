@@ -1906,7 +1906,7 @@ geometry-column options to distinguish it from coordinate-like attributes.
   the struct's name would collide with the geometry, covering, or another output column. The columns
   are written from the features instead, with the types terrio's vector model
   has (a `Float32` is a `Float64`, a fixed-size list a list, a struct a column per member, and a list
-  JSON text after `--sql` and the commands named below), with a range of
+  is JSON text after `--sql` and the commands named below), with a range of
   features, with `--sql` or `SORT_BY_BBOX=YES`, by the operations that split features or add fields
   (`singlepart`, `vertices`, `is-valid`), by the commands that combine or cut features
   (`vector-clip`, `dissolve`, `concat`), where the layer is not [converted as a
