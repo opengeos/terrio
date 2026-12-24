@@ -1,7 +1,7 @@
 //! The `Raster` class: a raster in memory, or a GeoTIFF read by window.
 
 use crate::Detach;
-use crate::{PyResultExt, crs_string, invalid, with_warnings};
+use crate::{PyResultExt, crs_string, invalid, issue_warnings, with_warnings};
 use numpy::{PyArray1, PyArrayDescrMethods, PyArrayDyn, PyArrayMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyInt, PyList, PyTuple};
@@ -15,6 +15,29 @@ use terrio::{DataType, LazyRaster, RasterDataset, RasterWriteOptions, ResampledR
 
 /// A metadata domain as Python gets it: the band (from 1, 0 for the dataset), the domain, its items.
 type BandDomain = (usize, String, Vec<(String, String)>);
+
+/// The `nodata` of `Raster.from_array`.
+struct NodataArg {
+    value: f64,
+    /// The digits of an integer (Python or NumPy) that the float does not equal.
+    integer: Option<String>,
+}
+
+impl<'a, 'py> FromPyObject<'a, 'py> for NodataArg {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        let py = obj.py();
+        // A Python integer first: NumPy rounds one to compare it with a float.
+        let int = py.import("operator")?.call_method1("index", (&*obj,)).ok();
+        let value = obj.extract::<f64>()?;
+        let integer = match int {
+            Some(int) if !int.eq(value)? => Some(int.str()?.to_string()),
+            _ => None,
+        };
+        Ok(Self { value, integer })
+    }
+}
 
 /// A raster dataset: a grid of pixels in one or more bands, with georeferencing.
 ///
@@ -1424,7 +1447,11 @@ impl PyRaster {
     ///     transform: The GDAL-style geotransform `(x_origin, pixel_width, row_rotation,
     ///         y_origin, column_rotation, pixel_height)`: north-up, rotated or south-up.
     ///     crs: The CRS: `"EPSG:4326"`, WKT or a PROJ string. `None` leaves it unknown.
-    ///     nodata: The nodata value, or `None`.
+    ///     nodata: The nodata value. `None` declares none. NaN in float data is a pixel value,
+    ///         nodata only when `nodata` is NaN. A value the dtype cannot hold (for complex
+    ///         input, the dtype of its parts) is left out with a `UserWarning`, and the raster
+    ///         has no nodata value: nothing is clamped or rounded to another integer. So is an
+    ///         integer that a 64-bit float, as nodata is stored, cannot hold exactly.
     ///     metadata: Dataset metadata items: a mapping, or `(key, value)` pairs. GeoTIFFs store
     ///         them in the `GDAL_METADATA` tag.
     ///
@@ -1435,14 +1462,17 @@ impl PyRaster {
     ///     InvalidArgumentError: If the array is not supported or the transform not invertible.
     ///     CRSError: If the CRS cannot be parsed.
     #[staticmethod]
-    #[pyo3(signature = (array, transform, crs=None, nodata=None, metadata=None, *, complex_dtype=None))]
+    #[pyo3(signature = (array, transform, crs=None, nodata=None, metadata=None, *, complex_dtype=None, _keep_nodata=false))]
+    #[allow(clippy::too_many_arguments)]
     fn from_array(
         array: &Bound<'_, PyUntypedArray>,
         transform: [f64; 6],
         crs: Option<&str>,
-        nodata: Option<f64>,
+        nodata: Option<NodataArg>,
         metadata: Option<&Bound<'_, PyAny>>,
         complex_dtype: Option<&str>,
+        // Private: `terrio.rio` and `terrio.xarray` declare their dataset's nodata as it is.
+        _keep_nodata: bool,
     ) -> PyResult<Self> {
         let metadata = metadata.map(string_pairs).transpose()?.unwrap_or_default();
         let shape = array.shape().to_vec();
@@ -1451,32 +1481,33 @@ impl PyRaster {
             [b, r, c] => (b, r, c),
             _ => return Err(invalid(format!("expected a 2-D or 3-D array, got {} dimensions", shape.len()))),
         };
-        if bands == 0 || rows == 0 || cols == 0 {
-            return Err(invalid("the array is empty"));
-        }
-        let g = transform;
-        if g[1] * g[5] - g[2] * g[4] == 0.0 || g.iter().any(|v| !v.is_finite()) {
-            return Err(invalid("the transform is not invertible"));
-        }
         let crs = crs.map(SpatialRef::parse_literal).transpose().py()?.unwrap_or_default();
         let target = complex_dtype
             .map(|name| self::complex_dtype(name).ok_or_else(|| invalid(format!("unsupported complex sample type {name}"))))
             .transpose()?;
         let (data, complex) = raster_array_data(array, target)?;
-        let cfg = terrio::RasterConfig {
-            cols,
-            rows,
-            bands: bands * if complex { 2 } else { 1 },
-            nodata: nodata.unwrap_or(-9999.0),
-            data_type: data.data_type(),
-            crs: crs.to_crs_info(),
-            metadata,
-            ..Default::default()
-        };
-        let raster = terrio::raster_from_data(cfg, data).py()?;
-        let mut ds = RasterDataset::new(raster, nodata.is_some());
+        let bands = bands * if complex { 2 } else { 1 };
+        let float = matches!(data.data_type(), DataType::F32 | DataType::F64);
+        let (mut declared, mut kept, mut lost) = (None, None, None);
+        match nodata {
+            // An integer that an `f64` changes, on an integer type: core would see another value.
+            Some(NodataArg { integer: Some(digits), .. }) if !float && !_keep_nodata => {
+                lost = Some(format!(
+                    "nodata value {digits} cannot be held exactly by a 64-bit float, as nodata is stored; the raster has no nodata value"
+                ));
+            }
+            Some(NodataArg { value, .. }) if _keep_nodata => kept = Some(value),
+            Some(NodataArg { value, .. }) => declared = Some(value),
+            None => {}
+        }
+        let mut ds = with_warnings(array.py(), || terrio::dataset_from_array(data, bands, rows, cols, transform, &crs, declared))?;
+        issue_warnings(array.py(), lost.into_iter().collect())?;
+        ds.raster.metadata = metadata;
         ds.complex = complex;
-        ds.set_geo_transform(g);
+        if let Some(value) = kept {
+            ds.raster.nodata = value;
+            ds.has_nodata = true;
+        }
         Ok(Self::from_dataset(ds))
     }
 

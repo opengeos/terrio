@@ -530,6 +530,7 @@ class Raster:
         metadata: Mapping[str, Any] | Sequence[tuple[Any, Any]] | None = None,
         *,
         complex_dtype: str | None = None,
+        _keep_nodata: bool = False,
     ) -> Raster: ...
     def write(
         self,

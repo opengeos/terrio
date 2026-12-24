@@ -88,6 +88,7 @@ def to_raster(da: xarray.DataArray, g: _Grid | None = None) -> _terrio.Raster:
         g.transform.to_gdal(),
         crs=g.crs.to_wkt() if g.crs is not None else None,
         nodata=None if nodata is None else float(nodata),
+        _keep_nodata=True,
     )
 
 

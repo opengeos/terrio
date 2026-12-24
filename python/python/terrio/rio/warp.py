@@ -1578,6 +1578,7 @@ def reproject(
         src_transform.to_gdal(),
         _crs_text(src_crs),
         None if warp_nodata is None else float(warp_nodata),
+        _keep_nodata=True,
     )
     ot = _gdal_typename(np.dtype(out_dtype).name)
     dstnd: Any = _nodata_arg(dst_nodata) if dst_nodata is not None else "none"

@@ -32,7 +32,8 @@ POLYGONS = {
 }
 
 
-def make_raster(dtype="int16", bands=2, nodata=-1):
+def make_raster(dtype="int16", bands=2):
+    nodata = 127 if dtype.startswith("u") else -1
     data = np.arange(bands * 6 * 8, dtype=dtype).reshape(bands, 6, 8)
     return data, terrio.Raster.from_array(data, TRANSFORM, crs="EPSG:32610", nodata=nodata)
 
@@ -49,7 +50,7 @@ def test_from_array_properties(dtype):
     assert (r.count, r.height, r.width) == (2, 6, 8)
     assert r.shape == data.shape
     assert r.dtype == dtype
-    assert r.nodata == -1
+    assert r.nodata == (127 if dtype.startswith("u") else -1)
     assert r.crs == "EPSG:32610"
     assert "UTM zone 10N" in r.crs_wkt
     assert r.transform == TRANSFORM
@@ -130,7 +131,7 @@ def test_write_compressed_tiled_and_lazy(tmp_path):
     terrio.write_raster(r, str(path), compress="DEFLATE", tile_size=16)
     lazy = terrio.open_raster(str(path), lazy=True)
     assert lazy.is_lazy
-    assert lazy.nodata == -1 or lazy.nodata is not None
+    assert lazy.nodata == 127
     np.testing.assert_array_equal(lazy.read(2, window=(1, 1, 3, 2)), data[1, 1:3, 1:4])
     assert "lazy" in repr(lazy)
 
