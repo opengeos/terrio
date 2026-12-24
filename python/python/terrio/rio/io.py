@@ -1531,6 +1531,19 @@ class DatasetBase(WindowMethodsMixin, TransformMethodsMixin):
         return total % 65536
 
 
+def _reopen(path: str, options: dict[str, Any]) -> DatasetReader:
+    """Opens a dataset that was pickled (see `DatasetReader.__reduce__`).
+
+    Args:
+        path: The path.
+        options: The arguments of `DatasetReader`.
+
+    Returns:
+        DatasetReader: The dataset.
+    """
+    return DatasetReader(path, **options)
+
+
 class DatasetReader(DatasetBase):
     """A dataset opened for reading."""
 
@@ -1569,6 +1582,34 @@ class DatasetReader(DatasetBase):
         if level is not None:
             raster = _OverviewRaster.open(raster, level, self.name)
         self._load(raster)
+        self._open_options = {"driver": driver, **kwargs}
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Pickles the dataset as its path and open options: unpickling opens it again.
+
+        A process that gets the dataset, such as a worker of a PyTorch `DataLoader`, opens the file
+        itself, with its own `Env`: the options and credentials of an `Env` are not pickled. The
+        relative path of a local file is pickled as its absolute path; a relative path inside a
+        longer name, such as `zip://archive.zip!file.tif`, stays relative.
+
+        Returns:
+            tuple[Any, ...]: The function that opens the dataset, and its arguments.
+
+        Raises:
+            RasterioIOError: If the dataset is closed.
+            TypeError: If the dataset is not a file opened for reading: a `WarpedVRT`, a dataset
+                being written, or one opened from a `MemoryFile` or a file object.
+        """
+        self._check_open()
+        if type(self) is not DatasetReader or self._from_memory_file:
+            kind = "a dataset in memory" if self._from_memory_file else f"a {type(self).__name__}"
+            raise TypeError(f"{kind} cannot be pickled: open it in the process that uses it")
+        name = self.name
+        if self._open_cwd is not None:
+            path = os.path.join(self._open_cwd, name)
+            if os.path.exists(path):
+                name = path
+        return _reopen, (name, self._open_options)
 
     def _repr_png_(self) -> bytes | None:
         """The dataset as a PNG of up to 512 pixels a side, which notebooks display.
