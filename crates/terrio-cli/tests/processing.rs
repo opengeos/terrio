@@ -644,12 +644,10 @@ fn overwriting_a_file_of_one_layer_writes_a_new_file() {
     for command in ["convert", "swap-xy"] {
         ok(&[command, "a.geojson", "new.parquet"], d);
         std::fs::write(d.join("old.parquet"), "damaged").unwrap();
-        for existing in ["damaged", "whole"] {
+        // Over the damaged file, then over the one just written.
+        for run in 1..=2 {
             ok(&[command, "a.geojson", "old.parquet", "--overwrite"], d);
-            assert!(
-                std::fs::read(d.join("old.parquet")).unwrap() == std::fs::read(d.join("new.parquet")).unwrap(),
-                "{command}, {existing}"
-            );
+            assert!(std::fs::read(d.join("old.parquet")).unwrap() == std::fs::read(d.join("new.parquet")).unwrap(), "{command}, run {run}");
         }
     }
 }

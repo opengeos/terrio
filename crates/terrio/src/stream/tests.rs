@@ -364,6 +364,26 @@ fn overwrites_of_files_of_one_layer_stream_as_new_files() {
         assert!(std::fs::read(&out).unwrap() == before, "{ext}");
         assert!(!can_convert_stream(&src, &out, &ConvertOptions { mode: WriteMode::Append, ..create.clone() }), "{ext}");
     }
+    // A file with another name (a hard link) keeps it, and a link is judged by the file it points to.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        for ext in ["parquet", "fgb", "geojson", "geojsonl", "csv"] {
+            let (out, link) = (path(&format!("out.{ext}")), path(&format!("link.{ext}")));
+            std::fs::hard_link(&out, &link).unwrap();
+            crate::write_vector(&[sample(5)], &out, &Default::default()).unwrap();
+            assert_eq!(std::fs::metadata(&out).unwrap().nlink(), 2, "{ext}");
+            convert(&src, &out, &overwrite).unwrap();
+            assert_eq!(std::fs::metadata(&out).unwrap().nlink(), 2, "{ext}");
+            assert_eq!(crate::open_vector(&link, &Default::default()).unwrap().layers[0].features.len(), 300, "{ext}");
+        }
+        let model = r#"{"type":"CityJSON","version":"2.0","CityObjects":{},"vertices":[]}"#;
+        std::fs::write(path("model.city.json"), model).unwrap();
+        std::os::unix::fs::symlink("model.city.json", path("model.geojson")).unwrap();
+        assert!(convert(&src, &path("model.geojson"), &overwrite).unwrap_err().to_string().contains("CityJSON"));
+        write_vector_with_mode(&[sample(7)], &path("model.geojson"), &Default::default(), WriteMode::Overwrite).unwrap_err();
+        assert_eq!(std::fs::read_to_string(path("model.city.json")).unwrap(), model);
+    }
     // What a GeoPackage or a `.json` file holds is looked at first.
     for name in ["out.gpkg", "out.json", "out.pmtiles"] {
         assert!(!can_convert_stream(&src, &path(name), &overwrite), "{name}");

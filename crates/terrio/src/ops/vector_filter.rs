@@ -811,15 +811,22 @@ pub(crate) fn check_write_mode(path: &str, options: &VectorWriteOptions, mode: W
 }
 
 /// Whether an overwrite of `path` writes a new file: these formats hold one layer, so nothing of the
-/// file there is kept, nor read. Only for a file named as its format, and not `.json`: one that turns
-/// out to be a city model is not replaced, so it is read first.
+/// file there is kept, nor read. Only for a file (the one a symbolic link points to) named as its
+/// format, and not `.json`: one that turns out to be a city model is not replaced, so it is read first.
 pub(crate) fn overwrite_replaces_file(path: &str, driver: Option<VectorDriver>) -> bool {
-    let named = VectorDriver::for_extension(path);
-    matches!(
-        named,
-        Some(VectorDriver::GeoJSON | VectorDriver::GeoJSONSeq | VectorDriver::CSV | VectorDriver::FlatGeobuf | VectorDriver::Parquet)
-    ) && (driver.is_none() || driver == named)
-        && crate::formats::extension(path).as_deref() != Some("json")
+    let target = std::fs::canonicalize(path).map_or_else(|_| path.into(), |p| p.to_string_lossy().into_owned());
+    let driver = driver.or_else(|| VectorDriver::for_extension(path));
+    let one_layer = match driver {
+        Some(VectorDriver::GeoJSON | VectorDriver::GeoJSONSeq | VectorDriver::CSV | VectorDriver::Parquet) => true,
+        // Its writer renames a new file over the old one also where that changes what the file is: one
+        // with other hard links, say.
+        #[cfg(fs)]
+        Some(VectorDriver::FlatGeobuf) => crate::drivers::gtiff_update::existing_file_survives_a_failed_write(path),
+        _ => false,
+    };
+    one_layer
+        && VectorDriver::for_extension(&target) == driver
+        && crate::formats::extension(&target).as_deref() != Some("json")
         && crate::vsi::Node::writable_prefix(path).is_none()
 }
 
