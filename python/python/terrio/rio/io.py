@@ -22,6 +22,7 @@ of blocks) and write the file when closed.
 from __future__ import annotations
 
 import contextlib
+import copy
 import ctypes
 import logging
 import math
@@ -1531,17 +1532,34 @@ class DatasetBase(WindowMethodsMixin, TransformMethodsMixin):
         return total % 65536
 
 
-def _reopen(path: str, options: dict[str, Any]) -> DatasetReader:
+def _absolute_name(name: str) -> str:
+    """A dataset's name with the relative path of a local file made absolute.
+
+    Args:
+        name: The name: a path, with or without `file://`; other names are returned as they are.
+
+    Returns:
+        str: The name.
+    """
+    scheme = "file://" if name.startswith("file://") else ""
+    path = name.removeprefix(scheme)
+    if "://" in path or not os.path.exists(path):
+        return name
+    return scheme + os.path.abspath(path)
+
+
+def _reopen(path: str, driver: Any, overview_level: Any) -> DatasetReader:
     """Opens a dataset that was pickled (see `DatasetReader.__reduce__`).
 
     Args:
         path: The path.
-        options: The arguments of `DatasetReader`.
+        driver: The driver, or the drivers, it was opened with.
+        overview_level: The `overview_level` it was opened with.
 
     Returns:
         DatasetReader: The dataset.
     """
-    return DatasetReader(path, **options)
+    return DatasetReader(path, driver, overview_level=overview_level)
 
 
 class DatasetReader(DatasetBase):
@@ -1568,6 +1586,7 @@ class DatasetReader(DatasetBase):
         self.name = os.fspath(path) if not isinstance(path, str) else path
         with contextlib.suppress(OSError):
             self._open_cwd = os.getcwd()
+        absolute = _absolute_name(self.name)
         self.mode = "r"
         self._path = _terrio_path(self.name)
         _check_driver(self._path, self.name, driver)
@@ -1582,7 +1601,7 @@ class DatasetReader(DatasetBase):
         if level is not None:
             raster = _OverviewRaster.open(raster, level, self.name)
         self._load(raster)
-        self._open_options = {"driver": driver, **kwargs}
+        self._reopen_args = (absolute, copy.copy(driver), level)
 
     def __reduce__(self) -> tuple[Any, ...]:
         """Pickles the dataset as its path and open options: unpickling opens it again.
@@ -1604,12 +1623,7 @@ class DatasetReader(DatasetBase):
         if type(self) is not DatasetReader or self._from_memory_file:
             kind = "a dataset in memory" if self._from_memory_file else f"a {type(self).__name__}"
             raise TypeError(f"{kind} cannot be pickled: open it in the process that uses it")
-        name = self.name
-        if self._open_cwd is not None:
-            path = os.path.join(self._open_cwd, name)
-            if os.path.exists(path):
-                name = path
-        return _reopen, (name, self._open_options)
+        return _reopen, self._reopen_args
 
     def _repr_png_(self) -> bytes | None:
         """The dataset as a PNG of up to 512 pixels a side, which notebooks display.

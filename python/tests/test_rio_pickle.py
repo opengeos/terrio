@@ -12,7 +12,7 @@ import pytest
 
 import terrio.rio as rio
 from terrio.rio.errors import RasterioIOError
-from terrio.rio.io import MemoryFile
+from terrio.rio.io import DatasetReader, MemoryFile
 from terrio.rio.transform import from_origin
 from terrio.rio.vrt import WarpedVRT
 
@@ -64,14 +64,34 @@ def test_the_path_can_have_a_scheme(tmp_path, path, name):
         np.testing.assert_array_equal(again.read(), DATA)
 
 
-def test_a_relative_path_is_that_of_the_directory_it_was_opened_from(path, monkeypatch, tmp_path):
+@pytest.mark.parametrize("scheme", ["", "file://"])
+def test_a_relative_path_is_that_of_the_directory_it_was_opened_from(
+    path, monkeypatch, tmp_path, scheme
+):
+    path = path.rename(tmp_path / "plain.tif")
     monkeypatch.chdir(tmp_path)
-    src = rio.open(path.name)
+    src = rio.open(scheme + path.name)
+    # A file of the same name in the directory of the worker is another file.
     (tmp_path / "other").mkdir()
+    with rio.open(path) as whole, rio.open("other/plain.tif", "w", **whole.profile) as other:
+        other.write(DATA + 1)
     monkeypatch.chdir(tmp_path / "other")
-    with pickle.loads(pickle.dumps(src)) as again:
-        assert again.name == os.path.join(tmp_path, path.name)
+    data = pickle.dumps(src)
+    with pickle.loads(data) as again:
+        assert again.name == scheme + os.path.join(tmp_path, path.name)
         np.testing.assert_array_equal(again.read(), DATA)
+    path.rename(tmp_path / "moved.tif")
+    for moved in (data, pickle.dumps(src)):
+        with pytest.raises(RasterioIOError, match="No such file"):
+            pickle.loads(moved)
+
+
+def test_only_what_opens_the_file_is_pickled(path):
+    drivers = ["GTiff"]
+    with DatasetReader(path, driver=drivers, unused=lambda: None) as src:
+        drivers[0] = "PNG"
+        with pickle.loads(pickle.dumps(src)) as again:
+            np.testing.assert_array_equal(again.read(), DATA)
 
 
 def test_worker_processes_read_a_dataset_opened_before(path):
