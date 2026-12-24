@@ -2023,7 +2023,14 @@ impl Def {
         &self.ops
     }
 
+    /// The definition's operations under `all` (assuming every grid is available when `all` is
+    /// true, or only currently available grids when false).
+    pub(crate) fn ops_in(&self, all: bool) -> std::borrow::Cow<'_, [Arc<Op>]> {
+        if all && let Some(ops) = self.adjustable_all_ops() { std::borrow::Cow::Owned(ops) } else { std::borrow::Cow::Borrowed(&self.ops) }
+    }
+
     /// A definition with all registered grid operations, including unavailable grids.
+    #[cfg(test)]
     pub fn with_all_operations(&self) -> Self {
         let mut out = self.clone();
         if let Some(all) = self.adjustable_all_ops() {
@@ -2039,12 +2046,6 @@ impl Def {
         let e = epsg::get(self.code?).filter(|e| e.three_d)?;
         let registered = epsg::usable(&e.ops, &e.grid_ops);
         (self.ops.len() == registered.len() && self.ops.iter().zip(&registered).all(|(a, b)| Arc::ptr_eq(a, b))).then_some(e)
-    }
-
-    /// The full operation list of a registry entry: its grid-inclusive list when it has grids,
-    /// otherwise its grid-free operations.
-    fn registered_all_ops(ops: &[Arc<Op>], grid_ops: &[Arc<Op>]) -> Vec<Arc<Op>> {
-        (if grid_ops.is_empty() { ops } else { grid_ops }).to_vec()
     }
 
     /// The transformations PROJ lists for this side of a transformation from or into WGS 84,
@@ -2063,10 +2064,10 @@ impl Def {
         let Some((ops, grid_ops)) = epsg::directed(code, direction) else { return };
         let d = Arc::make_mut(def);
         d.ops = epsg::usable(ops, grid_ops);
-        d.all_ops = Some(Self::registered_all_ops(ops, grid_ops));
+        d.all_ops = Some(epsg::usable_in(ops, grid_ops, true));
     }
 
-    /// The explicit all-grid list, or the registered list `with_all_operations` selects: a
+    /// The explicit all-grid list, or the registered list `ops_in(true)` selects: a
     /// geographic 3D or geocentric CRS's own (GDA94 (geocentric) goes through WGS 84 (G1762),
     /// which GDA94's list has not), else its geographic CRS's grid list.
     fn adjustable_all_ops(&self) -> Option<Vec<Arc<Op>>> {
@@ -2074,7 +2075,7 @@ impl Def {
             return Some(all.clone());
         }
         if let Some(e) = self.registered_3d() {
-            return Some(Self::registered_all_ops(&e.ops, &e.grid_ops));
+            return Some(epsg::usable_in(&e.ops, &e.grid_ops, true));
         }
         self.geog.and_then(epsg::get).filter(|e| !e.grid_ops.is_empty()).map(|e| e.grid_ops.clone())
     }
