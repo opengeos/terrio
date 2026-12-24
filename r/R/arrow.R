@@ -1,43 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
 # SPDX-License-Identifier: MIT
 
-#' Columnar GeoArrow C Data Stream and IPC Interoperability
-#'
-#' Exports the active layer of a `terrio_vect` as an Apache Arrow C Data Stream
-#' (`"nanoarrow_array_stream"` when optional `nanoarrow` is installed) or a
-#' serialized Arrow IPC stream (`raw`), and imports Arrow streams or IPC
-#' buffers back into `terrio_vect` via `terrio::arrow`. GeoArrow extension
-#' metadata (`geoarrow.wkb` or native `geoarrow.*`) and PROJJSON CRS metadata
-#' are preserved.
-#'
-#' @param x A `terrio_vect` for `tr_to_arrow()`; a `"nanoarrow_array_stream"`,
-#'   `raw` Arrow IPC/Feather2 buffer, or any object convertible with
-#'   `nanoarrow::as_nanoarrow_array_stream()` for `tr_from_arrow()`. Importing a
-#'   `"nanoarrow_array_stream"` consumes (releases) the stream in place.
-#' @param geometry_encoding Geometry encoding: `"wkb"` (default, `geoarrow.wkb`)
-#'   or `"geoarrow"` (native GeoArrow coordinates).
-#' @param coordinates Coordinate layout for native `"geoarrow"` encoding:
-#'   `"separated"` (default) or `"interleaved"`.
-#' @param geometry_column Name of the geometry column (default `"geometry"`).
-#' @param fid_column Optional name of a feature ID column to include on export.
-#' @param format Output format for `tr_to_arrow()`: `"stream"` (default,
-#'   returns a `"nanoarrow_array_stream"`) or `"ipc"` (returns `raw` Arrow IPC
-#'   stream bytes without requiring `nanoarrow`).
-#' @param layer Optional output layer name for `tr_from_arrow()`.
-#' @param crs Optional CRS string (`"EPSG:4326"`, WKT, PROJ, PROJJSON, or a
-#'   `.prj` path) overriding any CRS in the GeoArrow metadata.
-#' @return
-#' - `tr_to_arrow()`: A `"nanoarrow_array_stream"` or `raw` Arrow IPC vector.
-#' - `tr_from_arrow()`: An in-memory `terrio_vect` (reporting the `"GeoJSON"`
-#'   in-memory fallback driver; save the path returned by [tr_write()] or
-#'   reopen it with [tr_vector()] before calling `saveRDS()`).
-#' @export
-#' @examples
-#' v <- tr_vector(c("POINT (1 2)", "POINT (3 4)"),
-#'                attrs = data.frame(id = 1:2), crs = "EPSG:4326")
-#' ipc <- tr_to_arrow(v, format = "ipc")
-#' v2 <- tr_from_arrow(ipc)
-#' dim(v2)
 .validate_arrow_export_args <- function(
     x,
     geometry_encoding = c("wkb", "geoarrow"),
@@ -79,6 +42,43 @@
   )
 }
 
+#' Columnar GeoArrow C Data Stream and IPC Interoperability
+#'
+#' Exports the active layer of a `terrio_vect` as an Apache Arrow C Data Stream
+#' (`"nanoarrow_array_stream"` when optional `nanoarrow` is installed) or a
+#' serialized Arrow IPC stream (`raw`), and imports Arrow streams or IPC
+#' buffers back into `terrio_vect` via `terrio::arrow`. GeoArrow extension
+#' metadata (`geoarrow.wkb` or native `geoarrow.*`) and PROJJSON CRS metadata
+#' are preserved.
+#'
+#' @param x A `terrio_vect` for `tr_to_arrow()`; a `"nanoarrow_array_stream"`,
+#'   `raw` Arrow IPC/Feather2 buffer, or any object convertible with
+#'   `nanoarrow::as_nanoarrow_array_stream()` for `tr_from_arrow()`. Importing a
+#'   `"nanoarrow_array_stream"` consumes (releases) the stream in place.
+#' @param geometry_encoding Geometry encoding: `"wkb"` (default, `geoarrow.wkb`)
+#'   or `"geoarrow"` (native GeoArrow coordinates).
+#' @param coordinates Coordinate layout for native `"geoarrow"` encoding:
+#'   `"separated"` (default) or `"interleaved"`.
+#' @param geometry_column Name of the geometry column (default `"geometry"`).
+#' @param fid_column Optional name of a feature ID column to include on export.
+#' @param format Output format for `tr_to_arrow()`: `"stream"` (default,
+#'   returns a `"nanoarrow_array_stream"`) or `"ipc"` (returns `raw` Arrow IPC
+#'   stream bytes without requiring `nanoarrow`).
+#' @param layer Optional output layer name for `tr_from_arrow()`.
+#' @param crs Optional CRS string (`"EPSG:4326"`, WKT, PROJ, PROJJSON, or a
+#'   `.prj` path) overriding any CRS in the GeoArrow metadata.
+#' @return
+#' - `tr_to_arrow()`: A `"nanoarrow_array_stream"` or `raw` Arrow IPC vector.
+#' - `tr_from_arrow()`: An in-memory `terrio_vect` (reporting the `"GeoJSON"`
+#'   in-memory fallback driver; save the path returned by [tr_write()] or
+#'   reopen it with [tr_vector()] before calling `saveRDS()`).
+#' @export
+#' @examples
+#' v <- tr_vector(c("POINT (1 2)", "POINT (3 4)"),
+#'                attrs = data.frame(id = 1:2), crs = "EPSG:4326")
+#' ipc <- tr_to_arrow(v, format = "ipc")
+#' v2 <- tr_from_arrow(ipc)
+#' dim(v2)
 tr_to_arrow <- function(
     x,
     geometry_encoding = c("wkb", "geoarrow"),
