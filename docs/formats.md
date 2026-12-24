@@ -1843,7 +1843,8 @@ geometry-column options to distinguish it from coordinate-like attributes.
   bookkeeping in memory. GeoJSON, CSV and GML inputs are read twice, the first time to infer the
   fields, as GDAL does; CSV, Shapefile and GeoParquet outputs need the field widths, integer
   ranges and geometry types of all the features before the first is written, so the input is read
-  twice for them too (GeoParquet only with integer, date or date-time fields). GeoPackage outputs
+  twice for them too (GeoParquet only with integer, date or date-time fields, and not where it
+  keeps the column types of a [GeoParquet input](#vectors)). GeoPackage outputs
   read the input once, their geometry type, Z, M and integer declarations gathered as the rows
   are written (twice for a layer with neither a geometry type nor a CRS, and with
   `preserve_declared_geometry_type`, which refuses a feature of another type before an existing
@@ -1888,6 +1889,17 @@ geometry-column options to distinguish it from coordinate-like attributes.
   `ROW_GROUP_SIZE` bounds that. Reading with a bounding box (`terrio convert --spat` on a Parquet
   input, or `VectorOpenOptions::spatial_filter`) skips the row groups and rows whose covering
   bounding box is outside it.
+  A GeoParquet file converted to GeoParquet (`terrio convert`, `terrio.convert`, and the commands
+  that change the geometries one by one, such as `simplify`) keeps the Arrow type and the values
+  of each attribute column, as GDAL does: lists (such as embeddings, `fixed_size_list<float>[768]`)
+  and maps, `Float32` and small integers, decimals, dictionaries, and timestamps with their unit
+  and time zone. The members of struct columns are still fields of their own (`names.primary`),
+  each with its type; GDAL keeps the struct. The columns are written from the features instead,
+  with the types terrio's vector model has (a list is JSON text, a `Float32` a `Float64`), with a
+  range of features, with `--sql` or `SORT_BY_BBOX=YES`, by the operations that split features or
+  add fields (`singlepart`, `vertices`, `is-valid`), by the commands that combine or cut features
+  (`vector-clip`, `dissolve`, `concat`), where the layer is not [converted as a
+  stream](cli.md#convert), and for a file with an Arrow `Date64` column.
   `GEOMETRY_ENCODING=GEOARROW` (also `GEOARROW_STRUCT`) writes the geometries in GeoArrow's
   native encoding of GeoParquet 1.1 instead of WKB: the coordinates are in a struct (with Z
   and M when the features have them), and the `geo` metadata names the type (`point`,
