@@ -28,6 +28,8 @@ pub(crate) struct CdEntry {
     pub uncompressed_size: u64,
     /// The offset of the member's local header.
     pub local_offset: u64,
+    /// Whether the member's Unix mode marks it as a symbolic link.
+    pub is_symlink: bool,
     /// The extra fields of the central directory record.
     pub extra: Vec<u8>,
     /// The whole central directory record, as stored.
@@ -140,6 +142,7 @@ fn read_directory(r: &mut dyn ReadSeek, limits: Option<&crate::vfs::ZipLimits>, 
     let mut cd_size = u32_at(e, 12) as u64;
     let mut cd_offset = u32_at(e, 16) as u64;
     let eocd_offset = tail_start + at as u64;
+    let mut is_zip64 = false;
     if (count == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF) && eocd_offset >= 20 {
         let loc = read_at(r, eocd_offset - 20, 20)?;
         if u32_at(&loc, 0) == ZIP64_LOCATOR {
@@ -147,9 +150,25 @@ fn read_directory(r: &mut dyn ReadSeek, limits: Option<&crate::vfs::ZipLimits>, 
             if u32_at(&z, 0) != ZIP64_EOCD {
                 return Err(invalid("bad zip64 end record"));
             }
+            is_zip64 = true;
             count = u64_at(&z, 32);
             cd_size = u64_at(&z, 40);
             cd_offset = u64_at(&z, 48);
+        }
+    }
+    // Match `vfs::check_directory`: adjust offsets for non-ZIP64 archives with prepended data
+    // while leaving ZIP64 offsets unshifted.
+    let mut archive_offset = 0u64;
+    if !is_zip64 && !details {
+        let candidate = eocd_offset.checked_sub(cd_size).and_then(|start| start.checked_sub(cd_offset)).unwrap_or(0);
+        if candidate > 0
+            && (cd_size == 0
+                || (cd_size >= 4
+                    && cd_offset.checked_add(candidate).and_then(|s| s.checked_add(4)).is_some_and(|end| end <= len)
+                    && u32_at(&read_at(r, cd_offset + candidate, 4)?, 0) == CENTRAL))
+        {
+            archive_offset = candidate;
+            cd_offset += archive_offset;
         }
     }
     if cd_offset.checked_add(cd_size).is_none_or(|end| end > len) {
@@ -207,6 +226,9 @@ fn read_directory(r: &mut dyn ReadSeek, limits: Option<&crate::vfs::ZipLimits>, 
         let extra_len = u16_at(&h, 30) as usize;
         let comment_len = u16_at(&h, 32) as usize;
         let mut local_offset = u32_at(&h, 42) as u64;
+        // `zip::ZipFile::is_symlink()`: Unix `S_IFLNK` (0o120000) in upper 16 bits of external_attributes
+        // when `version_made_by` upper byte is non-zero (not MS-DOS).
+        let is_symlink = h[5] != 0 && ((u32_at(&h, 38) >> 16) & 0o120_000) == 0o120_000;
         // Each variable field is u16-sized, so this is at most 196605 bytes.
         let size = name_len + extra_len + comment_len;
         if size as u64 > remaining {
@@ -239,6 +261,9 @@ fn read_directory(r: &mut dyn ReadSeek, limits: Option<&crate::vfs::ZipLimits>, 
         if details {
             raw.extend_from_slice(&fields);
         }
+        if archive_offset > 0 {
+            local_offset = local_offset.checked_add(archive_offset).ok_or_else(|| invalid("local header offset overflow"))?;
+        }
         out.try_reserve(1).map_err(|_| Error::ResourceLimit("zip: cannot allocate central directory entries".into()))?;
         out.push(CdEntry {
             name,
@@ -250,6 +275,7 @@ fn read_directory(r: &mut dyn ReadSeek, limits: Option<&crate::vfs::ZipLimits>, 
             compressed_size,
             uncompressed_size,
             local_offset,
+            is_symlink,
             extra: extra_bytes,
             raw,
         });
@@ -354,6 +380,7 @@ mod tests {
             compressed_size: 0,
             uncompressed_size: 0,
             local_offset: 0,
+            is_symlink: false,
             extra: Vec::new(),
             raw: Vec::new(),
         };
@@ -445,5 +472,42 @@ mod tests {
         bytes[at] ^= 0xFF;
         assert!(extract(&mut std::io::Cursor::new(bytes), &cd[2], &mut Vec::new()).is_err());
         assert!(central_directory(&mut std::io::Cursor::new(b"not a zip at all, really not".to_vec())).is_err());
+    }
+
+    #[test]
+    fn reads_local_prepended_archive_and_leaves_zip64_unshifted() {
+        let mut plain = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut plain);
+            let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            zip.start_file("hello.txt", stored).unwrap();
+            zip.write_all(b"prepended-ok").unwrap();
+            zip.finish().unwrap();
+        }
+        let mut prefixed = b"SFX-PREAMBLE\0".to_vec();
+        prefixed.extend_from_slice(&plain.into_inner());
+        let mut cursor = std::io::Cursor::new(prefixed);
+        let cd = central_directory(&mut cursor).unwrap();
+        assert_eq!(cd.len(), 1);
+        assert_eq!(cd[0].name, "hello.txt");
+        let mut out = Vec::new();
+        extract(&mut cursor, &cd[0], &mut out).unwrap();
+        assert_eq!(out, b"prepended-ok");
+
+        // Match `vfs::check_directory`: ZIP64 archives with prepended bytes stay unshifted.
+        let mut zip64 = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut zip64);
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored).large_file(true);
+            zip.start_file("big.txt", opts).unwrap();
+            zip.write_all(b"zip64").unwrap();
+            zip.finish().unwrap();
+        }
+        let mut z64_bytes = zip64.into_inner();
+        let eocd = z64_bytes.windows(4).rposition(|w| w == EOCD.to_le_bytes()).unwrap();
+        z64_bytes[eocd + 16..eocd + 20].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        let mut prefixed_z64 = b"SFX-PREAMBLE\0".to_vec();
+        prefixed_z64.extend_from_slice(&z64_bytes);
+        assert!(central_directory(&mut std::io::Cursor::new(prefixed_z64)).is_err());
     }
 }

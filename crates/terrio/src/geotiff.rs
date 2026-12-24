@@ -253,6 +253,183 @@ pub(crate) fn check_tiff_allowed(path: &std::path::Path, shown: &str) -> crate::
     Ok(())
 }
 
+/// Result of reading TIFF georeferencing tags over range requests for a remote location.
+#[cfg(remote)]
+pub(crate) struct RemoteGeoTags {
+    pub tags: Option<GeoTags>,
+    pub in_zip: bool,
+}
+
+#[cfg(remote)]
+enum RemoteTagReader {
+    Http(crate::http::RangeReader),
+    #[cfg(not(target_family = "wasm"))]
+    Zip(Box<crate::vsi::sozip::MemberReader>),
+}
+
+#[cfg(remote)]
+impl RemoteTagReader {
+    fn changed(&self) -> bool {
+        match self {
+            Self::Http(r) => r.changed(),
+            #[cfg(not(target_family = "wasm"))]
+            Self::Zip(r) => r.changed(),
+        }
+    }
+}
+
+#[cfg(remote)]
+impl Read for RemoteTagReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Http(r) => r.read(buf),
+            #[cfg(not(target_family = "wasm"))]
+            Self::Zip(r) => r.read(buf),
+        }
+    }
+}
+
+#[cfg(remote)]
+impl Seek for RemoteTagReader {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        match self {
+            Self::Http(r) => r.seek(pos),
+            #[cfg(not(target_family = "wasm"))]
+            Self::Zip(r) => r.seek(pos),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct TiffTagParseError(&'static str);
+
+impl std::fmt::Display for TiffTagParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for TiffTagParseError {}
+
+fn tiff_tag_parse_error(message: &'static str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, TiffTagParseError(message))
+}
+
+#[cfg(remote)]
+fn is_tiff_tag_parse_error(err: &std::io::Error) -> bool {
+    err.get_ref().is_some_and(|e| e.is::<TiffTagParseError>())
+}
+
+#[cfg(remote)]
+fn remote_changed_error() -> crate::Error {
+    crate::Error::Http("the remote file changed while it was being read".into())
+}
+
+/// Reads the georeferencing tags of a remote HTTP/S3 TIFF, `/vsisubfile/` slice, or
+/// seekable remote `/vsizip/` member via range requests without downloading the whole file or
+/// decoding pixel sample formats. Returns `Ok(None)` for local paths, local-backed subfiles,
+/// missing or directory ZIP selectors, or non-seekable archive members so callers fall back to
+/// [`crate::vfs::resolve`].
+#[cfg(remote)]
+pub(crate) fn read_remote_geo_tags(path: &str) -> crate::Result<Option<RemoteGeoTags>> {
+    let loc = crate::vfs::Location::parse(path);
+    let is_direct_remote = matches!(loc, crate::vfs::Location::Url(_) | crate::vfs::Location::S3 { .. });
+    let (mut reader, in_zip): (RemoteTagReader, bool) = match &loc {
+        crate::vfs::Location::Url(_) | crate::vfs::Location::S3 { .. } => {
+            let remote = loc.remote().ok_or_else(|| crate::Error::InvalidArgument(format!("'{path}' is not remote")))?;
+            (RemoteTagReader::Http(crate::http::RangeReader::open(&remote)?), false)
+        }
+        #[cfg(not(target_family = "wasm"))]
+        crate::vfs::Location::Zip { archive, inner: Some(inner) } if archive.is_remote() => {
+            let member = match crate::vsi::sozip::open_vfs_member(archive, inner.trim_start_matches('/')) {
+                Ok(Some(member)) => member,
+                Ok(None) => return Ok(None),
+                Err(crate::Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(err),
+            };
+            (RemoteTagReader::Zip(Box::new(member)), true)
+        }
+        #[cfg(not(target_family = "wasm"))]
+        crate::vfs::Location::Subfile { .. } => {
+            let (base, offset, length) = loc.flatten_subfile()?;
+            match base {
+                crate::vfs::Location::Url(_) | crate::vfs::Location::S3 { .. } => {
+                    let remote = base.remote().ok_or_else(|| crate::Error::InvalidArgument(format!("'{path}' is not remote")))?;
+                    (
+                        RemoteTagReader::Http(crate::http::RangeReader::open_subfile(
+                            &remote,
+                            offset,
+                            length,
+                            crate::http::HttpOptions::from_env(),
+                        )?),
+                        false,
+                    )
+                }
+                _ => return Ok(None),
+            }
+        }
+        _ => return Ok(None),
+    };
+    let want = if is_direct_remote { crate::http::FIRST_READ as usize } else { 4 };
+    let mut head = vec![0u8; want];
+    let mut n = 0;
+    while n < head.len() {
+        match reader.read(&mut head[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(err) => {
+                if reader.changed() {
+                    return Err(remote_changed_error());
+                }
+                #[cfg(not(target_family = "wasm"))]
+                if in_zip && crate::vsi::sozip::is_sozip_index_error(&err) {
+                    return Ok(None);
+                }
+                return Err(err.into());
+            }
+        }
+    }
+    let file_len = reader.seek(SeekFrom::End(0))?;
+    // Match `vfs`: only direct remote downloads check filename vs header signature
+    // (`/vsisubfile/` slices can differ in format from the outer container's filename).
+    if is_direct_remote {
+        let name = crate::vfs::download_file_name(&loc.file_name());
+        crate::formats::check_remote_head(&name, &loc.shown(), &head[..n], file_len)?;
+    }
+    if reader.changed() {
+        return Err(remote_changed_error());
+    }
+    if crate::formats::sniff(&head[..n]) == Some("GTIFF") {
+        crate::formats::check_driver_allowed("GTiff", path, crate::formats::Kind::Raster)?;
+    } else {
+        return Ok(Some(RemoteGeoTags { tags: None, in_zip }));
+    }
+    reader.seek(SeekFrom::Start(0))?;
+    let tags = match read_first_geo_tags_from(&mut reader) {
+        Ok(tags) => tags,
+        Err(err) => {
+            if reader.changed() {
+                return Err(remote_changed_error());
+            }
+            #[cfg(not(target_family = "wasm"))]
+            if in_zip && crate::vsi::sozip::is_sozip_index_error(&err) {
+                return Ok(None);
+            }
+            if is_tiff_tag_parse_error(&err)
+                || (err.kind() == std::io::ErrorKind::UnexpectedEof && reader.stream_position().is_ok_and(|pos| pos >= file_len))
+            {
+                None
+            } else {
+                return Err(err.into());
+            }
+        }
+    };
+    if reader.changed() {
+        return Err(remote_changed_error());
+    }
+    Ok(Some(RemoteGeoTags { tags, in_zip }))
+}
+
 /// Reads the georeferencing tags of a TIFF stream's first image, and finds the palette images
 /// among its readable images. Returns `None` when the stream is not a TIFF or its first image
 /// cannot be read. Later directory failures retain the collected metadata; use
@@ -411,10 +588,8 @@ fn read_geo_tags_impl<const ENGINE: bool, R: Read + Seek>(
             12 => 8, // DOUBLE
             _ => continue,
         };
-        let len = usize::try_from(n)
-            .ok()
-            .and_then(|n| n.checked_mul(size))
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "TIFF tag length overflow"))?;
+        let len =
+            usize::try_from(n).ok().and_then(|n| n.checked_mul(size)).ok_or_else(|| tiff_tag_parse_error("TIFF tag length overflow"))?;
         if len > 1 << 24 {
             continue;
         }
@@ -848,7 +1023,7 @@ fn skip_remaining_ifd_entries<R: Seek>(f: &mut R, count: u64, entry_len: usize) 
         let next = (count - 4096)
             .checked_mul(entry_len as u64)
             .and_then(|bytes| position.checked_add(bytes))
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "TIFF directory offset overflow"))?;
+            .ok_or_else(|| tiff_tag_parse_error("TIFF directory offset overflow"))?;
         f.seek(SeekFrom::Start(next))?;
     }
     Ok(())

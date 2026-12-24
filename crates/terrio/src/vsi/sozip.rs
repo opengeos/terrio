@@ -238,10 +238,10 @@ impl Index {
         }
         if let Some(table) = &self.table {
             if k > table.count {
-                return Err(chunk_error("chunk offset outside index"));
+                return Err(index_error("chunk offset outside index"));
             }
             let index = k - 1;
-            let cache = table.cache.lock().map_err(|_| chunk_error("offset cache poisoned"))?;
+            let cache = table.cache.lock().map_err(|_| index_error("offset cache poisoned"))?;
             if let Some((start, values)) = &*cache
                 && index >= *start
                 && index - *start < values.len()
@@ -251,7 +251,7 @@ impl Index {
             drop(cache);
             let first = index / 8192 * 8192;
             let n = (table.count - first).min(8192);
-            let at = table.start.checked_add(first as u64 * 8).ok_or_else(|| chunk_error("index offset overflow"))?;
+            let at = table.start.checked_add(first as u64 * 8).ok_or_else(|| index_error("index offset overflow"))?;
             r.seek(SeekFrom::Start(at))?;
             let mut bytes = vec![0; n * 8];
             r.read_exact(&mut bytes)?;
@@ -1164,6 +1164,26 @@ fn chunk_error(message: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, message)
 }
 
+#[derive(Debug)]
+struct SozipIndexError(&'static str);
+
+impl std::fmt::Display for SozipIndexError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for SozipIndexError {}
+
+fn index_error(message: &'static str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, SozipIndexError(message))
+}
+
+#[cfg(remote)]
+pub(crate) fn is_sozip_index_error(err: &std::io::Error) -> bool {
+    err.get_ref().is_some_and(|e| e.is::<SozipIndexError>())
+}
+
 /// Independent, bounded-memory decoding of one chunk. Input position is explicit
 /// so metadata/index seeks on the shared reader cannot disturb decoder state.
 struct ChunkDecoder {
@@ -1186,35 +1206,35 @@ impl ChunkDecoder {
     }
     fn reset_chunk(&mut self, r: &mut dyn ReadSeek, data_start: u64, index: &Index, k: usize) -> std::io::Result<()> {
         if k >= index.chunks() {
-            return Err(chunk_error("chunk outside index"));
+            return Err(index_error("chunk outside index"));
         }
         let from = index.read_offset(r, k)?;
         let to = if k + 1 < index.chunks() { index.read_offset(r, k + 1)? } else { index.compressed_size };
         if from >= to || to > index.compressed_size {
-            return Err(chunk_error("invalid compressed chunk range"));
+            return Err(index_error("invalid compressed chunk range"));
         }
-        let next = data_start.checked_add(from).ok_or_else(|| chunk_error("chunk offset overflow"))?;
-        let end = data_start.checked_add(to).ok_or_else(|| chunk_error("chunk end overflow"))?;
+        let next = data_start.checked_add(from).ok_or_else(|| index_error("chunk offset overflow"))?;
+        let end = data_start.checked_add(to).ok_or_else(|| index_error("chunk end overflow"))?;
         // SOZip specification Annex F (CC0 option): terminate an independent
         // full-flush chunk by setting BFINAL on its final empty stored block.
         // See NOTICE for the specification and attribution.
         let patch = if k + 1 < index.chunks() {
             if end - next < 5 {
-                return Err(chunk_error("chunk lacks full-flush marker"));
+                return Err(index_error("chunk lacks full-flush marker"));
             }
             r.seek(SeekFrom::Start(end - 5))?;
             let mut marker = [0; 5];
             r.read_exact(&mut marker)?;
             if marker != [0, 0, 0, 255, 255] {
-                return Err(chunk_error("chunk lacks SOZip full-flush marker"));
+                return Err(index_error("chunk lacks SOZip full-flush marker"));
             }
             Some(end - 5)
         } else {
             None
         };
-        let start = (k as u64).checked_mul(u64::from(index.chunk_size)).ok_or_else(|| chunk_error("chunk position overflow"))?;
+        let start = (k as u64).checked_mul(u64::from(index.chunk_size)).ok_or_else(|| index_error("chunk position overflow"))?;
         let expected =
-            index.uncompressed_size.checked_sub(start).ok_or_else(|| chunk_error("chunk outside member"))?.min(u64::from(index.chunk_size));
+            index.uncompressed_size.checked_sub(start).ok_or_else(|| index_error("chunk outside member"))?.min(u64::from(index.chunk_size));
         self.decoder.reset(false);
         self.at = 0;
         self.len = 0;
@@ -1364,6 +1384,8 @@ pub(crate) struct MemberReopen {
     size: u64,
     index: Option<Index>,
     native_path: Option<std::path::PathBuf>,
+    #[cfg(remote)]
+    remote_reader: Option<crate::http::RangeReader>,
 }
 impl MemberReopen {
     pub(crate) fn native_archive(&self) -> Option<&Path> {
@@ -1379,6 +1401,8 @@ impl MemberReopen {
             cached: None,
             decoder: None,
             reopen: Some(self.clone()),
+            #[cfg(remote)]
+            remote_reader: self.remote_reader.clone(),
         })
     }
 }
@@ -1392,30 +1416,77 @@ pub(crate) struct MemberReader {
     cached: Option<(u64, Vec<u8>)>,
     decoder: Option<(usize, ChunkDecoder)>,
     reopen: Option<MemberReopen>,
+    #[cfg(remote)]
+    remote_reader: Option<crate::http::RangeReader>,
 }
 
 impl MemberReader {
+    #[cfg(remote)]
+    pub(crate) fn changed(&self) -> bool {
+        self.remote_reader.as_ref().is_some_and(crate::http::RangeReader::changed)
+    }
+
     pub(crate) fn reopen(&self) -> Option<MemberReopen> {
         self.reopen.clone()
     }
     /// Opens `inner` (a zip archive) at a member, when it can be read at random positions:
     /// stored, or Deflate with a valid SOZip index. `None` otherwise.
-    pub(crate) fn open(mut inner: Box<dyn ReadSeek + Send + Sync>, member: &str) -> Result<Option<Self>> {
-        let cd = zipdir::central_directory_within(&mut *inner, &crate::vfs::ZipLimits::from_config())?;
+    #[cfg(test)]
+    pub(crate) fn open(inner: Box<dyn ReadSeek + Send + Sync>, member: &str) -> Result<Option<Self>> {
+        Self::open_with(inner, member, false)
+    }
+
+    fn open_with(mut inner: Box<dyn ReadSeek + Send + Sync>, member: &str, exact_vfs_match: bool) -> Result<Option<Self>> {
+        let limits = crate::vfs::ZipLimits::from_config();
+        let cd = zipdir::central_directory_within(&mut *inner, &limits)?;
         let mut seen = HashSet::with_capacity(cd.len());
         let mut matched: Option<&CdEntry> = None;
+        let target = member.trim_end_matches('/');
         for entry in &cd {
             if !seen.insert(entry.name.as_str()) {
                 return Err(Error::InvalidData(crate::vfs::AMBIGUOUS_ZIP.into()));
             }
-            if super::clean_member(&entry.name) == member {
+            let same = if exact_vfs_match { entry.name.replace('\\', "/") == target } else { super::clean_member(&entry.name) == member };
+            if same {
                 if matched.is_some() {
                     return Err(Error::InvalidData(crate::vfs::AMBIGUOUS_ZIP.into()));
                 }
                 matched = Some(entry);
             }
         }
-        let e = matched.ok_or_else(|| not_found(member))?;
+        let e = matched.ok_or_else(|| not_found(if exact_vfs_match { target } else { member }))?;
+        if exact_vfs_match {
+            if e.is_symlink {
+                return Err(Error::Unsupported(format!("zip: '{}' is a symbolic link", e.name)));
+            }
+            let normalized = e.name.replace('\\', "/");
+            let enclosed = !normalized.contains('\0') && !normalized.starts_with('/') && {
+                let mut depth = 0usize;
+                let mut ok = true;
+                for c in Path::new(&normalized).components() {
+                    match c {
+                        std::path::Component::Normal(_) => depth += 1,
+                        std::path::Component::CurDir => {}
+                        std::path::Component::ParentDir => match depth.checked_sub(1) {
+                            Some(next) => depth = next,
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        },
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                ok
+            };
+            if !enclosed {
+                return Err(Error::InvalidData(format!("not a valid zip archive: '{}' is not a relative path within the archive", e.name)));
+            }
+            limits.check_ratio("zip", &e.name, e.uncompressed_size, e.compressed_size)?;
+        }
         let data_start = zipdir::data_offset(&mut *inner, e)?;
         let index = match e.method {
             0 => {
@@ -1435,7 +1506,18 @@ impl MemberReader {
         if e.flags & 1 != 0 {
             return Ok(None);
         }
-        Ok(Some(Self { inner, data_start, size: e.uncompressed_size, index, pos: 0, cached: None, decoder: None, reopen: None }))
+        Ok(Some(Self {
+            inner,
+            data_start,
+            size: e.uncompressed_size,
+            index,
+            pos: 0,
+            cached: None,
+            decoder: None,
+            reopen: None,
+            #[cfg(remote)]
+            remote_reader: None,
+        }))
     }
 }
 
@@ -1506,7 +1588,20 @@ impl Seek for MemberReader {
 /// Opens a member of a zip archive for random access (see [`MemberReader`]): a local archive,
 /// or a remote one read by range requests.
 pub(crate) fn open_member(archive: &crate::vfs::Location, member: &str) -> Result<Option<MemberReader>> {
+    open_member_with(archive, member, false)
+}
+
+/// Opens a member of a zip archive for random access using `vfs::extract`'s exact normalized
+/// selector matching (without stripping `./` dot components).
+#[cfg(remote)]
+pub(crate) fn open_vfs_member(archive: &crate::vfs::Location, member: &str) -> Result<Option<MemberReader>> {
+    open_member_with(archive, member, true)
+}
+
+fn open_member_with(archive: &crate::vfs::Location, member: &str, exact_vfs_match: bool) -> Result<Option<MemberReader>> {
     let first: Option<Box<dyn ReadSeek + Send + Sync>>;
+    #[cfg(remote)]
+    let mut remote_reader = None;
     let (open, native_path): (std::sync::Arc<ArchiveOpener>, Option<std::path::PathBuf>) = match archive {
         crate::vfs::Location::Local(path) => {
             if !path.is_file() {
@@ -1534,6 +1629,7 @@ pub(crate) fn open_member(archive: &crate::vfs::Location, member: &str) -> Resul
                 options.block_size = 16 * 1024;
             }
             let reader = crate::http::RangeReader::open_with(&remote, options)?;
+            remote_reader = Some(reader.clone());
             (std::sync::Arc::new(move || Ok(Box::new(reader.clone()))), None)
         }
         _ => return Ok(None),
@@ -1542,10 +1638,21 @@ pub(crate) fn open_member(archive: &crate::vfs::Location, member: &str) -> Resul
         Some(reader) => reader,
         None => open()?,
     };
-    let mut reader = MemberReader::open(initial, member)?;
+    let mut reader = MemberReader::open_with(initial, member, exact_vfs_match)?;
     if let Some(reader) = &mut reader {
-        reader.reopen =
-            Some(MemberReopen { open, data_start: reader.data_start, size: reader.size, index: reader.index.clone(), native_path });
+        reader.reopen = Some(MemberReopen {
+            open,
+            data_start: reader.data_start,
+            size: reader.size,
+            index: reader.index.clone(),
+            native_path,
+            #[cfg(remote)]
+            remote_reader: remote_reader.clone(),
+        });
+        #[cfg(remote)]
+        {
+            reader.remote_reader = remote_reader;
+        }
     }
     Ok(reader)
 }

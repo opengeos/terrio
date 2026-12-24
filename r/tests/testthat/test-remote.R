@@ -208,6 +208,52 @@ test_that("remote HTTP range reads, cache/options, and RDS rehydration work acro
   expect_true(isTRUE(tr_validate_cog(cog_url)$is_valid))
   expect_true(is.list(tr_info(cog_url)))
 
+  # Bounded HTTP range fetches for every extent/region-scoped operation on a remote COG
+  cog_size <- file.info(cog_file)$size
+  small_ext <- c(xmin = 0, ymin = 992, xmax = 32, ymax = 1024)
+  small_poly <- tr_vector("POLYGON ((4 996, 28 996, 28 1020, 4 1020, 4 996))", crs = "EPSG:3857")
+  small_pts <- data.frame(x = c(8.5, 16.5), y = c(1015.5, 1007.5))
+  expect_partial_cog_fetch <- function(run_fn) {
+    tr_clear_http_cache()
+    tr_reset_network_stats()
+    r_op <- tr_raster(cog_url, lazy = TRUE)
+    res <- run_fn(r_op)
+    st_op <- tr_network_stats()
+    expect_gte(st_op$request_count, 1)
+    expect_lt(st_op$received_bytes, cog_size)
+    res
+  }
+
+  expect_equal(expect_partial_cog_fetch(function(r_op) tr_read(tr_clip(r_op, small_ext))), tr_read(tr_clip(r_src, small_ext)))
+  expect_equal(expect_partial_cog_fetch(function(r_op) tr_read(tr_clip(r_op, small_poly))), tr_read(tr_clip(r_src, small_poly)))
+  expect_equal(
+    expect_partial_cog_fetch(function(r_op) tr_read(tr_clip(r_op, small_poly, mask = TRUE))),
+    tr_read(tr_clip(r_src, small_poly, mask = TRUE))
+  )
+  expect_equal(
+    expect_partial_cog_fetch(function(r_op) tr_read(tr_warp(r_op, ext = small_ext, res = 1))),
+    tr_read(tr_warp(r_src, ext = small_ext, res = 1))
+  )
+  warp_dst <- tempfile(fileext = ".tif")
+  on.exit(unlink(warp_dst), add = TRUE)
+  expect_equal(
+    expect_partial_cog_fetch(function(r_op) tr_read(tr_warp(r_op, ext = small_ext, res = 1, dst = warp_dst))),
+    tr_read(tr_warp(r_src, ext = small_ext, res = 1))
+  )
+  expect_equal(
+    expect_partial_cog_fetch(function(r_op) tr_read(tr_warp(r_op, "EPSG:4326", ext = small_ext, ext_crs = "EPSG:3857"))),
+    tr_read(tr_warp(r_src, "EPSG:4326", ext = small_ext, ext_crs = "EPSG:3857"))
+  )
+  expect_equal(
+    as.data.frame(expect_partial_cog_fetch(function(r_op) tr_zonal_stats(small_poly, r_op, stats = c("count", "mean")))),
+    as.data.frame(tr_zonal_stats(small_poly, r_src, stats = c("count", "mean")))
+  )
+  expect_equal(
+    expect_partial_cog_fetch(function(r_op) tr_sample(r_op, small_pts, position_crs = "dataset")),
+    tr_sample(r_src, small_pts, position_crs = "dataset")
+  )
+  expect_equal(expect_partial_cog_fetch(function(r_op) tr_read(r_op[1:16, 1:16])), tr_read(r_src[1:16, 1:16]))
+
   # FlatGeobuf & GeoParquet remote spatial filter + tr_list_layers
   fgb_url <- paste0(base_url, "/pts.fgb")
   v_fgb <- tr_vector(fgb_url, ext = c(xmin = -100, ymin = 10, xmax = -98, ymax = 12))

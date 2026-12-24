@@ -2642,6 +2642,10 @@ pub struct BandMetadata {
 /// tie points without a pixel scale or transformation matrix, in the file's CRS. Empty for
 /// rasters georeferenced by a geotransform, and for other formats.
 pub fn read_gcps(path: &str) -> Result<Vec<Gcp>> {
+    #[cfg(remote)]
+    if let Some(remote) = crate::geotiff::read_remote_geo_tags(path)? {
+        return Ok(remote.tags.map(|t| t.gcps).unwrap_or_default());
+    }
     let local = vfs::resolve(path)?;
     crate::geotiff::check_tiff_allowed(local.path(), path)?;
     Ok(crate::geotiff::read_geo_tags(local.path()).map(|t| t.gcps).unwrap_or_default())

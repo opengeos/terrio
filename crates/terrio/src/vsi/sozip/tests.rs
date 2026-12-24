@@ -213,6 +213,7 @@ fn rejects_oversized_and_trailing_index_tables() {
         compressed_size: 10,
         uncompressed_size: u64::MAX,
         local_offset: 0,
+        is_symlink: false,
         extra: Vec::new(),
         raw: Vec::new(),
     };
@@ -265,6 +266,7 @@ fn rejects_member_range_overflow_before_reading_an_index() {
         compressed_size: u64::MAX,
         uncompressed_size: 10_000,
         local_offset: 0,
+        is_symlink: false,
         extra: Vec::new(),
         raw: Vec::new(),
     };
@@ -701,6 +703,8 @@ fn stored_reads_report_truncation_and_checked_offset_overflow() {
         cached: None,
         decoder: None,
         reopen: None,
+        #[cfg(remote)]
+        remote_reader: None,
     };
     assert_eq!(reader.read(&mut [0]).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
 }
