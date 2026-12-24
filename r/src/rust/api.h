@@ -1,6 +1,7 @@
 SEXP savvy_terrio_init_hook__ffi(DllInfo* c_arg___dll);
 SEXP savvy_tr_clear_http_cache_impl__ffi(void);
 SEXP savvy_tr_clear_path_specific_options_impl__ffi(SEXP c_arg__prefix, SEXP c_arg__has_prefix);
+SEXP savvy_tr_clip_vector_impl__ffi(SEXP c_arg__src_str, SEXP c_arg__ext, SEXP c_arg__geometry_text, SEXP c_arg__like_str, SEXP c_arg__like_vect_active_only, SEXP c_arg__crs, SEXP c_arg__layer, SEXP c_arg__like_layer, SEXP c_arg__like_where, SEXP c_arg__like_sql, SEXP c_arg__src_vect, SEXP c_arg__geometry_vect, SEXP c_arg__like_vect, SEXP c_arg__like_rast);
 SEXP savvy_tr_contour_impl__ffi(SEXP c_arg__r, SEXP c_arg__band, SEXP c_arg__interval, SEXP c_arg__offset, SEXP c_arg__exp_base, SEXP c_arg__levels, SEXP c_arg__nodata, SEXP c_arg__ignore_nodata, SEXP c_arg__with_z, SEXP c_arg__field_name, SEXP c_arg__polygons, SEXP c_arg__min_field_name, SEXP c_arg__max_field_name, SEXP c_arg__layer_name);
 SEXP savvy_tr_crop_bbox_impl__ffi(SEXP c_arg__r, SEXP c_arg__ext, SEXP c_arg__snap);
 SEXP savvy_tr_crop_vect_impl__ffi(SEXP c_arg__r, SEXP c_arg__v, SEXP c_arg__snap);
@@ -25,6 +26,7 @@ SEXP savvy_tr_rasterize_impl__ffi(SEXP c_arg__v, SEXP c_arg__burn, SEXP c_arg__a
 SEXP savvy_tr_reset_network_stats_impl__ffi(void);
 SEXP savvy_tr_sample_impl__ffi(SEXP c_arg__r, SEXP c_arg__x, SEXP c_arg__y, SEXP c_arg__position_crs, SEXP c_arg__resampling, SEXP c_arg__bands, SEXP c_arg__overview, SEXP c_arg__unscale, SEXP c_arg__bind, SEXP c_arg__use_bit64, SEXP c_arg__v);
 SEXP savvy_tr_set_path_specific_option_impl__ffi(SEXP c_arg__prefix, SEXP c_arg__key, SEXP c_arg__value, SEXP c_arg__clear);
+SEXP savvy_tr_take_warnings_impl__ffi(void);
 SEXP savvy_tr_threads_impl__ffi(SEXP c_arg__n);
 SEXP savvy_tr_validate_cog_bytes_impl__ffi(SEXP c_arg__raw, SEXP c_arg__strict, SEXP c_arg__profile, SEXP c_arg__has_full_check, SEXP c_arg__full_check);
 SEXP savvy_tr_validate_cog_path_impl__ffi(SEXP c_arg__path, SEXP c_arg__strict, SEXP c_arg__profile, SEXP c_arg__has_full_check, SEXP c_arg__full_check);

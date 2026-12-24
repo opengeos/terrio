@@ -77,6 +77,130 @@ tr_clip <- function(x, y, mask = FALSE, all_touched = FALSE, snap = c("out", "in
   .new_terrio_rast(h)
 }
 
+#' Clip Vector Features to an Extent, Geometry, or Template
+#'
+#' Clips vector features to an axis-aligned extent, polygon/multipolygon
+#' geometry, or vector/raster template (`terrio::ops::vector_clip`, matching
+#' `gdal vector clip` and Python's `terrio.clip_vector()`).
+#'
+#' @details
+#' Clipping never reprojects `x`. When `crs` is given, only the clip region
+#' (`ext` or `geometry`) is transformed into the input layer's CRS. Points
+#' retain their coordinates, line cuts interpolate source Z/M coordinates, and
+#' clipped polygon topology is constructed in XY. Output feature IDs are
+#' sequential starting from 1. When `x` is a local FlatGeobuf, GeoPackage, or
+#' GeoParquet file and `crs` is `NULL`, only features intersecting the clip
+#' bounds are read from disk.
+#'
+#' @param x A `terrio_vect`, vector file path / URL, GeoJSON/WKT string, or any
+#'   vector object accepted by [tr_vector()].
+#' @param ext Optional extent: named numeric
+#'   `c(xmin = , ymin = , xmax = , ymax = )` or `terrio_bounds`.
+#' @param geometry Optional clipping polygon or multipolygon: WKT/GeoJSON
+#'   string, or a single-feature `terrio_vect` (or object accepted by
+#'   [tr_vector()]). GeoJSON defaults to `EPSG:4326`; WKT defaults to the
+#'   CRS of `x`.
+#' @param like Optional template: a `terrio_rast`, `terrio_vect`, raster or
+#'   vector path/URL, or GeoJSON/WKT string. Vector template polygons are
+#'   unioned (non-polygonal features are skipped with a warning); raster
+#'   templates use their bounds from metadata without reading pixels.
+#' @param crs Optional CRS string for `ext` or `geometry`, transforming the
+#'   clip region into the CRS of `x`. Cannot be combined with `like`.
+#' @param layer Optional input layer name when `x` has multiple layers.
+#' @param like_layer Optional layer name in a vector `like` template.
+#' @param like_where Optional OGR SQL `WHERE` filter for a vector `like`
+#'   template. Mutually exclusive with `like_sql`.
+#' @param like_sql Optional `SELECT` SQL query for a vector `like` template.
+#'   Mutually exclusive with `like_where`.
+#' @return An in-memory `terrio_vect` with clipped features, retained
+#'   attributes, and the CRS of `x`.
+#' @export
+#' @examples
+#' v <- tr_vector("POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))", crs = "EPSG:4326")
+#' vc <- tr_clip_vector(v, ext = c(xmin = 2, ymin = 2, xmax = 8, ymax = 8))
+#' tr_bounds(vc)
+tr_clip_vector <- function(
+    x,
+    ext = NULL,
+    geometry = NULL,
+    like = NULL,
+    crs = NULL,
+    layer = NULL,
+    like_layer = NULL,
+    like_where = NULL,
+    like_sql = NULL) {
+  crs_str <- .scalar_str(crs, "crs", allow_null = TRUE)
+  layer_str <- .scalar_str(layer, "layer", allow_null = TRUE)
+  if (!is.null(layer) && !nzchar(trimws(layer_str))) {
+    stop("`layer` must be `NULL` or a single non-empty character layer name.", call. = FALSE)
+  }
+  like_layer_str <- .scalar_str(like_layer, "like_layer", allow_null = TRUE)
+  like_where_str <- .scalar_str(like_where, "like_where", allow_null = TRUE)
+  like_sql_str <- .scalar_str(like_sql, "like_sql", allow_null = TRUE)
+
+  ext_vec <- if (is.null(ext)) numeric() else .ext_internal(ext, "ext")
+
+  geom_text <- ""
+  geom_h <- NULL
+  if (!is.null(geometry)) {
+    if (is.character(geometry) && length(geometry) == 1L && !is.na(geometry) && nzchar(trimws(geometry))) {
+      geom_text <- geometry
+    } else {
+      gv <- if (inherits(geometry, "terrio_vect")) geometry else tr_vector(geometry)
+      geom_h <- .vect_handle(gv)
+    }
+  }
+
+  like_str <- ""
+  like_vect_h <- NULL
+  like_vect_active_only <- FALSE
+  like_rast_h <- NULL
+  if (!is.null(like)) {
+    if (inherits(like, "terrio_rast")) {
+      like_rast_h <- .rast_handle(like)
+    } else if (is.character(like) && length(like) == 1L && !is.na(like) && nzchar(trimws(like))) {
+      like_str <- if (startsWith(like, "~")) path.expand(like) else like
+    } else {
+      lv <- if (inherits(like, "terrio_vect")) like else tr_vector(like)
+      like_vect_h <- .vect_handle(lv)
+      like_vect_active_only <- .vect_layer_selected(lv)
+    }
+  }
+
+  src_str <- ""
+  src_h <- NULL
+  if (is.character(x) && length(x) == 1L && !is.na(x) && nzchar(trimws(x))) {
+    src_str <- if (startsWith(x, "~")) path.expand(x) else x
+  } else {
+    sv <- .resolve_single_vect_layer(x, layer, "x")
+    src_h <- .vect_handle(sv)
+    layer_str <- ""
+  }
+
+  on.exit({
+    for (w in tr_take_warnings_impl()) {
+      warning(w, call. = FALSE)
+    }
+  }, add = TRUE)
+  h <- tr_clip_vector_impl(
+    src_str,
+    ext_vec,
+    geom_text,
+    like_str,
+    like_vect_active_only,
+    crs_str,
+    layer_str,
+    like_layer_str,
+    like_where_str,
+    like_sql_str,
+    src_h,
+    geom_h,
+    like_vect_h,
+    like_rast_h
+  )
+  .new_terrio_vect(h)
+}
+
 #' Reproject and Resample a Raster (`terrio::ops::warp`)
 #'
 #' Reprojects, resamples, and aligns a `terrio_rast` to a target coordinate

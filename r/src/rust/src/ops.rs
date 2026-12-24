@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
 // SPDX-License-Identifier: MIT
 
-//! GDAL 3.13.3 conformance geospatial operations (`warp`, `crop`, `project_xy`,
+//! GDAL 3.13.3 conformance geospatial operations (`warp`, `crop`, `clip_vector`, `project_xy`,
 //! `zonal`, `dem`, `contour`, `rasterize`, `polygonize`, `sample`, `fill_nodata`). `interpolate_na` has no GDAL equivalent.
 
-use savvy::{IntegerSexp, NotAvailableValue, OwnedListSexp, OwnedRealSexp, RealSexp, Sexp, StringSexp, savvy};
+use savvy::{IntegerSexp, NotAvailableValue, OwnedListSexp, OwnedRealSexp, OwnedStringSexp, RealSexp, Sexp, StringSexp, savvy};
 use terrio::{
     DataType, RasterWriteOptions, VectorWriteOptions, Window, WindowOptions,
     crs::{SpatialRef, TransformOptions, Transformer},
@@ -24,7 +24,8 @@ use terrio::{
         raster_clip::{BboxSnap, bbox_window_snapped, clip_window, vector_bbox_window_snapped},
         rasterize::{Grid, MergeAlg, RasterizeOptions, rasterize, rasterize_on},
         rpc::RpcOptions,
-        vector_filter::{WriteMode, write_vector_with_mode},
+        vector_clip::{ClipRegion, ClipTemplateOptions, clip as clip_vector},
+        vector_filter::{WriteMode, open_layers as open_vector_layers, select_layers, write_vector_with_mode},
         warp::{AlphaBand, Cutline, KernelVersion, Nodata, WarpOptions, warp_lazy, warp_onto, warp_to_path},
         zonal::{Statistic, ZonalBand, ZonalOptions, ZonalRaster, ZonalSource, ZonalWeight, zonal_stats},
     },
@@ -1534,4 +1535,167 @@ pub fn tr_sample_impl(
     let mut out = OwnedListSexp::new(1, true)?;
     out.set_name_and_value(0, "bands", band_list)?;
     Ok(out.into())
+}
+
+// Drain pending core warnings so R can surface them via `warning(..., call. = FALSE)`.
+#[savvy]
+pub fn tr_take_warnings_impl() -> savvy::Result<Sexp> {
+    let msgs = terrio::warnings::take();
+    let mut out = OwnedStringSexp::new(msgs.len())?;
+    for (i, m) in msgs.iter().enumerate() {
+        out.set_elt(i, m)?;
+    }
+    Ok(out.into())
+}
+
+fn opt_non_empty(s: &str) -> Option<String> {
+    let t = s.trim();
+    if t.is_empty() { None } else { Some(t.to_string()) }
+}
+
+// Clip vector features to a bbox, polygon geometry, or vector/raster template
+// (`terrio::ops::vector_clip::clip`).
+#[savvy]
+#[allow(clippy::too_many_arguments)]
+pub fn tr_clip_vector_impl(
+    src_str: &str,
+    ext: RealSexp,
+    geometry_text: &str,
+    like_str: &str,
+    like_vect_active_only: bool,
+    crs: &str,
+    layer: &str,
+    like_layer: &str,
+    like_where: &str,
+    like_sql: &str,
+    src_vect: Option<&TrVect>,
+    geometry_vect: Option<&TrVect>,
+    like_vect: Option<&TrVect>,
+    like_rast: Option<&TrRast>,
+) -> savvy::Result<TrVect> {
+    let _ = terrio::warnings::take();
+
+    let has_ext = !ext.is_empty();
+    let has_geom = !geometry_text.trim().is_empty() || geometry_vect.is_some();
+    let has_like = !like_str.trim().is_empty() || like_vect.is_some() || like_rast.is_some();
+    if usize::from(has_ext) + usize::from(has_geom) + usize::from(has_like) != 1 {
+        return Err(savvy::Error::new("Provide exactly one of `ext`, `geometry`, or `like`"));
+    }
+
+    let like_layer_opt = opt_non_empty(like_layer);
+    let like_where_opt = opt_non_empty(like_where);
+    let like_sql_opt = opt_non_empty(like_sql);
+    if !has_like && (like_layer_opt.is_some() || like_where_opt.is_some() || like_sql_opt.is_some()) {
+        return Err(savvy::Error::new("`like_layer`, `like_where`, and `like_sql` require `like`"));
+    }
+    let crs_opt = if crs.trim().is_empty() {
+        None
+    } else {
+        if has_like {
+            return Err(savvy::Error::new("`crs` applies only to `ext` or `geometry`"));
+        }
+        Some(SpatialRef::parse_literal(crs.trim()).map_err(to_err)?)
+    };
+
+    let template = ClipTemplateOptions { layer: like_layer_opt, where_clause: like_where_opt, sql: like_sql_opt };
+
+    let region = if has_ext {
+        if ext.len() != 4 {
+            return Err(savvy::Error::new("`ext` must have 4 coordinates"));
+        }
+        let e = ext.as_slice();
+        // R `.ext_internal()` uses `[xmin, xmax, ymin, ymax]`; `ClipRegion::bbox` expects `[xmin, ymin, xmax, ymax]`.
+        ClipRegion::bbox([e[0], e[2], e[1], e[3]], crs_opt).map_err(to_err)?
+    } else if !geometry_text.trim().is_empty() {
+        ClipRegion::parse(geometry_text, crs_opt).map_err(to_err)?
+    } else if let Some(gv) = geometry_vect {
+        if gv.ds.layers.len() != 1 || gv.ds.layers[0].features.len() != 1 {
+            return Err(savvy::Error::new("`geometry` must contain exactly one polygonal feature"));
+        }
+        let lyr = &gv.ds.layers[0];
+        let Some(g) = &lyr.features[0].geometry else {
+            return Err(savvy::Error::new("null clip geometry"));
+        };
+        if !matches!(g, terrio::Geometry::Polygon { .. } | terrio::Geometry::MultiPolygon(_)) {
+            return Err(savvy::Error::new("`geometry` must contain a polygon or multipolygon feature"));
+        }
+        let mut r = ClipRegion::from_layer(lyr).map_err(to_err)?;
+        if crs_opt.is_some() {
+            r.crs = crs_opt;
+        }
+        r
+    } else if let Some(lr) = like_rast {
+        if template.layer.is_some() || template.where_clause.is_some() || template.sql.is_some() {
+            return Err(savvy::Error::new("`like_layer`, `like_where`, and `like_sql` require a vector template"));
+        }
+        let header = lr.to_lazy_handle()?.header();
+        ClipRegion::from_raster(&header).map_err(to_err)?
+    } else if !like_str.trim().is_empty() {
+        let trimmed = like_str.trim_start();
+        if trimmed.starts_with('{') && !std::path::Path::new(like_str).is_file() {
+            let ds =
+                terrio::memory::open_vector_bytes(like_str.as_bytes().to_vec(), "template.geojson", &Default::default()).map_err(to_err)?;
+            ClipRegion::from_layers(&ds.layers, &template).map_err(to_err)?
+        } else {
+            ClipRegion::from_path(like_str, &template).map_err(to_err)?
+        }
+    } else if let Some(lv) = like_vect {
+        if like_vect_active_only && template.layer.is_none() {
+            ClipRegion::from_layers(std::slice::from_ref(lv.active_layer()?), &template).map_err(to_err)?
+        } else {
+            ClipRegion::from_layers(&lv.ds.layers, &template).map_err(to_err)?
+        }
+    } else {
+        return Err(savvy::Error::new("Provide exactly one of `ext`, `geometry`, or `like`"));
+    };
+
+    let layer_opt = opt_non_empty(layer);
+    let owned_layer;
+    let input_layer = if let Some(sv) = src_vect {
+        sv.active_layer()?
+    } else if !src_str.trim().is_empty() {
+        let trimmed = src_str.trim_start();
+        if trimmed.starts_with('{') && !std::path::Path::new(src_str).is_file() {
+            let mut layers = terrio::memory::open_vector_bytes(src_str.as_bytes().to_vec(), "input.geojson", &Default::default())
+                .map_err(to_err)?
+                .layers;
+            if let Some(name) = layer_opt {
+                layers = select_layers(layers, &[name]).map_err(to_err)?;
+            }
+            if layers.len() != 1 {
+                return Err(savvy::Error::new("`tr_clip_vector()` needs one input layer; select it with `layer`"));
+            }
+            owned_layer = layers.remove(0);
+            &owned_layer
+        } else if terrio::memory::is_geometry_text(src_str) && !std::path::Path::new(src_str).is_file() {
+            let lyr = terrio::memory::parse_geometry_text(src_str, "layer").map_err(to_err)?;
+            if let Some(name) = layer_opt
+                && lyr.name != name
+            {
+                return Err(savvy::Error::new(format!("Layer '{name}' not found")));
+            }
+            owned_layer = lyr;
+            &owned_layer
+        } else {
+            let mut layers = open_vector_layers(
+                src_str,
+                &terrio::VectorOpenOptions {
+                    layers: layer_opt.into_iter().collect(),
+                    spatial_filter: region.input_filter(src_str),
+                    ..Default::default()
+                },
+            )
+            .map_err(to_err)?;
+            if layers.len() != 1 {
+                return Err(savvy::Error::new("`tr_clip_vector()` needs one input layer; select it with `layer`"));
+            }
+            owned_layer = layers.remove(0);
+            &owned_layer
+        }
+    } else {
+        return Err(savvy::Error::new("`x` must be a `terrio_vect` or vector path, URL, or GeoJSON string"));
+    };
+
+    let out = clip_vector(input_layer, &region).map_err(to_err)?;
+    Ok(TrVect::from_layer(out, VectorDriver::GeoJSON))
 }
