@@ -554,7 +554,8 @@ The commands are also available through the CLI and MCP. Python has `buffer`, `d
 `convex-hull`, `concave-hull`, `swap-xy`, `set-geom-type`, `combine` and `sort` (see
 [Vector geometry commands](cli.md#vector-geometry-commands)). The per-feature operations are
 `GeometryOp` values (`Simplify`, `Segmentize`, `ConvexHull`, `ConcaveHull(ConcaveHullOptions)`,
-`SwapXy`, `SetGeomType(SetGeomTypeOptions)`), applied to a layer with `vector_geom::apply`, or
+`SwapXy`, `SetGeomType(SetGeomTypeOptions)`, and `MakeValid` and `Clean`, the streamed forms of
+`ops::topology::{make_valid, clean}`), applied to a layer with `vector_geom::apply`, or
 to layers read and written as streams through `VectorTranslateOptions::geometry_op` (which is
 also `ogr2ogr`'s `-simplify`/`-segmentize`). `vector_geom::combine` (`CombineOptions`) and
 `vector_geom::sort` (`SortMethod`) take whole layers; `vector_geom::force_to` is OGR's `forceTo`.

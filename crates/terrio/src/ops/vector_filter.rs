@@ -157,6 +157,7 @@ impl VectorTranslateOptions {
                     | O::SetGeomType(_)
                     | O::Centroid
                     | O::MakeValid
+                    | O::Clean { .. }
                     | O::Buffer { .. },
                 ) => true,
             }
@@ -272,6 +273,7 @@ impl Translator {
                     | crate::ops::vector_geom::GeometryOp::ConvexHull
                     | crate::ops::vector_geom::GeometryOp::ConcaveHull(_)
                     | crate::ops::vector_geom::GeometryOp::MakeValid
+                    | crate::ops::vector_geom::GeometryOp::Clean { .. }
                     | crate::ops::vector_geom::GeometryOp::Buffer { .. }
                     | crate::ops::vector_geom::GeometryOp::Validity
             )

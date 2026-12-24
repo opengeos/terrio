@@ -4072,8 +4072,9 @@ fn osm_sorted(src: &str) -> bool {
     }
 }
 
-/// Whether writing `dst` would overwrite `src` (the same file, or the same shapefile through
-/// another of its files): such conversions read the input whole before writing.
+/// Whether writing `dst` would overwrite `src` (the same file, under any name or hard link, or the
+/// same shapefile through another of its files): such conversions read the input whole before
+/// writing.
 pub(crate) fn same_dataset(src: &str, dst: &str, output: VectorDriver) -> bool {
     let path = if output == VectorDriver::Shapefile { shapefile::output_path(dst) } else { dst.into() };
     let dst = path.to_string_lossy();
@@ -4088,6 +4089,20 @@ pub(crate) fn same_dataset(src: &str, dst: &str, output: VectorDriver) -> bool {
     if let (Ok(a), Ok(b)) = (std::fs::canonicalize(src), std::fs::canonicalize(dst.as_ref()))
         && a == b
     {
+        return true;
+    }
+    // A hard link to it. A Shapefile is written into the files that are there, any of which may be
+    // one the input is read from.
+    let linked = if output == VectorDriver::Shapefile {
+        let input = std::path::Path::new(src);
+        let shapefile_input = VectorDriver::for_extension(src) == Some(VectorDriver::Shapefile);
+        let parts = ["shp", "shx", "dbf"].iter().filter(|_| shapefile_input).filter_map(|ext| shapefile::sidecar(input, ext));
+        let written = ["shp", "shx", "dbf", "cpg", "prj"].map(|ext| if ext == "shp" { path.clone() } else { path.with_extension(ext) });
+        parts.chain([input.to_path_buf()]).any(|read| written.iter().any(|file| crate::ops::same_file(&read, file)))
+    } else {
+        crate::ops::same_file(src, dst.as_ref())
+    };
+    if linked {
         return true;
     }
     match (key(src), key(&dst)) {
