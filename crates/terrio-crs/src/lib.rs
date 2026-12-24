@@ -1881,11 +1881,10 @@ pub fn identify_epsg(wkt: &str) -> Option<u32> {
         if let Some(kind) = kind {
             return datums
                 .iter()
-                .filter_map(|d| epsg::registry().by_datum.get(d))
-                .flatten()
+                .flat_map(|d| epsg::geodetic_on(*d))
                 .copied()
                 .filter(|c| epsg::registry().geodetic.get(c).is_some_and(|g| g.kind == kind) && same(own, *c))
-                // `by_datum` holds current CRSs only.
+                // `geodetic_on` holds current CRSs only.
                 .min_by_key(|c| (!named(*c), *c));
         }
         if own.is_geographic() {
