@@ -302,6 +302,7 @@ struct WarpArgs {
     kernel_version: Option<String>,
     grid_invariant: Option<bool>,
     periodic_longitude: Option<bool>,
+    copy_metadata: Option<bool>,
     geoloc: bool,
     s_srs: Option<String>,
     t_srs: Option<String>,
@@ -373,7 +374,8 @@ impl Drop for WarpProgressScope {
 /// `max`, `med`, `q1`, `q3`, `sum`), `srcNodata` and `dstNodata` (a number, one per band, or
 /// `"none"`), `srcAlpha` and `dstAlpha` (`"auto"`, `"none"`, `"last"`, boolean, or 1-based band
 /// index), `ot`, `cutline` (polygons: a `Dataset`, bytes or GeoJSON), `cropToCutline`, `et`
-/// (the approximate transformer's error in pixels, 0.125 by default) and `wm` (working memory in
+/// (the approximate transformer's error in pixels, 0.125 by default), `copyMetadata` (`false` leaves
+/// out the sources' metadata items, band descriptions and units) and `wm` (working memory in
 /// bytes). `geoloc` requires array metadata; `geolocation: { x, y, pixelStep, lineStep,
 /// pixelOffset, lineOffset, pixelCenter, xBand, yBand, srs }` supplies coordinate rasters for the first source.
 ///
@@ -404,6 +406,7 @@ pub fn warp(src: JsValue, options: JsValue) -> Result<Dataset, JsValue> {
         kernel_version: terrio::ops::warp::KernelVersion::parse_or_configured(a.kernel_version.as_deref()).map_err(js_err)?,
         grid_invariant: a.grid_invariant.unwrap_or_else(|| WarpOptions::default().grid_invariant),
         periodic_longitude: a.periodic_longitude.unwrap_or_else(|| WarpOptions::default().periodic_longitude),
+        copy_metadata: a.copy_metadata.unwrap_or(true),
         geoloc: a.geoloc,
         src_srs: srs(a.s_srs.as_deref())?,
         dst_srs: srs(a.t_srs.as_deref())?,

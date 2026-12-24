@@ -169,18 +169,13 @@ impl TrRast {
     }
 
     // A raster in memory: without a mask, as its dataset, which holds everything.
-    fn from_memory(raster: LazyRaster) -> savvy::Result<Self> {
+    pub(crate) fn from_memory(raster: LazyRaster) -> savvy::Result<Self> {
         if raster.has_mask() {
             return Ok(Self::from_lazy(raster));
         }
         let ds = raster.shared_dataset().ok_or_else(|| savvy::Error::new("the raster is not in memory"))?;
         drop(raster);
         Ok(Self::from_dataset(Arc::unwrap_or_clone(ds)))
-    }
-
-    // A window with its mask, in memory.
-    pub(crate) fn window(&self, window: Window, options: &WindowOptions) -> savvy::Result<Self> {
-        Self::from_memory(self.to_lazy_handle()?.read_window_masked(window, options).map_err(to_err)?)
     }
 
     pub(crate) fn dispatch<T>(
@@ -509,7 +504,7 @@ impl TrRast {
 
         if !needs_unscale {
             let wopts = WindowOptions { bands: band_vec, overview: ov };
-            return self.window(win, &wopts);
+            return Self::from_memory(self.to_lazy_handle()?.read_window_masked(win, &wopts).map_err(to_err)?);
         }
 
         let all_names = self.descriptions()?;

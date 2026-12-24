@@ -38,6 +38,7 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
     (
         (
             "crates/terrio/src/ops/warp",
+            "crates/terrio/src/ops/raster_clip",
             "crates/terrio/src/resampled_read.rs",
             "crates/terrio/src/ops/translate.rs",
             "crates/terrio/src/ops/vrt",
@@ -55,6 +56,7 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
             "translate-overviews",
             "vrt",
             "raster-masks",
+            "pam-metadata",
         ),
     ),
     (

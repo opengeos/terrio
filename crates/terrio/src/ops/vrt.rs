@@ -444,10 +444,15 @@ pub(super) fn is_non_local_reference(path: &str) -> bool {
     (path.contains("://") && !path.starts_with("file://")) || path.starts_with("/vsi")
 }
 
-/// Rejects characters illegal in XML 1.0 (control characters below 0x20 except tab, LF and CR,
-/// as well as U+FFFE and U+FFFF).
+/// Whether XML 1.0 allows a character: not a control character below 0x20 except tab, LF and CR,
+/// nor U+FFFE and U+FFFF.
+fn is_xml_char(c: char) -> bool {
+    (c >= '\x20' || matches!(c, '\t' | '\n' | '\r')) && !matches!(c, '\u{FFFE}' | '\u{FFFF}')
+}
+
+/// Rejects characters illegal in XML 1.0 ([`is_xml_char`]).
 fn check_xml_text(s: &str, field: &str) -> Result<()> {
-    if s.chars().any(|c| (c < '\x20' && !matches!(c, '\t' | '\n' | '\r')) || matches!(c, '\u{FFFE}' | '\u{FFFF}')) {
+    if !s.chars().all(is_xml_char) {
         return Err(Error::InvalidArgument(format!("VRT {field} contains an illegal XML 1.0 character")));
     }
     Ok(())
