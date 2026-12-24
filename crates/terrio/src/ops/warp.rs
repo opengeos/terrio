@@ -2489,7 +2489,7 @@ fn inherit_dataset_items(out: &mut RasterDataset, srcs: &[&RasterDataset], alpha
     for src in &srcs[1..] {
         merge_items(&mut merged, items(src));
     }
-    if let Some((_, v)) = merged.iter_mut().find(|(k, v)| k == "AREA_OR_POINT" && v == "*") {
+    if let Some((_, v)) = merged.iter_mut().find(|(k, v)| k.eq_ignore_ascii_case("AREA_OR_POINT") && v == "*") {
         *v = "Area".into();
     }
     out.raster.metadata = merged;
@@ -2498,7 +2498,7 @@ fn inherit_dataset_items(out: &mut RasterDataset, srcs: &[&RasterDataset], alpha
 /// Drops the metadata items a warp copied, but the raster type, for an operation that warps its
 /// sources and does not keep their items.
 pub(super) fn drop_items(out: &mut RasterDataset) {
-    out.raster.metadata.retain(|(k, _)| k == "AREA_OR_POINT");
+    out.raster.metadata.retain(|(k, _)| k.eq_ignore_ascii_case("AREA_OR_POINT"));
     for band in &mut out.band_metadata {
         band.items.clear();
     }

@@ -491,16 +491,28 @@ mod tests {
         fn a_clip_keeps_dataset_and_band_items() {
             let own = |items: &[(&str, &str)]| items.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
             let mut ds = utm_raster();
-            ds.raster.metadata = own(&[("SENSOR", "ETM"), ("STATISTICS_MEAN", "9"), ("BAND_1#LEVEL", "3"), ("NC_GLOBAL#title", "t")]);
+            ds.raster.metadata = own(&[
+                ("SENSOR", "ETM"),
+                ("CACHE_PATH", "/c"),
+                ("NITF_BLOCKA_1", "x"),
+                ("STATISTICS_MEAN", "9"),
+                ("BAND_1#LEVEL", "3"),
+                ("NC_GLOBAL#title", "t"),
+            ]);
             ds.band_metadata = vec![crate::BandMetadata { items: own(&[("GAIN", "2"), ("STATISTICS_MEAN", "9")]), ..Default::default() }];
             let bbox = ClipExtent::Bbox([500055.0, 4439720.0, 500255.0, 4439900.0], None);
             let mut lazy = LazyRaster::from(ds.clone());
-            // A rectangle of a raster in memory is a `translate`, which keeps every dataset item.
-            let kept = own(&[("SENSOR", "ETM")]);
-            for (extent, in_memory) in [(bbox, ds.raster.metadata.clone()), (region(TRIANGLE_UTM, 32613), kept.clone())] {
+            // A bbox smaller than the raster drops `CACHE_PATH` and `NITF_BLOCKA_*` (in `translate`);
+            // a polygon clip is a warp, so it drops `CACHE_PATH` and keeps `NITF_BLOCKA_*`.
+            let bbox_mem = own(&[("SENSOR", "ETM"), ("STATISTICS_MEAN", "9"), ("BAND_1#LEVEL", "3"), ("NC_GLOBAL#title", "t")]);
+            let bbox_lazy = own(&[("SENSOR", "ETM")]);
+            let poly_kept = own(&[("SENSOR", "ETM"), ("NITF_BLOCKA_1", "x")]);
+            for (extent, in_memory, lazy_expected) in
+                [(bbox, bbox_mem, bbox_lazy), (region(TRIANGLE_UTM, 32613), poly_kept.clone(), poly_kept)]
+            {
                 assert_eq!(clip(&ds, &opts(extent.clone())).unwrap().raster.metadata, in_memory, "{extent:?}");
                 let out = clip_lazy(&mut lazy, &opts(extent.clone())).unwrap().0;
-                assert_eq!(out.raster.metadata, kept, "{extent:?}");
+                assert_eq!(out.raster.metadata, lazy_expected, "{extent:?}");
                 assert_eq!(out.band_metadata[0].items, own(&[("GAIN", "2")]), "{extent:?}");
             }
             ds.raster.metadata = own(&[("SENSOR", "ETM"), ("NITF_BLOCKA_1", "x"), ("TERRIO#X", "1"), ("STATISTICS_MEAN", "9")]);

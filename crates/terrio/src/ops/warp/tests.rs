@@ -295,6 +295,7 @@ fn a_warped_pcraster_map_has_the_target_crs_and_type() {
 
 /// Brightness temperatures, which the reader gives in degrees Celsius, at two forecast hours. A
 /// GRIB's product items would shift them by 273.15 when written, and be `*` for two sources.
+#[cfg(feature = "grib")]
 #[test]
 fn grib_files_warped_to_grib_keep_their_values_and_a_whole_product_section() {
     let dir = tempfile::tempdir().unwrap();
@@ -374,6 +375,25 @@ fn items_the_sources_disagree_on_become_an_asterisk() {
     let lazy = warp_lazy_many(&mut [&mut la, &mut lb], &Default::default()).unwrap();
     assert_eq!(listed(&lazy.raster.metadata), listed(&out.raster.metadata));
     assert_eq!(listed(&lazy.band_metadata[0].items), listed(&out.band_metadata[0].items));
+
+    // A conflicting `AREA_OR_POINT` resolves to `Area` regardless of key case; agreeing values stay.
+    let lower_pt = raster_with_items(10.0, &[("area_or_point", "Point")], &[]);
+    let upper_area = raster_with_items(10.05, &[("AREA_OR_POINT", "Area")], &[]);
+    let upper_pt = raster_with_items(10.05, &[("AREA_OR_POINT", "point")], &[]);
+    assert_eq!(listed(&warp(&[&lower_pt, &upper_area], &Default::default()).unwrap().raster.metadata), ["area_or_point=Area"]);
+    assert_eq!(listed(&warp(&[&lower_pt, &upper_pt], &Default::default()).unwrap().raster.metadata), ["area_or_point=Point"]);
+}
+
+#[test]
+fn a_warped_vrt_preserves_leading_whitespace_in_band_description() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let mut source = raster_with_items(10.0, &[], &[]);
+    source.band_metadata[0].description = Some(" elev".into());
+    crate::write_raster_dataset(&source, &path("in.tif"), &Default::default()).unwrap();
+    warp_to_path(&[path("in.tif")], &Default::default(), &path("out.vrt"), &Default::default()).unwrap();
+    let out = crate::open_raster(&path("out.vrt")).unwrap();
+    assert_eq!(out.band_metadata[0].description.as_deref(), Some(" elev"));
 }
 
 #[test]

@@ -2295,7 +2295,7 @@ pub(crate) mod xml {
         pub fn to_xml(&self) -> String {
             let attrs = self.attrs.iter().map(|(k, v)| format!(" {k}=\"{}\"", escape(v))).collect::<String>();
             let children = self.children.iter().map(Self::to_xml).collect::<String>();
-            let text = if matches!(self.name.as_str(), "SourceFilename" | "SourceDataset") {
+            let text = if matches!(self.name.as_str(), "SourceFilename" | "SourceDataset" | "Description") {
                 escape_filename(&self.text)
             } else {
                 escape(&self.text)

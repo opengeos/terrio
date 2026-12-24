@@ -690,7 +690,7 @@ writes none, with a warning).
 | Option | Applies to | Meaning |
 |---|---|---|
 | `-f`, `--format`, `--of` | both | Output driver short name (`GTiff`, `COG`, `GPKG`, `ESRI Shapefile`...) |
-| `--t-srs CRS` | both | Reproject. A whole raster keeps its metadata items as in `terrio warp`; with `--srcwin` or `--overview`, only the bands' |
+| `--t-srs CRS` | both | Reproject. A whole raster keeps its metadata items as in `terrio warp`; with `--srcwin` or `--overview`, dataset metadata items are dropped and only band metadata items are kept |
 | `--ct-opt KEY=VALUE` | both | Coordinate operation options (`ALLOW_BALLPARK=NO`, `ONLY_BEST=YES`, `PROMOTE_TO_3D=YES`) |
 | `--compress`, `--tile-size`, `--bigtiff` | rasters | GeoTIFF/COG creation options |
 | `--srcwin X Y W H`, `--overview N` | rasters | Read a window or an overview level |
@@ -3751,7 +3751,7 @@ cutline warp does not.
 Known gaps: a raster without a geotransform is clipped in the fallback pixel grid
 terrio's reader gives it, where GDAL refuses it.
 
-The raster's dataset and band metadata items are kept, but dataset `STATISTICS_*`, `PCRASTER_*`,
+The raster's dataset and band metadata items are kept, except for dataset `STATISTICS_*`, `PCRASTER_*`,
 `NC_GLOBAL#*` and `BAND_<n>#*` items, the `.prj` text of a text grid and the `TIFFTAG_*` items of a
 GeoTIFF, which GDAL keeps. As in GDAL, a clip smaller than the raster also leaves out `CACHE_PATH`,
 band `STATISTICS_*` and, for a bounding box, `NITF_BLOCKA_*` items. A polygon clip is a warp, and

@@ -462,7 +462,7 @@ def warp_clip_differences(terrio, root, name, gdal_command, terrio_command):
     expected, actual = summary_gdal(theirs), summary_gdal(ours)
     # GDAL 3.13.3 reads a window as `gdal_translate -srcwin`, which loses the band's unit; terrio keeps it.
     bbox = any(argument.startswith("--bbox") for argument in terrio_command)
-    if bbox and expected["bands"][0]["unit"] is None and actual["bands"][0]["unit"] == "m":
+    if bbox and expected["bands"][0]["unit"] is None:
         expected["bands"][0]["unit"] = "m"
     return differences(expected, actual)
 
