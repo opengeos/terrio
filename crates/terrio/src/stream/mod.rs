@@ -48,11 +48,11 @@ use crate::dataset::{VectorOpenOptions, VectorWriteOptions};
 use crate::drivers::gtiff_update::{Staged, replace_failed, stage_existing};
 #[cfg(feature = "flatgeobuf")]
 use crate::drivers::vector::flatgeobuf as fgb;
-#[cfg(feature = "parquet")]
-use crate::drivers::vector::geoparquet;
 #[cfg(feature = "sqlite")]
 use crate::drivers::vector::gpkg_read;
 use crate::drivers::vector::{csv, geojson, gml, interlis, shapefile};
+#[cfg(feature = "parquet")]
+use crate::drivers::vector::{geoparquet, geoparquet_stored::StoredColumns};
 use crate::formats::VectorDriver;
 use crate::ops::vector_filter::{Translator, VectorTranslateOptions};
 use crate::ops::vector_schema::OgrType;
@@ -142,6 +142,18 @@ trait FeatureSource: Send {
         None
     }
 
+    /// Keeps the fields' columns for a GeoParquet writer to write as the source file stores them
+    /// (see [`geoparquet::ParquetStream::store_columns`]); `None` when the source has none.
+    #[cfg(feature = "parquet")]
+    fn store_columns(&mut self, _used: &[usize]) -> Option<StoredColumns> {
+        None
+    }
+
+    /// The bytes kept beside each feature of the last batch.
+    fn stored_bytes(&self) -> usize {
+        0
+    }
+
     /// The same source from its first feature, with the fields selected so far, when it can start
     /// over without opening the dataset again.
     fn reopen(&self) -> Option<Result<Box<dyn FeatureSource>>> {
@@ -220,6 +232,15 @@ impl FeatureSource for UrlSource {
     #[cfg(feature = "parquet")]
     fn next_record_batch(&mut self, enc: &crate::arrow::ArrowEncoder, max: usize) -> Option<Result<Option<arrow_array::RecordBatch>>> {
         Some(self.inner.next_record_batch(enc, max)?.map_err(|e| self.naming(e)))
+    }
+
+    #[cfg(feature = "parquet")]
+    fn store_columns(&mut self, used: &[usize]) -> Option<StoredColumns> {
+        self.inner.store_columns(used)
+    }
+
+    fn stored_bytes(&self) -> usize {
+        self.inner.stored_bytes()
     }
 
     fn set_batch_bytes(&mut self, bytes: usize) {
@@ -625,7 +646,8 @@ impl FeatureReader {
             self.started = true;
             match self.source.next_batch()? {
                 Some(batch) => {
-                    let sizes = crate::par::map_range(batch.len(), |i| feature_size(&batch[i]));
+                    let beside = self.source.stored_bytes();
+                    let sizes = crate::par::map_range(batch.len(), |i| feature_size(&batch[i]).saturating_add(beside));
                     self.buffered += sizes.iter().sum::<usize>();
                     self.buffer.extend(batch.into_iter().zip(sizes));
                 }
@@ -2432,6 +2454,14 @@ impl FeatureSource for ParquetSource {
         self.skip_geometry = true;
         Ok(true)
     }
+
+    fn store_columns(&mut self, used: &[usize]) -> Option<StoredColumns> {
+        self.stream.store_columns(used)
+    }
+
+    fn stored_bytes(&self) -> usize {
+        self.stream.stored_bytes()
+    }
 }
 
 // GeoPackage
@@ -2813,6 +2843,17 @@ fn select_early(reader: &mut FeatureReader, o: &VectorTranslateOptions) -> Resul
         reader.skip_geometry()?;
     }
     Ok(())
+}
+
+/// Has `reader`, narrowed by [`select_early`], keep its fields' columns for a GeoParquet writer (see
+/// [`FeatureSource::store_columns`]): its features have the values of the fields `-where` tests only.
+#[cfg(feature = "parquet")]
+fn store_columns(reader: &mut FeatureReader, o: &VectorTranslateOptions) -> Result<Option<StoredColumns>> {
+    let expression = o.where_clause.as_deref().map(crate::ops::sql::Expression::parse).transpose()?;
+    let schema = &reader.layer.schema;
+    let used: Vec<usize> =
+        expression.iter().flat_map(|e| e.fields()).filter_map(|name| crate::ops::sql::field_index(schema, name)).collect();
+    Ok(reader.source.store_columns(&used))
 }
 
 /// Whether the writer of a driver needs a [`LayerProfile`] of the features of `layer` (its
@@ -4201,12 +4242,24 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     // without the first pass that found its fields, a remote FlatGeobuf file from its one download),
     // before the selection below narrows it; one that cannot is opened again. A layer that needs no
     // profile is not reopened.
-    let profiled = Translator::new(reader.layer(), &options.translate).is_ok_and(|t| profile_first(driver, t.schema(), &options.write));
+    // Between GeoParquet files, neither: the columns are written as the source stores them. Only a
+    // GeoArrow geometry column takes its type from the features.
+    #[cfg(feature = "parquet")]
+    let stores = driver == VectorDriver::Parquet && !options.write.parquet.sort_by_bbox && options.translate.keeps_rows();
+    #[cfg(not(feature = "parquet"))]
+    let stores = false;
+    let unprofiled = stores && options.write.parquet.geometry_encoding == Default::default();
+    let profiled = !(unprofiled && VectorDriver::for_extension(src) == Some(VectorDriver::Parquet))
+        && Translator::new(reader.layer(), &options.translate).is_ok_and(|t| profile_first(driver, t.schema(), &options.write));
     let again = if profiled { reader.reopen().and_then(Result::ok) } else { None };
     reader.set_chunk_bytes(chunk_bytes);
     select_early(&mut reader, &options.translate)?;
     let mut translator = Translator::new(reader.layer(), &options.translate)?;
-    let profile = if profile_first(driver, translator.schema(), &options.write) {
+    #[cfg(feature = "parquet")]
+    let stored = if stores { store_columns(&mut reader, &options.translate)? } else { None };
+    #[cfg(feature = "parquet")]
+    let unprofiled = unprofiled && stored.is_some();
+    let profile = if !unprofiled && profile_first(driver, translator.schema(), &options.write) {
         let mut first = match again {
             Some(again) => again,
             None => open_layers(src, &options.open, chunk)?.remove(0),
@@ -4225,7 +4278,27 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
         None
     };
     let schema = translator.schema().clone();
-    let next = move || if translator.is_done() { Ok(None) } else { reader.read_chunk(chunk)?.map(|c| translator.apply(c)).transpose() };
+    #[cfg(feature = "parquet")]
+    let profile = match &stored {
+        Some(stored) => {
+            let mut p = profile.unwrap_or_else(|| LayerProfile::new(&schema));
+            p.stored = Some(stored.select(translator.source_fields()));
+            Some(p)
+        }
+        None => profile,
+    };
+    let next = move || {
+        if translator.is_done() {
+            return Ok(None);
+        }
+        let Some(c) = reader.read_chunk(chunk)? else { return Ok(None) };
+        // The chunks before this one are written.
+        #[cfg(feature = "parquet")]
+        if let (Some(stored), Some(f)) = (&stored, c.features.first()) {
+            stored.drop_before(f.fid);
+        }
+        translator.apply(c).map(Some)
+    };
     if write_layer(dst, driver, &schema, profile.as_ref(), &options.write, next)? {
         return Ok(());
     }

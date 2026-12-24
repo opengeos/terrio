@@ -4695,7 +4695,7 @@ def suite_vector_dataset(ctx):
         "Natural Earth countries and places, US and Tennessee counties, Las Vegas roads and "
         "a GPS trace: OGR_SCHEMA members, created schemas, field type conversions, "
         "GeoJSON and TopoJSON list properties (types, and values converted and read back by GDAL), "
-        "Parquet list column types, "
+        "Parquet list columns (types, and values converted to GeoParquet and read back by GDAL), "
         "concatenated, partitioned and point layers read back by GDAL. Values exact; "
         "coordinates of layers reprojected to a common CRS within 1e-9 (degrees) or 1e-6 "
         "(metres). Int16, Float32 and JSON subtypes stored without the subtype are within "

@@ -79,12 +79,14 @@ as_terra.terrio_rast <- function(x, ...) {
   }
   # Fast zero-copy file handoff when lazily backed by a local raster file that is still the
   # one the handle opened (a replaced file would give terra other values than the handle).
-  if (isTRUE(.rast_handle(x)$is_lazy()) && !is.null(x$path) && is.null(x$raw) &&
-      !is.null(x$file_stamp) && identical(x$file_stamp, .file_stamp(x$path))) {
-    sr_try <- tryCatch(terra::rast(x$path), error = function(e) NULL)
+  rast_path <- .env_field(x, "path")
+  rast_stamp <- .env_field(x, "file_stamp")
+  if (isTRUE(.rast_handle(x)$is_lazy()) && !is.null(rast_path) && is.null(.env_field(x, "raw")) &&
+      !is.null(rast_stamp) && identical(rast_stamp, .file_stamp(rast_path))) {
+    sr_try <- tryCatch(terra::rast(rast_path), error = function(e) NULL)
     if (!is.null(sr_try)) {
       sr_try <- .mask_terra(x, sr_try)
-      if (!is.null(x$crs_override)) {
+      if (!is.null(.env_field(x, "crs_override"))) {
         terra::crs(sr_try) <- tr_crs(x)$wkt
       }
       # The same band names whichever path converts the raster.
