@@ -2332,7 +2332,39 @@ pub(crate) fn spare_tile(like: &tiff::decoder::DecodingResult, bytes: usize, cop
     spare
 }
 
-/// Drops the buffers that [`release_tiles`] held.
+/// Gives the buffers of `chunks`, whose samples were copied, to the next ones that a read decodes, one for
+/// each thread at most. The read is to hold a [`ReusedTiles`].
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn reuse_tiles(chunks: &mut Vec<DecodedChunk>) {
+    let most = crate::par::threads();
+    for (_, tile, _) in chunks.drain(..) {
+        let dropped = {
+            let mut state = DECODE_POOL.lock();
+            state.renew(crate::par::fork_generation());
+            state.spares.reuse(tile, most, std::time::Instant::now())
+        };
+        drop(dropped);
+    }
+}
+
+/// Of a read that keeps none of its tiles: the spare buffers are dropped at its start, which makes room for
+/// its output, and at its end.
+pub(crate) struct ReusedTiles(());
+
+impl ReusedTiles {
+    pub(crate) fn new() -> Self {
+        drop_spare_tiles();
+        Self(())
+    }
+}
+
+impl Drop for ReusedTiles {
+    fn drop(&mut self) {
+        drop_spare_tiles();
+    }
+}
+
+/// Drops the buffers that [`release_tiles`] and [`reuse_tiles`] held.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn drop_spare_tiles() {
     let dropped = DECODE_POOL.lock().spares.clear();

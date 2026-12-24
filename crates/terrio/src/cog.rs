@@ -5459,10 +5459,7 @@ impl TiffRaster {
         // Nor does a read of a copy that reads each chunk once ([`crate::block_cache::read_once`]).
         let whole = whole_uncached && blocks_beyond_one && w == Window::full(lw, lh) && (planar || bands.iter().copied().eq(1..=spp));
         let keep = caching && !whole && !crate::block_cache::reading_once();
-        if !keep {
-            // Room for the output, which takes the place of the chunks.
-            crate::geotiff::drop_spare_tiles();
-        }
+        let _reused = (!keep).then(crate::geotiff::ReusedTiles::new);
         let mut misses: Vec<u32> = if caching {
             let mut misses = Vec::new();
             crate::dataset::fallible::reserve(&mut misses, wanted.len(), what)?;
@@ -6426,8 +6423,9 @@ impl ChunkPlaces {
                     place_in(&mut out.clone(), &vals, &ChunkGeom { x0, y0, dw: *dw, dh: *dh, spp: self.spp }, self.window, map);
                 }
             }
-            if let Some((handle, ifd)) = cached {
-                crate::block_cache::insert_many(handle, ifd, chunks);
+            match cached {
+                Some((handle, ifd)) => crate::block_cache::insert_many(handle, ifd, chunks),
+                None => crate::geotiff::reuse_tiles(chunks),
             }
             Ok(())
         })

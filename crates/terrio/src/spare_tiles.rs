@@ -7,6 +7,9 @@
 //! [`KEEP`] at most, and only once a file closed was followed within that time by one that decodes tiles of
 //! the same type and size. Together with the chunks in the block cache, they take no more than it may
 //! hold.
+//!
+//! A read that keeps no tile, of a whole image, hands the tiles it has copied to its next ones the same way
+//! ([`SpareTiles::reuse`]), a few at a time, and drops them at its end.
 
 use std::mem::Discriminant;
 use std::time::{Duration, Instant};
@@ -66,11 +69,13 @@ pub(crate) struct SpareTiles {
     last: Option<(Kind, Instant)>,
     /// Whether tiles of that kind were asked for in the [`KEEP`] after they were released.
     followed: bool,
+    /// Whether they are the tiles of a read that goes on.
+    reused: bool,
 }
 
 impl SpareTiles {
     pub(crate) const fn new() -> Self {
-        Self { tiles: Vec::new(), last: None, followed: false }
+        Self { tiles: Vec::new(), last: None, followed: false, reused: false }
     }
 
     /// When the buffers held are to be dropped.
@@ -83,6 +88,10 @@ impl SpareTiles {
     /// drop once it holds no lock. So are `less` of them at a file's first tile: those that make room for the
     /// buffers its decoder allocates itself, copied to the ones handed out.
     pub(crate) fn take(&mut self, kind: Kind, less: usize, now: Instant, dropped: &mut Vec<DecodingResult>) -> Option<DecodingResult> {
+        if less > 0 && self.reused {
+            // Its decoder gets the memory of the tile dropped before, without a copy.
+            return None;
+        }
         match self.last {
             Some((last, at)) if last == kind => {
                 if now > at + KEEP {
@@ -122,10 +131,30 @@ impl SpareTiles {
         tiles.append(&mut held);
         self.last = Some((kind, now));
         self.followed = false;
+        self.reused = false;
+    }
+
+    /// Takes a `tile` that a read has copied, for its next one, and gives back the buffers to drop: `tile`
+    /// itself when `most` are held or it is of no kind that is.
+    pub(crate) fn reuse(&mut self, tile: DecodingResult, most: usize, now: Instant) -> Vec<DecodingResult> {
+        let Some(kind) = Kind::of(&tile) else { return vec![tile] };
+        let mut dropped = Vec::new();
+        if self.last.is_none_or(|(last, _)| last != kind) {
+            dropped.append(&mut self.tiles);
+        }
+        self.last = Some((kind, now));
+        self.reused = true;
+        if self.tiles.len() < most {
+            self.tiles.push(tile);
+        } else {
+            dropped.push(tile);
+        }
+        dropped
     }
 
     /// Takes the buffers held, whatever their age.
     pub(crate) fn clear(&mut self) -> Vec<DecodingResult> {
+        self.reused = false;
         std::mem::take(&mut self.tiles)
     }
 }
@@ -164,11 +193,23 @@ mod tests {
         assert!(spares.take(kind(SIZE), 0, later, &mut dropped).is_some());
         assert_eq!(spares.until(), Some(later + KEEP));
         // Less those the first tile of a file asks to drop.
-        let mut spares = SpareTiles { tiles: tiles(5, SIZE), last: Some((kind(SIZE), now)), followed: false };
+        let mut spares = SpareTiles { tiles: tiles(5, SIZE), last: Some((kind(SIZE), now)), followed: false, reused: false };
         assert!(spares.take(kind(SIZE), 2, now, &mut dropped).is_some());
         assert!(spares.take(kind(SIZE), 2, now, &mut dropped).is_some());
         assert_eq!((dropped.len(), spares.tiles.len()), (2, 1));
         dropped.clear();
+        // The tiles of a read, for its next ones: as many as asked for, and none to copy to.
+        let mut spares = SpareTiles::new();
+        for (dropped, tile) in [0, 0, 1].into_iter().zip(tiles(3, SIZE)) {
+            assert_eq!(spares.reuse(tile, 2, now).len(), dropped);
+        }
+        assert!(spares.take(kind(SIZE), 1, now, &mut dropped).is_none());
+        assert!(spares.take(kind(SIZE), 0, now, &mut dropped).is_some());
+        assert_eq!((dropped.len(), spares.tiles.len()), (0, 1));
+        // One of another size takes their place, and a small one is not held.
+        assert_eq!(spares.reuse(tiles(1, 2 * SIZE).remove(0), 2, now).len(), 1);
+        assert_eq!(spares.reuse(tiles(1, 64).remove(0), 2, now).len(), 1);
+        assert_eq!(spares.clear().len(), 1);
         // A tile of another size, or of another type, drops them.
         assert!(spares.take(kind(SIZE * 2), 0, now, &mut dropped).is_none());
         assert_eq!((dropped.len(), spares.until()), (1, None));
@@ -184,7 +225,7 @@ mod tests {
     #[test]
     fn held_within_bounds() {
         let (now, late) = (Instant::now(), Instant::now() + KEEP * 2);
-        let followed = |last: Instant| SpareTiles { tiles: Vec::new(), last: Some((kind(SIZE), last)), followed: true };
+        let followed = |last: Instant| SpareTiles { tiles: Vec::new(), last: Some((kind(SIZE), last)), followed: true, reused: false };
         let mut dropped = Vec::new();
         let mut spares = followed(now);
         spares.release(&mut tiles(3, SIZE), ROOM, true, now);
