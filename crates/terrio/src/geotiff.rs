@@ -300,6 +300,26 @@ impl Seek for RemoteTagReader {
     }
 }
 
+#[derive(Debug)]
+struct TiffTagParseError(&'static str);
+
+impl std::fmt::Display for TiffTagParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for TiffTagParseError {}
+
+fn tiff_tag_parse_error(message: &'static str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, TiffTagParseError(message))
+}
+
+#[cfg(remote)]
+fn is_tiff_tag_parse_error(err: &std::io::Error) -> bool {
+    err.get_ref().is_some_and(|e| e.is::<TiffTagParseError>())
+}
+
 #[cfg(remote)]
 fn remote_changed_error() -> crate::Error {
     crate::Error::Http("the remote file changed while it was being read".into())
@@ -393,13 +413,8 @@ pub(crate) fn read_remote_geo_tags(path: &str) -> crate::Result<Option<RemoteGeo
             if in_zip && crate::vsi::sozip::is_sozip_index_error(&err) {
                 return Ok(None);
             }
-            #[cfg(not(target_family = "wasm"))]
-            let sozip_decode_failed = in_zip && crate::vsi::sozip::is_sozip_decode_error(&err);
-            #[cfg(target_family = "wasm")]
-            let sozip_decode_failed = false;
-            if !sozip_decode_failed
-                && (err.kind() == std::io::ErrorKind::InvalidData
-                    || (err.kind() == std::io::ErrorKind::UnexpectedEof && reader.stream_position().is_ok_and(|pos| pos >= file_len)))
+            if is_tiff_tag_parse_error(&err)
+                || (err.kind() == std::io::ErrorKind::UnexpectedEof && reader.stream_position().is_ok_and(|pos| pos >= file_len))
             {
                 None
             } else {
@@ -571,10 +586,8 @@ fn read_geo_tags_impl<const ENGINE: bool, R: Read + Seek>(
             12 => 8, // DOUBLE
             _ => continue,
         };
-        let len = usize::try_from(n)
-            .ok()
-            .and_then(|n| n.checked_mul(size))
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "TIFF tag length overflow"))?;
+        let len =
+            usize::try_from(n).ok().and_then(|n| n.checked_mul(size)).ok_or_else(|| tiff_tag_parse_error("TIFF tag length overflow"))?;
         if len > 1 << 24 {
             continue;
         }
@@ -1008,7 +1021,7 @@ fn skip_remaining_ifd_entries<R: Seek>(f: &mut R, count: u64, entry_len: usize) 
         let next = (count - 4096)
             .checked_mul(entry_len as u64)
             .and_then(|bytes| position.checked_add(bytes))
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "TIFF directory offset overflow"))?;
+            .ok_or_else(|| tiff_tag_parse_error("TIFF directory offset overflow"))?;
         f.seek(SeekFrom::Start(next))?;
     }
     Ok(())

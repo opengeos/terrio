@@ -633,5 +633,22 @@ mod remote_tests {
         let malformed_url = format!("/vsizip/{{{base}/malformed_tif.zip}}/bad.tif");
         assert!(terrio::read_gcps(&malformed_url).unwrap().is_empty());
         assert!(terrio::ops::rpc::read_rpc(&malformed_url).unwrap().is_none());
+
+        // Malformed BigTIFF with an overflowing tag length (TiffTagParseError) still yields None.
+        let mut overflow_tif = Vec::new();
+        overflow_tif.extend_from_slice(b"II");
+        overflow_tif.extend_from_slice(&43u16.to_le_bytes());
+        overflow_tif.extend_from_slice(&8u16.to_le_bytes());
+        overflow_tif.extend_from_slice(&0u16.to_le_bytes());
+        overflow_tif.extend_from_slice(&16u64.to_le_bytes());
+        overflow_tif.extend_from_slice(&1u64.to_le_bytes());
+        overflow_tif.extend_from_slice(&33922u16.to_le_bytes()); // MODEL_TIEPOINT
+        overflow_tif.extend_from_slice(&12u16.to_le_bytes()); // DOUBLE (8 bytes)
+        overflow_tif.extend_from_slice(&(u64::MAX / 2).to_le_bytes()); // overflows usize * 8
+        overflow_tif.extend_from_slice(&0u64.to_le_bytes());
+        std::fs::write(dir.path().join("overflow.tif"), &overflow_tif).unwrap();
+        let overflow_url = format!("{base}/overflow.tif");
+        assert!(terrio::read_gcps(&overflow_url).unwrap().is_empty());
+        assert!(terrio::ops::rpc::read_rpc(&overflow_url).unwrap().is_none());
     }
 }

@@ -1175,33 +1175,13 @@ impl std::fmt::Display for SozipIndexError {
 
 impl std::error::Error for SozipIndexError {}
 
-#[derive(Debug)]
-struct SozipDecodeError(String);
-
-impl std::fmt::Display for SozipDecodeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for SozipDecodeError {}
-
 fn index_error(message: &'static str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, SozipIndexError(message))
-}
-
-fn decode_error(message: impl Into<String>) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::InvalidData, SozipDecodeError(message.into()))
 }
 
 #[cfg(remote)]
 pub(crate) fn is_sozip_index_error(err: &std::io::Error) -> bool {
     err.get_ref().is_some_and(|e| e.is::<SozipIndexError>())
-}
-
-#[cfg(remote)]
-pub(crate) fn is_sozip_decode_error(err: &std::io::Error) -> bool {
-    err.get_ref().is_some_and(|e| e.is::<SozipDecodeError>())
 }
 
 /// Independent, bounded-memory decoding of one chunk. Input position is explicit
@@ -1309,22 +1289,22 @@ impl ChunkDecoder {
             let status = self
                 .decoder
                 .decompress(&self.input[self.at..self.len], target, flate2::FlushDecompress::None)
-                .map_err(|error| decode_error(error.to_string()))?;
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
             self.at += (self.decoder.total_in() - before.0) as usize;
             let made = (self.decoder.total_out() - before.1) as usize;
             if self.decoder.total_out() > self.expected {
-                return Err(decode_error("chunk has excess decoded output"));
+                return Err(chunk_error("chunk has excess decoded output"));
             }
             produced += made;
             if status == flate2::Status::StreamEnd {
                 if self.decoder.total_in() != self.compressed_size || self.decoder.total_out() != self.expected {
-                    return Err(decode_error("chunk compressed or decoded size mismatch"));
+                    return Err(chunk_error("chunk compressed or decoded size mismatch"));
                 }
                 self.finished = true;
                 return Ok(produced);
             }
             if before == (self.decoder.total_in(), self.decoder.total_out()) {
-                return Err(decode_error("chunk stream is truncated"));
+                return Err(chunk_error("chunk stream is truncated"));
             }
             if produced > 0 && self.decoder.total_out() < self.expected {
                 return Ok(produced);
@@ -1555,7 +1535,7 @@ impl Read for MemberReader {
             while decoder.position() < relative {
                 let take = (relative - decoder.position()).min(bytes.len() as u64) as usize;
                 if decoder.read(&mut *self.inner, &mut bytes[..take])? == 0 {
-                    return Err(decode_error("short SOZip chunk"));
+                    return Err(chunk_error("short SOZip chunk"));
                 }
             }
             let wanted = (decoder.expected - relative).min(64 * 1024) as usize;
@@ -1564,7 +1544,7 @@ impl Read for MemberReader {
             while n < wanted {
                 let made = decoder.read(&mut *self.inner, &mut bytes[n..])?;
                 if made == 0 {
-                    return Err(decode_error("short SOZip chunk"));
+                    return Err(chunk_error("short SOZip chunk"));
                 }
                 n += made;
             }

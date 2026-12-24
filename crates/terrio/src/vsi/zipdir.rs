@@ -156,6 +156,8 @@ fn read_directory(r: &mut dyn ReadSeek, limits: Option<&crate::vfs::ZipLimits>, 
             cd_offset = u64_at(&z, 48);
         }
     }
+    // Match `vfs::check_directory`: adjust offsets for non-ZIP64 archives with prepended data
+    // while leaving ZIP64 offsets unshifted.
     let mut archive_offset = 0u64;
     if !is_zip64 && !details {
         let candidate = eocd_offset.checked_sub(cd_size).and_then(|start| start.checked_sub(cd_offset)).unwrap_or(0);
@@ -470,5 +472,42 @@ mod tests {
         bytes[at] ^= 0xFF;
         assert!(extract(&mut std::io::Cursor::new(bytes), &cd[2], &mut Vec::new()).is_err());
         assert!(central_directory(&mut std::io::Cursor::new(b"not a zip at all, really not".to_vec())).is_err());
+    }
+
+    #[test]
+    fn reads_local_prepended_archive_and_leaves_zip64_unshifted() {
+        let mut plain = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut plain);
+            let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            zip.start_file("hello.txt", stored).unwrap();
+            zip.write_all(b"prepended-ok").unwrap();
+            zip.finish().unwrap();
+        }
+        let mut prefixed = b"SFX-PREAMBLE\0".to_vec();
+        prefixed.extend_from_slice(&plain.into_inner());
+        let mut cursor = std::io::Cursor::new(prefixed);
+        let cd = central_directory(&mut cursor).unwrap();
+        assert_eq!(cd.len(), 1);
+        assert_eq!(cd[0].name, "hello.txt");
+        let mut out = Vec::new();
+        extract(&mut cursor, &cd[0], &mut out).unwrap();
+        assert_eq!(out, b"prepended-ok");
+
+        // Match `vfs::check_directory`: ZIP64 archives with prepended bytes stay unshifted.
+        let mut zip64 = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut zip64);
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored).large_file(true);
+            zip.start_file("big.txt", opts).unwrap();
+            zip.write_all(b"zip64").unwrap();
+            zip.finish().unwrap();
+        }
+        let mut z64_bytes = zip64.into_inner();
+        let eocd = z64_bytes.windows(4).rposition(|w| w == EOCD.to_le_bytes()).unwrap();
+        z64_bytes[eocd + 16..eocd + 20].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        let mut prefixed_z64 = b"SFX-PREAMBLE\0".to_vec();
+        prefixed_z64.extend_from_slice(&z64_bytes);
+        assert!(central_directory(&mut std::io::Cursor::new(prefixed_z64)).is_err());
     }
 }
