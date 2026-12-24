@@ -2232,37 +2232,20 @@ impl Def {
     /// Records whether PROJ resolves the CRS of WKT `w` (read as EPSG `code`, if any) and the area
     /// it then uses: that of the CRS it finds by the WKT's name, even one that differs, else none.
     /// A CRS whose datum is renamed keeps the code's area, as PROJ's way through its ballpark is
-    /// not followed yet: routes with it are those of the code. Remembered by WKT, as `Def::new`
-    /// runs for many accessors, up to 1 MiB of WKT text: then all is forgotten, and the cache fills
-    /// again.
+    /// not followed yet: routes with it are those of the code. [`Def::shared`] keeps the resulting
+    /// definition across accessors.
     fn record_proj_resolution(&mut self, w: &str, code: Option<u32>) {
-        // By code, then by WKT (looked up without allocating), with the bytes of WKT text held.
-        type Seen = (HashMap<Option<u32>, HashMap<String, Option<Resolution>>>, usize);
-        static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
-        let known = SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|s| s.0.get(&code)?.get(w).copied());
-        let r = known.unwrap_or_else(|| {
-            // A CRS PROJ finds by the name of a WKT terrio reads as no code: the WKT matches it
-            // when terrio reads them alike (conversion, ellipsoid, datum).
-            let alike = |found: u32| {
-                Def::shared(&SpatialRef { epsg: Some(found), ..Default::default() }).is_ok_and(|f| {
-                    self.same_conversion_within(&f, 1e-6)
-                        && crate::fits::same_ellipsoid(&self.ell, &f.ell)
-                        && self.datum.is_some()
-                        && self.datum == f.datum
-                })
-            };
-            let r = crate::parsed::tree(w).and_then(|root| proj_resolution(&root, code, self.geog, &alike));
-            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-            let seen = seen.get_or_insert_with(Default::default);
-            // At most 1 MiB of WKT text kept.
-            if seen.1 + w.len() > 1 << 20 {
-                *seen = Default::default();
-            }
-            if seen.0.entry(code).or_default().insert(w.to_string(), r).is_none() {
-                seen.1 += w.len();
-            }
-            r
-        });
+        // A CRS PROJ finds by the name of a WKT terrio reads as no code: the WKT matches it
+        // when terrio reads them alike (conversion, ellipsoid, datum).
+        let alike = |found: u32| {
+            Def::shared(&SpatialRef { epsg: Some(found), ..Default::default() }).is_ok_and(|f| {
+                self.same_conversion_within(&f, 1e-6)
+                    && crate::fits::same_ellipsoid(&self.ell, &f.ell)
+                    && self.datum.is_some()
+                    && self.datum == f.datum
+            })
+        };
+        let r = crate::parsed::tree(w).and_then(|root| proj_resolution(&root, code, self.geog, &alike));
         if let Some(r) = r
             && !r.resolved
         {
@@ -2292,15 +2275,9 @@ fn axis_directions(n: &wkt1::Node, north_first: bool) -> Vec<String> {
     }
 }
 
-/// The directions of an EPSG CRS's axes, parsed once per code.
+/// The directions of an EPSG CRS's axes, read from the parsed registry WKT tree.
 fn registered_axes(code: u32) -> Option<Vec<String>> {
-    type Seen = HashMap<u32, Option<Vec<String>>>;
-    static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    seen.get_or_insert_with(Default::default)
-        .entry(code)
-        .or_insert_with(|| epsg::get(code).and_then(|e| wkt1::parse(&e.wkt)).map(|r| axis_directions(&r, false)))
-        .clone()
+    epsg::get(code).and_then(|e| crate::parsed::tree(&e.wkt)).map(|r| axis_directions(&r, false))
 }
 
 /// How PROJ 9.8.1 resolves the geographic or projected CRS of WKT `root`, which terrio reads as
@@ -3250,5 +3227,30 @@ mod vertical_wkt_tests {
         let bare = r#"VERT_CS["height",VERT_DATUM["d",2005],AXIS["height",UP]]"#;
         let valid = Def::from_wkt(&format!(r#"COMPD_CS["compound",{horizontal},{bare}]"#)).unwrap();
         assert_eq!(valid.vertical.as_ref().unwrap().to_meter, 1.0);
+    }
+
+    #[test]
+    fn registered_axes_reads_from_parsed_registry_wkt() {
+        let s = |vals: &[&str]| Some(vals.iter().map(|v| (*v).to_string()).collect::<Vec<_>>());
+        assert_eq!(super::registered_axes(4326), s(&["north", "east"]));
+        assert_eq!(super::registered_axes(32632), s(&["east", "north"]));
+        assert_eq!(super::registered_axes(3044), s(&["north", "east"]));
+        assert_eq!(super::registered_axes(999_999), None);
+    }
+
+    #[test]
+    fn shared_preserves_unresolved_state_across_repeated_lookups() {
+        let renamed = r#"GEOGCRS["Custom NAD83",DATUM["Local datum",ELLIPSOID["GRS 1980",6378137,298.257222101,LENGTHUNIT["metre",1]],ID["EPSG",6269]],CS[ellipsoidal,2],AXIS["latitude",north],AXIS["longitude",east],ANGLEUNIT["degree",0.0174532925199433]]"#;
+        let foreign = r#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433],AUTHORITY["LOCAL","1"]]"#;
+        for wkt in [renamed, foreign] {
+            let sr = SpatialRef::from_wkt_text(wkt);
+            let built = Def::build(&sr).unwrap();
+            let first = Def::shared(&sr).unwrap();
+            let second = Def::shared(&sr).unwrap();
+            assert_eq!(first.unresolved(), built.unresolved(), "{wkt}");
+            assert_eq!(first.area, built.area, "{wkt}");
+            assert_eq!(second.unresolved(), built.unresolved(), "{wkt}");
+            assert_eq!(second.area, built.area, "{wkt}");
+        }
     }
 }
