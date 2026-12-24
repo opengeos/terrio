@@ -48,6 +48,9 @@ def test_in_memory_assign_crs_and_band_descriptions() -> None:
     with pytest.raises(ValueError, match="sequence"):
         r.assign_band_descriptions("ab")  # type: ignore[arg-type]
 
+    with pytest.raises(ValueError, match="sequence"):
+        r.assign_band_descriptions({"red", "green"})  # type: ignore[arg-type]
+
 
 def test_lazy_geotiff_assign_does_not_modify_source_and_stays_consistent(tmp_path) -> None:
     """Lazy GeoTIFF assignments leave disk untouched, persist on write, and sync `_readers`."""

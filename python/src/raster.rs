@@ -101,6 +101,16 @@ impl Readers {
         }
     }
 
+    fn sync(&self, r: &mut LazyRaster) -> terrio::Result<()> {
+        if let Some(srs) = &*self.crs_override.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            r.assign_crs(srs);
+        }
+        if let Some(names) = &*self.descriptions_override.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            r.assign_band_descriptions(names)?;
+        }
+        Ok(())
+    }
+
     /// Opens another reader with the options the raster was opened with, on whatever thread.
     fn open(&self) -> terrio::Result<LazyRaster> {
         let mut r = if let Some(template) = &self.template {
@@ -110,12 +120,7 @@ impl Readers {
             let _scope = self.options.enter();
             terrio::open_raster_lazy(&self.path)?
         };
-        if let Some(srs) = &*self.crs_override.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
-            r.assign_crs(srs);
-        }
-        if let Some(names) = &*self.descriptions_override.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
-            r.assign_band_descriptions(names)?;
-        }
+        self.sync(&mut r)?;
         Ok(r)
     }
 
@@ -168,9 +173,11 @@ impl PyRaster {
             None => py.detach_result(|| readers.open()).py()?,
         };
         let out = read(&mut reader);
-        let mut spare = lock();
-        if spare.len() < MAX_SPARE_READERS {
-            spare.push(reader);
+        if readers.sync(&mut reader).is_ok() {
+            let mut spare = lock();
+            if spare.len() < MAX_SPARE_READERS {
+                spare.push(reader);
+            }
         }
         out
     }
@@ -806,7 +813,7 @@ impl PyRaster {
             Some(s) if !s.is_empty() => SpatialRef::parse_literal(s).py()?,
             _ => SpatialRef::default(),
         };
-        slf.try_borrow_mut()?.inner.assign_crs(&srs);
+        slf.try_borrow_mut().map_err(|_| invalid("cannot modify raster while a read is in progress"))?.inner.assign_crs(&srs);
         let py = slf.py();
         if let Ok(readers) = slf.getattr(pyo3::intern!(py, "_readers"))
             && let Ok(readers) = readers.cast::<Readers>()
@@ -830,7 +837,9 @@ impl PyRaster {
         if descriptions.is_instance_of::<pyo3::types::PyString>() || descriptions.is_instance_of::<pyo3::types::PyBytes>() {
             return Err(invalid("descriptions must be a sequence of strings or None, not a single string"));
         }
-        let names: Vec<String> = descriptions
+        let seq =
+            descriptions.cast::<pyo3::types::PySequence>().map_err(|_| invalid("descriptions must be a sequence of strings or None"))?;
+        let names: Vec<String> = seq
             .try_iter()
             .map_err(|_| invalid("descriptions must be a sequence of strings or None"))?
             .map(|item| {
@@ -842,7 +851,11 @@ impl PyRaster {
                 }
             })
             .collect::<PyResult<_>>()?;
-        slf.try_borrow_mut()?.inner.assign_band_descriptions(&names).py()?;
+        slf.try_borrow_mut()
+            .map_err(|_| invalid("cannot modify raster while a read is in progress"))?
+            .inner
+            .assign_band_descriptions(&names)
+            .py()?;
         let py = slf.py();
         if let Ok(readers) = slf.getattr(pyo3::intern!(py, "_readers"))
             && let Ok(readers) = readers.cast::<Readers>()
