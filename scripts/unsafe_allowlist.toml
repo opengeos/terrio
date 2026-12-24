@@ -146,3 +146,8 @@ reason = "Runtime-dispatched SSE2, AVX2 and NEON baseline JPEG encoder kernels (
 count = 4
 origin = "added"
 reason = "copy_earlier, the TIFF LZW decoder's 16-byte string copy by raw pointer without per-code bounds checks, and its two calls: ROOM bytes of output are kept past the write position (more than the longest string, 4096 bytes, and a 16-byte copy past it), and each table entry's string ends at or before the write position (an entry is at most the previous string plus one byte); debug assertions check both and tests compare every stream with weezl"
+
+[files."crates/terrio/src/cog.rs"]
+count = 7
+origin = "added"
+reason = "The threads that decode a window's compressed tiles write them straight into its buffer: tiles of an image share no pixel, each is listed once and checked to be no larger than its place, and every range is bounds-checked"

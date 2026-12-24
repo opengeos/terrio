@@ -218,26 +218,26 @@ fn decompress(compression: u16, raw: Vec<u8>, limit: usize) -> TiffResult<Vec<u8
 /// The buffer of a Byte tile of `size` bytes of a file closed just before, with that tile's samples, if
 /// there is one.
 fn spare_bytes(size: usize) -> Option<Vec<u8>> {
-    match crate::geotiff::spare_tile(&DecodingResult::U8(Vec::new()), size) {
+    match crate::geotiff::spare_tile(&DecodingResult::U8(Vec::new()), size, false) {
         Some(DecodingResult::U8(bytes)) => Some(bytes),
         _ => None,
     }
 }
 
-/// A tile that its decoder allocated, moved to the buffer of a tile of a file closed just before, if there
-/// is one: the thread's next tile is decoded into the memory it leaves.
+/// The samples of `tile`, which its decoder allocated, in the buffer `spare` when it is as large: the thread's
+/// next tile is decoded into the memory it leaves.
 #[cfg(feature = "lerc")]
-fn into_spare(mut tile: DecodingResult) -> DecodingResult {
-    let bytes = crate::block_cache::samples_bytes(&tile);
-    if tile.as_buffer(0).byte_len() != bytes {
-        return tile;
-    }
-    match crate::geotiff::spare_tile(&tile, bytes) {
-        Some(mut spare) => {
-            spare.as_buffer(0).as_bytes_mut().copy_from_slice(tile.as_buffer(0).as_bytes());
+fn into_spare(mut tile: DecodingResult, spare: Option<DecodingResult>) -> DecodingResult {
+    match spare {
+        Some(mut spare) if std::mem::discriminant(&spare) == std::mem::discriminant(&tile) => {
+            let (mut to, from) = (spare.as_buffer(0), tile.as_buffer(0));
+            if to.byte_len() != from.byte_len() {
+                return tile;
+            }
+            to.as_bytes_mut().copy_from_slice(from.as_bytes());
             spare
         }
-        None => tile,
+        _ => tile,
     }
 }
 
@@ -719,7 +719,7 @@ impl ChunkCodec {
         let bytes = match self.codec {
             Codec::Zstd => {
                 // Samples of several bytes are decoded in place; those of one are the bytes decoded.
-                let samples = if self.sample.size() > 1 { Some(self.samples(w, h)?) } else { self.spare(w, h)? };
+                let samples = if self.sample.size() > 1 { Some(self.samples(w, h)?) } else { self.spare(w, h, false)? };
                 match samples {
                     Some(samples) => return self.zstd(&raw, samples, (w, h), (dw, dh)),
                     None => self.lossless(raw, w, h)?,
@@ -827,8 +827,8 @@ impl ChunkCodec {
     }
 
     /// The buffer of a tile of a file closed just before for `h` rows of `w` pixels of samples, with that
-    /// tile's samples, if there is one.
-    fn spare(&self, w: usize, h: usize) -> TiffResult<Option<DecodingResult>> {
+    /// tile's samples, if there is one (`copied`: see [`crate::geotiff::spare_tile`]).
+    fn spare(&self, w: usize, h: usize, copied: bool) -> TiffResult<Option<DecodingResult>> {
         macro_rules! like {
             ($($s:ident),*) => {
                 match self.sample {
@@ -837,13 +837,13 @@ impl ChunkCodec {
             };
         }
         let like = like!(U8, I8, U16, I16, U32, I32, U64, I64, F16, F32, F64);
-        Ok(crate::geotiff::spare_tile(&like, self.decoded_size(w, h)?))
+        Ok(crate::geotiff::spare_tile(&like, self.decoded_size(w, h)?, copied))
     }
 
     /// A buffer for `h` rows of `w` pixels of samples, all of which the caller is to write: a spare one,
     /// else zeros.
     fn samples(&self, w: usize, h: usize) -> TiffResult<DecodingResult> {
-        if let Some(spare) = self.spare(w, h)? {
+        if let Some(spare) = self.spare(w, h, false)? {
             return Ok(spare);
         }
         let what = "a TIFF chunk";
@@ -1173,6 +1173,7 @@ impl ChunkCodec {
             }
             (out, masks)
         } else {
+            let spare = self.spare(w, h, true)?;
             let d = lerc_reader::decode(&blob).map_err(lerc_err)?;
             if matches!(d.info.version, lerc_core::Version::Lerc2(v) if v >= 6) && d.info.remaining_band_count != 0 {
                 return Err(invalid("LERC: a single Lerc2 v6 blob declaring further bands"));
@@ -1180,7 +1181,7 @@ impl ChunkCodec {
             // Every sample, of the image's own type: the result as decoded.
             if d.pixels.len() == n * self.spp {
                 match self.lerc_native(d.pixels, d.mask.as_deref()) {
-                    Ok(res) => return Ok(into_spare(res)),
+                    Ok(res) => return Ok(into_spare(res, spare)),
                     Err(pixels) => (pixels_f64(&pixels), vec![d.mask]),
                 }
             } else {

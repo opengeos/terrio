@@ -5459,6 +5459,10 @@ impl TiffRaster {
         // Nor does a read of a copy that reads each chunk once ([`crate::block_cache::read_once`]).
         let whole = whole_uncached && blocks_beyond_one && w == Window::full(lw, lh) && (planar || bands.iter().copied().eq(1..=spp));
         let keep = caching && !whole && !crate::block_cache::reading_once();
+        if !keep {
+            // Room for the output, which takes the place of the chunks.
+            crate::geotiff::drop_spare_tiles();
+        }
         let mut misses: Vec<u32> = if caching {
             let mut misses = Vec::new();
             crate::dataset::fallible::reserve(&mut misses, wanted.len(), what)?;
@@ -5642,7 +5646,8 @@ impl TiffRaster {
                 (plane, ty / stripes, tx, ty % stripes)
             });
         }
-        let mut decode = |place: &mut PlaceChunk| {
+        let tiled = dec.get_chunk_type() == tiff::decoder::ChunkType::Tile;
+        let mut decode = |on_workers: Option<crate::geotiff::PlaceBatch>, place: &mut PlaceChunk| {
             crate::geotiff::decode_chunks(
                 dec,
                 reopen.clone(),
@@ -5654,6 +5659,7 @@ impl TiffRaster {
                 limits.chunk_bytes,
                 err_arc.clone(),
                 cancel,
+                on_workers,
                 place,
             )
         };
@@ -5675,19 +5681,33 @@ impl TiffRaster {
         if groups > 1 {
             let cached = keep.then_some((handle, ifd));
             let map = &planes[0].1;
-            if crate::pixel::with_data!(&mut out, values => place_in_groups(values, groups, map, &targets, w, spp, cached, &mut decode))? {
+            if crate::pixel::with_data!(&mut out, values => place_in_groups(values, groups, map, &targets, w, spp, cached, &mut |place| decode(None, place)))?
+            {
                 return Ok(out);
             }
         }
         if stripes > 1 {
             let cached = keep.then_some((handle, ifd));
-            if crate::pixel::with_data!(&mut out, values => place_in_stripes(values, stripes, &targets, (w, ch), spp, cached, &mut decode))?
+            if crate::pixel::with_data!(&mut out, values => place_in_stripes(values, stripes, &targets, (w, ch), spp, cached, &mut |place| decode(None, place)))?
             {
                 return Ok(out);
             }
         }
+        // Compressed tiles: each thread copies those it decodes, while they are in its core's cache. One
+        // thread that copies them all is one more than there are cores, and leaves the others idle at
+        // the end, while it copies the last ones.
+        #[cfg(not(target_family = "wasm"))]
+        if tiled && compression != 1 && can_reopen {
+            let places = ChunkPlaces { planes: planes.clone(), per_plane, across, chunk: (cw, ch), window: w, spp };
+            let cached = keep.then_some((handle, ifd));
+            // SAFETY: `out` is not used before `decode_chunks` returned, which drops the value or leaves
+            // it to no thread by then (see there), and `misses` lists a chunk once.
+            let place = unsafe { crate::pixel::with_data!(&mut out, values => places.placer(values, cached)) };
+            decode(Some(place.clone()), &mut |chunk| place(&mut vec![chunk]))?;
+            return Ok(out);
+        }
         let mut insert_batch = keep.then(|| CacheInsertBatch::new(handle, ifd));
-        decode(&mut |(idx, chunk, dims)| {
+        decode(None, &mut |(idx, chunk, dims)| {
             place_decoded(&mut out, &chunk, dims, &targets[&idx], w, spp)?;
             if let Some(batch) = insert_batch.as_mut() {
                 batch.push(idx, chunk, dims);
@@ -6310,9 +6330,118 @@ pub(crate) struct ChunkGeom {
     pub spp: usize,
 }
 
+/// A window's band-major buffer, as [`place_in`] writes it.
+trait Output<T> {
+    /// The `len` samples from `start` on.
+    fn part(&mut self, start: usize, len: usize) -> &mut [T];
+}
+
+impl<T> Output<T> for [T] {
+    fn part(&mut self, start: usize, len: usize) -> &mut [T] {
+        &mut self[start..][..len]
+    }
+}
+
+/// A window's buffer that several threads write, each the samples of other chunks: no two chunks of an
+/// image hold the same pixel of the same band.
+#[cfg(not(target_family = "wasm"))]
+struct SharedOutput<T> {
+    samples: *mut T,
+    len: usize,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl<T> Clone for SharedOutput<T> {
+    fn clone(&self) -> Self {
+        Self { samples: self.samples, len: self.len }
+    }
+}
+
+// SAFETY: a pointer to samples that any thread may write (`T: Send`); `SharedOutput::new`'s contract
+// keeps the threads' writes apart, and none reads.
+#[cfg(not(target_family = "wasm"))]
+unsafe impl<T: Send> Send for SharedOutput<T> {}
+// SAFETY: as above; a shared reference gives nothing but copies of the pointer.
+#[cfg(not(target_family = "wasm"))]
+unsafe impl<T: Send> Sync for SharedOutput<T> {}
+
+#[cfg(not(target_family = "wasm"))]
+impl<T> SharedOutput<T> {
+    /// # Safety
+    ///
+    /// Until the last use of the value and its clones, `out` must be alive and used through them only, and
+    /// no two of them may write the same samples at once.
+    unsafe fn new(out: &mut [T]) -> Self {
+        Self { samples: out.as_mut_ptr(), len: out.len() }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl<T> Output<T> for SharedOutput<T> {
+    fn part(&mut self, start: usize, len: usize) -> &mut [T] {
+        assert!(start.checked_add(len).is_some_and(|end| end <= self.len), "samples outside the window");
+        // SAFETY: within the buffer (just checked), which is alive, and which no other thread writes
+        // here (`SharedOutput::new`).
+        unsafe { std::slice::from_raw_parts_mut(self.samples.add(start), len) }
+    }
+}
+
+/// Which pixels and bands the chunks of a window's read go to.
+#[cfg(not(target_family = "wasm"))]
+struct ChunkPlaces {
+    /// The planes read, with the samples of their chunks to copy and the output band of each.
+    planes: Vec<(usize, Vec<(usize, usize)>)>,
+    /// The chunks of a plane, and those of a row of them.
+    per_plane: usize,
+    across: usize,
+    /// The columns and rows of a chunk.
+    chunk: (usize, usize),
+    window: Window,
+    spp: usize,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl ChunkPlaces {
+    /// What copies the chunks a thread decoded to their places in `out`, then keeps them in the cache
+    /// with `cached` (the cache's handle and the image).
+    ///
+    /// # Safety
+    ///
+    /// Until the last use of the value returned, `out` must be alive and used through it only, and no two
+    /// threads may give it the same chunk at once.
+    unsafe fn placer<T: ChunkSamples + 'static>(self, out: &mut [T], cached: Option<(u64, usize)>) -> crate::geotiff::PlaceBatch {
+        // SAFETY: by this function's contract, as the chunks of a plane hold other pixels each, and each
+        // plane fills output bands of its own.
+        let out = unsafe { SharedOutput::new(out) };
+        Arc::new(move |chunks| {
+            for (idx, samples, (dw, dh)) in chunks.iter() {
+                let vals = T::of(samples)?.ok_or_else(|| Error::InvalidData("TIFF chunks differ in sample type".into()))?;
+                // Larger than its place, it would be written over its neighbours.
+                if *dw > self.chunk.0 || *dh > self.chunk.1 {
+                    return Err(Error::InvalidData("a TIFF chunk is larger than the image's chunks".into()));
+                }
+                let (plane, at) = (*idx as usize / self.per_plane, *idx as usize % self.per_plane);
+                let (x0, y0) = (at % self.across * self.chunk.0, at / self.across * self.chunk.1);
+                for (_, map) in self.planes.iter().filter(|(p, _)| *p == plane) {
+                    place_in(&mut out.clone(), &vals, &ChunkGeom { x0, y0, dw: *dw, dh: *dh, spp: self.spp }, self.window, map);
+                }
+            }
+            if let Some((handle, ifd)) = cached {
+                crate::block_cache::insert_many(handle, ifd, chunks);
+            }
+            Ok(())
+        })
+    }
+}
+
 /// Copies the part of a chunk that intersects a window into the window's band-major buffer.
 /// `map` pairs each sample to copy with its output band.
 pub(crate) fn place<T: Copy>(out: &mut [T], vals: &[T], g: &ChunkGeom, w: Window, map: &[(usize, usize)]) {
+    place_in(out, vals, g, w, map);
+}
+
+/// [`place`] into any [`Output`].
+fn place_in<T: Copy, O: Output<T> + ?Sized>(out: &mut O, vals: &[T], g: &ChunkGeom, w: Window, map: &[(usize, usize)]) {
     if g.dh == 0 {
         return;
     }
@@ -6331,7 +6460,7 @@ pub(crate) fn place<T: Copy>(out: &mut [T], vals: &[T], g: &ChunkGeom, w: Window
             let src = (src_row + c0.saturating_sub(g.x0)).min(vals.len());
             let n = c1.saturating_sub(c0).min(vals.len() - src);
             let dst = band * band_len + dst_row + c0 - w.x;
-            out[dst..dst + n].copy_from_slice(&vals[src..src + n]);
+            out.part(dst, n).copy_from_slice(&vals[src..src + n]);
             continue;
         }
         // Each sample copied to its band, a band at a time; a chunk shorter than its rows (a
@@ -6343,7 +6472,7 @@ pub(crate) fn place<T: Copy>(out: &mut [T], vals: &[T], g: &ChunkGeom, w: Window
         let dst = dst_row + c0 - w.x;
         let pixels = vals.get(first..first + (c1 - c0) * g.spp);
         for &(sample, band) in map {
-            let out = &mut out[band * band_len + dst..][..c1 - c0];
+            let out = out.part(band * band_len + dst, c1 - c0);
             // Whole pixels of 2 to 4 samples, as arrays: the copy is vectorized.
             match (g.spp, pixels) {
                 (2, Some(p)) if sample < 2 => sample_of(out, p.as_chunks::<2>().0, sample),
