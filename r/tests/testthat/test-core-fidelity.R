@@ -249,4 +249,19 @@ test_that("R operations match terrio CLI outputs when TERRIO_CLI is set", {
   mos_cli <- tr_raster(cli_mos_tif)
   expect_identical(tr_read(mos_r), tr_read(mos_cli))
   expect_identical(as.numeric(tr_bounds(mos_r)), as.numeric(tr_bounds(mos_cli)))
+
+  # 11. tr_mosaic_multidim vs terrio mdmosaic
+  z1 <- tempfile(fileext = ".zarr")
+  z2 <- tempfile(fileext = ".zarr")
+  cli_md_zarr <- tempfile(fileext = ".zarr")
+  on.exit(unlink(c(z1, z2, cli_md_zarr), recursive = TRUE), add = TRUE)
+  r_m1 <- tr_raster(matrix(1:4, 2, 2, byrow = TRUE), ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:4326")
+  r_m2 <- tr_raster(matrix(5:8, 2, 2, byrow = TRUE), ext = c(xmin = 2, ymin = 0, xmax = 4, ymax = 2), crs = "EPSG:4326")
+  tr_write(r_m1, z1, driver = "Zarr")
+  tr_write(r_m2, z2, driver = "Zarr")
+  expect_identical(system2(cli, c("mdmosaic", shQuote(z1), shQuote(z2), shQuote(cli_md_zarr))), 0L)
+  md_r <- tr_mosaic_multidim(c(z1, z2))
+  md_cli <- tr_multidim(cli_md_zarr)
+  arr_nm <- tr_arrays(md_r)[1L]
+  expect_identical(as.array(md_r[[arr_nm]]), as.array(md_cli[[arr_nm]]))
 })

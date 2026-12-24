@@ -50,10 +50,10 @@ when the result is large; batch jobs over many files belong to the CLI.
       `tr_clip_vector`, `tr_mosaic`, `tr_sample`, `tr_contour`, `tr_rasterize`, `tr_polygonize`,
       `tr_fill_nodata`, `tr_interpolate_na`, `tr_dem`, and `tr_zonal_stats`.
 - [x] Multidimensional scientific datasets (`tr_multidim`, `tr_groups`, `tr_arrays`, `tr_isel`,
-      `tr_slice`) over Zarr v2/v3, GeoZarr, NetCDF and HDF5 datasets, with `tr_to_zarr_store`
-      writing a numeric Zarr v2 snapshot, remote HTTP(S) and cloud (`s3://`, `gs://`, `az://`)
-      byte-range reads (`tr_network_stats`, `tr_set_path_specific_option`), and PMTiles/MBTiles
-      archives (`open_options`).
+      `tr_slice`, `tr_mosaic_multidim`) over Zarr v2/v3, GeoZarr, NetCDF and HDF5 datasets, with
+      `tr_to_zarr_store` writing a numeric Zarr v2 snapshot, remote HTTP(S) and cloud (`s3://`,
+      `gs://`, `az://`) byte-range reads (`tr_network_stats`, `tr_set_path_specific_option`), and
+      PMTiles/MBTiles archives (`open_options`).
 - [x] Optional ecosystem bridges (`Suggests:`): S3 generics `as_terrio()`, `as_terra()`,
       and `as_sf()`, `wk` geometry handlers (`wk::as_wkb()`, `wk::wk_crs()`, `wk::wk_handle()`),
       and GeoArrow C Data Stream / IPC exchange (`tr_to_arrow()`, `tr_from_arrow()`,

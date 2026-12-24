@@ -17,8 +17,9 @@ This package is experimental and its API may change before the first release.
   64-bit integer attributes (`bit64::integer64`), plus pure-Rust vector
   reprojection (`tr_to_crs()`).
 - Open and lazily slice or transpose multidimensional scientific datasets
-  (`tr_multidim()`, `tr_isel()`, `tr_slice()`) across Zarr v2/v3, GeoZarr,
-  NetCDF, and HDF5, and write numeric Zarr v2 snapshots (`tr_to_zarr_store()`).
+  (`tr_multidim()`, `tr_isel()`, `tr_slice()`, `tr_mosaic_multidim()`) across
+  Zarr v2/v3, GeoZarr, NetCDF, and HDF5, and write numeric Zarr v2 snapshots
+  (`tr_to_zarr_store()`).
 - Read remote HTTP(S) and cloud object storage (`s3://`, `gs://`, `az://`)
   datasets lazily by byte range across COG, GeoParquet, FlatGeobuf, Zarr, and
   PMTiles, with network statistics, `/vsicurl/` cache control, and prefix-scoped
