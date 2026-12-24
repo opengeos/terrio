@@ -208,8 +208,9 @@ pub(crate) fn read(path: &str) -> RasterResult<Raster> {
     Raster::from_data(cfg, data)
 }
 
-/// Write a PCRaster `.map` raster using value-scale aware cell representations.
-pub(crate) fn write(raster: &Raster, path: &str) -> RasterResult<()> {
+/// Write a PCRaster `.map` raster using value-scale aware cell representations. Cells equal to
+/// `nodata` are written as the format's missing value, as NaN is when there is none.
+pub(crate) fn write(raster: &Raster, nodata: Option<f64>, path: &str) -> RasterResult<()> {
     if raster.bands != 1 {
         return Err(RasterError::UnsupportedDataType("PCRaster writer currently supports single-band rasters only".into()));
     }
@@ -222,12 +223,14 @@ pub(crate) fn write(raster: &Raster, path: &str) -> RasterResult<()> {
 
     let profile = choose_write_profile(raster)?;
 
-    let nodata = nodata_encoded(profile.cell_repr)?;
+    // Without a nodata value only NaN is missing, as with a NaN one.
+    let nodata = nodata.unwrap_or(f64::NAN);
+    let missing = nodata_encoded(profile.cell_repr)?;
     let mut min_val: Option<Encoded> = None;
     let mut max_val: Option<Encoded> = None;
 
     for v in raster.data.iter_f64() {
-        if let Some(encoded) = encode_value(v, raster, profile)? {
+        if let Some(encoded) = encode_value(v, nodata, profile)? {
             match min_val {
                 Some(cur) if encoded.as_f64() >= cur.as_f64() => {}
                 _ => min_val = Some(encoded),
@@ -238,8 +241,8 @@ pub(crate) fn write(raster: &Raster, path: &str) -> RasterResult<()> {
             }
         }
     }
-    let min_hdr = min_val.unwrap_or(nodata);
-    let max_hdr = max_val.unwrap_or(nodata);
+    let min_hdr = min_val.unwrap_or(missing);
+    let max_hdr = max_val.unwrap_or(missing);
     let y_ul = raster.y_max();
 
     let f = File::create(path)?;
@@ -274,7 +277,7 @@ pub(crate) fn write(raster: &Raster, path: &str) -> RasterResult<()> {
     for row in 0..raster.rows {
         let slice = raster.row_slice(0, row as isize);
         for v in slice {
-            let out = encode_value(v, raster, profile)?.unwrap_or(nodata);
+            let out = encode_value(v, nodata, profile)?.unwrap_or(missing);
             write_cell(&mut w, out)?;
         }
     }
@@ -318,8 +321,8 @@ fn choose_write_profile(raster: &Raster) -> RasterResult<WriteProfile> {
     Ok(WriteProfile { value_scale, cell_repr })
 }
 
-fn encode_value(v: f64, raster: &Raster, profile: WriteProfile) -> RasterResult<Option<Encoded>> {
-    let is_nodata = if raster.nodata.is_nan() { v.is_nan() } else { v == raster.nodata };
+fn encode_value(v: f64, nodata: f64, profile: WriteProfile) -> RasterResult<Option<Encoded>> {
+    let is_nodata = if nodata.is_nan() { v.is_nan() } else { v == nodata };
     if is_nodata {
         return Ok(None);
     }
@@ -522,7 +525,7 @@ mod tests {
         };
         let r = Raster::from_data(cfg, vec![1.0, 2.0, -9999.0, 4.0, 5.0, 6.0]).unwrap();
         let path = dir.path().join("scalar.map");
-        write(&r, path.to_str().unwrap()).unwrap();
+        write(&r, Some(r.nodata), path.to_str().unwrap()).unwrap();
         let r2 = read(path.to_str().unwrap()).unwrap();
         assert_eq!((r2.cols, r2.rows), (3, 2));
         assert_eq!(r2.get(0, 0, 0), 1.0);
@@ -541,7 +544,7 @@ mod tests {
         };
         let r = Raster::from_data(cfg, vec![1.0, 2.0, 255.0, 4.0, 5.0, 6.0]).unwrap();
         let path = dir.path().join("nominal.map");
-        write(&r, path.to_str().unwrap()).unwrap();
+        write(&r, Some(r.nodata), path.to_str().unwrap()).unwrap();
         let r2 = read(path.to_str().unwrap()).unwrap();
         assert_eq!(r2.data_type, DataType::U8);
         assert_eq!(r2.get(0, 0, 0), 1.0);
@@ -563,7 +566,7 @@ mod tests {
         ] {
             let metadata = vec![("pcraster_valuescale".into(), scale.into())];
             let cfg = RasterConfig { cols: 1, rows: 1, cell_size: 1.0, data_type, metadata, ..Default::default() };
-            write(&Raster::from_data(cfg, vec![1.0]).unwrap(), path).unwrap();
+            write(&Raster::from_data(cfg, vec![1.0]).unwrap(), Some(-9999.0), path).unwrap();
             assert_eq!(std::fs::read(path).unwrap()[64..66], [code, 0], "{scale}");
             assert_eq!(metadata_lookup(&read(path).unwrap(), "pcraster_valuescale"), Some(scale));
         }
@@ -598,7 +601,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let at = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
         let cfg = RasterConfig { cols: 1, rows: 1, cell_size: 1.0, data_type: DataType::F32, ..Default::default() };
-        write(&Raster::from_data(cfg, vec![1.5]).unwrap(), &at("a.map")).unwrap();
+        write(&Raster::from_data(cfg, vec![1.5]).unwrap(), Some(-9999.0), &at("a.map")).unwrap();
         std::fs::write(at("a.prj"), "Projection UTM").unwrap();
         let utm = crate::crs::SpatialRef::from_epsg(32614).unwrap();
         let unknown = crate::crs::SpatialRef::default();
@@ -630,7 +633,7 @@ mod tests {
         let copy = dir.path().join("copy.map");
         let map = read(source).unwrap();
         assert_eq!((metadata_lookup(&map, "pcraster_valuescale"), map.data_type), (Some("ordinal"), DataType::I32));
-        write(&map, copy.to_str().unwrap()).unwrap();
+        write(&map, Some(map.nodata), copy.to_str().unwrap()).unwrap();
         let (source, copy) = (std::fs::read(source).unwrap(), std::fs::read(copy).unwrap());
         assert_eq!((&copy[64..68], &copy[ADDR_DATA..]), (&source[64..68], &source[ADDR_DATA..]));
     }
@@ -654,7 +657,7 @@ mod tests {
             let metadata = vec![("PCRASTER_VALUESCALE".into(), item.into()), ("pcraster_cellrepr".into(), "int4".into())];
             let value = if matches!(data_type, DataType::F32 | DataType::F64) { 1.5 } else { 1.0 };
             let cfg = RasterConfig { cols: 1, rows: 1, cell_size: 1.0, data_type, metadata, ..Default::default() };
-            write(&Raster::from_data(cfg, vec![value]).unwrap(), path).unwrap();
+            write(&Raster::from_data(cfg, vec![value]).unwrap(), Some(-9999.0), path).unwrap();
             let map = read(path).unwrap();
             assert_eq!((metadata_lookup(&map, "pcraster_valuescale"), map.data_type), (Some(scale), read_type), "{data_type:?} {item}");
             assert_eq!(map.get(0, 0, 0), value, "{data_type:?} {item}");
@@ -667,7 +670,7 @@ mod tests {
         let cfg = RasterConfig { cols: 2, rows: 2, cell_size: 1.0, cell_size_y: Some(2.0), data_type: DataType::F32, ..Default::default() };
         let r = Raster::new(cfg);
         let non_square = dir.path().join("non_square.map");
-        assert!(matches!(write(&r, non_square.to_str().unwrap()), Err(RasterError::UnsupportedDataType(_))));
+        assert!(matches!(write(&r, Some(r.nodata), non_square.to_str().unwrap()), Err(RasterError::UnsupportedDataType(_))));
         assert!(!non_square.exists());
 
         // Write a valid file, then overwrite its cell_size header field with NaN.
@@ -675,7 +678,7 @@ mod tests {
             Raster::from_data(RasterConfig { cols: 1, rows: 1, cell_size: 1.0, data_type: DataType::F32, ..Default::default() }, vec![1.0])
                 .unwrap();
         let nan_path = dir.path().join("nan_cellsize.map");
-        write(&ok, nan_path.to_str().unwrap()).unwrap();
+        write(&ok, Some(ok.nodata), nan_path.to_str().unwrap()).unwrap();
         let mut bytes = std::fs::read(&nan_path).unwrap();
         // Second header starts at 64: value_scale(2) + cell_repr(2) + min(8) + max(8) + x_ul(8) + y_ul(8) + rows(4) + cols(4) = 44 -> offset 108.
         bytes[108..116].copy_from_slice(&f64::NAN.to_le_bytes());
@@ -696,7 +699,7 @@ mod tests {
         )
         .unwrap();
         let bad_path = dir.path().join("bad_bool.map");
-        assert!(matches!(write(&bad_bool, bad_path.to_str().unwrap()), Err(RasterError::CorruptData(_))));
+        assert!(matches!(write(&bad_bool, Some(bad_bool.nodata), bad_path.to_str().unwrap()), Err(RasterError::CorruptData(_))));
         assert!(!bad_path.exists());
     }
 }

@@ -135,20 +135,20 @@ fn parse_with_source<R: BufRead>(reader: R, source: &str) -> RasterResult<Raster
     Raster::from_data(cfg, data)
 }
 
-/// Write a GRASS ASCII raster to `path`.
-pub(crate) fn write(raster: &Raster, path: &str) -> RasterResult<()> {
+/// Write a GRASS ASCII raster to `path`, with a `null:` line when `nodata` is given.
+pub(crate) fn write(raster: &Raster, nodata: Option<f64>, path: &str) -> RasterResult<()> {
     if raster.bands != 1 {
         return Err(RasterError::UnsupportedDataType("GRASS ASCII writer currently supports single-band rasters only".into()));
     }
     let file = File::create(path)?;
     let mut writer = BufWriter::with_capacity(256 * 1024, file);
-    write_to(&mut writer, raster)?;
+    write_to(&mut writer, raster, nodata)?;
     writer.flush()?;
     write_prj_sidecar(raster, path, "grass_ascii_prj_text")
 }
 
 /// Write GRASS ASCII raster text to any writer.
-fn write_to<W: Write>(w: &mut W, raster: &Raster) -> RasterResult<()> {
+fn write_to<W: Write>(w: &mut W, raster: &Raster, nodata: Option<f64>) -> RasterResult<()> {
     if raster.bands != 1 {
         return Err(RasterError::UnsupportedDataType("GRASS ASCII writer currently supports single-band rasters only".into()));
     }
@@ -159,7 +159,9 @@ fn write_to<W: Write>(w: &mut W, raster: &Raster) -> RasterResult<()> {
     writeln!(w, "west: {}", super::common::format_value(raster.x_min, DataType::F64))?;
     writeln!(w, "rows: {}", raster.rows)?;
     writeln!(w, "cols: {}", raster.cols)?;
-    writeln!(w, "null: {}", super::common::format_value(raster.nodata, DataType::F64))?;
+    if let Some(nodata) = nodata {
+        writeln!(w, "null: {}", super::common::format_nodata(nodata, raster.data_type))?;
+    }
 
     let typ = match raster.data_type {
         DataType::F64 => "double",
@@ -217,7 +219,7 @@ type: float
         assert!(r.is_nodata(r.get(0, 1, 1)));
 
         let mut out = Vec::new();
-        write_to(&mut out, &r).unwrap();
+        write_to(&mut out, &r, Some(r.nodata)).unwrap();
         let r2 = parse_with_source(BufReader::new(Cursor::new(&out)), "").unwrap();
         assert_eq!((r2.cols, r2.rows), (r.cols, r.rows));
         assert_eq!(r2.get(0, 2, 3), 12.0);
@@ -229,7 +231,7 @@ type: float
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("multi.txt");
         let r = Raster::new(RasterConfig { cols: 2, rows: 2, bands: 2, data_type: DataType::F32, ..Default::default() });
-        assert!(matches!(write(&r, path.to_str().unwrap()), Err(RasterError::UnsupportedDataType(_))));
+        assert!(matches!(write(&r, Some(r.nodata), path.to_str().unwrap()), Err(RasterError::UnsupportedDataType(_))));
         assert!(!path.exists());
     }
 }

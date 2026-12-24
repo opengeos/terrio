@@ -37,6 +37,8 @@ pub(crate) fn finish(path: &str, driver: RasterDriver, mut raster: Raster) -> Ra
         }
         _ => true,
     };
+    // As the pixels hold it: -9999.9 in a header is -9999.900390625 in Float32 cells.
+    raster.nodata = crate::cog::nodata_for_data_type(raster.nodata, raster.data_type).unwrap_or(raster.nodata);
     RasterDataset::with_driver(raster, driver, has_nodata)
 }
 

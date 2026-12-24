@@ -716,6 +716,18 @@ pub struct Raster {
     pub data: RasterData,
 }
 
+/// The rule of [`Raster::is_nodata`].
+#[inline]
+fn matches_nodata(v: f64, nodata: f64) -> bool {
+    if nodata.is_nan() {
+        v.is_nan()
+    } else if nodata.abs() >= 1e10 {
+        v == nodata
+    } else {
+        (v - nodata).abs() < 1e-10 * nodata.abs().max(1.0)
+    }
+}
+
 impl Raster {
     // ─── Construction ──────────────────────────────────────────────────────
 
@@ -1008,13 +1020,7 @@ impl Raster {
     /// `wbraster`'s `1e-10 * max(|nodata|, 1)` relative tolerance for smaller sentinels.
     #[inline]
     pub fn is_nodata(&self, v: f64) -> bool {
-        if self.nodata.is_nan() {
-            v.is_nan()
-        } else if self.nodata.abs() >= 1e10 {
-            v == self.nodata
-        } else {
-            (v - self.nodata).abs() < 1e-10 * self.nodata.abs().max(1.0)
-        }
+        matches_nodata(v, self.nodata)
     }
 
     // ─── Geometry helpers ──────────────────────────────────────────────────
@@ -1075,7 +1081,12 @@ impl Raster {
 
     /// Compute basic statistics over all valid (non-nodata) cells.
     pub fn statistics(&self) -> Statistics {
-        self.statistics_range(0, self.data.len())
+        self.statistics_skipping(self.nodata)
+    }
+
+    /// [`Self::statistics`], with `nodata` in place of the raster's own nodata value.
+    pub(crate) fn statistics_skipping(&self, nodata: f64) -> Statistics {
+        self.statistics_range(0, self.data.len(), nodata)
     }
 
     /// Compute basic statistics over all valid (non-nodata) cells in one band.
@@ -1085,10 +1096,10 @@ impl Raster {
         }
         let stride = self.rows * self.cols;
         let start = band as usize * stride;
-        Ok(self.statistics_range(start, start + stride))
+        Ok(self.statistics_range(start, start + stride, self.nodata))
     }
 
-    fn statistics_range(&self, start: usize, end: usize) -> Statistics {
+    fn statistics_range(&self, start: usize, end: usize, nodata: f64) -> Statistics {
         let mut min = f64::INFINITY;
         let mut max = f64::NEG_INFINITY;
         let mut sum = 0.0;
@@ -1098,7 +1109,7 @@ impl Raster {
 
         for i in start..end {
             let v = self.data.get_f64(i);
-            if self.is_nodata(v) || v.is_nan() {
+            if matches_nodata(v, nodata) || v.is_nan() {
                 nodata_count += 1;
             } else {
                 if v < min {

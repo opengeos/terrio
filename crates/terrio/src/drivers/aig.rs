@@ -34,10 +34,10 @@ pub(crate) fn read(path: &str) -> RasterResult<Raster> {
 /// Write an Esri Binary Grid into a workspace directory.
 ///
 /// An AIG workspace is a directory conventionally identified by `hdr.adf`, so paths ending in
-/// `.adf` (for example `grid/hdr.adf`) target their parent directory (`grid/`). Stores the
-/// raster's `nodata` value in `hdr.adf` and writes float32 tile samples verbatim (matching
-/// legacy `wbraster`).
-pub(crate) fn write(raster: &Raster, path: &str) -> RasterResult<()> {
+/// `.adf` (for example `grid/hdr.adf`) target their parent directory (`grid/`). Declares
+/// `nodata` in `hdr.adf`, or flags the grid as having none, and writes float32 tile samples
+/// verbatim (matching legacy `wbraster`).
+pub(crate) fn write(raster: &Raster, nodata: Option<f64>, path: &str) -> RasterResult<()> {
     let dir = if path.ends_with(".adf") { parent_dir_or_dot(Path::new(path)) } else { path.trim_end_matches('/').to_string() };
     if raster.bands != 1 {
         return Err(RasterError::UnsupportedDataType("Esri Binary Grid writer currently supports single-band rasters only".into()));
@@ -48,7 +48,7 @@ pub(crate) fn write(raster: &Raster, path: &str) -> RasterResult<()> {
         .and_then(|n| n.checked_mul(4))
         .and_then(|b| u32::try_from(b).ok())
         .ok_or_else(|| RasterError::CorruptData("Esri Binary Grid tile exceeds 4 GiB index limit".into()))?;
-    write_to_dir(raster, &dir, tile_bytes)
+    write_to_dir(raster, nodata, &dir, tile_bytes)
 }
 
 fn parent_dir_or_dot(path: &Path) -> String {
@@ -202,20 +202,20 @@ fn read_tile_data(path: &str, cols: usize, rows: usize, nodata: f64) -> RasterRe
     Ok(data)
 }
 
-fn write_to_dir(raster: &Raster, dir: &str, tile_bytes: u32) -> RasterResult<()> {
+fn write_to_dir(raster: &Raster, nodata: Option<f64>, dir: &str, tile_bytes: u32) -> RasterResult<()> {
     fs::create_dir_all(dir)?;
-    write_hdr_adf(raster, dir)?;
+    write_hdr_adf(raster, nodata, dir)?;
     write_dblbnd(raster, dir)?;
     write_tile_data(raster, dir)?;
     write_tile_index(tile_bytes, dir)?;
-    write_sta_adf(raster, dir)?;
+    write_sta_adf(raster, nodata, dir)?;
     if !raster.crs.is_unknown() {
         write_prj_adf(raster, dir)?;
     }
     Ok(())
 }
 
-fn write_hdr_adf(raster: &Raster, dir: &str) -> RasterResult<()> {
+fn write_hdr_adf(raster: &Raster, nodata: Option<f64>, dir: &str) -> RasterResult<()> {
     let path = format!("{dir}/hdr.adf");
     let mut w = BufWriter::new(File::create(&path)?);
     w.write_all(&HDR_ADF_MAGIC)?;
@@ -225,8 +225,8 @@ fn write_hdr_adf(raster: &Raster, dir: &str) -> RasterResult<()> {
     w.write_all(&(raster.cols as i32).to_be_bytes())?;
     w.write_all(&(raster.rows as i32).to_be_bytes())?;
     w.write_all(&[0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01])?;
-    w.write_all(&raster.nodata.to_be_bytes())?;
-    w.write_all(&[0x01])?;
+    w.write_all(&nodata.unwrap_or(raster.nodata).to_be_bytes())?;
+    w.write_all(&[u8::from(nodata.is_some())])?;
     w.write_all(&[0x00])?;
     w.flush()?;
     Ok(())
@@ -265,10 +265,11 @@ fn write_tile_index(size: u32, dir: &str) -> RasterResult<()> {
     Ok(())
 }
 
-fn write_sta_adf(raster: &Raster, dir: &str) -> RasterResult<()> {
+fn write_sta_adf(raster: &Raster, nodata: Option<f64>, dir: &str) -> RasterResult<()> {
     let path = format!("{dir}/sta.adf");
     let mut w = BufWriter::new(File::create(&path)?);
-    let stats = raster.statistics();
+    // Not `raster.nodata`, which may be only the placeholder, or not rounded as the pixels are.
+    let stats = raster.statistics_skipping(nodata.unwrap_or(f64::NAN));
     w.write_all(&stats.min.to_be_bytes())?;
     w.write_all(&stats.max.to_be_bytes())?;
     w.write_all(&stats.mean.to_be_bytes())?;
@@ -301,7 +302,7 @@ mod tests {
         let cfg = RasterConfig { cols: 3, rows: 2, x_min: 0.0, y_min: 0.0, cell_size: 10.0, nodata: -9999.0, ..Default::default() };
         let r = Raster::from_data(cfg, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
 
-        write(&r, dir_str).unwrap();
+        write(&r, Some(-9999.0), dir_str).unwrap();
         assert!(is_aig_dir(&dir));
         let r2 = read(dir_str).unwrap();
 

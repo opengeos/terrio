@@ -679,6 +679,12 @@ pub(crate) fn format_value(v: f64, t: DataType) -> String {
     }
 }
 
+/// Formats a nodata value with the digits [`format_value`] gives pixels of type `t`, or those of a
+/// Float64 when the type cannot hold it: `1e39` is not a Float32 infinity.
+pub(crate) fn format_nodata(v: f64, t: DataType) -> String {
+    format_value(v, if crate::cog::nodata_for_data_type(v, t).is_some() { t } else { DataType::F64 })
+}
+
 /// Formats a number as C's `printf("%.<precision>g")` does (GDAL's metadata and histograms):
 /// `precision` significant digits, trailing zeros removed, scientific notation for exponents
 /// below -4 or from `precision` up.

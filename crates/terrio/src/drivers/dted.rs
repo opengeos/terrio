@@ -118,7 +118,9 @@ pub(crate) fn read(path: &str) -> RasterResult<Raster> {
 /// Per MIL-PRF-89020B, the UHL header encodes cell intervals as integer tenths of an arc-second
 /// and the southwest cell-center origin as integer arc-seconds; non-integral spacings and origins
 /// are rounded to that grid.
-pub(crate) fn write(raster: &Raster, path: &str) -> RasterResult<()> {
+///
+/// Cells equal to `nodata`, the declared value, are written as voids.
+pub(crate) fn write(raster: &Raster, nodata: Option<f64>, path: &str) -> RasterResult<()> {
     if raster.bands != 1 {
         return Err(RasterError::UnsupportedDataType("DTED writer supports single-band rasters only".into()));
     }
@@ -177,7 +179,7 @@ pub(crate) fn write(raster: &Raster, path: &str) -> RasterResult<()> {
         for lat_idx in 0..rows {
             let raster_row = (rows - 1 - lat_idx) as isize;
             let z = raster.get(0, raster_row, col as isize);
-            let encoded: u16 = if z == raster.nodata || z.is_nan() {
+            let encoded: u16 = if nodata == Some(z) || z.is_nan() {
                 DTED_VOID_MAG
             } else {
                 let rounded = z.round().clamp(-32766.0, 32767.0) as i32;
@@ -290,7 +292,7 @@ mod tests {
         };
         // Includes positive (250), negative (-100 -> 0x8064), and void (NODATA -> 0xFFFF).
         let raster = Raster::from_data(cfg, vec![250.0, 200.0, NODATA, 400.0, -100.0, 600.0]).unwrap();
-        write(&raster, dt1_path.to_str().unwrap()).unwrap();
+        write(&raster, Some(NODATA), dt1_path.to_str().unwrap()).unwrap();
         let loaded = read(dt1_path.to_str().unwrap()).unwrap();
         assert_eq!((loaded.cols, loaded.rows, loaded.crs.epsg), (2, 3, Some(4326)));
         assert!((loaded.x_min - raster.x_min).abs() < 1e-12);
@@ -347,7 +349,7 @@ mod tests {
             ..Default::default()
         };
         let r = Raster::from_data(cfg, vec![0.0]).unwrap();
-        write(&r, path.to_str().unwrap()).unwrap();
+        write(&r, Some(NODATA), path.to_str().unwrap()).unwrap();
         let mut raw = std::fs::read(&path).unwrap();
         raw[HEADER_SIZE + 8] = 0x80;
         raw[HEADER_SIZE + 9] = 0x00;
@@ -372,12 +374,12 @@ mod tests {
         let path = dir.path().join("bad.dt1");
         let cfg = RasterConfig { cols: 10_000, rows: 1, cell_size: 10.0 / 36000.0, data_type: DataType::I16, ..Default::default() };
         let r = Raster::new(cfg);
-        assert!(matches!(write(&r, path.to_str().unwrap()), Err(RasterError::InvalidDimensions { cols: 10_000, rows: 1 })));
+        assert!(matches!(write(&r, Some(NODATA), path.to_str().unwrap()), Err(RasterError::InvalidDimensions { cols: 10_000, rows: 1 })));
         assert!(!path.exists());
 
         let cfg = RasterConfig { cols: 2, rows: 2, cell_size: 1.0, data_type: DataType::I16, ..Default::default() };
         let r = Raster::new(cfg);
-        assert!(matches!(write(&r, path.to_str().unwrap()), Err(RasterError::CorruptData(_))));
+        assert!(matches!(write(&r, Some(NODATA), path.to_str().unwrap()), Err(RasterError::CorruptData(_))));
         assert!(!path.exists());
     }
 }
