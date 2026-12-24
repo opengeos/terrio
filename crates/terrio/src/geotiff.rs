@@ -2445,8 +2445,9 @@ impl<D: Read + Seek> SharedRead<D> {
 /// within the budget that all reads share ([`DECODE_WORKERS`]). When other reads have the workers, the
 /// jobs of a read that `waits` do so ([`DecodeThreadPool::submit_shared`]), and the calling thread
 /// decodes (`decode_here`) if none gets one ([`WORKER_WAIT`]). When such a read has a chunk for each core,
-/// no other read runs, and the last read of the process was by the same thread and alone too
-/// ([`reads_alone`]), it has a worker less and its calling thread decodes too. Any other read, and any with
+/// the thread pool has at least as many threads as cores, no other read runs, and the last read of the
+/// process was by the same thread and alone too ([`reads_alone`]), it has a worker less and its calling
+/// thread decodes too. Any other read, and any with
 /// an explicit or scoped thread limit, reserves its workers until it ends, and its calling thread decodes
 /// too while other reads take their share. A thread limit counts the caller, and leaves codecs that use the
 /// CPU pool to the primary decoder. Returns how many of the first chunks were decoded: a thread that cannot
@@ -2801,8 +2802,8 @@ pub(crate) fn decode_worker_limit(threads: usize) -> usize {
 }
 
 /// Whether this read, which found `readers` in progress with itself, is the only one, and so was the one
-/// before it, by the same thread, if there was any. Every read decoded in threads counts, whatever its
-/// chunks. A thread may be taken for one that has ended, which only changes who decodes a chunk.
+/// before it, by the same thread, if there was any. Every read that reaches [`decode_in_threads`] counts,
+/// whatever its chunks. A thread may be taken for one that has ended, which only changes who decodes a chunk.
 #[cfg(not(target_family = "wasm"))]
 fn reads_alone(readers: usize) -> bool {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4433,8 +4434,14 @@ mod tests {
         let chunks: Vec<u32> = (0..chunks).collect();
         let done = decode_in_threads(waits, reopen, None, 0, 0, &chunks, None, usize::MAX, err.clone(), None, &mut decode_here, &mut place)
             .unwrap();
+        assert!(done == 0 || done == chunks.len(), "partial decode: {done} of {}", chunks.len());
+        // Mirror `decode_chunks` when `decode_in_threads` falls back serially (e.g. 2 active readers on 2-3 cores),
+        // without counting that fallback in `here`.
+        for &idx in &chunks[done..] {
+            place(decode_chunk(&mut dec, None, idx, usize::MAX, &*err).unwrap()).unwrap();
+        }
         placed.sort_unstable();
-        assert_eq!((done, placed), (chunks.len(), chunks));
+        assert_eq!(placed, chunks);
         here
     }
 
@@ -4845,7 +4852,11 @@ mod tests {
             // Up to 10 s: a loaded runner's tests can hold the budget for a while.
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             // Not one for each core, of which the caller decodes some.
-            let chunks: Vec<u32> = (0..4.max(u32::try_from(cores()).unwrap() + 1)).collect();
+            #[cfg(not(target_family = "wasm"))]
+            let count = u32::try_from((cores() + 1).max(4)).unwrap();
+            #[cfg(target_family = "wasm")]
+            let count = 4u32;
+            let chunks: Vec<u32> = (0..count).collect();
             loop {
                 let decoded = crate::config::with_options(&[(key, "YES")], || {
                     let mut here = |_| panic!("the caller decodes for a lone reader");
