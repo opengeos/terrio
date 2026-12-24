@@ -68,24 +68,40 @@ test_that("tr_fill_nodata reproduces GDAL nearest search fringe", {
   expect_identical(out, expected)
 })
 
-test_that("tr_fill_nodata fills selected band across lazy and eager sources and preserves exact donors", {
-  a <- matrix(c(1.123456789, NaN, 3.987654321), nrow = 1, ncol = 3)
-  stack <- array(c(matrix(0, 1, 3), a), dim = c(1L, 3L, 2L))
-  ext <- c(xmin = 100, ymin = 198, xmax = 106, ymax = 200)
+test_that("tr_fill_nodata fills selected band across lazy and eager sources and smooths 3+ rows", {
+  a <- matrix(
+    c(
+      1, 2, 3,
+      4, NaN, 6,
+      7, 8, 9
+    ),
+    nrow = 3,
+    ncol = 3,
+    byrow = TRUE
+  )
+  a[1, 1] <- 1.123456789
+  a[3, 3] <- 9.987654321
+  stack <- array(c(matrix(0, 3, 3), a), dim = c(3L, 3L, 2L))
+  ext <- c(xmin = 100, ymin = 194, xmax = 106, ymax = 200)
   src <- tr_raster(stack, ext = ext, crs = "EPSG:32610", names = c("zero", "elev"))
 
   tif <- tempfile(fileext = ".tif")
   on.exit(unlink(tif), add = TRUE)
   tr_write(src, tif)
 
+  unsmoothed <- unname(as.matrix(tr_fill_nodata(src, band = 2L, smoothing_iterations = 0L)))
   for (input in list(src, tif, tr_raster(tif), tr_raster(tif, lazy = FALSE))) {
     out <- tr_fill_nodata(input, band = 2L, smoothing_iterations = 2L)
-    expect_identical(dim(out), c(1L, 3L, 1L))
+    expect_identical(dim(out), c(3L, 3L, 1L))
     expect_identical(names(out), "elev")
     vals <- unname(as.matrix(out))
     expect_identical(vals[1, 1], a[1, 1])
-    expect_identical(vals[1, 3], a[1, 3])
+    expect_identical(vals[3, 3], a[3, 3])
     expect_false(anyNA(vals))
+    expect_false(isTRUE(all.equal(vals[2, 2], unsmoothed[2, 2])))
+    pass1 <- (sum(a, na.rm = TRUE) + unsmoothed[2, 2]) / 9
+    pass2 <- (sum(a, na.rm = TRUE) + pass1) / 9
+    expect_equal(vals[2, 2], pass2, tolerance = 1e-5)
   }
 
   expect_error(tr_fill_nodata(tif, band = 3L), "band")
@@ -158,6 +174,42 @@ test_that("tr_fill_nodata uses sidecar .msk by default and keeps scale/offset/un
 
   expect_equal(unname(as.matrix(tr_fill_nodata(tif))), matrix(c(10, 20, 30), 1, 3))
   expect_equal(unname(as.matrix(tr_fill_nodata(tr_raster(tif, lazy = FALSE)))), matrix(c(10, 20, 30), 1, 3))
+  # Overwriting `tif` clears its stale .msk sidecar so reopened values match in-memory fill.
+  tif_ow <- tempfile(fileext = ".tif")
+  msk_ow <- tempfile(fileext = ".tif")
+  on.exit(unlink(c(tif_ow, paste0(tif_ow, ".msk"), msk_ow)), add = TRUE)
+  tr_write(tr_raster(vals, ext = c(xmin = 0, ymin = 0, xmax = 3, ymax = 1), crs = "EPSG:32631", datatype = "int16"), tif_ow)
+  tr_write(tr_raster(matrix(c(255, 0, 255), 1, 3), ext = c(xmin = 0, ymin = 0, xmax = 3, ymax = 1), datatype = "uint8"), msk_ow)
+  file.rename(msk_ow, paste0(tif_ow, ".msk"))
+  out_ow <- tr_fill_nodata(tif_ow, dst = tif_ow, overwrite = TRUE)
+  expect_equal(unname(as.matrix(out_ow)), matrix(c(10, 20, 30), 1, 3))
+  expect_equal(unname(as.matrix(tr_raster(tif_ow))), matrix(c(10, 20, 30), 1, 3))
+
+  # Retained input mask at `<dst>.msk` stays untouched on disk and does not hide filled cells.
+  src_keep <- tr_raster(vals, ext = c(xmin = 0, ymin = 0, xmax = 3, ymax = 1), crs = "EPSG:32631", datatype = "int16")
+  dst_keep <- tempfile(fileext = ".tif")
+  msk_keep <- paste0(dst_keep, ".msk")
+  asc_dst <- tempfile(fileext = ".asc")
+  asc_msk <- paste0(asc_dst, ".msk")
+  on.exit(unlink(c(dst_keep, msk_keep, asc_dst, asc_msk)), add = TRUE)
+  tr_write(tr_raster(matrix(c(255, 0, 255), 1, 3), ext = c(xmin = 0, ymin = 0, xmax = 3, ymax = 1), datatype = "uint8"), msk_keep, driver = "GTiff")
+  expected_keep <- unname(as.matrix(tr_fill_nodata(src_keep, mask = msk_keep)))
+
+  out_keep_new <- tr_fill_nodata(src_keep, dst = dst_keep, mask = msk_keep)
+  expect_true(file.exists(msk_keep))
+  expect_identical(unname(as.matrix(tr_raster(msk_keep))), matrix(c(255, 0, 255), 1, 3))
+  expect_equal(unname(as.matrix(out_keep_new)), expected_keep)
+  expect_equal(unname(as.matrix(tr_raster(dst_keep))), expected_keep)
+
+  out_keep_ow <- tr_fill_nodata(src_keep, dst = dst_keep, mask = msk_keep, overwrite = TRUE)
+  expect_true(file.exists(msk_keep))
+  expect_identical(unname(as.matrix(tr_raster(msk_keep))), matrix(c(255, 0, 255), 1, 3))
+  expect_equal(unname(as.matrix(out_keep_ow)), expected_keep)
+  expect_equal(unname(as.matrix(tr_raster(dst_keep))), expected_keep)
+
+  tr_write(tr_raster(matrix(c(255, 0, 255), 1, 3), ext = c(xmin = 0, ymin = 0, xmax = 3, ymax = 1), datatype = "uint8"), asc_msk, driver = "GTiff")
+  expect_error(tr_fill_nodata(src_keep, dst = asc_dst, mask = asc_msk), "retained .*\\.msk")
+  expect_true(file.exists(asc_msk))
   # Explicit mask overrides the sidecar .msk.
   expect_equal(unname(as.matrix(tr_fill_nodata(tif, mask = matrix(1, 1, 3)))), vals)
 

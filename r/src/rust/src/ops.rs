@@ -1051,6 +1051,26 @@ pub fn tr_fill_nodata_impl(
                 },
             )?;
         }
+        let msk_sidecar = format!("{dst}.msk");
+        if std::path::Path::new(&msk_sidecar).is_file() {
+            let driver = wo.driver.or_else(|| terrio::formats::RasterDriver::for_extension(dst));
+            let is_tiff = matches!(driver, Some(terrio::formats::RasterDriver::GTiff | terrio::formats::RasterDriver::Cog));
+            let sidecar_remains = wo.keep_mask_sidecar || !std::path::Path::new(dst).exists() || !is_tiff;
+            if sidecar_remains {
+                if !is_tiff {
+                    return Err(savvy::Error::new(
+                        "cannot write `dst` beside a retained `.msk` sidecar in a format without internal masks",
+                    ));
+                }
+                let vals = out
+                    .read_window_f64(
+                        Window::full(out.raster.cols, out.raster.rows),
+                        &terrio::FloatReadOptions { bands: vec![1], overview: None, unscale: false },
+                    )
+                    .map_err(to_err)?;
+                wo.mask = Some(vals.into_iter().map(|v| if v.is_nan() { 0u8 } else { 255u8 }).collect());
+            }
+        }
         terrio::write_raster_dataset(&out, dst, &wo).map_err(to_err)?;
         return TrRast::open_path(dst, true);
     }
