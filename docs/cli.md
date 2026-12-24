@@ -3491,8 +3491,9 @@ spacings are in metres for metre-based CRSs, and **degrees for geographic CRSs**
 with `convert --t-srs` first when a linear distance is needed. They use pure Rust and require
 no GDAL or GEOS installation. The per-feature commands (`buffer`, `is-valid`, `make-valid`,
 `clean`) stream a chunk of features at a time when the input and output formats allow it, as
-`convert` does; `overlay` and `dissolve` hold whole layers in memory. All accept the vector
-layer selection and output options described above, including append and overwrite.
+`convert` does; with `--append` or `--overwrite`, or an output that is the input, they read whole
+layers, as `overlay` and `dissolve` always do. All accept the vector layer selection and output
+options described above, including append and overwrite.
 
 `buffer` retains attributes, source IDs and null geometries. Other outputs are XY
 MultiPolygons with round caps and joins; `--quad-segs` controls segments per quadrant (1–4096,

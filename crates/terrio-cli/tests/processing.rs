@@ -850,6 +850,37 @@ fn streamed_centroid_make_valid_clean_and_buffer_match_whole_layer_outputs() {
     }
 }
 
+/// A Shapefile written into files that are hard links to the input's, all of them or its table
+/// alone, holds every feature: the input is read before it is overwritten.
+#[test]
+fn a_shapefile_hard_linked_to_the_input_keeps_every_feature() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut layer = terrio::Layer::new("lines");
+    layer.schema.add_field(terrio::FieldDef::new("id", terrio::FieldType::Integer));
+    // More than the buffers hold: the input is still being read when the output is opened.
+    for i in 0..20_000u64 {
+        let line = (0..12).map(|k| terrio::vector::Coord::xy(i as f64 + k as f64, (k % 3) as f64)).collect();
+        let attributes = vec![terrio::FieldValue::Integer(i as i64)];
+        layer.push(terrio::Feature { fid: i + 1, geometry: Some(terrio::Geometry::LineString(line)), attributes });
+    }
+    let content = |p: &std::path::Path| first(p).features.into_iter().map(|f| (f.geometry, f.attributes)).collect::<Vec<_>>();
+    for command in ["clean", "make-valid", "convert"] {
+        for linked in [&["shp", "shx", "dbf"][..], &["dbf"]] {
+            let work = d.join(format!("{command}-{}", linked.len()));
+            std::fs::create_dir(&work).unwrap();
+            terrio::write_vector(std::slice::from_ref(&layer), work.join("in.shp").to_str().unwrap(), &Default::default()).unwrap();
+            let expected = content(&work.join("in.shp"));
+            assert_eq!(expected.len(), 20_000);
+            for ext in linked {
+                std::fs::hard_link(work.join(format!("in.{ext}")), work.join(format!("out.{ext}"))).unwrap();
+            }
+            ok(&[command, "in.shp", "out.shp"], &work);
+            assert!(content(&work.join("out.shp")) == expected, "{command}, {linked:?} linked");
+        }
+    }
+}
+
 #[test]
 fn streamed_is_valid_matches_whole_layer_and_handles_field_collisions() {
     let dir = tempfile::tempdir().unwrap();

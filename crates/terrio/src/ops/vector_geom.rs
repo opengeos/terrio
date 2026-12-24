@@ -2060,7 +2060,10 @@ mod tests {
         let whole = crate::ops::topology::clean(&bad, &Default::default()).unwrap_err().to_string();
         assert_eq!(apply(&bad, &GeometryOp::Clean { snap_grid: 0.0 }).unwrap_err().to_string(), whole);
         for snap_grid in [-1.0, f64::NAN, f64::INFINITY] {
-            assert!(matches!(apply(&src, &GeometryOp::Clean { snap_grid }), Err(Error::InvalidArgument(_))));
+            let op = GeometryOp::Clean { snap_grid };
+            assert!(matches!(apply(&src, &op), Err(Error::InvalidArgument(_))));
+            assert!(matches!(op.apply_geometry(Geometry::point(1., 2.), None), Err(Error::InvalidArgument(_))));
+            assert!(matches!(op.apply_feature(src.features[0].clone(), None), Err(Error::InvalidArgument(_))));
         }
     }
 

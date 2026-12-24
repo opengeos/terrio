@@ -339,6 +339,7 @@ pub(crate) fn validate_snap_grid(snap_grid: f64) -> Result<()> {
 
 /// The geometry [`clean`] gives a feature: `None` when nothing is left of it.
 pub(crate) fn clean_and_repair(g: &Geometry, snap_grid: f64) -> Result<Option<Geometry>> {
+    validate_snap_grid(snap_grid)?;
     finite(g)?;
     let g = repair(&clean_geometry(g, snap_grid)?)?;
     Ok((!g.all_coords().is_empty()).then_some(g))
