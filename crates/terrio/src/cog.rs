@@ -5471,7 +5471,7 @@ impl TiffRaster {
         if whole && w.width.saturating_mul(w.height).saturating_mul(parts * bands.len() * self.data_type.size_bytes()) >= RELEASE_BYTES {
             // The memory of the tiles of earlier reads, which each thread's arena keeps: beside a whole
             // image, for which it is of no use, it would add to the peak.
-            crate::ops::zonal::release_freed_memory();
+            crate::spare_tiles::give_back_freed_memory();
         }
         let mut misses: Vec<u32> = if caching {
             let mut misses = Vec::new();

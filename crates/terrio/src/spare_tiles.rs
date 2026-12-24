@@ -123,16 +123,20 @@ impl SpareTiles {
     }
 
     /// Takes the `tiles` of a file that is closed, those of the kind of the largest, up to `room` bytes, when
-    /// the last file closed was followed by one of that kind and `hold`. The others are left in `tiles`,
-    /// with those held until now.
-    pub(crate) fn release(&mut self, tiles: &mut Vec<DecodingResult>, room: u64, hold: bool, now: Instant) {
+    /// the last file closed was followed by one of that kind, less the number that `hold` gives, if any. The
+    /// others are left in `tiles`, with those held until now.
+    pub(crate) fn release(&mut self, tiles: &mut Vec<DecodingResult>, room: u64, hold: Option<usize>, now: Instant) {
         let mut held = std::mem::take(&mut self.tiles);
         let Some(kind) = tiles.iter().filter_map(Kind::of).max_by_key(|kind| kind.1) else {
             tiles.append(&mut held);
             return;
         };
-        if hold && self.followed && self.last.is_some_and(|(last, _)| last == kind) {
-            let most = usize::try_from(room / kind.1 as u64).unwrap_or(usize::MAX);
+        if let Some(less) = hold
+            && self.followed
+            && self.last.is_some_and(|(last, _)| last == kind)
+        {
+            let there = tiles.iter().filter(|t| Kind::of(t) == Some(kind)).count();
+            let most = usize::try_from(room / kind.1 as u64).unwrap_or(usize::MAX).min(there.saturating_sub(less));
             self.tiles = tiles.extract_if(.., |t| Kind::of(t) == Some(kind)).take(most).collect();
         }
         tiles.append(&mut held);
@@ -166,6 +170,31 @@ impl SpareTiles {
     }
 }
 
+/// When memory was last given back, and how long that took.
+#[cfg(not(target_family = "wasm"))]
+static GIVEN_BACK: std::sync::Mutex<Option<(Instant, Duration)>> = std::sync::Mutex::new(None);
+
+/// Whether to give memory back now: not soon after a time that took long, as it does in a program whose
+/// heaps hold many free blocks, so that it takes no more than a twentieth of its time.
+#[cfg(not(target_family = "wasm"))]
+fn is_due(last: Option<(Instant, Duration)>, now: Instant) -> bool {
+    last.is_none_or(|(at, took)| took < Duration::from_millis(5) || now.saturating_duration_since(at) > took * 20)
+}
+
+/// Gives the memory of dropped tiles back to the system: each thread's arena keeps that of the tiles it
+/// allocated, where other threads' tiles do not go.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn give_back_freed_memory() {
+    let start = Instant::now();
+    // Another thread does.
+    let Ok(mut last) = GIVEN_BACK.try_lock() else { return };
+    if is_due(*last, start) {
+        crate::ops::zonal::release_freed_memory();
+        let end = Instant::now();
+        *last = Some((end, end - start));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,12 +216,12 @@ mod tests {
         let (mut spares, now, mut dropped) = (SpareTiles::new(), Instant::now(), Vec::new());
         // The first file closed: nothing says that another follows.
         let mut first = tiles(3, SIZE);
-        spares.release(&mut first, ROOM, true, now);
+        spares.release(&mut first, ROOM, Some(0), now);
         assert_eq!((first.len(), spares.until()), (3, None));
         assert!(spares.take(kind(SIZE), 0, false, now, &mut dropped).is_none());
         // One did: the tiles of the next are held, and handed out.
         let mut second = tiles(3, SIZE);
-        spares.release(&mut second, ROOM, true, now);
+        spares.release(&mut second, ROOM, Some(0), now);
         assert_eq!((second.len(), spares.until()), (0, Some(now + KEEP)));
         assert!(matches!(spares.take(kind(SIZE), 0, false, now, &mut dropped), Some(DecodingResult::U16(v)) if v.len() == SIZE));
         // From the last one used on: reading a file takes longer.
@@ -203,10 +232,10 @@ mod tests {
         assert!(spares.take(kind(SIZE * 2), 0, false, now, &mut dropped).is_none());
         assert_eq!((dropped.len(), spares.until()), (1, None));
         // The last file closed was followed; one that is not ends it.
-        spares.release(&mut tiles(3, SIZE), ROOM, true, now);
+        spares.release(&mut tiles(3, SIZE), ROOM, Some(0), now);
         assert!(spares.until().is_some());
         let mut last = tiles(2, SIZE);
-        spares.release(&mut last, ROOM, true, now);
+        spares.release(&mut last, ROOM, Some(0), now);
         assert_eq!((last.len(), spares.until()), (5, None));
     }
 
@@ -245,15 +274,35 @@ mod tests {
         let followed = |last: Instant| SpareTiles { tiles: Vec::new(), last: Some((kind(SIZE), last)), followed: true, reused: false };
         let mut dropped = Vec::new();
         let mut spares = followed(now);
-        spares.release(&mut tiles(3, SIZE), ROOM, true, now);
+        spares.release(&mut tiles(3, SIZE), ROOM, Some(0), now);
         assert!(spares.take(kind(SIZE), 0, false, late, &mut dropped).is_none());
         assert_eq!((dropped.len(), spares.followed), (3, false));
         for (room, hold, left) in [(5 * SIZE as u64, true, 1), (0, true, 3), (ROOM, false, 3)] {
             let (mut spares, mut closed) = (followed(now), tiles(3, SIZE));
-            spares.release(&mut closed, room, hold, now);
+            spares.release(&mut closed, room, hold.then_some(0), now);
             assert_eq!((closed.len(), spares.tiles.len()), (left, 3 - left));
         }
         // Small tiles are not held.
         assert!(Kind::of(&DecodingResult::U8(vec![0; MIN_BYTES - 1])).is_none());
+    }
+
+    #[test]
+    fn some_left_out_of_those_held() {
+        let now = Instant::now();
+        for (less, held) in [(0, 3), (2, 1), (3, 0), (9, 0)] {
+            let mut spares = SpareTiles { tiles: Vec::new(), last: Some((kind(SIZE), now)), followed: true, reused: false };
+            let mut closed = tiles(3, SIZE);
+            spares.release(&mut closed, ROOM, Some(less), now);
+            assert_eq!((spares.tiles.len(), closed.len()), (held, 3 - held));
+        }
+    }
+
+    #[test]
+    fn memory_is_given_back_a_twentieth_of_the_time_at_most() {
+        let (now, ms) = (Instant::now(), Duration::from_millis);
+        assert!(is_due(None, now));
+        assert!(is_due(Some((now, ms(1))), now + ms(1)));
+        assert!(!is_due(Some((now, ms(10))), now + ms(150)));
+        assert!(is_due(Some((now, ms(10))), now + ms(201)));
     }
 }

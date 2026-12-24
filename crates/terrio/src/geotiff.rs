@@ -2295,6 +2295,10 @@ impl DecodeThreadPool {
 #[cfg(not(target_family = "wasm"))]
 static DECODE_POOL: DecodeThreadPool = DecodeThreadPool::new();
 
+/// The least tiles of a closed file whose memory goes back to the system at once.
+#[cfg(not(target_family = "wasm"))]
+const GIVE_BACK_BYTES: usize = 8 << 20;
+
 /// Drops the decoded chunks of a file that is closed, but for the buffers that the next one may use
 /// ([`crate::spare_tiles`]).
 #[cfg(not(target_family = "wasm"))]
@@ -2304,6 +2308,7 @@ pub(crate) fn release_tiles(chunks: Vec<std::sync::Arc<crate::block_cache::Cache
     }
     // Those that no read holds any longer.
     let mut tiles: Vec<_> = chunks.into_iter().filter_map(std::sync::Arc::into_inner).map(|chunk| chunk.samples).collect();
+    let bytes: usize = tiles.iter().map(crate::block_cache::samples_bytes).sum();
     let (room, others_cached) = crate::block_cache::room();
     {
         let mut state = DECODE_POOL.lock();
@@ -2311,9 +2316,13 @@ pub(crate) fn release_tiles(chunks: Vec<std::sync::Arc<crate::block_cache::Cache
         // Held only while a worker is there to drop them, and for files read one after another: not beside
         // the tiles of another file, cached or being decoded, to whose memory they would add.
         let hold = state.watching > 0 && !others_cached && ACTIVE_DECODE_READERS.load(std::sync::atomic::Ordering::Relaxed) == 0;
-        state.spares.release(&mut tiles, room, hold, std::time::Instant::now());
+        // One less for each thread, for what the allocator keeps to itself beside them.
+        state.spares.release(&mut tiles, room, hold.then(crate::par::threads), std::time::Instant::now());
     }
     drop(tiles);
+    if bytes >= GIVE_BACK_BYTES {
+        crate::spare_tiles::give_back_freed_memory();
+    }
 }
 
 /// The buffer of a tile of a file closed just before, with that tile's samples, for a chunk of `bytes` bytes
@@ -2322,8 +2331,7 @@ pub(crate) fn release_tiles(chunks: Vec<std::sync::Arc<crate::block_cache::Cache
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn spare_tile(like: &tiff::decoder::DecodingResult, bytes: usize, copied: bool) -> Option<tiff::decoder::DecodingResult> {
     let kind = crate::spare_tiles::Kind::new(like, bytes)?;
-    // And two for what the allocator keeps to itself beside them.
-    let less = 2 + if copied { crate::par::threads() } else { 0 };
+    let less = if copied { crate::par::threads() } else { 0 };
     let mut dropped = Vec::new();
     let spare = {
         let mut state = DECODE_POOL.lock();
