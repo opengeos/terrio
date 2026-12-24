@@ -1214,6 +1214,29 @@ impl SpatialRef {
     /// Whether the enabled engines recognize a geographic (longitude/latitude) CRS.
     /// Unrecognized definitions return `false`, as do projected and geocentric CRSs.
     pub fn is_geographic(&self) -> bool {
+        self.registered_geographic().unwrap_or_else(|| self.defined_geographic())
+    }
+
+    /// [`Self::is_geographic`] of a CRS that is its EPSG code's entry of the registry, by the
+    /// method of its PROJ string: without its definition, whose datum transformations a first use
+    /// parses. `None` for any other CRS.
+    pub(crate) fn registered_geographic(&self) -> Option<bool> {
+        if self.proj4.is_some() {
+            return None;
+        }
+        let entry = epsg::get(self.epsg?)?;
+        if self.wkt.as_ref() != Some(&entry.wkt) {
+            return None;
+        }
+        match entry.proj.split_whitespace().find_map(|p| p.strip_prefix("+proj="))? {
+            "longlat" => Some(true),
+            "utm" | "tmerc" | "lcc" | "merc" | "stere" | "laea" | "aea" => Some(false),
+            _ => None,
+        }
+    }
+
+    /// [`Self::is_geographic`] by the CRS's definition.
+    pub(crate) fn defined_geographic(&self) -> bool {
         match Def::shared(self) {
             Ok(d) => d.is_geographic(),
             #[cfg(feature = "wbprojection-fallback")]

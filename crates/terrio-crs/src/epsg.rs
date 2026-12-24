@@ -1576,6 +1576,30 @@ mod tests {
         }
     }
 
+    /// Every registered CRS is geographic by its entry alone as by its definition.
+    #[test]
+    fn entries_tell_geographic_crss_as_their_definitions_do() {
+        let mut told = [0, 0];
+        for code in table().crs.keys() {
+            let Ok(crs) = crate::SpatialRef::from_epsg(*code) else { continue };
+            let Some(geographic) = crs.registered_geographic() else { continue };
+            assert_eq!(geographic, crs.defined_geographic(), "EPSG:{code}");
+            told[usize::from(geographic)] += 1;
+        }
+        assert!(told[0] > 4000 && told[1] > 500, "{told:?}");
+        // Not a CRS of another WKT or with a PROJ string beside its code.
+        let utm = crate::SpatialRef::from_epsg(32631).unwrap();
+        assert_eq!(utm.registered_geographic(), Some(false));
+        let wgs84 = crate::SpatialRef::from_epsg(4326).unwrap();
+        for crs in [
+            crate::SpatialRef { epsg: Some(32631), ..Default::default() },
+            crate::SpatialRef { wkt: wgs84.wkt.clone(), ..utm.clone() },
+            crate::SpatialRef { proj4: Some("+proj=longlat +datum=WGS84".into()), ..utm },
+        ] {
+            assert_eq!(crs.registered_geographic(), None);
+        }
+    }
+
     #[test]
     fn geocentric_registry_entries_are_usable() {
         let codes: Vec<u32> = table()
