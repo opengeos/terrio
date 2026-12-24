@@ -518,7 +518,9 @@ tr_transform_points <- function(
 #'   reproject the output geometries to after the analysis.
 #' @param decimal_places Optional non-negative integer; round the new statistic
 #'   fields to this many decimals.
-#' @param layer Optional name of the layer of `x` to use.
+#' @param layer Optional name of the layer of `x` to use. Multi-layer inputs
+#'   error unless `layer` is given or a layer was already selected with
+#'   `tr_vector(x, layer = ...)`.
 #' @param fractional Logical; weight pixels by the fraction of the cell the
 #'   polygon covers. Cannot be combined with `all_touched`.
 #' @param weights Optional `terrio_rast` of per-pixel weights on the same grid
@@ -533,7 +535,9 @@ tr_transform_points <- function(
 #'              ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4), crs = "EPSG:4326")
 #' z <- tr_vector("POLYGON ((0.5 0.5, 3.5 0.5, 3.5 3.5, 0.5 3.5, 0.5 0.5))",
 #'              crs = "EPSG:4326")
-#' as.data.frame(tr_zonal_stats(z, r, stats = c("mean", "min", "max", "quantile_50"), fractional = TRUE))
+#' as.data.frame(tr_zonal_stats(
+#'   z, r, stats = c("mean", "min", "max", "quantile_50"), fractional = TRUE
+#' ))
 tr_zonal_stats <- function(
     x,
     y,
@@ -549,7 +553,7 @@ tr_zonal_stats <- function(
     weight_band = 1L) {
   all_touched <- .scalar_lgl(all_touched, "all_touched")
   fractional <- .scalar_lgl(fractional, "fractional")
-  zones <- if (inherits(x, "terrio_vect")) x else tr_vector(x)
+  zones <- .resolve_single_vect_layer(x, layer, "x")
   rasters <- y
   if (inherits(rasters, "terrio_rast")) rasters <- list(rasters)
   if (!is.list(rasters) || length(rasters) == 0L || !all(vapply(rasters, inherits, logical(1), "terrio_rast"))) {
@@ -590,7 +594,8 @@ tr_zonal_stats <- function(
   wh <- if (is.null(weights)) NULL else .rast_handle(weights)
   h <- plan$run(
     .vect_handle(zones),
-    if (is.null(layer)) "" else as.character(layer)[1L],
+    # Empty string tells Rust to use the handle's active layer selected above.
+    "",
     if (is.null(stats)) character() else as.character(stats),
     all_touched,
     if (is.null(dst_crs)) "" else as.character(dst_crs)[1L],
@@ -869,9 +874,7 @@ tr_interpolate_na <- function(
       band != floor(band) || band > .Machine$integer.max) {
     stop("`band` must be a 1-based integer.", call. = FALSE)
   }
-  if (!is.logical(nan_missing) || length(nan_missing) != 1L || is.na(nan_missing)) {
-    stop("`nan_missing` must be `TRUE` or `FALSE`.", call. = FALSE)
-  }
+  nan_missing <- .scalar_lgl(nan_missing, "nan_missing")
   if (!inherits(x, "terrio_rast")) {
     x <- tr_raster(x)
   }
@@ -1075,7 +1078,7 @@ tr_rasterize <- function(
       tr_vector(x)
     }
   }
-  explicit_layer <- isTRUE(.env_field(x, "layer_selected")) || nzchar(trimws(.env_field(x, "open_layer") %||% ""))
+  explicit_layer <- .vect_layer_selected(x)
   all_layers <- .vect_handle(x)$layer_names()
   if (is.null(layer) && !explicit_layer && length(all_layers) > 1L) {
     stop(
@@ -1218,6 +1221,9 @@ tr_rasterize <- function(
 #'   `options(terrio.use_bit64 = FALSE)` is set, or a column contains `-2^63` —
 #'   or columns of a coordinate `data.frame` / matrix / `c(x, y)`). Errors if a
 #'   band column name collides with a bound column name.
+#' @param layer Optional name of the layer of `y` to use when `y` is a vector
+#'   dataset. Multi-layer inputs error unless `layer` is given or a layer was
+#'   already selected with `tr_vector(y, layer = ...)`.
 #' @return A `data.frame` with one numeric (`double`) column per queried band
 #'   (named by `names(x)`), with off-raster positions, nodata pixels, and
 #'   missing (`NA`/`NaN`) coordinates mapped to `NA` (preceded by bound input
@@ -1238,7 +1244,8 @@ tr_sample <- function(
     overview = NULL,
     resampling = "nearest",
     unscale = TRUE,
-    bind = FALSE) {
+    bind = FALSE,
+    layer = NULL) {
   if (!inherits(x, "terrio_rast")) {
     x <- tr_raster(x)
   }
@@ -1247,12 +1254,8 @@ tr_sample <- function(
     stop("`position_crs` must be `\"pixel\"`, `\"dataset\"`, a CRS string, or `NULL`.", call. = FALSE)
   }
   resampling <- .scalar_str(resampling, "resampling")
-  if (!is.logical(unscale) || length(unscale) != 1L || is.na(unscale)) {
-    stop("`unscale` must be `TRUE` or `FALSE`.", call. = FALSE)
-  }
-  if (!is.logical(bind) || length(bind) != 1L || is.na(bind)) {
-    stop("`bind` must be `TRUE` or `FALSE`.", call. = FALSE)
-  }
+  unscale <- .scalar_lgl(unscale, "unscale")
+  bind <- .scalar_lgl(bind, "bind")
   if (is.null(overview)) {
     ov_int <- -1L
   } else {
@@ -1274,7 +1277,7 @@ tr_sample <- function(
   }
 
   assemble_df <- function(band_cols, extra_cols, n_rows, extra_noun) {
-    if (isTRUE(bind) && length(extra_cols) > 0L) {
+    if (bind && length(extra_cols) > 0L) {
       clash <- intersect(names(band_cols), names(extra_cols))
       if (length(clash) > 0L) {
         stop(
@@ -1300,8 +1303,8 @@ tr_sample <- function(
     is.raw(y) || is.character(y)
 
   if (is_vect_input) {
-    v <- if (inherits(y, "terrio_vect")) y else tr_vector(y)
-    use_b64 <- if (isTRUE(bind)) .use_bit64() else FALSE
+    v <- .resolve_single_vect_layer(y, layer, "y")
+    use_b64 <- if (bind) .use_bit64() else FALSE
     out <- .with_rast_io(x, function(rh) {
       tr_sample_impl(
         rh,
@@ -1311,19 +1314,22 @@ tr_sample <- function(
         resampling,
         band_idx,
         ov_int,
-        isTRUE(unscale),
-        isTRUE(bind),
+        unscale,
+        bind,
         use_b64,
         .vect_handle(v)
       )
     })
-    attrs <- if (isTRUE(bind) && length(out$attrs) > 0L) {
+    attrs <- if (bind && length(out$attrs) > 0L) {
       lapply(out$attrs, function(col) if (is.list(col)) I(col) else col)
     } else {
       NULL
     }
     n_rows <- if (length(out$bands) > 0L) length(out$bands[[1L]]) else 0L
     return(assemble_df(out$bands, attrs, n_rows, "attribute"))
+  }
+  if (!is.null(layer)) {
+    stop("`layer` applies only when `y` is a vector dataset.", call. = FALSE)
   }
 
   xy <- y
@@ -1348,13 +1354,13 @@ tr_sample <- function(
       stop("`y` needs columns named `x` and `y`; only an unnamed 2-column matrix is read by position.", call. = FALSE)
     }
     xy_cols <- c(1L, 2L)
-    if (isTRUE(bind)) orig_cols <- list(x = as.double(xy[, 1L]), y = as.double(xy[, 2L]))
+    if (bind) orig_cols <- list(x = as.double(xy[, 1L]), y = as.double(xy[, 2L]))
   } else if (!is.null(nms) && all(c("x", "y") %in% nms)) {
     if (sum(nms == "x") != 1L || sum(nms == "y") != 1L) {
       stop("`y` must have unique `x` and `y` column names.", call. = FALSE)
     }
     xy_cols <- c(match("x", nms), match("y", nms))
-    if (isTRUE(bind)) {
+    if (bind) {
       orig_cols <- if (is_df) {
         unclass(xy)
       } else {
@@ -1379,7 +1385,7 @@ tr_sample <- function(
       resampling,
       band_idx,
       ov_int,
-      isTRUE(unscale),
+      unscale,
       FALSE,
       FALSE,
       NULL
@@ -1405,6 +1411,30 @@ tr_sample <- function(
 .scalar_lgl <- function(v, arg) {
   if (!is.logical(v) || length(v) != 1L || is.na(v)) {
     stop(sprintf("`%s` must be `TRUE` or `FALSE`.", arg), call. = FALSE)
+  }
+  v
+}
+
+.resolve_single_vect_layer <- function(src, layer, arg_name = "x") {
+  if (!is.null(layer)) {
+    if (!is.character(layer) || length(layer) != 1L || is.na(layer) || !nzchar(trimws(layer))) {
+      stop("`layer` must be `NULL` or a single non-empty character layer name.", call. = FALSE)
+    }
+  }
+  out_v <- if (inherits(src, "terrio_vect")) src else tr_vector(src)
+  v <- if (!is.null(layer)) tr_vector(out_v, layer = layer) else out_v
+  explicit_layer <- .vect_layer_selected(v)
+  all_layers <- .vect_handle(v)$layer_names()
+  if (is.null(layer) && !explicit_layer && length(all_layers) > 1L) {
+    stop(
+      sprintf(
+        "The dataset has %d layers (%s); choose one with `layer` (or `tr_vector(%s, layer = ...)`).",
+        length(all_layers),
+        paste(all_layers, collapse = ", "),
+        arg_name
+      ),
+      call. = FALSE
+    )
   }
   v
 }

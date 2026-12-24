@@ -3,7 +3,7 @@
 
 [workspace]
 members = ["."]
-exclude = ["engine", "vendor"]
+exclude = ["engine", "vendor", "crates"]
 resolver = "3"
 
 [package]

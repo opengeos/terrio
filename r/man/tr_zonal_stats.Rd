@@ -49,7 +49,9 @@ reproject the output geometries to after the analysis.}
 \item{decimal_places}{Optional non-negative integer; round the new statistic
 fields to this many decimals.}
 
-\item{layer}{Optional name of the layer of \code{x} to use.}
+\item{layer}{Optional name of the layer of \code{x} to use. Multi-layer inputs
+error unless \code{layer} is given or a layer was already selected with
+\code{tr_vector(x, layer = ...)}.}
 
 \item{fractional}{Logical; weight pixels by the fraction of the cell the
 polygon covers. Cannot be combined with \code{all_touched}.}
@@ -74,5 +76,7 @@ r <- tr_raster(matrix(seq_len(16), 4, 4, byrow = TRUE),
              ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4), crs = "EPSG:4326")
 z <- tr_vector("POLYGON ((0.5 0.5, 3.5 0.5, 3.5 3.5, 0.5 3.5, 0.5 0.5))",
              crs = "EPSG:4326")
-as.data.frame(tr_zonal_stats(z, r, stats = c("mean", "min", "max", "quantile_50"), fractional = TRUE))
+as.data.frame(tr_zonal_stats(
+  z, r, stats = c("mean", "min", "max", "quantile_50"), fractional = TRUE
+))
 }
