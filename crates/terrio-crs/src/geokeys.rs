@@ -1409,6 +1409,10 @@ fn geog_meta(crs: &SpatialRef, proj4: Option<&str>) -> Option<GeogMeta> {
 /// GeoKeys for a CRS without an EPSG code, as GDAL writes them: from its PROJ string when it has
 /// one, else from the projection engine's model of it. `None` when GeoKeys cannot describe it.
 pub fn user_defined_keys(crs: &SpatialRef, name: &str) -> Option<GeoKeyValues> {
+    user_defined_keys_with_proj(crs, name, None)
+}
+
+fn user_defined_keys_with_proj(crs: &SpatialRef, name: &str, cached_wkt_proj: Option<Option<&str>>) -> Option<GeoKeyValues> {
     if let Some(p) = &crs.proj4 {
         let meta = geog_meta(crs, Some(p));
         return keys_for_proj(p, name, None, meta.as_ref());
@@ -1420,13 +1424,27 @@ pub fn user_defined_keys(crs: &SpatialRef, name: &str) -> Option<GeoKeyValues> {
         return None;
     }
     let meta = geog_meta(crs, None);
-    if let Some(p) = crs.wkt.as_deref().and_then(crate::wkt_proj) {
+    let owned_proj;
+    let wkt_proj = match cached_wkt_proj {
+        Some(cached) => cached,
+        None => {
+            owned_proj = crs.wkt.as_deref().and_then(crate::wkt_proj);
+            owned_proj.as_deref()
+        }
+    };
+    if let Some(p) = wkt_proj {
         // The geographic CRS it is placed on, not one its name alone identifies on a datum no CRS
         // is on (ESRI's GCS_Greenland_1996, placed by a ballpark rather than as GR96).
         let geog = crate::def::Def::new(crs).ok().and_then(|d| d.geog());
-        return keys_for_proj(&p, name, geog, meta.as_ref());
+        return keys_for_proj(p, name, geog, meta.as_ref());
     }
     wbprojection_keys(crs, name, meta.as_ref())
+}
+
+/// Whether `w` is the registry WKT of `crs`'s EPSG code, including a spherical CRS's PROJ
+/// extension as [`SpatialRef::from_epsg`] builds it.
+fn is_registry_wkt(crs: &SpatialRef, w: &str) -> bool {
+    crs.epsg.is_some_and(|c| crate::epsg_wkt(c).is_some_and(|r| r == w) || crate::is_registry_extension(w, c))
 }
 
 /// The `+towgs84` (3 or 7 values) of a CRS's own definition: its PROJ string, else its WKT's (a
@@ -1436,15 +1454,29 @@ pub fn user_defined_keys(crs: &SpatialRef, name: &str) -> Option<GeoKeyValues> {
 /// without a code it only decides whether a code is written: user-defined keys write the PROJ
 /// string's shift, a zero one included.
 fn own_towgs84(crs: &SpatialRef) -> Option<Vec<f64>> {
-    // The registry's WKT as `from_epsg` gives it, with a spherical CRS's PROJ extension.
-    let registry = |w: &str| crs.epsg.is_some_and(|c| crate::epsg_wkt(c).is_some_and(|r| r == w) || crate::is_registry_extension(w, c));
+    own_towgs84_and_proj(crs).0
+}
+
+/// Like [`own_towgs84`], also returning `Some(wkt_proj(w))` when `wkt_proj` was evaluated on a
+/// non-registry WKT so [`SpatialRef::to_geokeys`] can reuse it without re-parsing.
+fn own_towgs84_and_proj(crs: &SpatialRef) -> (Option<Vec<f64>>, Option<Option<String>>) {
+    let mut cached_wkt_proj = None;
     let proj = match (&crs.proj4, crs.wkt.as_deref()) {
         (Some(p), _) => p.clone(),
-        (None, Some(w)) if !registry(w) => crate::wkt_proj(w)?,
-        _ => return None,
+        (None, Some(w)) if !is_registry_wkt(crs, w) => {
+            let p = crate::wkt_proj(w);
+            cached_wkt_proj = Some(p.clone());
+            let Some(p) = p else { return (None, cached_wkt_proj) };
+            p
+        }
+        _ => return (None, None),
     };
-    let values = proj.split_whitespace().find_map(|t| t.strip_prefix("+towgs84="))?;
-    let t: Vec<f64> = values.split(',').map(|x| x.parse().ok().filter(|v: &f64| v.is_finite())).collect::<Option<_>>()?;
+    let Some(values) = proj.split_whitespace().find_map(|t| t.strip_prefix("+towgs84=")) else {
+        return (None, cached_wkt_proj);
+    };
+    let Some(t): Option<Vec<f64>> = values.split(',').map(|x| x.parse().ok().filter(|v: &f64| v.is_finite())).collect() else {
+        return (None, cached_wkt_proj);
+    };
     // A zero shift on the WGS 84 datum is no shift: for a coded CRS by its registered datum (a zero
     // shift on VN-2000, EPSG:4756, on WGS 84's ellipsoid, is kept, as the reader keeps it), else by
     // its PROJ string's datum or ellipsoid.
@@ -1452,7 +1484,8 @@ fn own_towgs84(crs: &SpatialRef) -> Option<Vec<f64>> {
         Some(e) => e.datum == 6326,
         None => on_wgs84(&proj),
     };
-    (matches!(t.len(), 3 | 7) && !(wgs84 && t.iter().all(|x| *x == 0.0))).then_some(t)
+    let shift = (matches!(t.len(), 3 | 7) && !(wgs84 && t.iter().all(|x| *x == 0.0))).then_some(t);
+    (shift, cached_wkt_proj)
 }
 
 /// The horizontal CRS of a compound CRS's WKT, of WKT 1 (`PROJCS`, `GEOGCS`) or WKT 2 (a
@@ -1866,14 +1899,14 @@ impl SpatialRef {
         // user-defined keys, but never the code alone, which would read as the code's own
         // transformations (ESRI's British_National_Grid with `TOWGS84[375,-111,431,0,0,0,0]`,
         // identified as EPSG:27700, is 3.1 m from it).
-        let shift = own_towgs84(self);
+        let (shift, cached_wkt_proj) = own_towgs84_and_proj(self);
         // A WKT 2 `BOUNDCRS` whose transformation `+towgs84` only approximates (Molodensky-Badekas,
         // a full rotation matrix), or to another datum than WGS 84: neither its code nor
         // GeogTOWGS84GeoKey, but its WKT.
-        let exact = bound_beyond_towgs84(self);
+        let beyond_towgs84 = bound_beyond_towgs84(self);
         let declared = self.wkt.as_deref().and_then(crate::declared_epsg);
         let registered =
-            self.epsg.filter(|c| !engineering && !exact && (shift.is_none() || declared == Some(*c))).and_then(horizontal_geokey);
+            self.epsg.filter(|c| !engineering && !beyond_towgs84 && (shift.is_none() || declared == Some(*c))).and_then(horizontal_geokey);
         // A compound CRS of EPSG CRSs: its horizontal CRS's keys, its vertical CRS's and its name,
         // in GeoTIFF 1.1 as GDAL 3.12.1 writes them (`GTIFSetFromOGISDefnEx`); a compound code in
         // a horizontal key reads as another CRS.
@@ -1920,11 +1953,12 @@ impl SpatialRef {
                 // transformations and height.
                 // A code with its own datum shift is written as user-defined keys with that shift,
                 // which is the CRS's transformation.
+                let cached_proj = cached_wkt_proj.as_ref().map(Option::as_deref);
                 let user = match (self.epsg, &shift) {
-                    _ if engineering || exact => None,
+                    _ if engineering || beyond_towgs84 => None,
                     (Some(_), None) => None,
-                    (Some(_), Some(_)) => user_defined_keys(&SpatialRef { epsg: None, ..self.clone() }, &name),
-                    (None, _) => user_defined_keys(self, &name),
+                    (Some(_), Some(_)) => user_defined_keys_with_proj(&SpatialRef { epsg: None, ..self.clone() }, &name, cached_proj),
+                    (None, _) => user_defined_keys_with_proj(self, &name, cached_proj),
                 };
                 match user {
                     Some(keys) => v = keys,
@@ -2300,5 +2334,21 @@ mod tests {
         let intl_back = SpatialRef::from_geokeys(&intl_dir, &intl_doubles, b"").unwrap();
         let intl_wkt = intl_back.to_wkt().unwrap();
         assert!(intl_wkt.contains(r#"SPHEROID["International 1924 (Hayford 1909, 1910)",6378388,297"#), "corrupted SPHEROID in {intl_wkt}");
+    }
+
+    #[test]
+    fn boundcrs_beyond_towgs84_is_retained_as_esri_pe_wkt() {
+        let to_ed50 = r#"BOUNDCRS[SOURCECRS[GEOGCRS["OSGB36",DATUM["Ordnance Survey of Great Britain 1936",ELLIPSOID["Airy 1830",6377563.396,299.3249646,LENGTHUNIT["metre",1]]],CS[ellipsoidal,2],AXIS["latitude",north,ORDER[1]],AXIS["longitude",east,ORDER[2]],ANGLEUNIT["degree",0.0174532925199433]]],TARGETCRS[GEOGCRS["ED50",DATUM["European Datum 1950",ELLIPSOID["International 1924",6378388,297,LENGTHUNIT["metre",1]]],CS[ellipsoidal,2],AXIS["latitude",north,ORDER[1]],AXIS["longitude",east,ORDER[2]],ANGLEUNIT["degree",0.0174532925199433]]],ABRIDGEDTRANSFORMATION["to ED50",METHOD["Geocentric translations (geog2D domain)",ID["EPSG",9603]],PARAMETER["X-axis translation",10.0,ID["EPSG",8605]],PARAMETER["Y-axis translation",20.0,ID["EPSG",8606]],PARAMETER["Z-axis translation",30.0,ID["EPSG",8607]]]]"#;
+        let molodensky_badekas = r#"BOUNDCRS[SOURCECRS[GEOGCRS["custom",DATUM["custom",ELLIPSOID["International 1924",6378388,297,LENGTHUNIT["metre",1]]],CS[ellipsoidal,2],AXIS["latitude",north,ORDER[1]],AXIS["longitude",east,ORDER[2]],ANGLEUNIT["degree",0.0174532925199433]]],TARGETCRS[GEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],CS[ellipsoidal,2],AXIS["latitude",north,ORDER[1]],AXIS["longitude",east,ORDER[2]],ANGLEUNIT["degree",0.0174532925199433]]],ABRIDGEDTRANSFORMATION["mb",METHOD["Molodensky-Badekas (CF geog2D domain)",ID["EPSG",9636]],PARAMETER["X-axis translation",-145.907,ID["EPSG",8605]],PARAMETER["Y-axis translation",505.034,ID["EPSG",8606]],PARAMETER["Z-axis translation",685.756,ID["EPSG",8607]],PARAMETER["X-axis rotation",-1.162,ID["EPSG",8608]],PARAMETER["Y-axis rotation",2.347,ID["EPSG",8609]],PARAMETER["Z-axis rotation",1.592,ID["EPSG",8610]],PARAMETER["Scale difference",6.342,ID["EPSG",8611]],PARAMETER["Ordinate 1 of evaluation point",3602840.2,ID["EPSG",8617]],PARAMETER["Ordinate 2 of evaluation point",-317014.4,ID["EPSG",8618]],PARAMETER["Ordinate 3 of evaluation point",5172264.6,ID["EPSG",8619]]]]"#;
+
+        for wkt in [to_ed50, molodensky_badekas] {
+            let crs = SpatialRef::from_wkt(wkt);
+            let keys = crs.to_geokeys().unwrap();
+            let short = |id: u16| keys.shorts.iter().find_map(|(k, val)| (*k == id).then_some(*val));
+            let pe = keys.ascii.iter().find_map(|(k, val)| (*k == 3073).then_some(val.as_str())).unwrap();
+            assert_eq!(short(1024), Some(USER_DEFINED), "{wkt}");
+            assert_eq!(short(2048), None, "{wkt}");
+            assert!(pe.starts_with("ESRI PE String = BOUNDCRS["), "{pe}");
+        }
     }
 }

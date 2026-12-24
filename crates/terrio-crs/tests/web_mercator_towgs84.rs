@@ -43,3 +43,51 @@ fn a_web_mercator_shift_is_not_applied() {
         }
     }
 }
+
+/// ESRI:102100 declared in WKT and EPSG:900913 with a non-zero `TOWGS84` are also placed at
+/// PROJ 9.9.0's Web Mercator coordinates rather than applying the datum shift on the sphere
+/// (#1012 item 63).
+#[test]
+fn declared_esri_102100_and_epsg_900913_shifts_are_not_applied() {
+    terrio_crs::set_grid_search_paths(Some(vec![]));
+    terrio_crs::set_network_enabled(Some(false));
+    let geographic = [SpatialRef::from_epsg(4326).unwrap(), SpatialRef::from_proj4("+proj=longlat +datum=WGS84").unwrap()];
+    let esri_102100 = ESRI.replace("TOWGS84[0,0,0", "TOWGS84[10,0,0").replacen(
+        r#"UNIT["Meter",1.0]]"#,
+        r#"UNIT["Meter",1.0],AUTHORITY["ESRI","102100"]]"#,
+        1,
+    );
+    let esri_900913 = ESRI.replace("TOWGS84[0,0,0", "TOWGS84[10,0,0").replacen(
+        r#"UNIT["Meter",1.0]]"#,
+        r#"UNIT["Meter",1.0],AUTHORITY["EPSG","900913"]]"#,
+        1,
+    );
+    let gdal_900913 = terrio_crs::epsg_wkt(900913).unwrap().replacen(
+        r#"AUTHORITY["EPSG","7030"]]"#,
+        r#"AUTHORITY["EPSG","7030"]],TOWGS84[10,0,0,0,0,0,0]"#,
+        1,
+    );
+    assert!(gdal_900913.contains("TOWGS84"));
+
+    let c_102100 = SpatialRef::from_wkt(&esri_102100);
+    assert_eq!((c_102100.epsg, c_102100.esri), (None, Some(102100)));
+    let c_900913_esri = SpatialRef::from_wkt(&esri_900913);
+    assert_eq!(c_900913_esri.epsg, Some(900913));
+    let c_900913_gdal = SpatialRef::from_wkt(&gdal_900913);
+    assert_eq!(c_900913_gdal.epsg, Some(900913));
+
+    for crs in [&c_102100, &c_900913_esri, &c_900913_gdal] {
+        for wgs84 in &geographic {
+            let forward = Transformer::new(wgs84, crs).unwrap();
+            let inverse = Transformer::new(crs, wgs84).unwrap();
+            for ((lon, lat), (x, y)) in
+                [((0.0, 45.0), (0.0, 5_621_521.486_192_066)), ((10.0, 60.0), (1_113_194.907_932_735_7, 8_399_737.889_818_357))]
+            {
+                let (a, b) = forward.transform(lon, lat).unwrap();
+                assert!((a - x).abs() < 1e-3 && (b - y).abs() < 1e-3, "{crs:?}: ({a}, {b}), PROJ ({x}, {y})");
+                let (a, b) = inverse.transform(x, y).unwrap();
+                assert!((a - lon).abs() < 1e-9 && (b - lat).abs() < 1e-9, "{crs:?}: ({a}, {b}), ({lon}, {lat})");
+            }
+        }
+    }
+}
