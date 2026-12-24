@@ -220,7 +220,6 @@ pub(crate) fn write(raster: &Raster, path: &str) -> RasterResult<()> {
     }
 
     let profile = choose_write_profile(raster)?;
-    validate_write_profile(profile)?;
 
     let nodata = nodata_encoded(profile.cell_repr)?;
     let mut min_val: Option<Encoded> = None;
@@ -287,46 +286,27 @@ fn has_csf_signature(bytes: &[u8]) -> bool {
     bytes.starts_with(CSF_SIG.as_bytes())
 }
 
+/// The cell representation of the raster's data type, and the value scale of its metadata item when
+/// that fits, as GDAL 3.13.3's `fitValueScale` changes one that does not: the item can come from a
+/// map of another type. Unlike GDAL, bytes keep a nominal or ordinal scale, and 64-bit floats are
+/// written as REAL8.
 fn choose_write_profile(raster: &Raster) -> RasterResult<WriteProfile> {
-    let value_scale = match metadata_lookup(raster, "pcraster_valuescale") {
-        Some(v) => parse_value_scale(v)?,
-        None => match raster.data_type {
-            DataType::F32 | DataType::F64 => VS_SCALAR,
-            _ => VS_NOMINAL,
-        },
+    let cell_repr = match raster.data_type {
+        DataType::U8 => CR_UINT1,
+        DataType::F32 => CR_REAL4,
+        DataType::F64 => CR_REAL8,
+        _ => CR_INT4,
     };
-
-    let cell_repr = match metadata_lookup(raster, "pcraster_cellrepr") {
-        Some(v) => parse_cell_repr(v)?,
-        None => match value_scale {
-            VS_BOOLEAN | VS_LDD => CR_UINT1,
-            VS_NOMINAL | VS_ORDINAL => match raster.data_type {
-                DataType::U8 => CR_UINT1,
-                _ => CR_INT4,
-            },
-            VS_SCALAR | VS_DIRECTION => match raster.data_type {
-                DataType::F32 => CR_REAL4,
-                _ => CR_REAL8,
-            },
-            _ => return Err(RasterError::UnsupportedDataType(format!("unsupported PCRaster value scale: 0x{value_scale:02X}"))),
-        },
+    let real = matches!(cell_repr, CR_REAL4 | CR_REAL8);
+    let value_scale = match metadata_lookup(raster, "pcraster_valuescale").map(parse_value_scale).transpose()? {
+        Some(VS_DIRECTION) if real => VS_DIRECTION,
+        _ if real => VS_SCALAR,
+        Some(VS_SCALAR | VS_DIRECTION) => VS_ORDINAL,
+        Some(VS_BOOLEAN | VS_LDD) if cell_repr == CR_INT4 => VS_NOMINAL,
+        Some(scale) => scale,
+        None => VS_NOMINAL,
     };
-
     Ok(WriteProfile { value_scale, cell_repr })
-}
-
-fn validate_write_profile(profile: WriteProfile) -> RasterResult<()> {
-    match (profile.value_scale, profile.cell_repr) {
-        (VS_BOOLEAN, CR_UINT1)
-        | (VS_LDD, CR_UINT1)
-        | (VS_NOMINAL | VS_ORDINAL, CR_UINT1 | CR_INT4)
-        | (VS_SCALAR | VS_DIRECTION, CR_REAL4 | CR_REAL8) => Ok(()),
-        _ => Err(RasterError::UnsupportedDataType(format!(
-            "unsupported PCRaster writer profile: value_scale={} cell_repr={}",
-            value_scale_name(profile.value_scale).unwrap_or("unknown"),
-            cell_repr_name(profile.cell_repr).unwrap_or("unknown")
-        ))),
-    }
 }
 
 fn encode_value(v: f64, raster: &Raster, profile: WriteProfile) -> RasterResult<Option<Encoded>> {
@@ -434,16 +414,6 @@ fn parse_value_scale(s: &str) -> RasterResult<u16> {
         "direction" | "vs_direction" => Ok(VS_DIRECTION),
         "ldd" | "vs_ldd" => Ok(VS_LDD),
         other => Err(RasterError::UnsupportedDataType(format!("unsupported PCRaster value scale metadata '{other}'"))),
-    }
-}
-
-fn parse_cell_repr(s: &str) -> RasterResult<u16> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "uint1" | "cr_uint1" | "u8" | "byte" => Ok(CR_UINT1),
-        "int4" | "cr_int4" | "i32" => Ok(CR_INT4),
-        "real4" | "cr_real4" | "f32" | "float32" => Ok(CR_REAL4),
-        "real8" | "cr_real8" | "f64" | "float64" => Ok(CR_REAL8),
-        other => Err(RasterError::UnsupportedDataType(format!("unsupported PCRaster cell representation metadata '{other}'"))),
     }
 }
 
@@ -567,6 +537,32 @@ mod tests {
         assert_eq!(r2.data_type, DataType::U8);
         assert_eq!(r2.get(0, 0, 0), 1.0);
         assert!(r2.is_nodata(r2.get(0, 0, 2)));
+    }
+
+    /// References: the PCRaster driver of GDAL 3.13.3, but for the types and scales of
+    /// `choose_write_profile`.
+    #[test]
+    fn the_data_type_decides_the_cells_and_the_value_scale_fits_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.map");
+        let path = path.to_str().unwrap();
+        for (data_type, item, scale, read_type) in [
+            (DataType::F32, "VS_NOMINAL", "scalar", DataType::F32),
+            (DataType::F64, "VS_ORDINAL", "scalar", DataType::F64),
+            (DataType::F32, "VS_DIRECTION", "direction", DataType::F32),
+            (DataType::I32, "VS_ORDINAL", "ordinal", DataType::I32),
+            (DataType::I32, "VS_SCALAR", "ordinal", DataType::I32),
+            (DataType::I16, "VS_BOOLEAN", "nominal", DataType::I32),
+            (DataType::U8, "VS_LDD", "ldd", DataType::U8),
+        ] {
+            let metadata = vec![("PCRASTER_VALUESCALE".into(), item.into()), ("pcraster_cellrepr".into(), "int4".into())];
+            let value = if matches!(data_type, DataType::F32 | DataType::F64) { 1.5 } else { 1.0 };
+            let cfg = RasterConfig { cols: 1, rows: 1, cell_size: 1.0, data_type, metadata, ..Default::default() };
+            write(&Raster::from_data(cfg, vec![value]).unwrap(), path).unwrap();
+            let map = read(path).unwrap();
+            assert_eq!((metadata_lookup(&map, "pcraster_valuescale"), map.data_type), (Some(scale), read_type), "{data_type:?} {item}");
+            assert_eq!(map.get(0, 0, 0), value, "{data_type:?} {item}");
+        }
     }
 
     #[test]

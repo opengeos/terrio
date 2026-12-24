@@ -274,10 +274,11 @@ pub(crate) fn read_prj_sidecar(source: &str) -> Option<String> {
     read_bounded_text(Path::new(&prj_path), MAX_PRJ_BYTES)
 }
 
-/// Write a `.prj` sidecar next to `path`, preferring `metadata_key` over `raster.crs.wkt`.
+/// Write a `.prj` sidecar next to `path`: `raster.crs.wkt`, or without one the text of a `.prj` that
+/// is not WKT, which the reader keeps in `metadata_key`.
 pub(crate) fn write_prj_sidecar(raster: &Raster, path: &str, metadata_key: &str) -> RasterResult<()> {
-    let prj_text =
-        raster.metadata.iter().find(|(k, _)| k.eq_ignore_ascii_case(metadata_key)).map(|(_, v)| v.as_str()).or(raster.crs.wkt.as_deref());
+    let kept = || raster.metadata.iter().find(|(k, _)| k.eq_ignore_ascii_case(metadata_key)).map(|(_, v)| v.as_str());
+    let prj_text = raster.crs.wkt.as_deref().or_else(kept);
 
     if let Some(text) = prj_text {
         let trimmed = text.trim();
@@ -293,6 +294,19 @@ pub(crate) fn write_prj_sidecar(raster: &Raster, path: &str, metadata_key: &str)
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn a_prj_sidecar_is_the_crs_of_the_raster_not_the_text_it_was_read_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.map").to_string_lossy().into_owned();
+        let cfg = RasterConfig { cols: 1, rows: 1, metadata: vec![("x_prj_text".into(), "Projection UTM".into())], ..Default::default() };
+        let mut raster = Raster::from_data(cfg, vec![1.0]).unwrap();
+        write_prj_sidecar(&raster, &path, "x_prj_text").unwrap();
+        assert_eq!(read_prj_sidecar(&path).as_deref(), Some("Projection UTM"));
+        raster.crs = CrsInfo::from_epsg(32614);
+        write_prj_sidecar(&raster, &path, "x_prj_text").unwrap();
+        assert_eq!(read_prj_sidecar(&path), raster.crs.wkt);
+    }
 
     #[test]
     fn non_square_cells_roundtrip_via_dx_dy() {
