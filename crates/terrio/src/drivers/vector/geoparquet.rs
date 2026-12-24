@@ -1503,7 +1503,8 @@ pub(super) fn geometry(a: &dyn Array, row: usize, encoding: &str) -> Option<Geom
         "linestring" => Some(Geometry::LineString(coords(list_item(a, row)?.as_ref()))),
         "multipoint" => Some(Geometry::MultiPoint(coords(list_item(a, row)?.as_ref()))),
         "polygon" => {
-            let (exterior, interiors) = polygon(list_item(a, row)?.as_ref())?;
+            let rings = list_item(a, row)?;
+            let (exterior, interiors) = polygon(rings.as_ref()).unwrap_or_else(|| (Ring::default(), Vec::new()));
             Some(Geometry::Polygon { exterior, interiors })
         }
         "multilinestring" => {
@@ -1530,7 +1531,8 @@ fn list_item(a: &dyn Array, row: usize) -> Option<ArrayRef> {
 fn polygon(rings: &dyn Array) -> Option<(Ring, Vec<Ring>)> {
     let mut rs = (0..rings.len()).filter_map(|i| list_item(rings, i)).map(|r| crate::vector::open_ring(coords(r.as_ref())));
     let exterior = rs.next()?;
-    Some((exterior, rs.collect()))
+    let interiors: Vec<Ring> = rs.collect();
+    (!exterior.0.is_empty() || interiors.iter().any(|r| !r.0.is_empty())).then_some((exterior, interiors))
 }
 
 /// The values of a number array as `f64`, nulls as NaN. GeoArrow coordinates are Float64 and
@@ -4884,5 +4886,76 @@ mod tests {
         let reference = read_filtered(src.to_str().unwrap(), Some((-0.1, -0.1, 1.1, 1.1))).unwrap();
         assert_eq!(inside.features.len(), reference.features.len());
         assert!(inside.features.len() < l.features.len());
+    }
+
+    #[test]
+    fn decodes_non_null_empty_native_geoarrow_polygons_and_scalar_infinities() {
+        use crate::arrow::{ArrowWriteOptions, CoordinateLayout, GeometryEncoding, layer_from_arrow, layer_to_arrow};
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::metadata::KeyValue;
+        use parquet::file::properties::WriterProperties;
+
+        let square = Geometry::polygon(vec![Coord::xy(0.0, 0.0), Coord::xy(2.0, 0.0), Coord::xy(2.0, 2.0), Coord::xy(0.0, 2.0)], vec![]);
+        let empty_poly = Geometry::polygon(vec![], vec![]);
+
+        let mut layer = Layer::new("polys").with_epsg(4326);
+        layer.add_field(FieldDef::new("val", FieldType::Float));
+        layer.push(Feature { fid: 0, geometry: Some(square.clone()), attributes: vec![FieldValue::Float(1.5)] });
+        layer.push(Feature { fid: 1, geometry: Some(empty_poly.clone()), attributes: vec![FieldValue::Float(f64::INFINITY)] });
+        layer.push(Feature { fid: 2, geometry: None, attributes: vec![FieldValue::Float(f64::NEG_INFINITY)] });
+        layer.push(Feature { fid: 3, geometry: Some(empty_poly.clone()), attributes: vec![FieldValue::Null] });
+
+        for (coordinates, geo_encoding) in [(CoordinateLayout::Separated, "polygon"), (CoordinateLayout::Interleaved, "geoarrow.polygon")] {
+            let table = layer_to_arrow(
+                &layer,
+                &ArrowWriteOptions { geometry_encoding: GeometryEncoding::GeoArrow, coordinates, ..Default::default() },
+            )
+            .unwrap();
+            let geo_json = serde_json::json!({
+                "version": "1.1.0",
+                "primary_column": "geometry",
+                "columns": {
+                    "geometry": {
+                        "encoding": geo_encoding,
+                        "geometry_types": ["Polygon"]
+                    }
+                }
+            })
+            .to_string();
+            let props = WriterProperties::builder().set_key_value_metadata(Some(vec![KeyValue::new("geo".to_string(), geo_json)])).build();
+            let mut buf = Vec::new();
+            {
+                let mut writer = ArrowWriter::try_new(&mut buf, table.schema.clone(), Some(props)).unwrap();
+                for b in &table.batches {
+                    writer.write(b).unwrap();
+                }
+                writer.close().unwrap();
+            }
+
+            let parsed = parse(buf.clone(), "polys").unwrap();
+            assert_eq!(parsed.features[0].geometry, Some(square.clone()));
+            assert_eq!(parsed.features[1].geometry, Some(empty_poly.clone()));
+            assert_eq!(parsed.features[2].geometry, None);
+            assert_eq!(parsed.features[3].geometry, Some(empty_poly.clone()));
+            assert_eq!(parsed.features[0].attributes[0], FieldValue::Float(1.5));
+            assert_eq!(parsed.features[1].attributes[0], FieldValue::Float(f64::INFINITY));
+            assert_eq!(parsed.features[2].attributes[0], FieldValue::Float(f64::NEG_INFINITY));
+            assert_eq!(parsed.features[3].attributes[0], FieldValue::Null);
+
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("polys.parquet");
+            std::fs::write(&path, &buf).unwrap();
+            let filtered = read_filtered(path.to_str().unwrap(), Some((0.0, 0.0, 10.0, 10.0))).unwrap();
+            assert_eq!(filtered.features.len(), 1);
+            assert_eq!(filtered.features[0].geometry, Some(square.clone()));
+
+            let batches: Vec<_> = crate::arrow::open_geoparquet(path.to_str().unwrap(), &Default::default())
+                .unwrap()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap();
+            let from_batches = layer_from_arrow(&batches[0].schema(), &batches, "polys").unwrap();
+            assert_eq!(from_batches.features[1].geometry, Some(empty_poly.clone()));
+            assert_eq!(from_batches.features[2].geometry, None);
+        }
     }
 }

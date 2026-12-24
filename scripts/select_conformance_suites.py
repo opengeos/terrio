@@ -138,6 +138,10 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
         ("scripts/compare_compound_crs_with_gdal.py",),
         ("compound-crs",),
     ),
+    (
+        ("crates/terrio/src/arrow.rs", "scripts/compare_arrow_with_gdal.py"),
+        ("arrow",),
+    ),
 ]
 
 

@@ -3795,6 +3795,126 @@ def suite_crs_grids(ctx):
     return s
 
 
+def _arrow_scalar_inf_case():
+    """Verify GDAL 3.13.3 scalar ±Inf parity across Arrow streams and GeoParquet."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import shapely
+    from osgeo import ogr
+    import terrio
+
+    ogr.UseExceptions()
+    vals = [1.5, float("inf"), float("-inf"), None]
+    wkb = shapely.to_wkb(shapely.Point(1.0, 2.0), byte_order=1, flavor="iso")
+    geom_field = pa.field(
+        "geometry",
+        pa.binary(),
+        metadata={"ARROW:extension:name": "geoarrow.wkb", "ARROW:extension:metadata": "{}"},
+    )
+    tbl = pa.table(
+        {"val": pa.array(vals, type=pa.float64()), "geometry": pa.array([wkb] * 4, type=pa.binary())},
+        schema=pa.schema([pa.field("val", pa.float64()), geom_field]),
+    )
+    mem_ds = ogr.GetDriverByName("Memory").CreateDataSource("")
+    mem_lyr = mem_ds.CreateLayer("inf_test", None, ogr.wkbPoint)
+    mem_lyr.WriteArrow(tbl)
+    gdal_vals = [None if f.IsFieldNull("val") else f.GetFieldAsDouble("val") for f in mem_lyr]
+    imported = terrio.from_arrow(tbl)
+    got_vals = imported.columns()["val"]
+    exported_vals = pa.table(imported.to_arrow()).column("val").to_pylist()
+
+    nan_tbl = pa.table(
+        {
+            "val": pa.array([float("inf"), float("nan"), float("-inf")], type=pa.float64()),
+            "geometry": pa.array([wkb] * 3, type=pa.binary()),
+        },
+        schema=pa.schema([pa.field("val", pa.float64()), geom_field]),
+    )
+    nan_vals = terrio.from_arrow(nan_tbl).columns()["val"]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        pq_path = Path(tmp) / "scalar_inf.parquet"
+        geo_meta = json.dumps(
+            {
+                "version": "1.1.0",
+                "primary_column": "geometry",
+                "columns": {"geometry": {"encoding": "WKB", "geometry_types": ["Point"]}},
+            }
+        )
+        pq_tbl = tbl.replace_schema_metadata({"geo": geo_meta})
+        pq.write_table(pq_tbl, pq_path)
+        pq_vals = terrio.open_vector(str(pq_path))[0].columns()["val"]
+        pq_gdal_vals = None
+        if ogr.GetDriverByName("Parquet") is not None:
+            pq_ds = ogr.Open(str(pq_path))
+            pq_gdal_vals = [None if f.IsFieldNull("val") else f.GetFieldAsDouble("val") for f in pq_ds.GetLayer(0)]
+
+    ok = (
+        got_vals == gdal_vals == exported_vals == pq_vals
+        and nan_vals == [float("inf"), None, float("-inf")]
+        and (pq_gdal_vals is None or pq_gdal_vals == pq_vals)
+    )
+    detail = "" if ok else f"arrow={got_vals}, gdal={gdal_vals}, parquet={pq_vals}, nan={nan_vals}"
+    return Case("GDAL 3.13.3 scalar ±Inf", "Arrow stream and GeoParquet float64 ±Inf", IDENTICAL if ok else DIFFERS, detail)
+
+
+def _arrow_empty_polygon_case():
+    """Verify non-null 0-ring native GeoArrow polygon decoding vs NULL."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import shapely
+    from osgeo import ogr
+    import terrio
+
+    ogr.UseExceptions()
+    poly_wkb = shapely.to_wkb(shapely.from_wkt("POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))"), byte_order=1, flavor="iso")
+    empty_wkb = shapely.to_wkb(shapely.from_wkt("POLYGON EMPTY"), byte_order=1, flavor="iso")
+    geom_field = pa.field(
+        "geometry",
+        pa.binary(),
+        metadata={"ARROW:extension:name": "geoarrow.wkb", "ARROW:extension:metadata": "{}"},
+    )
+    wkb_tbl = pa.table({"geometry": pa.array([poly_wkb, empty_wkb, None], type=pa.binary())}, schema=pa.schema([geom_field]))
+    base = terrio.from_arrow(wkb_tbl)
+    expected = [(True, False), (True, True), (False, False)]
+
+    def shapes_of(wkbs):
+        return [(w is not None, bool(shapely.from_wkb(w).is_empty) if w is not None else False) for w in wkbs]
+
+    mismatches = []
+    separated_tbl = None
+    for coords in ("separated", "interleaved"):
+        nat_tbl = base.to_arrow(geometry_encoding="geoarrow", coordinates=coords)
+        if coords == "separated":
+            separated_tbl = pa.table(nat_tbl)
+        got = shapes_of(terrio.from_arrow(nat_tbl).to_wkb())
+        if got != expected:
+            mismatches.append(f"terrio({coords})={got}")
+        mem_ds = ogr.GetDriverByName("Memory").CreateDataSource("")
+        mem_lyr = mem_ds.CreateLayer("empty_poly", None, ogr.wkbPolygon)
+        mem_lyr.WriteArrow(nat_tbl)
+        gdal_got = [(g is not None, bool(g.IsEmpty()) if g is not None else False) for f in mem_lyr for g in (f.GetGeometryRef(),)]
+        if gdal_got != expected:
+            mismatches.append(f"gdal({coords})={gdal_got}")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        pq_path = Path(tmp) / "empty_poly.parquet"
+        geo_meta = json.dumps(
+            {
+                "version": "1.1.0",
+                "primary_column": "geometry",
+                "columns": {"geometry": {"encoding": "polygon", "geometry_types": ["Polygon"]}},
+            }
+        )
+        pq.write_table(separated_tbl.replace_schema_metadata({"geo": geo_meta}), pq_path)
+        pq_got = shapes_of(terrio.open_vector(str(pq_path))[0].to_wkb())
+        if pq_got != expected:
+            mismatches.append(f"parquet={pq_got}")
+
+    ok = not mismatches
+    return Case("empty native GeoArrow polygon", "geoarrow.polygon 0-ring empty vs null", IDENTICAL if ok else DIFFERS, "; ".join(mismatches))
+
+
 def suite_arrow(ctx):
     """Arrow and GeoArrow export and import of vector layers, against GDAL, pyarrow and GeoPandas."""
     s = Suite(
@@ -3804,7 +3924,8 @@ def suite_arrow(ctx):
         "Every layer of the test data exported with `Layer.to_arrow()` (WKB and native GeoArrow) "
         "against GDAL's Arrow stream of the same layer, through pyarrow and GeoPandas, and imported "
         "back with `terrio.from_arrow()` (and by GDAL's `WriteArrow`): rows, geometries, attribute "
-        "values and CRS. Within tolerance: geometries equal up to vertex order.",
+        "values and CRS; plus GDAL 3.13.3 scalar ±Inf parity and non-null empty native GeoArrow "
+        "polygon decoding. Within tolerance: geometries equal up to vertex order.",
     )
     missing = missing_modules("terrio", "pyarrow", "geopandas", "shapely")
     if missing:
@@ -3819,6 +3940,9 @@ def suite_arrow(ctx):
         s.cases.append(Case(m[3].strip(), m[2], status, "" if status == IDENTICAL else m[4]))
     if not s.cases:
         s.error = tail(err or out)
+    else:
+        s.cases.append(_arrow_scalar_inf_case())
+        s.cases.append(_arrow_empty_polygon_case())
     return s
 
 

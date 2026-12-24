@@ -12,13 +12,14 @@
 //! (`geoarrow.wkb`, the default, which holds any geometry) or the native encodings
 //! (`geoarrow.point`, `geoarrow.linestring`, `geoarrow.polygon` and their multi-part forms, with
 //! separated or interleaved coordinates), for layers whose geometries share one type. The CRS goes
-//! in the column's extension metadata as PROJJSON.
+//! in the column's extension metadata as PROJJSON. [`layer_arrow_schema`] builds the schema alone,
+//! and [`layer_to_arrow_batches`] yields record batches on demand.
 //!
-//! [`layer_from_arrow`] reads what other libraries produce: GeoArrow columns (WKB, WKT or native,
-//! with their CRS), GDAL's `ogc.wkb` columns, tables with GeoParquet `geo` metadata (as pyarrow
-//! reads GeoParquet files), and a binary column named `geometry` or `wkb_geometry` without
-//! metadata. Struct columns are flattened into `parent.child` fields, and lists and maps become
-//! JSON, as GDAL's Arrow and Parquet drivers do.
+//! [`layer_from_arrow`], [`layer_from_arrow_batches`], and [`LayerDecoder`] read what other
+//! libraries produce: GeoArrow columns (WKB, WKT or native, with their CRS), GDAL's `ogc.wkb`
+//! columns, tables with GeoParquet `geo` metadata (as pyarrow reads GeoParquet files), and a binary
+//! column named `geometry` or `wkb_geometry` without metadata. Struct columns are flattened into
+//! `parent.child` fields, and lists and maps become JSON, as GDAL's Arrow and Parquet drivers do.
 //!
 //! [`to_ipc_stream`] and [`from_ipc`] write and read the Arrow IPC formats (streams and files).
 //!
@@ -534,10 +535,13 @@ pub(crate) fn native_column_of<'a>(
             let end = if level + 1 < offsets.len() { offsets[level + 1].len() - 1 } else { coords.len() };
             offsets[level].push(end);
         }
+        let is_empty_poly = |e: &Ring, h: &[Ring]| e.0.is_empty() && h.iter().all(|r| r.0.is_empty());
         let polygon = |offsets: &mut Vec<Vec<usize>>, coords: &mut CoordBuf, e: &Ring, h: &[Ring], level: usize| {
-            for r in std::iter::once(e).chain(h) {
-                coords.push_ring(r);
-                close(offsets, coords, level + 1);
+            if !is_empty_poly(e, h) {
+                for r in std::iter::once(e).chain(h) {
+                    coords.push_ring(r);
+                    close(offsets, coords, level + 1);
+                }
             }
             close(offsets, coords, level);
         };
@@ -565,12 +569,16 @@ pub(crate) fn native_column_of<'a>(
                 close(&mut offsets, &coords, 0);
             }
             (Native::MultiPolygon, Geometry::Polygon { exterior, interiors }) => {
-                polygon(&mut offsets, &mut coords, exterior, interiors, 1);
+                if !is_empty_poly(exterior, interiors) {
+                    polygon(&mut offsets, &mut coords, exterior, interiors, 1);
+                }
                 close(&mut offsets, &coords, 0);
             }
             (Native::MultiPolygon, Geometry::MultiPolygon(ps)) => {
                 for (e, h) in ps {
-                    polygon(&mut offsets, &mut coords, e, h, 1);
+                    if !is_empty_poly(e, h) {
+                        polygon(&mut offsets, &mut coords, e, h, 1);
+                    }
                 }
                 close(&mut offsets, &coords, 0);
             }
@@ -601,13 +609,114 @@ pub(crate) fn native_column_of<'a>(
     Ok(child)
 }
 
+fn encoder_for(layer: &Layer, options: &ArrowWriteOptions) -> Result<ArrowEncoder> {
+    let profile = if ArrowEncoder::needs_profile(layer, options) { LayerProfile::of(layer) } else { LayerProfile::new(layer) };
+    ArrowEncoder::new(layer, &profile, options)
+}
+
+/// Returns the Arrow schema for `layer` without encoding any record batches.
+///
+/// When [`ArrowEncoder::needs_profile`] is false (WKB geometry with no date or date-time fields),
+/// this runs in `O(fields)` time without scanning `layer.features`.
+pub fn layer_arrow_schema(layer: &Layer, options: &ArrowWriteOptions) -> Result<SchemaRef> {
+    Ok(encoder_for(layer, options)?.schema())
+}
+
+/// Streaming iterator that encodes a [`Layer`] into Arrow [`RecordBatch`]es on demand.
+pub struct LayerBatches<L = Arc<Layer>> {
+    layer: L,
+    encoder: ArrowEncoder,
+    batch_size: usize,
+    offset: usize,
+    emitted_empty: bool,
+    failed: bool,
+}
+
+impl<L> std::fmt::Debug for LayerBatches<L> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LayerBatches")
+            .field("schema", &self.encoder.schema())
+            .field("batch_size", &self.batch_size)
+            .field("offset", &self.offset)
+            .field("failed", &self.failed)
+            .finish()
+    }
+}
+
+impl<L: std::borrow::Borrow<Layer>> LayerBatches<L> {
+    /// Returns the Arrow schema shared by all yielded record batches.
+    pub fn schema(&self) -> SchemaRef {
+        self.encoder.schema()
+    }
+
+    /// Encodes and returns the next record batch, or `Ok(None)` when exhausted.
+    pub fn next_batch(&mut self) -> Result<Option<RecordBatch>> {
+        if self.failed {
+            return Ok(None);
+        }
+        let features = &self.layer.borrow().features;
+        if features.is_empty() {
+            if self.emitted_empty {
+                return Ok(None);
+            }
+            self.emitted_empty = true;
+            return match self.encoder.encode(&[]) {
+                Ok(batch) => Ok(Some(batch)),
+                Err(e) => {
+                    self.failed = true;
+                    Err(e)
+                }
+            };
+        }
+        if self.offset >= features.len() {
+            return Ok(None);
+        }
+        let end = (self.offset + self.batch_size).min(features.len());
+        let chunk = &features[self.offset..end];
+        self.offset = end;
+        match self.encoder.encode(chunk) {
+            Ok(batch) => Ok(Some(batch)),
+            Err(e) => {
+                self.failed = true;
+                Err(e)
+            }
+        }
+    }
+}
+
+impl<L: std::borrow::Borrow<Layer>> Iterator for LayerBatches<L> {
+    type Item = std::result::Result<RecordBatch, arrow_schema::ArrowError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self.next_batch() {
+            Ok(Some(batch)) => Some(Ok(batch)),
+            Ok(None) => None,
+            Err(e) => Some(Err(arrow_schema::ArrowError::ExternalError(Box::new(e)))),
+        }
+    }
+}
+
+impl<L: std::borrow::Borrow<Layer>> arrow_array::RecordBatchReader for LayerBatches<L> {
+    fn schema(&self) -> SchemaRef {
+        self.encoder.schema()
+    }
+}
+
+/// Returns an on-demand streaming batch encoder for `layer`.
+pub fn layer_to_arrow_batches<L: std::borrow::Borrow<Layer>>(layer: L, options: &ArrowWriteOptions) -> Result<LayerBatches<L>> {
+    let encoder = encoder_for(layer.borrow(), options)?;
+    Ok(LayerBatches { layer, encoder, batch_size: options.batch_size.max(1), offset: 0, emitted_empty: false, failed: false })
+}
+
 /// Converts a layer to an Arrow schema and record batches.
 pub fn layer_to_arrow(layer: &Layer, options: &ArrowWriteOptions) -> Result<ArrowTable> {
-    let enc = ArrowEncoder::new(layer, &LayerProfile::of(layer), options)?;
-    let size = options.batch_size.max(1);
-    let chunks: Vec<&[Feature]> = if layer.features.is_empty() { vec![&[]] } else { layer.features.chunks(size).collect() };
-    let batches = chunks.into_iter().map(|c| enc.encode(c)).collect::<Result<Vec<_>>>()?;
-    Ok(ArrowTable { schema: enc.schema(), batches })
+    let mut iter = layer_to_arrow_batches(layer, options)?;
+    let schema = iter.schema();
+    let mut batches = Vec::new();
+    while let Some(batch) = iter.next_batch()? {
+        batches.push(batch);
+    }
+    Ok(ArrowTable { schema, batches })
 }
 
 /// Encodes the features of a layer as record batches of one schema, chunk by chunk: the column
@@ -705,12 +814,13 @@ impl ArrowEncoder {
 
 /// Writes a layer as an Arrow IPC stream (the `.arrows` format, `application/vnd.apache.arrow.stream`).
 pub fn to_ipc_stream(layer: &Layer, options: &ArrowWriteOptions) -> Result<Vec<u8>> {
-    let table = layer_to_arrow(layer, options)?;
+    let mut batches = layer_to_arrow_batches(layer, options)?;
+    let schema = batches.schema();
     let mut out = Vec::new();
     {
-        let mut w = arrow_ipc::writer::StreamWriter::try_new(&mut out, &table.schema).map_err(arrow_err)?;
-        for b in &table.batches {
-            w.write(b).map_err(arrow_err)?;
+        let mut w = arrow_ipc::writer::StreamWriter::try_new(&mut out, &schema).map_err(arrow_err)?;
+        while let Some(b) = batches.next_batch()? {
+            w.write(&b).map_err(arrow_err)?;
         }
         w.finish().map_err(arrow_err)?;
     }
@@ -720,16 +830,15 @@ pub fn to_ipc_stream(layer: &Layer, options: &ArrowWriteOptions) -> Result<Vec<u
 /// Reads an Arrow IPC stream or file (Feather 2) held in memory as a layer named `name`.
 pub fn from_ipc(bytes: &[u8], name: &str) -> Result<Layer> {
     let cursor = std::io::Cursor::new(bytes);
-    let (schema, batches) = if bytes.starts_with(b"ARROW1") {
+    if bytes.starts_with(b"ARROW1") {
         let r = arrow_ipc::reader::FileReader::try_new(cursor, None).map_err(arrow_err)?;
         let schema = r.schema();
-        (schema, r.collect::<std::result::Result<Vec<_>, _>>().map_err(arrow_err)?)
+        layer_from_arrow_batches(&schema, r, name)
     } else {
         let r = arrow_ipc::reader::StreamReader::try_new(cursor, None).map_err(arrow_err)?;
         let schema = r.schema();
-        (schema, r.collect::<std::result::Result<Vec<_>, _>>().map_err(arrow_err)?)
-    };
-    layer_from_arrow(&schema, &batches, name)
+        layer_from_arrow_batches(&schema, r, name)
+    }
 }
 
 pub use crate::drivers::vector::geoparquet_arrow::{GeoParquetBatches, GeoParquetReadOptions};
@@ -964,8 +1073,15 @@ fn native_geometries(a: &dyn Array, kind: Native) -> Result<Vec<Option<Geometry>
                         return Some(Geometry::MultiLineString(parts));
                     }
                     let mut rings = parts.into_iter().map(open_ring);
-                    let exterior = rings.next()?;
-                    Some(Geometry::Polygon { exterior, interiors: rings.collect() })
+                    let Some(exterior) = rings.next() else {
+                        return Some(Geometry::Polygon { exterior: Ring::default(), interiors: Vec::new() });
+                    };
+                    let interiors: Vec<Ring> = rings.collect();
+                    if exterior.0.is_empty() && interiors.iter().all(|r| r.0.is_empty()) {
+                        Some(Geometry::Polygon { exterior: Ring::default(), interiors: Vec::new() })
+                    } else {
+                        Some(Geometry::Polygon { exterior, interiors })
+                    }
                 })
                 .collect()
         }
@@ -981,7 +1097,8 @@ fn native_geometries(a: &dyn Array, kind: Native) -> Result<Vec<Option<Geometry>
                             .filter_map(|p| {
                                 let mut rings = (o2[p]..o2[p + 1]).map(|r| open_ring(c.range(o3[r]..o3[r + 1])));
                                 let exterior = rings.next()?;
-                                Some((exterior, rings.collect()))
+                                let interiors: Vec<Ring> = rings.collect();
+                                (!exterior.0.is_empty() || interiors.iter().any(|r| !r.0.is_empty())).then_some((exterior, interiors))
                             })
                             .collect();
                         Geometry::MultiPolygon(polygons)
@@ -1012,67 +1129,123 @@ fn geometries(a: &dyn Array, encoding: Encoding) -> Result<Vec<Option<Geometry>>
     }
 }
 
-/// Converts Arrow record batches to a layer named `name`. The features get the row numbers as
-/// ids.
-pub fn layer_from_arrow(schema: &Schema, batches: &[RecordBatch], name: &str) -> Result<Layer> {
-    let geometry = find_geometry(schema)?;
-    let hidden: &[usize] = geometry.as_ref().map_or(&[], |g| &g.hidden);
-    let mut layer = Layer::new(name);
-    let mut columns: Vec<gp::Column> = Vec::new();
-    let mut definitions: Vec<FieldDef> = Vec::new();
-    for (i, f) in schema.fields().iter().enumerate() {
-        if hidden.contains(&i) {
-            continue;
-        }
-        let start = definitions.len();
-        gp::add_columns(&mut definitions, &mut columns, vec![i], f.name().clone(), f.data_type());
-        // JSON text, as GDAL marks it.
-        if f.metadata().get(EXTENSION_NAME).is_some_and(|e| e == "arrow.json") && matches!(columns.last(), Some(c) if c.path == [i]) {
-            definitions[start].field_type = FieldType::Json;
-            if let Some(c) = columns.last_mut() {
-                c.field_type = FieldType::Json;
+/// Incremental decoder that builds a [`Layer`] one Arrow [`RecordBatch`] at a time.
+pub struct LayerDecoder {
+    geometry: Option<GeometryColumn>,
+    columns: Vec<gp::Column>,
+    num_columns: usize,
+    layer: Layer,
+    fid: u64,
+    types: Vec<GeometryType>,
+}
+
+impl std::fmt::Debug for LayerDecoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LayerDecoder")
+            .field("name", &self.layer.name)
+            .field("num_columns", &self.num_columns)
+            .field("features_decoded", &self.fid)
+            .finish()
+    }
+}
+
+impl LayerDecoder {
+    /// Creates an incremental decoder for batches conforming to `schema`, naming the layer `name`.
+    pub fn new(schema: &Schema, name: &str) -> Result<Self> {
+        let geometry = find_geometry(schema)?;
+        let hidden: &[usize] = geometry.as_ref().map_or(&[], |g| &g.hidden);
+        let mut layer = Layer::new(name);
+        let mut columns: Vec<gp::Column> = Vec::new();
+        let mut definitions: Vec<FieldDef> = Vec::new();
+        for (i, f) in schema.fields().iter().enumerate() {
+            if hidden.contains(&i) {
+                continue;
+            }
+            let start = definitions.len();
+            gp::add_columns(&mut definitions, &mut columns, vec![i], f.name().clone(), f.data_type());
+            // JSON text, as GDAL marks it.
+            if f.metadata().get(EXTENSION_NAME).is_some_and(|e| e == "arrow.json") && matches!(columns.last(), Some(c) if c.path == [i]) {
+                definitions[start].field_type = FieldType::Json;
+                if let Some(c) = columns.last_mut() {
+                    c.field_type = FieldType::Json;
+                }
             }
         }
+        for field in crate::drivers::vector::unique_field_defs(definitions) {
+            layer.add_field(field);
+        }
+        Ok(Self { geometry, columns, num_columns: schema.fields().len(), layer, fid: 0, types: Vec::new() })
     }
-    for field in crate::drivers::vector::unique_field_defs(definitions) {
-        layer.add_field(field);
-    }
-    let mut fid = 0u64;
-    let mut types: Vec<GeometryType> = Vec::new();
-    for batch in batches {
-        let geoms = match &geometry {
+
+    /// Decodes `batch` and appends its features to the layer under construction.
+    pub fn push_batch(&mut self, batch: &RecordBatch) -> Result<()> {
+        if batch.num_columns() != self.num_columns {
+            return Err(arrow_err(format!("batch has {} columns, expected {}", batch.num_columns(), self.num_columns)));
+        }
+        let geoms = match &self.geometry {
             Some(g) => geometries(batch.column(g.index).as_ref(), g.encoding)?,
             None => vec![None; batch.num_rows()],
         };
-        let arrays: Vec<gp::NestedArray> = columns.iter().map(|c| gp::nested(batch, &c.path)).collect();
+        let arrays: Vec<gp::NestedArray> = self.columns.iter().map(|c| gp::nested(batch, &c.path)).collect();
         for (row, geometry) in geoms.into_iter().enumerate() {
             if let Some(g) = &geometry
-                && !types.contains(&g.geom_type())
+                && !self.types.contains(&g.geom_type())
             {
-                types.push(g.geom_type());
+                self.types.push(g.geom_type());
             }
-            let attributes = columns
+            let attributes = self
+                .columns
                 .iter()
                 .zip(&arrays)
                 .map(|(c, a)| if a.is_parent_null(row) { FieldValue::Null } else { gp::value(a.array.as_ref(), row, c.field_type) })
                 .collect();
-            layer.push(Feature { fid, geometry, attributes });
-            fid += 1;
+            self.layer.push(Feature { fid: self.fid, geometry, attributes });
+            self.fid += 1;
         }
+        Ok(())
     }
-    if let Some(g) = &geometry {
-        if let Some(crs) = &g.crs {
-            gp::apply_crs(&mut layer, crs);
-        }
-        layer.geom_type = match g.encoding {
-            Encoding::Native(kind) => Some(kind.geometry_type()),
-            _ => {
-                let names: Vec<&str> = types.iter().map(|t| t.as_str()).collect();
-                gp::declared_type(&names)
+
+    /// Finalizes CRS metadata and geometry type declaration, returning the decoded [`Layer`].
+    pub fn finish(mut self) -> Layer {
+        if let Some(g) = &self.geometry {
+            if let Some(crs) = &g.crs {
+                gp::apply_crs(&mut self.layer, crs);
             }
-        };
+            self.layer.geom_type = match g.encoding {
+                Encoding::Native(kind) => Some(kind.geometry_type()),
+                _ => {
+                    let names: Vec<&str> = self.types.iter().map(|t| t.as_str()).collect();
+                    gp::declared_type(&names)
+                }
+            };
+        }
+        self.layer
     }
-    Ok(layer)
+}
+
+/// Converts a stream or iterator of Arrow record batches to a layer named `name` incrementally.
+/// The features get the row numbers as ids.
+pub fn layer_from_arrow_batches<I, E>(schema: &Schema, batches: I, name: &str) -> Result<Layer>
+where
+    I: IntoIterator<Item = std::result::Result<RecordBatch, E>>,
+    E: std::fmt::Display,
+{
+    let mut decoder = LayerDecoder::new(schema, name)?;
+    for batch in batches {
+        let batch = batch.map_err(arrow_err)?;
+        decoder.push_batch(&batch)?;
+    }
+    Ok(decoder.finish())
+}
+
+/// Converts Arrow record batches to a layer named `name`. The features get the row numbers as
+/// ids.
+pub fn layer_from_arrow(schema: &Schema, batches: &[RecordBatch], name: &str) -> Result<Layer> {
+    let mut decoder = LayerDecoder::new(schema, name)?;
+    for batch in batches {
+        decoder.push_batch(batch)?;
+    }
+    Ok(decoder.finish())
 }
 
 #[cfg(test)]
@@ -1361,5 +1534,105 @@ mod tests {
         }
         let ipc_layer = from_ipc(&buf, "inf_struct").unwrap();
         check(&ipc_layer);
+    }
+
+    #[test]
+    fn empty_native_polygon_and_multipolygon_round_trip() {
+        let square = Geometry::polygon(vec![Coord::xy(0.0, 0.0), Coord::xy(1.0, 0.0), Coord::xy(1.0, 1.0), Coord::xy(0.0, 1.0)], vec![]);
+        let empty_poly = Geometry::polygon(vec![], vec![]);
+
+        let mut polys = Layer::new("polys").with_epsg(4326);
+        polys.push(Feature { fid: 0, geometry: Some(square.clone()), attributes: vec![] });
+        polys.push(Feature { fid: 1, geometry: Some(empty_poly.clone()), attributes: vec![] });
+        polys.push(Feature { fid: 2, geometry: None, attributes: vec![] });
+
+        for coordinates in [CoordinateLayout::Separated, CoordinateLayout::Interleaved] {
+            let opts = ArrowWriteOptions { geometry_encoding: GeometryEncoding::GeoArrow, coordinates, ..Default::default() };
+            let table = layer_to_arrow(&polys, &opts).unwrap();
+            let ring_list = table.batches[0].column(0).as_list::<i32>();
+            assert!(!ring_list.is_null(1), "empty polygon should stay non-null");
+            assert_eq!(ring_list.value_length(1), 0, "POLYGON EMPTY should encode 0 rings");
+            assert!(ring_list.is_null(2), "null geometry should stay null");
+
+            let back = layer_from_arrow(&table.schema, &table.batches, "polys").unwrap();
+            assert_eq!(back.features[0].geometry, Some(square.clone()));
+            assert_eq!(back.features[1].geometry, Some(empty_poly.clone()));
+            assert_eq!(back.features[2].geometry, None);
+        }
+
+        // MultiPolygon containing empty polygon collapses empty parts cleanly.
+        let mut mpolys = Layer::new("mpolys").with_epsg(4326);
+        mpolys.push(Feature { fid: 0, geometry: Some(Geometry::MultiPolygon(vec![])), attributes: vec![] });
+        mpolys.push(Feature {
+            fid: 1,
+            geometry: Some(Geometry::MultiPolygon(vec![
+                (Ring::default(), vec![]),
+                (Ring::new(vec![Coord::xy(0.0, 0.0), Coord::xy(2.0, 0.0), Coord::xy(2.0, 2.0)]), vec![]),
+            ])),
+            attributes: vec![],
+        });
+        mpolys.push(Feature { fid: 2, geometry: None, attributes: vec![] });
+        let mtable =
+            layer_to_arrow(&mpolys, &ArrowWriteOptions { geometry_encoding: GeometryEncoding::GeoArrow, ..Default::default() }).unwrap();
+        let mback = layer_from_arrow(&mtable.schema, &mtable.batches, "mpolys").unwrap();
+        assert_eq!(mback.features[0].geometry, Some(Geometry::MultiPolygon(vec![])));
+        assert_eq!(
+            mback.features[1].geometry,
+            Some(Geometry::MultiPolygon(vec![(Ring::new(vec![Coord::xy(0.0, 0.0), Coord::xy(2.0, 0.0), Coord::xy(2.0, 2.0)]), vec![])]))
+        );
+        assert_eq!(mback.features[2].geometry, None);
+    }
+
+    #[test]
+    fn schema_only_streaming_batches_and_incremental_decoder() {
+        let l = sample();
+        for opts in [
+            ArrowWriteOptions::default(),
+            ArrowWriteOptions {
+                geometry_encoding: GeometryEncoding::GeoArrow,
+                coordinates: CoordinateLayout::Interleaved,
+                batch_size: 2,
+                ..Default::default()
+            },
+        ] {
+            let schema_only = layer_arrow_schema(&l, &opts).unwrap();
+            let table = layer_to_arrow(&l, &opts).unwrap();
+            assert_eq!(schema_only, table.schema);
+
+            let mut batches = layer_to_arrow_batches(&l, &opts).unwrap();
+            assert_eq!(batches.schema(), table.schema);
+            let mut streamed = Vec::new();
+            while let Some(b) = batches.next_batch().unwrap() {
+                streamed.push(b);
+            }
+            assert_eq!(streamed.len(), table.batches.len());
+            assert_eq!(batches.next_batch().unwrap(), None);
+
+            let mut decoder = LayerDecoder::new(&schema_only, "streamed").unwrap();
+            for b in &streamed {
+                decoder.push_batch(b).unwrap();
+            }
+            let decoded = decoder.finish();
+            assert_eq!(decoded.features.len(), l.features.len());
+            assert_eq!(decoded.crs_epsg(), Some(32633));
+        }
+
+        // Empty 0-feature layer emits a single empty batch via RecordBatchReader.
+        let mut empty = Layer::new("empty");
+        empty.add_field(FieldDef::new("id", FieldType::Integer));
+        let empty_arc = Arc::new(empty);
+        let opts = ArrowWriteOptions::default();
+        assert_eq!(layer_arrow_schema(&empty_arc, &opts).unwrap().fields().len(), 2);
+        let stream_batches = layer_to_arrow_batches(empty_arc, &opts).unwrap();
+        assert_eq!(arrow_array::RecordBatchReader::schema(&stream_batches).fields().len(), 2);
+        let collected: Vec<RecordBatch> = stream_batches.collect::<std::result::Result<Vec<_>, _>>().unwrap();
+        assert_eq!(collected.len(), 1);
+        assert_eq!(collected[0].num_rows(), 0);
+
+        // LayerDecoder rejects mismatched column count.
+        let bad_schema = Arc::new(Schema::new(vec![Field::new("only_one", DataType::Int64, true)]));
+        let bad_batch = RecordBatch::try_new(bad_schema, vec![Arc::new(Int64Array::from(vec![1]))]).unwrap();
+        let mut dec = LayerDecoder::new(&layer_arrow_schema(&l, &opts).unwrap(), "bad").unwrap();
+        assert!(dec.push_batch(&bad_batch).is_err());
     }
 }
