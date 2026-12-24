@@ -3795,7 +3795,7 @@ def suite_crs_grids(ctx):
     return s
 
 
-def _arrow_scalar_inf_case():
+def _arrow_scalar_inf_cases():
     """Verify scalar ±Inf parity across Arrow streams and GeoParquet against GDAL."""
     try:
         import pyarrow as pa
@@ -3805,8 +3805,6 @@ def _arrow_scalar_inf_case():
         import terrio
 
         ogr.UseExceptions()
-        if ogr.GetDriverByName("Parquet") is None:
-            return Case("scalar ±Inf", "Arrow stream and GeoParquet float64 ±Inf", NOT_COMPARED, "GDAL Parquet driver is not available")
         vals = [1.5, float("inf"), float("-inf"), None]
         wkb = shapely.to_wkb(shapely.Point(1.0, 2.0), byte_order=1, flavor="iso")
         geom_field = pa.field(
@@ -3837,17 +3835,23 @@ def _arrow_scalar_inf_case():
             )
             pq.write_table(tbl.replace_schema_metadata({"geo": geo_meta}), pq_path)
             pq_vals = terrio.open_vector(str(pq_path))[0].columns()["val"]
-            pq_ds = ogr.Open(str(pq_path))
-            try:
-                pq_gdal_vals = [None if f.IsFieldNull("val") else f.GetFieldAsDouble("val") for f in pq_ds.GetLayer(0)]
-            finally:
-                pq_ds = None
+            if ogr.GetDriverByName("Parquet") is None:
+                pq_case = Case("scalar ±Inf", "GeoParquet float64 ±Inf vs GDAL", NOT_COMPARED, "GDAL Parquet driver is not available")
+            else:
+                pq_ds = ogr.Open(str(pq_path))
+                try:
+                    pq_gdal_vals = [None if f.IsFieldNull("val") else f.GetFieldAsDouble("val") for f in pq_ds.GetLayer(0)]
+                finally:
+                    pq_ds = None
+                pq_ok = pq_vals == pq_gdal_vals
+                pq_detail = "" if pq_ok else f"GDAL {gdal.__version__}: parquet={pq_vals}, gdal_pq={pq_gdal_vals}"
+                pq_case = Case("scalar ±Inf", "GeoParquet float64 ±Inf vs GDAL", IDENTICAL if pq_ok else DIFFERS, pq_detail)
 
-        ok = got_vals == gdal_vals == exported_vals == pq_vals == pq_gdal_vals
-        detail = "" if ok else f"GDAL {gdal.__version__}: arrow={got_vals}, gdal={gdal_vals}, parquet={pq_vals}, gdal_pq={pq_gdal_vals}"
-        return Case("scalar ±Inf", "Arrow stream and GeoParquet float64 ±Inf", IDENTICAL if ok else DIFFERS, detail)
+        ok = got_vals == gdal_vals == exported_vals == pq_vals
+        detail = "" if ok else f"GDAL {gdal.__version__}: arrow={got_vals}, gdal={gdal_vals}, exported={exported_vals}, parquet={pq_vals}"
+        return [Case("scalar ±Inf", "Arrow stream float64 ±Inf vs GDAL", IDENTICAL if ok else DIFFERS, detail), pq_case]
     except (RuntimeError, ValueError, OSError, KeyError, TypeError) as exc:
-        return Case("scalar ±Inf", "Arrow stream and GeoParquet float64 ±Inf", DIFFERS, f"{type(exc).__name__}: {exc}")
+        return [Case("scalar ±Inf", "Arrow stream float64 ±Inf vs GDAL", DIFFERS, f"{type(exc).__name__}: {exc}")]
 
 
 def _arrow_empty_polygon_case():
@@ -3869,10 +3873,17 @@ def _arrow_empty_polygon_case():
         )
         wkb_tbl = pa.table({"geometry": pa.array([poly_wkb, empty_wkb, None], type=pa.binary())}, schema=pa.schema([geom_field]))
         base = terrio.from_arrow(wkb_tbl)
-        expected = [(True, False), (True, True), (False, False)]
+        expected = [(True, "Polygon", False), (True, "Polygon", True), (False, None, False)]
 
         def shapes_of(wkbs):
-            return [(w is not None, bool(shapely.from_wkb(w).is_empty) if w is not None else False) for w in wkbs]
+            out = []
+            for w in wkbs:
+                if w is None:
+                    out.append((False, None, False))
+                else:
+                    g = shapely.from_wkb(w)
+                    out.append((True, g.geom_type, bool(g.is_empty)))
+            return out
 
         mismatches = []
         separated_tbl = None
@@ -3886,7 +3897,13 @@ def _arrow_empty_polygon_case():
             mem_ds = ogr.GetDriverByName("Memory").CreateDataSource("")
             mem_lyr = mem_ds.CreateLayer("empty_poly", None, ogr.wkbPolygon)
             mem_lyr.WriteArrow(nat_tbl)
-            gdal_got = [(g is not None, bool(g.IsEmpty()) if g is not None else False) for f in mem_lyr for g in (f.GetGeometryRef(),)]
+            gdal_got = [
+                (True, "Polygon" if g.GetGeometryName().upper() == "POLYGON" else g.GetGeometryName(), bool(g.IsEmpty()))
+                if g is not None
+                else (False, None, False)
+                for f in mem_lyr
+                for g in (f.GetGeometryRef(),)
+            ]
             if gdal_got != expected:
                 mismatches.append(f"gdal({coords})={gdal_got}")
 
@@ -3936,7 +3953,7 @@ def suite_arrow(ctx):
     if not s.cases:
         s.error = tail(err or out)
     else:
-        s.cases.append(_arrow_scalar_inf_case())
+        s.cases.extend(_arrow_scalar_inf_cases())
         s.cases.append(_arrow_empty_polygon_case())
     return s
 

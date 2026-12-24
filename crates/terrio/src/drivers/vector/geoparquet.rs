@@ -1532,11 +1532,16 @@ fn list_item(a: &dyn Array, row: usize) -> Option<ArrayRef> {
     }
 }
 
-/// Whether `rings` is a list of GeoArrow coordinate arrays (separated `Struct` or interleaved
-/// `FixedSizeList`), distinguishing valid 0-ring or all-empty-ring polygons from malformed storage.
+/// Whether `rings` is a list of GeoArrow coordinate arrays (separated `Struct` with `x` and `y`
+/// or interleaved `FixedSizeList` of at least 2 coordinates), distinguishing valid 0-ring or
+/// all-empty-ring polygons from malformed storage.
 fn is_polygon_rings_array(rings: &dyn Array) -> bool {
     let (DataType::List(item) | DataType::LargeList(item)) = rings.data_type() else { return false };
-    matches!(item.data_type(), DataType::Struct(_) | DataType::FixedSizeList(..))
+    match item.data_type() {
+        DataType::Struct(fields) => fields.iter().any(|f| f.name() == "x") && fields.iter().any(|f| f.name() == "y"),
+        DataType::FixedSizeList(_, n) => *n >= 2,
+        _ => false,
+    }
 }
 
 /// Decodes polygon rings (`List<ring>`): returns `None` when storage is malformed (non-list
@@ -5000,6 +5005,24 @@ mod tests {
             None,
         );
         assert_eq!(geometry(&malformed_2d, 0, "polygon"), None);
+
+        // A zero-ring Struct missing `y` must return None, not POLYGON EMPTY.
+        let bad_fields = Fields::from(vec![Field::new("x", DataType::Float64, false)]);
+        let bad_coords =
+            Arc::new(StructArray::new(bad_fields.clone(), vec![Arc::new(Float64Array::from(Vec::<f64>::new()))], None)) as ArrayRef;
+        let bad_ring_list = arrow_array::ListArray::new(
+            Arc::new(Field::new("vertices", DataType::Struct(bad_fields), false)),
+            arrow_buffer::OffsetBuffer::from_lengths([0]),
+            bad_coords,
+            None,
+        );
+        let bad_poly_col = arrow_array::ListArray::new(
+            Arc::new(Field::new("rings", bad_ring_list.data_type().clone(), false)),
+            arrow_buffer::OffsetBuffer::from_lengths([0]),
+            Arc::new(bad_ring_list),
+            None,
+        );
+        assert_eq!(geometry(&bad_poly_col, 0, "polygon"), None);
 
         // MultiPolygon containing an empty polygon part filters out the empty part cleanly.
         let mut mp_layer = Layer::new("mpolys").with_epsg(4326);
