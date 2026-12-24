@@ -347,7 +347,8 @@ aperm.terrio_mdim_array <- function(a, perm = NULL, ...) {
     if (is.null(dn) || any(!nzchar(dn)) || length(setdiff(dn, "resize")) > 0L) {
       stop("Unused argument(s) passed to `aperm()`.", call. = FALSE)
     }
-    if (!isTRUE(dots$resize)) {
+    resize <- .scalar_lgl(dots$resize, "resize")
+    if (!resize) {
       stop("`resize = FALSE` is not supported for lazy `terrio_mdim_array` views; materialize with `as.array()` first.", call. = FALSE)
     }
   }

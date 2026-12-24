@@ -515,6 +515,7 @@ print.terrio_vect <- function(x, ...) {
 
 #' @export
 as.data.frame.terrio_vect <- function(x, row.names = NULL, optional = FALSE, geometry = c("none", "wkt", "wkb"), ...) {
+  optional <- .scalar_lgl(optional, "optional")
   geometry <- match.arg(geometry)
   h <- .vect_handle(x)
   n <- h$dims()[1L]
@@ -559,6 +560,7 @@ as.data.frame.terrio_vect <- function(x, row.names = NULL, optional = FALSE, geo
 
 #' @export
 `[.terrio_vect` <- function(x, i, j, ..., drop = FALSE) {
+  if (!missing(drop)) drop <- .scalar_lgl(drop, "drop")
   h <- .vect_handle(x)
   n <- h$dims()[1L]
   sub_v <- if (missing(i)) {

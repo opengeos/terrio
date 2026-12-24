@@ -774,6 +774,93 @@ test_that("logical flags reject non-boolean values and dependent options error w
   expect_error(tr_rasterize(poly, burn = 1, size = c(width = 4L, height = 4L), target_aligned_pixels = TRUE), "requires `res`")
 })
 
+test_that("remaining R functions reject non-boolean logical flags", {
+  r <- tr_raster(
+    matrix(seq_len(16), 4, 4, byrow = TRUE),
+    ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4),
+    crs = "EPSG:4326"
+  )
+  poly <- tr_vector("POLYGON ((1 1, 3 1, 3 3, 1 3, 1 1))", crs = "EPSG:4326")
+  tf <- tempfile(fileext = ".tif")
+  fgb <- tempfile(fileext = ".fgb")
+  on.exit(unlink(c(tf, fgb)), add = TRUE)
+  tr_write(r, tf)
+  tr_write(poly, fgb)
+  raw_tif <- tr_to_bytes(r, "a.tif")
+
+  for (bad in list(NULL, 1, 0, NA, c(TRUE, FALSE), "TRUE")) {
+    expect_error(tr_raster(tf, lazy = bad), "`lazy` must be `TRUE` or `FALSE`")
+    expect_error(tr_raster(r, lazy = bad), "`lazy` must be `TRUE` or `FALSE`")
+    expect_error(tr_open_bytes(raw_tif, "a.tif", lazy = bad), "`lazy` must be `TRUE` or `FALSE`")
+    expect_error(tr_read(r, unscale = bad), "`unscale` must be `TRUE` or `FALSE`")
+    expect_error(as.data.frame(r, unscale = bad), "`unscale` must be `TRUE` or `FALSE`")
+    expect_error(as.data.frame(r, optional = bad), "`optional` must be `TRUE` or `FALSE`")
+    expect_error(as.data.frame(poly, optional = bad), "`optional` must be `TRUE` or `FALSE`")
+    expect_error(r[1, 1, drop = bad], "`drop` must be `TRUE` or `FALSE`")
+    expect_error(poly[1, drop = bad], "`drop` must be `TRUE` or `FALSE`")
+    expect_error(tr_read_window(r, 1, 1, 2, 2, unscale = bad), "`unscale` must be `TRUE` or `FALSE`")
+    expect_error(tr_info(r, stats = bad), "`stats` must be `TRUE` or `FALSE`")
+    expect_error(tr_info(poly, stats = bad), "`stats` must be `TRUE` or `FALSE`")
+    expect_error(tr_write(r, tempfile(fileext = ".tif"), cog = bad), "`cog` must be `TRUE` or `FALSE`")
+    expect_error(tr_write(r, tf, overwrite = bad), "`overwrite` must be `TRUE` or `FALSE`")
+    expect_error(tr_write(poly, tempfile(fileext = ".gpkg"), all_layers = bad), "`all_layers` must be `TRUE` or `FALSE`")
+    expect_error(tr_write(poly, fgb, overwrite = bad), "`overwrite` must be `TRUE` or `FALSE`")
+    expect_error(tr_to_bytes(r, "a.tif", cog = bad), "`cog` must be `TRUE` or `FALSE`")
+    expect_error(tr_to_bytes(poly, "a.gpkg", all_layers = bad), "`all_layers` must be `TRUE` or `FALSE`")
+    expect_error(tr_validate_cog(raw_tif, strict = bad), "`strict` must be `TRUE` or `FALSE`")
+    expect_error(tr_drivers(available = bad), "`available` must be `TRUE` or `FALSE`")
+    expect_error(tr_sample(r, cbind(1, 1), unscale = bad), "`unscale` must be `TRUE` or `FALSE`")
+    expect_error(tr_sample(r, cbind(1, 1), bind = bad), "`bind` must be `TRUE` or `FALSE`")
+    expect_error(tr_interpolate_na(r, nan_missing = bad), "`nan_missing` must be `TRUE` or `FALSE`")
+  }
+})
+
+test_that("tr_zonal_stats and tr_sample refuse multi-layer inputs unless layer is specified", {
+  r <- tr_raster(
+    matrix(seq_len(16), 4, 4, byrow = TRUE),
+    ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4),
+    crs = "EPSG:4326"
+  )
+  kml <- tempfile(fileext = ".kml")
+  on.exit(unlink(kml), add = TRUE)
+  writeLines(c(
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<kml xmlns="http://www.opengis.net/kml/2.2"><Document>',
+    '  <Folder><name>a</name><Placemark><name>pa</name><Polygon><outerBoundaryIs><LinearRing><coordinates>0,0 2,0 2,2 0,2 0,0</coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark></Folder>',
+    '  <Folder><name>b</name><Placemark><name>pb</name><Polygon><outerBoundaryIs><LinearRing><coordinates>2,2 4,2 4,4 2,4 2,2</coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark></Folder>',
+    '</Document></kml>'
+  ), kml)
+
+  expect_error(tr_zonal_stats(kml, r, stats = "mean"), "2 layers")
+  expect_error(tr_sample(r, kml), "2 layers")
+
+  v_all <- tr_vector(kml)
+  expect_error(tr_zonal_stats(v_all, r, stats = "mean"), "2 layers")
+  expect_error(tr_zonal_stats(tr_vector(v_all, layer = " "), r, stats = "mean"), "2 layers")
+  expect_error(tr_sample(r, v_all), "2 layers")
+  expect_error(tr_sample(r, tr_vector(v_all, layer = " ")), "2 layers")
+
+  zs_b <- tr_zonal_stats(kml, r, stats = "mean", layer = "b")
+  expect_identical(zs_b$Name, "pb")
+  zs_pre <- tr_zonal_stats(tr_vector(kml, layer = "b"), r, stats = "mean")
+  expect_identical(zs_pre$Name, "pb")
+  zs_switched <- tr_zonal_stats(tr_vector(v_all, layer = "b"), r, stats = "mean")
+  expect_identical(zs_switched$Name, "pb")
+
+  sp_b <- tr_sample(r, kml, bind = TRUE, layer = "b")
+  expect_identical(sp_b$Name, "pb")
+  sp_pre <- tr_sample(r, tr_vector(kml, layer = "b"), bind = TRUE)
+  expect_identical(sp_pre$Name, "pb")
+  sp_switched <- tr_sample(r, tr_vector(v_all, layer = "b"), bind = TRUE)
+  expect_identical(sp_switched$Name, "pb")
+
+  for (bad_lyr in list(c("a", "b"), "", " ", NA_character_, 1)) {
+    expect_error(tr_zonal_stats(kml, r, layer = bad_lyr), "`layer` must be")
+    expect_error(tr_sample(r, kml, layer = bad_lyr), "`layer` must be")
+  }
+  expect_error(tr_sample(r, cbind(0.5, 0.5), layer = "a"), "vector dataset")
+})
+
 test_that("tr_rasterize refuses multi-layer inputs unless layer is specified", {
   kml <- tempfile(fileext = ".kml")
   on.exit(unlink(kml), add = TRUE)

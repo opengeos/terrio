@@ -49,7 +49,9 @@ reproject the output geometries to after the analysis.}
 \item{decimal_places}{Optional non-negative integer; round the new statistic
 fields to this many decimals.}
 
-\item{layer}{Optional name of the layer of \code{x} to use.}
+\item{layer}{Optional name of the layer of \code{x} to use. Multi-layer inputs
+error unless \code{layer} is given or a layer was already selected with
+\code{tr_vector(x, layer = ...)}.}
 
 \item{fractional}{Logical; weight pixels by the fraction of the cell the
 polygon covers. Cannot be combined with \code{all_touched}.}
