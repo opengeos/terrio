@@ -173,11 +173,9 @@ impl PyRaster {
             None => py.detach_result(|| readers.open()).py()?,
         };
         let out = read(&mut reader);
-        if readers.sync(&mut reader).is_ok() {
-            let mut spare = lock();
-            if spare.len() < MAX_SPARE_READERS {
-                spare.push(reader);
-            }
+        let mut spare = lock();
+        if readers.sync(&mut reader).is_ok() && spare.len() < MAX_SPARE_READERS {
+            spare.push(reader);
         }
         out
     }
