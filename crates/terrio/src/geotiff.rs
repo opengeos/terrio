@@ -1338,6 +1338,17 @@ impl<D: Read + Seek + Send + 'static> DecoderPool<D> {
         self.give_back_with_overhead(ifd, dec, 0);
     }
 
+    /// Keeps the decoder of a job that is about to wait, as [`Self::give_back_with_overhead`] does; the
+    /// decoder back when no spare decoder is kept at all (a budget of 0), as it would be closed.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    fn leave_while_waiting(&self, ifd: usize, dec: tiff::decoder::Decoder<D>, extra_overhead: u64) -> Option<tiff::decoder::Decoder<D>> {
+        if self.spares.budget() == 0 {
+            return Some(dec);
+        }
+        self.give_back_with_overhead(ifd, dec, extra_overhead);
+        None
+    }
+
     /// Keeps a decoder positioned on image `ifd` for a later read, charging `extra_overhead`
     /// bytes (for example a local `NearSeek` read buffer) on top of [`SPARE_DECODER_OVERHEAD`].
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
@@ -2395,10 +2406,7 @@ impl<D: Read + Seek + Send + 'static> SharedRead<D> {
                 // The decoder is spare meanwhile: a job that is withdrawn would close the one it held, and
                 // another of this read that starts first would open one more.
                 let d = match pool {
-                    Some(p) => {
-                        p.give_back_with_overhead(read.ifd, d, read.extra_overhead);
-                        None
-                    }
+                    Some(p) => p.leave_while_waiting(read.ifd, d, read.extra_overhead),
                     None => Some(d),
                 };
                 match DECODE_POOL.exchange(read.clone().job(tx, guard, d), || read.can_queue_continuation()) {
@@ -4301,9 +4309,13 @@ mod tests {
         assert_eq!(spares.bytes(), SPARE_DECODER_OVERHEAD + 16 * 36);
         let (at, mut taken) = pool.take(0).unwrap();
         assert_eq!((at, taken.dimensions().unwrap()), (1, (96, 96)));
-        pool.give_back(1, taken);
+        // The decoder of a job that waits is spare, unless none is kept: the job then holds it.
+        assert!(pool.leave_while_waiting(1, taken, 0).is_none());
+        assert_eq!(pool.len(), 1);
         drop(pool);
         assert_eq!(spares.bytes(), 0);
+        let none = DecoderPool::<Bytes>::sharing(Box::leak(Box::new(SpareDecoders::new(0))));
+        assert!(none.leave_while_waiting(0, decoder(&stripped), 0).is_some());
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -4545,10 +4557,12 @@ mod tests {
             let others: Vec<_> = (0..limit).map(|_| ActiveDecodeReader::enter()).collect();
             assert_eq!(read_strips(&bytes, None), 0);
             drop((others, held));
+            // Not the store of the process, whose budget the environment sets.
+            let spares: &'static SpareDecoders = Box::leak(Box::new(SpareDecoders::new(1 << 20)));
             std::thread::scope(|s| {
                 for _ in 0..2 {
                     s.spawn(|| {
-                        let pool = std::sync::Arc::new(DecoderPool::default());
+                        let pool = std::sync::Arc::new(DecoderPool::sharing(spares));
                         (0..500).for_each(|_| _ = read_strips(&bytes, Some(&pool)));
                         // A job that waits again leaves its decoder to the others.
                         let opened = pool.opened.load(Ordering::Relaxed);
