@@ -517,7 +517,14 @@ pub(crate) fn groups_to_bytes(rasters: &[(&str, &Raster, Option<f64>)], options:
     let bytes = match version {
         Version::Nc4 | Version::Nc4Classic => {
             let storage = Nc4Storage { deflate, chunking, classic_model: version == Version::Nc4Classic };
-            hdf5_write::encode(&to_hdf5(&dims, &globals, &vars, &storage))
+            let file = to_hdf5(&dims, &globals, &vars, &storage);
+            if let Some(a) = hdf5_write::oversized_attribute(&file) {
+                return Err(Error::InvalidArgument(format!(
+                    "attribute {} is too large for a netCDF-4 object header (64 KiB); FORMAT=NC has no such limit",
+                    a.name
+                )));
+            }
+            hdf5_write::encode(&file)
         }
         _ => encode(version, &dims, &globals, &vars),
     };
@@ -900,6 +907,19 @@ mod tests {
         let second = super::super::netcdf::read(&b, None).unwrap();
         let history: Vec<&String> = second.raster.metadata.iter().filter(|(k, _)| k == "NC_GLOBAL#history").map(|(_, v)| v).collect();
         assert_eq!(history, ["Created by terrio\nCreated by terrio"]);
+    }
+
+    #[test]
+    fn a_global_attribute_too_large_for_netcdf4_is_refused_and_classic_keeps_it() {
+        let mut r = raster(DataType::F32, 1, 4326);
+        let title = "x".repeat(70_000);
+        r.metadata.push(("NC_GLOBAL#title".into(), title.clone()));
+        for format in ["NC4", "NC4C"] {
+            let error = to_bytes(&r, None, &Options { format: Some(format), ..Default::default() }).unwrap_err().to_string();
+            assert!(error.contains("attribute title is too large"), "{format}: {error}");
+        }
+        let classic = super::super::netcdf::read_bytes(&to_bytes(&r, None, &Options::default()).unwrap(), "a.nc", None).unwrap();
+        assert!(classic.raster.metadata.contains(&("NC_GLOBAL#title".into(), title)));
     }
 
     #[test]

@@ -522,6 +522,19 @@ fn pds_map(template: i32) -> Option<(&'static [i8], Option<Repeat>)> {
     })
 }
 
+/// The octets a product definition section's template needs, with the repeated groups it counts, when
+/// the template is one of the common ones.
+pub(crate) fn template_size(s4: &[u8]) -> Option<usize> {
+    let octets = |map: &[i8]| map.iter().map(|e| e.unsigned_abs() as usize).sum::<usize>();
+    let (map, repeat) = pds_map(uoct(s4, 8, 2))?;
+    let repeated = repeat.map_or(0, |(at, group, held)| {
+        let (pos, size) = (10 + octets(&map[..at]), map[at].unsigned_abs() as usize);
+        let groups = if pos + size - 1 <= s4.len() { uoct(s4, pos, size) as i64 } else { 0 };
+        (groups - held).max(0) as usize * octets(group)
+    });
+    Some(octets(map) + repeated)
+}
+
 /// `GRIB_PDS_TEMPLATE_ASSEMBLED_VALUES`: the template's values, as g2clib's `g2_unpack4` reads
 /// them, when the template is one of the common ones and its size is what its map says.
 pub(crate) fn assembled_values(s4: &[u8]) -> Option<String> {

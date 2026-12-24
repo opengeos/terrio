@@ -1503,6 +1503,7 @@ def warp(
     init: Raster | None = None,
     _sum_scale: float = 1.0,
     periodic_longitude: bool | None = None,
+    copy_metadata: bool = True,
     progress: Callable[[float], object] | None = None,
 ) -> Raster: ...
 def mosaic(

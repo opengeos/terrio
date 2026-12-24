@@ -37,10 +37,13 @@ fn a_damaged_source_leaves_the_existing_output() {
         let made = terrio(dir, &["convert", "good.fgb", out]);
         assert!(made.status.success(), "{out}: {}", String::from_utf8_lossy(&made.stderr));
         let (kept, before) = (std::fs::read(dir.join(out)).unwrap(), names(dir));
-        let result = terrio(dir, &["convert", "damaged.fgb", out]);
-        assert!(!result.status.success(), "{out} read a damaged source");
-        assert_eq!(std::fs::read(dir.join(out)).ok().as_ref(), Some(&kept), "{out} was lost: {}", String::from_utf8_lossy(&result.stderr));
-        assert_eq!(names(dir), before, "{out}");
+        for args in [&["convert", "damaged.fgb", out][..], &["convert", "damaged.fgb", out, "--overwrite"]] {
+            let result = terrio(dir, args);
+            assert!(!result.status.success(), "{args:?} read a damaged source");
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert_eq!(std::fs::read(dir.join(out)).ok().as_ref(), Some(&kept), "{args:?}: the output was lost: {stderr}");
+            assert_eq!(names(dir), before, "{args:?}");
+        }
         // With no output there before, nothing is left.
         for name in before.iter().filter(|n| n.starts_with("out.")) {
             std::fs::remove_file(dir.join(name)).unwrap_or_else(|e| panic!("{out}: {name}: {e}"));

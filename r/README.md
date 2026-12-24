@@ -69,8 +69,10 @@ source URL verbatim (including query-string credentials) for `readRDS()`.
 Formats and codecs behind other optional
 features, such as LZMA, LERC, JPEG 2000, JPEG XL and AVIF compression, GRIB, and
 point clouds, give a "built without the ... feature" error. To include
-some, name the engine's features in `SAVVY_FEATURES` when installing, for example
-`SAVVY_FEATURES=terrio/lzma,terrio/lerc R CMD INSTALL r`.
+some, name the engine's features in `SAVVY_FEATURES` when installing from a
+checkout, for example `SAVVY_FEATURES=terrio/lzma,terrio/lerc R CMD INSTALL r`
+(the default standalone offline tarball stubs crates outside `r/src/rust/Cargo.toml`'s
+features; set the same `SAVVY_FEATURES` when running `r/tools/vendor.R` to keep them).
 
 ## Quick start
 

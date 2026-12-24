@@ -20,7 +20,7 @@ use terrio::{
         interpolate_na::{InterpolateNaMethod, InterpolateNaOptions, interpolate_na},
         overview::OverviewSelection,
         pixel_info::{IncludeFields, PixelInfo, PixelInfoOptions, Position, PositionCrs, pixel_info, pixel_info_layer},
-        raster_clip::{BboxSnap, bbox_window_snapped, vector_bbox_window_snapped},
+        raster_clip::{BboxSnap, bbox_window_snapped, clip_window, vector_bbox_window_snapped},
         rasterize::{Grid, MergeAlg, RasterizeOptions, rasterize, rasterize_on},
         rpc::RpcOptions,
         warp::{AlphaBand, Cutline, KernelVersion, Nodata, WarpOptions, warp_lazy, warp_onto, warp_to_path},
@@ -310,13 +310,14 @@ pub fn tr_warp_impl(
     compress: &str,
     tile_size: i32,
     bigtiff: bool,
+    copy_metadata: bool,
     co_keys: StringSexp,
     co_vals: StringSexp,
     cutline: Option<&TrVect>,
     init: Option<&TrRast>,
 ) -> savvy::Result<TrRast> {
     let has_dst = !dst.is_empty();
-    let (opts, is_vrt) = build_warp_options(
+    let (mut opts, is_vrt) = build_warp_options(
         dst_crs,
         src_crs,
         res,
@@ -349,6 +350,7 @@ pub fn tr_warp_impl(
         cutline,
         init.is_some(),
     )?;
+    opts.copy_metadata = copy_metadata;
     // Validate creation/write options before performing any warp work.
     let wo = if has_dst { Some(write_options(format, compress, tile_size, bigtiff, co_keys, co_vals)?) } else { None };
 
@@ -420,7 +422,7 @@ pub fn tr_warp_impl(
 }
 
 fn read_window_as_raster(r: &TrRast, w: terrio::Window) -> savvy::Result<TrRast> {
-    r.window(w, &WindowOptions { bands: Vec::new(), overview: None })
+    TrRast::from_memory(clip_window(&mut r.to_lazy_handle()?, w).map_err(to_err)?)
 }
 
 fn crop_bbox_inner(r: &TrRast, bbox: [f64; 4], snap: BboxSnap) -> savvy::Result<TrRast> {

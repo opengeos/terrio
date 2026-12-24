@@ -244,11 +244,7 @@ impl RasterProfile {
     /// component when split) back to its source complex band's metadata, and retains only
     /// matching per-band `IMAGE_STRUCTURE/NBITS` entries.
     pub(crate) fn derive_for_complex_subset(&self, bands: &[usize], out_type: crate::raster::DataType) -> Self {
-        let complex = matches!(
-            out_type,
-            crate::raster::DataType::I16 | crate::raster::DataType::I32 | crate::raster::DataType::F32 | crate::raster::DataType::F64
-        ) && bands.len().is_multiple_of(2)
-            && bands.as_chunks::<2>().0.iter().all(|pair| pair[0] % 2 == 1 && pair[1] == pair[0] + 1);
+        let complex = stays_complex(bands, out_type);
         let band_metadata = if complex {
             bands.as_chunks::<2>().0.iter().map(|pair| self.band_metadata.get((pair[0] - 1) / 2).cloned().unwrap_or_default()).collect()
         } else {
@@ -290,6 +286,15 @@ impl RasterProfile {
         ds.gcps = self.gcps;
         ds.band_nodata = self.band_nodata;
     }
+}
+
+/// Whether the 1-based real/imaginary `bands` of a complex dataset are whole complex bands, and
+/// `out_type` can hold them.
+pub(crate) fn stays_complex(bands: &[usize], out_type: crate::raster::DataType) -> bool {
+    use crate::raster::DataType::{F32, F64, I16, I32};
+    matches!(out_type, I16 | I32 | F32 | F64)
+        && bands.len().is_multiple_of(2)
+        && bands.as_chunks::<2>().0.iter().all(|pair| pair[0] % 2 == 1 && pair[1] == pair[0] + 1)
 }
 
 fn strip_band_statistics(bands: &mut [BandMetadata]) {
