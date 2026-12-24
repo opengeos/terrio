@@ -74,6 +74,7 @@ dataset in a pan-and-zoom map in a new tab (or run [`terrio view`](cli.md#view) 
 | Install it and run your first commands | [Installation](installation.md), [Getting Started](getting-started.md) |
 | Replace GDAL or rasterio in existing code | [Coming from GDAL](gdal.md), [Coming from rasterio](rasterio.md) |
 | Look up a format's support | [Formats](formats.md) |
+| Feed a model with patches, time series or embeddings | [Training Models](training.md) |
 | Look up a command or an API | [Command Line](cli.md), [Rust](rust.md), [Python](python.md), [JavaScript](javascript.md) |
 | See how results compare with GDAL | [Conformance](conformance.md), [Benchmarks](benchmarks.md) |
 | Fix or add something | [Contributing](contributing.md) |
