@@ -387,6 +387,22 @@ fn geometry(ds: &RasterDataset, o: &TranslateOptions) -> Result<Geometry> {
     Ok(Geometry { win, size: (ow, oh), gt, rects })
 }
 
+/// Dataset items of an output of `bands` (from 1) of a source: its `BAND_<n>#<key>` items, which
+/// describe a band, are numbered by the output's bands, and those of other bands left out.
+pub(super) fn select_band_items(items: &[(String, String)], bands: &[usize]) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(items.len());
+    for (k, v) in items {
+        match super::compare::band_item(k) {
+            Some((band, key)) => {
+                let outputs = bands.iter().enumerate().filter(|(_, b)| **b == band);
+                out.extend(outputs.map(|(i, _)| (format!("BAND_{}#{key}", i + 1), v.clone())));
+            }
+            None => out.push((k.clone(), v.clone())),
+        }
+    }
+    out
+}
+
 /// The default-domain dataset items a translation copies from `items`, as `gdal_translate`
 /// (GDAL 3.13.3, `GDALTranslate`) copies them: all of them, but terrio's own (`TERRIO#`) and the
 /// subdatasets, which the PAM writers leave out too, and
@@ -416,7 +432,8 @@ fn translated_items(
     let copy = copies_as_is(o, whole, in_order, overview);
     let values_change = o.output_type.is_some() || o.scale.is_some() || o.exponent.is_some();
     let georeferencing_changes = !whole || o.assign_ullr.is_some();
-    crate::drivers::common::pam_dataset_items(items)
+    let items = if in_order { items.to_vec() } else { select_band_items(items, bands) };
+    crate::drivers::common::pam_dataset_items(&items)
         .filter(|(k, _)| {
             let sample_range = k.eq_ignore_ascii_case("TIFFTAG_MINSAMPLEVALUE") || k.eq_ignore_ascii_case("TIFFTAG_MAXSAMPLEVALUE");
             let dropped = (values_change && sample_range)
@@ -3271,6 +3288,25 @@ mod tests {
         let expected: Vec<(String, String)> =
             ITEMS.iter().filter(|(k, _)| *k != "CACHE_PATH").map(|(k, v)| (k.to_string(), v.to_string())).collect();
         assert_eq!(none, expected);
+    }
+
+    /// Reference: `gdal_translate` 3.13.3, which copies each selected band's own items.
+    #[test]
+    fn numbered_band_items_follow_the_selected_bands() {
+        let own = |items: &[(&str, &str)]| items.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        let mut d = ds(4, 4);
+        d.raster.metadata = own(&[("DS_KEY", "x"), ("BAND_1#time", "10"), ("BAND_2#time", "20")]);
+        for (bands, expected) in [
+            (vec![2], own(&[("DS_KEY", "x"), ("BAND_1#time", "20")])),
+            (vec![2, 1], own(&[("DS_KEY", "x"), ("BAND_2#time", "10"), ("BAND_1#time", "20")])),
+            (vec![2, 2], own(&[("DS_KEY", "x"), ("BAND_1#time", "20"), ("BAND_2#time", "20")])),
+            (vec![], d.raster.metadata.clone()),
+        ] {
+            let o = TranslateOptions { bands: bands.clone(), ..Default::default() };
+            assert_eq!(translate(&d, &o).unwrap().raster.metadata, expected, "{bands:?}");
+            let mut lazy = crate::LazyRaster::from(d.clone());
+            assert_eq!(translate_lazy(&mut lazy, &o, OverviewSelection::Auto).unwrap().raster.metadata, expected, "{bands:?}");
+        }
     }
 
     /// A translate read by window, whole or written by strips, copies the items the translate of
