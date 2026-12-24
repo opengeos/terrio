@@ -11,6 +11,7 @@ from a local file or, by range requests, from a [remote one](remote-data.md).
 
 ```python
 import functools
+import glob
 
 import numpy as np
 import torch
@@ -48,7 +49,8 @@ class Patches(Dataset):
 
 
 if __name__ == "__main__":
-    patches = Patches(paths, length=10_000)  # paths: a list of files or URLs
+    paths = sorted(glob.glob("images/*.tif"))  # or a list of URLs
+    patches = Patches(paths, length=10_000)
     for batch in DataLoader(patches, batch_size=32, num_workers=8):
         ...
 ```
@@ -103,15 +105,23 @@ def search(bbox, dates):  # the first 100 items
 
 place = (5.700, 45.180, 5.733, 45.203)
 items = search(place, "2024-06-01T00:00:00Z/2024-08-31T23:59:59Z")
-cube = txr.open_stac(
-    items, ["red", "green", "blue", "nir"], geometry=place, merge_days=True, chunks=True
-)
+bands = ["red", "green", "blue", "nir"]
+cube = txr.open_stac(items, bands, geometry=place, merge_days=True, chunks=True)
 sample = cube.to_array("band").transpose("time", "band", "y", "x").compute()
 ```
 
 `sample` has 37 dates, 4 bands and 265 x 269 pixels. Only the tiles over the place are fetched. For
-samples read more than once, write the cube to a local Zarr store first (see
-[Save and open a cube](xarray.md#save-and-open-a-cube)).
+samples read more than once, write the cube to a local Zarr store first, in chunks of one size:
+
+```python
+import xarray as xr
+
+cube.chunk({"time": 16, "y": 128, "x": 128}).to_zarr("cube.zarr")
+cube = xr.open_zarr("cube.zarr", decode_coords="all", mask_and_scale=False)[bands]
+```
+
+`[bands]` puts the bands back in their order, as a Zarr store lists them by name. `decode_coords`
+keeps the CRS, and `mask_and_scale=False` the stored type (nodata becomes NaN without it).
 
 ## Embeddings from GeoParquet
 
@@ -119,14 +129,19 @@ samples read more than once, write the cube to a local Zarr store first (see
 length becomes a matrix without making Python objects of its values:
 
 ```python
+import pyarrow.compute as pc
 from terrio import pyogrio
 
 meta, table = pyogrio.read_arrow("embeddings.parquet", columns=["embedding"], read_geometry=False)
 column = table["embedding"].combine_chunks()
+if len(pc.unique(pc.list_value_length(column))) != 1:  # a missing list has no length
+    raise ValueError("every row needs an embedding of the same length")
 matrix = column.flatten().to_numpy().reshape(len(column), -1)
 ```
 
-- In `read_arrow`, `bbox=(xmin, ymin, xmax, ymax)` keeps the rows of an area, and skips the row groups outside it.
-- `reshape` needs every row to have a list of the same length, none of them missing.
+- In `read_arrow`, `bbox=(xmin, ymin, xmax, ymax)` keeps the rows of an area, and skips the row
+  groups outside it.
+- Keep the check of the lengths: without it, a missing embedding can shift the values of the rows
+  after it without an error.
 - `terrio.convert("embeddings.parquet", "area.parquet", spat=(xmin, ymin, xmax, ymax))` writes the
   rows of an area to a file whose columns have the same types: a list of `float32` stays one.
