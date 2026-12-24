@@ -980,6 +980,12 @@ impl FileCursor {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread read a file from its first byte ([`FileCursor`]).
+    pub(crate) static READS_FROM_START: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Read for FileCursor {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let buf = if let Some(limit) = self.limit {
@@ -1007,6 +1013,10 @@ impl Read for FileCursor {
             file.seek(SeekFrom::Start(file_pos))?;
             file.read(buf)?
         };
+        #[cfg(test)]
+        if self.pos == 0 {
+            READS_FROM_START.with(|n| n.set(n.get() + 1));
+        }
         self.pos += n as u64;
         Ok(n)
     }
@@ -1802,7 +1812,8 @@ impl DecodeThreadPool {
     }
 
     /// The first job that waits, of a read other than `job`'s, in exchange for `job`, which then waits;
-    /// `job` back when there is none or when its read has no chunk left (`more`).
+    /// `job` back when there is none or when `more` is false: its read has no chunk left, was stopped, or
+    /// has no other job with a worker.
     fn exchange(&self, job: DecodeJob, more: impl Fn() -> bool) -> Result<DecodeJob, DecodeJob> {
         let mut state = self.lock();
         // Within the lock: once a read has no chunk left, `withdraw` leaves none of its jobs waiting.
@@ -2381,7 +2392,16 @@ impl<D: Read + Seek + Send + 'static> SharedRead<D> {
                 && DECODE_POOL.others_wait(read.id)
                 && running.make_room(read.share())
             {
-                match DECODE_POOL.exchange(read.clone().job(tx, guard, Some(d)), || read.can_queue_continuation()) {
+                // The decoder is spare meanwhile: a job that is withdrawn would close the one it held, and
+                // another of this read that starts first would open one more.
+                let d = match pool {
+                    Some(p) => {
+                        p.give_back_with_overhead(read.ifd, d, read.extra_overhead);
+                        None
+                    }
+                    None => Some(d),
+                };
+                match DECODE_POOL.exchange(read.clone().job(tx, guard, d), || read.can_queue_continuation()) {
                     Ok(other) => return Some(other),
                     // It was taken since, or this read stopped/lost its other workers: go on with this read.
                     Err(this) => return Some(this),
@@ -4453,10 +4473,10 @@ mod tests {
         });
     }
 
-    /// Reads the 8 strips of 16 x 8 pixels of a small TIFF through [`decode_in_threads`], checks them,
-    /// and returns how many the calling thread decoded.
+    /// Reads the 8 strips of 16 x 8 pixels of a small TIFF through [`decode_in_threads`], with the
+    /// decoders of `pool`, checks them, and returns how many the calling thread decoded.
     #[cfg(all(threads, not(target_family = "wasm")))]
-    fn read_strips(bytes: &std::sync::Arc<Vec<u8>>) -> usize {
+    fn read_strips(bytes: &std::sync::Arc<Vec<u8>>, pool: Option<&std::sync::Arc<DecoderPool<std::io::Cursor<Vec<u8>>>>>) -> usize {
         type Source = std::io::Cursor<Vec<u8>>;
         let open = {
             let bytes = bytes.clone();
@@ -4477,7 +4497,7 @@ mod tests {
             Ok(())
         };
         let (chunks, reopen): (Vec<u32>, Reopen<Source>) = ((0..8).collect(), std::sync::Arc::new(open.clone()));
-        let done = decode_in_threads(true, reopen, None, 0, 0, &chunks, None, usize::MAX, err.clone(), None, &mut decode_here, &mut place)
+        let done = decode_in_threads(true, reopen, pool, 0, 0, &chunks, None, usize::MAX, err.clone(), None, &mut decode_here, &mut place)
             .unwrap();
         if done > 0 {
             placed.sort_unstable();
@@ -4519,15 +4539,21 @@ mod tests {
             let limit = decode_worker_limit(crate::par::pool_threads());
             // Workers that never pass on to a waiting job.
             let held = DecodeWorkers::reserve_from(&DECODE_WORKERS, limit, limit, limit).unwrap();
-            assert_eq!(read_strips(&bytes), if crate::par::pool_threads() > 1 { 8 } else { 0 });
+            assert_eq!(read_strips(&bytes, None), if crate::par::pool_threads() > 1 { 8 } else { 0 });
             assert!(DECODE_POOL.lock().waiting.is_empty());
             // Too many readers for the workers: the read is left to its own thread at once.
             let others: Vec<_> = (0..limit).map(|_| ActiveDecodeReader::enter()).collect();
-            assert_eq!(read_strips(&bytes), 0);
+            assert_eq!(read_strips(&bytes, None), 0);
             drop((others, held));
             std::thread::scope(|s| {
                 for _ in 0..2 {
-                    s.spawn(|| (0..500).for_each(|_| _ = read_strips(&bytes)));
+                    s.spawn(|| {
+                        let pool = std::sync::Arc::new(DecoderPool::default());
+                        (0..500).for_each(|_| _ = read_strips(&bytes, Some(&pool)));
+                        // A job that waits again leaves its decoder to the others.
+                        let opened = pool.opened.load(Ordering::Relaxed);
+                        assert!(opened <= crate::par::pool_threads(), "{opened} decoders");
+                    });
                 }
             });
             assert!(PEAK_WORKERS.load(Ordering::SeqCst) <= limit);
@@ -4647,6 +4673,18 @@ mod tests {
             assert!(!two.make_room(1));
             true
         });
+    }
+
+    /// Opening a GeoTIFF reads its header once, into the buffer that the first decoder then uses.
+    #[test]
+    fn opening_a_file_reads_its_header_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.tif");
+        let mut enc = tiff::encoder::TiffEncoder::new(std::fs::File::create(&path).unwrap()).unwrap();
+        enc.write_image::<tiff::encoder::colortype::Gray8>(16, 16, &[7; 256]).unwrap();
+        let before = READS_FROM_START.with(std::cell::Cell::get);
+        assert!(crate::cog::LazyRaster::open_tiff(path.to_str().unwrap()).unwrap().is_some());
+        assert_eq!(READS_FROM_START.with(std::cell::Cell::get) - before, 1);
     }
 
     /// A continuation job is not queued once its read has been stopped, cancelled, exhausted, or
