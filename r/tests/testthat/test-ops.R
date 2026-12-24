@@ -419,13 +419,13 @@ test_that("tr_raster() refuses read arguments for an existing raster and tracks 
   on.exit(unlink(tf), add = TRUE)
   tr_write(r, tf)
   r_lazy <- tr_raster(tf)
-  expect_identical(r_lazy$file_stamp, terrio:::.file_stamp(tf))
+  expect_identical(terrio:::.env_field(r_lazy, "file_stamp"), terrio:::.file_stamp(tf))
   names(r_lazy) <- "renamed"
-  expect_identical(r_lazy$file_stamp, terrio:::.file_stamp(tf))
+  expect_identical(terrio:::.env_field(r_lazy, "file_stamp"), terrio:::.file_stamp(tf))
   Sys.sleep(1.1)
   tr_write(tr_raster(matrix(5:8, 2, 2), ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:4326"), tf, overwrite = TRUE)
   # The file was replaced: as_terra() must not hand terra the new file for this handle.
-  expect_false(identical(r_lazy$file_stamp, terrio:::.file_stamp(tf)))
+  expect_false(identical(terrio:::.env_field(r_lazy, "file_stamp"), terrio:::.file_stamp(tf)))
 })
 
 test_that("tr_transform_points() keeps a named 2-column matrix's column order", {
@@ -991,4 +991,62 @@ test_that("tr_dem() without dst streams lazy multi-band GeoTIFFs by strip and ma
     tr_read(tr_dem(lazy, "color-relief", color_file = cf, band = 2L)),
     tr_read(tr_dem(eager, "color-relief", color_file = cf, band = 2L))
   )
+})
+
+test_that("`$` accesses vector attribute columns and raster bands, and matrix attrs are rejected", {
+  v <- tr_vector(
+    c("POINT (1 1)", "POINT (3 3)"),
+    attrs = data.frame(id = c(10L, 20L), label = c("a", "b"), stringsAsFactors = FALSE),
+    crs = "EPSG:3857"
+  )
+  expect_identical(v$id, c(10L, 20L))
+  expect_identical(v$label, c("a", "b"))
+  expect_null(v$does_not_exist)
+
+  r <- tr_raster(
+    array(as.double(1:8), dim = c(2L, 2L, 2L)),
+    ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4),
+    crs = "EPSG:3857",
+    names = c("red", "nir")
+  )
+  nir <- r$nir
+  expect_s3_class(nir, "terrio_rast")
+  expect_identical(names(nir), "nir")
+  expect_equal(as.numeric(tr_read(nir)), c(5, 6, 7, 8))
+  expect_null(r$missing_band)
+
+  poly <- tr_vector("POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0))", crs = "EPSG:3857")
+  zs <- tr_zonal_stats(poly, r$red, stats = "mean")
+  expect_equal(zs$raster1_b1_mean, 2.5)
+
+  df_mat <- data.frame(id = 1:2)
+  df_mat$m <- matrix(1:4, nrow = 2L)
+  expect_error(
+    tr_vector(c("POINT (0 0)", "POINT (1 1)"), attrs = df_mat, crs = "EPSG:4326"),
+    "matrix/array"
+  )
+})
+
+test_that("every function taking `ext` rejects unnamed numeric and inverted extents", {
+  unnamed <- c(0, 0, 2, 2)
+  wrong_names <- c(a = 0, b = 0, c = 2, d = 2)
+  inverted_x <- c(xmin = 2, ymin = 0, xmax = 0, ymax = 2)
+  inverted_y <- c(xmin = 0, ymin = 2, xmax = 2, ymax = 0)
+
+  r <- tr_raster(matrix(1:4, 2, 2), ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4), crs = "EPSG:3857")
+  v <- tr_vector("POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))", crs = "EPSG:3857")
+  fgb <- tempfile(fileext = ".fgb")
+  on.exit(unlink(fgb), add = TRUE)
+  tr_write(v, fgb)
+  raw_fgb <- readBin(fgb, "raw", file.info(fgb)$size)
+
+  for (bad in list(unnamed, wrong_names, inverted_x, inverted_y)) {
+    expect_error(tr_raster(matrix(1:4, 2, 2), ext = bad))
+    expect_error(tr_rasterize(v, burn = 1, res = 1, ext = bad))
+    expect_error(tr_warp(r, dst_crs = "EPSG:3857", res = 1, ext = bad))
+    expect_error(tr_clip(r, bad))
+    expect_error(tr_vector(fgb, ext = bad))
+    expect_error(tr_vector(raw_fgb, name = "mem.fgb", ext = bad))
+    expect_error(tr_bounds(bad))
+  }
 })

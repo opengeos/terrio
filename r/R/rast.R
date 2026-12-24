@@ -35,18 +35,22 @@
   if (!inherits(x, "terrio_rast")) {
     stop("Expected a `terrio_rast` object.", call. = FALSE)
   }
-  if (.tr_xptr_dead(x$handle)) {
-    reopen_lazy <- !isFALSE(x$lazy)
-    if (!is.null(x$raw) && is.raw(x$raw)) {
-      rnm <- if (!is.null(x$raw_name) && nzchar(x$raw_name)) x$raw_name else "packed.tif"
-      h <- TrRast$open_bytes(x$raw, rnm, reopen_lazy)
-    } else if (!is.null(x$path) && nzchar(x$path) && (file.exists(x$path) || dir.exists(x$path))) {
-      h <- TrRast$open_path(x$path, reopen_lazy)
-      x$file_stamp <- .file_stamp(x$path)
-    } else if (!is.null(x$path) && nzchar(x$path)) {
+  handle <- .env_field(x, "handle")
+  if (.tr_xptr_dead(handle)) {
+    reopen_lazy <- !isFALSE(.env_field(x, "lazy"))
+    raw <- .env_field(x, "raw")
+    path <- .env_field(x, "path")
+    if (!is.null(raw) && is.raw(raw)) {
+      raw_name <- .env_field(x, "raw_name")
+      rnm <- if (!is.null(raw_name) && nzchar(raw_name)) raw_name else "packed.tif"
+      h <- TrRast$open_bytes(raw, rnm, reopen_lazy)
+    } else if (!is.null(path) && nzchar(path) && (file.exists(path) || dir.exists(path))) {
+      h <- TrRast$open_path(path, reopen_lazy)
+      x$file_stamp <- .file_stamp(path)
+    } else if (!is.null(path) && nzchar(path)) {
       # Core opens subdataset strings such as ZARR:"store.zarr":/arr, which file.exists() misses.
-      h <- tryCatch(TrRast$open_path(x$path, reopen_lazy), error = function(e) {
-        stop(sprintf("Can't reopen this raster's source '%s' after `readRDS()`: %s", .redact_url_query(x$path), conditionMessage(e)), call. = FALSE)
+      h <- tryCatch(TrRast$open_path(path, reopen_lazy), error = function(e) {
+        stop(sprintf("Can't reopen this raster's source '%s' after `readRDS()`: %s", .redact_url_query(path), conditionMessage(e)), call. = FALSE)
       })
     } else {
       stop(
@@ -56,15 +60,18 @@
         call. = FALSE
       )
     }
-    if (!is.null(x$crs_override)) {
-      h <- h$with_crs(as.character(x$crs_override)[1L])
+    crs_override <- .env_field(x, "crs_override")
+    if (!is.null(crs_override)) {
+      h <- h$with_crs(as.character(crs_override)[1L])
     }
-    if (!is.null(x$names_override)) {
-      h <- h$with_band_names(as.character(x$names_override))
+    names_override <- .env_field(x, "names_override")
+    if (!is.null(names_override)) {
+      h <- h$with_band_names(as.character(names_override))
     }
     x$handle <- h
+    handle <- h
   }
-  x$handle
+  handle
 }
 
 .with_rast_io <- function(x, op_fn) {
@@ -104,6 +111,9 @@
 #' @return An object of class `"terrio_rast"`. `dim()` of it is
 #'   `c(rows, cols, bands)`, the shape of the array from [tr_read()];
 #'   `print()` and `tr_info()$size` give width x height, as GDAL does.
+#'   Single-index `r[i]` (and `r[[i]]` or `r$band`) selects bands as a
+#'   `terrio_rast`, not cells; use `r[rows, cols, bands]` or [tr_read()] to
+#'   slice rows/columns or extract pixel values.
 #'   Saving a URL-backed raster with `saveRDS()` stores the source URL verbatim
 #'   (including any query-string credentials) so `readRDS()` can reopen it.
 #' @export
@@ -234,13 +244,13 @@ names.terrio_rast <- function(x) {
   h_new <- .rast_handle(x)$with_band_names(nms)
   .new_terrio_rast(
     h_new,
-    path = x$path,
-    raw = x$raw,
-    raw_name = x$raw_name %||% "packed.tif",
+    path = .env_field(x, "path"),
+    raw = .env_field(x, "raw"),
+    raw_name = .env_field(x, "raw_name") %||% "packed.tif",
     names_override = nms,
-    crs_override = x$crs_override,
-    lazy = !isFALSE(x$lazy),
-    file_stamp = x$file_stamp
+    crs_override = .env_field(x, "crs_override"),
+    lazy = !isFALSE(.env_field(x, "lazy")),
+    file_stamp = .env_field(x, "file_stamp")
   )
 }
 
@@ -330,6 +340,15 @@ as.matrix.terrio_rast <- function(x, ...) {
     )
   }
   matrix(tr_read(x), nrow = d[1L], ncol = d[2L])
+}
+
+#' @export
+`$.terrio_rast` <- function(x, name) {
+  nm <- as.character(name)[1L]
+  if (is.na(match(nm, names(x)))) {
+    return(NULL)
+  }
+  x[nm]
 }
 
 #' @export
@@ -440,14 +459,23 @@ tr_bounds <- function(x) {
 }
 
 # Internal extent in terra order `c(xmin, xmax, ymin, ymax)`, as the Rust glue expects.
-.ext_internal <- function(x) {
+.ext_internal <- function(x, arg_name = NULL) {
   if (inherits(x, "terrio_rast")) {
     .rast_handle(x)$extent()
   } else if (inherits(x, "terrio_vect")) {
     .vect_handle(x)$extent()
   } else {
-    .ext_terra_order(x) %||%
-      stop(sprintf("`tr_bounds()` is not defined for class '%s'.", class(x)[1L]), call. = FALSE)
+    .ext_terra_order(x) %||% {
+      msg <- if (is.null(arg_name)) {
+        sprintf("`tr_bounds()` is not defined for class '%s'.", class(x)[1L])
+      } else {
+        sprintf(
+          "`%s` must be a named numeric vector `c(xmin = , ymin = , xmax = , ymax = )`, `terra::ext()`, `sf::st_bbox()`, `terrio_bounds`, `terrio_rast`, or `terrio_vect`.",
+          arg_name
+        )
+      }
+      stop(msg, call. = FALSE)
+    }
   }
 }
 
@@ -579,13 +607,13 @@ tr_assign_crs <- function(x, crs) {
     h_new <- .rast_handle(x)$with_crs(crs_str)
     return(.new_terrio_rast(
       h_new,
-      path = x$path,
-      raw = x$raw,
-      raw_name = x$raw_name %||% "packed.tif",
-      names_override = x$names_override,
+      path = .env_field(x, "path"),
+      raw = .env_field(x, "raw"),
+      raw_name = .env_field(x, "raw_name") %||% "packed.tif",
+      names_override = .env_field(x, "names_override"),
       crs_override = crs_str,
-      lazy = !isFALSE(x$lazy),
-      file_stamp = x$file_stamp
+      lazy = !isFALSE(.env_field(x, "lazy")),
+      file_stamp = .env_field(x, "file_stamp")
     ))
   }
   if (inherits(x, "terrio_vect")) {

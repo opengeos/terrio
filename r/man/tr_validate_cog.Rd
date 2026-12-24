@@ -13,8 +13,8 @@ tr_validate_cog(
 }
 \arguments{
 \item{x}{A local file path, remote URL (on native builds with the \code{remote}
-feature enabled), or a \code{raw} byte vector. Passing a \code{terrio_rast} is
-an error, matching Python's \code{terrio.validate_cog()}.}
+feature enabled), or a \code{raw} byte vector. Passing a \code{terrio_rast} is an
+error, matching Python's \code{terrio.validate_cog()}.}
 
 \item{strict}{Logical; treat missing-overview warnings as errors
 (\code{FALSE} default).}

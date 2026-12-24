@@ -19,8 +19,8 @@ tr_vector(
 }
 \arguments{
 \item{x}{A file path, remote URL (on native builds with the \code{remote}
-feature enabled), WKT/GeoJSON text string, \code{raw} byte
-vector, \code{data.frame} / \code{matrix} of \verb{(x, y)} coordinates, \code{sf}/\code{sfc},
+feature enabled), WKT/GeoJSON text string, \code{raw} byte vector,
+\code{data.frame} / \code{matrix} of \verb{(x, y)} coordinates, \code{sf}/\code{sfc},
 'wk' vector (\code{wk::wkb()}, \code{wk::wkt()}, \code{wk::xy()}, ...),
 \code{nanoarrow_array_stream}, or \code{SpatVector}.}
 
@@ -51,7 +51,7 @@ URL or raw bytes; they are an error for other input.}
 character vector of WKT geometries or a 'wk' vector. \code{bit64::integer64}
 columns are stored as 64-bit integer fields; when reading attributes
 with \code{as.data.frame()}, 64-bit integer fields with values outside
-\code{[-2^53, 2^53]} return \code{bit64::integer64} if optional 'bit64' is
+\verb{[-2^53, 2^53]} return \code{bit64::integer64} if optional 'bit64' is
 installed (or lossless \code{character} when 'bit64' is absent, when
 \code{options(terrio.use_bit64 = FALSE)} is set, or when a column contains
 \code{-2^63}, which 'bit64' reserves for \code{NA_integer64_}).}
@@ -65,8 +65,8 @@ installed (or lossless \code{character} when 'bit64' is absent, when
 reading a file, URL or raw bytes.}
 }
 \value{
-An object of class \code{"terrio_vect"}. Saving a file- or URL-backed vector
-with \code{saveRDS()} stores the source location and \code{open_options}
+An object of class \code{"terrio_vect"}. Saving a file- or URL-backed
+vector with \code{saveRDS()} stores the source location and \code{open_options}
 verbatim in plaintext (including any query-string or option credentials) so
 \code{readRDS()} can reopen it; avoid sharing \code{.rds} files saved with
 credential-bearing URLs or options.

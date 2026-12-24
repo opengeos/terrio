@@ -32,7 +32,7 @@ test_that("PMTiles and MBTiles vector archives support open_options and readRDS(
     on.exit(unlink(rds), add = TRUE)
     saveRDS(v_z0, rds)
     v_rehydrated <- readRDS(rds)
-    expect_true(terrio:::.tr_xptr_dead(v_rehydrated$handle))
+    expect_true(terrio:::.tr_xptr_dead(v_rehydrated[["handle"]]))
     expect_identical(nrow(as.data.frame(v_rehydrated)), 3L)
     expect_identical(tr_bounds(v_rehydrated), tr_bounds(v_z0))
 
@@ -42,7 +42,7 @@ test_that("PMTiles and MBTiles vector archives support open_options and readRDS(
     on.exit(unlink(rds_assigned), add = TRUE)
     saveRDS(v_assigned, rds_assigned)
     v_assigned_rehydrated <- readRDS(rds_assigned)
-    expect_true(terrio:::.tr_xptr_dead(v_assigned_rehydrated$handle))
+    expect_true(terrio:::.tr_xptr_dead(v_assigned_rehydrated[["handle"]]))
     expect_identical(tr_bounds(v_assigned_rehydrated), tr_bounds(v_z0))
 
     # Raw-backed vector rehydration preserves open_options too.
@@ -50,7 +50,7 @@ test_that("PMTiles and MBTiles vector archives support open_options and readRDS(
     on.exit(unlink(rds_raw), add = TRUE)
     saveRDS(v_raw, rds_raw)
     v_raw_rehydrated <- readRDS(rds_raw)
-    expect_true(terrio:::.tr_xptr_dead(v_raw_rehydrated$handle))
+    expect_true(terrio:::.tr_xptr_dead(v_raw_rehydrated[["handle"]]))
     expect_identical(tr_bounds(v_raw_rehydrated), tr_bounds(v_z0))
 
     expect_error(tr_vector(tf, open_options = c(UNKNOWN_OPT = "1")), "unknown open option")

@@ -229,7 +229,7 @@ tr_warp <- function(
   if (length(res_vec) && (!all(is.finite(res_vec)) || any(res_vec <= 0))) {
     stop("`res` must be finite and strictly positive.", call. = FALSE)
   }
-  ext_vec <- if (is.null(ext)) numeric() else (.ext_terra_order(ext) %||% .ext_internal(ext))
+  ext_vec <- if (is.null(ext)) numeric() else .ext_internal(ext, "ext")
   if (length(ext_vec) == 4L && (ext_vec[2L] <= ext_vec[1L] || ext_vec[4L] <= ext_vec[3L])) {
     stop("`ext` must have positive width (`xmax > xmin`) and height (`ymax > ymin`).", call. = FALSE)
   }
@@ -1070,7 +1070,7 @@ tr_rasterize <- function(
       tr_vector(x)
     }
   }
-  explicit_layer <- isTRUE(x$layer_selected) || nzchar(trimws(x$open_layer %||% ""))
+  explicit_layer <- isTRUE(.env_field(x, "layer_selected")) || nzchar(trimws(.env_field(x, "open_layer") %||% ""))
   all_layers <- .vect_handle(x)$layer_names()
   if (is.null(layer) && !explicit_layer && length(all_layers) > 1L) {
     stop(
@@ -1114,7 +1114,7 @@ tr_rasterize <- function(
   if (length(res_vec) && (!all(is.finite(res_vec)) || any(res_vec <= 0))) {
     stop("`res` must be finite and strictly positive.", call. = FALSE)
   }
-  ext_vec <- if (is.null(ext)) numeric() else (.ext_terra_order(ext) %||% .ext_internal(ext))
+  ext_vec <- if (is.null(ext)) numeric() else .ext_internal(ext, "ext")
   if (length(ext_vec) == 4L && (ext_vec[2L] <= ext_vec[1L] || ext_vec[4L] <= ext_vec[3L])) {
     stop("`ext` must have positive width (`xmax > xmin`) and height (`ymax > ymin`).", call. = FALSE)
   }
