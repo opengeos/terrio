@@ -275,7 +275,8 @@ pub fn list_values<T: serde::de::DeserializeOwned, U: Send>(
                 serde_json::from_str(text).map_err(|e| Error::InvalidData(format!("list field {i}, feature {row}: {e}")))?;
             Ok(Some(items.into_iter().map(&item).collect()))
         }
-        _ => Ok(None),
+        None | Some(FieldValue::Null) => Ok(None),
+        Some(_) => Err(Error::InvalidData(format!("list field {i}, feature {row}: not a list"))),
     };
     crate::par::map_range(features.len(), list).into_iter().collect()
 }
@@ -1621,8 +1622,9 @@ mod tests {
         let features = [Some("[0.1,null]"), None, Some("[]"), Some("[-2]")].map(feature);
         let reals = list_values(&features, 1, |x: Option<f64>| x.unwrap_or(-1.0)).unwrap();
         assert_eq!(reals, [Some(vec![0.1, -1.0]), None, Some(vec![]), Some(vec![-2.0])]);
-        let error = list_values(&features, 1, |x: i32| x).unwrap_err().to_string();
-        assert!(error.contains("list field 1, feature 0"), "{error}");
+        let error = |i| list_values(&features, i, |x: i32| x).unwrap_err().to_string();
+        assert!(error(1).contains("list field 1, feature 0"), "{}", error(1));
+        assert!(error(0).contains("not a list"), "{}", error(0));
     }
 
     #[test]

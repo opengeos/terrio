@@ -33,12 +33,14 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 /// and `geometry_type`: the layer geometry type GDAL's GeoJSON drivers declare for a GeoJSON or
 /// GeoJSONSeq layer (as pyogrio names it), None for other drivers.
 ///
+/// With `columns`, `fields` and `columns` are those of the fields it names only.
+///
 /// With `summarize`, `wkb` is None, `geometry_type` is that of the features where the driver
 /// declares none (None without geometries), and `total_bounds` holds the bounds of all the
 /// geometries (None without geometries, NaNs without coordinates).
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (path, skip_features=0, max_features=None, read_geometry=true, layer=None, encoding=None, r#where=None, summarize=false))]
+#[pyo3(signature = (path, skip_features=0, max_features=None, read_geometry=true, layer=None, encoding=None, r#where=None, summarize=false, columns=None))]
 fn pyogrio_read<'py>(
     py: Python<'py>,
     path: &str,
@@ -49,6 +51,7 @@ fn pyogrio_read<'py>(
     encoding: Option<String>,
     r#where: Option<String>,
     summarize: bool,
+    columns: Option<Vec<String>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     // The range is read by the driver: the Shapefile driver decodes only those records. A named
     // layer is the only one read, and the range is that layer's. With a filter, the range is that
@@ -128,32 +131,24 @@ fn pyogrio_read<'py>(
     } else {
         out.set_item("geometry_type", geometry_type)?;
     }
-    let lists: Vec<Option<&str>> = layer
-        .schema
-        .fields()
-        .iter()
-        .enumerate()
-        .map(|(i, f)| (f.field_type == FieldType::Json).then(|| list_name(ds.ogr_type(&layer, i))).flatten())
-        .collect();
-    let fields: Vec<(String, &str, usize, usize)> = layer
-        .schema
-        .fields()
-        .iter()
-        .zip(&lists)
-        .map(|(f, list)| (f.name.clone(), list.unwrap_or(f.field_type.as_str()), f.width, f.precision))
-        .collect();
-    out.set_item("fields", fields)?;
-    let columns = PyList::empty(py);
-    for (i, list) in lists.iter().enumerate() {
+    let mut fields: Vec<(&str, &str, usize, usize)> = Vec::new();
+    let values_of = PyList::empty(py);
+    for (i, f) in layer.schema.fields().iter().enumerate() {
+        if columns.as_ref().is_some_and(|c| !c.contains(&f.name)) {
+            continue;
+        }
+        let list = if f.field_type == FieldType::Json { list_name(ds.ogr_type(&layer, i)) } else { None };
+        fields.push((&f.name, list.unwrap_or(f.field_type.as_str()), f.width, f.precision));
         if let Some(list) = list {
-            columns.append(list_column(py, &layer.features, i, list)?)?;
+            values_of.append(list_column(py, &layer.features, i, list)?)?;
             continue;
         }
         let values: Vec<Bound<'py, PyAny>> =
             layer.features.iter().map(|f| value_to_py(py, f.attributes.get(i).unwrap_or(&FieldValue::Null))).collect::<PyResult<_>>()?;
-        columns.append(PyList::new(py, values)?)?;
+        values_of.append(PyList::new(py, values)?)?;
     }
-    out.set_item("columns", columns)?;
+    out.set_item("fields", fields)?;
+    out.set_item("columns", values_of)?;
     if read_geometry && !summarize {
         let wkb: Vec<Bound<'py, PyAny>> = layer
             .features

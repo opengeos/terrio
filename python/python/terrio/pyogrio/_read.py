@@ -329,10 +329,22 @@ def _open(
     source: _Source,
     where: str | None = None,
     summarize: bool = False,
+    columns=None,
 ) -> dict:
+    # `read_source` tests the names itself: here, the fields not asked for are not decoded.
+    if columns is not None:
+        columns = None if isinstance(columns, str) else [c for c in columns if isinstance(c, str)]
     try:
         return _terrio.pyogrio_read(
-            path, skip_features, max_features, read_geometry, layer, encoding, where, summarize
+            path,
+            skip_features,
+            max_features,
+            read_geometry,
+            layer,
+            encoding,
+            where,
+            summarize,
+            columns,
         )
     except _terrio_errors.TerrioError as e:
         raise source.refusal(e, path) from None
@@ -448,7 +460,8 @@ def _field(name: str, ftype: str, width: int, driver: str, values: list):
         return "OFTString", "OFSTJSON", "object", np.array(values, dtype=object)
     if ftype in _LISTS:
         if ftype == "StringList":
-            values = [None if v is None else np.array(v, dtype=str) for v in values]
+            # As pyogrio: NumPy makes a float64 array of an empty list.
+            values = [None if v is None else np.array(v) for v in values]
         lists = np.empty(len(values), dtype=object)
         lists[:] = values
         return (*_LISTS[ftype], lists)
@@ -554,6 +567,7 @@ def read_source(
         source=source,
         where=where,
         summarize=summarize,
+        columns=columns,
     )
     if layer is None:
         names = source.layer_names() if source.shapefiles is not None else raw["layers"]

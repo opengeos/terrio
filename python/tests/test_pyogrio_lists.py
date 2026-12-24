@@ -30,7 +30,10 @@ def _same(values, expected, dtype):
             assert value is None
         else:
             assert isinstance(value, np.ndarray)
-            assert value.dtype.kind == "U" if dtype == "str" else value.dtype == dtype
+            if dtype != "str":
+                assert value.dtype == dtype
+            else:  # pyogrio's arrays of no text are float64.
+                assert value.dtype.kind == ("U" if want else "f")
             np.testing.assert_array_equal(value, np.array(want, dtype=value.dtype))
 
 
@@ -81,6 +84,11 @@ def test_parquet_lists_are_arrays_of_their_type(tmp_path, item):
         assert some[:3] == got[:3]
         _same(some[3], [expected[i] for i in rows], dtype)
     _same(tpg.read_dataframe(path)["v"], expected, dtype)
+    # A field not asked for is not decoded.
+    raw = terrio._terrio.pyogrio_read(str(path), columns=["n"])
+    assert ([f[0] for f in raw["fields"]], len(raw["columns"])) == (["n"], 1)
+    for columns in (["n"], ("n",), {"n"}, np.array(["n"]), []):
+        assert list(tpg.read_dataframe(path, columns=columns)) == [*columns, "geometry"]
 
 
 def test_missing_reals_are_nan(tmp_path):
