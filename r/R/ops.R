@@ -828,6 +828,132 @@ tr_dem <- function(
   .wrap_dst_rast(h, dst)
 }
 
+#' Fill Raster Nodata Holes
+#'
+#' Fills holes in one band of a `terrio_rast` using GDAL's four-quadrant
+#' search and optional 3x3 smoothing (`terrio::ops::fill_nodata`, matching
+#' `gdal raster fill-nodata` / `GDALFillNodata` and Python's
+#' `terrio.fill_nodata()`).
+#'
+#' @details
+#' From a lazy `x` (or lazy `mask`), only the band being filled (and band 1
+#' of `mask`, or `x`'s own validity mask) is read, but the whole band being
+#' filled is held in memory (including when writing to `dst`). Pixels without
+#' valid donors within `max_distance` are left unchanged (except under
+#' `"nearest"`, where GDAL writes `0` at fringe pixels just beyond the search
+#' distance). Complex bands are not supported.
+#'
+#' @param x A `terrio_rast` or raster file path / URL.
+#' @param dst Optional output path. The result is written there and
+#'   `tr_fill_nodata()` returns it opened lazily.
+#' @param band 1-based index of the band to fill (default `1L`).
+#' @param mask Optional `terrio_rast` of the size of `x`, or a path, matrix, or
+#'   other input of [tr_raster()], whose band 1 is zero (`FALSE` in a matrix)
+#'   at holes and nonzero at valid donor pixels. Its values are rounded and
+#'   clamped to `0..255`, as GDAL reads a mask, so `-1`, `0.1`, and `NA` are
+#'   zero. Replaces `x`'s own validity mask and nodata value.
+#' @param max_distance Maximum search distance in pixels (default `100`); `0`
+#'   searches the whole raster.
+#' @param interpolation Method used to combine donors from the four quadrants:
+#'   `"inv_dist"` (default, inverse-distance weighting) or `"nearest"` (nearest
+#'   quadrant donor with GDAL's tie-breaking order).
+#' @param smoothing_iterations Non-negative integer number of 3x3 mean-filter
+#'   smoothing passes applied to filled pixels in `Float32` (default `0L`).
+#'   Original valid pixels and first/last rows are never smoothed.
+#' @param format Output format name for `dst` (e.g. `"GTiff"`, `"COG"`);
+#'   default from the file extension. VRT output is not supported.
+#' @param compress Output compression for `dst` (e.g. `"DEFLATE"`).
+#' @param tile_size Output tile size in pixels for `dst`.
+#' @param bigtiff Logical; write a BigTIFF to `dst`.
+#' @param options Named list, named vector, or `"KEY=VALUE"` character strings
+#'   of creation options for `dst`; names are case-insensitive and must be
+#'   unique.
+#' @param overwrite Logical; when `FALSE` (default), refuse to replace an
+#'   existing file at `dst`.
+#' @return A single-band `terrio_rast` keeping the source's data type,
+#'   georeferencing, nodata value, band name, unit, scale, offset, and color
+#'   table (without stale statistics): in memory when `dst` is `NULL` (save
+#'   with [tr_write()] or pass `dst` before calling `saveRDS()`), or opened
+#'   lazily from `dst`.
+#' @export
+#' @examples
+#' m <- matrix(c(0, 1, 2, 3, NA, 5, 6, 7, 8), 3, 3, byrow = TRUE)
+#' r <- tr_raster(m, ext = c(xmin = 0, ymin = 0, xmax = 3, ymax = 3), crs = "EPSG:32610")
+#' as.matrix(tr_fill_nodata(r, max_distance = 1))
+tr_fill_nodata <- function(
+    x,
+    dst = NULL,
+    band = 1L,
+    mask = NULL,
+    max_distance = 100,
+    interpolation = c("inv_dist", "nearest"),
+    smoothing_iterations = 0L,
+    format = NULL,
+    compress = NULL,
+    tile_size = NULL,
+    bigtiff = FALSE,
+    options = NULL,
+    overwrite = FALSE) {
+  bigtiff <- .scalar_lgl(bigtiff, "bigtiff")
+  overwrite <- .scalar_lgl(overwrite, "overwrite")
+  if (!is.null(dst) && (!is.character(dst) || length(dst) != 1L || is.na(dst) || !nzchar(dst))) {
+    stop("`dst` must be a single non-missing, non-empty file path; pass `band` and later options by name.", call. = FALSE)
+  }
+  .check_dst_overwrite(dst, overwrite)
+  if (!is.numeric(band) || length(band) != 1L || !is.finite(band) || band < 1 ||
+      band != floor(band) || band > .Machine$integer.max) {
+    stop("`band` must be a 1-based integer.", call. = FALSE)
+  }
+  if (!is.numeric(max_distance) || length(max_distance) != 1L || !is.finite(max_distance) || max_distance < 0) {
+    stop("`max_distance` must be a single non-negative finite number.", call. = FALSE)
+  }
+  interpolation <- if (missing(interpolation)) "inv_dist" else tolower(trimws(.scalar_str(interpolation, "interpolation")))
+  if (!interpolation %in% c("inv_dist", "nearest")) {
+    stop("`interpolation` must be `\"inv_dist\"` or `\"nearest\"`.", call. = FALSE)
+  }
+  if (!is.numeric(smoothing_iterations) || length(smoothing_iterations) != 1L || !is.finite(smoothing_iterations) ||
+      smoothing_iterations < 0 || smoothing_iterations != floor(smoothing_iterations) ||
+      smoothing_iterations > .Machine$integer.max) {
+    stop("`smoothing_iterations` must be a non-negative integer.", call. = FALSE)
+  }
+  fmt_str <- .scalar_str(format, "format", allow_null = TRUE)
+  cmp_str <- .scalar_str(compress, "compress", allow_null = TRUE)
+  .check_tile_size(tile_size)
+  ts_int <- if (is.null(tile_size)) 0L else as.integer(tile_size)
+  co <- .pack_write_options(options, "options")
+  if (is.null(dst) && (nzchar(fmt_str) || nzchar(cmp_str) || ts_int > 0L || bigtiff || length(co$keys) > 0L)) {
+    stop("`format`, `compress`, `tile_size`, `bigtiff` and `options` apply when `dst` is given", call. = FALSE)
+  }
+  if (!inherits(x, "terrio_rast")) {
+    x <- tr_raster(x)
+  }
+  if (!is.null(mask) && !inherits(mask, "terrio_rast")) {
+    mask <- tr_raster(mask)
+  }
+  dst_str <- if (is.null(dst)) "" else as.character(dst)[1L]
+  fill <- function(mask_h) {
+    .with_rast_io(x, function(rh) {
+      tr_fill_nodata_impl(
+        rh,
+        dst_str,
+        as.integer(band),
+        as.double(max_distance),
+        interpolation,
+        as.integer(smoothing_iterations),
+        fmt_str,
+        cmp_str,
+        ts_int,
+        bigtiff,
+        co$keys,
+        co$vals,
+        mask_h
+      )
+    })
+  }
+  h <- if (is.null(mask)) fill(NULL) else .with_rast_io(mask, fill)
+  .wrap_dst_rast(h, dst)
+}
+
 #' Fill Missing Pixels by Interpolation
 #'
 #' Fills the missing pixels of one band from all its valid ones, without a search

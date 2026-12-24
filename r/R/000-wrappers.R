@@ -84,6 +84,13 @@ NULL
 }
 
 
+`tr_fill_nodata_impl` <- function(`r`, `dst`, `band`, `max_distance`, `interpolation`, `smoothing_iterations`, `format`, `compress`, `tile_size`, `bigtiff`, `co_keys`, `co_vals`, `mask` = NULL) {
+  `r` <- .savvy_extract_ptr(`r`, "terrio::TrRast")
+  `mask` <- .savvy_extract_ptr(`mask`, "terrio::TrRast")
+  .savvy_wrap_TrRast(.Call(savvy_tr_fill_nodata_impl__impl, `r`, `dst`, `band`, `max_distance`, `interpolation`, `smoothing_iterations`, `format`, `compress`, `tile_size`, `bigtiff`, `co_keys`, `co_vals`, `mask`))
+}
+
+
 `tr_get_path_specific_option_impl` <- function(`path`, `key`) {
   .Call(savvy_tr_get_path_specific_option_impl__impl, `path`, `key`)
 }
@@ -824,3 +831,4 @@ class(`TrZonalPlan`) <- c("terrio::TrZonalPlan__bundle", "savvy_terrio__sealed")
 `print.terrio::TrZonalPlan__bundle` <- function(x, ...) {
   cat('terrio::TrZonalPlan\n')
 }
+
