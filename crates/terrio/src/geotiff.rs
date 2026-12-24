@@ -2444,12 +2444,13 @@ impl<D: Read + Seek> SharedRead<D> {
 /// `place` on the calling thread: as many threads as the chunks, up to [`crate::par::threads`],
 /// within the budget that all reads share ([`DECODE_WORKERS`]). When other reads have the workers, the
 /// jobs of a read that `waits` do so ([`DecodeThreadPool::submit_shared`]), and the calling thread
-/// decodes (`decode_here`) if none gets one ([`WORKER_WAIT`]). Such a read that is the only one, of a chunk
-/// for each core, as was the thread's last ([`reads_alone`]), has a worker less, and its calling thread
-/// decodes too. Any other read, and any with an explicit or scoped thread limit, reserves its workers until
-/// it ends, and its calling thread decodes too while other reads take their share. A thread limit counts
-/// the caller, and leaves codecs that use the CPU pool to the primary decoder. Returns how many of the
-/// first chunks were decoded: a thread that cannot open the file leaves its share to the caller.
+/// decodes (`decode_here`) if none gets one ([`WORKER_WAIT`]). When such a read has a chunk for each core
+/// and no other read runs, nor did during the thread's previous one ([`reads_alone`]), it has a worker less
+/// and its calling thread decodes too. Any other read, and any with an explicit or scoped thread limit,
+/// reserves its workers until it ends, and its calling thread decodes too while other reads take their
+/// share. A thread limit counts the caller, and leaves codecs that use the CPU pool to the primary decoder.
+/// Returns how many of the first chunks were decoded: a thread that cannot open the file leaves its share
+/// to the caller.
 #[cfg(not(target_family = "wasm"))]
 #[allow(clippy::too_many_arguments)]
 fn decode_in_threads<D: Read + Seek + Send + 'static>(
@@ -2560,7 +2561,7 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
     let rx = cleanup.rx.as_ref().expect("receiver live");
     // Whether this thread decodes too: beside its workers when they are reserved or no other read runs,
     // else once none of its jobs has had a worker for `WORKER_WAIT`.
-    let mut help = waits || lone || active_readers > 1;
+    let mut help = waits || active_readers > 1;
     let alone = || lone && ACTIVE_DECODE_READERS.load(Ordering::Relaxed) <= 1;
     let mut waited = std::time::Duration::ZERO;
     'recv: loop {
@@ -2800,7 +2801,8 @@ pub(crate) fn decode_worker_limit(threads: usize) -> usize {
 }
 
 /// Whether this read, which found `readers` in progress with itself, is the only one, and so was the one
-/// before it, by the same thread, if there was any.
+/// before it, by the same thread, if there was any. Every read decoded in threads counts, whatever its
+/// chunks. A thread may be taken for one that has ended, which only changes who decodes a chunk.
 #[cfg(not(target_family = "wasm"))]
 fn reads_alone(readers: usize) -> bool {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4469,6 +4471,8 @@ mod tests {
                     late_read(true, cores)
                 };
                 assert_eq!((overlapped(), twice()), (0, (false, true)));
+            } else {
+                eprintln!("skipped: {cores} cores, {} threads", crate::par::pool_threads());
             }
             true
         });
@@ -4840,17 +4844,18 @@ mod tests {
                 std::sync::Arc::new(|e: tiff::TiffError| crate::Error::InvalidData(e.to_string()));
             // Up to 10 s: a loaded runner's tests can hold the budget for a while.
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            // Not one for each core, of which the caller decodes some.
+            let chunks: Vec<u32> = (0..4.max(u32::try_from(cores()).unwrap() + 1)).collect();
             loop {
                 let decoded = crate::config::with_options(&[(key, "YES")], || {
-                    // As for strips, which the caller of a lone read leaves to the workers.
                     let mut here = |_| panic!("the caller decodes for a lone reader");
                     decode_in_threads(
-                        false,
+                        true,
                         reopen.clone(),
                         None,
                         0,
                         0,
-                        &[0, 1, 2, 3],
+                        &chunks,
                         None,
                         usize::MAX,
                         err.clone(),
