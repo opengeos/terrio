@@ -57,6 +57,14 @@ fn concat_partition_and_points() {
     assert!(d.join("keep/sub/precious.txt").exists());
     ok(&["partition", "a.geojson", "flat", "--field", "n", "--scheme", "flat", "-f", "GeoJSON", "--omit-partitioned-field"], d);
     assert_eq!(layers(&d.join("flat/a_2_0000000001.json"))[0].schema.field_index("n"), None);
+    // The format of the input by default.
+    ok(&["partition", "a.geojson", "same", "--field", "state"], d);
+    assert_eq!(layers(&d.join("same/a/state=TN/part_0000000001.json"))[0].len(), 2);
+    // A CityJSON document with a `.geojson` extension still writes CityJSON by default.
+    let city = r#"{"type":"CityJSON","version":"2.0","transform":{"scale":[1,1,1],"translate":[0,0,0]},"vertices":[[0,0,0],[1,0,0],[1,1,0]],"CityObjects":{"b1":{"type":"Building","geometry":[{"type":"MultiSurface","lod":"1","boundaries":[[[0,1,2]]]}]}}}"#;
+    std::fs::write(d.join("model.geojson"), city).unwrap();
+    ok(&["partition", "model.geojson", "city_parts", "--feature-limit", "1"], d);
+    assert_eq!(layers(&d.join("city_parts/CityJSON/part_0000000001.city.json"))[0].len(), 1);
 
     ok(&["make-point", "a.geojson", "pts.gpkg", "--x", "lon", "--y", "lat", "--dst-crs", "EPSG:4326"], d);
     let pts = layers(&d.join("pts.gpkg"));

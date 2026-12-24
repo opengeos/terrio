@@ -74,6 +74,7 @@ const CASES: &[(&str, &str)] = &[
     ("geojson_to_fgb", "convert {in}/squares.geojson {out}.fgb"),
     ("concat", "concat {in}/squares.geojson {in}/squares.geojson {out}.fgb"),
     ("set_field_type", "set-field-type {in}/numbered.geojson {out}.fgb --field-name id --dst-field-type Real"),
+    ("partition", "partition {in}/numbered.geojson {out} --feature-limit 20000 --format FlatGeobuf"),
     // The cells of the benchmark matrix. Last: the Zarr reader keeps up to 3 chunk buffers on its
     // thread once it has run, which the cases after it would start with.
     ("zarr_to_cog", "translate -f COG --compress DEFLATE {in}/dem.zarr {out}.tif"),

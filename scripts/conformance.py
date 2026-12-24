@@ -3594,19 +3594,19 @@ PROJ_CASES = {
     "null_transformations": {
         "geographic_null_operations_preserve_coordinate_bits": (
             "SIRGAS 2000 and WGS 84: exact longitude and latitude in both directions",
-            IDENTICAL, "GDAL 3.13.3 / PROJ 9.9.0 (offline): bit for bit, including negative zero and strict operation selection",
+            IDENTICAL, "Frozen GDAL 3.13.3 / PROJ 9.9.0 reference (offline): bit for bit, including negative zero and strict operation selection",
         ),
         "geographic_datum_shifts_still_change_coordinates": (
             "ED50 to WGS 84: datum shift at 10° E, 45° N",
-            TOLERANCE, "GDAL 3.13.3 / PROJ 9.9.0 (offline): within 1e-10 degrees",
+            TOLERANCE, "Frozen GDAL 3.13.3 / PROJ 9.9.0 reference (offline): within 1e-10 degrees",
         ),
         "geographic_null_operations_preserve_horizontal_bits_in_3d": (
             "SIRGAS 2000 3D to WGS 84 2D and 3D, and NAVD88 metres to US survey feet",
-            TOLERANCE, "GDAL 3.13.3 / PROJ 9.9.0 (offline): horizontal bits and unchanged height exact, converted height within 1e-10 US survey feet",
+            TOLERANCE, "Frozen GDAL 3.13.3 / PROJ 9.9.0 reference (offline): horizontal bits and unchanged height exact, converted height within 1e-10 US survey feet",
         ),
         "geographic_null_operations_still_convert_units_meridians_and_axes": (
             "WGS 84 with grads, the Paris prime meridian, or a west-positive axis to EPSG:4326",
-            TOLERANCE, "GDAL 3.13.3 / PROJ 9.9.0 (offline): within 1e-10 degrees",
+            TOLERANCE, "Frozen GDAL 3.13.3 / PROJ 9.9.0 reference (offline): within 1e-10 degrees",
         ),
         "null_transformations_are_named_not_ballparks": (
             "EPSG null transformations (SWEREF99, ETRS89, NZGD2000, REGVEN, SIRGAS 2000 to WGS 84) and their concatenations: name, accuracy, ballpark flag",
