@@ -35,6 +35,7 @@ def test_a_read_leaves_the_metadata_to_its_first_use(tagged, monkeypatch):
     with rio.open(tagged) as ds:
         assert ds.nodata == 7
         assert ds.read(1)[0, 5] == 5
+        assert ds.read(1, out_shape=(24, 32)).shape == (24, 32)
         assert calls == []
         assert ds.tags()["SOURCE"] == "a & b"
         assert ds.descriptions == (None, "second")

@@ -414,8 +414,8 @@ def open_structure(
         crs_wkt: The WKT of its CRS, or None.
 
     Returns:
-        tuple | None: The structure, with its ground control points, RPCs and mask, and what fills
-        in the rest; or None when the file is not a TIFF.
+        tuple | None: The structure, with its ground control points, RPCs, mask and color table,
+        and what fills in the rest; or None when the file is not a TIFF.
     """
     try:
         ifds = _terrio.tiff_tags(path)
@@ -500,7 +500,65 @@ def open_structure(
     # (`GTiffDataset::CheckCOGLayout()`) also reports a COG's layout without the structural metadata
     # saying so, checked when IMAGE_STRUCTURE is first read.
     layout_path = path if _terrio.gdal_compat() != "3.12" else None
-    return s, partial(_describe, s, t, layout_path, bits, dtype, raster.nodata, crs_wkt)
+    # Reads ask whether there is one.
+    paletted = _read_color_table(s, t, bits, raster.nodata)
+    return s, partial(_describe, s, t, layout_path, bits, dtype, paletted, crs_wkt)
+
+
+def _read_color_table(
+    s: Structure, t: dict[int, Any], sample_bits: int | None, nodata: float | None
+) -> bool:
+    """Sets the color table of a TIFF's structure, when it has one.
+
+    Args:
+        s: The structure to update.
+        t: The tags of the image.
+        sample_bits: The bits of its samples, when the reader knows them.
+        nodata: Its nodata value.
+
+    Returns:
+        bool: Whether band 1 is a palette by it.
+    """
+    n = s.count
+    photometric = _first(t.get(PHOTOMETRIC), 1)
+    bits = sample_bits or _first(t.get(BITS), 1)
+    paletted = False
+    cmap = t.get(COLOR_MAP)
+    if isinstance(cmap, list) and len(cmap) >= 3 and bits <= 16 and photometric not in (2, 6):
+        paletted = True
+        m = len(cmap) // 3
+        hi = max(cmap) if cmap else 0
+        if hi <= 255:
+            mult = 1
+        elif all(v % 257 == 0 for v in cmap):
+            mult = 257
+        elif all(v % 256 == 0 for v in cmap):
+            mult = 256
+        else:
+            mult = 257
+        table: dict[int, tuple[int, int, int, int]] = {}
+        for i in range(m):
+            alpha = 0 if nodata is not None and nodata == i else 255
+            table[i] = (
+                int(cmap[i]) // mult,
+                int(cmap[m + i]) // mult,
+                int(cmap[2 * m + i]) // mult,
+                alpha,
+            )
+        s.colormap = table
+
+    # Samples read as stored (GDAL 3.12.1 `GTiffDataset::OpenOffset`): a WhiteIsZero image of at
+    # most 16 bits gets an inverted gray color table, and a one-band bilevel image without a color
+    # table GDAL's black and white one (`GTiffBitmapBand`); band 1 is then a palette.
+    white_is_zero = photometric == 0 and bits <= 16
+    if s.colormap is None and (bits < 8 or white_is_zero) and photometric not in (2, 5, 6):
+        if photometric == 0:
+            top = (1 << bits) - 1
+            s.colormap = {i: ((255 * (top - i)) // top,) * 3 + (255,) for i in range(top + 1)}
+        elif bits == 1 and n == 1:
+            s.colormap = {0: (0, 0, 0, 255), 1: (255, 255, 255, 255)}
+        return s.colormap is not None
+    return paletted
 
 
 def _describe(
@@ -509,7 +567,7 @@ def _describe(
     layout_path: str | None,
     sample_bits: int | None,
     dtype: str,
-    nodata: float | None,
+    paletted: bool,
     crs_wkt: str | None,
 ) -> None:
     """Fills in the layout, colors and metadata of a TIFF's structure.
@@ -520,7 +578,7 @@ def _describe(
         layout_path: The file to check for a COG's layout, when its tags do not tell it.
         sample_bits: The bits of its samples, when the reader knows them.
         dtype: Its data type.
-        nodata: Its nodata value.
+        paletted: Whether band 1 is a palette by its color table.
         crs_wkt: The WKT of its CRS, or None.
     """
     n = s.count
@@ -617,43 +675,8 @@ def _describe(
             ci[i] = ColorInterp.alpha
     s.colorinterp = ci
 
-    # The color table.
-    cmap = t.get(COLOR_MAP)
-    if isinstance(cmap, list) and len(cmap) >= 3 and bits <= 16 and photometric not in (2, 6):
+    if paletted:
         s.colorinterp[0] = ColorInterp.palette
-        m = len(cmap) // 3
-        hi = max(cmap) if cmap else 0
-        if hi <= 255:
-            mult = 1
-        elif all(v % 257 == 0 for v in cmap):
-            mult = 257
-        elif all(v % 256 == 0 for v in cmap):
-            mult = 256
-        else:
-            mult = 257
-        table: dict[int, tuple[int, int, int, int]] = {}
-        for i in range(m):
-            alpha = 0 if nodata is not None and nodata == i else 255
-            table[i] = (
-                int(cmap[i]) // mult,
-                int(cmap[m + i]) // mult,
-                int(cmap[2 * m + i]) // mult,
-                alpha,
-            )
-        s.colormap = table
-
-    # Samples read as stored (GDAL 3.12.1 `GTiffDataset::OpenOffset`): a WhiteIsZero image of at
-    # most 16 bits gets an inverted gray color table, and a one-band bilevel image without a color
-    # table GDAL's black and white one (`GTiffBitmapBand`); band 1 is then a palette.
-    white_is_zero = photometric == 0 and bits <= 16
-    if s.colormap is None and (bits < 8 or white_is_zero) and photometric not in (2, 5, 6):
-        if photometric == 0:
-            top = (1 << bits) - 1
-            s.colormap = {i: ((255 * (top - i)) // top,) * 3 + (255,) for i in range(top + 1)}
-        elif bits == 1 and n == 1:
-            s.colormap = {0: (0, 0, 0, 255), 1: (255, 255, 255, 255)}
-        if s.colormap is not None:
-            s.colorinterp[0] = ColorInterp.palette
     # GDAL's band `NBITS` item, for samples narrower than their type (GDAL 3.12.1
     # `GTiffDataset::OpenOffset`).
     if (

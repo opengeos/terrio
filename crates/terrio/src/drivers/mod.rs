@@ -305,7 +305,9 @@ pub(crate) fn open_lazy(path: &str) -> Option<Result<crate::LazyRaster>> {
     if let Some(result) = open_raw(path) {
         return Some(result.map(common::RawRaster::into_lazy));
     }
-    if let Some(result) = hfa::open_lazy(path) {
+    // Not a TIFF's: these drivers each open the file for its first bytes, which are of one format.
+    let tiff = shows_tiff(path);
+    if !tiff && let Some(result) = hfa::open_lazy(path) {
         return Some(result);
     }
     #[cfg(feature = "zarr")]
@@ -313,12 +315,15 @@ pub(crate) fn open_lazy(path: &str) -> Option<Result<crate::LazyRaster>> {
         return Some(result);
     }
     #[cfg(feature = "jp2")]
-    if let Some(result) = jp2::open_lazy(path) {
+    if !tiff && let Some(result) = jp2::open_lazy(path) {
         return Some(result);
     }
     #[cfg(feature = "grib")]
     if let Some(result) = grib::open_lazy(path) {
         return Some(result);
+    }
+    if tiff {
+        return None;
     }
     if let Some(result) = png::open_lazy_png(path) {
         return Some(result);
@@ -327,6 +332,14 @@ pub(crate) fn open_lazy(path: &str) -> Option<Result<crate::LazyRaster>> {
         return Some(result);
     }
     None
+}
+
+/// Whether the first bytes of a local file are a TIFF's.
+fn shows_tiff(path: &str) -> bool {
+    use std::io::Read;
+    let crate::vfs::Location::Local(p) = crate::vfs::Location::parse(path) else { return false };
+    let mut head = [0u8; 4];
+    std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut head)).is_ok() && crate::formats::sniff(&head) == Some("GTIFF")
 }
 
 /// Whether a name starts with a prefix (a GDAL driver's, `NETCDF:`), case-insensitively, as GDAL's

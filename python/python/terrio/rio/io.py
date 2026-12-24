@@ -789,6 +789,14 @@ class DatasetBase(WindowMethodsMixin, TransformMethodsMixin):
         return self._structure
 
     @property
+    def _read_structure(self) -> _tiff.Structure:
+        """The structure, as far as reads of pixels need it: its color table and its mask.
+
+        The rest may not be there yet: it is left to those who ask for `structure`.
+        """
+        return self.structure if self._structure is None else self._structure
+
+    @property
     def block_shapes(self) -> list[tuple[int, int]]:
         """The block shape `(rows, cols)` of each band.
 
@@ -1927,7 +1935,7 @@ class DatasetReader(DatasetBase):
             Resampling.cubic_spline,
             Resampling.lanczos,
         )
-        if resampling in kernels and self.structure.colormap is not None:
+        if resampling in kernels and self._read_structure.colormap is not None:
             # GDAL falls back to nearest neighbour on paletted bands.
             resampling = Resampling.nearest
         if window is None:
@@ -1973,7 +1981,7 @@ class DatasetReader(DatasetBase):
         shared = 0
         for i, b in enumerate(indexes):
             f = flags[b - 1]
-            if f == MaskFlags.nodata.value or self.structure.colormap is not None:
+            if f == MaskFlags.nodata.value or self._read_structure.colormap is not None:
                 break
             first = flags[indexes[0] - 1]
             if i and not (
@@ -2038,7 +2046,7 @@ class DatasetReader(DatasetBase):
             or type(self)._mask_reader is not DatasetReader._mask_reader
             or type(self)._mask_flags is not DatasetReader._mask_flags
             or (
-                self.structure.colormap is not None
+                self._read_structure.colormap is not None
                 and resampling not in (Resampling.average, Resampling.rms)
             )
             or np.dtype(self._dtype).kind == "c"
@@ -2118,7 +2126,7 @@ class DatasetReader(DatasetBase):
                 _mask_nodata(out[k], vals, nd)
             elif f & MaskFlags.alpha.value and alpha is not None:
                 out[k] = _alpha_mask(self._io([alpha], window, buf, resampling)[0])
-            elif f & MaskFlags.per_dataset.value and self.structure.has_mask:
+            elif f & MaskFlags.per_dataset.value and self._read_structure.has_mask:
                 out[k] = self._internal_mask(window, buf, resampling)
         return out
 

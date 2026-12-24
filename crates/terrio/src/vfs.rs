@@ -1986,49 +1986,77 @@ impl Seek for RemoteArchive {
 ///
 /// `BufReader::seek` discards the buffer, so a reader that seeks before each small read (the
 /// `tiff` crate at every tag, a JPEG 2000 header scan at every box) reads a whole buffer from the
-/// file each time, the same bytes again and again.
-pub struct NearSeek<R>(std::io::BufReader<R>);
+/// file each time, the same bytes again and again. The position is remembered too: a file is
+/// otherwise asked for it at every seek.
+pub struct NearSeek<R> {
+    inner: std::io::BufReader<R>,
+    /// The position in the stream, once known.
+    at: Option<u64>,
+}
 
 impl<R: std::io::Read> NearSeek<R> {
     /// A reader over `inner`, with `BufReader`'s default capacity.
     pub fn new(inner: R) -> Self {
-        Self(std::io::BufReader::new(inner))
+        Self { inner: std::io::BufReader::new(inner), at: None }
     }
 
     /// A reader over `inner` that buffers `capacity` bytes.
     pub fn with_capacity(capacity: usize, inner: R) -> Self {
-        Self(std::io::BufReader::with_capacity(capacity, inner))
+        Self { inner: std::io::BufReader::with_capacity(capacity, inner), at: None }
     }
 
     /// The wrapped reader.
     pub fn get_ref(&self) -> &R {
-        self.0.get_ref()
+        self.inner.get_ref()
     }
 }
 
 impl<R: std::io::Read> std::io::Read for NearSeek<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        std::io::Read::read(&mut self.0, buf)
+        // Not known after an error.
+        let at = self.at.take();
+        let n = std::io::Read::read(&mut self.inner, buf)?;
+        self.at = at.and_then(|at| at.checked_add(n as u64));
+        Ok(n)
+    }
+}
+
+impl<R: std::io::Read + std::io::Seek> NearSeek<R> {
+    fn position(&mut self) -> std::io::Result<u64> {
+        match self.at {
+            Some(at) => Ok(at),
+            None => std::io::Seek::stream_position(&mut self.inner),
+        }
     }
 }
 
 impl<R: std::io::Read + std::io::Seek> std::io::Seek for NearSeek<R> {
     fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
-        match pos {
-            std::io::SeekFrom::Start(target) => {
-                let current = std::io::Seek::stream_position(&mut self.0)?;
-                match i64::try_from(i128::from(target) - i128::from(current)) {
-                    Ok(delta) => self.0.seek_relative(delta)?,
-                    Err(_) => return std::io::Seek::seek(&mut self.0, pos),
+        let current = match pos {
+            std::io::SeekFrom::End(_) => 0,
+            _ => self.position()?,
+        };
+        // Not known after an error.
+        self.at = None;
+        let at = match pos {
+            std::io::SeekFrom::Start(target) => match i64::try_from(i128::from(target) - i128::from(current)) {
+                Ok(delta) => {
+                    self.inner.seek_relative(delta)?;
+                    target
                 }
-                Ok(target)
-            }
+                Err(_) => std::io::Seek::seek(&mut self.inner, pos)?,
+            },
             std::io::SeekFrom::Current(delta) => {
-                self.0.seek_relative(delta)?;
-                std::io::Seek::stream_position(&mut self.0)
+                self.inner.seek_relative(delta)?;
+                match current.checked_add_signed(delta) {
+                    Some(at) => at,
+                    None => std::io::Seek::stream_position(&mut self.inner)?,
+                }
             }
-            std::io::SeekFrom::End(_) => std::io::Seek::seek(&mut self.0, pos),
-        }
+            std::io::SeekFrom::End(_) => std::io::Seek::seek(&mut self.inner, pos)?,
+        };
+        self.at = Some(at);
+        Ok(at)
     }
 }
 
@@ -3039,8 +3067,8 @@ mod tests {
     #[test]
     fn near_seek_keeps_its_buffer_across_seeks_inside_it() {
         use std::io::{Read, Seek, SeekFrom};
-        /// Counts the reads of the bytes it wraps.
-        struct Counting(std::io::Cursor<Vec<u8>>, usize);
+        /// Counts the reads of the bytes it wraps, and its seeks.
+        struct Counting(std::io::Cursor<Vec<u8>>, usize, usize);
         impl Read for Counting {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
                 self.1 += 1;
@@ -3049,11 +3077,12 @@ mod tests {
         }
         impl Seek for Counting {
             fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.2 += 1;
                 self.0.seek(pos)
             }
         }
         let bytes: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
-        let mut r = NearSeek::with_capacity(4096, Counting(std::io::Cursor::new(bytes.clone()), 0));
+        let mut r = NearSeek::with_capacity(4096, Counting(std::io::Cursor::new(bytes.clone()), 0, 0));
         let at = |r: &mut NearSeek<Counting>, pos: SeekFrom, expected: u64| {
             assert_eq!(r.seek(pos).unwrap(), expected);
             let mut b = [0u8; 8];
@@ -3067,13 +3096,21 @@ mod tests {
         assert_eq!(r.get_ref().1, 1, "one read fills the buffer for every seek inside it");
         at(&mut r, SeekFrom::Current(-8), 0);
         at(&mut r, SeekFrom::Current(92), 100);
-        assert_eq!(r.get_ref().1, 1);
+        assert_eq!((r.get_ref().1, r.get_ref().2), (1, 1), "asked for its position once");
         // Outside the buffer, and from the end: read again.
         at(&mut r, SeekFrom::Start(50_000), 50_000);
         assert_eq!(r.get_ref().1, 2);
         at(&mut r, SeekFrom::End(-16), 99_984);
         assert_eq!(r.get_ref().1, 3);
         assert_eq!(r.stream_position().unwrap(), 99_992);
+        // The end, and past it.
+        let mut b = [0u8; 16];
+        assert_eq!((r.read(&mut b).unwrap(), r.read(&mut b).unwrap()), (8, 0));
+        assert_eq!(r.stream_position().unwrap(), 100_000);
+        at(&mut r, SeekFrom::Start(8), 8);
+        // Before the start: an error, and the position is still known.
+        assert!(r.seek(SeekFrom::Current(-100)).is_err());
+        at(&mut r, SeekFrom::Current(0), 16);
     }
 
     #[test]
