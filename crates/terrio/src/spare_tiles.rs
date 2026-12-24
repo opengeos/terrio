@@ -192,13 +192,32 @@ mod tests {
         let later = now + KEEP * 3 / 4;
         assert!(spares.take(kind(SIZE), 0, later, &mut dropped).is_some());
         assert_eq!(spares.until(), Some(later + KEEP));
-        // Less those the first tile of a file asks to drop.
+        // A tile of another size, or of another type, drops them.
+        assert!(spares.take(kind(SIZE * 2), 0, now, &mut dropped).is_none());
+        assert_eq!((dropped.len(), spares.until()), (1, None));
+        // The last file closed was followed; one that is not ends it.
+        spares.release(&mut tiles(3, SIZE), ROOM, true, now);
+        assert!(spares.until().is_some());
+        let mut last = tiles(2, SIZE);
+        spares.release(&mut last, ROOM, true, now);
+        assert_eq!((last.len(), spares.until()), (5, None));
+    }
+
+    /// The first tile of a file whose decoder allocates its own has some dropped.
+    #[test]
+    fn fewer_held_for_tiles_that_are_copied() {
+        let (now, mut dropped) = (Instant::now(), Vec::new());
         let mut spares = SpareTiles { tiles: tiles(5, SIZE), last: Some((kind(SIZE), now)), followed: false, reused: false };
         assert!(spares.take(kind(SIZE), 2, now, &mut dropped).is_some());
         assert!(spares.take(kind(SIZE), 2, now, &mut dropped).is_some());
         assert_eq!((dropped.len(), spares.tiles.len()), (2, 1));
-        dropped.clear();
-        // The tiles of a read, for its next ones: as many as asked for, and none to copy to.
+    }
+
+    /// The tiles of a read go to its next ones.
+    #[test]
+    fn reused_within_a_read() {
+        let (now, mut dropped) = (Instant::now(), Vec::new());
+        // As many as asked for, and none to copy to.
         let mut spares = SpareTiles::new();
         for (dropped, tile) in [0, 0, 1].into_iter().zip(tiles(3, SIZE)) {
             assert_eq!(spares.reuse(tile, 2, now).len(), dropped);
@@ -210,15 +229,6 @@ mod tests {
         assert_eq!(spares.reuse(tiles(1, 2 * SIZE).remove(0), 2, now).len(), 1);
         assert_eq!(spares.reuse(tiles(1, 64).remove(0), 2, now).len(), 1);
         assert_eq!(spares.clear().len(), 1);
-        // A tile of another size, or of another type, drops them.
-        assert!(spares.take(kind(SIZE * 2), 0, now, &mut dropped).is_none());
-        assert_eq!((dropped.len(), spares.until()), (1, None));
-        // The last file closed was followed; one that is not ends it.
-        spares.release(&mut tiles(3, SIZE), ROOM, true, now);
-        assert!(spares.until().is_some());
-        let mut last = tiles(2, SIZE);
-        spares.release(&mut last, ROOM, true, now);
-        assert_eq!((last.len(), spares.until()), (5, None));
     }
 
     /// No longer than [`KEEP`], within the room there is, and not without a thread to drop them.

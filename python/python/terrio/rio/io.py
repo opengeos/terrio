@@ -34,7 +34,7 @@ import threading
 import uuid
 import warnings
 import weakref
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack
 from functools import partial
 from typing import Any
@@ -109,6 +109,9 @@ _EXTENSIONS = {
 # pixels in a temporary file next to the output, mapped in memory, and are written to GeoTIFF in
 # rows of blocks, without holding the raster in RAM.
 _IN_MEMORY_LIMIT = 512 * 1024 * 1024
+
+# Held while a dataset's structure is filled in, at its first use.
+_DESCRIBING = threading.Lock()
 
 # The drivers of files that can hold subdatasets (several variables or arrays).
 _SUBDATASET_DRIVERS = frozenset({"netCDF", "HDF5", "HDF4", "Zarr", "STACIT", "STACTA", "GPKG"})
@@ -651,6 +654,8 @@ class DatasetBase(WindowMethodsMixin, TransformMethodsMixin):
         self._crs_or_lookup: CRS | _FileCrs | None = None
         self._transform: Affine = Affine.identity()
         self._structure: _tiff.Structure | None = None
+        # What fills in the rest of the structure at its first use (see `_tiff.open_structure`).
+        self._describe: Callable[[], None] | None = None
         self._subdatasets: list[str] | None = None
         self._overview_sizes: list[tuple[int, int]] = []
         self._closed = False
@@ -762,6 +767,12 @@ class DatasetBase(WindowMethodsMixin, TransformMethodsMixin):
         Returns:
             Structure: The structure.
         """
+        if self._describe is not None:
+            with _DESCRIBING:
+                # Another thread may have been filling it in.
+                if self._describe is not None:
+                    self._describe()
+                    self._describe = None
         if self._structure is None:
             self._structure = _tiff.Structure(
                 count=self._count,
@@ -1690,15 +1701,23 @@ class DatasetReader(DatasetBase):
         )
         self._complex_int = sample_type == "CInt16"
         self._nodata = raster.nodata
-        self._crs_or_lookup = _FileCrs(raster.crs, raster.crs_wkt, self.driver)
+        crs_wkt = raster.crs_wkt
+        self._crs_or_lookup = _FileCrs(raster.crs, crs_wkt, self.driver)
         self._transform = Affine.from_gdal(*raster.transform)
         self._overview_sizes = list(raster.overviews)
-        structure = None
+        self._describe = None
+        tiff = None
         if self.driver == "GTiff":
-            structure = _tiff.tiff_structure(self._path, raster)
-        if structure is None:
+            tiff = _tiff.open_structure(self._path, raster, crs_wkt)
+        if tiff is None:
             structure = _tiff.default_structure(raster)
-        if _sidecars_allowed(self._path):
+        else:
+            structure, self._describe = tiff
+        if _sidecars_allowed(self._path) and os.path.isfile(self._path + ".aux.xml"):
+            # Over what the file says.
+            if self._describe is not None:
+                self._describe()
+                self._describe = None
             _tiff.apply_pam(structure, self._path)
         # A per-dataset mask, internal or in a `.msk` sidecar (read by the raster, when the file
         # has no internal one).
@@ -1729,10 +1748,9 @@ class DatasetReader(DatasetBase):
         Args:
             structure: The dataset's structure.
         """
-        from terrio.rio.control import GroundControlPoint
-        from terrio.rio.rpc import RPC, read_rpc_file
-
         if structure.gcps:
+            from terrio.rio.control import GroundControlPoint
+
             self._gcps = [
                 GroundControlPoint(row=line, col=pixel, x=x, y=y, z=z, id=str(i + 1), info="")
                 for i, (pixel, line, x, y, z) in enumerate(structure.gcps)
@@ -1741,15 +1759,17 @@ class DatasetReader(DatasetBase):
             self._gcp_crs_or_lookup = self._crs_or_lookup
             self._crs_or_lookup = None
         if structure.rpc_tag is not None:
+            from terrio.rio.rpc import RPC
+
             self._rpcs = RPC.from_tiff_tag(structure.rpc_tag)
         elif not _is_remote(self._path) and os.path.isfile(self._path):
             stem = os.path.splitext(self._path)[0]
             for side in (stem + "_rpc.txt", stem + "_RPC.TXT", stem + ".RPB", stem + ".rpb"):
-                items = (
-                    read_rpc_file(side)
-                    if _sidecars_allowed(self._path) and os.path.isfile(side)
-                    else None
-                )
+                if not (_sidecars_allowed(self._path) and os.path.isfile(side)):
+                    continue
+                from terrio.rio.rpc import RPC, read_rpc_file
+
+                items = read_rpc_file(side)
                 if items:
                     self._rpcs = RPC.from_gdal(items)
                     break
@@ -3609,10 +3629,11 @@ class DatasetWriter(DatasetReader):
         self.mode = "r+"
         # GDAL infers a COG's layout for read-only datasets only.
         if self._structure is not None:
-            self._structure.layout_path = None
-            if self._structure.layout_inferred:
-                self._structure.namespaces.get("IMAGE_STRUCTURE", {}).pop("LAYOUT", None)
-                self._structure.layout_inferred = False
+            structure = self.structure
+            structure.layout_path = None
+            if structure.layout_inferred:
+                structure.namespaces.get("IMAGE_STRUCTURE", {}).pop("LAYOUT", None)
+                structure.layout_inferred = False
         raster = self._raster
         assert raster is not None
         try:
