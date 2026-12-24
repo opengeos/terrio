@@ -134,7 +134,7 @@ from terrio import pyogrio
 
 meta, table = pyogrio.read_arrow("embeddings.parquet", columns=["embedding"], read_geometry=False)
 column = table["embedding"].combine_chunks()
-if len(pc.unique(pc.list_value_length(column))) != 1:  # a missing list has no length
+if column.null_count or len(pc.unique(pc.list_value_length(column))) != 1:
     raise ValueError("every row needs an embedding of the same length")
 matrix = column.flatten().to_numpy().reshape(len(column), -1)
 ```
