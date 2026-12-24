@@ -5,9 +5,10 @@
 //! <https://github.com/PDAL/wrench/blob/main/vpc-spec.md>.
 
 use super::crs::LasCrs;
-use super::las::Field;
+use super::las::{Field, LasHeader};
+use super::read::{FormatReader, apply_options, check_driver, made_up_header, stride_for};
 use super::values::ValueType;
-use super::{PointCloudReader, names, open_points};
+use super::{Dimension, PointCloudReader, PointFilter, PointReadOptions, names, open_points};
 use crate::crs::{SpatialRef, Transformer};
 use crate::vfs::Location;
 use crate::vsi::redact_diagnostic_location;
@@ -367,6 +368,341 @@ fn unique_id(tile: &str, taken: &mut HashSet<String>) -> String {
         id = format!("{stem}-{n}");
     }
     id
+}
+
+/// A `.vpc` read as one point cloud: a STAC ItemCollection, one item per tile. The VPC's own
+/// metadata (the tiles' counts, bounds and CRS) is read when it is opened; a tile is opened only
+/// as its points are read, and only when its footprint meets the requested bounds, so a read of a
+/// region of a VPC of remote tiles fetches only the tiles that overlap it. The tiles must share
+/// one CRS (as `build_vpc` requires) and one set of dimensions.
+pub(crate) struct VpcReader {
+    header: LasHeader,
+    crs: LasCrs,
+    /// The dimensions: the first item's `pc:schemas` until the first tile is opened, then the
+    /// first tile's own (the schemas PDAL writes approximate: a scan angle as 4-byte `floating`,
+    /// a scaled extra dimension as 8-byte `floating`, an overlap flag for every LAS format).
+    dims: Vec<(String, ValueType)>,
+    /// The tiles, in the order their points are read.
+    tiles: Vec<Tile>,
+    /// Whether the first tile's dimensions and vertical CRS have been adopted.
+    adopted: bool,
+    /// Where a chunked read is: the tile being read and the tiles left.
+    cursor: Option<VpcCursor>,
+}
+
+/// One tile of a VPC: where it is, and the box of its points in the tiles' CRS.
+struct Tile {
+    href: String,
+    bbox: [f64; 6],
+}
+
+/// Where a chunked read of a VPC is.
+struct VpcCursor {
+    reader: PointCloudReader,
+    /// The index of the next tile to open.
+    next: usize,
+    /// The options the tiles are read with, their own thinning off (`max_points: None`): the VPC
+    /// thins the concatenated tiles with one stride.
+    options: PointReadOptions,
+    stride: u64,
+    chunk: usize,
+    /// The points of the tiles read so far, kept by the stride.
+    done: u64,
+}
+
+impl VpcReader {
+    /// Opens a `.vpc`: reads its items, their counts, bounds and CRS, and the first item's
+    /// `pc:schemas`. No tile is opened.
+    pub(crate) fn open(path: &str) -> Result<Self> {
+        check_driver("VPC", path)?;
+        let shown = redact_diagnostic_location(path);
+        let local = crate::vfs::resolve(path)?;
+        let bytes = std::fs::read(local.path()).map_err(|e| Error::Io(std::io::Error::new(e.kind(), format!("'{shown}': {e}"))))?;
+        let doc: Value = serde_json::from_slice(&bytes).map_err(|e| Error::InvalidData(format!("{shown}: not a VPC: {e}")))?;
+        if doc["type"] != "FeatureCollection" {
+            return Err(Error::InvalidData(format!("{shown}: not a VPC: a FeatureCollection is expected")));
+        }
+        let features = doc["features"].as_array().ok_or_else(|| Error::InvalidData(format!("{shown}: not a VPC: no features")))?;
+        if features.is_empty() {
+            return Err(Error::InvalidArgument(format!("{shown}: no point clouds to read")));
+        }
+        let properties = &features[0]["properties"];
+        let crs = crs_of(properties, &shown)?;
+        let dims = schemas_of(properties, &shown)?;
+        let vpc_location = Location::parse(path);
+        let mut tiles = Vec::with_capacity(features.len());
+        let mut count = 0u64;
+        let mut bounds = [f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        for (i, feature) in features.iter().enumerate() {
+            let href = feature["assets"]["data"]["href"]
+                .as_str()
+                .ok_or_else(|| Error::InvalidData(format!("{shown}: item {i} has no assets.data.href")))?;
+            let href = resolve_href(&vpc_location, href);
+            let bbox = bbox_of(feature, &shown, i)?;
+            let n = feature["properties"]["pc:count"].as_u64().unwrap_or(0);
+            count += n;
+            bounds = [
+                bounds[0].min(bbox[0]),
+                bounds[1].min(bbox[1]),
+                bounds[2].min(bbox[2]),
+                bounds[3].max(bbox[3]),
+                bounds[4].max(bbox[4]),
+                bounds[5].max(bbox[5]),
+            ];
+            tiles.push(Tile { href: href.to_string(), bbox });
+        }
+        let header = made_up_header(&dims, count, Some(bounds), &crs, None);
+        Ok(Self {
+            header,
+            crs: LasCrs { horizontal: crs, vertical_epsg: None, vertical_name: None },
+            dims,
+            tiles,
+            adopted: false,
+            cursor: None,
+        })
+    }
+
+    /// Opens the tile `href`; the first tile opened sets the VPC's dimensions and vertical CRS,
+    /// the later ones must have the same dimensions.
+    fn open_tile(&mut self, href: &str) -> Result<PointCloudReader> {
+        let shown = redact_diagnostic_location(href);
+        let reader =
+            open_points(href).map_err(|e| Error::InvalidData(format!("{shown}: {}", redact_diagnostic_location(&e.to_string()))))?;
+        let dims = reader.dimensions();
+        if self.adopted {
+            if dims != self.dims {
+                return Err(Error::InvalidData(format!(
+                    "{shown}: its dimensions differ from the VPC's first tile, which a VPC's tiles must share"
+                )));
+            }
+        } else {
+            // The first tile's own dimensions and vertical CRS are the VPC's.
+            self.dims = dims;
+            let (vertical_epsg, vertical_name) = reader.vertical_crs();
+            self.crs.vertical_epsg = vertical_epsg;
+            self.crs.vertical_name = vertical_name;
+            self.header = made_up_header(&self.dims, self.header.point_count, Some(self.header_bounds()), &self.crs.horizontal, None);
+            self.adopted = true;
+        }
+        Ok(reader)
+    }
+
+    /// The VPC's bounds, from its header.
+    fn header_bounds(&self) -> [f64; 6] {
+        [self.header.min[0], self.header.min[1], self.header.min[2], self.header.max[0], self.header.max[1], self.header.max[2]]
+    }
+}
+
+impl FormatReader for VpcReader {
+    fn header(&self) -> &LasHeader {
+        &self.header
+    }
+
+    fn crs(&self) -> &LasCrs {
+        &self.crs
+    }
+
+    fn dimensions(&self) -> Vec<(String, ValueType)> {
+        self.dims.clone()
+    }
+
+    fn format_name(&self) -> &'static str {
+        "VPC"
+    }
+
+    fn start(&mut self, options: &PointReadOptions, chunk: usize) -> Result<()> {
+        let mut next = 0;
+        while next < self.tiles.len() && !tile_meets(&self.tiles[next].bbox, &options.filter) {
+            next += 1;
+        }
+        self.cursor = if next < self.tiles.len() {
+            let mut tile_options = options.clone();
+            tile_options.max_points = None;
+            let href = self.tiles[next].href.clone();
+            let mut reader = self.open_tile(&href)?;
+            reader.start_chunks(&tile_options, chunk)?;
+            Some(VpcCursor {
+                reader,
+                next: next + 1,
+                options: tile_options,
+                stride: stride_for(self.header.point_count, options.max_points),
+                chunk,
+                done: 0,
+            })
+        } else {
+            None
+        };
+        Ok(())
+    }
+
+    fn next_chunk(&mut self) -> Result<Option<Vec<Dimension>>> {
+        let Some(mut cursor) = self.cursor.take() else { return Ok(None) };
+        loop {
+            if let Some(cloud) = cursor.reader.next_chunk()? {
+                let out = apply_options(cloud.dimensions, &PointFilter::default(), cursor.stride, cursor.done);
+                cursor.done += out.len() as u64;
+                self.cursor = Some(cursor);
+                return Ok(Some(out));
+            }
+            if cursor.next >= self.tiles.len() {
+                return Ok(None);
+            }
+            let href = self.tiles[cursor.next].href.clone();
+            let mut reader = self.open_tile(&href)?;
+            reader.start_chunks(&cursor.options, cursor.chunk)?;
+            cursor.reader = reader;
+            cursor.next += 1;
+        }
+    }
+}
+
+/// The VPC's horizontal CRS: the first item's `proj:projjson`, else its `proj:wkt2`.
+fn crs_of(properties: &Value, shown: &str) -> Result<SpatialRef> {
+    if let Some(projjson) = properties["proj:projjson"].as_str()
+        && let Ok(crs) = SpatialRef::from_projjson(projjson)
+        && !crs.is_unknown()
+    {
+        return Ok(crs);
+    }
+    if let Some(wkt) = properties["proj:wkt2"].as_str() {
+        let crs = SpatialRef::from_wkt(wkt);
+        if !crs.is_unknown() {
+            return Ok(crs);
+        }
+    }
+    Err(Error::Crs(format!("{shown}: the VPC's CRS is not readable (proj:projjson or proj:wkt2)")))
+}
+
+/// The first item's `pc:schemas` under terrio's names and types. An unknown kind or size is
+/// skipped: the first tile's own dimensions replace them when the points are read.
+fn schemas_of(properties: &Value, shown: &str) -> Result<Vec<(String, ValueType)>> {
+    let schemas = properties["pc:schemas"].as_array().ok_or_else(|| {
+        Error::InvalidData(format!("{shown}: the first item has no pc:schemas, which a VPC needs to describe its points"))
+    })?;
+    let mut dims = Vec::with_capacity(schemas.len());
+    for schema in schemas {
+        let name = names::from_pdal(schema["name"].as_str().unwrap_or_default());
+        let size = schema["size"].as_u64().unwrap_or(0) as usize;
+        if let Some(t) = value_type_of(schema["type"].as_str().unwrap_or_default(), size) {
+            dims.push((name, t));
+        }
+    }
+    if dims.is_empty() {
+        return Err(Error::InvalidData(format!("{shown}: the first item's pc:schemas hold no readable dimension")));
+    }
+    Ok(dims)
+}
+
+/// The box of a tile's points in the tiles' CRS: `proj:bbox` when present, else the box of its
+/// `proj:geometry` polygon.
+fn bbox_of(feature: &Value, shown: &str, index: usize) -> Result<[f64; 6]> {
+    if let Some(b) = feature["properties"]["proj:bbox"].as_array()
+        && b.len() == 6
+        && let (Some(x0), Some(y0), Some(z0), Some(x1), Some(y1), Some(z1)) =
+            (b[0].as_f64(), b[1].as_f64(), b[2].as_f64(), b[3].as_f64(), b[4].as_f64(), b[5].as_f64())
+    {
+        return Ok([x0, y0, z0, x1, y1, z1]);
+    }
+    if let Some(ring) = feature["properties"]["proj:geometry"]["coordinates"].get(0).and_then(Value::as_array) {
+        let mut bbox = [f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        for p in ring {
+            let (Some(x), Some(y)) = (p.get(0).and_then(Value::as_f64), p.get(1).and_then(Value::as_f64)) else { continue };
+            let z = p.get(2).and_then(Value::as_f64).unwrap_or(0.0);
+            bbox = [bbox[0].min(x), bbox[1].min(y), bbox[2].min(z), bbox[3].max(x), bbox[4].max(y), bbox[5].max(z)];
+        }
+        if bbox[0].is_finite() {
+            return Ok(bbox);
+        }
+    }
+    Err(Error::InvalidData(format!("{shown}: item {index} has no proj:bbox nor proj:geometry")))
+}
+
+/// The `ValueType` a `pc:schemas` entry of this kind and byte size denotes.
+fn value_type_of(kind: &str, size: usize) -> Option<ValueType> {
+    match (kind, size) {
+        ("unsigned", 1) => Some(ValueType::U8),
+        ("unsigned", 2) => Some(ValueType::U16),
+        ("unsigned", 4) => Some(ValueType::U32),
+        ("unsigned", 8) => Some(ValueType::U64),
+        ("signed", 1) => Some(ValueType::I8),
+        ("signed", 2) => Some(ValueType::I16),
+        ("signed", 4) => Some(ValueType::I32),
+        ("signed", 8) => Some(ValueType::I64),
+        ("floating", 4) => Some(ValueType::F32),
+        ("floating", 8) => Some(ValueType::F64),
+        _ => None,
+    }
+}
+
+/// Whether a tile's box meets a filter's bounds and z range, in the tiles' CRS.
+fn tile_meets(bbox: &[f64; 6], filter: &PointFilter) -> bool {
+    if let Some([x0, y0, x1, y1]) = filter.bounds
+        && (bbox[0] > x1 || bbox[3] < x0 || bbox[1] > y1 || bbox[4] < y0)
+    {
+        return false;
+    }
+    if let Some((z0, z1)) = filter.z_range
+        && (bbox[2] > z1 || bbox[5] < z0)
+    {
+        return false;
+    }
+    true
+}
+
+/// Where a tile's `href` points: an `ept://` path, URL, object or absolute path as it is; a
+/// relative path against the folder of the VPC itself, as `build_vpc` links local tiles.
+fn resolve_href(vpc: &Location, href: &str) -> String {
+    if href.starts_with("ept://") || Path::new(href).is_absolute() || !matches!(Location::parse(href), Location::Local(_)) {
+        return href.to_string();
+    }
+    match vpc {
+        Location::Local(path) => path.parent().unwrap_or(Path::new("")).join(href).to_string_lossy().into_owned(),
+        Location::Url(url) => join_url(url, href),
+        Location::S3 { bucket, key } => {
+            let joined = join_key(key, href);
+            format!("s3://{bucket}/{joined}")
+        }
+        _ => href.to_string(),
+    }
+}
+
+/// `href` (a relative path) against the folder of the URL `base` (its directory, the part before
+/// the last `/`, its query string kept).
+fn join_url(base: &str, href: &str) -> String {
+    let (base, query) = base.split_once('?').map_or((base, ""), |(b, q)| (b, q));
+    let mut parts: Vec<&str> = base.split('/').collect();
+    parts.pop();
+    for segment in href.split('/') {
+        match segment {
+            "." | "" => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    let mut joined = parts.join("/");
+    if !query.is_empty() {
+        joined.push('?');
+        joined.push_str(query);
+    }
+    joined
+}
+
+/// `href` (a relative path) against the folder of the object key `key`.
+fn join_key(key: &str, href: &str) -> String {
+    let mut parts: Vec<&str> = key.split('/').collect();
+    parts.pop();
+    for segment in href.split('/') {
+        match segment {
+            "." | "" => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    parts.join("/")
 }
 
 #[cfg(test)]

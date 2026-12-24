@@ -22,7 +22,7 @@ pub struct Args {
 /// The input and output of a filter.
 #[derive(clap::Args)]
 struct Io {
-    /// The point cloud (LAS, LAZ, COPC, EPT, PLY or E57; a path, URL or `s3://` object).
+    /// The point cloud (LAS, LAZ, COPC, EPT, PLY, E57 or a `.vpc`; a path, URL or `s3://` object).
     input: String,
     /// The output: LAS, LAZ, COPC, PLY, E57 or EPT (`ept.json`), by its extension.
     output: String,

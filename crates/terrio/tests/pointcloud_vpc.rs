@@ -158,6 +158,104 @@ fn vpc_preserves_custom_extra_dimension_names_and_scales() {
     assert_eq!(find("unit_scaled"), Some(json!({ "name": "unit_scaled", "type": "unsigned", "size": 2 })));
 }
 
+/// A copy of `cloud` with its x and y moved by `dx` and `dy`.
+fn shifted(cloud: &PointCloud, dx: f64, dy: f64) -> PointCloud {
+    let mut c = cloud.clone();
+    if let Values::F64(xs) = &mut c.dim_mut("x").unwrap().values {
+        for x in xs {
+            *x += dx;
+        }
+    }
+    if let Values::F64(ys) = &mut c.dim_mut("y").unwrap().values {
+        for y in ys {
+            *y += dy;
+        }
+    }
+    c
+}
+
+#[test]
+fn vpc_reads_every_tile_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = write(&common::cloud(100, 1), &dir.path().join("a.laz"));
+    let b = write(&common::cloud(50, 2), &dir.path().join("b.las"));
+    let vpc = dir.path().join("index.vpc").to_str().unwrap().to_string();
+    pointcloud::build_vpc(&[a.clone(), b.clone()], &vpc).unwrap();
+
+    assert!(pointcloud::is_point_cloud_path(&vpc));
+    let mut reader = pointcloud::open_points(&vpc).unwrap();
+    assert_eq!(reader.format_name(), "VPC");
+    let a_header = pointcloud::open_points(&a).unwrap().header().clone();
+    let b_header = pointcloud::open_points(&b).unwrap().header().clone();
+    let h = reader.header();
+    assert_eq!(h.point_count, 150);
+    let min = [a_header.min[0].min(b_header.min[0]), a_header.min[1].min(b_header.min[1]), a_header.min[2].min(b_header.min[2])];
+    let max = [a_header.max[0].max(b_header.max[0]), a_header.max[1].max(b_header.max[1]), a_header.max[2].max(b_header.max[2])];
+    assert_eq!(h.min, min);
+    assert_eq!(h.max, max);
+    assert_eq!(reader.crs().epsg, Some(32617));
+
+    let whole = reader.read(&Default::default()).unwrap();
+    let a_cloud = pointcloud::read_points(&a, &Default::default()).unwrap();
+    let b_cloud = pointcloud::read_points(&b, &Default::default()).unwrap();
+    assert_eq!(whole.len(), 150);
+    // The whole has the first tile's dimensions (names and types).
+    assert_eq!(whole.dimension_names(), a_cloud.dimension_names());
+    let kinds = |c: &PointCloud| c.dimensions.iter().map(|d| std::mem::discriminant(&d.values)).collect::<Vec<_>>();
+    assert_eq!(kinds(&whole), kinds(&a_cloud));
+    let x = whole.coords("x").unwrap();
+    assert_eq!(&x[..100], a_cloud.coords("x").unwrap());
+    assert_eq!(&x[100..], b_cloud.coords("x").unwrap());
+}
+
+#[test]
+fn vpc_read_opens_only_the_tiles_the_bounds_meet() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = write(&shifted(&common::cloud(100, 1), 0.0, 0.0), &dir.path().join("a.laz"));
+    let b = write(&shifted(&common::cloud(50, 2), 10_000.0, 0.0), &dir.path().join("b.las"));
+    let vpc = dir.path().join("index.vpc").to_str().unwrap().to_string();
+    pointcloud::build_vpc(&[a.clone(), b.clone()], &vpc).unwrap();
+
+    let b_cloud = pointcloud::read_points(&b, &Default::default()).unwrap();
+    let bx = b_cloud.coords("x").unwrap();
+    let by = b_cloud.coords("y").unwrap();
+    let (x0, x1) = (bx.iter().copied().fold(f64::INFINITY, f64::min), bx.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+    let (y0, y1) = (by.iter().copied().fold(f64::INFINITY, f64::min), by.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+    let options = pointcloud::PointReadOptions {
+        filter: pointcloud::PointFilter { bounds: Some([x0 - 1.0, y0 - 1.0, x1 + 1.0, y1 + 1.0]), ..Default::default() },
+        ..Default::default()
+    };
+    let mut reader = pointcloud::open_points(&vpc).unwrap();
+    let read = reader.read(&options).unwrap();
+    assert_eq!(read.len(), 50);
+    assert_eq!(read.coords("x").unwrap(), bx);
+    assert_eq!(read.coords("y").unwrap(), by);
+}
+
+#[test]
+fn vpc_read_refuses_tiles_with_different_dimensions() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = write(&common::cloud(10, 1), &dir.path().join("a.las"));
+    let mut extra = common::cloud(10, 2);
+    extra.dimensions.push(Dimension::new("temperature", Values::U16(vec![200; 10])));
+    let b = write(&extra, &dir.path().join("b.las"));
+    let vpc = dir.path().join("index.vpc").to_str().unwrap().to_string();
+    pointcloud::build_vpc(&[a, b], &vpc).unwrap();
+
+    let error = pointcloud::open_points(&vpc).unwrap().read(&Default::default()).unwrap_err().to_string();
+    assert!(error.contains("dimensions"), "{error}");
+}
+
+#[test]
+fn vpc_read_refuses_an_empty_feature_collection() {
+    let dir = tempfile::tempdir().unwrap();
+    let vpc = dir.path().join("index.vpc");
+    std::fs::write(&vpc, br#"{"type":"FeatureCollection","features":[]}"#).unwrap();
+
+    let error = pointcloud::open_points(vpc.to_str().unwrap()).unwrap_err().to_string();
+    assert!(error.contains("no"), "{error}");
+}
+
 #[cfg(unix)]
 #[test]
 fn vpc_resolves_symlinks_before_parent_components() {

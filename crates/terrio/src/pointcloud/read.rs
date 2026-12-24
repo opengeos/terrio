@@ -280,7 +280,7 @@ pub(super) fn check_las_allowed(name: &str) -> Result<()> {
 }
 
 /// The point cloud format of a path, by its name: `ept.json` (or an `ept://` path) is EPT,
-/// `.ply` PLY, `.e57` E57; others are read as LAS, LAZ or COPC.
+/// `.vpc` a virtual point cloud, `.ply` PLY, `.e57` E57; others are read as LAS, LAZ or COPC.
 fn format_of(path: &str) -> &'static str {
     if path.starts_with("ept://") {
         return "EPT";
@@ -289,6 +289,8 @@ fn format_of(path: &str) -> &'static str {
     let name = name.split(['?', '#']).next().unwrap_or_default();
     if name == "ept.json" {
         "EPT"
+    } else if name.ends_with(".vpc") {
+        "VPC"
     } else if name.ends_with(".ply") {
         "PLY"
     } else if name.ends_with(".e57") {
@@ -298,10 +300,12 @@ fn format_of(path: &str) -> &'static str {
     }
 }
 
-/// Opens a point cloud: a LAS, LAZ or COPC file, an EPT dataset (its `ept.json`), or a PLY or E57
-/// file; a path, URL, `s3://` object or zip archive member. Only the header (or metadata) is
-/// read. Remote COPC files and EPT datasets are read in place, with HTTP requests for the parts
-/// read; other remote files are downloaded first.
+/// Opens a point cloud: a LAS, LAZ or COPC file, an EPT dataset (its `ept.json`), a `.vpc`
+/// virtual point cloud, or a PLY or E57 file; a path, URL, `s3://` object or zip archive member.
+/// Only the header (or metadata) is read. Remote COPC files and EPT datasets are read in place,
+/// with HTTP requests for the parts read; other remote files are downloaded first. A VPC's tiles
+/// are opened only as their points are read, and only those whose footprint meets the requested
+/// bounds.
 pub fn open_points(path: &str) -> Result<PointCloudReader> {
     let location = crate::vfs::Location::parse(path);
     // A folder reaching File::open looks like a permission failure on Windows.
@@ -321,6 +325,7 @@ pub fn open_points(path: &str) -> Result<PointCloudReader> {
     let name = location.file_name();
     let inner: Box<dyn FormatReader> = match format_of(path) {
         "EPT" => Box::new(super::ept::EptReader::open(path)?),
+        "VPC" => Box::new(super::vpc::VpcReader::open(path)?),
         "PLY" => {
             check_driver("PLY", path)?;
             let (source, local) = Source::open_local(path)?;

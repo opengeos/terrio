@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 /// A point cloud summary.
 #[derive(Debug, Clone, Serialize)]
 pub struct PointCloudInfo {
-    /// `LAS`, `LAZ` or `COPC`.
+    /// `LAS`, `LAZ`, `COPC`, `EPT`, `PLY`, `E57` or `VPC`.
     pub driver: String,
     /// The LAS version, such as `1.4`.
     pub version: String,

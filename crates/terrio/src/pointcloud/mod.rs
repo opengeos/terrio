@@ -460,15 +460,20 @@ pub fn read_points(path: &str, options: &PointReadOptions) -> Result<PointCloud>
     open_points(path)?.read(options)
 }
 
-/// Whether a path names a point cloud, by its name: `.las`, `.laz` (and `.copc.laz`), `.ply`,
-/// `.e57`, an EPT dataset's `ept.json`, or an `ept://` path.
+/// Whether a path names a point cloud, by its name: `.las`, `.laz` (and `.copc.laz`), `.vpc`,
+/// `.ply`, `.e57`, an EPT dataset's `ept.json`, or an `ept://` path.
 pub fn is_point_cloud_path(path: &str) -> bool {
     if path.starts_with("ept://") {
         return true;
     }
     let name = crate::vfs::Location::parse(path).dataset_name().to_ascii_lowercase();
     let name = name.split(['?', '#']).next().unwrap_or_default();
-    name.ends_with(".las") || name.ends_with(".laz") || name.ends_with(".ply") || name.ends_with(".e57") || name == "ept.json"
+    name.ends_with(".las")
+        || name.ends_with(".laz")
+        || name.ends_with(".vpc")
+        || name.ends_with(".ply")
+        || name.ends_with(".e57")
+        || name == "ept.json"
 }
 
 /// How to convert a point cloud.
