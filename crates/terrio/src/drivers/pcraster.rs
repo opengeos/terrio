@@ -592,6 +592,35 @@ mod tests {
         assert_ne!(item("pcraster_prj_text"), Some("old"));
     }
 
+    /// A `.prj` text that is not WKT is kept in a copy, but not once a CRS is assigned or removed.
+    #[test]
+    fn an_assigned_crs_replaces_a_prj_text_that_is_not_wkt() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let cfg = RasterConfig { cols: 1, rows: 1, cell_size: 1.0, data_type: DataType::F32, ..Default::default() };
+        write(&Raster::from_data(cfg, vec![1.5]).unwrap(), &at("a.map")).unwrap();
+        std::fs::write(at("a.prj"), "Projection UTM").unwrap();
+        let utm = crate::crs::SpatialRef::from_epsg(32614).unwrap();
+        let unknown = crate::crs::SpatialRef::default();
+        // A GeoTIFF keeps the text among its items.
+        crate::write_raster_dataset(&crate::open_raster(&at("a.map")).unwrap(), &at("a.tif"), &Default::default()).unwrap();
+        for (source, name, assigned) in [
+            ("a.map", "copy", vec![]),
+            ("a.map", "cleared", vec![&unknown]),
+            ("a.map", "replaced", vec![&utm, &unknown]),
+            ("a.tif", "copy", vec![]),
+            ("a.tif", "cleared", vec![&unknown]),
+        ] {
+            let mut map = crate::open_raster_lazy(&at(source)).unwrap();
+            assigned.into_iter().for_each(|srs| map.assign_crs(srs));
+            let out = at(&format!("{source}_{name}.map"));
+            let ds = map.dataset().cloned().map_or_else(|| map.read(), Ok).unwrap();
+            crate::write_raster_dataset(&ds, &out, &Default::default()).unwrap();
+            let expected = (name == "copy").then_some("Projection UTM");
+            assert_eq!(read_prj_sidecar(&out).as_deref(), expected, "{source} {name}");
+        }
+    }
+
     /// The file is an Int32 map written by the PCRaster driver of GDAL 3.13.3 with
     /// `PCRASTER_VALUESCALE=VS_ORDINAL`.
     #[test]
