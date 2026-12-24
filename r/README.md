@@ -3,22 +3,37 @@
 Raster and vector I/O and core spatial operations for **R**, built on the
 pure-Rust [`terrio`](https://terrio.dev) engine with
 [`savvy`](https://github.com/yutannihilation/savvy). No GDAL, PROJ or GEOS
-installation is needed. Behaviour follows GDAL.
+installation is needed. Behavior follows GDAL.
 
 This package is experimental and its API may change before the first release.
 
 ## Features
 
-- Read and write rasters (`tr_raster()`, `tr_write()`), including Cloud Optimized
-  GeoTIFF, with lazy window reads (`tr_read_window()`) and overviews.
-- Read and write vectors (`tr_vector()`): GeoPackage, FlatGeobuf, GeoJSON,
-  Shapefile, GeoParquet and the other formats `terrio` supports by default.
+- Read and write rasters (`tr_raster()`, `tr_write()`, `tr_open_bytes()`,
+  `tr_to_bytes()`), including Cloud Optimized GeoTIFF validation
+  (`tr_validate_cog()`), lazy window reads (`tr_read_window()`), and overviews.
+- Read and write vectors (`tr_vector()`, `open_options`): GeoPackage,
+  FlatGeobuf, GeoJSON, Shapefile, GeoParquet, PMTiles, MBTiles, and lossless
+  64-bit integer attributes (`bit64::integer64`), plus pure-Rust vector
+  reprojection (`tr_to_crs()`).
+- Open and lazily slice or transpose multidimensional scientific datasets
+  (`tr_multidim()`, `tr_isel()`, `tr_slice()`) across Zarr v2/v3, GeoZarr,
+  NetCDF, and HDF5, and write numeric Zarr v2 snapshots (`tr_to_zarr_store()`).
+- Read remote HTTP(S) and cloud object storage (`s3://`, `gs://`, `az://`)
+  datasets lazily by byte range across COG, GeoParquet, FlatGeobuf, Zarr, and
+  PMTiles, with network statistics, `/vsicurl/` cache control, and prefix-scoped
+  HTTP options (`tr_network_stats()`, `tr_reset_network_stats()`,
+  `tr_clear_http_cache()`, `tr_set_path_specific_option()`).
 - Exchange vector layers via GeoArrow C Data Streams and Arrow IPC
-  (`tr_to_arrow()`, `tr_from_arrow()`).
-- Reproject (`tr_warp()`, `tr_transform_points()`), crop and mask
-  (`tr_clip()`), zonal statistics (`tr_zonal_stats()`) and terrain products
+  (`tr_to_arrow()`, `tr_from_arrow()`, `nanoarrow::as_nanoarrow_array_stream()`).
+- Reproject (`tr_warp()`, `tr_transform_points()`), clip and mask
+  (`tr_clip()`, with `snap = c("out", "in", "near")`), sample pixel values
+  (`tr_sample()`), generate contours and isobands (`tr_contour()`), rasterize
+  vectors (`tr_rasterize()`), interpolate nodata (`tr_interpolate_na()`),
+  compute zonal statistics (`tr_zonal_stats()`), and derive terrain products
   (`tr_dem()`).
-- Convert to and from `terra` and `sf` (`as_terra()`, `as_sf()`, `as_terrio()`).
+- Convert to and from `terra`, `sf`, `wk`, and `nanoarrow` (`as_terra()`,
+  `as_sf()`, `as_terrio()`, `wk::wk_handle()`).
 
 ## Installation
 
@@ -33,11 +48,27 @@ R CMD INSTALL r
 `install_github(subdir = "r")`, R-universe and CRAN packages are not available
 yet.
 
-The package builds the engine with `parquet`, `zarr`, `flatgeobuf`, `tiles`,
-`webp`, `crs-fallback` and `vector-ops`, keeping the build self-contained.
-Formats and codecs behind other optional features, such as LZMA, LERC,
-JPEG 2000, JPEG XL and AVIF compression, NetCDF/HDF5, GRIB, point clouds and
-remote (HTTP/S3) reads, give a "built without the ... feature" error. To include
+To build a standalone offline source tarball (with `crates/terrio`,
+`crates/terrio-crs`, and all Rust dependencies vendored into
+`src/rust/vendor.tar.xz`, plus generated `inst/AUTHORS` and `inst/COPYRIGHTS`),
+or to populate a standalone R package directory (for `R CMD check --as-cran` or
+`devtools::submit_cran()`), run:
+
+```sh
+Rscript r/tools/vendor.R --out-dir=dist
+# Optional: keep the staged standalone R package directory on disk
+Rscript r/tools/vendor.R --stage-dir=../terrio-r --out-dir=dist
+```
+
+The package builds the engine with `parquet`, `remote` (on native builds), `zarr`,
+`netcdf-hdf5`, `flatgeobuf`, `tiles`, `webp`, `crs-fallback` and `vector-ops`,
+keeping the build self-contained. Enabling `remote` also compiles the PROJ
+datum-grid transport, which stays off by default unless `TERRIO_NETWORK=ON` or
+`PROJ_NETWORK=ON` is set; saving a URL-backed object with `saveRDS()` keeps the
+source URL verbatim (including query-string credentials) for `readRDS()`.
+Formats and codecs behind other optional
+features, such as LZMA, LERC, JPEG 2000, JPEG XL and AVIF compression, GRIB, and
+point clouds, give a "built without the ... feature" error. To include
 some, name the engine's features in `SAVVY_FEATURES` when installing, for example
 `SAVVY_FEATURES=terrio/lzma,terrio/lerc R CMD INSTALL r`.
 
@@ -60,7 +91,7 @@ slope <- tr_dem(r_utm, "slope")
 
 zone <- tr_vector("POLYGON ((-99.5 18.5, -98.5 18.5, -98.5 19.5, -99.5 19.5, -99.5 18.5))",
                 crs = "EPSG:4326")
-tr_zonal_stats(zone, r_cog, stats = c("mean", "stddev", "min", "max", "quantile_50"), fractional = TRUE)
+as.data.frame(tr_zonal_stats(zone, r_cog, stats = c("mean", "stddev", "min", "max", "quantile_50"), fractional = TRUE))
 ```
 
 ## License

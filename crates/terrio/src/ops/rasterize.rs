@@ -28,6 +28,10 @@ use crate::vector::{Feature, FieldValue, Geometry, GeometryType, Layer};
 use crate::{Error, RasterDataset, Result};
 use std::collections::{HashSet, TryReserveError};
 
+const BURN_CHUNK_BYTES: usize = 16 << 20;
+const SHAPE_BATCH_FEATURES: usize = 4096;
+const SHAPE_BATCH_COORDS: usize = 262_144;
+
 /// How burned values combine with what is already in the raster.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MergeAlg {
@@ -55,6 +59,11 @@ impl Grid {
     /// The grid of an existing raster.
     pub fn like(r: &RasterDataset) -> Self {
         Self { geo_transform: r.geo_transform(), cols: r.raster.cols, rows: r.raster.rows, crs: r.crs() }
+    }
+
+    /// The grid of a lazily opened raster, read from its header without decoding pixels.
+    pub fn like_lazy(r: &crate::LazyRaster) -> Self {
+        Self { geo_transform: r.geo_transform(), cols: r.width(), rows: r.height(), crs: r.crs() }
     }
 }
 
@@ -93,6 +102,18 @@ pub struct RasterizeOptions {
     pub assign_srs: Option<SpatialRef>,
 }
 
+fn layer_extent_in_grid_crs(
+    layer: &Layer,
+    raw_extent: (f64, f64, f64, f64),
+    grid_crs: &SpatialRef,
+    assign_srs: Option<&SpatialRef>,
+) -> Result<(f64, f64, f64, f64)> {
+    match layer_transformer(layer, grid_crs, assign_srs)? {
+        Some((tr, _)) => tr.transform_bounds(raw_extent),
+        None => Ok(raw_extent),
+    }
+}
+
 /// Burns the layers' geometries into a new raster.
 ///
 /// The output grid comes from `options.grid`, or else from the extent (`-te`, or the layers'
@@ -100,8 +121,91 @@ pub struct RasterizeOptions {
 /// and the resolution or size. Its CRS is `assign_srs`, or the first layer's; geometries in
 /// another CRS than the grid's are reprojected, unless `assign_srs` is set.
 pub fn rasterize(layers: &[Layer], options: &RasterizeOptions) -> Result<RasterDataset> {
-    validate_values(layers, options)?;
-    rasterize_new(layers, options)
+    validate_options(layers.len(), options)?;
+    let first_crs = SpatialRef::from_layer(&layers[0]);
+    let grid_crs = options.assign_srs.clone().unwrap_or_else(|| first_crs.clone());
+    let grid = resolve_grid(options, || {
+        compute_grid_with(first_crs.clone(), options, || {
+            let mut combined: Option<(f64, f64, f64, f64)> = None;
+            for layer in layers {
+                if let Some(raw) = crate::vector::layer_extent(layer) {
+                    let e = layer_extent_in_grid_crs(layer, raw, &grid_crs, options.assign_srs.as_ref())?;
+                    combined = Some(match combined {
+                        None => e,
+                        Some(a) => (a.0.min(e.0), a.1.min(e.1), a.2.max(e.2), a.3.max(e.3)),
+                    });
+                }
+            }
+            combined.ok_or_else(|| Error::InvalidArgument("could not determine bounds: the layers have no geometries".into()))
+        })
+    })?;
+    let bands = options.burn_values.len().max(1);
+    let dtype = options.data_type.unwrap_or(DataType::F64);
+    validate_nodata(dtype, options.nodata)?;
+    let data = match dtype {
+        DataType::U8 => RasterData::U8(burn(layers, options, &grid, bands, dtype)?),
+        DataType::I8 => RasterData::I8(burn(layers, options, &grid, bands, dtype)?),
+        DataType::U16 => RasterData::U16(burn(layers, options, &grid, bands, dtype)?),
+        DataType::I16 => RasterData::I16(burn(layers, options, &grid, bands, dtype)?),
+        DataType::U32 => RasterData::U32(burn(layers, options, &grid, bands, dtype)?),
+        DataType::I32 => RasterData::I32(burn(layers, options, &grid, bands, dtype)?),
+        DataType::U64 => RasterData::U64(burn(layers, options, &grid, bands, dtype)?),
+        DataType::I64 => RasterData::I64(burn(layers, options, &grid, bands, dtype)?),
+        DataType::F32 => RasterData::F32(burn(layers, options, &grid, bands, dtype)?),
+        DataType::F64 => RasterData::F64(burn(layers, options, &grid, bands, dtype)?),
+    };
+    build_raster_dataset(&grid, bands, dtype, options.nodata, data)
+}
+
+/// Burns the streamed layers' geometries into a new raster without materializing whole vector
+/// layers in memory.
+///
+/// The grid, CRS, nodata and pixel output match [`rasterize`] when stored header/metadata bounds
+/// match the features. When the grid needs the layers' extent,
+/// [`crate::stream::FeatureReader::extent`] uses stored header/metadata bounds when available
+/// (matching GDAL's `OGRLayer::GetExtent`; set [`RasterizeOptions::extent`] if a file's stored
+/// bounds may be stale) and otherwise scans geometries in bounded chunks before burning.
+pub fn rasterize_stream(readers: &mut [crate::stream::FeatureReader], options: &RasterizeOptions) -> Result<RasterDataset> {
+    validate_options(readers.len(), options)?;
+    let first_crs = SpatialRef::from_layer(readers[0].layer());
+    let grid_crs = options.assign_srs.clone().unwrap_or_else(|| first_crs.clone());
+    let mut cached_extent: Option<(f64, f64, f64, f64)> = None;
+    let grid = resolve_grid(options, || {
+        compute_grid_with(first_crs.clone(), options, || {
+            if let Some(e) = cached_extent {
+                return Ok(e);
+            }
+            let mut combined: Option<(f64, f64, f64, f64)> = None;
+            for reader in readers.iter() {
+                if let Some(raw) = reader.extent(crate::stream::DEFAULT_CHUNK)? {
+                    let e = layer_extent_in_grid_crs(reader.layer(), raw, &grid_crs, options.assign_srs.as_ref())?;
+                    combined = Some(match combined {
+                        None => e,
+                        Some(a) => (a.0.min(e.0), a.1.min(e.1), a.2.max(e.2), a.3.max(e.3)),
+                    });
+                }
+            }
+            let e = combined.ok_or_else(|| Error::InvalidArgument("could not determine bounds: the layers have no geometries".into()))?;
+            cached_extent = Some(e);
+            Ok(e)
+        })
+    })?;
+    let bands = options.burn_values.len().max(1);
+    let dtype = options.data_type.unwrap_or(DataType::F64);
+    validate_nodata(dtype, options.nodata)?;
+    let data = match dtype {
+        DataType::U8 => RasterData::U8(burn_stream(readers, options, &grid, bands, dtype)?),
+        DataType::I8 => RasterData::I8(burn_stream(readers, options, &grid, bands, dtype)?),
+        DataType::U16 => RasterData::U16(burn_stream(readers, options, &grid, bands, dtype)?),
+        DataType::I16 => RasterData::I16(burn_stream(readers, options, &grid, bands, dtype)?),
+        DataType::U32 => RasterData::U32(burn_stream(readers, options, &grid, bands, dtype)?),
+        DataType::I32 => RasterData::I32(burn_stream(readers, options, &grid, bands, dtype)?),
+        DataType::U64 => RasterData::U64(burn_stream(readers, options, &grid, bands, dtype)?),
+        DataType::I64 => RasterData::I64(burn_stream(readers, options, &grid, bands, dtype)?),
+        DataType::F32 => RasterData::F32(burn_stream(readers, options, &grid, bands, dtype)?),
+        DataType::F64 => RasterData::F64(burn_stream(readers, options, &grid, bands, dtype)?),
+    };
+    build_raster_dataset(&grid, bands, dtype, options.nodata, data)
 }
 
 /// Burns geometries over a copy of an existing raster, retaining untouched samples exactly.
@@ -116,7 +220,76 @@ pub fn rasterize(layers: &[Layer], options: &RasterizeOptions) -> Result<RasterD
 /// the edited values. The background is never mutated. Only north-up, real-valued affine rasters are
 /// supported; grid, initialization, type, nodata and CRS overrides are refused.
 pub fn rasterize_on(background: &RasterDataset, layers: &[Layer], options: &RasterizeOptions) -> Result<RasterDataset> {
-    validate_values(layers, options)?;
+    let mut out = background.clone();
+    rasterize_in_place(&mut out, layers, options)?;
+    Ok(out)
+}
+
+/// Burns geometries in place into an existing raster, with the same rules as [`rasterize_on`].
+///
+/// If an error occurs after earlier features have been drawn, `target` retains those partial pixel
+/// edits with `STATISTICS_*` metadata cleared and `NBITS` updated.
+pub fn rasterize_in_place(target: &mut RasterDataset, layers: &[Layer], options: &RasterizeOptions) -> Result<()> {
+    validate_options(layers.len(), options)?;
+    let mut options = options.clone();
+    let (grid, bands, n, dtype) = validate_background_options(target, &mut options)?;
+    validate_layers(layers, &options, &grid.crs)?;
+    let res = crate::pixel::with_data!(&mut target.raster.data, samples => {
+        let mut bufs: Vec<_> = samples.chunks_exact_mut(n).collect();
+        debug_assert_eq!(bufs.len(), bands);
+        burn_into(layers, &options, &grid, dtype, &mut bufs)
+    });
+    finalize_edited_raster(target, n);
+    res
+}
+
+/// Burns streamed vector geometries over a copy of an existing raster, matching [`rasterize_on`].
+pub fn rasterize_stream_on(
+    background: &RasterDataset,
+    readers: &mut [crate::stream::FeatureReader],
+    options: &RasterizeOptions,
+) -> Result<RasterDataset> {
+    let mut out = background.clone();
+    rasterize_stream_in_place(&mut out, readers, options)?;
+    Ok(out)
+}
+
+/// Burns streamed vector geometries in place into an existing raster, matching [`rasterize_on`].
+///
+/// If an error occurs after earlier batches have been drawn, `target` retains those partial pixel
+/// edits with `STATISTICS_*` metadata cleared and `NBITS` updated.
+pub fn rasterize_stream_in_place(
+    target: &mut RasterDataset,
+    readers: &mut [crate::stream::FeatureReader],
+    options: &RasterizeOptions,
+) -> Result<()> {
+    validate_options(readers.len(), options)?;
+    let mut options = options.clone();
+    let (grid, bands, n, dtype) = validate_background_options(target, &mut options)?;
+    validate_readers(readers, &options, &grid.crs)?;
+    let res = crate::pixel::with_data!(&mut target.raster.data, samples => {
+        let mut bufs: Vec<_> = samples.chunks_exact_mut(n).collect();
+        debug_assert_eq!(bufs.len(), bands);
+        burn_stream_into(readers, &options, &grid, dtype, &mut bufs)
+    });
+    finalize_edited_raster(target, n);
+    res
+}
+
+fn validate_options(layer_count: usize, options: &RasterizeOptions) -> Result<()> {
+    if layer_count == 0 {
+        return Err(Error::InvalidArgument("no layer to rasterize".into()));
+    }
+    if options.attribute.is_some() && !options.burn_values.is_empty() {
+        return Err(Error::InvalidArgument("give burn values or an attribute, not both".into()));
+    }
+    if options.attribute.is_none() && options.burn_values.is_empty() {
+        return Err(Error::InvalidArgument("give a burn value or an attribute to burn".into()));
+    }
+    Ok(())
+}
+
+fn validate_background_options(background: &RasterDataset, options: &mut RasterizeOptions) -> Result<(Grid, usize, usize, DataType)> {
     if options.grid.is_some()
         || options.resolution.is_some()
         || options.size.is_some()
@@ -148,28 +321,21 @@ pub fn rasterize_on(background: &RasterDataset, layers: &[Layer], options: &Rast
     if grid.cols == 0 || grid.rows == 0 || bands == 0 {
         return Err(Error::InvalidArgument("background raster is empty".into()));
     }
-    let mut options = options.clone();
     if options.burn_values.len() == 1 {
         options.burn_values.resize(bands, options.burn_values[0]);
     } else if options.attribute.is_none() && options.burn_values.len() != bands {
         return Err(Error::InvalidArgument("give one burn value or one per background band".into()));
     }
-    let mut out = background.clone();
-    let dtype = background.raster.data_type;
-    let n = grid.cols * grid.rows;
-    crate::pixel::with_data!(&mut out.raster.data, samples => {
-        let mut bufs = if bands == 1 {
-            vec![std::mem::take(samples)]
-        } else {
-            samples.chunks_exact(n).map(<[_]>::to_vec).collect::<Vec<_>>()
-        };
-        burn_into(layers, &options, &grid, dtype, &mut bufs)?;
-        *samples = if bands == 1 { bufs.pop().unwrap_or_default() } else { bufs.concat() };
-    });
+    let n = crate::dataset::fallible::len(&[grid.cols, grid.rows], "the rasterized output")?;
+    Ok((grid, bands, n, background.raster.data_type))
+}
+
+fn finalize_edited_raster(out: &mut RasterDataset, n: usize) {
     out.raster.metadata.retain(|(key, _)| !key.starts_with("STATISTICS_"));
     for band in &mut out.band_metadata {
         band.items.retain(|(key, _)| !key.starts_with("STATISTICS_"));
     }
+    let dtype = out.raster.data_type;
     // A packed source's declared width may no longer hold the edited samples. The TIFF
     // writer uses one stored width for every band and trusts NBITS, so discard it for
     // the whole raster when any band would otherwise be clipped.
@@ -184,24 +350,10 @@ pub fn rasterize_on(background: &RasterDataset, layers: &[Layer], options: &Rast
     if packing_overflow {
         out.set_sample_bits(0);
     }
-    Ok(out)
 }
 
-fn validate_values(layers: &[Layer], options: &RasterizeOptions) -> Result<()> {
-    if layers.is_empty() {
-        return Err(Error::InvalidArgument("no layer to rasterize".into()));
-    }
-    if options.attribute.is_some() && !options.burn_values.is_empty() {
-        return Err(Error::InvalidArgument("give burn values or an attribute, not both".into()));
-    }
-    if options.attribute.is_none() && options.burn_values.is_empty() {
-        return Err(Error::InvalidArgument("give a burn value or an attribute to burn".into()));
-    }
-    Ok(())
-}
-
-fn rasterize_new(layers: &[Layer], options: &RasterizeOptions) -> Result<RasterDataset> {
-    let grid = match &options.grid {
+fn resolve_grid(options: &RasterizeOptions, compute: impl FnOnce() -> Result<Grid>) -> Result<Grid> {
+    match &options.grid {
         Some(g) => {
             if g.cols == 0 || g.rows == 0 {
                 return Err(Error::InvalidArgument("the output grid must have positive width and height".into()));
@@ -212,13 +364,14 @@ fn rasterize_new(layers: &[Layer], options: &RasterizeOptions) -> Result<RasterD
             if g.geo_transform[1] == 0.0 || g.geo_transform[5] == 0.0 {
                 return Err(Error::InvalidArgument("the output grid pixel size must be nonzero".into()));
             }
-            g.clone()
+            Ok(g.clone())
         }
-        None => compute_grid(layers, options)?,
-    };
-    let bands = options.burn_values.len().max(1);
-    let dtype = options.data_type.unwrap_or(DataType::F64);
-    if let Some(nodata) = options.nodata {
+        None => compute(),
+    }
+}
+
+fn validate_nodata(dtype: DataType, nodata: Option<f64>) -> Result<()> {
+    if let Some(nodata) = nodata {
         let invalid = match dtype {
             DataType::F32 => nodata.is_finite() && !(f32::MIN as f64..=f32::MAX as f64).contains(&nodata),
             DataType::F64 => false,
@@ -232,20 +385,11 @@ fn rasterize_new(layers: &[Layer], options: &RasterizeOptions) -> Result<RasterD
             return Err(Error::InvalidArgument(format!("nodata {nodata} is not representable in {}", super::data_type_name(dtype))));
         }
     }
-    let data = match dtype {
-        DataType::U8 => RasterData::U8(burn(layers, options, &grid, bands, dtype)?),
-        DataType::I8 => RasterData::I8(burn(layers, options, &grid, bands, dtype)?),
-        DataType::U16 => RasterData::U16(burn(layers, options, &grid, bands, dtype)?),
-        DataType::I16 => RasterData::I16(burn(layers, options, &grid, bands, dtype)?),
-        DataType::U32 => RasterData::U32(burn(layers, options, &grid, bands, dtype)?),
-        DataType::I32 => RasterData::I32(burn(layers, options, &grid, bands, dtype)?),
-        DataType::U64 => RasterData::U64(burn(layers, options, &grid, bands, dtype)?),
-        DataType::I64 => RasterData::I64(burn(layers, options, &grid, bands, dtype)?),
-        DataType::F32 => RasterData::F32(burn(layers, options, &grid, bands, dtype)?),
-        DataType::F64 => RasterData::F64(burn(layers, options, &grid, bands, dtype)?),
-    };
+    Ok(())
+}
+
+fn build_raster_dataset(grid: &Grid, bands: usize, dtype: DataType, nodata: Option<f64>, data: RasterData) -> Result<RasterDataset> {
     let [g0, g1, _, g3, _, g5] = grid.geo_transform;
-    let crs = &grid.crs;
     let cfg = RasterConfig {
         cols: grid.cols,
         rows: grid.rows,
@@ -254,9 +398,9 @@ fn rasterize_new(layers: &[Layer], options: &RasterizeOptions) -> Result<RasterD
         y_min: g3 + g5 * grid.rows as f64,
         cell_size: g1,
         cell_size_y: Some(-g5),
-        nodata: options.nodata.unwrap_or(0.0),
+        nodata: nodata.unwrap_or(0.0),
         data_type: dtype,
-        crs: crs.to_crs_info(),
+        crs: grid.crs.to_crs_info(),
         metadata: Vec::new(),
     };
     let raster = crate::pixel::raster_from_data(cfg, data)?;
@@ -270,24 +414,7 @@ fn validate_grid_dimensions(grid: &Grid) -> Result<()> {
     Ok(())
 }
 
-/// Burns the layers' geometries into band buffers of type `T` (the output data type `dtype`),
-/// band-major.
-fn burn<T: Pixel>(layers: &[Layer], options: &RasterizeOptions, grid: &Grid, bands: usize, dtype: DataType) -> Result<Vec<T>> {
-    validate_grid_dimensions(grid)?;
-    let n = crate::dataset::fallible::len(&[grid.cols, grid.rows], "the rasterized output")?;
-    crate::dataset::fallible::len(&[n, bands], "the rasterized output")?;
-    let mut bufs: Vec<Vec<T>> = (0..bands)
-        .map(|b| {
-            let init = options.init.get(b).or(options.init.last()).copied().or(options.nodata).unwrap_or(0.0);
-            crate::dataset::fallible::filled(n, T::from_f64(cast(init, dtype)), "the rasterized output")
-        })
-        .collect::<std::io::Result<Vec<_>>>()?;
-    burn_into(layers, options, grid, dtype, &mut bufs)?;
-    Ok(if bands == 1 { bufs.pop().unwrap_or_default() } else { bufs.concat() })
-}
-
-fn burn_into<T: Pixel>(layers: &[Layer], options: &RasterizeOptions, grid: &Grid, dtype: DataType, bufs: &mut [Vec<T>]) -> Result<()> {
-    let bands = bufs.len();
+fn inv_geo_transform(grid: &Grid) -> Result<[f64; 4]> {
     validate_grid_dimensions(grid)?;
     let [g0, g1, g2, g3, g4, g5] = grid.geo_transform;
     if g2 != 0.0 || g4 != 0.0 {
@@ -297,18 +424,159 @@ fn burn_into<T: Pixel>(layers: &[Layer], options: &RasterizeOptions, grid: &Grid
         return Err(Error::InvalidArgument("the output grid pixel size must be finite and nonzero".into()));
     }
     // As GDAL's `GDALInvGeoTransform`, for north-up grids.
-    let inv = [-g0 / g1, 1.0 / g1, -g3 / g5, 1.0 / g5];
-    // The shapes to burn, in order, with the index of their burn values.
+    Ok([-g0 / g1, 1.0 / g1, -g3 / g5, 1.0 / g5])
+}
+
+fn alloc_burn_buffers<T: Pixel>(options: &RasterizeOptions, grid: &Grid, bands: usize, dtype: DataType) -> Result<Vec<T>> {
+    if grid.cols == 0 || grid.rows == 0 {
+        return Err(Error::InvalidArgument("the output grid must have positive width and height".into()));
+    }
+    validate_grid_dimensions(grid)?;
+    let n = crate::dataset::fallible::len(&[grid.cols, grid.rows], "the rasterized output")?;
+    let total = crate::dataset::fallible::len(&[n, bands], "the rasterized output")?;
+    let init0 = options.init.first().copied().or(options.nodata).unwrap_or(0.0);
+    let mut samples = crate::dataset::fallible::filled(total, T::from_f64(cast(init0, dtype)), "the rasterized output")?;
+    for (b, band) in samples.chunks_exact_mut(n).enumerate().skip(1) {
+        let init = options.init.get(b).or(options.init.last()).copied().or(options.nodata).unwrap_or(0.0);
+        if init != init0 {
+            band.fill(T::from_f64(cast(init, dtype)));
+        }
+    }
+    Ok(samples)
+}
+
+/// Burns the layers' geometries into band buffers of type `T` (the output data type `dtype`),
+/// band-major.
+fn burn<T: Pixel>(layers: &[Layer], options: &RasterizeOptions, grid: &Grid, bands: usize, dtype: DataType) -> Result<Vec<T>> {
+    let n = crate::dataset::fallible::len(&[grid.cols, grid.rows], "the rasterized output")?;
+    let mut samples = alloc_burn_buffers(options, grid, bands, dtype)?;
+    let mut bufs: Vec<&mut [T]> = samples.chunks_exact_mut(n).collect();
+    burn_into(layers, options, grid, dtype, &mut bufs)?;
+    Ok(samples)
+}
+
+fn burn_stream<T: Pixel>(
+    readers: &mut [crate::stream::FeatureReader],
+    options: &RasterizeOptions,
+    grid: &Grid,
+    bands: usize,
+    dtype: DataType,
+) -> Result<Vec<T>> {
+    let n = crate::dataset::fallible::len(&[grid.cols, grid.rows], "the rasterized output")?;
+    let mut samples = alloc_burn_buffers(options, grid, bands, dtype)?;
+    let mut bufs: Vec<&mut [T]> = samples.chunks_exact_mut(n).collect();
+    burn_stream_into(readers, options, grid, dtype, &mut bufs)?;
+    Ok(samples)
+}
+
+fn layer_transformer(
+    layer: &Layer,
+    grid_crs: &SpatialRef,
+    assign_srs: Option<&SpatialRef>,
+) -> Result<Option<(crate::crs::Transformer, bool)>> {
+    if assign_srs.is_some() || !needs_reprojection(layer, grid_crs) {
+        return Ok(None);
+    }
+    let src = SpatialRef::from_layer(layer);
+    let cartesian = src.is_geocentric() || grid_crs.is_geocentric();
+    Ok(Some((crate::crs::Transformer::new(&src, grid_crs)?, cartesian)))
+}
+
+fn validate_layers(layers: &[Layer], options: &RasterizeOptions, grid_crs: &SpatialRef) -> Result<()> {
+    let parsed_where = options.where_clause.as_deref().map(Expression::parse).transpose()?;
+    for layer in layers {
+        if let Some(expr) = &parsed_where {
+            expr.bind(&layer.schema)?;
+        }
+        if let Some(a) = &options.attribute
+            && field_index(&layer.schema, a).is_none()
+        {
+            return Err(Error::InvalidArgument(format!("failed to find field {a} on layer {}", layer.name)));
+        }
+        layer_transformer(layer, grid_crs, options.assign_srs.as_ref())?;
+    }
+    Ok(())
+}
+
+fn validate_readers(readers: &[crate::stream::FeatureReader], options: &RasterizeOptions, grid_crs: &SpatialRef) -> Result<()> {
+    let parsed_where = options.where_clause.as_deref().map(Expression::parse).transpose()?;
+    for reader in readers {
+        let layer = reader.layer();
+        if let Some(expr) = &parsed_where {
+            expr.bind(&layer.schema)?;
+        }
+        if let Some(a) = &options.attribute
+            && field_index(&layer.schema, a).is_none()
+        {
+            return Err(Error::InvalidArgument(format!("failed to find field {a} on layer {}", layer.name)));
+        }
+        layer_transformer(layer, grid_crs, options.assign_srs.as_ref())?;
+    }
+    Ok(())
+}
+
+fn reproject_batch(layer_name: &str, items: &mut [(usize, Geometry)], t: &crate::crs::Transformer, cartesian: bool) -> Result<()> {
+    let len = crate::par::chunk_len(items.len(), 16);
+    let errors = std::sync::Mutex::new(Vec::new());
+    crate::par::chunks_mut(items, len, |_, chunk| {
+        for (feat_idx, g) in chunk {
+            if let Err(e) = crate::vector::map_coords(g, &mut |c| {
+                if cartesian {
+                    let (x, y, z) = t.transform_3d(c.x, c.y, c.z.unwrap_or(0.0))?;
+                    c.x = x;
+                    c.y = y;
+                    c.z = Some(z);
+                } else {
+                    let (x, y) = t.transform(c.x, c.y)?;
+                    c.x = x;
+                    c.y = y;
+                }
+                Ok(())
+            }) {
+                if let Ok(mut errors) = errors.lock() {
+                    errors.push((*feat_idx, e));
+                }
+                break;
+            }
+        }
+    });
+    t.flush_warnings();
+    if let Some((i, e)) = errors.into_inner().unwrap_or_default().into_iter().min_by_key(|(i, _)| *i) {
+        return Err(Error::Crs(format!("failed to reproject feature {i} of layer '{layer_name}': {e}")));
+    }
+    Ok(())
+}
+
+fn flush_shapes<T: Pixel>(
+    bufs: &mut [&mut [T]],
+    values: &mut Vec<Vec<f64>>,
+    shapes: &mut Vec<(usize, Shape)>,
+    batch_coords: &mut usize,
+    (cols, rows): (usize, usize),
+    dtype: DataType,
+    options: &RasterizeOptions,
+) {
+    if shapes.is_empty() {
+        values.clear();
+        *batch_coords = 0;
+        return;
+    }
+    draw_shapes(bufs, values, shapes, (cols, rows), dtype, options.merge, options.all_touched);
+    values.clear();
+    shapes.clear();
+    *batch_coords = 0;
+}
+
+fn burn_into<T: Pixel>(layers: &[Layer], options: &RasterizeOptions, grid: &Grid, dtype: DataType, bufs: &mut [&mut [T]]) -> Result<()> {
+    let bands = bufs.len();
+    let inv = inv_geo_transform(grid)?;
+    validate_layers(layers, options, &grid.crs)?;
     let mut values: Vec<Vec<f64>> = Vec::new();
     let mut shapes: Vec<(usize, Shape)> = Vec::new();
+    let mut batch_coords = 0usize;
+    let mut reproject_buf: Vec<(usize, Geometry, Vec<f64>)> = Vec::new();
     for layer in layers {
-        let reprojected;
-        let layer = if options.assign_srs.is_none() && needs_reprojection(layer, &grid.crs) {
-            reprojected = crate::vector::reproject_layer(layer, &grid.crs)?;
-            &reprojected
-        } else {
-            layer
-        };
+        let transformer = layer_transformer(layer, &grid.crs, options.assign_srs.as_ref())?;
         let filter = options.where_clause.as_deref().map(|w| Expression::parse(w)?.bind(&layer.schema)).transpose()?;
         let field = match &options.attribute {
             Some(a) => Some(
@@ -317,19 +585,164 @@ fn burn_into<T: Pixel>(layers: &[Layer], options: &RasterizeOptions, grid: &Grid
             ),
             None => None,
         };
-        for f in &layer.features {
-            let Some(g) = &f.geometry else { continue };
+        for (feat_idx, f) in layer.features.iter().enumerate() {
+            let Some(g) = f.geometry.as_ref().filter(|g| !g.is_empty()) else { continue };
             if filter.as_ref().is_some_and(|e| !e.matches(f)) {
                 continue;
             }
-            values.push(match field {
+            let val = match field {
                 Some(i) => vec![attribute_value(f, i); bands],
                 None => options.burn_values.clone(),
-            });
-            prepare_shape(g, options.merge, &inv, values.len() - 1, &mut shapes);
+            };
+            let coords = crate::vector::coord_count(g);
+            if let Some((t, cartesian)) = &transformer {
+                reproject_buf.push((feat_idx, g.clone(), val));
+                batch_coords += coords;
+                if reproject_buf.len() >= SHAPE_BATCH_FEATURES || batch_coords >= SHAPE_BATCH_COORDS {
+                    let mut geoms: Vec<(usize, Geometry)> = reproject_buf
+                        .iter_mut()
+                        .map(|(idx, g, _)| (*idx, std::mem::replace(g, Geometry::GeometryCollection(Vec::new()))))
+                        .collect();
+                    reproject_batch(&layer.name, &mut geoms, t, *cartesian)?;
+                    for ((_, g), (_, _, v)) in geoms.into_iter().zip(reproject_buf.drain(..)) {
+                        values.push(v);
+                        prepare_shape(&g, options.merge, &inv, values.len() - 1, &mut shapes);
+                    }
+                    flush_shapes(bufs, &mut values, &mut shapes, &mut batch_coords, (grid.cols, grid.rows), dtype, options);
+                }
+            } else {
+                values.push(val);
+                prepare_shape(g, options.merge, &inv, values.len() - 1, &mut shapes);
+                batch_coords += coords;
+                if values.len().max(shapes.len()) >= SHAPE_BATCH_FEATURES || batch_coords >= SHAPE_BATCH_COORDS {
+                    flush_shapes(bufs, &mut values, &mut shapes, &mut batch_coords, (grid.cols, grid.rows), dtype, options);
+                }
+            }
         }
+        if let Some((t, cartesian)) = &transformer {
+            if !reproject_buf.is_empty() {
+                let mut geoms: Vec<(usize, Geometry)> = reproject_buf
+                    .iter_mut()
+                    .map(|(idx, g, _)| (*idx, std::mem::replace(g, Geometry::GeometryCollection(Vec::new()))))
+                    .collect();
+                reproject_batch(&layer.name, &mut geoms, t, *cartesian)?;
+                for ((_, g), (_, _, v)) in geoms.into_iter().zip(reproject_buf.drain(..)) {
+                    values.push(v);
+                    prepare_shape(&g, options.merge, &inv, values.len() - 1, &mut shapes);
+                }
+            }
+            t.flush_warnings();
+        }
+        flush_shapes(bufs, &mut values, &mut shapes, &mut batch_coords, (grid.cols, grid.rows), dtype, options);
     }
-    draw_shapes(bufs, &values, &shapes, (grid.cols, grid.rows), dtype, options.merge, options.all_touched);
+    Ok(())
+}
+
+fn burn_stream_into<T: Pixel>(
+    readers: &mut [crate::stream::FeatureReader],
+    options: &RasterizeOptions,
+    grid: &Grid,
+    dtype: DataType,
+    bufs: &mut [&mut [T]],
+) -> Result<()> {
+    let bands = bufs.len();
+    let inv = inv_geo_transform(grid)?;
+    validate_readers(readers, options, &grid.crs)?;
+    let parsed_where = options.where_clause.as_deref().map(Expression::parse).transpose()?;
+    let mut values: Vec<Vec<f64>> = Vec::new();
+    let mut shapes: Vec<(usize, Shape)> = Vec::new();
+    let mut batch_coords = 0usize;
+    for reader in readers.iter_mut() {
+        reader.set_chunk_bytes(BURN_CHUNK_BYTES);
+        if let Some(expr) = &parsed_where {
+            reader.filter_attributes(expr)?;
+        }
+        let mut keep = Vec::new();
+        if let Some(a) = &options.attribute
+            && let Some(idx) = field_index(&reader.layer().schema, a)
+        {
+            keep.push(idx);
+        }
+        if let Some(expr) = &parsed_where {
+            for name in expr.fields() {
+                if let Some(idx) = field_index(&reader.layer().schema, name) {
+                    keep.push(idx);
+                }
+            }
+        }
+        keep.sort_unstable();
+        keep.dedup();
+        let _ = reader.narrow(&keep)?;
+
+        let transformer = layer_transformer(reader.layer(), &grid.crs, options.assign_srs.as_ref())?;
+        let layer_name = reader.layer().name.clone();
+        let filter = parsed_where.as_ref().map(|e| e.bind(&reader.layer().schema)).transpose()?;
+        let field = match &options.attribute {
+            Some(a) => Some(
+                field_index(&reader.layer().schema, a)
+                    .ok_or_else(|| Error::InvalidArgument(format!("failed to find field {a} on layer {layer_name}")))?,
+            ),
+            None => None,
+        };
+        let mut feat_idx = 0usize;
+        while let Some(mut chunk) = reader.read_chunk(crate::stream::DEFAULT_CHUNK)? {
+            if let Some((t, cartesian)) = &transformer {
+                let mut geoms: Vec<(usize, Geometry)> = Vec::new();
+                let mut vals: Vec<Vec<f64>> = Vec::new();
+                for f in &mut chunk.features {
+                    let idx = feat_idx;
+                    feat_idx += 1;
+                    if f.geometry.as_ref().is_none_or(Geometry::is_empty) || filter.as_ref().is_some_and(|e| !e.matches(f)) {
+                        continue;
+                    }
+                    let Some(g) = f.geometry.take() else { continue };
+                    vals.push(match field {
+                        Some(i) => vec![attribute_value(f, i); bands],
+                        None => options.burn_values.clone(),
+                    });
+                    batch_coords += crate::vector::coord_count(&g);
+                    geoms.push((idx, g));
+                    if geoms.len() >= SHAPE_BATCH_FEATURES || batch_coords >= SHAPE_BATCH_COORDS {
+                        reproject_batch(&layer_name, &mut geoms, t, *cartesian)?;
+                        for ((_, g), v) in geoms.drain(..).zip(vals.drain(..)) {
+                            values.push(v);
+                            prepare_shape(&g, options.merge, &inv, values.len() - 1, &mut shapes);
+                        }
+                        flush_shapes(bufs, &mut values, &mut shapes, &mut batch_coords, (grid.cols, grid.rows), dtype, options);
+                    }
+                }
+                if !geoms.is_empty() {
+                    reproject_batch(&layer_name, &mut geoms, t, *cartesian)?;
+                    for ((_, g), v) in geoms.into_iter().zip(vals) {
+                        values.push(v);
+                        prepare_shape(&g, options.merge, &inv, values.len() - 1, &mut shapes);
+                    }
+                    flush_shapes(bufs, &mut values, &mut shapes, &mut batch_coords, (grid.cols, grid.rows), dtype, options);
+                }
+            } else {
+                for f in &chunk.features {
+                    feat_idx += 1;
+                    let Some(g) = f.geometry.as_ref().filter(|g| !g.is_empty()) else { continue };
+                    if filter.as_ref().is_some_and(|e| !e.matches(f)) {
+                        continue;
+                    }
+                    values.push(match field {
+                        Some(i) => vec![attribute_value(f, i); bands],
+                        None => options.burn_values.clone(),
+                    });
+                    batch_coords += crate::vector::coord_count(g);
+                    prepare_shape(g, options.merge, &inv, values.len() - 1, &mut shapes);
+                    if values.len().max(shapes.len()) >= SHAPE_BATCH_FEATURES || batch_coords >= SHAPE_BATCH_COORDS {
+                        flush_shapes(bufs, &mut values, &mut shapes, &mut batch_coords, (grid.cols, grid.rows), dtype, options);
+                    }
+                }
+            }
+        }
+        if let Some((t, _)) = &transformer {
+            t.flush_warnings();
+        }
+        flush_shapes(bufs, &mut values, &mut shapes, &mut batch_coords, (grid.cols, grid.rows), dtype, options);
+    }
     Ok(())
 }
 
@@ -350,9 +763,10 @@ pub(crate) fn burn_geometries<'a>(
         values.push(vec![v]);
         prepare_shape(g, MergeAlg::default(), &inv, values.len() - 1, &mut shapes);
     }
-    let mut bufs = vec![vec![init; cols * rows]];
+    let mut raw = vec![init; cols * rows];
+    let mut bufs = vec![raw.as_mut_slice()];
     draw_shapes(&mut bufs, &values, &shapes, (cols, rows), DataType::F64, MergeAlg::default(), all_touched);
-    bufs.pop().unwrap_or_default()
+    raw
 }
 
 /// The pixels [`rasterize`] would burn for `geometry` alone, with any value, on a north-up
@@ -489,9 +903,9 @@ impl ScanlineSink for RunSink {
     }
 }
 
-/// Draws `shapes` with their `values` into `bufs`, a buffer a band.
+/// Draws `shapes` with their `values` into `bufs`, a slice per band.
 fn draw_shapes<T: Pixel>(
-    bufs: &mut [Vec<T>],
+    bufs: &mut [&mut [T]],
     values: &[Vec<f64>],
     shapes: &[(usize, Shape)],
     (cols, rows): (usize, usize),
@@ -540,17 +954,14 @@ pub(crate) fn attribute_value(f: &Feature, i: usize) -> f64 {
 }
 
 /// Computes the output grid as `gdal_rasterize` does.
-fn compute_grid(layers: &[Layer], o: &RasterizeOptions) -> Result<Grid> {
+fn compute_grid_with(
+    first_crs: SpatialRef,
+    o: &RasterizeOptions,
+    mut layers_extent: impl FnMut() -> Result<(f64, f64, f64, f64)>,
+) -> Result<Grid> {
     let crs = match &o.assign_srs {
         Some(s) => s.clone(),
-        None => SpatialRef::from_layer(&layers[0]),
-    };
-    let layers_extent = || -> Result<(f64, f64, f64, f64)> {
-        layers
-            .iter()
-            .filter_map(crate::vector::layer_extent)
-            .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))
-            .ok_or_else(|| Error::InvalidArgument("could not determine bounds: the layers have no geometries".into()))
+        None => first_crs,
     };
     let (mut nx, mut ny) = o.size.unwrap_or((0, 0));
     if (nx == 0) != (ny == 0) {
@@ -1861,5 +2272,269 @@ mod tests {
         let runs = burned_runs(&many, gt, (cols, rows), true).unwrap();
         assert_eq!(runs, one);
         assert!(!one.is_empty() && one.len() <= rows);
+    }
+
+    fn mixed_fixture_layer() -> Layer {
+        let ring = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            vec![Coord::xy(x0, y0), Coord::xy(x1, y0), Coord::xy(x1, y1), Coord::xy(x0, y1), Coord::xy(x0, y0)]
+        };
+        let mut l = Layer::new("mixed");
+        crate::crs::SpatialRef::from_epsg(4326).unwrap().apply_to_layer(&mut l);
+        l.schema.add_field(FieldDef::new("v", FieldType::Integer));
+        l.schema.add_field(FieldDef::new("tag", FieldType::Text));
+        l.features.push(Feature {
+            fid: 1,
+            geometry: Some(Geometry::polygon(ring(-2.0, -1.0, 3.0, 2.0), vec![ring(0.0, 0.0, 1.0, 1.0)])),
+            attributes: vec![FieldValue::Integer(5), FieldValue::Text("keep".into())],
+        });
+        l.features.push(Feature {
+            fid: 2,
+            geometry: Some(Geometry::line_string(vec![Coord::xy(-2.5, -1.5), Coord::xy(3.5, 2.5)])),
+            attributes: vec![FieldValue::Integer(3), FieldValue::Text("keep".into())],
+        });
+        l.features.push(Feature {
+            fid: 3,
+            geometry: Some(Geometry::multi_point(vec![Coord::xy(1.2, 0.8), Coord::xy(1.2, 0.8)])),
+            attributes: vec![FieldValue::Integer(2), FieldValue::Text("drop".into())],
+        });
+        l
+    }
+
+    #[test]
+    fn stream_matches_in_memory_across_formats_and_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = mixed_fixture_layer();
+        let mut paths = vec![dir.path().join("mixed.geojson")];
+        crate::write_vector(std::slice::from_ref(&l), paths[0].to_str().unwrap(), &Default::default()).unwrap();
+        #[cfg(feature = "sqlite")]
+        {
+            let p = dir.path().join("mixed.gpkg");
+            crate::write_vector(std::slice::from_ref(&l), p.to_str().unwrap(), &Default::default()).unwrap();
+            paths.push(p);
+        }
+        #[cfg(feature = "flatgeobuf")]
+        {
+            let p = dir.path().join("mixed.fgb");
+            crate::write_vector(std::slice::from_ref(&l), p.to_str().unwrap(), &Default::default()).unwrap();
+            paths.push(p);
+        }
+        #[cfg(feature = "parquet")]
+        {
+            let p = dir.path().join("mixed.parquet");
+            crate::write_vector(std::slice::from_ref(&l), p.to_str().unwrap(), &Default::default()).unwrap();
+            paths.push(p);
+        }
+        let shp_layer = {
+            // Shapefile cannot mix polygons, lines and points in one file; use polygons for .shp.
+            let mut poly = Layer::new("poly");
+            crate::crs::SpatialRef::from_epsg(4326).unwrap().apply_to_layer(&mut poly);
+            poly.geom_type = Some(GeometryType::Polygon);
+            poly.schema.add_field(FieldDef::new("v", FieldType::Integer));
+            poly.schema.add_field(FieldDef::new("tag", FieldType::Text));
+            poly.features.push(l.features[0].clone());
+            poly
+        };
+        let shp_path = dir.path().join("poly.shp");
+        crate::write_vector(&[shp_layer], shp_path.to_str().unwrap(), &Default::default()).unwrap();
+
+        let grid_3857 = Grid {
+            geo_transform: [-400_000.0, 20_000.0, 0.0, 400_000.0, 0.0, -20_000.0],
+            cols: 40,
+            rows: 40,
+            crs: SpatialRef::from_epsg(3857).unwrap(),
+        };
+        let cases = [
+            RasterizeOptions { burn_values: vec![1.0], resolution: Some((0.25, 0.25)), ..Default::default() },
+            RasterizeOptions { burn_values: vec![1.0], size: Some((24, 0)), all_touched: true, ..Default::default() },
+            RasterizeOptions {
+                attribute: Some("V".into()),
+                where_clause: Some("tag = 'keep'".into()),
+                extent: Some((-3.0, -2.0, 4.0, 3.0)),
+                size: Some((28, 20)),
+                merge: MergeAlg::Add,
+                all_touched: true,
+                data_type: Some(DataType::F32),
+                nodata: Some(-1.0),
+                ..Default::default()
+            },
+            RasterizeOptions {
+                burn_values: vec![4.0, 9.0],
+                grid: Some(grid_3857.clone()),
+                data_type: Some(DataType::I16),
+                ..Default::default()
+            },
+        ];
+
+        for path in &paths {
+            let s = path.to_str().unwrap();
+            let loaded = crate::open_vector(s, &Default::default()).unwrap();
+            for opts in &cases {
+                let expected = rasterize(&loaded.layers, opts).unwrap();
+                let mut readers = crate::stream::open_layers(s, &Default::default(), crate::stream::DEFAULT_CHUNK).unwrap();
+                let actual = rasterize_stream(&mut readers, opts).unwrap();
+                assert_eq!(actual.geo_transform(), expected.geo_transform(), "{s}");
+                assert_eq!(actual.raster.data.to_f64_vec(), expected.raster.data.to_f64_vec(), "{s}");
+            }
+            let bg = rasterize(
+                &loaded.layers,
+                &RasterizeOptions {
+                    burn_values: vec![10.0, 20.0],
+                    grid: Some(grid_3857.clone()),
+                    data_type: Some(DataType::F32),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let bg_opts = RasterizeOptions { attribute: Some("v".into()), merge: MergeAlg::Add, ..Default::default() };
+            let expected_bg = rasterize_on(&bg, &loaded.layers, &bg_opts).unwrap();
+            let mut readers = crate::stream::open_layers(s, &Default::default(), crate::stream::DEFAULT_CHUNK).unwrap();
+            let actual_bg = rasterize_stream_on(&bg, &mut readers, &bg_opts).unwrap();
+            assert_eq!(actual_bg.raster.data.to_f64_vec(), expected_bg.raster.data.to_f64_vec(), "bg {s}");
+        }
+
+        let shp_str = shp_path.to_str().unwrap();
+        let shp_loaded = crate::open_vector(shp_str, &Default::default()).unwrap();
+        for opts in &cases {
+            let expected = rasterize(&shp_loaded.layers, opts).unwrap();
+            let mut readers = crate::stream::open_layers(shp_str, &Default::default(), crate::stream::DEFAULT_CHUNK).unwrap();
+            let actual = rasterize_stream(&mut readers, opts).unwrap();
+            assert_eq!(actual.geo_transform(), expected.geo_transform(), "shp");
+            assert_eq!(actual.raster.data.to_f64_vec(), expected.raster.data.to_f64_vec(), "shp");
+        }
+    }
+
+    #[test]
+    fn stream_tiny_chunks_and_errors_match_whole_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = mixed_fixture_layer();
+        let path = dir.path().join("tiny.geojson");
+        crate::write_vector(std::slice::from_ref(&l), path.to_str().unwrap(), &Default::default()).unwrap();
+        let opts = RasterizeOptions {
+            attribute: Some("v".into()),
+            grid: Some(Grid {
+                geo_transform: [-400_000.0, 20_000.0, 0.0, 400_000.0, 0.0, -20_000.0],
+                cols: 40,
+                rows: 40,
+                crs: SpatialRef::from_epsg(3857).unwrap(),
+            }),
+            merge: MergeAlg::Add,
+            all_touched: true,
+            ..Default::default()
+        };
+        let expected = rasterize(std::slice::from_ref(&l), &opts).unwrap();
+        let mut readers = crate::stream::open_layers(path.to_str().unwrap(), &Default::default(), 1).unwrap();
+        readers[0].set_chunk_bytes(1);
+        let actual = rasterize_stream(&mut readers, &opts).unwrap();
+        assert_eq!(actual.raster.data.to_f64_vec(), expected.raster.data.to_f64_vec());
+
+        // `where_clause` evaluates cleanly alongside CRS reprojection and tiny chunks.
+        let where_opts = RasterizeOptions { where_clause: Some("tag = 'keep'".into()), ..opts.clone() };
+        let expected_w = rasterize(std::slice::from_ref(&l), &where_opts).unwrap();
+        let mut readers = crate::stream::open_layers(path.to_str().unwrap(), &Default::default(), 1).unwrap();
+        readers[0].set_chunk_bytes(1);
+        let actual_w = rasterize_stream(&mut readers, &where_opts).unwrap();
+        assert_eq!(actual_w.raster.data.to_f64_vec(), expected_w.raster.data.to_f64_vec());
+
+        // Missing field fails before mutating an in-place target.
+        let mut target = expected.clone();
+        let before = target.raster.data.to_f64_vec();
+        let mut readers = crate::stream::open_layers(path.to_str().unwrap(), &Default::default(), 1).unwrap();
+        let err = rasterize_stream_in_place(
+            &mut target,
+            &mut readers,
+            &RasterizeOptions { attribute: Some("missing".into()), ..Default::default() },
+        );
+        assert!(matches!(err, Err(Error::InvalidArgument(m)) if m.contains("failed to find field missing")));
+        assert_eq!(target.raster.data.to_f64_vec(), before);
+
+        // Empty layer without --te reports the same no-geometries error.
+        let empty = Layer::new("empty");
+        let empty_path = dir.path().join("empty.geojson");
+        crate::write_vector(&[empty], empty_path.to_str().unwrap(), &Default::default()).unwrap();
+        let mut readers = crate::stream::open_layers(empty_path.to_str().unwrap(), &Default::default(), 64).unwrap();
+        let err = rasterize_stream(
+            &mut readers,
+            &RasterizeOptions { burn_values: vec![1.0], resolution: Some((1.0, 1.0)), ..Default::default() },
+        );
+        assert!(matches!(err, Err(Error::InvalidArgument(m)) if m.contains("layers have no geometries")));
+
+        // Grid::like_lazy matches Grid::like without reading pixels.
+        let tif_path = dir.path().join("grid.tif");
+        crate::write_raster_dataset(&expected, tif_path.to_str().unwrap(), &Default::default()).unwrap();
+        let lazy = crate::open_raster_lazy(tif_path.to_str().unwrap()).unwrap();
+        assert_eq!(Grid::like_lazy(&lazy), Grid::like(&expected));
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn stream_uses_gpkg_stored_extent_and_allows_explicit_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut l = Layer::new("pts");
+        crate::crs::SpatialRef::from_epsg(4326).unwrap().apply_to_layer(&mut l);
+        l.features.push(Feature { fid: 1, geometry: Some(Geometry::point(1.25, 2.25)), attributes: vec![] });
+        l.features.push(Feature { fid: 2, geometry: Some(Geometry::point(3.25, 4.25)), attributes: vec![] });
+
+        let path = dir.path().join("wide_header.gpkg");
+        crate::write_vector(&[l], path.to_str().unwrap(), &Default::default()).unwrap();
+
+        // Widen `gpkg_contents` bounds in place to mirror a GeoPackage whose stored bounds are
+        // looser than its current features (e.g. after deletes): matching GDAL's
+        // `OGRGeoPackageTableLayer::IGetExtent`, `FeatureReader::extent` uses the stored bounds
+        // and explicit `options.extent` overrides them.
+        let mut bytes = std::fs::read(&path).unwrap();
+        let old: Vec<u8> = [1.25f64, 2.25, 3.25, 4.25].into_iter().flat_map(f64::to_be_bytes).collect();
+        let wide: Vec<u8> = [0.0f64, 0.0, 10.0, 10.0].into_iter().flat_map(f64::to_be_bytes).collect();
+        let pos = bytes.windows(old.len()).position(|w| w == old).expect("gpkg_contents bounds bytes");
+        bytes[pos..pos + wide.len()].copy_from_slice(&wide);
+        std::fs::write(&path, bytes).unwrap();
+
+        let mut readers = crate::stream::open_layers(path.to_str().unwrap(), &Default::default(), 64).unwrap();
+        assert_eq!(readers[0].extent(64).unwrap(), Some((0.0, 0.0, 10.0, 10.0)));
+        let from_header =
+            rasterize_stream(&mut readers, &RasterizeOptions { burn_values: vec![1.0], size: Some((10, 10)), ..Default::default() })
+                .unwrap();
+        assert_eq!(from_header.geo_transform(), [0.0, 1.0, 0.0, 10.0, 0.0, -1.0]);
+
+        let mut readers = crate::stream::open_layers(path.to_str().unwrap(), &Default::default(), 64).unwrap();
+        let explicit = rasterize_stream(
+            &mut readers,
+            &RasterizeOptions { burn_values: vec![1.0], size: Some((4, 4)), extent: Some((1.25, 2.25, 3.25, 4.25)), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(explicit.geo_transform(), [1.25, 0.5, 0.0, 4.25, 0.0, -0.5]);
+    }
+
+    #[test]
+    fn mixed_crs_layers_combine_bounds_in_output_crs() {
+        let ring = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            vec![Coord::xy(x0, y0), Coord::xy(x1, y0), Coord::xy(x1, y1), Coord::xy(x0, y1), Coord::xy(x0, y0)]
+        };
+        let mut merc = Layer::new("merc");
+        crate::crs::SpatialRef::from_epsg(3857).unwrap().apply_to_layer(&mut merc);
+        merc.features.push(Feature {
+            fid: 1,
+            geometry: Some(Geometry::polygon(ring(0.0, 0.0, 20_000.0, 20_000.0), vec![])),
+            attributes: vec![],
+        });
+
+        let mut wgs = Layer::new("wgs");
+        crate::crs::SpatialRef::from_epsg(4326).unwrap().apply_to_layer(&mut wgs);
+        // Roughly x in [111_319, 222_639] m, y in [111_325, 222_684] m in EPSG:3857.
+        wgs.features.push(Feature { fid: 1, geometry: Some(Geometry::polygon(ring(1.0, 1.0, 2.0, 2.0), vec![])), attributes: vec![] });
+
+        let out = rasterize(
+            &[merc, wgs],
+            &RasterizeOptions { burn_values: vec![1.0], resolution: Some((10_000.0, 10_000.0)), ..Default::default() },
+        )
+        .unwrap();
+        let gt = out.geo_transform();
+        let xmax = gt[0] + gt[1] * out.raster.cols as f64;
+        let ymax = gt[3];
+        assert!(xmax > 200_000.0, "expected EPSG:3857 xmax to cover reprojected EPSG:4326 layer, got {xmax}");
+        assert!(ymax > 200_000.0, "expected EPSG:3857 ymax to cover reprojected EPSG:4326 layer, got {ymax}");
+        // Verify pixels from the second (reprojected) layer were actually burned.
+        let col = ((150_000.0 - gt[0]) / gt[1]) as isize;
+        let row = ((gt[3] - 150_000.0) / -gt[5]) as isize;
+        assert_eq!(out.raster.get(0, row, col), 1.0);
     }
 }

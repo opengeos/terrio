@@ -467,7 +467,7 @@ Used by:
 
 Used by:
 
-- [zune-core 0.5.4](https://github.com/etemesi254/zune-image)
+- [zune-core 0.5.5](https://github.com/etemesi254/zune-image)
 - [zune-jpeg 0.5.15](https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg)
 
 ```text
@@ -1828,9 +1828,9 @@ SOFTWARE.
 Used by:
 
 - [zrip-core 0.14.7](https://github.com/paddor/zrip)
-- [zrip-decode 0.8.25](https://github.com/paddor/zrip)
+- [zrip-decode 0.8.27](https://github.com/paddor/zrip)
 - [zrip-encode 0.10.11](https://github.com/paddor/zrip)
-- [zrip 0.8.35](https://github.com/paddor/zrip)
+- [zrip 0.8.37](https://github.com/paddor/zrip)
 
 ```text
 MIT License

@@ -298,7 +298,7 @@ fn tiff_infers_cog_layout(py: Python<'_>, path: &str) -> PyResult<bool> {
 }
 
 /// The GDAL release whose behavior terrio reproduces where releases differ, for the calling
-/// thread: the `TERRIO_GDAL_COMPAT` option (`Env` scopes, then the environment), else 3.12.
+/// thread: the `TERRIO_GDAL_COMPAT` option (`Env` scopes, then the environment), else 3.13.
 ///
 /// Returns:
 ///     str: `"3.12"` or `"3.13"`.
@@ -382,7 +382,7 @@ fn crs_to_projjson(crs: &str) -> PyResult<String> {
     SpatialRef::parse_literal(crs).and_then(|s| s.to_projjson()).py()
 }
 
-/// The PROJ string of a CRS as PROJ 9.9.0 writes it (`projinfo -o PROJ`, pyproj's
+/// The PROJ string of a CRS as PROJ 9.9.1 writes it (`projinfo -o PROJ`, pyproj's
 /// `CRS.to_proj4()`). Like PROJ's, it leaves out the datum transformation of an EPSG CRS, the
 /// angular unit of a geographic CRS and most axis orders: keep the code or WKT to keep the CRS.
 ///
@@ -416,7 +416,7 @@ fn crs_to_proj4_gdal(crs: &str) -> PyResult<Option<String>> {
 }
 
 /// The WKT 1 of a CRS without GDAL's ``EXTENSION["PROJ4", ...]``, for formats whose readers
-/// ignore it (a ``.prj`` file), as PROJ 9.9.0 exports ``WKT1_GDAL``. Web Mercator (EPSG:3857)
+/// ignore it (a ``.prj`` file), as PROJ 9.9.1 exports ``WKT1_GDAL``. Web Mercator (EPSG:3857)
 /// keeps GDAL's extension under its code.
 ///
 /// Returns:
@@ -522,7 +522,7 @@ fn suggested_grid(
 ///     dst_nodata: The output nodata values (or None): one per band, or one for every band.
 ///     kernel_version: The GDAL release whose resolution to reproduce, "3.12" (from Byte: an
 ///         Int8 source gives Int16) or "3.13" (from the source's type). By default the
-///         `TERRIO_GDAL_COMPAT` option's, else "3.12".
+///         `TERRIO_GDAL_COMPAT` option's, else "3.13".
 ///
 /// Returns:
 ///     tuple: GDAL's name of the type, and the source nodata values (None for every band when no

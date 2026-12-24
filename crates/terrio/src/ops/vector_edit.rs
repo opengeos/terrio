@@ -884,9 +884,11 @@ pub fn update(src: &[Layer], output: &str, o: &UpdateOptions) -> Result<UpdateCo
     Ok(counts)
 }
 
-/// Stages a replacement beside the original, then renames its files into place.
+/// Stages a replacement beside the original, then renames its files into place, each over the one of
+/// the same name (a shapefile's parts too), with its permissions. A link to a dataset of one file is
+/// kept, and its target replaced; those of a dataset of several files are replaced by the files, as
+/// their targets may be in different folders.
 /// Multi-file formats are not atomic across sidecars; an error can leave a partial replacement.
-/// each file renamed over the one of the same name (a shapefile's parts too).
 #[cfg(not(target_family = "wasm"))]
 fn replace_dataset(layers: &[Layer], path: &str, write: &crate::VectorWriteOptions) -> Result<()> {
     let p = std::path::Path::new(path);
@@ -902,9 +904,16 @@ fn replace_dataset(layers: &[Layer], path: &str, write: &crate::VectorWriteOptio
         crate::write_vector(layers, &target.to_string_lossy(), write)?;
         let staged: std::collections::HashSet<_> =
             std::fs::read_dir(tmp)?.map(|entry| entry.map(|entry| entry.file_name())).collect::<std::io::Result<_>>()?;
-        for e in std::fs::read_dir(tmp)? {
-            let e = e?;
-            std::fs::rename(e.path(), parent.join(e.file_name()))?;
+        if staged.len() == 1 && std::fs::symlink_metadata(p)?.is_symlink() {
+            return crate::vsi::write_local_atomic(p, |new| Ok(std::io::copy(&mut std::fs::File::open(&target)?, new).map(|_| ())?));
+        }
+        // A part that was not there gets the permissions of the main file.
+        let main = std::fs::metadata(p)?.permissions();
+        for name in &staged {
+            let (new, old) = (tmp.join(name), parent.join(name));
+            let permissions = std::fs::metadata(&old).map_or_else(|_| main.clone(), |m| m.permissions());
+            crate::vsi::keep_permissions(&std::fs::OpenOptions::new().write(true).open(&new)?, permissions)?;
+            std::fs::rename(new, old)?;
         }
         if write.driver.or_else(|| VectorDriver::for_extension(path)) == Some(VectorDriver::Shapefile) {
             // Old indexes/optional sidecars do not describe the new geometry and attributes.
@@ -940,6 +949,83 @@ mod tests {
 
     fn names(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// An update keeps each file's permissions. A link to a dataset of one file stays, and its target
+    /// is updated; the links of a dataset of several files are replaced by the new files, wherever
+    /// their targets are, which stay as they were. Nothing else is left in the folders.
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    #[test]
+    fn update_keeps_permissions_and_the_link_to_one_file() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let layer = |id: i64| {
+            let json = format!(
+                r#"{{"type":"FeatureCollection","features":[{{"type":"Feature","properties":{{"id":{id}}},"geometry":{{"type":"Point","coordinates":[1,2]}}}}]}}"#
+            );
+            [crate::drivers::vector::geojson::parse(json.as_bytes(), "layer").unwrap()]
+        };
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let names =
+            |d: &std::path::Path| std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name()).collect::<std::collections::BTreeSet<_>>();
+        let is_link = |p: &std::path::Path| std::fs::symlink_metadata(p).unwrap().is_symlink();
+        for (extension, one_file) in
+            [("geojson", true), ("fgb", true), ("csv", true), ("shp", false), ("tab", false), ("mif", false), ("gml", false)]
+        {
+            for linked in [false, true] {
+                let case = format!("{extension}, linked: {linked}");
+                let dir = tempfile::tempdir().unwrap();
+                let d = dir.path();
+                for folder in ["main", "parts", "links"] {
+                    std::fs::create_dir(d.join(folder)).unwrap();
+                }
+                let output = d.join("links/d").with_extension(extension);
+                crate::write_vector(&layer(1), output.to_str().unwrap(), &Default::default()).unwrap();
+                let files = names(&d.join("links"));
+                assert_eq!(files.len() == 1, one_file, "{case}: {files:?}");
+                for name in &files {
+                    let file = d.join("links").join(name);
+                    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+                    if linked {
+                        // The main file and the others are linked to two folders, under another name.
+                        let to = d
+                            .join(if file == output { "main" } else { "parts" })
+                            .join(name)
+                            .with_file_name(format!("x-{}", name.display()));
+                        std::fs::rename(&file, &to).unwrap();
+                        symlink(to, file).unwrap();
+                    }
+                }
+                let targets = || {
+                    ["main", "parts"]
+                        .iter()
+                        .flat_map(|f| std::fs::read_dir(d.join(f)).unwrap())
+                        .map(|e| std::fs::read(e.unwrap().path()).unwrap())
+                        .collect::<Vec<_>>()
+                };
+                let before = targets();
+                let o = UpdateOptions { key: vec!["id".into()], ..Default::default() };
+                // The folders the links of several files lead to are not written to: they may be read-only.
+                let folders = |mode| {
+                    for folder in ["main", "parts"] {
+                        std::fs::set_permissions(d.join(folder), std::fs::Permissions::from_mode(mode)).unwrap();
+                    }
+                };
+                folders(if one_file { 0o755 } else { 0o555 });
+                let counts = update(&layer(2), output.to_str().unwrap(), &o);
+                folders(0o755);
+                let counts = counts.unwrap();
+                assert_eq!(counts.appended, 1, "{case}");
+                let ds = crate::open_vector(output.to_str().unwrap(), &Default::default()).unwrap();
+                assert_eq!(ds.layers[0].features.len(), 2, "{case}");
+                assert_eq!(names(&d.join("links")), files, "{case}");
+                for name in &files {
+                    let file = d.join("links").join(name);
+                    assert_eq!((mode(&file), is_link(&file)), (0o600, linked && one_file), "{case}: {name:?}");
+                }
+                assert_eq!(targets() == before, !(linked && one_file), "{case}: the links' targets");
+                assert_eq!(names(&d.join("main")).len() + names(&d.join("parts")).len(), if linked { files.len() } else { 0 }, "{case}");
+            }
+        }
     }
 
     #[test]

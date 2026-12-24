@@ -1,0 +1,154 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+// SPDX-License-Identifier: MIT
+
+//! How `ili2gpkg` 5.3.1 maps a class hierarchy with its default strategy (`smart1`), deduced from
+//! its output: an abstract class has no table (`subClass`); a class with no base class, or with an
+//! abstract one, has a table of its own (`newClass`); a class with a concrete base class has none
+//! (`superClass`) and its attributes are columns of the table of the `newClass` above it. An abstract
+//! class that a role of an association points to has a table too, so the roles can refer to it: it is a
+//! `newClass` and the classes under it are `superClass`. A structure follows the same rules, and an attribute that has it as its
+//! type does not make it referenced.
+
+use super::{Result, unsupported};
+use crate::Error;
+use crate::drivers::vector::ili::Topic;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Kind {
+    New,
+    Super,
+    Sub,
+}
+
+impl Kind {
+    pub(super) fn setting(self) -> &'static str {
+        match self {
+            Kind::New => "newClass",
+            Kind::Super => "superClass",
+            Kind::Sub => "subClass",
+        }
+    }
+}
+
+/// The kind and the base class (an index of the classes of the topic) of each class of a topic.
+pub(super) struct Plan {
+    pub kinds: Vec<Kind>,
+    pub parents: Vec<Option<usize>>,
+}
+
+/// The classes whose attributes are columns of the table of the `newClass` at `root`: the abstract
+/// ones above it, nearest first, and those below it, in the order they are declared.
+pub(super) struct Group {
+    pub abstracts: Vec<usize>,
+    pub merged: Vec<usize>,
+}
+
+impl Plan {
+    /// `referenced[i]` tells whether a role of an association points to the class `i` of the topic.
+    pub(super) fn of(topic: &Topic, model: &str, referenced: &[bool]) -> Result<Plan> {
+        let classes = &topic.classes;
+        let mut parents = Vec::new();
+        for class in classes {
+            if class.extended || class.has_oid {
+                return Err(unsupported(format_args!("EXTENDED classes and OID AS ({})", class.name)));
+            }
+            let parent = match &class.extends {
+                None => None,
+                Some(base) => {
+                    // The class of the same topic, written plain or qualified.
+                    let name = [format!("{model}.{}.", topic.name), format!("{}.", topic.name)]
+                        .iter()
+                        .find_map(|p| base.strip_prefix(p.as_str()))
+                        .unwrap_or(base);
+                    let found = classes.iter().position(|c| c.name == name);
+                    let found = found.ok_or_else(|| unsupported(format_args!("a base class outside its topic ({base})")))?;
+                    if classes[found].is_structure != class.is_structure {
+                        let (of, kind) = if class.is_structure { ("structure", "class") } else { ("class", "structure") };
+                        return Err(Error::InvalidData(format!("INTERLIS model: the {of} {} extends the {kind} {base}", class.name)));
+                    }
+                    Some(found)
+                }
+            };
+            parents.push(parent);
+        }
+        // A cycle would make the walks below go on forever, and nothing else on this path refuses one.
+        if (0..classes.len()).any(|i| std::iter::successors(Some(i), |&c| parents[c]).take(classes.len() + 1).count() > classes.len()) {
+            return Err(unsupported("an inheritance cycle"));
+        }
+        // An attribute that repeats one of a base class has to say it extends it, which is not written yet.
+        for (i, class) in classes.iter().enumerate() {
+            let above = std::iter::successors(parents[i], |&c| parents[c]).flat_map(|c| &classes[c].attributes);
+            let repeated = above.map(|a| &a.name).find(|n| class.attributes.iter().any(|a| a.name == **n));
+            if let Some(name) = repeated {
+                return Err(unsupported(format_args!("an attribute that extends another ({}.{name})", class.name)));
+            }
+        }
+        let mut kinds = Vec::new();
+        for (i, class) in classes.iter().enumerate() {
+            let concrete_above = std::iter::successors(parents[i], |&p| parents[p]).any(|p| !classes[p].is_abstract);
+            kinds.push(match parents[i] {
+                // `ili2gpkg` writes a table without the columns of the classes above it when a concrete one is
+                // under an abstract one that extends a concrete one; this does not copy that.
+                _ if class.is_abstract && concrete_above => {
+                    return Err(unsupported(format_args!("an abstract class that extends a concrete one ({})", class.name)));
+                }
+                // Not compared with `ili2gpkg`: a class that gets a table under an abstract class that has one.
+                Some(p) if class.is_abstract && classes[p].is_abstract && referenced[p] => {
+                    return Err(unsupported(format_args!(
+                        "an abstract class under an abstract class that an association points to ({})",
+                        class.name
+                    )));
+                }
+                _ if class.is_abstract && referenced[i] => Kind::New,
+                _ if class.is_abstract => Kind::Sub,
+                None => Kind::New,
+                Some(p) if classes[p].is_abstract && !referenced[p] => Kind::New,
+                Some(_) => Kind::Super,
+            });
+        }
+        let plan = Plan { kinds, parents };
+        // `ili2c` refuses an abstract class that nothing concrete extends, in a topic that is not abstract.
+        for (i, class) in classes.iter().enumerate().filter(|(_, c)| c.is_abstract) {
+            if !(0..classes.len()).any(|j| !classes[j].is_abstract && plan.descends(j, i)) {
+                return Err(unsupported(format_args!("an abstract class that no concrete class extends ({})", class.name)));
+            }
+        }
+        Ok(plan)
+    }
+
+    /// The group of the table of the `newClass` at `root`.
+    pub(super) fn group(&self, root: usize) -> Group {
+        let abstracts =
+            std::iter::successors(self.parents[root], |&p| self.parents[p]).take_while(|&p| self.kinds[p] == Kind::Sub).collect();
+        let merged = (0..self.kinds.len()).filter(|&j| self.kinds[j] == Kind::Super && self.root_of(j) == root).collect();
+        Group { abstracts, merged }
+    }
+
+    /// The table that holds the objects of `class`, given the names of the tables of the classes of the topic.
+    pub(super) fn table_of(&self, class: usize, tables: &[String]) -> String {
+        tables[self.root_of(class)].clone()
+    }
+
+    fn root_of(&self, mut class: usize) -> usize {
+        while self.kinds[class] == Kind::Super {
+            class = self.parents[class].expect("a class that has a concrete base class");
+        }
+        class
+    }
+
+    /// The tables that hold the objects of `class`: its own, or those of the classes under it when it has none.
+    pub(super) fn tables_holding(&self, class: usize) -> Vec<usize> {
+        (0..self.kinds.len())
+            .filter(|&j| self.kinds[j] == Kind::New)
+            .filter(|&j| {
+                let group = self.group(j);
+                j == class || group.abstracts.contains(&class) || group.merged.contains(&class)
+            })
+            .collect()
+    }
+
+    /// Whether `class` is `ancestor` or has it above.
+    pub(super) fn descends(&self, class: usize, ancestor: usize) -> bool {
+        std::iter::successors(Some(class), |&c| self.parents[c]).any(|c| c == ancestor)
+    }
+}

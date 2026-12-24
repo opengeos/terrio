@@ -235,6 +235,10 @@ def vectors(tmp: Path, raster: terrio.Raster) -> None:
     reprojected = layer.to_crs("EPSG:4326")
     clipped_vector: terrio.Layer = terrio.clip_vector(layer, bbox=[0.0, 0.0, 2.0, 2.0])
     _ = clipped_vector.to_geojson()
+    clipped_raster: terrio.Raster = terrio.clip_raster(
+        raster, bbox=[500000.0, 4099880.0, 500090.0, 4100000.0]
+    )
+    _ = clipped_raster.width
     algebra: terrio.Layer = terrio.layer_algebra(layer, layer, "identity")
     _ = algebra.to_geojson()
 
@@ -563,6 +567,10 @@ def main() -> None:
             raster, max_distance=20, interpolation="nearest", smoothing_iterations=1
         )
         assert filled_dem.read(1).shape == raster.read(1).shape
+        interpolated: terrio.Raster = terrio.interpolate_na(
+            raster, method="linear", nan_missing=True
+        )
+        assert interpolated.read(1).shape == raster.read(1).shape
         vectors(tmp, raster)
         points(tmp)
         rio(tmp)

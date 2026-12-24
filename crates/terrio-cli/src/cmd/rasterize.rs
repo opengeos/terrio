@@ -73,22 +73,8 @@ pub struct Args {
 }
 
 pub fn run(a: Args) -> terrio::Result<()> {
-    let ds = super::quiet(|| terrio::open_vector(&a.input, &VectorOpenOptions { layers: a.layers.clone(), ..Default::default() }))?;
-    let layers = match &a.sql {
-        Some(sql) => {
-            terrio::ops::vector_filter::translate(&ds.layers, &VectorTranslateOptions { sql: Some(sql.clone()), ..Default::default() })?
-        }
-        None if a.layers.is_empty() && ds.layers.len() != 1 => {
-            return Err(terrio::Error::InvalidArgument(format!(
-                "the dataset has {} layers: choose with --layer or --sql ({})",
-                ds.layers.len(),
-                ds.layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>().join(", ")
-            )));
-        }
-        None => ds.layers,
-    };
     let grid = match &a.like {
-        Some(path) => Some(Grid::like(&super::quiet(|| terrio::open_raster(path))?)),
+        Some(path) => Some(Grid::like_lazy(&super::rasterout::open_lazy(path)?)),
         None => None,
     };
     let data_type = a.ot.as_deref().map(terrio::ops::parse_data_type).transpose()?;
@@ -108,9 +94,42 @@ pub fn run(a: Args) -> terrio::Result<()> {
         merge: if a.add { MergeAlg::Add } else { MergeAlg::Replace },
         assign_srs: a.a_srs.as_deref().map(SpatialRef::parse).transpose()?,
     };
-    let out = match &a.background {
-        Some(path) => terrio::ops::rasterize::rasterize_on(&super::quiet(|| terrio::open_raster(path))?, &layers, &options)?,
-        None => terrio::ops::rasterize::rasterize(&layers, &options)?,
+    let out = match &a.sql {
+        Some(sql) => {
+            let ds = super::quiet(|| terrio::open_vector(&a.input, &VectorOpenOptions { layers: a.layers.clone(), ..Default::default() }))?;
+            let layers = terrio::ops::vector_filter::translate(
+                &ds.layers,
+                &VectorTranslateOptions { sql: Some(sql.clone()), ..Default::default() },
+            )?;
+            drop(ds);
+            match &a.background {
+                Some(path) => {
+                    let mut out = super::quiet(|| terrio::open_raster(path))?;
+                    terrio::ops::rasterize::rasterize_in_place(&mut out, &layers, &options)?;
+                    out
+                }
+                None => terrio::ops::rasterize::rasterize(&layers, &options)?,
+            }
+        }
+        None => {
+            let open_opts = VectorOpenOptions { layers: a.layers.clone(), ..Default::default() };
+            let mut readers = super::quiet(|| terrio::stream::open_layers(&a.input, &open_opts, terrio::stream::DEFAULT_CHUNK))?;
+            if a.layers.is_empty() && readers.len() != 1 {
+                return Err(terrio::Error::InvalidArgument(format!(
+                    "the dataset has {} layers: choose with --layer or --sql ({})",
+                    readers.len(),
+                    readers.iter().map(|r| r.layer().name.as_str()).collect::<Vec<_>>().join(", ")
+                )));
+            }
+            match &a.background {
+                Some(path) => {
+                    let mut out = super::quiet(|| terrio::open_raster(path))?;
+                    terrio::ops::rasterize::rasterize_stream_in_place(&mut out, &mut readers, &options)?;
+                    out
+                }
+                None => terrio::ops::rasterize::rasterize_stream(&mut readers, &options)?,
+            }
+        }
     };
     a.out.write(&out, &a.output)
 }

@@ -1,4 +1,4 @@
-//! `SpatialRef::axis_order`, `body`, `is_earth` and `projection_params` against PROJ 9.9.0
+//! `SpatialRef::axis_order`, `body`, `is_earth` and `projection_params` against PROJ 9.9.1
 //! (pyproj 3.8.0, network off), frozen in `data/crs_accessors.tsv` by
 //! `scripts/gen_crs_accessors.py`: every 20th EPSG and ESRI code, the codes behind each rule, custom
 //! PROJ strings and WKT, compound references, every 20th IAU_2015 CRS and a CRS of every IAU_2015
@@ -123,8 +123,8 @@ fn accessors_match_proj() {
     let rows = parse(include_str!("data/crs_accessors.tsv"));
     let (read, failures) = compare(&rows);
     assert!(failures.is_empty(), "{} of {read} differ from PROJ:\n{}", failures.len(), failures.join("\n"));
-    // The codes terrio does not read are methods it does not compute without the wbprojection
-    // fallback (Aitoff, the other Eckerts...) and ESRI codes it does not have.
+    // The codes terrio does not read are methods it does not compute (Wagner VII, Spilhaus...) and
+    // ESRI codes it does not have.
     assert!(read * 100 >= rows.len() * 90, "terrio reads only {read} of {} rows", rows.len());
 }
 

@@ -55,7 +55,7 @@ fn interlis_import_types_the_columns_with_models_and_names_what_does_not_fit() {
 }
 
 #[test]
-fn interlis_import_writes_the_ili2gpkg_layout_and_refuses_an_epsg_code() {
+fn interlis_import_writes_the_ili2gpkg_layout_and_refuses_an_epsg_code_it_does_not_hold() {
     let directory = tempfile::tempdir().unwrap();
     let path = |name: &str| directory.path().join(name).to_str().unwrap().to_string();
     let model = "INTERLIS 2.3;\nMODEL M (en) AT \"u\" VERSION \"1\" =\n TOPIC T =\n /** Las cajas */\n !!@ ili2db.dispName=\"Caja\"\n CLASS C = Nota : TEXT*20; Calc (TRANSIENT) : TEXT := Nota; UNIQUE Nota; END C; END T;\nEND M.\n";
@@ -89,6 +89,7 @@ fn interlis_import_writes_the_ili2gpkg_layout_and_refuses_an_epsg_code() {
     assert!(!output.status.success() && !std::path::Path::new(&path("c.gpkg")).exists());
     assert!(String::from_utf8_lossy(&output.stderr).contains("several models"));
 
-    let output = run(&[&path("a.xtf"), &path("b.gpkg"), "--ili2db", "--epsg", "9377", "--models", &path("m.ili")]);
+    let output = run(&[&path("a.xtf"), &path("b.gpkg"), "--ili2db", "--epsg", "25832", "--models", &path("m.ili")]);
     assert!(!output.status.success() && !std::path::Path::new(&path("b.gpkg")).exists());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("EPSG/25832"));
 }

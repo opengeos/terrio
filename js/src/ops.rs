@@ -1220,28 +1220,11 @@ impl Default for FillNodataArgs {
 /// `smoothingIterations`. Without a mask, uses the source's mask or nodata.
 #[wasm_bindgen(js_name = fillNodata)]
 pub fn fill_nodata(src: JsValue, options: JsValue) -> Result<Dataset, JsError> {
-    use terrio::ops::fill_nodata::{FillNodataOptions, Interpolation, raster_mask};
+    use terrio::ops::fill_nodata::{FillNodataOptions, Interpolation};
     let (rest, taken) = split_options(&options, &["mask"])?;
     let a: FillNodataArgs = parse_options(&rest)?;
     let interpolation = Interpolation::parse(&a.interpolation).map_err(js_err)?;
-    let read = |r: &mut terrio::LazyRaster| -> Result<(RasterDataset, Option<Vec<u8>>), JsError> {
-        let window = terrio::Window::new(0, 0, r.width(), r.height());
-        let mask = if taken[0].is_none() { r.read_mask(window, None).map_err(js_err)? } else { None };
-        Ok((r.read().map_err(js_err)?, mask))
-    };
-    let (ds, default_mask) = if let Some(inner) = Dataset::lookup(&src) {
-        let mut inner = inner.borrow_mut();
-        match &mut *inner {
-            Inner::Raster(r) => read(r)?,
-            Inner::Vector(..) => return Err(invalid("expected a raster, got a vector dataset")),
-        }
-    } else if let Some((bytes, name)) = file_bytes(&src) {
-        read(&mut terrio::memory::open_raster_lazy_bytes(bytes, &name).map_err(js_err)?)?
-    } else {
-        return Err(invalid("expected a raster: a Dataset, a Uint8Array or { bytes, filename }"));
-    };
-    let mask = taken[0].as_ref().map(input_raster).transpose()?;
-    let bytes = mask.as_ref().map(|m| raster_mask(m, ds.raster.cols, ds.raster.rows)).transpose().map_err(js_err)?.or(default_mask);
+    let (ds, bytes) = raster_and_validity(&src, taken[0].as_ref())?;
     let o = FillNodataOptions {
         band: a.band,
         mask: bytes.as_deref(),
@@ -1250,6 +1233,71 @@ pub fn fill_nodata(src: JsValue, options: JsValue) -> Result<Dataset, JsError> {
         smoothing_iterations: a.smoothing_iterations,
     };
     Ok(Dataset::from_raster(terrio::ops::fill_nodata::fill_nodata(&ds, &o).map_err(js_err)?))
+}
+
+/// Reads a raster, and which of its pixels are valid (not zero): from band 1 of `mask`, or else from
+/// its own mask, if any.
+fn raster_and_validity(src: &JsValue, mask: Option<&JsValue>) -> Result<(RasterDataset, Option<Vec<u8>>), JsError> {
+    let read = |r: &mut terrio::LazyRaster| -> Result<(RasterDataset, Option<Vec<u8>>), JsError> {
+        let window = terrio::Window::new(0, 0, r.width(), r.height());
+        let own = if mask.is_none() { r.read_mask(window, None).map_err(js_err)? } else { None };
+        Ok((r.read().map_err(js_err)?, own))
+    };
+    let (ds, own) = if let Some(inner) = Dataset::lookup(src) {
+        let mut inner = inner.borrow_mut();
+        match &mut *inner {
+            Inner::Raster(r) => read(r)?,
+            Inner::Vector(..) => return Err(invalid("expected a raster, got a vector dataset")),
+        }
+    } else if let Some((bytes, name)) = file_bytes(src) {
+        read(&mut terrio::memory::open_raster_lazy_bytes(bytes, &name).map_err(js_err)?)?
+    } else {
+        return Err(invalid("expected a raster: a Dataset, a Uint8Array or { bytes, filename }"));
+    };
+    let mask = mask.map(input_raster).transpose()?;
+    let bytes = mask.as_ref().map(|m| terrio::ops::fill_nodata::raster_mask(m, ds.raster.cols, ds.raster.rows)).transpose();
+    Ok((ds, bytes.map_err(js_err)?.or(own)))
+}
+
+/// Options of [`interpolate_na`].
+#[cfg(feature = "vector-ops")]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+struct InterpolateNaArgs {
+    band: usize,
+    method: String,
+    nan_missing: bool,
+}
+
+#[cfg(feature = "vector-ops")]
+impl Default for InterpolateNaArgs {
+    fn default() -> Self {
+        Self { band: 1, method: "nearest".into(), nan_missing: false }
+    }
+}
+
+/// Fills the missing pixels of a band from all its valid ones, returning a single-band raster.
+/// Options: `band`, `mask` (a raster with zero at the pixels to fill), `method` (`nearest`, the
+/// default, `linear` or `cubic`; the last two return Float64, and leave nodata outside the convex
+/// hull of the valid pixels), `nanMissing` (also fill the NaN pixels, whatever the mask and the
+/// nodata value say). Without a mask, uses the source's mask or nodata.
+#[wasm_bindgen(js_name = interpolateNa)]
+pub fn interpolate_na(src: JsValue, options: JsValue) -> Result<Dataset, JsError> {
+    #[cfg(feature = "vector-ops")]
+    {
+        use terrio::ops::interpolate_na::{InterpolateNaMethod, InterpolateNaOptions};
+        let (rest, taken) = split_options(&options, &["mask"])?;
+        let a: InterpolateNaArgs = parse_options(&rest)?;
+        let method = InterpolateNaMethod::parse(&a.method).map_err(js_err)?;
+        let (ds, bytes) = raster_and_validity(&src, taken[0].as_ref())?;
+        let o = InterpolateNaOptions { band: a.band, mask: bytes.as_deref(), method, nan_missing: a.nan_missing };
+        Ok(Dataset::from_raster(terrio::ops::interpolate_na::interpolate_na(&ds, &o).map_err(js_err)?))
+    }
+    #[cfg(not(feature = "vector-ops"))]
+    {
+        let _ = (src, options);
+        Err(js_err(crate::not_built("vector-ops")))
+    }
 }
 
 /// Opens a lazy indexed raster mosaic from a vector index and named source rasters in memory.

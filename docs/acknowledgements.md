@@ -90,6 +90,9 @@ coordinates and point clouds with theirs.
   ellipsoidal gnomonic, as PROJ's, uses Charles Karney's geodesic algorithms, from
   [`geographiclib-rs`](https://crates.io/crates/geographiclib-rs) (MIT licence), a port of
   [GeographicLib](https://geographiclib.sourceforge.io).
+- The Patterson cylindrical projection (`crates/terrio-crs/src/projections/spherical.rs`) is ported
+  from PROJ 9.9.0's, which derives from Bojan Šavrič's in the
+  [Java Map Projection Library](https://github.com/OSUCartography/JMapProjLib) (Apache-2.0).
 - ISEA (`crates/terrio-crs/src/projections/polyhedral.rs`) is ported from PROJ 9.9.0's polyhedral
   Snyder equal-area projections by Felix Palmer, which derive from
   [A5](https://github.com/felixpalmer/a5) (Apache-2.0) and, for Snyder's triangle mapping, from
@@ -193,6 +196,8 @@ terrio's Python package borrows its shape from [rasterio](https://rasterio.readt
 [xarray](https://xarray.dev) and [rioxarray](https://corteva.github.io/rioxarray), so that code
 written for them carries over. `terrio.rio` follows rasterio's API and several of its algorithms
 (BSD-3-Clause, copyright Mapbox), and `terrio.xarray` is adapted from rioxarray (Apache-2.0).
+The cubic method of `interpolate_na` (`crates/terrio/src/ops/interpolate_na.rs`) is translated
+from [SciPy](https://scipy.org)'s Clough-Tocher interpolator (BSD-3-Clause).
 
 ## Pure-Rust codecs and format crates
 
@@ -234,6 +239,12 @@ integer FDCT and IDCT, reciprocal quantization, Huffman coding, restart marker r
 and progressive block smoothing of [libjpeg-turbo 3.2.1](https://libjpeg-turbo.org) under the
 IJG License (this software is based in part on the work of the Independent JPEG Group); see
 `NOTICE` for the source files.
+
+Lossy WebP decoding on x86-64 adapts the frame decoder of
+[image-webp 0.2.5](https://github.com/image-rs/image-webp) (MIT) and the SSE2 prediction,
+transform, loop filter and colour conversion of
+[libwebp 1.6.0](https://chromium.googlesource.com/webm/libwebp) (BSD-3-Clause); see `NOTICE` for
+the source files.
 
 Polygon coverage simplification ports JTS's shared-edge topology construction,
 TPVW corner removal and ring rebuilding from commit

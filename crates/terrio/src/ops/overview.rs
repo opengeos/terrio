@@ -863,7 +863,7 @@ impl Sources<'_> {
         let (w, n) = (size.0, rows.len());
         let bands = self.src.band_count();
         if let Some(c) = computed.filter(|c| c.rows.start <= rows.start && c.rows.end >= rows.end) {
-            let data = slice_rows(&c.data, c.rows.len(), w, bands, rows.start - c.rows.start..rows.end - c.rows.start);
+            let data = c.data.band_rows(c.rows.len(), rows.start - c.rows.start..rows.end - c.rows.start, w, bands);
             let mask = c.mask.as_ref().map(|m| m[(rows.start - c.rows.start) * w..(rows.end - c.rows.start) * w].to_vec());
             return Ok((data.into(), mask.map(Into::into)));
         }
@@ -890,17 +890,6 @@ impl Sources<'_> {
         }
         Ok((data.into(), mask.map(Into::into)))
     }
-}
-
-/// Rows `range` of a band-major image of `rows` rows of `cols` columns.
-fn slice_rows(data: &RasterData, rows: usize, cols: usize, bands: usize, range: std::ops::Range<usize>) -> RasterData {
-    crate::pixel::map_data!(data, v => {
-        let mut out = Vec::with_capacity(range.len() * cols * bands);
-        for b in 0..bands {
-            out.extend_from_slice(&v[(b * rows + range.start) * cols..(b * rows + range.end) * cols]);
-        }
-        out
-    })
 }
 
 /// Columns `range` of a band-major image of `rows` rows of `cols` columns.
@@ -1340,7 +1329,7 @@ impl Held<'_> {
         let (kept, rows) = (from - self.start..held - self.start, self.rows);
         self.data = match (self.data.take(), new_data) {
             (Some(old), Some(new)) if !kept.is_empty() => {
-                Some(std::borrow::Cow::Owned(join_rows(&old, rows, kept.clone(), &new, end - read_from, w, bands)))
+                Some(std::borrow::Cow::Owned(RasterData::join_band_rows(&old, rows, kept.clone(), &new, end - read_from, w, bands)?))
             }
             (_, new) => new.map(std::borrow::Cow::Owned),
         };
@@ -1364,35 +1353,6 @@ impl Held<'_> {
     fn mask(&self, rows: &std::ops::Range<usize>, w: usize) -> Option<&[u8]> {
         self.mask.as_deref().map(|m| &m[(rows.start - self.start) * w..(rows.end - self.start) * w])
     }
-}
-
-/// Rows `a_range` of `a` (band-major, `a_rows` rows) followed by the rows of `b` (`b_rows` rows),
-/// images of `cols` columns of the same type.
-fn join_rows(
-    a: &RasterData,
-    a_rows: usize,
-    a_range: std::ops::Range<usize>,
-    b: &RasterData,
-    b_rows: usize,
-    cols: usize,
-    bands: usize,
-) -> RasterData {
-    macro_rules! join {
-        ($($t:ident),*) => {
-            match (a, b) {
-                $((RasterData::$t(a), RasterData::$t(b)) => {
-                    let mut out = Vec::with_capacity((a_range.len() + b_rows) * cols * bands);
-                    for band in 0..bands {
-                        out.extend_from_slice(&a[(band * a_rows + a_range.start) * cols..(band * a_rows + a_range.end) * cols]);
-                        out.extend_from_slice(&b[band * b_rows * cols..(band + 1) * b_rows * cols]);
-                    }
-                    RasterData::$t(out)
-                })*
-                _ => unreachable!("the rows of one image have one type"),
-            }
-        };
-    }
-    join!(U8, I8, U16, I16, U32, I32, U64, I64, F32, F64)
 }
 
 /// Stores values of `data`'s type held as `f64` from `offset`, converted as [`from_values`]

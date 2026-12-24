@@ -1,0 +1,73 @@
+name: Exact tables
+
+# The exact tables of remote reads and command memory (docs/testing.md) on Linux, macOS and
+# Windows, and the Python memory table on Linux, and nothing else: 10 to 15 minutes, where the full
+# macOS run takes an hour and a half. By hand on any branch, and at each push to a `ci-fix/` branch;
+# the daily runs of ci.yml and ci-platforms.yml still run them with every test.
+on:
+  push:
+    branches: ["ci-fix/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: exact-tables-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  tables:
+    name: exact-tables (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      # As each daily run builds them: on Linux (ci.yml) with optimized dependencies, which change
+      # how fast threads run against each other and so some peaks; on macOS and Windows without.
+      - if: runner.os == 'Linux'
+        run: printf '\n[profile.dev.package."*"]\nopt-level = 3\n' >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
+      - name: Requests and bytes of remote reads
+        run: cargo nextest run -p terrio --test remote_budget
+      - name: Peak memory of commands
+        run: cargo nextest run -p terrio-cli --test memory_scaling
+
+  # The memory table of Python operations, as the daily Linux Python job runs it.
+  python:
+    name: exact-tables (python, ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: PyO3/maturin-action@v1
+        env:
+          SCCACHE_IDLE_TIMEOUT: "0"
+        with:
+          working-directory: python
+          args: --release --out dist
+          manylinux: auto
+          sccache: true
+      # xarray: the test skips without it (pytest.importorskip).
+      - run: python -m pip install pytest numpy xarray python/dist/*.whl
+      - name: Peak memory of Python operations
+        working-directory: python
+        run: python -m pytest -v tests/test_memory_scaling.py

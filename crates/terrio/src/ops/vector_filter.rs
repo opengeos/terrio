@@ -204,7 +204,15 @@ fn translate_layer<'a>(
     sql_limit: Option<usize>,
 ) -> Result<Layer> {
     let mut t = Translator::with_limit(layer, o, sql_limit)?;
-    t.apply_iter(features)
+    let mut out = t.apply_iter(features)?;
+    // Matches `ops::geometry::singleparts`; `stream::convert` falls back here for `MultiCurve`.
+    if o.geometry_op == Some(crate::ops::vector_geom::GeometryOp::Singlepart)
+        && o.geometry_type.is_none()
+        && layer.geom_type == Some(GeometryType::MultiCurve)
+    {
+        out.geom_type = super::geometry::infer_multicurve_singlepart_type(&out.features);
+    }
+    Ok(out)
 }
 
 /// [`translate`] applied to a layer chunk by chunk, for layers read and written as streams: the
@@ -217,6 +225,7 @@ pub struct Translator {
     spatial: Option<SpatialFilter>,
     limit: Option<usize>,
     taken: usize,
+    next_fid: u64,
     mapping: Option<Vec<usize>>,
     schema: Layer,
 }
@@ -238,6 +247,9 @@ impl Translator {
                 crate::ops::vector_geom::GeometryOp::Simplify { .. }
                     | crate::ops::vector_geom::GeometryOp::ConvexHull
                     | crate::ops::vector_geom::GeometryOp::ConcaveHull(_)
+                    | crate::ops::vector_geom::GeometryOp::MakeValid
+                    | crate::ops::vector_geom::GeometryOp::Buffer { .. }
+                    | crate::ops::vector_geom::GeometryOp::Validity
             )
         {
             return Err(Error::disabled("vector-ops"));
@@ -278,7 +290,8 @@ impl Translator {
         if let Some(op) = &o.geometry_op {
             op.validate()?;
         }
-        let mut t = Self { src, options: o.clone(), filter, spatial, limit, taken: 0, mapping, schema: Layer::new(String::new()) };
+        let mut t =
+            Self { src, options: o.clone(), filter, spatial, limit, taken: 0, next_fid: 1, mapping, schema: Layer::new(String::new()) };
         t.schema = t.finish(t.empty())?;
         Ok(t)
     }
@@ -342,36 +355,14 @@ impl Translator {
     }
 
     /// The geometry conversion, reprojection, CRS assignment and renaming of a chunk.
-    fn finish(&self, mut out: Layer) -> Result<Layer> {
+    fn finish(&mut self, mut out: Layer) -> Result<Layer> {
         let o = &self.options;
         if let Some(op) = &o.geometry_op {
-            use crate::ops::vector_geom::GeometryOp;
+            let base_fields = out.schema.len();
+            op.extend_schema(&mut out)?;
             let layer_type = out.geom_type;
             let features = std::mem::take(&mut out.features);
-            out.features.reserve(features.len());
-            for f in features {
-                if let GeometryOp::Simplify { tolerance } = op
-                    && !o.strict_geometry_op
-                {
-                    #[cfg(feature = "vector-ops")]
-                    {
-                        let mut f = f;
-                        if let Some(g) = &f.geometry
-                            && let Ok(simple) = crate::ops::simplify::simplify_preserve_topology(g, *tolerance)
-                        {
-                            f.geometry = Some(simple);
-                        }
-                        out.features.push(f);
-                    }
-                    #[cfg(not(feature = "vector-ops"))]
-                    {
-                        let _ = (f, tolerance);
-                        return Err(Error::disabled("vector-ops"));
-                    }
-                } else {
-                    out.features.extend(op.apply_feature(f, layer_type)?);
-                }
-            }
+            out.features = op.apply_chunk(features, base_fields, &mut self.next_fid, layer_type, o.strict_geometry_op)?;
             out.geom_type = op.layer_type(layer_type);
         }
         if let Some(conv) = o.geometry_type {
@@ -384,11 +375,11 @@ impl Translator {
                 GeometryConversion::To(t) => Some(t),
                 GeometryConversion::Any => None,
                 GeometryConversion::Keep => out.geom_type,
-                GeometryConversion::PromoteToMulti => out.geom_type.map(promote_type),
+                GeometryConversion::PromoteToMulti => out.geom_type.map(GeometryType::to_multi),
                 GeometryConversion::NoGeometry => None,
             };
         } else if o.explode_collections {
-            out.geom_type = out.geom_type.map(single_type);
+            out.geom_type = out.geom_type.map(GeometryType::to_single);
         }
         if let Some(s) = &o.src_srs {
             s.apply_to_layer(&mut out);
@@ -639,28 +630,6 @@ pub fn explode(g: &Geometry) -> Vec<Geometry> {
     }
 }
 
-fn promote_type(t: GeometryType) -> GeometryType {
-    match t {
-        GeometryType::Point => GeometryType::MultiPoint,
-        GeometryType::LineString => GeometryType::MultiLineString,
-        GeometryType::Polygon => GeometryType::MultiPolygon,
-        GeometryType::CircularString | GeometryType::CompoundCurve => GeometryType::MultiCurve,
-        GeometryType::CurvePolygon => GeometryType::MultiSurface,
-        t => t,
-    }
-}
-
-fn single_type(t: GeometryType) -> GeometryType {
-    match t {
-        GeometryType::MultiPoint => GeometryType::Point,
-        GeometryType::MultiLineString => GeometryType::LineString,
-        GeometryType::MultiPolygon => GeometryType::Polygon,
-        GeometryType::MultiCurve => GeometryType::CompoundCurve,
-        GeometryType::MultiSurface => GeometryType::CurvePolygon,
-        t => t,
-    }
-}
-
 /// Converts a geometry as `ogr2ogr -nlt` does (OGR's `forceTo`): conversions that cannot be made
 /// leave the geometry unchanged. [`GeometryConversion::NoGeometry`] is not a conversion of one
 /// geometry: the caller drops the geometries (as [`translate`] does), and this returns `g`
@@ -672,7 +641,7 @@ pub fn convert_geometry(g: Geometry, conv: GeometryConversion) -> Geometry {
         // `translate` removes the geometries before converting: one geometry is left as it is.
         GeometryConversion::NoGeometry => return g,
         GeometryConversion::PromoteToMulti => match g.geom_type() {
-            T::Point | T::LineString | T::Polygon | T::CircularString | T::CompoundCurve | T::CurvePolygon => promote_type(g.geom_type()),
+            T::Point | T::LineString | T::Polygon | T::CircularString | T::CompoundCurve | T::CurvePolygon => g.geom_type().to_multi(),
             _ => return g,
         },
         GeometryConversion::To(t) => t,

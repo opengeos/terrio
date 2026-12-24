@@ -970,8 +970,7 @@ pub(crate) struct Field<'a> {
 /// `[C]` in the unit and comment. GDAL reads it per call; terrio when a file is opened, on the
 /// opening thread (options are scoped to a thread, and bands decode on the pool's).
 pub(crate) fn normalize_units() -> bool {
-    crate::config::get("GRIB_NORMALIZE_UNITS")
-        .is_none_or(|v| !matches!(v.trim().to_ascii_uppercase().as_str(), "NO" | "FALSE" | "OFF" | "0"))
+    crate::config::get("GRIB_NORMALIZE_UNITS").is_none_or(|v| crate::config::test_bool(v.trim()))
 }
 
 fn be(b: &[u8]) -> u64 {
@@ -1742,8 +1741,7 @@ fn georeference(g: &Grid) -> Georef {
 /// centre when the first point is taken as the northern-most.
 fn first_point_is_southern_most(g: &Grid, proj: &Projection, e: &Ellipsoid, x: f64, y: f64) -> bool {
     if let Some(v) = crate::config::get("GRIB_LATITUDE_OF_FIRST_GRID_POINT_IS_SOUTHERN_MOST") {
-        // CPLTestBool.
-        return !matches!(v.trim().to_ascii_uppercase().as_str(), "NO" | "FALSE" | "OFF" | "0");
+        return crate::config::test_bool(v.trim());
     }
     let near = |a: f64, b: f64| (a - b).abs() <= 1e-8;
     if g.template != 30
@@ -1849,7 +1847,7 @@ impl Ellipsoid {
     /// The CRS of a latitude/longitude grid: EPSG:4326 for WGS 84 regular grids, as GDAL.
     fn geographic_crs(&self, regular: bool) -> CrsInfo {
         if regular && self.is_wgs84() {
-            return crate::crs::epsg_crs_info(4326);
+            return crate::raster::CrsInfo::from_epsg(4326);
         }
         let wkt = format!("{},AXIS[\"Latitude\",NORTH],AXIS[\"Longitude\",EAST]]", self.geogcs());
         CrsInfo { epsg: None, wkt: Some(wkt), proj4: None }

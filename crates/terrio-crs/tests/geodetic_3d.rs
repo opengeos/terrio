@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
 // SPDX-License-Identifier: MIT
 //! Points between EPSG geocentric and geographic 3D CRSs and WGS 84 (2D) and (3D), without
-//! grids, are placed as PROJ 9.9.0 places them (#1012 items 8 and 70).
+//! grids, are placed as PROJ 9.9.1 places them (#1012 items 8 and 70).
 //!
 //! From or into WGS 84 (2D), which has no heights, PROJ keeps the height through the datum shift
 //! (`push v_3` before it, `pop v_3` after) and converts it to or from geocentric coordinates on the
@@ -9,7 +9,7 @@
 //! (1)) run on geocentric coordinates. From WGS 84 (3D) the whole shift runs on geocentric
 //! coordinates. Into PZ-90 (geocentric) (EPSG:4922) at (0°, 0°, 0 m), X was 1 m off.
 //!
-//! `data/geodetic_3d.tsv` (`scripts/gen_geodetic_3d.py`, PROJ 9.9.0, no grids,
+//! `data/geodetic_3d.tsv` (`scripts/gen_geodetic_3d.py`, PROJ 9.9.1, no grids,
 //! `PROJ_NETWORK=OFF`): every non-deprecated EPSG geocentric and geographic 3D CRS with an area
 //! of use that PROJ places, from
 //! WGS 84 (2D) and (3D) at the centre of its area at 100 m, and back into both. Tolerance: 1 mm.

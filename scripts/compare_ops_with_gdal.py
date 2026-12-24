@@ -398,6 +398,11 @@ def cases(d, tmp):
     # them, the output is 56119 × 57327 pixels).
     inner = inner_cutline(lv, os.path.join(tmp, "las_vegas_inner.geojson"))
     add("warp cutline crop", ["gdalwarp", "-cutline", inner, "-crop_to_cutline", lv], ["warp", lv, "--cutline", inner, "--crop-to-cutline"])
+    add("warp cutline crop all-touched", ["gdalwarp", "-cutline", inner, "-crop_to_cutline", "-wo", "CUTLINE_ALL_TOUCHED=YES", lv], ["warp", lv, "--cutline", inner, "--crop-to-cutline", "--wo", "CUTLINE_ALL_TOUCHED=YES"])
+    # gdalwarp implies -tap here; terrio takes it from --tap (docs/gdal.md, intentional divergences).
+    tr = ["1.5", "1.5"]
+    add("warp cutline crop all-touched tr", ["gdalwarp", "-cutline", inner, "-crop_to_cutline", "-tr", *tr, "-wo", "CUTLINE_ALL_TOUCHED=YES", lv], ["warp", lv, "--cutline", inner, "--crop-to-cutline", "--tr", *tr, "--tap", "--wo", "CUTLINE_ALL_TOUCHED=YES"])
+    add("warp cutline crop all-touched reproject tr", ["gdalwarp", "-t_srs", "EPSG:32611", "-cutline", inner, "-crop_to_cutline", "-tr", *tr, "-wo", "CUTLINE_ALL_TOUCHED=YES", lv], ["warp", lv, "--t-srs", "EPSG:32611", "--cutline", inner, "--crop-to-cutline", "--tr", *tr, "--wo", "CUTLINE_ALL_TOUCHED=YES"])
     add("warp cutline reproject", ["gdalwarp", "-t_srs", "EPSG:32611", "-cutline", cut, "-dstnodata", "-9999", lv], ["warp", lv, "--t-srs", "EPSG:32611", "--cutline", cut, "--dstnodata", "-9999"])
     landsat_cut = inner_cutline(landsat, os.path.join(tmp, "landsat_inner.geojson"))
     add(

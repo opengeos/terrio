@@ -1,8 +1,8 @@
-//! A PROJ string with a parameter value PROJ cannot read is refused as PROJ 9.9.0 refuses it,
+//! A PROJ string with a parameter value PROJ cannot read is refused as PROJ 9.9.1 refuses it,
 //! rather than read with the parameter's default: `+lat_ts=abc` for `eqc`, an unreadable
 //! `+towgs84` or `+pm`, a scale factor or `+to_meter` that is not positive. `0.5r` is in radians.
 //!
-//! `data/proj_param_values.tsv` (`scripts/gen_proj_param_values.py`) holds whether PROJ 9.9.0
+//! `data/proj_param_values.tsv` (`scripts/gen_proj_param_values.py`) holds whether PROJ 9.9.1
 //! (pyproj 3.8.0, `PROJ_NETWORK=OFF`) accepts each string, with `+type=crs`, on WGS 84 unless
 //! the string gives its own ellipsoid. Remaining differences are listed in [`known`].
 

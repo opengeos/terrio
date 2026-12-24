@@ -56,6 +56,7 @@ __all__ = [
     "_geojson_crs_name",
     "convert",
     "sql",
+    "clip_raster",
     "clip_vector",
     "layer_algebra",
     "rasterize",
@@ -99,6 +100,7 @@ __all__ = [
     "lineref_subline",
     "sieve",
     "fill_nodata",
+    "interpolate_na",
     "compare",
     "pixel_info",
     "xyz",
@@ -207,11 +209,15 @@ __all__ = [
     "CogWriter",
     "ZarrWriter",
     "_panic_for_tests",
+    "_interpolate_na",
+    "_nearest_valid",
     "_redact_diagnostic_location",
     "usable_memory",
     "_set_http_retry_logger",
     "_redact_diagnostic_location",
     "_set_warp_nodata_logger",
+    "_polygons_from_cf",
+    "_polygons_to_cf",
     "RegionWarp",
     "_check_sum_window",
     "_window_converts",
@@ -449,6 +455,7 @@ class Raster:
     def _tiff_block_range(
         self, band: int, x: int, y: int, overview: int | None = None
     ) -> tuple[int, int] | None: ...
+    def _prefetch_window(self, window: _Window, overview: int | None = None) -> None: ...
     def read(
         self,
         band: int | Sequence[int] | None = None,
@@ -1127,6 +1134,8 @@ def pyogrio_read(
     read_geometry: bool = True,
     layer: str | None = None,
     encoding: str | None = None,
+    where: str | None = None,
+    summarize: bool = False,
 ) -> dict[str, Any]: ...
 def open_bytes(
     data: bytes | bytearray, filename: str, lazy: bool = False
@@ -1345,6 +1354,22 @@ def _redact_diagnostic_location(location: str) -> str:
     ...
 
 def _set_warp_nodata_logger(callback: object) -> None: ...
+def _polygons_to_cf(
+    wkb: list[bytes],
+) -> tuple[
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.int32],
+    NDArray[np.int32],
+    NDArray[np.int32],
+]: ...
+def _polygons_from_cf(
+    x: NDArray[np.float64],
+    y: NDArray[np.float64],
+    node_count: NDArray[np.int32],
+    part_node_count: NDArray[np.int32],
+    interior_ring: NDArray[np.int32],
+) -> list[bytes]: ...
 def _panic_for_tests(message: str) -> None: ...
 def config_get(key: str) -> str | None: ...
 def sidecars_disabled() -> bool: ...
@@ -1453,6 +1478,7 @@ def warp(
     dst_alpha: bool | int | str | None = None,
     ot: str | None = None,
     cutline: _VectorSource | None = None,
+    cutline_all_touched: bool = False,
     crop_to_cutline: bool = False,
     et: float = 0.125,
     format: str | None = None,
@@ -1708,6 +1734,17 @@ def xyz(
     """Raster pixels as XYZ text, as ``gdal2xyz.py``: lines written to ``dst``, or the text."""
     ...
 
+def _nearest_valid(
+    valid: NDArray[np.bool_], x: NDArray[np.float64], y: NDArray[np.float64]
+) -> NDArray[np.int64]: ...
+def _interpolate_na(
+    values: NDArray[np.float64],
+    valid: NDArray[np.bool_],
+    x: NDArray[np.float64],
+    y: NDArray[np.float64],
+    method: str,
+    fill: float,
+) -> NDArray[np.float64]: ...
 def proximity(
     src: _RasterSource,
     dst: str | None = None,
@@ -1735,6 +1772,20 @@ def fill_nodata(
     max_distance: float = 100.0,
     interpolation: str = "inv_dist",
     smoothing_iterations: int = 0,
+    format: str | None = None,
+    compress: str | None = None,
+    tile_size: int | None = None,
+    bigtiff: bool = False,
+    options: dict[str, str] | None = None,
+) -> Raster: ...
+def interpolate_na(
+    src: _RasterSource | os.PathLike[str],
+    dst: str | None = None,
+    *,
+    band: int = 1,
+    mask: _RasterSource | os.PathLike[str] | None = None,
+    method: str = "nearest",
+    nan_missing: bool = False,
     format: str | None = None,
     compress: str | None = None,
     tile_size: int | None = None,
@@ -3075,6 +3126,29 @@ def validate_gpkg(
     strict: bool = False,
     unicode_case: bool = False,
 ) -> dict[str, Any]: ...
+def clip_raster(
+    src: _RasterSource,
+    dst: str | None = None,
+    *,
+    bbox: Sequence[float] | None = None,
+    bbox_crs: str | None = None,
+    geometry: str | _GeoJSON | None = None,
+    geometry_crs: str | None = None,
+    like: Any = None,
+    like_layer: str | None = None,
+    like_where: str | None = None,
+    like_sql: str | None = None,
+    only_bbox: bool = False,
+    allow_bbox_outside_source: bool = False,
+    add_alpha: bool = False,
+    format: str | None = None,
+    compress: str | None = None,
+    tile_size: int | None = None,
+    bigtiff: bool = False,
+    options: Mapping[str, str] | None = None,
+) -> Raster:
+    """Clip a raster to a bbox or polygon, as `gdal raster clip`."""
+
 def clip_vector(
     src: Any,
     *,
@@ -3274,7 +3348,8 @@ def zonal_stats(
     ``TIME_LABEL_STATISTIC``, or ``TIME_LABEL_bN_STATISTIC`` for a label over several
     ``bands``; dicts naming the path or Raster of an earlier item or dict share its read.
     Statistics: count, min, max, mean, sum, stddev, variance, cv, median, quantile_P (P from 0
-    to 100), mode (majority), minority, variety, and
+    to 100), mode (majority), minority, variety, valid_fraction (the share of the zone covered
+    by valid pixels), frac_V (the share of the zone equal to the value V, such as frac_41), and
     weighted_mean, weighted_sum, weighted_stddev with ``weights``.
     Field-name collisions receive _2, _3, etc. suffixes.
     """
@@ -3285,8 +3360,9 @@ class ZonalReducer:
 
     Results equal ``zonal_stats`` over a raster holding the same values. The zones are
     computed once for the grid; each ``stream()`` then reduces one band, fed the
-    ``windows()`` in order. ``stats`` are those of ``zonal_stats`` except the weighted ones;
-    ``t_srs`` and ``decimal_places`` are not supported (the results are unrounded arrays).
+    ``windows()`` in order. ``stats`` are those of ``zonal_stats``, the weighted ones taking each
+    window's weights in ``ZonalStream.add``; ``t_srs`` and ``decimal_places`` are not supported
+    (the results are unrounded arrays).
     """
 
     def __new__(
@@ -3333,12 +3409,22 @@ class ZonalReducer:
 
 @final
 class ZonalStream:
-    def add(self, window: int, array: NDArray[Any]) -> None:
+    def add(
+        self,
+        window: int,
+        array: NDArray[Any],
+        weights: NDArray[Any] | None = None,
+        weight_nodata: float | None = None,
+    ) -> None:
         """Add window number ``window``, in order.
 
         A 2-D integer, float32, float64 or bool array of shape ``(height, width)``, of
         any strides. A wrong window, shape or dtype raises ``InvalidArgumentError`` and
         leaves the stream unchanged; an ``InternalError`` ends the stream.
+
+        Weighted statistics need ``weights``, an array of the same shape: a weight equal to
+        ``weight_nodata`` or not finite makes the zone's weighted statistics NaN, and a
+        negative one raises ``InvalidArgumentError`` and ends the stream.
         """
         ...
     def finish(self) -> dict[str, NDArray[Any]]:

@@ -72,7 +72,7 @@ pub const CHUNK_BYTES: usize = 64 << 20;
 /// The chunks of conversions to GeoPackage and FlatGeobuf, whose rows are written one after
 /// another while the next chunk is read (see [`write_ahead`]): smaller chunks hold less, and cost
 /// no time there.
-const AHEAD_CHUNK_BYTES: usize = 16 << 20;
+pub(crate) const AHEAD_CHUNK_BYTES: usize = 16 << 20;
 
 /// The raw bytes (WKB and record payloads) a source reads into a batch, at most about, for
 /// chunks of `chunk_bytes`: an eighth, as a coordinate of 16 bytes in WKB takes 48 decoded, and
@@ -90,11 +90,33 @@ fn feature_size(f: &Feature) -> usize {
         + f.attributes.len() * std::mem::size_of::<FieldValue>()
 }
 
+/// Layer bounds recorded in format headers or metadata (matching GDAL's `OGRLayer::GetExtent`),
+/// when unfiltered and available without scanning features.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum StoredExtent {
+    /// The format stores no extent, or a filter/range subsets the features.
+    Unknown,
+    /// Header metadata indicates the layer has zero geometries.
+    Empty,
+    /// Finite bounds `(min_x, min_y, max_x, max_y)` with `min_x <= max_x` and `min_y <= max_y`.
+    Bounds((f64, f64, f64, f64)),
+}
+
+type ReopenSource = std::sync::Arc<dyn Fn() -> Result<Box<dyn FeatureSource>> + Send + Sync>;
+#[cfg(feature = "parquet")]
+type ReopenParquet = std::sync::Arc<dyn Fn() -> Result<geoparquet::ParquetStream> + Send + Sync>;
+#[cfg(feature = "sqlite")]
+type OpenGpkgDb = std::sync::Arc<dyn Fn() -> Result<sqlite::FileDb> + Send + Sync>;
+
 /// A source of features, read a batch at a time.
 trait FeatureSource: Send {
     /// Pushes an attribute predicate into a source before its first batch, when supported.
     fn filter_attributes(&mut self, _expression: &crate::ops::sql::Expression) -> Result<()> {
         Ok(())
+    }
+    /// Stored layer bounds from format headers/metadata when known and unfiltered.
+    fn stored_extent(&self) -> Result<StoredExtent> {
+        Ok(StoredExtent::Unknown)
     }
     /// The next batch of features; `None` at the end.
     fn next_batch(&mut self) -> Result<Option<Vec<Feature>>>;
@@ -112,8 +134,16 @@ trait FeatureSource: Send {
         Ok(false)
     }
 
-    /// The same source from its first feature, as it was opened (before any batch was read or
-    /// column selected), when it can start over without opening the dataset again.
+    /// The next features as a record batch of `enc`, of at most `max` rows, for a source that
+    /// decodes its features into Arrow columns without a [`Feature`] each: `Some(Ok(None))` at the
+    /// end, and `None` when it cannot for this encoder, always or never from its first batch on.
+    #[cfg(feature = "parquet")]
+    fn next_record_batch(&mut self, _enc: &crate::arrow::ArrowEncoder, _max: usize) -> Option<Result<Option<arrow_array::RecordBatch>>> {
+        None
+    }
+
+    /// The same source from its first feature, with the fields selected so far, when it can start
+    /// over without opening the dataset again.
     fn reopen(&self) -> Option<Result<Box<dyn FeatureSource>>> {
         None
     }
@@ -164,16 +194,32 @@ struct UrlSource {
     url: std::sync::Arc<str>,
 }
 
+impl UrlSource {
+    /// An error of the source, naming the URL.
+    fn naming(&self, e: Error) -> Error {
+        match &self.copy {
+            Some(copy) => crate::dataset::naming_resolved_dataset(e, &self.url, copy),
+            None => crate::dataset::naming_remote_dataset(e, &self.url),
+        }
+    }
+}
+
 impl FeatureSource for UrlSource {
     fn filter_attributes(&mut self, expression: &crate::ops::sql::Expression) -> Result<()> {
         self.inner.filter_attributes(expression)
     }
 
+    fn stored_extent(&self) -> Result<StoredExtent> {
+        self.inner.stored_extent().map_err(|e| self.naming(e))
+    }
+
     fn next_batch(&mut self) -> Result<Option<Vec<Feature>>> {
-        self.inner.next_batch().map_err(|e| match &self.copy {
-            Some(copy) => crate::dataset::naming_resolved_dataset(e, &self.url, copy),
-            None => crate::dataset::naming_remote_dataset(e, &self.url),
-        })
+        self.inner.next_batch().map_err(|e| self.naming(e))
+    }
+
+    #[cfg(feature = "parquet")]
+    fn next_record_batch(&mut self, enc: &crate::arrow::ArrowEncoder, max: usize) -> Option<Result<Option<arrow_array::RecordBatch>>> {
+        Some(self.inner.next_record_batch(enc, max)?.map_err(|e| self.naming(e)))
     }
 
     fn set_batch_bytes(&mut self, bytes: usize) {
@@ -258,27 +304,30 @@ struct SelectedFields {
 }
 
 impl FeatureSource for SelectedFields {
+    fn stored_extent(&self) -> Result<StoredExtent> {
+        if self.inner.started || !self.inner.buffer.is_empty() || self.inner.done {
+            return Ok(StoredExtent::Unknown);
+        }
+        self.inner.source.stored_extent()
+    }
+
     fn reopen(&self) -> Option<Result<Box<dyn FeatureSource>>> {
         let (keep, batch) = (self.keep.clone(), self.batch);
         Some(self.inner.reopen()?.map(|inner| Box::new(SelectedFields { inner, keep, batch }) as Box<dyn FeatureSource>))
     }
 
     fn next_batch(&mut self) -> Result<Option<Vec<Feature>>> {
-        let Some(chunk) = self.inner.read_chunk(self.batch)? else { return Ok(None) };
-        let keep = &self.keep;
-        Ok(Some(
-            chunk
-                .features
-                .into_iter()
-                .map(|mut f| {
-                    f.attributes = keep
-                        .iter()
-                        .map(|&i| f.attributes.get_mut(i).map_or(FieldValue::Null, |v| std::mem::replace(v, FieldValue::Null)))
-                        .collect();
-                    f
-                })
-                .collect(),
-        ))
+        let Some(mut chunk) = self.inner.read_chunk(self.batch)? else { return Ok(None) };
+        keep_fields(&mut chunk.features, &self.keep);
+        Ok(Some(chunk.features))
+    }
+}
+
+/// Keeps only the attributes `keep` (indices into the features' fields) of features.
+fn keep_fields(features: &mut [Feature], keep: &[usize]) {
+    for f in features {
+        f.attributes =
+            keep.iter().map(|&i| f.attributes.get_mut(i).map_or(FieldValue::Null, |v| std::mem::replace(v, FieldValue::Null))).collect();
     }
 }
 
@@ -320,6 +369,9 @@ pub struct FeatureReader {
     /// The features read ahead, with their sizes (see [`feature_size`]), and the sum of those.
     buffer: VecDeque<(Feature, usize)>,
     buffered: usize,
+    started: bool,
+    #[cfg(feature = "parquet")]
+    batched: bool,
     done: bool,
     /// The most a chunk holds, about, in bytes, and the most read ahead.
     chunk_bytes: usize,
@@ -327,6 +379,8 @@ pub struct FeatureReader {
     list_types: BTreeMap<String, OgrType>,
     /// The `Integer` fields whose values, read whole before the stream, go beyond 32 bits.
     int64_fields: BTreeSet<String>,
+    /// The driver that opened the source, when known.
+    driver: Option<VectorDriver>,
 }
 
 impl FeatureReader {
@@ -336,11 +390,25 @@ impl FeatureReader {
             source,
             buffer: VecDeque::new(),
             buffered: 0,
+            started: false,
+            #[cfg(feature = "parquet")]
+            batched: false,
             done: false,
             chunk_bytes: CHUNK_BYTES,
             list_types: BTreeMap::new(),
             int64_fields: BTreeSet::new(),
+            driver: None,
         }
+    }
+
+    fn with_driver(mut self, driver: VectorDriver) -> Self {
+        self.driver = Some(driver);
+        self
+    }
+
+    /// The driver that opened this stream, when known.
+    pub(crate) fn driver(&self) -> Option<VectorDriver> {
+        self.driver
     }
 
     /// A stream of the features of a layer read whole, whose `Integer` fields are typed from
@@ -447,9 +515,43 @@ impl FeatureReader {
     }
 
     /// Reads chunks of about `bytes` at most rather than [`CHUNK_BYTES`].
-    fn set_chunk_bytes(&mut self, bytes: usize) {
+    pub(crate) fn set_chunk_bytes(&mut self, bytes: usize) {
         self.chunk_bytes = bytes;
         self.source.set_batch_bytes(source_bytes(bytes));
+    }
+
+    /// Computes the layer's bounding box `(min_x, min_y, max_x, max_y)`, or `None` when it has
+    /// no geometries, using stored format header/metadata bounds when available (matching GDAL's
+    /// `OGRLayer::GetExtent`) or a streamed geometry scan of at most `batch` features per chunk.
+    ///
+    /// Call before pushing attribute filters or reading features.
+    ///
+    /// # Errors
+    ///
+    /// If features have already been read from the stream, or reopening/reading fails.
+    pub fn extent(&self, batch: usize) -> Result<Option<(f64, f64, f64, f64)>> {
+        if self.started || !self.buffer.is_empty() || self.done {
+            return Err(Error::InvalidArgument("cannot compute extent of a partially read stream".into()));
+        }
+        match self.source.stored_extent()? {
+            StoredExtent::Bounds(e) => return Ok(Some(e)),
+            StoredExtent::Empty => return Ok(None),
+            StoredExtent::Unknown => {}
+        }
+        if let Some(features) = self.source.unread() {
+            return Ok(crate::vector::extent_of(
+                features.iter().filter_map(|f| f.geometry.as_ref()?.bbox()).map(|b| (b.min_x, b.min_y, b.max_x, b.max_y)),
+            ));
+        }
+        let mut first =
+            self.reopen().ok_or_else(|| Error::Unsupported("the vector stream cannot be reopened to compute its extent".into()))??;
+        first.narrow(&[])?;
+        let mut extent = None;
+        while let Some(c) = first.read_chunk(batch.max(1))? {
+            let boxes = c.features.iter().filter_map(|f| f.geometry.as_ref()?.bbox()).map(|b| (b.min_x, b.min_y, b.max_x, b.max_y));
+            extent = crate::vector::extent_of(extent.into_iter().chain(boxes));
+        }
+        Ok(extent)
     }
 
     /// The layer, without its features: its name, fields, geometry type and CRS.
@@ -466,6 +568,10 @@ impl FeatureReader {
     ///
     /// If a name matches no field.
     pub fn select_fields(mut self, columns: &[String], batch: usize) -> Result<Self> {
+        #[cfg(feature = "parquet")]
+        if self.batched {
+            return Err(Error::InvalidArgument("cannot select fields after reading record batches".into()));
+        }
         let keep = self.field_indices(columns)?;
         if self.narrow(&keep)? {
             return Ok(self);
@@ -477,9 +583,11 @@ impl FeatureReader {
             layer.schema.add_field(fields[i].clone());
         }
         let chunk_bytes = self.chunk_bytes;
+        let driver = self.driver;
         let (list_types, int64_fields) = (self.list_types.clone(), self.int64_fields.clone());
         let mut reader = FeatureReader::new(layer, Box::new(SelectedFields { inner: self, keep, batch }));
         reader.chunk_bytes = chunk_bytes;
+        reader.driver = driver;
         (reader.list_types, reader.int64_fields) = (list_types, int64_fields);
         Ok(reader)
     }
@@ -493,7 +601,7 @@ impl FeatureReader {
     /// (see [`FeatureSource::skip_geometry`]) and no feature is read yet; `false` otherwise, and
     /// the features keep their geometries.
     pub(crate) fn skip_geometry(&mut self) -> Result<bool> {
-        if !self.buffer.is_empty() || self.done {
+        if self.started || !self.buffer.is_empty() || self.done {
             return Ok(false);
         }
         self.source.skip_geometry()
@@ -502,7 +610,7 @@ impl FeatureReader {
     /// Keeps only the fields `keep` when the source reads only those from now on (see
     /// [`FeatureSource::select_columns`]) and no feature is read yet; `false` otherwise.
     pub(crate) fn narrow(&mut self, keep: &[usize]) -> Result<bool> {
-        if !self.buffer.is_empty() || self.done || !self.source.select_columns(keep)? {
+        if self.started || !self.buffer.is_empty() || self.done || !self.source.select_columns(keep)? {
             return Ok(false);
         }
         let fields = std::mem::replace(&mut self.layer.schema, crate::vector::Schema::new());
@@ -514,6 +622,7 @@ impl FeatureReader {
 
     fn fill(&mut self, n: usize) -> Result<()> {
         while !self.done && self.buffer.len() < n && self.buffered < self.chunk_bytes {
+            self.started = true;
             match self.source.next_batch()? {
                 Some(batch) => {
                     let sizes = crate::par::map_range(batch.len(), |i| feature_size(&batch[i]));
@@ -541,9 +650,27 @@ impl FeatureReader {
             n += 1;
         }
         self.buffered -= size;
+        self.started = true;
         let mut chunk = schema_of(&self.layer);
         chunk.features = self.buffer.drain(..n).map(|(f, _)| f).collect();
         Ok(Some(chunk))
+    }
+
+    /// The next features as a record batch, when the source decodes them into Arrow columns
+    /// itself (see [`FeatureSource::next_record_batch`]) and no feature is read yet.
+    #[cfg(feature = "parquet")]
+    pub(crate) fn next_record_batch(
+        &mut self,
+        enc: &crate::arrow::ArrowEncoder,
+        max: usize,
+    ) -> Option<Result<Option<arrow_array::RecordBatch>>> {
+        if !self.buffer.is_empty() || self.done {
+            return None;
+        }
+        let batch = self.source.next_record_batch(enc, max)?;
+        self.started = true;
+        self.batched = true;
+        Some(batch)
     }
 
     /// Pushes an attribute predicate into the source before the first batch: a GeoParquet file
@@ -575,6 +702,7 @@ impl Iterator for FeatureReader {
         }
         let (f, size) = self.buffer.pop_front()?;
         self.buffered -= size;
+        self.started = true;
         Some(Ok(f))
     }
 }
@@ -656,7 +784,12 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
     {
         let layer = crate::dataset::fix_layer(s.layer.clone(), path, VectorDriver::Parquet);
         crate::dataset::layer_selection(&options.layers, &[layer.name.as_str()], Some(path), false)?;
-        return Ok(vec![FeatureReader::new(layer, Box::new(ParquetSource(s))).with_range(options)]);
+        let (path_owned, bbox) = (path.to_string(), options.spatial_filter);
+        let reopen: ReopenParquet = std::sync::Arc::new(move || {
+            geoparquet::open_remote(&path_owned, bbox, batch)?
+                .ok_or_else(|| Error::InvalidData("remote GeoParquet source is no longer available".into()))
+        });
+        return Ok(vec![FeatureReader::new(layer, Box::new(ParquetSource::new(s, reopen))).with_range(options)]);
     }
     // A remote GeoPackage (named so by its URL's file name, a query string aside) is read in
     // place, its pages by range requests.
@@ -669,7 +802,9 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
         // As the download it replaces checked it: by name and by content.
         crate::formats::check_allowed(path, Some(crate::formats::Kind::Vector))?;
         let (reader, http) = open_remote_gpkg(&remote)?;
-        return open_gpkg(path, options, batch, || sqlite::FileDb::open_remote(reader.clone(), &http));
+        // Pinned, as the download rejects a file that changes while it is read.
+        let open: OpenGpkgDb = std::sync::Arc::new(move || sqlite::FileDb::open_remote_with(reader.clone(), &http, None, true));
+        return open_gpkg(path, options, batch, open);
     }
     // A remote shapefile read without a box streams its `.shp` and `.dbf`; with one, its `.qix`
     // comes first (see `open_vector`).
@@ -694,15 +829,16 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
         return Ok(vec![reader]);
     }
     let Some(driver) = driver.filter(|d| local && can_read_stream(*d)) else {
-        let ds = crate::open_vector(path, options)?;
-        return Ok(ds.into_resolved_layers().into_iter().map(|l| FeatureReader::whole(l, batch)).collect());
+        return open_layers_whole(path, options, batch);
     };
     // Read by the driver its extension names, as `open_vector` would read it: judged as that open
     // judges a dataset, by its name and its first bytes.
     crate::formats::check_allowed(path, Some(crate::formats::Kind::Vector))?;
     #[cfg(feature = "sqlite")]
     if driver == VectorDriver::GPKG {
-        return open_gpkg(path, options, batch, || sqlite::FileDb::open(path));
+        let path_owned = path.to_string();
+        let open: OpenGpkgDb = std::sync::Arc::new(move || sqlite::FileDb::open(&path_owned));
+        return open_gpkg(path, options, batch, open);
     }
     if driver == VectorDriver::GML {
         return open_gml(path, options, batch);
@@ -711,14 +847,25 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
         return open_interlis(path, options, batch);
     }
     let stem = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
+    if driver == VectorDriver::GeoJSON {
+        let Some((layer, source)) = open_geojson(path, stem, batch)? else {
+            return open_layers_whole(path, options, batch);
+        };
+        let source = match options.spatial_filter {
+            Some(rect) => Box::new(EnvelopeSource { inner: source, rect }) as Box<dyn FeatureSource>,
+            None => source,
+        };
+        crate::dataset::layer_selection(&options.layers, &[layer.name.as_str()], Some(path), false)?;
+        let layer = crate::dataset::fix_layer(layer, path, driver);
+        return Ok(vec![FeatureReader::new(layer, source).with_range(options).with_driver(driver)]);
+    }
     let mut has_geometry_field = true;
     let (layer, source): (Layer, Box<dyn FeatureSource>) = match driver {
-        VectorDriver::GeoJSON => open_geojson(path, stem, batch)?,
         VectorDriver::GeoJSONSeq => open_geojson_seq(path, stem, batch)?,
         VectorDriver::CSV => {
             let s = csv::CsvStream::open(path, &options.csv)?;
             has_geometry_field = s.has_geometry_field();
-            (s.layer.clone(), Box::new(CsvSource { s, batch }))
+            (s.layer.clone(), Box::new(CsvSource { s, path: path.to_string(), options: options.csv.clone(), batch }))
         }
         VectorDriver::Shapefile => open_shapefile(path, options, batch)?,
         #[cfg(feature = "flatgeobuf")]
@@ -726,7 +873,11 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
         #[cfg(feature = "parquet")]
         VectorDriver::Parquet => {
             let s = geoparquet::ParquetStream::open(|| geoparquet::open_file(path), stem, None, options.spatial_filter, batch, None, None)?;
-            (s.layer.clone(), Box::new(ParquetSource(s)))
+            let (path_owned, stem_owned, bbox) = (path.to_string(), stem.to_string(), options.spatial_filter);
+            let reopen: ReopenParquet = std::sync::Arc::new(move || {
+                geoparquet::ParquetStream::open(|| geoparquet::open_file(&path_owned), &stem_owned, None, bbox, batch, None, None)
+            });
+            (s.layer.clone(), Box::new(ParquetSource::new(s, reopen)))
         }
         d => return Err(Error::Unsupported(format!("the {} driver is not read as a stream", d.name()))),
     };
@@ -742,7 +893,7 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
     // `open_vector` selects it (the stem selects a single layer either way).
     crate::dataset::layer_selection(&options.layers, &[layer.name.as_str()], Some(path), false)?;
     let layer = crate::dataset::fix_layer(layer, path, driver);
-    Ok(vec![FeatureReader::new(layer, source).with_range(options)])
+    Ok(vec![FeatureReader::new(layer, source).with_range(options).with_driver(driver)])
 }
 
 // OpenStreetMap
@@ -791,6 +942,18 @@ impl Drop for OsmSource {
 
 #[cfg(all(feature = "osm", not(target_family = "wasm")))]
 impl FeatureSource for OsmSource {
+    fn reopen(&self) -> Option<Result<Box<dyn FeatureSource>>> {
+        Some(Ok(Box::new(OsmSource {
+            path: self.path.clone(),
+            layer: self.layer,
+            state: OsmState::Idle,
+            batch: self.batch,
+            pending: Vec::new().into_iter(),
+            sent: false,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        })))
+    }
+
     fn next_batch(&mut self) -> Result<Option<Vec<Feature>>> {
         use crate::drivers::vector::osm;
         loop {
@@ -806,11 +969,17 @@ impl FeatureSource for OsmSource {
                     let (path, mut wanted) = (self.path.clone(), [false; 5]);
                     wanted[self.layer] = true;
                     let cancel = self.cancel.clone();
+                    // The thread reads blocks on the pool: it takes the caller's thread limit and options.
+                    let settings = crate::par::CallerSettings::capture();
                     std::thread::spawn(move || {
-                        let read = File::open(&path).map_err(Error::from).and_then(|mut file| {
-                            osm::read_sorted_pbf_until(&mut file, wanted, &cancel, &mut |_, features| {
-                                // The reader is gone: the stream was dropped.
-                                tx.send(OsmMessage::Features(features)).map_err(|_| Error::InvalidData("the stream was closed".into()))
+                        let read = settings.run(|| {
+                            #[cfg(test)]
+                            crate::par::note_helper("TERRIO_TEST_HELPER");
+                            File::open(&path).map_err(Error::from).and_then(|mut file| {
+                                osm::read_sorted_pbf_until(&mut file, wanted, &cancel, &mut |_, features| {
+                                    // The reader is gone: the stream was dropped.
+                                    tx.send(OsmMessage::Features(features)).map_err(|_| Error::InvalidData("the stream was closed".into()))
+                                })
                             })
                         });
                         let _ = tx.send(OsmMessage::End(read));
@@ -999,12 +1168,17 @@ fn open_interlis(path: &str, options: &VectorOpenOptions, batch: usize) -> Resul
 /// The features of a GeoJSON document: a FeatureCollection read feature by feature.
 struct GeoJsonSource<R: Read> {
     collection: json::Collection<R>,
-    decoder: geojson::FeatureDecoder,
+    decoder: std::sync::Arc<geojson::FeatureDecoder>,
     n: u64,
     batch: usize,
+    reopen: Option<ReopenSource>,
 }
 
 impl<R: Read + Send> FeatureSource for GeoJsonSource<R> {
+    fn reopen(&self) -> Option<Result<Box<dyn FeatureSource>>> {
+        Some((self.reopen.as_ref()?)())
+    }
+
     fn next_batch(&mut self) -> Result<Option<Vec<Feature>>> {
         let mut raw = Vec::new();
         let mut buf = Vec::new();
@@ -1090,9 +1264,9 @@ fn scan_geojson<R: Read>(
     let name = c.members.get("name").and_then(|n| n.as_str()).unwrap_or(stem).to_string();
     let crs = geojson::read_crs_member(c.members.get("crs"), "GeoJSON")?;
     let layer = scan.geojson_layer(&name, crs);
-    let decoder = geojson::FeatureDecoder::new(&layer, &scan);
+    let decoder = std::sync::Arc::new(geojson::FeatureDecoder::new(&layer, &scan));
     let collection = json::Collection::new(open()?)?;
-    Ok(Some((layer, scan, GeoJsonSource { collection, decoder, n: 0, batch })))
+    Ok(Some((layer, scan, GeoJsonSource { collection, decoder, n: 0, batch, reopen: None })))
 }
 
 /// Whether a feature's text holds an integer past the 64-bit signed range, which
@@ -1102,16 +1276,28 @@ fn wide_integer(raw: &[u8]) -> bool {
         && serde_json::from_slice::<serde_json::Value>(raw).is_ok_and(|v| geojson::check_integers(&v).is_err())
 }
 
-fn open_geojson(path: &str, stem: &str, batch: usize) -> Result<(Layer, Box<dyn FeatureSource>)> {
-    let Some((layer, scan, source)) = scan_geojson(|| Ok(File::open(path)?), stem, batch)? else {
-        // A single feature or geometry, small enough to read whole, or a document the whole read
-        // answers otherwise.
-        let mut l = geojson::read(path)?;
-        let features = std::mem::take(&mut l.features);
-        return Ok((l, Box::new(MemorySource { features: features.into_iter(), batch })));
+fn reopen_geojson(path: String, decoder: std::sync::Arc<geojson::FeatureDecoder>, batch: usize) -> Result<Box<dyn FeatureSource>> {
+    let collection = json::Collection::new(File::open(&path)?)?;
+    let path_next = path.clone();
+    let dec_next = decoder.clone();
+    Ok(Box::new(GeoJsonSource {
+        collection,
+        decoder,
+        n: 0,
+        batch,
+        reopen: Some(std::sync::Arc::new(move || reopen_geojson(path_next.clone(), dec_next.clone(), batch))),
+    }))
+}
+
+fn open_geojson(path: &str, stem: &str, batch: usize) -> Result<Option<(Layer, Box<dyn FeatureSource>)>> {
+    let Some((layer, scan, mut source)) = scan_geojson(|| Ok(File::open(path)?), stem, batch)? else {
+        return Ok(None);
     };
     geojson::declare_lists(&layer, &scan);
-    Ok((layer, Box::new(source)))
+    let path_owned = path.to_string();
+    let decoder = source.decoder.clone();
+    source.reopen = Some(std::sync::Arc::new(move || reopen_geojson(path_owned.clone(), decoder.clone(), batch)));
+    Ok(Some((layer, Box::new(source))))
 }
 
 /// The layer of a GeoJSON FeatureCollection, read feature by feature as [`open_geojson`] streams
@@ -1137,8 +1323,9 @@ pub(crate) fn read_geojson_collection<R: Read + Send>(
 
 /// The features of a GeoJSON text sequence, a line each.
 struct SeqSource {
+    path: String,
     r: BufReader<File>,
-    decoder: geojson::FeatureDecoder,
+    decoder: std::sync::Arc<geojson::FeatureDecoder>,
     n: u64,
     batch: usize,
 }
@@ -1158,6 +1345,15 @@ fn next_seq_record(r: &mut BufReader<File>, line: &mut Vec<u8>) -> Result<Option
 }
 
 impl FeatureSource for SeqSource {
+    fn reopen(&self) -> Option<Result<Box<dyn FeatureSource>>> {
+        let (path, decoder, batch) = (self.path.clone(), self.decoder.clone(), self.batch);
+        Some(
+            File::open(&path).map_err(Error::from).map(|f| {
+                Box::new(SeqSource { path, r: BufReader::with_capacity(1 << 20, f), decoder, n: 0, batch }) as Box<dyn FeatureSource>
+            }),
+        )
+    }
+
     fn next_batch(&mut self) -> Result<Option<Vec<Feature>>> {
         let mut raw = Vec::new();
         let mut line = Vec::new();
@@ -1190,19 +1386,26 @@ fn open_geojson_seq(path: &str, stem: &str, batch: usize) -> Result<(Layer, Box<
     observe_batch(&mut scan, &mut raw, true)?;
     let layer = scan.layer(stem, None);
     geojson::declare_lists(&layer, &scan);
-    let decoder = geojson::FeatureDecoder::new(&layer, &scan);
+    let decoder = std::sync::Arc::new(geojson::FeatureDecoder::new(&layer, &scan));
     let r = BufReader::with_capacity(1 << 20, File::open(path)?);
-    Ok((layer, Box::new(SeqSource { r, decoder, n: 0, batch })))
+    Ok((layer, Box::new(SeqSource { path: path.to_string(), r, decoder, n: 0, batch })))
 }
 
 // CSV
 
 struct CsvSource {
     s: csv::CsvStream,
+    path: String,
+    options: crate::CsvOptions,
     batch: usize,
 }
 
 impl FeatureSource for CsvSource {
+    fn reopen(&self) -> Option<Result<Box<dyn FeatureSource>>> {
+        let (path, options, batch) = (self.path.clone(), self.options.clone(), self.batch);
+        Some(csv::CsvStream::open(&path, &options).map(|s| Box::new(CsvSource { s, path, options, batch }) as Box<dyn FeatureSource>))
+    }
+
     fn next_batch(&mut self) -> Result<Option<Vec<Feature>>> {
         self.s.next_rows(self.batch)
     }
@@ -1225,6 +1428,8 @@ struct ShpSource {
     shp_done: bool,
     batch_bytes: usize,
     organize: shapefile::OrganizePolygons,
+    extent: StoredExtent,
+    reopen: Option<ReopenSource>,
 }
 
 impl ShpSource {
@@ -1274,6 +1479,14 @@ fn read_full(r: &mut impl Read, buf: &mut [u8]) -> Result<usize> {
 }
 
 impl FeatureSource for ShpSource {
+    fn stored_extent(&self) -> Result<StoredExtent> {
+        Ok(if self.fid == 0 { self.extent } else { StoredExtent::Unknown })
+    }
+
+    fn reopen(&self) -> Option<Result<Box<dyn FeatureSource>>> {
+        Some((self.reopen.as_ref()?)())
+    }
+
     fn set_batch_bytes(&mut self, bytes: usize) {
         self.batch_bytes = bytes;
     }
@@ -1333,9 +1546,14 @@ struct ShpFilteredSource {
     batch_bytes: usize,
     content: Vec<u8>,
     record: Vec<u8>,
+    reopen: Option<ReopenSource>,
 }
 
 impl FeatureSource for ShpFilteredSource {
+    fn reopen(&self) -> Option<Result<Box<dyn FeatureSource>>> {
+        Some((self.reopen.as_ref()?)())
+    }
+
     fn set_batch_bytes(&mut self, bytes: usize) {
         self.batch_bytes = bytes;
     }
@@ -1405,12 +1623,27 @@ fn open_shapefile(path: &str, options: &crate::VectorOpenOptions, batch: usize) 
         Some(rect) => shapefile::open_qix_candidates(base, rect, shp_len)?,
         None => None,
     };
-    let files = ShpFiles { layer, prj, cpg: shapefile::read_cpg(base), shp: Box::new(shp_file), shp_len, dbf, candidates };
+    let files = ShpFiles {
+        head,
+        layer,
+        prj,
+        cpg: shapefile::read_cpg(base),
+        shp: Box::new(shp_file),
+        shp_len,
+        dbf,
+        candidates,
+        reopen: Some({
+            let (path, options) = (path.to_string(), options.clone());
+            std::sync::Arc::new(move || open_shapefile(&path, &options, batch).map(|(_, s)| s))
+        }),
+    };
     shapefile_source(files, options, batch)
 }
 
 /// A shapefile's files, opened, its `.shp` past its header: what [`shapefile_source`] reads.
 struct ShpFiles {
+    /// The 100-byte `.shp` header.
+    head: [u8; 100],
     /// The layer its `.shp` header gives.
     layer: Layer,
     prj: Option<String>,
@@ -1421,12 +1654,13 @@ struct ShpFiles {
     dbf: Option<(ShpFile, u64)>,
     /// The records its `.qix` finds in the box read, when it has one.
     candidates: Option<Vec<(usize, u64)>>,
+    reopen: Option<ReopenSource>,
 }
 
 /// The stream of the features of a shapefile whose files are open, those in the box of `options`
 /// when it has one.
 fn shapefile_source(files: ShpFiles, options: &crate::VectorOpenOptions, batch: usize) -> Result<(Layer, Box<dyn FeatureSource>)> {
-    let ShpFiles { mut layer, prj, cpg, shp, shp_len, dbf, candidates } = files;
+    let ShpFiles { head, mut layer, prj, cpg, shp, shp_len, dbf, candidates, reopen } = files;
     if prj.is_some() {
         crate::crs::prefetch();
     }
@@ -1461,6 +1695,7 @@ fn shapefile_source(files: ShpFiles, options: &crate::VectorOpenOptions, batch: 
                 batch_bytes: source_bytes(CHUNK_BYTES),
                 content: Vec::new(),
                 record: Vec::new(),
+                reopen,
             }),
         ));
     }
@@ -1489,6 +1724,22 @@ fn shapefile_source(files: ShpFiles, options: &crate::VectorOpenOptions, batch: 
         }
         None => None,
     };
+    let shape_type = i32::from_le_bytes([head[32], head[33], head[34], head[35]]);
+    let dbf_count = dbf.as_ref().map(|(_, _, c)| *c);
+    let extent = if shp_len <= 100 || shape_type == 0 || dbf_count == Some(0) {
+        StoredExtent::Empty
+    } else if dbf.is_some() {
+        // Shapefile headers can include geometries whose DBF records are marked deleted ('*').
+        StoredExtent::Unknown
+    } else {
+        let b = |i: usize| f64::from_le_bytes(head[36 + 8 * i..44 + 8 * i].try_into().expect("8 bytes of a 100-byte header"));
+        let (x0, y0, x1, y1) = (b(0), b(1), b(2), b(3));
+        if [x0, y0, x1, y1].iter().all(|v| v.is_finite()) && x0 <= x1 && y0 <= y1 && (x0, y0, x1, y1) != (0.0, 0.0, 0.0, 0.0) {
+            StoredExtent::Bounds((x0, y0, x1, y1))
+        } else {
+            StoredExtent::Unknown
+        }
+    };
     let fields = layer.schema.len();
     Ok((
         layer,
@@ -1500,6 +1751,8 @@ fn shapefile_source(files: ShpFiles, options: &crate::VectorOpenOptions, batch: 
             shp_done: false,
             batch_bytes: source_bytes(CHUNK_BYTES),
             organize: options.shapefile.method(),
+            extent,
+            reopen,
         }),
     ))
 }
@@ -1523,7 +1776,9 @@ fn remote_shapefile(path: &str, options: &VectorOpenOptions, batch: usize) -> Re
     let Some(remote) = crate::drivers::vector::shapefile_remote::streamed(path)? else { return Ok(None) };
     let layer = shapefile::header_layer(&remote.head, &remote.name)?;
     let prj = remote.prj.and_then(|bytes| shapefile::decode_prj(bytes, &format!("{}.prj", remote.name)));
+    let (path_owned, opts_owned) = (path.to_string(), options.clone());
     let files = ShpFiles {
+        head: remote.head,
         layer,
         prj,
         cpg: remote.cpg,
@@ -1531,6 +1786,11 @@ fn remote_shapefile(path: &str, options: &VectorOpenOptions, batch: usize) -> Re
         shp_len: remote.shp_len,
         dbf: Some((Box::new(remote.dbf), remote.dbf_len)),
         candidates: None,
+        reopen: Some(std::sync::Arc::new(move || {
+            remote_shapefile(&path_owned, &opts_owned, batch)?
+                .map(|r| r.source)
+                .ok_or_else(|| Error::InvalidData("remote shapefile source is no longer available".into()))
+        })),
     };
     let (layer, source) = shapefile_source(files, options, batch.max(1))?;
     let shown = path.trim().split(['?', '#']).next().unwrap_or(path);
@@ -1550,6 +1810,11 @@ struct FgbSource {
     batch: usize,
     batch_bytes: usize,
     bbox: Option<(f64, f64, f64, f64)>,
+    /// The file's columns to read, all without it.
+    keep: Option<Vec<usize>>,
+    /// The record batches decoded ahead and what they are decoded from.
+    #[cfg(feature = "parquet")]
+    ahead: FgbAhead,
     /// Set for a remote file read in place, from `data_start`: see [`FgbSource::open_remote`].
     #[cfg(remote)]
     remote: Option<FgbRemote>,
@@ -1559,6 +1824,19 @@ struct FgbSource {
     /// Whether a batch was asked for.
     #[cfg(remote)]
     started: bool,
+}
+
+/// The record batches a [`FgbSource`] decoded ahead, in the file's order.
+#[cfg(all(feature = "flatgeobuf", feature = "parquet"))]
+#[derive(Default)]
+struct FgbAhead {
+    batches: VecDeque<Result<arrow_array::RecordBatch>>,
+    /// The decoded piece currently being sliced into `rows`-sized batches, with the next row offset.
+    current: Option<(arrow_array::RecordBatch, usize)>,
+    /// The bytes read beyond the last piece decoded.
+    cut: Vec<u8>,
+    /// Whether the last feature was read.
+    ended: bool,
 }
 
 /// What a [`FgbSource`] reading a remote file in place knows of it.
@@ -1574,6 +1852,21 @@ struct FgbRemote {
 
 #[cfg(feature = "flatgeobuf")]
 impl FeatureSource for FgbSource {
+    fn stored_extent(&self) -> Result<StoredExtent> {
+        if self.bbox.is_some() || self.fid != 0 {
+            return Ok(StoredExtent::Unknown);
+        }
+        if let Some([x0, y0, x1, y1]) = self.header.extent
+            && [x0, y0, x1, y1].iter().all(|v| v.is_finite())
+            && x0 <= x1
+            && y0 <= y1
+            && (x0, y0, x1, y1) != (0.0, 0.0, 0.0, 0.0)
+        {
+            return Ok(StoredExtent::Bounds((x0, y0, x1, y1)));
+        }
+        Ok(StoredExtent::Unknown)
+    }
+
     fn set_batch_bytes(&mut self, bytes: usize) {
         self.batch_bytes = bytes;
     }
@@ -1591,10 +1884,12 @@ impl FeatureSource for FgbSource {
             };
             return Some(FgbSource::open(copy.as_str(), self.batch, self.bbox).map(|(_, mut source)| {
                 source._copy = Some(copy);
+                source.keep = self.keep.clone();
                 Box::new(source) as Box<dyn FeatureSource>
             }));
         }
         Some(FgbSource::open(&self.path, self.batch, self.bbox).map(|(_, source)| {
+            let source = Self { keep: self.keep.clone(), ..source };
             // Read from the copy of the remote file this source reads.
             #[cfg(remote)]
             let source = Self { _copy: self._copy.clone(), ..source };
@@ -1602,16 +1897,48 @@ impl FeatureSource for FgbSource {
         }))
     }
 
-    fn next_batch(&mut self) -> Result<Option<Vec<Feature>>> {
-        #[cfg(remote)]
-        if !std::mem::replace(&mut self.started, true)
-            && let Some(remote) = &self.remote
-            && let Some(copy) = remote.copy.get()
-        {
-            let mut file = File::open(copy.as_str())?;
-            file.seek(SeekFrom::Start(remote.data_start))?;
-            (self.r, self._copy) = (BufReader::with_capacity(1 << 20, Box::new(file) as Box<dyn Read + Send>), Some(copy.clone()));
+    fn select_columns(&mut self, keep: &[usize]) -> Result<bool> {
+        self.keep = Some(keep.iter().map(|&i| self.keep.as_ref().map_or(i, |kept| kept[i])).collect());
+        Ok(true)
+    }
+
+    #[cfg(feature = "parquet")]
+    fn next_record_batch(&mut self, enc: &crate::arrow::ArrowEncoder, max: usize) -> Option<Result<Option<arrow_array::RecordBatch>>> {
+        // Under a bbox, the envelopes of decoded geometries choose the features.
+        if self.bbox.is_some() || !fgb::columns::fits(enc, &self.header, self.keep.as_deref()) {
+            return None;
         }
+        let rows = self.batch.min(max).max(1);
+        if let Some((batch, offset)) = &mut self.ahead.current {
+            let take = rows.min(batch.num_rows() - *offset);
+            let slice = batch.slice(*offset, take);
+            *offset += take;
+            if *offset == batch.num_rows() {
+                self.ahead.current = None;
+            }
+            return Some(Ok(Some(slice)));
+        }
+        if self.ahead.batches.is_empty() && !self.ahead.ended {
+            self.decode_ahead(enc, rows);
+        }
+        let batch = match self.ahead.batches.pop_front() {
+            Some(Ok(batch)) if batch.num_rows() > rows => {
+                let slice = batch.slice(0, rows);
+                self.ahead.current = Some((batch, rows));
+                Ok(Some(slice))
+            }
+            Some(Ok(batch)) => Ok(Some(batch)),
+            Some(Err(e)) => {
+                self.ahead = FgbAhead { ended: true, ..Default::default() };
+                Err(e)
+            }
+            None => Ok(None),
+        };
+        Some(batch)
+    }
+
+    fn next_batch(&mut self) -> Result<Option<Vec<Feature>>> {
+        self.start()?;
         let (mut raw, mut bytes) = (Vec::new(), 0);
         while raw.len() < self.batch && bytes < self.batch_bytes {
             let mut len = [0u8; 4];
@@ -1644,6 +1971,9 @@ impl FeatureSource for FgbSource {
         if let Some(rect) = self.bbox {
             features.retain(|feature| fgb::intersects(feature, rect));
         }
+        if let Some(keep) = &self.keep {
+            keep_fields(&mut features, keep);
+        }
         Ok(Some(features))
     }
 }
@@ -1656,6 +1986,139 @@ fn open_fgb(path: &str, batch: usize, bbox: Option<(f64, f64, f64, f64)>) -> Res
 
 #[cfg(feature = "flatgeobuf")]
 impl FgbSource {
+    /// Turns a remote file read in place to the copy of it made since it was opened, if any,
+    /// before the first batch is read.
+    fn start(&mut self) -> Result<()> {
+        #[cfg(remote)]
+        if !std::mem::replace(&mut self.started, true)
+            && let Some(remote) = &self.remote
+            && let Some(copy) = remote.copy.get()
+        {
+            let mut file = File::open(copy.as_str())?;
+            file.seek(SeekFrom::Start(remote.data_start))?;
+            (self.r, self._copy) = (BufReader::with_capacity(1 << 20, Box::new(file) as Box<dyn Read + Send>), Some(copy.clone()));
+        }
+        Ok(())
+    }
+
+    /// Decodes the next record batches of `enc`, one per piece and up to one piece per thread
+    /// (capped at `MAX_PIECES`), of about half of `batch_bytes` in the file each. An error follows
+    /// the batches read before it.
+    #[cfg(feature = "parquet")]
+    fn decode_ahead(&mut self, enc: &crate::arrow::ArrowEncoder, rows: usize) {
+        /// The most pieces of the file held at once, on hosts of many cores.
+        const MAX_PIECES: usize = 8;
+        let mut pieces: Vec<(Vec<u8>, Vec<usize>, u64)> = Vec::new();
+        let mut failed = None;
+        while pieces.len() < crate::par::threads().clamp(1, MAX_PIECES) && !self.ahead.ended {
+            match self.read_piece(rows) {
+                Ok((data, starts, error)) => {
+                    if !starts.is_empty() {
+                        let first = self.fid;
+                        self.fid += starts.len() as u64;
+                        pieces.push((data, starts, first));
+                    }
+                    self.ahead.ended |= error.is_some();
+                    failed = error;
+                }
+                Err(e) => (failed, self.ahead.ended) = (Some(e), true),
+            }
+        }
+        if self.ahead.ended
+            && failed.is_none()
+            && let Err(e) = fgb::check_count(self.fid, self.header.features_count)
+        {
+            failed = Some(e);
+        }
+        let (h, keep) = (&self.header, self.keep.as_deref());
+        let decoded = crate::par::map_range_coarse(pieces.len(), |i| {
+            let (data, starts, first) = &pieces[i];
+            match fgb::columns::record_batch(data, starts, h, keep, *first, enc) {
+                Ok(batch) => (Some(batch), None),
+                Err((k, err)) => {
+                    // On the cold error path, keep complete `rows`-sized batches before the
+                    // failing feature so callers still receive the valid prefix in file order.
+                    let good = (k / rows) * rows;
+                    let prefix = (good > 0)
+                        .then(|| fgb::columns::record_batch(&data[..starts[good]], &starts[..good], h, keep, *first, enc).ok())
+                        .flatten();
+                    (prefix, Some(err))
+                }
+            }
+        });
+        for (batch, error) in decoded {
+            if let Some(batch) = batch {
+                self.ahead.batches.push_back(Ok(batch));
+            }
+            if let Some(e) = error {
+                self.ahead.batches.push_back(Err(e));
+                return;
+            }
+        }
+        if let Some(e) = failed {
+            self.ahead.batches.push_back(Err(e));
+        }
+    }
+
+    /// The next piece of the file, of about `rows` features but no more than about half of
+    /// `batch_bytes` (and not so few that threads have little to do), and where each of its features
+    /// starts: a multiple of `rows` features when it holds as many, so that the batches made of it
+    /// are full. The last one when `ahead.ended` is then set, with an error if the file is cut
+    /// short or an I/O error occurs after these features.
+    #[cfg(feature = "parquet")]
+    fn read_piece(&mut self, rows: usize) -> Result<(Vec<u8>, Vec<usize>, Option<Error>)> {
+        self.start()?;
+        /// The least a piece holds, in bytes, when `batch_bytes` allows as much.
+        const LEAST: usize = 256 << 10;
+        // Half of what a batch may take, as the pieces of every thread are held together.
+        let most = self.batch_bytes.div_ceil(2).max(1);
+        let mut data = std::mem::take(&mut self.ahead.cut);
+        let (mut starts, mut at, mut cut_short) = (Vec::new(), 0, None);
+        loop {
+            // The size of the feature at `at`, once its prefix is read.
+            let size = data.get(at..).and_then(|b| b.first_chunk()).map(|b| u32::from_le_bytes(*b) as usize);
+            let end = size.map_or(at.checked_add(4), |n| at.checked_add(4)?.checked_add(n));
+            let end = end.ok_or_else(|| Error::InvalidData("FlatGeobuf: a feature too large for this platform".into()))?;
+            if size.is_some() && end <= data.len() {
+                starts.push(at);
+                at = end;
+                continue;
+            }
+            // What `rows` features take, by the size of those read so far.
+            let piece = at.checked_div(starts.len()).map_or(0, |size| rows.saturating_mul(size + 1)).max(LEAST).min(most);
+            if self.ahead.ended || at >= piece {
+                if self.ahead.ended && cut_short.is_none() && data.len() > at {
+                    let what = if size.is_none() { "feature size" } else { "feature" };
+                    cut_short = Some(Error::InvalidData(format!("FlatGeobuf: truncated {what}")));
+                }
+                break;
+            }
+            // Read as it comes rather than allocated from the (untrusted) size: the rest of a
+            // piece, or of a feature that goes beyond it.
+            let want = end.max(piece) - data.len();
+            data.reserve(want.min(piece));
+            match (&mut self.r).take(want as u64).read_to_end(&mut data) {
+                Ok(got) if got < want => self.ahead.ended = true,
+                Ok(_) => {}
+                Err(e) => {
+                    self.ahead.ended = true;
+                    cut_short = Some(e.into());
+                }
+            }
+        }
+        if self.ahead.ended {
+            data.truncate(at);
+        } else {
+            if starts.len() > rows {
+                let full = starts.len() - starts.len() % rows;
+                at = starts.get(full).copied().unwrap_or(at);
+                starts.truncate(full);
+            }
+            self.ahead.cut = data.split_off(at);
+        }
+        Ok((data, starts, cut_short))
+    }
+
     /// The features whose bounding box intersects `bbox`, as the eager reader keeps them (through
     /// the index when there is one): found while scanning, without the index.
     fn open(path: &str, batch: usize, bbox: Option<(f64, f64, f64, f64)>) -> Result<(Layer, Self)> {
@@ -1682,6 +2145,9 @@ impl FgbSource {
             batch,
             batch_bytes: source_bytes(CHUNK_BYTES),
             bbox,
+            keep: None,
+            #[cfg(feature = "parquet")]
+            ahead: FgbAhead::default(),
             #[cfg(remote)]
             remote: None,
             #[cfg(remote)]
@@ -1905,23 +2371,66 @@ fn file_names_stac_member(path: &std::path::Path) -> Result<bool> {
 // GeoParquet
 
 #[cfg(feature = "parquet")]
-struct ParquetSource(geoparquet::ParquetStream);
+struct ParquetSource {
+    stream: geoparquet::ParquetStream,
+    reopen: ReopenParquet,
+    keep: Option<Vec<usize>>,
+    skip_geometry: bool,
+    filtered: bool,
+}
+
+#[cfg(feature = "parquet")]
+impl ParquetSource {
+    fn new(stream: geoparquet::ParquetStream, reopen: ReopenParquet) -> Self {
+        Self { stream, reopen, keep: None, skip_geometry: false, filtered: false }
+    }
+}
 
 #[cfg(feature = "parquet")]
 impl FeatureSource for ParquetSource {
+    fn stored_extent(&self) -> Result<StoredExtent> {
+        Ok(self.stream.stored_extent())
+    }
+
+    fn reopen(&self) -> Option<Result<Box<dyn FeatureSource>>> {
+        if self.filtered {
+            return None;
+        }
+        let (reopen, keep, skip_geometry) = (self.reopen.clone(), self.keep.clone(), self.skip_geometry);
+        Some((reopen)().and_then(|mut stream| {
+            if let Some(keep) = &keep {
+                stream.select_columns(keep)?;
+            }
+            if skip_geometry {
+                stream.skip_geometry()?;
+            }
+            Ok(Box::new(ParquetSource { stream, reopen, keep, skip_geometry, filtered: false }) as Box<dyn FeatureSource>)
+        }))
+    }
+
     fn filter_attributes(&mut self, expression: &crate::ops::sql::Expression) -> Result<()> {
-        self.0.filter_attributes(expression)
+        self.stream.filter_attributes(expression)?;
+        self.filtered = true;
+        Ok(())
     }
     fn next_batch(&mut self) -> Result<Option<Vec<Feature>>> {
-        self.0.next_batch()
+        self.stream.next_batch()
     }
 
     fn select_columns(&mut self, keep: &[usize]) -> Result<bool> {
-        self.0.select_columns(keep)
+        if !self.stream.select_columns(keep)? {
+            return Ok(false);
+        }
+        self.keep = Some(keep.iter().map(|&i| self.keep.as_ref().map_or(i, |kept| kept[i])).collect());
+        Ok(true)
     }
 
     fn skip_geometry(&mut self) -> Result<bool> {
-        self.0.skip_geometry()
+        if !self.stream.skip_geometry()? {
+            return Ok(false);
+        }
+        self.skip_geometry = true;
+        Ok(true)
     }
 }
 
@@ -1940,6 +2449,7 @@ struct GpkgSource {
     n: i64,
     batch: usize,
     batch_bytes: usize,
+    reopen: ReopenSource,
 }
 
 #[cfg(feature = "sqlite")]
@@ -1956,6 +2466,34 @@ enum GpkgRows {
 
 #[cfg(feature = "sqlite")]
 impl FeatureSource for GpkgSource {
+    fn stored_extent(&self) -> Result<StoredExtent> {
+        if self.bbox.is_some() || self.filter.is_some() || self.n != 0 {
+            return Ok(StoredExtent::Unknown);
+        }
+        let count = gpkg_read::stored_feature_count(&self.db, &self.def.layer.name)?;
+        if count == Some(0) {
+            return Ok(StoredExtent::Empty);
+        }
+        // Matches GDAL's OGRGeoPackageTableLayer::IGetExtent when `gpkg_ogr_contents` records a
+        // non-zero count alongside `gpkg_contents` bounds; tables without a count fall back to
+        // scanning so all-NULL geometry tables are handled identically to eager reads.
+        if count.is_some()
+            && let Some((x0, y0, x1, y1)) = gpkg_read::stored_extent(&self.db, &self.def.layer.name)?
+            && x0 <= x1
+            && y0 <= y1
+        {
+            return Ok(StoredExtent::Bounds((x0, y0, x1, y1)));
+        }
+        Ok(StoredExtent::Unknown)
+    }
+
+    fn reopen(&self) -> Option<Result<Box<dyn FeatureSource>>> {
+        if self.filter.is_some() {
+            return None;
+        }
+        Some((self.reopen)())
+    }
+
     fn filter_attributes(&mut self, expression: &crate::ops::sql::Expression) -> Result<()> {
         if self.n != 0 {
             return Err(Error::InvalidArgument("attribute filters must precede the first batch".into()));
@@ -2038,14 +2576,48 @@ pub(crate) fn open_remote_gpkg(remote: &crate::http::Remote) -> Result<(crate::h
 /// Opens the layers of a GeoPackage as streams, the file's pages read through `open` (the file
 /// is opened again for each layer).
 #[cfg(feature = "sqlite")]
-fn open_gpkg(
-    path: &str,
-    options: &VectorOpenOptions,
-    batch: usize,
-    open: impl Fn() -> Result<sqlite::FileDb>,
-) -> Result<Vec<FeatureReader>> {
+fn open_gpkg(path: &str, options: &VectorOpenOptions, batch: usize, open: OpenGpkgDb) -> Result<Vec<FeatureReader>> {
     // Without `max_rows`, every layer is opened.
     Ok(open_gpkg_within(path, options, batch, open, None)?.unwrap_or_default())
+}
+
+#[cfg(feature = "sqlite")]
+fn make_gpkg_reopen(
+    open: OpenGpkgDb,
+    c: gpkg_read::Content,
+    json_columns: gpkg_read::JsonColumns,
+    bbox: Option<gpkg_read::Rect>,
+    batch: usize,
+) -> ReopenSource {
+    std::sync::Arc::new(move || -> Result<Box<dyn FeatureSource>> {
+        let db = open()?;
+        let def = gpkg_read::layer_def(&db, &c, &json_columns)?;
+        let (root, sql) = db.table_root(&c.name)?;
+        let columns = crate::drivers::sqlite::column_types(&sql).len();
+        let rowid_col = crate::drivers::sqlite::rowid_column(&sql);
+        let candidates = match (&def.geom_name, bbox, def.fid_col) {
+            (Some(g), Some(rect), Some(_)) => gpkg_read::rtree_candidates(&db, &format!("rtree_{}_{g}", c.name), rect)?,
+            _ => None,
+        };
+        let rows = match candidates {
+            Some(ids) => GpkgRows::Lookup { root, ids: ids.into_iter(), fetched: 0 },
+            None => GpkgRows::Scan(db.cursor(root)),
+        };
+        let reopen = make_gpkg_reopen(open.clone(), c.clone(), json_columns.clone(), bbox, batch);
+        Ok(Box::new(GpkgSource {
+            db,
+            def,
+            columns,
+            rowid_col,
+            rows,
+            bbox,
+            filter: None,
+            n: 0,
+            batch,
+            batch_bytes: source_bytes(CHUNK_BYTES),
+            reopen,
+        }))
+    })
 }
 
 /// [`open_gpkg`] for a read by ranges that a download would serve as well: with `file_pages`, the
@@ -2061,7 +2633,7 @@ fn open_gpkg_within(
     path: &str,
     options: &VectorOpenOptions,
     batch: usize,
-    open: impl Fn() -> Result<sqlite::FileDb>,
+    open: OpenGpkgDb,
     file_pages: Option<u64>,
 ) -> Result<Option<Vec<FeatureReader>>> {
     let db = open()?;
@@ -2077,6 +2649,7 @@ fn open_gpkg_within(
     crate::crs::prefetch();
     let (mut out, mut touched) = (Vec::new(), 0u64);
     for c in layers.iter().zip(selected).filter_map(|(c, keep)| keep.then_some(c)) {
+        let open_layer = make_gpkg_reopen(open.clone(), c.clone(), json_columns.clone(), options.spatial_filter, batch);
         let db = open()?;
         let def = gpkg_read::layer_def(&db, c, &json_columns)?;
         let (root, sql) = db.table_root(&c.name)?;
@@ -2118,8 +2691,19 @@ fn open_gpkg_within(
             None => GpkgRows::Scan(db.cursor(root)),
         };
         let layer = crate::dataset::fix_layer(def.layer.clone(), path, VectorDriver::GPKG);
-        let source =
-            GpkgSource { db, def, columns, rowid_col, rows, bbox, filter: None, n: 0, batch, batch_bytes: source_bytes(CHUNK_BYTES) };
+        let source = GpkgSource {
+            db,
+            def,
+            columns,
+            rowid_col,
+            rows,
+            bbox,
+            filter: None,
+            n: 0,
+            batch,
+            batch_bytes: source_bytes(CHUNK_BYTES),
+            reopen: open_layer,
+        };
         out.push(FeatureReader::new(layer, Box::new(source)).with_range(options));
     }
     Ok(Some(out))
@@ -2145,7 +2729,7 @@ pub(crate) fn read_remote_gpkg_in(path: &str, options: &VectorOpenOptions) -> Re
     let Ok((reader, http)) = open_remote_gpkg(&remote) else { return Ok(None) };
     // Pinned, as the download rejects a file that changes while it is read: pages of two
     // versions could find rows the R-tree of neither holds.
-    let open = || sqlite::FileDb::open_remote_with(reader.clone(), &http, None, true);
+    let open: OpenGpkgDb = std::sync::Arc::new(move || sqlite::FileDb::open_remote_with(reader.clone(), &http, None, true));
     let Ok(db) = open() else { return Ok(None) };
     // Without its query, as the download selects and names layers (a signed query may hold a `/`).
     let shown = path.trim().split(['?', '#']).next().unwrap_or(path);
@@ -2155,7 +2739,8 @@ pub(crate) fn read_remote_gpkg_in(path: &str, options: &VectorOpenOptions) -> Re
 
 fn open_layers_whole(path: &str, options: &VectorOpenOptions, batch: usize) -> Result<Vec<FeatureReader>> {
     let ds = crate::open_vector(path, options)?;
-    Ok(ds.into_resolved_layers().into_iter().map(|l| FeatureReader::whole(l, batch)).collect())
+    let driver = ds.driver;
+    Ok(ds.into_resolved_layers().into_iter().map(|l| FeatureReader::whole(l, batch).with_driver(driver)).collect())
 }
 
 // Writers
@@ -2249,7 +2834,7 @@ pub fn needs_profile(driver: VectorDriver, layer: &Layer) -> bool {
 /// Whether the input is profiled before the output is created: when the writer
 /// [`needs_profile`], and for a GeoPackage whose declared geometry type is preserved, so that a
 /// feature of another type is refused before an existing output is replaced.
-fn profile_first(driver: VectorDriver, layer: &Layer, options: &VectorWriteOptions) -> bool {
+pub(crate) fn profile_first(driver: VectorDriver, layer: &Layer, options: &VectorWriteOptions) -> bool {
     needs_profile(driver, layer)
         || driver == VectorDriver::GPKG && options.preserve_declared_geometry_type
         // A GeoArrow geometry column takes its type from the features.
@@ -3036,7 +3621,7 @@ impl ShpSink {
         dbf.write_all(&enc.dbf_header(0))?;
         std::fs::write(base.with_extension("cpg"), "UTF-8")?;
         let prj_path = base.with_extension("prj");
-        let prj = crate::drivers::vector::output_wkt(layer);
+        let prj = shapefile::prj_wkt(layer);
         let has_prj = prj.is_some();
         match prj {
             Some(wkt) => std::fs::write(prj_path, wkt)?,
@@ -3112,18 +3697,24 @@ impl ParquetSink {
             let (tx, rx) = std::sync::mpsc::sync_channel::<geoparquet::EncodedBatch>(2);
             let abort = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let aborted = abort.clone();
+            // The thread writing row groups encodes them on the pool: it takes the caller's thread limit and options.
+            let settings = crate::par::CallerSettings::capture();
             let handle = std::thread::spawn(move || {
-                for batch in rx {
-                    // Dropped unfinished: the rest is not encoded.
-                    if aborted.load(std::sync::atomic::Ordering::SeqCst) {
-                        break;
+                settings.run(|| {
+                    #[cfg(test)]
+                    crate::par::note_helper("TERRIO_TEST_HELPER");
+                    for batch in rx {
+                        // Dropped unfinished: the rest is not encoded.
+                        if aborted.load(std::sync::atomic::Ordering::SeqCst) {
+                            break;
+                        }
+                        writer.push(batch)?;
                     }
-                    writer.push(batch)?;
-                }
-                if !aborted.load(std::sync::atomic::Ordering::SeqCst) {
-                    writer.close()?.flush()?;
-                }
-                Ok(())
+                    if !aborted.load(std::sync::atomic::Ordering::SeqCst) {
+                        writer.close()?.flush()?;
+                    }
+                    Ok(())
+                })
             });
             Self { enc, remote, failed: false, encoder: Some((tx, handle)), abort }
         }
@@ -3271,10 +3862,21 @@ impl ArrowStream {
 
     /// The next record batch; `None` at the end. A layer without features gives one empty batch.
     pub fn next_batch(&mut self) -> Result<Option<arrow_array::RecordBatch>> {
-        match self.reader.read_chunk(self.batch)? {
-            Some(c) => {
+        let result = match self.reader.next_record_batch(&self.enc, self.batch) {
+            Some(batch) => batch,
+            None => self.reader.read_chunk(self.batch).and_then(|c| c.map(|c| self.enc.encode(&c.features)).transpose()),
+        };
+        let batch = match result {
+            Ok(batch) => batch,
+            Err(e) => {
                 self.started = true;
-                self.enc.encode(&c.features).map(Some)
+                return Err(e);
+            }
+        };
+        match batch {
+            Some(batch) => {
+                self.started = true;
+                Ok(Some(batch))
             }
             None if !self.started => {
                 self.started = true;
@@ -3460,7 +4062,9 @@ pub(crate) fn same_dataset(src: &str, dst: &str, output: VectorDriver) -> bool {
 /// id (as osmium, Geofabrik and the planet write them) are read a block at a time.
 pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     options.open.oapif.validate_source(src)?;
-    crate::dataset::ensure_vector_options_apply(&options.write, options.write.driver.or_else(|| VectorDriver::for_extension(dst)))?;
+    let dst_driver = options.write.driver.or_else(|| VectorDriver::for_extension(dst));
+    crate::dataset::ensure_vector_options_apply(&options.write, dst_driver)?;
+    crate::dataset::ensure_vector_output(dst, dst_driver)?;
 
     // The source is read by the driver its name points to (OpenStreetMap files by a reader of their
     // own), as `open_vector` reads it: judged as that open judges a dataset.
@@ -3505,17 +4109,36 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     if options.translate.layer_name.is_some() && readers.len() > 1 {
         return Err(Error::InvalidArgument("a new layer name needs a single input layer: choose one".into()));
     }
+    // Whole-layer fallback so MultiCurve uniform single-part type inference matches
+    // `ops::geometry::singleparts` and `vector_filter::translate_layer`.
+    if options.translate.geometry_op == Some(crate::ops::vector_geom::GeometryOp::Singlepart)
+        && options.translate.geometry_type.is_none()
+        && readers.iter().any(|r| r.layer().geom_type == Some(crate::GeometryType::MultiCurve))
+    {
+        drop(readers);
+        return convert_whole(src, dst, options);
+    }
+    // `Vertices` expands each coordinate into a Point feature with copied attributes and four
+    // provenance fields, so cap input chunk bytes to keep expanded chunks bounded.
+    let vertices_scale = if options.translate.geometry_op == Some(crate::ops::vector_geom::GeometryOp::Vertices) { 8 } else { 1 };
     match readers.len() {
         0 => return Err(Error::InvalidArgument("no layers to write".into())),
         1 => {}
         #[cfg(feature = "sqlite")]
         _ if driver == VectorDriver::GPKG => {
             for r in &mut readers {
-                r.set_chunk_bytes(AHEAD_CHUNK_BYTES);
+                r.set_chunk_bytes(AHEAD_CHUNK_BYTES / vertices_scale);
             }
             let mut translators = readers.iter().map(|r| Translator::new(r.layer(), &options.translate)).collect::<Result<Vec<_>>>()?;
             let schemas: Vec<Layer> = translators.iter().map(|t| t.schema().clone()).collect();
-            let staged = stage_output(dst, driver)?;
+            let staged = match prepare_staged_output(dst, driver)? {
+                StagedDestination::Direct => None,
+                StagedDestination::Staged(s) => Some(s),
+                StagedDestination::UnsafeExisting => {
+                    drop(readers);
+                    return convert_whole(src, dst, options);
+                }
+            };
             let Some(mut sink) = GpkgLayersSink::create(
                 written_path(&staged, dst),
                 &schemas,
@@ -3539,7 +4162,7 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
         #[cfg(all(feature = "tiles", not(target_family = "wasm")))]
         _ if matches!(driver, VectorDriver::PMTiles | VectorDriver::MBTiles | VectorDriver::MVT) => {
             for r in &mut readers {
-                r.set_chunk_bytes(AHEAD_CHUNK_BYTES);
+                r.set_chunk_bytes(AHEAD_CHUNK_BYTES / vertices_scale);
                 select_early(r, &options.translate)?;
             }
             let mut translators = readers.iter().map(|r| Translator::new(r.layer(), &options.translate)).collect::<Result<Vec<_>>>()?;
@@ -3557,9 +4180,7 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
         }
         _ => return Err(one_layer_only(driver)),
     }
-    let ahead =
-        matches!(driver, VectorDriver::GPKG | VectorDriver::FlatGeobuf | VectorDriver::PMTiles | VectorDriver::MBTiles | VectorDriver::MVT);
-    let chunk_bytes = if ahead { AHEAD_CHUNK_BYTES } else { CHUNK_BYTES };
+    let chunk_bytes = (if writes_ahead(driver) { AHEAD_CHUNK_BYTES } else { CHUNK_BYTES }) / vertices_scale;
     let mut reader = readers.remove(0);
     // A layer that needs a profile is read again from the source it was opened from (a GML layer
     // without the first pass that found its fields, a remote FlatGeobuf file from its one download),
@@ -3588,13 +4209,42 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     } else {
         None
     };
-    let staged = stage_output(dst, driver)?;
-    let write = staged_options(&staged, dst, driver, &options.write);
-    let mut writer = FeatureWriter::create(written_path(&staged, dst), translator.schema(), profile.as_ref(), &write)?;
+    let schema = translator.schema().clone();
+    let next = move || if translator.is_done() { Ok(None) } else { reader.read_chunk(chunk)?.map(|c| translator.apply(c)).transpose() };
+    if write_layer(dst, driver, &schema, profile.as_ref(), &options.write, next)? {
+        return Ok(());
+    }
+    convert_whole(src, dst, options)
+}
+
+/// Whether the writer takes its chunks from a thread that reads the next one meanwhile.
+fn writes_ahead(driver: VectorDriver) -> bool {
+    matches!(driver, VectorDriver::GPKG | VectorDriver::FlatGeobuf | VectorDriver::PMTiles | VectorDriver::MBTiles | VectorDriver::MVT)
+}
+
+/// Writes the chunks `next` gives, until it gives `None`, to a new dataset `dst` of one layer with
+/// the fields, geometry type and CRS of `schema`. `profile` is that of all the features, for a
+/// driver that needs one ([`profile_first`]). A write that fails leaves no output, or the file that
+/// was there. `false`, with nothing read or written, when a file there could not be kept: the
+/// caller then makes sure of the features before it writes.
+pub(crate) fn write_layer(
+    dst: &str,
+    driver: VectorDriver,
+    schema: &Layer,
+    profile: Option<&LayerProfile>,
+    options: &VectorWriteOptions,
+    mut next: impl FnMut() -> Result<Option<Layer>> + Send,
+) -> Result<bool> {
+    let staged = match prepare_staged_output(dst, driver)? {
+        StagedDestination::Direct => None,
+        StagedDestination::Staged(s) => Some(s),
+        StagedDestination::UnsafeExisting => return Ok(false),
+    };
+    let write = staged_options(&staged, dst, driver, options);
+    let mut writer = FeatureWriter::create(written_path(&staged, dst), schema, profile, &write)?;
     let has_output = writer.sink.has_output();
     let written = (|| {
-        let mut next = || if translator.is_done() { Ok(None) } else { reader.read_chunk(chunk)?.map(|c| translator.apply(c)).transpose() };
-        if ahead {
+        if writes_ahead(driver) {
             write_ahead(next, |c| writer.write_owned(c))?;
         } else {
             while let Some(c) = next()? {
@@ -3605,19 +4255,22 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     })();
     #[cfg(all(feature = "tiles", not(target_family = "wasm")))]
     if matches!(driver, VectorDriver::PMTiles | VectorDriver::MBTiles | VectorDriver::MVT) {
-        return written;
+        return written.map(|()| true);
     }
     if staged.is_none() && (!has_output || driver == VectorDriver::FlatGeobuf) {
         // Buffered writers own their whole-write errors; FlatGeobuf publishes a staged file.
-        return written;
+        return written.map(|()| true);
     }
-    finish_output(dst, driver, staged, written)
+    finish_output(dst, driver, staged, written).map(|()| true)
 }
 
 /// Writes the chunks `next` gives with `write` until `next` gives `None`: the next chunk is read
 /// on another thread while one is written (in turn on WebAssembly), so that writing, often
 /// serial, does not keep the threads reading idle. At most one chunk waits to be written.
-fn write_ahead(mut next: impl FnMut() -> Result<Option<Layer>> + Send, mut write: impl FnMut(Layer) -> Result<()>) -> Result<()> {
+pub(crate) fn write_ahead(
+    mut next: impl FnMut() -> Result<Option<Layer>> + Send,
+    mut write: impl FnMut(Layer) -> Result<()>,
+) -> Result<()> {
     #[cfg(target_family = "wasm")]
     {
         while let Some(c) = next()? {
@@ -3631,16 +4284,19 @@ fn write_ahead(mut next: impl FnMut() -> Result<Option<Layer>> + Send, mut write
         let settings = crate::par::CallerSettings::capture();
         s.spawn(move || {
             loop {
-                let c = settings.run(&mut next);
+                // Warnings are kept per thread: the caller's takes those of the reading.
+                let (c, warnings) = crate::warnings::capture(|| settings.run(&mut next));
                 let end = !matches!(c, Ok(Some(_)));
                 // The receiver is gone when writing failed.
-                if tx.send(c).is_err() || end {
+                if tx.send((c, warnings)).is_err() || end {
                     return;
                 }
             }
         });
         loop {
-            match rx.recv().map_err(|_| Error::InvalidData("the chunk reader stopped".into()))?? {
+            let (c, warnings) = rx.recv().map_err(|_| Error::InvalidData("the chunk reader stopped".into()))?;
+            warnings.into_iter().for_each(crate::warnings::warn);
+            match c? {
                 Some(c) => write(c)?,
                 None => return Ok(()),
             }
@@ -3669,15 +4325,153 @@ fn one_layer_only(driver: VectorDriver) -> Error {
     Error::InvalidArgument(format!("the {} format holds one layer: choose a layer, or write a GeoPackage", driver.name()))
 }
 
-/// The temporary file beside an output that is already there, where a streamed conversion to a
-/// driver that writes one file goes, renamed over it by [`finish_output`] once written: a conversion
-/// that fails then leaves that file as it was. The drivers left out do not need it: a FlatGeobuf is
-/// staged by its own writer, tiles are written when the features are all read, and a Shapefile is
-/// several files (its profile pass reads the source before they are created).
-fn stage_output(dst: &str, driver: VectorDriver) -> Result<Option<Staged>> {
-    let one_file =
-        matches!(driver, VectorDriver::GeoJSON | VectorDriver::GeoJSONSeq | VectorDriver::CSV | VectorDriver::GPKG | VectorDriver::Parquet);
-    if one_file { stage_existing(dst) } else { Ok(None) }
+fn is_staged_single_file(driver: VectorDriver) -> bool {
+    matches!(driver, VectorDriver::GeoJSON | VectorDriver::GeoJSONSeq | VectorDriver::CSV | VectorDriver::GPKG | VectorDriver::Parquet)
+}
+
+/// Whether an output can be written again from its start: not a pipe or a device.
+pub(crate) fn can_start_over(dst: &str) -> bool {
+    let crate::vfs::Location::Local(local) = crate::vfs::Location::parse(dst) else { return true };
+    std::fs::metadata(local).map_or(true, |m| m.is_file())
+}
+
+enum StagedDestination {
+    Direct,
+    Staged(Staged),
+    UnsafeExisting,
+}
+
+/// Prepares staging for a single-file output that already exists. If an existing non-empty local
+/// file cannot be staged (for example, a hard-linked file, owner mismatch, or non-writable parent
+/// directory), returns [`StagedDestination::UnsafeExisting`] so the caller can fall back to
+/// whole-layer conversion and complete validation before touching `dst`.
+fn prepare_staged_output(dst: &str, driver: VectorDriver) -> Result<StagedDestination> {
+    if !is_staged_single_file(driver) {
+        return Ok(StagedDestination::Direct);
+    }
+    if let Some(staged) = stage_existing(dst)? {
+        return Ok(StagedDestination::Staged(staged));
+    }
+    let existing_non_empty = matches!(
+        crate::vfs::Location::parse(dst),
+        crate::vfs::Location::Local(local) if std::fs::metadata(&local).is_ok_and(|m| m.is_file() && m.len() > 0)
+    );
+    if existing_non_empty { Ok(StagedDestination::UnsafeExisting) } else { Ok(StagedDestination::Direct) }
+}
+
+/// A layer written to a file in chunks, by an operation that finishes its features one after another
+/// and whose features are all alike: their geometry type, their dimensions and the types of their
+/// values are those of the first chunk, which stands for the profile ([`needs_profile`]) of all. An
+/// integer past 32 bits after a first chunk without one is refused where the columns declared from
+/// that chunk may not hold it (GeoParquet, Shapefile).
+pub(crate) struct ChunkedOutput<'a> {
+    dst: &'a str,
+    driver: VectorDriver,
+    staged: Option<Staged>,
+    write: VectorWriteOptions,
+}
+
+impl<'a> ChunkedOutput<'a> {
+    /// `None` when the layer must be written whole: by its format or options, or because a write
+    /// that fails partway would lose what is at `dst`. Vector tiles are always written whole.
+    pub(crate) fn new(dst: &'a str, options: &VectorWriteOptions) -> Result<Option<Self>> {
+        let Some(driver) = options.driver.or_else(|| VectorDriver::for_extension(dst)) else { return Ok(None) };
+        let staged_by_writer = driver == VectorDriver::FlatGeobuf;
+        let shapefile = driver == VectorDriver::Shapefile;
+        let sorted = driver == VectorDriver::Parquet && options.parquet.sort_by_bbox;
+        if options.preserve_fid || sorted || !can_write_stream(driver) || !(staged_by_writer || shapefile || is_staged_single_file(driver))
+        {
+            return Ok(None);
+        }
+        crate::dataset::ensure_vector_output(dst, Some(driver))?;
+        crate::dataset::ensure_vector_options_apply(options, Some(driver))?;
+        if let crate::vfs::Location::Local(local) = crate::vfs::Location::parse(dst) {
+            let existing = |path: &std::path::Path| std::fs::metadata(path).ok();
+            // A pipe or a device cannot be removed or written again from its start.
+            if existing(&local).is_some_and(|m| !m.is_file()) || shapefile && shapefile::any_component_exists(dst) {
+                return Ok(None);
+            }
+        }
+        let staged = match prepare_staged_output(dst, driver)? {
+            StagedDestination::Direct => None,
+            StagedDestination::Staged(s) => Some(s),
+            StagedDestination::UnsafeExisting => return Ok(None),
+        };
+        let write = VectorWriteOptions { driver: Some(driver), ..staged_options(&staged, dst, driver, options) };
+        Ok(Some(Self { dst, driver, staged, write }))
+    }
+
+    /// Writes the chunks `produce` passes to its callback, to a layer of the fields, geometry type
+    /// and CRS of `schema`. `produce` runs on another thread, ahead of the
+    /// writing by a chunk (on WebAssembly, on the caller's thread). The output is created with the first chunk, so a failure before it
+    /// leaves none, and a later one removes it; a file already there is replaced only once the new
+    /// one is complete.
+    pub(crate) fn write(
+        self,
+        schema: &Layer,
+        produce: impl FnOnce(&mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<()> + Send,
+    ) -> Result<()> {
+        let Self { dst, driver, staged, write } = self;
+        let path = written_path(&staged, dst);
+        let mut writer: Option<FeatureWriter> = None;
+        let mut has_output = false;
+        let beyond_int32 = |chunk: &Layer| {
+            let mut values = chunk.features.iter().flat_map(|f| &f.attributes);
+            values.any(|v| matches!(v, FieldValue::Integer(x) if i32::try_from(*x).is_err()))
+        };
+        let mut narrow = false;
+        // The other writers need no profile, or gather their own as they write (GeoPackage).
+        let profiled = profile_first(driver, schema, &write);
+        let mut create = |chunk: &Layer| -> Result<FeatureWriter> {
+            let profile = profiled.then(|| LayerProfile::of(chunk));
+            // A Shapefile is several files, some of which are there when creating another fails.
+            has_output = driver == VectorDriver::Shapefile;
+            let writer = FeatureWriter::create(path, schema, profile.as_ref(), &write)?;
+            has_output = writer.sink.has_output();
+            Ok(writer)
+        };
+        let mut push = |features: Vec<Feature>| -> Result<()> {
+            let mut chunk = schema_of(schema);
+            chunk.features = features;
+            let w = match &mut writer {
+                Some(_) if narrow && beyond_int32(&chunk) => {
+                    return Err(Error::ResourceLimit("an integer past 32 bits comes after the output's columns were declared".into()));
+                }
+                Some(w) => w,
+                None => {
+                    // CSV columns have no width.
+                    narrow = profiled && driver != VectorDriver::CSV && !beyond_int32(&chunk);
+                    writer.insert(create(&chunk)?)
+                }
+            };
+            w.write_owned(chunk)
+        };
+        #[cfg(target_family = "wasm")]
+        let pushed = produce(&mut push);
+        #[cfg(not(target_family = "wasm"))]
+        let pushed = std::thread::scope(|s| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(0);
+            let settings = crate::par::CallerSettings::capture();
+            let producer = s.spawn(move || {
+                let mut send = |features| tx.send(features).map_err(|_| Error::InvalidData("the feature writer stopped".into()));
+                settings.run(|| produce(&mut send))
+            });
+            // Writing that fails drops the receiver, which stops the producer.
+            for features in rx {
+                push(features)?;
+            }
+            producer.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        });
+        let written = pushed.and_then(|()| match writer {
+            Some(w) => w.finish(),
+            None => create(&schema_of(schema))?.finish(),
+        });
+        if staged.is_none() && (!has_output || driver == VectorDriver::FlatGeobuf) {
+            // Nothing was created, or the writer stages the file itself.
+            return written;
+        }
+        finish_output(dst, driver, staged, written)
+    }
 }
 
 /// Where a conversion to `dst` writes: the staged file, when there is one.
@@ -3708,14 +4502,20 @@ fn finish_output(dst: &str, driver: VectorDriver, staged: Option<Staged>, writte
 }
 
 /// A conversion that fails partway leaves no truncated output behind (one that fails before the
-/// output is created leaves what was there).
+/// output is created leaves what was there). Non-regular files (such as symlinks like
+/// `/dev/stdout`, pipes, or devices) are never unlinked.
 fn remove_on_error(dst: &str, driver: VectorDriver, written: Result<()>) -> Result<()> {
     if written.is_err() {
+        let remove = |p: &std::path::Path| {
+            if std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()) {
+                let _ = std::fs::remove_file(p);
+            }
+        };
         let path = if driver == VectorDriver::Shapefile { shapefile::output_path(dst) } else { dst.into() };
-        let _ = std::fs::remove_file(&path);
+        remove(&path);
         if driver == VectorDriver::Shapefile {
             for ext in ["shx", "dbf", "prj", "cpg"] {
-                let _ = std::fs::remove_file(path.with_extension(ext));
+                remove(&path.with_extension(ext));
             }
         }
     }
@@ -3786,7 +4586,11 @@ fn convert_sorted_osm(data: &mut File, src: &str, dst: &str, options: &ConvertOp
     #[cfg(feature = "sqlite")]
     if driver == VectorDriver::GPKG {
         let out: Vec<Layer> = translators.iter().map(|t| t.schema().clone()).collect();
-        let staged = stage_output(dst, driver)?;
+        let staged = match prepare_staged_output(dst, driver)? {
+            StagedDestination::Direct => None,
+            StagedDestination::Staged(s) => Some(s),
+            StagedDestination::UnsafeExisting => return convert_whole(src, dst, options),
+        };
         let Some(mut sink) = GpkgLayersSink::create(
             written_path(&staged, dst),
             &out,
@@ -3842,7 +4646,11 @@ fn convert_sorted_osm(data: &mut File, src: &str, dst: &str, options: &ConvertOp
         None
     };
     let translator = &mut translators[0];
-    let staged = stage_output(dst, driver)?;
+    let staged = match prepare_staged_output(dst, driver)? {
+        StagedDestination::Direct => None,
+        StagedDestination::Staged(s) => Some(s),
+        StagedDestination::UnsafeExisting => return convert_whole(src, dst, options),
+    };
     let write = staged_options(&staged, dst, driver, &options.write);
     let mut writer = FeatureWriter::create(written_path(&staged, dst), translator.schema(), profile.as_ref(), &write)?;
     let has_output = writer.sink.has_output();
@@ -3863,4 +4671,4 @@ fn convert_sorted_osm(data: &mut File, src: &str, dst: &str, options: &ConvertOp
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

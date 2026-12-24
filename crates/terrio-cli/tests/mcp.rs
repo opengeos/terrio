@@ -211,6 +211,34 @@ fn fill_nodata_is_discoverable_and_executes() {
 }
 
 #[test]
+fn interpolate_na_is_discoverable_and_executes() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("holes.asc");
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    std::fs::write(&input, "ncols 4\nnrows 1\nxllcorner 0\nyllcorner 0\ncellsize 1\nNODATA_value -9999\n1 -9999 3 -9999\n").unwrap();
+    let input = input.to_str().unwrap();
+    let nan = path("nan.asc");
+    std::fs::write(&nan, "ncols 4\nnrows 1\nxllcorner 0\nyllcorner 0\ncellsize 1\nNODATA_value -9999\n1.5 nan 3.5 -9999\n").unwrap();
+    let nan = nan.as_str();
+    let replies = session(&[
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        call(2, "interpolate-na", &[input, &path("nearest.tif")]),
+        call(3, "interpolate-na", &[input, &path("linear.tif"), "--method", "linear"]),
+        call(4, "interpolate-na", &[input, &path("bad.tif"), "--method", "quintic"]),
+        call(5, "interpolate-na", &[nan, &path("nan.tif"), "--nan-missing"]),
+    ]);
+    assert!(replies[&1]["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "interpolate-na"));
+    for (id, name, expected) in
+        [(2, "nearest.tif", [1.0, 1.0, 3.0, 3.0]), (3, "linear.tif", [1.0, 2.0, 3.0, -9999.0]), (5, "nan.tif", [1.5, 1.5, 3.5, 3.5])]
+    {
+        assert_eq!(replies[&id]["result"]["isError"], false);
+        let out = terrio::open_raster(&path(name)).unwrap();
+        assert_eq!([0, 1, 2, 3].map(|x| out.raster.get(0, 0, x)), expected);
+    }
+    assert_eq!(replies[&4]["result"]["isError"], true);
+}
+
+#[test]
 fn pixel_tools_are_discoverable_and_execute() {
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("classes.asc");

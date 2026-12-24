@@ -457,7 +457,7 @@ mod sink {
         let mut stage = builder.tempfile_in(parent(path))?;
         write(stage.as_file_mut())?;
         if let Ok(metadata) = std::fs::metadata(path) {
-            stage.as_file().set_permissions(metadata.permissions())?;
+            crate::vsi::keep_permissions(stage.as_file(), metadata.permissions())?;
         }
         stage.persist(path).map_err(|e| e.error)?;
         Ok(())

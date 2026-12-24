@@ -16,7 +16,7 @@
 use super::processing::{VectorInput, VectorOutput};
 use super::srs;
 use terrio::formats::VectorDriver;
-use terrio::ops::concat::{ConcatMode, ConcatOptions, ConcatSource, FieldStrategy};
+use terrio::ops::concat::{ConcatMode, ConcatOptions, FieldStrategy};
 use terrio::ops::partition::{PartitionOptions, PartitionScheme, PartitionWriteMode};
 use terrio::ops::vector_schema::{self as vs, FieldSelector, OgrSchema, OgrType};
 use terrio::{Error, Result};
@@ -74,15 +74,6 @@ pub struct ConcatArgs {
 pub fn concat(a: ConcatArgs) -> Result<()> {
     let (output, inputs) = a.paths.split_last().ok_or_else(|| Error::InvalidArgument("give inputs and an output".into()))?;
     let inputs = &super::expand_file_lists(inputs)?[..];
-    let options = terrio::VectorOpenOptions { layers: Vec::new(), ..Default::default() };
-    let mut sources = Vec::with_capacity(inputs.len());
-    for input in inputs {
-        let mut layers = super::quiet(|| terrio::open_vector(input, &options))?.into_resolved_layers();
-        if !a.layers.is_empty() {
-            layers.retain(|l| a.layers.contains(&l.name));
-        }
-        sources.push(ConcatSource { name: input.clone(), layers });
-    }
     let o = ConcatOptions {
         mode: ConcatMode::parse(&a.mode)?,
         output_layer: a.output_layer,
@@ -93,6 +84,12 @@ pub fn concat(a: ConcatArgs) -> Result<()> {
         dst_crs: srs(&a.dst_crs)?,
         ..Default::default()
     };
+    if !a.append && !a.overwrite {
+        let write = terrio::VectorWriteOptions { driver: driver(a.format.as_deref())?, ..Default::default() };
+        // Not `quiet`, which would discard an output written to `/dev/stdout`.
+        return terrio::ops::concat::concat_to_file(inputs, &a.layers, output, &o, &write);
+    }
+    let sources = super::quiet(|| terrio::ops::concat::read_sources(inputs, &a.layers))?;
     let layers = terrio::ops::concat::concat(&sources, &o)?;
     if layers.is_empty() {
         return Err(Error::InvalidArgument("no input layer".into()));
@@ -159,13 +156,6 @@ pub fn partition(a: PartitionArgs) -> Result<()> {
     if a.overwrite && !terrio::memory::is_geometry_text(&a.input.input) {
         terrio::ops::partition::check_input_directory(&a.input.input, &a.output)?;
     }
-    let ds = a.input.open_dataset()?;
-    let driver = match driver(a.format.as_deref())? {
-        Some(d) => d,
-        None if ds.driver.info().write && !ds.driver.info().extensions.is_empty() => ds.driver,
-        None => return Err(Error::InvalidArgument("cannot infer the output format: give it with --format".into())),
-    };
-    let layers = ds.into_resolved_layers();
     let o = PartitionOptions {
         fields: a.fields,
         scheme: PartitionScheme::parse(&a.scheme)?,
@@ -181,8 +171,24 @@ pub fn partition(a: PartitionArgs) -> Result<()> {
     } else {
         PartitionWriteMode::Create
     };
-    let options = terrio::VectorWriteOptions { driver: Some(driver), ..Default::default() };
-    let written = terrio::ops::partition::partition_to_dir(&layers, &a.output, &o, &options, mode)?;
+    let given = driver(a.format.as_deref())?;
+    let options = |driver| terrio::VectorWriteOptions { driver, ..Default::default() };
+    let writes = |d: &VectorDriver| d.info().write && !d.info().extensions.is_empty();
+    let streamed = if !terrio::memory::is_geometry_text(&a.input.input) {
+        let open = terrio::VectorOpenOptions { layers: a.input.layers.clone(), ..Default::default() };
+        super::quiet(|| terrio::ops::partition::partition_file_to_dir(&a.input.input, &open, &a.output, &o, &options(given), mode))?
+    } else {
+        None
+    };
+    let written = match streamed {
+        Some(written) => written,
+        None => {
+            let ds = a.input.open_dataset()?;
+            let driver = given.or(Some(ds.driver).filter(writes));
+            let driver = driver.ok_or_else(|| Error::InvalidArgument("cannot infer the output format: give it with --format".into()))?;
+            terrio::ops::partition::partition_to_dir(&ds.into_resolved_layers(), &a.output, &o, &options(Some(driver)), mode)?
+        }
+    };
     eprintln!("terrio: wrote {} file(s)", written.len());
     Ok(())
 }
@@ -216,6 +222,17 @@ pub fn set_field_type(a: SetFieldTypeArgs) -> Result<()> {
         (None, Some(t)) => FieldSelector::Type(OgrType::parse(t)?),
         (None, None) => return Err(Error::InvalidArgument("give --field-name or --src-field-type".into())),
     };
+    if !a.output.append && !a.output.overwrite {
+        let options = terrio::stream::ConvertOptions {
+            open: terrio::VectorOpenOptions { layers: a.input.layers.clone(), ..Default::default() },
+            translate: terrio::ops::vector_filter::VectorTranslateOptions { layer_name: a.output.nln.clone(), ..Default::default() },
+            write: terrio::VectorWriteOptions { driver: driver(a.output.format.as_deref())?, ..Default::default() },
+            ..Default::default()
+        };
+        if vs::set_field_type_stream(&a.input.input, &a.output.output, &selector, to, a.active_layer.as_deref(), &options)? {
+            return Ok(());
+        }
+    }
     let layers = a.input.open()?;
     let layers = vs::set_field_type_in(&layers, &selector, to, a.active_layer.as_deref())?;
     a.output.write(layers)
@@ -277,7 +294,7 @@ pub fn export_schema(a: ExportSchemaArgs) -> Result<()> {
     let json = schema.to_json();
     match a.output {
         Some(path) => {
-            if path == a.input || super::rasterout::same_file(&path, &a.input) {
+            if path == a.input || terrio::ops::same_file(&path, &a.input) {
                 return Err(Error::InvalidArgument("the output would overwrite the input".into()));
             }
             existing_output(&path, a.overwrite)?;
@@ -499,7 +516,7 @@ pub fn edit(a: EditArgs) -> Result<()> {
         Some(out) => {
             existing_output(out, a.overwrite)?;
             let options = terrio::VectorWriteOptions { driver: driver(a.format.as_deref())?, ..Default::default() };
-            super::quiet(|| ve::edit_to(&a.input, out, &o, &options))
+            super::quiet_write(out, || ve::edit_to(&a.input, out, &o, &options))
         }
     }
 }

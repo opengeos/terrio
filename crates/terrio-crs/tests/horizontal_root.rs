@@ -1,5 +1,5 @@
 //! The horizontal axes of a WKT whose root is a `BOUNDCRS` (alone or in a `COMPOUNDCRS`) are
-//! those of its source CRS, as PROJ 9.9.0 reads them, for `axis_order` and
+//! those of its source CRS, as PROJ 9.9.1 reads them, for `axis_order` and
 //! `has_north_east_axis_order` alike (opengeos/terrio#1012, item 60); the geographic CRS of a WKT
 //! 1 is its `GEOGCS` node in `(`/`)` brackets too, and not a name's text (`geographic_wkt`).
 //!

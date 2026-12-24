@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
 # SPDX-License-Identifier: MIT
 
-"""Generate crates/terrio-crs/tests/data/compound_heights.tsv: where PROJ 9.9.0 places points
+"""Generate crates/terrio-crs/tests/data/compound_heights.tsv: where PROJ 9.9.1 places points
 between EPSG compound CRSs and ellipsoidal heights, without grids.
 
 Without a geoid model's grid, PROJ goes between ellipsoidal heights and a vertical CRS by its
@@ -21,7 +21,7 @@ Cases, each a source CRS, a target CRS, a point and the point in the target by
   ``transform(x, y)``);
 - between compound CRSs of one horizontal CRS and another vertical CRS.
 
-Usage: PROJ_NETWORK=OFF python scripts/gen_compound_heights.py (pyproj with PROJ 9.9.0, no grids)
+Usage: PROJ_NETWORK=OFF python scripts/gen_compound_heights.py (pyproj with PROJ 9.9.1, no grids)
 """
 
 import math
@@ -111,8 +111,8 @@ def row(src, dst, point):
 
 
 def main():
-    """Write the offline PROJ 9.9.0 compound-height reference corpus."""
-    assert pyproj.__proj_version__ == "9.9.0", pyproj.__proj_version__
+    """Write the offline PROJ 9.9.1 compound-height reference corpus."""
+    assert pyproj.__proj_version__ == "9.9.1", pyproj.__proj_version__
     assert not pyproj.network.is_network_enabled(), "set PROJ_NETWORK=OFF"
     # No grids, so the values don't depend on what is installed: no file PROJ's database names
     # as a grid, nor of a grid format (`gen_wkt_datum_shift.installed_grids`).

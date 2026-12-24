@@ -97,11 +97,87 @@ test_that("core operations match analytical terrio core results without system G
     ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4),
     crs = "EPSG:4326"
   )
-  zs <- tr_zonal_stats(z, r4, stats = c("count", "min", "max", "mean", "stddev"), fractional = TRUE)
+  zs <- as.data.frame(tr_zonal_stats(z, r4, stats = c("count", "min", "max", "mean", "stddev"), fractional = TRUE))
   # Covered cells: rows 1-2 (y in 2..4), cols 3-4 (x in 2..4) -> values 3, 4, 7, 8
-  expect_lte(abs(zs$count - 4), 1e-9)
-  expect_lte(abs(zs$min - 3), 1e-9)
-  expect_lte(abs(zs$max - 8), 1e-9)
-  expect_lte(abs(zs$mean - 5.5), 1e-9)
-  expect_lte(abs(zs$stddev - sqrt(mean((c(3, 4, 7, 8) - 5.5)^2))), 1e-9)
+  expect_lte(abs(zs$raster1_b1_count - 4), 1e-9)
+  expect_lte(abs(zs$raster1_b1_min - 3), 1e-9)
+  expect_lte(abs(zs$raster1_b1_max - 8), 1e-9)
+  expect_lte(abs(zs$raster1_b1_mean - 5.5), 1e-9)
+  expect_lte(abs(zs$raster1_b1_stddev - sqrt(mean((c(3, 4, 7, 8) - 5.5)^2))), 1e-9)
+})
+
+test_that("R operations match terrio CLI outputs when TERRIO_CLI is set", {
+  cli <- Sys.getenv("TERRIO_CLI", unset = "")
+  skip_if_not(nzchar(cli), "TERRIO_CLI not set")
+  if (!file.exists(cli)) {
+    stop(sprintf("TERRIO_CLI is set to '%s', but that file does not exist.", cli), call. = FALSE)
+  }
+
+  src_tif <- tempfile(fileext = ".tif")
+  cli_warp_tif <- tempfile(fileext = ".tif")
+  cli_dem_tif <- tempfile(fileext = ".tif")
+  cli_clip_tif <- tempfile(fileext = ".tif")
+  cli_contour_fgb <- tempfile(fileext = ".fgb")
+  poly_fgb <- tempfile(fileext = ".fgb")
+  cli_rast_tif <- tempfile(fileext = ".tif")
+  zones_fgb <- tempfile(fileext = ".fgb")
+  zonal_src_tif <- tempfile(fileext = ".tif")
+  cli_zonal_fgb <- tempfile(fileext = ".fgb")
+  on.exit(unlink(c(
+    src_tif, cli_warp_tif, cli_dem_tif, cli_clip_tif, cli_contour_fgb,
+    poly_fgb, cli_rast_tif, zones_fgb, zonal_src_tif, cli_zonal_fgb
+  )), add = TRUE)
+
+  r <- tr_raster(
+    matrix(as.double(seq_len(100)), 10, 10, byrow = TRUE),
+    ext = c(xmin = 0, ymin = 0, xmax = 10, ymax = 10),
+    crs = "EPSG:4326",
+    nodata = -1
+  )
+  tr_write(r, src_tif)
+
+  # 1. tr_warp vs terrio warp
+  expect_identical(system2(cli, c("warp", shQuote(src_tif), shQuote(cli_warp_tif), "--t-srs", "EPSG:3857", "--resampling", "bilinear", "--ts", "8", "8")), 0L)
+  rw_r <- tr_warp(r, dst_crs = "EPSG:3857", resampling = "bilinear", size = c(width = 8L, height = 8L))
+  rw_cli <- tr_raster(cli_warp_tif)
+  expect_equal(tr_read(rw_r), tr_read(rw_cli), tolerance = 1e-12)
+  expect_equal(as.numeric(tr_bounds(rw_r)), as.numeric(tr_bounds(rw_cli)), tolerance = 1e-9)
+
+  # 2. tr_dem vs terrio dem slope
+  expect_identical(system2(cli, c("dem", "slope", shQuote(src_tif), shQuote(cli_dem_tif))), 0L)
+  dem_r <- tr_dem(r, "slope")
+  dem_cli <- tr_raster(cli_dem_tif)
+  expect_equal(tr_read(dem_r), tr_read(dem_cli), tolerance = 1e-6)
+
+  # 3. tr_clip vs terrio raster-clip --bbox
+  expect_identical(system2(cli, c("raster-clip", shQuote(src_tif), shQuote(cli_clip_tif), "--bbox", "2.2,3.2,5.8,6.8")), 0L)
+  clip_r <- tr_clip(r, c(xmin = 2.2, ymin = 3.2, xmax = 5.8, ymax = 6.8))
+  clip_cli <- tr_raster(cli_clip_tif)
+  expect_identical(tr_read(clip_r), tr_read(clip_cli))
+  expect_identical(as.numeric(tr_bounds(clip_r)), as.numeric(tr_bounds(clip_cli)))
+
+  # 4. tr_contour vs terrio contour
+  expect_identical(system2(cli, c("contour", shQuote(src_tif), shQuote(cli_contour_fgb), "--interval", "25")), 0L)
+  cnt_r <- tr_contour(r, interval = 25)
+  cnt_cli <- tr_vector(cli_contour_fgb)
+  expect_identical(dim(cnt_r), dim(cnt_cli))
+  expect_equal(sort(as.data.frame(cnt_r)$ELEV), sort(as.data.frame(cnt_cli)$ELEV))
+
+  # 5. tr_rasterize vs terrio rasterize
+  poly <- tr_vector("POLYGON ((2 2, 6 2, 6 6, 2 6, 2 2))", crs = "EPSG:4326")
+  tr_write(poly, poly_fgb)
+  expect_identical(system2(cli, c("rasterize", shQuote(poly_fgb), shQuote(cli_rast_tif), "--burn", "1", "--tr", "1", "1", "--te", "0", "0", "10", "10")), 0L)
+  rst_r <- tr_rasterize(poly, burn = 1, res = 1, ext = c(xmin = 0, ymin = 0, xmax = 10, ymax = 10))
+  rst_cli <- tr_raster(cli_rast_tif)
+  expect_identical(tr_read(rst_r), tr_read(rst_cli))
+
+  # 6. tr_zonal_stats vs terrio zonal-stats
+  z <- tr_vector("POLYGON ((2 2, 4 2, 4 4, 2 4, 2 2))", crs = "EPSG:4326")
+  tr_write(z, zones_fgb)
+  r4 <- tr_raster(matrix(as.double(1:16), 4, 4, byrow = TRUE), ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4), crs = "EPSG:4326")
+  tr_write(r4, zonal_src_tif)
+  expect_identical(system2(cli, c("zonal-stats", shQuote(zones_fgb), shQuote(cli_zonal_fgb), "--raster", shQuote(zonal_src_tif), "--prefix", "raster1", "--stats", "count,min,max,mean,stddev", "--fractional")), 0L)
+  zs_r <- as.data.frame(tr_zonal_stats(z, r4, stats = c("count", "min", "max", "mean", "stddev"), fractional = TRUE))
+  zs_cli <- as.data.frame(tr_vector(cli_zonal_fgb))
+  expect_equal(zs_r, zs_cli, tolerance = 1e-12)
 })

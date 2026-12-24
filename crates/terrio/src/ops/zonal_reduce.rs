@@ -59,7 +59,7 @@ impl<'a> Plan<'a> {
 
     fn empty(&self) -> Vec<FieldValue> {
         let blank = Accumulator::default();
-        self.stats.iter().map(|&s| blank.stat(s, self, &[], &[])).collect()
+        self.stats.iter().map(|&s| blank.stat(s, self, &[], &[], None)).collect()
     }
 }
 
@@ -329,13 +329,14 @@ impl StreamState {
         let mut jobs: Vec<_> = finished.into_iter().map(|o| (o, Vec::new())).collect();
         let chunk = crate::par::chunk_len(jobs.len(), 4);
         crate::par::chunks_mut(&mut jobs, chunk, |_, chunk| {
-            for ((_, _, accumulators), values) in chunk {
+            for ((zone, _, accumulators), values) in chunk {
+                let zone = &zones[*zone];
                 *values = accumulators
                     .iter_mut()
                     .map(|acc| {
                         let bins = if plan.keep_values { acc.bins(plan.fractional) } else { Vec::new() };
                         let ranks = if plan.ranks { cumulative(&bins) } else { Vec::new() };
-                        plan.stats.iter().map(|&stat| acc.stat(stat, plan, &bins, &ranks)).collect::<Vec<_>>()
+                        plan.stats.iter().map(|&stat| acc.stat(stat, plan, &bins, &ranks, Some(zone))).collect::<Vec<_>>()
                     })
                     .collect();
             }
@@ -626,8 +627,17 @@ impl Accumulator {
     }
 
     /// `bins` is [`Accumulator::bins`] when the statistic needs values, `ranks` their cumulative
-    /// weights when the plan needs ranks.
-    fn stat(&self, stat: Statistic, plan: &Plan<'_>, bins: &[(f64, f64)], ranks: &[f64]) -> FieldValue {
+    /// weights when the plan needs ranks. No `zone`: it has no pixel on the grid.
+    fn stat(&self, stat: Statistic, plan: &Plan<'_>, bins: &[(f64, f64)], ranks: &[f64], zone: Option<&Zone>) -> FieldValue {
+        if stat == Statistic::ValidFraction {
+            return FieldValue::Float(zone.map_or(0.0, |zone| {
+                // Exactly 1 where every pixel is valid, whatever the rounding of the coverages.
+                let all = self.summary.count as u64 == zone.pixels();
+                let valid =
+                    if all { 1.0 } else { self.summary.weight / zone.spans.iter().map(|s| f64::from(s.len) * s.coverage).sum::<f64>() };
+                valid.min(1.0) * zone.on_grid
+            }));
+        }
         if stat.uses_weights() {
             return if self.invalid_weight || self.summary.count == 0 {
                 FieldValue::Null
@@ -707,7 +717,14 @@ impl Summary {
             // earlier (smaller) value on a minority tie, as exactextract 0.3.0 does.
             Statistic::Mode => merged(bins).fold((f64::NAN, f64::NEG_INFINITY), |b, (v, w)| if w >= b.1 { (v, w) } else { b }).0,
             Statistic::Minority => merged(bins).fold((f64::NAN, f64::INFINITY), |b, (v, w)| if w < b.1 { (v, w) } else { b }).0,
-            Statistic::Count | Statistic::Variety | Statistic::WeightedMean | Statistic::WeightedSum | Statistic::WeightedStdDev => {
+            // A fold from 0, as `sum` of no bins is -0.
+            Statistic::Frac(v) => bins.iter().filter(|b| b.0 == v).fold(0.0, |share, b| share + b.1) / self.weight,
+            Statistic::Count
+            | Statistic::Variety
+            | Statistic::ValidFraction
+            | Statistic::WeightedMean
+            | Statistic::WeightedSum
+            | Statistic::WeightedStdDev => {
                 unreachable!()
             }
         })
@@ -766,6 +783,7 @@ mod tests {
             row_start,
             row_end,
             spans: (row_start..row_end).map(|row| Span { row: row as u32, col: 0, len, coverage: 1.0 }).collect(),
+            on_grid: 1.0,
         };
         // Strips of 10 rows: the zones of rows 0-14 (30 pixels) and 12-29 (18) are open together
         // in strip 1; the zone of row 40 (100) is alone.
@@ -804,6 +822,7 @@ mod tests {
             row_start: spans[0].row as usize,
             row_end: spans[spans.len() - 1].row as usize + 1,
             spans,
+            on_grid: 1.0,
         };
         // A multipart zone's parts, far apart: the strips between them are not read.
         let parts = block(300, 10, 1, 2).chain(block(1500, 10, 9, 31)).chain(block(1599, 1, 0, 1)).collect();
@@ -847,7 +866,7 @@ mod tests {
     fn finish(acc: &mut super::Accumulator, plan: &Plan<'_>, stats: &[Statistic], fractional: bool) -> Vec<FieldValue> {
         let bins = acc.bins(fractional);
         let ranks = super::cumulative(&bins);
-        stats.iter().map(|&stat| acc.stat(stat, plan, &bins, &ranks)).collect()
+        stats.iter().map(|&stat| acc.stat(stat, plan, &bins, &ranks, None)).collect()
     }
 
     /// -0 and 0 keep their own ranks, as when the values were sorted one by one, and are one value
@@ -965,7 +984,7 @@ mod tests {
                     assert_eq!(acc.add_value(v, None, data_type, coverage, &plan), coverage > 0.0, "{v}");
                 }
                 let bins = acc.bins(fractional);
-                stats.iter().map(|&s| acc.stat(s, &plan, &bins, &super::cumulative(&bins))).collect::<Vec<_>>()
+                stats.iter().map(|&s| acc.stat(s, &plan, &bins, &super::cumulative(&bins), None)).collect::<Vec<_>>()
             };
             // U8 counts in a histogram; F64 lists its values.
             assert_eq!(summarize(DataType::U8), summarize(DataType::F64), "fractional {fractional}");

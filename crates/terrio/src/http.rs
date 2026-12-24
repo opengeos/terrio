@@ -250,10 +250,8 @@ impl HttpOptions {
             cache_size: var("TERRIO_HTTP_CACHE_SIZE", "CPL_VSIL_CURL_CACHE_SIZE").and_then(|v| v.parse().ok()).unwrap_or(d.cache_size),
             user_agent: var("TERRIO_HTTP_USERAGENT", "GDAL_HTTP_USERAGENT").unwrap_or(d.user_agent),
             ca_bundle: crate::config::get_any(&["TERRIO_HTTP_CAINFO", "GDAL_HTTP_CAINFO"]).map(Into::into),
-            unsafe_ssl: var("TERRIO_HTTP_UNSAFESSL", "GDAL_HTTP_UNSAFESSL")
-                .is_some_and(|v| matches!(v.to_ascii_uppercase().as_str(), "YES" | "ON" | "TRUE" | "1")),
-            log: var("TERRIO_HTTP_LOG", "CPL_CURL_VERBOSE")
-                .is_some_and(|v| matches!(v.to_ascii_uppercase().as_str(), "YES" | "ON" | "TRUE" | "1")),
+            unsafe_ssl: var("TERRIO_HTTP_UNSAFESSL", "GDAL_HTTP_UNSAFESSL").is_some_and(|v| crate::config::is_yes(&v)),
+            log: var("TERRIO_HTTP_LOG", "CPL_CURL_VERBOSE").is_some_and(|v| crate::config::is_yes(&v)),
             // At most 64 MiB: a header, not a download.
             ingested_bytes_at_open: var("TERRIO_INGESTED_BYTES_AT_OPEN", "GDAL_INGESTED_BYTES_AT_OPEN")
                 .and_then(|v| v.parse::<u64>().ok())
@@ -792,9 +790,7 @@ impl Redirects {
     /// origin too.
     pub(crate) fn for_reads_with(get: impl Fn(&str) -> Option<String>) -> Self {
         match get(FOLLOW_CROSS_ORIGIN) {
-            Some(v) if !v.trim().is_empty() && !matches!(v.trim().to_ascii_uppercase().as_str(), "YES" | "TRUE" | "ON" | "1") => {
-                Redirects::SameOriginRead
-            }
+            Some(v) if !v.trim().is_empty() && !crate::config::is_yes(v.trim()) => Redirects::SameOriginRead,
             _ => Redirects::Any,
         }
     }
@@ -2996,19 +2992,10 @@ pub(crate) fn request_response(
             )));
         }
         if matches!(status, 429 | 500 | 502 | 503 | 504) && attempt < options.max_retry && !cancelled() {
-            // A rate limit's `Retry-After` (seconds or a date, at most a minute), else the backoff.
-            let retry_after = response.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(retry_after_seconds);
-            let delay = match retry_after {
-                Some(secs) => {
-                    let delay = Duration::from_secs(secs.min(60));
-                    retry_warning(status, &url, delay, 0);
-                    delay
-                }
-                None => {
-                    retry_warning(status, &url, options.retry_delay, attempt);
-                    options.retry_delay.saturating_mul(1 << attempt.min(16))
-                }
-            };
+            // A `Retry-After` (at most a minute) is the least wait; the backoff is never shorter.
+            let asked_wait = retry_asked(response.headers().get("retry-after").and_then(|v| v.to_str().ok()));
+            let delay = asked_wait.max(options.retry_delay.saturating_mul(1 << attempt.min(16)));
+            retry_warning(status, &url, delay, 0);
             sleep_unless_cancelled(delay);
             // Cancelled while backing off: this answer is the result, and the request is not sent again.
             if !cancelled() {
@@ -7555,6 +7542,27 @@ pub(crate) mod tests {
         assert!(times[2] - times[0] >= Duration::from_millis(300), "asked again after {:?}", times[2] - times[0]);
     }
 
+    /// A JSON request (a STAC search, a page of an OGC API) waits as a range read does: a
+    /// `Retry-After` is the least wait, and one of zero keeps the retry delay.
+    #[test]
+    fn a_json_request_waits_for_retry_after_and_at_least_the_retry_delay() {
+        let send = |url: &str, body: Option<&[u8]>, delay: &str| {
+            crate::config::with_options(&[("TERRIO_HTTP_MAX_RETRY", "2"), ("TERRIO_HTTP_RETRY_DELAY", delay)], || {
+                request(if body.is_some() { "POST" } else { "GET" }, url, body, &[], 1000, Redirects::Any)
+            })
+        };
+        for body in [None, Some(&b"{}"[..])] {
+            let (url, times) = serve_busy("0", Duration::from_secs(60));
+            assert!(send(&url, body, "0.1").is_err());
+            let times = times.lock().unwrap();
+            assert_eq!(times.len(), 3, "the first request and two retries");
+            assert!(times[2] - times[0] >= Duration::from_millis(300), "asked again after {:?}", times[2] - times[0]);
+        }
+        let (url, times) = serve_busy("1", Duration::from_millis(900));
+        assert_eq!(send(&url, None, "0.001").unwrap().len(), 100);
+        assert_eq!(times.lock().unwrap().len(), 2, "one 429, then the retry");
+    }
+
     /// A cancelled read does not sit out a long `Retry-After`.
     #[test]
     fn a_cancel_ends_a_retry_after_wait() {
@@ -9217,6 +9225,39 @@ pub(crate) mod tests {
                 get_with_headers_capped(url, &[("X-Read".to_string(), "1".to_string())], json_max_size(), Redirects::for_reads())
             }),
         ]
+    }
+
+    /// The yes/no options read GDAL's words after trimming, in any case. An unknown word leaves TLS
+    /// verified and requests not printed, and keeps redirects on their origin; a blank one is unset.
+    #[test]
+    fn yes_no_options_read_gdal_words() {
+        for (value, yes) in [
+            ("YES", true),
+            ("true", true),
+            ("On", true),
+            ("1", true),
+            (" yes ", true),
+            ("NO", false),
+            ("False", false),
+            ("off", false),
+            ("0", false),
+            ("y", false),
+            ("2", false),
+            ("never", false),
+        ] {
+            for (ssl, log) in [("TERRIO_HTTP_UNSAFESSL", "TERRIO_HTTP_LOG"), ("GDAL_HTTP_UNSAFESSL", "CPL_CURL_VERBOSE")] {
+                let o = crate::config::with_options(&[(ssl, value), (log, value)], HttpOptions::from_env);
+                assert_eq!((o.unsafe_ssl, o.log), (yes, yes), "{ssl}, {log}: {value:?}");
+            }
+            let expected = if yes { Redirects::Any } else { Redirects::SameOriginRead };
+            assert_eq!(Redirects::for_reads_with(|_| Some(value.to_string())), expected, "{value:?}");
+        }
+        for value in ["", "  "] {
+            let o = crate::config::with_options(&[("TERRIO_HTTP_UNSAFESSL", value), ("TERRIO_HTTP_LOG", value)], HttpOptions::from_env);
+            assert!(!o.unsafe_ssl && !o.log, "{value:?}");
+            assert_eq!(Redirects::for_reads_with(|_| Some(value.to_string())), Redirects::Any, "{value:?}");
+        }
+        assert_eq!(Redirects::for_reads_with(|_| None), Redirects::Any);
     }
 
     /// A read follows a redirect to another origin (another port), unless

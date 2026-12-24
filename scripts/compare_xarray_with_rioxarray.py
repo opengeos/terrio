@@ -29,7 +29,7 @@ files: DEMs with nodata, multiband Landsat, several data types, USGS 3DEP tiles 
 
 Prints a Markdown agreement table; exits non-zero when a result differs more than its check
 allows. Needs xarray, rioxarray (with rasterio), dask and terrio; zarr for the Zarr checks and
-scipy for `interpolate_na`.
+scipy for `interpolate_na`, compared with terrio's `engine="scipy"`.
 """
 
 from __future__ import annotations
@@ -1443,6 +1443,19 @@ def _poly(a: Any) -> dict[str, Any]:
     return {"type": "Polygon", "coordinates": [ring]}
 
 
+def _rioxarray_version() -> tuple[int, ...]:
+    """The installed rioxarray version as a tuple of leading integer components."""
+    import rioxarray
+
+    parts: list[int] = []
+    for part in rioxarray.__version__.split("."):
+        m = re.match(r"\d+", part)
+        if not m:
+            break
+        parts.append(int(m.group(0)))
+    return tuple(parts)
+
+
 def _clip(name: str, **kw: Any) -> Callable[[Flavor, Ctx], Any]:
     """A check of clip.
 
@@ -1461,13 +1474,24 @@ def _clip(name: str, **kw: Any) -> Callable[[Flavor, Ctx], Any]:
         a = fl.acc(da)
         poly = _poly(a)
         poly4326 = transform_geom(a.crs.to_wkt(), "EPSG:4326", poly)
-        out = {
-            "polygon": a.clip([poly]),
-            "all_touched": a.clip([poly], all_touched=True),
-            "invert drop=False": a.clip([poly], invert=True, drop=False),
-            "drop=False": a.clip([poly], drop=False),
-            "crs=EPSG:4326": a.clip([poly4326], crs="EPSG:4326"),
-        }
+        out: dict[str, Any] = {}
+        # rioxarray < 0.25.3 cast NaN directly to the integer dtype when clipping an integer
+        # raster without nodata (rioxarray #717, fixed in 0.25.3 / #973); terrio fills with
+        # NODATA_DTYPE_MAP and writes _FillValue as rioxarray >= 0.25.3 does.
+        if not (
+            np.issubdtype(da.dtype, np.integer)
+            and a.nodata is None
+            and _rioxarray_version() < (0, 25, 3)
+        ):
+            out.update(
+                {
+                    "polygon": a.clip([poly]),
+                    "all_touched": a.clip([poly], all_touched=True),
+                    "invert drop=False": a.clip([poly], invert=True, drop=False),
+                    "drop=False": a.clip([poly], drop=False),
+                    "crs=EPSG:4326": a.clip([poly4326], crs="EPSG:4326"),
+                }
+            )
         # rioxarray's _clip_from_disk reads raw pixels through rasterio.mask.mask without
         # applying CF scale_factor/add_offset, returning unscaled float64 values when
         # mask_and_scale=True; terrio clips from disk and applies the CF scaling.
@@ -1927,7 +1951,10 @@ def _interp(name: str, method: str) -> Callable[[Flavor, Ctx], Any]:
     def f(fl: Flavor, ctx: Ctx) -> Any:
         da = fl.open(ctx.path(name), masked=True)
         sub = da.isel(x=slice(100, 160), y=slice(180, 240)).copy()
-        return fl.acc(sub).interpolate_na(method)
+        # The default engine chooses otherwise between equally near pixels and between the
+        # triangulations of a grid: python/tests/test_xarray_interpolate_na.py checks it.
+        kwargs = {"engine": "scipy"} if fl.name == "terrio" else {}
+        return fl.acc(sub).interpolate_na(method, **kwargs)
 
     return f
 
@@ -2068,6 +2095,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.serve:
         serve(args.serve)
         return 0
+    import rasterio
+
+    # terrio reproduces GDAL 3.13 by default: compare with rasterio's GDAL. An explicit setting is kept.
+    gdal = tuple(int(n) for n in rasterio.__gdal_version__.split(".")[:2])
+    if gdal < (3, 13) and not os.environ.get("TERRIO_GDAL_COMPAT", "").strip():
+        os.environ["TERRIO_GDAL_COMPAT"] = "3.12"
     data = Path(args.data) if args.data and Path(args.data).is_dir() else None
     out = Path(tempfile.mkdtemp(prefix="terrio-xarray-compare-", dir=os.environ.get("TMPDIR")))
     synthetic_files(out)

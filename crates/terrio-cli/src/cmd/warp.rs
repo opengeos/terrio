@@ -48,7 +48,7 @@ pub struct Args {
     /// med, q1, q3, sum.
     #[arg(short = 'r', long = "resampling", default_value = "near")]
     resampling: String,
-    /// GDAL resampling behavior to reproduce: 3.12 or 3.13; TERRIO_GDAL_COMPAT, else 3.12, by default.
+    /// GDAL resampling behavior to reproduce: 3.12 or 3.13; TERRIO_GDAL_COMPAT, else 3.13, by default.
     #[arg(long)]
     kernel_version: Option<String>,
     /// Keep samples independent of tiles/chunks; false reproduces GDAL's chunk-dependent grid.
@@ -113,7 +113,7 @@ pub struct Args {
     #[arg(long = "to", value_name = "KEY=VALUE")]
     transformer_options: Vec<String>,
     /// A warp option, as `gdalwarp -wo` takes it: `SOURCE_EXTRA=n`, `SAMPLE_STEPS=ALL`,
-    /// `UNIFIED_SRC_NODATA=YES|NO|PARTIAL`,
+    /// `UNIFIED_SRC_NODATA=YES|NO|PARTIAL`, `CUTLINE_ALL_TOUCHED=YES` (keep every pixel the cutline touches),
     /// `SKIP_NOSOURCE=NO` (to warp beyond the footprint of a source with RPCs; `YES` is the
     /// default and changes nothing).
     #[arg(long = "wo", value_name = "KEY=VALUE")]
@@ -233,11 +233,18 @@ pub fn run(a: Args) -> terrio::Result<()> {
                     _ => return Err(terrio::Error::InvalidArgument("UNIFIED_SRC_NODATA must be YES, NO or PARTIAL".into())),
                 };
             }
+            "CUTLINE_ALL_TOUCHED" => {
+                o.cutline_all_touched = match v.trim().to_ascii_uppercase().as_str() {
+                    "YES" | "TRUE" | "ON" | "1" => true,
+                    "NO" | "FALSE" | "OFF" | "0" => false,
+                    _ => return Err(terrio::Error::InvalidArgument("CUTLINE_ALL_TOUCHED must be YES or NO".into())),
+                }
+            }
             "SKIP_NOSOURCE" => o.rpc_output_window &= !matches!(v.to_ascii_uppercase().as_str(), "NO" | "FALSE" | "OFF" | "0"),
             // Options that tune GDAL's warper without changing the result (NUM_THREADS,
             // INIT_DEST...) are ignored.
             _ => eprintln!("terrio: warning: the warp option {k} is ignored"),
         }
     }
-    super::quiet(|| warp_to_path(inputs, &o, output, &a.out.options()?))
+    super::quiet_write(output, || warp_to_path(inputs, &o, output, &a.out.options()?))
 }

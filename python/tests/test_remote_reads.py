@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -67,11 +68,15 @@ class HttpTestServer(http.server.ThreadingHTTPServer):
 
 
 class Server:
-    """A loopback server of the files in a directory, logging every request."""
+    """A loopback server of the files in a directory, logging every request.
 
-    def __init__(self, root, ranges=True, failures=0, tls_context=None):
+    It answers each one `latency` seconds after it came. `times` has when each came and was
+    answered.
+    """
+
+    def __init__(self, root, ranges=True, failures=0, tls_context=None, latency=0):
         self.root, self.ranges, self.failures = root, ranges, failures
-        self.log = []
+        self.log, self.times = [], []
         server = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -92,6 +97,16 @@ class Server:
                 self.serve(body=True)
 
             def serve(self, body):
+                came = time.monotonic()
+                if latency:
+                    time.sleep(latency)
+                # Recorded before the response is written: a request sent once this answer is read
+                # arrives later, a client that has its answers finds them all in `times`, and an
+                # error while writing the response cannot drop the entry.
+                server.times.append((came, time.monotonic()))
+                self.answer(body)
+
+            def answer(self, body):
                 rng = self.headers.get("Range")
                 auth = self.headers.get("Authorization") is not None
                 path = server.root / self.path.split("?")[0].lstrip("/")

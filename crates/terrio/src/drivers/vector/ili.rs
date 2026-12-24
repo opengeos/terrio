@@ -139,6 +139,8 @@ pub(crate) struct Association {
     pub extends: Option<String>,
     pub roles: Vec<Role>,
     pub attributes: Vec<Attribute>,
+    /// How many classes the topic had written before it, which places it among them.
+    pub after: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -148,6 +150,12 @@ pub(crate) struct Role {
     pub targets: Vec<String>,
     /// The most objects a role admits; `None` is unbounded.
     pub max: Option<u32>,
+    /// The fewest objects a role admits.
+    pub min: u32,
+    /// `(ORDERED)`: the objects of the role keep an order.
+    pub ordered: bool,
+    /// `(EXTERNAL)`: the role may point to a class of another topic.
+    pub external: bool,
     /// The cardinality is written; an extension that does not write it keeps the inherited one (manual 2.7.3).
     pub stated: bool,
 }
@@ -196,13 +204,44 @@ pub(crate) enum Type {
     /// `ALL OF` an enumeration domain, the name written: its values are text in the file.
     AllOf(String),
     /// `COORD`, `POLYLINE`, `SURFACE` and `AREA`.
-    Geometry,
+    Geometry(Geometry),
     /// A domain, structure or class, by the name written.
     Named(String),
     /// `BAG` or `LIST` of structures.
     Collection(Box<Type>),
     /// `ANYSTRUCTURE`.
     AnyStructure,
+}
+
+/// What of a geometry type the ili2db layout writes.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Geometry {
+    pub kind: GeometryKind,
+    /// The `min .. max` of each axis of a `COORD` as the model writes them (`None` for an unbounded
+    /// `NUMERIC` axis); empty for a line type.
+    pub axes: Vec<Option<Bounds>>,
+    /// The domain after `VERTEX` of a line type.
+    pub vertex: Option<String>,
+}
+
+/// The `min .. max` of an axis, as the model writes them.
+pub(crate) type Bounds = (String, String);
+
+/// A resolved geometry type: its kind, the bounds of each axis (`None` for an unbounded `NUMERIC`
+/// axis), and whether resolving it (or its `VERTEX` domain) crossed into another model.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct GeometryShape {
+    pub kind: GeometryKind,
+    pub axes: Vec<Option<Bounds>>,
+    pub foreign: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GeometryKind {
+    Coord,
+    Polyline,
+    Surface,
+    Area,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -802,6 +841,8 @@ impl Parser {
         self.expect_kw("VERSION")?;
         self.string()?;
         if self.eat_kw("TRANSLATION") {
+            // `ili2gpkg` also writes the model that it translates.
+            self.unmapped = self.unmapped.or(Some("TRANSLATION OF"));
             self.expect_kw("OF")?;
             self.ident()?;
             if self.eat_sym("[") {
@@ -1005,7 +1046,11 @@ impl Parser {
                     }
                     "DEPENDS" => self.skip_statement()?,
                     "STRUCTURE" | "CLASS" => topic.classes.push(self.class()?),
-                    "ASSOCIATION" => topic.associations.push(self.association()?),
+                    "ASSOCIATION" => {
+                        let mut association = self.association()?;
+                        association.after = topic.classes.len();
+                        topic.associations.push(association);
+                    }
                     _ => self.definition(&mut topic.domains)?,
                 },
                 Some(_) => return self.fail("unexpected token in a topic"),
@@ -1222,7 +1267,8 @@ impl Parser {
     fn role(&mut self) -> Res<Role> {
         self.reads();
         let name = self.name()?;
-        self.properties(&["ABSTRACT", "EXTENDED", "FINAL", "HIDING", "ORDERED", "EXTERNAL"])?;
+        let properties = self.properties(&["ABSTRACT", "EXTENDED", "FINAL", "HIDING", "ORDERED", "EXTERNAL"])?;
+        let (ordered, external) = (properties.iter().any(|p| p == "ORDERED"), properties.iter().any(|p| p == "EXTERNAL"));
         let composition = self.is_sym("-<#>");
         if !(self.eat_sym("--") || self.eat_sym("-<>") || self.eat_sym("-<#>")) {
             return self.fail("expected a role (`--`, `-<>` or `-<#>`)");
@@ -1230,12 +1276,14 @@ impl Parser {
         // Manual 2.7.3: `{*}` is `{0..*}`; without cardinality `{0..*}`, and `{0..1}` for a
         // composition.
         let mut max = if composition { Some(1) } else { None };
+        let mut min = 0;
         let stated = self.is_sym("{");
         if self.eat_sym("{") {
             if self.eat_sym("*") {
                 max = None;
             } else {
                 let low = self.count()?;
+                min = low;
                 max = Some(low);
                 if self.eat_sym("..") {
                     max = if self.eat_sym("*") { None } else { Some(self.count()?) };
@@ -1270,7 +1318,7 @@ impl Parser {
         } else {
             self.expect_sym(";")?;
         }
-        Ok(Role { name, targets, max, stated })
+        Ok(Role { name, targets, max, min, ordered, external, stated })
     }
 
     fn count(&mut self) -> Res<u32> {
@@ -1309,21 +1357,21 @@ impl Parser {
                 }
                 "COORD" => {
                     self.i += 1;
-                    self.numeric()?;
+                    let mut axes = vec![self.numeric_bounds()?.2];
                     while self.eat_sym(",") {
                         if self.eat_kw("ROTATION") {
                             self.number_token()?;
                             self.expect_sym("->")?;
                             self.number_token()?;
                         } else {
-                            self.numeric()?;
+                            axes.push(self.numeric_bounds()?.2);
                         }
                     }
-                    Ok(Type::Geometry)
+                    Ok(Type::Geometry(Geometry { kind: GeometryKind::Coord, axes, vertex: None }))
                 }
                 "DIRECTED" | "POLYLINE" | "SURFACE" | "AREA" => {
-                    self.line_type()?;
-                    Ok(Type::Geometry)
+                    let (kind, vertex) = self.line_type()?;
+                    Ok(Type::Geometry(Geometry { kind, axes: Vec::new(), vertex }))
                 }
                 "PI" | "LNBASE" => {
                     let (integer, unit) = self.numeric()?;
@@ -1497,11 +1545,17 @@ impl Parser {
 
     /// `[DIRECTED] POLYLINE|SURFACE|AREA [WITH (forms)] [VERTEX domain] [WITHOUT OVERLAPS > dec]
     /// [LINE ATTRIBUTES structure]` (manual 2.8.12.2).
-    fn line_type(&mut self) -> Res<()> {
+    fn line_type(&mut self) -> Res<(GeometryKind, Option<String>)> {
         self.eat_kw("DIRECTED");
-        if !(self.eat_kw("POLYLINE") || self.eat_kw("SURFACE") || self.eat_kw("AREA")) {
+        let kind = if self.eat_kw("POLYLINE") {
+            GeometryKind::Polyline
+        } else if self.eat_kw("SURFACE") {
+            GeometryKind::Surface
+        } else if self.eat_kw("AREA") {
+            GeometryKind::Area
+        } else {
             return self.fail("expected POLYLINE, SURFACE or AREA");
-        }
+        };
         if self.eat_kw("WITH") {
             self.expect_sym("(")?;
             loop {
@@ -1512,9 +1566,7 @@ impl Parser {
             }
             self.expect_sym(")")?;
         }
-        if self.eat_kw("VERTEX") {
-            self.qname()?;
-        }
+        let vertex = if self.eat_kw("VERTEX") { Some(self.qname()?) } else { None };
         if self.eat_kw("WITHOUT") {
             self.expect_kw("OVERLAPS")?;
             self.expect_sym(">")?;
@@ -1524,18 +1576,25 @@ impl Parser {
             self.i += 2;
             self.qname()?;
         }
-        Ok(())
+        Ok((kind, vertex))
     }
 
     /// A numeric type: `min .. max`, or `NUMERIC`, and what may follow (`CIRCULAR`, a unit, an
     /// orientation or a reference system). Whether its bounds are whole numbers, and its unit.
     fn numeric(&mut self) -> Res<(bool, Option<String>)> {
+        self.numeric_bounds().map(|(integer, unit, _)| (integer, unit))
+    }
+
+    /// [`Self::numeric`], and the bounds as written (none for `NUMERIC`).
+    fn numeric_bounds(&mut self) -> Res<(bool, Option<String>, Option<Bounds>)> {
+        let mut bounds = None;
         let integer = if self.eat_kw("NUMERIC") {
             false
         } else {
-            let low = self.bound()?;
+            let (low, low_text) = self.bound_text()?;
             self.expect_sym("..")?;
-            let high = self.bound()?;
+            let (high, high_text) = self.bound_text()?;
+            bounds = Some((low_text, high_text));
             low && high
         };
         self.eat_kw("CIRCULAR");
@@ -1559,7 +1618,7 @@ impl Parser {
             } else if self.is_sym("<") {
                 ">"
             } else {
-                return Ok((integer, unit));
+                return Ok((integer, unit, bounds));
             };
             self.i += 1;
             let start = self.line();
@@ -1570,7 +1629,7 @@ impl Parser {
                 self.i += 1;
             }
         }
-        Ok((integer, unit))
+        Ok((integer, unit, bounds))
     }
 
     /// The token of a whole number (`ROTATION 2 -> 1`).
@@ -1586,16 +1645,27 @@ impl Parser {
 
     /// A signed number, `PI` or `LNBASE`: whether it is a whole number written without scaling.
     fn bound(&mut self) -> Res<bool> {
-        let _ = self.eat_sym("-") || self.eat_sym("+");
+        self.bound_text().map(|(whole, _)| whole)
+    }
+
+    /// [`Self::bound`], and the bound as written, with its sign if it is `-`.
+    fn bound_text(&mut self) -> Res<(bool, String)> {
+        let negative = self.eat_sym("-");
+        if !negative {
+            self.eat_sym("+");
+        }
+        let sign = if negative { "-" } else { "" };
         match self.peek() {
             Some(Tok::Num(n)) => {
                 let whole = n.bytes().all(|b| b.is_ascii_digit());
+                let text = format!("{sign}{n}");
                 self.i += 1;
-                Ok(whole)
+                Ok((whole, text))
             }
             Some(Tok::Id(k)) if k == "PI" || k == "LNBASE" => {
+                let text = format!("{sign}{k}");
                 self.i += 1;
-                Ok(false)
+                Ok((false, text))
             }
             _ => self.fail("expected a number"),
         }
@@ -1892,11 +1962,19 @@ pub(crate) struct Catalog {
     pub models: Vec<Model>,
 }
 
+/// Whether `from` may refer to definitions in `target` (same model or declared in `IMPORTS`).
+fn imports_model(from: &Model, target: &Model) -> bool {
+    target.name == from.name || from.imports.iter().any(|i| i.model == target.name)
+}
+
 /// The file a model was read from, and how many models that file holds.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Origin {
     pub file: usize,
     pub models_in_file: usize,
+    /// Another file defines the same model with identical tokens (e.g. different comments)
+    /// but different bytes.
+    pub different_copy: bool,
 }
 
 impl Catalog {
@@ -1973,7 +2051,11 @@ impl Catalog {
             for mut model in parsed {
                 match catalog.models.iter().position(|m| m.name == model.name) {
                     // The same model twice (copies of one file) is kept once.
-                    Some(at) if catalog.models[at].digest == model.digest => {}
+                    Some(at) if catalog.models[at].digest == model.digest => {
+                        if files[catalog.models[at].origin.file].1 != *bytes {
+                            catalog.models[at].origin.different_copy = true;
+                        }
+                    }
                     Some(at) if sources[at] == name => {
                         return Err(Error::InvalidData(format!("the model {} is twice in {name}, with different contents", model.name)));
                     }
@@ -1985,7 +2067,7 @@ impl Catalog {
                     }
                     None => {
                         sources.push(name);
-                        model.origin = Origin { file, models_in_file: count };
+                        model.origin = Origin { file, models_in_file: count, different_copy: false };
                         catalog.models.push(model);
                     }
                 }
@@ -2060,17 +2142,34 @@ impl Catalog {
     /// topic, of the topics it extends, of the model and of the models imported `UNQUALIFIED`
     /// are in scope unqualified; `Topic.X`, `Model.X` and `Model.Topic.X` name the rest.
     fn lookup<'a>(&'a self, scope: Scope<'a>, name: &str) -> std::result::Result<Defined<'a>, Unresolved> {
-        let in_topic = |m: &'a Model, t: &'a Topic, x: &str| -> Option<Defined<'a>> {
-            self.topic_chain(m, t).into_iter().find_map(|(m, t)| {
-                t.domains.iter().find(|d| d.name == x).map(|d| Defined::Domain(Scope { model: m, topic: Some(t) }, d)).or_else(|| {
-                    t.classes.iter().find(|c| c.name == x).map(|class| Defined::Structure(ClassRef { model: m, topic: Some(t), class }))
+        self.lookup_with_topic(scope, name).map(|(defined, _)| defined)
+    }
+
+    /// [`Self::lookup`], also returning the entry topic named by `name` (before `topic_chain`
+    /// walks any `TOPIC ... EXTENDS`) when the match came from a topic.
+    fn lookup_with_topic<'a>(&'a self, scope: Scope<'a>, name: &str) -> std::result::Result<(Defined<'a>, Option<&'a Topic>), Unresolved> {
+        let in_topic = |m: &'a Model, t: &'a Topic, x: &str| -> Option<(Defined<'a>, Option<&'a Topic>)> {
+            self.topic_chain(m, t)
+                .into_iter()
+                .find_map(|(m, tt)| {
+                    tt.domains.iter().find(|d| d.name == x).map(|d| Defined::Domain(Scope { model: m, topic: Some(tt) }, d)).or_else(|| {
+                        tt.classes
+                            .iter()
+                            .find(|c| c.name == x)
+                            .map(|class| Defined::Structure(ClassRef { model: m, topic: Some(tt), class }))
+                    })
                 })
-            })
+                .map(|defined| (defined, Some(t)))
         };
-        let in_model = |m: &'a Model, x: &str| -> Option<Defined<'a>> {
-            m.domains.iter().find(|d| d.name == x).map(|d| Defined::Domain(Scope { model: m, topic: None }, d)).or_else(|| {
-                m.classes.iter().find(|c| c.name == x).map(|class| Defined::Structure(ClassRef { model: m, topic: None, class }))
-            })
+        let in_model = |m: &'a Model, x: &str| -> Option<(Defined<'a>, Option<&'a Topic>)> {
+            m.domains
+                .iter()
+                .find(|d| d.name == x)
+                .map(|d| Defined::Domain(Scope { model: m, topic: None }, d))
+                .or_else(|| {
+                    m.classes.iter().find(|c| c.name == x).map(|class| Defined::Structure(ClassRef { model: m, topic: None, class }))
+                })
+                .map(|defined| (defined, None))
         };
         let parts: Vec<&str> = name.split('.').collect();
         let found = match parts.as_slice() {
@@ -2270,6 +2369,9 @@ impl Catalog {
                         let restated = Role {
                             targets: if role.targets.is_empty() { base.targets.clone() } else { role.targets.clone() },
                             max: if role.stated { role.max } else { base.max },
+                            min: if role.stated { role.min } else { base.min },
+                            ordered: role.ordered || base.ordered,
+                            external: role.external || base.external,
                             ..role.clone()
                         };
                         let at_scope = if role.targets.is_empty() { *base_scope } else { scope };
@@ -2360,6 +2462,85 @@ impl Catalog {
         self.kind_at(scope, ty, 0)
     }
 
+    /// The geometry `domain` ends in, following `EXTENDS` when it has no type of its own (`= MANDATORY;`).
+    pub(crate) fn geometry_domain<'a>(&'a self, scope: Scope<'a>, domain: &'a Domain) -> Result<Option<GeometryShape>> {
+        self.resolve_domain(scope, domain, &domain.name, &scope.model.name)
+            .and_then(|resolved| match resolved {
+                Named::Domain(at, Some(ty), foreign) => Ok(self.geometry_at(at, ty, 1)?.map(|mut shape| {
+                    shape.foreign |= foreign;
+                    shape
+                })),
+                _ => Ok(None),
+            })
+            .map_err(|u| match u.why {
+                Why::Invalid(e) => e,
+                _ => Error::InvalidData(format!("INTERLIS model: '{}' cannot be resolved to a type", u.name)),
+            })
+    }
+
+    /// The geometry the type ends in, through its domains: its kind and the axes of its coordinate, the
+    /// one a line type names after `VERTEX` (none if it names none). `None` when it is not a geometry.
+    pub(crate) fn geometry(&self, scope: Scope<'_>, ty: &Type) -> Result<Option<GeometryShape>> {
+        self.geometry_at(scope, ty, 0).map_err(|u| match u.why {
+            Why::Invalid(e) => e,
+            _ => Error::InvalidData(format!("INTERLIS model: '{}' cannot be resolved to a type", u.name)),
+        })
+    }
+
+    fn geometry_at<'a>(&'a self, scope: Scope<'a>, ty: &'a Type, depth: usize) -> std::result::Result<Option<GeometryShape>, Unresolved> {
+        if depth > MAX_NESTING {
+            return Err(Unresolved::limit(format!("a domain (nested deeper than {MAX_NESTING})")));
+        }
+        match ty {
+            Type::Geometry(g) if g.kind == GeometryKind::Coord => {
+                Ok(Some(GeometryShape { kind: g.kind, axes: g.axes.clone(), foreign: false }))
+            }
+            Type::Geometry(g) => {
+                let (axes, foreign) = match &g.vertex {
+                    Some(vertex) => match self.geometry_through(scope, vertex, depth)? {
+                        Some(shape) => (if shape.kind == GeometryKind::Coord { shape.axes } else { Vec::new() }, shape.foreign),
+                        None => (Vec::new(), false),
+                    },
+                    None => (Vec::new(), false),
+                };
+                Ok(Some(GeometryShape { kind: g.kind, axes, foreign }))
+            }
+            Type::Named(name) => self.geometry_through(scope, name, depth),
+            _ => Ok(None),
+        }
+    }
+
+    fn geometry_through<'a>(
+        &'a self,
+        scope: Scope<'a>,
+        name: &str,
+        depth: usize,
+    ) -> std::result::Result<Option<GeometryShape>, Unresolved> {
+        match self.named(scope, name)? {
+            Named::Domain(at, Some(ty), foreign) => Ok(self.geometry_at(at, ty, depth + 1)?.map(|mut shape| {
+                shape.foreign |= foreign;
+                shape
+            })),
+            _ => Ok(None),
+        }
+    }
+
+    fn extends_foreign<'a>(&'a self, mut at: Scope<'a>, mut domain: &'a Domain, root_model: &str) -> bool {
+        for _ in 0..=MAX_NESTING {
+            let Some(base) = &domain.extends else { return false };
+            match self.lookup(at, base) {
+                Ok(Defined::Domain(s, d)) => {
+                    if s.model.name != root_model {
+                        return true;
+                    }
+                    (at, domain) = (s, d);
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// Whether the type is a domain that is `MANDATORY`, or extends one (manual 2.8: an attribute
     /// of such a domain must always be defined).
     pub(crate) fn mandatory_domain(&self, scope: Scope<'_>, ty: &Type) -> bool {
@@ -2387,37 +2568,80 @@ impl Catalog {
         }
     }
 
-    /// The enumeration domain `name` names in `scope`: its name qualified by model and topic, and its values.
-    /// `None` when `name` is not a domain that ends in an enumeration.
-    pub(crate) fn enumeration_domain(&self, scope: Scope<'_>, name: &str) -> Result<Option<(String, EnumValues)>> {
-        match self.lookup(scope, name) {
-            Ok(Defined::Domain(at, domain)) => Ok(self.enum_values(at, domain)?.map(|values| (qualified(at, &domain.name), values))),
+    /// The enumeration domain `name` names in `scope`: its name qualified by model and topic, its
+    /// values, and every topic touched while resolving it (including entry topics of `TOPIC ... EXTENDS`
+    /// and any `EXTENDS` / `ALL OF` dependencies). `None` when `name` is not a domain that ends in an enumeration.
+    pub(crate) fn enumeration_domain<'a>(&'a self, scope: Scope<'a>, name: &str) -> Result<Option<(String, EnumValues, Vec<&'a Topic>)>> {
+        match self.lookup_with_topic(scope, name) {
+            Ok((Defined::Domain(at, domain), entry_topic)) => Ok(self.enum_values(at, domain)?.map(|(values, mut topics)| {
+                if let Some(topic) = entry_topic {
+                    topics.push(topic);
+                }
+                if let Some(topic) = at.topic {
+                    topics.push(topic);
+                }
+                (qualified(at, &domain.name), values, topics)
+            })),
             _ => Ok(None),
         }
     }
 
-    /// The values of a domain: those of the enumeration it is, with its extensions applied.
-    pub(crate) fn enum_values(&self, at: Scope<'_>, domain: &Domain) -> Result<Option<EnumValues>> {
+    /// The values of a domain: those of the enumeration it is, with its extensions applied,
+    /// together with every topic touched across its `EXTENDS` and `ALL OF` dependencies.
+    pub(crate) fn enum_values<'a>(&'a self, at: Scope<'a>, domain: &'a Domain) -> Result<Option<(EnumValues, Vec<&'a Topic>)>> {
+        let mut topics = Vec::new();
         if let Some(Type::AllOf(name)) = &domain.ty {
-            let Ok(Defined::Domain(base_at, base)) = self.lookup(at, name) else { return Ok(None) };
-            return Ok(self.enum_tree(base_at, base, 0)?.map(|e| EnumValues::of(&e.elements, true, false)));
+            let Ok((Defined::Domain(base_at, base), entry_topic)) = self.lookup_with_topic(at, name) else { return Ok(None) };
+            if !imports_model(at.model, base_at.model) {
+                return Err(Error::InvalidData(format!(
+                    "INTERLIS model: the domain {} refers to model {}, which {} does not import",
+                    domain.name, base_at.model.name, at.model.name
+                )));
+            }
+            if let Some(topic) = entry_topic {
+                topics.push(topic);
+            }
+            if let Some(topic) = base_at.topic {
+                topics.push(topic);
+            }
+            return Ok(self.enum_tree(base_at, base, 0, &mut topics)?.map(|e| (EnumValues::of(&e.elements, true, false), topics)));
         }
-        Ok(self.enum_tree(at, domain, 0)?.map(|e| EnumValues::of(&e.elements, false, e.ordered)))
+        Ok(self.enum_tree(at, domain, 0, &mut topics)?.map(|e| (EnumValues::of(&e.elements, false, e.ordered), topics)))
     }
 
     /// The enumeration a domain is, with the elements it adds to those of its base.
-    fn enum_tree(&self, at: Scope<'_>, domain: &Domain, depth: usize) -> Result<Option<Enumeration>> {
+    fn enum_tree<'a>(
+        &'a self,
+        at: Scope<'a>,
+        domain: &'a Domain,
+        depth: usize,
+        topics: &mut Vec<&'a Topic>,
+    ) -> Result<Option<Enumeration>> {
         if depth > MAX_NESTING {
             return Err(Error::InvalidData(format!("INTERLIS model: the domain {} extends itself or nests too deep", domain.name)));
         }
         // `ili2gpkg` cannot map the domain that is `= MANDATORY;` alone: it is not read as an enumeration.
         let Some(Type::Enumeration(own)) = &domain.ty else { return Ok(None) };
         let base = match &domain.extends {
-            Some(name) => match self.lookup(at, name) {
-                Ok(Defined::Domain(_, base)) if base.is_final => {
+            Some(name) => match self.lookup_with_topic(at, name) {
+                Ok((Defined::Domain(base_at, _), _)) if !imports_model(at.model, base_at.model) => {
+                    return Err(Error::InvalidData(format!(
+                        "INTERLIS model: the domain {} extends {name}, which {} does not import",
+                        domain.name, at.model.name
+                    )));
+                }
+                Ok((Defined::Domain(_, base), _)) if base.is_final => {
                     return Err(Error::InvalidData(format!("INTERLIS model: the domain {} extends {name}, which is FINAL", domain.name)));
                 }
-                Ok(Defined::Domain(base_at, base)) => self.enum_tree(base_at, base, depth + 1)?,
+                Ok((Defined::Domain(base_at, base), entry_topic)) => {
+                    if let Some(topic) = entry_topic {
+                        topics.push(topic);
+                    }
+                    if let Some(topic) = base_at.topic {
+                        topics.push(topic);
+                    }
+                    self.enum_tree(base_at, base, depth + 1, topics)?
+                }
                 _ => return Ok(None),
             },
             None => None,
@@ -2443,11 +2667,11 @@ impl Catalog {
             Type::Boolean => Kind::Boolean,
             Type::Numeric { integer: true, .. } => Kind::Integer,
             Type::Numeric { integer: false, .. } => Kind::Float,
-            Type::Geometry => Kind::Geometry,
+            Type::Geometry(_) => Kind::Geometry,
             Type::Collection(_) | Type::AnyStructure => Kind::Json,
             Type::Text | Type::String { .. } | Type::Enumeration(_) | Type::AllOf(_) => Kind::Text,
             Type::Named(name) => match self.named(scope, name)? {
-                Named::Domain(scope, ty) => match ty {
+                Named::Domain(scope, ty, _) => match ty {
                     Some(ty) => self.kind_at(scope, ty, depth + 1)?,
                     None => Kind::Text,
                 },
@@ -2459,7 +2683,9 @@ impl Catalog {
 
     /// What a name in a type is, with a domain taken to the type it ends in.
     fn named<'a>(&'a self, scope: Scope<'a>, name: &str) -> std::result::Result<Named<'a>, Unresolved> {
-        if let Some(kind) = builtin(name, scope.model) {
+        if (name.starts_with("INTERLIS.") || !self.defines(scope, name))
+            && let Some(kind) = builtin(name, scope.model)
+        {
             return Ok(Named::Builtin(kind));
         }
         let defined = match self.lookup(scope, name) {
@@ -2470,28 +2696,43 @@ impl Catalog {
         };
         match defined {
             Defined::Structure(_) => Ok(Named::Structure),
-            Defined::Domain(mut at, mut domain) => {
-                // A domain without a type of its own (`= MANDATORY;`) has that of its base.
-                for _ in 0..=MAX_NESTING {
-                    if let Some(ty) = &domain.ty {
-                        return Ok(Named::Domain(at, Some(ty)));
-                    }
-                    let Some(base) = &domain.extends else { return Ok(Named::Domain(at, None)) };
-                    // A domain may extend one of the predefined model, as `INTERLIS.XMLDate` (manual 2.8.7).
-                    if let Some(kind) = builtin(base, at.model) {
-                        return Ok(Named::Builtin(kind));
-                    }
-                    if predefined(base, at.model) && self.lookup(at, base).is_err() {
-                        return Ok(Named::Builtin(Kind::Text));
-                    }
-                    match self.lookup(at, base)? {
-                        Defined::Domain(s, d) => (at, domain) = (s, d),
-                        Defined::Structure(_) => return Ok(Named::Structure),
-                    }
+            Defined::Domain(at, domain) => self.resolve_domain(at, domain, name, &scope.model.name),
+        }
+    }
+
+    fn resolve_domain<'a>(
+        &'a self,
+        mut at: Scope<'a>,
+        mut domain: &'a Domain,
+        name: &str,
+        root_model: &str,
+    ) -> std::result::Result<Named<'a>, Unresolved> {
+        let mut foreign = at.model.name != root_model;
+        // A domain without a type of its own (`= MANDATORY;`) has that of its base.
+        for _ in 0..=MAX_NESTING {
+            if let Some(ty) = &domain.ty {
+                foreign |= self.extends_foreign(at, domain, root_model);
+                return Ok(Named::Domain(at, Some(ty), foreign));
+            }
+            let Some(base) = &domain.extends else { return Ok(Named::Domain(at, None, foreign)) };
+            // A domain may extend one of the predefined model, as `INTERLIS.XMLDate` (manual 2.8.7).
+            if (base.starts_with("INTERLIS.") || !self.defines(at, base))
+                && let Some(kind) = builtin(base, at.model)
+            {
+                return Ok(Named::Builtin(kind));
+            }
+            if predefined(base, at.model) && self.lookup(at, base).is_err() {
+                return Ok(Named::Builtin(Kind::Text));
+            }
+            match self.lookup(at, base)? {
+                Defined::Domain(s, d) => {
+                    foreign |= s.model.name != root_model;
+                    (at, domain) = (s, d);
                 }
-                Err(Unresolved::limit(format!("{name} (it extends itself)")))
+                Defined::Structure(_) => return Ok(Named::Structure),
             }
         }
+        Err(Unresolved::limit(format!("{name} (it extends itself)")))
     }
 
     /// Whether a type holds geometry: a geometry type, a domain of one, or a structure whose
@@ -2507,10 +2748,10 @@ impl Catalog {
             return Err(Unresolved::limit(format!("a structure (nested deeper than {MAX_NESTING})")));
         }
         match ty {
-            Type::Geometry => Ok(true),
+            Type::Geometry(_) => Ok(true),
             Type::Collection(of) => self.is_geometry(scope, of, depth + 1, memo),
             Type::Named(name) => {
-                if builtin(name, scope.model).is_some() {
+                if (name.starts_with("INTERLIS.") || !self.defines(scope, name)) && builtin(name, scope.model).is_some() {
                     return Ok(false);
                 }
                 let defined = match self.lookup(scope, name) {
@@ -2520,7 +2761,7 @@ impl Catalog {
                 };
                 match defined {
                     Defined::Domain(..) => match self.named(scope, name)? {
-                        Named::Domain(at, Some(ty)) => self.is_geometry(at, ty, depth + 1, memo),
+                        Named::Domain(at, Some(ty), _) => self.is_geometry(at, ty, depth + 1, memo),
                         _ => Ok(false),
                     },
                     Defined::Structure(class) => {
@@ -2554,7 +2795,7 @@ impl Catalog {
 }
 
 enum Named<'a> {
-    Domain(Scope<'a>, Option<&'a Type>),
+    Domain(Scope<'a>, Option<&'a Type>, bool),
     Structure,
     Builtin(Kind),
 }

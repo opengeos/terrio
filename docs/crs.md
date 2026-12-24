@@ -144,21 +144,25 @@ two base CRSs (`BASEGEOGCRS`, `BASEGEODCRS`). A WKT 2 ellipsoid is in its `LENGT
 (PROJ's WKT 2 of 32 EPSG CRSs, EPSG:4157 for one, gives it in feet). GDAL's root code, which
 binds a CRS to WGS 84 in its PROJ string export, is the root's first `AUTHORITY` or `ID`.
 
-GeoTIFF and COG writers retain engineering definitions, including root identifiers,
-as full WKT in an ESRI PE citation with user-defined model type 32767 and a general
-citation. Readers keep that definition even when its identifier is absent from
-Terrio's EPSG table. Compact geographic/projected GeoKeys are reserved for registered
-horizontal CRSs; other coded definitions retain their WKT. This follows the model
-type and citation requirements in [GeoTIFF 1.1](https://docs.ogc.org/is/19-008r4/19-008r4.html).
-This change adds these four root spellings. Other definition-shaped metadata,
-including `FITTED_CS`, `DERIVEDPROJCRS`, `PARAMETRICCRS`, `TIMECRS` and `IMAGECRS`,
-can be preserved by format adapters without being supported by the shared parser.
+GeoTIFF and COG writers retain engineering definitions, including root identifiers, as full
+WKT in an ESRI PE citation with user-defined model type 32767 and a general citation. Readers
+keep that definition even when its identifier is absent from Terrio's EPSG table. Compact
+geographic/projected GeoKeys are reserved for registered horizontal CRSs; other coded
+definitions retain their WKT. Likewise, a WKT 2 `BOUNDCRS` whose transformation
+`GeogTOWGS84GeoKey` cannot represent (such as Molodensky-Badekas, a full rotation matrix, or
+a target datum other than WGS 84, including on the horizontal component of a compound CRS) is
+retained as full WKT in an ESRI PE citation. This follows the model type and citation
+requirements in [GeoTIFF 1.1](https://docs.ogc.org/is/19-008r4/19-008r4.html). This change
+adds these four root spellings. Other definition-shaped metadata, including `FITTED_CS`,
+`DERIVEDPROJCRS`, `PARAMETRICCRS`, `TIMECRS` and `IMAGECRS`, can be preserved by format
+adapters without being supported by the shared parser.
 
 Of PROJ's 117 projections, terrio computes 89 as PROJ does (within 1 mm, on a sphere and on WGS 84,
 as PROJ strings with typical parameters and as pyproj's WKT1 and WKT2 of them:
 `crates/terrio-crs/tests/proj_strings.rs`) and refuses the 28 others (`airy`, `bacon`, `goode`,
-`vandg2` and others) rather than computing something else. The known difference is
-Krovak off Bessel's ellipsoid, where PROJ's inverse is not the inverse of its forward.
+`vandg2` and others) rather than computing something else. The known differences are
+Krovak off Bessel's ellipsoid and Hammer with `+M`, where PROJ's inverse is not the inverse of its
+forward, and Aitoff outside its map, where terrio refuses the points PROJ wraps.
 
 Polar Stereographic (variant C), EPSG method 9830, puts its false origin on the standard parallel
 φF rather than at the pole, and no `+proj=` string names it. terrio reads it, from EPSG:2985 and
@@ -220,13 +224,10 @@ terrio-crs = "0.5.0"
 ```
 
 The [published crate](https://crates.io/crates/terrio-crs/0.5.0) works offline by
-default. Enable `wbprojection-fallback` when Terrio's wider projection coverage
-is required; the feature matrix below describes the supported configurations.
-Since 0.2.4, Eckert IV and Natural Earth are in the default build; 0.2.3 and earlier
-provide them only through that feature. The native method counts in the matrix below
-count the 117-method test corpus only. They are the same in 0.3.0 as in 0.2.4: neither the
-Transverse Mercator Zoned Grid System that 0.3.0 adds nor `isea`, which now follows PROJ 9.9.0's
-algorithm, is in that corpus.
+default; the feature matrix below describes the supported configurations.
+Up to 0.5.0, 44 projections (Hammer, Aitoff, Eckert I to III, V and VI and others) needed the
+`wbprojection-fallback` feature; later releases compute them in every build. The method count in the
+matrix below is of the 117-method test corpus only.
 
 ```rust
 use terrio_crs::{SpatialRef, Transformer};
@@ -240,8 +241,8 @@ let (easting, northing) = transform.transform(-105.0, 40.0)?;
 
 | Configuration | Behavior |
 |---|---|
-| Default | EPSG/ESRI tables, WKT and PROJ strings, 45 native methods from the 117-method test corpus, datum operations, epochs, and local or registered grids; offline |
-| `wbprojection-fallback` | 44 additional projection methods and legacy WKT/identification fallback; enabled by Terrio |
+| Default | EPSG/ESRI tables, WKT and PROJ strings, 89 methods of the 117-method test corpus, datum operations, epochs, and local or registered grids; offline |
+| `wbprojection-fallback` | Legacy WKT/identification fallback; enabled by Terrio |
 | `grid-transport` (native) | An application supplies `network::GridTransport` with seekable readers; the engine retains lazy TIFF block decoding |
 | Terrio's `remote` feature | Supplies Terrio's existing HTTP range reader, request controls and cache to the shared engine |
 | WebAssembly | Register grid bytes with `register_grid`; the host handles network access |
@@ -316,10 +317,10 @@ compares the two modules' results and errors. One message differs: an option tha
 finite number is refused by its name (`options: sCoordEpoch is not a finite number`).
 
 The package also holds `crs.json`, the catalog as plain JSON for use without the module (a CRS
-picker, a lookup of a code's name or area): the 12,744 CRSs that
+picker, a lookup of a code's name or area): the 14,222 CRSs that
 `listCrs(undefined, { includeDeprecated: true })` returns, written by the package's build from
-the module it built, which the package's test compares it with. It is 4.33 MB (0.47 MB gzipped,
-0.17 MB with Brotli), and holds no definition: WKT, PROJ strings and PROJJSON come from the
+the module it built, which the package's test compares it with. It is 4.77 MB (0.50 MB gzipped,
+0.19 MB with Brotli), and holds no definition: WKT, PROJ strings and PROJJSON come from the
 module.
 
 ```js
@@ -510,6 +511,24 @@ GeoKeys of PDAL's `autzen_trim.las`, on NAD83(HARN), give NAD83(HARN) / Oregon G
 (EPSG:2994), not the same projection on NAD83, and a UTM zone on such a datum is that datum's.
 The same GeoKeys are read in LAS files.
 
+### Codes EPSG has assigned since
+
+The `wbprojection` fallback, which Terrio enables, numbers some UTM zones that EPSG never registered.
+EPSG v13.108 gave 68 of those numbers to US state plane zones of 2022, and terrio reads them as EPSG
+defines them, as PROJ 9.9.1 does:
+
+| Codes | Before, by the fallback | Now |
+|---|---|---|
+| 44 of 23005 to 23060 (such as 23014) | ED50 / UTM zones (14N) | NATRF2022e2020 zones (New York West (ft)) |
+| 22323, 22324, 22423, 22424, 22507 to 22520, 22623, 22624, 22723, 22724, 22823, 22824 | NAD83(CSRS)v3 to v8 / UTM zones | NATRF2022e2020 zones |
+
+A file or setting that holds only such a number does not tell which of the two is meant. The UTM
+zones EPSG does register (ED50 / UTM zones 28N to 38N, EPSG:23028 to 23038) are unchanged. If data
+was written with one of these codes for a UTM zone, give its CRS as a PROJ string or WKT
+(`+proj=utm +zone=14 +ellps=intl` with the datum shift that applies) and compute again what was
+transformed under the wrong CRS. For the new zones, exchange the CRS as WKT or PROJJSON with programs
+whose EPSG dataset is older than v13.108.
+
 ## Listing registry CRSs
 
 An application can list the CRSs terrio resolves, for a searchable CRS picker, without GDAL's
@@ -555,24 +574,24 @@ entry is a CRS terrio accepts. A deprecated EPSG code keeps its own definition, 
 replacement by default (`OSR_USE_NON_DEPRECATED=YES`); `SpatialRef::from_epsg_non_deprecated`
 does the same, for a code with a single replacement.
 
-The list is a snapshot of PROJ 9.9.0's database: EPSG v13.102 (2026-08-27,
+The list is a snapshot of PROJ 9.9.1's database: EPSG v13.108 (2026-11-30,
 `terrio::crs::EPSG_VERSION`), ESRI ArcGIS Pro 3.6 and IAU_2015, generated by
-`scripts/gen_crs_catalog.py` (164 KB compressed). It holds one row per code. PROJ's 8,021 EPSG usage rows contain 17 duplicate codes:
-8,004 distinct codes minus the 43 terrio's table does not hold gives 7,961 entries, all
+`scripts/gen_crs_catalog.py` (183 KB compressed). It holds one row per code. PROJ's 9,499 EPSG usage rows contain 17 duplicate codes:
+9,482 distinct codes minus the 43 terrio's table does not hold gives 9,439 entries, all
 listed. One upstream Esri/PROJ area-of-use error is corrected: `ESRI:102404`
 (`NAD_1983_CORS96_UTM_Zone_4N`, central meridian 159°W) carries zone 3N's extent (`EPSG:2133`,
-168°W to 162°W) in Esri ArcGIS Pro 3.6 and PROJ 9.9.0; terrio assigns it zone 4N's extent
+168°W to 162°W) in Esri ArcGIS Pro 3.6 and PROJ 9.9.1; terrio assigns it zone 4N's extent
 (`EPSG:2134`, `[-162.0, 50.98, -155.99, 74.71]`, 162°W to 156°W) in both the catalog and the
 ESRI table.
 
 | Authority | Listed | Of which deprecated | Not listed (GDAL lists them) |
 |---|---:|---:|---|
-| EPSG | 7,961: 718 geographic 2D, 300 geographic 3D, 296 geocentric, 5,754 projected, 309 vertical, 584 compound | 530 | 16 engineering and other CRSs, 26 projected CRSs GDAL does not import (Qornoq 1927 Greenland zones...), and the deprecated EPSG:3752 (Mercator variant A with a latitude of origin, which PROJ neither writes as a PROJ string nor transforms) |
+| EPSG | 9,439: 726 geographic 2D, 309 geographic 3D, 305 geocentric, 7,205 projected, 309 vertical, 585 compound | 530 | 16 engineering and other CRSs, 26 projected CRSs GDAL does not import (Qornoq 1927 Greenland zones...), and the deprecated EPSG:3752 (Mercator variant A with a latitude of origin, which PROJ neither writes as a PROJ string nor transforms) |
 | ESRI | 2,582: 323 geographic 2D, 14 geographic 3D, 2,245 projected | 1,339 | 272 vertical CRSs; 128 geographic and projected CRSs terrio's ESRI table leaves out (119 of other bodies than the Earth, and those PROJ does not transform from WGS 84); 37 on projections terrio does not compute without the `wbprojection-fallback` feature of `terrio-crs` (9 of them with it, Wagner VII, Compact Miller, Peirce quincuncial...) |
 | IAU_2015 | 2,201: 115 geographic 2D, 2,074 projected, 12 other | 0 | none |
 
 The conformance suite `crs-list` (`scripts/compare_crs_list_with_gdal.py`) compares every listed
-CRS with GDAL 3.13.3's list (PROJ 9.9.0), field by field: all are identical apart from the
+CRS with GDAL 3.13.3's list (PROJ 9.9.1), field by field: all are identical apart from the
 documented `ESRI:102404` area-of-use correction above.
 
 ## PROJ string interpretation changes
@@ -736,7 +755,7 @@ step's own definition (no shift without NAD27's grids).
 
 The CRS still reports the ellipsoid of the first rules (`projection_params`, WKT); a WKT with
 an extension, its `SPHEROID`, as PROJ reports it, whatever the extension computes on.
-`tests/proj_ellipsoid_shape.rs` checks these rules against PROJ 9.9.0 on 484 strings, 27 WKT
+`tests/proj_ellipsoid_shape.rs` checks these rules against PROJ 9.9.1 on 484 strings, 27 WKT
 extensions and 9 extensions terrio writes. Not covered: other parameters that PROJ's parser does
 not take, which also make it compute on the string as a step reads it.
 
@@ -824,7 +843,7 @@ let op = t.operation_at(530000.0, 180000.0, 0.0)?;   // "OSGB36 to WGS 84 (9)", 
 ```
 
 `Transformer::has_non_ballpark_operation()` tells whether any transformation but PROJ's ballpark
-links the two CRSs within their extents, as PROJ 9.9.0's candidate operations
+links the two CRSs within their extents, as PROJ 9.9.1's candidate operations
 (`proj_create_operations`) do. It is false when only the ballpark does, so that no datum
 transformation is known between them in those extents: for a datum known by its ellipsoid alone,
 for example. It is true between CRSs of one datum. A transformation whose grid is missing counts
@@ -1066,9 +1085,9 @@ compares random points through every grid of `scripts/proj_grids.txt`, legacy NT
 geoid models, compound CRSs and epochs: 250 cases, 50,000 points, the largest difference 0.02 mm).
 For every EPSG CRS, GDAL's reference points computed with those grids
 (`gen_epsg_points.py --grids`, 50 points of each kind per CRS spread over its area of use,
-checked by `crates/terrio-crs/tests/epsg_accuracy_grids.rs`, GDAL 3.13.3 and PROJ 9.9.0) are
-matched within 1 cm forward and inverse; from CRS to CRS, every point of 6,434 of the 6,440 pairs is
-within 1 cm and of 6,437 within 1 m: the three others go from or to RRAF 1991 (EPSG:4640 and 2989),
+checked by `crates/terrio-crs/tests/epsg_accuracy_grids.rs`, GDAL 3.13.3 and PROJ 9.9.1) are
+matched within 1 cm forward and inverse; from CRS to CRS, every point of 7,885 of the 7,891 pairs is
+within 1 cm and of 7,888 within 1 m: the three others go from or to RRAF 1991 (EPSG:4640 and 2989),
 deprecated CRSs whose own datum PROJ chains through its RRAFG transformation, where terrio uses its
 ballpark (#153).
 
@@ -1094,7 +1113,7 @@ the grids themselves come from [PROJ-data](https://cdn.proj.org), under their pr
 The shared pure-Rust engine accepts geocentric Cartesian endpoints such as
 `EPSG:4978` (WGS 84 X/Y/Z), `+proj=geocent`, WKT1 `GEOCCS`, and WKT2
 `GEODCRS`/`GEODETICCRS` with a three-axis Cartesian CS. Authority-free WKT is
-supported. The bundled table adds 296 EPSG geocentric definitions from PROJ 9.9.0 /
+supported. The bundled table adds 305 EPSG geocentric definitions from PROJ 9.9.1 /
 GDAL 3.13.3; the update script reuses each datum's existing geographic operation
 lists. This works in the standalone crate without optional features, in Terrio,
 and in WebAssembly. These CRSs report `is_geocentric()`, not `is_geographic()`.
@@ -1220,7 +1239,7 @@ This prevents silent loss of datum, axis, unit or operation information.
 
 ### Writing PROJ strings
 
-`SpatialRef::to_proj4` writes the PROJ string PROJ 9.9.0 writes (`projinfo -o PROJ`, pyproj's
+`SpatialRef::to_proj4` writes the PROJ string PROJ 9.9.1 writes (`projinfo -o PROJ`, pyproj's
 `CRS.to_proj4()`): `terrio crs CRS --proj4`, Python `terrio._terrio.crs_to_proj4(crs)`,
 JavaScript `crsToProj4(crs)`. (Python's `terrio.rio.CRS.to_proj4()` and `to_dict()` use
 `crs_to_proj4_gdal` below, formatting enabled boolean flags without `=True`.) It is `None` for
@@ -1240,7 +1259,7 @@ cannot hold, so keep the code or WKT to keep a CRS:
 `terrio crs CRS --proj4-gdal`, Python `terrio._terrio.crs_to_proj4_gdal(crs)`, JavaScript
 `crsToProj4Gdal(crs)`): the same, without `+type=crs`, and for an EPSG or ESRI code's own
 definition, with what GDAL adds to it
-(`scripts/gen_gdal_towgs84.py`, 5,130 CRSs): the datum transformation to WGS 84 as `+towgs84`, where
+(`scripts/gen_gdal_towgs84.py`, 6,596 CRSs): the datum transformation to WGS 84 as `+towgs84`, where
 PROJ finds a single one for the CRS's area of use (EPSG:31467 has
 `+towgs84=598.1,73.7,418.2,0.202,0.045,-2.455,6.7`; EPSG:27700, with several, has none), and a
 compound CRS's geoid model (`+geoidgrids`, `+geoid_crs=WGS84`). Another CRS keeps its own
@@ -1256,7 +1275,7 @@ deprecated code has its own definition's, as GDAL with `OSR_USE_NON_DEPRECATED=N
 
 `terrio_crs::helmert_to_wgs84(code)` gives the datum shift to WGS 84 of an EPSG geographic CRS (of
 a projected or compound CRS's base geographic CRS) as `+towgs84` carries it, also where GDAL writes
-none: the first transformation PROJ 9.9.0 picks without grids, when PROJ runs it as a single Helmert
+none: the first transformation PROJ 9.9.1 picks without grids, when PROJ runs it as a single Helmert
 transformation of 3 or 7 parameters (ED50 has `-87,-98,-121,0,0,0,0`, from ED50 to WGS 84 (1)).
 `None` otherwise: a Molodensky-Badekas, time-dependent or exact-rotation Helmert transformation, a
 geographic offset, several shifts, PROJ's ballpark. A transformation that shifts nothing (NAD83 to
@@ -1284,8 +1303,8 @@ dropping some, such as polar stereographic's `+k=1`). A WKT's PROJ4 extension (G
 `EXTENSION["PROJ4", ...]`) is written as it is, as PROJ writes it. A planetocentric CRS on an
 ellipsoid (`+geoc`) has none, as in PROJ.
 
-For every EPSG and ESRI code terrio reads (8,329 in the default build) and every IAU_2015 CRS
-(2,201), the string is PROJ 9.9.0's character for character. `tests/proj_string_export.rs`
+For every EPSG and ESRI code terrio reads (10,171 in the default build) and every IAU_2015 CRS
+(2,201), the string is PROJ 9.9.1's character for character. `tests/proj_string_export.rs`
 checks every 20th of these codes, the codes behind each rule, custom definitions and compound
 references, frozen by `scripts/gen_proj_string_export.py`; the whole tables are compared, as a
 manual check that CI does not run, with
@@ -1319,7 +1338,7 @@ Known differences, all of WKTs and PROJ strings without a code:
 
 `SpatialRef::to_wkt` writes GDAL's WKT 1, which keeps what WKT 1 cannot describe in an
 `EXTENSION["PROJ4", ...]`. Formats whose readers ignore that extension (a shapefile `.prj`)
-need `SpatialRef::to_wkt1_strict`, as PROJ 9.9.0 exports `WKT1_GDAL`: `terrio crs CRS
+need `SpatialRef::to_wkt1_strict`, as PROJ 9.9.1 exports `WKT1_GDAL`: `terrio crs CRS
 --wkt1-strict`, Python `rio.CRS.to_wkt1_strict()` and `terrio._terrio.crs_to_wkt1_strict(crs)`,
 JavaScript `crsToWkt1Strict(crs)`. It is the WKT 1 of `to_wkt`, or `None`:
 
@@ -1536,7 +1555,7 @@ method, linear unit and projection parameters, and read back as the CRS. Known d
 
 ### Axis order, conversion parameters, vertical axis and body
 
-Five accessors describe a CRS as PROJ 9.9.0 reads it, for programs that show CRS details or
+Five accessors describe a CRS as PROJ 9.9.1 reads it, for programs that show CRS details or
 choose map behaviour from them: `terrio_crs::SpatialRef` and `terrio::crs::SpatialRef` in Rust,
 and the `Axis order`, `Body`, `Method` and `Vertical axis` lines (and `--json` output) of
 `terrio crs CRS` (and its MCP tool).
@@ -1583,7 +1602,7 @@ and the `Axis order`, `Body`, `Method` and `Vertical axis` lines (and `--json` o
   depths such as EPSG:5715). Returns `None` for 2D, geographic 3D (ellipsoidal height) and
   geocentric CRSs.
 
-`tests/crs_accessors.rs` compares them with PROJ 9.9.0 (pyproj 3.8.0) on 777 CRSs, frozen by
+`tests/crs_accessors.rs` compares them with PROJ 9.9.1 (pyproj 3.8.0) on 866 CRSs, frozen by
 `scripts/gen_crs_accessors.py`:
 - every 20th EPSG and ESRI code and the codes behind each rule;
 - 46 PROJ strings and 49 WKTs (WKT 1, WKT 2 and ESRI's);
@@ -1594,11 +1613,11 @@ The body table (`src/bodies.rs`) is generated from PROJ's database by
 
 ## IAU planetary coordinate systems
 
-The shared pure-Rust engine includes the **IAU_2015** registry from PROJ 9.9.0,
+The shared pure-Rust engine includes the **IAU_2015** registry from PROJ 9.9.1,
 with source Git blob `900564ccf2e1f77fb708ddc2c8544843b29bc24a`. Its 2,201 definitions
 comprise 115 geographic CRSs (including spheres), 12 ellipsoidal planetocentric
 geographic CRSs and 2,074 projected CRSs. The source is PROJ's
-[`data/sql/iau.sql`](https://github.com/OSGeo/PROJ/blob/9.9.0/data/sql/iau.sql), based
+[`data/sql/iau.sql`](https://github.com/OSGeo/PROJ/blob/9.9.1/data/sql/iau.sql), based
 on the [IAU Working Group's 2015 report](https://doi.org/10.1007/s10569-017-9805-5).
 The embedded table is about 50 KB compressed; GDAL is used for validation and is
 not a runtime dependency. See `NOTICE` and `scripts/gen_iau_table.py`.
@@ -1736,7 +1755,7 @@ the first, as GDAL does. ESRI's `Goode_Homolosine` without `Option` 1 and WKT2
 `igh`. PROJJSON export refuses `igh`, as for other projections without an EPSG
 method.
 
-The `seed-igh` fixture keeps its PROJ 9.9.0 oracle. A PROJ 9.9.0 corpus covers
+The `seed-igh` fixture keeps its PROJ 9.9.0 oracle. A PROJ 9.9.1 corpus covers
 8 configurations and 5,120 samples (see Testing). Allowances are 1 mm projected
 and 1e-8 degrees inverse.
 
@@ -1760,7 +1779,7 @@ PROJ's spherical sinusoidal inverse returns a latitude past a pole, which its ro
 a point, and terrio's refuses it; terrio's Mercator refuses the poles. Where terrio is more
 lenient, that applies rotated too: its `utm` accepts a sphere, which PROJ refuses.
 
-The `seed-ob_tran-moll` fixture keeps its PROJ 9.9.0 oracle. A PROJ 9.9.0 corpus covers
+The `seed-ob_tran-moll` fixture keeps its PROJ 9.9.0 oracle. A PROJ 9.9.1 corpus covers
 15 configurations and 4,680 samples (see Testing). Allowances are 1 mm projected and 1e-8
 degrees inverse.
 
@@ -1781,7 +1800,7 @@ GDAL's and ESRI's WKT1 `Quadrilateralized_Spherical_Cube` and WKT2 `Quadrilatera
 Cube` are read, and terrio writes the WKT1 form, as GDAL does. PROJJSON export refuses `qsc`, as
 for other projections without an EPSG method.
 
-The `method-qsc` fixture keeps its PROJ 9.9.0 oracle. A PROJ 9.9.0 corpus covers 16
+The `method-qsc` fixture keeps its PROJ 9.9.0 oracle. A PROJ 9.9.1 corpus covers 16
 configurations and 4,288 samples (see Testing). Allowances are 1 mm projected and 1e-8 degrees
 inverse. At the point opposite the face centre the inverse is allowed 1e-5 degrees, and must
 project back within 1 mm.
@@ -1812,7 +1831,7 @@ in these methods' own `+units` as 0.304800609601219 m, and terrio, as PROJ's `un
 other methods, as 1200/3937 m.
 
 The `method-healpix` and `method-rhealpix` fixtures keep their PROJ 9.9.0 oracles. A PROJ
-9.9.0 corpus covers 22 configurations and 6,600 samples (see Testing). Allowances are 1 mm
+9.9.1 corpus covers 22 configurations and 6,600 samples (see Testing). Allowances are 1 mm
 projected and 1e-8 degrees inverse.
 
 ## Icosahedral Snyder Equal Area
@@ -1845,7 +1864,7 @@ without an EPSG method.
 
 PROJ 9.8 and earlier computed another method (`isea.cpp`: another orientation by `+lon_0`, the
 geodetic latitude on an ellipsoid, an inverse only for its default grid), which terrio computed
-before. On the default sphere the two agree within a millimetre. A PROJ 9.9.0 corpus covers 24
+before. On the default sphere the two agree within a millimetre. A PROJ 9.9.1 corpus covers 24
 configurations and 13,344 samples (see Testing). Allowances are 1 mm projected and 1e-8 degrees
 inverse (1e-5 within 0.001° of a pole, where the latitude is the arcsine of a number near 1).
 

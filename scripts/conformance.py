@@ -52,6 +52,7 @@ Suites:
     vsi               terrio vsi list/copy/sync/move/delete vs gdal vsi, locally, in archives and on S3
                       (compare_vsi_with_gdal.py)
     vector-clip       points/lines/polygons against bbox, geometry and template clips vs GDAL
+    raster-clip       raster bbox, polygon mask and template clips, cross-CRS, alpha and outside extents vs GDAL
     topology          buffer, polygon overlay/dissolve, validity, repair and cleanup vs GEOS
     pipeline          composed raster/vector operations and saved GDALG definitions
     layer-algebra     seven polygon/line/point operations with schema and GDAL comparisons
@@ -211,13 +212,13 @@ class Suite:
 
 @functools.cache
 def default_gdal_compat():
-    """Return ``"3.13"`` when installed ``osgeo.gdal`` is 3.13+ and unset in env."""
+    """The compatibility mode matching the installed ``osgeo.gdal``, or None without one."""
     try:
         from osgeo import gdal
 
         parts = [int(p) for p in re.findall(r"\d+", gdal.__version__)[:2]]
-        if len(parts) == 2 and tuple(parts) >= (3, 13):
-            return "3.13"
+        if len(parts) == 2:
+            return "3.13" if tuple(parts) >= (3, 13) else "3.12"
     except Exception:  # noqa: BLE001 - optional reference binding
         return None
     return None
@@ -3104,7 +3105,7 @@ def suite_crs(ctx):
     s = Suite(
         "crs",
         "Coordinate transformations",
-        "GDAL 3.13.3 and PROJ 9.9.0 (EPSG reference points), PROJ (`gdaltransform`)",
+        "GDAL 3.13.3 and PROJ 9.9.1 (EPSG reference points), PROJ (`gdaltransform`)",
         "50 reference points per EPSG geographic and projected CRS (the centre of its area of use "
         "and random points of it), transformed from WGS 84 (forward), 50 more back (inverse), and "
         "50 between the CRS and another whose area holds them, compared with GDAL's results, "
@@ -3317,6 +3318,18 @@ PROJ_CASES = {
         ),
         "the_ellipsoidal_cea_inverse_fails_past_the_pole_line": (
             "Ellipsoidal cea inverse past the pole line", TOLERANCE, "PROJ 9.9.0: refused (NaN); within 1e-9 degrees",
+        ),
+        "the_krovak_inverse_keeps_a_false_easting_other_than_the_northing": (
+            "Krovak inverse with a false easting other than the false northing", TOLERANCE,
+            "PROJ 9.9.1: within 1e-9 degrees (PROJ up to 9.9.0 swaps them, OSGeo/PROJ#4915)",
+        ),
+        "the_ellipsoidal_orthographic_inverse_follows_alpha_and_k": (
+            "Ellipsoidal orthographic inverse with +alpha and +k", TOLERANCE,
+            "PROJ 9.9.1: within 1e-9 degrees (PROJ up to 9.9.0 fails or finds another point, OSGeo/PROJ#4916)",
+        ),
+        "spherical_transverse_mercator_keeps_precision_near_the_equator": (
+            "Spherical Transverse Mercator within 1e-7 degrees of the equator", TOLERANCE,
+            "PROJ 9.9.1: easting within 1e-6 m, northing within 1e-12 m (PROJ up to 9.9.0 gives a northing of 0, OSGeo/PROJ#4945)",
         ),
         "polar_laea_has_polar_axes_and_a_vertical_crs_no_body": (
             "Polar LAEA axis order, vertical CRS body", IDENTICAL, "PROJ 9.9.0 (pyproj 3.8.0)",
@@ -3549,8 +3562,8 @@ PROJ_CASES = {
     },
     "compound_heights": {
         "compound_crss_are_placed_as_proj_places_them": (
-            "EPSG compound CRSs to and from WGS 84 (3D, geocentric, 2D) and between compound CRSs of one horizontal CRS, without grids (1,766 cases)",
-            TOLERANCE, "PROJ 9.9.0 (pyproj, no grids): within 1 mm, heights too, Belfast height to Malin Head height (1) outside its area, which PROJ runs as the only operation",
+            "EPSG compound CRSs to and from WGS 84 (3D, geocentric, 2D) and between compound CRSs of one horizontal CRS, without grids (1,768 cases)",
+            TOLERANCE, "PROJ 9.9.1 (pyproj, no grids): within 1 mm, heights too, Belfast height to Malin Head height (1) outside its area, which PROJ runs as the only operation",
         ),
         "heights_through_the_ballpark_make_every_transformation_of_unknown_accuracy": (
             "EPSG:7405 from WGS 84 (3D) and (2D): the point, in 2D too, and the operation's accuracy and ballpark flag", IDENTICAL,
@@ -3581,19 +3594,19 @@ PROJ_CASES = {
     "null_transformations": {
         "geographic_null_operations_preserve_coordinate_bits": (
             "SIRGAS 2000 and WGS 84: exact longitude and latitude in both directions",
-            IDENTICAL, "GDAL 3.13.3 / PROJ 9.9.0 (offline): bit for bit, including negative zero and strict operation selection",
+            IDENTICAL, "Frozen GDAL 3.13.3 / PROJ 9.9.0 reference (offline): bit for bit, including negative zero and strict operation selection",
         ),
         "geographic_datum_shifts_still_change_coordinates": (
             "ED50 to WGS 84: datum shift at 10° E, 45° N",
-            TOLERANCE, "GDAL 3.13.3 / PROJ 9.9.0 (offline): within 1e-10 degrees",
+            TOLERANCE, "Frozen GDAL 3.13.3 / PROJ 9.9.0 reference (offline): within 1e-10 degrees",
         ),
         "geographic_null_operations_preserve_horizontal_bits_in_3d": (
             "SIRGAS 2000 3D to WGS 84 2D and 3D, and NAVD88 metres to US survey feet",
-            TOLERANCE, "GDAL 3.13.3 / PROJ 9.9.0 (offline): horizontal bits and unchanged height exact, converted height within 1e-10 US survey feet",
+            TOLERANCE, "Frozen GDAL 3.13.3 / PROJ 9.9.0 reference (offline): horizontal bits and unchanged height exact, converted height within 1e-10 US survey feet",
         ),
         "geographic_null_operations_still_convert_units_meridians_and_axes": (
             "WGS 84 with grads, the Paris prime meridian, or a west-positive axis to EPSG:4326",
-            TOLERANCE, "GDAL 3.13.3 / PROJ 9.9.0 (offline): within 1e-10 degrees",
+            TOLERANCE, "Frozen GDAL 3.13.3 / PROJ 9.9.0 reference (offline): within 1e-10 degrees",
         ),
         "null_transformations_are_named_not_ballparks": (
             "EPSG null transformations (SWEREF99, ETRS89, NZGD2000, REGVEN, SIRGAS 2000 to WGS 84) and their concatenations: name, accuracy, ballpark flag",
@@ -3666,8 +3679,8 @@ PROJ_CASES = {
             "PROJ 9.7.1 (offline): ellipsoidal height preserved within 1 mm",
         ),
         "geodetic_3d_crss_are_placed_as_proj_places_them": (
-            "EPSG geocentric and geographic 3D CRSs from and into WGS 84 (2D) and (3D) (2,068 cases)", TOLERANCE,
-            "PROJ 9.9.0 (no grids): within 1 mm; heights kept through the datum shift beside WGS 84 (2D); PROJ's "
+            "EPSG geocentric and geographic 3D CRSs from and into WGS 84 (2D) and (3D) (2,140 cases)", TOLERANCE,
+            "PROJ 9.9.1 (no grids): within 1 mm; heights kept through the datum shift beside WGS 84 (2D); PROJ's "
             "transformations for each direction (GDA94 (geocentric), ONGD14, LUREF)",
         ),
         "heights_beside_wgs_84_2d_are_kept_through_the_shift": (
@@ -3683,12 +3696,12 @@ PROJ_CASES = {
     "epsg_deprecated": {
         "deprecated_codes_are_placed_by_their_own_definition_as_proj_does": (
             "Deprecated EPSG CRSs by their own definition (501 cases)", TOLERANCE,
-            "PROJ 9.9.0 (pyproj 3.8.0, no grids): within 1 mm (1e-8 degrees geographic)",
+            "PROJ 9.9.1 (pyproj 3.8.0, no grids): within 1 mm (1e-8 degrees geographic)",
         ),
-        "replacements_are_those_proj_lists": "Deprecated EPSG CRSs: their replacements are PROJ 9.9.0's, GDAL's substitution of a single one",
+        "replacements_are_those_proj_lists": "Deprecated EPSG CRSs: their replacements are PROJ 9.9.1's, GDAL's substitution of a single one",
         "codes_proj_cannot_transform": (
             "Deprecated EPSG CRSs PROJ cannot transform (8 cases)", NOT_COMPARED,
-            "PROJ 9.9.0 refuses them; terrio refuses the 6 it cannot write as PROJ strings and transforms the RRAF 1991 "
+            "PROJ 9.9.1 refuses them; terrio refuses the 6 it cannot write as PROJ strings and transforms the RRAF 1991 "
             "geocentric CRSs (EPSG:4384, 4972) by their datum's ballpark",
         ),
         "geokeys_of_deprecated_codes_read_as_their_own_definition": (
@@ -3737,7 +3750,7 @@ def suite_crs_grids(ctx):
     s = Suite(
         "crs-grids",
         "Datum shift grids, geoid models and coordinate epochs",
-        "GDAL 3.13.3 and PROJ 9.9.0 (EPSG reference points), GDAL 3.12 and PROJ, with the same grids",
+        "GDAL 3.13.3 and PROJ 9.9.1 (EPSG reference points), GDAL 3.12 and PROJ, with the same grids",
         "The EPSG reference points again, GDAL and terrio both using the grids of "
         "`scripts/proj_grids.txt` (crates/terrio-crs/tests/epsg_accuracy_grids.rs); then random "
         "points through every horizontal shift grid (NTv2 and GeoTIFF, forward and inverse), "
@@ -5013,6 +5026,48 @@ def suite_vector_clip(ctx):
     return suite
 
 
+def suite_raster_clip(ctx):
+    """Raster clipping by bbox, polygon mask and template, on a real DEM and synthetic rasters."""
+    suite = Suite("raster-clip", "Raster clipping", "GDAL 3.13.3 gdal raster clip",
+                  "usgs_dem.tif with a Tennessee county moved onto it, plus synthetic UTM, internal-mask and "
+                  "orthographic rasters: bbox and bbox CRS, geometry and template with --only-bbox and as a mask "
+                  "(same and other CRS), --add-alpha, outside extents refused and allowed, point/line/mixed "
+                  "templates. Size, geotransform, CRS, band count, data type, nodata, mask flags and masks, and "
+                  "every pixel are exact. Both refusing is an expected rejection. Not compared, with the "
+                  "differing pixels counted: an all-touched edge through pixel corners, the dataset mask "
+                  "of a source clipped by a polygon (which terrio applies and GDAL's cutline warp ignores), and a "
+                  "1-row extent difference on a sparse cross-CRS `warp` cutline from the curved Albers "
+                  "`EPSG:5070 -> EPSG:4269` densified edge in `cutline_extent` (overlap pixels and metadata match).")
+    if (
+        missing_modules("osgeo", "numpy")
+        or not shutil.which("gdal")
+        or not shutil.which("gdalwarp")
+        or run(["gdal", "raster", "clip", "--help"])[0] != 0
+    ):
+        suite.skipped = "needs GDAL 3.13 with the raster clip command, gdalwarp, and numpy"
+        return suite
+    needed = ("TN_Counties.geojson", "usgs_dem.tif")
+    if any(not os.path.isfile(os.path.join(ctx.data, name)) for name in needed):
+        suite.skipped = "needs " + ", ".join(needed)
+        return suite
+    code, out, err = run([sys.executable, str(SCRIPTS / "compare_raster_clip_with_gdal.py"), ctx.data,
+                          "--terrio", ctx.terrio, "--json"])
+    try:
+        rows = json.loads(out)
+    except (ValueError, TypeError) as error:
+        suite.error = str(error) + ": " + tail(err or out)
+        return suite
+    if len(rows) != 40:
+        suite.error = f"expected 40 raster clip comparisons, got {len(rows)}"
+        return suite
+    statuses = {"identical": IDENTICAL, "expected rejection": EXPECTED_REJECTION, "not compared": NOT_COMPARED}
+    for row in rows:
+        suite.cases.append(Case("raster-clip", row["name"], statuses.get(row["status"], DIFFERS), row.get("detail", "")))
+    if code and not any(case.status == DIFFERS for case in suite.cases):
+        suite.error = tail(err or out)
+    return suite
+
+
 def suite_coverage(ctx):
     """Polygon coverage errors against GDAL on real county boundaries."""
     suite = Suite("coverage", "Polygon coverage validation", "GDAL 3.13.3 gdal vector check-coverage",
@@ -5496,6 +5551,7 @@ SUITES = OrderedDict(
         ("vector-geom", suite_vector_geom),
         ("curves", suite_curves),
         ("vector-clip", suite_vector_clip),
+        ("raster-clip", suite_raster_clip),
         ("vector-dataset", suite_vector_dataset),
         ("schema-dimensions", suite_schema_dimensions),
         ("flatgeobuf-output", suite_flatgeobuf_output),

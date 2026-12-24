@@ -23,41 +23,41 @@ The CI jobs use different reference environments:
 | Checks | GDAL / PROJ | When they run |
 |---|---|---|
 | Native GDAL backend and real-data Rust/Python tests (`ci.yml`) | 3.12.2 / 9.8.1 | Daily on `main` and manual runs; PRs selected by changed backend paths or `ci:gdal` / `ci:all` (backend), and `ci:real-data` / `ci:all` (real-data) |
-| Frozen EPSG point generation (`ci.yml`) | 3.13.3 / 9.9.0 | In the real-data job when reference points are not cached |
-| Full conformance (`ci-extended.yml`) | 3.13.3 / 9.9.0 | Daily on `main`, manual runs, or PRs labeled `ci:conformance` or `ci:all` |
-| Conformance subset (`ci-extended.yml`) | 3.13.3 / 9.9.0 | PRs labeled `ci:conformance-subset`, selecting suites from changed paths |
+| Frozen EPSG point generation (`ci.yml`) | 3.13.3 / 9.9.1 | In the real-data job when reference points are not cached |
+| Full conformance (`ci-extended.yml`) | 3.13.3 / 9.9.1 | Daily on `main`, manual runs, or PRs labeled `ci:conformance` or `ci:all` |
+| Conformance subset (`ci-extended.yml`) | 3.13.3 / 9.9.1 | PRs labeled `ci:conformance-subset`, selecting suites from changed paths |
 
 Suites that require GDAL 3.13 run in extended CI or locally with that version. The Python
-tests set `TERRIO_GDAL_COMPAT=3.13` when rasterio's (or `osgeo.gdal`'s) GDAL is 3.13, so that
+tests set `TERRIO_GDAL_COMPAT=3.12` when rasterio's (or `osgeo.gdal`'s) GDAL is 3.12 or older, so that
 terrio reproduces the GDAL they compare with (see [warp](cli.md#warp)). Full conformance on
 pull requests compares the point cloud filters with PDAL's on `autzen_trim.las` only;
 scheduled and manual full runs include the Madison lidar (4 million points) too
 (`scripts/compare_pointclouds.py --quick` skips it).
 
-## terrio-crs on PROJ 9.9.0, the GDAL reference on PROJ 9.8.1
+## terrio-crs on PROJ 9.9.1, the GDAL reference on PROJ 9.8.1
 
-terrio-crs's tables and PROJ references come from PROJ 9.9.0 (EPSG v13.102). The native
+terrio-crs's tables and PROJ references come from PROJ 9.9.1 (EPSG v13.108). The native
 GDAL backend and real-data Rust/Python jobs retain GDAL 3.12.2 on PROJ 9.8.1
-(opengeos/terrio#1076); extended conformance uses GDAL 3.13.3 on PROJ 9.9.0.
+(opengeos/terrio#1076); extended conformance uses GDAL 3.13.3 on PROJ 9.9.1.
 A comparison whose CRS answer depends on the registry or PROJ version is handled as follows;
 none is changed to agree with the older database:
 - **EPSG points** (`epsg_accuracy`, `epsg_accuracy_grids`): generated with GDAL 3.13.3 on PROJ
-  9.9.0 (`scripts/gen_epsg_points.py`); the tests compare terrio with those frozen values.
+  9.9.1 (`scripts/gen_epsg_points.py`); the tests compare terrio with those frozen values.
 - **CRS listing** (`--only crs-list`, `scripts/compare_crs_list_with_gdal.py`): with GDAL on PROJ
   9.8.1, the CRSs EPSG and ESRI added or changed since (in a name, deprecation, an area of use or
-  its bounds, for example) are compared with PROJ 9.9.0's values instead of GDAL's, and reported as "not compared"
-  against GDAL: GDAL must have each changed field's PROJ 9.8.1 value and terrio its PROJ 9.9.0
-  value, and an added CRS must match PROJ 9.9.0's entry
+  its bounds, for example) are compared with PROJ 9.9.1's values instead of GDAL's, and reported as "not compared"
+  against GDAL: GDAL must have each changed field's PROJ 9.8.1 value and terrio its PROJ 9.9.1
+  value, and an added CRS must match PROJ 9.9.1's entry
   (`crates/terrio-crs/tests/data/crs_list_changes.json`, regenerated with
   `scripts/gen_crs_list_changes.py` from a dump of each PROJ). Any other field difference is
-  reported as one. With GDAL on PROJ 9.9.0 all are compared with GDAL.
+  reported as one. With GDAL on PROJ 9.9.1 all are compared with GDAL.
 - **ISEA** (`--only isea`): PROJ 9.9 replaced the method, so the comparison runs only on a GDAL
   whose PROJ computes isea as the frozen corpus's PROJ does, and reports its cases as not compared
   on another.
-- **Frozen GDAL fixtures** (GeoKeys, the PROJJSON, geocentric and projection references): they stay
+- **Frozen GDAL fixtures** (GeoKeys, GDAL's PROJJSON, geocentric and projection references): they stay
   on GDAL 3.12.x and PROJ 9.8.1, and none differs because EPSG changed.
 
-Moving the remaining GDAL 3.12.2 jobs to GDAL 3.13.3 on PROJ 9.9.0 is a separate decision.
+Moving the remaining GDAL 3.12.2 jobs to GDAL 3.13.3 on PROJ 9.9.1 is a separate decision.
 
 ## Polygon ring vertex preservation
 
@@ -1020,10 +1020,10 @@ GDAL:
 - GDAL's transformations of points of every EPSG CRS, without and with the grids of
   `scripts/proj_grids.txt` (`epsg_points.tsv`, `epsg_points_grids.tsv`, from
   `scripts/gen_epsg_points.py`), which `epsg_accuracy` and `epsg_accuracy_grids` check terrio
-  against. They need PROJ 9.9.0, which terrio-crs's EPSG table comes from, with GDAL 3.13.3
+  against. They need PROJ 9.9.1, which terrio-crs's EPSG table comes from, with GDAL 3.13.3
   (the raster and vector comparisons stay on GDAL 3.12.2 and PROJ 9.8.1). When that GDAL is in
   another environment, `TERRIO_EPSG_POINTS_PYTHON` names its Python (`micromamba run -n NAME
-  python`), as CI does. Points of PROJ 9.8.1 are refused: delete them, and run the script again.
+  python`), as CI does. Points of an older PROJ are refused: delete them, and run the script again.
 
 ### Datum shift grids and PROJ directories
 
@@ -1328,7 +1328,7 @@ compared and how many came out identical, within tolerance or different, with th
 cases that are not identical. The [Conformance](conformance.md) page preserves a historical
 snapshot of that report; write fresh local reports to a new file under `target/`:
 
-Run in an isolated Python environment with GDAL 3.13.3 / PROJ 9.9.0 and the reference
+Run in an isolated Python environment with GDAL 3.13.3 / PROJ 9.9.1 and the reference
 packages used by [extended CI](https://github.com/opengeos/terrio/blob/main/.github/workflows/ci-extended.yml).
 That workflow lists the micromamba environment, reference packages and data-fetch steps.
 Install those prerequisites first, then build and install this checkout's Python bindings in
@@ -1495,9 +1495,28 @@ of values, 342 MB on disk), against the previous whole-raster read and GDAL 3.13
 | `-i 50` to FlatGeobuf | as above | | 905 MiB | |
 | `-p -i 100` to GeoPackage | 29 bands, 9,265,190 vertices | | 998 MiB | 1,355 MiB |
 
-Memory no longer grows with the raster: what remains is the output layer, which is built before
-it is written, and for polygons the rings, which are nested after the last row as in GDAL. Line
-and band counts and vertex totals equal GDAL's on this DEM.
+Memory no longer grows with the raster: what remained was the output layer, built before it was
+written, and for polygons the rings, which are nested after the last row as in GDAL. Line and band
+counts and vertex totals equal GDAL's on this DEM.
+
+Since then `ops::contour::contour_to_path`, which the CLI uses for a new or replaced file, writes the lines as
+they are finished. The unit test `chunks_of_any_size_write_the_file_of_the_whole_layer` checks that
+chunks of a line, of 5,000 bytes and of the whole layer give the file `write_vector` writes (for
+GeoParquet, the same features: its pages can end elsewhere), and
+`a_failed_read_leaves_the_output_as_it_was` that a read failing partway leaves no new file and
+keeps an existing one. Peak resident memory with `-i 50`, on `usgs_dem.tif` resampled to 8192 x 8192
+and 16384 x 16384 and on a synthetic 4096 x 4096 noisy DEM with `-i 10`, which gives a 1.6 GB file
+of tiny lines:
+
+| Output | Layer first | As finished |
+| --- | --- | --- |
+| 8192 x 8192 to GeoPackage | 414 MiB | 256 MiB |
+| 8192 x 8192 to GeoJSON | 1,185 MiB | 423 MiB |
+| 16384 x 16384 to GeoPackage | 673 MiB | 339 MiB |
+| 16384 x 16384 to Shapefile | 911 MiB | 344 MiB |
+| 4096 x 4096 noise to GeoPackage | 4,605 MiB | 547 MiB |
+
+GeoPackage and FlatGeobuf keep the bounds of each line for the spatial index.
 
 Bytes read over HTTP, measured with the optimized CLI against a local range server that counts
 response bytes (each run in a new process, so caches start cold). The DEM was not read whole: only
@@ -1542,6 +1561,11 @@ these cases on the real USGS terrain, with holes and explicit validity masks:
 ```sh
 python scripts/compare_dem_calc_with_gdal.py ../terrio-data --only fill-nodata
 ```
+
+With GDAL 3.13 or later, they also compare what `gdal raster fill-nodata` keeps of a raster
+without a geotransform: its description, scale, offset, color table, categories and metadata
+items. Two differences are intended: Terrio keeps the unit, which GDAL 3.13.4 drops, and drops
+the `STATISTICS_*` items, which GDAL keeps although they describe the unfilled band.
 
 The catalog suite also supplies a lazy HTTP reader and a deferred URL through Python's
 source mapping. Catalog construction transfers zero additional tile bytes; an 8x8 real-DEM
@@ -1721,7 +1745,7 @@ change:
 | `cargo publish --dry-run` (`API docs and packaging` in `ci.yml`) | Label `ci:packaging` or `ci:all`, or changes to manifests, `LICENSE*`, `NOTICE` or `README.md` | 03:00 UTC (`ci.yml`) |
 | macOS and Windows (`ci-platforms.yml`) | Label `ci:macos`, `ci:windows` or `ci:all` | 04:00 UTC |
 | `npm package`, `HEC-RAS corpus`, `point clouds and conformance vs GDAL` (`ci-extended.yml`) | Label `ci:npm`, `ci:hecras`, `ci:conformance` (or `ci:conformance-subset` for changed-file suites only) or `ci:all` | 05:00 UTC |
-| Instruction-count benchmarks (`bench.yml`) | Label `ci:bench` or `ci:all` (when Rust sources/manifests change) | 06:00 UTC |
+| Instruction-count benchmarks (`bench.yml`) | Label `ci:bench` or `ci:all` (when Rust sources/manifests change) | 06:00 UTC, recorded in the [benchmark history](#benchmark-history-on-main) (`history` job) |
 | Docs & `terrio.dev/web` (`docs.yml`) | Changes to `docs/`, `lite/`, `web/`, `ROADMAP.md`, `zensical.toml` (also on `push` to `main` for those paths) | 06:30 UTC |
 
 For `ci-extended.yml`, `ci-platforms.yml`, and `bench.yml`, adding a `ci:*` label starts its jobs
@@ -1763,9 +1787,14 @@ slope and hillshade, a DEFLATE + floating-point-predictor GeoTIFF read, and zona
 1024 polygons, each on 1 M synthetic pixels. `crates/terrio-cli/benches/cases.txt`: terrio
 commands run in-process on 512 x 512 synthetic rasters and 1024 synthetic polygons
 (`cli <case>` in the comment): reprojection, terrain, raster analysis, GeoTIFF decoding and
-encoding in each compression, COG, Zarr and netCDF, vector conversions and geometry operations. A
-case is one line, `<name> <terrio arguments>`, whose placeholders (`{dem}`, `{classes_lzw}`,
-`{zones_fgb}`, `{out}`...) `crates/terrio-cli/benches/commands.rs` documents. CPU is the
+encoding in each compression, COG, Zarr and netCDF, vector conversions and geometry operations,
+and a matrix of `matrix_*` cells over the input axes (UInt16 with 4 bands and nodata, Int16, COG
+windows and overviews, Blosc and rechunked Zarr, Zarr overviews at 2048 px, warp options, mosaics
+and VRTs, integer calc), so that a speed-up falls into a cell instead of needing a case of its own.
+A case is one line, `<name> <terrio arguments>`, whose placeholders (`{dem}`, `{classes_lzw}`,
+`{s2@2048}`, `{zones_fgb}`, `{out}`...) `crates/terrio-cli/benches/commands.rs` documents; a line
+`input <name> <terrio arguments>` makes an input with a command, uncounted, and words
+`KEY=VALUE` before a case's command set its environment. CPU is the
 instructions executed and speed the estimated
 cycles (instructions plus cache and RAM misses), both from Callgrind; memory is the peak heap of the
 operation, the most heap memory it holds at once beyond its input, its output included (a counting
@@ -1786,7 +1815,7 @@ EPSG table, starts the thread pool and fills caches), with one worker thread. To
 locally, install `valgrind` and the runner of the `gungraun` dev-dependency's version:
 
 ```sh
-cargo install gungraun-runner --version 0.20.0 --locked
+cargo install gungraun-runner --version 0.20.1 --locked
 cargo bench -p terrio --bench instructions -- --save-baseline=main   # on main
 cargo bench -p terrio --bench instructions -- --baseline=main        # on the branch
 cargo bench -p terrio-cli --bench commands                           # the commands, likewise
@@ -1794,6 +1823,73 @@ cargo bench -p terrio-cli --bench commands                           # the comma
 
 Instructions are not time: memory stalls, SIMD width and contention are not counted. Confirm a
 flagged change with a timing on real data before acting on it.
+
+## Benchmark history on main
+
+The daily `bench` run on main also keeps its results, so main can be compared with an earlier
+main, not only a pull request with its base. Its `history` job, which alone holds `contents: write`
+and `issues: write` and runs only on the schedule or by hand on main, runs
+`scripts/bench_history.py`:
+
+- **Record.** It turns the run's JSON into one record per commit, `runs/<sha>-<environment>.json`
+  on the orphan `bench-data` branch: the commit, its committer date, its position on main's
+  first-parent history, `git describe --tags` and its latest release tag, the run's date and link,
+  the environment, and each benchmark's instructions, estimated cycles and peak heap. It then
+  rebuilds `history.json`, every record in the order of main's first-parent history, with the
+  release tags. A commit already recorded in that environment keeps its first record.
+- **Environment.** The Rust toolchain (`rustc -V`), the gungraun and Valgrind versions, the
+  architecture, and the CPU flags run-time dispatch reads (AVX2, BMI2, FMA, ERMS...; AVX-512 is
+  left out, as Valgrind hides it). Any of these changes the counts without the code changing. The
+  CPU vendor and model are recorded and shown, but runners of one feature set count alike, since
+  Callgrind simulates fixed caches (an Intel Xeon 6973P-C and an AMD EPYC 9V74 matched on 64 of 66
+  benchmarks within 3%). A comparison of runs on different machine models (on the page, in the
+  issue and on a pull request) says so: the metrics can be noisier.
+- **Check.** It compares the run with the latest earlier run of main **in the same
+  environment**, at 2% for instructions, 5% for estimated cycles and 5% and 64 KiB for peak heap
+  (`--threshold`, `--cycles-threshold`, `--memory-threshold`, `--memory-floor`): counts repeat
+  within 0.01%, 0.1% and exactly, but a change elsewhere can move the code's layout and the
+  simulated cache misses by 1 to 2%, and a small heap change is rarely worth an issue. A step across an environment change is reported as one, with what moved, and is not a
+  regression. The job summary also lists what moved since the latest release: from the first run
+  of the environment after the tag.
+- **Issue.** Regressions go to one open issue labelled `perf-regression`, "Performance
+  regressions on main": a section per commit range, with a compare link and a line to check per
+  benchmark that got worse (`- [ ] cli clip: CPU +4.8%, speed +6.4%, memory +29%`). Check a line
+  once it is inspected: fixed, accepted, or not a real regression. Each new range also comes as a
+  comment with the full table, which notifies the issue's watchers. A hidden marker,
+  `<!-- terrio-bench-item: <first old> <first new> <old> <new> -->`, keeps a range from being added
+  twice, in an open or closed tracker; the job edits only
+  its own lines and re-reads the body just before writing it, so ticks and notes stay. Once the
+  tracker is closed, or near GitHub's limit of 65,536 characters for a body, the next regression
+  opens a new one.
+- **Bisection.** Run the workflow on main (`Run workflow`) with `ref` set to a commit of main's
+  first-parent history in a range of the tracker (7 to 40 hex digits): it benchmarks and records
+  that commit and narrows each range that holds it and still has a line to check, on the
+  benchmarks still to check (a ticked one no longer counts), with a comment
+  on the tracker: the range narrowed to the
+  side where the regressed measures changed, and the next commit to try. About log2(n) runs find
+  the commit among n. When measures moved at different commits (two steps), the range keeps the
+  first and the comment names the range of the later one, to bisect separately. The commit must be in the environment of the range's ends; when the runner's
+  differs, run the ends again with `ref` first.
+
+The [benchmark history dashboard](bench/index.html) reads `history.json` in three views: a list of
+the benchmarks with their CPU, speed and memory change since a release and the commits of their
+steps (worst first, with a benchmark's charts on a click), a heatmap of benchmarks by runs with the
+number of benchmarks each run made worse, and one chart of every benchmark with the movers in
+colour. Filters choose regressions, improvements, benchmarks that regressed then recovered, a
+release, an area or a name. A step compares a run with the previous run of its environment, as
+`check`; the change over a range is carried across an environment change only through a commit
+recorded in both, and otherwise starts again at 0. The dashboard reads
+`raw.githubusercontent.com/<repo>/bench-data/history.json`, another repository's with
+`?repo=<owner>/<name>` or any file with `?data=<url>`. To try it on a fork, enable the scheduled
+workflows in the fork's Actions tab (GitHub disables them on forks), or run `bench` by hand on main.
+
+```sh
+# Record a run and compare it, as the history job does (bench-data checked out at ../bench-data):
+cargo bench -p terrio --bench instructions -- --output-format=json > main.json
+python3 scripts/bench_history.py record main.json --sha "$(git rev-parse HEAD)" --data ../bench-data
+python3 scripts/bench_history.py check --sha "$(git rev-parse HEAD)" --data ../bench-data
+python -m pytest scripts/tests/test_bench_history.py
+```
 
 ## Native thread budget
 
@@ -1820,6 +1916,105 @@ samples it at roughly 1 ms intervals between reads while the first band is read 
 thread. Choose a raster with enough chunks that its full reads span many small-read samples.
 The timings include contention with the full reader and vary with the file, machine and cache
 state. The general `scripts/perf_matrix.py` threaded read cases compare the default path.
+
+The dashboard also shows each exact table (remote reads, the memory of commands and of Python
+operations), with every commit of main that changed one. `scripts/bench_suites.py` reads them from
+main's history in the daily run and writes `suites.json` on `bench-data`; it measures nothing.
+
+Valgrind runs one thread at a time, so it cannot show a gain from threads. `bench-timed.yml` times
+those operations daily on main (07:00 UTC, 20 to 30 minutes): GeoTIFF and COG writes, Zarr reads
+over HTTP and conversions, warped VRT reads and warps, FlatGeobuf reads, and a time series of remote
+images read as one cube, each with terrio and GDAL 3.13.3 on the same runner, on every thread
+(`scripts/perf_matrix.py` cells). Each figure is terrio's time over GDAL's in the same run, which
+leaves out most of the runner's speed; `scripts/bench_timed.py` keeps every run in `timed.json` on
+`bench-data`, and the dashboard shows the latest ratios with their range over the runs. Over five
+runs on four CPU models most ratios moved by 3 to 21%, so they are shown and not checked: nothing
+here opens or updates an issue.
+
+## Exact tables, checked daily
+
+The next three tests compare what they measure with a table in the repository. In `ci.yml`, they run on
+daily (`schedule`) and manual (`workflow_dispatch`) runs, and on a pull request labelled `ci:all`
+or from a `ci-fix/` branch (`ci.yml` has no `labeled` trigger, so adding `ci:all` to an open pull
+request takes effect on the next push or re-run). In `ci-platforms.yml`, they run on daily and
+manual runs, on a pull request labelled `ci:all` (which starts both platform jobs on its own), and
+on a `ci-fix/` branch that also carries `ci:macos` or `ci:windows` (one of those labels is needed
+to start a platform job for `ci-fix/`; `ci:macos` or `ci:windows` alone runs with the `pr`
+profile). Other pull requests and pushes leave them out via nextest's `pr` profile
+(`.config/nextest.toml`) and `PYTEST_ADDOPTS`. Locally, `cargo test -p terrio --test remote_budget`
+and `cargo test -p terrio-cli --test memory_scaling` run them with default features, as does a plain
+`cargo test` of each crate, as long as the `gdal` feature is not enabled (so `--all-features` skips
+them); every local pytest run on Linux runs the Python one. A pull request that changes a value
+should write its table again with the commands below (on Linux for `remote_budget` and the Python
+table); otherwise the next daily run fails on it.
+
+`exact-tables.yml` runs the two Rust tables alone on Linux, macOS and Windows, and the Python table
+on Linux, in 10 to 15 minutes, where the full macOS run takes an hour and a half: by hand on any
+branch (`gh workflow run exact-tables.yml --ref <branch>`), and at each push to a `ci-fix/` branch.
+
+## Requests and bytes of remote reads
+
+`crates/terrio/tests/remote_budget.rs` reads COGs (bands interleaved, and one plane per band), Zarr
+stores (chunked, sharded, and with shards under 1 MiB), a GeoParquet file, FlatGeobuf files (opened,
+streamed with a date field, and converted in a box) and a GeoPackage of 20 KB rows (converted) by URL
+from a local port, and compares the requests and bytes each read
+takes with the table in `crates/terrio/tests/data/remote_budget.txt`. The counts are exact: each case
+has its own server, so caches start cold, and runs on one thread. The requests are every one
+answered, a "not found" to a probe for a file the store does not have included. The server answers
+each request after 100 ms, and the table also has each read's round trips: its longest chain of requests each
+sent after an earlier one's answer. On a cloud store a read takes about its round trips times the
+store's latency, plus its bytes over its bandwidth. Any change fails the test (where a read's
+requests overlap, its round trips may differ by one; they are checked on Linux only, as other systems
+schedule overlapping requests less evenly), so a pull request that changes how much a
+remote read fetches, or how many answers it waits for, writes the table again on Linux, and the
+table's diff shows what it saves or costs (updating requires Linux so non-Linux round-trip timing
+cannot overwrite the Linux baseline):
+
+```sh
+TERRIO_UPDATE_REMOTE_BUDGET=1 cargo test -p terrio --features remote --test remote_budget
+```
+
+## Round trips of remote cubes
+
+`python/tests/test_remote_cubes.py` computes small remote `open_stac` cubes from a local server that
+answers each request after 200 ms: a mean over the dates, `zonal_stats`, a cube at the resolution of
+an overview, one on a grid of the next UTM zone, and one of merged days. For each, it checks the
+round trips: the longest chain of requests each sent after an earlier one's answer. dask computes the
+chunks one after another, so the chain grows with each chunk that was not fetched ahead. The counts
+move by a few between runs, so each case has a limit, set in the test. A mean takes 3 to 6 round
+trips, 30 with nothing fetched ahead, and its limit is 15. It runs on Linux only.
+
+## Peak memory at two sizes
+
+`crates/terrio-cli/tests/memory_scaling.rs` runs commands (warp, Zarr, calc, polygonize, GeoJSON
+to FlatGeobuf, Zarr to COG) in its process on inputs of 1,024 and 4,096 pixels on a side, and
+compares the peak heap of each with the table in `crates/terrio-cli/tests/data/memory_scaling.txt`.
+The peak counts every thread, with one worker thread and a 4 MiB block cache. A peak that moves by
+more than 5% and 0.25 MiB fails the test; a pull request that changes one writes the table again:
+
+```sh
+TERRIO_UPDATE_MEMORY_SCALING=1 cargo test -p terrio-cli --test memory_scaling
+```
+
+The two sizes show how a command's memory grows: one that holds its input grows 16 times, one that
+works piece by piece would keep about the same peak. All six grow today, between 9 and 16 times
+(`calc` stops growing once the input is larger than the few strips it holds at once).
+
+## Peak memory of Python operations at two sizes
+
+`python/tests/test_memory_scaling.py` runs Python operations (`convert` to a COG, `warp`, `mosaic`,
+`polygonize`, `open_vector` of a GeoJSON file, an xarray array written to Zarr, a `mosaic` resampled
+to a COG and one to a VRT, `open_vector` of a FlatGeobuf file, the reprojection of an xarray array
+in memory, `write_vector` to a GeoPackage) each in a child
+process, on inputs of 1,024 and 4,096 pixels on a side, and compares the peak resident memory of
+each with `python/tests/data/memory_scaling.txt`. The child runs on one thread, with a 4 MiB block
+cache and no transparent huge pages, and counts from what it holds after a first run. A peak that
+moves by more than 10% and 2 MiB fails the test; a pull request that changes one writes the table
+again:
+
+```sh
+TERRIO_UPDATE_MEMORY_SCALING=1 pytest python/tests/test_memory_scaling.py
+```
 
 ## Benchmark harness regressions
 
@@ -2213,8 +2408,8 @@ cargo check -p terrio --target wasm32-unknown-unknown --no-default-features --fe
 ## CRS reading against PROJ's PROJJSON (#1058)
 
 `projjson_corpus_epsg.jsonl.zst` and `projjson_corpus_esri.jsonl.zst` hold every CRS of terrio's EPSG table (geographic,
-geocentric, projected, vertical and compound) and ESRI table, as PROJ 9.9.0
-writes it in WKT 2 (`WKT2_2019`), GDAL WKT 1 and ESRI WKT 1: 30,938 texts, each
+geocentric, projected, vertical and compound) and ESRI table, as PROJ 9.9.1
+writes it in WKT 2 (`WKT2_2019`), GDAL WKT 1 and ESRI WKT 1: 35,354 texts, each
 with the PROJJSON PROJ writes for it (pyproj 3.8.0, network off). The test reads
 each text with `SpatialRef::from_wkt`, writes it with `to_projjson`, and compares
 what the CRS is field by field: types, the IDs and names of CRSs, the names and
@@ -2325,7 +2520,7 @@ The complete installed grid set is checked against WKT behavior. A child process
 `us_noaa_conus.tif` for the frozen GDAL coordinates, so additional NADCON5 grids cannot change
 the operation behind that independent oracle.
 
-PROJ-string export (`SpatialRef::to_proj4`) is compared with PROJ 9.9.0's strings of every 20th
+PROJ-string export (`SpatialRef::to_proj4`) is compared with PROJ 9.9.1's strings of every 20th
 EPSG, ESRI and IAU_2015 code, the codes behind each rule, custom definitions (bound CRSs among
 them) and compound references, character for character, and reads back as the same conversion
 (`cargo test -p terrio-crs --test proj_string_export`; regenerate with
@@ -2334,7 +2529,7 @@ them) and compound references, character for character, and reads back as the sa
 
 Projected CRSs given by WKT 1 and by PROJ's WKT 2 of them, with each order of an east-west and a
 north-south `AXIS` (Transverse Mercator, south-orientated Transverse Mercator, Lambert Conformal
-Conic, Krovak, Mercator and Polar Stereographic, 54 CRSs), place a point where PROJ 9.9.0 does with `always_xy`, as GDAL 3.10's
+Conic, Krovak, Mercator and Polar Stereographic, 54 CRSs), place a point where PROJ 9.9.1 does with `always_xy`, as GDAL 3.10's
 `gdaltransform` also does, within 1 mm. Both WKT versions write the `+axis` PROJ writes. Eighteen
 geographic and geographic BOUNDCRS exports also match PROJ, including omission of their CS axes
 and preservation of the bound datum shift (`cargo test -p
@@ -2342,7 +2537,7 @@ terrio-crs --test wkt1_axes`; regenerate with `scripts/gen_wkt1_axes.py`, pyproj
 
 WKT 1 projected CRSs with EPSG's parameter names (Albers, Equidistant Conic, Lambert 2SP, Hotine
 variants A and B, polar stereographic variant B) and a `PROJCS` with two `UNIT` nodes place a point
-where PROJ 9.9.0 does within 1 mm, or are refused where PROJ refuses (`--test wkt1_epsg_names`;
+where PROJ 9.9.1 does within 1 mm, or are refused where PROJ refuses (`--test wkt1_epsg_names`;
 regenerate with `scripts/gen_wkt1_epsg_names.py`, pyproj 3.8.0).
 
 WKT 2 `BOUNDCRS`s with a Helmert transformation, to WGS 84 and to ED50 and OSGB36 (with and
@@ -2352,7 +2547,7 @@ sources (GDAL's and Esri's, with and without a `TOWGS84` of their own, which the
 transformation replaces), to a datum without transformations, each of the 25 Helmert methods
 PROJ applies by its EPSG code alone, coordinate frame's full matrix with Saba to WGS 84's
 rotations of hundreds of arc-seconds, Molodensky-Badekas about an evaluation point, and methods
-by name alone), place points where PROJ 9.9.0 does, in WGS 84 and, both ways, in CRSs on the
+by name alone), place points where PROJ 9.9.1 does, in WGS 84 and, both ways, in CRSs on the
 target's datum (and without the shift in CRSs on the source's datum and in other CRSs of the
 target's ellipsoid), within 1 mm. A time-dependent one's rates are left out, as PROJ leaves them
 out; a time-specific Helmert transformation and a `BOUNDCRS` without its transformation are
@@ -2362,7 +2557,7 @@ refused, as PROJ refuses them (`cargo test -p terrio-crs --test wkt2_bound`; reg
 WKTs whose root code is not the CRS their nodes describe (British National Grid declaring
 EPSG:4277, a Lo19 declaring EPSG:1, a 2D NTF (Paris) in degrees declaring the compound EPSG:7400,
 an unknown method declaring EPSG:27700) and ESRI's Monte Mario on a renamed datum are read and
-identified by their content, placing points where PROJ 9.9.0 does within 1 mm, or refused where
+identified by their content, placing points where PROJ 9.9.1 does within 1 mm, or refused where
 PROJ refuses (`cargo test -p terrio-crs --test wkt_root_code`; regenerate with
 `scripts/gen_wkt_root_code.py`, pyproj 3.8.0). WKT 2 Robinson, Sinusoidal, Mollweide, Eckert IV and
 Natural Earth with an unused latitude of natural origin, on WGS 84 and a sphere, match PROJ's PROJ
@@ -2371,7 +2566,7 @@ South-orientated Transverse Mercator with a false easting and northing, which PR
 checked against EPSG method 9808 from its placement without them, in WKT 1, WKT 2, its strict WKT 1
 and GeoKeys (`--test south_orientated_offsets`).
 
-WKT read in full as PROJ 9.9.0 reads it (#1058 step 1b), each against values from pyproj 3.8.0
+WKT read in full as PROJ 9.9.1 reads it (#1058 step 1b), each against values from pyproj 3.8.0
 with `PROJ_NETWORK=OFF`:
 - **Ellipsoids in another unit:** the 32 EPSG CRSs whose WKT 2 PROJ writes with an ellipsoid in
   another unit (EPSG:4157's Clarke 1858 in Clarke's feet), with and without their root `ID`, give
@@ -2396,7 +2591,7 @@ with `PROJ_NETWORK=OFF`:
   counts, whatever its keyword; British National Grid on such base CRSs places points as PROJ does
   within 1 mm (`--test keyword_order`; `scripts/gen_keyword_order.py`).
 
-WKT that PROJ 9.9.0 reads, 26 CRSs (20 of which terrio refused), is read and places a point where
+WKT that PROJ 9.9.1 reads, 26 CRSs (20 of which terrio refused), is read and places a point where
 PROJ does, within 1 mm (1e-9 degrees for geographic CRSs), with PROJ's PROJ string (values within a
 relative 1e-12) and PROJ's EPSG code where PROJ identifies one: ESRI's `Mercator_Variant_A` (EPSG
 Guidance Note 7-2's Makassar / NEIEZ example, in metres and US survey feet, without a scale factor,
@@ -2419,7 +2614,7 @@ of origin other than 0, which PROJ neither transforms nor writes as a PROJ strin
 (`cargo test -p terrio-crs --test wkt1_proj_reads`; regenerate with
 `scripts/gen_wkt1_proj_reads.py`, pyproj 3.8.0).
 
-WKTs that PROJ 9.9.0 does not resolve to their EPSG CRS place points where PROJ does: ESRI WKT 1,
+WKTs that PROJ 9.9.1 does not resolve to their EPSG CRS place points where PROJ does: ESRI WKT 1,
 renamed CRSs, renamed WKT 2 `GEODCRS`s with an ellipsoidal CS, ESRI compound CRSs, renamed WKT 2
 CRSs on the WGS 84 and ETRS89 ensembles with their IDs, WKT 2 CRSs named by an alias (lon-first
 Monte Mario (Rome); NAD83(2011) on a renamed datum, which terrio reads as no code), and custom
@@ -2447,7 +2642,7 @@ WKTs whose geographic CRS has no EPSG code of its own, with the datum known by i
 2 without IDs, or by ESRI's name (`D_Monte_Mario`, with and without the datum's or the CRS's code,
 and under another `GEOGCS` name), of 20 EPSG CRSs on OSGB36, Monte Mario, ED50, DHDN, Amersfoort,
 GGRS87, CH1903, Tokyo, HD72, AGD66 and NZGD49, and the two WKTs of opengeos/terrio#1012, place a
-point in WGS 84 where PROJ 9.9.0 does without grids, by the transformation it uses, within 1 mm (178
+point in WGS 84 where PROJ 9.9.1 does without grids, by the transformation it uses, within 1 mm (178
 cases). For OSGB36, DHDN and some CH1903 cases (37), PROJ's best transformation needs a grid (OSTN15,
 BETA2007, CHENyx06), so with those grids installed PROJ may place these
 points otherwise; the cases record it. Seven WKTs PROJ does not resolve to their code and places
@@ -2456,9 +2651,9 @@ through other datums or CRSs (the ESRI WKT 1 of EPSG:4806, 5132 and 7373, and of
 Amersfoort's by "Amersfoort to WGS 84 (4)" where its code goes through ETRS89-NLD [AGRS2010] (`cargo test -p
 terrio-crs --test wkt_datum_shift`; regenerate with `scripts/gen_wkt_datum_shift.py`, pyproj 3.8.0).
 
-Geocentric and geographic 3D CRSs beside a CRS without heights are placed as PROJ 9.9.0 places
+Geocentric and geographic 3D CRSs beside a CRS without heights are placed as PROJ 9.9.1 places
 them, without grids: every EPSG geocentric and geographic 3D CRS that is not deprecated, from
-WGS 84 (2D) and (3D) at the centre of its area of use at 100 m and back into both (2,068 cases),
+WGS 84 (2D) and (3D) at the centre of its area of use at 100 m and back into both (2,140 cases),
 within 1 mm. Beside WGS 84 (2D), PROJ keeps the height through the datum shift (`push v_3` and
 `pop v_3`) and runs only the transformations between geocentric CRSs on geocentric coordinates;
 before opengeos/terrio#1012, item 8, 108 cases were off, by up to 48 m. Since item 70, a
@@ -2466,9 +2661,9 @@ geocentric CRS goes by the transformations PROJ lists for it, and each CRS by th
 each direction (GDA94 (geocentric), ONGD14 and LUREF were placed by other transformations, 2 mm to
 1.7 m), and between 3D CRSs the height is kept across a leg PROJ keeps it across (PZ-90.11, 1 m)
 (`cargo test -p terrio-crs --test geodetic_3d`; regenerate with
-`scripts/gen_geodetic_3d.py`, PROJ 9.9.0).
+`scripts/gen_geodetic_3d.py`, PROJ 9.9.1).
 
-Deprecated EPSG codes keep their own definition, as PROJ 9.9.0 gives it (`CRS.from_epsg`), not their
+Deprecated EPSG codes keep their own definition, as PROJ 9.9.1 gives it (`CRS.from_epsg`), not their
 replacement's, which GDAL substitutes by default: every deprecated EPSG geographic, geocentric and
 projected CRS with an area of use (509, of 524: 15 have none) places the centre of its area of use
 from WGS 84 where PROJ does without grids, within 1 mm (1e-8 degrees for geographic longitudes and
@@ -2490,7 +2685,7 @@ its own (`geokeys_read_gdal`). The EPSG table itself is generated with
 `OSR_USE_NON_DEPRECATED=NO` (`scripts/gen_epsg_table.py`), and so are the GDAL reference points of
 `epsg_accuracy` (`scripts/gen_epsg_points.py`).
 
-CRSs in grads, and prime meridians, place points where PROJ 9.9.0 does, both ways, within 1 mm and
+CRSs in grads, and prime meridians, place points where PROJ 9.9.1 does, both ways, within 1 mm and
 1e-9 of a degree or grad: in WKT 1, NTF (Paris) (EPSG:4807) and its sixteen projected CRSs
 (EPSG:27561-27594) as GDAL and ESRI write them, with their codes and without; geographic CRSs in
 grads written by hand, with Paris, Ferro, Lisbon and Copenhagen meridians in grads, in degrees and
@@ -2506,7 +2701,7 @@ PROJ places the code. A WKT 2 prime meridian unit without its size is refused, a
 (`cargo test -p terrio-crs --test grads_and_prime_meridians`; regenerate with
 `scripts/gen_grads_and_prime_meridians.py`, pyproj 3.8.0).
 
-PROJ-string parameter values are refused where PROJ 9.9.0 refuses them: each method with each
+PROJ-string parameter values are refused where PROJ 9.9.1 refuses them: each method with each
 common parameter unreadable (`abc`) or in radians (`0.5r`), scale factors PROJ may refuse, and
 `+to_meter`, `+units`, `+vto_meter`, `+towgs84`, `+pm` and rotated-pole cases, 3,350 unique strings
 in all, against whether PROJ accepts them (`cargo test -p terrio-crs --test proj_param_values`; regenerate with
@@ -2525,7 +2720,7 @@ rows, edit only the approved rows in `proj_param_value_differences.tsv` (definit
 PROJ's `OK`/`ERR` outcome), keep them sorted, and update the count in the test. Rerun the focused
 test with default features and `--all-features`; unexpected changes require investigation.
 
-PROJ-string ellipsoids are compared with PROJ 9.9.0 in 484 strings. Each of `laea`, `tmerc`,
+PROJ-string ellipsoids are compared with PROJ 9.9.1 in 484 strings. Each of `laea`, `tmerc`,
 `merc`, `ortho`, `geocent` and `longlat` (with a null `+towgs84`) is combined with `+R`,
 `+ellps`, `+datum`, `+a`, `+b`, `+rf`, `+f`, `+es`, `+e` and the spherification flags, alone
 and together. A few strings cover spherical orthographic (`+f=0`), `mill`, `cea`, the latitude of
@@ -2549,7 +2744,7 @@ with other axes than its WKT's are pinned bit for bit to the axes terrio read be
 PROJ's `bess_nam`, `walbeck` and `clrk66`, and EPSG:3139 in links (`cargo test -p terrio-crs --test
 proj_ellipsoid_registry`).
 
-Strict WKT 1 export (`SpatialRef::to_wkt1_strict`) is compared with PROJ 9.9.0's `WKT1_GDAL`
+Strict WKT 1 export (`SpatialRef::to_wkt1_strict`) is compared with PROJ 9.9.1's `WKT1_GDAL`
 (with GDAL's axes) of every 20th EPSG and ESRI code and every one PROJ refuses, character for
 character, and of custom definitions and every 20th IAU_2015 CRS by whether PROJ has a WKT 1
 without extension and by reading it back (`cargo test -p terrio-crs --test wkt1_strict_export`;
@@ -2560,23 +2755,23 @@ points must transform as from the original within 1 mm or 1e-8 degrees
 (`scripts/compare_wkt1_strict_with_proj.py`, needs pyproj).
 
 The PROJ string GDAL exports (`SpatialRef::to_proj4_gdal`) is compared with GDAL 3.13.3 on PROJ
-9.9.0 (`OSRExportToProj4`, `OSR_USE_NON_DEPRECATED=NO`, network off), character for character. The
-fixture holds GDAL's string of 1,298 EPSG and ESRI codes (every fifth of the 5,130 GDAL adds a
+9.9.1 (`OSRExportToProj4`, `OSR_USE_NON_DEPRECATED=NO`, network off), character for character. The
+fixture holds GDAL's string of 1,595 EPSG and ESRI codes (every fifth of the 6,596 GDAL adds a
 `+towgs84` or geoid model to, every twentieth other one and those RustGIS named); all are compared
-but the 6 ESRI codes terrio does not carry, which the test lists. A second fixture holds 13 of them
+but the 5 ESRI codes terrio does not carry, which the test lists. A second fixture holds 13 of them
 given as GDAL's WKT 1 and WKT 2, the WKT 1 without its root identifier or with a datum shift of its
 own, ESRI's WKT and the PROJ string (76 cases); all are compared but 7 listed compound-CRS cases,
 which must still give a string (`cargo test -p terrio-crs --test gdal_proj4_export`; regenerate the
-table and both fixtures with `scripts/gen_gdal_towgs84.py`, GDAL 3.13.3 on PROJ 9.9.0 from
+table and both fixtures with `scripts/gen_gdal_towgs84.py`, GDAL 3.13.3 on PROJ 9.9.1 from
 conda-forge and the `zstd` command).
 
-The datum shift `terrio_crs::helmert_to_wgs84` gives is compared with PROJ 9.9.0's own pipelines
+The datum shift `terrio_crs::helmert_to_wgs84` gives is compared with PROJ 9.9.1's own pipelines
 (pyproj 3.8.0's `TransformerGroup`, and `Transformer.from_crs` where the ballpark comes first,
-network off, no grids) for the 717 EPSG geographic 2D CRSs other than WGS 84, deprecated ones too:
-474 Helmert or zero shifts within 1e-12 times the larger of 1 and the parameter's magnitude, and
+network off, no grids) for the 725 EPSG geographic 2D CRSs other than WGS 84, deprecated ones too:
+482 Helmert or zero shifts within 1e-12 times the larger of 1 and the parameter's magnitude, and
 242 without one; MGI (Ferro) is the one known difference (`cargo test -p terrio-crs --test
 helmert_to_wgs84`; regenerate with `scripts/gen_helmert_to_wgs84.py`, conda-forge `pyproj=3.8.0
-proj=9.9.0`).
+proj=9.9.1`).
 
 GeoTIFF GeoKeys (`SpatialRef::from_geokeys`, `SpatialRef::to_geokeys`) are compared with GDAL 3.12.1
 (rasterio 1.5.0) on 376 CRSs (every 20th EPSG projected and geographic 2D code, rule codes, PROJ
@@ -2591,7 +2786,7 @@ place a point where GDAL 3.12.2's reading of them does, within 1 mm (`--test geo
 regenerate with `scripts/gen_geokeys_read_gdal.py`, GDAL 3.12.2 and pyproj).
 
 Axis orders, conversion parameters and celestial bodies (`SpatialRef::axis_order`,
-`projection_params`, `body`, `is_earth`) are compared with PROJ 9.9.0 on 777 CRSs:
+`projection_params`, `body`, `is_earth`) are compared with PROJ 9.9.1 on 866 CRSs:
 - every 20th EPSG and ESRI code, and the codes behind each rule;
 - custom PROJ strings and WKTs;
 - compound references, every 20th IAU_2015 CRS and a CRS of every IAU_2015 body.
@@ -2612,7 +2807,7 @@ original transforms as `differs`.
 
 Its keys are in PROJ's order without serde_json's `preserve_order` feature, which terrio-crs leaves
 off (`cargo test -p terrio-crs --test projjson_key_order`). The key order of every kind of object
-PROJ 9.9.0 writes for its registry CRSs is frozen in
+PROJ 9.9.1 writes for its registry CRSs is frozen in
 `crates/terrio-crs/tests/data/projjson_key_order.txt`; regenerate it with
 `scripts/gen_projjson_key_order.py` (pyproj 3.8.0, `PROJ_NETWORK=OFF`).
 
@@ -2620,7 +2815,7 @@ PROJ 9.9.0 writes for its registry CRSs is frozen in
 
 `iau-source.json` records the registry version, PROJ source revision and
 attribution. `scripts/gen_iau_table.py` exports all 2,201 definitions from the
-pinned PROJ 9.9.0 database, retaining their full WKT2 and celestial-body IDs.
+pinned PROJ 9.9.1 database, retaining their full WKT2 and celestial-body IDs.
 `iau_benchmark.json` separately retains `pair-mars-iau` and its PROJ 9.9.0 oracle
 from rust-proj-capability revision `ddd9fac70ec370acd9651ebb8b46035207347ad5`.
 
@@ -2710,7 +2905,7 @@ python scripts/conformance.py ../terrio-data --only perspective --strict
 `igh_benchmark.json` retains `seed-igh` from rust-proj-capability revision
 `ddd9fac70ec370acd9651ebb8b46035207347ad5`, with its PROJ 9.9.0 oracle.
 `igh_reference.json` is generated by `scripts/gen_igh_reference.py` with pyproj
-3.8.0 / PROJ 9.9.0, without network access: 8 configurations on a sphere and on
+3.8.0 / PROJ 9.9.1, without network access: 8 configurations on a sphere and on
 WGS 84 (central meridians 0, 147, -160 and 20; metres, kilometres and US survey
 feet; false offsets) and 5,120 geographic samples, every 10 degrees of longitude
 from the central meridian at 17 latitudes including the poles and each side of
@@ -2741,7 +2936,7 @@ python scripts/conformance.py ../terrio-data --only igh --strict
 `ob_tran_benchmark.json` retains `seed-ob_tran-moll` from rust-proj-capability revision
 `ddd9fac70ec370acd9651ebb8b46035207347ad5`, with its PROJ 9.9.0 oracle.
 `ob_tran_reference.json` is generated by `scripts/gen_ob_tran_reference.py` with pyproj
-3.8.0 / PROJ 9.9.0, without network access: 15 configurations on a sphere and on WGS 84 of
+3.8.0 / PROJ 9.9.1, without network access: 15 configurations on a sphere and on WGS 84 of
 eight rotated projections (`moll`, `merc` with `lat_ts`, `eqc`, `sinu`, `ortho` with `lat_0`,
 `robin`, `lcc` with two parallels, and `utm` on WGS 84 only, which PROJ refuses on a sphere),
 with the pole given as `o_lat_p`/`o_lon_p`, as a centre and azimuth and as two equator points,
@@ -2779,7 +2974,7 @@ python scripts/conformance.py ../terrio-data --only ob_tran --strict
 `qsc_benchmark.json` retains `method-qsc` from rust-proj-capability revision
 `ddd9fac70ec370acd9651ebb8b46035207347ad5`, with its PROJ 9.9.0 oracle.
 `qsc_reference.json` is generated by `scripts/gen_qsc_reference.py` with pyproj 3.8.0 / PROJ
-9.9.0, without network access: 16 configurations on a sphere and on WGS 84, the six cube face
+9.9.1, without network access: 16 configurations on a sphere and on WGS 84, the six cube face
 centres, and two centres off them, in the front and back faces (PROJ picks the face and keeps
 the central meridian), with metres, kilometres and US survey feet and false offsets. Each has 268
 geographic samples, every 30 degrees from the central meridian at 17 latitudes including the
@@ -2810,7 +3005,7 @@ python scripts/conformance.py ../terrio-data --only qsc --strict
 `healpix_benchmark.json` retains `method-healpix` and `method-rhealpix` from rust-proj-capability
 revision `ddd9fac70ec370acd9651ebb8b46035207347ad5`, with their PROJ 9.9.0 oracles.
 `healpix_reference.json` is generated by `scripts/gen_healpix_reference.py` with pyproj 3.8.0 /
-PROJ 9.9.0, without network access: 10 configurations (`healpix` with `rot_xy` 0, 30, -45 and
+PROJ 9.9.1, without network access: 10 configurations (`healpix` with `rot_xy` 0, 30, -45 and
 90; `rhealpix` with each polar square; central meridians; metres, kilometres and US survey feet;
 false offsets) on a sphere and on WGS 84, and two on an ellipsoid of flattening 1/40, where PROJ
 computes the authalic latitude in closed form and refines its inverse. Each has 300 geographic
@@ -2841,9 +3036,9 @@ python scripts/conformance.py ../terrio-data --only healpix --strict
 ## ISEA coverage (#272)
 
 `isea_reference.json` is generated by `scripts/gen_isea_reference.py` with pyproj 3.8.0 on
-conda-forge's PROJ 9.9.0, without network access: 12 configurations, each on two figures (24 cases)
+conda-forge's PROJ 9.9.1, without network access: 12 configurations, each on two figures (24 cases)
 (the default; `+orient=pole`; `+lon_0=10`; `+orient=pole` with `+lon_0` and `+lat_0`; `+azi=30`;
-`+resolution=5 +aperture=4`, which PROJ 9.9.0 ignores; `+lon_0=11.25`; `+orient_lat`, `+orient_lon`
+`+resolution=5 +aperture=4`, which PROJ 9.9.1 ignores; `+lon_0=11.25`; `+orient_lat`, `+orient_lon`
 and `+azi`; `+dual`; `+dual +net=a5 +lat_0=-30`; `+dual +net=crescent`; and `+dual +net=flower
 +orient=pole`, whose `+orient` PROJ ignores) with metres, kilometres and US survey feet and false
 offsets, on the authalic sphere of WGS 84 and on WGS 84. Each has 556 geographic samples, every 15
@@ -3221,8 +3416,8 @@ The fixtures pin GDAL's behaviour where it is not obvious:
 - An overview without a color table resamples its stored values. An overview with its own
   table uses that table for Average and RMS.
 - GDAL 3.13 skips NaN values of a masked floating-point chunk (GDAL 3.12 sums them as NaN).
-  Resampled reads follow the release `TERRIO_GDAL_COMPAT` selects (3.12 by default, as
-  `terrio.rio`'s rasterio parity tests expect), and the test selects 3.13; overviews follow 3.12.
+  Resampled reads and overviews follow the release `TERRIO_GDAL_COMPAT` selects (3.13 by default),
+  and the test selects 3.13 explicitly.
   Mode fills a footprint without a valid pixel with 0 for a NaN nodata value (`GDALIsValueInRange`).
 
 Values are compared bit for bit, but GDAL 3.13.2 built by clang for arm64 (Homebrew) contracts the
@@ -4076,6 +4271,34 @@ process read characters and file size, asserts reads stay below half the file,
 and verifies the inode and untouched payload. This avoids unrelated reads from
 parallel unit tests contaminating the measurement.
 
+## Raster clipping
+
+`raster-clip` in `scripts/conformance.py` compares `terrio raster-clip` with
+`gdal raster clip` from GDAL 3.13.3 (`scripts/compare_raster_clip_with_gdal.py`) on
+`usgs_dem.tif` with a Tennessee county moved onto it, and on synthetic UTM,
+internal-mask and orthographic rasters. Cases cover bbox and `bbox_crs`; geometry
+and `--like` with `--only-bbox` and as a mask, in the raster's CRS and another;
+`--add-alpha`; outside extents refused and allowed; point, line and mixed
+templates (GDAL ignores non-areal features); raster templates; and an
+orthographic raster whose clip box is partly untransformable (32x53 at
+(4750000, 3200000)). Size, geotransform, CRS, band count, data type, nodata, mask
+flags, masks and every pixel are compared exactly; there is no tolerance. Cases
+where both programs refuse are expected rejections. Known differences are
+reported as not compared, with their differing pixels counted: an all-touched
+polygon edge through pixel corners (1 of 357 pixels; GDAL's warp-cutline path
+keeps 183, terrio 182); and the
+dataset mask of a source clipped by a polygon, which terrio applies (as
+`terrio warp` does) and GDAL 3.13.3 ignores: its warp drops a per-dataset mask
+whenever a cutline is set, with or without all-touched, leaving the hidden
+pixels' values and reading them as valid (25 of 357 pixels, all empty in terrio;
+50 of 714 with `--add-alpha`). A bbox clip of a masked source keeps the window's
+mask and is compared exactly. It also compares `terrio warp` with `gdalwarp` 3.13.3 on a sparse cross-CRS
+cutline over `usgs_dem.tif`; its 1-row extent difference (`2160x2160` vs
+`2160x2161`, from the curved Albers `EPSG:5070 -> EPSG:4269` densified edge in
+`cutline_extent`) is reported as not compared. The reference run has 40 cases:
+30 identical, 5 expected rejections, 5 not compared, 0 differ. The script needs
+`osgeo` and `numpy`, not `shapely`.
+
 ## Separate-file raster tiles (#289)
 
 `raster-tiles` in `scripts/conformance.py` compares XYZ/TMS folder output with
@@ -4398,6 +4621,10 @@ coverage is Float32, while native overlay areas are binary64. Source geometry,
 attributes, feature IDs, CRS, Real output types and null weighted statistics are
 checked separately and exactly. These are numeric comparisons within tolerance,
 not pixel-identical claims.
+
+`frac_V` is compared with exactextract 0.3.0's `frac` alone (GDAL 3.13.3 has no such statistic),
+on the NLCD cases, for the four most frequent classes of the clipped raster and one value it
+lacks, within the allowance above.
 
 Quantiles (`quantile_25`, `quantile_75`), `mode`, `minority`, `variety`, `variance` and `cv`
 are compared with exactextract 0.3.0 on the same Float64 samples: quantiles, variance and cv

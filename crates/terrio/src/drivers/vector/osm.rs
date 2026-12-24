@@ -960,7 +960,7 @@ impl Spool {
         if self.buf.len() >= SPOOL_PAGE {
             let file = match &mut self.file {
                 Some(f) => f,
-                None => self.file.insert(tempfile::tempfile()?),
+                None => self.file.insert(crate::config::unnamed_temp_file()?),
             };
             std::io::Write::write_all(file, &self.buf)?;
             self.written += self.buf.len() as u64;

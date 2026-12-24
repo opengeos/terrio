@@ -233,7 +233,7 @@ impl Native {
 
 /// How an attribute column is stored.
 #[derive(Debug, Clone, Copy)]
-enum Kind {
+pub(crate) enum Kind {
     Int64,
     Float64,
     Bool,
@@ -661,6 +661,24 @@ impl ArrowEncoder {
     /// The schema of the record batches.
     pub fn schema(&self) -> SchemaRef {
         self.schema.clone()
+    }
+
+    /// How each attribute column is stored.
+    #[cfg(feature = "flatgeobuf")]
+    pub(crate) fn kinds(&self) -> &[Kind] {
+        &self.kinds
+    }
+
+    /// Whether the geometries are encoded as WKB.
+    #[cfg(feature = "flatgeobuf")]
+    pub(crate) fn is_wkb(&self) -> bool {
+        self.native.is_none()
+    }
+
+    /// Whether a first column holds the feature ids.
+    #[cfg(feature = "flatgeobuf")]
+    pub(crate) fn has_fid(&self) -> bool {
+        self.options.fid_column.is_some()
     }
 
     /// Encodes features as a record batch.

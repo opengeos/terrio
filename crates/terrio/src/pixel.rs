@@ -19,6 +19,20 @@ pub(crate) trait Pixel: bytemuck::Pod + Default + Send + Sync + PartialEq {
     fn same_bits(self, other: Self) -> bool;
 }
 
+/// Above or at 2^52 every IEEE-754 `f64` is already an integer.
+pub(crate) const TWO_52: f64 = 4_503_599_627_370_496.0;
+
+/// `v.round()`, which baseline x86-64 builds call libm for. Exact, the sign of zero included.
+#[inline]
+pub(crate) fn fast_round(v: f64) -> f64 {
+    if v.is_nan() || v.abs() >= TWO_52 {
+        return v;
+    }
+    let whole = v as i64 as f64;
+    let rounded = if (v - whole).abs() >= 0.5 { whole + 1f64.copysign(v) } else { whole };
+    rounded.copysign(v)
+}
+
 macro_rules! int_pixel {
     ($($t:ty),*) => {$(
         impl Pixel for $t {
@@ -30,7 +44,7 @@ macro_rules! int_pixel {
             }
             #[inline]
             fn from_f64(v: f64) -> Self {
-                v.round() as $t
+                fast_round(v) as $t
             }
             #[inline]
             fn put_le(self, out: &mut [u8]) {
@@ -204,6 +218,21 @@ mod tests {
             crs: CrsInfo::from_epsg(32611),
             metadata: vec![("k".into(), "v".into())],
         }
+    }
+
+    #[test]
+    fn fast_round_is_round_to_the_bit() {
+        let mut values = vec![0.0, 0.49999999999999994, 0.5, 4503599627370495.5, TWO_52, f64::MAX, f64::MIN_POSITIVE, f64::INFINITY];
+        let mut seed = 1u64;
+        for _ in 0..100_000 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            values.push(f64::from_bits(seed));
+            values.push((seed >> 40) as f64 / 8.0);
+        }
+        for v in values.into_iter().filter(|v| !v.is_nan()).flat_map(|v| [v, -v]) {
+            assert_eq!(fast_round(v).to_bits(), v.round().to_bits(), "{v}");
+        }
+        assert!(fast_round(f64::NAN).is_nan());
     }
 
     #[test]

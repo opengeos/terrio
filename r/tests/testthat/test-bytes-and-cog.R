@@ -116,3 +116,86 @@ test_that("tr_validate_cog() validates COG paths and raw bytes under rio-cogeo a
 
   expect_error(tr_validate_cog(r), "not a `terrio_rast`")
 })
+
+test_that("rasters opened whole keep the mask of their file", {
+  path <- tempfile(fileext = ".tif")
+  out <- tempfile(fileext = ".tif")
+  rds <- tempfile(fileext = ".rds")
+  msk <- tempfile(fileext = ".tif")
+  on.exit(unlink(c(path, paste0(path, ".msk"), out, paste0(out, ".msk"), rds, msk)))
+  ext <- c(xmin = 5e5, ymin = 4e6, xmax = 5e5 + 80, ymax = 4e6 + 80)
+  values <- matrix(as.numeric(1:64), 8, byrow = TRUE)
+  tr_write(tr_raster(values, ext = ext, crs = "EPSG:32631"), path)
+  expect_identical(unname(as.matrix(tr_raster(path, lazy = FALSE))), values)
+  valid <- matrix(255, 8, 8)
+  valid[3:4, 3:4] <- 0
+  tr_write(tr_raster(valid, ext = ext, datatype = "uint8"), msk)
+  file.rename(msk, paste0(path, ".msk"))
+  masked <- ifelse(valid == 0, NA, values)
+
+  bytes <- tr_to_bytes(tr_raster(path))
+  for (r in list(
+    tr_raster(path, lazy = FALSE), tr_raster(bytes, lazy = FALSE),
+    tr_open_bytes(bytes, "a.tif"), tr_open_bytes(bytes, "a.tif", lazy = TRUE)
+  )) {
+    expect_identical(unname(as.matrix(r)), masked)
+    expect_identical(unname(as.matrix(tr_raster(tr_to_bytes(r)))), masked)
+    tr_write(r, out, overwrite = TRUE)
+    expect_identical(unname(as.matrix(tr_raster(out))), masked)
+    # Windows and crops keep the mask of their pixels.
+    for (unscale in c(TRUE, FALSE)) {
+      window <- tr_read_window(r, col = 2, row = 3, width = 4, height = 5, unscale = unscale)
+      expect_identical(unname(as.matrix(window)), masked[3:7, 2:5])
+    }
+    clipped <- tr_clip(r, c(xmin = 5e5 + 10, ymin = 4e6, xmax = 5e5 + 40, ymax = 4e6 + 70))
+    expect_identical(unname(as.matrix(clipped)), masked[2:8, 2:4])
+    saveRDS(r, rds)
+    expect_identical(unname(as.matrix(readRDS(rds))), masked)
+    names(r) <- "elev"
+    expect_identical(unname(as.matrix(r)), masked)
+    expect_identical(names(r), "elev")
+  }
+  expect_output(print(tr_raster(path, lazy = FALSE)), "in-memory")
+})
+
+test_that("tr_read_window(unscale = TRUE) preserves integer dtype when no band is scaled", {
+  d <- tempfile("terrio_win_dtype_")
+  dir.create(d)
+  on.exit(unlink(d, recursive = TRUE), add = TRUE)
+
+  u8_path <- file.path(d, "u8.tif")
+  r_u8 <- tr_raster(matrix(c(1, 2, 3, 255), 2, 2, byrow = TRUE), datatype = "uint8", nodata = 255)
+  tr_write(r_u8, u8_path)
+  w_u8 <- tr_read_window(tr_raster(u8_path), col = 1L, row = 1L, width = 2L, height = 2L, unscale = TRUE)
+  expect_identical(terrio:::.env_field(w_u8, "handle")$data_type(), "uint8")
+  expect_identical(tr_info(w_u8)$bands$nodata, 255)
+  expect_equal(as.numeric(as.matrix(w_u8)), c(1, 3, 2, NA))
+
+  i16_path <- file.path(d, "i16.tif")
+  arr <- array(c(10, 20, 30, 40, 100, 200, 300, 400), dim = c(2L, 2L, 2L))
+  r_i16 <- tr_raster(arr, datatype = "int16")
+  tr_write(r_i16, i16_path)
+
+  w_plain <- tr_read_window(tr_raster(i16_path), col = 1L, row = 1L, width = 2L, height = 2L, unscale = TRUE)
+  expect_identical(terrio:::.env_field(w_plain, "handle")$data_type(), "int16")
+
+  writeLines(c(
+    "<PAMDataset>",
+    "  <PAMRasterBand band=\"2\">",
+    "    <Scale>0.01</Scale>",
+    "    <Offset>-1</Offset>",
+    "  </PAMRasterBand>",
+    "</PAMDataset>"
+  ), paste0(i16_path, ".aux.xml"))
+
+  r_scaled <- tr_raster(i16_path)
+  w_b1 <- tr_read_window(r_scaled, col = 1L, row = 1L, width = 2L, height = 2L, bands = 1L, unscale = TRUE)
+  expect_identical(terrio:::.env_field(w_b1, "handle")$data_type(), "int16")
+
+  w_b2_raw <- tr_read_window(r_scaled, col = 1L, row = 1L, width = 2L, height = 2L, bands = 2L, unscale = FALSE)
+  expect_identical(terrio:::.env_field(w_b2_raw, "handle")$data_type(), "int16")
+
+  w_b2 <- tr_read_window(r_scaled, col = 1L, row = 1L, width = 2L, height = 2L, bands = 2L, unscale = TRUE)
+  expect_identical(terrio:::.env_field(w_b2, "handle")$data_type(), "float64")
+  expect_equal(as.numeric(as.matrix(w_b2)), c(100, 200, 300, 400) * 0.01 - 1)
+})

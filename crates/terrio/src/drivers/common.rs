@@ -570,7 +570,7 @@ pub(crate) fn crs_from_text(text: &str) -> Option<CrsInfo> {
             s.epsg = None;
         }
     }
-    Some(CrsInfo { epsg: s.epsg, wkt: s.wkt.or_else(|| s.epsg.and_then(|c| crate::crs::epsg_crs_info(c).wkt)), proj4: s.proj4 })
+    Some(CrsInfo { epsg: s.epsg, wkt: s.wkt.or_else(|| s.epsg.and_then(|c| crate::raster::CrsInfo::from_epsg(c).wkt)), proj4: s.proj4 })
 }
 
 /// The EPSG code in the identifier that closes a WKT's outermost node.
@@ -629,7 +629,22 @@ pub(crate) fn spatial_ref(crs: &CrsInfo) -> SpatialRef {
 
 /// The CRS as WKT that GDAL recognizes.
 pub(crate) fn esri_wkt(crs: &CrsInfo) -> Option<String> {
-    super::wkt::gdal_wkt(&spatial_ref(crs))
+    let crs = spatial_ref(crs);
+    compound_wkt1(&crs).or_else(|| super::wkt::gdal_wkt(&crs))
+}
+
+/// The WKT 1 of a WKT 2 compound CRS without a code, made of two registered CRSs: GDAL 3.13.4 reads
+/// no CRS from a WKT 2 `.prj`. `None` for one with a datum shift of its own, which its codes leave
+/// out.
+fn compound_wkt1(crs: &SpatialRef) -> Option<String> {
+    let wkt = crs.wkt.as_deref().filter(|_| crs.epsg.is_none())?.trim_start().to_ascii_uppercase();
+    if !wkt.starts_with("COMPOUNDCRS") || wkt.contains("BOUNDCRS") {
+        return None;
+    }
+    crs.to_wkt1_strict().or_else(|| {
+        let (horizontal, vertical) = crs.compound_parts()?;
+        SpatialRef::compound(horizontal, vertical).ok()?.to_wkt1_strict()
+    })
 }
 
 /// Writes a `.prj` file next to `path` when the CRS is known.
@@ -1442,16 +1457,17 @@ pub(crate) const NO_GEOTRANSFORM: [f64; 6] = [0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 /// the last one given counting). Without a geotransform and without a CRS, a writer writes no
 /// georeferencing: no GeoTIFF tie point, GeoJP2 box or world file.
 pub(crate) fn georeferenced(creation_options: &[(String, String)]) -> bool {
-    creation_options
-        .iter()
-        .rev()
-        .find(|(k, _)| k.eq_ignore_ascii_case("GEOREFERENCED"))
-        .is_none_or(|(_, v)| matches!(v.to_ascii_uppercase().as_str(), "YES" | "TRUE" | "ON" | "1"))
+    creation_options.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("GEOREFERENCED")).is_none_or(|(_, v)| crate::config::is_yes(v))
 }
 
 /// Preserve a source's absent transform unless the output explicitly assigns one.
 pub(crate) fn keep_unreferenced(options: &mut crate::RasterWriteOptions, path: &str, present: bool) {
     let driver = options.driver.or_else(|| crate::formats::RasterDriver::for_extension(path));
+    keep_unreferenced_as(options, driver, present);
+}
+
+/// [`keep_unreferenced`] for an output of a known driver.
+pub(crate) fn keep_unreferenced_as(options: &mut crate::RasterWriteOptions, driver: Option<crate::formats::RasterDriver>, present: bool) {
     if matches!(
         driver,
         Some(
@@ -1672,6 +1688,22 @@ pub(crate) fn write_replacing(path: impl AsRef<std::path::Path>, bytes: impl AsR
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn georeferenced_reads_the_last_value_as_gdal_words_untrimmed() {
+        let opts = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        assert!(georeferenced(&opts(&[])), "absent means georeferenced");
+        assert!(georeferenced(&opts(&[("COMPRESS", "NO")])));
+        for word in ["YES", "true", "On", "1"] {
+            assert!(georeferenced(&opts(&[("georeferenced", word)])), "{word}");
+        }
+        for word in ["NO", "False", "off", "0", "", "y", "2", " YES", "YES "] {
+            assert!(!georeferenced(&opts(&[("GEOREFERENCED", word)])), "{word:?}");
+        }
+        // The last value given counts.
+        assert!(georeferenced(&opts(&[("GEOREFERENCED", "NO"), ("GEOREFERENCED", "YES")])));
+        assert!(!georeferenced(&opts(&[("GEOREFERENCED", "YES"), ("GEOREFERENCED", "NO")])));
+    }
 
     /// A window with no samples reads nothing, however tall it is: a huge height does not size its
     /// row list (the fuzzer's `raster_headers` target found this as a capacity overflow).

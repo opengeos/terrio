@@ -1,4 +1,4 @@
-# PROJ strings of CRSs as PROJ 9.9.0 writes them (pyproj 3.8.0 CRS.to_proj4(), network off),
+# PROJ strings of CRSs as PROJ 9.9.1 writes them (pyproj 3.8.0 CRS.to_proj4(), network off),
 # from scripts/gen_proj_string_export.py. Columns: kind (EPSG, ESRI, proj, wkt, ref), code or
 # definition, PROJ string (NONE: PROJ has none).
 EPSG	2000	+proj=tmerc +lat_0=0 +lon_0=-62 +k=0.9995 +x_0=400000 +y_0=0 +a=6378249.145 +rf=293.465 +units=m +no_defs +type=crs
@@ -223,7 +223,7 @@ EPSG	7405	+proj=tmerc +lat_0=49 +lon_0=-2 +k=0.9996012717 +x_0=400000 +y_0=-1000
 EPSG	7407	+proj=lcc +lat_0=34 +lon_0=-101.5 +lat_1=34.65 +lat_2=36.1833333333333 +x_0=609601.219202438 +y_0=0 +datum=NAD27 +units=us-ft +vunits=us-ft +no_defs +type=crs
 EPSG	7532	+proj=tmerc +lat_0=43 +lon_0=-88 +k=1.00002 +x_0=31600 +y_0=4600 +ellps=GRS80 +units=m +no_defs +type=crs
 EPSG	7552	+proj=tmerc +lat_0=45.4333333333333 +lon_0=-90.2555555555556 +k=1.0000677153 +x_0=220980.4419 +y_0=0.0085 +ellps=GRS80 +units=m +no_defs +type=crs
-EPSG	7572	+proj=tmerc +lat_0=42.8194444444444 +lon_0=-89.9 +k=1.0000373868 +x_0=185623.5716 +y_0=0.0051 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	7572	+proj=tmerc +lat_0=42.8194444444445 +lon_0=-89.9 +k=1.0000373868 +x_0=185623.5716 +y_0=0.0051 +ellps=GRS80 +units=m +no_defs +type=crs
 EPSG	7592	+proj=tmerc +lat_0=43.4813888888889 +lon_0=-91.7972222222222 +k=1.0000382778 +x_0=175260.3502159 +y_0=0.00487680975361951 +ellps=GRS80 +units=us-ft +no_defs +type=crs
 EPSG	7612	+proj=tmerc +lat_0=44.2533351277778 +lon_0=-90.8442965194444 +k=1.0000353 +x_0=27000 +y_0=24999.9998983998 +ellps=GRS80 +units=us-ft +no_defs +type=crs
 EPSG	7632	+proj=lcc +lat_1=45.9000991313889 +lat_0=45.9000991313889 +lon_0=-91.1166666666667 +k_0=1.0000573461 +x_0=216713.233731268 +y_0=120734.163169926 +ellps=GRS80 +units=us-ft +no_defs +type=crs
@@ -299,111 +299,185 @@ EPSG	10724	+proj=longlat +ellps=GRS80 +no_defs +type=crs
 EPSG	10746	+proj=tmerc +lat_0=0 +lon_0=-63 +k=0.9996 +x_0=578.55 +y_0=-1930396.26 +ellps=intl +units=m +vunits=m +no_defs +type=crs
 EPSG	10799	+proj=longlat +ellps=GRS80 +no_defs +type=crs
 EPSG	10860	+proj=longlat +ellps=GRS80 +no_defs +type=crs
-EPSG	10913	+proj=lcc +lat_0=36.5 +lon_0=-120.5 +lat_1=38.4333333333333 +lat_2=37.0666666666667 +x_0=2000000.0001016 +y_0=500000.0001016 +ellps=GRS80 +units=us-ft +no_defs +type=crs
-EPSG	10945	+proj=tmerc +lat_0=0 +lon_0=63 +k=1 +x_0=11500000 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs
-EPSG	10982	+proj=lcc +lat_1=29.3325 +lat_0=29.3325 +lon_0=-99 +k_0=0.9998499 +x_0=609633.909 +y_0=166114.095 +ellps=GRS80 +units=ft +no_defs +type=crs
-EPSG	11014	+proj=utm +zone=32 +ellps=GRS80 +units=m +no_defs +type=crs
-EPSG	11041	+proj=geocent +ellps=GRS80 +units=m +no_defs +type=crs
-EPSG	11076	+proj=longlat +ellps=GRS80 +no_defs +type=crs
-EPSG	11116	+proj=tmerc +lat_0=4.59620322222222 +lon_0=-74.0775077694444 +k=1 +x_0=1000000 +y_0=1000000 +ellps=GRS80 +units=m +no_defs +type=crs
-EPSG	11158	+proj=longlat +ellps=GRS80 +vunits=m +no_defs +type=crs
-EPSG	11197	+proj=geocent +ellps=GRS80 +units=m +no_defs +type=crs
-EPSG	11277	+proj=utm +zone=47 +south +ellps=WGS84 +units=m +no_defs +type=crs
-EPSG	11314	+proj=longlat +ellps=GRS80 +vunits=m +no_defs +type=crs
-EPSG	11361	+proj=tmerc +lat_0=44 +lon_0=-110 +k=1.000209 +x_0=174999.99999168 +y_0=0 +ellps=GRS80 +units=ft +no_defs +type=crs
-EPSG	11390	+proj=ortho +lat_0=51.4701102238889 +lon_0=-0.451656585555556 +alpha=359.700932272222 +k=1.000002816 +x_0=7334.818 +y_0=5637.421 +ellps=airy +units=m +no_defs +type=crs
-EPSG	11416	+proj=tmerc +lat_0=58 +lon_0=16.5 +k=1 +x_0=100000 +y_0=1000000 +ellps=GRS80 +units=m +vunits=m +no_defs +type=crs
-EPSG	11443	+proj=tmerc +lat_0=26 +lon_0=131 +k=0.9999 +x_0=0 +y_0=0 +ellps=GRS80 +units=m +vunits=m +no_defs +type=crs
-EPSG	11473	+proj=longlat +ellps=GRS80 +no_defs +type=crs
-EPSG	11585	+proj=longlat +ellps=GRS80 +vunits=m +no_defs +type=crs
-EPSG	12230	+proj=longlat +ellps=GRS80 +vunits=m +no_defs +type=crs
-EPSG	20016	+proj=tmerc +lat_0=0 +lon_0=93 +k=1 +x_0=16500000 +y_0=0 +ellps=krass +units=m +no_defs +type=crs
-EPSG	20036	+vunits=m +no_defs +type=crs
-EPSG	20250	+proj=utm +zone=50 +south +ellps=aust_SA +units=m +no_defs +type=crs
-EPSG	20439	+proj=utm +zone=39 +ellps=intl +units=m +no_defs +type=crs
-EPSG	20914	+proj=tmerc +lat_0=0 +lon_0=81 +k=1 +x_0=14500000 +y_0=0 +ellps=GSK2011 +units=m +no_defs +type=crs
-EPSG	20935	+proj=utm +zone=35 +south +a=6378249.145 +rf=293.4663077 +units=m +no_defs +type=crs
-EPSG	21022	+proj=tmerc +lat_0=0 +lon_0=129 +k=1 +x_0=500000 +y_0=0 +ellps=GSK2011 +units=m +no_defs +type=crs
-EPSG	21207	+proj=tmerc +lat_0=0 +lon_0=21 +k=1 +x_0=7250000 +y_0=0 +ellps=GSK2011 +units=m +no_defs +type=crs
-EPSG	21227	+proj=tmerc +lat_0=0 +lon_0=81 +k=1 +x_0=27250000 +y_0=0 +ellps=GSK2011 +units=m +no_defs +type=crs
-EPSG	21247	+proj=tmerc +lat_0=0 +lon_0=141 +k=1 +x_0=47250000 +y_0=0 +ellps=GSK2011 +units=m +no_defs +type=crs
-EPSG	21307	+proj=tmerc +lat_0=0 +lon_0=21 +k=1 +x_0=250000 +y_0=0 +ellps=GSK2011 +units=m +no_defs +type=crs
-EPSG	21327	+proj=tmerc +lat_0=0 +lon_0=81 +k=1 +x_0=250000 +y_0=0 +ellps=GSK2011 +units=m +no_defs +type=crs
-EPSG	21347	+proj=tmerc +lat_0=0 +lon_0=141 +k=1 +x_0=250000 +y_0=0 +ellps=GSK2011 +units=m +no_defs +type=crs
-EPSG	21415	+proj=tmerc +lat_0=0 +lon_0=87 +k=1 +x_0=15500000 +y_0=0 +ellps=krass +units=m +no_defs +type=crs
-EPSG	21500	+proj=lcc +lat_0=90 +lon_0=0 +lat_1=49.8333333333333 +lat_2=51.1666666666667 +x_0=150000 +y_0=5400000 +ellps=intl +pm=brussels +units=m +no_defs +type=crs
-EPSG	22144	+proj=lcc +lat_1=38.0666666666667 +lat_0=38.0666666666667 +lon_0=-89.8166666666667 +k_0=1.000016739 +x_0=35966.4719329439 +y_0=30784.8615697231 +ellps=GRS80 +units=us-ft +no_defs +type=crs
-EPSG	22195	+proj=tmerc +lat_0=-90 +lon_0=-60 +k=1 +x_0=5500000 +y_0=0 +ellps=intl +units=m +no_defs +type=crs
-EPSG	22229	+proj=utm +zone=29 +ellps=GRS80 +units=m +no_defs +type=crs
-EPSG	22275	+proj=tmerc +axis=wsu +lat_0=0 +lon_0=15 +k=1 +x_0=0 +y_0=0 +a=6378249.145 +rf=293.4663077 +units=m +no_defs +type=crs
-EPSG	22316	+proj=utm +zone=16 +ellps=GRS80 +units=m +no_defs +type=crs
-EPSG	22391	+proj=lcc +lat_1=36 +lat_0=36 +lon_0=9.9 +k_0=0.999625544 +x_0=500000 +y_0=300000 +ellps=clrk80ign +units=m +no_defs +type=crs
-EPSG	22464	+proj=tmerc +lat_0=0 +lon_0=-117 +k=0.9999 +x_0=0 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs
-EPSG	22620	+proj=utm +zone=20 +ellps=GRS80 +units=m +no_defs +type=crs
-EPSG	22700	NONE
-EPSG	22764	+proj=tmerc +lat_0=0 +lon_0=-117 +k=0.9999 +x_0=0 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs
-EPSG	22991	+proj=tmerc +lat_0=30 +lon_0=35 +k=1 +x_0=300000 +y_0=1100000 +ellps=helmert +units=m +no_defs +type=crs
-EPSG	23302	+proj=tmerc +lat_0=41.25 +lon_0=-89.25 +k=1.000029 +x_0=860147.320294641 +y_0=149961.8999238 +ellps=GRS80 +units=us-ft +no_defs +type=crs
-EPSG	23322	+proj=lcc +lat_1=39.75 +lat_0=39.75 +lon_0=-89.65 +k_0=1.000022 +x_0=709880.61976124 +y_0=879959.35991872 +ellps=GRS80 +units=us-ft +no_defs +type=crs
-EPSG	23837	+proj=tmerc +lat_0=0 +lon_0=115.5 +k=0.9999 +x_0=200000 +y_0=1500000 +ellps=WGS84 +units=m +no_defs +type=crs
-EPSG	23870	+proj=utm +zone=50 +ellps=WGS84 +units=m +no_defs +type=crs
-EPSG	23947	+proj=utm +zone=47 +ellps=evrst30 +units=m +no_defs +type=crs
-EPSG	24373	+proj=lcc +lat_1=19 +lat_0=19 +lon_0=80 +k_0=0.99878641 +x_0=2743195.59223332 +y_0=914398.530744441 +a=6377299.36559538 +b=6356098.35900516 +to_meter=0.914398530744441 +no_defs +type=crs
-EPSG	24819	+proj=utm +zone=19 +ellps=intl +units=m +no_defs +type=crs
-EPSG	25829	+proj=utm +zone=29 +ellps=GRS80 +units=m +no_defs +type=crs
-EPSG	26191	+proj=lcc +lat_1=33.3 +lat_0=33.3 +lon_0=-5.4 +k_0=0.999625769 +x_0=500000 +y_0=300000 +ellps=clrk80ign +units=m +no_defs +type=crs
-EPSG	26709	+proj=utm +zone=9 +datum=NAD27 +units=m +no_defs +type=crs
-EPSG	26735	+proj=tmerc +lat_0=54 +lon_0=-154 +k=0.9999 +x_0=152400.30480061 +y_0=0 +datum=NAD27 +units=us-ft +no_defs +type=crs
-EPSG	26756	+proj=lcc +lat_0=40.8333333333333 +lon_0=-72.75 +lat_1=41.8666666666667 +lat_2=41.2 +x_0=182880.365760732 +y_0=0 +datum=NAD27 +units=us-ft +no_defs +type=crs
-EPSG	26781	+proj=lcc +lat_0=30.6666666666667 +lon_0=-92.5 +lat_1=31.1666666666667 +lat_2=32.6666666666667 +x_0=609601.219202438 +y_0=0 +datum=NAD27 +units=us-ft +no_defs +type=crs
-EPSG	26851	+proj=lcc +lat_0=43 +lon_0=-94 +lat_1=45.2166666666667 +lat_2=43.7833333333333 +x_0=800000.00001016 +y_0=99999.99998984 +datum=NAD83 +units=us-ft +no_defs +type=crs
-EPSG	26891	+proj=tmerc +lat_0=0 +lon_0=-82.5 +k=0.9999 +x_0=304800 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs
-EPSG	26912	+proj=utm +zone=12 +datum=NAD83 +units=m +no_defs +type=crs
+EPSG	10899	+proj=tmerc +lat_0=0 +lon_0=12 +k=1 +x_0=4500000 +y_0=0 +ellps=bessel +units=m +no_defs +type=crs
+EPSG	10924	+proj=lcc +lat_0=35.3333333333333 +lon_0=-119 +lat_1=37.25 +lat_2=36 +x_0=2000000 +y_0=500000 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	10957	+proj=geocent +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	10997	+proj=longlat +ellps=GRS80 +vunits=m +no_defs +type=crs
+EPSG	11025	+proj=utm +zone=35 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	11057	+proj=longlat +ellps=GRS80 +no_defs +type=crs
+EPSG	11098	+proj=longlat +ellps=GRS80 +no_defs +type=crs
+EPSG	11141	+proj=utm +zone=28 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	11176	+proj=tmerc +lat_0=0 +lon_0=26 +k=1 +x_0=26500000 +y_0=0 +ellps=GRS80 +units=m +vunits=m +no_defs +type=crs
+EPSG	11226	+proj=longlat +ellps=GRS80 +no_defs +type=crs
+EPSG	11299	+proj=tmerc +lat_0=0 +lon_0=23 +k=1 +x_0=0 +y_0=0 +ellps=WGS84 +units=m +no_defs +type=crs
+EPSG	11327	+proj=tmerc +lat_0=36 +lon_0=139.833333333333 +k=0.9999 +x_0=0 +y_0=0 +ellps=GRS80 +units=m +vunits=m +no_defs +type=crs
+EPSG	11372	+proj=tmerc +lat_0=45.5 +lon_0=-114.15 +k=1.000158 +x_0=100000 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	11407	+proj=utm +zone=36 +ellps=GRS80 +units=m +vunits=m +no_defs +type=crs
+EPSG	11427	+proj=tmerc +lat_0=58 +lon_0=27.5 +k=1 +x_0=100000 +y_0=1000000 +ellps=GRS80 +units=m +vunits=m +no_defs +type=crs
+EPSG	11460	+proj=tmerc +lat_0=0 +lon_0=173 +k=0.9996 +x_0=1600000 +y_0=10000000 +ellps=GRS80 +units=m +vunits=m +no_defs +type=crs
+EPSG	11545	+proj=geocent +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	11895	+proj=longlat +ellps=GRS80 +vunits=m +no_defs +type=crs
+EPSG	12284	+proj=longlat +ellps=GRS80 +no_defs +type=crs
+EPSG	20001	+proj=longlat +ellps=GRS80 +vunits=m +no_defs +type=crs
+EPSG	20021	+proj=tmerc +lat_0=0 +lon_0=123 +k=1 +x_0=21500000 +y_0=0 +ellps=krass +units=m +no_defs +type=crs
+EPSG	20041	+proj=longlat +ellps=GRS80 +no_defs +type=crs
+EPSG	20255	+proj=utm +zone=55 +south +ellps=aust_SA +units=m +no_defs +type=crs
+EPSG	20790	+proj=tmerc +lat_0=39.6666666666667 +lon_0=1 +k=1 +x_0=200000 +y_0=300000 +ellps=intl +pm=lisbon +units=m +no_defs +type=crs
+EPSG	20919	+proj=tmerc +lat_0=0 +lon_0=111 +k=1 +x_0=19500000 +y_0=0 +ellps=GSK2011 +units=m +no_defs +type=crs
+EPSG	21007	+proj=tmerc +lat_0=0 +lon_0=39 +k=1 +x_0=500000 +y_0=0 +ellps=GSK2011 +units=m +no_defs +type=crs
+EPSG	21027	+proj=tmerc +lat_0=0 +lon_0=159 +k=1 +x_0=500000 +y_0=0 +ellps=GSK2011 +units=m +no_defs +type=crs
+EPSG	21212	+proj=tmerc +lat_0=0 +lon_0=36 +k=1 +x_0=12250000 +y_0=0 +ellps=GSK2011 +units=m +no_defs +type=crs
+EPSG	21232	+proj=tmerc +lat_0=0 +lon_0=96 +k=1 +x_0=32250000 +y_0=0 +ellps=GSK2011 +units=m +no_defs +type=crs
+EPSG	21252	+proj=tmerc +lat_0=0 +lon_0=156 +k=1 +x_0=52250000 +y_0=0 +ellps=GSK2011 +units=m +no_defs +type=crs
+EPSG	21312	+proj=tmerc +lat_0=0 +lon_0=36 +k=1 +x_0=250000 +y_0=0 +ellps=GSK2011 +units=m +no_defs +type=crs
+EPSG	21332	+proj=tmerc +lat_0=0 +lon_0=96 +k=1 +x_0=250000 +y_0=0 +ellps=GSK2011 +units=m +no_defs +type=crs
+EPSG	21352	+proj=tmerc +lat_0=0 +lon_0=156 +k=1 +x_0=250000 +y_0=0 +ellps=GSK2011 +units=m +no_defs +type=crs
+EPSG	21420	+proj=tmerc +lat_0=0 +lon_0=117 +k=1 +x_0=20500000 +y_0=0 +ellps=krass +units=m +no_defs +type=crs
+EPSG	21609	+proj=tmerc +lat_0=12 +lon_0=-85.5 +k=1.00001 +x_0=914400 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	21633	+proj=tmerc +lat_0=31.1 +lon_0=-86.05 +k=1.00003 +x_0=53340 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	21929	+proj=tmerc +lat_0=38.7333333333333 +lon_0=-89.45 +k=1.000020086 +x_0=22555.2451104902 +y_0=0 +ellps=GRS80 +units=us-ft +no_defs +type=crs
+EPSG	21956	+proj=lcc +lat_1=34.75 +lat_0=34.75 +lon_0=-92 +k_0=1.000014 +x_0=342900 +y_0=114300 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	21976	+proj=lcc +lat_1=38.95 +lat_0=38.95 +lon_0=-122 +k_0=0.99997 +x_0=533400 +y_0=152400 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	22034	+proj=lcc +lat_1=38.8333333333333 +lat_0=38.8333333333333 +lon_0=-89.9333333333333 +k_0=1.000019129 +x_0=31394.4627889256 +y_0=24079.2481584963 +ellps=GRS80 +units=us-ft +no_defs +type=crs
+EPSG	22090	+proj=tmerc +lat_0=29.5 +lon_0=-84.25 +k=0.99997 +x_0=762000 +y_0=0 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	22116	+proj=tmerc +lat_0=45.25 +lon_0=-116.75 +k=1.00009 +x_0=495300 +y_0=0 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	22136	+proj=lcc +lat_1=41.55 +lat_0=41.55 +lon_0=-90.05 +k_0=1.00002 +x_0=2057400 +y_0=76200 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	22160	+proj=lcc +lat_1=40.75 +lat_0=40.75 +lon_0=-87.95 +k_0=1.000024 +x_0=1752600 +y_0=381000 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	22181	+proj=tmerc +lat_0=-90 +lon_0=-72 +k=1 +x_0=1500000 +y_0=0 +ellps=WGS84 +units=m +no_defs +type=crs
+EPSG	22207	+proj=utm +zone=7 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	22226	+proj=tmerc +lat_0=33.15 +lon_0=-89.4 +k=1.000023 +x_0=2057400 +y_0=0 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	22248	+proj=tmerc +lat_0=0 +lon_0=-73.5 +k=0.9999 +x_0=304800 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	22270	+proj=tmerc +lat_0=33 +lon_0=-84.95 +k=1.000036 +x_0=1257300 +y_0=0 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	22303	+proj=tmerc +lat_0=31 +lon_0=-85.05 +k=1.000038 +x_0=1257300 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	22323	+proj=tmerc +lat_0=30.3 +lon_0=-85.35 +k=1.000028 +x_0=1257300 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	22346	+proj=tmerc +lat_0=32.4 +lon_0=-85.85 +k=1.000033 +x_0=1257300 +y_0=0 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	22368	+proj=tmerc +lat_0=30.55 +lon_0=-85.8 +k=1.000025 +x_0=1257300 +y_0=0 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	22388	+proj=tmerc +lat_0=32.15 +lon_0=-86.65 +k=1.000026 +x_0=1257300 +y_0=0 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	22416	+proj=utm +zone=16 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	22440	+proj=tmerc +lat_0=30.9 +lon_0=-87.15 +k=1.000024 +x_0=1257300 +y_0=0 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	22460	+proj=tmerc +lat_0=30.65 +lon_0=-87.5 +k=1.000017 +x_0=1257300 +y_0=0 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	22482	+proj=tmerc +lat_0=40.25 +lon_0=-91.2 +k=1.000035 +x_0=4114800 +y_0=0 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	22508	+proj=tmerc +lat_0=40.25 +lon_0=-91.9166666666667 +k=1.00002 +x_0=7200900 +y_0=0 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	22531	+proj=tmerc +lat_0=37.75 +lon_0=-98.15 +k=1.000068 +x_0=1981200 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	22553	+proj=lcc +lat_1=37.7666666666667 +lat_0=37.7666666666667 +lon_0=-97.5 +k_0=1.000059 +x_0=5067300 +y_0=152400 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	22573	+proj=lcc +lat_1=38.35 +lat_0=38.35 +lon_0=-83.35 +k_0=1.000025 +x_0=1828800 +y_0=381000 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	22593	+proj=lcc +lat_1=42.0666666666667 +lat_0=42.0666666666667 +lon_0=-71.5 +k_0=0.99999 +x_0=533400 +y_0=228600 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	22615	+proj=utm +zone=15 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	22637	+proj=lcc +lat_1=44.9 +lat_0=44.9 +lon_0=-85.45 +k_0=1.000025 +x_0=1905000 +y_0=76200 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	22660	+proj=lcc +lat_1=45.45 +lat_0=45.45 +lon_0=-84.45 +k_0=1.000025 +x_0=2019300 +y_0=190500 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	22680	+proj=tmerc +lat_0=46.3 +lon_0=-92.4833333333333 +k=1.00005 +x_0=342900 +y_0=0 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	22705	+proj=lcc +lat_1=46.35 +lat_0=46.35 +lon_0=-95.75 +k_0=1.000054 +x_0=190500 +y_0=76200 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	22725	+proj=tmerc +lat_0=45.5 +lon_0=-94.25 +k=1.00005 +x_0=266700 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	22750	+proj=lcc +lat_1=45.0666666666667 +lat_0=45.0666666666667 +lon_0=-95.25 +k_0=1.000042 +x_0=228600 +y_0=76200 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	22773	+proj=lcc +lat_1=43.6666666666667 +lat_0=43.6666666666667 +lon_0=-92.25 +k_0=1.000047 +x_0=228600 +y_0=76200 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	22794	+proj=lcc +lat_1=37.35 +lat_0=37.35 +lon_0=-90.5 +k_0=1.000037 +x_0=1676400 +y_0=190500 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	22816	+proj=utm +zone=16 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	22848	+proj=tmerc +lat_0=35.75 +lon_0=-91.95 +k=1.000036 +x_0=5334000 +y_0=0 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	22868	+proj=tmerc +lat_0=35.75 +lon_0=-93.8 +k=1.000032 +x_0=8382000 +y_0=0 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	22890	+proj=lcc +lat_1=45.55 +lat_0=45.55 +lon_0=-105.55 +k_0=1.000145 +x_0=304800 +y_0=76200 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	22912	+proj=lcc +lat_1=45.65 +lat_0=45.65 +lon_0=-109.5 +k_0=1.000188 +x_0=266700 +y_0=114300 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	22936	+proj=tmerc +lat_0=41.85 +lon_0=-98.6 +k=1.000082 +x_0=1981200 +y_0=0 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	22956	+proj=tmerc +lat_0=40.6 +lon_0=-97.5 +k=1.000062 +x_0=5029200 +y_0=0 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	22976	+proj=tmerc +lat_0=33.5 +lon_0=-116.85 +k=0.99975 +x_0=1371600 +y_0=0 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	22996	+proj=tmerc +lat_0=30.5 +lon_0=-106.1 +k=1.0002 +x_0=914400 +y_0=0 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	23020	+proj=lcc +lat_1=47.5 +lat_0=47.5 +lon_0=-100.25 +k_0=0.99992 +x_0=838200 +y_0=342900 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	23041	+proj=lcc +lat_1=48.15 +lat_0=48.15 +lon_0=-99.45 +k_0=1.000056 +x_0=1676400 +y_0=152400 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	23061	+proj=tmerc +lat_0=45.75 +lon_0=-98.3 +k=1.000061 +x_0=4686300 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	23081	+proj=tmerc +lat_0=37.2 +lon_0=-84 +k=1.000036 +x_0=114300 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	23107	+proj=tmerc +lat_0=39.1 +lon_0=-83 +k=1.00004 +x_0=114300 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	23127	+proj=tmerc +lat_0=37.15 +lon_0=-82.25 +k=1.000025 +x_0=114300 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	23151	+proj=lcc +lat_1=39.55 +lat_0=39.55 +lon_0=-82.4 +k_0=1.000034 +x_0=114300 +y_0=190500 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	23171	+proj=lcc +lat_1=41.4 +lat_0=41.4 +lon_0=-82.1 +k_0=1.000033 +x_0=114300 +y_0=190500 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	23201	+proj=tmerc +lat_0=37.95 +lon_0=-84.35 +k=1.000038 +x_0=114300 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	23221	+proj=tmerc +lat_0=39.45 +lon_0=-81.1 +k=1.000043 +x_0=114300 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	23245	+proj=tmerc +lat_0=39.05 +lon_0=-81.35 +k=1.000045 +x_0=114300 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	23265	+proj=lcc +lat_1=41.5 +lat_0=41.5 +lon_0=-84.55 +k_0=1.000035 +x_0=114300 +y_0=190500 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	23285	+proj=omerc +lat_0=36.45 +lonc=-96 +alpha=-50 +gamma=-50 +k=1.000026 +x_0=2667000 +y_0=381000 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	23305	+proj=lcc +lat_1=41.55 +lat_0=41.55 +lon_0=-90.6 +k_0=1.000024 +x_0=1749860.2997206 +y_0=230124.460248921 +ellps=GRS80 +units=us-ft +no_defs +type=crs
+EPSG	23325	+proj=lcc +lat_1=39.3 +lat_0=39.3 +lon_0=-90.15 +k_0=1.00002 +x_0=1749860.2997206 +y_0=840030.48006096 +ellps=GRS80 +units=us-ft +no_defs +type=crs
+EPSG	23346	+proj=omerc +lat_0=34.6333333333333 +lonc=-95.3166666666667 +alpha=18 +gamma=18 +k=1.000021 +x_0=7620000 +y_0=381000 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	23366	+proj=lcc +lat_1=45.5833333333333 +lat_0=45.5833333333333 +lon_0=-123.35 +k_0=1.000045 +x_0=228600 +y_0=76200 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	23386	+proj=lcc +lat_1=45.25 +lat_0=45.25 +lon_0=-117 +k_0=1.000085 +x_0=228600 +y_0=114300 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	23412	+proj=tmerc +lat_0=44.25 +lon_0=-118.333333333333 +k=1.000175 +x_0=190500 +y_0=0 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	23436	+proj=lcc +lat_1=42.5 +lat_0=42.5 +lon_0=-119.75 +k_0=1.000245 +x_0=190500 +y_0=114300 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	23456	+proj=lcc +lat_1=45.65 +lat_0=45.65 +lon_0=-103.5 +k_0=1.00014 +x_0=361950 +y_0=95250 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	23476	+proj=tmerc +lat_0=42.75 +lon_0=-100.65 +k=1.000082 +x_0=3436620 +y_0=0 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	23496	+proj=lcc +lat_1=43.5 +lat_0=43.5 +lon_0=-98 +k_0=1.000058 +x_0=6473190 +y_0=144780 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	23518	+proj=lcc +lat_1=30.95 +lat_0=30.95 +lon_0=-100 +k_0=1 +x_0=1028700 +y_0=190500 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	23540	+proj=omerc +lat_0=32.15 +lonc=-99.3 +alpha=5 +gamma=5 +k=1.000071 +x_0=2552700 +y_0=304800 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	23560	+proj=tmerc +lat_0=32.5 +lon_0=-100.4 +k=1.000111 +x_0=5600700 +y_0=0 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	23580	+proj=lcc +lat_1=28.6 +lat_0=28.6 +lon_0=-99.95 +k_0=1.00002 +x_0=8648700 +y_0=304800 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	23604	+proj=omerc +lat_0=32 +lonc=-95.5 +alpha=-8 +gamma=-8 +k=1.000002 +x_0=11696700 +y_0=304800 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	23624	+proj=omerc +lat_0=27.7 +lonc=-99.2166666666667 +alpha=-80 +gamma=-80 +k=1.000001 +x_0=14782800 +y_0=304800 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	23842	+proj=tmerc +lat_0=0 +lon_0=130.5 +k=0.9999 +x_0=200000 +y_0=1500000 +ellps=WGS84 +units=m +no_defs +type=crs
+EPSG	23879	+proj=utm +zone=49 +south +ellps=WGS84 +units=m +no_defs +type=crs
+EPSG	23907	+proj=utm +zone=7 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	23948	+proj=utm +zone=48 +ellps=evrst30 +units=m +no_defs +type=crs
+EPSG	24115	+proj=omerc +lat_0=39.25 +lonc=-80.2 +alpha=50 +gamma=50 +k=0.99997 +x_0=800100 +y_0=342900 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	24137	+proj=lcc +lat_1=44.9778569 +lat_0=44.9778569 +lon_0=-91.2944444444444 +k_0=1.0000391127 +x_0=121920 +y_0=45720 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	24157	+proj=tmerc +lat_0=45.4388888888889 +lon_0=-88.1416666666667 +k=1.0000552095 +x_0=137160 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	24177	+proj=tmerc +lat_0=43.4511111111111 +lon_0=-91.3166666666667 +k=1.0000319985 +x_0=137160 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	24197	+proj=tmerc +lat_0=44.6611111111111 +lon_0=-92.6333333333333 +k=1.0000433849 +x_0=144780 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	24262	+proj=tmerc +lat_0=44.0361111111111 +lon_0=-92.6333333333333 +k=1.0000381803 +x_0=171450 +y_0=0 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	24282	+proj=lcc +lat_1=44.1139440472222 +lat_0=44.1139440472222 +lon_0=-89.2416666666667 +k_0=1.0000392096 +x_0=125730 +y_0=45720 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	24308	+proj=tmerc +lat_0=12 +lon_0=145.25 +k=0.99999 +x_0=1066800 +y_0=0 +ellps=GRS80 +units=ft +no_defs +type=crs
+EPSG	24378	+proj=lcc +lat_1=32.5 +lat_0=32.5 +lon_0=68 +k_0=0.99878641 +x_0=2743195.5 +y_0=914398.5 +a=6377299.151 +rf=300.8017255 +units=m +no_defs +type=crs
+EPSG	24879	+proj=utm +zone=19 +south +ellps=intl +units=m +no_defs +type=crs
+EPSG	25316	+proj=cass +lat_0=3.710746625 +lon_0=102.434617275 +x_0=0 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	25832	+proj=utm +zone=32 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	26194	+proj=lcc +lat_1=26.1 +lat_0=26.1 +lon_0=-5.4 +k_0=0.999616304 +x_0=1200000 +y_0=400000 +ellps=clrk80ign +units=m +no_defs +type=crs
+EPSG	26711	+proj=utm +zone=11 +datum=NAD27 +units=m +no_defs +type=crs
+EPSG	26737	+proj=tmerc +lat_0=54 +lon_0=-162 +k=0.9999 +x_0=213360.426720853 +y_0=0 +datum=NAD27 +units=us-ft +no_defs +type=crs
+EPSG	26758	+proj=tmerc +lat_0=24.3333333333333 +lon_0=-81 +k=0.999941177 +x_0=152400.30480061 +y_0=0 +datum=NAD27 +units=us-ft +no_defs +type=crs
+EPSG	26783	+proj=tmerc +lat_0=43.8333333333333 +lon_0=-68.5 +k=0.9999 +x_0=152400.30480061 +y_0=0 +datum=NAD27 +units=us-ft +no_defs +type=crs
+EPSG	26853	+proj=lcc +lat_0=38.5 +lon_0=-79.5 +lat_1=40.25 +lat_2=39 +x_0=600000 +y_0=0 +datum=NAD83 +units=us-ft +no_defs +type=crs
+EPSG	26893	+proj=tmerc +lat_0=0 +lon_0=-84 +k=0.9999 +x_0=304800 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	26914	+proj=utm +zone=14 +datum=NAD83 +units=m +no_defs +type=crs
 EPSG	26917	+proj=utm +zone=17 +datum=NAD83 +units=m +no_defs +type=crs
-EPSG	26937	+proj=tmerc +lat_0=54 +lon_0=-162 +k=0.9999 +x_0=500000 +y_0=0 +datum=NAD83 +units=m +no_defs +type=crs
-EPSG	26958	+proj=tmerc +lat_0=24.3333333333333 +lon_0=-81 +k=0.999941177 +x_0=200000 +y_0=0 +datum=NAD83 +units=m +no_defs +type=crs
-EPSG	26978	+proj=lcc +lat_0=36.6666666666667 +lon_0=-98.5 +lat_1=38.5666666666667 +lat_2=37.2666666666667 +x_0=400000 +y_0=400000 +datum=NAD83 +units=m +no_defs +type=crs
-EPSG	27039	+proj=utm +zone=39 +a=6378249.145 +rf=293.465 +units=m +no_defs +type=crs
-EPSG	27221	+proj=tmerc +lat_0=-42.8863223611111 +lon_0=170.9799935 +k=1 +x_0=300000 +y_0=700000 +ellps=intl +units=m +no_defs +type=crs
-EPSG	27394	+proj=tmerc +lat_0=58 +lon_0=2.5 +k=1 +x_0=0 +y_0=0 +a=6377492.018 +rf=299.1528128 +pm=oslo +units=m +no_defs +type=crs
+EPSG	26939	+proj=tmerc +lat_0=54 +lon_0=-170 +k=0.9999 +x_0=500000 +y_0=0 +datum=NAD83 +units=m +no_defs +type=crs
+EPSG	26960	+proj=lcc +lat_0=29 +lon_0=-84.5 +lat_1=30.75 +lat_2=29.5833333333333 +x_0=600000 +y_0=0 +datum=NAD83 +units=m +no_defs +type=crs
+EPSG	26981	+proj=lcc +lat_0=30.5 +lon_0=-92.5 +lat_1=32.6666666666667 +lat_2=31.1666666666667 +x_0=1000000 +y_0=0 +datum=NAD83 +units=m +no_defs +type=crs
+EPSG	27120	+proj=utm +zone=20 +ellps=intl +units=m +no_defs +type=crs
+EPSG	27223	+proj=tmerc +lat_0=-43.9778028888889 +lon_0=168.606267 +k=1 +x_0=300000 +y_0=700000 +ellps=intl +units=m +no_defs +type=crs
+EPSG	27396	+proj=tmerc +lat_0=58 +lon_0=10.1666666666667 +k=1 +x_0=0 +y_0=0 +a=6377492.018 +rf=299.1528128 +pm=oslo +units=m +no_defs +type=crs
 EPSG	27700	+proj=tmerc +lat_0=49 +lon_0=-2 +k=0.9996012717 +x_0=400000 +y_0=-100000 +ellps=airy +units=m +no_defs +type=crs
-EPSG	27704	+proj=aeqd +lat_0=53 +lon_0=24 +x_0=5837287.82 +y_0=2121415.696 +datum=WGS84 +units=m +no_defs +type=crs
-EPSG	28405	+proj=tmerc +lat_0=0 +lon_0=27 +k=1 +x_0=5500000 +y_0=0 +ellps=krass +units=m +no_defs +type=crs
-EPSG	28425	+proj=tmerc +lat_0=0 +lon_0=147 +k=1 +x_0=25500000 +y_0=0 +ellps=krass +units=m +no_defs +type=crs
-EPSG	29190	+proj=utm +zone=20 +south +ellps=aust_SA +units=m +no_defs +type=crs
-EPSG	29739	+proj=utm +zone=39 +south +ellps=intl +units=m +no_defs +type=crs
-EPSG	30171	+proj=tmerc +lat_0=44 +lon_0=140.25 +k=0.9999 +x_0=0 +y_0=0 +ellps=bessel +units=m +no_defs +type=crs
-EPSG	30791	+proj=lcc +lat_1=36 +lat_0=36 +lon_0=2.7 +k_0=0.999625544 +x_0=500135 +y_0=300090 +a=6378249.145 +rf=293.465 +units=m +no_defs +type=crs
-EPSG	31285	+proj=tmerc +lat_0=0 +lon_0=13.3333333333333 +k=1 +x_0=450000 +y_0=0 +ellps=bessel +units=m +no_defs +type=crs
-EPSG	31967	+proj=utm +zone=13 +ellps=GRS80 +units=m +no_defs +type=crs
-EPSG	31987	+proj=utm +zone=18 +ellps=GRS80 +units=m +no_defs +type=crs
-EPSG	32008	+proj=tmerc +lat_0=34.75 +lon_0=-116.666666666667 +k=0.9999 +x_0=152400.30480061 +y_0=0 +datum=NAD27 +units=us-ft +no_defs +type=crs
-EPSG	32030	+proj=tmerc +lat_0=41.0833333333333 +lon_0=-71.5 +k=0.9999938 +x_0=152400.30480061 +y_0=0 +datum=NAD27 +units=us-ft +no_defs +type=crs
-EPSG	32052	+proj=lcc +lat_0=45.1666666666667 +lon_0=-90 +lat_1=45.5666666666667 +lat_2=46.7666666666667 +x_0=609601.219202438 +y_0=0 +datum=NAD27 +units=us-ft +no_defs +type=crs
-EPSG	32104	+proj=lcc +lat_0=39.8333333333333 +lon_0=-100 +lat_1=43 +lat_2=40 +x_0=500000 +y_0=0 +datum=NAD83 +units=m +no_defs +type=crs
-EPSG	32126	+proj=lcc +lat_0=43.6666666666667 +lon_0=-120.5 +lat_1=46 +lat_2=44.3333333333333 +x_0=2500000 +y_0=0 +datum=NAD83 +units=m +no_defs +type=crs
-EPSG	32148	+proj=lcc +lat_0=47 +lon_0=-120.833333333333 +lat_1=48.7333333333333 +lat_2=47.5 +x_0=500000 +y_0=0 +datum=NAD83 +units=m +no_defs +type=crs
-EPSG	32184	+proj=tmerc +lat_0=0 +lon_0=-61.5 +k=0.9999 +x_0=304800 +y_0=0 +datum=NAD83 +units=m +no_defs +type=crs
-EPSG	32205	+proj=utm +zone=5 +ellps=WGS72 +units=m +no_defs +type=crs
-EPSG	32225	+proj=utm +zone=25 +ellps=WGS72 +units=m +no_defs +type=crs
-EPSG	32245	+proj=utm +zone=45 +ellps=WGS72 +units=m +no_defs +type=crs
-EPSG	32305	+proj=utm +zone=5 +south +ellps=WGS72 +units=m +no_defs +type=crs
-EPSG	32325	+proj=utm +zone=25 +south +ellps=WGS72 +units=m +no_defs +type=crs
-EPSG	32345	+proj=utm +zone=45 +south +ellps=WGS72 +units=m +no_defs +type=crs
-EPSG	32405	+proj=utm +zone=5 +ellps=WGS72 +units=m +no_defs +type=crs
-EPSG	32425	+proj=utm +zone=25 +ellps=WGS72 +units=m +no_defs +type=crs
-EPSG	32445	+proj=utm +zone=45 +ellps=WGS72 +units=m +no_defs +type=crs
-EPSG	32505	+proj=utm +zone=5 +south +ellps=WGS72 +units=m +no_defs +type=crs
-EPSG	32525	+proj=utm +zone=25 +south +ellps=WGS72 +units=m +no_defs +type=crs
-EPSG	32545	+proj=utm +zone=45 +south +ellps=WGS72 +units=m +no_defs +type=crs
-EPSG	32604	+proj=utm +zone=4 +datum=WGS84 +units=m +no_defs +type=crs
-EPSG	32624	+proj=utm +zone=24 +datum=WGS84 +units=m +no_defs +type=crs
+EPSG	27706	+proj=aeqd +lat_0=-19.5 +lon_0=131.5 +x_0=6988408.536 +y_0=7654884.537 +datum=WGS84 +units=m +no_defs +type=crs
+EPSG	28407	+proj=tmerc +lat_0=0 +lon_0=39 +k=1 +x_0=7500000 +y_0=0 +ellps=krass +units=m +no_defs +type=crs
+EPSG	28427	+proj=tmerc +lat_0=0 +lon_0=159 +k=1 +x_0=27500000 +y_0=0 +ellps=krass +units=m +no_defs +type=crs
+EPSG	29192	+proj=utm +zone=22 +south +ellps=aust_SA +units=m +no_defs +type=crs
+EPSG	29850	+proj=utm +zone=50 +ellps=evrstSS +units=m +no_defs +type=crs
+EPSG	30173	+proj=tmerc +lat_0=44 +lon_0=144.25 +k=0.9999 +x_0=0 +y_0=0 +ellps=bessel +units=m +no_defs +type=crs
+EPSG	31028	+proj=utm +zone=28 +ellps=clrk80ign +units=m +no_defs +type=crs
+EPSG	31287	+proj=lcc +lat_0=47.5 +lon_0=13.3333333333333 +lat_1=49 +lat_2=46 +x_0=400000 +y_0=400000 +ellps=bessel +units=m +no_defs +type=crs
+EPSG	31969	+proj=utm +zone=15 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	31989	+proj=utm +zone=20 +ellps=GRS80 +units=m +no_defs +type=crs
+EPSG	32010	+proj=tmerc +lat_0=42.5 +lon_0=-71.6666666666667 +k=0.999966667 +x_0=152400.30480061 +y_0=0 +datum=NAD27 +units=us-ft +no_defs +type=crs
+EPSG	32033	+proj=lcc +lat_0=31.8333333333333 +lon_0=-81 +lat_1=32.3333333333333 +lat_2=33.6666666666667 +x_0=609601.219202438 +y_0=0 +datum=NAD27 +units=us-ft +no_defs +type=crs
+EPSG	32054	+proj=lcc +lat_0=42 +lon_0=-90 +lat_1=42.7333333333333 +lat_2=44.0666666666667 +x_0=609601.219202438 +y_0=0 +datum=NAD27 +units=us-ft +no_defs +type=crs
+EPSG	32108	+proj=tmerc +lat_0=34.75 +lon_0=-116.666666666667 +k=0.9999 +x_0=500000 +y_0=6000000 +datum=NAD83 +units=m +no_defs +type=crs
+EPSG	32128	+proj=lcc +lat_0=40.1666666666667 +lon_0=-77.75 +lat_1=41.95 +lat_2=40.8833333333333 +x_0=600000 +y_0=0 +datum=NAD83 +units=m +no_defs +type=crs
+EPSG	32150	+proj=lcc +lat_0=38.5 +lon_0=-79.5 +lat_1=40.25 +lat_2=39 +x_0=600000 +y_0=0 +datum=NAD83 +units=m +no_defs +type=crs
+EPSG	32186	+proj=tmerc +lat_0=0 +lon_0=-67.5 +k=0.9999 +x_0=304800 +y_0=0 +datum=NAD83 +units=m +no_defs +type=crs
+EPSG	32207	+proj=utm +zone=7 +ellps=WGS72 +units=m +no_defs +type=crs
+EPSG	32227	+proj=utm +zone=27 +ellps=WGS72 +units=m +no_defs +type=crs
+EPSG	32247	+proj=utm +zone=47 +ellps=WGS72 +units=m +no_defs +type=crs
+EPSG	32307	+proj=utm +zone=7 +south +ellps=WGS72 +units=m +no_defs +type=crs
+EPSG	32327	+proj=utm +zone=27 +south +ellps=WGS72 +units=m +no_defs +type=crs
+EPSG	32347	+proj=utm +zone=47 +south +ellps=WGS72 +units=m +no_defs +type=crs
+EPSG	32407	+proj=utm +zone=7 +ellps=WGS72 +units=m +no_defs +type=crs
+EPSG	32427	+proj=utm +zone=27 +ellps=WGS72 +units=m +no_defs +type=crs
+EPSG	32447	+proj=utm +zone=47 +ellps=WGS72 +units=m +no_defs +type=crs
+EPSG	32507	+proj=utm +zone=7 +south +ellps=WGS72 +units=m +no_defs +type=crs
+EPSG	32527	+proj=utm +zone=27 +south +ellps=WGS72 +units=m +no_defs +type=crs
+EPSG	32547	+proj=utm +zone=47 +south +ellps=WGS72 +units=m +no_defs +type=crs
+EPSG	32606	+proj=utm +zone=6 +datum=WGS84 +units=m +no_defs +type=crs
+EPSG	32626	+proj=utm +zone=26 +datum=WGS84 +units=m +no_defs +type=crs
 EPSG	32632	+proj=utm +zone=32 +datum=WGS84 +units=m +no_defs +type=crs
-EPSG	32644	+proj=utm +zone=44 +datum=WGS84 +units=m +no_defs +type=crs
-EPSG	32666	+proj=tmerc +lat_0=0 +lon_0=-87 +k=0.9996 +x_0=500000.001016002 +y_0=0 +datum=WGS84 +units=us-ft +no_defs +type=crs
-EPSG	32718	+proj=utm +zone=18 +south +datum=WGS84 +units=m +no_defs +type=crs
-EPSG	32738	+proj=utm +zone=38 +south +datum=WGS84 +units=m +no_defs +type=crs
-EPSG	32758	+proj=utm +zone=58 +south +datum=WGS84 +units=m +no_defs +type=crs
+EPSG	32646	+proj=utm +zone=46 +datum=WGS84 +units=m +no_defs +type=crs
+EPSG	32700	+proj=tmerczoned +lat_0=0 +lon_0=-180 +width=6 +k_0=0.9996 +x_0=500000 +y_0=10000000 +datum=WGS84 +units=m +no_defs +type=crs
+EPSG	32720	+proj=utm +zone=20 +south +datum=WGS84 +units=m +no_defs +type=crs
+EPSG	32740	+proj=utm +zone=40 +south +datum=WGS84 +units=m +no_defs +type=crs
+EPSG	32760	+proj=utm +zone=60 +south +datum=WGS84 +units=m +no_defs +type=crs
 ESRI	26788	+proj=lcc +lat_0=44.7833333333333 +lon_0=-87 +lat_1=45.4833333333333 +lat_2=47.0833333333333 +x_0=609601.219202438 +y_0=0 +datum=NAD27 +units=us-ft +no_defs +type=crs
 ESRI	37240	+proj=longlat +a=6378249.145 +rf=293.465 +no_defs +type=crs
 ESRI	53012	+proj=eck4 +lon_0=0 +x_0=0 +y_0=0 +R=6371000 +units=m +no_defs +type=crs

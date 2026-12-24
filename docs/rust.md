@@ -451,14 +451,22 @@ rasters; `vector_filter` (with the `sql` parser), `rasterize` and `polygonize`; 
 options struct mirroring the command-line options.
 
 Other modules follow the matching sections of the [CLI reference](cli.md): `ops::{blend,
-compare, contour, coverage, coverage_clean, coverage_simplify, edit, fill_nodata, layer_algebra,
-lineref, overview, palette, pansharpen, pipeline, pixel_info, raster_retile, raster_tile, render,
-rpftoc, tile_index, topology, update, vector_clip, vector_geom, vector_grid, viewshed, xyz, zonal}`
+compare, contour, coverage, coverage_clean, coverage_simplify, edit, fill_nodata, interpolate_na,
+layer_algebra, lineref, overview, palette, pansharpen, pipeline, pixel_info, raster_clip,
+raster_retile, raster_tile, render, rpftoc, tile_index, topology, update, vector_clip, vector_geom,
+vector_grid, viewshed, xyz, zonal}`
 and the top-level `dataset_files`, `gpkg_maintenance`, `parquet_metadata`, `inspection`, `catalog`
 and `check`. `ops::render::{render_raster, render_vector}` draws a `LazyRaster` or vector
 `Layer`s into an RGBA `Image` (`width`, `height`, `rgba`, and `Image::to_png()` for PNG bytes)
 from `RenderOptions` (`width`, `height`, `max_size`, `bands`, `colormap`, `stretch`, `attribute`),
 reading a `LazyRaster` from the coarsest fitting overview.
+
+`ops::raster_clip::{clip, clip_lazy}` clip a north-up raster as `gdal raster clip` does, from
+`RasterClipOptions` (a `ClipExtent` that is a bbox with its CRS or a `vector_clip::ClipRegion`,
+`only_bbox`, `allow_outside`, `add_alpha`). `clip_lazy` reads only the window the clip needs from a
+`LazyRaster` and returns the result with the source's dataset mask for a rectangle clip. These
+need the `vector-ops` feature; `bbox_window` and `vector_bbox_window`, which give the window of a
+bbox or of a vector layer's areal features, do not.
 
 `ops::neighbors::{neighbors, neighbors_to_path}` computes focal statistics (`gdal raster
 neighbors`) from `NeighborsOptions` (kernels, `NeighborMethod`s, size, band, output type and
@@ -491,7 +499,9 @@ elevations, or with `polygons` the multipolygons between consecutive levels with
 lower/upper levels, as `gdal_contour -p`. `ops::contour::contour_lazy` takes a `LazyRaster`
 instead and reads the band a strip of rows at a time, giving the same output without holding the
 raster (a raster in memory, or a source whose windows differ from its whole read, such as a VRT of
-resampled sources, is contoured whole). `terrio::open_raster_lazy_or_whole` opens a path as the
+resampled sources, is contoured whole). `ops::contour::contour_to_path` writes the contours to a
+file as they are finished, without holding the layer either (formats that cannot be written in
+chunks are written whole). `terrio::open_raster_lazy_or_whole` opens a path as the
 CLI does: lazily, or whole when the lazy reader refuses it or the path is a `GDAL:` path
 (`OpenedRaster::into_lazy` gives a `LazyRaster` either way).
 `ops::zonal::zonal_stats` accepts a polygon layer, `ZonalSource`s (a `ZonalRaster` and its

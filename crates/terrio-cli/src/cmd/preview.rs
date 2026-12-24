@@ -153,19 +153,7 @@ fn create(path: &str, png: &[u8]) -> Result<()> {
 
 /// Writes beside `path` and renames over it, so a failed write leaves any earlier file as it was.
 fn replace(path: &str, png: &[u8]) -> Result<()> {
-    let target = std::path::Path::new(path);
-    let name = target.file_name().ok_or_else(|| Error::InvalidArgument(format!("{path}: not a file name")))?;
-    // WASI has no process ids (`std::process::id` panics there); one program runs at a time.
-    #[cfg(target_os = "wasi")]
-    let pid = 0;
-    #[cfg(not(target_os = "wasi"))]
-    let pid = std::process::id();
-    let temporary = target.with_file_name(format!(".{}.{pid}.tmp", name.to_string_lossy()));
-    create(&temporary.to_string_lossy(), png)?;
-    std::fs::rename(&temporary, target).inspect_err(|_| {
-        let _ = std::fs::remove_file(&temporary);
-    })?;
-    Ok(())
+    terrio::vsi::write(path, png)
 }
 
 fn write_stdout(bytes: &[u8]) -> Result<()> {

@@ -309,8 +309,8 @@ fn zonal_stats(
 ///     height: The height of the grid, in pixels.
 ///     transform: The grid's geotransform, in GDAL's order.
 ///     crs: The grid's CRS; may be omitted only if the zones have none.
-///     stats: Statistics (default: count, min, max, mean, sum, stddev); weighted ones are not
-///         supported (use `zonal_stats`).
+///     stats: Statistics (default: count, min, max, mean, sum, stddev); weighted ones take
+///         each window's weights in `ZonalStream.add`.
 ///     all_touched: Include every pixel touched by a zone, not only those with centres inside.
 ///     fractional: Weight pixels by the fraction of them a zone covers.
 ///     layer: The layer of `zones` to use.
@@ -434,21 +434,39 @@ impl PyZonalStream {
     /// bool array of shape `(height, width)`, of any strides. Windows must come in order. A wrong
     /// window, shape or dtype raises `InvalidArgumentError` and leaves the stream unchanged; an
     /// internal error (`InternalError`) may leave the window half added, so it ends the stream.
-    fn add(&self, py: Python<'_>, window: usize, array: &Bound<'_, numpy::PyUntypedArray>) -> PyResult<()> {
+    ///
+    /// Weighted statistics need `weights`, an array of the same shape: as a weighting raster's
+    /// pixels, a weight equal to `weight_nodata` or not finite makes the zone's weighted
+    /// statistics NaN, and a negative one raises `InvalidArgumentError` and ends the stream.
+    #[pyo3(signature = (window, array, weights=None, weight_nodata=None))]
+    fn add(
+        &self,
+        py: Python<'_>,
+        window: usize,
+        array: &Bound<'_, numpy::PyUntypedArray>,
+        weights: Option<&Bound<'_, numpy::PyUntypedArray>>,
+        weight_nodata: Option<f64>,
+    ) -> PyResult<()> {
         let mut guard = self.lock()?;
         let stream = guard.as_mut().ok_or_else(|| crate::invalid("the stream is finished"))?;
         // The shape of the window expected next; the stream reports a window out of order.
         if window == stream.next_window()
             && let Some(&terrio::Window { width: w, height: h, .. }) = self.reducer.windows().get(window)
         {
-            let shape = array.shape();
-            if shape != [h, w] {
-                let got = shape.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ");
-                return Err(crate::invalid(format!("window {window}: expected (h, w) = ({h}, {w}), got an array of shape ({got})")));
+            for (what, a) in std::iter::once(("an array", array)).chain(weights.map(|a| ("weights", a))) {
+                let shape = a.shape();
+                if shape != [h, w] {
+                    let got = shape.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ");
+                    return Err(crate::invalid(format!("window {window}: expected (h, w) = ({h}, {w}), got {what} of shape ({got})")));
+                }
             }
         }
         let data = crate::raster::from_numpy(array)?;
-        let result = py.detach_result(|| stream.add(window, &data));
+        let weights = weights.map(crate::raster::from_numpy).transpose()?;
+        let result = py.detach_result(|| match &weights {
+            Some(weights) => stream.add_weighted(window, &data, weights, weight_nodata),
+            None => stream.add(window, &data),
+        });
         // `add` checks its arguments before adding a pixel; any other error (a panic) may leave
         // part of the window added, so the stream is dropped.
         if let Err(e) = &result

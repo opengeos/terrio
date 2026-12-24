@@ -634,7 +634,7 @@ pub fn proximity(ds: &RasterDataset, o: &ProximityOptions) -> Result<RasterDatas
         }
     };
     if ds.affine.is_none() && ds.raster.cell_size_x > 0.0 && ds.raster.cell_size_y > 0.0 {
-        build_raster(Grid::of(&ds.raster), vec![out], o.output_type, None, &ds.crs(), |v, _| v)
+        Ok(build_raster(Grid::of(&ds.raster), vec![out], o.output_type, None, &ds.crs(), |v, _| v)?.unreferenced_as(ds))
     } else {
         let data = super::bands_data(&[out], w * h, o.output_type, |v, _| v);
         let mut derived = super::derived(ds, data, 1)?;

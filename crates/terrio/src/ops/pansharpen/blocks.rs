@@ -106,6 +106,15 @@ pub(crate) fn aligned_bands(
     crate::ops::build_raster_data(grid, values, bands, layout.nodata, &header.crs())
 }
 
+/// The columns of a raster from `left` on, as many as `grid` has.
+fn part(src: &RasterDataset, grid: Grid, left: usize, nodata: Option<f64>) -> Result<RasterDataset> {
+    let mut values = allocate(src.raster.data_type, grid.width * grid.height)?;
+    for y in 0..grid.height {
+        copy_samples(&mut values, y * grid.width, &src.raster.data, y * src.raster.cols + left, grid.width);
+    }
+    crate::ops::build_raster_data(grid, values, 1, nodata, &src.crs())
+}
+
 #[derive(Clone, Copy)]
 struct Sampling {
     x: f64,
@@ -203,37 +212,63 @@ pub(crate) fn request(
     operation.output_bands = bands.iter().map(|b| plan.output[*b - 1]).collect();
     operation.output_type = Some(plan.output_type);
     operation.nodata = plan.nodata.map_or(PansharpenNodata::None, PansharpenNodata::Value);
+    let radius = options.resampling.radius().max(1) as f64;
+    // The source pixels that `count` pixels from `from` need along an axis, with a margin.
+    let span = |start: f64, ratio: f64, from: usize, count: usize, size: usize, last: usize| {
+        let (start, pad) = (start + from as f64 * ratio, (radius * ratio.max(1.0)).ceil() + 2.0);
+        let first = (start.floor() - pad).max(0.0).min(size as f64) as usize;
+        let end = ((start + count as f64 * ratio).ceil() + pad).max(0.0).min(last as f64) as usize;
+        if end <= first { Err(bad("pansharpen block has no spectral coverage")) } else { Ok(first..end) }
+    };
     for y in (0..window.height).step_by(BLOCK) {
-        for x in (0..window.width).step_by(BLOCK) {
-            let width = BLOCK.min(window.width - x);
-            let height = BLOCK.min(window.height - y);
-            let pan = read(0, &plan.pan, Window::new(window.x + x, window.y + y, width, height))?;
+        let height = BLOCK.min(window.height - y);
+        let blocks = (0..window.width).step_by(BLOCK).map(|x| (x, BLOCK.min(window.width - x))).collect::<Vec<_>>();
+        // The sources are read once for the whole row of blocks: blocks next to each other need the
+        // same tiles of a file.
+        let pan = read(0, &plan.pan, Window::new(window.x, window.y + y, window.width, height))?;
+        let mut rows = Vec::with_capacity(samples.len());
+        for (i, (sampling, layout)) in samples.iter().zip(&plan.spectral).enumerate() {
+            let spans = blocks
+                .iter()
+                .map(|(x, width)| span(sampling.x, sampling.rx, *x, *width, layout.grid.width, sampling.right))
+                .collect::<Result<Vec<_>>>()?;
+            let across = span(sampling.y, sampling.ry, y, height, layout.grid.height, sampling.bottom)?;
+            let (left, right) = (spans.iter().map(|s| s.start).min().unwrap_or(0), spans.iter().map(|s| s.end).max().unwrap_or(0));
+            let area = Window::new(left, across.start, right - left, across.len());
+            let mut src = read(i + 1, layout, area)?;
+            let mask = if !sampling.extracted
+                && !sampling.copied
+                && !layout.adjusted
+                && !nodata_wrapper
+                && options.resampling != crate::ops::Resampling::Nearest
+            {
+                read_mask(i + 1, layout, area)?
+            } else {
+                None
+            };
+            // RasterIO fills GDAL's MEM buffer in the pan working type
+            // before resampling, including rounding/clipping mixed inputs.
+            if sampling.extracted && src.raster.data_type != plan.work {
+                let count = src.raster.data.len();
+                let mut converted = allocate(plan.work, count)?;
+                for i in 0..count {
+                    converted.set_f64(i, super::convert_value(src.raster.data.get_f64(i), plan.work));
+                }
+                src.raster.data = converted;
+                src.raster.data_type = plan.work;
+            }
+            rows.push((src, mask, area, spans));
+        }
+        let sharpened = crate::par::map_range_coarse(blocks.len(), |k| {
+            let (x, width) = blocks[k];
+            let pan = part(&pan, window_grid(plan.pan.grid, Window::new(window.x + x, window.y + y, width, height)), x, plan.pan.nodata)?;
             let mut spectral = Vec::with_capacity(samples.len());
             let mut reads = Vec::with_capacity(samples.len());
-            for (i, (sampling, layout)) in samples.iter().zip(&plan.spectral).enumerate() {
+            for ((sampling, layout), (src, mask, area, spans)) in samples.iter().zip(&plan.spectral).zip(&rows) {
+                let (left, top) = (spans[k].start, area.y);
+                let grid = window_grid(layout.grid, Window::new(left, top, spans[k].len(), area.height));
+                let mut src = part(src, grid, left - area.x, layout.nodata)?;
                 let (sx, sy) = (sampling.x + x as f64 * sampling.rx, sampling.y + y as f64 * sampling.ry);
-                let radius = options.resampling.radius().max(1) as f64;
-                let padx = (radius * sampling.rx.max(1.0)).ceil() + 2.0;
-                let pady = (radius * sampling.ry.max(1.0)).ceil() + 2.0;
-                let left = (sx.floor() - padx).max(0.0).min(layout.grid.width as f64) as usize;
-                let top = (sy.floor() - pady).max(0.0).min(layout.grid.height as f64) as usize;
-                let right = ((sx + width as f64 * sampling.rx).ceil() + padx).max(0.0).min(sampling.right as f64) as usize;
-                let bottom = ((sy + height as f64 * sampling.ry).ceil() + pady).max(0.0).min(sampling.bottom as f64) as usize;
-                if right <= left || bottom <= top {
-                    return Err(bad("pansharpen block has no spectral coverage"));
-                }
-                let area = Window::new(left, top, right - left, bottom - top);
-                let mut src = read(i + 1, layout, area)?;
-                let mask = if !sampling.extracted
-                    && !sampling.copied
-                    && !layout.adjusted
-                    && !nodata_wrapper
-                    && options.resampling != crate::ops::Resampling::Nearest
-                {
-                    read_mask(i + 1, layout, area)?
-                } else {
-                    None
-                };
                 let mut origin = sampling.origin;
                 origin[0] += x as f64;
                 origin[1] += y as f64;
@@ -241,22 +276,13 @@ pub(crate) fn request(
                 origin[3] += top as f64;
                 reads.push(super::SpectralRead {
                     rect: [sx - left as f64, sy - top as f64, width as f64 * sampling.rx, height as f64 * sampling.ry],
-                    mask,
+                    mask: mask
+                        .as_ref()
+                        .map(|mask| mask.chunks_exact(area.width).flat_map(|row| &row[left - area.x..][..grid.width]).copied().collect()),
                     copied: sampling.copied,
                     origin,
                 });
                 if sampling.extracted {
-                    // RasterIO fills GDAL's MEM buffer in the pan working type
-                    // before resampling, including rounding/clipping mixed inputs.
-                    if src.raster.data_type != plan.work {
-                        let count = src.raster.data.len();
-                        let mut converted = allocate(plan.work, count)?;
-                        for i in 0..count {
-                            converted.set_f64(i, super::convert_value(src.raster.data.get_f64(i), plan.work));
-                        }
-                        src.raster.data = converted;
-                        src.raster.data_type = plan.work;
-                    }
                     // GDAL's temporary MEM upsampling bands receive only the
                     // operation's common nodata; original per-source nodata is dropped.
                     src.band_nodata = vec![plan.nodata];
@@ -266,15 +292,14 @@ pub(crate) fn request(
                 spectral.push(src);
             }
             let refs = spectral.iter().map(|dataset| SpectralBand { dataset, band: 1 }).collect::<Vec<_>>();
-            let block = process_aligned(&pan, &refs, &operation, &reads)?;
-            let raw = &block.raster.data;
+            process_aligned(&pan, &refs, &operation, &reads)
+        });
+        for ((x, width), block) in blocks.into_iter().zip(sharpened) {
+            let block = block?;
             for band in 0..bands.len() {
                 for row in 0..height {
-                    for col in 0..width {
-                        let source = band * width * height + row * width + col;
-                        let target = band * window.width * window.height + (y + row) * window.width + x + col;
-                        output.set_f64(target, raw.get_f64(source));
-                    }
+                    let target = (band * window.height + y + row) * window.width + x;
+                    copy_samples(&mut output, target, &block.raster.data, (band * height + row) * width, width);
                 }
             }
         }

@@ -30,9 +30,10 @@ layers of a GPX file, the shapefiles of a directory or a zip archive...) is read
 time: `list_layers` lists them, `layer=` names one (in any case) or numbers it from 0, and
 without `layer` the first is read, with a warning naming the others.
 
-Not provided (they raise `NotImplementedError`): `where`, `sql`, `fids`, dataset open options,
+Not provided (they raise `NotImplementedError`): `sql`, `fids`, dataset open options,
 writing any driver but GeoJSON, `encoding` on `write_dataframe`, `read_arrow` and `open_arrow`,
-and `force_2d` and `mask` of `read_arrow` and `open_arrow` (`read_dataframe` takes both, and
+and `where`, `force_2d` and `mask` of `read_arrow` and `open_arrow` (`read_dataframe` takes all
+three, `where` as an OGR SQL expression, and
 `read_dataframe` and `read_info` accept `encoding` to override the declared Shapefile encoding,
 as does the `SHAPE_ENCODING` configuration option).
 
@@ -198,7 +199,8 @@ def read_dataframe(
     """Reads a GeoJSON or ESRI Shapefile dataset into a GeoDataFrame, as pyogrio does.
 
     Takes pyogrio's arguments; `bbox` and `mask` keep the features whose geometry intersects
-    them. Returns a DataFrame when `read_geometry` is false.
+    them, and `where` those an OGR SQL expression matches, before `skip_features` and
+    `max_features` apply. Returns a DataFrame when `read_geometry` is false.
 
     Shapefile paging counts live features and skips deleted DBF slots. This intentionally
     differs from pyogrio/GDAL fast seeking, which can count physical slots including deletions.
@@ -207,7 +209,9 @@ def read_dataframe(
     import pandas as pd  # type: ignore[import-untyped, import-not-found, unused-ignore]
     import shapely  # type: ignore[import-untyped, import-not-found, unused-ignore]
 
-    _unsupported(where=where, fids=fids, sql=sql, sql_dialect=sql_dialect, **kwargs)
+    _unsupported(fids=fids, sql=sql, sql_dialect=sql_dialect, **kwargs)
+    if where == "":
+        where = None  # pyogrio reads an empty expression as no filter
     if bbox is not None and mask is not None:
         raise ValueError("cannot set both 'bbox' and 'mask'")
     if hasattr(path_or_buffer, "__fspath__") and not hasattr(path_or_buffer, "read"):
@@ -215,6 +219,7 @@ def read_dataframe(
     if (
         use_arrow
         and encoding is None
+        and where is None
         and _is_geoparquet(path_or_buffer)
         and mask is None
         and not fid_as_index
@@ -241,6 +246,7 @@ def read_dataframe(
             max_features=None if spatial else max_features,
             return_fids=fid_as_index,
             encoding=encoding,
+            where=where,
         )
     if spatial:
         # GDAL filters before skipping and limiting: so does this.
@@ -576,17 +582,13 @@ def read_info(
     force_total_bounds=False,
     **kwargs,
 ):
-    """A dataset's metadata, as pyogrio's `read_info` returns it (from a full read)."""
+    """A dataset's metadata, as pyogrio's `read_info` returns it.
+
+    The whole layer is read, but its geometries are only summarized (type and bounds).
+    """
     _unsupported(**kwargs)
     with _scope():
-        meta, _, geometry, field_data = _read(
-            path_or_buffer, layer=layer, read_geometry=True, encoding=encoding
-        )
-    import shapely
-
-    present = _present(geometry)
-    geometry_type = _geometry_type(meta, present)
-    bounds = tuple(shapely.total_bounds(present)) if len(present) else None
+        meta, *_ = _read(path_or_buffer, layer=layer, encoding=encoding, summarize=True)
     return {
         "layer_name": meta["layer"],
         "crs": meta["crs"],
@@ -597,9 +599,9 @@ def read_info(
         "encoding": meta["encoding"],
         "fid_column": "",
         "geometry_name": "",
-        "geometry_type": geometry_type,
+        "geometry_type": meta["geometry_type"],
         "features": meta["feature_count"],
-        "total_bounds": bounds,
+        "total_bounds": meta["total_bounds"],
         "driver": meta["driver"],
         "capabilities": {
             "random_read": True,
@@ -611,33 +613,6 @@ def read_info(
         "layer_metadata": None,
         "dataset_metadata": None,
     }
-
-
-def _present(geometry):
-    """The geometries of a layer read, as shapely objects, without the missing ones."""
-    import shapely
-
-    if geometry is None:
-        return np.array([], dtype=object)
-    geoms = shapely.from_wkb(geometry, on_invalid="ignore")
-    return geoms[~shapely.is_missing(geoms)] if len(geoms) else geoms
-
-
-def _geometry_type(meta, present) -> str | None:
-    """`read_info`'s `geometry_type` of a layer read (`present`: its geometries)."""
-    import shapely
-
-    # GDAL's GeoJSON drivers declare the layer type from the features' geometry objects (the
-    # first position's values, a collection's first member, type names without case), which the
-    # geometries read do not always show: the declared type when there is one.
-    geometry_type = meta["geometry_type"]
-    if geometry_type is None:
-        types = {g.geom_type for g in present}
-        has_z = bool(len(present)) and bool(shapely.has_z(present).any())
-        geometry_type = types.pop() if len(types) == 1 else ("Unknown" if types else None)
-        if geometry_type is not None and has_z:
-            geometry_type += " Z"
-    return geometry_type
 
 
 def read_bounds(*args, **kwargs):
@@ -666,8 +641,8 @@ def _layer_geometry_type(source, name: str) -> str | None:
     A frame of its own, as `read` is for `read_info`, so that the read's warnings point at the
     call of `list_layers`.
     """
-    meta, _, geometry, _ = _read_source(source, name, [], True, 0, None, False)
-    return _geometry_type(meta, _present(geometry))
+    meta, *_ = _read_source(source, name, [], True, 0, None, False, summarize=True)
+    return meta["geometry_type"]
 
 
 def write_dataframe(

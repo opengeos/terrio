@@ -315,7 +315,8 @@ impl SparseFile {
 
     /// Reads `len` bytes at `offset`.
     pub fn read_exact_at(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
-        let mut out = vec![0u8; len];
+        // `len` can be a claim of a header: an allocation refused is an error, not an abort.
+        let mut out = crate::dataset::fallible::filled(len, 0u8, "a part of a file")?;
         let mut done = 0;
         while done < len {
             let n = self.read_at(offset.saturating_add(done as u64), &mut out[done..])?;
@@ -489,6 +490,15 @@ pub fn parallel_ranges(ranges: &[(u64, u64)], block_size: u64) -> Option<Vec<(u6
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A length no allocator grants, in a file that claims to be longer, is an error: it aborted
+    /// the process.
+    #[test]
+    fn a_read_too_long_to_allocate_is_an_error() {
+        let len = usize::MAX / 4;
+        let error = SparseFile::new(u64::MAX).read_exact_at(0, len).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::OutOfMemory, "{error}");
+    }
 
     #[test]
     fn parallel_pieces_preserve_ranges_and_partial_blocks() {

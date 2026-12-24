@@ -93,7 +93,7 @@ impl GeoJsonOptions {
     /// `ID_TYPE` (`AUTO`, `String` or `Integer`). Returns `false` for other names.
     pub fn set(&mut self, key: &str, value: &str) -> Result<bool> {
         match key.to_ascii_uppercase().as_str() {
-            "RFC7946" => self.rfc7946 = matches!(value.to_ascii_uppercase().as_str(), "YES" | "TRUE" | "ON" | "1"),
+            "RFC7946" => self.rfc7946 = crate::config::is_yes(value),
             "ID_FIELD" => self.id_field = (!value.is_empty()).then(|| value.to_string()),
             "ID_TYPE" => {
                 self.id_type = match value.to_ascii_uppercase().as_str() {
@@ -1974,6 +1974,24 @@ fn encode(g: &Geometry, ccw: bool) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use super::GeoJsonOptions;
+
+    #[test]
+    fn rfc7946_reads_gdal_words_untrimmed() {
+        for (word, expected) in
+            [("YES", true), ("true", true), ("On", true), ("1", true), ("NO", false), ("False", false), ("off", false), ("0", false)]
+        {
+            let mut o = GeoJsonOptions { rfc7946: !expected, ..Default::default() };
+            assert!(o.set("RFC7946", word).unwrap());
+            assert_eq!(o.rfc7946, expected, "{word}");
+        }
+        for word in ["", "y", "2", "maybe", " YES", "YES "] {
+            let mut o = GeoJsonOptions { rfc7946: true, ..Default::default() };
+            assert!(o.set("RFC7946", word).unwrap());
+            assert!(!o.rfc7946, "{word:?}");
+        }
+    }
+
     /// A file read feature by feature is the layer [`parse`] makes of its text, with the geometry
     /// type and list types it declares, or the error it gives: for feature collections of every
     /// shape of feature, and for the files that are read whole.
@@ -2158,6 +2176,48 @@ mod tests {
         .apply_to_layer(&mut layer);
         assert_eq!(SpatialRef::from_layer(&layer).epsg, Some(5800));
         assert!(matches!(GeoJsonOptions::default().crs_name(&layer), Err(Error::Unsupported(message)) if message.contains("cannot name")));
+    }
+
+    #[test]
+    fn custom_wkt2_with_nested_epsg_ids_is_not_a_writable_crs_name() {
+        // Exact WKT 2 pyproj emits for a custom Transverse Mercator CRS: its inner PARAMETER nodes
+        // carry EPSG parameter codes (8801-8807) that collide with EPSG compound CRS codes, and a
+        // custom Albers CRS carries 9822 / 8826 which collide with 2D projected CRS codes.
+        let custom_tmerc = concat!(
+            r#"PROJCRS["custom TM",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984","#,
+            r#"ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1,ID["EPSG",9001]]]],"#,
+            r#"PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]]],"#,
+            r#"CONVERSION["unknown",METHOD["Transverse Mercator",ID["EPSG",9807]],"#,
+            r#"PARAMETER["Latitude of natural origin",0,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8801]],"#,
+            r#"PARAMETER["Longitude of natural origin",-93.5,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8802]],"#,
+            r#"PARAMETER["Scale factor at natural origin",1,SCALEUNIT["unity",1],ID["EPSG",8805]],"#,
+            r#"PARAMETER["False easting",0,LENGTHUNIT["metre",1],ID["EPSG",8806]],"#,
+            r#"PARAMETER["False northing",0,LENGTHUNIT["metre",1],ID["EPSG",8807]]],"#,
+            r#"CS[Cartesian,2],AXIS["(E)",east,ORDER[1],LENGTHUNIT["metre",1]],AXIS["(N)",north,ORDER[2],LENGTHUNIT["metre",1]]]"#,
+        );
+        let custom_albers = concat!(
+            r#"PROJCRS["custom Albers",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984","#,
+            r#"ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],"#,
+            r#"PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]]],"#,
+            r#"CONVERSION["unknown",METHOD["Albers Equal Area",ID["EPSG",9822]],"#,
+            r#"PARAMETER["Latitude of false origin",37.5,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8821]],"#,
+            r#"PARAMETER["Longitude of false origin",-96.5,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8822]],"#,
+            r#"PARAMETER["Latitude of 1st standard parallel",29.5,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8823]],"#,
+            r#"PARAMETER["Latitude of 2nd standard parallel",45.5,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8824]],"#,
+            r#"PARAMETER["Easting at false origin",0,LENGTHUNIT["metre",1],ID["EPSG",8826]]],"#,
+            r#"CS[Cartesian,2],AXIS["(E)",east,ORDER[1],LENGTHUNIT["metre",1]],AXIS["(N)",north,ORDER[2],LENGTHUNIT["metre",1]]]"#,
+        );
+        for wkt in [custom_tmerc, custom_albers] {
+            let mut layer = Layer::new("points");
+            SpatialRef::parse_literal(wkt).unwrap().apply_to_layer(&mut layer);
+            assert_eq!(super::super::trusted_epsg(&layer), None, "{wkt}");
+            assert_eq!(super::super::naming_epsg(&layer), None, "{wkt}");
+            assert!(
+                matches!(GeoJsonOptions::default().crs_name(&layer), Err(Error::Unsupported(message)) if message.contains("cannot name")),
+                "{wkt}: {:?}",
+                GeoJsonOptions::default().crs_name(&layer)
+            );
+        }
     }
 
     /// Field types folded in feature order are the same whether the features are scanned whole

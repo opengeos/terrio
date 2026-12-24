@@ -93,7 +93,7 @@ impl CsvOptions {
     /// `false` for other names.
     pub fn set(&mut self, key: &str, value: &str) -> Result<bool> {
         let list = || value.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect::<Vec<_>>();
-        let yes = || matches!(value.to_ascii_uppercase().as_str(), "YES" | "TRUE" | "ON" | "1");
+        let yes = || crate::config::is_yes(value);
         match key.to_ascii_uppercase().as_str() {
             "X_POSSIBLE_NAMES" => self.x_possible_names = list(),
             "Y_POSSIBLE_NAMES" => self.y_possible_names = list(),
@@ -1125,6 +1125,23 @@ fn push_row<'a>(out: &mut String, cells: impl Iterator<Item = &'a str>, sep: cha
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boolean_options_read_gdal_words_untrimmed() {
+        for (word, expected) in
+            [("YES", true), ("true", true), ("On", true), ("1", true), ("NO", false), ("False", false), ("off", false), ("0", false)]
+        {
+            let mut o = CsvOptions { autodetect_type: !expected, keep_geom_columns: !expected, ..Default::default() };
+            assert!(o.set("AUTODETECT_TYPE", word).unwrap() && o.set("KEEP_GEOM_COLUMNS", word).unwrap());
+            assert_eq!((o.autodetect_type, o.keep_geom_columns), (expected, expected), "{word}");
+        }
+        // An unknown word, an empty one or a padded one is false, not an error.
+        for word in ["", "y", "2", "maybe", " YES", "YES "] {
+            let mut o = CsvOptions { autodetect_type: true, keep_geom_columns: true, ..Default::default() };
+            assert!(o.set("AUTODETECT_TYPE", word).unwrap() && o.set("KEEP_GEOM_COLUMNS", word).unwrap());
+            assert_eq!((o.autodetect_type, o.keep_geom_columns), (false, false), "{word:?}");
+        }
+    }
 
     #[test]
     fn geometry_exports_warn_once_when_crs_is_not_stored() {

@@ -1,5 +1,4 @@
 //! Exact polygon/cell intersection areas in the raster's affine pixel space.
-//!
 //! Each row of cells is a strip `bottom <= y <= top`. By Green's theorem, the area of a polygon
 //! inside cell `left <= x <= left + 1` of that strip is `∮ (clamp(x, left, left + 1) - left - 1) dy`
 //! around its boundary clipped to the strip. Horizontal parts of the boundary add nothing, so
@@ -257,7 +256,6 @@ fn signed_area(ring: &[geo::Coord<f64>]) -> f64 {
     let Some(o) = ring.first() else { return 0.0 };
     ring.windows(2).map(|w| (w[0].x - o.x) * (w[1].y - o.y) - (w[1].x - o.x) * (w[0].y - o.y)).sum::<f64>() / 2.0
 }
-
 #[cfg(test)]
 #[path = "zonal_fractional_tests.rs"]
 pub(super) mod tests;

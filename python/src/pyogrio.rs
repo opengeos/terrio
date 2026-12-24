@@ -1,6 +1,7 @@
 //! The reading half of `terrio.pyogrio`: a vector layer as pyogrio's `read` returns it, opened
 //! through `terrio::open_vector` (and so through the driver allow-list).
 
+use crate::Detach;
 use crate::vector::value_to_py;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
@@ -14,7 +15,9 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 /// Reads one layer of a vector dataset, keeping the features `skip_features` to
 /// `skip_features + max_features`: the layer named `layer` (as `terrio.list_layers` names it), or
-/// the first.
+/// the first. With `where`, an OGR SQL expression, only the features it matches are kept, before
+/// the range is taken (as GDAL's attribute filter); an expression that does not parse or names no
+/// field of the layer is a `ValueError`, as pyogrio raises it.
 ///
 /// Returns a dict: `crs` (`"EPSG:xxxx"`, WKT or None), `crs_wkt`, `driver`, `encoding`
 /// (`"UTF-8"` or `"ISO-8859-1"` for unrecoded Shapefiles, as pyogrio reports it), `layer`,
@@ -24,8 +27,13 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 /// feature, without M values, None for no geometry; None when `read_geometry` is false), `fids`,
 /// and `geometry_type`: the layer geometry type GDAL's GeoJSON drivers declare for a GeoJSON or
 /// GeoJSONSeq layer (as pyogrio names it), None for other drivers.
+///
+/// With `summarize`, `wkb` is None, `geometry_type` is that of the features where the driver
+/// declares none (None without geometries), and `total_bounds` holds the bounds of all the
+/// geometries (None without geometries, NaNs without coordinates).
 #[pyfunction]
-#[pyo3(signature = (path, skip_features=0, max_features=None, read_geometry=true, layer=None, encoding=None))]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (path, skip_features=0, max_features=None, read_geometry=true, layer=None, encoding=None, r#where=None, summarize=false))]
 fn pyogrio_read<'py>(
     py: Python<'py>,
     path: &str,
@@ -34,10 +42,20 @@ fn pyogrio_read<'py>(
     read_geometry: bool,
     layer: Option<String>,
     encoding: Option<String>,
+    r#where: Option<String>,
+    summarize: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     // The range is read by the driver: the Shapefile driver decodes only those records. A named
-    // layer is the only one read, and the range is that layer's.
-    let mut options = VectorOpenOptions { skip_features, max_features, layers: layer.iter().cloned().collect(), ..Default::default() };
+    // layer is the only one read, and the range is that layer's. With a filter, the range is that
+    // of the matching features, so every feature is read.
+    let r#where = r#where.filter(|w| !w.is_empty());
+    let (driver_skip, driver_max) = if r#where.is_some() { (0, None) } else { (skip_features, max_features) };
+    let mut options = VectorOpenOptions {
+        skip_features: driver_skip,
+        max_features: driver_max,
+        layers: layer.iter().cloned().collect(),
+        ..Default::default()
+    };
     if let Some(enc) = encoding {
         options.set("ENCODING", &enc).map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
     }
@@ -60,9 +78,21 @@ fn pyogrio_read<'py>(
         None => Some(0),
     };
     let named = layer.map(|n| format!(" named {n}")).unwrap_or_default();
-    let Some(layer) = index.and_then(|i| ds.layers.into_iter().nth(i)) else {
+    let Some(mut layer) = index.and_then(|i| ds.layers.into_iter().nth(i)) else {
         return Err(crate::invalid(format!("'{}' has no layer{named}", terrio::vsi::redact_diagnostic_location(path))));
     };
+    if let Some(text) = &r#where {
+        let filtered = py.detach_value(|| {
+            let filter = terrio::ops::sql::Expression::parse(text).and_then(|e| e.bind(&layer.schema))?;
+            layer.features.retain(|f| filter.matches(f));
+            layer.features.drain(..skip_features.min(layer.features.len()));
+            if let Some(max) = max_features {
+                layer.features.truncate(max);
+            }
+            terrio::Result::Ok(())
+        })?;
+        filtered.map_err(|_| pyo3::exceptions::PyValueError::new_err(format!("Invalid SQL query for layer '{}': '{text}'", layer.name)))?;
+    }
     let resolved_encoding = if ds.driver == VectorDriver::Shapefile {
         encodings
             .iter()
@@ -86,7 +116,13 @@ fn pyogrio_read<'py>(
     out.set_item("layer", &layer.name)?;
     out.set_item("layers", names)?;
     out.set_item("feature_count", total)?;
-    out.set_item("geometry_type", geometry_type)?;
+    if summarize {
+        let (types, bounds) = py.detach_value(|| summary(layer.features.iter().filter_map(|f| f.geometry.as_ref())))?;
+        out.set_item("geometry_type", geometry_type.or(types))?;
+        out.set_item("total_bounds", bounds)?;
+    } else {
+        out.set_item("geometry_type", geometry_type)?;
+    }
     let fields: Vec<(String, &str, usize, usize)> =
         layer.schema.fields().iter().map(|f| (f.name.clone(), f.field_type.as_str(), f.width, f.precision)).collect();
     out.set_item("fields", fields)?;
@@ -97,7 +133,7 @@ fn pyogrio_read<'py>(
         columns.append(PyList::new(py, values)?)?;
     }
     out.set_item("columns", columns)?;
-    if read_geometry {
+    if read_geometry && !summarize {
         let wkb: Vec<Bound<'py, PyAny>> = layer
             .features
             .iter()
@@ -117,6 +153,43 @@ fn pyogrio_read<'py>(
     // OGR FIDs are signed: a GeoPackage rowid of -1 is -1, not u64::MAX.
     out.set_item("fids", layer.features.iter().map(terrio::signed_fid).collect::<Vec<i64>>())?;
     Ok(out)
+}
+
+/// `(min_x, min_y, max_x, max_y)`.
+type Bounds = (f64, f64, f64, f64);
+
+/// The type of geometries, as pyogrio names a layer's (`"Unknown"` for several types, with `" Z"`
+/// when one has heights), and their bounds: both None without geometries.
+///
+/// Curves have the type of the linear geometries they are read as.
+fn summary<'a>(geometries: impl Iterator<Item = &'a Geometry>) -> (Option<String>, Option<Bounds>) {
+    let (mut name, mut has_z) = (None, false);
+    let (mut min, mut max) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    for g in geometries {
+        let this = match g {
+            Geometry::Point(_) => "Point",
+            Geometry::LineString(_) | Geometry::CircularString(_) | Geometry::CompoundCurve(_) => "LineString",
+            Geometry::Polygon { .. } | Geometry::CurvePolygon { .. } => "Polygon",
+            Geometry::MultiPoint(_) => "MultiPoint",
+            Geometry::MultiLineString(_) | Geometry::MultiCurve(_) => "MultiLineString",
+            Geometry::MultiPolygon(_) | Geometry::MultiSurface(_) => "MultiPolygon",
+            Geometry::GeometryCollection(_) => "GeometryCollection",
+        };
+        name = Some(if name.is_none_or(|n| n == this) { this } else { "Unknown" });
+        has_z = has_z || terrio::vector::geometry_has_z(g);
+        if let Some(b) = g.bbox() {
+            min = [min[0].min(b.min_x), min[1].min(b.min_y)];
+            max = [max[0].max(b.max_x), max[1].max(b.max_y)];
+        }
+    }
+    for (min, max) in min.iter_mut().zip(&mut max) {
+        if *min > *max {
+            (*min, *max) = (f64::NAN, f64::NAN);
+        }
+    }
+    let name = name.map(|n| if has_z { format!("{n} Z") } else { n.to_string() });
+    let bounds = name.is_some().then_some((min[0], min[1], max[0], max[1]));
+    (name, bounds)
 }
 
 /// ISO WKB, little endian, as GDAL exports geometries to pyogrio: Z kept, M dropped (pyogrio

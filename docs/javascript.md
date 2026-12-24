@@ -360,7 +360,7 @@ and is given one (`crypto.getRandomValues`).
 `translate(src, options)`, `warp(src, options)`, `mosaic(srcs, options)`, `rasterize(src, options)`,
 `polygonize(src, options)`, `dem(src, processing, options)`, `calc(expression, inputs, options)`,
 `proximity(src, options)`, `sieve(src, options)`, `fillNodata(src, options)`,
-`contour(src, options)`, `footprint(src, options)`, `buffer(src, distance, options)`,
+`interpolateNa(src, options)`, `contour(src, options)`, `footprint(src, options)`, `buffer(src, distance, options)`,
 `dissolve(src, options)` and `singlepart(src)` follow the matching [commands](cli.md), with
 camelCase options. So do `zonalStats`, `makeValid`, `checkGeometry`, `clipVector`, `layerAlgebra`,
 `checkCoverage`, `simplifyCoverage`, `cleanCoverage`, `blend`, `identify`, `checkDataset`,
@@ -506,7 +506,7 @@ const again = terrio.enhance(image, { config: lut });
 
 These are `terrio neighbors`, `clean-collar`, `nearblack` and `enhance` (see
 [neighbors](cli.md#neighbors), [clean-collar](cli.md#clean-collar-and-nearblack) and
-[enhance](cli.md#enhance)), on rasters in memory. Datasets hold no mask: `addMask` is refused,
+[enhance](cli.md#enhance)), on rasters in memory. Their results hold no mask: `addMask` is refused,
 and an input's mask is not kept (use `addAlpha`). There is no in-place update; LUT files are
 passed and returned as text.
 
@@ -764,12 +764,13 @@ const ndvi = stream.finish(); // { mean: Float64Array, median: Float64Array }, o
 ```
 
 `finish()` returns an object of one `Float64Array` per statistic, keyed by its name, NaN where a
-zone has no valid pixels (`count` and `variety` are then 0). Statistics that keep values (median,
-quantiles, mode, minority, variety) hold each open zone's values in each stream, 8 bytes per pixel
+zone has no valid pixels (`count`, `variety` and `valid_fraction` are then 0). Statistics that keep values (median,
+quantiles, mode, minority, variety, `frac_V`) hold each open zone's values in each stream, 8 bytes per pixel
 (16 with `fractional`): feed streams one at a time to bound them. In a stream fed arrays of one 8-
 or 16-bit integer type, a zone of at least 256 or 65,536 pixels counts them in a histogram of 2 or
 512 KiB instead. It also takes `allTouched`, `fractional`, `layer` and `stripRows`; weighted
-statistics need `zonalStats`, and `tSrs` and `decimalPlaces` are not supported: the results are
+statistics take each window's weights, `stream.addWeighted(i, values, weights, weightNodata)`, a
+typed array of the same length. `tSrs` and `decimalPlaces` are not supported: the results are
 unrounded arrays, without geometries.
 
 ## Native multidimensional arrays

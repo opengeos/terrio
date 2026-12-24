@@ -1078,13 +1078,21 @@ class XRasterBase:
         self, arrays: list[xarray.DataArray], zones: Any, **kwargs: Any
     ) -> list[xarray.DataArray]:
         """`_zonal.zonal_cube` of `zones` (one layer, plain geometries in this CRS)."""
-        unsupported = set(kwargs) - {"stats", "all_touched", "fractional", "layer", "batch_bytes"}
+        unsupported = set(kwargs) - {
+            "stats",
+            "all_touched",
+            "fractional",
+            "layer",
+            "batch_bytes",
+            "weights",
+            "geometry_format",
+        }
         if unsupported:
             raise TypeError(
                 f"{', '.join(sorted(unsupported))}: not available on arrays with dimensions "
-                "besides y and x, which take stats, all_touched, fractional, layer and "
-                "batch_bytes; reduce each 2-D slice for the others (for a single band, use "
-                'da.squeeze("band", drop=True) to retain the Layer output)'
+                "besides y and x, which take stats, all_touched, fractional, layer, "
+                "batch_bytes, weights and geometry_format; reduce each 2-D slice for the others "
+                '(for a single band, use da.squeeze("band", drop=True) to retain the Layer output)'
             )
         layer = _zonal.zones_layer(zones, self.crs, kwargs.pop("layer", None))
         return _zonal.zonal_cube(arrays, layer, **kwargs)
@@ -1944,40 +1952,75 @@ class TerrioArray(XRasterBase):
     # Filling.
 
     def _interpolate_na(
-        self, src_data: Any, *, method: Literal["linear", "nearest", "cubic"] = "nearest"
+        self,
+        src_data: Any,
+        *,
+        method: Literal["linear", "nearest", "cubic"] = "nearest",
+        engine: Literal["terrio", "scipy"] = "terrio",
+        nan_missing: bool = False,
     ) -> np.ndarray:
         """Interpolates the nodata pixels of a 2-D array.
 
         Args:
             src_data: The array.
-            method: The interpolation method of `scipy.interpolate.griddata`.
+            method: The interpolation method, named as in `scipy.interpolate.griddata`.
+            engine: `terrio` or `scipy`.
+            nan_missing: Also fill the NaN pixels.
 
         Returns:
             numpy.ndarray: The filled array.
 
         Raises:
-            ModuleNotFoundError: If SciPy is not installed.
+            ModuleNotFoundError: If the engine is `scipy` and SciPy is not installed.
         """
+        try:
+            isnan = bool(np.isnan(self.nodata))
+        except TypeError:
+            isnan = False
+        valid = ~np.isnan(src_data) if isnan else src_data != self.nodata
+        if nan_missing and not isnan:
+            valid &= ~np.isnan(src_data)
+        if engine == "scipy":
+            return self._interpolate_na_scipy(src_data, valid, method)
+        # As SciPy's, linear and cubic results are float64 (complex128 for complex data).
+        dtype = "complex128" if np.iscomplexobj(src_data) else "float64"
+        if not valid.any():
+            return np.asarray(src_data, dtype=None if method == "nearest" else dtype)
+        x = np.asarray(self._obj.coords[self.x_dim].values, dtype="float64")
+        y = np.asarray(self._obj.coords[self.y_dim].values, dtype="float64")
+        if method == "nearest":
+            nearest = _terrio._nearest_valid(valid, x, y)
+            return np.asarray(src_data).ravel()[nearest].reshape(src_data.shape)
+
+        def interpolate(values: np.ndarray, fill: float) -> np.ndarray:
+            return _terrio._interpolate_na(values.astype("float64"), valid, x, y, method, fill)
+
+        if np.iscomplexobj(src_data):
+            fill = complex(self.nodata)
+            out = np.empty(src_data.shape, dtype=dtype)
+            out.real = interpolate(src_data.real, fill.real)
+            out.imag = interpolate(src_data.imag, fill.imag)
+            return out
+        return interpolate(src_data, float(self.nodata))
+
+    def _interpolate_na_scipy(self, src_data: Any, valid: np.ndarray, method: str) -> np.ndarray:
+        """`_interpolate_na` with `scipy.interpolate.griddata`."""
         try:
             from scipy.interpolate import (  # type: ignore[import-untyped, import-not-found, unused-ignore]
                 griddata,
             )
         except ModuleNotFoundError as err:
-            raise ModuleNotFoundError("interpolate_na needs scipy: pip install scipy") from err
-        flat = src_data.flatten()
-        try:
-            isnan = bool(np.isnan(self.nodata))
-        except TypeError:
-            isnan = False
-        valid = ~np.isnan(flat) if isnan else flat != self.nodata
+            raise ModuleNotFoundError(
+                "interpolate_na with engine='scipy' needs scipy: pip install scipy"
+            ) from err
         if not valid.any():
             return np.asarray(src_data)
         x_coords, y_coords = np.meshgrid(
             self._obj.coords[self.x_dim].values, self._obj.coords[self.y_dim].values
         )
         out: np.ndarray = griddata(
-            points=(x_coords.flatten()[valid], y_coords.flatten()[valid]),
-            values=flat[valid],
+            points=(x_coords[valid], y_coords[valid]),
+            values=src_data[valid],
             xi=(x_coords, y_coords),
             method=method,
             fill_value=self.nodata,
@@ -1985,19 +2028,39 @@ class TerrioArray(XRasterBase):
         return out
 
     def interpolate_na(
-        self, method: Literal["linear", "nearest", "cubic"] = "nearest"
+        self,
+        method: Literal["linear", "nearest", "cubic"] = "nearest",
+        *,
+        engine: Literal["terrio", "scipy"] = "terrio",
+        nan_missing: bool = False,
     ) -> xarray.DataArray:
-        """Fills nodata pixels by interpolating the others (needs SciPy).
+        """Fills nodata pixels by interpolating the others.
 
         Args:
-            method: `nearest`, `linear` or `cubic`.
+            method: `nearest`, `linear` or `cubic`. The last two leave nodata outside the convex
+                hull of the valid pixels, and return float64 values (complex128 for complex
+                data).
+            engine: `terrio`, in Rust, or `scipy`, `scipy.interpolate.griddata` as in rioxarray
+                (needs SciPy; `nearest` gives float64 values too, but arrays that are complex or
+                without valid pixels keep their data type). Where several pixels are equally near,
+                or the triangulation is not unique (as on regular grids), they can choose
+                differently.
+            nan_missing: Also fill the NaN pixels when the nodata value is another number. By
+                default they are valid, as in rioxarray: they stay, and spread to the pixels
+                filled from them. An array without a nodata value still raises `RioXarrayError`
+                (set one with `write_nodata` first).
 
         Returns:
             xarray.DataArray: The filled array.
 
         Raises:
+            ValueError: If the method or the engine is unknown.
             RioXarrayError: If the array has no nodata value.
         """
+        if method not in ("nearest", "linear", "cubic"):
+            raise ValueError(f"method is 'nearest', 'linear' or 'cubic', not {method!r}")
+        if engine not in ("terrio", "scipy"):
+            raise ValueError(f"engine is 'terrio' or 'scipy', not {engine!r}")
         if self.nodata is None:
             raise RioXarrayError(
                 "nodata not found. Please set the nodata with 'rio.write_nodata()'."
@@ -2007,12 +2070,19 @@ class TerrioArray(XRasterBase):
         if extra_dim:
             interp: Any = np.array(
                 [
-                    self._interpolate_na(sub.squeeze(dim=extra_dim).values, method=method)
+                    self._interpolate_na(
+                        sub.squeeze(dim=extra_dim).values,
+                        method=method,
+                        engine=engine,
+                        nan_missing=nan_missing,
+                    )
                     for _, sub in self._obj.groupby(extra_dim)
                 ]
             )
         else:
-            interp = self._interpolate_na(self._obj.values, method=method)
+            interp = self._interpolate_na(
+                self._obj.values, method=method, engine=engine, nan_missing=nan_missing
+            )
         out = xarray.DataArray(
             name=self._obj.name,
             data=interp,
@@ -2138,7 +2208,7 @@ class TerrioArray(XRasterBase):
 
         A 2-D array gives `terrio.zonal_stats`'s `Layer`. An array with other dimensions
         (`band`, `time`...) gives a DataArray of dims `(geometry, ..., statistic)`: one
-        row per zone, indexed by its Shapely geometry in the zones' CRS (written as the grid
+        row per zone, indexed by its geometry in the zones' CRS (written as the grid
         mapping, `.terrio.crs`), the array's other dimensions, and one column per statistic.
         The zones' attributes are coordinates along `geometry`. The values are float32 for
         float32 data unless count or variety is requested; those results use float64
@@ -2155,7 +2225,9 @@ class TerrioArray(XRasterBase):
                 without a CRS of their own are in the array's.
             **kwargs: Options of `terrio.zonal_stats` (`stats`, `all_touched`, `fractional`,
                 `weights`, `bands`, ...). A cube takes `stats`, `all_touched`, `fractional`,
-                `layer` and `batch_bytes` (default 512 MiB).
+                `layer`, `batch_bytes` (default 512 MiB), `weights`: a 2-D DataArray on
+                the cube's grid, shared by every slice, and `geometry_format`: "shapely" (the
+                default, which needs Shapely) or "wkb", for the geometries as WKB bytes.
 
         Returns:
             terrio.Layer | xarray.DataArray: The zones with a column per band and statistic,
@@ -2165,6 +2237,17 @@ class TerrioArray(XRasterBase):
             return self._zonal_cube([self._obj], zones, **kwargs)[0]
         prefixes = kwargs.pop("prefixes", None)
         return _ops.zonal_stats([self._obj], _ops.in_crs(zones, self.crs), prefixes, **kwargs)
+
+    def encode_geometry(self) -> xarray.Dataset:
+        """The zonal cube as a Dataset that xarray can write (`TerrioDataset.encode_geometry`).
+
+        Returns:
+            xarray.Dataset: The Dataset, with a variable of the array's name.
+
+        Raises:
+            ValueError: If the array has no name, or as `TerrioDataset.encode_geometry`.
+        """
+        return _zonal.encode_geometry(self._obj.to_dataset())
 
     # Writing.
 
@@ -2555,17 +2638,27 @@ class TerrioDataset(XRasterBase):
         return out.terrio.set_spatial_dims(x_dim=self.x_dim, y_dim=self.y_dim, inplace=True)  # type: ignore[no-any-return]
 
     def interpolate_na(
-        self, method: Literal["linear", "nearest", "cubic"] = "nearest"
+        self,
+        method: Literal["linear", "nearest", "cubic"] = "nearest",
+        *,
+        engine: Literal["terrio", "scipy"] = "terrio",
+        nan_missing: bool = False,
     ) -> xarray.Dataset:
         """Fills the nodata pixels of every variable by interpolation.
 
         Args:
             method: `nearest`, `linear` or `cubic`.
+            engine: `terrio` or `scipy`, as for a DataArray.
+            nan_missing: Also fill the NaN pixels, as for a DataArray.
 
         Returns:
             xarray.Dataset: The filled Dataset.
         """
-        out = self._per_var(lambda da: da.terrio.interpolate_na(method=method))
+        out = self._per_var(
+            lambda da: da.terrio.interpolate_na(
+                method=method, engine=engine, nan_missing=nan_missing
+            )
+        )
         return out.terrio.set_spatial_dims(x_dim=self.x_dim, y_dim=self.y_dim, inplace=True)  # type: ignore[no-any-return]
 
     # terrio's raster operations, on each spatial variable (see `TerrioArray`).
@@ -2629,6 +2722,47 @@ class TerrioDataset(XRasterBase):
             return xarray.Dataset(dict(zip(names, cubes, strict=True)))
         prefixes = kwargs.pop("prefixes", None) or [str(n) for n in names]
         return _ops.zonal_stats(arrays, _ops.in_crs(zones, self.crs), prefixes, **kwargs)
+
+    def encode_geometry(self) -> xarray.Dataset:
+        """The zonal cube with its geometries as CF polygons, which xarray can write.
+
+        `to_zarr` and `to_netcdf` cannot store the geometries of `zonal_stats`'s cubes. This
+        replaces the `geometry` coordinate by the arrays of a CF-1.8 geometry container, as
+        `terrio zonal-stats` writes a Zarr cube; `decode_geometry` brings it back.
+
+        Only x and y are kept, exterior rings become anticlockwise and holes clockwise, and a
+        multipolygon of one part comes back as a polygon.
+
+        Returns:
+            xarray.Dataset: The Dataset, with the other coordinates and the CRS as they are.
+
+        Raises:
+            ValueError: If there is no `geometry` coordinate, a variable has a name the encoding
+                uses (such as `geometry_x`), or a geometry is missing.
+            InvalidArgumentError: If a geometry is empty or not a polygon.
+        """
+        return _zonal.encode_geometry(self._obj)
+
+    def decode_geometry(
+        self, geometry_format: Literal["shapely", "wkb"] = "shapely"
+    ) -> xarray.Dataset:
+        """The Dataset with its CF polygons as a `geometry` coordinate, Shapely geometries or WKB.
+
+        It takes an opened store of `encode_geometry`'s Dataset, or a Zarr cube of
+        `terrio zonal-stats`. The other variables stay lazy.
+
+        Args:
+            geometry_format: `shapely` geometries (needs Shapely), or `wkb` for WKB bytes.
+
+        Returns:
+            xarray.Dataset: The Dataset, indexed by its geometries.
+
+        Raises:
+            ValueError: If it does not have one CF polygon container with `node_count`,
+                `node_coordinates` (of axes X and Y), `part_node_count` and `interior_ring`.
+            InvalidArgumentError: If the container's arrays do not fit together.
+        """
+        return _zonal.decode_geometry(self._obj, geometry_format)
 
     def to_raster(
         self,

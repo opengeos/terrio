@@ -1453,10 +1453,38 @@ fn fetch_failures() -> &'static Mutex<HashSet<String>> {
     F.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Grid names treated as having a failed network fetch on this thread only.
+    static TEST_FETCH_FAILURES: std::cell::RefCell<HashSet<String>> = std::cell::RefCell::new(HashSet::new());
+}
+
+/// Runs `f` with `name` treated as a recorded network fetch failure on the current thread.
+#[cfg(test)]
+pub(crate) fn with_fetch_failure<R>(name: &str, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<String>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(name) = self.0.take() {
+                TEST_FETCH_FAILURES.with(|set| {
+                    set.borrow_mut().remove(&name);
+                });
+            }
+        }
+    }
+    let inserted = TEST_FETCH_FAILURES.with(|set| set.borrow_mut().insert(name.to_string()));
+    let _guard = Guard(inserted.then(|| name.to_string()));
+    f()
+}
+
 /// Whether a grid was asked for on the network and not obtained: an operation needing it fails
 /// without another taking its place, as PROJ's `proj_trans` stops on a network error (with the
 /// network on and the grid missing on the CDN, PROJ 9.7.1 and 9.8.1 fail the point).
 pub(crate) fn fetch_failed(name: &str) -> bool {
+    #[cfg(test)]
+    if TEST_FETCH_FAILURES.with(|set| set.borrow().contains(name)) {
+        return true;
+    }
     fetch_failures().lock().unwrap_or_else(PoisonError::into_inner).contains(name)
 }
 

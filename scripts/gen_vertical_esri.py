@@ -3,7 +3,7 @@
 
 """Generate crates/terrio-crs/tests/data/vertical_esri.json: ESRI's vertical CRS (`VERTCS`, with
 `PARAMETER["Direction",-1]` for an axis down) alone, in a `COMPD_CS`, and in ESRI's compound CRS
-(a `GEOGCS` or `PROJCS` followed by a `VERTCS`, as ESRI writes EPSG:9707), as PROJ 9.9.0 reads
+(a `GEOGCS` or `PROJCS` followed by a `VERTCS`, as ESRI writes EPSG:9707), as PROJ 9.9.1 reads
 them (opengeos/terrio#1012, item 59). Controls: a GDAL `VERT_CS` after a `GEOGCS`, and a `VERTCS`
 after a WKT 2 `GEOGCRS`, which PROJ ignores.
 

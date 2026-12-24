@@ -2488,22 +2488,62 @@ impl LazyRaster {
         ds
     }
 
+    /// Header metadata matching [`Self::read`] without allocating pixel buffers.
+    pub(crate) fn whole_read_header(&self) -> RasterDataset {
+        let mut ds = self.header();
+        let all_bands: Vec<usize> = (1..=self.band_count()).collect();
+        match &self.inner {
+            Inner::Tiff(t) => {
+                ds.raster.crs = t.tags.crs_info();
+                ds.metadata_domains = crate::dataset::selected_nbits(self.metadata_domains(), &all_bands);
+            }
+            Inner::Source(header, source) => {
+                if !source.whole_read_keeps_metadata() && !matches!(header.driver, RasterDriver::GTiff | RasterDriver::Cog) {
+                    ds.raster.metadata.retain(|(k, _)| k == "AREA_OR_POINT");
+                }
+                ds.metadata_domains = if header.driver == RasterDriver::VRT {
+                    header.metadata_domains.clone()
+                } else {
+                    let mut domains = crate::dataset::selected_nbits(self.metadata_domains(), &all_bands);
+                    if header.driver == RasterDriver::JP2 {
+                        let named = header.metadata_domains.iter().filter(|(_, name, _)| !name.eq_ignore_ascii_case("IMAGE_STRUCTURE"));
+                        domains.extend(named.cloned());
+                    }
+                    domains
+                };
+                ds.geolocation = None;
+            }
+            Inner::Memory(_) => {
+                ds.raster.metadata.retain(|(k, _)| k == "AREA_OR_POINT");
+                ds.metadata_domains = crate::dataset::selected_nbits(self.metadata_domains(), &all_bands);
+                ds.geolocation = None;
+            }
+        }
+        if let Some(bits) = self.level_sample_bits(None) {
+            ds.set_sample_bits(bits);
+        }
+        ds
+    }
+
     /// Reads the whole full-resolution image. An image that the process cannot hold (more than
     /// [`crate::usable_memory`]) is refused with [`Error::ResourceLimit`] before it is allocated,
     /// as any of its windows is.
     pub fn read(&mut self) -> Result<RasterDataset> {
         let window = Window::full(self.width(), self.height());
         let mut ds = self.read_window(window, &WindowOptions::default())?;
-        // The whole image of a source read whole with its dataset's metadata items (which a
-        // window leaves out), as its driver reads it eagerly.
+        // The whole image of a GeoTIFF, or of a source read whole, with its dataset's metadata
+        // items (which a window leaves out), as its driver reads it eagerly.
         // The metadata domains a VRT declares describe the whole image too, as GDAL reports them,
         // as do the named domains of a JPEG 2000 file and of its bands, from its GDAL metadata
         // box and its `.aux.xml` sidecar, as its eager read gives them (but `IMAGE_STRUCTURE`, which describes
         // how the image read is stored). Domains go by driver rather than by
         // `whole_read_keeps_metadata`, which most sources set without their eager reads giving the
         // header's domains.
+        if let Inner::Tiff(t) = &self.inner {
+            ds.raster.metadata = t.tags.metadata.clone();
+        }
         if let Inner::Source(header, source) = &self.inner {
-            if source.whole_read_keeps_metadata() {
+            if source.whole_read_keeps_metadata() || matches!(header.driver, RasterDriver::GTiff | RasterDriver::Cog) {
                 ds.raster.metadata = header.raster.metadata.clone();
             }
             if header.driver == RasterDriver::VRT {
@@ -2984,18 +3024,24 @@ impl LazyRaster {
     /// The options as they are otherwise. The overviews of a masked source, or of one whose
     /// overviews alone have masks, are not copied this way, as their masks would be lost: they are
     /// computed, with a warning (an error with `OVERVIEWS=FORCE_USE_EXISTING`). A handle of
-    /// [`LazyRaster::shared`] copies those of the raster it shares.
+    /// [`LazyRaster::shared`] copies those of the raster it shares. The options also take the
+    /// raster's block as [`crate::RasterWriteOptions::source_block_size`] (a block set by the
+    /// caller wins), which the overviews a COG computes are chunked by, as
+    /// [`LazyRaster::write`] sets it.
     pub fn with_copied_overviews(&mut self, path: &str, options: &crate::RasterWriteOptions) -> Result<crate::RasterWriteOptions> {
-        if let Inner::Source(_, source) = &self.inner
+        let mut options = if let Inner::Source(_, source) = &self.inner
             && let Some(reader) = source.shared_reader()
         {
             let mut reader = reader.lock().map_err(|_| Error::InvalidData("shared raster lock poisoned".into()))?;
-            return reader.with_copied_overviews(path, options);
-        }
-        match self.copy_decision(path, options, true, true, false)? {
-            Some(copy) => self.options_with_overview_data(&copy, options),
-            None => Ok(options.clone()),
-        }
+            reader.with_copied_overviews(path, options)?
+        } else {
+            match self.copy_decision(path, options, true, true, false)? {
+                Some(copy) => self.options_with_overview_data(&copy, options)?,
+                None => options.clone(),
+            }
+        };
+        options.source_block_size = options.source_block_size.or(self.block_size());
+        Ok(options)
     }
 
     /// [`LazyRaster::overviews_to_copy`], for a writer that gives the COG rows only (`translate`):
@@ -3740,8 +3786,9 @@ fn gdal_min_max_reads_mask(nodata: Option<f64>, t: DataType) -> bool {
 }
 
 impl LazyRaster {
-    /// Carries a materialized operation result and its full-resolution validity mask together.
-    pub(crate) fn from_masked_dataset(dataset: RasterDataset, mask: Vec<u8>) -> Result<Self> {
+    /// A raster in memory with its full-resolution per-dataset mask (0 where invalid, one byte
+    /// per pixel), which a [`RasterDataset`] does not hold.
+    pub fn from_masked_dataset(dataset: RasterDataset, mask: Vec<u8>) -> Result<Self> {
         let mut raster = Self::from(dataset);
         if raster.width().checked_mul(raster.height()) != Some(mask.len()) {
             return Err(Error::InvalidArgument("mask must contain one byte per pixel".into()));
@@ -3749,6 +3796,52 @@ impl LazyRaster {
         let dataset = crate::ops::derived(&raster.header(), crate::raster::RasterData::U8(mask), 1)?;
         raster.sidecar_mask = Some(Box::new(Self::from(dataset)));
         Ok(raster)
+    }
+
+    /// Reads a window into memory, as [`LazyRaster::read_window`], with the per-dataset mask of
+    /// its pixels ([`LazyRaster::read_mask`]), which a [`RasterDataset`] does not hold.
+    pub fn read_window_masked(&mut self, window: Window, options: &WindowOptions) -> Result<Self> {
+        let mask = self.read_mask(window, options.overview)?;
+        let ds = self.read_window(window, options)?;
+        match mask {
+            Some(mask) => Self::from_masked_dataset(ds, mask),
+            None => Ok(Self::from(ds)),
+        }
+    }
+
+    /// Opens a raster and reads it whole into memory, as [`crate::open_raster`] and as fast, with
+    /// its per-dataset mask, which a [`RasterDataset`] does not hold. Overviews are left out. A
+    /// remote file is downloaded once. A raster read through GDAL has no internal mask.
+    pub fn open_whole(path: &str) -> Result<Self> {
+        crate::dataset::open_raster_whole(path)
+    }
+
+    /// The whole full-resolution raster in memory, with its per-dataset mask, whichever way it
+    /// was opened. Overviews are left out. A raster already in memory is not copied. From a file,
+    /// [`LazyRaster::open_whole`] is faster.
+    pub fn into_memory(mut self) -> Result<Self> {
+        let mask = self.read_mask(Window::full(self.width(), self.height()), None)?;
+        let ds = match self.inner {
+            Inner::Memory(ds) => Arc::unwrap_or_clone(ds),
+            _ => {
+                let mut ds = self.read()?;
+                // A window read leaves out the items and named domains that describe the whole raster.
+                ds.raster.metadata = self.metadata();
+                match &self.inner {
+                    Inner::Tiff(t) => ds.metadata_domains.extend(t.tags.metadata_domains.iter().cloned()),
+                    Inner::Source(header, _) if matches!(header.driver, RasterDriver::GTiff | RasterDriver::Cog) => {
+                        let named = header.metadata_domains.iter().filter(|(_, name, _)| !name.eq_ignore_ascii_case("IMAGE_STRUCTURE"));
+                        ds.metadata_domains.extend(named.cloned());
+                    }
+                    _ => {}
+                }
+                ds
+            }
+        };
+        match mask {
+            Some(mask) => Self::from_masked_dataset(ds, mask),
+            None => Ok(Self::from(ds)),
+        }
     }
 
     /// Whether the raster has a per-dataset mask (GDAL's `GMF_PER_DATASET`): a GeoTIFF's
@@ -5921,7 +6014,7 @@ const DECODERS_PER_COPY_THREAD: usize = 4;
 #[cfg(not(target_family = "wasm"))]
 fn copy_groups(bands: usize, chunks: usize) -> usize {
     // Two groups need twice the decoders a group keeps up with, and as many chunks: a smaller read
-    // does not ask for the thread count, which starts the pool.
+    // does not ask for the thread count.
     if bands < 2 || chunks < 2 * DECODERS_PER_COPY_THREAD {
         return 1;
     }
@@ -6243,9 +6336,9 @@ pub(crate) fn place<T: Copy>(out: &mut [T], vals: &[T], g: &ChunkGeom, w: Window
             let out = &mut out[band * band_len + dst..][..c1 - c0];
             // Whole pixels of 2 to 4 samples, as arrays: the copy is vectorized.
             match (g.spp, pixels) {
-                (2, Some(p)) if sample < 2 => sample_of::<T, 2>(out, p, sample),
-                (3, Some(p)) if sample < 3 => sample_of::<T, 3>(out, p, sample),
-                (4, Some(p)) if sample < 4 => sample_of::<T, 4>(out, p, sample),
+                (2, Some(p)) if sample < 2 => sample_of(out, p.as_chunks::<2>().0, sample),
+                (3, Some(p)) if sample < 3 => sample_of(out, p.as_chunks::<3>().0, sample),
+                (4, Some(p)) if sample < 4 => sample_of(out, p.as_chunks::<4>().0, sample),
                 _ => {
                     let src = vals.get(first + sample..).unwrap_or_default().iter().step_by(g.spp);
                     for (o, v) in out.iter_mut().zip(src) {
@@ -6257,10 +6350,12 @@ pub(crate) fn place<T: Copy>(out: &mut [T], vals: &[T], g: &ChunkGeom, w: Window
     }
 }
 
-/// Sample `sample` of each pixel of `N` samples, into `out`.
-fn sample_of<T: Copy, const N: usize>(out: &mut [T], pixels: &[T], sample: usize) {
-    for (o, p) in out.iter_mut().zip(pixels.as_chunks::<N>().0) {
-        *o = p[sample];
+crate::ops::window::avx2_rows! {
+    /// Sample `sample` of each pixel of `N` samples, into `out`.
+    fn sample_of[T: Copy, const N: usize](out: &mut [T], pixels: &[[T; N]], sample: usize) {
+        for (o, p) in out.iter_mut().zip(pixels) {
+            *o = p[sample];
+        }
     }
 }
 
@@ -7335,6 +7430,56 @@ mod tests {
         assert!(r.has_mask());
         assert_eq!(r.band_nodata(1), None);
         assert_eq!(r.approx_min_max(1).unwrap(), Some((20.0, 80.0)));
+    }
+
+    /// A raster read into memory holds what [`crate::open_raster`] reads, and the file's mask.
+    #[test]
+    fn rasters_read_into_memory_keep_their_mask() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/approx_min_max_mask_blocks.tif");
+        let path = path.to_str().unwrap();
+        let mut lazy = LazyRaster::open(path).unwrap();
+        let full = Window::full(lazy.width(), lazy.height());
+        let mask = lazy.read_mask(full, None).unwrap().unwrap();
+        assert!(mask.contains(&0));
+        let mut whole = lazy.shared().into_memory().unwrap();
+        assert!(!whole.is_lazy() && whole.has_mask());
+        assert_eq!(whole.read_mask(full, None).unwrap().unwrap(), mask);
+        let (read, eager) = (whole.dataset().unwrap(), crate::open_raster(path).unwrap());
+        let values = |ds: &RasterDataset| ds.raster.data.to_f64_vec();
+        assert_eq!((values(read), read.geo_transform()), (values(&eager), eager.geo_transform()));
+        assert_eq!((&read.raster.metadata, &read.metadata_domains), (&eager.raster.metadata, &eager.metadata_domains));
+        let mut opened = LazyRaster::open_whole(path).unwrap();
+        assert_eq!(opened.read_mask(full, None).unwrap().unwrap(), mask);
+        assert_eq!(values(opened.dataset().unwrap()), values(read));
+        let crate::WholeDataset::Raster(mut either) = crate::open_whole(path).unwrap() else { panic!("a raster") };
+        assert_eq!(either.read_mask(full, None).unwrap().unwrap(), mask);
+        // Already in memory: kept, with its mask.
+        assert_eq!(whole.into_memory().unwrap().read_mask(full, None).unwrap().unwrap(), mask);
+        let window = Window::new(1, 2, 20, 10);
+        let mut part = lazy.read_window_masked(window, &WindowOptions::default()).unwrap();
+        assert_eq!(part.read_mask(Window::full(20, 10), None).unwrap(), lazy.read_mask(window, None).unwrap());
+        assert_eq!(values(&part.read().unwrap()), values(&lazy.read_window(window, &WindowOptions::default()).unwrap()));
+        assert!(!LazyRaster::from(eager).into_memory().unwrap().has_mask());
+
+        // Named dataset and band metadata domains from a PAM sidecar survive `into_memory()` and `open_whole()`.
+        let dir = tempfile::tempdir().unwrap();
+        let dom_path = dir.path().join("domains.tif");
+        let dom_str = dom_path.to_str().unwrap();
+        std::fs::copy(path, &dom_path).unwrap();
+        std::fs::write(
+            format!("{dom_str}.aux.xml"),
+            r#"<PAMDataset><Metadata domain="DOM"><MDI key="DK">dv</MDI></Metadata><PAMRasterBand band="1"><Metadata domain="BDOM"><MDI key="BDK">bv</MDI></Metadata></PAMRasterBand></PAMDataset>"#,
+        )
+        .unwrap();
+        let eager_dom = crate::open_raster(dom_str).unwrap();
+        assert!(eager_dom.metadata_domains.iter().any(|(b, d, _)| b.is_none() && d == "DOM"));
+        assert!(eager_dom.metadata_domains.iter().any(|(b, d, _)| *b == Some(0) && d == "BDOM"));
+        let mem_dom = LazyRaster::open(dom_str).unwrap().into_memory().unwrap();
+        assert_eq!(mem_dom.dataset().unwrap().metadata_domains, eager_dom.metadata_domains);
+        let shared_dom = LazyRaster::open(dom_str).unwrap().shared().into_memory().unwrap();
+        assert_eq!(shared_dom.dataset().unwrap().metadata_domains, eager_dom.metadata_domains);
+        let whole_dom = LazyRaster::open_whole(dom_str).unwrap();
+        assert_eq!(whole_dom.dataset().unwrap().metadata_domains, eager_dom.metadata_domains);
     }
 
     /// The sample overview's pixels are filtered with that overview's own mask (GDAL's overview

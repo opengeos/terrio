@@ -5,8 +5,8 @@
 
 //! `terrio fill-nodata`.
 
-use super::rasterout::{OutputArgs, open, open_lazy};
-use terrio::ops::fill_nodata::{FillNodataOptions, Interpolation, fill_nodata, raster_mask};
+use super::rasterout::{OutputArgs, open_lazy};
+use terrio::ops::fill_nodata::{FillNodataOptions, Interpolation, fill_nodata_lazy, raster_mask_lazy};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -38,10 +38,14 @@ pub fn run(a: Args) -> terrio::Result<()> {
     let mut input = open_lazy(&a.input)?;
     let (w, h) = (input.width(), input.height());
     let mask = match a.mask.as_deref() {
-        Some(path) => Some(raster_mask(&open(path)?, w, h)?),
-        None => input.read_mask(terrio::Window::new(0, 0, w, h), None)?,
+        Some(path) => Some(raster_mask_lazy(&mut open_lazy(path)?, w, h)?),
+        None => None,
     };
-    let ds = input.read()?;
+    let mut write_options = a.out.options()?;
+    input.keep_source_mask(&mut write_options, &a.output);
+    if let Some(mask_path) = &a.mask {
+        write_options.keep_source_mask(&a.output, &[mask_path]);
+    }
     let options = FillNodataOptions {
         band: a.band,
         mask: mask.as_deref(),
@@ -49,10 +53,7 @@ pub fn run(a: Args) -> terrio::Result<()> {
         interpolation,
         smoothing_iterations: a.smoothing_iterations,
     };
-    let mut write_options = a.out.options()?;
-    input.keep_source_mask(&mut write_options, &a.output);
-    if let Some(mask_path) = &a.mask {
-        write_options.keep_source_mask(&a.output, &[mask_path]);
-    }
-    terrio::write_raster_dataset(&fill_nodata(&ds, &options)?, &a.output, &write_options)
+    let filled = fill_nodata_lazy(&mut input, &options)?;
+    drop((input, mask));
+    terrio::write_raster_dataset(&filled, &a.output, &write_options)
 }

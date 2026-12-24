@@ -113,7 +113,7 @@ impl PyRaster {
     /// Runs `read` on the raster's reader or, while another thread reads the raster, on another
     /// reader of its path (see [`Readers`]). A raster opened otherwise has one reader, which one
     /// thread at a time reads: an overlapping read raises, as before.
-    fn with_reader<T>(slf: &Bound<'_, Self>, read: impl FnOnce(&mut LazyRaster) -> PyResult<T>) -> PyResult<T> {
+    pub(crate) fn with_reader<T>(slf: &Bound<'_, Self>, read: impl FnOnce(&mut LazyRaster) -> PyResult<T>) -> PyResult<T> {
         let busy = match slf.try_borrow_mut() {
             Ok(mut this) => return read(&mut this.inner),
             Err(busy) => busy,
@@ -163,6 +163,8 @@ impl PyRaster {
             // never before `LazyRaster::write` (where `copy_decision` would mistake it for a
             // caller-supplied destination mask).
             self.inner.keep_source_mask(&mut options, path);
+            // The overviews of a COG are computed in the source's blocks, as `LazyRaster::write` does.
+            options.source_block_size = options.source_block_size.or(self.inner.block_size());
             self.inner.prepare_output_mask(path, &mut options, Window::full(self.inner.width(), self.inner.height()), None)?;
             self.with_dataset(|ds| terrio::write_raster_dataset(ds, path, &options))
         })
@@ -280,6 +282,44 @@ pub(crate) fn storage_type(dtype: &str) -> PyResult<(DataType, bool)> {
         other => return Err(invalid(format!("unsupported dtype {other}"))),
     };
     Ok((data_type, false))
+}
+
+/// The rows of a writer's mask as `write_rows` takes them, checked to be `rows` of `width`.
+fn mask_rows(mask: Option<numpy::PyReadonlyArray2<'_, u8>>, rows: usize, width: usize) -> PyResult<Option<Vec<u8>>> {
+    match mask {
+        // Flattened, a mask of the same size in another shape would mask other pixels.
+        Some(m) if m.shape() != [rows, width].as_slice() => {
+            Err(invalid(format!("expected a mask of {rows} rows of {width} columns, got one of shape {:?}", m.shape())))
+        }
+        Some(m) => Ok(Some(m.as_array().iter().copied().collect())),
+        None => Ok(None),
+    }
+}
+
+/// Appends an array's rows, and their mask's, to a writer of `count` bands of `width` columns and
+/// of a data type, complex or not (`GeoTiffWriter.write` and `CogWriter.write`).
+pub(crate) fn write_rows(
+    py: Python<'_>,
+    writer: &mut terrio::GeoTiffWriter,
+    array: &Bound<'_, PyUntypedArray>,
+    mask: Option<numpy::PyReadonlyArray2<'_, u8>>,
+    (count, width): (usize, usize),
+    (data_type, is_complex): (DataType, bool),
+) -> PyResult<()> {
+    let (bands, rows, cols) = match array.shape()[..] {
+        [r, c] => (1, r, c),
+        [b, r, c] => (b, r, c),
+        _ => return Err(invalid("expected a 2-D or 3-D array")),
+    };
+    if bands != count || cols != width {
+        return Err(invalid(format!("expected {count} bands of {width} columns, got {bands} of {cols}")));
+    }
+    let (data, complex) = raster_array_data(array, is_complex.then_some(data_type))?;
+    if complex != is_complex || data.data_type() != data_type {
+        return Err(invalid("the array's dtype is not the writer's"));
+    }
+    let mask = mask_rows(mask, rows, width)?;
+    with_warnings(py, || writer.write_rows(&data, rows, mask.as_deref()))
 }
 
 /// Complex band-major arrays become adjacent real/imaginary component planes.
@@ -873,6 +913,17 @@ impl PyRaster {
         })
     }
 
+    /// Fetches the bytes of a window of a remote raster, or of one of its overviews, which the
+    /// next read of it decodes without a request (as far as the raster's block cache holds them).
+    #[pyo3(signature = (window, overview=None))]
+    fn _prefetch_window(&mut self, py: Python<'_>, window: &Bound<'_, PyAny>, overview: Option<usize>) -> PyResult<()> {
+        let window = parse_window(window, "window")?;
+        let (width, height) = level_size(&self.inner, overview)?;
+        let window = window.resolve_window(width, height).py()?;
+        let options = WindowOptions { bands: Vec::new(), overview };
+        py.detach_result(|| self.inner.prefetch_window(window, &options)).py()
+    }
+
     /// Reads the pixels at some columns of some rows, as nearest-neighbour resampling picks them,
     /// from the blocks that hold them alone (GDAL's decimated read), when the format's reader can
     /// (Zarr).
@@ -1417,7 +1468,9 @@ impl PyRaster {
     ///     tile_size: GeoTIFF tile size, as for `write`.
     ///
     /// Returns:
-    ///     bytes: The file's contents. Formats made of several files come as a zip archive.
+    ///     bytes: The file's contents, as `write` writes them. A COG copies the overviews of its
+    ///         GeoTIFF source; those of a masked source, or too large to hold in memory, are
+    ///         computed, with a warning. Formats made of several files come as a zip archive.
     #[pyo3(signature = (filename="raster.tif", driver=None, compress=None, tile_size=None))]
     #[allow(clippy::wrong_self_convention)]
     fn to_bytes<'py>(
@@ -1430,6 +1483,8 @@ impl PyRaster {
     ) -> PyResult<Bound<'py, PyBytes>> {
         let mut options = write_options(driver, compress, tile_size, false)?;
         let bytes = with_warnings(py, || {
+            // A COG from a GeoTIFF with overviews copies them, as `write` does.
+            options = self.inner.with_copied_overviews(filename, &options)?;
             self.inner.prepare_output_mask(filename, &mut options, Window::full(self.inner.width(), self.inner.height()), None)?;
             self.with_dataset(|ds| terrio::memory::write_raster_bytes(ds, filename, &options))
         })?;
@@ -1852,13 +1907,7 @@ impl PyGeoTiffWriter {
     #[pyo3(signature = (rows, mask=None))]
     fn write_fill(&mut self, py: Python<'_>, rows: usize, mask: Option<numpy::PyReadonlyArray2<'_, u8>>) -> PyResult<()> {
         let w = self.inner.as_mut().ok_or_else(|| invalid("the writer is closed"))?;
-        let mask: Option<Vec<u8>> = match mask {
-            Some(m) if m.shape() != [rows, self.width].as_slice() => {
-                return Err(invalid(format!("expected a mask of {rows} rows of {} columns, got one of shape {:?}", self.width, m.shape())));
-            }
-            Some(m) => Some(m.as_array().iter().copied().collect()),
-            None => None,
-        };
+        let mask = mask_rows(mask, rows, self.width)?;
         with_warnings(py, || w.write_fill_rows(rows, mask.as_deref()))
     }
 
@@ -1923,17 +1972,7 @@ impl PyGeoTiffWriter {
             }
             parsed.push((plane, col, data));
         }
-        let mask: Option<Vec<u8>> = match mask {
-            Some(m) if m.shape() != [expected_rows, self.width].as_slice() => {
-                return Err(invalid(format!(
-                    "expected a mask of {expected_rows} rows of {} columns, got one of shape {:?}",
-                    self.width,
-                    m.shape()
-                )));
-            }
-            Some(m) => Some(m.as_array().iter().copied().collect()),
-            None => None,
-        };
+        let mask = mask_rows(mask, expected_rows, self.width)?;
         with_warnings(py, || w.write_block_row(&parsed, mask.as_deref()))
     }
 
@@ -1955,28 +1994,7 @@ impl PyGeoTiffWriter {
     #[pyo3(signature = (array, mask=None))]
     fn write(&mut self, py: Python<'_>, array: &Bound<'_, PyUntypedArray>, mask: Option<numpy::PyReadonlyArray2<'_, u8>>) -> PyResult<()> {
         let w = self.inner.as_mut().ok_or_else(|| invalid("the writer is closed"))?;
-        let shape = array.shape().to_vec();
-        let (bands, rows, cols) = match shape[..] {
-            [r, c] => (1, r, c),
-            [b, r, c] => (b, r, c),
-            _ => return Err(invalid("expected a 2-D or 3-D array")),
-        };
-        if bands != self.count || cols != self.width {
-            return Err(invalid(format!("expected {} bands of {} columns, got {bands} of {cols}", self.count, self.width)));
-        }
-        let (data, complex) = raster_array_data(array, self.complex.then_some(self.data_type))?;
-        if complex != self.complex || data.data_type() != self.data_type {
-            return Err(invalid("the array's dtype is not the writer's"));
-        }
-        // Flattened, a mask of the same size in another shape would mask other pixels.
-        let mask: Option<Vec<u8>> = match mask {
-            Some(m) if m.shape() != [rows, cols].as_slice() => {
-                return Err(invalid(format!("expected a mask of {rows} rows of {cols} columns, got one of shape {:?}", m.shape())));
-            }
-            Some(m) => Some(m.as_array().iter().copied().collect()),
-            None => None,
-        };
-        with_warnings(py, || w.write_rows(&data, rows, mask.as_deref()))
+        write_rows(py, w, array, mask, (self.count, self.width), (self.data_type, self.complex))
     }
 
     /// Writes the directory and closes the file.

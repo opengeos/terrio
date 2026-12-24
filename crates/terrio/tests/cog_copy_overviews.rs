@@ -209,6 +209,24 @@ fn a_raster_written_whole_copies_overviews_as_supplied_levels() {
     assert!(ignored.overview_data.is_empty());
 }
 
+/// The options of a raster written whole carry its block, which a COG's overviews are chunked by
+/// (the WebAssembly, Python `to_bytes` and R writers): with or without overviews to copy, unless
+/// the caller gave one, and none for a raster in memory.
+#[test]
+fn options_for_a_raster_written_whole_carry_the_source_block() {
+    let dir = tempfile::tempdir().unwrap();
+    for factors in [&[][..], &[3, 9][..]] {
+        let src = source(dir.path(), &sample(601, 431), factors);
+        let mut lazy = terrio::open_raster_lazy(&src).unwrap();
+        let options = lazy.with_copied_overviews("out.tif", &cog(&[])).unwrap();
+        assert_eq!(options.source_block_size, Some((64, 64)), "{factors:?}");
+        let given = RasterWriteOptions { source_block_size: Some((256, 256)), ..cog(&[]) };
+        assert_eq!(lazy.with_copied_overviews("out.tif", &given).unwrap().source_block_size, Some((256, 256)));
+    }
+    let mut memory = terrio::LazyRaster::from(sample(64, 64));
+    assert_eq!(memory.with_copied_overviews("out.tif", &cog(&[])).unwrap().source_block_size, None);
+}
+
 /// A copy in a temporary directory of a fixture of `tests/data/cog_copy`.
 fn fixture(dir: &std::path::Path, name: &str) -> String {
     let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/cog_copy").join(name);

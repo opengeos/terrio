@@ -92,6 +92,71 @@ def check_cumulative_metadata(reference, actual):
         raise AssertionError("cumulative output mask differs")
 
 
+def fill_metadata_source(path, palette):
+    """Writes a raster without a geotransform whose bands are described, with holes to fill.
+
+    Args:
+        path: The output path.
+        palette: Whether it is one Byte band with a color table, rather than two Float32 bands.
+    """
+    ds = gdal.GetDriverByName("GTiff").Create(path, 20, 20, 1 if palette else 2, gdal.GDT_Byte if palette else gdal.GDT_Float32)
+    pixels = np.arange(400).reshape(20, 20) % 200
+    pixels[5:8, 5:8] = 250
+    ds.SetMetadataItem("SOURCE", "survey")
+    for i in range(1, ds.RasterCount + 1):
+        band = ds.GetRasterBand(i)
+        if palette:
+            table = gdal.ColorTable()
+            for entry in range(256):
+                table.SetColorEntry(entry, (entry, 0, 255 - entry, 255))
+            band.SetColorTable(table)
+            band.SetCategoryNames(["water", "land"])
+        band.SetDescription(f"elevation {i}")
+        band.SetUnitType("m")
+        band.SetScale(0.5)
+        band.SetOffset(3)
+        band.SetNoDataValue(250)
+        band.SetMetadataItem("SENSOR", f"s{i}")
+        band.SetMetadataItem("STATISTICS_MAXIMUM", "199")
+        band.WriteArray(pixels)
+    ds = None
+
+
+def described(path):
+    """What describes the only band of a raster and the raster itself, pixels aside."""
+    ds = gdal.Open(path)
+    band = ds.GetRasterBand(1)
+    table = band.GetColorTable()
+    return {
+        "bands": ds.RasterCount,
+        "geotransform": ds.GetGeoTransform(can_return_null=True),
+        "metadata": ds.GetMetadata(),
+        "description": band.GetDescription(),
+        "scale": band.GetScale(),
+        "offset": band.GetOffset(),
+        "color interpretation": gdal.GetColorInterpretationName(band.GetColorInterpretation()),
+        "color table": table and [table.GetColorEntry(i) for i in range(table.GetCount())],
+        "categories": band.GetCategoryNames(),
+        "items": {k: v for k, v in band.GetMetadata().items() if not k.startswith("STATISTICS_")},
+    }
+
+
+def check_fill_metadata(reference, actual):
+    """Require what `gdal raster fill-nodata` keeps of the band and the raster.
+
+    Two differences from GDAL 3.13.4 are intended: terrio keeps the unit, which GDAL drops, and
+    drops the statistics, which GDAL keeps although they no longer describe the filled band.
+    """
+    expected, got = described(reference), described(actual)
+    differing = [key for key in expected if expected[key] != got[key]]
+    if differing:
+        raise AssertionError("fill-nodata metadata differs: " + ", ".join(f"{k} {got[k]!r}, not {expected[k]!r}" for k in differing))
+    dataset = gdal.Open(actual)
+    band = dataset.GetRasterBand(1)
+    if band.GetUnitType() != "m" or any(k.startswith("STATISTICS_") for k in band.GetMetadata()):
+        raise AssertionError("fill-nodata must keep the unit and drop the statistics")
+
+
 def same_value(a, b):
     """Whether two optional numbers are equal, NaN equal to NaN.
 
@@ -478,6 +543,18 @@ def cases(d, tmp):
                      "--max-distance", str(distance), "--smoothing-iterations", str(smooth)],
                 )
                 case["preserve_valid"] = nan_path
+    # `gdal_fillnodata` keeps no metadata; `gdal raster fill-nodata` does.
+    if int(gdal.VersionInfo("VERSION_NUM")) >= 3130000:
+        for name, palette in [("bands", False), ("palette", True)]:
+            source = os.path.join(tmp, f"fill_{name}.tif")
+            fill_metadata_source(source, palette)
+            for gdal_method, method in [("invdist", "inv_dist"), ("nearest", "nearest")]:
+                case = add(
+                    f"fill-nodata metadata {name} {method}",
+                    ["gdal", "raster", "fill-nodata", "-q", "--strategy", gdal_method, source, "{out}"],
+                    ["fill-nodata", source, "{out}", "--interpolation", method],
+                )
+                case["fill_metadata"] = True
     return out
 
 
@@ -516,6 +593,8 @@ def main():
             r = compare(gout, tout, c["tol"], c.get("radius"))
             if "viewshed cumulative" in c["name"]:
                 check_cumulative_metadata(gout, tout)
+            if c.get("fill_metadata"):
+                check_fill_metadata(gout, tout)
             if c.get("preserve_valid"):
                 source = read(c["preserve_valid"])["data"]
                 valid = np.isfinite(source)

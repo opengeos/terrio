@@ -1,4 +1,4 @@
-//! `SpatialRef::to_proj4` against the PROJ strings PROJ 9.9.0 writes (pyproj 3.8.0's
+//! `SpatialRef::to_proj4` against the PROJ strings PROJ 9.9.1 writes (pyproj 3.8.0's
 //! `CRS.to_proj4()`, `proj_as_proj_string` with `PJ_PROJ_4`), frozen in
 //! `data/proj_string_export.tsv` by `scripts/gen_proj_string_export.py`: every 20th EPSG and ESRI
 //! code, the codes behind each rule of the writer, custom PROJ strings and WKT (bound CRSs among
@@ -66,8 +66,8 @@ fn proj_strings_match_proj() {
         }
     }
     assert!(failures.is_empty(), "{} of {read} differ from PROJ:\n{}", failures.len(), failures.join("\n"));
-    // The codes terrio does not read are methods it does not compute without the wbprojection
-    // fallback (Aitoff, the other Eckerts...) and ESRI codes it does not have.
+    // The codes terrio does not read are methods it does not compute (Wagner VII, Spilhaus...) and
+    // ESRI codes it does not have.
     assert!(read * 100 >= rows.len() * 90, "terrio reads only {read} of {} rows", rows.len());
 }
 

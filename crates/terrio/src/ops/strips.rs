@@ -3,7 +3,7 @@
 //! strips as they come (with [`GeoTiffWriter`], on another thread), compresses those of COGs as
 //! they come (with [`CogWriter`]), and gathers those of other formats to write them at the end.
 
-use crate::drivers::gtiff_update::{Staged, persist_both, replace_failed, stage_existing, stage_replace};
+use crate::drivers::gtiff_update::{Staged, persist_with_sidecar, stage_existing};
 use crate::drivers::gtiff_write::{CogWriter, TiffOptions};
 use crate::formats::RasterDriver;
 use crate::raster::RasterData;
@@ -143,29 +143,9 @@ pub(crate) fn overwrites(output: &str, inputs: &[String]) -> bool {
         std::fs::canonicalize(parent).map(|parent| parent.join(name))
     });
     let Ok(out) = out else { return false };
-    inputs
-        .iter()
-        .any(|p| is_same_file(output_path, p) || std::fs::canonicalize(p).is_ok_and(|p| p == out || (p.is_dir() && out.starts_with(&p))))
-}
-
-/// Whether `a` and `b` are the same file: the same device and inode on Unix, or the same volume
-/// and file index on Windows, which a hard link shares with its target. Elsewhere, the file
-/// identity is not read, so it is false.
-#[cfg(unix)]
-fn is_same_file(a: &std::path::Path, b: &str) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let (Ok(a), Ok(b)) = (std::fs::metadata(a), std::fs::metadata(b)) else { return false };
-    a.dev() == b.dev() && a.ino() == b.ino()
-}
-
-#[cfg(windows)]
-fn is_same_file(a: &std::path::Path, b: &str) -> bool {
-    same_file::is_same_file(a, b).unwrap_or(false)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn is_same_file(_: &std::path::Path, _: &str) -> bool {
-    false
+    inputs.iter().any(|p| {
+        super::same_file(output_path, p) || std::fs::canonicalize(p).is_ok_and(|p| p == out || (p.is_dir() && out.starts_with(&p)))
+    })
 }
 
 /// The overviews of a source that a COG written by [`StripWriter`] copies, as GDAL's COG driver
@@ -417,6 +397,44 @@ impl StripWriter {
         })
     }
 
+    /// Creates an in-memory strip collector for `header` without opening any output file.
+    pub(crate) fn in_memory(header: &RasterDataset) -> Result<Self> {
+        let r = &header.raster;
+        let (width, rows, bands) = (r.cols, r.rows, r.bands);
+        let mut ds = header.clone();
+        crate::dataset::fallible::check_raster_buffer("the output gathered whole", width, rows, bands, r.data_type)?;
+        ds.raster.data = RasterData::new_filled(r.data_type, width * rows * bands, 0.0);
+        Ok(Self {
+            inner: Some(Inner::Whole { ds: Box::new(ds), options: Box::default(), done: 0 }),
+            path: String::new(),
+            staged: None,
+            remote: None,
+            rows,
+            bands,
+            width,
+            nodata_pam: None,
+            band_metadata_pam: None,
+            band1_color_table_pam: None,
+            source_mask: false,
+            existed: false,
+            keep_mask_sidecar: false,
+            _threads: None,
+        })
+    }
+
+    /// Consumes an in-memory strip collector and returns the populated [`RasterDataset`].
+    pub(crate) fn into_dataset(mut self) -> Result<RasterDataset> {
+        match self.inner.take() {
+            Some(Inner::Whole { ds, done, .. }) => {
+                if done != self.rows {
+                    return Err(Error::InvalidArgument(format!("{done} rows written of {}", self.rows)));
+                }
+                Ok(*ds)
+            }
+            _ => Err(Error::InvalidArgument("strip writer is not in-memory".into())),
+        }
+    }
+
     /// Writes the next `rows` rows of every band (`data`: band after band, of the output's type).
     pub fn write(&mut self, data: RasterData, rows: usize) -> Result<()> {
         self.write_masked(data, rows, None)
@@ -518,16 +536,14 @@ impl StripWriter {
             };
             // The sidecar is merged and staged too, so that one that cannot be merged fails the
             // write with the old file and sidecar both kept.
-            if !pam {
-                return staged.persist().map_err(|e| replace_failed(&self.path, e));
-            }
-            let mut aux = std::ffi::OsString::from(&self.path);
-            aux.push(".aux.xml");
-            let aux = std::path::Path::new(&aux);
-            let xml =
-                crate::drivers::common::band_pam_xml(&crate::drivers::common::read_pam_bytes(aux, self.existed)?, nodata, metadata, table)?;
-            let (_, new_aux) = stage_replace(aux, |f| std::io::Write::write_all(f, &xml).map_err(Error::Io))?;
-            persist_both(staged, new_aux.or_copied()).map_err(|e| replace_failed(&self.path, e))
+            let xml = if pam {
+                let aux = format!("{}.aux.xml", self.path);
+                let old = crate::drivers::common::read_pam_bytes(std::path::Path::new(&aux), self.existed)?;
+                Some(crate::drivers::common::band_pam_xml(&old, nodata, metadata, table)?)
+            } else {
+                None
+            };
+            persist_with_sidecar(staged, &self.path, xml.as_deref())
         });
         if result.is_err() && in_place {
             remove_incomplete_output(&self.path);

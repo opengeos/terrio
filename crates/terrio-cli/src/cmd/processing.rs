@@ -18,10 +18,15 @@ pub struct VectorInput {
 
 impl VectorInput {
     pub(crate) fn open_dataset(&self) -> Result<terrio::VectorDataset> {
+        self.open_dataset_near(None)
+    }
+
+    /// [`Self::open_dataset`], with only the features near the bounds when they are given.
+    pub(crate) fn open_dataset_near(&self, spatial_filter: Option<(f64, f64, f64, f64)>) -> Result<terrio::VectorDataset> {
         super::quiet(|| {
             terrio::memory::open_vector_or_geometries(
                 &self.input,
-                &terrio::VectorOpenOptions { layers: self.layers.clone(), ..Default::default() },
+                &terrio::VectorOpenOptions { layers: self.layers.clone(), spatial_filter, ..Default::default() },
             )
         })
     }
@@ -67,7 +72,8 @@ impl VectorOutput {
         self.write_with_geometry_types(layers, false)
     }
 
-    fn write_with_geometry_types(&self, mut layers: Vec<Layer>, preserve: bool) -> Result<()> {
+    /// Writes the layers; with `preserve`, a GeoPackage declares each layer's own geometry type.
+    pub(crate) fn write_with_geometry_types(&self, mut layers: Vec<Layer>, preserve: bool) -> Result<()> {
         if let Some(name) = &self.nln {
             if layers.len() != 1 {
                 return Err(Error::InvalidArgument("--nln requires a single input layer; choose one with --layer".into()));
@@ -86,8 +92,7 @@ impl VectorOutput {
         } else {
             WriteMode::Create
         };
-        let preserve_declared_geometry_type =
-            preserve && driver.or_else(|| VectorDriver::for_extension(&self.output)) == Some(VectorDriver::GPKG);
+        let preserve_declared_geometry_type = preserve && self.driver()? == Some(VectorDriver::GPKG);
         write_vector_with_mode(
             &layers,
             &self.output,
@@ -106,18 +111,15 @@ pub struct GeometryArgs {
 }
 
 pub fn centroid(a: GeometryArgs) -> Result<()> {
-    let layers = a.input.open()?.iter().map(terrio::ops::geometry::centroids).collect::<Result<Vec<_>>>()?;
-    a.output.write(layers)
+    super::vector_geom::run_op(&a.input, &a.output, terrio::ops::vector_geom::GeometryOp::Centroid)
 }
 
 pub fn singlepart(a: GeometryArgs) -> Result<()> {
-    let layers = a.input.open()?.iter().map(terrio::ops::geometry::singleparts).collect();
-    a.output.write(layers)
+    super::vector_geom::run_op(&a.input, &a.output, terrio::ops::vector_geom::GeometryOp::Singlepart)
 }
 
 pub fn vertices(a: GeometryArgs) -> Result<()> {
-    let layers = a.input.open()?.iter().map(terrio::ops::geometry::vertices).collect();
-    a.output.write(layers)
+    super::vector_geom::run_op(&a.input, &a.output, terrio::ops::vector_geom::GeometryOp::Vertices)
 }
 
 #[derive(clap::Args)]
@@ -135,9 +137,11 @@ pub struct BufferArgs {
 }
 
 pub fn buffer(a: BufferArgs) -> Result<()> {
-    let options = terrio::ops::topology::BufferOptions { distance: a.distance, quadrant_segments: a.quadrant_segments };
-    let layers = a.input.open()?.iter().map(|l| terrio::ops::topology::buffer(l, &options)).collect::<Result<_>>()?;
-    a.output.write(layers)
+    super::vector_geom::run_op(
+        &a.input,
+        &a.output,
+        terrio::ops::vector_geom::GeometryOp::Buffer { distance: a.distance, quadrant_segments: a.quadrant_segments },
+    )
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -200,12 +204,11 @@ pub fn dissolve(a: DissolveArgs) -> Result<()> {
 }
 
 pub fn validity(a: GeometryArgs) -> Result<()> {
-    a.output.write(a.input.open()?.iter().map(terrio::ops::topology::validity).collect())
+    super::vector_geom::run_op(&a.input, &a.output, terrio::ops::vector_geom::GeometryOp::Validity)
 }
 
 pub fn make_valid(a: GeometryArgs) -> Result<()> {
-    let layers = a.input.open()?.iter().map(terrio::ops::topology::make_valid).collect::<Result<_>>()?;
-    a.output.write(layers)
+    super::vector_geom::run_op(&a.input, &a.output, terrio::ops::vector_geom::GeometryOp::MakeValid)
 }
 
 #[derive(clap::Args)]
@@ -381,7 +384,8 @@ pub struct ZonalArgs {
     sources: SampleArgs,
     /// Statistics, comma-separated: count,min,max,mean,sum,stddev,variance,cv,median,
     /// quantile_P (P from 0 to 100, e.g. quantile_25),mode (alias majority),minority,variety,
-    /// weighted_mean,weighted_sum,weighted_stddev. Uses population standard deviation.
+    /// valid_fraction (share of the zone covered by valid pixels, 0 to 1),
+    /// frac_V (share of the zone equal to the value V, e.g. frac_41),weighted_mean,weighted_sum,weighted_stddev. Uses population standard deviation.
     #[arg(long, value_delimiter = ',', default_value = "count,min,max,mean,sum,stddev")]
     stats: Vec<String>,
     /// Include every pixel touched by each polygon, instead of pixels whose centres are inside.
@@ -712,6 +716,7 @@ pub fn contour(a: ContourArgs) -> Result<()> {
     // Read by window a strip of rows at a time: a large DEM is never held whole. An input the
     // lazy reader refuses, or a `GDAL:` path, is read whole, as `terrio translate` opens inputs.
     let mut src = super::quiet(|| terrio::open_raster_lazy_or_whole(&a.input))?.into_lazy();
+    let defaults = terrio::ops::contour::ContourOptions::default();
     let options = terrio::ops::contour::ContourOptions {
         band: a.band,
         interval: a.interval,
@@ -725,9 +730,16 @@ pub fn contour(a: ContourArgs) -> Result<()> {
         with_z: a.with_z,
         nodata: a.nodata,
         ignore_nodata: a.ignore_nodata,
-        ..Default::default()
+        layer_name: a.output.nln.clone().unwrap_or(defaults.layer_name),
     };
-    a.output.write(vec![terrio::ops::contour::contour_lazy(&mut src, &options)?])
+    // `--append` and `--overwrite` update an existing file with the whole layer; otherwise the file is
+    // created, or replaced, as the lines are finished.
+    if a.output.append || a.output.overwrite {
+        return a.output.write(vec![terrio::ops::contour::contour_lazy(&mut src, &options)?]);
+    }
+    let driver = a.output.driver()?;
+    let write = terrio::VectorWriteOptions { driver, ..Default::default() };
+    terrio::ops::contour::contour_to_path(&mut src, &options, &a.output.output, &write)
 }
 
 #[cfg(test)]

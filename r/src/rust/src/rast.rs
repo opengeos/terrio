@@ -3,7 +3,7 @@
 
 //! Eager and lazy windowed raster bindings (`TrRast`).
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use savvy::IntoExtPtrSexp;
 use savvy::{
@@ -11,19 +11,129 @@ use savvy::{
     RawSexp, RealSexp, Sexp, StringSexp, savvy,
 };
 use terrio::{
-    CogValidation, CogValidationOptions, CogValidationProfile, Dataset, FloatReadOptions, LazyRaster, RasterDataset, RasterWriteOptions,
-    Window, WindowOptions,
+    CogValidation, CogValidationOptions, CogValidationProfile, DataType, FloatReadOptions, GeoTiffWriter, LazyRaster, Raster,
+    RasterDataset, RasterWriteOptions, WholeDataset, Window, WindowOptions,
     crs::SpatialRef,
     formats::RasterDriver,
     info::{InfoOptions, lazy_raster_info, raster_info},
+    raster::RasterData,
 };
 
 use crate::adapter::{dataset_from_values, extent_to_r, nan_vec_to_real_sxp, parse_raster_driver, parse_srs_opt, srs_to_sexp, to_err};
 use crate::vect::TrVect;
 
+#[derive(Clone, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    unix: (u64, u64, i64, i64),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct LocalFileStamp {
+    main: FileStamp,
+    aux_xml: Option<FileStamp>,
+}
+
+fn file_stamp(path: &str) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let unix = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+    };
+    Some(FileStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        #[cfg(unix)]
+        unix,
+    })
+}
+
+fn local_file_stamp(path: &str) -> Option<LocalFileStamp> {
+    Some(LocalFileStamp { main: file_stamp(path)?, aux_xml: file_stamp(&format!("{path}.aux.xml")) })
+}
+
+fn is_remote_path(path: &str) -> bool {
+    path.contains("://")
+        || path.starts_with("/vsicurl/")
+        || path.starts_with("/vsis3/")
+        || path.starts_with("/vsigs/")
+        || path.starts_with("/vsiaz/")
+        || path.starts_with("/vsioss/")
+        || path.starts_with("/vsiswift/")
+        || path.starts_with("/vsihttp/")
+}
+
+/// Source path and optional local file stamp recorded when opening a lazy raster.
+pub(crate) struct SourcePath {
+    path: String,
+    stamp: Option<LocalFileStamp>,
+}
+
+impl SourcePath {
+    fn from_open_path(path: &str) -> Self {
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut resolved = std::fs::canonicalize(path).ok().and_then(|p| p.into_os_string().into_string().ok());
+        #[cfg(windows)]
+        if let Some(s) = resolved.as_deref() {
+            if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+                resolved = Some(format!(r"\\{unc}"));
+            } else if let Some(local) = s.strip_prefix(r"\\?\") {
+                resolved = Some(local.to_string());
+            }
+        }
+        let stamp = resolved.as_deref().and_then(local_file_stamp);
+        Self { path: resolved.unwrap_or_else(|| path.to_string()), stamp }
+    }
+
+    fn as_fresh_str(&self) -> Option<&str> {
+        if let Some(expected) = &self.stamp
+            && local_file_stamp(&self.path).as_ref() != Some(expected)
+        {
+            return None;
+        }
+        Some(&self.path)
+    }
+
+    fn as_stream_str(&self) -> Option<&str> {
+        if self.stamp.is_none() && !is_remote_path(&self.path) {
+            return None;
+        }
+        self.as_fresh_str()
+    }
+}
+
 pub(crate) enum RastInner {
-    Lazy { lazy: Mutex<LazyRaster> },
+    Lazy { lazy: Mutex<LazyRaster>, source: Option<Box<SourcePath>> },
     Eager { ds: Box<RasterDataset> },
+}
+
+/// Rows of a mask read and written at once by [`write_mask`].
+const MASK_ROWS: usize = 256;
+
+/// Writes the per-dataset mask of `g` as a one-band GeoTIFF; returns whether a cell is invalid.
+fn write_mask(g: &mut LazyRaster, path: &str) -> terrio::Result<bool> {
+    if !g.has_mask() {
+        return Ok(false);
+    }
+    let (cols, rows) = (g.width(), g.height());
+    let raster = Raster { bands: 1, data_type: DataType::U8, metadata: Vec::new(), data: RasterData::U8(Vec::new()), ..g.header().raster };
+    let mut header = RasterDataset::new(raster, false);
+    header.set_geo_transform(g.geo_transform());
+    header.geotransform_present = Some(g.geotransform_present());
+    let mut writer = GeoTiffWriter::create(path, &header, &RasterWriteOptions::default())?;
+    let mut invalid = false;
+    for y in (0..rows).step_by(MASK_ROWS) {
+        let h = MASK_ROWS.min(rows - y);
+        let window = Window::new(0, y, cols, h);
+        let mask = g.read_mask(window, None)?.unwrap_or_else(|| vec![255; cols * h]);
+        invalid |= mask.contains(&0);
+        writer.write_rows(&RasterData::U8(mask), h, None)?;
+    }
+    writer.finish()?;
+    Ok(invalid)
 }
 
 #[savvy]
@@ -37,17 +147,50 @@ impl TrRast {
     }
 
     pub(crate) fn from_lazy(lazy: LazyRaster) -> Self {
-        Self { inner: RastInner::Lazy { lazy: Mutex::new(lazy) } }
+        Self { inner: RastInner::Lazy { lazy: Mutex::new(lazy), source: None } }
     }
 
-    fn dispatch<T>(
+    pub(crate) fn from_lazy_with_source(lazy: LazyRaster, source: SourcePath) -> Self {
+        Self { inner: RastInner::Lazy { lazy: Mutex::new(lazy), source: Some(Box::new(source)) } }
+    }
+
+    pub(crate) fn source_path(&self) -> Option<&str> {
+        match &self.inner {
+            RastInner::Lazy { source: Some(s), .. } => s.as_fresh_str(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn stream_source_path(&self) -> Option<&str> {
+        match &self.inner {
+            RastInner::Lazy { source: Some(s), .. } => s.as_stream_str(),
+            _ => None,
+        }
+    }
+
+    // A raster in memory: without a mask, as its dataset, which holds everything.
+    fn from_memory(raster: LazyRaster) -> savvy::Result<Self> {
+        if raster.has_mask() {
+            return Ok(Self::from_lazy(raster));
+        }
+        let ds = raster.shared_dataset().ok_or_else(|| savvy::Error::new("the raster is not in memory"))?;
+        drop(raster);
+        Ok(Self::from_dataset(Arc::unwrap_or_clone(ds)))
+    }
+
+    // A window with its mask, in memory.
+    pub(crate) fn window(&self, window: Window, options: &WindowOptions) -> savvy::Result<Self> {
+        Self::from_memory(self.to_lazy_handle()?.read_window_masked(window, options).map_err(to_err)?)
+    }
+
+    pub(crate) fn dispatch<T>(
         &self,
         eager: impl FnOnce(&RasterDataset) -> savvy::Result<T>,
         lazy: impl FnOnce(&mut LazyRaster) -> savvy::Result<T>,
     ) -> savvy::Result<T> {
         match &self.inner {
             RastInner::Eager { ds } => eager(ds),
-            RastInner::Lazy { lazy: m } => {
+            RastInner::Lazy { lazy: m, .. } => {
                 let mut guard = m.lock().map_err(|_| savvy::Error::new("Poisoned LazyRaster lock"))?;
                 lazy(&mut guard)
             }
@@ -76,7 +219,13 @@ impl TrRast {
     }
 
     pub(crate) fn materialize_dataset(&self) -> savvy::Result<RasterDataset> {
-        self.dispatch(|ds| Ok(ds.clone()), |g| g.read().map_err(to_err))
+        self.dispatch(
+            |ds| Ok(ds.clone()),
+            |g| match g.dataset() {
+                Some(ds) => Ok(ds.clone()),
+                None => g.read().map_err(to_err),
+            },
+        )
     }
 
     // A window-capable `LazyRaster` sharing this one's reader, without reading pixels.
@@ -93,9 +242,6 @@ impl TrRast {
 
     pub(crate) fn to_bytes_vec(&self, filename: &str, mut opts: RasterWriteOptions) -> savvy::Result<Vec<u8>> {
         let mut lazy = self.to_lazy_handle()?;
-        if opts.source_block_size.is_none() {
-            opts.source_block_size = lazy.block_size();
-        }
         opts = lazy.with_copied_overviews(filename, &opts).map_err(to_err)?;
         lazy.prepare_output_mask(filename, &mut opts, Window::full(lazy.width(), lazy.height()), None).map_err(to_err)?;
         let ds = self.materialize_dataset()?;
@@ -138,10 +284,9 @@ impl TrRast {
     pub fn open_path(path: &str, lazy: bool) -> savvy::Result<Self> {
         // Core reads formats without a windowed reader whole, so its errors are real ones.
         if lazy {
-            Ok(Self::from_lazy(LazyRaster::open(path).map_err(to_err)?))
+            Ok(Self::from_lazy_with_source(LazyRaster::open(path).map_err(to_err)?, SourcePath::from_open_path(path)))
         } else {
-            let ds = terrio::open_raster(path).map_err(to_err)?;
-            Ok(Self::from_dataset(ds))
+            Self::from_memory(LazyRaster::open_whole(path).map_err(to_err)?)
         }
     }
 
@@ -150,8 +295,7 @@ impl TrRast {
         if lazy {
             Ok(Self::from_lazy(terrio::memory::open_raster_lazy_bytes(bytes, name).map_err(to_err)?))
         } else {
-            let ds = terrio::memory::open_raster_bytes(bytes, name).map_err(to_err)?;
-            Ok(Self::from_dataset(ds))
+            Self::from_memory(terrio::memory::open_raster_whole_bytes(bytes, name).map_err(to_err)?)
         }
     }
 
@@ -311,6 +455,15 @@ impl TrRast {
         Ok(out.into())
     }
 
+    // Writes the per-dataset mask (0 for invalid cells) as a one-band Byte GeoTIFF on the raster's
+    // grid, some rows at a time. `FALSE` when no cell is invalid (without a mask, no file is written).
+    pub fn write_mask(&self, path: &str) -> savvy::Result<Sexp> {
+        let invalid = self.dispatch(|_| Ok(false), |g| write_mask(g, path).map_err(to_err))?;
+        let mut out = OwnedLogicalSexp::new(1)?;
+        out.set_elt(0, invalid)?;
+        Ok(out.into())
+    }
+
     // Read all pixel values as `f64` (band-major, row-major top-down; nodata & masks mapped to `NA_real_`).
     pub fn values(&self, unscale: bool) -> savvy::Result<Sexp> {
         let opts = FloatReadOptions { bands: Vec::new(), overview: None, unscale };
@@ -344,19 +497,27 @@ impl TrRast {
             band_vec.push(b as usize);
         }
         let ov = if overview >= 0 { Some(overview as usize) } else { None };
+        let needs_unscale = unscale
+            && self.dispatch_ok(
+                |ds| has_non_identity_scale(ds, &band_vec),
+                |g| {
+                    has_non_identity_scale(&g.header(), &band_vec)
+                        || has_mixed_band_types(g, &band_vec)
+                        || has_inexact_64bit_nodata(g, &band_vec, ov)
+                },
+            )?;
+
+        if !needs_unscale {
+            let wopts = WindowOptions { bands: band_vec, overview: ov };
+            return self.window(win, &wopts);
+        }
 
         let all_names = self.descriptions()?;
         let srs = self.srs()?;
         let mut lazy = self.to_lazy_handle()?;
         let total_bands = lazy.band_count();
-        let chosen_bands: Vec<usize> = if band_vec.is_empty() { (1..=total_bands).collect() } else { band_vec.clone() };
+        let chosen_bands: Vec<usize> = if band_vec.is_empty() { (1..=total_bands).collect() } else { band_vec };
         let chosen_names: Vec<String> = chosen_bands.iter().map(|&b1| all_names.get(b1 - 1).cloned().unwrap_or_default()).collect();
-
-        if !unscale {
-            let wopts = WindowOptions { bands: band_vec, overview: ov };
-            let ds = lazy.read_window(win, &wopts).map_err(to_err)?;
-            return Ok(Self::from_dataset(ds));
-        }
 
         let fopts = FloatReadOptions { bands: chosen_bands.clone(), overview: ov, unscale: true };
         let vals = lazy.read_window_f64(win, &fopts).map_err(to_err)?;
@@ -403,6 +564,34 @@ impl TrRast {
     }
 }
 
+fn selected_bands(total: usize, bands: &[usize]) -> Vec<usize> {
+    if bands.is_empty() { (1..=total).collect() } else { bands.iter().copied().filter(|&b| (1..=total).contains(&b)).collect() }
+}
+
+fn has_non_identity_scale(header: &RasterDataset, bands: &[usize]) -> bool {
+    selected_bands(header.band_count(), bands).into_iter().any(|b| terrio::ops::pixel::band_scale_offset(header, b) != (1.0, 0.0))
+}
+
+fn has_mixed_band_types(g: &LazyRaster, bands: &[usize]) -> bool {
+    let chosen = selected_bands(g.band_count(), bands);
+    let Some(&first) = chosen.first() else {
+        return false;
+    };
+    let first_dt = g.band_data_type(first);
+    chosen[1..].iter().any(|&b| g.band_data_type(b) != first_dt)
+}
+
+fn has_inexact_64bit_nodata(g: &LazyRaster, bands: &[usize], overview: Option<usize>) -> bool {
+    if overview.is_none() && g.has_mask() {
+        return false;
+    }
+    const MAX_EXACT_F64_INT: f64 = (1u64 << 53) as f64;
+    selected_bands(g.band_count(), bands).into_iter().any(|b| {
+        matches!(g.band_data_type(b), DataType::I64 | DataType::U64)
+            && g.band_nodata_for_type(b, overview).is_some_and(|nd| nd.abs() >= MAX_EXACT_F64_INT)
+    })
+}
+
 fn cog_validation_options(strict: bool, profile: &str, has_full_check: bool, full_check: bool) -> savvy::Result<CogValidationOptions> {
     let prof = match profile {
         "rio-cogeo" => CogValidationProfile::RioCogeo,
@@ -442,14 +631,12 @@ enum OpenedBytes {
 // Open a raster or vector dataset from an in-memory raw byte buffer (`terrio::memory`).
 #[savvy]
 pub fn tr_open_bytes_impl(raw: RawSexp, filename: &str, lazy: bool) -> savvy::Result<Sexp> {
-    let bytes = raw.as_slice().to_vec();
     let opened = if lazy {
-        let r = terrio::memory::open_raster_lazy_bytes(bytes, filename).map_err(to_err)?;
-        OpenedBytes::Raster(TrRast::from_lazy(r))
+        OpenedBytes::Raster(TrRast::open_bytes(raw, filename, lazy)?)
     } else {
-        match terrio::memory::open_bytes(bytes, filename).map_err(to_err)? {
-            Dataset::Raster(ds) => OpenedBytes::Raster(TrRast::from_dataset(ds)),
-            Dataset::Vector(ds) => OpenedBytes::Vector(TrVect { ds, layer_idx: 0 }),
+        match terrio::memory::open_whole_bytes(raw.as_slice().to_vec(), filename).map_err(to_err)? {
+            WholeDataset::Raster(raster) => OpenedBytes::Raster(TrRast::from_memory(*raster)?),
+            WholeDataset::Vector(ds) => OpenedBytes::Vector(TrVect { ds, layer_idx: 0 }),
         }
     };
     let kind_str = match &opened {
@@ -538,14 +725,14 @@ mod bytes_tests {
   <Folder><name>layer_a</name><Placemark><name>a</name><Point><coordinates>0,0</coordinates></Point></Placemark></Folder>
   <Folder><name>layer_b</name><Placemark><name>b</name><Point><coordinates>1,1</coordinates></Point></Placemark></Folder>
 </Document></kml>"#;
-        let Dataset::Vector(ds) = terrio::memory::open_bytes(kml.to_vec(), "multi.kml").unwrap() else {
+        let terrio::Dataset::Vector(ds) = terrio::memory::open_bytes(kml.to_vec(), "multi.kml").unwrap() else {
             panic!("expected vector dataset");
         };
         let names: Vec<&str> = ds.layers.iter().map(|l| l.name.as_str()).collect();
         assert_eq!(names, vec!["layer_a", "layer_b"]);
 
         let gpkg_all = terrio::memory::write_vector_bytes(&ds.layers, "all.gpkg", &terrio::VectorWriteOptions::default()).unwrap();
-        let Dataset::Vector(back_all) = terrio::memory::open_bytes(gpkg_all, "all.gpkg").unwrap() else {
+        let terrio::Dataset::Vector(back_all) = terrio::memory::open_bytes(gpkg_all, "all.gpkg").unwrap() else {
             panic!("expected vector dataset");
         };
         let back_names: Vec<&str> = back_all.layers.iter().map(|l| l.name.as_str()).collect();
@@ -554,5 +741,31 @@ mod bytes_tests {
         let err = terrio::memory::open_raster_lazy_bytes(b"{\"type\":\"FeatureCollection\",\"features\":[]}".to_vec(), "pts.geojson")
             .unwrap_err();
         assert!(err.to_string().contains("vector dataset, not a raster"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn source_path_tracks_sidecars_and_filters_relative_subdatasets() {
+        let dir = std::env::temp_dir().join(format!("terrio_r_source_path_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tif = dir.join("src.tif");
+        std::fs::write(&tif, b"abc").unwrap();
+        let sp = SourcePath::from_open_path(tif.to_str().unwrap());
+        assert!(sp.as_stream_str().is_some());
+
+        // Creating an .aux.xml sidecar invalidates the stamp.
+        let aux = dir.join("src.tif.aux.xml");
+        std::fs::write(&aux, b"<PAMDataset/>").unwrap();
+        assert!(sp.as_fresh_str().is_none());
+        assert!(sp.as_stream_str().is_none());
+
+        // Remote URLs keep streaming; relative subdataset strings fall back on non-VRT warps.
+        let url = SourcePath::from_open_path("https://example.com/a.tif");
+        assert_eq!(url.as_stream_str(), Some("https://example.com/a.tif"));
+        let sub = SourcePath::from_open_path("NETCDF:\"data/x.nc\":temp");
+        assert_eq!(sub.as_fresh_str(), Some("NETCDF:\"data/x.nc\":temp"));
+        assert!(sub.as_stream_str().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

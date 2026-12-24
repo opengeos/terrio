@@ -153,9 +153,8 @@ jxl = ["dep:jxl-oxide"]
 ## WebP: the WebP raster driver, WebP tiles of GeoPackage, MBTiles, PMTiles and tile folders, and
 ## WebP-compressed GeoTIFF chunks (read and written), with image-webp and webp-rust.
 webp = ["dep:image-webp", "dep:webp-rust", "tiff/webp"]
-## The CRS fallback, wbprojection: projection methods terrio-crs does not implement, GDAL-style
-## WKT and netCDF CF grid mappings built from a CRS's parameters, and loose EPSG identification
-## of WKT and PROJ strings. Without it, terrio-crs's EPSG registry alone: the stored WKT is
+## The CRS fallback, wbprojection: GDAL-style WKT and netCDF CF grid mappings built from a CRS's
+## parameters, and loose EPSG identification of WKT and PROJ strings. Without it, terrio-crs's EPSG registry alone: the stored WKT is
 ## written, and netCDF files carry CRSs other than rotated poles as WKT (`crs_wkt`,
 ## `spatial_ref`), without CF grid-mapping parameters.
 crs-fallback = ["dep:wbprojection", "terrio-crs/wbprojection-fallback"]
@@ -465,6 +464,10 @@ name = "remote_vector_response"
 path = "tests/remote_vector_response.rs"
 
 [[test]]
+name = "remote_budget"
+path = "tests/remote_budget.rs"
+
+[[test]]
 name = "remote_zarr"
 path = "tests/remote_zarr.rs"
 
@@ -552,3 +555,8 @@ required-features = ["netcdf-hdf5"]
 name = "netcdf_hdf5_windows"
 path = "tests/netcdf_hdf5_windows.rs"
 required-features = ["netcdf-hdf5"]
+
+[[test]]
+name = "raster_clip_lazy"
+path = "tests/raster_clip_lazy.rs"
+required-features = ["remote", "vector-ops"]

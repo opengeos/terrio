@@ -16,7 +16,7 @@ Writes ``crates/terrio-crs/tests/data/has_non_ballpark_operation.tsv``, lines
 
 Usage: python scripts/gen_has_non_ballpark_operation.py
 
-Needs pyproj on PROJ 9.9.0 (conda-forge ``pyproj=3.8.0 proj=9.9.0``) with no grids installed; the
+Needs pyproj on PROJ 9.9.1 (conda-forge ``pyproj=3.8.0 proj=9.9.1``) with no grids installed; the
 network is turned off.
 """
 
@@ -60,7 +60,7 @@ def has(src, dst):
 
 
 def main():
-    assert pyproj.proj_version_str == "9.9.0", pyproj.proj_version_str
+    assert pyproj.proj_version_str == "9.9.1", pyproj.proj_version_str
     pyproj.network.set_network_enabled(False)
     for d in pyproj.datadir.get_data_dir().split(os.pathsep) + [
         pyproj.datadir.get_user_data_dir()

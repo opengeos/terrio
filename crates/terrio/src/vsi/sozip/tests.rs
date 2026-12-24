@@ -896,3 +896,17 @@ fn native_member_reopens_reject_replaced_or_modified_archives() {
     }
     assert!(reopen.open().is_err());
 }
+
+/// A large spool is a file in the directory `TERRIO_TMPDIR` names, not the system's: one that does
+/// not exist fails, naming it.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_large_spool_goes_in_the_configured_temporary_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("spill");
+    crate::config::with_options(&[("TERRIO_TMPDIR", dir.to_str().unwrap())], || {
+        assert!(Spool::new(100 << 20).err().unwrap().to_string().contains("spill"));
+        fs::create_dir(&dir).unwrap();
+        assert!(matches!(Spool::new(100 << 20).unwrap(), Spool::File(_)));
+    });
+}

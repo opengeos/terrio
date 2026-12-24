@@ -1278,10 +1278,6 @@ fn extract(archive: &Location, inner: Option<&str>) -> Result<LocalPath> {
     extract_from(file, archive, inner, &limits, &|_| Ok(()), &|_| {})
 }
 
-/// Fetches byte ranges `(offset, length)` of an archive ahead of reading them.
-#[cfg(not(target_family = "wasm"))]
-type Prefetch<'a> = &'a dyn Fn(&[(u64, u64)]) -> Result<()>;
-
 /// Validates a selected archive entry's extracted path against symlinks, traversal, and destination
 /// collisions, returning its relative path and, when under `member/`, its normalized relative tail
 /// while checking that every entry under `member/` shares one extracted store root.
@@ -1329,7 +1325,7 @@ fn extract_from<R: Read + Seek>(
     archive: &Location,
     inner: Option<&str>,
     limits: &ZipLimits,
-    prefetch: Prefetch,
+    prefetch: crate::sparse::Prefetch<'_>,
     plan: &dyn Fn(Vec<(u64, u64)>),
 ) -> Result<LocalPath> {
     let len = reader.seek(SeekFrom::End(0))?;
@@ -1411,7 +1407,7 @@ pub(crate) fn azure_endpoint_with(account: &str, get: &dyn Fn(&str) -> Option<St
     if let Some(endpoint) = custom_azure_endpoint_with(get) {
         return endpoint;
     }
-    let https = get("CPL_AZURE_USE_HTTPS").is_none_or(|v| !matches!(v.trim().to_ascii_uppercase().as_str(), "NO" | "FALSE" | "OFF" | "0"));
+    let https = get("CPL_AZURE_USE_HTTPS").is_none_or(|v| crate::config::test_bool(v.trim()));
     format!("{}://{account}.blob.core.windows.net", if https { "https" } else { "http" })
 }
 
@@ -2055,6 +2051,68 @@ fn split_stac_source(rest: &str, options_have_equals: bool) -> (&str, Option<&st
     (rest, None, false)
 }
 
+fn url_scheme_end(rest: &str) -> Option<usize> {
+    let mut offset = 0;
+    loop {
+        let tail = &rest[offset..];
+        if has_url_scheme(tail) {
+            return tail.find("://").map(|i| offset + i + 3);
+        }
+        if has_vsi_prefix(tail)
+            && let Some(slash) = tail[1..].find('/')
+        {
+            offset += slash + 2;
+            continue;
+        }
+        return None;
+    }
+}
+
+pub(crate) fn is_existing_zarr_store(path: &Path) -> bool {
+    #[cfg(feature = "zarr")]
+    {
+        crate::drivers::zarr::is_zarr(path)
+    }
+    #[cfg(not(feature = "zarr"))]
+    {
+        path.exists()
+    }
+}
+
+pub(crate) fn strip_icechunk_prefix(s: &str) -> &str {
+    if s.get(..9).is_some_and(|p| p.eq_ignore_ascii_case("ICECHUNK:")) { &s[9..] } else { s }
+}
+
+/// Splits the unquoted body after `ZARR:` into `(store, optional_array_path)`,
+/// skipping a leading URL scheme (`scheme://` or `/vsi.../scheme://`) or Windows drive prefix
+/// (`C:`), and never splitting inside a URL query (`?`) or fragment (`#`).
+pub(crate) fn split_unquoted_zarr(rest: &str) -> (&str, Option<&str>) {
+    let bytes = rest.as_bytes();
+    let (after_prefix, is_url) = if let Some(scheme_end) = url_scheme_end(rest) {
+        (scheme_end, true)
+    } else if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (cfg!(windows) || rest[2..].contains(":/")) {
+        (2, false)
+    } else {
+        (0, false)
+    };
+    let search = if is_url {
+        let limit = rest[after_prefix..].find(['?', '#']).map_or(rest.len(), |i| after_prefix + i);
+        &rest[after_prefix..limit]
+    } else {
+        &rest[after_prefix..]
+    };
+    if let Some(rel) = search.find(":/") {
+        let at = after_prefix + rel;
+        if at > 0 {
+            let array = &rest[at + 1..];
+            if !array.starts_with("//") {
+                return (&rest[..at], Some(array));
+            }
+        }
+    }
+    (rest, None)
+}
+
 /// Resolves a local path for a reader that a language binding reopens later (or the local backing
 /// path inside a supported lazy raster selector such as `NETCDF:`, `HDF5:`, `ZARR:`, `GPKG:`,
 /// `GTI:`, `STACTA:`, `STACIT:`, `STAC:`, or `item.json!asset`, or the archive of a member of a
@@ -2121,7 +2179,7 @@ pub fn absolutize_reader_path(path: &str) -> (String, bool) {
         .filter(|p| p.eq_ignore_ascii_case("ZARR:"))
         .and_then(|_| trimmed[5..].strip_prefix("\"/vsiicechunk/{")?.split_once("}\""))
     {
-        let repository = repository.strip_prefix("ICECHUNK:").unwrap_or(repository);
+        let repository = strip_icechunk_prefix(repository);
         let (name, reopens) = absolutize_reader_path(&format!("ICECHUNK:{repository}"));
         return (format!("{}\"/vsiicechunk/{{{}}}\"{array}", &trimmed[..5], &name[9..]), reopens);
     } else if let Some(rest) = trimmed.get(..5).filter(|p| p.eq_ignore_ascii_case("ZARR:")).map(|_| &trimmed[5..])
@@ -2139,16 +2197,23 @@ pub fn absolutize_reader_path(path: &str) -> (String, bool) {
                 return (path.to_owned(), !is_relative_local(store));
             }
         } else {
-            if let Some(abs) = absolutize_local(rest) {
-                if !abs.starts_with('"') {
-                    return (format!("{prefix}{abs}"), true);
+            let (store, array) = if matches!(Location::parse(rest), Location::Local(p) if is_existing_zarr_store(&p)) {
+                (rest, None)
+            } else {
+                split_unquoted_zarr(rest)
+            };
+            let suffix = array.map_or(String::new(), |a| format!(":{a}"));
+            if let Some(abs) = absolutize_local(store) {
+                let unquoted = format!("{abs}{suffix}");
+                if !abs.starts_with('"') && split_unquoted_zarr(&unquoted) == (abs.as_str(), array) {
+                    return (format!("{prefix}{unquoted}"), true);
                 }
                 if !abs.contains('"') {
-                    return (format!("{prefix}\"{abs}\""), true);
+                    return (format!("{prefix}\"{abs}\"{suffix}"), true);
                 }
                 return (path.to_owned(), false);
             }
-            return (path.to_owned(), !is_relative_local(rest));
+            return (path.to_owned(), !is_relative_local(store));
         }
     } else if let Some(rest) = path.get(..5).filter(|p| p.eq_ignore_ascii_case("GPKG:")).map(|_| &path[5..]) {
         if let Some((file, table)) = rest.rsplit_once(':')
@@ -2452,6 +2517,22 @@ mod tests {
             ("AZURE_STORAGE_CONNECTION_STRING", "DefaultEndpointsProtocol=http;AccountName=a;BlobEndpoint=http://127.0.0.1:9/a;"),
         ];
         assert_eq!(azure_url(&cs, "/vsiaz/c/b.tif"), "http://127.0.0.1:9/a/c/b.tif", "BlobEndpoint wins");
+    }
+
+    /// `CPL_AZURE_USE_HTTPS` turns HTTPS off for GDAL's false words alone, after trimming: an
+    /// unknown or blank value keeps it.
+    #[test]
+    fn azure_uses_https_unless_told_not_to() {
+        let scheme = |value: Option<&str>| {
+            let url = azure_endpoint_with("acct", &|key| if key == "CPL_AZURE_USE_HTTPS" { value.map(Into::into) } else { None });
+            url.split("://").next().unwrap().to_string()
+        };
+        for value in ["NO", "false", "Off", "0", " no "] {
+            assert_eq!(scheme(Some(value)), "http", "{value:?}");
+        }
+        for value in [None, Some("YES"), Some("1"), Some("n"), Some("never"), Some(""), Some("  ")] {
+            assert_eq!(scheme(value), "https", "{value:?}");
+        }
     }
 
     /// Catches a name written as a location that terrio reads as a local path (a URL whose scheme
@@ -3147,5 +3228,65 @@ mod tests {
         assert_eq!(shown_local_path(&chain), chain);
         assert!(wraps_location("AA:a:b:ftp://user:SECRET@host/file.tif"));
         assert!(!wraps_location("C:\\data\\file.tif"));
+    }
+
+    #[test]
+    fn split_unquoted_zarr_handles_local_drive_and_url_selectors() {
+        assert_eq!(split_unquoted_zarr("rel.zarr:/arr"), ("rel.zarr", Some("/arr")));
+        assert_eq!(split_unquoted_zarr("/tmp/store.zarr:/grp/arr"), ("/tmp/store.zarr", Some("/grp/arr")));
+        assert_eq!(split_unquoted_zarr("C:/data/store.zarr:/var"), ("C:/data/store.zarr", Some("/var")));
+        assert_eq!(split_unquoted_zarr("https://host:8080/a.zarr:/v"), ("https://host:8080/a.zarr", Some("/v")));
+        assert_eq!(split_unquoted_zarr("/vsicurl/https://host/a.zarr:/v"), ("/vsicurl/https://host/a.zarr", Some("/v")));
+        assert_eq!(split_unquoted_zarr("/vsicurl//vsicurl/https://host/a.zarr:/v"), ("/vsicurl//vsicurl/https://host/a.zarr", Some("/v")));
+        assert_eq!(split_unquoted_zarr("https://host/a.zarr"), ("https://host/a.zarr", None));
+        assert_eq!(split_unquoted_zarr("https://host/a.zarr?token=a:/b"), ("https://host/a.zarr?token=a:/b", None));
+        assert_eq!(split_unquoted_zarr("https://host/a.zarr#frag:/v"), ("https://host/a.zarr#frag:/v", None));
+        assert_eq!(split_unquoted_zarr("/vsicurl/https://host/a.zarr?sig=x:/y"), ("/vsicurl/https://host/a.zarr?sig=x:/y", None));
+        assert_eq!(
+            split_unquoted_zarr("/vsicurl//vsicurl/https://host/a.zarr?sig=x:/y"),
+            ("/vsicurl//vsicurl/https://host/a.zarr?sig=x:/y", None)
+        );
+        #[cfg(not(windows))]
+        assert_eq!(split_unquoted_zarr("a:/temp"), ("a", Some("/temp")));
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("rel.zarr");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join(".zgroup"), b"{\"zarr_format\":2}").unwrap();
+        let Some(rel) = pathdiff_relative(&store) else { return };
+        let abs = std::path::absolute(&rel).unwrap();
+        let (resolved, can_reopen) = absolutize_reader_path(&format!("ZARR:{}:/v", rel.display()));
+        assert!(can_reopen);
+        assert_eq!(resolved, format!("ZARR:{}:/v", abs.display()));
+
+        let ic = dir.path().join("repo.icechunk");
+        std::fs::create_dir_all(&ic).unwrap();
+        if let Some(rel_ic) = pathdiff_relative(&ic) {
+            let abs_ic = std::path::absolute(&rel_ic).unwrap();
+            let (resolved_ic, can_reopen_ic) =
+                absolutize_reader_path(&format!("ZARR:\"/vsiicechunk/{{icechunk:{}?tag=v1}}\":/dem", rel_ic.display()));
+            assert!(can_reopen_ic);
+            assert_eq!(resolved_ic, format!("ZARR:\"/vsiicechunk/{{{}?tag=v1}}\":/dem", abs_ic.display()));
+        }
+
+        #[cfg(unix)]
+        {
+            let colon_parent = dir.path().join("run:");
+            let colon_store = colon_parent.join("cube.zarr");
+            std::fs::create_dir_all(&colon_store).unwrap();
+            std::fs::write(colon_store.join(".zgroup"), b"{\"zarr_format\":2}").unwrap();
+            if let Some(rel_colon) = pathdiff_relative(&colon_store) {
+                let abs_colon = std::path::absolute(&rel_colon).unwrap();
+                let (resolved_colon, can_reopen_colon) = absolutize_reader_path(&format!("ZARR:{}", rel_colon.display()));
+                assert!(can_reopen_colon);
+                assert_eq!(resolved_colon, format!("ZARR:\"{}\"", abs_colon.display()));
+            }
+            // A non-Zarr directory whose name matches `<store>:/v` must not shadow the selector.
+            let decoy_dir = dir.path().join("rel.zarr:/v");
+            std::fs::create_dir_all(&decoy_dir).unwrap();
+            let (resolved_sel, can_reopen_sel) = absolutize_reader_path(&format!("ZARR:{}:/v", rel.display()));
+            assert!(can_reopen_sel);
+            assert_eq!(resolved_sel, format!("ZARR:{}:/v", abs.display()));
+        }
     }
 }

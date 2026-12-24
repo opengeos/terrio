@@ -558,6 +558,84 @@ fn vector_geometry_commands_stream_and_write_whole_layers() {
 }
 
 #[test]
+fn set_geom_type_writes_the_requested_declaration_to_a_geopackage() {
+    use terrio::GeometryType::{MultiPolygon, Point, Polygon};
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let square = r#"{"type":"Feature","properties":{},"geometry":{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,0]]]}}"#;
+    let point = r#"{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1,1]}}"#;
+    let collection = |f: &str| format!(r#"{{"type":"FeatureCollection","features":[{f}]}}"#);
+    std::fs::write(d.join("polygons.geojson"), collection(square)).unwrap();
+    std::fs::write(d.join("mixed.geojson"), collection(&format!("{square},{point}"))).unwrap();
+    let source = |name: &str| {
+        let mut l = terrio::open_vector(d.join(name).to_str().unwrap(), &Default::default()).unwrap().layers.remove(0);
+        l.name = name.split('.').next().unwrap().into();
+        l
+    };
+    terrio::write_vector(&[source("polygons.geojson"), source("mixed.geojson")], d.join("two.gpkg").to_str().unwrap(), &Default::default())
+        .unwrap();
+    // (input, options, the declared type or the refusal); the feature types stay with --layer-only.
+    type Declared = Result<Option<terrio::GeometryType>, &'static str>;
+    let cases: &[(&str, &[&str], Declared)] = &[
+        ("polygons.geojson", &["--layer-only", "--geometry-type", "GEOMETRY"], Ok(None)),
+        ("polygons.geojson", &["--geometry-type", "GEOMETRY"], Ok(None)),
+        ("polygons.geojson", &["--layer-only", "--geometry-type", "POLYGON"], Ok(Some(Polygon))),
+        ("polygons.geojson", &["--layer-only", "--geometry-type", "POINT"], Err("does not match declared Point")),
+        // Without a type by name, the features' type is declared, also for an input that has none.
+        ("polygons.geojson", &["--layer-only"], Ok(Some(Polygon))),
+        ("polygons.geojson", &["--layer-only", "--multi"], Ok(Some(Polygon))),
+        ("polygons.geojson", &["--layer-only", "--dim", "XYZ"], Ok(Some(Polygon))),
+        ("polygons.geojson", &["--multi"], Ok(Some(MultiPolygon))),
+        ("polygons.geojson", &["--feature-only", "--multi"], Ok(Some(MultiPolygon))),
+        ("polygons.geojson", &["--feature-only", "--geometry-type", "GEOMETRY"], Ok(Some(Polygon))),
+        ("mixed.geojson", &["--layer-only", "--geometry-type", "GEOMETRY"], Ok(None)),
+        // Features that cannot be converted are kept, and the inferred type covers them.
+        ("mixed.geojson", &["--geometry-type", "POLYGON"], Ok(None)),
+        ("mixed.geojson", &["--geometry-type", "POINT", "--skip"], Ok(Some(Point))),
+        ("two.gpkg", &["--layer-only", "--geometry-type", "GEOMETRY"], Ok(None)),
+    ];
+    for (input, options, expected) in cases {
+        // Without a flag features are streamed; --overwrite and --append write whole layers.
+        for mode in [None, Some("--overwrite"), Some("--append")] {
+            let output = d.join("out.gpkg");
+            let _ = std::fs::remove_file(&output);
+            match mode {
+                None => std::fs::write(&output, "old").unwrap(),
+                // Replaces the layers of the same names.
+                Some("--overwrite") => {
+                    let existing = terrio::open_vector(d.join(input).to_str().unwrap(), &Default::default()).unwrap();
+                    terrio::write_vector(&existing.layers, output.to_str().unwrap(), &Default::default()).unwrap();
+                }
+                _ => {}
+            }
+            let before = std::fs::read(&output).ok();
+            let mut args = vec!["set-geom-type", input, "out.gpkg"];
+            args.extend(options.iter());
+            args.extend(mode);
+            let run = run(&args, d);
+            let stderr = String::from_utf8_lossy(&run.stderr);
+            match expected {
+                Ok(declared) => {
+                    assert!(run.status.success(), "{args:?}: {stderr}");
+                    let out = terrio::open_vector(output.to_str().unwrap(), &Default::default()).unwrap();
+                    assert_eq!(out.layers.len(), if *input == "two.gpkg" { 2 } else { 1 }, "{args:?}");
+                    for l in &out.layers {
+                        assert_eq!(l.geom_type, *declared, "{args:?}");
+                    }
+                }
+                Err(message) => {
+                    assert!(!run.status.success(), "{args:?}");
+                    assert!(stderr.contains(message), "{args:?}: {stderr}");
+                    assert_eq!(std::fs::read(&output).ok(), before, "{args:?}: a refusal keeps the existing file");
+                }
+            }
+        }
+    }
+    // The other formats have no such declaration and are written as before.
+    ok(&["set-geom-type", "polygons.geojson", "out.geojson", "--layer-only", "--geometry-type", "POINT"], d);
+}
+
+#[test]
 fn standalone_simplify_propagates_errors_on_streamed_and_whole_layer_paths() {
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path();
@@ -670,4 +748,363 @@ fn translate_reports_wider_packed_clipping_but_keeps_bilevel_silent() {
             assert!(back.raster.data.to_f64_vec().iter().all(|&v| v == maximum));
         }
     }
+}
+
+#[test]
+fn streamed_centroid_make_valid_and_buffer_match_whole_layer_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::write(
+        d.join("mixed.geojson"),
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"id":1},"geometry":{"type":"Polygon","coordinates":[[[0,0],[2,0],[2,2],[0,2],[0,0]]]}},{"type":"Feature","properties":{"id":2},"geometry":{"type":"LineString","coordinates":[]}},{"type":"Feature","properties":{"id":3},"geometry":null}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("repair.geojson"),
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"name":"bowtie"},"geometry":{"type":"Polygon","coordinates":[[[0,0],[2,2],[0,2],[2,0],[0,0]]]}},{"type":"Feature","properties":{"name":"ok_z"},"geometry":{"type":"Point","coordinates":[5,6,7]}}]}"#,
+    )
+    .unwrap();
+    ok(&["convert", "mixed.geojson", "mixed.gpkg"], d);
+    ok(&["convert", "repair.geojson", "repair.gpkg"], d);
+
+    let assert_same_layer = |left: &terrio::Layer, right: &terrio::Layer| {
+        assert_eq!(left.geom_type, right.geom_type);
+        let fields = |l: &terrio::Layer| l.schema.fields().iter().map(|f| (f.name.clone(), f.field_type)).collect::<Vec<_>>();
+        assert_eq!(fields(left), fields(right));
+        assert_eq!(left.crs.as_ref().map(|c| (c.epsg, c.wkt.as_deref())), right.crs.as_ref().map(|c| (c.epsg, c.wkt.as_deref())));
+        assert_eq!(left.features.len(), right.features.len());
+        for (a, b) in left.features.iter().zip(&right.features) {
+            assert_eq!((a.fid, &a.geometry, &a.attributes), (b.fid, &b.geometry, &b.attributes));
+        }
+    };
+
+    // Streamed vs whole-layer (--overwrite) parity for centroid (including empty & null).
+    ok(&["centroid", "mixed.gpkg", "c_stream.gpkg"], d);
+    ok(&["centroid", "mixed.gpkg", "c_whole.gpkg", "--overwrite"], d);
+    assert_same_layer(&first(&d.join("c_stream.gpkg")), &first(&d.join("c_whole.gpkg")));
+
+    // Streamed vs whole-layer parity for make-valid.
+    ok(&["make-valid", "repair.gpkg", "mv_stream.gpkg"], d);
+    ok(&["make-valid", "repair.gpkg", "mv_whole.gpkg", "--overwrite"], d);
+    assert_same_layer(&first(&d.join("mv_stream.gpkg")), &first(&d.join("mv_whole.gpkg")));
+
+    // Streamed vs whole-layer parity for buffer + error parity leaving no output.
+    ok(&["buffer", "mixed.gpkg", "buf_stream.gpkg", "--distance", "0.25", "--quad-segs", "8"], d);
+    ok(&["buffer", "mixed.gpkg", "buf_whole.gpkg", "--distance", "0.25", "--quad-segs", "8", "--overwrite"], d);
+    assert_same_layer(&first(&d.join("buf_stream.gpkg")), &first(&d.join("buf_whole.gpkg")));
+
+    let invalid_stream = run(&["buffer", "repair.gpkg", "buf_invalid.gpkg", "--distance", "0.25"], d);
+    let invalid_whole = run(&["buffer", "repair.gpkg", "buf_invalid_whole.gpkg", "--distance", "0.25", "--overwrite"], d);
+    assert!(!invalid_stream.status.success());
+    assert!(!invalid_whole.status.success());
+    assert_eq!(String::from_utf8_lossy(&invalid_stream.stderr), String::from_utf8_lossy(&invalid_whole.stderr));
+    assert!(String::from_utf8_lossy(&invalid_stream.stderr).contains("feature 1 is invalid"));
+    assert!(!d.join("buf_invalid.gpkg").exists());
+    assert!(!d.join("buf_invalid_whole.gpkg").exists());
+
+    let mut a = terrio::Layer::new("a");
+    a.push(terrio::Feature { fid: 1, geometry: Some(terrio::Geometry::point(0., 0.)), attributes: vec![] });
+    let mut b = a.clone();
+    b.name = "b".into();
+    terrio::write_vector(&[a, b], d.join("multi.gpkg").to_str().unwrap(), &Default::default()).unwrap();
+    let bad = run(&["buffer", "multi.gpkg", "bad.gpkg", "--distance", "1", "--nln", "one"], d);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("single input layer"));
+    assert!(!d.join("bad.gpkg").exists());
+
+    // Multi-layer GeoPackage must still validate the destination before opening a sink.
+    let remote = run(&["centroid", "multi.gpkg", "http://example.com/out.gpkg"], d);
+    assert!(!remote.status.success());
+    let remote_err = String::from_utf8_lossy(&remote.stderr);
+    assert!(remote_err.contains("http://example.com/out.gpkg") || remote_err.contains("local"), "{remote_err}");
+
+    // Existing hard-linked destination must survive a failed buffer command intact and still
+    // succeed when the input is valid.
+    #[cfg(unix)]
+    {
+        let keep = d.join("keep.geojson");
+        let link = d.join("keep_link.geojson");
+        let original = b"{\"type\":\"FeatureCollection\",\"features\":[]}\n";
+        std::fs::write(&keep, original).unwrap();
+        std::fs::hard_link(&keep, &link).unwrap();
+        let failed = run(&["buffer", "repair.gpkg", "keep.geojson", "--distance", "0.25"], d);
+        assert!(!failed.status.success());
+        assert_eq!(std::fs::read(&keep).unwrap(), original);
+        assert_eq!(std::fs::read(&link).unwrap(), original);
+
+        ok(&["centroid", "mixed.gpkg", "keep.geojson"], d);
+        assert_eq!(first(&keep).features.len(), 3);
+    }
+}
+
+#[test]
+fn streamed_is_valid_matches_whole_layer_and_handles_field_collisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+
+    let mut layer = terrio::Layer::new("polys");
+    layer.geom_type = Some(terrio::GeometryType::Polygon);
+    terrio::crs::SpatialRef::from_epsg(4326).unwrap().apply_to_layer(&mut layer);
+    layer.schema.add_field(terrio::FieldDef::new("is_valid", terrio::FieldType::Text));
+    layer.schema.add_field(terrio::FieldDef::new("valid_reason", terrio::FieldType::Integer));
+    layer.push(terrio::Feature {
+        fid: 1,
+        geometry: Some(terrio::Geometry::Polygon {
+            exterior: terrio::vector::Ring(vec![
+                terrio::vector::Coord::xyz(0., 0., 5.),
+                terrio::vector::Coord::xyz(2., 0., 5.),
+                terrio::vector::Coord::xyz(2., 2., 5.),
+                terrio::vector::Coord::xyz(0., 2., 5.),
+                terrio::vector::Coord::xyz(0., 0., 5.),
+            ]),
+            interiors: vec![],
+        }),
+        attributes: vec![terrio::FieldValue::Text("keep".into()), terrio::FieldValue::Integer(10)],
+    });
+    layer.push(terrio::Feature {
+        fid: 2,
+        geometry: Some(terrio::Geometry::Polygon {
+            exterior: terrio::vector::Ring(vec![
+                terrio::vector::Coord::xy(0., 0.),
+                terrio::vector::Coord::xy(2., 2.),
+                terrio::vector::Coord::xy(0., 2.),
+                terrio::vector::Coord::xy(2., 0.),
+                terrio::vector::Coord::xy(0., 0.),
+            ]),
+            interiors: vec![],
+        }),
+        attributes: vec![terrio::FieldValue::Text("bowtie".into()), terrio::FieldValue::Integer(20)],
+    });
+    layer.push(terrio::Feature {
+        fid: 3,
+        geometry: Some(terrio::Geometry::Polygon { exterior: terrio::vector::Ring(vec![]), interiors: vec![] }),
+        attributes: vec![terrio::FieldValue::Text("empty".into()), terrio::FieldValue::Integer(30)],
+    });
+    layer.push(terrio::Feature {
+        fid: 4,
+        geometry: None,
+        attributes: vec![terrio::FieldValue::Text("null".into()), terrio::FieldValue::Integer(40)],
+    });
+    terrio::write_vector(&[layer], d.join("in.gpkg").to_str().unwrap(), &Default::default()).unwrap();
+
+    ok(&["is-valid", "in.gpkg", "v_stream.gpkg"], d);
+    ok(&["is-valid", "in.gpkg", "v_whole.gpkg", "--overwrite"], d);
+    let s = first(&d.join("v_stream.gpkg"));
+    let w = first(&d.join("v_whole.gpkg"));
+    assert_eq!(s.geom_type, w.geom_type);
+    assert_eq!(s.crs.as_ref().map(|c| (c.epsg, c.wkt.as_deref())), w.crs.as_ref().map(|c| (c.epsg, c.wkt.as_deref())));
+    assert_eq!(s.crs.as_ref().and_then(|c| c.epsg), Some(4326));
+    assert_eq!(
+        s.schema.fields().iter().map(|f| (f.name.clone(), f.field_type)).collect::<Vec<_>>(),
+        vec![
+            ("is_valid".into(), terrio::FieldType::Text),
+            ("valid_reason".into(), terrio::FieldType::Integer),
+            ("is_valid_2".into(), terrio::FieldType::Boolean),
+            ("valid_reason_2".into(), terrio::FieldType::Text),
+        ]
+    );
+    assert_eq!(
+        w.schema.fields().iter().map(|f| (f.name.clone(), f.field_type)).collect::<Vec<_>>(),
+        s.schema.fields().iter().map(|f| (f.name.clone(), f.field_type)).collect::<Vec<_>>()
+    );
+    assert_eq!(s.features.len(), w.features.len());
+    for (a, b) in s.features.iter().zip(&w.features) {
+        assert_eq!((a.fid, &a.geometry, &a.attributes), (b.fid, &b.geometry, &b.attributes));
+    }
+
+    // GeoJSON -> GPKG also streams cleanly.
+    ok(&["convert", "in.gpkg", "in.geojson"], d);
+    ok(&["is-valid", "in.geojson", "v_geojson.gpkg"], d);
+    let g = first(&d.join("v_geojson.gpkg"));
+    assert_eq!(g.features.len(), 4);
+    assert_eq!(g.features[0].attributes[2], terrio::FieldValue::Boolean(true));
+    assert_eq!(g.features[1].attributes[2], terrio::FieldValue::Boolean(false));
+    assert_eq!(g.features[3].attributes[2], terrio::FieldValue::Null);
+
+    // Empty layer keeps CRS, geometry type and appended validity fields in streamed mode.
+    let mut empty = terrio::Layer::new("empty_polys");
+    empty.geom_type = Some(terrio::GeometryType::Polygon);
+    terrio::crs::SpatialRef::from_epsg(4326).unwrap().apply_to_layer(&mut empty);
+    empty.schema.add_field(terrio::FieldDef::new("name", terrio::FieldType::Text));
+    terrio::write_vector(&[empty], d.join("empty.gpkg").to_str().unwrap(), &Default::default()).unwrap();
+    ok(&["is-valid", "empty.gpkg", "empty_stream.gpkg"], d);
+    ok(&["is-valid", "empty.gpkg", "empty_whole.gpkg", "--overwrite"], d);
+    let es = first(&d.join("empty_stream.gpkg"));
+    let ew = first(&d.join("empty_whole.gpkg"));
+    assert_eq!(es.features.len(), 0);
+    assert_eq!(es.geom_type, ew.geom_type);
+    assert_eq!(es.crs.as_ref().and_then(|c| c.epsg), Some(4326));
+    assert_eq!(
+        es.schema.fields().iter().map(|f| (f.name.clone(), f.field_type)).collect::<Vec<_>>(),
+        vec![
+            ("name".into(), terrio::FieldType::Text),
+            ("is_valid".into(), terrio::FieldType::Boolean),
+            ("valid_reason".into(), terrio::FieldType::Text),
+        ]
+    );
+    assert_eq!(
+        ew.schema.fields().iter().map(|f| (f.name.clone(), f.field_type)).collect::<Vec<_>>(),
+        es.schema.fields().iter().map(|f| (f.name.clone(), f.field_type)).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn streamed_singlepart_and_vertices_match_whole_layer_across_chunks() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+
+    let mut layer = terrio::Layer::new("multi");
+    layer.geom_type = Some(terrio::GeometryType::MultiPolygon);
+    terrio::crs::SpatialRef::from_epsg(4326).unwrap().apply_to_layer(&mut layer);
+    layer.schema.add_field(terrio::FieldDef::new("source_fid", terrio::FieldType::Integer));
+    layer.schema.add_field(terrio::FieldDef::new("vertex_index", terrio::FieldType::Text));
+    layer.push(terrio::Feature {
+        fid: 1,
+        geometry: Some(terrio::Geometry::MultiPolygon(vec![
+            (
+                terrio::vector::Ring(vec![
+                    terrio::vector::Coord::xyz(0., 0., 1.),
+                    terrio::vector::Coord::xyz(2., 0., 1.),
+                    terrio::vector::Coord::xyz(2., 2., 1.),
+                    terrio::vector::Coord::xyz(0., 2., 1.),
+                    terrio::vector::Coord::xyz(0., 0., 1.),
+                ]),
+                vec![],
+            ),
+            (
+                terrio::vector::Ring(vec![
+                    terrio::vector::Coord::xyz(4., 0., 2.),
+                    terrio::vector::Coord::xyz(5., 0., 2.),
+                    terrio::vector::Coord::xyz(5., 1., 2.),
+                    terrio::vector::Coord::xyz(4., 1., 2.),
+                    terrio::vector::Coord::xyz(4., 0., 2.),
+                ]),
+                vec![],
+            ),
+        ])),
+        attributes: vec![terrio::FieldValue::Integer(101), terrio::FieldValue::Text("a".into())],
+    });
+    layer.push(terrio::Feature {
+        fid: 2,
+        geometry: Some(terrio::Geometry::MultiPolygon(vec![])),
+        attributes: vec![terrio::FieldValue::Integer(102), terrio::FieldValue::Text("b".into())],
+    });
+    layer.push(terrio::Feature {
+        fid: 3,
+        geometry: None,
+        attributes: vec![terrio::FieldValue::Integer(103), terrio::FieldValue::Text("c".into())],
+    });
+    layer.push(terrio::Feature {
+        fid: 4,
+        geometry: Some(terrio::Geometry::MultiPolygon(vec![(
+            terrio::vector::Ring(vec![
+                terrio::vector::Coord::xyz(6., 0., 3.),
+                terrio::vector::Coord::xyz(7., 0., 3.),
+                terrio::vector::Coord::xyz(7., 1., 3.),
+                terrio::vector::Coord::xyz(6., 1., 3.),
+                terrio::vector::Coord::xyz(6., 0., 3.),
+            ]),
+            vec![],
+        )])),
+        attributes: vec![terrio::FieldValue::Integer(104), terrio::FieldValue::Text("d".into())],
+    });
+    terrio::write_vector(&[layer], d.join("in.gpkg").to_str().unwrap(), &Default::default()).unwrap();
+
+    for (cmd, op) in
+        [("singlepart", terrio::ops::vector_geom::GeometryOp::Singlepart), ("vertices", terrio::ops::vector_geom::GeometryOp::Vertices)]
+    {
+        ok(&[cmd, "in.gpkg", &format!("{cmd}_stream.gpkg")], d);
+        ok(&[cmd, "in.gpkg", &format!("{cmd}_whole.gpkg"), "--overwrite"], d);
+        let s = first(&d.join(format!("{cmd}_stream.gpkg")));
+        let w = first(&d.join(format!("{cmd}_whole.gpkg")));
+        assert_eq!(s.geom_type, w.geom_type);
+        assert_eq!(
+            s.schema.fields().iter().map(|f| (f.name.clone(), f.field_type)).collect::<Vec<_>>(),
+            w.schema.fields().iter().map(|f| (f.name.clone(), f.field_type)).collect::<Vec<_>>()
+        );
+        assert_eq!(s.crs.as_ref().map(|c| (c.epsg, c.wkt.as_deref())), w.crs.as_ref().map(|c| (c.epsg, c.wkt.as_deref())));
+        assert_eq!(s.features.len(), w.features.len());
+        for (a, b) in s.features.iter().zip(&w.features) {
+            assert_eq!((a.fid, &a.geometry, &a.attributes), (b.fid, &b.geometry, &b.attributes));
+        }
+
+        // Exercise actual chunk boundaries through `stream::convert` (chunk_size = 1).
+        for ext in ["gpkg", "geojson"] {
+            let chunked = d.join(format!("{cmd}_chunk1.{ext}"));
+            let whole_ext = d.join(format!("{cmd}_whole_cmp.{ext}"));
+            ok(&[cmd, "in.gpkg", whole_ext.file_name().unwrap().to_str().unwrap(), "--overwrite"], d);
+            let opts = terrio::stream::ConvertOptions {
+                chunk_size: 1,
+                translate: terrio::ops::vector_filter::VectorTranslateOptions {
+                    geometry_op: Some(op.clone()),
+                    strict_geometry_op: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            terrio::stream::convert(d.join("in.gpkg").to_str().unwrap(), chunked.to_str().unwrap(), &opts).unwrap();
+            let c = first(&chunked);
+            let we = first(&whole_ext);
+            assert_eq!(c.geom_type, we.geom_type);
+            assert_eq!(c.crs.as_ref().map(|c| (c.epsg, c.wkt.as_deref())), we.crs.as_ref().map(|c| (c.epsg, c.wkt.as_deref())));
+            assert_eq!(
+                c.schema.fields().iter().map(|f| (f.name.clone(), f.field_type)).collect::<Vec<_>>(),
+                we.schema.fields().iter().map(|f| (f.name.clone(), f.field_type)).collect::<Vec<_>>()
+            );
+            assert_eq!(c.features.len(), we.features.len());
+            for (a, b) in c.features.iter().zip(&we.features) {
+                assert_eq!((a.fid, &a.geometry, &a.attributes), (b.fid, &b.geometry, &b.attributes));
+            }
+        }
+    }
+
+    // MultiCurve falls back cleanly to infer uniform single-part curve type.
+    let mut mc = terrio::Layer::new("curves");
+    mc.geom_type = Some(terrio::GeometryType::MultiCurve);
+    mc.push(terrio::Feature {
+        fid: 1,
+        geometry: Some(terrio::Geometry::MultiCurve(vec![terrio::vector::Curve::CircularString(vec![
+            terrio::vector::Coord::xy(0., 0.),
+            terrio::vector::Coord::xy(1., 1.),
+            terrio::vector::Coord::xy(2., 0.),
+        ])])),
+        attributes: vec![],
+    });
+    terrio::write_vector(&[mc], d.join("mc.gpkg").to_str().unwrap(), &Default::default()).unwrap();
+    ok(&["singlepart", "mc.gpkg", "mc_out.gpkg"], d);
+    assert_eq!(first(&d.join("mc_out.gpkg")).geom_type, Some(terrio::GeometryType::CircularString));
+}
+
+#[test]
+fn rasterize_cli_streams_and_matches_like_and_background() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+
+    let mut l1 = terrio::Layer::new("first");
+    l1.schema.add_field(terrio::FieldDef::new("v", terrio::FieldType::Integer));
+    l1.push(terrio::Feature {
+        fid: 1,
+        geometry: Some(terrio::Geometry::line_string(vec![terrio::vector::Coord::xy(0.5, 0.5), terrio::vector::Coord::xy(3.5, 3.5)])),
+        attributes: vec![terrio::FieldValue::Integer(7)],
+    });
+    let mut l2 = terrio::Layer::new("second");
+    l2.push(terrio::Feature { fid: 1, geometry: Some(terrio::Geometry::point(1.5, 1.5)), attributes: vec![] });
+    terrio::write_vector(&[l1.clone()], d.join("one.geojson").to_str().unwrap(), &Default::default()).unwrap();
+    terrio::write_vector(&[l1, l2], d.join("two.gpkg").to_str().unwrap(), &Default::default()).unwrap();
+
+    // Multi-layer dataset without --layer or --sql reports the layer selection error.
+    let err = run(&["rasterize", "two.gpkg", "err.tif", "--burn", "1", "--ts", "4", "4"], d);
+    assert!(!err.status.success());
+    let stderr = String::from_utf8_lossy(&err.stderr);
+    assert!(stderr.contains("the dataset has 2 layers: choose with --layer or --sql"), "{stderr}");
+
+    ok(&["rasterize", "two.gpkg", "base.tif", "-l", "first", "-a", "v", "--ts", "4", "4", "--te", "0", "0", "4", "4"], d);
+    ok(&["rasterize", "one.geojson", "like.tif", "--like", "base.tif", "--burn", "3"], d);
+    ok(&["rasterize", "two.gpkg", "bg.tif", "-l", "second", "--background", "base.tif", "--burn", "10", "--add"], d);
+
+    let base = terrio::open_raster(d.join("base.tif").to_str().unwrap()).unwrap();
+    let like = terrio::open_raster(d.join("like.tif").to_str().unwrap()).unwrap();
+    let bg = terrio::open_raster(d.join("bg.tif").to_str().unwrap()).unwrap();
+    assert_eq!(like.geo_transform(), base.geo_transform());
+    assert_eq!(bg.raster.band_to_vec_f64(0)[9], base.raster.band_to_vec_f64(0)[9] + 10.0);
 }

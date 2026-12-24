@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 """Generate crates/terrio-crs/tests/data/horizontal_root.json: the horizontal axes and the
-geographic CRS PROJ 9.9.0 reads in WKTs whose horizontal CRS is not their root, or whose base
+geographic CRS PROJ 9.9.1 reads in WKTs whose horizontal CRS is not their root, or whose base
 `GEOGCS` a text scan misses (opengeos/terrio#1012, item 60, and #1058 step 1b).
 
 Axes: PROJ's WKT 2 (2019) of a WKT 1 with `TOWGS84`, a `BOUNDCRS` whose source CRS has the axes

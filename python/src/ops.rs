@@ -21,7 +21,7 @@ use terrio::ops::translate::{Scale, Size, TranslateOptions};
 use terrio::ops::vector_filter::{GeometryConversion, VectorTranslateOptions, WriteMode};
 use terrio::ops::warp::{AlphaBand, Cutline, Nodata, ProgressCallback, RegionWarp, WarpOptions, window as warp_window};
 use terrio::raster::RasterData;
-use terrio::{DataType, Dataset, RasterDataset, VectorOpenOptions, VectorWriteOptions, Window, WindowOptions};
+use terrio::{DataType, Dataset, RasterDataset, VectorOpenOptions, VectorWriteOptions, WholeDataset, Window, WindowOptions};
 
 /// Registers the functions in the module.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -91,10 +91,10 @@ pub(crate) fn parse_citygml_lod0_surface(value: Option<&str>) -> PyResult<Option
 }
 
 /// Wraps a dataset in its Python class.
-fn dataset_to_py(py: Python<'_>, ds: Dataset) -> PyResult<Py<PyAny>> {
+fn whole_to_py(py: Python<'_>, ds: WholeDataset) -> PyResult<Py<PyAny>> {
     Ok(match ds {
-        Dataset::Raster(r) => Py::new(py, PyRaster::from_dataset(r))?.into_any(),
-        Dataset::Vector(v) => Py::new(py, PyVectorDataset::new(py, v)?)?.into_any(),
+        WholeDataset::Raster(r) => Py::new(py, PyRaster { inner: *r })?.into_any(),
+        WholeDataset::Vector(v) => Py::new(py, PyVectorDataset::new(py, v)?)?.into_any(),
     })
 }
 
@@ -117,7 +117,7 @@ pub(crate) fn data_type(name: &str) -> PyResult<DataType> {
 
 /// Opens a dataset, raster or vector, detecting its format.
 ///
-/// The whole dataset is read into memory; use `open_raster(path, lazy=True)` to read GeoTIFFs by
+/// The whole dataset is read into memory, a raster with its mask (`Raster.read_mask`); use `open_raster(path, lazy=True)` to read GeoTIFFs by
 /// window.
 ///
 /// Args:
@@ -133,8 +133,8 @@ pub(crate) fn data_type(name: &str) -> PyResult<DataType> {
 #[pyfunction]
 fn open(py: Python<'_>, path: &str) -> PyResult<Py<PyAny>> {
     // Warnings are issued whether the open succeeds or not, so none is left for a later call.
-    let ds = crate::with_warnings(py, || terrio::open(path))?;
-    dataset_to_py(py, ds)
+    let ds = crate::with_warnings(py, || terrio::open_whole(path))?;
+    whole_to_py(py, ds)
 }
 
 /// Opens a serialized VRT with source names mapped to file bytes or paths.
@@ -170,7 +170,8 @@ fn open_vrt(py: Python<'_>, xml: &str, sources: &Bound<'_, PyDict>) -> PyResult<
 ///         local or remote, fetched with HTTP range requests) are read in place, and so are
 ///         SRTM tiles (local or remote), local raw-layout rasters (EHdr, ENVI, SAGA, ERS, Idrisi
 ///         and Surfer 6 grids), JPEG 2000, GRIB and Zarr. Other formats, and remote raw-layout
-///         rasters other than SRTM tiles, are read whole either way.
+///         rasters other than SRTM tiles, are read whole either way. The raster has the file's
+///         mask (`Raster.read_mask`) in both cases.
 ///
 /// Returns:
 ///     Raster: The raster.
@@ -210,8 +211,8 @@ fn open_raster<'py>(py: Python<'py>, path: &str, lazy: bool) -> PyResult<Bound<'
         }
         return Ok(r);
     }
-    let ds = crate::with_warnings(py, || terrio::open_raster(path))?;
-    Bound::new(py, PyRaster::from_dataset(ds))
+    let inner = crate::with_warnings(py, || terrio::LazyRaster::open_whole(path))?;
+    Bound::new(py, PyRaster { inner })
 }
 
 /// Opens a vector dataset.
@@ -293,8 +294,8 @@ fn open_bytes(py: Python<'_>, data: Vec<u8>, filename: &str, lazy: bool) -> PyRe
         let r = py.detach_result(|| terrio::memory::open_raster_lazy_bytes(data, filename)).py()?;
         return Ok(Py::new(py, PyRaster { inner: r })?.into_any());
     }
-    let ds = crate::with_warnings(py, || terrio::memory::open_bytes(data, filename))?;
-    dataset_to_py(py, ds)
+    let ds = crate::with_warnings(py, || terrio::memory::open_whole_bytes(data, filename))?;
+    whole_to_py(py, ds)
 }
 
 /// Lists the layers of a vector dataset, without reading the features when the format allows.
@@ -519,7 +520,8 @@ fn write_vector(
 ///     format: The output format's short name (`"GTiff"`, `"COG"`, `"GPKG"`,
 ///         `"ESRI Shapefile"`...). By default, chosen from the output's extension.
 ///     layers: Only these layers of a vector dataset.
-///     t_srs: Reproject into this CRS (rasters are warped with nearest neighbour; see `warp`).
+///     t_srs: Reproject into this CRS (rasters are warped with nearest neighbour; see `warp`,
+///         which applies a dataset mask: `convert` refuses a masked raster).
 ///     compress: GeoTIFF/COG compression.
 ///     tile_size: GeoTIFF/COG tile size.
 ///     bigtiff: Write a BigTIFF.
@@ -739,6 +741,14 @@ fn convert(
         {
             return r.write(dst, options);
         }
+        // As the CLI's convert: only a GeoTIFF or a COG keeps the dataset mask of a source, so any other
+        // raster format refuses a masked one, whichever path below writes it.
+        if plain_raster
+            && output.is_some_and(|d| !matches!(d, D::GTiff | D::Cog))
+            && terrio::open_raster_lazy(src).is_ok_and(|r| r.has_mask())
+        {
+            return Err(terrio::Error::InvalidArgument("this output format does not preserve dataset masks; write GeoTIFF or COG".into()));
+        }
         // A raster written as a GeoTIFF, a COG or a Zarr store (its overviews each from the level
         // above) is read and written a strip of rows at a time, as the CLI's convert does.
         if plain_raster
@@ -750,6 +760,8 @@ fn convert(
             r.keep_unreferenced(&mut options, dst);
             return r.write(dst, &options);
         }
+        // The source's mask, read with the pixels: `open` and `read_window` return pixels only.
+        let mut source_mask = None;
         let ds = if srcwin.is_some() || overview.is_some() {
             let mut r = terrio::open_raster_lazy(src)?;
             let (lw, lh) = match overview {
@@ -762,6 +774,7 @@ fn convert(
                 Some(w) => w.resolve_window(lw, lh)?,
                 None => Window::full(lw, lh),
             };
+            source_mask = r.read_mask(window, overview)?;
             Dataset::Raster(r.read_window(window, &WindowOptions { bands: Vec::new(), overview })?)
         } else {
             // Readers with a spatial index skip the features outside the `spat` rectangle.
@@ -785,6 +798,19 @@ fn convert(
                     .ok_or_else(|| terrio::Error::InvalidArgument(format!("unknown raster format '{}'", format.unwrap_or_default())))?;
                 let mut r = r;
                 let mut options = options;
+                // As the CLI's convert: only a GeoTIFF or a COG keeps a mask, and a reprojection drops it.
+                let masked = source_mask.is_some() || (t_srs.is_some() && terrio::open_raster_lazy(src).is_ok_and(|s| s.has_mask()));
+                if masked && t_srs.is_some() {
+                    return Err(terrio::Error::InvalidArgument(
+                        "reprojection does not preserve dataset masks; use `terrio warp`, which applies them".into(),
+                    ));
+                }
+                if masked && !matches!(output, Some(D::GTiff | D::Cog)) {
+                    return Err(terrio::Error::InvalidArgument(
+                        "this output format does not preserve dataset masks; write GeoTIFF or COG".into(),
+                    ));
+                }
+                options.mask = source_mask;
                 if let Some(dst_srs) = t_srs {
                     let o = terrio::ops::warp::WarpOptions {
                         dst_srs: Some(dst_srs),
@@ -1294,7 +1320,7 @@ fn set_network_enabled(enabled: Option<bool>) {
 
 /// Lists the CRSs of the registries terrio carries (EPSG, ESRI and IAU_2015), for searchable CRS
 /// pickers, without network or PROJ installation. They are described as GDAL's
-/// ``osr.GetCRSInfoListFromDatabase`` describes them, from PROJ 9.9.0's database (EPSG v13.102).
+/// ``osr.GetCRSInfoListFromDatabase`` describes them, from PROJ 9.9.1's database (EPSG v13.108).
 ///
 /// Every listed CRS resolves: ``f"{authority}:{code}"`` is a CRS terrio's functions take. ESRI
 /// CRSs on projections terrio does not compute are left out.
@@ -1716,7 +1742,11 @@ impl WarpCallbackError {
 ///     ot: The output data type.
 ///     cutline: Polygons masking the sources, as vector data (a path, a `Layer`, a GeoDataFrame,
 ///         GeoJSON, WKT, Shapely geometries...; see "Vector inputs" in the Python guide).
-///     crop_to_cutline: Set the output extent to the cutline's.
+///     cutline_all_touched: Keep every pixel the cutline touches, not only those whose centre it
+///         covers (GDAL's `-wo CUTLINE_ALL_TOUCHED=YES`).
+///     crop_to_cutline: Set the output extent to the cutline's. With `cutline_all_touched`, for a
+///         source neither reprojected nor rotated, it grows to the source's pixel edges, also with `tr`
+///         (where `gdalwarp` takes multiples of `tr`; add `tap=True` for those).
 ///     et: The maximum error of the approximate transformer, in pixels (0 for exact).
 ///         A `sum` transforms its output pixels' corners exactly, whatever the threshold.
 ///     format: The output format's short name, for `dst`.
@@ -1741,7 +1771,7 @@ impl WarpCallbackError {
 ///     wo: Warp options, as `gdalwarp -wo`: `SOURCE_EXTRA` and `SAMPLE_STEPS` (`ALL`); others
 ///         are ignored.
 ///     kernel_version: The GDAL release whose bilinear/cubic resampling to reproduce, "3.12" or
-///         "3.13". By default the `TERRIO_GDAL_COMPAT` option's, else "3.12".
+///         "3.13". By default the `TERRIO_GDAL_COMPAT` option's, else "3.13".
 ///     grid_invariant: Keep values independent of tiles/windows (default). False selects
 ///         GDAL's chunk-dependent sampling. None follows TERRIO_WARP_GRID.
 ///     periodic_longitude: Wrap interpolation across the stored edge of a geographic source
@@ -1762,7 +1792,7 @@ impl WarpCallbackError {
 #[pyfunction]
 #[pyo3(signature = (
     src, dst=None, *, s_srs=None, t_srs=None, tr=None, te=None, te_srs=None, ts=None, dst_transform=None, tap=false,
-    resampling="near", overview=None, srcnodata=None, dstnodata=None, src_alpha=None, dst_alpha=None, ot=None, cutline=None, crop_to_cutline=false, et=0.125,
+    resampling="near", overview=None, srcnodata=None, dstnodata=None, src_alpha=None, dst_alpha=None, ot=None, cutline=None, cutline_all_touched=false, crop_to_cutline=false, et=0.125,
     format=None, compress=None, tile_size=None, bigtiff=false, options=None, gcps=None, order=0, gcp_method="auto",
     rpc=None, to=None, wo=None, geoloc=false, geolocation=None, kernel_version=None, grid_invariant=None, init=None, _sum_scale=1.0, periodic_longitude=None, progress=None
 ))]
@@ -1787,6 +1817,7 @@ fn warp(
     dst_alpha: Option<&Bound<'_, PyAny>>,
     ot: Option<&str>,
     cutline: Option<&Bound<'_, PyAny>>,
+    cutline_all_touched: bool,
     crop_to_cutline: bool,
     et: f64,
     format: Option<&str>,
@@ -1860,6 +1891,7 @@ fn warp(
         dst_alpha: alpha_arg(dst_alpha)?,
         output_type: ot.map(terrio::ops::parse_data_type).transpose().py()?,
         cutline,
+        cutline_all_touched,
         crop_to_cutline,
         error_threshold: et,
         gcps: crate::raster::parse_gcps(gcps),
@@ -2174,7 +2206,7 @@ fn mosaic(
             let Some(src_path) = raster_path(&item)? else {
                 return Err(invalid("a virtual mosaic references its sources: give them as paths"));
             };
-            if same_existing_file(&src_path, path) {
+            if src_path == path || terrio::ops::same_file(&src_path, path) {
                 return Err(invalid("a virtual mosaic cannot overwrite one of its sources"));
             }
             let source = crate::with_warnings(py, || terrio::open_raster_lazy_or_whole(&src_path))?;
@@ -2212,24 +2244,6 @@ fn mosaic(
         })
         .py()?;
     finish_raster_from(py, out, dst, format, compress, tile_size, bigtiff, options, &[srcs]).map(Some)
-}
-
-/// Whether two paths identify the same existing file (including symlinks and Unix hard links).
-fn same_existing_file(a: &str, b: &str) -> bool {
-    if a == b {
-        return true;
-    }
-    if matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y) {
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let (Ok(x), Ok(y)) = (std::fs::metadata(a), std::fs::metadata(b)) {
-            return x.dev() == y.dev() && x.ino() == y.ino();
-        }
-    }
-    false
 }
 
 /// Whether `mosaic` and `translate` write `path` by strips, as their commands do, and return the
@@ -2328,7 +2342,7 @@ fn _window_converts(src: &str, work: &str) -> bool {
 ///         (positions in `src_crs`, WGS 84 as GDAL has it), with the RPC transformer's
 ///         `rpc_options` (`RPC_HEIGHT`, `RPC_DEM`...).
 ///     kernel_version: The GDAL release whose bilinear/cubic resampling to reproduce, "3.12" or
-///         "3.13". By default the `TERRIO_GDAL_COMPAT` option's, else "3.12".
+///         "3.13". By default the `TERRIO_GDAL_COMPAT` option's, else "3.13".
 ///     grid_invariant: Keep values independent of tiles/windows (default). False selects
 ///         GDAL's chunk-dependent sampling. None follows TERRIO_WARP_GRID.
 ///     periodic_longitude: Wrap interpolation across the stored edge of a geographic source

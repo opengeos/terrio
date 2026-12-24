@@ -39,6 +39,7 @@ pub mod polygonize;
 pub mod preview;
 pub mod processing;
 pub mod proximity;
+pub mod raster_clip;
 pub mod raster_retile;
 pub mod raster_tile;
 pub mod rasterize;
@@ -115,6 +116,48 @@ pub fn quiet<T>(f: impl FnOnce() -> T) -> T {
     #[cfg(not(target_os = "wasi"))]
     let _gag = gag::Gag::stdout().ok();
     f()
+}
+
+/// [`quiet`] for an `f` that writes the dataset `output`, which may be standard output itself: then
+/// nothing is discarded.
+pub fn quiet_write<T>(output: &str, f: impl FnOnce() -> T) -> T {
+    if writes_stdout(output) { f() } else { quiet(f) }
+}
+
+/// Refuses an argument naming standard output (see [`writes_stdout`]) when that is a file with
+/// content (`>> file`): the writers start an output from its beginning, so the content would be lost.
+pub fn check_stdout_is_new(args: &[std::ffi::OsString]) -> terrio::Result<()> {
+    let has_content = |path: &&str| std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0);
+    // As an argument, or as the value of an option (`--outfile=/dev/stdout`).
+    let values = |a| std::iter::once(a).chain(str::split_once(a, '=').map(|(_, value)| value));
+    match args.iter().filter_map(|a| a.to_str()).flat_map(values).find(|a| writes_stdout(a) && has_content(a)) {
+        Some(path) => Err(terrio::Error::InvalidArgument(format!(
+            "'{path}' is a file that has content, which would be replaced: redirect to a new file, or append with `| cat >>`"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Whether `path` names standard output (fd 1, such as `/dev/stdout`, `/dev/fd/1`,
+/// `/proc/self/fd/1`, or a symlink to them), so `super::quiet` must not redirect fd 1 to
+/// `/dev/null` during the write.
+fn writes_stdout(path: &str) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if matches!(path, "/dev/stdout" | "/dev/fd/1" | "/proc/self/fd/1" | "/proc/thread-self/fd/1") {
+            return true;
+        }
+        let Ok(out) = std::fs::metadata(path) else { return false };
+        ["/dev/stdout", "/dev/fd/1", "/proc/self/fd/1"]
+            .iter()
+            .any(|p| std::fs::metadata(p).is_ok_and(|s| (s.dev(), s.ino()) == (out.dev(), out.ino())))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 /// The largest file list [`expand_file_lists`] reads: about a million paths.
@@ -383,6 +426,7 @@ pub fn with_driver(input: &str, driver: Option<&str>) -> terrio::Result<String> 
 }
 
 pub mod gpkg;
+pub mod interpolate_na;
 
 pub mod pipeline;
 

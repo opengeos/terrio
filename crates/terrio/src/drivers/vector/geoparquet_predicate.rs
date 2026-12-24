@@ -557,4 +557,25 @@ mod tests {
         assert_eq!(eq9.features.iter().map(|f| f.fid).collect::<Vec<_>>(), [1]);
         assert_eq!(eq9.features[0].attributes[0], FieldValue::Integer(9));
     }
+
+    #[test]
+    fn stored_extent_respects_attribute_filter_and_skip_geometry() {
+        let mut layer = Layer::new("pts");
+        layer.add_field(FieldDef::new("v", FieldType::Integer));
+        layer.push(Feature { fid: 0, geometry: Some(Geometry::point(1.0, 2.0)), attributes: vec![FieldValue::Integer(1)] });
+        layer.push(Feature { fid: 1, geometry: Some(Geometry::point(5.0, 6.0)), attributes: vec![FieldValue::Integer(2)] });
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_str().unwrap();
+        super::super::write(&layer, path).unwrap();
+
+        let mut stream = ParquetStream::open(|| super::super::open_file(path), "pts", None, None, 64, None, None).unwrap();
+        assert_eq!(stream.stored_extent(), crate::stream::StoredExtent::Bounds((1.0, 2.0, 5.0, 6.0)));
+
+        stream.filter_attributes(&Expression::parse("v = 1").unwrap()).unwrap();
+        assert_eq!(stream.stored_extent(), crate::stream::StoredExtent::Unknown);
+
+        let mut skipped = ParquetStream::open(|| super::super::open_file(path), "pts", None, None, 64, None, None).unwrap();
+        assert!(skipped.skip_geometry().unwrap());
+        assert_eq!(skipped.stored_extent(), crate::stream::StoredExtent::Empty);
+    }
 }

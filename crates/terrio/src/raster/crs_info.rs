@@ -26,9 +26,10 @@ impl CrsInfo {
         Self::default()
     }
 
-    /// Create from an EPSG code alone.
+    /// Create from an EPSG code alone, with the WKT of terrio's EPSG registry, which GDAL 3.13 writes
+    /// for the code. A code the registry does not know has no WKT. `proj4` is not set.
     pub fn from_epsg(code: u32) -> Self {
-        Self { epsg: Some(code), wkt: crate::crs_fallback::model_epsg_wkt(code), ..Default::default() }
+        Self { epsg: Some(code), wkt: crate::crs::SpatialRef::from_epsg(code).ok().and_then(|s| s.wkt), proj4: None }
     }
 
     /// Create from a WKT string.
@@ -36,18 +37,19 @@ impl CrsInfo {
         Self::identified(wkt.into(), false)
     }
 
-    /// Create from a WKT string with explicit identification policy (wbprojection's, with the
-    /// `crs-fallback` feature).
+    /// Create from a WKT string with explicit identification policy, for the match by parameters
+    /// of a WKT that declares no EPSG code: `Lenient` as [`from_wkt`](Self::from_wkt), `Strict` as
+    /// [`from_wkt_strict`](Self::from_wkt_strict).
     #[cfg(feature = "crs-fallback")]
     #[cfg_attr(docsrs, doc(cfg(feature = "crs-fallback")))]
     pub fn from_wkt_with_policy(wkt: impl Into<String>, policy: EpsgIdentifyPolicy) -> Self {
-        let wkt = wkt.into();
-        Self { epsg: wbprojection::identify_epsg_from_wkt_with_policy(&wkt, policy), wkt: Some(wkt), ..Default::default() }
+        Self::identified(wkt.into(), policy == EpsgIdentifyPolicy::Strict)
     }
 
-    /// Create from WKT with strict identification. With the `crs-fallback` feature, wbprojection's
-    /// strict policy rejects a match several codes share; without it, the EPSG code is the one the
-    /// WKT declares for itself, when its content is that CRS, and none for a WKT that declares none.
+    /// Create from WKT with strict identification: the EPSG code the WKT declares for itself when
+    /// its content is that CRS. For a WKT without any EPSG identifier, wbprojection's match by
+    /// parameters with the `crs-fallback` feature, unless several codes share it; none without the
+    /// feature.
     pub fn from_wkt_strict(wkt: impl Into<String>) -> Self {
         Self::identified(wkt.into(), true)
     }
@@ -60,7 +62,7 @@ impl CrsInfo {
     pub fn from_proj4(proj4: impl Into<String>) -> Self {
         let proj4 = proj4.into();
         let epsg = crate::crs_fallback::proj4_epsg(&proj4);
-        Self { epsg, wkt: epsg.and_then(crate::crs_fallback::model_epsg_wkt), proj4: Some(proj4) }
+        Self { epsg, wkt: epsg.and_then(|code| Self::from_epsg(code).wkt), proj4: Some(proj4) }
     }
 
     /// Returns `true` if no CRS information is stored.

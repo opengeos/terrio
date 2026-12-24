@@ -24,10 +24,14 @@ mod cog_copy_overviews;
 mod cog_statistics;
 #[path = "../color_table_categories_rat.rs"]
 mod color_table_categories_rat;
+#[path = "../compound_crs_vector.rs"]
+mod compound_crs_vector;
 #[path = "../crs_compat.rs"]
 mod crs_compat;
 #[path = "../csv_writing.rs"]
 mod csv_writing;
+#[path = "../custom_crs_prj.rs"]
+mod custom_crs_prj;
 #[path = "../deep_wkt_sinks.rs"]
 mod deep_wkt_sinks;
 #[path = "../dem_calc_real_data.rs"]

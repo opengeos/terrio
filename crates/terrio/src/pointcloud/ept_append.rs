@@ -220,7 +220,7 @@ impl ChildBuf {
             return Ok(());
         }
         if self.file.is_none() {
-            self.file = Some(BufWriter::with_capacity(1 << 20, tempfile::NamedTempFile::new()?));
+            self.file = Some(BufWriter::with_capacity(1 << 20, crate::config::named_temp_file()?));
         }
         if let Some(f) = &mut self.file {
             f.write_all(&self.mem)?;
@@ -592,7 +592,7 @@ impl EptAppender {
             leaf_points: options.copc_leaf_points.unwrap_or(LEAF_POINTS).max(1),
             max_depth: options.copc_max_depth.map_or(MAX_DEPTH, |d| d.min(30) as i32),
             memory_points: options.copc_memory_points.unwrap_or(MEMORY_POINTS).max(1),
-            spill: BufWriter::with_capacity(1 << 20, tempfile::NamedTempFile::new()?),
+            spill: BufWriter::with_capacity(1 << 20, crate::config::named_temp_file()?),
             n: 0,
             lo: [f64::INFINITY; 3],
             hi: [f64::NEG_INFINITY; 3],
@@ -900,7 +900,7 @@ impl EptAppender {
             return Ok(());
         }
         self.spill.flush()?;
-        let spill = std::mem::replace(&mut self.spill, BufWriter::new(tempfile::NamedTempFile::new()?));
+        let spill = std::mem::replace(&mut self.spill, BufWriter::new(crate::config::named_temp_file()?));
         let spill = spill.into_inner().map_err(|e| Error::Io(e.into_error()))?;
         let stage = unique_dir(&self.dir)?;
         let result = (|| -> Result<()> {

@@ -65,6 +65,9 @@ pub mod geometry;
 #[cfg_attr(docsrs, doc(cfg(feature = "vector-ops")))]
 pub mod hull;
 #[cfg(feature = "vector-ops")]
+#[cfg_attr(docsrs, doc(cfg(feature = "vector-ops")))]
+pub mod interpolate_na;
+#[cfg(feature = "vector-ops")]
 pub(crate) mod jts_cdt;
 #[cfg(feature = "vector-ops")]
 pub(crate) mod jts_delaunay;
@@ -282,6 +285,23 @@ impl Resampling {
     }
 }
 
+/// Whether two paths are the same existing file, under any name: a symbolic link or a hard link
+/// to it too (the same device and inode on Unix, the same volume and file index on Windows;
+/// elsewhere, the same canonical path). A path that does not exist is not the same file as any.
+pub fn same_file(a: impl AsRef<std::path::Path>, b: impl AsRef<std::path::Path>) -> bool {
+    let (a, b) = (a.as_ref(), b.as_ref());
+    #[cfg(unix)]
+    if let (Ok(x), Ok(y)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+        use std::os::unix::fs::MetadataExt;
+        return x.dev() == y.dev() && x.ino() == y.ino();
+    }
+    #[cfg(windows)]
+    if ::same_file::is_same_file(a, b).unwrap_or(false) {
+        return true;
+    }
+    matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
+}
+
 /// Parses a GDAL data type name (`Byte`, `Int8`, `UInt16`, `Int16`, `UInt32`, `Int32`, `UInt64`,
 /// `Int64`, `Float32`, `Float64`), also accepting terrio's names (`uint8`, `f32`...).
 pub fn parse_data_type(s: &str) -> Result<DataType> {
@@ -380,13 +400,12 @@ pub(crate) fn convert_value(v: f64, dt: DataType) -> f64 {
                 return 0.0;
             }
             let (lo, hi) = type_range(dt);
-            v.round().clamp(lo, hi)
+            crate::pixel::fast_round(v).clamp(lo, hi)
         }
     }
 }
 
-/// Above or at 2^52 every IEEE-754 `f64` is already an integer.
-pub(crate) const TWO_52: f64 = 4_503_599_627_370_496.0;
+pub(crate) use crate::pixel::TWO_52;
 
 /// `x.floor() as i64` for finite `x` within `i64` range, avoiding an out-of-line libm `floor`
 /// call on baseline x86-64 builds.
@@ -542,7 +561,7 @@ pub(crate) fn apply_gt(gt: &[f64; 6], x: f64, y: f64) -> (f64, f64) {
 pub(crate) fn crs_info(srs: &SpatialRef) -> CrsInfo {
     match srs.epsg {
         Some(code) => {
-            let mut c = crate::crs::epsg_crs_info(code);
+            let mut c = crate::raster::CrsInfo::from_epsg(code);
             c.wkt = crate::crs::raster_crs_wkt(&srs.to_crs_info()).or(c.wkt);
             c
         }
@@ -772,8 +791,8 @@ pub(crate) fn bands_data(bands: &[Vec<f64>], n: usize, data_type: DataType, conv
     data
 }
 
-/// A raster with the size, georeferencing (rotated geotransforms, GCPs and geolocation arrays
-/// included), CRS and dataset metadata of `ds`, and new bands: `data` holds `nbands` bands of
+/// A raster with the size, georeferencing (rotated geotransforms, an absent one, GCPs and geolocation
+/// arrays included), CRS and dataset metadata of `ds`, and new bands: `data` holds `nbands` bands of
 /// `ds`'s size. Band properties and nodata values are left for the caller to set.
 pub(crate) fn derived(ds: &RasterDataset, data: RasterData, nbands: usize) -> Result<RasterDataset> {
     let r = &ds.raster;
@@ -798,7 +817,7 @@ pub(crate) fn derived(ds: &RasterDataset, data: RasterData, nbands: usize) -> Re
     out.affine = ds.affine;
     out.gcps = ds.gcps.clone();
     out.geolocation = ds.geolocation.clone();
-    Ok(out)
+    Ok(out.unreferenced_as(ds))
 }
 
 /// Builds a raster dataset from its values (`nbands` bands, band after band), of their type.
@@ -891,6 +910,31 @@ pub(crate) fn transform_bounds(t: &Ct, b: (f64, f64, f64, f64), densify: usize) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file is the same under another path, a symbolic link or a hard link; another file with the
+    /// same content, and a path that does not exist, are not.
+    #[test]
+    fn same_file_follows_links_and_never_matches_a_missing_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let (file, copy, missing) = (d.join("a.txt"), d.join("copy.txt"), d.join("missing.txt"));
+        std::fs::write(&file, "x").unwrap();
+        std::fs::copy(&file, &copy).unwrap();
+        assert!(same_file(&file, &file));
+        assert!(same_file(&file, d.join(".").join("a.txt")));
+        assert!(!same_file(&file, &copy));
+        assert!(!same_file(&missing, &missing));
+        assert!(!same_file(&file, &missing));
+        let hard = d.join("hard.txt");
+        std::fs::hard_link(&file, &hard).unwrap();
+        assert!(same_file(&file, &hard));
+        #[cfg(unix)]
+        {
+            let soft = d.join("soft.txt");
+            std::os::unix::fs::symlink(&file, &soft).unwrap();
+            assert!(same_file(&soft, &hard));
+        }
+    }
 
     /// The values `valid` marks are those that are not nodata, whatever the type, for a number and for NaN, over
     /// several threads' pieces.

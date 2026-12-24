@@ -287,7 +287,7 @@ fn parse_positive_threads(value: &Bound<'_, PyAny>) -> PyResult<usize> {
 /// Must be called at most once, before any parallel terrio operation initializes the thread pool.
 /// Overrides `RAYON_NUM_THREADS`, and forked child processes inherit the limit. Raises
 /// `InvalidArgumentError` when `threads` is not a positive integer, exceeds the supported limit,
-/// was already set, or the pool has already started.
+/// was already set, or an operation has already used the default number of threads.
 #[pyfunction]
 #[pyo3(signature = (threads))]
 fn set_max_threads(threads: &Bound<'_, PyAny>) -> PyResult<()> {

@@ -472,8 +472,74 @@ def test_zonal_stats_of_a_cube_selects_the_layer_of_any_zones_input(files, cube,
         cube.terrio.zonal_stats(zones.to_geojson(), stats=["mean"], layer="polygons")
 
 
+@pytest.mark.parametrize("fractional", [False, True])
+@pytest.mark.parametrize("weight_nodata", [None, 99.0])
+@pytest.mark.parametrize(
+    ("chunks", "flip", "weight_chunks"),
+    [
+        (None, None, None),
+        ({"time": 1, "y": 7, "x": 50}, None, None),
+        ({"time": 1, "y": 7, "x": 50}, None, {"y": 10}),
+        (None, {"y": slice(None, None, -1)}, None),
+    ],
+    ids=["numpy", "dask", "dask-weights", "south-up"],
+)
+def test_zonal_stats_of_a_cube_with_weights_matches_each_slice(
+    files, cube, fractional, weight_nodata, chunks, flip, weight_chunks
+):
+    """A cube's weighted statistics, of one 2-D weights array shared by every slice, are each
+    slice's from terrio.zonal_stats with the same weighting raster; weight nodata (one pixel,
+    in zone 1) makes only zone 1's weighted statistics NaN."""
+    pytest.importorskip("shapely")
+    from terrio.xarray import _ops
+
+    stats = ["weighted_mean", "weighted_sum", "weighted_stddev", "mean"]
+    xx = np.broadcast_to(np.arange(W), (H, W))
+    w = cube.isel(time=0, drop=True).copy(data=(xx % 5 * 0.5).astype("float32")).rename("w")
+    w.encoding = {}  # not the DEM's encoded nodata
+    w[70, 100] = 99.0  # inside zone 1 only
+    w = w.terrio.write_nodata(weight_nodata)
+    data = cube.chunk(chunks) if chunks else cube
+    weights = w.isel({"y": flip["y"]}) if flip else w
+    weights = weights.chunk(weight_chunks) if weight_chunks else weights
+    got = (data.isel(flip) if flip else data).terrio.zonal_stats(
+        files["zones"], stats=stats, fractional=fractional, weights=weights
+    )
+    for i in range(cube.sizes["time"]):
+        columns = terrio.zonal_stats(
+            files["zones"],
+            [_ops.to_raster(cube.isel(time=i))],
+            stats=stats,
+            fractional=fractional,
+            weights=_ops.to_raster(w),
+        ).columns()
+        for s in stats:
+            expected = np.array([np.nan if v is None else v for v in columns[f"raster1_b1_{s}"]])
+            np.testing.assert_allclose(
+                got.isel(time=i).sel(statistic=s).values, expected, rtol=1e-6
+            )
+    weighted = got.sel(statistic="weighted_mean").isel(time=0).values
+    assert np.isnan(weighted).tolist() == [False, weight_nodata is not None, False]
+
+
+def test_zonal_stats_of_a_cube_refuses_weights_it_cannot_read(files, cube):
+    """Weights are a 2-D DataArray on the cube's grid, and weighted statistics need them."""
+    w = cube.isel(time=0, drop=True)
+    stats = ["weighted_mean"]
+    with pytest.raises(ValueError, match="need weights="):
+        cube.terrio.zonal_stats(files["zones"], stats=stats)
+    with pytest.raises(TypeError, match="must be a 2-D DataArray"):
+        cube.terrio.zonal_stats(files["zones"], stats=stats, weights=files["dem"])
+    with pytest.raises(ValueError, match="must be 2-D"):
+        cube.terrio.zonal_stats(files["zones"], stats=stats, weights=cube)
+    with pytest.raises(ValueError, match="on the grid of every array"):
+        cube.terrio.zonal_stats(files["zones"], stats=stats, weights=w.isel(x=slice(1, None)))
+    # Unused without a weighted statistic, as for a 2-D array.
+    cube.terrio.zonal_stats(files["zones"], stats=["mean"], weights=files["dem"])
+
+
 def test_zonal_stats_of_a_cube_refuses_2d_only_options_by_name(files, cube):
-    """Options of 2-D arrays only (bands, weights...) name themselves and the cube's options."""
+    """Options of 2-D arrays only (bands, weight_band...) name themselves and the cube's options."""
     with pytest.raises(TypeError, match="bands: not available on arrays with dimensions"):
         cube.terrio.zonal_stats(files["zones"], bands=[1])
 
@@ -515,6 +581,26 @@ def test_zonal_stats_of_a_cube_suffixes_attributes_named_like_coordinates(files,
     np.testing.assert_array_equal(out.time.values, cube.time.values)
 
 
+@pytest.mark.parametrize("chunks", [None, {"time": 1, "y": 7}])
+def test_valid_fraction_leaves_out_the_dates_that_saw_too_little_of_a_zone(cube, chunks):
+    """Per date, masked pixels and the part of a zone outside the array are missing."""
+    shapely = pytest.importorskip("shapely")
+    x0, y0 = TRANSFORM.c, TRANSFORM.f
+    size = TRANSFORM.a
+    width, height = 10 * size, 10 * size
+    inside = shapely.box(x0, y0 - height, x0 + width, y0)
+    across = shapely.box(x0 - width, y0 - height, x0 + width, y0)
+    cube = cube.copy(deep=True)
+    cube[1, :8, :] = np.nan  # clouds over 8 of the zones' 10 rows
+    cube = cube.chunk(chunks) if chunks else cube
+    stats = cube.terrio.zonal_stats([inside, across], stats=["mean", "valid_fraction"])
+    assert stats.dtype == np.float32
+    seen = stats.sel(statistic="valid_fraction", drop=True)
+    np.testing.assert_allclose(seen.values, [[1, 0.2, 1], [0.5, 0.1, 0.5]], rtol=1e-6)
+    kept = stats.sel(statistic="mean", drop=True).where(seen > 0.4)
+    np.testing.assert_array_equal(np.isnan(kept.values), [[False, True, False]] * 2)
+
+
 def test_zonal_stats_of_a_cube_without_zone_pixels(cube):
     """Zones off the grid, and an empty time axis, give NaN and empty cubes."""
     pytest.importorskip("shapely")
@@ -524,6 +610,11 @@ def test_zonal_stats_of_a_cube_without_zone_pixels(cube):
     assert np.isnan(off.sel(statistic="mean").values).all()
     empty = cube.isel(time=slice(0, 0)).terrio.zonal_stats((0.0, 0.0, 1.0, 1.0), stats=["mean"])
     assert empty.sizes["time"] == 0
+    for data in (cube, cube.chunk({"time": 1})):  # weighted too, in memory and dask
+        weighted = data.terrio.zonal_stats(
+            (0.0, 0.0, 1.0, 1.0), stats=["weighted_mean"], weights=cube.isel(time=0, drop=True)
+        )
+        assert np.isnan(weighted.values).all()
 
 
 def _zones_with_property(files, name, value):
@@ -771,6 +862,108 @@ def test_zonal_stats_reads_only_lazy_zone_windows(files, monkeypatch, record_pro
     zone_pixels = int((bounds[2] - bounds[0]) / dx) * int((bounds[3] - bounds[1]) / dy)
     assert reads and sum(reads) == zone_pixels * data.dtype.itemsize
     assert sum(reads) < H * W * data.dtype.itemsize
+
+
+def test_zonal_stats_of_a_dask_cube_reads_only_the_strips_of_lazy_weights(files, cube, monkeypatch):
+    """Weights opened lazily, with a dask cube whose chunks are partly far from the zones, are
+    read only where the strips are, not whole."""
+    pytest.importorskip("shapely")
+    from terrio.xarray import _io
+
+    real = _io._Source.read
+    reads = []
+
+    def read(source, bands, window):
+        """Record the bytes of each native window read."""
+        values = real(source, bands, window)
+        reads.append(values.nbytes)
+        return values
+
+    monkeypatch.setattr(_io._Source, "read", read)
+    weights = txr.open_rasterio(files["dem"]).squeeze("band", drop=True)
+    bounds = (500300, 4099400, 500600, 4099700)
+    out = cube.chunk({"time": 1, "y": 7, "x": 50}).terrio.zonal_stats(
+        bounds, stats=["weighted_mean"], weights=weights
+    )
+    assert np.isfinite(out.values).all()
+    assert reads and sum(reads) < H * W * weights.dtype.itemsize / 4
+
+
+def test_zonal_stats_of_a_cube_releases_a_block_before_reading_the_next(files, monkeypatch):
+    """Without read-ahead (a small batch_bytes), the block reduced, its weights included, is
+    released before the next one is read."""
+    pytest.importorskip("shapely")
+    import weakref
+    from concurrent.futures import ThreadPoolExecutor
+
+    from terrio.xarray import _zonal
+
+    held = []
+
+    class Numpy:
+        """numpy, recording the arrays the reader makes."""
+
+        def __getattr__(self, name):
+            return getattr(np, name)
+
+        def asarray(self, *args, **kwargs):
+            out = np.asarray(*args, **kwargs)
+            held.append(weakref.ref(out))
+            return out
+
+    reads = []
+
+    class Executor(ThreadPoolExecutor):
+        """Checks, at each read, that the blocks read before are gone."""
+
+        def submit(self, fn, *args, **kwargs):
+            if fn.__name__ == "read":
+                reads.append(sum(ref() is not None for ref in held))
+            return super().submit(fn, *args, **kwargs)
+
+    monkeypatch.setattr(_zonal, "np", Numpy())
+    monkeypatch.setattr(_zonal, "ThreadPoolExecutor", Executor)
+    monkeypatch.setattr(_zonal, "_STRIP_PIXELS", 3 * W)
+    data = txr.open_rasterio(files["dem"])  # a length-one band: the cube reducer
+    weights = txr.open_rasterio(files["dem"]).squeeze("band", drop=True)
+    with pytest.warns(RuntimeWarning, match="more than batch_bytes"):
+        out = data.terrio.zonal_stats(
+            files["zones"], stats=["weighted_mean"], weights=weights, batch_bytes=1
+        )
+    assert np.isfinite(out.values).any()
+    assert len(reads) > 2 and reads == [0] * len(reads)
+
+
+def test_zonal_stats_of_a_cube_sizes_its_reads_from_chunk_ends_computed_once(
+    files, cube, monkeypatch
+):
+    """The read sizing computes each array's chunk ends once, not once per block."""
+    pytest.importorskip("shapely")
+    import sys
+
+    from terrio.xarray import _zonal
+
+    sizing = []
+
+    class Numpy:
+        """numpy, counting the cumulative sums the read sizing makes."""
+
+        def __getattr__(self, name):
+            return getattr(np, name)
+
+        def cumsum(self, *args, **kwargs):
+            if sys._getframe(1).f_code.co_name == "read_pixels":
+                sizing.append(1)
+            return np.cumsum(*args, **kwargs)
+
+    monkeypatch.setattr(_zonal, "np", Numpy())
+    monkeypatch.setattr(_zonal, "_STRIP_PIXELS", 3 * W)  # strips of 3 rows: many blocks
+    weights = cube.isel(time=0, drop=True).chunk({"y": 5})
+    out = cube.chunk({"time": 1, "y": 3}).terrio.zonal_stats(
+        files["zones"], stats=["weighted_mean", "mean"], weights=weights
+    )
+    assert np.isfinite(out.sel(statistic="mean").values).all()
+    assert len(sizing) == 2, len(sizing)  # the data's, then the weights'
 
 
 def test_zonal_stats_uses_the_active_geodataframe_geometry(files, cube):

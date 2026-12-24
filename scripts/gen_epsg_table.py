@@ -653,11 +653,15 @@ def flatten(doc):
         doc: The PROJJSON operation.
 
     Returns:
-        The operation itself, or the steps of a concatenated operation, flattened.
+        The operation itself, or the steps of a concatenated operation, flattened, under the
+        names PROJ reports.
     """
     if doc.get("type") == "ConcatenatedOperation":
         return [d for step in doc.get("steps", []) for d in flatten(step)]
-    return [doc]
+    # PROJ 9.9.1's PROJJSON writes an inverted Helmert transformation as its approximate inverse,
+    # with this suffix; the operation itself (its description, and what PROJ sorts by) has none.
+    name = doc.get("name", "")
+    return [{**doc, "name": name.removesuffix(" (approx. inversion)")}] if name else [doc]
 
 
 def datum_dates():

@@ -18,8 +18,6 @@ const SPATIAL_REF_SYS: &str = include_str!("spatial_ref_sys.tsv");
 
 /// The table of a class.
 pub(super) struct ClassTable {
-    /// The qualified name in the model, `Model.Topic.Class`.
-    pub ili: String,
     pub name: String,
     /// The index of its `T_basket` column.
     pub index: String,
@@ -27,6 +25,46 @@ pub(super) struct ClassTable {
     pub description: Option<String>,
     pub display_name: Option<String>,
     pub columns: Vec<Column>,
+    /// With a `T_Type` column: the tables of the classes that share this one, itself included.
+    pub types: Option<Vec<String>>,
+    /// `tableKind`: `CLASS`, `ASSOCIATION` or `STRUCTURE`.
+    pub kind: &'static str,
+    /// The columns that refer to another table: the roles of an association, the associations embedded in a class, or the
+    /// attributes that a structure is the type of.
+    pub foreign_keys: Vec<ForeignKey>,
+    /// The columns, by position, of the constraints that SQLite gives an index to.
+    pub autoindexes: Vec<Vec<usize>>,
+    /// A table of a second geometry column, which a GeoPackage table cannot have.
+    pub side: Option<Side>,
+}
+
+/// The table that holds a geometry column of a class beyond the first one, and refers to the table of the class.
+pub(super) struct Side {
+    /// The table of the class.
+    pub parent: String,
+    /// `Model.Topic.Class.attribute(Model.Topic.Root)`, the name of the table in `T_ILI2DB_CLASSNAME`.
+    pub ili: String,
+    /// The same with the code of the reference system: `Model.Topic.Class.attribute:code(Model.Topic.Root)`.
+    pub trafo: String,
+}
+
+/// A column that refers to the table of another class.
+pub(super) struct ForeignKey {
+    /// The qualified name of the role, `Model.Topic.Association.role`.
+    pub ili: String,
+    pub column: String,
+    pub target: String,
+    pub index: String,
+    /// The position of the column in its table.
+    pub position: usize,
+}
+
+/// A class of a model, with the table it is named after (which an abstract class or a `superClass` does not have).
+pub(super) struct Member {
+    pub ili: String,
+    pub name: String,
+    pub parent: Option<String>,
+    pub kind: &'static str,
 }
 
 /// The table of the values of an enumeration: a domain, or an attribute with an enumeration of its own.
@@ -57,18 +95,54 @@ pub(super) enum ColumnKind {
         /// `ALL OF` a domain.
         tree: bool,
     },
+    Geometry(GeometryColumn),
+}
+
+/// A geometry column, and what its metadata records.
+#[derive(Clone)]
+pub(super) struct GeometryColumn {
+    /// The type of the column: `POINT`, `COMPOUNDCURVE` or `CURVEPOLYGON`.
+    pub geom_type: &'static str,
+    /// `COORD`, `POLYLINE`, `SURFACE` or `AREA`.
+    pub type_kind: &'static str,
+    /// The `min .. max` of each axis, as the model writes them: two or three.
+    pub axes: Vec<(String, String)>,
+    pub srid: u32,
+}
+
+impl GeometryColumn {
+    /// The bounds of the first two axes, which are numbers: a box of `gpkg_contents`.
+    fn bounds(&self) -> Vec<Value> {
+        let number = |s: &str| s.parse::<f64>().map_or(Value::Null, Value::Real);
+        vec![number(&self.axes[0].0), number(&self.axes[1].0), number(&self.axes[0].1), number(&self.axes[1].1)]
+    }
+}
+
+/// Whether the file holds the `EPSG` reference system `code` (excluding the GeoPackage `NONE`
+/// undefined placeholder rows `-1` and `0`).
+pub(super) fn has_srs(code: u32) -> bool {
+    SPATIAL_REF_SYS.lines().any(|line| {
+        let mut fields = line.split('\t');
+        fields.nth(1).and_then(|c| c.parse::<i64>().ok()) == Some(i64::from(code)) && fields.next() == Some("EPSG")
+    })
 }
 
 /// A column of an attribute.
 pub(super) struct Column {
     /// The name of the attribute.
     pub ili: String,
+    /// The qualified name of the class that declares it (`Model.Topic.Class`).
+    pub owner: String,
+    /// The table of the `superClass` that declares it, if it does.
+    pub subtype: Option<String>,
+    /// The tables of the classes that have it, which each have a row of the domain of a boolean or an enumeration.
+    pub tables: Vec<String>,
     pub name: String,
     pub kind: ColumnKind,
     pub display_name: Option<String>,
 }
 
-/// The model the tables come from.
+/// A model the tables come from, or that one of them imports.
 pub(super) struct Source<'a> {
     pub name: &'a str,
     pub file_name: &'a str,
@@ -126,7 +200,13 @@ fn declared((name, sql, autoindexes): &Declared, rows: Vec<(i64, Vec<Value>)>) -
 }
 
 /// The GeoPackage of the empty tables of `classes`, as `ili2gpkg --schemaimport` leaves it.
-pub(super) fn database(source: &Source, classes: Vec<ClassTable>, enums: Vec<EnumTable>) -> Result<Vec<u8>> {
+pub(super) fn database(
+    sources: &[Source],
+    classes: Vec<ClassTable>,
+    members: Vec<Member>,
+    enums: Vec<EnumTable>,
+    epsg: Option<u32>,
+) -> Result<Vec<u8>> {
     let changed = now();
     let mut srs: Vec<(i64, Vec<Value>)> = SPATIAL_REF_SYS
         .lines()
@@ -141,15 +221,38 @@ pub(super) fn database(source: &Source, classes: Vec<ClassTable>, enums: Vec<Enu
     srs.sort_by_key(|(id, _)| *id);
 
     let boolean = classes.iter().flat_map(|c| &c.columns).any(|c| matches!(c.kind, ColumnKind::Boolean));
+    let geometry_of = |c: &ClassTable| {
+        c.columns.iter().find_map(|column| match &column.kind {
+            ColumnKind::Geometry(g) => Some((column.name.clone(), g.clone())),
+            _ => None,
+        })
+    };
+    let mut geometry_columns = Vec::new();
     let contents = classes
         .iter()
-        .map(|c| (c.name.as_str(), c.description.as_deref()))
-        .chain(SYSTEM.iter().map(|t| (t.0, None)))
-        .chain(boolean.then_some((BOOLEAN_TABLE, None)))
-        .chain(enums.iter().map(|e| (e.name.as_str(), None)))
-        .map(|(name, description)| {
-            let mut row = vec![text(name), text("attributes"), text(name), description.map_or(Value::Null, text), text(changed.clone())];
-            row.resize(10, Value::Null);
+        .map(|c| (c.name.as_str(), c.description.as_deref(), geometry_of(c)))
+        .chain(SYSTEM.iter().map(|t| (t.0, None, None)))
+        .chain(boolean.then_some((BOOLEAN_TABLE, None, None)))
+        .chain(enums.iter().map(|e| (e.name.as_str(), None, None)))
+        .map(|(name, description, geometry)| {
+            let kind = if geometry.is_some() { "features" } else { "attributes" };
+            let mut row = vec![text(name), text(kind), text(name), description.map_or(Value::Null, text), text(changed.clone())];
+            match geometry {
+                Some((column, g)) => {
+                    row.extend(g.bounds());
+                    row.push(Value::Int(i64::from(g.srid)));
+                    let z = i64::from(g.axes.len() == 3);
+                    geometry_columns.push(vec![
+                        text(name),
+                        text(column),
+                        text(g.geom_type),
+                        Value::Int(i64::from(g.srid)),
+                        Value::Int(z),
+                        Value::Int(0),
+                    ]);
+                }
+                None => row.resize(10, Value::Null),
+            }
             row
         })
         .collect();
@@ -164,21 +267,50 @@ pub(super) fn database(source: &Source, classes: Vec<ClassTable>, enums: Vec<Enu
 
     let (mut inheritance, mut trafo, mut class_names, mut attribute_names, mut column_props, mut table_props) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for m in &members {
+        inheritance.push(vec![text(m.ili.as_str()), m.parent.as_deref().map_or(Value::Null, text)]);
+        trafo.push(vec![text(m.ili.as_str()), text("ch.ehi.ili2db.inheritance"), text(m.kind)]);
+        class_names.push(vec![text(m.ili.as_str()), text(m.name.as_str())]);
+    }
     for class in &classes {
-        let (ili, table) = (class.ili.as_str(), class.name.as_str());
-        inheritance.push(vec![text(ili), Value::Null]);
-        trafo.push(vec![text(ili), text("ch.ehi.ili2db.inheritance"), text("newClass")]);
-        class_names.push(vec![text(ili), text(table)]);
-        table_props.push(vec![text(table), text("ch.ehi.ili2db.tableKind"), text("CLASS")]);
+        let table = class.name.as_str();
+        if let Some(types) = &class.types {
+            let list = types.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(",");
+            column_props.push(vec![text(table), Value::Null, text("T_Type"), text("ch.ehi.ili2db.types"), text(format!("[{list}]"))]);
+        }
+        if let Some(side) = &class.side {
+            class_names.push(vec![text(side.ili.as_str()), text(table)]);
+            trafo.push(vec![text(side.trafo.as_str()), text("ch.ehi.ili2db.secondaryTable"), text(table)]);
+            column_props.push(vec![text(table), Value::Null, text("T_Id"), text("ch.ehi.ili2db.foreignKey"), text(side.parent.as_str())]);
+        } else {
+            table_props.push(vec![text(table), text("ch.ehi.ili2db.tableKind"), text(class.kind)]);
+        }
         if let Some(name) = &class.display_name {
             table_props.push(vec![text(table), text("ch.ehi.ili2db.dispName"), text(name.as_str())]);
         }
+        for key in &class.foreign_keys {
+            attribute_names.push(vec![text(key.ili.as_str()), text(key.column.as_str()), text(table), text(key.target.as_str())]);
+            column_props.push(vec![
+                text(table),
+                Value::Null,
+                text(key.column.as_str()),
+                text("ch.ehi.ili2db.foreignKey"),
+                text(key.target.as_str()),
+            ]);
+        }
         for column in &class.columns {
-            attribute_names.push(vec![text(format!("{ili}.{}", column.ili)), text(column.name.as_str()), text(table), Value::Null]);
-            let mut prop = |subtype: Value, tag: &str, setting: &str| {
+            attribute_names.push(vec![
+                text(format!("{}.{}", column.owner, column.ili)),
+                text(column.name.as_str()),
+                text(table),
+                Value::Null,
+            ]);
+            let own = column.subtype.as_deref().map_or(Value::Null, text);
+            // `None` is the subtype of the column: that of the `superClass` that declares it, if it does.
+            let mut prop = |subtype: Option<&str>, tag: &str, setting: &str| {
                 column_props.push(vec![
                     text(table),
-                    subtype,
+                    subtype.map_or(own.clone(), text),
                     text(column.name.as_str()),
                     text(format!("ch.ehi.ili2db.{tag}")),
                     text(setting),
@@ -188,33 +320,47 @@ pub(super) fn database(source: &Source, classes: Vec<ClassTable>, enums: Vec<Enu
                 ColumnKind::Text { multiline } => {
                     let kind = if *multiline { "MTEXT" } else { "TEXT" };
                     if *multiline {
-                        prop(Value::Null, "textKind", kind);
+                        prop(None, "textKind", kind);
                     }
-                    prop(Value::Null, "typeKind", kind);
+                    prop(None, "typeKind", kind);
                 }
                 ColumnKind::Numeric { unit } => {
-                    prop(Value::Null, "typeKind", "NUMERIC");
+                    prop(None, "typeKind", "NUMERIC");
                     if let Some(unit) = unit {
-                        prop(Value::Null, "unit", unit);
+                        prop(None, "unit", unit);
                     }
                 }
                 ColumnKind::Boolean => {
-                    prop(Value::Null, "typeKind", "BOOLEAN");
-                    // The subtype is the table of the class, as `ili2gpkg` writes it.
-                    prop(text(table), "enumDomain", "INTERLIS.BOOLEAN");
+                    prop(None, "typeKind", "BOOLEAN");
+                    // The subtype is the table of each class that has the column, as `ili2gpkg` writes it.
+                    for t in &column.tables {
+                        prop(Some(t), "enumDomain", "INTERLIS.BOOLEAN");
+                    }
                 }
-                ColumnKind::Date => prop(Value::Null, "typeKind", "DATE"),
-                ColumnKind::DateTime => prop(Value::Null, "typeKind", "DATETIME"),
-                ColumnKind::Time => prop(Value::Null, "typeKind", "TIMEOFDAY"),
+                ColumnKind::Geometry(g) => {
+                    prop(None, "coordDimension", &g.axes.len().to_string());
+                    for (i, (min, max)) in g.axes.iter().enumerate() {
+                        prop(None, &format!("c{}Min", i + 1), min);
+                        prop(None, &format!("c{}Max", i + 1), max);
+                    }
+                    prop(None, "geomType", g.geom_type);
+                    prop(None, "typeKind", g.type_kind);
+                    prop(None, "srid", &g.srid.to_string());
+                }
+                ColumnKind::Date => prop(None, "typeKind", "DATE"),
+                ColumnKind::DateTime => prop(None, "typeKind", "DATETIME"),
+                ColumnKind::Time => prop(None, "typeKind", "TIMEOFDAY"),
                 ColumnKind::Enumeration { domain, tree } => {
                     if let Some(domain) = domain.as_ref().filter(|_| !tree) {
-                        prop(text(table), "enumDomain", domain);
+                        for t in &column.tables {
+                            prop(Some(t), "enumDomain", domain);
+                        }
                     }
-                    prop(Value::Null, "typeKind", if *tree { "ENUMTREE" } else { "ENUM" });
+                    prop(None, "typeKind", if *tree { "ENUMTREE" } else { "ENUM" });
                 }
             }
             if let Some(name) = &column.display_name {
-                prop(Value::Null, "dispName", name);
+                prop(None, "dispName", name);
             }
         }
     }
@@ -232,22 +378,30 @@ pub(super) fn database(source: &Source, classes: Vec<ClassTable>, enums: Vec<Enu
             let value = if tag == SENDER { format!("terrio-{}", env!("CARGO_PKG_VERSION")) } else { value.to_string() };
             vec![text(tag), text(value)]
         })
+        // `ili2gpkg` records the code it was given for the reference system of the geometries.
+        .chain(epsg.map(|code| vec![text("ch.ehi.ili2db.defaultSrsCode"), text(code.to_string())]))
         .collect();
     // `importDate` is an integer (epoch milliseconds), as ili2gpkg 5.3.1 stores it, unlike the ISO
     // text of `gpkg_contents.last_change`.
-    let model = vec![text(source.file_name), text("2.3"), text(source.name), text(source.content), Value::Int(now_ms())];
+    let at = now_ms();
+    let model: Vec<_> =
+        sources.iter().map(|s| vec![text(s.file_name), text("2.3"), text(s.name), text(s.content), Value::Int(at)]).collect();
 
     // One entry per table: a different count does not compile.
-    let gpkg_rows: [_; GEOPACKAGE.len()] = [srs, numbered(contents), vec![], numbered(extensions), vec![], vec![]];
+    let gpkg_rows: [_; GEOPACKAGE.len()] = [srs, numbered(contents), numbered(geometry_columns), numbered(extensions), vec![], vec![]];
     let system_rows: [_; SYSTEM.len()] =
-        [vec![], vec![], inheritance, settings, trafo, vec![model], class_names, attribute_names, column_props, table_props, vec![]];
+        [vec![], vec![], inheritance, settings, trafo, model, class_names, attribute_names, column_props, table_props, vec![]];
     let mut tables: Vec<Table> = GEOPACKAGE.iter().zip(gpkg_rows).map(|(t, rows)| declared(t, rows)).collect();
     let mut indexes = Vec::new();
     for class in classes {
         let index = class.index;
         let sql = format!("CREATE INDEX {index} ON {} ( t_basket )", class.name);
         indexes.push(Index { name: index, table: class.name.clone(), sql, columns: vec![1] });
-        tables.push(Table { name: class.name, sql: class.sql, rows: Vec::new(), autoindexes: Vec::new() });
+        for key in class.foreign_keys {
+            let sql = format!("CREATE INDEX {} ON {} ( {} )", key.index, class.name, key.column);
+            indexes.push(Index { name: key.index, table: class.name.clone(), sql, columns: vec![key.position] });
+        }
+        tables.push(Table { name: class.name, sql: class.sql, rows: Vec::new(), autoindexes: class.autoindexes });
     }
     indexes.push(Index { name: BASKET_INDEX_NAME.into(), table: "T_ILI2DB_BASKET".into(), sql: BASKET_INDEX.into(), columns: vec![1] });
     let mut system: Vec<Table> = SYSTEM.iter().zip(system_rows).map(|(t, rows)| declared(t, numbered(rows))).collect();

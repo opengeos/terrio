@@ -2512,7 +2512,7 @@ Used by:
 Used by:
 
 - [ureq 3.6.0](https://github.com/algesten/ureq)
-- [zune-core 0.5.4](https://github.com/etemesi254/zune-image)
+- [zune-core 0.5.5](https://github.com/etemesi254/zune-image)
 - [zune-jpeg 0.5.15](https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg)
 
 ```text
@@ -4912,7 +4912,7 @@ Used by:
 - [scopeguard 1.2.0](https://github.com/bluss/scopeguard)
 - [smallvec 1.16.3](https://github.com/servo/rust-smallvec)
 - [stable_deref_trait 1.2.1](https://github.com/storyyeller/stable_deref_trait)
-- [tar 0.4.46](https://github.com/composefs/tar-rs)
+- [tar 0.4.47](https://github.com/composefs/tar-rs)
 - [tempfile 3.27.0](https://github.com/Stebalien/tempfile)
 - [wasi 0.11.1+wasi-snapshot-preview1](https://github.com/bytecodealliance/wasi)
 - [wasip2 1.0.4+wasi-0.2.12](https://github.com/bytecodealliance/wasi-rs)
@@ -6300,7 +6300,7 @@ Used by:
 - [lerc-core 0.5.2](https://github.com/i-norden/lerc-rust)
 - [lerc-reader 0.5.2](https://github.com/i-norden/lerc-rust)
 - [lerc-writer 0.5.2](https://github.com/i-norden/lerc-rust)
-- [libc 0.2.191](https://github.com/rust-lang/libc)
+- [libc 0.2.192](https://github.com/rust-lang/libc)
 - [miniz_oxide 0.8.9](https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide)
 - [miniz_oxide 0.9.1](https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide)
 - [netcdf-core 0.13.0](https://github.com/roteiro-gis/netcdf-rust)
@@ -9042,9 +9042,9 @@ DEALINGS IN THE SOFTWARE.
 Used by:
 
 - [zrip-core 0.14.7](https://github.com/paddor/zrip)
-- [zrip-decode 0.8.25](https://github.com/paddor/zrip)
+- [zrip-decode 0.8.27](https://github.com/paddor/zrip)
 - [zrip-encode 0.10.11](https://github.com/paddor/zrip)
-- [zrip 0.8.35](https://github.com/paddor/zrip)
+- [zrip 0.8.37](https://github.com/paddor/zrip)
 
 ```text
 MIT License
@@ -9116,7 +9116,7 @@ licenses of the Rust crates terrio is built with.
 
 Used by:
 
-- [rust-hdf5 0.8.4](https://github.com/physwkim/rust-hdf5)
+- [rust-hdf5 0.8.7](https://github.com/physwkim/rust-hdf5)
 
 ```text
 MIT License
@@ -9343,7 +9343,7 @@ DEALINGS IN THE SOFTWARE.
 Used by:
 
 - [tracing-core 0.1.36](https://github.com/tokio-rs/tracing)
-- [zip 9.9.0](https://github.com/zip-rs/zip2)
+- [zip 9.10.1](https://github.com/zip-rs/zip2)
 
 ```text
 The MIT License (MIT)
@@ -10542,7 +10542,7 @@ authorization of the copyright holder.
 
 Used by:
 
-- [zlib-rs 0.6.9](https://github.com/trifectatechfoundation/zlib-rs)
+- [zlib-rs 0.6.10](https://github.com/trifectatechfoundation/zlib-rs)
 
 ```text
 (C) 2024 Trifecta Tech Foundation 

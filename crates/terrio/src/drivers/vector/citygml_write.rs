@@ -105,14 +105,28 @@ struct Property {
     required: bool,
     many: bool,
 }
+const fn geometry_property(name: &'static str, geometry: GeometryProperty) -> Property {
+    Property { name, geometry, children: &[], required: false, many: false }
+}
+const fn object_property(name: &'static str, children: &'static [&'static str]) -> Property {
+    Property { name, geometry: GeometryProperty::None, children, required: false, many: true }
+}
 struct Profile {
     name: &'static str,
     ancestors: &'static [&'static str],
-    properties: &'static [Property],
+    /// The properties each schema type of the inheritance chain declares, the base type first.
+    groups: &'static [&'static [Property]],
 }
 impl Profile {
+    /// Every property, in the schema's order.
+    fn properties(&self) -> impl Iterator<Item = &'static Property> + use<> {
+        self.groups.iter().copied().flatten()
+    }
+    fn property(&self, index: usize) -> &'static Property {
+        self.properties().nth(index).expect("an index from properties()")
+    }
     fn relation(&self, child: &Profile) -> Option<usize> {
-        self.properties.iter().position(|p| p.children.iter().any(|target| child.ancestors.contains(target)))
+        self.properties().position(|p| p.children.iter().any(|target| child.ancestors.contains(target)))
     }
 }
 fn profile(version: CityGmlVersion, name: &str) -> Result<&'static Profile> {
@@ -537,11 +551,11 @@ fn geometry(property: &Property, parts: &[&Part<'_>], reference: &Reference) -> 
     Ok(format!("<{0}><gml:{tag}{attrs}>{body}</gml:{tag}></{0}>", property.name))
 }
 fn property_for(profile: &Profile, lod: u8, part: Primitive<'_>, hint: Option<CityGmlLod0Surface>) -> Option<usize> {
-    if lod == 0 && matches!(part, Primitive::Surface(..)) && profile.properties.iter().any(|p| p.name == "bldg:lod0FootPrint") {
+    if lod == 0 && matches!(part, Primitive::Surface(..)) && profile.properties().any(|p| p.name == "bldg:lod0FootPrint") {
         let name = hint?.property();
-        return profile.properties.iter().position(|p| p.name.strip_prefix("bldg:") == Some(name));
+        return profile.properties().position(|p| p.name.strip_prefix("bldg:") == Some(name));
     }
-    profile.properties.iter().position(|p| {
+    profile.properties().position(|p| {
         if p.name == "dem:tin" {
             return matches!(part, Primitive::Surface(..));
         }
@@ -641,7 +655,7 @@ fn relief_lod(
     }
     if values.is_empty() {
         for child in children.get(id).into_iter().flatten() {
-            if objects[child].native.properties.iter().any(|p| p.name == "dem:lod") {
+            if objects[child].native.properties().any(|p| p.name == "dem:lod") {
                 values.insert(relief_lod(child, objects, children, version, depth + 1)?);
             }
         }
@@ -685,7 +699,7 @@ fn render(
         }
         if lod_number(lod, version)? == 0
             && hint.is_none()
-            && object.native.properties.iter().any(|p| p.name == "bldg:lod0FootPrint")
+            && object.native.properties().any(|p| p.name == "bldg:lod0FootPrint")
             && matches!(part, Primitive::Surface(..))
         {
             return Err(invalid("ambiguous building LoD 0 surface: choose citygml_lod0_surface footprint or roof-edge"));
@@ -696,15 +710,15 @@ fn render(
         buckets.entry(index).or_default().push(item);
     }
     for (index, parts) in buckets {
-        slots.insert(index, geometry(&object.native.properties[index], &parts, reference)?);
+        slots.insert(index, geometry(object.native.property(index), &parts, reference)?);
     }
     for ((parent, boundary, index), parts) in boundaries {
         let native = profile(version, boundary)?;
-        let property = &object.native.properties[parent];
-        let body = geometry(&native.properties[index], &parts, reference)?;
+        let property = object.native.property(parent);
+        let body = geometry(native.property(index), &parts, reference)?;
         write!(slots.entry(parent).or_default(), "<{0}><{boundary}>{body}</{boundary}></{0}>", property.name).unwrap();
     }
-    if let Some(index) = object.native.properties.iter().position(|p| p.name == "dem:lod") {
+    if let Some(index) = object.native.properties().position(|p| p.name == "dem:lod") {
         slots.insert(index, format!("<dem:lod>{}</dem:lod>", relief_lod(id, objects, children, version, depth)?));
     }
     for child in children.get(id).into_iter().flatten() {
@@ -716,17 +730,17 @@ fn render(
             let wall = profile(version, &format!("{module}:WallSurface"))?;
             let parent = object.native.relation(wall).ok_or_else(|| invalid("opening has no supported boundary owner"))?;
             let opening = wall.relation(objects[child].native).ok_or_else(|| invalid("opening has an incompatible boundary owner"))?;
-            (parent, format!("<{0}><{1}>{child_body}</{1}></{0}>", wall.name, wall.properties[opening].name))
+            (parent, format!("<{0}><{1}>{child_body}</{1}></{0}>", wall.name, wall.property(opening).name))
         } else {
             return Err(invalid(format!("{} cannot contain {}", object.native.name, objects[child].native.name)));
         };
-        let property = &object.native.properties[index];
+        let property = object.native.property(index);
         if !property.many && slots.contains_key(&index) {
             return Err(invalid(format!("{} accepts only one child", property.name)));
         }
         write!(slots.entry(index).or_default(), "<{0}>{1}</{0}>", property.name, child_body).unwrap();
     }
-    for (index, p) in object.native.properties.iter().enumerate() {
+    for (index, p) in object.native.properties().enumerate() {
         if p.required && !slots.contains_key(&index) {
             return Err(invalid(format!("{} requires {}", object.native.name, p.name)));
         }

@@ -1,4 +1,4 @@
-//! WKT 2 of five EPSG methods PROJ 9.9.0 applies is read, without its EPSG `ID`, and places points
+//! WKT 2 of five EPSG methods PROJ 9.9.1 applies is read, without its EPSG `ID`, and places points
 //! where PROJ does: Hyperbolic Cassini-Soldner (9833) as `+proj=cass +hyperbolic`, Guam Projection
 //! (9831) as `+proj=aeqd +guam`, Krovak Modified (1042) and its north-orientated form (1043) as
 //! `+proj=mod_krovak`, Lambert Conic Conformal (2SP Michigan) (1051) as `+proj=lcc` with its
@@ -25,7 +25,7 @@ fn wkt2_methods_are_read_and_place_points_as_proj_does() {
     let data: Value = serde_json::from_str(include_str!("data/wkt2_methods.json")).unwrap();
     let cases = data["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 9);
-    assert_eq!(data["proj_version"], "9.9.0");
+    assert_eq!(data["proj_version"], "9.9.1");
     let num = |v: &Value, i: usize| v[i].as_f64().unwrap();
     let mut bad = vec![];
     // Each WKT by its method's name, and by its method's code alone.

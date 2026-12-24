@@ -10,11 +10,32 @@ tr_warp(
   res = NULL,
   ext = NULL,
   size = NULL,
-  resampling = "nearest",
+  resampling = "near",
   target_aligned_pixels = FALSE,
   src_crs = NULL,
   cutline = NULL,
-  crop_to_cutline = FALSE
+  crop_to_cutline = FALSE,
+  cutline_all_touched = FALSE,
+  ext_crs = NULL,
+  src_nodata = NULL,
+  dst_nodata = NULL,
+  src_alpha = NULL,
+  dst_alpha = NULL,
+  datatype = NULL,
+  error_threshold = 0.125,
+  overview = NULL,
+  kernel_version = NULL,
+  grid_invariant = NULL,
+  transformer_options = NULL,
+  warp_options = NULL,
+  init = NULL,
+  dst = NULL,
+  format = NULL,
+  compress = NULL,
+  tile_size = NULL,
+  bigtiff = FALSE,
+  options = NULL,
+  overwrite = FALSE
 )
 }
 \arguments{
@@ -34,8 +55,8 @@ used.}
 \item{size}{Optional output size in pixels, named
 \code{c(width = , height = )}.}
 
-\item{resampling}{Resampling method, as in \verb{gdal raster reproject}: \code{"nearest"}
-(default), \code{"bilinear"},
+\item{resampling}{Resampling method, as in \verb{gdal raster reproject}: \code{"near"}
+(default; \code{"nearest"} is also accepted), \code{"bilinear"},
 \code{"cubic"}, \code{"cubicspline"}, \code{"lanczos"}, \code{"average"}, \code{"rms"}, \code{"mode"},
 \code{"min"}, \code{"max"}, \code{"med"}, \code{"q1"}, \code{"q3"}, or \code{"sum"}.}
 
@@ -50,10 +71,86 @@ used.}
 \code{gdalwarp -cutline} does. A raster with no nodata value keeps \code{0} there.}
 
 \item{crop_to_cutline}{Logical; crop the output extent to the cutline, as
-\code{gdalwarp -crop_to_cutline} does. Needs \code{cutline}.}
+\code{gdalwarp -crop_to_cutline} does. Needs \code{cutline}. With
+\code{cutline_all_touched = TRUE}, for a source neither reprojected nor rotated,
+the extent grows to the source's pixel edges, also with \code{res} (where
+\code{gdalwarp} takes multiples of \code{res}; add \code{target_aligned_pixels = TRUE} for
+those).}
+
+\item{cutline_all_touched}{Logical; include every pixel touched by the
+cutline polygon, as \verb{gdalwarp -wo CUTLINE_ALL_TOUCHED=TRUE}.}
+
+\item{ext_crs}{Optional CRS of \code{ext}, as \code{gdalwarp -te_srs} (default: the
+destination CRS).}
+
+\item{src_nodata, dst_nodata}{Source and output nodata: a number (one per
+band, or one for all) or \code{"none"}, as \code{gdalwarp -srcnodata} and
+\code{-dstnodata}. By default the source's declared nodata is used for both.}
+
+\item{src_alpha}{Source alpha band handling: \code{NULL} or \code{"auto"} (default,
+uses the last band when tagged \code{"Alpha"}), \code{FALSE} / \code{0} / \code{"none"}
+(disable), \code{TRUE} / \code{"last"} (force last band as alpha), or a 1-based band
+index.}
+
+\item{dst_alpha}{Destination alpha band handling: \code{NULL} or \code{"auto"}
+(default, mirrors a tagged source alpha band), \code{FALSE} / \code{0} / \code{"none"}
+(disable), \code{TRUE} / \code{"last"} (write/append an output alpha band), or a
+1-based band index.}
+
+\item{datatype}{Output data type name (e.g. \code{"Float32"}), as \code{gdalwarp -ot}.}
+
+\item{error_threshold}{Maximum error, in pixels, of the approximate
+transformer, as \code{gdalwarp -et} (default \code{0.125}; \code{0} is exact).}
+
+\item{overview}{Source overview selection, as \code{gdalwarp -ovr}: \code{"AUTO"}
+(default), \code{"AUTO-n"}, \code{"NONE"} or a zero-based level.}
+
+\item{kernel_version}{Optional GDAL resampling release to reproduce
+(\code{"3.12"} or \code{"3.13"}); \code{NULL} uses the configured \code{TERRIO_GDAL_COMPAT}
+option, else \code{"3.13"}.}
+
+\item{grid_invariant}{Optional logical; \code{TRUE} keeps warped values
+independent of tiling/windows, \code{FALSE} selects GDAL's chunk-dependent
+sampling, and \code{NULL} (default) follows \code{TERRIO_WARP_GRID} / core default.}
+
+\item{transformer_options}{Optional named list, named vector, or \code{"KEY=VALUE"}
+character strings of transformer options (matching \code{gdalwarp -to}).}
+
+\item{warp_options}{Optional named list, named vector, or \code{"KEY=VALUE"}
+character strings of warp options (matching \code{gdalwarp -wo}):
+\code{SOURCE_EXTRA} (integer) and \code{SAMPLE_STEPS} (only \code{"ALL"} is accepted).
+Unsupported keys or values error.}
+
+\item{init}{Optional \code{terrio_rast} holding initial values for the output
+grid; pixels no valid source pixel reaches keep those values. Passing
+\code{init} reads the whole source and \code{init} rasters into memory.}
+
+\item{dst}{Optional output path. The result is written there and \code{tr_warp()}
+returns it opened lazily. Without \code{dst}, results larger than
+\code{getOption("terrio.warn_memory_bytes", 2 * 1024^3)} (2 GiB by default)
+emit a warning before computing pixels. Warped VRT output (\code{.vrt} or
+\code{format = "VRT"}) is supported for single-source path-backed rasters
+without \code{cutline}, \code{compress}, \code{tile_size}, \code{bigtiff}, \code{options}, or \code{init};
+VRT output maps \code{"auto"} alpha handling to \code{"none"}.}
+
+\item{format}{Output format name for \code{dst} (e.g. \code{"GTiff"}, \code{"COG"});
+default from the file extension.}
+
+\item{compress}{Output compression for \code{dst} (e.g. \code{"DEFLATE"}).}
+
+\item{tile_size}{Output tile size in pixels for \code{dst}.}
+
+\item{bigtiff}{Logical; write a BigTIFF to \code{dst}.}
+
+\item{options}{Named list, named vector, or \code{"KEY=VALUE"} character strings
+of creation options for \code{dst}; names are case-insensitive and must be
+unique.}
+
+\item{overwrite}{Logical; when \code{FALSE} (default), refuse to replace an
+existing file at \code{dst}.}
 }
 \value{
-A warped \code{terrio_rast}.
+A warped \code{terrio_rast}: in memory, or opened lazily from \code{dst}.
 }
 \description{
 Reprojects, resamples, and aligns a \code{terrio_rast} to a target coordinate

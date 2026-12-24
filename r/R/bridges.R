@@ -5,7 +5,9 @@
 #'
 #' `as_terra()` is an S3 generic converting a `terrio_rast` into a
 #' `terra::SpatRaster` (using zero-copy file handoff when disk-backed, while
-#' preserving in-session CRS and band-name overrides) and a `terrio_vect` into a
+#' preserving in-session CRS and band-name overrides; cells invalid in the
+#' dataset mask, which 'terra' does not read, become `NA`, through a temporary
+#' file that holds the mask) and a `terrio_vect` into a
 #' `terra::SpatVector`. `as_sf()` is an S3 generic converting a `terrio_vect`
 #' into an `sf::sf` data frame via WKB. `as_terrio()` converts `SpatRaster`,
 #' `SpatVector`, `sf`, `sfc`, 'wk' vectors (`wk::wkb()`, `wk::wkt()`,
@@ -40,6 +42,23 @@ as_terra <- function(x, ...) {
   UseMethod("as_terra")
 }
 
+# terra reads no per-dataset mask (an internal TIFF mask, a `.msk` sidecar): the cells the mask of
+# `x` marks invalid become `NA` in `sr`, the same file read by terra. The mask goes through a file
+# on the grid of `x`, so that it is not held in R, and terra orders the rows of a south-up raster
+# as it orders those of `sr`. `sr` itself, still read from its file, is returned when no cell is
+# invalid.
+.mask_terra <- function(x, sr) {
+  path <- tempfile(fileext = ".tif")
+  on.exit(unlink(path))
+  if (!isTRUE(.rast_handle(x)$write_mask(path))) {
+    return(sr)
+  }
+  mask <- terra::rast(path)
+  terra::ext(mask) <- terra::ext(sr)
+  terra::crs(mask) <- terra::crs(sr)
+  terra::mask(sr, mask, maskvalues = 0)
+}
+
 #' @export
 as_terra.terrio_rast <- function(x, ...) {
   if (!requireNamespace("terra", quietly = TRUE)) {
@@ -60,11 +79,14 @@ as_terra.terrio_rast <- function(x, ...) {
   }
   # Fast zero-copy file handoff when lazily backed by a local raster file that is still the
   # one the handle opened (a replaced file would give terra other values than the handle).
-  if (isTRUE(.rast_handle(x)$is_lazy()) && !is.null(x$path) && is.null(x$raw) &&
-      !is.null(x$file_stamp) && identical(x$file_stamp, .file_stamp(x$path))) {
-    sr_try <- tryCatch(terra::rast(x$path), error = function(e) NULL)
+  rast_path <- .env_field(x, "path")
+  rast_stamp <- .env_field(x, "file_stamp")
+  if (isTRUE(.rast_handle(x)$is_lazy()) && !is.null(rast_path) && is.null(.env_field(x, "raw")) &&
+      !is.null(rast_stamp) && identical(rast_stamp, .file_stamp(rast_path))) {
+    sr_try <- tryCatch(terra::rast(rast_path), error = function(e) NULL)
     if (!is.null(sr_try)) {
-      if (!is.null(x$crs_override)) {
+      sr_try <- .mask_terra(x, sr_try)
+      if (!is.null(.env_field(x, "crs_override"))) {
         terra::crs(sr_try) <- tr_crs(x)$wkt
       }
       # The same band names whichever path converts the raster.

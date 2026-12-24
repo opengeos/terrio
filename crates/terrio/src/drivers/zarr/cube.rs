@@ -4,7 +4,8 @@
 
 use super::*;
 use crate::ops::zonal_cube::{CubeValues, ZonalCube};
-use crate::vector::{Coord, FieldType, FieldValue, Geometry, Ring};
+use crate::vector::cf::CfPolygons;
+use crate::vector::{FieldType, FieldValue};
 
 /// Arrays of the CF encoding, and the dimensions they use; a field of the same name is suffixed.
 const RESERVED: [&str; 14] = [
@@ -44,7 +45,8 @@ pub(crate) fn write(cube: &ZonalCube, path: &Path) -> Result<()> {
             )));
         }
     }
-    let polygons = polygons(cube)?;
+    crate::ops::zonal_cube::check_zones(&cube.zones)?;
+    let polygons = CfPolygons::from_geometries(cube.zones.features.iter().filter_map(|f| f.geometry.as_ref()))?;
     for (i, field) in cube.zones.schema.fields().iter().enumerate() {
         let column = || cube.zones.features.iter().map(|f| f.attributes.get(i).unwrap_or(&FieldValue::Null));
         if field.field_type == FieldType::Integer
@@ -61,35 +63,12 @@ pub(crate) fn write(cube: &ZonalCube, path: &Path) -> Result<()> {
     }
     let srs = crate::crs::SpatialRef::from_layer(&cube.zones);
 
-    // The geometries: nodes, then one entry per ring.
-    let (mut xs, mut ys, mut node_count, mut part_nodes, mut interior) = (vec![], vec![], vec![], vec![], vec![]);
-    for parts in &polygons {
-        let before = xs.len();
-        for (exterior, holes) in parts {
-            for (ring, hole) in std::iter::once((*exterior, false)).chain(holes.iter().map(|h| (h, true))) {
-                // CF: exterior rings anticlockwise, holes clockwise, closed (terrio's rings are
-                // open: no closing vertex).
-                let mut coords: Vec<&Coord> =
-                    if (ring.signed_area() > 0.0) == hole { ring.coords().iter().rev().collect() } else { ring.coords().iter().collect() };
-                if let (Some(first), Some(last)) = (coords.first(), coords.last())
-                    && (first.x, first.y) != (last.x, last.y)
-                {
-                    coords.push(first);
-                }
-                xs.extend(coords.iter().map(|c| c.x));
-                ys.extend(coords.iter().map(|c| c.y));
-                part_nodes.push(count(coords.len())?);
-                interior.push(i32::from(hole));
-            }
-        }
-        node_count.push(count(xs.len() - before)?);
-    }
     let fold = |v: &[f64], f: fn(f64, f64) -> f64, init: f64| v.iter().copied().fold(init, f);
     let bbox = [
-        fold(&xs, f64::min, f64::INFINITY),
-        fold(&ys, f64::min, f64::INFINITY),
-        fold(&xs, f64::max, f64::NEG_INFINITY),
-        fold(&ys, f64::max, f64::NEG_INFINITY),
+        fold(&polygons.x, f64::min, f64::INFINITY),
+        fold(&polygons.y, f64::min, f64::INFINITY),
+        fold(&polygons.x, f64::max, f64::NEG_INFINITY),
+        fold(&polygons.y, f64::max, f64::NEG_INFINITY),
     ];
 
     let mut attrs = json!({"Conventions": "CF-1.8", "spatial:bbox": bbox});
@@ -121,7 +100,7 @@ pub(crate) fn write(cube: &ZonalCube, path: &Path) -> Result<()> {
         "geometry_x",
         &["geometry_node"],
         DataType::F64,
-        &f64_bytes(&xs),
+        &f64_bytes(&polygons.x),
         axis("X", ("longitude", "degrees_east"), "projection_x_coordinate"),
     )?;
     numeric(
@@ -129,12 +108,12 @@ pub(crate) fn write(cube: &ZonalCube, path: &Path) -> Result<()> {
         "geometry_y",
         &["geometry_node"],
         DataType::F64,
-        &f64_bytes(&ys),
+        &f64_bytes(&polygons.y),
         axis("Y", ("latitude", "degrees_north"), "projection_y_coordinate"),
     )?;
-    numeric(path, "geometry_node_count", &["geometry"], DataType::I32, &i32_bytes(&node_count), json!({}))?;
-    numeric(path, "geometry_part_node_count", &["geometry_part"], DataType::I32, &i32_bytes(&part_nodes), json!({}))?;
-    numeric(path, "geometry_interior_ring", &["geometry_part"], DataType::I32, &i32_bytes(&interior), json!({}))?;
+    numeric(path, "geometry_node_count", &["geometry"], DataType::I32, &i32_bytes(&polygons.node_count), json!({}))?;
+    numeric(path, "geometry_part_node_count", &["geometry_part"], DataType::I32, &i32_bytes(&polygons.part_node_count), json!({}))?;
+    numeric(path, "geometry_interior_ring", &["geometry_part"], DataType::I32, &i32_bytes(&polygons.interior_ring), json!({}))?;
     let container = json!({
         "geometry_type": "polygon",
         "node_count": "geometry_node_count",
@@ -204,26 +183,8 @@ pub(crate) fn write(cube: &ZonalCube, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// A polygon: its exterior ring and its holes.
-type Polygon<'a> = (&'a Ring, &'a [Ring]);
-
-/// The polygons of each zone (checked by [`crate::ops::zonal_cube::check_zones`]).
-fn polygons(cube: &ZonalCube) -> Result<Vec<Vec<Polygon<'_>>>> {
-    crate::ops::zonal_cube::check_zones(&cube.zones)?;
-    Ok(cube
-        .zones
-        .features
-        .iter()
-        .map(|f| match &f.geometry {
-            Some(Geometry::Polygon { exterior, interiors }) => vec![(exterior, interiors.as_slice())],
-            Some(Geometry::MultiPolygon(parts)) => parts.iter().map(|(e, h)| (e, h.as_slice())).collect(),
-            _ => Vec::new(),
-        })
-        .collect())
-}
-
 fn count(n: usize) -> Result<i32> {
-    i32::try_from(n).map_err(|_| Error::InvalidArgument("too many vertices for a Zarr cube's CF geometries".into()))
+    i32::try_from(n).map_err(|_| Error::InvalidArgument("too many or too long texts for a Zarr cube".into()))
 }
 
 /// `name` as an array name of its own: a path separator, whitespace or trailing period (which

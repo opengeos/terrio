@@ -17,14 +17,16 @@ tr_raster(
 )
 }
 \arguments{
-\item{x}{A file path, \code{raw} byte vector, numeric \code{matrix},
-3D numeric \code{array} (\code{c(nrow, ncol, nlyr)}), or \code{SpatRaster}.}
+\item{x}{A file path, remote URL (on native builds with the \code{remote}
+feature enabled), \code{raw} byte vector, numeric \code{matrix}, 3D numeric \code{array}
+(\code{c(nrow, ncol, nlyr)}), or \code{SpatRaster}.}
 
 \item{...}{Additional arguments passed to methods.}
 
 \item{lazy}{Logical; when \code{TRUE} (default), opens window-capable formats
 lazily without decoding full pixel arrays into memory, and reads other
-formats whole. An error opening the file is reported, not retried.}
+formats whole. When \code{FALSE}, the pixels and their mask are read when opening.
+An error opening the file is reported, not retried.}
 
 \item{ext}{Extent when constructing from a \code{matrix} or \code{array}: a named numeric
 \code{c(xmin = , ymin = , xmax = , ymax = )} (in any order), \code{terra::ext()},
@@ -50,6 +52,11 @@ vector.}
 An object of class \code{"terrio_rast"}. \code{dim()} of it is
 \code{c(rows, cols, bands)}, the shape of the array from \code{\link[=tr_read]{tr_read()}};
 \code{print()} and \code{tr_info()$size} give width x height, as GDAL does.
+Single-index \code{r[i]} (and \code{r[[i]]} or \code{r$band}) selects bands as a
+\code{terrio_rast}, not cells; use \code{r[rows, cols, bands]} or \code{\link[=tr_read]{tr_read()}} to
+slice rows/columns or extract pixel values.
+Saving a URL-backed raster with \code{saveRDS()} stores the source URL verbatim
+(including any query-string credentials) so \code{readRDS()} can reopen it.
 }
 \description{
 Opens a local raster file (\code{GeoTIFF}, \code{COG}, \code{Zarr} v2/v3, \code{GeoZarr},

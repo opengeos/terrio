@@ -20,14 +20,17 @@ pub struct Args {
     // A fixed 4-tuple, unlike open-ended comma lists, so a second occurrence is an error (Set).
     #[arg(action = clap::ArgAction::Set, long, value_delimiter = ',', allow_hyphen_values = true)]
     bbox: Option<Vec<f64>>,
+    /// The CRS of --bbox (EPSG code, WKT, PROJ string or authority:code).
     #[arg(long, requires = "bbox")]
     bbox_crs: Option<String>,
     /// Polygon/multipolygon as WKT (input CRS) or GeoJSON (WGS84 by default).
     #[arg(long)]
     geometry: Option<String>,
+    /// The CRS of --geometry, overriding the input's CRS (WKT) or WGS84 (GeoJSON).
     #[arg(long, requires = "geometry")]
     geometry_crs: Option<String>,
-    /// Polygon vector template (unioned), or a raster's rectangular bounds.
+    /// Vector template whose polygons are unioned (points and lines are skipped with a warning),
+    /// or a raster's rectangular bounds.
     #[arg(long)]
     like: Option<String>,
     #[arg(long, requires = "like")]
@@ -58,7 +61,8 @@ pub fn run(a: Args) -> Result<()> {
         let path = a.like.as_deref().unwrap();
         ClipRegion::from_path(path, &ClipTemplateOptions { layer: a.like_layer, where_clause: a.like_where, sql: a.like_sql })?
     };
-    let input = a.input.open()?;
+    // Of the formats `input_filter` names, only the features near the region are held.
+    let input = a.input.open_dataset_near(region.input_filter(&a.input.input))?.into_resolved_layers();
     let layers = input.iter().map(|l| terrio::ops::vector_clip::clip(l, &region)).collect::<Result<Vec<_>>>()?;
     a.output.write(layers)
 }

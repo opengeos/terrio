@@ -475,17 +475,8 @@ pub fn check_output(path: &str, sources: &[&str], overwrite: bool) -> Result<()>
     }
     for source in sources {
         let input = std::path::Path::new(source);
-        let same =
-            input == output || std::fs::canonicalize(input).ok().zip(std::fs::canonicalize(output).ok()).is_some_and(|(a, b)| a == b);
-        #[cfg(unix)]
-        let same = same || {
-            use std::os::unix::fs::MetadataExt;
-            std::fs::metadata(input).ok().zip(std::fs::metadata(output).ok()).is_some_and(|(a, b)| a.dev() == b.dev() && a.ino() == b.ino())
-        };
-        #[cfg(windows)]
-        // New destinations have no file identity; their NotFound error permits creation.
-        let same = same || same_file::is_same_file(input, output).unwrap_or(false);
-        if same {
+        // The same name first: a file in memory has no identity.
+        if input == output || super::same_file(input, output) {
             return Err(invalid("palette output cannot replace an input or its alias"));
         }
     }

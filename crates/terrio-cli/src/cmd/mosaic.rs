@@ -83,7 +83,11 @@ pub fn run(a: Args) -> terrio::Result<()> {
     };
     if !is_vrt {
         // The inputs read by windows where they can be.
-        return super::quiet(|| mosaic_to_path(inputs, &o, output, &a.out.options()?));
+        return super::quiet_write(output, || mosaic_to_path(inputs, &o, output, &a.out.options()?));
+    }
+    // The XML would replace the pixels of a source it names.
+    if inputs.iter().any(|p| terrio::ops::same_file(p, output)) {
+        return Err(terrio::Error::InvalidArgument("a virtual mosaic cannot overwrite one of its sources".into()));
     }
     // A VRT only references its inputs: read their headers, not their pixels.
     let datasets = inputs.iter().map(|p| open_lazy(p).map(|l| l.header())).collect::<terrio::Result<Vec<_>>>()?;

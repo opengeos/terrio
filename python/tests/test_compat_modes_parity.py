@@ -2,7 +2,7 @@
 
 Covers:
 - Default `TERRIO_WARP_GRID=STABLE` vs `TERRIO_WARP_GRID=GDAL` on warp outputs.
-- Default `TERRIO_GDAL_COMPAT=3.12` vs `TERRIO_GDAL_COMPAT=3.13` on resampled reads/warps.
+- `TERRIO_GDAL_COMPAT=3.12` vs the default `TERRIO_GDAL_COMPAT=3.13` on resampled reads/warps.
 - Warning emission on unrecognized `TERRIO_WARP_GRID` / `TERRIO_GDAL_COMPAT` values.
 - `terrio.rio.crs.CRS.to_wkt()` native WKT1 export from WKT2 when `pyproj` is absent.
 """
@@ -18,7 +18,7 @@ import pytest
 import terrio
 import terrio.rio as trio
 from terrio.rio.crs import CRS
-from terrio.rio.env import Env
+from terrio.rio.env import Env, GDALVersion
 from terrio.rio.transform import from_origin
 
 try:
@@ -79,12 +79,13 @@ def test_warp_grid_stable_and_gdal_modes_both_run_cleanly(tmp_path, monkeypatch)
 
 
 def test_gdal_compat_312_and_313_modes_are_selectable(tmp_path, monkeypatch):
-    """TERRIO_GDAL_COMPAT=3.12 (default) and 3.13 select the documented resampled-read behavior."""
+    """TERRIO_GDAL_COMPAT=3.12 and 3.13 (default) select the documented resampled-read behavior."""
     src = tmp_path / "src_nan.tif"
     # NaN nodata makes the read masked so GDAL 3.12 vs 3.13 NaN handling diverges.
     _make_sample_geotiff(src, nodata=float("nan"))
 
     monkeypatch.delenv("TERRIO_GDAL_COMPAT", raising=False)
+    assert terrio.gdal_compat() == "3.13"
     with Env(TERRIO_GDAL_COMPAT="3.12"):
         with trio.open(src) as ds:
             arr_312 = ds.read(
@@ -131,6 +132,27 @@ def test_gdal_compat_313_matches_live_gdal_313(tmp_path):
     np.testing.assert_allclose(arr_313, g_arr, rtol=1e-5, atol=1e-5)
 
 
+def test_gdal_version_runtime_is_the_compat_version(monkeypatch):
+    """`GDALVersion.runtime()` follows TERRIO_GDAL_COMPAT, as terrio's behavior does."""
+
+    def runtime():
+        version = GDALVersion.runtime()
+        assert f"{version.major}.{version.minor}" == terrio.gdal_compat()
+        return version.major, version.minor
+
+    monkeypatch.delenv("TERRIO_GDAL_COMPAT", raising=False)
+    assert runtime() == (3, 13)
+    assert GDALVersion.runtime().at_least("3.13")
+    with Env(TERRIO_GDAL_COMPAT="3.12"):
+        assert runtime() == (3, 12)
+        assert not GDALVersion.runtime().at_least("3.13")
+    assert runtime() == (3, 13)
+    monkeypatch.setenv("TERRIO_GDAL_COMPAT", "3.12")
+    assert runtime() == (3, 12)
+    with Env(TERRIO_GDAL_COMPAT="3.13"):
+        assert runtime() == (3, 13)
+
+
 def test_invalid_warp_grid_and_gdal_compat_emit_warnings(tmp_path, monkeypatch):
     """Unrecognized TERRIO_WARP_GRID / TERRIO_GDAL_COMPAT values emit warnings."""
     src = tmp_path / "src_warn.tif"
@@ -145,7 +167,11 @@ def test_invalid_warp_grid_and_gdal_compat_emit_warnings(tmp_path, monkeypatch):
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         terrio.warp(str(src), str(tmp_path / "w2.tif"), t_srs="EPSG:3857")
-    assert any("TERRIO_GDAL_COMPAT" in str(w.message) for w in caught)
+    assert any(
+        "TERRIO_GDAL_COMPAT=9.99" in str(w.message)
+        and "GDAL 3.13 behavior is used" in str(w.message)
+        for w in caught
+    )
 
 
 def test_rio_crs_to_wkt_converts_wkt2_to_wkt1_without_pyproj(monkeypatch):

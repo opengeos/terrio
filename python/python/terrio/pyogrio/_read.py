@@ -329,10 +329,12 @@ def _open(
     encoding: str | None = None,
     *,
     source: _Source,
+    where: str | None = None,
+    summarize: bool = False,
 ) -> dict:
     try:
         return _terrio.pyogrio_read(
-            path, skip_features, max_features, read_geometry, layer, encoding
+            path, skip_features, max_features, read_geometry, layer, encoding, where, summarize
         )
     except _terrio_errors.TerrioError as e:
         raise source.refusal(e, path) from None
@@ -555,8 +557,15 @@ def read(
     max_features=None,
     return_fids=False,
     encoding=None,
+    where=None,
+    summarize=False,
 ):
     """Pyogrio's `raw.read`, for the arguments terrio supports: `(meta, fids, geometry, fields)`.
+
+    With `summarize`, `geometry` is None and `meta` describes the geometries: see `read_source`.
+
+    `where` keeps the features an OGR SQL expression matches, before `skip_features` and
+    `max_features` are applied, as GDAL's attribute filter.
 
     Shapefile paging counts live features, unlike pyogrio/GDAL physical-slot fast seeking
     when DBF records have been deleted. Returned FIDs retain physical slot numbers.
@@ -582,6 +591,8 @@ def read(
             max_features,
             return_fids,
             encoding=encoding,
+            where=where,
+            summarize=summarize,
         )
 
 
@@ -594,8 +605,13 @@ def read_source(
     max_features: int | None,
     return_fids: bool,
     encoding: str | None = None,
+    where: str | None = None,
+    summarize: bool = False,
 ):
     """`read` of an open `_Source`: the layer `layer` designates, or the first.
+
+    With `summarize`, the geometries are not returned: `meta` has the bounds of them all in
+    `total_bounds`, and their type in `geometry_type` also when the driver declares none.
 
     Without `layer`, a dataset of several layers is read whole and its first layer kept, with a
     warning naming the others; with one, the layer is the only one read.
@@ -616,6 +632,8 @@ def read_source(
         layer_name,
         encoding,
         source=source,
+        where=where,
+        summarize=summarize,
     )
     if layer is None:
         names = source.layer_names() if source.shapefiles is not None else raw["layers"]
@@ -641,6 +659,7 @@ def read_source(
         "ogr_types": [f[1] for f in fields],
         "ogr_subtypes": [f[2] for f in fields],
         "geometry_type": raw.get("geometry_type"),
+        "total_bounds": raw.get("total_bounds"),
         "driver": driver,
         "feature_count": raw["feature_count"],
         "layer": raw["layer"],

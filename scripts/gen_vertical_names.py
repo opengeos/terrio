@@ -4,7 +4,7 @@
 """Generate the names PROJ identifies vertical CRSs without ID by.
 
 Writes ``crates/terrio-crs/data/vertical_names.tsv.zst``, a zstd-compressed text table with lines
-``kind<TAB>name<TAB>code``, from PROJ 9.9.0's database. PROJ identifies a vertical CRS without ID
+``kind<TAB>name<TAB>code``, from PROJ 9.9.1's database. PROJ identifies a vertical CRS without ID
 (``VerticalCRS::identify``) among the CRSs its name finds (``createObjectsFromName``: the names and
 aliases of the database's vertical CRSs, whatever the case of their ASCII letters), keeping the one
 on the same datum (by name) with the same unit and direction. Its ESRI WKT reader first replaces
@@ -25,7 +25,7 @@ A name can stand for several codes, on as many lines.
 
 Usage: python scripts/gen_vertical_names.py
 
-Needs pyproj 3.8.0 (PROJ 9.9.0) and the ``zstd`` command.
+Needs pyproj 3.8.0 (PROJ 9.9.1) and the ``zstd`` command.
 """
 
 import os
@@ -36,7 +36,7 @@ import subprocess
 
 import pyproj
 
-assert pyproj.proj_version_str == "9.9.0", pyproj.proj_version_str
+assert pyproj.proj_version_str == "9.9.1", pyproj.proj_version_str
 
 OUT = os.path.join(
     os.path.dirname(__file__),

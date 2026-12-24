@@ -25,8 +25,9 @@
 //! one row back, which libdeflate's matchfinder does not, so its output differs from
 //! [`zlib_compress`]'s where that position gives a longer match.
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::hint::select_unpredictable;
+use std::sync::OnceLock;
 
 /// Marks the branch calling it as unlikely (`std::hint::cold_path`, stable only since Rust 1.95).
 #[cold]
@@ -295,6 +296,11 @@ fn make_huffman_codes(freqs: &Freqs, codes: &mut Codes) {
     let (ll_cw, off_cw) = codes.cw.split_at_mut(NUM_LITLEN_SYMS);
     make_huffman_code(MAX_LITLEN_CODEWORD_LEN, &freqs.litlen, ll_lens, ll_cw);
     make_huffman_code(MAX_OFFSET_CODEWORD_LEN, &freqs.offset, off_lens, off_cw);
+}
+
+fn cached_static_codes() -> &'static Codes {
+    static STATIC_CODES: OnceLock<Codes> = OnceLock::new();
+    STATIC_CODES.get_or_init(static_codes)
 }
 
 fn static_codes() -> Codes {
@@ -671,6 +677,25 @@ impl Compressor {
 
         let ll_cw = &codes.cw[..256];
         let ll_lens = &codes.lens[..256];
+        let out = &mut w.out[..];
+        let mut pos = w.pos;
+        let mut bitbuf = w.bitbuf;
+        let mut bitcount = w.bitcount;
+        macro_rules! add_bits {
+            ($bits:expr, $n:expr) => {{
+                bitbuf |= ($bits as u64) << bitcount;
+                bitcount += $n;
+            }};
+        }
+        macro_rules! flush_bits {
+            () => {{
+                // `flush_block` sized `w.out` for the entire block plus 8 bytes of slack.
+                out[pos..pos + 8].copy_from_slice(&bitbuf.to_le_bytes());
+                bitbuf >>= bitcount & !7;
+                pos += (bitcount >> 3) as usize;
+                bitcount &= 7;
+            }};
+        }
         let mut in_next = 0;
         for seq in seqs {
             let litrunlen = (seq.litrunlen_and_length & SEQ_LITRUNLEN_MASK) as usize;
@@ -680,31 +705,39 @@ impl Compressor {
             // Up to 4 literals (4 * 14 bits) between flushes.
             let (quads, rest) = lits.as_chunks::<4>();
             for quad in quads {
-                for &lit in quad {
-                    w.add(ll_cw[lit as usize], ll_lens[lit as usize] as u32);
-                }
-                w.flush();
+                let l0 = quad[0] as usize;
+                let l1 = quad[1] as usize;
+                let l2 = quad[2] as usize;
+                let l3 = quad[3] as usize;
+                add_bits!(ll_cw[l0], ll_lens[l0] as u32);
+                add_bits!(ll_cw[l1], ll_lens[l1] as u32);
+                add_bits!(ll_cw[l2], ll_lens[l2] as u32);
+                add_bits!(ll_cw[l3], ll_lens[l3] as u32);
+                flush_bits!();
             }
             if !rest.is_empty() {
                 for &lit in rest {
-                    w.add(ll_cw[lit as usize], ll_lens[lit as usize] as u32);
+                    add_bits!(ll_cw[lit as usize], ll_lens[lit as usize] as u32);
                 }
-                w.flush();
+                flush_bits!();
             }
             if length == 0 {
                 break;
             }
             // WRITE_MATCH
             let os = seq.offset_slot as usize;
-            w.add(len_cw[length as usize], len_lens[length as usize] as u32);
-            w.add(codes.cw[NUM_LITLEN_SYMS + os], codes.lens[NUM_LITLEN_SYMS + os] as u32);
-            w.add(seq.offset as u32 - OFFSET_SLOT_BASE[os], EXTRA_OFFSET_BITS[os] as u32);
-            w.flush();
+            add_bits!(len_cw[length as usize], len_lens[length as usize] as u32);
+            add_bits!(codes.cw[NUM_LITLEN_SYMS + os], codes.lens[NUM_LITLEN_SYMS + os] as u32);
+            add_bits!(seq.offset as u32 - OFFSET_SLOT_BASE[os], EXTRA_OFFSET_BITS[os] as u32);
+            flush_bits!();
             in_next += length as usize;
         }
         debug_assert_eq!(in_next, block_length);
-        w.add(codes.cw[END_OF_BLOCK], codes.lens[END_OF_BLOCK] as u32);
-        w.flush();
+        add_bits!(codes.cw[END_OF_BLOCK], codes.lens[END_OF_BLOCK] as u32);
+        flush_bits!();
+        w.pos = pos;
+        w.bitbuf = bitbuf;
+        w.bitcount = bitcount;
         w
     }
 }
@@ -722,32 +755,14 @@ const HASH4_TAB: usize = 1 << HASH3_ORDER;
 const NEXT_TAB: usize = HASH4_TAB + (1 << HASH4_ORDER);
 const MF_SIZE: usize = NEXT_TAB + WINDOW_SIZE as usize;
 type Matchfinder = [i16; MF_SIZE];
+/// The input a search reads, from 32 KiB before the matchfinder's base on: positions -32768 to
+/// 32767 (an i16 node), and 264 bytes more (a match is at most 258 bytes long, and the last
+/// 4-byte read of a candidate ends 4 bytes past it).
+const SPAN: usize = 2 * WINDOW_SIZE as usize + 264;
 
 #[inline(always)]
 fn lz_hash(seq: u32, num_bits: u32) -> usize {
     (seq.wrapping_mul(0x1E35A7BD) >> (32 - num_bits)) as usize
-}
-
-/// Loads 4 bytes at `p`.
-///
-/// # Safety
-/// `p..p + 4` is in bounds of one allocation.
-#[inline(always)]
-unsafe fn load_u32_at(p: *const u8) -> u32 {
-    // SAFETY: the caller guarantees `p..p + 4` is readable.
-    u32::from_le(unsafe { p.cast::<u32>().read_unaligned() })
-}
-
-#[inline(always)]
-fn prefetchw(mf: &Matchfinder, i: usize) {
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: a prefetch is only a hint and never faults.
-    unsafe {
-        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-        _mm_prefetch::<_MM_HINT_T0>(mf.as_ptr().wrapping_add(i) as *const i8);
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = (mf, i);
 }
 
 /// matchfinder_rebase(): subtract 32768 from every entry, saturating.
@@ -757,35 +772,60 @@ fn slide_window(mf: &mut Matchfinder) {
     }
 }
 
-/// lz_extend(): number of bytes at which `a` and `b` agree, counting from
-/// `len` (already known to agree) up to `max_len`.
-///
-/// # Safety
-/// `a..a + max_len` and `b..b + max_len` are readable.
+/// The 4 bytes of `s` at `i`, little-endian.
 #[inline(always)]
-unsafe fn lz_extend(a: *const u8, b: *const u8, mut len: u32, max_len: u32) -> u32 {
+fn load_u32(s: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes(s[i..i + 4].try_into().unwrap())
+}
+
+/// The 8 bytes of `s` at `i`, little-endian.
+#[inline(always)]
+fn load_u64(s: &[u8], i: usize) -> u64 {
+    u64::from_le_bytes(s[i..i + 8].try_into().unwrap())
+}
+
+/// lz_extend(): the number of leading bytes at which `a` and `b` agree, counting from `len`
+/// (already known to agree) up to `a.len()`; `b` is at least as long as `a`.
+#[inline(always)]
+fn lz_extend(a: &[u8], b: &[u8], mut len: usize) -> usize {
+    let max_len = a.len();
+    let b = &b[..max_len];
     while len + 8 <= max_len {
-        // SAFETY: len + 8 <= max_len.
-        let (x, y) = unsafe {
-            let x = a.add(len as usize).cast::<u64>().read_unaligned();
-            (x, b.add(len as usize).cast::<u64>().read_unaligned())
-        };
-        let v = u64::from_le(x) ^ u64::from_le(y);
+        let v = load_u64(a, len) ^ load_u64(b, len);
         if v != 0 {
-            return len + (v.trailing_zeros() >> 3);
+            return len + (v.trailing_zeros() >> 3) as usize;
         }
         len += 8;
     }
-    // SAFETY: len < max_len.
-    while len < max_len && unsafe { *a.add(len as usize) == *b.add(len as usize) } {
+    while len < max_len && a[len] == b[len] {
         len += 1;
     }
     len
 }
 
+/// The length of the match one row back, at `w[r]`, whose first 4 bytes agree with `cur`'s. Out
+/// of line: inlined, its loop makes the code of the searches around it slower (by register
+/// allocation), with rows or without, even where it never runs.
+#[cold]
+#[inline(never)]
+fn row_extend(cur: &[u8], w: &[u8; SPAN], r: usize) -> u32 {
+    lz_extend(cur, &w[r..], 4) as u32
+}
+
+/// Inline pre-filter for [`repeated_run_candidate`]: whether `input` begins with a repeat of
+/// period 2, 4 or 8 (a run of one byte repeated 4 or more times also has period 2).
+#[inline(always)]
+fn has_periodic_prefix(input: &[u8]) -> bool {
+    (input.len() >= 4 && input[..2] == input[2..4])
+        || (input.len() >= 8 && input[..4] == input[4..8])
+        || (input.len() >= 16 && input[..8] == input[8..16])
+}
+
 /// Probe a few earlier boundaries of a periodic run for a full-length match. A head hash inside a
 /// uniform run has many redundant candidates; the boundary's hash is more selective.
 /// All reads here are checked slices, and each candidate remains in the Deflate window.
+#[cold]
+#[inline(never)]
 fn repeated_run_candidate(s: &[u8], at: usize, max_len: usize, base: usize, tab: &Matchfinder) -> Option<usize> {
     const MIN_REPEAT: usize = 4;
     if max_len <= MIN_REPEAT {
@@ -826,85 +866,154 @@ fn repeated_run_candidate(s: &[u8], at: usize, max_len: usize, base: usize, tab:
 /// Position-relative matchfinder state: `base` is the input index that the
 /// i16 positions are relative to, `next_hashes` the hashes for the next byte, `row` the length of
 /// the input's rows when it holds an image (at most 32,767 bytes), 0 otherwise.
-struct Mf<'t> {
+struct Mf<'t, 'a> {
     tab: &'t mut Matchfinder,
     base: usize,
     next_hashes: [usize; 2],
-    probe_repeats: bool,
+    /// The input around `base` ([`SPAN`] bytes from base - 32768 on): where the searches and
+    /// insertions read it, set when `base` changes.
+    win: &'a [u8; SPAN],
+    pads: &'a Pads,
     row: usize,
 }
 
-impl Mf<'_> {
+/// The windows that are not all in the input, at its start and its end (at most two bases
+/// there): a copy of what is, zeros elsewhere. Bytes outside the input are never read for a match
+/// or a hash (no node points there, and a hash needs 4 bytes of input).
+#[derive(Default)]
+struct Pads {
+    head: OnceCell<Box<[u8]>>,
+    tail: [OnceCell<(usize, Box<[u8]>)>; 2],
+}
+
+/// slide_window(), then the window for the new `base`.
+#[cold]
+#[inline(never)]
+fn slid<'a>(tab: &mut Matchfinder, s: &'a [u8], pads: &'a Pads, base: usize) -> &'a [u8; SPAN] {
+    slide_window(tab);
+    window(s, pads, base)
+}
+
+/// The window for `base`: the input's own bytes where they are all there, else a padded copy.
+fn window<'a>(s: &'a [u8], pads: &'a Pads, base: usize) -> &'a [u8; SPAN] {
+    const W: usize = WINDOW_SIZE as usize;
+    if base >= W
+        && let Some(w) = s.get(base - W..base + SPAN - W)
+    {
+        return w.try_into().unwrap();
+    }
+    cold_path();
+    let fill = || {
+        let mut v = vec![0; SPAN].into_boxed_slice();
+        let lo = base.saturating_sub(W);
+        let hi = (base + SPAN - W).min(s.len());
+        let at = lo + W - base;
+        v[at..at + (hi - lo)].copy_from_slice(&s[lo..hi]);
+        v
+    };
+    let pad = if base == 0 {
+        pads.head.get_or_init(fill)
+    } else if let Some((b, pad)) = pads.tail[0].get()
+        && *b == base
+    {
+        pad
+    } else if pads.tail[0].get().is_none() {
+        &pads.tail[0].get_or_init(|| (base, fill())).1
+    } else {
+        let (b, pad) = pads.tail[1].get_or_init(|| (base, fill()));
+        assert_eq!(*b, base);
+        pad
+    };
+    (&pad[..]).try_into().unwrap()
+}
+
+impl<'t, 'a> Mf<'t, 'a> {
+    fn new(tab: &'t mut Matchfinder, s: &'a [u8], pads: &'a Pads, row: usize) -> Self {
+        Mf { tab, base: 0, next_hashes: [0, 0], win: window(s, pads, 0), pads, row }
+    }
+
+    /// matchfinder_rebase(): slides the window 32 KiB on. The out-of-line part takes and returns
+    /// values, so that `self` is not borrowed by a call and can stay in registers.
+    #[inline(always)]
+    fn slide(&mut self, s: &'a [u8]) {
+        self.base += WINDOW_SIZE as usize;
+        self.win = slid(self.tab, s, self.pads, self.base);
+    }
+
     /// hc_matchfinder_longest_match(): returns (length, offset); length is
     /// `best_len` and offset 0 if nothing longer than `best_len` was found.
     ///
-    /// Then, unlike libdeflate, when the input has rows, the position one row back (`row`, at most
-    /// 32,767 bytes back, within the window): its match is taken only when it is longer than the
-    /// best of the hash chains and, at levels 6 to 9, of the periodic-run probe; one only as long is
-    /// not taken, so the nearer match stays. The chains can miss it: their search ends after
-    /// `max_search_depth` positions, before the start of a long run above, or once a match reaches
-    /// `nice_len`.
+    /// Then, unlike libdeflate, when the input has rows (`HAS_ROW`), the position one row back
+    /// (`row`, at most 32,767 bytes back, within the window): its match is taken only when it is
+    /// longer than the best of the hash chains and, at levels 6 to 9 (`PROBE_REPEATS`), of the
+    /// periodic-run probe; one only as long is not taken, so the nearer match stays. The chains
+    /// can miss it: their search ends after `max_search_depth` positions, before the start of a
+    /// long run above, or once a match reaches `nice_len`.
     ///
-    /// # Safety
-    /// `in_next + max_len <= s.len()` and `nice_len <= max_len`: the input
-    /// loads are unchecked.
+    /// `max_len` is the number of bytes left, at most MAX_MATCH_LEN, and `nice_len <= max_len`.
+    /// The reads at hash-chain candidates need no bounds check: they index a fixed-size window by
+    /// node + 32768. That they read the candidate's bytes relies on the matchfinder's invariant
+    /// (below), which holds as the parsers here search and skip the positions of one input, `s`,
+    /// in increasing order.
     #[inline(always)]
-    unsafe fn longest_match(
+    fn longest_match<const PROBE_REPEATS: bool, const HAS_ROW: bool>(
         &mut self,
-        s: &[u8],
+        s: &'a [u8],
         in_next: usize,
         mut best_len: u32,
         max_len: u32,
         nice_len: u32,
         max_search_depth: u32,
     ) -> (u32, u32) {
-        debug_assert!(in_next + max_len as usize <= s.len() && nice_len <= max_len);
         let mut depth_remaining = max_search_depth;
         let mut cur_pos = (in_next - self.base) as u32;
         if cur_pos == WINDOW_SIZE {
-            cold_path();
-            slide_window(self.tab);
-            self.base += WINDOW_SIZE as usize;
+            self.slide(s);
             cur_pos = 0;
+        }
+        // The string to match, of max_len bytes.
+        let rest = &s[in_next..];
+        let cur = &rest[..rest.len().min(MAX_MATCH_LEN as usize)];
+        debug_assert!(max_len as usize == cur.len() && nice_len <= max_len);
+        let max_len = cur.len() as u32;
+        if max_len < 5 {
+            cold_path();
+            return (best_len, 0);
         }
         let cutoff = (cur_pos as i32 - WINDOW_SIZE as i32) as i16;
         let mf = &mut *self.tab;
         let next = |mf: &Matchfinder, node: i16| mf[NEXT_TAB + (node as usize & WINDOW_MASK)];
-        // Like libdeflate, work with pointers: `ip` is s[in_next], and `win + node`
-        // is the input byte at matchfinder position `node`. Matchfinder invariant:
-        // every node > cutoff is the position of an earlier input byte that was
-        // inserted, so `win + node` is in [ip - 32767, ip). Chains only link to
-        // older positions: next_tab[p] gets the bucket head from before p was
-        // inserted, and the current position is inserted after reading the heads.
-        let ip = s.as_ptr().wrapping_add(in_next);
-        let win = s.as_ptr().wrapping_add(self.base);
-        let at = |node: i16| {
-            let p = win.wrapping_offset(node as isize);
-            debug_assert!(p < ip && ip as usize - p as usize <= 32767);
-            p
+        let ip = in_next;
+        // The candidates are read from `w`, the SPAN bytes of the input from base - 32768 on, at
+        // index node + 32768: in [0, 65535] by the type of a node alone, so a candidate's reads
+        // (at most 258 + 4 bytes from it) are in `w` with no check. Matchfinder invariant: every
+        // node > cutoff is the position of an earlier input byte that was inserted, in
+        // [ip - 32767, ip). Chains only link to older positions: next_tab[p] gets the bucket head
+        // from before p was inserted, and the current position is inserted after reading the
+        // heads.
+        let base = self.base;
+        let w = self.win;
+        let k = |node: i16| {
+            debug_assert!(
+                node <= cutoff || (base.wrapping_add_signed(node as isize) < ip && ip - base.wrapping_add_signed(node as isize) <= 32767)
+            );
+            (node as isize + WINDOW_SIZE as isize) as usize
         };
-        let mut best_match = ip;
+        // The offset of the best match, 0 for none.
+        let mut best_off = 0;
+
+        let hash3 = self.next_hashes[0] & ((1 << HASH3_ORDER) - 1);
+        let hash4 = self.next_hashes[1] & ((1 << HASH4_ORDER) - 1);
+        let (cur_node3, mut cur_node4) = (mf[HASH3_TAB + hash3], mf[HASH4_TAB + hash4]);
+        mf[HASH3_TAB + hash3] = cur_pos as i16;
+        mf[HASH4_TAB + hash4] = cur_pos as i16;
+        mf[NEXT_TAB + (cur_pos as usize & WINDOW_MASK)] = cur_node4;
+
+        let next_hashseq = load_u32(cur, 1);
+        self.next_hashes = [lz_hash(next_hashseq & 0xFFFFFF, HASH3_ORDER), lz_hash(next_hashseq, HASH4_ORDER)];
+        let head = load_u32(cur, 0);
 
         'out: {
-            if max_len < 5 {
-                break 'out;
-            }
-            let hash3 = self.next_hashes[0] & ((1 << HASH3_ORDER) - 1);
-            let hash4 = self.next_hashes[1] & ((1 << HASH4_ORDER) - 1);
-            let cur_node3 = mf[HASH3_TAB + hash3];
-            let mut cur_node4 = mf[HASH4_TAB + hash4];
-            mf[HASH3_TAB + hash3] = cur_pos as i16;
-            mf[HASH4_TAB + hash4] = cur_pos as i16;
-            mf[NEXT_TAB + (cur_pos as usize & WINDOW_MASK)] = cur_node4;
-
-            // SAFETY (all loads at ip): in_next + 5 <= in_next + max_len <= s.len().
-            let next_hashseq = unsafe { load_u32_at(ip.add(1)) };
-            self.next_hashes = [lz_hash(next_hashseq & 0xFFFFFF, HASH3_ORDER), lz_hash(next_hashseq, HASH4_ORDER)];
-            prefetchw(mf, HASH3_TAB + self.next_hashes[0]);
-            prefetchw(mf, HASH4_TAB + self.next_hashes[1]);
-            // SAFETY: as above.
-            let head = unsafe { load_u32_at(ip) };
-
             if best_len < 4 {
                 // libdeflate exits if cur_node3 is out of the window, else checks for a
                 // length-3 match, then exits if cur_node4 is out of the window. Both
@@ -913,21 +1022,18 @@ impl Mf<'_> {
                 // the result is the same.
                 let valid3 = cur_node3 > cutoff;
                 if best_len < 3 {
-                    // ip stands in for an invalid cur_node3: any readable bytes do.
-                    let p = select_unpredictable(valid3, win.wrapping_offset(cur_node3 as isize), ip);
-                    // SAFETY: p is in [ip - 32767, ip], and in_next + 5 <= s.len().
-                    let v = unsafe { load_u32_at(p) };
+                    // w[0] stands in for an invalid cur_node3: any bytes do.
+                    let v = load_u32(w, select_unpredictable(valid3, k(cur_node3), 0));
                     let got3 = valid3 & ((v ^ head) & 0xFFFFFF == 0);
                     best_len = select_unpredictable(got3, 3, best_len);
-                    best_match = select_unpredictable(got3, p, best_match);
+                    best_off = select_unpredictable(got3, (cur_pos as i32 - cur_node3 as i32) as u32, best_off);
                 }
                 // One compare for both: !valid3 || cur_node4 <= cutoff.
                 if cur_node3.min(cur_node4) <= cutoff {
                     break 'out;
                 }
                 loop {
-                    // SAFETY: at(cur_node4) is in [ip - 32767, ip), and in_next + 5 <= s.len().
-                    if unsafe { load_u32_at(at(cur_node4)) } == head {
+                    if load_u32(w, k(cur_node4)) == head {
                         break;
                     }
                     cur_node4 = next(mf, cur_node4);
@@ -936,9 +1042,8 @@ impl Mf<'_> {
                         break 'out;
                     }
                 }
-                best_match = at(cur_node4);
-                // SAFETY: best_match < ip, and in_next + max_len <= s.len().
-                best_len = unsafe { lz_extend(ip, best_match, 4, max_len) };
+                best_off = (cur_pos as i32 - cur_node4 as i32) as u32;
+                best_len = lz_extend(cur, &w[k(cur_node4)..], 4) as u32;
                 if best_len >= nice_len {
                     break 'out;
                 }
@@ -952,15 +1057,14 @@ impl Mf<'_> {
             }
 
             loop {
-                let t = best_len as usize - 3;
-                // SAFETY: best_len < nice_len <= max_len, so
-                // in_next + t + 4 = in_next + best_len + 1 <= in_next + max_len <= s.len().
-                let tail = unsafe { load_u32_at(ip.add(t)) };
-                let mut p;
+                // best_len < nice_len <= max_len, so t + 4 = best_len + 1 <= max_len, and t <= 254
+                // (the mask changes nothing).
+                let t = (best_len as usize - 3) & 0xFF;
+                let tail = load_u32(cur, t);
+                let p;
                 loop {
-                    p = at(cur_node4);
-                    // SAFETY: p < ip, so p + t + 4 < ip + t + 4 <= s.len() (above).
-                    if unsafe { load_u32_at(p.add(t)) == tail && load_u32_at(p) == head } {
+                    if load_u32(w, k(cur_node4) + t) == tail && load_u32(w, k(cur_node4)) == head {
+                        p = cur_node4;
                         break;
                     }
                     cur_node4 = next(mf, cur_node4);
@@ -969,11 +1073,10 @@ impl Mf<'_> {
                         break 'out;
                     }
                 }
-                // SAFETY: p < ip, and in_next + max_len <= s.len().
-                let len = unsafe { lz_extend(ip, p, 4, max_len) };
+                let len = lz_extend(cur, &w[k(p)..], 4) as u32;
                 if len > best_len {
                     best_len = len;
-                    best_match = p;
+                    best_off = (cur_pos as i32 - p as i32) as u32;
                     if best_len >= nice_len {
                         break 'out;
                     }
@@ -985,69 +1088,63 @@ impl Mf<'_> {
                 }
             }
         }
+        let mut offset = best_off;
         // Only replace the ordinary result with a maximal match, preserving its
         // short-match distance/lazy decisions. Literal-only searches need no probe.
-        if self.probe_repeats
+        if PROBE_REPEATS
             && best_len >= 4
             && best_len < max_len
+            && has_periodic_prefix(cur)
             && let Some(start) = repeated_run_candidate(s, in_next, max_len as usize, self.base, mf)
         {
             best_len = max_len;
-            best_match = s.as_ptr().wrapping_add(start);
+            offset = (in_next - start) as u32;
         }
-        if self.row != 0 && max_len >= 5 && best_len < max_len && in_next >= self.row {
-            let p = ip.wrapping_sub(self.row);
-            // SAFETY: in_next >= row, so p is s[in_next - row], before ip; in_next + 5 <= s.len()
-            // (max_len >= 5), so both 4-byte loads are in bounds.
-            if unsafe { load_u32_at(p) == load_u32_at(ip) } {
-                // SAFETY: p < ip, and in_next + max_len <= s.len().
-                let len = unsafe { lz_extend(ip, p, 4, max_len) };
+        if HAS_ROW && best_len < max_len && in_next >= self.row {
+            // s[in_next - row] is w[cur_pos + 32768 - row]: row is in [1, 32767] when HAS_ROW, and
+            // cur_pos < 32768, so the index is in [1, 65535] (the mask changes nothing).
+            let r = (cur_pos as usize + WINDOW_SIZE as usize - self.row) & 0xFFFF;
+            if load_u32(w, r) == head {
+                let len = row_extend(cur, w, r);
                 if len > best_len {
                     best_len = len;
-                    best_match = p;
+                    offset = self.row as u32;
                 }
             }
         }
-        (best_len, (ip as usize - best_match as usize) as u32)
+        (best_len, offset)
     }
 
     /// hc_matchfinder_skip_bytes(): insert `count` positions without searching.
     #[inline(always)]
-    fn skip_bytes(&mut self, s: &[u8], in_next: usize, count: u32) {
+    fn skip_bytes(&mut self, s: &'a [u8], in_next: usize, count: u32) {
         if count as usize + 5 > s.len() - in_next {
             return;
         }
         let mut cur_pos = (in_next - self.base) as u32;
-        // libdeflate carries each next position's hashes over in the loop; they
-        // are recomputed here from the bytes instead (the same values: the
-        // caller's next_hashes are those of in_next, never position 0), so that
-        // no hash lives across iterations and LLVM keeps the loop in registers.
-        debug_assert!(in_next > 0);
-        let hashes = |p: *const u8| {
-            // SAFETY: p is at most s[in_next + count], and in_next + count + 5 <= s.len().
-            let seq = unsafe { load_u32_at(p) };
-            (lz_hash(seq & 0xFFFFFF, HASH3_ORDER), lz_hash(seq, HASH4_ORDER))
-        };
-        let mut p = s.as_ptr().wrapping_add(in_next);
-        for _ in 0..count {
+        let mut rem = count;
+        while rem > 0 {
             if cur_pos == WINDOW_SIZE {
-                cold_path();
-                slide_window(self.tab);
-                self.base += WINDOW_SIZE as usize;
+                self.slide(s);
                 cur_pos = 0;
             }
-            let (hash3, hash4) = hashes(p);
-            let mf = &mut *self.tab;
-            mf[HASH3_TAB + hash3] = cur_pos as i16;
-            mf[NEXT_TAB + (cur_pos as usize & WINDOW_MASK)] = mf[HASH4_TAB + hash4];
-            mf[HASH4_TAB + hash4] = cur_pos as i16;
-            p = p.wrapping_add(1);
-            cur_pos += 1;
+            let chunk = rem.min(WINDOW_SIZE - cur_pos);
+            let (mf, w) = (&mut *self.tab, self.win);
+            for pos in cur_pos..cur_pos + chunk {
+                // pos < 32768 (the mask changes nothing): its 4 bytes are w[32768 + pos..][..4].
+                let p = pos as usize & WINDOW_MASK;
+                let seq = u32::from_le_bytes(w[WINDOW_SIZE as usize + p..][..4].try_into().unwrap());
+                let (hash3, hash4) = (lz_hash(seq & 0xFFFFFF, HASH3_ORDER), lz_hash(seq, HASH4_ORDER));
+                mf[HASH3_TAB + hash3] = pos as i16;
+                mf[NEXT_TAB + p] = mf[HASH4_TAB + hash4];
+                mf[HASH4_TAB + hash4] = pos as i16;
+            }
+            cur_pos += chunk;
+            rem -= chunk;
         }
-        let (hash3, hash4) = hashes(p);
-        prefetchw(self.tab, HASH3_TAB + hash3);
-        prefetchw(self.tab, HASH4_TAB + hash4);
-        self.next_hashes = [hash3, hash4];
+        // The next position, in_next + count: count + 5 <= s.len() - in_next.
+        let seq = load_u32(s, in_next + count as usize);
+        self.next_hashes = [lz_hash(seq & 0xFFFFFF, HASH3_ORDER), lz_hash(seq, HASH4_ORDER)];
     }
 }
 
@@ -1099,7 +1196,14 @@ const SEQ_CAPACITY: usize = SEQ_STORE_LENGTH + 1;
 
 /// The bytes of the scratch ([`SCRATCH`]) a thread keeps once it has compressed a chunk: its
 /// matchfinder and its sequence store's reserve.
-pub(crate) const SCRATCH_BYTES: usize = std::mem::size_of::<Matchfinder>() + SEQ_CAPACITY * std::mem::size_of::<Sequence>();
+pub(crate) const KEPT_BYTES: usize = std::mem::size_of::<Matchfinder>() + SEQ_CAPACITY * std::mem::size_of::<Sequence>();
+
+/// The padded windows ([`Pads`]) a call holds while it compresses: at most three.
+pub(crate) const PAD_BYTES: usize = 3 * SPAN;
+
+/// Test-only sum of [`KEPT_BYTES`] and [`PAD_BYTES`].
+#[cfg(test)]
+pub(crate) const SCRATCH_BYTES: usize = KEPT_BYTES + PAD_BYTES;
 
 thread_local! {
     /// The matchfinder (256 KiB) and sequence store (up to 400 KiB), kept per thread:
@@ -1139,13 +1243,20 @@ fn begin_block(c: &mut Compressor, seqs: &mut Vec<Sequence>) {
 
 /// deflate_compress_greedy(): the longest match at each position, with a length-3 match only
 /// within 4096 bytes. `row`: as [`Mf`]'s.
-fn compress_greedy<'a>(c: &mut Compressor, s: &[u8], mut w: BitWriter<'a>, level: Level, row: usize) -> BitWriter<'a> {
+fn compress_greedy<'a, const PROBE_REPEATS: bool, const HAS_ROW: bool>(
+    c: &mut Compressor,
+    s: &[u8],
+    mut w: BitWriter<'a>,
+    level: Level,
+    row: usize,
+) -> BitWriter<'a> {
     let in_end = s.len();
     let mut in_next = 0;
     let mut max_len = MAX_MATCH_LEN;
     let mut nice_len = level.nice_match_length.min(max_len);
     let (mut tab, mut seqs) = scratch();
-    let mut mf = Mf { tab: &mut tab, base: 0, next_hashes: [0, 0], probe_repeats: level.level >= 6, row };
+    let pads = Pads::default();
+    let mut mf = Mf::new(&mut tab, s, &pads, row);
 
     loop {
         let in_block_begin = in_next;
@@ -1155,9 +1266,10 @@ fn compress_greedy<'a>(c: &mut Compressor, s: &[u8], mut w: BitWriter<'a>, level
 
         loop {
             adjust_max_and_nice_len(&mut max_len, &mut nice_len, in_end - in_next);
-            // SAFETY: adjust_max_and_nice_len() keeps nice_len <= max_len <= in_end - in_next,
-            // and in_end == s.len().
-            let (length, offset) = unsafe { mf.longest_match(s, in_next, min_len - 1, max_len, nice_len, level.max_search_depth) };
+            // adjust_max_and_nice_len() keeps max_len at min(in_end - in_next, MAX_MATCH_LEN), and
+            // nice_len <= max_len.
+            let (length, offset) =
+                mf.longest_match::<PROBE_REPEATS, HAS_ROW>(s, in_next, min_len - 1, max_len, nice_len, level.max_search_depth);
             if length >= min_len && (length > MIN_MATCH_LEN || offset <= 4096) {
                 c.choose_match(length, offset, &mut seqs);
                 mf.skip_bytes(s, in_next + 1, length - 1);
@@ -1182,16 +1294,35 @@ fn compress_greedy<'a>(c: &mut Compressor, s: &[u8], mut w: BitWriter<'a>, level
     }
 }
 
-/// deflate_compress_lazy_generic(): deflate_compress_lazy(), or with `Parser::Lazy2`
+/// compress_greedy() of levels 1 to 4 with rows, in a function of its own.
+#[inline(never)]
+fn compress_greedy_rows<'a>(c: &mut Compressor, s: &[u8], w: BitWriter<'a>, level: Level, row: usize) -> BitWriter<'a> {
+    compress_greedy::<false, true>(c, s, w, level, row)
+}
+
+/// compress_lazy() of level 5 with rows, in a function of its own.
+#[inline(never)]
+fn compress_lazy_rows<'a>(c: &mut Compressor, s: &[u8], w: BitWriter<'a>, level: Level, row: usize) -> BitWriter<'a> {
+    compress_lazy::<false, false, true>(c, s, w, level, row)
+}
+
+/// deflate_compress_lazy_generic(): deflate_compress_lazy(), or with `LAZY2 = true`
 /// deflate_compress_lazy2(), which looks a second position ahead. `row`: as [`Mf`]'s.
-fn compress_lazy<'a>(c: &mut Compressor, s: &[u8], mut w: BitWriter<'a>, level: Level, row: usize) -> BitWriter<'a> {
+fn compress_lazy<'a, const LAZY2: bool, const PROBE_REPEATS: bool, const HAS_ROW: bool>(
+    c: &mut Compressor,
+    s: &[u8],
+    mut w: BitWriter<'a>,
+    level: Level,
+    row: usize,
+) -> BitWriter<'a> {
     let in_end = s.len();
     let mut in_next = 0;
     let mut max_len = MAX_MATCH_LEN;
     let mut nice_len = level.nice_match_length.min(max_len);
     let depth = level.max_search_depth;
     let (mut tab, mut seqs) = scratch();
-    let mut mf = Mf { tab: &mut tab, base: 0, next_hashes: [0, 0], probe_repeats: level.level >= 6, row };
+    let pads = Pads::default();
+    let mut mf = Mf::new(&mut tab, s, &pads, row);
 
     loop {
         let in_block_begin = in_next;
@@ -1207,9 +1338,10 @@ fn compress_lazy<'a>(c: &mut Compressor, s: &[u8], mut w: BitWriter<'a>, level: 
                 next_recalc_min_len += (in_end - next_recalc_min_len).min(in_next - in_block_begin);
             }
             adjust_max_and_nice_len(&mut max_len, &mut nice_len, in_end - in_next);
-            // SAFETY: adjust_max_and_nice_len() keeps nice_len <= max_len <= in_end - in_next,
-            // and in_end == s.len().
-            let (mut cur_len, mut cur_offset) = unsafe { mf.longest_match(s, in_next, min_len - 1, max_len, nice_len, depth) };
+            // adjust_max_and_nice_len() keeps max_len at min(in_end - in_next, MAX_MATCH_LEN), and
+            // nice_len <= max_len.
+            let (mut cur_len, mut cur_offset) =
+                mf.longest_match::<PROBE_REPEATS, HAS_ROW>(s, in_next, min_len - 1, max_len, nice_len, depth);
             if cur_len < min_len || (cur_len == MIN_MATCH_LEN && cur_offset > 8192) {
                 c.choose_literal(s[in_next]);
                 in_next += 1;
@@ -1224,8 +1356,8 @@ fn compress_lazy<'a>(c: &mut Compressor, s: &[u8], mut w: BitWriter<'a>, level: 
                         break;
                     }
                     adjust_max_and_nice_len(&mut max_len, &mut nice_len, in_end - in_next);
-                    // SAFETY: as above.
-                    let (next_len, next_offset) = unsafe { mf.longest_match(s, in_next, cur_len - 1, max_len, nice_len, depth >> 1) };
+                    let (next_len, next_offset) =
+                        mf.longest_match::<PROBE_REPEATS, HAS_ROW>(s, in_next, cur_len - 1, max_len, nice_len, depth >> 1);
                     in_next += 1;
                     if next_len >= cur_len && 4 * (next_len - cur_len) as i32 + (bsr32(cur_offset) - bsr32(next_offset)) > 2 {
                         c.choose_literal(s[in_next - 2]);
@@ -1233,11 +1365,11 @@ fn compress_lazy<'a>(c: &mut Compressor, s: &[u8], mut w: BitWriter<'a>, level: 
                         cur_offset = next_offset;
                         continue;
                     }
-                    if level.parser == Parser::Lazy2 {
+                    if LAZY2 {
                         // A much better match two positions ahead: two literals, then that match.
                         adjust_max_and_nice_len(&mut max_len, &mut nice_len, in_end - in_next);
-                        // SAFETY: as above.
-                        let (next_len, next_offset) = unsafe { mf.longest_match(s, in_next, cur_len - 1, max_len, nice_len, depth >> 2) };
+                        let (next_len, next_offset) =
+                            mf.longest_match::<PROBE_REPEATS, HAS_ROW>(s, in_next, cur_len - 1, max_len, nice_len, depth >> 2);
                         in_next += 1;
                         if next_len >= cur_len && 4 * (next_len - cur_len) as i32 + (bsr32(cur_offset) - bsr32(next_offset)) > 6 {
                             c.choose_literal(s[in_next - 3]);
@@ -1318,7 +1450,7 @@ pub(crate) fn zlib_compress_rows(input: &[u8], row_len: usize, level: Level) -> 
             freqs: Freqs { litlen: [0; NUM_LITLEN_SYMS], offset: [0; NUM_OFFSET_SYMS] },
             split_stats: SplitStats::default(),
             codes: Codes { cw: [0; 320], lens: [0; 320] },
-            static_codes: static_codes(),
+            static_codes: cached_static_codes().clone(),
             precode: Precode {
                 freqs: [0; 19],
                 cw: [0; 19],
@@ -1331,9 +1463,19 @@ pub(crate) fn zlib_compress_rows(input: &[u8], row_len: usize, level: Level) -> 
             },
         };
         let w = BitWriter { out: &mut out, pos, bitbuf: 0, bitcount: 0 };
-        let mut w = match level.parser {
-            Parser::Greedy => compress_greedy(&mut c, input, w, level, row),
-            Parser::Lazy | Parser::Lazy2 => compress_lazy(&mut c, input, w, level, row),
+        let mut w = match (level.parser, level.level >= 6, row != 0) {
+            (Parser::Greedy, false, false) => compress_greedy::<false, false>(&mut c, input, w, level, row),
+            (Parser::Greedy, false, true) => compress_greedy_rows(&mut c, input, w, level, row),
+            (Parser::Greedy, true, false) => compress_greedy::<true, false>(&mut c, input, w, level, row),
+            (Parser::Greedy, true, true) => compress_greedy::<true, true>(&mut c, input, w, level, row),
+            (Parser::Lazy, false, false) => compress_lazy::<false, false, false>(&mut c, input, w, level, row),
+            (Parser::Lazy, false, true) => compress_lazy_rows(&mut c, input, w, level, row),
+            (Parser::Lazy, true, false) => compress_lazy::<false, true, false>(&mut c, input, w, level, row),
+            (Parser::Lazy, true, true) => compress_lazy::<false, true, true>(&mut c, input, w, level, row),
+            (Parser::Lazy2, false, false) => compress_lazy::<true, false, false>(&mut c, input, w, level, row),
+            (Parser::Lazy2, false, true) => compress_lazy::<true, false, true>(&mut c, input, w, level, row),
+            (Parser::Lazy2, true, false) => compress_lazy::<true, true, false>(&mut c, input, w, level, row),
+            (Parser::Lazy2, true, true) => compress_lazy::<true, true, true>(&mut c, input, w, level, row),
         };
         if w.bitcount != 0 {
             w.out[w.pos] = w.bitbuf as u8;
@@ -1352,15 +1494,16 @@ pub(crate) fn zlib_compress_rows(input: &[u8], row_len: usize, level: Level) -> 
 mod tests {
     use super::{Level, zlib_compress, zlib_compress_rows};
 
-    /// What a thread keeps once it has compressed ([`super::SCRATCH`]) is [`super::SCRATCH_BYTES`],
-    /// which the COG writer's memory check counts for each thread of the pool: a change to the
-    /// scratch's types or reserve that the constant does not follow fails here.
+    /// What a thread keeps once it has compressed ([`super::SCRATCH`]) is [`super::KEPT_BYTES`],
+    /// which the GeoTIFF and COG writers' memory checks count for each pool thread that may retain
+    /// it (while [`super::PAD_BYTES`] is counted only for threads actively compressing): a change
+    /// to the scratch's types or reserve that the constant does not follow fails here.
     #[test]
     fn a_thread_keeps_scratch_bytes_once_it_has_compressed() {
         let _ = zlib_compress(&lcg(1 << 20, 3, 4), Level::DEFAULT);
         let (tab, seqs) = super::SCRATCH.take().expect("the scratch is kept");
         let kept = std::mem::size_of_val(&*tab) + seqs.capacity() * std::mem::size_of::<super::Sequence>();
-        assert_eq!(kept, super::SCRATCH_BYTES);
+        assert_eq!(kept, super::KEPT_BYTES);
     }
 
     /// The output equals libdeflate's at level 6 (`libdeflate_zlib_compress`), given by its length
@@ -1465,12 +1608,13 @@ mod tests {
         roundtrip(&vec![0u8; 1 << 20]);
         roundtrip(&lcg(1 << 20, 1, 256));
         // Lengths around the passthrough size, MIN_BLOCK_LENGTH, the window,
-        // stored-block limit and SOFT_MAX_BLOCK_LENGTH (+ MIN_BLOCK_LENGTH).
+        // stored-block limit and SOFT_MAX_BLOCK_LENGTH (+ MIN_BLOCK_LENGTH). 65,537 and
+        // 65,636 end in the second tail window (`Pads::tail[1]`), by 1 byte and by 100.
         let text = lcg(700_000, 7, 12);
         let rnd = lcg(700_000, 9, 256);
         for n in [
             2, 3, 4, 5, 6, 31, 32, 33, 257, 258, 259, 511, 512, 4999, 5000, 5001, 9999, 10000, 10001, 32767, 32768, 32769, 65535, 65536,
-            65537, 299_999, 300_000, 300_001, 304_999, 305_000, 305_001, 600_000, 610_000,
+            65537, 65636, 299_999, 300_000, 300_001, 304_999, 305_000, 305_001, 600_000, 610_000,
         ] {
             roundtrip(&text[..n]);
             roundtrip(&rnd[..n]);

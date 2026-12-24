@@ -490,7 +490,9 @@ fn encoder_bytes(compression: Compression, raw: usize) -> (usize, usize) {
             let buffer = written.div_ceil(4 << 10).checked_next_power_of_two().map_or(usize::MAX, |n| n.saturating_mul(4 << 10));
             (buffer, buffer / 2 + super::tiff_lzw::Encoder::SCRATCH_BYTES)
         }
-        // Deflate's match finder and sequences are each thread's ([`crate::deflate_compress::SCRATCH_BYTES`]).
+        // Deflate's retained match finder and sequences ([`crate::deflate_compress::KEPT_BYTES`]) and
+        // per-call padded windows ([`crate::deflate_compress::PAD_BYTES`]) are counted per thread by
+        // the row and COG working-set checks.
         Compression::Deflate => (doubled, most),
         // As measured: Zstandard's encoder holds up to 2.3 MiB besides its output (`zrip`'s, at its
         // level 4; with the `libzstd` feature, the C library's context grows with `ZSTD_LEVEL` and
@@ -724,8 +726,7 @@ impl MetadataDomain {
         }
         let copy = copy_src_mdd.unwrap_or("AUTO");
         let auto = copy.eq_ignore_ascii_case("AUTO");
-        // CPLTestBool: anything but NO, FALSE, OFF and 0.
-        let test_bool = !["NO", "FALSE", "OFF", "0"].iter().any(|s| copy.eq_ignore_ascii_case(s));
+        let test_bool = crate::config::test_bool(copy);
         let listed = |n: &str| src_mdd.iter().any(|s| s.eq_ignore_ascii_case(n));
         let any = auto || test_bool || !src_mdd.is_empty();
         let named = (!auto && test_bool) || !src_mdd.is_empty();
@@ -939,11 +940,6 @@ impl BigTiffPolicy {
     }
 }
 
-/// Whether a creation option value means yes.
-pub(crate) fn yes(v: &str) -> bool {
-    matches!(v.to_ascii_uppercase().as_str(), "YES" | "TRUE" | "ON" | "1")
-}
-
 /// The [`TiffOptions::predictor`] of a COG's `PREDICTOR=YES`, which [`plan`] resolves from the
 /// data type.
 const PREDICTOR_BY_TYPE: u16 = 0;
@@ -990,7 +986,7 @@ pub(crate) fn parse_nbits(options: &crate::RasterWriteOptions) -> Result<Option<
 pub(crate) fn parse_alpha(options: &crate::RasterWriteOptions) -> bool {
     options.creation_options.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("ALPHA")).is_some_and(|(_, v)| {
         let v = v.trim();
-        yes(v) || v.eq_ignore_ascii_case("NON-PREMULTIPLIED")
+        crate::config::is_yes(v) || v.eq_ignore_ascii_case("NON-PREMULTIPLIED")
     })
 }
 
@@ -1081,7 +1077,7 @@ impl TiffOptions {
             o.source_overviews = co("@COPY_SRC_OVERVIEWS").map(str::to_string);
             // The resampling of overviews copied as supplied ones, which a COG records as its own.
             o.copied_resampling = co("@COPY_OVERVIEW_RESAMPLING").map(str::to_string);
-            o.copied_overview_data = co("@COPIED_OVERVIEW_DATA").is_some_and(yes);
+            o.copied_overview_data = co("@COPIED_OVERVIEW_DATA").is_some_and(crate::config::is_yes);
             o.source_overview_level = co("@COPY_SRC_OVERVIEW_LEVEL")
                 .map(|value| value.parse().map_err(|_| Error::InvalidArgument(format!("invalid source overview level '{value}'"))))
                 .transpose()?;
@@ -1090,7 +1086,7 @@ impl TiffOptions {
                     "area-matched overviews are computed, not copied from the source: remove @COPY_SRC_OVERVIEWS".into(),
                 ));
             }
-            o.mask_without_dataset = co("@MASK_WITHOUT_DATASET").is_some_and(yes);
+            o.mask_without_dataset = co("@MASK_WITHOUT_DATASET").is_some_and(crate::config::is_yes);
             if let Some(n) = co("OVERVIEW_COUNT") {
                 let n: i64 = n.trim().parse().map_err(|_| Error::InvalidArgument(format!("invalid OVERVIEW_COUNT '{n}'")))?;
                 o.overview_count = usize::try_from(n).ok();
@@ -1122,12 +1118,12 @@ impl TiffOptions {
             if let Some(s) = co("STATISTICS") {
                 o.statistics = CogStatistics::parse(s)?;
             }
-            if co("SPARSE_OK").is_some_and(yes) {
+            if co("SPARSE_OK").is_some_and(crate::config::is_yes) {
                 crate::warnings::warn(SPARSE_COG_WARNING.into());
             }
         } else {
             let (bx, by) = (size("BLOCKXSIZE")?, size("BLOCKYSIZE")?);
-            if co("TILED").is_some_and(yes) {
+            if co("TILED").is_some_and(crate::config::is_yes) {
                 let t = options.tile_size.unwrap_or(256);
                 o.block = Some((bx.unwrap_or(t), by.unwrap_or(t)));
             } else if options.tile_size.is_none() {
@@ -1137,7 +1133,7 @@ impl TiffOptions {
             if let Some(r) = &options.overview_resampling {
                 o.overview_resampling = OverviewResampling::parse(r)?;
             }
-            o.sparse = co("SPARSE_OK").is_some_and(yes);
+            o.sparse = co("SPARSE_OK").is_some_and(crate::config::is_yes);
         }
         o.metadata = options.metadata.clone();
         if !options.overview_data.is_empty() {
@@ -1231,11 +1227,8 @@ impl TiffOptions {
         if o.compression == Compression::WebP {
             o.codec.webp_lossless = match co("WEBP_LOSSLESS") {
                 None => false,
-                Some(value) => match value.trim().to_ascii_uppercase().as_str() {
-                    "YES" | "TRUE" | "ON" | "1" => true,
-                    "NO" | "FALSE" | "OFF" | "0" => false,
-                    _ => return Err(Error::InvalidArgument(format!("invalid WEBP_LOSSLESS '{value}' (YES or NO)"))),
-                },
+                Some(value) => crate::config::parse_bool(value.trim())
+                    .ok_or_else(|| Error::InvalidArgument(format!("invalid WEBP_LOSSLESS '{value}' (YES or NO)")))?,
             };
             if let Some((key, value)) = co("WEBP_LEVEL").map(|v| ("WEBP_LEVEL", v)).or_else(|| co("QUALITY").map(|v| ("QUALITY", v))) {
                 o.codec.webp_quality = value
@@ -1246,7 +1239,7 @@ impl TiffOptions {
                     .ok_or_else(|| Error::InvalidArgument(format!("invalid {key} '{value}' (0 to 100)")))?;
             }
         }
-        if o.compression == Compression::Jxl && co("JXL_LOSSLESS").is_some_and(|v| !yes(v)) {
+        if o.compression == Compression::Jxl && co("JXL_LOSSLESS").is_some_and(|v| !crate::config::is_yes(v)) {
             return Err(Error::Unsupported("lossy JPEG XL is not written: JXL_LOSSLESS=YES only".into()));
         }
         o.alpha = parse_alpha(options);
@@ -3131,9 +3124,14 @@ pub struct GeoTiffWriter {
     inner: RowWriter,
     /// The temporary file written in place of an object, which [`Self::finish`] sends.
     remote: Option<crate::vsi::RemoteFile>,
-    /// The path of a local file this writer replaces, whose stale `.msk` sidecar [`Self::finish`]
-    /// removes once the new file is complete.
-    replaces: Option<String>,
+    /// The path of a local file this writer replaces, whose stale `.aux.xml` and `.msk` sidecars
+    /// [`Self::finish`] removes once the new file is complete (the `.msk` one not when the flag is
+    /// set: `RasterWriteOptions::keep_mask_sidecar`). Boxed: the writer is held in an enum.
+    replaces: Option<Box<(String, bool)>>,
+    /// The temporary file the rows go to in place of the file this writer replaces, renamed over
+    /// it (at the path given) by [`Self::finish`] and removed when the writer is dropped (declared after `inner`, so
+    /// that the file is closed first).
+    staged: Option<(crate::drivers::gtiff_update::Staged, String)>,
 }
 
 /// How a [`GeoTiffWriter`] writes: a GeoTIFF's blocks as their rows come, or a COG's levels as
@@ -3221,12 +3219,27 @@ impl GeoTiffWriter {
         let Some(remote) = crate::vsi::RemoteFile::create(path)? else {
             crate::dataset::ensure_writable_location(path)?;
             let existed = std::path::Path::new(path).exists();
-            let writer = Self::create_with_sidecar(path, header, options, None)?;
+            // Over a file, the rows go to a temporary file beside it, so that a write that fails
+            // leaves it (see `stage_existing`). `SPARSE_OK` is still checked against the sidecar
+            // beside `path`, though `finish` removes it: the removal may fail.
+            let staged = crate::drivers::gtiff_update::stage_existing(path)?;
+            let writer = match staged.as_ref().and_then(|s| s.path().to_str()) {
+                Some(temporary) => {
+                    let mut options = options.clone();
+                    if !options.creation_options.iter().any(|(k, _)| k.eq_ignore_ascii_case("@FINAL_PATH")) {
+                        options.creation_options.push(("@FINAL_PATH".into(), path.into()));
+                    }
+                    Self::create_with_sidecar(temporary, header, &options, None)?
+                }
+                None => Self::create_with_sidecar(path, header, options, None)?,
+            };
             // Resolved now: the working directory may change before `finish` (not canonicalized, so a
             // symlink's own sidecar is the one removed).
-            let replaces = (existed && !options.keep_mask_sidecar)
-                .then(|| std::path::absolute(path).map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned()));
-            return Ok(Self { replaces, ..writer });
+            let replaces = existed.then(|| {
+                let path = std::path::absolute(path).map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned());
+                Box::new((path, options.keep_mask_sidecar))
+            });
+            return Ok(Self { replaces, staged: staged.map(|s| (s, path.to_string())), ..writer });
         };
         let writer = Self::create_with_sidecar(remote.path(), header, options, None)?;
         Ok(Self { remote: Some(remote), ..writer })
@@ -3246,7 +3259,7 @@ impl GeoTiffWriter {
         } else {
             RowWriter::Tiff(Box::new(TiffRows::create(path, header, options, sidecar)?))
         };
-        Ok(Self { inner, remote: None, replaces: None })
+        Ok(Self { inner, remote: None, replaces: None, staged: None })
     }
 
     /// The number of rows given so far.
@@ -3357,18 +3370,29 @@ impl GeoTiffWriter {
     /// # Errors
     /// When rows are missing, a block row of a GeoTIFF or a COG's row of tiles or overview rows
     /// failed to be written (see [`Self::write_rows`]), or the file cannot be written. A regular
-    /// file is then left empty.
+    /// file is then left empty, unless it replaces a file with content: the rows go to a temporary
+    /// file beside it, renamed over it here (and removed if the writer is dropped first), so that
+    /// a write that fails leaves the old file. A file with other hard links, whose owner or group
+    /// the new file would not get, in a folder that refuses new files, or empty, is written in place.
     ///
-    /// A file written over another also removes the `.msk` sidecar of the file it replaces (as
-    /// GDAL does), unless [`crate::RasterWriteOptions::keep_mask_sidecar`] is set: it would mask
-    /// the new file's pixels.
+    /// A file written over another also removes the `.aux.xml` sidecar of the file it replaces
+    /// (as GDAL does: its nodata, scale and offset, statistics and metadata describe the old
+    /// file), once the new file is in place, so that a write that fails leaves both. The `.msk`
+    /// sidecar goes too, unless [`crate::RasterWriteOptions::keep_mask_sidecar`] is set: it would
+    /// mask the new file's pixels. A sidecar beside no file is kept.
     pub fn finish(self) -> Result<()> {
         match self.inner {
             RowWriter::Tiff(t) => (*t).finish()?,
             RowWriter::Cog(c) => c.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner).finish()?,
         }
-        if let Some(path) = &self.replaces {
-            crate::dataset::remove_stale_mask(path);
+        if let Some((staged, path)) = self.staged {
+            crate::drivers::gtiff_update::persist_with_sidecar(staged, &path, None)?;
+        }
+        if let Some((path, keep_mask_sidecar)) = self.replaces.as_deref() {
+            let _ = std::fs::remove_file(format!("{path}.aux.xml"));
+            if !keep_mask_sidecar {
+                crate::dataset::remove_stale_mask(path);
+            }
         }
         self.remote.map_or(Ok(()), crate::vsi::RemoteFile::send)
     }
@@ -3624,7 +3648,7 @@ impl TiffRows {
             let part = if y == 0 && count == rows {
                 std::borrow::Cow::Borrowed(data)
             } else {
-                std::borrow::Cow::Owned(slice_rows(data, rows, y..y + count, self.cols, self.bands))
+                std::borrow::Cow::Owned(data.band_rows(rows, y..y + count, self.cols, self.bands))
             };
             self.append_block_rows(&part, count, mask.map(|m| &m[y * self.cols..(y + count) * self.cols]))?;
             y += count;
@@ -4236,19 +4260,31 @@ impl TiffRows {
             Some(0)
         };
         let lzw_scratch = self.lzw_scratch_bytes(k);
-        // The match finder and sequences each thread that deflates keeps.
+        // The match finder and sequences each thread that deflates keeps, and the padded windows
+        // the active threads hold while compressing.
         // The mask's tiles are always deflated, whatever the image's codec, after its chunks; work
         // stealing may run the two phases on different threads, so both counts add up to the pool.
         let deflaters =
             if matches!(self.compression, Compression::Deflate | Compression::LercDeflate) { self.flush_chunks(k) } else { Some(0) };
         let mask_deflaters = if self.mask.is_some() { self.across.checked_mul(k) } else { Some(0) };
         let deflate_scratch = if k > 1 {
-            // Deflate scratch is thread-local on pool workers and persists after each task, so
-            // under a scoped thread limit any of `pool_threads()` workers may retain a copy.
-            let workers = if crate::par::threads() <= 1 { 1 } else { crate::par::pool_threads() };
-            deflaters
-                .zip(mask_deflaters)
-                .and_then(|(image, mask)| image.saturating_add(mask).min(workers).checked_mul(crate::deflate_compress::SCRATCH_BYTES))
+            // Deflate's retained scratch is thread-local on pool workers and persists after each
+            // task, so under a scoped thread limit any of `pool_threads()` workers (and the calling
+            // thread when `active <= 1` runs sequentially) may retain a copy; the call's padded
+            // windows live only on the active compressing threads.
+            let active = crate::par::threads().max(1);
+            let workers = if active <= 1 {
+                let pool = crate::par::pool_threads();
+                if pool > 1 { pool.saturating_add(1) } else { 1 }
+            } else {
+                crate::par::pool_threads()
+            };
+            deflaters.zip(mask_deflaters).and_then(|(image, mask)| {
+                let total_chunks = image.saturating_add(mask);
+                let retained = if total_chunks > 0 { workers.checked_mul(crate::deflate_compress::KEPT_BYTES)? } else { 0 };
+                let pads = total_chunks.min(active).checked_mul(crate::deflate_compress::PAD_BYTES)?;
+                retained.checked_add(pads)
+            })
         } else {
             Some(0)
         };
@@ -4294,7 +4330,7 @@ impl TiffRows {
         let data_type = self.data_type;
         let empty = || RasterData::new_filled(data_type, 0, 0.0);
         let all = if old > 0 {
-            let joined = append_rows(&self.pending, old, 0, data, rows, cols, bands)?;
+            let joined = RasterData::join_band_rows(&self.pending, old, 0..old, data, rows, cols, bands)?;
             // Freed once copied.
             self.pending = empty();
             std::borrow::Cow::Owned(joined)
@@ -4314,7 +4350,7 @@ impl TiffRows {
             self.flush_block_rows(&all, start)
         } else {
             // Freed before the rows left over are copied.
-            let slab = slice_rows(&all, total, 0..start, cols, bands);
+            let slab = all.band_rows(total, 0..start, cols, bands);
             self.flush_block_rows(&slab, start)
         };
         if let Err(e) = written {
@@ -4328,7 +4364,7 @@ impl TiffRows {
         self.pending = match start {
             0 => all.into_owned(),
             _ if start == total => empty(),
-            _ => slice_rows(&all, total, start..total, cols, bands),
+            _ => all.band_rows(total, start..total, cols, bands),
         };
         if self.mask.is_some() {
             self.pending_mask.drain(..start * cols);
@@ -4489,22 +4525,11 @@ impl FillChunkCache {
     }
 }
 
-/// Rows `range` of band-major `data`, which holds `total` rows of `bands` bands of `cols` columns.
-fn slice_rows(data: &RasterData, total: usize, range: std::ops::Range<usize>, cols: usize, bands: usize) -> RasterData {
-    map_data!(data, v => {
-        let mut out = Vec::with_capacity(range.len() * cols * bands);
-        for b in 0..bands {
-            out.extend_from_slice(&v[(b * total + range.start) * cols..(b * total + range.end) * cols]);
-        }
-        out
-    })
-}
-
 /// Refuses, before its file is created, a row writer ([`TiffRows`], [`CogWriter`]) of a raster
 /// whose rows it would hold cannot fit in the memory the process can use
 /// ([`crate::dataset::fallible::check_usable`]): it keeps the rows of a row of its blocks
 /// (`block_rows` rows, or the raster's rows when it has fewer) of every band until the row is
-/// complete, and holds them twice while a strip is appended to them ([`append_rows`] copies them
+/// complete, and holds them twice while a strip is appended to them ([`RasterData::join_band_rows`] copies them
 /// with the strip into a new buffer). A raster of a few rows and thousands of bands written as a
 /// COG, whose 512-row tiles hold every band, is held whole.
 fn check_rows_held(r: &Raster, block_rows: usize) -> Result<()> {
@@ -4519,35 +4544,6 @@ fn check_rows_held(r: &Raster, block_rows: usize) -> Result<()> {
     })
     .map(|_| ())
     .map_err(Error::ResourceLimit)
-}
-
-/// The rows of `a` (`a_rows` rows) from `a_from` on, followed by the `b_rows` rows of `b`, band
-/// after band.
-fn append_rows(
-    a: &RasterData,
-    a_rows: usize,
-    a_from: usize,
-    b: &RasterData,
-    b_rows: usize,
-    cols: usize,
-    bands: usize,
-) -> Result<RasterData> {
-    macro_rules! join {
-        ($($v:ident),*) => {
-            match (a, b) {
-                $((RasterData::$v(a), RasterData::$v(b)) => {
-                    let mut out = Vec::with_capacity(cols * (a_rows - a_from + b_rows) * bands);
-                    for band in 0..bands {
-                        out.extend_from_slice(&a[(band * a_rows + a_from) * cols..(band + 1) * cols * a_rows]);
-                        out.extend_from_slice(&b[band * cols * b_rows..(band + 1) * cols * b_rows]);
-                    }
-                    Ok(RasterData::$v(out))
-                })*
-                _ => Err(Error::InvalidArgument("the rows are not of the raster's data type".into())),
-            }
-        };
-    }
-    join!(U8, I8, U16, I16, U32, I32, U64, I64, F32, F64)
 }
 
 /// Where a COG level's compressed chunks (with their leaders and trailers) wait until the file is
@@ -5185,7 +5181,11 @@ impl CogWriter {
             let bd = &mut self.builds[b];
             // The rows held that later blocks read, then the new ones (every row held, except those a block row computed in place dropped).
             let live = bd.buf_rows - bd.spent;
-            let appended = if live == 0 { data.clone() } else { append_rows(&bd.buf, bd.buf_rows, bd.spent, &data, rows, cols, bands)? };
+            let appended = if live == 0 {
+                data.clone()
+            } else {
+                RasterData::join_band_rows(&bd.buf, bd.buf_rows, bd.spent..bd.buf_rows, &data, rows, cols, bands)?
+            };
             bd.buf = std::sync::Arc::new(appended);
             if let Some(mask) = &mask {
                 let RasterData::U8(held) = &*bd.mask else { unreachable!("a Byte mask") };
@@ -5250,7 +5250,7 @@ impl CogWriter {
                     bd.spent = keep - bd.buf_row0;
                 } else if keep > bd.buf_row0 {
                     let drop = keep - bd.buf_row0;
-                    bd.buf = std::sync::Arc::new(slice_rows(&bd.buf, bd.buf_rows, drop..bd.buf_rows, cols, bands));
+                    bd.buf = std::sync::Arc::new(bd.buf.band_rows(bd.buf_rows, drop..bd.buf_rows, cols, bands));
                     bd.buf_rows -= drop;
                     bd.buf_row0 = keep;
                 }
@@ -5269,7 +5269,7 @@ impl CogWriter {
         if l.pending_rows == 0 {
             l.pending = data;
         } else {
-            l.pending = append_rows(&l.pending, l.pending_rows, 0, &data, rows, cols, bands)?;
+            l.pending = RasterData::join_band_rows(&l.pending, l.pending_rows, 0..l.pending_rows, &data, rows, cols, bands)?;
         }
         l.pending_rows += rows;
         if let (Some(pending), Some(mask)) = (&mut l.mask, mask) {
@@ -5285,7 +5285,7 @@ impl CogWriter {
             let (slab, rest) = if ready == total {
                 (std::mem::replace(&mut l.pending, RasterData::new_filled(self.data_type, 0, 0.0)), None)
             } else {
-                (slice_rows(&l.pending, total, 0..ready, cols, bands), Some(slice_rows(&l.pending, total, ready..total, cols, bands)))
+                (l.pending.band_rows(total, 0..ready, cols, bands), Some(l.pending.band_rows(total, ready..total, cols, bands)))
             };
             if let Some(rest) = rest {
                 l.pending = rest;
@@ -5623,26 +5623,34 @@ impl CogWriter {
         // the pool has threads. Each thread that deflates (the mask's tiles, or the chunks of a
         // DEFLATE or LERC_DEFLATE COG) keeps Deflate's scratch for the next.
         let (threads, (image, mask)) = (crate::par::threads(), self.chunk_work());
-        // Deflate scratch is thread-local on pool workers and persists after each task, so any of
-        // `pool_threads()` workers (and the calling thread when `threads <= 1` runs sequentially)
-        // may retain a copy from earlier calls even under a smaller scoped thread limit. Unmasked
-        // non-Deflate COGs (such as the default LZW 304 MiB path) charge zero scratch.
+        // Deflate's matchfinder and sequence reserve are thread-local on pool workers and persist
+        // after each task, so any of `pool_threads()` workers (and the calling thread when
+        // `threads <= 1` runs sequentially) may retain a copy from earlier calls even under a
+        // smaller scoped thread limit. Its padded windows live on the stack of active calls only.
+        // Unmasked non-Deflate COGs (such as the default LZW 304 MiB path) charge zero scratch.
         let deflate_workers = if threads <= 1 {
             let pool = crate::par::pool_threads();
             if pool > 1 { pool.saturating_add(1) } else { 1 }
         } else {
             crate::par::pool_threads().max(1)
         };
-        let deflate_scratch = if any_masked || matches!(self.encoding.0, Compression::Deflate | Compression::LercDeflate) {
-            deflate_workers.saturating_mul(crate::deflate_compress::SCRATCH_BYTES)
-        } else {
-            0
-        };
+        let uses_deflate = matches!(self.encoding.0, Compression::Deflate | Compression::LercDeflate);
+        let deflate_scratch =
+            if any_masked || uses_deflate { deflate_workers.saturating_mul(crate::deflate_compress::KEPT_BYTES) } else { 0 };
+        let image_deflaters = if uses_deflate { most_at_once(|c| c.image_chunks) } else { 0 };
+        let mask_deflaters = if any_masked { most_at_once(|c| c.mask_tiles) } else { 0 };
+        let active_deflaters =
+            if at_once <= 1 { image_deflaters.max(mask_deflaters) } else { image_deflaters.saturating_add(mask_deflaters) };
+        #[cfg(not(target_family = "wasm"))]
+        let pad_threads = if self.in_flight.is_empty() { threads } else { crate::par::pool_threads().max(threads) };
+        #[cfg(target_family = "wasm")]
+        let pad_threads = threads;
+        let deflate_pads = pad_threads.min(active_deflaters).saturating_mul(crate::deflate_compress::PAD_BYTES);
         let working = [
             image.saturating_mul(threads.min(most_at_once(|c| c.image_chunks))),
             mask.saturating_mul(threads.min(most_at_once(|c| c.mask_tiles))),
         ];
-        let compression = sum(&[most_at_once(|c| c.bytes), sum(&working)]);
+        let compression = sum(&[most_at_once(|c| c.bytes), sum(&working), deflate_pads]);
         // Per-thread Deflate scratch persists across calls, so it stays live during both block
         // work and compression without being double-counted.
         let held = sum(&terms).saturating_add(deflate_scratch);
@@ -6148,8 +6156,8 @@ mod tests {
     }
 
     /// Writing over a larger file gives the file a fresh write gives, through every writer, and
-    /// keeps the file itself (a hard link to it sees the new content; on Windows, only for writes
-    /// that are not streamed).
+    /// keeps the file itself (a hard link to it sees the new content; not on Windows, where a write
+    /// is staged and renamed over the file).
     #[test]
     fn rewriting_a_larger_file_leaves_only_the_new_one() {
         let dir = tempfile::tempdir().unwrap();
@@ -6182,9 +6190,9 @@ mod tests {
                 write(&fresh);
                 let expected = std::fs::read(&fresh).unwrap();
                 assert_eq!(std::fs::read(&path).unwrap(), expected, "{driver:?}, streamed {streamed}");
-                // On Windows a hard link is not seen, so a streamed write over the file is staged
-                // and renamed over it, and the link keeps the old file (see `stage_existing`).
-                if cfg!(unix) || !streamed {
+                // On Windows a hard link is not seen, so a write over the file is staged and renamed
+                // over it, and the link keeps the old file (see `stage_existing`).
+                if cfg!(unix) {
                     assert_eq!(std::fs::read(&link).unwrap(), expected, "{driver:?}, streamed {streamed}, link");
                 } else {
                     assert_eq!(std::fs::read(&link).unwrap(), old, "{driver:?}, streamed {streamed}, link");
@@ -6767,22 +6775,22 @@ mod tests {
         let path = dir.path().join("failed.tif");
         let options = crate::RasterWriteOptions { creation_options: vec![("BLOCKYSIZE".into(), "16".into())], ..Default::default() };
         let mut w = TiffRows::create(path.to_str().unwrap(), &header, &options, None).unwrap();
-        w.write_rows(&slice_rows(&raster.data, 35, 0..10, 65, 1), 10, None).unwrap();
+        w.write_rows(&raster.data.band_rows(35, 0..10, 65, 1), 10, None).unwrap();
         // Past what a classic TIFF addresses: the block row is refused once written.
         let pos = std::mem::replace(&mut w.pos, u64::from(u32::MAX));
-        assert!(w.write_rows(&slice_rows(&raster.data, 35, 10..20, 65, 1), 10, None).is_err());
+        assert!(w.write_rows(&raster.data.band_rows(35, 10..20, 65, 1), 10, None).is_err());
         assert_eq!((w.rows_written(), w.pending_rows, w.pending.len()), (16, 16, 65 * 16));
         // Within the limit again, the writer still refuses: the file may hold part of the row.
         w.pos = pos;
-        assert!(w.write_rows(&slice_rows(&raster.data, 35, 20..35, 65, 1), 15, None).is_err());
+        assert!(w.write_rows(&raster.data.band_rows(35, 20..35, 65, 1), 15, None).is_err());
         assert_eq!(w.rows_written(), 16);
         drop(w);
         // A later flush fails with the rows of the caller slab it holds: all of them here, 19 rows
         // of 65 bytes in a flush of 16 MiB.
         let mut w = TiffRows::create(path.to_str().unwrap(), &header, &options, None).unwrap();
-        w.write_rows(&slice_rows(&raster.data, 35, 0..16, 65, 1), 16, None).unwrap();
+        w.write_rows(&raster.data.band_rows(35, 0..16, 65, 1), 16, None).unwrap();
         w.pos = u64::from(u32::MAX);
-        assert!(w.write_rows(&slice_rows(&raster.data, 35, 16..35, 65, 1), 19, None).is_err());
+        assert!(w.write_rows(&raster.data.band_rows(35, 16..35, 65, 1), 19, None).is_err());
         // A flush of several block rows takes the slab whole; with one thread it is a block row.
         assert_eq!(w.rows_written(), if crate::par::threads() > 1 { 35 } else { 32 });
         assert!(w.finish().is_err());
@@ -6836,7 +6844,7 @@ mod tests {
             let write = |per_call: usize| {
                 let mut w = TiffRows::create(path.to_str().unwrap(), &header, &options, None).unwrap();
                 for y in (0..rows).step_by(per_call) {
-                    w.write_rows(&slice_rows(&data, rows, y..y + per_call, cols, 1), per_call, None).unwrap();
+                    w.write_rows(&data.band_rows(rows, y..y + per_call, cols, 1), per_call, None).unwrap();
                 }
                 w.finish().unwrap();
                 std::fs::read(&path).unwrap()
@@ -6884,7 +6892,7 @@ mod tests {
                     let mut w = TiffRows::create(path.to_str().unwrap(), &header, &options, None).unwrap();
                     for y in (0..rows).step_by(per_call) {
                         let m = masked.then(|| &mask[y * cols..(y + per_call) * cols]);
-                        w.write_rows(&slice_rows(&data, rows, y..y + per_call, cols, bands), per_call, m).unwrap();
+                        w.write_rows(&data.band_rows(rows, y..y + per_call, cols, bands), per_call, m).unwrap();
                     }
                     w.finish().unwrap();
                     std::fs::read(&path).unwrap()
@@ -6952,6 +6960,13 @@ mod tests {
             assert!(zstd >= none + 4 * (2 << 20), "{zstd} bytes against {none}");
             let (masked, plain) = (total("NONE", true, 32), total("NONE", false, 32));
             assert!(masked >= plain + 4 * crate::deflate_compress::SCRATCH_BYTES, "{masked} bytes against {plain}");
+            // Under scoped thread limits, `TiffRows` charges `PAD_BYTES` only for active threads
+            // while retaining `KEPT_BYTES` across warm pool workers (plus the caller when `<= 1`).
+            let diff_4 = masked - plain;
+            let diff_2 = crate::with_thread_limit(2, || total("NONE", true, 32) - total("NONE", false, 32));
+            assert_eq!(diff_4 - diff_2, 2 * crate::deflate_compress::PAD_BYTES);
+            let diff_1 = crate::with_thread_limit(1, || total("NONE", true, 32) - total("NONE", false, 32));
+            assert_eq!(diff_1 - diff_2, crate::deflate_compress::KEPT_BYTES - crate::deflate_compress::PAD_BYTES);
             // The padded samples of four threads' chunks: tiles of 256 x 256 UInt16 on a raster 64
             // rows high are mostly padding, where its own rows are small.
             let options = crate::RasterWriteOptions {
@@ -7034,12 +7049,12 @@ mod tests {
             let path = dir.path().join("typed.tif");
             let mut writer = CogWriter::create(path.to_str().unwrap(), &raster, &opts).unwrap();
             assert!(matches!(writer.write_rows(RasterData::F32(vec![1.0; 65]), 1), Err(Error::InvalidArgument(_))));
-            writer.write_rows(slice_rows(&raster.data, 35, 0..16, 65, 1), 16).unwrap();
+            writer.write_rows(raster.data.band_rows(35, 0..16, 65, 1), 16).unwrap();
             assert!(matches!(writer.write_rows(RasterData::F32(vec![1.0; 65]), 1), Err(Error::InvalidArgument(_))));
             assert!(matches!(writer.write_rows(RasterData::F32(Vec::new()), 0), Err(Error::InvalidArgument(_))));
             // More rows than the raster has left, however many.
             assert!(matches!(writer.write_rows(RasterData::U8(Vec::new()), usize::MAX), Err(Error::InvalidArgument(_))));
-            writer.write_rows(slice_rows(&raster.data, 35, 16..35, 65, 1), 19).unwrap();
+            writer.write_rows(raster.data.band_rows(35, 16..35, 65, 1), 19).unwrap();
             writer.finish().unwrap();
             assert_eq!(std::fs::read(path).unwrap(), encode(&raster, &opts).unwrap(), "{method:?}");
         }
@@ -7065,8 +7080,8 @@ mod tests {
         };
         let valid = vec![255u8; 65 * 35];
         let mut w = GeoTiffWriter::create(path.to_str().unwrap(), &header, &options).unwrap();
-        w.write_rows(&slice_rows(&raster.data, 35, 0..16, 65, 1), 16, Some(&valid[..65 * 16])).unwrap();
-        let rest = slice_rows(&raster.data, 35, 16..35, 65, 1);
+        w.write_rows(&raster.data.band_rows(35, 0..16, 65, 1), 16, Some(&valid[..65 * 16])).unwrap();
+        let rest = raster.data.band_rows(35, 16..35, 65, 1);
         let job = |holds| BlockRowJob { rows: 0, result: std::sync::mpsc::sync_channel(1).1, holds };
         let huge = std::sync::Arc::new(RasterData::U8(Vec::new()));
         {
@@ -7121,7 +7136,7 @@ mod tests {
         let path = dir.path().join("held.tif");
         let mut cog = CogWriter::create(path.to_str().unwrap(), &raster, &opts).unwrap();
         let give = |cog: &mut CogWriter, r: std::ops::Range<usize>| {
-            let values = slice_rows(&data, rows, r.clone(), cols, 1);
+            let values = data.band_rows(rows, r.clone(), cols, 1);
             cog.write_rows_masked(values, r.len(), Some(mask[r.start * cols..r.end * cols].to_vec())).unwrap();
         };
         // The source rows of the first overview's first two block rows.
@@ -7276,7 +7291,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("given.tif");
         let mut cog = CogWriter::create(path.to_str().unwrap(), &raster, &opts).unwrap();
-        let give = |r: std::ops::Range<usize>| (slice_rows(&raster.data, 35, r.clone(), 65, 1), mask[r.start * 65..r.end * 65].to_vec());
+        let give = |r: std::ops::Range<usize>| (raster.data.band_rows(35, r.clone(), 65, 1), mask[r.start * 65..r.end * 65].to_vec());
         let (rows, rows_mask) = give(0..16);
         cog.write_rows_masked(rows, 16, Some(rows_mask)).unwrap();
         let (values, masks) = (65 * 19, 65 * 19);
@@ -7608,7 +7623,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("past.tif");
         let mut w = GeoTiffWriter::create(path.to_str().unwrap(), &header, &options).unwrap();
-        w.write_rows(&slice_rows(&raster.data, 35, 0..16, 65, 1), 16, Some(&valid[..65 * 16])).unwrap();
+        w.write_rows(&raster.data.band_rows(35, 0..16, 65, 1), 16, Some(&valid[..65 * 16])).unwrap();
         let invalid = |r: Result<()>| matches!(r, Err(Error::InvalidArgument(_)));
         assert!(invalid(w.write_rows(&RasterData::U8(vec![7; 65 * 20]), 20, Some(&valid[..65 * 20]))));
         assert!(invalid(w.write_rows(&RasterData::U8(Vec::new()), usize::MAX, Some(&[]))));
@@ -7617,7 +7632,7 @@ mod tests {
             assert_eq!(c.get_mut().unwrap().call_bytes(0, 0, usize::MAX, true), None);
         }
         assert_eq!(w.rows_written(), 16);
-        w.write_rows(&slice_rows(&raster.data, 35, 16..35, 65, 1), 19, Some(&valid[65 * 16..])).unwrap();
+        w.write_rows(&raster.data.band_rows(35, 16..35, 65, 1), 19, Some(&valid[65 * 16..])).unwrap();
         w.finish().unwrap();
     }
 
@@ -7828,7 +7843,7 @@ mod tests {
                 let mut y = 0;
                 while y < rows {
                     let h = step.min(rows - y);
-                    w.write_rows(slice_rows(&data, rows, y..y + h, cols, bands), h).unwrap();
+                    w.write_rows(data.band_rows(rows, y..y + h, cols, bands), h).unwrap();
                     y += h;
                 }
                 w.finish().unwrap();
@@ -7871,14 +7886,14 @@ mod tests {
                     for step in [1, 37, rows] {
                         let path = dir.path().join("masked.tif");
                         let mut writer = CogWriter::create(path.to_str().unwrap(), &raster, &opts).unwrap();
-                        assert!(writer.write_rows_masked(slice_rows(&data, rows, 0..1, cols, bands), 1, None).is_err());
-                        assert!(writer.write_rows_masked(slice_rows(&data, rows, 0..1, cols, bands), 1, Some(vec![255])).is_err());
+                        assert!(writer.write_rows_masked(data.band_rows(rows, 0..1, cols, bands), 1, None).is_err());
+                        assert!(writer.write_rows_masked(data.band_rows(rows, 0..1, cols, bands), 1, Some(vec![255])).is_err());
                         assert_eq!(writer.rows_written(), 0);
                         for y in (0..rows).step_by(step) {
                             let end = (y + step).min(rows);
                             writer
                                 .write_rows_masked(
-                                    slice_rows(&data, rows, y..end, cols, bands),
+                                    data.band_rows(rows, y..end, cols, bands),
                                     end - y,
                                     Some(mask[y * cols..end * cols].to_vec()),
                                 )
@@ -8305,7 +8320,22 @@ mod tests {
         let strip_rows = 512;
         let strip_bytes = 4096 * strip_rows * std::mem::size_of::<u16>();
         let pool = crate::par::pool_threads();
-        let expected_single = if pool > 1 { pool.saturating_add(1) } else { 1 } * crate::deflate_compress::SCRATCH_BYTES;
+        let expected_single = if pool > 1 { pool.saturating_add(1) } else { 1 } * crate::deflate_compress::KEPT_BYTES;
+        let expected_pool = pool.max(1) * crate::deflate_compress::KEPT_BYTES;
+        crate::with_thread_limit(2, || {
+            let plain_bytes = plain.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
+            let deflate_bytes = deflate.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
+            assert!(
+                deflate_bytes >= plain_bytes + expected_pool,
+                "DEFLATE under thread limit 2 ({deflate_bytes}) must reserve retained pool scratch ({expected_pool}) over uncompressed ({plain_bytes})"
+            );
+            if pool > 2 {
+                // In `runs_in_turn` mode (`2 < pool`), overview `block_work` dominates `compression`,
+                // so only retained `pool * KEPT_BYTES` is added to `held` (idle threads never add
+                // call-local `PAD_BYTES`).
+                assert_eq!(deflate_bytes - plain_bytes, expected_pool);
+            }
+        });
         crate::with_thread_limit(1, || {
             let plain_bytes = plain.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
             let deflate_bytes = deflate.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
@@ -8325,15 +8355,88 @@ mod tests {
                 "wider Float64 source strip ({expected_extra} B) must be added to admission without clamping"
             );
         });
-        let expected_pool = pool.max(1) * crate::deflate_compress::SCRATCH_BYTES;
-        crate::with_thread_limit(2, || {
-            let plain_bytes = plain.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
-            let deflate_bytes = deflate.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
-            assert!(
-                deflate_bytes >= plain_bytes + expected_pool,
-                "DEFLATE under thread limit 2 ({deflate_bytes}) must reserve retained pool scratch ({expected_pool}) over uncompressed ({plain_bytes})"
-            );
+    }
+
+    /// Under a scoped thread limit, GeoTIFF row flushes and COG compression reserve retained
+    /// Deflate scratch (`KEPT_BYTES`) for pool workers (plus the calling thread when limited to 1)
+    /// and call-local padded windows (`PAD_BYTES`) only for active compressing threads (expanding
+    /// to the pool while unrestricted COG compression jobs remain in flight).
+    #[test]
+    fn deflate_admission_separates_retained_pool_scratch_from_active_pads() {
+        let (cols, rows) = (256, 64);
+        let config = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U16, ..Default::default() };
+        let mut header = crate::RasterDataset::new(Raster::from_data_native(config, RasterData::U16(vec![0; cols * rows])).unwrap(), false);
+        header.raster.data = RasterData::U16(Vec::new());
+        let dir = tempfile::tempdir().unwrap();
+        let make_rows = |name: &str, compress: &str| {
+            let options = crate::RasterWriteOptions {
+                creation_options: vec![("COMPRESS".into(), compress.into()), ("BLOCKYSIZE".into(), "1".into())],
+                ..Default::default()
+            };
+            TiffRows::create(dir.path().join(name).to_str().unwrap(), &header, &options, None).unwrap()
+        };
+        let plain_rows = make_rows("plain_rows.tif", "NONE");
+        let deflate_rows = make_rows("deflate_rows.tif", "DEFLATE");
+        let pool = crate::par::pool_threads();
+        let single_workers = if pool > 1 { pool.saturating_add(1) } else { 1 };
+        let pool_workers = pool.max(1);
+        let results_delta = |k: usize| deflate_rows.flush_results_bytes(k).unwrap() - plain_rows.flush_results_bytes(k).unwrap();
+        crate::with_thread_limit(1, || {
+            let plain = plain_rows.row_working_set_bytes(cols * 2, 2, 0, 0, 0, 2).unwrap();
+            let deflate = deflate_rows.row_working_set_bytes(cols * 2, 2, 0, 0, 0, 2).unwrap();
+            let expected = results_delta(2) + single_workers * crate::deflate_compress::KEPT_BYTES + crate::deflate_compress::PAD_BYTES;
+            assert_eq!(deflate - plain, expected);
         });
+        crate::with_thread_limit(2, || {
+            let plain = plain_rows.row_working_set_bytes(cols * 2, 2, 0, 0, 0, 2).unwrap();
+            let deflate = deflate_rows.row_working_set_bytes(cols * 2, 2, 0, 0, 0, 2).unwrap();
+            let active = crate::par::threads().clamp(1, 2);
+            let expected =
+                results_delta(2) + pool_workers * crate::deflate_compress::KEPT_BYTES + active * crate::deflate_compress::PAD_BYTES;
+            assert_eq!(deflate - plain, expected);
+        });
+
+        let cog_cfg = crate::raster::RasterConfig { cols: 1, rows: 1, bands: 1, data_type: DataType::U16, ..Default::default() };
+        let mut cog_header = Raster::from_data_native(cog_cfg, RasterData::U16(vec![0])).unwrap();
+        cog_header.cols = 4096;
+        cog_header.rows = 1024;
+        cog_header.data = RasterData::U16(Vec::new());
+        let plain_opts =
+            TiffOptions { cog: true, tile_size: Some(512), overview_count: Some(0), compression: Compression::None, ..Default::default() };
+        let deflate_opts = TiffOptions { compression: Compression::Deflate, ..plain_opts.clone() };
+        #[cfg_attr(target_family = "wasm", allow(unused_mut))]
+        let mut plain_cog = CogWriter::create(dir.path().join("plain_cog.tif").to_str().unwrap(), &cog_header, &plain_opts).unwrap();
+        #[cfg_attr(target_family = "wasm", allow(unused_mut))]
+        let mut deflate_cog = CogWriter::create(dir.path().join("deflate_cog.tif").to_str().unwrap(), &cog_header, &deflate_opts).unwrap();
+        let strip_rows = 512;
+        let strip_bytes = 4096 * strip_rows * std::mem::size_of::<u16>();
+        let chunk_delta = deflate_cog.chunk_work().0 - plain_cog.chunk_work().0;
+        let encoded_delta = deflate_cog.encoded_bytes(0, strip_rows) - plain_cog.encoded_bytes(0, strip_rows);
+        crate::with_thread_limit(1, || {
+            let plain = plain_cog.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
+            let deflate = deflate_cog.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
+            let expected =
+                single_workers * crate::deflate_compress::KEPT_BYTES + encoded_delta + chunk_delta + crate::deflate_compress::PAD_BYTES;
+            assert_eq!(deflate - plain, expected);
+        });
+        #[cfg(not(target_family = "wasm"))]
+        if pool > 1 {
+            let (_tx_p, rx_p) = std::sync::mpsc::sync_channel(1);
+            let (_tx_d, rx_d) = std::sync::mpsc::sync_channel(1);
+            plain_cog.in_flight.push_back((0, strip_rows, rx_p));
+            deflate_cog.in_flight.push_back((0, strip_rows, rx_d));
+            crate::with_thread_limit(1, || {
+                let plain = plain_cog.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
+                let deflate = deflate_cog.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
+                let expected = single_workers * crate::deflate_compress::KEPT_BYTES
+                    + 2 * encoded_delta
+                    + chunk_delta
+                    + pool.min(16) * crate::deflate_compress::PAD_BYTES;
+                assert_eq!(deflate - plain, expected);
+            });
+            plain_cog.in_flight.clear();
+            deflate_cog.in_flight.clear();
+        }
     }
 
     /// Supplied overviews are refused where they cannot be written as given: another band count,
@@ -8499,6 +8602,153 @@ mod tests {
             let mut r = crate::LazyRaster::open(&tif).unwrap();
             assert!(!r.has_mask(), "{driver:?}");
             assert_eq!(r.read().unwrap().raster.data.to_f64_vec(), vec![9.0; 64]);
+        }
+    }
+
+    /// A row writer over an existing file writes beside it and renames over it when it finishes,
+    /// so one dropped before (a failed write, an exception of the caller) leaves the file, and its
+    /// `.aux.xml`, as they were; a finished write is the file a write over no file gives, and a
+    /// symlink's target is the file replaced. Over no file, or an empty one, it writes in place.
+    #[test]
+    fn a_row_writer_over_a_file_stages_it_and_a_dropped_one_leaves_it() {
+        use crate::formats::RasterDriver;
+        let cfg = crate::raster::RasterConfig { cols: 8, rows: 8, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let mut header =
+            crate::RasterDataset::new(crate::raster::Raster::from_data_native(cfg, RasterData::U8(vec![0; 64])).unwrap(), false);
+        header.raster.data = RasterData::U8(Vec::new());
+        let names = |dir: &std::path::Path| {
+            let mut names: Vec<_> =
+                std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            names.sort();
+            names
+        };
+        for driver in [RasterDriver::GTiff, RasterDriver::Cog] {
+            let options = crate::RasterWriteOptions { driver: Some(driver), ..Default::default() };
+            // `rows` rows are given before the writer is finished (all of them) or dropped.
+            let write = |path: &str, value: u8, rows: usize, finish: bool| {
+                let mut w = GeoTiffWriter::create(path, &header, &options).unwrap();
+                w.write_rows(&RasterData::U8(vec![value; 8 * rows]), rows, None).unwrap();
+                if finish {
+                    w.finish().unwrap();
+                }
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let d = dir.path();
+            let (fresh, tif, aux) = (d.join("fresh.tif"), d.join("o.tif"), d.join("o.tif.aux.xml"));
+            let (fresh, tif) = (fresh.to_str().unwrap(), tif.to_str().unwrap());
+            write(fresh, 7, 8, true);
+            let new = std::fs::read(fresh).unwrap();
+            write(tif, 1, 8, true);
+            let old = std::fs::read(tif).unwrap();
+            assert_ne!(old, new, "{driver:?}");
+            for sidecar in [false, true] {
+                if sidecar {
+                    std::fs::write(&aux, "<PAMDataset/>").unwrap();
+                }
+                let before = names(d);
+                write(tif, 7, 3, false);
+                assert_eq!(std::fs::read(tif).unwrap(), old, "{driver:?}, sidecar {sidecar}: dropped");
+                assert_eq!(names(d), before, "{driver:?}, sidecar {sidecar}: no temporary file is left");
+                assert_eq!(aux.exists(), sidecar, "{driver:?}");
+                write(tif, 7, 8, true);
+                assert_eq!(std::fs::read(tif).unwrap(), new, "{driver:?}, sidecar {sidecar}: finished");
+                assert_eq!(
+                    names(d),
+                    before.iter().filter(|n| !n.ends_with(".aux.xml")).cloned().collect::<Vec<_>>(),
+                    "{driver:?}, sidecar {sidecar}"
+                );
+                assert!(!aux.exists(), "{driver:?}: the old file's sidecar is removed");
+                write(tif, 1, 8, true);
+            }
+            // An empty file is written in place, as a file for no one else is replaced.
+            std::fs::write(tif, b"").unwrap();
+            write(tif, 7, 8, true);
+            assert_eq!(std::fs::read(tif).unwrap(), new, "{driver:?}: empty");
+            #[cfg(unix)]
+            {
+                let (target, link) = (d.join("target.tif"), d.join("link.tif"));
+                write(target.to_str().unwrap(), 1, 8, true);
+                std::os::unix::fs::symlink("target.tif", &link).unwrap();
+                write(link.to_str().unwrap(), 7, 3, false);
+                assert_eq!(std::fs::read(&target).unwrap(), old, "{driver:?}: a symlink's target, dropped");
+                write(link.to_str().unwrap(), 7, 8, true);
+                assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "{driver:?}");
+                assert_eq!(std::fs::read(&target).unwrap(), new, "{driver:?}: a symlink's target, finished");
+            }
+        }
+    }
+
+    /// A row writer over a file replaces its `.aux.xml` too, as GDAL and `write_raster_dataset` do
+    /// (its nodata, scale and offset, statistics and metadata describe the old file), once the new
+    /// file is in place: a finished write reads back as one over no file, a dropped one leaves the
+    /// old file and sidecar (staged) or its sidecar (written in place, over a file with another
+    /// hard link), and a sidecar beside no file stays.
+    #[test]
+    #[cfg(unix)]
+    fn a_row_writer_over_a_file_replaces_its_aux_xml() {
+        use crate::formats::RasterDriver;
+        let cfg = crate::raster::RasterConfig { cols: 8, rows: 8, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let mut header =
+            crate::RasterDataset::new(crate::raster::Raster::from_data_native(cfg, RasterData::U8(vec![0; 64])).unwrap(), false);
+        header.raster.data = RasterData::U8(Vec::new());
+        // The new pixels hold 0 and 5, the old sidecar's nodata.
+        let pixels: Vec<u8> = (0..64).map(|v| v % 7).collect();
+        let pam = r#"<PAMDataset><Metadata><MDI key="OLD">yes</MDI></Metadata><PAMRasterBand band="1"><Description>old</Description><NoDataValue>5</NoDataValue><Offset>10</Offset><Scale>2</Scale><Metadata><MDI key="STATISTICS_MEAN">42</MDI></Metadata></PAMRasterBand></PAMDataset>"#;
+        // What a reader gets: nodata, the bands' description, scale, offset and statistics, metadata, pixels.
+        let read = |path: &std::path::Path| {
+            let ds = crate::LazyRaster::open(path.to_str().unwrap()).unwrap().read().unwrap();
+            format!("{:?} {:?} {:?} {:?} {:?}", ds.nodata(), ds.band_nodata, ds.band_metadata, ds.raster.metadata, ds.raster.data)
+        };
+        for driver in [RasterDriver::GTiff, RasterDriver::Cog] {
+            let options = crate::RasterWriteOptions { driver: Some(driver), ..Default::default() };
+            let write = |path: &std::path::Path, pixels: &[u8], finish: bool| {
+                let mut w = GeoTiffWriter::create(path.to_str().unwrap(), &header, &options).unwrap();
+                let rows = if finish { 8 } else { 3 };
+                w.write_rows(&RasterData::U8(pixels[..8 * rows].to_vec()), rows, None).unwrap();
+                if finish {
+                    w.finish().unwrap();
+                }
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let d = dir.path();
+            write(&d.join("fresh.tif"), &pixels, true);
+            let fresh = read(&d.join("fresh.tif"));
+            for aux_there in [false, true] {
+                for in_place in [false, true] {
+                    for finish in [true, false] {
+                        let case = format!("{driver:?}, old sidecar {aux_there}, in place {in_place}, finished {finish}");
+                        let (tif, aux) = (d.join("o.tif"), d.join("o.tif.aux.xml"));
+                        let _ = std::fs::remove_file(&aux);
+                        write(&tif, &[1; 64], true);
+                        // Another hard link: the file is written in place.
+                        let link = d.join("link.tif");
+                        let _ = std::fs::remove_file(&link);
+                        if in_place {
+                            std::fs::hard_link(&tif, &link).unwrap();
+                        }
+                        if aux_there {
+                            std::fs::write(&aux, pam).unwrap();
+                        }
+                        let (old_bytes, old) = (std::fs::read(&tif).unwrap(), read(&tif));
+                        write(&tif, &pixels, finish);
+                        if finish {
+                            assert_eq!(read(&tif), fresh, "{case}");
+                            assert!(!aux.exists(), "{case}");
+                        } else {
+                            assert_eq!(aux.exists(), aux_there, "{case}: kept");
+                            if !in_place {
+                                assert_eq!((std::fs::read(&tif).unwrap(), read(&tif)), (old_bytes, old), "{case}: as it was");
+                            }
+                        }
+                    }
+                }
+            }
+            // A sidecar beside no file stays, and is read, as GDAL does.
+            let (orphan, orphan_aux) = (d.join("orphan.tif"), d.join("orphan.tif.aux.xml"));
+            std::fs::write(&orphan_aux, pam).unwrap();
+            write(&orphan, &pixels, true);
+            assert!(orphan_aux.exists(), "{driver:?}: orphan sidecar");
+            assert_ne!(read(&orphan), fresh, "{driver:?}: orphan sidecar is read");
         }
     }
 
@@ -9533,7 +9783,7 @@ following conditions:
                 let write = || {
                     let mut cog = CogWriter::create(path.to_str().unwrap(), &raster, &opts).unwrap();
                     for r in (0..rows).step_by(96).map(|y| y..(y + 96).min(rows)) {
-                        let values = slice_rows(&data, rows, r.clone(), cols, 1);
+                        let values = data.band_rows(rows, r.clone(), cols, 1);
                         let slab_mask = masked.then(|| mask[r.start * cols..r.end * cols].to_vec());
                         cog.write_rows_masked(values, r.len(), slab_mask).unwrap();
                     }
@@ -9580,7 +9830,7 @@ following conditions:
             let write = || -> Result<Vec<u8>> {
                 let mut cog = CogWriter::create(path.to_str().unwrap(), &raster, &opts)?;
                 for y in (0..rows).step_by(strip) {
-                    cog.write_rows(slice_rows(&data, rows, y..y + strip, cols, 1), strip)?;
+                    cog.write_rows(data.band_rows(rows, y..y + strip, cols, 1), strip)?;
                 }
                 cog.finish()?;
                 Ok(std::fs::read(&path).unwrap())
@@ -9633,7 +9883,7 @@ following conditions:
                 let write = || {
                     let mut cog = CogWriter::create(path.to_str().unwrap(), &raster, &opts).unwrap();
                     for r in (0..rows).step_by(160).map(|y| y..(y + 160).min(rows)) {
-                        cog.write_rows(slice_rows(&data, rows, r.clone(), cols, 2), r.len()).unwrap();
+                        cog.write_rows(data.band_rows(rows, r.clone(), cols, 2), r.len()).unwrap();
                     }
                     cog.finish().unwrap();
                     std::fs::read(&path).unwrap()
@@ -9670,7 +9920,7 @@ following conditions:
             let write = || {
                 let mut cog = CogWriter::create(out.to_str().unwrap(), &raster, &opts).unwrap();
                 for r in (0..rows).step_by(256).map(|y| y..(y + 256).min(rows)) {
-                    cog.write_rows(slice_rows(&data, rows, r.clone(), cols, 1), r.len()).unwrap();
+                    cog.write_rows(data.band_rows(rows, r.clone(), cols, 1), r.len()).unwrap();
                 }
                 cog.finish().unwrap();
                 std::fs::read(&out).unwrap()
@@ -9712,7 +9962,7 @@ following conditions:
             let write = |mixed: bool| {
                 let mut cog = CogWriter::create(path.to_str().unwrap(), &raster, &opts).unwrap();
                 for (k, r) in (0..rows).step_by(64).map(|y| y..y + 64).enumerate() {
-                    let values = slice_rows(&data, rows, r.clone(), cols, 1);
+                    let values = data.band_rows(rows, r.clone(), cols, 1);
                     let mask = Some(mask[r.start * cols..r.end * cols].to_vec());
                     if mixed && k % 2 == 1 {
                         crate::with_thread_limit(1, || cog.write_rows_masked(values, 64, mask)).unwrap();
@@ -9903,7 +10153,7 @@ following conditions:
         let whole = encode(&raster, &opts).unwrap();
         let path = dir.path().join("masked.tif");
         let mut writer = CogWriter::create(path.to_str().unwrap(), &raster, &opts).unwrap();
-        writer.write_rows_masked(slice_rows(&data, rows, 0..rows, cols, 1), rows, Some(mask)).unwrap();
+        writer.write_rows_masked(data.band_rows(rows, 0..rows, cols, 1), rows, Some(mask)).unwrap();
         writer.finish().unwrap();
         assert_eq!(std::fs::read(path).unwrap(), whole);
     }
@@ -10229,7 +10479,7 @@ following conditions:
             let mut writer = CogWriter::create(path.to_str().unwrap(), &raster, &opts).unwrap();
             for y in (0..rows).step_by(step) {
                 let h = step.min(rows - y);
-                writer.write_rows(slice_rows(&raster.data, rows, y..y + h, cols, bands), h).unwrap();
+                writer.write_rows(raster.data.band_rows(rows, y..y + h, cols, bands), h).unwrap();
             }
             writer.finish().unwrap();
             assert!(std::fs::read(path).unwrap() == whole, "{data_type:?}, {bands} bands, rows by {step}");
@@ -10412,7 +10662,7 @@ following conditions:
             let path = dir.path().join("uint64.tif");
             let mut writer = CogWriter::create(path.to_str().unwrap(), &raster, &opts).unwrap();
             for y in 0..35 {
-                writer.write_rows(slice_rows(&raster.data, 35, y..y + 1, 65, 1), 1).unwrap();
+                writer.write_rows(raster.data.band_rows(35, y..y + 1, 65, 1), 1).unwrap();
             }
             writer.finish().unwrap();
             assert_eq!(std::fs::read(path).unwrap(), whole, "{method}");
@@ -10449,7 +10699,7 @@ following conditions:
             let mut writer = CogWriter::create(path.to_str().unwrap(), &raster, &opts).unwrap();
             for y in (0..rows).step_by(step) {
                 let h = step.min(rows - y);
-                writer.write_rows(slice_rows(&raster.data, rows, y..y + h, cols, 1), h).unwrap();
+                writer.write_rows(raster.data.band_rows(rows, y..y + h, cols, 1), h).unwrap();
             }
             writer.finish().unwrap();
             let mut lazy = crate::LazyRaster::from_tiff_bytes(std::fs::read(path).unwrap()).unwrap().unwrap();
@@ -11058,10 +11308,11 @@ following conditions:
     }
 
     /// Catches blocks left out that the file's `.aux.xml` would read as another nodata, where the
-    /// writer keeps that sidecar (`write_raster`, and `GeoTiffWriter` unlike
-    /// `write_raster_dataset`): a band's nodata there (band 2's alone), compared bit for bit
-    /// (-0 against the file's 0), or the sidecar's dataset nodata for a file without one. Every
-    /// block is then written, with a warning; under a sidecar that agrees, blocks are left out.
+    /// writer keeps that sidecar (`write_raster`, and `GeoTiffWriter` beside no file) or may fail to
+    /// remove it (`GeoTiffWriter` over a file), unlike `write_raster_dataset`: a band's nodata there
+    /// (band 2's alone), compared bit for bit (-0 against the file's 0), or the sidecar's dataset
+    /// nodata for a file without one. Every block is then written, with a warning; under a sidecar
+    /// that agrees, blocks are left out.
     #[test]
     fn sparse_ok_writes_every_block_that_a_sidecar_would_read_otherwise() {
         let dir = tempfile::tempdir().unwrap();
@@ -11104,6 +11355,36 @@ following conditions:
             let tables = crate::geotiff::ChunkTables::read(&mut dec).unwrap();
             assert_eq!(tables.counts.iter().filter(|n| **n > 0).count(), stored, "{sidecar}");
             assert_eq!(warned.len(), usize::from(stored > 0), "{sidecar}: {warned:?}");
+        }
+        // Over a file, the writer removes the sidecar at the end, which may fail: the blocks are written.
+        let cfg = crate::raster::RasterConfig { cols: 32, rows: 32, bands: 2, data_type: DataType::U16, nodata: 7.0, ..Default::default() };
+        let raster = Raster::from_data_native(cfg, RasterData::U16(vec![7; 2 * 32 * 32])).unwrap();
+        let aux = dir.path().join("out.tif.aux.xml");
+        std::fs::write(&aux, format!("<PAMDataset>{}</PAMDataset>", band(2, "9"))).unwrap();
+        assert!(path.exists());
+        let _ = crate::warnings::take();
+        let mut w = GeoTiffWriter::create(path.to_str().unwrap(), &crate::RasterDataset::new(raster.clone(), true), &options).unwrap();
+        w.write_rows(&raster.data, 32, None).unwrap();
+        w.finish().unwrap();
+        let mut dec = tiff::decoder::Decoder::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let tables = crate::geotiff::ChunkTables::read(&mut dec).unwrap();
+        assert_eq!(tables.counts.iter().filter(|n| **n > 0).count(), 4);
+        assert_eq!(crate::warnings::take().len(), 1);
+        assert!(!aux.exists());
+        // In a folder that refuses new files the file is written in place and its sidecar stays: the
+        // blocks it would read otherwise are written. As root, the folder does not refuse them.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&aux, format!("<PAMDataset>{}</PAMDataset>", band(2, "9"))).unwrap();
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+            let mut w = GeoTiffWriter::create(path.to_str().unwrap(), &crate::RasterDataset::new(raster.clone(), true), &options).unwrap();
+            w.write_rows(&raster.data, 32, None).unwrap();
+            let finished = w.finish();
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+            finished.unwrap();
+            let read = crate::LazyRaster::open(path.to_str().unwrap()).unwrap().read().unwrap().raster;
+            assert_eq!(read.data.to_f64_vec(), vec![7.0; 2 * 32 * 32]);
         }
     }
 

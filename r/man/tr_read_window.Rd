@@ -27,11 +27,16 @@ tr_read_window(
 \item{overview}{Optional overview level, counted from 0 as in GDAL and
 \code{\link[=tr_overviews]{tr_overviews()}} (\code{NULL} for full resolution).}
 
-\item{unscale}{Logical; apply band scale/offset metadata when \code{TRUE} (returns
-\code{float64} bands).}
+\item{unscale}{Logical; apply band scale/offset metadata when \code{TRUE}. Bands are
+promoted to \code{float64} when any selected band has a non-identity scale or
+offset, when the selected bands have mixed pixel types, or when a lazy
+64-bit integer band has a \code{nodata} value too large to represent exactly as
+a double (without an active mask on the requested level); otherwise the
+source pixel type is preserved.}
 }
 \value{
-A \code{terrio_rast} covering the requested window.
+A \code{terrio_rast} covering the requested window. The pixels that \code{x}
+masks are \code{NA} in it too.
 }
 \description{
 \code{tr_read_window()} reads a rectangular pixel window without decoding the full

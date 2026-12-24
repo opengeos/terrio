@@ -13,11 +13,13 @@ tr_vector(
   max_features = -1L,
   geom_cols = NULL,
   attrs = NULL,
-  name = "memory.geojson"
+  name = "memory.geojson",
+  open_options = character()
 )
 }
 \arguments{
-\item{x}{A file path, WKT/GeoJSON text string, \code{raw} byte
+\item{x}{A file path, remote URL (on native builds with the \code{remote}
+feature enabled), WKT/GeoJSON text string, \code{raw} byte
 vector, \code{data.frame} / \code{matrix} of \verb{(x, y)} coordinates, \code{sf}/\code{sfc},
 'wk' vector (\code{wk::wkb()}, \code{wk::wkt()}, \code{wk::xy()}, ...),
 \code{nanoarrow_array_stream}, or \code{SpatVector}.}
@@ -33,25 +35,41 @@ an error.}
 \item{crs}{Coordinate reference system string when constructing from text,
 WKB, or coordinates. For \code{sf}, \code{sfc}, 'wk', \code{nanoarrow_array_stream}, and
 \code{SpatVector} input it replaces the object's own CRS. It is an error for a
-file or raw bytes.}
+file, URL or raw bytes.}
 
 \item{skip}{Number of initial features to skip (\code{0L} default).}
 
 \item{max_features}{Maximum number of features to read (\code{-1L} for all).
-\code{ext}, \code{skip} and \code{max_features} apply when reading a file or raw bytes;
-they are an error for other input.}
+\code{ext}, \code{skip}, \code{max_features} and \code{open_options} apply when reading a file,
+URL or raw bytes; they are an error for other input.}
 
 \item{geom_cols}{Character vector of length 2 naming coordinate columns when
 \code{x} is a point \code{data.frame} (defaults to auto-detecting \code{x}/\code{y} or
 \code{lon}/\code{lat}).}
 
 \item{attrs}{Optional \code{data.frame} of feature attributes when \code{x} is a
-character vector of WKT geometries or a 'wk' vector.}
+character vector of WKT geometries or a 'wk' vector. \code{bit64::integer64}
+columns are stored as 64-bit integer fields; when reading attributes
+with \code{as.data.frame()}, 64-bit integer fields with values outside
+\code{[-2^53, 2^53]} return \code{bit64::integer64} if optional 'bit64' is
+installed (or lossless \code{character} when 'bit64' is absent, when
+\code{options(terrio.use_bit64 = FALSE)} is set, or when a column contains
+\code{-2^63}, which 'bit64' reserves for \code{NA_integer64_}).}
 
 \item{name}{Virtual filename hint when \code{x} is a \code{raw} vector.}
+
+\item{open_options}{Driver open options as a named list, named vector
+(coerced to character), or \code{"KEY=VALUE"} character strings (e.g.
+\code{c(ZOOM_LEVEL = "2", CLIP = "NO")} for \code{PMTiles}/\code{MBTiles},
+\code{X_POSSIBLE_NAMES}/\code{Y_POSSIBLE_NAMES} for \code{CSV}). Applies only when
+reading a file, URL or raw bytes.}
 }
 \value{
-An object of class \code{"terrio_vect"}.
+An object of class \code{"terrio_vect"}. Saving a file- or URL-backed vector
+with \code{saveRDS()} stores the source location and \code{open_options}
+verbatim in plaintext (including any query-string or option credentials) so
+\code{readRDS()} can reopen it; avoid sharing \code{.rds} files saved with
+credential-bearing URLs or options.
 }
 \description{
 Opens vector datasets (\code{FlatGeobuf}, \code{GeoPackage}, \code{GeoJSON}, \code{GeoJSONSeq},

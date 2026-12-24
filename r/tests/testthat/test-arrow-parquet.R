@@ -108,13 +108,9 @@ test_that("nanoarrow C Data Stream bridge preserves GeoArrow extension metadata 
     label = nanoarrow::na_string(),
     geometry = geom_child
   ))
-  if (requireNamespace("arrow", quietly = TRUE)) {
-    s_cast <- nanoarrow::as_nanoarrow_array_stream(v, schema = bad_schema)
-    on.exit(try(s_cast$release(), silent = TRUE), add = TRUE)
-    expect_equal(as.data.frame(s_cast)$id, c(1, 2))
-  } else {
-    expect_error(nanoarrow::as_nanoarrow_array_stream(v, schema = bad_schema))
-  }
+  # nanoarrow cannot cast an existing nanoarrow_array_stream to another schema, and
+  # we intentionally avoid a fallback that casts only when `arrow` is installed.
+  expect_error(nanoarrow::as_nanoarrow_array_stream(v, schema = bad_schema))
   expect_error(nanoarrow::as_nanoarrow_array_stream(v, schema = nanoarrow::na_struct(list(wrong = nanoarrow::na_double()))))
 
   expect_error(tr_to_arrow(v, geometry_column = NA_character_), "character")
@@ -128,6 +124,27 @@ test_that("nanoarrow C Data Stream bridge preserves GeoArrow extension metadata 
   expect_true(nanoarrow::nanoarrow_pointer_is_valid(s_retry))
   v_recovered <- tr_from_arrow(s_retry)
   expect_identical(dim(v_recovered), c(2L, 2L))
+
+  s_active <- tr_to_arrow(v, format = "stream")
+  expect_error(
+    terrio:::tr_vect_to_arrow_stream_impl(terrio:::.env_field(v, "handle"), s_active, "wkb", "separated", "geometry", ""),
+    "still active"
+  )
+  expect_identical(dim(tr_from_arrow(s_active)), c(2L, 2L))
+  expect_false(nanoarrow::nanoarrow_pointer_is_valid(s_active))
+  terrio:::tr_vect_to_arrow_stream_impl(terrio:::.env_field(v, "handle"), s_active, "wkb", "separated", "geometry", "")
+  expect_true(nanoarrow::nanoarrow_pointer_is_valid(s_active))
+  expect_identical(dim(tr_from_arrow(s_active)), c(2L, 2L))
+
+  expect_error(nanoarrow::as_nanoarrow_array_stream(v, format = "ipc"), "only supports")
+  expect_error(nanoarrow::infer_nanoarrow_schema(v, format = "ipc"), "only supports")
+  s_fmt <- nanoarrow::as_nanoarrow_array_stream(v, format = "stream")
+  on.exit(try(s_fmt$release(), silent = TRUE), add = TRUE)
+  expect_true(nanoarrow::nanoarrow_pointer_is_valid(s_fmt))
+  expect_identical(
+    nanoarrow::infer_nanoarrow_schema(v, format = "stream")$children$geometry$metadata[["ARROW:extension:name"]],
+    "geoarrow.wkb"
+  )
 })
 
 test_that("Arrow and GeoParquet preserve +/-Inf floats, fid_column, empty/NA geometries, and parent Struct nulls", {
@@ -207,5 +224,5 @@ test_that("Arrow and GeoParquet preserve +/-Inf floats, fid_column, empty/NA geo
   expect_identical(df_root_null$a[2L], 9L)
   expect_identical(df_root_null$b[2L], 9L)
   expect_identical(df_root_null$geometry[2L], "POINT (2 3)")
-  expect_identical(v_root_null$handle$geom_type(), "Point")
+  expect_identical(terrio:::.env_field(v_root_null, "handle")$geom_type(), "Point")
 })

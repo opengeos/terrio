@@ -1,5 +1,5 @@
 //! A WKT 2 ellipsoid in another unit than the metre (`LENGTHUNIT["Clarke's foot",0.3047972654]`)
-//! is read in metres, as PROJ 9.9.0 reads it (opengeos/terrio#1012, item 58): its semi-major
+//! is read in metres, as PROJ 9.9.1 reads it (opengeos/terrio#1012, item 58): its semi-major
 //! axis, the length of a degree of a geographic CRS (`metres_per_unit`), a projected CRS's
 //! ellipsoid (`projection_params`), the code identified, with or without the root `ID`, and the
 //! point placed from WGS 84. EPSG:3139 without its `ID` is read by its method, Hyperbolic

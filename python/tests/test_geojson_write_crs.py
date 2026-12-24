@@ -49,6 +49,38 @@ CUSTOM = (
     'PARAMETER["scale_factor",1],PARAMETER["false_easting",0],'
     'PARAMETER["false_northing",0],UNIT["metre",1]]'
 )
+CUSTOM_WKT2 = (
+    'PROJCRS["custom TM",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984",'
+    'ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1,ID["EPSG",9001]]]],'
+    'PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]]],'
+    'CONVERSION["unknown",METHOD["Transverse Mercator",ID["EPSG",9807]],'
+    'PARAMETER["Latitude of natural origin",0,'
+    'ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8801]],'
+    'PARAMETER["Longitude of natural origin",-93.5,'
+    'ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8802]],'
+    'PARAMETER["Scale factor at natural origin",1,SCALEUNIT["unity",1],ID["EPSG",8805]],'
+    'PARAMETER["False easting",0,LENGTHUNIT["metre",1],ID["EPSG",8806]],'
+    'PARAMETER["False northing",0,LENGTHUNIT["metre",1],ID["EPSG",8807]]],'
+    'CS[Cartesian,2],AXIS["(E)",east,ORDER[1],LENGTHUNIT["metre",1]],'
+    'AXIS["(N)",north,ORDER[2],LENGTHUNIT["metre",1]]]'
+)
+CUSTOM_ALBERS_WKT2 = (
+    'PROJCRS["custom Albers",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984",'
+    'ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],'
+    'PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]]],'
+    'CONVERSION["unknown",METHOD["Albers Equal Area",ID["EPSG",9822]],'
+    'PARAMETER["Latitude of false origin",37.5,'
+    'ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8821]],'
+    'PARAMETER["Longitude of false origin",-96.5,'
+    'ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8822]],'
+    'PARAMETER["Latitude of 1st standard parallel",29.5,'
+    'ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8823]],'
+    'PARAMETER["Latitude of 2nd standard parallel",45.5,'
+    'ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8824]],'
+    'PARAMETER["Easting at false origin",0,LENGTHUNIT["metre",1],ID["EPSG",8826]]],'
+    'CS[Cartesian,2],AXIS["(E)",east,ORDER[1],LENGTHUNIT["metre",1]],'
+    'AXIS["(N)",north,ORDER[2],LENGTHUNIT["metre",1]]]'
+)
 PROJ = "+proj=tmerc +datum=WGS84 +lon_0=-93.5 +k=1 +units=m +no_defs"
 LOCAL = 'LOCAL_CS["site grid",LOCAL_DATUM["site",32767],UNIT["metre",1]]'
 POINTS = {
@@ -61,6 +93,25 @@ POINTS = {
         }
     ],
 }
+
+
+@pytest.mark.parametrize("definition", [CUSTOM_WKT2, CUSTOM_ALBERS_WKT2])
+def test_geojson_refuses_custom_wkt2_with_nested_epsg_ids(tmp_path, definition):
+    """Refuse unnamed WKT 2 definitions whose inner parameter IDs collide with EPSG CRS codes.
+
+    Args:
+        tmp_path: Directory for the output fixture.
+        definition: Custom WKT 2 definition without a root EPSG identifier.
+    """
+    layer = terrio.Layer.from_geojson(POINTS, name="points", crs=definition)
+    output = tmp_path / "points.geojson"
+    with pytest.raises(terrio.UnsupportedError, match="GeoJSON cannot name.*RFC7946=YES"):
+        terrio._terrio._geojson_crs_name(definition)
+    with pytest.raises(terrio.UnsupportedError, match="GeoJSON cannot name.*RFC7946=YES"):
+        layer.write(str(output))
+    with pytest.raises(terrio.UnsupportedError, match="GeoJSON cannot name.*RFC7946=YES"):
+        layer.to_bytes(output.name)
+    assert not output.exists()
 
 
 @pytest.mark.parametrize("definition", ["EPSG:32615", "ESRI:102003", CUSTOM, PROJ, LOCAL])

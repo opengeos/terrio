@@ -3,15 +3,18 @@
 
 #' Clip a Raster to an Extent or Vector, Optionally Masking
 #'
-#' Clips a `terrio_rast` to an extent, snapped outward to the source grid as
-#' `gdal raster clip --bbox` does (the extent must lie within the raster), or
-#' to the bounds of a vector (`terrio_vect`, `sf`, `SpatVector`, 'wk' vector, WKT/GeoJSON
-#' string) as `gdal raster clip --geometry --only-bbox` does, using lazy window
-#' reads. With `mask = TRUE` and a polygon vector `y`, the raster is instead
-#' warped with the polygons as a cutline and cropped to them, as
-#' `gdalwarp -cutline -crop_to_cutline` does (see [tr_warp()]): pixels outside
-#' the polygon(s) become nodata, and a raster with no nodata value keeps `0`
-#' there.
+#' Clips a `terrio_rast` to an extent, snapped to the source grid according to
+#' `snap` (`"out"` by default, matching `gdal raster clip --bbox`; `"in"` keeps
+#' only whole pixels inside the extent; `"near"` snaps each in-bounds edge to
+#' the nearest pixel boundary, breaking half-pixel ties outward), or to the
+#' bounds of a vector (`terrio_vect`, `sf`, `SpatVector`, 'wk' vector,
+#' WKT/GeoJSON string) as `gdal raster clip --geometry --only-bbox` does, using
+#' lazy window reads (overhangs beyond GDAL's 0.001-pixel boundary tolerance are
+#' rejected in all `snap` modes). With `mask = TRUE` and a polygon vector
+#' `y`, the raster is instead warped with the polygons as a cutline and cropped
+#' to them, as `gdalwarp -cutline -crop_to_cutline` does (see [tr_warp()]):
+#' pixels outside the polygon(s) become nodata, and a raster with no nodata
+#' value keeps `0` there.
 #'
 #' @param x A `terrio_rast`.
 #' @param y A named numeric extent `c(xmin = , ymin = , xmax = , ymax = )`,
@@ -22,36 +25,55 @@
 #' @param mask Logical; when `TRUE`, set pixels outside the polygons in `y` to
 #'   nodata and crop to them. A raster with no nodata value keeps `0` there.
 #' @param all_touched Logical; include every pixel the polygons touch when
-#'   `mask = TRUE`. Not supported yet.
+#'   `mask = TRUE` (passed as `cutline_all_touched` to [tr_warp()]).
+#' @param snap Grid snapping rule for unmasked clips (`mask = FALSE`): `"out"`
+#'   (default, matching `gdal raster clip --bbox`), `"in"` (whole pixels inside
+#'   the extent), or `"near"` (nearest pixel boundary for an in-bounds extent,
+#'   breaking half-pixel ties outward). Overhangs beyond GDAL's 0.001-pixel
+#'   boundary tolerance are rejected in all modes, and the snapped window must
+#'   cover at least one whole pixel.
 #' @return A clipped `terrio_rast`.
 #' @export
 #' @examples
 #' r <- tr_raster(matrix(seq_len(100), 10, 10, byrow = TRUE),
 #'                ext = c(xmin = 0, ymin = 0, xmax = 10, ymax = 10), crs = "EPSG:4326")
+#' tr_clip(r, c(xmin = 2.2, ymin = 2.2, xmax = 7.8, ymax = 7.8), snap = "in")
 #' poly <- tr_vector("POLYGON ((2 2, 8 2, 8 8, 2 8, 2 2))", crs = "EPSG:4326")
 #' rc <- tr_clip(r, poly, mask = TRUE)
 #' dim(rc)
-tr_clip <- function(x, y, mask = FALSE, all_touched = FALSE) {
+tr_clip <- function(x, y, mask = FALSE, all_touched = FALSE, snap = c("out", "in", "near")) {
+  mask <- .scalar_lgl(mask, "mask")
+  all_touched <- .scalar_lgl(all_touched, "all_touched")
+  if (all_touched && !mask) {
+    stop("`all_touched = TRUE` requires `mask = TRUE`.", call. = FALSE)
+  }
+  snap <- if (missing(snap)) "out" else tolower(trimws(.scalar_str(snap, "snap")))
+  if (!snap %in% c("out", "in", "near")) {
+    stop("`snap` must be `\"out\"`, `\"in\"`, or `\"near\"`.", call. = FALSE)
+  }
   .check_bbox_crs(y, x)
   if (inherits(y, "terrio_rast") && !.same_crs(tr_crs(y), tr_crs(x))) {
     stop("`y`'s CRS differs from `x`'s; reproject it first, e.g. with `tr_warp()`.", call. = FALSE)
   }
   ext <- if (inherits(y, "terrio_rast")) .ext_internal(y) else .ext_terra_order(y)
   if (!is.null(ext)) {
-    if (isTRUE(mask)) {
+    if (mask) {
       stop("`mask = TRUE` needs polygons for `y`; an extent or a raster only clips.", call. = FALSE)
     }
-    h <- .with_rast_io(x, function(rh) tr_crop_bbox_impl(rh, ext))
+    h <- .with_rast_io(x, function(rh) tr_crop_bbox_impl(rh, ext, snap))
     return(.new_terrio_rast(h))
   }
   v <- if (inherits(y, "terrio_vect")) y else tr_vector(y)
-  if (isTRUE(mask)) {
-    if (isTRUE(all_touched)) {
-      stop("`all_touched = TRUE` is not supported for cutline masks yet", call. = FALSE)
+  if (mask) {
+    if (!identical(snap, "out")) {
+      stop("`snap` applies only to unmasked clips (`mask = FALSE`); `mask = TRUE` warps with `crop_to_cutline = TRUE`.", call. = FALSE)
     }
-    return(tr_warp(x, cutline = v, crop_to_cutline = TRUE))
+    old_caller <- .warn_context$caller
+    .warn_context$caller <- "tr_clip"
+    on.exit(.warn_context$caller <- old_caller, add = TRUE)
+    return(tr_warp(x, cutline = v, crop_to_cutline = TRUE, cutline_all_touched = all_touched))
   }
-  h <- .with_rast_io(x, function(rh) tr_crop_vect_impl(rh, .vect_handle(v)))
+  h <- .with_rast_io(x, function(rh) tr_crop_vect_impl(rh, .vect_handle(v), snap))
   .new_terrio_rast(h)
 }
 
@@ -73,8 +95,10 @@ tr_clip <- function(x, y, mask = FALSE, all_touched = FALSE) {
 #'   used.
 #' @param size Optional output size in pixels, named
 #'   `c(width = , height = )`.
-#' @param resampling Resampling method, as in `gdal raster reproject`: `"nearest"`
-#'   (default), `"bilinear"`,
+#' @param ext_crs Optional CRS of `ext`, as `gdalwarp -te_srs` (default: the
+#'   destination CRS).
+#' @param resampling Resampling method, as in `gdal raster reproject`: `"near"`
+#'   (default; `"nearest"` is also accepted), `"bilinear"`,
 #'   `"cubic"`, `"cubicspline"`, `"lanczos"`, `"average"`, `"rms"`, `"mode"`,
 #'   `"min"`, `"max"`, `"med"`, `"q1"`, `"q3"`, or `"sum"`.
 #' @param target_aligned_pixels Logical; round the output extent to multiples of
@@ -85,8 +109,62 @@ tr_clip <- function(x, y, mask = FALSE, all_touched = FALSE) {
 #'   'wk' vector, WKT/GeoJSON string) outside of which pixels become nodata, as
 #'   `gdalwarp -cutline` does. A raster with no nodata value keeps `0` there.
 #' @param crop_to_cutline Logical; crop the output extent to the cutline, as
-#'   `gdalwarp -crop_to_cutline` does. Needs `cutline`.
-#' @return A warped `terrio_rast`.
+#'   `gdalwarp -crop_to_cutline` does. Needs `cutline`. With
+#'   `cutline_all_touched = TRUE`, for a source neither reprojected nor rotated,
+#'   the extent grows to the source's pixel edges, also with `res` (where
+#'   `gdalwarp` takes multiples of `res`; add `target_aligned_pixels = TRUE` for
+#'   those).
+#' @param cutline_all_touched Logical; include every pixel touched by the
+#'   cutline polygon, as `gdalwarp -wo CUTLINE_ALL_TOUCHED=TRUE`.
+#' @param src_nodata,dst_nodata Source and output nodata: a number (one per
+#'   band, or one for all) or `"none"`, as `gdalwarp -srcnodata` and
+#'   `-dstnodata`. By default the source's declared nodata is used for both.
+#' @param src_alpha Source alpha band handling: `NULL` or `"auto"` (default,
+#'   uses the last band when tagged `"Alpha"`), `FALSE` / `0` / `"none"`
+#'   (disable), `TRUE` / `"last"` (force last band as alpha), or a 1-based band
+#'   index.
+#' @param dst_alpha Destination alpha band handling: `NULL` or `"auto"`
+#'   (default, mirrors a tagged source alpha band), `FALSE` / `0` / `"none"`
+#'   (disable), `TRUE` / `"last"` (write/append an output alpha band), or a
+#'   1-based band index.
+#' @param datatype Output data type name (e.g. `"Float32"`), as `gdalwarp -ot`.
+#' @param error_threshold Maximum error, in pixels, of the approximate
+#'   transformer, as `gdalwarp -et` (default `0.125`; `0` is exact).
+#' @param overview Source overview selection, as `gdalwarp -ovr`: `"AUTO"`
+#'   (default), `"AUTO-n"`, `"NONE"` or a zero-based level.
+#' @param kernel_version Optional GDAL resampling release to reproduce
+#'   (`"3.12"` or `"3.13"`); `NULL` uses the configured `TERRIO_GDAL_COMPAT`
+#'   option, else `"3.13"`.
+#' @param grid_invariant Optional logical; `TRUE` keeps warped values
+#'   independent of tiling/windows, `FALSE` selects GDAL's chunk-dependent
+#'   sampling, and `NULL` (default) follows `TERRIO_WARP_GRID` / core default.
+#' @param transformer_options Optional named list, named vector, or `"KEY=VALUE"`
+#'   character strings of transformer options (matching `gdalwarp -to`).
+#' @param warp_options Optional named list, named vector, or `"KEY=VALUE"`
+#'   character strings of warp options (matching `gdalwarp -wo`):
+#'   `SOURCE_EXTRA` (integer) and `SAMPLE_STEPS` (only `"ALL"` is accepted).
+#'   Unsupported keys or values error.
+#' @param init Optional `terrio_rast` holding initial values for the output
+#'   grid; pixels no valid source pixel reaches keep those values. Passing
+#'   `init` reads the whole source and `init` rasters into memory.
+#' @param dst Optional output path. The result is written there and `tr_warp()`
+#'   returns it opened lazily. Without `dst`, results larger than
+#'   `getOption("terrio.warn_memory_bytes", 2 * 1024^3)` (2 GiB by default)
+#'   emit a warning before computing pixels. Warped VRT output (`.vrt` or
+#'   `format = "VRT"`) is supported for single-source path-backed rasters
+#'   without `cutline`, `compress`, `tile_size`, `bigtiff`, `options`, or `init`;
+#'   VRT output maps `"auto"` alpha handling to `"none"`.
+#' @param format Output format name for `dst` (e.g. `"GTiff"`, `"COG"`);
+#'   default from the file extension.
+#' @param compress Output compression for `dst` (e.g. `"DEFLATE"`).
+#' @param tile_size Output tile size in pixels for `dst`.
+#' @param bigtiff Logical; write a BigTIFF to `dst`.
+#' @param options Named list, named vector, or `"KEY=VALUE"` character strings
+#'   of creation options for `dst`; names are case-insensitive and must be
+#'   unique.
+#' @param overwrite Logical; when `FALSE` (default), refuse to replace an
+#'   existing file at `dst`.
+#' @return A warped `terrio_rast`: in memory, or opened lazily from `dst`.
 #' @export
 #' @examples
 #' r <- tr_raster(matrix(runif(64), 8, 8), ext = c(xmin = -100, ymin = 18, xmax = -98, ymax = 20),
@@ -99,11 +177,37 @@ tr_warp <- function(
     res = NULL,
     ext = NULL,
     size = NULL,
-    resampling = "nearest",
+    resampling = "near",
     target_aligned_pixels = FALSE,
     src_crs = NULL,
     cutline = NULL,
-    crop_to_cutline = FALSE) {
+    crop_to_cutline = FALSE,
+    cutline_all_touched = FALSE,
+    ext_crs = NULL,
+    src_nodata = NULL,
+    dst_nodata = NULL,
+    src_alpha = NULL,
+    dst_alpha = NULL,
+    datatype = NULL,
+    error_threshold = 0.125,
+    overview = NULL,
+    kernel_version = NULL,
+    grid_invariant = NULL,
+    transformer_options = NULL,
+    warp_options = NULL,
+    init = NULL,
+    dst = NULL,
+    format = NULL,
+    compress = NULL,
+    tile_size = NULL,
+    bigtiff = FALSE,
+    options = NULL,
+    overwrite = FALSE) {
+  target_aligned_pixels <- .scalar_lgl(target_aligned_pixels, "target_aligned_pixels")
+  crop_to_cutline <- .scalar_lgl(crop_to_cutline, "crop_to_cutline")
+  cutline_all_touched <- .scalar_lgl(cutline_all_touched, "cutline_all_touched")
+  bigtiff <- .scalar_lgl(bigtiff, "bigtiff")
+  overwrite <- .scalar_lgl(overwrite, "overwrite")
   if (inherits(dst_crs, "terrio_rast")) {
     tmpl <- dst_crs
     dst_crs <- tr_crs(tmpl)$wkt
@@ -116,19 +220,126 @@ tr_warp <- function(
   if (!is.null(res) && !is.null(size)) {
     stop("Specify either `res` or `size`, not both.", call. = FALSE)
   }
+  if (target_aligned_pixels && is.null(res)) {
+    stop("`target_aligned_pixels = TRUE` requires `res`.", call. = FALSE)
+  }
   dst_str <- if (is.null(dst_crs)) "" else as.character(dst_crs)[1L]
   src_str <- if (is.null(src_crs)) "" else as.character(src_crs)[1L]
   res_vec <- if (is.null(res) || length(res) == 1L) as.double(res) else .named_pair(res, c("x", "y"), "res")
   if (length(res_vec) && (!all(is.finite(res_vec)) || any(res_vec <= 0))) {
     stop("`res` must be finite and strictly positive.", call. = FALSE)
   }
-  ext_vec <- if (is.null(ext)) numeric() else (.ext_terra_order(ext) %||% .ext_internal(ext))
+  ext_vec <- if (is.null(ext)) numeric() else .ext_internal(ext, "ext")
   if (length(ext_vec) == 4L && (ext_vec[2L] <= ext_vec[1L] || ext_vec[4L] <= ext_vec[3L])) {
     stop("`ext` must have positive width (`xmax > xmin`) and height (`ymax > ymin`).", call. = FALSE)
   }
   sz_vec <- if (is.null(size)) integer() else as.integer(.named_pair(size, c("width", "height"), "size"))
 
+  opt_str <- function(v) if (is.null(v)) "" else as.character(v)[1L]
+  nodata_str <- function(v, name) {
+    if (is.null(v)) return("")
+    if (is.character(v)) {
+      if (length(v) != 1L || is.na(v)) stop(sprintf("`%s` must be a single non-missing string or numbers.", name), call. = FALSE)
+      return(v)
+    }
+    if (!is.numeric(v) || !length(v) || any(is.na(v) & !is.nan(v))) {
+      stop(sprintf("`%s` must be numbers or \"none\".", name), call. = FALSE)
+    }
+    vals <- ifelse(is.nan(v), "nan", format(v, digits = 17L, trim = TRUE))
+    paste(vals, collapse = " ")
+  }
+  if (!is.numeric(error_threshold) || length(error_threshold) != 1L || !is.finite(error_threshold) || error_threshold < 0) {
+    stop("`error_threshold` must be a single non-negative finite number.", call. = FALSE)
+  }
+  if (!is.null(dst) && (!is.character(dst) || length(dst) != 1L || is.na(dst) || !nzchar(dst))) {
+    stop("`dst` must be a single non-missing, non-empty file path or `NULL`.", call. = FALSE)
+  }
+  .check_dst_overwrite(dst, overwrite)
+  alpha_str <- function(v, name) {
+    if (is.null(v)) return("")
+    if (is.logical(v)) {
+      if (length(v) != 1L || is.na(v)) stop(sprintf("`%s` must be TRUE, FALSE, NULL, a string, or a band index.", name), call. = FALSE)
+      return(if (isTRUE(v)) "last" else "none")
+    }
+    if (is.numeric(v)) {
+      if (length(v) != 1L || !is.finite(v) || v < 0 || v > .Machine$integer.max || v != floor(v)) {
+        stop(sprintf("`%s` must be a non-negative integer band index.", name), call. = FALSE)
+      }
+      return(as.character(as.integer(v)))
+    }
+    if (is.character(v) && length(v) == 1L && !is.na(v)) return(v)
+    stop(sprintf("`%s` must be \"auto\", \"none\", \"last\", logical, or a 1-based band index.", name), call. = FALSE)
+  }
+  gi_int <- if (is.null(grid_invariant)) {
+    -1L
+  } else if (is.logical(grid_invariant) && length(grid_invariant) == 1L && !is.na(grid_invariant)) {
+    if (isTRUE(grid_invariant)) 1L else 0L
+  } else {
+    stop("`grid_invariant` must be TRUE, FALSE, or NULL.", call. = FALSE)
+  }
+  if (!is.null(kernel_version) && (!is.character(kernel_version) || length(kernel_version) != 1L || is.na(kernel_version))) {
+    stop("`kernel_version` must be \"3.12\", \"3.13\", or NULL.", call. = FALSE)
+  }
+  if (!is.null(init) && !inherits(init, "terrio_rast")) {
+    stop("`init` must be a `terrio_rast` or NULL.", call. = FALSE)
+  }
+  to_kv <- .pack_write_options(transformer_options, "transformer_options")
+  wo_kv <- .pack_write_options(warp_options, "warp_options")
+  init_h <- if (is.null(init)) NULL else .rast_handle(init)
+  .check_tile_size(tile_size)
+  co <- .pack_write_options(options, "options")
+  keys <- co$keys
+  vals <- co$vals
   cut_h <- if (is.null(cutline)) NULL else .vect_handle(if (inherits(cutline, "terrio_vect")) cutline else tr_vector(cutline))
+  resamp_str <- as.character(resampling)[1L]
+  ext_crs_str <- opt_str(ext_crs)
+  src_nd_str <- nodata_str(src_nodata, "src_nodata")
+  dst_nd_str <- nodata_str(dst_nodata, "dst_nodata")
+  src_al_str <- alpha_str(src_alpha, "src_alpha")
+  dst_al_str <- alpha_str(dst_alpha, "dst_alpha")
+  dt_str <- opt_str(datatype)
+  et_val <- as.double(error_threshold)
+  ovr_str <- opt_str(overview)
+  kv_str <- opt_str(kernel_version)
+  fmt_str <- opt_str(format)
+  cmp_str <- opt_str(compress)
+  ts_int <- if (is.null(tile_size)) 0L else as.integer(tile_size)
+  if (is.null(dst)) {
+    if (nzchar(fmt_str) || nzchar(cmp_str) || ts_int > 0L || bigtiff || length(keys) > 0L) {
+      stop("`format`, `compress`, `tile_size`, `bigtiff` and `options` apply when `dst` is given", call. = FALSE)
+    }
+    est_bytes <- .with_rast_io(x, function(rh) {
+      tr_warp_planned_bytes_impl(
+        rh,
+        dst_str,
+        src_str,
+        res_vec,
+        ext_vec,
+        sz_vec,
+        ext_crs_str,
+        resamp_str,
+        target_aligned_pixels,
+        crop_to_cutline,
+        cutline_all_touched,
+        src_nd_str,
+        dst_nd_str,
+        src_al_str,
+        dst_al_str,
+        dt_str,
+        et_val,
+        ovr_str,
+        kv_str,
+        gi_int,
+        to_kv$keys,
+        to_kv$vals,
+        wo_kv$keys,
+        wo_kv$vals,
+        !is.null(init_h),
+        cut_h
+      )
+    })
+    .warn_large_in_memory(est_bytes, "tr_warp()")
+  }
   h <- .with_rast_io(x, function(rh) {
     tr_warp_impl(
       rh,
@@ -137,13 +348,36 @@ tr_warp <- function(
       res_vec,
       ext_vec,
       sz_vec,
-      as.character(resampling)[1L],
-      isTRUE(target_aligned_pixels),
-      isTRUE(crop_to_cutline),
-      cut_h
+      ext_crs_str,
+      resamp_str,
+      target_aligned_pixels,
+      crop_to_cutline,
+      cutline_all_touched,
+      src_nd_str,
+      dst_nd_str,
+      src_al_str,
+      dst_al_str,
+      dt_str,
+      et_val,
+      ovr_str,
+      kv_str,
+      gi_int,
+      to_kv$keys,
+      to_kv$vals,
+      wo_kv$keys,
+      wo_kv$vals,
+      opt_str(dst),
+      fmt_str,
+      cmp_str,
+      ts_int,
+      bigtiff,
+      keys,
+      vals,
+      cut_h,
+      init_h
     )
   })
-  .new_terrio_rast(h)
+  .wrap_dst_rast(h, dst)
 }
 
 #' Transform Point Coordinates Between Coordinate Reference Systems
@@ -151,157 +385,279 @@ tr_warp <- function(
 #' Transforms coordinates from `src_crs` to `dst_crs`, as Python's
 #' `terrio.transform_points()` does.
 #'
-#' @param x A matrix or `data.frame` with columns named `x` and `y` (other
-#'   columns are kept), an unnamed 2-column numeric matrix read as `(x, y)`, or
-#'   a length-2 numeric vector `c(x, y)`.
+#' @param x A matrix or `data.frame` with columns named `x` and `y` (and optional
+#'   numeric `z`; non-numeric `z` columns in a `data.frame` and other columns are
+#'   kept unchanged), an unnamed 2- or 3-column numeric matrix read as `(x, y)`
+#'   or `(x, y, z)`, or a length-2 or length-3 numeric vector.
 #' @param src_crs,dst_crs Source and destination CRS strings (`"EPSG:4326"`,
 #'   WKT, PROJ, PROJJSON).
-#' @return `x` with its `x` and `y` columns transformed: a `data.frame` for a
-#'   `data.frame`, a matrix with the same columns in the same order for a named matrix, and
-#'   otherwise a 2-column numeric matrix with columns `"x"` and `"y"`.
+#' @param src_epoch,dst_epoch Optional decimal-year coordinate epochs for dynamic
+#'   CRSs (e.g. `2020.0`).
+#' @param allow_ballpark Optional logical; `FALSE` refuses ballpark datum
+#'   operations that lack accuracy information.
+#' @param only_best Logical; when `TRUE`, refuse fallback operations when a
+#'   higher-accuracy transformation requires an unavailable grid.
+#' @param promote_to_3d Logical; when `TRUE`, promote 2D CRSs to 3D so geoid or
+#'   ellipsoid height shifts apply.
+#' @return `x` with its `x`, `y` (and `z`, when present) columns transformed: a
+#'   `data.frame` for a `data.frame`, a matrix with the same columns in the same
+#'   order for a named matrix, and otherwise a 2- or 3-column numeric matrix
+#'   with columns `"x"`, `"y"` (and `"z"`).
 #' @export
 #' @examples
 #' tr_transform_points(c(x = -99.1332, y = 19.4326), src_crs = "EPSG:4326", dst_crs = "EPSG:3857")
-tr_transform_points <- function(x, src_crs, dst_crs) {
+tr_transform_points <- function(
+    x,
+    src_crs,
+    dst_crs,
+    src_epoch = NULL,
+    dst_epoch = NULL,
+    allow_ballpark = NULL,
+    only_best = FALSE,
+    promote_to_3d = FALSE) {
+  src_crs <- .scalar_str(src_crs, "src_crs")
+  dst_crs <- .scalar_str(dst_crs, "dst_crs")
+  epoch_num <- function(v, arg) {
+    if (is.null(v)) return(NaN)
+    if (!is.numeric(v) || length(v) != 1L || !is.finite(v)) {
+      stop(sprintf("`%s` must be a single finite numeric coordinate epoch or `NULL`.", arg), call. = FALSE)
+    }
+    as.double(v)
+  }
+  src_ep <- epoch_num(src_epoch, "src_epoch")
+  dst_ep <- epoch_num(dst_epoch, "dst_epoch")
+  ab_int <- if (is.null(allow_ballpark)) -1L else as.integer(.scalar_lgl(allow_ballpark, "allow_ballpark"))
+  only_best <- .scalar_lgl(only_best, "only_best")
+  promote_to_3d <- .scalar_lgl(promote_to_3d, "promote_to_3d")
+
   xy <- x
   is_df <- is.data.frame(xy)
   from_vector <- is.numeric(xy) && is.null(dim(xy))
-  if (is.numeric(xy) && is.null(dim(xy)) && length(xy) == 2L) {
+  if (from_vector && length(xy) %in% c(2L, 3L)) {
     nv <- names(xy)
-    xy <- matrix(xy, nrow = 1L, ncol = 2L, dimnames = if (!is.null(nv)) list(NULL, nv) else NULL)
+    xy <- matrix(xy, nrow = 1L, ncol = length(xy), dimnames = if (!is.null(nv)) list(NULL, nv) else NULL)
   }
   if (!is_df && !(is.matrix(xy) && is.numeric(xy) && ncol(xy) >= 2L)) {
-    stop("`x` must be a matrix, data.frame, or length-2 numeric vector `c(x, y)`.", call. = FALSE)
+    stop("`x` must be a matrix, data.frame, or length-2 / length-3 numeric vector.", call. = FALSE)
   }
   nms <- colnames(xy)
-  xy_cols <- if (is.null(nms) && !is_df && ncol(xy) == 2L) {
-    c(1L, 2L)
+  if (is.null(nms) && !is_df && ncol(xy) %in% c(2L, 3L)) {
+    xy_cols <- c(1L, 2L)
+    z_col <- if (ncol(xy) == 3L) 3L else NA_integer_
   } else if (!is.null(nms) && all(c("x", "y") %in% nms)) {
-    c(match("x", nms), match("y", nms))
+    if (from_vector && ncol(xy) == 3L && !("z" %in% nms)) {
+      stop("`x` needs names `x`, `y`, and `z`.", call. = FALSE)
+    }
+    xy_cols <- c(match("x", nms), match("y", nms))
+    z_col <- match("z", nms)
+    if (is_df && !is.na(z_col) && !is.numeric(xy[[z_col]])) {
+      z_col <- NA_integer_
+    }
   } else {
     stop(
-      "`x` needs columns named `x` and `y`; only an unnamed 2-column matrix is read by position.",
+      "`x` needs columns named `x` and `y`; only an unnamed 2- or 3-column matrix is read by position.",
       call. = FALSE
     )
   }
   xs <- .coord_double(xy[, xy_cols[1L], drop = TRUE])
   ys <- .coord_double(xy[, xy_cols[2L], drop = TRUE])
-  out <- tr_project_xy_impl(xs, ys, as.character(src_crs)[1L], as.character(dst_crs)[1L])
+  has_z <- !is.na(z_col)
+  zs <- if (has_z) .coord_double(xy[, z_col, drop = TRUE]) else numeric()
+  out <- tr_project_xy_impl(xs, ys, zs, has_z, src_crs, dst_crs, src_ep, dst_ep, ab_int, only_best, promote_to_3d)
   if (is_df) {
     res_df <- xy
     res_df[[xy_cols[1L]]] <- out$x
     res_df[[xy_cols[2L]]] <- out$y
+    if (!is.na(z_col)) {
+      res_df[[z_col]] <- out$z
+    }
     return(res_df)
   }
   if (!is.null(nms) && !from_vector) {
     res_mat <- xy
     res_mat[, xy_cols[1L]] <- out$x
     res_mat[, xy_cols[2L]] <- out$y
+    if (!is.na(z_col)) {
+      res_mat[, z_col] <- out$z
+    }
     return(res_mat)
   }
-  cbind(x = out$x, y = out$y)
+  if (is.na(z_col)) cbind(x = out$x, y = out$y) else cbind(x = out$x, y = out$y, z = out$z)
 }
 
 #' Zonal Statistics
 #'
-#' Computes statistics of a raster over polygon zones, as `terrio zonal-stats`
-#' and Python's `terrio.zonal_stats()` do. By default a pixel belongs to a zone
-#' when its centre is inside the polygon.
+#' Summarizes bands of one or more rasters over polygon zones, as `terrio
+#' zonal-stats` and Python's `terrio.zonal_stats()` do. By default a pixel
+#' belongs to a zone when its center is inside the polygon (GDAL's rule); see
+#' `all_touched` and `fractional`. Rasters are read lazily, by block.
 #'
 #' @param x Polygon zones (`terrio_vect`, `sf`, `SpatVector`, 'wk' vector, or WKT/GeoJSON
 #'   string).
-#' @param y A `terrio_rast`.
+#' @param y A `terrio_rast`, or a list of them.
+#' @param bands Integer vector of band numbers (from 1) to summarize in each
+#'   raster. `NULL` (default) summarizes all bands.
+#' @param prefixes Character vector with one field prefix per raster. `NULL`
+#'   (default) is `"raster1"`, `"raster2"`, ... Fields are named
+#'   `PREFIX_bN_STATISTIC`, for example `raster1_b1_mean`.
 #' @param stats Character vector of statistics: `"count"`, `"min"`, `"max"`,
 #'   `"mean"`, `"sum"`, `"stddev"` (population), `"variance"`, `"cv"`,
 #'   `"median"`, `"quantile_P"` (P from 0 to 100), `"mode"`, `"minority"`,
-#'   `"variety"`, and with `weights`, `"weighted_mean"`, `"weighted_sum"` and
-#'   `"weighted_stddev"`.
+#'   `"variety"`, `"valid_fraction"` (the share of the zone covered by valid
+#'   pixels), `"frac_V"` (the share of the zone equal to the value V, such as
+#'   `"frac_41"`), and with `weights`, `"weighted_mean"`, `"weighted_sum"` and
+#'   `"weighted_stddev"`. `NULL` (default) is count, min, max, mean, sum and
+#'   stddev.
 #' @param all_touched Logical; include every pixel the polygon touches.
+#' @param dst_crs Optional CRS (`"EPSG:4326"`, WKT, PROJ or PROJJSON) to
+#'   reproject the output geometries to after the analysis.
+#' @param decimal_places Optional non-negative integer; round the new statistic
+#'   fields to this many decimals.
+#' @param layer Optional name of the layer of `x` to use.
 #' @param fractional Logical; weight pixels by the fraction of the cell the
 #'   polygon covers. Cannot be combined with `all_touched`.
-#' @param weights Optional `terrio_rast` of per-pixel weights, aligned to `y`,
-#'   for the weighted statistics.
-#' @param bind Logical; when `TRUE`, return the zone attributes as well as the
-#'   statistic columns.
-#' @return A `data.frame` with one row per polygon zone.
+#' @param weights Optional `terrio_rast` of per-pixel weights on the same grid
+#'   as `y`, for the weighted statistics. Ignored when no weighted statistic is
+#'   requested.
+#' @param weight_band Band of `weights` to use (from 1).
+#' @return A `terrio_vect`: the zones with one field per raster, band and
+#'   statistic, named as core names them.
 #' @export
 #' @examples
 #' r <- tr_raster(matrix(seq_len(16), 4, 4, byrow = TRUE),
 #'              ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4), crs = "EPSG:4326")
 #' z <- tr_vector("POLYGON ((0.5 0.5, 3.5 0.5, 3.5 3.5, 0.5 3.5, 0.5 0.5))",
 #'              crs = "EPSG:4326")
-#' tr_zonal_stats(z, r, stats = c("mean", "min", "max", "quantile_50"), fractional = TRUE)
+#' as.data.frame(tr_zonal_stats(z, r, stats = c("mean", "min", "max", "quantile_50"), fractional = TRUE))
 tr_zonal_stats <- function(
     x,
     y,
-    stats = c("count", "min", "max", "mean", "sum", "stddev"),
+    bands = NULL,
+    prefixes = NULL,
+    stats = NULL,
     all_touched = FALSE,
+    dst_crs = NULL,
+    decimal_places = NULL,
+    layer = NULL,
     fractional = FALSE,
     weights = NULL,
-    bind = FALSE) {
+    weight_band = 1L) {
+  all_touched <- .scalar_lgl(all_touched, "all_touched")
+  fractional <- .scalar_lgl(fractional, "fractional")
   zones <- if (inherits(x, "terrio_vect")) x else tr_vector(x)
-  orig_cols <- names(zones)
-  stats <- as.character(stats)
-  lst <- .with_rast_io(y, function(rh) {
-    if (is.null(weights)) {
-      tr_zonal_impl(rh, .vect_handle(zones), stats, isTRUE(fractional), isTRUE(all_touched))
-    } else {
-      .with_rast_io(weights, function(wh) {
-        tr_zonal_weighted_impl(rh, .vect_handle(zones), wh, stats, isTRUE(fractional), isTRUE(all_touched))
-      })
-    }
-  })
-  df <- as.data.frame(lst, stringsAsFactors = FALSE, check.names = FALSE)
-  n_orig <- length(orig_cols)
-  if (!isTRUE(bind) && n_orig > 0L && ncol(df) > n_orig) {
-    df <- df[, seq.int(n_orig + 1L, ncol(df)), drop = FALSE]
+  rasters <- y
+  if (inherits(rasters, "terrio_rast")) rasters <- list(rasters)
+  if (!is.list(rasters) || length(rasters) == 0L || !all(vapply(rasters, inherits, logical(1), "terrio_rast"))) {
+    stop("`y` must be a `terrio_rast` or a list of them.", call. = FALSE)
   }
-  if (isTRUE(bind) && n_orig > 0L && ncol(df) > n_orig) {
-    stat_idx <- seq.int(n_orig + 1L, ncol(df))
-    stat_nms <- sub("^__z__?", "", colnames(df)[stat_idx])
-    clash <- intersect(stat_nms, orig_cols)
-    if (length(clash) > 0L) {
-      stop(
-        sprintf(
-          "`bind = TRUE` would give statistic column(s) %s the name of an attribute; rename the attribute or use `bind = FALSE`.",
-          paste0("'", clash, "'", collapse = ", ")
-        ),
-        call. = FALSE
-      )
+  user_bands <- bands
+  if (!is.null(user_bands)) {
+    if (!is.numeric(user_bands) || length(user_bands) == 0L || anyNA(user_bands) || any(!is.finite(user_bands)) ||
+        any(user_bands != floor(user_bands)) || any(user_bands < 1) || any(user_bands > .Machine$integer.max)) {
+      stop("`bands` must be integers >= 1.", call. = FALSE)
     }
-    colnames(df)[stat_idx] <- stat_nms
-  } else {
-    colnames(df) <- sub("^__z__?", "", colnames(df))
+    user_bands <- as.integer(user_bands)
+    if (anyDuplicated(user_bands)) {
+      stop("`bands` must be unique.", call. = FALSE)
+    }
   }
-  df
+  prefixes <- if (is.null(prefixes)) paste0("raster", seq_along(rasters)) else as.character(prefixes)
+  if (length(prefixes) != length(rasters)) {
+    stop("give one prefix per raster, or omit prefixes", call. = FALSE)
+  }
+  if (anyNA(prefixes) || any(!nzchar(trimws(prefixes)))) {
+    stop("`prefixes` must be non-empty, non-missing strings.", call. = FALSE)
+  }
+  if (anyDuplicated(prefixes)) {
+    stop("`prefixes` must be unique.", call. = FALSE)
+  }
+  if (!is.null(decimal_places) && (!is.numeric(decimal_places) || length(decimal_places) != 1L || !is.finite(decimal_places) || decimal_places < 0 || decimal_places > 15 || decimal_places != floor(decimal_places))) {
+    stop("`decimal_places` must be an integer between 0 and 15.", call. = FALSE)
+  }
+  if (!is.numeric(weight_band) || length(weight_band) != 1L || !is.finite(weight_band) || weight_band < 1 || weight_band > .Machine$integer.max || weight_band != floor(weight_band)) {
+    stop("`weight_band` must be an integer >= 1.", call. = FALSE)
+  }
+  plan <- TrZonalPlan$new()
+  for (i in seq_along(rasters)) {
+    b <- if (is.null(user_bands)) seq_len(dim(rasters[[i]])[3L]) else user_bands
+    plan$add(.rast_handle(rasters[[i]]), b, prefixes[[i]])
+  }
+  wh <- if (is.null(weights)) NULL else .rast_handle(weights)
+  h <- plan$run(
+    .vect_handle(zones),
+    if (is.null(layer)) "" else as.character(layer)[1L],
+    if (is.null(stats)) character() else as.character(stats),
+    all_touched,
+    if (is.null(dst_crs)) "" else as.character(dst_crs)[1L],
+    if (is.null(decimal_places)) -1L else as.integer(decimal_places),
+    fractional,
+    as.integer(weight_band)[1L],
+    wh
+  )
+  .new_terrio_vect(h)
 }
 
 
 #' Digital Elevation Model (DEM) Terrain Derivatives
 #'
 #' Computes terrain products of a `terrio_rast` as `gdaldem` does
-#' (`"hillshade"`, `"slope"`, `"aspect"`, `"TRI"`, `"TPI"`, `"roughness"`).
-#' As in GDAL, cells at the raster edge and next to nodata are nodata unless
-#' `compute_edges = TRUE`.
+#' (`"hillshade"`, `"slope"`, `"aspect"`, `"TRI"`, `"TPI"`, `"roughness"`,
+#' `"color-relief"`). As in GDAL, cells at the raster edge and next to nodata
+#' are nodata unless `compute_edges = TRUE`. With `dst`, GeoTIFF output is
+#' read and written a strip of rows at a time, and the written file is returned
+#' opened lazily. For a non-GeoTIFF `dst` (that does not overwrite the input),
+#' the input is read in strips and the writer holds the output whole. Without
+#' `dst`, a lazy input's selected band is read in strips while the output
+#' raster is held in memory (an eager input is already in memory), and results
+#' larger than `getOption("terrio.warn_memory_bytes", 2 * 1024^3)` (2 GiB by
+#' default) emit a warning before computing pixels.
 #'
 #' @param x A `terrio_rast`.
-#' @param processing Terrain product: `"hillshade"`, `"slope"`, `"aspect"`, `"TRI"`,
-#'   `"TPI"`, or `"roughness"`.
+#' @param processing Required. Terrain product: `"hillshade"`, `"slope"`,
+#'   `"aspect"`, `"TRI"`, `"TPI"`, `"roughness"`, or `"color-relief"`.
+#' @param dst Optional output path; the format is taken from `format` or the
+#'   extension. A VRT output is not supported. Without `dst`, results larger
+#'   than `getOption("terrio.warn_memory_bytes", 2 * 1024^3)` (2 GiB by
+#'   default) emit a warning before computing pixels.
+#' @param color_file Path of a `gdaldem` color text file; needed by, and only
+#'   allowed with, `"color-relief"`.
 #' @param band 1-based band index (default `1L`).
-#' @param z_factor Vertical exaggeration factor (default `1`).
+#' @param z Vertical exaggeration factor (default `1`).
 #' @param scale Optional horizontal-to-vertical unit ratio (e.g. `111120` for
 #'   geographic degrees vs. elevation in meters).
+#' @param xscale,yscale Optional horizontal-to-vertical ratios for each axis.
 #' @param azimuth,altitude Illumination azimuth (default `315`) and altitude
-#'   angle in degrees (default `45`) for `"hillshade"`.
+#'   angle in degrees (default `45`) for `"hillshade"`. `azimuth` excludes
+#'   `multidirectional`; `altitude` excludes `igor`.
+#' @param combined,multidirectional,igor Logical; hillshade variants (at most
+#'   one may be `TRUE`).
 #' @param alg Optional formula, as `gdaldem -alg`: `"Horn"` (default) or
 #'   `"ZevenbergenThorne"` for hillshade, slope and aspect; `"Riley"` (default)
 #'   or `"Wilson"` for TRI.
-#' @param shading Hillshade variant: `"standard"` (default), `"combined"`,
-#'   `"multidirectional"` or `"igor"`.
-#' @param slope_percent Logical; express slope as percent rather than degrees.
+#' @param percent Logical; express slope as percent rather than degrees.
+#' @param trigonometric Logical; as `gdaldem -trigonometric` for aspect.
+#' @param zero_for_flat Logical; as `gdaldem -zero_for_flat` for aspect.
 #' @param compute_edges Logical; also compute cells at the raster edge and next
 #'   to nodata (default `FALSE`, as in GDAL).
-#' @return A `terrio_rast`.
+#' @param alpha Logical; add an alpha band to a color-relief result.
+#' @param exact_color_entry,nearest_color_entry Logical; color-relief
+#'   selection as `gdaldem -exact_color_entry` and `-nearest_color_entry`
+#'   (they exclude each other).
+#' @param format Output format name for `dst` (e.g. `"GTiff"`, `"COG"`);
+#'   default from the file extension.
+#' @param compress Output compression for `dst` (e.g. `"DEFLATE"`).
+#' @param tile_size Output tile size in pixels for `dst`.
+#' @param bigtiff Logical; write a BigTIFF to `dst`.
+#' @param options Named list, named vector, or `"KEY=VALUE"` character strings
+#'   of creation options for `dst`; names are case-insensitive and must be
+#'   unique.
+#' @param overwrite Logical; when `FALSE` (default), refuse to replace an
+#'   existing file at `dst`.
+#' @param kernel_version GDAL version whose terrain kernel to follow
+#'   (default `"3.12"`).
+#' @param max_memory_mib Memory budget in MiB for the strips read when
+#'   writing to `dst`; only valid with `dst`.
+#' @return A `terrio_rast`: in memory, or opened lazily from `dst`.
 #' @export
 #' @examples
 #' m <- outer(seq(-2, 2, length.out = 16), seq(-2, 2, length.out = 16),
@@ -311,39 +667,218 @@ tr_zonal_stats <- function(
 #' summary(tr_read(slp))
 tr_dem <- function(
     x,
-    processing = c("hillshade", "slope", "aspect", "TRI", "TPI", "roughness"),
+    processing,
+    dst = NULL,
+    color_file = NULL,
     band = 1L,
-    z_factor = 1,
+    z = 1,
     scale = NULL,
-    azimuth = 315,
-    altitude = 45,
+    xscale = NULL,
+    yscale = NULL,
+    azimuth = NULL,
+    altitude = NULL,
+    combined = FALSE,
+    multidirectional = FALSE,
+    igor = FALSE,
     alg = NULL,
-    shading = c("standard", "combined", "multidirectional", "igor"),
-    slope_percent = FALSE,
-    compute_edges = FALSE) {
-  processing <- match.arg(processing)
-  shading <- match.arg(shading)
-  if (!is.null(scale) && length(scale) != 1L) {
-    stop("`scale` must be a single numeric value or `NULL`.", call. = FALSE)
+    percent = FALSE,
+    trigonometric = FALSE,
+    zero_for_flat = FALSE,
+    compute_edges = FALSE,
+    alpha = FALSE,
+    exact_color_entry = FALSE,
+    nearest_color_entry = FALSE,
+    format = NULL,
+    compress = NULL,
+    tile_size = NULL,
+    bigtiff = FALSE,
+    options = NULL,
+    kernel_version = "3.12",
+    max_memory_mib = NULL,
+    overwrite = FALSE) {
+  combined <- .scalar_lgl(combined, "combined")
+  multidirectional <- .scalar_lgl(multidirectional, "multidirectional")
+  igor <- .scalar_lgl(igor, "igor")
+  percent <- .scalar_lgl(percent, "percent")
+  trigonometric <- .scalar_lgl(trigonometric, "trigonometric")
+  zero_for_flat <- .scalar_lgl(zero_for_flat, "zero_for_flat")
+  compute_edges <- .scalar_lgl(compute_edges, "compute_edges")
+  alpha <- .scalar_lgl(alpha, "alpha")
+  exact_color_entry <- .scalar_lgl(exact_color_entry, "exact_color_entry")
+  nearest_color_entry <- .scalar_lgl(nearest_color_entry, "nearest_color_entry")
+  bigtiff <- .scalar_lgl(bigtiff, "bigtiff")
+  overwrite <- .scalar_lgl(overwrite, "overwrite")
+  if (!is.null(dst) && (!is.character(dst) || length(dst) != 1L || is.na(dst) || !nzchar(dst))) {
+    stop("`dst` must be a single non-missing, non-empty file path; pass `band` and later options by name.", call. = FALSE)
   }
-  has_sc <- !is.null(scale) && !is.na(scale)
-  sc_val <- if (has_sc) as.double(scale)[1L] else 1.0
+  .check_dst_overwrite(dst, overwrite)
+  if (!is.null(color_file) && (!is.character(color_file) || length(color_file) != 1L || is.na(color_file) || !nzchar(color_file))) {
+    stop("`color_file` must be a single non-missing, non-empty file path or `NULL`.", call. = FALSE)
+  }
+  if (missing(processing)) {
+    stop("`processing` is required, e.g. \"slope\" or \"color-relief\".", call. = FALSE)
+  }
+  if (!is.character(processing) || length(processing) != 1L || is.na(processing)) {
+    stop("`processing` must be a single non-missing character string.", call. = FALSE)
+  }
+  num <- function(v, name) {
+    if (is.null(v) || (length(v) == 1L && is.na(v))) return(NaN)
+    if (!is.numeric(v) || length(v) != 1L) stop(sprintf("`%s` must be a single numeric value or `NULL`.", name), call. = FALSE)
+    as.double(v)
+  }
+  .check_tile_size(tile_size)
+  opt_str <- function(v) if (is.null(v)) "" else as.character(v)[1L]
+  co <- .pack_write_options(options, "options")
+  keys <- co$keys
+  vals <- co$vals
+  proc_str <- as.character(processing)[1L]
+  cf_str <- opt_str(color_file)
+  band_i <- as.integer(band)[1L]
+  z_d <- as.double(z)[1L]
+  sc_d <- num(scale, "scale")
+  xsc_d <- num(xscale, "xscale")
+  ysc_d <- num(yscale, "yscale")
+  az_d <- num(azimuth, "azimuth")
+  alt_d <- num(altitude, "altitude")
+  alg_str <- opt_str(alg)
+  kv_str <- as.character(kernel_version)[1L]
+  fmt_str <- opt_str(format)
+  cmp_str <- opt_str(compress)
+  ts_int <- if (is.null(tile_size)) 0L else as.integer(tile_size)[1L]
+  mm_d <- num(max_memory_mib, "max_memory_mib")
+  if (is.null(dst)) {
+    if (!is.nan(mm_d)) {
+      stop("`max_memory_mib` applies when `dst` is given", call. = FALSE)
+    }
+    if (nzchar(fmt_str) || nzchar(cmp_str) || ts_int > 0L || bigtiff || length(keys) > 0L) {
+      stop("`format`, `compress`, `tile_size`, `bigtiff` and `options` apply when `dst` is given", call. = FALSE)
+    }
+    est_bytes <- .with_rast_io(x, function(rh) {
+      tr_dem_planned_bytes_impl(
+        rh,
+        proc_str,
+        cf_str,
+        band_i,
+        z_d,
+        sc_d,
+        xsc_d,
+        ysc_d,
+        az_d,
+        alt_d,
+        combined,
+        multidirectional,
+        igor,
+        alg_str,
+        percent,
+        trigonometric,
+        zero_for_flat,
+        compute_edges,
+        alpha,
+        exact_color_entry,
+        nearest_color_entry,
+        kv_str
+      )
+    })
+    .warn_large_in_memory(est_bytes, "tr_dem()")
+  }
   h <- .with_rast_io(x, function(rh) {
     tr_dem_impl(
       rh,
-      processing,
-      as.integer(band)[1L],
-      as.double(z_factor)[1L],
-      sc_val,
-      has_sc,
-      as.double(azimuth)[1L],
-      as.double(altitude)[1L],
-      if (is.null(alg)) "" else as.character(alg)[1L],
-      shading,
-      isTRUE(slope_percent),
-      isTRUE(compute_edges)
+      proc_str,
+      opt_str(dst),
+      cf_str,
+      band_i,
+      z_d,
+      sc_d,
+      xsc_d,
+      ysc_d,
+      az_d,
+      alt_d,
+      combined,
+      multidirectional,
+      igor,
+      alg_str,
+      percent,
+      trigonometric,
+      zero_for_flat,
+      compute_edges,
+      alpha,
+      exact_color_entry,
+      nearest_color_entry,
+      fmt_str,
+      cmp_str,
+      ts_int,
+      bigtiff,
+      keys,
+      vals,
+      kv_str,
+      mm_d
     )
   })
+  .wrap_dst_rast(h, dst)
+}
+
+#' Fill Missing Pixels by Interpolation
+#'
+#' Fills the missing pixels of one band from all its valid ones, without a search
+#' distance (`terrio::ops::interpolate_na`), as `terrio interpolate-na` and
+#' Python's `terrio.interpolate_na()` do.
+#'
+#' Distances are in the raster's coordinates, so pixels that are not square are
+#' taken into account. Rotated rasters are supported; sheared ones and complex
+#' bands are not. From a lazy `x`, only the band to fill and, without `mask`, the
+#' file's mask are read.
+#'
+#' @param x A `terrio_rast` or raster file path / URL.
+#' @param method Interpolation method: `"nearest"` (default), which keeps the
+#'   band's type; `"linear"` over the Delaunay triangulation of the valid pixels;
+#'   or `"cubic"` (Clough-Tocher). `"linear"` and `"cubic"` give `"float64"` and
+#'   give nodata outside the convex hull of the valid pixels, or leave these pixels
+#'   unchanged if the band has no nodata value.
+#' @param band 1-based index of the band to fill (default `1L`).
+#' @param mask Optional `terrio_rast` of the size of `x`, or a path, matrix or
+#'   other input of [tr_raster()], whose first band is zero (`FALSE` in a matrix)
+#'   at the pixels to fill and nonzero at the valid ones. Its values are rounded and
+#'   clamped to 0-255, as GDAL reads a mask, so -1, 0.1 and `NA` are zero. It replaces the nodata
+#'   value and the mask of `x`, which are used by default.
+#' @param nan_missing Logical; also fill `NaN` pixels, whatever `mask` and the
+#'   nodata value say. Otherwise a `NaN` that is not the nodata value counts as
+#'   valid, and spreads to the pixels filled from it. The `NA` and `NaN` of a
+#'   matrix given to [tr_raster()] are nodata, so they need no `nan_missing`.
+#' @return A single-band `terrio_rast`, with the band's nodata value, name, unit,
+#'   scale and offset, and its color table with `"nearest"`.
+#' @export
+#' @examples
+#' m <- outer(1:5, 1:5, function(i, j) 10 * i + j)
+#' m[3, 2:4] <- NA
+#' r <- tr_raster(m, ext = c(xmin = 0, ymin = 0, xmax = 5, ymax = 5), crs = "EPSG:3857")
+#' as.matrix(tr_interpolate_na(r, "linear"))
+tr_interpolate_na <- function(
+    x,
+    method = c("nearest", "linear", "cubic"),
+    band = 1L,
+    mask = NULL,
+    nan_missing = FALSE) {
+  method <- match.arg(method)
+  if (!is.numeric(band) || length(band) != 1L || !is.finite(band) || band < 1 ||
+      band != floor(band) || band > .Machine$integer.max) {
+    stop("`band` must be a 1-based integer.", call. = FALSE)
+  }
+  if (!is.logical(nan_missing) || length(nan_missing) != 1L || is.na(nan_missing)) {
+    stop("`nan_missing` must be `TRUE` or `FALSE`.", call. = FALSE)
+  }
+  if (!inherits(x, "terrio_rast")) {
+    x <- tr_raster(x)
+  }
+  if (!is.null(mask) && !inherits(mask, "terrio_rast")) {
+    mask <- tr_raster(mask)
+  }
+  fill <- function(mask_h) {
+    .with_rast_io(x, function(rh) {
+      tr_interpolate_na_impl(rh, method, as.integer(band), nan_missing, mask_h)
+    })
+  }
+  h <- if (is.null(mask)) fill(NULL) else .with_rast_io(mask, fill)
   .new_terrio_rast(h)
 }
 
@@ -401,6 +936,9 @@ tr_contour <- function(
     min_field_name = "ELEV_MIN",
     max_field_name = "ELEV_MAX",
     layer_name = "contour") {
+  ignore_nodata <- .scalar_lgl(ignore_nodata, "ignore_nodata")
+  with_z <- .scalar_lgl(with_z, "with_z")
+  polygons <- .scalar_lgl(polygons, "polygons")
   if (!inherits(x, "terrio_rast")) {
     x <- tr_raster(x)
   }
@@ -443,10 +981,10 @@ tr_contour <- function(
       if (is.null(exp_base)) numeric() else as.double(exp_base),
       lv_vec,
       if (is.null(nodata)) numeric() else as.double(nodata),
-      isTRUE(ignore_nodata),
-      isTRUE(with_z),
+      ignore_nodata,
+      with_z,
       field_name,
-      isTRUE(polygons),
+      polygons,
       min_field_name,
       max_field_name,
       layer_name
@@ -476,9 +1014,9 @@ tr_contour <- function(
 #' @param like Optional template `terrio_rast` or path supplying grid and CRS.
 #'   Cannot be combined with `res`, `size`, `ext`, `target_aligned_pixels`, or
 #'   `background`.
-#' @param background Optional `terrio_rast` or path copied as the base raster
-#'   before burning. Cannot be combined with `like`, `res`, `size`, `ext`,
-#'   `target_aligned_pixels`, `datatype`, `init`, `nodata`, or `crs`.
+#' @param background Optional `terrio_rast` or path copied into memory as the
+#'   base raster before burning. Cannot be combined with `like`, `res`, `size`,
+#'   `ext`, `target_aligned_pixels`, `datatype`, `init`, `nodata`, or `crs`.
 #' @param datatype Optional output pixel type (e.g. `"Byte"`, `"Int32"`,
 #'   `"Float32"`, `"Float64"`).
 #' @param init Optional initial pixel value(s) before burning.
@@ -488,6 +1026,9 @@ tr_contour <- function(
 #' @param crs Optional CRS string assigned to the output raster without
 #'   reprojecting geometries (as `gdal_rasterize -a_srs` does); when omitted,
 #'   geometries in another CRS than the target grid's are reprojected.
+#' @param layer Optional character vector of layer names to burn when `x` is a
+#'   multi-layer container. Multi-layer inputs error unless `layer` is given or a
+#'   layer was already selected with `tr_vector(x, layer = ...)`.
 #' @return An in-memory `terrio_rast` (save the path returned by [tr_write()]
 #'   or reopen it with [tr_raster()] before calling `saveRDS()`).
 #' @export
@@ -511,21 +1052,50 @@ tr_rasterize <- function(
     nodata = NULL,
     all_touched = FALSE,
     add = FALSE,
-    crs = NULL) {
-  if (!inherits(x, "terrio_vect")) {
-    x <- tr_vector(x)
+    crs = NULL,
+    layer = NULL) {
+  target_aligned_pixels <- .scalar_lgl(target_aligned_pixels, "target_aligned_pixels")
+  all_touched <- .scalar_lgl(all_touched, "all_touched")
+  add <- .scalar_lgl(add, "add")
+  if (!is.null(layer)) {
+    if (!is.character(layer) || !length(layer) || anyNA(layer) || any(!nzchar(trimws(layer)))) {
+      stop("`layer` must be `NULL` or non-empty character layer name(s).", call. = FALSE)
+    }
   }
-  if (!is.null(res) && !is.null(size)) {
-    stop("Specify either `res` or `size`, not both.", call. = FALSE)
+  if (!inherits(x, "terrio_vect")) {
+    x <- if (length(layer) == 1L && is.character(x) && length(x) == 1L && !is.na(x) &&
+        (file.exists(x) || !isTRUE(tr_is_geometry_text_impl(x)))) {
+      tr_vector(x, layer = layer)
+    } else {
+      tr_vector(x)
+    }
+  }
+  explicit_layer <- isTRUE(.env_field(x, "layer_selected")) || nzchar(trimws(.env_field(x, "open_layer") %||% ""))
+  all_layers <- .vect_handle(x)$layer_names()
+  if (is.null(layer) && !explicit_layer && length(all_layers) > 1L) {
+    stop(
+      sprintf(
+        "The dataset has %d layers (%s); choose with `layer` (or `tr_vector(x, layer = ...)`).",
+        length(all_layers),
+        paste(all_layers, collapse = ", ")
+      ),
+      call. = FALSE
+    )
   }
   if (!is.null(like) && !is.null(background)) {
     stop("Specify either `like` or `background`, not both.", call. = FALSE)
   }
-  if (!is.null(like) && (!is.null(res) || !is.null(size) || !is.null(ext) || isTRUE(target_aligned_pixels))) {
+  if (!is.null(like) && (!is.null(res) || !is.null(size) || !is.null(ext) || target_aligned_pixels)) {
     stop(
       "`like` already sets the output grid; do not combine it with `res`, `size`, `ext`, or `target_aligned_pixels`.",
       call. = FALSE
     )
+  }
+  if (!is.null(res) && !is.null(size)) {
+    stop("Specify either `res` or `size`, not both.", call. = FALSE)
+  }
+  if (target_aligned_pixels && is.null(res)) {
+    stop("`target_aligned_pixels = TRUE` requires `res`.", call. = FALSE)
   }
   if (!is.null(burn) && (!is.numeric(burn) || length(burn) < 1L || any(.is_na_only(burn)))) {
     stop("`burn` must be numeric without `NA`.", call. = FALSE)
@@ -544,7 +1114,7 @@ tr_rasterize <- function(
   if (length(res_vec) && (!all(is.finite(res_vec)) || any(res_vec <= 0))) {
     stop("`res` must be finite and strictly positive.", call. = FALSE)
   }
-  ext_vec <- if (is.null(ext)) numeric() else (.ext_terra_order(ext) %||% .ext_internal(ext))
+  ext_vec <- if (is.null(ext)) numeric() else .ext_internal(ext, "ext")
   if (length(ext_vec) == 4L && (ext_vec[2L] <= ext_vec[1L] || ext_vec[4L] <= ext_vec[3L])) {
     stop("`ext` must have positive width (`xmax > xmin`) and height (`ymax > ymin`).", call. = FALSE)
   }
@@ -566,10 +1136,16 @@ tr_rasterize <- function(
     background <- tr_raster(background)
   }
   if (!is.null(ext) && is.null(background) && inherits(ext, "bbox")) {
-    out_crs <- if (nzchar(crs_str)) crs_str else tr_crs(x)$wkt
+    out_crs <- if (nzchar(crs_str)) {
+      crs_str
+    } else {
+      ref_x <- if (!is.null(layer)) tr_vector(x, layer = layer[1L]) else x
+      tr_crs(ref_x)$wkt
+    }
     .check_bbox_crs_str(ext, out_crs)
   }
 
+  layer_vec <- if (is.null(layer)) character() else as.character(layer)
   run_with_bg <- function(like_h) {
     call_impl <- function(bg_h) {
       tr_rasterize_impl(
@@ -580,13 +1156,14 @@ tr_rasterize <- function(
         res_vec,
         ext_vec,
         sz_vec,
-        isTRUE(target_aligned_pixels),
+        target_aligned_pixels,
         datatype_str,
         if (is.null(init)) numeric() else as.double(init),
         if (is.null(nodata)) numeric() else as.double(nodata),
-        isTRUE(all_touched),
-        isTRUE(add),
+        all_touched,
+        add,
         crs_str,
+        layer_vec,
         like_h,
         bg_h
       )
@@ -596,6 +1173,214 @@ tr_rasterize <- function(
 
   h <- if (is.null(like)) run_with_bg(NULL) else .with_rast_io(like, run_with_bg)
   .new_terrio_rast(h)
+}
+
+#' Sample Raster Pixel Values at Positions
+#'
+#' Queries pixel values of a `terrio_rast` at coordinate positions or vector
+#' geometries (`terrio::ops::pixel_info`, matching `gdal raster pixel-info` and
+#' `GDALRasterInterpolateAtPoint` in GDAL 3.13.3). For window-capable raster
+#' formats, only the 64 x 64 pixel blocks around the queried positions are
+#' read (formats without a windowed reader are read whole when opened).
+#'
+#' @param x A `terrio_rast` or raster file path / URL.
+#' @param y Positions to query: a `terrio_vect` (or `sf`, `sfc`, `SpatVector`,
+#'   `'wk'` vector, `nanoarrow_array_stream`, raw bytes, WKT/GeoJSON string, or
+#'   vector file path / URL — queried at point coordinates, or at centroids of
+#'   non-point geometries, omitting features with missing or empty geometries as
+#'   `gdal raster pixel-info` in GDAL 3.13.3 does); or a `data.frame` or matrix
+#'   with columns named `"x"` and `"y"`, an unnamed 2-column numeric matrix, or
+#'   a length-2 numeric vector `c(x, y)`.
+#' @param position_crs Coordinate system of `y`: `"pixel"` (0-based fractional
+#'   column and line from the raster's top-left corner, with pixel centers at
+#'   `(0.5, 0.5)`, `(1.5, 0.5)`, ...), `"dataset"` (coordinates in `x`'s CRS),
+#'   or a CRS string (`"EPSG:4326"`, WKT, PROJ, PROJJSON) with longitude/easting
+#'   first. When `NULL` (default), vector inputs use `y`'s CRS when it has one
+#'   (otherwise `"pixel"`), and coordinate inputs use `"pixel"`, matching
+#'   `gdal raster pixel-info` and Python's `terrio.pixel_info()`.
+#' @param bands Optional 1-based integer band indices, logical vector, or band
+#'   names (all bands by default).
+#' @param overview Optional 0-based overview level, as in [tr_overviews()]
+#'   (`NULL` for full resolution; positions remain full-resolution coordinates).
+#' @param resampling Interpolation method: `"nearest"` (default), `"bilinear"`,
+#'   `"cubic"`, or `"cubicspline"`.
+#' @param unscale Logical; apply band scale/offset metadata when `TRUE`
+#'   (default).
+#' @param bind Logical; when `TRUE`, prepend the input columns of `y`
+#'   (attributes of sampled vector features — with 64-bit integers outside
+#'   `[-2^53, 2^53]` returned as `bit64::integer64` when optional `'bit64'` is
+#'   installed, or lossless `character` when `'bit64'` is absent,
+#'   `options(terrio.use_bit64 = FALSE)` is set, or a column contains `-2^63` —
+#'   or columns of a coordinate `data.frame` / matrix / `c(x, y)`). Errors if a
+#'   band column name collides with a bound column name.
+#' @return A `data.frame` with one numeric (`double`) column per queried band
+#'   (named by `names(x)`), with off-raster positions, nodata pixels, and
+#'   missing (`NA`/`NaN`) coordinates mapped to `NA` (preceded by bound input
+#'   columns when `bind = TRUE`). As in [tr_read()], band values are converted
+#'   to IEEE 754 `double`, so 64-bit integer rasters outside `[-2^53, 2^53]`
+#'   cannot be represented losslessly.
+#' @export
+#' @examples
+#' r <- tr_raster(matrix(seq_len(12), 3, 4, byrow = TRUE),
+#'                ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 3), crs = "EPSG:4326")
+#' tr_sample(r, cbind(c(0.5, 2.5), c(0.5, 1.5)))
+#' tr_sample(r, tr_vector(data.frame(x = 1.5, y = 1.5, id = "site_a"), crs = "EPSG:4326"), bind = TRUE)
+tr_sample <- function(
+    x,
+    y,
+    position_crs = NULL,
+    bands = NULL,
+    overview = NULL,
+    resampling = "nearest",
+    unscale = TRUE,
+    bind = FALSE) {
+  if (!inherits(x, "terrio_rast")) {
+    x <- tr_raster(x)
+  }
+  pos_crs_str <- .scalar_str(position_crs, "position_crs", allow_null = TRUE)
+  if (!is.null(position_crs) && !nzchar(trimws(pos_crs_str))) {
+    stop("`position_crs` must be `\"pixel\"`, `\"dataset\"`, a CRS string, or `NULL`.", call. = FALSE)
+  }
+  resampling <- .scalar_str(resampling, "resampling")
+  if (!is.logical(unscale) || length(unscale) != 1L || is.na(unscale)) {
+    stop("`unscale` must be `TRUE` or `FALSE`.", call. = FALSE)
+  }
+  if (!is.logical(bind) || length(bind) != 1L || is.na(bind)) {
+    stop("`bind` must be `TRUE` or `FALSE`.", call. = FALSE)
+  }
+  if (is.null(overview)) {
+    ov_int <- -1L
+  } else {
+    if (!is.numeric(overview) || length(overview) != 1L || !is.finite(overview) ||
+        overview < 0 || overview != floor(overview) || overview > .Machine$integer.max) {
+      stop("`overview` must be a 0-based integer >= 0.", call. = FALSE)
+    }
+    ov_int <- as.integer(overview)[1L]
+  }
+  if (!is.null(bands)) {
+    if (is.numeric(bands) && (anyNA(bands) || any(!is.finite(bands)) ||
+        any(bands != floor(bands)) || any(bands > .Machine$integer.max) ||
+        any(bands < -.Machine$integer.max))) {
+      stop("`bands` must contain 1-based integers.", call. = FALSE)
+    }
+    band_idx <- .resolve_band_indices(x, bands)
+  } else {
+    band_idx <- integer()
+  }
+
+  assemble_df <- function(band_cols, extra_cols, n_rows, extra_noun) {
+    if (isTRUE(bind) && length(extra_cols) > 0L) {
+      clash <- intersect(names(band_cols), names(extra_cols))
+      if (length(clash) > 0L) {
+        stop(
+          sprintf(
+            "`bind = TRUE` would give band column(s) %s the name of an %s; rename the %s or use `bind = FALSE`.",
+            paste0("'", clash, "'", collapse = ", "),
+            extra_noun,
+            sub("^input ", "", extra_noun)
+          ),
+          call. = FALSE
+        )
+      }
+      cols <- c(extra_cols, band_cols)
+    } else {
+      cols <- band_cols
+    }
+    class(cols) <- "data.frame"
+    attr(cols, "row.names") <- seq_len(n_rows)
+    cols
+  }
+
+  is_vect_input <- inherits(y, c("terrio_vect", "sf", "sfc", "SpatVector", "wk_vctr", "wk_rcrd", "nanoarrow_array_stream")) ||
+    is.raw(y) || is.character(y)
+
+  if (is_vect_input) {
+    v <- if (inherits(y, "terrio_vect")) y else tr_vector(y)
+    use_b64 <- if (isTRUE(bind)) .use_bit64() else FALSE
+    out <- .with_rast_io(x, function(rh) {
+      tr_sample_impl(
+        rh,
+        numeric(),
+        numeric(),
+        pos_crs_str,
+        resampling,
+        band_idx,
+        ov_int,
+        isTRUE(unscale),
+        isTRUE(bind),
+        use_b64,
+        .vect_handle(v)
+      )
+    })
+    attrs <- if (isTRUE(bind) && length(out$attrs) > 0L) {
+      lapply(out$attrs, function(col) if (is.list(col)) I(col) else col)
+    } else {
+      NULL
+    }
+    n_rows <- if (length(out$bands) > 0L) length(out$bands[[1L]]) else 0L
+    return(assemble_df(out$bands, attrs, n_rows, "attribute"))
+  }
+
+  xy <- y
+  from_vector <- (is.numeric(xy) || inherits(xy, "integer64")) && is.null(dim(xy))
+  orig_cols <- NULL
+  if (from_vector && length(xy) == 2L) {
+    nv <- names(xy)
+    if (inherits(xy, "integer64")) {
+      xy_vals <- .coord_double(xy)
+      xy <- matrix(xy_vals, nrow = 1L, ncol = 2L, dimnames = if (!is.null(nv)) list(NULL, nv) else NULL)
+    } else {
+      xy <- matrix(xy, nrow = 1L, ncol = 2L, dimnames = if (!is.null(nv)) list(NULL, nv) else NULL)
+    }
+  }
+  is_df <- is.data.frame(xy)
+  if (!is_df && !(is.matrix(xy) && is.numeric(xy) && ncol(xy) >= 2L)) {
+    stop("`y` must be a vector input, data.frame, numeric matrix, or length-2 numeric vector `c(x, y)`.", call. = FALSE)
+  }
+  nms <- colnames(xy)
+  if (is.null(nms) && !is_df) {
+    if (ncol(xy) != 2L) {
+      stop("`y` needs columns named `x` and `y`; only an unnamed 2-column matrix is read by position.", call. = FALSE)
+    }
+    xy_cols <- c(1L, 2L)
+    if (isTRUE(bind)) orig_cols <- list(x = as.double(xy[, 1L]), y = as.double(xy[, 2L]))
+  } else if (!is.null(nms) && all(c("x", "y") %in% nms)) {
+    if (sum(nms == "x") != 1L || sum(nms == "y") != 1L) {
+      stop("`y` must have unique `x` and `y` column names.", call. = FALSE)
+    }
+    xy_cols <- c(match("x", nms), match("y", nms))
+    if (isTRUE(bind)) {
+      orig_cols <- if (is_df) {
+        unclass(xy)
+      } else {
+        structure(lapply(seq_len(ncol(xy)), function(k) unname(xy[, k])), names = nms)
+      }
+    }
+  } else {
+    stop(
+      "`y` needs columns named `x` and `y`; only an unnamed 2-column matrix is read by position.",
+      call. = FALSE
+    )
+  }
+  xs <- .coord_double(if (is_df) xy[[xy_cols[1L]]] else xy[, xy_cols[1L], drop = TRUE])
+  ys <- .coord_double(if (is_df) xy[[xy_cols[2L]]] else xy[, xy_cols[2L], drop = TRUE])
+
+  out <- .with_rast_io(x, function(rh) {
+    tr_sample_impl(
+      rh,
+      xs,
+      ys,
+      pos_crs_str,
+      resampling,
+      band_idx,
+      ov_int,
+      isTRUE(unscale),
+      FALSE,
+      FALSE,
+      NULL
+    )
+  })
+  assemble_df(out$bands, orig_cols, length(xs), "input column")
 }
 
 .is_na_only <- function(v) {
@@ -610,4 +1395,58 @@ tr_rasterize <- function(
     stop(sprintf("`%s` must be a single non-missing character string.", arg), call. = FALSE)
   }
   v
+}
+
+.scalar_lgl <- function(v, arg) {
+  if (!is.logical(v) || length(v) != 1L || is.na(v)) {
+    stop(sprintf("`%s` must be `TRUE` or `FALSE`.", arg), call. = FALSE)
+  }
+  v
+}
+
+.warn_context <- new.env(parent = emptyenv())
+
+.warn_large_in_memory <- function(bytes, fn_label) {
+  limit <- getOption("terrio.warn_memory_bytes", 2 * 1024^3)
+  if (is.numeric(bytes) && length(bytes) == 1L && is.finite(bytes) &&
+      is.numeric(limit) && length(limit) == 1L && is.finite(limit) && bytes > limit) {
+    gib <- bytes / 1024^3
+    msg <- if (identical(.warn_context$caller, "tr_clip")) {
+      sprintf(
+        "tr_clip(mask = TRUE) will allocate about %.2f GiB in memory; use `tr_warp(..., cutline = ..., crop_to_cutline = TRUE, dst = \"...\")` to write to disk instead.",
+        gib
+      )
+    } else {
+      sprintf(
+        "%s will allocate about %.2f GiB in memory without `dst`; pass `dst = \"...\"` to write to disk instead.",
+        fn_label,
+        gib
+      )
+    }
+    warning(msg, call. = FALSE)
+  }
+}
+
+.pack_write_options <- function(options, arg_name = "options") {
+  .split_kv_options(options, arg_name)
+}
+
+.check_tile_size <- function(tile_size) {
+  if (!is.null(tile_size) && (!is.numeric(tile_size) || length(tile_size) != 1L || !is.finite(tile_size) || tile_size <= 0 || tile_size > .Machine$integer.max || tile_size != floor(tile_size))) {
+    stop("`tile_size` must be a positive integer or `NULL`.", call. = FALSE)
+  }
+}
+
+.wrap_dst_rast <- function(h, dst) {
+  if (is.null(dst)) {
+    return(.new_terrio_rast(h))
+  }
+  p <- normalizePath(dst, mustWork = FALSE)
+  .new_terrio_rast(h, path = p, lazy = TRUE, file_stamp = .file_stamp(p))
+}
+
+.check_dst_overwrite <- function(dst, overwrite) {
+  if (!is.null(dst) && file.exists(dst) && !isTRUE(overwrite)) {
+    stop(sprintf("File already exists: %s (set `overwrite = TRUE` to replace it).", dst), call. = FALSE)
+  }
 }

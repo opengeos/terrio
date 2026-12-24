@@ -464,7 +464,25 @@ pub(crate) fn break_cog_layout<F: Read + Write + Seek>(f: &mut F, big: bool, all
 /// and read-only files are not updated in place.
 pub(crate) fn writable_local_file(path: &str) -> Result<PathBuf> {
     let p = local_file(path)?;
-    if std::fs::metadata(&p)?.permissions().readonly() {
+    // WASI reports no permission bits, which Permissions::readonly() reads as read-only;
+    // opening for writing without creating or truncating checks writability instead.
+    let read_only = if cfg!(target_os = "wasi") {
+        // WASI preview 1 ENOTCAPABLE (76) maps to ErrorKind::Uncategorized in Rust std.
+        const WASI_ENOTCAPABLE: i32 = 76;
+        match std::fs::OpenOptions::new().write(true).open(&p) {
+            Ok(_) => false,
+            Err(e)
+                if matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem)
+                    || e.raw_os_error() == Some(WASI_ENOTCAPABLE) =>
+            {
+                true
+            }
+            Err(e) => return Err(Error::Io(e)),
+        }
+    } else {
+        std::fs::metadata(&p)?.permissions().readonly()
+    };
+    if read_only {
         return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("'{}' is read-only", p.display()))));
     }
     Ok(p)
@@ -708,7 +726,7 @@ pub(crate) fn stage_replace<T>(path: &Path, write: impl FnOnce(&mut std::fs::Fil
     let mut file = std::fs::OpenOptions::new().read(true).write(true).truncate(true).open(&tmp.path)?;
     let out = write(&mut file)?;
     if let Some(permissions) = permissions {
-        file.set_permissions(permissions)?;
+        crate::vsi::keep_permissions(&file, permissions)?;
     }
     file.sync_all()?;
     drop(file);
@@ -743,6 +761,15 @@ pub(crate) fn persist_both(first: Staged, second: Staged) -> Result<()> {
         return Err(error);
     }
     Ok(())
+}
+
+/// Renames `staged`, the new file at `path`, over it and, when `aux` is the new content of its
+/// `.aux.xml`, that sidecar over the old one: both or neither (see [`persist_both`]). `aux` is built
+/// from an empty sidecar, as the old one describes the file that is replaced.
+pub(crate) fn persist_with_sidecar(staged: Staged, path: &str, aux: Option<&[u8]>) -> Result<()> {
+    let Some(xml) = aux else { return staged.persist().map_err(|e| replace_failed(path, e)) };
+    let (_, new_aux) = stage_replace(Path::new(&format!("{path}.aux.xml")), |f| std::io::Write::write_all(f, xml).map_err(Error::Io))?;
+    persist_both(staged, new_aux.or_copied()).map_err(|e| replace_failed(path, e))
 }
 
 /// Puts the old file back at `target`; when that fails, it stays where it is, as the error tells.

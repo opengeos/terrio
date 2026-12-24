@@ -5,8 +5,10 @@
 
 mod adapter;
 mod arrow;
+mod multidim;
 mod ops;
 mod rast;
+mod remote;
 mod vect;
 
 use std::ffi::{c_int, c_void};
@@ -14,8 +16,13 @@ use std::ffi::{c_int, c_void};
 use savvy::{OwnedIntegerSexp, OwnedListSexp, OwnedLogicalSexp, OwnedStringSexp, Sexp, ffi::DllInfo, savvy, savvy_init};
 use terrio::formats::{RasterDriver, VectorDriver};
 
-pub use ops::{tr_crop_bbox_impl, tr_crop_vect_impl, tr_dem_impl, tr_project_xy_impl, tr_warp_impl, tr_zonal_impl, tr_zonal_weighted_impl};
+pub use multidim::{TrMdim, TrMdimArray};
+pub use ops::{tr_crop_bbox_impl, tr_crop_vect_impl, tr_dem_impl, tr_project_xy_impl, tr_warp_impl};
 pub use rast::{TrRast, tr_open_bytes_impl, tr_parse_crs_impl, tr_validate_cog_bytes_impl, tr_validate_cog_path_impl};
+pub use remote::{
+    tr_clear_http_cache_impl, tr_clear_path_specific_options_impl, tr_get_path_specific_option_impl, tr_network_stats_impl,
+    tr_reset_network_stats_impl, tr_set_path_specific_option_impl,
+};
 pub use vect::{TrVect, tr_info_path_impl, tr_list_layers_impl};
 
 #[savvy_init]

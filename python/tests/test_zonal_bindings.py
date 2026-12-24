@@ -520,12 +520,18 @@ def test_zonal_reducer_errors():
     stream.add(0, np.zeros((h, w)))
     with pytest.raises(terrio.InvalidArgumentError, match="windows"):
         reducer.stream().finish()
-    with pytest.raises(
-        terrio.InvalidArgumentError, match="weighted statistics need a weighting raster"
-    ):
-        terrio.ZonalReducer(
-            zones, 300, 200, REDUCER_TRANSFORM, "EPSG:4326", stats=["weighted_mean"]
-        )
+    weighted = terrio.ZonalReducer(
+        zones, 300, 200, REDUCER_TRANSFORM, "EPSG:4326", stats=["weighted_mean"], strip_rows=37
+    )
+    with pytest.raises(terrio.InvalidArgumentError, match="need the window's weights"):
+        weighted.stream().add(0, np.zeros((h, w)))
+    with pytest.raises(terrio.InvalidArgumentError, match=r"got weights of shape \(1, 1\)"):
+        weighted.stream().add(0, np.zeros((h, w)), np.zeros((1, 1)))
+    negative = weighted.stream()
+    with pytest.raises(terrio.InvalidArgumentError, match="negative weight"):
+        negative.add(0, np.ones((h, w)), np.full((h, w), -1.0))
+    with pytest.raises(terrio.InvalidArgumentError, match="stream is ended"):
+        negative.add(0, np.ones((h, w)), np.ones((h, w)))
     with pytest.raises(terrio.InvalidArgumentError, match="unknown zonal statistic"):
         terrio.ZonalReducer(zones, 300, 200, REDUCER_TRANSFORM, "EPSG:4326", stats=["nope"])
     with pytest.raises(terrio.InvalidArgumentError, match="at least one"):

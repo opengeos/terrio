@@ -7,13 +7,14 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import itertools
 import math
 import os
 import re
 import sys
 import threading
 import warnings
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -35,8 +36,9 @@ from terrio.rio.enums import Resampling
 from terrio.rio.env import Env
 from terrio.rio.env import _stack as _env_stack
 from terrio.rio.errors import CRSError, TransformError
-from terrio.rio.io import _terrio_path
+from terrio.rio.io import _is_remote, _terrio_path
 from terrio.rio.warp import _WARP_NAMES, _WINDOW_TYPES, _crs_text
+from terrio.xarray import _ahead
 from terrio.xarray._crs import crs_from_user_input
 from terrio.xarray._io import _open_source, _RasterPool, _Source, maybe_promote
 from terrio.xarray._ops import geometry_input
@@ -177,6 +179,7 @@ class _AssetReader:
         warps: list[dict[str, Any] | None],
         ratios: list[tuple[float, float] | None],
         repeats: list[tuple[int, int]],
+        chunks: tuple[tuple[int, ...], ...],
     ) -> None:
         """Creates the reader.
 
@@ -198,7 +201,10 @@ class _AssetReader:
                 choose the overview it is warped from, or None to warp its full resolution.
             repeats: Per item that is not warped: how many (rows, cols) of the cube each of its
                 pixels fills, (1, 1) when they are the cube's.
+            chunks: The sizes of the blocks along time, y and x.
         """
+        self.edges = [[0, *itertools.accumulate(sizes)] for sizes in chunks]
+        self.sequence = _ahead._Sequence()
         self.steps = steps
         self.merged = merged
         self.parts = parts
@@ -238,16 +244,17 @@ class _AssetReader:
             np.add(out, offset, out=out)
         return out
 
-    def __call__(self, block_info: Any = None) -> np.ndarray[Any, Any]:
+    def __call__(self, block: tuple[int, ...]) -> np.ndarray[Any, Any]:
         """Reads a block.
 
         Args:
-            block_info: dask's description of the block.
+            block: Its place among the blocks along time, y and x.
 
         Returns:
             numpy.ndarray: The block, `(time, y, x)`.
         """
-        (t0, t1), (r0, r1), (c0, c1) = block_info[None]["array-location"]
+        self._read_ahead(block)
+        (t0, t1), (r0, r1), (c0, c1) = self._bounds(block)
         shape = (t1 - t0, r1 - r0, c1 - c0)
         covering = []  # (time step, its items in the block, each with the part it covers)
         for step in range(t0, t1):
@@ -336,6 +343,118 @@ class _AssetReader:
             pool.shutdown(cancel_futures=True)
         return out
 
+    def _bounds(self, block: tuple[int, ...]) -> Iterable[list[int]]:
+        """The first and the last pixel, not included, of a block along time, y and x."""
+        return (e[i : i + 2] for e, i in zip(self.edges, block, strict=True))
+
+    def _read_ahead(self, block: tuple[int, ...]) -> None:
+        """Starts to fetch the bytes of the blocks to come, when each is of one time step."""
+        limits = (_terrio._scoped_thread_limit(), _terrio.max_threads())
+        most = min((n for n in limits if n is not None), default=_ahead._AHEAD_BLOCKS)
+        if sys.platform == "emscripten" or most == 1:
+            return
+        windows = self._to_fetch(block)
+        if windows:
+            for key, _, _ in windows:
+                _ahead._begin_plans(key)
+            planned = any(_ahead._AHEAD.is_planned(key) for key, _, _ in windows)
+        else:  # nothing to fetch for it, but the plan may hold those that follow
+            planned = bool(_ahead._EXPECTED or _ahead._BEGUN)
+        if planned:
+            return
+        blocks = self.sequence.next(block, tuple(len(e) - 1 for e in self.edges))[:most]
+        for window in itertools.islice((w for at in blocks for w in self._to_fetch(at)), most):
+            if not _ahead._AHEAD.start(*window):
+                return
+
+    def _to_fetch(self, block: tuple[int, ...]) -> list[_ahead._Fetch]:
+        """The windows of remote TIFFs that a block of one time step is sure to read.
+
+        Of a merged day, the items that no earlier one overlaps there: which part of another is
+        read depends on the pixels of those before it.
+        """
+        (t0, t1), (r0, r1), (c0, c1) = self._bounds(block)
+        if t1 - t0 != 1:  # it reads its files together
+            return []
+        fetches: list[_ahead._Fetch] = []
+        before: list[_Box] = []
+        for item in self.steps[t0]:
+            _, row, col, rows, cols = self.parts[item]
+            top, bottom, left, right = box = (
+                max(r0, row), min(r1, row + rows), max(c0, col), min(c1, col + cols)
+            )  # fmt: skip
+            if top >= bottom or left >= right:
+                continue
+            if not any(top < b and a < bottom and left < d and c < right for a, b, c, d in before):
+                fetch = self._fetch(item, box)
+                if fetch is not None:
+                    fetches.append(fetch)
+            before.append(box)
+        return fetches
+
+    def _fetch(self, item: int, box: _Box) -> _ahead._Fetch | None:
+        """The fetch of an item's pixels under a box, None when it is not of a remote TIFF."""
+        pool = self.parts[item][0]
+        if not _is_remote(pool.path):
+            return None
+        # Only a TIFF's window is fetched alone: opening another file can be reading it whole.
+        if not pool.path.partition("?")[0].lower().endswith((".tif", ".tiff")):
+            return None
+        region = (box[2], box[0], box[3] - box[2], box[1] - box[0])
+        warper, window = self._source(item, box)
+        if not (window[2] and window[3]):
+            return None
+        nbytes = window[2] * window[3] * self.native.itemsize
+        on_level, ratio = None, self.ratios[item]
+        if ratio is not None:
+            # The overview read has up to twice the cube's pixels along the finer of x and y.
+            nbytes = min(nbytes, math.ceil(4 * nbytes / min(ratio) ** 2))
+            on_level = partial(self._on_overview, item, region, warper, window)
+        callers = [dict(env.options) for env in _env_stack()]
+        fetch = partial(_opened_ahead, pool.path, window, callers, on_level, nbytes)
+        return _ahead_key(pool.path, window, warper and region), nbytes, fetch
+
+    def _source(self, item: int, box: _Box) -> tuple[Any, tuple[int, int, int, int]]:
+        """What warps an item, None when it is on the grid, and its own pixels under a box."""
+        grid = self.warps[item]
+        if grid is None:
+            return None, self._window(item, box)[0]
+        warper = _terrio.RegionWarp(**grid)
+        top, bottom, left, right = box
+        return warper, warper.source_window((left, top, right - left, bottom - top)) or (0, 0, 0, 0)
+
+    def _on_overview(
+        self,
+        item: int,
+        region: tuple[int, int, int, int],
+        warper: Any,
+        window: tuple[int, int, int, int],
+        raster: Any,
+    ) -> tuple[Any, tuple[int, int, int, int], int | None]:
+        """What warps an item from the overview for the cube's pixels, its window and which it is.
+
+        Without one that fits: `warper` and `window` as they were given, and None.
+        """
+        grid, ratio = self.warps[item], self.ratios[item]
+        if grid is None or ratio is None:
+            return warper, window, None
+        (w, h), sizes = grid["src_size"], raster.overviews
+        # As `gdalwarp` does, whatever the method.
+        level = best_overview(sizes, w, h, w, h, w / ratio[0], h / ratio[1], False)
+        if level is None:
+            return warper, window, None
+        warper = _terrio.RegionWarp(**_on_level(grid, sizes[level]))
+        return warper, warper.source_window(region) or (0, 0, 0, 0), level
+
+    def _window(self, item: int, box: _Box) -> tuple[tuple[int, int, int, int], int, int]:
+        """An item's own pixels under a box, and the box's first pixel in them once repeated."""
+        row, col = self.parts[item][1:3]
+        top, bottom, left, right = box
+        down, across = self.repeats[item]
+        (y, skip_y), (x, skip_x) = divmod(top - row, down), divmod(left - col, across)
+        window = (x, y, -(-(right - col) // across) - x, -(-(bottom - row) // down) - y)
+        return window, skip_y, skip_x
+
     def _held(self, item: int, box: _Box) -> int:
         """At most the bytes a read of an item's pixels in a box holds, for the reads' budget.
 
@@ -355,8 +474,7 @@ class _AssetReader:
             per += 2 * self.dtype.itemsize + masks
         held = (bottom - top) * (right - left) * per + _READ_OVERHEAD
         if grid is not None:
-            region = (left, top, right - left, bottom - top)
-            window = _terrio.RegionWarp(**grid).source_window(region) or (0, 0, 0, 0)
+            window = self._source(item, box)[1]
             held += window[2] * window[3] * (self.native.itemsize + 1)
         return held
 
@@ -416,21 +534,19 @@ class _AssetReader:
             tuple | None: The pixels, `(1, y, x)`, and which are invalid (None when none is, or
             they are not wanted); or None when the item has no pixel there.
         """
-        pool, row, col = self.parts[item][:3]
+        pool = self.parts[item][0]
         top, bottom, left, right = box
         grid = self.warps[item]
         region = (left, top, right - left, bottom - top)
-        # The item's own pixels under the box, and the box's first pixel in them once repeated.
         down, across = self.repeats[item]
-        (y, skip_y), (x, skip_x) = divmod(top - row, down), divmod(left - col, across)
-        window = (x, y, -(-(right - col) // across) - x, -(-(bottom - row) // down) - y)
-        if grid is not None:
-            warper = _terrio.RegionWarp(**grid)
-            window = warper.source_window(region) or (0, 0, 0, 0)
-            if not (window[2] and window[3]):
-                return None
-        invalid, level = None, None
-        with _read_options(), pool.acquire() as raster:
+        _, skip_y, skip_x = self._window(item, box)
+        warper, window = self._source(item, box)
+        if not (window[2] and window[3]):
+            return None
+        invalid = None
+        ahead = _ahead._AHEAD.take(_ahead_key(pool.path, window, warper and region))
+        opened = pool.acquire() if ahead is None else contextlib.nullcontext(ahead)
+        with _read_options(), opened as raster:
             if raster.count != 1:
                 raise ValueError(
                     f"{_redact(pool.path)} has {raster.count} bands: open_stac reads "
@@ -444,20 +560,13 @@ class _AssetReader:
             if grid is None:
                 data = raster.read([1], window=window, overview=None)
             else:
-                ratio = self.ratios[item]
-                if ratio is not None:
-                    (w, h), sizes = grid["src_size"], raster.overviews
-                    # As `gdalwarp` does, whatever the method.
-                    level = best_overview(sizes, w, h, w, h, w / ratio[0], h / ratio[1], False)
-                if level is not None:
-                    warper = _terrio.RegionWarp(**_on_level(grid, sizes[level]))
-                    window = warper.source_window(region) or (0, 0, 0, 0)
-                    if not (window[2] and window[3]):
-                        return None
+                warper, window, level = self._on_overview(item, region, warper, window, raster)
+                if not (window[2] and window[3]):
+                    return None
                 init = grid["dst_nodata"] or 0.0
                 data, valid = warper._warp_from(raster, level, region, window, [1], init)
                 invalid = ~valid[None]
-        del raster  # its cached bytes go now, not after the next read
+        del raster, ahead, opened  # its cached bytes go now, not after the next read
         data = np.asarray(data)
         if grid is None and (self.masked or merged):
             invalid = self._at_nodata(data, item)
@@ -470,6 +579,52 @@ class _AssetReader:
             if invalid is not None:
                 invalid = invalid.take(cols, axis=2).take(rows, axis=1)
         return data, invalid
+
+
+def _ahead_key(
+    path: str, window: tuple[int, ...], region: tuple[int, ...] | None = None
+) -> tuple[Any, ...]:
+    """What a file opened ahead is kept under: its window, and the options of the `Env`s in effect.
+
+    A read with other options, such as another user's credentials, opens the file itself. Of an
+    item that is warped, also the `region` of the cube: several can have the same window.
+    """
+    options = [sorted((k, repr(v)) for k, v in env.options.items()) for env in _env_stack()]
+    return path, window, repr(options), region
+
+
+def _opened_ahead(
+    path: str,
+    window: tuple[int, int, int, int],
+    callers: list[dict[str, Any]],
+    on_level: Callable[[Any], tuple[Any, tuple[int, int, int, int], int | None]] | None = None,
+    nbytes: int = 0,
+) -> Any:
+    """A file with the bytes of a window fetched, None when it is not read lazily.
+
+    Args:
+        path: The file.
+        window: The window, (x, y, width, height).
+        callers: The options of the `Env`s the read was asked for in.
+        on_level: `_AssetReader._on_overview`, when it is an overview's window that is read.
+        nbytes: The bytes of the pixels it was given room for.
+    """
+    with contextlib.ExitStack() as scope:
+        for options in callers:
+            scope.enter_context(Env(**options))
+        scope.enter_context(_read_options())
+        raster = _terrio.open_raster(path, lazy=True)
+        if not raster.is_lazy:
+            return None
+        level = None
+        if on_level is not None:
+            _, window, level = on_level(raster)
+            # No overview near: the read fetches what it needs itself.
+            size = np.dtype(raster.dtype).itemsize
+            if not window[2] * window[3] or window[2] * window[3] * size > nbytes:
+                return raster
+        raster._prefetch_window(window, level)
+        return raster
 
 
 def _on_level(grid: dict[str, Any], size: tuple[int, int]) -> dict[str, Any]:
@@ -491,10 +646,9 @@ def _read_options() -> contextlib.AbstractContextManager[Any]:
     A window read is one dask task, and tasks already run in parallel: splitting each run of
     tiles into pieces of at least 1 MiB fetched at once by threads of their own (the default)
     costs requests and threads, and with them memory, so the runs are requested one after
-    another. And each item's window is read once, so the HTTP cache is held to 16 MiB (from
-    64 MiB, which only re-reads use): measured on Sentinel-2, it takes 46 MB off the peak with
-    the same requests. A choice made in the environment (`TERRIO_HTTP_MULTIRANGE`,
-    `GDAL_HTTP_MULTIRANGE`, `TERRIO_HTTP_CACHE_SIZE`, `CPL_VSIL_CURL_CACHE_SIZE`) is kept.
+    another. A choice made in the environment (`TERRIO_HTTP_MULTIRANGE`,
+    `GDAL_HTTP_MULTIRANGE`) is kept. The HTTP cache keeps its default size: chunks share the
+    tiles their edges cut, and a smaller cache drops them before the next chunk reads them.
     """
     # The `Env`s of this thread count too (a read in the caller's thread: dask's sync scheduler).
     active: dict[str, Any] = {}
@@ -504,12 +658,9 @@ def _read_options() -> contextlib.AbstractContextManager[Any]:
     def chosen(*names: str) -> bool:
         return any(os.environ.get(n) or active.get(n) is not None for n in names)
 
-    options: dict[str, Any] = {}
-    if not chosen("TERRIO_HTTP_MULTIRANGE", "GDAL_HTTP_MULTIRANGE"):
-        options["TERRIO_HTTP_MULTIRANGE"] = "SERIAL"
-    if not chosen("TERRIO_HTTP_CACHE_SIZE", "CPL_VSIL_CURL_CACHE_SIZE"):
-        options["TERRIO_HTTP_CACHE_SIZE"] = str(16 << 20)
-    return Env(**options) if options else contextlib.nullcontext()
+    if chosen("TERRIO_HTTP_MULTIRANGE", "GDAL_HTTP_MULTIRANGE"):
+        return contextlib.nullcontext()
+    return Env(TERRIO_HTTP_MULTIRANGE="SERIAL")
 
 
 def _close_all(pools: list[_RasterPool]) -> None:
@@ -1274,7 +1425,7 @@ def open_stac(
     """
     if chunks in (None, 0):  # False too
         raise ValueError("open_stac is lazy and needs chunks (dask)")
-    import dask.array  # before any file is opened
+    import dask.array  # noqa: F401 (before any file is opened)
     from dask.base import tokenize
 
     masked = masked or mask_and_scale
@@ -1579,25 +1730,24 @@ def open_stac(
             ratios,
             repeats,
         )
-        array = dask.array.map_blocks(  # type: ignore[no-untyped-call]
-            _AssetReader(
-                order,
-                merge_days,
-                parts,
-                out_dtype,
-                fill,
-                dtype,
-                masked,
-                decode,
-                warps,
-                ratios,
-                repeats,
-            ),
-            chunks=norm,
-            dtype=out_dtype,
-            meta=np.empty((0, 0, 0), out_dtype),
-            name=f"open_stac-{name}-{token}",
+        reader = _AssetReader(
+            order,
+            merge_days,
+            parts,
+            out_dtype,
+            fill,
+            dtype,
+            masked,
+            decode,
+            warps,
+            ratios,
+            repeats,
+            norm,
         )
+        array = _ahead._cube_array(reader, f"open_stac-{name}-{token}", norm)
+        if any(_is_remote(part[0].path) for part in parts):
+            _ahead._READERS.add(reader)
+            _ahead._follow_computations()
         attrs: dict[str, Any] = {}
         if nodata0 is not None and not masked:
             attrs["_FillValue"] = dtype.type(nodata0)

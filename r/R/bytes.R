@@ -45,15 +45,17 @@ tr_open_bytes <- function(data, filename, lazy = FALSE) {
   .new_terrio_vect(h, raw = data, raw_name = filename, active_layer = h$active_layer_name())
 }
 
-#' Serialize a Raster or Vector Dataset to Raw Bytes
+#' Serialize a Raster, Vector, or Multidimensional Dataset to Raw Bytes
 #'
-#' Encodes a `terrio_rast` or `terrio_vect` into a `raw` byte vector, matching
-#' Python's `Raster.to_bytes()` and `Layer.to_bytes()`. On native builds, most
-#' file-based drivers stage output in a per-call temporary directory (removed on
-#' return). Multi-file formats (such as Shapefiles) are returned as a zip
-#' archive.
+#' Encodes a `terrio_rast`, `terrio_vect`, or `terrio_mdim` into a `raw` byte
+#' vector, matching Python's `Raster.to_bytes()`, `Layer.to_bytes()`, and
+#' `MultidimDataset.to_bytes()`. On native builds, most file-based drivers stage
+#' output in a per-call temporary directory (removed on return). Multi-file
+#' formats (such as Shapefiles) are returned as a zip archive. For
+#' `terrio_mdim`, `tr_to_bytes()` produces NetCDF-4 bytes; use
+#' [tr_to_zarr_store()] for an in-memory Zarr v2 key/value list.
 #'
-#' @param x A `terrio_rast` or `terrio_vect`.
+#' @param x A `terrio_rast`, `terrio_vect`, or `terrio_mdim`.
 #' @param filename Virtual filename hint used to select the output format when
 #'   `driver = NULL` (defaults to `"raster.tif"` for rasters and
 #'   `"layer.geojson"` for vectors).
@@ -67,8 +69,8 @@ tr_open_bytes <- function(data, filename, lazy = FALSE) {
 #' @param tile_size Optional internal TIFF/COG tile dimension (rasters only).
 #' @param overviews Optional integer vector of overview decimation factors
 #'   (e.g. `c(2L, 4L)`, rasters only).
-#' @param creation_options Optional named character vector of driver creation
-#'   options (or `"KEY=VALUE"` strings).
+#' @param creation_options Optional named list, named vector, or `"KEY=VALUE"`
+#'   character strings of driver creation options.
 #' @param all_layers Logical; when `TRUE` and `x` is a multi-layer
 #'   `terrio_vect`, write all layers in the dataset rather than only the active
 #'   layer (vectors only).
@@ -121,6 +123,33 @@ tr_to_bytes <- function(
     co <- .split_creation_options(creation_options)
     return(.vect_handle(x)$to_bytes(fname, drv, co$keys, co$vals, isTRUE(all_layers)))
   }
+  if (inherits(x, "terrio_mdim")) {
+    if (!is.null(compress) || isTRUE(cog) || !is.null(tile_size) || length(overviews) ||
+        length(creation_options) || isTRUE(all_layers)) {
+      stop(
+        "`compress`, `cog`, `tile_size`, `overviews`, `creation_options`, and `all_layers` ",
+        "are not supported for `terrio_mdim` in `tr_to_bytes()`.",
+        call. = FALSE
+      )
+    }
+    if (!is.null(driver)) {
+      drv <- trimws(as.character(driver)[1L])
+      if (is.na(drv) || !tolower(drv) %in% c("netcdf", "nc")) {
+        stop("`tr_to_bytes()` for `terrio_mdim` writes NetCDF-4 bytes; use `tr_to_zarr_store()` for Zarr.", call. = FALSE)
+      }
+    }
+    if (!is.null(filename)) {
+      fname <- trimws(as.character(filename)[1L])
+      if (is.na(fname) || !nzchar(fname)) {
+        stop("`filename` must be a single non-empty character string.", call. = FALSE)
+      }
+      ext <- tolower(tools::file_ext(fname))
+      if (!ext %in% c("nc", "nc4", "cdf")) {
+        stop("`tr_to_bytes()` for `terrio_mdim` requires a `.nc`/`.nc4`/`.cdf` filename; use `tr_to_zarr_store()` for Zarr.", call. = FALSE)
+      }
+    }
+    return(.mdim_handle(x)$to_bytes())
+  }
   stop(sprintf("`tr_to_bytes()` is not defined for class '%s'.", class(x)[1L]), call. = FALSE)
 }
 
@@ -130,16 +159,15 @@ tr_to_bytes <- function(
 #' GeoTIFF (COG) layout rules under the `"rio-cogeo"` (default) or `"gdal"`
 #' validation profile without decoding full pixel arrays.
 #'
-#' @param x A local file path or a `raw` byte vector (URLs require a build with
-#'   the Rust `remote` feature enabled, which is off in the default R package).
-#'   Passing a `terrio_rast` is an error, matching Python's
-#'   `terrio.validate_cog()`.
+#' @param x A local file path, remote URL (on native builds with the `remote`
+#'   feature enabled), or a `raw` byte vector. Passing a `terrio_rast` is an
+#'   error, matching Python's `terrio.validate_cog()`.
 #' @param strict Logical; treat missing-overview warnings as errors
 #'   (`FALSE` default).
 #' @param profile Validation profile: `"rio-cogeo"` (default) or `"gdal"`.
 #' @param full_check Optional logical for the `"gdal"` profile controlling
 #'   whether every block's structural promises are inspected (`NULL` uses core's
-#'   default: `TRUE` for local files and raw bytes).
+#'   default: `TRUE` for local files and raw bytes, `FALSE` for remote URLs).
 #' @return A named list with elements `is_valid` (logical scalar), `errors`
 #'   (character vector), and `warnings` (character vector).
 #' @export

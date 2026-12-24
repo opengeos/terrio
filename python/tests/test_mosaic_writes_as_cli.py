@@ -333,3 +333,17 @@ def test_a_failed_mosaic_keeps_a_file_in_a_folder_that_refuses_new_files(tmp_pat
         _failing_mosaic_keeps(out, kinds, tmp_path)
     finally:
         folder.chmod(0o755)
+
+
+def test_a_virtual_mosaic_refuses_a_hard_link_of_a_source(tmp_path, kinds):
+    from shutil import copyfile
+
+    paths = kinds["adjacent"]
+    first = tmp_path / "first.tif"
+    copyfile(paths[0], first)
+    link = tmp_path / "link.vrt"
+    os.link(first, link)
+    before = first.read_bytes()
+    with pytest.raises(terrio.TerrioError, match="cannot overwrite one of its sources"):
+        terrio.mosaic([str(first), *paths[1:]], str(link))
+    assert first.read_bytes() == before

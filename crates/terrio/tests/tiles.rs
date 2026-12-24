@@ -5,11 +5,12 @@
 //! (see `scripts/fetch_test_data.sh`). The tests reading public archives are ignored by default:
 //! run them with `cargo test -- --ignored`.
 
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use terrio::{Dataset, Window, WindowOptions};
+
+#[path = "common/serve.rs"]
+mod serve;
+use serve::serve;
 
 #[path = "common/test_data.rs"]
 mod test_data;
@@ -143,42 +144,6 @@ fn vector_archives_round_trip() {
     }
 }
 
-/// Serves `data` at `/x.pmtiles` on a local port, with range requests. Returns the URL and the
-/// counter of requests.
-fn serve(data: Vec<u8>) -> (String, Arc<AtomicU64>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/x.pmtiles", listener.local_addr().unwrap());
-    let count = Arc::new(AtomicU64::new(0));
-    let counter = count.clone();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { continue };
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut range = None;
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
-                    break;
-                }
-                if let Some(v) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
-                    let (a, b) = v.trim().split_once('-').unwrap();
-                    range = Some((a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()));
-                }
-            }
-            counter.fetch_add(1, Ordering::SeqCst);
-            let (a, b) = range.unwrap_or((0, data.len() - 1));
-            let b = b.min(data.len() - 1);
-            let head = format!(
-                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {a}-{b}/{}\r\nConnection: close\r\n\r\n",
-                b - a + 1,
-                data.len()
-            );
-            let _ = stream.write_all(&[head.into_bytes(), data[a..=b].to_vec()].concat());
-        }
-    });
-    (url, count)
-}
-
 #[test]
 fn remote_pmtiles_are_read_in_place() {
     // A larger raster, so that the archive is much larger than what a window needs.
@@ -207,7 +172,10 @@ fn remote_pmtiles_are_read_in_place() {
     let bytes = terrio::memory::write_raster_bytes(&ds, "big.pmtiles", &Default::default()).unwrap();
     let len = bytes.len() as u64;
     let mut local = terrio::memory::open_raster_lazy_bytes(bytes.clone(), "big.pmtiles").unwrap();
-    let (url, count) = serve(bytes);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("x.pmtiles"), bytes).unwrap();
+    let (base, count, _) = serve(dir.path().to_path_buf());
+    let url = format!("{base}/x.pmtiles");
     let before = terrio::http::fetch_stats();
     let mut remote = terrio::open_raster_lazy(&url).unwrap();
     assert_eq!((remote.width(), remote.height(), remote.overviews().len()), (2048, 2048, 3));
@@ -440,6 +408,56 @@ fn vector_archives_are_updated() {
         let v = terrio::open_vector(path, &Default::default()).unwrap();
         assert_eq!(v.layers.iter().map(|l| (l.name.as_str(), l.len())).collect::<Vec<_>>(), [("places", 2), ("other", 4)], "{ext}");
     }
+}
+
+/// Updating an archive through a link keeps the link and the file's permissions, and touches no
+/// file that happens to be called like the temporary one.
+#[test]
+#[cfg(unix)]
+fn archive_update_keeps_links_and_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let all = points_layer();
+    let mut first = all.clone();
+    first.features.truncate(2);
+    let mut second = all.clone();
+    second.features.drain(..2);
+    let mut failures = Vec::new();
+    for ext in ["pmtiles", "mbtiles"] {
+        for staged_is_link in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let real = dir.path().join(format!("real.{ext}"));
+            let link = dir.path().join(format!("link.{ext}"));
+            let (real, link) = (real.to_str().unwrap(), link.to_str().unwrap());
+            let mut o = terrio::VectorWriteOptions::default();
+            o.tiles.max_zoom = Some(4);
+            terrio::write_vector(std::slice::from_ref(&first), real, &o).unwrap();
+            std::fs::set_permissions(real, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::os::unix::fs::symlink(real, link).unwrap();
+            // Something already at the old temporary name.
+            let victim = dir.path().join("victim.bin");
+            std::fs::write(&victim, b"keep me").unwrap();
+            let staged = format!("{link}.terrio-update");
+            if staged_is_link {
+                std::os::unix::fs::symlink(&victim, &staged).unwrap();
+            } else {
+                std::fs::write(&staged, b"keep me").unwrap();
+            }
+            let mode = terrio::ops::vector_filter::WriteMode::Append;
+            terrio::ops::vector_filter::write_vector_with_mode(std::slice::from_ref(&second), link, &o, mode).unwrap();
+            let what = format!("{ext}, staged name is a link: {staged_is_link}");
+            let mut check = |ok: bool, claim: &str| {
+                if !ok {
+                    failures.push(format!("{what}: {claim}"));
+                }
+            };
+            check(std::fs::symlink_metadata(link).unwrap().file_type().is_symlink(), "the link stays");
+            check(std::fs::metadata(link).unwrap().permissions().mode() & 0o777 == 0o600, "permissions are kept");
+            check(terrio::open_vector(real, &Default::default()).unwrap().layers[0].len() == 4, "its target is updated");
+            check(std::fs::read(&victim).is_ok_and(|b| b == b"keep me"), "the file the temporary name linked to is untouched");
+            check(std::fs::read(&staged).is_ok_and(|b| b == b"keep me"), "the file at the temporary name is untouched");
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 /// A raster added to an archive of image tiles: laid over the existing tiles at the archive's
