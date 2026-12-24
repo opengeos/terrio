@@ -236,6 +236,12 @@ def read_dataframe(
             arrow_to_pandas_kwargs=arrow_to_pandas_kwargs,
         )
     spatial = bbox is not None or mask is not None
+    bounds = None
+    if spatial:
+        area = shapely.box(*bbox) if bbox is not None else mask
+        bounds = shapely.total_bounds(area)
+        # An empty mask has no bounds: the test of the geometries finds nothing.
+        bounds = tuple(bounds.tolist()) if np.isfinite(bounds).all() else None
     with _scope():
         meta, index, geometry, field_data = _read(
             path_or_buffer,
@@ -247,10 +253,10 @@ def read_dataframe(
             return_fids=fid_as_index,
             encoding=encoding,
             where=where,
+            bbox=bounds,
         )
     if spatial:
         # GDAL filters before skipping and limiting: so does this.
-        area = shapely.box(*bbox) if bbox is not None else mask
         geoms = shapely.from_wkb(geometry, on_invalid="ignore")
         keep = np.flatnonzero(shapely.intersects(geoms, area))
         keep = keep[skip_features:]

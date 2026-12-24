@@ -1141,6 +1141,7 @@ def pyogrio_read(
     where: str | None = None,
     summarize: bool = False,
     columns: Sequence[str] | None = None,
+    bbox: tuple[float, float, float, float] | None = None,
 ) -> dict[str, Any]: ...
 def open_bytes(
     data: bytes | bytearray, filename: str, lazy: bool = False

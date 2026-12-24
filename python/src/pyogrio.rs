@@ -37,12 +37,16 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 /// With `columns`, `fields` and `columns` are those of the fields it names only, and a GeoParquet
 /// file's other columns are not read.
 ///
+/// `bbox` `(min_x, min_y, max_x, max_y)` lets the drivers that find features by their bounding
+/// boxes (GeoParquet, GeoPackage, FlatGeobuf, Shapefile) leave out those whose box does not meet
+/// it, before the range is taken; the others keep every feature. The caller tests the geometries.
+///
 /// With `summarize`, `wkb` is None, `geometry_type` is that of the features where the driver
 /// declares none (None without geometries), and `total_bounds` holds the bounds of all the
 /// geometries (None without geometries, NaNs without coordinates).
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (path, skip_features=0, max_features=None, read_geometry=true, layer=None, encoding=None, r#where=None, summarize=false, columns=None))]
+#[pyo3(signature = (path, skip_features=0, max_features=None, read_geometry=true, layer=None, encoding=None, r#where=None, summarize=false, columns=None, bbox=None))]
 fn pyogrio_read<'py>(
     py: Python<'py>,
     path: &str,
@@ -54,27 +58,32 @@ fn pyogrio_read<'py>(
     r#where: Option<String>,
     summarize: bool,
     columns: Option<Vec<String>>,
+    bbox: Option<(f64, f64, f64, f64)>,
 ) -> PyResult<Bound<'py, PyDict>> {
     // The range is read by the driver: the Shapefile driver decodes only those records. A named
     // layer is the only one read, and the range is that layer's. With a filter, the range is that
     // of the matching features, so every feature is read.
     let r#where = r#where.filter(|w| !w.is_empty());
     let (driver_skip, driver_max) = if r#where.is_some() { (0, None) } else { (skip_features, max_features) };
+    // Named by the path of a URL, without its query (a signed one).
+    let by_name = VectorDriver::for_extension(&terrio::vfs::Location::parse(path).file_name());
     let mut options = VectorOpenOptions {
         skip_features: driver_skip,
         max_features: driver_max,
         layers: layer.iter().cloned().collect(),
+        spatial_filter: bbox.filter(|_| {
+            use VectorDriver::{FlatGeobuf, GPKG, Parquet, Shapefile};
+            matches!(by_name, Some(Parquet | GPKG | FlatGeobuf | Shapefile))
+        }),
         ..Default::default()
     };
     if let Some(enc) = encoding {
         options.set("ENCODING", &enc).map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
     }
-    // Named by the path of a URL, without its query (a signed one).
-    let parquet = VectorDriver::for_extension(&terrio::vfs::Location::parse(path).file_name()) == Some(VectorDriver::Parquet);
     let ((ds, declared), encodings) = terrio::vector::with_declared_encodings(|| {
         terrio::vector::with_declared_geometry_types(|| {
             crate::with_warnings(py, || match &columns {
-                Some(names) if parquet => open_parquet_fields(path, &options, names, r#where.as_deref()),
+                Some(names) if by_name == Some(VectorDriver::Parquet) => open_parquet_fields(path, &options, names, r#where.as_deref()),
                 _ => terrio::open_vector(path, &options),
             })
         })

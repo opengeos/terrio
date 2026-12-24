@@ -330,6 +330,7 @@ def _open(
     where: str | None = None,
     summarize: bool = False,
     columns=None,
+    bbox=None,
 ) -> dict:
     # `read_source` tests the names itself: here, the fields not asked for are not decoded.
     if columns is not None:
@@ -345,6 +346,7 @@ def _open(
             where,
             summarize,
             columns,
+            bbox,
         )
     except _terrio_errors.TerrioError as e:
         raise source.refusal(e, path) from None
@@ -490,6 +492,7 @@ def read(
     encoding=None,
     where=None,
     summarize=False,
+    bbox=None,
 ):
     """Pyogrio's `raw.read`, for the arguments terrio supports: `(meta, fids, geometry, fields)`.
 
@@ -497,6 +500,9 @@ def read(
 
     `where` keeps the features an OGR SQL expression matches, before `skip_features` and
     `max_features` are applied, as GDAL's attribute filter.
+
+    `bbox` lets the driver leave out features whose bounding box does not meet it, when it finds
+    features by their boxes. The caller still tests the geometries.
 
     Shapefile paging counts live features, unlike pyogrio/GDAL physical-slot fast seeking
     when DBF records have been deleted. Returned FIDs retain physical slot numbers.
@@ -524,6 +530,7 @@ def read(
             encoding=encoding,
             where=where,
             summarize=summarize,
+            bbox=bbox,
         )
 
 
@@ -538,6 +545,7 @@ def read_source(
     encoding: str | None = None,
     where: str | None = None,
     summarize: bool = False,
+    bbox=None,
 ):
     """`read` of an open `_Source`: the layer `layer` designates, or the first.
 
@@ -569,6 +577,7 @@ def read_source(
         where=where,
         summarize=summarize,
         columns=columns,
+        bbox=bbox,
     )
     if layer is None:
         names = source.layer_names() if source.shapefiles is not None else raw["layers"]
