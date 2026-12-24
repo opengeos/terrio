@@ -147,47 +147,57 @@ class ParquetFixedListFallbackTests(unittest.TestCase):
         self.assertEqual(mine["ints"], ("IntegerList", "None", [[1, 2], None]))
         self.assertEqual(ref["fixed_doubles"], ("RealList", "None", None))
         self.assertEqual(mine["fixed_doubles"], ("RealList", "None", None))
+        result = comparison.compare_features(
+            "convert-lists-lists.parquet",
+            {k: repr(v) for k, v in mine.items()},
+            {k: repr(v) for k, v in ref.items()},
+            skipped_values=skipped,
+        )
+        self.assertEqual(result["status"], IDENTICAL)
         self.assertEqual(
-            comparison.compare_features(
-                "convert-lists-lists.parquet",
-                {k: repr(v) for k, v in mine.items()},
-                {k: repr(v) for k, v in ref.items()},
-            )["status"],
-            IDENTICAL,
+            result["detail"],
+            "1 fields: types, subtypes and values; 2 fields: types and subtypes only",
         )
 
     def test_missing_or_retyped_skipped_column_in_output_still_differs(self):
         ref_types = {"ints": ("IntegerList", "None"), "fixed_doubles": ("RealList", "None")}
-        out_types = {"ints": ("IntegerList", "None")}
         arrow_err = RuntimeError("Expected all lists to be of size=2 but index 2 had size=0")
+        variants = {
+            "missing": {"ints": ("IntegerList", "None")},
+            "wrong_type": {"ints": ("IntegerList", "None"), "fixed_doubles": ("String", "None")},
+            "wrong_subtype": {"ints": ("IntegerList", "None"), "fixed_doubles": ("RealList", "Float32")},
+        }
 
-        def fake_read(path, open_options=(), ignored_fields=()):
-            types = ref_types if path == "ref.parquet" else out_types
-            ignored = set(ignored_fields)
-            self.assertTrue(ignored.issubset(types))
-            if "fixed_doubles" in types and "fixed_doubles" not in ignored:
-                raise arrow_err
-            return {"ints": ("IntegerList", "None", [[1, 2]])}
+        for label, out_types in variants.items():
+            with self.subTest(variant=label):
+                def fake_read(path, open_options=(), ignored_fields=(), out_types=out_types):
+                    types = ref_types if path == "ref.parquet" else out_types
+                    ignored = set(ignored_fields)
+                    self.assertTrue(ignored.issubset(types))
+                    if "fixed_doubles" in types and "fixed_doubles" not in ignored:
+                        raise arrow_err
+                    return {"ints": ("IntegerList", "None", [[1, 2]])}
 
-        with (
-            patch.object(comparison, "read_fields", side_effect=fake_read),
-            patch.object(
-                comparison,
-                "read_field_types",
-                side_effect=lambda p: ref_types if p == "ref.parquet" else out_types,
-            ),
-        ):
-            mine, ref, skipped = comparison.read_parquet_list_fields("out.parquet", "ref.parquet")
+                with (
+                    patch.object(comparison, "read_fields", side_effect=fake_read),
+                    patch.object(
+                        comparison,
+                        "read_field_types",
+                        side_effect=lambda p, out_types=out_types: ref_types if p == "ref.parquet" else out_types,
+                    ),
+                ):
+                    mine, ref, skipped = comparison.read_parquet_list_fields("out.parquet", "ref.parquet")
 
-        self.assertEqual(skipped, ["fixed_doubles"])
-        self.assertEqual(
-            comparison.compare_features(
-                "convert-lists-lists.parquet",
-                {k: repr(v) for k, v in mine.items()},
-                {k: repr(v) for k, v in ref.items()},
-            )["status"],
-            DIFFERS,
-        )
+                self.assertEqual(skipped, ["fixed_doubles"])
+                self.assertEqual(
+                    comparison.compare_features(
+                        "convert-lists-lists.parquet",
+                        {k: repr(v) for k, v in mine.items()},
+                        {k: repr(v) for k, v in ref.items()},
+                        skipped_values=skipped,
+                    )["status"],
+                    DIFFERS,
+                )
 
     def test_output_error_propagates_when_reference_is_readable(self):
         with patch.object(

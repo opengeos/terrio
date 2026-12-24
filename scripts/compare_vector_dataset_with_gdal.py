@@ -219,13 +219,14 @@ def read_parquet_list_fields(out, reference):
     return read_fields(out), ref, []
 
 
-def compare_features(name, mine, ref):
+def compare_features(name, mine, ref, skipped_values=()):
     """Compares the fields :func:`read_fields` reads of two datasets.
 
     Args:
         name: The case name.
         mine: What GDAL reads of terrio's output.
         ref: What GDAL reads of the source.
+        skipped_values: Field names whose values were skipped and compared by OGR type/subtype only.
 
     Returns:
         A case dict.
@@ -233,6 +234,14 @@ def compare_features(name, mine, ref):
     diffs = [k for k in ref if mine.get(k) != ref[k]] + [k for k in mine if k not in ref]
     if diffs:
         return {"name": name, "status": DIFFERS, "detail": "; ".join(f"{k}: {mine.get(k)} != {ref.get(k)}" for k in diffs)[:2000]}
+    schema_only = sum(1 for k in skipped_values if k in ref)
+    if schema_only:
+        full = len(ref) - schema_only
+        return {
+            "name": name,
+            "status": IDENTICAL,
+            "detail": f"{full} fields: types, subtypes and values; {schema_only} fields: types and subtypes only",
+        }
     return {"name": name, "status": IDENTICAL, "detail": f"{len(ref)} fields: types, subtypes and values"}
 
 
@@ -838,7 +847,7 @@ def main():
                 "detail": "GDAL's libarrow cannot read nullable FixedSizeList columns (Apache Arrow GH-35692, fixed in 26.0.0)",
             })
             print(f"skipped {skipped[-1]['name']}: {skipped[-1]['detail']}", file=sys.stderr)
-        case(compare_features(f"convert-lists-{parquet_lists.name}", mine, ref))
+        case(compare_features(f"convert-lists-{parquet_lists.name}", mine, ref, skipped_values=skipped_fields))
     else:
         for name in (f"export-schema-lists-{parquet_lists.name}", f"convert-lists-{parquet_lists.name}"):
             skipped.append({"name": name, "detail": "GDAL cannot open Parquet fixture"})
