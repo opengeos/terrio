@@ -568,6 +568,8 @@ pub(crate) fn native_column_of<'a>(
                 }
                 close(&mut offsets, &coords, 0);
             }
+            // Empty Polygon parts are omitted in MultiPolygon so it encodes 0 parts instead of a
+            // 0-ring sub-polygon.
             (Native::MultiPolygon, Geometry::Polygon { exterior, interiors }) => {
                 if !is_empty_poly(exterior, interiors) {
                     polygon(&mut offsets, &mut coords, exterior, interiors, 1);
@@ -1131,9 +1133,9 @@ fn geometries(a: &dyn Array, encoding: Encoding) -> Result<Vec<Option<Geometry>>
 
 /// Incremental decoder that builds a [`Layer`] one Arrow [`RecordBatch`] at a time.
 pub struct LayerDecoder {
+    schema: SchemaRef,
     geometry: Option<GeometryColumn>,
     columns: Vec<gp::Column>,
-    num_columns: usize,
     layer: Layer,
     fid: u64,
     types: Vec<GeometryType>,
@@ -1143,7 +1145,7 @@ impl std::fmt::Debug for LayerDecoder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LayerDecoder")
             .field("name", &self.layer.name)
-            .field("num_columns", &self.num_columns)
+            .field("num_columns", &self.schema.fields().len())
             .field("features_decoded", &self.fid)
             .finish()
     }
@@ -1174,13 +1176,26 @@ impl LayerDecoder {
         for field in crate::drivers::vector::unique_field_defs(definitions) {
             layer.add_field(field);
         }
-        Ok(Self { geometry, columns, num_columns: schema.fields().len(), layer, fid: 0, types: Vec::new() })
+        Ok(Self { schema: Arc::new(schema.clone()), geometry, columns, layer, fid: 0, types: Vec::new() })
     }
 
     /// Decodes `batch` and appends its features to the layer under construction.
     pub fn push_batch(&mut self, batch: &RecordBatch) -> Result<()> {
-        if batch.num_columns() != self.num_columns {
-            return Err(arrow_err(format!("batch has {} columns, expected {}", batch.num_columns(), self.num_columns)));
+        let expected_fields = self.schema.fields();
+        let actual_fields = batch.schema_ref().fields();
+        if actual_fields.len() != expected_fields.len() {
+            return Err(arrow_err(format!("batch has {} columns, expected {}", actual_fields.len(), expected_fields.len())));
+        }
+        for (i, (expected, actual)) in expected_fields.iter().zip(actual_fields.iter()).enumerate() {
+            if expected.name() != actual.name() || expected.data_type() != actual.data_type() {
+                return Err(arrow_err(format!(
+                    "batch column {i} is `{}: {}`, expected `{}: {}`",
+                    actual.name(),
+                    actual.data_type(),
+                    expected.name(),
+                    expected.data_type()
+                )));
+            }
         }
         let geoms = match &self.geometry {
             Some(g) => geometries(batch.column(g.index).as_ref(), g.encoding)?,
@@ -1629,10 +1644,22 @@ mod tests {
         assert_eq!(collected.len(), 1);
         assert_eq!(collected[0].num_rows(), 0);
 
-        // LayerDecoder rejects mismatched column count.
+        // LayerDecoder rejects mismatched column count and mismatched column schema.
+        let dec_schema = layer_arrow_schema(&l, &opts).unwrap();
         let bad_schema = Arc::new(Schema::new(vec![Field::new("only_one", DataType::Int64, true)]));
         let bad_batch = RecordBatch::try_new(bad_schema, vec![Arc::new(Int64Array::from(vec![1]))]).unwrap();
-        let mut dec = LayerDecoder::new(&layer_arrow_schema(&l, &opts).unwrap(), "bad").unwrap();
+        let mut dec = LayerDecoder::new(&dec_schema, "bad").unwrap();
         assert!(dec.push_batch(&bad_batch).is_err());
+
+        let wrong_type_fields: Vec<Field> = dec_schema
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(i, f)| if i == 0 { Field::new(f.name(), DataType::Utf8, true) } else { f.as_ref().clone() })
+            .collect();
+        let wrong_type_schema = Arc::new(Schema::new(wrong_type_fields));
+        let wrong_cols: Vec<ArrayRef> = wrong_type_schema.fields().iter().map(|f| arrow_array::new_empty_array(f.data_type())).collect();
+        let wrong_type_batch = RecordBatch::try_new(wrong_type_schema, wrong_cols).unwrap();
+        assert!(dec.push_batch(&wrong_type_batch).is_err());
     }
 }

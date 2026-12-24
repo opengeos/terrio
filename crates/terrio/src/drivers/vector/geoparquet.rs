@@ -1504,8 +1504,10 @@ pub(super) fn geometry(a: &dyn Array, row: usize, encoding: &str) -> Option<Geom
         "multipoint" => Some(Geometry::MultiPoint(coords(list_item(a, row)?.as_ref()))),
         "polygon" => {
             let rings = list_item(a, row)?;
-            let (exterior, interiors) = polygon(rings.as_ref()).unwrap_or_else(|| (Ring::default(), Vec::new()));
-            Some(Geometry::Polygon { exterior, interiors })
+            match polygon(rings.as_ref())? {
+                Some((exterior, interiors)) => Some(Geometry::Polygon { exterior, interiors }),
+                None => Some(Geometry::Polygon { exterior: Ring::default(), interiors: Vec::new() }),
+            }
         }
         "multilinestring" => {
             let parts = list_item(a, row)?;
@@ -1513,7 +1515,9 @@ pub(super) fn geometry(a: &dyn Array, row: usize, encoding: &str) -> Option<Geom
         }
         "multipolygon" => {
             let parts = list_item(a, row)?;
-            Some(Geometry::MultiPolygon((0..parts.len()).filter_map(|i| polygon(list_item(parts.as_ref(), i)?.as_ref())).collect()))
+            Some(Geometry::MultiPolygon(
+                (0..parts.len()).filter_map(|i| polygon(list_item(parts.as_ref(), i)?.as_ref()).flatten()).collect(),
+            ))
         }
         _ => None,
     }
@@ -1528,11 +1532,22 @@ fn list_item(a: &dyn Array, row: usize) -> Option<ArrayRef> {
     }
 }
 
-fn polygon(rings: &dyn Array) -> Option<(Ring, Vec<Ring>)> {
-    let mut rs = (0..rings.len()).filter_map(|i| list_item(rings, i)).map(|r| crate::vector::open_ring(coords(r.as_ref())));
-    let exterior = rs.next()?;
-    let interiors: Vec<Ring> = rs.collect();
-    (!exterior.0.is_empty() || interiors.iter().any(|r| !r.0.is_empty())).then_some((exterior, interiors))
+/// Decodes polygon rings (`List<ring>`): returns `None` when storage is malformed (non-list
+/// ring items), `Some(None)` for a valid 0-ring or all-empty-ring `POLYGON EMPTY`, and
+/// `Some(Some((exterior, interiors)))` otherwise.
+fn polygon(rings: &dyn Array) -> Option<Option<(Ring, Vec<Ring>)>> {
+    if rings.is_empty() {
+        return Some(None);
+    }
+    let mut decoded = Vec::with_capacity(rings.len());
+    for i in 0..rings.len() {
+        let r = list_item(rings, i)?;
+        decoded.push(crate::vector::open_ring(coords(r.as_ref())));
+    }
+    let mut iter = decoded.into_iter();
+    let exterior = iter.next()?;
+    let interiors: Vec<Ring> = iter.collect();
+    if exterior.0.is_empty() && interiors.iter().all(|r| r.0.is_empty()) { Some(None) } else { Some(Some((exterior, interiors))) }
 }
 
 /// The values of a number array as `f64`, nulls as NaN. GeoArrow coordinates are Float64 and
@@ -4957,5 +4972,9 @@ mod tests {
             assert_eq!(from_batches.features[1].geometry, Some(empty_poly.clone()));
             assert_eq!(from_batches.features[2].geometry, None);
         }
+
+        // Malformed List<Float64> storage in a "polygon" column must return None, not POLYGON EMPTY.
+        let malformed = arrow_array::ListArray::from_iter_primitive::<Float64Type, _, _>(vec![Some(vec![Some(1.0)])]);
+        assert_eq!(geometry(&malformed, 0, "polygon"), None);
     }
 }
