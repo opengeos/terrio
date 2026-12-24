@@ -1532,10 +1532,20 @@ fn list_item(a: &dyn Array, row: usize) -> Option<ArrayRef> {
     }
 }
 
+/// Whether `rings` is a list of GeoArrow coordinate arrays (separated `Struct` or interleaved
+/// `FixedSizeList`), distinguishing valid 0-ring or all-empty-ring polygons from malformed storage.
+fn is_polygon_rings_array(rings: &dyn Array) -> bool {
+    let (DataType::List(item) | DataType::LargeList(item)) = rings.data_type() else { return false };
+    matches!(item.data_type(), DataType::Struct(_) | DataType::FixedSizeList(..))
+}
+
 /// Decodes polygon rings (`List<ring>`): returns `None` when storage is malformed (non-list
-/// ring items), `Some(None)` for a valid 0-ring or all-empty-ring `POLYGON EMPTY`, and
-/// `Some(Some((exterior, interiors)))` otherwise.
+/// ring items or non-coordinate ring elements), `Some(None)` for a valid 0-ring or all-empty-ring
+/// `POLYGON EMPTY`, and `Some(Some((exterior, interiors)))` otherwise.
 fn polygon(rings: &dyn Array) -> Option<Option<(Ring, Vec<Ring>)>> {
+    if !is_polygon_rings_array(rings) {
+        return None;
+    }
     if rings.is_empty() {
         return Some(None);
     }
@@ -1547,7 +1557,7 @@ fn polygon(rings: &dyn Array) -> Option<Option<(Ring, Vec<Ring>)>> {
     let mut iter = decoded.into_iter();
     let exterior = iter.next()?;
     let interiors: Vec<Ring> = iter.collect();
-    if exterior.0.is_empty() && interiors.iter().all(|r| r.0.is_empty()) { Some(None) } else { Some(Some((exterior, interiors))) }
+    if crate::arrow::is_empty_polygon(&exterior, &interiors) { Some(None) } else { Some(Some((exterior, interiors))) }
 }
 
 /// The values of a number array as `f64`, nulls as NaN. GeoArrow coordinates are Float64 and
@@ -4973,8 +4983,52 @@ mod tests {
             assert_eq!(from_batches.features[2].geometry, None);
         }
 
-        // Malformed List<Float64> storage in a "polygon" column must return None, not POLYGON EMPTY.
-        let malformed = arrow_array::ListArray::from_iter_primitive::<Float64Type, _, _>(vec![Some(vec![Some(1.0)])]);
+        // Malformed storage in a "polygon" column (both non-empty and zero-length List<Float64>,
+        // and nested scalar List<List<Float64>>) must return None, not POLYGON EMPTY.
+        let malformed =
+            arrow_array::ListArray::from_iter_primitive::<Float64Type, _, _>(vec![Some(vec![Some(1.0)]), Some(Vec::<Option<f64>>::new())]);
         assert_eq!(geometry(&malformed, 0, "polygon"), None);
+        assert_eq!(geometry(&malformed, 1, "polygon"), None);
+
+        let flat_vals = Arc::new(arrow_array::Float64Array::from(vec![1.0])) as ArrayRef;
+        let flat_field = Arc::new(Field::new("item", DataType::Float64, false));
+        let inner_list = arrow_array::ListArray::new(flat_field, arrow_buffer::OffsetBuffer::from_lengths([1]), flat_vals, None);
+        let malformed_2d = arrow_array::ListArray::new(
+            Arc::new(Field::new("rings", inner_list.data_type().clone(), false)),
+            arrow_buffer::OffsetBuffer::from_lengths([1]),
+            Arc::new(inner_list),
+            None,
+        );
+        assert_eq!(geometry(&malformed_2d, 0, "polygon"), None);
+
+        // MultiPolygon containing an empty polygon part filters out the empty part cleanly.
+        let mut mp_layer = Layer::new("mpolys").with_epsg(4326);
+        let tri = (Ring::new(vec![Coord::xy(0.0, 0.0), Coord::xy(2.0, 0.0), Coord::xy(2.0, 2.0)]), vec![]);
+        mp_layer.push(Feature { fid: 0, geometry: Some(Geometry::MultiPolygon(vec![])), attributes: vec![] });
+        mp_layer.push(Feature {
+            fid: 1,
+            geometry: Some(Geometry::MultiPolygon(vec![(Ring::default(), vec![]), tri.clone()])),
+            attributes: vec![],
+        });
+        let mp_table =
+            layer_to_arrow(&mp_layer, &ArrowWriteOptions { geometry_encoding: GeometryEncoding::GeoArrow, ..Default::default() }).unwrap();
+        let mp_geo = serde_json::json!({
+            "version": "1.1.0",
+            "primary_column": "geometry",
+            "columns": { "geometry": { "encoding": "multipolygon", "geometry_types": ["MultiPolygon"] } }
+        })
+        .to_string();
+        let mp_props = WriterProperties::builder().set_key_value_metadata(Some(vec![KeyValue::new("geo".to_string(), mp_geo)])).build();
+        let mut mp_buf = Vec::new();
+        {
+            let mut writer = ArrowWriter::try_new(&mut mp_buf, mp_table.schema.clone(), Some(mp_props)).unwrap();
+            for b in &mp_table.batches {
+                writer.write(b).unwrap();
+            }
+            writer.close().unwrap();
+        }
+        let mp_parsed = parse(mp_buf, "mpolys").unwrap();
+        assert_eq!(mp_parsed.features[0].geometry, Some(Geometry::MultiPolygon(vec![])));
+        assert_eq!(mp_parsed.features[1].geometry, Some(Geometry::MultiPolygon(vec![tri])));
     }
 }

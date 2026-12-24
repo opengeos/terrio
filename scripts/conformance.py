@@ -3838,7 +3838,10 @@ def _arrow_scalar_inf_case():
             pq.write_table(tbl.replace_schema_metadata({"geo": geo_meta}), pq_path)
             pq_vals = terrio.open_vector(str(pq_path))[0].columns()["val"]
             pq_ds = ogr.Open(str(pq_path))
-            pq_gdal_vals = [None if f.IsFieldNull("val") else f.GetFieldAsDouble("val") for f in pq_ds.GetLayer(0)]
+            try:
+                pq_gdal_vals = [None if f.IsFieldNull("val") else f.GetFieldAsDouble("val") for f in pq_ds.GetLayer(0)]
+            finally:
+                pq_ds = None
 
         ok = got_vals == gdal_vals == exported_vals == pq_vals == pq_gdal_vals
         detail = "" if ok else f"GDAL {gdal.__version__}: arrow={got_vals}, gdal={gdal_vals}, parquet={pq_vals}, gdal_pq={pq_gdal_vals}"
@@ -3857,8 +3860,6 @@ def _arrow_empty_polygon_case():
         import terrio
 
         ogr.UseExceptions()
-        if ogr.GetDriverByName("Parquet") is None:
-            return Case("empty native GeoArrow polygon", "geoarrow.polygon 0-ring empty vs null", NOT_COMPARED, "GDAL Parquet driver is not available")
         poly_wkb = shapely.to_wkb(shapely.from_wkt("POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))"), byte_order=1, flavor="iso")
         empty_wkb = shapely.to_wkb(shapely.from_wkt("POLYGON EMPTY"), byte_order=1, flavor="iso")
         geom_field = pa.field(

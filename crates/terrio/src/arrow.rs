@@ -503,6 +503,11 @@ pub(crate) fn native_column(features: &[Feature], kind: Native, z: bool, m: bool
     native_column_of(features.iter().map(|f| f.geometry.as_ref()), kind, z, m, layout)
 }
 
+/// Whether a polygon's exterior and interior rings all contain zero coordinates.
+pub(crate) fn is_empty_polygon(exterior: &Ring, interiors: &[Ring]) -> bool {
+    exterior.0.is_empty() && interiors.iter().all(|r| r.0.is_empty())
+}
+
 /// Builds a native geometry column from geometries, `None` being a null.
 pub(crate) fn native_column_of<'a>(
     geometries: impl ExactSizeIterator<Item = Option<&'a Geometry>>,
@@ -535,9 +540,8 @@ pub(crate) fn native_column_of<'a>(
             let end = if level + 1 < offsets.len() { offsets[level + 1].len() - 1 } else { coords.len() };
             offsets[level].push(end);
         }
-        let is_empty_poly = |e: &Ring, h: &[Ring]| e.0.is_empty() && h.iter().all(|r| r.0.is_empty());
         let polygon = |offsets: &mut Vec<Vec<usize>>, coords: &mut CoordBuf, e: &Ring, h: &[Ring], level: usize| {
-            if !is_empty_poly(e, h) {
+            if !is_empty_polygon(e, h) {
                 for r in std::iter::once(e).chain(h) {
                     coords.push_ring(r);
                     close(offsets, coords, level + 1);
@@ -571,14 +575,14 @@ pub(crate) fn native_column_of<'a>(
             // Empty Polygon parts are omitted in MultiPolygon so it encodes 0 parts instead of a
             // 0-ring sub-polygon.
             (Native::MultiPolygon, Geometry::Polygon { exterior, interiors }) => {
-                if !is_empty_poly(exterior, interiors) {
+                if !is_empty_polygon(exterior, interiors) {
                     polygon(&mut offsets, &mut coords, exterior, interiors, 1);
                 }
                 close(&mut offsets, &coords, 0);
             }
             (Native::MultiPolygon, Geometry::MultiPolygon(ps)) => {
                 for (e, h) in ps {
-                    if !is_empty_poly(e, h) {
+                    if !is_empty_polygon(e, h) {
                         polygon(&mut offsets, &mut coords, e, h, 1);
                     }
                 }
@@ -625,6 +629,10 @@ pub fn layer_arrow_schema(layer: &Layer, options: &ArrowWriteOptions) -> Result<
 }
 
 /// Streaming iterator that encodes a [`Layer`] into Arrow [`RecordBatch`]es on demand.
+///
+/// Batches are encoded lazily as they are pulled. When [`ArrowEncoder::needs_profile`] is true
+/// (native geometry encodings or date/date-time fields), construction scans `layer.features` once
+/// upfront to determine the schema before yielding the first batch.
 pub struct LayerBatches<L = Arc<Layer>> {
     layer: L,
     encoder: ArrowEncoder,
@@ -673,7 +681,7 @@ impl<L: std::borrow::Borrow<Layer>> LayerBatches<L> {
         if self.offset >= features.len() {
             return Ok(None);
         }
-        let end = (self.offset + self.batch_size).min(features.len());
+        let end = self.offset.saturating_add(self.batch_size).min(features.len());
         let chunk = &features[self.offset..end];
         self.offset = end;
         match self.encoder.encode(chunk) {
@@ -705,6 +713,10 @@ impl<L: std::borrow::Borrow<Layer>> arrow_array::RecordBatchReader for LayerBatc
 }
 
 /// Returns an on-demand streaming batch encoder for `layer`.
+///
+/// Record batches are encoded lazily on each step. When [`ArrowEncoder::needs_profile`] is true
+/// (native geometry encodings or date/date-time fields), `layer.features` is scanned once upfront
+/// to derive the shared schema.
 pub fn layer_to_arrow_batches<L: std::borrow::Borrow<Layer>>(layer: L, options: &ArrowWriteOptions) -> Result<LayerBatches<L>> {
     let encoder = encoder_for(layer.borrow(), options)?;
     Ok(LayerBatches { layer, encoder, batch_size: options.batch_size.max(1), offset: 0, emitted_empty: false, failed: false })
@@ -1075,15 +1087,18 @@ fn native_geometries(a: &dyn Array, kind: Native) -> Result<Vec<Option<Geometry>
                         return Some(Geometry::MultiLineString(parts));
                     }
                     let mut rings = parts.into_iter().map(open_ring);
-                    let Some(exterior) = rings.next() else {
-                        return Some(Geometry::Polygon { exterior: Ring::default(), interiors: Vec::new() });
+                    let polygon = match rings.next() {
+                        Some(exterior) => {
+                            let interiors: Vec<Ring> = rings.collect();
+                            if is_empty_polygon(&exterior, &interiors) {
+                                Geometry::Polygon { exterior: Ring::default(), interiors: Vec::new() }
+                            } else {
+                                Geometry::Polygon { exterior, interiors }
+                            }
+                        }
+                        None => Geometry::Polygon { exterior: Ring::default(), interiors: Vec::new() },
                     };
-                    let interiors: Vec<Ring> = rings.collect();
-                    if exterior.0.is_empty() && interiors.iter().all(|r| r.0.is_empty()) {
-                        Some(Geometry::Polygon { exterior: Ring::default(), interiors: Vec::new() })
-                    } else {
-                        Some(Geometry::Polygon { exterior, interiors })
-                    }
+                    Some(polygon)
                 })
                 .collect()
         }
@@ -1100,7 +1115,7 @@ fn native_geometries(a: &dyn Array, kind: Native) -> Result<Vec<Option<Geometry>
                                 let mut rings = (o2[p]..o2[p + 1]).map(|r| open_ring(c.range(o3[r]..o3[r + 1])));
                                 let exterior = rings.next()?;
                                 let interiors: Vec<Ring> = rings.collect();
-                                (!exterior.0.is_empty() || interiors.iter().any(|r| !r.0.is_empty())).then_some((exterior, interiors))
+                                (!is_empty_polygon(&exterior, &interiors)).then_some((exterior, interiors))
                             })
                             .collect();
                         Geometry::MultiPolygon(polygons)
@@ -1180,6 +1195,9 @@ impl LayerDecoder {
     }
 
     /// Decodes `batch` and appends its features to the layer under construction.
+    ///
+    /// Returns an error if `batch`'s column count, column names, or column data types do not match
+    /// the schema passed to [`LayerDecoder::new`].
     pub fn push_batch(&mut self, batch: &RecordBatch) -> Result<()> {
         let expected_fields = self.schema.fields();
         let actual_fields = batch.schema_ref().fields();
@@ -1240,6 +1258,8 @@ impl LayerDecoder {
 
 /// Converts a stream or iterator of Arrow record batches to a layer named `name` incrementally.
 /// The features get the row numbers as ids.
+///
+/// Each yielded batch must match `schema`'s column count, column names, and column data types.
 pub fn layer_from_arrow_batches<I, E>(schema: &Schema, batches: I, name: &str) -> Result<Layer>
 where
     I: IntoIterator<Item = std::result::Result<RecordBatch, E>>,
@@ -1255,6 +1275,8 @@ where
 
 /// Converts Arrow record batches to a layer named `name`. The features get the row numbers as
 /// ids.
+///
+/// Every batch must match `schema`'s column count, column names, and column data types.
 pub fn layer_from_arrow(schema: &Schema, batches: &[RecordBatch], name: &str) -> Result<Layer> {
     let mut decoder = LayerDecoder::new(schema, name)?;
     for batch in batches {
