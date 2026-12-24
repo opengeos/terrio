@@ -229,7 +229,7 @@ impl Fit {
             fit.kind = Some(if vertical {
                 def::vertical_code(wkt) == Some(code)
             } else {
-                epsg::vertical(code).is_none() && Def::new(&SpatialRef { epsg: Some(code), ..Default::default() }).is_err()
+                epsg::vertical(code).is_none() && Def::shared(&SpatialRef { epsg: Some(code), ..Default::default() }).is_err()
             });
             return fit;
         }
@@ -240,7 +240,7 @@ impl Fit {
         // A code terrio cannot build (EPSG:1, or one only wbprojection's registry has, without
         // that feature): kept only when the content cannot be read either, as there is nothing to
         // compare.
-        let Ok(theirs) = Def::new(&SpatialRef { epsg: Some(code), ..Default::default() }) else {
+        let Ok(theirs) = Def::shared(&SpatialRef { epsg: Some(code), ..Default::default() }) else {
             fit.kind = Some(own.is_none());
             return fit;
         };
@@ -281,7 +281,7 @@ impl Fit {
     /// NTF (Paris) on another meridian through NTF (Paris) and "NTF to WGS 84 (1)". `None` for a
     /// WKT this does not compare (on the code's meridian, or not a geographic code).
     pub(crate) fn declared_but_meridian(wkt: &str, code: u32) -> Option<Self> {
-        let (Some(mut own), Ok(theirs)) = (Def::wkt_conversion(wkt), Def::new(&SpatialRef { epsg: Some(code), ..Default::default() }))
+        let (Some(mut own), Ok(theirs)) = (Def::wkt_conversion(wkt), Def::shared(&SpatialRef { epsg: Some(code), ..Default::default() }))
         else {
             return None;
         };
@@ -337,8 +337,9 @@ impl Fit {
             fit.content = Some(same_ellipsoid && (m == r || m == format!("{r}spherical") || (r == "equirectangular" && id == Some(1029))));
             return fit;
         };
-        fit.content =
-            Some(Def::new(&SpatialRef { esri: Some(code), ..Default::default() }).is_ok_and(|r| own.same_conversion(&r) && same_ellipsoid));
+        fit.content = Some(
+            Def::shared(&SpatialRef { esri: Some(code), ..Default::default() }).is_ok_and(|r| own.same_conversion(&r) && same_ellipsoid),
+        );
         fit
     }
 }
@@ -443,7 +444,7 @@ pub(crate) fn identify_by_shared_name(geogcs: &str) -> Option<u32> {
     }
     // The same conversion on the same ellipsoid.
     let own = Def::wkt_conversion(geogcs)?;
-    let theirs = Def::new(&SpatialRef { epsg: Some(code), ..Default::default() }).ok()?;
+    let theirs = Def::shared(&SpatialRef { epsg: Some(code), ..Default::default() }).ok()?;
     same_content(&own, &theirs).then_some(code)
 }
 

@@ -573,7 +573,7 @@ impl SpatialRef {
             // for a code on WGS 84 itself (EPSG:3857's own WKT gives its datum as a null grid).
             // A declared code terrio does not know converts as nothing, and is dropped.
             let fits = |code: SpatialRef| {
-                Def::new(&code).is_ok_and(|r| {
+                Def::shared(&code).is_ok_and(|r| {
                     let unshifted = own.ops().is_empty() && own.datum_code().is_none() && r.is_wgs84();
                     let ellipsoid = same_ellipsoid(&own.ell, &r.ell);
                     // On the code's datum by its transformations, not by a shift of its own
@@ -652,7 +652,7 @@ impl SpatialRef {
             (None, Some(wkt)) => Def::from_wkt(wkt).ok()?,
             (None, None) => return epsg::esri(code).map(|_| code),
         };
-        let registered = Def::new(&SpatialRef { esri: Some(code), ..Default::default() }).ok()?;
+        let registered = Def::shared(&SpatialRef { esri: Some(code), ..Default::default() }).ok()?;
         (same_content(&own, &registered) && own.same_datum(&registered)).then_some(code)
     }
 
@@ -671,7 +671,7 @@ impl SpatialRef {
         let h = Self::from_epsg(horizontal)?;
         if epsg::vertical(horizontal).is_some()
             || epsg::compound(horizontal).is_some()
-            || Def::new(&h).is_ok_and(|d| d.is_geocentric() || d.has_height())
+            || Def::shared(&h).is_ok_and(|d| d.is_geocentric() || d.has_height())
         {
             return Err(Error::Crs(format!("EPSG:{horizontal} is not a two-dimensional horizontal CRS")));
         }
@@ -2032,7 +2032,7 @@ fn inverse(steps: &[String]) -> String {
 /// Whether a registry CRS has a definition's conversion on its ellipsoid.
 fn same_registered(own: &Def, code: u32) -> bool {
     let registered = SpatialRef { epsg: Some(code), ..Default::default() };
-    Def::new(&registered).is_ok_and(|d| same_content(own, &d))
+    Def::shared(&registered).is_ok_and(|d| same_content(own, &d))
 }
 
 /// How [`identify_epsg`] ranks the CRSs that match a WKT: the one named as the WKT's CRS
@@ -2486,10 +2486,10 @@ pub struct Transformer {
     /// The CRSs and options it was built from, for [`inverse`](Self::inverse).
     src_ref: SpatialRef,
     dst_ref: SpatialRef,
-    src: Def,
-    dst: Def,
-    cartesian_src: Option<Def>,
-    cartesian_dst: Option<Def>,
+    src: std::sync::Arc<Def>,
+    dst: std::sync::Arc<Def>,
+    cartesian_src: Option<std::sync::Arc<Def>>,
+    cartesian_dst: Option<std::sync::Arc<Def>>,
     identity: bool,
     matching_geographic_coordinates: bool,
     route: route::Route,
@@ -2800,8 +2800,8 @@ impl Transformer {
     pub fn with_reverse_degree_division(mut self) -> Self {
         if !self.web_mercator_to_wgs84 && !self.wgs84_to_web_mercator {
             // Both endpoints change together, so their cached coordinate match still applies.
-            self.src.inverted_degrees = true;
-            self.dst.inverted_degrees = true;
+            std::sync::Arc::make_mut(&mut self.src).inverted_degrees = true;
+            std::sync::Arc::make_mut(&mut self.dst).inverted_degrees = true;
         }
         self
     }
@@ -2819,7 +2819,7 @@ impl Transformer {
     /// epoch when both are dynamic and both epochs are given.
     pub fn with_options(src: &SpatialRef, dst: &SpatialRef, opts: &TransformOptions) -> Result<Self> {
         opts.validate()?;
-        let (mut s, mut d) = (Def::new(src)?, Def::new(dst)?);
+        let (mut s, mut d) = (Def::shared(src)?, Def::shared(dst)?);
         if let Some(why) = s.no_pipeline.as_ref().or(d.no_pipeline.as_ref()) {
             return Err(Error::Crs(why.to_string()));
         }
@@ -2827,34 +2827,34 @@ impl Transformer {
         // Why a `BOUNDCRS`'s transformation is not applied, for the warning (#1012 item 12).
         let unapplied: Vec<String> = [s.unapplied(), d.unapplied()].into_iter().flatten().map(str::to_string).collect();
         if opts.promote_to_3d {
-            s.promote_to_3d();
-            d.promote_to_3d();
+            std::sync::Arc::make_mut(&mut s).promote_to_3d();
+            std::sync::Arc::make_mut(&mut d).promote_to_3d();
         }
         let cartesian_src = s.is_geocentric().then(|| s.clone());
         let cartesian_dst = d.is_geocentric().then(|| d.clone());
         let (src_3d, dst_3d, src_heights, dst_heights) = (s.geodetic_3d(), d.geodetic_3d(), s.has_height(), d.has_height());
         if cartesian_src.is_some() {
-            s = s.geographic_endpoint();
+            s = std::sync::Arc::new(s.geographic_endpoint());
         }
         if cartesian_dst.is_some() {
-            d = d.geographic_endpoint();
+            d = std::sync::Arc::new(d.geographic_endpoint());
         }
         // PROJ's transformations for each side, which may differ by direction (#1012 item 70).
-        s.facing(false, dst_heights);
-        d.facing(true, src_heights);
+        Def::facing_shared(&mut s, false, dst_heights);
+        Def::facing_shared(&mut d, true, src_heights);
         // From or into a CRS without heights (WGS 84 (2D)), PROJ keeps the height through the
         // datum shift (#1012 item 8).
         if src_3d && !dst_heights {
-            s.beside_2d(cartesian_src.is_some());
+            std::sync::Arc::make_mut(&mut s).beside_2d(cartesian_src.is_some());
         }
         if dst_3d && !src_heights {
-            d.beside_2d(cartesian_dst.is_some());
+            std::sync::Arc::make_mut(&mut d).beside_2d(cartesian_dst.is_some());
         }
         if cartesian_src.is_some() && !dst_heights {
-            d.beside_geocentric();
+            std::sync::Arc::make_mut(&mut d).beside_geocentric();
         }
         if cartesian_dst.is_some() && !src_heights {
-            s.beside_geocentric();
+            std::sync::Arc::make_mut(&mut s).beside_geocentric();
         }
         let time = match (s.is_dynamic(), d.is_dynamic(), opts.source_coordinate_epoch, opts.target_coordinate_epoch) {
             (true, false, Some(e), _) => Some(e),
@@ -3715,7 +3715,7 @@ impl Transformer {
         // Through PROJ's ballpark vertical transformation: the horizontal transformation PROJ
         // picks among those of unknown accuracy, and the height kept.
         if self.ballpark_heights {
-            for def in [&self.src, &self.dst] {
+            for def in [self.src.as_ref(), self.dst.as_ref()] {
                 if let Some(v) = def.vertical() {
                     self.check_vertical_policy(!v.models.is_empty())?;
                 }
@@ -3995,7 +3995,7 @@ impl Transformer {
                 }
                 tracker
             });
-            if tracker.spans_full_longitude(self.cartesian_src.is_none().then_some(&self.src), b) {
+            if tracker.spans_full_longitude(self.cartesian_src.is_none().then_some(self.src.as_ref()), b) {
                 let mut bounds = (x0, y0, x1, y1);
                 self.dst.expand_longitude_bounds(&mut bounds, half);
                 (x0, y0, x1, y1) = bounds;
@@ -5299,5 +5299,22 @@ mod gdal_proj4_tests {
         assert_eq!(crate::vertical_unit_and_direction(unitless), Some((1.0, false)));
         let factorless_unit = r#"VERT_CS["bare",VERT_DATUM["d",2005],UNIT["metre"],AXIS["Gravity-related height",UP]]"#;
         assert_eq!(crate::vertical_unit_and_direction(factorless_unit), Some((1.0, false)));
+    }
+
+    #[test]
+    fn transformer_reuses_shared_definitions_until_mutated() {
+        let src = crate::SpatialRef::from_epsg(4326).unwrap();
+        let dst = crate::SpatialRef::from_epsg(3857).unwrap();
+        assert!((0..100).any(|_| {
+            let epoch = crate::grid::epoch();
+            let t = crate::Transformer::new(&src, &dst).unwrap();
+            std::sync::Arc::ptr_eq(&t.src, &crate::Def::shared(&src).unwrap())
+                && std::sync::Arc::ptr_eq(&t.dst, &crate::Def::shared(&dst).unwrap())
+                && epoch == crate::grid::epoch()
+        }));
+
+        let t_rev = crate::Transformer::new(&src, &crate::SpatialRef::from_epsg(27700).unwrap()).unwrap().with_reverse_degree_division();
+        assert!(t_rev.src.inverted_degrees);
+        assert!(!crate::Def::shared(&src).unwrap().inverted_degrees);
     }
 }

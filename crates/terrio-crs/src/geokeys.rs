@@ -1435,7 +1435,7 @@ fn user_defined_keys_with_proj(crs: &SpatialRef, name: &str, cached_wkt_proj: Op
     if let Some(p) = wkt_proj {
         // The geographic CRS it is placed on, not one its name alone identifies on a datum no CRS
         // is on (ESRI's GCS_Greenland_1996, placed by a ballpark rather than as GR96).
-        let geog = crate::def::Def::new(crs).ok().and_then(|d| d.geog());
+        let geog = crate::def::Def::shared(crs).ok().and_then(|d| d.geog());
         return keys_for_proj(p, name, geog, meta.as_ref());
     }
     wbprojection_keys(crs, name, meta.as_ref())
