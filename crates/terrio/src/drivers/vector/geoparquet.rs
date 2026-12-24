@@ -5174,4 +5174,26 @@ mod tests {
         assert_eq!(mp_parsed.features[0].geometry, Some(Geometry::MultiPolygon(vec![])));
         assert_eq!(mp_parsed.features[1].geometry, Some(Geometry::MultiPolygon(vec![tri])));
     }
+
+    /// The raw footer key-value list carries a single `ARROW:schema` entry whose metadata holds
+    /// the same `geo` value as the footer (or none under `USE_PARQUET_GEO_TYPES=ONLY`).
+    #[test]
+    fn footer_arrow_schema_is_unique_and_carries_geo_metadata() {
+        let mut l = Layer::new("t").with_epsg(3857);
+        l.add_field(FieldDef::new("n", FieldType::Integer));
+        l.push(Feature { fid: 1, geometry: Some(Geometry::point(1.0, 2.0)), attributes: vec![FieldValue::Integer(1)] });
+        for (mode, expect_geo) in [("NO", true), ("YES", true), ("ONLY", false)] {
+            let mut options = ParquetOptions::default();
+            options.set("USE_PARQUET_GEO_TYPES", mode).unwrap();
+            let bytes = to_bytes_with(&l, &options).unwrap();
+            let builder = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes)).unwrap();
+            let kv = builder.metadata().file_metadata().key_value_metadata().unwrap();
+            assert_eq!(kv.iter().filter(|k| k.key == "ARROW:schema").count(), 1, "mode={mode}");
+            let footer_geo: Vec<_> = kv.iter().filter(|k| k.key == "geo").collect();
+            assert_eq!(footer_geo.len(), usize::from(expect_geo), "mode={mode}");
+            let schema_geo = builder.schema().metadata().get("geo").map(String::as_str);
+            let expected = footer_geo.first().and_then(|k| k.value.as_deref());
+            assert_eq!(schema_geo, expected, "mode={mode}");
+        }
+    }
 }

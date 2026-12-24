@@ -99,7 +99,7 @@ def test_pyarrow_keeps_the_geo_metadata_of_files_written(tmp_path, options, crs)
     for path in (out, again):
         footer = pq.read_metadata(path).metadata
         table = pq.read_table(path)
-        assert sorted(footer).count(b"ARROW:schema") == 1
+        assert b"ARROW:schema" in footer
         assert (b"geo" in footer) == (options.get("USE_PARQUET_GEO_TYPES") != "ONLY")
         assert (table.schema.metadata or {}).get(b"geo") == footer.get(b"geo")
         if b"geo" in footer:
