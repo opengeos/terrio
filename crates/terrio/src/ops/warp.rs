@@ -3476,11 +3476,12 @@ pub fn with_file_gcps<'a>(o: &'a WarpOptions, path: &str, ds: &RasterDataset) ->
         || o.homography.is_some()
         || o.src_transform.is_some()
         || ds.affine.is_some()
-        || ds.geo_transform() != default_gt
+        || ds.geotransform_present == Some(true)
+        || (ds.geotransform_present.is_none() && ds.geo_transform() != default_gt)
     {
         return Ok(std::borrow::Cow::Borrowed(o));
     }
-    let gcps = crate::read_gcps(path)?;
+    let gcps = if !ds.gcps.is_empty() { ds.gcps.clone() } else { crate::read_gcps(path)? };
     if gcps.is_empty() {
         if let Some(rpc) = super::rpc::read_rpc(path)? {
             return Ok(std::borrow::Cow::Owned(WarpOptions { rpc: Some(rpc), ..o.clone() }));

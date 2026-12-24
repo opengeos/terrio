@@ -779,6 +779,17 @@ fn resolve_location(loc: &Location) -> Result<LocalPath> {
 }
 
 impl Location {
+    /// Whether this location reads over HTTP/S3 rather than the local filesystem.
+    #[cfg(remote)]
+    pub(crate) fn is_remote(&self) -> bool {
+        match self {
+            Location::Url(_) | Location::S3 { .. } => true,
+            Location::Local(_) => false,
+            Location::Zip { archive, .. } => archive.is_remote(),
+            Location::Subfile { source, .. } => source.is_remote(),
+        }
+    }
+
     /// How a refusal names a remote location: its URL without the query (which may hold a
     /// signature) and without the marker of an `az://` blob's token requests, or `s3://bucket/key`.
     #[cfg(remote)]

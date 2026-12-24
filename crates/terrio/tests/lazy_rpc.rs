@@ -58,3 +58,41 @@ fn rpc_sidecars_are_read_for_local_files() {
     // A file in memory has no sidecars.
     assert_eq!(LazyRaster::from_tiff_bytes(std::fs::read(&path).unwrap()).unwrap().unwrap().rpc().unwrap(), None);
 }
+
+#[test]
+fn explicit_unit_geotransform_takes_precedence_over_rpc_sidecar() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = RasterConfig {
+        cols: 4,
+        rows: 3,
+        bands: 1,
+        x_min: 0.0,
+        y_min: 0.0,
+        cell_size: 1.0,
+        data_type: DataType::U8,
+        crs: terrio::crs::SpatialRef::parse("EPSG:3857").unwrap().to_crs_info(),
+        ..Default::default()
+    };
+    let r = terrio::Raster::from_data_native(cfg, RasterData::U8(vec![0; 12])).unwrap();
+    let path = dir.path().join("unit_gt.tif").to_string_lossy().into_owned();
+    terrio::write_raster_dataset(&RasterDataset::new(r, false), &path, &RasterWriteOptions::default()).unwrap();
+
+    let mut txt = String::from("LINE_OFF: 50\nSAMP_OFF: 60\nLAT_OFF: 45\nLONG_OFF: 10\nHEIGHT_OFF: 100\n");
+    txt.push_str("LINE_SCALE: 50\nSAMP_SCALE: 60\nLAT_SCALE: 0.1\nLONG_SCALE: 0.2\nHEIGHT_SCALE: 500\n");
+    for (name, one) in [("LINE_NUM_COEFF", 3), ("LINE_DEN_COEFF", 1), ("SAMP_NUM_COEFF", 2), ("SAMP_DEN_COEFF", 1)] {
+        for i in 1..=20 {
+            txt.push_str(&format!("{name}_{i}: {}\n", u8::from(i == one)));
+        }
+    }
+    std::fs::write(dir.path().join("unit_gt_rpc.txt"), txt).unwrap();
+
+    let mut header = terrio::open_raster_lazy(&path).unwrap().header();
+    assert_eq!(header.geotransform_present, Some(true));
+    assert_eq!(header.geo_transform(), [0.0, 1.0, 0.0, 3.0, 0.0, -1.0]);
+    let o = terrio::ops::warp::WarpOptions::default();
+    assert!(terrio::ops::warp::with_file_gcps(&o, &path, &header).unwrap().rpc.is_none());
+
+    // When no geotransform is present, `with_file_gcps` still falls back to the sidecar RPC.
+    header.geotransform_present = Some(false);
+    assert!(terrio::ops::warp::with_file_gcps(&o, &path, &header).unwrap().rpc.is_some());
+}

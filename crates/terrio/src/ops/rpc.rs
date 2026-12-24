@@ -1068,6 +1068,10 @@ impl RpcTransformer {
 /// # Errors
 /// When the file cannot be resolved (a remote file that cannot be fetched).
 pub fn read_rpc(path: &str) -> Result<Option<Rpc>> {
+    #[cfg(remote)]
+    if crate::vfs::Location::parse(path).is_remote() {
+        return crate::LazyRaster::open_tiff(path)?.map(|r| r.rpc()).transpose().map(Option::flatten);
+    }
     let local = crate::vfs::resolve(path)?;
     crate::geotiff::check_tiff_allowed(local.path(), path)?;
     if let Some(tag) = crate::geotiff::read_geo_tags(local.path()).and_then(|t| t.rpc) {
