@@ -1,6 +1,10 @@
 //! `LazyRaster::rpc`: the RPCs of a GeoTIFF from its tag (by path, in memory or sparse) or from a
 //! `_RPC.TXT` sidecar, as `ops::rpc::read_rpc` reads them by path.
 
+#[cfg(all(not(target_family = "wasm"), feature = "remote"))]
+#[path = "common/serve.rs"]
+mod serve;
+
 use terrio::raster::RasterData;
 use terrio::sparse::{SparseFile, read_with};
 use terrio::{DataType, LazyRaster, RasterConfig, RasterDataset, RasterWriteOptions};
@@ -95,4 +99,116 @@ fn explicit_unit_geotransform_takes_precedence_over_rpc_sidecar() {
     // When no geotransform is present, `with_file_gcps` still falls back to the sidecar RPC.
     header.geotransform_present = Some(false);
     assert!(terrio::ops::warp::with_file_gcps(&o, &path, &header).unwrap().rpc.is_some());
+}
+
+#[cfg(all(not(target_family = "wasm"), feature = "remote"))]
+mod remote_tests {
+    use super::serve;
+    use std::io::Write;
+    use std::sync::atomic::Ordering;
+    use terrio::raster::RasterData;
+    use terrio::{DataType, Gcp, LazyRaster, RasterConfig, RasterDataset, RasterWriteOptions};
+
+    #[test]
+    fn remote_read_gcps_and_rpc_handle_unsupported_sample_type_by_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = RasterConfig { cols: 4, rows: 3, bands: 1, data_type: DataType::I16, ..Default::default() };
+        let r = terrio::Raster::from_data_native(cfg, RasterData::I16(vec![0; 12])).unwrap();
+        let tif = dir.path().join("unsupported_sample.tif");
+        let options = RasterWriteOptions {
+            gcps: vec![Gcp { id: "1".into(), info: String::new(), pixel: 0.5, line: 0.5, x: 10.0, y: 45.0, z: 0.0 }],
+            rpc: super::coefficients(),
+            ..Default::default()
+        };
+        terrio::write_raster_dataset(&RasterDataset::new(r, false), tif.to_str().unwrap(), &options).unwrap();
+
+        // Patch BitsPerSample (tag 258) from 16 to 24 (with SampleFormat=2), which LazyRaster::open_tiff rejects.
+        let mut bytes = std::fs::read(&tif).unwrap();
+        let ifd_off = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        let count = u16::from_le_bytes(bytes[ifd_off..ifd_off + 2].try_into().unwrap()) as usize;
+        let mut patched = false;
+        for i in 0..count {
+            let entry = ifd_off + 2 + i * 12;
+            if u16::from_le_bytes(bytes[entry..entry + 2].try_into().unwrap()) == 258 {
+                bytes[entry + 8..entry + 10].copy_from_slice(&24u16.to_le_bytes());
+                patched = true;
+                break;
+            }
+        }
+        assert!(patched, "BitsPerSample tag 258 not found");
+        // Pad the file well past the HTTP range block size so partial reads are strictly smaller than file_len.
+        bytes.resize(bytes.len() + 256 * 1024, 0);
+        let file_len = bytes.len() as u64;
+        std::fs::write(&tif, &bytes).unwrap();
+
+        let (base, _requests, sent) = serve::serve(dir.path().to_path_buf());
+        let url = format!("{base}/unsupported_sample.tif");
+        assert!(matches!(terrio::open_raster_lazy(&url), Err(terrio::Error::Unsupported(_))));
+
+        sent.store(0, Ordering::SeqCst);
+        let gcps = terrio::read_gcps(&url).unwrap();
+        assert_eq!(gcps.len(), 1);
+        assert_eq!((gcps[0].x, gcps[0].y), (10.0, 45.0));
+
+        let rpc = terrio::ops::rpc::read_rpc(&url).unwrap().unwrap();
+        assert_eq!((rpc.line_off, rpc.long_scale, rpc.line_num_coeff[2]), (50.0, 0.2, 1.0));
+        assert!(sent.load(Ordering::SeqCst) < file_len);
+    }
+
+    #[test]
+    fn remote_zip_rpc_sidecars_work_for_stored_and_sozip_members() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = RasterConfig { cols: 128, rows: 128, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let pixels: Vec<u8> = (0..(128 * 128)).map(|i| ((i * 37) % 251) as u8).collect();
+        let r = terrio::Raster::from_data_native(cfg, RasterData::U8(pixels)).unwrap();
+        let tif = dir.path().join("img.tif");
+        terrio::write_raster_dataset(&RasterDataset::new(r, false), tif.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+        assert_eq!(LazyRaster::open_tiff(tif.to_str().unwrap()).unwrap().unwrap().rpc().unwrap(), None);
+
+        let coeff_list = |one: usize| -> String { (1..=20).map(|i| if i == one { "1" } else { "0" }).collect::<Vec<_>>().join(", ") };
+        let rpb = format!(
+            "lineOffset = 50;\nsampOffset = 60;\nlatOffset = 45;\nlongOffset = 10;\nheightOffset = 100;\n\
+             lineScale = 50;\nsampScale = 60;\nlatScale = 0.1;\nlongScale = 0.2;\nheightScale = 500;\n\
+             lineNumCoef = ({});\nlineDenCoef = ({});\nsampNumCoef = ({});\nsampDenCoef = ({});\n",
+            coeff_list(3),
+            coeff_list(1),
+            coeff_list(2),
+            coeff_list(1),
+        );
+        let rpc_file = dir.path().join("img.RPB");
+        std::fs::write(&rpc_file, &rpb).unwrap();
+        let want = terrio::ops::rpc::read_rpc(tif.to_str().unwrap()).unwrap().unwrap();
+
+        let stored_zip = dir.path().join("stored.zip");
+        {
+            let mut zw = zip::ZipWriter::new(std::fs::File::create(&stored_zip).unwrap());
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("img.tif", opts).unwrap();
+            zw.write_all(&std::fs::read(&tif).unwrap()).unwrap();
+            zw.start_file("img.RPB", opts).unwrap();
+            zw.write_all(rpb.as_bytes()).unwrap();
+            zw.finish().unwrap();
+        }
+
+        let sozip_zip = dir.path().join("sozip.zip");
+        let sozip_opts = terrio::vsi::sozip::SozipOptions {
+            enable: terrio::vsi::sozip::EnableSozip::Yes,
+            chunk_size: 4096,
+            junk_paths: true,
+            ..Default::default()
+        };
+        terrio::vsi::sozip::create(&[tif.to_str().unwrap(), rpc_file.to_str().unwrap()], sozip_zip.to_str().unwrap(), &sozip_opts).unwrap();
+        assert!(
+            terrio::vsi::sozip::list(sozip_zip.to_str().unwrap())
+                .unwrap()
+                .iter()
+                .any(|m| m.name == "img.tif" && m.sozip_chunk_size == Some(4096))
+        );
+
+        let (base, _requests, _sent) = serve::serve(dir.path().to_path_buf());
+        let stored_url = format!("/vsizip/{{{base}/stored.zip}}/img.tif");
+        let sozip_url = format!("/vsizip/{{{base}/sozip.zip}}/img.tif");
+        assert_eq!(terrio::ops::rpc::read_rpc(&stored_url).unwrap().as_ref(), Some(&want));
+        assert_eq!(terrio::ops::rpc::read_rpc(&sozip_url).unwrap().as_ref(), Some(&want));
+    }
 }

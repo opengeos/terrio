@@ -2638,8 +2638,8 @@ pub struct BandMetadata {
 /// rasters georeferenced by a geotransform, and for other formats.
 pub fn read_gcps(path: &str) -> Result<Vec<Gcp>> {
     #[cfg(remote)]
-    if vfs::Location::parse(path).is_remote() {
-        return Ok(crate::LazyRaster::open_tiff(path)?.map(|r| r.gcps().to_vec()).unwrap_or_default());
+    if let Some(remote) = crate::geotiff::read_remote_geo_tags(path)? {
+        return Ok(remote.tags.map(|t| t.gcps).unwrap_or_default());
     }
     let local = vfs::resolve(path)?;
     crate::geotiff::check_tiff_allowed(local.path(), path)?;

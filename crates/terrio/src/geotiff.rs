@@ -253,6 +253,68 @@ pub(crate) fn check_tiff_allowed(path: &std::path::Path, shown: &str) -> crate::
     Ok(())
 }
 
+/// Result of reading TIFF georeferencing tags over range requests for a remote location.
+#[cfg(remote)]
+pub(crate) struct RemoteGeoTags {
+    pub tags: Option<GeoTags>,
+    pub in_zip: bool,
+}
+
+/// Reads the georeferencing tags of a remote HTTP/S3 TIFF, `/vsisubfile/` slice, or
+/// seekable remote `/vsizip/` member via range requests without downloading the whole file or
+/// decoding pixel sample formats. Returns `Ok(None)` for local paths or non-seekable archive
+/// members so callers fall back to [`crate::vfs::resolve`].
+#[cfg(remote)]
+pub(crate) fn read_remote_geo_tags(path: &str) -> crate::Result<Option<RemoteGeoTags>> {
+    trait ReadSeek: Read + Seek {}
+    impl<T: Read + Seek> ReadSeek for T {}
+
+    let loc = crate::vfs::Location::parse(path);
+    let (mut reader, in_zip): (Box<dyn ReadSeek>, bool) = match &loc {
+        crate::vfs::Location::Url(_) | crate::vfs::Location::S3 { .. } => {
+            let remote = loc.remote().ok_or_else(|| crate::Error::InvalidArgument(format!("'{path}' is not remote")))?;
+            (Box::new(crate::http::RangeReader::open(&remote)?), false)
+        }
+        #[cfg(not(target_family = "wasm"))]
+        crate::vfs::Location::Zip { archive, inner: Some(inner) } if archive.is_remote() => {
+            let Some(member) = crate::vsi::sozip::open_member(archive, inner.trim_start_matches('/'))? else {
+                return Ok(None);
+            };
+            (Box::new(member), true)
+        }
+        #[cfg(not(target_family = "wasm"))]
+        crate::vfs::Location::Subfile { .. } => {
+            let (base, offset, length) = loc.flatten_subfile()?;
+            match base {
+                crate::vfs::Location::Url(_) | crate::vfs::Location::S3 { .. } => {
+                    let remote = base.remote().ok_or_else(|| crate::Error::InvalidArgument(format!("'{path}' is not remote")))?;
+                    (
+                        Box::new(crate::http::RangeReader::open_subfile(&remote, offset, length, crate::http::HttpOptions::from_env())?),
+                        false,
+                    )
+                }
+                _ => return Ok(None),
+            }
+        }
+        _ => return Ok(None),
+    };
+    let mut head = [0u8; 4];
+    let mut n = 0;
+    while n < head.len() {
+        match reader.read(&mut head[n..])? {
+            0 => break,
+            k => n += k,
+        }
+    }
+    if crate::formats::sniff(&head[..n]) == Some("GTIFF") {
+        crate::formats::check_driver_allowed("GTiff", path, crate::formats::Kind::Raster)?;
+    } else {
+        return Ok(Some(RemoteGeoTags { tags: None, in_zip }));
+    }
+    reader.seek(SeekFrom::Start(0))?;
+    Ok(Some(RemoteGeoTags { tags: read_geo_tags_from(reader), in_zip }))
+}
+
 /// Reads the georeferencing tags of a TIFF stream's first image, and finds the palette images
 /// among its readable images. Returns `None` when the stream is not a TIFF or its first image
 /// cannot be read. Later directory failures retain the collected metadata; use

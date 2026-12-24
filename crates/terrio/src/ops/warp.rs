@@ -3477,7 +3477,7 @@ pub fn with_file_gcps<'a>(o: &'a WarpOptions, path: &str, ds: &RasterDataset) ->
         || o.src_transform.is_some()
         || ds.affine.is_some()
         || ds.geotransform_present == Some(true)
-        || (ds.geotransform_present.is_none() && ds.geo_transform() != default_gt)
+        || ds.geo_transform() != default_gt
     {
         return Ok(std::borrow::Cow::Borrowed(o));
     }
