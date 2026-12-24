@@ -769,6 +769,141 @@ pub(crate) fn burn_geometries<'a>(
     raw
 }
 
+/// The pixels [`rasterize`] would burn for `geometry` alone, with any value, on a north-up
+/// `geo_transform` grid of `cols` by `rows` pixels: as horizontal runs `(row, first, last)`,
+/// sorted by row and first column, with overlapping and adjacent runs of a row merged. Without
+/// the dense mask a burn writes, a geometry costs memory for its runs only. Grids wider or taller
+/// than `i32::MAX` pixels are refused.
+pub(crate) fn burned_runs(
+    geometry: &Geometry,
+    geo_transform: [f64; 6],
+    (cols, rows): (usize, usize),
+    all_touched: bool,
+) -> Result<Vec<(u32, u32, u32)>> {
+    // Scanlines address pixels as i32.
+    if cols > i32::MAX as usize || rows > i32::MAX as usize {
+        return Err(Error::InvalidArgument("the output grid dimensions exceed i32::MAX".into()));
+    }
+    let [g0, g1, _, g3, _, g5] = geo_transform;
+    let inv = [-g0 / g1, 1.0 / g1, -g3 / g5, 1.0 / g5];
+    let mut shapes = Vec::new();
+    prepare_shape(geometry, MergeAlg::Replace, &inv, 0, &mut shapes);
+    let (nx, ny) = (cols as i32, rows as i32);
+    // Bands of rows burn in parallel, as `draw_shapes` burns them. Each band walks every edge
+    // of the shape, so that bands of a few rows would repeat that walk for little filling.
+    const MIN_BAND_ROWS: usize = 256;
+    let band_rows = rows.div_ceil(crate::par::threads()).max(MIN_BAND_ROWS);
+    let bands = crate::par::map_range_coarse(rows.div_ceil(band_rows), |i| {
+        let row0 = i * band_rows;
+        let nrows = band_rows.min(rows - row0);
+        let mut sink = RunSink { row0, rows: nrows, cols, runs: Vec::new(), merged: 0, failed: false };
+        for (_, s) in shapes.iter().filter(|(_, s)| s.touches(row0, nrows)) {
+            let p = &s.parts;
+            match s.geom_type {
+                GeometryType::Point | GeometryType::MultiPoint => image_point(&mut sink, nx, ny, p),
+                GeometryType::LineString | GeometryType::MultiLineString if all_touched => {
+                    image_line_all_touched(&mut sink, nx, ny, p, false, false)
+                }
+                GeometryType::LineString | GeometryType::MultiLineString => image_line(&mut sink, nx, ny, p),
+                _ => {
+                    if all_touched {
+                        image_line_all_touched(&mut sink, nx, ny, p, false, true);
+                    }
+                    filled_polygon(&mut sink, nx, ny, p, false);
+                }
+            }
+        }
+        sink.merge();
+        (!sink.failed).then_some(sink.runs)
+    });
+    // Each band's runs are sorted and merged, and the bands follow each other down the rows.
+    let too_many = || Error::ResourceLimit("the runs of a geometry are too many to hold".into());
+    let mut total = 0usize;
+    for band in &bands {
+        total += band.as_ref().ok_or_else(too_many)?.len();
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(total).map_err(|_| too_many())?;
+    for band in bands.into_iter().flatten() {
+        out.extend(band);
+    }
+    Ok(out)
+}
+
+/// Records what a replace-mode [`Burner`] of one band would write, as runs of pixels: `(row,
+/// first, last)`, sorted and merged by [`RunSink::merge`].
+///
+/// Overlapping parts burn the same pixels more than once. Runs merge whenever they have doubled
+/// since the last merge, so the runs held stay within a small multiple of the distinct runs
+/// (at most one a pixel, as a mask would hold). A run that cannot be stored sets `failed`
+/// instead of aborting the process.
+struct RunSink {
+    row0: usize,
+    rows: usize,
+    cols: usize,
+    runs: Vec<(u32, u32, u32)>,
+    /// How many runs the last merge left.
+    merged: usize,
+    failed: bool,
+}
+
+impl RunSink {
+    /// Sorts the runs and merges the overlapping and adjacent runs of each row, in place.
+    fn merge(&mut self) {
+        let runs = &mut self.runs;
+        runs.sort_unstable();
+        let mut kept = 0;
+        for i in 0..runs.len() {
+            let (row, first, last) = runs[i];
+            if kept > 0 {
+                let prev = &mut runs[kept - 1];
+                if prev.0 == row && first <= prev.2 + 1 {
+                    prev.2 = prev.2.max(last);
+                    continue;
+                }
+            }
+            runs[kept] = (row, first, last);
+            kept += 1;
+        }
+        runs.truncate(kept);
+        self.merged = kept;
+    }
+}
+
+impl ScanlineSink for RunSink {
+    fn row0(&self) -> usize {
+        self.row0
+    }
+
+    fn rows(&self) -> usize {
+        self.rows
+    }
+
+    fn point(&mut self, y: i32, x: i32) {
+        self.scanline(y, x, x);
+    }
+
+    fn scanline(&mut self, y: i32, x_start: i32, x_end: i32) {
+        let (x_start, x_end) = (x_start.max(0), x_end.min(self.cols as i32 - 1));
+        if x_start <= x_end && usize::try_from(y).is_ok_and(|y| y >= self.row0 && y < self.row0 + self.rows) {
+            if self.failed {
+                return;
+            }
+            if self.runs.len() == self.runs.capacity() {
+                // Merging first can make room; growing is the fallback.
+                if self.runs.len() >= 2 * self.merged.max(1024) {
+                    self.merge();
+                }
+                if self.runs.len() == self.runs.capacity() && self.runs.try_reserve(1).is_err() {
+                    self.failed = true;
+                    return;
+                }
+            }
+            self.runs.push((y as u32, x_start as u32, x_end as u32));
+        }
+    }
+}
+
 /// Draws `shapes` with their `values` into `bufs`, a slice per band.
 fn draw_shapes<T: Pixel>(
     bufs: &mut [&mut [T]],
@@ -884,6 +1019,14 @@ fn cast(v: f64, dtype: DataType) -> f64 {
     super::convert_value(v, dtype)
 }
 
+/// Sink receiving rasterized points and horizontal scanlines within rows `[row0..row0 + rows)`.
+trait ScanlineSink {
+    fn row0(&self) -> usize;
+    fn rows(&self) -> usize;
+    fn point(&mut self, y: i32, x: i32);
+    fn scanline(&mut self, y: i32, x_start: i32, x_end: i32);
+}
+
 /// Writes burn values into the band buffers (GDAL's `gvBurnPoint` and `gvBurnScanline`).
 struct Burner<'a, T> {
     /// Rows `row0..row0 + rows` of each band: pixels outside them are left alone.
@@ -897,6 +1040,28 @@ struct Burner<'a, T> {
     /// In add mode, the pixels a geometry already burned, so that it adds once to each.
     visited: Option<HashSet<u64>>,
     fill_visited: bool,
+}
+
+impl<T: Pixel> ScanlineSink for Burner<'_, T> {
+    #[inline]
+    fn row0(&self) -> usize {
+        self.row0
+    }
+
+    #[inline]
+    fn rows(&self) -> usize {
+        self.rows
+    }
+
+    #[inline]
+    fn point(&mut self, y: i32, x: i32) {
+        Burner::point(self, y, x);
+    }
+
+    #[inline]
+    fn scanline(&mut self, y: i32, x_start: i32, x_end: i32) {
+        Burner::scanline(self, y, x_start, x_end);
+    }
 }
 
 impl<T: Pixel> Burner<'_, T> {
@@ -1121,7 +1286,7 @@ fn draw_shape<T: Pixel>(b: &mut Burner<T>, s: &Shape, nx: i32, ny: i32, all_touc
 }
 
 /// GDAL's `GDALdllImagePoint`.
-fn image_point<T: Pixel>(b: &mut Burner<T>, nx: i32, ny: i32, p: &Parts) {
+fn image_point(b: &mut impl ScanlineSink, nx: i32, ny: i32, p: &Parts) {
     for (&x, &y) in p.x.iter().zip(&p.y) {
         if 0.0 <= x && x < nx as f64 && 0.0 <= y && y < ny as f64 {
             b.point(y as i32, x as i32);
@@ -1138,7 +1303,7 @@ fn in_int_range(v: f64) -> bool {
 }
 
 /// GDAL's `GDALdllImageLine`: Bresenham, not burning the end of a segment unless it is the last.
-fn image_line<T: Pixel>(b: &mut Burner<T>, nx: i32, ny: i32, p: &Parts) {
+fn image_line(b: &mut impl ScanlineSink, nx: i32, ny: i32, p: &Parts) {
     let (nx64, ny64) = (i64::from(nx), i64::from(ny));
     let mut n = 0;
     for &size in &p.sizes {
@@ -1266,14 +1431,14 @@ fn advance_bresenham(skip: i64, minor_delta: i64, major_delta: i64) -> (i64, i64
 }
 
 /// GDAL's `GDALdllImageLineAllTouched`: every pixel a segment passes through.
-fn image_line_all_touched<T: Pixel>(b: &mut Burner<T>, nx: i32, ny: i32, p: &Parts, avoid_same: bool, intersect_only: bool) {
+fn image_line_all_touched<B: ScanlineSink>(b: &mut B, nx: i32, ny: i32, p: &Parts, avoid_same: bool, intersect_only: bool) {
     const EPSILON_INTERSECT_ONLY: f64 = 1e-4;
     let (nxf, nyf) = (nx as f64, ny as f64);
     let mut n = 0;
     for &size in &p.sizes {
         let mut last_burnt: HashSet<(i32, i32)>;
         let mut new_burnt: HashSet<(i32, i32)> = HashSet::new();
-        let burn = |b: &mut Burner<T>, last: &HashSet<(i32, i32)>, new: &mut HashSet<(i32, i32)>, iy: i32, ix: i32, check_new: bool| {
+        let burn = |b: &mut B, last: &HashSet<(i32, i32)>, new: &mut HashSet<(i32, i32)>, iy: i32, ix: i32, check_new: bool| {
             if avoid_same {
                 let yx = (iy, ix);
                 if last.contains(&yx) || (check_new && new.contains(&yx)) {
@@ -1419,7 +1584,7 @@ fn clip_all_touched_segment(mut x: f64, mut y: f64, mut x_end: f64, mut y_end: f
 }
 
 /// GDAL's `GDALdllImageFilledPolygon`: even-odd scanline filling, pixel centres inside.
-fn filled_polygon<T: Pixel>(b: &mut Burner<T>, nx: i32, ny: i32, p: &Parts, avoid_same: bool) {
+fn filled_polygon<B: ScanlineSink>(b: &mut B, nx: i32, ny: i32, p: &Parts, avoid_same: bool) {
     let Some((miny, maxy)) = polygon_rows(b, ny, p) else { return };
     // For small polygons or short stripes, scanning the points directly costs less than
     // building and sorting edge events. The scalar loop also retains its handling of nonfinite y.
@@ -1433,7 +1598,7 @@ fn filled_polygon<T: Pixel>(b: &mut Burner<T>, nx: i32, ny: i32, p: &Parts, avoi
     filled_polygon_scalar(b, nx, p, avoid_same, miny, maxy);
 }
 
-fn polygon_rows<T>(b: &Burner<T>, ny: i32, p: &Parts) -> Option<(i32, i32)> {
+fn polygon_rows<B: ScanlineSink>(b: &B, ny: i32, p: &Parts) -> Option<(i32, i32)> {
     let &first = p.y.first()?;
     let (mut dminy, mut dmaxy) = (first, first);
     for &y in &p.y[1..] {
@@ -1445,8 +1610,8 @@ fn polygon_rows<T>(b: &Burner<T>, ny: i32, p: &Parts) -> Option<(i32, i32)> {
     }
     let miny = dminy.max(0.0) as i32;
     let maxy = dmaxy.min((ny - 1) as f64) as i32;
-    let miny = miny.max(b.row0 as i32);
-    let maxy = maxy.min((b.row0 + b.rows) as i32 - 1);
+    let miny = miny.max(b.row0() as i32);
+    let maxy = maxy.min((b.row0() + b.rows()) as i32 - 1);
     (miny <= maxy).then_some((miny, maxy))
 }
 
@@ -1476,7 +1641,7 @@ struct PolygonScanline {
 }
 
 impl PolygonScanline {
-    fn horizontal<T: Pixel>(&mut self, b: &mut Burner<T>, y: i32, nx: i32, x1: f64, x2: f64, avoid_same: bool) {
+    fn horizontal<B: ScanlineSink>(&mut self, b: &mut B, y: i32, nx: i32, x1: f64, x2: f64, avoid_same: bool) {
         // Horizontal segments at the bottom of the polygon are filled on their own.
         if x1 > x2 {
             let h1 = (x2 + 0.5).floor();
@@ -1494,7 +1659,7 @@ impl PolygonScanline {
         }
     }
 
-    fn fill<T: Pixel>(&mut self, b: &mut Burner<T>, y: i32, nx: i32) {
+    fn fill<B: ScanlineSink>(&mut self, b: &mut B, y: i32, nx: i32) {
         let ints = &mut self.crossings;
         ints.sort_unstable();
         self.horizontal.sort_unstable();
@@ -1519,7 +1684,7 @@ impl PolygonScanline {
     }
 }
 
-fn filled_polygon_scalar<T: Pixel>(b: &mut Burner<T>, nx: i32, p: &Parts, avoid_same: bool, miny: i32, maxy: i32) {
+fn filled_polygon_scalar<B: ScanlineSink>(b: &mut B, nx: i32, p: &Parts, avoid_same: bool, miny: i32, maxy: i32) {
     let mut scanline = PolygonScanline { crossings: Vec::with_capacity(p.x.len()), horizontal: Vec::new() };
     for y in miny..=maxy {
         let dy = y as f64 + 0.5;
@@ -1552,8 +1717,8 @@ struct PolygonEdge {
     to: usize,
 }
 
-fn filled_polygon_active<T: Pixel>(
-    b: &mut Burner<T>,
+fn filled_polygon_active<B: ScanlineSink>(
+    b: &mut B,
     nx: i32,
     p: &Parts,
     avoid_same: bool,
@@ -1923,7 +2088,7 @@ mod tests {
         let mut parts = Parts::default();
         parts.push([(3.0, 2.5)].into_iter().chain((0..40).map(|i| (17.0, f64::from(i) + 0.5))));
         parts.push([(6.0, f64::NAN), (14.0, 28.5), (16.0, f64::INFINITY), (2.0, 4.5)].into_iter());
-        compare_polygon_fill(&parts, 0, filled_polygon);
+        compare_polygon_fill(&parts, 0, |b, nx, ny, p, add| filled_polygon(b, nx, ny, p, add));
     }
 
     #[test]
@@ -2020,6 +2185,92 @@ mod tests {
         let l = layer(vec![Geometry::point(1.0, 1.0)]);
         let o = RasterizeOptions { burn_values: vec![1.0], grid: Some(g), ..Default::default() };
         assert!(matches!(rasterize(&[l], &o), Err(Error::InvalidArgument(_))));
+    }
+
+    #[test]
+    fn burned_runs_equal_the_rasterized_mask() {
+        // Pixel-space zones as `zonal` places them, a grid of half-unit cells, and a grid tall
+        // enough for bands of rows (`scale` pixels a unit).
+        for (gt, scale) in
+            [([3.0, 1.0, 0.0, -2.0, 0.0, -1.0], 1.0), ([100.0, 0.5, 0.0, 50.0, 0.0, -0.5], 1.0), ([3.0, 0.05, 0.0, -2.0, 0.0, -0.05], 20.0)]
+        {
+            let (cols, rows) = ((29.0 * scale) as usize, (37.0 * scale) as usize);
+            let c = |x: f64, y: f64| Coord::xy(gt[0] + x * scale * gt[1], gt[3] + y * scale * gt[5]);
+            let ring = |pts: &[(f64, f64)]| pts.iter().map(|&(x, y)| c(x, y)).collect::<Vec<_>>();
+            let square = ring(&[(2.5, 3.5), (12.25, 3.5), (12.25, 14.0), (2.5, 14.0), (2.5, 3.5)]);
+            let hole = ring(&[(5.0, 6.0), (9.0, 6.0), (7.0, 11.0), (5.0, 6.0)]);
+            let triangle = ring(&[(15.3, 20.1), (28.7, 22.9), (17.2, 35.6), (15.3, 20.1)]);
+            let line = vec![c(-4.0, -3.0), c(10.6, 12.2), c(33.0, 40.0)];
+            let geometries = [
+                Geometry::Point(c(4.5, 7.5)),
+                Geometry::Point(c(-1.0, 7.5)),
+                Geometry::MultiPoint(vec![c(0.0, 0.0), c(28.9, 36.9), c(29.0, 37.0), c(14.2, 18.8)]),
+                Geometry::LineString(line.clone()),
+                Geometry::MultiLineString(vec![line.clone(), vec![c(1.5, 30.5), c(26.5, 30.5)], vec![c(20.0, 1.0), c(20.0, 36.0)]]),
+                Geometry::polygon(square.clone(), vec![hole.clone()]),
+                Geometry::multi_polygon(vec![(square.clone(), vec![hole.clone()]), (triangle.clone(), vec![])]),
+                Geometry::GeometryCollection(vec![
+                    Geometry::Point(c(25.5, 2.5)),
+                    Geometry::LineString(line.clone()),
+                    Geometry::polygon(triangle.clone(), vec![]),
+                ]),
+                // Out of the grid, partly and wholly, and empty.
+                Geometry::polygon(ring(&[(-50.0, -40.0), (60.0, -30.0), (55.0, 80.0), (-45.0, 70.0), (-50.0, -40.0)]), vec![]),
+                Geometry::polygon(ring(&[(-20.0, 3.0), (-2.0, 3.0), (-2.0, 9.0), (-20.0, 3.0)]), vec![]),
+                Geometry::LineString(vec![c(40.0, 1.0), c(45.0, 30.0)]),
+                Geometry::polygon(vec![], vec![]),
+                Geometry::GeometryCollection(vec![]),
+            ];
+            for g in &geometries {
+                for all_touched in [false, true] {
+                    let options = RasterizeOptions {
+                        burn_values: vec![1.0],
+                        data_type: Some(DataType::U8),
+                        all_touched,
+                        grid: Some(Grid { cols, rows, geo_transform: gt, crs: SpatialRef::default() }),
+                        ..Default::default()
+                    };
+                    let mask = rasterize(&[layer(vec![g.clone()])], &options).unwrap();
+                    let RasterData::U8(expected) = mask.raster.data else { unreachable!() };
+                    let runs = burned_runs(g, gt, (cols, rows), all_touched).unwrap();
+                    let mut dense = vec![0u8; cols * rows];
+                    for &(r, first, last) in &runs {
+                        assert!(first <= last && (last as usize) < cols && (r as usize) < rows, "run {r}/{first}..={last}");
+                        dense[r as usize * cols + first as usize..=r as usize * cols + last as usize].fill(1);
+                    }
+                    assert_eq!(dense, expected, "{:?} (all_touched {all_touched})", g.geom_type());
+                    // Sorted, and merged: no two runs of a row overlap or touch.
+                    for w in runs.windows(2) {
+                        assert!(w[0].0 < w[1].0 || w[0].2 + 1 < w[1].1, "runs {:?} not merged", w);
+                    }
+                    let one = crate::par::with_thread_limit(1, || burned_runs(g, gt, (cols, rows), all_touched)).unwrap();
+                    assert_eq!(runs, one, "{:?}: one thread and many differ", g.geom_type());
+                }
+            }
+        }
+        let g = Geometry::point(1.0, 1.0);
+        assert!(burned_runs(&g, [0.0, 1.0, 0.0, 0.0, 0.0, -1.0], (i32::MAX as usize + 1, 1), false).is_err());
+        assert!(burned_runs(&g, [0.0, 1.0, 0.0, 0.0, 0.0, -1.0], (1, i32::MAX as usize + 1), false).is_err());
+    }
+
+    #[test]
+    fn burned_runs_of_overlapping_parts_stay_as_few_as_one_part() {
+        // Many copies of one polygon burn the same pixels again and again: the runs held are
+        // merged as they grow, and the result is the one polygon's runs.
+        let gt = [0.0, 1.0, 0.0, 0.0, 0.0, -1.0];
+        let (cols, rows) = (300, 300);
+        let square = vec![
+            Coord::xy(10.5, -10.5),
+            Coord::xy(250.5, -10.5),
+            Coord::xy(250.5, -280.5),
+            Coord::xy(10.5, -280.5),
+            Coord::xy(10.5, -10.5),
+        ];
+        let one = burned_runs(&Geometry::polygon(square.clone(), vec![]), gt, (cols, rows), true).unwrap();
+        let many = Geometry::multi_polygon(vec![(square, vec![]); 2_000]);
+        let runs = burned_runs(&many, gt, (cols, rows), true).unwrap();
+        assert_eq!(runs, one);
+        assert!(!one.is_empty() && one.len() <= rows);
     }
 
     fn mixed_fixture_layer() -> Layer {
