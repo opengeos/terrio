@@ -109,44 +109,124 @@ LISTS = Path(__file__).resolve().parent.parent / "crates" / "terrio" / "tests" /
 GML_LISTS = LISTS.parent / "gml_lists"
 
 
-def read_fields(path, open_options=()):
-    """The fields GDAL reads of a dataset's first layer: each one's type, subtype and values.
+FIXED_LIST_NULL_ARROW_ERROR = "Expected all lists to be of size="
+
+
+def read_field_types(path, open_options=()):
+    """The OGR field types and subtypes of a dataset's first layer without reading features.
 
     Args:
         path: The dataset.
         open_options: GDAL open options.
 
     Returns:
-        ``{name: (type, subtype, [values])}``, lists as lists and other values as text.
+        ``{name: (type, subtype)}`` in layer field order.
     """
     ds = gdal.OpenEx(str(path), gdal.OF_VECTOR, open_options=list(open_options))
     layer = ds.GetLayer(0)
     defn = layer.GetLayerDefn()
+    return {
+        defn.GetFieldDefn(i).GetName(): (
+            ogr.GetFieldTypeName(defn.GetFieldDefn(i).GetType()),
+            ogr.GetFieldSubTypeName(defn.GetFieldDefn(i).GetSubType()),
+        )
+        for i in range(defn.GetFieldCount())
+    }
+
+
+def read_fields(path, open_options=(), ignored_fields=()):
+    """The fields GDAL reads of a dataset's first layer: each one's type, subtype and values.
+
+    Args:
+        path: The dataset.
+        open_options: GDAL open options.
+        ignored_fields: Optional field names to omit via ``OGRLayer::SetIgnoredFields``.
+
+    Returns:
+        ``{name: (type, subtype, [values])}``, lists as lists and other values as text.
+    """
+    ds = gdal.OpenEx(str(path), gdal.OF_VECTOR, open_options=list(open_options))
+    layer = ds.GetLayer(0)
+    if ignored_fields:
+        layer.SetIgnoredFields(list(ignored_fields))
+    defn = layer.GetLayerDefn()
+    kept = []
     out = {}
     for i in range(defn.GetFieldCount()):
         fd = defn.GetFieldDefn(i)
-        out[fd.GetName()] = (ogr.GetFieldTypeName(fd.GetType()), ogr.GetFieldSubTypeName(fd.GetSubType()), [])
+        if fd.IsIgnored():
+            continue
+        name = fd.GetName()
+        ftype = fd.GetType()
+        kept.append((i, name, ftype))
+        out[name] = (ogr.GetFieldTypeName(ftype), ogr.GetFieldSubTypeName(fd.GetSubType()), [])
     for f in layer:
-        for i in range(defn.GetFieldCount()):
-            fd = defn.GetFieldDefn(i)
+        for i, name, ftype in kept:
             value = None
             if f.IsFieldSetAndNotNull(i):
-                if fd.GetType() in (ogr.OFTIntegerList, ogr.OFTInteger64List, ogr.OFTRealList, ogr.OFTStringList):
+                if ftype in (ogr.OFTIntegerList, ogr.OFTInteger64List, ogr.OFTRealList, ogr.OFTStringList):
                     # The bindings return None for an empty list, which GDAL holds as set and not null.
                     value = f.GetField(i) or []
                 else:
                     value = f.GetFieldAsString(i)
-            out[fd.GetName()][2].append(value)
+            out[name][2].append(value)
     return out
 
 
-def compare_features(name, mine, ref):
+def read_parquet_list_fields(out, reference):
+    """Reads converted and reference Parquet list columns via GDAL.
+
+    Apache Arrow C++ prior to 26.0.0 (apache/arrow#35692) fails when reading Parquet
+    ``FixedSizeList`` columns that contain null lists. When GDAL's linked Arrow cannot read
+    those columns from ``reference``, skip only their values via ``SetIgnoredFields`` while
+    still comparing their OGR types/subtypes and comparing all other columns by value.
+
+    Args:
+        out: Converted GeoParquet output path.
+        reference: Reference Parquet fixture path.
+
+    Returns:
+        ``(mine, ref, skipped_fields)`` where ``mine`` and ``ref`` map field names to
+        ``(type, subtype, values_or_None)`` and ``skipped_fields`` lists columns whose values
+        GDAL's libarrow could not read from ``reference``.
+    """
+    try:
+        ref = read_fields(reference)
+    except RuntimeError as exc:
+        if FIXED_LIST_NULL_ARROW_ERROR not in str(exc):
+            raise
+        ref_types = read_field_types(reference)
+        all_names = list(ref_types)
+        unreadable = []
+        for field in all_names:
+            try:
+                read_fields(reference, ignored_fields=[n for n in all_names if n != field])
+            except RuntimeError as field_exc:
+                if FIXED_LIST_NULL_ARROW_ERROR in str(field_exc):
+                    unreadable.append(field)
+                else:
+                    raise
+        if not unreadable:
+            raise
+        out_types = read_field_types(out)
+        ref = read_fields(reference, ignored_fields=unreadable)
+        mine = read_fields(out, ignored_fields=[f for f in unreadable if f in out_types])
+        for field in unreadable:
+            ref[field] = (*ref_types[field], None)
+            if field in out_types:
+                mine[field] = (*out_types[field], None)
+        return mine, ref, unreadable
+    return read_fields(out), ref, []
+
+
+def compare_features(name, mine, ref, skipped_values=()):
     """Compares the fields :func:`read_fields` reads of two datasets.
 
     Args:
         name: The case name.
         mine: What GDAL reads of terrio's output.
         ref: What GDAL reads of the source.
+        skipped_values: Field names whose values were skipped and compared by OGR type/subtype only.
 
     Returns:
         A case dict.
@@ -154,6 +234,14 @@ def compare_features(name, mine, ref):
     diffs = [k for k in ref if mine.get(k) != ref[k]] + [k for k in mine if k not in ref]
     if diffs:
         return {"name": name, "status": DIFFERS, "detail": "; ".join(f"{k}: {mine.get(k)} != {ref.get(k)}" for k in diffs)[:2000]}
+    schema_only = sum(1 for k in skipped_values if k in ref)
+    if schema_only:
+        full = len(ref) - schema_only
+        return {
+            "name": name,
+            "status": IDENTICAL,
+            "detail": f"{full} fields: types, subtypes and values; {schema_only} fields: types and subtypes only",
+        }
     return {"name": name, "status": IDENTICAL, "detail": f"{len(ref)} fields: types, subtypes and values"}
 
 
@@ -750,8 +838,16 @@ def main():
         out = work / "convert-lists.parquet"
         run([t, "convert", parquet_lists, out])
         # As text: a NaN in a list differs from itself.
-        mine, ref = ({k: repr(v) for k, v in read_fields(p).items()} for p in (out, parquet_lists))
-        case(compare_features(f"convert-lists-{parquet_lists.name}", mine, ref))
+        mine_raw, ref_raw, skipped_fields = read_parquet_list_fields(out, parquet_lists)
+        mine = {k: repr(v) for k, v in mine_raw.items()}
+        ref = {k: repr(v) for k, v in ref_raw.items()}
+        if skipped_fields:
+            skipped.append({
+                "name": f"convert-lists-{parquet_lists.name} ({', '.join(skipped_fields)})",
+                "detail": "GDAL's libarrow cannot read nullable FixedSizeList columns (Apache Arrow GH-35692, fixed in 26.0.0)",
+            })
+            print(f"skipped {skipped[-1]['name']}: {skipped[-1]['detail']}", file=sys.stderr)
+        case(compare_features(f"convert-lists-{parquet_lists.name}", mine, ref, skipped_values=skipped_fields))
     else:
         for name in (f"export-schema-lists-{parquet_lists.name}", f"convert-lists-{parquet_lists.name}"):
             skipped.append({"name": name, "detail": "GDAL cannot open Parquet fixture"})
