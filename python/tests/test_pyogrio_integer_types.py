@@ -49,7 +49,7 @@ def path(request, tmp_path_factory):
 def test_a_64_bit_field_is_int64_whatever_its_values(path, kwargs, count):
     read = tpg.read_dataframe(path, **kwargs)
     types = {name: str(read[name].dtype) for name in read.columns[:-1]}
-    # NumPy has no missing integer: reals stand for a field with one, as in pyogrio.
+    # Row 2 holds the only missing value; NumPy uses float64 for nullable integers, as in pyogrio.
     missing = "float64" if 2 in set(read["small"]) else "int64"
     assert types == {"small": "int64", "large": "int64", "narrow": "int32", "missing": missing}
     assert len(read) == count
@@ -64,4 +64,32 @@ def test_read_info_gives_the_same_types(path):
         "large": "OFTInteger64",
         "narrow": "OFTInteger",
         "missing": "OFTInteger64",
+    }
+
+
+def test_unsigned_geoparquet_integers_follow_declared_width(tmp_path):
+    frame = gpd.GeoDataFrame(
+        {
+            "u8": np.arange(N, dtype="uint8"),
+            "u16": np.arange(N, dtype="uint16"),
+            "u32": np.arange(N, dtype="uint32"),
+            "u64": np.arange(N, dtype="uint64"),
+        },
+        geometry=[shapely.Point(i, i) for i in range(N)],
+        crs=4326,
+    )
+    path = tmp_path / "unsigned.parquet"
+    frame.to_parquet(path)
+
+    read = tpg.read_dataframe(path)
+    dtypes = {name: str(read[name].dtype) for name in read.columns[:-1]}
+    assert dtypes == {"u8": "int32", "u16": "int32", "u32": "int64", "u64": "int64"}
+
+    info = tpg.read_info(path)
+    ogr_types = dict(zip(info["fields"], info["ogr_types"], strict=True))
+    assert ogr_types == {
+        "u8": "OFTInteger",
+        "u16": "OFTInteger",
+        "u32": "OFTInteger64",
+        "u64": "OFTInteger64",
     }
