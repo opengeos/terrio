@@ -1,5 +1,6 @@
 //! The reading half of `terrio.pyogrio`: a vector layer as pyogrio's `read` returns it, opened
-//! through `terrio::open_vector` (and so through the driver allow-list).
+//! through `terrio::open_vector` or `terrio::stream::open_layers` (and so through the driver
+//! allow-list).
 
 use crate::vector::value_to_py;
 use crate::{Detach, PyResultExt};
@@ -9,7 +10,7 @@ use serde::de::DeserializeOwned;
 use terrio::formats::VectorDriver;
 use terrio::ops::vector_schema::{OgrFieldSubType, OgrFieldType, OgrType, list_values};
 use terrio::vector::FieldType;
-use terrio::{Feature, FieldValue, Geometry, VectorOpenOptions};
+use terrio::{Feature, FieldValue, Geometry, VectorDataset, VectorOpenOptions};
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(pyogrio_read, m)?)?;
@@ -33,7 +34,8 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 /// and `geometry_type`: the layer geometry type GDAL's GeoJSON drivers declare for a GeoJSON or
 /// GeoJSONSeq layer (as pyogrio names it), None for other drivers.
 ///
-/// With `columns`, `fields` and `columns` are those of the fields it names only.
+/// With `columns`, `fields` and `columns` are those of the fields it names only, and a GeoParquet
+/// file's other columns are not read.
 ///
 /// With `summarize`, `wkb` is None, `geometry_type` is that of the features where the driver
 /// declares none (None without geometries), and `total_bounds` holds the bounds of all the
@@ -67,8 +69,15 @@ fn pyogrio_read<'py>(
     if let Some(enc) = encoding {
         options.set("ENCODING", &enc).map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
     }
+    // Named by the path of a URL, without its query (a signed one).
+    let parquet = VectorDriver::for_extension(&terrio::vfs::Location::parse(path).file_name()) == Some(VectorDriver::Parquet);
     let ((ds, declared), encodings) = terrio::vector::with_declared_encodings(|| {
-        terrio::vector::with_declared_geometry_types(|| crate::with_warnings(py, || terrio::open_vector(path, &options)))
+        terrio::vector::with_declared_geometry_types(|| {
+            crate::with_warnings(py, || match &columns {
+                Some(names) if parquet => open_parquet_fields(path, &options, names, r#where.as_deref()),
+                _ => terrio::open_vector(path, &options),
+            })
+        })
     });
     let mut ds = ds?;
     ds.resolve_styles();
@@ -169,6 +178,25 @@ fn pyogrio_read<'py>(
     // OGR FIDs are signed: a GeoPackage rowid of -1 is -1, not u64::MAX.
     out.set_item("fids", layer.features.iter().map(terrio::signed_fid).collect::<Vec<i64>>())?;
     Ok(out)
+}
+
+/// The GeoParquet layer at `path` with the fields `names` and those the filter `where` tests: the
+/// other columns are neither read (nor fetched, from a URL) nor decoded.
+fn open_parquet_fields(path: &str, options: &VectorOpenOptions, names: &[String], r#where: Option<&str>) -> terrio::Result<VectorDataset> {
+    const BATCH: usize = 65536;
+    let Some(reader) = terrio::stream::open_layers(path, options, BATCH)?.into_iter().next() else {
+        return terrio::open_vector(path, options);
+    };
+    // A filter that does not parse is refused by the caller, which names the layer.
+    let filter = r#where.and_then(|text| terrio::ops::sql::Expression::parse(text).ok());
+    let tested = filter.as_ref().map(|f| f.fields()).unwrap_or_default();
+    let fields = reader.layer().schema.fields().iter().map(|f| f.name.clone());
+    let read: Vec<String> = fields.filter(|n| names.contains(n) || tested.iter().any(|t| t.eq_ignore_ascii_case(n))).collect();
+    let reader = reader.select_fields(&read, BATCH)?;
+    let lists = reader.list_types().clone();
+    let layer = reader.read_all()?;
+    let list_types = [(layer.name.clone(), lists)].into();
+    Ok(VectorDataset { list_types, ..VectorDataset::new(vec![layer], VectorDriver::Parquet) })
 }
 
 /// How `pyogrio_read` names the type of a field that holds lists; `None` for other fields.
