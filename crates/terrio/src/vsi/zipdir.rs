@@ -140,6 +140,7 @@ fn read_directory(r: &mut dyn ReadSeek, limits: Option<&crate::vfs::ZipLimits>, 
     let mut cd_size = u32_at(e, 12) as u64;
     let mut cd_offset = u32_at(e, 16) as u64;
     let eocd_offset = tail_start + at as u64;
+    let mut is_zip64 = false;
     if (count == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF) && eocd_offset >= 20 {
         let loc = read_at(r, eocd_offset - 20, 20)?;
         if u32_at(&loc, 0) == ZIP64_LOCATOR {
@@ -147,9 +148,23 @@ fn read_directory(r: &mut dyn ReadSeek, limits: Option<&crate::vfs::ZipLimits>, 
             if u32_at(&z, 0) != ZIP64_EOCD {
                 return Err(invalid("bad zip64 end record"));
             }
+            is_zip64 = true;
             count = u64_at(&z, 32);
             cd_size = u64_at(&z, 40);
             cd_offset = u64_at(&z, 48);
+        }
+    }
+    let mut archive_offset = 0u64;
+    if !is_zip64 && !details {
+        let candidate = eocd_offset.checked_sub(cd_size).and_then(|start| start.checked_sub(cd_offset)).unwrap_or(0);
+        if candidate > 0 && cd_size >= 4 && cd_offset.checked_add(candidate).and_then(|s| s.checked_add(4)).is_some_and(|end| end <= len) {
+            let raw_sig =
+                if cd_offset.checked_add(4).is_some_and(|end| end <= len) { Some(u32_at(&read_at(r, cd_offset, 4)?, 0)) } else { None };
+            let shifted_sig = u32_at(&read_at(r, cd_offset + candidate, 4)?, 0);
+            if raw_sig != Some(CENTRAL) && shifted_sig == CENTRAL {
+                archive_offset = candidate;
+                cd_offset += archive_offset;
+            }
         }
     }
     if cd_offset.checked_add(cd_size).is_none_or(|end| end > len) {
@@ -238,6 +253,9 @@ fn read_directory(r: &mut dyn ReadSeek, limits: Option<&crate::vfs::ZipLimits>, 
         let mut raw = if details { h.to_vec() } else { Vec::new() };
         if details {
             raw.extend_from_slice(&fields);
+        }
+        if archive_offset > 0 {
+            local_offset = local_offset.checked_add(archive_offset).ok_or_else(|| invalid("local header offset overflow"))?;
         }
         out.try_reserve(1).map_err(|_| Error::ResourceLimit("zip: cannot allocate central directory entries".into()))?;
         out.push(CdEntry {

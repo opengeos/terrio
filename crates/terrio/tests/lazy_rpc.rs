@@ -101,6 +101,49 @@ fn explicit_unit_geotransform_takes_precedence_over_rpc_sidecar() {
     assert!(terrio::ops::warp::with_file_gcps(&o, &path, &header).unwrap().rpc.is_some());
 }
 
+#[test]
+fn with_file_gcps_reuses_vrt_gcp_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = RasterConfig { cols: 4, rows: 3, bands: 1, data_type: DataType::U8, ..Default::default() };
+    let r = terrio::Raster::from_data_native(cfg, RasterData::U8(vec![0; 12])).unwrap();
+    let src_path = dir.path().join("raw.tif");
+    terrio::write_raster_dataset(&RasterDataset::new(r, false), src_path.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+
+    let vrt_path = dir.path().join("gcps.vrt");
+    std::fs::write(
+        &vrt_path,
+        format!(
+            r#"<VRTDataset rasterXSize="4" rasterYSize="3">
+  <GCPList Projection="EPSG:4326">
+    <GCP Id="1" Pixel="0" Line="0" X="10" Y="20" />
+    <GCP Id="2" Pixel="4" Line="0" X="14" Y="20" />
+    <GCP Id="3" Pixel="0" Line="3" X="10" Y="17" />
+  </GCPList>
+  <VRTRasterBand dataType="Byte" band="1">
+    <SimpleSource>
+      <SourceFilename relativeToVRT="1">{}</SourceFilename>
+      <SourceBand>1</SourceBand>
+    </SimpleSource>
+  </VRTRasterBand>
+</VRTDataset>"#,
+            src_path.file_name().unwrap().to_str().unwrap()
+        ),
+    )
+    .unwrap();
+
+    let vrt_str = vrt_path.to_str().unwrap();
+    let mut ds = terrio::open_raster(vrt_str).unwrap();
+    assert_eq!(ds.gcps.len(), 3);
+    ds.affine = None;
+    ds.raster.y_min = 0.0;
+    ds.geotransform_present = Some(false);
+    let opts = terrio::ops::warp::WarpOptions::default();
+    let resolved = terrio::ops::warp::with_file_gcps(&opts, vrt_str, &ds).unwrap();
+    assert_eq!(resolved.gcps.len(), 3);
+    assert_eq!(resolved.gcps[0].x, 10.0);
+    assert_eq!(resolved.gcps[2].y, 17.0);
+}
+
 #[cfg(all(not(target_family = "wasm"), feature = "remote"))]
 mod remote_tests {
     use super::serve;
@@ -387,5 +430,57 @@ mod remote_tests {
         let url = format!("/vsizip/{{{base}/zarr.zip}}/store.zarr");
         assert!(terrio::read_gcps(&url).unwrap().is_empty());
         assert!(terrio::ops::rpc::read_rpc(&url).unwrap().is_none());
+    }
+
+    #[test]
+    fn remote_zip_with_preamble_reads_gcps_and_rpc_via_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = super::write(dir.path(), super::coefficients());
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("img.tif", opts).unwrap();
+            zw.write_all(&std::fs::read(&path).unwrap()).unwrap();
+            zw.finish().unwrap();
+        }
+        let mut bytes = b"PREAMBLE-HEADER\0".to_vec();
+        bytes.extend_from_slice(&cursor.into_inner());
+        let zip_path = dir.path().join("prefixed.zip");
+        std::fs::write(&zip_path, &bytes).unwrap();
+
+        let (base, requests, _sent) = serve::serve(dir.path().to_path_buf());
+        let url = format!("/vsizip/{{{base}/prefixed.zip}}/img.tif");
+        let rpc = terrio::ops::rpc::read_rpc(&url).unwrap().unwrap();
+        assert_eq!((rpc.line_off, rpc.long_scale), (50.0, 0.2));
+        assert!(terrio::read_gcps(&url).unwrap().is_empty());
+        assert!(requests.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn remote_zip_exact_selector_does_not_alias_dot_prefixed_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let tiff_bytes = tiff_with_ifd_past_first_read();
+        let zip_path = dir.path().join("dots.zip");
+        {
+            let mut zw = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("scene.tif", opts).unwrap();
+            zw.write_all(&tiff_bytes).unwrap();
+            zw.start_file("./scene.tif", opts).unwrap();
+            zw.write_all(b"not a tiff").unwrap();
+            zw.start_file("./only_dot.tif", opts).unwrap();
+            zw.write_all(&tiff_bytes).unwrap();
+            zw.finish().unwrap();
+        }
+
+        let (base, _requests, _sent) = serve::serve(dir.path().to_path_buf());
+        let exact_url = format!("/vsizip/{{{base}/dots.zip}}/scene.tif");
+        assert_eq!(terrio::ops::rpc::read_rpc(&exact_url).unwrap().unwrap().line_off, 50.0);
+        assert_eq!(terrio::read_gcps(&exact_url).unwrap().len(), 1);
+
+        let missing_url = format!("/vsizip/{{{base}/dots.zip}}/only_dot.tif");
+        let err = terrio::ops::rpc::read_rpc(&missing_url).unwrap_err();
+        assert!(matches!(err, terrio::Error::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound), "{err}");
     }
 }

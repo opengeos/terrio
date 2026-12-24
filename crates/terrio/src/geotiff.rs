@@ -300,14 +300,20 @@ impl Seek for RemoteTagReader {
     }
 }
 
+#[cfg(remote)]
+fn remote_changed_error() -> crate::Error {
+    crate::Error::Http("the remote file changed while it was being read".into())
+}
+
 /// Reads the georeferencing tags of a remote HTTP/S3 TIFF, `/vsisubfile/` slice, or
 /// seekable remote `/vsizip/` member via range requests without downloading the whole file or
-/// decoding pixel sample formats. Returns `Ok(None)` for local paths or non-seekable archive
-/// members so callers fall back to [`crate::vfs::resolve`].
+/// decoding pixel sample formats. Returns `Ok(None)` for local paths, local-backed subfiles,
+/// missing or directory ZIP selectors, or non-seekable archive members so callers fall back to
+/// [`crate::vfs::resolve`].
 #[cfg(remote)]
 pub(crate) fn read_remote_geo_tags(path: &str) -> crate::Result<Option<RemoteGeoTags>> {
     let loc = crate::vfs::Location::parse(path);
-    let check_head_for_url = matches!(loc, crate::vfs::Location::Url(_) | crate::vfs::Location::S3 { .. });
+    let is_direct_remote = matches!(loc, crate::vfs::Location::Url(_) | crate::vfs::Location::S3 { .. });
     let (mut reader, in_zip): (RemoteTagReader, bool) = match &loc {
         crate::vfs::Location::Url(_) | crate::vfs::Location::S3 { .. } => {
             let remote = loc.remote().ok_or_else(|| crate::Error::InvalidArgument(format!("'{path}' is not remote")))?;
@@ -315,7 +321,7 @@ pub(crate) fn read_remote_geo_tags(path: &str) -> crate::Result<Option<RemoteGeo
         }
         #[cfg(not(target_family = "wasm"))]
         crate::vfs::Location::Zip { archive, inner: Some(inner) } if archive.is_remote() => {
-            let member = match crate::vsi::sozip::open_member(archive, inner.trim_start_matches('/')) {
+            let member = match crate::vsi::sozip::open_vfs_member(archive, inner.trim_start_matches('/')) {
                 Ok(Some(member)) => member,
                 Ok(None) => return Ok(None),
                 Err(crate::Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -344,7 +350,7 @@ pub(crate) fn read_remote_geo_tags(path: &str) -> crate::Result<Option<RemoteGeo
         }
         _ => return Ok(None),
     };
-    let want = if check_head_for_url { crate::http::FIRST_READ as usize } else { 4 };
+    let want = if is_direct_remote { crate::http::FIRST_READ as usize } else { 4 };
     let mut head = vec![0u8; want];
     let mut n = 0;
     while n < head.len() {
@@ -354,12 +360,12 @@ pub(crate) fn read_remote_geo_tags(path: &str) -> crate::Result<Option<RemoteGeo
         }
     }
     let file_len = reader.seek(SeekFrom::End(0))?;
-    if check_head_for_url {
+    if is_direct_remote {
         let name = crate::vfs::download_file_name(&loc.file_name());
         crate::formats::check_remote_head(&name, &loc.shown(), &head[..n], file_len)?;
     }
     if reader.changed() {
-        return Err(crate::Error::Http("the remote file changed while it was being read".into()));
+        return Err(remote_changed_error());
     }
     if crate::formats::sniff(&head[..n]) == Some("GTIFF") {
         crate::formats::check_driver_allowed("GTiff", path, crate::formats::Kind::Raster)?;
@@ -371,7 +377,7 @@ pub(crate) fn read_remote_geo_tags(path: &str) -> crate::Result<Option<RemoteGeo
         Ok(tags) => tags,
         Err(err) => {
             if reader.changed() {
-                return Err(crate::Error::Http("the remote file changed while it was being read".into()));
+                return Err(remote_changed_error());
             }
             if err.kind() == std::io::ErrorKind::InvalidData
                 || (err.kind() == std::io::ErrorKind::UnexpectedEof && reader.stream_position().is_ok_and(|pos| pos >= file_len))
@@ -383,7 +389,7 @@ pub(crate) fn read_remote_geo_tags(path: &str) -> crate::Result<Option<RemoteGeo
         }
     };
     if reader.changed() {
-        return Err(crate::Error::Http("the remote file changed while it was being read".into()));
+        return Err(remote_changed_error());
     }
     Ok(Some(RemoteGeoTags { tags, in_zip }))
 }

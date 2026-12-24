@@ -1411,22 +1411,29 @@ impl MemberReader {
     }
     /// Opens `inner` (a zip archive) at a member, when it can be read at random positions:
     /// stored, or Deflate with a valid SOZip index. `None` otherwise.
-    pub(crate) fn open(mut inner: Box<dyn ReadSeek + Send + Sync>, member: &str) -> Result<Option<Self>> {
+    #[cfg(test)]
+    pub(crate) fn open(inner: Box<dyn ReadSeek + Send + Sync>, member: &str) -> Result<Option<Self>> {
+        Self::open_with(inner, member, false)
+    }
+
+    fn open_with(mut inner: Box<dyn ReadSeek + Send + Sync>, member: &str, exact_vfs_match: bool) -> Result<Option<Self>> {
         let cd = zipdir::central_directory_within(&mut *inner, &crate::vfs::ZipLimits::from_config())?;
         let mut seen = HashSet::with_capacity(cd.len());
         let mut matched: Option<&CdEntry> = None;
+        let target = member.trim_end_matches('/');
         for entry in &cd {
             if !seen.insert(entry.name.as_str()) {
                 return Err(Error::InvalidData(crate::vfs::AMBIGUOUS_ZIP.into()));
             }
-            if super::clean_member(&entry.name) == member {
+            let same = if exact_vfs_match { entry.name.replace('\\', "/") == target } else { super::clean_member(&entry.name) == member };
+            if same {
                 if matched.is_some() {
                     return Err(Error::InvalidData(crate::vfs::AMBIGUOUS_ZIP.into()));
                 }
                 matched = Some(entry);
             }
         }
-        let e = matched.ok_or_else(|| not_found(member))?;
+        let e = matched.ok_or_else(|| not_found(if exact_vfs_match { target } else { member }))?;
         let data_start = zipdir::data_offset(&mut *inner, e)?;
         let index = match e.method {
             0 => {
@@ -1528,6 +1535,17 @@ impl Seek for MemberReader {
 /// Opens a member of a zip archive for random access (see [`MemberReader`]): a local archive,
 /// or a remote one read by range requests.
 pub(crate) fn open_member(archive: &crate::vfs::Location, member: &str) -> Result<Option<MemberReader>> {
+    open_member_with(archive, member, false)
+}
+
+/// Opens a member of a zip archive for random access using `vfs::extract`'s exact normalized
+/// selector matching (without stripping `./` dot components).
+#[cfg(remote)]
+pub(crate) fn open_vfs_member(archive: &crate::vfs::Location, member: &str) -> Result<Option<MemberReader>> {
+    open_member_with(archive, member, true)
+}
+
+fn open_member_with(archive: &crate::vfs::Location, member: &str, exact_vfs_match: bool) -> Result<Option<MemberReader>> {
     let first: Option<Box<dyn ReadSeek + Send + Sync>>;
     #[cfg(remote)]
     let mut remote_reader = None;
@@ -1567,7 +1585,7 @@ pub(crate) fn open_member(archive: &crate::vfs::Location, member: &str) -> Resul
         Some(reader) => reader,
         None => open()?,
     };
-    let mut reader = MemberReader::open(initial, member)?;
+    let mut reader = MemberReader::open_with(initial, member, exact_vfs_match)?;
     if let Some(reader) = &mut reader {
         reader.reopen = Some(MemberReopen {
             open,
