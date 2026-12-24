@@ -13,14 +13,14 @@ use terrio::{
         Resampling,
         contour::{ContourOptions, contour_lazy, parse_level},
         dem::{
-            ColorMap, ColorSelection, DemOptions, DemProduct, GradientAlg, Shading, TriAlg, color_relief, color_relief_to_path, dem,
-            dem_to_path,
+            ColorMap, ColorSelection, DemOptions, DemProduct, GradientAlg, Shading, TriAlg, color_relief, color_relief_lazy,
+            color_relief_to_path, dem, dem_lazy, dem_to_path,
         },
         fill_nodata::raster_mask,
         interpolate_na::{InterpolateNaMethod, InterpolateNaOptions, interpolate_na},
         overview::OverviewSelection,
         pixel_info::{IncludeFields, PixelInfo, PixelInfoOptions, Position, PositionCrs, pixel_info, pixel_info_layer},
-        raster_clip::{BboxSnap, bbox_window_snapped, vector_bbox_window_snapped},
+        raster_clip::{BboxSnap, bbox_window_snapped, clip_window, vector_bbox_window_snapped},
         rasterize::{Grid, MergeAlg, RasterizeOptions, rasterize, rasterize_on},
         rpc::RpcOptions,
         warp::{AlphaBand, Cutline, KernelVersion, Nodata, WarpOptions, warp_lazy, warp_onto, warp_to_path},
@@ -310,13 +310,14 @@ pub fn tr_warp_impl(
     compress: &str,
     tile_size: i32,
     bigtiff: bool,
+    copy_metadata: bool,
     co_keys: StringSexp,
     co_vals: StringSexp,
     cutline: Option<&TrVect>,
     init: Option<&TrRast>,
 ) -> savvy::Result<TrRast> {
     let has_dst = !dst.is_empty();
-    let (opts, is_vrt) = build_warp_options(
+    let (mut opts, is_vrt) = build_warp_options(
         dst_crs,
         src_crs,
         res,
@@ -349,6 +350,7 @@ pub fn tr_warp_impl(
         cutline,
         init.is_some(),
     )?;
+    opts.copy_metadata = copy_metadata;
     // Validate creation/write options before performing any warp work.
     let wo = if has_dst { Some(write_options(format, compress, tile_size, bigtiff, co_keys, co_vals)?) } else { None };
 
@@ -420,7 +422,7 @@ pub fn tr_warp_impl(
 }
 
 fn read_window_as_raster(r: &TrRast, w: terrio::Window) -> savvy::Result<TrRast> {
-    r.window(w, &WindowOptions { bands: Vec::new(), overview: None })
+    TrRast::from_memory(clip_window(&mut r.to_lazy_handle()?, w).map_err(to_err)?)
 }
 
 fn crop_bbox_inner(r: &TrRast, bbox: [f64; 4], snap: BboxSnap) -> savvy::Result<TrRast> {
@@ -449,32 +451,126 @@ pub fn tr_crop_vect_impl(r: &TrRast, v: &TrVect, snap: &str) -> savvy::Result<Tr
     read_window_as_raster(r, Window::new(w.x, w.y, w.width, w.height))
 }
 
-// Project 2D coordinates `(x, y)` from `from_crs` to `to_crs` using pure-Rust `terrio-crs`.
+// Project 2D or 3D coordinates `(x, y[, z])` from `from_crs` to `to_crs` using pure-Rust `terrio-crs`.
 #[savvy]
-pub fn tr_project_xy_impl(x: RealSexp, y: RealSexp, from_crs: &str, to_crs: &str) -> savvy::Result<Sexp> {
+#[allow(clippy::too_many_arguments)]
+pub fn tr_project_xy_impl(
+    x: RealSexp,
+    y: RealSexp,
+    z: RealSexp,
+    has_z: bool,
+    from_crs: &str,
+    to_crs: &str,
+    src_epoch: f64,
+    dst_epoch: f64,
+    allow_ballpark: i32,
+    only_best: bool,
+    promote_to_3d: bool,
+) -> savvy::Result<Sexp> {
     if x.len() != y.len() {
         return Err(savvy::Error::new("`x` and `y` must have equal length"));
     }
+    if has_z && z.len() != x.len() {
+        return Err(savvy::Error::new("`z` must have the same length as `x` and `y`"));
+    }
     let src = SpatialRef::parse(from_crs).map_err(to_err)?;
     let dst = SpatialRef::parse(to_crs).map_err(to_err)?;
-    let tx = Transformer::new(&src, &dst).map_err(to_err)?;
+    let geocentric = src.is_geocentric() || dst.is_geocentric();
+    let opts = TransformOptions {
+        source_coordinate_epoch: opt_f64(src_epoch),
+        target_coordinate_epoch: opt_f64(dst_epoch),
+        allow_ballpark: if allow_ballpark < 0 { None } else { Some(allow_ballpark != 0) },
+        only_best,
+        promote_to_3d,
+    };
+    let tx = Transformer::with_options(&src, &dst, &opts).map_err(to_err)?;
 
     let n = x.len();
-    let mut pairs: Vec<(f64, f64)> =
-        x.iter().zip(y.iter()).map(|(&xi, &yi)| if xi.is_na() || yi.is_na() { (f64::NAN, f64::NAN) } else { (xi, yi) }).collect();
-    tx.transform_slice_or_nan(&mut pairs).map_err(to_err)?;
-
     let mut out_x = OwnedRealSexp::new(n)?;
     let mut out_y = OwnedRealSexp::new(n)?;
-    for (i, (nx, ny)) in pairs.into_iter().enumerate() {
-        if nx.is_nan() || ny.is_nan() {
+    let xs = x.as_slice();
+    let ys = y.as_slice();
+
+    if has_z {
+        let zs = z.as_slice();
+        let mut out_z = OwnedRealSexp::new(n)?;
+        for i in 0..n {
+            let (xi, yi, zi) = (xs[i], ys[i], zs[i]);
+            if xi.is_na() || xi.is_nan() || yi.is_na() || yi.is_nan() {
+                out_x.set_na(i)?;
+                out_y.set_na(i)?;
+                out_z.set_na(i)?;
+                continue;
+            }
+            let z_missing = zi.is_na() || zi.is_nan();
+            if z_missing && geocentric {
+                out_x.set_na(i)?;
+                out_y.set_na(i)?;
+                out_z.set_na(i)?;
+                continue;
+            }
+            let res = if z_missing {
+                tx.transform_domain(xi, yi).map(|p| p.map(|(nx, ny)| (nx, ny, f64::NAN)))
+            } else {
+                tx.transform_3d_domain(xi, yi, zi)
+            };
+            match res {
+                Ok(Some((nx, ny, nz))) => {
+                    if nx.is_nan() || ny.is_nan() {
+                        out_x.set_na(i)?;
+                        out_y.set_na(i)?;
+                        out_z.set_na(i)?;
+                    } else {
+                        out_x.set_elt(i, nx)?;
+                        out_y.set_elt(i, ny)?;
+                        if z_missing || nz.is_nan() {
+                            out_z.set_na(i)?;
+                        } else {
+                            out_z.set_elt(i, nz)?;
+                        }
+                    }
+                }
+                Ok(None) => {
+                    out_x.set_na(i)?;
+                    out_y.set_na(i)?;
+                    out_z.set_na(i)?;
+                }
+                Err(e) => return Err(to_err(e)),
+            }
+        }
+        tx.check_policy().map_err(to_err)?;
+        let mut out = OwnedListSexp::new(3, true)?;
+        out.set_name_and_value(0, "x", out_x)?;
+        out.set_name_and_value(1, "y", out_y)?;
+        out.set_name_and_value(2, "z", out_z)?;
+        return Ok(out.into());
+    }
+
+    for i in 0..n {
+        let (xi, yi) = (xs[i], ys[i]);
+        if xi.is_na() || xi.is_nan() || yi.is_na() || yi.is_nan() {
             out_x.set_na(i)?;
             out_y.set_na(i)?;
-        } else {
-            out_x.set_elt(i, nx)?;
-            out_y.set_elt(i, ny)?;
+            continue;
+        }
+        match tx.transform_domain(xi, yi) {
+            Ok(Some((nx, ny))) => {
+                if nx.is_nan() || ny.is_nan() {
+                    out_x.set_na(i)?;
+                    out_y.set_na(i)?;
+                } else {
+                    out_x.set_elt(i, nx)?;
+                    out_y.set_elt(i, ny)?;
+                }
+            }
+            Ok(None) => {
+                out_x.set_na(i)?;
+                out_y.set_na(i)?;
+            }
+            Err(e) => return Err(to_err(e)),
         }
     }
+    tx.check_policy().map_err(to_err)?;
 
     let mut out = OwnedListSexp::new(2, true)?;
     out.set_name_and_value(0, "x", out_x)?;
@@ -859,15 +955,28 @@ pub fn tr_dem_impl(
         drop(lazy);
         return TrRast::open_path(dst, true);
     }
-    let ds = r.materialize_dataset()?;
-    let out_ds = match product {
-        Some(p) => dem(&ds, p, &o),
-        None => {
-            let text = read_color_file(color_file)?;
-            ColorMap::parse(&text, &ds, o.band, None).and_then(|m| color_relief(&ds, &m, &o))
-        }
-    }
-    .map_err(to_err)?;
+    let out_ds = r.dispatch(
+        |ds| {
+            match product {
+                Some(p) => dem(ds, p, &o),
+                None => {
+                    let text = read_color_file(color_file)?;
+                    ColorMap::parse(&text, ds, o.band, None).and_then(|m| color_relief(ds, &m, &o))
+                }
+            }
+            .map_err(to_err)
+        },
+        |g| {
+            match product {
+                Some(p) => dem_lazy(g, p, &o),
+                None => {
+                    let text = read_color_file(color_file)?;
+                    ColorMap::parse_lazy(&text, g, o.band, None, o.max_memory_mib).and_then(|m| color_relief_lazy(g, &m, &o))
+                }
+            }
+            .map_err(to_err)
+        },
+    )?;
     Ok(TrRast::from_dataset(out_ds))
 }
 

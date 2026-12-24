@@ -48,13 +48,13 @@ use crate::dataset::{VectorOpenOptions, VectorWriteOptions};
 use crate::drivers::gtiff_update::{Staged, replace_failed, stage_existing};
 #[cfg(feature = "flatgeobuf")]
 use crate::drivers::vector::flatgeobuf as fgb;
-#[cfg(feature = "parquet")]
-use crate::drivers::vector::geoparquet;
 #[cfg(feature = "sqlite")]
 use crate::drivers::vector::gpkg_read;
 use crate::drivers::vector::{csv, geojson, gml, interlis, shapefile};
+#[cfg(feature = "parquet")]
+use crate::drivers::vector::{geoparquet, geoparquet_stored::StoredColumns, parquet_options::ParquetOptions};
 use crate::formats::VectorDriver;
-use crate::ops::vector_filter::{Translator, VectorTranslateOptions};
+use crate::ops::vector_filter::{Translator, VectorTranslateOptions, WriteMode, overwrite_replaces_file, write_vector_with_mode};
 use crate::ops::vector_schema::OgrType;
 use crate::vector::{Feature, FieldValue, Layer};
 use crate::{Error, Result};
@@ -142,6 +142,24 @@ trait FeatureSource: Send {
         None
     }
 
+    /// Keeps the fields' columns for a GeoParquet writer to write as the source file stores them
+    /// (see [`geoparquet::ParquetStream::store_columns`]); `None` when the source has none.
+    #[cfg(feature = "parquet")]
+    fn store_columns(
+        &mut self,
+        _used: &[usize],
+        _written: &[(usize, String)],
+        _whole_structs: bool,
+        _options: &ParquetOptions,
+    ) -> Option<StoredColumns> {
+        None
+    }
+
+    /// The bytes kept beside each feature of the last batch.
+    fn stored_bytes(&self) -> usize {
+        0
+    }
+
     /// The same source from its first feature, with the fields selected so far, when it can start
     /// over without opening the dataset again.
     fn reopen(&self) -> Option<Result<Box<dyn FeatureSource>>> {
@@ -220,6 +238,21 @@ impl FeatureSource for UrlSource {
     #[cfg(feature = "parquet")]
     fn next_record_batch(&mut self, enc: &crate::arrow::ArrowEncoder, max: usize) -> Option<Result<Option<arrow_array::RecordBatch>>> {
         Some(self.inner.next_record_batch(enc, max)?.map_err(|e| self.naming(e)))
+    }
+
+    #[cfg(feature = "parquet")]
+    fn store_columns(
+        &mut self,
+        used: &[usize],
+        written: &[(usize, String)],
+        whole_structs: bool,
+        options: &ParquetOptions,
+    ) -> Option<StoredColumns> {
+        self.inner.store_columns(used, written, whole_structs, options)
+    }
+
+    fn stored_bytes(&self) -> usize {
+        self.inner.stored_bytes()
     }
 
     fn set_batch_bytes(&mut self, bytes: usize) {
@@ -379,6 +412,8 @@ pub struct FeatureReader {
     list_types: BTreeMap<String, OgrType>,
     /// The `Integer` fields whose values, read whole before the stream, go beyond 32 bits.
     int64_fields: BTreeSet<String>,
+    /// The driver that opened the source, when known.
+    driver: Option<VectorDriver>,
 }
 
 impl FeatureReader {
@@ -395,7 +430,18 @@ impl FeatureReader {
             chunk_bytes: CHUNK_BYTES,
             list_types: BTreeMap::new(),
             int64_fields: BTreeSet::new(),
+            driver: None,
         }
+    }
+
+    fn with_driver(mut self, driver: VectorDriver) -> Self {
+        self.driver = Some(driver);
+        self
+    }
+
+    /// The driver that opened this stream, when known.
+    pub(crate) fn driver(&self) -> Option<VectorDriver> {
+        self.driver
     }
 
     /// A stream of the features of a layer read whole, whose `Integer` fields are typed from
@@ -570,9 +616,11 @@ impl FeatureReader {
             layer.schema.add_field(fields[i].clone());
         }
         let chunk_bytes = self.chunk_bytes;
+        let driver = self.driver;
         let (list_types, int64_fields) = (self.list_types.clone(), self.int64_fields.clone());
         let mut reader = FeatureReader::new(layer, Box::new(SelectedFields { inner: self, keep, batch }));
         reader.chunk_bytes = chunk_bytes;
+        reader.driver = driver;
         (reader.list_types, reader.int64_fields) = (list_types, int64_fields);
         Ok(reader)
     }
@@ -610,7 +658,8 @@ impl FeatureReader {
             self.started = true;
             match self.source.next_batch()? {
                 Some(batch) => {
-                    let sizes = crate::par::map_range(batch.len(), |i| feature_size(&batch[i]));
+                    let beside = self.source.stored_bytes();
+                    let sizes = crate::par::map_range(batch.len(), |i| feature_size(&batch[i]).saturating_add(beside));
                     self.buffered += sizes.iter().sum::<usize>();
                     self.buffer.extend(batch.into_iter().zip(sizes));
                 }
@@ -814,8 +863,7 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
         return Ok(vec![reader]);
     }
     let Some(driver) = driver.filter(|d| local && can_read_stream(*d)) else {
-        let ds = crate::open_vector(path, options)?;
-        return Ok(ds.into_resolved_layers().into_iter().map(|l| FeatureReader::whole(l, batch)).collect());
+        return open_layers_whole(path, options, batch);
     };
     // Read by the driver its extension names, as `open_vector` would read it: judged as that open
     // judges a dataset, by its name and its first bytes.
@@ -833,9 +881,20 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
         return open_interlis(path, options, batch);
     }
     let stem = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
+    if driver == VectorDriver::GeoJSON {
+        let Some((layer, source)) = open_geojson(path, stem, batch)? else {
+            return open_layers_whole(path, options, batch);
+        };
+        let source = match options.spatial_filter {
+            Some(rect) => Box::new(EnvelopeSource { inner: source, rect }) as Box<dyn FeatureSource>,
+            None => source,
+        };
+        crate::dataset::layer_selection(&options.layers, &[layer.name.as_str()], Some(path), false)?;
+        let layer = crate::dataset::fix_layer(layer, path, driver);
+        return Ok(vec![FeatureReader::new(layer, source).with_range(options).with_driver(driver)]);
+    }
     let mut has_geometry_field = true;
     let (layer, source): (Layer, Box<dyn FeatureSource>) = match driver {
-        VectorDriver::GeoJSON => open_geojson(path, stem, batch)?,
         VectorDriver::GeoJSONSeq => open_geojson_seq(path, stem, batch)?,
         VectorDriver::CSV => {
             let s = csv::CsvStream::open(path, &options.csv)?;
@@ -868,7 +927,7 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
     // `open_vector` selects it (the stem selects a single layer either way).
     crate::dataset::layer_selection(&options.layers, &[layer.name.as_str()], Some(path), false)?;
     let layer = crate::dataset::fix_layer(layer, path, driver);
-    Ok(vec![FeatureReader::new(layer, source).with_range(options)])
+    Ok(vec![FeatureReader::new(layer, source).with_range(options).with_driver(driver)])
 }
 
 // OpenStreetMap
@@ -1264,19 +1323,15 @@ fn reopen_geojson(path: String, decoder: std::sync::Arc<geojson::FeatureDecoder>
     }))
 }
 
-fn open_geojson(path: &str, stem: &str, batch: usize) -> Result<(Layer, Box<dyn FeatureSource>)> {
+fn open_geojson(path: &str, stem: &str, batch: usize) -> Result<Option<(Layer, Box<dyn FeatureSource>)>> {
     let Some((layer, scan, mut source)) = scan_geojson(|| Ok(File::open(path)?), stem, batch)? else {
-        // A single feature or geometry, small enough to read whole, or a document the whole read
-        // answers otherwise.
-        let mut l = geojson::read(path)?;
-        let features = std::mem::take(&mut l.features);
-        return Ok((l, Box::new(MemorySource { features: features.into_iter(), batch })));
+        return Ok(None);
     };
     geojson::declare_lists(&layer, &scan);
     let path_owned = path.to_string();
     let decoder = source.decoder.clone();
     source.reopen = Some(std::sync::Arc::new(move || reopen_geojson(path_owned.clone(), decoder.clone(), batch)));
-    Ok((layer, Box::new(source)))
+    Ok(Some((layer, Box::new(source))))
 }
 
 /// The layer of a GeoJSON FeatureCollection, read feature by feature as [`open_geojson`] streams
@@ -2411,6 +2466,20 @@ impl FeatureSource for ParquetSource {
         self.skip_geometry = true;
         Ok(true)
     }
+
+    fn store_columns(
+        &mut self,
+        used: &[usize],
+        written: &[(usize, String)],
+        whole_structs: bool,
+        options: &ParquetOptions,
+    ) -> Option<StoredColumns> {
+        self.stream.store_columns(used, written, whole_structs, options)
+    }
+
+    fn stored_bytes(&self) -> usize {
+        self.stream.stored_bytes()
+    }
 }
 
 // GeoPackage
@@ -2718,7 +2787,8 @@ pub(crate) fn read_remote_gpkg_in(path: &str, options: &VectorOpenOptions) -> Re
 
 fn open_layers_whole(path: &str, options: &VectorOpenOptions, batch: usize) -> Result<Vec<FeatureReader>> {
     let ds = crate::open_vector(path, options)?;
-    Ok(ds.into_resolved_layers().into_iter().map(|l| FeatureReader::whole(l, batch)).collect())
+    let driver = ds.driver;
+    Ok(ds.into_resolved_layers().into_iter().map(|l| FeatureReader::whole(l, batch).with_driver(driver)).collect())
 }
 
 // Writers
@@ -2791,6 +2861,19 @@ fn select_early(reader: &mut FeatureReader, o: &VectorTranslateOptions) -> Resul
         reader.skip_geometry()?;
     }
     Ok(())
+}
+
+/// Has `reader`, narrowed by [`select_early`], keep the columns `translator` writes for a GeoParquet
+/// writer (see [`FeatureSource::store_columns`]): its features have the values of the fields `-where`
+/// tests only.
+#[cfg(feature = "parquet")]
+fn store_columns(reader: &mut FeatureReader, translator: &Translator, options: &ConvertOptions) -> Result<Option<StoredColumns>> {
+    let expression = options.translate.where_clause.as_deref().map(crate::ops::sql::Expression::parse).transpose()?;
+    let schema = &reader.layer.schema;
+    let used: Vec<usize> =
+        expression.iter().flat_map(|e| e.fields()).filter_map(|name| crate::ops::sql::field_index(schema, name)).collect();
+    // The members of a struct that were selected with `--select` keep the names they were selected by.
+    Ok(reader.source.store_columns(&used, &translator.source_fields(), options.translate.select.is_none(), &options.write.parquet))
 }
 
 /// Whether the writer of a driver needs a [`LayerProfile`] of the features of `layer` (its
@@ -3895,6 +3978,8 @@ pub struct ConvertOptions {
     /// The number of features read, translated and written at a time (fewer when they take
     /// more than [`CHUNK_BYTES`]).
     pub chunk_size: usize,
+    /// How to treat an existing output.
+    pub mode: WriteMode,
 }
 
 impl Default for ConvertOptions {
@@ -3904,12 +3989,14 @@ impl Default for ConvertOptions {
             translate: VectorTranslateOptions::default(),
             write: VectorWriteOptions::default(),
             chunk_size: DEFAULT_CHUNK,
+            mode: WriteMode::Create,
         }
     }
 }
 
 /// Whether [`convert`] streams a conversion from `src` to `dst`, rather than reading the layers
 /// whole: both formats are read and written as streams, and no option needs the whole layer.
+/// An append never streams, and an overwrite does when nothing of the existing file is kept.
 /// OpenStreetMap PBF files (`.pbf`) stream when their header says they are sorted by type then id,
 /// as most are; files that turn out not to be are then converted whole.
 pub fn can_convert_stream(src: &str, dst: &str, options: &ConvertOptions) -> bool {
@@ -3931,7 +4018,13 @@ pub fn can_convert_stream(src: &str, dst: &str, options: &ConvertOptions) -> boo
     let pbf = || input == Some(VectorDriver::OSM) && ext.as_deref() == Some("pbf") && osm_sorted(src);
     // Last: for a remote file, it reads the file.
     let raster_only_gpkg = || input == Some(VectorDriver::GPKG) && gpkg_is_raster_only(src);
-    options.translate.sql.is_none()
+    let replaces = match options.mode {
+        WriteMode::Create => true,
+        WriteMode::Overwrite => overwrite_replaces_file(dst, options.write.driver),
+        WriteMode::Append => false,
+    };
+    replaces
+        && options.translate.sql.is_none()
         && !options.write.preserve_fid
         && out.is_some_and(can_write_stream)
         && (input.is_some_and(can_read_stream) || pbf())
@@ -4009,8 +4102,9 @@ fn osm_sorted(src: &str) -> bool {
     }
 }
 
-/// Whether writing `dst` would overwrite `src` (the same file, or the same shapefile through
-/// another of its files): such conversions read the input whole before writing.
+/// Whether writing `dst` would overwrite `src` (the same file, under any name or hard link, or the
+/// same shapefile through another of its files): such conversions read the input whole before
+/// writing.
 pub(crate) fn same_dataset(src: &str, dst: &str, output: VectorDriver) -> bool {
     let path = if output == VectorDriver::Shapefile { shapefile::output_path(dst) } else { dst.into() };
     let dst = path.to_string_lossy();
@@ -4025,6 +4119,20 @@ pub(crate) fn same_dataset(src: &str, dst: &str, output: VectorDriver) -> bool {
     if let (Ok(a), Ok(b)) = (std::fs::canonicalize(src), std::fs::canonicalize(dst.as_ref()))
         && a == b
     {
+        return true;
+    }
+    // A hard link to it. A Shapefile is written into the files that are there, any of which may be
+    // one the input is read from.
+    let linked = if output == VectorDriver::Shapefile {
+        let input = std::path::Path::new(src);
+        let shapefile_input = VectorDriver::for_extension(src) == Some(VectorDriver::Shapefile);
+        let parts = ["shp", "shx", "dbf"].iter().filter(|_| shapefile_input).filter_map(|ext| shapefile::sidecar(input, ext));
+        let written = ["shp", "shx", "dbf", "cpg", "prj"].map(|ext| if ext == "shp" { path.clone() } else { path.with_extension(ext) });
+        parts.chain([input.to_path_buf()]).any(|read| written.iter().any(|file| crate::ops::same_file(&read, file)))
+    } else {
+        crate::ops::same_file(src, dst.as_ref())
+    };
+    if linked {
         return true;
     }
     match (key(src), key(&dst)) {
@@ -4047,7 +4155,13 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     // The source is read by the driver its name points to (OpenStreetMap files by a reader of their
     // own), as `open_vector` reads it: judged as that open judges a dataset.
     crate::formats::check_allowed(src, Some(crate::formats::Kind::Vector))?;
-    if options.write.preserve_fid {
+    if options.mode != WriteMode::Create && can_convert_stream(src, dst, options) {
+        // An overwrite that keeps nothing of the file: a new one, written under the lock of updates.
+        #[cfg(fs)]
+        let _lock = crate::update_lock::UpdateLock::beside(dst)?;
+        return convert(src, dst, &ConvertOptions { mode: WriteMode::Create, ..options.clone() });
+    }
+    if options.write.preserve_fid || options.mode != WriteMode::Create {
         return convert_whole(src, dst, options);
     }
     if let Some(done) = convert_osm(src, dst, options) {
@@ -4164,12 +4278,24 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     // without the first pass that found its fields, a remote FlatGeobuf file from its one download),
     // before the selection below narrows it; one that cannot is opened again. A layer that needs no
     // profile is not reopened.
-    let profiled = Translator::new(reader.layer(), &options.translate).is_ok_and(|t| profile_first(driver, t.schema(), &options.write));
+    // Between GeoParquet files, neither: the columns are written as the source stores them. Only a
+    // GeoArrow geometry column takes its type from the features.
+    #[cfg(feature = "parquet")]
+    let stores = driver == VectorDriver::Parquet && !options.write.parquet.sort_by_bbox && options.translate.keeps_rows();
+    #[cfg(not(feature = "parquet"))]
+    let stores = false;
+    let unprofiled = stores && options.write.parquet.geometry_encoding == Default::default();
+    let profiled = !(unprofiled && VectorDriver::for_extension(src) == Some(VectorDriver::Parquet))
+        && Translator::new(reader.layer(), &options.translate).is_ok_and(|t| profile_first(driver, t.schema(), &options.write));
     let again = if profiled { reader.reopen().and_then(Result::ok) } else { None };
     reader.set_chunk_bytes(chunk_bytes);
     select_early(&mut reader, &options.translate)?;
     let mut translator = Translator::new(reader.layer(), &options.translate)?;
-    let profile = if profile_first(driver, translator.schema(), &options.write) {
+    #[cfg(feature = "parquet")]
+    let stored = if stores { store_columns(&mut reader, &translator, options)? } else { None };
+    #[cfg(feature = "parquet")]
+    let unprofiled = unprofiled && stored.is_some();
+    let profile = if !unprofiled && profile_first(driver, translator.schema(), &options.write) {
         let mut first = match again {
             Some(again) => again,
             None => open_layers(src, &options.open, chunk)?.remove(0),
@@ -4188,7 +4314,27 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
         None
     };
     let schema = translator.schema().clone();
-    let next = move || if translator.is_done() { Ok(None) } else { reader.read_chunk(chunk)?.map(|c| translator.apply(c)).transpose() };
+    #[cfg(feature = "parquet")]
+    let profile = match &stored {
+        Some(stored) => {
+            let mut p = profile.unwrap_or_else(|| LayerProfile::new(&schema));
+            p.stored = Some(stored.clone());
+            Some(p)
+        }
+        None => profile,
+    };
+    let next = move || {
+        if translator.is_done() {
+            return Ok(None);
+        }
+        let Some(c) = reader.read_chunk(chunk)? else { return Ok(None) };
+        // The chunks before this one are written.
+        #[cfg(feature = "parquet")]
+        if let (Some(stored), Some(f)) = (&stored, c.features.first()) {
+            stored.drop_before(f.fid);
+        }
+        translator.apply(c).map(Some)
+    };
     if write_layer(dst, driver, &schema, profile.as_ref(), &options.write, next)? {
         return Ok(());
     }
@@ -4245,7 +4391,10 @@ pub(crate) fn write_layer(
 /// Writes the chunks `next` gives with `write` until `next` gives `None`: the next chunk is read
 /// on another thread while one is written (in turn on WebAssembly), so that writing, often
 /// serial, does not keep the threads reading idle. At most one chunk waits to be written.
-fn write_ahead(mut next: impl FnMut() -> Result<Option<Layer>> + Send, mut write: impl FnMut(Layer) -> Result<()>) -> Result<()> {
+pub(crate) fn write_ahead(
+    mut next: impl FnMut() -> Result<Option<Layer>> + Send,
+    mut write: impl FnMut(Layer) -> Result<()>,
+) -> Result<()> {
     #[cfg(target_family = "wasm")]
     {
         while let Some(c) = next()? {
@@ -4286,10 +4435,10 @@ fn convert_whole(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     if output.is_some_and(|d| d.holds_style_table()) {
         let write = crate::VectorWriteOptions { style_table: ds.style_table, ..options.write.clone() };
         let layers = crate::ops::vector_filter::translate_owned(ds.layers, &options.translate)?;
-        return crate::write_vector(&layers, dst, &write);
+        return write_vector_with_mode(&layers, dst, &write, options.mode);
     }
     let layers = crate::ops::vector_filter::translate_owned(ds.into_resolved_layers(), &options.translate)?;
-    crate::write_vector(&layers, dst, &options.write)
+    write_vector_with_mode(&layers, dst, &options.write, options.mode)
 }
 
 fn output_driver(dst: &str, options: &ConvertOptions) -> VectorDriver {

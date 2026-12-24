@@ -183,7 +183,7 @@ fn base_node(root: &Node) -> Option<&Node> {
 
 fn horizontal(s: &SpatialRef, wkt: &str, anchors: Anchors) -> Result<Value> {
     let root = wkt1::parse(wkt).ok_or_else(|| unsupported("an unreadable WKT"))?;
-    let def = Def::new(s)?;
+    let def = Def::shared(s)?;
     let entry = s.epsg.and_then(epsg::get);
     let base = base_node(&root).ok_or_else(|| unsupported("a CRS without geodetic datum"))?;
     // The WGS 84 and ETRS89 ensembles are static in PROJJSON. A CRS without code on a dynamic

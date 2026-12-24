@@ -281,14 +281,29 @@ impl VirtualRaster {
             original_gt[5] * scale_y,
         ];
         let dstgt = target.geo_transform();
+        let mut metadata = String::new();
+        // Without the characters XML does not allow, as `gdalwarp -of VRT` (GDAL 3.13.3) writes them.
+        let legal = |s: &str| s.chars().filter(|&c| super::is_xml_char(c)).collect::<String>();
+        let legal_items = |items: &[(String, String)]| items.iter().map(|(k, v)| (legal(k), legal(v))).collect::<Vec<_>>();
+        super::append_vrt_metadata(&mut metadata, "", None, &legal_items(&target.raster.metadata))?;
         let mut bands = String::new();
         let mut mappings = String::new();
         for band in 1..=header.raster.bands {
             let dest_nodata = target.band_nodata(band);
             let nd = dest_nodata.map(|v| format!("<NoDataValue>{}</NoDataValue>", super::fmt_number(v))).unwrap_or_default();
+            let mut info = String::new();
+            if let Some(meta) = target.band_metadata.get(band - 1) {
+                super::append_vrt_metadata(&mut info, "", None, &legal_items(&meta.items))?;
+                if let Some(description) = &meta.description {
+                    info += &format!("<Description>{}</Description>", xml::escape_filename(&legal(description)));
+                }
+                if let Some(unit) = &meta.unit {
+                    info += &format!("<UnitType>{}</UnitType>", xml::escape(&legal(unit)));
+                }
+            }
             bands += &format!(
-                "<VRTRasterBand band=\"{band}\" dataType=\"{}\" subClass=\"VRTWarpedRasterBand\">{nd}</VRTRasterBand>",
-                crate::ops::data_type_name(target.raster.data_type)
+                "<VRTRasterBand band=\"{band}\" dataType=\"{}\" subClass=\"VRTWarpedRasterBand\">{info}{nd}</VRTRasterBand>",
+                crate::ops::data_type_name(target.raster.data_type),
             );
             let srcnd = match &options.src_nodata {
                 Nodata::None => None,
@@ -378,7 +393,7 @@ impl VirtualRaster {
             extra_options += "<Option name=\"SAMPLE_STEPS\">ALL</Option>";
         }
         Self::from_xml(&format!(
-            "<VRTDataset rasterXSize=\"{}\" rasterYSize=\"{}\" subClass=\"VRTWarpedDataset\"><SRS>{}</SRS><GeoTransform>{}</GeoTransform>{bands}<BlockXSize>512</BlockXSize><BlockYSize>128</BlockYSize><SrcOvrLevel>{source_level}</SrcOvrLevel><GDALWarpOptions><WarpMemoryLimit>{}</WarpMemoryLimit><ResampleAlg>{alg}</ResampleAlg><WorkingDataType>Unknown</WorkingDataType><Option name=\"INIT_DEST\">NO_DATA</Option><Option name=\"UNIFIED_SRC_NODATA\">{unified_option}</Option>{extra_options}<SourceDataset relativeToVRT=\"0\">{}</SourceDataset>{open_options}<Transformer>{transformer}</Transformer><BandList>{mappings}</BandList></GDALWarpOptions></VRTDataset>",
+            "<VRTDataset rasterXSize=\"{}\" rasterYSize=\"{}\" subClass=\"VRTWarpedDataset\"><SRS>{}</SRS><GeoTransform>{}</GeoTransform>{metadata}{bands}<BlockXSize>512</BlockXSize><BlockYSize>128</BlockYSize><SrcOvrLevel>{source_level}</SrcOvrLevel><GDALWarpOptions><WarpMemoryLimit>{}</WarpMemoryLimit><ResampleAlg>{alg}</ResampleAlg><WorkingDataType>Unknown</WorkingDataType><Option name=\"INIT_DEST\">NO_DATA</Option><Option name=\"UNIFIED_SRC_NODATA\">{unified_option}</Option>{extra_options}<SourceDataset relativeToVRT=\"0\">{}</SourceDataset>{open_options}<Transformer>{transformer}</Transformer><BandList>{mappings}</BandList></GDALWarpOptions></VRTDataset>",
             target.raster.cols,
             target.raster.rows,
             xml::escape(&srs(&dst_srs)),

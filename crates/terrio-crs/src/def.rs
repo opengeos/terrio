@@ -26,7 +26,7 @@ use super::projections::{self, Proj, Setup};
 use super::rotation::{ObTran, Rotation};
 use super::{SpatialRef, epsg, grid, keywords, route, wkt1, wkt2};
 use crate::{Error, Result};
-use std::collections::{HashMap, hash_map::RandomState};
+use std::collections::{BTreeMap, HashMap, hash_map::RandomState};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// A CRS ready for coordinate transformations.
@@ -445,13 +445,23 @@ impl Proj for WbProj {
     }
 }
 
+/// A memoized CRS definition with its estimated byte size and recency stamp.
+struct MemoEntry {
+    crs: SpatialRef,
+    def: Arc<Def>,
+    size: usize,
+    stamp: u64,
+}
+
 /// The definitions built, by the hash of their CRS (taken before the lock) and then the CRS, while
 /// the grids found stay the same ([`grid::epoch`]), with the bytes they count against the memo's
 /// bound.
 #[derive(Default)]
 struct Memo {
     epoch: (u64, u64),
-    defs: HashMap<u64, Vec<(SpatialRef, Arc<Def>)>>,
+    defs: HashMap<u64, Vec<MemoEntry>>,
+    lru: BTreeMap<u64, u64>,
+    clock: u64,
     bytes: usize,
 }
 
@@ -513,7 +523,8 @@ impl Def {
     /// `size_of::<Def>()`, and the `Arc<Op>` pointer slots of its lists of transformations. It does
     /// not count private heap inside a definition (such as projection parameters), shared `Arc`
     /// targets, or lazily loaded grids retained by a definition's transformations until the next
-    /// cache reset, grid registration, or memo overflow. When full, it is emptied and fills again.
+    /// cache reset, grid registration, or memo overflow. When full, the least-recently-used
+    /// definitions are evicted until the new definition fits.
     /// A definition larger than that, one built under `grid::without_grids` (where no grid counts
     /// as found), and a failure are not kept.
     pub(crate) fn shared(s: &SpatialRef) -> Result<Arc<Self>> {
@@ -531,11 +542,19 @@ impl Def {
     ) -> Result<Arc<Self>> {
         let (epoch, hash) = (current_epoch(), memo_hash(s));
         {
-            let m = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            let m = &mut *guard;
             if m.epoch == epoch
-                && let Some((_, d)) = m.defs.get(&hash).and_then(|v| v.iter().find(|(k, _)| k == s))
+                && let Some(bucket) = m.defs.get_mut(&hash)
+                && let Some(entry) = bucket.iter_mut().find(|e| e.crs == *s)
             {
-                return Ok(d.clone());
+                m.lru.remove(&entry.stamp);
+                m.clock += 1;
+                let stamp = m.clock;
+                entry.stamp = stamp;
+                let def = entry.def.clone();
+                m.lru.insert(stamp, hash);
+                return Ok(def);
             }
         }
         // Built without the lock: a definition may need others (a compound CRS's horizontal one).
@@ -548,25 +567,53 @@ impl Def {
         if size > 1 << 20 {
             return Ok(d);
         }
-        // The definitions forgotten are dropped after the lock is released.
+        // The definitions forgotten or evicted are dropped after the lock is released.
         let mut forgotten = None;
+        let mut evicted = Vec::new();
+        let mut existing = None;
         {
-            let mut m = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            let m = &mut *guard;
             // Not kept when the grids changed meanwhile: it may hold transformations they no
             // longer give.
             if epoch == current_epoch() {
-                if m.epoch != epoch || m.bytes + size > 1 << 20 {
-                    forgotten = Some(std::mem::replace(&mut *m, Memo { epoch, ..Default::default() }));
+                if m.epoch != epoch {
+                    forgotten = Some(std::mem::replace(m, Memo { epoch, ..Default::default() }));
                 }
-                let same = m.defs.entry(hash).or_default();
-                if !same.iter().any(|(k, _)| k == s) {
-                    same.push((s.clone(), d.clone()));
+                if let Some(bucket) = m.defs.get_mut(&hash)
+                    && let Some(entry) = bucket.iter_mut().find(|e| e.crs == *s)
+                {
+                    m.lru.remove(&entry.stamp);
+                    m.clock += 1;
+                    let stamp = m.clock;
+                    entry.stamp = stamp;
+                    existing = Some(entry.def.clone());
+                    m.lru.insert(stamp, hash);
+                } else {
+                    while m.bytes + size > 1 << 20 {
+                        let Some((oldest_stamp, oldest_hash)) = m.lru.pop_first() else { break };
+                        if let Some(bucket) = m.defs.get_mut(&oldest_hash)
+                            && let Some(idx) = bucket.iter().position(|e| e.stamp == oldest_stamp)
+                        {
+                            let removed = bucket.swap_remove(idx);
+                            let empty = bucket.is_empty();
+                            m.bytes -= removed.size;
+                            evicted.push(removed);
+                            if empty {
+                                m.defs.remove(&oldest_hash);
+                            }
+                        }
+                    }
+                    m.clock += 1;
+                    let stamp = m.clock;
+                    m.defs.entry(hash).or_default().push(MemoEntry { crs: s.clone(), def: d.clone(), size, stamp });
+                    m.lru.insert(stamp, hash);
                     m.bytes += size;
                 }
             }
         }
-        drop(forgotten);
-        Ok(d)
+        drop((forgotten, evicted));
+        Ok(existing.unwrap_or(d))
     }
 
     /// The definition of a CRS, built anew (see [`Def::new`]).
@@ -620,8 +667,8 @@ impl Def {
             d.dynamic = e.dynamic;
             d.area = e.area;
             d.body = Some(399);
-            // A WKT identified as this code but with its own TOWGS84: GDAL uses that shift (not
-            // over a PROJ4 extension, which describes the whole CRS). Not over Web Mercator's
+            // A WKT identified as this code but with its own TOWGS84 uses that shift (not over a
+            // PROJ4 extension, which describes the whole CRS). Not over Web Mercator's
             // `+nadgrids=@null` (its registry WKT's extension), which wins over `+towgs84` as in a
             // PROJ string: PROJ 9.8.1 places ESRI's WGS_1984_Web_Mercator_Auxiliary_Sphere with a
             // TOWGS84, zero or not, as EPSG:3857 (a shift on the projection's sphere put 45°N 30 km
@@ -629,7 +676,7 @@ impl Def {
             if s.proj4.is_none()
                 && let Some(w) = s.wkt.as_deref().filter(|w| *w != e.wkt && super::proj4_extension(w).is_none())
                 && let Some(t) = wkt_towgs84(w)
-                && !super::proj4_extension(&e.wkt).is_some_and(|p| p.split_whitespace().any(|t| t == "+nadgrids=@null"))
+                && !super::proj4_extension(&e.wkt).is_some_and(|p| p.split_whitespace().any(|tok| tok == "+nadgrids=@null"))
             {
                 d.ops = vec![Arc::new(Op::world(datum::towgs84_steps(d.ell, &t)))];
                 // PROJ reads it as a `BOUNDCRS` to WGS 84 over the code's datum, into which it
@@ -1244,7 +1291,7 @@ impl Def {
         };
         let found = datums.iter().flat_map(|d| epsg::geographic_on(*d)).copied().filter(|g| !epsg::is_deprecated(*g)).find_map(|g| {
             let e = epsg::get(g).filter(|e| e.proj.starts_with("+proj=longlat") && !e.three_d && !e.ops.is_empty())?;
-            let registered = Def::new(&SpatialRef { epsg: Some(g), ..Default::default() }).ok()?;
+            let registered = Def::shared(&SpatialRef { epsg: Some(g), ..Default::default() }).ok()?;
             (registered.pm == 0.0).then_some((e, registered.ell))
         });
         let Some((e, registered)) = found else { return };
@@ -1896,12 +1943,17 @@ impl Def {
 
     /// Whether both CRSs are on the same datum, so that no datum transformation is needed.
     pub fn same_datum(&self, other: &Def) -> bool {
+        self.same_datum_in(other, false)
+    }
+
+    /// Whether both CRSs are on the same datum under `all`'s grid-availability policy.
+    pub(crate) fn same_datum_in(&self, other: &Def, all: bool) -> bool {
         if self.iau_datum.is_some() || other.iau_datum.is_some() {
             return self.iau_datum == other.iau_datum;
         }
         match (self.datum, other.datum) {
             (Some(a), Some(b)) => a == b,
-            _ => self.ops == other.ops,
+            _ => self.ops_in(all) == other.ops_in(all),
         }
     }
 
@@ -1950,9 +2002,10 @@ impl Def {
 
     /// For a CRS PROJ reads as bound to a hub CRS (a WKT 2 `BOUNDCRS`, a `+towgs84` or
     /// `+nadgrids` shift to WGS 84) and that has no geographic CRS of its own: the hub CRS, and the
-    /// shift into it. The hub has no area of its own, as PROJ gives the bound CRS none
-    /// (`getExtent`), so the search from it is for the other CRS's area.
-    pub fn hub(&self) -> Option<(Def, Arc<Op>)> {
+    /// shift into it, under `all`'s grid-availability policy. The hub has no area of its own, as
+    /// PROJ gives the bound CRS none (`getExtent`), so the search from it is for the other CRS's
+    /// area.
+    pub(crate) fn hub_in(&self, all: bool) -> Option<(Def, Arc<Op>)> {
         if self.geog.is_some() {
             return None;
         }
@@ -1961,7 +2014,7 @@ impl Def {
             hub.area = None;
             return Some((hub, shift.clone()));
         }
-        match self.ops.as_slice() {
+        match self.ops_in(all).as_ref() {
             [op] if !op.ballpark && !op.steps.is_empty() => {
                 let mut wgs84 = Def::new(&SpatialRef { epsg: Some(4326), ..Default::default() }).ok()?;
                 wgs84.area = None;
@@ -1976,7 +2029,14 @@ impl Def {
         &self.ops
     }
 
+    /// The definition's operations under `all`: the grid-inclusive list when `all` is true and
+    /// the definition has one, otherwise the operations as built (filtered to the grids found).
+    pub(crate) fn ops_in(&self, all: bool) -> std::borrow::Cow<'_, [Arc<Op>]> {
+        if all && let Some(ops) = self.adjustable_all_ops() { std::borrow::Cow::Owned(ops) } else { std::borrow::Cow::Borrowed(&self.ops) }
+    }
+
     /// A definition with all registered grid operations, including unavailable grids.
+    #[cfg(test)]
     pub fn with_all_operations(&self) -> Self {
         let mut out = self.clone();
         if let Some(all) = self.adjustable_all_ops() {
@@ -1998,21 +2058,22 @@ impl Def {
     /// for an EPSG geographic 3D or geocentric CRS whose own are those into WGS 84 (3D): from
     /// WGS 84 (`target`), or beside a CRS without heights (`beside_heights` false), when they
     /// differ (ONGD14 from WGS 84; LUREF beside WGS 84 (2D)). Before [`Def::beside_2d`], which
-    /// sets how they keep heights.
-    pub fn facing(&mut self, target: bool, beside_heights: bool) {
+    /// sets how they keep heights. Copy-on-write on `Arc<Def>` avoids cloning 2D CRSs.
+    pub(crate) fn facing_shared(def: &mut Arc<Self>, target: bool, beside_heights: bool) {
         let direction = match (target, beside_heights) {
             (false, true) => return,
             (true, true) => epsg::Direction::From3d,
             (false, false) => epsg::Direction::Into2d,
             (true, false) => epsg::Direction::From2d,
         };
-        let Some(code) = self.registered_3d().and(self.code) else { return };
+        let Some(code) = def.registered_3d().and(def.code) else { return };
         let Some((ops, grid_ops)) = epsg::directed(code, direction) else { return };
-        self.ops = epsg::usable(ops, grid_ops);
-        self.all_ops = Some(if grid_ops.is_empty() { ops } else { grid_ops }.clone());
+        let d = Arc::make_mut(def);
+        d.ops = epsg::usable(ops, grid_ops);
+        d.all_ops = Some(epsg::usable_in(ops, grid_ops, true));
     }
 
-    /// The explicit all-grid list, or the registered list `with_all_operations` selects: a
+    /// The explicit all-grid list, or the registered list `ops_in(true)` selects: a
     /// geographic 3D or geocentric CRS's own (GDA94 (geocentric) goes through WGS 84 (G1762),
     /// which GDA94's list has not), else its geographic CRS's grid list.
     fn adjustable_all_ops(&self) -> Option<Vec<Arc<Op>>> {
@@ -2020,7 +2081,7 @@ impl Def {
             return Some(all.clone());
         }
         if let Some(e) = self.registered_3d() {
-            return Some(if e.grid_ops.is_empty() { &e.ops } else { &e.grid_ops }.clone());
+            return Some(epsg::usable_in(&e.ops, &e.grid_ops, true));
         }
         self.geog.and_then(epsg::get).filter(|e| !e.grid_ops.is_empty()).map(|e| e.grid_ops.clone())
     }
@@ -2183,7 +2244,7 @@ impl Def {
             // A CRS PROJ finds by the name of a WKT terrio reads as no code: the WKT matches it
             // when terrio reads them alike (conversion, ellipsoid, datum).
             let alike = |found: u32| {
-                Def::new(&SpatialRef { epsg: Some(found), ..Default::default() }).is_ok_and(|f| {
+                Def::shared(&SpatialRef { epsg: Some(found), ..Default::default() }).is_ok_and(|f| {
                     self.same_conversion_within(&f, 1e-6)
                         && crate::fits::same_ellipsoid(&self.ell, &f.ell)
                         && self.datum.is_some()
@@ -2954,6 +3015,37 @@ mod endpoint_height_policy_tests {
     }
 
     #[test]
+    fn same_datum_in_and_hub_in_match_with_all_operations() {
+        crate::grid::without_grids(|| {
+            let epsg = Def::new(&SpatialRef::from_epsg(4938).unwrap()).unwrap().geographic_endpoint();
+            let mut datumless = epsg.clone();
+            datumless.datum = None;
+            datumless.geog = None;
+            datumless.code = None;
+            datumless.all_ops = None;
+
+            assert!(epsg.same_datum(&datumless));
+            assert!(!epsg.same_datum_in(&datumless, true));
+            assert_eq!(epsg.same_datum_in(&datumless, true), epsg.with_all_operations().same_datum(&datumless.with_all_operations()));
+            assert!(route::Route::new(&epsg, &datumless).same_datum());
+            assert!(!route::Route::all(&epsg, &datumless).same_datum());
+
+            let shift = Arc::new(Op::world(datum::helmert_steps(datumless.ell, datumless.ell, &[10.0, 0.0, 0.0])));
+            let grid_op = Arc::new(Op::world(datum::nadgrids_steps("/nonexistent/terrio-grid.tif")));
+            let mut hub_def = Def::new(&SpatialRef::from_epsg(4326).unwrap()).unwrap();
+            hub_def.geog = None;
+            hub_def.bound = None;
+            hub_def.code = None;
+            hub_def.ops = vec![shift.clone()];
+            hub_def.all_ops = Some(vec![grid_op, shift]);
+
+            assert!(hub_def.hub_in(false).is_some());
+            assert!(hub_def.hub_in(true).is_none());
+            assert_eq!(hub_def.hub_in(true).is_some(), hub_def.with_all_operations().hub_in(false).is_some());
+        });
+    }
+
+    #[test]
     fn height_policy_survives_expanding_registered_operations() {
         let base = Def::new(&SpatialRef::from_epsg(5332).unwrap()).unwrap().geographic_endpoint();
         assert!(base.all_ops.is_none());
@@ -3030,7 +3122,7 @@ mod memo_tests {
         assert!(!Arc::ptr_eq(&first, &Def::shared(&s).unwrap()));
     }
 
-    /// When the memo overflows its 1 MiB bound, earlier definitions are forgotten.
+    /// When the memo overflows its 1 MiB bound, the least-recently-used definitions are evicted.
     #[test]
     fn evicts_earlier_definitions_when_the_memo_overflows() {
         let cache = Mutex::new(Memo::default());
@@ -3041,14 +3133,20 @@ mod memo_tests {
         let a2 = Def::shared_in(&s2, &cache, epoch, Def::build).unwrap();
         assert!(Arc::ptr_eq(&a1, &Def::shared_in(&s1, &cache, epoch, Def::build).unwrap()));
         assert!(Arc::ptr_eq(&a2, &Def::shared_in(&s2, &cache, epoch, Def::build).unwrap()));
+        // Touch s1 so s2 becomes the least-recently-used entry before s3 overflows the 1 MiB bound.
+        assert!(Arc::ptr_eq(&a1, &Def::shared_in(&s1, &cache, epoch, Def::build).unwrap()));
         let a3 = Def::shared_in(&s3, &cache, epoch, Def::build).unwrap();
         assert!(Arc::ptr_eq(&a3, &Def::shared_in(&s3, &cache, epoch, Def::build).unwrap()));
         {
             let m = cache.lock().unwrap_or_else(PoisonError::into_inner);
-            assert!(!m.defs.values().flatten().any(|(k, _)| k == &s1 || k == &s2), "earlier definitions remained in memo after overflow");
-            assert!(m.defs.values().flatten().any(|(k, _)| k == &s3), "triggering definition was not kept after overflow");
+            assert!(!m.defs.values().flatten().any(|e| e.crs == s2), "least-recently-used definition remained in memo after overflow");
+            assert!(m.defs.values().flatten().any(|e| e.crs == s1), "recently-used definition was evicted unnecessarily");
+            assert!(m.defs.values().flatten().any(|e| e.crs == s3), "triggering definition was not kept after overflow");
+            assert_eq!(m.lru.len(), 2);
+            assert!(m.bytes <= 1 << 20);
         }
-        assert!(!Arc::ptr_eq(&a1, &Def::shared_in(&s1, &cache, epoch, Def::build).unwrap()));
+        assert!(Arc::ptr_eq(&a1, &Def::shared_in(&s1, &cache, epoch, Def::build).unwrap()));
+        assert!(!Arc::ptr_eq(&a2, &Def::shared_in(&s2, &cache, epoch, Def::build).unwrap()));
     }
 
     /// A definition built across a grid-epoch change is discarded instead of being memoized.
@@ -3069,7 +3167,7 @@ mod memo_tests {
         .unwrap();
         {
             let m = cache.lock().unwrap_or_else(PoisonError::into_inner);
-            assert!(!m.defs.values().flatten().any(|(k, _)| k == &s), "stale definition built across an epoch change was memoized");
+            assert!(!m.defs.values().flatten().any(|e| e.crs == s), "stale definition built across an epoch change was memoized");
         }
         let kept = Def::shared_in(&s, &cache, || epoch.get(), Def::build).unwrap();
         assert!(!Arc::ptr_eq(&discarded, &kept));

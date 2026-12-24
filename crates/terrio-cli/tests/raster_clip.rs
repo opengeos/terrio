@@ -166,3 +166,28 @@ fn raster_clip_of_a_masked_source_keeps_the_window_mask_in_geotiff_and_refuses_p
     ok(d, &["raster-clip", "masked.tif", "poly.png", "--geometry", TRIANGLE, "--geometry-crs", "EPSG:32613"]);
     assert!(d.join("poly.png").exists());
 }
+
+#[test]
+fn warp_keeps_metadata_items_unless_nomd() {
+    let t = tempfile::tempdir().unwrap();
+    let d = t.path();
+    let cfg = RasterConfig {
+        cols: 4,
+        rows: 4,
+        cell_size: 1.0,
+        crs: terrio::raster::CrsInfo::from_epsg(32613),
+        metadata: vec![("SENSOR".into(), "ETM".into())],
+        ..Default::default()
+    };
+    write(d, "src.tif", cfg, vec![1.0; 16]);
+    let sensor = |name: &str| {
+        let items = terrio::open_raster(d.join(name).to_str().unwrap()).unwrap().raster.metadata;
+        items.into_iter().find(|(k, _)| k == "SENSOR").map(|(_, v)| v)
+    };
+    ok(d, &["warp", "src.tif", "kept.tif"]);
+    assert_eq!(sensor("kept.tif").as_deref(), Some("ETM"));
+    ok(d, &["convert", "src.tif", "converted.tif", "--t-srs", "EPSG:32614"]);
+    assert_eq!(sensor("converted.tif").as_deref(), Some("ETM"));
+    ok(d, &["warp", "--nomd", "src.tif", "none.tif"]);
+    assert_eq!(sensor("none.tif"), None);
+}

@@ -329,13 +329,26 @@ pub struct LayerProfile {
     /// The geometries' profile.
     pub geometry: GeometryProfile,
     types: Vec<FieldType>,
+    /// The columns a GeoParquet writer takes from the GeoParquet source instead of the features.
+    #[cfg(feature = "parquet")]
+    pub(crate) stored: Option<super::geoparquet_stored::StoredColumns>,
 }
 
 impl LayerProfile {
     /// An empty profile for the features of `layer` (its fields; its features are not read).
     pub fn new(layer: &Layer) -> Self {
-        let types: Vec<FieldType> = layer.schema.fields().iter().map(|f| f.field_type).collect();
-        Self { count: 0, fields: vec![FieldProfile::default(); types.len()], geometry: GeometryProfile::default(), types }
+        Self::of_types(layer.schema.fields().iter().map(|f| f.field_type).collect())
+    }
+
+    fn of_types(types: Vec<FieldType>) -> Self {
+        Self {
+            count: 0,
+            fields: vec![FieldProfile::default(); types.len()],
+            geometry: GeometryProfile::default(),
+            types,
+            #[cfg(feature = "parquet")]
+            stored: None,
+        }
     }
 
     /// The profile of a layer's features.
@@ -352,12 +365,7 @@ impl LayerProfile {
             return self.add_seq(features);
         }
         let parts = crate::par::map_range(features.len().div_ceil(PART), |i| {
-            let mut p = Self {
-                count: 0,
-                fields: vec![FieldProfile::default(); self.types.len()],
-                geometry: GeometryProfile::default(),
-                types: self.types.clone(),
-            };
+            let mut p = Self::of_types(self.types.clone());
             p.add_seq(&features[i * PART..((i + 1) * PART).min(features.len())]);
             p
         });

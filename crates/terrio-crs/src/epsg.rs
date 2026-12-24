@@ -815,15 +815,29 @@ pub(crate) fn directed(code: u32, direction: Direction) -> Option<&'static OpLis
     Some(t.directed.get(&(code, direction))?.get(&t.text, |ids| t.lists(ids)))
 }
 
+/// Whether `op` may be used when `all` is true (every grid counts as present) or only
+/// currently available grids count.
+pub(crate) fn op_usable_in(op: &Op, all: bool) -> bool {
+    all || op.available()
+}
+
+/// [`usable`], or the full grid-inclusive list when `all` is true.
+pub(crate) fn usable_in(ops: &[Arc<Op>], grid_ops: &[Arc<Op>], all: bool) -> Vec<Arc<Op>> {
+    if grid_ops.is_empty() {
+        return ops.to_vec();
+    }
+    if all {
+        return grid_ops.to_vec();
+    }
+    let kept: Vec<Arc<Op>> = grid_ops.iter().filter(|o| op_usable_in(o, false)).cloned().collect();
+    if kept.iter().any(|o| o.needs_grids() && !o.ballpark) { kept } else { ops.to_vec() }
+}
+
 /// The operations GDAL uses given the grids that can be found: those listed with grids, without
 /// the ones whose grids are missing, when at least one operation needing grids remains; else
 /// those listed without grids.
 pub(crate) fn usable(ops: &[Arc<Op>], grid_ops: &[Arc<Op>]) -> Vec<Arc<Op>> {
-    if grid_ops.is_empty() {
-        return ops.to_vec();
-    }
-    let kept: Vec<Arc<Op>> = grid_ops.iter().filter(|o| o.available()).cloned().collect();
-    if kept.iter().any(|o| o.needs_grids() && !o.ballpark) { kept } else { ops.to_vec() }
+    usable_in(ops, grid_ops, false)
 }
 
 /// Starts loading the table in the background, for work that will need it after reading its
@@ -1342,19 +1356,13 @@ pub(crate) fn registry() -> &'static Registry {
     })
 }
 
-/// The direct transformations from one geographic CRS to another (those GDAL uses given the
-/// grids available), and whether they run in reverse (the table holds each pair once).
-pub(crate) fn pair(from: u32, to: u32) -> Option<(Vec<Arc<Op>>, bool)> {
+/// The direct transformations from one geographic CRS to another, and whether they run in
+/// reverse (the table holds each pair once), either filtered to available grids (`all = false`)
+/// or assuming every grid is available (`all = true`).
+pub(crate) fn pair_in(from: u32, to: u32, all: bool) -> Option<(Vec<Arc<Op>>, bool)> {
     let t = table();
     let (p, reverse) = t.pair(from, to).map(|o| (o, false)).or_else(|| t.pair(to, from).map(|o| (o, true)))?;
-    Some((usable(&p.lists.0, &p.lists.1), reverse))
-}
-
-/// The direct operations assuming every grid is available.
-pub(crate) fn pair_all(from: u32, to: u32) -> Option<(Vec<Arc<Op>>, bool)> {
-    let t = table();
-    let (p, reverse) = t.pair(from, to).map(|o| (o, false)).or_else(|| t.pair(to, from).map(|o| (o, true)))?;
-    Some((if p.lists.1.is_empty() { p.lists.0.clone() } else { p.lists.1.clone() }, reverse))
+    Some((usable_in(&p.lists.0, &p.lists.1, all), reverse))
 }
 
 /// An EPSG vertical CRS.
@@ -1757,7 +1765,7 @@ mod tests {
         assert_eq!(e.datum, 6269);
         assert!(get(23030).unwrap().ops.len() > 3);
         assert_eq!(get(31467).unwrap().geog, 4314);
-        assert!(pair(4314, 4258).is_some());
+        assert!(pair_in(4314, 4258, false).is_some());
         assert_eq!(vertical(5773).unwrap().name, "EGM96 height");
         let c = compound(5498).unwrap();
         assert_eq!((c.horizontal, c.vertical), (4269, 5703));
