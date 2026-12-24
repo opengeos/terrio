@@ -622,6 +622,12 @@ if (!isTRUE(file.copy(file.path(repo_root, "crates", "terrio-crs", "NOTICE"), fi
 }
 
 Sys.setenv(COPYFILE_DISABLE = "1")
+old_xz_opt <- Sys.getenv("XZ_OPT", unset = NA_character_)
+Sys.setenv(XZ_OPT = "-9e")
+on.exit(
+  if (is.na(old_xz_opt)) Sys.unsetenv("XZ_OPT") else Sys.setenv(XZ_OPT = old_xz_opt),
+  add = TRUE
+)
 archive_path <- file.path(stage_rust, "vendor.tar.xz")
 old_wd <- setwd(stage_rust)
 tar_status <- system2("tar", c("--owner=0", "--group=0", "--numeric-owner", "-cJf", "vendor.tar.xz", "vendor", "engine"))
