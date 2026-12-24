@@ -236,4 +236,111 @@ mod remote_tests {
         assert!(terrio::ops::rpc::read_rpc(&format!("{base}/image.png")).unwrap().is_none());
         assert!(sent.load(Ordering::SeqCst) < file_len);
     }
+
+    fn tiff_with_ifd_past_first_read() -> Vec<u8> {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = RasterConfig { cols: 4, rows: 3, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let r = terrio::Raster::from_data_native(cfg, RasterData::U8(vec![1; 12])).unwrap();
+        let tif = dir.path().join("far_ifd.tif");
+        let options = RasterWriteOptions {
+            gcps: vec![Gcp { id: "1".into(), info: String::new(), pixel: 0.5, line: 0.5, x: 10.0, y: 45.0, z: 0.0 }],
+            rpc: super::coefficients(),
+            ..Default::default()
+        };
+        terrio::write_raster_dataset(&RasterDataset::new(r, false), tif.to_str().unwrap(), &options).unwrap();
+        let mut bytes = std::fs::read(&tif).unwrap();
+        let old_ifd = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        let count = u16::from_le_bytes(bytes[old_ifd..old_ifd + 2].try_into().unwrap()) as usize;
+        let ifd_len = 2 + count * 12 + 4;
+        let ifd_copy = bytes[old_ifd..old_ifd + ifd_len].to_vec();
+        let new_ifd = 96 * 1024usize;
+        bytes.resize(128 * 1024, 0);
+        bytes[new_ifd..new_ifd + ifd_len].copy_from_slice(&ifd_copy);
+        bytes[4..8].copy_from_slice(&(new_ifd as u32).to_le_bytes());
+        bytes
+    }
+
+    fn serve_second_range_behavior(bytes: Vec<u8>, fail_after_first: bool) -> String {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/far.tif", listener.local_addr().unwrap());
+        let data = Arc::new(bytes);
+        let count = Arc::new(AtomicUsize::new(0));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let data = data.clone();
+                let count = count.clone();
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    loop {
+                        let mut first = String::new();
+                        if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let mut range = None;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                                break;
+                            }
+                            if let Some(v) = line.to_ascii_lowercase().strip_prefix("range: bytes=")
+                                && let Some((a, b)) = v.trim().split_once('-')
+                            {
+                                range = Some((a.parse::<usize>().ok(), b.parse::<usize>().ok()));
+                            }
+                        }
+                        let n = count.fetch_add(1, Ordering::SeqCst);
+                        if fail_after_first && n >= 1 {
+                            let _ =
+                                stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            return;
+                        }
+                        let etag = if n == 0 { "\"v1\"" } else { "\"v2\"" };
+                        let total = data.len();
+                        let (start, end) = match range {
+                            Some((Some(a), Some(b))) => (a.min(total - 1), b.min(total - 1)),
+                            Some((Some(a), None)) => (a.min(total - 1), total - 1),
+                            _ => (0, total - 1),
+                        };
+                        let slice = &data[start..=end];
+                        let header = format!(
+                            "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\n\r\n",
+                            slice.len()
+                        );
+                        if stream.write_all(header.as_bytes()).is_err() || stream.write_all(slice).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn remote_read_gcps_and_rpc_propagate_range_io_errors() {
+        let bytes = tiff_with_ifd_past_first_read();
+        let url_gcp = serve_second_range_behavior(bytes.clone(), true);
+        assert!(terrio::read_gcps(&url_gcp).is_err());
+
+        let url_rpc = serve_second_range_behavior(bytes, true);
+        assert!(terrio::ops::rpc::read_rpc(&url_rpc).is_err());
+    }
+
+    #[test]
+    fn remote_read_gcps_and_rpc_reject_changed_remote_object() {
+        let bytes = tiff_with_ifd_past_first_read();
+        let url_gcp = serve_second_range_behavior(bytes.clone(), false);
+        let err_gcp = terrio::read_gcps(&url_gcp).unwrap_err();
+        assert!(matches!(err_gcp, terrio::Error::Http(_)) && err_gcp.to_string().contains("changed while it was being read"), "{err_gcp}");
+
+        let url_rpc = serve_second_range_behavior(bytes, false);
+        let err_rpc = terrio::ops::rpc::read_rpc(&url_rpc).unwrap_err();
+        assert!(matches!(err_rpc, terrio::Error::Http(_)) && err_rpc.to_string().contains("changed while it was being read"), "{err_rpc}");
+    }
 }

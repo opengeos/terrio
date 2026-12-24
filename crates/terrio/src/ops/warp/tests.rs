@@ -82,8 +82,10 @@ fn warps_by_rpcs() {
     // A GeoTIFF carrying the RPCs, without a geotransform.
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("rpc.tif");
+    let mut unreferenced = src.clone();
+    unreferenced.geotransform_present = Some(false);
     let wo = crate::RasterWriteOptions { rpc: rpc.to_tiff_tag(), ..Default::default() };
-    crate::write_raster_dataset(&src, input.to_str().unwrap(), &wo).unwrap();
+    crate::write_raster_dataset(&unreferenced, input.to_str().unwrap(), &wo).unwrap();
     let back = super::super::rpc::read_rpc(input.to_str().unwrap()).unwrap().unwrap();
     assert_eq!(back.samp_num_coeff, rpc.samp_num_coeff);
     let file_o = WarpOptions { rpc: None, ..o.clone() };

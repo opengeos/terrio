@@ -260,28 +260,61 @@ pub(crate) struct RemoteGeoTags {
     pub in_zip: bool,
 }
 
+#[cfg(remote)]
+enum RemoteTagReader {
+    Http(crate::http::RangeReader),
+    #[cfg(not(target_family = "wasm"))]
+    Zip(Box<crate::vsi::sozip::MemberReader>),
+}
+
+#[cfg(remote)]
+impl RemoteTagReader {
+    fn changed(&self) -> bool {
+        matches!(self, Self::Http(r) if r.changed())
+    }
+}
+
+#[cfg(remote)]
+impl Read for RemoteTagReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Http(r) => r.read(buf),
+            #[cfg(not(target_family = "wasm"))]
+            Self::Zip(r) => r.read(buf),
+        }
+    }
+}
+
+#[cfg(remote)]
+impl Seek for RemoteTagReader {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        match self {
+            Self::Http(r) => r.seek(pos),
+            #[cfg(not(target_family = "wasm"))]
+            Self::Zip(r) => r.seek(pos),
+        }
+    }
+}
+
 /// Reads the georeferencing tags of a remote HTTP/S3 TIFF, `/vsisubfile/` slice, or
 /// seekable remote `/vsizip/` member via range requests without downloading the whole file or
 /// decoding pixel sample formats. Returns `Ok(None)` for local paths or non-seekable archive
 /// members so callers fall back to [`crate::vfs::resolve`].
 #[cfg(remote)]
 pub(crate) fn read_remote_geo_tags(path: &str) -> crate::Result<Option<RemoteGeoTags>> {
-    trait ReadSeek: Read + Seek {}
-    impl<T: Read + Seek> ReadSeek for T {}
-
     let loc = crate::vfs::Location::parse(path);
     let check_head_for_url = matches!(loc, crate::vfs::Location::Url(_) | crate::vfs::Location::S3 { .. });
-    let (mut reader, in_zip): (Box<dyn ReadSeek>, bool) = match &loc {
+    let (mut reader, in_zip): (RemoteTagReader, bool) = match &loc {
         crate::vfs::Location::Url(_) | crate::vfs::Location::S3 { .. } => {
             let remote = loc.remote().ok_or_else(|| crate::Error::InvalidArgument(format!("'{path}' is not remote")))?;
-            (Box::new(crate::http::RangeReader::open(&remote)?), false)
+            (RemoteTagReader::Http(crate::http::RangeReader::open(&remote)?), false)
         }
         #[cfg(not(target_family = "wasm"))]
         crate::vfs::Location::Zip { archive, inner: Some(inner) } if archive.is_remote() => {
             let Some(member) = crate::vsi::sozip::open_member(archive, inner.trim_start_matches('/'))? else {
                 return Ok(None);
             };
-            (Box::new(member), true)
+            (RemoteTagReader::Zip(Box::new(member)), true)
         }
         #[cfg(not(target_family = "wasm"))]
         crate::vfs::Location::Subfile { .. } => {
@@ -290,7 +323,12 @@ pub(crate) fn read_remote_geo_tags(path: &str) -> crate::Result<Option<RemoteGeo
                 crate::vfs::Location::Url(_) | crate::vfs::Location::S3 { .. } => {
                     let remote = base.remote().ok_or_else(|| crate::Error::InvalidArgument(format!("'{path}' is not remote")))?;
                     (
-                        Box::new(crate::http::RangeReader::open_subfile(&remote, offset, length, crate::http::HttpOptions::from_env())?),
+                        RemoteTagReader::Http(crate::http::RangeReader::open_subfile(
+                            &remote,
+                            offset,
+                            length,
+                            crate::http::HttpOptions::from_env(),
+                        )?),
                         false,
                     )
                 }
@@ -308,10 +346,10 @@ pub(crate) fn read_remote_geo_tags(path: &str) -> crate::Result<Option<RemoteGeo
             k => n += k,
         }
     }
+    let file_len = reader.seek(SeekFrom::End(0))?;
     if check_head_for_url {
-        let len = reader.seek(SeekFrom::End(0))?;
         let name = crate::vfs::download_file_name(&loc.file_name());
-        crate::formats::check_remote_head(&name, &loc.shown(), &head[..n], len)?;
+        crate::formats::check_remote_head(&name, &loc.shown(), &head[..n], file_len)?;
     }
     if crate::formats::sniff(&head[..n]) == Some("GTIFF") {
         crate::formats::check_driver_allowed("GTiff", path, crate::formats::Kind::Raster)?;
@@ -319,7 +357,25 @@ pub(crate) fn read_remote_geo_tags(path: &str) -> crate::Result<Option<RemoteGeo
         return Ok(Some(RemoteGeoTags { tags: None, in_zip }));
     }
     reader.seek(SeekFrom::Start(0))?;
-    Ok(Some(RemoteGeoTags { tags: read_geo_tags_from(reader), in_zip }))
+    let tags = match read_first_geo_tags_from(&mut reader) {
+        Ok(tags) => tags,
+        Err(err) => {
+            if reader.changed() {
+                return Err(crate::Error::Http("the remote file changed while it was being read".into()));
+            }
+            if err.kind() == std::io::ErrorKind::InvalidData
+                || (err.kind() == std::io::ErrorKind::UnexpectedEof && reader.stream_position().is_ok_and(|pos| pos >= file_len))
+            {
+                None
+            } else {
+                return Err(err.into());
+            }
+        }
+    };
+    if reader.changed() {
+        return Err(crate::Error::Http("the remote file changed while it was being read".into()));
+    }
+    Ok(Some(RemoteGeoTags { tags, in_zip }))
 }
 
 /// Reads the georeferencing tags of a TIFF stream's first image, and finds the palette images
