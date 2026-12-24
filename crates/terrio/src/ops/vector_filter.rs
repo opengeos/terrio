@@ -295,10 +295,11 @@ impl Translator {
             Some(names) => {
                 let mut idx = Vec::new();
                 for n in names.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
-                    idx.push(
-                        field_index(&layer.schema, n)
-                            .ok_or_else(|| Error::InvalidArgument(format!("field '{n}' not found in layer '{}'", layer.name)))?,
-                    );
+                    let i = field_index(&layer.schema, n)
+                        .ok_or_else(|| Error::InvalidArgument(format!("field '{n}' not found in layer '{}'", layer.name)))?;
+                    if !idx.contains(&i) {
+                        idx.push(i);
+                    }
                 }
                 Some(idx)
             }

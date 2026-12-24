@@ -327,6 +327,12 @@ mod tests {
                 vec!["props.a"],
             ),
             (
+                "select duplicate field",
+                Translate { select: Some(["props.a", "props.a", "id"].map(String::from).to_vec()), ..t() },
+                every(),
+                vec!["props.a", "id"],
+            ),
+            (
                 "select every member",
                 Translate { select: Some(["id", "props.a", "props.b", "props.none", "raw"].map(String::from).to_vec()), ..t() },
                 every(),
