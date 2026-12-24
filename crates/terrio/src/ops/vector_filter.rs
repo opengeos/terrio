@@ -157,6 +157,7 @@ impl VectorTranslateOptions {
                     | O::SetGeomType(_)
                     | O::Centroid
                     | O::MakeValid
+                    | O::Clean { .. }
                     | O::Buffer { .. },
                 ) => true,
             }

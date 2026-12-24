@@ -320,6 +320,8 @@ mod tests {
             ),
             ("no geometry", Translate { geometry_type: Some(GeometryConversion::NoGeometry), ..t() }, every(), all.to_vec()),
             ("centroid", Translate { geometry_op: Some(GeometryOp::Centroid), ..t() }, every(), all.to_vec()),
+            #[cfg(feature = "vector-ops")]
+            ("clean", Translate { geometry_op: Some(GeometryOp::Clean { snap_grid: 0.0 }), ..t() }, every(), all.to_vec()),
         ];
         for (name, translate, rows, columns) in cases {
             for (chunk_size, lco) in [(7, "ZSTD"), (30, "SNAPPY"), (crate::stream::DEFAULT_CHUNK, "ZSTD"), (30, "GEOARROW")] {
