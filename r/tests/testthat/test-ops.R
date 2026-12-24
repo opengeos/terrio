@@ -812,6 +812,14 @@ test_that("remaining R functions reject non-boolean logical flags", {
     expect_error(tr_sample(r, cbind(1, 1), unscale = bad), "`unscale` must be `TRUE` or `FALSE`")
     expect_error(tr_sample(r, cbind(1, 1), bind = bad), "`bind` must be `TRUE` or `FALSE`")
     expect_error(tr_interpolate_na(r, nan_missing = bad), "`nan_missing` must be `TRUE` or `FALSE`")
+    expect_error(tr_warp(r, overwrite = bad), "`overwrite` must be `TRUE` or `FALSE`")
+    expect_error(tr_dem(r, "slope", overwrite = bad), "`overwrite` must be `TRUE` or `FALSE`")
+  }
+  nc <- system.file("extdata", "example.nc", package = "terrio")
+  if (nzchar(nc)) {
+    arr <- tr_multidim(nc)[[1L]]
+    expect_error(aperm(arr, resize = NULL), "`resize` must be `TRUE` or `FALSE`")
+    expect_error(tr_read(arr, unscale = 1), "`unscale` must be `TRUE` or `FALSE`")
   }
 })
 

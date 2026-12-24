@@ -1248,11 +1248,6 @@ tr_sample <- function(
   resampling <- .scalar_str(resampling, "resampling")
   unscale <- .scalar_lgl(unscale, "unscale")
   bind <- .scalar_lgl(bind, "bind")
-  if (!is.null(layer)) {
-    if (!is.character(layer) || length(layer) != 1L || is.na(layer) || !nzchar(trimws(layer))) {
-      stop("`layer` must be `NULL` or a single non-empty character layer name.", call. = FALSE)
-    }
-  }
   if (is.null(overview)) {
     ov_int <- -1L
   } else {
@@ -1274,7 +1269,7 @@ tr_sample <- function(
   }
 
   assemble_df <- function(band_cols, extra_cols, n_rows, extra_noun) {
-    if (isTRUE(bind) && length(extra_cols) > 0L) {
+    if (bind && length(extra_cols) > 0L) {
       clash <- intersect(names(band_cols), names(extra_cols))
       if (length(clash) > 0L) {
         stop(
@@ -1351,13 +1346,13 @@ tr_sample <- function(
       stop("`y` needs columns named `x` and `y`; only an unnamed 2-column matrix is read by position.", call. = FALSE)
     }
     xy_cols <- c(1L, 2L)
-    if (isTRUE(bind)) orig_cols <- list(x = as.double(xy[, 1L]), y = as.double(xy[, 2L]))
+    if (bind) orig_cols <- list(x = as.double(xy[, 1L]), y = as.double(xy[, 2L]))
   } else if (!is.null(nms) && all(c("x", "y") %in% nms)) {
     if (sum(nms == "x") != 1L || sum(nms == "y") != 1L) {
       stop("`y` must have unique `x` and `y` column names.", call. = FALSE)
     }
     xy_cols <- c(match("x", nms), match("y", nms))
-    if (isTRUE(bind)) {
+    if (bind) {
       orig_cols <- if (is_df) {
         unclass(xy)
       } else {
@@ -1382,7 +1377,7 @@ tr_sample <- function(
       resampling,
       band_idx,
       ov_int,
-      isTRUE(unscale),
+      unscale,
       FALSE,
       FALSE,
       NULL
