@@ -8,6 +8,7 @@
 //! reprojection, simple SQL, and appending to or overwriting existing outputs.
 
 use crate::crs::{SpatialRef, Transformer};
+use crate::formats::VectorDriver;
 use crate::ops::sql::{Expression, Select, field_index};
 use crate::vector::{Coord, Feature, FieldValue, Geometry, GeometryType, Layer, Ring};
 use crate::{Error, Result, VectorWriteOptions};
@@ -809,6 +810,19 @@ pub(crate) fn check_write_mode(path: &str, options: &VectorWriteOptions, mode: W
     Ok(())
 }
 
+/// Whether an overwrite of `path` writes a new file: these formats hold one layer, so nothing of the
+/// file there is kept, nor read. Only for a file named as its format, and not `.json`: one that turns
+/// out to be a city model is not replaced, so it is read first.
+pub(crate) fn overwrite_replaces_file(path: &str, driver: Option<VectorDriver>) -> bool {
+    let named = VectorDriver::for_extension(path);
+    matches!(
+        named,
+        Some(VectorDriver::GeoJSON | VectorDriver::GeoJSONSeq | VectorDriver::CSV | VectorDriver::FlatGeobuf | VectorDriver::Parquet)
+    ) && (driver.is_none() || driver == named)
+        && crate::formats::extension(path).as_deref() != Some("json")
+        && crate::vsi::Node::writable_prefix(path).is_none()
+}
+
 /// Writes layers, appending to or overwriting the layers of an existing output as `mode` says.
 ///
 /// One append or overwrite of a file runs at a time: another started meanwhile fails, as it would
@@ -847,6 +861,9 @@ pub fn write_vector_with_mode(layers: &[Layer], path: &str, options: &VectorWrit
         d.ensure_built()?;
     }
     crate::dataset::ensure_vector_options_apply(options, driver)?;
+    if mode == WriteMode::Overwrite && overwrite_replaces_file(path, options.driver) {
+        return crate::write_vector(layers, path, options);
+    }
     #[cfg(feature = "sqlite")]
     if driver == Some(crate::formats::VectorDriver::GPKG) {
         use crate::drivers::vector::gpkg_update::{UpdateMode, update_with_options};

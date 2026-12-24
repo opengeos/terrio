@@ -54,7 +54,7 @@ use crate::drivers::vector::{csv, geojson, gml, interlis, shapefile};
 #[cfg(feature = "parquet")]
 use crate::drivers::vector::{geoparquet, geoparquet_stored::StoredColumns, parquet_options::ParquetOptions};
 use crate::formats::VectorDriver;
-use crate::ops::vector_filter::{Translator, VectorTranslateOptions};
+use crate::ops::vector_filter::{Translator, VectorTranslateOptions, WriteMode, overwrite_replaces_file, write_vector_with_mode};
 use crate::ops::vector_schema::OgrType;
 use crate::vector::{Feature, FieldValue, Layer};
 use crate::{Error, Result};
@@ -3978,6 +3978,8 @@ pub struct ConvertOptions {
     /// The number of features read, translated and written at a time (fewer when they take
     /// more than [`CHUNK_BYTES`]).
     pub chunk_size: usize,
+    /// How to treat an existing output.
+    pub mode: WriteMode,
 }
 
 impl Default for ConvertOptions {
@@ -3987,12 +3989,14 @@ impl Default for ConvertOptions {
             translate: VectorTranslateOptions::default(),
             write: VectorWriteOptions::default(),
             chunk_size: DEFAULT_CHUNK,
+            mode: WriteMode::Create,
         }
     }
 }
 
 /// Whether [`convert`] streams a conversion from `src` to `dst`, rather than reading the layers
 /// whole: both formats are read and written as streams, and no option needs the whole layer.
+/// An append never streams, and an overwrite does when nothing of the existing file is kept.
 /// OpenStreetMap PBF files (`.pbf`) stream when their header says they are sorted by type then id,
 /// as most are; files that turn out not to be are then converted whole.
 pub fn can_convert_stream(src: &str, dst: &str, options: &ConvertOptions) -> bool {
@@ -4014,7 +4018,13 @@ pub fn can_convert_stream(src: &str, dst: &str, options: &ConvertOptions) -> boo
     let pbf = || input == Some(VectorDriver::OSM) && ext.as_deref() == Some("pbf") && osm_sorted(src);
     // Last: for a remote file, it reads the file.
     let raster_only_gpkg = || input == Some(VectorDriver::GPKG) && gpkg_is_raster_only(src);
-    options.translate.sql.is_none()
+    let replaces = match options.mode {
+        WriteMode::Create => true,
+        WriteMode::Overwrite => overwrite_replaces_file(dst, options.write.driver),
+        WriteMode::Append => false,
+    };
+    replaces
+        && options.translate.sql.is_none()
         && !options.write.preserve_fid
         && out.is_some_and(can_write_stream)
         && (input.is_some_and(can_read_stream) || pbf())
@@ -4145,7 +4155,13 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     // The source is read by the driver its name points to (OpenStreetMap files by a reader of their
     // own), as `open_vector` reads it: judged as that open judges a dataset.
     crate::formats::check_allowed(src, Some(crate::formats::Kind::Vector))?;
-    if options.write.preserve_fid {
+    if options.mode != WriteMode::Create && can_convert_stream(src, dst, options) {
+        // An overwrite that keeps nothing of the file: a new one, written under the lock of updates.
+        #[cfg(fs)]
+        let _lock = crate::update_lock::UpdateLock::beside(dst)?;
+        return convert(src, dst, &ConvertOptions { mode: WriteMode::Create, ..options.clone() });
+    }
+    if options.write.preserve_fid || options.mode != WriteMode::Create {
         return convert_whole(src, dst, options);
     }
     if let Some(done) = convert_osm(src, dst, options) {
@@ -4419,10 +4435,10 @@ fn convert_whole(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     if output.is_some_and(|d| d.holds_style_table()) {
         let write = crate::VectorWriteOptions { style_table: ds.style_table, ..options.write.clone() };
         let layers = crate::ops::vector_filter::translate_owned(ds.layers, &options.translate)?;
-        return crate::write_vector(&layers, dst, &write);
+        return write_vector_with_mode(&layers, dst, &write, options.mode);
     }
     let layers = crate::ops::vector_filter::translate_owned(ds.into_resolved_layers(), &options.translate)?;
-    crate::write_vector(&layers, dst, &options.write)
+    write_vector_with_mode(&layers, dst, &options.write, options.mode)
 }
 
 fn output_driver(dst: &str, options: &ConvertOptions) -> VectorDriver {

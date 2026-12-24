@@ -710,7 +710,7 @@ fn convert(
         let mut stream_write = vector_write.clone().unwrap_or_default();
         if srcwin.is_none()
             && overview.is_none()
-            && mode == WriteMode::Create
+            && mode != WriteMode::Append
             && !terrio::tiles::is_archive(src)
             && layer_options(&mut stream_write).is_ok()
         {
@@ -722,6 +722,7 @@ fn convert(
                 },
                 translate: vector_options.clone(),
                 write: stream_write,
+                mode,
                 ..Default::default()
             };
             if vector_write.is_some() && terrio::stream::can_convert_stream(src, dst, &stream) {
