@@ -752,6 +752,10 @@ def main():
         # As text: a NaN in a list differs from itself.
         mine, ref = ({k: repr(v) for k, v in read_fields(p).items()} for p in (out, parquet_lists))
         case(compare_features(f"convert-lists-{parquet_lists.name}", mine, ref))
+    else:
+        for name in (f"export-schema-lists-{parquet_lists.name}", f"convert-lists-{parquet_lists.name}"):
+            skipped.append({"name": name, "detail": "GDAL cannot open Parquet fixture"})
+            print(f"skipped {name}: {skipped[-1]['detail']}", file=sys.stderr)
     # GML properties GDAL types as lists, with the schema next to the file and alone: their
     # types and values after a conversion by terrio to GeoJSON, read back by GDAL.
     for path in sorted(GML_LISTS.glob("*.gml")):

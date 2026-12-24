@@ -49,7 +49,7 @@ impl StoredColumns {
     pub(super) fn new(fields: Vec<FieldRef>) -> Option<Self> {
         let schema = Schema::new(fields.clone());
         parquet::arrow::ArrowSchemaConverter::new().convert(&schema).ok()?;
-        if schema.flattened_fields().iter().any(|f| *f.data_type() == DataType::Date64) {
+        if schema.flattened_fields().iter().any(|f| is_date64(f.data_type())) {
             return None;
         }
         Some(Self { fields: fields.into_iter().enumerate().collect(), rows: Arc::default() })
@@ -112,14 +112,17 @@ impl StoredColumns {
     pub(super) fn columns(&self, features: &[Feature]) -> Result<Vec<ArrayRef>> {
         let lost = || Error::InvalidData("Parquet: the columns of a feature were not kept".into());
         let first = features.first().ok_or_else(lost)?.fid;
-        let (at, columns) = {
+        let (at, batch_len, columns) = {
             let rows = self.rows();
-            let r = rows.iter().find(|r| r.fids.last().is_some_and(|&last| last >= first)).ok_or_else(lost)?;
+            let r = rows.get(rows.partition_point(|r| r.fids.last().is_some_and(|&last| last < first))).ok_or_else(lost)?;
             let at = features.iter().map(|f| r.fids.binary_search(&f.fid).ok()).collect::<Option<Vec<_>>>().ok_or_else(lost)?;
-            (at, r.columns.clone())
+            (at, r.fids.len(), r.columns.clone())
         };
-        let follow = at.windows(2).all(|w| w[1] == w[0] + 1);
-        let indices = (!follow).then(|| UInt64Array::from_iter_values(at.iter().map(|&row| row as u64)));
+        // Only slice zero-copy when the surviving contiguous run covers a meaningful share of the
+        // source batch; a sparse slice would otherwise keep the whole source buffer alive in the
+        // writer's pending row group across many input batches.
+        let slice = at.windows(2).all(|w| w[1] == w[0] + 1) && at.len().saturating_mul(4) >= batch_len;
+        let indices = (!slice).then(|| UInt64Array::from_iter_values(at.iter().map(|&row| row as u64)));
         let columns = crate::par::map_range(self.fields.len(), |i| {
             let column = &columns[self.fields[i].0];
             match &indices {
@@ -129,6 +132,15 @@ impl StoredColumns {
         });
         columns.into_iter().collect()
     }
+}
+
+/// Whether `dt` is `Date64` directly or wrapped in one or more `Dictionary` layers (which
+/// `Schema::flattened_fields` does not expose as a child `Field`).
+fn is_date64(mut dt: &DataType) -> bool {
+    while let DataType::Dictionary(_, value) = dt {
+        dt = value;
+    }
+    *dt == DataType::Date64
 }
 
 /// A member of struct columns, null where one of them is.
@@ -353,7 +365,10 @@ mod tests {
         let days = Fields::from(vec![Field::new("day", DataType::Date64, true)]);
         let nested: ArrayRef = Arc::new(StructArray::new(days, vec![day.clone()], None));
         let expected = Date32Array::from_iter((0..ROWS).map(|i| (i % 12 != 0).then_some(i as i32)));
-        for column in [day, nested] {
+        let dict_field = Field::new("d", DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Date64)), true);
+        assert!(super::StoredColumns::new(vec![Arc::new(dict_field)]).is_none());
+        let dict: ArrayRef = Arc::new(DictionaryArray::new(Int32Array::from_iter_values((0..ROWS).map(|i| i as i32)), day.clone()));
+        for column in [day, nested, dict] {
             let source = RecordBatch::try_from_iter_with_nullable([("d", column, true), ("geometry", geometry.clone(), true)]).unwrap();
             write_source(&path("in.parquet"), &source);
             convert(&path("in.parquet"), &path("out.parquet"), &ConvertOptions::default()).unwrap();
@@ -410,5 +425,26 @@ mod tests {
         assert!(stored.columns(&[feature(25).unwrap()]).is_err());
         stored.drop_before(30);
         assert_eq!(stored.rows().len(), 1);
+    }
+
+    /// A sparse contiguous subset of a large batch is compacted instead of pinning the full
+    /// source buffer, while a dense contiguous slice reuses it without copying.
+    #[test]
+    fn sparse_contiguous_rows_compact_source_buffers() {
+        let n = 1024usize;
+        let stored = super::StoredColumns::new(vec![Arc::new(Field::new("n", DataType::Int32, true))]).unwrap();
+        let array: ArrayRef = Arc::new(Int32Array::from_iter_values(0..n as i32));
+        let full_bytes = array.get_buffer_memory_size();
+        let features: Vec<_> = (0..n as u64).map(|fid| Some(crate::Feature { fid, geometry: None, attributes: vec![] })).collect();
+        stored.push(&features, &[super::NestedArray { array, parent_nulls: None }]).unwrap();
+
+        let sparse = [crate::Feature { fid: 500, geometry: None, attributes: vec![] }];
+        let sparse_col = stored.columns(&sparse).unwrap().pop().unwrap();
+        assert_eq!(sparse_col.as_ref(), &Int32Array::from(vec![500]) as &dyn Array);
+        assert!(sparse_col.get_buffer_memory_size() < full_bytes / 4, "sparse slice retained full buffer");
+
+        let dense: Vec<_> = (0..n as u64 / 2).map(|fid| crate::Feature { fid, geometry: None, attributes: vec![] }).collect();
+        let dense_col = stored.columns(&dense).unwrap().pop().unwrap();
+        assert_eq!(dense_col.get_buffer_memory_size(), full_bytes, "dense contiguous slice should avoid copying");
     }
 }
