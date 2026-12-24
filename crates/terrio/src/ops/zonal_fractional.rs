@@ -102,6 +102,7 @@ pub(super) fn coverage(
         let bottom = -((row + y + 1) as f64);
         let (step, partial) = stamps(y);
         let mut carry = 0.0;
+        let mut terms = 0usize;
         touched.clear();
         let mut touch = |c: usize, kind: u64, touched: &mut Vec<usize>| {
             if stamp[c] < step {
@@ -145,12 +146,14 @@ pub(super) fn coverage(
             }
             if r[0] <= col_f {
                 carry -= w * (r[1] - l[1]);
+                terms += 1;
                 continue;
             }
             if l[0] == r[0] && l[0] == l[0].floor() {
                 // Along the left side of a column: a step for it and every cell after it.
                 let c = (l[0] - col_f) as usize;
                 cover[c] -= w * (r[1] - l[1]);
+                terms += 1;
                 touch(c, step, &mut touched);
                 continue;
             }
@@ -160,6 +163,7 @@ pub(super) fn coverage(
             if l[0] < col_f {
                 let y = y_at(col_f);
                 carry -= w * (y - l[1]);
+                terms += 1;
                 from = [col_f, y];
             }
             // Column of each piece; a piece ending on a column boundary stays left of it.
@@ -173,6 +177,7 @@ pub(super) fn coverage(
                 let dy = to[1] - from[1];
                 area[c] += w * (((from[0] - k) + (to[0] - k)) * 0.5 - 1.0) * dy;
                 cover[c + 1] -= w * dy;
+                terms += 1;
                 touch(c, partial, &mut touched);
                 if to[0] >= r[0] {
                     break;
@@ -183,7 +188,9 @@ pub(super) fn coverage(
         }
         touched.sort_unstable();
         // `acc` is the running sum through the cell before `pos`. Between touched cells it is
-        // constant, and no edge crosses those cells: wholly inside or outside, they round.
+        // constant, and no edge crosses those cells: wholly inside or outside, they round, which
+        // also discards any rounding error accumulated left of the gap.
+        let noise = ((4.0 + 2.0 * terms as f64) * f64::EPSILON).min(1e-9);
         let mut acc = carry;
         let mut pos = 0;
         let full = |from: usize, to: usize, acc: f64| (from < to && acc.round().clamp(0.0, 1.0) == 1.0).then(|| (col + from, to - from));
@@ -191,6 +198,7 @@ pub(super) fn coverage(
             acc += cover[pos];
             cover[pos] = 0.0;
             if pos < c {
+                acc = acc.round();
                 if let Some((c, len)) = full(pos, c, acc) {
                     emit(row + y, c, len, 1.0);
                 }
@@ -198,7 +206,7 @@ pub(super) fn coverage(
                 cover[c] = 0.0;
             }
             if stamp[c] == partial {
-                let v = snap(area[c] + acc);
+                let v = snap(area[c] + acc, noise);
                 if v != 0.0 {
                     emit(row + y, col + c, 1, v);
                 }
@@ -237,14 +245,15 @@ fn row_too_wide(cols: usize) -> Error {
     Error::ResourceLimit(format!("a zone row of {cols} cells is too wide to hold"))
 }
 
-/// A crossed cell's coverage in `0..=1`, rounding error near 0 or 1 dropped: sums of a few
-/// terms in `0..=1` are within a few ulps of exact, so smaller differences are noise (such as a
-/// lattice point an edge passes through, found a hair off).
-fn snap(v: f64) -> f64 {
-    const NOISE: f64 = 4.0 * f64::EPSILON;
-    if v < NOISE {
+/// A crossed cell's coverage in `0..=1`, dropping rounding error near 0 or 1.
+///
+/// Each edge piece in the row can add up to ~2 ulps of rounding error to the running sum `acc`
+/// (plus the cell's own `area`), so `noise` scales with the row's edge-piece count rather than
+/// assuming only a few terms.
+fn snap(v: f64, noise: f64) -> f64 {
+    if v <= noise {
         0.0
-    } else if v > 1.0 - NOISE {
+    } else if v >= 1.0 - noise {
         1.0
     } else {
         v

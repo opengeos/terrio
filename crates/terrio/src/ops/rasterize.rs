@@ -771,8 +771,9 @@ pub(crate) fn burn_geometries<'a>(
 
 /// The pixels [`rasterize`] would burn for `geometry` alone, with any value, on a north-up
 /// `geo_transform` grid of `cols` by `rows` pixels: as horizontal runs `(row, first, last)`,
-/// unordered and possibly overlapping. Without the dense mask a burn writes, a geometry costs
-/// memory for its runs only. Grids wider or taller than `i32::MAX` pixels are refused.
+/// sorted by row and first column, with overlapping and adjacent runs of a row merged. Without
+/// the dense mask a burn writes, a geometry costs memory for its runs only. Grids wider or taller
+/// than `i32::MAX` pixels are refused.
 pub(crate) fn burned_runs(
     geometry: &Geometry,
     geo_transform: [f64; 6],
@@ -2231,7 +2232,7 @@ mod tests {
                     };
                     let mask = rasterize(&[layer(vec![g.clone()])], &options).unwrap();
                     let RasterData::U8(expected) = mask.raster.data else { unreachable!() };
-                    let mut runs = burned_runs(g, gt, (cols, rows), all_touched).unwrap();
+                    let runs = burned_runs(g, gt, (cols, rows), all_touched).unwrap();
                     let mut dense = vec![0u8; cols * rows];
                     for &(r, first, last) in &runs {
                         assert!(first <= last && (last as usize) < cols && (r as usize) < rows, "run {r}/{first}..={last}");
@@ -2242,9 +2243,7 @@ mod tests {
                     for w in runs.windows(2) {
                         assert!(w[0].0 < w[1].0 || w[0].2 + 1 < w[1].1, "runs {:?} not merged", w);
                     }
-                    let mut one = crate::par::with_thread_limit(1, || burned_runs(g, gt, (cols, rows), all_touched)).unwrap();
-                    runs.sort_unstable();
-                    one.sort_unstable();
+                    let one = crate::par::with_thread_limit(1, || burned_runs(g, gt, (cols, rows), all_touched)).unwrap();
                     assert_eq!(runs, one, "{:?}: one thread and many differ", g.geom_type());
                 }
             }

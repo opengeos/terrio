@@ -484,12 +484,17 @@ fn negative_zero_coordinates_cover_as_zero() {
 }
 
 #[test]
-fn self_intersecting_rings_are_refused_before_coverage() {
-    // A bowtie: its lobes wind opposite ways. Sutherland–Hodgman summed |area| per cell; the
-    // winding integral here cancels one lobe. Fractional zones are validated first, so neither
-    // ever sees it.
+fn self_intersecting_rings_and_overlapping_parts_are_refused_before_coverage() {
+    // A bowtie (its lobes wind opposite ways) and overlapping MultiPolygon parts (whose winding
+    // integral would exceed 1) are invalid: fractional zones are validated first, so coverage
+    // never sees them.
     let bowtie = Geometry::polygon(ring(&[(1., -1.), (5., -5.), (5., -1.), (1., -5.), (1., -1.)]), vec![]);
     assert!(!is_valid(&bowtie));
+    let overlapping = Geometry::multi_polygon(vec![
+        (ring(&[(0., 0.), (3., 0.), (3., -3.), (0., -3.), (0., 0.)]), vec![]),
+        (ring(&[(1., -1.), (4., -1.), (4., -4.), (1., -4.), (1., -1.)]), vec![]),
+    ]);
+    assert!(!is_valid(&overlapping));
 }
 
 #[test]
@@ -620,4 +625,33 @@ fn stamps_of_tall_windows_and_rows_too_wide_to_hold() {
         let e = coverage(&g, 0, 0, cols, 3, |_, _, _, _| panic!("no cells")).unwrap_err();
         assert!(matches!(e, Error::ResourceLimit(_)), "{e}");
     }
+}
+
+#[test]
+fn dense_ring_corner_touch_leaves_no_dust() {
+    // A dense jagged boundary across 2,000 consecutive touched cells on row 1000 accumulates more
+    // than 4 * EPSILON of rounding error in the running sum before reaching a diagonal edge
+    // through the lattice corner (2000, -1001). Clipping that diagonal overshoots x = 2000 by
+    // 2 ulps into cell 2000 (marking it partial with true coverage 0): the row-scaled snap
+    // threshold must drop the residue so cell 2000 is not emitted.
+    let row = 1000usize;
+    let bottom = -((row + 1) as f64);
+    let a = (1999.7318031181533, -1000.9691578243445);
+    let b = (2001.5715636262494, -1001.1807270878048);
+    // Confirm the diagonal's strip clip genuinely steps into column 2000.
+    let (ay, by) = (a.1 - bottom, b.1 - bottom);
+    assert!(b.0 + (0.0 - by) * (a.0 - b.0) / (ay - by) > 2000.0);
+    let mut rng = Rng(14);
+    let mut pts = vec![(0.05, bottom - 1.5), b, a];
+    for i in (1..=1995).rev() {
+        for sub in [0.85, 0.55, 0.25] {
+            pts.push((i as f64 + sub, bottom + rng.range(0.001, 0.999)));
+        }
+    }
+    pts.push((0.05, bottom + 0.5));
+    pts.push(pts[0]);
+    let g = Geometry::polygon(ring(&pts), vec![]);
+    assert!(is_valid(&g));
+    let cells = emitted(&g, (0, row, 2006, 1));
+    assert!(cells.iter().all(|&(_, c, len, _)| c + len <= 2000), "outside cell emitted: {:?}", cells.last());
 }

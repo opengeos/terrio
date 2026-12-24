@@ -723,7 +723,7 @@ fn fractional_zones_ending_on_a_column_boundary_ignore_the_next_pixel() {
     let o = ZonalOptions {
         fractional: true,
         weights: Some(ZonalWeight::new(w.into(), 1)),
-        stats: vec![S::Min, S::Max, S::Variety, S::Minority, S::Mode, S::WeightedMean, S::WeightedSum],
+        stats: vec![S::Min, S::Max, S::Variety, S::Minority, S::Mode, S::WeightedMean, S::WeightedSum, S::ValidFraction],
         ..Default::default()
     };
     let out = zonal_stats(&l, &mut inputs, &o).unwrap();
@@ -731,6 +731,7 @@ fn fractional_zones_ending_on_a_column_boundary_ignore_the_next_pixel() {
         assert_eq!(field(&out, zone, "v_min"), &V::Float(1.), "zone {zone}");
         assert_eq!(field(&out, zone, "v_max"), &V::Float(5.), "zone {zone}");
         assert_eq!(field(&out, zone, "v_variety"), &V::Integer(5), "zone {zone}");
+        assert_eq!(field(&out, zone, "v_valid_fraction"), &V::Float(1.), "zone {zone}");
         for name in ["v_minority", "v_mode", "v_weighted_mean"] {
             let V::Float(v) = field(&out, zone, name) else { panic!("zone {zone}: {name} is {:?}", field(&out, zone, name)) };
             assert!((1.0..=5.0).contains(v), "zone {zone}: {name} {v}");
