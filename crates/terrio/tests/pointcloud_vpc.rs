@@ -390,8 +390,9 @@ fn vpc_read_2d_proj_geometry_not_excluded_by_z_range() {
     let vpc = dir.path().join("index.vpc");
     pointcloud::build_vpc(&[a], vpc.to_str().unwrap()).unwrap();
 
-    // Strip proj:bbox and turn proj:geometry into a 2D polygon (no z coordinates).
+    // Strip proj:bbox and top-level bbox, and turn proj:geometry into a 2D polygon (no z coordinates).
     let mut doc = read(vpc.to_str().unwrap());
+    doc["features"][0].as_object_mut().unwrap().remove("bbox");
     let props = doc["features"][0]["properties"].as_object_mut().unwrap();
     let b = props.remove("proj:bbox").unwrap();
     let (x0, y0, x1, y1) = (b[0].as_f64().unwrap(), b[1].as_f64().unwrap(), b[3].as_f64().unwrap(), b[4].as_f64().unwrap());
@@ -429,6 +430,81 @@ fn vpc_read_refuses_tile_with_different_crs() {
     assert!(matches!(error, terrio::Error::Crs(_)), "{error:?}");
     let msg = error.to_string();
     assert!(msg.contains("b.las") && msg.contains("CRS"), "{msg}");
+}
+
+#[test]
+fn vpc_reads_compound_crs_and_reports_vertical_crs_in_stats() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = common::cloud(10, 1);
+    c.assign_crs(SpatialRef::parse("EPSG:32617+5703").unwrap());
+    let a = write(&c, &dir.path().join("a.las"));
+    let b = write(&shifted(&c, 500.0, 0.0), &dir.path().join("b.las"));
+    let vpc = dir.path().join("index.vpc");
+    pointcloud::build_vpc(&[a, b], vpc.to_str().unwrap()).unwrap();
+
+    let mut reader = pointcloud::open_points(vpc.to_str().unwrap()).unwrap();
+    let info = pointcloud::info::point_cloud_info(&mut reader, true).unwrap();
+    assert_eq!(info.vertical_epsg, Some(5703));
+    let cloud = reader.read(&Default::default()).unwrap();
+    assert_eq!(cloud.len(), 20);
+}
+
+#[test]
+fn vpc_read_refuses_mismatched_extra_dimension_scale() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c1 = common::cloud(10, 1);
+    let mut d1 = Dimension::new("temperature", Values::U16(vec![100; 10]));
+    d1.scale = Some(0.1);
+    c1.dimensions.push(d1);
+    let a = write(&c1, &dir.path().join("a.las"));
+
+    let mut c2 = common::cloud(10, 2);
+    let mut d2 = Dimension::new("temperature", Values::U16(vec![100; 10]));
+    d2.scale = Some(0.2);
+    c2.dimensions.push(d2);
+    let b = write(&c2, &dir.path().join("b.las"));
+
+    let vpc = dir.path().join("index.vpc");
+    pointcloud::build_vpc(&[a, b], vpc.to_str().unwrap()).unwrap();
+    let error = pointcloud::open_points(vpc.to_str().unwrap()).unwrap().read(&Default::default()).unwrap_err().to_string();
+    assert!(error.contains("b.las") && error.contains("scale"), "{error}");
+}
+
+#[test]
+fn vpc_template_adopts_first_tile_dimensions() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = common::cloud(10, 1);
+    let mut d = Dimension::new("temperature", Values::U16(vec![100; 10]));
+    d.scale = Some(0.1);
+    c.dimensions.push(d);
+    let a = write(&c, &dir.path().join("a.las"));
+    let vpc = dir.path().join("index.vpc");
+    pointcloud::build_vpc(&[a], vpc.to_str().unwrap()).unwrap();
+
+    let mut reader = pointcloud::open_points(vpc.to_str().unwrap()).unwrap();
+    let template = reader.template().unwrap();
+    // Scaled extra dimension is advertised as f64 in pc:schemas, but template adopts tile's U16.
+    let temp = template.dim("temperature").expect("temperature");
+    assert!(matches!(temp.values, Values::U16(_)), "{temp:?}");
+}
+
+#[test]
+fn vpc_refuses_zip_archive_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = write(&common::cloud(10, 1), &dir.path().join("a.las"));
+    let vpc = dir.path().join("index.vpc");
+    pointcloud::build_vpc(&[a], vpc.to_str().unwrap()).unwrap();
+    let zip_path = dir.path().join("bundle.zip");
+    {
+        let file = std::fs::File::create(&zip_path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file("index.vpc", zip::write::SimpleFileOptions::default()).unwrap();
+        std::io::Write::write_all(&mut zip, &std::fs::read(&vpc).unwrap()).unwrap();
+        zip.finish().unwrap();
+    }
+    let member = format!("/vsizip/{}/index.vpc", zip_path.display());
+    let error = pointcloud::open_points(&member).unwrap_err();
+    assert!(matches!(error, terrio::Error::Unsupported(_)), "{error:?}");
 }
 
 #[cfg(unix)]

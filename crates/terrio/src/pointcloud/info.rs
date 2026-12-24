@@ -133,10 +133,6 @@ pub struct DimensionStatistics {
 
 /// Summarizes an open point cloud; `statistics` reads every point.
 pub fn point_cloud_info(r: &mut PointCloudReader, statistics: bool) -> Result<PointCloudInfo> {
-    let h = r.header().clone();
-    let crs = r.crs().clone();
-    let (vertical_epsg, vertical_crs) = r.vertical_crs();
-    let bounds = [h.min[0], h.min[1], h.min[2], h.max[0], h.max[1], h.max[2]];
     let copc = match r.copc_info().copied() {
         Some(info) => {
             let nodes = r.copc_nodes()?;
@@ -158,6 +154,10 @@ pub fn point_cloud_info(r: &mut PointCloudReader, statistics: bool) -> Result<Po
         None => None,
     };
     let statistics = if statistics { Some(statistics_of(r)?) } else { None };
+    let h = r.header().clone();
+    let crs = r.crs().clone();
+    let (vertical_epsg, vertical_crs) = r.vertical_crs();
+    let bounds = [h.min[0], h.min[1], h.min[2], h.max[0], h.max[1], h.max[2]];
     let vlr_info = |v: &super::Vlr| VlrInfo {
         user_id: v.user_id.clone(),
         record_id: v.record_id,

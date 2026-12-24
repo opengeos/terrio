@@ -396,6 +396,8 @@ pub(crate) struct VpcReader {
     /// first tile's own (the schemas PDAL writes approximate: a scan angle as 4-byte `floating`,
     /// a scaled extra dimension as 8-byte `floating`, an overlap flag for every LAS format).
     dims: Vec<(String, ValueType)>,
+    /// Per-dimension `(scale, offset)` of the adopted first tile, to reject incompatible transforms.
+    dim_transforms: Vec<(f64, f64)>,
     /// The tiles, in the order their points are read.
     tiles: Vec<Tile>,
     /// The VPC's own location, for confining tile reads when required.
@@ -445,6 +447,10 @@ impl VpcReader {
         let asset_policy = crate::stac::AssetReadPolicy::for_document(path)?;
         let confined = vpc_tiles_confined();
         let shown = redact_diagnostic_location(path);
+        let vpc_location = Location::parse(path);
+        if matches!(vpc_location, Location::Zip { .. } | Location::Subfile { .. }) {
+            return Err(Error::Unsupported(format!("{shown}: reading a VPC from an archive or subfile is not supported")));
+        }
         let local = {
             let _observe = asset_policy.as_ref().map(crate::stac::AssetReadPolicy::observe_transport);
             crate::vfs::resolve(path)?
@@ -461,7 +467,6 @@ impl VpcReader {
         let properties = &features[0]["properties"];
         let crs = crs_of(properties, &shown)?;
         let dims = schemas_of(properties, &shown)?;
-        let vpc_location = Location::parse(path);
         let mut tiles = Vec::with_capacity(features.len());
         let mut count = 0u64;
         let mut xy = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
@@ -493,6 +498,8 @@ impl VpcReader {
             }
             tiles.push(Tile { href, bounds: tile_bounds });
         }
+        // LasHeader requires finite min/max; when no item provides z bounds, default to 0.0..0.0
+        // while keeping each tile's z range unknown (`None`) so z_range filters never skip them.
         let (z0, z1) = z_bounds.unwrap_or((0.0, 0.0));
         let bounds = [xy[0], xy[1], z0, xy[2], xy[3], z1];
         let header = made_up_header(&dims, count, Some(bounds), &crs, None);
@@ -500,6 +507,7 @@ impl VpcReader {
             header,
             crs: LasCrs { horizontal: crs, vertical_epsg: None, vertical_name: None },
             dims,
+            dim_transforms: Vec::new(),
             tiles,
             vpc_path: path.to_string(),
             asset_policy,
@@ -510,7 +518,7 @@ impl VpcReader {
     }
 
     /// Opens the tile `href`; the first tile opened sets the VPC's dimensions and vertical CRS,
-    /// the later ones must have the same dimensions.
+    /// the later ones must share the same CRS, dimensions and extra-dimension transforms.
     fn open_tile(&mut self, href: &str) -> Result<PointCloudReader> {
         if self.confined || vpc_tiles_confined() {
             check_confined_tile(href, &self.vpc_path)?;
@@ -523,13 +531,14 @@ impl VpcReader {
             Error::Unsupported(_) | Error::InvalidArgument(_) | Error::Crs(_) | Error::Cancelled | Error::ResourceLimit(_) => e,
             other => Error::InvalidData(format!("{shown}: {}", redact_diagnostic_location(&other.to_string()))),
         })?;
-        if !reader.crs().same_as(&self.crs.horizontal) {
-            return Err(Error::Crs(format!("{shown}: its CRS differs from the VPC's CRS, which a VPC's tiles must share")));
-        }
+        let crs = tile_crs(&reader);
         let dims = reader.dimensions();
-        let (vertical_epsg, vertical_name) = reader.vertical_crs();
+        let transforms = dim_transforms(&reader);
         if self.adopted {
-            if vertical_epsg != self.crs.vertical_epsg || vertical_name != self.crs.vertical_name {
+            if !crs.horizontal.same_as(&self.crs.horizontal) {
+                return Err(Error::Crs(format!("{shown}: its CRS differs from the VPC's CRS, which a VPC's tiles must share")));
+            }
+            if crs.vertical_epsg != self.crs.vertical_epsg || crs.vertical_name != self.crs.vertical_name {
                 return Err(Error::Crs(format!(
                     "{shown}: its vertical CRS differs from the VPC's first tile, which a VPC's tiles must share"
                 )));
@@ -539,11 +548,23 @@ impl VpcReader {
                     "{shown}: its dimensions differ from the VPC's first tile, which a VPC's tiles must share"
                 )));
             }
+            if transforms != self.dim_transforms {
+                return Err(Error::InvalidData(format!(
+                    "{shown}: its extra-dimension scale or offset differs from the VPC's first tile, which a VPC's tiles must share"
+                )));
+            }
         } else {
-            // The first tile's own dimensions and vertical CRS are the VPC's.
+            // A VPC's `proj:projjson`/`proj:wkt2` may be compound (horizontal + vertical, as
+            // `build_vpc` writes it) or horizontal-only; compare the tile's full CRS and its
+            // horizontal part against it.
+            let full = crs.with_vertical(&crs.horizontal);
+            if !full.same_as(&self.crs.horizontal) && !crs.horizontal.same_as(&self.crs.horizontal) {
+                return Err(Error::Crs(format!("{shown}: its CRS differs from the VPC's CRS, which a VPC's tiles must share")));
+            }
+            // The first tile's own dimensions, transforms and CRS (horizontal + vertical) are the VPC's.
             self.dims = dims;
-            self.crs.vertical_epsg = vertical_epsg;
-            self.crs.vertical_name = vertical_name;
+            self.dim_transforms = transforms;
+            self.crs = crs;
             self.header = made_up_header(&self.dims, self.header.point_count, Some(self.header_bounds()), &self.crs.horizontal, None);
             self.adopted = true;
         }
@@ -571,6 +592,16 @@ impl FormatReader for VpcReader {
 
     fn format_name(&self) -> &'static str {
         "VPC"
+    }
+
+    fn prepare_template(&mut self) -> Result<()> {
+        if !self.adopted
+            && let Some(first) = self.tiles.first()
+        {
+            let href = first.href.clone();
+            let _ = self.open_tile(&href)?;
+        }
+        Ok(())
     }
 
     fn start(&mut self, options: &PointReadOptions, chunk: usize) -> Result<()> {
@@ -668,10 +699,21 @@ fn schemas_of(properties: &Value, shown: &str) -> Result<Vec<(String, ValueType)
     Ok(dims)
 }
 
+/// Per-dimension `(scale, offset)` of an open tile, normalized so unscaled dimensions use `(1.0, 0.0)`.
+fn dim_transforms(reader: &PointCloudReader) -> Vec<(f64, f64)> {
+    if let Some(layout) = reader.layout() {
+        layout.fields.iter().map(|f| (f.scale.unwrap_or(1.0), f.offset.unwrap_or(0.0))).collect()
+    } else {
+        vec![(1.0, 0.0); reader.dimensions().len()]
+    }
+}
+
 /// The 2D box and optional z range of a tile's points in the tiles' CRS: `proj:bbox` when
-/// present (6 values for 3D, 4 values for 2D), else the box of its `proj:geometry` polygon.
-/// A 2D footprint leaves its z range unknown (`None`) so `z_range` filters do not skip the tile.
+/// present (6 values for 3D, 4 values for 2D), else the box of its `proj:geometry` (`Polygon`
+/// or `MultiPolygon`). If those are 2D, falls back to the item's 6-element STAC `bbox` z range
+/// when present; otherwise z stays unknown (`None`) so `z_range` filters do not skip the tile.
 fn bbox_of(feature: &Value, shown: &str, index: usize) -> Result<TileBounds> {
+    let top_z = feature["bbox"].as_array().filter(|b| b.len() == 6).and_then(|b| Some((b[2].as_f64()?, b[5].as_f64()?)));
     if let Some(b) = feature["properties"]["proj:bbox"].as_array() {
         if b.len() == 6
             && let (Some(x0), Some(y0), Some(z0), Some(x1), Some(y1), Some(z1)) =
@@ -682,24 +724,38 @@ fn bbox_of(feature: &Value, shown: &str, index: usize) -> Result<TileBounds> {
         if b.len() == 4
             && let (Some(x0), Some(y0), Some(x1), Some(y1)) = (b[0].as_f64(), b[1].as_f64(), b[2].as_f64(), b[3].as_f64())
         {
-            return Ok(TileBounds { xy: [x0, y0, x1, y1], z: None });
+            return Ok(TileBounds { xy: [x0, y0, x1, y1], z: top_z });
         }
     }
-    if let Some(ring) = feature["properties"]["proj:geometry"]["coordinates"].get(0).and_then(Value::as_array) {
+    let geom = &feature["properties"]["proj:geometry"];
+    if let Some(coords) = geom["coordinates"].as_array() {
         let mut xy = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
         let mut z_bounds: Option<(f64, f64)> = None;
-        for p in ring {
-            let (Some(x), Some(y)) = (p.get(0).and_then(Value::as_f64), p.get(1).and_then(Value::as_f64)) else { continue };
-            xy = [xy[0].min(x), xy[1].min(y), xy[2].max(x), xy[3].max(y)];
-            if let Some(z) = p.get(2).and_then(Value::as_f64) {
-                z_bounds = Some(match z_bounds {
-                    Some((lo, hi)) => (lo.min(z), hi.max(z)),
-                    None => (z, z),
-                });
+        let mut visit_ring = |ring: &[Value]| {
+            for p in ring {
+                let (Some(x), Some(y)) = (p.get(0).and_then(Value::as_f64), p.get(1).and_then(Value::as_f64)) else { continue };
+                xy = [xy[0].min(x), xy[1].min(y), xy[2].max(x), xy[3].max(y)];
+                if let Some(z) = p.get(2).and_then(Value::as_f64) {
+                    z_bounds = Some(match z_bounds {
+                        Some((lo, hi)) => (lo.min(z), hi.max(z)),
+                        None => (z, z),
+                    });
+                }
+            }
+        };
+        if geom["type"].as_str() == Some("MultiPolygon") {
+            for poly in coords.iter().filter_map(Value::as_array) {
+                for ring in poly.iter().filter_map(Value::as_array) {
+                    visit_ring(ring);
+                }
+            }
+        } else {
+            for ring in coords.iter().filter_map(Value::as_array) {
+                visit_ring(ring);
             }
         }
         if xy[0].is_finite() {
-            return Ok(TileBounds { xy, z: z_bounds });
+            return Ok(TileBounds { xy, z: z_bounds.or(top_z) });
         }
     }
     Err(Error::InvalidData(format!("{shown}: item {index} has no proj:bbox nor proj:geometry")))
@@ -737,14 +793,21 @@ fn tile_meets(tile: &Tile, filter: &PointFilter) -> bool {
     true
 }
 
-/// Where a tile's `href` points: an `ept://` path, URL, object or absolute path as it is; a
-/// relative path against the folder of the VPC itself, as `build_vpc` links local tiles.
+/// Where a tile's `href` points: an `ept://` path, URL or object as it is; for local VPCs an
+/// absolute path as it is and a relative path against the VPC's folder; for remote VPCs resolved
+/// via RFC 3986 against the VPC's URL or object key (including root-relative `/...` paths).
 fn resolve_href(vpc_path: &str, vpc: &Location, href: &str) -> String {
-    if href.starts_with("ept://") || Path::new(href).is_absolute() || !matches!(Location::parse(href), Location::Local(_)) {
+    if href.starts_with("ept://") || href.contains("://") || href.starts_with("/vsi") {
         return href.to_string();
     }
     match vpc {
-        Location::Local(path) => path.parent().unwrap_or(Path::new("")).join(href).to_string_lossy().into_owned(),
+        Location::Local(path) => {
+            if Path::new(href).is_absolute() || !matches!(Location::parse(href), Location::Local(_)) {
+                href.to_string()
+            } else {
+                path.parent().unwrap_or(Path::new("")).join(href).to_string_lossy().into_owned()
+            }
+        }
         Location::Url(_) | Location::S3 { .. } => crate::stac::resolve_href(vpc_path, href),
         _ => href.to_string(),
     }
@@ -831,12 +894,32 @@ mod tests {
         let base = "https://example.com/a/b/index.vpc";
         let loc = Location::parse(base);
         assert_eq!(resolve_href(base, &loc, "./tile.laz"), "https://example.com/a/b/tile.laz");
+        assert_eq!(resolve_href(base, &loc, "/tiles/tile.laz"), "https://example.com/tiles/tile.laz");
         assert_eq!(resolve_href(base, &loc, "../../../../tile.laz"), "https://example.com/tile.laz");
         assert_eq!(resolve_href(base, &loc, "tile.laz?k=a/b"), "https://example.com/a/b/tile.laz?k=a/b");
         let s3 = "s3://bucket/dir/index.vpc";
         let s3_loc = Location::parse(s3);
         assert_eq!(resolve_href(s3, &s3_loc, "./tile.laz"), "s3://bucket/dir/tile.laz");
         assert_eq!(resolve_href(s3, &s3_loc, "../../../tile.laz"), "s3://bucket/tile.laz");
+    }
+
+    #[test]
+    fn bbox_of_supports_multipolygon_and_top_level_bbox_z() {
+        let mp = json!({
+            "bbox": [-81.0, 36.0, 10.0, -80.0, 37.0, 25.0],
+            "properties": {
+                "proj:geometry": {
+                    "type": "MultiPolygon",
+                    "coordinates": [
+                        [[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 0.0]]],
+                        [[[20.0, 30.0], [40.0, 30.0], [40.0, 50.0], [20.0, 30.0]]]
+                    ]
+                }
+            }
+        });
+        let b = bbox_of(&mp, "test.vpc", 0).unwrap();
+        assert_eq!(b.xy, [0.0, 0.0, 40.0, 50.0]);
+        assert_eq!(b.z, Some((10.0, 25.0)));
     }
 
     #[test]

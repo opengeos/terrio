@@ -158,6 +158,11 @@ pub(crate) trait FormatReader: Send + Sync {
         }
         Ok(concat(parts, &self.dimensions()))
     }
+    /// Prepares metadata needed by [`PointCloudReader::template`] (for formats like VPC that
+    /// defer adopting tile dimensions and vertical CRS until a tile is opened).
+    fn prepare_template(&mut self) -> Result<()> {
+        Ok(())
+    }
     /// The header to give the points read: [`FormatReader::header`], with what the points need
     /// from the file (a LAS file's waveform data packets).
     fn cloud_header(&mut self) -> Result<LasHeader> {
@@ -444,6 +449,7 @@ impl PointCloudReader {
     /// gives: the template of a [`super::PointWriter`]. For LAS files with waveforms in the file,
     /// [`super::PointWriter::finish_with_waveforms`] copies their packets.
     pub fn template(&mut self) -> Result<PointCloud> {
+        self.inner.prepare_template()?;
         let dimensions = self.inner.dimensions().iter().map(|(n, t)| Dimension::new(n, Values::with_capacity(*t, 0))).collect();
         Ok(PointCloud { header: self.inner.header().clone(), crs: self.inner.crs().horizontal.clone(), dimensions })
     }
