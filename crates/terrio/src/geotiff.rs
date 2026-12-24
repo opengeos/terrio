@@ -2316,8 +2316,8 @@ pub(crate) fn release_tiles(chunks: Vec<std::sync::Arc<crate::block_cache::Cache
         // Held only while a worker is there to drop them, and for files read one after another: not beside
         // the tiles of another file, cached or being decoded, to whose memory they would add.
         let hold = state.watching > 0 && !others_cached && ACTIVE_DECODE_READERS.load(std::sync::atomic::Ordering::Relaxed) == 0;
-        // One less for each thread, for what the allocator keeps to itself beside them.
-        state.spares.release(&mut tiles, room, hold.then(crate::par::threads), std::time::Instant::now());
+        // Two less for each thread, for what the allocator keeps to itself beside them.
+        state.spares.release(&mut tiles, room, hold.then(|| 2 * crate::par::threads()), std::time::Instant::now());
     }
     drop(tiles);
     if bytes >= GIVE_BACK_BYTES {
