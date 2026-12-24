@@ -1,6 +1,9 @@
 """List fields are written to GeoParquet as list columns, of the types GDAL 3.13.3 writes."""
 
 import json
+import shutil
+import subprocess
+import sys
 
 import pytest
 
@@ -49,6 +52,39 @@ def written(how, source, out):
         with open(out, "wb") as file:
             file.write(terrio.open_vector(source).layers[0].to_bytes(out))
     return out
+
+
+def converted(how, source, tmp_path):
+    """`source` converted by the routes that read it whole."""
+    out = str(tmp_path / "o.parquet")
+    if how == "json name":
+        source = shutil.copy(source, tmp_path / "in.json")
+    if how == "command":
+        command = [sys.executable, "-m", "terrio", "convert", str(source), out]
+        subprocess.run(command, check=True)
+        subprocess.run([*command, "--append"], check=True)
+    else:
+        terrio.convert(str(source), out)
+        if how == "append":
+            terrio.convert(str(source), out, append=True)
+    return pq.read_table(out)
+
+
+@pytest.mark.parametrize("how", ["json name", "append", "command"])
+def test_a_conversion_that_reads_the_file_whole_writes_them(source, tmp_path, how):
+    table = converted(how, source, tmp_path)
+    for name, element in TYPES.items():
+        assert table.schema.field(name).type == pa.list_(pa.field("element", element))
+        values = [p.get(name) for p in PROPERTIES]
+        assert table[name].to_pylist() == (values if how == "json name" else values * 2)
+
+
+def test_the_result_of_a_statement_is_text(source, tmp_path):
+    """It can give the name of a list field to other values."""
+    out = str(tmp_path / "o.parquet")
+    layer = terrio.list_layers(source)[0]
+    terrio.convert(source, out, sql=f'SELECT ints AS reals, mixed AS ints FROM "{layer}"')
+    assert pq.read_table(out)["reals"].to_pylist() == ["[1,2]", "[]"]
 
 
 @pytest.mark.parametrize("how", ["convert", "dataset", "layer", "bytes"])

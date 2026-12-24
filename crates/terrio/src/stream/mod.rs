@@ -4440,7 +4440,7 @@ pub(crate) fn write_ahead(
 }
 
 fn convert_whole(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
-    let mut ds = crate::open_vector(src, &options.open)?;
+    let ds = crate::open_vector(src, &options.open)?;
     // A KML or KMZ output holds the shared styles; elsewhere each feature gets its style.
     let output = options.write.driver.or_else(|| crate::formats::VectorDriver::for_extension(dst));
     if output.is_some_and(|d| d.holds_style_table()) {
@@ -4448,13 +4448,27 @@ fn convert_whole(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
         let layers = crate::ops::vector_filter::translate_owned(ds.layers, &options.translate)?;
         return write_vector_with_mode(&layers, dst, &write, options.mode);
     }
-    // An SQL statement can give the name of a list field to other values.
-    let source_names: Vec<String> = ds.layers.iter().map(|l| l.name.clone()).collect();
-    let source_lists = if options.translate.sql.is_none() { std::mem::take(&mut ds.list_types) } else { BTreeMap::new() };
-    let layers = crate::ops::vector_filter::translate_owned(ds.into_resolved_layers(), &options.translate)?;
-    let lists = options.translate.sql.is_none().then(|| combined_list_types(&layers, &source_names, &source_lists));
-    let write = with_list_types(&options.write, lists.as_ref());
+    let (layers, lists) = translate_dataset(ds, &options.translate)?;
+    let write = with_list_types(&options.write, Some(&lists));
     write_vector_with_mode(&layers, dst, &write, options.mode)
+}
+
+/// The layers `options` make of a dataset read whole, their style references resolved, and the
+/// list types to write them with (`ParquetOptions::list_types`): those all the layers agree on.
+///
+/// # Errors
+///
+/// As [`crate::ops::vector_filter::translate_owned`].
+pub fn translate_dataset(
+    mut ds: crate::VectorDataset,
+    options: &VectorTranslateOptions,
+) -> Result<(Vec<crate::Layer>, BTreeMap<String, OgrType>)> {
+    let source_names: Vec<String> = ds.layers.iter().map(|l| l.name.clone()).collect();
+    let source_lists = std::mem::take(&mut ds.list_types);
+    let layers = crate::ops::vector_filter::translate_owned(ds.into_resolved_layers(), options)?;
+    // An SQL statement can give the name of a list field to other values.
+    let lists = if options.sql.is_none() { combined_list_types(&layers, &source_names, &source_lists) } else { BTreeMap::new() };
+    Ok((layers, lists))
 }
 
 /// List types agreed on by every translated layer of a dataset: for a single layer, its own; for

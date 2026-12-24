@@ -458,8 +458,12 @@ pub fn run(mut a: Args) -> terrio::Result<()> {
             let kml_output = a.format.as_deref().map_or_else(|| VectorDriver::for_extension(&a.output), VectorDriver::from_name);
             let kml_output = kml_output.is_some_and(|d| d.holds_style_table());
             let style_table = if kml_output { v.style_table.clone() } else { Vec::new() };
-            let source = if kml_output { v.layers } else { v.into_resolved_layers() };
-            let layers = terrio::ops::vector_filter::translate_owned(source, &a.vector.to_options(t_srs)?)?;
+            let translate = a.vector.to_options(t_srs)?;
+            let (layers, list_types) = if kml_output {
+                (terrio::ops::vector_filter::translate_owned(v.layers, &translate)?, Default::default())
+            } else {
+                terrio::stream::translate_dataset(v, &translate)?
+            };
             #[cfg(feature = "gdal")]
             {
                 let gdal_driver = match a.format.as_deref() {
@@ -513,6 +517,7 @@ pub fn run(mut a: Args) -> terrio::Result<()> {
                 }
                 options.kmz.resources = kmz_resources(&a.kmz_resources)?;
             }
+            options.parquet.list_types = list_types;
             options.set_creation_options(&a.output, key_values(&a.creation_options)?)?;
             terrio::ops::vector_filter::write_vector_with_mode(&layers, &a.output, &options, a.vector.write_mode())
         }
