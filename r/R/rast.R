@@ -101,7 +101,14 @@
 #' @param crs Coordinate reference system string (`"EPSG:4326"`, WKT, PROJ, or
 #'   PROJJSON) when constructing from a `matrix` or `array`. `ext`, `crs`,
 #'   `nodata`, `names` and `datatype` are an error for a file, URL or bytes.
-#' @param nodata Optional numeric nodata sentinel value.
+#' @param nodata Nodata value of a `matrix` or `array` raster: a single number,
+#'   which may be `NaN`. By default (`NULL`, or `NA`), a raster has one only when
+#'   cells are missing (`NA` or `NaN`): `NaN` in a float type, the largest value
+#'   of an unsigned integer type and the lowest of a signed one (2^53 and -2^53
+#'   for 64 bits), or an error if a cell has that value. A value that `datatype`
+#'   cannot hold (`-9999` for `"uint8"`) gives a warning and is not used, which is
+#'   an error when cells are missing. For `"float32"` the nearest float32 is used,
+#'   as that is what the cells hold: `0.1` becomes `0.10000000149011612`.
 #' @param names Optional character vector of band names.
 #' @param datatype Storage pixel type for matrix/array inputs (default
 #'   `"float64"`, or `"float32"`, `"int16"`, `"uint8"`, etc.). Non-integral
@@ -130,13 +137,18 @@ tr_raster <- function(
     lazy = TRUE,
     ext = NULL,
     crs = "",
-    nodata = NA_real_,
+    nodata = NULL,
     names = NULL,
     datatype = "float64",
     name = "memory.tif") {
   lazy <- .scalar_lgl(lazy, "lazy")
+  # `NA` is no value, as `NULL` is; `NaN` is a nodata value.
+  if (is.atomic(nodata) && length(nodata) == 1L && .is_na_only(nodata)) nodata <- NULL
+  if (!is.null(nodata) && (!is.numeric(nodata) || length(nodata) != 1L)) {
+    stop("`nodata` must be a single number, or `NULL` or `NA` for none.", call. = FALSE)
+  }
   if (inherits(x, "terrio_rast") || inherits(x, "SpatRaster")) {
-    if (!is.null(ext) || (!is.null(crs) && nzchar(crs)) || !is.na(nodata) || !is.null(names) ||
+    if (!is.null(ext) || (!is.null(crs) && nzchar(crs)) || !is.null(nodata) || !is.null(names) ||
         !identical(datatype, "float64") || !lazy) {
       stop(
         "`ext`, `crs`, `nodata`, `names`, `datatype` and `lazy` apply only when reading or building a raster; ",
@@ -149,7 +161,7 @@ tr_raster <- function(
   if (is.null(crs)) crs <- ""
   # A file, URL or bytes carry their own; refuse these rather than drop them.
   if ((is.raw(x) || (is.character(x) && is.null(dim(x)))) &&
-    (nzchar(crs) || !is.null(ext) || !is.na(nodata) || !is.null(names) || !identical(datatype, "float64"))) {
+    (nzchar(crs) || !is.null(ext) || !is.null(nodata) || !is.null(names) || !identical(datatype, "float64"))) {
     stop("`ext`, `crs`, `nodata`, `names` and `datatype` apply only to a matrix or array; set them after opening a file, e.g. with `tr_assign_crs()`.", call. = FALSE)
   }
   if (is.raw(x)) {
@@ -197,8 +209,8 @@ tr_raster <- function(
       }
       as.character(names)
     }
-    has_nd <- !is.na(nodata)
-    nd_val <- if (has_nd) as.double(nodata)[1L] else -9999.0
+    has_nd <- !is.null(nodata)
+    nd_val <- if (has_nd) as.double(nodata) else 0
     h <- TrRast$from_values(
       vals,
       as.integer(nr),

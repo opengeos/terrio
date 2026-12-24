@@ -5,10 +5,10 @@
 
 use savvy::{OwnedIntegerSexp, OwnedListSexp, OwnedLogicalSexp, OwnedRealSexp, OwnedStringSexp, Sexp};
 use terrio::{
-    BandMetadata, DataType, Raster, RasterConfig, RasterDataset,
+    BandMetadata, DataType, RasterDataset,
     crs::{AxisInfo, SpatialRef},
     formats::{RasterDriver, VectorDriver},
-    raster::{CrsInfo, RasterData},
+    raster::RasterData,
 };
 
 pub fn to_err(e: impl std::fmt::Display) -> savvy::Error {
@@ -137,10 +137,6 @@ pub fn default_nodata_for(dt: DataType) -> f64 {
     }
 }
 
-pub fn is_float_dtype(dt: DataType) -> bool {
-    matches!(dt, DataType::F32 | DataType::F64)
-}
-
 pub fn int_dtype_bounds(dt: DataType) -> Option<(f64, f64)> {
     match dt {
         DataType::U8 => Some((0.0, f64::from(u8::MAX))),
@@ -167,26 +163,8 @@ pub fn int_value_in_range(dt: DataType, v: f64) -> bool {
     }
 }
 
-pub fn validate_nodata_for(dt: DataType, nd: f64) -> savvy::Result<()> {
-    if is_float_dtype(dt) {
-        if dt == DataType::F32 && nd.is_finite() && !(nd as f32).is_finite() {
-            return Err(savvy::Error::new(format!("`nodata` ({nd}) exceeds finite Float32 range")));
-        }
-        return Ok(());
-    }
-    if !nd.is_finite() || nd.fract() != 0.0 {
-        return Err(savvy::Error::new(format!(
-            "Integer raster type '{}' requires a finite integral `nodata` sentinel (got {nd})",
-            dt.as_str()
-        )));
-    }
-    if !int_value_in_range(dt, nd) {
-        let (lo, hi) = int_dtype_bounds(dt).unwrap_or((0.0, 0.0));
-        return Err(savvy::Error::new(format!("`nodata` ({nd}) is outside the representable range [{lo}, {hi}] of '{}'", dt.as_str())));
-    }
-    Ok(())
-}
-
+/// A raster of `values` (band after band, row after row). NaN, which R's `NA` is too, marks a missing
+/// cell. These take `nodata`, or without one the default of the type.
 #[allow(clippy::too_many_arguments)]
 pub fn dataset_from_values(
     values: &[f64],
@@ -199,36 +177,23 @@ pub fn dataset_from_values(
     names: &[String],
     data_type_str: &str,
 ) -> savvy::Result<RasterDataset> {
-    if rows == 0 || cols == 0 || bands == 0 {
-        return Err(savvy::Error::new("Raster dimensions (rows, cols, bands) must all be >= 1"));
-    }
-    let expected =
-        rows.checked_mul(cols).and_then(|rc| rc.checked_mul(bands)).ok_or_else(|| savvy::Error::new("Raster dimensions overflow usize"))?;
-    if values.len() != expected {
-        return Err(savvy::Error::new(format!("Expected {expected} pixel values for ({rows} x {cols} x {bands}), got {}", values.len())));
-    }
-
     let dt =
         if data_type_str.trim().is_empty() { DataType::F64 } else { terrio::ops::parse_data_type(data_type_str.trim()).map_err(to_err)? };
-
-    let has_missing = values.iter().any(|v| v.is_nan());
-    let has_nodata = nodata.is_some() || has_missing;
-    let nd_val = match nodata {
-        Some(nd) => {
-            validate_nodata_for(dt, nd)?;
-            nd
-        }
-        None if has_missing => default_nodata_for(dt),
-        None => 0.0,
-    };
-
     let int_bounds = int_dtype_bounds(dt);
-    let auto_int_sentinel = nodata.is_none() && has_missing && int_bounds.is_some();
+    let has_missing = values.iter().any(|v| v.is_nan());
+    let default = (nodata.is_none() && has_missing).then(|| default_nodata_for(dt));
+    let declared = default.or_else(|| terrio::declared_nodata(nodata, dt));
+    if let (true, None, Some(nd)) = (has_missing, declared, nodata) {
+        return Err(savvy::Error::new(format!(
+            "Missing (`NA`) cells need a nodata value, and '{}' cannot hold `nodata = {nd}`: pass a value it holds",
+            dt.as_str()
+        )));
+    }
 
     let mut clean_vals = Vec::with_capacity(values.len());
     for &v in values {
         if v.is_nan() {
-            clean_vals.push(nd_val);
+            clean_vals.push(declared.unwrap_or(v));
         } else if let Some((lo, hi)) = int_bounds {
             let rv = v.round();
             if !int_value_in_range(dt, rv) {
@@ -237,9 +202,9 @@ pub fn dataset_from_values(
                     dt.as_str()
                 )));
             }
-            if auto_int_sentinel && rv == nd_val {
+            if default == Some(rv) {
                 return Err(savvy::Error::new(format!(
-                    "Raster of type '{}' contains both missing (`NA`) cells and valid value {nd_val}; supply an explicit unused `nodata` value",
+                    "Raster of type '{}' contains both missing (`NA`) cells and valid value {rv}; supply an explicit unused `nodata` value",
                     dt.as_str()
                 )));
             }
@@ -252,47 +217,11 @@ pub fn dataset_from_values(
         }
     }
 
-    let crs_info = match parse_srs_opt(crs)? {
-        Some(srs) => srs.to_crs_info(),
-        None => CrsInfo::new(),
-    };
-
-    let x_min = gt[0].min(gt[0] + cols as f64 * gt[1] + rows as f64 * gt[2]);
-    let y_min = gt[3].min(gt[3] + cols as f64 * gt[4] + rows as f64 * gt[5]);
-
-    let cfg = RasterConfig {
-        cols,
-        rows,
-        bands,
-        x_min,
-        y_min,
-        cell_size: gt[1].hypot(gt[4]),
-        cell_size_y: Some(gt[2].hypot(gt[5])),
-        nodata: nd_val,
-        data_type: dt,
-        crs: crs_info,
-        metadata: Vec::new(),
-    };
-
-    let rdata = RasterData::from_f64_vec(dt, clean_vals);
-    let raster = Raster::from_data_native(cfg, rdata).map_err(to_err)?;
-    let mut ds = RasterDataset::new(raster, has_nodata);
-    ds.set_geo_transform(gt);
-    ds.band_nodata = vec![if has_nodata { Some(nd_val) } else { None }; bands];
-    ds.band_metadata = (0..bands)
-        .map(|i| BandMetadata {
-            description: names.get(i).cloned().filter(|s| !s.is_empty()),
-            scale: None,
-            offset: None,
-            unit: None,
-            color_interp: None,
-            color_association: None,
-            items: Vec::new(),
-            color_table: Vec::new(),
-            categories: Vec::new(),
-            rat: None,
-        })
-        .collect();
+    let srs = parse_srs_opt(crs)?.unwrap_or_default();
+    let data = RasterData::from_f64_vec(dt, clean_vals);
+    let mut ds = terrio::dataset_from_array(data, bands, rows, cols, gt, &srs, declared).map_err(to_err)?;
+    ds.band_metadata =
+        (0..bands).map(|i| BandMetadata { description: names.get(i).cloned().filter(|s| !s.is_empty()), ..Default::default() }).collect();
     Ok(ds)
 }
 
