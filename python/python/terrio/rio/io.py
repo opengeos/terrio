@@ -1569,6 +1569,7 @@ class DatasetReader(DatasetBase):
     """A dataset opened for reading."""
 
     _from_memory_file: bool = False
+    _open_cwd: str | None = None
 
     def __init__(self, path: Any, driver: Any = None, **kwargs: Any) -> None:
         """Opens a dataset for reading.
@@ -1586,6 +1587,8 @@ class DatasetReader(DatasetBase):
         """
         super().__init__()
         self.name = os.fspath(path) if not isinstance(path, str) else path
+        with contextlib.suppress(OSError):
+            self._open_cwd = os.getcwd()
         absolute = _absolute_name(self.name)
         self.mode = "r"
         self._path = _terrio_path(self.name)
@@ -1613,7 +1616,8 @@ class DatasetReader(DatasetBase):
         A process that gets the dataset, such as a worker of a PyTorch `DataLoader`, opens the file
         itself, with its own `Env`: the options and credentials of an `Env` are not pickled. The
         relative path of a local file (plain, `file://`, or a `zip://` archive) is pickled as its
-        absolute path.
+        absolute path; relative paths inside other compound names (such as GDAL subdataset
+        selectors or `/vsizip/` paths) stay as given.
 
         Returns:
             tuple[Any, ...]: The function that opens the dataset, and its arguments.
