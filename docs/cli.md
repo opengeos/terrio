@@ -4657,9 +4657,10 @@ when sampling but, like GDAL's default reproject step, does not emit a physical
 output mask. Resize retains a separately sampled validity plane.
 
 Grid-changing and type-conversion steps clear derived `STATISTICS_*` metadata.
-Descriptive dataset items (but not a GeoTIFF's `TIFFTAG_*`), and descriptive band
-metadata, scale, offset and units, are retained. GDAL 3.13.3's clip/resize/type
-steps can omit a unit string; Terrio retains the source unit.
+Descriptive dataset items (but not a GeoTIFF's `TIFFTAG_*`, nor a reprojected
+source's `*_prj_text`), and descriptive band metadata, scale, offset and units,
+are retained. GDAL 3.13.3's clip/resize/type steps can omit a unit string; Terrio
+retains the source unit.
 
 Python's `input_kind` keyword and JavaScript's `inputKind` option accept
 `"auto"`, `"raster"`, or `"vector"`. These override a family prefix in the
