@@ -1,5 +1,5 @@
-"""`columns=` of `terrio.pyogrio` on a GeoParquet file: only the columns needed are read, and the
-result is that of a whole read of which the fields asked for are kept."""
+"""`columns=` and `read_geometry=False` of `terrio.pyogrio` on a GeoParquet file: only the columns
+needed are read, and the result is that of a whole read of which the fields asked for are kept."""
 
 import functools
 import http.server
@@ -61,6 +61,7 @@ def path(tmp_path_factory):
 
 
 COLUMNS = [
+    None,
     ["i"],
     ["name"],
     ["Name"],
@@ -86,13 +87,11 @@ RANGES = [{}, {"skip_features": 3, "max_features": 15}]
 @pytest.mark.parametrize("columns", COLUMNS)
 def test_columns_are_those_of_a_whole_read(path, columns, where):
     for limits, layer, geometry in itertools.product(RANGES, (None, "all"), (True, False)):
-        if not geometry and not columns:
-            continue
-        kwargs = {**limits, "layer": layer, "where": where, "read_geometry": geometry}
-        kwargs["fid_as_index"] = True
+        kwargs = {**limits, "layer": layer, "where": where, "fid_as_index": True}
         whole = tpg.read_dataframe(path, **kwargs)
-        kept = [c for c in whole.columns if c in columns or c == "geometry"]
-        some = tpg.read_dataframe(path, columns=columns, **kwargs)
+        wanted = whole.columns if columns is None else columns
+        kept = [c for c in whole.columns if (geometry if c == "geometry" else c in wanted)]
+        some = tpg.read_dataframe(path, columns=columns, read_geometry=geometry, **kwargs)
         assert list(some.columns) == kept
         assert list(some.index) == list(whole.index)
         for name in kept:
@@ -113,12 +112,10 @@ def test_a_filter_on_a_field_the_file_lacks_is_refused(path):
             tpg.read_dataframe(path, columns=["i"], where=where)
 
 
-def test_the_other_columns_are_not_read(path, tmp_path):
-    """The bytes of the columns not needed are overwritten: a read that decoded them would fail."""
-    broken = tmp_path / "broken.parquet"
+def damaged(path, needed):
+    """The bytes of the file at `path` with those of the columns not `needed` overwritten."""
     data = bytearray(Path(path).read_bytes())
     meta = pq.ParquetFile(path).metadata
-    needed = {"geometry", "i", "names"}
     for g in range(meta.num_row_groups):
         for c in range(meta.num_columns):
             chunk = meta.row_group(g).column(c)
@@ -126,9 +123,17 @@ def test_the_other_columns_are_not_read(path, tmp_path):
                 start = chunk.dictionary_page_offset or chunk.data_page_offset
                 size = chunk.total_compressed_size
                 data[start : start + size] = b"\xff" * size
-    broken.write_bytes(data)
+    return data
+
+
+def test_the_other_columns_are_not_read(path, tmp_path):
+    """A read that decoded the columns not needed would fail."""
+    broken = tmp_path / "broken.parquet"
+    broken.write_bytes(damaged(path, {"geometry", "i", "names"}))
     geoparquet = tmp_path / "broken.geoparquet"
-    geoparquet.write_bytes(data)
+    geoparquet.write_bytes(broken.read_bytes())
+    for suffix in (".parquet", ".geoparquet"):
+        (tmp_path / f"attributes{suffix}").write_bytes(damaged(path, {"i"}))
 
     class Handler(http.server.SimpleHTTPRequestHandler):
         def log_message(self, *args):
@@ -146,6 +151,12 @@ def test_the_other_columns_are_not_read(path, tmp_path):
             read = tpg.read_dataframe(source, columns=["i"], where="names = 1")
             assert list(read["i"]) == [i for i in range(N) if i % 3 == 0]
             assert len(tpg.read_dataframe(source, columns=[])) == N
+            # Without geometry, the read of a file whose geometries are damaged too.
+            source = source.replace("broken.", "attributes.")
+            with pytest.raises(tpg.errors.DataSourceError):
+                tpg.read_dataframe(source, columns=["i"])
+            read = tpg.read_dataframe(source, columns=["i"], read_geometry=False)
+            assert list(read["i"]) == list(range(N))
     finally:
         server.shutdown()
         server.server_close()
