@@ -101,14 +101,16 @@ impl Readers {
         }
     }
 
-    fn sync(&self, r: &mut LazyRaster) -> terrio::Result<()> {
+    fn sync(&self, r: &mut LazyRaster) -> bool {
         if let Some(srs) = &*self.crs_override.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
             r.assign_crs(srs);
         }
-        if let Some(names) = &*self.descriptions_override.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
-            r.assign_band_descriptions(names)?;
+        if let Some(names) = &*self.descriptions_override.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            && r.assign_band_descriptions(names).is_err()
+        {
+            return false;
         }
-        Ok(())
+        true
     }
 
     /// Opens another reader with the options the raster was opened with, on whatever thread.
@@ -120,7 +122,7 @@ impl Readers {
             let _scope = self.options.enter();
             terrio::open_raster_lazy(&self.path)?
         };
-        self.sync(&mut r)?;
+        let _ = self.sync(&mut r);
         Ok(r)
     }
 
@@ -134,15 +136,16 @@ impl Readers {
         }
     }
 
-    fn set_band_descriptions(&self, names: &[String]) -> terrio::Result<()> {
+    fn set_band_descriptions(&self, names: &[String]) {
         *self.descriptions_override.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(names.to_vec());
-        for reader in self.spare.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter_mut() {
-            reader.assign_band_descriptions(names)?;
-        }
+        // Drop any pooled spare opened against a replaced file with a different band count.
+        self.spare
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain_mut(|reader| reader.assign_band_descriptions(names).is_ok());
         if let Some(template) = &self.template {
-            template.lock().unwrap_or_else(std::sync::PoisonError::into_inner).assign_band_descriptions(names)?;
+            let _ = template.lock().unwrap_or_else(std::sync::PoisonError::into_inner).assign_band_descriptions(names);
         }
-        Ok(())
     }
 }
 
@@ -174,7 +177,7 @@ impl PyRaster {
         };
         let out = read(&mut reader);
         let mut spare = lock();
-        if readers.sync(&mut reader).is_ok() && spare.len() < MAX_SPARE_READERS {
+        if readers.sync(&mut reader) && spare.len() < MAX_SPARE_READERS {
             spare.push(reader);
         }
         out
@@ -858,7 +861,7 @@ impl PyRaster {
         if let Ok(readers) = slf.getattr(pyo3::intern!(py, "_readers"))
             && let Ok(readers) = readers.cast::<Readers>()
         {
-            readers.get().set_band_descriptions(&names).py()?;
+            readers.get().set_band_descriptions(&names);
         }
         Ok(())
     }

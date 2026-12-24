@@ -70,10 +70,14 @@ def test_lazy_geotiff_assign_does_not_modify_source_and_stays_consistent(tmp_pat
     assert reopened.crs == "EPSG:32610"
     assert reopened.band_descriptions == [None, None]
 
-    # Concurrent reads and clip keep the assigned CRS and descriptions.
+    # Concurrent reads, translate, and write keep the assigned CRS and descriptions.
     with ThreadPoolExecutor(max_workers=4) as pool:
         tiles = list(pool.map(lambda _: lazy_r.read(), range(6)))
     assert all(np.array_equal(t, arr) for t in tiles)
+
+    translated = terrio.translate(lazy_r)
+    assert translated.crs == "EPSG:3857"
+    assert translated.band_descriptions == ["nir", "swir"]
 
     out_path = tmp_path / "out.tif"
     lazy_r.write(str(out_path))
