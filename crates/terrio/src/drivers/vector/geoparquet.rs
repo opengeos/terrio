@@ -5187,11 +5187,14 @@ mod tests {
             options.set("USE_PARQUET_GEO_TYPES", mode).unwrap();
             let bytes = to_bytes_with(&l, &options).unwrap();
             let builder = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes)).unwrap();
-            let kv = builder.metadata().file_metadata().key_value_metadata().unwrap();
-            assert_eq!(kv.iter().filter(|k| k.key == "ARROW:schema").count(), 1, "mode={mode}");
+            let file_meta = builder.metadata().file_metadata();
+            let kv = file_meta.key_value_metadata().unwrap();
+            let arrow_schemas: Vec<_> = kv.iter().filter(|k| k.key == "ARROW:schema").cloned().collect();
+            assert_eq!(arrow_schemas.len(), 1, "mode={mode}");
             let footer_geo: Vec<_> = kv.iter().filter(|k| k.key == "geo").collect();
             assert_eq!(footer_geo.len(), usize::from(expect_geo), "mode={mode}");
-            let schema_geo = builder.schema().metadata().get("geo").map(String::as_str);
+            let embedded = parquet::arrow::parquet_to_arrow_schema(file_meta.schema_descr(), Some(&arrow_schemas)).unwrap();
+            let schema_geo = embedded.metadata().get("geo").map(String::as_str);
             let expected = footer_geo.first().and_then(|k| k.value.as_deref());
             assert_eq!(schema_geo, expected, "mode={mode}");
         }
