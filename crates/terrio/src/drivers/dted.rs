@@ -17,7 +17,7 @@ const ACC_SIZE: usize = 2700;
 const HEADER_SIZE: usize = UHL_SIZE + DSI_SIZE + ACC_SIZE;
 
 const DTED_VOID_MAG: u16 = 0xFFFF; // -32767 in MIL-PRF-89020B sign-magnitude
-const NODATA: f64 = -32768.0;
+const NODATA: f64 = -32767.0;
 
 /// Read a DTED elevation file (`.dt0`, `.dt1`, or `.dt2`).
 pub(crate) fn read(path: &str) -> RasterResult<Raster> {

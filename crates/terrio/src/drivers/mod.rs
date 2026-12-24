@@ -1376,6 +1376,20 @@ mod legacy_writer_nodata_tests {
         }
     }
 
+    /// As GDAL 3.13.3 reads them: a void is -32767, the nodata value.
+    #[test]
+    fn dted_voids_read_back_as_the_nodata_value() {
+        let dir = tempfile::tempdir().unwrap();
+        for void in [-9999.0, f64::NAN] {
+            write_nodata(&dir, "a.dt1", RasterDriver::DTED, DataType::F32, [void, 5.0], -9999.0, true);
+            let ds = crate::open_raster(dir.path().join("a.dt1").to_str().unwrap()).unwrap();
+            assert_eq!(ds.nodata(), Some(-32767.0));
+            assert_eq!([ds.raster.data.get_f64(0), ds.raster.data.get_f64(1)], [-32767.0, 5.0], "{void}");
+            let read = ds.read_window_f64(crate::Window::full(1, 2), &Default::default()).unwrap();
+            assert!(read[0].is_nan() && read[1] == 5.0, "{void}: {read:?}");
+        }
+    }
+
     #[test]
     fn a_nodata_value_beyond_float32_is_not_written_as_infinity() {
         let dir = tempfile::tempdir().unwrap();

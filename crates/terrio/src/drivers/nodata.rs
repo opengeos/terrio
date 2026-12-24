@@ -20,11 +20,6 @@ pub(crate) fn finish(path: &str, driver: RasterDriver, mut raster: Raster) -> Ra
         // Formats without a nodata value of their own (GDAL may keep one in `.aux.xml`).
         RasterDriver::PNG | RasterDriver::JPEG | RasterDriver::XYZ | RasterDriver::GPKG => false,
         RasterDriver::RST => rst_flag(p, &mut raster),
-        // DTED's void value.
-        RasterDriver::DTED => {
-            raster.nodata = -32767.0;
-            true
-        }
         // PCRaster marks missing REAL4 cells with NaN, which GDAL reports as the lowest float.
         RasterDriver::PCRaster => {
             if let crate::raster::RasterData::F32(v) = &mut raster.data {
