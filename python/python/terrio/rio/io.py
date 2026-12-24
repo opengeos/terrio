@@ -22,7 +22,6 @@ of blocks) and write the file when closed.
 from __future__ import annotations
 
 import contextlib
-import copy
 import ctypes
 import logging
 import math
@@ -1536,11 +1535,15 @@ def _absolute_name(name: str) -> str:
     """A dataset's name with the relative path of a local file made absolute.
 
     Args:
-        name: The name: a path, with or without `file://`; other names are returned as they are.
+        name: The name: a path, with or without `file://`, or a `zip://` archive member;
+            other names are returned as they are.
 
     Returns:
         str: The name.
     """
+    if name.startswith("zip://"):
+        archive, bang, member = name[len("zip://") :].partition("!")
+        return "zip://" + _absolute_name(archive) + bang + member
     scheme = "file://" if name.startswith("file://") else ""
     path = name.removeprefix(scheme)
     if "://" in path or not os.path.exists(path):
@@ -1566,7 +1569,6 @@ class DatasetReader(DatasetBase):
     """A dataset opened for reading."""
 
     _from_memory_file: bool = False
-    _open_cwd: str | None = None
 
     def __init__(self, path: Any, driver: Any = None, **kwargs: Any) -> None:
         """Opens a dataset for reading.
@@ -1584,12 +1586,13 @@ class DatasetReader(DatasetBase):
         """
         super().__init__()
         self.name = os.fspath(path) if not isinstance(path, str) else path
-        with contextlib.suppress(OSError):
-            self._open_cwd = os.getcwd()
         absolute = _absolute_name(self.name)
         self.mode = "r"
         self._path = _terrio_path(self.name)
-        _check_driver(self._path, self.name, driver)
+        saved_driver: str | tuple[str, ...] | None = (
+            driver if driver is None or isinstance(driver, str) else tuple(str(d) for d in driver)
+        )
+        _check_driver(self._path, self.name, saved_driver)
         raster: _terrio.Raster | _OverviewRaster
         try:
             raster = _terrio.open_raster(self._path, lazy=True)
@@ -1601,28 +1604,29 @@ class DatasetReader(DatasetBase):
         if level is not None:
             raster = _OverviewRaster.open(raster, level, self.name)
         self._load(raster)
-        self._reopen_args = (absolute, copy.copy(driver), level)
+        saved_level = raster._level if isinstance(raster, _OverviewRaster) else None
+        self._reopen_args = (absolute, saved_driver, saved_level)
 
     def __reduce__(self) -> tuple[Any, ...]:
         """Pickles the dataset as its path and open options: unpickling opens it again.
 
         A process that gets the dataset, such as a worker of a PyTorch `DataLoader`, opens the file
         itself, with its own `Env`: the options and credentials of an `Env` are not pickled. The
-        relative path of a local file is pickled as its absolute path; a relative path inside a
-        longer name, such as `zip://archive.zip!file.tif`, stays relative.
+        relative path of a local file (plain, `file://`, or a `zip://` archive) is pickled as its
+        absolute path.
 
         Returns:
             tuple[Any, ...]: The function that opens the dataset, and its arguments.
 
         Raises:
-            RasterioIOError: If the dataset is closed.
             TypeError: If the dataset is not a file opened for reading: a `WarpedVRT`, a dataset
                 being written, or one opened from a `MemoryFile` or a file object.
+            RasterioIOError: If the dataset is closed.
         """
-        self._check_open()
         if type(self) is not DatasetReader or self._from_memory_file:
             kind = "a dataset in memory" if self._from_memory_file else f"a {type(self).__name__}"
             raise TypeError(f"{kind} cannot be pickled: open it in the process that uses it")
+        self._check_open()
         return _reopen, self._reopen_args
 
     def _repr_png_(self) -> bytes | None:

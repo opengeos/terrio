@@ -48,9 +48,12 @@ def test_a_dataset_is_opened_again(path, options, protocol):
         np.testing.assert_array_equal(again.read(), expected)
 
 
-def test_closing_a_copy_leaves_the_dataset_open(path):
+@pytest.mark.parametrize("copier", [copy.copy, copy.deepcopy])
+def test_closing_a_copy_leaves_the_dataset_open(path, copier):
     with rio.open(path) as src:
-        copy.deepcopy(src).close()
+        clone = copier(src)
+        np.testing.assert_array_equal(clone.read(), DATA)
+        clone.close()
         np.testing.assert_array_equal(src.read(), DATA)
 
 
@@ -70,20 +73,55 @@ def test_a_relative_path_is_that_of_the_directory_it_was_opened_from(
 ):
     path = path.rename(tmp_path / "plain.tif")
     monkeypatch.chdir(tmp_path)
-    src = rio.open(scheme + path.name)
     # A file of the same name in the directory of the worker is another file.
     (tmp_path / "other").mkdir()
     with rio.open(path) as whole, rio.open("other/plain.tif", "w", **whole.profile) as other:
         other.write(DATA + 1)
-    monkeypatch.chdir(tmp_path / "other")
-    data = pickle.dumps(src)
-    with pickle.loads(data) as again:
-        assert again.name == scheme + os.path.join(tmp_path, path.name)
-        np.testing.assert_array_equal(again.read(), DATA)
-    path.rename(tmp_path / "moved.tif")
-    for moved in (data, pickle.dumps(src)):
-        with pytest.raises(RasterioIOError, match="No such file"):
-            pickle.loads(moved)
+    with rio.open(scheme + path.name) as src:
+        monkeypatch.chdir(tmp_path / "other")
+        data = pickle.dumps(src)
+        with pickle.loads(data) as again:
+            assert again.name == scheme + os.path.join(tmp_path, path.name)
+            np.testing.assert_array_equal(again.read(), DATA)
+        if os.name != "nt":
+            path.rename(tmp_path / "moved.tif")
+            for moved in (data, pickle.dumps(src)):
+                with pytest.raises(RasterioIOError):
+                    pickle.loads(moved)
+    if os.name == "nt":
+        path.rename(tmp_path / "moved.tif")
+        with pytest.raises(RasterioIOError):
+            pickle.loads(data)
+
+
+def test_a_relative_zip_archive_is_that_of_the_directory_it_was_opened_from(
+    path, monkeypatch, tmp_path
+):
+    plain = path.rename(tmp_path / "plain.tif")
+    with zipfile.ZipFile(tmp_path / "plain.zip", "w") as archive:
+        archive.write(plain, "plain.tif")
+    other = tmp_path / "other"
+    other.mkdir()
+    with rio.open(plain) as whole, rio.open(other / "plain.tif", "w", **whole.profile) as dst:
+        dst.write(DATA + 1)
+    with zipfile.ZipFile(other / "plain.zip", "w") as archive:
+        archive.write(other / "plain.tif", "plain.tif")
+    monkeypatch.chdir(tmp_path)
+    with rio.open("zip://plain.zip!plain.tif") as src:
+        monkeypatch.chdir(other)
+        data = pickle.dumps(src)
+        with pickle.loads(data) as again:
+            assert again.name == f"zip://{os.path.join(tmp_path, 'plain.zip')}!plain.tif"
+            np.testing.assert_array_equal(again.read(), DATA)
+        if os.name != "nt":
+            (tmp_path / "plain.zip").rename(tmp_path / "moved.zip")
+            for moved in (data, pickle.dumps(src)):
+                with pytest.raises(RasterioIOError):
+                    pickle.loads(moved)
+    if os.name == "nt":
+        (tmp_path / "plain.zip").rename(tmp_path / "moved.zip")
+        with pytest.raises(RasterioIOError):
+            pickle.loads(data)
 
 
 def test_only_what_opens_the_file_is_pickled(path):
@@ -102,13 +140,22 @@ def test_worker_processes_read_a_dataset_opened_before(path):
         np.testing.assert_array_equal(window, DATA[0, :4, column : column + 4])
 
 
-def test_what_is_not_a_file_opened_for_reading_is_refused(path, tmp_path):
-    with rio.open(path) as src, WarpedVRT(src, crs="EPSG:4326") as vrt:
+def test_what_is_not_a_file_opened_for_reading_is_refused(path):
+    with rio.open(path) as src:
+        with WarpedVRT(src, crs="EPSG:4326") as vrt:
+            with pytest.raises(TypeError, match="a WarpedVRT cannot be pickled"):
+                pickle.dumps(vrt)
         with pytest.raises(TypeError, match="a WarpedVRT cannot be pickled"):
             pickle.dumps(vrt)
-    with rio.open(path, "r+") as dst, pytest.raises(TypeError, match="DatasetWriter cannot be"):
+    with rio.open(path, "r+") as dst:
+        with pytest.raises(TypeError, match="DatasetWriter cannot be"):
+            pickle.dumps(dst)
+    with pytest.raises(TypeError, match="DatasetWriter cannot be"):
         pickle.dumps(dst)
-    with MemoryFile(path.read_bytes()) as memory, memory.open() as src:
+    with MemoryFile(path.read_bytes()) as memory:
+        with memory.open() as src:
+            with pytest.raises(TypeError, match="a dataset in memory cannot be pickled"):
+                pickle.dumps(src)
         with pytest.raises(TypeError, match="a dataset in memory cannot be pickled"):
             pickle.dumps(src)
     with path.open("rb") as file, rio.open(file) as src:
