@@ -170,25 +170,6 @@ fn transpose_axis(dimensions: &[multidim::Dimension], name: &str) -> Result<usiz
     Ok(index)
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn transpose_rejects_ambiguous_names_and_accepts_unique_paths() {
-        let make = |path: &str| terrio::multidim::Dimension {
-            name: "x".into(),
-            path: path.into(),
-            size: 2,
-            unlimited: false,
-            indexing_variable: None,
-        };
-        let dimensions = [make("/a/x"), make("/b/x")];
-        assert!(super::transpose_axis(&dimensions, "x").unwrap_err().to_string().contains("ambiguous transpose dimension"));
-        assert_eq!(super::transpose_axis(&dimensions, "/b/x").unwrap(), 1);
-        let repeated = [make("/x"), make("/x")];
-        assert!(super::transpose_axis(&repeated, "/x").is_err());
-    }
-}
-
 #[derive(clap::Args)]
 pub struct CreateArgs {
     /// New local NetCDF-4 destination; must not exist.
@@ -329,5 +310,24 @@ pub fn append(args: AppendArgs) -> Result<()> {
     {
         let _ = args;
         Err(Error::Unsupported("incremental NetCDF writes require a native filesystem build".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn transpose_rejects_ambiguous_names_and_accepts_unique_paths() {
+        let make = |path: &str| terrio::multidim::Dimension {
+            name: "x".into(),
+            path: path.into(),
+            size: 2,
+            unlimited: false,
+            indexing_variable: None,
+        };
+        let dimensions = [make("/a/x"), make("/b/x")];
+        assert!(super::transpose_axis(&dimensions, "x").unwrap_err().to_string().contains("ambiguous transpose dimension"));
+        assert_eq!(super::transpose_axis(&dimensions, "/b/x").unwrap(), 1);
+        let repeated = [make("/x"), make("/x")];
+        assert!(super::transpose_axis(&repeated, "/x").is_err());
     }
 }

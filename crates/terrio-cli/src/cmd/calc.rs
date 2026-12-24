@@ -173,7 +173,7 @@ pub fn rewrite_args(args: Vec<OsString>) -> Vec<OsString> {
             continue;
         }
         if let Some(rest) = s.strip_prefix("--")
-            && let Some((name, value)) = rest.split_once('=').map_or_else(|| Some((rest, None)), |(n, v)| Some((n, Some(v))))
+            && let Some((name, value)) = rest.split_once('=').map_or(Some((rest, None)), |(n, v)| Some((n, Some(v))))
             && let Some(letter) = name.strip_suffix("_band").or_else(|| name.strip_suffix("-band"))
             && letter.len() == 1
             && letter.as_bytes()[0].is_ascii_alphabetic()
