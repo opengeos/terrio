@@ -144,15 +144,18 @@ two base CRSs (`BASEGEOGCRS`, `BASEGEODCRS`). A WKT 2 ellipsoid is in its `LENGT
 (PROJ's WKT 2 of 32 EPSG CRSs, EPSG:4157 for one, gives it in feet). GDAL's root code, which
 binds a CRS to WGS 84 in its PROJ string export, is the root's first `AUTHORITY` or `ID`.
 
-GeoTIFF and COG writers retain engineering definitions, including root identifiers,
-as full WKT in an ESRI PE citation with user-defined model type 32767 and a general
-citation. Readers keep that definition even when its identifier is absent from
-Terrio's EPSG table. Compact geographic/projected GeoKeys are reserved for registered
-horizontal CRSs; other coded definitions retain their WKT. This follows the model
-type and citation requirements in [GeoTIFF 1.1](https://docs.ogc.org/is/19-008r4/19-008r4.html).
-This change adds these four root spellings. Other definition-shaped metadata,
-including `FITTED_CS`, `DERIVEDPROJCRS`, `PARAMETRICCRS`, `TIMECRS` and `IMAGECRS`,
-can be preserved by format adapters without being supported by the shared parser.
+GeoTIFF and COG writers retain engineering definitions, including root identifiers, as full
+WKT in an ESRI PE citation with user-defined model type 32767 and a general citation. Readers
+keep that definition even when its identifier is absent from Terrio's EPSG table. Compact
+geographic/projected GeoKeys are reserved for registered horizontal CRSs; other coded
+definitions retain their WKT. Likewise, a WKT 2 `BOUNDCRS` whose transformation
+`GeogTOWGS84GeoKey` cannot represent (such as Molodensky-Badekas, a full rotation matrix, or
+a target datum other than WGS 84, including on the horizontal component of a compound CRS) is
+retained as full WKT in an ESRI PE citation. This follows the model type and citation
+requirements in [GeoTIFF 1.1](https://docs.ogc.org/is/19-008r4/19-008r4.html). This change
+adds these four root spellings. Other definition-shaped metadata, including `FITTED_CS`,
+`DERIVEDPROJCRS`, `PARAMETRICCRS`, `TIMECRS` and `IMAGECRS`, can be preserved by format
+adapters without being supported by the shared parser.
 
 Of PROJ's 117 projections, terrio computes 89 as PROJ does (within 1 mm, on a sphere and on WGS 84,
 as PROJ strings with typical parameters and as pyproj's WKT1 and WKT2 of them:

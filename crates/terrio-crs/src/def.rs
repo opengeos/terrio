@@ -620,8 +620,8 @@ impl Def {
             d.dynamic = e.dynamic;
             d.area = e.area;
             d.body = Some(399);
-            // A WKT identified as this code but with its own TOWGS84: GDAL uses that shift (not
-            // over a PROJ4 extension, which describes the whole CRS). Not over Web Mercator's
+            // A WKT identified as this code but with its own TOWGS84 uses that shift (not over a
+            // PROJ4 extension, which describes the whole CRS). Not over Web Mercator's
             // `+nadgrids=@null` (its registry WKT's extension), which wins over `+towgs84` as in a
             // PROJ string: PROJ 9.8.1 places ESRI's WGS_1984_Web_Mercator_Auxiliary_Sphere with a
             // TOWGS84, zero or not, as EPSG:3857 (a shift on the projection's sphere put 45°N 30 km
@@ -629,7 +629,7 @@ impl Def {
             if s.proj4.is_none()
                 && let Some(w) = s.wkt.as_deref().filter(|w| *w != e.wkt && super::proj4_extension(w).is_none())
                 && let Some(t) = wkt_towgs84(w)
-                && !super::proj4_extension(&e.wkt).is_some_and(|p| p.split_whitespace().any(|t| t == "+nadgrids=@null"))
+                && !super::proj4_extension(&e.wkt).is_some_and(|p| p.split_whitespace().any(|tok| tok == "+nadgrids=@null"))
             {
                 d.ops = vec![Arc::new(Op::world(datum::towgs84_steps(d.ell, &t)))];
                 // PROJ reads it as a `BOUNDCRS` to WGS 84 over the code's datum, into which it
@@ -1994,6 +1994,12 @@ impl Def {
         (self.ops.len() == registered.len() && self.ops.iter().zip(&registered).all(|(a, b)| Arc::ptr_eq(a, b))).then_some(e)
     }
 
+    /// The full operation list of a registry entry: its grid-inclusive list when it has grids,
+    /// otherwise its grid-free operations.
+    fn registered_all_ops(ops: &[Arc<Op>], grid_ops: &[Arc<Op>]) -> Vec<Arc<Op>> {
+        (if grid_ops.is_empty() { ops } else { grid_ops }).to_vec()
+    }
+
     /// The transformations PROJ lists for this side of a transformation from or into WGS 84,
     /// for an EPSG geographic 3D or geocentric CRS whose own are those into WGS 84 (3D): from
     /// WGS 84 (`target`), or beside a CRS without heights (`beside_heights` false), when they
@@ -2009,7 +2015,7 @@ impl Def {
         let Some(code) = self.registered_3d().and(self.code) else { return };
         let Some((ops, grid_ops)) = epsg::directed(code, direction) else { return };
         self.ops = epsg::usable(ops, grid_ops);
-        self.all_ops = Some(if grid_ops.is_empty() { ops } else { grid_ops }.clone());
+        self.all_ops = Some(Self::registered_all_ops(ops, grid_ops));
     }
 
     /// The explicit all-grid list, or the registered list `with_all_operations` selects: a
@@ -2020,7 +2026,7 @@ impl Def {
             return Some(all.clone());
         }
         if let Some(e) = self.registered_3d() {
-            return Some(if e.grid_ops.is_empty() { &e.ops } else { &e.grid_ops }.clone());
+            return Some(Self::registered_all_ops(&e.ops, &e.grid_ops));
         }
         self.geog.and_then(epsg::get).filter(|e| !e.grid_ops.is_empty()).map(|e| e.grid_ops.clone())
     }

@@ -32,10 +32,10 @@ PDAL code, and its results are tested against them (see [Acknowledgements](#ackn
 
 Coordinate transformations match GDAL's: terrio carries the EPSG CRSs with the coordinate
 operations GDAL uses for them (generated from GDAL and PROJ by `scripts/gen_epsg_table.py`) and
-pure-Rust ports of the projections they need. For all 7,917 EPSG geographic and projected CRSs
-GDAL 3.13 transforms, transformations from and to WGS 84 agree with GDAL's within a centimetre,
-and 99 % of a sample of transformations between two CRSs within a metre (see
-`crates/terrio-crs/tests/epsg_accuracy.rs`).
+pure-Rust ports of the projections they need. For the 7,917 EPSG geographic and projected CRSs
+with reference points in the accuracy suite (of the catalog's 7,931), transformations from and
+to WGS 84 agree with GDAL 3.13's within a centimetre, and 99 % of a sample of transformations
+between two CRSs within a metre (see `crates/terrio-crs/tests/epsg_accuracy.rs`).
 
 ## Command line
 
