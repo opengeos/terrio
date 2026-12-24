@@ -153,6 +153,12 @@ mod remote_tests {
         let rpc = terrio::ops::rpc::read_rpc(&url).unwrap().unwrap();
         assert_eq!((rpc.line_off, rpc.long_scale, rpc.line_num_coeff[2]), (50.0, 0.2, 1.0));
         assert!(sent.load(Ordering::SeqCst) < file_len);
+
+        sent.store(0, Ordering::SeqCst);
+        let subfile_url = format!("/vsisubfile/0_{file_len},{url}");
+        assert_eq!(terrio::read_gcps(&subfile_url).unwrap().len(), 1);
+        assert!(terrio::ops::rpc::read_rpc(&subfile_url).unwrap().is_some());
+        assert!(sent.load(Ordering::SeqCst) < file_len);
     }
 
     #[test]

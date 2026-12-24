@@ -701,6 +701,8 @@ fn stored_reads_report_truncation_and_checked_offset_overflow() {
         cached: None,
         decoder: None,
         reopen: None,
+        #[cfg(remote)]
+        remote_reader: None,
     };
     assert_eq!(reader.read(&mut [0]).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
 }

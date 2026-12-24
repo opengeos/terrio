@@ -1364,6 +1364,8 @@ pub(crate) struct MemberReopen {
     size: u64,
     index: Option<Index>,
     native_path: Option<std::path::PathBuf>,
+    #[cfg(remote)]
+    remote_reader: Option<crate::http::RangeReader>,
 }
 impl MemberReopen {
     pub(crate) fn native_archive(&self) -> Option<&Path> {
@@ -1380,7 +1382,7 @@ impl MemberReopen {
             decoder: None,
             reopen: Some(self.clone()),
             #[cfg(remote)]
-            remote_reader: None,
+            remote_reader: self.remote_reader.clone(),
         })
     }
 }
@@ -1567,8 +1569,15 @@ pub(crate) fn open_member(archive: &crate::vfs::Location, member: &str) -> Resul
     };
     let mut reader = MemberReader::open(initial, member)?;
     if let Some(reader) = &mut reader {
-        reader.reopen =
-            Some(MemberReopen { open, data_start: reader.data_start, size: reader.size, index: reader.index.clone(), native_path });
+        reader.reopen = Some(MemberReopen {
+            open,
+            data_start: reader.data_start,
+            size: reader.size,
+            index: reader.index.clone(),
+            native_path,
+            #[cfg(remote)]
+            remote_reader: remote_reader.clone(),
+        });
         #[cfg(remote)]
         {
             reader.remote_reader = remote_reader;
