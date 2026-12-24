@@ -24,12 +24,12 @@ fn samples(kind: &str, seed: usize) -> RasterData {
     }
 }
 
-fn write(path: &Path, compression: &str, kind: &str, interleave: &str, seed: usize) {
+fn write(path: &Path, compression: &str, kind: &str, interleave: &str, tile: usize, seed: usize) {
     let data = samples(kind, seed);
     let cfg = RasterConfig { cols: W, rows: H, bands: BANDS, data_type: data.data_type(), ..Default::default() };
     let options = RasterWriteOptions {
         compression: Some(compression.into()),
-        tile_size: Some(64),
+        tile_size: Some(tile),
         creation_options: vec![("INTERLEAVE".into(), interleave.into())],
         ..Default::default()
     };
@@ -46,10 +46,11 @@ fn files(dir: &Path) -> Vec<(String, RasterData)> {
     for (compression, kind) in
         [("ZSTD", "u8"), ("ZSTD", "u16"), ("ZSTD", "f32"), ("LERC", "f32"), ("LERC", "u16"), ("DEFLATE", "u16"), ("LZW", "f32")]
     {
-        for interleave in ["PIXEL", "BAND"] {
+        // Buffers are handed on from tiles of 128 KiB: Float32 ones of 128 pixels in three bands.
+        for (interleave, tile) in [("PIXEL", 64), ("BAND", 64), ("PIXEL", 128)] {
             for seed in [1, 2] {
-                let path = dir.join(format!("{compression}_{kind}_{interleave}_{seed}.tif"));
-                write(&path, compression, kind, interleave, seed);
+                let path = dir.join(format!("{compression}_{kind}_{interleave}_{tile}_{seed}.tif"));
+                write(&path, compression, kind, interleave, tile, seed);
                 out.push((path.to_str().unwrap().to_string(), samples(kind, seed)));
             }
         }
@@ -57,7 +58,7 @@ fn files(dir: &Path) -> Vec<(String, RasterData)> {
     // Lossy: what each file holds is what its tiles give one at a time.
     for seed in [1, 2] {
         let path = dir.join(format!("JPEG_{seed}.tif"));
-        write(&path, "JPEG", "u8", "PIXEL", seed);
+        write(&path, "JPEG", "u8", "PIXEL", 64, seed);
         let path = path.to_str().unwrap().to_string();
         let mut whole = vec![0u8; W * H * BANDS];
         for (y, x) in (0..H).step_by(64).flat_map(|y| (0..W).step_by(64).map(move |x| (y, x))) {
@@ -113,8 +114,7 @@ const WINDOWS: [Window; 5] = [
     Window { x: 1, y: 1, width: W - 1, height: H - 1 },
 ];
 
-/// Each file opened, read and closed in turn, several times over, so that its tiles go in the buffers of
-/// the file before it, of its kind or not.
+/// Each file opened, read and closed in turn, several times over.
 #[test]
 fn files_read_in_turn_hold_their_own_samples() {
     let dir = tempfile::tempdir().unwrap();
@@ -130,7 +130,7 @@ fn files_read_in_turn_hold_their_own_samples() {
     }
 }
 
-/// The same from several threads at once, which share the buffers left.
+/// The same from several threads at once, which share the buffers.
 #[test]
 fn files_read_at_once_hold_their_own_samples() {
     let dir = tempfile::tempdir().unwrap();
@@ -156,13 +156,13 @@ fn a_damaged_tile_fails_its_read_only() {
     let dir = tempfile::tempdir().unwrap();
     for (compression, kind) in [("ZSTD", "u16"), ("LERC", "f32"), ("DEFLATE", "u16"), ("JPEG", "u8")] {
         let good = dir.path().join(format!("{compression}.tif"));
-        write(&good, compression, kind, "PIXEL", 3);
+        write(&good, compression, kind, "PIXEL", if kind == "f32" { 128 } else { 64 }, 3);
         let whole = read(good.to_str().unwrap(), WINDOWS[0], &[1, 2, 3]);
         let bytes = std::fs::read(&good).unwrap();
         let mut d = tiff::decoder::Decoder::new(std::io::Cursor::new(&bytes)).unwrap();
         let tags = [tiff::tags::Tag::TileOffsets, tiff::tags::Tag::TileByteCounts];
         let [offsets, counts] = tags.map(|t| d.get_tag_u64_vec(t).unwrap());
-        for tile in [0, 7, offsets.len() - 1] {
+        for tile in [0, offsets.len() / 2, offsets.len() - 1] {
             let mut damaged = bytes.clone();
             damaged[offsets[tile] as usize..][..counts[tile] as usize].fill(0);
             let bad = dir.path().join(format!("{compression}_{tile}.tif"));
@@ -181,7 +181,7 @@ fn a_damaged_tile_fails_its_read_only() {
 fn a_cancelled_read_leaves_the_next_one_whole() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("a.tif");
-    write(&path, "ZSTD", "f32", "PIXEL", 4);
+    write(&path, "ZSTD", "f32", "PIXEL", 128, 4);
     let (path, whole) = (path.to_str().unwrap(), samples("f32", 4));
     let mut cancelled = 0;
     for micros in (0..60).map(|i| i * 50) {
