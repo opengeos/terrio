@@ -80,11 +80,15 @@ fn pyogrio_read<'py>(
     if let Some(enc) = encoding {
         options.set("ENCODING", &enc).map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
     }
+    let skip_geometry = !read_geometry && !summarize;
     let ((ds, declared), encodings) = terrio::vector::with_declared_encodings(|| {
         terrio::vector::with_declared_geometry_types(|| {
-            crate::with_warnings(py, || match &columns {
-                Some(names) if by_name == Some(VectorDriver::Parquet) => open_parquet_fields(path, &options, names, r#where.as_deref()),
-                _ => terrio::open_vector(path, &options),
+            crate::with_warnings(py, || {
+                if by_name == Some(VectorDriver::Parquet) && (columns.is_some() || skip_geometry) {
+                    open_parquet_fields(path, &options, columns.as_deref(), r#where.as_deref(), skip_geometry)
+                } else {
+                    terrio::open_vector(path, &options)
+                }
             })
         })
     });
@@ -189,10 +193,17 @@ fn pyogrio_read<'py>(
     Ok(out)
 }
 
-/// The GeoParquet layer at `path` with the fields `names` and those the filter `where` tests: the
-/// other columns are neither read (nor fetched, from a URL) nor decoded.
-fn open_parquet_fields(path: &str, options: &VectorOpenOptions, names: &[String], r#where: Option<&str>) -> terrio::Result<VectorDataset> {
-    match open_parquet_fields_native(path, options, names, r#where) {
+/// The GeoParquet layer at `path` with the fields `names` (all without it) and those the filter
+/// `where` tests, and without its geometries with `skip_geometry`: the other columns are neither
+/// read (nor fetched, from a URL) nor decoded.
+fn open_parquet_fields(
+    path: &str,
+    options: &VectorOpenOptions,
+    names: Option<&[String]>,
+    r#where: Option<&str>,
+    skip_geometry: bool,
+) -> terrio::Result<VectorDataset> {
+    match open_parquet_fields_native(path, options, names, r#where, skip_geometry) {
         Ok(Some(ds)) => Ok(ds),
         Ok(None) => terrio::open_vector(path, options),
         // A file the native reader refuses goes through `open_vector`, which may hand it to GDAL.
@@ -206,19 +217,25 @@ fn open_parquet_fields(path: &str, options: &VectorOpenOptions, names: &[String]
 fn open_parquet_fields_native(
     path: &str,
     options: &VectorOpenOptions,
-    names: &[String],
+    names: Option<&[String]>,
     r#where: Option<&str>,
+    skip_geometry: bool,
 ) -> terrio::Result<Option<VectorDataset>> {
     const BATCH: usize = 65536;
-    let Some(reader) = terrio::stream::open_layers(path, options, BATCH)?.into_iter().next() else {
+    let Some(mut reader) = terrio::stream::open_layers(path, options, BATCH)?.into_iter().next() else {
         return Ok(None);
     };
-    // A filter that does not parse is refused by the caller, which names the layer.
-    let filter = r#where.and_then(|text| terrio::ops::sql::Expression::parse(text).ok());
-    let tested = filter.as_ref().map(|f| f.fields()).unwrap_or_default();
-    let fields = reader.layer().schema.fields().iter().map(|f| f.name.clone());
-    let read: Vec<String> = fields.filter(|n| names.contains(n) || tested.iter().any(|t| t.eq_ignore_ascii_case(n))).collect();
-    let reader = reader.select_fields(&read, BATCH)?;
+    if let Some(names) = names {
+        // A filter that does not parse is refused by the caller, which names the layer.
+        let filter = r#where.and_then(|text| terrio::ops::sql::Expression::parse(text).ok());
+        let tested = filter.as_ref().map(|f| f.fields()).unwrap_or_default();
+        let fields = reader.layer().schema.fields().iter().map(|f| f.name.clone());
+        let read: Vec<String> = fields.filter(|n| names.contains(n) || tested.iter().any(|t| t.eq_ignore_ascii_case(n))).collect();
+        reader = reader.select_fields(&read, BATCH)?;
+    }
+    if skip_geometry {
+        reader.skip_geometry()?;
+    }
     let lists = reader.list_types().clone();
     let layer = reader.read_all()?;
     let list_types = [(layer.name.clone(), lists)].into();

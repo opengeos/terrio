@@ -630,10 +630,14 @@ impl FeatureReader {
         field_indices(&self.layer.schema, columns)
     }
 
-    /// Reads features without their geometry from now on, when the source can leave it unread
-    /// (see [`FeatureSource::skip_geometry`]) and no feature is read yet; `false` otherwise, and
-    /// the features keep their geometries.
-    pub(crate) fn skip_geometry(&mut self) -> Result<bool> {
+    /// Reads features without their geometry from now on, when the source can leave it unread (a
+    /// GeoParquet file) and no feature is read yet; `false` otherwise, and the features keep their
+    /// geometries. A bounding-box filter still tests the geometries.
+    ///
+    /// # Errors
+    ///
+    /// If the source cannot be read.
+    pub fn skip_geometry(&mut self) -> Result<bool> {
         if self.started || !self.buffer.is_empty() || self.done {
             return Ok(false);
         }
