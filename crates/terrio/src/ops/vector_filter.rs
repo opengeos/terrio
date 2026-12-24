@@ -888,6 +888,21 @@ pub fn write_vector_with_mode(layers: &[Layer], path: &str, options: &VectorWrit
     // even when its root type occurs after the bounded identification prefix.
     // Reuse this normal update read, without opening or reading the file again.
     check_layer_updates(Some(existing.driver))?;
+    let mut options = options.clone();
+    if mode == WriteMode::Append {
+        // The file's list fields, but those that get values of another type. Nulls and empty lists
+        // alone have no list type.
+        let new = std::mem::take(&mut options.parquet.list_types);
+        let empty = |v: &FieldValue| v.is_null() || v.as_str() == Some("[]");
+        let kept = |name: &str, t: &crate::ops::vector_schema::OgrType| {
+            layers.iter().all(|l| {
+                let Some(i) = field_index(&l.schema, name) else { return true };
+                new.get(&l.schema.fields()[i].name) == Some(t) || l.features.iter().all(|f| f.attributes.get(i).is_none_or(empty))
+            })
+        };
+        options.parquet.list_types =
+            std::mem::take(&mut existing.list_types).into_values().flatten().filter(|(name, t)| kept(name, t)).collect();
+    }
     let mut existing = existing.layers;
     for layer in layers {
         match existing.iter_mut().find(|l| l.name == layer.name) {
@@ -910,7 +925,7 @@ pub fn write_vector_with_mode(layers: &[Layer], path: &str, options: &VectorWrit
         };
         existing = vec![merged];
     }
-    crate::write_vector(&existing, path, options)
+    crate::write_vector(&existing, path, &options)
 }
 
 fn append_features(target: &mut Layer, src: &Layer) {

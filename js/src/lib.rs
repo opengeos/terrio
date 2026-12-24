@@ -1249,6 +1249,9 @@ impl Dataset {
                 options.citygml_version = o.citygml_version.as_deref().map(str::parse).transpose().map_err(js_err)?;
                 options.citygml_lod0_surface = o.citygml_lod0_surface.as_deref().map(str::parse).transpose().map_err(js_err)?;
                 options.kmz.resources = resources;
+                if let [layer] = &chosen[..] {
+                    options.parquet.list_types = self.list_types.get(&layer.name).cloned().unwrap_or_default();
+                }
                 options.set_creation_options(filename, creation_option_pairs(o.creation_options)?).map_err(js_err)?;
                 // A KML or KMZ output holds the shared styles; elsewhere each feature gets its style.
                 let output = options.driver.or_else(|| VectorDriver::for_extension(filename));

@@ -4274,6 +4274,7 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     }
     let chunk_bytes = (if writes_ahead(driver) { AHEAD_CHUNK_BYTES } else { CHUNK_BYTES }) / vertices_scale;
     let mut reader = readers.remove(0);
+    let write = with_list_types(&options.write, Some(reader.list_types()));
     // A layer that needs a profile is read again from the source it was opened from (a GML layer
     // without the first pass that found its fields, a remote FlatGeobuf file from its one download),
     // before the selection below narrows it; one that cannot is opened again. A layer that needs no
@@ -4335,10 +4336,20 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
         }
         translator.apply(c).map(Some)
     };
-    if write_layer(dst, driver, &schema, profile.as_ref(), &options.write, next)? {
+    if write_layer(dst, driver, &schema, profile.as_ref(), &write, next)? {
         return Ok(());
     }
     convert_whole(src, dst, options)
+}
+
+/// The write options with the list types of the source's layer, which the GeoParquet writer cannot
+/// tell from other JSON text.
+fn with_list_types(options: &VectorWriteOptions, lists: Option<&BTreeMap<String, OgrType>>) -> VectorWriteOptions {
+    let mut options = options.clone();
+    if options.parquet.list_types.is_empty() {
+        options.parquet.list_types = lists.cloned().unwrap_or_default();
+    }
+    options
 }
 
 /// Whether the writer takes its chunks from a thread that reads the next one meanwhile.
@@ -4437,8 +4448,11 @@ fn convert_whole(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
         let layers = crate::ops::vector_filter::translate_owned(ds.layers, &options.translate)?;
         return write_vector_with_mode(&layers, dst, &write, options.mode);
     }
+    // An SQL statement can give the name of a list field to other values.
+    let lists = ds.layers.first().filter(|_| options.translate.sql.is_none()).and_then(|l| ds.list_types.get(&l.name));
+    let write = with_list_types(&options.write, lists);
     let layers = crate::ops::vector_filter::translate_owned(ds.into_resolved_layers(), &options.translate)?;
-    write_vector_with_mode(&layers, dst, &options.write, options.mode)
+    write_vector_with_mode(&layers, dst, &write, options.mode)
 }
 
 fn output_driver(dst: &str, options: &ConvertOptions) -> VectorDriver {

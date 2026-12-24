@@ -90,6 +90,7 @@ impl PyLayer {
         given: Option<Vec<(String, String)>>,
         name: &str,
     ) -> std::borrow::Cow<'_, Layer> {
+        options.parquet.list_types = self.list_types.as_ref().clone();
         let output = options.driver.or_else(|| terrio::formats::VectorDriver::for_extension(name));
         let kml = output.is_some_and(|d| d.holds_style_table());
         match (given, kml) {
@@ -809,6 +810,9 @@ impl PyVectorDataset {
         } else {
             self.layer_copies(py)
         };
+        if let [layer] = &self.layers[..] {
+            options.parquet.list_types = layer.borrow(py).list_types.as_ref().clone();
+        }
         crate::with_warnings(py, || terrio::write_vector(&layers, path, &options))
     }
 }
