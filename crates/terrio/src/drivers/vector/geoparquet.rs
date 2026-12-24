@@ -23,6 +23,7 @@
 use super::datetime::{format_date, format_datetime, parse_date, parse_datetime};
 use super::geoparquet_arrow::{DecodeGroup, GroupWindows, Prefetcher, SelectRows};
 use super::geoparquet_column_order::ColumnOrderWriter;
+use super::geoparquet_stored::StoredColumns;
 use super::geoparquet_zstd::{self, SharedInput};
 use super::parquet_options::{ParquetCompression, ParquetGeoTypes, ParquetGeometryEncoding, ParquetOptions};
 use super::profile::LayerProfile;
@@ -599,6 +600,10 @@ pub(crate) struct ParquetStream {
     roots: Option<Vec<usize>>,
     file_schema: Arc<Schema>,
     read_columns: ReadColumns,
+    /// The columns kept for the writer (see [`Self::store_columns`]), whether each field's values
+    /// are read too, and the bytes kept for each feature of the last batch.
+    stored: Option<(StoredColumns, Vec<bool>)>,
+    stored_bytes: usize,
 }
 
 impl ParquetStream {
@@ -771,6 +776,8 @@ impl ParquetStream {
             roots: None,
             file_schema: schema,
             read_columns,
+            stored: None,
+            stored_bytes: 0,
         };
         if let Some(names) = columns {
             stream.select_columns(&crate::stream::field_indices(&stream.layer.schema, names)?)?;
@@ -869,6 +876,32 @@ impl ParquetStream {
             self.geom_index = None;
         }
         Ok(true)
+    }
+
+    /// Keeps the fields' columns as the file stores them, for a GeoParquet writer to write them so.
+    /// The features read from now on have the values of the fields `used` only (indices into the
+    /// layer's fields), the others null. `None`, changing nothing, when Parquet cannot store one of
+    /// the columns or a feature was read.
+    pub(crate) fn store_columns(&mut self, used: &[usize]) -> Option<StoredColumns> {
+        if self.fid != 0 {
+            return None;
+        }
+        let fields = self.columns.iter().map(|c| {
+            let mut field = self.file_schema.fields().get(c.path[0])?;
+            for &member in &c.path[1..] {
+                let DataType::Struct(members) = field.data_type() else { return None };
+                field = members.get(member)?;
+            }
+            Some(field.clone())
+        });
+        let stored = StoredColumns::new(fields.collect::<Option<_>>()?)?;
+        self.stored = Some((stored.clone(), (0..self.columns.len()).map(|i| used.contains(&i)).collect()));
+        Some(stored)
+    }
+
+    /// The bytes [`Self::store_columns`] keeps for each feature of the last batch.
+    pub(crate) fn stored_bytes(&self) -> usize {
+        self.stored_bytes
     }
 
     /// Planar bounds from `geo` metadata or Parquet geospatial statistics across all non-empty row
@@ -987,7 +1020,8 @@ impl ParquetStream {
         let (columns, encoding, fids, first) = (&self.columns, self.encoding.as_str(), &self.fids, self.fid);
         let rect = self.geometry_rect.filter(|_| self.geom_index.is_some());
         let drop_geometry = self.drop_geometry;
-        let features: Vec<Feature> = crate::par::map_range(batch.num_rows(), |row| {
+        let read = self.stored.as_ref().map(|(_, read)| read.as_slice());
+        let features: Vec<Option<Feature>> = crate::par::map_range(batch.num_rows(), |row| {
             // As GDAL 3.13.3's filter: a Float32 covering can touch a rectangle that its geometry
             // does not, and a bounding box one that the geometry does not intersect. For WKB, test
             // the raw bytes iteratively so collections deeper than the recursive decoder's limit
@@ -1015,17 +1049,21 @@ impl ParquetStream {
             let attributes = columns
                 .iter()
                 .zip(&arrays)
-                .map(|(c, a)| if a.is_parent_null(row) { FieldValue::Null } else { column_value(c, a.array.as_ref(), row) })
+                .enumerate()
+                .map(|(i, (c, a))| {
+                    let unread = read.is_some_and(|read| !read[i]);
+                    if unread || a.is_parent_null(row) { FieldValue::Null } else { column_value(c, a.array.as_ref(), row) }
+                })
                 .collect();
             let n = first + row as u64;
             let id = fids.as_ref().and_then(|f| f.get(n as usize).copied()).unwrap_or(n);
             Some(Feature { fid: id, geometry, attributes })
-        })
-        .into_iter()
-        .flatten()
-        .collect();
+        });
+        if let Some((stored, _)) = &self.stored {
+            self.stored_bytes = stored.push(&features, &arrays)?;
+        }
         self.fid += batch.num_rows() as u64;
-        Ok(Some(features))
+        Ok(Some(features.into_iter().flatten().collect()))
     }
 }
 
@@ -1709,6 +1747,8 @@ pub(super) fn perr(e: &dyn std::fmt::Display) -> Error {
 /// from the batches and written in the footer.
 pub(crate) struct ParquetEncoder {
     kinds: Vec<Kind>,
+    /// The attribute columns, when the source's are written as they are rather than from the features.
+    stored: Option<StoredColumns>,
     bbox_fields: Fields,
     schema: Arc<Schema>,
     crs: Option<Value>,
@@ -1947,11 +1987,16 @@ impl ParquetEncoder {
         let fields = layer.schema.fields();
         let kinds: Vec<Kind> = fields.iter().enumerate().map(|(i, f)| column_kind(profile, i, f)).collect();
         let bbox_fields: Fields = ["xmin", "ymin", "xmax", "ymax"].iter().map(|n| Field::new(*n, DataType::Float32, false)).collect();
-        let mut schema_fields: Vec<Field> = fields.iter().zip(&kinds).map(|(f, k)| Field::new(&f.name, k.data_type(), true)).collect();
+        let stored = profile.stored.clone();
+        let mut schema_fields: Vec<Field> = match &stored {
+            Some(stored) => fields.iter().enumerate().map(|(i, f)| stored.field(i, &f.name)).collect(),
+            None => fields.iter().zip(&kinds).map(|(f, k)| Field::new(&f.name, k.data_type(), true)).collect(),
+        };
         schema_fields.push(Field::new("geometry", DataType::Binary, true));
         schema_fields.push(Field::new("geometry_bbox", DataType::Struct(bbox_fields.clone()), true));
         Self {
             kinds,
+            stored,
             bbox_fields,
             schema: Arc::new(Schema::new(schema_fields)),
             crs: geo_crs(layer),
@@ -2098,12 +2143,19 @@ impl ParquetEncoder {
 
     /// The record batches of features, of at most the row group size.
     pub(crate) fn batches(&self, features: &[Feature]) -> Result<Vec<EncodedBatch>> {
-        features.chunks(self.options.row_group_size).map(|chunk| self.batch(chunk)).collect()
+        let chunks = features.chunks(self.options.row_group_size);
+        match &self.stored {
+            Some(stored) => chunks.flat_map(|chunk| stored.split(chunk)).map(|part| self.batch(part)).collect(),
+            None => chunks.map(|chunk| self.batch(chunk)).collect(),
+        }
     }
 
     fn batch(&self, chunk: &[Feature]) -> Result<EncodedBatch> {
         // The columns, built in parallel.
-        let mut columns: Vec<ArrayRef> = crate::par::map_range(self.kinds.len(), |i| self.kinds[i].build(chunk, i));
+        let mut columns: Vec<ArrayRef> = match &self.stored {
+            Some(stored) => stored.columns(chunk)?,
+            None => crate::par::map_range(self.kinds.len(), |i| self.kinds[i].build(chunk, i)),
+        };
         let mut wkb = BinaryBuilder::new();
         let mut bounds = [Float32Builder::new(), Float32Builder::new(), Float32Builder::new(), Float32Builder::new()];
         let mut valid = Vec::with_capacity(chunk.len());

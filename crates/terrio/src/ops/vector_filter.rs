@@ -138,6 +138,30 @@ impl VectorTranslateOptions {
             })
     }
 
+    /// Whether a translated feature keeps the `fid` and the attributes of the one it comes from: not
+    /// with an operation that renumbers the features or adds fields to them, or `-sql`.
+    #[cfg(feature = "parquet")]
+    pub(crate) fn keeps_rows(&self) -> bool {
+        use crate::ops::vector_geom::GeometryOp as O;
+        self.sql.is_none()
+            && match self.geometry_op {
+                Some(O::Singlepart | O::Vertices | O::Validity) => false,
+                None
+                | Some(
+                    O::Simplify { .. }
+                    | O::SimplifyDouglasPeucker { .. }
+                    | O::Segmentize { .. }
+                    | O::ConvexHull
+                    | O::ConcaveHull(_)
+                    | O::SwapXy
+                    | O::SetGeomType(_)
+                    | O::Centroid
+                    | O::MakeValid
+                    | O::Buffer { .. },
+                ) => true,
+            }
+    }
+
     /// The `-spat` rectangle for readers of `input` that use it to skip features (GeoPackage's
     /// R-tree, GeoParquet's bounding boxes, a remote shapefile's `.qix`, the BBOX of OAPIF and
     /// WFS requests): when it is in
@@ -307,6 +331,13 @@ impl Translator {
     /// The output layer, without features: its name, fields, geometry type and CRS.
     pub fn schema(&self) -> &Layer {
         &self.schema
+    }
+
+    /// The input's field that gives each of the output's, in order. Not for the operations that add
+    /// fields (see [`VectorTranslateOptions::keeps_rows`]).
+    #[cfg(feature = "parquet")]
+    pub(crate) fn source_fields(&self) -> Vec<usize> {
+        self.mapping.clone().unwrap_or_else(|| (0..self.schema.schema.len()).collect())
     }
 
     /// Whether the limit has been reached: no further feature will be kept.
