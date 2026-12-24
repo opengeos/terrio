@@ -420,7 +420,15 @@ fn warp_inner(source: &mut LazyRaster, options: &WarpOptions, mask_pixels: bool)
         crate::ops::warp::warp_sources(&mut [&mut RawPixels(source)], &raw_options)?
     };
     // Independent source metadata survives changes of grid; derived statistics do not.
+    // Unlike multi-source `warp::copies_item`, a single-source pipeline step preserves
+    // band layout and keeps dataset/band items (including netCDF `BAND_<n>#` and `TERRIO#`
+    // packing) as `read ! write` does, dropping only stale statistics and, on reproject,
+    // source `.prj` text.
     output.raster.metadata = original.raster.metadata.clone();
+    if options.dst_srs.is_some() {
+        // The text of the source's `.prj` is not the output's CRS (see `LazyRaster::assign_crs`).
+        output.raster.metadata.retain(|(k, _)| !k.ends_with("_prj_text"));
+    }
     if output.raster.bands == original.raster.bands {
         output.band_metadata = original.band_metadata.clone();
     }
