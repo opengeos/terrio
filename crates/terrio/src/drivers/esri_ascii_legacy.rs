@@ -274,11 +274,13 @@ pub(crate) fn read_prj_sidecar(source: &str) -> Option<String> {
     read_bounded_text(Path::new(&prj_path), MAX_PRJ_BYTES)
 }
 
-/// Write a `.prj` sidecar next to `path`: `raster.crs.wkt`, or without one the text of the `.prj` the
-/// raster was read with, which the reader keeps in `metadata_key` (it may not be WKT).
+/// Write a `.prj` sidecar next to `path`: `raster.crs.wkt`, or for a raster without a CRS the text of
+/// the `.prj` it was read with, which the reader keeps in `metadata_key`, if that is not WKT. A WKT
+/// text was the raster's CRS, which has been removed since.
 pub(crate) fn write_prj_sidecar(raster: &Raster, path: &str, metadata_key: &str) -> RasterResult<()> {
+    let crs = &raster.crs;
     let kept = || raster.metadata.iter().find(|(k, _)| k.eq_ignore_ascii_case(metadata_key)).map(|(_, v)| v.as_str());
-    let prj_text = raster.crs.wkt.as_deref().or_else(kept);
+    let prj_text = crs.wkt.as_deref().or_else(|| kept().filter(|text| crs.epsg.is_none() && crs.proj4.is_none() && !wkt_like(text)));
 
     if let Some(text) = prj_text {
         let trimmed = text.trim();
@@ -306,6 +308,15 @@ mod tests {
         raster.crs = CrsInfo::from_epsg(32614);
         write_prj_sidecar(&raster, &path, "x_prj_text").unwrap();
         assert_eq!(read_prj_sidecar(&path), raster.crs.wkt);
+        // A CRS removed, or replaced by one without WKT, does not come back from the text.
+        let path = dir.path().join("b.map").to_string_lossy().into_owned();
+        raster.metadata[0].1 = raster.crs.wkt.take().unwrap();
+        for (text, epsg) in [(raster.metadata[0].1.clone(), None), ("Projection UTM".into(), Some(4326))] {
+            raster.metadata[0].1 = text;
+            raster.crs = CrsInfo { epsg, ..Default::default() };
+            write_prj_sidecar(&raster, &path, "x_prj_text").unwrap();
+            assert_eq!(read_prj_sidecar(&path), None);
+        }
     }
 
     #[test]

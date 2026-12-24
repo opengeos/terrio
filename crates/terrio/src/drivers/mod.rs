@@ -768,7 +768,8 @@ pub(crate) fn write(
         RasterDriver::PCRaster => {
             co.warn_unknown(driver.name());
             pcraster::write(r, path).map_err(Into::into).and_then(|()| {
-                common::write_pam_with_bands(p, Some(&r.crs), None, r.bands, &r.metadata, &options.band_metadata, pam_color_table)
+                let items = pcraster::sidecar_items(&r.metadata);
+                common::write_pam_with_bands(p, Some(&r.crs), None, r.bands, &items, &options.band_metadata, pam_color_table)
             })
         }
         RasterDriver::GRASSASCIIGrid => {

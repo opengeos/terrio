@@ -283,14 +283,22 @@ pub(crate) fn write(raster: &Raster, path: &str) -> RasterResult<()> {
     write_prj_sidecar(raster, path, "pcraster_prj_text")
 }
 
+/// The items to write to a map's `.aux.xml`: all but those [`read`] sets, which describe the map that
+/// was read. The new map's are in its header and `.prj`, and the sidecar's would override them.
+pub(crate) fn sidecar_items(metadata: &[(String, String)]) -> Vec<(String, String)> {
+    let own = ["pcraster_valuescale", "pcraster_cellrepr", "pcraster_prj_text"];
+    metadata.iter().filter(|(k, _)| !own.iter().any(|o| k.eq_ignore_ascii_case(o))).cloned().collect()
+}
+
 fn has_csf_signature(bytes: &[u8]) -> bool {
     bytes.starts_with(CSF_SIG.as_bytes())
 }
 
 /// The cell representation of the raster's data type, and the value scale of its metadata item when
-/// that fits, as GDAL 3.13.3's `fitValueScale` changes one that does not: the item can come from a
-/// map of another type. Unlike GDAL, bytes keep a nominal or ordinal scale, and 64-bit floats are
-/// written as REAL8.
+/// that fits: the item can come from a map of another type. One that does not fit INT4 or REAL4 is
+/// changed to the scale that GDAL 3.13.3 gives it (its behavior is matched, not its code). Unlike
+/// GDAL, bytes are not made boolean, 64-bit floats are written as REAL8, and UInt16 and UInt32 as
+/// INT4.
 fn choose_write_profile(raster: &Raster) -> RasterResult<WriteProfile> {
     let cell_repr = match raster.data_type {
         DataType::U8 => CR_UINT1,
@@ -418,15 +426,13 @@ fn parse_value_scale(s: &str) -> RasterResult<u16> {
     }
 }
 
-/// The second code of a scale is one that terrio used to write, still read. It wrote `ldd` with the
-/// code of `ordinal`, which is read as such.
 fn value_scale_name(value_scale: u16) -> Option<&'static str> {
     match value_scale {
-        VS_BOOLEAN | 0x00 => Some("boolean"),
-        VS_NOMINAL | 0x01 => Some("nominal"),
-        VS_ORDINAL | 0x02 => Some("ordinal"),
+        VS_BOOLEAN => Some("boolean"),
+        VS_NOMINAL => Some("nominal"),
+        VS_ORDINAL => Some("ordinal"),
         VS_SCALAR => Some("scalar"),
-        VS_DIRECTION | 0xEE => Some("direction"),
+        VS_DIRECTION => Some("direction"),
         VS_LDD => Some("ldd"),
         _ => None,
     }
@@ -561,6 +567,43 @@ mod tests {
             assert_eq!(std::fs::read(path).unwrap()[64..66], [code, 0], "{scale}");
             assert_eq!(metadata_lookup(&read(path).unwrap(), "pcraster_valuescale"), Some(scale));
         }
+    }
+
+    #[test]
+    fn a_map_reads_back_with_the_profile_of_its_cells_and_its_other_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.map").to_string_lossy().into_owned();
+        let metadata =
+            [("PCRASTER_VALUESCALE", "VS_NOMINAL"), ("pcraster_cellrepr", "int4"), ("pcraster_prj_text", "old"), ("SENSOR", "ETM")];
+        let metadata = metadata.map(|(k, v)| (k.into(), v.into())).to_vec();
+        let cfg = RasterConfig {
+            cols: 1,
+            rows: 1,
+            cell_size: 1.0,
+            data_type: DataType::F32,
+            metadata,
+            crs: CrsInfo::from_epsg(32614),
+            ..Default::default()
+        };
+        crate::write_raster(&Raster::from_data(cfg, vec![1.5]).unwrap(), &path, &Default::default()).unwrap();
+        let map = crate::open_raster(&path).unwrap().raster;
+        let item = |key| metadata_lookup(&map, key);
+        assert_eq!((item("pcraster_valuescale"), item("pcraster_cellrepr"), item("SENSOR")), (Some("scalar"), Some("real4"), Some("ETM")));
+        assert_ne!(item("pcraster_prj_text"), Some("old"));
+    }
+
+    /// The file is an Int32 map written by the PCRaster driver of GDAL 3.13.3 with
+    /// `PCRASTER_VALUESCALE=VS_ORDINAL`.
+    #[test]
+    fn a_map_written_by_gdal_keeps_its_value_scale_in_a_copy() {
+        let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/pcraster_ordinal_gdal.map");
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("copy.map");
+        let map = read(source).unwrap();
+        assert_eq!((metadata_lookup(&map, "pcraster_valuescale"), map.data_type), (Some("ordinal"), DataType::I32));
+        write(&map, copy.to_str().unwrap()).unwrap();
+        let (source, copy) = (std::fs::read(source).unwrap(), std::fs::read(copy).unwrap());
+        assert_eq!((&copy[64..68], &copy[ADDR_DATA..]), (&source[64..68], &source[ADDR_DATA..]));
     }
 
     /// References: the PCRaster driver of GDAL 3.13.3, but for the types and scales of
