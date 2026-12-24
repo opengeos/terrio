@@ -849,6 +849,10 @@ test_that("tr_zonal_stats and tr_sample refuse multi-layer inputs unless layer i
   expect_error(tr_sample(r, v_all), "2 layers")
   expect_error(tr_sample(r, tr_vector(v_all, layer = " ")), "2 layers")
 
+  v_reset <- tr_vector(tr_vector(v_all, layer = "b"), layer = " ")
+  expect_error(tr_zonal_stats(v_reset, r, stats = "mean"), "2 layers")
+  expect_error(tr_sample(r, v_reset), "2 layers")
+
   zs_b <- tr_zonal_stats(kml, r, stats = "mean", layer = "b")
   expect_identical(zs_b$Name, "pb")
   expect_identical(tr_zonal_stats(kml, r, stats = "mean", layer = " B ")$Name, "pb")
@@ -897,6 +901,10 @@ test_that("tr_rasterize refuses multi-layer inputs unless layer is specified", {
   expect_identical(tr_list_layers(v_switched), c("a", "b"))
   r_switched <- tr_rasterize(v_switched, burn = 5, res = 1, ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4))
   expect_equal(max(tr_read(r_switched), na.rm = TRUE), 5)
+  expect_error(
+    tr_rasterize(tr_vector(v_switched, layer = " "), burn = 1, res = 1, ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4)),
+    "2 layers"
+  )
 
   r_both <- tr_rasterize(kml, burn = 4, res = 1, ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4), layer = c("a", "b"))
   expect_equal(sum(tr_read(r_both) == 4, na.rm = TRUE), 8L)

@@ -44,11 +44,20 @@
   .env_field(x, "crs_overrides") %||% list()
 }
 
+.vect_layer_selected <- function(x) {
+  sel <- .env_field(x, "layer_selected")
+  if (!is.null(sel)) {
+    isTRUE(sel)
+  } else {
+    nzchar(trimws(.env_field(x, "open_layer") %||% ""))
+  }
+}
+
 .clone_terrio_vect_meta <- function(
     x,
     handle,
     active_layer = .env_field(x, "active_layer") %||% "",
-    layer_selected = isTRUE(.env_field(x, "layer_selected")) || nzchar(trimws(.env_field(x, "open_layer") %||% "")),
+    layer_selected = .vect_layer_selected(x),
     crs_overrides = .vect_crs_overrides(x)) {
   .new_terrio_vect(
     handle,
@@ -223,7 +232,7 @@ tr_vector <- function(
         x,
         h$with_active_layer(lyr_nm),
         active_layer = lyr_nm,
-        layer_selected = if (explicit) TRUE else isTRUE(.env_field(x, "layer_selected"))
+        layer_selected = explicit
       ))
     }
     return(x)

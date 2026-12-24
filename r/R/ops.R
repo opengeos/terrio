@@ -1070,7 +1070,7 @@ tr_rasterize <- function(
       tr_vector(x)
     }
   }
-  explicit_layer <- isTRUE(.env_field(x, "layer_selected")) || nzchar(trimws(.env_field(x, "open_layer") %||% ""))
+  explicit_layer <- .vect_layer_selected(x)
   all_layers <- .vect_handle(x)$layer_names()
   if (is.null(layer) && !explicit_layer && length(all_layers) > 1L) {
     stop(
@@ -1415,7 +1415,7 @@ tr_sample <- function(
   }
   out_v <- if (inherits(src, "terrio_vect")) src else tr_vector(src)
   v <- if (!is.null(layer)) tr_vector(out_v, layer = layer) else out_v
-  explicit_layer <- isTRUE(.env_field(v, "layer_selected")) || nzchar(trimws(.env_field(v, "open_layer") %||% ""))
+  explicit_layer <- .vect_layer_selected(v)
   all_layers <- .vect_handle(v)$layer_names()
   if (is.null(layer) && !explicit_layer && length(all_layers) > 1L) {
     stop(
