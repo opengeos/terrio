@@ -387,15 +387,19 @@ fn geometry(ds: &RasterDataset, o: &TranslateOptions) -> Result<Geometry> {
     Ok(Geometry { win, size: (ow, oh), gt, rects })
 }
 
-/// Dataset items of an output of `bands` (from 1) of a source: its `BAND_<n>#<key>` items, which
-/// describe a band, are numbered by the output's bands, and those of other bands left out.
+/// The dataset `items` of a source for an output that has its `bands` (from 1): the `BAND_<n>#<key>`
+/// ones, which describe a band, are numbered by the output's bands, and those of other bands left
+/// out.
 pub(super) fn select_band_items(items: &[(String, String)], bands: &[usize]) -> Vec<(String, String)> {
+    let mut outputs = std::collections::HashMap::<usize, Vec<usize>>::new();
+    for (i, band) in bands.iter().enumerate() {
+        outputs.entry(*band).or_default().push(i + 1);
+    }
     let mut out = Vec::with_capacity(items.len());
     for (k, v) in items {
         match super::compare::band_item(k) {
             Some((band, key)) => {
-                let outputs = bands.iter().enumerate().filter(|(_, b)| **b == band);
-                out.extend(outputs.map(|(i, _)| (format!("BAND_{}#{key}", i + 1), v.clone())));
+                out.extend(outputs.get(&band).into_iter().flatten().map(|n| (format!("BAND_{n}#{key}"), v.clone())));
             }
             None => out.push((k.clone(), v.clone())),
         }
@@ -404,8 +408,9 @@ pub(super) fn select_band_items(items: &[(String, String)], bands: &[usize]) -> 
 }
 
 /// The default-domain dataset items a translation copies from `items`, as `gdal_translate`
-/// (GDAL 3.13.3, `GDALTranslate`) copies them: all of them, but terrio's own (`TERRIO#`) and the
-/// subdatasets, which the PAM writers leave out too, and
+/// (GDAL 3.13.3, `GDALTranslate`) copies them: all of them, those of a band numbered by the output's
+/// bands ([`select_band_items`]), but terrio's own (`TERRIO#`) and the subdatasets, which the PAM
+/// writers leave out too, and
 ///
 /// - `TIFFTAG_MINSAMPLEVALUE` and `TIFFTAG_MAXSAMPLEVALUE` when the values may change (`-ot`, even
 ///   to the source's type, `-scale` or `-exponent`);
@@ -417,22 +422,31 @@ pub(super) fn select_band_items(items: &[(String, String)], bands: &[usize]) -> 
 ///
 /// `win` is the source window and `size` the size of the raster it is in (the level read alone,
 /// with `-ovr`), compared exactly as `GDALTranslate` compares them; `bands` are the output's bands
-/// of the `count` the source has, and `overview` the stored resolution selected.
+/// of the `source`, and `overview` the stored resolution selected.
 fn translated_items(
-    items: &[(String, String)],
+    source: &RasterDataset,
     o: &TranslateOptions,
     win: (f64, f64, f64, f64),
     size: (usize, usize),
     bands: &[usize],
-    count: usize,
     overview: OverviewSelection,
 ) -> Vec<(String, String)> {
     let whole = win == (0.0, 0.0, size.0 as f64, size.1 as f64);
-    let in_order = bands.iter().copied().eq(1..=count);
+    let in_order = bands.iter().copied().eq(1..=source.raster.bands);
     let copy = copies_as_is(o, whole, in_order, overview);
     let values_change = o.output_type.is_some() || o.scale.is_some() || o.exponent.is_some();
     let georeferencing_changes = !whole || o.assign_ullr.is_some();
-    let items = if in_order { items.to_vec() } else { select_band_items(items, bands) };
+    let items = &source.raster.metadata;
+    // Items name a complex band by its own number, `bands` by those of its two components.
+    let complex = source.complex && crate::dataset::stays_complex(bands, o.output_type.unwrap_or(source.raster.data_type));
+    let items = if in_order && complex == source.complex {
+        items.clone()
+    } else if source.complex {
+        let numbers: Vec<usize> = bands.iter().step_by(if complex { 2 } else { 1 }).map(|b| b.div_ceil(2)).collect();
+        select_band_items(items, &numbers)
+    } else {
+        select_band_items(items, bands)
+    };
     crate::drivers::common::pam_dataset_items(&items)
         .filter(|(k, _)| {
             let sample_range = k.eq_ignore_ascii_case("TIFFTAG_MINSAMPLEVALUE") || k.eq_ignore_ascii_case("TIFFTAG_MAXSAMPLEVALUE");
@@ -735,7 +749,7 @@ fn translate_pixels(
     profile.band_nodata = out_nodata;
     // `plan_lazy` sets the items of outputs read from a `LazyRaster` itself, with the overview
     // selected.
-    res.raster.metadata = translated_items(&ds.raster.metadata, o, win, (full_cols, full_rows), &bands, r.bands, overview);
+    res.raster.metadata = translated_items(ds, o, win, (full_cols, full_rows), &bands, overview);
     profile.apply_to(&mut res);
     res.driver = ds.driver;
     Ok(if o.assign_ullr.is_none() { res.unreferenced_as(ds) } else { res })
@@ -1601,7 +1615,7 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
     // window is compared with the level's size exactly, as `GDALTranslate` compares its window
     // scaled to the level (by the same divisions) with it.
     let level_size = (level_header.raster.cols, level_header.raster.rows);
-    let metadata = translated_items(&level_header.raster.metadata, o, geom.win, level_size, &bands, count, overview);
+    let metadata = translated_items(&level_header, o, geom.win, level_size, &bands, overview);
     // The window within the raster, mapped onto the whole output (or, with `-tr` and resampling,
     // most of its last row or column): the window of the output requested from the source, as
     // `gdal_translate`'s VRT source requests it (`VRTSimpleSource::GetSrcDstWindow`), possibly
@@ -3303,6 +3317,28 @@ mod tests {
             (vec![], d.raster.metadata.clone()),
         ] {
             let o = TranslateOptions { bands: bands.clone(), ..Default::default() };
+            assert_eq!(translate(&d, &o).unwrap().raster.metadata, expected, "{bands:?}");
+            let mut lazy = crate::LazyRaster::from(d.clone());
+            assert_eq!(translate_lazy(&mut lazy, &o, OverviewSelection::Auto).unwrap().raster.metadata, expected, "{bands:?}");
+        }
+    }
+
+    /// Two complex bands, each read as a real and an imaginary one.
+    #[test]
+    fn numbered_items_of_complex_bands_follow_their_components() {
+        let own = |items: &[(&str, &str)]| items.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        let cfg = crate::RasterConfig { cols: 1, rows: 1, bands: 4, data_type: DataType::F32, ..Default::default() };
+        let mut d = RasterDataset::new(crate::Raster::from_data(cfg, vec![1.0, 2.0, 3.0, 4.0]).unwrap(), false);
+        d.complex = true;
+        d.raster.metadata = own(&[("BAND_1#time", "10"), ("BAND_2#time", "20")]);
+        for (bands, output_type, expected) in [
+            (vec![], None, own(&[("BAND_1#time", "10"), ("BAND_2#time", "20")])),
+            (vec![3, 4], None, own(&[("BAND_1#time", "20")])),
+            (vec![2], None, own(&[("BAND_1#time", "10")])),
+            (vec![1, 3], None, own(&[("BAND_1#time", "10"), ("BAND_2#time", "20")])),
+            (vec![1, 2], Some(DataType::U8), own(&[("BAND_1#time", "10"), ("BAND_2#time", "10")])),
+        ] {
+            let o = TranslateOptions { bands: bands.clone(), output_type, ..Default::default() };
             assert_eq!(translate(&d, &o).unwrap().raster.metadata, expected, "{bands:?}");
             let mut lazy = crate::LazyRaster::from(d.clone());
             assert_eq!(translate_lazy(&mut lazy, &o, OverviewSelection::Auto).unwrap().raster.metadata, expected, "{bands:?}");
