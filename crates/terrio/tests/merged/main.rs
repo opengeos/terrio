@@ -62,6 +62,8 @@ mod geopackage;
 mod geoparquet_arrow;
 #[path = "../geoparquet_bbox_geometry.rs"]
 mod geoparquet_bbox_geometry;
+#[path = "../geoparquet_write_lists.rs"]
+mod geoparquet_write_lists;
 #[path = "../georeferencing.rs"]
 mod georeferencing;
 #[path = "../geotiff_complex.rs"]

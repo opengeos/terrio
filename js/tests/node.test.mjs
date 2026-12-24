@@ -5849,6 +5849,10 @@ test("list fields keep their OGR list types", () => {
   // The values are JSON arrays of that type, integers beyond 2^53 exact.
   const back = new TextDecoder().decode(ds.toBytes("o.geojson"));
   assert.ok(back.includes(`[${big}]`) && back.includes(`[-${big}]`), back);
+  // GeoParquet holds them as list columns, which read back as such.
+  if (!needs("parquet")) {
+    assert.deepEqual({ ...terrio.open(ds.toBytes("lists.parquet"), "lists.parquet").listTypes }, { lists: want });
+  }
   // Layers without lists, and rasters, have none.
   const plain = terrio.open(new TextEncoder().encode(`{"type":"Feature","geometry":null,"properties":{"n":1}}`), "p.geojson");
   assert.deepEqual({ ...plain.listTypes }, {});

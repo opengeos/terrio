@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 /// A point cloud summary.
 #[derive(Debug, Clone, Serialize)]
 pub struct PointCloudInfo {
-    /// `LAS`, `LAZ` or `COPC`.
+    /// `LAS`, `LAZ`, `COPC`, `EPT`, `PLY`, `E57` or `VPC`.
     pub driver: String,
     /// The LAS version, such as `1.4`.
     pub version: String,
@@ -48,7 +48,8 @@ pub struct PointCloudInfo {
     pub global_encoding: u16,
     /// The project id.
     pub guid: String,
-    /// The dimensions.
+    /// The dimensions. For a VPC summarized without `statistics`, these come from the VPC's
+    /// `pc:schemas` metadata without opening any tiles.
     pub dimensions: Vec<DimensionInfo>,
     /// The variable-length records.
     pub vlrs: Vec<VlrInfo>,
@@ -132,10 +133,6 @@ pub struct DimensionStatistics {
 
 /// Summarizes an open point cloud; `statistics` reads every point.
 pub fn point_cloud_info(r: &mut PointCloudReader, statistics: bool) -> Result<PointCloudInfo> {
-    let h = r.header().clone();
-    let crs = r.crs().clone();
-    let (vertical_epsg, vertical_crs) = r.vertical_crs();
-    let bounds = [h.min[0], h.min[1], h.min[2], h.max[0], h.max[1], h.max[2]];
     let copc = match r.copc_info().copied() {
         Some(info) => {
             let nodes = r.copc_nodes()?;
@@ -157,6 +154,10 @@ pub fn point_cloud_info(r: &mut PointCloudReader, statistics: bool) -> Result<Po
         None => None,
     };
     let statistics = if statistics { Some(statistics_of(r)?) } else { None };
+    let h = r.header().clone();
+    let crs = r.crs().clone();
+    let (vertical_epsg, vertical_crs) = r.vertical_crs();
+    let bounds = [h.min[0], h.min[1], h.min[2], h.max[0], h.max[1], h.max[2]];
     let vlr_info = |v: &super::Vlr| VlrInfo {
         user_id: v.user_id.clone(),
         record_id: v.record_id,
@@ -199,11 +200,11 @@ pub fn point_cloud_info(r: &mut PointCloudReader, statistics: bool) -> Result<Po
 
 /// Counts and ranges of every point, read in chunks.
 fn statistics_of(r: &mut PointCloudReader) -> Result<PointStatistics> {
+    r.start_chunks(&PointReadOptions::default(), 0)?;
     let names: Vec<String> = r.dimensions().into_iter().map(|(n, _)| n).collect();
     let mut acc: Vec<(f64, f64, f64, u64)> = vec![(f64::INFINITY, f64::NEG_INFINITY, 0.0, 0); names.len()];
     let mut classes = [0u64; 256];
     let mut returns = [0u64; 256];
-    r.start_chunks(&PointReadOptions::default(), 0)?;
     while let Some(chunk) = r.next_chunk()? {
         for (a, d) in acc.iter_mut().zip(&chunk.dimensions) {
             for v in d.to_f64() {

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 //! GDAL 3.13.3 conformance geospatial operations (`warp`, `crop`, `project_xy`,
-//! `zonal`, `dem`, `contour`, `rasterize`, `sample`). `interpolate_na` has no GDAL equivalent.
+//! `zonal`, `dem`, `contour`, `rasterize`, `sample`, `fill_nodata`). `interpolate_na` has no GDAL equivalent.
 
 use savvy::{IntegerSexp, NotAvailableValue, OwnedListSexp, OwnedRealSexp, RealSexp, Sexp, StringSexp, savvy};
 use terrio::{
@@ -16,7 +16,7 @@ use terrio::{
             ColorMap, ColorSelection, DemOptions, DemProduct, GradientAlg, Shading, TriAlg, color_relief, color_relief_lazy,
             color_relief_to_path, dem, dem_lazy, dem_to_path,
         },
-        fill_nodata::raster_mask,
+        fill_nodata::{FillNodataOptions, Interpolation, fill_nodata, fill_nodata_lazy, raster_mask, raster_mask_lazy},
         interpolate_na::{InterpolateNaMethod, InterpolateNaOptions, interpolate_na},
         overview::OverviewSelection,
         pixel_info::{IncludeFields, PixelInfo, PixelInfoOptions, Position, PositionCrs, pixel_info, pixel_info_layer},
@@ -978,6 +978,103 @@ pub fn tr_dem_impl(
         },
     )?;
     Ok(TrRast::from_dataset(out_ds))
+}
+
+// Fill holes in a raster band using GDAL's four-quadrant search (`terrio::ops::fill_nodata`).
+#[savvy]
+#[allow(clippy::too_many_arguments)]
+pub fn tr_fill_nodata_impl(
+    r: &TrRast,
+    dst: &str,
+    band: i32,
+    max_distance: f64,
+    interpolation: &str,
+    smoothing_iterations: i32,
+    format: &str,
+    compress: &str,
+    tile_size: i32,
+    bigtiff: bool,
+    co_keys: StringSexp,
+    co_vals: StringSexp,
+    mask: Option<&TrRast>,
+) -> savvy::Result<TrRast> {
+    if band <= 0 {
+        return Err(savvy::Error::new("`band` must be >= 1"));
+    }
+    if !max_distance.is_finite() || max_distance < 0.0 {
+        return Err(savvy::Error::new("`max_distance` must be finite and non-negative"));
+    }
+    if smoothing_iterations < 0 {
+        return Err(savvy::Error::new("`smoothing_iterations` must be >= 0"));
+    }
+    let interpolation = Interpolation::parse(interpolation).map_err(to_err)?;
+
+    let has_dst = !dst.is_empty();
+    if !has_dst && (!format.is_empty() || !compress.is_empty() || tile_size > 0 || bigtiff || !co_keys.is_empty()) {
+        return Err(savvy::Error::new("`format`, `compress`, `tile_size`, `bigtiff` and `options` apply when `dst` is given"));
+    }
+    if format.trim().eq_ignore_ascii_case("VRT") || dst.to_ascii_lowercase().ends_with(".vrt") {
+        return Err(savvy::Error::new("a VRT output is not supported by `tr_fill_nodata()`"));
+    }
+    let wo = if has_dst { Some(write_options(format, compress, tile_size, bigtiff, co_keys, co_vals)?) } else { None };
+
+    let (_, cols, rows, _) = r.grid_metadata()?;
+    // Compute mask bytes before dispatching `r` so `r` and `mask` never hold Mutex locks
+    // simultaneously (including when `mask` is the same `TrRast` as `r`).
+    let mask_bytes = match mask {
+        Some(m) => Some(m.dispatch(|ds| raster_mask(ds, cols, rows).map_err(to_err), |g| raster_mask_lazy(g, cols, rows).map_err(to_err))?),
+        None => None,
+    };
+    let opts = FillNodataOptions {
+        band: band as usize,
+        mask: mask_bytes.as_deref(),
+        max_distance,
+        interpolation,
+        smoothing_iterations: smoothing_iterations as usize,
+    };
+    let out = r.dispatch(|ds| fill_nodata(ds, &opts).map_err(to_err), |g| fill_nodata_lazy(g, &opts).map_err(to_err))?;
+
+    if let Some(mut wo) = wo {
+        r.dispatch(
+            |_| Ok(()),
+            |g| {
+                g.keep_source_mask(&mut wo, dst);
+                Ok(())
+            },
+        )?;
+        if let Some(m) = mask {
+            m.dispatch(
+                |_| Ok(()),
+                |g| {
+                    g.keep_source_mask(&mut wo, dst);
+                    Ok(())
+                },
+            )?;
+        }
+        let msk_sidecar = format!("{dst}.msk");
+        if std::path::Path::new(&msk_sidecar).is_file() {
+            let driver = wo.driver.or_else(|| terrio::formats::RasterDriver::for_extension(dst));
+            let is_tiff = matches!(driver, Some(terrio::formats::RasterDriver::GTiff | terrio::formats::RasterDriver::Cog));
+            let sidecar_remains = wo.keep_mask_sidecar || !std::path::Path::new(dst).exists() || !is_tiff;
+            if sidecar_remains {
+                if !is_tiff {
+                    return Err(savvy::Error::new(
+                        "cannot write `dst` beside a retained `.msk` sidecar in a format without internal masks",
+                    ));
+                }
+                let vals = out
+                    .read_window_f64(
+                        Window::full(out.raster.cols, out.raster.rows),
+                        &terrio::FloatReadOptions { bands: vec![1], overview: None, unscale: false },
+                    )
+                    .map_err(to_err)?;
+                wo.mask = Some(vals.into_iter().map(|v| if v.is_nan() { 0u8 } else { 255u8 }).collect());
+            }
+        }
+        terrio::write_raster_dataset(&out, dst, &wo).map_err(to_err)?;
+        return TrRast::open_path(dst, true);
+    }
+    Ok(TrRast::from_dataset(out))
 }
 
 // Fill the missing pixels of a band from all its valid ones (`terrio::ops::interpolate_na`).

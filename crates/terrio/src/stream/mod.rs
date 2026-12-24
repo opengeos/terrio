@@ -4274,6 +4274,7 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     }
     let chunk_bytes = (if writes_ahead(driver) { AHEAD_CHUNK_BYTES } else { CHUNK_BYTES }) / vertices_scale;
     let mut reader = readers.remove(0);
+    let write = with_list_types(&options.write, Some(reader.list_types()));
     // A layer that needs a profile is read again from the source it was opened from (a GML layer
     // without the first pass that found its fields, a remote FlatGeobuf file from its one download),
     // before the selection below narrows it; one that cannot is opened again. A layer that needs no
@@ -4335,10 +4336,20 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
         }
         translator.apply(c).map(Some)
     };
-    if write_layer(dst, driver, &schema, profile.as_ref(), &options.write, next)? {
+    if write_layer(dst, driver, &schema, profile.as_ref(), &write, next)? {
         return Ok(());
     }
     convert_whole(src, dst, options)
+}
+
+/// The write options with the list types of the source's layer, which the GeoParquet writer cannot
+/// tell from other JSON text.
+fn with_list_types(options: &VectorWriteOptions, lists: Option<&BTreeMap<String, OgrType>>) -> VectorWriteOptions {
+    let mut options = options.clone();
+    if options.parquet.list_types.is_empty() {
+        options.parquet.list_types = lists.cloned().unwrap_or_default();
+    }
+    options
 }
 
 /// Whether the writer takes its chunks from a thread that reads the next one meanwhile.
@@ -4429,7 +4440,7 @@ pub(crate) fn write_ahead(
 }
 
 fn convert_whole(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
-    let ds = crate::open_vector(src, &options.open)?;
+    let mut ds = crate::open_vector(src, &options.open)?;
     // A KML or KMZ output holds the shared styles; elsewhere each feature gets its style.
     let output = options.write.driver.or_else(|| crate::formats::VectorDriver::for_extension(dst));
     if output.is_some_and(|d| d.holds_style_table()) {
@@ -4437,8 +4448,55 @@ fn convert_whole(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
         let layers = crate::ops::vector_filter::translate_owned(ds.layers, &options.translate)?;
         return write_vector_with_mode(&layers, dst, &write, options.mode);
     }
+    // An SQL statement can give the name of a list field to other values.
+    let source_names: Vec<String> = ds.layers.iter().map(|l| l.name.clone()).collect();
+    let source_lists = if options.translate.sql.is_none() { std::mem::take(&mut ds.list_types) } else { BTreeMap::new() };
     let layers = crate::ops::vector_filter::translate_owned(ds.into_resolved_layers(), &options.translate)?;
-    write_vector_with_mode(&layers, dst, &options.write, options.mode)
+    let lists = options.translate.sql.is_none().then(|| combined_list_types(&layers, &source_names, &source_lists));
+    let write = with_list_types(&options.write, lists.as_ref());
+    write_vector_with_mode(&layers, dst, &write, options.mode)
+}
+
+/// List types agreed on by every translated layer of a dataset: for a single layer, its own; for
+/// several layers (such as a multi-layer GML source appended to a single-layer GeoParquet file),
+/// only fields whose normalized list type is consistent across every layer carrying non-empty
+/// values (resolved with the same field lookup as append).
+fn combined_list_types(
+    layers: &[crate::Layer],
+    source_names: &[String],
+    source_lists: &BTreeMap<String, BTreeMap<String, OgrType>>,
+) -> BTreeMap<String, OgrType> {
+    if layers.len() <= 1 {
+        return source_names.first().and_then(|name| source_lists.get(name)).cloned().unwrap_or_default();
+    }
+    let mut combined = BTreeMap::new();
+    for source_name in source_names {
+        let Some(types) = source_lists.get(source_name) else { continue };
+        for (name, &t) in types {
+            if combined.contains_key(name) {
+                continue;
+            }
+            let Some(want) = crate::ops::vector_filter::normalize_parquet_list_type(t) else { continue };
+            let mut exact = true;
+            let consistent = layers.iter().zip(source_names).all(|(other, other_source)| {
+                let Some(i) = crate::ops::sql::field_index(&other.schema, name) else { return true };
+                let other_name = &other.schema.fields()[i].name;
+                let raw = source_lists.get(other_source).and_then(|m| m.get(other_name)).copied();
+                if raw.and_then(crate::ops::vector_filter::normalize_parquet_list_type) == Some(want) {
+                    if raw != Some(t) {
+                        exact = false;
+                    }
+                    true
+                } else {
+                    other.features.iter().all(|f| f.attributes.get(i).is_none_or(crate::ops::vector_filter::is_null_or_empty_list))
+                }
+            });
+            if consistent {
+                combined.insert(name.clone(), if exact { t } else { want });
+            }
+        }
+    }
+    combined
 }
 
 fn output_driver(dst: &str, options: &ConvertOptions) -> VectorDriver {

@@ -1,6 +1,8 @@
 //! The options of the GeoParquet writer, whatever a build includes.
 
+use crate::ops::vector_schema::OgrType;
 use crate::{Error, Result};
+use std::collections::BTreeMap;
 
 /// The compression of the column chunks of a written GeoParquet file (GDAL's `COMPRESSION`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -91,6 +93,11 @@ pub struct ParquetOptions {
     /// per-row-group geospatial statistics (`USE_PARQUET_GEO_TYPES`): [`ParquetGeoTypes::No`] by
     /// default, as GDAL 3.13.3.
     pub use_parquet_geo_types: ParquetGeoTypes,
+    /// The fields of JSON text written as Parquet list columns, by name, with their list type: as
+    /// [`crate::VectorDataset::list_types`] gives them for a layer read from a file. Their values
+    /// must be null or JSON arrays of that type. [`crate::stream::convert`] fills an empty map from
+    /// its source. The others are written as text. Other formats leave them out.
+    pub list_types: BTreeMap<String, OgrType>,
 }
 
 impl Default for ParquetOptions {
@@ -105,6 +112,7 @@ impl Default for ParquetOptions {
             write_covering_bbox: None,
             covering_bbox_name: None,
             use_parquet_geo_types: ParquetGeoTypes::default(),
+            list_types: BTreeMap::new(),
         }
     }
 }

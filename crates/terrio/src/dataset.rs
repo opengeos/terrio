@@ -3301,7 +3301,10 @@ pub(crate) fn ensure_vector_options_apply(options: &VectorWriteOptions, driver: 
     if options.fid_column.is_some() && driver != Some(VectorDriver::GPKG) {
         return Err(Error::InvalidArgument("the FID layer creation option applies to GPKG output".into()));
     }
-    if options.parquet != Default::default() && driver != Some(VectorDriver::Parquet) {
+    // The list types describe the layer written, whatever the output: they are not a choice.
+    let parquet =
+        crate::drivers::vector::parquet_options::ParquetOptions { list_types: options.parquet.list_types.clone(), ..Default::default() };
+    if options.parquet != parquet && driver != Some(VectorDriver::Parquet) {
         return Err(Error::InvalidArgument("the Parquet write options apply to Parquet output".into()));
     }
     if options.flatgeobuf != Default::default() && driver != Some(VectorDriver::FlatGeobuf) {
