@@ -2444,13 +2444,13 @@ impl<D: Read + Seek> SharedRead<D> {
 /// `place` on the calling thread: as many threads as the chunks, up to [`crate::par::threads`],
 /// within the budget that all reads share ([`DECODE_WORKERS`]). When other reads have the workers, the
 /// jobs of a read that `waits` do so ([`DecodeThreadPool::submit_shared`]), and the calling thread
-/// decodes (`decode_here`) if none gets one ([`WORKER_WAIT`]). When such a read has a chunk for each core
-/// and no other read runs, nor did during the thread's previous one ([`reads_alone`]), it has a worker less
-/// and its calling thread decodes too. Any other read, and any with an explicit or scoped thread limit,
-/// reserves its workers until it ends, and its calling thread decodes too while other reads take their
-/// share. A thread limit counts the caller, and leaves codecs that use the CPU pool to the primary decoder.
-/// Returns how many of the first chunks were decoded: a thread that cannot open the file leaves its share
-/// to the caller.
+/// decodes (`decode_here`) if none gets one ([`WORKER_WAIT`]). When such a read has a chunk for each core,
+/// no other read runs, and the last read of the process was by the same thread and alone too
+/// ([`reads_alone`]), it has a worker less and its calling thread decodes too. Any other read, and any with
+/// an explicit or scoped thread limit, reserves its workers until it ends, and its calling thread decodes
+/// too while other reads take their share. A thread limit counts the caller, and leaves codecs that use the
+/// CPU pool to the primary decoder. Returns how many of the first chunks were decoded: a thread that cannot
+/// open the file leaves its share to the caller.
 #[cfg(not(target_family = "wasm"))]
 #[allow(clippy::too_many_arguments)]
 fn decode_in_threads<D: Read + Seek + Send + 'static>(
