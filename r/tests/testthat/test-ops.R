@@ -857,6 +857,12 @@ test_that("tr_zonal_stats and tr_sample refuse multi-layer inputs unless layer i
   expect_error(tr_zonal_stats(v_filtered_reset, r, stats = "mean"), "2 layers")
   expect_error(tr_sample(r, v_filtered_reset), "2 layers")
 
+  kml_gone <- tempfile(fileext = ".kml")
+  file.copy(kml, kml_gone)
+  v_gone <- tr_vector(kml_gone, layer = "b")
+  unlink(kml_gone)
+  expect_error(tr_vector(v_gone, layer = " "), "Can't reopen")
+
   rds_reset <- tempfile(fileext = ".rds")
   rds_filtered <- tempfile(fileext = ".rds")
   on.exit(unlink(c(rds_reset, rds_filtered)), add = TRUE)

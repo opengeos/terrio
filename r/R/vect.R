@@ -77,7 +77,7 @@
   )
 }
 
-.reopen_unfiltered_vect_handle <- function(x) {
+.reopen_all_layers_vect_handle <- function(x) {
   bb <- as.double(.env_field(x, "filter_bbox") %||% numeric())
   sk <- as.integer(.env_field(x, "skip") %||% 0L)[1L]
   mf <- as.integer(.env_field(x, "max_features") %||% -1L)[1L]
@@ -85,16 +85,22 @@
   oo_vals <- as.character(.env_field(x, "open_opt_vals") %||% character())
   raw <- .env_field(x, "raw")
   path <- .env_field(x, "path")
-  h <- tryCatch(
-    if (!is.null(raw) && is.raw(raw)) {
-      TrVect$open_bytes(raw, .env_field(x, "raw_name") %||% "rehydrated.fgb", "", bb, sk, mf, oo_keys, oo_vals)
-    } else if (!is.null(path) && nzchar(path)) {
-      TrVect$open_path(path, "", bb, sk, mf, oo_keys, oo_vals)
-    } else {
-      NULL
-    },
-    error = function(e) NULL
-  )
+  h <- if (!is.null(raw) && is.raw(raw)) {
+    TrVect$open_bytes(raw, .env_field(x, "raw_name") %||% "rehydrated.fgb", "", bb, sk, mf, oo_keys, oo_vals)
+  } else if (!is.null(path) && nzchar(path)) {
+    tryCatch(TrVect$open_path(path, "", bb, sk, mf, oo_keys, oo_vals), error = function(e) {
+      stop(
+        sprintf(
+          "Can't reopen this vector's source '%s' to reset layer selection: %s",
+          .redact_url_query(path),
+          conditionMessage(e)
+        ),
+        call. = FALSE
+      )
+    })
+  } else {
+    NULL
+  }
   if (is.null(h)) {
     return(NULL)
   }
@@ -102,11 +108,13 @@
   lyrs <- names(crs_overrides)
   known <- h$layer_names()
   for (k in seq_along(crs_overrides)) {
-    if (lyrs[[k]] %in% known) {
-      h <- h$with_active_layer(lyrs[[k]])$with_crs(as.character(crs_overrides[[k]])[1L])
+    if (!lyrs[[k]] %in% known) {
+      warning(sprintf("Layer '%s' is no longer in this vector's source; its CRS override is dropped.", lyrs[[k]]), call. = FALSE)
+      next
     }
+    h <- h$with_active_layer(lyrs[[k]])$with_crs(as.character(crs_overrides[[k]])[1L])
   }
-  h
+  list(handle = h, crs_overrides = crs_overrides[lyrs %in% known])
 }
 
 .vect_handle <- function(x) {
@@ -261,10 +269,12 @@ tr_vector <- function(
       lyr_nm <- as.character(layer)[1L]
       h <- .vect_handle(x)
       olyr <- .env_field(x, "open_layer") %||% ""
+      crs_ov <- .vect_crs_overrides(x)
       if (!nzchar(trimws(lyr_nm)) && !(lyr_nm %in% h$layer_names()) && nzchar(trimws(olyr))) {
-        reopened <- .reopen_unfiltered_vect_handle(x)
+        reopened <- .reopen_all_layers_vect_handle(x)
         if (!is.null(reopened)) {
-          h <- reopened
+          h <- reopened$handle
+          crs_ov <- reopened$crs_overrides
           olyr <- if (lyr_nm %in% h$layer_names()) lyr_nm else ""
         }
       }
@@ -275,7 +285,8 @@ tr_vector <- function(
         h_next,
         open_layer = olyr,
         active_layer = if (explicit) lyr_nm else h_next$active_layer_name(),
-        layer_selected = explicit
+        layer_selected = explicit,
+        crs_overrides = crs_ov
       ))
     }
     return(x)
