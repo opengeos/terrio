@@ -710,6 +710,7 @@ pub fn open_zarr(store: JsValue) -> Result<Dataset, JsError> {
 ///
 /// Without `nodata`, the raster declares none. NaN in float data is a pixel value unless `nodata`
 /// is NaN. A `nodata` the data type cannot hold is dropped, with a warning for `takeWarnings()`.
+/// For a `Float32Array` the nearest Float32 is declared: 0.1 becomes 0.10000000149011612.
 #[wasm_bindgen(js_name = rasterFromArray)]
 pub fn raster_from_array(
     data: JsValue,
