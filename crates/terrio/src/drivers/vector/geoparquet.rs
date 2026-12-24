@@ -2184,17 +2184,15 @@ impl ParquetEncoder {
             // readers skip the row groups outside a bounding-box filter.
             .set_max_row_group_row_count(Some(self.options.row_group_size))
             .build();
-        // ArrowWriter sets up the file (its `ARROW:schema` metadata included); its row groups
-        // are encoded here, their columns in parallel.
+        // ArrowWriter sets up the file, without the `ARROW:schema` metadata, which
+        // `ParquetFileWriter::close` writes; its row groups are encoded here, their columns in parallel.
         // The columns' order is declared as the Arrow C++ readers (GDAL, pyarrow) know it,
         // or they drop the min/max statistics of the covering columns.
-        let arrow = if self.options.use_parquet_geo_types != ParquetGeoTypes::No {
-            let parquet_schema = parquet_schema_with_geometry(&self.schema, &self.options.geometry_name, self.crs.as_ref())?;
-            let opts = ArrowWriterOptions::new().with_properties(props).with_parquet_schema(parquet_schema);
-            ArrowWriter::try_new_with_options(ColumnOrderWriter::new(out), self.schema.clone(), opts).map_err(|e| perr(&e))?
-        } else {
-            ArrowWriter::try_new(ColumnOrderWriter::new(out), self.schema.clone(), Some(props)).map_err(|e| perr(&e))?
-        };
+        let mut opts = ArrowWriterOptions::new().with_properties(props).with_skip_arrow_metadata(true);
+        if self.options.use_parquet_geo_types != ParquetGeoTypes::No {
+            opts = opts.with_parquet_schema(parquet_schema_with_geometry(&self.schema, &self.options.geometry_name, self.crs.as_ref())?);
+        }
+        let arrow = ArrowWriter::try_new_with_options(ColumnOrderWriter::new(out), self.schema.clone(), opts).map_err(|e| perr(&e))?;
         let (mut writer, factory) = arrow.into_serialized_writer().map_err(|e| perr(&e))?;
         let descr = writer.schema_descr();
         let columns = descr.num_columns();
@@ -2455,12 +2453,21 @@ impl<W: std::io::Write + Send> ParquetFileWriter<W> {
     }
 
     /// Writes the last row group and the footer, with the `geo` metadata (unless
-    /// `USE_PARQUET_GEO_TYPES=ONLY`), and returns the output.
+    /// `USE_PARQUET_GEO_TYPES=ONLY`), and returns the output. As GDAL 3.13.3 does, the Arrow schema of
+    /// the footer holds `geo` too: pyarrow takes the metadata of a table from that schema alone.
     pub(crate) fn close(mut self) -> Result<W> {
         self.flush_group()?;
+        let mut schema = self.schema.as_ref().clone();
         if self.geo_types != ParquetGeoTypes::Only {
             let geo = geo_metadata(&self.encoding, &self.geometry_name, self.covering_name.as_deref(), self.crs.take(), &self.geo);
-            self.writer.append_key_value_metadata(parquet::file::metadata::KeyValue::new("geo".into(), geo.to_string()));
+            let geo = geo.to_string();
+            self.writer.append_key_value_metadata(parquet::file::metadata::KeyValue::new("geo".into(), geo.clone()));
+            schema.metadata.insert("geo", geo);
+        }
+        let mut props = WriterProperties::default();
+        parquet::arrow::add_encoded_arrow_schema_to_metadata(&schema, &mut props);
+        for entry in props.key_value_metadata().into_iter().flatten() {
+            self.writer.append_key_value_metadata(entry.clone());
         }
         self.writer.into_inner().map_err(|e| perr(&e))?.finish().map_err(|e| perr(&e))
     }
