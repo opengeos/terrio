@@ -72,3 +72,38 @@ def test_missing_geo_metadata_is_rejected_before_overwrite(tmp_path):
     with pytest.raises(ValueError, match="missing from some partitions"):
         terrio.parquet_create_metadata([plain, geographic], target, overwrite=True)
     assert target.read_bytes() == b"preserve existing output"
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"GEOMETRY_ENCODING": "GEOARROW"},
+        {"GEOMETRY_ENCODING": "GEOARROW_INTERLEAVED"},
+        {"USE_PARQUET_GEO_TYPES": "YES"},
+        {"USE_PARQUET_GEO_TYPES": "ONLY"},
+        {"WRITE_COVERING_BBOX": "NO"},
+    ],
+)
+@pytest.mark.parametrize("crs", [None, "EPSG:3857"])
+def test_pyarrow_keeps_the_geo_metadata_of_files_written(tmp_path, options, crs):
+    """A table read by pyarrow and written again is still a GeoParquet file, as GDAL's are."""
+    source = tmp_path / "a.geojson"
+    source.write_text(
+        '{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"n":1},'
+        '"geometry":{"type":"Point","coordinates":[1,2]}}]}'
+    )
+    out, again, copy = (tmp_path / f"{name}.parquet" for name in ("out", "again", "copy"))
+    terrio.convert(str(source), str(out), t_srs=crs, options=options)
+    terrio.convert(str(out), str(again), options=options)
+    for path in (out, again):
+        footer = pq.read_metadata(path).metadata
+        table = pq.read_table(path)
+        assert b"ARROW:schema" in footer
+        assert (b"geo" in footer) == (options.get("USE_PARQUET_GEO_TYPES") != "ONLY")
+        assert (table.schema.metadata or {}).get(b"geo") == footer.get(b"geo")
+        if b"geo" in footer:
+            pq.write_table(table, copy)
+            before, after = (terrio.open_vector(str(p)).layers[0] for p in (path, copy))
+            assert str(after).split("'")[2] == str(before).split("'")[2]
+            assert "Point" in str(after)

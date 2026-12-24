@@ -635,12 +635,29 @@ fn set_geom_type_writes_the_requested_declaration_to_a_geopackage() {
     ok(&["set-geom-type", "polygons.geojson", "out.geojson", "--layer-only", "--geometry-type", "POINT"], d);
 }
 
+/// `--overwrite` of a GeoParquet file writes what a new file would hold, also over a damaged one.
+#[test]
+fn overwriting_a_file_of_one_layer_writes_a_new_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    std::fs::write(d.join("a.geojson"), r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"v":[1.5,2]},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#).unwrap();
+    for command in ["convert", "swap-xy"] {
+        ok(&[command, "a.geojson", "new.parquet"], d);
+        std::fs::write(d.join("old.parquet"), "damaged").unwrap();
+        // Over the damaged file, then over the one just written.
+        for run in 1..=2 {
+            ok(&[command, "a.geojson", "old.parquet", "--overwrite"], d);
+            assert!(std::fs::read(d.join("old.parquet")).unwrap() == std::fs::read(d.join("new.parquet")).unwrap(), "{command}, run {run}");
+        }
+    }
+}
+
 #[test]
 fn standalone_simplify_propagates_errors_on_streamed_and_whole_layer_paths() {
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path();
     std::fs::write(d.join("singleton.geojson"), r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"LineString","coordinates":[[1,2]]}}]}"#).unwrap();
-    for extra in [None, Some("--overwrite")] {
+    for extra in [None, Some("--overwrite"), Some("--append")] {
         let mut args = vec!["simplify", "singleton.geojson", "simplified.geojson", "--tolerance", "1"];
         args.extend(extra);
         let output = run(&args, d);
@@ -751,7 +768,7 @@ fn translate_reports_wider_packed_clipping_but_keeps_bilevel_silent() {
 }
 
 #[test]
-fn streamed_centroid_make_valid_and_buffer_match_whole_layer_outputs() {
+fn streamed_centroid_make_valid_clean_and_buffer_match_whole_layer_outputs() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     std::fs::write(
@@ -787,6 +804,19 @@ fn streamed_centroid_make_valid_and_buffer_match_whole_layer_outputs() {
     ok(&["make-valid", "repair.gpkg", "mv_stream.gpkg"], d);
     ok(&["make-valid", "repair.gpkg", "mv_whole.gpkg", "--overwrite"], d);
     assert_same_layer(&first(&d.join("mv_stream.gpkg")), &first(&d.join("mv_whole.gpkg")));
+
+    // Streamed vs whole-layer parity for clean, whose collapsed features stay without a geometry.
+    std::fs::write(
+        d.join("dirty.geojson"),
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"name":"collapsed"},"geometry":{"type":"LineString","coordinates":[[5,5],[5.01,5.01]]}},{"type":"Feature","properties":{"name":"bowtie"},"geometry":{"type":"Polygon","coordinates":[[[0,0],[2,2],[0,2],[2,0],[0,0]]]}},{"type":"Feature","properties":{"name":"null"},"geometry":null},{"type":"Feature","properties":{"name":"duplicates"},"geometry":{"type":"LineString","coordinates":[[0,0,1],[0.01,0,2],[1,1,3]]}}]}"#,
+    )
+    .unwrap();
+    ok(&["convert", "dirty.geojson", "dirty.gpkg"], d);
+    ok(&["clean", "dirty.gpkg", "clean_stream.gpkg", "--snap-grid", "0.1"], d);
+    ok(&["clean", "dirty.gpkg", "clean_whole.gpkg", "--snap-grid", "0.1", "--overwrite"], d);
+    let cleaned = first(&d.join("clean_stream.gpkg"));
+    assert_same_layer(&cleaned, &first(&d.join("clean_whole.gpkg")));
+    assert_eq!(cleaned.features.iter().map(|f| f.geometry.is_some()).collect::<Vec<_>>(), [false, true, false, true]);
 
     // Streamed vs whole-layer parity for buffer + error parity leaving no output.
     ok(&["buffer", "mixed.gpkg", "buf_stream.gpkg", "--distance", "0.25", "--quad-segs", "8"], d);
@@ -834,6 +864,38 @@ fn streamed_centroid_make_valid_and_buffer_match_whole_layer_outputs() {
 
         ok(&["centroid", "mixed.gpkg", "keep.geojson"], d);
         assert_eq!(first(&keep).features.len(), 3);
+    }
+}
+
+/// A Shapefile written into files that are hard links to the input's, all of them, its table alone
+/// or one in the place of another, holds every feature: the input is read before it is overwritten.
+#[test]
+fn a_shapefile_hard_linked_to_the_input_keeps_every_feature() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut layer = terrio::Layer::new("lines");
+    layer.schema.add_field(terrio::FieldDef::new("id", terrio::FieldType::Integer));
+    // More than the buffers hold: the input is still being read when the output is opened.
+    for i in 0..20_000u64 {
+        let line = (0..12).map(|k| terrio::vector::Coord::xy(i as f64 + k as f64, (k % 3) as f64)).collect();
+        let attributes = vec![terrio::FieldValue::Integer(i as i64)];
+        layer.push(terrio::Feature { fid: i + 1, geometry: Some(terrio::Geometry::LineString(line)), attributes });
+    }
+    let content = |p: &std::path::Path| first(p).features.into_iter().map(|f| (f.geometry, f.attributes)).collect::<Vec<_>>();
+    for command in ["clean", "make-valid", "convert"] {
+        let links = [&[("shp", "shp"), ("shx", "shx"), ("dbf", "dbf")][..], &[("dbf", "dbf")], &[("shp", "dbf")], &[("dbf", "prj")]];
+        for (k, linked) in links.into_iter().enumerate() {
+            let work = d.join(format!("{command}-{k}"));
+            std::fs::create_dir(&work).unwrap();
+            terrio::write_vector(std::slice::from_ref(&layer), work.join("in.shp").to_str().unwrap(), &Default::default()).unwrap();
+            let expected = content(&work.join("in.shp"));
+            assert_eq!(expected.len(), 20_000);
+            for (from, to) in linked {
+                std::fs::hard_link(work.join(format!("in.{from}")), work.join(format!("out.{to}"))).unwrap();
+            }
+            ok(&[command, "in.shp", "out.shp"], &work);
+            assert!(content(&work.join("out.shp")) == expected, "{command}, {linked:?} linked");
+        }
     }
 }
 
@@ -1032,7 +1094,7 @@ fn streamed_singlepart_and_vertices_match_whole_layer_across_chunks() {
         for ext in ["gpkg", "geojson"] {
             let chunked = d.join(format!("{cmd}_chunk1.{ext}"));
             let whole_ext = d.join(format!("{cmd}_whole_cmp.{ext}"));
-            ok(&[cmd, "in.gpkg", whole_ext.file_name().unwrap().to_str().unwrap(), "--overwrite"], d);
+            ok(&[cmd, "in.gpkg", whole_ext.file_name().unwrap().to_str().unwrap(), "--append"], d);
             let opts = terrio::stream::ConvertOptions {
                 chunk_size: 1,
                 translate: terrio::ops::vector_filter::VectorTranslateOptions {

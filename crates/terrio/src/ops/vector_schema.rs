@@ -814,8 +814,8 @@ impl FieldTypeChange {
 /// to the new dataset `dst` a chunk of features at a time. `options` gives the layers to open, the
 /// new name of the layer and how to write it; its other translations do not apply. `false`, with
 /// `dst` left as it was, when the layers have to be read whole: there are several, a format does
-/// not stream ([`crate::stream::can_convert_stream`]), or an integer past 32 bits turns up in a
-/// field that declares 32-bit ones.
+/// not stream ([`crate::stream::can_convert_stream`]), `options.mode` is not to create `dst`, or an
+/// integer past 32 bits turns up in a field that declares 32-bit ones.
 pub fn set_field_type_stream(
     src: &str,
     dst: &str,
@@ -829,7 +829,10 @@ pub fn set_field_type_stream(
     let write = &options.write;
     let Some(driver) = write.driver.or_else(|| VectorDriver::for_extension(dst)) else { return Ok(false) };
     crate::formats::check_allowed(src, Some(crate::formats::Kind::Vector))?;
-    if VectorDriver::for_extension(src) == Some(VectorDriver::OSM) || !stream::can_convert_stream(src, dst, options) {
+    if VectorDriver::for_extension(src) == Some(VectorDriver::OSM)
+        || options.mode != crate::ops::vector_filter::WriteMode::Create
+        || !stream::can_convert_stream(src, dst, options)
+    {
         return Ok(false);
     }
     crate::dataset::ensure_vector_options_apply(write, Some(driver))?;

@@ -160,7 +160,7 @@ fn stream_options(a: &Args) -> terrio::Result<Option<terrio::stream::ConvertOpti
         || a.srcwin.is_some()
         || a.overview.is_some()
         || !a.dataset_options.is_empty()
-        || a.vector.write_mode() != WriteMode::Create
+        || a.vector.write_mode() == WriteMode::Append
         || terrio::tiles::is_archive(&a.input)
     {
         return Ok(None);
@@ -208,7 +208,7 @@ fn stream_options(a: &Args) -> terrio::Result<Option<terrio::stream::ConvertOpti
         Err(_) => return Ok(None),
         Ok(()) => {}
     }
-    let options = terrio::stream::ConvertOptions { open, translate, write, ..Default::default() };
+    let options = terrio::stream::ConvertOptions { open, translate, write, mode: a.vector.write_mode(), ..Default::default() };
     Ok(terrio::stream::can_convert_stream(&a.input, &a.output, &options).then_some(options))
 }
 

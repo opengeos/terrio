@@ -153,13 +153,20 @@ pub(crate) fn parse_header(buf: &[u8]) -> Result<(Layer, FgbHeader)> {
     let columns: Vec<Column> = header.columns().map(|c| c.iter().collect()).unwrap_or_default();
     let mut fields = Vec::with_capacity(columns.len());
     for c in &columns {
-        let mut def = FieldDef::new(c.name(), field_type(c.type_()));
-        if c.width() > 0 {
-            def = def.width(c.width() as usize);
-        } else if matches!(c.type_(), ColumnType::Long | ColumnType::ULong | ColumnType::UInt) {
-            // GDAL's Integer64 fields: the width keeps them 64-bit when written.
-            def = def.width(crate::ops::vector_schema::INTEGER64_WIDTH);
-        }
+        let ft = field_type(c.type_());
+        let mut def = FieldDef::new(c.name(), ft);
+        let width = usize::try_from(c.width()).unwrap_or(0);
+        def.width = match c.type_() {
+            ColumnType::Long | ColumnType::ULong | ColumnType::UInt => {
+                // GDAL's Integer64 fields: a width of at least 10 keeps them 64-bit.
+                if width >= 10 { width } else { crate::ops::vector_schema::INTEGER64_WIDTH }
+            }
+            _ if ft == FieldType::Integer => {
+                // Narrower declared integer types stay 32-bit even with a display width >= 10.
+                if width >= 10 { 0 } else { width }
+            }
+            _ => width,
+        };
         if c.precision() > 0 {
             def = def.precision(c.precision() as usize);
         }
@@ -2439,5 +2446,59 @@ mod tests {
         assert_eq!((header.has_z, header.has_m), (true, true));
         let roundtrip = parse(&bytes).unwrap();
         assert_eq!(roundtrip.features[0].geometry, layer.features[0].geometry);
+    }
+
+    #[test]
+    fn integer_column_widths_follow_declared_storage_type() {
+        use crate::ops::vector_schema::{INTEGER64_WIDTH, OgrFieldType, ogr_type};
+
+        let specs = [
+            ("int_wide", ColumnType::Int, 10, 0, OgrFieldType::Integer),
+            ("int_narrow", ColumnType::Int, 5, 5, OgrFieldType::Integer),
+            ("short_wide", ColumnType::Short, 12, 0, OgrFieldType::Integer),
+            ("long_default", ColumnType::Long, -1, INTEGER64_WIDTH, OgrFieldType::Integer64),
+            ("long_narrow", ColumnType::Long, 5, INTEGER64_WIDTH, OgrFieldType::Integer64),
+            ("long_wide", ColumnType::Long, 12, 12, OgrFieldType::Integer64),
+            ("uint_narrow", ColumnType::UInt, 5, INTEGER64_WIDTH, OgrFieldType::Integer64),
+            ("ulong_default", ColumnType::ULong, -1, INTEGER64_WIDTH, OgrFieldType::Integer64),
+            ("text_wide", ColumnType::String, 25, 25, OgrFieldType::String),
+        ];
+
+        let mut fbb = FlatBufferBuilder::new();
+        let cols: Vec<_> = specs
+            .iter()
+            .map(|&(name, type_, width, _, _)| {
+                let name = Some(fbb.create_string(name));
+                Column::create(&mut fbb, &ColumnArgs { name, type_, width, nullable: true, ..Default::default() })
+            })
+            .collect();
+        let columns = Some(fbb.create_vector(&cols));
+        let header = Header::create(
+            &mut fbb,
+            &HeaderArgs { geometry_type: FgbType::Point, columns, features_count: 1, index_node_size: 0, ..Default::default() },
+        );
+        fbb.finish_size_prefixed(header, None);
+        let mut bytes = MAGIC.to_vec();
+        bytes.extend_from_slice(fbb.finished_data());
+
+        // Single feature with value 1 in `int_wide` (column 0) so small values do not widen it.
+        let mut fbb = FlatBufferBuilder::new();
+        let xy = fbb.create_vector(&[1.0, 2.0]);
+        let geom = FgbGeometry::create(&mut fbb, &GeometryArgs { xy: Some(xy), ..Default::default() });
+        let mut props = Vec::new();
+        props.extend_from_slice(&0u16.to_le_bytes());
+        props.extend_from_slice(&1i32.to_le_bytes());
+        let properties = Some(fbb.create_vector(&props));
+        let feat = FgbFeature::create(&mut fbb, &FeatureArgs { geometry: Some(geom), properties, ..Default::default() });
+        fbb.finish_size_prefixed(feat, None);
+        bytes.extend_from_slice(fbb.finished_data());
+
+        let layer = parse(&bytes).unwrap();
+        for (i, &(name, _, _, expected_width, expected_ogr)) in specs.iter().enumerate() {
+            let def = &layer.schema.fields()[i];
+            assert_eq!(def.name, name);
+            assert_eq!(def.width, expected_width, "{name}");
+            assert_eq!(ogr_type(&layer, i).field_type, expected_ogr, "{name}");
+        }
     }
 }

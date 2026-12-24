@@ -72,6 +72,17 @@ impl VectorOutput {
         self.write_with_geometry_types(layers, false)
     }
 
+    /// How to treat an existing output.
+    pub(crate) fn mode(&self) -> WriteMode {
+        if self.append {
+            WriteMode::Append
+        } else if self.overwrite {
+            WriteMode::Overwrite
+        } else {
+            WriteMode::Create
+        }
+    }
+
     /// Writes the layers; with `preserve`, a GeoPackage declares each layer's own geometry type.
     pub(crate) fn write_with_geometry_types(&self, mut layers: Vec<Layer>, preserve: bool) -> Result<()> {
         if let Some(name) = &self.nln {
@@ -85,19 +96,12 @@ impl VectorOutput {
             .as_deref()
             .map(|f| VectorDriver::from_name(f).ok_or_else(|| Error::InvalidArgument(format!("unknown vector format '{f}'"))))
             .transpose()?;
-        let mode = if self.append {
-            WriteMode::Append
-        } else if self.overwrite {
-            WriteMode::Overwrite
-        } else {
-            WriteMode::Create
-        };
         let preserve_declared_geometry_type = preserve && self.driver()? == Some(VectorDriver::GPKG);
         write_vector_with_mode(
             &layers,
             &self.output,
             &terrio::VectorWriteOptions { driver, preserve_declared_geometry_type, ..Default::default() },
-            mode,
+            self.mode(),
         )
     }
 }
@@ -223,9 +227,7 @@ pub struct CleanArgs {
 }
 
 pub fn clean(a: CleanArgs) -> Result<()> {
-    let options = terrio::ops::topology::CleanOptions { snap_grid: a.snap_grid };
-    let layers = a.input.open()?.iter().map(|l| terrio::ops::topology::clean(l, &options)).collect::<Result<_>>()?;
-    a.output.write(layers)
+    super::vector_geom::run_op(&a.input, &a.output, terrio::ops::vector_geom::GeometryOp::Clean { snap_grid: a.snap_grid })
 }
 
 #[derive(clap::Args)]
