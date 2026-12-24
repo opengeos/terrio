@@ -878,23 +878,48 @@ impl ParquetStream {
         Ok(true)
     }
 
-    /// Keeps the fields' columns as the file stores them, for a GeoParquet writer to write them so.
-    /// The features read from now on have the values of the fields `used` only (indices into the
-    /// layer's fields), the others null. `None`, changing nothing, when Parquet cannot store one of
-    /// the columns or a feature was read.
-    pub(crate) fn store_columns(&mut self, used: &[usize]) -> Option<StoredColumns> {
+    /// Keeps the columns of the fields `written` (indices into the layer's fields, with the names
+    /// they are written under) as the file stores them, for a GeoParquet writer with `options` to
+    /// write them so. With `whole_structs`, for a layer whose fields are all written, a struct is one
+    /// column, as GDAL 3.13.3 writes it; otherwise each member is a column. The features read from
+    /// now on have the values of the fields `used` only, the others null. `None`, changing nothing,
+    /// when Parquet cannot store one of the columns or a feature was read.
+    pub(crate) fn store_columns(
+        &mut self,
+        used: &[usize],
+        written: &[(usize, String)],
+        whole_structs: bool,
+        options: &ParquetOptions,
+    ) -> Option<StoredColumns> {
         if self.fid != 0 {
             return None;
         }
-        let fields = self.columns.iter().map(|c| {
-            let mut field = self.file_schema.fields().get(c.path[0])?;
-            for &member in &c.path[1..] {
-                let DataType::Struct(members) = field.data_type() else { return None };
-                field = members.get(member)?;
+        let covering = options.covering_name();
+        // Two columns of one name make a file that readers cannot use.
+        let taken = |name: &str| {
+            name.is_empty()
+                || name == options.geometry_name
+                || Some(name) == covering.as_deref()
+                || self.file_schema.fields().iter().filter(|f| f.name() == name).count() > 1
+        };
+        let path = |field: &(usize, String)| &self.columns[field.0].path;
+        let mut stored = Vec::new();
+        for fields in written.chunk_by(|a, b| whole_structs && path(a)[0] == path(b)[0]) {
+            let root = self.file_schema.fields().get(path(&fields[0])[0])?;
+            if whole_structs && path(&fields[0]).len() > 1 && !taken(root.name()) {
+                stored.push((path(&fields[0])[..1].to_vec(), root.as_ref().clone().with_nullable(true)));
+                continue;
             }
-            Some(field.clone())
-        });
-        let stored = StoredColumns::new(fields.collect::<Option<_>>()?)?;
+            for written in fields {
+                let mut field = root;
+                for &member in &path(written)[1..] {
+                    let DataType::Struct(members) = field.data_type() else { return None };
+                    field = members.get(member)?;
+                }
+                stored.push((path(written).clone(), field.as_ref().clone().with_name(&written.1).with_nullable(true)));
+            }
+        }
+        let stored = StoredColumns::new(stored)?;
         self.stored = Some((stored.clone(), (0..self.columns.len()).map(|i| used.contains(&i)).collect()));
         Some(stored)
     }
@@ -1008,15 +1033,12 @@ impl ParquetStream {
         // the position in the batch of a top-level column of the file
         let at = |root: usize| self.roots.as_ref().map_or(root, |r| r.binary_search(&root).unwrap_or_default());
         let geoms = self.geom_index.map(|i| batch.column(at(i)).clone());
-        let arrays: Vec<NestedArray> = self
-            .columns
-            .iter()
-            .map(|c| {
-                let mut path = c.path.clone();
-                path[0] = at(path[0]);
-                nested(&batch, &path)
-            })
-            .collect();
+        let array = |path: &[usize]| {
+            let mut path = path.to_vec();
+            path[0] = at(path[0]);
+            nested(&batch, &path)
+        };
+        let arrays: Vec<NestedArray> = self.columns.iter().map(|c| array(&c.path)).collect();
         let (columns, encoding, fids, first) = (&self.columns, self.encoding.as_str(), &self.fids, self.fid);
         let rect = self.geometry_rect.filter(|_| self.geom_index.is_some());
         let drop_geometry = self.drop_geometry;
@@ -1060,7 +1082,8 @@ impl ParquetStream {
             Some(Feature { fid: id, geometry, attributes })
         });
         if let Some((stored, _)) = &self.stored {
-            self.stored_bytes = stored.push(&features, &arrays)?;
+            let kept: Vec<NestedArray> = stored.paths().map(array).collect();
+            self.stored_bytes = stored.push(&features, &kept)?;
         }
         self.fid += batch.num_rows() as u64;
         Ok(Some(features.into_iter().flatten().collect()))
@@ -1989,7 +2012,7 @@ impl ParquetEncoder {
         let bbox_fields: Fields = ["xmin", "ymin", "xmax", "ymax"].iter().map(|n| Field::new(*n, DataType::Float32, false)).collect();
         let stored = profile.stored.clone();
         let mut schema_fields: Vec<Field> = match &stored {
-            Some(stored) => fields.iter().enumerate().map(|(i, f)| stored.field(i, &f.name)).collect(),
+            Some(stored) => stored.fields().cloned().collect(),
             None => fields.iter().zip(&kinds).map(|(f, k)| Field::new(&f.name, k.data_type(), true)).collect(),
         };
         schema_fields.push(Field::new("geometry", DataType::Binary, true));

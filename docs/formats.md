@@ -1893,11 +1893,13 @@ geometry-column options to distinguish it from coordinate-like attributes.
   that change the geometries one by one, such as `simplify`) keeps the Arrow type and the values
   of each attribute column, as GDAL does: lists (such as embeddings, `fixed_size_list<float>[768]`)
   and maps, `Float32` and small integers, decimals, dictionaries, and timestamps with their unit
-  and time zone. The members of struct columns are still fields of their own (`names.primary`),
-  each with its type; GDAL keeps the struct. The columns are written from the features instead,
-  with the types terrio's vector model has (a list is JSON text, a `Float32` a `Float64`), with a
-  range of features, with `--sql` or `SORT_BY_BBOX=YES`, by the operations that split features or
-  add fields (`singlepart`, `vertices`, `is-valid`), by the commands that combine or cut features
+  and time zone. A struct column (`names` of Overture Maps, say) stays one column. Its members are
+  columns of their own (`names.primary`), each with its type, where `--select` names them, and
+  when the struct has the name of the geometry or covering column
+  written. The columns are written from the features instead, with the types terrio's vector model
+  has (a list is JSON text, a `Float32` a `Float64`, a struct a column per member), with a range of
+  features, with `--sql` or `SORT_BY_BBOX=YES`, by the operations that split features or add fields
+  (`singlepart`, `vertices`, `is-valid`), by the commands that combine or cut features
   (`vector-clip`, `dissolve`, `concat`), where the layer is not [converted as a
   stream](cli.md#convert), and for a file with an Arrow `Date64` column.
   `GEOMETRY_ENCODING=GEOARROW` (also `GEOARROW_STRUCT`) writes the geometries in GeoArrow's

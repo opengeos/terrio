@@ -333,11 +333,12 @@ impl Translator {
         &self.schema
     }
 
-    /// The input's field that gives each of the output's, in order. Not for the operations that add
-    /// fields (see [`VectorTranslateOptions::keeps_rows`]).
+    /// The input's field that gives each of the output's, in order, and the output's name. Not for
+    /// the operations that add fields (see [`VectorTranslateOptions::keeps_rows`]).
     #[cfg(feature = "parquet")]
-    pub(crate) fn source_fields(&self) -> Vec<usize> {
-        self.mapping.clone().unwrap_or_else(|| (0..self.schema.schema.len()).collect())
+    pub(crate) fn source_fields(&self) -> Vec<(usize, String)> {
+        let fields = self.schema.schema.fields().iter().enumerate();
+        fields.map(|(i, f)| (self.mapping.as_ref().map_or(i, |m| m[i]), f.name.clone())).collect()
     }
 
     /// Whether the limit has been reached: no further feature will be kept.
