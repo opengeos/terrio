@@ -502,7 +502,7 @@ pub enum PartitionWriteMode {
 /// numbered after the existing ones; GDAL also fills the last existing part while it has
 /// room). The input layers are materialized: callers must ensure source files are not
 /// inside an overwrite target; path-based callers can use [`check_input_directory`]. The parts are
-/// sorted in a temporary file beyond 16 MiB.
+/// sorted in a temporary file beyond 4 MiB for one part or 16 MiB in all.
 #[cfg(fs)]
 pub fn partition_to_dir(
     layers: &[Layer],
@@ -522,12 +522,12 @@ pub fn partition_to_dir(
 }
 
 /// [`partition_to_dir`] of the layers of the dataset `src` that `open` selects, read a chunk of
-/// features at a time and set aside in a temporary file ([`crate::config`] tells where) beyond 16
-/// MiB. The input is read to its end before `dir` is changed, and `Overwrite` refuses a `dir` that
-/// contains `src`. When `options.driver` is `None`, the output format is inferred from `src` if
-/// that format can write and stream. `None`, with nothing written, when the formats do not stream
-/// (see [`crate::stream::can_convert_stream`]) or when an inferred format differs from the dataset
-/// actually opened.
+/// features at a time and set aside in a temporary file ([`crate::config`] tells where) beyond
+/// 4 MiB for one part or 16 MiB in all. The input is read to its end before `dir` is changed, and
+/// `Overwrite` refuses a `dir` that contains `src`. When `options.driver` is `None`, the output
+/// format is inferred from `src` if that format can write and stream. `None`, with nothing
+/// written, when the formats do not stream (see [`crate::stream::can_convert_stream`]) or when an
+/// inferred format differs from the dataset actually opened.
 #[cfg(fs)]
 pub fn partition_file_to_dir(
     src: &str,
@@ -787,6 +787,7 @@ fn append_target(path: &std::path::Path, seen: &mut std::collections::HashMap<St
     let width = end + 1 - start;
     let number: usize = stem[start..=end].trim().parse().unwrap_or(1);
     let key = format!("{}|{prefix}|{suffix}", dir.display());
+    let (prefix_lo, suffix_lo) = (prefix.to_lowercase(), suffix.to_lowercase());
     let base = *seen.entry(key).or_insert_with(|| {
         std::fs::read_dir(dir)
             .map(|entries| {
@@ -794,8 +795,8 @@ fn append_target(path: &std::path::Path, seen: &mut std::collections::HashMap<St
                     .flatten()
                     .filter_map(|e| {
                         let n = e.file_name().to_string_lossy().into_owned();
-                        let s = n.rsplit_once('.').map_or(n.as_str(), |(s, _)| s).to_string();
-                        s.strip_prefix(prefix).and_then(|r| r.strip_suffix(suffix)).and_then(|mid| mid.trim().parse::<usize>().ok())
+                        let s = n.rsplit_once('.').map_or(n.as_str(), |(s, _)| s).to_lowercase();
+                        s.strip_prefix(&prefix_lo).and_then(|r| r.strip_suffix(&suffix_lo)).and_then(|mid| mid.trim().parse::<usize>().ok())
                     })
                     .max()
                     .unwrap_or(0)
@@ -1184,7 +1185,6 @@ mod tests {
     #[test]
     fn append_mode_handles_case_colliding_groups() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("parts");
         let mut l = Layer::new("states").with_epsg(4326);
         l.add_field(FieldDef::new("state", FieldType::Text));
         for (i, s) in ["TN", "tn"].iter().enumerate() {
@@ -1194,13 +1194,21 @@ mod tests {
                 attributes: vec![FieldValue::Text((*s).into())],
             });
         }
-        let o = PartitionOptions { fields: vec!["state".into()], feature_limit: Some(1), ..Default::default() };
         let write = crate::VectorWriteOptions { driver: Some(VectorDriver::GeoJSON), ..Default::default() };
-        let written = partition_to_dir(&[l], root.to_str().unwrap(), &o, &write, PartitionWriteMode::Append).unwrap();
-        assert_eq!(written.len(), 2);
-        for p in &written {
-            let layers = crate::open_vector(p, &Default::default()).unwrap().into_resolved_layers();
-            assert_eq!(layers[0].len(), 1, "{p}");
+        for (name, scheme) in [("hive", PartitionScheme::Hive), ("flat", PartitionScheme::Flat)] {
+            let root = tmp.path().join(name);
+            let o = PartitionOptions { fields: vec!["state".into()], scheme, feature_limit: Some(1), ..Default::default() };
+            let written =
+                partition_to_dir(std::slice::from_ref(&l), root.to_str().unwrap(), &o, &write, PartitionWriteMode::Append).unwrap();
+            assert_eq!(written.len(), 2, "{name}");
+            if scheme == PartitionScheme::Flat {
+                assert!(written[0].ends_with("states_TN_0000000001.json"), "{written:?}");
+                assert!(written[1].ends_with("states_tn_0000000002.json"), "{written:?}");
+            }
+            for p in &written {
+                let layers = crate::open_vector(p, &Default::default()).unwrap().into_resolved_layers();
+                assert_eq!(layers[0].len(), 1, "{name}: {p}");
+            }
         }
     }
 

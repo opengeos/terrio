@@ -3239,8 +3239,8 @@ dot-only names are escaped. The Rust `partition_to_dir` API receives materialize
 so callers must keep any source files outside an overwrite target; path-based CLI/Python
 calls check that relation. The command sorts the features by part
 as it reads them, for the formats `convert` streams, and sets them aside in a temporary file (in
-`TERRIO_TMPDIR`, else the system's temporary directory) beyond 16 MiB; the output is only changed
-once the input is read. Other inputs are held in memory.
+`TERRIO_TMPDIR`, else the system's temporary directory) beyond 4 MiB for one part or 16 MiB in
+all; the output is only changed once the input is read. Other inputs are read into memory first.
 
 ### set-field-type
 

@@ -63,7 +63,9 @@ impl Held {
             None => self.file.insert(Mutex::new(spill()?)),
         };
         let buffer = std::mem::take(&mut part.buffer);
-        file.get_mut().unwrap_or_else(PoisonError::into_inner).write_all(&buffer)?;
+        let file = file.get_mut().unwrap_or_else(PoisonError::into_inner);
+        file.seek(SeekFrom::Start(self.end))?;
+        file.write_all(&buffer)?;
         part.pieces.push((self.end, buffer.len()));
         self.end += buffer.len() as u64;
         self.bytes -= buffer.len();
