@@ -224,24 +224,24 @@ test_that("remote HTTP range reads, cache/options, and RDS rehydration work acro
     res
   }
 
-  expect_equal(tr_read(expect_partial_cog_fetch(function(r_op) tr_clip(r_op, small_ext))), tr_read(tr_clip(r_src, small_ext)))
-  expect_equal(tr_read(expect_partial_cog_fetch(function(r_op) tr_clip(r_op, small_poly))), tr_read(tr_clip(r_src, small_poly)))
+  expect_equal(expect_partial_cog_fetch(function(r_op) tr_read(tr_clip(r_op, small_ext))), tr_read(tr_clip(r_src, small_ext)))
+  expect_equal(expect_partial_cog_fetch(function(r_op) tr_read(tr_clip(r_op, small_poly))), tr_read(tr_clip(r_src, small_poly)))
   expect_equal(
-    tr_read(expect_partial_cog_fetch(function(r_op) tr_clip(r_op, small_poly, mask = TRUE))),
+    expect_partial_cog_fetch(function(r_op) tr_read(tr_clip(r_op, small_poly, mask = TRUE))),
     tr_read(tr_clip(r_src, small_poly, mask = TRUE))
   )
   expect_equal(
-    tr_read(expect_partial_cog_fetch(function(r_op) tr_warp(r_op, ext = small_ext, res = 1))),
+    expect_partial_cog_fetch(function(r_op) tr_read(tr_warp(r_op, ext = small_ext, res = 1))),
     tr_read(tr_warp(r_src, ext = small_ext, res = 1))
   )
   warp_dst <- tempfile(fileext = ".tif")
   on.exit(unlink(warp_dst), add = TRUE)
   expect_equal(
-    tr_read(expect_partial_cog_fetch(function(r_op) tr_warp(r_op, ext = small_ext, res = 1, dst = warp_dst))),
+    expect_partial_cog_fetch(function(r_op) tr_read(tr_warp(r_op, ext = small_ext, res = 1, dst = warp_dst))),
     tr_read(tr_warp(r_src, ext = small_ext, res = 1))
   )
   expect_equal(
-    tr_read(expect_partial_cog_fetch(function(r_op) tr_warp(r_op, "EPSG:4326", ext = small_ext, ext_crs = "EPSG:3857"))),
+    expect_partial_cog_fetch(function(r_op) tr_read(tr_warp(r_op, "EPSG:4326", ext = small_ext, ext_crs = "EPSG:3857"))),
     tr_read(tr_warp(r_src, "EPSG:4326", ext = small_ext, ext_crs = "EPSG:3857"))
   )
   expect_equal(
@@ -252,7 +252,7 @@ test_that("remote HTTP range reads, cache/options, and RDS rehydration work acro
     expect_partial_cog_fetch(function(r_op) tr_sample(r_op, small_pts, position_crs = "dataset")),
     tr_sample(r_src, small_pts, position_crs = "dataset")
   )
-  expect_equal(tr_read(expect_partial_cog_fetch(function(r_op) r_op[1:16, 1:16])), tr_read(r_src[1:16, 1:16]))
+  expect_equal(expect_partial_cog_fetch(function(r_op) tr_read(r_op[1:16, 1:16])), tr_read(r_src[1:16, 1:16]))
 
   # FlatGeobuf & GeoParquet remote spatial filter + tr_list_layers
   fgb_url <- paste0(base_url, "/pts.fgb")

@@ -122,7 +122,7 @@ mod remote_tests {
         };
         terrio::write_raster_dataset(&RasterDataset::new(r, false), tif.to_str().unwrap(), &options).unwrap();
 
-        // Patch BitsPerSample (tag 258) from 16 to 24 (with SampleFormat=2), which LazyRaster::open_tiff rejects.
+        // Patch BitsPerSample (tag 258) on the I16 (SampleFormat=2) TIFF from 16 to 24, which LazyRaster::open_tiff rejects.
         let mut bytes = std::fs::read(&tif).unwrap();
         let ifd_off = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
         let count = u16::from_le_bytes(bytes[ifd_off..ifd_off + 2].try_into().unwrap()) as usize;
@@ -210,5 +210,30 @@ mod remote_tests {
         let sozip_url = format!("/vsizip/{{{base}/sozip.zip}}/img.tif");
         assert_eq!(terrio::ops::rpc::read_rpc(&stored_url).unwrap().as_ref(), Some(&want));
         assert_eq!(terrio::ops::rpc::read_rpc(&sozip_url).unwrap().as_ref(), Some(&want));
+    }
+
+    #[test]
+    fn remote_read_gcps_and_rpc_refuse_misnamed_non_tiff_after_first_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        png.resize(256 * 1024, 0);
+        let file_len = png.len() as u64;
+        std::fs::write(dir.path().join("misnamed.tif"), &png).unwrap();
+        std::fs::write(dir.path().join("image.png"), &png).unwrap();
+
+        let (base, _requests, sent) = serve::serve(dir.path().to_path_buf());
+
+        sent.store(0, Ordering::SeqCst);
+        assert!(matches!(terrio::read_gcps(&format!("{base}/misnamed.tif")), Err(terrio::Error::Unsupported(_))));
+        assert!(sent.load(Ordering::SeqCst) <= 32 * 1024);
+
+        sent.store(0, Ordering::SeqCst);
+        assert!(matches!(terrio::ops::rpc::read_rpc(&format!("{base}/misnamed.tif")), Err(terrio::Error::Unsupported(_))));
+        assert!(sent.load(Ordering::SeqCst) <= 32 * 1024);
+
+        sent.store(0, Ordering::SeqCst);
+        assert!(terrio::read_gcps(&format!("{base}/image.png")).unwrap().is_empty());
+        assert!(terrio::ops::rpc::read_rpc(&format!("{base}/image.png")).unwrap().is_none());
+        assert!(sent.load(Ordering::SeqCst) < file_len);
     }
 }

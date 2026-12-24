@@ -270,6 +270,7 @@ pub(crate) fn read_remote_geo_tags(path: &str) -> crate::Result<Option<RemoteGeo
     impl<T: Read + Seek> ReadSeek for T {}
 
     let loc = crate::vfs::Location::parse(path);
+    let check_head_for_url = matches!(loc, crate::vfs::Location::Url(_) | crate::vfs::Location::S3 { .. });
     let (mut reader, in_zip): (Box<dyn ReadSeek>, bool) = match &loc {
         crate::vfs::Location::Url(_) | crate::vfs::Location::S3 { .. } => {
             let remote = loc.remote().ok_or_else(|| crate::Error::InvalidArgument(format!("'{path}' is not remote")))?;
@@ -298,13 +299,19 @@ pub(crate) fn read_remote_geo_tags(path: &str) -> crate::Result<Option<RemoteGeo
         }
         _ => return Ok(None),
     };
-    let mut head = [0u8; 4];
+    let want = if check_head_for_url { crate::http::FIRST_READ as usize } else { 4 };
+    let mut head = vec![0u8; want];
     let mut n = 0;
     while n < head.len() {
         match reader.read(&mut head[n..])? {
             0 => break,
             k => n += k,
         }
+    }
+    if check_head_for_url {
+        let len = reader.seek(SeekFrom::End(0))?;
+        let name = crate::vfs::download_file_name(&loc.file_name());
+        crate::formats::check_remote_head(&name, &loc.shown(), &head[..n], len)?;
     }
     if crate::formats::sniff(&head[..n]) == Some("GTIFF") {
         crate::formats::check_driver_allowed("GTiff", path, crate::formats::Kind::Raster)?;
