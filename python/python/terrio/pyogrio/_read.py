@@ -24,14 +24,12 @@ to GDAL's `/vsimem/`.
 from __future__ import annotations
 
 import datetime as _dt
-import json
 import os
 import re
 import tempfile
 import warnings
 import zipfile
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 
@@ -400,99 +398,15 @@ def _time(text: str):
     return _dt.time(int(h), int(mi), whole, ms * 1000)
 
 
-def _list_kind(value) -> tuple[str, str]:
-    """GDAL's `GeoJSONPropertyToFieldType` of an array value: `(type, subtype)`."""
-    json_ = ("OFTString", "OFSTJSON")
-    if not isinstance(value, list) or not value:
-        return json_
-    t, sub = "OFTIntegerList", "OFSTNone"
-    for i, x in enumerate(value):
-        if isinstance(x, bool):
-            if i == 0 or (t == "OFTIntegerList" and sub == "OFSTBoolean"):
-                sub = "OFSTBoolean"
-            else:
-                return json_
-        elif isinstance(x, str):
-            if i == 0 or t == "OFTStringList":
-                t = "OFTStringList"
-            else:
-                return json_
-        elif isinstance(x, float):
-            if sub == "OFSTNone" and (
-                i == 0 or t in ("OFTRealList", "OFTIntegerList", "OFTInteger64List")
-            ):
-                t = "OFTRealList"
-            else:
-                return json_
-        elif isinstance(x, int):
-            if sub == "OFSTNone" and t == "OFTIntegerList":
-                if not _INT32[0] <= x <= _INT32[1]:
-                    t = "OFTInteger64List"
-            elif sub == "OFSTNone" and t in ("OFTInteger64List", "OFTRealList"):
-                pass
-            else:
-                return json_
-        else:
-            return json_
-    return t, sub
-
-
-def _merge_list_kinds(cur: tuple[str, str], new: tuple[str, str], empty: bool) -> tuple[str, str]:
-    """GDAL's `OGRGeoJSONReaderAddOrUpdateField` for list fields."""
-    t, _ = cur
-    nt, _ = new
-    json_ = ("OFTString", "OFSTJSON")
-    if t == "OFTString":
-        return cur
-    if nt == "OFTString":
-        return cur if empty else json_
-    if t == "OFTIntegerList":
-        return new if nt in ("OFTInteger64List", "OFTRealList", "OFTStringList") else cur
-    if t == "OFTInteger64List":
-        return new if nt in ("OFTRealList", "OFTStringList") else cur
-    if t == "OFTRealList":
-        return new if nt == "OFTStringList" else cur
-    return cur
-
-
-_LIST_DTYPES = {"OFTIntegerList": np.int32, "OFTInteger64List": np.int64, "OFTRealList": np.float64}
-
-
-def _json_field(values: list):
-    """A GeoJSON field of JSON text, typed as GDAL types it.
-
-    List types when its arrays make one, else a string field of the JSON subtype.
-    """
-    parsed: list[Any] = []
-    kind = None
-    for v in values:
-        if v is None:
-            parsed.append(None)
-            continue
-        try:
-            p = json.loads(v)
-        except ValueError:
-            p = v
-        parsed.append(p)
-        new = _list_kind(p)
-        empty = isinstance(p, list) and not p
-        kind = new if kind is None else _merge_list_kinds(kind, new, empty)
-    if kind is None or kind[0] == "OFTString":
-        return "OFTString", "OFSTJSON", "object", np.array(values, dtype=object)
-    out = np.empty(len(values), dtype=object)
-    for i, p in enumerate(parsed):
-        if p is None:
-            out[i] = None
-        elif kind[0] == "OFTStringList":
-            out[i] = np.array([str(x) for x in p])
-        else:
-            out[i] = np.array(p, dtype=_LIST_DTYPES[kind[0]])
-    dtype = {
-        "OFTIntegerList": "list(int32)",
-        "OFTInteger64List": "list(int64)",
-        "OFTRealList": "list(float64)",
-    }.get(kind[0], "list(str)")
-    return kind[0], kind[1], dtype, out
+# The fields that hold lists, by the type `_terrio.pyogrio_read` names: OGR type, subtype, dtype.
+_LISTS = {
+    "IntegerList": ("OFTIntegerList", "OFSTNone", "list(int32)"),
+    "BooleanList": ("OFTIntegerList", "OFSTBoolean", "list(int32)"),
+    "Integer64List": ("OFTInteger64List", "OFSTNone", "list(int64)"),
+    "RealList": ("OFTRealList", "OFSTNone", "list(float64)"),
+    "Float32List": ("OFTRealList", "OFSTFloat32", "list(float32)"),
+    "StringList": ("OFTStringList", "OFSTNone", "list(str)"),
+}
 
 
 def _numbers(values: list, dtype) -> np.ndarray:
@@ -531,7 +445,13 @@ def _field(name: str, ftype: str, width: int, driver: str, values: list):
         out = np.array([None if v is None else _iso_datetime(v) for v in values], dtype=object)
         return "OFTDateTime", "OFSTNone", "datetime64[ms]", out
     if ftype == "Json":
-        return _json_field(values)
+        return "OFTString", "OFSTJSON", "object", np.array(values, dtype=object)
+    if ftype in _LISTS:
+        if ftype == "StringList":
+            values = [None if v is None else np.array(v, dtype=str) for v in values]
+        lists = np.empty(len(values), dtype=object)
+        lists[:] = values
+        return (*_LISTS[ftype], lists)
     if ftype == "Blob":
         return "OFTBinary", "OFSTNone", "object", np.array(values, dtype=object)
     if (
