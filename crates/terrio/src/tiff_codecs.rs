@@ -209,10 +209,15 @@ fn decompress(compression: u16, raw: Vec<u8>, limit: usize) -> TiffResult<Vec<u8
         other => return Err(invalid(format!("TIFF compression {other} with packed samples is not supported"))),
     }
     if out.len() < limit {
-        return Err(invalid(format!("TIFF chunk decompressed to {} bytes, {limit} expected", out.len())));
+        return Err(short_chunk(out.len(), limit));
     }
     out.truncate(limit);
     Ok(out)
+}
+
+/// The error of a chunk that ends before its samples do.
+fn short_chunk(bytes: usize, expected: usize) -> TiffError {
+    invalid(format!("TIFF chunk decompressed to {bytes} bytes, {expected} expected"))
 }
 
 /// The first `limit` bytes of a TIFF LZW stream (codes of 9 to 12 bits, most significant bit
@@ -686,6 +691,8 @@ impl ChunkCodec {
             return Err(invalid(format!("TIFF chunk {idx}: {} bytes, {count} expected", raw.len())));
         }
         let bytes = match self.codec {
+            // Samples of several bytes are decoded in place; those of one are the bytes decoded.
+            Codec::Zstd if self.sample.size() > 1 => return self.zstd(&raw, w, h, dw, dh),
             Codec::Lzma | Codec::Lzw | Codec::Zstd | Codec::Chunky(_) | Codec::Complex(_) | Codec::WhiteIsZero(_) => {
                 self.lossless(raw, w, h)?
             }
@@ -741,17 +748,7 @@ impl ChunkCodec {
     /// reference build here, refuses it), and a stream going on past the samples is accepted, its
     /// Adler-32 unchecked, as libtiff's zlib decoder stops once the samples are out.
     fn deflate(&self, raw: &[u8], w: usize, h: usize, dw: usize, dh: usize) -> TiffResult<DecodingResult> {
-        let what = "a TIFF chunk";
-        let len = fallible::len(&[w, h, self.spp], what)?;
-        macro_rules! zeros {
-            ($($s:ident: $z:expr),*) => {
-                match self.sample {
-                    $(Sample::$s => DecodingResult::$s(fallible::filled_now(len, $z, what)?),)*
-                    Sample::F16 => unreachable!("Float16 is left to the `tiff` crate"),
-                }
-            };
-        }
-        let mut res = zeros!(U8: 0, I8: 0, U16: 0, I16: 0, U32: 0, I32: 0, U64: 0, I64: 0, F32: 0.0, F64: 0.0);
+        let mut res = self.samples(w, h)?;
         // fdeflate: 15% faster than zlib-rs on Sentinel-2 tiles (1024 x 1024 uint16), pure Rust.
         // Read on after the output is full, so an Adler-32 right after the samples is checked; a
         // stream cut in its trailer then reads no more and is accepted, as libtiff's zlib decoder
@@ -772,11 +769,66 @@ impl ChunkCodec {
                 return Err(invalid(format!("Deflate: chunk of {written} bytes, {} expected", out.len())));
             }
         }
+        self.unpredict_samples(&mut res, w)?;
+        if (dw, dh) == (w, h) {
+            return Ok(res);
+        }
+        self.result(res.as_buffer(0).as_bytes(), w, dw, dh)
+    }
+
+    /// Decodes a Zstandard chunk of `h` rows of `w` pixels straight into the result, as
+    /// [`Self::lossless`] does into bytes, its predictor undone; a chunk with padding (an edge tile)
+    /// is then cut to its `dw` x `dh` image data.
+    fn zstd(&self, raw: &[u8], w: usize, h: usize, dw: usize, dh: usize) -> TiffResult<DecodingResult> {
+        let mut res = self.samples(w, h)?;
+        {
+            let mut buf = res.as_buffer(0);
+            let out = buf.as_bytes_mut();
+            let written = crate::zstandard::frames_into(raw, out)?;
+            if written < out.len() {
+                return Err(short_chunk(written, out.len()));
+            }
+            self.native_endian(out);
+        }
+        self.unpredict_samples(&mut res, w)?;
+        if (dw, dh) == (w, h) {
+            return Ok(res);
+        }
+        self.result(res.as_buffer(0).as_bytes(), w, dw, dh)
+    }
+
+    /// A buffer of `h` rows of `w` pixels of samples, zeros.
+    fn samples(&self, w: usize, h: usize) -> TiffResult<DecodingResult> {
+        let what = "a TIFF chunk";
+        let len = fallible::len(&[w, h, self.spp], what)?;
+        macro_rules! zeros {
+            ($($s:ident: $z:expr),*) => {
+                match self.sample {
+                    $(Sample::$s => DecodingResult::$s(fallible::filled_now(len, $z, what)?),)*
+                }
+            };
+        }
+        Ok(zeros!(U8: 0, I8: 0, U16: 0, I16: 0, U32: 0, I32: 0, U64: 0, I64: 0, F16: half::f16::ZERO, F32: 0.0, F64: 0.0))
+    }
+
+    /// Puts decoded bytes in native-endian order. The floating-point predictor's byte planes give
+    /// native-endian samples whatever the file's byte order, as libtiff's.
+    fn native_endian(&self, bytes: &mut [u8]) {
+        let size = self.sample.size();
+        if self.big_endian && size > 1 && self.predictor != 3 {
+            for v in bytes.chunks_exact_mut(size) {
+                v.reverse();
+            }
+        }
+    }
+
+    /// Undoes a predictor on rows of `w` pixels of native-endian samples.
+    fn unpredict_samples(&self, res: &mut DecodingResult, w: usize) -> TiffResult<()> {
         if self.predictor == 2 && w > 0 {
             let (row, spp) = (w * self.spp, self.spp);
             macro_rules! acc {
                 ($($s:ident),*) => {
-                    match &mut res {
+                    match res {
                         $(DecodingResult::$s(v) => {
                             for r in v.chunks_exact_mut(row) {
                                 if spp == 1 {
@@ -793,7 +845,8 @@ impl ChunkCodec {
                                 }
                             }
                         })*
-                        _ => unreachable!("predictor 2 is read here for integer samples only"),
+                        // The bits of floating-point samples, as integers.
+                        _ => self.unpredict(res.as_buffer(0).as_bytes_mut(), w)?,
                     }
                 };
             }
@@ -801,10 +854,7 @@ impl ChunkCodec {
         } else if self.predictor == 3 {
             self.unpredict(res.as_buffer(0).as_bytes_mut(), w)?;
         }
-        if (dw, dh) == (w, h) {
-            return Ok(res);
-        }
-        self.result(res.as_buffer(0).as_bytes(), w, dw, dh)
+        Ok(())
     }
 
     /// The bytes of `h` rows of `w` pixels of decoded samples.
@@ -841,13 +891,7 @@ impl ChunkCodec {
             decompress(compression, raw, n)?
         };
         out.resize(n, 0);
-        // The floating-point predictor's byte planes give native-endian samples whatever the
-        // file's byte order, as libtiff's.
-        if self.big_endian && size > 1 && self.predictor != 3 {
-            for v in out.chunks_exact_mut(size) {
-                v.reverse();
-            }
-        }
+        self.native_endian(&mut out);
         self.unpredict(&mut out, w)?;
         Ok(out)
     }
