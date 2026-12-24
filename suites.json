@@ -170,6 +170,276 @@
        149.2
       ]
      }
+    },
+    {
+     "sha": "8748c988c0eb22a56ce9ca25d668ad7a4149a31f",
+     "date": "2026-12-23",
+     "subject": "perf(calc): read, compute and write by strips (#2258)",
+     "columns": [
+      "peak_small_MiB",
+      "peak_large_MiB"
+     ],
+     "rows": {
+      "warp": [
+       16.4,
+       187.8
+      ],
+      "zarr": [
+       4.8,
+       70.4
+      ],
+      "calc": [
+       9.1,
+       103.2
+      ],
+      "polygonize": [
+       7.7,
+       122.3
+      ],
+      "geojson_to_fgb": [
+       4.4,
+       40.2
+      ],
+      "zarr_to_cog": [
+       15.4,
+       149.2
+      ]
+     }
+    },
+    {
+     "sha": "250ac78f7fd91d9e5b55931d8f0b06ba0d33d62d",
+     "date": "2026-12-23",
+     "subject": "perf(contour): write lines as they are finished (#2270)",
+     "columns": [
+      "peak_small_MiB",
+      "peak_large_MiB"
+     ],
+     "rows": {
+      "warp": [
+       16.4,
+       187.8
+      ],
+      "zarr": [
+       4.8,
+       70.4
+      ],
+      "calc": [
+       9.1,
+       103.2
+      ],
+      "contour": [
+       9.5,
+       61.3
+      ],
+      "polygonize": [
+       7.7,
+       122.3
+      ],
+      "geojson_to_fgb": [
+       4.4,
+       40.2
+      ],
+      "zarr_to_cog": [
+       15.4,
+       149.2
+      ]
+     }
+    },
+    {
+     "sha": "652bec72104cdf836c7e4c9ee8ee5aafe5ba3f44",
+     "date": "2026-12-23",
+     "subject": "perf(concat): merge files a chunk of features at a time (#2283)",
+     "columns": [
+      "peak_small_MiB",
+      "peak_large_MiB"
+     ],
+     "rows": {
+      "warp": [
+       16.4,
+       187.8
+      ],
+      "zarr": [
+       4.8,
+       70.4
+      ],
+      "calc": [
+       9.1,
+       103.2
+      ],
+      "contour": [
+       9.5,
+       61.3
+      ],
+      "polygonize": [
+       7.7,
+       122.3
+      ],
+      "geojson_to_fgb": [
+       4.4,
+       40.2
+      ],
+      "concat": [
+       5.3,
+       45.5
+      ],
+      "zarr_to_cog": [
+       15.4,
+       149.2
+      ]
+     }
+    },
+    {
+     "sha": "c17154a54e9acca31c9ef9a1cbb9b9f6e698fcd8",
+     "date": "2026-12-23",
+     "subject": "perf(set-field-type): change a layer a chunk of features at a time (#2289)",
+     "columns": [
+      "peak_small_MiB",
+      "peak_large_MiB"
+     ],
+     "rows": {
+      "warp": [
+       16.4,
+       187.8
+      ],
+      "zarr": [
+       4.8,
+       70.4
+      ],
+      "calc": [
+       9.1,
+       103.2
+      ],
+      "contour": [
+       9.5,
+       61.3
+      ],
+      "polygonize": [
+       7.7,
+       122.3
+      ],
+      "geojson_to_fgb": [
+       4.4,
+       40.2
+      ],
+      "concat": [
+       5.3,
+       45.5
+      ],
+      "set_field_type": [
+       4.6,
+       41.2
+      ],
+      "zarr_to_cog": [
+       15.4,
+       149.2
+      ]
+     }
+    },
+    {
+     "sha": "8141e176061125a8d56cde233d70567301217c01",
+     "date": "2026-12-24",
+     "subject": "perf(partition): sort the features by part in a temporary file (#2290)",
+     "columns": [
+      "peak_small_MiB",
+      "peak_large_MiB"
+     ],
+     "rows": {
+      "warp": [
+       16.4,
+       187.8
+      ],
+      "zarr": [
+       4.8,
+       70.4
+      ],
+      "calc": [
+       9.1,
+       103.2
+      ],
+      "contour": [
+       9.5,
+       61.3
+      ],
+      "polygonize": [
+       7.7,
+       122.3
+      ],
+      "geojson_to_fgb": [
+       4.4,
+       40.2
+      ],
+      "concat": [
+       5.3,
+       45.5
+      ],
+      "set_field_type": [
+       4.6,
+       41.2
+      ],
+      "partition": [
+       3.9,
+       37.3
+      ],
+      "zarr_to_cog": [
+       15.4,
+       149.2
+      ]
+     }
+    },
+    {
+     "sha": "b797b762352468d2571efdc4e9b505f7ac8671cb",
+     "date": "2026-12-24",
+     "subject": "perf(clean): clean a chunk of features at a time (#2296)",
+     "columns": [
+      "peak_small_MiB",
+      "peak_large_MiB"
+     ],
+     "rows": {
+      "warp": [
+       16.4,
+       187.8
+      ],
+      "zarr": [
+       4.8,
+       70.4
+      ],
+      "calc": [
+       9.1,
+       103.2
+      ],
+      "contour": [
+       9.5,
+       61.3
+      ],
+      "polygonize": [
+       7.7,
+       122.3
+      ],
+      "geojson_to_fgb": [
+       4.4,
+       40.2
+      ],
+      "concat": [
+       5.3,
+       45.5
+      ],
+      "set_field_type": [
+       4.6,
+       41.2
+      ],
+      "clean": [
+       5.0,
+       46.5
+      ],
+      "partition": [
+       3.9,
+       37.3
+      ],
+      "zarr_to_cog": [
+       15.4,
+       149.2
+      ]
+     }
     }
    ]
   },
