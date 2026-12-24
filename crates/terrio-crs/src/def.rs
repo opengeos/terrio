@@ -1943,12 +1943,17 @@ impl Def {
 
     /// Whether both CRSs are on the same datum, so that no datum transformation is needed.
     pub fn same_datum(&self, other: &Def) -> bool {
+        self.same_datum_in(other, false)
+    }
+
+    /// Whether both CRSs are on the same datum under `all`'s grid-availability policy.
+    pub(crate) fn same_datum_in(&self, other: &Def, all: bool) -> bool {
         if self.iau_datum.is_some() || other.iau_datum.is_some() {
             return self.iau_datum == other.iau_datum;
         }
         match (self.datum, other.datum) {
             (Some(a), Some(b)) => a == b,
-            _ => self.ops == other.ops,
+            _ => self.ops_in(all) == other.ops_in(all),
         }
     }
 
@@ -1997,9 +2002,10 @@ impl Def {
 
     /// For a CRS PROJ reads as bound to a hub CRS (a WKT 2 `BOUNDCRS`, a `+towgs84` or
     /// `+nadgrids` shift to WGS 84) and that has no geographic CRS of its own: the hub CRS, and the
-    /// shift into it. The hub has no area of its own, as PROJ gives the bound CRS none
-    /// (`getExtent`), so the search from it is for the other CRS's area.
-    pub fn hub(&self) -> Option<(Def, Arc<Op>)> {
+    /// shift into it, under `all`'s grid-availability policy. The hub has no area of its own, as
+    /// PROJ gives the bound CRS none (`getExtent`), so the search from it is for the other CRS's
+    /// area.
+    pub(crate) fn hub_in(&self, all: bool) -> Option<(Def, Arc<Op>)> {
         if self.geog.is_some() {
             return None;
         }
@@ -2008,7 +2014,7 @@ impl Def {
             hub.area = None;
             return Some((hub, shift.clone()));
         }
-        match self.ops.as_slice() {
+        match self.ops_in(all).as_ref() {
             [op] if !op.ballpark && !op.steps.is_empty() => {
                 let mut wgs84 = Def::new(&SpatialRef { epsg: Some(4326), ..Default::default() }).ok()?;
                 wgs84.area = None;
@@ -2023,8 +2029,8 @@ impl Def {
         &self.ops
     }
 
-    /// The definition's operations under `all` (assuming every grid is available when `all` is
-    /// true, or only currently available grids when false).
+    /// The definition's operations under `all`: the grid-inclusive list when `all` is true and
+    /// the definition has one, otherwise the operations as built (filtered to the grids found).
     pub(crate) fn ops_in(&self, all: bool) -> std::borrow::Cow<'_, [Arc<Op>]> {
         if all && let Some(ops) = self.adjustable_all_ops() { std::borrow::Cow::Owned(ops) } else { std::borrow::Cow::Borrowed(&self.ops) }
     }
@@ -3006,6 +3012,37 @@ mod endpoint_height_policy_tests {
         let mut beside = base.clone();
         beside.beside_2d(true);
         assert!(beside.with_all_operations().ops.iter().any(|o| o.name.contains("GDA94 to WGS 84 (G1762) (1)")));
+    }
+
+    #[test]
+    fn same_datum_in_and_hub_in_match_with_all_operations() {
+        crate::grid::without_grids(|| {
+            let epsg = Def::new(&SpatialRef::from_epsg(4938).unwrap()).unwrap().geographic_endpoint();
+            let mut datumless = epsg.clone();
+            datumless.datum = None;
+            datumless.geog = None;
+            datumless.code = None;
+            datumless.all_ops = None;
+
+            assert!(epsg.same_datum(&datumless));
+            assert!(!epsg.same_datum_in(&datumless, true));
+            assert_eq!(epsg.same_datum_in(&datumless, true), epsg.with_all_operations().same_datum(&datumless.with_all_operations()));
+            assert!(route::Route::new(&epsg, &datumless).same_datum());
+            assert!(!route::Route::all(&epsg, &datumless).same_datum());
+
+            let shift = Arc::new(Op::world(datum::helmert_steps(datumless.ell, datumless.ell, &[10.0, 0.0, 0.0])));
+            let grid_op = Arc::new(Op::world(datum::nadgrids_steps("/nonexistent/terrio-grid.tif")));
+            let mut hub_def = Def::new(&SpatialRef::from_epsg(4326).unwrap()).unwrap();
+            hub_def.geog = None;
+            hub_def.bound = None;
+            hub_def.code = None;
+            hub_def.ops = vec![shift.clone()];
+            hub_def.all_ops = Some(vec![grid_op, shift]);
+
+            assert!(hub_def.hub_in(false).is_some());
+            assert!(hub_def.hub_in(true).is_none());
+            assert_eq!(hub_def.hub_in(true).is_some(), hub_def.with_all_operations().hub_in(false).is_some());
+        });
     }
 
     #[test]

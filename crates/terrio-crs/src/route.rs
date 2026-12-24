@@ -508,7 +508,7 @@ impl Route {
             Kind::List(vec![Leg { op: op.clone(), reverse: false }])
         } else if let Some(op) = dst.bound_to(src) {
             Kind::List(vec![Leg { op: op.clone(), reverse: true }])
-        } else if src.same_datum(dst) {
+        } else if src.same_datum_in(dst, ctx.all) {
             Kind::Same
         } else if dst.is_wgs84() {
             searched(nested(src, list(&src_ops, false)))
@@ -1729,7 +1729,7 @@ fn ballpark_op(src: &Def, dst: &Def) -> Op {
     Op { accuracy, chain_accuracy: accuracy, ballpark: true, ..Op::world(Vec::new()) }
 }
 
-/// The route between a CRS bound to a hub CRS (see [`Def::hub`]) and a CRS with its own
+/// The route between a CRS bound to a hub CRS (see [`Def::hub_in`]) and a CRS with its own
 /// transformations, as PROJ makes it (`createOperationsBoundToGeog`): the shift into the hub,
 /// then each of PROJ's transformations from the hub to the other CRS (the reverse the other way),
 /// each of unknown accuracy, sorted again for the other CRS's area; then the shift alone (with
@@ -1741,7 +1741,7 @@ fn ballpark_op(src: &Def, dst: &Def) -> Op {
 /// the search from the hub is not one of a list or chains.
 fn shifted(ctx: &OperationContext) -> Option<Kind> {
     let (src, dst) = (ctx.src, ctx.dst);
-    let (hub, shift, forward) = match (src.hub(), dst.hub()) {
+    let (hub, shift, forward) = match (src.hub_in(ctx.all), dst.hub_in(ctx.all)) {
         (Some((hub, shift)), None) if dst.geog().is_some() => (hub, shift, true),
         (None, Some((hub, shift))) if src.geog().is_some() => (hub, shift, false),
         _ => return None,
@@ -2206,6 +2206,8 @@ mod tests {
         let route_all = Route::all(&gda94_geocentric, &wgs84_3d);
         assert!(route_all.src_ops.iter().any(|o| o.name.contains("GDA94 to WGS 84 (G1762) (1)")));
         crate::grid::without_grids(|| {
+            let gda94_geocentric = Def::new(&SpatialRef::from_epsg(4938).unwrap()).unwrap().geographic_endpoint();
+            let wgs84_3d = Def::new(&SpatialRef::from_epsg(4979).unwrap()).unwrap();
             let route_no_grids = Route::new(&gda94_geocentric, &wgs84_3d);
             let route_all_no_grids = Route::all(&gda94_geocentric, &wgs84_3d);
             assert!(route_no_grids.src_ops.iter().all(|o| epsg::op_usable_in(o, false)));
