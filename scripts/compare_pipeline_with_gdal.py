@@ -42,6 +42,7 @@ def compare_raster(actual, reference, metadata=False):
     assert (ac is None) == (bc is None), "CRS presence"
     if ac is not None:
         assert ac.IsSame(bc), "CRS"
+    assert a.GetMetadataItem("source") == b.GetMetadataItem("source"), "dataset item"
     for band in range(1, a.RasterCount + 1):
         x, y = a.GetRasterBand(band), b.GetRasterBand(band)
         assert x.DataType == y.DataType, "band type"

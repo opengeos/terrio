@@ -387,9 +387,17 @@ fn geometry(ds: &RasterDataset, o: &TranslateOptions) -> Result<Geometry> {
     Ok(Geometry { win, size: (ow, oh), gt, rects })
 }
 
+/// The band and suffix (`SCALE` or `OFFSET`) of an internal packing item
+/// (`TERRIO#BAND_<n>_SCALE`, `TERRIO#BAND_<n>_OFFSET`).
+fn internal_packing_item(key: &str) -> Option<(usize, &str)> {
+    let rest = key.strip_prefix(crate::info::INTERNAL)?.strip_prefix("BAND_")?;
+    let (band, what) = rest.split_once('_')?;
+    matches!(what, "SCALE" | "OFFSET").then_some((band.parse().ok()?, what))
+}
+
 /// The dataset `items` of a source for an output that has its `bands` (from 1): the `BAND_<n>#<key>`
-/// ones, which describe a band, are numbered by the output's bands, and those of other bands left
-/// out.
+/// and internal `TERRIO#BAND_<n>_SCALE`/`OFFSET` items, which describe a band, are numbered by the
+/// output's bands, and those of other bands left out.
 pub(super) fn select_band_items(items: &[(String, String)], bands: &[usize]) -> Vec<(String, String)> {
     let mut outputs = std::collections::HashMap::<usize, Vec<usize>>::new();
     for (i, band) in bands.iter().enumerate() {
@@ -397,11 +405,12 @@ pub(super) fn select_band_items(items: &[(String, String)], bands: &[usize]) -> 
     }
     let mut out = Vec::with_capacity(items.len());
     for (k, v) in items {
-        match super::compare::band_item(k) {
-            Some((band, key)) => {
-                out.extend(outputs.get(&band).into_iter().flatten().map(|n| (format!("BAND_{n}#{key}"), v.clone())));
-            }
-            None => out.push((k.clone(), v.clone())),
+        if let Some((band, key)) = super::compare::band_item(k) {
+            out.extend(outputs.get(&band).into_iter().flatten().map(|n| (format!("BAND_{n}#{key}"), v.clone())));
+        } else if let Some((band, what)) = internal_packing_item(k) {
+            out.extend(outputs.get(&band).into_iter().flatten().map(|n| (format!("{}BAND_{n}_{what}", crate::info::INTERNAL), v.clone())));
+        } else {
+            out.push((k.clone(), v.clone()));
         }
     }
     out
