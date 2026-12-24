@@ -200,7 +200,10 @@ def read_dataframe(
 
     Takes pyogrio's arguments; `bbox` and `mask` keep the features whose geometry intersects
     them, and `where` those an OGR SQL expression matches, before `skip_features` and
-    `max_features` apply. Returns a DataFrame when `read_geometry` is false.
+    `max_features` apply. For GeoParquet, GeoPackage, FlatGeobuf and Shapefile, `bbox` and
+    `mask` read only candidate features via the driver's spatial index or bounding boxes, so
+    numeric field dtypes (such as `int64` vs `float64` when nulls are present) reflect only
+    the features read, as in pyogrio. Returns a DataFrame when `read_geometry` is false.
 
     Shapefile paging counts live features and skips deleted DBF slots. This intentionally
     differs from pyogrio/GDAL fast seeking, which can count physical slots including deletions.

@@ -127,6 +127,8 @@ def test_the_other_columns_are_not_read(path, tmp_path):
                 size = chunk.total_compressed_size
                 data[start : start + size] = b"\xff" * size
     broken.write_bytes(data)
+    geoparquet = tmp_path / "broken.geoparquet"
+    geoparquet.write_bytes(data)
 
     class Handler(http.server.SimpleHTTPRequestHandler):
         def log_message(self, *args):
@@ -138,7 +140,7 @@ def test_the_other_columns_are_not_read(path, tmp_path):
     threading.Thread(target=server.serve_forever, daemon=True).start()
     signed = f"http://127.0.0.1:{server.server_port}/broken.parquet?sig=a%2Fb.c&e=1"
     try:
-        for source in (str(broken), signed):
+        for source in (str(broken), str(geoparquet), signed):
             with pytest.raises(tpg.errors.DataSourceError):
                 tpg.read_dataframe(source)
             read = tpg.read_dataframe(source, columns=["i"], where="names = 1")

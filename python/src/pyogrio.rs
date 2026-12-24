@@ -193,7 +193,15 @@ fn pyogrio_read<'py>(
 /// other columns are neither read (nor fetched, from a URL) nor decoded.
 fn open_parquet_fields(path: &str, options: &VectorOpenOptions, names: &[String], r#where: Option<&str>) -> terrio::Result<VectorDataset> {
     const BATCH: usize = 65536;
-    let Some(reader) = terrio::stream::open_layers(path, options, BATCH)?.into_iter().next() else {
+    let readers = match terrio::stream::open_layers(path, options, BATCH) {
+        Ok(readers) => readers,
+        // A file the native reader refuses goes through `open_vector`, which may hand it to GDAL.
+        #[cfg(feature = "gdal")]
+        Err(_) => return terrio::open_vector(path, options),
+        #[cfg(not(feature = "gdal"))]
+        Err(e) => return Err(e),
+    };
+    let Some(reader) = readers.into_iter().next() else {
         return terrio::open_vector(path, options);
     };
     // A filter that does not parse is refused by the caller, which names the layer.
@@ -203,7 +211,13 @@ fn open_parquet_fields(path: &str, options: &VectorOpenOptions, names: &[String]
     let read: Vec<String> = fields.filter(|n| names.contains(n) || tested.iter().any(|t| t.eq_ignore_ascii_case(n))).collect();
     let reader = reader.select_fields(&read, BATCH)?;
     let lists = reader.list_types().clone();
-    let layer = reader.read_all()?;
+    let layer = match reader.read_all() {
+        Ok(layer) => layer,
+        #[cfg(feature = "gdal")]
+        Err(_) => return terrio::open_vector(path, options),
+        #[cfg(not(feature = "gdal"))]
+        Err(e) => return Err(e),
+    };
     let list_types = [(layer.name.clone(), lists)].into();
     Ok(VectorDataset { list_types, ..VectorDataset::new(vec![layer], VectorDriver::Parquet) })
 }
