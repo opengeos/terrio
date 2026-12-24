@@ -236,6 +236,7 @@ pub fn set_max_bytes(bytes: u64) {
     };
     drop(released);
     drop(evicted);
+    crate::geotiff::drop_spare_tiles();
 }
 
 thread_local! {
@@ -271,6 +272,7 @@ pub fn clear() {
     let released = { cache().clear_evicting(&mut evicted) };
     drop(released);
     drop(evicted);
+    crate::geotiff::drop_spare_tiles();
 }
 
 /// A decoded chunk: its samples as decoded (a half-float chunk is converted when it is placed)
@@ -910,11 +912,20 @@ pub(crate) fn insert_part(handle: u64, ifd: usize, chunk: u32, samples: Decoding
 
 /// Drops the chunks of a reader that is closed.
 pub(crate) fn remove_handle(handle: u64) {
+    drop(take_handle(handle));
+}
+
+/// Takes the chunks of a reader that is closed out of the cache, for the caller to drop.
+pub(crate) fn take_handle(handle: u64) -> Vec<Arc<CachedChunk>> {
     let mut evicted = Vec::new();
-    {
-        cache().remove_handle_evicting(handle, &mut evicted);
-    }
-    drop(evicted);
+    cache().remove_handle_evicting(handle, &mut evicted);
+    evicted
+}
+
+/// The bytes that the cache could still take.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn room() -> u64 {
+    max_bytes().saturating_sub(cache().bytes)
 }
 
 /// How long a reader waits at most for the chunks another reader is decoding ([`wait_decoded`])

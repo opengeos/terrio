@@ -203,8 +203,14 @@ fn frame_header(data: &[u8], is_frame: impl Fn(u8) -> bool) -> Result<(usize, us
 
 /// Decodes a JPEG stream.
 pub(crate) fn decode(data: &[u8], color: Color) -> Result<Image> {
+    decode_into(data, color, |_| None)
+}
+
+/// [`decode`] into the buffer that `spare` has for an image of a number of bytes, if any.
+pub(crate) fn decode_into(data: &[u8], color: Color, spare: impl FnOnce(usize) -> Option<Vec<u8>>) -> Result<Image> {
     let (width, height, comps, color) = decode_frame(data, color)?;
-    output(width, height, &comps, color)
+    let len = width.saturating_mul(height).saturating_mul(comps.len());
+    output(width, height, &comps, color, spare(len).unwrap_or_default())
 }
 
 /// Decodes a JPEG file as libjpeg does by default, into `(width, height, components, samples)`:

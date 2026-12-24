@@ -4742,7 +4742,7 @@ struct TiffRaster {
 
 impl Drop for TiffRaster {
     fn drop(&mut self) {
-        crate::block_cache::remove_handle(self.cache_handle);
+        crate::geotiff::release_tiles(crate::block_cache::take_handle(self.cache_handle));
     }
 }
 

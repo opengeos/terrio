@@ -1823,6 +1823,9 @@ struct DecodeThreadPoolState {
     /// What wakes each parked worker, the last one to park at the end. Tasks go to those: their caches
     /// are warm, and the workers that a wider read left expire.
     idle: Vec<std::sync::Arc<std::sync::Condvar>>,
+    /// The buffers of the tiles of a file just closed, and the parked workers that drop them in time.
+    spares: crate::spare_tiles::SpareTiles,
+    watching: usize,
     fork_gen: u64,
     next_id: u64,
     spawning: usize,
@@ -1855,6 +1858,8 @@ impl DecodeThreadPoolState {
         std::mem::forget(std::mem::take(&mut self.queue));
         std::mem::forget(std::mem::take(&mut self.waiting));
         std::mem::forget(std::mem::take(&mut self.idle));
+        self.spares = crate::spare_tiles::SpareTiles::new();
+        self.watching = 0;
         self.spawning = 0;
         self.exited_early.clear();
         #[cfg(test)]
@@ -2037,6 +2042,8 @@ impl DecodeThreadPool {
                 queue: std::collections::VecDeque::new(),
                 waiting: std::collections::VecDeque::new(),
                 idle: Vec::new(),
+                spares: crate::spare_tiles::SpareTiles::new(),
+                watching: 0,
                 fork_gen: 0,
                 next_id: 1,
                 spawning: 0,
@@ -2212,25 +2219,50 @@ impl DecodeThreadPool {
                 state.parked_ids.push(tid);
                 DECODE_POOL.parked.notify_all();
             }
-            #[cfg(test)]
-            let (mut state, timed_out) = if state.hold_idle {
-                let s = wake
-                    .wait_while(state, |s| s.fork_gen == my_gen && s.queue.is_empty() && s.hold_idle)
+            // First for as long as a file closed now would leave its tiles to the next, and longer while
+            // there are some; then for the rest of the time.
+            let parked = std::time::Instant::now();
+            let mut watching = true;
+            state.watching += 1;
+            let timed_out = loop {
+                #[cfg(test)]
+                if state.hold_idle {
+                    state = wake
+                        .wait_while(state, |s| s.fork_gen == my_gen && s.queue.is_empty() && s.hold_idle)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    break false;
+                }
+                let until = match state.spares.until() {
+                    Some(until) if watching => until,
+                    None if watching => parked + crate::spare_tiles::KEEP,
+                    _ => parked + IDLE_TIMEOUT,
+                };
+                let left = until.saturating_duration_since(std::time::Instant::now());
+                let (s, wait) = wake
+                    .wait_timeout_while(state, left, |s| s.fork_gen == my_gen && s.queue.is_empty())
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                (s, false)
-            } else {
-                let (s, wait_res) = wake
-                    .wait_timeout_while(state, IDLE_TIMEOUT, |s| s.fork_gen == my_gen && s.queue.is_empty())
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                (s, wait_res.timed_out())
+                state = s;
+                if !wait.timed_out() {
+                    break false;
+                }
+                if !watching {
+                    break true;
+                }
+                if state.spares.until().is_some_and(|until| until > std::time::Instant::now()) {
+                    continue; // left, or used, since
+                }
+                watching = false;
+                state.watching -= 1;
+                let dropped = state.spares.clear();
+                if !dropped.is_empty() {
+                    drop(state);
+                    drop(dropped);
+                    state = DECODE_POOL.lock();
+                }
             };
-            #[cfg(not(test))]
-            let (mut state, timed_out) = {
-                let (s, wait_res) = wake
-                    .wait_timeout_while(state, IDLE_TIMEOUT, |s| s.fork_gen == my_gen && s.queue.is_empty())
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                (s, wait_res.timed_out())
-            };
+            if watching && state.fork_gen == my_gen {
+                state.watching -= 1;
+            }
             #[cfg(test)]
             state.parked_ids.retain(|&id| id != tid);
             state.idle.retain(|w| !std::sync::Arc::ptr_eq(w, &wake));
@@ -2253,6 +2285,61 @@ impl DecodeThreadPool {
 
 #[cfg(not(target_family = "wasm"))]
 static DECODE_POOL: DecodeThreadPool = DecodeThreadPool::new();
+
+/// Drops the decoded chunks of a file that is closed, but for the buffers that the next one may use
+/// ([`crate::spare_tiles`]).
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn release_tiles(chunks: Vec<std::sync::Arc<crate::block_cache::CachedChunk>>) {
+    if chunks.is_empty() {
+        return;
+    }
+    // Those that no read holds any longer.
+    let mut tiles: Vec<_> = chunks.into_iter().filter_map(std::sync::Arc::into_inner).map(|chunk| chunk.samples).collect();
+    let room = crate::block_cache::room();
+    {
+        let mut state = DECODE_POOL.lock();
+        state.renew(crate::par::fork_generation());
+        // Held only while a worker is there to drop them.
+        let hold = state.watching > 0;
+        state.spares.release(&mut tiles, room, hold, std::time::Instant::now());
+    }
+    drop(tiles);
+}
+
+/// The buffer of a tile of a file closed just before, with that tile's samples, for a chunk of `bytes` bytes
+/// of samples of the type of `like`, if there is one.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn spare_tile(like: &tiff::decoder::DecodingResult, bytes: usize) -> Option<tiff::decoder::DecodingResult> {
+    let kind = crate::spare_tiles::Kind::new(like, bytes)?;
+    let mut dropped = Vec::new();
+    let spare = {
+        let mut state = DECODE_POOL.lock();
+        state.renew(crate::par::fork_generation());
+        state.spares.take(kind, std::time::Instant::now(), &mut dropped)
+    };
+    drop(dropped);
+    spare
+}
+
+/// Drops the buffers that [`release_tiles`] held.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn drop_spare_tiles() {
+    let dropped = DECODE_POOL.lock().spares.clear();
+    drop(dropped);
+}
+
+#[cfg(target_family = "wasm")]
+pub(crate) fn release_tiles(chunks: Vec<std::sync::Arc<crate::block_cache::CachedChunk>>) {
+    drop(chunks);
+}
+
+#[cfg(target_family = "wasm")]
+pub(crate) fn spare_tile(_like: &tiff::decoder::DecodingResult, _bytes: usize) -> Option<tiff::decoder::DecodingResult> {
+    None
+}
+
+#[cfg(target_family = "wasm")]
+pub(crate) fn drop_spare_tiles() {}
 
 /// Join barrier for a batch of tasks submitted to [`DECODE_POOL`].
 #[cfg(not(target_family = "wasm"))]

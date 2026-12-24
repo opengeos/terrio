@@ -215,6 +215,32 @@ fn decompress(compression: u16, raw: Vec<u8>, limit: usize) -> TiffResult<Vec<u8
     Ok(out)
 }
 
+/// The buffer of a Byte tile of `size` bytes of a file closed just before, with that tile's samples, if
+/// there is one.
+fn spare_bytes(size: usize) -> Option<Vec<u8>> {
+    match crate::geotiff::spare_tile(&DecodingResult::U8(Vec::new()), size) {
+        Some(DecodingResult::U8(bytes)) => Some(bytes),
+        _ => None,
+    }
+}
+
+/// A tile that its decoder allocated, moved to the buffer of a tile of a file closed just before, if there
+/// is one: the thread's next tile is decoded into the memory it leaves.
+#[cfg(feature = "lerc")]
+fn into_spare(mut tile: DecodingResult) -> DecodingResult {
+    let bytes = crate::block_cache::samples_bytes(&tile);
+    if tile.as_buffer(0).byte_len() != bytes {
+        return tile;
+    }
+    match crate::geotiff::spare_tile(&tile, bytes) {
+        Some(mut spare) => {
+            spare.as_buffer(0).as_bytes_mut().copy_from_slice(tile.as_buffer(0).as_bytes());
+            spare
+        }
+        None => tile,
+    }
+}
+
 /// The error of a chunk that ends before its samples do.
 fn short_chunk(bytes: usize, expected: usize) -> TiffError {
     invalid(format!("TIFF chunk decompressed to {bytes} bytes, {expected} expected"))
@@ -691,11 +717,15 @@ impl ChunkCodec {
             return Err(invalid(format!("TIFF chunk {idx}: {} bytes, {count} expected", raw.len())));
         }
         let bytes = match self.codec {
-            // Samples of several bytes are decoded in place; those of one are the bytes decoded.
-            Codec::Zstd if self.sample.size() > 1 => return self.zstd(&raw, w, h, dw, dh),
-            Codec::Lzma | Codec::Lzw | Codec::Zstd | Codec::Chunky(_) | Codec::Complex(_) | Codec::WhiteIsZero(_) => {
-                self.lossless(raw, w, h)?
+            Codec::Zstd => {
+                // Samples of several bytes are decoded in place; those of one are the bytes decoded.
+                let samples = if self.sample.size() > 1 { Some(self.samples(w, h)?) } else { self.spare(w, h)? };
+                match samples {
+                    Some(samples) => return self.zstd(&raw, samples, (w, h), (dw, dh)),
+                    None => self.lossless(raw, w, h)?,
+                }
             }
+            Codec::Lzma | Codec::Lzw | Codec::Chunky(_) | Codec::Complex(_) | Codec::WhiteIsZero(_) => self.lossless(raw, w, h)?,
             Codec::Lerc => {
                 let mut res = self.lerc(raw, w, h)?;
                 if (dw, dh) == (w, h) {
@@ -776,11 +806,10 @@ impl ChunkCodec {
         self.result(res.as_buffer(0).as_bytes(), w, dw, dh)
     }
 
-    /// Decodes a Zstandard chunk of `h` rows of `w` pixels straight into the result, as
+    /// Decodes a Zstandard chunk of `h` rows of `w` pixels straight into `res`, the buffer of its samples, as
     /// [`Self::lossless`] does into bytes, its predictor undone; a chunk with padding (an edge tile)
     /// is then cut to its `dw` x `dh` image data.
-    fn zstd(&self, raw: &[u8], w: usize, h: usize, dw: usize, dh: usize) -> TiffResult<DecodingResult> {
-        let mut res = self.samples(w, h)?;
+    fn zstd(&self, raw: &[u8], mut res: DecodingResult, (w, h): (usize, usize), (dw, dh): (usize, usize)) -> TiffResult<DecodingResult> {
         {
             let mut buf = res.as_buffer(0);
             let out = buf.as_bytes_mut();
@@ -797,8 +826,26 @@ impl ChunkCodec {
         self.result(res.as_buffer(0).as_bytes(), w, dw, dh)
     }
 
-    /// A buffer of `h` rows of `w` pixels of samples, zeros.
+    /// The buffer of a tile of a file closed just before for `h` rows of `w` pixels of samples, with that
+    /// tile's samples, if there is one.
+    fn spare(&self, w: usize, h: usize) -> TiffResult<Option<DecodingResult>> {
+        macro_rules! like {
+            ($($s:ident),*) => {
+                match self.sample {
+                    $(Sample::$s => DecodingResult::$s(Vec::new()),)*
+                }
+            };
+        }
+        let like = like!(U8, I8, U16, I16, U32, I32, U64, I64, F16, F32, F64);
+        Ok(crate::geotiff::spare_tile(&like, self.decoded_size(w, h)?))
+    }
+
+    /// A buffer for `h` rows of `w` pixels of samples, all of which the caller is to write: a spare one,
+    /// else zeros.
     fn samples(&self, w: usize, h: usize) -> TiffResult<DecodingResult> {
+        if let Some(spare) = self.spare(w, h)? {
+            return Ok(spare);
+        }
         let what = "a TIFF chunk";
         let len = fallible::len(&[w, h, self.spp], what)?;
         macro_rules! zeros {
@@ -921,7 +968,13 @@ impl ChunkCodec {
             tried_fast = true;
         }
         let size = d.output_buffer_size().ok_or_else(|| invalid("WebP image too large"))?;
-        let mut data = fallible::filled_now(size, 0u8, "a TIFF chunk")?;
+        let mut data = match spare_bytes(size) {
+            Some(mut spare) => {
+                spare.fill(0);
+                spare
+            }
+            None => fallible::filled_now(size, 0u8, "a TIFF chunk")?,
+        };
         if tried_fast {
             d.read_image(&mut data).map_err(|e| invalid(format!("WebP: {e}")))?;
         } else {
@@ -1127,7 +1180,7 @@ impl ChunkCodec {
             // Every sample, of the image's own type: the result as decoded.
             if d.pixels.len() == n * self.spp {
                 match self.lerc_native(d.pixels, d.mask.as_deref()) {
-                    Ok(res) => return Ok(res),
+                    Ok(res) => return Ok(into_spare(res)),
                     Err(pixels) => (pixels_f64(&pixels), vec![d.mask]),
                 }
             } else {
@@ -1278,7 +1331,7 @@ impl ChunkCodec {
             return Err(TiffError::LimitsExceeded);
         }
         let color = if self.ycbcr { crate::jpeg::Color::Rgb } else { crate::jpeg::Color::Raw };
-        let image = crate::jpeg::decode(&stream, color).map_err(|e| {
+        let image = crate::jpeg::decode_into(&stream, color, spare_bytes).map_err(|e| {
             if crate::jpeg::is_resource_refusal(&e) {
                 TiffError::IoError(std::io::Error::new(std::io::ErrorKind::OutOfMemory, format!("JPEG: {e}")))
             } else {

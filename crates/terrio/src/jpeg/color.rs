@@ -20,15 +20,15 @@
 use super::*;
 
 /// Upsamples the components to the image size (libjpeg's fancy upsampling) and converts colours,
-/// row by row, into the interleaved image.
-pub(super) fn output(width: usize, height: usize, comps: &[Component], color: Color) -> Result<Image> {
+/// row by row, into the interleaved image, in the buffer `data`, whose contents are dropped.
+pub(super) fn output(width: usize, height: usize, comps: &[Component], color: Color, mut data: Vec<u8>) -> Result<Image> {
     use crate::dataset::fallible;
     let hmax = comps.iter().map(|c| c.h).max().unwrap_or(1);
     let vmax = comps.iter().map(|c| c.v).max().unwrap_or(1);
     let n = comps.len();
     let resource = |e: std::io::Error| DecodeError::Resource(e.to_string());
     let len = fallible::len(&[width, height, n], "a JPEG image").map_err(resource)?;
-    let mut data = Vec::new();
+    data.clear();
     fallible::reserve(&mut data, len, "a JPEG image").map_err(resource)?;
     // A row of each component at the image's width, when it is not one of its plane's rows.
     let mut bufs: Vec<Vec<u8>> = comps.iter().map(|_| zeroed(&[width], "a JPEG component")).collect::<Result<_>>()?;

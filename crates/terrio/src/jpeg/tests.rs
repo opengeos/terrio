@@ -596,7 +596,7 @@ fn output_rows_match_the_whole_planes() {
                         })
                         .collect();
                     for color in [Color::Raw, Color::Rgb] {
-                        let ours = output(width, height, &comps, color).unwrap();
+                        let ours = output(width, height, &comps, color, vec![9; 5]).unwrap();
                         let theirs = reference::output(width, height, &comps, color).unwrap();
                         assert_eq!(ours.data, theirs.data, "{width}x{height}, factors {fs:?}, {color:?}");
                     }

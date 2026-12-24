@@ -329,6 +329,8 @@ mod resampled_read;
 #[cfg(remote)]
 #[cfg_attr(docsrs, doc(cfg(feature = "remote")))]
 pub mod s3;
+#[cfg(not(target_family = "wasm"))]
+mod spare_tiles;
 pub mod sparse;
 mod tiff_codecs;
 mod tiff_strip_rows;
