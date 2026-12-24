@@ -209,10 +209,10 @@ pub fn clip_window(src: &mut LazyRaster, window: Window) -> Result<LazyRaster> {
     let mask = src.read_mask(window, None)?;
     let mut ds = src.read_window(window, &WindowOptions::default())?;
     let win = (window.x as f64, window.y as f64, window.width as f64, window.height as f64);
-    let bands: Vec<usize> = (1..=src.band_count()).collect();
+    let header = src.header();
+    let bands: Vec<usize> = (1..=header.raster.bands).collect();
     let size = (src.width(), src.height());
-    ds.raster.metadata =
-        translated_items(&src.metadata(), &TranslateOptions::default(), win, size, &bands, bands.len(), OverviewSelection::Auto);
+    ds.raster.metadata = translated_items(&header, &TranslateOptions::default(), win, size, &bands, OverviewSelection::Auto);
     ds.raster.metadata.retain(|(k, _)| super::warp::copies_item(k));
     match mask {
         Some(mask) => LazyRaster::from_masked_dataset(ds, mask),
