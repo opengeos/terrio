@@ -168,12 +168,16 @@ pub(crate) fn header_text_encoding(bytes: &[u8]) -> Result<u32> {
     Ok(text_encoding(u32::from_be_bytes(raw)))
 }
 
+/// The records decoded in one parallel step. Each step wakes the pool's threads: with a few hundred
+/// records a step, that takes longer than decoding them.
+const RECORD_BATCH: usize = 65_536;
+
 /// Decode bounded batches in input order, stopping before the next batch after an error.
 /// The page scan has already collected raw records; this bounds speculative value decoding,
 /// not the memory used by the whole-table API.
 fn decode_table_records(rows: &[(i64, Vec<u8>)], decode: impl Fn(&[u8]) -> Result<Vec<Value>> + Sync) -> Result<Vec<(i64, Vec<Value>)>> {
     let mut decoded = Vec::new();
-    for batch in rows.chunks(256) {
+    for batch in rows.chunks(RECORD_BATCH) {
         let values = crate::par::map_range(batch.len(), |i| decode(&batch[i].1).map(|v| (batch[i].0, v)));
         decoded.extend(values.into_iter().collect::<Result<Vec<_>>>()?);
     }
@@ -2104,7 +2108,7 @@ mod tests {
     #[test]
     fn table_record_errors_stop_before_later_batches_in_row_order() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let rows: Vec<_> = (0i64..600).map(|i| (i, i.to_be_bytes().to_vec())).collect();
+        let rows: Vec<_> = (0..RECORD_BATCH as i64 + 600).map(|i| (i, i.to_be_bytes().to_vec())).collect();
         let calls = AtomicUsize::new(0);
         let error = decode_table_records(&rows, |bytes| {
             calls.fetch_add(1, Ordering::Relaxed);
@@ -2116,7 +2120,7 @@ mod tests {
         })
         .unwrap_err();
         assert!(error.to_string().contains("row 2"));
-        assert_eq!(calls.load(Ordering::Relaxed), 256);
+        assert_eq!(calls.load(Ordering::Relaxed), RECORD_BATCH);
         let decoded = decode_table_records(&rows, |bytes| Ok(vec![Value::Int(i64::from_be_bytes(bytes.try_into().unwrap()))])).unwrap();
         assert_eq!(decoded.len(), rows.len());
         for (id, values) in decoded {
