@@ -1002,8 +1002,17 @@ that is not finite (GDAL reads NaN, which JSON cannot hold). Lists of lists, str
 dates or dictionaries, list views and maps stay JSON text: GDAL makes JSON of lists of lists
 and structs and of maps, a `StringList` of the raw bytes of binaries, and leaves the others out.
 GDAL reads the value bit of a null element of a boolean list, which Parquet leaves undefined;
-terrio reads `false`. Fields are not changed to or created as lists, and the lists of other
-formats are still JSON text of type `String(JSON)`.
+terrio reads `false`. The field operations do not change fields to lists or create them, and the
+lists of other formats are still JSON text of type `String(JSON)`.
+
+GeoParquet output holds the list fields of a file read by any of these formats as list columns,
+of the types GDAL 3.13.3 writes: `list<int32>`, `list<int64>`, `list<double>`, `list<string>`, and
+`list<bool>`, `list<int16>` or `list<float>` for the subtypes. `terrio convert` and
+`terrio.convert`, the `write` and `to_bytes` of Python's `Layer`, the `write` of a dataset of one
+layer, and JavaScript's `toBytes` do (Rust: `ParquetOptions::list_types`). `--append` keeps the
+list columns of the file whose new values have the same type (integer lists read from 8- or 16-bit
+Parquet columns are rewritten as `list<int32>`). The result of an SQL statement, and
+features appended with values of another type, are JSON text.
 
 A local vector file whose name points to no driver (`data`, `data.txt`, `data.xml`) is identified
 by its first 16 KiB. A JSON root `type` of `FeatureCollection`, `Feature` or a geometry type is
@@ -1897,7 +1906,8 @@ geometry-column options to distinguish it from coordinate-like attributes.
   columns of their own (`names.primary`), each with its type, when `--select` names them, or when
   the struct's name would collide with the geometry, covering, or another output column. The columns
   are written from the features instead, with the types terrio's vector model
-  has (a list is JSON text, a `Float32` a `Float64`, a struct a column per member), with a range of
+  has (a `Float32` is a `Float64`, a fixed-size list a list, a struct a column per member, and a list
+  is JSON text after `--sql` and the commands named below), with a range of
   features, with `--sql` or `SORT_BY_BBOX=YES`, by the operations that split features or add fields
   (`singlepart`, `vertices`, `is-valid`), by the commands that combine or cut features
   (`vector-clip`, `dissolve`, `concat`), where the layer is not [converted as a
