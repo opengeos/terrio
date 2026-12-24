@@ -279,19 +279,24 @@ if (status != 0L) {
   stop("cargo vendor --locked failed in staging directory with exit code ", status, call. = FALSE)
 }
 
-cargo_tree_pkgs <- function(manifest_path, offline = FALSE, vdir = NULL) {
+cargo_tree_pkgs <- function(manifest_path, offline = FALSE, vdir = NULL, extra_features = "") {
   cmd_args <- c(
     "tree", "--locked", "--all-features", "--target", "all",
     "-e", "normal,build", "--prefix", "none", "-f", shQuote("{p}"),
     "--manifest-path", shQuote(manifest_path)
   )
+  extra_features <- trimws(extra_features)
+  if (nzchar(extra_features)) {
+    cmd_args <- c(cmd_args, "--features", shQuote(extra_features))
+  }
   if (isTRUE(offline)) {
     abs_vdir <- normalizePath(vdir, winslash = "/", mustWork = TRUE)
+    toml_vdir <- gsub('"', '\\"', gsub("\\", "\\\\", abs_vdir, fixed = TRUE), fixed = TRUE)
     cmd_args <- c(
       cmd_args,
       "--offline",
       "--config", shQuote('source.crates-io.replace-with="vendored-sources"'),
-      "--config", shQuote(sprintf('source.vendored-sources.directory="%s"', abs_vdir))
+      "--config", shQuote(sprintf('source.vendored-sources.directory="%s"', toml_vdir))
     )
   }
   err_file <- tempfile("terrio_cargo_tree_err_")
@@ -463,7 +468,8 @@ rewrite_empty_checksum <- function(csum_path) {
   }
 }
 
-used_pkgs <- cargo_tree_pkgs(r_toml, offline = FALSE)
+extra_features <- trimws(Sys.getenv("SAVVY_FEATURES", unset = ""))
+used_pkgs <- cargo_tree_pkgs(r_toml, offline = FALSE, extra_features = extra_features)
 
 extract_field <- function(lines, key) {
   hit <- grep(paste0("^\\s*", key, "\\s*="), lines, value = TRUE)
@@ -551,8 +557,7 @@ for (crate_path in crates) {
 
     existing <- list.files(crate_path, full.names = TRUE, all.files = TRUE, no.. = TRUE)
     keep_license <- existing[
-      !dir.exists(existing) &
-        grepl("^(licen[cs]e|copying|notice|copyright)", basename(existing), ignore.case = TRUE)
+      grepl("^(licen[cs]es?|unlicen[cs]e|copying|notice|copyright)($|[._-])", basename(existing), ignore.case = TRUE)
     ]
     keep_paths <- unique(c(file.path(crate_path, c("Cargo.toml", ".cargo-checksum.json")), keep_license))
     lic_file_bytes <- NULL
@@ -611,7 +616,7 @@ for (crate_path in crates) {
   }
 }
 
-used_after <- cargo_tree_pkgs(r_toml, offline = TRUE, vdir = vendor_dir)
+used_after <- cargo_tree_pkgs(r_toml, offline = TRUE, vdir = vendor_dir, extra_features = extra_features)
 if (!setequal(used_pkgs, used_after)) {
   only_before <- setdiff(used_pkgs, used_after)
   only_after <- setdiff(used_after, used_pkgs)
