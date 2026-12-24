@@ -30,8 +30,9 @@ no external `libgdal`/`libproj`/`libgeos`/`libhdf5`/`libsqlite3` dependencies), 
 all geospatial algorithms to `crates/terrio` and targeting both native R and WebR/WASM.
 The package focuses on what calling the CLI cannot do: reading lazy windows and overviews
 in-process into R objects, converting between R (`matrix`, `array`, `sf`, `terra`) and
-`terrio`, running in WebR, and a small set of in-memory operations (crop, warp, zonal
-statistics, terrain); batch and file-to-file workflows belong to the CLI.
+`terrio`, running in WebR, and in-process operations on local, remote, or larger-than-memory
+data (crop, warp, zonal statistics, terrain) that read only what they need and write to `dst`
+when the result is large; batch jobs over many files belong to the CLI.
 
 - [x] Workspace & build hygiene: depend on local `crates/terrio` without mutating tracked
       `Cargo.lock` files during `R CMD INSTALL`, support standalone offline tarball staging
@@ -46,7 +47,7 @@ statistics, terrain); batch and file-to-file workflows belong to the CLI.
       `as.data.frame`), lossless `bit64::integer64` attributes, and safe dead-pointer handling across `readRDS()`.
 - [x] Core spatial operations as thin wrappers over `crates/terrio`: `tr_transform_points`,
       `tr_to_crs`, `tr_warp`, `tr_clip` (including `snap = c("out", "in", "near")`), `tr_sample`,
-      `tr_contour`, `tr_rasterize`, `tr_interpolate_na`, `tr_dem`, and `tr_zonal_stats`.
+      `tr_contour`, `tr_rasterize`, `tr_fill_nodata`, `tr_interpolate_na`, `tr_dem`, and `tr_zonal_stats`.
 - [x] Multidimensional scientific datasets (`tr_multidim`, `tr_groups`, `tr_arrays`, `tr_isel`,
       `tr_slice`) over Zarr v2/v3, GeoZarr, NetCDF and HDF5 datasets, with `tr_to_zarr_store`
       writing a numeric Zarr v2 snapshot, remote HTTP(S) and cloud (`s3://`, `gs://`, `az://`)

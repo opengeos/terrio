@@ -13,6 +13,8 @@ use crate::ops::{
 use crate::raster::RasterData;
 use crate::{DataType, RasterDataset, RasterWriteOptions, Window, WindowOptions};
 
+mod ahead;
+
 /// Where lower-zoom tiles take their pixels from.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -235,6 +237,9 @@ fn validate_rendering(source: &RasterDataset, options: &TileOptions, extension: 
 /// are held in memory, and a source without overviews (such as a large VRT mosaic) never
 /// needs a window larger than one maximum-zoom tile. With [`OverviewSource::Source`],
 /// every zoom resamples the source directly. Sink failures stop generation.
+///
+/// Tiles rendered from the source are rendered several at a time, ahead of the visit, when
+/// their buffers are small enough; the source and the sink are only used from the calling thread.
 pub fn generate(source: &mut dyn WarpSource, options: &TileOptions, sink: &mut dyn FolderSink) -> Result<TileReport> {
     let info = source.info()?;
     let (plan, dst_srs) = plan(&info.raster, options)?;
@@ -268,21 +273,50 @@ pub fn generate(source: &mut dyn WarpSource, options: &TileOptions, sink: &mut d
             && plan.levels.windows(2).any(|pair| pair[1].matrix.zoom == pair[0].matrix.zoom + 1),
         limits: RenderLimits::default(),
     };
-    let mut generator =
-        Generator { source, info, sink, plan: &plan, settings, publication, report: TileReport { planned, ..Default::default() } };
-    for (i, level) in plan.levels.iter().enumerate() {
-        // Cells whose parent is generated are visited from that parent.
-        let parent = i.checked_sub(1).filter(|&p| generator.children(p) == Some(i)).map(|p| &plan.levels[p]);
-        for row in level.range.min_y..=level.range.max_y {
-            for column in level.range.min_x..=level.range.max_x {
-                if parent.is_some_and(|p| p.contains(column >> 1, row >> 1)) {
-                    continue;
-                }
-                generator.visit(i, column, row, false)?;
+    let palette = !info.raster.color_table.is_empty();
+    let bands = info.raster.raster.bands.max(if palette { 3 } else { 1 });
+    let resident = !settings.color && source.with_dataset(&mut |_| {})?;
+    let mut workers = if resident { 1 } else { ahead::workers(options.grid.tile_size, bands) };
+    workers = ahead::Leaves::new(&plan, options).take(workers).count();
+    let mut generator = Generator {
+        source,
+        info: &info,
+        sink,
+        plan: &plan,
+        settings: &settings,
+        publication,
+        report: TileReport { planned, ..Default::default() },
+        ahead: None,
+    };
+    let (publication, report) = if workers < 2 {
+        generator.run()?;
+        (generator.publication, generator.report)
+    } else {
+        let shared = ahead::Shared {
+            settings: &settings,
+            info: &info,
+            overview_transforms: (0..info.overviews.len()).map(|o| generator.source.overview_geo_transform(o)).collect(),
+            fixed_alpha: generator.publication.fixed_alpha(),
+            bands,
+            #[cfg(not(target_family = "wasm"))]
+            caller: crate::par::CallerSettings::capture(),
+        };
+        let (jobs, todo) = std::sync::mpsc::channel();
+        let todo = std::sync::Mutex::new(todo);
+        std::thread::scope(|scope| {
+            let (events, received) = std::sync::mpsc::channel();
+            for _ in 0..workers {
+                let (shared, todo, events) = (&shared, &todo, events.clone());
+                scope.spawn(move || ahead::work(shared, todo, events));
             }
-        }
-    }
-    let Generator { info, sink, publication, report, .. } = generator;
+            drop(events);
+            // Dropped before the scope ends, which stops the workers.
+            let leaves = ahead::Leaves::new(&plan, options);
+            let mut generator = Generator { ahead: Some(ahead::Ahead::new(leaves, workers, jobs, received)), ..generator };
+            generator.run()?;
+            Ok::<_, Error>((generator.publication, generator.report))
+        })?
+    };
     let mut published = info.raster.clone();
     if color {
         published.raster.bands = color_bands(&info.raster)? + usize::from(alpha);
@@ -292,6 +326,26 @@ pub fn generate(source: &mut dyn WarpSource, options: &TileOptions, sink: &mut d
     }
     publication.finish(&published, sink)?;
     Ok(report)
+}
+
+/// The plan level holding the children of level `i`, when its tiles are built from them.
+fn children(plan: &TilePlan, options: &TileOptions, i: usize) -> Option<usize> {
+    let levels = &plan.levels;
+    (options.overview_source == OverviewSource::Tiles
+        && levels.get(i + 1).is_some_and(|next| next.matrix.zoom == levels[i].matrix.zoom + 1))
+    .then_some(i + 1)
+}
+
+/// The tiles `(level, column, row)` no other tile is built from, in the order they are generated.
+fn roots<'a>(plan: &'a TilePlan, options: &'a TileOptions) -> impl Iterator<Item = (usize, u64, u64)> + 'a {
+    plan.levels.iter().enumerate().flat_map(move |(i, level)| {
+        // Cells whose parent is generated are visited from that parent.
+        let parent = i.checked_sub(1).filter(|&p| children(plan, options, p) == Some(i)).map(|p| &plan.levels[p]);
+        let r = level.range;
+        (r.min_y..=r.max_y)
+            .flat_map(move |row| (r.min_x..=r.max_x).map(move |column| (i, column, row)))
+            .filter(move |&(_, column, row)| !parent.is_some_and(|p| p.contains(column >> 1, row >> 1)))
+    })
 }
 
 /// Whether tiles are images (8-bit gray/RGB with alpha), rather than GeoTIFF rasters.
@@ -336,6 +390,10 @@ struct Settings<'a> {
 }
 
 impl Settings<'_> {
+    fn name(&self, cell: &TileCell) -> String {
+        format!("{}/{}/{}.{}", cell.zoom, cell.x, cell.y, self.extension)
+    }
+
     /// Whether a tile's validity cannot be recovered from its own samples (no alpha band),
     /// so that parents built from it need a separate mask. Plain GeoTIFF tiles pad the
     /// source's edges with zeros (or nodata), which parents must not resample as data.
@@ -363,21 +421,27 @@ enum Child {
 
 struct Generator<'a, 'b> {
     source: &'b mut dyn WarpSource,
-    info: WarpSourceInfo,
+    info: &'a WarpSourceInfo,
     sink: &'b mut dyn FolderSink,
     plan: &'a TilePlan,
-    settings: Settings<'a>,
+    settings: &'a Settings<'a>,
     publication: crate::ops::raster_publication::Publication<'a>,
     report: TileReport,
+    /// Renders the tiles without children ahead, several at a time.
+    ahead: Option<ahead::Ahead<'a>>,
 }
 
 impl Generator<'_, '_> {
-    /// The plan level holding the children of level `i`, when its tiles are built from them.
     fn children(&self, i: usize) -> Option<usize> {
-        let levels = &self.plan.levels;
-        (self.settings.options.overview_source == OverviewSource::Tiles
-            && levels.get(i + 1).is_some_and(|next| next.matrix.zoom == levels[i].matrix.zoom + 1))
-        .then_some(i + 1)
+        children(self.plan, self.settings.options, i)
+    }
+
+    /// Generates every tile of the plan.
+    fn run(&mut self) -> Result<()> {
+        for (i, column, row) in roots(self.plan, self.settings.options) {
+            self.visit(i, column, row, false)?;
+        }
+        Ok(())
     }
 
     /// Generates one tile and, depth first, the tiles it is built from. `consumed` keeps the
@@ -385,8 +449,18 @@ impl Generator<'_, '_> {
     fn visit(&mut self, i: usize, column: u64, row: u64, consumed: bool) -> Result<Child> {
         let plan = self.plan;
         let cell = plan.levels[i].cell(column, row, self.settings.options.convention);
-        let name = format!("{}/{}/{}.{}", cell.zoom, cell.x, cell.y, self.settings.extension);
-        if self.sink.exists(&name)? {
+        let name = self.settings.name(&cell);
+        let leaf = match &mut self.ahead {
+            Some(ahead) if children(plan, self.settings.options, i).is_none() => {
+                Some(ahead.next(&mut *self.source, &mut *self.sink, self.settings)?)
+            }
+            _ => None,
+        };
+        let exists = match &leaf {
+            Some(leaf) => matches!(leaf, ahead::Leaf::Existing),
+            None => self.sink.exists(&name)?,
+        };
+        if exists {
             self.report.resumed += 1;
             self.publication.cell(&cell, true, self.sink)?;
             // Tiles below an existing tile may still be missing (for example after
@@ -401,6 +475,9 @@ impl Generator<'_, '_> {
             }
             return Ok(Child::Existing(name));
         }
+        if let Some(ahead::Leaf::Rendered(rendered, bytes)) = leaf {
+            return self.emit(&cell, &name, *rendered, bytes, consumed);
+        }
         let method = self.settings.methods[usize::from(cell.zoom != self.settings.max_zoom)];
         let rendered = match self.children(i) {
             Some(c) => {
@@ -412,25 +489,26 @@ impl Generator<'_, '_> {
                 match self.mosaic(c, column, row, children)? {
                     Assembled::Mosaic(mut mosaic) => {
                         let info = mosaic.info()?;
-                        render(&mut mosaic, &info, &self.settings, &cell, method)?
+                        render(&mut mosaic, &info, self.settings, &cell, method)?
                     }
                     Assembled::Blank => {
                         self.report.blank += 1;
                         self.publication.cell(&cell, false, self.sink)?;
                         return Ok(Child::Missing);
                     }
-                    Assembled::Unavailable => render(&mut *self.source, &self.info, &self.settings, &cell, method)?,
+                    Assembled::Unavailable => render(&mut *self.source, self.info, self.settings, &cell, method)?,
                 }
             }
-            None => render(&mut *self.source, &self.info, &self.settings, &cell, method)?,
+            None => render(&mut *self.source, self.info, self.settings, &cell, method)?,
         };
-        self.emit(&cell, &name, rendered, consumed)
+        let bytes = encode(self.settings, self.publication.fixed_alpha(), &name, &rendered)?;
+        self.emit(&cell, &name, rendered, bytes, consumed)
     }
 
     /// Joins the four children of a parent tile (in child level `c`) into one raster of
     /// twice the tile size, in the tiles' own CRS.
     fn mosaic(&mut self, c: usize, column: u64, row: u64, children: Vec<Child>) -> Result<Assembled> {
-        let s = &self.settings;
+        let s = self.settings;
         let mut tiles = Vec::with_capacity(4);
         for child in children {
             tiles.push(match child {
@@ -512,56 +590,54 @@ impl Generator<'_, '_> {
         Ok(Assembled::Mosaic(MosaicSource { raster: crate::LazyRaster::from(dataset), mask }))
     }
 
-    /// Encodes and stores a rendered tile, returning its pixels for a parent tile.
-    fn emit(&mut self, cell: &TileCell, name: &str, mut rendered: Rendered, consumed: bool) -> Result<Child> {
-        let s = &self.settings;
-        if s.options.skip_blank && rendered.blank {
+    /// Stores an encoded tile (`None`: blank, omitted), returning its pixels for a parent tile.
+    fn emit(&mut self, cell: &TileCell, name: &str, rendered: Rendered, bytes: Option<Vec<u8>>, consumed: bool) -> Result<Child> {
+        let Some(bytes) = bytes else {
             self.report.blank += 1;
             self.publication.cell(cell, false, self.sink)?;
             return Ok(Child::Missing);
-        }
-        let tile = &rendered.tile;
-        // GDAL omits an automatically generated alpha channel on fully opaque tiles.
-        let opaque;
-        let encoded = if s.extension == "png" && s.options.alpha.is_none() && !self.publication.fixed_alpha() && is_opaque(tile) {
-            let n = tile.raster.cols * tile.raster.rows;
-            let bands = tile.raster.bands;
-            let data = RasterData::U8((0..n * (bands - 1)).map(|i| tile.raster.data.get_f64(i) as u8).collect());
-            opaque = crate::ops::derived(tile, data, bands - 1).map(|mut t| {
-                t.band_metadata = tile.band_metadata[..bands - 1].to_vec();
-                t
-            })?;
-            &opaque
-        } else {
-            tile
-        };
-        // Image metadata/georeferencing cannot be embedded in PNG or WebP; the compact tile
-        // plan is available separately through the planning API.
-        let bytes = match s.extension {
-            "png" => encode_png(encoded)?,
-            "webp" => encode_webp(encoded)?,
-            _ => {
-                if crate::dataset::needs_nodata_pam(encoded) {
-                    return Err(Error::Unsupported("folder GeoTIFF tiles currently require a single shared nodata value".into()));
-                }
-                // A parent needs the mask too when it consumes this tile.
-                let mask = match (s.preserve_mask, consumed) {
-                    (true, true) => rendered.valid.clone(),
-                    (true, false) => rendered.valid.take(),
-                    (false, _) => None,
-                };
-                crate::memory::write_raster_bytes(
-                    encoded,
-                    name,
-                    &RasterWriteOptions { driver: Some(s.driver), mask, ..Default::default() },
-                )?
-            }
         };
         self.sink.put(name, &bytes)?;
         self.report.written += 1;
         self.publication.cell(cell, true, self.sink)?;
         Ok(if consumed { Child::Rendered(Box::new(rendered)) } else { Child::Missing })
     }
+}
+
+/// Encodes a rendered tile; `None` when it is blank and blank tiles are omitted.
+fn encode(s: &Settings, fixed_alpha: bool, name: &str, rendered: &Rendered) -> Result<Option<Vec<u8>>> {
+    if s.options.skip_blank && rendered.blank {
+        return Ok(None);
+    }
+    let tile = &rendered.tile;
+    // GDAL omits an automatically generated alpha channel on fully opaque tiles.
+    let opaque;
+    let encoded = if s.extension == "png" && s.options.alpha.is_none() && !fixed_alpha && is_opaque(tile) {
+        let n = tile.raster.cols * tile.raster.rows;
+        let bands = tile.raster.bands;
+        let data = RasterData::U8((0..n * (bands - 1)).map(|i| tile.raster.data.get_f64(i) as u8).collect());
+        opaque = crate::ops::derived(tile, data, bands - 1).map(|mut t| {
+            t.band_metadata = tile.band_metadata[..bands - 1].to_vec();
+            t
+        })?;
+        &opaque
+    } else {
+        tile
+    };
+    // Image metadata/georeferencing cannot be embedded in PNG or WebP; the compact tile
+    // plan is available separately through the planning API.
+    let bytes = match s.extension {
+        "png" => encode_png(encoded)?,
+        "webp" => encode_webp(encoded)?,
+        _ => {
+            if crate::dataset::needs_nodata_pam(encoded) {
+                return Err(Error::Unsupported("folder GeoTIFF tiles currently require a single shared nodata value".into()));
+            }
+            let mask = if s.preserve_mask { rendered.valid.clone() } else { None };
+            crate::memory::write_raster_bytes(encoded, name, &RasterWriteOptions { driver: Some(s.driver), mask, ..Default::default() })?
+        }
+    };
+    Ok(Some(bytes))
 }
 
 /// Column and row offsets of a parent's four children, in the order [`Generator::mosaic`]

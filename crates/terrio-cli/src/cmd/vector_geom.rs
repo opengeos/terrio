@@ -30,7 +30,7 @@ pub(crate) fn run_op(input: &VectorInput, output: &VectorOutput, op: GeometryOp)
         .as_deref()
         .map(|f| VectorDriver::from_name(f).ok_or_else(|| Error::InvalidArgument(format!("unknown vector format '{f}'"))))
         .transpose()?;
-    if !output.append && !output.overwrite {
+    if !output.append {
         let options = terrio::stream::ConvertOptions {
             open: terrio::VectorOpenOptions { layers: input.layers.clone(), ..Default::default() },
             translate: terrio::ops::vector_filter::VectorTranslateOptions {
@@ -44,10 +44,12 @@ pub(crate) fn run_op(input: &VectorInput, output: &VectorOutput, op: GeometryOp)
                 preserve_declared_geometry_type: declare && output.driver()? == Some(VectorDriver::GPKG),
                 ..Default::default()
             },
+            mode: output.mode(),
             ..Default::default()
         };
         if terrio::stream::can_convert_stream(&input.input, &output.output, &options) {
-            return super::quiet(|| terrio::stream::convert(&input.input, &output.output, &options));
+            // Not `quiet`, which would discard an output written to `/dev/stdout`.
+            return terrio::stream::convert(&input.input, &output.output, &options);
         }
     }
     let layers = input.open()?.iter().map(|l| vector_geom::apply(l, &op)).collect::<Result<Vec<_>>>()?;

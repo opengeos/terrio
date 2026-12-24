@@ -523,9 +523,9 @@ fn compare_metadata(out: &mut Comparison, ctx: &Ctx, domain: &str, a: &[(String,
     }
 }
 
-/// The band of a `BAND_<n>#<key>` item, as terrio's netCDF reader names band items in the
+/// The band of a `BAND_<n>#<key>` item, as terrio's netCDF and GRIB readers name band items in the
 /// dataset's metadata, and its key.
-fn band_item(key: &str) -> Option<(usize, &str)> {
+pub(crate) fn band_item(key: &str) -> Option<(usize, &str)> {
     let (band, key) = key.strip_prefix("BAND_")?.split_once('#')?;
     Some((band.parse().ok()?, key))
 }

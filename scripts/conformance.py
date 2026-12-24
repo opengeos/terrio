@@ -1584,8 +1584,11 @@ def suite_pam_metadata(ctx):
         "other items are compared exactly. The dataset items terrio translate copies from VRT, ERDAS Imagine "
         "and JPEG 2000 files to GeoTIFF and ERMapper (sidecar) outputs, for each option that changes which "
         "items gdal_translate copies (-ot, -scale, -a_nodata, -srcwin, -projwin, -outsize, -tr, -a_ullr, -a_srs, -ovr NONE, -b), "
-        "both outputs read by GDAL: exactly equal, AREA_OR_POINT of a JPEG 2000 source aside.", 3,
-        # No warp output is compared; the script's records, not its exit code, judge each case.
+        "both outputs read by GDAL: exactly equal, AREA_OR_POINT of a JPEG 2000 source aside. The items, "
+        "descriptions and units terrio warp (one and two sources, --nomd, --dstalpha) and raster-clip (bbox and "
+        "polygon) keep of usgs_dem.tif with items added: exactly those of gdalwarp and gdal raster clip, but "
+        "for the band unit of a bbox clip, which GDAL loses and terrio keeps.", 3,
+        # No warp pixels are compared; the script's records, not its exit code, judge each case.
         warp_grid=None, classify=classify_metadata,
     )
 
@@ -3319,6 +3322,18 @@ PROJ_CASES = {
         "the_ellipsoidal_cea_inverse_fails_past_the_pole_line": (
             "Ellipsoidal cea inverse past the pole line", TOLERANCE, "PROJ 9.9.0: refused (NaN); within 1e-9 degrees",
         ),
+        "the_krovak_inverse_keeps_a_false_easting_other_than_the_northing": (
+            "Krovak inverse with a false easting other than the false northing", TOLERANCE,
+            "PROJ 9.9.1: within 1e-9 degrees (PROJ up to 9.9.0 swaps them, OSGeo/PROJ#4915)",
+        ),
+        "the_ellipsoidal_orthographic_inverse_follows_alpha_and_k": (
+            "Ellipsoidal orthographic inverse with +alpha and +k", TOLERANCE,
+            "PROJ 9.9.1: within 1e-9 degrees (PROJ up to 9.9.0 fails or finds another point, OSGeo/PROJ#4916)",
+        ),
+        "spherical_transverse_mercator_keeps_precision_near_the_equator": (
+            "Spherical Transverse Mercator within 1e-7 degrees of the equator", TOLERANCE,
+            "PROJ 9.9.1: easting within 1e-6 m, northing within 1e-12 m (PROJ up to 9.9.0 gives a northing of 0, OSGeo/PROJ#4945)",
+        ),
         "polar_laea_has_polar_axes_and_a_vertical_crs_no_body": (
             "Polar LAEA axis order, vertical CRS body", IDENTICAL, "PROJ 9.9.0 (pyproj 3.8.0)",
         ),
@@ -3550,8 +3565,8 @@ PROJ_CASES = {
     },
     "compound_heights": {
         "compound_crss_are_placed_as_proj_places_them": (
-            "EPSG compound CRSs to and from WGS 84 (3D, geocentric, 2D) and between compound CRSs of one horizontal CRS, without grids (1,766 cases)",
-            TOLERANCE, "PROJ 9.9.0 (pyproj, no grids): within 1 mm, heights too, Belfast height to Malin Head height (1) outside its area, which PROJ runs as the only operation",
+            "EPSG compound CRSs to and from WGS 84 (3D, geocentric, 2D) and between compound CRSs of one horizontal CRS, without grids (1,768 cases)",
+            TOLERANCE, "PROJ 9.9.1 (pyproj, no grids): within 1 mm, heights too, Belfast height to Malin Head height (1) outside its area, which PROJ runs as the only operation",
         ),
         "heights_through_the_ballpark_make_every_transformation_of_unknown_accuracy": (
             "EPSG:7405 from WGS 84 (3D) and (2D): the point, in 2D too, and the operation's accuracy and ballpark flag", IDENTICAL,
@@ -3582,19 +3597,19 @@ PROJ_CASES = {
     "null_transformations": {
         "geographic_null_operations_preserve_coordinate_bits": (
             "SIRGAS 2000 and WGS 84: exact longitude and latitude in both directions",
-            IDENTICAL, "GDAL 3.13.3 / PROJ 9.9.0 (offline): bit for bit, including negative zero and strict operation selection",
+            IDENTICAL, "Frozen GDAL 3.13.3 / PROJ 9.9.0 reference (offline): bit for bit, including negative zero and strict operation selection",
         ),
         "geographic_datum_shifts_still_change_coordinates": (
             "ED50 to WGS 84: datum shift at 10° E, 45° N",
-            TOLERANCE, "GDAL 3.13.3 / PROJ 9.9.0 (offline): within 1e-10 degrees",
+            TOLERANCE, "Frozen GDAL 3.13.3 / PROJ 9.9.0 reference (offline): within 1e-10 degrees",
         ),
         "geographic_null_operations_preserve_horizontal_bits_in_3d": (
             "SIRGAS 2000 3D to WGS 84 2D and 3D, and NAVD88 metres to US survey feet",
-            TOLERANCE, "GDAL 3.13.3 / PROJ 9.9.0 (offline): horizontal bits and unchanged height exact, converted height within 1e-10 US survey feet",
+            TOLERANCE, "Frozen GDAL 3.13.3 / PROJ 9.9.0 reference (offline): horizontal bits and unchanged height exact, converted height within 1e-10 US survey feet",
         ),
         "geographic_null_operations_still_convert_units_meridians_and_axes": (
             "WGS 84 with grads, the Paris prime meridian, or a west-positive axis to EPSG:4326",
-            TOLERANCE, "GDAL 3.13.3 / PROJ 9.9.0 (offline): within 1e-10 degrees",
+            TOLERANCE, "Frozen GDAL 3.13.3 / PROJ 9.9.0 reference (offline): within 1e-10 degrees",
         ),
         "null_transformations_are_named_not_ballparks": (
             "EPSG null transformations (SWEREF99, ETRS89, NZGD2000, REGVEN, SIRGAS 2000 to WGS 84) and their concatenations: name, accuracy, ballpark flag",
@@ -3667,8 +3682,8 @@ PROJ_CASES = {
             "PROJ 9.7.1 (offline): ellipsoidal height preserved within 1 mm",
         ),
         "geodetic_3d_crss_are_placed_as_proj_places_them": (
-            "EPSG geocentric and geographic 3D CRSs from and into WGS 84 (2D) and (3D) (2,068 cases)", TOLERANCE,
-            "PROJ 9.9.0 (no grids): within 1 mm; heights kept through the datum shift beside WGS 84 (2D); PROJ's "
+            "EPSG geocentric and geographic 3D CRSs from and into WGS 84 (2D) and (3D) (2,140 cases)", TOLERANCE,
+            "PROJ 9.9.1 (no grids): within 1 mm; heights kept through the datum shift beside WGS 84 (2D); PROJ's "
             "transformations for each direction (GDA94 (geocentric), ONGD14, LUREF)",
         ),
         "heights_beside_wgs_84_2d_are_kept_through_the_shift": (
@@ -3684,12 +3699,12 @@ PROJ_CASES = {
     "epsg_deprecated": {
         "deprecated_codes_are_placed_by_their_own_definition_as_proj_does": (
             "Deprecated EPSG CRSs by their own definition (501 cases)", TOLERANCE,
-            "PROJ 9.9.0 (pyproj 3.8.0, no grids): within 1 mm (1e-8 degrees geographic)",
+            "PROJ 9.9.1 (pyproj 3.8.0, no grids): within 1 mm (1e-8 degrees geographic)",
         ),
-        "replacements_are_those_proj_lists": "Deprecated EPSG CRSs: their replacements are PROJ 9.9.0's, GDAL's substitution of a single one",
+        "replacements_are_those_proj_lists": "Deprecated EPSG CRSs: their replacements are PROJ 9.9.1's, GDAL's substitution of a single one",
         "codes_proj_cannot_transform": (
             "Deprecated EPSG CRSs PROJ cannot transform (8 cases)", NOT_COMPARED,
-            "PROJ 9.9.0 refuses them; terrio refuses the 6 it cannot write as PROJ strings and transforms the RRAF 1991 "
+            "PROJ 9.9.1 refuses them; terrio refuses the 6 it cannot write as PROJ strings and transforms the RRAF 1991 "
             "geocentric CRSs (EPSG:4384, 4972) by their datum's ballpark",
         ),
         "geokeys_of_deprecated_codes_read_as_their_own_definition": (
@@ -3783,6 +3798,138 @@ def suite_crs_grids(ctx):
     return s
 
 
+def _arrow_scalar_inf_cases():
+    """Verify scalar ±Inf parity across Arrow streams and GeoParquet against GDAL."""
+    try:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        import shapely
+        from osgeo import gdal, ogr
+        import terrio
+
+        ogr.UseExceptions()
+        vals = [1.5, float("inf"), float("-inf"), None]
+        wkb = shapely.to_wkb(shapely.Point(1.0, 2.0), byte_order=1, flavor="iso")
+        geom_field = pa.field(
+            "geometry",
+            pa.binary(),
+            metadata={"ARROW:extension:name": "geoarrow.wkb", "ARROW:extension:metadata": "{}"},
+        )
+        tbl = pa.table(
+            {"val": pa.array(vals, type=pa.float64()), "geometry": pa.array([wkb] * 4, type=pa.binary())},
+            schema=pa.schema([pa.field("val", pa.float64()), geom_field]),
+        )
+        mem_ds = ogr.GetDriverByName("Memory").CreateDataSource("")
+        mem_lyr = mem_ds.CreateLayer("inf_test", None, ogr.wkbPoint)
+        mem_lyr.WriteArrow(tbl)
+        gdal_vals = [None if f.IsFieldNull("val") else f.GetFieldAsDouble("val") for f in mem_lyr]
+        imported = terrio.from_arrow(tbl)
+        got_vals = imported.columns()["val"]
+        exported_vals = pa.table(imported.to_arrow()).column("val").to_pylist()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pq_path = Path(tmp) / "scalar_inf.parquet"
+            geo_meta = json.dumps(
+                {
+                    "version": "1.1.0",
+                    "primary_column": "geometry",
+                    "columns": {"geometry": {"encoding": "WKB", "geometry_types": ["Point"]}},
+                }
+            )
+            pq.write_table(tbl.replace_schema_metadata({"geo": geo_meta}), pq_path)
+            pq_vals = terrio.open_vector(str(pq_path))[0].columns()["val"]
+            if ogr.GetDriverByName("Parquet") is None:
+                pq_case = Case("scalar ±Inf", "GeoParquet float64 ±Inf vs GDAL", NOT_COMPARED, "GDAL Parquet driver is not available")
+            else:
+                pq_ds = ogr.Open(str(pq_path))
+                try:
+                    pq_gdal_vals = [None if f.IsFieldNull("val") else f.GetFieldAsDouble("val") for f in pq_ds.GetLayer(0)]
+                finally:
+                    pq_ds = None
+                pq_ok = pq_vals == pq_gdal_vals
+                pq_detail = "" if pq_ok else f"GDAL {gdal.__version__}: parquet={pq_vals}, gdal_pq={pq_gdal_vals}"
+                pq_case = Case("scalar ±Inf", "GeoParquet float64 ±Inf vs GDAL", IDENTICAL if pq_ok else DIFFERS, pq_detail)
+
+        ok = got_vals == gdal_vals == exported_vals == pq_vals
+        detail = "" if ok else f"GDAL {gdal.__version__}: arrow={got_vals}, gdal={gdal_vals}, exported={exported_vals}, parquet={pq_vals}"
+        return [Case("scalar ±Inf", "Arrow stream float64 ±Inf vs GDAL", IDENTICAL if ok else DIFFERS, detail), pq_case]
+    except (RuntimeError, ValueError, OSError, KeyError, TypeError) as exc:
+        return [Case("scalar ±Inf", "Arrow stream float64 ±Inf vs GDAL", DIFFERS, f"{type(exc).__name__}: {exc}")]
+
+
+def _arrow_empty_polygon_case():
+    """Verify non-null 0-ring native GeoArrow polygon decoding vs NULL."""
+    try:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        import shapely
+        from osgeo import ogr
+        import terrio
+
+        ogr.UseExceptions()
+        poly_wkb = shapely.to_wkb(shapely.from_wkt("POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))"), byte_order=1, flavor="iso")
+        empty_wkb = shapely.to_wkb(shapely.from_wkt("POLYGON EMPTY"), byte_order=1, flavor="iso")
+        geom_field = pa.field(
+            "geometry",
+            pa.binary(),
+            metadata={"ARROW:extension:name": "geoarrow.wkb", "ARROW:extension:metadata": "{}"},
+        )
+        wkb_tbl = pa.table({"geometry": pa.array([poly_wkb, empty_wkb, None], type=pa.binary())}, schema=pa.schema([geom_field]))
+        base = terrio.from_arrow(wkb_tbl)
+        expected = [(True, "Polygon", False), (True, "Polygon", True), (False, None, False)]
+
+        def shapes_of(wkbs):
+            out = []
+            for w in wkbs:
+                if w is None:
+                    out.append((False, None, False))
+                else:
+                    g = shapely.from_wkb(w)
+                    out.append((True, g.geom_type, bool(g.is_empty)))
+            return out
+
+        mismatches = []
+        separated_tbl = None
+        for coords in ("separated", "interleaved"):
+            nat_tbl = base.to_arrow(geometry_encoding="geoarrow", coordinates=coords)
+            if coords == "separated":
+                separated_tbl = pa.table(nat_tbl)
+            got = shapes_of(terrio.from_arrow(nat_tbl).to_wkb())
+            if got != expected:
+                mismatches.append(f"terrio({coords})={got}")
+            mem_ds = ogr.GetDriverByName("Memory").CreateDataSource("")
+            mem_lyr = mem_ds.CreateLayer("empty_poly", None, ogr.wkbPolygon)
+            mem_lyr.WriteArrow(nat_tbl)
+            gdal_got = [
+                (True, "Polygon" if g.GetGeometryName().upper() == "POLYGON" else g.GetGeometryName(), bool(g.IsEmpty()))
+                if g is not None
+                else (False, None, False)
+                for f in mem_lyr
+                for g in (f.GetGeometryRef(),)
+            ]
+            if gdal_got != expected:
+                mismatches.append(f"gdal({coords})={gdal_got}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pq_path = Path(tmp) / "empty_poly.parquet"
+            geo_meta = json.dumps(
+                {
+                    "version": "1.1.0",
+                    "primary_column": "geometry",
+                    "columns": {"geometry": {"encoding": "polygon", "geometry_types": ["Polygon"]}},
+                }
+            )
+            pq.write_table(separated_tbl.replace_schema_metadata({"geo": geo_meta}), pq_path)
+            pq_got = shapes_of(terrio.open_vector(str(pq_path))[0].to_wkb())
+            if pq_got != expected:
+                mismatches.append(f"parquet={pq_got}")
+
+        ok = not mismatches
+        return Case("empty native GeoArrow polygon", "geoarrow.polygon 0-ring empty vs null", IDENTICAL if ok else DIFFERS, "; ".join(mismatches))
+    except (RuntimeError, ValueError, OSError, KeyError, TypeError) as exc:
+        return Case("empty native GeoArrow polygon", "geoarrow.polygon 0-ring empty vs null", DIFFERS, f"{type(exc).__name__}: {exc}")
+
+
 def suite_arrow(ctx):
     """Arrow and GeoArrow export and import of vector layers, against GDAL, pyarrow and GeoPandas."""
     s = Suite(
@@ -3792,7 +3939,8 @@ def suite_arrow(ctx):
         "Every layer of the test data exported with `Layer.to_arrow()` (WKB and native GeoArrow) "
         "against GDAL's Arrow stream of the same layer, through pyarrow and GeoPandas, and imported "
         "back with `terrio.from_arrow()` (and by GDAL's `WriteArrow`): rows, geometries, attribute "
-        "values and CRS. Within tolerance: geometries equal up to vertex order.",
+        "values and CRS; plus scalar ±Inf parity and non-null empty native GeoArrow polygon "
+        "decoding. Within tolerance: geometries equal up to vertex order.",
     )
     missing = missing_modules("terrio", "pyarrow", "geopandas", "shapely")
     if missing:
@@ -3807,6 +3955,9 @@ def suite_arrow(ctx):
         s.cases.append(Case(m[3].strip(), m[2], status, "" if status == IDENTICAL else m[4]))
     if not s.cases:
         s.error = tail(err or out)
+    else:
+        s.cases.extend(_arrow_scalar_inf_cases())
+        s.cases.append(_arrow_empty_polygon_case())
     return s
 
 
@@ -4683,7 +4834,7 @@ def suite_vector_dataset(ctx):
         "Natural Earth countries and places, US and Tennessee counties, Las Vegas roads and "
         "a GPS trace: OGR_SCHEMA members, created schemas, field type conversions, "
         "GeoJSON and TopoJSON list properties (types, and values converted and read back by GDAL), "
-        "Parquet list column types, "
+        "Parquet list columns (types, and values converted to GeoParquet and read back by GDAL), "
         "concatenated, partitioned and point layers read back by GDAL. Values exact; "
         "coordinates of layers reprojected to a common CRS within 1e-9 (degrees) or 1e-6 "
         "(metres). Int16, Float32 and JSON subtypes stored without the subtype are within "

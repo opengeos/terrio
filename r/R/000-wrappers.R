@@ -73,8 +73,21 @@ NULL
 }
 
 
+`tr_dem_planned_bytes_impl` <- function(`r`, `processing`, `color_file`, `band`, `z`, `scale`, `xscale`, `yscale`, `azimuth`, `altitude`, `combined`, `multidirectional`, `igor`, `alg`, `percent`, `trigonometric`, `zero_for_flat`, `compute_edges`, `alpha`, `exact_color_entry`, `nearest_color_entry`, `kernel_version`) {
+  `r` <- .savvy_extract_ptr(`r`, "terrio::TrRast")
+  .Call(savvy_tr_dem_planned_bytes_impl__impl, `r`, `processing`, `color_file`, `band`, `z`, `scale`, `xscale`, `yscale`, `azimuth`, `altitude`, `combined`, `multidirectional`, `igor`, `alg`, `percent`, `trigonometric`, `zero_for_flat`, `compute_edges`, `alpha`, `exact_color_entry`, `nearest_color_entry`, `kernel_version`)
+}
+
+
 `tr_drivers_impl` <- function(`available_only`) {
   .Call(savvy_tr_drivers_impl__impl, `available_only`)
+}
+
+
+`tr_fill_nodata_impl` <- function(`r`, `dst`, `band`, `max_distance`, `interpolation`, `smoothing_iterations`, `format`, `compress`, `tile_size`, `bigtiff`, `co_keys`, `co_vals`, `mask` = NULL) {
+  `r` <- .savvy_extract_ptr(`r`, "terrio::TrRast")
+  `mask` <- .savvy_extract_ptr(`mask`, "terrio::TrRast")
+  .savvy_wrap_TrRast(.Call(savvy_tr_fill_nodata_impl__impl, `r`, `dst`, `band`, `max_distance`, `interpolation`, `smoothing_iterations`, `format`, `compress`, `tile_size`, `bigtiff`, `co_keys`, `co_vals`, `mask`))
 }
 
 
@@ -110,6 +123,16 @@ NULL
 }
 
 
+`tr_mdim_local_source_path_impl` <- function(`path`) {
+  .Call(savvy_tr_mdim_local_source_path_impl__impl, `path`)
+}
+
+
+`tr_mdim_reopen_path_impl` <- function(`path`) {
+  .Call(savvy_tr_mdim_reopen_path_impl__impl, `path`)
+}
+
+
 `tr_network_stats_impl` <- function() {
   .Call(savvy_tr_network_stats_impl__impl)
 }
@@ -125,16 +148,16 @@ NULL
 }
 
 
-`tr_project_xy_impl` <- function(`x`, `y`, `from_crs`, `to_crs`) {
-  .Call(savvy_tr_project_xy_impl__impl, `x`, `y`, `from_crs`, `to_crs`)
+`tr_project_xy_impl` <- function(`x`, `y`, `z`, `has_z`, `from_crs`, `to_crs`, `src_epoch`, `dst_epoch`, `allow_ballpark`, `only_best`, `promote_to_3d`) {
+  .Call(savvy_tr_project_xy_impl__impl, `x`, `y`, `z`, `has_z`, `from_crs`, `to_crs`, `src_epoch`, `dst_epoch`, `allow_ballpark`, `only_best`, `promote_to_3d`)
 }
 
 
-`tr_rasterize_impl` <- function(`v`, `burn`, `attribute`, `where_clause`, `res`, `extent`, `size`, `target_aligned_pixels`, `datatype`, `init`, `nodata`, `all_touched`, `add`, `crs`, `like` = NULL, `background` = NULL) {
+`tr_rasterize_impl` <- function(`v`, `burn`, `attribute`, `where_clause`, `res`, `extent`, `size`, `target_aligned_pixels`, `datatype`, `init`, `nodata`, `all_touched`, `add`, `crs`, `layers`, `like` = NULL, `background` = NULL) {
   `v` <- .savvy_extract_ptr(`v`, "terrio::TrVect")
   `like` <- .savvy_extract_ptr(`like`, "terrio::TrRast")
   `background` <- .savvy_extract_ptr(`background`, "terrio::TrRast")
-  .savvy_wrap_TrRast(.Call(savvy_tr_rasterize_impl__impl, `v`, `burn`, `attribute`, `where_clause`, `res`, `extent`, `size`, `target_aligned_pixels`, `datatype`, `init`, `nodata`, `all_touched`, `add`, `crs`, `like`, `background`))
+  .savvy_wrap_TrRast(.Call(savvy_tr_rasterize_impl__impl, `v`, `burn`, `attribute`, `where_clause`, `res`, `extent`, `size`, `target_aligned_pixels`, `datatype`, `init`, `nodata`, `all_touched`, `add`, `crs`, `layers`, `like`, `background`))
 }
 
 
@@ -170,6 +193,12 @@ NULL
 }
 
 
+`tr_vect_arrow_schema_impl` <- function(`v`, `schema_xptr`, `geometry_encoding`, `coordinates`, `geometry_column`, `fid_column`) {
+  `v` <- .savvy_extract_ptr(`v`, "terrio::TrVect")
+  invisible(.Call(savvy_tr_vect_arrow_schema_impl__impl, `v`, `schema_xptr`, `geometry_encoding`, `coordinates`, `geometry_column`, `fid_column`))
+}
+
+
 `tr_vect_from_arrow_ipc_impl` <- function(`ipc_bytes`, `layer_name`, `crs`) {
   .savvy_wrap_TrVect(.Call(savvy_tr_vect_from_arrow_ipc_impl__impl, `ipc_bytes`, `layer_name`, `crs`))
 }
@@ -197,11 +226,18 @@ NULL
 }
 
 
-`tr_warp_impl` <- function(`r`, `dst_crs`, `src_crs`, `res`, `extent`, `size`, `ext_crs`, `resampling`, `target_aligned_pixels`, `crop_to_cutline`, `cutline_all_touched`, `src_nodata`, `dst_nodata`, `src_alpha`, `dst_alpha`, `datatype`, `error_threshold`, `overview`, `kernel_version`, `grid_invariant`, `to_keys`, `to_vals`, `wo_keys`, `wo_vals`, `dst`, `format`, `compress`, `tile_size`, `bigtiff`, `co_keys`, `co_vals`, `cutline` = NULL, `init` = NULL) {
+`tr_warp_impl` <- function(`r`, `dst_crs`, `src_crs`, `res`, `extent`, `size`, `ext_crs`, `resampling`, `target_aligned_pixels`, `crop_to_cutline`, `cutline_all_touched`, `src_nodata`, `dst_nodata`, `src_alpha`, `dst_alpha`, `datatype`, `error_threshold`, `overview`, `kernel_version`, `grid_invariant`, `to_keys`, `to_vals`, `wo_keys`, `wo_vals`, `dst`, `format`, `compress`, `tile_size`, `bigtiff`, `copy_metadata`, `co_keys`, `co_vals`, `cutline` = NULL, `init` = NULL) {
   `r` <- .savvy_extract_ptr(`r`, "terrio::TrRast")
   `cutline` <- .savvy_extract_ptr(`cutline`, "terrio::TrVect")
   `init` <- .savvy_extract_ptr(`init`, "terrio::TrRast")
-  .savvy_wrap_TrRast(.Call(savvy_tr_warp_impl__impl, `r`, `dst_crs`, `src_crs`, `res`, `extent`, `size`, `ext_crs`, `resampling`, `target_aligned_pixels`, `crop_to_cutline`, `cutline_all_touched`, `src_nodata`, `dst_nodata`, `src_alpha`, `dst_alpha`, `datatype`, `error_threshold`, `overview`, `kernel_version`, `grid_invariant`, `to_keys`, `to_vals`, `wo_keys`, `wo_vals`, `dst`, `format`, `compress`, `tile_size`, `bigtiff`, `co_keys`, `co_vals`, `cutline`, `init`))
+  .savvy_wrap_TrRast(.Call(savvy_tr_warp_impl__impl, `r`, `dst_crs`, `src_crs`, `res`, `extent`, `size`, `ext_crs`, `resampling`, `target_aligned_pixels`, `crop_to_cutline`, `cutline_all_touched`, `src_nodata`, `dst_nodata`, `src_alpha`, `dst_alpha`, `datatype`, `error_threshold`, `overview`, `kernel_version`, `grid_invariant`, `to_keys`, `to_vals`, `wo_keys`, `wo_vals`, `dst`, `format`, `compress`, `tile_size`, `bigtiff`, `copy_metadata`, `co_keys`, `co_vals`, `cutline`, `init`))
+}
+
+
+`tr_warp_planned_bytes_impl` <- function(`r`, `dst_crs`, `src_crs`, `res`, `extent`, `size`, `ext_crs`, `resampling`, `target_aligned_pixels`, `crop_to_cutline`, `cutline_all_touched`, `src_nodata`, `dst_nodata`, `src_alpha`, `dst_alpha`, `datatype`, `error_threshold`, `overview`, `kernel_version`, `grid_invariant`, `to_keys`, `to_vals`, `wo_keys`, `wo_vals`, `has_init`, `cutline` = NULL) {
+  `r` <- .savvy_extract_ptr(`r`, "terrio::TrRast")
+  `cutline` <- .savvy_extract_ptr(`cutline`, "terrio::TrVect")
+  .Call(savvy_tr_warp_planned_bytes_impl__impl, `r`, `dst_crs`, `src_crs`, `res`, `extent`, `size`, `ext_crs`, `resampling`, `target_aligned_pixels`, `crop_to_cutline`, `cutline_all_touched`, `src_nodata`, `dst_nodata`, `src_alpha`, `dst_alpha`, `datatype`, `error_threshold`, `overview`, `kernel_version`, `grid_invariant`, `to_keys`, `to_vals`, `wo_keys`, `wo_vals`, `has_init`, `cutline`)
 }
 
 ### wrapper functions for TrMdim
@@ -795,4 +831,3 @@ class(`TrZonalPlan`) <- c("terrio::TrZonalPlan__bundle", "savvy_terrio__sealed")
 `print.terrio::TrZonalPlan__bundle` <- function(x, ...) {
   cat('terrio::TrZonalPlan\n')
 }
-

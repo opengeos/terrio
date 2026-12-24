@@ -107,6 +107,25 @@ mod tests {
         assert_eq!(opaque::<4>(file, &decoder, &mut rgba), fast);
         assert!(!fast || rgba.iter().eq(expected.as_chunks::<3>().0.iter().flat_map(|[r, g, b]| [r, g, b, &255])));
         assert_eq!(read_image(file, &mut decoder, &mut rgb).is_ok(), read.is_ok());
+        // What a CPU without AVX2 decodes, which the tests seldom run on.
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        if let Some(data) = lossy_frame(file) {
+            let (width, height) = decoder.dimensions();
+            let (width, height) = (width as usize, height as usize);
+            // No byte is right before.
+            let mut baseline: Vec<u8> = expected.iter().map(|v| !v).collect();
+            let decoded =
+                frame::decode_frame::<3>(sse2::Baseline, data, width, height, frame::Buffers::new(width, height).unwrap(), &mut baseline);
+            assert_eq!(decoded.is_some(), fast);
+            assert!(!fast || baseline == expected);
+            let mut baseline: Vec<u8> = rgba.iter().map(|v| !v).collect();
+            assert_eq!(
+                frame::decode_frame::<4>(sse2::Baseline, data, width, height, frame::Buffers::new(width, height).unwrap(), &mut baseline)
+                    .is_some(),
+                fast
+            );
+            assert!(!fast || baseline == rgba);
+        }
         fast
     }
 

@@ -2012,17 +2012,24 @@ impl LazyRaster {
     /// Assigns `srs` as the raster's CRS without reprojecting, as `gdal_translate -of VRT -a_srs`
     /// does (reference: GDAL 3.13.3). An unknown CRS removes it. Pixels are not read. Windows,
     /// overviews, [`LazyRaster::header`], [`LazyRaster::shared`] handles and writes report the
-    /// assigned CRS; the source file is unchanged.
+    /// assigned CRS; the source file is unchanged. Items that hold the text of a source's `.prj`
+    /// (`pcraster_prj_text`, `grass_ascii_prj_text` and the like) are dropped: it is no longer the CRS.
     pub fn assign_crs(&mut self, srs: &SpatialRef) {
         let known = !srs.is_unknown();
         let info = if known { srs.to_crs_info() } else { crate::raster::CrsInfo::default() };
+        let drop_text = |items: &mut Vec<(String, String)>| items.retain(|(k, _)| !k.ends_with("_prj_text"));
         match &mut self.inner {
             Inner::Tiff(t) => {
                 let tags = Arc::make_mut(&mut t.tags);
                 tags.epsg = info.epsg;
                 tags.crs = known.then_some(info);
+                drop_text(&mut tags.metadata);
             }
-            Inner::Memory(ds) | Inner::Source(ds, _) => Arc::make_mut(ds).raster.crs = info,
+            Inner::Memory(ds) | Inner::Source(ds, _) => {
+                let raster = &mut Arc::make_mut(ds).raster;
+                raster.crs = info;
+                drop_text(&mut raster.metadata);
+            }
         }
     }
 
@@ -4889,7 +4896,11 @@ impl TiffRaster {
         // A directory libtiff cannot read is refused here, before any pixel is decoded.
         tags.check_structure()?;
         let masks = crate::tiff_mask::find_masks(&mut source)?;
-        let len = source.seek(SeekFrom::End(0))?;
+        let len = match &source {
+            // A seek to the end would drop the buffer, and the header would be read again.
+            Source::File(file) => file.get_ref().len()?,
+            _ => source.seek(SeekFrom::End(0))?,
+        };
         source.seek(SeekFrom::Start(0))?;
         let tiff_err = limits.error();
         // The caller's limits, within the file's bounds (see `TiffReadLimits::tiff_within`).
@@ -6014,7 +6025,7 @@ const DECODERS_PER_COPY_THREAD: usize = 4;
 #[cfg(not(target_family = "wasm"))]
 fn copy_groups(bands: usize, chunks: usize) -> usize {
     // Two groups need twice the decoders a group keeps up with, and as many chunks: a smaller read
-    // does not ask for the thread count, which starts the pool.
+    // does not ask for the thread count.
     if bands < 2 || chunks < 2 * DECODERS_PER_COPY_THREAD {
         return 1;
     }
@@ -6336,9 +6347,9 @@ pub(crate) fn place<T: Copy>(out: &mut [T], vals: &[T], g: &ChunkGeom, w: Window
             let out = &mut out[band * band_len + dst..][..c1 - c0];
             // Whole pixels of 2 to 4 samples, as arrays: the copy is vectorized.
             match (g.spp, pixels) {
-                (2, Some(p)) if sample < 2 => sample_of::<T, 2>(out, p, sample),
-                (3, Some(p)) if sample < 3 => sample_of::<T, 3>(out, p, sample),
-                (4, Some(p)) if sample < 4 => sample_of::<T, 4>(out, p, sample),
+                (2, Some(p)) if sample < 2 => sample_of(out, p.as_chunks::<2>().0, sample),
+                (3, Some(p)) if sample < 3 => sample_of(out, p.as_chunks::<3>().0, sample),
+                (4, Some(p)) if sample < 4 => sample_of(out, p.as_chunks::<4>().0, sample),
                 _ => {
                     let src = vals.get(first + sample..).unwrap_or_default().iter().step_by(g.spp);
                     for (o, v) in out.iter_mut().zip(src) {
@@ -6350,10 +6361,12 @@ pub(crate) fn place<T: Copy>(out: &mut [T], vals: &[T], g: &ChunkGeom, w: Window
     }
 }
 
-/// Sample `sample` of each pixel of `N` samples, into `out`.
-fn sample_of<T: Copy, const N: usize>(out: &mut [T], pixels: &[T], sample: usize) {
-    for (o, p) in out.iter_mut().zip(pixels.as_chunks::<N>().0) {
-        *o = p[sample];
+crate::ops::window::avx2_rows! {
+    /// Sample `sample` of each pixel of `N` samples, into `out`.
+    fn sample_of[T: Copy, const N: usize](out: &mut [T], pixels: &[[T; N]], sample: usize) {
+        for (o, p) in out.iter_mut().zip(pixels) {
+            *o = p[sample];
+        }
     }
 }
 

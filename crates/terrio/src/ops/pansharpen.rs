@@ -23,8 +23,8 @@ mod blocks;
 pub mod vrt;
 
 use super::vrt::SourceRead;
-use super::{BandView, Grid, Resampling, build_raster, convert_value, type_range};
-use crate::raster::DataType;
+use super::{BandView, Grid, Resampling, convert_value, type_range};
+use crate::raster::{DataType, RasterData};
 use crate::{Error, RasterDataset, Result};
 
 /// One spectral input; all inputs contribute to pseudo-panchromatic intensity.
@@ -163,24 +163,24 @@ fn source_layout(ds: &RasterDataset, band: usize, bounds: (f64, f64, f64, f64), 
     })
 }
 
-/// Pad/crop a band to common bounds at its original resolution, as GDAL's adjustment VRT does.
-fn adjust(ds: &RasterDataset, band: usize, layout: &SourceLayout) -> Result<RasterDataset> {
-    if !layout.adjusted {
-        return super::translate::translate(ds, &super::translate::TranslateOptions { bands: vec![band], ..Default::default() });
+/// [`convert_value`] of each value (a zero loses its sign). The integers of 32 bits or less take a
+/// loop the compiler vectorizes.
+fn convert_all(values: &mut [f64], dtype: DataType) {
+    if matches!(dtype, DataType::U64 | DataType::I64 | DataType::F32 | DataType::F64) {
+        values.iter_mut().for_each(|v| *v = convert_value(*v, dtype));
+        return;
     }
-    let (width, height) = (layout.grid.width, layout.grid.height);
-    let (xoff, yoff) = layout.offset;
-    let mut values = filled(width.checked_mul(height).ok_or_else(|| bad("pansharpen grid too large"))?, 0.0)?;
-    let input = BandView::of(&ds.raster, band - 1);
-    for y in 0..height {
-        for x in 0..width {
-            let (sx, sy) = (x as isize + xoff, y as isize + yoff);
-            if sx >= 0 && sy >= 0 && sx < ds.raster.cols as isize && sy < ds.raster.rows as isize {
-                values[y * width + x] = input.get(sy as usize * ds.raster.cols + sx as usize);
-            }
-        }
+    let (low, high) = type_range(dtype);
+    for v in values {
+        let held = if v.is_nan() { 0.0 } else { *v };
+        let held = if held > low { held } else { low };
+        let held = if held < high { held } else { high };
+        // Adding 2^52 leaves no bits for a fraction: the nearest integer, or of two the even one.
+        let size = held.abs();
+        let nearest = (size + super::TWO_52) - super::TWO_52;
+        let nearest = nearest + if size - nearest == 0.5 { 1.0 } else { 0.0 };
+        *v = nearest.copysign(held);
     }
-    build_raster(layout.grid, vec![values], ds.raster.data_type, layout.nodata, &ds.crs(), |v, _| v)
 }
 
 /// The common materialized/virtual metadata plan. Building it never reads source pixels.
@@ -223,6 +223,48 @@ fn convolution(s: &SourceRead<'_>, width: usize, height: usize, work: DataType, 
     let first_row = yt.iter().map(|(start, _)| *start).min().unwrap_or(0);
     let last_row = yt.iter().map(|(start, weights)| start + weights.len()).max().unwrap_or(first_row);
     let size = width.checked_mul(last_row - first_row).ok_or_else(|| bad("pansharpen buffer size overflow"))?;
+    let count = width.checked_mul(height).ok_or_else(|| bad("pansharpen buffer size overflow"))?;
+    let finish = |values: &mut [f64]| {
+        if s.src_type != DataType::F64 {
+            values.iter_mut().for_each(|v| *v = *v as f32 as f64);
+        }
+        convert_all(values, s.src_type);
+        if let Some(invalid) = s.invalid_value {
+            let step = match s.src_type {
+                DataType::F32 | DataType::F64 => 1e-5,
+                integer if invalid == type_range(integer).0 => 1.0,
+                _ => -1.0,
+            };
+            values.iter_mut().filter(|v| **v == invalid).for_each(|v| *v += step);
+        }
+        if work != s.src_type {
+            convert_all(values, work);
+        }
+    };
+    // Without a masked sample every weight counts, so the sums of weights are the same along a row
+    // or a column and the loops run over whole rows: the same operations, in the same order.
+    let total = |taps: &[(usize, Vec<f64>)]| taps.iter().map(|(_, w)| w.iter().fold(0.0, |t, w| t + w)).collect::<Vec<f64>>();
+    let (x_totals, y_totals) = (total(&xt), total(&yt));
+    if s.valid.is_none_or(|m| m.iter().all(|v| *v)) && x_totals.iter().chain(&y_totals).all(|t| *t > 0.0) {
+        let mut horizontal = filled(size, 0.0)?;
+        let mut row = filled(s.width, 0.0)?;
+        for (y, out) in (first_row..last_row).zip(horizontal.chunks_exact_mut(width)) {
+            let samples = s.values.slice(y * s.width..(y + 1) * s.width);
+            row.iter_mut().enumerate().for_each(|(i, v)| *v = samples.get(i));
+            for ((out, (start, weights)), total) in out.iter_mut().zip(&xt).zip(&x_totals) {
+                *out = row[*start..][..weights.len()].iter().zip(weights).fold(0.0, |sum, (v, w)| sum + v * w) / total;
+            }
+        }
+        let mut result = filled(count, 0.0)?;
+        for ((out, (start, weights)), total) in result.chunks_exact_mut(width).zip(&yt).zip(&y_totals) {
+            for (w, row) in weights.iter().zip(horizontal[(start - first_row) * width..].chunks_exact(width)) {
+                out.iter_mut().zip(row).for_each(|(sum, v)| *sum += v * w);
+            }
+            out.iter_mut().for_each(|v| *v /= total);
+            finish(out);
+        }
+        return Ok(result);
+    }
     let mut horizontal = filled(size, 0.0)?;
     let mut coverage = filled(size, 0u8)?;
     for y in first_row..last_row {
@@ -247,10 +289,7 @@ fn convolution(s: &SourceRead<'_>, width: usize, height: usize, work: DataType, 
             }
         }
     }
-    let mut result = filled(
-        width.checked_mul(height).ok_or_else(|| bad("pansharpen buffer size overflow"))?,
-        convert_value(s.invalid_value.unwrap_or(0.0), work),
-    )?;
+    let mut result = filled(count, convert_value(s.invalid_value.unwrap_or(0.0), work))?;
     for (y, (start, weights)) in yt.iter().enumerate() {
         for x in 0..width {
             let (mut value, mut total) = (0.0, 0.0);
@@ -268,19 +307,9 @@ fn convolution(s: &SourceRead<'_>, width: usize, height: usize, work: DataType, 
                 }
             }
             if total > 0.0 && (!negative || s.valid.is_none() || longest >= weights.len() / 2) {
-                let raw = value / total;
-                let raw = if s.src_type == DataType::F64 { raw } else { raw as f32 as f64 };
-                let mut native = convert_value(raw, s.src_type);
-                if s.invalid_value == Some(native) {
-                    native = if matches!(s.src_type, DataType::F32 | DataType::F64) {
-                        native + 1e-5
-                    } else if native == type_range(s.src_type).0 {
-                        native + 1.0
-                    } else {
-                        native - 1.0
-                    };
-                }
-                result[y * width + x] = convert_value(native, work);
+                let out = &mut result[y * width + x];
+                *out = value / total;
+                finish(std::slice::from_mut(out));
             }
         }
     }
@@ -397,8 +426,7 @@ fn process_aligned(
     reads: &[SpectralRead],
 ) -> Result<RasterDataset> {
     let plan = plan(pan, spectral, o)?;
-    let pan = adjust(pan, o.pan_band, &plan.pan)?;
-    let bands = spectral.iter().zip(&plan.spectral).map(|(b, layout)| adjust(b.dataset, b.band, layout)).collect::<Result<Vec<_>>>()?;
+    let bands = spectral.iter().map(|b| b.dataset).collect::<Vec<_>>();
     let buffer_bytes = |ds: &RasterDataset| ds.raster.data.len().checked_mul(ds.raster.data_type.size_bytes());
     let mut remaining = bands
         .iter()
@@ -406,7 +434,7 @@ fn process_aligned(
         .ok_or_else(|| Error::ResourceLimit("pansharpen source buffers exceed the address space".into()))?;
     let retained_sources = reads
         .iter()
-        .fold(buffer_bytes(&pan), |total, read| total.and_then(|total| total.checked_add(read.mask.as_ref().map_or(0, Vec::capacity))))
+        .fold(buffer_bytes(pan), |total, read| total.and_then(|total| total.checked_add(read.mask.as_ref().map_or(0, Vec::capacity))))
         .ok_or_else(|| Error::ResourceLimit("pansharpen source masks exceed the address space".into()))?;
     let (weights, output, work, nodata) = (plan.weights, plan.output, plan.work, plan.nodata);
     let grid = plan.pan.grid;
@@ -414,9 +442,8 @@ fn process_aligned(
     let max = if matches!(work, DataType::U8 | DataType::U16) { o.bit_depth.map(|b| ((1u64 << b) - 1) as f64) } else { None };
     let mut values: Vec<Vec<f64>> = Vec::new();
     for (index, ds) in bands.into_iter().enumerate() {
-        // The current source is included by resampling_values; the other adjusted
-        // sources remain in the consuming iterator until their own turn.
-        remaining = buffer_bytes(&ds)
+        // The current source is included by resampling_values, not those that follow it.
+        remaining = buffer_bytes(ds)
             .and_then(|bytes| remaining.checked_sub(bytes))
             .ok_or_else(|| Error::ResourceLimit("pansharpen source buffers exceed the address space".into()))?;
         let geometry = &reads[index];
@@ -502,44 +529,64 @@ fn process_aligned(
         values.push(out);
     }
     let pan_values = super::band_f64(&pan.raster, 0);
-    let output_crs = pan.crs();
-    drop(pan);
     let no = nodata.map(|v| convert_value(v, work));
-    let dtype = plan.output_type;
-    let mut result = output.iter().map(|_| filled(n, 0.0)).collect::<Result<Vec<_>>>()?;
-    for p in 0..n {
-        let sum = weights.iter().zip(&values).map(|(w, b)| w * b[p]).sum::<f64>();
-        let invalid = no.is_some_and(|nd| pan_values[p] == nd || values.iter().any(|b| b[p] == nd) || sum == 0.0);
+    let count = n.checked_mul(output.len()).ok_or_else(|| bad("pansharpen output is too large"))?;
+    let mut result = blocks::allocate(plan.output_type, count)?;
+    // Some pixels at a time, whose bands are all in the processor's cache.
+    let (mut factor, mut invalid, mut sharp) = ([0.0; 1024], [false; 1024], [0.0; 1024]);
+    for from in (0..n).step_by(factor.len()) {
+        let part = from..n.min(from + factor.len());
+        let (factor, invalid, sharp) = (&mut factor[..part.len()], &mut invalid[..part.len()], &mut sharp[..part.len()]);
+        factor.fill(0.0);
+        for (w, band) in weights.iter().zip(&values) {
+            factor.iter_mut().zip(&band[part.clone()]).for_each(|(sum, v)| *sum += w * v);
+        }
+        if let Some(nd) = no {
+            for (i, (invalid, sum)) in invalid.iter_mut().zip(&*factor).enumerate() {
+                *invalid = pan_values[from + i] == nd || values.iter().any(|b| b[from + i] == nd) || *sum == 0.0;
+            }
+        }
+        for (sum, pan) in factor.iter_mut().zip(&pan_values[part.clone()]) {
+            *sum = if *sum == 0.0 { 0.0 } else { pan / *sum };
+        }
         for (i, b) in output.iter().enumerate() {
-            let v = if invalid {
-                no.unwrap()
-            } else {
-                let mut v = convert_value(values[*b - 1][p] * if sum == 0.0 { 0.0 } else { pan_values[p] / sum }, work);
-                if let Some(max) = max {
-                    v = v.min(max);
+            for ((v, value), factor) in sharp.iter_mut().zip(&values[*b - 1][part.clone()]).zip(&*factor) {
+                *v = value * factor;
+            }
+            convert_all(sharp, work);
+            if let Some(max) = max {
+                sharp.iter_mut().for_each(|v| *v = v.min(max));
+            }
+            if let Some(nd) = no {
+                let step = if work == DataType::F64 {
+                    1e-5
+                } else if nd == type_range(work).0 {
+                    1.0
+                } else {
+                    -1.0
+                };
+                for (v, invalid) in sharp.iter_mut().zip(&*invalid) {
+                    if *invalid {
+                        *v = nd;
+                    } else if *v == nd {
+                        *v += step;
+                    }
                 }
-                if no == Some(v) {
-                    v = if work == DataType::F64 {
-                        v + 1e-5
-                    } else if v == type_range(work).0 {
-                        v + 1.0
-                    } else {
-                        v - 1.0
-                    };
+            }
+            crate::pixel::with_data!(&mut result, result => {
+                for (out, v) in result[i * n + from..][..sharp.len()].iter_mut().zip(&*sharp) {
+                    *out = crate::pixel::Pixel::from_f64(*v);
                 }
-                v
-            };
-            result[i][p] = convert_value(v, dtype);
+            });
         }
     }
-    drop(values);
-    drop(pan_values);
-    build_raster(grid, result, dtype, nodata, &output_crs, |v, _| v)
+    super::build_raster_data(grid, result, output.len(), nodata, &pan.crs())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ops::build_raster;
     fn raster(values: Vec<Vec<f64>>, width: usize, height: usize, pixel: f64, dtype: DataType, nodata: Option<f64>) -> RasterDataset {
         build_raster(
             Grid { width, height, geo_transform: [0.0, pixel, 0.0, height as f64 * pixel, 0.0, -pixel] },
@@ -551,6 +598,62 @@ mod tests {
         )
         .unwrap()
     }
+    #[test]
+    fn converting_many_values_is_converting_each() {
+        let mut values = vec![f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, 0.49999999999999994, 1e300, -1e300];
+        for whole in [0.0, 1.0, 127.0, 128.0, 254.0, 255.0, 32767.0, 65534.0, 65535.0, 4294967295.0] {
+            values.extend([whole, whole + 0.25, whole + 0.5, whole + 0.75, -whole - 0.25, -whole - 0.5, -whole - 1.5]);
+        }
+        use DataType::*;
+        for dtype in [U8, I8, U16, I16, U32, I32, U64, I64, F32, F64] {
+            let mut converted = values.clone();
+            convert_all(&mut converted, dtype);
+            for (value, converted) in values.iter().zip(converted) {
+                let expected = convert_value(*value, dtype);
+                assert!(converted == expected || (converted.is_nan() && expected.is_nan()), "{value} as {dtype:?}: {converted}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_masked_sample_changes_only_the_pixels_near_it() {
+        use Resampling::*;
+        let sample = |i: usize| ((i * 7919) % 251 + 1) as f64;
+        for dtype in [DataType::U8, DataType::U16, DataType::I16, DataType::F32, DataType::F64] {
+            let pan = raster(vec![(0..128 * 128).map(sample).collect()], 128, 128, 1.0, dtype, Some(0.0));
+            for resampling in [Nearest, Bilinear, Cubic, CubicSpline, Lanczos, Average] {
+                let sharpen = |hole: bool| {
+                    let mut values = [5, 11].map(|shift| (0..64 * 64).map(|i| sample(i + shift)).collect::<Vec<_>>());
+                    values[0][0] = if hole { 0.0 } else { values[0][0] };
+                    let spectral = raster(values.to_vec(), 64, 64, 2.0, dtype, Some(0.0));
+                    let bands = [1, 2].map(|band| SpectralBand { dataset: &spectral, band });
+                    let out = pansharpen(&pan, &bands, &PansharpenOptions { resampling, ..Default::default() }).unwrap();
+                    crate::ops::band_f64(&out.raster, 0)
+                };
+                let (whole, masked) = (sharpen(false), sharpen(true));
+                assert!(whole != masked, "{dtype:?} {resampling:?}");
+                for i in (0..128 * 128).filter(|i| i % 128 >= 12 || i / 128 >= 12) {
+                    assert_eq!(whole[i], masked[i], "{dtype:?} {resampling:?} pixel {i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_number_of_threads_changes_no_pixel() {
+        let sample = |i: usize| ((i * 7919) % 251 + 1) as f64;
+        let (width, height) = (2 * blocks::BLOCK + 40, blocks::BLOCK + 30);
+        let pan = raster(vec![(0..width * height).map(sample).collect()], width, height, 1.0, DataType::U8, None);
+        let values = [9, 14].map(|shift| (0..width * height / 4).map(|i| sample(i + shift)).collect::<Vec<_>>());
+        let spectral = raster(values.to_vec(), width / 2, height / 2, 2.0, DataType::U8, None);
+        let bands = [1, 2].map(|band| SpectralBand { dataset: &spectral, band });
+        let sharpen = |threads| crate::par::with_thread_limit(threads, || pansharpen(&pan, &bands, &Default::default()).unwrap());
+        let (one, many) = (sharpen(1), sharpen(4));
+        for band in [0, 1] {
+            assert!(crate::ops::band_f64(&one.raster, band) == crate::ops::band_f64(&many.raster, band), "band {band}");
+        }
+    }
+
     #[test]
     fn unequal_resolution_weights_selection_and_integer_working_type() {
         let pan = raster(vec![vec![80.0; 16]], 4, 4, 1.0, DataType::U16, None);

@@ -80,7 +80,7 @@ mod native {
         }
         THREAD_LIMIT.compare_exchange(0, threads, Ordering::Relaxed, Ordering::Relaxed).map_err(|state| {
             crate::Error::InvalidArgument(if state == DEFAULT_THREADS {
-                "terrio's native thread pool has already started".into()
+                "terrio's default number of threads is already in use: set the limit before the first parallel operation".into()
             } else {
                 "terrio's native thread limit has already been set".into()
             })
@@ -188,6 +188,54 @@ mod native {
         }
     }
 
+    /// The number of threads of this process's pool, without starting it. Asked for, it settles
+    /// whether a limit was set, as starting the pool does.
+    pub(super) fn pool_threads() -> usize {
+        match started() {
+            Some(pool) => pool.current_num_threads(),
+            None => {
+                #[cfg(unix)]
+                register();
+                settled_threads(FORKS.load(Ordering::Acquire))
+            }
+        }
+    }
+
+    /// The number of threads the pool of a process of `forks` forks starts with: the limit set, else
+    /// rayon's default, computed once a process (it reads files on Linux) and kept.
+    fn settled_threads(forks: u64) -> usize {
+        // The forks, and the threads in the low 32 bits: 0 before the first process asks. No lock,
+        // which a fork could leave held in the child.
+        static DEFAULT: AtomicU64 = AtomicU64::new(0);
+        let _ = THREAD_LIMIT.compare_exchange(0, DEFAULT_THREADS, Ordering::Relaxed, Ordering::Relaxed);
+        if let Some(limit) = explicit_thread_limit() {
+            return limit;
+        }
+        let kept = DEFAULT.load(Ordering::Acquire);
+        let threads = kept & u64::from(u32::MAX);
+        if threads > 0 && kept >> 32 == forks & u64::from(u32::MAX) {
+            return threads as usize;
+        }
+        let cores = || std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        let threads = default_threads(|name| std::env::var(name).ok(), cores).clamp(1, rayon::max_num_threads().min(u32::MAX as usize));
+        // Threads asking at once keep the first one's answer.
+        match DEFAULT.compare_exchange(kept, forks << 32 | threads as u64, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => threads,
+            Err(other) => (other & u64::from(u32::MAX)) as usize,
+        }
+    }
+
+    /// The threads rayon starts a pool with when it is given no number (rayon-core 1.13,
+    /// `ThreadPoolBuilder::get_num_threads`), from the environment and the number of cores.
+    pub(super) fn default_threads(var: impl Fn(&str) -> Option<String>, cores: impl FnOnce() -> usize) -> usize {
+        let number = |name| var(name).and_then(|v| v.parse::<usize>().ok());
+        match (number("RAYON_NUM_THREADS"), number("RAYON_RS_NUM_CPUS")) {
+            (Some(threads @ 1..), _) => threads,
+            (None, Some(threads @ 1..)) => threads,
+            _ => cores(),
+        }
+    }
+
     /// Starts this process's pool, `seen` being the one published, if any, which another process
     /// started (this process's parent), unless another thread starts this process's first.
     #[cold]
@@ -205,9 +253,8 @@ mod native {
         // an uninitialized value (computed again on its own thread). Under memory pressure, a
         // decoder that panics on a failed allocation (`ruzstd`'s ring buffer did, in the EPSG table
         // `crs::prefetch` loads) thus no longer aborts a process that would answer.
-        let _ = THREAD_LIMIT.compare_exchange(0, DEFAULT_THREADS, Ordering::Relaxed, Ordering::Relaxed);
         let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(explicit_thread_limit().unwrap_or(0))
+            .num_threads(settled_threads(forks))
             .thread_name(|i| format!("terrio-par-{i}"))
             .panic_handler(|_| {})
             .build()
@@ -491,7 +538,8 @@ pub(crate) fn fork_safe() {
 /// # Errors
 ///
 /// Returns [`crate::Error::InvalidArgument`] if the count is zero or exceeds the pool's
-/// supported limit, if the limit has already been set, or if pool startup has begun.
+/// supported limit, if the limit has already been set, or if pool startup has begun or an
+/// operation has already shared its work out by the default number of threads.
 ///
 /// ```no_run
 /// fn main() -> terrio::Result<()> {
@@ -953,11 +1001,13 @@ pub(crate) fn may_wait_for_others() -> bool {
     }
 }
 
-/// The number of threads in terrio's pool, ignoring any per-thread scoped limit.
+/// The number of threads in terrio's pool, ignoring any per-thread scoped limit. It does not start
+/// the pool: a read that decodes on threads of its own would have the pool's, looking for work,
+/// compete with them.
 pub(crate) fn pool_threads() -> usize {
     #[cfg(not(target_family = "wasm"))]
     {
-        native::pool().current_num_threads()
+        native::pool_threads()
     }
     #[cfg(target_family = "wasm")]
     {
@@ -1657,6 +1707,33 @@ pub(crate) fn alone(secs: u64, scenario: impl FnOnce() -> bool) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pool_threads_registers_fork_handler_before_caching_default() {
+        alone(30, || {
+            assert!(native::started().is_none());
+            assert!(pool_threads() >= 1);
+            let before = fork_generation();
+            let exit = in_child(15, || fork_generation() > before);
+            assert_eq!(exit, Some(0));
+            true
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn the_default_thread_count_follows_rayons_rules() {
+        let threads = |vars: &[(&str, &str)]| {
+            native::default_threads(|name| vars.iter().find(|(n, _)| *n == name).map(|(_, v)| (*v).to_string()), || 7)
+        };
+        assert_eq!(threads(&[]), 7);
+        assert_eq!(threads(&[("RAYON_NUM_THREADS", "3")]), 3);
+        assert_eq!(threads(&[("RAYON_NUM_THREADS", "0"), ("RAYON_RS_NUM_CPUS", "5")]), 7);
+        assert_eq!(threads(&[("RAYON_NUM_THREADS", "many"), ("RAYON_RS_NUM_CPUS", "5")]), 5);
+        assert_eq!(threads(&[("RAYON_RS_NUM_CPUS", "0")]), 7);
+        assert_eq!(pool_threads(), native::pool().current_num_threads());
+    }
+
     #[test]
     fn initialized_range_keeps_order_and_serial_scratch() {
         let init_count = std::sync::atomic::AtomicUsize::new(0);

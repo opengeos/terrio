@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 """Generate crates/terrio-crs/tests/data/keyword_order.json: WKT 2 CRSs with two nodes where
-PROJ 9.9.0 reads one, which it takes in the CRS's own order whatever their keywords
+PROJ 9.9.1 reads one, which it takes in the CRS's own order whatever their keywords
 (opengeos/terrio#1058 step 1b): two datum nodes (`TRF`, `GEODETICDATUM` and `DATUM`), two
 ellipsoid nodes (`SPHEROID` and `ELLIPSOID`), and two base CRSs (`BASEGEODCRS` and
 `BASEGEOGCRS`), one on WGS 84 and one on OSGB36's Airy 1830.

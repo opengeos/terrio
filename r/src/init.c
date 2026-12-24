@@ -74,8 +74,18 @@ SEXP savvy_tr_dem_impl__impl(SEXP c_arg__r, SEXP c_arg__processing, SEXP c_arg__
     return handle_result(res);
 }
 
+SEXP savvy_tr_dem_planned_bytes_impl__impl(SEXP c_arg__r, SEXP c_arg__processing, SEXP c_arg__color_file, SEXP c_arg__band, SEXP c_arg__z, SEXP c_arg__scale, SEXP c_arg__xscale, SEXP c_arg__yscale, SEXP c_arg__azimuth, SEXP c_arg__altitude, SEXP c_arg__combined, SEXP c_arg__multidirectional, SEXP c_arg__igor, SEXP c_arg__alg, SEXP c_arg__percent, SEXP c_arg__trigonometric, SEXP c_arg__zero_for_flat, SEXP c_arg__compute_edges, SEXP c_arg__alpha, SEXP c_arg__exact_color_entry, SEXP c_arg__nearest_color_entry, SEXP c_arg__kernel_version) {
+    SEXP res = savvy_tr_dem_planned_bytes_impl__ffi(c_arg__r, c_arg__processing, c_arg__color_file, c_arg__band, c_arg__z, c_arg__scale, c_arg__xscale, c_arg__yscale, c_arg__azimuth, c_arg__altitude, c_arg__combined, c_arg__multidirectional, c_arg__igor, c_arg__alg, c_arg__percent, c_arg__trigonometric, c_arg__zero_for_flat, c_arg__compute_edges, c_arg__alpha, c_arg__exact_color_entry, c_arg__nearest_color_entry, c_arg__kernel_version);
+    return handle_result(res);
+}
+
 SEXP savvy_tr_drivers_impl__impl(SEXP c_arg__available_only) {
     SEXP res = savvy_tr_drivers_impl__ffi(c_arg__available_only);
+    return handle_result(res);
+}
+
+SEXP savvy_tr_fill_nodata_impl__impl(SEXP c_arg__r, SEXP c_arg__dst, SEXP c_arg__band, SEXP c_arg__max_distance, SEXP c_arg__interpolation, SEXP c_arg__smoothing_iterations, SEXP c_arg__format, SEXP c_arg__compress, SEXP c_arg__tile_size, SEXP c_arg__bigtiff, SEXP c_arg__co_keys, SEXP c_arg__co_vals, SEXP c_arg__mask) {
+    SEXP res = savvy_tr_fill_nodata_impl__ffi(c_arg__r, c_arg__dst, c_arg__band, c_arg__max_distance, c_arg__interpolation, c_arg__smoothing_iterations, c_arg__format, c_arg__compress, c_arg__tile_size, c_arg__bigtiff, c_arg__co_keys, c_arg__co_vals, c_arg__mask);
     return handle_result(res);
 }
 
@@ -109,6 +119,16 @@ SEXP savvy_tr_list_layers_impl__impl(SEXP c_arg__path) {
     return handle_result(res);
 }
 
+SEXP savvy_tr_mdim_local_source_path_impl__impl(SEXP c_arg__path) {
+    SEXP res = savvy_tr_mdim_local_source_path_impl__ffi(c_arg__path);
+    return handle_result(res);
+}
+
+SEXP savvy_tr_mdim_reopen_path_impl__impl(SEXP c_arg__path) {
+    SEXP res = savvy_tr_mdim_reopen_path_impl__ffi(c_arg__path);
+    return handle_result(res);
+}
+
 SEXP savvy_tr_network_stats_impl__impl(void) {
     SEXP res = savvy_tr_network_stats_impl__ffi();
     return handle_result(res);
@@ -124,13 +144,13 @@ SEXP savvy_tr_parse_crs_impl__impl(SEXP c_arg__crs) {
     return handle_result(res);
 }
 
-SEXP savvy_tr_project_xy_impl__impl(SEXP c_arg__x, SEXP c_arg__y, SEXP c_arg__from_crs, SEXP c_arg__to_crs) {
-    SEXP res = savvy_tr_project_xy_impl__ffi(c_arg__x, c_arg__y, c_arg__from_crs, c_arg__to_crs);
+SEXP savvy_tr_project_xy_impl__impl(SEXP c_arg__x, SEXP c_arg__y, SEXP c_arg__z, SEXP c_arg__has_z, SEXP c_arg__from_crs, SEXP c_arg__to_crs, SEXP c_arg__src_epoch, SEXP c_arg__dst_epoch, SEXP c_arg__allow_ballpark, SEXP c_arg__only_best, SEXP c_arg__promote_to_3d) {
+    SEXP res = savvy_tr_project_xy_impl__ffi(c_arg__x, c_arg__y, c_arg__z, c_arg__has_z, c_arg__from_crs, c_arg__to_crs, c_arg__src_epoch, c_arg__dst_epoch, c_arg__allow_ballpark, c_arg__only_best, c_arg__promote_to_3d);
     return handle_result(res);
 }
 
-SEXP savvy_tr_rasterize_impl__impl(SEXP c_arg__v, SEXP c_arg__burn, SEXP c_arg__attribute, SEXP c_arg__where_clause, SEXP c_arg__res, SEXP c_arg__extent, SEXP c_arg__size, SEXP c_arg__target_aligned_pixels, SEXP c_arg__datatype, SEXP c_arg__init, SEXP c_arg__nodata, SEXP c_arg__all_touched, SEXP c_arg__add, SEXP c_arg__crs, SEXP c_arg__like, SEXP c_arg__background) {
-    SEXP res = savvy_tr_rasterize_impl__ffi(c_arg__v, c_arg__burn, c_arg__attribute, c_arg__where_clause, c_arg__res, c_arg__extent, c_arg__size, c_arg__target_aligned_pixels, c_arg__datatype, c_arg__init, c_arg__nodata, c_arg__all_touched, c_arg__add, c_arg__crs, c_arg__like, c_arg__background);
+SEXP savvy_tr_rasterize_impl__impl(SEXP c_arg__v, SEXP c_arg__burn, SEXP c_arg__attribute, SEXP c_arg__where_clause, SEXP c_arg__res, SEXP c_arg__extent, SEXP c_arg__size, SEXP c_arg__target_aligned_pixels, SEXP c_arg__datatype, SEXP c_arg__init, SEXP c_arg__nodata, SEXP c_arg__all_touched, SEXP c_arg__add, SEXP c_arg__crs, SEXP c_arg__layers, SEXP c_arg__like, SEXP c_arg__background) {
+    SEXP res = savvy_tr_rasterize_impl__ffi(c_arg__v, c_arg__burn, c_arg__attribute, c_arg__where_clause, c_arg__res, c_arg__extent, c_arg__size, c_arg__target_aligned_pixels, c_arg__datatype, c_arg__init, c_arg__nodata, c_arg__all_touched, c_arg__add, c_arg__crs, c_arg__layers, c_arg__like, c_arg__background);
     return handle_result(res);
 }
 
@@ -164,6 +184,11 @@ SEXP savvy_tr_validate_cog_path_impl__impl(SEXP c_arg__path, SEXP c_arg__strict,
     return handle_result(res);
 }
 
+SEXP savvy_tr_vect_arrow_schema_impl__impl(SEXP c_arg__v, SEXP c_arg__schema_xptr, SEXP c_arg__geometry_encoding, SEXP c_arg__coordinates, SEXP c_arg__geometry_column, SEXP c_arg__fid_column) {
+    SEXP res = savvy_tr_vect_arrow_schema_impl__ffi(c_arg__v, c_arg__schema_xptr, c_arg__geometry_encoding, c_arg__coordinates, c_arg__geometry_column, c_arg__fid_column);
+    return handle_result(res);
+}
+
 SEXP savvy_tr_vect_from_arrow_ipc_impl__impl(SEXP c_arg__ipc_bytes, SEXP c_arg__layer_name, SEXP c_arg__crs) {
     SEXP res = savvy_tr_vect_from_arrow_ipc_impl__ffi(c_arg__ipc_bytes, c_arg__layer_name, c_arg__crs);
     return handle_result(res);
@@ -189,8 +214,13 @@ SEXP savvy_tr_version_impl__impl(void) {
     return handle_result(res);
 }
 
-SEXP savvy_tr_warp_impl__impl(SEXP c_arg__r, SEXP c_arg__dst_crs, SEXP c_arg__src_crs, SEXP c_arg__res, SEXP c_arg__extent, SEXP c_arg__size, SEXP c_arg__ext_crs, SEXP c_arg__resampling, SEXP c_arg__target_aligned_pixels, SEXP c_arg__crop_to_cutline, SEXP c_arg__cutline_all_touched, SEXP c_arg__src_nodata, SEXP c_arg__dst_nodata, SEXP c_arg__src_alpha, SEXP c_arg__dst_alpha, SEXP c_arg__datatype, SEXP c_arg__error_threshold, SEXP c_arg__overview, SEXP c_arg__kernel_version, SEXP c_arg__grid_invariant, SEXP c_arg__to_keys, SEXP c_arg__to_vals, SEXP c_arg__wo_keys, SEXP c_arg__wo_vals, SEXP c_arg__dst, SEXP c_arg__format, SEXP c_arg__compress, SEXP c_arg__tile_size, SEXP c_arg__bigtiff, SEXP c_arg__co_keys, SEXP c_arg__co_vals, SEXP c_arg__cutline, SEXP c_arg__init) {
-    SEXP res = savvy_tr_warp_impl__ffi(c_arg__r, c_arg__dst_crs, c_arg__src_crs, c_arg__res, c_arg__extent, c_arg__size, c_arg__ext_crs, c_arg__resampling, c_arg__target_aligned_pixels, c_arg__crop_to_cutline, c_arg__cutline_all_touched, c_arg__src_nodata, c_arg__dst_nodata, c_arg__src_alpha, c_arg__dst_alpha, c_arg__datatype, c_arg__error_threshold, c_arg__overview, c_arg__kernel_version, c_arg__grid_invariant, c_arg__to_keys, c_arg__to_vals, c_arg__wo_keys, c_arg__wo_vals, c_arg__dst, c_arg__format, c_arg__compress, c_arg__tile_size, c_arg__bigtiff, c_arg__co_keys, c_arg__co_vals, c_arg__cutline, c_arg__init);
+SEXP savvy_tr_warp_impl__impl(SEXP c_arg__r, SEXP c_arg__dst_crs, SEXP c_arg__src_crs, SEXP c_arg__res, SEXP c_arg__extent, SEXP c_arg__size, SEXP c_arg__ext_crs, SEXP c_arg__resampling, SEXP c_arg__target_aligned_pixels, SEXP c_arg__crop_to_cutline, SEXP c_arg__cutline_all_touched, SEXP c_arg__src_nodata, SEXP c_arg__dst_nodata, SEXP c_arg__src_alpha, SEXP c_arg__dst_alpha, SEXP c_arg__datatype, SEXP c_arg__error_threshold, SEXP c_arg__overview, SEXP c_arg__kernel_version, SEXP c_arg__grid_invariant, SEXP c_arg__to_keys, SEXP c_arg__to_vals, SEXP c_arg__wo_keys, SEXP c_arg__wo_vals, SEXP c_arg__dst, SEXP c_arg__format, SEXP c_arg__compress, SEXP c_arg__tile_size, SEXP c_arg__bigtiff, SEXP c_arg__copy_metadata, SEXP c_arg__co_keys, SEXP c_arg__co_vals, SEXP c_arg__cutline, SEXP c_arg__init) {
+    SEXP res = savvy_tr_warp_impl__ffi(c_arg__r, c_arg__dst_crs, c_arg__src_crs, c_arg__res, c_arg__extent, c_arg__size, c_arg__ext_crs, c_arg__resampling, c_arg__target_aligned_pixels, c_arg__crop_to_cutline, c_arg__cutline_all_touched, c_arg__src_nodata, c_arg__dst_nodata, c_arg__src_alpha, c_arg__dst_alpha, c_arg__datatype, c_arg__error_threshold, c_arg__overview, c_arg__kernel_version, c_arg__grid_invariant, c_arg__to_keys, c_arg__to_vals, c_arg__wo_keys, c_arg__wo_vals, c_arg__dst, c_arg__format, c_arg__compress, c_arg__tile_size, c_arg__bigtiff, c_arg__copy_metadata, c_arg__co_keys, c_arg__co_vals, c_arg__cutline, c_arg__init);
+    return handle_result(res);
+}
+
+SEXP savvy_tr_warp_planned_bytes_impl__impl(SEXP c_arg__r, SEXP c_arg__dst_crs, SEXP c_arg__src_crs, SEXP c_arg__res, SEXP c_arg__extent, SEXP c_arg__size, SEXP c_arg__ext_crs, SEXP c_arg__resampling, SEXP c_arg__target_aligned_pixels, SEXP c_arg__crop_to_cutline, SEXP c_arg__cutline_all_touched, SEXP c_arg__src_nodata, SEXP c_arg__dst_nodata, SEXP c_arg__src_alpha, SEXP c_arg__dst_alpha, SEXP c_arg__datatype, SEXP c_arg__error_threshold, SEXP c_arg__overview, SEXP c_arg__kernel_version, SEXP c_arg__grid_invariant, SEXP c_arg__to_keys, SEXP c_arg__to_vals, SEXP c_arg__wo_keys, SEXP c_arg__wo_vals, SEXP c_arg__has_init, SEXP c_arg__cutline) {
+    SEXP res = savvy_tr_warp_planned_bytes_impl__ffi(c_arg__r, c_arg__dst_crs, c_arg__src_crs, c_arg__res, c_arg__extent, c_arg__size, c_arg__ext_crs, c_arg__resampling, c_arg__target_aligned_pixels, c_arg__crop_to_cutline, c_arg__cutline_all_touched, c_arg__src_nodata, c_arg__dst_nodata, c_arg__src_alpha, c_arg__dst_alpha, c_arg__datatype, c_arg__error_threshold, c_arg__overview, c_arg__kernel_version, c_arg__grid_invariant, c_arg__to_keys, c_arg__to_vals, c_arg__wo_keys, c_arg__wo_vals, c_arg__has_init, c_arg__cutline);
     return handle_result(res);
 }
 
@@ -562,30 +592,36 @@ static const R_CallMethodDef CallEntries[] = {
     {"savvy_tr_crop_bbox_impl__impl", (DL_FUNC) &savvy_tr_crop_bbox_impl__impl, 3},
     {"savvy_tr_crop_vect_impl__impl", (DL_FUNC) &savvy_tr_crop_vect_impl__impl, 3},
     {"savvy_tr_dem_impl__impl", (DL_FUNC) &savvy_tr_dem_impl__impl, 30},
+    {"savvy_tr_dem_planned_bytes_impl__impl", (DL_FUNC) &savvy_tr_dem_planned_bytes_impl__impl, 22},
     {"savvy_tr_drivers_impl__impl", (DL_FUNC) &savvy_tr_drivers_impl__impl, 1},
+    {"savvy_tr_fill_nodata_impl__impl", (DL_FUNC) &savvy_tr_fill_nodata_impl__impl, 13},
     {"savvy_tr_get_path_specific_option_impl__impl", (DL_FUNC) &savvy_tr_get_path_specific_option_impl__impl, 2},
     {"savvy_tr_info_path_impl__impl", (DL_FUNC) &savvy_tr_info_path_impl__impl, 2},
     {"savvy_tr_interpolate_na_impl__impl", (DL_FUNC) &savvy_tr_interpolate_na_impl__impl, 5},
     {"savvy_tr_is_geometry_text_impl__impl", (DL_FUNC) &savvy_tr_is_geometry_text_impl__impl, 1},
     {"savvy_tr_is_null_xptr_impl__impl", (DL_FUNC) &savvy_tr_is_null_xptr_impl__impl, 1},
     {"savvy_tr_list_layers_impl__impl", (DL_FUNC) &savvy_tr_list_layers_impl__impl, 1},
+    {"savvy_tr_mdim_local_source_path_impl__impl", (DL_FUNC) &savvy_tr_mdim_local_source_path_impl__impl, 1},
+    {"savvy_tr_mdim_reopen_path_impl__impl", (DL_FUNC) &savvy_tr_mdim_reopen_path_impl__impl, 1},
     {"savvy_tr_network_stats_impl__impl", (DL_FUNC) &savvy_tr_network_stats_impl__impl, 0},
     {"savvy_tr_open_bytes_impl__impl", (DL_FUNC) &savvy_tr_open_bytes_impl__impl, 3},
     {"savvy_tr_parse_crs_impl__impl", (DL_FUNC) &savvy_tr_parse_crs_impl__impl, 1},
-    {"savvy_tr_project_xy_impl__impl", (DL_FUNC) &savvy_tr_project_xy_impl__impl, 4},
-    {"savvy_tr_rasterize_impl__impl", (DL_FUNC) &savvy_tr_rasterize_impl__impl, 16},
+    {"savvy_tr_project_xy_impl__impl", (DL_FUNC) &savvy_tr_project_xy_impl__impl, 11},
+    {"savvy_tr_rasterize_impl__impl", (DL_FUNC) &savvy_tr_rasterize_impl__impl, 17},
     {"savvy_tr_reset_network_stats_impl__impl", (DL_FUNC) &savvy_tr_reset_network_stats_impl__impl, 0},
     {"savvy_tr_sample_impl__impl", (DL_FUNC) &savvy_tr_sample_impl__impl, 11},
     {"savvy_tr_set_path_specific_option_impl__impl", (DL_FUNC) &savvy_tr_set_path_specific_option_impl__impl, 4},
     {"savvy_tr_threads_impl__impl", (DL_FUNC) &savvy_tr_threads_impl__impl, 1},
     {"savvy_tr_validate_cog_bytes_impl__impl", (DL_FUNC) &savvy_tr_validate_cog_bytes_impl__impl, 5},
     {"savvy_tr_validate_cog_path_impl__impl", (DL_FUNC) &savvy_tr_validate_cog_path_impl__impl, 5},
+    {"savvy_tr_vect_arrow_schema_impl__impl", (DL_FUNC) &savvy_tr_vect_arrow_schema_impl__impl, 6},
     {"savvy_tr_vect_from_arrow_ipc_impl__impl", (DL_FUNC) &savvy_tr_vect_from_arrow_ipc_impl__impl, 3},
     {"savvy_tr_vect_from_arrow_stream_impl__impl", (DL_FUNC) &savvy_tr_vect_from_arrow_stream_impl__impl, 3},
     {"savvy_tr_vect_to_arrow_ipc_impl__impl", (DL_FUNC) &savvy_tr_vect_to_arrow_ipc_impl__impl, 5},
     {"savvy_tr_vect_to_arrow_stream_impl__impl", (DL_FUNC) &savvy_tr_vect_to_arrow_stream_impl__impl, 6},
     {"savvy_tr_version_impl__impl", (DL_FUNC) &savvy_tr_version_impl__impl, 0},
-    {"savvy_tr_warp_impl__impl", (DL_FUNC) &savvy_tr_warp_impl__impl, 33},
+    {"savvy_tr_warp_impl__impl", (DL_FUNC) &savvy_tr_warp_impl__impl, 34},
+    {"savvy_tr_warp_planned_bytes_impl__impl", (DL_FUNC) &savvy_tr_warp_planned_bytes_impl__impl, 26},
     {"savvy_TrMdim_array__impl", (DL_FUNC) &savvy_TrMdim_array__impl, 2},
     {"savvy_TrMdim_array_paths__impl", (DL_FUNC) &savvy_TrMdim_array_paths__impl, 1},
     {"savvy_TrMdim_group_paths__impl", (DL_FUNC) &savvy_TrMdim_group_paths__impl, 1},

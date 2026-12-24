@@ -35,7 +35,8 @@ tr_warp(
   tile_size = NULL,
   bigtiff = FALSE,
   options = NULL,
-  overwrite = FALSE
+  overwrite = FALSE,
+  copy_metadata = TRUE
 )
 }
 \arguments{
@@ -113,21 +114,24 @@ option, else \code{"3.13"}.}
 independent of tiling/windows, \code{FALSE} selects GDAL's chunk-dependent
 sampling, and \code{NULL} (default) follows \code{TERRIO_WARP_GRID} / core default.}
 
-\item{transformer_options}{Optional named list or named character vector of
-transformer options (matching \code{gdalwarp -to}).}
+\item{transformer_options}{Optional named list, named vector, or \code{"KEY=VALUE"}
+character strings of transformer options (matching \code{gdalwarp -to}).}
 
-\item{warp_options}{Optional named list or named character vector of warp
-options (matching \code{gdalwarp -wo}): \code{SOURCE_EXTRA} (integer) and
-\code{SAMPLE_STEPS} (only \code{"ALL"} is accepted). Unsupported keys or values
-error.}
+\item{warp_options}{Optional named list, named vector, or \code{"KEY=VALUE"}
+character strings of warp options (matching \code{gdalwarp -wo}):
+\code{SOURCE_EXTRA} (integer) and \code{SAMPLE_STEPS} (only \code{"ALL"} is accepted).
+Unsupported keys or values error.}
 
 \item{init}{Optional \code{terrio_rast} holding initial values for the output
-grid; pixels no valid source pixel reaches keep those values.}
+grid; pixels no valid source pixel reaches keep those values. Passing
+\code{init} reads the whole source and \code{init} rasters into memory.}
 
 \item{dst}{Optional output path. The result is written there and \code{tr_warp()}
-returns it opened lazily. Warped VRT output (\code{.vrt} or \code{format = "VRT"})
-is supported for single-source path-backed rasters without \code{cutline},
-\code{compress}, \code{tile_size}, \code{bigtiff}, \code{options}, or \code{init};
+returns it opened lazily. Without \code{dst}, results larger than
+\code{getOption("terrio.warn_memory_bytes", 2 * 1024^3)} (2 GiB by default)
+emit a warning before computing pixels. Warped VRT output (\code{.vrt} or
+\code{format = "VRT"}) is supported for single-source path-backed rasters
+without \code{cutline}, \code{compress}, \code{tile_size}, \code{bigtiff}, \code{options}, or \code{init};
 VRT output maps \code{"auto"} alpha handling to \code{"none"}.}
 
 \item{format}{Output format name for \code{dst} (e.g. \code{"GTiff"}, \code{"COG"});
@@ -139,11 +143,15 @@ default from the file extension.}
 
 \item{bigtiff}{Logical; write a BigTIFF to \code{dst}.}
 
-\item{options}{Named list or named character vector of creation options
-for \code{dst}; names are case-insensitive and must be unique.}
+\item{options}{Named list, named vector, or \code{"KEY=VALUE"} character strings
+of creation options for \code{dst}; names are case-insensitive and must be
+unique.}
 
 \item{overwrite}{Logical; when \code{FALSE} (default), refuse to replace an
 existing file at \code{dst}.}
+
+\item{copy_metadata}{Logical; copy the metadata items, band descriptions and
+units of \code{x} (default). \code{FALSE} leaves them out, as \code{gdalwarp -nomd}.}
 }
 \value{
 A warped \code{terrio_rast}: in memory, or opened lazily from \code{dst}.

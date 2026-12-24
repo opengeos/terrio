@@ -251,6 +251,11 @@ When naive and timezone-aware strings appear together, the default treats naive
 values as UTC before conversion. With `mixed_offsets_as_utc=False`, naive values
 remain naive and aware values retain their offsets in the object column.
 
+`read_dataframe` reads a field that holds lists (a GeoParquet list column such as an embedding, a
+GeoJSON array) as one NumPy array per feature, of the type of the field: `int32`, `int64`,
+`float32`, `float64` or strings, booleans as `int32`. A missing real is NaN, a missing list None.
+`numpy.stack(frame["embedding"])` makes one matrix of lists of the same length.
+
 ### Streams
 
 Layers larger than memory are read a chunk of features at a time with `terrio.open_stream`

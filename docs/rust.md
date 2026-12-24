@@ -466,7 +466,8 @@ reading a `LazyRaster` from the coarsest fitting overview.
 `only_bbox`, `allow_outside`, `add_alpha`). `clip_lazy` reads only the window the clip needs from a
 `LazyRaster` and returns the result with the source's dataset mask for a rectangle clip. These
 need the `vector-ops` feature; `bbox_window` and `vector_bbox_window`, which give the window of a
-bbox or of a vector layer's areal features, do not.
+bbox or of a vector layer's areal features, and `clip_window`, which reads such a window with its
+mask and metadata items, do not.
 
 `ops::neighbors::{neighbors, neighbors_to_path}` computes focal statistics (`gdal raster
 neighbors`) from `NeighborsOptions` (kernels, `NeighborMethod`s, size, band, output type and
@@ -499,7 +500,9 @@ elevations, or with `polygons` the multipolygons between consecutive levels with
 lower/upper levels, as `gdal_contour -p`. `ops::contour::contour_lazy` takes a `LazyRaster`
 instead and reads the band a strip of rows at a time, giving the same output without holding the
 raster (a raster in memory, or a source whose windows differ from its whole read, such as a VRT of
-resampled sources, is contoured whole). `terrio::open_raster_lazy_or_whole` opens a path as the
+resampled sources, is contoured whole). `ops::contour::contour_to_path` writes the contours to a
+file as they are finished, without holding the layer either (formats that cannot be written in
+chunks are written whole). `terrio::open_raster_lazy_or_whole` opens a path as the
 CLI does: lazily, or whole when the lazy reader refuses it or the path is a `GDAL:` path
 (`OpenedRaster::into_lazy` gives a `LazyRaster` either way).
 `ops::zonal::zonal_stats` accepts a polygon layer, `ZonalSource`s (a `ZonalRaster` and its
@@ -552,7 +555,8 @@ The commands are also available through the CLI and MCP. Python has `buffer`, `d
 `convex-hull`, `concave-hull`, `swap-xy`, `set-geom-type`, `combine` and `sort` (see
 [Vector geometry commands](cli.md#vector-geometry-commands)). The per-feature operations are
 `GeometryOp` values (`Simplify`, `Segmentize`, `ConvexHull`, `ConcaveHull(ConcaveHullOptions)`,
-`SwapXy`, `SetGeomType(SetGeomTypeOptions)`), applied to a layer with `vector_geom::apply`, or
+`SwapXy`, `SetGeomType(SetGeomTypeOptions)`, and `MakeValid` and `Clean`, the streamed forms of
+`ops::topology::{make_valid, clean}`), applied to a layer with `vector_geom::apply`, or
 to layers read and written as streams through `VectorTranslateOptions::geometry_op` (which is
 also `ogr2ogr`'s `-simplify`/`-segmentize`). `vector_geom::combine` (`CombineOptions`) and
 `vector_geom::sort` (`SortMethod`) take whole layers; `vector_geom::force_to` is OGR's `forceTo`.

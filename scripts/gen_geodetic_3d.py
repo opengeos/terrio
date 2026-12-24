@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
 # SPDX-License-Identifier: MIT
 
-"""Generate crates/terrio-crs/tests/data/geodetic_3d.tsv: where PROJ 9.9.0 places points
+"""Generate crates/terrio-crs/tests/data/geodetic_3d.tsv: where PROJ 9.9.1 places points
 between EPSG geocentric and geographic 3D CRSs and WGS 84, without grids.
 
 From or into WGS 84 (2D) (EPSG:4326), which has no heights, PROJ keeps the height through the
@@ -16,7 +16,7 @@ Cases, each a source CRS, a target CRS, a point and the point in the target by
 its area at 100 m, and back into both from where PROJ places that point from WGS 84 (3D) (the
 codes left out, without an area or a placement, are printed).
 
-Usage: PROJ_NETWORK=OFF python scripts/gen_geodetic_3d.py (pyproj with PROJ 9.9.0, no grids)
+Usage: PROJ_NETWORK=OFF python scripts/gen_geodetic_3d.py (pyproj with PROJ 9.9.1, no grids)
 """
 
 import math
@@ -94,8 +94,8 @@ def row(src, dst, point, out):
 
 
 def main():
-    """Write the offline PROJ 9.9.0 geocentric and geographic 3D reference corpus."""
-    assert pyproj.__proj_version__ == "9.9.0", pyproj.__proj_version__
+    """Write the offline PROJ 9.9.1 geocentric and geographic 3D reference corpus."""
+    assert pyproj.__proj_version__ == "9.9.1", pyproj.__proj_version__
     assert not pyproj.network.is_network_enabled(), "set PROJ_NETWORK=OFF"
     found = installed_grids()
     assert not found, found

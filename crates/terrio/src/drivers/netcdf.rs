@@ -472,7 +472,7 @@ pub(crate) fn read_bytes(bytes: &[u8], name: &str, variable: Option<&str>) -> Re
 fn read_file(f: &NcFile, path: &Path, hdf5: &dyn Fn() -> Option<hdf5_reader::Hdf5File>, variable: Option<&str>) -> Result<RasterDataset> {
     with_parsed(f, path, hdf5, variable, |mut ds, plan, add_metadata| {
         set_pixels(&mut ds, plan.read(f, path, None, None)?)?;
-        add_metadata(&mut ds.raster.metadata);
+        add_metadata(&mut ds);
         Ok(ds)
     })
 }
@@ -733,7 +733,7 @@ pub(crate) fn open_lazy_storage(
                 return Ok(
                     match plan.read(&f, path, None, None).and_then(|data| {
                         set_pixels(&mut ds, data)?;
-                        add_metadata(&mut ds.raster.metadata);
+                        add_metadata(&mut ds);
                         Ok(ds)
                     }) {
                         Ok(ds) => Pending::Whole(Box::new(ds)),
@@ -780,7 +780,7 @@ pub(crate) fn open_lazy_storage(
                     super::hdf5::ChunkProbe::Skip => {}
                 }
             }
-            add_metadata(&mut ds.raster.metadata);
+            add_metadata(&mut ds);
             Ok(Pending::Window(Box::new(ds), plan))
         },
     )?;
@@ -845,7 +845,7 @@ fn with_parsed<T>(
     path: &Path,
     hdf5: &dyn Fn() -> Option<hdf5_reader::Hdf5File>,
     variable: Option<&str>,
-    finish: impl FnOnce(RasterDataset, Plan, &mut dyn FnMut(&mut Vec<(String, String)>)) -> Result<T>,
+    finish: impl FnOnce(RasterDataset, Plan, &mut dyn FnMut(&mut RasterDataset)) -> Result<T>,
 ) -> Result<T> {
     let h5 = LazyHdf5::new(hdf5);
     let vars = all_variables(f, path, &h5, variable.is_none())?;
@@ -1170,9 +1170,18 @@ fn with_parsed<T>(
         record_pad,
     };
     let plain = interleaved || complex.is_some();
-    let mut add_metadata = |metadata: &mut Vec<(String, String)>| {
+    let mut add_metadata = |ds: &mut RasterDataset| {
         if !container {
-            gdal_variable_metadata(f, var_ref, (y_dim, x_dim), plain, metadata);
+            gdal_variable_metadata(f, var_ref, (y_dim, x_dim), plain, &mut ds.raster.metadata);
+            // Each band's items on the band too, as GDAL's netCDF driver gives them.
+            ds.band_metadata.resize_with(ds.band_count(), Default::default);
+            for (k, v) in &ds.raster.metadata {
+                if let Some((band, key)) = crate::ops::compare::band_item(k)
+                    && let Some(meta) = ds.band_metadata.get_mut(band.wrapping_sub(1))
+                {
+                    meta.items.push((key.to_string(), v.clone()));
+                }
+            }
         }
     };
     finish(out, plan, &mut add_metadata)
@@ -2133,6 +2142,24 @@ mod tests {
             ("", false),
         ] {
             assert_eq!(gdal_attribute_marks_cf_netcdf(version), cf, "{version}");
+        }
+    }
+
+    #[test]
+    fn each_band_has_the_items_listed_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("two.nc").to_string_lossy().into_owned();
+        let cfg = crate::RasterConfig { cols: 2, rows: 2, bands: 2, data_type: crate::DataType::F32, ..Default::default() };
+        let raster = crate::Raster::from_data(cfg, vec![1.0; 8]).unwrap();
+        crate::write_raster(&raster, &path, &Default::default()).unwrap();
+        for ds in [crate::open_raster(&path).unwrap(), crate::open_raster_lazy(&path).unwrap().header()] {
+            for (i, band) in ds.band_metadata.iter().enumerate() {
+                let prefix = format!("BAND_{}#", i + 1);
+                let listed = ds.raster.metadata.iter().filter_map(|(k, v)| Some((k.strip_prefix(&prefix)?.to_string(), v.clone())));
+                assert_eq!(band.items, listed.collect::<Vec<_>>());
+                assert!(band.items.iter().any(|(k, _)| k == "NETCDF_VARNAME"));
+            }
+            assert_eq!(ds.band_metadata.len(), 2);
         }
     }
 

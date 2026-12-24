@@ -601,7 +601,7 @@ impl Dem {
                         weight += wgt;
                     }
                 }
-                (weight != 0.0).then(|| sum / weight)
+                (weight != 0.0).then_some(sum / weight)
             }
             DemInterpolation::Bilinear => {
                 let (dx, dy) = (fx - ix as f64, fy - iy as f64);

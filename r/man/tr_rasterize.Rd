@@ -20,7 +20,8 @@ tr_rasterize(
   nodata = NULL,
   all_touched = FALSE,
   add = FALSE,
-  crs = NULL
+  crs = NULL,
+  layer = NULL
 )
 }
 \arguments{
@@ -49,9 +50,9 @@ an error.}
 Cannot be combined with \code{res}, \code{size}, \code{ext}, \code{target_aligned_pixels}, or
 \code{background}.}
 
-\item{background}{Optional \code{terrio_rast} or path copied as the base raster
-before burning. Cannot be combined with \code{like}, \code{res}, \code{size}, \code{ext},
-\code{target_aligned_pixels}, \code{datatype}, \code{init}, \code{nodata}, or \code{crs}.}
+\item{background}{Optional \code{terrio_rast} or path copied into memory as the
+base raster before burning. Cannot be combined with \code{like}, \code{res}, \code{size},
+\code{ext}, \code{target_aligned_pixels}, \code{datatype}, \code{init}, \code{nodata}, or \code{crs}.}
 
 \item{datatype}{Optional output pixel type (e.g. \code{"Byte"}, \code{"Int32"},
 \code{"Float32"}, \code{"Float64"}).}
@@ -67,6 +68,10 @@ before burning. Cannot be combined with \code{like}, \code{res}, \code{size}, \c
 \item{crs}{Optional CRS string assigned to the output raster without
 reprojecting geometries (as \code{gdal_rasterize -a_srs} does); when omitted,
 geometries in another CRS than the target grid's are reprojected.}
+
+\item{layer}{Optional character vector of layer names to burn when \code{x} is a
+multi-layer container. Multi-layer inputs error unless \code{layer} is given or a
+layer was already selected with \code{tr_vector(x, layer = ...)}.}
 }
 \value{
 An in-memory \code{terrio_rast} (save the path returned by \code{\link{tr_write}}

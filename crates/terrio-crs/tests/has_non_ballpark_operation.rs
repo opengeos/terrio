@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
 // SPDX-License-Identifier: MIT
-//! `Transformer::has_non_ballpark_operation` says, as PROJ 9.9.0's candidate operations do, whether
+//! `Transformer::has_non_ballpark_operation` says, as PROJ 9.9.1's candidate operations do, whether
 //! any transformation but PROJ's ballpark links two CRSs within their extents (#1012 item 15).
 //! `data/has_non_ballpark_operation.tsv` (`scripts/gen_has_non_ballpark_operation.py`, pyproj's
 //! `TransformerGroup` with the network off and no grids, counting operations whose grids the PROJ
@@ -57,7 +57,7 @@ fn every_geographic_crs_answers_as_proj() {
         }
         checked += 1;
     }
-    assert_eq!(checked, 819);
+    assert_eq!(checked, 831);
     assert!(wrong.is_empty(), "{} differ from PROJ:\n{}", wrong.len(), wrong.join("\n"));
 }
 

@@ -18,7 +18,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use terrio::raster::CrsInfo;
 use terrio::vector::Coord;
-use terrio::{DataType, Feature, Geometry, Layer, Raster, RasterConfig, RasterDataset, RasterWriteOptions};
+use terrio::{
+    DataType, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer, Raster, RasterConfig, RasterDataset, RasterWriteOptions,
+};
 
 /// Counts the bytes held by every thread, and the most held at once.
 struct Counting;
@@ -67,8 +69,13 @@ const CASES: &[(&str, &str)] = &[
     ("warp", "warp -r bilinear --t-srs EPSG:4326 {in}/dem.tif {out}.tif"),
     ("zarr", "translate -f Zarr {in}/dem.tif {out}.zarr"),
     ("calc", "calc -A {in}/dem.tif --calc A*2 {out}.tif"),
+    ("contour", "contour --levels 500 {in}/dem.tif {out}.fgb"),
     ("polygonize", "polygonize {in}/classes.tif {out}.fgb"),
     ("geojson_to_fgb", "convert {in}/squares.geojson {out}.fgb"),
+    ("concat", "concat {in}/squares.geojson {in}/squares.geojson {out}.fgb"),
+    ("set_field_type", "set-field-type {in}/numbered.geojson {out}.fgb --field-name id --dst-field-type Real"),
+    ("clean", "clean {in}/numbered.geojson {out}.fgb --snap-grid 1"),
+    ("partition", "partition {in}/numbered.geojson {out} --feature-limit 20000 --format FlatGeobuf"),
     // The cells of the benchmark matrix. Last: the Zarr reader keeps up to 3 chunk buffers on its
     // thread once it has run, which the cases after it would start with.
     ("zarr_to_cog", "translate -f COG --compress DEFLATE {in}/dem.zarr {out}.tif"),
@@ -86,7 +93,7 @@ fn write(ds: &RasterDataset, path: &Path) {
 
 /// The inputs at `side` pixels on a side, 30 m pixels in UTM zone 31N: a Float32 terrain with
 /// noise (also as Zarr, `dem.zarr`), a Byte raster of 4 classes in patches of 8 pixels, and
-/// squares of 16 x 16 pixels (`squares.geojson`).
+/// squares of 16 x 16 pixels (`squares.geojson`), with a field in `numbered.geojson`.
 fn inputs(dir: &Path, side: usize) {
     let hash = |i: usize| (i.wrapping_mul(2_654_435_761) >> 7) % 1000;
     let grid = |data_type, value: &dyn Fn(usize, usize) -> f64| {
@@ -114,6 +121,10 @@ fn inputs(dir: &Path, side: usize) {
         layer
     };
     terrio::write_vector(&[squares(16)], dir.join("squares.geojson").to_str().unwrap(), &Default::default()).unwrap();
+    let mut numbered = squares(16);
+    numbered.add_field(FieldDef::new("id", FieldType::Integer));
+    numbered.features.iter_mut().for_each(|f| f.attributes.push(FieldValue::Integer(f.fid as i64)));
+    terrio::write_vector(&[numbered], dir.join("numbered.geojson").to_str().unwrap(), &Default::default()).unwrap();
 }
 
 /// The peak, in bytes, of one run of `command`.

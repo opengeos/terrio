@@ -201,6 +201,8 @@ def _unescape(s: str) -> str:
     Returns:
         str: The value.
     """
+    if "&" not in s:
+        return s
 
     def repl(m: re.Match[str]) -> str:
         e = m.group(1)

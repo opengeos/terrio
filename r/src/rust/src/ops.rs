@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 //! GDAL 3.13.3 conformance geospatial operations (`warp`, `crop`, `project_xy`,
-//! `zonal`, `dem`, `contour`, `rasterize`, `sample`). `interpolate_na` has no GDAL equivalent.
+//! `zonal`, `dem`, `contour`, `rasterize`, `sample`, `fill_nodata`). `interpolate_na` has no GDAL equivalent.
 
 use savvy::{IntegerSexp, NotAvailableValue, OwnedListSexp, OwnedRealSexp, RealSexp, Sexp, StringSexp, savvy};
 use terrio::{
@@ -13,14 +13,14 @@ use terrio::{
         Resampling,
         contour::{ContourOptions, contour_lazy, parse_level},
         dem::{
-            ColorMap, ColorSelection, DemOptions, DemProduct, GradientAlg, Shading, TriAlg, color_relief, color_relief_to_path, dem,
-            dem_to_path,
+            ColorMap, ColorSelection, DemOptions, DemProduct, GradientAlg, Shading, TriAlg, color_relief, color_relief_lazy,
+            color_relief_to_path, dem, dem_lazy, dem_to_path,
         },
-        fill_nodata::raster_mask,
+        fill_nodata::{FillNodataOptions, Interpolation, fill_nodata, fill_nodata_lazy, raster_mask, raster_mask_lazy},
         interpolate_na::{InterpolateNaMethod, InterpolateNaOptions, interpolate_na},
         overview::OverviewSelection,
         pixel_info::{IncludeFields, PixelInfo, PixelInfoOptions, Position, PositionCrs, pixel_info, pixel_info_layer},
-        raster_clip::{BboxSnap, bbox_window_snapped, vector_bbox_window_snapped},
+        raster_clip::{BboxSnap, bbox_window_snapped, clip_window, vector_bbox_window_snapped},
         rasterize::{Grid, MergeAlg, RasterizeOptions, rasterize, rasterize_on},
         rpc::RpcOptions,
         warp::{AlphaBand, Cutline, KernelVersion, Nodata, WarpOptions, warp_lazy, warp_onto, warp_to_path},
@@ -56,11 +56,8 @@ fn zip_pairs(keys: StringSexp, vals: StringSexp, name: &str) -> savvy::Result<Ve
     Ok(keys.iter().zip(vals.iter()).map(|(k, v)| (k.to_string(), v.to_string())).collect())
 }
 
-// Reproject, resample, clip, or align a raster (`warp_to_path` / `warp_lazy` / `warp_onto`).
-#[savvy]
 #[allow(clippy::too_many_arguments)]
-pub fn tr_warp_impl(
-    r: &TrRast,
+fn build_warp_options(
     dst_crs: &str,
     src_crs: &str,
     res: RealSexp,
@@ -89,11 +86,10 @@ pub fn tr_warp_impl(
     compress: &str,
     tile_size: i32,
     bigtiff: bool,
-    co_keys: StringSexp,
-    co_vals: StringSexp,
+    has_creation_options: bool,
     cutline: Option<&TrVect>,
-    init: Option<&TrRast>,
-) -> savvy::Result<TrRast> {
+    has_init: bool,
+) -> savvy::Result<(WarpOptions, bool)> {
     let resampling = Resampling::parse(resampling).map_err(to_err)?;
     let has_dst = !dst.is_empty();
     let fmt_trimmed = format.trim();
@@ -102,19 +98,19 @@ pub fn tr_warp_impl(
     if ends_vrt && !is_vrt {
         return Err(savvy::Error::new("a `.vrt` output needs `format = \"VRT\"` or no format"));
     }
+    if !has_dst && (!format.is_empty() || !compress.is_empty() || tile_size > 0 || bigtiff || has_creation_options) {
+        return Err(savvy::Error::new("`format`, `compress`, `tile_size`, `bigtiff` and `options` apply when `dst` is given"));
+    }
     if is_vrt {
         if !has_dst {
             return Err(savvy::Error::new("a VRT output requires `dst`"));
         }
-        if !compress.trim().is_empty() || tile_size > 0 || bigtiff || !co_keys.is_empty() {
+        if !compress.trim().is_empty() || tile_size > 0 || bigtiff || has_creation_options {
             return Err(savvy::Error::new("creation options do not apply to a VRT output"));
         }
-        if init.is_some() {
+        if has_init {
             return Err(savvy::Error::new("`init` is not supported for a VRT output"));
         }
-    }
-    if !has_dst && (!format.is_empty() || !compress.is_empty() || tile_size > 0 || bigtiff || !co_keys.is_empty()) {
-        return Err(savvy::Error::new("`format`, `compress`, `tile_size`, `bigtiff` and `options` apply when `dst` is given"));
     }
     if cutline.is_none() && cutline_all_touched {
         return Err(savvy::Error::new("`cutline_all_touched = TRUE` requires `cutline`"));
@@ -122,8 +118,6 @@ pub fn tr_warp_impl(
     if cutline.is_none() && crop_to_cutline {
         return Err(savvy::Error::new("`crop_to_cutline = TRUE` requires `cutline`"));
     }
-    // Validate creation/write options before performing any warp work.
-    let wo = if has_dst { Some(write_options(format, compress, tile_size, bigtiff, co_keys, co_vals)?) } else { None };
     let nodata = |s: &str| if s.is_empty() { Ok(Nodata::Auto) } else { Nodata::parse(s).map_err(to_err) };
     let to_pairs = zip_pairs(to_keys, to_vals, "transformer_options")?;
     let wo_pairs = zip_pairs(wo_keys, wo_vals, "warp_options")?;
@@ -201,6 +195,165 @@ pub fn tr_warp_impl(
         opts.size = Some((sz[0] as usize, sz[1] as usize));
     }
 
+    Ok((opts, is_vrt))
+}
+
+// Estimate uncompressed output bytes for a single-source warp without reading pixels.
+#[savvy]
+#[allow(clippy::too_many_arguments)]
+pub fn tr_warp_planned_bytes_impl(
+    r: &TrRast,
+    dst_crs: &str,
+    src_crs: &str,
+    res: RealSexp,
+    extent: RealSexp,
+    size: IntegerSexp,
+    ext_crs: &str,
+    resampling: &str,
+    target_aligned_pixels: bool,
+    crop_to_cutline: bool,
+    cutline_all_touched: bool,
+    src_nodata: &str,
+    dst_nodata: &str,
+    src_alpha: &str,
+    dst_alpha: &str,
+    datatype: &str,
+    error_threshold: f64,
+    overview: &str,
+    kernel_version: &str,
+    grid_invariant: i32,
+    to_keys: StringSexp,
+    to_vals: StringSexp,
+    wo_keys: StringSexp,
+    wo_vals: StringSexp,
+    has_init: bool,
+    cutline: Option<&TrVect>,
+) -> savvy::Result<Sexp> {
+    let (opts, _) = build_warp_options(
+        dst_crs,
+        src_crs,
+        res,
+        extent,
+        size,
+        ext_crs,
+        resampling,
+        target_aligned_pixels,
+        crop_to_cutline,
+        cutline_all_touched,
+        src_nodata,
+        dst_nodata,
+        src_alpha,
+        dst_alpha,
+        datatype,
+        error_threshold,
+        overview,
+        kernel_version,
+        grid_invariant,
+        to_keys,
+        to_vals,
+        wo_keys,
+        wo_vals,
+        "",
+        "",
+        "",
+        0,
+        false,
+        false,
+        cutline,
+        has_init,
+    )?;
+    let bytes = r.dispatch(
+        |ds| terrio::ops::warp::planned_output_bytes(ds, &opts).map_err(to_err),
+        |g| {
+            if has_init && g.has_mask() {
+                return Err(savvy::Error::new("`init` is not supported for a masked raster source"));
+            }
+            let header = g.header();
+            terrio::ops::warp::planned_output_bytes(&header, &opts).map_err(to_err)
+        },
+    )?;
+    let mut out = OwnedRealSexp::new(1)?;
+    out.set_elt(0, bytes as f64)?;
+    Ok(out.into())
+}
+
+// Reproject, resample, clip, or align a raster (`warp_to_path` / `warp_lazy` / `warp_onto`).
+#[savvy]
+#[allow(clippy::too_many_arguments)]
+pub fn tr_warp_impl(
+    r: &TrRast,
+    dst_crs: &str,
+    src_crs: &str,
+    res: RealSexp,
+    extent: RealSexp,
+    size: IntegerSexp,
+    ext_crs: &str,
+    resampling: &str,
+    target_aligned_pixels: bool,
+    crop_to_cutline: bool,
+    cutline_all_touched: bool,
+    src_nodata: &str,
+    dst_nodata: &str,
+    src_alpha: &str,
+    dst_alpha: &str,
+    datatype: &str,
+    error_threshold: f64,
+    overview: &str,
+    kernel_version: &str,
+    grid_invariant: i32,
+    to_keys: StringSexp,
+    to_vals: StringSexp,
+    wo_keys: StringSexp,
+    wo_vals: StringSexp,
+    dst: &str,
+    format: &str,
+    compress: &str,
+    tile_size: i32,
+    bigtiff: bool,
+    copy_metadata: bool,
+    co_keys: StringSexp,
+    co_vals: StringSexp,
+    cutline: Option<&TrVect>,
+    init: Option<&TrRast>,
+) -> savvy::Result<TrRast> {
+    let has_dst = !dst.is_empty();
+    let (mut opts, is_vrt) = build_warp_options(
+        dst_crs,
+        src_crs,
+        res,
+        extent,
+        size,
+        ext_crs,
+        resampling,
+        target_aligned_pixels,
+        crop_to_cutline,
+        cutline_all_touched,
+        src_nodata,
+        dst_nodata,
+        src_alpha,
+        dst_alpha,
+        datatype,
+        error_threshold,
+        overview,
+        kernel_version,
+        grid_invariant,
+        to_keys,
+        to_vals,
+        wo_keys,
+        wo_vals,
+        dst,
+        format,
+        compress,
+        tile_size,
+        bigtiff,
+        !co_keys.is_empty(),
+        cutline,
+        init.is_some(),
+    )?;
+    opts.copy_metadata = copy_metadata;
+    // Validate creation/write options before performing any warp work.
+    let wo = if has_dst { Some(write_options(format, compress, tile_size, bigtiff, co_keys, co_vals)?) } else { None };
+
     if let Some(init_r) = init {
         if r.to_lazy_handle()?.has_mask() {
             return Err(savvy::Error::new("`init` is not supported for a masked raster source"));
@@ -269,7 +422,7 @@ pub fn tr_warp_impl(
 }
 
 fn read_window_as_raster(r: &TrRast, w: terrio::Window) -> savvy::Result<TrRast> {
-    r.window(w, &WindowOptions { bands: Vec::new(), overview: None })
+    TrRast::from_memory(clip_window(&mut r.to_lazy_handle()?, w).map_err(to_err)?)
 }
 
 fn crop_bbox_inner(r: &TrRast, bbox: [f64; 4], snap: BboxSnap) -> savvy::Result<TrRast> {
@@ -298,32 +451,126 @@ pub fn tr_crop_vect_impl(r: &TrRast, v: &TrVect, snap: &str) -> savvy::Result<Tr
     read_window_as_raster(r, Window::new(w.x, w.y, w.width, w.height))
 }
 
-// Project 2D coordinates `(x, y)` from `from_crs` to `to_crs` using pure-Rust `terrio-crs`.
+// Project 2D or 3D coordinates `(x, y[, z])` from `from_crs` to `to_crs` using pure-Rust `terrio-crs`.
 #[savvy]
-pub fn tr_project_xy_impl(x: RealSexp, y: RealSexp, from_crs: &str, to_crs: &str) -> savvy::Result<Sexp> {
+#[allow(clippy::too_many_arguments)]
+pub fn tr_project_xy_impl(
+    x: RealSexp,
+    y: RealSexp,
+    z: RealSexp,
+    has_z: bool,
+    from_crs: &str,
+    to_crs: &str,
+    src_epoch: f64,
+    dst_epoch: f64,
+    allow_ballpark: i32,
+    only_best: bool,
+    promote_to_3d: bool,
+) -> savvy::Result<Sexp> {
     if x.len() != y.len() {
         return Err(savvy::Error::new("`x` and `y` must have equal length"));
     }
+    if has_z && z.len() != x.len() {
+        return Err(savvy::Error::new("`z` must have the same length as `x` and `y`"));
+    }
     let src = SpatialRef::parse(from_crs).map_err(to_err)?;
     let dst = SpatialRef::parse(to_crs).map_err(to_err)?;
-    let tx = Transformer::new(&src, &dst).map_err(to_err)?;
+    let geocentric = src.is_geocentric() || dst.is_geocentric();
+    let opts = TransformOptions {
+        source_coordinate_epoch: opt_f64(src_epoch),
+        target_coordinate_epoch: opt_f64(dst_epoch),
+        allow_ballpark: if allow_ballpark < 0 { None } else { Some(allow_ballpark != 0) },
+        only_best,
+        promote_to_3d,
+    };
+    let tx = Transformer::with_options(&src, &dst, &opts).map_err(to_err)?;
 
     let n = x.len();
-    let mut pairs: Vec<(f64, f64)> =
-        x.iter().zip(y.iter()).map(|(&xi, &yi)| if xi.is_na() || yi.is_na() { (f64::NAN, f64::NAN) } else { (xi, yi) }).collect();
-    tx.transform_slice_or_nan(&mut pairs).map_err(to_err)?;
-
     let mut out_x = OwnedRealSexp::new(n)?;
     let mut out_y = OwnedRealSexp::new(n)?;
-    for (i, (nx, ny)) in pairs.into_iter().enumerate() {
-        if nx.is_nan() || ny.is_nan() {
+    let xs = x.as_slice();
+    let ys = y.as_slice();
+
+    if has_z {
+        let zs = z.as_slice();
+        let mut out_z = OwnedRealSexp::new(n)?;
+        for i in 0..n {
+            let (xi, yi, zi) = (xs[i], ys[i], zs[i]);
+            if xi.is_na() || xi.is_nan() || yi.is_na() || yi.is_nan() {
+                out_x.set_na(i)?;
+                out_y.set_na(i)?;
+                out_z.set_na(i)?;
+                continue;
+            }
+            let z_missing = zi.is_na() || zi.is_nan();
+            if z_missing && geocentric {
+                out_x.set_na(i)?;
+                out_y.set_na(i)?;
+                out_z.set_na(i)?;
+                continue;
+            }
+            let res = if z_missing {
+                tx.transform_domain(xi, yi).map(|p| p.map(|(nx, ny)| (nx, ny, f64::NAN)))
+            } else {
+                tx.transform_3d_domain(xi, yi, zi)
+            };
+            match res {
+                Ok(Some((nx, ny, nz))) => {
+                    if nx.is_nan() || ny.is_nan() {
+                        out_x.set_na(i)?;
+                        out_y.set_na(i)?;
+                        out_z.set_na(i)?;
+                    } else {
+                        out_x.set_elt(i, nx)?;
+                        out_y.set_elt(i, ny)?;
+                        if z_missing || nz.is_nan() {
+                            out_z.set_na(i)?;
+                        } else {
+                            out_z.set_elt(i, nz)?;
+                        }
+                    }
+                }
+                Ok(None) => {
+                    out_x.set_na(i)?;
+                    out_y.set_na(i)?;
+                    out_z.set_na(i)?;
+                }
+                Err(e) => return Err(to_err(e)),
+            }
+        }
+        tx.check_policy().map_err(to_err)?;
+        let mut out = OwnedListSexp::new(3, true)?;
+        out.set_name_and_value(0, "x", out_x)?;
+        out.set_name_and_value(1, "y", out_y)?;
+        out.set_name_and_value(2, "z", out_z)?;
+        return Ok(out.into());
+    }
+
+    for i in 0..n {
+        let (xi, yi) = (xs[i], ys[i]);
+        if xi.is_na() || xi.is_nan() || yi.is_na() || yi.is_nan() {
             out_x.set_na(i)?;
             out_y.set_na(i)?;
-        } else {
-            out_x.set_elt(i, nx)?;
-            out_y.set_elt(i, ny)?;
+            continue;
+        }
+        match tx.transform_domain(xi, yi) {
+            Ok(Some((nx, ny))) => {
+                if nx.is_nan() || ny.is_nan() {
+                    out_x.set_na(i)?;
+                    out_y.set_na(i)?;
+                } else {
+                    out_x.set_elt(i, nx)?;
+                    out_y.set_elt(i, ny)?;
+                }
+            }
+            Ok(None) => {
+                out_x.set_na(i)?;
+                out_y.set_na(i)?;
+            }
+            Err(e) => return Err(to_err(e)),
         }
     }
+    tx.check_policy().map_err(to_err)?;
 
     let mut out = OwnedListSexp::new(2, true)?;
     out.set_name_and_value(0, "x", out_x)?;
@@ -440,10 +687,8 @@ fn read_color_file(file: &str) -> savvy::Result<String> {
 
 // Terrain products and color relief (`terrio::ops::dem`). An empty string or NaN is an unset option.
 // With `dst`, the source is read and the result written by strips, and `dst` is reopened lazily.
-#[savvy]
 #[allow(clippy::too_many_arguments)]
-pub fn tr_dem_impl(
-    r: &TrRast,
+fn build_dem_options(
     processing: &str,
     dst: &str,
     color_file: &str,
@@ -469,11 +714,10 @@ pub fn tr_dem_impl(
     compress: &str,
     tile_size: i32,
     bigtiff: bool,
-    co_keys: StringSexp,
-    co_vals: StringSexp,
+    has_creation_options: bool,
     kernel_version: &str,
     max_memory_mib: f64,
-) -> savvy::Result<TrRast> {
+) -> savvy::Result<(Option<DemProduct>, DemOptions)> {
     let invalid = |m: &str| Err(savvy::Error::new(m));
     if band <= 0 {
         return invalid("`band` must be >= 1");
@@ -511,7 +755,7 @@ pub fn tr_dem_impl(
     if !has_dst && !max_memory_mib.is_nan() {
         return invalid("`max_memory_mib` applies when `dst` is given");
     }
-    if !has_dst && (!format.is_empty() || !compress.is_empty() || tile_size > 0 || bigtiff || !co_keys.is_empty()) {
+    if !has_dst && (!format.is_empty() || !compress.is_empty() || tile_size > 0 || bigtiff || has_creation_options) {
         return invalid("`format`, `compress`, `tile_size`, `bigtiff` and `options` apply when `dst` is given");
     }
     if format.eq_ignore_ascii_case("VRT") || dst.to_ascii_lowercase().ends_with(".vrt") {
@@ -557,6 +801,145 @@ pub fn tr_dem_impl(
             _ => return invalid("`alg` applies to hillshade, slope, aspect and TRI"),
         }
     }
+    Ok((product, o))
+}
+
+// Estimate uncompressed output bytes for a DEM product without reading pixels.
+#[savvy]
+#[allow(clippy::too_many_arguments)]
+pub fn tr_dem_planned_bytes_impl(
+    r: &TrRast,
+    processing: &str,
+    color_file: &str,
+    band: i32,
+    z: f64,
+    scale: f64,
+    xscale: f64,
+    yscale: f64,
+    azimuth: f64,
+    altitude: f64,
+    combined: bool,
+    multidirectional: bool,
+    igor: bool,
+    alg: &str,
+    percent: bool,
+    trigonometric: bool,
+    zero_for_flat: bool,
+    compute_edges: bool,
+    alpha: bool,
+    exact_color_entry: bool,
+    nearest_color_entry: bool,
+    kernel_version: &str,
+) -> savvy::Result<Sexp> {
+    let (product, o) = build_dem_options(
+        processing,
+        "",
+        color_file,
+        band,
+        z,
+        scale,
+        xscale,
+        yscale,
+        azimuth,
+        altitude,
+        combined,
+        multidirectional,
+        igor,
+        alg,
+        percent,
+        trigonometric,
+        zero_for_flat,
+        compute_edges,
+        alpha,
+        exact_color_entry,
+        nearest_color_entry,
+        "",
+        "",
+        0,
+        false,
+        false,
+        kernel_version,
+        f64::NAN,
+    )?;
+    if product.is_none() {
+        let _ = read_color_file(color_file)?;
+    }
+    let plan = |ds: &terrio::RasterDataset| match product {
+        Some(p) => terrio::ops::dem::planned_output_bytes(ds, p, &o).map_err(to_err),
+        None => terrio::ops::dem::planned_color_relief_output_bytes(ds, &o).map_err(to_err),
+    };
+    let bytes = r.dispatch(plan, |g| plan(&g.header()))?;
+    let mut out = OwnedRealSexp::new(1)?;
+    out.set_elt(0, bytes as f64)?;
+    Ok(out.into())
+}
+
+// Terrain derivatives (`terrio::ops::dem::{dem, dem_to_path, color_relief, color_relief_to_path}`).
+#[savvy]
+#[allow(clippy::too_many_arguments)]
+pub fn tr_dem_impl(
+    r: &TrRast,
+    processing: &str,
+    dst: &str,
+    color_file: &str,
+    band: i32,
+    z: f64,
+    scale: f64,
+    xscale: f64,
+    yscale: f64,
+    azimuth: f64,
+    altitude: f64,
+    combined: bool,
+    multidirectional: bool,
+    igor: bool,
+    alg: &str,
+    percent: bool,
+    trigonometric: bool,
+    zero_for_flat: bool,
+    compute_edges: bool,
+    alpha: bool,
+    exact_color_entry: bool,
+    nearest_color_entry: bool,
+    format: &str,
+    compress: &str,
+    tile_size: i32,
+    bigtiff: bool,
+    co_keys: StringSexp,
+    co_vals: StringSexp,
+    kernel_version: &str,
+    max_memory_mib: f64,
+) -> savvy::Result<TrRast> {
+    let (product, o) = build_dem_options(
+        processing,
+        dst,
+        color_file,
+        band,
+        z,
+        scale,
+        xscale,
+        yscale,
+        azimuth,
+        altitude,
+        combined,
+        multidirectional,
+        igor,
+        alg,
+        percent,
+        trigonometric,
+        zero_for_flat,
+        compute_edges,
+        alpha,
+        exact_color_entry,
+        nearest_color_entry,
+        format,
+        compress,
+        tile_size,
+        bigtiff,
+        !co_keys.is_empty(),
+        kernel_version,
+        max_memory_mib,
+    )?;
+    let has_dst = !dst.is_empty();
 
     if has_dst {
         let options = write_options(format, compress, tile_size, bigtiff, co_keys, co_vals)?;
@@ -572,16 +955,126 @@ pub fn tr_dem_impl(
         drop(lazy);
         return TrRast::open_path(dst, true);
     }
-    let ds = r.materialize_dataset()?;
-    let out_ds = match product {
-        Some(p) => dem(&ds, p, &o),
-        None => {
-            let text = read_color_file(color_file)?;
-            ColorMap::parse(&text, &ds, o.band, None).and_then(|m| color_relief(&ds, &m, &o))
-        }
-    }
-    .map_err(to_err)?;
+    let out_ds = r.dispatch(
+        |ds| {
+            match product {
+                Some(p) => dem(ds, p, &o),
+                None => {
+                    let text = read_color_file(color_file)?;
+                    ColorMap::parse(&text, ds, o.band, None).and_then(|m| color_relief(ds, &m, &o))
+                }
+            }
+            .map_err(to_err)
+        },
+        |g| {
+            match product {
+                Some(p) => dem_lazy(g, p, &o),
+                None => {
+                    let text = read_color_file(color_file)?;
+                    ColorMap::parse_lazy(&text, g, o.band, None, o.max_memory_mib).and_then(|m| color_relief_lazy(g, &m, &o))
+                }
+            }
+            .map_err(to_err)
+        },
+    )?;
     Ok(TrRast::from_dataset(out_ds))
+}
+
+// Fill holes in a raster band using GDAL's four-quadrant search (`terrio::ops::fill_nodata`).
+#[savvy]
+#[allow(clippy::too_many_arguments)]
+pub fn tr_fill_nodata_impl(
+    r: &TrRast,
+    dst: &str,
+    band: i32,
+    max_distance: f64,
+    interpolation: &str,
+    smoothing_iterations: i32,
+    format: &str,
+    compress: &str,
+    tile_size: i32,
+    bigtiff: bool,
+    co_keys: StringSexp,
+    co_vals: StringSexp,
+    mask: Option<&TrRast>,
+) -> savvy::Result<TrRast> {
+    if band <= 0 {
+        return Err(savvy::Error::new("`band` must be >= 1"));
+    }
+    if !max_distance.is_finite() || max_distance < 0.0 {
+        return Err(savvy::Error::new("`max_distance` must be finite and non-negative"));
+    }
+    if smoothing_iterations < 0 {
+        return Err(savvy::Error::new("`smoothing_iterations` must be >= 0"));
+    }
+    let interpolation = Interpolation::parse(interpolation).map_err(to_err)?;
+
+    let has_dst = !dst.is_empty();
+    if !has_dst && (!format.is_empty() || !compress.is_empty() || tile_size > 0 || bigtiff || !co_keys.is_empty()) {
+        return Err(savvy::Error::new("`format`, `compress`, `tile_size`, `bigtiff` and `options` apply when `dst` is given"));
+    }
+    if format.trim().eq_ignore_ascii_case("VRT") || dst.to_ascii_lowercase().ends_with(".vrt") {
+        return Err(savvy::Error::new("a VRT output is not supported by `tr_fill_nodata()`"));
+    }
+    let wo = if has_dst { Some(write_options(format, compress, tile_size, bigtiff, co_keys, co_vals)?) } else { None };
+
+    let (_, cols, rows, _) = r.grid_metadata()?;
+    // Compute mask bytes before dispatching `r` so `r` and `mask` never hold Mutex locks
+    // simultaneously (including when `mask` is the same `TrRast` as `r`).
+    let mask_bytes = match mask {
+        Some(m) => Some(m.dispatch(|ds| raster_mask(ds, cols, rows).map_err(to_err), |g| raster_mask_lazy(g, cols, rows).map_err(to_err))?),
+        None => None,
+    };
+    let opts = FillNodataOptions {
+        band: band as usize,
+        mask: mask_bytes.as_deref(),
+        max_distance,
+        interpolation,
+        smoothing_iterations: smoothing_iterations as usize,
+    };
+    let out = r.dispatch(|ds| fill_nodata(ds, &opts).map_err(to_err), |g| fill_nodata_lazy(g, &opts).map_err(to_err))?;
+
+    if let Some(mut wo) = wo {
+        r.dispatch(
+            |_| Ok(()),
+            |g| {
+                g.keep_source_mask(&mut wo, dst);
+                Ok(())
+            },
+        )?;
+        if let Some(m) = mask {
+            m.dispatch(
+                |_| Ok(()),
+                |g| {
+                    g.keep_source_mask(&mut wo, dst);
+                    Ok(())
+                },
+            )?;
+        }
+        let msk_sidecar = format!("{dst}.msk");
+        if std::path::Path::new(&msk_sidecar).is_file() {
+            let driver = wo.driver.or_else(|| terrio::formats::RasterDriver::for_extension(dst));
+            let is_tiff = matches!(driver, Some(terrio::formats::RasterDriver::GTiff | terrio::formats::RasterDriver::Cog));
+            let sidecar_remains = wo.keep_mask_sidecar || !std::path::Path::new(dst).exists() || !is_tiff;
+            if sidecar_remains {
+                if !is_tiff {
+                    return Err(savvy::Error::new(
+                        "cannot write `dst` beside a retained `.msk` sidecar in a format without internal masks",
+                    ));
+                }
+                let vals = out
+                    .read_window_f64(
+                        Window::full(out.raster.cols, out.raster.rows),
+                        &terrio::FloatReadOptions { bands: vec![1], overview: None, unscale: false },
+                    )
+                    .map_err(to_err)?;
+                wo.mask = Some(vals.into_iter().map(|v| if v.is_nan() { 0u8 } else { 255u8 }).collect());
+            }
+        }
+        terrio::write_raster_dataset(&out, dst, &wo).map_err(to_err)?;
+        return TrRast::open_path(dst, true);
+    }
+    Ok(TrRast::from_dataset(out))
 }
 
 // Fill the missing pixels of a band from all its valid ones (`terrio::ops::interpolate_na`).
@@ -694,6 +1187,7 @@ pub fn tr_rasterize_impl(
     all_touched: bool,
     add: bool,
     crs: &str,
+    layers: StringSexp,
     like: Option<&TrRast>,
     background: Option<&TrRast>,
 ) -> savvy::Result<TrRast> {
@@ -783,11 +1277,18 @@ pub fn tr_rasterize_impl(
         assign_srs,
     };
 
-    let layer = v.active_layer()?.clone();
-    let layers = std::slice::from_ref(&layer);
-    let out = match &bg_ds {
-        Some(bg) => rasterize_on(bg, layers, &opts).map_err(to_err)?,
-        None => rasterize(layers, &opts).map_err(to_err)?,
+    let out = if layers.is_empty() {
+        let single = std::slice::from_ref(v.active_layer()?);
+        match &bg_ds {
+            Some(bg) => rasterize_on(bg, single, &opts).map_err(to_err)?,
+            None => rasterize(single, &opts).map_err(to_err)?,
+        }
+    } else {
+        let selected = layers.iter().map(|name| v.layer_by_name(name).cloned()).collect::<savvy::Result<Vec<_>>>()?;
+        match &bg_ds {
+            Some(bg) => rasterize_on(bg, &selected, &opts).map_err(to_err)?,
+            None => rasterize(&selected, &opts).map_err(to_err)?,
+        }
     };
     Ok(TrRast::from_dataset(out))
 }

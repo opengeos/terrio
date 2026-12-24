@@ -559,6 +559,7 @@ fn run_on_this_thread(args: Vec<OsString>, terrio: Option<Vec<OsString>>, on_thr
         }
         return 0;
     }
+    let stdout_is_new = cmd::check_stdout_is_new(args.get(1..).unwrap_or_default());
     let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
         Err(e) => {
@@ -567,6 +568,10 @@ fn run_on_this_thread(args: Vec<OsString>, terrio: Option<Vec<OsString>>, on_thr
             return e.exit_code();
         }
     };
+    if let Err(error) = stdout_is_new {
+        eprintln!("terrio: {error}");
+        return 1;
+    }
     if cli._json_usage {
         eprintln!("JSON usage is not available for this command");
         return 2;
@@ -575,6 +580,9 @@ fn run_on_this_thread(args: Vec<OsString>, terrio: Option<Vec<OsString>>, on_thr
     // permitting a definition to name an arbitrary grid file outside that lookup policy.
     if std::env::var_os("TERRIO_MCP_TOOL").is_some() {
         terrio::crs::confine_grid_search_paths();
+    }
+    if cmd::is_mcp_restricted() {
+        terrio::pointcloud::confine_vpc_tiles();
     }
     let threads = cli.threads;
     let run_command = || match cli.command {

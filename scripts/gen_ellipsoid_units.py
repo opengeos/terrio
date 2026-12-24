@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 """Generate crates/terrio-crs/tests/data/ellipsoid_units.json: the EPSG CRSs whose ellipsoid PROJ
-9.9.0's WKT 2 gives in a unit other than the metre (`ELLIPSOID["Clarke 1858",20926348,
+9.9.1's WKT 2 gives in a unit other than the metre (`ELLIPSOID["Clarke 1858",20926348,
 294.260676369261,LENGTHUNIT["Clarke's foot",0.3047972654]]`), with the ellipsoid PROJ reads in
 metres, the code it identifies, and a point from WGS 84 (opengeos/terrio#1012, item 58).
 

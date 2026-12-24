@@ -58,10 +58,11 @@ installed (or lossless \code{character} when 'bit64' is absent, when
 
 \item{name}{Virtual filename hint when \code{x} is a \code{raw} vector.}
 
-\item{open_options}{Driver open options as a named vector (coerced to
-character) or \code{"KEY=VALUE"} strings (e.g. \code{c(ZOOM_LEVEL = "2", CLIP = "NO")}
-for \code{PMTiles}/\code{MBTiles}, \code{X_POSSIBLE_NAMES}/\code{Y_POSSIBLE_NAMES} for \code{CSV}).
-Applies only when reading a file, URL or raw bytes.}
+\item{open_options}{Driver open options as a named list, named vector
+(coerced to character), or \code{"KEY=VALUE"} character strings (e.g.
+\code{c(ZOOM_LEVEL = "2", CLIP = "NO")} for \code{PMTiles}/\code{MBTiles},
+\code{X_POSSIBLE_NAMES}/\code{Y_POSSIBLE_NAMES} for \code{CSV}). Applies only when
+reading a file, URL or raw bytes.}
 }
 \value{
 An object of class \code{"terrio_vect"}. Saving a file- or URL-backed vector

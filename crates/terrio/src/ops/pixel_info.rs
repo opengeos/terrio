@@ -511,7 +511,7 @@ fn interpolate(blocks: &mut Blocks<'_>, b: usize, nodata: Option<f64>, x: f64, y
                     weights += weight;
                 }
             }
-            Ok((weights != 0.0).then(|| sum / weights))
+            Ok((weights != 0.0).then_some(sum / weights))
         }
         _ => {
             let (c, r) = (x as usize, y as usize);

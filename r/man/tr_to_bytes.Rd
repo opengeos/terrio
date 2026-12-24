@@ -38,8 +38,8 @@ only).}
 \item{overviews}{Optional integer vector of overview decimation factors
 (e.g. \code{c(2L, 4L)}, rasters only).}
 
-\item{creation_options}{Optional named character vector of driver creation
-options (or \code{"KEY=VALUE"} strings).}
+\item{creation_options}{Optional named list, named vector, or \code{"KEY=VALUE"}
+character strings of driver creation options.}
 
 \item{all_layers}{Logical; when \code{TRUE} and \code{x} is a multi-layer
 \code{terrio_vect}, write all layers in the dataset rather than only the active
@@ -55,7 +55,7 @@ vector, matching Python's \code{Raster.to_bytes()}, \code{Layer.to_bytes()}, and
 output in a per-call temporary directory (removed on return). Multi-file
 formats (such as Shapefiles) are returned as a zip archive. For
 \code{terrio_mdim}, \code{tr_to_bytes()} produces NetCDF-4 bytes; use
-\code{\link[=tr_multidim]{tr_to_zarr_store()}} for an in-memory Zarr v2 key/value list.
+\code{\link[=tr_to_zarr_store]{tr_to_zarr_store()}} for an in-memory Zarr v2 key/value list.
 }
 \examples{
 v <- tr_vector(data.frame(x = c(-99, -98), y = c(19, 20), id = 1:2), crs = "EPSG:4326")

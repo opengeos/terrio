@@ -1,4 +1,4 @@
-"""Generate crates/terrio-crs/tests/data/wkt2_methods.json: EPSG CRSs of five methods PROJ 9.9.0
+"""Generate crates/terrio-crs/tests/data/wkt2_methods.json: EPSG CRSs of five methods PROJ 9.9.1
 applies in WKT 2, and where PROJ places a point in them.
 
 Each case is the WKT 2 of an EPSG CRS of Hyperbolic Cassini-Soldner (9833), Guam Projection
@@ -100,7 +100,7 @@ def case(name, wkt, point, method_code):
 
 def main():
     """Write the cases from the pinned PROJ version."""
-    assert pyproj.proj_version_str == "9.9.0", pyproj.proj_version_str
+    assert pyproj.proj_version_str == "9.9.1", pyproj.proj_version_str
     cases = []
     for code, point in CODES.items():
         crs = CRS.from_epsg(code)

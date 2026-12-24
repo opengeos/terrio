@@ -35,18 +35,22 @@
   if (!inherits(x, "terrio_rast")) {
     stop("Expected a `terrio_rast` object.", call. = FALSE)
   }
-  if (.tr_xptr_dead(x$handle)) {
-    reopen_lazy <- !isFALSE(x$lazy)
-    if (!is.null(x$raw) && is.raw(x$raw)) {
-      rnm <- if (!is.null(x$raw_name) && nzchar(x$raw_name)) x$raw_name else "packed.tif"
-      h <- TrRast$open_bytes(x$raw, rnm, reopen_lazy)
-    } else if (!is.null(x$path) && nzchar(x$path) && (file.exists(x$path) || dir.exists(x$path))) {
-      h <- TrRast$open_path(x$path, reopen_lazy)
-      x$file_stamp <- .file_stamp(x$path)
-    } else if (!is.null(x$path) && nzchar(x$path)) {
+  handle <- .env_field(x, "handle")
+  if (.tr_xptr_dead(handle)) {
+    reopen_lazy <- !isFALSE(.env_field(x, "lazy"))
+    raw <- .env_field(x, "raw")
+    path <- .env_field(x, "path")
+    if (!is.null(raw) && is.raw(raw)) {
+      raw_name <- .env_field(x, "raw_name")
+      rnm <- if (!is.null(raw_name) && nzchar(raw_name)) raw_name else "packed.tif"
+      h <- TrRast$open_bytes(raw, rnm, reopen_lazy)
+    } else if (!is.null(path) && nzchar(path) && (file.exists(path) || dir.exists(path))) {
+      h <- TrRast$open_path(path, reopen_lazy)
+      x$file_stamp <- .file_stamp(path)
+    } else if (!is.null(path) && nzchar(path)) {
       # Core opens subdataset strings such as ZARR:"store.zarr":/arr, which file.exists() misses.
-      h <- tryCatch(TrRast$open_path(x$path, reopen_lazy), error = function(e) {
-        stop(sprintf("Can't reopen this raster's source '%s' after `readRDS()`: %s", .redact_url_query(x$path), conditionMessage(e)), call. = FALSE)
+      h <- tryCatch(TrRast$open_path(path, reopen_lazy), error = function(e) {
+        stop(sprintf("Can't reopen this raster's source '%s' after `readRDS()`: %s", .redact_url_query(path), conditionMessage(e)), call. = FALSE)
       })
     } else {
       stop(
@@ -56,15 +60,18 @@
         call. = FALSE
       )
     }
-    if (!is.null(x$crs_override)) {
-      h <- h$with_crs(as.character(x$crs_override)[1L])
+    crs_override <- .env_field(x, "crs_override")
+    if (!is.null(crs_override)) {
+      h <- h$with_crs(as.character(crs_override)[1L])
     }
-    if (!is.null(x$names_override)) {
-      h <- h$with_band_names(as.character(x$names_override))
+    names_override <- .env_field(x, "names_override")
+    if (!is.null(names_override)) {
+      h <- h$with_band_names(as.character(names_override))
     }
     x$handle <- h
+    handle <- h
   }
-  x$handle
+  handle
 }
 
 .with_rast_io <- function(x, op_fn) {
@@ -104,6 +111,9 @@
 #' @return An object of class `"terrio_rast"`. `dim()` of it is
 #'   `c(rows, cols, bands)`, the shape of the array from [tr_read()];
 #'   `print()` and `tr_info()$size` give width x height, as GDAL does.
+#'   Single-index `r[i]` (and `r[[i]]` or `r$band`) selects bands as a
+#'   `terrio_rast`, not cells; use `r[rows, cols, bands]` or [tr_read()] to
+#'   slice rows/columns or extract pixel values.
 #'   Saving a URL-backed raster with `saveRDS()` stores the source URL verbatim
 #'   (including any query-string credentials) so `readRDS()` can reopen it.
 #' @export
@@ -124,9 +134,10 @@ tr_raster <- function(
     names = NULL,
     datatype = "float64",
     name = "memory.tif") {
+  lazy <- .scalar_lgl(lazy, "lazy")
   if (inherits(x, "terrio_rast") || inherits(x, "SpatRaster")) {
     if (!is.null(ext) || (!is.null(crs) && nzchar(crs)) || !is.na(nodata) || !is.null(names) ||
-        !identical(datatype, "float64") || !isTRUE(lazy)) {
+        !identical(datatype, "float64") || !lazy) {
       stop(
         "`ext`, `crs`, `nodata`, `names`, `datatype` and `lazy` apply only when reading or building a raster; ",
         "set the CRS with `tr_assign_crs()` and band names with `names<-`.",
@@ -136,9 +147,6 @@ tr_raster <- function(
     return(if (inherits(x, "SpatRaster")) as_terrio(x) else x)
   }
   if (is.null(crs)) crs <- ""
-  if (!is.logical(lazy) || length(lazy) != 1L || is.na(lazy)) {
-    stop("`lazy` must be `TRUE` or `FALSE`.", call. = FALSE)
-  }
   # A file, URL or bytes carry their own; refuse these rather than drop them.
   if ((is.raw(x) || (is.character(x) && is.null(dim(x)))) &&
     (nzchar(crs) || !is.null(ext) || !is.na(nodata) || !is.null(names) || !identical(datatype, "float64"))) {
@@ -146,8 +154,8 @@ tr_raster <- function(
   }
   if (is.raw(x)) {
     nm <- as.character(name)[1L]
-    h <- TrRast$open_bytes(x, nm, isTRUE(lazy))
-    return(.new_terrio_rast(h, raw = x, raw_name = nm, lazy = isTRUE(lazy)))
+    h <- TrRast$open_bytes(x, nm, lazy)
+    return(.new_terrio_rast(h, raw = x, raw_name = nm, lazy = lazy))
   }
   if (is.matrix(x) || is.array(x)) {
     dims <- dim(x)
@@ -212,8 +220,8 @@ tr_raster <- function(
     src <- x[1L]
     # Preserve GDAL-style subdataset syntax such as ZARR:"store.zarr":/arr
     norm_path <- if (file.exists(src)) normalizePath(src, mustWork = TRUE) else src
-    h <- TrRast$open_path(norm_path, isTRUE(lazy))
-    return(.new_terrio_rast(h, path = norm_path, lazy = isTRUE(lazy), file_stamp = .file_stamp(norm_path)))
+    h <- TrRast$open_path(norm_path, lazy)
+    return(.new_terrio_rast(h, path = norm_path, lazy = lazy, file_stamp = .file_stamp(norm_path)))
   }
   stop(sprintf("Cannot construct `terrio_rast` from object of class '%s'.", class(x)[1L]), call. = FALSE)
 }
@@ -234,13 +242,13 @@ names.terrio_rast <- function(x) {
   h_new <- .rast_handle(x)$with_band_names(nms)
   .new_terrio_rast(
     h_new,
-    path = x$path,
-    raw = x$raw,
-    raw_name = x$raw_name %||% "packed.tif",
+    path = .env_field(x, "path"),
+    raw = .env_field(x, "raw"),
+    raw_name = .env_field(x, "raw_name") %||% "packed.tif",
     names_override = nms,
-    crs_override = x$crs_override,
-    lazy = !isFALSE(x$lazy),
-    file_stamp = x$file_stamp
+    crs_override = .env_field(x, "crs_override"),
+    lazy = !isFALSE(.env_field(x, "lazy")),
+    file_stamp = .env_field(x, "file_stamp")
   )
 }
 
@@ -270,8 +278,9 @@ print.terrio_rast <- function(x, ...) {
 #' r <- tr_raster(matrix(1:6, nrow = 2, ncol = 3, byrow = TRUE))
 #' tr_read(r)
 tr_read <- function(x, unscale = TRUE) {
+  unscale <- .scalar_lgl(unscale, "unscale")
   if (inherits(x, "terrio_mdim_array")) {
-    if (!isFALSE(unscale)) {
+    if (unscale) {
       stop(
         "`tr_read()` on `terrio_mdim_array` preserves raw packed values without scaling; ",
         "call `as.array(x)` or `tr_read(x, unscale = FALSE)` (inspect scale/offset in `tr_info(x)$attributes`).",
@@ -281,7 +290,7 @@ tr_read <- function(x, unscale = TRUE) {
     return(as.array(x))
   }
   d <- dim(x)
-  vals <- .with_rast_io(x, function(h) h$values(isTRUE(unscale)))
+  vals <- .with_rast_io(x, function(h) h$values(unscale))
   arr <- array(vals, dim = c(d[2L], d[1L], d[3L]))
   out <- aperm(arr, c(2L, 1L, 3L))
   dimnames(out) <- list(NULL, NULL, names(x))
@@ -290,12 +299,13 @@ tr_read <- function(x, unscale = TRUE) {
 
 # Cell-by-band matrix `(nrow * ncol) x nlyr`, row-major by cell.
 .read_cells <- function(x, unscale = TRUE) {
+  unscale <- .scalar_lgl(unscale, "unscale")
   d <- dim(x)
   ncells <- prod(as.double(d[1:2]))
   if (ncells > .Machine$integer.max) {
     stop("Raster cell count exceeds 32-bit R matrix row limit; read by window with `tr_read_window()`.", call. = FALSE)
   }
-  vals <- .with_rast_io(x, function(h) h$values(isTRUE(unscale)))
+  vals <- .with_rast_io(x, function(h) h$values(unscale))
   m <- matrix(vals, nrow = as.integer(ncells), ncol = d[3L])
   colnames(m) <- names(x)
   m
@@ -312,6 +322,8 @@ tr_read <- function(x, unscale = TRUE) {
 #' @return A `data.frame` with nodata mapped to `NA`.
 #' @export
 as.data.frame.terrio_rast <- function(x, row.names = NULL, optional = FALSE, unscale = TRUE, ...) {
+  optional <- .scalar_lgl(optional, "optional")
+  unscale <- .scalar_lgl(unscale, "unscale")
   as.data.frame(.read_cells(x, unscale = unscale), row.names = row.names, optional = optional)
 }
 
@@ -333,9 +345,19 @@ as.matrix.terrio_rast <- function(x, ...) {
 }
 
 #' @export
+`$.terrio_rast` <- function(x, name) {
+  nm <- as.character(name)[1L]
+  if (is.na(match(nm, names(x)))) {
+    return(NULL)
+  }
+  x[nm]
+}
+
+#' @export
 `[.terrio_rast` <- function(x, i, j, k, ..., drop = FALSE) {
   d <- dim(x)
   n_args <- nargs() - !missing(drop)
+  if (!missing(drop)) drop <- .scalar_lgl(drop, "drop")
   # Single-index `r[bands]` selects bands (pipe-friendly)
   if (n_args == 2L && !missing(i)) {
     bands <- .resolve_band_indices(x, i)
@@ -440,14 +462,23 @@ tr_bounds <- function(x) {
 }
 
 # Internal extent in terra order `c(xmin, xmax, ymin, ymax)`, as the Rust glue expects.
-.ext_internal <- function(x) {
+.ext_internal <- function(x, arg_name = NULL) {
   if (inherits(x, "terrio_rast")) {
     .rast_handle(x)$extent()
   } else if (inherits(x, "terrio_vect")) {
     .vect_handle(x)$extent()
   } else {
-    .ext_terra_order(x) %||%
-      stop(sprintf("`tr_bounds()` is not defined for class '%s'.", class(x)[1L]), call. = FALSE)
+    .ext_terra_order(x) %||% {
+      msg <- if (is.null(arg_name)) {
+        sprintf("`tr_bounds()` is not defined for class '%s'.", class(x)[1L])
+      } else {
+        sprintf(
+          "`%s` must be a named numeric vector `c(xmin = , ymin = , xmax = , ymax = )`, `terra::ext()`, `sf::st_bbox()`, `terrio_bounds`, `terrio_rast`, or `terrio_vect`.",
+          arg_name
+        )
+      }
+      stop(msg, call. = FALSE)
+    }
   }
 }
 
@@ -579,13 +610,13 @@ tr_assign_crs <- function(x, crs) {
     h_new <- .rast_handle(x)$with_crs(crs_str)
     return(.new_terrio_rast(
       h_new,
-      path = x$path,
-      raw = x$raw,
-      raw_name = x$raw_name %||% "packed.tif",
-      names_override = x$names_override,
+      path = .env_field(x, "path"),
+      raw = .env_field(x, "raw"),
+      raw_name = .env_field(x, "raw_name") %||% "packed.tif",
+      names_override = .env_field(x, "names_override"),
       crs_override = crs_str,
-      lazy = !isFALSE(x$lazy),
-      file_stamp = x$file_stamp
+      lazy = !isFALSE(.env_field(x, "lazy")),
+      file_stamp = .env_field(x, "file_stamp")
     ))
   }
   if (inherits(x, "terrio_vect")) {
@@ -608,8 +639,9 @@ tr_overviews <- function(x) {
 #' @rdname tr_bounds
 #' @export
 tr_info <- function(x, stats = FALSE) {
+  stats <- .scalar_lgl(stats, "stats")
   json <- if (inherits(x, "terrio_rast")) {
-    .with_rast_io(x, function(h) h$info_json(isTRUE(stats)))
+    .with_rast_io(x, function(h) h$info_json(stats))
   } else if (inherits(x, "terrio_vect")) {
     .vect_handle(x)$info_json()
   } else if (inherits(x, "terrio_mdim")) {
@@ -618,7 +650,7 @@ tr_info <- function(x, stats = FALSE) {
     .mdim_array_handle(x)$info_json()
   } else if (is.character(x) && length(x) == 1L) {
     p <- if (file.exists(x)) normalizePath(x, mustWork = TRUE) else x
-    tr_info_path_impl(p, isTRUE(stats))
+    tr_info_path_impl(p, stats)
   } else {
     stop(sprintf("`tr_info()` is not defined for class '%s'.", class(x)[1L]), call. = FALSE)
   }
@@ -642,8 +674,12 @@ tr_info <- function(x, stats = FALSE) {
 #' @param bands Optional 1-based integer band indices (or band names).
 #' @param overview Optional overview level, counted from 0 as in GDAL and
 #'   [tr_overviews()] (`NULL` for full resolution).
-#' @param unscale Logical; apply band scale/offset metadata when `TRUE` (returns
-#'   `float64` bands).
+#' @param unscale Logical; apply band scale/offset metadata when `TRUE`. Bands are
+#'   promoted to `float64` when any selected band has a non-identity scale or
+#'   offset, when the selected bands have mixed pixel types, or when a lazy
+#'   64-bit integer band has a `nodata` value too large to represent exactly as
+#'   a double (without an active mask on the requested level); otherwise the
+#'   source pixel type is preserved.
 #' @return A `terrio_rast` covering the requested window. The pixels that `x`
 #'   masks are `NA` in it too.
 #' @export
@@ -660,6 +696,7 @@ tr_read_window <- function(
     bands = NULL,
     overview = NULL,
     unscale = TRUE) {
+  unscale <- .scalar_lgl(unscale, "unscale")
   col <- as.integer(col)[1L]
   row <- as.integer(row)[1L]
   if (is.na(col) || is.na(row) || col < 1L || row < 1L) {
@@ -675,7 +712,7 @@ tr_read_window <- function(
       as.integer(height)[1L],
       band_idx,
       ov_int,
-      isTRUE(unscale)
+      unscale
     )
   })
   .new_terrio_rast(h_sub)
@@ -708,8 +745,9 @@ tr_read_window <- function(
 #'   `512L`).
 #' @param overviews Optional integer vector of overview decimation factors (e.g.
 #'   `c(2L, 4L, 8L)`).
-#' @param creation_options Optional named character vector of driver creation options
-#'   (e.g. `c(FORMAT = "ZARR_V3", GEOREFERENCING_CONVENTION = "SPATIAL_PROJ")`).
+#' @param creation_options Optional named list, named vector (e.g.
+#'   `c(FORMAT = "ZARR_V3", GEOREFERENCING_CONVENTION = "SPATIAL_PROJ")`), or
+#'   `"KEY=VALUE"` character strings of driver creation options.
 #' @param overwrite Logical; replace an existing target. By default an
 #'   existing target is an error, as in GDAL. A `terrio_rast` already open on
 #'   the replaced file should be reopened to see the new contents (on Unix an
@@ -734,9 +772,7 @@ tr_write <- function(x, path, ...) {
   if (!is.character(path) || length(path) != 1L || is.na(path) || !nzchar(trimws(path))) {
     stop("`path` must be a single non-empty file or directory path.", call. = FALSE)
   }
-  if (!is.logical(overwrite) || length(overwrite) != 1L || is.na(overwrite)) {
-    stop("`overwrite` must be `TRUE` or `FALSE`.", call. = FALSE)
-  }
+  overwrite <- .scalar_lgl(overwrite, "overwrite")
   .write_staged(x, path, overwrite, function(write_target) .mdim_handle(x)$write_path(write_target))
 }
 
@@ -752,15 +788,17 @@ tr_write_raster <- function(
     overviews = integer(),
     creation_options = character(),
     overwrite = FALSE) {
+  cog <- .scalar_lgl(cog, "cog")
+  overwrite <- .scalar_lgl(overwrite, "overwrite")
   if (!inherits(x, "terrio_rast")) {
     stop("`tr_write_raster()` requires a `terrio_rast`.", call. = FALSE)
   }
   drv <- if (is.null(driver)) "" else as.character(driver)[1L]
-  if (isTRUE(cog) && nzchar(drv) && !identical(toupper(drv), "COG")) {
+  if (cog && nzchar(drv) && !identical(toupper(drv), "COG")) {
     stop(sprintf("`cog = TRUE` writes a COG; it conflicts with `driver = \"%s\"`.", drv), call. = FALSE)
   }
   co <- .split_creation_options(creation_options)
-  comp <- if (!is.null(compress)) as.character(compress)[1L] else if (isTRUE(cog)) "DEFLATE" else ""
+  comp <- if (!is.null(compress)) as.character(compress)[1L] else if (cog) "DEFLATE" else ""
   ts <- if (is.null(tile_size)) {
     0L
   } else {
@@ -771,7 +809,7 @@ tr_write_raster <- function(
   }
   .write_staged(x, path, overwrite, function(write_target) {
     .with_rast_io(x, function(h) {
-      h$write_path(write_target, drv, comp, isTRUE(cog), ts, as.integer(overviews), co$keys, co$vals)
+      h$write_path(write_target, drv, comp, cog, ts, as.integer(overviews), co$keys, co$vals)
     })
   })
 }
@@ -785,13 +823,15 @@ tr_write_vector <- function(
     creation_options = character(),
     overwrite = FALSE,
     all_layers = FALSE) {
+  overwrite <- .scalar_lgl(overwrite, "overwrite")
+  all_layers <- .scalar_lgl(all_layers, "all_layers")
   if (!inherits(x, "terrio_vect")) {
     stop("`tr_write_vector()` requires a `terrio_vect`.", call. = FALSE)
   }
   drv <- if (is.null(driver)) "" else as.character(driver)[1L]
   co <- .split_creation_options(creation_options)
   .write_staged(x, path, overwrite, function(write_target) {
-    .vect_handle(x)$write_path(write_target, drv, co$keys, co$vals, isTRUE(all_layers))
+    .vect_handle(x)$write_path(write_target, drv, co$keys, co$vals, all_layers)
   })
 }
 
@@ -818,13 +858,14 @@ tr_write_vector <- function(
 # Runs `write_fn(target)`, staging the output beside `path` when it replaces an existing target,
 # and returns `path` invisibly.
 .write_staged <- function(x, path, overwrite, write_fn) {
+  overwrite <- .scalar_lgl(overwrite, "overwrite")
   path <- path.expand(as.character(path)[1L])
   target_is_dir <- dir.exists(path)
   target_is_file <- !target_is_dir && file.exists(path)
   use_staging <- FALSE
 
   if (target_is_dir) {
-    if (!isTRUE(overwrite)) {
+    if (!overwrite) {
       stop(sprintf("Output directory '%s' already exists and `overwrite = FALSE`.", path), call. = FALSE)
     }
     zarr_markers <- file.path(path, c("zarr.json", ".zgroup", ".zarray"))
@@ -837,7 +878,7 @@ tr_write_vector <- function(
     # Stage directory overwrites to a sibling temp path so lazy Zarr rasters/cubes read all source chunks intact
     use_staging <- TRUE
   } else if (target_is_file) {
-    if (!isTRUE(overwrite)) {
+    if (!overwrite) {
       stop(sprintf("Output file '%s' already exists and `overwrite = FALSE`.", path), call. = FALSE)
     }
     # Stage every existing file, the source itself included, so a failed write leaves the
@@ -928,8 +969,24 @@ tr_write_vector <- function(
   if (is.null(options)) {
     return(list(keys = character(), vals = character()))
   }
+  if (is.list(options) && !is.data.frame(options)) {
+    if (!length(options)) {
+      return(list(keys = character(), vals = character()))
+    }
+    nms <- names(options)
+    if (is.null(nms) || anyNA(nms) || any(!nzchar(nms))) {
+      stop(sprintf("`%s` must be a named list, named vector, or `'KEY=VALUE'` character strings.", arg_name), call. = FALSE)
+    }
+    vals <- vapply(options, function(v) {
+      if (is.null(v) || !is.atomic(v) || length(v) != 1L || is.na(v)) {
+        stop(sprintf("each value in `%s` must be one non-missing string, number, or logical.", arg_name), call. = FALSE)
+      }
+      if (is.numeric(v)) format(v, scientific = FALSE, digits = 15L, trim = TRUE) else as.character(v)
+    }, character(1L), USE.NAMES = FALSE)
+    return(list(keys = as.character(nms), vals = vals))
+  }
   if (!is.atomic(options) || anyNA(options)) {
-    stop(sprintf("`%s` must be a named vector or `'KEY=VALUE'` character strings.", arg_name), call. = FALSE)
+    stop(sprintf("`%s` must be a named list, named vector, or `'KEY=VALUE'` character strings.", arg_name), call. = FALSE)
   }
   if (!length(options)) {
     return(list(keys = character(), vals = character()))
@@ -940,19 +997,24 @@ tr_write_vector <- function(
       stop(sprintf("`%s` names must not contain `NA`.", arg_name), call. = FALSE)
     }
     if (all(nzchar(nms))) {
-      return(list(keys = as.character(nms), vals = as.character(unname(options))))
+      vals <- if (is.numeric(options)) {
+        vapply(unname(options), function(v) format(v, scientific = FALSE, digits = 15L, trim = TRUE), character(1L))
+      } else {
+        as.character(unname(options))
+      }
+      return(list(keys = as.character(nms), vals = vals))
     }
     if (any(nzchar(nms))) {
       stop(sprintf("`%s` must not mix named and unnamed entries.", arg_name), call. = FALSE)
     }
   }
   if (!is.character(options)) {
-    stop(sprintf("`%s` must be a named vector or `'KEY=VALUE'` character strings.", arg_name), call. = FALSE)
+    stop(sprintf("`%s` must be a named list, named vector, or `'KEY=VALUE'` character strings.", arg_name), call. = FALSE)
   }
   # Also accept "KEY=VALUE" strings
   eq <- regexpr("=", options, fixed = TRUE)
   if (any(eq <= 1L)) {
-    stop(sprintf("`%s` must be a named vector or `'KEY=VALUE'` character strings.", arg_name), call. = FALSE)
+    stop(sprintf("`%s` must be a named list, named vector, or `'KEY=VALUE'` character strings.", arg_name), call. = FALSE)
   }
   list(
     keys = substr(options, 1L, eq - 1L),

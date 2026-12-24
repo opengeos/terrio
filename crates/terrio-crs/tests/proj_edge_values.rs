@@ -4,7 +4,8 @@
 //! (`PROJ_NETWORK=OFF`, no grids, `always_xy`): longitudes beyond 10 radians (#1012 item 23),
 //! conversion parameters within 1e-8 of an integer and Krovak's `+alpha` (item 39), the
 //! ellipsoidal `cea` inverse past the pole line (item 40), polar Lambert azimuthal equal-area's
-//! axes and a vertical CRS's body (item 41), and `+over` (item 42).
+//! axes and a vertical CRS's body (item 41), and `+over` (item 42). The Krovak, orthographic and
+//! spherical Transverse Mercator points PROJ got wrong up to 9.9.0 are PROJ 9.9.1's.
 
 use terrio_crs::{AxisOrder, SpatialRef, TransformOptions, Transformer};
 
@@ -61,6 +62,62 @@ fn krovak_refuses_another_cone_axis() {
         let crs = SpatialRef::parse(s);
         assert!(crs.is_err() || Transformer::new(&SpatialRef::from_epsg(4326).unwrap(), &crs.unwrap()).is_err(), "{s}");
     }
+}
+
+/// PROJ 9.9.1 (pyproj 3.8.0): its Krovak inverse up to 9.9.0 swapped the false easting and northing
+/// (OSGeo/PROJ#4915), by 20 degrees here.
+#[test]
+fn the_krovak_inverse_keeps_a_false_easting_other_than_the_northing() {
+    offline();
+    for (offsets, x, y, lon, lat) in [
+        ("+x_0=100000 +y_0=700000", -600_000.0, -300_000.0, 15.50015310216222, 63.154849237993915),
+        ("+x_0=0 +y_0=5000000", -700_000.0, 400_000.0, 15.108666245837501, 73.13596792910052),
+        ("+x_0=100000 +y_0=700000 +axis=swu", -700_000.0, 400_000.0, 18.632153134630805, 72.2073853906202),
+        ("+x_0=5000000 +y_0=5000000", 4_300_000.0, 3_900_000.0, 71.49425906441084, 18.949101193989257),
+    ] {
+        let krovak = format!("+proj=krovak +lat_0=49.5 +lon_0=24.8333333333333 +k=0.9999 {offsets} +ellps=bessel");
+        let t = transformer(&krovak, "+proj=longlat +ellps=bessel");
+        let (a, b) = t.transform(x, y).unwrap();
+        assert!((a - lon).abs() < 1e-9 && (b - lat).abs() < 1e-9, "{offsets}: {a} {b}");
+    }
+}
+
+/// PROJ 9.9.1 (pyproj 3.8.0): up to 9.9.0 the first guess of its ellipsoidal inverse left out
+/// `+alpha` and `+k` (OSGeo/PROJ#4916), and it failed or found another point.
+#[test]
+fn the_ellipsoidal_orthographic_inverse_follows_alpha_and_k() {
+    offline();
+    for (params, x, y, lon, lat) in [
+        ("+k=0.5", 1_000_000.0, 2_000_000.0, 75.29799191046394, 69.87099027499617),
+        ("+alpha=-75 +k=0.99", 3_000_000.0, -3_000_000.0, 68.76995018034036, 47.21362165505794),
+        ("+alpha=120 +k=2", -2_500_000.0, 2_500_000.0, 31.177295047362083, 42.27286403523888),
+    ] {
+        let t = transformer(&format!("+proj=ortho +lat_0=40 +lon_0=10 {params} +ellps=WGS84"), "EPSG:4326");
+        let (a, b) = t.transform(x, y).unwrap();
+        assert!((a - lon).abs() < 1e-9 && (b - lat).abs() < 1e-9, "{params}: {a} {b}");
+    }
+    // Beyond the globe's edge at half scale.
+    let t = transformer("+proj=ortho +lat_0=40 +lon_0=10 +k=0.5 +ellps=WGS84", "EPSG:4326");
+    assert!(t.transform(-2_500_000.0, 2_500_000.0).is_err());
+}
+
+/// PROJ 9.9.1 (pyproj 3.8.0): up to 9.9.0 northings this near the equator were 0 on a sphere
+/// (OSGeo/PROJ#4945).
+#[test]
+fn spherical_transverse_mercator_keeps_precision_near_the_equator() {
+    offline();
+    let (sphere, tmerc) = ("+proj=longlat +R=6371000", "+proj=tmerc +lat_0=0 +lon_0=0 +R=6371000");
+    let forward = transformer(sphere, tmerc);
+    for (lon, lat, x, y) in [
+        (5.0, 1e-7, 556681.6445141156, 0.011161967319998538),
+        (20.0, -1e-8, 2270487.4535994707, -0.0011833116934722896),
+        (0.0, 1e-10, 0.0, 1.1119492664455874e-05),
+    ] {
+        let (a, b) = forward.transform(lon, lat).unwrap();
+        assert!((a - x).abs() < 1e-6 && (b - y).abs() < 1e-12, "{lon} {lat}: {a} {b}");
+    }
+    let (lon, lat) = transformer(tmerc, sphere).transform(5_000_000.0, -1e-5).unwrap();
+    assert!((lon - 40.95428576746673).abs() < 1e-9 && (lat - -6.791971617193838e-11).abs() < 1e-18, "{lon} {lat}");
 }
 
 #[test]

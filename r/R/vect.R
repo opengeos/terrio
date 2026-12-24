@@ -8,6 +8,7 @@
     raw_name = "memory.fgb",
     open_layer = "",
     active_layer = "",
+    layer_selected = nzchar(trimws(open_layer)),
     filter_bbox = numeric(),
     skip = 0L,
     max_features = -1L,
@@ -21,6 +22,7 @@
   env$raw_name <- raw_name
   env$open_layer <- open_layer
   env$active_layer <- active_layer
+  env$layer_selected <- isTRUE(layer_selected)
   env$filter_bbox <- filter_bbox
   env$skip <- as.integer(skip)[1L]
   env$max_features <- as.integer(max_features)[1L]
@@ -31,50 +33,113 @@
   env
 }
 
+.env_field <- function(x, name) {
+  get0(name, envir = x, inherits = FALSE)
+}
+
 # The per-layer CRS overrides of `x`. Reading the handle first migrates the scalar
 # `crs_override` of an object saved before overrides were kept per layer.
 .vect_crs_overrides <- function(x) {
   .vect_handle(x)
-  x$crs_overrides %||% list()
+  .env_field(x, "crs_overrides") %||% list()
 }
 
-.clone_terrio_vect_meta <- function(x, handle, active_layer = x$active_layer %||% "", crs_overrides = .vect_crs_overrides(x)) {
+.vect_layer_selected <- function(x) {
+  sel <- .env_field(x, "layer_selected")
+  if (!is.null(sel)) {
+    isTRUE(sel)
+  } else {
+    nzchar(trimws(.env_field(x, "open_layer") %||% ""))
+  }
+}
+
+.clone_terrio_vect_meta <- function(
+    x,
+    handle,
+    open_layer = .env_field(x, "open_layer") %||% "",
+    active_layer = .env_field(x, "active_layer") %||% "",
+    layer_selected = .vect_layer_selected(x),
+    crs_overrides = .vect_crs_overrides(x)) {
   .new_terrio_vect(
     handle,
-    path = x$path,
-    raw = x$raw,
-    raw_name = x$raw_name %||% "memory.fgb",
-    open_layer = x$open_layer %||% "",
+    path = .env_field(x, "path"),
+    raw = .env_field(x, "raw"),
+    raw_name = .env_field(x, "raw_name") %||% "memory.fgb",
+    open_layer = open_layer,
     active_layer = active_layer,
-    filter_bbox = x$filter_bbox %||% numeric(),
-    skip = x$skip %||% 0L,
-    max_features = x$max_features %||% -1L,
-    open_opt_keys = x$open_opt_keys %||% character(),
-    open_opt_vals = x$open_opt_vals %||% character(),
+    layer_selected = layer_selected,
+    filter_bbox = .env_field(x, "filter_bbox") %||% numeric(),
+    skip = .env_field(x, "skip") %||% 0L,
+    max_features = .env_field(x, "max_features") %||% -1L,
+    open_opt_keys = .env_field(x, "open_opt_keys") %||% character(),
+    open_opt_vals = .env_field(x, "open_opt_vals") %||% character(),
     crs_overrides = crs_overrides
   )
+}
+
+.reopen_all_layers_vect_handle <- function(x) {
+  bb <- as.double(.env_field(x, "filter_bbox") %||% numeric())
+  sk <- as.integer(.env_field(x, "skip") %||% 0L)[1L]
+  mf <- as.integer(.env_field(x, "max_features") %||% -1L)[1L]
+  oo_keys <- as.character(.env_field(x, "open_opt_keys") %||% character())
+  oo_vals <- as.character(.env_field(x, "open_opt_vals") %||% character())
+  raw <- .env_field(x, "raw")
+  path <- .env_field(x, "path")
+  h <- if (!is.null(raw) && is.raw(raw)) {
+    TrVect$open_bytes(raw, .env_field(x, "raw_name") %||% "rehydrated.fgb", "", bb, sk, mf, oo_keys, oo_vals)
+  } else if (!is.null(path) && nzchar(path)) {
+    tryCatch(TrVect$open_path(path, "", bb, sk, mf, oo_keys, oo_vals), error = function(e) {
+      stop(
+        sprintf(
+          "Can't reopen this vector's source '%s' to reset layer selection: %s",
+          .redact_url_query(path),
+          conditionMessage(e)
+        ),
+        call. = FALSE
+      )
+    })
+  } else {
+    NULL
+  }
+  if (is.null(h)) {
+    return(NULL)
+  }
+  crs_overrides <- .vect_crs_overrides(x)
+  lyrs <- names(crs_overrides)
+  known <- h$layer_names()
+  for (k in seq_along(crs_overrides)) {
+    if (!lyrs[[k]] %in% known) {
+      warning(sprintf("Layer '%s' is no longer in this vector's source; its CRS override is dropped.", lyrs[[k]]), call. = FALSE)
+      next
+    }
+    h <- h$with_active_layer(lyrs[[k]])$with_crs(as.character(crs_overrides[[k]])[1L])
+  }
+  list(handle = h, crs_overrides = crs_overrides[lyrs %in% known])
 }
 
 .vect_handle <- function(x) {
   if (!inherits(x, "terrio_vect")) {
     stop("Expected a `terrio_vect` object.", call. = FALSE)
   }
-  if (.tr_xptr_dead(x$handle)) {
-    olyr <- as.character(x$open_layer %||% "")[1L]
-    alyr <- as.character(x$active_layer %||% "")[1L]
-    bb <- as.double(x$filter_bbox %||% numeric())
-    sk <- as.integer(x$skip %||% 0L)[1L]
-    mf <- as.integer(x$max_features %||% -1L)[1L]
-    oo_keys <- as.character(x$open_opt_keys %||% character())
-    oo_vals <- as.character(x$open_opt_vals %||% character())
-    if (!is.null(x$raw) && is.raw(x$raw)) {
-      h <- TrVect$open_bytes(x$raw, x$raw_name %||% "rehydrated.fgb", olyr, bb, sk, mf, oo_keys, oo_vals)
-    } else if (!is.null(x$path) && nzchar(x$path) && file.exists(x$path)) {
-      h <- TrVect$open_path(x$path, olyr, bb, sk, mf, oo_keys, oo_vals)
-    } else if (!is.null(x$path) && nzchar(x$path)) {
+  handle <- .env_field(x, "handle")
+  if (.tr_xptr_dead(handle)) {
+    olyr <- as.character(.env_field(x, "open_layer") %||% "")[1L]
+    alyr <- as.character(.env_field(x, "active_layer") %||% "")[1L]
+    bb <- as.double(.env_field(x, "filter_bbox") %||% numeric())
+    sk <- as.integer(.env_field(x, "skip") %||% 0L)[1L]
+    mf <- as.integer(.env_field(x, "max_features") %||% -1L)[1L]
+    oo_keys <- as.character(.env_field(x, "open_opt_keys") %||% character())
+    oo_vals <- as.character(.env_field(x, "open_opt_vals") %||% character())
+    raw <- .env_field(x, "raw")
+    path <- .env_field(x, "path")
+    if (!is.null(raw) && is.raw(raw)) {
+      h <- TrVect$open_bytes(raw, .env_field(x, "raw_name") %||% "rehydrated.fgb", olyr, bb, sk, mf, oo_keys, oo_vals)
+    } else if (!is.null(path) && nzchar(path) && file.exists(path)) {
+      h <- TrVect$open_path(path, olyr, bb, sk, mf, oo_keys, oo_vals)
+    } else if (!is.null(path) && nzchar(path)) {
       # Core opens subdataset strings such as ZARR:"store.zarr":/arr, which file.exists() misses.
-      h <- tryCatch(TrVect$open_path(x$path, olyr, bb, sk, mf, oo_keys, oo_vals), error = function(e) {
-        stop(sprintf("Can't reopen this vector's source '%s' after `readRDS()`: %s", .redact_url_query(x$path), conditionMessage(e)), call. = FALSE)
+      h <- tryCatch(TrVect$open_path(path, olyr, bb, sk, mf, oo_keys, oo_vals), error = function(e) {
+        stop(sprintf("Can't reopen this vector's source '%s' after `readRDS()`: %s", .redact_url_query(path), conditionMessage(e)), call. = FALSE)
       })
     } else {
       stop(
@@ -85,10 +150,11 @@
     }
     # The canonical name: `alyr` is the `layer=` the user passed, possibly another case.
     target_lyr <- if (nzchar(alyr)) h$with_active_layer(alyr)$active_layer_name() else h$active_layer_name()
-    crs_overrides <- x$crs_overrides %||%
-      if (!is.null(x$crs_override)) {
+    crs_override <- .env_field(x, "crs_override")
+    crs_overrides <- .env_field(x, "crs_overrides") %||%
+      if (!is.null(crs_override)) {
         # Objects saved before overrides were kept per layer hold one, set on the active layer.
-        structure(list(as.character(x$crs_override)[1L]), names = target_lyr)
+        structure(list(as.character(crs_override)[1L]), names = target_lyr)
       } else {
         list()
       }
@@ -109,15 +175,16 @@
       h <- h$with_active_layer(target_lyr)
     }
     x$handle <- h
+    handle <- h
   }
-  x$handle
+  handle
 }
 
 .vect_with_crs <- function(x, crs_str) {
   h <- .vect_handle(x)
   h_new <- h$with_crs(crs_str)
   lyr <- h$active_layer_name()
-  ov <- x$crs_overrides %||% list()
+  ov <- .env_field(x, "crs_overrides") %||% list()
   # Replace by position, not `ov[[lyr]] <-`, which cannot address a layer named "".
   ov <- c(ov[!(names(ov) %in% lyr)], structure(list(crs_str), names = lyr))
   .clone_terrio_vect_meta(x, h_new, crs_overrides = ov)
@@ -164,10 +231,11 @@
 #'   `options(terrio.use_bit64 = FALSE)` is set, or when a column contains
 #'   `-2^63`, which 'bit64' reserves for `NA_integer64_`).
 #' @param name Virtual filename hint when `x` is a `raw` vector.
-#' @param open_options Driver open options as a named vector (coerced to
-#'   character) or `"KEY=VALUE"` strings (e.g. `c(ZOOM_LEVEL = "2", CLIP = "NO")`
-#'   for `PMTiles`/`MBTiles`, `X_POSSIBLE_NAMES`/`Y_POSSIBLE_NAMES` for `CSV`).
-#'   Applies only when reading a file, URL or raw bytes.
+#' @param open_options Driver open options as a named list, named vector
+#'   (coerced to character), or `"KEY=VALUE"` character strings (e.g.
+#'   `c(ZOOM_LEVEL = "2", CLIP = "NO")` for `PMTiles`/`MBTiles`,
+#'   `X_POSSIBLE_NAMES`/`Y_POSSIBLE_NAMES` for `CSV`). Applies only when
+#'   reading a file, URL or raw bytes.
 #' @return An object of class `"terrio_vect"`. Saving a file- or URL-backed
 #'   vector with `saveRDS()` stores the source location and `open_options`
 #'   verbatim in plaintext (including any query-string or option credentials) so
@@ -199,7 +267,27 @@ tr_vector <- function(
     }
     if (nzchar(layer)) {
       lyr_nm <- as.character(layer)[1L]
-      return(.clone_terrio_vect_meta(x, .vect_handle(x)$with_active_layer(lyr_nm), active_layer = lyr_nm))
+      h <- .vect_handle(x)
+      olyr <- .env_field(x, "open_layer") %||% ""
+      crs_ov <- .vect_crs_overrides(x)
+      if (!nzchar(trimws(lyr_nm)) && !(lyr_nm %in% h$layer_names()) && nzchar(trimws(olyr))) {
+        reopened <- .reopen_all_layers_vect_handle(x)
+        if (!is.null(reopened)) {
+          h <- reopened$handle
+          crs_ov <- reopened$crs_overrides
+          olyr <- if (lyr_nm %in% h$layer_names()) lyr_nm else ""
+        }
+      }
+      explicit <- nzchar(trimws(lyr_nm)) || (lyr_nm %in% h$layer_names())
+      h_next <- h$with_active_layer(lyr_nm)
+      return(.clone_terrio_vect_meta(
+        x,
+        h_next,
+        open_layer = olyr,
+        active_layer = if (explicit) lyr_nm else h_next$active_layer_name(),
+        layer_selected = explicit,
+        crs_overrides = crs_ov
+      ))
     }
     return(x)
   }
@@ -261,6 +349,7 @@ tr_vector <- function(
       raw_name = nm_str,
       open_layer = lyr_str,
       active_layer = h$active_layer_name(),
+      layer_selected = nzchar(trimws(lyr_str)) || (nzchar(lyr_str) && lyr_str %in% h$layer_names()),
       filter_bbox = bbox_vec,
       skip = sk_int,
       max_features = mf_int,
@@ -320,6 +409,7 @@ tr_vector <- function(
       path = norm_path,
       open_layer = lyr_str,
       active_layer = h$active_layer_name(),
+      layer_selected = nzchar(trimws(lyr_str)) || (nzchar(lyr_str) && lyr_str %in% h$layer_names()),
       filter_bbox = bbox_vec,
       skip = sk_int,
       max_features = mf_int,
@@ -399,6 +489,9 @@ tr_vector <- function(
     if (inherits(col, "POSIXt")) col <- format(col)
     if (is.list(col)) {
       stop(sprintf("Unsupported list attribute column '%s' (class '%s'); convert it to an atomic vector first.", col_names[j], class(col)[1L]), call. = FALSE)
+    }
+    if (!is.null(dim(col))) {
+      stop(sprintf("Unsupported matrix/array attribute column '%s'; convert it to atomic vectors first.", col_names[j]), call. = FALSE)
     }
     if (is.factor(col)) col <- as.character(col)
     if (inherits(col, "Date")) {
@@ -485,6 +578,7 @@ print.terrio_vect <- function(x, ...) {
 
 #' @export
 as.data.frame.terrio_vect <- function(x, row.names = NULL, optional = FALSE, geometry = c("none", "wkt", "wkb"), ...) {
+  optional <- .scalar_lgl(optional, "optional")
   geometry <- match.arg(geometry)
   h <- .vect_handle(x)
   n <- h$dims()[1L]
@@ -518,7 +612,18 @@ as.data.frame.terrio_vect <- function(x, row.names = NULL, optional = FALSE, geo
 }
 
 #' @export
+`$.terrio_vect` <- function(x, name) {
+  h <- .vect_handle(x)
+  idx <- match(as.character(name)[1L], h$field_names())
+  if (is.na(idx)) {
+    return(NULL)
+  }
+  h$subset_cols(as.integer(idx))$attributes_df(.use_bit64())[[1L]]
+}
+
+#' @export
 `[.terrio_vect` <- function(x, i, j, ..., drop = FALSE) {
+  if (!missing(drop)) drop <- .scalar_lgl(drop, "drop")
   h <- .vect_handle(x)
   n <- h$dims()[1L]
   sub_v <- if (missing(i)) {

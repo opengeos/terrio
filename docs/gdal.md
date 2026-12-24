@@ -62,7 +62,7 @@ terrio's commands map onto GDAL's utilities, with GDAL's option names in kebab c
 | `-ot`, `-scale`, `-exponent`, `-outsize`, `-a_nodata`, `-a_ullr` | `--ot`, `--scale`, `--exponent`, `--outsize`, `--a-nodata`, `--a-ullr` |
 | `-tr`, `-te`, `-te_srs`, `-ts`, `-tap`, `-r` | `--tr`, `--te`, `--te-srs`, `--ts`, `--tap`, `-r` |
 | `-ovr` (`gdal_translate`, `gdalwarp`) | `--overview` (or `--ovr`) |
-| `-srcnodata`, `-dstnodata`, `-srcalpha`, `-nosrcalpha`, `-dstalpha`, `-cutline`, `-crop_to_cutline`, `-et` | `--srcnodata`, `--dstnodata`, `--srcalpha`, `--nosrcalpha`, `--dstalpha`, `--cutline`, `--crop-to-cutline`, `--et` |
+| `-srcnodata`, `-dstnodata`, `-srcalpha`, `-nosrcalpha`, `-dstalpha`, `-cutline`, `-crop_to_cutline`, `-et`, `-nomd` | `--srcnodata`, `--dstnodata`, `--srcalpha`, `--nosrcalpha`, `--dstalpha`, `--cutline`, `--crop-to-cutline`, `--et`, `--nomd` |
 | `-where`, `-spat`, `-spat_srs`, `-select`, `-limit`, `-sql` | `--where`, `--spat`, `--spat-srs`, `--select`, `--limit`, `--sql` |
 | `-nln`, `-nlt`, `-explodecollections`, `-append`, `-overwrite` | `--nln`, `--nlt`, `--explodecollections`, `--append`, `--overwrite` |
 | `-oo`, `-lco` | `--oo`, `--lco` |
@@ -103,7 +103,7 @@ See [CAD drawings](formats.md#cad-drawings-dwg-and-dxf) for the native subset.
 
 ## Intentional divergences from GDAL
 
-Terrio aims for GDAL/PROJ parity by default, verified against GDAL 3.13.3 and PROJ 9.9.0 in
+Terrio aims for GDAL/PROJ parity by default, verified against GDAL 3.13.3 and PROJ 9.9.1 in
 CI conformance suites. The table below is the central registry of cases where terrio
 deliberately differs from GDAL, why, and how to select GDAL's behavior where an opt-in exists.
 
@@ -115,6 +115,7 @@ deliberately differs from GDAL, why, and how to select GDAL's behavior where an 
 | `warp --crop-to-cutline` with `CUTLINE_ALL_TOUCHED=YES` on a south-up or east-west mirrored source | Rounds the extent outwards to the source's pixel edges, as for a north-up source. With neither `--tr` nor `--ts`, a north-up source mirrored east to west still gets a single column, as in GDAL | Without `-tr`, `gdalwarp` rounds the extent inwards along the flipped axis | N/A | GDAL's extent drops pixels the cutline touches |
 | `warp --crop-to-cutline` with a cutline in another CRS | Follows the curve of the cutline's edges in the source's CRS | `gdalwarp` transforms only the cutline's vertices to the source's CRS | Add vertices along the edges for the same extent in GDAL | GDAL's extent can cut off part of a cutline with long edges and few vertices |
 | GeoTIFF first-image mask flags (`1/5`) | Honors a reduced-resolution first image/mask pair marked `NewSubfileType` `1` and `5` (including external `.ovr` files) | GDAL 3.13.3 ignores a mask marked `5` on the first image | Normalize flags to `0/4` for identical reads in GDAL | Requested in [#748](https://github.com/opengeos/terrio/issues/748); see [Deliberate TIFF mask difference](gdal-parity-recommendations.md#deliberate-tiff-mask-difference) |
+| Metadata items of `warp` and `raster-clip` | Leaves out dataset `STATISTICS_*` items, a GeoTIFF's `TIFFTAG_*` items, those that PCRaster, GRIB and netCDF files are written by (a bounding-box clip keeps the GRIB ones), the `.prj` text of text grids and the `BAND_<n>#*` items of netCDF and GRIB bands, and keeps the band's unit in a bounding-box clip | `gdalwarp` and `gdal raster clip` copy dataset `STATISTICS_*` items; a bounding box smaller than the raster loses the unit | N/A | The statistics describe the source's pixels, not the output's; see [the CLI guide](cli.md) |
 | Antimeridian `transform_bounds` | Expands wrapping geographic longitude bounds to full `[-180, 180]` (in target angular units) | Can produce wrapped or split intervals depending on densification | Densify manually if an inverted `min_x > max_x` box is wanted | Guarantees valid `min_x <= max_x` bounding boxes for spatial queries and clipping |
 | `translate` whole-image `average`/`rms`/`mode` | Reads the translated window whole before aggregating | `gdal_translate` reads swaths/blocks independently, which can shift edge pixels | N/A (matches rasterio) | Avoids block-boundary artifacts in downsampled outputs |
 | Invalid or lossy PROJJSON export/import | Refuses CRSs it would misdescribe (auxiliary spheres `+R_A`/`+R_C`, non-finite parameters, dynamic CRSs without epoch, unsupported parameters) | PROJ may drop unknown parameters or approximate lossy forms | Use WKT or an authority code when round-tripping full definitions | Prevents silent coordinate corruption during serialization |

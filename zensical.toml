@@ -24,6 +24,7 @@ nav = [
   { "Guides" = [
     { "Formats" = "formats.md" },
     { "Remote Data" = "remote-data.md" },
+    { "Training Models" = "training.md" },
     { "Coordinate Systems" = "crs.md" },
     { "Vector SQL" = "sql.md" },
     { "Multidimensional Arrays" = "multidim.md" },

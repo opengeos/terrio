@@ -33,9 +33,7 @@ tr_open_bytes <- function(data, filename, lazy = FALSE) {
   if (!is.character(filename) || length(filename) != 1L || is.na(filename) || !nzchar(trimws(filename))) {
     stop("`filename` must be a single non-empty character string.", call. = FALSE)
   }
-  if (!is.logical(lazy) || length(lazy) != 1L || is.na(lazy)) {
-    stop("`lazy` must be `TRUE` or `FALSE`.", call. = FALSE)
-  }
+  lazy <- .scalar_lgl(lazy, "lazy")
   res <- tr_open_bytes_impl(data, filename, lazy)
   if (identical(res$kind, "raster")) {
     h <- .savvy_wrap_TrRast(res$handle)
@@ -69,8 +67,8 @@ tr_open_bytes <- function(data, filename, lazy = FALSE) {
 #' @param tile_size Optional internal TIFF/COG tile dimension (rasters only).
 #' @param overviews Optional integer vector of overview decimation factors
 #'   (e.g. `c(2L, 4L)`, rasters only).
-#' @param creation_options Optional named character vector of driver creation
-#'   options (or `"KEY=VALUE"` strings).
+#' @param creation_options Optional named list, named vector, or `"KEY=VALUE"`
+#'   character strings of driver creation options.
 #' @param all_layers Logical; when `TRUE` and `x` is a multi-layer
 #'   `terrio_vect`, write all layers in the dataset rather than only the active
 #'   layer (vectors only).
@@ -90,17 +88,19 @@ tr_to_bytes <- function(
     overviews = integer(),
     creation_options = character(),
     all_layers = FALSE) {
+  cog <- .scalar_lgl(cog, "cog")
+  all_layers <- .scalar_lgl(all_layers, "all_layers")
   if (inherits(x, "terrio_rast")) {
     fname <- if (is.null(filename)) "raster.tif" else as.character(filename)[1L]
     if (is.na(fname) || !nzchar(trimws(fname))) {
       stop("`filename` must be a single non-empty character string.", call. = FALSE)
     }
     drv <- if (is.null(driver)) "" else as.character(driver)[1L]
-    if (isTRUE(cog) && nzchar(drv) && !identical(toupper(drv), "COG")) {
+    if (cog && nzchar(drv) && !identical(toupper(drv), "COG")) {
       stop(sprintf("`cog = TRUE` writes a COG; it conflicts with `driver = \"%s\"`.", drv), call. = FALSE)
     }
     co <- .split_creation_options(creation_options)
-    comp <- if (!is.null(compress)) as.character(compress)[1L] else if (isTRUE(cog)) "DEFLATE" else ""
+    comp <- if (!is.null(compress)) as.character(compress)[1L] else if (cog) "DEFLATE" else ""
     ts <- if (is.null(tile_size)) {
       0L
     } else {
@@ -111,7 +111,7 @@ tr_to_bytes <- function(
       as.integer(tile_size)
     }
     return(.with_rast_io(x, function(h) {
-      h$to_bytes(fname, drv, comp, isTRUE(cog), ts, as.integer(overviews), co$keys, co$vals)
+      h$to_bytes(fname, drv, comp, cog, ts, as.integer(overviews), co$keys, co$vals)
     }))
   }
   if (inherits(x, "terrio_vect")) {
@@ -121,11 +121,11 @@ tr_to_bytes <- function(
     }
     drv <- if (is.null(driver)) "" else as.character(driver)[1L]
     co <- .split_creation_options(creation_options)
-    return(.vect_handle(x)$to_bytes(fname, drv, co$keys, co$vals, isTRUE(all_layers)))
+    return(.vect_handle(x)$to_bytes(fname, drv, co$keys, co$vals, all_layers))
   }
   if (inherits(x, "terrio_mdim")) {
-    if (!is.null(compress) || isTRUE(cog) || !is.null(tile_size) || length(overviews) ||
-        length(creation_options) || isTRUE(all_layers)) {
+    if (!is.null(compress) || cog || !is.null(tile_size) || length(overviews) ||
+        length(creation_options) || all_layers) {
       stop(
         "`compress`, `cog`, `tile_size`, `overviews`, `creation_options`, and `all_layers` ",
         "are not supported for `terrio_mdim` in `tr_to_bytes()`.",
@@ -180,9 +180,7 @@ tr_validate_cog <- function(x, strict = FALSE, profile = c("rio-cogeo", "gdal"),
   if (inherits(x, "terrio_rast")) {
     stop("`tr_validate_cog()` takes a file path or raw bytes, not a `terrio_rast`.", call. = FALSE)
   }
-  if (!is.logical(strict) || length(strict) != 1L || is.na(strict)) {
-    stop("`strict` must be `TRUE` or `FALSE`.", call. = FALSE)
-  }
+  strict <- .scalar_lgl(strict, "strict")
   profile <- match.arg(profile)
   has_fc <- !is.null(full_check)
   fc_val <- FALSE

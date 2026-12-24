@@ -124,6 +124,27 @@ test_that("nanoarrow C Data Stream bridge preserves GeoArrow extension metadata 
   expect_true(nanoarrow::nanoarrow_pointer_is_valid(s_retry))
   v_recovered <- tr_from_arrow(s_retry)
   expect_identical(dim(v_recovered), c(2L, 2L))
+
+  s_active <- tr_to_arrow(v, format = "stream")
+  expect_error(
+    terrio:::tr_vect_to_arrow_stream_impl(terrio:::.env_field(v, "handle"), s_active, "wkb", "separated", "geometry", ""),
+    "still active"
+  )
+  expect_identical(dim(tr_from_arrow(s_active)), c(2L, 2L))
+  expect_false(nanoarrow::nanoarrow_pointer_is_valid(s_active))
+  terrio:::tr_vect_to_arrow_stream_impl(terrio:::.env_field(v, "handle"), s_active, "wkb", "separated", "geometry", "")
+  expect_true(nanoarrow::nanoarrow_pointer_is_valid(s_active))
+  expect_identical(dim(tr_from_arrow(s_active)), c(2L, 2L))
+
+  expect_error(nanoarrow::as_nanoarrow_array_stream(v, format = "ipc"), "only supports")
+  expect_error(nanoarrow::infer_nanoarrow_schema(v, format = "ipc"), "only supports")
+  s_fmt <- nanoarrow::as_nanoarrow_array_stream(v, format = "stream")
+  on.exit(try(s_fmt$release(), silent = TRUE), add = TRUE)
+  expect_true(nanoarrow::nanoarrow_pointer_is_valid(s_fmt))
+  expect_identical(
+    nanoarrow::infer_nanoarrow_schema(v, format = "stream")$children$geometry$metadata[["ARROW:extension:name"]],
+    "geoarrow.wkb"
+  )
 })
 
 test_that("Arrow and GeoParquet preserve +/-Inf floats, fid_column, empty/NA geometries, and parent Struct nulls", {
@@ -203,5 +224,72 @@ test_that("Arrow and GeoParquet preserve +/-Inf floats, fid_column, empty/NA geo
   expect_identical(df_root_null$a[2L], 9L)
   expect_identical(df_root_null$b[2L], 9L)
   expect_identical(df_root_null$geometry[2L], "POINT (2 3)")
-  expect_identical(v_root_null$handle$geom_type(), "Point")
+  expect_identical(terrio:::.env_field(v_root_null, "handle")$geom_type(), "Point")
+})
+
+test_that("infer_nanoarrow_schema uses schema-only export and preserves empty native polygons", {
+  skip_if_not_installed("nanoarrow")
+
+  v <- tr_vector(
+    c("POINT (1 2)", "POINT (3 4)"),
+    attrs = data.frame(id = 1:2, label = c("a", "b")),
+    crs = "EPSG:4326"
+  )
+
+  sch_wkb <- nanoarrow::infer_nanoarrow_schema(v)
+  expect_identical(sch_wkb$children$geometry$metadata[["ARROW:extension:name"]], "geoarrow.wkb")
+
+  sch_native <- nanoarrow::infer_nanoarrow_schema(
+    v,
+    geometry_encoding = "geoarrow",
+    coordinates = "interleaved",
+    fid_column = "fid"
+  )
+  expect_identical(names(sch_native$children), c("fid", "id", "label", "geometry"))
+  expect_identical(sch_native$children$geometry$metadata[["ARROW:extension:name"]], "geoarrow.point")
+
+  expect_error(nanoarrow::infer_nanoarrow_schema(v, geometry_column = "id"), "collides")
+  expect_error(nanoarrow::infer_nanoarrow_schema(v, unused_arg = 1), "Unused")
+
+  sch_active <- nanoarrow::infer_nanoarrow_schema(v)
+  expect_error(
+    terrio:::tr_vect_arrow_schema_impl(terrio:::.env_field(v, "handle"), sch_active, "wkb", "separated", "geometry", ""),
+    "still active"
+  )
+  nanoarrow::nanoarrow_pointer_release(sch_active)
+  expect_false(nanoarrow::nanoarrow_pointer_is_valid(sch_active))
+  terrio:::tr_vect_arrow_schema_impl(terrio:::.env_field(v, "handle"), sch_active, "wkb", "separated", "geometry", "")
+  expect_true(nanoarrow::nanoarrow_pointer_is_valid(sch_active))
+
+  poly_wkb <- as.raw(c(
+    1, 3, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0, 64,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+  ))
+  empty_poly_wkb <- as.raw(c(1, 3, 0, 0, 0, 0, 0, 0, 0))
+  wkb_col <- nanoarrow::as_nanoarrow_array(
+    list(poly_wkb, empty_poly_wkb, NULL),
+    schema = nanoarrow::na_binary()
+  )
+  id_col <- nanoarrow::as_nanoarrow_array(1:3, schema = nanoarrow::na_int32())
+  poly_arr <- nanoarrow::nanoarrow_array_init(nanoarrow::na_struct(list(
+    id = nanoarrow::infer_nanoarrow_schema(id_col),
+    geometry = nanoarrow::infer_nanoarrow_schema(wkb_col)
+  )))
+  poly_arr <- nanoarrow::nanoarrow_array_modify(poly_arr, list(
+    length = 3L,
+    children = list(id = id_col, geometry = wkb_col)
+  ))
+  v_polys <- tr_from_arrow(nanoarrow::basic_array_stream(list(poly_arr)), crs = "EPSG:4326")
+  for (coords in c("separated", "interleaved")) {
+    for (fmt in c("ipc", "stream")) {
+      back <- tr_from_arrow(tr_to_arrow(v_polys, geometry_encoding = "geoarrow", coordinates = coords, format = fmt))
+      df <- as.data.frame(back, geometry = "wkt")
+      expect_identical(df$id, 1:3)
+      expect_identical(df$geometry[2L], "POLYGON EMPTY")
+      expect_true(is.na(df$geometry[3L]))
+    }
+  }
 })

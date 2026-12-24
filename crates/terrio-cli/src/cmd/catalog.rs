@@ -84,6 +84,6 @@ pub fn run(a: Args) -> terrio::Result<()> {
         }
         Ok(())
     } else {
-        super::quiet(|| catalog.into_lazy().write(&a.output, &a.out.options()?))
+        super::quiet_write(&a.output, || catalog.into_lazy().write(&a.output, &a.out.options()?))
     }
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Freeze ISEA cases against PROJ 9.9.0 (pyproj 3.8.0 built on conda-forge's PROJ 9.9.0).
+"""Freeze ISEA cases against PROJ 9.9.1 (pyproj 3.8.0 built on conda-forge's PROJ 9.9.1).
 
-PROJ 9.9.0's `isea` is its polyhedral Snyder equal-area projection (src/projections/polyhedral.cpp):
+PROJ 9.9.1's `isea` is its polyhedral Snyder equal-area projection (src/projections/polyhedral.cpp):
 the icosahedron, or with `+dual` the dodecahedron's net, oriented by `+orient`, `+orient_lat`,
 `+orient_lon` and `+azi`, with `+lat_0`/`+lon_0` the point projected to the origin. It ignores
 `+mode`, `+resolution` and `+aperture`.
@@ -86,7 +86,7 @@ def scattered(count):
 
 
 def main():
-    assert pyproj.__version__ == "3.8.0" and pyproj.proj_version_str == "9.9.0"
+    assert pyproj.__version__ == "3.8.0" and pyproj.proj_version_str == "9.9.1"
     pyproj.network.set_network_enabled(False)
     for option in REFUSED:
         try:

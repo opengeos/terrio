@@ -69,6 +69,15 @@ test("periodicLongitude: false keeps bilinear inside a full-turn source's stored
   assert.ok(worst({periodicLongitude: false}, Math.abs) <= 1);
 });
 
+test("warp and reprojected toBytes keep metadata items; copyMetadata: false leaves them out", () => {
+  const plain = terrio.rasterFromArray(new Float64Array(64).fill(1), 8, 8, [10, 0.01, 0, 47, 0, -0.01], "EPSG:4326");
+  const source = terrio.open(plain.toBytes("items.tif", {metadata: {SENSOR: "ETM"}}), "items.tif");
+  const sensor = (d) => Object.fromEntries(d.info().metadata).SENSOR;
+  assert.equal(sensor(terrio.warp(source, {tSrs: "EPSG:3857"})), "ETM");
+  assert.equal(sensor(terrio.warp(source, {tSrs: "EPSG:3857", copyMetadata: false})), undefined);
+  assert.equal(sensor(terrio.open(source.toBytes("out.tif", {tSrs: "EPSG:3857"}), "out.tif")), "ETM");
+});
+
 test("wider-source area footprints use two nonduplicated placements", () => {
   const values = Float64Array.from({length: 3610}, (_, i) => ({0: 2, 1: 4, 359: 8, 360: 1000})[i % 361] ?? 1);
   const source = terrio.rasterFromArray(values, 361, 10, [-180.5, 1, 0, 10, 0, -1], "EPSG:4326");
@@ -5840,6 +5849,10 @@ test("list fields keep their OGR list types", () => {
   // The values are JSON arrays of that type, integers beyond 2^53 exact.
   const back = new TextDecoder().decode(ds.toBytes("o.geojson"));
   assert.ok(back.includes(`[${big}]`) && back.includes(`[-${big}]`), back);
+  // GeoParquet holds them as list columns, which read back as such.
+  if (!needs("parquet")) {
+    assert.deepEqual({ ...terrio.open(ds.toBytes("lists.parquet"), "lists.parquet").listTypes }, { lists: want });
+  }
   // Layers without lists, and rasters, have none.
   const plain = terrio.open(new TextEncoder().encode(`{"type":"Feature","geometry":null,"properties":{"n":1}}`), "p.geojson");
   assert.deepEqual({ ...plain.listTypes }, {});

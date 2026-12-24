@@ -1,4 +1,4 @@
-//! `SpatialRef::axis_order`, `body`, `is_earth` and `projection_params` against PROJ 9.9.0
+//! `SpatialRef::axis_order`, `body`, `is_earth` and `projection_params` against PROJ 9.9.1
 //! (pyproj 3.8.0, network off), frozen in `data/crs_accessors.tsv` by
 //! `scripts/gen_crs_accessors.py`: every 20th EPSG and ESRI code, the codes behind each rule, custom
 //! PROJ strings and WKT, compound references, every 20th IAU_2015 CRS and a CRS of every IAU_2015

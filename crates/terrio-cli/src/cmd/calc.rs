@@ -173,7 +173,7 @@ pub fn rewrite_args(args: Vec<OsString>) -> Vec<OsString> {
             continue;
         }
         if let Some(rest) = s.strip_prefix("--")
-            && let Some((name, value)) = rest.split_once('=').map_or_else(|| Some((rest, None)), |(n, v)| Some((n, Some(v))))
+            && let Some((name, value)) = rest.split_once('=').map_or(Some((rest, None)), |(n, v)| Some((n, Some(v))))
             && let Some(letter) = name.strip_suffix("_band").or_else(|| name.strip_suffix("-band"))
             && letter.len() == 1
             && letter.as_bytes()[0].is_ascii_alphabetic()
@@ -251,30 +251,7 @@ pub fn run(a: Args) -> terrio::Result<()> {
         projection_check: a.projection_check,
     };
     let _ = (a.overwrite, a.quiet);
-    let mut write = || calc_to_path(&mut sources, &inputs, &o, &output, &a.out.options()?);
-    if writes_stdout(&output) { write() } else { super::quiet(write) }
-}
-
-/// Whether `path` names standard output (fd 1, such as `/dev/stdout`, `/dev/fd/1`,
-/// `/proc/self/fd/1`, or a symlink to them), so `super::quiet` must not redirect fd 1 to
-/// `/dev/null` during the write.
-fn writes_stdout(path: &str) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if matches!(path, "/dev/stdout" | "/dev/fd/1" | "/proc/self/fd/1" | "/proc/thread-self/fd/1") {
-            return true;
-        }
-        let Ok(out) = std::fs::metadata(path) else { return false };
-        ["/dev/stdout", "/dev/fd/1", "/proc/self/fd/1"]
-            .iter()
-            .any(|p| std::fs::metadata(p).is_ok_and(|s| (s.dev(), s.ino()) == (out.dev(), out.ino())))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        false
-    }
+    super::quiet_write(&output, || calc_to_path(&mut sources, &inputs, &o, &output, &a.out.options()?))
 }
 
 #[cfg(test)]

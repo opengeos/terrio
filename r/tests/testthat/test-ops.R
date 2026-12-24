@@ -419,13 +419,13 @@ test_that("tr_raster() refuses read arguments for an existing raster and tracks 
   on.exit(unlink(tf), add = TRUE)
   tr_write(r, tf)
   r_lazy <- tr_raster(tf)
-  expect_identical(r_lazy$file_stamp, terrio:::.file_stamp(tf))
+  expect_identical(terrio:::.env_field(r_lazy, "file_stamp"), terrio:::.file_stamp(tf))
   names(r_lazy) <- "renamed"
-  expect_identical(r_lazy$file_stamp, terrio:::.file_stamp(tf))
+  expect_identical(terrio:::.env_field(r_lazy, "file_stamp"), terrio:::.file_stamp(tf))
   Sys.sleep(1.1)
   tr_write(tr_raster(matrix(5:8, 2, 2), ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:4326"), tf, overwrite = TRUE)
   # The file was replaced: as_terra() must not hand terra the new file for this handle.
-  expect_false(identical(r_lazy$file_stamp, terrio:::.file_stamp(tf)))
+  expect_false(identical(terrio:::.env_field(r_lazy, "file_stamp"), terrio:::.file_stamp(tf)))
 })
 
 test_that("tr_transform_points() keeps a named 2-column matrix's column order", {
@@ -690,6 +690,30 @@ test_that("tr_warp with dst streams path-backed rasters identically to in-memory
   expect_identical(dim(vrt2), dim(mem))
 })
 
+test_that("tr_warp and tr_clip keep metadata items, and copy_metadata = FALSE leaves them out", {
+  skip_if_not_installed("jsonlite")
+  f <- tempfile(fileext = ".tif")
+  aux <- paste0(f, ".aux.xml")
+  on.exit(unlink(c(f, aux)), add = TRUE)
+  tr_write_raster(
+    tr_raster(matrix(runif(100), 10, 10), ext = c(xmin = 0, ymin = 0, xmax = 10, ymax = 10), crs = "EPSG:4326"), f
+  )
+  writeLines("<PAMDataset><Metadata><MDI key=\"SENSOR\">ETM</MDI></Metadata></PAMDataset>", aux)
+  sensor <- function(x) {
+    items <- tr_info(x)$metadata
+    if (length(items)) items[items[, 1L] == "SENSOR", 2L] else character()
+  }
+  r <- tr_raster(f)
+  expect_identical(sensor(r), "ETM")
+  expect_identical(sensor(tr_warp(r, "EPSG:3857")), "ETM")
+  expect_length(sensor(tr_warp(r, "EPSG:3857", copy_metadata = FALSE)), 0L)
+  expect_error(tr_warp(r, copy_metadata = NA), "copy_metadata")
+  expect_identical(sensor(tr_clip(r, c(xmin = 2, ymin = 2, xmax = 8, ymax = 8))), "ETM")
+  poly <- tr_vector("POLYGON ((2 2, 8 2, 5 8, 2 2))", crs = "EPSG:4326")
+  expect_identical(sensor(tr_clip(r, poly)), "ETM")
+  expect_identical(sensor(tr_clip(r, poly, mask = TRUE)), "ETM")
+})
+
 test_that("tr_warp validates options early and exposes kernel_version, grid_invariant, alpha, and cutline guards", {
   r <- warp_src()
   # Cutline flags without cutline error loudly.
@@ -748,4 +772,479 @@ test_that("tr_warp validates options early and exposes kernel_version, grid_inva
   bad_crs_init <- tr_raster(matrix(-1, dim(w313)[1L], dim(w313)[2L]), ext = tr_bounds(w313), crs = "EPSG:4326")
   expect_error(tr_warp(r, "EPSG:3857", init = bad_crs_init), "output grid")
   expect_error(tr_warp(r, dst = tempfile(fileext = ".vrt"), init = init_r), "init")
+})
+
+test_that("logical flags reject non-boolean values and dependent options error without prerequisites", {
+  r <- tr_raster(
+    matrix(seq_len(16), 4, 4, byrow = TRUE),
+    ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4),
+    crs = "EPSG:4326"
+  )
+  poly <- tr_vector("POLYGON ((1 1, 3 1, 3 3, 1 3, 1 1))", crs = "EPSG:4326")
+
+  for (bad in list(NULL, 1, 0, NA, c(TRUE, FALSE), "TRUE")) {
+    expect_error(tr_clip(r, poly, mask = bad), "TRUE.*FALSE")
+    expect_error(tr_clip(r, poly, mask = TRUE, all_touched = bad), "TRUE.*FALSE")
+    expect_error(tr_warp(r, "EPSG:3857", res = 10000, target_aligned_pixels = bad), "TRUE.*FALSE")
+    expect_error(tr_dem(r, "slope", compute_edges = bad), "TRUE.*FALSE")
+    expect_error(tr_zonal_stats(poly, r, all_touched = bad), "TRUE.*FALSE")
+    expect_error(tr_zonal_stats(poly, r, fractional = bad), "TRUE.*FALSE")
+    expect_error(tr_contour(r, interval = 2, polygons = bad), "TRUE.*FALSE")
+    expect_error(tr_rasterize(poly, burn = 1, res = 1, all_touched = bad), "TRUE.*FALSE")
+  }
+
+  expect_error(tr_clip(r, poly, all_touched = TRUE), "mask = TRUE")
+  expect_error(tr_warp(r, "EPSG:3857", target_aligned_pixels = TRUE), "requires `res`")
+  expect_error(tr_rasterize(poly, burn = 1, size = c(width = 4L, height = 4L), target_aligned_pixels = TRUE), "requires `res`")
+})
+
+test_that("remaining R functions reject non-boolean logical flags", {
+  r <- tr_raster(
+    matrix(seq_len(16), 4, 4, byrow = TRUE),
+    ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4),
+    crs = "EPSG:4326"
+  )
+  poly <- tr_vector("POLYGON ((1 1, 3 1, 3 3, 1 3, 1 1))", crs = "EPSG:4326")
+  tf <- tempfile(fileext = ".tif")
+  fgb <- tempfile(fileext = ".fgb")
+  on.exit(unlink(c(tf, fgb)), add = TRUE)
+  tr_write(r, tf)
+  tr_write(poly, fgb)
+  raw_tif <- tr_to_bytes(r, "a.tif")
+
+  for (bad in list(NULL, 1, 0, NA, c(TRUE, FALSE), "TRUE")) {
+    expect_error(tr_raster(tf, lazy = bad), "`lazy` must be `TRUE` or `FALSE`")
+    expect_error(tr_raster(r, lazy = bad), "`lazy` must be `TRUE` or `FALSE`")
+    expect_error(tr_open_bytes(raw_tif, "a.tif", lazy = bad), "`lazy` must be `TRUE` or `FALSE`")
+    expect_error(tr_read(r, unscale = bad), "`unscale` must be `TRUE` or `FALSE`")
+    expect_error(as.data.frame(r, unscale = bad), "`unscale` must be `TRUE` or `FALSE`")
+    expect_error(as.data.frame(r, optional = bad), "`optional` must be `TRUE` or `FALSE`")
+    expect_error(as.data.frame(poly, optional = bad), "`optional` must be `TRUE` or `FALSE`")
+    expect_error(r[1, 1, drop = bad], "`drop` must be `TRUE` or `FALSE`")
+    expect_error(poly[1, drop = bad], "`drop` must be `TRUE` or `FALSE`")
+    expect_error(tr_read_window(r, 1, 1, 2, 2, unscale = bad), "`unscale` must be `TRUE` or `FALSE`")
+    expect_error(tr_info(r, stats = bad), "`stats` must be `TRUE` or `FALSE`")
+    expect_error(tr_info(poly, stats = bad), "`stats` must be `TRUE` or `FALSE`")
+    expect_error(tr_write(r, tempfile(fileext = ".tif"), cog = bad), "`cog` must be `TRUE` or `FALSE`")
+    expect_error(tr_write(r, tf, overwrite = bad), "`overwrite` must be `TRUE` or `FALSE`")
+    expect_error(tr_write(poly, tempfile(fileext = ".gpkg"), all_layers = bad), "`all_layers` must be `TRUE` or `FALSE`")
+    expect_error(tr_write(poly, fgb, overwrite = bad), "`overwrite` must be `TRUE` or `FALSE`")
+    expect_error(tr_to_bytes(r, "a.tif", cog = bad), "`cog` must be `TRUE` or `FALSE`")
+    expect_error(tr_to_bytes(poly, "a.gpkg", all_layers = bad), "`all_layers` must be `TRUE` or `FALSE`")
+    expect_error(tr_validate_cog(raw_tif, strict = bad), "`strict` must be `TRUE` or `FALSE`")
+    expect_error(tr_drivers(available = bad), "`available` must be `TRUE` or `FALSE`")
+    expect_error(tr_sample(r, cbind(1, 1), unscale = bad), "`unscale` must be `TRUE` or `FALSE`")
+    expect_error(tr_sample(r, cbind(1, 1), bind = bad), "`bind` must be `TRUE` or `FALSE`")
+    expect_error(tr_interpolate_na(r, nan_missing = bad), "`nan_missing` must be `TRUE` or `FALSE`")
+    expect_error(tr_warp(r, overwrite = bad), "`overwrite` must be `TRUE` or `FALSE`")
+    expect_error(tr_dem(r, "slope", overwrite = bad), "`overwrite` must be `TRUE` or `FALSE`")
+  }
+  zdir <- tempfile(fileext = ".zarr")
+  on.exit(unlink(zdir, recursive = TRUE), add = TRUE)
+  tr_write(r, zdir)
+  md <- tr_multidim(zdir)
+  arr <- md[[tr_arrays(md)[1L]]]
+  expect_error(aperm(arr, resize = NULL), "`resize` must be `TRUE` or `FALSE`")
+  expect_error(tr_read(arr, unscale = 1), "`unscale` must be `TRUE` or `FALSE`")
+})
+
+test_that("tr_zonal_stats and tr_sample refuse multi-layer inputs unless layer is specified", {
+  r <- tr_raster(
+    matrix(seq_len(16), 4, 4, byrow = TRUE),
+    ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4),
+    crs = "EPSG:4326"
+  )
+  kml <- tempfile(fileext = ".kml")
+  on.exit(unlink(kml), add = TRUE)
+  writeLines(c(
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<kml xmlns="http://www.opengis.net/kml/2.2"><Document>',
+    '  <Folder><name>a</name><Placemark><name>pa</name><Polygon><outerBoundaryIs><LinearRing><coordinates>0,0 2,0 2,2 0,2 0,0</coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark></Folder>',
+    '  <Folder><name>b</name><Placemark><name>pb</name><Polygon><outerBoundaryIs><LinearRing><coordinates>2,2 4,2 4,4 2,4 2,2</coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark></Folder>',
+    '</Document></kml>'
+  ), kml)
+
+  expect_error(tr_zonal_stats(kml, r, stats = "mean"), "2 layers")
+  expect_error(tr_sample(r, kml), "2 layers")
+
+  v_all <- tr_vector(kml)
+  expect_error(tr_zonal_stats(v_all, r, stats = "mean"), "2 layers")
+  expect_error(tr_zonal_stats(tr_vector(v_all, layer = " "), r, stats = "mean"), "2 layers")
+  expect_error(tr_sample(r, v_all), "2 layers")
+  expect_error(tr_sample(r, tr_vector(v_all, layer = " ")), "2 layers")
+
+  v_reset <- tr_vector(tr_vector(v_all, layer = "b"), layer = " ")
+  expect_error(tr_zonal_stats(v_reset, r, stats = "mean"), "2 layers")
+  expect_error(tr_sample(r, v_reset), "2 layers")
+
+  v_filtered_reset <- tr_vector(tr_vector(kml, layer = "b"), layer = " ")
+  expect_error(tr_zonal_stats(v_filtered_reset, r, stats = "mean"), "2 layers")
+  expect_error(tr_sample(r, v_filtered_reset), "2 layers")
+
+  kml_gone <- tempfile(fileext = ".kml")
+  file.copy(kml, kml_gone)
+  v_gone <- tr_vector(kml_gone, layer = "b")
+  unlink(kml_gone)
+  expect_error(tr_vector(v_gone, layer = " "), "Can't reopen")
+
+  rds_reset <- tempfile(fileext = ".rds")
+  rds_filtered <- tempfile(fileext = ".rds")
+  on.exit(unlink(c(rds_reset, rds_filtered)), add = TRUE)
+  saveRDS(v_filtered_reset, rds_reset)
+  v_reset_rds <- readRDS(rds_reset)
+  expect_error(tr_zonal_stats(v_reset_rds, r, stats = "mean"), "2 layers")
+  saveRDS(tr_vector(kml, layer = "b"), rds_filtered)
+  expect_identical(tr_zonal_stats(readRDS(rds_filtered), r, stats = "mean")$Name, "pb")
+
+  if (requireNamespace("sf", quietly = TRUE)) {
+    gpkg_ws <- tempfile(fileext = ".gpkg")
+    on.exit(unlink(gpkg_ws), add = TRUE)
+    p1 <- sf::st_sf(
+      Name = "p_ws",
+      geometry = sf::st_sfc(sf::st_polygon(list(rbind(c(0, 0), c(2, 0), c(2, 2), c(0, 2), c(0, 0)))), crs = 4326)
+    )
+    p2 <- sf::st_sf(
+      Name = "pb",
+      geometry = sf::st_sfc(sf::st_polygon(list(rbind(c(2, 2), c(4, 2), c(4, 4), c(2, 4), c(2, 2)))), crs = 4326)
+    )
+    sf::st_write(p1, gpkg_ws, layer = " ", quiet = TRUE)
+    sf::st_write(p2, gpkg_ws, layer = "b", append = TRUE, quiet = TRUE)
+    v_ws <- tr_vector(tr_vector(gpkg_ws, layer = "b"), layer = " ")
+    expect_identical(tr_zonal_stats(v_ws, r, stats = "mean")$Name, "p_ws")
+  }
+
+  zs_b <- tr_zonal_stats(kml, r, stats = "mean", layer = "b")
+  expect_identical(zs_b$Name, "pb")
+  expect_identical(tr_zonal_stats(kml, r, stats = "mean", layer = " B ")$Name, "pb")
+  zs_pre <- tr_zonal_stats(tr_vector(kml, layer = "b"), r, stats = "mean")
+  expect_identical(zs_pre$Name, "pb")
+  zs_switched <- tr_zonal_stats(tr_vector(v_all, layer = "b"), r, stats = "mean")
+  expect_identical(zs_switched$Name, "pb")
+
+  sp_b <- tr_sample(r, kml, bind = TRUE, layer = "b")
+  expect_identical(sp_b$Name, "pb")
+  expect_identical(tr_sample(r, kml, bind = TRUE, layer = " B ")$Name, "pb")
+  sp_pre <- tr_sample(r, tr_vector(kml, layer = "b"), bind = TRUE)
+  expect_identical(sp_pre$Name, "pb")
+  sp_switched <- tr_sample(r, tr_vector(v_all, layer = "b"), bind = TRUE)
+  expect_identical(sp_switched$Name, "pb")
+
+  for (bad_lyr in list(c("a", "b"), "", " ", NA_character_, 1)) {
+    expect_error(tr_zonal_stats(kml, r, layer = bad_lyr), "`layer` must be")
+    expect_error(tr_sample(r, kml, layer = bad_lyr), "`layer` must be")
+  }
+  expect_error(tr_sample(r, cbind(0.5, 0.5), layer = "a"), "vector dataset")
+})
+
+test_that("tr_rasterize refuses multi-layer inputs unless layer is specified", {
+  kml <- tempfile(fileext = ".kml")
+  on.exit(unlink(kml), add = TRUE)
+  writeLines(c(
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<kml xmlns="http://www.opengis.net/kml/2.2"><Document>',
+    '  <Folder><name>a</name><Placemark><Polygon><outerBoundaryIs><LinearRing><coordinates>0,0 2,0 2,2 0,2 0,0</coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark></Folder>',
+    '  <Folder><name>b</name><Placemark><Polygon><outerBoundaryIs><LinearRing><coordinates>2,2 4,2 4,4 2,4 2,2</coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark></Folder>',
+    '</Document></kml>'
+  ), kml)
+
+  expect_error(tr_rasterize(kml, burn = 1, res = 1, ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4)), "2 layers")
+  r_b <- tr_rasterize(kml, burn = 2, res = 1, ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4), layer = "b")
+  expect_equal(max(tr_read(r_b), na.rm = TRUE), 2)
+
+  r_explicit <- tr_rasterize(tr_vector(kml, layer = "b"), burn = 3, res = 1, ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4))
+  expect_equal(max(tr_read(r_explicit), na.rm = TRUE), 3)
+
+  v_all <- tr_vector(kml)
+  expect_error(tr_rasterize(tr_vector(v_all, layer = " "), burn = 1, res = 1, ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4)), "2 layers")
+  expect_error(tr_rasterize(tr_vector(kml, layer = " "), burn = 1, res = 1, ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4)), "2 layers")
+  v_switched <- tr_vector(v_all, layer = "b")
+  expect_identical(tr_list_layers(v_switched), c("a", "b"))
+  r_switched <- tr_rasterize(v_switched, burn = 5, res = 1, ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4))
+  expect_equal(max(tr_read(r_switched), na.rm = TRUE), 5)
+  expect_error(
+    tr_rasterize(tr_vector(v_switched, layer = " "), burn = 1, res = 1, ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4)),
+    "2 layers"
+  )
+  expect_error(
+    tr_rasterize(tr_vector(tr_vector(kml, layer = "b"), layer = " "), burn = 1, res = 1, ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4)),
+    "2 layers"
+  )
+
+  r_both <- tr_rasterize(kml, burn = 4, res = 1, ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4), layer = c("a", "b"))
+  expect_equal(sum(tr_read(r_both) == 4, na.rm = TRUE), 8L)
+
+  # Selected layer CRS is used for sf::st_bbox() validation rather than the active layer's CRS
+  if (requireNamespace("sf", quietly = TRUE)) {
+    gpkg <- tempfile(fileext = ".gpkg")
+    on.exit(unlink(gpkg), add = TRUE)
+    p1 <- sf::st_sf(id = 1L, geometry = sf::st_sfc(sf::st_polygon(list(rbind(c(0, 0), c(2, 0), c(2, 2), c(0, 2), c(0, 0)))), crs = 4326))
+    p2 <- sf::st_sf(id = 2L, geometry = sf::st_sfc(sf::st_polygon(list(rbind(c(0, 0), c(2000, 0), c(2000, 2000), c(0, 2000), c(0, 0)))), crs = 3857))
+    sf::st_write(p1, gpkg, layer = "wgs84", quiet = TRUE)
+    sf::st_write(p2, gpkg, layer = "merc", append = TRUE, quiet = TRUE)
+    v_multi <- tr_vector(gpkg)
+    bb_3857 <- sf::st_bbox(c(xmin = 0, ymin = 0, xmax = 2000, ymax = 2000), crs = sf::st_crs(3857))
+    r_merc <- tr_rasterize(v_multi, burn = 7, res = 500, ext = bb_3857, layer = "merc")
+    expect_equal(max(tr_read(r_merc), na.rm = TRUE), 7)
+    bb_4326 <- sf::st_bbox(c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = sf::st_crs(4326))
+    expect_error(tr_rasterize(v_multi, burn = 7, res = 500, ext = bb_4326, layer = "merc"), "CRS")
+  }
+})
+
+test_that("creation_options and options accept named lists, named vectors, and KEY=VALUE strings", {
+  r <- tr_raster(
+    matrix(seq_len(16), 4, 4, byrow = TRUE),
+    ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4),
+    crs = "EPSG:3857"
+  )
+  tf1 <- tempfile(fileext = ".tif")
+  tf2 <- tempfile(fileext = ".tif")
+  tf3 <- tempfile(fileext = ".tif")
+  tf4 <- tempfile(fileext = ".tif")
+  on.exit(unlink(c(tf1, tf2, tf3, tf4)), add = TRUE)
+
+  tr_write(r, tf1, creation_options = list(COMPRESS = "DEFLATE", TILED = "YES"))
+  expect_true(file.exists(tf1))
+  expect_gt(length(tr_to_bytes(r, creation_options = list(COMPRESS = "DEFLATE"))), 0L)
+
+  tr_warp(r, dst = tf2, options = c("COMPRESS=DEFLATE", "TILED=YES"), transformer_options = "RPC_HEIGHT=100", warp_options = list(SOURCE_EXTRA = 1))
+  expect_true(file.exists(tf2))
+
+  tr_dem(r, "slope", dst = tf3, options = list(COMPRESS = "DEFLATE"))
+  tr_dem(r, "slope", dst = tf4, options = "COMPRESS=DEFLATE")
+  expect_identical(tr_read(tr_raster(tf3)), tr_read(tr_raster(tf4)))
+})
+
+test_that("tr_warp and tr_dem warn before computing when in-memory output exceeds memory limit", {
+  r <- tr_raster(
+    matrix(seq_len(16), 4, 4, byrow = TRUE),
+    ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4),
+    crs = "EPSG:3857"
+  )
+
+  # Default 2 GiB threshold aborts under warn = 2 before allocating > 3 GiB
+  old_warn <- getOption("warn")
+  on.exit(options(warn = old_warn), add = TRUE)
+  options(warn = 2L)
+  expect_error(
+    tr_warp(r, size = c(width = 20000L, height = 20000L), datatype = "Float64"),
+    "GiB in memory without `dst`"
+  )
+  options(warn = old_warn)
+
+  # End-to-end threshold check via option; dst = path suppresses warning; invalid opts error before warning
+  old_limit <- getOption("terrio.warn_memory_bytes")
+  on.exit(options(terrio.warn_memory_bytes = old_limit), add = TRUE)
+  options(terrio.warn_memory_bytes = 32)
+  expect_warning(tr_warp(r, "EPSG:3857"), "pass `dst =")
+  expect_warning(tr_dem(r, "slope"), "pass `dst =")
+
+  # Exact threshold boundaries: 4x4 Float64 = 128 B, 4x4 slope Float32 = 64 B, 4x4 hillshade U8 = 16 B
+  options(terrio.warn_memory_bytes = 128)
+  expect_no_warning(tr_warp(r, "EPSG:3857", size = c(width = 4L, height = 4L), datatype = "Float64"))
+  options(terrio.warn_memory_bytes = 127)
+  expect_warning(tr_warp(r, "EPSG:3857", size = c(width = 4L, height = 4L), datatype = "Float64"), "pass `dst =")
+
+  options(terrio.warn_memory_bytes = 64)
+  expect_no_warning(tr_dem(r, "slope"))
+  options(terrio.warn_memory_bytes = 63)
+  expect_warning(tr_dem(r, "slope"), "pass `dst =")
+
+  options(terrio.warn_memory_bytes = 16)
+  expect_no_warning(tr_dem(r, "hillshade"))
+  options(terrio.warn_memory_bytes = 15)
+  expect_warning(tr_dem(r, "hillshade"), "pass `dst =")
+  poly_clip <- tr_vector("POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0))", crs = "EPSG:3857")
+  expect_warning(tr_clip(r, poly_clip, mask = TRUE), "tr_clip\\(mask = TRUE\\).*tr_warp\\(")
+
+  # Terrain-only options like z = 0 do not fail in-memory color-relief planning
+  cf <- tempfile(fileext = ".txt")
+  on.exit(unlink(cf), add = TRUE)
+  writeLines(c("1 0 0 0", "16 255 255 255"), cf)
+  expect_warning(tr_dem(r, "color-relief", color_file = cf, z = 0), "pass `dst =")
+
+  dst_w <- tempfile(fileext = ".tif")
+  dst_d <- tempfile(fileext = ".tif")
+  on.exit(unlink(c(dst_w, dst_d)), add = TRUE)
+  expect_no_warning(tr_warp(r, "EPSG:3857", dst = dst_w))
+  expect_no_warning(tr_dem(r, "slope", dst = dst_d))
+
+  # Invalid options (including dst-only options) error before emitting the memory warning
+  options(warn = 2L)
+  expect_error(tr_warp(r, format = "GTiff"), "apply when `dst` is given")
+  expect_error(tr_dem(r, "slope", format = "GTiff"), "apply when `dst` is given")
+  expect_error(tr_dem(r, "slope", max_memory_mib = 64), "applies when `dst` is given")
+  expect_error(tr_dem(r, "slope", alpha = TRUE), "color-relief")
+  expect_error(tr_dem(r, "slope", band = 2L), "band #2")
+  options(warn = old_warn)
+})
+
+test_that("tr_transform_points transforms 3D coordinates, epochs, and operation policy flags", {
+  # 3D geographic (EPSG:4979) <-> geocentric (EPSG:4978) across all supported input shapes
+  llh <- c(x = 0, y = 0, z = 1000)
+  ecef <- tr_transform_points(llh, "EPSG:4979", "EPSG:4978")
+  expect_equal(as.numeric(ecef), c(6378137 + 1000, 0, 0), tolerance = 1e-6)
+  back <- tr_transform_points(ecef[1L, ], "EPSG:4978", "EPSG:4979")
+  expect_equal(as.numeric(back), c(0, 0, 1000), tolerance = 1e-6)
+
+  df3 <- data.frame(id = 1L, z = 1000, y = 0, x = 0, stringsAsFactors = FALSE)
+  df_ecef <- tr_transform_points(df3, "EPSG:4979", "EPSG:4978")
+  expect_identical(names(df_ecef), c("id", "z", "y", "x"))
+  expect_identical(df_ecef$id, 1L)
+  expect_equal(c(df_ecef$x, df_ecef$y, df_ecef$z), c(6378137 + 1000, 0, 0), tolerance = 1e-6)
+
+  mat_named <- matrix(c(1000, 0, 0), nrow = 1L, dimnames = list(NULL, c("z", "y", "x")))
+  mat_ecef <- tr_transform_points(mat_named, "EPSG:4979", "EPSG:4978")
+  expect_identical(colnames(mat_ecef), c("z", "y", "x"))
+  expect_equal(as.numeric(mat_ecef[1L, c("x", "y", "z")]), c(6378137 + 1000, 0, 0), tolerance = 1e-6)
+
+  mat_unnamed <- matrix(c(0, 0, 1000), nrow = 1L)
+  mat_u_ecef <- tr_transform_points(mat_unnamed, "EPSG:4979", "EPSG:4978")
+  expect_identical(colnames(mat_u_ecef), c("x", "y", "z"))
+  expect_equal(as.numeric(mat_u_ecef), c(6378137 + 1000, 0, 0), tolerance = 1e-6)
+
+  # Dynamic CRS coordinate epochs (ITRF2014 -> GDA2020)
+  p2000 <- tr_transform_points(c(x = 135, y = -25, z = 0), "EPSG:9000", "EPSG:7844", src_epoch = 2000)
+  p2020 <- tr_transform_points(c(x = 135, y = -25, z = 0), "EPSG:9000", "EPSG:7844", src_epoch = 2020)
+  expect_gt(abs(p2000[1L, "y"] - p2020[1L, "y"]), 1e-6)
+
+  # promote_to_3d lifts 2D CRSs so geoid/ellipsoid height shifts apply
+  p_flat <- tr_transform_points(c(x = 8, y = 47, z = 100), "EPSG:4258", "EPSG:4326", promote_to_3d = FALSE)
+  p_3d <- tr_transform_points(c(x = 8, y = 47, z = 100), "EPSG:4258", "EPSG:4326", promote_to_3d = TRUE)
+  expect_equal(unname(p_flat[1L, "z"]), 100)
+  expect_equal(unname(p_3d[1L, "z"]), 100, tolerance = 5)
+
+  # allow_ballpark = FALSE refuses ballpark-only datum shifts (constructor-time and per-point)
+  expect_error(tr_transform_points(c(x = 110, y = 35), "EPSG:4610", "EPSG:4326", allow_ballpark = FALSE))
+  # Per-point vertical ballpark and ONLY_BEST refusals propagate as errors rather than returning NA
+  expect_error(tr_transform_points(c(x = 0, y = 0, z = 100), "EPSG:4326+5703", "EPSG:4979", allow_ballpark = FALSE), "ALLOW_BALLPARK")
+  expect_error(tr_transform_points(c(x = 0, y = 0, z = 100), "EPSG:4326+5703", "EPSG:4979", only_best = TRUE), "ONLY_BEST")
+  expect_error(tr_transform_points(c(x = 0, y = 0), "EPSG:4326", "EPSG:3857", only_best = "yes"), "TRUE.*FALSE")
+  expect_error(tr_transform_points(c(x = 0, y = 0), "EPSG:4326", "EPSG:3857", src_epoch = "2020"), "epoch")
+
+  # Zero-row inputs preserve Z column/shape, NA height keeps 2D x/y, and non-numeric data.frame z is kept verbatim
+  df0 <- data.frame(x = numeric(), y = numeric(), z = numeric())
+  expect_identical(names(tr_transform_points(df0, "EPSG:4326", "EPSG:3857")), c("x", "y", "z"))
+  m0_named <- matrix(numeric(), nrow = 0L, ncol = 3L, dimnames = list(NULL, c("x", "y", "z")))
+  expect_identical(colnames(tr_transform_points(m0_named, "EPSG:4326", "EPSG:3857")), c("x", "y", "z"))
+  m0_unnamed <- matrix(numeric(), nrow = 0L, ncol = 3L)
+  expect_identical(colnames(tr_transform_points(m0_unnamed, "EPSG:4326", "EPSG:3857")), c("x", "y", "z"))
+
+  na_z <- tr_transform_points(c(x = 0, y = 0, z = NA_real_), "EPSG:4326", "EPSG:3857")
+  expect_equal(as.numeric(na_z[1L, c("x", "y")]), c(0, 0))
+  expect_true(is.na(na_z[1L, "z"]))
+  na_z_geo <- tr_transform_points(c(x = -120, y = 38, z = NA_real_), "EPSG:4267", "EPSG:4326")
+  expect_true(all(is.finite(na_z_geo[1L, c("x", "y")])))
+  expect_true(is.na(na_z_geo[1L, "z"]))
+  na_z_ecef <- tr_transform_points(c(x = 0, y = 0, z = NA_real_), "EPSG:4979", "EPSG:4978")
+  expect_true(all(is.na(na_z_ecef)))
+
+  df_attr_z <- data.frame(x = 0, y = 0, z = "zone_a", stringsAsFactors = FALSE)
+  out_attr_z <- tr_transform_points(df_attr_z, "EPSG:4326", "EPSG:3857")
+  expect_identical(out_attr_z$z, "zone_a")
+})
+
+test_that("tr_dem() without dst streams lazy multi-band GeoTIFFs by strip and matches eager outputs", {
+  b1 <- matrix(as.double(seq_len(64)), 8, 8, byrow = TRUE)
+  b2 <- matrix(as.double(rev(seq_len(64)) * 2), 8, 8, byrow = TRUE)
+  arr <- array(c(as.double(b1), as.double(b2)), dim = c(8L, 8L, 2L))
+  eager <- tr_raster(arr, ext = c(xmin = 0, ymin = 0, xmax = 240, ymax = 240), crs = "EPSG:3857")
+  tf <- tempfile(fileext = ".tif")
+  cf <- tempfile(fileext = ".txt")
+  on.exit(unlink(c(tf, cf)), add = TRUE)
+  tr_write(eager, tf)
+  lazy <- tr_raster(tf, lazy = TRUE)
+
+  expect_equal(tr_read(tr_dem(lazy, "slope", band = 2L)), tr_read(tr_dem(eager, "slope", band = 2L)))
+
+  writeLines(c("2 0 0 255", "128 255 255 0"), cf)
+  expect_equal(
+    tr_read(tr_dem(lazy, "color-relief", color_file = cf, band = 2L)),
+    tr_read(tr_dem(eager, "color-relief", color_file = cf, band = 2L))
+  )
+})
+
+test_that("`$` accesses vector attribute columns and raster bands, and matrix attrs are rejected", {
+  v <- tr_vector(
+    c("POINT (1 1)", "POINT (3 3)"),
+    attrs = data.frame(id = c(10L, 20L), label = c("a", "b"), handle = c("h1", "h2"), stringsAsFactors = FALSE),
+    crs = "EPSG:3857"
+  )
+  expect_identical(v$id, c(10L, 20L))
+  expect_identical(v$label, c("a", "b"))
+  expect_identical(v$handle, c("h1", "h2"))
+  expect_null(v$i)
+  expect_null(v$does_not_exist)
+
+  r <- tr_raster(
+    array(as.double(1:8), dim = c(2L, 2L, 2L)),
+    ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4),
+    crs = "EPSG:3857",
+    names = c("red", "path")
+  )
+  p_band <- r$path
+  expect_s3_class(p_band, "terrio_rast")
+  expect_identical(names(p_band), "path")
+  expect_equal(as.numeric(tr_read(p_band)), c(5, 6, 7, 8))
+  expect_null(r$re)
+  expect_null(r$missing_band)
+
+  poly <- tr_vector("POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0))", crs = "EPSG:3857")
+  zs <- tr_zonal_stats(poly, r$red, stats = "mean")
+  expect_equal(zs$raster1_b1_mean, 2.5)
+
+  df_mat <- data.frame(id = 1:2)
+  df_mat$m <- matrix(1:4, nrow = 2L)
+  expect_error(
+    tr_vector(c("POINT (0 0)", "POINT (1 1)"), attrs = df_mat, crs = "EPSG:4326"),
+    "matrix/array"
+  )
+})
+
+test_that("tr_assign_crs() preserves per-layer CRS overrides across layers and readRDS()", {
+  kml <- tempfile(fileext = ".kml")
+  rds <- tempfile(fileext = ".rds")
+  on.exit(unlink(c(kml, rds)), add = TRUE)
+  writeLines(c(
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<kml xmlns="http://www.opengis.net/kml/2.2"><Document>',
+    '<Folder><name>layer_a</name><Placemark><name>a</name><Point><coordinates>0,0</coordinates></Point></Placemark></Folder>',
+    '<Folder><name>layer_b</name><Placemark><name>b</name><Point><coordinates>1,1</coordinates></Point></Placemark></Folder>',
+    '</Document></kml>'
+  ), kml)
+
+  v <- tr_vector(kml)
+  v <- tr_assign_crs(v, "EPSG:32615")
+  vb <- tr_vector(v, layer = "layer_b")
+  vb <- tr_assign_crs(vb, "EPSG:32616")
+
+  saveRDS(vb, rds)
+  vb_back <- readRDS(rds)
+  expect_identical(tr_crs(vb_back)$epsg, 32616L)
+  expect_identical(tr_crs(tr_vector(vb_back, layer = "layer_a"))$epsg, 32615L)
+})
+
+test_that("every function taking `ext` rejects unnamed numeric and inverted extents", {
+  cases <- list(
+    list(ext = c(0, 0, 2, 2), pattern = "Numeric extents must be named"),
+    list(ext = c(a = 0, b = 0, c = 2, d = 2), pattern = "Numeric extents must be named"),
+    list(ext = c(xmin = 2, ymin = 0, xmax = 0, ymax = 2), pattern = "Invalid extent"),
+    list(ext = c(xmin = 0, ymin = 2, xmax = 2, ymax = 0), pattern = "Invalid extent")
+  )
+
+  r <- tr_raster(matrix(1:4, 2, 2), ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4), crs = "EPSG:3857")
+  v <- tr_vector("POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))", crs = "EPSG:3857")
+  fgb <- tempfile(fileext = ".fgb")
+  on.exit(unlink(fgb), add = TRUE)
+  tr_write(v, fgb)
+  raw_fgb <- readBin(fgb, "raw", file.info(fgb)$size)
+
+  for (tc in cases) {
+    expect_error(tr_raster(matrix(1:4, 2, 2), ext = tc$ext), tc$pattern)
+    expect_error(tr_rasterize(v, burn = 1, res = 1, ext = tc$ext), tc$pattern)
+    expect_error(tr_warp(r, dst_crs = "EPSG:3857", res = 1, ext = tc$ext), tc$pattern)
+    expect_error(tr_clip(r, tc$ext), tc$pattern)
+    expect_error(tr_vector(fgb, ext = tc$ext), tc$pattern)
+    expect_error(tr_vector(raw_fgb, name = "mem.fgb", ext = tc$ext), tc$pattern)
+    expect_error(tr_bounds(tc$ext), tc$pattern)
+  }
 })

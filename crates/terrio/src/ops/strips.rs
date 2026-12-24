@@ -397,6 +397,44 @@ impl StripWriter {
         })
     }
 
+    /// Creates an in-memory strip collector for `header` without opening any output file.
+    pub(crate) fn in_memory(header: &RasterDataset) -> Result<Self> {
+        let r = &header.raster;
+        let (width, rows, bands) = (r.cols, r.rows, r.bands);
+        let mut ds = header.clone();
+        crate::dataset::fallible::check_raster_buffer("the output gathered whole", width, rows, bands, r.data_type)?;
+        ds.raster.data = RasterData::new_filled(r.data_type, width * rows * bands, 0.0);
+        Ok(Self {
+            inner: Some(Inner::Whole { ds: Box::new(ds), options: Box::default(), done: 0 }),
+            path: String::new(),
+            staged: None,
+            remote: None,
+            rows,
+            bands,
+            width,
+            nodata_pam: None,
+            band_metadata_pam: None,
+            band1_color_table_pam: None,
+            source_mask: false,
+            existed: false,
+            keep_mask_sidecar: false,
+            _threads: None,
+        })
+    }
+
+    /// Consumes an in-memory strip collector and returns the populated [`RasterDataset`].
+    pub(crate) fn into_dataset(mut self) -> Result<RasterDataset> {
+        match self.inner.take() {
+            Some(Inner::Whole { ds, done, .. }) => {
+                if done != self.rows {
+                    return Err(Error::InvalidArgument(format!("{done} rows written of {}", self.rows)));
+                }
+                Ok(*ds)
+            }
+            _ => Err(Error::InvalidArgument("strip writer is not in-memory".into())),
+        }
+    }
+
     /// Writes the next `rows` rows of every band (`data`: band after band, of the output's type).
     pub fn write(&mut self, data: RasterData, rows: usize) -> Result<()> {
         self.write_masked(data, rows, None)

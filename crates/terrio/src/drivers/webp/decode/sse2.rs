@@ -69,12 +69,6 @@ pub(super) fn load2(a: &[u8; 8], b: &[u8; 8]) -> __m128i {
     _mm_set_epi64x(i64::from_le_bytes(*b), i64::from_le_bytes(*a))
 }
 
-/// 8 bytes, as 16-bit numbers.
-#[inline(always)]
-pub(super) fn load_wide(a: &[u8; 8]) -> __m128i {
-    _mm_unpacklo_epi8(_mm_cvtsi64_si128(i64::from_le_bytes(*a)), _mm_setzero_si128())
-}
-
 /// Four 16-bit numbers.
 #[inline(always)]
 pub(super) fn load4(a: &[i16; 4]) -> __m128i {
@@ -92,4 +86,50 @@ pub(super) fn store(to: &mut [u8; 16], v: __m128i) {
 #[inline(always)]
 pub(super) fn halves(v: __m128i) -> [[u8; 8]; 2] {
     [_mm_cvtsi128_si64(v), _mm_cvtsi128_si64(_mm_unpackhi_epi64(v, v))].map(i64::to_le_bytes)
+}
+
+/// What the decoder does otherwise on a newer CPU.
+pub(super) trait Cpu: Copy {
+    /// Writes four RGBA pixels as RGB, and 4 bytes of any value after them.
+    fn store_rgb(self, to: &mut [u8; 16], rgba: __m128i);
+}
+
+/// What every x86-64 CPU has.
+#[derive(Clone, Copy)]
+pub(super) struct Baseline;
+
+impl Cpu for Baseline {
+    #[inline(always)]
+    fn store_rgb(self, to: &mut [u8; 16], rgba: __m128i) {
+        let mut pixels = [0; 16];
+        store(&mut pixels, rgba);
+        for (k, p) in pixels.as_chunks::<4>().0.iter().enumerate() {
+            to[3 * k..][..4].copy_from_slice(p);
+        }
+    }
+}
+
+/// A CPU with AVX2, SSSE3, BMI1, BMI2 and LZCNT, as those since 2013 to 2015 have.
+#[derive(Clone, Copy)]
+pub(super) struct Avx2(());
+
+impl Avx2 {
+    /// None on another CPU.
+    pub(super) fn detect() -> Option<Self> {
+        let has = is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("ssse3")
+            && is_x86_feature_detected!("bmi1")
+            && is_x86_feature_detected!("bmi2")
+            && is_x86_feature_detected!("lzcnt");
+        has.then_some(Self(()))
+    }
+}
+
+impl Cpu for Avx2 {
+    #[inline(always)]
+    fn store_rgb(self, to: &mut [u8; 16], rgba: __m128i) {
+        let places = load(&[0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 128, 128, 128, 128]);
+        // SAFETY: `detect`, which alone makes `self`, found SSSE3.
+        store(to, unsafe { arch::_mm_shuffle_epi8(rgba, places) });
+    }
 }

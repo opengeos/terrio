@@ -1002,8 +1002,17 @@ that is not finite (GDAL reads NaN, which JSON cannot hold). Lists of lists, str
 dates or dictionaries, list views and maps stay JSON text: GDAL makes JSON of lists of lists
 and structs and of maps, a `StringList` of the raw bytes of binaries, and leaves the others out.
 GDAL reads the value bit of a null element of a boolean list, which Parquet leaves undefined;
-terrio reads `false`. Fields are not changed to or created as lists, and the lists of other
-formats are still JSON text of type `String(JSON)`.
+terrio reads `false`. The field operations do not change fields to lists or create them, and the
+lists of other formats are still JSON text of type `String(JSON)`.
+
+GeoParquet output holds the list fields of a file read by any of these formats as list columns,
+of the types GDAL 3.13.3 writes: `list<int32>`, `list<int64>`, `list<double>`, `list<string>`, and
+`list<bool>`, `list<int16>` or `list<float>` for the subtypes. `terrio convert` and
+`terrio.convert`, the `write` and `to_bytes` of Python's `Layer`, the `write` of a dataset of one
+layer, and JavaScript's `toBytes` do (Rust: `ParquetOptions::list_types`). `--append` keeps the
+list columns of the file whose new values have the same type (integer lists read from 8- or 16-bit
+Parquet columns are rewritten as `list<int32>`). The result of an SQL statement, and
+features appended with values of another type, are JSON text.
 
 A local vector file whose name points to no driver (`data`, `data.txt`, `data.xml`) is identified
 by its first 16 KiB. A JSON root `type` of `FeatureCollection`, `Feature` or a geometry type is
@@ -1843,7 +1852,8 @@ geometry-column options to distinguish it from coordinate-like attributes.
   bookkeeping in memory. GeoJSON, CSV and GML inputs are read twice, the first time to infer the
   fields, as GDAL does; CSV, Shapefile and GeoParquet outputs need the field widths, integer
   ranges and geometry types of all the features before the first is written, so the input is read
-  twice for them too (GeoParquet only with integer, date or date-time fields). GeoPackage outputs
+  twice for them too (GeoParquet only with integer, date or date-time fields, and not where it
+  keeps the column types of a [GeoParquet input](#vectors)). GeoPackage outputs
   read the input once, their geometry type, Z, M and integer declarations gathered as the rows
   are written (twice for a layer with neither a geometry type nor a CRS, and with
   `preserve_declared_geometry_type`, which refuses a feature of another type before an existing
@@ -1888,6 +1898,20 @@ geometry-column options to distinguish it from coordinate-like attributes.
   `ROW_GROUP_SIZE` bounds that. Reading with a bounding box (`terrio convert --spat` on a Parquet
   input, or `VectorOpenOptions::spatial_filter`) skips the row groups and rows whose covering
   bounding box is outside it.
+  A GeoParquet file converted to GeoParquet (`terrio convert`, `terrio.convert`, and the commands
+  that change the geometries one by one, such as `simplify`) keeps the Arrow type and the values
+  of each attribute column, as GDAL does: lists (such as embeddings, `fixed_size_list<float>[768]`)
+  and maps, `Float32` and small integers, decimals, dictionaries, and timestamps with their unit
+  and time zone. A struct column (`names` of Overture Maps, say) stays one column. Its members are
+  columns of their own (`names.primary`), each with its type, when `--select` names them, or when
+  the struct's name would collide with the geometry, covering, or another output column. The columns
+  are written from the features instead, with the types terrio's vector model
+  has (a `Float32` is a `Float64`, a fixed-size list a list, a struct a column per member, and a list
+  is JSON text after `--sql` and the commands named below), with a range of
+  features, with `--sql` or `SORT_BY_BBOX=YES`, by the operations that split features or add fields
+  (`singlepart`, `vertices`, `is-valid`), by the commands that combine or cut features
+  (`vector-clip`, `dissolve`, `concat`), where the layer is not [converted as a
+  stream](cli.md#convert), and for a file with an Arrow `Date64` column.
   `GEOMETRY_ENCODING=GEOARROW` (also `GEOARROW_STRUCT`) writes the geometries in GeoArrow's
   native encoding of GeoParquet 1.1 instead of WKB: the coordinates are in a struct (with Z
   and M when the features have them), and the `geo` metadata names the type (`point`,

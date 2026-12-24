@@ -158,6 +158,11 @@ pub(crate) trait FormatReader: Send + Sync {
         }
         Ok(concat(parts, &self.dimensions()))
     }
+    /// Prepares metadata needed by [`PointCloudReader::template`] (for formats like VPC that
+    /// defer adopting tile dimensions and vertical CRS until a tile is opened).
+    fn prepare_template(&mut self) -> Result<()> {
+        Ok(())
+    }
     /// The header to give the points read: [`FormatReader::header`], with what the points need
     /// from the file (a LAS file's waveform data packets).
     fn cloud_header(&mut self) -> Result<LasHeader> {
@@ -280,8 +285,8 @@ pub(super) fn check_las_allowed(name: &str) -> Result<()> {
 }
 
 /// The point cloud format of a path, by its name: `ept.json` (or an `ept://` path) is EPT,
-/// `.ply` PLY, `.e57` E57; others are read as LAS, LAZ or COPC.
-fn format_of(path: &str) -> &'static str {
+/// `.vpc` a virtual point cloud, `.ply` PLY, `.e57` E57; others are read as LAS, LAZ or COPC.
+pub(super) fn format_of(path: &str) -> &'static str {
     if path.starts_with("ept://") {
         return "EPT";
     }
@@ -289,6 +294,8 @@ fn format_of(path: &str) -> &'static str {
     let name = name.split(['?', '#']).next().unwrap_or_default();
     if name == "ept.json" {
         "EPT"
+    } else if name.ends_with(".vpc") {
+        "VPC"
     } else if name.ends_with(".ply") {
         "PLY"
     } else if name.ends_with(".e57") {
@@ -298,10 +305,12 @@ fn format_of(path: &str) -> &'static str {
     }
 }
 
-/// Opens a point cloud: a LAS, LAZ or COPC file, an EPT dataset (its `ept.json`), or a PLY or E57
-/// file; a path, URL, `s3://` object or zip archive member. Only the header (or metadata) is
-/// read. Remote COPC files and EPT datasets are read in place, with HTTP requests for the parts
-/// read; other remote files are downloaded first.
+/// Opens a point cloud: a LAS, LAZ or COPC file, an EPT dataset (its `ept.json`), a `.vpc`
+/// virtual point cloud, or a PLY or E57 file; a path, URL, `s3://` object or zip archive member.
+/// Only the header (or metadata) is read. Remote COPC files and EPT datasets are read in place,
+/// with HTTP requests for the parts read; other remote files are downloaded first. A VPC's tiles
+/// are opened only as their points are read, and only those whose footprint meets the requested
+/// bounds.
 pub fn open_points(path: &str) -> Result<PointCloudReader> {
     let location = crate::vfs::Location::parse(path);
     // A folder reaching File::open looks like a permission failure on Windows.
@@ -321,6 +330,7 @@ pub fn open_points(path: &str) -> Result<PointCloudReader> {
     let name = location.file_name();
     let inner: Box<dyn FormatReader> = match format_of(path) {
         "EPT" => Box::new(super::ept::EptReader::open(path)?),
+        "VPC" => Box::new(super::vpc::VpcReader::open(path)?),
         "PLY" => {
             check_driver("PLY", path)?;
             let (source, local) = Source::open_local(path)?;
@@ -389,7 +399,7 @@ impl PointCloudReader {
         &self.name
     }
 
-    /// The format: `COPC`, `LAZ`, `LAS`, `EPT`, `PLY` or `E57`.
+    /// The format: `COPC`, `LAZ`, `LAS`, `EPT`, `VPC`, `PLY` or `E57`.
     pub fn format_name(&self) -> &'static str {
         self.inner.format_name()
     }
@@ -439,6 +449,7 @@ impl PointCloudReader {
     /// gives: the template of a [`super::PointWriter`]. For LAS files with waveforms in the file,
     /// [`super::PointWriter::finish_with_waveforms`] copies their packets.
     pub fn template(&mut self) -> Result<PointCloud> {
+        self.inner.prepare_template()?;
         let dimensions = self.inner.dimensions().iter().map(|(n, t)| Dimension::new(n, Values::with_capacity(*t, 0))).collect();
         Ok(PointCloud { header: self.inner.header().clone(), crs: self.inner.crs().horizontal.clone(), dimensions })
     }

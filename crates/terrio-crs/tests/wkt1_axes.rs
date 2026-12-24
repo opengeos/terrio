@@ -1,4 +1,4 @@
-//! A projected CRS given by WKT has the axes of its `AXIS` nodes, as PROJ 9.9.0 and GDAL 3.10
+//! A projected CRS given by WKT has the axes of its `AXIS` nodes, as PROJ 9.9.1 and GDAL 3.10
 //! read them, rather than east and north: `AXIS["Y",WEST],AXIS["X",SOUTH]` on Transverse
 //! Mercator puts 18.5°E 33.9°S at (46246.675, 3752681.842), not (-46246.675, -3752681.842).
 //!
