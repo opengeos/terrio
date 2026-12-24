@@ -173,3 +173,15 @@ def test_a_json_column_that_holds_arrays_is_json(tmp_path):
     assert (ogr, subtype, dtype) == ("OFTString", "OFSTJSON", "object")
     assert [json.loads(v) for v in values] == [[1, 2], [3]]
     assert tpg.read_dataframe(path)["v"].tolist() == [[1, 2], [3]]
+
+
+def test_columns_given_as_one_name_or_an_iterator(tmp_path):
+    """`columns="name"` is the field `name`, as in pyogrio, not those its name contains."""
+    path = tmp_path / "names.geojson"
+    path.write_text(
+        '{"type":"FeatureCollection","features":[{"type":"Feature","geometry":null,'
+        '"properties":{"n":1,"a":2,"name":3}}]}'
+    )
+    for columns, names in (("name", ["name"]), ("n", ["n"]), ("missing", [])):
+        assert list(tpg.read_dataframe(path, columns=columns)) == [*names, "geometry"]
+    assert list(tpg.read_dataframe(path, columns=iter(["a", "name"]))) == ["a", "name", "geometry"]

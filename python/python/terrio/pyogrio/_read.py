@@ -333,7 +333,7 @@ def _open(
 ) -> dict:
     # `read_source` tests the names itself: here, the fields not asked for are not decoded.
     if columns is not None:
-        columns = None if isinstance(columns, str) else [c for c in columns if isinstance(c, str)]
+        columns = [c for c in columns if isinstance(c, str)]
     try:
         return _terrio.pyogrio_read(
             path,
@@ -549,6 +549,9 @@ def read_source(
     Without `layer`, a dataset of several layers is read whole and its first layer kept, with a
     warning naming the others; with one, the layer is the only one read.
     """
+    if columns is not None:
+        # As pyogrio, one name may be given as a `str`.
+        columns = [columns] if isinstance(columns, str) else list(columns)
     if layer is None:
         path, layer_name = source.path, None
     else:
