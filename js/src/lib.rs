@@ -707,6 +707,9 @@ pub fn open_zarr(store: JsValue) -> Result<Dataset, JsError> {
 ///
 /// `transform` is the GDAL-style geotransform `[x_origin, pixel_width, 0, y_origin, 0,
 /// -pixel_height]`; `crs` is `EPSG:4326`, WKT or a PROJ string.
+///
+/// Without `nodata`, the raster declares none. NaN in float data is a pixel value unless `nodata`
+/// is NaN. A `nodata` the data type cannot hold is dropped, with a warning for `takeWarnings()`.
 #[wasm_bindgen(js_name = rasterFromArray)]
 pub fn raster_from_array(
     data: JsValue,
@@ -721,26 +724,14 @@ pub fn raster_from_array(
     if per_band == 0 || data.len() % per_band != 0 {
         return Err(JsError::new("the array length is not a multiple of width * height"));
     }
-    let g = transform;
-    if g.len() != 6 || !g.iter().all(|v| v.is_finite()) || g[2] != 0.0 || g[4] != 0.0 || g[1] <= 0.0 || g[5] >= 0.0 {
-        return Err(JsError::new("transform must be a north-up GDAL geotransform of 6 numbers"));
-    }
+    let g = <[f64; 6]>::try_from(transform)
+        .ok()
+        .filter(|g| g.iter().all(|v| v.is_finite()) && g[2] == 0.0 && g[4] == 0.0 && g[1] > 0.0 && g[5] < 0.0)
+        .ok_or_else(|| JsError::new("transform must be a north-up GDAL geotransform of 6 numbers"))?;
     let crs = crs.as_deref().map(SpatialRef::parse_literal).transpose().map_err(js_err)?.unwrap_or_default();
-    let cfg = terrio::RasterConfig {
-        cols: width,
-        rows: height,
-        bands: data.len() / per_band,
-        nodata: nodata.unwrap_or(-9999.0),
-        data_type: data.data_type(),
-        crs: crs.to_crs_info(),
-        ..Default::default()
-    };
-    let mut raster = terrio::raster_from_data(cfg, data).map_err(js_err)?;
-    raster.x_min = g[0];
-    raster.cell_size_x = g[1];
-    raster.cell_size_y = -g[5];
-    raster.y_min = g[3] + height as f64 * g[5];
-    Ok(Dataset::from_raster(RasterDataset::new(raster, nodata.is_some())))
+    let bands = data.len() / per_band;
+    let ds = terrio::dataset_from_array(data, bands, height, width, g, &crs, nodata).map_err(js_err)?;
+    Ok(Dataset::from_raster(ds))
 }
 
 /// Creates a vector dataset from geometries: GeoJSON (a FeatureCollection, a Feature or a
