@@ -896,12 +896,7 @@ pub fn write_vector_with_mode(layers: &[Layer], path: &str, options: &VectorWrit
         let kept = |name: &str, want: crate::ops::vector_schema::OgrType| {
             layers.iter().all(|l| {
                 let Some(i) = field_index(&l.schema, name) else { return true };
-                let field_name = &l.schema.fields()[i].name;
-                let incoming = new
-                    .get(field_name)
-                    .or_else(|| new.iter().find(|(k, _)| k.eq_ignore_ascii_case(field_name)).map(|(_, v)| v))
-                    .copied()
-                    .and_then(normalize_parquet_list_type);
+                let incoming = new.get(&l.schema.fields()[i].name).copied().and_then(normalize_parquet_list_type);
                 incoming == Some(want) || l.features.iter().all(|f| f.attributes.get(i).is_none_or(is_null_or_empty_list))
             })
         };

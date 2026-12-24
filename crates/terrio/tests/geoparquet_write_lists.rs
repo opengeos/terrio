@@ -349,6 +349,73 @@ fn appending_multilayer_gml_checks_every_layer() {
     let DataType::List(field) = &columns(dst)["v"] else { panic!("expected list column") };
     assert_eq!(field.data_type(), &DataType::Int32);
     assert_eq!(read(dst).layers[0].features.len(), 4);
+
+    // Filtering out the conflicting layer with `--where` keeps `v` as a native list column.
+    let filtered_gml = dir.path().join("filtered.gml");
+    std::fs::write(
+        &filtered_gml,
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<ogr:FeatureCollection xmlns:ogr="http://ogr.maptools.org/" xmlns:gml="http://www.opengis.net/gml/3.2" gml:id="fc">
+  <ogr:featureMember>
+    <ogr:LayerA gml:id="a.0">
+      <ogr:geometryProperty><gml:Point gml:id="ga.0"><gml:pos>1 0</gml:pos></gml:Point></ogr:geometryProperty>
+      <ogr:keep>1</ogr:keep>
+      <ogr:v>3</ogr:v><ogr:v>4</ogr:v>
+    </ogr:LayerA>
+  </ogr:featureMember>
+  <ogr:featureMember>
+    <ogr:LayerB gml:id="b.0">
+      <ogr:geometryProperty><gml:Point gml:id="gb.0"><gml:pos>2 0</gml:pos></gml:Point></ogr:geometryProperty>
+      <ogr:keep>0</ogr:keep>
+      <ogr:v>x</ogr:v><ogr:v>y</ogr:v>
+    </ogr:LayerB>
+  </ogr:featureMember>
+</ogr:FeatureCollection>"#,
+    )
+    .unwrap();
+    std::fs::remove_file(dst).unwrap();
+    convert(seed.to_str().unwrap(), dst, &Default::default()).unwrap();
+    convert(
+        filtered_gml.to_str().unwrap(),
+        dst,
+        &options(|o| {
+            o.mode = WriteMode::Append;
+            o.translate.where_clause = Some("keep = 1".into());
+        }),
+    )
+    .unwrap();
+    let DataType::List(field) = &columns(dst)["v"] else { panic!("expected list column after filtering conflicting layer") };
+    assert_eq!(field.data_type(), &DataType::Int32);
+    assert_eq!(read(dst).layers[0].features.len(), 2);
+
+    // Case-distinct fields (`V` as integer list, `v` as string list in layer B) do not leak `V`'s
+    // type onto `v`: append falls back to JSON text instead of failing encoding.
+    let cased_gml = dir.path().join("cased.gml");
+    std::fs::write(
+        &cased_gml,
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<ogr:FeatureCollection xmlns:ogr="http://ogr.maptools.org/" xmlns:gml="http://www.opengis.net/gml/3.2" gml:id="fc">
+  <ogr:featureMember>
+    <ogr:LayerA gml:id="a.0">
+      <ogr:geometryProperty><gml:Point gml:id="ga.0"><gml:pos>1 0</gml:pos></gml:Point></ogr:geometryProperty>
+      <ogr:V>3</ogr:V><ogr:V>4</ogr:V>
+    </ogr:LayerA>
+  </ogr:featureMember>
+  <ogr:featureMember>
+    <ogr:LayerB gml:id="b.0">
+      <ogr:geometryProperty><gml:Point gml:id="gb.0"><gml:pos>2 0</gml:pos></gml:Point></ogr:geometryProperty>
+      <ogr:V>5</ogr:V><ogr:V>6</ogr:V>
+      <ogr:v>x</ogr:v><ogr:v>y</ogr:v>
+    </ogr:LayerB>
+  </ogr:featureMember>
+</ogr:FeatureCollection>"#,
+    )
+    .unwrap();
+    std::fs::remove_file(dst).unwrap();
+    convert(seed.to_str().unwrap(), dst, &Default::default()).unwrap();
+    convert(cased_gml.to_str().unwrap(), dst, &options(|o| o.mode = WriteMode::Append)).unwrap();
+    assert_eq!(columns(dst)["v"], DataType::Utf8);
+    assert_eq!(read(dst).layers[0].features.len(), 3);
 }
 
 #[test]

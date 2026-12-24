@@ -1010,7 +1010,8 @@ of the types GDAL 3.13.3 writes: `list<int32>`, `list<int64>`, `list<double>`, `
 `list<bool>`, `list<int16>` or `list<float>` for the subtypes. `terrio convert` and
 `terrio.convert`, the `write` and `to_bytes` of Python's `Layer`, the `write` of a dataset of one
 layer, and JavaScript's `toBytes` do (Rust: `ParquetOptions::list_types`). `--append` keeps the
-list columns of the file whose new values have the same type. The result of an SQL statement, and
+list columns of the file whose new values have the same type (integer lists read from 8- or 16-bit
+Parquet columns are rewritten as `list<int32>`). The result of an SQL statement, and
 features appended with values of another type, are JSON text.
 
 A local vector file whose name points to no driver (`data`, `data.txt`, `data.xml`) is identified
