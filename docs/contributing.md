@@ -155,9 +155,9 @@ Rscript -e 'testthat::test_local("r")'
 
 The crate's `Cargo.lock` is generated from the root one by `r/tools/sync-lock.sh`, which
 `R CMD INSTALL` runs; it is not committed. `r/tools/vendor.R` builds the CRAN tarball, with
-the crate's dependencies vendored (crates no build uses are included as manifest stubs).
-The R workflow is not a required check: if a core change
-breaks it, mention it in the pull request and the R maintainers will follow up.
+the crate's dependencies vendored (crates no build uses are included as manifest stubs). The R
+workflow is not a required check: if a core change breaks it, mention it in the pull request
+and the R maintainers will follow up.
 
 ## Rust you will meet here
 

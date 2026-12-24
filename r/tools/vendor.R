@@ -294,10 +294,14 @@ cargo_tree_pkgs <- function(manifest_path, offline = FALSE, vdir = NULL) {
       "--config", shQuote(sprintf('source.vendored-sources.directory="%s"', abs_vdir))
     )
   }
-  out <- suppressWarnings(system2("cargo", cmd_args, stdout = TRUE, stderr = FALSE))
+  err_file <- tempfile("terrio_cargo_tree_err_")
+  on.exit(unlink(err_file, force = TRUE), add = TRUE)
+  out <- suppressWarnings(system2("cargo", cmd_args, stdout = TRUE, stderr = err_file))
   exit_status <- attr(out, "status")
   if (!is.null(exit_status) && exit_status != 0L) {
-    stop(sprintf("cargo tree failed (offline=%s) with exit code %d.", offline, exit_status), call. = FALSE)
+    err_txt <- if (file.exists(err_file)) paste(readLines(err_file, warn = FALSE), collapse = "\n") else ""
+    detail <- if (nzchar(trimws(err_txt))) paste0("\n", err_txt) else ""
+    stop(sprintf("cargo tree failed (offline=%s) with exit code %d.%s", offline, exit_status, detail), call. = FALSE)
   }
   out <- trimws(out)
   out <- out[nzchar(out)]
@@ -306,44 +310,121 @@ cargo_tree_pkgs <- function(manifest_path, offline = FALSE, vdir = NULL) {
     if (length(toks) < 2L) return("")
     paste(toks[1L], sub("^v", "", toks[2L]))
   }, character(1L), USE.NAMES = FALSE)
-  sort(unique(keys[nzchar(keys)]))
+  res <- sort(unique(keys[nzchar(keys)]))
+  if (!length(res)) {
+    stop(sprintf("cargo tree (offline=%s) reported no packages; refusing to stub vendored crates.", offline), call. = FALSE)
+  }
+  res
 }
 
+update_toml_ml_delim <- function(ln, delim) {
+  if (!grepl('"""', ln, fixed = TRUE) && !grepl("'''", ln, fixed = TRUE)) {
+    return(delim)
+  }
+  chars <- strsplit(ln, "", fixed = TRUE)[[1L]]
+  n <- length(chars)
+  i <- 1L
+  in_single <- ""
+  while (i <= n) {
+    ch <- chars[i]
+    if (nzchar(delim)) {
+      if (identical(delim, '"""') && ch == "\\") {
+        i <- i + 2L
+        next
+      }
+      if (i + 2L <= n && paste0(chars[i:(i + 2L)], collapse = "") == delim) {
+        q <- substr(delim, 1L, 1L)
+        while (i + 3L <= n && identical(chars[i + 3L], q)) {
+          i <- i + 1L
+        }
+        delim <- ""
+        i <- i + 3L
+        next
+      }
+      i <- i + 1L
+      next
+    }
+    if (nzchar(in_single)) {
+      if (identical(in_single, '"') && ch == "\\") {
+        i <- i + 2L
+        next
+      }
+      if (identical(ch, in_single)) {
+        in_single <- ""
+      }
+      i <- i + 1L
+      next
+    }
+    if (ch == "#") break
+    if (i + 2L <= n) {
+      tri <- paste0(chars[i:(i + 2L)], collapse = "")
+      if (identical(tri, '"""') || identical(tri, "'''")) {
+        delim <- tri
+        i <- i + 3L
+        next
+      }
+    }
+    if (ch == '"' || ch == "'") {
+      in_single <- ch
+    }
+    i <- i + 1L
+  }
+  delim
+}
+
+# Line-based TOML section stripper for unused vendored manifests; tracks
+# multi-line strings so embedded `[` lines are not mistaken for table headers,
+# and the offline `cargo tree` check below validates every rewritten manifest.
 strip_unused_manifest <- function(lines) {
   keep_line <- rep(TRUE, length(lines))
   drop_sec <- FALSE
+  ml_delim <- ""
   for (li in seq_along(lines)) {
     ln <- lines[li]
-    if (grepl("^\\s*\\[", ln)) {
+    if (!nzchar(ml_delim) && grepl("^\\s*\\[.*\\]\\s*(#.*)?$", ln)) {
       drop_sec <- grepl(
         "^\\s*(\\[\\[(bin|example|test|bench)\\]\\]|\\[(target\\..*\\.)?dev-dependencies(\\.|\\]))",
         ln
       )
     }
     if (drop_sec) keep_line[li] <- FALSE
+    ml_delim <- update_toml_ml_delim(ln, ml_delim)
   }
   lines[keep_line]
 }
 
+has_toml_section <- function(lines, section_header) {
+  ml_delim <- ""
+  pat <- paste0("^\\s*\\[", section_header, "\\]\\s*(#.*)?$")
+  for (ln in lines) {
+    if (!nzchar(ml_delim) && grepl(pat, ln)) return(TRUE)
+    ml_delim <- update_toml_ml_delim(ln, ml_delim)
+  }
+  FALSE
+}
+
 extract_section_field <- function(lines, section_header, key) {
   in_sec <- FALSE
+  ml_delim <- ""
   for (ln in lines) {
-    if (grepl("^\\s*\\[", ln)) {
-      in_sec <- grepl(paste0("^\\s*\\[", section_header, "\\]\\s*$"), ln)
+    if (!nzchar(ml_delim) && grepl("^\\s*\\[.*\\]\\s*(#.*)?$", ln)) {
+      in_sec <- grepl(paste0("^\\s*\\[", section_header, "\\]\\s*(#.*)?$"), ln)
+      ml_delim <- update_toml_ml_delim(ln, ml_delim)
       next
     }
-    if (in_sec && grepl(paste0("^\\s*", key, "\\s*="), ln)) {
+    if (!nzchar(ml_delim) && in_sec && grepl(paste0("^\\s*", key, "\\s*="), ln)) {
       val <- sub(paste0("^\\s*", key, "\\s*=\\s*"), "", ln)
       val <- sub("\\s*#.*$", "", val)
       return(trimws(val))
     }
+    ml_delim <- update_toml_ml_delim(ln, ml_delim)
   }
   ""
 }
 
 find_stub_targets <- function(lines, crate_path) {
   targets <- character(0)
-  has_lib_sec <- any(grepl("^\\s*\\[lib\\]\\s*$", lines))
+  has_lib_sec <- has_toml_section(lines, "lib")
   if (has_lib_sec) {
     lib_path <- gsub('^"|"$|^\'|\'$', "", extract_section_field(lines, "lib", "path"))
     targets <- c(targets, if (nzchar(lib_path)) lib_path else "src/lib.rs")
@@ -371,9 +452,13 @@ rewrite_empty_checksum <- function(csum_path) {
     writeLines(jsonlite::toJSON(csum_obj, auto_unbox = TRUE), csum_path, useBytes = TRUE)
   } else {
     raw_csum <- paste(readLines(csum_path, warn = FALSE), collapse = "")
-    pkg_hash <- regmatches(raw_csum, regexpr('"package"\\s*:\\s*"[0-9a-fA-F]+"', raw_csum))
+    pkg_hash <- regmatches(raw_csum, regexpr('"package"\\s*:\\s*("[0-9a-fA-F]+"|null)', raw_csum))
     if (length(pkg_hash) == 1L && nzchar(pkg_hash)) {
       writeLines(sprintf('{"files":{},%s}', pkg_hash), csum_path, useBytes = TRUE)
+    } else if (!grepl('"package"\\s*:', raw_csum)) {
+      writeLines('{"files":{}}', csum_path, useBytes = TRUE)
+    } else {
+      stop(sprintf("Failed to parse package hash in '%s'; install `jsonlite` or inspect checksum file.", csum_path), call. = FALSE)
     }
   }
 }
@@ -440,8 +525,8 @@ for (crate_path in crates) {
   nm <- extract_field(lines, "name")
   ver <- extract_field(lines, "version")
   lic <- extract_field(lines, "license")
+  lic_file <- extract_field(lines, "license-file")
   if (!nzchar(lic)) {
-    lic_file <- extract_field(lines, "license-file")
     if (!nzchar(lic_file)) {
       stop(sprintf("Missing `license` / `license-file` metadata in vendored crate '%s'; explicit audit required.", nm), call. = FALSE)
     }
@@ -465,10 +550,32 @@ for (crate_path in crates) {
     rewrite_empty_checksum(csum_path)
 
     existing <- list.files(crate_path, full.names = TRUE, all.files = TRUE, no.. = TRUE)
-    keep_paths <- file.path(crate_path, c("Cargo.toml", ".cargo-checksum.json"))
+    keep_license <- existing[
+      !dir.exists(existing) &
+        grepl("^(licen[cs]e|copying|notice|copyright)", basename(existing), ignore.case = TRUE)
+    ]
+    keep_paths <- unique(c(file.path(crate_path, c("Cargo.toml", ".cargo-checksum.json")), keep_license))
+    lic_file_bytes <- NULL
+    lic_file_dest <- NULL
+    if (nzchar(lic_file) &&
+        !grepl("^([\\\\/]|[A-Za-z]:)", lic_file) &&
+        !grepl("(^|[\\\\/])\\.\\.([\\\\/]|$)", lic_file)) {
+      cand <- file.path(crate_path, lic_file)
+      if (file.exists(cand) && !dir.exists(cand) && !(cand %in% keep_paths)) {
+        sz <- file.info(cand)$size
+        if (!is.na(sz)) {
+          lic_file_bytes <- readBin(cand, what = "raw", n = sz)
+          lic_file_dest <- cand
+        }
+      }
+    }
     to_remove <- existing[!(existing %in% keep_paths)]
     if (length(to_remove)) {
       unlink(to_remove, recursive = TRUE, force = TRUE, expand = FALSE)
+    }
+    if (!is.null(lic_file_bytes)) {
+      dir.create(dirname(lic_file_dest), recursive = TRUE, showWarnings = FALSE)
+      writeBin(lic_file_bytes, lic_file_dest)
     }
 
     stub_msg <- sprintf(
@@ -538,6 +645,9 @@ if (!isTRUE(file.copy(file.path(repo_root, "crates", "terrio-crs", "NOTICE"), fi
 }
 
 Sys.setenv(COPYFILE_DISABLE = "1")
+if (!nzchar(Sys.getenv("XZ_OPT"))) {
+  Sys.setenv(XZ_OPT = "-9e")
+}
 archive_path <- file.path(stage_rust, "vendor.tar.xz")
 old_wd <- setwd(stage_rust)
 tar_status <- system2("tar", c("--owner=0", "--group=0", "--numeric-owner", "-cJf", "vendor.tar.xz", "vendor", "engine"))
