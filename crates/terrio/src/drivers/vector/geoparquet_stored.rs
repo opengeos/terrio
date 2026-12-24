@@ -10,7 +10,7 @@ use super::geoparquet::{NestedArray, perr};
 use crate::vector::Feature;
 use crate::{Error, Result};
 use arrow_array::{Array, ArrayRef, BooleanArray, UInt64Array};
-use arrow_schema::{DataType, Field, FieldRef, Schema};
+use arrow_schema::{DataType, Field, Schema};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -25,51 +25,52 @@ struct Rows {
 /// but not written yet. The clones share the rows.
 #[derive(Clone)]
 pub(crate) struct StoredColumns {
-    /// The reader's column of each field written, and its Arrow field in the file.
-    fields: Vec<(usize, FieldRef)>,
+    /// Each column written: its path in the source file, through struct members, and its field.
+    columns: Vec<(Vec<usize>, Field)>,
     rows: Arc<Mutex<VecDeque<Rows>>>,
 }
 
 impl std::fmt::Debug for StoredColumns {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StoredColumns").field("fields", &self.fields).finish_non_exhaustive()
+        f.debug_struct("StoredColumns").field("columns", &self.columns).finish_non_exhaustive()
     }
 }
 
 impl PartialEq for StoredColumns {
     fn eq(&self, other: &Self) -> bool {
-        self.fields == other.fields && Arc::ptr_eq(&self.rows, &other.rows)
+        self.columns == other.columns && Arc::ptr_eq(&self.rows, &other.rows)
     }
 }
 
 impl StoredColumns {
-    /// The columns `fields` of a file (one for each field of its layer), no row read yet. `None`
+    /// The columns `columns` of a file (their paths and fields), no row read yet. `None`
     /// when the writer has no Parquet type for one of them, or stores it as another: it writes a
     /// Date64, a Parquet date in the source, as an integer.
-    pub(super) fn new(fields: Vec<FieldRef>) -> Option<Self> {
-        let schema = Schema::new(fields.clone());
+    pub(super) fn new(columns: Vec<(Vec<usize>, Field)>) -> Option<Self> {
+        let schema = Schema::new(columns.iter().map(|(_, field)| field.clone()).collect::<Vec<_>>());
         parquet::arrow::ArrowSchemaConverter::new().convert(&schema).ok()?;
-        if schema.flattened_fields().iter().any(|f| is_date64(f.data_type())) {
+        if columns.iter().any(|(_, f)| contains_date64(f.data_type())) {
             return None;
         }
-        Some(Self { fields: fields.into_iter().enumerate().collect(), rows: Arc::default() })
-    }
-
-    /// The same columns, written in the order of `keep` (indices into the reader's fields).
-    pub(crate) fn select(&self, keep: impl IntoIterator<Item = usize>) -> Self {
-        Self { fields: keep.into_iter().map(|i| self.fields[i].clone()).collect(), rows: self.rows.clone() }
+        Some(Self { columns, rows: Arc::default() })
     }
 
     fn rows(&self) -> MutexGuard<'_, VecDeque<Rows>> {
         self.rows.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The Arrow field of the column written as `name`, the `i`-th.
-    pub(super) fn field(&self, i: usize, name: &str) -> Field {
-        self.fields[i].1.as_ref().clone().with_name(name).with_nullable(true)
+    /// The columns' fields.
+    pub(super) fn fields(&self) -> impl Iterator<Item = &Field> {
+        self.columns.iter().map(|(_, field)| field)
     }
 
-    /// Adds the rows of a record batch that gave a feature: `features` has one entry a row.
+    /// The columns' paths in the source file.
+    pub(super) fn paths(&self) -> impl Iterator<Item = &[usize]> {
+        self.columns.iter().map(|(path, _)| path.as_slice())
+    }
+
+    /// Adds the rows of a record batch that gave a feature: `features` has one entry a row, and
+    /// `columns` the array of each of [`Self::paths`].
     /// Returns the bytes of each of these rows, on average.
     pub(super) fn push(&self, features: &[Option<Feature>], columns: &[NestedArray]) -> Result<usize> {
         let fids: Vec<u64> = features.iter().flatten().map(|f| f.fid).collect();
@@ -123,8 +124,8 @@ impl StoredColumns {
         // writer's pending row group across many input batches.
         let slice = at.windows(2).all(|w| w[1] == w[0] + 1) && at.len().saturating_mul(4) >= batch_len;
         let indices = (!slice).then(|| UInt64Array::from_iter_values(at.iter().map(|&row| row as u64)));
-        let columns = crate::par::map_range(self.fields.len(), |i| {
-            let column = &columns[self.fields[i].0];
+        let columns = crate::par::map_range(columns.len(), |i| {
+            let column = &columns[i];
             match &indices {
                 Some(indices) => arrow_select::take::take(column, indices, None).map_err(|e| perr(&e)),
                 None => Ok(column.slice(at[0], at.len())),
@@ -134,13 +135,23 @@ impl StoredColumns {
     }
 }
 
-/// Whether `dt` is `Date64` directly or wrapped in one or more `Dictionary` layers (which
-/// `Schema::flattened_fields` does not expose as a child `Field`).
-fn is_date64(mut dt: &DataType) -> bool {
-    while let DataType::Dictionary(_, value) = dt {
-        dt = value;
+/// Whether `dt` is `Date64` or contains one inside nested Arrow types (`Dictionary`, `Struct`,
+/// lists, `Map`, `Union`, `RunEndEncoded`).
+fn contains_date64(dt: &DataType) -> bool {
+    match dt {
+        DataType::Date64 => true,
+        DataType::Dictionary(_, value) => contains_date64(value),
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::Map(f, _) => contains_date64(f.data_type()),
+        DataType::Struct(fields) => fields.iter().any(|f| contains_date64(f.data_type())),
+        DataType::Union(fields, _) => fields.iter().any(|(_, f)| contains_date64(f.data_type())),
+        DataType::RunEndEncoded(_, f) => contains_date64(f.data_type()),
+        _ => false,
     }
-    *dt == DataType::Date64
 }
 
 /// A member of struct columns, null where one of them is.
@@ -263,7 +274,7 @@ mod tests {
         write_source(&path("in.parquet"), &source());
         let source = read(&path("in.parquet"));
         let source_types = stored_types(&path("in.parquet"));
-        // The members of the struct are fields of their own, null where it is.
+        // The members of a struct written on their own are null where it is.
         let props = source.column_by_name("props").unwrap().as_any().downcast_ref::<StructArray>().unwrap().clone();
         let a = (0..ROWS).map(|i| (i % 3 != 0 && i % 5 != 0).then_some(i as i8)).collect::<Int8Array>();
         let b = (0..ROWS).map(|i| (i % 4 != 0 && i % 5 != 0).then(|| i.to_string())).collect::<StringArray>();
@@ -276,8 +287,7 @@ mod tests {
                 name => source.column_by_name(name).unwrap().clone(),
             }
         };
-        let all =
-            ["id", "embedding", "tags", "small", "unsigned", "single", "at", "price", "kind", "raw", "props.a", "props.b", "props.none"];
+        let all = ["id", "embedding", "tags", "small", "unsigned", "single", "at", "price", "kind", "raw", "props"];
         let every = || (0..ROWS).collect::<Vec<_>>();
         let filtered = |keep: fn(&usize) -> bool| (0..ROWS).filter(keep).collect::<Vec<_>>();
         let t = Translate::default;
@@ -309,6 +319,30 @@ mod tests {
                 Translate { select: Some(vec!["props.b".into(), "tags".into()]), where_clause: Some("id >= 95".into()), ..t() },
                 (95..100).collect(),
                 vec!["props.b", "tags"],
+            ),
+            (
+                "select and where on FID",
+                Translate { select: Some(vec!["props.a".into()]), where_clause: Some("FID < 10".into()), ..t() },
+                (0..10).collect(),
+                vec!["props.a"],
+            ),
+            (
+                "select duplicate field",
+                Translate { select: Some(["props.a", "props.a", "id"].map(String::from).to_vec()), ..t() },
+                every(),
+                vec!["props.a", "id"],
+            ),
+            (
+                "select every member",
+                Translate { select: Some(["id", "props.a", "props.b", "props.none", "raw"].map(String::from).to_vec()), ..t() },
+                every(),
+                vec!["id", "props.a", "props.b", "props.none", "raw"],
+            ),
+            (
+                "select the members in another order",
+                Translate { select: Some(["props.b", "props.a", "props.none"].map(String::from).to_vec()), ..t() },
+                every(),
+                vec!["props.b", "props.a", "props.none"],
             ),
             ("limit", Translate { limit: Some(33), ..t() }, (0..33).collect(), all.to_vec()),
             ("reprojected", Translate { dst_srs: Some(SpatialRef::from_epsg(3857).unwrap()), ..t() }, every(), all.to_vec()),
@@ -357,6 +391,71 @@ mod tests {
         }
     }
 
+    /// A struct named as a column terrio writes is written as its members: a file with two columns of
+    /// one name cannot be read. A geometry column named after a member of a whole struct is allowed,
+    /// and a struct whose root name collides with another split struct's flattened member also stays
+    /// split into members.
+    #[test]
+    fn a_struct_named_as_the_geometry_or_covering_column_is_written_as_its_members() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        write_source(&path("in.parquet"), &source());
+        let expected_a = (0..ROWS).map(|i| (i % 3 != 0 && i % 5 != 0).then_some(i as i8)).collect::<Int8Array>();
+        let expected_b = (0..ROWS).map(|i| (i % 4 != 0 && i % 5 != 0).then(|| i.to_string())).collect::<StringArray>();
+        let expected_none = NullArray::new(ROWS);
+        for (option, columns) in [("GEOMETRY_NAME", vec!["props", "props_bbox"]), ("COVERING_BBOX_NAME", vec!["props"])] {
+            let mut options = ConvertOptions::default();
+            options.write.parquet.set(option, "props").unwrap();
+            convert(&path("in.parquet"), &path("out.parquet"), &options).unwrap();
+            let written = read(&path("out.parquet"));
+            let schema = written.schema();
+            let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).filter(|n| n.starts_with("props")).collect();
+            assert_eq!(names, [vec!["props.a", "props.b", "props.none"], columns].concat());
+            assert_eq!(written.column_by_name("props.a").unwrap().as_ref(), &expected_a as &dyn Array);
+            assert_eq!(written.column_by_name("props.b").unwrap().as_ref(), &expected_b as &dyn Array);
+            assert_eq!(written.column_by_name("props.none").unwrap().as_ref(), &expected_none as &dyn Array);
+        }
+
+        // Without `--select`, `props` is written whole, so `props.a` is free for the geometry column.
+        let mut options = ConvertOptions::default();
+        options.write.parquet.set("GEOMETRY_NAME", "props.a").unwrap();
+        convert(&path("in.parquet"), &path("out.parquet"), &options).unwrap();
+        let written = read(&path("out.parquet"));
+        let schema = written.schema();
+        let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).filter(|n| n.starts_with("props")).collect();
+        assert_eq!(names, vec!["props", "props.a", "props.a_bbox"]);
+
+        // With `--select props.a`, `props.a` is a top-level column, so `GEOMETRY_NAME=props.a` is rejected.
+        options.translate.select = Some(vec!["props.a".into()]);
+        assert!(convert(&path("in.parquet"), &path("out.parquet"), &options).is_err());
+
+        // When `props` splits into `props.a`, another struct named `props.a` must also split into
+        // `props.a.b` (regardless of column order) so no duplicate `props.a` column is written.
+        let geom = source().column_by_name("geometry").unwrap().clone();
+        let make_struct = |member: &str, values: Int32Array| -> ArrayRef {
+            Arc::new(StructArray::new(Fields::from(vec![Field::new(member, DataType::Int32, true)]), vec![Arc::new(values)], None))
+        };
+        let a_vals = Int32Array::from_iter((0..ROWS).map(|i| (i % 3 != 0).then_some(i as i32)));
+        let b_vals = Int32Array::from_iter((0..ROWS).map(|i| (i % 4 != 0).then_some(i as i32 * 10)));
+        for cols in [
+            vec![("props", make_struct("a", a_vals.clone())), ("props.a", make_struct("b", b_vals.clone())), ("geometry", geom.clone())],
+            vec![("props.a", make_struct("b", b_vals.clone())), ("props", make_struct("a", a_vals.clone())), ("geometry", geom.clone())],
+        ] {
+            let batch = RecordBatch::try_from_iter_with_nullable(cols.into_iter().map(|(n, a)| (n, a, true))).unwrap();
+            write_source(&path("collide.parquet"), &batch);
+            let mut options = ConvertOptions::default();
+            options.write.parquet.set("GEOMETRY_NAME", "props").unwrap();
+            convert(&path("collide.parquet"), &path("out.parquet"), &options).unwrap();
+            let written = read(&path("out.parquet"));
+            let schema = written.schema();
+            let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+            assert_eq!(names.len(), 4);
+            assert!(names.contains(&"props.a") && names.contains(&"props.a.b") && names.contains(&"props"));
+            assert_eq!(written.column_by_name("props.a").unwrap().as_ref(), &a_vals as &dyn Array);
+            assert_eq!(written.column_by_name("props.a.b").unwrap().as_ref(), &b_vals as &dyn Array);
+        }
+    }
+
     /// A Date64 column stays a date: the file is written from the features.
     #[test]
     fn files_with_a_date64_column_are_written_from_the_features() {
@@ -365,10 +464,15 @@ mod tests {
         let geometry = source().column_by_name("geometry").unwrap().clone();
         let day: ArrayRef = Arc::new(Date64Array::from_iter((0..ROWS).map(|i| (i % 12 != 0).then_some(i as i64 * 86_400_000))));
         let days = Fields::from(vec![Field::new("day", DataType::Date64, true)]);
-        let nested: ArrayRef = Arc::new(StructArray::new(days, vec![day.clone()], None));
+        let nested: ArrayRef = Arc::new(StructArray::new(days.clone(), vec![day.clone()], None));
         let expected = Date32Array::from_iter((0..ROWS).map(|i| (i % 12 != 0).then_some(i as i32)));
         let dict_field = Field::new("d", DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Date64)), true);
-        assert!(super::StoredColumns::new(vec![Arc::new(dict_field)]).is_none());
+        assert!(super::StoredColumns::new(vec![(vec![0], dict_field)]).is_none());
+        let dict_struct_field =
+            Field::new("d", DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Struct(days.clone()))), true);
+        assert!(super::StoredColumns::new(vec![(vec![0], dict_struct_field)]).is_none());
+        let list_date_field = Field::new("d", DataType::List(Arc::new(Field::new("item", DataType::Date64, true))), true);
+        assert!(super::StoredColumns::new(vec![(vec![0], list_date_field)]).is_none());
         let dict: ArrayRef = Arc::new(DictionaryArray::new(Int32Array::from_iter_values((0..ROWS).map(|i| i as i32)), day.clone()));
         for column in [day, nested, dict] {
             let source = RecordBatch::try_from_iter_with_nullable([("d", column, true), ("geometry", geometry.clone(), true)]).unwrap();
@@ -405,7 +509,7 @@ mod tests {
     /// The rows of the chunks written are dropped, also when none of a chunk's features is kept.
     #[test]
     fn rows_written_or_filtered_out_are_dropped() {
-        let stored = super::StoredColumns::new(vec![Arc::new(Field::new("n", DataType::Int32, true))]).unwrap();
+        let stored = super::StoredColumns::new(vec![(vec![0], Field::new("n", DataType::Int32, true))]).unwrap();
         let feature = |fid| Some(crate::Feature { fid, geometry: None, attributes: vec![] });
         // A batch of the rows `fids` of which a filter kept those from `first` on.
         let push = |fids: std::ops::Range<u64>, first: u64| {
@@ -434,7 +538,7 @@ mod tests {
     #[test]
     fn sparse_contiguous_rows_compact_source_buffers() {
         let n = 1024usize;
-        let stored = super::StoredColumns::new(vec![Arc::new(Field::new("n", DataType::Int32, true))]).unwrap();
+        let stored = super::StoredColumns::new(vec![(vec![0], Field::new("n", DataType::Int32, true))]).unwrap();
         let array: ArrayRef = Arc::new(Int32Array::from_iter_values(0..n as i32));
         let full_bytes = array.get_buffer_memory_size();
         let features: Vec<_> = (0..n as u64).map(|fid| Some(crate::Feature { fid, geometry: None, attributes: vec![] })).collect();
