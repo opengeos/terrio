@@ -261,6 +261,26 @@ pub fn ogr_type(layer: &Layer, i: usize) -> OgrType {
     }
 }
 
+/// The lists of field `i` of `features`, a field [`crate::VectorDataset::ogr_type`] gives a list
+/// type (its values are JSON arrays), each item converted by `item`; `None` for a null list. Read
+/// the items of a `RealList` as `Option<f64>`: a real that is not finite is null.
+pub fn list_values<T: serde::de::DeserializeOwned, U: Send>(
+    features: &[Feature],
+    i: usize,
+    item: impl Fn(T) -> U + Send + Sync,
+) -> Result<Vec<Option<Vec<U>>>> {
+    let list = |row: usize| match features[row].attributes.get(i) {
+        Some(FieldValue::Text(text)) => {
+            let items: Vec<T> =
+                serde_json::from_str(text).map_err(|e| Error::InvalidData(format!("list field {i}, feature {row}: {e}")))?;
+            Ok(Some(items.into_iter().map(&item).collect()))
+        }
+        None | Some(FieldValue::Null) => Ok(None),
+        Some(_) => Err(Error::InvalidData(format!("list field {i}, feature {row}: not a list"))),
+    };
+    crate::par::map_range(features.len(), list).into_iter().collect()
+}
+
 /// The types [`ogr_type`] gives the fields of the layer a reader streams, but for the integers past
 /// 32 bits only its features tell ([`has_past_int32`]).
 pub(crate) fn reader_types(r: &crate::stream::FeatureReader) -> Vec<OgrType> {
@@ -1594,6 +1614,20 @@ mod tests {
             [FieldType::Float, FieldType::Integer, FieldType::Text]
         );
         assert!(set_field_type(&l, &FieldSelector::Name("missing".into()), OgrType::parse("Real").unwrap()).is_err());
+    }
+
+    #[test]
+    fn list_values_are_the_items_of_each_list() {
+        let feature = |v: Option<&str>| {
+            let value = v.map_or(FieldValue::Null, |v| FieldValue::Text(v.into()));
+            Feature { fid: 0, geometry: None, attributes: vec![FieldValue::Integer(1), value] }
+        };
+        let features = [Some("[0.1,null]"), None, Some("[]"), Some("[-2]")].map(feature);
+        let reals = list_values(&features, 1, |x: Option<f64>| x.unwrap_or(-1.0)).unwrap();
+        assert_eq!(reals, [Some(vec![0.1, -1.0]), None, Some(vec![]), Some(vec![-2.0])]);
+        let error = |i| list_values(&features, i, |x: i32| x).unwrap_err().to_string();
+        assert!(error(1).contains("list field 1, feature 0"), "{}", error(1));
+        assert!(error(0).contains("not a list"), "{}", error(0));
     }
 
     #[test]

@@ -1140,6 +1140,7 @@ def pyogrio_read(
     encoding: str | None = None,
     where: str | None = None,
     summarize: bool = False,
+    columns: Sequence[str] | None = None,
 ) -> dict[str, Any]: ...
 def open_bytes(
     data: bytes | bytearray, filename: str, lazy: bool = False
