@@ -2859,7 +2859,11 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
         cancellation: crate::http::ReadCancellation::current(),
         context: crate::stac::AssetReadContext::capture(crate::stac::AssetReadPolicy::current()),
     });
-    let guards = (0..workers).map(|_| (tx.clone(), TaskBarrierGuard(barrier.clone())));
+    let guards: Vec<_> = (0..workers).map(|_| (tx.clone(), TaskBarrierGuard(barrier.clone()))).collect();
+    // Declared after `_running` and `reserved` so unwind drops workers first, and before any worker starts,
+    // so that none still places chunks once this function is left, however it is.
+    let cleanup = DecodeCleanup { read: read.clone(), rx: Some(rx), barrier, finished: false };
+    let guards = guards.into_iter();
     if waits {
         DECODE_POOL.submit_shared(guards.map(|(tx, guard)| read.clone().job(tx, guard, None)).collect(), worker_limit);
     } else {
@@ -2875,8 +2879,6 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
     }
     drop(tx);
     let next = &read.next;
-    // Declared after `_running` and `reserved` so unwind drops workers first.
-    let cleanup = DecodeCleanup { read: read.clone(), rx: Some(rx), barrier, finished: false };
     let mut result = Ok(());
     let rx = cleanup.rx.as_ref().expect("receiver live");
     // Whether this thread decodes too: beside its workers when they are reserved or no other read runs,
