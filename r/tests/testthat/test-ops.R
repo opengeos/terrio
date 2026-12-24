@@ -853,6 +853,36 @@ test_that("tr_zonal_stats and tr_sample refuse multi-layer inputs unless layer i
   expect_error(tr_zonal_stats(v_reset, r, stats = "mean"), "2 layers")
   expect_error(tr_sample(r, v_reset), "2 layers")
 
+  v_filtered_reset <- tr_vector(tr_vector(kml, layer = "b"), layer = " ")
+  expect_error(tr_zonal_stats(v_filtered_reset, r, stats = "mean"), "2 layers")
+  expect_error(tr_sample(r, v_filtered_reset), "2 layers")
+
+  rds_reset <- tempfile(fileext = ".rds")
+  rds_filtered <- tempfile(fileext = ".rds")
+  on.exit(unlink(c(rds_reset, rds_filtered)), add = TRUE)
+  saveRDS(v_filtered_reset, rds_reset)
+  v_reset_rds <- readRDS(rds_reset)
+  expect_error(tr_zonal_stats(v_reset_rds, r, stats = "mean"), "2 layers")
+  saveRDS(tr_vector(kml, layer = "b"), rds_filtered)
+  expect_identical(tr_zonal_stats(readRDS(rds_filtered), r, stats = "mean")$Name, "pb")
+
+  if (requireNamespace("sf", quietly = TRUE)) {
+    gpkg_ws <- tempfile(fileext = ".gpkg")
+    on.exit(unlink(gpkg_ws), add = TRUE)
+    p1 <- sf::st_sf(
+      Name = "p_ws",
+      geometry = sf::st_sfc(sf::st_polygon(list(rbind(c(0, 0), c(2, 0), c(2, 2), c(0, 2), c(0, 0)))), crs = 4326)
+    )
+    p2 <- sf::st_sf(
+      Name = "pb",
+      geometry = sf::st_sfc(sf::st_polygon(list(rbind(c(2, 2), c(4, 2), c(4, 4), c(2, 4), c(2, 2)))), crs = 4326)
+    )
+    sf::st_write(p1, gpkg_ws, layer = " ", quiet = TRUE)
+    sf::st_write(p2, gpkg_ws, layer = "b", append = TRUE, quiet = TRUE)
+    v_ws <- tr_vector(tr_vector(gpkg_ws, layer = "b"), layer = " ")
+    expect_identical(tr_zonal_stats(v_ws, r, stats = "mean")$Name, "p_ws")
+  }
+
   zs_b <- tr_zonal_stats(kml, r, stats = "mean", layer = "b")
   expect_identical(zs_b$Name, "pb")
   expect_identical(tr_zonal_stats(kml, r, stats = "mean", layer = " B ")$Name, "pb")
@@ -903,6 +933,10 @@ test_that("tr_rasterize refuses multi-layer inputs unless layer is specified", {
   expect_equal(max(tr_read(r_switched), na.rm = TRUE), 5)
   expect_error(
     tr_rasterize(tr_vector(v_switched, layer = " "), burn = 1, res = 1, ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4)),
+    "2 layers"
+  )
+  expect_error(
+    tr_rasterize(tr_vector(tr_vector(kml, layer = "b"), layer = " "), burn = 1, res = 1, ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4)),
     "2 layers"
   )
 

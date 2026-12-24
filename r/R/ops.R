@@ -587,6 +587,7 @@ tr_zonal_stats <- function(
   wh <- if (is.null(weights)) NULL else .rast_handle(weights)
   h <- plan$run(
     .vect_handle(zones),
+    # Empty string tells Rust to use the handle's active layer selected above.
     "",
     if (is.null(stats)) character() else as.character(stats),
     all_touched,
