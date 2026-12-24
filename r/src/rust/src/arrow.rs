@@ -4,13 +4,15 @@
 //! Arrow C Data Stream (`FFI_ArrowArrayStream`) and Arrow IPC bridge over `terrio::arrow`.
 
 use arrow_array::cast::AsArray;
+use arrow_array::ffi::FFI_ArrowSchema;
 use arrow_array::ffi_stream::{ArrayStreamReader, FFI_ArrowArrayStream};
-use arrow_array::{Array, ArrayReader, ArrayRef, BooleanArray, RecordBatch, RecordBatchIterator, RecordBatchOptions, make_array};
+use arrow_array::{Array, ArrayReader, ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions, make_array};
 use savvy::{OwnedRawSexp, RawSexp, Sexp, savvy};
 use std::sync::Arc;
 use terrio::arrow::arrow_schema::{DataType, Field, Schema};
 use terrio::arrow::{
-    ArrowWriteOptions, CoordinateLayout, EXTENSION_NAME, GeometryEncoding, from_ipc, layer_from_arrow, layer_to_arrow, to_ipc_stream,
+    ArrowWriteOptions, CoordinateLayout, EXTENSION_NAME, GeometryEncoding, LayerDecoder, from_ipc, layer_arrow_schema,
+    layer_to_arrow_batches, to_ipc_stream,
 };
 use terrio::formats::VectorDriver;
 use terrio::{Feature, FieldValue, GeometryType};
@@ -52,6 +54,48 @@ fn check_stream_ptr(stream_xptr: Sexp) -> savvy::Result<*mut FFI_ArrowArrayStrea
     Ok(ptr.cast::<FFI_ArrowArrayStream>())
 }
 
+fn check_schema_ptr(schema_xptr: Sexp) -> savvy::Result<*mut FFI_ArrowSchema> {
+    let ptr = unsafe {
+        if TYPEOF(schema_xptr.0) != EXTPTRSXP_TAG || Rf_inherits(schema_xptr.0, c"nanoarrow_schema".as_ptr()) == 0 {
+            return Err(savvy::Error::new("expected a `nanoarrow_schema` external pointer"));
+        }
+        R_ExternalPtrAddr(schema_xptr.0)
+    };
+    if ptr.is_null() {
+        return Err(savvy::Error::new("Arrow schema pointer is NULL"));
+    }
+    if !(ptr as usize).is_multiple_of(std::mem::align_of::<FFI_ArrowSchema>()) {
+        return Err(savvy::Error::new("Arrow schema pointer is misaligned"));
+    }
+    Ok(ptr.cast::<FFI_ArrowSchema>())
+}
+
+#[savvy]
+pub fn tr_vect_arrow_schema_impl(
+    v: &TrVect,
+    schema_xptr: Sexp,
+    geometry_encoding: &str,
+    coordinates: &str,
+    geometry_column: &str,
+    fid_column: &str,
+) -> savvy::Result<()> {
+    let ptr = check_schema_ptr(schema_xptr)?;
+    // SAFETY: `check_schema_ptr` verified `ptr` is non-null, properly aligned, and points to a
+    // `nanoarrow_schema`; refuse to overwrite an active unreleased schema.
+    if unsafe { (*ptr).release().is_some() } {
+        return Err(savvy::Error::new("target Arrow schema is still active; allocate a fresh schema or release it before exporting"));
+    }
+    let opts = build_arrow_write_options(geometry_encoding, coordinates, geometry_column, fid_column)?;
+    let schema = layer_arrow_schema(v.active_layer()?, &opts).map_err(to_err)?;
+    let ffi = FFI_ArrowSchema::try_from(schema.as_ref()).map_err(to_err)?;
+    // SAFETY: `ptr` is non-null, aligned, and has `release == None`, so writing via `ptr::write`
+    // initializes the slot without dropping uninitialized or active prior schema state.
+    unsafe {
+        std::ptr::write(ptr, ffi);
+    }
+    Ok(())
+}
+
 #[savvy]
 pub fn tr_vect_to_arrow_stream_impl(
     v: &TrVect,
@@ -68,8 +112,8 @@ pub fn tr_vect_to_arrow_stream_impl(
         return Err(savvy::Error::new("target Arrow array stream is still active; allocate a fresh stream or release it before exporting"));
     }
     let opts = build_arrow_write_options(geometry_encoding, coordinates, geometry_column, fid_column)?;
-    let table = layer_to_arrow(v.active_layer()?, &opts).map_err(to_err)?;
-    let reader = RecordBatchIterator::new(table.batches.into_iter().map(Ok), table.schema);
+    let layer = Arc::new(v.active_layer()?.clone());
+    let reader = layer_to_arrow_batches(layer, &opts).map_err(to_err)?;
     let stream = FFI_ArrowArrayStream::new(Box::new(reader));
     // SAFETY: `ptr` is non-null, aligned, and has `release == None`, so writing via `ptr::write`
     // initializes the slot without dropping uninitialized or active prior stream state.
@@ -157,7 +201,8 @@ pub fn tr_vect_from_arrow_stream_impl(stream_xptr: Sexp, layer_name: &str, crs: 
         fields.iter().cloned().collect()
     };
     let schema = Arc::new(Schema::new(schema_fields).with_metadata(top_field.metadata().clone()));
-    let mut batches = Vec::new();
+    let name = if layer_name.is_empty() { "layer" } else { layer_name };
+    let mut decoder = LayerDecoder::new(&schema, name).map_err(to_err)?;
     let mut root_null_rows = Vec::new();
     let mut row_offset = 0usize;
     for item in reader {
@@ -184,11 +229,10 @@ pub fn tr_vect_from_arrow_stream_impl(stream_xptr: Sexp, layer_name: &str, crs: 
         }
         let batch = RecordBatch::try_new_with_options(schema.clone(), columns, &RecordBatchOptions::new().with_row_count(Some(len)))
             .map_err(to_err)?;
-        batches.push(batch);
+        decoder.push_batch(&batch).map_err(to_err)?;
         row_offset += len;
     }
-    let name = if layer_name.is_empty() { "layer" } else { layer_name };
-    let mut layer = layer_from_arrow(&schema, &batches, name).map_err(to_err)?;
+    let mut layer = decoder.finish();
     if !root_null_rows.is_empty() {
         for idx in root_null_rows {
             if let Some(feat) = layer.features.get_mut(idx) {

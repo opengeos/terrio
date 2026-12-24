@@ -26,6 +26,7 @@ SEXP savvy_tr_set_path_specific_option_impl__ffi(SEXP c_arg__prefix, SEXP c_arg_
 SEXP savvy_tr_threads_impl__ffi(SEXP c_arg__n);
 SEXP savvy_tr_validate_cog_bytes_impl__ffi(SEXP c_arg__raw, SEXP c_arg__strict, SEXP c_arg__profile, SEXP c_arg__has_full_check, SEXP c_arg__full_check);
 SEXP savvy_tr_validate_cog_path_impl__ffi(SEXP c_arg__path, SEXP c_arg__strict, SEXP c_arg__profile, SEXP c_arg__has_full_check, SEXP c_arg__full_check);
+SEXP savvy_tr_vect_arrow_schema_impl__ffi(SEXP c_arg__v, SEXP c_arg__schema_xptr, SEXP c_arg__geometry_encoding, SEXP c_arg__coordinates, SEXP c_arg__geometry_column, SEXP c_arg__fid_column);
 SEXP savvy_tr_vect_from_arrow_ipc_impl__ffi(SEXP c_arg__ipc_bytes, SEXP c_arg__layer_name, SEXP c_arg__crs);
 SEXP savvy_tr_vect_from_arrow_stream_impl__ffi(SEXP c_arg__stream_xptr, SEXP c_arg__layer_name, SEXP c_arg__crs);
 SEXP savvy_tr_vect_to_arrow_ipc_impl__ffi(SEXP c_arg__v, SEXP c_arg__geometry_encoding, SEXP c_arg__coordinates, SEXP c_arg__geometry_column, SEXP c_arg__fid_column);
