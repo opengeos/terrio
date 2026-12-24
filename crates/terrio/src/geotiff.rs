@@ -270,7 +270,11 @@ enum RemoteTagReader {
 #[cfg(remote)]
 impl RemoteTagReader {
     fn changed(&self) -> bool {
-        matches!(self, Self::Http(r) if r.changed())
+        match self {
+            Self::Http(r) => r.changed(),
+            #[cfg(not(target_family = "wasm"))]
+            Self::Zip(r) => r.changed(),
+        }
     }
 }
 
@@ -311,8 +315,11 @@ pub(crate) fn read_remote_geo_tags(path: &str) -> crate::Result<Option<RemoteGeo
         }
         #[cfg(not(target_family = "wasm"))]
         crate::vfs::Location::Zip { archive, inner: Some(inner) } if archive.is_remote() => {
-            let Some(member) = crate::vsi::sozip::open_member(archive, inner.trim_start_matches('/'))? else {
-                return Ok(None);
+            let member = match crate::vsi::sozip::open_member(archive, inner.trim_start_matches('/')) {
+                Ok(Some(member)) => member,
+                Ok(None) => return Ok(None),
+                Err(crate::Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(err),
             };
             (RemoteTagReader::Zip(Box::new(member)), true)
         }
@@ -350,6 +357,9 @@ pub(crate) fn read_remote_geo_tags(path: &str) -> crate::Result<Option<RemoteGeo
     if check_head_for_url {
         let name = crate::vfs::download_file_name(&loc.file_name());
         crate::formats::check_remote_head(&name, &loc.shown(), &head[..n], file_len)?;
+    }
+    if reader.changed() {
+        return Err(crate::Error::Http("the remote file changed while it was being read".into()));
     }
     if crate::formats::sniff(&head[..n]) == Some("GTIFF") {
         crate::formats::check_driver_allowed("GTiff", path, crate::formats::Kind::Raster)?;

@@ -343,4 +343,43 @@ mod remote_tests {
         let err_rpc = terrio::ops::rpc::read_rpc(&url_rpc).unwrap_err();
         assert!(matches!(err_rpc, terrio::Error::Http(_)) && err_rpc.to_string().contains("changed while it was being read"), "{err_rpc}");
     }
+
+    #[test]
+    fn remote_zip_read_gcps_and_rpc_reject_changed_archive() {
+        let tiff_bytes = tiff_with_ifd_past_first_read();
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("far.tif", opts).unwrap();
+            zw.write_all(&tiff_bytes).unwrap();
+            zw.finish().unwrap();
+        }
+        let zip_bytes = cursor.into_inner();
+
+        let url_gcp = serve_second_range_behavior(zip_bytes.clone(), false);
+        let err_gcp = terrio::read_gcps(&format!("/vsizip/{{{url_gcp}}}/far.tif")).unwrap_err();
+        assert!(matches!(err_gcp, terrio::Error::Http(_)) && err_gcp.to_string().contains("changed while it was being read"), "{err_gcp}");
+
+        let url_rpc = serve_second_range_behavior(zip_bytes, false);
+        let err_rpc = terrio::ops::rpc::read_rpc(&format!("/vsizip/{{{url_rpc}}}/far.tif")).unwrap_err();
+        assert!(matches!(err_rpc, terrio::Error::Http(_)) && err_rpc.to_string().contains("changed while it was being read"), "{err_rpc}");
+    }
+
+    #[test]
+    fn remote_zip_directory_dataset_returns_empty_gcps_and_rpc_without_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let zarr_zip = dir.path().join("zarr.zip");
+        {
+            let mut zw = zip::ZipWriter::new(std::fs::File::create(&zarr_zip).unwrap());
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("store.zarr/zarr.json", opts).unwrap();
+            zw.write_all(br#"{"zarr_format":3,"node_type":"group"}"#).unwrap();
+            zw.finish().unwrap();
+        }
+        let (base, _requests, _sent) = serve::serve(dir.path().to_path_buf());
+        let url = format!("/vsizip/{{{base}/zarr.zip}}/store.zarr");
+        assert!(terrio::read_gcps(&url).unwrap().is_empty());
+        assert!(terrio::ops::rpc::read_rpc(&url).unwrap().is_none());
+    }
 }

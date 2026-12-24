@@ -1379,6 +1379,8 @@ impl MemberReopen {
             cached: None,
             decoder: None,
             reopen: Some(self.clone()),
+            #[cfg(remote)]
+            remote_reader: None,
         })
     }
 }
@@ -1392,9 +1394,16 @@ pub(crate) struct MemberReader {
     cached: Option<(u64, Vec<u8>)>,
     decoder: Option<(usize, ChunkDecoder)>,
     reopen: Option<MemberReopen>,
+    #[cfg(remote)]
+    remote_reader: Option<crate::http::RangeReader>,
 }
 
 impl MemberReader {
+    #[cfg(remote)]
+    pub(crate) fn changed(&self) -> bool {
+        self.remote_reader.as_ref().is_some_and(crate::http::RangeReader::changed)
+    }
+
     pub(crate) fn reopen(&self) -> Option<MemberReopen> {
         self.reopen.clone()
     }
@@ -1435,7 +1444,18 @@ impl MemberReader {
         if e.flags & 1 != 0 {
             return Ok(None);
         }
-        Ok(Some(Self { inner, data_start, size: e.uncompressed_size, index, pos: 0, cached: None, decoder: None, reopen: None }))
+        Ok(Some(Self {
+            inner,
+            data_start,
+            size: e.uncompressed_size,
+            index,
+            pos: 0,
+            cached: None,
+            decoder: None,
+            reopen: None,
+            #[cfg(remote)]
+            remote_reader: None,
+        }))
     }
 }
 
@@ -1507,6 +1527,8 @@ impl Seek for MemberReader {
 /// or a remote one read by range requests.
 pub(crate) fn open_member(archive: &crate::vfs::Location, member: &str) -> Result<Option<MemberReader>> {
     let first: Option<Box<dyn ReadSeek + Send + Sync>>;
+    #[cfg(remote)]
+    let mut remote_reader = None;
     let (open, native_path): (std::sync::Arc<ArchiveOpener>, Option<std::path::PathBuf>) = match archive {
         crate::vfs::Location::Local(path) => {
             if !path.is_file() {
@@ -1534,6 +1556,7 @@ pub(crate) fn open_member(archive: &crate::vfs::Location, member: &str) -> Resul
                 options.block_size = 16 * 1024;
             }
             let reader = crate::http::RangeReader::open_with(&remote, options)?;
+            remote_reader = Some(reader.clone());
             (std::sync::Arc::new(move || Ok(Box::new(reader.clone()))), None)
         }
         _ => return Ok(None),
@@ -1546,6 +1569,10 @@ pub(crate) fn open_member(archive: &crate::vfs::Location, member: &str) -> Resul
     if let Some(reader) = &mut reader {
         reader.reopen =
             Some(MemberReopen { open, data_start: reader.data_start, size: reader.size, index: reader.index.clone(), native_path });
+        #[cfg(remote)]
+        {
+            reader.remote_reader = remote_reader;
+        }
     }
     Ok(reader)
 }
