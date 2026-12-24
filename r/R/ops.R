@@ -1413,17 +1413,8 @@ tr_sample <- function(
       stop("`layer` must be `NULL` or a single non-empty character layer name.", call. = FALSE)
     }
   }
-  v <- if (inherits(src, "terrio_vect")) {
-    if (!is.null(layer)) tr_vector(src, layer = layer) else src
-  } else if (!is.null(layer) && is.character(src) && length(src) == 1L && !is.na(src) &&
-      (file.exists(src) || !isTRUE(tr_is_geometry_text_impl(src)))) {
-    tr_vector(src, layer = layer)
-  } else if (!is.null(layer) && is.raw(src)) {
-    tr_vector(src, layer = layer)
-  } else {
-    out_v <- tr_vector(src)
-    if (!is.null(layer)) tr_vector(out_v, layer = layer) else out_v
-  }
+  out_v <- if (inherits(src, "terrio_vect")) src else tr_vector(src)
+  v <- if (!is.null(layer)) tr_vector(out_v, layer = layer) else out_v
   explicit_layer <- isTRUE(.env_field(v, "layer_selected")) || nzchar(trimws(.env_field(v, "open_layer") %||% ""))
   all_layers <- .vect_handle(v)$layer_names()
   if (is.null(layer) && !explicit_layer && length(all_layers) > 1L) {

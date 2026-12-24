@@ -815,12 +815,13 @@ test_that("remaining R functions reject non-boolean logical flags", {
     expect_error(tr_warp(r, overwrite = bad), "`overwrite` must be `TRUE` or `FALSE`")
     expect_error(tr_dem(r, "slope", overwrite = bad), "`overwrite` must be `TRUE` or `FALSE`")
   }
-  nc <- system.file("extdata", "example.nc", package = "terrio")
-  if (nzchar(nc)) {
-    arr <- tr_multidim(nc)[[1L]]
-    expect_error(aperm(arr, resize = NULL), "`resize` must be `TRUE` or `FALSE`")
-    expect_error(tr_read(arr, unscale = 1), "`unscale` must be `TRUE` or `FALSE`")
-  }
+  zdir <- tempfile(fileext = ".zarr")
+  on.exit(unlink(zdir, recursive = TRUE), add = TRUE)
+  tr_write(r, zdir)
+  md <- tr_multidim(zdir)
+  arr <- md[[tr_arrays(md)[1L]]]
+  expect_error(aperm(arr, resize = NULL), "`resize` must be `TRUE` or `FALSE`")
+  expect_error(tr_read(arr, unscale = 1), "`unscale` must be `TRUE` or `FALSE`")
 })
 
 test_that("tr_zonal_stats and tr_sample refuse multi-layer inputs unless layer is specified", {
@@ -850,6 +851,7 @@ test_that("tr_zonal_stats and tr_sample refuse multi-layer inputs unless layer i
 
   zs_b <- tr_zonal_stats(kml, r, stats = "mean", layer = "b")
   expect_identical(zs_b$Name, "pb")
+  expect_identical(tr_zonal_stats(kml, r, stats = "mean", layer = " B ")$Name, "pb")
   zs_pre <- tr_zonal_stats(tr_vector(kml, layer = "b"), r, stats = "mean")
   expect_identical(zs_pre$Name, "pb")
   zs_switched <- tr_zonal_stats(tr_vector(v_all, layer = "b"), r, stats = "mean")
@@ -857,6 +859,7 @@ test_that("tr_zonal_stats and tr_sample refuse multi-layer inputs unless layer i
 
   sp_b <- tr_sample(r, kml, bind = TRUE, layer = "b")
   expect_identical(sp_b$Name, "pb")
+  expect_identical(tr_sample(r, kml, bind = TRUE, layer = " B ")$Name, "pb")
   sp_pre <- tr_sample(r, tr_vector(kml, layer = "b"), bind = TRUE)
   expect_identical(sp_pre$Name, "pb")
   sp_switched <- tr_sample(r, tr_vector(v_all, layer = "b"), bind = TRUE)
