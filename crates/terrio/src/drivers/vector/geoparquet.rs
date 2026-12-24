@@ -878,23 +878,83 @@ impl ParquetStream {
         Ok(true)
     }
 
-    /// Keeps the fields' columns as the file stores them, for a GeoParquet writer to write them so.
-    /// The features read from now on have the values of the fields `used` only (indices into the
-    /// layer's fields), the others null. `None`, changing nothing, when Parquet cannot store one of
-    /// the columns or a feature was read.
-    pub(crate) fn store_columns(&mut self, used: &[usize]) -> Option<StoredColumns> {
+    /// Keeps the columns of the fields `written` (indices into the layer's fields, with the names
+    /// they are written under) as the file stores them, for a GeoParquet writer with `options` to
+    /// write them so. With `whole_structs`, for a layer whose fields are all written, a struct is one
+    /// column, as GDAL 3.13.3 writes it; otherwise each member is a column. The features read from
+    /// now on have the values of the fields `used` only, the others null. `None`, changing nothing,
+    /// when Parquet cannot store one of the columns or a feature was read.
+    pub(crate) fn store_columns(
+        &mut self,
+        used: &[usize],
+        written: &[(usize, String)],
+        whole_structs: bool,
+        options: &ParquetOptions,
+    ) -> Option<StoredColumns> {
         if self.fid != 0 {
             return None;
         }
-        let fields = self.columns.iter().map(|c| {
-            let mut field = self.file_schema.fields().get(c.path[0])?;
-            for &member in &c.path[1..] {
-                let DataType::Struct(members) = field.data_type() else { return None };
-                field = members.get(member)?;
+        let covering = options.covering_name();
+        // Two columns of one name make a file that readers cannot use: avoid reserved geometry and
+        // covering names, empty names, duplicate roots in the source schema, and any root name that
+        // collides with another output column (such as a flattened member of a split struct).
+        let taken = |name: &str| {
+            name.is_empty()
+                || name == options.geometry_name
+                || Some(name) == covering.as_deref()
+                || self.file_schema.fields().iter().filter(|f| f.name() == name).count() > 1
+        };
+        fn struct_leaves(dt: &DataType) -> usize {
+            match dt {
+                DataType::Struct(fields) => fields.iter().map(|f| struct_leaves(f.data_type())).sum(),
+                _ => 1,
             }
-            Some(field.clone())
-        });
-        let stored = StoredColumns::new(fields.collect::<Option<_>>()?)?;
+        }
+        let path = |field: &(usize, String)| &self.columns[field.0].path;
+        let chunks: Vec<&[(usize, String)]> = written.chunk_by(|a, b| whole_structs && path(a)[0] == path(b)[0]).collect();
+        let roots: Vec<&Field> =
+            chunks.iter().map(|c| self.file_schema.fields().get(path(&c[0])[0]).map(AsRef::as_ref)).collect::<Option<_>>()?;
+        let mut whole: Vec<bool> = chunks
+            .iter()
+            .zip(&roots)
+            .map(|(c, r)| whole_structs && path(&c[0]).len() > 1 && c.len() == struct_leaves(r.data_type()) && !taken(r.name()))
+            .collect();
+        // If a struct falls back to flattened members (or another column emits its root name), any
+        // struct whose root name collides with those emitted names also stays split into members.
+        loop {
+            let mut changed = false;
+            for i in 0..chunks.len() {
+                if !whole[i] {
+                    continue;
+                }
+                let name = roots[i].name();
+                let collides = (0..chunks.len())
+                    .any(|j| j != i && if whole[j] { roots[j].name() == name } else { chunks[j].iter().any(|(_, n)| n == name) });
+                if collides {
+                    whole[i] = false;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut stored = Vec::new();
+        for ((fields, root), keep_whole) in chunks.into_iter().zip(roots).zip(whole) {
+            if keep_whole {
+                stored.push((path(&fields[0])[..1].to_vec(), root.clone().with_nullable(true)));
+                continue;
+            }
+            for spec in fields {
+                let mut field = root;
+                for &member in &path(spec)[1..] {
+                    let DataType::Struct(members) = field.data_type() else { return None };
+                    field = members.get(member)?.as_ref();
+                }
+                stored.push((path(spec).clone(), field.clone().with_name(&spec.1).with_nullable(true)));
+            }
+        }
+        let stored = StoredColumns::new(stored)?;
         self.stored = Some((stored.clone(), (0..self.columns.len()).map(|i| used.contains(&i)).collect()));
         Some(stored)
     }
@@ -1008,15 +1068,12 @@ impl ParquetStream {
         // the position in the batch of a top-level column of the file
         let at = |root: usize| self.roots.as_ref().map_or(root, |r| r.binary_search(&root).unwrap_or_default());
         let geoms = self.geom_index.map(|i| batch.column(at(i)).clone());
-        let arrays: Vec<NestedArray> = self
-            .columns
-            .iter()
-            .map(|c| {
-                let mut path = c.path.clone();
-                path[0] = at(path[0]);
-                nested(&batch, &path)
-            })
-            .collect();
+        let array = |path: &[usize]| {
+            let mut path = path.to_vec();
+            path[0] = at(path[0]);
+            nested(&batch, &path)
+        };
+        let arrays: Vec<NestedArray> = self.columns.iter().map(|c| array(&c.path)).collect();
         let (columns, encoding, fids, first) = (&self.columns, self.encoding.as_str(), &self.fids, self.fid);
         let rect = self.geometry_rect.filter(|_| self.geom_index.is_some());
         let drop_geometry = self.drop_geometry;
@@ -1060,7 +1117,8 @@ impl ParquetStream {
             Some(Feature { fid: id, geometry, attributes })
         });
         if let Some((stored, _)) = &self.stored {
-            self.stored_bytes = stored.push(&features, &arrays)?;
+            let kept: Vec<NestedArray> = stored.paths().map(array).collect();
+            self.stored_bytes = stored.push(&features, &kept)?;
         }
         self.fid += batch.num_rows() as u64;
         Ok(Some(features.into_iter().flatten().collect()))
@@ -2021,7 +2079,7 @@ impl ParquetEncoder {
         let bbox_fields: Fields = ["xmin", "ymin", "xmax", "ymax"].iter().map(|n| Field::new(*n, DataType::Float32, false)).collect();
         let stored = profile.stored.clone();
         let mut schema_fields: Vec<Field> = match &stored {
-            Some(stored) => fields.iter().enumerate().map(|(i, f)| stored.field(i, &f.name)).collect(),
+            Some(stored) => stored.fields().cloned().collect(),
             None => fields.iter().zip(&kinds).map(|(f, k)| Field::new(&f.name, k.data_type(), true)).collect(),
         };
         schema_fields.push(Field::new("geometry", DataType::Binary, true));
@@ -2047,7 +2105,10 @@ impl ParquetEncoder {
         self.options = options.clone();
         let covering = options.covering_name();
         // A repeated column name would write a file that readers cannot use (GDAL writes it).
-        let mut names: Vec<&str> = layer.schema.fields().iter().map(|f| f.name.as_str()).collect();
+        let mut names: Vec<&str> = match &self.stored {
+            Some(stored) => stored.fields().map(|f| f.name().as_str()).collect(),
+            None => layer.schema.fields().iter().map(|f| f.name.as_str()).collect(),
+        };
         for (option, name) in [("GEOMETRY_NAME", Some(options.geometry_name.as_str())), ("COVERING_BBOX_NAME", covering.as_deref())] {
             let Some(name) = name else { continue };
             if names.contains(&name) {

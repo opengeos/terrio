@@ -52,7 +52,7 @@ use crate::drivers::vector::flatgeobuf as fgb;
 use crate::drivers::vector::gpkg_read;
 use crate::drivers::vector::{csv, geojson, gml, interlis, shapefile};
 #[cfg(feature = "parquet")]
-use crate::drivers::vector::{geoparquet, geoparquet_stored::StoredColumns};
+use crate::drivers::vector::{geoparquet, geoparquet_stored::StoredColumns, parquet_options::ParquetOptions};
 use crate::formats::VectorDriver;
 use crate::ops::vector_filter::{Translator, VectorTranslateOptions};
 use crate::ops::vector_schema::OgrType;
@@ -145,7 +145,13 @@ trait FeatureSource: Send {
     /// Keeps the fields' columns for a GeoParquet writer to write as the source file stores them
     /// (see [`geoparquet::ParquetStream::store_columns`]); `None` when the source has none.
     #[cfg(feature = "parquet")]
-    fn store_columns(&mut self, _used: &[usize]) -> Option<StoredColumns> {
+    fn store_columns(
+        &mut self,
+        _used: &[usize],
+        _written: &[(usize, String)],
+        _whole_structs: bool,
+        _options: &ParquetOptions,
+    ) -> Option<StoredColumns> {
         None
     }
 
@@ -235,8 +241,14 @@ impl FeatureSource for UrlSource {
     }
 
     #[cfg(feature = "parquet")]
-    fn store_columns(&mut self, used: &[usize]) -> Option<StoredColumns> {
-        self.inner.store_columns(used)
+    fn store_columns(
+        &mut self,
+        used: &[usize],
+        written: &[(usize, String)],
+        whole_structs: bool,
+        options: &ParquetOptions,
+    ) -> Option<StoredColumns> {
+        self.inner.store_columns(used, written, whole_structs, options)
     }
 
     fn stored_bytes(&self) -> usize {
@@ -2455,8 +2467,14 @@ impl FeatureSource for ParquetSource {
         Ok(true)
     }
 
-    fn store_columns(&mut self, used: &[usize]) -> Option<StoredColumns> {
-        self.stream.store_columns(used)
+    fn store_columns(
+        &mut self,
+        used: &[usize],
+        written: &[(usize, String)],
+        whole_structs: bool,
+        options: &ParquetOptions,
+    ) -> Option<StoredColumns> {
+        self.stream.store_columns(used, written, whole_structs, options)
     }
 
     fn stored_bytes(&self) -> usize {
@@ -2845,15 +2863,17 @@ fn select_early(reader: &mut FeatureReader, o: &VectorTranslateOptions) -> Resul
     Ok(())
 }
 
-/// Has `reader`, narrowed by [`select_early`], keep its fields' columns for a GeoParquet writer (see
-/// [`FeatureSource::store_columns`]): its features have the values of the fields `-where` tests only.
+/// Has `reader`, narrowed by [`select_early`], keep the columns `translator` writes for a GeoParquet
+/// writer (see [`FeatureSource::store_columns`]): its features have the values of the fields `-where`
+/// tests only.
 #[cfg(feature = "parquet")]
-fn store_columns(reader: &mut FeatureReader, o: &VectorTranslateOptions) -> Result<Option<StoredColumns>> {
-    let expression = o.where_clause.as_deref().map(crate::ops::sql::Expression::parse).transpose()?;
+fn store_columns(reader: &mut FeatureReader, translator: &Translator, options: &ConvertOptions) -> Result<Option<StoredColumns>> {
+    let expression = options.translate.where_clause.as_deref().map(crate::ops::sql::Expression::parse).transpose()?;
     let schema = &reader.layer.schema;
     let used: Vec<usize> =
         expression.iter().flat_map(|e| e.fields()).filter_map(|name| crate::ops::sql::field_index(schema, name)).collect();
-    Ok(reader.source.store_columns(&used))
+    // The members of a struct that were selected with `--select` keep the names they were selected by.
+    Ok(reader.source.store_columns(&used, &translator.source_fields(), options.translate.select.is_none(), &options.write.parquet))
 }
 
 /// Whether the writer of a driver needs a [`LayerProfile`] of the features of `layer` (its
@@ -4256,7 +4276,7 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     select_early(&mut reader, &options.translate)?;
     let mut translator = Translator::new(reader.layer(), &options.translate)?;
     #[cfg(feature = "parquet")]
-    let stored = if stores { store_columns(&mut reader, &options.translate)? } else { None };
+    let stored = if stores { store_columns(&mut reader, &translator, options)? } else { None };
     #[cfg(feature = "parquet")]
     let unprofiled = unprofiled && stored.is_some();
     let profile = if !unprofiled && profile_first(driver, translator.schema(), &options.write) {
@@ -4282,7 +4302,7 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     let profile = match &stored {
         Some(stored) => {
             let mut p = profile.unwrap_or_else(|| LayerProfile::new(&schema));
-            p.stored = Some(stored.select(translator.source_fields()));
+            p.stored = Some(stored.clone());
             Some(p)
         }
         None => profile,

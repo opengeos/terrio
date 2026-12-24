@@ -164,6 +164,8 @@ tr_clip <- function(x, y, mask = FALSE, all_touched = FALSE, snap = c("out", "in
 #'   unique.
 #' @param overwrite Logical; when `FALSE` (default), refuse to replace an
 #'   existing file at `dst`.
+#' @param copy_metadata Logical; copy the metadata items, band descriptions and
+#'   units of `x` (default). `FALSE` leaves them out, as `gdalwarp -nomd`.
 #' @return A warped `terrio_rast`: in memory, or opened lazily from `dst`.
 #' @export
 #' @examples
@@ -202,12 +204,14 @@ tr_warp <- function(
     tile_size = NULL,
     bigtiff = FALSE,
     options = NULL,
-    overwrite = FALSE) {
+    overwrite = FALSE,
+    copy_metadata = TRUE) {
   target_aligned_pixels <- .scalar_lgl(target_aligned_pixels, "target_aligned_pixels")
   crop_to_cutline <- .scalar_lgl(crop_to_cutline, "crop_to_cutline")
   cutline_all_touched <- .scalar_lgl(cutline_all_touched, "cutline_all_touched")
   bigtiff <- .scalar_lgl(bigtiff, "bigtiff")
   overwrite <- .scalar_lgl(overwrite, "overwrite")
+  copy_metadata <- .scalar_lgl(copy_metadata, "copy_metadata")
   if (inherits(dst_crs, "terrio_rast")) {
     tmpl <- dst_crs
     dst_crs <- tr_crs(tmpl)$wkt
@@ -371,6 +375,7 @@ tr_warp <- function(
       cmp_str,
       ts_int,
       bigtiff,
+      copy_metadata,
       keys,
       vals,
       cut_h,

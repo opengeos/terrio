@@ -386,7 +386,11 @@ pub fn render_cell(
     options.extent_srs = None;
     options.resolution = None;
     options.target_aligned_pixels = false;
-    if masked { super::warp::warp_reader(&mut bounded, &options) } else { super::warp::warp_sources(&mut [&mut bounded], &options) }
+    let mut out =
+        if masked { super::warp::warp_reader(&mut bounded, &options) } else { super::warp::warp_sources(&mut [&mut bounded], &options) }?;
+    // `gdal raster tile` (GDAL 3.13.3) copies the source's items only with `--copy-src-metadata`.
+    super::warp::drop_items(&mut out);
+    Ok(out)
 }
 
 fn invalid(message: &str) -> Error {

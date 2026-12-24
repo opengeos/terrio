@@ -690,6 +690,30 @@ test_that("tr_warp with dst streams path-backed rasters identically to in-memory
   expect_identical(dim(vrt2), dim(mem))
 })
 
+test_that("tr_warp and tr_clip keep metadata items, and copy_metadata = FALSE leaves them out", {
+  skip_if_not_installed("jsonlite")
+  f <- tempfile(fileext = ".tif")
+  aux <- paste0(f, ".aux.xml")
+  on.exit(unlink(c(f, aux)), add = TRUE)
+  tr_write_raster(
+    tr_raster(matrix(runif(100), 10, 10), ext = c(xmin = 0, ymin = 0, xmax = 10, ymax = 10), crs = "EPSG:4326"), f
+  )
+  writeLines("<PAMDataset><Metadata><MDI key=\"SENSOR\">ETM</MDI></Metadata></PAMDataset>", aux)
+  sensor <- function(x) {
+    items <- tr_info(x)$metadata
+    if (length(items)) items[items[, 1L] == "SENSOR", 2L] else character()
+  }
+  r <- tr_raster(f)
+  expect_identical(sensor(r), "ETM")
+  expect_identical(sensor(tr_warp(r, "EPSG:3857")), "ETM")
+  expect_length(sensor(tr_warp(r, "EPSG:3857", copy_metadata = FALSE)), 0L)
+  expect_error(tr_warp(r, copy_metadata = NA), "copy_metadata")
+  expect_identical(sensor(tr_clip(r, c(xmin = 2, ymin = 2, xmax = 8, ymax = 8))), "ETM")
+  poly <- tr_vector("POLYGON ((2 2, 8 2, 5 8, 2 2))", crs = "EPSG:4326")
+  expect_identical(sensor(tr_clip(r, poly)), "ETM")
+  expect_identical(sensor(tr_clip(r, poly, mask = TRUE)), "ETM")
+})
+
 test_that("tr_warp validates options early and exposes kernel_version, grid_invariant, alpha, and cutline guards", {
   r <- warp_src()
   # Cutline flags without cutline error loudly.
