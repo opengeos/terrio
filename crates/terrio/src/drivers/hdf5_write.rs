@@ -314,7 +314,7 @@ fn attribute_info(n: usize) -> Vec<u8> {
 
 /// Whether an attribute's message fits in its object header, whose message size field is 16
 /// bits. Larger attributes need dense attribute storage, which this writer does not write.
-pub(crate) fn attribute_fits(a: &Attr) -> bool {
+fn attribute_fits(a: &Attr) -> bool {
     // As `attribute` writes the values: padded bytes, one 16-byte heap reference per dimension, or
     // a dataset address and dimension index per reference.
     let data = match &a.values {
@@ -325,6 +325,12 @@ pub(crate) fn attribute_fits(a: &Attr) -> bool {
     // A version 3 attribute message: a 9-byte header, then the NUL-terminated name, the datatype,
     // the dataspace and the values.
     9 + a.name.len() + 1 + datatype(&a.dtype).len() + dataspace(a.shape.as_deref()).len() + data <= usize::from(u16::MAX)
+}
+
+/// The first attribute of a file that does not fit ([`attribute_fits`]).
+pub(crate) fn oversized_attribute(f: &File) -> Option<&Attr> {
+    let groups = f.group_attrs.iter().flat_map(|(_, a)| a);
+    f.attrs.iter().chain(groups).chain(f.datasets.iter().flat_map(|d| &d.attrs)).find(|a| !attribute_fits(a))
 }
 
 /// Whether a datatype message, such as a named compound type's, fits in an object header.

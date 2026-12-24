@@ -319,3 +319,16 @@ def test_a_template_collection_with_a_point_widens_only_bbox_and_cannot_mask(src
     assert out.transform[0] == 500050.0 and out.transform[3] == 4439930.0
     with pytest.raises(Exception, match="cutline"):
         terrio.clip_raster(src, like=gj)
+
+
+def test_warp_and_clip_keep_metadata_items_unless_told_not_to(src, tmp_path):
+    path = str(tmp_path / "items.tif")
+    src.write(path, metadata={"SENSOR": "ETM"})
+
+    def sensor(r):
+        return dict(r.metadata).get("SENSOR")
+
+    assert sensor(terrio.warp(path, t_srs="EPSG:4326")) == "ETM"
+    assert sensor(terrio.warp(path, t_srs="EPSG:4326", copy_metadata=False)) is None
+    assert sensor(terrio.clip_raster(path, bbox=[500055, 4439720, 500255, 4439900])) == "ETM"
+    assert sensor(terrio.clip_raster(path, geometry=TRIANGLE_UTM)) == "ETM"

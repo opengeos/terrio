@@ -79,6 +79,10 @@ pub struct Args {
     /// Create an output alpha band to identify nodata (unset/transparent) pixels, as `gdalwarp -dstalpha`.
     #[arg(long)]
     dstalpha: bool,
+    /// Do not copy the sources' metadata items, band descriptions and units, as `gdalwarp -nomd`.
+    /// By default they are copied, with `*` for an item the sources disagree on.
+    #[arg(long)]
+    nomd: bool,
     /// The output data type (Byte, Int16, UInt16, Int32, UInt32, Float32, Float64...).
     #[arg(long)]
     ot: Option<String>,
@@ -169,6 +173,7 @@ pub fn run(a: Args) -> terrio::Result<()> {
         output_type: a.ot.as_deref().map(parse_data_type).transpose()?,
         cutline: a.cutline.as_deref().map(|p| super::quiet(|| Cutline::open(p))).transpose()?,
         crop_to_cutline: a.crop_to_cutline,
+        copy_metadata: !a.nomd,
         // As gdalwarp: exact transformations with an RPC DEM.
         error_threshold: a.et.unwrap_or(if has_dem { 0.0 } else { 0.125 }),
         // The first input's GCPs are read by `warp_to_path`. As gdalwarp: `-order` sets the

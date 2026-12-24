@@ -690,6 +690,30 @@ test_that("tr_warp with dst streams path-backed rasters identically to in-memory
   expect_identical(dim(vrt2), dim(mem))
 })
 
+test_that("tr_warp and tr_clip keep metadata items, and copy_metadata = FALSE leaves them out", {
+  skip_if_not_installed("jsonlite")
+  f <- tempfile(fileext = ".tif")
+  aux <- paste0(f, ".aux.xml")
+  on.exit(unlink(c(f, aux)), add = TRUE)
+  tr_write_raster(
+    tr_raster(matrix(runif(100), 10, 10), ext = c(xmin = 0, ymin = 0, xmax = 10, ymax = 10), crs = "EPSG:4326"), f
+  )
+  writeLines("<PAMDataset><Metadata><MDI key=\"SENSOR\">ETM</MDI></Metadata></PAMDataset>", aux)
+  sensor <- function(x) {
+    items <- tr_info(x)$metadata
+    if (length(items)) items[items[, 1L] == "SENSOR", 2L] else character()
+  }
+  r <- tr_raster(f)
+  expect_identical(sensor(r), "ETM")
+  expect_identical(sensor(tr_warp(r, "EPSG:3857")), "ETM")
+  expect_length(sensor(tr_warp(r, "EPSG:3857", copy_metadata = FALSE)), 0L)
+  expect_error(tr_warp(r, copy_metadata = NA), "copy_metadata")
+  expect_identical(sensor(tr_clip(r, c(xmin = 2, ymin = 2, xmax = 8, ymax = 8))), "ETM")
+  poly <- tr_vector("POLYGON ((2 2, 8 2, 5 8, 2 2))", crs = "EPSG:4326")
+  expect_identical(sensor(tr_clip(r, poly)), "ETM")
+  expect_identical(sensor(tr_clip(r, poly, mask = TRUE)), "ETM")
+})
+
 test_that("tr_warp validates options early and exposes kernel_version, grid_invariant, alpha, and cutline guards", {
   r <- warp_src()
   # Cutline flags without cutline error loudly.
@@ -774,6 +798,144 @@ test_that("logical flags reject non-boolean values and dependent options error w
   expect_error(tr_rasterize(poly, burn = 1, size = c(width = 4L, height = 4L), target_aligned_pixels = TRUE), "requires `res`")
 })
 
+test_that("remaining R functions reject non-boolean logical flags", {
+  r <- tr_raster(
+    matrix(seq_len(16), 4, 4, byrow = TRUE),
+    ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4),
+    crs = "EPSG:4326"
+  )
+  poly <- tr_vector("POLYGON ((1 1, 3 1, 3 3, 1 3, 1 1))", crs = "EPSG:4326")
+  tf <- tempfile(fileext = ".tif")
+  fgb <- tempfile(fileext = ".fgb")
+  on.exit(unlink(c(tf, fgb)), add = TRUE)
+  tr_write(r, tf)
+  tr_write(poly, fgb)
+  raw_tif <- tr_to_bytes(r, "a.tif")
+
+  for (bad in list(NULL, 1, 0, NA, c(TRUE, FALSE), "TRUE")) {
+    expect_error(tr_raster(tf, lazy = bad), "`lazy` must be `TRUE` or `FALSE`")
+    expect_error(tr_raster(r, lazy = bad), "`lazy` must be `TRUE` or `FALSE`")
+    expect_error(tr_open_bytes(raw_tif, "a.tif", lazy = bad), "`lazy` must be `TRUE` or `FALSE`")
+    expect_error(tr_read(r, unscale = bad), "`unscale` must be `TRUE` or `FALSE`")
+    expect_error(as.data.frame(r, unscale = bad), "`unscale` must be `TRUE` or `FALSE`")
+    expect_error(as.data.frame(r, optional = bad), "`optional` must be `TRUE` or `FALSE`")
+    expect_error(as.data.frame(poly, optional = bad), "`optional` must be `TRUE` or `FALSE`")
+    expect_error(r[1, 1, drop = bad], "`drop` must be `TRUE` or `FALSE`")
+    expect_error(poly[1, drop = bad], "`drop` must be `TRUE` or `FALSE`")
+    expect_error(tr_read_window(r, 1, 1, 2, 2, unscale = bad), "`unscale` must be `TRUE` or `FALSE`")
+    expect_error(tr_info(r, stats = bad), "`stats` must be `TRUE` or `FALSE`")
+    expect_error(tr_info(poly, stats = bad), "`stats` must be `TRUE` or `FALSE`")
+    expect_error(tr_write(r, tempfile(fileext = ".tif"), cog = bad), "`cog` must be `TRUE` or `FALSE`")
+    expect_error(tr_write(r, tf, overwrite = bad), "`overwrite` must be `TRUE` or `FALSE`")
+    expect_error(tr_write(poly, tempfile(fileext = ".gpkg"), all_layers = bad), "`all_layers` must be `TRUE` or `FALSE`")
+    expect_error(tr_write(poly, fgb, overwrite = bad), "`overwrite` must be `TRUE` or `FALSE`")
+    expect_error(tr_to_bytes(r, "a.tif", cog = bad), "`cog` must be `TRUE` or `FALSE`")
+    expect_error(tr_to_bytes(poly, "a.gpkg", all_layers = bad), "`all_layers` must be `TRUE` or `FALSE`")
+    expect_error(tr_validate_cog(raw_tif, strict = bad), "`strict` must be `TRUE` or `FALSE`")
+    expect_error(tr_drivers(available = bad), "`available` must be `TRUE` or `FALSE`")
+    expect_error(tr_sample(r, cbind(1, 1), unscale = bad), "`unscale` must be `TRUE` or `FALSE`")
+    expect_error(tr_sample(r, cbind(1, 1), bind = bad), "`bind` must be `TRUE` or `FALSE`")
+    expect_error(tr_interpolate_na(r, nan_missing = bad), "`nan_missing` must be `TRUE` or `FALSE`")
+    expect_error(tr_warp(r, overwrite = bad), "`overwrite` must be `TRUE` or `FALSE`")
+    expect_error(tr_dem(r, "slope", overwrite = bad), "`overwrite` must be `TRUE` or `FALSE`")
+  }
+  zdir <- tempfile(fileext = ".zarr")
+  on.exit(unlink(zdir, recursive = TRUE), add = TRUE)
+  tr_write(r, zdir)
+  md <- tr_multidim(zdir)
+  arr <- md[[tr_arrays(md)[1L]]]
+  expect_error(aperm(arr, resize = NULL), "`resize` must be `TRUE` or `FALSE`")
+  expect_error(tr_read(arr, unscale = 1), "`unscale` must be `TRUE` or `FALSE`")
+})
+
+test_that("tr_zonal_stats and tr_sample refuse multi-layer inputs unless layer is specified", {
+  r <- tr_raster(
+    matrix(seq_len(16), 4, 4, byrow = TRUE),
+    ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4),
+    crs = "EPSG:4326"
+  )
+  kml <- tempfile(fileext = ".kml")
+  on.exit(unlink(kml), add = TRUE)
+  writeLines(c(
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<kml xmlns="http://www.opengis.net/kml/2.2"><Document>',
+    '  <Folder><name>a</name><Placemark><name>pa</name><Polygon><outerBoundaryIs><LinearRing><coordinates>0,0 2,0 2,2 0,2 0,0</coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark></Folder>',
+    '  <Folder><name>b</name><Placemark><name>pb</name><Polygon><outerBoundaryIs><LinearRing><coordinates>2,2 4,2 4,4 2,4 2,2</coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark></Folder>',
+    '</Document></kml>'
+  ), kml)
+
+  expect_error(tr_zonal_stats(kml, r, stats = "mean"), "2 layers")
+  expect_error(tr_sample(r, kml), "2 layers")
+
+  v_all <- tr_vector(kml)
+  expect_error(tr_zonal_stats(v_all, r, stats = "mean"), "2 layers")
+  expect_error(tr_zonal_stats(tr_vector(v_all, layer = " "), r, stats = "mean"), "2 layers")
+  expect_error(tr_sample(r, v_all), "2 layers")
+  expect_error(tr_sample(r, tr_vector(v_all, layer = " ")), "2 layers")
+
+  v_reset <- tr_vector(tr_vector(v_all, layer = "b"), layer = " ")
+  expect_error(tr_zonal_stats(v_reset, r, stats = "mean"), "2 layers")
+  expect_error(tr_sample(r, v_reset), "2 layers")
+
+  v_filtered_reset <- tr_vector(tr_vector(kml, layer = "b"), layer = " ")
+  expect_error(tr_zonal_stats(v_filtered_reset, r, stats = "mean"), "2 layers")
+  expect_error(tr_sample(r, v_filtered_reset), "2 layers")
+
+  kml_gone <- tempfile(fileext = ".kml")
+  file.copy(kml, kml_gone)
+  v_gone <- tr_vector(kml_gone, layer = "b")
+  unlink(kml_gone)
+  expect_error(tr_vector(v_gone, layer = " "), "Can't reopen")
+
+  rds_reset <- tempfile(fileext = ".rds")
+  rds_filtered <- tempfile(fileext = ".rds")
+  on.exit(unlink(c(rds_reset, rds_filtered)), add = TRUE)
+  saveRDS(v_filtered_reset, rds_reset)
+  v_reset_rds <- readRDS(rds_reset)
+  expect_error(tr_zonal_stats(v_reset_rds, r, stats = "mean"), "2 layers")
+  saveRDS(tr_vector(kml, layer = "b"), rds_filtered)
+  expect_identical(tr_zonal_stats(readRDS(rds_filtered), r, stats = "mean")$Name, "pb")
+
+  if (requireNamespace("sf", quietly = TRUE)) {
+    gpkg_ws <- tempfile(fileext = ".gpkg")
+    on.exit(unlink(gpkg_ws), add = TRUE)
+    p1 <- sf::st_sf(
+      Name = "p_ws",
+      geometry = sf::st_sfc(sf::st_polygon(list(rbind(c(0, 0), c(2, 0), c(2, 2), c(0, 2), c(0, 0)))), crs = 4326)
+    )
+    p2 <- sf::st_sf(
+      Name = "pb",
+      geometry = sf::st_sfc(sf::st_polygon(list(rbind(c(2, 2), c(4, 2), c(4, 4), c(2, 4), c(2, 2)))), crs = 4326)
+    )
+    sf::st_write(p1, gpkg_ws, layer = " ", quiet = TRUE)
+    sf::st_write(p2, gpkg_ws, layer = "b", append = TRUE, quiet = TRUE)
+    v_ws <- tr_vector(tr_vector(gpkg_ws, layer = "b"), layer = " ")
+    expect_identical(tr_zonal_stats(v_ws, r, stats = "mean")$Name, "p_ws")
+  }
+
+  zs_b <- tr_zonal_stats(kml, r, stats = "mean", layer = "b")
+  expect_identical(zs_b$Name, "pb")
+  expect_identical(tr_zonal_stats(kml, r, stats = "mean", layer = " B ")$Name, "pb")
+  zs_pre <- tr_zonal_stats(tr_vector(kml, layer = "b"), r, stats = "mean")
+  expect_identical(zs_pre$Name, "pb")
+  zs_switched <- tr_zonal_stats(tr_vector(v_all, layer = "b"), r, stats = "mean")
+  expect_identical(zs_switched$Name, "pb")
+
+  sp_b <- tr_sample(r, kml, bind = TRUE, layer = "b")
+  expect_identical(sp_b$Name, "pb")
+  expect_identical(tr_sample(r, kml, bind = TRUE, layer = " B ")$Name, "pb")
+  sp_pre <- tr_sample(r, tr_vector(kml, layer = "b"), bind = TRUE)
+  expect_identical(sp_pre$Name, "pb")
+  sp_switched <- tr_sample(r, tr_vector(v_all, layer = "b"), bind = TRUE)
+  expect_identical(sp_switched$Name, "pb")
+
+  for (bad_lyr in list(c("a", "b"), "", " ", NA_character_, 1)) {
+    expect_error(tr_zonal_stats(kml, r, layer = bad_lyr), "`layer` must be")
+    expect_error(tr_sample(r, kml, layer = bad_lyr), "`layer` must be")
+  }
+  expect_error(tr_sample(r, cbind(0.5, 0.5), layer = "a"), "vector dataset")
+})
+
 test_that("tr_rasterize refuses multi-layer inputs unless layer is specified", {
   kml <- tempfile(fileext = ".kml")
   on.exit(unlink(kml), add = TRUE)
@@ -799,6 +961,14 @@ test_that("tr_rasterize refuses multi-layer inputs unless layer is specified", {
   expect_identical(tr_list_layers(v_switched), c("a", "b"))
   r_switched <- tr_rasterize(v_switched, burn = 5, res = 1, ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4))
   expect_equal(max(tr_read(r_switched), na.rm = TRUE), 5)
+  expect_error(
+    tr_rasterize(tr_vector(v_switched, layer = " "), burn = 1, res = 1, ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4)),
+    "2 layers"
+  )
+  expect_error(
+    tr_rasterize(tr_vector(tr_vector(kml, layer = "b"), layer = " "), burn = 1, res = 1, ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4)),
+    "2 layers"
+  )
 
   r_both <- tr_rasterize(kml, burn = 4, res = 1, ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4), layer = c("a", "b"))
   expect_equal(sum(tr_read(r_both) == 4, na.rm = TRUE), 8L)

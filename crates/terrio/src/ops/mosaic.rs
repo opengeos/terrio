@@ -323,7 +323,9 @@ pub fn mosaic(sources: &[MosaicSource], o: &MosaicOptions) -> Result<RasterDatas
             ..Default::default()
         };
         let refs: Vec<&RasterDataset> = sources.iter().map(|s| s.ds).collect();
-        return warp(&refs, &wo);
+        let mut out = warp(&refs, &wo)?;
+        super::warp::drop_items(&mut out);
+        return Ok(out);
     }
     let vrt = build_vrt(sources, o, None)?;
     // Read from the datasets already in memory rather than reopening the files.

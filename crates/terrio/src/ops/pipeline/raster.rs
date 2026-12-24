@@ -318,6 +318,7 @@ fn view_inner(source: LazyRaster, bands: Vec<usize>, crop: Option<Window>, refer
             metadata
         })
         .collect();
+    header.raster.metadata = crate::ops::translate::select_band_items(&original.raster.metadata, &bands);
     header.band_nodata = bands.iter().map(|b| source.band_nodata(*b)).collect();
     header.has_nodata = header.band_nodata.first().copied().flatten().is_some();
     header.raster.nodata = header.band_nodata.first().copied().flatten().unwrap_or(-9999.);

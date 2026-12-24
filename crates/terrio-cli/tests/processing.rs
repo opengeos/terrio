@@ -635,12 +635,29 @@ fn set_geom_type_writes_the_requested_declaration_to_a_geopackage() {
     ok(&["set-geom-type", "polygons.geojson", "out.geojson", "--layer-only", "--geometry-type", "POINT"], d);
 }
 
+/// `--overwrite` of a GeoParquet file writes what a new file would hold, also over a damaged one.
+#[test]
+fn overwriting_a_file_of_one_layer_writes_a_new_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    std::fs::write(d.join("a.geojson"), r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"v":[1.5,2]},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#).unwrap();
+    for command in ["convert", "swap-xy"] {
+        ok(&[command, "a.geojson", "new.parquet"], d);
+        std::fs::write(d.join("old.parquet"), "damaged").unwrap();
+        // Over the damaged file, then over the one just written.
+        for run in 1..=2 {
+            ok(&[command, "a.geojson", "old.parquet", "--overwrite"], d);
+            assert!(std::fs::read(d.join("old.parquet")).unwrap() == std::fs::read(d.join("new.parquet")).unwrap(), "{command}, run {run}");
+        }
+    }
+}
+
 #[test]
 fn standalone_simplify_propagates_errors_on_streamed_and_whole_layer_paths() {
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path();
     std::fs::write(d.join("singleton.geojson"), r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"LineString","coordinates":[[1,2]]}}]}"#).unwrap();
-    for extra in [None, Some("--overwrite")] {
+    for extra in [None, Some("--overwrite"), Some("--append")] {
         let mut args = vec!["simplify", "singleton.geojson", "simplified.geojson", "--tolerance", "1"];
         args.extend(extra);
         let output = run(&args, d);
@@ -1077,7 +1094,7 @@ fn streamed_singlepart_and_vertices_match_whole_layer_across_chunks() {
         for ext in ["gpkg", "geojson"] {
             let chunked = d.join(format!("{cmd}_chunk1.{ext}"));
             let whole_ext = d.join(format!("{cmd}_whole_cmp.{ext}"));
-            ok(&[cmd, "in.gpkg", whole_ext.file_name().unwrap().to_str().unwrap(), "--overwrite"], d);
+            ok(&[cmd, "in.gpkg", whole_ext.file_name().unwrap().to_str().unwrap(), "--append"], d);
             let opts = terrio::stream::ConvertOptions {
                 chunk_size: 1,
                 translate: terrio::ops::vector_filter::VectorTranslateOptions {

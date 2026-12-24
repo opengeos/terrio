@@ -1,6 +1,47 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
 # SPDX-License-Identifier: MIT
 
+.validate_arrow_export_args <- function(
+    x,
+    geometry_encoding = c("wkb", "geoarrow"),
+    coordinates = c("separated", "interleaved"),
+    geometry_column = "geometry",
+    fid_column = NULL) {
+  if (!inherits(x, "terrio_vect")) {
+    stop("`x` must be a `terrio_vect`.", call. = FALSE)
+  }
+  geometry_encoding <- match.arg(geometry_encoding)
+  coordinates <- match.arg(coordinates)
+  if (!is.character(geometry_column) || length(geometry_column) != 1L || is.na(geometry_column) || !nzchar(geometry_column)) {
+    stop("`geometry_column` must be a single non-empty character string.", call. = FALSE)
+  }
+  gcol <- geometry_column
+  if (is.null(fid_column)) {
+    fcol <- ""
+  } else {
+    if (!is.character(fid_column) || length(fid_column) != 1L || is.na(fid_column) || !nzchar(fid_column)) {
+      stop("`fid_column` must be `NULL` or a single non-empty character string.", call. = FALSE)
+    }
+    if (identical(fid_column, gcol)) {
+      stop("`fid_column` and `geometry_column` must have distinct names.", call. = FALSE)
+    }
+    fcol <- fid_column
+  }
+  attr_nms <- names(x)
+  if (gcol %in% attr_nms) {
+    stop(sprintf("`geometry_column` ('%s') collides with an existing attribute column.", gcol), call. = FALSE)
+  }
+  if (nzchar(fcol) && fcol %in% attr_nms) {
+    stop(sprintf("`fid_column` ('%s') collides with an existing attribute column.", fcol), call. = FALSE)
+  }
+  list(
+    geometry_encoding = geometry_encoding,
+    coordinates = coordinates,
+    geometry_column = gcol,
+    fid_column = fcol
+  )
+}
+
 #' Columnar GeoArrow C Data Stream and IPC Interoperability
 #'
 #' Exports the active layer of a `terrio_vect` as an Apache Arrow C Data Stream
@@ -45,43 +86,21 @@ tr_to_arrow <- function(
     geometry_column = "geometry",
     fid_column = NULL,
     format = c("stream", "ipc")) {
-  if (!inherits(x, "terrio_vect")) {
-    stop("`x` must be a `terrio_vect`.", call. = FALSE)
-  }
-  geometry_encoding <- match.arg(geometry_encoding)
-  coordinates <- match.arg(coordinates)
+  args <- .validate_arrow_export_args(x, geometry_encoding, coordinates, geometry_column, fid_column)
   format <- match.arg(format)
-  if (!is.character(geometry_column) || length(geometry_column) != 1L || is.na(geometry_column) || !nzchar(geometry_column)) {
-    stop("`geometry_column` must be a single non-empty character string.", call. = FALSE)
-  }
-  gcol <- geometry_column
-  if (is.null(fid_column)) {
-    fcol <- ""
-  } else {
-    if (!is.character(fid_column) || length(fid_column) != 1L || is.na(fid_column) || !nzchar(fid_column)) {
-      stop("`fid_column` must be `NULL` or a single non-empty character string.", call. = FALSE)
-    }
-    if (identical(fid_column, gcol)) {
-      stop("`fid_column` and `geometry_column` must have distinct names.", call. = FALSE)
-    }
-    fcol <- fid_column
-  }
-  attr_nms <- names(x)
-  if (gcol %in% attr_nms) {
-    stop(sprintf("`geometry_column` ('%s') collides with an existing attribute column.", gcol), call. = FALSE)
-  }
-  if (nzchar(fcol) && fcol %in% attr_nms) {
-    stop(sprintf("`fid_column` ('%s') collides with an existing attribute column.", fcol), call. = FALSE)
-  }
 
   if (identical(format, "ipc")) {
-    return(tr_vect_to_arrow_ipc_impl(.vect_handle(x), geometry_encoding, coordinates, gcol, fcol))
+    return(tr_vect_to_arrow_ipc_impl(
+      .vect_handle(x), args$geometry_encoding, args$coordinates, args$geometry_column, args$fid_column
+    ))
   }
   if (!requireNamespace("nanoarrow", quietly = TRUE)) {
     stop("Package 'nanoarrow' is required for `format = \"stream\"`; use `format = \"ipc\"` or install 'nanoarrow'.", call. = FALSE)
   }
   stream <- nanoarrow::nanoarrow_allocate_array_stream()
-  tr_vect_to_arrow_stream_impl(.vect_handle(x), stream, geometry_encoding, coordinates, gcol, fcol)
+  tr_vect_to_arrow_stream_impl(
+    .vect_handle(x), stream, args$geometry_encoding, args$coordinates, args$geometry_column, args$fid_column
+  )
   stream
 }
 
@@ -155,13 +174,26 @@ as_nanoarrow_array_stream.terrio_vect <- function(x, ..., schema = NULL, format 
 }
 
 #' @exportS3Method nanoarrow::infer_nanoarrow_schema
-infer_nanoarrow_schema.terrio_vect <- function(x, ..., format = "stream") {
+infer_nanoarrow_schema.terrio_vect <- function(
+    x,
+    geometry_encoding = c("wkb", "geoarrow"),
+    coordinates = c("separated", "interleaved"),
+    geometry_column = "geometry",
+    fid_column = NULL,
+    ...,
+    format = "stream") {
+  if (...length() > 0L) {
+    stop("Unused arguments in `infer_nanoarrow_schema()`.", call. = FALSE)
+  }
   if (!identical(format, "stream")) {
     stop("`infer_nanoarrow_schema()` only supports `format = \"stream\"`.", call. = FALSE)
   }
-  stream <- tr_to_arrow(x, ..., format = "stream")
-  on.exit(try(stream$release(), silent = TRUE), add = TRUE)
-  stream$get_schema()
+  args <- .validate_arrow_export_args(x, geometry_encoding, coordinates, geometry_column, fid_column)
+  schema <- nanoarrow::nanoarrow_allocate_schema()
+  tr_vect_arrow_schema_impl(
+    .vect_handle(x), schema, args$geometry_encoding, args$coordinates, args$geometry_column, args$fid_column
+  )
+  schema
 }
 
 #' @export

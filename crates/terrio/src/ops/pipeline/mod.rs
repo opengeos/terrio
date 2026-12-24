@@ -1189,6 +1189,14 @@ mod tests {
         }
     }
     #[test]
+    fn selected_bands_keep_their_numbered_items() {
+        let grid = crate::ops::Grid { width: 2, height: 2, geo_transform: [0., 1., 0., 2., 0., -1.] };
+        let mut ds = crate::ops::build_raster_data(grid, crate::raster::RasterData::U8(vec![1; 8]), 2, None, &Default::default()).unwrap();
+        ds.raster.metadata = vec![("BAND_1#time".into(), "10".into()), ("BAND_2#time".into(), "20".into())];
+        let second = raster::view(LazyRaster::from(ds), vec![2], None).unwrap();
+        assert_eq!(second.metadata(), [("BAND_1#time".to_string(), "20".to_string())]);
+    }
+    #[test]
     fn resize_interpolates_raw_pixels_under_a_dataset_mask() {
         let dir = tempfile::tempdir().unwrap();
         let grid = crate::ops::Grid { width: 4, height: 4, geo_transform: [0., 1., 0., 4., 0., -1.] };

@@ -65,7 +65,8 @@ tr_max_threads <- function() {
 #' head(tr_drivers("raster"))
 tr_drivers <- function(kind = c("all", "raster", "vector"), available = TRUE) {
   kind <- match.arg(kind)
-  lst <- tr_drivers_impl(isTRUE(available))
+  available <- .scalar_lgl(available, "available")
+  lst <- tr_drivers_impl(available)
   df <- as.data.frame(lst, stringsAsFactors = FALSE)
   if (kind != "all") {
     df <- df[df$kind == kind, , drop = FALSE]

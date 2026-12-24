@@ -84,6 +84,10 @@ It needs only NumPy and [affine](https://github.com/rasterio/affine) (installed 
   the innermost `Env` mentioning either name wins over outer environments and process
   variables. Within one scope, the `TERRIO_` name has priority. `None` or a blank scoped value
   unsets the logical option, including values supplied through its other alias.
+- **Worker processes.** A dataset opened for reading can be pickled, which rasterio's cannot: it is
+  sent to another process, such as a worker of a PyTorch `DataLoader`, as its path and open
+  options, and opened again there, with the `Env` of that process. A `WarpedVRT`, a dataset in
+  memory, one being written and a closed dataset are refused.
 - **Writing.** Writers (`w`, `w+`, `r+`) hold their pixels in memory and write the file when
   closed: incremental and windowed writes work in any order. Rasters larger than
   `TERRIO_RIO_IN_MEMORY_LIMIT` bytes (512 MB by default) keep their pixels in a temporary file

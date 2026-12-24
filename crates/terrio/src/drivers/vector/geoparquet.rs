@@ -878,23 +878,83 @@ impl ParquetStream {
         Ok(true)
     }
 
-    /// Keeps the fields' columns as the file stores them, for a GeoParquet writer to write them so.
-    /// The features read from now on have the values of the fields `used` only (indices into the
-    /// layer's fields), the others null. `None`, changing nothing, when Parquet cannot store one of
-    /// the columns or a feature was read.
-    pub(crate) fn store_columns(&mut self, used: &[usize]) -> Option<StoredColumns> {
+    /// Keeps the columns of the fields `written` (indices into the layer's fields, with the names
+    /// they are written under) as the file stores them, for a GeoParquet writer with `options` to
+    /// write them so. With `whole_structs`, for a layer whose fields are all written, a struct is one
+    /// column, as GDAL 3.13.3 writes it; otherwise each member is a column. The features read from
+    /// now on have the values of the fields `used` only, the others null. `None`, changing nothing,
+    /// when Parquet cannot store one of the columns or a feature was read.
+    pub(crate) fn store_columns(
+        &mut self,
+        used: &[usize],
+        written: &[(usize, String)],
+        whole_structs: bool,
+        options: &ParquetOptions,
+    ) -> Option<StoredColumns> {
         if self.fid != 0 {
             return None;
         }
-        let fields = self.columns.iter().map(|c| {
-            let mut field = self.file_schema.fields().get(c.path[0])?;
-            for &member in &c.path[1..] {
-                let DataType::Struct(members) = field.data_type() else { return None };
-                field = members.get(member)?;
+        let covering = options.covering_name();
+        // Two columns of one name make a file that readers cannot use: avoid reserved geometry and
+        // covering names, empty names, duplicate roots in the source schema, and any root name that
+        // collides with another output column (such as a flattened member of a split struct).
+        let taken = |name: &str| {
+            name.is_empty()
+                || name == options.geometry_name
+                || Some(name) == covering.as_deref()
+                || self.file_schema.fields().iter().filter(|f| f.name() == name).count() > 1
+        };
+        fn struct_leaves(dt: &DataType) -> usize {
+            match dt {
+                DataType::Struct(fields) => fields.iter().map(|f| struct_leaves(f.data_type())).sum(),
+                _ => 1,
             }
-            Some(field.clone())
-        });
-        let stored = StoredColumns::new(fields.collect::<Option<_>>()?)?;
+        }
+        let path = |field: &(usize, String)| &self.columns[field.0].path;
+        let chunks: Vec<&[(usize, String)]> = written.chunk_by(|a, b| whole_structs && path(a)[0] == path(b)[0]).collect();
+        let roots: Vec<&Field> =
+            chunks.iter().map(|c| self.file_schema.fields().get(path(&c[0])[0]).map(AsRef::as_ref)).collect::<Option<_>>()?;
+        let mut whole: Vec<bool> = chunks
+            .iter()
+            .zip(&roots)
+            .map(|(c, r)| whole_structs && path(&c[0]).len() > 1 && c.len() == struct_leaves(r.data_type()) && !taken(r.name()))
+            .collect();
+        // If a struct falls back to flattened members (or another column emits its root name), any
+        // struct whose root name collides with those emitted names also stays split into members.
+        loop {
+            let mut changed = false;
+            for i in 0..chunks.len() {
+                if !whole[i] {
+                    continue;
+                }
+                let name = roots[i].name();
+                let collides = (0..chunks.len())
+                    .any(|j| j != i && if whole[j] { roots[j].name() == name } else { chunks[j].iter().any(|(_, n)| n == name) });
+                if collides {
+                    whole[i] = false;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut stored = Vec::new();
+        for ((fields, root), keep_whole) in chunks.into_iter().zip(roots).zip(whole) {
+            if keep_whole {
+                stored.push((path(&fields[0])[..1].to_vec(), root.clone().with_nullable(true)));
+                continue;
+            }
+            for spec in fields {
+                let mut field = root;
+                for &member in &path(spec)[1..] {
+                    let DataType::Struct(members) = field.data_type() else { return None };
+                    field = members.get(member)?.as_ref();
+                }
+                stored.push((path(spec).clone(), field.clone().with_name(&spec.1).with_nullable(true)));
+            }
+        }
+        let stored = StoredColumns::new(stored)?;
         self.stored = Some((stored.clone(), (0..self.columns.len()).map(|i| used.contains(&i)).collect()));
         Some(stored)
     }
@@ -1008,15 +1068,12 @@ impl ParquetStream {
         // the position in the batch of a top-level column of the file
         let at = |root: usize| self.roots.as_ref().map_or(root, |r| r.binary_search(&root).unwrap_or_default());
         let geoms = self.geom_index.map(|i| batch.column(at(i)).clone());
-        let arrays: Vec<NestedArray> = self
-            .columns
-            .iter()
-            .map(|c| {
-                let mut path = c.path.clone();
-                path[0] = at(path[0]);
-                nested(&batch, &path)
-            })
-            .collect();
+        let array = |path: &[usize]| {
+            let mut path = path.to_vec();
+            path[0] = at(path[0]);
+            nested(&batch, &path)
+        };
+        let arrays: Vec<NestedArray> = self.columns.iter().map(|c| array(&c.path)).collect();
         let (columns, encoding, fids, first) = (&self.columns, self.encoding.as_str(), &self.fids, self.fid);
         let rect = self.geometry_rect.filter(|_| self.geom_index.is_some());
         let drop_geometry = self.drop_geometry;
@@ -1060,7 +1117,8 @@ impl ParquetStream {
             Some(Feature { fid: id, geometry, attributes })
         });
         if let Some((stored, _)) = &self.stored {
-            self.stored_bytes = stored.push(&features, &arrays)?;
+            let kept: Vec<NestedArray> = stored.paths().map(array).collect();
+            self.stored_bytes = stored.push(&features, &kept)?;
         }
         self.fid += batch.num_rows() as u64;
         Ok(Some(features.into_iter().flatten().collect()))
@@ -2021,7 +2079,7 @@ impl ParquetEncoder {
         let bbox_fields: Fields = ["xmin", "ymin", "xmax", "ymax"].iter().map(|n| Field::new(*n, DataType::Float32, false)).collect();
         let stored = profile.stored.clone();
         let mut schema_fields: Vec<Field> = match &stored {
-            Some(stored) => fields.iter().enumerate().map(|(i, f)| stored.field(i, &f.name)).collect(),
+            Some(stored) => stored.fields().cloned().collect(),
             None => fields.iter().zip(&kinds).map(|(f, k)| Field::new(&f.name, k.data_type(), true)).collect(),
         };
         schema_fields.push(Field::new("geometry", DataType::Binary, true));
@@ -2047,7 +2105,10 @@ impl ParquetEncoder {
         self.options = options.clone();
         let covering = options.covering_name();
         // A repeated column name would write a file that readers cannot use (GDAL writes it).
-        let mut names: Vec<&str> = layer.schema.fields().iter().map(|f| f.name.as_str()).collect();
+        let mut names: Vec<&str> = match &self.stored {
+            Some(stored) => stored.fields().map(|f| f.name().as_str()).collect(),
+            None => layer.schema.fields().iter().map(|f| f.name.as_str()).collect(),
+        };
         for (option, name) in [("GEOMETRY_NAME", Some(options.geometry_name.as_str())), ("COVERING_BBOX_NAME", covering.as_deref())] {
             let Some(name) = name else { continue };
             if names.contains(&name) {
@@ -2123,17 +2184,15 @@ impl ParquetEncoder {
             // readers skip the row groups outside a bounding-box filter.
             .set_max_row_group_row_count(Some(self.options.row_group_size))
             .build();
-        // ArrowWriter sets up the file (its `ARROW:schema` metadata included); its row groups
-        // are encoded here, their columns in parallel.
+        // ArrowWriter sets up the file, without the `ARROW:schema` metadata, which
+        // `ParquetFileWriter::close` writes; its row groups are encoded here, their columns in parallel.
         // The columns' order is declared as the Arrow C++ readers (GDAL, pyarrow) know it,
         // or they drop the min/max statistics of the covering columns.
-        let arrow = if self.options.use_parquet_geo_types != ParquetGeoTypes::No {
-            let parquet_schema = parquet_schema_with_geometry(&self.schema, &self.options.geometry_name, self.crs.as_ref())?;
-            let opts = ArrowWriterOptions::new().with_properties(props).with_parquet_schema(parquet_schema);
-            ArrowWriter::try_new_with_options(ColumnOrderWriter::new(out), self.schema.clone(), opts).map_err(|e| perr(&e))?
-        } else {
-            ArrowWriter::try_new(ColumnOrderWriter::new(out), self.schema.clone(), Some(props)).map_err(|e| perr(&e))?
-        };
+        let mut opts = ArrowWriterOptions::new().with_properties(props).with_skip_arrow_metadata(true);
+        if self.options.use_parquet_geo_types != ParquetGeoTypes::No {
+            opts = opts.with_parquet_schema(parquet_schema_with_geometry(&self.schema, &self.options.geometry_name, self.crs.as_ref())?);
+        }
+        let arrow = ArrowWriter::try_new_with_options(ColumnOrderWriter::new(out), self.schema.clone(), opts).map_err(|e| perr(&e))?;
         let (mut writer, factory) = arrow.into_serialized_writer().map_err(|e| perr(&e))?;
         let descr = writer.schema_descr();
         let columns = descr.num_columns();
@@ -2394,12 +2453,21 @@ impl<W: std::io::Write + Send> ParquetFileWriter<W> {
     }
 
     /// Writes the last row group and the footer, with the `geo` metadata (unless
-    /// `USE_PARQUET_GEO_TYPES=ONLY`), and returns the output.
+    /// `USE_PARQUET_GEO_TYPES=ONLY`), and returns the output. As GDAL 3.13.3 does, the Arrow schema of
+    /// the footer holds `geo` too: pyarrow takes the metadata of a table from that schema alone.
     pub(crate) fn close(mut self) -> Result<W> {
         self.flush_group()?;
+        let mut schema = self.schema.as_ref().clone();
         if self.geo_types != ParquetGeoTypes::Only {
             let geo = geo_metadata(&self.encoding, &self.geometry_name, self.covering_name.as_deref(), self.crs.take(), &self.geo);
-            self.writer.append_key_value_metadata(parquet::file::metadata::KeyValue::new("geo".into(), geo.to_string()));
+            let geo = geo.to_string();
+            self.writer.append_key_value_metadata(parquet::file::metadata::KeyValue::new("geo".into(), geo.clone()));
+            schema.metadata.insert("geo", geo);
+        }
+        let mut props = WriterProperties::default();
+        parquet::arrow::add_encoded_arrow_schema_to_metadata(&schema, &mut props);
+        for entry in props.key_value_metadata().into_iter().flatten() {
+            self.writer.append_key_value_metadata(entry.clone());
         }
         self.writer.into_inner().map_err(|e| perr(&e))?.finish().map_err(|e| perr(&e))
     }
@@ -5105,5 +5173,30 @@ mod tests {
         let mp_parsed = parse(mp_buf, "mpolys").unwrap();
         assert_eq!(mp_parsed.features[0].geometry, Some(Geometry::MultiPolygon(vec![])));
         assert_eq!(mp_parsed.features[1].geometry, Some(Geometry::MultiPolygon(vec![tri])));
+    }
+
+    /// The raw footer key-value list carries a single `ARROW:schema` entry whose metadata holds
+    /// the same `geo` value as the footer (or none under `USE_PARQUET_GEO_TYPES=ONLY`).
+    #[test]
+    fn footer_arrow_schema_is_unique_and_carries_geo_metadata() {
+        let mut l = Layer::new("t").with_epsg(3857);
+        l.add_field(FieldDef::new("n", FieldType::Integer));
+        l.push(Feature { fid: 1, geometry: Some(Geometry::point(1.0, 2.0)), attributes: vec![FieldValue::Integer(1)] });
+        for (mode, expect_geo) in [("NO", true), ("YES", true), ("ONLY", false)] {
+            let mut options = ParquetOptions::default();
+            options.set("USE_PARQUET_GEO_TYPES", mode).unwrap();
+            let bytes = to_bytes_with(&l, &options).unwrap();
+            let builder = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes)).unwrap();
+            let file_meta = builder.metadata().file_metadata();
+            let kv = file_meta.key_value_metadata().unwrap();
+            let arrow_schemas: Vec<_> = kv.iter().filter(|k| k.key == "ARROW:schema").cloned().collect();
+            assert_eq!(arrow_schemas.len(), 1, "mode={mode}");
+            let footer_geo: Vec<_> = kv.iter().filter(|k| k.key == "geo").collect();
+            assert_eq!(footer_geo.len(), usize::from(expect_geo), "mode={mode}");
+            let embedded = parquet::arrow::parquet_to_arrow_schema(file_meta.schema_descr(), Some(&arrow_schemas)).unwrap();
+            let schema_geo = embedded.metadata().get("geo").map(String::as_str);
+            let expected = footer_geo.first().and_then(|k| k.value.as_deref());
+            assert_eq!(schema_geo, expected, "mode={mode}");
+        }
     }
 }

@@ -35,7 +35,8 @@ tr_warp(
   tile_size = NULL,
   bigtiff = FALSE,
   options = NULL,
-  overwrite = FALSE
+  overwrite = FALSE,
+  copy_metadata = TRUE
 )
 }
 \arguments{
@@ -148,6 +149,9 @@ unique.}
 
 \item{overwrite}{Logical; when \code{FALSE} (default), refuse to replace an
 existing file at \code{dst}.}
+
+\item{copy_metadata}{Logical; copy the metadata items, band descriptions and
+units of \code{x} (default). \code{FALSE} leaves them out, as \code{gdalwarp -nomd}.}
 }
 \value{
 A warped \code{terrio_rast}: in memory, or opened lazily from \code{dst}.

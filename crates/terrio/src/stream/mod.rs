@@ -52,9 +52,9 @@ use crate::drivers::vector::flatgeobuf as fgb;
 use crate::drivers::vector::gpkg_read;
 use crate::drivers::vector::{csv, geojson, gml, interlis, shapefile};
 #[cfg(feature = "parquet")]
-use crate::drivers::vector::{geoparquet, geoparquet_stored::StoredColumns};
+use crate::drivers::vector::{geoparquet, geoparquet_stored::StoredColumns, parquet_options::ParquetOptions};
 use crate::formats::VectorDriver;
-use crate::ops::vector_filter::{Translator, VectorTranslateOptions};
+use crate::ops::vector_filter::{Translator, VectorTranslateOptions, WriteMode, overwrite_replaces_file, write_vector_with_mode};
 use crate::ops::vector_schema::OgrType;
 use crate::vector::{Feature, FieldValue, Layer};
 use crate::{Error, Result};
@@ -145,7 +145,13 @@ trait FeatureSource: Send {
     /// Keeps the fields' columns for a GeoParquet writer to write as the source file stores them
     /// (see [`geoparquet::ParquetStream::store_columns`]); `None` when the source has none.
     #[cfg(feature = "parquet")]
-    fn store_columns(&mut self, _used: &[usize]) -> Option<StoredColumns> {
+    fn store_columns(
+        &mut self,
+        _used: &[usize],
+        _written: &[(usize, String)],
+        _whole_structs: bool,
+        _options: &ParquetOptions,
+    ) -> Option<StoredColumns> {
         None
     }
 
@@ -235,8 +241,14 @@ impl FeatureSource for UrlSource {
     }
 
     #[cfg(feature = "parquet")]
-    fn store_columns(&mut self, used: &[usize]) -> Option<StoredColumns> {
-        self.inner.store_columns(used)
+    fn store_columns(
+        &mut self,
+        used: &[usize],
+        written: &[(usize, String)],
+        whole_structs: bool,
+        options: &ParquetOptions,
+    ) -> Option<StoredColumns> {
+        self.inner.store_columns(used, written, whole_structs, options)
     }
 
     fn stored_bytes(&self) -> usize {
@@ -2455,8 +2467,14 @@ impl FeatureSource for ParquetSource {
         Ok(true)
     }
 
-    fn store_columns(&mut self, used: &[usize]) -> Option<StoredColumns> {
-        self.stream.store_columns(used)
+    fn store_columns(
+        &mut self,
+        used: &[usize],
+        written: &[(usize, String)],
+        whole_structs: bool,
+        options: &ParquetOptions,
+    ) -> Option<StoredColumns> {
+        self.stream.store_columns(used, written, whole_structs, options)
     }
 
     fn stored_bytes(&self) -> usize {
@@ -2845,15 +2863,17 @@ fn select_early(reader: &mut FeatureReader, o: &VectorTranslateOptions) -> Resul
     Ok(())
 }
 
-/// Has `reader`, narrowed by [`select_early`], keep its fields' columns for a GeoParquet writer (see
-/// [`FeatureSource::store_columns`]): its features have the values of the fields `-where` tests only.
+/// Has `reader`, narrowed by [`select_early`], keep the columns `translator` writes for a GeoParquet
+/// writer (see [`FeatureSource::store_columns`]): its features have the values of the fields `-where`
+/// tests only.
 #[cfg(feature = "parquet")]
-fn store_columns(reader: &mut FeatureReader, o: &VectorTranslateOptions) -> Result<Option<StoredColumns>> {
-    let expression = o.where_clause.as_deref().map(crate::ops::sql::Expression::parse).transpose()?;
+fn store_columns(reader: &mut FeatureReader, translator: &Translator, options: &ConvertOptions) -> Result<Option<StoredColumns>> {
+    let expression = options.translate.where_clause.as_deref().map(crate::ops::sql::Expression::parse).transpose()?;
     let schema = &reader.layer.schema;
     let used: Vec<usize> =
         expression.iter().flat_map(|e| e.fields()).filter_map(|name| crate::ops::sql::field_index(schema, name)).collect();
-    Ok(reader.source.store_columns(&used))
+    // The members of a struct that were selected with `--select` keep the names they were selected by.
+    Ok(reader.source.store_columns(&used, &translator.source_fields(), options.translate.select.is_none(), &options.write.parquet))
 }
 
 /// Whether the writer of a driver needs a [`LayerProfile`] of the features of `layer` (its
@@ -3958,6 +3978,8 @@ pub struct ConvertOptions {
     /// The number of features read, translated and written at a time (fewer when they take
     /// more than [`CHUNK_BYTES`]).
     pub chunk_size: usize,
+    /// How to treat an existing output.
+    pub mode: WriteMode,
 }
 
 impl Default for ConvertOptions {
@@ -3967,12 +3989,14 @@ impl Default for ConvertOptions {
             translate: VectorTranslateOptions::default(),
             write: VectorWriteOptions::default(),
             chunk_size: DEFAULT_CHUNK,
+            mode: WriteMode::Create,
         }
     }
 }
 
 /// Whether [`convert`] streams a conversion from `src` to `dst`, rather than reading the layers
 /// whole: both formats are read and written as streams, and no option needs the whole layer.
+/// An append never streams, and an overwrite does when nothing of the existing file is kept.
 /// OpenStreetMap PBF files (`.pbf`) stream when their header says they are sorted by type then id,
 /// as most are; files that turn out not to be are then converted whole.
 pub fn can_convert_stream(src: &str, dst: &str, options: &ConvertOptions) -> bool {
@@ -3994,7 +4018,13 @@ pub fn can_convert_stream(src: &str, dst: &str, options: &ConvertOptions) -> boo
     let pbf = || input == Some(VectorDriver::OSM) && ext.as_deref() == Some("pbf") && osm_sorted(src);
     // Last: for a remote file, it reads the file.
     let raster_only_gpkg = || input == Some(VectorDriver::GPKG) && gpkg_is_raster_only(src);
-    options.translate.sql.is_none()
+    let replaces = match options.mode {
+        WriteMode::Create => true,
+        WriteMode::Overwrite => overwrite_replaces_file(dst, options.write.driver),
+        WriteMode::Append => false,
+    };
+    replaces
+        && options.translate.sql.is_none()
         && !options.write.preserve_fid
         && out.is_some_and(can_write_stream)
         && (input.is_some_and(can_read_stream) || pbf())
@@ -4125,7 +4155,13 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     // The source is read by the driver its name points to (OpenStreetMap files by a reader of their
     // own), as `open_vector` reads it: judged as that open judges a dataset.
     crate::formats::check_allowed(src, Some(crate::formats::Kind::Vector))?;
-    if options.write.preserve_fid {
+    if options.mode != WriteMode::Create && can_convert_stream(src, dst, options) {
+        // An overwrite that keeps nothing of the file: a new one, written under the lock of updates.
+        #[cfg(fs)]
+        let _lock = crate::update_lock::UpdateLock::beside(dst)?;
+        return convert(src, dst, &ConvertOptions { mode: WriteMode::Create, ..options.clone() });
+    }
+    if options.write.preserve_fid || options.mode != WriteMode::Create {
         return convert_whole(src, dst, options);
     }
     if let Some(done) = convert_osm(src, dst, options) {
@@ -4256,7 +4292,7 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     select_early(&mut reader, &options.translate)?;
     let mut translator = Translator::new(reader.layer(), &options.translate)?;
     #[cfg(feature = "parquet")]
-    let stored = if stores { store_columns(&mut reader, &options.translate)? } else { None };
+    let stored = if stores { store_columns(&mut reader, &translator, options)? } else { None };
     #[cfg(feature = "parquet")]
     let unprofiled = unprofiled && stored.is_some();
     let profile = if !unprofiled && profile_first(driver, translator.schema(), &options.write) {
@@ -4282,7 +4318,7 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     let profile = match &stored {
         Some(stored) => {
             let mut p = profile.unwrap_or_else(|| LayerProfile::new(&schema));
-            p.stored = Some(stored.select(translator.source_fields()));
+            p.stored = Some(stored.clone());
             Some(p)
         }
         None => profile,
@@ -4399,10 +4435,10 @@ fn convert_whole(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     if output.is_some_and(|d| d.holds_style_table()) {
         let write = crate::VectorWriteOptions { style_table: ds.style_table, ..options.write.clone() };
         let layers = crate::ops::vector_filter::translate_owned(ds.layers, &options.translate)?;
-        return crate::write_vector(&layers, dst, &write);
+        return write_vector_with_mode(&layers, dst, &write, options.mode);
     }
     let layers = crate::ops::vector_filter::translate_owned(ds.into_resolved_layers(), &options.translate)?;
-    crate::write_vector(&layers, dst, &options.write)
+    write_vector_with_mode(&layers, dst, &options.write, options.mode)
 }
 
 fn output_driver(dst: &str, options: &ConvertOptions) -> VectorDriver {

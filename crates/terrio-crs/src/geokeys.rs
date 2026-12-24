@@ -351,8 +351,11 @@ fn geographic_2d_of(code: u32) -> Option<u32> {
     use crate::epsg::GeodeticKind::{Geographic2D, Geographic3D};
     let r = crate::epsg::registry();
     let g = r.geodetic.get(&code).filter(|g| g.kind == Geographic3D)?;
-    // The datum's CRSs, by code (sorted when the registry is read).
-    r.by_datum.get(&g.datum)?.iter().copied().find(|c| r.geodetic.get(c).is_some_and(|t| t.kind == Geographic2D && t.name == g.name))
+    // The datum's current geodetic CRSs, in order of code.
+    crate::epsg::geodetic_on(g.datum)
+        .iter()
+        .copied()
+        .find(|c| r.geodetic.get(c).is_some_and(|t| t.kind == Geographic2D && t.name == g.name))
 }
 
 /// The EPSG code of a user-defined projected CRS, from its projection code (UTM zones) or its
@@ -1435,7 +1438,7 @@ fn user_defined_keys_with_proj(crs: &SpatialRef, name: &str, cached_wkt_proj: Op
     if let Some(p) = wkt_proj {
         // The geographic CRS it is placed on, not one its name alone identifies on a datum no CRS
         // is on (ESRI's GCS_Greenland_1996, placed by a ballpark rather than as GR96).
-        let geog = crate::def::Def::new(crs).ok().and_then(|d| d.geog());
+        let geog = crate::def::Def::shared(crs).ok().and_then(|d| d.geog());
         return keys_for_proj(p, name, geog, meta.as_ref());
     }
     wbprojection_keys(crs, name, meta.as_ref())
