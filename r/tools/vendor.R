@@ -9,18 +9,25 @@
 #   --stage-dir=<dir>  Persistent external directory for the standalone R package
 #                      (preserves `.git`, `*.Rproj`, `.Rproj.user`, and `cran-comments.md`)
 #   --no-build         Stage only (skip `R CMD build`; useful with `--stage-dir=`)
+#   --source           Stage a standalone plain-source package in `--stage-dir=`
+#                      with `src/rust/crates/` and `src/rust/Cargo.lock`, and no
+#                      `vendor/`, `vendor.tar.xz`, or `tools/` (implies `--no-build`)
 
 `%||%` <- function(a, b) if (is.null(a)) b else a
 
 args <- commandArgs(trailingOnly = TRUE)
 out_arg <- grep("^--out-dir=", args, value = TRUE)
 stage_arg <- grep("^--stage-dir=", args, value = TRUE)
-no_build <- "--no-build" %in% args
+source_mode <- "--source" %in% args
+no_build <- ("--no-build" %in% args) || source_mode
+if (source_mode && !length(stage_arg)) {
+  stop("`--source` requires `--stage-dir=<dir>`.", call. = FALSE)
+}
 if (no_build && !length(stage_arg)) {
   stop("`--no-build` requires `--stage-dir=<dir>`; without it the staged package is deleted on exit.", call. = FALSE)
 }
 if (no_build && length(out_arg)) {
-  stop("`--out-dir=` cannot be combined with `--no-build`.", call. = FALSE)
+  stop("`--out-dir=` cannot be combined with `--no-build` or `--source`.", call. = FALSE)
 }
 
 r_dir <- if (file.exists("DESCRIPTION") && dir.exists("../crates/terrio")) {
@@ -162,7 +169,8 @@ unlink(
 # Package local `crates/terrio` and `crates/terrio-crs` via `cargo package --no-verify`
 # so Cargo materializes all `*.workspace = true` fields into standalone manifests.
 stage_rust <- file.path(stage_pkg, "src", "rust")
-stage_engine <- file.path(stage_rust, "engine")
+crates_subdir <- if (source_mode) "crates" else "engine"
+stage_engine <- file.path(stage_rust, crates_subdir)
 dir.create(stage_engine, recursive = TRUE)
 pkg_target <- file.path(work_root, "pkg_target")
 
@@ -237,10 +245,10 @@ for (cname in c("terrio", "terrio-crs")) {
   writeLines(clines, ctoml, useBytes = TRUE)
 }
 
-# Repoint ONLY the staged R crate manifest at `engine/terrio`
+# Repoint ONLY the staged R crate manifest at `engine/terrio` (or `crates/terrio` in `--source` mode)
 r_toml <- file.path(stage_rust, "Cargo.toml")
 r_toml_lines <- readLines(r_toml, warn = FALSE, encoding = "UTF-8")
-r_toml_lines <- sub('path\\s*=\\s*"\\.\\./\\.\\./\\.\\./crates/terrio"', 'path = "engine/terrio"', r_toml_lines)
+r_toml_lines <- sub('path\\s*=\\s*"\\.\\./\\.\\./\\.\\./crates/terrio"', sprintf('path = "%s/terrio"', crates_subdir), r_toml_lines)
 writeLines(r_toml_lines, r_toml, useBytes = TRUE)
 
 # Synchronize the staged lockfile from the root Cargo.lock so every shared crate
@@ -267,6 +275,125 @@ verify_status <- system2(
 )
 if (verify_status != 0L) {
   stop("Staged Cargo.lock failed workspace version or shared-crate parity check.", call. = FALSE)
+}
+
+extract_field <- function(lines, key) {
+  hit <- grep(paste0("^\\s*", key, "\\s*="), lines, value = TRUE)
+  if (!length(hit)) return("")
+  val <- sub(paste0("^\\s*", key, "\\s*=\\s*"), "", hit[1L])
+  val <- sub("\\s*#.*$", "", val)
+  gsub('^"|"$|^\'|\'$', "", trimws(val))
+}
+
+extract_authors <- function(lines, crate_name, repo) {
+  start_idx <- grep("^\\s*authors\\s*=\\s*\\[", lines)
+  if (length(start_idx)) {
+    i0 <- start_idx[1L]
+    acc <- character(0)
+    for (k in seq.int(i0, length(lines))) {
+      acc <- c(acc, lines[k])
+      if (grepl("\\]", lines[k])) break
+    }
+    joined <- paste(acc, collapse = " ")
+    inside <- sub("^.*?\\[", "", joined)
+    inside <- sub("\\].*$", "", inside)
+    inside <- gsub("<[^>]*>", "", inside)
+    parts <- trimws(gsub('["\']', "", strsplit(inside, ",", fixed = TRUE)[[1L]]))
+    parts <- parts[nzchar(parts)]
+    if (length(parts)) {
+      return(paste(parts, collapse = ", "))
+    }
+  }
+  if (nzchar(repo)) {
+    owner <- sub("^https?://[^/]+/([^/]+).*$", "\\1", repo)
+    if (nzchar(owner) && !identical(owner, repo)) {
+      return(sprintf("%s (%s contributors)", owner, crate_name))
+    }
+  }
+  sprintf("%s contributors", crate_name)
+}
+
+annotate_license_choice <- function(lic) {
+  if (grepl("\\bOR\\b", lic) && grepl("\\bMIT\\b", lic)) {
+    return(sprintf("%s [selected: MIT]", lic))
+  }
+  lic
+}
+
+if (source_mode) {
+  engine_crates <- file.path(stage_engine, c("terrio", "terrio-crs"))
+  entries <- character(0)
+  for (crate_path in engine_crates) {
+    toml_path <- file.path(crate_path, "Cargo.toml")
+    if (!file.exists(toml_path)) next
+    lines <- readLines(toml_path, warn = FALSE, encoding = "UTF-8")
+    nm <- extract_field(lines, "name")
+    ver <- extract_field(lines, "version")
+    lic <- extract_field(lines, "license")
+    if (!nzchar(lic)) {
+      lic_file <- extract_field(lines, "license-file")
+      if (!nzchar(lic_file)) {
+        stop(sprintf("Missing `license` / `license-file` metadata in crate '%s'; explicit audit required.", nm), call. = FALSE)
+      }
+      lic <- paste0("file:", lic_file)
+    }
+    lic_recorded <- annotate_license_choice(lic)
+    repo <- extract_field(lines, "repository")
+    auth <- extract_authors(lines, nm, repo)
+    entries <- c(entries, sprintf("- %s %s (%s): %s", nm, ver, lic_recorded, auth))
+  }
+
+  dir.create(file.path(stage_pkg, "inst"), showWarnings = FALSE)
+  writeLines(
+    c(
+      "Authors of included terrio Rust crates (third-party crates are not bundled):",
+      "",
+      entries
+    ),
+    file.path(stage_pkg, "inst", "AUTHORS"),
+    useBytes = TRUE
+  )
+  base_copyrights <- readLines(file.path(stage_pkg, "inst", "COPYRIGHTS"), warn = FALSE, encoding = "UTF-8")
+  sec4_start <- grep("^   Standalone source archives generated by 'tools/vendor\\.R'", base_copyrights)
+  if (length(sec4_start)) {
+    copyrights_lines <- c(
+      base_copyrights[seq_len(sec4_start[1L] - 1L)],
+      "   Third-party Rust crates are not bundled in this plain-source package;",
+      "   Cargo fetches them at build time using 'src/rust/Cargo.lock'."
+    )
+  } else {
+    copyrights_lines <- c(
+      base_copyrights,
+      "",
+      "Third-party Rust crates are not bundled in this plain-source package;",
+      "Cargo fetches them at build time using 'src/rust/Cargo.lock'."
+    )
+  }
+  writeLines(copyrights_lines, file.path(stage_pkg, "inst", "COPYRIGHTS"), useBytes = TRUE)
+  if (!isTRUE(file.copy(file.path(repo_root, "crates", "terrio", "NOTICE"), file.path(stage_pkg, "inst", "NOTICE.terrio"), overwrite = TRUE))) {
+    stop("Failed to copy `crates/terrio/NOTICE` into `inst/NOTICE.terrio`.", call. = FALSE)
+  }
+  if (!isTRUE(file.copy(file.path(repo_root, "crates", "terrio-crs", "NOTICE"), file.path(stage_pkg, "inst", "NOTICE.terrio-crs"), overwrite = TRUE))) {
+    stop("Failed to copy `crates/terrio-crs/NOTICE` into `inst/NOTICE.terrio-crs`.", call. = FALSE)
+  }
+
+  unlink(
+    c(
+      file.path(stage_pkg, "tools"),
+      file.path(stage_rust, "vendor"),
+      file.path(stage_rust, "vendor.tar.xz"),
+      file.path(stage_rust, "engine")
+    ),
+    recursive = TRUE,
+    expand = FALSE
+  )
+
+  message(sprintf(
+    "Staged standalone plain-source R package directory: %s (src/rust/crates/ with %d crates; no vendor.tar.xz or tools/).",
+    stage_pkg,
+    length(entries)
+  ))
+  quit(save = "no", status = 0L)
 }
 
 vendor_dir <- file.path(stage_rust, "vendor")
@@ -379,49 +506,6 @@ rewrite_empty_checksum <- function(csum_path) {
 }
 
 used_pkgs <- cargo_tree_pkgs(r_toml, offline = FALSE)
-
-extract_field <- function(lines, key) {
-  hit <- grep(paste0("^\\s*", key, "\\s*="), lines, value = TRUE)
-  if (!length(hit)) return("")
-  val <- sub(paste0("^\\s*", key, "\\s*=\\s*"), "", hit[1L])
-  val <- sub("\\s*#.*$", "", val)
-  gsub('^"|"$|^\'|\'$', "", trimws(val))
-}
-
-extract_authors <- function(lines, crate_name, repo) {
-  start_idx <- grep("^\\s*authors\\s*=\\s*\\[", lines)
-  if (length(start_idx)) {
-    i0 <- start_idx[1L]
-    acc <- character(0)
-    for (k in seq.int(i0, length(lines))) {
-      acc <- c(acc, lines[k])
-      if (grepl("\\]", lines[k])) break
-    }
-    joined <- paste(acc, collapse = " ")
-    inside <- sub("^.*?\\[", "", joined)
-    inside <- sub("\\].*$", "", inside)
-    inside <- gsub("<[^>]*>", "", inside)
-    parts <- trimws(gsub('["\']', "", strsplit(inside, ",", fixed = TRUE)[[1L]]))
-    parts <- parts[nzchar(parts)]
-    if (length(parts)) {
-      return(paste(parts, collapse = ", "))
-    }
-  }
-  if (nzchar(repo)) {
-    owner <- sub("^https?://[^/]+/([^/]+).*$", "\\1", repo)
-    if (nzchar(owner) && !identical(owner, repo)) {
-      return(sprintf("%s (%s contributors)", owner, crate_name))
-    }
-  }
-  sprintf("%s contributors", crate_name)
-}
-
-annotate_license_choice <- function(lic) {
-  if (grepl("\\bOR\\b", lic) && grepl("\\bMIT\\b", lic)) {
-    return(sprintf("%s [selected: MIT]", lic))
-  }
-  lic
-}
 
 has_jsonlite <- requireNamespace("jsonlite", quietly = TRUE)
 engine_crates <- file.path(stage_engine, c("terrio", "terrio-crs"))
