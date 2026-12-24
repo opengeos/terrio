@@ -28,6 +28,8 @@ pub(crate) struct CdEntry {
     pub uncompressed_size: u64,
     /// The offset of the member's local header.
     pub local_offset: u64,
+    /// Whether the member's Unix mode marks it as a symbolic link.
+    pub is_symlink: bool,
     /// The extra fields of the central directory record.
     pub extra: Vec<u8>,
     /// The whole central directory record, as stored.
@@ -157,14 +159,14 @@ fn read_directory(r: &mut dyn ReadSeek, limits: Option<&crate::vfs::ZipLimits>, 
     let mut archive_offset = 0u64;
     if !is_zip64 && !details {
         let candidate = eocd_offset.checked_sub(cd_size).and_then(|start| start.checked_sub(cd_offset)).unwrap_or(0);
-        if candidate > 0 && cd_size >= 4 && cd_offset.checked_add(candidate).and_then(|s| s.checked_add(4)).is_some_and(|end| end <= len) {
-            let raw_sig =
-                if cd_offset.checked_add(4).is_some_and(|end| end <= len) { Some(u32_at(&read_at(r, cd_offset, 4)?, 0)) } else { None };
-            let shifted_sig = u32_at(&read_at(r, cd_offset + candidate, 4)?, 0);
-            if raw_sig != Some(CENTRAL) && shifted_sig == CENTRAL {
-                archive_offset = candidate;
-                cd_offset += archive_offset;
-            }
+        if candidate > 0
+            && (cd_size == 0
+                || (cd_size >= 4
+                    && cd_offset.checked_add(candidate).and_then(|s| s.checked_add(4)).is_some_and(|end| end <= len)
+                    && u32_at(&read_at(r, cd_offset + candidate, 4)?, 0) == CENTRAL))
+        {
+            archive_offset = candidate;
+            cd_offset += archive_offset;
         }
     }
     if cd_offset.checked_add(cd_size).is_none_or(|end| end > len) {
@@ -222,6 +224,9 @@ fn read_directory(r: &mut dyn ReadSeek, limits: Option<&crate::vfs::ZipLimits>, 
         let extra_len = u16_at(&h, 30) as usize;
         let comment_len = u16_at(&h, 32) as usize;
         let mut local_offset = u32_at(&h, 42) as u64;
+        // `zip::ZipFile::is_symlink()`: Unix `S_IFLNK` (0o120000) in upper 16 bits of external_attributes
+        // when `version_made_by` upper byte is non-zero (not MS-DOS).
+        let is_symlink = h[5] != 0 && ((u32_at(&h, 38) >> 16) & 0o120_000) == 0o120_000;
         // Each variable field is u16-sized, so this is at most 196605 bytes.
         let size = name_len + extra_len + comment_len;
         if size as u64 > remaining {
@@ -268,6 +273,7 @@ fn read_directory(r: &mut dyn ReadSeek, limits: Option<&crate::vfs::ZipLimits>, 
             compressed_size,
             uncompressed_size,
             local_offset,
+            is_symlink,
             extra: extra_bytes,
             raw,
         });
@@ -372,6 +378,7 @@ mod tests {
             compressed_size: 0,
             uncompressed_size: 0,
             local_offset: 0,
+            is_symlink: false,
             extra: Vec::new(),
             raw: Vec::new(),
         };

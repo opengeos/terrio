@@ -354,9 +354,19 @@ pub(crate) fn read_remote_geo_tags(path: &str) -> crate::Result<Option<RemoteGeo
     let mut head = vec![0u8; want];
     let mut n = 0;
     while n < head.len() {
-        match reader.read(&mut head[n..])? {
-            0 => break,
-            k => n += k,
+        match reader.read(&mut head[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(err) => {
+                if reader.changed() {
+                    return Err(remote_changed_error());
+                }
+                #[cfg(not(target_family = "wasm"))]
+                if in_zip && crate::vsi::sozip::is_sozip_index_error(&err) {
+                    return Ok(None);
+                }
+                return Err(err.into());
+            }
         }
     }
     let file_len = reader.seek(SeekFrom::End(0))?;
@@ -379,8 +389,17 @@ pub(crate) fn read_remote_geo_tags(path: &str) -> crate::Result<Option<RemoteGeo
             if reader.changed() {
                 return Err(remote_changed_error());
             }
-            if err.kind() == std::io::ErrorKind::InvalidData
-                || (err.kind() == std::io::ErrorKind::UnexpectedEof && reader.stream_position().is_ok_and(|pos| pos >= file_len))
+            #[cfg(not(target_family = "wasm"))]
+            if in_zip && crate::vsi::sozip::is_sozip_index_error(&err) {
+                return Ok(None);
+            }
+            #[cfg(not(target_family = "wasm"))]
+            let sozip_decode_failed = in_zip && crate::vsi::sozip::is_sozip_decode_error(&err);
+            #[cfg(target_family = "wasm")]
+            let sozip_decode_failed = false;
+            if !sozip_decode_failed
+                && (err.kind() == std::io::ErrorKind::InvalidData
+                    || (err.kind() == std::io::ErrorKind::UnexpectedEof && reader.stream_position().is_ok_and(|pos| pos >= file_len)))
             {
                 None
             } else {

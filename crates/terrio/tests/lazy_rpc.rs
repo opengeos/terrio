@@ -483,4 +483,155 @@ mod remote_tests {
         let err = terrio::ops::rpc::read_rpc(&missing_url).unwrap_err();
         assert!(matches!(err, terrio::Error::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound), "{err}");
     }
+
+    #[test]
+    fn remote_zip_symlink_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let tiff_bytes = tiff_with_ifd_past_first_read();
+        let zip_path = dir.path().join("symlink.zip");
+        {
+            let mut zw = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored)
+                .external_attributes(0o120_777 << 16);
+            zw.start_file("link.tif", opts).unwrap();
+            zw.write_all(&tiff_bytes).unwrap();
+            zw.finish().unwrap();
+        }
+        let (base, _requests, _sent) = serve::serve(dir.path().to_path_buf());
+        let url = format!("/vsizip/{{{base}/symlink.zip}}/link.tif");
+        let err_gcp = terrio::read_gcps(&url).unwrap_err();
+        assert!(matches!(err_gcp, terrio::Error::Unsupported(_)) && err_gcp.to_string().contains("symbolic link"), "{err_gcp}");
+        let err_rpc = terrio::ops::rpc::read_rpc(&url).unwrap_err();
+        assert!(matches!(err_rpc, terrio::Error::Unsupported(_)) && err_rpc.to_string().contains("symbolic link"), "{err_rpc}");
+    }
+
+    #[test]
+    fn remote_concatenated_zip_reads_last_archive_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rpc_b = super::coefficients();
+        rpc_b[2] = 75.0; // distinct line_off for archive B
+
+        let mut bytes_a = Vec::new();
+        {
+            let dir_a = tempfile::tempdir().unwrap();
+            let path_a = super::write(dir_a.path(), super::coefficients());
+            let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut bytes_a));
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("img.tif", opts).unwrap();
+            zw.write_all(&std::fs::read(&path_a).unwrap()).unwrap();
+            zw.finish().unwrap();
+        }
+        let mut bytes_b = Vec::new();
+        {
+            let dir_b = tempfile::tempdir().unwrap();
+            let path_b = super::write(dir_b.path(), rpc_b);
+            let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut bytes_b));
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("img.tif", opts).unwrap();
+            zw.write_all(&std::fs::read(&path_b).unwrap()).unwrap();
+            zw.finish().unwrap();
+        }
+        let mut combined = bytes_a;
+        combined.extend_from_slice(&bytes_b);
+        std::fs::write(dir.path().join("concat.zip"), &combined).unwrap();
+
+        let (base, _requests, _sent) = serve::serve(dir.path().to_path_buf());
+        let url = format!("/vsizip/{{{base}/concat.zip}}/img.tif");
+        let rpc = terrio::ops::rpc::read_rpc(&url).unwrap().unwrap();
+        assert_eq!(rpc.line_off, 75.0);
+    }
+
+    #[test]
+    fn remote_sozip_invalid_index_falls_back_to_vfs() {
+        let dir = tempfile::tempdir().unwrap();
+        let tiff_path = dir.path().join("far.tif");
+        std::fs::write(&tiff_path, tiff_with_ifd_past_first_read()).unwrap();
+        let zip_path = dir.path().join("bad_idx.zip");
+        let opts = terrio::vsi::sozip::SozipOptions {
+            enable: terrio::vsi::sozip::EnableSozip::Yes,
+            chunk_size: 4096,
+            min_file_size: 0,
+            junk_paths: true,
+            ..Default::default()
+        };
+        terrio::vsi::sozip::create(&[tiff_path.to_str().unwrap()], zip_path.to_str().unwrap(), &opts).unwrap();
+
+        // Corrupt the first chunk offset in `.far.tif.sozip.idx` (keeping the Deflate stream intact).
+        let mut bytes = std::fs::read(&zip_path).unwrap();
+        let find_local_data = |buf: &[u8], name: &[u8]| -> usize {
+            (0..buf.len().saturating_sub(30 + name.len()))
+                .find_map(|i| {
+                    if &buf[i..i + 4] == b"PK\x03\x04" {
+                        let nlen = u16::from_le_bytes([buf[i + 26], buf[i + 27]]) as usize;
+                        let elen = u16::from_le_bytes([buf[i + 28], buf[i + 29]]) as usize;
+                        if nlen == name.len() && &buf[i + 30..i + 30 + nlen] == name {
+                            return Some(i + 30 + nlen + elen);
+                        }
+                    }
+                    None
+                })
+                .unwrap()
+        };
+        let idx_data = find_local_data(&bytes, b".far.tif.sozip.idx");
+        let skip = u32::from_le_bytes(bytes[idx_data + 4..idx_data + 8].try_into().unwrap()) as usize;
+        let first_offset = idx_data + 32 + skip;
+        bytes[first_offset..first_offset + 8].copy_from_slice(&(u64::MAX - 10).to_le_bytes());
+        std::fs::write(&zip_path, &bytes).unwrap();
+
+        let (base, _requests, _sent) = serve::serve(dir.path().to_path_buf());
+        let url = format!("/vsizip/{{{base}/bad_idx.zip}}/far.tif");
+        assert_eq!(terrio::read_gcps(&url).unwrap().len(), 1);
+        assert_eq!(terrio::ops::rpc::read_rpc(&url).unwrap().unwrap().line_off, 50.0);
+    }
+
+    #[test]
+    fn remote_sozip_damaged_chunk_propagates_error_while_malformed_tiff_returns_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let tiff_path = dir.path().join("far.tif");
+        std::fs::write(&tiff_path, tiff_with_ifd_past_first_read()).unwrap();
+        let zip_path = dir.path().join("bad_chunk.zip");
+        let opts = terrio::vsi::sozip::SozipOptions {
+            enable: terrio::vsi::sozip::EnableSozip::Yes,
+            chunk_size: 4096,
+            min_file_size: 0,
+            junk_paths: true,
+            ..Default::default()
+        };
+        terrio::vsi::sozip::create(&[tiff_path.to_str().unwrap()], zip_path.to_str().unwrap(), &opts).unwrap();
+
+        let mut bytes = std::fs::read(&zip_path).unwrap();
+        let chunk0_data = (0..bytes.len().saturating_sub(30 + 7))
+            .find_map(|i| {
+                if &bytes[i..i + 4] == b"PK\x03\x04" {
+                    let nlen = u16::from_le_bytes([bytes[i + 26], bytes[i + 27]]) as usize;
+                    let elen = u16::from_le_bytes([bytes[i + 28], bytes[i + 29]]) as usize;
+                    if nlen == 7 && &bytes[i + 30..i + 37] == b"far.tif" {
+                        return Some(i + 30 + nlen + elen);
+                    }
+                }
+                None
+            })
+            .unwrap();
+        bytes[chunk0_data + 4] ^= 0xFF;
+        std::fs::write(&zip_path, &bytes).unwrap();
+
+        let bad_tif_zip = dir.path().join("malformed_tif.zip");
+        {
+            let mut zw = zip::ZipWriter::new(std::fs::File::create(&bad_tif_zip).unwrap());
+            let store = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("bad.tif", store).unwrap();
+            zw.write_all(b"II*\0\x08\0\0\0\xff\xff").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let (base, _requests, _sent) = serve::serve(dir.path().to_path_buf());
+        let bad_chunk_url = format!("/vsizip/{{{base}/bad_chunk.zip}}/far.tif");
+        assert!(terrio::read_gcps(&bad_chunk_url).is_err());
+        assert!(terrio::ops::rpc::read_rpc(&bad_chunk_url).is_err());
+
+        let malformed_url = format!("/vsizip/{{{base}/malformed_tif.zip}}/bad.tif");
+        assert!(terrio::read_gcps(&malformed_url).unwrap().is_empty());
+        assert!(terrio::ops::rpc::read_rpc(&malformed_url).unwrap().is_none());
+    }
 }

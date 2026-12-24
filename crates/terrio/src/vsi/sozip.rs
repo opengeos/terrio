@@ -238,10 +238,10 @@ impl Index {
         }
         if let Some(table) = &self.table {
             if k > table.count {
-                return Err(chunk_error("chunk offset outside index"));
+                return Err(index_error("chunk offset outside index"));
             }
             let index = k - 1;
-            let cache = table.cache.lock().map_err(|_| chunk_error("offset cache poisoned"))?;
+            let cache = table.cache.lock().map_err(|_| index_error("offset cache poisoned"))?;
             if let Some((start, values)) = &*cache
                 && index >= *start
                 && index - *start < values.len()
@@ -251,7 +251,7 @@ impl Index {
             drop(cache);
             let first = index / 8192 * 8192;
             let n = (table.count - first).min(8192);
-            let at = table.start.checked_add(first as u64 * 8).ok_or_else(|| chunk_error("index offset overflow"))?;
+            let at = table.start.checked_add(first as u64 * 8).ok_or_else(|| index_error("index offset overflow"))?;
             r.seek(SeekFrom::Start(at))?;
             let mut bytes = vec![0; n * 8];
             r.read_exact(&mut bytes)?;
@@ -1164,6 +1164,46 @@ fn chunk_error(message: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, message)
 }
 
+#[derive(Debug)]
+struct SozipIndexError(&'static str);
+
+impl std::fmt::Display for SozipIndexError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for SozipIndexError {}
+
+#[derive(Debug)]
+struct SozipDecodeError(String);
+
+impl std::fmt::Display for SozipDecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SozipDecodeError {}
+
+fn index_error(message: &'static str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, SozipIndexError(message))
+}
+
+fn decode_error(message: impl Into<String>) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, SozipDecodeError(message.into()))
+}
+
+#[cfg(remote)]
+pub(crate) fn is_sozip_index_error(err: &std::io::Error) -> bool {
+    err.get_ref().is_some_and(|e| e.is::<SozipIndexError>())
+}
+
+#[cfg(remote)]
+pub(crate) fn is_sozip_decode_error(err: &std::io::Error) -> bool {
+    err.get_ref().is_some_and(|e| e.is::<SozipDecodeError>())
+}
+
 /// Independent, bounded-memory decoding of one chunk. Input position is explicit
 /// so metadata/index seeks on the shared reader cannot disturb decoder state.
 struct ChunkDecoder {
@@ -1186,35 +1226,35 @@ impl ChunkDecoder {
     }
     fn reset_chunk(&mut self, r: &mut dyn ReadSeek, data_start: u64, index: &Index, k: usize) -> std::io::Result<()> {
         if k >= index.chunks() {
-            return Err(chunk_error("chunk outside index"));
+            return Err(index_error("chunk outside index"));
         }
         let from = index.read_offset(r, k)?;
         let to = if k + 1 < index.chunks() { index.read_offset(r, k + 1)? } else { index.compressed_size };
         if from >= to || to > index.compressed_size {
-            return Err(chunk_error("invalid compressed chunk range"));
+            return Err(index_error("invalid compressed chunk range"));
         }
-        let next = data_start.checked_add(from).ok_or_else(|| chunk_error("chunk offset overflow"))?;
-        let end = data_start.checked_add(to).ok_or_else(|| chunk_error("chunk end overflow"))?;
+        let next = data_start.checked_add(from).ok_or_else(|| index_error("chunk offset overflow"))?;
+        let end = data_start.checked_add(to).ok_or_else(|| index_error("chunk end overflow"))?;
         // SOZip specification Annex F (CC0 option): terminate an independent
         // full-flush chunk by setting BFINAL on its final empty stored block.
         // See NOTICE for the specification and attribution.
         let patch = if k + 1 < index.chunks() {
             if end - next < 5 {
-                return Err(chunk_error("chunk lacks full-flush marker"));
+                return Err(index_error("chunk lacks full-flush marker"));
             }
             r.seek(SeekFrom::Start(end - 5))?;
             let mut marker = [0; 5];
             r.read_exact(&mut marker)?;
             if marker != [0, 0, 0, 255, 255] {
-                return Err(chunk_error("chunk lacks SOZip full-flush marker"));
+                return Err(index_error("chunk lacks SOZip full-flush marker"));
             }
             Some(end - 5)
         } else {
             None
         };
-        let start = (k as u64).checked_mul(u64::from(index.chunk_size)).ok_or_else(|| chunk_error("chunk position overflow"))?;
+        let start = (k as u64).checked_mul(u64::from(index.chunk_size)).ok_or_else(|| index_error("chunk position overflow"))?;
         let expected =
-            index.uncompressed_size.checked_sub(start).ok_or_else(|| chunk_error("chunk outside member"))?.min(u64::from(index.chunk_size));
+            index.uncompressed_size.checked_sub(start).ok_or_else(|| index_error("chunk outside member"))?.min(u64::from(index.chunk_size));
         self.decoder.reset(false);
         self.at = 0;
         self.len = 0;
@@ -1269,22 +1309,22 @@ impl ChunkDecoder {
             let status = self
                 .decoder
                 .decompress(&self.input[self.at..self.len], target, flate2::FlushDecompress::None)
-                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+                .map_err(|error| decode_error(error.to_string()))?;
             self.at += (self.decoder.total_in() - before.0) as usize;
             let made = (self.decoder.total_out() - before.1) as usize;
             if self.decoder.total_out() > self.expected {
-                return Err(chunk_error("chunk has excess decoded output"));
+                return Err(decode_error("chunk has excess decoded output"));
             }
             produced += made;
             if status == flate2::Status::StreamEnd {
                 if self.decoder.total_in() != self.compressed_size || self.decoder.total_out() != self.expected {
-                    return Err(chunk_error("chunk compressed or decoded size mismatch"));
+                    return Err(decode_error("chunk compressed or decoded size mismatch"));
                 }
                 self.finished = true;
                 return Ok(produced);
             }
             if before == (self.decoder.total_in(), self.decoder.total_out()) {
-                return Err(chunk_error("chunk stream is truncated"));
+                return Err(decode_error("chunk stream is truncated"));
             }
             if produced > 0 && self.decoder.total_out() < self.expected {
                 return Ok(produced);
@@ -1417,7 +1457,8 @@ impl MemberReader {
     }
 
     fn open_with(mut inner: Box<dyn ReadSeek + Send + Sync>, member: &str, exact_vfs_match: bool) -> Result<Option<Self>> {
-        let cd = zipdir::central_directory_within(&mut *inner, &crate::vfs::ZipLimits::from_config())?;
+        let limits = crate::vfs::ZipLimits::from_config();
+        let cd = zipdir::central_directory_within(&mut *inner, &limits)?;
         let mut seen = HashSet::with_capacity(cd.len());
         let mut matched: Option<&CdEntry> = None;
         let target = member.trim_end_matches('/');
@@ -1434,6 +1475,19 @@ impl MemberReader {
             }
         }
         let e = matched.ok_or_else(|| not_found(if exact_vfs_match { target } else { member }))?;
+        if exact_vfs_match {
+            if e.is_symlink {
+                return Err(Error::Unsupported(format!("zip: '{}' is a symbolic link", e.name)));
+            }
+            let normalized = e.name.replace('\\', "/");
+            let enclosed = !normalized.contains('\0')
+                && !normalized.starts_with('/')
+                && Path::new(&normalized).components().all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir));
+            if !enclosed {
+                return Err(Error::InvalidData(format!("not a valid zip archive: '{}' is not a relative path within the archive", e.name)));
+            }
+            limits.check_ratio("zip", &e.name, e.uncompressed_size, e.compressed_size)?;
+        }
         let data_start = zipdir::data_offset(&mut *inner, e)?;
         let index = match e.method {
             0 => {
@@ -1501,7 +1555,7 @@ impl Read for MemberReader {
             while decoder.position() < relative {
                 let take = (relative - decoder.position()).min(bytes.len() as u64) as usize;
                 if decoder.read(&mut *self.inner, &mut bytes[..take])? == 0 {
-                    return Err(chunk_error("short SOZip chunk"));
+                    return Err(decode_error("short SOZip chunk"));
                 }
             }
             let wanted = (decoder.expected - relative).min(64 * 1024) as usize;
@@ -1510,7 +1564,7 @@ impl Read for MemberReader {
             while n < wanted {
                 let made = decoder.read(&mut *self.inner, &mut bytes[n..])?;
                 if made == 0 {
-                    return Err(chunk_error("short SOZip chunk"));
+                    return Err(decode_error("short SOZip chunk"));
                 }
                 n += made;
             }
