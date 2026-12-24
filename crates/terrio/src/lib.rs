@@ -253,6 +253,7 @@
     allow(dead_code)
 )]
 
+mod array_raster;
 #[cfg(feature = "parquet")]
 #[cfg_attr(docsrs, doc(cfg(feature = "parquet")))]
 pub mod arrow;
@@ -400,6 +401,7 @@ pub use resampled_read::{ResampledReadOptions, WindowSampling};
 #[cfg_attr(docsrs, doc(cfg(feature = "ndarray")))]
 pub use ndarray_ext::{ArrayError, BandLayout, FloatElement, RasterArrayExt, RasterElement};
 
+pub use array_raster::{dataset_from_array, declared_nodata};
 /// The raster type: pixels, georeferencing and CRS, in memory.
 pub use raster::{DataType, Raster, RasterConfig};
 // Building a `Raster` from its pixels without a nodata fill.
