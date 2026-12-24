@@ -1632,8 +1632,6 @@ fn resolve_decode_budget(
 #[cfg(not(target_family = "wasm"))]
 struct DecodeThreadPool {
     state: std::sync::Mutex<DecodeThreadPoolState>,
-    /// Signals parked idle workers when tasks are queued.
-    wake: std::sync::Condvar,
     /// Signals [`DecodeThreadPool::hold_for_fork`] when in-flight thread spawns finish.
     spawn_done: std::sync::Condvar,
     /// Signals deterministic reuse tests when a worker parks in the idle loop.
@@ -1647,7 +1645,9 @@ struct DecodeThreadPoolState {
     /// Jobs of reads that found the budget full, in the order they came: a worker takes the first when
     /// its own job ends.
     waiting: std::collections::VecDeque<DecodeJob>,
-    idle: usize,
+    /// What wakes each parked worker, the last one to park at the end. Tasks go to those: their caches
+    /// are warm, and the workers that a wider read left expire.
+    idle: Vec<std::sync::Arc<std::sync::Condvar>>,
     fork_gen: u64,
     next_id: u64,
     spawning: usize,
@@ -1679,7 +1679,7 @@ impl DecodeThreadPoolState {
         // which lock this pool when dropped.
         std::mem::forget(std::mem::take(&mut self.queue));
         std::mem::forget(std::mem::take(&mut self.waiting));
-        self.idle = 0;
+        std::mem::forget(std::mem::take(&mut self.idle));
         self.spawning = 0;
         self.exited_early.clear();
         #[cfg(test)]
@@ -1861,7 +1861,7 @@ impl DecodeThreadPool {
             state: std::sync::Mutex::new(DecodeThreadPoolState {
                 queue: std::collections::VecDeque::new(),
                 waiting: std::collections::VecDeque::new(),
-                idle: 0,
+                idle: Vec::new(),
                 fork_gen: 0,
                 next_id: 1,
                 spawning: 0,
@@ -1873,7 +1873,6 @@ impl DecodeThreadPool {
                 #[cfg(test)]
                 hold_idle: false,
             }),
-            wake: std::sync::Condvar::new(),
             spawn_done: std::sync::Condvar::new(),
             #[cfg(test)]
             parked: std::sync::Condvar::new(),
@@ -1919,17 +1918,14 @@ impl DecodeThreadPool {
             let mut state = self.lock();
             state.renew(now_gen);
             let reap = std::mem::take(&mut state.exiting);
-            let free_idle = state.idle.saturating_sub(state.queue.len());
+            let free_idle = state.idle.len().saturating_sub(state.queue.len());
             let reuse = free_idle.min(tasks.len());
             let remaining = tasks.split_off(reuse);
             if reuse > 0 {
                 state.queue.extend(tasks);
-                if reuse >= state.idle {
-                    self.wake.notify_all();
-                } else {
-                    for _ in 0..reuse {
-                        self.wake.notify_one();
-                    }
+                // Those woken before that have not taken their task yet are still among them.
+                for worker in state.idle.iter().rev().take(state.queue.len()) {
+                    worker.notify_one();
                 }
             }
             let mut jobs = Vec::with_capacity(remaining.len());
@@ -2017,6 +2013,7 @@ impl DecodeThreadPool {
         #[cfg(not(test))]
         const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
         let mut exit = ExitGuard { worker_id, my_gen, retired: false };
+        let wake = std::sync::Arc::new(std::sync::Condvar::new());
         let mut job = Some(first_job);
         loop {
             if let Some(j) = job.take() {
@@ -2032,7 +2029,7 @@ impl DecodeThreadPool {
                 job = Some(next_job);
                 continue;
             }
-            state.idle += 1;
+            state.idle.push(wake.clone());
             #[cfg(test)]
             let tid = std::thread::current().id();
             #[cfg(test)]
@@ -2042,29 +2039,26 @@ impl DecodeThreadPool {
             }
             #[cfg(test)]
             let (mut state, timed_out) = if state.hold_idle {
-                let s = DECODE_POOL
-                    .wake
+                let s = wake
                     .wait_while(state, |s| s.fork_gen == my_gen && s.queue.is_empty() && s.hold_idle)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 (s, false)
             } else {
-                let (s, wait_res) = DECODE_POOL
-                    .wake
+                let (s, wait_res) = wake
                     .wait_timeout_while(state, IDLE_TIMEOUT, |s| s.fork_gen == my_gen && s.queue.is_empty())
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 (s, wait_res.timed_out())
             };
             #[cfg(not(test))]
             let (mut state, timed_out) = {
-                let (s, wait_res) = DECODE_POOL
-                    .wake
+                let (s, wait_res) = wake
                     .wait_timeout_while(state, IDLE_TIMEOUT, |s| s.fork_gen == my_gen && s.queue.is_empty())
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 (s, wait_res.timed_out())
             };
             #[cfg(test)]
             state.parked_ids.retain(|&id| id != tid);
-            state.idle = state.idle.saturating_sub(1);
+            state.idle.retain(|w| !std::sync::Arc::ptr_eq(w, &wake));
             if state.fork_gen != my_gen {
                 exit.retired = true;
                 return;
@@ -5240,6 +5234,62 @@ mod tests {
         assert_eq!(budget, Some((4, 2, decode_worker_limit(4))));
     }
 
+    /// Keeps idle decode workers parked, whatever the time, until it is dropped.
+    #[cfg(not(target_family = "wasm"))]
+    struct HoldIdle;
+
+    #[cfg(not(target_family = "wasm"))]
+    impl HoldIdle {
+        fn enter() -> Self {
+            DECODE_POOL.lock().hold_idle = true;
+            Self
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    impl Drop for HoldIdle {
+        fn drop(&mut self) {
+            let mut state = DECODE_POOL.lock();
+            state.hold_idle = false;
+            state.idle.iter().for_each(|worker| worker.notify_one());
+        }
+    }
+
+    /// Tasks go to the decode workers that parked last, whose caches are warm, so the others expire.
+    #[cfg(all(threads, not(target_family = "wasm")))]
+    #[test]
+    fn decode_tasks_wake_the_workers_that_parked_last() {
+        use std::sync::{Arc, Barrier, mpsc};
+        crate::par::alone(30, || {
+            let _hold = HoldIdle::enter();
+            let parked = |n: usize| {
+                let state = DECODE_POOL.lock();
+                let state = DECODE_POOL.parked.wait_while(state, |s| s.parked_ids.len() < n).unwrap();
+                state.parked_ids.clone()
+            };
+            let run = |n: usize| {
+                let (tx, rx) = mpsc::channel();
+                let together = Arc::new(Barrier::new(n));
+                let task = |_| -> Box<dyn FnOnce() + Send> {
+                    let (tx, together) = (tx.clone(), together.clone());
+                    Box::new(move || {
+                        together.wait();
+                        tx.send(std::thread::current().id()).unwrap();
+                    })
+                };
+                DECODE_POOL.submit((0..n).map(task).collect());
+                rx.iter().take(n).collect::<std::collections::HashSet<_>>()
+            };
+            let already = DECODE_POOL.lock().parked_ids.len();
+            run(already + 4);
+            for n in [1, 1, 2, 1, 3, 2] {
+                let last: std::collections::HashSet<_> = parked(already + 4).into_iter().rev().take(n).collect();
+                assert_eq!(run(n), last);
+            }
+            true
+        });
+    }
+
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn concurrent_single_row_strip_reads_reuse_decode_workers_cleanly() {
@@ -5275,20 +5325,6 @@ mod tests {
 
             #[cfg(not(target_family = "wasm"))]
             {
-                struct HoldIdle;
-                impl HoldIdle {
-                    fn enter() -> Self {
-                        DECODE_POOL.lock().hold_idle = true;
-                        Self
-                    }
-                }
-                impl Drop for HoldIdle {
-                    fn drop(&mut self) {
-                        DECODE_POOL.lock().hold_idle = false;
-                        DECODE_POOL.wake.notify_all();
-                    }
-                }
-
                 let mut reader = crate::open_raster_lazy(&path_str).unwrap();
                 let read_and_record = |reader: &mut crate::LazyRaster, y0: usize| -> std::collections::HashSet<std::thread::ThreadId> {
                     *RECORDED_DECODE_WORKERS.lock().unwrap() = Some(Vec::new());
