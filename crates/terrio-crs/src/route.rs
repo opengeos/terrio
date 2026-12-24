@@ -1158,7 +1158,7 @@ fn unresolved_search(list: Vec<Leg>, a: u32, b: u32, ctx: &OperationContext) -> 
     // above), as the "<- 4326" cases of `wkt_unresolved.json` pin.
     if src.unresolved().is_some_and(|u| u.foreign_id) {
         let mut pivoted = false;
-        for code in reg.by_datum.get(&ga.datum).into_iter().flatten().copied() {
+        for &code in reg.geodetic_on(ga.datum) {
             if code == a {
                 if list.iter().any(|l| !l.op.ballpark) {
                     break;
@@ -1189,7 +1189,7 @@ fn unresolved_search(list: Vec<Leg>, a: u32, b: u32, ctx: &OperationContext) -> 
     // between the geographic 2D ones). Its own CRS's are the list's.
     let mut exclusive = false;
     let mut side = |g: &epsg::Geodetic, other: u32, same_name: bool, source_side: bool| {
-        let codes = reg.by_datum.get(&g.datum).into_iter().flatten().copied();
+        let codes = reg.geodetic_on(g.datum).iter().copied();
         if same_name {
             let named = |c: &u32| reg.geodetic.get(c).is_some_and(|n| n.name == g.name);
             for code in codes.clone().filter(named) {
@@ -1549,9 +1549,8 @@ fn superseded(reg: &epsg::Registry, ids: impl Iterator<Item = usize> + Clone, an
 /// that has some (then also of the next pairs while every chain found uses one of PROJ's own
 /// transformations).
 fn crs_code_chains(reg: &epsg::Registry, a: &epsg::Geodetic, b: &epsg::Geodetic, extents: &[[f64; 4]], all: bool) -> Vec<Found> {
-    let candidates = |g: &epsg::Geodetic| -> Vec<&epsg::Geodetic> {
-        reg.by_datum.get(&g.datum).into_iter().flatten().filter_map(|c| reg.geodetic.get(c)).collect()
-    };
+    let candidates =
+        |g: &epsg::Geodetic| -> Vec<&epsg::Geodetic> { reg.geodetic_on(g.datum).iter().filter_map(|c| reg.geodetic.get(c)).collect() };
     let (ca, cb) = (candidates(a), candidates(b));
     let mut found: Vec<Found> = Vec::new();
     let proj_only = |found: &[Found]| found.iter().all(|f| f.legs.iter().any(|&(i, _)| reg.ops[i].key.starts_with("PROJ:")));
@@ -1655,7 +1654,7 @@ fn datum_chains(reg: &epsg::Registry, a: &epsg::Geodetic, b: &epsg::Geodetic, ex
     // whether they leave the datum in reverse.
     let side = |datum: u32| -> HashMap<u32, Vec<(usize, bool)>> {
         let mut by: HashMap<u32, Vec<(usize, bool)>> = HashMap::new();
-        for code in reg.by_datum.get(&datum).into_iter().flatten() {
+        for code in reg.geodetic_on(datum) {
             for &i in reg.at.get(code).into_iter().flatten() {
                 let r = &reg.ops[i];
                 let (other, reverse) = if r.source == *code { (r.target, false) } else { (r.source, true) };

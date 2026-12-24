@@ -1148,7 +1148,7 @@ fn officially_named() -> &'static NameIndex {
             } else {
                 b'p'
             };
-            let current = !flags.contains('x');
+            let current = !is_deprecated(code);
             index.entry((kind, name.to_ascii_lowercase())).or_default().push((code, current));
         }
         index
@@ -1190,13 +1190,21 @@ pub(crate) fn datums_written_as(name: &str) -> &'static [u32] {
     datum_names().1.get(&datum_key(name)).map_or(&[], Vec::as_slice)
 }
 
-/// The EPSG geographic 2D CRSs on a datum, current ones first (as PROJ ranks deprecated CRSs
-/// after them), each in order of code.
-pub(crate) fn geographic_on(datum: u32) -> &'static [u32] {
-    static INDEX: OnceLock<HashMap<u32, Vec<u32>>> = OnceLock::new();
-    let index = INDEX.get_or_init(|| {
+/// The CRSs on a datum, indexed once across `epsg` lookups and transformation chaining.
+#[derive(Debug, Default)]
+struct DatumCrss {
+    /// EPSG geographic 2D CRSs on the datum, current ones first, each in order of code.
+    geographic_2d: Vec<u32>,
+    /// Current geodetic CRSs (geographic 2D or 3D, or geocentric, including NKG) on the datum,
+    /// in order of code, through which PROJ chains transformations.
+    geodetic_current: Vec<u32>,
+}
+
+fn datum_crss() -> &'static HashMap<u32, DatumCrss> {
+    static INDEX: OnceLock<HashMap<u32, DatumCrss>> = OnceLock::new();
+    INDEX.get_or_init(|| {
         let t = table();
-        let mut index = HashMap::<u32, Vec<u32>>::new();
+        let mut index = HashMap::<u32, DatumCrss>::new();
         for &(code, line) in &t.crs_lines {
             let Some([_, datum_field, geog, _, _, flags, _, proj]) = crs_fields(t, line) else { continue };
             if geog.parse() == Ok(code)
@@ -1204,13 +1212,38 @@ pub(crate) fn geographic_on(datum: u32) -> &'static [u32] {
                 && proj.starts_with("+proj=longlat")
                 && let Ok(d) = datum_field.parse::<u32>()
             {
-                index.entry(d).or_default().push(code);
+                index.entry(d).or_default().geographic_2d.push(code);
             }
         }
-        index.values_mut().for_each(|c| c.sort_unstable_by_key(|c| (is_deprecated(*c), *c)));
+        for &(start, end) in &t.geodetic {
+            let f: Vec<&str> = t.text[start..end].splitn(4, '\t').collect();
+            let [code, datum, kind, _] = f[..] else { continue };
+            let kind = kind.strip_suffix('x').unwrap_or(kind);
+            if !matches!(kind, "2" | "3" | "g") {
+                continue;
+            }
+            let (Ok(code), Ok(datum)) = (code.parse::<u32>(), datum.parse::<u32>()) else { continue };
+            if !is_deprecated(code) {
+                index.entry(datum).or_default().geodetic_current.push(code);
+            }
+        }
+        for crss in index.values_mut() {
+            crss.geographic_2d.sort_unstable_by_key(|c| (is_deprecated(*c), *c));
+            crss.geodetic_current.sort_unstable();
+        }
         index
-    });
-    index.get(&datum).map_or(&[], Vec::as_slice)
+    })
+}
+
+/// The EPSG geographic 2D CRSs on a datum, current ones first (as PROJ ranks deprecated CRSs
+/// after them), each in order of code.
+pub(crate) fn geographic_on(datum: u32) -> &'static [u32] {
+    datum_crss().get(&datum).map_or(&[], |d| d.geographic_2d.as_slice())
+}
+
+/// The current geodetic CRSs (geographic 2D or 3D, or geocentric) on a datum, in order of code.
+pub(crate) fn geodetic_on(datum: u32) -> &'static [u32] {
+    datum_crss().get(&datum).map_or(&[], |d| d.geodetic_current.as_slice())
 }
 
 /// Whether an EPSG geographic 2D CRS is on a datum: `!geographic_on(datum).is_empty()`, without
@@ -1298,11 +1331,16 @@ pub(crate) struct Registered {
 #[derive(Debug, Default)]
 pub(crate) struct Registry {
     pub geodetic: HashMap<u32, Geodetic>,
-    /// The codes of the geodetic CRSs of each datum, in order.
-    pub by_datum: HashMap<u32, Vec<u32>>,
     pub ops: Vec<Registered>,
     /// The indices in `ops` of the transformations registered from or to each CRS.
     pub at: HashMap<u32, Vec<usize>>,
+}
+
+impl Registry {
+    /// The current geodetic CRSs on a datum, in order of code.
+    pub(crate) fn geodetic_on(&self, datum: u32) -> &'static [u32] {
+        geodetic_on(datum)
+    }
 }
 
 /// The geodetic CRSs and the transformations PROJ's database registers between them, which
@@ -1316,8 +1354,8 @@ pub(crate) fn registry() -> &'static Registry {
             let f: Vec<&str> = t.text[start..end].splitn(4, '\t').collect();
             let [code, datum, kind, name] = f[..] else { continue };
             // A deprecated CRS is chained from or to itself, not through, as PROJ's datum pivot
-            // goes through the current CRSs of a datum.
-            let (kind, deprecated) = kind.strip_suffix('x').map_or((kind, false), |k| (k, true));
+            // goes through the current CRSs of a datum (see `geodetic_on`).
+            let kind = kind.strip_suffix('x').unwrap_or(kind);
             let kind = match kind {
                 "2" => GeodeticKind::Geographic2D,
                 "3" => GeodeticKind::Geographic3D,
@@ -1325,12 +1363,8 @@ pub(crate) fn registry() -> &'static Registry {
                 _ => continue,
             };
             let (Ok(code), Ok(datum)) = (code.parse(), datum.parse()) else { continue };
-            if !deprecated {
-                r.by_datum.entry(datum).or_default().push(code);
-            }
             r.geodetic.insert(code, Geodetic { code, datum, kind, name: name.to_string() });
         }
-        r.by_datum.values_mut().for_each(|c| c.sort_unstable());
         let codes = |s: &str| s.split(',').filter_map(|v| v.parse().ok()).collect::<Vec<u32>>();
         for &(start, end) in &t.registered {
             let f: Vec<&str> = t.text[start..end].split('\t').collect();
@@ -1784,5 +1818,33 @@ mod tests {
         assert!(e.proj.starts_with("+proj=aea") && !e.ops.is_empty());
         assert!(esri(4326).is_none() && get(54009).is_none());
         assert_eq!(esri_named("World Mollweide"), vec![54009]);
+    }
+
+    #[test]
+    fn epsg_deprecation_agrees_across_tables() {
+        let t = table();
+        for &(code, line) in &t.crs_lines {
+            let [_, _, _, _, _, flags, _, _] = crs_fields(t, line).unwrap();
+            assert_eq!(is_deprecated(code), flags.contains('x'), "C line EPSG:{code}");
+        }
+        for &(start, end) in &t.geodetic {
+            let f: Vec<&str> = t.text[start..end].splitn(4, '\t').collect();
+            let [code, _, kind, _] = f[..] else { continue };
+            let code: u32 = code.parse().unwrap();
+            assert_eq!(is_deprecated(code), kind.ends_with('x'), "E line {code}");
+        }
+        for entry in crate::list_crs(&crate::CrsQuery { authorities: vec!["EPSG".into()], include_deprecated: true, ..Default::default() })
+        {
+            assert_eq!(is_deprecated(entry.code), entry.deprecated, "catalog EPSG:{}", entry.code);
+        }
+    }
+
+    #[test]
+    fn unified_datum_index_orders_geographic_2d_and_current_geodetic() {
+        assert_eq!(geographic_on(6152), &[4152]);
+        assert_eq!(registry().geodetic_on(6326), &[4326, 4978, 4979]);
+        assert!(!registry().geodetic_on(6152).contains(&8449));
+        let wgs72 = geographic_on(6322);
+        assert!(wgs72.windows(2).all(|w| (is_deprecated(w[0]), w[0]) <= (is_deprecated(w[1]), w[1])));
     }
 }

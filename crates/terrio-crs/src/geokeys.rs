@@ -352,7 +352,7 @@ fn geographic_2d_of(code: u32) -> Option<u32> {
     let r = crate::epsg::registry();
     let g = r.geodetic.get(&code).filter(|g| g.kind == Geographic3D)?;
     // The datum's CRSs, by code (sorted when the registry is read).
-    r.by_datum.get(&g.datum)?.iter().copied().find(|c| r.geodetic.get(c).is_some_and(|t| t.kind == Geographic2D && t.name == g.name))
+    r.geodetic_on(g.datum).iter().copied().find(|c| r.geodetic.get(c).is_some_and(|t| t.kind == Geographic2D && t.name == g.name))
 }
 
 /// The EPSG code of a user-defined projected CRS, from its projection code (UTM zones) or its
