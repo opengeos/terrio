@@ -186,6 +186,12 @@ NULL
 }
 
 
+`tr_vect_arrow_schema_impl` <- function(`v`, `schema_xptr`, `geometry_encoding`, `coordinates`, `geometry_column`, `fid_column`) {
+  `v` <- .savvy_extract_ptr(`v`, "terrio::TrVect")
+  invisible(.Call(savvy_tr_vect_arrow_schema_impl__impl, `v`, `schema_xptr`, `geometry_encoding`, `coordinates`, `geometry_column`, `fid_column`))
+}
+
+
 `tr_vect_from_arrow_ipc_impl` <- function(`ipc_bytes`, `layer_name`, `crs`) {
   .savvy_wrap_TrVect(.Call(savvy_tr_vect_from_arrow_ipc_impl__impl, `ipc_bytes`, `layer_name`, `crs`))
 }
