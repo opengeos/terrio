@@ -74,5 +74,7 @@ r <- tr_raster(matrix(seq_len(16), 4, 4, byrow = TRUE),
              ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4), crs = "EPSG:4326")
 z <- tr_vector("POLYGON ((0.5 0.5, 3.5 0.5, 3.5 3.5, 0.5 3.5, 0.5 0.5))",
              crs = "EPSG:4326")
-as.data.frame(tr_zonal_stats(z, r, stats = c("mean", "min", "max", "quantile_50"), fractional = TRUE))
+as.data.frame(tr_zonal_stats(
+  z, r, stats = c("mean", "min", "max", "quantile_50"), fractional = TRUE
+))
 }
