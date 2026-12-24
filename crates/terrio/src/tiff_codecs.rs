@@ -710,11 +710,9 @@ impl ChunkCodec {
         }
         let r = dec.inner();
         r.seek(SeekFrom::Start(offset))?;
-        // Room for the stored bytes, up to the chunk's size: past it the buffer grows as bytes arrive, so that a
-        // corrupt byte count allocates no more than the chunk or the file holds.
+        // The buffer grows as bytes arrive: a corrupt byte count allocates no more than the file holds. Its size
+        // is then one of few, which the memory of an earlier one fits: buffers of the exact sizes took 5 MB more.
         let mut raw = Vec::new();
-        let room = usize::try_from(count).unwrap_or(usize::MAX).min(self.decoded_size(w, h)?);
-        fallible::reserve(&mut raw, room, "a TIFF chunk's stored bytes")?;
         r.take(count).read_to_end(&mut raw)?;
         if raw.len() as u64 != count {
             return Err(invalid(format!("TIFF chunk {idx}: {} bytes, {count} expected", raw.len())));
