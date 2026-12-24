@@ -1901,9 +1901,11 @@ impl SpatialRef {
         // identified as EPSG:27700, is 3.1 m from it).
         let (shift, cached_wkt_proj) = own_towgs84_and_proj(self);
         // A WKT 2 `BOUNDCRS` whose transformation `+towgs84` only approximates (Molodensky-Badekas,
-        // a full rotation matrix), or to another datum than WGS 84: neither its code nor
-        // GeogTOWGS84GeoKey, but its WKT.
-        let beyond_towgs84 = bound_beyond_towgs84(self);
+        // a full rotation matrix), or to another datum than WGS 84 (directly or as the horizontal
+        // component of a compound CRS): neither its code nor GeogTOWGS84GeoKey, but its WKT.
+        let beyond_towgs84 = bound_beyond_towgs84(self)
+            || (self.wkt.as_deref().is_some_and(|w| crate::keywords::is(crate::keywords::root_key(w), crate::keywords::COMPOUND_CRS))
+                && compound_horizontal_crs(self).is_some_and(|h| bound_beyond_towgs84(&h)));
         let declared = self.wkt.as_deref().and_then(crate::declared_epsg);
         let registered =
             self.epsg.filter(|c| !engineering && !beyond_towgs84 && (shift.is_none() || declared == Some(*c))).and_then(horizontal_geokey);
@@ -1912,10 +1914,7 @@ impl SpatialRef {
         // a horizontal key reads as another CRS.
         // Not one whose horizontal CRS is a `BOUNDCRS` GeogTOWGS84GeoKey cannot carry: its WKT
         // keeps the shift.
-        let compound = (!engineering).then(|| self.compound_parts()).flatten().and_then(|(h, v)| {
-            if compound_horizontal_crs(self).is_some_and(|h| bound_beyond_towgs84(&h)) {
-                return None;
-            }
+        let compound = (!engineering && !beyond_towgs84).then(|| self.compound_parts()).flatten().and_then(|(h, v)| {
             let (h, geographic) = horizontal_geokey(h)?;
             Some((h, u16::try_from(gdal_code(v)?).ok()?, geographic))
         });
@@ -2340,15 +2339,28 @@ mod tests {
     fn boundcrs_beyond_towgs84_is_retained_as_esri_pe_wkt() {
         let to_ed50 = r#"BOUNDCRS[SOURCECRS[GEOGCRS["OSGB36",DATUM["Ordnance Survey of Great Britain 1936",ELLIPSOID["Airy 1830",6377563.396,299.3249646,LENGTHUNIT["metre",1]]],CS[ellipsoidal,2],AXIS["latitude",north,ORDER[1]],AXIS["longitude",east,ORDER[2]],ANGLEUNIT["degree",0.0174532925199433]]],TARGETCRS[GEOGCRS["ED50",DATUM["European Datum 1950",ELLIPSOID["International 1924",6378388,297,LENGTHUNIT["metre",1]]],CS[ellipsoidal,2],AXIS["latitude",north,ORDER[1]],AXIS["longitude",east,ORDER[2]],ANGLEUNIT["degree",0.0174532925199433]]],ABRIDGEDTRANSFORMATION["to ED50",METHOD["Geocentric translations (geog2D domain)",ID["EPSG",9603]],PARAMETER["X-axis translation",10.0,ID["EPSG",8605]],PARAMETER["Y-axis translation",20.0,ID["EPSG",8606]],PARAMETER["Z-axis translation",30.0,ID["EPSG",8607]]]]"#;
         let molodensky_badekas = r#"BOUNDCRS[SOURCECRS[GEOGCRS["custom",DATUM["custom",ELLIPSOID["International 1924",6378388,297,LENGTHUNIT["metre",1]]],CS[ellipsoidal,2],AXIS["latitude",north,ORDER[1]],AXIS["longitude",east,ORDER[2]],ANGLEUNIT["degree",0.0174532925199433]]],TARGETCRS[GEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],CS[ellipsoidal,2],AXIS["latitude",north,ORDER[1]],AXIS["longitude",east,ORDER[2]],ANGLEUNIT["degree",0.0174532925199433]]],ABRIDGEDTRANSFORMATION["mb",METHOD["Molodensky-Badekas (CF geog2D domain)",ID["EPSG",9636]],PARAMETER["X-axis translation",-145.907,ID["EPSG",8605]],PARAMETER["Y-axis translation",505.034,ID["EPSG",8606]],PARAMETER["Z-axis translation",685.756,ID["EPSG",8607]],PARAMETER["X-axis rotation",-1.162,ID["EPSG",8608]],PARAMETER["Y-axis rotation",2.347,ID["EPSG",8609]],PARAMETER["Z-axis rotation",1.592,ID["EPSG",8610]],PARAMETER["Scale difference",6.342,ID["EPSG",8611]],PARAMETER["Ordinate 1 of evaluation point",3602840.2,ID["EPSG",8617]],PARAMETER["Ordinate 2 of evaluation point",-317014.4,ID["EPSG",8618]],PARAMETER["Ordinate 3 of evaluation point",5172264.6,ID["EPSG",8619]]]]"#;
+        let compound_uncoded = format!(
+            r#"COMPOUNDCRS["custom + local height",{molodensky_badekas},VERTCRS["local height",VDATUM["local"],CS[vertical,1],AXIS["gravity-related height (H)",up,LENGTHUNIT["metre",1]]]]"#
+        );
+        let compound_coded_parts = format!(
+            r#"COMPOUNDCRS["OSGB36 to ED50 + ODN height",{to_ed50},VERTCRS["ODN height",VDATUM["Ordnance Datum Newlyn"],CS[vertical,1],AXIS["gravity-related height (H)",up,LENGTHUNIT["metre",1]],ID["EPSG",5701]]]"#
+        );
 
-        for wkt in [to_ed50, molodensky_badekas] {
+        for (wkt, expected_prefix) in [
+            (to_ed50, "ESRI PE String = BOUNDCRS["),
+            (molodensky_badekas, "ESRI PE String = BOUNDCRS["),
+            (compound_uncoded.as_str(), "ESRI PE String = COMPOUNDCRS["),
+            (compound_coded_parts.as_str(), "ESRI PE String = COMPOUNDCRS["),
+        ] {
             let crs = SpatialRef::from_wkt(wkt);
             let keys = crs.to_geokeys().unwrap();
             let short = |id: u16| keys.shorts.iter().find_map(|(k, val)| (*k == id).then_some(*val));
             let pe = keys.ascii.iter().find_map(|(k, val)| (*k == 3073).then_some(val.as_str())).unwrap();
             assert_eq!(short(1024), Some(USER_DEFINED), "{wkt}");
             assert_eq!(short(2048), None, "{wkt}");
-            assert!(pe.starts_with("ESRI PE String = BOUNDCRS["), "{pe}");
+            assert_eq!(short(3072), None, "{wkt}");
+            assert_eq!(short(4096), None, "{wkt}");
+            assert!(pe.starts_with(expected_prefix), "{pe}");
         }
     }
 }
