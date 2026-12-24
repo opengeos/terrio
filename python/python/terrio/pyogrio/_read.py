@@ -431,10 +431,8 @@ def _numbers(values: list, dtype) -> np.ndarray:
 def _field(name: str, ftype: str, width: int, driver: str, values: list):
     """`(ogr_type, ogr_subtype, dtype, array)` of a field read by terrio."""
     if ftype == "Integer":
-        if driver == "ESRI Shapefile":
-            wide = width >= 10
-        else:
-            wide = any(v is not None and not _INT32[0] <= v <= _INT32[1] for v in values)
+        # The readers give a field its file declares as 64-bit a width of 10 or more.
+        wide = width >= 10 or any(v is not None and not _INT32[0] <= v <= _INT32[1] for v in values)
         dtype = "int64" if wide else "int32"
         return (
             ("OFTInteger64" if wide else "OFTInteger"),

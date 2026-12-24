@@ -1,10 +1,9 @@
 //! Zone membership on one raster grid, computed once and shared by every band of every raster on
 //! that grid: each zone's pixels as row spans, with their coverage fractions.
 
-use super::super::rasterize::{Grid, RasterizeOptions, rasterize};
 use crate::crs::{SpatialRef, Transformer};
 use crate::vector::Ring;
-use crate::{DataType, Error, Feature, Geometry, Layer, LazyRaster, Result};
+use crate::{Error, Feature, Geometry, Layer, LazyRaster, Result};
 
 /// A raster grid: zones computed for one grid apply to any raster with an equal key.
 #[derive(Debug, Clone)]
@@ -94,7 +93,10 @@ pub(super) fn build(layer: &Layer, grid: &GridKey, all_touched: bool, fractional
         |transform, &i| -> Result<Option<Zone>> {
             let transform = transform.as_ref().map_err(|e| Error::Crs(e.to_string()))?.as_ref();
             let f = &layer.features[i];
-            zone(f, i, grid, &inv, transform, all_touched, fractional).map_err(|e| Error::InvalidArgument(format!("zone {}: {e}", f.fid)))
+            zone(f, i, grid, &inv, transform, all_touched, fractional).map_err(|e| match e {
+                Error::ResourceLimit(m) => Error::ResourceLimit(format!("zone {}: {m}", f.fid)),
+                e => Error::InvalidArgument(format!("zone {}: {e}", f.fid)),
+            })
         },
     );
     let mut zones: Vec<Zone> = zones.into_iter().filter_map(Result::transpose).collect::<Result<_>>()?;
@@ -141,30 +143,7 @@ fn zone(
     let (cols, rows) = (end_col - col, end_row - row);
     let crosses = bbox.min_x < 0.0 || bbox.max_x > grid.cols as f64 || bbox.max_y > 0.0 || -bbox.min_y > grid.rows as f64;
     let on_grid = if crosses { share_on_grid(&geometry, grid) } else { 1.0 };
-    // A pixel mask becomes spans as it is: a byte per pixel of the zone's bounding box.
-    let spans = if fractional {
-        #[cfg(feature = "vector-ops")]
-        {
-            spans(&super::fractional::coverage(&geometry, col, row, cols, rows), col, row, cols)
-        }
-        #[cfg(not(feature = "vector-ops"))]
-        {
-            return Err(Error::disabled("vector-ops"));
-        }
-    } else {
-        let mut layer = Layer::new("zone");
-        layer.features.push(Feature { fid: 1, geometry: Some(geometry), attributes: Vec::new() });
-        let options = RasterizeOptions {
-            burn_values: vec![1.0],
-            data_type: Some(DataType::U8),
-            all_touched,
-            grid: Some(Grid { cols, rows, geo_transform: [col as f64, 1.0, 0.0, -(row as f64), 0.0, -1.0], crs: SpatialRef::default() }),
-            ..Default::default()
-        };
-        let mask = rasterize(&[layer], &options)?;
-        let crate::raster::RasterData::U8(pixels) = mask.raster.data else { unreachable!() };
-        spans(&pixels, col, row, cols)
-    };
+    let spans = zone_spans(&geometry, (col, row), (cols, rows), all_touched, fractional)?;
     if spans.is_empty() {
         return Ok(None);
     }
@@ -206,7 +185,7 @@ fn share_on_grid(geometry: &Geometry, grid: &GridKey) -> f64 {
 /// Sutherland–Hodgman: `ring` clipped to the half-plane `p[axis] >= v` (`keep_above`) or
 /// `p[axis] <= v`. The output may run along the clip line, but its signed area is exactly the
 /// part of the ring inside the half-plane, holes and concave rings included.
-pub(super) fn clip(ring: &[[f64; 2]], out: &mut Vec<[f64; 2]>, axis: usize, v: f64, keep_above: bool) {
+fn clip(ring: &[[f64; 2]], out: &mut Vec<[f64; 2]>, axis: usize, v: f64, keep_above: bool) {
     out.clear();
     let inside = |p: &[f64; 2]| if keep_above { p[axis] >= v } else { p[axis] <= v };
     let Some(mut prev) = ring.last().copied() else { return };
@@ -225,7 +204,7 @@ pub(super) fn clip(ring: &[[f64; 2]], out: &mut Vec<[f64; 2]>, axis: usize, v: f
 }
 
 /// Signed area of a ring, relative to (`x0`, `y0`) to keep cell-sized areas precise.
-pub(super) fn shoelace(ring: &[[f64; 2]], x0: f64, y0: f64) -> f64 {
+fn shoelace(ring: &[[f64; 2]], x0: f64, y0: f64) -> f64 {
     let Some(&last) = ring.last() else { return 0. };
     let (mut px, mut py) = (last[0] - x0, last[1] - y0);
     let mut twice = 0.;
@@ -237,30 +216,77 @@ pub(super) fn shoelace(ring: &[[f64; 2]], x0: f64, y0: f64) -> f64 {
     twice / 2.
 }
 
-/// Row-major spans of a cropped coverage window at (`col`, `row`): runs of full coverage merged,
-/// each partial cell alone, uncovered cells left out.
-fn spans<T: Copy + Into<f64>>(coverage: &[T], col: usize, row: usize, cols: usize) -> Vec<Span> {
-    let mut spans: Vec<Span> = Vec::new();
-    for (r, line) in coverage.chunks(cols).enumerate() {
-        for (c, v) in line.iter().enumerate() {
-            let v: f64 = (*v).into();
-            if v == 0.0 {
-                continue;
-            }
-            let (row, col) = ((row + r) as u32, (col + c) as u32);
-            if let Some(last) = spans.last_mut().filter(|s| v == 1.0 && s.coverage == 1.0 && s.row == row && s.col + s.len == col) {
-                last.len += 1;
-            } else {
-                spans.push(Span { row, col, len: 1, coverage: v });
-            }
+/// The spans of `geometry`, in pixel space (`y` minus the row), within the window of `cols` by
+/// `rows` pixels at (`col`, `row`).
+fn zone_spans(
+    geometry: &crate::Geometry,
+    (col, row): (usize, usize),
+    (cols, rows): (usize, usize),
+    all_touched: bool,
+    fractional: bool,
+) -> Result<Vec<Span>> {
+    // Spans come straight from scanlines: memory follows the zone's boundary and spans (and,
+    // for fractional coverage, one row of the window), not its bounding box's area.
+    let mut spans = Spans::default();
+    if fractional {
+        #[cfg(feature = "vector-ops")]
+        super::fractional::coverage(geometry, col, row, cols, rows, |r, c, len, v| spans.push(r, c, len, v))?;
+        #[cfg(not(feature = "vector-ops"))]
+        return Err(Error::disabled("vector-ops"));
+    } else {
+        let gt = [col as f64, 1.0, 0.0, -(row as f64), 0.0, -1.0];
+        // Runs come row by row, overlapping and adjacent runs of a row merged, as the pixels
+        // of a mask would.
+        let runs = super::super::rasterize::burned_runs(geometry, gt, (cols, rows), all_touched)?;
+        spans.0.try_reserve_exact(runs.len()).map_err(|_| too_many_spans(runs.len()))?;
+        for (r, first, last) in runs {
+            spans.push(row + r as usize, col + first as usize, (last + 1 - first) as usize, 1.0);
         }
     }
-    spans
+    Ok(spans.0)
 }
+
+fn too_many_spans(n: usize) -> Error {
+    Error::ResourceLimit(format!("{n} spans are too many for a zone"))
+}
+
+/// Row-major spans, built in order: runs of full coverage merged, each partial cell alone.
+#[derive(Default)]
+struct Spans(Vec<Span>);
+
+impl Spans {
+    /// Appends `len` cells of row `row` from column `col`, after any cell already pushed.
+    fn push(&mut self, row: usize, col: usize, len: usize, coverage: f64) {
+        let (row, col, len) = (row as u32, col as u32, len as u32);
+        match self.0.last_mut() {
+            Some(last) if coverage == 1.0 && last.coverage == 1.0 && last.row == row && last.col + last.len == col => last.len += len,
+            _ => self.0.push(Span { row, col, len, coverage }),
+        }
+    }
+}
+
+#[cfg(all(test, feature = "vector-ops"))]
+#[path = "zonal_index_tests.rs"]
+mod index_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{Span, spans};
+    use super::{Span, Spans};
+
+    /// Row-major spans of a dense coverage window at (`col`, `row`), as zones were built from
+    /// a byte (binary) or `f64` (fractional) per pixel of their bounding box.
+    pub(super) fn spans<T: Copy + Into<f64>>(coverage: &[T], col: usize, row: usize, cols: usize) -> Vec<Span> {
+        let mut spans = Spans::default();
+        for (r, line) in coverage.chunks(cols).enumerate() {
+            for (c, v) in line.iter().enumerate() {
+                let v: f64 = (*v).into();
+                if v != 0.0 {
+                    spans.push(row + r, col + c, 1, v);
+                }
+            }
+        }
+        spans.0
+    }
 
     #[test]
     fn spans_merge_full_runs_and_keep_partial_cells_alone() {

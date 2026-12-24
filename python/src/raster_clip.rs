@@ -98,9 +98,15 @@ fn clip_raster(
     // Every input, as the CLI: writing over a `{dst}.msk` or `.ovr` that one of them is must not delete it.
     let inputs: Vec<&Bound<'_, PyAny>> = std::iter::once(src).chain(like).collect();
     // A path, or a Raster read lazily or with a dataset mask, is clipped by window, with that mask.
+    // If another thread holds the raster mutably, `try_borrow` fails; pass `r` to `with_reader`
+    // so it can take a spare reader from `_readers` (or raise cleanly when none is available).
     let windowed = match src.cast::<PyRaster>() {
-        Ok(r) if r.borrow().inner.is_lazy() || r.borrow().inner.has_mask() => Some(r),
-        _ => None,
+        Ok(r) => match r.try_borrow() {
+            Ok(b) if b.inner.is_lazy() || b.inner.has_mask() => Some(r),
+            Ok(_) => None,
+            Err(_) => Some(r),
+        },
+        Err(_) => None,
     };
     let (out, mask) = match (&path, windowed) {
         (Some(p), _) => crate::with_warnings(py, || clip_lazy(&mut terrio::open_raster_lazy(p)?, &o))?,

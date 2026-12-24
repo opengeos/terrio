@@ -304,7 +304,7 @@ pub fn validity(layer: &Layer) -> Layer {
 /// # Ok::<(), terrio::Error>(())
 /// ```
 pub fn make_valid(layer: &Layer) -> Result<Layer> {
-    map_layer(layer, repair)
+    map_layer(layer, |g| repair(g).map(Some))
 }
 
 /// Coordinate cleanup options. Defaults remove consecutive XY duplicates, close polygon
@@ -326,22 +326,23 @@ pub struct CleanOptions {
 /// # Ok::<(), terrio::Error>(())
 /// ```
 pub fn clean(layer: &Layer, options: &CleanOptions) -> Result<Layer> {
-    if !options.snap_grid.is_finite() || options.snap_grid < 0.0 {
+    validate_snap_grid(options.snap_grid)?;
+    map_layer(layer, |g| clean_and_repair(g, options.snap_grid))
+}
+
+pub(crate) fn validate_snap_grid(snap_grid: f64) -> Result<()> {
+    if !snap_grid.is_finite() || snap_grid < 0.0 {
         return Err(Error::InvalidArgument("snap grid spacing must be finite and nonnegative".into()));
     }
-    map_layer(layer, |g| {
-        finite(g)?;
-        let g = clean_geometry(g, options.snap_grid)?;
-        repair(&g)
-    })
-    .map(|mut out| {
-        for f in &mut out.features {
-            if f.geometry.as_ref().is_some_and(|g| g.all_coords().is_empty()) {
-                f.geometry = None;
-            }
-        }
-        out
-    })
+    Ok(())
+}
+
+/// The geometry [`clean`] gives a feature: `None` when nothing is left of it.
+pub(crate) fn clean_and_repair(g: &Geometry, snap_grid: f64) -> Result<Option<Geometry>> {
+    validate_snap_grid(snap_grid)?;
+    finite(g)?;
+    let g = repair(&clean_geometry(g, snap_grid)?)?;
+    Ok((!g.all_coords().is_empty()).then_some(g))
 }
 
 fn attributes(layer: &Layer, f: &Feature) -> Vec<FieldValue> {
@@ -350,7 +351,7 @@ fn attributes(layer: &Layer, f: &Feature) -> Vec<FieldValue> {
     values
 }
 
-fn map_layer(layer: &Layer, transform: impl Fn(&Geometry) -> Result<Geometry>) -> Result<Layer> {
+fn map_layer(layer: &Layer, transform: impl Fn(&Geometry) -> Result<Option<Geometry>>) -> Result<Layer> {
     let mut out = header(layer, None);
     for f in &layer.features {
         let geometry = f
@@ -363,7 +364,8 @@ fn map_layer(layer: &Layer, transform: impl Fn(&Geometry) -> Result<Geometry>) -
                     other => other,
                 })
             })
-            .transpose()?;
+            .transpose()?
+            .flatten();
         out.features.push(Feature { fid: f.fid, geometry, attributes: attributes(layer, f) });
     }
     Ok(out)

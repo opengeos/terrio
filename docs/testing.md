@@ -3311,7 +3311,14 @@ source's `AREA_OR_POINT` is left out (`gdal_translate`'s GeoTIFF copy declares
 `NODATA_VALUES`, `CACHE_PATH`) are frozen in
 `dataset_items_are_copied_as_gdal_translate_copies_them`, and
 `dataset_items_agree_read_whole_by_window_and_by_strips` checks that whole,
-window and strip-written outputs copy the same items:
+window and strip-written outputs copy the same items.
+
+The items, band descriptions and units that `terrio warp` and `terrio raster-clip` keep of
+`usgs_dem.tif`, with items added, are compared exactly with those of `gdalwarp` and `gdal raster
+clip` (GDAL 3.13.3): one source, `--nomd`, `--dstalpha`, two sources in both orders, a bounding box
+and a polygon. The one difference allowed is the band unit of a bounding-box clip, which GDAL loses
+(as `gdal_translate -srcwin` does) and terrio keeps. The sources have no dataset `STATISTICS_*` or
+`TIFFTAG_*` items, which GDAL copies and terrio does not:
 
 ```sh
 python scripts/conformance.py ../terrio-data --only pam-metadata --strict

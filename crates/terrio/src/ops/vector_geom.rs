@@ -254,6 +254,13 @@ pub enum GeometryOp {
     /// Repairs invalid geometries while keeping already-valid ones (see
     /// [`crate::ops::topology::make_valid`]).
     MakeValid,
+    /// Removes consecutive duplicate vertices and collapsed parts, optionally snaps to a grid, and
+    /// repairs invalid polygons (see [`crate::ops::topology::clean`]). A feature of which nothing
+    /// is left keeps its attributes and a null geometry.
+    Clean {
+        /// Grid spacing in CRS coordinate units (finite and non-negative; 0 disables snapping).
+        snap_grid: f64,
+    },
     /// Planar XY buffer around valid geometries (see [`crate::ops::topology::buffer`]).
     Buffer {
         /// Buffer offset in CRS coordinate units (finite; negative erodes polygons).
@@ -310,7 +317,13 @@ impl GeometryOp {
         #[cfg(not(feature = "vector-ops"))]
         if matches!(
             self,
-            Self::Simplify { .. } | Self::ConvexHull | Self::ConcaveHull(_) | Self::MakeValid | Self::Buffer { .. } | Self::Validity
+            Self::Simplify { .. }
+                | Self::ConvexHull
+                | Self::ConcaveHull(_)
+                | Self::MakeValid
+                | Self::Clean { .. }
+                | Self::Buffer { .. }
+                | Self::Validity
         ) {
             return Err(Error::disabled("vector-ops"));
         }
@@ -328,6 +341,8 @@ impl GeometryOp {
             }
             #[cfg(feature = "vector-ops")]
             Self::Buffer { distance, quadrant_segments } => super::topology::validate_buffer_options(*distance, *quadrant_segments),
+            #[cfg(feature = "vector-ops")]
+            Self::Clean { snap_grid } => super::topology::validate_snap_grid(*snap_grid),
             Self::SetGeomType(o) => o.validate(),
             _ => Ok(()),
         }
@@ -360,7 +375,7 @@ impl GeometryOp {
     /// `MultiLineString`, `MultiPolygon`).
     pub fn layer_type(&self, t: Option<GeometryType>) -> Option<GeometryType> {
         match self {
-            Self::ConvexHull | Self::MakeValid => None,
+            Self::ConvexHull | Self::MakeValid | Self::Clean { .. } => None,
             Self::Centroid | Self::Vertices => Some(GeometryType::Point),
             Self::Singlepart => super::geometry::singlepart_layer_type(t),
             Self::Buffer { .. } => Some(GeometryType::MultiPolygon),
@@ -372,8 +387,9 @@ impl GeometryOp {
     }
 
     /// Applies the operation to a geometry, for a layer declared as `layer_type` (the input's).
-    /// `None` means no output geometry (an empty input to [`GeometryOp::Centroid`], or a skipped
-    /// feature in [`GeometryOp::SetGeomType`]).
+    /// `None` means no output geometry (an empty input to [`GeometryOp::Centroid`], a geometry
+    /// [`GeometryOp::Clean`] leaves nothing of, or a skipped feature in
+    /// [`GeometryOp::SetGeomType`]).
     pub fn apply_geometry(&self, g: Geometry, layer_type: Option<GeometryType>) -> Result<Option<Geometry>> {
         Ok(Some(match self {
             #[cfg(feature = "vector-ops")]
@@ -434,13 +450,15 @@ impl GeometryOp {
             #[cfg(feature = "vector-ops")]
             Self::MakeValid => super::topology::repair(&g)?,
             #[cfg(feature = "vector-ops")]
+            Self::Clean { snap_grid } => return super::topology::clean_and_repair(&g, *snap_grid),
+            #[cfg(feature = "vector-ops")]
             Self::Buffer { distance, quadrant_segments } => {
                 super::topology::buffer_single_geometry(&g, None, *distance, *quadrant_segments)?
             }
             #[cfg(feature = "vector-ops")]
             Self::Validity => return Err(Error::Unsupported("the validity operation adds fields: use apply or apply_feature".into())),
             #[cfg(not(feature = "vector-ops"))]
-            Self::MakeValid | Self::Buffer { .. } | Self::Validity => {
+            Self::MakeValid | Self::Clean { .. } | Self::Buffer { .. } | Self::Validity => {
                 let _ = layer_type;
                 return Err(Error::disabled("vector-ops"));
             }
@@ -510,6 +528,8 @@ impl GeometryOp {
                     f.geometry = Some(g);
                     Ok(Some(f))
                 }
+                // The feature is kept, without a geometry.
+                Ok(None) if matches!(self, Self::Clean { .. }) => Ok(Some(f)),
                 Ok(None) => Ok(None),
                 Err(Error::InvalidArgument(m)) => Err(Error::InvalidArgument(format!("feature {}: {m}", f.fid))),
                 Err(Error::InvalidData(m)) => Err(Error::InvalidData(format!("feature {}: {m}", f.fid))),
@@ -522,31 +542,35 @@ impl GeometryOp {
     /// chunk-level parallelism, borrowing input geometries without cloning attributes or inputs.
     fn apply_geometries_parallel(&self, features: &[Feature]) -> Option<Result<Vec<Option<Geometry>>>> {
         #[cfg(not(feature = "vector-ops"))]
-        if matches!(self, Self::MakeValid | Self::Buffer { .. }) {
+        if matches!(self, Self::MakeValid | Self::Clean { .. } | Self::Buffer { .. }) {
             return Some(Err(Error::disabled("vector-ops")));
         }
         #[cfg(feature = "vector-ops")]
         if let Self::Buffer { distance, quadrant_segments } = self {
             return Some(super::topology::buffer_geometries_chunk(features, *distance, *quadrant_segments));
         }
-        if matches!(self, Self::Centroid | Self::MakeValid) && features.len() > 1 {
+        if matches!(self, Self::Centroid | Self::MakeValid | Self::Clean { .. }) && features.len() > 1 {
             return Some(
                 crate::par::map_range(features.len(), |i| {
                     let f = &features[i];
                     let Some(g) = &f.geometry else { return Ok(None) };
+                    #[cfg(feature = "vector-ops")]
+                    let named = |e| match e {
+                        Error::InvalidArgument(m) => Error::InvalidArgument(format!("feature {}: {m}", f.fid)),
+                        Error::InvalidData(m) => Error::InvalidData(format!("feature {}: {m}", f.fid)),
+                        other => other,
+                    };
                     match self {
                         Self::Centroid => super::geometry::centroid_of(g).map_err(|e| match e {
                             Error::InvalidArgument(m) => Error::InvalidArgument(format!("feature {} {m}", f.fid)),
                             other => other,
                         }),
                         #[cfg(feature = "vector-ops")]
-                        Self::MakeValid => super::topology::repair(g).map(Some).map_err(|e| match e {
-                            Error::InvalidArgument(m) => Error::InvalidArgument(format!("feature {}: {m}", f.fid)),
-                            Error::InvalidData(m) => Error::InvalidData(format!("feature {}: {m}", f.fid)),
-                            other => other,
-                        }),
+                        Self::MakeValid => super::topology::repair(g).map(Some).map_err(named),
+                        #[cfg(feature = "vector-ops")]
+                        Self::Clean { snap_grid } => super::topology::clean_and_repair(g, *snap_grid).map_err(named),
                         #[cfg(not(feature = "vector-ops"))]
-                        Self::MakeValid => Err(Error::disabled("vector-ops")),
+                        Self::MakeValid | Self::Clean { .. } => Err(Error::disabled("vector-ops")),
                         _ => unreachable!(),
                     }
                 })
@@ -1991,6 +2015,58 @@ mod tests {
         assert_eq!(out.features[0].geometry.as_ref().map(Geometry::geom_type), Some(GeometryType::CircularString));
     }
 
+    /// One feature at a time, in chunks of any size and as a whole layer, the result is that of
+    /// `topology::clean`, with the features of which nothing is left.
+    #[cfg(feature = "vector-ops")]
+    #[test]
+    fn clean_matches_topology_in_chunks_of_any_size() {
+        let line = |cs: &[(f64, f64)]| Geometry::LineString(cs.iter().map(|&(x, y)| Coord::xy(x, y)).collect());
+        let ring = |cs: &[(f64, f64)]| Ring(cs.iter().map(|&(x, y)| Coord::xy(x, y)).collect());
+        let polygon = |cs: &[(f64, f64)]| Geometry::Polygon { exterior: ring(cs), interiors: vec![] };
+        let src = layer(&[
+            ("duplicates", Some(line(&[(0., 0.), (0., 0.), (1.04, 1.), (1., 1.), (2., 0.)]))),
+            ("collapsed", Some(line(&[(5., 5.), (5.01, 5.01)]))),
+            ("null", None),
+            ("bowtie", Some(polygon(&[(0., 0.), (2., 2.), (0., 2.), (2., 0.), (0., 0.)]))),
+            ("open ring", Some(polygon(&[(0., 0.), (2., 0.), (2., 2.)]))),
+            ("empty", Some(line(&[]))),
+            (
+                "collection",
+                Some(Geometry::GeometryCollection(vec![line(&[(1., 1.), (1., 1.)]), Geometry::Point(Coord::xyz(1.23, 4.56, 7.))])),
+            ),
+        ]);
+        let content = |l: &Layer| l.features.iter().map(|f| (f.fid, f.geometry.clone(), f.attributes.clone())).collect::<Vec<_>>();
+        for snap_grid in [0.0, 0.1] {
+            let expected = crate::ops::topology::clean(&src, &crate::ops::topology::CleanOptions { snap_grid }).unwrap();
+            assert_eq!(expected.features.len(), src.features.len());
+            assert_eq!(expected.features[1].geometry.is_none(), snap_grid > 0.0);
+            let op = GeometryOp::Clean { snap_grid };
+            let whole = apply(&src, &op).unwrap();
+            assert_eq!((whole.geom_type, content(&whole)), (expected.geom_type, content(&expected)));
+            for size in 1..=src.features.len() {
+                let options = crate::ops::vector_filter::VectorTranslateOptions { geometry_op: Some(op.clone()), ..Default::default() };
+                let mut translator = crate::ops::vector_filter::Translator::new(&src, &options).unwrap();
+                let mut out = src.clone();
+                out.features.clear();
+                for features in src.features.chunks(size) {
+                    let mut chunk = src.clone();
+                    chunk.features = features.to_vec();
+                    out.features.extend(translator.apply(chunk).unwrap().features);
+                }
+                assert_eq!(content(&out), content(&expected), "chunks of {size}, grid {snap_grid}");
+            }
+        }
+        let bad = layer(&[("nan", Some(Geometry::point(f64::NAN, 0.)))]);
+        let whole = crate::ops::topology::clean(&bad, &Default::default()).unwrap_err().to_string();
+        assert_eq!(apply(&bad, &GeometryOp::Clean { snap_grid: 0.0 }).unwrap_err().to_string(), whole);
+        for snap_grid in [-1.0, f64::NAN, f64::INFINITY] {
+            let op = GeometryOp::Clean { snap_grid };
+            assert!(matches!(apply(&src, &op), Err(Error::InvalidArgument(_))));
+            assert!(matches!(op.apply_geometry(Geometry::point(1., 2.), None), Err(Error::InvalidArgument(_))));
+            assert!(matches!(op.apply_feature(src.features[0].clone(), None), Err(Error::InvalidArgument(_))));
+        }
+    }
+
     #[cfg(not(feature = "vector-ops"))]
     #[test]
     fn disabled_vector_ops_geometry_ops_report_the_feature() {
@@ -2000,6 +2076,7 @@ mod tests {
             GeometryOp::ConvexHull,
             GeometryOp::ConcaveHull(ConcaveHullOptions { ratio: 0.5, allow_holes: false, tight: false }),
             GeometryOp::MakeValid,
+            GeometryOp::Clean { snap_grid: 0.0 },
             GeometryOp::Buffer { distance: 1.0, quadrant_segments: 8 },
             GeometryOp::Validity,
         ] {

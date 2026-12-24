@@ -1531,6 +1531,40 @@ class DatasetBase(WindowMethodsMixin, TransformMethodsMixin):
         return total % 65536
 
 
+def _absolute_name(name: str) -> str:
+    """A dataset's name with the relative path of a local file made absolute.
+
+    Args:
+        name: The name: a path, with or without `file://`, or a `zip://` archive member;
+            other names are returned as they are.
+
+    Returns:
+        str: The name.
+    """
+    if name.startswith("zip://"):
+        archive, bang, member = name[len("zip://") :].partition("!")
+        return "zip://" + _absolute_name(archive) + bang + member
+    scheme = "file://" if name.startswith("file://") else ""
+    path = name.removeprefix(scheme)
+    if "://" in path or not os.path.exists(path):
+        return name
+    return scheme + os.path.abspath(path)
+
+
+def _reopen(path: str, driver: Any, overview_level: Any) -> DatasetReader:
+    """Opens a dataset that was pickled (see `DatasetReader.__reduce__`).
+
+    Args:
+        path: The path.
+        driver: The driver, or the drivers, it was opened with.
+        overview_level: The `overview_level` it was opened with.
+
+    Returns:
+        DatasetReader: The dataset.
+    """
+    return DatasetReader(path, driver, overview_level=overview_level)
+
+
 class DatasetReader(DatasetBase):
     """A dataset opened for reading."""
 
@@ -1555,9 +1589,13 @@ class DatasetReader(DatasetBase):
         self.name = os.fspath(path) if not isinstance(path, str) else path
         with contextlib.suppress(OSError):
             self._open_cwd = os.getcwd()
+        absolute = _absolute_name(self.name)
         self.mode = "r"
         self._path = _terrio_path(self.name)
-        _check_driver(self._path, self.name, driver)
+        saved_driver: str | tuple[str, ...] | None = (
+            driver if driver is None or isinstance(driver, str) else tuple(str(d) for d in driver)
+        )
+        _check_driver(self._path, self.name, saved_driver)
         raster: _terrio.Raster | _OverviewRaster
         try:
             raster = _terrio.open_raster(self._path, lazy=True)
@@ -1569,6 +1607,31 @@ class DatasetReader(DatasetBase):
         if level is not None:
             raster = _OverviewRaster.open(raster, level, self.name)
         self._load(raster)
+        saved_level = raster._level if isinstance(raster, _OverviewRaster) else None
+        self._reopen_args = (absolute, saved_driver, saved_level)
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Pickles the dataset as its path and open options: unpickling opens it again.
+
+        A process that gets the dataset, such as a worker of a PyTorch `DataLoader`, opens the file
+        itself, with its own `Env`: the options and credentials of an `Env` are not pickled. The
+        relative path of a local file (plain, `file://`, or a `zip://` archive) is pickled as its
+        absolute path; relative paths inside other compound names (such as GDAL subdataset
+        selectors or `/vsizip/` paths) stay as given.
+
+        Returns:
+            tuple[Any, ...]: The function that opens the dataset, and its arguments.
+
+        Raises:
+            TypeError: If the dataset is not a file opened for reading: a `WarpedVRT`, a dataset
+                being written, or one opened from a `MemoryFile` or a file object.
+            RasterioIOError: If the dataset is closed.
+        """
+        if type(self) is not DatasetReader or self._from_memory_file:
+            kind = "a dataset in memory" if self._from_memory_file else f"a {type(self).__name__}"
+            raise TypeError(f"{kind} cannot be pickled: open it in the process that uses it")
+        self._check_open()
+        return _reopen, self._reopen_args
 
     def _repr_png_(self) -> bytes | None:
         """The dataset as a PNG of up to 512 pixels a side, which notebooks display.

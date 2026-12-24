@@ -20,7 +20,8 @@ The dataset items ``terrio translate`` copies from VRT, ERDAS Imagine and JPEG 2
 them, to a GeoTIFF and to an ERMapper file's sidecar, are compared with ``gdal_translate``'s for
 each option that changes which items GDAL copies (``-ot``, ``-scale``, ``-a_nodata``, ``-srcwin``,
 ``-projwin``, ``-outsize``, ``-tr``, ``-a_ullr``, ``-a_srs``, ``-ovr NONE``, ``-b``), both outputs
-read by GDAL.
+read by GDAL. So are the items, band descriptions and units that ``terrio warp`` and ``terrio
+raster-clip`` keep of ``usgs_dem.tif`` with items added, against ``gdalwarp`` and ``gdal raster clip``.
 
 Usage: ``compare_pam_metadata_with_gdal.py DATA_DIR [--terrio PATH] [--json]``.
 """
@@ -406,6 +407,66 @@ def translated_items_differences(terrio, root, source, driver, ext):
     return out
 
 
+def warp_sources(root, dem):
+    """Two halves of a real DEM with items that agree, conflict, or are in one of them alone.
+
+    Args:
+        root: The directory to write in.
+        dem: The DEM.
+
+    Returns:
+        The halves' paths, a polygon inside the first one (WKT) and its envelope.
+    """
+    statistics = {"STATISTICS_MINIMUM": "1", "STATISTICS_MAXIMUM": "2"}
+    halves = (
+        ("a", {"SENSOR": "ETM", "ACQ": "2024", "ONLY_A": "1", "NODATA_VALUES": "0"}, {"GAIN": "2", "A": "1", "KIND": "dem"}, "elevation", "m"),
+        ("b", {"SENSOR": "etm", "ACQ": "2025", "ONLY_B": "1"}, {"GAIN": "3", "B": "1", "KIND": "DEM"}, "ELEVATION", "ft"),
+    )
+    paths = []
+    for i, (name, items, band_items, description, unit) in enumerate(halves):
+        path = root / f"warp_{name}.tif"
+        ds = gdal.Translate(str(path), str(dem), srcWin=[200 * i, 0, 200, 200])
+        ds.SetMetadata(items)
+        band = ds.GetRasterBand(1)
+        band.SetMetadata({**band_items, **statistics})
+        band.SetDescription(description)
+        band.SetUnitType(unit)
+        ds = band = None
+        paths.append(str(path))
+    gt = gdal.Open(paths[0]).GetGeoTransform()
+    x0, x1, y0, y1 = gt[0] + 50.5 * gt[1], gt[0] + 150.5 * gt[1], gt[3] + 150.5 * gt[5], gt[3] + 50.5 * gt[5]
+    return paths, f"POLYGON (({x0} {y0},{x1} {y0},{x0} {y1},{x0} {y0}))", f"{x0},{y0},{x1},{y1}"
+
+
+def warp_clip_cases(root, dem):
+    """The cases of :func:`warp_sources`: a name, GDAL's command and terrio's, without outputs."""
+    (a, b), polygon, bbox = warp_sources(root, dem)
+    crs = "EPSG:3857"
+    return (
+        ("warp one source", ["gdalwarp", "-t_srs", crs, a], ["warp", "--t-srs", crs, a]),
+        ("warp one source -nomd", ["gdalwarp", "-nomd", "-t_srs", crs, a], ["warp", "--nomd", "--t-srs", crs, a]),
+        ("warp one source -dstalpha", ["gdalwarp", "-dstalpha", a], ["warp", "--dstalpha", a]),
+        ("warp two sources", ["gdalwarp", a, b], ["warp", a, b]),
+        ("warp two sources, reversed", ["gdalwarp", b, a], ["warp", b, a]),
+        ("clip bbox (band unit aside)", ["gdal", "raster", "clip", f"--bbox={bbox}", a], ["raster-clip", f"--bbox={bbox}", a]),
+        ("clip polygon", ["gdal", "raster", "clip", "--geometry", polygon, a], ["raster-clip", "--geometry", polygon, a]),
+    )
+
+
+def warp_clip_differences(terrio, root, name, gdal_command, terrio_command):
+    """The items, descriptions and units of GDAL's and terrio's outputs that differ, read by GDAL."""
+    stem = re.sub(r"\W+", "_", name)
+    theirs, ours = str(root / f"{stem}_gdal.tif"), str(root / f"{stem}_terrio.tif")
+    for command in ([*gdal_command, theirs], [terrio, *terrio_command, ours]):
+        subprocess.run(command, capture_output=True, text=True, check=True)
+    expected, actual = summary_gdal(theirs), summary_gdal(ours)
+    # GDAL 3.13.3 reads a window as `gdal_translate -srcwin`, which loses the band's unit; terrio keeps it.
+    bbox = any(argument.startswith("--bbox") for argument in terrio_command)
+    if bbox and expected["bands"][0]["unit"] is None:
+        expected["bands"][0]["unit"] = "m"
+    return differences(expected, actual)
+
+
 def record(name, compare):
     """Runs one comparison.
 
@@ -559,6 +620,13 @@ def main():
                         lambda s=source, d=driver, e=ext: translated_items_differences(args.terrio, root, s, d, e),
                     )
                 )
+        # What warp and clip keep of a real raster with items added.
+        dem = Path(args.data) / "usgs_dem.tif"
+        if dem.is_file():
+            for case in warp_clip_cases(root, dem):
+                records.append(record(f"{case[0]} metadata", lambda c=case: warp_clip_differences(args.terrio, root, *c)))
+        else:
+            records.append(dict(name="warp and clip metadata", not_compared=f"needs {dem}"))
     data = Path(args.data)
     real = 0
     for aux in sorted(data.rglob("*.aux.xml")) if data.is_dir() else []:
