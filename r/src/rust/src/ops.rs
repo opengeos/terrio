@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: MIT
 
 //! GDAL 3.13.3 conformance geospatial operations (`warp`, `crop`, `project_xy`,
-//! `zonal`, `dem`, `contour`, `rasterize`, `sample`, `fill_nodata`). `interpolate_na` has no GDAL equivalent.
+//! `zonal`, `dem`, `contour`, `rasterize`, `polygonize`, `sample`, `fill_nodata`). `interpolate_na` has no GDAL equivalent.
 
 use savvy::{IntegerSexp, NotAvailableValue, OwnedListSexp, OwnedRealSexp, RealSexp, Sexp, StringSexp, savvy};
 use terrio::{
-    DataType, RasterWriteOptions, Window, WindowOptions,
+    DataType, RasterWriteOptions, VectorWriteOptions, Window, WindowOptions,
     crs::{SpatialRef, TransformOptions, Transformer},
     formats::VectorDriver,
     ops::{
@@ -20,15 +20,17 @@ use terrio::{
         interpolate_na::{InterpolateNaMethod, InterpolateNaOptions, interpolate_na},
         overview::OverviewSelection,
         pixel_info::{IncludeFields, PixelInfo, PixelInfoOptions, Position, PositionCrs, pixel_info, pixel_info_layer},
+        polygonize::{PolygonizeOptions, polygonize},
         raster_clip::{BboxSnap, bbox_window_snapped, clip_window, vector_bbox_window_snapped},
         rasterize::{Grid, MergeAlg, RasterizeOptions, rasterize, rasterize_on},
         rpc::RpcOptions,
+        vector_filter::{WriteMode, write_vector_with_mode},
         warp::{AlphaBand, Cutline, KernelVersion, Nodata, WarpOptions, warp_lazy, warp_onto, warp_to_path},
         zonal::{Statistic, ZonalBand, ZonalOptions, ZonalRaster, ZonalSource, ZonalWeight, zonal_stats},
     },
 };
 
-use crate::adapter::{parse_srs_opt, to_err};
+use crate::adapter::{parse_srs_opt, parse_vector_driver, to_err};
 use crate::rast::TrRast;
 use crate::vect::{TrVect, layer_attributes_to_owned_list};
 
@@ -1166,6 +1168,110 @@ pub fn tr_contour_impl(
     };
     let mut lazy = r.to_lazy_handle()?;
     let layer = contour_lazy(&mut lazy, &opts).map_err(to_err)?;
+    Ok(TrVect::from_layer(layer, VectorDriver::GeoJSON))
+}
+
+// Convert connected equal-valued raster regions into polygons (`terrio::ops::polygonize`).
+#[savvy]
+#[allow(clippy::too_many_arguments)]
+pub fn tr_polygonize_impl(
+    r: &TrRast,
+    dst: &str,
+    band: i32,
+    field_name: &str,
+    layer_name: &str,
+    connectedness: i32,
+    ignore_nodata: bool,
+    format: &str,
+    co_keys: StringSexp,
+    co_vals: StringSexp,
+    append: bool,
+    overwrite: bool,
+    mask: Option<&TrRast>,
+) -> savvy::Result<TrVect> {
+    if band <= 0 {
+        return Err(savvy::Error::new("`band` must be >= 1"));
+    }
+    if connectedness != 4 && connectedness != 8 {
+        return Err(savvy::Error::new("`connectedness` must be 4 or 8"));
+    }
+    if field_name.trim().is_empty() {
+        return Err(savvy::Error::new("`field_name` must be non-empty"));
+    }
+    if append && overwrite {
+        return Err(savvy::Error::new("`append` and `overwrite` cannot both be TRUE"));
+    }
+
+    let has_dst = !dst.is_empty();
+    if !has_dst && (!format.is_empty() || !co_keys.is_empty() || append || overwrite) {
+        return Err(savvy::Error::new("`format`, `options`, `append` and `overwrite` apply when `dst` is given"));
+    }
+    let write_cfg = if has_dst {
+        let driver = parse_vector_driver(format)?;
+        if co_keys.len() != co_vals.len() {
+            return Err(savvy::Error::new("`options` keys and values must have equal length"));
+        }
+        let mut vwo = VectorWriteOptions { driver, ..Default::default() };
+        vwo.set_creation_options(dst, co_keys.iter().zip(co_vals.iter())).map_err(to_err)?;
+        let mode = if append {
+            WriteMode::Append
+        } else if overwrite {
+            WriteMode::Overwrite
+        } else {
+            WriteMode::Create
+        };
+        Some((vwo, mode))
+    } else {
+        None
+    };
+
+    // Materialize `mask` before `r` so `r` and `mask` never hold Mutex locks simultaneously
+    // (including when `mask` is the same `TrRast` as `r`).
+    let mask_ds = match mask {
+        Some(m) => Some(m.dispatch(
+            |ds| {
+                if ds.complex {
+                    return Err(savvy::Error::new("the mask raster must be real-valued"));
+                }
+                Ok(ds.clone())
+            },
+            |g| {
+                if g.is_complex() {
+                    return Err(savvy::Error::new("the mask raster must be real-valued"));
+                }
+                g.read_window(Window::full(g.width(), g.height()), &WindowOptions { bands: vec![1], overview: None }).map_err(to_err)
+            },
+        )?),
+        None => None,
+    };
+
+    let src_ds = r.materialize_dataset()?;
+    if src_ds.complex {
+        return Err(savvy::Error::new("polygonize requires real-valued bands"));
+    }
+
+    let resolved_layer = if !layer_name.is_empty() {
+        layer_name.to_string()
+    } else if has_dst {
+        std::path::Path::new(dst).file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("polygonized").to_string()
+    } else {
+        "polygonized".to_string()
+    };
+
+    let opts = PolygonizeOptions {
+        band: (band - 1) as usize,
+        field_name: field_name.to_string(),
+        layer_name: resolved_layer,
+        connectedness8: connectedness == 8,
+        ignore_nodata,
+        mask: mask_ds,
+    };
+    let layer = polygonize(&src_ds, &opts).map_err(to_err)?;
+    if let Some((vwo, mode)) = write_cfg {
+        write_vector_with_mode(std::slice::from_ref(&layer), dst, &vwo, mode).map_err(to_err)?;
+        let out_driver = vwo.driver.or_else(|| VectorDriver::for_extension(dst)).unwrap_or(VectorDriver::GeoJSON);
+        return Ok(TrVect::from_layer(layer, out_driver));
+    }
     Ok(TrVect::from_layer(layer, VectorDriver::GeoJSON))
 }
 

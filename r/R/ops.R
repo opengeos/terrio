@@ -1131,6 +1131,129 @@ tr_contour <- function(
   .new_terrio_vect(h)
 }
 
+#' Polygonize Connected Raster Regions
+#'
+#' Converts connected regions of equal-valued pixels in one raster band into a
+#' `terrio_vect` layer of polygons (`terrio::ops::polygonize`, matching
+#' `gdal_polygonize` and Python's `terrio.polygonize()`).
+#'
+#' @details
+#' `tr_polygonize()` reads the entire input raster into memory today (including
+#' when `dst` is given). Polygon vertices lie on pixel corners, exterior rings
+#' run counter-clockwise, and interior holes run clockwise. Pixels that are
+#' `NaN`, nodata (unless `ignore_nodata = TRUE`), or `0` in `mask` are
+#' omitted. Complex bands are not supported.
+#'
+#' @param x A `terrio_rast` or raster file path / URL.
+#' @param dst Optional output vector path. When given, the polygon layer is
+#'   written there and `tr_polygonize()` returns the resulting `terrio_vect`.
+#' @param band 1-based index of the band to polygonize (default `1L`).
+#' @param field_name Name of the attribute field receiving the pixel values
+#'   (default `"DN"`).
+#' @param layer_name Output layer name. Defaults to the stem of `dst` when
+#'   `dst` is given, or `"polygonized"` otherwise.
+#' @param connectedness Pixel connectivity: `4L` (default, edge-adjacent
+#'   pixels) or `8L` (also connect diagonally across corners).
+#' @param ignore_nodata Logical; when `TRUE`, polygonize declared nodata pixels
+#'   as data (`NaN` is still omitted).
+#' @param mask Optional `terrio_rast` of the size of `x`, or a path, matrix, or
+#'   other input of [tr_raster()], whose band 1 is zero (`FALSE` in a matrix)
+#'   at pixels to omit and nonzero at pixels to include.
+#' @param format Output vector format short name for `dst` (e.g. `"GPKG"`,
+#'   `"FlatGeobuf"`, `"GeoJSON"`); default from the file extension.
+#' @param options Named list, named vector, or `"KEY=VALUE"` character strings
+#'   of vector creation options for `dst`; names are case-insensitive and must
+#'   be unique.
+#' @param append Logical; append features to an existing layer of the same name
+#'   in `dst`. Cannot be combined with `overwrite = TRUE`.
+#' @param overwrite Logical; replace an existing file or GeoPackage layer of
+#'   the same name at `dst`. Cannot be combined with `append = TRUE`.
+#' @return An in-memory `terrio_vect` with one polygon feature per connected
+#'   region and pixel values in `field_name` (save `dst` or the path returned
+#'   by [tr_write()], or reopen it with [tr_vector()], before calling
+#'   `saveRDS()`).
+#' @export
+#' @examples
+#' m <- matrix(c(1, 1, 2, 1, 1, 2, 3, 3, 3), 3, 3, byrow = TRUE)
+#' r <- tr_raster(m, ext = c(xmin = 0, ymin = 0, xmax = 3, ymax = 3), crs = "EPSG:32610")
+#' polys <- tr_polygonize(r, field_name = "val")
+#' dim(polys)
+tr_polygonize <- function(
+    x,
+    dst = NULL,
+    band = 1L,
+    field_name = "DN",
+    layer_name = NULL,
+    connectedness = 4L,
+    ignore_nodata = FALSE,
+    mask = NULL,
+    format = NULL,
+    options = NULL,
+    append = FALSE,
+    overwrite = FALSE) {
+  ignore_nodata <- .scalar_lgl(ignore_nodata, "ignore_nodata")
+  append <- .scalar_lgl(append, "append")
+  overwrite <- .scalar_lgl(overwrite, "overwrite")
+  if (append && overwrite) {
+    stop("`append` and `overwrite` cannot both be `TRUE`.", call. = FALSE)
+  }
+  if (!is.null(dst) && (!is.character(dst) || length(dst) != 1L || is.na(dst) || !nzchar(dst))) {
+    stop("`dst` must be a single non-missing, non-empty file path; pass `band` and later options by name.", call. = FALSE)
+  }
+  if (!is.null(dst) && (file.exists(dst) || dir.exists(dst)) && !append && !overwrite) {
+    stop(sprintf("File already exists: %s (set `overwrite = TRUE` or `append = TRUE` to update it).", dst), call. = FALSE)
+  }
+  if (!is.numeric(band) || length(band) != 1L || !is.finite(band) || band < 1 ||
+      band != floor(band) || band > .Machine$integer.max) {
+    stop("`band` must be a 1-based integer.", call. = FALSE)
+  }
+  field_name <- .scalar_str(field_name, "field_name")
+  if (!nzchar(trimws(field_name))) {
+    stop("`field_name` must be a non-empty character string.", call. = FALSE)
+  }
+  layer_str <- .scalar_str(layer_name, "layer_name", allow_null = TRUE)
+  if (!is.null(layer_name) && !nzchar(trimws(layer_str))) {
+    stop("`layer_name` must be `NULL` or a non-empty character string.", call. = FALSE)
+  }
+  if (!is.numeric(connectedness) || length(connectedness) != 1L || !is.finite(connectedness) ||
+      connectedness != floor(connectedness) || !connectedness %in% c(4, 8)) {
+    stop("`connectedness` must be `4` or `8`.", call. = FALSE)
+  }
+  fmt_str <- .scalar_str(format, "format", allow_null = TRUE)
+  co <- .pack_write_options(options, "options")
+  if (is.null(dst) && (nzchar(fmt_str) || length(co$keys) > 0L || append || overwrite)) {
+    stop("`format`, `options`, `append` and `overwrite` apply when `dst` is given", call. = FALSE)
+  }
+  if (!inherits(x, "terrio_rast")) {
+    x <- tr_raster(x)
+  }
+  if (!is.null(mask) && !inherits(mask, "terrio_rast")) {
+    mask <- tr_raster(mask)
+  }
+  dst_str <- if (is.null(dst)) "" else as.character(dst)[1L]
+  run_poly <- function(mask_h) {
+    .with_rast_io(x, function(rh) {
+      tr_polygonize_impl(
+        rh,
+        dst_str,
+        as.integer(band),
+        field_name,
+        layer_str,
+        as.integer(connectedness),
+        ignore_nodata,
+        fmt_str,
+        co$keys,
+        co$vals,
+        append,
+        overwrite,
+        mask_h
+      )
+    })
+  }
+  h <- if (is.null(mask)) run_poly(NULL) else .with_rast_io(mask, run_poly)
+  .new_terrio_vect(h)
+}
+
 #' Burn Vector Geometries into a Raster
 #'
 #' Rasterizes the active layer of `x` into a `terrio_rast` (`terrio::ops::rasterize`,
