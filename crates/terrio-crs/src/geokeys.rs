@@ -2346,11 +2346,11 @@ mod tests {
             r#"COMPOUNDCRS["OSGB36 to ED50 + ODN height",{to_ed50},VERTCRS["ODN height",VDATUM["Ordnance Datum Newlyn"],CS[vertical,1],AXIS["gravity-related height (H)",up,LENGTHUNIT["metre",1]],ID["EPSG",5701]]]"#
         );
 
-        for (wkt, expected_prefix) in [
-            (to_ed50, "ESRI PE String = BOUNDCRS["),
-            (molodensky_badekas, "ESRI PE String = BOUNDCRS["),
-            (compound_uncoded.as_str(), "ESRI PE String = COMPOUNDCRS["),
-            (compound_coded_parts.as_str(), "ESRI PE String = COMPOUNDCRS["),
+        for (wkt, expected_prefix, expected_method, expect_vert) in [
+            (to_ed50, "ESRI PE String = BOUNDCRS[", "Geocentric translations", false),
+            (molodensky_badekas, "ESRI PE String = BOUNDCRS[", "Molodensky-Badekas", false),
+            (compound_uncoded.as_str(), "ESRI PE String = COMPOUNDCRS[", "Molodensky-Badekas", true),
+            (compound_coded_parts.as_str(), "ESRI PE String = COMPOUNDCRS[", "Geocentric translations", true),
         ] {
             let crs = SpatialRef::from_wkt(wkt);
             let keys = crs.to_geokeys().unwrap();
@@ -2360,7 +2360,12 @@ mod tests {
             assert_eq!(short(2048), None, "{wkt}");
             assert_eq!(short(3072), None, "{wkt}");
             assert_eq!(short(4096), None, "{wkt}");
+            assert_eq!(pe, format!("ESRI PE String = {wkt}"));
             assert!(pe.starts_with(expected_prefix), "{pe}");
+            assert!(pe.contains(expected_method), "{pe}");
+            if expect_vert {
+                assert!(pe.contains("VERTCRS["), "{pe}");
+            }
         }
     }
 }

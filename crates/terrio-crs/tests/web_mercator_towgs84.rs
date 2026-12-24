@@ -67,7 +67,7 @@ fn declared_esri_102100_and_epsg_900913_shifts_are_not_applied() {
         r#"AUTHORITY["EPSG","7030"]],TOWGS84[10,0,0,0,0,0,0]"#,
         1,
     );
-    assert!(gdal_900913.contains("TOWGS84"));
+    assert!(gdal_900913.contains("TOWGS84[10,0,0,0,0,0,0]"));
 
     let c_102100 = SpatialRef::from_wkt(&esri_102100);
     assert_eq!((c_102100.epsg, c_102100.esri), (None, Some(102100)));
