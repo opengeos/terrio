@@ -518,7 +518,7 @@ impl Search<'_> {
                                 sum += samples[q] as f64 * weight;
                             }
                         }
-                        (weights > 0.0).then(|| (sum / weights) as f32)
+                        (weights > 0.0).then_some((sum / weights) as f32)
                     }
                 };
                 if let Some(value) = result {
@@ -730,7 +730,7 @@ mod tests {
                                 sum += samples[q] as f64 * weight;
                             }
                         }
-                        (weights > 0.0).then(|| (sum / weights) as f32)
+                        (weights > 0.0).then_some((sum / weights) as f32)
                     }
                 };
                 if let Some(value) = result {

@@ -107,8 +107,8 @@ fn parse_with_source<R: BufRead>(reader: R, source: &str) -> RasterResult<Raster
     }
     data.truncate(expected);
 
-    let x_res = cellsize.unwrap_or_else(|| (east - west) / cols as f64);
-    let y_res = cellsize.unwrap_or_else(|| (north - south) / rows as f64);
+    let x_res = cellsize.unwrap_or((east - west) / cols as f64);
+    let y_res = cellsize.unwrap_or((north - south) / rows as f64);
 
     let prj_text = read_prj_sidecar(source);
     let mut metadata = Vec::new();

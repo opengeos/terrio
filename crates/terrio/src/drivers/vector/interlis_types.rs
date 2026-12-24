@@ -377,8 +377,8 @@ fn fits(kind: Kind, json: bool, s: &str) -> bool {
 /// The value of a text that [`fits`] `kind`.
 fn value(kind: Kind, s: String) -> FieldValue {
     match kind {
-        Kind::Integer => integer(&s).map_or_else(|| FieldValue::Text(s), FieldValue::Integer),
-        Kind::Float => real(&s).map_or_else(|| FieldValue::Text(s), FieldValue::Float),
+        Kind::Integer => integer(&s).map_or(FieldValue::Text(s), FieldValue::Integer),
+        Kind::Float => real(&s).map_or(FieldValue::Text(s), FieldValue::Float),
         Kind::Boolean => FieldValue::Boolean(s == "true"),
         Kind::Date => FieldValue::Date(s),
         Kind::DateTime => FieldValue::DateTime(s),

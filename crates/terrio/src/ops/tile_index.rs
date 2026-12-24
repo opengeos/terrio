@@ -861,6 +861,259 @@ impl DatasetIndex {
     }
 }
 
+/// Discovery of native input files before creating an index.
+#[derive(Debug, Clone, Default)]
+pub struct IndexInputOptions {
+    /// Scan subdirectories too.
+    pub recursive: bool,
+    /// Case-sensitive `*`/`?` filename filters for directory entries.
+    pub filename_filters: Vec<String>,
+    /// Store absolute local paths (remote locators are kept unchanged).
+    pub absolute_path: bool,
+    /// Skip unreadable/unsupported raster inputs with a warning.
+    pub skip_errors: bool,
+}
+#[cfg(fs)]
+fn wildcard(pattern: &str, value: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let v: Vec<char> = value.chars().collect();
+    let (mut i, mut j, mut star, mut consumed) = (0, 0, None, 0);
+    while j < v.len() {
+        if i < p.len() && p[i] == '*' {
+            star = Some(i);
+            i += 1;
+            consumed = j;
+        } else if i < p.len() && (p[i] == '?' || p[i] == v[j]) {
+            i += 1;
+            j += 1;
+        } else if let Some(s) = star {
+            i = s + 1;
+            consumed += 1;
+            j = consumed;
+        } else {
+            return false;
+        }
+    }
+    while i < p.len() && p[i] == '*' {
+        i += 1;
+    }
+    i == p.len()
+}
+/// Expands local directories without opening their raster/vector contents.
+/// Remote directories can be listed explicitly by a trailing slash. Filters
+/// apply to discovered entries; explicit filenames are always retained.
+#[cfg(fs)]
+pub fn index_input_paths(paths: &[String], o: &IndexInputOptions) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for path in paths {
+        let remote = path.contains("://") || path.starts_with("/vsi");
+        let (base, query) = if remote { path.split_once('?').unwrap_or((path, "")) } else { (path.as_str(), "") };
+        let directory = if remote { base.ends_with('/') } else { std::path::Path::new(path).is_dir() };
+        if !directory {
+            out.push(path.clone());
+            continue;
+        }
+        let entries = crate::vsi::list(path, &crate::vsi::ListOptions { recursive: o.recursive, ..Default::default() })
+            .map_err(|e| index_source_error(path, e))?;
+        // Collecting the components drops doubled and trailing separators (`tiles//` gives `tiles/a.tif`).
+        let local_base: std::path::PathBuf = std::path::Path::new(base).components().collect();
+        for entry in entries.into_iter().filter(|e| !e.is_dir()) {
+            let name = entry.name.rsplit('/').next().unwrap_or(&entry.name);
+            if !o.filename_filters.is_empty() && !o.filename_filters.iter().any(|p| wildcard(p, name)) {
+                continue;
+            }
+            let suffix = if query.is_empty() { String::new() } else { format!("?{query}") };
+            if remote {
+                out.push(format!("{}/{}{suffix}", base.trim_end_matches('/'), entry.name));
+            } else {
+                // Local entries join with the platform separator, as the directory path itself does.
+                // `Path::join` of the '/'-separated entry name would leave a mixed `dir\sub/a.tif`
+                // on Windows, so its parts are joined one by one.
+                let joined = entry.name.split('/').filter(|part| !part.is_empty()).fold(local_base.clone(), |p, part| p.join(part));
+                out.push(joined.to_string_lossy().into_owned());
+            }
+        }
+    }
+    Ok(out)
+}
+#[cfg(fs)]
+fn stored_location(path: &str, absolute: bool) -> Result<String> {
+    if !absolute || path.contains("://") || path.starts_with("/vsi") || std::path::Path::new(path).is_absolute() {
+        return Ok(path.into());
+    }
+    Ok(std::env::current_dir()?.join(path).to_string_lossy().into_owned())
+}
+/// Opens raster headers and builds their index. Lazy-capable drivers do not
+/// decode pixels; other formats use their existing whole-reader fallback.
+#[cfg(fs)]
+pub fn raster_index_paths(paths: &[String], inputs: &IndexInputOptions, o: &RasterIndexOptions) -> Result<DatasetIndex> {
+    let paths = index_input_paths(paths, inputs)?;
+    let mut sources = Vec::new();
+    for path in &paths {
+        let result = (|| RasterIndexSource::open_path(path, stored_location(path, inputs.absolute_path)?))();
+        match result {
+            Ok(source) => sources.push(source),
+            Err(e) if inputs.skip_errors => warn_skipped_source(path, &e),
+            Err(e) => return Err(index_source_error(path, e)),
+        }
+    }
+    let mut output = raster_index(&sources, o)?;
+    for path in &paths {
+        output.protect_source_path(path)?;
+    }
+    for source in &sources {
+        output.track_relative_location(&source.location, "")?;
+    }
+    Ok(output)
+}
+/// Source layer selection for vector index creation. Names and zero-based
+/// indexes form a union across the supplied source collection. A missing
+/// selector is an error only when absent from every input dataset.
+#[derive(Debug, Clone, Default)]
+pub struct VectorIndexSelection {
+    /// Original layer names.
+    pub names: Vec<String>,
+    /// Original zero-based layer numbers.
+    pub indexes: Vec<usize>,
+}
+#[cfg(fs)]
+fn read_vector_index_headers(path: &str) -> Result<Vec<Layer>> {
+    // Retain cached extents without decoding feature geometries where available.
+    #[cfg(feature = "sqlite")]
+    if crate::formats::extension(path).as_deref() == Some("gpkg") && std::path::Path::new(path).is_file() {
+        use crate::drivers::sqlite::Value;
+        use crate::drivers::vector::gpkg_read as gp;
+        let db = crate::drivers::sqlite_edit::open_consistent(std::path::Path::new(path))?;
+        let (contents, _) = gp::contents(&db)?;
+        let table = db.table("gpkg_contents")?;
+        let json_columns = gp::JsonColumns::read(&db)?;
+        let mut layers = Vec::new();
+        for content in contents {
+            let mut layer = gp::layer_def(&db, &content, &json_columns)?.layer;
+            layer.extent =
+                table.rows.iter().find(|r| table.get(r, "table_name").and_then(Value::as_str) == Some(content.name.as_str())).and_then(
+                    |r| {
+                        Some(crate::vector::BBox::new(
+                            table.get(r, "min_x")?.as_f64()?,
+                            table.get(r, "min_y")?.as_f64()?,
+                            table.get(r, "max_x")?.as_f64()?,
+                            table.get(r, "max_y")?.as_f64()?,
+                        ))
+                    },
+                );
+            if layer.extent.is_none() {
+                layer = scan_vector_index_header(path, &content.name)?;
+            }
+            layers.push(layer);
+        }
+        return Ok(layers);
+    }
+    #[cfg(feature = "flatgeobuf")]
+    if crate::formats::extension(path).as_deref() == Some("fgb") && std::path::Path::new(path).is_file() {
+        let mut file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        let (info, mut layer) = crate::drivers::vector::flatgeobuf::read_header(&mut file, len)?;
+        if let Some([a, b, c, d]) = info.extent {
+            layer.extent = Some(crate::vector::BBox::new(a, b, c, d));
+            return Ok(vec![layer]);
+        }
+    }
+    let mut readers = crate::stream::open_layers(path, &Default::default(), crate::stream::DEFAULT_CHUNK)?;
+    readers.iter_mut().map(scan_vector_reader).collect()
+}
+#[cfg(fs)]
+fn scan_vector_index_header(path: &str, layer: &str) -> Result<Layer> {
+    let options = crate::VectorOpenOptions { layers: vec![layer.into()], ..Default::default() };
+    let mut readers = crate::stream::open_layers(path, &options, crate::stream::DEFAULT_CHUNK)?;
+    scan_vector_reader(readers.first_mut().ok_or_else(|| invalid("no requested vector layer"))?)
+}
+#[cfg(fs)]
+fn scan_vector_reader(reader: &mut crate::stream::FeatureReader) -> Result<Layer> {
+    let mut layer = reader.layer().clone();
+    while let Some(chunk) = reader.read_chunk(crate::stream::DEFAULT_CHUNK)? {
+        for bounds in chunk.features.iter().filter_map(|f| f.geometry.as_ref()?.bbox()) {
+            match &mut layer.extent {
+                None => layer.extent = Some(bounds),
+                Some(b) => {
+                    b.min_x = b.min_x.min(bounds.min_x);
+                    b.min_y = b.min_y.min(bounds.min_y);
+                    b.max_x = b.max_x.max(bounds.max_x);
+                    b.max_y = b.max_y.max(bounds.max_y);
+                }
+            }
+        }
+    }
+    Ok(layer)
+}
+/// Creates vector-layer indexes from paths. Cached GeoPackage/FlatGeobuf bounds
+/// are read as metadata; other formats scan features in bounded chunks where
+/// their reader supports streaming.
+#[cfg(fs)]
+pub fn vector_index_paths(
+    paths: &[String],
+    inputs: &IndexInputOptions,
+    selection: &VectorIndexSelection,
+    o: &VectorIndexOptions,
+) -> Result<DatasetIndex> {
+    let paths = index_input_paths(paths, inputs)?;
+    let mut sources = Vec::new();
+    for path in &paths {
+        let mut group = vector_index_sources(path)?;
+        let location = stored_location(path, inputs.absolute_path)?;
+        for source in &mut group {
+            source.location = location.clone();
+        }
+        sources.extend(group);
+    }
+    let sources = selection.apply(sources)?;
+    let mut output = vector_index(&sources, o)?;
+    for path in &paths {
+        output.protect_source_path(path)?;
+    }
+    for source in &sources {
+        let suffix = if o.dataset_name_only { String::new() } else { format!(",{}", source.layer_index) };
+        output.track_relative_location(&source.location, &suffix)?;
+    }
+    Ok(output)
+}
+
+impl VectorIndexSelection {
+    /// Selects source layers without renumbering them; names/numbers form a union.
+    pub fn apply(&self, sources: Vec<VectorIndexSource>) -> Result<Vec<VectorIndexSource>> {
+        for name in &self.names {
+            if !sources.iter().any(|s| &s.layer.name == name) {
+                return Err(invalid(format!("no source layer '{name}'")));
+            }
+        }
+        for index in &self.indexes {
+            if !sources.iter().any(|s| &s.layer_index == index) {
+                return Err(invalid(format!("no source layer {index}")));
+            }
+        }
+        Ok(sources
+            .into_iter()
+            .filter(|s| {
+                self.names.is_empty() && self.indexes.is_empty()
+                    || self.names.contains(&s.layer.name)
+                    || self.indexes.contains(&s.layer_index)
+            })
+            .collect())
+    }
+}
+/// Reads source layer schemas and bounds, retaining original layer numbers.
+#[cfg(fs)]
+pub fn vector_index_sources(path: &str) -> Result<Vec<VectorIndexSource>> {
+    // Read by the driver its name points to (GeoPackage and FlatGeobuf headers directly, others as
+    // streams), as `open_vector` reads it: judged as that open judges a dataset.
+    crate::formats::check_allowed(path, Some(crate::formats::Kind::Vector)).map_err(|e| index_source_error(path, e))?;
+    Ok(read_vector_index_headers(path)
+        .map_err(|e| index_source_error(path, e))?
+        .iter()
+        .enumerate()
+        .map(|(index, layer)| VectorIndexSource::from_layer(path, index, layer))
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1256,257 +1509,4 @@ mod tests {
         assert!(wildcard("a?", "a*"));
         assert!(!wildcard("a*c", "a*b"));
     }
-}
-
-/// Discovery of native input files before creating an index.
-#[derive(Debug, Clone, Default)]
-pub struct IndexInputOptions {
-    /// Scan subdirectories too.
-    pub recursive: bool,
-    /// Case-sensitive `*`/`?` filename filters for directory entries.
-    pub filename_filters: Vec<String>,
-    /// Store absolute local paths (remote locators are kept unchanged).
-    pub absolute_path: bool,
-    /// Skip unreadable/unsupported raster inputs with a warning.
-    pub skip_errors: bool,
-}
-#[cfg(fs)]
-fn wildcard(pattern: &str, value: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let v: Vec<char> = value.chars().collect();
-    let (mut i, mut j, mut star, mut consumed) = (0, 0, None, 0);
-    while j < v.len() {
-        if i < p.len() && p[i] == '*' {
-            star = Some(i);
-            i += 1;
-            consumed = j;
-        } else if i < p.len() && (p[i] == '?' || p[i] == v[j]) {
-            i += 1;
-            j += 1;
-        } else if let Some(s) = star {
-            i = s + 1;
-            consumed += 1;
-            j = consumed;
-        } else {
-            return false;
-        }
-    }
-    while i < p.len() && p[i] == '*' {
-        i += 1;
-    }
-    i == p.len()
-}
-/// Expands local directories without opening their raster/vector contents.
-/// Remote directories can be listed explicitly by a trailing slash. Filters
-/// apply to discovered entries; explicit filenames are always retained.
-#[cfg(fs)]
-pub fn index_input_paths(paths: &[String], o: &IndexInputOptions) -> Result<Vec<String>> {
-    let mut out = Vec::new();
-    for path in paths {
-        let remote = path.contains("://") || path.starts_with("/vsi");
-        let (base, query) = if remote { path.split_once('?').unwrap_or((path, "")) } else { (path.as_str(), "") };
-        let directory = if remote { base.ends_with('/') } else { std::path::Path::new(path).is_dir() };
-        if !directory {
-            out.push(path.clone());
-            continue;
-        }
-        let entries = crate::vsi::list(path, &crate::vsi::ListOptions { recursive: o.recursive, ..Default::default() })
-            .map_err(|e| index_source_error(path, e))?;
-        // Collecting the components drops doubled and trailing separators (`tiles//` gives `tiles/a.tif`).
-        let local_base: std::path::PathBuf = std::path::Path::new(base).components().collect();
-        for entry in entries.into_iter().filter(|e| !e.is_dir()) {
-            let name = entry.name.rsplit('/').next().unwrap_or(&entry.name);
-            if !o.filename_filters.is_empty() && !o.filename_filters.iter().any(|p| wildcard(p, name)) {
-                continue;
-            }
-            let suffix = if query.is_empty() { String::new() } else { format!("?{query}") };
-            if remote {
-                out.push(format!("{}/{}{suffix}", base.trim_end_matches('/'), entry.name));
-            } else {
-                // Local entries join with the platform separator, as the directory path itself does.
-                // `Path::join` of the '/'-separated entry name would leave a mixed `dir\sub/a.tif`
-                // on Windows, so its parts are joined one by one.
-                let joined = entry.name.split('/').filter(|part| !part.is_empty()).fold(local_base.clone(), |p, part| p.join(part));
-                out.push(joined.to_string_lossy().into_owned());
-            }
-        }
-    }
-    Ok(out)
-}
-#[cfg(fs)]
-fn stored_location(path: &str, absolute: bool) -> Result<String> {
-    if !absolute || path.contains("://") || path.starts_with("/vsi") || std::path::Path::new(path).is_absolute() {
-        return Ok(path.into());
-    }
-    Ok(std::env::current_dir()?.join(path).to_string_lossy().into_owned())
-}
-/// Opens raster headers and builds their index. Lazy-capable drivers do not
-/// decode pixels; other formats use their existing whole-reader fallback.
-#[cfg(fs)]
-pub fn raster_index_paths(paths: &[String], inputs: &IndexInputOptions, o: &RasterIndexOptions) -> Result<DatasetIndex> {
-    let paths = index_input_paths(paths, inputs)?;
-    let mut sources = Vec::new();
-    for path in &paths {
-        let result = (|| RasterIndexSource::open_path(path, stored_location(path, inputs.absolute_path)?))();
-        match result {
-            Ok(source) => sources.push(source),
-            Err(e) if inputs.skip_errors => warn_skipped_source(path, &e),
-            Err(e) => return Err(index_source_error(path, e)),
-        }
-    }
-    let mut output = raster_index(&sources, o)?;
-    for path in &paths {
-        output.protect_source_path(path)?;
-    }
-    for source in &sources {
-        output.track_relative_location(&source.location, "")?;
-    }
-    Ok(output)
-}
-/// Source layer selection for vector index creation. Names and zero-based
-/// indexes form a union across the supplied source collection. A missing
-/// selector is an error only when absent from every input dataset.
-#[derive(Debug, Clone, Default)]
-pub struct VectorIndexSelection {
-    /// Original layer names.
-    pub names: Vec<String>,
-    /// Original zero-based layer numbers.
-    pub indexes: Vec<usize>,
-}
-#[cfg(fs)]
-fn read_vector_index_headers(path: &str) -> Result<Vec<Layer>> {
-    // Retain cached extents without decoding feature geometries where available.
-    #[cfg(feature = "sqlite")]
-    if crate::formats::extension(path).as_deref() == Some("gpkg") && std::path::Path::new(path).is_file() {
-        use crate::drivers::sqlite::Value;
-        use crate::drivers::vector::gpkg_read as gp;
-        let db = crate::drivers::sqlite_edit::open_consistent(std::path::Path::new(path))?;
-        let (contents, _) = gp::contents(&db)?;
-        let table = db.table("gpkg_contents")?;
-        let json_columns = gp::JsonColumns::read(&db)?;
-        let mut layers = Vec::new();
-        for content in contents {
-            let mut layer = gp::layer_def(&db, &content, &json_columns)?.layer;
-            layer.extent =
-                table.rows.iter().find(|r| table.get(r, "table_name").and_then(Value::as_str) == Some(content.name.as_str())).and_then(
-                    |r| {
-                        Some(crate::vector::BBox::new(
-                            table.get(r, "min_x")?.as_f64()?,
-                            table.get(r, "min_y")?.as_f64()?,
-                            table.get(r, "max_x")?.as_f64()?,
-                            table.get(r, "max_y")?.as_f64()?,
-                        ))
-                    },
-                );
-            if layer.extent.is_none() {
-                layer = scan_vector_index_header(path, &content.name)?;
-            }
-            layers.push(layer);
-        }
-        return Ok(layers);
-    }
-    #[cfg(feature = "flatgeobuf")]
-    if crate::formats::extension(path).as_deref() == Some("fgb") && std::path::Path::new(path).is_file() {
-        let mut file = std::fs::File::open(path)?;
-        let len = file.metadata()?.len();
-        let (info, mut layer) = crate::drivers::vector::flatgeobuf::read_header(&mut file, len)?;
-        if let Some([a, b, c, d]) = info.extent {
-            layer.extent = Some(crate::vector::BBox::new(a, b, c, d));
-            return Ok(vec![layer]);
-        }
-    }
-    let mut readers = crate::stream::open_layers(path, &Default::default(), crate::stream::DEFAULT_CHUNK)?;
-    readers.iter_mut().map(scan_vector_reader).collect()
-}
-#[cfg(fs)]
-fn scan_vector_index_header(path: &str, layer: &str) -> Result<Layer> {
-    let options = crate::VectorOpenOptions { layers: vec![layer.into()], ..Default::default() };
-    let mut readers = crate::stream::open_layers(path, &options, crate::stream::DEFAULT_CHUNK)?;
-    scan_vector_reader(readers.first_mut().ok_or_else(|| invalid("no requested vector layer"))?)
-}
-#[cfg(fs)]
-fn scan_vector_reader(reader: &mut crate::stream::FeatureReader) -> Result<Layer> {
-    let mut layer = reader.layer().clone();
-    while let Some(chunk) = reader.read_chunk(crate::stream::DEFAULT_CHUNK)? {
-        for bounds in chunk.features.iter().filter_map(|f| f.geometry.as_ref()?.bbox()) {
-            match &mut layer.extent {
-                None => layer.extent = Some(bounds),
-                Some(b) => {
-                    b.min_x = b.min_x.min(bounds.min_x);
-                    b.min_y = b.min_y.min(bounds.min_y);
-                    b.max_x = b.max_x.max(bounds.max_x);
-                    b.max_y = b.max_y.max(bounds.max_y);
-                }
-            }
-        }
-    }
-    Ok(layer)
-}
-/// Creates vector-layer indexes from paths. Cached GeoPackage/FlatGeobuf bounds
-/// are read as metadata; other formats scan features in bounded chunks where
-/// their reader supports streaming.
-#[cfg(fs)]
-pub fn vector_index_paths(
-    paths: &[String],
-    inputs: &IndexInputOptions,
-    selection: &VectorIndexSelection,
-    o: &VectorIndexOptions,
-) -> Result<DatasetIndex> {
-    let paths = index_input_paths(paths, inputs)?;
-    let mut sources = Vec::new();
-    for path in &paths {
-        let mut group = vector_index_sources(path)?;
-        let location = stored_location(path, inputs.absolute_path)?;
-        for source in &mut group {
-            source.location = location.clone();
-        }
-        sources.extend(group);
-    }
-    let sources = selection.apply(sources)?;
-    let mut output = vector_index(&sources, o)?;
-    for path in &paths {
-        output.protect_source_path(path)?;
-    }
-    for source in &sources {
-        let suffix = if o.dataset_name_only { String::new() } else { format!(",{}", source.layer_index) };
-        output.track_relative_location(&source.location, &suffix)?;
-    }
-    Ok(output)
-}
-
-impl VectorIndexSelection {
-    /// Selects source layers without renumbering them; names/numbers form a union.
-    pub fn apply(&self, sources: Vec<VectorIndexSource>) -> Result<Vec<VectorIndexSource>> {
-        for name in &self.names {
-            if !sources.iter().any(|s| &s.layer.name == name) {
-                return Err(invalid(format!("no source layer '{name}'")));
-            }
-        }
-        for index in &self.indexes {
-            if !sources.iter().any(|s| &s.layer_index == index) {
-                return Err(invalid(format!("no source layer {index}")));
-            }
-        }
-        Ok(sources
-            .into_iter()
-            .filter(|s| {
-                self.names.is_empty() && self.indexes.is_empty()
-                    || self.names.contains(&s.layer.name)
-                    || self.indexes.contains(&s.layer_index)
-            })
-            .collect())
-    }
-}
-/// Reads source layer schemas and bounds, retaining original layer numbers.
-#[cfg(fs)]
-pub fn vector_index_sources(path: &str) -> Result<Vec<VectorIndexSource>> {
-    // Read by the driver its name points to (GeoPackage and FlatGeobuf headers directly, others as
-    // streams), as `open_vector` reads it: judged as that open judges a dataset.
-    crate::formats::check_allowed(path, Some(crate::formats::Kind::Vector)).map_err(|e| index_source_error(path, e))?;
-    Ok(read_vector_index_headers(path)
-        .map_err(|e| index_source_error(path, e))?
-        .iter()
-        .enumerate()
-        .map(|(index, layer)| VectorIndexSource::from_layer(path, index, layer))
-        .collect())
 }
