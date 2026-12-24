@@ -92,6 +92,24 @@ test_that("tr_fill_nodata fills selected band across lazy and eager sources and 
   expect_error(tr_fill_nodata(tr_raster(tif, lazy = FALSE), band = 3L), "band")
 })
 
+test_that("tr_fill_nodata applies 3x3 smoothing iterations to filled interior pixels", {
+  m <- matrix(c(0, 1, 2, 3, -9999, 5, 6, 7, 8), nrow = 3, ncol = 3, byrow = TRUE)
+  src <- tr_raster(m, ext = c(xmin = 0, ymin = 0, xmax = 3, ymax = 3), crs = "EPSG:32610", nodata = -9999, datatype = "float32")
+
+  unsmoothed <- unname(as.matrix(tr_fill_nodata(src, max_distance = 1, smoothing_iterations = 0L)))
+  smoothed1 <- unname(as.matrix(tr_fill_nodata(src, max_distance = 1, smoothing_iterations = 1L)))
+  smoothed2 <- unname(as.matrix(tr_fill_nodata(src, max_distance = 1, smoothing_iterations = 2L)))
+
+  expect_equal(unsmoothed[2, 2], 13 / 3, tolerance = 1e-6)
+  expect_equal(smoothed1[2, 2], 109 / 27, tolerance = 1e-6)
+  expect_equal(smoothed2[2, 2], 973 / 243, tolerance = 1e-6)
+  expect_false(isTRUE(all.equal(smoothed1[2, 2], unsmoothed[2, 2], tolerance = 1e-3)))
+  expect_identical(smoothed1[-5L], m[-5L])
+  expect_identical(smoothed2[-5L], m[-5L])
+  expect_false(anyNA(smoothed1))
+  expect_false(anyNA(smoothed2))
+})
+
 test_that("tr_fill_nodata supports logical/numeric/raster/multi-band masks and self-masking", {
   a <- matrix(c(1, -9999, 3, 4, 5, 6), nrow = 2, ncol = 3, byrow = TRUE)
   src <- tr_raster(a, ext = c(xmin = 0, ymin = 0, xmax = 3, ymax = 2), crs = "EPSG:3857", nodata = -9999, datatype = "int16")
