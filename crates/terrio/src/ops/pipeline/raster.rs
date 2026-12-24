@@ -420,6 +420,10 @@ fn warp_inner(source: &mut LazyRaster, options: &WarpOptions, mask_pixels: bool)
     };
     // Independent source metadata survives changes of grid; derived statistics do not.
     output.raster.metadata = original.raster.metadata.clone();
+    if options.dst_srs.is_some() {
+        // The text of the source's `.prj` is not the output's CRS (see `LazyRaster::assign_crs`).
+        output.raster.metadata.retain(|(k, _)| !k.ends_with("_prj_text"));
+    }
     if output.raster.bands == original.raster.bands {
         output.band_metadata = original.band_metadata.clone();
     }

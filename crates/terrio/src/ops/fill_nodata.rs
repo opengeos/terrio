@@ -1100,4 +1100,21 @@ mod tests {
         );
         assert_eq!(fetched_mask.len(), plane);
     }
+
+    /// `unscale` reads a netCDF band's packing from the items.
+    #[test]
+    fn a_raster_in_memory_keeps_its_dataset_items() {
+        let config = crate::RasterConfig { cols: 3, rows: 1, data_type: DataType::F32, nodata: 0.0, ..Default::default() };
+        let mut ds = RasterDataset::new(crate::Raster::from_data(config, vec![1.0, 0.0, 3.0]).unwrap(), true);
+        let packing = format!("{}BAND_1_SCALE", crate::info::INTERNAL);
+        ds.raster.metadata = vec![("SENSOR".into(), "ETM".into()), (packing, "0.5".into())];
+        let mut lazy = crate::LazyRaster::from(ds.clone());
+        let read = lazy.read().unwrap();
+        assert_eq!(read.raster.metadata, ds.raster.metadata);
+        assert_eq!(lazy.whole_read_header().raster.metadata, ds.raster.metadata);
+        assert_eq!(crate::ops::pixel::band_scale_offset(&read, 1), (0.5, 0.0));
+        let filled = fill_nodata_lazy(&mut lazy, &FillNodataOptions::default()).unwrap();
+        assert_eq!(filled.raster.metadata, fill_nodata(&ds, &FillNodataOptions::default()).unwrap().raster.metadata);
+        assert!(filled.raster.metadata.contains(&("SENSOR".into(), "ETM".into())));
+    }
 }
