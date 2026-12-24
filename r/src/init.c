@@ -84,6 +84,11 @@ SEXP savvy_tr_drivers_impl__impl(SEXP c_arg__available_only) {
     return handle_result(res);
 }
 
+SEXP savvy_tr_fill_nodata_impl__impl(SEXP c_arg__r, SEXP c_arg__dst, SEXP c_arg__band, SEXP c_arg__max_distance, SEXP c_arg__interpolation, SEXP c_arg__smoothing_iterations, SEXP c_arg__format, SEXP c_arg__compress, SEXP c_arg__tile_size, SEXP c_arg__bigtiff, SEXP c_arg__co_keys, SEXP c_arg__co_vals, SEXP c_arg__mask) {
+    SEXP res = savvy_tr_fill_nodata_impl__ffi(c_arg__r, c_arg__dst, c_arg__band, c_arg__max_distance, c_arg__interpolation, c_arg__smoothing_iterations, c_arg__format, c_arg__compress, c_arg__tile_size, c_arg__bigtiff, c_arg__co_keys, c_arg__co_vals, c_arg__mask);
+    return handle_result(res);
+}
+
 SEXP savvy_tr_get_path_specific_option_impl__impl(SEXP c_arg__path, SEXP c_arg__key) {
     SEXP res = savvy_tr_get_path_specific_option_impl__ffi(c_arg__path, c_arg__key);
     return handle_result(res);
@@ -589,6 +594,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"savvy_tr_dem_impl__impl", (DL_FUNC) &savvy_tr_dem_impl__impl, 30},
     {"savvy_tr_dem_planned_bytes_impl__impl", (DL_FUNC) &savvy_tr_dem_planned_bytes_impl__impl, 22},
     {"savvy_tr_drivers_impl__impl", (DL_FUNC) &savvy_tr_drivers_impl__impl, 1},
+    {"savvy_tr_fill_nodata_impl__impl", (DL_FUNC) &savvy_tr_fill_nodata_impl__impl, 13},
     {"savvy_tr_get_path_specific_option_impl__impl", (DL_FUNC) &savvy_tr_get_path_specific_option_impl__impl, 2},
     {"savvy_tr_info_path_impl__impl", (DL_FUNC) &savvy_tr_info_path_impl__impl, 2},
     {"savvy_tr_interpolate_na_impl__impl", (DL_FUNC) &savvy_tr_interpolate_na_impl__impl, 5},
