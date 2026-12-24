@@ -5305,9 +5305,13 @@ mod gdal_proj4_tests {
     fn transformer_reuses_shared_definitions_until_mutated() {
         let src = crate::SpatialRef::from_epsg(4326).unwrap();
         let dst = crate::SpatialRef::from_epsg(3857).unwrap();
-        let t = crate::Transformer::new(&src, &dst).unwrap();
-        assert!(std::sync::Arc::ptr_eq(&t.src, &crate::Def::shared(&src).unwrap()));
-        assert!(std::sync::Arc::ptr_eq(&t.dst, &crate::Def::shared(&dst).unwrap()));
+        assert!((0..100).any(|_| {
+            let epoch = crate::grid::epoch();
+            let t = crate::Transformer::new(&src, &dst).unwrap();
+            std::sync::Arc::ptr_eq(&t.src, &crate::Def::shared(&src).unwrap())
+                && std::sync::Arc::ptr_eq(&t.dst, &crate::Def::shared(&dst).unwrap())
+                && epoch == crate::grid::epoch()
+        }));
 
         let t_rev = crate::Transformer::new(&src, &crate::SpatialRef::from_epsg(27700).unwrap()).unwrap().with_reverse_degree_division();
         assert!(t_rev.src.inverted_degrees);

@@ -445,9 +445,7 @@ impl Proj for WbProj {
     }
 }
 
-/// The definitions built, by the hash of their CRS (taken before the lock) and then the CRS, while
-/// the grids found stay the same ([`grid::epoch`]), with the bytes they count against the memo's
-/// bound.
+/// A memoized CRS definition with its estimated byte size and recency stamp.
 struct MemoEntry {
     crs: SpatialRef,
     def: Arc<Def>,
@@ -455,6 +453,9 @@ struct MemoEntry {
     stamp: u64,
 }
 
+/// The definitions built, by the hash of their CRS (taken before the lock) and then the CRS, while
+/// the grids found stay the same ([`grid::epoch`]), with the bytes they count against the memo's
+/// bound.
 #[derive(Default)]
 struct Memo {
     epoch: (u64, u64),
@@ -3092,9 +3093,9 @@ mod memo_tests {
         let (s1, s2, s3) = (mk(400_000), mk(400_001), mk(400_002));
         let a1 = Def::shared_in(&s1, &cache, epoch, Def::build).unwrap();
         let a2 = Def::shared_in(&s2, &cache, epoch, Def::build).unwrap();
-        // Touch s1 so s2 becomes the least-recently-used entry before s3 overflows the 1 MiB bound.
         assert!(Arc::ptr_eq(&a1, &Def::shared_in(&s1, &cache, epoch, Def::build).unwrap()));
         assert!(Arc::ptr_eq(&a2, &Def::shared_in(&s2, &cache, epoch, Def::build).unwrap()));
+        // Touch s1 so s2 becomes the least-recently-used entry before s3 overflows the 1 MiB bound.
         assert!(Arc::ptr_eq(&a1, &Def::shared_in(&s1, &cache, epoch, Def::build).unwrap()));
         let a3 = Def::shared_in(&s3, &cache, epoch, Def::build).unwrap();
         assert!(Arc::ptr_eq(&a3, &Def::shared_in(&s3, &cache, epoch, Def::build).unwrap()));
