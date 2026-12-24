@@ -24,7 +24,7 @@ fn samples(kind: &str, seed: usize) -> RasterData {
     }
 }
 
-fn write(path: &Path, compression: &str, kind: &str, interleave: &str, tile: usize, seed: usize) {
+fn write(path: &Path, compression: &str, kind: &str, interleave: &str, tile: u32, seed: usize) {
     let data = samples(kind, seed);
     let cfg = RasterConfig { cols: W, rows: H, bands: BANDS, data_type: data.data_type(), ..Default::default() };
     let options = RasterWriteOptions {
