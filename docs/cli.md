@@ -3489,9 +3489,9 @@ terrio clean roads.gpkg cleaned.gpkg --snap-grid 0.01
 These operations use planar XY coordinates in the source CRS. Buffer distances and cleanup
 spacings are in metres for metre-based CRSs, and **degrees for geographic CRSs**; reproject
 with `convert --t-srs` first when a linear distance is needed. They use pure Rust and require
-no GDAL or GEOS installation. The per-feature commands (`buffer`, `is-valid`, `make-valid`)
-stream a chunk of features at a time when the input and output formats allow it, as `convert`
-does; `overlay`, `dissolve` and `clean` hold whole layers in memory. All accept the vector
+no GDAL or GEOS installation. The per-feature commands (`buffer`, `is-valid`, `make-valid`,
+`clean`) stream a chunk of features at a time when the input and output formats allow it, as
+`convert` does; `overlay` and `dissolve` hold whole layers in memory. All accept the vector
 layer selection and output options described above, including append and overwrite.
 
 `buffer` retains attributes, source IDs and null geometries. Other outputs are XY

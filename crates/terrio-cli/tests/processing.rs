@@ -751,7 +751,7 @@ fn translate_reports_wider_packed_clipping_but_keeps_bilevel_silent() {
 }
 
 #[test]
-fn streamed_centroid_make_valid_and_buffer_match_whole_layer_outputs() {
+fn streamed_centroid_make_valid_clean_and_buffer_match_whole_layer_outputs() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     std::fs::write(
@@ -787,6 +787,19 @@ fn streamed_centroid_make_valid_and_buffer_match_whole_layer_outputs() {
     ok(&["make-valid", "repair.gpkg", "mv_stream.gpkg"], d);
     ok(&["make-valid", "repair.gpkg", "mv_whole.gpkg", "--overwrite"], d);
     assert_same_layer(&first(&d.join("mv_stream.gpkg")), &first(&d.join("mv_whole.gpkg")));
+
+    // Streamed vs whole-layer parity for clean, whose collapsed features stay without a geometry.
+    std::fs::write(
+        d.join("dirty.geojson"),
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"name":"collapsed"},"geometry":{"type":"LineString","coordinates":[[5,5],[5.01,5.01]]}},{"type":"Feature","properties":{"name":"bowtie"},"geometry":{"type":"Polygon","coordinates":[[[0,0],[2,2],[0,2],[2,0],[0,0]]]}},{"type":"Feature","properties":{"name":"null"},"geometry":null},{"type":"Feature","properties":{"name":"duplicates"},"geometry":{"type":"LineString","coordinates":[[0,0,1],[0.01,0,2],[1,1,3]]}}]}"#,
+    )
+    .unwrap();
+    ok(&["convert", "dirty.geojson", "dirty.gpkg"], d);
+    ok(&["clean", "dirty.gpkg", "clean_stream.gpkg", "--snap-grid", "0.1"], d);
+    ok(&["clean", "dirty.gpkg", "clean_whole.gpkg", "--snap-grid", "0.1", "--overwrite"], d);
+    let cleaned = first(&d.join("clean_stream.gpkg"));
+    assert_same_layer(&cleaned, &first(&d.join("clean_whole.gpkg")));
+    assert_eq!(cleaned.features.iter().map(|f| f.geometry.is_some()).collect::<Vec<_>>(), [false, true, false, true]);
 
     // Streamed vs whole-layer parity for buffer + error parity leaving no output.
     ok(&["buffer", "mixed.gpkg", "buf_stream.gpkg", "--distance", "0.25", "--quad-segs", "8"], d);

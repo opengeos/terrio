@@ -223,9 +223,7 @@ pub struct CleanArgs {
 }
 
 pub fn clean(a: CleanArgs) -> Result<()> {
-    let options = terrio::ops::topology::CleanOptions { snap_grid: a.snap_grid };
-    let layers = a.input.open()?.iter().map(|l| terrio::ops::topology::clean(l, &options)).collect::<Result<_>>()?;
-    a.output.write(layers)
+    super::vector_geom::run_op(&a.input, &a.output, terrio::ops::vector_geom::GeometryOp::Clean { snap_grid: a.snap_grid })
 }
 
 #[derive(clap::Args)]
