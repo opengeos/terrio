@@ -931,7 +931,8 @@ pub(crate) mod codec {
             crate::drivers::declared_header::check_ascii_bytes(&bytes)?;
             // Pass empty source so in-memory buffers never probe host `.prj` sidecars.
             let raster = crate::drivers::esri_ascii_legacy::parse(Cursor::new(&bytes), "")?;
-            return Ok(Dataset::Raster(RasterDataset::with_driver(raster, RasterDriver::AAIGrid, true)));
+            let has_nodata = crate::drivers::esri_ascii_legacy::declares_nodata(&bytes);
+            return Ok(Dataset::Raster(RasterDataset::with_driver(raster, RasterDriver::AAIGrid, has_nodata)));
         }
         let driver = vector_driver(&bytes, name).ok_or_else(|| Error::Unsupported(format!("'{name}': format not recognized")))?;
         // The content may have chosen the driver from past the bytes the allow-list judged.
@@ -1122,7 +1123,7 @@ pub(crate) mod codec {
             }
             RasterDriver::AAIGrid => {
                 let mut out = Vec::new();
-                crate::drivers::esri_ascii_legacy::write_to(&mut out, &ds.raster)?;
+                crate::drivers::esri_ascii_legacy::write_to(&mut out, &ds.raster, ds.nodata())?;
                 Ok(out)
             }
             #[cfg(feature = "sqlite")]

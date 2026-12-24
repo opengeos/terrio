@@ -95,8 +95,7 @@ pub(crate) fn parse<R: BufRead>(reader: R, source: &str) -> RasterResult<Raster>
         if line.is_empty() {
             continue;
         }
-        let first = line.chars().next().unwrap_or(' ');
-        if first.is_ascii_digit() || matches!(first, '-' | '+' | '.') {
+        if is_data_line(line) {
             parse_data_line(line, &mut data)?;
             break;
         }
@@ -193,8 +192,8 @@ pub(crate) fn parse<R: BufRead>(reader: R, source: &str) -> RasterResult<Raster>
     Raster::from_data(cfg, data)
 }
 
-/// Write an Esri ASCII grid to any `Write`.
-pub(crate) fn write_to<W: Write>(w: &mut W, raster: &Raster) -> RasterResult<()> {
+/// Write an Esri ASCII grid to any `Write`, with a `NODATA_value` line when `nodata` is given.
+pub(crate) fn write_to<W: Write>(w: &mut W, raster: &Raster, nodata: Option<f64>) -> RasterResult<()> {
     if raster.bands != 1 {
         return Err(RasterError::UnsupportedDataType("Esri ASCII Grid writer currently supports single-band rasters only".into()));
     }
@@ -208,7 +207,9 @@ pub(crate) fn write_to<W: Write>(w: &mut W, raster: &Raster) -> RasterResult<()>
         writeln!(w, "dx            {}", super::common::format_value(raster.cell_size_x, DataType::F64))?;
         writeln!(w, "dy            {}", super::common::format_value(raster.cell_size_y, DataType::F64))?;
     }
-    writeln!(w, "NODATA_value  {}", super::common::format_value(raster.nodata, DataType::F64))?;
+    if let Some(nodata) = nodata {
+        writeln!(w, "NODATA_value  {}", super::common::format_nodata(nodata, raster.data_type))?;
+    }
 
     for row in 0..raster.rows {
         let slice = raster.row_slice(0, row as isize);
@@ -223,6 +224,20 @@ pub(crate) fn write_to<W: Write>(w: &mut W, raster: &Raster) -> RasterResult<()>
         writeln!(w)?;
     }
     Ok(())
+}
+
+/// Whether `line` is a row of cells, not of the header: it starts as a number does, or is all
+/// numbers, the first `nan` or `inf`.
+fn is_data_line(line: &str) -> bool {
+    let line = line.trim_start();
+    line.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '-' | '+' | '.'))
+        || (!line.is_empty() && line.split_ascii_whitespace().all(|token| token.parse::<f64>().is_ok()))
+}
+
+/// Whether the header of an Esri ASCII grid has a nodata value. Without one, [`parse`] gives -9999.
+pub(crate) fn declares_nodata(grid: &[u8]) -> bool {
+    let header = grid.lines().map_while(Result::ok).take_while(|line| !is_data_line(line));
+    header.filter_map(|line| parse_key_value(&line)).any(|(key, _)| matches!(key.as_str(), "nodata_value" | "nodata"))
 }
 
 /// Parse a `usize` header field, attaching the field name on failure.
@@ -334,13 +349,37 @@ mod tests {
         };
         let r = Raster::from_data(cfg, vec![1e-9, 1.234_567_89, 3.0, 4.0]).unwrap();
         let mut buf = Vec::new();
-        write_to(&mut buf, &r).unwrap();
+        write_to(&mut buf, &r, Some(r.nodata)).unwrap();
         let text = std::str::from_utf8(&buf).unwrap();
         assert!(text.contains("dx") && text.contains("dy"), "{text}");
         let r2 = parse(Cursor::new(buf), "").unwrap();
         assert_eq!((r2.cell_size_x, r2.cell_size_y), (2.0, 5.0));
         assert_eq!(r2.get(0, 0, 0), 1e-9);
         assert_eq!(r2.get(0, 0, 1), 1.234_567_89);
+    }
+
+    #[test]
+    fn a_grid_has_a_nodata_value_only_when_one_is_written() {
+        let cfg = RasterConfig { cols: 2, rows: 1, cell_size: 1.0, nodata: -9999.0, data_type: DataType::F32, ..Default::default() };
+        let r = Raster::from_data(cfg, vec![-9999.0, 1.5]).unwrap();
+        for nodata in [None, Some(-9999.0)] {
+            let mut buf = Vec::new();
+            write_to(&mut buf, &r, nodata).unwrap();
+            assert_eq!(declares_nodata(&buf), nodata.is_some());
+            assert_eq!(String::from_utf8(buf).unwrap().contains("NODATA_value  -9999\n"), nodata.is_some());
+        }
+        assert!(declares_nodata(b"ncols 1\n\nNODATA = 0\n1\n"));
+        assert!(!declares_nodata(b"ncols 1\n  -1\nnodata 0\n"));
+    }
+
+    #[test]
+    fn a_grid_may_start_with_a_cell_that_is_not_finite() {
+        for (first, cell) in [("nan", f64::NAN), ("NaN", f64::NAN), ("inf", f64::INFINITY), ("-inf", f64::NEG_INFINITY)] {
+            let asc = format!("ncols 2\nnrows 1\nxllcorner 0\nyllcorner 0\ncellsize 1\n{first} 1.5\n");
+            let r = parse(Cursor::new(asc.as_bytes()), "").unwrap();
+            assert_eq!((r.get(0, 0, 0).total_cmp(&cell), r.get(0, 0, 1)), (std::cmp::Ordering::Equal, 1.5), "{first}");
+            assert!(!declares_nodata(asc.as_bytes()));
+        }
     }
 
     #[test]

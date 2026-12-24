@@ -187,6 +187,25 @@ test("rasterFromArray declares nodata only when given", () => {
   }
 });
 
+test("an Esri ASCII grid has a NODATA_value only when the raster declares one", () => {
+  const args = [new Float32Array([-9999, 1]), 2, 1, [0, 1, 0, 1, 0, -1], undefined];
+  for (const [nodata, line] of [[undefined, false], [-9999, true], [NaN, true]]) {
+    const bytes = terrio.rasterFromArray(...args, nodata).toBytes("x.asc");
+    assert.equal(new TextDecoder().decode(bytes).includes("NODATA_value"), line, String(nodata));
+    assert.equal(terrio.open(bytes, "x.asc").nodata, nodata);
+  }
+});
+
+test("Float32 nodata is the nearest Float32, in memory and in an Esri ASCII grid", () => {
+  const valid = (raster) => raster.info(true).bands[0].statistics.valid_count;
+  for (const nodata of [0.1, -9999.9, -3.4028235e38, NaN]) {
+    const raster = terrio.rasterFromArray(new Float32Array([nodata, 1]), 2, 1, [0, 1, 0, 1, 0, -1], undefined, nodata);
+    assert.equal(raster.nodata, Math.fround(nodata));
+    assert.equal(valid(raster), 1, String(nodata));
+    assert.equal(valid(terrio.open(raster.toBytes("x.asc"), "x.asc")), 1, `${nodata} in x.asc`);
+  }
+});
+
 test("rasterFromArray drops nodata the data type cannot hold, with a warning", () => {
   const gt = [0, 1, 0, 1, 0, -1];
   const cases = [[Uint8Array, -9999], [Uint8Array, 256], [Uint8Array, 1.5], [Uint8Array, NaN], [Float32Array, 1e40]];
