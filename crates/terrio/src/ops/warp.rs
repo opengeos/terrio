@@ -404,6 +404,11 @@ pub struct WarpOptions {
     /// top of which this applies. 1 by default; a positive finite number.
     #[doc(hidden)]
     pub sum_scale: f64,
+    /// Copy the sources' dataset and band metadata items, band descriptions and units: the first
+    /// source's, with `*` for an item that another source gives another value or that only another
+    /// source has; an `AREA_OR_POINT` they disagree on becomes `Area`. Enabled by default; `false`
+    /// is `gdalwarp -nomd`, whose output is `Area`. Color information is kept either way.
+    pub copy_metadata: bool,
     /// Reports the warp's progress and can cancel it; `None` (the default) reports nothing.
     /// Cancellation takes effect between sources, between output chunks, and periodically within
     /// a chunk's output rows.
@@ -548,6 +553,7 @@ impl Default for WarpOptions {
             sample_steps_all: false,
             rpc_output_window: false,
             sum_scale: 1.0,
+            copy_metadata: true,
             progress: None,
             cancel: None,
         }
@@ -2400,16 +2406,102 @@ fn warp_data_masked(
         c.check()?;
     }
     let mut ds = output_dataset(grid, out, out_bands, p.dst_nodata, &p.dst_srs)?;
-    ds.raster.metadata = p.srcs[0].ds.raster.metadata.iter().filter(|(k, _)| k == "AREA_OR_POINT").cloned().collect();
     ds.band_nodata = p.dst_nodata_all.clone();
-    inherit_band_metadata(&mut ds, &p.datasets(), &p.alpha, o);
+    inherit_metadata(&mut ds, &p.datasets(), &p.alpha, o);
     Ok(ds)
 }
 
-/// Copies the first source's color metadata and every source's band descriptions and units.
-fn inherit_band_metadata(out: &mut RasterDataset, srcs: &[&RasterDataset], alpha: &AlphaLayout, o: &WarpOptions) {
+/// Copies the first source's color metadata and, with [`WarpOptions::copy_metadata`], the
+/// sources' dataset items and band information.
+fn inherit_metadata(out: &mut RasterDataset, srcs: &[&RasterDataset], alpha: &AlphaLayout, o: &WarpOptions) {
     inherit_color_metadata(out, srcs[0], alpha, o);
-    inherit_band_descriptions_and_units(out, srcs);
+    if o.copy_metadata {
+        inherit_dataset_items(out, srcs, alpha);
+        inherit_band_info(out, srcs);
+    }
+}
+
+/// Merges a later source's metadata items into the output's, as `gdalwarp` does (GDAL 3.13.3,
+/// `RemoveConflictingMetadata` in `apps/gdalwarp_lib.cpp`; no code translated): an item the
+/// output lacks or holds with another value becomes `*`. Names and values are compared without
+/// regard to case.
+fn merge_items(out: &mut Vec<(String, String)>, items: Vec<(String, String)>) {
+    let mut index: std::collections::HashMap<_, _> = out.iter().enumerate().map(|(i, (k, _))| (k.to_ascii_lowercase(), i)).collect();
+    for (k, v) in items {
+        match index.get(&k.to_ascii_lowercase()) {
+            Some(&i) if out[i].1.eq_ignore_ascii_case(&v) => {}
+            Some(&i) => out[i].1 = "*".into(),
+            None => {
+                index.insert(k.to_ascii_lowercase(), out.len());
+                out.push((k, "*".into()));
+            }
+        }
+    }
+}
+
+/// Whether a driver writes a file by this item, not only stores it: PCRaster's value scale and cell
+/// type, the `.prj` text of the text grids, GRIB's identification, product and unit, and netCDF's
+/// global attributes. A new CRS, data type or values, or the `*` of [`merge_items`], make them
+/// wrong, and a netCDF-4 file cannot hold every attribute, so a warp copies none of them, unlike GDAL.
+fn encodes_a_file(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key.starts_with("pcraster_")
+        || key.starts_with("nc_global#")
+        || matches!(
+            &*key,
+            "esri_ascii_prj_text"
+                | "grass_ascii_prj_text"
+                | "surfer_prj_text"
+                | "grib_discipline"
+                | "grib_ids"
+                | "grib_pds_pdtn"
+                | "grib_pds_template_numbers"
+                | "grib_unit"
+        )
+}
+
+/// Whether a warp or a clip copies a metadata item: not `STATISTICS_*`, which describe the source's
+/// pixels, nor one that [`encodes_a_file`], nor the `BAND_<n>#<key>` that the netCDF and GRIB readers
+/// list among the dataset's, as `n` is another band's after a selection of bands.
+pub(super) fn copies_item(key: &str) -> bool {
+    !key.starts_with("STATISTICS_") && !encodes_a_file(key) && super::compare::band_item(key).is_none()
+}
+
+/// Copies the sources' dataset metadata items, as `gdalwarp` does without `-nomd` (reference:
+/// GDAL 3.13.3, `ProcessMetadata`): the first source's, then [`merge_items`] of each other
+/// source's. `CACHE_PATH` is left out, and `NODATA_VALUES` with a destination alpha band; GDAL
+/// leaves them out of the first source only, so one of a later source gives it a `*`. An
+/// `AREA_OR_POINT` the sources disagree on is `Area`, as GDAL's GeoTIFF writer takes `*`.
+///
+/// Unlike GDAL, only those that [`copies_item`] accepts are copied.
+fn inherit_dataset_items(out: &mut RasterDataset, srcs: &[&RasterDataset], alpha: &AlphaLayout) {
+    let items = |ds: &RasterDataset| {
+        crate::drivers::common::pam_dataset_items(&ds.raster.metadata)
+            .filter(|(k, _)| {
+                copies_item(k)
+                    && !k.eq_ignore_ascii_case("CACHE_PATH")
+                    && !(alpha.dst_alpha.is_some() && k.eq_ignore_ascii_case("NODATA_VALUES"))
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let mut merged = items(srcs[0]);
+    for src in &srcs[1..] {
+        merge_items(&mut merged, items(src));
+    }
+    if let Some((_, v)) = merged.iter_mut().find(|(k, v)| k.eq_ignore_ascii_case("AREA_OR_POINT") && v == "*") {
+        *v = "Area".into();
+    }
+    out.raster.metadata = merged;
+}
+
+/// Drops the metadata items a warp copied, but the raster type, for an operation that warps its
+/// sources and does not keep their items.
+pub(super) fn drop_items(out: &mut RasterDataset) {
+    out.raster.metadata.retain(|(k, _)| k.eq_ignore_ascii_case("AREA_OR_POINT"));
+    for band in &mut out.band_metadata {
+        band.items.clear();
+    }
 }
 
 /// Copies color interpretations for warped data bands and tags the destination alpha band
@@ -2436,23 +2528,27 @@ fn inherit_color_metadata(out: &mut RasterDataset, src: &RasterDataset, alpha: &
     inherit_color_table(out, src, alpha, o);
 }
 
-/// Copies band descriptions and units, as `gdalwarp` does without `-nomd` (reference: GDAL
-/// 3.13.3, `ProcessMetadata`): from the first source when it has as many bands as the output,
-/// then cleared where a later source with as many bands differs or has none. The comparison is
+/// Copies band descriptions, units and the metadata items that [`copies_item`] accepts, as `gdalwarp`
+/// does without `-nomd` (reference: GDAL 3.13.3, `ProcessMetadata`): from the first source when it has
+/// as many bands as the output. A later source with as many bands clears a description or unit
+/// it does not share, and its items go through [`merge_items`]. The comparison is
 /// case-insensitive, as GDAL's `EQUAL(pszSrcInfo, pszDstInfo)` in `apps/gdalwarp_lib.cpp`.
-fn inherit_band_descriptions_and_units(out: &mut RasterDataset, srcs: &[&RasterDataset]) {
+fn inherit_band_info(out: &mut RasterDataset, srcs: &[&RasterDataset]) {
     let n = out.band_count();
     let mut srcs = srcs.iter().copied();
     let Some(first) = srcs.next().filter(|s| s.band_count() == n) else { return };
-    let info = |ds: &RasterDataset, b: usize| {
-        let m = ds.band_metadata.get(b);
+    let info = |ds: &RasterDataset| {
         let keep = |v: Option<&String>| v.filter(|v| !v.is_empty()).cloned();
-        (keep(m.and_then(|m| m.description.as_ref())), keep(m.and_then(|m| m.unit.as_ref())))
+        let of_band = |b: usize| {
+            let m = ds.band_metadata.get(b);
+            let items = m.map_or(&[][..], |m| &m.items).iter().filter(|(k, _)| copies_item(k)).cloned().collect::<Vec<_>>();
+            (keep(m.and_then(|m| m.description.as_ref())), keep(m.and_then(|m| m.unit.as_ref())), items)
+        };
+        (0..n).map(of_band).collect::<Vec<_>>()
     };
-    let mut bands: Vec<_> = (0..n).map(|b| info(first, b)).collect();
+    let mut bands = info(first);
     for src in srcs.filter(|s| s.band_count() == n) {
-        for (b, (desc, unit)) in bands.iter_mut().enumerate() {
-            let (d, u) = info(src, b);
+        for ((desc, unit, items), (d, u, i)) in bands.iter_mut().zip(info(src)) {
             let same = |a: &Option<String>, b: &Option<String>| matches!((a, b), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b));
             if !same(desc, &d) {
                 *desc = None;
@@ -2460,17 +2556,19 @@ fn inherit_band_descriptions_and_units(out: &mut RasterDataset, srcs: &[&RasterD
             if !same(unit, &u) {
                 *unit = None;
             }
+            merge_items(items, i);
         }
     }
-    if bands.iter().all(|(d, u)| d.is_none() && u.is_none()) {
+    if bands.iter().all(|(d, u, i)| d.is_none() && u.is_none() && i.is_empty()) {
         return;
     }
     if out.band_metadata.len() < n {
         out.band_metadata.resize_with(n, Default::default);
     }
-    for (m, (desc, unit)) in out.band_metadata.iter_mut().zip(bands) {
+    for (m, (desc, unit, items)) in out.band_metadata.iter_mut().zip(bands) {
         m.description = desc;
         m.unit = unit;
+        m.items = items;
     }
 }
 
@@ -2900,13 +2998,12 @@ fn warp_reader_selected(
     t.check_policy()?;
     let mut ds = output_dataset(grid, out, out_bands, p.dst_nodata, &p.dst_srs)?;
     ds.complex = header.complex && p.alpha.src_alpha.is_none() && p.alpha.dst_alpha.is_none();
-    ds.raster.metadata = p.srcs[0].ds.raster.metadata.iter().filter(|(k, _)| k == "AREA_OR_POINT").cloned().collect();
     ds.band_nodata = p.dst_nodata_all.clone();
     // The table belongs to the source's first band: another selected band keeps none.
     if selection.is_none_or(|bands| bands[0] == 1) {
         inherit_color_metadata(&mut ds, p.srcs[0].ds, &p.alpha, o);
     }
-    // Unlike the whole-source warps, a subset of bands copies no descriptions or units: GDAL copies
+    // Unlike the whole-source warps, a subset of bands copies no band information: GDAL copies
     // them by index only when the source and output band counts are equal. That index is the
     // output band's, not the selected source band's: like `gdalwarp -srcband 2 -srcband 1`
     // (GDAL 3.13.3 `apps/gdalwarp_lib.cpp`, "copy band-level metadata and other info"), a
@@ -2914,8 +3011,11 @@ fn warp_reader_selected(
     // The selected sources keep the whole source's band_metadata while their band_count is the
     // selection's, so the inner count check always passes here: the outer check, comparing the
     // selection with the source's own band count, is what excludes a subset.
-    if ds.complex == src_complex && selection.is_none_or(|bands| bands.len() == src_planes) {
-        inherit_band_descriptions_and_units(&mut ds, &p.datasets());
+    if o.copy_metadata {
+        inherit_dataset_items(&mut ds, &p.datasets(), &p.alpha);
+        if ds.complex == src_complex && selection.is_none_or(|bands| bands.len() == src_planes) {
+            inherit_band_info(&mut ds, &p.datasets());
+        }
     }
     Ok(ds)
 }
@@ -3177,9 +3277,8 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
     let fill_out = p.fill_out();
     let (stored, gt) = stored_grid(grid);
     let mut header = super::raster_header(stored, out_type, out_bands, p.dst_nodata, &p.dst_srs)?;
-    header.raster.metadata = p.srcs[0].ds.raster.metadata.iter().filter(|(k, _)| k == "AREA_OR_POINT").cloned().collect();
     header.band_nodata = p.dst_nodata_all.clone();
-    inherit_band_metadata(&mut header, &p.datasets(), &p.alpha, o);
+    inherit_metadata(&mut header, &p.datasets(), &p.alpha, o);
     if let Some(gt) = gt {
         header.set_geo_transform(gt);
     }
@@ -3439,7 +3538,7 @@ pub(crate) fn virtual_header(source: &RasterDataset, o: &WarpOptions) -> Result<
         .collect();
     let mut header = super::raster_header(p.grid, p.out_type, p.alpha.out_bands, nodata[0], &p.dst_srs)?;
     header.band_nodata = nodata;
-    inherit_band_metadata(&mut header, &[source], &p.alpha, o);
+    inherit_metadata(&mut header, &[source], &p.alpha, o);
     Ok(header)
 }
 

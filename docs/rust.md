@@ -466,7 +466,8 @@ reading a `LazyRaster` from the coarsest fitting overview.
 `only_bbox`, `allow_outside`, `add_alpha`). `clip_lazy` reads only the window the clip needs from a
 `LazyRaster` and returns the result with the source's dataset mask for a rectangle clip. These
 need the `vector-ops` feature; `bbox_window` and `vector_bbox_window`, which give the window of a
-bbox or of a vector layer's areal features, do not.
+bbox or of a vector layer's areal features, and `clip_window`, which reads such a window with its
+mask and metadata items, do not.
 
 `ops::neighbors::{neighbors, neighbors_to_path}` computes focal statistics (`gdal raster
 neighbors`) from `NeighborsOptions` (kernels, `NeighborMethod`s, size, band, output type and

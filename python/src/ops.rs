@@ -1781,6 +1781,8 @@ impl WarpCallbackError {
 ///         grid, in any type), as GDAL warps without `INIT_DEST`: pixels no valid source pixel
 ///         reaches keep them. By default the output starts at its nodata value, else 0.
 ///     options: Format-specific creation options, as with `Raster.write(options=...)`.
+///     copy_metadata: Copy the source's metadata items, band descriptions and units (default).
+///         False leaves them out, as `gdalwarp -nomd`.
 ///     progress: Called synchronously with a nondecreasing fraction in [0, 1], at the
 ///         start, between output chunks or whole sources, and before publication at 1.
 ///         VRT creation reports only the start and end of planning. None or a truthy
@@ -1794,7 +1796,7 @@ impl WarpCallbackError {
     src, dst=None, *, s_srs=None, t_srs=None, tr=None, te=None, te_srs=None, ts=None, dst_transform=None, tap=false,
     resampling="near", overview=None, srcnodata=None, dstnodata=None, src_alpha=None, dst_alpha=None, ot=None, cutline=None, cutline_all_touched=false, crop_to_cutline=false, et=0.125,
     format=None, compress=None, tile_size=None, bigtiff=false, options=None, gcps=None, order=0, gcp_method="auto",
-    rpc=None, to=None, wo=None, geoloc=false, geolocation=None, kernel_version=None, grid_invariant=None, init=None, _sum_scale=1.0, periodic_longitude=None, progress=None
+    rpc=None, to=None, wo=None, geoloc=false, geolocation=None, kernel_version=None, grid_invariant=None, init=None, _sum_scale=1.0, periodic_longitude=None, copy_metadata=true, progress=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn warp(
@@ -1838,6 +1840,7 @@ fn warp(
     init: Option<&Bound<'_, PyAny>>,
     _sum_scale: f64,
     periodic_longitude: Option<bool>,
+    copy_metadata: bool,
     progress: Option<Py<PyAny>>,
 ) -> PyResult<PyRaster> {
     let creation_options = options;
@@ -1905,6 +1908,7 @@ fn warp(
         // Private: `terrio.rio.warp.reproject` of a dataset opened at an overview level, whose
         // pixels a `sum` counts for the full-resolution pixels they stand for.
         sum_scale: _sum_scale,
+        copy_metadata,
         ..Default::default()
     };
     crate::issue_warnings(py, terrio::warnings::take())?;

@@ -690,7 +690,7 @@ writes none, with a warning).
 | Option | Applies to | Meaning |
 |---|---|---|
 | `-f`, `--format`, `--of` | both | Output driver short name (`GTiff`, `COG`, `GPKG`, `ESRI Shapefile`...) |
-| `--t-srs CRS` | both | Reproject |
+| `--t-srs CRS` | both | Reproject. A whole raster keeps its metadata items as in `terrio warp`; with `--srcwin` or `--overview`, dataset metadata items are dropped and only band metadata items are kept |
 | `--ct-opt KEY=VALUE` | both | Coordinate operation options (`ALLOW_BALLPARK=NO`, `ONLY_BEST=YES`, `PROMOTE_TO_3D=YES`) |
 | `--compress`, `--tile-size`, `--bigtiff` | rasters | GeoTIFF/COG creation options |
 | `--srcwin X Y W H`, `--overview N` | rasters | Read a window or an overview level |
@@ -1252,6 +1252,25 @@ source's pixel edges. With `--tr` it still starts from them, where `gdalwarp` st
 resolution and can miss touched pixels; `--tap` takes those multiples. So do the other sources with
 `--tr`.
 On ICEYE images with a Copernicus DEM, the output grids and pixels follow `gdalwarp`.
+
+The first input's dataset metadata items are copied to the output and, when it has as many bands as
+the output, its band items, descriptions and units. As in `gdalwarp` (GDAL 3.13.3), an item that a
+later input holds with another value, or that only a later input has, becomes `*`, except
+`AREA_OR_POINT`, which becomes `Area`; a description or unit that a later input does not share is
+dropped; letter case is ignored in both comparisons; and band `STATISTICS_*` items are never copied.
+`--nomd` copies none of these, as `gdalwarp -nomd`, and a `Point` raster becomes `Area`; Python and
+R take `copy_metadata`, JavaScript `copyMetadata`. `mosaic` and `tile` do not copy the items.
+
+Unlike `gdalwarp`, these are left out too:
+
+- dataset `STATISTICS_*` items, and the `TIFFTAG_*` items of a GeoTIFF;
+- the items PCRaster, GRIB and netCDF files are written by: `PCRASTER_*`, `GRIB_DISCIPLINE`,
+  `GRIB_IDS`, `GRIB_PDS_PDTN`, `GRIB_PDS_TEMPLATE_NUMBERS`, `GRIB_UNIT` and `NC_GLOBAL#*`;
+- the `.prj` text of a text grid (such as `surfer_prj_text`), and the items of netCDF and GRIB
+  bands that `terrio info` lists among the dataset's (such as `BAND_1#units`);
+- a `CACHE_PATH`, or with `--dstalpha` a `NODATA_VALUES`, of a later input, which `gdalwarp` turns
+  into `*`.
+
 `--overview` (`--ovr`) selects `AUTO` (the default),
 `AUTO-n` (n levels finer), `NONE` (full resolution), or a stored level numbered from 0.
 The target grid is always planned from full-resolution metadata before choosing source
@@ -3731,8 +3750,14 @@ clip applies the mask instead (masked pixels become nodata or alpha 0), which GD
 cutline warp does not.
 
 Known gaps: a raster without a geotransform is clipped in the fallback pixel grid
-terrio's reader gives it, where GDAL refuses it; custom dataset metadata is not kept,
-nor band metadata on a polygon clip, where GDAL keeps both.
+terrio's reader gives it, where GDAL refuses it.
+
+The raster's dataset and band metadata items are kept, except for dataset `STATISTICS_*`, `PCRASTER_*`,
+`NC_GLOBAL#*` and `BAND_<n>#*` items, the `.prj` text of a text grid and the `TIFFTAG_*` items of a
+GeoTIFF, which GDAL keeps. As in GDAL, a clip smaller than the raster also leaves out `CACHE_PATH`,
+band `STATISTICS_*` and, for a bounding box, `NITF_BLOCKA_*` items. A polygon clip is a warp, and
+leaves out what `terrio warp` does. A bounding box smaller than the raster keeps the band's unit,
+which GDAL loses. With `--add-alpha`, no band items, descriptions or units are kept, as in GDAL.
 
 ## Vector clipping
 

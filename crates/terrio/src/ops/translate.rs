@@ -402,7 +402,7 @@ fn geometry(ds: &RasterDataset, o: &TranslateOptions) -> Result<Geometry> {
 /// `win` is the source window and `size` the size of the raster it is in (the level read alone,
 /// with `-ovr`), compared exactly as `GDALTranslate` compares them; `bands` are the output's bands
 /// of the `count` the source has, and `overview` the stored resolution selected.
-fn translated_items(
+pub(super) fn translated_items(
     items: &[(String, String)],
     o: &TranslateOptions,
     win: (f64, f64, f64, f64),
