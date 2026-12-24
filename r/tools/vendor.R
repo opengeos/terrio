@@ -160,6 +160,7 @@ unlink(
     file.path(stage_pkg, "src", "rust", "target"),
     file.path(stage_pkg, "src", "rust", "vendor"),
     file.path(stage_pkg, "src", "rust", "engine"),
+    file.path(stage_pkg, "src", "rust", "crates"),
     file.path(stage_pkg, "src", "rust", ".cargo")
   ),
   recursive = TRUE,
@@ -320,28 +321,44 @@ annotate_license_choice <- function(lic) {
   lic
 }
 
+read_crate_meta <- function(crate_path, label = "crate") {
+  toml_path <- file.path(crate_path, "Cargo.toml")
+  if (!file.exists(toml_path)) {
+    stop(sprintf("Missing `Cargo.toml` in %s '%s'.", label, crate_path), call. = FALSE)
+  }
+  lines <- readLines(toml_path, warn = FALSE, encoding = "UTF-8")
+  nm <- extract_field(lines, "name")
+  ver <- extract_field(lines, "version")
+  lic <- extract_field(lines, "license")
+  lic_file <- extract_field(lines, "license-file")
+  if (!nzchar(lic)) {
+    if (!nzchar(lic_file)) {
+      stop(sprintf("Missing `license` / `license-file` metadata in %s '%s'; explicit audit required.", label, nm), call. = FALSE)
+    }
+    lic <- paste0("file:", lic_file)
+  }
+  lic_recorded <- annotate_license_choice(lic)
+  repo <- extract_field(lines, "repository")
+  auth <- extract_authors(lines, nm, repo)
+  list(
+    toml_path = toml_path,
+    lines = lines,
+    name = nm,
+    version = ver,
+    license = lic_recorded,
+    license_file = lic_file,
+    entry = sprintf("- %s %s (%s): %s", nm, ver, lic_recorded, auth)
+  )
+}
+
 if (source_mode) {
   engine_crates <- file.path(stage_engine, c("terrio", "terrio-crs"))
-  entries <- character(0)
-  for (crate_path in engine_crates) {
-    toml_path <- file.path(crate_path, "Cargo.toml")
-    if (!file.exists(toml_path)) next
-    lines <- readLines(toml_path, warn = FALSE, encoding = "UTF-8")
-    nm <- extract_field(lines, "name")
-    ver <- extract_field(lines, "version")
-    lic <- extract_field(lines, "license")
-    if (!nzchar(lic)) {
-      lic_file <- extract_field(lines, "license-file")
-      if (!nzchar(lic_file)) {
-        stop(sprintf("Missing `license` / `license-file` metadata in crate '%s'; explicit audit required.", nm), call. = FALSE)
-      }
-      lic <- paste0("file:", lic_file)
-    }
-    lic_recorded <- annotate_license_choice(lic)
-    repo <- extract_field(lines, "repository")
-    auth <- extract_authors(lines, nm, repo)
-    entries <- c(entries, sprintf("- %s %s (%s): %s", nm, ver, lic_recorded, auth))
-  }
+  entries <- vapply(
+    engine_crates,
+    function(crate_path) read_crate_meta(crate_path, "crate")$entry,
+    character(1L),
+    USE.NAMES = FALSE
+  )
 
   dir.create(file.path(stage_pkg, "inst"), showWarnings = FALSE)
   writeLines(
@@ -611,22 +628,14 @@ stub_count <- 0L
 for (crate_path in crates) {
   toml_path <- file.path(crate_path, "Cargo.toml")
   if (!file.exists(toml_path)) next
-  lines <- readLines(toml_path, warn = FALSE, encoding = "UTF-8")
-  nm <- extract_field(lines, "name")
-  ver <- extract_field(lines, "version")
-  lic <- extract_field(lines, "license")
-  lic_file <- extract_field(lines, "license-file")
-  if (!nzchar(lic)) {
-    if (!nzchar(lic_file)) {
-      stop(sprintf("Missing `license` / `license-file` metadata in vendored crate '%s'; explicit audit required.", nm), call. = FALSE)
-    }
-    lic <- paste0("file:", lic_file)
-  }
-  lic_recorded <- annotate_license_choice(lic)
-  repo <- extract_field(lines, "repository")
-  auth <- extract_authors(lines, nm, repo)
+  meta <- read_crate_meta(crate_path, "vendored crate")
+  lines <- meta$lines
+  nm <- meta$name
+  ver <- meta$version
+  lic_file <- meta$license_file
+  lic_recorded <- meta$license
 
-  entries <- c(entries, sprintf("- %s %s (%s): %s", nm, ver, lic_recorded, auth))
+  entries <- c(entries, meta$entry)
   license_counts[[lic_recorded]] <- (license_counts[[lic_recorded]] %||% 0L) + 1L
 
   csum_path <- file.path(crate_path, ".cargo-checksum.json")
