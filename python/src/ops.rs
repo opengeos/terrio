@@ -836,13 +836,14 @@ fn convert(
                 layer_options(&mut options)?;
                 // A KML or KMZ output holds the shared styles; elsewhere each feature gets its style.
                 let output = options.driver.or_else(|| VectorDriver::for_extension(dst));
-                let source = if output.is_some_and(|d| d.holds_style_table()) {
+                let layers = if output.is_some_and(|d| d.holds_style_table()) {
                     options.style_table = v.style_table;
-                    v.layers
+                    terrio::ops::vector_filter::translate_owned(v.layers, &vector_options)?
                 } else {
-                    v.into_resolved_layers()
+                    let (layers, list_types) = terrio::stream::translate_dataset(v, &vector_options)?;
+                    options.parquet.list_types = list_types;
+                    layers
                 };
-                let layers = terrio::ops::vector_filter::translate_owned(source, &vector_options)?;
                 terrio::ops::vector_filter::write_vector_with_mode(&layers, dst, &options, mode)
             }
         }
