@@ -37,12 +37,16 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 /// With `columns`, `fields` and `columns` are those of the fields it names only, and a GeoParquet
 /// file's other columns are not read.
 ///
+/// `bbox` `(min_x, min_y, max_x, max_y)` lets the drivers that find features by their bounding
+/// boxes (GeoParquet, GeoPackage, FlatGeobuf, Shapefile) leave out those whose box does not meet
+/// it, before the range is taken; the others keep every feature. The caller tests the geometries.
+///
 /// With `summarize`, `wkb` is None, `geometry_type` is that of the features where the driver
 /// declares none (None without geometries), and `total_bounds` holds the bounds of all the
 /// geometries (None without geometries, NaNs without coordinates).
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (path, skip_features=0, max_features=None, read_geometry=true, layer=None, encoding=None, r#where=None, summarize=false, columns=None))]
+#[pyo3(signature = (path, skip_features=0, max_features=None, read_geometry=true, layer=None, encoding=None, r#where=None, summarize=false, columns=None, bbox=None))]
 fn pyogrio_read<'py>(
     py: Python<'py>,
     path: &str,
@@ -54,27 +58,32 @@ fn pyogrio_read<'py>(
     r#where: Option<String>,
     summarize: bool,
     columns: Option<Vec<String>>,
+    bbox: Option<(f64, f64, f64, f64)>,
 ) -> PyResult<Bound<'py, PyDict>> {
     // The range is read by the driver: the Shapefile driver decodes only those records. A named
     // layer is the only one read, and the range is that layer's. With a filter, the range is that
     // of the matching features, so every feature is read.
     let r#where = r#where.filter(|w| !w.is_empty());
     let (driver_skip, driver_max) = if r#where.is_some() { (0, None) } else { (skip_features, max_features) };
+    // Named by the path of a URL, without its query (a signed one).
+    let by_name = VectorDriver::for_extension(&terrio::vfs::Location::parse(path).file_name());
     let mut options = VectorOpenOptions {
         skip_features: driver_skip,
         max_features: driver_max,
         layers: layer.iter().cloned().collect(),
+        spatial_filter: bbox.filter(|_| {
+            use VectorDriver::{FlatGeobuf, GPKG, Parquet, Shapefile};
+            matches!(by_name, Some(Parquet | GPKG | FlatGeobuf | Shapefile))
+        }),
         ..Default::default()
     };
     if let Some(enc) = encoding {
         options.set("ENCODING", &enc).map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
     }
-    // Named by the path of a URL, without its query (a signed one).
-    let parquet = VectorDriver::for_extension(&terrio::vfs::Location::parse(path).file_name()) == Some(VectorDriver::Parquet);
     let ((ds, declared), encodings) = terrio::vector::with_declared_encodings(|| {
         terrio::vector::with_declared_geometry_types(|| {
             crate::with_warnings(py, || match &columns {
-                Some(names) if parquet => open_parquet_fields(path, &options, names, r#where.as_deref()),
+                Some(names) if by_name == Some(VectorDriver::Parquet) => open_parquet_fields(path, &options, names, r#where.as_deref()),
                 _ => terrio::open_vector(path, &options),
             })
         })
@@ -183,17 +192,26 @@ fn pyogrio_read<'py>(
 /// The GeoParquet layer at `path` with the fields `names` and those the filter `where` tests: the
 /// other columns are neither read (nor fetched, from a URL) nor decoded.
 fn open_parquet_fields(path: &str, options: &VectorOpenOptions, names: &[String], r#where: Option<&str>) -> terrio::Result<VectorDataset> {
-    const BATCH: usize = 65536;
-    let readers = match terrio::stream::open_layers(path, options, BATCH) {
-        Ok(readers) => readers,
+    match open_parquet_fields_native(path, options, names, r#where) {
+        Ok(Some(ds)) => Ok(ds),
+        Ok(None) => terrio::open_vector(path, options),
         // A file the native reader refuses goes through `open_vector`, which may hand it to GDAL.
         #[cfg(feature = "gdal")]
-        Err(_) => return terrio::open_vector(path, options),
+        Err(_) => terrio::open_vector(path, options),
         #[cfg(not(feature = "gdal"))]
-        Err(e) => return Err(e),
-    };
-    let Some(reader) = readers.into_iter().next() else {
-        return terrio::open_vector(path, options);
+        Err(e) => Err(e),
+    }
+}
+
+fn open_parquet_fields_native(
+    path: &str,
+    options: &VectorOpenOptions,
+    names: &[String],
+    r#where: Option<&str>,
+) -> terrio::Result<Option<VectorDataset>> {
+    const BATCH: usize = 65536;
+    let Some(reader) = terrio::stream::open_layers(path, options, BATCH)?.into_iter().next() else {
+        return Ok(None);
     };
     // A filter that does not parse is refused by the caller, which names the layer.
     let filter = r#where.and_then(|text| terrio::ops::sql::Expression::parse(text).ok());
@@ -202,15 +220,9 @@ fn open_parquet_fields(path: &str, options: &VectorOpenOptions, names: &[String]
     let read: Vec<String> = fields.filter(|n| names.contains(n) || tested.iter().any(|t| t.eq_ignore_ascii_case(n))).collect();
     let reader = reader.select_fields(&read, BATCH)?;
     let lists = reader.list_types().clone();
-    let layer = match reader.read_all() {
-        Ok(layer) => layer,
-        #[cfg(feature = "gdal")]
-        Err(_) => return terrio::open_vector(path, options),
-        #[cfg(not(feature = "gdal"))]
-        Err(e) => return Err(e),
-    };
+    let layer = reader.read_all()?;
     let list_types = [(layer.name.clone(), lists)].into();
-    Ok(VectorDataset { list_types, ..VectorDataset::new(vec![layer], VectorDriver::Parquet) })
+    Ok(Some(VectorDataset { list_types, ..VectorDataset::new(vec![layer], VectorDriver::Parquet) }))
 }
 
 /// How `pyogrio_read` names the type of a field that holds lists; `None` for other fields.

@@ -200,7 +200,10 @@ def read_dataframe(
 
     Takes pyogrio's arguments; `bbox` and `mask` keep the features whose geometry intersects
     them, and `where` those an OGR SQL expression matches, before `skip_features` and
-    `max_features` apply. Returns a DataFrame when `read_geometry` is false.
+    `max_features` apply. For GeoParquet, GeoPackage, FlatGeobuf and Shapefile, `bbox` and
+    `mask` read only candidate features via the driver's spatial index or bounding boxes, so
+    numeric field dtypes (such as `int64` vs `float64` when nulls are present) reflect only
+    the features read, as in pyogrio. Returns a DataFrame when `read_geometry` is false.
 
     Shapefile paging counts live features and skips deleted DBF slots. This intentionally
     differs from pyogrio/GDAL fast seeking, which can count physical slots including deletions.
@@ -236,6 +239,12 @@ def read_dataframe(
             arrow_to_pandas_kwargs=arrow_to_pandas_kwargs,
         )
     spatial = bbox is not None or mask is not None
+    bounds = None
+    if spatial:
+        area = shapely.box(*bbox) if bbox is not None else mask
+        bounds = shapely.total_bounds(area)
+        # An empty mask has no bounds: the test of the geometries finds nothing.
+        bounds = tuple(bounds.tolist()) if np.isfinite(bounds).all() else None
     with _scope():
         meta, index, geometry, field_data = _read(
             path_or_buffer,
@@ -247,10 +256,10 @@ def read_dataframe(
             return_fids=fid_as_index,
             encoding=encoding,
             where=where,
+            bbox=bounds,
         )
     if spatial:
         # GDAL filters before skipping and limiting: so does this.
-        area = shapely.box(*bbox) if bbox is not None else mask
         geoms = shapely.from_wkb(geometry, on_invalid="ignore")
         keep = np.flatnonzero(shapely.intersects(geoms, area))
         keep = keep[skip_features:]
