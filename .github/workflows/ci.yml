@@ -434,6 +434,10 @@ jobs:
           git fetch --no-tags --depth=1 origin "$CLI_CATALOG_BASE_SHA"
           python3 -m unittest discover -s scripts/tests -p test_cli_catalog_version.py
           python3 scripts/check_cli_catalog_version.py --base "$CLI_CATALOG_BASE_SHA"
+      - name: The binding parity crosswalk matches the exports
+        run: |
+          python3 -m unittest discover -s scripts/tests -p test_binding_parity.py
+          python3 scripts/check_binding_parity.py
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Documentation builds without warnings (missing docs included)
