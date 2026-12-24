@@ -176,11 +176,11 @@ as_nanoarrow_array_stream.terrio_vect <- function(x, ..., schema = NULL, format 
 #' @exportS3Method nanoarrow::infer_nanoarrow_schema
 infer_nanoarrow_schema.terrio_vect <- function(
     x,
-    ...,
     geometry_encoding = c("wkb", "geoarrow"),
     coordinates = c("separated", "interleaved"),
     geometry_column = "geometry",
     fid_column = NULL,
+    ...,
     format = "stream") {
   if (...length() > 0L) {
     stop("Unused arguments in `infer_nanoarrow_schema()`.", call. = FALSE)
