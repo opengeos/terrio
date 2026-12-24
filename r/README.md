@@ -31,7 +31,7 @@ This package is experimental and its API may change before the first release.
   (`tr_sample()`), generate contours and isobands (`tr_contour()`), rasterize
   vectors (`tr_rasterize()`), fill nodata (`tr_fill_nodata()`,
   `tr_interpolate_na()`), compute zonal statistics (`tr_zonal_stats()`), and
-  (`tr_dem()`).
+  derive terrain products (`tr_dem()`).
 - Convert to and from `terra`, `sf`, `wk`, and `nanoarrow` (`as_terra()`,
   `as_sf()`, `as_terrio()`, `wk::wk_handle()`).
 

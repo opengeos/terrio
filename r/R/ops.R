@@ -907,7 +907,11 @@ tr_fill_nodata <- function(
   if (!is.numeric(max_distance) || length(max_distance) != 1L || !is.finite(max_distance) || max_distance < 0) {
     stop("`max_distance` must be a single non-negative finite number.", call. = FALSE)
   }
-  interpolation <- if (missing(interpolation)) "inv_dist" else tolower(trimws(.scalar_str(interpolation, "interpolation")))
+  interpolation <- if (missing(interpolation) || identical(interpolation, c("inv_dist", "nearest"))) {
+    "inv_dist"
+  } else {
+    tolower(trimws(.scalar_str(interpolation, "interpolation")))
+  }
   if (!interpolation %in% c("inv_dist", "nearest")) {
     stop("`interpolation` must be `\"inv_dist\"` or `\"nearest\"`.", call. = FALSE)
   }

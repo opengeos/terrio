@@ -831,4 +831,3 @@ class(`TrZonalPlan`) <- c("terrio::TrZonalPlan__bundle", "savvy_terrio__sealed")
 `print.terrio::TrZonalPlan__bundle` <- function(x, ...) {
   cat('terrio::TrZonalPlan\n')
 }
-

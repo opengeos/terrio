@@ -1022,10 +1022,7 @@ pub fn tr_fill_nodata_impl(
     // Compute mask bytes before dispatching `r` so `r` and `mask` never hold Mutex locks
     // simultaneously (including when `mask` is the same `TrRast` as `r`).
     let mask_bytes = match mask {
-        Some(m) => Some(m.dispatch(
-            |ds| raster_mask(ds, cols, rows).map_err(to_err),
-            |g| raster_mask_lazy(g, cols, rows).map_err(to_err),
-        )?),
+        Some(m) => Some(m.dispatch(|ds| raster_mask(ds, cols, rows).map_err(to_err), |g| raster_mask_lazy(g, cols, rows).map_err(to_err))?),
         None => None,
     };
     let opts = FillNodataOptions {
@@ -1038,13 +1035,21 @@ pub fn tr_fill_nodata_impl(
     let out = r.dispatch(|ds| fill_nodata(ds, &opts).map_err(to_err), |g| fill_nodata_lazy(g, &opts).map_err(to_err))?;
 
     if let Some(mut wo) = wo {
-        let lazy = r.to_lazy_handle()?;
-        lazy.keep_source_mask(&mut wo, dst);
-        drop(lazy);
+        r.dispatch(
+            |_| Ok(()),
+            |g| {
+                g.keep_source_mask(&mut wo, dst);
+                Ok(())
+            },
+        )?;
         if let Some(m) = mask {
-            let mask_lazy = m.to_lazy_handle()?;
-            mask_lazy.keep_source_mask(&mut wo, dst);
-            drop(mask_lazy);
+            m.dispatch(
+                |_| Ok(()),
+                |g| {
+                    g.keep_source_mask(&mut wo, dst);
+                    Ok(())
+                },
+            )?;
         }
         terrio::write_raster_dataset(&out, dst, &wo).map_err(to_err)?;
         return TrRast::open_path(dst, true);

@@ -12,9 +12,11 @@ test_that("tr_fill_nodata matches Python fill_nodata API and Float32 GDAL roundi
 
   out <- tr_fill_nodata(src, dst = dst, max_distance = 1)
   expect_true(file.exists(dst))
-  expect_true(tr_info(out)$driver == "GTiff")
-  expect_identical(tr_info(out)$bands$data_type, "Float32")
-  expect_identical(tr_info(out)$bands$nodata, -9999)
+  if (requireNamespace("jsonlite", quietly = TRUE)) {
+    expect_true(tr_info(out)$driver == "GTiff")
+    expect_identical(tr_info(out)$bands$data_type, "Float32")
+    expect_identical(tr_info(out)$bands$nodata, -9999)
+  }
   expect_identical(names(out), "dem")
   expect_identical(tr_crs(out)$epsg, 32610L)
   expect_equal(as.numeric(tr_bounds(out)), as.numeric(ext))
@@ -36,6 +38,10 @@ test_that("tr_fill_nodata matches Python fill_nodata API and Float32 GDAL roundi
   expect_identical(
     unname(as.matrix(tr_fill_nodata(src, interpolation = "NEAREST"))),
     unname(as.matrix(nearest))
+  )
+  expect_identical(
+    unname(as.matrix(tr_fill_nodata(src, max_distance = 1, interpolation = c("inv_dist", "nearest")))),
+    vals
   )
 
   # An all-zero mask leaves the hole unfilled (returned as NA in R).
@@ -93,7 +99,9 @@ test_that("tr_fill_nodata supports logical/numeric/raster/multi-band masks and s
   # Logical matrix mask (TRUE = valid donor, FALSE/NA = hole).
   lgl_mask <- matrix(c(TRUE, FALSE, TRUE, TRUE, TRUE, TRUE), nrow = 2, ncol = 3, byrow = TRUE)
   out_lgl <- tr_fill_nodata(src, mask = lgl_mask, max_distance = 1)
-  expect_identical(tr_info(out_lgl)$bands$data_type, "Int16")
+  if (requireNamespace("jsonlite", quietly = TRUE)) {
+    expect_identical(tr_info(out_lgl)$bands$data_type, "Int16")
+  }
   expect_identical(unname(as.matrix(out_lgl))[1, 2], 3)
 
   # Numeric matrix with NA (NA -> 0 hole).
@@ -107,9 +115,14 @@ test_that("tr_fill_nodata supports logical/numeric/raster/multi-band masks and s
   tr_write(tr_raster(mask_arr, ext = c(xmin = 0, ymin = 0, xmax = 3, ymax = 2), datatype = "uint8"), mask_tif)
   expect_identical(unname(as.matrix(tr_fill_nodata(src, mask = mask_tif, max_distance = 1))), unname(as.matrix(out_lgl)))
 
-  # Self-masking must not deadlock on Mutex locks.
+  # Self-masking must not deadlock on Mutex locks (both eager and lazy handles).
   r_uint8 <- tr_raster(matrix(c(1, 0, 3), 1, 3), ext = c(xmin = 0, ymin = 0, xmax = 3, ymax = 1), datatype = "uint8")
   expect_identical(unname(as.matrix(tr_fill_nodata(r_uint8, mask = r_uint8))), matrix(c(1, 2, 3), 1, 3))
+  self_tif <- tempfile(fileext = ".tif")
+  on.exit(unlink(self_tif), add = TRUE)
+  tr_write(r_uint8, self_tif)
+  lazy_uint8 <- tr_raster(self_tif)
+  expect_identical(unname(as.matrix(tr_fill_nodata(lazy_uint8, mask = lazy_uint8))), matrix(c(1, 2, 3), 1, 3))
 
   expect_error(tr_fill_nodata(src, mask = lgl_mask[, -1, drop = FALSE]), "size")
 })
@@ -138,7 +151,9 @@ test_that("tr_fill_nodata uses sidecar .msk by default and keeps scale/offset/un
       </VRTRasterBand></VRTDataset>', tif), vrt)
   out_vrt <- tr_fill_nodata(vrt)
   expect_identical(names(out_vrt), "t2m")
-  expect_identical(tr_info(out_vrt)$bands$unit, "K")
+  if (requireNamespace("jsonlite", quietly = TRUE)) {
+    expect_identical(tr_info(out_vrt)$bands$unit, "K")
+  }
   expect_equal(unname(as.matrix(out_vrt)), matrix(c(10, 20, 30) * 0.1 + 5, 1, 3))
 })
 
