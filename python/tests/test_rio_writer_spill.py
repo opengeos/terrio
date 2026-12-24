@@ -185,7 +185,7 @@ def test_a_window_allocates_and_maps_only_the_blocks_it_touches(tmp_path, monkey
     monkeypatch.setattr(DatasetWriter, "_write_streaming", measured)
     with rio.open(
         tmp_path / "out.tif",
-        "w",
+        "w+",
         driver="GTiff",
         width=size,
         height=size,
