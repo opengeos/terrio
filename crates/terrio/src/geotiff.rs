@@ -1338,8 +1338,9 @@ impl<D: Read + Seek + Send + 'static> DecoderPool<D> {
         self.give_back_with_overhead(ifd, dec, 0);
     }
 
-    /// Keeps the decoder of a job that is about to wait, as [`Self::give_back_with_overhead`] does; the
-    /// decoder back when no spare decoder is kept at all (a budget of 0), as it would be closed.
+    /// Keeps the decoder of a job that is about to wait, as [`Self::give_back_with_overhead`] does: when the
+    /// pool is full it is closed, and the job takes one of the others. Returns the decoder when no spare one
+    /// is kept at all (a budget of 0).
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
     fn leave_while_waiting(&self, ifd: usize, dec: tiff::decoder::Decoder<D>, extra_overhead: u64) -> Option<tiff::decoder::Decoder<D>> {
         if self.spares.budget() == 0 {
@@ -2443,11 +2444,12 @@ impl<D: Read + Seek> SharedRead<D> {
 /// `place` on the calling thread: as many threads as the chunks, up to [`crate::par::threads`],
 /// within the budget that all reads share ([`DECODE_WORKERS`]). When other reads have the workers, the
 /// jobs of a read that `waits` do so ([`DecodeThreadPool::submit_shared`]), and the calling thread
-/// decodes (`decode_here`) if none gets one ([`WORKER_WAIT`]). Any other read, and any with an explicit
-/// or scoped thread limit, reserves its workers until it ends, and its calling thread decodes too while
-/// other reads take their share. A thread limit counts the caller, and leaves codecs that use the CPU
-/// pool to the primary decoder. Returns how many of the first chunks were decoded: a thread that
-/// cannot open the file leaves its share to the caller.
+/// decodes (`decode_here`) if none gets one ([`WORKER_WAIT`]). Such a read that is the only one, of a chunk
+/// for each core, as was the thread's last ([`reads_alone`]), has a worker less, and its calling thread
+/// decodes too. Any other read, and any with an explicit or scoped thread limit, reserves its workers until
+/// it ends, and its calling thread decodes too while other reads take their share. A thread limit counts
+/// the caller, and leaves codecs that use the CPU pool to the primary decoder. Returns how many of the
+/// first chunks were decoded: a thread that cannot open the file leaves its share to the caller.
 #[cfg(not(target_family = "wasm"))]
 #[allow(clippy::too_many_arguments)]
 fn decode_in_threads<D: Read + Seek + Send + 'static>(
@@ -2477,6 +2479,12 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
     };
     let active_readers = ACTIVE_DECODE_READERS.load(Ordering::Relaxed).max(1);
     let waits = waits && crate::par::explicit_thread_limit().is_none() && crate::par::scoped_thread_limit().is_none();
+    // The only read, of a tile for each core: this thread decodes one of them. Idle beside a worker for
+    // each core, it would often leave two of them to share one: they start as it still runs, and the system
+    // moves none for some milliseconds, about what a tile takes. In a longer read, it is busy placing, and
+    // the tiles it decoded, kept in the cache, would be spread over its heap among the results. Threads
+    // that read in turn are each alone for a moment: the next one would find a worker less.
+    let lone = reads_alone(active_readers) && waits && chunks.len() == cores() && want >= cores();
     let Some(share) = fair_decode_want(want, worker_limit, minimum, active_readers, crate::par::explicit_thread_limit().is_some()) else {
         return Ok(0);
     };
@@ -2500,7 +2508,7 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
     };
     // Waiting reads submit up to `want` jobs so they can expand once concurrent reads finish,
     // yielding workers back down to `SharedRead::share` while others wait.
-    let workers = reserved.as_ref().map_or_else(|| chunks.len().min(want), |r| r.count);
+    let workers = reserved.as_ref().map_or_else(|| (chunks.len().min(want) - usize::from(lone)).max(1), |r| r.count);
     // Claim contiguous runs of chunks per worker so striped files keep `NearSeek` buffer hits
     // and avoid per-strip channel wakeups; small chunk counts keep batch = 1 for load balance, and
     // so do large chunks (see `claim_of`).
@@ -2550,19 +2558,20 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
     let cleanup = DecodeCleanup { read: read.clone(), rx: Some(rx), barrier, finished: false };
     let mut result = Ok(());
     let rx = cleanup.rx.as_ref().expect("receiver live");
-    // Whether this thread decodes too: beside its workers when they are reserved, else once none of
-    // its jobs has had a worker for `WORKER_WAIT`.
-    let mut help = waits || active_readers > 1;
+    // Whether this thread decodes too: beside its workers when they are reserved or no other read runs,
+    // else once none of its jobs has had a worker for `WORKER_WAIT`.
+    let mut help = waits || lone || active_readers > 1;
+    let alone = || lone && ACTIVE_DECODE_READERS.load(Ordering::Relaxed) <= 1;
     let mut waited = std::time::Duration::ZERO;
     'recv: loop {
         let r = match rx.try_recv() {
             Ok(r) => r,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
-            Err(std::sync::mpsc::TryRecvError::Empty) if help && (!waits || read.running.load(Ordering::Relaxed) == 0) => {
+            Err(std::sync::mpsc::TryRecvError::Empty) if help && (!waits || alone() || read.running.load(Ordering::Relaxed) == 0) => {
                 if let Some(Err(e)) = cancel.map(crate::cancel::Cancellation::check) {
                     result = Err(e);
                     break 'recv;
-                } else if waits && waited < WORKER_WAIT {
+                } else if waits && !alone() && waited < WORKER_WAIT {
                     // More readers than the workers can serve, by now: this one decodes on its own
                     // thread, as those do.
                     let readers = ACTIVE_DECODE_READERS.load(Ordering::Relaxed).max(1);
@@ -2787,9 +2796,27 @@ impl<'a> DecodeWorkers<'a> {
 /// callers can keep every core busy even when `RAYON_NUM_THREADS` is lower.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn decode_worker_limit(threads: usize) -> usize {
+    cores().max(threads)
+}
+
+/// Whether this read, which found `readers` in progress with itself, is the only one, and so was the one
+/// before it, by the same thread, if there was any.
+#[cfg(not(target_family = "wasm"))]
+fn reads_alone(readers: usize) -> bool {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    /// The address of `HERE` in the thread that made the last read; 0 before any, 1 if it was not alone.
+    static LAST: AtomicUsize = AtomicUsize::new(0);
+    thread_local!(static HERE: u16 = const { 0 });
+    let here = if readers > 1 { 1 } else { HERE.with(|here| std::ptr::from_ref(here).addr()) };
+    let last = LAST.swap(here, Ordering::Relaxed);
+    readers <= 1 && (last == 0 || last == here)
+}
+
+/// The machine's cores that this process may use.
+#[cfg(not(target_family = "wasm"))]
+fn cores() -> usize {
     static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let cores = *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get));
-    cores.max(threads)
+    *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get))
 }
 
 /// The decode workers that no read holds now, of [`decode_worker_limit`]: about as many as the next
@@ -4368,6 +4395,47 @@ mod tests {
         crate::par::alone(30, || check_full_band_under_thread_limit(2));
     }
 
+    /// Reads the strips of an image of `chunks` with workers that start late, checks that each is placed
+    /// once, and returns how many the calling thread decoded: some, if it decodes at all.
+    #[cfg(all(threads, not(target_family = "wasm")))]
+    fn late_read(waits: bool, chunks: u32) -> usize {
+        let mut file = std::io::Cursor::new(Vec::new());
+        let mut encoder = tiff::encoder::TiffEncoder::new(&mut file).unwrap();
+        let mut image = encoder.new_image::<tiff::encoder::colortype::Gray8>(16, 8 * chunks).unwrap();
+        image.rows_per_strip(8).unwrap();
+        image.write_data(&(0..128 * chunks).map(|i| (i / 128) as u8).collect::<Vec<u8>>()).unwrap();
+        let bytes = file.into_inner();
+        let err: std::sync::Arc<dyn Fn(tiff::TiffError) -> crate::Error + Send + Sync> =
+            std::sync::Arc::new(|e: tiff::TiffError| crate::Error::InvalidData(e.to_string()));
+        let open = {
+            let bytes = bytes.clone();
+            move || tiff::decoder::Decoder::new(std::io::Cursor::new(bytes.clone())).map_err(|e| crate::Error::InvalidData(e.to_string()))
+        };
+        // The workers start late: a reader that decodes takes the first chunk.
+        let late = open.clone();
+        let reopen: Reopen<std::io::Cursor<Vec<u8>>> = std::sync::Arc::new(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            late()
+        });
+        let mut dec = open().unwrap();
+        let (mut here, mut placed) = (0, Vec::new());
+        let mut decode_here = |idx| {
+            here += 1;
+            decode_chunk(&mut dec, None, idx, usize::MAX, &*err)
+        };
+        let mut place = |(idx, samples, _): DecodedChunk| {
+            assert!(matches!(samples, tiff::decoder::DecodingResult::U8(v) if v == vec![idx as u8; 128]));
+            placed.push(idx);
+            Ok(())
+        };
+        let chunks: Vec<u32> = (0..chunks).collect();
+        let done = decode_in_threads(waits, reopen, None, 0, 0, &chunks, None, usize::MAX, err.clone(), None, &mut decode_here, &mut place)
+            .unwrap();
+        placed.sort_unstable();
+        assert_eq!((done, placed), (chunks.len(), chunks));
+        here
+    }
+
     /// With other reads in progress, a reader decodes while its workers are busy; alone, it only
     /// places what they decode. Either way each chunk is placed once.
     #[cfg(all(threads, not(target_family = "wasm")))]
@@ -4376,49 +4444,32 @@ mod tests {
         crate::par::alone(30, || {
             // Three workers at most: one a reader, of two.
             crate::set_max_threads(4).unwrap();
-            let mut file = std::io::Cursor::new(Vec::new());
-            let mut encoder = tiff::encoder::TiffEncoder::new(&mut file).unwrap();
-            let mut image = encoder.new_image::<tiff::encoder::colortype::Gray8>(16, 64).unwrap();
-            image.rows_per_strip(8).unwrap();
-            image.write_data(&(0..16 * 64).map(|i| (i / 128) as u8).collect::<Vec<u8>>()).unwrap();
-            let bytes = file.into_inner();
-            let err: std::sync::Arc<dyn Fn(tiff::TiffError) -> crate::Error + Send + Sync> =
-                std::sync::Arc::new(|e: tiff::TiffError| crate::Error::InvalidData(e.to_string()));
-            let open = {
-                let bytes = bytes.clone();
-                move || {
-                    tiff::decoder::Decoder::new(std::io::Cursor::new(bytes.clone())).map_err(|e| crate::Error::InvalidData(e.to_string()))
-                }
-            };
-            let read = || {
-                // The workers start late: a reader that decodes takes the first chunk.
-                let late = open.clone();
-                let reopen: Reopen<std::io::Cursor<Vec<u8>>> = std::sync::Arc::new(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                    late()
-                });
-                let mut dec = open().unwrap();
-                let (mut here, mut placed) = (0, Vec::new());
-                let mut decode_here = |idx| {
-                    here += 1;
-                    decode_chunk(&mut dec, None, idx, usize::MAX, &*err)
-                };
-                let mut place = |(idx, samples, _): DecodedChunk| {
-                    assert!(matches!(samples, tiff::decoder::DecodingResult::U8(v) if v == vec![idx as u8; 128]));
-                    placed.push(idx);
-                    Ok(())
-                };
-                let chunks: Vec<u32> = (0..8).collect();
-                let done =
-                    decode_in_threads(true, reopen, None, 0, 0, &chunks, None, usize::MAX, err.clone(), None, &mut decode_here, &mut place)
-                        .unwrap();
-                placed.sort_unstable();
-                assert_eq!((done, placed), (8, chunks));
-                here
-            };
-            assert_eq!(read(), 0);
+            assert_eq!(late_read(true, 8), 0);
             let _readers = (ActiveDecodeReader::enter(), ActiveDecodeReader::enter());
-            assert!(read() > 0);
+            assert!(late_read(true, 8) > 0);
+            true
+        });
+    }
+
+    /// The calling thread of the only read decodes one of its tiles when it has as many as there are cores.
+    #[cfg(all(threads, not(target_family = "wasm")))]
+    #[test]
+    fn a_lone_reader_decodes_a_tile_when_there_is_one_for_each_core() {
+        crate::par::alone(30, || {
+            let cores = u32::try_from(cores()).unwrap();
+            if (2..=200).contains(&cores) && crate::par::pool_threads() == cores as usize {
+                assert!(late_read(true, cores) > 0);
+                assert_eq!(late_read(true, cores + 1), 0);
+                // Nor when threads read in turn or at once, until one reads again alone.
+                let twice = || (late_read(true, cores) > 0, late_read(true, cores) > 0);
+                assert_eq!(std::thread::scope(|s| s.spawn(twice).join().unwrap()), (false, true));
+                assert_eq!(twice(), (false, true));
+                let overlapped = || {
+                    let _readers = (ActiveDecodeReader::enter(), ActiveDecodeReader::enter());
+                    late_read(true, cores)
+                };
+                assert_eq!((overlapped(), twice()), (0, (false, true)));
+            }
             true
         });
     }
@@ -4791,9 +4842,10 @@ mod tests {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             loop {
                 let decoded = crate::config::with_options(&[(key, "YES")], || {
+                    // As for strips, which the caller of a lone read leaves to the workers.
                     let mut here = |_| panic!("the caller decodes for a lone reader");
                     decode_in_threads(
-                        true,
+                        false,
                         reopen.clone(),
                         None,
                         0,
