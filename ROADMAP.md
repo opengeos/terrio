@@ -30,8 +30,9 @@ no external `libgdal`/`libproj`/`libgeos`/`libhdf5`/`libsqlite3` dependencies), 
 all geospatial algorithms to `crates/terrio` and targeting both native R and WebR/WASM.
 The package focuses on what calling the CLI cannot do: reading lazy windows and overviews
 in-process into R objects, converting between R (`matrix`, `array`, `sf`, `terra`) and
-`terrio`, running in WebR, and a small set of in-memory operations (crop, warp, zonal
-statistics, terrain); batch and file-to-file workflows belong to the CLI.
+`terrio`, running in WebR, and in-process operations on local, remote, or larger-than-memory
+data (crop, warp, zonal statistics, terrain) that read only what they need and write to `dst`
+when the result is large; batch jobs over many files belong to the CLI.
 
 - [x] Workspace & build hygiene: depend on local `crates/terrio` without mutating tracked
       `Cargo.lock` files during `R CMD INSTALL`, support standalone offline tarball staging
