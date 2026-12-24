@@ -37,6 +37,9 @@ pub struct PyRaster {
 /// caches. Each reader has its own file handle; their decoded chunks share the process-wide block
 /// cache, under its one byte cap, without being shared between readers, except the bands of a
 /// local GRIB file, which the readers of one version of the file share on Unix.
+///
+/// Tracks any CRS and band-description overrides assigned on the `Raster` so pooled, template,
+/// and newly opened readers stay synchronized with the primary handle.
 #[pyclass(frozen)]
 pub(crate) struct Readers {
     path: String,
@@ -101,7 +104,10 @@ impl Readers {
         }
     }
 
-    fn sync(&self, r: &mut LazyRaster) -> bool {
+    /// Applies any CRS and band-description overrides to `r`. Returns `false` if a
+    /// band-description override cannot be applied (for example, when the file on disk was
+    /// replaced with a raster having a different band count).
+    fn apply_overrides(&self, r: &mut LazyRaster) -> bool {
         if let Some(srs) = &*self.crs_override.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
             r.assign_crs(srs);
         }
@@ -122,7 +128,9 @@ impl Readers {
             let _scope = self.options.enter();
             terrio::open_raster_lazy(&self.path)?
         };
-        let _ = self.sync(&mut r);
+        // A failed description sync means the file's band count changed since the override was set.
+        // The read proceeds on this reader, and `with_reader` drops it instead of pooling it.
+        let _ = self.apply_overrides(&mut r);
         Ok(r)
     }
 
@@ -177,10 +185,19 @@ impl PyRaster {
         };
         let out = read(&mut reader);
         let mut spare = lock();
-        if readers.sync(&mut reader) && spare.len() < MAX_SPARE_READERS {
+        if readers.apply_overrides(&mut reader) && spare.len() < MAX_SPARE_READERS {
             spare.push(reader);
         }
         out
+    }
+
+    fn with_readers(slf: &Bound<'_, Self>, f: impl FnOnce(&Readers)) {
+        let py = slf.py();
+        if let Ok(readers) = slf.getattr(pyo3::intern!(py, "_readers"))
+            && let Ok(readers) = readers.cast::<Readers>()
+        {
+            f(readers.get());
+        }
     }
 
     /// Wraps a raster in memory.
@@ -800,40 +817,40 @@ impl PyRaster {
         self.crs_ref().to_wkt()
     }
 
-    /// Assigns `crs` as the raster's CRS without reprojecting, as `gdal_translate -a_srs` does.
-    /// `None` or `""` removes it. Pixels are not read, and the source file is unchanged.
+    /// Assigns `crs` as the raster's CRS without reprojecting, as `gdal_translate -a_srs` does
+    /// (reference: GDAL 3.13.3). `None` or `""` removes it. Pixels are not read, and the source
+    /// file is unchanged.
     ///
     /// Args:
     ///     crs: The CRS (`"EPSG:4326"`, WKT, PROJ string), or `None` / `""` to clear it.
     ///
     /// Raises:
     ///     CRSError: If `crs` cannot be parsed.
+    ///     InvalidArgumentError: If a read is currently in progress on this raster.
     #[pyo3(signature = (crs=None))]
     fn assign_crs(slf: &Bound<'_, Self>, crs: Option<&str>) -> PyResult<()> {
         let srs = match crs {
             Some(s) if !s.is_empty() => SpatialRef::parse_literal(s).py()?,
             _ => SpatialRef::default(),
         };
-        slf.try_borrow_mut().map_err(|_| invalid("cannot modify raster while a read is in progress"))?.inner.assign_crs(&srs);
-        let py = slf.py();
-        if let Ok(readers) = slf.getattr(pyo3::intern!(py, "_readers"))
-            && let Ok(readers) = readers.cast::<Readers>()
-        {
-            readers.get().set_crs(&srs);
-        }
+        let mut this = slf.try_borrow_mut().map_err(|_| invalid("cannot modify raster while a read is in progress"))?;
+        this.inner.assign_crs(&srs);
+        Self::with_readers(slf, |readers| readers.set_crs(&srs));
         Ok(())
     }
 
-    /// Assigns per-band descriptions without reading pixels. `None` or `""` clears a band's
-    /// description, and the source file is unchanged.
+    /// Assigns per-band descriptions without reading pixels, as `gdal raster edit
+    /// --band-description` applied to a virtual copy (reference: GDAL 3.13.3). `None` or `""`
+    /// clears a band's description, and the source file is unchanged.
     ///
     /// Args:
     ///     descriptions: Sequence of strings or `None`, one entry per band (per complex band for
     ///         complex rasters).
     ///
     /// Raises:
-    ///     InvalidArgumentError: If `descriptions` is not a sequence or its length mismatches the
-    ///         raster's band count.
+    ///     InvalidArgumentError: If `descriptions` is not a sequence, contains an element that is
+    ///         neither a string nor `None`, its length mismatches the raster's band count, or a
+    ///         read is currently in progress on this raster.
     fn assign_band_descriptions(slf: &Bound<'_, Self>, descriptions: &Bound<'_, PyAny>) -> PyResult<()> {
         if descriptions.is_instance_of::<pyo3::types::PyString>() || descriptions.is_instance_of::<pyo3::types::PyBytes>() {
             return Err(invalid("descriptions must be a sequence of strings or None, not a single string"));
@@ -852,17 +869,9 @@ impl PyRaster {
                 }
             })
             .collect::<PyResult<_>>()?;
-        slf.try_borrow_mut()
-            .map_err(|_| invalid("cannot modify raster while a read is in progress"))?
-            .inner
-            .assign_band_descriptions(&names)
-            .py()?;
-        let py = slf.py();
-        if let Ok(readers) = slf.getattr(pyo3::intern!(py, "_readers"))
-            && let Ok(readers) = readers.cast::<Readers>()
-        {
-            readers.get().set_band_descriptions(&names);
-        }
+        let mut this = slf.try_borrow_mut().map_err(|_| invalid("cannot modify raster while a read is in progress"))?;
+        this.inner.assign_band_descriptions(&names).py()?;
+        Self::with_readers(slf, |readers| readers.set_band_descriptions(&names));
         Ok(())
     }
 
