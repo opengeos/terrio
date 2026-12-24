@@ -5890,9 +5890,8 @@ impl ZarrWriter {
             return Err(unsupported("its fill value is an integer that a float cannot hold exactly"));
         }
         // Rows stored south first are read north-up: a block's rows would be written in the other order.
-        if let (_, source) = open_node_with::<false>(&node, false)?
-            && source.levels.first().is_some_and(|l| l.south_up)
-        {
+        let (_, source) = open_node_with::<false>(&node, false)?;
+        if source.levels.first().is_some_and(|l| l.south_up) {
             return Err(unsupported("its rows are stored south first (read north-up)"));
         }
         // The samples and the codecs of a chunk, then those of a shard around its chunks.
