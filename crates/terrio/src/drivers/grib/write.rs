@@ -572,6 +572,13 @@ fn section4(o: &Options, band: usize) -> Result<(Vec<u8>, f32)> {
             let values: Vec<i64> = text.split(' ').filter(|t| !t.is_empty()).map(atoi).collect();
             offset = value_offset(&values, input_unit);
             s.extend(values.iter().map(|&v| v as u8));
+            // As GDAL 3.13.3 checks them: it does not read back some sections shorter than their template.
+            if let Some(size) = super::names::template_size(&s).filter(|size| values.len() < *size) {
+                return Err(Error::InvalidArgument(format!(
+                    "PDS_PDTN = {pdtn} (with provided elements) requires {size} bytes in PDS_TEMPLATE_NUMBERS. Only {} provided",
+                    values.len()
+                )));
+            }
         }
     }
     let len = s.len() as u32;
@@ -880,6 +887,24 @@ mod tests {
         assert_eq!(ref_time("2017-10-20T06:00:00Z"), (2017, 10, 20, 6, 0, 0));
         assert_eq!(ref_time(""), (1970, 1, 1, 0, 0, 0));
         assert_eq!(ref_time("2001-02"), (2001, 2, 1, 0, 0, 0));
+    }
+
+    /// References: `gdal_translate -of GRIB` 3.13.3, whose messages these are.
+    #[test]
+    fn too_few_template_numbers_are_refused() {
+        let section = |pdtn: &str, numbers: &str| {
+            let items = vec![("GRIB_PDS_PDTN".into(), pdtn.into()), ("GRIB_PDS_TEMPLATE_NUMBERS".into(), numbers.into())];
+            section4(&Options { co: &[], bands: &[BandMetadata { items, ..Default::default() }] }, 1)
+        };
+        let numbers = |n: usize| vec!["1"; n].join(" ");
+        assert!(section("0", &numbers(25)).is_ok());
+        for (pdtn, given, needed) in [("0", "*".to_string(), 25), ("0", numbers(24), 25), ("8", numbers(48), 49)] {
+            let error = section(pdtn, &given).unwrap_err().to_string();
+            assert!(error.contains(&format!("PDS_PDTN = {pdtn} (with provided elements) requires {needed} bytes")), "{error}");
+        }
+        // Two time ranges, the 42nd octet of the section, need another 12 octets.
+        let two = [numbers(32), "2".into(), numbers(16)].join(" ");
+        assert!(section("8", &two).unwrap_err().to_string().contains("requires 61 bytes"));
     }
 
     #[test]

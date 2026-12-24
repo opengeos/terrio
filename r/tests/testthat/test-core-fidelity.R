@@ -180,4 +180,21 @@ test_that("R operations match terrio CLI outputs when TERRIO_CLI is set", {
   zs_r <- as.data.frame(tr_zonal_stats(z, r4, stats = c("count", "min", "max", "mean", "stddev"), fractional = TRUE))
   zs_cli <- as.data.frame(tr_vector(cli_zonal_fgb))
   expect_equal(zs_r, zs_cli, tolerance = 1e-12)
+
+  # 7. tr_fill_nodata vs terrio fill-nodata
+  fill_src_tif <- tempfile(fileext = ".tif")
+  cli_fill_tif <- tempfile(fileext = ".tif")
+  on.exit(unlink(c(fill_src_tif, cli_fill_tif)), add = TRUE)
+  r_fill <- tr_raster(
+    matrix(c(0, 1, 2, 3, -9999, 5, 6, 7, 8), 3, 3, byrow = TRUE),
+    ext = c(xmin = 0, ymin = 0, xmax = 3, ymax = 3),
+    crs = "EPSG:32610",
+    nodata = -9999,
+    datatype = "float32"
+  )
+  tr_write(r_fill, fill_src_tif)
+  expect_identical(system2(cli, c("fill-nodata", shQuote(fill_src_tif), shQuote(cli_fill_tif), "--md", "1")), 0L)
+  fill_r <- tr_fill_nodata(r_fill, max_distance = 1)
+  fill_cli <- tr_raster(cli_fill_tif)
+  expect_equal(tr_read(fill_r), tr_read(fill_cli), tolerance = 1e-6)
 })

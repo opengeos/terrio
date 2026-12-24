@@ -1,12 +1,16 @@
 //! The reading half of `terrio.pyogrio`: a vector layer as pyogrio's `read` returns it, opened
-//! through `terrio::open_vector` (and so through the driver allow-list).
+//! through `terrio::open_vector` or `terrio::stream::open_layers` (and so through the driver
+//! allow-list).
 
-use crate::Detach;
 use crate::vector::value_to_py;
+use crate::{Detach, PyResultExt};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
+use serde::de::DeserializeOwned;
 use terrio::formats::VectorDriver;
-use terrio::{FieldValue, Geometry, VectorOpenOptions};
+use terrio::ops::vector_schema::{OgrFieldSubType, OgrFieldType, OgrType, list_values};
+use terrio::vector::FieldType;
+use terrio::{Feature, FieldValue, Geometry, VectorDataset, VectorOpenOptions};
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(pyogrio_read, m)?)?;
@@ -23,17 +27,22 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 /// (`"UTF-8"` or `"ISO-8859-1"` for unrecoded Shapefiles, as pyogrio reports it), `layer`,
 /// `layers` (the names of the layers read: every layer of the dataset when `layer` is None),
 /// `feature_count` (of the range), `fields` (`(name, type, width, precision)` per field),
-/// `columns` (a list of values per field: int, float, bool, str or None), `wkb` (ISO WKB per
+/// `columns` (a list of values per field: int, float, bool, str or None; for a field that holds
+/// lists, whose type is `"IntegerList"`, `"BooleanList"`, `"Integer64List"`, `"RealList"`,
+/// `"Float32List"` or `"StringList"`, a NumPy array, or a list of str, per value), `wkb` (ISO WKB per
 /// feature, without M values, None for no geometry; None when `read_geometry` is false), `fids`,
 /// and `geometry_type`: the layer geometry type GDAL's GeoJSON drivers declare for a GeoJSON or
 /// GeoJSONSeq layer (as pyogrio names it), None for other drivers.
+///
+/// With `columns`, `fields` and `columns` are those of the fields it names only, and a GeoParquet
+/// file's other columns are not read.
 ///
 /// With `summarize`, `wkb` is None, `geometry_type` is that of the features where the driver
 /// declares none (None without geometries), and `total_bounds` holds the bounds of all the
 /// geometries (None without geometries, NaNs without coordinates).
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (path, skip_features=0, max_features=None, read_geometry=true, layer=None, encoding=None, r#where=None, summarize=false))]
+#[pyo3(signature = (path, skip_features=0, max_features=None, read_geometry=true, layer=None, encoding=None, r#where=None, summarize=false, columns=None))]
 fn pyogrio_read<'py>(
     py: Python<'py>,
     path: &str,
@@ -44,6 +53,7 @@ fn pyogrio_read<'py>(
     encoding: Option<String>,
     r#where: Option<String>,
     summarize: bool,
+    columns: Option<Vec<String>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     // The range is read by the driver: the Shapefile driver decodes only those records. A named
     // layer is the only one read, and the range is that layer's. With a filter, the range is that
@@ -59,8 +69,15 @@ fn pyogrio_read<'py>(
     if let Some(enc) = encoding {
         options.set("ENCODING", &enc).map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
     }
+    // Named by the path of a URL, without its query (a signed one).
+    let parquet = VectorDriver::for_extension(&terrio::vfs::Location::parse(path).file_name()) == Some(VectorDriver::Parquet);
     let ((ds, declared), encodings) = terrio::vector::with_declared_encodings(|| {
-        terrio::vector::with_declared_geometry_types(|| crate::with_warnings(py, || terrio::open_vector(path, &options)))
+        terrio::vector::with_declared_geometry_types(|| {
+            crate::with_warnings(py, || match &columns {
+                Some(names) if parquet => open_parquet_fields(path, &options, names, r#where.as_deref()),
+                _ => terrio::open_vector(path, &options),
+            })
+        })
     });
     let mut ds = ds?;
     ds.resolve_styles();
@@ -78,7 +95,7 @@ fn pyogrio_read<'py>(
         None => Some(0),
     };
     let named = layer.map(|n| format!(" named {n}")).unwrap_or_default();
-    let Some(mut layer) = index.and_then(|i| ds.layers.into_iter().nth(i)) else {
+    let Some(mut layer) = index.and_then(|i| std::mem::take(&mut ds.layers).into_iter().nth(i)) else {
         return Err(crate::invalid(format!("'{}' has no layer{named}", terrio::vsi::redact_diagnostic_location(path))));
     };
     if let Some(text) = &r#where {
@@ -123,16 +140,24 @@ fn pyogrio_read<'py>(
     } else {
         out.set_item("geometry_type", geometry_type)?;
     }
-    let fields: Vec<(String, &str, usize, usize)> =
-        layer.schema.fields().iter().map(|f| (f.name.clone(), f.field_type.as_str(), f.width, f.precision)).collect();
-    out.set_item("fields", fields)?;
-    let columns = PyList::empty(py);
-    for i in 0..layer.schema.len() {
+    let mut fields: Vec<(&str, &str, usize, usize)> = Vec::new();
+    let values_of = PyList::empty(py);
+    for (i, f) in layer.schema.fields().iter().enumerate() {
+        if columns.as_ref().is_some_and(|c| !c.contains(&f.name)) {
+            continue;
+        }
+        let list = if f.field_type == FieldType::Json { list_name(ds.ogr_type(&layer, i)) } else { None };
+        fields.push((&f.name, list.unwrap_or(f.field_type.as_str()), f.width, f.precision));
+        if let Some(list) = list {
+            values_of.append(list_column(py, &layer.features, i, list)?)?;
+            continue;
+        }
         let values: Vec<Bound<'py, PyAny>> =
             layer.features.iter().map(|f| value_to_py(py, f.attributes.get(i).unwrap_or(&FieldValue::Null))).collect::<PyResult<_>>()?;
-        columns.append(PyList::new(py, values)?)?;
+        values_of.append(PyList::new(py, values)?)?;
     }
-    out.set_item("columns", columns)?;
+    out.set_item("fields", fields)?;
+    out.set_item("columns", values_of)?;
     if read_geometry && !summarize {
         let wkb: Vec<Bound<'py, PyAny>> = layer
             .features
@@ -153,6 +178,76 @@ fn pyogrio_read<'py>(
     // OGR FIDs are signed: a GeoPackage rowid of -1 is -1, not u64::MAX.
     out.set_item("fids", layer.features.iter().map(terrio::signed_fid).collect::<Vec<i64>>())?;
     Ok(out)
+}
+
+/// The GeoParquet layer at `path` with the fields `names` and those the filter `where` tests: the
+/// other columns are neither read (nor fetched, from a URL) nor decoded.
+fn open_parquet_fields(path: &str, options: &VectorOpenOptions, names: &[String], r#where: Option<&str>) -> terrio::Result<VectorDataset> {
+    const BATCH: usize = 65536;
+    let readers = match terrio::stream::open_layers(path, options, BATCH) {
+        Ok(readers) => readers,
+        // A file the native reader refuses goes through `open_vector`, which may hand it to GDAL.
+        #[cfg(feature = "gdal")]
+        Err(_) => return terrio::open_vector(path, options),
+        #[cfg(not(feature = "gdal"))]
+        Err(e) => return Err(e),
+    };
+    let Some(reader) = readers.into_iter().next() else {
+        return terrio::open_vector(path, options);
+    };
+    // A filter that does not parse is refused by the caller, which names the layer.
+    let filter = r#where.and_then(|text| terrio::ops::sql::Expression::parse(text).ok());
+    let tested = filter.as_ref().map(|f| f.fields()).unwrap_or_default();
+    let fields = reader.layer().schema.fields().iter().map(|f| f.name.clone());
+    let read: Vec<String> = fields.filter(|n| names.contains(n) || tested.iter().any(|t| t.eq_ignore_ascii_case(n))).collect();
+    let reader = reader.select_fields(&read, BATCH)?;
+    let lists = reader.list_types().clone();
+    let layer = match reader.read_all() {
+        Ok(layer) => layer,
+        #[cfg(feature = "gdal")]
+        Err(_) => return terrio::open_vector(path, options),
+        #[cfg(not(feature = "gdal"))]
+        Err(e) => return Err(e),
+    };
+    let list_types = [(layer.name.clone(), lists)].into();
+    Ok(VectorDataset { list_types, ..VectorDataset::new(vec![layer], VectorDriver::Parquet) })
+}
+
+/// How `pyogrio_read` names the type of a field that holds lists; `None` for other fields.
+fn list_name(t: OgrType) -> Option<&'static str> {
+    Some(match (t.field_type, t.subtype) {
+        (OgrFieldType::IntegerList, OgrFieldSubType::Boolean) => "BooleanList",
+        (OgrFieldType::IntegerList, _) => "IntegerList",
+        (OgrFieldType::Integer64List, _) => "Integer64List",
+        (OgrFieldType::RealList, OgrFieldSubType::Float32) => "Float32List",
+        (OgrFieldType::RealList, _) => "RealList",
+        (OgrFieldType::StringList, _) => "StringList",
+        _ => return None,
+    })
+}
+
+/// The values of field `i`, which holds lists of the type `list` (see [`list_name`]) as JSON text.
+fn list_column<'py>(py: Python<'py>, features: &[Feature], i: usize, list: &str) -> PyResult<Bound<'py, PyList>> {
+    match list {
+        "BooleanList" => arrays(py, features, i, i32::from as fn(bool) -> i32),
+        "IntegerList" => arrays(py, features, i, |x: i32| x),
+        "Integer64List" => arrays(py, features, i, |x: i64| x),
+        // JSON has no NaN: it is null.
+        "RealList" => arrays(py, features, i, |x: Option<f64>| x.unwrap_or(f64::NAN)),
+        "Float32List" => arrays(py, features, i, |x: Option<f64>| x.map_or(f32::NAN, |x| x as f32)),
+        _ => PyList::new(py, py.detach_result(|| list_values(features, i, |x: String| x)).py()?),
+    }
+}
+
+/// The lists of field `i` as NumPy arrays, each item converted by `item`.
+fn arrays<'py, T: DeserializeOwned, U: numpy::Element + Send>(
+    py: Python<'py>,
+    features: &[Feature],
+    i: usize,
+    item: impl Fn(T) -> U + Send + Sync,
+) -> PyResult<Bound<'py, PyList>> {
+    let values = py.detach_result(|| list_values(features, i, item)).py()?;
+    PyList::new(py, values.into_iter().map(|v| v.map(|v| numpy::PyArray1::from_vec(py, v))))
 }
 
 /// `(min_x, min_y, max_x, max_y)`.

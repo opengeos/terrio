@@ -2012,17 +2012,24 @@ impl LazyRaster {
     /// Assigns `srs` as the raster's CRS without reprojecting, as `gdal_translate -of VRT -a_srs`
     /// does (reference: GDAL 3.13.3). An unknown CRS removes it. Pixels are not read. Windows,
     /// overviews, [`LazyRaster::header`], [`LazyRaster::shared`] handles and writes report the
-    /// assigned CRS; the source file is unchanged.
+    /// assigned CRS; the source file is unchanged. Items that hold the text of a source's `.prj`
+    /// (`pcraster_prj_text`, `grass_ascii_prj_text` and the like) are dropped: it is no longer the CRS.
     pub fn assign_crs(&mut self, srs: &SpatialRef) {
         let known = !srs.is_unknown();
         let info = if known { srs.to_crs_info() } else { crate::raster::CrsInfo::default() };
+        let drop_text = |items: &mut Vec<(String, String)>| items.retain(|(k, _)| !k.ends_with("_prj_text"));
         match &mut self.inner {
             Inner::Tiff(t) => {
                 let tags = Arc::make_mut(&mut t.tags);
                 tags.epsg = info.epsg;
                 tags.crs = known.then_some(info);
+                drop_text(&mut tags.metadata);
             }
-            Inner::Memory(ds) | Inner::Source(ds, _) => Arc::make_mut(ds).raster.crs = info,
+            Inner::Memory(ds) | Inner::Source(ds, _) => {
+                let raster = &mut Arc::make_mut(ds).raster;
+                raster.crs = info;
+                drop_text(&mut raster.metadata);
+            }
         }
     }
 
@@ -2514,7 +2521,6 @@ impl LazyRaster {
                 ds.geolocation = None;
             }
             Inner::Memory(_) => {
-                ds.raster.metadata.retain(|(k, _)| k == "AREA_OR_POINT");
                 ds.metadata_domains = crate::dataset::selected_nbits(self.metadata_domains(), &all_bands);
                 ds.geolocation = None;
             }
@@ -2531,16 +2537,16 @@ impl LazyRaster {
     pub fn read(&mut self) -> Result<RasterDataset> {
         let window = Window::full(self.width(), self.height());
         let mut ds = self.read_window(window, &WindowOptions::default())?;
-        // The whole image of a GeoTIFF, or of a source read whole, with its dataset's metadata
-        // items (which a window leaves out), as its driver reads it eagerly.
+        // The whole image of a GeoTIFF, of a raster in memory or of a source read whole, with its
+        // dataset's metadata items (which a window leaves out), as its driver reads it eagerly.
         // The metadata domains a VRT declares describe the whole image too, as GDAL reports them,
         // as do the named domains of a JPEG 2000 file and of its bands, from its GDAL metadata
         // box and its `.aux.xml` sidecar, as its eager read gives them (but `IMAGE_STRUCTURE`, which describes
         // how the image read is stored). Domains go by driver rather than by
         // `whole_read_keeps_metadata`, which most sources set without their eager reads giving the
         // header's domains.
-        if let Inner::Tiff(t) = &self.inner {
-            ds.raster.metadata = t.tags.metadata.clone();
+        if let Inner::Tiff(_) | Inner::Memory(_) = &self.inner {
+            ds.raster.metadata = self.metadata();
         }
         if let Inner::Source(header, source) = &self.inner {
             if source.whole_read_keeps_metadata() || matches!(header.driver, RasterDriver::GTiff | RasterDriver::Cog) {
@@ -4889,7 +4895,11 @@ impl TiffRaster {
         // A directory libtiff cannot read is refused here, before any pixel is decoded.
         tags.check_structure()?;
         let masks = crate::tiff_mask::find_masks(&mut source)?;
-        let len = source.seek(SeekFrom::End(0))?;
+        let len = match &source {
+            // A seek to the end would drop the buffer, and the header would be read again.
+            Source::File(file) => file.get_ref().len()?,
+            _ => source.seek(SeekFrom::End(0))?,
+        };
         source.seek(SeekFrom::Start(0))?;
         let tiff_err = limits.error();
         // The caller's limits, within the file's bounds (see `TiffReadLimits::tiff_within`).

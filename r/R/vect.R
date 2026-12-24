@@ -44,18 +44,28 @@
   .env_field(x, "crs_overrides") %||% list()
 }
 
+.vect_layer_selected <- function(x) {
+  sel <- .env_field(x, "layer_selected")
+  if (!is.null(sel)) {
+    isTRUE(sel)
+  } else {
+    nzchar(trimws(.env_field(x, "open_layer") %||% ""))
+  }
+}
+
 .clone_terrio_vect_meta <- function(
     x,
     handle,
+    open_layer = .env_field(x, "open_layer") %||% "",
     active_layer = .env_field(x, "active_layer") %||% "",
-    layer_selected = isTRUE(.env_field(x, "layer_selected")) || nzchar(trimws(.env_field(x, "open_layer") %||% "")),
+    layer_selected = .vect_layer_selected(x),
     crs_overrides = .vect_crs_overrides(x)) {
   .new_terrio_vect(
     handle,
     path = .env_field(x, "path"),
     raw = .env_field(x, "raw"),
     raw_name = .env_field(x, "raw_name") %||% "memory.fgb",
-    open_layer = .env_field(x, "open_layer") %||% "",
+    open_layer = open_layer,
     active_layer = active_layer,
     layer_selected = layer_selected,
     filter_bbox = .env_field(x, "filter_bbox") %||% numeric(),
@@ -65,6 +75,46 @@
     open_opt_vals = .env_field(x, "open_opt_vals") %||% character(),
     crs_overrides = crs_overrides
   )
+}
+
+.reopen_all_layers_vect_handle <- function(x) {
+  bb <- as.double(.env_field(x, "filter_bbox") %||% numeric())
+  sk <- as.integer(.env_field(x, "skip") %||% 0L)[1L]
+  mf <- as.integer(.env_field(x, "max_features") %||% -1L)[1L]
+  oo_keys <- as.character(.env_field(x, "open_opt_keys") %||% character())
+  oo_vals <- as.character(.env_field(x, "open_opt_vals") %||% character())
+  raw <- .env_field(x, "raw")
+  path <- .env_field(x, "path")
+  h <- if (!is.null(raw) && is.raw(raw)) {
+    TrVect$open_bytes(raw, .env_field(x, "raw_name") %||% "rehydrated.fgb", "", bb, sk, mf, oo_keys, oo_vals)
+  } else if (!is.null(path) && nzchar(path)) {
+    tryCatch(TrVect$open_path(path, "", bb, sk, mf, oo_keys, oo_vals), error = function(e) {
+      stop(
+        sprintf(
+          "Can't reopen this vector's source '%s' to reset layer selection: %s",
+          .redact_url_query(path),
+          conditionMessage(e)
+        ),
+        call. = FALSE
+      )
+    })
+  } else {
+    NULL
+  }
+  if (is.null(h)) {
+    return(NULL)
+  }
+  crs_overrides <- .vect_crs_overrides(x)
+  lyrs <- names(crs_overrides)
+  known <- h$layer_names()
+  for (k in seq_along(crs_overrides)) {
+    if (!lyrs[[k]] %in% known) {
+      warning(sprintf("Layer '%s' is no longer in this vector's source; its CRS override is dropped.", lyrs[[k]]), call. = FALSE)
+      next
+    }
+    h <- h$with_active_layer(lyrs[[k]])$with_crs(as.character(crs_overrides[[k]])[1L])
+  }
+  list(handle = h, crs_overrides = crs_overrides[lyrs %in% known])
 }
 
 .vect_handle <- function(x) {
@@ -218,12 +268,25 @@ tr_vector <- function(
     if (nzchar(layer)) {
       lyr_nm <- as.character(layer)[1L]
       h <- .vect_handle(x)
+      olyr <- .env_field(x, "open_layer") %||% ""
+      crs_ov <- .vect_crs_overrides(x)
+      if (!nzchar(trimws(lyr_nm)) && !(lyr_nm %in% h$layer_names()) && nzchar(trimws(olyr))) {
+        reopened <- .reopen_all_layers_vect_handle(x)
+        if (!is.null(reopened)) {
+          h <- reopened$handle
+          crs_ov <- reopened$crs_overrides
+          olyr <- if (lyr_nm %in% h$layer_names()) lyr_nm else ""
+        }
+      }
       explicit <- nzchar(trimws(lyr_nm)) || (lyr_nm %in% h$layer_names())
+      h_next <- h$with_active_layer(lyr_nm)
       return(.clone_terrio_vect_meta(
         x,
-        h$with_active_layer(lyr_nm),
-        active_layer = lyr_nm,
-        layer_selected = if (explicit) TRUE else isTRUE(.env_field(x, "layer_selected"))
+        h_next,
+        open_layer = olyr,
+        active_layer = if (explicit) lyr_nm else h_next$active_layer_name(),
+        layer_selected = explicit,
+        crs_overrides = crs_ov
       ))
     }
     return(x)
@@ -515,6 +578,7 @@ print.terrio_vect <- function(x, ...) {
 
 #' @export
 as.data.frame.terrio_vect <- function(x, row.names = NULL, optional = FALSE, geometry = c("none", "wkt", "wkb"), ...) {
+  optional <- .scalar_lgl(optional, "optional")
   geometry <- match.arg(geometry)
   h <- .vect_handle(x)
   n <- h$dims()[1L]
@@ -559,6 +623,7 @@ as.data.frame.terrio_vect <- function(x, row.names = NULL, optional = FALSE, geo
 
 #' @export
 `[.terrio_vect` <- function(x, i, j, ..., drop = FALSE) {
+  if (!missing(drop)) drop <- .scalar_lgl(drop, "drop")
   h <- .vect_handle(x)
   n <- h$dims()[1L]
   sub_v <- if (missing(i)) {

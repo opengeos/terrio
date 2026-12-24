@@ -1167,7 +1167,7 @@ impl Dataset {
                 r.prepare_output_mask(filename, &mut mask_options, window, o.overview).map_err(js_err)?;
                 let mask = mask_options.mask;
                 let mut ds = r.read_window(window, &opts).map_err(js_err)?;
-                if t_srs.is_none() && opts.overview.is_none() && opts.bands.is_empty() && window == Window::full(r.width(), r.height()) {
+                if opts.overview.is_none() && opts.bands.is_empty() && window == Window::full(r.width(), r.height()) {
                     ds.raster.metadata = r.metadata();
                 }
                 if let Some(dst) = t_srs {
@@ -1249,6 +1249,9 @@ impl Dataset {
                 options.citygml_version = o.citygml_version.as_deref().map(str::parse).transpose().map_err(js_err)?;
                 options.citygml_lod0_surface = o.citygml_lod0_surface.as_deref().map(str::parse).transpose().map_err(js_err)?;
                 options.kmz.resources = resources;
+                if let [layer] = &chosen[..] {
+                    options.parquet.list_types = self.list_types.get(&layer.name).cloned().unwrap_or_default();
+                }
                 options.set_creation_options(filename, creation_option_pairs(o.creation_options)?).map_err(js_err)?;
                 // A KML or KMZ output holds the shared styles; elsewhere each feature gets its style.
                 let output = options.driver.or_else(|| VectorDriver::for_extension(filename));

@@ -29,9 +29,9 @@ This package is experimental and its API may change before the first release.
 - Reproject (`tr_warp()`, `tr_transform_points()`), clip and mask
   (`tr_clip()`, with `snap = c("out", "in", "near")`), sample pixel values
   (`tr_sample()`), generate contours and isobands (`tr_contour()`), rasterize
-  vectors (`tr_rasterize()`), interpolate nodata (`tr_interpolate_na()`),
-  compute zonal statistics (`tr_zonal_stats()`), and derive terrain products
-  (`tr_dem()`).
+  vectors (`tr_rasterize()`), fill nodata (`tr_fill_nodata()`,
+  `tr_interpolate_na()`), compute zonal statistics (`tr_zonal_stats()`), and
+  derive terrain products (`tr_dem()`).
 - Convert to and from `terra`, `sf`, `wk`, and `nanoarrow` (`as_terra()`,
   `as_sf()`, `as_terrio()`, `wk::wk_handle()`).
 
@@ -69,8 +69,10 @@ source URL verbatim (including query-string credentials) for `readRDS()`.
 Formats and codecs behind other optional
 features, such as LZMA, LERC, JPEG 2000, JPEG XL and AVIF compression, GRIB, and
 point clouds, give a "built without the ... feature" error. To include
-some, name the engine's features in `SAVVY_FEATURES` when installing, for example
-`SAVVY_FEATURES=terrio/lzma,terrio/lerc R CMD INSTALL r`.
+some, name the engine's features in `SAVVY_FEATURES` when installing from a
+checkout, for example `SAVVY_FEATURES=terrio/lzma,terrio/lerc R CMD INSTALL r`
+(the default standalone offline tarball stubs crates outside `r/src/rust/Cargo.toml`'s
+features; set the same `SAVVY_FEATURES` when running `r/tools/vendor.R` to keep them).
 
 ## Quick start
 

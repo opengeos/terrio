@@ -413,10 +413,20 @@ impl<'a> OperationContext<'a> {
         relevant(op, self.src, self.dst, self.aoi())
     }
 
+    /// Whether `op` is usable under this context's grid-availability policy.
+    fn allows(&self, op: &Op) -> bool {
+        epsg::op_usable_in(op, self.all)
+    }
+
+    /// `def`'s operations under this context's grid-availability policy.
+    fn ops<'b>(&self, def: &'b Def) -> std::borrow::Cow<'b, [Arc<Op>]> {
+        def.ops_in(self.all)
+    }
+
     /// The direct transformations between two EPSG geographic CRSs from GDAL's table, with those
     /// whose grids are missing when every grid counts, and whether they run in reverse.
     fn pair(&self, a: u32, b: u32) -> Option<(Vec<Arc<Op>>, bool)> {
-        if self.all { epsg::pair_all(a, b) } else { epsg::pair(a, b) }
+        epsg::pair_in(a, b, self.all)
     }
 }
 
@@ -439,15 +449,13 @@ impl Route {
 
     /// The route assuming all grids are available.
     pub fn all(src: &Def, dst: &Def) -> Self {
-        let (src, dst) = (src.with_all_operations(), dst.with_all_operations());
-        Self::build(&OperationContext::new(&src, &dst, true))
+        Self::build(&OperationContext::new(src, dst, true))
     }
 
     /// Every candidate, including missing grids, with the same ballpark-height framing as
     /// [`Self::with_ballpark_heights`]. Strict selection must retain that ordering.
     pub fn all_with_ballpark_heights(src: &Def, dst: &Def) -> Self {
-        let (src, dst) = (src.with_all_operations(), dst.with_all_operations());
-        let ctx = OperationContext { framed: true, ballpark_heights: true, ..OperationContext::new(&src, &dst, true) };
+        let ctx = OperationContext { framed: true, ballpark_heights: true, ..OperationContext::new(src, dst, true) };
         Self::build(&ctx)
     }
 
@@ -489,6 +497,8 @@ impl Route {
             (Kind::List(l), Some(a), Some(b)) if searching => unresolved_search(l, a, b, ctx),
             (kind, ..) => kind,
         };
+        let src_ops = ctx.ops(src);
+        let dst_ops = ctx.ops(dst);
         let mut kind = if src.on_bound_source(dst) || dst.on_bound_source(src) {
             // A WKT 2 `BOUNDCRS` into a CRS on its source CRS's datum: PROJ's null
             // transformation.
@@ -498,12 +508,12 @@ impl Route {
             Kind::List(vec![Leg { op: op.clone(), reverse: false }])
         } else if let Some(op) = dst.bound_to(src) {
             Kind::List(vec![Leg { op: op.clone(), reverse: true }])
-        } else if src.same_datum(dst) {
+        } else if src.same_datum_in(dst, ctx.all) {
             Kind::Same
         } else if dst.is_wgs84() {
-            searched(nested(src, list(src.ops(), false)))
+            searched(nested(src, list(&src_ops, false)))
         } else if src.is_wgs84() {
-            searched(nested(dst, list(dst.ops(), true)))
+            searched(nested(dst, list(&dst_ops, true)))
         } else {
             match (src.geog(), dst.geog()) {
                 (Some(a), Some(b)) => match ctx.pair(a, b) {
@@ -552,8 +562,8 @@ impl Route {
             kind,
             boxes: OnceLock::new(),
             hub_boxes: OnceLock::new(),
-            dst_ops: dst.ops().to_vec(),
-            src_ops: src.ops().to_vec(),
+            dst_ops: dst_ops.into_owned(),
+            src_ops: src_ops.into_owned(),
             hub_areas: [extent(src), extent(dst), ctx.aoi],
         }
     }
@@ -1132,7 +1142,7 @@ fn unresolved_search(list: Vec<Leg>, a: u32, b: u32, ctx: &OperationContext) -> 
             if r.time_dependent || r.ensemble || !reg.geodetic.get(&end).is_some_and(|g| g.datum == other) {
                 continue;
             }
-            if (!all && !r.op.available()) || !ctx.keep(&r.op) {
+            if !ctx.allows(&r.op) || !ctx.keep(&r.op) {
                 continue;
             }
             // Forward when the registered operation leaves the source CRS's datum.
@@ -1148,7 +1158,7 @@ fn unresolved_search(list: Vec<Leg>, a: u32, b: u32, ctx: &OperationContext) -> 
     // above), as the "<- 4326" cases of `wkt_unresolved.json` pin.
     if src.unresolved().is_some_and(|u| u.foreign_id) {
         let mut pivoted = false;
-        for code in reg.by_datum.get(&ga.datum).into_iter().flatten().copied() {
+        for &code in epsg::geodetic_on(ga.datum) {
             if code == a {
                 if list.iter().any(|l| !l.op.ballpark) {
                     break;
@@ -1179,7 +1189,7 @@ fn unresolved_search(list: Vec<Leg>, a: u32, b: u32, ctx: &OperationContext) -> 
     // between the geographic 2D ones). Its own CRS's are the list's.
     let mut exclusive = false;
     let mut side = |g: &epsg::Geodetic, other: u32, same_name: bool, source_side: bool| {
-        let codes = reg.by_datum.get(&g.datum).into_iter().flatten().copied();
+        let codes = epsg::geodetic_on(g.datum).iter().copied();
         if same_name {
             let named = |c: &u32| reg.geodetic.get(c).is_some_and(|n| n.name == g.name);
             for code in codes.clone().filter(named) {
@@ -1539,9 +1549,8 @@ fn superseded(reg: &epsg::Registry, ids: impl Iterator<Item = usize> + Clone, an
 /// that has some (then also of the next pairs while every chain found uses one of PROJ's own
 /// transformations).
 fn crs_code_chains(reg: &epsg::Registry, a: &epsg::Geodetic, b: &epsg::Geodetic, extents: &[[f64; 4]], all: bool) -> Vec<Found> {
-    let candidates = |g: &epsg::Geodetic| -> Vec<&epsg::Geodetic> {
-        reg.by_datum.get(&g.datum).into_iter().flatten().filter_map(|c| reg.geodetic.get(c)).collect()
-    };
+    let candidates =
+        |g: &epsg::Geodetic| -> Vec<&epsg::Geodetic> { epsg::geodetic_on(g.datum).iter().filter_map(|c| reg.geodetic.get(c)).collect() };
     let (ca, cb) = (candidates(a), candidates(b));
     let mut found: Vec<Found> = Vec::new();
     let proj_only = |found: &[Found]| found.iter().all(|f| f.legs.iter().any(|&(i, _)| reg.ops[i].key.starts_with("PROJ:")));
@@ -1618,8 +1627,8 @@ fn crs_code_pair(reg: &epsg::Registry, x: &epsg::Geodetic, y: &epsg::Geodetic, e
             // Then those whose grids are missing.
             if gone1.contains(&i)
                 || gone2.contains(&j)
-                || (!all && !reg.ops[i].op.available())
-                || (!all && !reg.ops[j].op.available())
+                || !epsg::op_usable_in(&reg.ops[i].op, all)
+                || !epsg::op_usable_in(&reg.ops[j].op, all)
                 || irrelevant(reg, i, x.code, y.code)
                 || irrelevant(reg, j, x.code, y.code)
                 || rejected_pivot(&x.name, &y.name, name)
@@ -1645,7 +1654,7 @@ fn datum_chains(reg: &epsg::Registry, a: &epsg::Geodetic, b: &epsg::Geodetic, ex
     // whether they leave the datum in reverse.
     let side = |datum: u32| -> HashMap<u32, Vec<(usize, bool)>> {
         let mut by: HashMap<u32, Vec<(usize, bool)>> = HashMap::new();
-        for code in reg.by_datum.get(&datum).into_iter().flatten() {
+        for code in epsg::geodetic_on(datum) {
             for &i in reg.at.get(code).into_iter().flatten() {
                 let r = &reg.ops[i];
                 let (other, reverse) = if r.source == *code { (r.target, false) } else { (r.source, true) };
@@ -1692,8 +1701,8 @@ fn datum_chains(reg: &epsg::Registry, a: &epsg::Geodetic, b: &epsg::Geodetic, ex
         if gone.contains(&i)
             || gone.contains(&j)
             || [o1.source, o1.target, o2.source, o2.target].into_iter().any(ancient)
-            || (!all && !o1.op.available())
-            || (!all && !o2.op.available())
+            || !epsg::op_usable_in(&o1.op, all)
+            || !epsg::op_usable_in(&o2.op, all)
         {
             continue;
         }
@@ -1719,7 +1728,7 @@ fn ballpark_op(src: &Def, dst: &Def) -> Op {
     Op { accuracy, chain_accuracy: accuracy, ballpark: true, ..Op::world(Vec::new()) }
 }
 
-/// The route between a CRS bound to a hub CRS (see [`Def::hub`]) and a CRS with its own
+/// The route between a CRS bound to a hub CRS (see [`Def::hub_in`]) and a CRS with its own
 /// transformations, as PROJ makes it (`createOperationsBoundToGeog`): the shift into the hub,
 /// then each of PROJ's transformations from the hub to the other CRS (the reverse the other way),
 /// each of unknown accuracy, sorted again for the other CRS's area; then the shift alone (with
@@ -1731,7 +1740,7 @@ fn ballpark_op(src: &Def, dst: &Def) -> Op {
 /// the search from the hub is not one of a list or chains.
 fn shifted(ctx: &OperationContext) -> Option<Kind> {
     let (src, dst) = (ctx.src, ctx.dst);
-    let (hub, shift, forward) = match (src.hub(), dst.hub()) {
+    let (hub, shift, forward) = match (src.hub_in(ctx.all), dst.hub_in(ctx.all)) {
         (Some((hub, shift)), None) if dst.geog().is_some() => (hub, shift, true),
         (None, Some((hub, shift))) if src.geog().is_some() => (hub, shift, false),
         _ => return None,
@@ -2187,5 +2196,21 @@ mod tests {
         // Through WGS 84 rather than ETRS89, of equal accuracy and area: the shorter name first.
         let p = moved(2392, 4124, 2500642.641281675, 7632767.385064217);
         assert!(close(p, (24.016658156077746, 68.77924926097009), 1e-7), "{p:?}");
+    }
+
+    #[test]
+    fn route_all_matches_epsg_grid_availability_policy() {
+        let gda94_geocentric = Def::new(&SpatialRef::from_epsg(4938).unwrap()).unwrap().geographic_endpoint();
+        let wgs84_3d = Def::new(&SpatialRef::from_epsg(4979).unwrap()).unwrap();
+        let route_all = Route::all(&gda94_geocentric, &wgs84_3d);
+        assert!(route_all.src_ops.iter().any(|o| o.name.contains("GDA94 to WGS 84 (G1762) (1)")));
+        crate::grid::without_grids(|| {
+            let gda94_geocentric = Def::new(&SpatialRef::from_epsg(4938).unwrap()).unwrap().geographic_endpoint();
+            let wgs84_3d = Def::new(&SpatialRef::from_epsg(4979).unwrap()).unwrap();
+            let route_no_grids = Route::new(&gda94_geocentric, &wgs84_3d);
+            let route_all_no_grids = Route::all(&gda94_geocentric, &wgs84_3d);
+            assert!(route_no_grids.src_ops.iter().all(|o| epsg::op_usable_in(o, false)));
+            assert!(route_all_no_grids.src_ops.iter().any(|o| !epsg::op_usable_in(o, false) && epsg::op_usable_in(o, true)));
+        });
     }
 }

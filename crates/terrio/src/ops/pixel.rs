@@ -136,7 +136,7 @@ fn fill_band(data: &mut crate::raster::RasterData, band: usize, n: usize, value:
     }
 }
 
-fn clear_packing(ds: &mut RasterDataset) {
+pub(super) fn clear_packing(ds: &mut RasterDataset) {
     ds.raster.metadata.retain(|(key, _)| {
         !key.strip_prefix(crate::info::INTERNAL)
             .is_some_and(|suffix| suffix.starts_with("BAND_") && (suffix.ends_with("_SCALE") || suffix.ends_with("_OFFSET")))

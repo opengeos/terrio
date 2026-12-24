@@ -29,9 +29,13 @@ use super::parquet_options::{ParquetCompression, ParquetGeoTypes, ParquetGeometr
 use super::profile::LayerProfile;
 use crate::arrow::{CoordinateLayout, Native, native_column_of, native_data_type, native_type_of};
 use crate::crs::SpatialRef;
+use crate::ops::vector_schema::{OgrFieldSubType, OgrFieldType, OgrType};
 use crate::vector::{Coord, Curve, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring, Surface};
 use crate::{Error, Result};
-use arrow_array::builder::{BinaryBuilder, Float32Builder, StringBuilder};
+use arrow_array::builder::{
+    ArrayBuilder, BinaryBuilder, BooleanBuilder, Float32Builder, Float64Builder, Int16Builder, Int32Builder, Int64Builder, ListBuilder,
+    StringBuilder,
+};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
     Date32Type, Date64Type, Decimal128Type, Decimal256Type, Float16Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
@@ -2121,6 +2125,14 @@ impl ParquetEncoder {
         }
         let mut fields: Vec<Field> = self.schema.fields().iter().map(|f| f.as_ref().clone()).collect();
         let geometry = fields.len() - 2;
+        if self.stored.is_none() {
+            for (i, f) in layer.schema.fields().iter().enumerate().filter(|(_, f)| f.field_type == FieldType::Json) {
+                if let Some(element) = options.list_types.get(&f.name).and_then(|t| list_element(*t)) {
+                    self.kinds[i] = Kind::List(element);
+                    fields[i] = Field::new(&f.name, self.kinds[i].data_type(), true);
+                }
+            }
+        }
         fields[geometry] = Field::new(&options.geometry_name, DataType::Binary, true);
         match &covering {
             Some(name) => fields[geometry + 1] = Field::new(name, DataType::Struct(self.bbox_fields.clone()), true),
@@ -2184,17 +2196,15 @@ impl ParquetEncoder {
             // readers skip the row groups outside a bounding-box filter.
             .set_max_row_group_row_count(Some(self.options.row_group_size))
             .build();
-        // ArrowWriter sets up the file (its `ARROW:schema` metadata included); its row groups
-        // are encoded here, their columns in parallel.
+        // ArrowWriter sets up the file, without the `ARROW:schema` metadata, which
+        // `ParquetFileWriter::close` writes; its row groups are encoded here, their columns in parallel.
         // The columns' order is declared as the Arrow C++ readers (GDAL, pyarrow) know it,
         // or they drop the min/max statistics of the covering columns.
-        let arrow = if self.options.use_parquet_geo_types != ParquetGeoTypes::No {
-            let parquet_schema = parquet_schema_with_geometry(&self.schema, &self.options.geometry_name, self.crs.as_ref())?;
-            let opts = ArrowWriterOptions::new().with_properties(props).with_parquet_schema(parquet_schema);
-            ArrowWriter::try_new_with_options(ColumnOrderWriter::new(out), self.schema.clone(), opts).map_err(|e| perr(&e))?
-        } else {
-            ArrowWriter::try_new(ColumnOrderWriter::new(out), self.schema.clone(), Some(props)).map_err(|e| perr(&e))?
-        };
+        let mut opts = ArrowWriterOptions::new().with_properties(props).with_skip_arrow_metadata(true);
+        if self.options.use_parquet_geo_types != ParquetGeoTypes::No {
+            opts = opts.with_parquet_schema(parquet_schema_with_geometry(&self.schema, &self.options.geometry_name, self.crs.as_ref())?);
+        }
+        let arrow = ArrowWriter::try_new_with_options(ColumnOrderWriter::new(out), self.schema.clone(), opts).map_err(|e| perr(&e))?;
         let (mut writer, factory) = arrow.into_serialized_writer().map_err(|e| perr(&e))?;
         let descr = writer.schema_descr();
         let columns = descr.num_columns();
@@ -2247,7 +2257,7 @@ impl ParquetEncoder {
         // The columns, built in parallel.
         let mut columns: Vec<ArrayRef> = match &self.stored {
             Some(stored) => stored.columns(chunk)?,
-            None => crate::par::map_range(self.kinds.len(), |i| self.kinds[i].build(chunk, i)),
+            None => crate::par::map_range(self.kinds.len(), |i| self.kinds[i].build(chunk, i)).into_iter().collect::<Result<_>>()?,
         };
         let mut wkb = BinaryBuilder::new();
         let mut bounds = [Float32Builder::new(), Float32Builder::new(), Float32Builder::new(), Float32Builder::new()];
@@ -2455,12 +2465,21 @@ impl<W: std::io::Write + Send> ParquetFileWriter<W> {
     }
 
     /// Writes the last row group and the footer, with the `geo` metadata (unless
-    /// `USE_PARQUET_GEO_TYPES=ONLY`), and returns the output.
+    /// `USE_PARQUET_GEO_TYPES=ONLY`), and returns the output. As GDAL 3.13.3 does, the Arrow schema of
+    /// the footer holds `geo` too: pyarrow takes the metadata of a table from that schema alone.
     pub(crate) fn close(mut self) -> Result<W> {
         self.flush_group()?;
+        let mut schema = self.schema.as_ref().clone();
         if self.geo_types != ParquetGeoTypes::Only {
             let geo = geo_metadata(&self.encoding, &self.geometry_name, self.covering_name.as_deref(), self.crs.take(), &self.geo);
-            self.writer.append_key_value_metadata(parquet::file::metadata::KeyValue::new("geo".into(), geo.to_string()));
+            let geo = geo.to_string();
+            self.writer.append_key_value_metadata(parquet::file::metadata::KeyValue::new("geo".into(), geo.clone()));
+            schema.metadata.insert("geo", geo);
+        }
+        let mut props = WriterProperties::default();
+        parquet::arrow::add_encoded_arrow_schema_to_metadata(&schema, &mut props);
+        for entry in props.key_value_metadata().into_iter().flatten() {
+            self.writer.append_key_value_metadata(entry.clone());
         }
         self.writer.into_inner().map_err(|e| perr(&e))?.finish().map_err(|e| perr(&e))
     }
@@ -2516,6 +2535,78 @@ enum Kind {
     Binary,
     Date32,
     Timestamp,
+    List(ListElement),
+}
+
+/// The type of the elements of a list column.
+#[derive(Clone, Copy)]
+enum ListElement {
+    Bool,
+    Int16,
+    Int32,
+    Int64,
+    Float32,
+    Float64,
+    Utf8,
+}
+
+/// The element type GDAL 3.13.3 gives the column of a list field; `None` when `t` is no list.
+fn list_element(t: OgrType) -> Option<ListElement> {
+    Some(match (t.field_type, t.subtype) {
+        (OgrFieldType::IntegerList, OgrFieldSubType::Boolean) => ListElement::Bool,
+        (OgrFieldType::IntegerList, OgrFieldSubType::Int16) => ListElement::Int16,
+        (OgrFieldType::IntegerList, _) => ListElement::Int32,
+        (OgrFieldType::Integer64List, _) => ListElement::Int64,
+        (OgrFieldType::RealList, OgrFieldSubType::Float32) => ListElement::Float32,
+        (OgrFieldType::RealList, _) => ListElement::Float64,
+        (OgrFieldType::StringList, _) => ListElement::Utf8,
+        _ => return None,
+    })
+}
+
+impl ListElement {
+    /// The field of the elements, named as the Parquet format asks and GDAL does.
+    fn field(self) -> Arc<Field> {
+        let data_type = match self {
+            Self::Bool => DataType::Boolean,
+            Self::Int16 => DataType::Int16,
+            Self::Int32 => DataType::Int32,
+            Self::Int64 => DataType::Int64,
+            Self::Float32 => DataType::Float32,
+            Self::Float64 => DataType::Float64,
+            Self::Utf8 => DataType::Utf8,
+        };
+        Arc::new(Field::new("element", data_type, true))
+    }
+
+    fn build<'a>(self, values: impl Iterator<Item = Option<&'a FieldValue>>) -> Result<ArrayRef> {
+        match self {
+            Self::Bool => self.build_as::<bool, BooleanBuilder>(values),
+            Self::Int16 => self.build_as::<i16, Int16Builder>(values),
+            Self::Int32 => self.build_as::<i32, Int32Builder>(values),
+            Self::Int64 => self.build_as::<i64, Int64Builder>(values),
+            Self::Float32 => self.build_as::<f32, Float32Builder>(values),
+            Self::Float64 => self.build_as::<f64, Float64Builder>(values),
+            Self::Utf8 => self.build_as::<String, StringBuilder>(values),
+        }
+    }
+
+    fn build_as<'a, T, B>(self, values: impl Iterator<Item = Option<&'a FieldValue>>) -> Result<ArrayRef>
+    where
+        T: serde::de::DeserializeOwned,
+        B: ArrayBuilder + Default + Extend<Option<T>>,
+    {
+        let mut lists = ListBuilder::new(B::default()).with_field(self.field());
+        for v in values {
+            let list = match v {
+                None => None,
+                Some(FieldValue::Text(s)) => Some(serde_json::from_str::<Vec<Option<T>>>(s).map_err(|e| perr(&e))?),
+                Some(v) => return Err(perr(&format!("a list column cannot hold {v:?}"))),
+            };
+            lists.append_option(list);
+        }
+        Ok(Arc::new(lists.finish()))
+    }
 }
 
 fn column_kind(profile: &LayerProfile, i: usize, f: &FieldDef) -> Kind {
@@ -2544,12 +2635,14 @@ impl Kind {
             Kind::Binary => DataType::Binary,
             Kind::Date32 => DataType::Date32,
             Kind::Timestamp => DataType::Timestamp(TimeUnit::Millisecond, None),
+            Kind::List(element) => DataType::List(element.field()),
         }
     }
 
-    fn build(self, features: &[crate::vector::Feature], i: usize) -> ArrayRef {
+    fn build(self, features: &[crate::vector::Feature], i: usize) -> Result<ArrayRef> {
         let values = features.iter().map(|f| f.attributes.get(i).filter(|v| !v.is_null()));
-        match self {
+        Ok(match self {
+            Kind::List(element) => return element.build(values),
             Kind::Int32 => Arc::new(values.map(|v| v.and_then(FieldValue::as_i64).map(|x| x as i32)).collect::<Int32Array>()),
             Kind::Int64 => Arc::new(values.map(|v| v.and_then(FieldValue::as_i64)).collect::<Int64Array>()),
             Kind::Float64 => Arc::new(values.map(|v| v.and_then(FieldValue::as_f64)).collect::<Float64Array>()),
@@ -2579,7 +2672,7 @@ impl Kind {
                 }
                 Arc::new(b.finish())
             }
-        }
+        })
     }
 }
 
@@ -5166,5 +5259,30 @@ mod tests {
         let mp_parsed = parse(mp_buf, "mpolys").unwrap();
         assert_eq!(mp_parsed.features[0].geometry, Some(Geometry::MultiPolygon(vec![])));
         assert_eq!(mp_parsed.features[1].geometry, Some(Geometry::MultiPolygon(vec![tri])));
+    }
+
+    /// The raw footer key-value list carries a single `ARROW:schema` entry whose metadata holds
+    /// the same `geo` value as the footer (or none under `USE_PARQUET_GEO_TYPES=ONLY`).
+    #[test]
+    fn footer_arrow_schema_is_unique_and_carries_geo_metadata() {
+        let mut l = Layer::new("t").with_epsg(3857);
+        l.add_field(FieldDef::new("n", FieldType::Integer));
+        l.push(Feature { fid: 1, geometry: Some(Geometry::point(1.0, 2.0)), attributes: vec![FieldValue::Integer(1)] });
+        for (mode, expect_geo) in [("NO", true), ("YES", true), ("ONLY", false)] {
+            let mut options = ParquetOptions::default();
+            options.set("USE_PARQUET_GEO_TYPES", mode).unwrap();
+            let bytes = to_bytes_with(&l, &options).unwrap();
+            let builder = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes)).unwrap();
+            let file_meta = builder.metadata().file_metadata();
+            let kv = file_meta.key_value_metadata().unwrap();
+            let arrow_schemas: Vec<_> = kv.iter().filter(|k| k.key == "ARROW:schema").cloned().collect();
+            assert_eq!(arrow_schemas.len(), 1, "mode={mode}");
+            let footer_geo: Vec<_> = kv.iter().filter(|k| k.key == "geo").collect();
+            assert_eq!(footer_geo.len(), usize::from(expect_geo), "mode={mode}");
+            let embedded = parquet::arrow::parquet_to_arrow_schema(file_meta.schema_descr(), Some(&arrow_schemas)).unwrap();
+            let schema_geo = embedded.metadata().get("geo").map(String::as_str);
+            let expected = footer_geo.first().and_then(|k| k.value.as_deref());
+            assert_eq!(schema_geo, expected, "mode={mode}");
+        }
     }
 }

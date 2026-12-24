@@ -662,7 +662,7 @@ terrio convert INPUT OUTPUT [-f FORMAT] [options]
 COG conversion that streams strips uses [temporary tile spools](#mosaic) beside the output;
 `TERRIO_TMPDIR` or `CPL_TMPDIR` selects another directory.
 
-A GeoTIFF or COG written in strips (by `convert`, `translate`, `warp`, `dem`, `mosaic`, `create-raster`, `neighbors`, `enhance` or `pansharpen`), and a GeoJSON, GeoJSON text sequence, CSV, GeoPackage or GeoParquet file written as a stream (by `convert` or a per-feature [vector geometry command](#vector-geometry-commands), without `--append` or `--overwrite`), over a file that is already there goes to a temporary file beside it, which takes its place once written, so that a command that fails leaves that file (and the `.aux.xml` of a raster) as it was (it needs room for both files). The new file has the permissions of the old one, not its ACLs or other extended attributes. A process killed between the replacement of the raster and that of the `.aux.xml` can leave the new raster with the old sidecar. One killed earlier leaves the hidden temporary file (`.NAME.terrio-*.tmp`), which can be deleted. A file mounted on its own (into a container, for example) cannot be replaced: the finished file is copied into it, and if that copy fails, the finished file stays beside it under its temporary name, which the error gives. An empty file, a file with other hard links, one whose owner or group the new file cannot take, and one in a folder where no file can be created are written in place, and a failure loses them. On Windows, a file with other hard links is replaced, and the other links keep the old content.
+A GeoTIFF or COG written in strips (by `convert`, `translate`, `warp`, `dem`, `mosaic`, `create-raster`, `neighbors`, `enhance` or `pansharpen`), and a GeoJSON, GeoJSON text sequence, CSV, GeoPackage or GeoParquet file written as a stream (by `convert` or a per-feature [vector geometry command](#vector-geometry-commands), without `--append`, or `--overwrite` of a GeoPackage or a `.json` file), over a file that is already there goes to a temporary file beside it, which takes its place once written, so that a command that fails leaves that file (and the `.aux.xml` of a raster) as it was (it needs room for both files). The new file has the permissions of the old one, not its ACLs or other extended attributes. A process killed between the replacement of the raster and that of the `.aux.xml` can leave the new raster with the old sidecar. One killed earlier leaves the hidden temporary file (`.NAME.terrio-*.tmp`), which can be deleted. A file mounted on its own (into a container, for example) cannot be replaced: the finished file is copied into it, and if that copy fails, the finished file stays beside it under its temporary name, which the error gives. An empty file, a file with other hard links, one whose owner or group the new file cannot take, and one in a folder where no file can be created are written in place, and a failure loses them. On Windows, a file with other hard links is replaced, and the other links keep the old content.
 
 A COG converted from a GeoTIFF or COG that has overviews copies them, as `gdal_translate -of COG`
 does (`OVERVIEWS=AUTO`, the default): the overviews keep the source's sizes and pixels, and the
@@ -690,7 +690,7 @@ writes none, with a warning).
 | Option | Applies to | Meaning |
 |---|---|---|
 | `-f`, `--format`, `--of` | both | Output driver short name (`GTiff`, `COG`, `GPKG`, `ESRI Shapefile`...) |
-| `--t-srs CRS` | both | Reproject |
+| `--t-srs CRS` | both | Reproject. A whole raster keeps its metadata items as in `terrio warp`; with `--srcwin` or `--overview`, dataset metadata items are dropped and only band metadata items are kept |
 | `--ct-opt KEY=VALUE` | both | Coordinate operation options (`ALLOW_BALLPARK=NO`, `ONLY_BEST=YES`, `PROMOTE_TO_3D=YES`) |
 | `--compress`, `--tile-size`, `--bigtiff` | rasters | GeoTIFF/COG creation options |
 | `--srcwin X Y W H`, `--overview N` | rasters | Read a window or an overview level |
@@ -703,7 +703,7 @@ writes none, with a warning).
 | `--explodecollections` | vectors | One feature per part |
 | `--simplify TOL`, `--segmentize MAX_LEN` | vectors | Simplify geometries or bound segment lengths before reprojection |
 | `--s-srs`, `--a-srs` | vectors | Override or assign the CRS |
-| `--append`, `--overwrite` | vectors, rasters (`--append`) | Add to or replace layers of an existing GeoPackage or vector tile archive; add a raster to a PMTiles or MBTiles archive of image tiles |
+| `--append`, `--overwrite` | vectors, rasters (`--append`) | Add to or replace layers of an existing GeoPackage or vector tile archive (`--overwrite` replaces a file of a format that holds one layer whole); add a raster to a PMTiles or MBTiles archive of image tiles |
 | `--preserve-fid` | GeoPackage vectors | Use parsed feature IDs, including reader-generated IDs, as primary keys |
 | `--oo KEY=VALUE` | vectors | Open options (`X_POSSIBLE_NAMES=...` for CSV/XLSX; `HEADERS`, `FIELD_TYPES`, `HEADER_ROWS`, `FIRST_ROW`, `RANGE` for XLSX; `ZOOM_LEVEL`, `CLIP` for tiles; `WFS_*`; `SWAP_COORDINATES`, `INVERT_AXIS_ORDER_IF_LAT_LONG`, `GML_FIELDTYPES`, `XSD` for GML; `DATETIME`, `CRS`, `PAGE_SIZE`, `IGNORE_SCHEMA` and `OAPIF_*` limits for OAPIF...) |
 | `--lco KEY=VALUE` | vectors | Layer creation options (`RFC7946=YES` for GeoJSON; `GEOMETRY=AS_WKT\|AS_XY\|AS_EWKT` for CSV, where `AS_EWKT` is terrio's `SRID=<EPSG>;WKT`; `GEOMETRY=AS_XY\|AS_WKT\|NONE`, `HEADER_STYLE=BOLD`, `FREEZE_HEADER=YES`, `AUTOFILTER=YES`, `COLUMN_WIDTH=AUTO\|<n>`, `DATE_FORMAT`, `DATETIME_FORMAT`, `CREATION_TIME` for XLSX; `FID=NAME`, the primary key column, for GeoPackage; `SRSNAME_FORMAT=SHORT\|OGC_URN\|OGC_URL` and `COMPOUND_CURVE=COMPOSITE_CURVE\|CURVE` for GML; `COMPRESSION=NONE\|SNAPPY\|GZIP\|BROTLI\|ZSTD\|LZ4_RAW\|LZ4_HADOOP` (`ZSTD` in every build; levels outside -7 to 4 are written at the nearest of them without the `libzstd` feature), `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE`, `GEOMETRY_ENCODING=WKB\|GEOARROW\|GEOARROW_INTERLEAVED`, `SORT_BY_BBOX=YES` (Hilbert order, whole layer in memory), `GEOMETRY_NAME`, `WRITE_COVERING_BBOX=YES\|NO\|AUTO`, `COVERING_BBOX_NAME` and `USE_PARQUET_GEO_TYPES=NO\|YES\|ONLY` for GeoParquet; `SPATIAL_INDEX=NO`, `TITLE` and `DESCRIPTION` for FlatGeobuf...) |
@@ -765,7 +765,8 @@ layer of points, with `--bounds`, `--z-range`, `--class`, `--returns`, `--max-le
 Vector layers convert as streams, a chunk of features at a time, when the input is a local
 GeoPackage, FlatGeobuf, GeoParquet, Shapefile, GeoJSON, GeoJSONSeq, CSV or OpenStreetMap PBF
 file, the output a GeoPackage, FlatGeobuf, GeoParquet, Shapefile, GeoJSON, GeoJSONSeq or CSV
-file other than the input, none of `--sql`, `--append`, `--overwrite` or `--preserve-fid` is given, and `--lco`
+file other than the input, none of `--sql`, `--append` or `--preserve-fid` is given, nor `--overwrite` for
+a GeoPackage, a Shapefile, a `.json` file or a file not named as its format (`-f GeoJSON out.tmp`), and `--lco`
 gives only CSV and GeoJSON options: memory stays bounded whatever the size of the layer (a
 15-million-polygon, 3.8 GB GeoPackage converts to GeoParquet in 192 MB, as `ogr2ogr` does in
 169 MB). Several layers go to a GeoPackage one after another; the other formats hold one layer,
@@ -1252,6 +1253,25 @@ source's pixel edges. With `--tr` it still starts from them, where `gdalwarp` st
 resolution and can miss touched pixels; `--tap` takes those multiples. So do the other sources with
 `--tr`.
 On ICEYE images with a Copernicus DEM, the output grids and pixels follow `gdalwarp`.
+
+The first input's dataset metadata items are copied to the output and, when it has as many bands as
+the output, its band items, descriptions and units. As in `gdalwarp` (GDAL 3.13.3), an item that a
+later input holds with another value, or that only a later input has, becomes `*`, except
+`AREA_OR_POINT`, which becomes `Area`; a description or unit that a later input does not share is
+dropped; letter case is ignored in both comparisons; and band `STATISTICS_*` items are never copied.
+`--nomd` copies none of these, as `gdalwarp -nomd`, and a `Point` raster becomes `Area`; Python and
+R take `copy_metadata`, JavaScript `copyMetadata`. `mosaic` and `tile` do not copy the items.
+
+Unlike `gdalwarp`, these are left out too:
+
+- dataset `STATISTICS_*` items, and the `TIFFTAG_*` items of a GeoTIFF;
+- the items PCRaster, GRIB and netCDF files are written by: `PCRASTER_*`, `GRIB_DISCIPLINE`,
+  `GRIB_IDS`, `GRIB_PDS_PDTN`, `GRIB_PDS_TEMPLATE_NUMBERS`, `GRIB_UNIT` and `NC_GLOBAL#*`;
+- the `.prj` text of a text grid (such as `surfer_prj_text`), and the items of netCDF and GRIB
+  bands that `terrio info` lists among the dataset's (such as `BAND_1#units`);
+- a `CACHE_PATH`, or with `--dstalpha` a `NODATA_VALUES`, of a later input, which `gdalwarp` turns
+  into `*`.
+
 `--overview` (`--ovr`) selects `AUTO` (the default),
 `AUTO-n` (n levels finer), `NONE` (full resolution), or a stored level numbered from 0.
 The target grid is always planned from full-resolution metadata before choosing source
@@ -3447,7 +3467,7 @@ terrio vertices roads.gpkg nodes.gpkg
 
 All three preserve the input attributes and CRS and stream batches of features when the input
 and output formats allow it, as `convert` does. `MultiCurve` inputs to `singlepart`, as well as
-`--append` and `--overwrite`, process whole layers. `centroid` (alias `centroids`) computes a 2D,
+`--append` and `--overwrite` of a GeoPackage, process whole layers. `centroid` (alias `centroids`) computes a 2D,
 planar centroid: area-weighted for polygons with holes subtracted, length-weighted for lines,
 and equally weighted for points. Collections use the highest non-degenerate dimension. Empty
 and null geometries yield null centroids, retaining the feature. The calculation uses the input
@@ -3491,7 +3511,7 @@ spacings are in metres for metre-based CRSs, and **degrees for geographic CRSs**
 with `convert --t-srs` first when a linear distance is needed. They use pure Rust and require
 no GDAL or GEOS installation. The per-feature commands (`buffer`, `is-valid`, `make-valid`,
 `clean`) stream a chunk of features at a time when the input and output formats allow it, as
-`convert` does; with `--append` or `--overwrite`, or an output that is the input, they read whole
+`convert` does; with `--append`, `--overwrite` of a GeoPackage, or an output that is the input, they read whole
 layers, as `overlay` and `dissolve` always do. All accept the vector layer selection and output
 options described above, including append and overwrite.
 
@@ -3731,8 +3751,14 @@ clip applies the mask instead (masked pixels become nodata or alpha 0), which GD
 cutline warp does not.
 
 Known gaps: a raster without a geotransform is clipped in the fallback pixel grid
-terrio's reader gives it, where GDAL refuses it; custom dataset metadata is not kept,
-nor band metadata on a polygon clip, where GDAL keeps both.
+terrio's reader gives it, where GDAL refuses it.
+
+The raster's dataset and band metadata items are kept, except for dataset `STATISTICS_*`, `PCRASTER_*`,
+`NC_GLOBAL#*` and `BAND_<n>#*` items, the `.prj` text of a text grid and the `TIFFTAG_*` items of a
+GeoTIFF, which GDAL keeps. As in GDAL, a clip smaller than the raster also leaves out `CACHE_PATH`,
+band `STATISTICS_*` and, for a bounding box, `NITF_BLOCKA_*` items. A polygon clip is a warp, and
+leaves out what `terrio warp` does. A bounding box smaller than the raster keeps the band's unit,
+which GDAL loses. With `--add-alpha`, no band items, descriptions or units are kept, as in GDAL.
 
 ## Vector clipping
 
@@ -4631,8 +4657,10 @@ when sampling but, like GDAL's default reproject step, does not emit a physical
 output mask. Resize retains a separately sampled validity plane.
 
 Grid-changing and type-conversion steps clear derived `STATISTICS_*` metadata.
-Descriptive band metadata, scale, offset and units are retained. GDAL 3.13.3's
-clip/resize/type steps can omit a unit string; Terrio retains the source unit.
+Descriptive dataset items (but not a GeoTIFF's `TIFFTAG_*`, nor a reprojected
+source's `*_prj_text`), and descriptive band metadata, scale, offset and units,
+are retained. GDAL 3.13.3's clip/resize/type steps can omit a unit string; Terrio
+retains the source unit.
 
 Python's `input_kind` keyword and JavaScript's `inputKind` option accept
 `"auto"`, `"raster"`, or `"vector"`. These override a family prefix in the

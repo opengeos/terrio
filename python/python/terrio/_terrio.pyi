@@ -1140,6 +1140,7 @@ def pyogrio_read(
     encoding: str | None = None,
     where: str | None = None,
     summarize: bool = False,
+    columns: Sequence[str] | None = None,
 ) -> dict[str, Any]: ...
 def open_bytes(
     data: bytes | bytearray, filename: str, lazy: bool = False
@@ -1503,6 +1504,7 @@ def warp(
     init: Raster | None = None,
     _sum_scale: float = 1.0,
     periodic_longitude: bool | None = None,
+    copy_metadata: bool = True,
     progress: Callable[[float], object] | None = None,
 ) -> Raster: ...
 def mosaic(

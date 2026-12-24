@@ -537,6 +537,14 @@ pub fn all_drivers() -> Vec<DriverInfo> {
             write: true,
         },
         DriverInfo { name: "EPT", long_name: "Entwine Point Tile", kind: Kind::PointCloud, extensions: &["json"], read: true, write: true },
+        DriverInfo {
+            name: "VPC",
+            long_name: "Virtual Point Cloud",
+            kind: Kind::PointCloud,
+            extensions: &["vpc"],
+            read: true,
+            write: false,
+        },
         DriverInfo { name: "PLY", long_name: "Polygon File Format", kind: Kind::PointCloud, extensions: &["ply"], read: true, write: true },
         DriverInfo {
             name: "E57",

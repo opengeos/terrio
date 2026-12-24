@@ -12,7 +12,8 @@ tr_sample(
   overview = NULL,
   resampling = "nearest",
   unscale = TRUE,
-  bind = FALSE
+  bind = FALSE,
+  layer = NULL
 )
 }
 \arguments{
@@ -53,6 +54,10 @@ installed, or lossless \code{character} when 'bit64' is absent,
 \code{options(terrio.use_bit64 = FALSE)} is set, or a column contains \code{-2^63} --
 or columns of a coordinate \code{data.frame} / matrix / \code{c(x, y)}). Errors if a
 band column name collides with a bound column name.}
+
+\item{layer}{Optional name of the layer of \code{y} to use when \code{y} is a vector
+dataset. Multi-layer inputs error unless \code{layer} is given or a layer was
+already selected with \code{tr_vector(y, layer = ...)}.}
 }
 \value{
 A \code{data.frame} with one numeric (\code{double}) column per queried band

@@ -54,7 +54,7 @@ pub use ept_append::{EptAppender, append_points};
 pub use las::{ExtraBytes, LasHeader, Vlr, standard_value_type};
 pub use read::{DEFAULT_CHUNK_POINTS, PointChunks, PointCloudReader, open_points, open_points_bytes, open_points_sparse};
 pub use values::{Dimension, ValueType, Values};
-pub use vpc::build_vpc;
+pub use vpc::{build_vpc, confine_vpc_tiles};
 pub use waveform::{WavePacketDescriptor, Waveform};
 pub use write::{PlyEncoding, PointFormat, PointWriteOptions, PointWriter, from_dimensions, write_points, write_points_bytes};
 
@@ -460,15 +460,20 @@ pub fn read_points(path: &str, options: &PointReadOptions) -> Result<PointCloud>
     open_points(path)?.read(options)
 }
 
-/// Whether a path names a point cloud, by its name: `.las`, `.laz` (and `.copc.laz`), `.ply`,
-/// `.e57`, an EPT dataset's `ept.json`, or an `ept://` path.
+/// Whether a path names a point cloud, by its name: `.las`, `.laz` (and `.copc.laz`), `.vpc`,
+/// `.ply`, `.e57`, an EPT dataset's `ept.json`, or an `ept://` path.
 pub fn is_point_cloud_path(path: &str) -> bool {
     if path.starts_with("ept://") {
         return true;
     }
     let name = crate::vfs::Location::parse(path).dataset_name().to_ascii_lowercase();
     let name = name.split(['?', '#']).next().unwrap_or_default();
-    name.ends_with(".las") || name.ends_with(".laz") || name.ends_with(".ply") || name.ends_with(".e57") || name == "ept.json"
+    name.ends_with(".las")
+        || name.ends_with(".laz")
+        || name.ends_with(".vpc")
+        || name.ends_with(".ply")
+        || name.ends_with(".e57")
+        || name == "ept.json"
 }
 
 /// How to convert a point cloud.
@@ -589,9 +594,9 @@ pub(crate) fn source_template(reader: &mut PointCloudReader, options: &ConvertOp
 /// Converts chunk by chunk.
 fn convert_streaming(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     let mut reader = open_points(src)?;
+    reader.start_chunks(&options.read, options.chunk_points)?;
     let (template, transformer) = source_template(&mut reader, options)?;
     let mut writer = PointWriter::create(dst, &template, &options.write)?;
-    reader.start_chunks(&options.read, options.chunk_points)?;
     while let Some(mut chunk) = reader.next_chunk()? {
         if let Some(t) = &transformer {
             chunk.transform_coords(t)?;

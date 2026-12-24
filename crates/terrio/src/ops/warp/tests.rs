@@ -179,6 +179,225 @@ fn band_selection_copies_descriptions_and_units_by_index_only_when_counts_are_eq
     assert_eq!(info(&[1, 1]), vec![named("red"), named("nir")]);
 }
 
+/// An 8 x 8 raster `x0` degrees east with dataset items, and a band `elev` in `m` with `band_items`.
+fn raster_with_items(x0: f64, items: &[(&str, &str)], band_items: &[(&str, &str)]) -> RasterDataset {
+    let own = |items: &[(&str, &str)]| items.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+    let mut ds = raster(8, 8, [x0, 0.01, 0.0, 47.08, 0.0, -0.01], 4326, |_, _| 1.0);
+    ds.raster.metadata = own(items);
+    ds.band_metadata = vec![crate::BandMetadata {
+        items: own(band_items),
+        description: Some("elev".into()),
+        unit: Some("m".into()),
+        ..Default::default()
+    }];
+    ds
+}
+
+/// `KEY=value` of each item, sorted.
+fn listed(items: &[(String, String)]) -> Vec<String> {
+    let mut v: Vec<_> = items.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    v.sort();
+    v
+}
+
+/// References: `gdalwarp` 3.13.3 on GeoTIFFs with these items, but for the dataset's
+/// `STATISTICS_MEAN` and those of `copies_item`, which it copies.
+#[test]
+fn one_source_keeps_its_items_without_statistics_on_every_path() {
+    let items = [
+        ("AREA_OR_POINT", "Point"),
+        ("SENSOR", "ETM"),
+        ("NODATA_VALUES", "0"),
+        ("CACHE_PATH", "/c"),
+        ("STATISTICS_MEAN", "1"),
+        ("TERRIO#X", "1"),
+        // As the netCDF and GRIB readers list a band's items. After a selection of bands, the
+        // number is another band's.
+        ("BAND_1#LEVEL", "3"),
+        ("NC_GLOBAL#title", "t"),
+        ("surfer_prj_text", "t"),
+        ("MY_PRJ_TEXT", "t"),
+    ];
+    let source = raster_with_items(10.0, &items, &[("WAVELENGTH", "0.66"), ("STATISTICS_MEAN", "1")]);
+    let options = WarpOptions { dst_srs: Some(SpatialRef::parse("EPSG:3857").unwrap()), ..Default::default() };
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    crate::write_raster_dataset(&source, &path("in.tif"), &Default::default()).unwrap();
+    let all_paths = |o: &WarpOptions| {
+        // Read a window at a time, not through the dataset in memory.
+        let mut lazy = crate::open_raster_lazy(&path("in.tif")).unwrap();
+        warp_to_path(&[path("in.tif")], o, &path("out.tif"), &Default::default()).unwrap();
+        let mut outs = vec![warp(&[&source], o).unwrap(), warp_lazy(&mut lazy, o).unwrap(), crate::open_raster(&path("out.tif")).unwrap()];
+        if o.dst_alpha == AlphaBand::Auto {
+            warp_to_path(&[path("in.tif")], o, &path("out.vrt"), &Default::default()).unwrap();
+            outs.push(crate::open_raster(&path("out.vrt")).unwrap());
+        }
+        outs.into_iter()
+            .map(|out| {
+                let named: Vec<_> = out.raster.metadata.iter().filter(|(_, v)| v != "Area").cloned().collect();
+                let band = out.band_metadata.first().cloned().unwrap_or_default();
+                (listed(&named), listed(&band.items), band.description.zip(band.unit))
+            })
+            .collect::<Vec<_>>()
+    };
+    for (i, (dataset, band, info)) in all_paths(&options).into_iter().enumerate() {
+        assert_eq!(dataset, ["AREA_OR_POINT=Point", "MY_PRJ_TEXT=t", "NODATA_VALUES=0", "SENSOR=ETM"], "path {i}");
+        assert_eq!(band, ["WAVELENGTH=0.66"], "path {i}");
+        assert_eq!(info, Some(("elev".into(), "m".into())), "path {i}");
+    }
+    for (i, out) in all_paths(&WarpOptions { copy_metadata: false, ..options.clone() }).into_iter().enumerate() {
+        assert_eq!(out, (vec![], vec![], None), "path {i}");
+    }
+    // The alpha band makes the band counts differ: no band item is copied.
+    for (i, (dataset, band, info)) in all_paths(&WarpOptions { dst_alpha: AlphaBand::Last, ..options }).into_iter().enumerate() {
+        assert_eq!(dataset, ["AREA_OR_POINT=Point", "MY_PRJ_TEXT=t", "SENSOR=ETM"], "path {i}");
+        assert!(band.is_empty() && info.is_none(), "path {i}");
+    }
+}
+
+/// `gdalwarp -of VRT` 3.13.3 of a raster with this band name leaves the character out. The ENVI
+/// reader lists the name among the dataset's items.
+#[test]
+fn a_warped_vrt_leaves_out_characters_xml_does_not_allow() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    std::fs::write(path("in.img"), [1u8; 64]).unwrap();
+    let header = "ENVI\nsamples = 8\nlines = 8\nbands = 1\ndata type = 1\ninterleave = bsq\nbyte order = 0\nband names = {re\u{1}d}\nmap info = {Geographic Lat/Lon, 1, 1, 10, 47, 0.01, 0.01, WGS-84}\n";
+    std::fs::write(path("in.hdr"), header).unwrap();
+    warp_to_path(&[path("in.img")], &Default::default(), &path("out.vrt"), &Default::default()).unwrap();
+    let out = crate::open_raster_lazy(&path("out.vrt")).unwrap();
+    assert!(out.metadata().contains(&("band_1_name".into(), "red".into())), "{:?}", out.metadata());
+}
+
+/// A PCRaster map's `.prj` text, value scale and cell type are items its writer uses.
+#[test]
+fn a_warped_pcraster_map_has_the_target_crs_and_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let mut source = typed_raster(DataType::U8, 8, 8, [500000.0, 30.0, 0.0, 4500000.0, 0.0, -30.0], 32613, |x, _| 1.0 + x as f64);
+    source.raster.metadata = vec![("pcraster_valuescale".into(), "nominal".into())];
+    crate::write_raster_dataset(&source, &path("in.map"), &Default::default()).unwrap();
+    // As GDAL names the item, in a GeoTIFF it made of a map.
+    source.raster.metadata = vec![("PCRASTER_VALUESCALE".into(), "VS_NOMINAL".into())];
+    crate::write_raster_dataset(&source, &path("in.tif"), &Default::default()).unwrap();
+    let o = WarpOptions {
+        dst_srs: Some(SpatialRef::parse("EPSG:32614").unwrap()),
+        output_type: Some(DataType::F32),
+        resampling: Resampling::Average,
+        resolution: Some((45.0, 45.0)),
+        ..Default::default()
+    };
+    for name in ["in.map", "in.tif"] {
+        warp_to_path(&[path(name)], &o, &path("out.map"), &Default::default()).unwrap();
+        let out = crate::open_raster(&path("out.map")).unwrap();
+        assert_eq!(out.raster.crs.epsg, Some(32614), "{name}");
+        assert_eq!(out.raster.data_type, DataType::F32, "{name}");
+    }
+}
+
+/// Brightness temperatures, which the reader gives in degrees Celsius, at two forecast hours. A
+/// GRIB's product items would shift them by 273.15 when written, and be `*` for two sources.
+#[cfg(feature = "grib")]
+#[test]
+fn grib_files_warped_to_grib_keep_their_values_and_a_whole_product_section() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let source = raster(8, 8, [10.0, 0.01, 0.0, 47.08, 0.0, -0.01], 4326, |x, y| 270.0 + (x + y) as f64);
+    for hour in [0, 6] {
+        let product = format!("5 7 2 0 96 0 0 0 1 0 0 0 {hour} 1 0 0 0 0 0 255 255 255 255 255 255");
+        let options = crate::RasterWriteOptions { creation_options: vec![("PDS_TEMPLATE_NUMBERS".into(), product)], ..Default::default() };
+        crate::write_raster_dataset(&source, &path(&format!("{hour}.grib2")), &options).unwrap();
+    }
+    let read = |name: &str| crate::open_raster(&path(name)).unwrap();
+    let expected = read("0.grib2").raster.data.to_f64_vec();
+    assert!((expected[0] - (270.0 - 273.15)).abs() < 1e-3, "{}", expected[0]);
+    for sources in [vec![path("0.grib2")], vec![path("0.grib2"), path("6.grib2")]] {
+        warp_to_path(&sources, &Default::default(), &path("out.grib2"), &Default::default()).unwrap();
+        let out = read("out.grib2");
+        for (a, b) in out.raster.data.to_f64_vec().iter().zip(&expected) {
+            assert!((a - b).abs() < 1e-3, "{} sources: {a} {b}", sources.len());
+        }
+        let items = &out.band_metadata[0].items;
+        let numbers = items.iter().find(|(k, _)| k == "GRIB_PDS_TEMPLATE_NUMBERS").map(|(_, v)| v.split(' ').count());
+        assert_eq!(numbers, Some(25), "{} sources", sources.len());
+    }
+    // With a product of its own (air temperature), an output in degrees Celsius is written in
+    // kelvins, unless a `GRIB_UNIT` item says that the values already are.
+    let mut celsius = raster(8, 8, [10.0, 0.01, 0.0, 47.08, 0.0, -0.01], 4326, |x, y| (x + y) as f64);
+    celsius.band_metadata = vec![crate::BandMetadata { items: vec![("GRIB_UNIT".into(), "[-]".into())], ..Default::default() }];
+    crate::write_raster_dataset(&celsius, &path("c.tif"), &Default::default()).unwrap();
+    let product = "0 0 2 0 96 0 0 0 1 0 0 0 0 1 0 0 0 0 0 255 255 255 255 255 255";
+    let options =
+        crate::RasterWriteOptions { creation_options: vec![("PDS_TEMPLATE_NUMBERS".into(), product.into())], ..Default::default() };
+    warp_to_path(&[path("c.tif")], &Default::default(), &path("c.grib2"), &options).unwrap();
+    for (a, b) in read("c.grib2").raster.data.to_f64_vec().iter().zip(celsius.raster.data.to_f64_vec()) {
+        assert!((a - b).abs() < 1e-3, "{a} {b}");
+    }
+}
+
+/// Both warp their sources, and leave their items out.
+#[test]
+fn a_reprojected_mosaic_and_a_rendered_tile_copy_no_items() {
+    let source = raster_with_items(10.0, &[("AREA_OR_POINT", "Area"), ("SENSOR", "ETM")], &[("GAIN", "2")]);
+    let check = |out: RasterDataset| {
+        assert!(out.raster.metadata.iter().all(|(k, _)| k == "AREA_OR_POINT"), "{:?}", out.raster.metadata);
+        assert!(out.band_metadata.iter().all(|m| m.items.is_empty()));
+        assert_eq!(out.band_metadata[0].description.as_deref(), Some("elev"));
+    };
+    let mosaic_options = crate::ops::mosaic::MosaicOptions { dst_srs: Some(SpatialRef::parse("EPSG:3857").unwrap()), ..Default::default() };
+    check(crate::ops::mosaic::mosaic(&[crate::ops::mosaic::MosaicSource { path: "a.tif".into(), ds: &source }], &mosaic_options).unwrap());
+    let cell = crate::ops::raster_tile::TileCell { zoom: 0, x: 0, y: 0, size: [8, 8], geo_transform: source.geo_transform() };
+    let mut lazy = crate::LazyRaster::from(source.clone());
+    check(crate::ops::raster_tile::render_cell(&mut lazy, &cell, &Default::default(), Default::default()).unwrap());
+}
+
+/// References: `gdalwarp` 3.13.3 on GeoTIFFs with these items.
+#[test]
+fn items_the_sources_disagree_on_become_an_asterisk() {
+    let a = raster_with_items(
+        10.0,
+        &[("AREA_OR_POINT", "Point"), ("SENSOR", "ETM"), ("ACQ", "2024"), ("ONLY_A", "1")],
+        &[("WAVELENGTH", "0.66"), ("GAIN", "2"), ("A", "1")],
+    );
+    let b = raster_with_items(
+        10.05,
+        &[("AREA_OR_POINT", "Area"), ("sensor", "etm"), ("ACQ", "2025"), ("ONLY_B", "1")],
+        &[("WAVELENGTH", "0.66"), ("GAIN", "3"), ("B", "1"), ("STATISTICS_MEAN", "1")],
+    );
+    let out = warp(&[&a, &b], &Default::default()).unwrap();
+    assert_eq!(listed(&out.raster.metadata), ["ACQ=*", "AREA_OR_POINT=Area", "ONLY_A=1", "ONLY_B=*", "SENSOR=ETM"]);
+    assert_eq!(listed(&out.band_metadata[0].items), ["A=1", "B=*", "GAIN=*", "WAVELENGTH=0.66"]);
+    let dir = tempfile::tempdir().unwrap();
+    let open = |name: &str, ds: &RasterDataset| {
+        let path = dir.path().join(name).to_string_lossy().into_owned();
+        crate::write_raster_dataset(ds, &path, &Default::default()).unwrap();
+        crate::open_raster_lazy(&path).unwrap()
+    };
+    let (mut la, mut lb) = (open("a.tif", &a), open("b.tif", &b));
+    let lazy = warp_lazy_many(&mut [&mut la, &mut lb], &Default::default()).unwrap();
+    assert_eq!(listed(&lazy.raster.metadata), listed(&out.raster.metadata));
+    assert_eq!(listed(&lazy.band_metadata[0].items), listed(&out.band_metadata[0].items));
+
+    // A conflicting `AREA_OR_POINT` resolves to `Area` regardless of key case; agreeing values stay.
+    let lower_pt = raster_with_items(10.0, &[("area_or_point", "Point")], &[]);
+    let upper_area = raster_with_items(10.05, &[("AREA_OR_POINT", "Area")], &[]);
+    let upper_pt = raster_with_items(10.05, &[("AREA_OR_POINT", "point")], &[]);
+    assert_eq!(listed(&warp(&[&lower_pt, &upper_area], &Default::default()).unwrap().raster.metadata), ["area_or_point=Area"]);
+    assert_eq!(listed(&warp(&[&lower_pt, &upper_pt], &Default::default()).unwrap().raster.metadata), ["area_or_point=Point"]);
+}
+
+#[test]
+fn a_warped_vrt_preserves_leading_whitespace_in_band_description() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let mut source = raster_with_items(10.0, &[], &[]);
+    source.band_metadata[0].description = Some(" elev".into());
+    crate::write_raster_dataset(&source, &path("in.tif"), &Default::default()).unwrap();
+    warp_to_path(&[path("in.tif")], &Default::default(), &path("out.vrt"), &Default::default()).unwrap();
+    let out = crate::open_raster(&path("out.vrt")).unwrap();
+    assert_eq!(out.band_metadata[0].description.as_deref(), Some(" elev"));
+}
+
 #[test]
 fn point_metadata_survives_memory_and_lazy_warp() {
     let mut source = raster(8, 8, [10.0, 0.01, 0.0, 47.0, 0.0, -0.01], 4326, |x, y| (x + y) as f64);

@@ -67,7 +67,8 @@ pub fn clip(ds: &RasterDataset, o: &RasterClipOptions) -> Result<RasterDataset> 
 }
 
 /// [`clip`] of a raster read by window: only the pixels the clip needs are read, and the result
-/// is that of [`clip`] on the whole raster, plus the source's dataset mask.
+/// is that of [`clip`] on the whole raster, plus the source's dataset mask. A rectangle clip leaves
+/// out the dataset metadata items that a warp does not copy, which [`clip`] keeps.
 ///
 /// A rectangle clip returns the mask of the result's grid (255 valid, 0 invalid, row by row;
 /// pixels outside the source, when `allow_outside` pads, are 0), or `None` when the source has
@@ -98,7 +99,10 @@ pub fn clip_lazy(src: &mut LazyRaster, o: &RasterClipOptions) -> Result<(RasterD
     let (x0, y0) = (x0.min(cols as f64 - 1.) as usize, y0.min(rows as f64 - 1.) as usize);
     let window =
         Window { x: x0, y: y0, width: ((x1 as usize).saturating_sub(x0)).max(1), height: ((y1 as usize).saturating_sub(y0)).max(1) };
-    let ds = src.read_window(window, &WindowOptions::default())?;
+    let mut ds = src.read_window(window, &WindowOptions::default())?;
+    // A window read leaves the dataset's items out; `gdal raster clip` keeps them.
+    ds.raster.metadata = src.metadata();
+    ds.raster.metadata.retain(|(k, _)| crate::ops::warp::copies_item(k));
     let rect = plan.rect && !o.add_alpha;
     // A source that reports a mask must give one: a polygon clip never drops it silently.
     let window_mask = if rect || !LazyRaster::has_mask(src) {

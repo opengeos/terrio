@@ -8,6 +8,7 @@
 //! reprojection, simple SQL, and appending to or overwriting existing outputs.
 
 use crate::crs::{SpatialRef, Transformer};
+use crate::formats::VectorDriver;
 use crate::ops::sql::{Expression, Select, field_index};
 use crate::vector::{Coord, Feature, FieldValue, Geometry, GeometryType, Layer, Ring};
 use crate::{Error, Result, VectorWriteOptions};
@@ -809,6 +810,26 @@ pub(crate) fn check_write_mode(path: &str, options: &VectorWriteOptions, mode: W
     Ok(())
 }
 
+/// Whether an overwrite of `path` writes a new file: these formats hold one layer, so nothing of the
+/// file there is kept, nor read. Only for a file (the one a symbolic link points to) named as its
+/// format, and not `.json`: one that turns out to be a city model is not replaced, so it is read first.
+pub(crate) fn overwrite_replaces_file(path: &str, driver: Option<VectorDriver>) -> bool {
+    let target = std::fs::canonicalize(path).map_or_else(|_| path.into(), |p| p.to_string_lossy().into_owned());
+    let driver = driver.or_else(|| VectorDriver::for_extension(path));
+    let one_layer = match driver {
+        Some(VectorDriver::GeoJSON | VectorDriver::GeoJSONSeq | VectorDriver::CSV | VectorDriver::Parquet) => true,
+        // Its writer renames a new file over the old one also where that changes what the file is: one
+        // with other hard links, say.
+        #[cfg(fs)]
+        Some(VectorDriver::FlatGeobuf) => crate::drivers::gtiff_update::existing_file_survives_a_failed_write(path),
+        _ => false,
+    };
+    one_layer
+        && VectorDriver::for_extension(&target) == driver
+        && crate::formats::extension(&target).as_deref() != Some("json")
+        && crate::vsi::Node::writable_prefix(path).is_none()
+}
+
 /// Writes layers, appending to or overwriting the layers of an existing output as `mode` says.
 ///
 /// One append or overwrite of a file runs at a time: another started meanwhile fails, as it would
@@ -847,6 +868,9 @@ pub fn write_vector_with_mode(layers: &[Layer], path: &str, options: &VectorWrit
         d.ensure_built()?;
     }
     crate::dataset::ensure_vector_options_apply(options, driver)?;
+    if mode == WriteMode::Overwrite && overwrite_replaces_file(path, options.driver) {
+        return crate::write_vector(layers, path, options);
+    }
     #[cfg(feature = "sqlite")]
     if driver == Some(crate::formats::VectorDriver::GPKG) {
         use crate::drivers::vector::gpkg_update::{UpdateMode, update_with_options};
@@ -864,6 +888,27 @@ pub fn write_vector_with_mode(layers: &[Layer], path: &str, options: &VectorWrit
     // even when its root type occurs after the bounded identification prefix.
     // Reuse this normal update read, without opening or reading the file again.
     check_layer_updates(Some(existing.driver))?;
+    let mut options = options.clone();
+    if mode == WriteMode::Append {
+        // The file's list fields, but those that get values of another type. Nulls and empty lists
+        // alone have no list type.
+        let new = std::mem::take(&mut options.parquet.list_types);
+        let kept = |name: &str, want: crate::ops::vector_schema::OgrType| {
+            layers.iter().all(|l| {
+                let Some(i) = field_index(&l.schema, name) else { return true };
+                let incoming = new.get(&l.schema.fields()[i].name).copied().and_then(normalize_parquet_list_type);
+                incoming == Some(want) || l.features.iter().all(|f| f.attributes.get(i).is_none_or(is_null_or_empty_list))
+            })
+        };
+        options.parquet.list_types = std::mem::take(&mut existing.list_types)
+            .into_values()
+            .flatten()
+            .filter_map(|(name, t)| {
+                let want = normalize_parquet_list_type(t)?;
+                kept(&name, want).then_some((name, want))
+            })
+            .collect();
+    }
     let mut existing = existing.layers;
     for layer in layers {
         match existing.iter_mut().find(|l| l.name == layer.name) {
@@ -886,7 +931,7 @@ pub fn write_vector_with_mode(layers: &[Layer], path: &str, options: &VectorWrit
         };
         existing = vec![merged];
     }
-    crate::write_vector(&existing, path, options)
+    crate::write_vector(&existing, path, &options)
 }
 
 fn append_features(target: &mut Layer, src: &Layer) {
@@ -897,6 +942,33 @@ fn append_features(target: &mut Layer, src: &Layer) {
         target.features.push(Feature { fid, geometry: f.geometry.clone(), attributes });
     }
     target.extent = None;
+}
+
+/// The OGR list type a GeoParquet column reads back as, used to compare append compatibility
+/// (`IntegerList(Int16)` writes `list<int16>` and reads back as `IntegerList`).
+pub(crate) fn normalize_parquet_list_type(t: crate::ops::vector_schema::OgrType) -> Option<crate::ops::vector_schema::OgrType> {
+    use crate::ops::vector_schema::{OgrFieldSubType as S, OgrFieldType as T, OgrType};
+    Some(match (t.field_type, t.subtype) {
+        (T::IntegerList, S::Boolean) => OgrType { field_type: T::IntegerList, subtype: S::Boolean },
+        (T::IntegerList, _) => OgrType::new(T::IntegerList),
+        (T::Integer64List, _) => OgrType::new(T::Integer64List),
+        (T::RealList, S::Float32) => OgrType { field_type: T::RealList, subtype: S::Float32 },
+        (T::RealList, _) => OgrType::new(T::RealList),
+        (T::StringList, _) => OgrType::new(T::StringList),
+        _ => return None,
+    })
+}
+
+/// Whether `v` is null or a JSON empty array (`[]`, allowing RFC 8259 whitespace around or inside
+/// the brackets).
+pub(crate) fn is_null_or_empty_list(v: &FieldValue) -> bool {
+    v.is_null() || v.as_str().is_some_and(is_empty_json_array)
+}
+
+fn is_empty_json_array(s: &str) -> bool {
+    let is_ws = |b: u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r');
+    let trimmed = s.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r'));
+    trimmed.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')).is_some_and(|inner| inner.bytes().all(is_ws))
 }
 
 #[cfg(test)]

@@ -128,6 +128,7 @@ pub(super) fn valid_pixels(ds: &RasterDataset, band: usize, mask: Option<&[u8]>)
 /// the band's own type, also its color interpretation, color table, categories and attribute table.
 pub(super) fn single_band(ds: &RasterDataset, band: usize, data: RasterData, classes: bool) -> Result<RasterDataset> {
     let mut out = super::derived(ds, data, 1)?;
+    out.raster.metadata = super::translate::select_band_items(&ds.raster.metadata, &[band]);
     let nodata = ds.band_nodata(band);
     out.has_nodata = nodata.is_some();
     out.raster.nodata = nodata.unwrap_or(ds.raster.nodata);
@@ -517,7 +518,7 @@ impl Search<'_> {
                                 sum += samples[q] as f64 * weight;
                             }
                         }
-                        (weights > 0.0).then(|| (sum / weights) as f32)
+                        (weights > 0.0).then_some((sum / weights) as f32)
                     }
                 };
                 if let Some(value) = result {
@@ -624,10 +625,12 @@ mod tests {
         source.color_table.clone_from(&table);
         source.items.push(("STATISTICS_MEAN".into(), "4.7".into()));
         ds.band_metadata = vec![Default::default(), source];
+        ds.raster.metadata = [("BAND_1#time", "10"), ("BAND_2#time", "20")].map(|(k, v)| (k.into(), v.into())).to_vec();
         ds.gcps = vec![crate::Gcp { pixel: 1.0, line: 2.0, x: 3.0, y: 4.0, ..Default::default() }];
         let filled = fill_nodata(&ds, &FillNodataOptions { band: 2, ..Default::default() }).unwrap();
         assert_eq!((filled.raster.data_type, filled.raster.data.to_f64_vec()), (crate::DataType::U8, vec![1.0; 3]));
         assert_eq!((filled.band_metadata, filled.color_table, filled.gcps), (vec![described], table, ds.gcps));
+        assert_eq!(filled.raster.metadata, [("BAND_1#time".to_string(), "20".to_string())]);
     }
 
     /// Sequential single-scan reference (the pre-band algorithm) used to pin outputs independently
@@ -727,7 +730,7 @@ mod tests {
                                 sum += samples[q] as f64 * weight;
                             }
                         }
-                        (weights > 0.0).then(|| (sum / weights) as f32)
+                        (weights > 0.0).then_some((sum / weights) as f32)
                     }
                 };
                 if let Some(value) = result {
@@ -1099,5 +1102,36 @@ mod tests {
             bytes.len()
         );
         assert_eq!(fetched_mask.len(), plane);
+    }
+
+    /// `unscale` reads a netCDF band's packing from the items.
+    #[test]
+    fn a_raster_in_memory_keeps_its_dataset_items() {
+        let config = crate::RasterConfig { cols: 3, rows: 1, data_type: DataType::F32, nodata: 0.0, ..Default::default() };
+        let mut ds = RasterDataset::new(crate::Raster::from_data(config, vec![1.0, 0.0, 3.0]).unwrap(), true);
+        let packing = format!("{}BAND_1_SCALE", crate::info::INTERNAL);
+        ds.raster.metadata = vec![("SENSOR".into(), "ETM".into()), (packing, "0.5".into())];
+        let mut lazy = crate::LazyRaster::from(ds.clone());
+        let read = lazy.read().unwrap();
+        assert_eq!(read.raster.metadata, ds.raster.metadata);
+        assert_eq!(lazy.whole_read_header().raster.metadata, ds.raster.metadata);
+        assert_eq!(crate::ops::pixel::band_scale_offset(&read, 1), (0.5, 0.0));
+        let filled = fill_nodata_lazy(&mut lazy, &FillNodataOptions::default()).unwrap();
+        assert_eq!(filled.raster.metadata, fill_nodata(&ds, &FillNodataOptions::default()).unwrap().raster.metadata);
+        assert!(filled.raster.metadata.contains(&("SENSOR".into(), "ETM".into())));
+    }
+
+    #[test]
+    fn fill_nodata_lazy_remaps_internal_packing_for_selected_band() {
+        let config = crate::RasterConfig { cols: 3, rows: 1, bands: 2, data_type: DataType::F32, nodata: 0.0, ..Default::default() };
+        let mut ds = RasterDataset::new(crate::Raster::from_data(config, vec![1.0, 0.0, 3.0, 2.0, 0.0, 4.0]).unwrap(), true);
+        ds.raster.metadata = vec![
+            (format!("{}BAND_1_SCALE", crate::info::INTERNAL), "2".into()),
+            (format!("{}BAND_2_OFFSET", crate::info::INTERNAL), "5".into()),
+        ];
+        let mut lazy = crate::LazyRaster::from(ds.clone());
+        let filled = fill_nodata_lazy(&mut lazy, &FillNodataOptions { band: 2, ..Default::default() }).unwrap();
+        assert_eq!(crate::ops::pixel::band_scale_offset(&filled, 1), (1.0, 5.0));
+        assert_eq!(filled.raster.metadata, fill_nodata(&ds, &FillNodataOptions { band: 2, ..Default::default() }).unwrap().raster.metadata);
     }
 }

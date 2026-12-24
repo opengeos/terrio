@@ -657,8 +657,7 @@ pub(super) fn netcdf_metadata(dataset: &Dataset) -> Result<crate::drivers::hdf5_
         taken.insert(name.clone());
         file.datatypes.push((name, compound(t)));
     }
-    let all = file.attrs.iter().chain(file.group_attrs.iter().flat_map(|(_, a)| a)).chain(file.datasets.iter().flat_map(|d| &d.attrs));
-    if let Some(a) = all.into_iter().find(|a| !hdf5_write::attribute_fits(a)) {
+    if let Some(a) = hdf5_write::oversized_attribute(&file) {
         return Err(bad(format!("attribute {} is too large for a netCDF-4 object header (64 KiB)", a.name)));
     }
     if let Some((name, _)) = file.datatypes.iter().find(|(_, t)| !hdf5_write::datatype_fits(t)) {
