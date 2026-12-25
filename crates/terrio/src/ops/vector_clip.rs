@@ -253,6 +253,19 @@ fn areal_polygons(g: &Geometry, fid: u64) -> Result<geo::MultiPolygon<f64>> {
 /// Region vertices are reprojected without densification; edges are straight in
 /// the input CRS after transformation, matching GDAL 3.13.3 vector clipping.
 pub fn clip(layer: &Layer, region: &ClipRegion) -> Result<Layer> {
+    let mask = region_mask(layer, region)?;
+    // The mask strokes curves, so the parts are straight.
+    let mut out = super::geometry::header(layer, layer.geom_type.map(GeometryType::to_linear));
+    out.features = clip_features(&layer.features, layer.geom_type, &mask)?;
+    for (k, f) in out.features.iter_mut().enumerate() {
+        f.fid = k as u64 + 1;
+        f.attributes.resize(layer.schema.len(), crate::FieldValue::Null);
+    }
+    Ok(out)
+}
+
+/// The mask of a region in the CRS of `layer`, whose features are not read.
+pub(super) fn region_mask(layer: &Layer, region: &ClipRegion) -> Result<Mask> {
     require_valid(&region.geometry, 0)?;
     let target = SpatialRef::from_layer(layer);
     let transformed = if let Some(crs) = &region.crs {
@@ -276,45 +289,40 @@ pub fn clip(layer: &Layer, region: &ClipRegion) -> Result<Layer> {
     if transformed.is_some() {
         require_valid(geometry, 0)?;
     }
-    let mask = Mask::new(polygons(geometry, 0)?).with_noded_lines();
-    let keep_lower = matches!(layer.geom_type, None | Some(GeometryType::GeometryCollection));
-    // The mask strokes curves, so the parts are straight.
-    let mut out = super::geometry::header(layer, layer.geom_type.map(GeometryType::to_linear));
-    // The pool pays off only for many features.
-    let chunked = crate::par::threads() > 1 && layer.features.len() >= 512;
-    out.features = clip_features(layer, &mask, keep_lower, chunked)?;
-    for (k, f) in out.features.iter_mut().enumerate() {
-        f.fid = k as u64 + 1;
-    }
-    Ok(out)
+    Ok(Mask::new(polygons(geometry, 0)?).with_noded_lines())
 }
 
-/// The clipped features of a layer, in the order of a pass over its features, with attributes and
-/// no feature ids yet. Chunked, the features are clipped in chunks on the pool and gathered in order, so
+/// The parts inside the mask of features of the declared type `ty`, in the features' order, each with
+/// the id and the attributes of the one it comes from.
+pub(super) fn clip_features(features: &[Feature], ty: Option<GeometryType>, mask: &Mask) -> Result<Vec<Feature>> {
+    // The pool pays off only for many features.
+    clip_features_on(features, ty, mask, crate::par::threads() > 1 && features.len() >= 512)
+}
+
+/// [`clip_features`]. Chunked, the features are clipped in chunks on the pool and gathered in order, so
 /// the output and the first error are those of a sequential pass.
-fn clip_features(layer: &Layer, mask: &Mask, keep_lower: bool, chunked: bool) -> Result<Vec<Feature>> {
+fn clip_features_on(features: &[Feature], ty: Option<GeometryType>, mask: &Mask, chunked: bool) -> Result<Vec<Feature>> {
+    let keep_lower = matches!(ty, None | Some(GeometryType::GeometryCollection));
     let one = |f: &Feature, into: &mut Vec<Feature>| -> Result<()> {
         let Some(g) = &f.geometry else { return Ok(()) };
         require_valid(g, f.fid)?;
         let mut parts = Vec::new();
         mask.intersection(g, keep_lower, &mut parts)?;
-        for geometry in fit_type(parts, layer.geom_type) {
-            let mut attributes = f.attributes.clone();
-            attributes.resize(layer.schema.len(), crate::FieldValue::Null);
-            into.push(Feature { fid: 0, geometry: Some(geometry), attributes });
+        for geometry in fit_type(parts, ty) {
+            into.push(Feature { fid: f.fid, geometry: Some(geometry), attributes: f.attributes.clone() });
         }
         Ok(())
     };
-    let n = layer.features.len();
+    let n = features.len();
     if !chunked {
         let mut out = Vec::new();
-        layer.features.iter().try_for_each(|f| one(f, &mut out))?;
+        features.iter().try_for_each(|f| one(f, &mut out))?;
         return Ok(out);
     }
     let size = crate::par::chunk_len(n, 256);
     let chunks = crate::par::map_range(n.div_ceil(size), |c| {
         let mut out = Vec::new();
-        layer.features[c * size..n.min((c + 1) * size)].iter().try_for_each(|f| one(f, &mut out)).map(|()| out)
+        features[c * size..n.min((c + 1) * size)].iter().try_for_each(|f| one(f, &mut out)).map(|()| out)
     });
     Ok(chunks.into_iter().collect::<Result<Vec<_>>>()?.into_iter().flatten().collect())
 }
@@ -1390,12 +1398,14 @@ mod tests {
         input.features = (0..2000u64)
             .map(|i| Feature { fid: i, geometry: Some(geometry(wkts[i as usize % 4])), attributes: vec![FieldValue::Integer(i as i64)] })
             .collect();
-        let mask = Mask::new(polygons(&bbox().geometry, 0).unwrap()).with_noded_lines();
-        let sequential = clip_features(&input, &mask, false, false).unwrap();
-        let chunked = clip_features(&input, &mask, false, true).unwrap();
+        let mask = region_mask(&input, &bbox()).unwrap();
+        let sequential = clip_features_on(&input.features, input.geom_type, &mask, false).unwrap();
+        let chunked = clip_features_on(&input.features, input.geom_type, &mask, true).unwrap();
         assert_eq!(sequential.len(), 2000 / 4 * 5);
-        let flat = |fs: &[Feature]| fs.iter().map(|f| (f.geometry.clone(), f.attributes.clone())).collect::<Vec<_>>();
+        let flat = |fs: &[Feature]| fs.iter().map(|f| (f.fid, f.geometry.clone(), f.attributes.clone())).collect::<Vec<_>>();
         assert_eq!(flat(&sequential), flat(&chunked));
+        // Each part keeps the id of its feature.
+        assert!(chunked.iter().all(|f| f.attributes == [FieldValue::Integer(f.fid as i64)]));
         // Each feature on its own gives the same parts, ids from 1 in order.
         let whole = clip(&input, &bbox()).unwrap();
         let mut single = crate::ops::geometry::header(&input, input.geom_type);
@@ -1417,9 +1427,9 @@ mod tests {
         input.features[300].geometry = input.features[1500].geometry.clone();
         input.features[1500].fid = 1500;
         input.features[300].fid = 300;
-        let seq = clip_features(&input, &mask, false, false).unwrap_err().to_string();
+        let seq = clip_features_on(&input.features, input.geom_type, &mask, false).unwrap_err().to_string();
         assert!(seq.contains("300"), "{seq}");
-        assert_eq!(clip_features(&input, &mask, false, true).unwrap_err().to_string(), seq);
+        assert_eq!(clip_features_on(&input.features, input.geom_type, &mask, true).unwrap_err().to_string(), seq);
     }
 
     /// A meeting on the region's edge keeps its mean Z/M, not the edge cut's (GDAL 3.13.3, GEOS 3.14.1).
