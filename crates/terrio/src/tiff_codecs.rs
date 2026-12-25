@@ -223,8 +223,12 @@ fn spare_bytes(size: usize) -> Option<Vec<u8>> {
     }
 }
 
-/// How many stored bytes of a Deflate chunk are read at a time.
-const STORED_BYTES: u64 = 64 << 10;
+/// How many of the `count` stored bytes of a Deflate chunk are read at a time: all of them below twice the
+/// file reader's buffer, else equal parts of one to two times it. A smaller part would be read through that
+/// buffer, which takes more from the file than the chunk's bytes.
+fn stored_piece(count: u64) -> u64 {
+    count.div_ceil((count / crate::geotiff::LOCAL_READ_BUFFER_BYTES as u64).max(1))
+}
 
 /// The error of chunk `idx` whose file ends before its `count` stored bytes do.
 fn cut_chunk(idx: u32, bytes: u64, count: u64) -> TiffError {
@@ -792,11 +796,11 @@ impl ChunkCodec {
             let out = buf.as_bytes_mut();
             let (mut left, mut written, mut full) = (count, 0, false);
             // Inflated as it is read: the threads hold no chunk's stored bytes beside its samples.
-            let mut stored = Vec::new();
-            fallible::reserve(&mut stored, left.min(STORED_BYTES) as usize, "a TIFF chunk")?;
+            let (mut stored, part) = (Vec::new(), stored_piece(count));
+            fallible::reserve(&mut stored, (part as usize).next_power_of_two(), "a TIFF chunk")?;
             loop {
                 stored.clear();
-                let piece = left.min(STORED_BYTES);
+                let piece = left.min(part);
                 r.by_ref().take(piece).read_to_end(&mut stored)?;
                 left -= stored.len() as u64;
                 if (stored.len() as u64) < piece {
@@ -2047,7 +2051,12 @@ mod tests {
     /// stream or a file cut in any piece, and what follows the stream or the pixels left.
     #[test]
     fn deflate_chunks_are_inflated_piece_by_piece() {
-        let piece = STORED_BYTES as usize;
+        let piece = crate::geotiff::LOCAL_READ_BUFFER_BYTES;
+        for (count, part) in
+            [(0, 0), (1, 1), (piece, piece), (2 * piece - 1, 2 * piece - 1), (2 * piece, piece), (3 * piece - 1, (3 * piece).div_ceil(2))]
+        {
+            assert_eq!(stored_piece(count as u64), part as u64, "{count}");
+        }
         let c = ChunkCodec { codec: Codec::Deflate, sample: Sample::U8, spp: 1, predictor: 1, big_endian: false, ..packed(8, 1) };
         // Barely compressible: some 210 kB of 262 kB.
         let mut seed = 1u32;
@@ -2078,7 +2087,8 @@ mod tests {
             }
             (written == out.len()).then_some(out)
         };
-        for n in (2 * piece - 9..2 * piece + 9).chain([piece]).chain(good.len() - 20..good.len()) {
+        let part = stored_piece(good.len() as u64) as usize;
+        for n in (2 * piece - 9..2 * piece + 9).chain(2 * part - 9..2 * part + 9).chain([piece]).chain(good.len() - 20..good.len()) {
             let given = whole(&good[..n]);
             assert!(given.is_none() || n > good.len() - 10, "{n} bytes give every pixel");
             match inflate(&c, &good[..n], 512, 512) {
