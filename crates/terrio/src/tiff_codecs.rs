@@ -180,7 +180,29 @@ fn decompress(compression: u16, raw: Vec<u8>, limit: usize) -> TiffResult<Vec<u8
             }
             out.truncate(written);
         }
-        8 | 32946 => bounded(&mut flate2::read::ZlibDecoder::new(&raw[..]), &mut out)?,
+        8 | 32946 => {
+            let mut z = crate::deflate_decompress::Inflater::zlib();
+            let (mut read, mut written) = (0, 0);
+            loop {
+                let (i, o) = z.read(&raw[read..], &mut out, written).map_err(|e| invalid(format!("Deflate: {e}")))?;
+                (read, written) = (read + i, written + o);
+                if z.is_done() || written == limit {
+                    break;
+                }
+                if written < out.len() {
+                    if i == 0 && o == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                // The output grows as it is inflated, from four times the stream: a chunk size from the
+                // header is not allocated before the stream backs it.
+                let grown = limit.min(raw.len().saturating_mul(4).max(1 << 16).max(written.saturating_mul(2)));
+                fallible::reserve(&mut out, grown - written, "a TIFF chunk")?;
+                out.resize(grown, 0);
+            }
+            out.truncate(written);
+        }
         #[cfg(feature = "lzma")]
         LZMA => bounded(&mut lzma_rust2::XzReader::new(&raw[..], true), &mut out).map_err(|e| invalid(format!("LZMA: {e}")))?,
         #[cfg(not(feature = "lzma"))]
@@ -2919,6 +2941,29 @@ mod tests {
         (1..8).for_each(check::<u8>);
         (9..16).for_each(check::<u16>);
         (17..32).for_each(check::<u32>);
+    }
+
+    /// Deflate streams of any size decompress to their data, or its first bytes when it goes on past
+    /// the chunk's; one that ends short, is cut or has a wrong checksum is an error.
+    #[test]
+    fn deflate_streams_decompress_up_to_the_chunk() {
+        use std::io::Write;
+        for (len, period) in [(1usize, 1usize), (300, 7), (70_000, 251), (3_000_000, 3), (200_000, usize::MAX)] {
+            let data: Vec<u8> = (0..len).map(|i| ((i % period) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes()[2]).collect();
+            let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            z.write_all(&data).unwrap();
+            let raw = z.finish().unwrap();
+            for compression in [8, 32946] {
+                assert_eq!(decompress(compression, raw.clone(), len).unwrap(), data, "{len} bytes");
+                assert_eq!(decompress(compression, raw.clone(), len.div_ceil(2)).unwrap(), data[..len.div_ceil(2)], "{len} bytes, half");
+                assert!(decompress(compression, raw.clone(), len + 1).is_err(), "{len} bytes, one short");
+                assert!(decompress(compression, raw[..raw.len() / 3].to_vec(), len).is_err(), "{len} bytes, cut");
+                let mut wrong = raw.clone();
+                *wrong.last_mut().unwrap() ^= 0x55;
+                assert!(decompress(compression, wrong, len).is_err(), "{len} bytes, a wrong Adler-32");
+            }
+        }
+        assert!(decompress(8, Vec::new(), 10).is_err());
     }
 
     /// A little-endian classic TIFF of one strip: `width` x `height` samples of `bits` bits,
