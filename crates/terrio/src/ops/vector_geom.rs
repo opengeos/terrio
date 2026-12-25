@@ -1514,6 +1514,13 @@ pub fn sort(layer: &Layer, method: SortMethod) -> Layer {
     out
 }
 
+/// `features` in the order [`sort`] gives them, moved rather than copied.
+pub(crate) fn sorted(features: Vec<Feature>, method: SortMethod) -> impl Iterator<Item = Feature> + Send {
+    let order = sort_order(&features, method);
+    let mut features: Vec<Option<Feature>> = features.into_iter().map(Some).collect();
+    order.into_iter().filter_map(move |i| features[i].take())
+}
+
 /// The indices of `features` in the order [`sort`] gives them.
 pub(crate) fn sort_order(features: &[Feature], method: SortMethod) -> Vec<usize> {
     let boxes: Vec<Option<(f64, f64, f64, f64)>> = features
