@@ -4,7 +4,7 @@
 //! `SMALL` and of `LARGE` pixels on a side (16 times the pixels). The peak is the most heap held at
 //! once beyond what was held when the command started, counted on every thread. A command that
 //! holds its input grows with it; one that works piece by piece would hold about as much at both
-//! sizes. A peak that moves by more than 5% (and 0.25 MiB) from the table fails the test; a
+//! sizes. A peak that moves by more than 5% (and 0.5 MiB) from the table fails the test; a
 //! pull request that changes one writes the table again and shows the change in its diff:
 //!
 //! `TERRIO_UPDATE_MEMORY_SCALING=1 cargo test -p terrio-cli --test memory_scaling`
@@ -178,7 +178,9 @@ fn commands_take_the_peak_memory_of_the_table() {
     let (got, want) = (parse(&table), parse(&expected));
     let names = |t: &[(String, f64, f64)]| t.iter().map(|c| c.0.clone()).collect::<Vec<_>>();
     assert_eq!(names(&got), names(&want), "the cases of the table:\n{table}");
-    let moved = |a: f64, b: f64| (a - b).abs() > (0.05 * b).max(0.25);
+    // 0.5 MiB floor accommodates a single ~0.3 MiB `write_ahead` chunk overlapping between the
+    // reader and writer threads on small inputs (e.g. `concat` at 5.3 MiB on macOS vs 5.6 MiB on Linux).
+    let moved = |a: f64, b: f64| (a - b).abs() > (0.05 * b).max(0.5);
     let changed: Vec<String> = got
         .iter()
         .zip(&want)

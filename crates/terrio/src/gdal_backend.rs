@@ -462,14 +462,19 @@ pub fn write_vector(
     }
     // Errors when the dataset is flushed and closed (field values a format cannot hold were
     // reported as warnings already).
-    // SAFETY: resets the calling thread's last error.
-    unsafe { gdal_sys::CPLErrorReset() };
+    reset_last_error();
     ds.flush_cache().map_err(gdal_err)?;
     drop(ds);
     if let Some(e) = last_failure() {
         return Err(Error::InvalidData(format!("GDAL: writing '{shown}': {}", crate::vsi::redact_diagnostic_location(&e))));
     }
     Ok(())
+}
+
+/// Resets GDAL's thread-local last error before a call checked via [`last_failure`].
+fn reset_last_error() {
+    // SAFETY: resets the calling thread's last error.
+    unsafe { gdal_sys::CPLErrorReset() };
 }
 
 /// GDAL's last error, if it was a failure (`CE_Failure` or worse) rather than a warning.
@@ -1254,11 +1259,10 @@ fn layer_from(layer: &mut gdal::vector::Layer, name: &str, budget: &mut VectorBu
     let mut features = layer.features();
     let mut i = 0usize;
     loop {
-        // `OGR_L_GetNextFeature` returns NULL both at end of layer and on a fatal read error;
-        // reset before each fetch so a failure surfaced at iteration end is reported rather than
-        // returning a truncated layer.
-        // SAFETY: resets the calling thread's last error.
-        unsafe { gdal_sys::CPLErrorReset() };
+        // `OGR_L_GetNextFeature` returns NULL both at end of layer and on a fatal read error
+        // (verified with GDAL 3.12.2 and 3.13.3); reset before each fetch so a failure surfaced at
+        // iteration end is reported rather than returning a truncated layer.
+        reset_last_error();
         let Some(feature) = features.next() else {
             if let Some(e) = last_failure() {
                 return Err(Error::InvalidData(format!(
@@ -1839,8 +1843,14 @@ mod tests {
         let bytes = std::fs::read(&good).unwrap();
         std::fs::write(&damaged, &bytes[..bytes.len() * 6 / 10]).unwrap();
 
+        let intact = super::open_vector(good.to_str().unwrap(), &crate::VectorOpenOptions::default())
+            .expect("intact FlatGeobuf should open cleanly through GDAL");
+        assert_eq!(intact.layers.len(), 1);
+        assert_eq!(intact.layers[0].features.len(), 300);
+
         let err = super::open_vector(damaged.to_str().unwrap(), &crate::VectorOpenOptions::default())
             .expect_err("truncated FlatGeobuf must fail instead of returning a partial layer");
         assert!(matches!(err, crate::Error::InvalidData(_)), "unexpected error: {err:?}");
+        assert!(err.to_string().contains("zones"), "error should name the layer: {err}");
     }
 }

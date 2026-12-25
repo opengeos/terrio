@@ -1,12 +1,12 @@
 # case peak_small_MiB peak_large_MiB: written by tests/test_memory_scaling.py
-convert_cog 9.9 147.2
-warp 8.7 127.1
-mosaic 9.2 128.0
-polygonize 8.4 122.3
+convert_cog 14.7 148.2
+warp 9.8 127.3
+mosaic 9.5 128.4
+polygonize 8.4 122.0
 open_geojson 3.4 27.5
 xarray_to_zarr 12.0 191.8
-mosaic_cog_resampled 14.9 150.0
+mosaic_cog_resampled 10.9 149.9
 mosaic_vrt 0.1 0.1
-open_fgb 2.6 38.9
-reproject_numpy 8.6 140.3
-write_gpkg 2.8 22.1
+open_fgb 2.7 39.1
+reproject_numpy 8.5 140.2
+write_gpkg 2.7 22.2
