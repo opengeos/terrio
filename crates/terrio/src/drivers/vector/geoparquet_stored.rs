@@ -129,7 +129,7 @@ impl StoredColumns {
     }
 
     /// The columns' fields.
-    pub(super) fn fields(&self) -> impl Iterator<Item = &Field> {
+    pub(crate) fn fields(&self) -> impl Iterator<Item = &Field> {
         self.columns.iter().map(|(_, field)| field)
     }
 
@@ -186,7 +186,7 @@ impl StoredColumns {
 
     /// Splits `features`, in the order of the file, where they pass from one batch read to the next:
     /// the columns of each part are then mostly a slice of its batch, not a copy.
-    pub(super) fn split<'a>(&self, features: &'a [Feature]) -> Vec<&'a [Feature]> {
+    pub(crate) fn split<'a>(&self, features: &'a [Feature]) -> Vec<&'a [Feature]> {
         if self.any_order {
             return vec![features];
         }
@@ -197,7 +197,7 @@ impl StoredColumns {
 
     /// The columns written for `features`, a part [`Self::split`] gives; several may come from one
     /// row (the parts of its geometry).
-    pub(super) fn columns(&self, features: &[Feature]) -> Result<Vec<ArrayRef>> {
+    pub(crate) fn columns(&self, features: &[Feature]) -> Result<Vec<ArrayRef>> {
         let lost = || Error::InvalidData("Parquet: the columns of a feature were not kept".into());
         if self.any_order {
             if features.is_empty() {
@@ -662,6 +662,45 @@ mod tests {
         let written = read(&ok_out);
         assert_eq!(written.num_rows(), 0);
         assert_eq!(written.schema().field_with_name("a").unwrap().data_type(), &DataType::Float32);
+    }
+
+    /// The lists of reals are beside the features, those of the features of a range too, and the features
+    /// have null there. Other lists stay in the features, as do those asked for.
+    #[test]
+    fn lists_of_reals_are_read_as_the_file_stores_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("in.parquet").to_str().unwrap().to_string();
+        write_source(&path, &source());
+        let stored = read(&path);
+        let embedding = stored.column_by_name("embedding").unwrap();
+        for (skip, max) in [(0, None), (0, Some(9)), (33, None), (61, Some(20)), (ROWS, None)] {
+            let options = crate::VectorOpenOptions { skip_features: skip, max_features: max, ..Default::default() };
+            let open = || crate::stream::open_layers(&path, &options, 7).unwrap().remove(0);
+            let mut late = open();
+            late.read_chunk(1).unwrap();
+            assert!(late.take_real_lists(&[]).is_none());
+            let mut reader = open();
+            assert!(reader.take_real_lists(&["EMBEDDING".into()]).is_none());
+            let lists = reader.take_real_lists(&[]).unwrap();
+            let layer = reader.read_all().unwrap();
+            let index = |name: &str| layer.schema.fields().iter().position(|f| f.name == name).unwrap();
+            assert_eq!(lists.fields(), [index("embedding")]);
+            assert!(layer.features.iter().all(|f| f.attributes[index("embedding")] == crate::FieldValue::Null));
+            let rows = max.unwrap_or(ROWS).min(ROWS - skip);
+            assert_eq!(layer.features.len(), rows);
+            assert_eq!(layer.features.iter().any(|f| f.attributes[index("tags")] != crate::FieldValue::Null), rows > 0);
+            let mut at = skip;
+            for run in lists.arrays(&layer.features).unwrap() {
+                assert_eq!(&run[0], &embedding.slice(at, run[0].len()));
+                at += run[0].len();
+            }
+            assert_eq!(at, skip + rows);
+        }
+        // The lists are those of the fields selected before: no others can be selected after.
+        let mut reader = crate::stream::open_layers(&path, &Default::default(), 7).unwrap().remove(0);
+        reader = reader.select_fields(&["embedding".into(), "tags".into()], 7).unwrap();
+        assert_eq!(reader.take_real_lists(&[]).unwrap().fields(), [0]);
+        assert!(reader.select_fields(&["tags".into()], 7).is_err());
     }
 
     /// A struct named as a column terrio writes is written as its members: a file with two columns of

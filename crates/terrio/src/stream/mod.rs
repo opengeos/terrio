@@ -155,6 +155,12 @@ trait FeatureSource: Send {
         None
     }
 
+    /// The type of the Arrow column that holds a field, when the source has one.
+    #[cfg(feature = "parquet")]
+    fn column_type(&self, _field: usize) -> Option<&arrow_schema::DataType> {
+        None
+    }
+
     /// The bytes kept beside each feature of the last batch.
     fn stored_bytes(&self) -> usize {
         0
@@ -280,6 +286,9 @@ struct RangedSource {
     initial_remaining: Option<usize>,
     skip: usize,
     remaining: Option<usize>,
+    /// The columns kept beside the features, those of the skipped ones too until they are dropped.
+    #[cfg(feature = "parquet")]
+    stored: Option<StoredColumns>,
 }
 
 impl FeatureSource for RangedSource {
@@ -290,6 +299,10 @@ impl FeatureSource for RangedSource {
         loop {
             let Some(mut features) = self.inner.next_batch()? else { return Ok(None) };
             let skipped = self.skip.min(features.len());
+            #[cfg(feature = "parquet")]
+            if let (Some(stored), Some(last)) = (&self.stored, features[..skipped].last()) {
+                stored.drop_before(last.fid + 1);
+            }
             features.drain(..skipped);
             self.skip -= skipped;
             if let Some(remaining) = &mut self.remaining {
@@ -317,8 +330,37 @@ impl FeatureSource for RangedSource {
     fn reopen(&self) -> Option<Result<Box<dyn FeatureSource>>> {
         let (skip, remaining) = (self.initial_skip, self.initial_remaining);
         Some(self.inner.reopen()?.map(|inner| {
-            Box::new(RangedSource { inner, initial_skip: skip, initial_remaining: remaining, skip, remaining }) as Box<dyn FeatureSource>
+            Box::new(RangedSource {
+                inner,
+                initial_skip: skip,
+                initial_remaining: remaining,
+                skip,
+                remaining,
+                #[cfg(feature = "parquet")]
+                stored: None,
+            }) as Box<dyn FeatureSource>
         }))
+    }
+
+    #[cfg(feature = "parquet")]
+    fn store_columns(
+        &mut self,
+        used: &[usize],
+        written: &[(usize, String)],
+        whole_structs: bool,
+        options: &ParquetOptions,
+    ) -> Option<StoredColumns> {
+        self.stored = self.inner.store_columns(used, written, whole_structs, options);
+        self.stored.clone()
+    }
+
+    #[cfg(feature = "parquet")]
+    fn column_type(&self, field: usize) -> Option<&arrow_schema::DataType> {
+        self.inner.column_type(field)
+    }
+
+    fn stored_bytes(&self) -> usize {
+        self.inner.stored_bytes()
     }
 
     /// Not forwarded: `skip` and `max` count the source's rows before any WHERE clause, so a
@@ -403,6 +445,7 @@ pub struct FeatureReader {
     buffer: VecDeque<(Feature, usize)>,
     buffered: usize,
     started: bool,
+    /// The source hands columns out by the fields selected so far: no others can be selected.
     #[cfg(feature = "parquet")]
     batched: bool,
     done: bool,
@@ -440,7 +483,7 @@ impl FeatureReader {
     }
 
     /// The driver that opened this stream, when known.
-    pub(crate) fn driver(&self) -> Option<VectorDriver> {
+    pub fn driver(&self) -> Option<VectorDriver> {
         self.driver
     }
 
@@ -542,6 +585,8 @@ impl FeatureReader {
                 initial_remaining: options.max_features,
                 skip: options.skip_features,
                 remaining: options.max_features,
+                #[cfg(feature = "parquet")]
+                stored: None,
             });
         }
         self
@@ -603,7 +648,7 @@ impl FeatureReader {
     pub fn select_fields(mut self, columns: &[String], batch: usize) -> Result<Self> {
         #[cfg(feature = "parquet")]
         if self.batched {
-            return Err(Error::InvalidArgument("cannot select fields after reading record batches".into()));
+            return Err(Error::InvalidArgument("cannot select fields after reading record batches or taking the lists".into()));
         }
         let keep = self.field_indices(columns)?;
         if self.narrow(&keep)? {
@@ -716,6 +761,31 @@ impl FeatureReader {
     /// only. Other sources ignore it.
     pub(crate) fn filter_attributes(&mut self, expression: &crate::ops::sql::Expression) -> Result<()> {
         self.source.filter_attributes(expression)
+    }
+
+    /// Reads the lists of reals of a GeoParquet file (embeddings, say) as the Arrow arrays it holds, and
+    /// not as the JSON text a feature holds them in: the features read from now on have null there.
+    /// Called before reading, once the fields are selected. The fields `except` names are left as text.
+    ///
+    /// `None`, changing nothing, when there are no such fields, for another source, or after a feature
+    /// was read.
+    #[cfg(feature = "parquet")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "parquet")))]
+    pub fn take_real_lists(&mut self, except: &[String]) -> Option<RealLists> {
+        if self.started || !self.buffer.is_empty() || self.done {
+            return None;
+        }
+        let fields = self.layer.schema.fields();
+        let (lists, others): (Vec<usize>, Vec<usize>) = (0..fields.len()).partition(|&i| {
+            self.source.column_type(i).is_some_and(holds_reals) && !except.iter().any(|e| e.eq_ignore_ascii_case(&fields[i].name))
+        });
+        if lists.is_empty() {
+            return None;
+        }
+        let kept: Vec<(usize, String)> = lists.iter().map(|&i| (i, fields[i].name.clone())).collect();
+        let stored = self.source.store_columns(&others, &kept, false, &ParquetOptions::default())?;
+        self.batched = true;
+        Some(RealLists { stored, fields: lists })
     }
 
     /// Reads the remaining features into a layer.
@@ -2481,6 +2551,10 @@ impl FeatureSource for ParquetSource {
         self.stream.store_columns(used, written, whole_structs, options)
     }
 
+    fn column_type(&self, field: usize) -> Option<&arrow_schema::DataType> {
+        self.stream.column(field).map(|c| c.data_type())
+    }
+
     fn stored_bytes(&self) -> usize {
         self.stream.stored_bytes()
     }
@@ -3874,6 +3948,42 @@ impl Drop for ParquetSink {
 }
 
 // Arrow
+
+/// The lists of reals of a GeoParquet layer, kept as the file stores them beside its features: see
+/// [`FeatureReader::take_real_lists`].
+#[cfg(feature = "parquet")]
+#[cfg_attr(docsrs, doc(cfg(feature = "parquet")))]
+#[derive(Debug)]
+pub struct RealLists {
+    stored: StoredColumns,
+    fields: Vec<usize>,
+}
+
+#[cfg(feature = "parquet")]
+impl RealLists {
+    /// The fields read so, by their index in the layer.
+    pub fn fields(&self) -> &[usize] {
+        &self.fields
+    }
+
+    /// The lists of `features`, read by that reader and in its order, though some may have been left
+    /// out. For each run of features read together, an array for each of [`Self::fields`], with a list
+    /// (`List`, `LargeList` or `FixedSizeList`) of `Float32` or `Float64` a feature.
+    ///
+    /// # Errors
+    ///
+    /// If a feature is not one of that reader.
+    pub fn arrays(&self, features: &[Feature]) -> Result<Vec<Vec<arrow_array::ArrayRef>>> {
+        self.stored.split(features).into_iter().map(|run| self.stored.columns(run)).collect()
+    }
+}
+
+/// Whether `t` is a list of reals that [`RealLists::arrays`] gives.
+#[cfg(feature = "parquet")]
+fn holds_reals(t: &arrow_schema::DataType) -> bool {
+    use arrow_schema::DataType::{FixedSizeList, Float32, Float64, LargeList, List};
+    matches!(t, List(f) | LargeList(f) | FixedSizeList(f, _) if matches!(f.data_type(), Float32 | Float64))
+}
 
 /// A layer read as a stream of Arrow record batches (an `arrow_array::RecordBatchReader`), for
 /// Arrow consumers: the C stream interface, IPC streams, Parquet writers.
