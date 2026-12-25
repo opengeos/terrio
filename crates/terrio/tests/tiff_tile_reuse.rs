@@ -4,9 +4,9 @@ use std::path::Path;
 use terrio::raster::{Raster, RasterConfig, RasterData};
 use terrio::{Cancellation, RasterDataset, RasterWriteOptions, Window, WindowOptions};
 
-/// Tiles of 64 pixels, those at the right and the bottom cut by the image.
+/// Tiles of 64 to 256 pixels, those at the right and the bottom cut by the image.
 const W: usize = 300;
-const H: usize = 210;
+const H: usize = 300;
 const BANDS: usize = 3;
 
 /// Samples that compress, differ from pixel to pixel and band to band, and depend on `seed`.
@@ -46,8 +46,9 @@ fn files(dir: &Path) -> Vec<(String, RasterData)> {
     for (compression, kind) in
         [("ZSTD", "u8"), ("ZSTD", "u16"), ("ZSTD", "f32"), ("LERC", "f32"), ("LERC", "u16"), ("DEFLATE", "u16"), ("LZW", "f32")]
     {
-        // Buffers are handed on from tiles of 128 KiB: Float32 ones of 128 pixels in three bands.
-        for (interleave, tile) in [("PIXEL", 64), ("BAND", 64), ("PIXEL", 128)] {
+        // Three bands of Float32 make tiles of 192 KiB at 128 pixels, whose buffers are handed on, and of
+        // 768 KiB at 256 pixels, which the threads place whether they are cached or not.
+        for (interleave, tile) in [("PIXEL", 64), ("BAND", 64), ("PIXEL", 128), ("PIXEL", 256)] {
             for seed in [1, 2] {
                 let path = dir.join(format!("{compression}_{kind}_{interleave}_{tile}_{seed}.tif"));
                 write(&path, compression, kind, interleave, tile, seed);

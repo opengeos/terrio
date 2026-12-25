@@ -5452,7 +5452,9 @@ impl TiffRaster {
         }
         // One tile, which this thread decodes: it writes all of its buffers.
         let _populating = (wanted.len() == 1 && !sparse).then(crate::hugepage_alloc::Populating::new);
-        if !sparse {
+        // Not beside the bytes that some codecs decode into first (LZW's, among those tried): the read would
+        // hold both.
+        if !sparse && matches!(compression, 1 | 7 | 8 | 32946 | 34887 | 50000 | 50001) {
             crate::pixel::with_data!(&mut out, values => crate::hugepage_alloc::populate(values));
         }
         // Chunks decoded by earlier reads are placed from the cache; only the others are fetched
@@ -5705,9 +5707,14 @@ impl TiffRaster {
         }
         // Compressed tiles: each thread copies those it decodes, while they are in its core's cache. One
         // thread that copies them all is one more than there are cores, and leaves the others idle at
-        // the end, while it copies the last ones.
+        // the end, while it copies the last ones. Not small ones to be cached, which the threads would wait
+        // for one another to add: 4 to 8% slower with tiles of 128 or 192 KiB, 8 to 20% faster from 512 KiB on.
         #[cfg(not(target_family = "wasm"))]
-        if tiled && compression != 1 && can_reopen {
+        if tiled
+            && compression != 1
+            && can_reopen
+            && (!keep || cw.saturating_mul(ch).saturating_mul(spp * self.data_type.size_bytes()) >= PLACED_BY_WORKERS)
+        {
             let places =
                 ChunkPlaces { planes: planes.clone(), per_plane, across, chunk: (cw, ch), window: w, spp, lerc: compression == 34887 };
             let cached = keep.then_some((handle, ifd));
@@ -6412,6 +6419,10 @@ struct ChunkPlaces {
     /// Whether they are LERC's.
     lerc: bool,
 }
+
+/// The smallest tiles, decoded, that the threads which decode them place when they are to be cached.
+#[cfg(not(target_family = "wasm"))]
+const PLACED_BY_WORKERS: usize = 512 << 10;
 
 /// The smallest whole image before whose read the memory freed by earlier ones is given back.
 #[cfg(not(target_family = "wasm"))]
