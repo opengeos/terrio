@@ -108,6 +108,14 @@ def test_a_sidecars_metadata_is_over_the_files(tagged):
         assert ds.descriptions == ("aux", "second")
 
 
+def test_the_dataset_items_that_name_a_band_are_that_bands(tagged):
+    with rio.open(tagged, "r+") as ds:
+        ds.update_tags(**{"BAND_1#x": "y", "TERRIO#BAND_1_DESCRIPTION": "first"})
+    with rio.open(tagged) as ds:
+        assert ds.tags(1) == {"x": "y"}
+        assert ds.descriptions == ("first", "second")
+
+
 def test_a_file_opened_to_update_keeps_its_metadata(tagged):
     with rio.open(tagged, "r+") as ds:
         ds.update_tags(MORE="1")

@@ -280,26 +280,6 @@ def _first(v: Any, default: int = 0) -> int:
     return default
 
 
-def _apply_band_metadata(s: Structure, band_metadata: list[dict[str, Any]]) -> None:
-    """Sets the descriptions, items, colors, scales, offsets and units of a structure's bands.
-
-    Args:
-        s: The structure to update.
-        band_metadata: Those of each band, as `terrio.Raster.band_metadata` gives them.
-    """
-    for b, md in enumerate(band_metadata[: s.count]):
-        s.descriptions[b] = md.get("description")
-        s.band_tags[b] = dict(md.get("items") or {})
-        if md.get("color_interp"):
-            s.colorinterp[b] = color_interp_from_name(md["color_interp"])
-        if md.get("scale") is not None:
-            s.scales[b] = float(md["scale"])
-        if md.get("offset") is not None:
-            s.offsets[b] = float(md["offset"])
-        if md.get("unit"):
-            s.units[b] = md["unit"]
-
-
 def default_structure(raster: Any, *, include_band_metadata: bool = True) -> Structure:
     """The structure of a raster terrio read whole: one-row blocks, gray then undefined bands.
 
@@ -327,8 +307,18 @@ def default_structure(raster: Any, *, include_band_metadata: bool = True) -> Str
     if geolocation:
         s.namespaces["GEOLOCATION"] = dict(geolocation)
     # Descriptions and metadata of formats that report them per band (GRIB).
-    if include_band_metadata:
-        _apply_band_metadata(s, getattr(raster, "band_metadata", None) or [])
+    band_metadata = (getattr(raster, "band_metadata", None) or []) if include_band_metadata else []
+    for b, md in enumerate(band_metadata[:n]):
+        s.descriptions[b] = md.get("description")
+        s.band_tags[b] = dict(md.get("items") or {})
+        if md.get("color_interp"):
+            s.colorinterp[b] = color_interp_from_name(md["color_interp"])
+        if md.get("scale") is not None:
+            s.scales[b] = float(md["scale"])
+        if md.get("offset") is not None:
+            s.offsets[b] = float(md["offset"])
+        if md.get("unit"):
+            s.units[b] = md["unit"]
     # The color table of band 1 (a paletted PNG's), as GDAL reports it.
     table = getattr(raster, "color_table", None)
     if table:
@@ -437,8 +427,7 @@ def open_structure(
     # Selected-level masks may live in the external overview file, alongside its images.
     mask_ifds = ifds
     native = getattr(raster, "_base", raster)
-    s = default_structure(raster, include_band_metadata=False)
-    band_metadata = getattr(raster, "band_metadata", None) or []
+    s = default_structure(raster)
     if (level := getattr(raster, "_level", None)) is not None:
         location = native._tiff_overview_ifd(level)
         image = None
@@ -513,9 +502,7 @@ def open_structure(
     layout_path = path if _terrio.gdal_compat() != "3.12" else None
     # Reads ask whether there is one.
     paletted = _read_color_table(s, t, bits, raster.nodata)
-    return s, partial(
-        _describe, s, t, layout_path, bits, dtype, paletted, crs_wkt, band_metadata=band_metadata
-    )
+    return s, partial(_describe, s, t, layout_path, bits, dtype, paletted, crs_wkt)
 
 
 def _read_color_table(
@@ -582,8 +569,6 @@ def _describe(
     dtype: str,
     paletted: bool,
     crs_wkt: str | None,
-    *,
-    band_metadata: list[dict[str, Any]],
 ) -> None:
     """Fills in the layout, colors and metadata of a TIFF's structure.
 
@@ -595,9 +580,7 @@ def _describe(
         dtype: Its data type.
         paletted: Whether band 1 is a palette by its color table.
         crs_wkt: The WKT of its CRS, or None.
-        band_metadata: What the reader gives for each band (`terrio.Raster.band_metadata`).
     """
-    _apply_band_metadata(s, band_metadata)
     n = s.count
     if TILE_WIDTH in t and TILE_LENGTH in t:
         s.block_shape = (_first(t[TILE_LENGTH]), _first(t[TILE_WIDTH]))
