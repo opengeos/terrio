@@ -14,26 +14,31 @@ use crate::raster::Raster;
 use std::path::{Path, PathBuf};
 
 /// Wraps a raster read by wbraster, with what the file really declares.
-pub(crate) fn finish(path: &str, driver: RasterDriver, mut raster: Raster) -> RasterDataset {
+pub(crate) fn finish(path: &str, driver: RasterDriver, mut raster: Raster, declared: Option<bool>) -> RasterDataset {
     let p = Path::new(path);
-    let has_nodata = match driver {
-        // Formats without a nodata value of their own (GDAL may keep one in `.aux.xml`).
-        RasterDriver::PNG | RasterDriver::JPEG | RasterDriver::XYZ | RasterDriver::GPKG => false,
-        RasterDriver::RST => rst_flag(p, &mut raster),
-        // PCRaster marks missing REAL4 cells with NaN, which GDAL reports as the lowest float.
-        RasterDriver::PCRaster => {
-            if let crate::raster::RasterData::F32(v) = &mut raster.data {
-                for x in v.iter_mut().filter(|x| x.is_nan()) {
-                    *x = -f32::MAX;
+    let has_nodata = match declared {
+        Some(declared) => declared,
+        None => match driver {
+            // Formats without a nodata value of their own (GDAL may keep one in `.aux.xml`).
+            RasterDriver::PNG | RasterDriver::JPEG | RasterDriver::XYZ | RasterDriver::GPKG => false,
+            RasterDriver::RST => rst_flag(p, &mut raster),
+            // PCRaster marks missing REAL4 cells with NaN, which GDAL reports as the lowest float.
+            RasterDriver::PCRaster => {
+                if let crate::raster::RasterData::F32(v) = &mut raster.data {
+                    for x in v.iter_mut().filter(|x| x.is_nan()) {
+                        *x = -f32::MAX;
+                    }
+                    raster.nodata = -f32::MAX as f64;
                 }
-                raster.nodata = -f32::MAX as f64;
+                true
             }
-            true
-        }
-        _ => true,
+            _ => true,
+        },
     };
-    // As the pixels hold it: -9999.9 in a header is -9999.900390625 in Float32 cells.
-    raster.nodata = crate::cog::nodata_for_data_type(raster.nodata, raster.data_type).unwrap_or(raster.nodata);
+    if has_nodata {
+        // As the pixels hold it: -9999.9 in a header is -9999.900390625 in Float32 cells.
+        raster.nodata = crate::cog::nodata_for_data_type(raster.nodata, raster.data_type).unwrap_or(raster.nodata);
+    }
     RasterDataset::with_driver(raster, driver, has_nodata)
 }
 

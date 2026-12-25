@@ -1425,4 +1425,30 @@ mod legacy_writer_nodata_tests {
     fn grass_ascii_has_no_null_line_for_an_undeclared_placeholder() {
         assert_eq!(grass(), format!("{GRASS_HEADER}type: float\n-9999 1.5\n"));
     }
+
+    #[test]
+    fn aig_and_grass_ascii_preserve_absent_nodata_on_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let fallback = [("TERRIO_WBRASTER_FALLBACK", "YES")];
+        for (name, driver) in [("hdr.adf", RasterDriver::AIG), ("a.txt", RasterDriver::GRASSASCIIGrid)] {
+            write_nodata(&dir, name, driver, DataType::F32, [-9999.0, 5.0], 0.0, false);
+            let path = dir.path().join(name);
+            let ds = crate::config::with_options(&fallback, || crate::open_raster(path.to_str().unwrap()).unwrap());
+            assert_eq!(ds.nodata(), None, "{}", driver.name());
+            let read = ds.read_window_f64(crate::Window::full(2, 1), &Default::default()).unwrap();
+            assert_eq!(read, [-9999.0, 5.0], "{}", driver.name());
+        }
+    }
+
+    #[test]
+    fn legacy_aaigrid_fallback_preserves_absent_nodata() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plain.txt");
+        std::fs::write(&path, "ncols 2\nnrows 1\nxllcorner 0\nyllcorner 0\ncellsize 1\n-9999 5\n").unwrap();
+        let fallback = [("TERRIO_WBRASTER_FALLBACK", "YES")];
+        let ds = crate::config::with_options(&fallback, || crate::open_raster(path.to_str().unwrap()).unwrap());
+        assert_eq!(ds.nodata(), None);
+        let read = ds.read_window_f64(crate::Window::full(2, 1), &Default::default()).unwrap();
+        assert_eq!(read, [-9999.0, 5.0]);
+    }
 }

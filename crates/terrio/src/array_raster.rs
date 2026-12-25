@@ -149,16 +149,18 @@ mod tests {
                 check(value, dt, kept);
             }
         }
-        // 64-bit: the upper bound is exclusive, 2^64 and 2^63 as `f64`.
+        // 64-bit: 2^64 and 2^63 stand for u64::MAX and i64::MAX; the next f64 up is rejected.
         let (two63, two64) = (9_223_372_036_854_775_808.0, 18_446_744_073_709_551_616.0);
         check(0.0, U64, true);
         check(-1.0, U64, false);
         check(f64::next_down(two64), U64, true);
-        check(two64, U64, false);
+        check(two64, U64, true);
+        check(f64::next_up(two64), U64, false);
         check(-two63, I64, true);
         check(f64::next_down(-two63), I64, false);
         check(f64::next_down(two63), I64, true);
-        check(two63, I64, false);
+        check(two63, I64, true);
+        check(f64::next_up(two63), I64, false);
         for dt in [U8, I8, U16, I16, U32, I32, U64, I64] {
             for value in [1.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
                 check(value, dt, false);

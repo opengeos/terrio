@@ -12,14 +12,14 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use super::esri_ascii_legacy::{parse_f64, parse_usize, read_prj_sidecar, wkt_like, write_prj_sidecar};
 use crate::raster::{CrsInfo, DataType, Raster, RasterConfig, RasterError, RasterResult};
 
-/// Read a GRASS ASCII raster from `path`.
-pub(crate) fn read(path: &str) -> RasterResult<Raster> {
+/// Read a GRASS ASCII raster from `path`, returning whether the header declared a `null:` line.
+pub(crate) fn read_with_nodata(path: &str) -> RasterResult<(Raster, bool)> {
     let file = File::open(path)?;
     let reader = BufReader::with_capacity(128 * 1024, file);
     parse_with_source(reader, path)
 }
 
-fn parse_with_source<R: BufRead>(reader: R, source: &str) -> RasterResult<Raster> {
+fn parse_with_source<R: BufRead>(reader: R, source: &str) -> RasterResult<(Raster, bool)> {
     let mut rows: Option<usize> = None;
     let mut cols: Option<usize> = None;
     let mut north: Option<f64> = None;
@@ -28,6 +28,7 @@ fn parse_with_source<R: BufRead>(reader: R, source: &str) -> RasterResult<Raster
     let mut west: Option<f64> = None;
     let mut cellsize: Option<f64> = None;
     let mut nodata = -9999.0f64;
+    let mut has_nodata = false;
     let mut nodata_token: Option<String> = None;
     let mut data_type = DataType::F64;
 
@@ -54,6 +55,7 @@ fn parse_with_source<R: BufRead>(reader: R, source: &str) -> RasterResult<Raster
                     "west" => west = Some(parse_f64("west", val)?),
                     "cellsize" => cellsize = Some(parse_f64("cellsize", val)?),
                     "null" => {
+                        has_nodata = true;
                         if let Ok(v) = val.parse::<f64>() {
                             nodata = v;
                             nodata_token = None;
@@ -132,7 +134,7 @@ fn parse_with_source<R: BufRead>(reader: R, source: &str) -> RasterResult<Raster
         metadata,
         ..Default::default()
     };
-    Raster::from_data(cfg, data)
+    Ok((Raster::from_data(cfg, data)?, has_nodata))
 }
 
 /// Write a GRASS ASCII raster to `path`, with a `null:` line when `nodata` is given.
@@ -210,7 +212,8 @@ type: float
 
     #[test]
     fn parse_and_roundtrip_grass_ascii() {
-        let r = parse_with_source(BufReader::new(Cursor::new(SAMPLE)), "").unwrap();
+        let (r, has_nodata) = parse_with_source(BufReader::new(Cursor::new(SAMPLE)), "").unwrap();
+        assert!(has_nodata);
         assert_eq!((r.cols, r.rows), (4, 3));
         assert_eq!((r.x_min, r.y_min), (5.0, 10.0));
         assert!((r.cell_size_x - 5.0).abs() < 1e-10);
@@ -220,7 +223,8 @@ type: float
 
         let mut out = Vec::new();
         write_to(&mut out, &r, Some(r.nodata)).unwrap();
-        let r2 = parse_with_source(BufReader::new(Cursor::new(&out)), "").unwrap();
+        let (r2, has_nodata2) = parse_with_source(BufReader::new(Cursor::new(&out)), "").unwrap();
+        assert!(has_nodata2);
         assert_eq!((r2.cols, r2.rows), (r.cols, r.rows));
         assert_eq!(r2.get(0, 2, 3), 12.0);
         assert!(r2.is_nodata(r2.get(0, 1, 1)));

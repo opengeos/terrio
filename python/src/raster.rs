@@ -19,8 +19,8 @@ type BandDomain = (usize, String, Vec<(String, String)>);
 /// The `nodata` of `Raster.from_array`.
 struct NodataArg {
     value: f64,
-    /// The digits of an integer (Python or NumPy) that the float does not equal.
-    integer: Option<String>,
+    /// Exact decimal digits of a Python or NumPy integer, and whether `value` equals it.
+    integer: Option<(String, bool)>,
 }
 
 impl<'a, 'py> FromPyObject<'a, 'py> for NodataArg {
@@ -32,10 +32,24 @@ impl<'a, 'py> FromPyObject<'a, 'py> for NodataArg {
         let int = py.import("operator")?.call_method1("index", (&*obj,)).ok();
         let value = obj.extract::<f64>()?;
         let integer = match int {
-            Some(int) if !int.eq(value)? => Some(int.str()?.to_string()),
-            _ => None,
+            Some(int) => Some((int.str()?.to_string(), int.eq(value)?)),
+            None => None,
         };
         Ok(Self { value, integer })
+    }
+}
+
+fn integer_fits_dtype(digits: &str, dt: DataType) -> bool {
+    match dt {
+        DataType::U8 => digits.parse::<u8>().is_ok(),
+        DataType::I8 => digits.parse::<i8>().is_ok(),
+        DataType::U16 => digits.parse::<u16>().is_ok(),
+        DataType::I16 => digits.parse::<i16>().is_ok(),
+        DataType::U32 => digits.parse::<u32>().is_ok(),
+        DataType::I32 => digits.parse::<i32>().is_ok(),
+        DataType::U64 => digits.parse::<u64>().is_ok(),
+        DataType::I64 => digits.parse::<i64>().is_ok(),
+        DataType::F32 | DataType::F64 => true,
     }
 }
 
@@ -1473,7 +1487,8 @@ impl PyRaster {
         nodata: Option<NodataArg>,
         metadata: Option<&Bound<'_, PyAny>>,
         complex_dtype: Option<&str>,
-        // Private: `terrio.rio` and `terrio.xarray` declare their dataset's nodata as it is.
+        // Private: `terrio.rio` and `terrio.xarray` preserve their dataset's nodata value as given,
+        // without dropping unrepresentable values or rounding float32.
         _keep_nodata: bool,
     ) -> PyResult<Self> {
         let metadata = metadata.map(string_pairs).transpose()?.unwrap_or_default();
@@ -1489,22 +1504,29 @@ impl PyRaster {
             .transpose()?;
         let (data, complex) = raster_array_data(array, target)?;
         let bands = bands * if complex { 2 } else { 1 };
-        let float = matches!(data.data_type(), DataType::F32 | DataType::F64);
+        let dt = data.data_type();
+        let float = matches!(dt, DataType::F32 | DataType::F64);
         let (mut declared, mut kept, mut lost) = (None, None, None);
         match nodata {
-            // An integer that an `f64` changes, on an integer type: core would see another value. The
-            // largest 64-bit integers come back from the cast, so core matches them.
-            Some(NodataArg { integer: Some(digits), value })
-                if !float
-                    && !_keep_nodata
-                    && digits
-                        != if data.data_type() == DataType::U64 { (value as u64).to_string() } else { (value as i64).to_string() } =>
-            {
-                lost = Some(format!(
-                    "nodata value {digits} cannot be held exactly by a 64-bit float, as nodata is stored; the raster has no nodata value"
-                ));
-            }
             Some(NodataArg { value, .. }) if _keep_nodata => kept = Some(value),
+            // Exact integer checks on integer dtypes: reject out-of-range integers (including
+            // `2**64` on `uint64` and `2**63` on `int64`, which are exact in `f64`), and reject
+            // in-range integers that `f64` rounds except `u64::MAX` and `i64::MAX`, which core
+            // matches via the cast back.
+            Some(NodataArg { integer: Some((digits, exact)), value }) if !float => {
+                if !integer_fits_dtype(&digits, dt) {
+                    lost = Some(format!("nodata value {digits} cannot be held by {} pixels; the raster has no nodata value", dt.as_str()));
+                } else if !exact
+                    && !(dt == DataType::U64 && digits == u64::MAX.to_string())
+                    && !(dt == DataType::I64 && digits == i64::MAX.to_string())
+                {
+                    lost = Some(format!(
+                        "nodata value {digits} cannot be held exactly by a 64-bit float, as nodata is stored; the raster has no nodata value"
+                    ));
+                } else {
+                    declared = Some(value);
+                }
+            }
             Some(NodataArg { value, .. }) => declared = Some(value),
             None => {}
         }

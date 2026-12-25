@@ -25,10 +25,16 @@ pub(crate) fn is_aig_dir(path: &Path) -> bool {
     path.is_dir() && path.join("hdr.adf").exists() && path.join("w001001.adf").exists()
 }
 
-/// Read an Esri Binary Grid from its directory, `hdr.adf`, or `w001001.adf`.
-pub(crate) fn read(path: &str) -> RasterResult<Raster> {
+/// Read an Esri Binary Grid from its directory, `hdr.adf`, or `w001001.adf`, returning whether
+/// `hdr.adf` declared a nodata value.
+pub(crate) fn read_with_nodata(path: &str) -> RasterResult<(Raster, bool)> {
     let grid_dir = resolve_grid_dir(path)?;
     read_from_dir(&grid_dir)
+}
+
+#[cfg(test)]
+pub(crate) fn read(path: &str) -> RasterResult<Raster> {
+    read_with_nodata(path).map(|(r, _)| r)
 }
 
 /// Write an Esri Binary Grid into a workspace directory.
@@ -74,9 +80,10 @@ struct HdrAdf {
     cols: usize,
     rows: usize,
     nodata: f64,
+    has_nodata: bool,
 }
 
-fn read_from_dir(dir: &str) -> RasterResult<Raster> {
+fn read_from_dir(dir: &str) -> RasterResult<(Raster, bool)> {
     let hdr_path = format!("{dir}/hdr.adf");
     let hdr = read_hdr_adf(&hdr_path)?;
     let (x_min, y_min, x_max, y_max) = read_dblbnd(dir)?;
@@ -84,7 +91,7 @@ fn read_from_dir(dir: &str) -> RasterResult<Raster> {
     let cell_size_y = (y_max - y_min) / hdr.rows as f64;
     let crs = read_prj_adf(dir);
     let tile_path = format!("{dir}/w001001.adf");
-    let data = read_tile_data(&tile_path, hdr.cols, hdr.rows, hdr.nodata)?;
+    let data = read_tile_data(&tile_path, hdr.cols, hdr.rows, hdr.has_nodata.then_some(hdr.nodata))?;
 
     let cfg = RasterConfig {
         cols: hdr.cols,
@@ -98,7 +105,7 @@ fn read_from_dir(dir: &str) -> RasterResult<Raster> {
         crs,
         ..Default::default()
     };
-    Raster::from_data(cfg, data)
+    Ok((Raster::from_data(cfg, data)?, hdr.has_nodata))
 }
 
 fn read_i32_be(buf: &[u8], offset: usize) -> RasterResult<i32> {
@@ -139,9 +146,9 @@ fn read_hdr_adf(path: &str) -> RasterResult<HdrAdf> {
     if cols_i32 <= 0 || rows_i32 <= 0 {
         return Err(RasterError::InvalidDimensions { cols: cols_i32.max(0) as usize, rows: rows_i32.max(0) as usize });
     }
-    let nodata_present = buf.get(48).copied().unwrap_or(0);
-    let nodata = if nodata_present != 0 { read_f64_be(&buf, 40)? } else { -9999.0 };
-    Ok(HdrAdf { cols: cols_i32 as usize, rows: rows_i32 as usize, nodata })
+    let has_nodata = buf.get(48).copied().unwrap_or(0) != 0;
+    let nodata = if has_nodata { read_f64_be(&buf, 40)? } else { -9999.0 };
+    Ok(HdrAdf { cols: cols_i32 as usize, rows: rows_i32 as usize, nodata, has_nodata })
 }
 
 fn read_dblbnd(dir: &str) -> RasterResult<(f64, f64, f64, f64)> {
@@ -161,7 +168,7 @@ fn read_prj_adf(dir: &str) -> CrsInfo {
     }
 }
 
-fn read_tile_data(path: &str, cols: usize, rows: usize, nodata: f64) -> RasterResult<Vec<f64>> {
+fn read_tile_data(path: &str, cols: usize, rows: usize, nodata: Option<f64>) -> RasterResult<Vec<f64>> {
     let mut file = BufReader::with_capacity(512 * 1024, File::open(path)?);
     let n = cols.checked_mul(rows).ok_or_else(|| RasterError::CorruptData("rows*cols overflow".into()))?;
     let expected_bytes = n.checked_mul(4).ok_or_else(|| RasterError::CorruptData("tile byte size overflow".into()))?;
@@ -196,7 +203,13 @@ fn read_tile_data(path: &str, cols: usize, rows: usize, nodata: f64) -> RasterRe
         file.read_exact(&mut b)?;
         let v = f32::from_be_bytes(b) as f64;
         // Preserve legacy wbraster 0.2.1 (`src/formats/esri_binary.rs`) f32 nodata sentinel mapping.
-        let v = if (v - 1.175_494_e-38_f32 as f64).abs() < 1e-40 { nodata } else { v };
+        let v = if let Some(nd) = nodata
+            && (v - 1.175_494_e-38_f32 as f64).abs() < 1e-40
+        {
+            nd
+        } else {
+            v
+        };
         data.push(v);
     }
     Ok(data)

@@ -62,15 +62,17 @@ pub(crate) fn wkt_like(s: &str) -> bool {
 
 // ─── Legacy Esri ASCII codec ──────────────────────────────────────────────────
 
-/// Read an Esri ASCII grid from `path` with the legacy `f64` parser.
-pub(crate) fn read(path: &str) -> RasterResult<Raster> {
+/// Read an Esri ASCII grid from `path` with the legacy `f64` parser, returning whether the header
+/// declared a nodata value.
+pub(crate) fn read_with_nodata(path: &str) -> RasterResult<(Raster, bool)> {
     let file = File::open(path)?;
     let reader = BufReader::with_capacity(128 * 1024, file);
-    parse(reader, path)
+    parse_with_nodata(reader, path)
 }
 
-/// Parse an Esri ASCII grid from any `BufRead`.
-pub(crate) fn parse<R: BufRead>(reader: R, source: &str) -> RasterResult<Raster> {
+/// Parse an Esri ASCII grid from any `BufRead`, returning whether the header declared a nodata
+/// value.
+pub(crate) fn parse_with_nodata<R: BufRead>(reader: R, source: &str) -> RasterResult<(Raster, bool)> {
     let mut cols: Option<usize> = None;
     let mut rows: Option<usize> = None;
     let mut xll: Option<f64> = None;
@@ -81,6 +83,7 @@ pub(crate) fn parse<R: BufRead>(reader: R, source: &str) -> RasterResult<Raster>
     let mut dx: Option<f64> = None;
     let mut dy: Option<f64> = None;
     let mut nodata: f64 = -9999.0;
+    let mut has_nodata = false;
     let mut data: Vec<f64> = Vec::new();
 
     let mut lines = reader.lines();
@@ -122,7 +125,10 @@ pub(crate) fn parse<R: BufRead>(reader: R, source: &str) -> RasterResult<Raster>
                 "cellsize" => cell_size = Some(parse_f64(&key, &val)?),
                 "dx" => dx = Some(parse_f64(&key, &val)?),
                 "dy" => dy = Some(parse_f64(&key, &val)?),
-                "nodata_value" | "nodata" => nodata = parse_f64(&key, &val)?,
+                "nodata_value" | "nodata" => {
+                    nodata = parse_f64(&key, &val)?;
+                    has_nodata = true;
+                }
                 _ => {}
             }
         }
@@ -189,7 +195,12 @@ pub(crate) fn parse<R: BufRead>(reader: R, source: &str) -> RasterResult<Raster>
         metadata,
         ..Default::default()
     };
-    Raster::from_data(cfg, data)
+    Ok((Raster::from_data(cfg, data)?, has_nodata))
+}
+
+#[cfg(test)]
+pub(crate) fn parse<R: BufRead>(reader: R, source: &str) -> RasterResult<Raster> {
+    parse_with_nodata(reader, source).map(|(r, _)| r)
 }
 
 /// Write an Esri ASCII grid to any `Write`, with a `NODATA_value` line when `nodata` is given.
@@ -234,8 +245,8 @@ fn is_data_line(line: &str) -> bool {
         || (!line.is_empty() && line.split_ascii_whitespace().all(|token| token.parse::<f64>().is_ok()))
 }
 
-/// Whether the header of an Esri ASCII grid has a nodata value. Without one, [`parse`] gives -9999.
-pub(crate) fn declares_nodata(grid: &[u8]) -> bool {
+#[cfg(test)]
+fn declares_nodata(grid: &[u8]) -> bool {
     let header = grid.lines().map_while(Result::ok).take_while(|line| !is_data_line(line));
     header.filter_map(|line| parse_key_value(&line)).any(|(key, _)| matches!(key.as_str(), "nodata_value" | "nodata"))
 }

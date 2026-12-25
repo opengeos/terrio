@@ -50,7 +50,16 @@ def test_unset_nodata_is_not_declared_and_pixels_are_kept(no_warnings):
 
 @pytest.mark.parametrize(
     "dtype, value",
-    [("uint8", -9999), ("uint8", 256), ("uint8", 1.5), ("uint8", np.nan), ("float32", 1e40)],
+    [
+        ("uint8", -9999),
+        ("uint8", 256),
+        ("uint8", 1.5),
+        ("uint8", np.nan),
+        ("uint8", 2**53 + 1),
+        ("uint64", 2**64),
+        ("int64", 2**63),
+        ("float32", 1e40),
+    ],
 )
 def test_unholdable_nodata_is_dropped_with_a_warning(dtype, value):
     message = dropped(np.zeros((2, 2), dtype), value)

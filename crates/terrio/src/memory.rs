@@ -930,8 +930,7 @@ pub(crate) mod codec {
         if RasterDriver::for_extension(name) == Some(RasterDriver::AAIGrid) {
             crate::drivers::declared_header::check_ascii_bytes(&bytes)?;
             // Pass empty source so in-memory buffers never probe host `.prj` sidecars.
-            let raster = crate::drivers::esri_ascii_legacy::parse(Cursor::new(&bytes), "")?;
-            let has_nodata = crate::drivers::esri_ascii_legacy::declares_nodata(&bytes);
+            let (raster, has_nodata) = crate::drivers::esri_ascii_legacy::parse_with_nodata(Cursor::new(&bytes), "")?;
             return Ok(Dataset::Raster(RasterDataset::with_driver(raster, RasterDriver::AAIGrid, has_nodata)));
         }
         let driver = vector_driver(&bytes, name).ok_or_else(|| Error::Unsupported(format!("'{name}': format not recognized")))?;
