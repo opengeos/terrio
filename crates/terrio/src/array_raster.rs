@@ -15,11 +15,13 @@ const PAST_F32_MAX: f64 = 3.402_823_567_797_336_6e38;
 /// Float32), else `None`, with a warning (the policy of [`dataset_from_array`]).
 pub fn declared_nodata(nodata: Option<f64>, dt: DataType) -> Option<f64> {
     let value = nodata?;
-    let held = if dt == DataType::F32 && value.abs() <= PAST_F32_MAX {
+    let held = match dt {
         // `PAST_F32_MAX` itself would round to infinity.
-        Some(f64::from((value as f32).clamp(f32::MIN, f32::MAX)))
-    } else {
-        nodata_for_data_type(value, dt)
+        DataType::F32 if value.abs() <= PAST_F32_MAX => Some(f64::from((value as f32).clamp(f32::MIN, f32::MAX))),
+        // 2^64 and 2^63 stand for the largest integers, which they are cast to: no `f64` is nearer.
+        DataType::U64 if value == u64::MAX as f64 => Some(value),
+        DataType::I64 if value == i64::MAX as f64 => Some(value),
+        _ => nodata_for_data_type(value, dt),
     };
     if held.is_none() {
         crate::warnings::warn(format!("nodata value {value} cannot be held by {} pixels; the raster has no nodata value", dt.as_str()));
@@ -36,7 +38,8 @@ pub fn declared_nodata(nodata: Option<f64>, dt: DataType) -> Option<f64> {
 ///   gives one itself when an array has missing cells, which are `NA` and NaN there.)
 /// - NaN in float data is a pixel value. It is nodata only when `nodata` is NaN.
 /// - A nodata value the data type cannot hold gives a warning (see [`crate::warnings::take`]), and
-///   the raster has no nodata value: integers are not clamped, wrapped or rounded.
+///   the raster has no nodata value: integers are not clamped, wrapped or rounded. The largest
+///   UInt64 and Int64 are given as 2^64 and 2^63, the nearest `f64`, and match only that integer.
 /// - On Float32 the nearest Float32 is declared, since that is what the pixels hold: 0.1 becomes
 ///   0.10000000149011612. A value just past the largest Float32, up to `3.4028235677973366e38` (or
 ///   past the lowest), becomes that Float32. GeoTIFFs written by GDAL 3.13.3 store the same values.
@@ -210,6 +213,19 @@ mod tests {
         assert_eq!(crate::warnings::take().len(), 1);
         assert_eq!(ds.nodata(), None);
         assert_eq!(ds.raster.nodata, -9999.0);
+    }
+
+    #[test]
+    fn the_largest_64_bit_integers_are_nodata_values() {
+        let _ = crate::warnings::take();
+        let unsigned = build(RasterData::U64(vec![u64::MAX, u64::MAX - 1]), GT, Some(u64::MAX as f64));
+        let signed = build(RasterData::I64(vec![i64::MAX, i64::MAX - 1]), GT, Some(i64::MAX as f64));
+        for ds in [unsigned, signed] {
+            let read = ds.read_window_f64(crate::Window::full(2, 1), &Default::default()).unwrap();
+            assert!(read[0].is_nan() && !read[1].is_nan(), "{read:?}");
+        }
+        assert!(crate::warnings::take().is_empty());
+        assert_eq!(declared_nodata(Some(u64::MAX as f64), DataType::I64), None);
     }
 
     #[test]

@@ -1451,7 +1451,8 @@ impl PyRaster {
     ///         nodata only when `nodata` is NaN. A value the dtype cannot hold (for complex
     ///         input, the dtype of its parts) is left out with a `UserWarning`, and the raster
     ///         has no nodata value: integers are not clamped or rounded. So is, for an integer
-    ///         dtype, an integer that a 64-bit float, as nodata is stored, cannot hold exactly.
+    ///         dtype, an integer that a 64-bit float, as nodata is stored, cannot hold exactly
+    ///         (the largest int64 and uint64 work).
     ///         On float32 the nearest float32 is declared: 0.1 becomes 0.10000000149011612.
     ///     metadata: Dataset metadata items: a mapping, or `(key, value)` pairs. GeoTIFFs store
     ///         them in the `GDAL_METADATA` tag.
@@ -1491,8 +1492,14 @@ impl PyRaster {
         let float = matches!(data.data_type(), DataType::F32 | DataType::F64);
         let (mut declared, mut kept, mut lost) = (None, None, None);
         match nodata {
-            // An integer that an `f64` changes, on an integer type: core would see another value.
-            Some(NodataArg { integer: Some(digits), .. }) if !float && !_keep_nodata => {
+            // An integer that an `f64` changes, on an integer type: core would see another value. The
+            // largest 64-bit integers come back from the cast, so core matches them.
+            Some(NodataArg { integer: Some(digits), value })
+                if !float
+                    && !_keep_nodata
+                    && digits
+                        != if data.data_type() == DataType::U64 { (value as u64).to_string() } else { (value as i64).to_string() } =>
+            {
                 lost = Some(format!(
                     "nodata value {digits} cannot be held exactly by a 64-bit float, as nodata is stored; the raster has no nodata value"
                 ));

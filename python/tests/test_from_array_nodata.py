@@ -64,7 +64,7 @@ def test_a_dropped_nodata_masks_nothing():
 
 
 @pytest.mark.parametrize("wrap", [int, "scalar", "array"])
-@pytest.mark.parametrize("dtype, value", [("int64", 2**53 + 1), ("uint64", 2**64 - 1)])
+@pytest.mark.parametrize("dtype, value", [("int64", 2**53 + 1), ("uint64", 2**64 - 2)])
 def test_an_integer_nodata_that_f64_cannot_hold_is_dropped(dtype, value, wrap):
     given = value
     if wrap == "scalar":
@@ -73,6 +73,17 @@ def test_an_integer_nodata_that_f64_cannot_hold_is_dropped(dtype, value, wrap):
         given = np.array(value, dtype)
     # The dtype may hold it, so the message names the float, with the integer's own digits.
     assert dropped(np.zeros((2, 2), dtype), given) == INEXACT.format(value)
+
+
+@pytest.mark.parametrize("dtype", ["int64", "uint64"])
+def test_the_largest_integer_is_a_nodata_value(dtype, tmp_path, no_warnings):
+    top = int(np.iinfo(dtype).max)
+    raster = build(np.array([[top, top - 1], [2, 3]], dtype), top)
+    path = str(tmp_path / "a.tif")
+    terrio.write_raster(raster, path)
+    for r in (raster, terrio.open_raster(path)):
+        masks = r.read_resampled_masks((2, 2))
+        np.testing.assert_array_equal(masks, [[[0, 255], [255, 255]]])
 
 
 @pytest.mark.parametrize("dtype", ["int64", "uint64"])
