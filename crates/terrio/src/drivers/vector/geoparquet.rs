@@ -1578,13 +1578,7 @@ fn json_value(a: &dyn Array, row: usize) -> Value {
                     .collect(),
             )
         }
-        D::Dictionary(..) => match a.as_any_dictionary_opt() {
-            Some(d) => {
-                let key = d.normalized_keys()[row];
-                json_value(d.values().as_ref(), key)
-            }
-            None => Value::Null,
-        },
+        D::Dictionary(k, _) => dict_entry(a, k, row).map_or(Value::Null, |(values, key)| json_value(values, key)),
         _ => Value::Null,
     }
 }
@@ -2679,6 +2673,47 @@ impl Kind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each value of a dictionary column (a pandas `category`) is read from its own key, whatever the
+    /// type of the keys: 60,000 rows take milliseconds, not the minute it took when each
+    /// row read the keys of the whole column.
+    #[test]
+    fn dictionary_values_are_read_from_their_own_key() {
+        use arrow_array::types::ArrowDictionaryKeyType;
+        use arrow_array::{DictionaryArray, ListArray, PrimitiveArray, StringArray};
+        use arrow_buffer::ArrowNativeType;
+        fn check<K: ArrowDictionaryKeyType>(rows: usize) {
+            let key = |row: usize| (row % 11 != 3).then(|| row * 7 % 90);
+            let keys = PrimitiveArray::<K>::from_iter((0..rows).map(|row| key(row).and_then(K::Native::from_usize)));
+            let names: ArrayRef = Arc::new(StringArray::from_iter((0..90).map(|k| (k != 5).then(|| format!("kind {k}")))));
+            let dates: ArrayRef = Arc::new(Date32Array::from_iter_values(0..90));
+            let kinds = DictionaryArray::new(keys.clone(), names);
+            let days = DictionaryArray::new(keys, dates);
+            let lists = ListArray::new(
+                Arc::new(Field::new("item", kinds.data_type().clone(), true)),
+                arrow_buffer::OffsetBuffer::from_lengths((0..rows).map(|_| 1)),
+                Arc::new(kinds.clone()),
+                None,
+            );
+            for row in 0..rows {
+                let name = key(row).filter(|k| *k != 5).map(|k| format!("kind {k}"));
+                assert_eq!(value(&kinds, row, FieldType::Text), name.clone().map_or(FieldValue::Null, FieldValue::Text), "row {row}");
+                let day = key(row).map(|k| format_date(k as i64));
+                assert_eq!(value(&days, row, FieldType::Date), day.map_or(FieldValue::Null, FieldValue::Date), "row {row}");
+                assert_eq!(json_value(&lists, row), json!([name]), "row {row}");
+            }
+        }
+        let start = std::time::Instant::now();
+        check::<Int32Type>(60_000);
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+        check::<Int8Type>(300);
+        check::<Int16Type>(300);
+        check::<Int64Type>(300);
+        check::<UInt8Type>(300);
+        check::<UInt16Type>(300);
+        check::<UInt32Type>(300);
+        check::<UInt64Type>(300);
+    }
 
     /// Each row of a GeoArrow point column decodes to its own point, from that row alone: decoding
     /// row after row of 20000 takes milliseconds (it took minutes when each row decoded the column).
