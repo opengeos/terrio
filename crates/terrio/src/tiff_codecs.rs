@@ -253,11 +253,12 @@ fn read_stored<R: Read>(r: &mut R, stored: &mut Vec<u8>, count: u64, room: usize
     Ok(got as u64)
 }
 
-/// How many of the `count` stored bytes of a Deflate chunk are read at a time: all of them below twice the
-/// file reader's buffer, else equal parts of one to two times it. A smaller part would be read through that
-/// buffer, which takes more from the file than the chunk's bytes.
+/// How many of the `count` stored bytes of a Deflate chunk are read at a time: all of them below four times
+/// the file reader's buffer, else equal parts of two to four times it. What a part lacks once that buffer is
+/// used up must be as large as the buffer: less is read through it, which takes more from the file than the
+/// chunk's bytes.
 fn stored_piece(count: u64) -> u64 {
-    count.div_ceil((count / crate::geotiff::LOCAL_READ_BUFFER_BYTES as u64).max(1))
+    count.div_ceil((count / (2 * crate::geotiff::LOCAL_READ_BUFFER_BYTES as u64)).max(1))
 }
 
 /// The error of chunk `idx` whose file ends before its `count` stored bytes do.
@@ -2101,29 +2102,29 @@ mod tests {
     /// stream or a file cut in any piece, and what follows the stream or the pixels left.
     #[test]
     fn deflate_chunks_are_inflated_piece_by_piece() {
-        let piece = crate::geotiff::LOCAL_READ_BUFFER_BYTES;
+        let piece = 2 * crate::geotiff::LOCAL_READ_BUFFER_BYTES;
         for (count, part) in
             [(0, 0), (1, 1), (piece, piece), (2 * piece - 1, 2 * piece - 1), (2 * piece, piece), (3 * piece - 1, (3 * piece).div_ceil(2))]
         {
             assert_eq!(stored_piece(count as u64), part as u64, "{count}");
         }
         let c = ChunkCodec { codec: Codec::Deflate, sample: Sample::U8, spp: 1, predictor: 1, big_endian: false, ..packed(8, 1) };
-        // Barely compressible: some 210 kB of 262 kB.
+        // Barely compressible: some 430 kB of 524 kB.
         let mut seed = 1u32;
         let mut pixels: Vec<u8> = Vec::new();
-        for _ in 0..512 * 512 {
+        for _ in 0..512 * 1024 {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             pixels.push((seed >> 24) as u8 % 90);
         }
         let good = zlib(&pixels);
         assert!(good.len() > 3 * piece, "{} bytes", good.len());
         let same = |res: TiffResult<DecodingResult>| matches!(res, Ok(DecodingResult::U8(v)) if v == pixels);
-        assert!(same(inflate(&c, &good, 512, 512)));
+        assert!(same(inflate(&c, &good, 512, 1024)));
         // The end of the stream, of its trailer and of the pixels on either side of the end of a piece.
         for extra in (0..12).chain([piece - 3, piece, piece + 5]) {
             let mut longer = good.clone();
             longer.resize(good.len() + extra, 7);
-            assert!(same(inflate(&c, &longer, 512, 512)), "{extra} bytes after the stream");
+            assert!(same(inflate(&c, &longer, 512, 1024)), "{extra} bytes after the stream");
         }
         // As the stream given whole.
         let whole = |stored: &[u8]| {
@@ -2141,11 +2142,11 @@ mod tests {
         for n in (2 * piece - 9..2 * piece + 9).chain(2 * part - 9..2 * part + 9).chain([piece]).chain(good.len() - 20..good.len()) {
             let given = whole(&good[..n]);
             assert!(given.is_none() || n > good.len() - 10, "{n} bytes give every pixel");
-            match inflate(&c, &good[..n], 512, 512) {
+            match inflate(&c, &good[..n], 512, 1024) {
                 Ok(DecodingResult::U8(v)) => assert!(given.is_some_and(|given| given == v), "a stream of {n} bytes"),
                 res => assert!(res.is_err() && given.is_none(), "a stream of {n} bytes"),
             }
-            let cut = c.deflate(&mut &good[..n], 3, good.len() as u64, (512, 512), (512, 512));
+            let cut = c.deflate(&mut &good[..n], 3, good.len() as u64, (512, 1024), (512, 1024));
             assert!(cut.unwrap_err().to_string().contains(&format!("TIFF chunk 3: {n} bytes, {} expected", good.len())));
         }
         // Fewer rows than the stream holds, then the file cut after them.
@@ -2154,7 +2155,7 @@ mod tests {
         assert!(c.deflate(&mut &good[..good.len() - 1], 0, good.len() as u64, (512, 100), (512, 100)).is_err());
         let mut bad_sum = good.clone();
         *bad_sum.last_mut().unwrap() ^= 1;
-        assert!(inflate(&c, &bad_sum, 512, 512).is_err());
+        assert!(inflate(&c, &bad_sum, 512, 1024).is_err());
         // Stored blocks and streams of an exact number of pieces.
         for len in [piece - 11, piece - 10, 2 * piece - 16, 2 * piece - 11] {
             let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::none());
