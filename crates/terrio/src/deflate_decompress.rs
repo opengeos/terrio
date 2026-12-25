@@ -506,6 +506,7 @@ impl Inflater {
                     self.have += 1;
                 }
                 if self.have < self.precodes {
+                    // 19 lengths take 57 bits, one more than there may be after a refill.
                     return Ok(*at < input.len());
                 }
                 build(&mut self.precode, &self.lens[..19], &PRECODE_SYMBOLS, PRECODE_BITS).ok_or(Error::Data)?;

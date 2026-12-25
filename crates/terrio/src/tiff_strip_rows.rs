@@ -485,7 +485,8 @@ impl Inflate {
             if made > 0 {
                 return Ok(true);
             }
-            // Ended, or no progress with the bytes held: the stream ends here.
+            // Ended, or no progress with the bytes held: the stream ends here, too early if rows are
+            // missing, which the caller reports.
             if self.z.is_done() || used == 0 {
                 return Ok(false);
             }

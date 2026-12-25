@@ -892,8 +892,8 @@ fn inflate_into(stream: &[u8], out: &mut [u8], gzip: bool, what: &str) -> Result
         bad(format!("{what}: {why}"))
     })?;
     if !z.is_done() {
-        // With room left in the output, the stream was cut short; with the output full, it goes on,
-        // or, all of it read, was cut short.
+        // With room left in the output, the stream was cut short. With the output full, it goes on, or was
+        // cut short too if all of it was read.
         let more = format!("{what} decompressing to more than {} bytes", out.len());
         return Err(bad(if written < out.len() {
             format!("{what}: a truncated stream")

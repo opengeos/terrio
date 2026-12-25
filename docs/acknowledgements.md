@@ -176,7 +176,7 @@ with GDAL 3.13.3. At every level, the searches over a GeoTIFF or COG chunk's row
 position one row back.
 
 Deflate chunks of GeoTIFF files and Zarr arrays are decompressed with a Rust port of libdeflate
-1.27's decompressor (`crates/terrio/src/deflate_decompress.rs`, copyright 2016 Eric Biggers and 2024
+1.27's decompressor (`crates/terrio/src/deflate_decompress.rs`, copyright 2016 Eric Biggers and 2026
 Google LLC, MIT): its decode tables, with entries of two symbols, and its main loop. Reading a stream
 in parts is Terrio's addition.
 
