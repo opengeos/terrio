@@ -26,7 +26,9 @@ pub struct HugePageAllocator;
 #[cfg(target_os = "linux")]
 const MIN_SIZE: usize = 4 << 20;
 
-/// Advises the whole pages of `size` bytes from `p` to use huge pages.
+/// Advises the pages that hold the `size` bytes from `p` to use huge pages, the first and the last
+/// too, though the block may not fill them. Without these, the kernel splits the block's mapping, and
+/// the C library, which enlarges a large block by moving its mapping, has to copy it instead.
 #[cfg(target_os = "linux")]
 fn advise(p: *mut u8, size: usize) {
     if p.is_null() || size < MIN_SIZE {
@@ -37,13 +39,11 @@ fn advise(p: *mut u8, size: usize) {
         n if n > 0 && (n as usize).is_power_of_two() => n as usize,
         _ => return,
     };
-    let start = (p as usize).next_multiple_of(page);
-    let end = (p as usize + size) & !(page - 1);
-    if end <= start {
-        return;
-    }
-    // SAFETY: the range is whole pages of a live allocation; the advice changes how the kernel
-    // backs them, not their contents. An error (no THP support) leaves them as they were.
+    let start = p as usize & !(page - 1);
+    let end = (p as usize + size).next_multiple_of(page);
+    // SAFETY: each page of the range holds bytes of a live allocation, so it is mapped; the advice
+    // changes how the kernel backs the pages, not their contents, those of a neighbouring block
+    // included. An error (no THP support) leaves them as they were.
     unsafe { libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_HUGEPAGE) };
 }
 
@@ -145,18 +145,20 @@ unsafe impl GlobalAlloc for HugePageAllocator {
 mod tests {
     use super::*;
 
-    /// The `VmFlags` of the mapping of `/proc/self/smaps` that holds `addr`.
-    fn vm_flags(addr: usize) -> Option<String> {
+    /// The mapping of `/proc/self/smaps` that holds `addr`, and its `VmFlags`.
+    fn mapping(addr: usize) -> Option<(std::ops::Range<usize>, String)> {
         let smaps = std::fs::read_to_string("/proc/self/smaps").ok()?;
-        let mut inside = false;
+        let mut inside = None;
         for line in smaps.lines() {
             let range = line.split_once(' ').and_then(|(r, _)| r.split_once('-'));
             if let Some((a, b)) = range
                 && let (Ok(a), Ok(b)) = (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16))
             {
-                inside = (a..b).contains(&addr);
-            } else if inside && let Some(flags) = line.strip_prefix("VmFlags:") {
-                return Some(flags.to_owned());
+                inside = Some(a..b).filter(|r| r.contains(&addr));
+            } else if let Some(flags) = line.strip_prefix("VmFlags:")
+                && let Some(range) = inside.take()
+            {
+                return Some((range, flags.to_owned()));
             }
         }
         None
@@ -171,13 +173,39 @@ mod tests {
         // SAFETY: a nonzero size, released below with the same layout.
         let p = unsafe { HugePageAllocator.alloc(layout) };
         assert!(!p.is_null());
-        // The middle of the block: its first bytes can share a page with the allocator's header,
-        // which is not advised.
-        let flags = vm_flags(p as usize + layout.size() / 2);
+        let found = mapping(p as usize + layout.size() / 2);
         // SAFETY: allocated above with this layout.
         unsafe { HugePageAllocator.dealloc(p, layout) };
-        let flags = flags.expect("the block's mapping in /proc/self/smaps");
+        let (_, flags) = found.expect("the block's mapping in /proc/self/smaps");
         assert!(flags.split_whitespace().any(|f| f == "hg"), "VmFlags:{flags}");
+    }
+
+    /// A large block is in one mapping, which the C library moves when the block grows: it would copy
+    /// a block in several. A vector that a reader enlarges a page at a time was copied for each page.
+    #[cfg(target_env = "gnu")]
+    #[test]
+    fn a_large_block_stays_in_one_mapping_as_it_grows() {
+        // Over 32 MiB, glibc maps each block on its own.
+        let mut layout = Layout::from_size_align(40 << 20, 4).unwrap();
+        // SAFETY: a nonzero size, released below with its last layout.
+        let mut p = unsafe { HugePageAllocator.alloc(layout) };
+        assert!(!p.is_null());
+        let mut split = Vec::new();
+        for grown in [0, 1 << 20, (1 << 20) + 4, 32 << 20] {
+            let size = layout.size() + grown;
+            // SAFETY: allocated with `layout`; the new size is not zero.
+            p = unsafe { HugePageAllocator.realloc(p, layout, size) };
+            assert!(!p.is_null());
+            layout = Layout::from_size_align(size, 4).unwrap();
+            // One look at the mappings: those of other tests may join this one between two.
+            let found = mapping(p as usize);
+            if !found.as_ref().is_some_and(|(range, _)| range.contains(&(p as usize + size - 1))) {
+                split.push((size, found));
+            }
+        }
+        // SAFETY: allocated above, last with this layout.
+        unsafe { HugePageAllocator.dealloc(p, layout) };
+        assert!(split.is_empty(), "blocks in several mappings: {split:x?}");
     }
 
     /// The pages of a buffer are there before it is written, and what it holds is kept.
