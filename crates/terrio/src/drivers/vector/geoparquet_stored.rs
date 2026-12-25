@@ -165,6 +165,9 @@ impl StoredColumns {
 
     /// Adds rows, the first of them that of the feature `fid`, the others of those that follow.
     pub(crate) fn push_rows(&self, fid: u64, rows: usize, columns: Vec<ArrayRef>) {
+        if rows == 0 {
+            return;
+        }
         let bytes = columns.iter().map(|c| c.to_data().get_slice_memory_size().unwrap_or(0)).sum();
         let mut q = self.queue();
         q.bytes = q.bytes.saturating_add(bytes);
@@ -187,8 +190,8 @@ impl StoredColumns {
         if self.any_order {
             return vec![features];
         }
-        let ends: Vec<u64> = self.queue().rows.iter().filter_map(|r| r.fids.last().copied()).collect();
-        let batch = |f: &Feature| ends.partition_point(|&end| end < f.fid);
+        let q = self.queue();
+        let batch = |f: &Feature| q.rows.partition_point(|r| r.fids.last().is_some_and(|&end| end < f.fid));
         features.chunk_by(|a, b| batch(a) == batch(b)).collect()
     }
 
@@ -631,6 +634,34 @@ mod tests {
         assert!(!write(vec![("a", numbers.clone()), ("geometry", geometry.clone())], WriteMode::Append));
         assert!(!std::path::Path::new(&out).exists());
         assert!(write(vec![("a", numbers), ("geometry", geometry)], WriteMode::Create));
+    }
+
+    /// Empty batches are still checked against `schema`, and matching empty batches write a valid
+    /// 0-row GeoParquet file preserving the attribute column types.
+    #[test]
+    fn empty_batches_validate_schema_before_writing() {
+        use crate::arrow::write_geoparquet;
+        use crate::ops::vector_filter::WriteMode;
+        let dir = tempfile::tempdir().unwrap();
+        let expected = Arc::new(arrow_schema::Schema::new(vec![
+            Field::new("a", DataType::Float32, true),
+            Field::new("geometry", DataType::Binary, true),
+        ]));
+        let wrong = Arc::new(arrow_schema::Schema::new(vec![
+            Field::new("b", DataType::Utf8, true),
+            Field::new("geometry", DataType::Binary, true),
+        ]));
+        let bad_out = dir.path().join("bad.parquet").to_str().unwrap().to_string();
+        let empty_wrong = RecordBatch::new_empty(wrong);
+        assert!(write_geoparquet(&expected, &[empty_wrong], &bad_out, None, &Default::default(), WriteMode::Create).is_err());
+        assert!(!std::path::Path::new(&bad_out).exists());
+
+        let ok_out = dir.path().join("ok.parquet").to_str().unwrap().to_string();
+        let empty_ok = RecordBatch::new_empty(expected.clone());
+        assert!(write_geoparquet(&expected, &[empty_ok], &ok_out, None, &Default::default(), WriteMode::Create).unwrap());
+        let written = read(&ok_out);
+        assert_eq!(written.num_rows(), 0);
+        assert_eq!(written.schema().field_with_name("a").unwrap().data_type(), &DataType::Float32);
     }
 
     /// A struct named as a column terrio writes is written as its members: a file with two columns of

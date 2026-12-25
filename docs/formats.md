@@ -2263,7 +2263,10 @@ Rust read and write Arrow IPC streams.
 
 `terrio::arrow::write_geoparquet`, and Python's `write_vector` of Arrow data or a GeoDataFrame, write
 record batches as GeoParquet with the column types they have, some of which a layer's fields do not
-hold (lists, Float32, dictionaries...).
+hold (lists, Float32, dictionaries...). When a column cannot be written as-is (such as `date64`, a
+type Parquet does not store, or an empty, repeated, or reserved column name) or the write mode cannot
+replace the output directly, `terrio::arrow::write_geoparquet` returns `Ok(false)` without writing a
+file so callers can fall back to writing a `Layer`.
 
 ## Point clouds
 

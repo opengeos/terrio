@@ -1329,6 +1329,10 @@ pub fn write_geoparquet(
     decoder.layer.schema = crate::vector::Schema::new();
     let rows = options.parquet.row_group_size.max(1);
     for batch in batches {
+        if batch.num_rows() == 0 {
+            decoder.push_batch(batch)?;
+            continue;
+        }
         for start in (0..batch.num_rows()).step_by(rows) {
             let part = batch.slice(start, rows.min(batch.num_rows() - start));
             let first = decoder.fid;

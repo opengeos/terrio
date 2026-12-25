@@ -127,3 +127,15 @@ def test_other_formats_hold_the_types_of_a_layer(tmp_path):
     terrio.write_vector(table().select(["id", "single", "embedding", "geometry"]), path)
     fields = terrio.open_vector(path).layers[0].fields
     assert fields == {"id": "Integer", "single": "Float", "embedding": "Json"}
+
+
+def test_geoparquet_frame_arrow_fallback_emits_warning(tmp_path):
+    path = str(tmp_path / "out.parquet")
+    mixed = gpd.GeoDataFrame(
+        {"a": [1, "b", None]},
+        geometry=POINTS[:3],
+        crs="EPSG:4326",
+    )
+    with pytest.warns(UserWarning, match="could not be exported via Arrow"):
+        terrio.write_vector(mixed, path)
+    assert pq.read_table(path).num_rows == 3
