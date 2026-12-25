@@ -325,6 +325,23 @@ class GeoTiffWriter:
     ) -> None: ...
     def close(self) -> None: ...
     def _discard(self) -> None: ...
+    def _replace_header(
+        self,
+        transform: Sequence[float],
+        crs: str | None = None,
+        nodata: float | None = None,
+        metadata: Mapping[str, Any] | Sequence[tuple[Any, Any]] | None = None,
+        *,
+        compress: str | None = None,
+        options: Mapping[str, str] | None = None,
+        band_metadata: Sequence[Mapping[str, Any]] | None = None,
+        colormap: Sequence[tuple[int, int, int, int]] | None = None,
+        gcps: Sequence[tuple[float, float, float, float, float]] | None = None,
+        rpc: Sequence[float] | None = None,
+        mask: bool = False,
+    ) -> None: ...
+    def _write_late_mask(self, mask: NDArray[Any]) -> None: ...
+    def _finish_incomplete(self) -> None: ...
 
 @final
 class CogWriter:
@@ -530,6 +547,14 @@ class Raster:
         metadata: Mapping[str, Any] | Sequence[tuple[Any, Any]] | None = None,
         *,
         complex_dtype: str | None = None,
+    ) -> Raster: ...
+    @staticmethod
+    def _from_pixels_of(
+        path: str,
+        transform: Sequence[float],
+        crs: str | None,
+        nodata: float | None,
+        metadata: Mapping[str, Any] | Sequence[tuple[Any, Any]] | None,
     ) -> Raster: ...
     def write(
         self,

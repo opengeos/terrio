@@ -97,6 +97,14 @@ It needs only NumPy and [affine](https://github.com/rasterio/affine) (installed 
   that ends, and it holds only the blocks written: blocks never written are nodata (or 0)
   without that value being written to the file when it is created, or read back from it when
   the GeoTIFF is written in rows.
+  Such a GeoTIFF opened in mode `w` does not wait for that: when its windows come from the top
+  down, overlapping or not, each row of blocks is compressed and written once it is complete and a
+  window starts below it, to a file beside the output (`<output>.tmp-<id>`) that takes the
+  output's place when the dataset is closed. Tags, a mask, a color table or overviews can still be
+  set after the pixels. Windows in another order, such as whole bands one after the other or a
+  return to rows already written, use the temporary file as above, and so do `w+` and `r+`, COGs,
+  remote outputs, complex samples, `SPARSE_OK` and `NBITS`. A process killed before the dataset
+  is closed leaves the `.tmp-<id>` file behind.
   `shutil.copy` writes such a GeoTIFF, and a
   COG, from its source as it writes them, a row of a COG's tiles at a time, the COG's overviews
   computed as the rows come, without an unbounded source array or temporary pixel staging file.
