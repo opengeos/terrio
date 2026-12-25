@@ -223,6 +223,19 @@ fn geo_interface<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
 /// geometries or Features, or `(xmin, ymin, xmax, ymax)` bounds.
 pub(crate) fn layer_from_object(obj: &Bound<'_, PyAny>, name: Option<&str>, crs: Option<&str>) -> PyResult<Layer> {
     let py = obj.py();
+    // A GeoDataFrame knows its CRS.
+    let crs = match crs {
+        Some(c) => Some(c.to_string()),
+        None => match obj.getattr("crs") {
+            Ok(c) if !c.is_none() => c.call_method0("to_wkt").ok().and_then(|w| w.extract::<String>().ok()),
+            _ => None,
+        },
+    };
+    // Through Arrow, a GeoDataFrame keeps its dates, arrays and bytes, which JSON has not.
+    let table = py.import("terrio._frames")?.call_method1("arrow_table", (obj,))?;
+    if !table.is_none() {
+        return crate::arrow::layer_from_object(&table, name, Some(crs.as_deref().unwrap_or("EPSG:4326")));
+    }
     let given = obj.extract::<String>().ok();
     let text: String = if let Some(s) = given.clone() {
         s
@@ -243,14 +256,6 @@ pub(crate) fn layer_from_object(obj: &Bound<'_, PyAny>, name: Option<&str>, crs:
             value = PyList::new(py, items)?.into_any();
         }
         py.import("json")?.call_method1("dumps", (value,))?.extract()?
-    };
-    // A GeoDataFrame knows its CRS.
-    let crs = match crs {
-        Some(c) => Some(c.to_string()),
-        None => match obj.getattr("crs") {
-            Ok(c) if !c.is_none() => c.call_method0("to_wkt").ok().and_then(|w| w.extract::<String>().ok()),
-            _ => None,
-        },
     };
     // Bounds put in order are reported as warnings.
     let _ = terrio::warnings::take();
@@ -306,8 +311,8 @@ pub(crate) fn layers_from_object(obj: &Bound<'_, PyAny>, name: Option<&str>, crs
             return items.iter().map(|i| Ok(i.cast::<PyLayer>()?.borrow().resolved().into_owned())).collect();
         }
     }
-    // Arrow data (a pyarrow Table, a Polars data frame...); GeoDataFrames keep going through
-    // their geo interface.
+    // Arrow data (a pyarrow Table, a Polars data frame...); `layer_from_object` makes that of a
+    // GeoDataFrame.
     if !obj.hasattr("__geo_interface__")? && crate::arrow::is_arrow(obj)? {
         return Ok(vec![crate::arrow::layer_from_object(obj, name, crs)?]);
     }

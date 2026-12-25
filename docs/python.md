@@ -351,6 +351,12 @@ PROJJSON. On import, the geometry column is found by its GeoArrow metadata (WKB,
 GDAL's `ogc.wkb`, GeoParquet `geo` metadata (as `pyarrow.parquet` keeps it), or a binary column
 named `geometry` or `wkb_geometry`; struct columns are flattened and lists become JSON, as in GDAL.
 
+A GeoDataFrame given to `write_vector`, or to another function that takes vector data, goes through
+Arrow too, with GeoPandas 1.0 or later and pyarrow. Its index becomes a column when GeoPandas'
+`to_file` writes it: when it has a name or does not hold integers. A frame with a column of dicts or
+of mixed types goes through its `__geo_interface__`; several geometry columns, and columns of times,
+durations or periods, are refused.
+
 `scripts/compare_arrow_with_gdal.py` checks both directions on real files against GDAL's Arrow
 streams (`ogr.Layer.GetArrowStreamAsPyArrow`, `ogr.Layer.WriteArrow`), pyarrow and GeoPandas:
 geometries are WKB-identical and attribute values equal.
