@@ -415,8 +415,8 @@ def open_structure(
     """The structure of a TIFF, from its tags, which are read here, to be completed later.
 
     What a read of pixels does not need is left to the function returned: the layout, colors and
-    metadata take longer to work out than the file takes to open. It reads no file, and keeps none
-    open.
+    metadata take longer to work out than the file takes to open. That function reads no file, and
+    keeps none open.
 
     Args:
         path: The path or URL.

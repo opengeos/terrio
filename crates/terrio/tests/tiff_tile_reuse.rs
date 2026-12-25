@@ -9,6 +9,11 @@ const W: usize = 300;
 const H: usize = 300;
 const BANDS: usize = 3;
 
+/// Whether this build writes and reads tiles of a compression.
+fn built(compression: &str) -> bool {
+    compression != "LERC" || cfg!(feature = "lerc")
+}
+
 /// Samples that compress, differ from pixel to pixel and band to band, and depend on `seed`.
 fn sample(i: usize, seed: usize) -> usize {
     let (band, row, col) = (i / (W * H), i / W % H, i % W);
@@ -45,6 +50,8 @@ fn files(dir: &Path) -> Vec<(String, RasterData)> {
     let mut out = Vec::new();
     for (compression, kind) in
         [("ZSTD", "u8"), ("ZSTD", "u16"), ("ZSTD", "f32"), ("LERC", "f32"), ("LERC", "u16"), ("DEFLATE", "u16"), ("LZW", "f32")]
+            .into_iter()
+            .filter(|(compression, _)| built(compression))
     {
         // Three bands of Float32 make tiles of 192 KiB at 128 pixels, whose buffers are handed on, and of
         // 768 KiB at 256 pixels, which the threads place whether they are cached or not.
@@ -155,7 +162,8 @@ fn files_read_at_once_hold_their_own_samples() {
 #[test]
 fn a_damaged_tile_fails_its_read_only() {
     let dir = tempfile::tempdir().unwrap();
-    for (compression, kind) in [("ZSTD", "u16"), ("LERC", "f32"), ("DEFLATE", "u16"), ("JPEG", "u8")] {
+    for (compression, kind) in [("ZSTD", "u16"), ("LERC", "f32"), ("DEFLATE", "u16"), ("JPEG", "u8")].into_iter().filter(|(c, _)| built(c))
+    {
         let good = dir.path().join(format!("{compression}.tif"));
         write(&good, compression, kind, "PIXEL", if kind == "f32" { 128 } else { 64 }, 3);
         let whole = read(good.to_str().unwrap(), WINDOWS[0], &[1, 2, 3]);
@@ -184,7 +192,13 @@ fn a_cancelled_read_leaves_the_next_one_whole() {
     let path = dir.path().join("a.tif");
     write(&path, "ZSTD", "f32", "PIXEL", 128, 4);
     let (path, whole) = (path.to_str().unwrap(), samples("f32", 4));
-    let mut cancelled = 0;
+    let before = terrio::CancelToken::new();
+    before.cancel();
+    let cancel = Cancellation::from_token(before);
+    let read_cancelled =
+        terrio::open_raster_lazy(path).unwrap().read_window_with_cancel(WINDOWS[0], &WindowOptions::default(), Some(&cancel));
+    assert!(matches!(read_cancelled, Err(terrio::Error::Cancelled)));
+    // At any moment of the read: how many end before it depends on the machine.
     for micros in (0..60).map(|i| i * 50) {
         let token = terrio::CancelToken::new();
         let cancel = Cancellation::from_token(token.clone());
@@ -197,10 +211,9 @@ fn a_cancelled_read_leaves_the_next_one_whole() {
         });
         match read_cancelled {
             Ok(ds) => assert!(same(&ds.raster.data, &whole)),
-            Err(terrio::Error::Cancelled) => cancelled += 1,
+            Err(terrio::Error::Cancelled) => {}
             Err(e) => panic!("{e}"),
         }
         assert!(same(&read(path, WINDOWS[0], &[1, 2, 3]), &whole), "after a read cancelled at {micros} µs");
     }
-    assert!(cancelled > 0, "no read was cancelled");
 }

@@ -802,6 +802,27 @@ pub(crate) fn write(
 mod tests {
     use super::*;
 
+    /// The files that [`open_lazy`] does not offer to the drivers of other formats: TIFFs by their first
+    /// bytes, whatever their names.
+    #[test]
+    fn a_tiff_is_told_by_its_first_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let shows = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            shows_tiff(path.to_str().unwrap())
+        };
+        for (name, head) in [("a.tif", b"II*\0"), ("b.img", b"MM\0*"), ("c.jp2", b"II+\0"), ("d.png", b"MM\0+")] {
+            assert!(shows(name, head), "{name}");
+            assert!(shows(name, &[&head[..], &[0; 60]].concat()), "{name}");
+            assert!(open_lazy(dir.path().join(name).to_str().unwrap()).is_none(), "{name}");
+        }
+        for head in [&b"\x89PNG\r\n\x1a\n"[..], b"\xff\xd8\xff\xe0", b"\0\0\0\x0cjP  \r\n\x87\n", b"EHFA_HEADER_TAG\0", b"II*", b""] {
+            assert!(!shows("e.tif", head), "{head:?}");
+        }
+        assert!(!shows_tiff(dir.path().join("missing.tif").to_str().unwrap()));
+    }
+
     /// [`takes_lone_file`] says of a lone file, from its first bytes, what `read_own` does with the
     /// whole of it: it claims exactly the files the predicate takes (reading them, or failing to
     /// read them as that format), under the names a remote file's whole read judges by content.

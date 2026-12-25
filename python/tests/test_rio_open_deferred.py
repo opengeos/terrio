@@ -1,5 +1,7 @@
 """A TIFF's layout, colors and metadata are worked out at their first use, not to read pixels."""
 
+import os
+import signal
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -7,6 +9,7 @@ import pytest
 
 from terrio import rio
 from terrio.rio import _tiff
+from terrio.rio import io as rio_io
 
 
 @pytest.fixture
@@ -68,6 +71,21 @@ def test_threads_that_ask_first_together_get_all_of_it(tagged):
         with rio.open(tagged) as ds, ThreadPoolExecutor(4) as pool:
             for got in pool.map(lambda _, ds=ds: _described(ds), range(4)):
                 assert got == expected
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+@pytest.mark.filterwarnings("ignore:.*fork:DeprecationWarning")
+def test_a_process_forked_while_a_thread_describes_a_file_describes_its_own(tagged):
+    with rio.open(tagged) as ds, rio_io._DESCRIBING:
+        child = os.fork()
+        if child == 0:
+            status = 1
+            try:
+                signal.alarm(20)
+                status = 0 if ds.tags()["SOURCE"] == "a & b" else 2
+            finally:
+                os._exit(status)
+    assert os.waitpid(child, 0)[1] == 0
 
 
 def test_the_gdal_release_reproduced_is_the_one_at_opening(tagged):

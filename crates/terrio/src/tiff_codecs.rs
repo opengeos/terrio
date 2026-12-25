@@ -223,22 +223,36 @@ fn spare_bytes(size: usize) -> Option<Vec<u8>> {
     }
 }
 
+/// How many of a chunk's stored bytes are asked for first, when there are twice as many or more.
+const FIRST_BYTES: usize = 4 << 20;
+
 /// Reads the next `count` bytes of `r` into the empty `stored`, or those there are, and gives their number.
 /// They are asked for at once: `Read::read_to_end` starts with a few, which the file's reader takes through
 /// its buffer, with more of the file than asked for.
 ///
-/// The buffer takes `room` bytes at first, and grows past them as bytes arrive: a corrupt byte count
-/// allocates no more than about that, or what the file holds. Its size is a power of two, which the memory of
-/// an earlier chunk's fits: buffers of the exact sizes left the allocator 5 MB of holes.
+/// The buffer has the capacity for `room` bytes at first, and grows past them as bytes arrive: a corrupt byte
+/// count allocates no more than about that, or what the file holds. Nor is more than about twice what the file
+/// gives written to: many bytes are asked for [`FIRST_BYTES`] at first, then as many again as came. Its size is
+/// a power of two, which the memory of an earlier chunk's fits: buffers of the exact sizes left the allocator
+/// 5 MB of holes.
 fn read_stored<R: Read>(r: &mut R, stored: &mut Vec<u8>, count: u64, room: usize) -> TiffResult<u64> {
     let count = usize::try_from(count).map_err(|_| TiffError::LimitsExceeded)?;
     let (mut got, mut size) = (0, count.min(room.max(1)));
+    let mut capacity = size;
+    // Not a few bytes less than all, which would then be read through the file's buffer.
+    if size >= 2 * FIRST_BYTES {
+        size = FIRST_BYTES;
+    }
     while got < count {
         if got == size {
-            size = count.min(size.saturating_mul(2));
+            size = size.saturating_mul(2);
+            if count.saturating_sub(size) < crate::geotiff::LOCAL_READ_BUFFER_BYTES {
+                size = count;
+            }
+            capacity = capacity.max(size);
         }
-        if size > stored.capacity() {
-            let capacity = size.checked_next_power_of_two().unwrap_or(size);
+        if capacity > stored.capacity() {
+            let capacity = capacity.checked_next_power_of_two().unwrap_or(capacity);
             fallible::reserve(stored, capacity - stored.len(), "a TIFF chunk")?;
         }
         stored.resize(size, 0);
@@ -2084,6 +2098,10 @@ mod tests {
         let bytes: Vec<u8> = (0..5000).map(|i| (i % 251) as u8).collect();
         for (count, room) in [(0, 0), (1, 0), (5000, 5000), (4999, 10_000), (5000, 1), (3000, 1024), (1 << 40, 4096)] {
             let mut stored = Vec::new();
+            if usize::try_from(count).is_err() {
+                assert!(matches!(read_stored(&mut &bytes[..], &mut stored, count, room), Err(TiffError::LimitsExceeded)));
+                continue;
+            }
             let there = (count as usize).min(5000);
             assert_eq!(read_stored(&mut Slow(&bytes, 0), &mut stored, count, room).unwrap(), there as u64);
             assert!(stored == bytes[..there], "{count} bytes, room for {room}");
@@ -2091,6 +2109,30 @@ mod tests {
             stored.clear();
             assert_eq!(read_stored(&mut &bytes[..], &mut stored, count, room).unwrap(), there as u64);
         }
+    }
+
+    /// A chunk said to be large in a file that ends soon takes no more memory than its first bytes; one that is
+    /// there is read whole, without a last read of a few bytes.
+    #[test]
+    fn many_stored_bytes_are_asked_for_as_they_arrive() {
+        struct Asked<'a>(&'a [u8], Vec<usize>);
+        impl Read for Asked<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.1.push(buf.len());
+                self.0.read(buf)
+            }
+        }
+        let bytes: Vec<u8> = (0..3 * FIRST_BYTES + 5).map(|i| (i % 251) as u8).collect();
+        let read = |there: usize, count: usize| {
+            let (mut r, mut stored) = (Asked(&bytes[..there], Vec::new()), Vec::new());
+            assert_eq!(read_stored(&mut r, &mut stored, count as u64, count).unwrap(), there.min(count) as u64);
+            assert!(stored == bytes[..there.min(count)]);
+            r.1
+        };
+        assert_eq!(read(10, 64 << 20), [FIRST_BYTES, FIRST_BYTES - 10]);
+        assert_eq!(read(bytes.len(), 2 * FIRST_BYTES - 1), [2 * FIRST_BYTES - 1]);
+        assert_eq!(read(bytes.len(), 2 * FIRST_BYTES + 5), [FIRST_BYTES, FIRST_BYTES + 5]);
+        assert_eq!(read(bytes.len(), bytes.len()), [FIRST_BYTES, FIRST_BYTES, FIRST_BYTES + 5]);
     }
 
     /// The bytes `stored` inflated as chunk 0, whole.

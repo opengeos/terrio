@@ -113,6 +113,16 @@ _IN_MEMORY_LIMIT = 512 * 1024 * 1024
 # Held while a dataset's structure is filled in, at its first use.
 _DESCRIBING = threading.Lock()
 
+
+def _renew_describing() -> None:
+    """Replaces the lock in a forked child, where no thread may be left to release it."""
+    global _DESCRIBING
+    _DESCRIBING = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_renew_describing)
+
 # The drivers of files that can hold subdatasets (several variables or arrays).
 _SUBDATASET_DRIVERS = frozenset({"netCDF", "HDF5", "HDF4", "Zarr", "STACIT", "STACTA", "GPKG"})
 
