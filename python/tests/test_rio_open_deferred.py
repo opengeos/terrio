@@ -31,7 +31,12 @@ def _described(ds):
 def test_a_read_leaves_the_metadata_to_its_first_use(tagged, monkeypatch):
     calls = []
     describe = _tiff._describe
-    monkeypatch.setattr(_tiff, "_describe", lambda *args: (calls.append(1), describe(*args)))
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        describe(*args, **kwargs)
+
+    monkeypatch.setattr(_tiff, "_describe", counted)
     with rio.open(tagged) as ds:
         assert ds.nodata == 7
         assert ds.read(1)[0, 5] == 5
