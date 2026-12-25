@@ -223,6 +223,14 @@ fn spare_bytes(size: usize) -> Option<Vec<u8>> {
     }
 }
 
+/// How many stored bytes of a Deflate chunk are read at a time.
+const STORED_BYTES: u64 = 64 << 10;
+
+/// The error of chunk `idx` whose file ends before its `count` stored bytes do.
+fn cut_chunk(idx: u32, bytes: u64, count: u64) -> TiffError {
+    invalid(format!("TIFF chunk {idx}: {bytes} bytes, {count} expected"))
+}
+
 /// The error of a chunk that ends before its samples do.
 fn short_chunk(bytes: usize, expected: usize) -> TiffError {
     invalid(format!("TIFF chunk decompressed to {bytes} bytes, {expected} expected"))
@@ -692,12 +700,18 @@ impl ChunkCodec {
         }
         let r = dec.inner();
         r.seek(SeekFrom::Start(offset))?;
-        // The buffer grows as bytes arrive: a corrupt byte count allocates no more than the file holds. Its size
-        // is then one of few, which the memory of an earlier one fits: buffers of the exact sizes took 5 MB more.
+        if self.codec == Codec::Deflate {
+            return self.deflate(r, idx, count, (w, h), (dw, dh));
+        }
+        // Room for the stored bytes, at most about the chunk's own: past it the buffer grows as bytes arrive, so
+        // that a corrupt byte count allocates no more. A power of two, which the memory of an earlier chunk
+        // fits: buffers of the exact sizes left the allocator 5 MB of holes.
         let mut raw = Vec::new();
+        let room = usize::try_from(count).unwrap_or(usize::MAX).min(self.decoded_size(w, h)?);
+        fallible::reserve(&mut raw, room.checked_next_power_of_two().unwrap_or(room), "a TIFF chunk")?;
         r.take(count).read_to_end(&mut raw)?;
         if raw.len() as u64 != count {
-            return Err(invalid(format!("TIFF chunk {idx}: {} bytes, {count} expected", raw.len())));
+            return Err(cut_chunk(idx, raw.len() as u64, count));
         }
         let bytes = match self.codec {
             Codec::Zstd => {
@@ -716,7 +730,6 @@ impl ChunkCodec {
                 }
                 return self.result(res.as_buffer(0).as_bytes(), w, dw, dh);
             }
-            Codec::Deflate => return self.deflate(&raw, w, h, dw, dh),
             Codec::Jxl => self.jxl(&raw, w, h)?,
             Codec::Jpeg => self.jpeg(&raw, w, h)?,
             Codec::WebP => self.webp(&raw, w, h)?,
@@ -725,7 +738,7 @@ impl ChunkCodec {
                 let size = row_bytes.and_then(|r| r.checked_mul(h)).ok_or_else(|| invalid("TIFF chunk too large"))?;
                 self.unpack(&decompress(compression, raw, size)?, w, h)?
             }
-            Codec::CratePacked => unreachable!("decoded by `read_crate_packed`"),
+            Codec::CratePacked | Codec::Deflate => unreachable!("decoded above"),
         };
         self.result_owned(bytes, w, dw, dh)
     }
@@ -753,14 +766,21 @@ impl ChunkCodec {
         self.result(&bytes, dw, dw, dh)
     }
 
-    /// Inflates a Deflate chunk of `h` rows of `w` pixels straight into the result,
-    /// and undoes its horizontal predictor; a chunk with padding (an edge tile) is then cut to its
+    /// Inflates Deflate chunk `idx`, the next `count` bytes of `r`, of `h` rows of `w` pixels, straight into
+    /// the result, and undoes its horizontal predictor; a chunk with padding (an edge tile) is then cut to its
     /// `dw` x `dh` image data. A stream ending before the chunk's samples is an error, and so is a
     /// wrong Adler-32 right after them; one cut in its trailer after the samples is accepted, as
     /// libtiff 4.5's zlib decoder accepts it (libtiff built with libdeflate, as GDAL 3.8.4's
     /// reference build here, refuses it), and a stream going on past the samples is accepted, its
     /// Adler-32 unchecked, as libtiff's zlib decoder stops once the samples are out.
-    fn deflate(&self, raw: &[u8], w: usize, h: usize, dw: usize, dh: usize) -> TiffResult<DecodingResult> {
+    fn deflate<R: Read>(
+        &self,
+        r: &mut R,
+        idx: u32,
+        count: u64,
+        (w, h): (usize, usize),
+        (dw, dh): (usize, usize),
+    ) -> TiffResult<DecodingResult> {
         let mut res = self.samples(w, h)?;
         // fdeflate: 15% faster than zlib-rs on Sentinel-2 tiles (1024 x 1024 uint16), pure Rust.
         // Read on after the output is full, so an Adler-32 right after the samples is checked; a
@@ -770,12 +790,32 @@ impl ChunkCodec {
             let mut z = fdeflate::Decompressor::new();
             let mut buf = res.as_buffer(0);
             let out = buf.as_bytes_mut();
-            let (mut used, mut written) = (0, 0);
-            while !z.is_done() {
-                let (i, o) = z.read(&raw[used..], out, written, true).map_err(|e| invalid(format!("Deflate: {e:?}")))?;
-                (used, written) = (used + i, written + o);
-                if i == 0 && o == 0 {
-                    break; // the output is full and the stream goes on: the extra data is left
+            let (mut left, mut written, mut full) = (count, 0, false);
+            // Inflated as it is read: the threads hold no chunk's stored bytes beside its samples.
+            let mut stored = Vec::new();
+            fallible::reserve(&mut stored, left.min(STORED_BYTES) as usize, "a TIFF chunk")?;
+            loop {
+                stored.clear();
+                let piece = left.min(STORED_BYTES);
+                r.by_ref().take(piece).read_to_end(&mut stored)?;
+                left -= stored.len() as u64;
+                if (stored.len() as u64) < piece {
+                    return Err(cut_chunk(idx, count - left, count));
+                }
+                let mut used = 0;
+                // Past the samples the rest is read only, so that a file cut there is still an error.
+                while !full && !z.is_done() {
+                    let (i, o) = z.read(&stored[used..], out, written, left == 0).map_err(|e| invalid(format!("Deflate: {e:?}")))?;
+                    (used, written) = (used + i, written + o);
+                    if i == 0 && o == 0 {
+                        // The output is full and the stream goes on: the extra data is left. Or these
+                        // bytes are used up.
+                        full = used < stored.len();
+                        break;
+                    }
+                }
+                if left == 0 {
+                    break;
                 }
             }
             if written < out.len() {
@@ -1725,7 +1765,7 @@ mod tests {
             coded.extend(planes);
         }
         let c = ChunkCodec { codec: Codec::Deflate, sample: Sample::F32, spp, predictor: 3, big_endian: false, ..packed(8, spp) };
-        let DecodingResult::F32(out) = c.deflate(&zlib(&coded), w, h, w, h).unwrap() else { panic!("Float32 expected") };
+        let DecodingResult::F32(out) = inflate(&c, &zlib(&coded), w, h).unwrap() else { panic!("Float32 expected") };
         assert_eq!(out, values);
     }
 
@@ -1982,20 +2022,86 @@ mod tests {
         let c = ChunkCodec { codec: Codec::Deflate, sample: Sample::U8, spp: 1, predictor: 1, big_endian: false, ..packed(8, 1) };
         let pixels: Vec<u8> = (0..16).collect();
         let good = zlib(&pixels);
-        assert_eq!(format!("{:?}", c.deflate(&good, 4, 4, 4, 4).unwrap()), format!("{:?}", DecodingResult::U8(pixels.clone())));
-        assert!(c.deflate(&good[..good.len() - 6], 4, 4, 4, 4).is_err());
+        assert_eq!(format!("{:?}", inflate(&c, &good, 4, 4).unwrap()), format!("{:?}", DecodingResult::U8(pixels.clone())));
+        assert!(inflate(&c, &good[..good.len() - 6], 4, 4).is_err());
         let mut bad_sum = good.clone();
         *bad_sum.last_mut().unwrap() ^= 1;
-        assert!(c.deflate(&bad_sum, 4, 4, 4, 4).is_err());
-        assert!(c.deflate(&zlib(&pixels[..12]), 4, 4, 4, 4).is_err());
-        assert!(c.deflate(&zlib(&[pixels.as_slice(), &[9; 8]].concat()), 4, 4, 4, 4).is_ok());
+        assert!(inflate(&c, &bad_sum, 4, 4).is_err());
+        assert!(inflate(&c, &zlib(&pixels[..12]), 4, 4).is_err());
+        assert!(inflate(&c, &zlib(&[pixels.as_slice(), &[9; 8]].concat()), 4, 4).is_ok());
         // Cut in its trailer (the Adler-32) after every sample: accepted, as libtiff's zlib path does.
         for cut in 1..=4 {
-            assert!(c.deflate(&good[..good.len() - cut], 4, 4, 4, 4).is_ok(), "trailer cut by {cut}");
+            assert!(inflate(&c, &good[..good.len() - cut], 4, 4).is_ok(), "trailer cut by {cut}");
         }
         // Predictor 2 on a chunk of no width: nothing to undo, no panic.
         let p = ChunkCodec { predictor: 2, ..c };
-        assert!(p.deflate(&zlib(&[]), 0, 4, 0, 4).is_ok());
+        assert!(inflate(&p, &zlib(&[]), 0, 4).is_ok());
+    }
+
+    /// The bytes `stored` inflated as chunk 0, whole.
+    fn inflate(c: &ChunkCodec, stored: &[u8], w: usize, h: usize) -> TiffResult<DecodingResult> {
+        c.deflate(&mut &stored[..], 0, stored.len() as u64, (w, h), (w, h))
+    }
+
+    /// A chunk read in several pieces, whose ends fall anywhere in its stream: its pixels, the errors of a
+    /// stream or a file cut in any piece, and what follows the stream or the pixels left.
+    #[test]
+    fn deflate_chunks_are_inflated_piece_by_piece() {
+        let piece = STORED_BYTES as usize;
+        let c = ChunkCodec { codec: Codec::Deflate, sample: Sample::U8, spp: 1, predictor: 1, big_endian: false, ..packed(8, 1) };
+        // Barely compressible: some 210 kB of 262 kB.
+        let mut seed = 1u32;
+        let mut pixels: Vec<u8> = Vec::new();
+        for _ in 0..512 * 512 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            pixels.push((seed >> 24) as u8 % 90);
+        }
+        let good = zlib(&pixels);
+        assert!(good.len() > 3 * piece, "{} bytes", good.len());
+        let same = |res: TiffResult<DecodingResult>| matches!(res, Ok(DecodingResult::U8(v)) if v == pixels);
+        assert!(same(inflate(&c, &good, 512, 512)));
+        // The end of the stream, of its trailer and of the pixels on either side of the end of a piece.
+        for extra in (0..12).chain([piece - 3, piece, piece + 5]) {
+            let mut longer = good.clone();
+            longer.resize(good.len() + extra, 7);
+            assert!(same(inflate(&c, &longer, 512, 512)), "{extra} bytes after the stream");
+        }
+        // As the stream given whole.
+        let whole = |stored: &[u8]| {
+            let (mut z, mut out, mut used, mut written) = (fdeflate::Decompressor::new(), vec![0; pixels.len()], 0, 0);
+            while !z.is_done() {
+                let (i, o) = z.read(&stored[used..], &mut out, written, true).ok()?;
+                (used, written) = (used + i, written + o);
+                if i == 0 && o == 0 {
+                    break;
+                }
+            }
+            (written == out.len()).then_some(out)
+        };
+        for n in (2 * piece - 9..2 * piece + 9).chain([piece]).chain(good.len() - 20..good.len()) {
+            let given = whole(&good[..n]);
+            assert!(given.is_none() || n > good.len() - 10, "{n} bytes give every pixel");
+            match inflate(&c, &good[..n], 512, 512) {
+                Ok(DecodingResult::U8(v)) => assert!(given.is_some_and(|given| given == v), "a stream of {n} bytes"),
+                res => assert!(res.is_err() && given.is_none(), "a stream of {n} bytes"),
+            }
+            let cut = c.deflate(&mut &good[..n], 3, good.len() as u64, (512, 512), (512, 512));
+            assert!(cut.unwrap_err().to_string().contains(&format!("TIFF chunk 3: {n} bytes, {} expected", good.len())));
+        }
+        // Fewer rows than the stream holds, then the file cut after them.
+        let DecodingResult::U8(top) = inflate(&c, &good, 512, 100).unwrap() else { panic!("bytes expected") };
+        assert!(top == pixels[..512 * 100]);
+        assert!(c.deflate(&mut &good[..good.len() - 1], 0, good.len() as u64, (512, 100), (512, 100)).is_err());
+        let mut bad_sum = good.clone();
+        *bad_sum.last_mut().unwrap() ^= 1;
+        assert!(inflate(&c, &bad_sum, 512, 512).is_err());
+        // Stored blocks and streams of an exact number of pieces.
+        for len in [piece - 11, piece - 10, 2 * piece - 16, 2 * piece - 11] {
+            let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::none());
+            std::io::Write::write_all(&mut z, &pixels[..len]).unwrap();
+            let DecodingResult::U8(v) = inflate(&c, &z.finish().unwrap(), len, 1).unwrap() else { panic!("bytes expected") };
+            assert!(v == pixels[..len], "{len} stored bytes");
+        }
     }
 
     /// A little-endian BigTIFF of one 4 x 4 byte strip of `data`, LZW-coded, whose
