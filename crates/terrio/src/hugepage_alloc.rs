@@ -197,9 +197,10 @@ mod tests {
             p = unsafe { HugePageAllocator.realloc(p, layout, size) };
             assert!(!p.is_null());
             layout = Layout::from_size_align(size, 4).unwrap();
-            let (first, last) = (mapping(p as usize), mapping(p as usize + size - 1));
-            if first != last {
-                split.push((size, first, last));
+            // One look at the mappings: those of other tests may join this one between two.
+            let found = mapping(p as usize);
+            if !found.as_ref().is_some_and(|(range, _)| range.contains(&(p as usize + size - 1))) {
+                split.push((size, found));
             }
         }
         // SAFETY: allocated above, last with this layout.
