@@ -230,13 +230,16 @@ const FIRST_BYTES: usize = 4 << 20;
 /// They are asked for at once: `Read::read_to_end` starts with a few, which the file's reader takes through
 /// its buffer, with more of the file than asked for.
 ///
-/// The buffer holds `room` bytes at first, or [`FIRST_BYTES`] where that is much more, and grows as bytes
-/// arrive, as many again as came: a corrupt byte count allocates no more than that, or about twice what the
-/// file holds. Its size is a power of two, which the memory of an earlier chunk's fits: buffers of the exact
-/// sizes left the allocator 5 MB of holes.
+/// The buffer holds `room` bytes, once [`FIRST_BYTES`] of a larger chunk have arrived, and grows past them as
+/// bytes arrive: a corrupt byte count allocates no more than about that, or what the file holds. It is not
+/// doubled up to `room`: Linux does not move the huge pages of a buffer, and each step would copy it. Nor is
+/// more than about twice what the file gives written to: as many bytes again as came are asked for. Its size is
+/// a power of two, which the memory of an earlier chunk's fits: buffers of the exact sizes left the allocator
+/// 5 MB of holes.
 fn read_stored<R: Read>(r: &mut R, stored: &mut Vec<u8>, count: u64, room: usize) -> TiffResult<u64> {
     let count = usize::try_from(count).map_err(|_| TiffError::LimitsExceeded)?;
-    let (mut got, mut size) = (0, count.min(room.max(1)));
+    let most = count.min(room.max(1));
+    let (mut got, mut size) = (0, most);
     // Not a few bytes less than all, which would then be read through the file's buffer.
     if size >= 2 * FIRST_BYTES {
         size = FIRST_BYTES;
@@ -249,7 +252,8 @@ fn read_stored<R: Read>(r: &mut R, stored: &mut Vec<u8>, count: u64, room: usize
             }
         }
         if size > stored.capacity() {
-            let capacity = size.checked_next_power_of_two().unwrap_or(size);
+            let capacity = if got == 0 { size } else { size.max(most) };
+            let capacity = capacity.checked_next_power_of_two().unwrap_or(capacity);
             fallible::reserve(stored, capacity - stored.len(), "a TIFF chunk")?;
         }
         stored.resize(size, 0);
@@ -2124,7 +2128,8 @@ mod tests {
             let (mut r, mut stored) = (Asked(&bytes[..there], Vec::new()), Vec::new());
             assert_eq!(read_stored(&mut r, &mut stored, count as u64, count).unwrap(), there.min(count) as u64);
             assert!(stored == bytes[..there.min(count)]);
-            assert!(stored.capacity() <= FIRST_BYTES.max(2 * there).next_power_of_two());
+            let most = if there < FIRST_BYTES { FIRST_BYTES } else { count.next_power_of_two() };
+            assert!(stored.capacity() <= most, "{} bytes for {there} of {count}", stored.capacity());
             r.1
         };
         assert_eq!(read(10, 64 << 20), [FIRST_BYTES, FIRST_BYTES - 10]);
