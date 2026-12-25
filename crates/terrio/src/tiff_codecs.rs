@@ -2073,7 +2073,7 @@ mod tests {
         impl Read for Slow<'_> {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
                 self.1 += 1;
-                if self.1 % 3 == 0 {
+                if self.1.is_multiple_of(3) {
                     return Err(std::io::ErrorKind::Interrupted.into());
                 }
                 let n = buf.len().min(700);
