@@ -4380,11 +4380,18 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
             }
             features.extend(c.features);
         }
+        drop(next);
         #[cfg(feature = "parquet")]
-        if let Some(stored) = profile.as_mut().and_then(|p| p.stored.as_mut())
-            && !stored.write_in_any_order()?
-        {
-            return convert_whole(src, dst, options);
+        if let Some(stored) = profile.as_mut().and_then(|p| p.stored.as_mut()) {
+            let can_sort = stored.write_in_any_order()?;
+            if can_sort && by_bbox {
+                check_held(held.saturating_add(stored.bytes().saturating_mul(2)), features.len(), crate::usable_memory())?;
+            }
+            if !can_sort {
+                drop(features);
+                drop(profile);
+                return convert_whole(src, dst, options);
+            }
         }
         let mut sorted = crate::ops::vector_geom::sorted(features, method).peekable();
         let next = || {
