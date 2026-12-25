@@ -2880,6 +2880,14 @@ fn store_columns(reader: &mut FeatureReader, translator: &Translator, options: &
     Ok(reader.source.store_columns(&used, &translator.source_fields(), options.translate.select.is_none(), &options.write.parquet))
 }
 
+/// Has `reader` keep all its columns for a GeoParquet writer, as [`store_columns`]: its features have no
+/// values.
+#[cfg(feature = "parquet")]
+pub(crate) fn store_all_columns(reader: &mut FeatureReader, options: &ParquetOptions) -> Option<StoredColumns> {
+    let fields: Vec<(usize, String)> = reader.layer.schema.fields().iter().map(|f| f.name.clone()).enumerate().collect();
+    reader.source.store_columns(&[], &fields, true, options)
+}
+
 /// Whether the writer of a driver needs a [`LayerProfile`] of the features of `layer` (its
 /// fields) to write them as a stream. GeoParquet needs one only for integer, date and date-time
 /// fields, whose column types depend on the values. GeoPackage needs one only for a layer with

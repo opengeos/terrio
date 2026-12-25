@@ -3223,8 +3223,14 @@ reprojected to it, or to `--dst-crs`. `-s/--src-crs` overrides the inputs' CRS. 
 input layers; `--append`/`--overwrite` update an existing GeoPackage as elsewhere. GDAL's
 `--upsert`, `--skip-errors`, `--if`, `--oo`, `--co` and `--lco` are not supported.
 Local inputs merged into one output layer are read and written a chunk of features at a time,
-in the formats `convert` streams. Several output layers, `--append` and `--overwrite` hold the
-inputs and the output in memory.
+in the formats `convert` streams. Several output layers, `--append`, an output that is an input, and
+`--overwrite` of a format with several layers hold the inputs and the output in memory.
+
+Local GeoParquet files with the same columns (names, types and order), merged into one GeoParquet
+layer, keep the type of each column, such as the lists of an embedding, `Float32`, small integers or
+the time zone of a timestamp. With other columns in one of the files, a source-layer field,
+`--append`, or an output that is an input, the columns are written from the features (see
+[GeoParquet](formats.md)): a list becomes JSON text and `Float32` becomes `Float64`.
 
 ### partition
 

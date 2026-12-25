@@ -105,6 +105,7 @@ fn concat(
 ) -> PyResult<PyVectorDataset> {
     require_new_output(py, dst)?;
     let mut sources = Vec::with_capacity(srcs.len());
+    let paths: Option<Vec<String>> = srcs.iter().map(path_of).collect();
     for (i, s) in srcs.iter().enumerate() {
         let name = path_of(s).unwrap_or_else(|| format!("dataset{i}"));
         let (mut ls, _) = source(py, s, None)?;
@@ -126,7 +127,17 @@ fn concat(
     let out = with_warnings(py, || terrio::ops::concat::concat(&sources, &o))?;
     if let Some(path) = dst {
         let options = terrio::VectorWriteOptions { driver: driver(format)?, ..Default::default() };
-        py.detach_result(|| terrio::write_vector(&out, path, &options)).py()?;
+        // Between GeoParquet files, the columns are written as the files store them: the layers read have
+        // no lists, Float32 or small integers.
+        let parquet = |p: &str| VectorDriver::for_extension(p) == Some(VectorDriver::Parquet);
+        let convert = terrio::stream::ConvertOptions { write: options.clone(), ..Default::default() };
+        let stored = |p: &String| parquet(p) && terrio::stream::can_convert_stream(p, path, &convert);
+        let files = paths.filter(|p| options.driver.map_or(parquet(path), |d| d == VectorDriver::Parquet) && p.iter().all(stored));
+        py.detach_result(|| match files {
+            Some(files) => terrio::ops::concat::concat_to_file(&files, layers.as_deref().unwrap_or_default(), path, &o, &options),
+            None => terrio::write_vector(&out, path, &options),
+        })
+        .py()?;
     }
     dataset(py, out, None)
 }

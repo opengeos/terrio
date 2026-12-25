@@ -4,6 +4,8 @@ export_schema and create_vector."""
 import base64
 import json
 import os
+import subprocess
+import sys
 import warnings
 import zipfile
 
@@ -438,6 +440,56 @@ def test_geoparquet_sort_by_bbox_orders_rows_by_position(tmp_path):
         assert (max(xs) - min(xs) + 1) * (max(ys) - min(ys) + 1) <= 16
     with pytest.raises(terrio.InvalidArgumentError):
         layer.write(str(tmp_path / "bad.csv"), options={"SORT_BY_BBOX": "YES"})
+
+
+def test_concat_of_geoparquet_files_keeps_the_column_types(tmp_path):
+    pa = pytest.importorskip("pyarrow")
+    parquet = pytest.importorskip("pyarrow.parquet")
+    sources, tables = [], []
+    for part in range(3):
+        ids = range(part * 10, part * 10 + 10)
+        features = [
+            {
+                "type": "Feature",
+                "properties": {"n": i},
+                "geometry": {"type": "Point", "coordinates": [float(i), 1.0]},
+            }
+            for i in ids
+        ]
+        collection = {"type": "FeatureCollection", "features": features}
+        path = str(tmp_path / f"part{part}.parquet")
+        terrio.Layer.from_geojson(collection, name="part", crs="EPSG:4326").write(path)
+        table = parquet.read_table(path)
+        columns = {
+            "small": pa.array(ids, pa.int8()),
+            "score": pa.array([i / 2 for i in ids], pa.float32()),
+            "embedding": pa.array([[i, i / 4] for i in ids], pa.list_(pa.float32(), 2)),
+            "seen": pa.array(ids, pa.timestamp("us", tz="UTC")),
+            "kind": pa.array([f"kind {part} {i % 3}" for i in ids]).dictionary_encode(),
+        }
+        for name, column in columns.items():
+            table = table.append_column(name, column)
+        geo = parquet.read_metadata(path).metadata[b"geo"]
+        parquet.write_table(table.replace_schema_metadata({"geo": geo}), path)
+        sources.append(path)
+        tables.append(parquet.read_table(path))
+    expected = {name: sum((t[name].to_pylist() for t in tables), []) for name in columns}
+
+    def check(path):
+        written = parquet.read_table(path)
+        assert written["n"].to_pylist() == list(range(30))
+        for name in columns:
+            assert written[name].type == tables[0][name].type, name
+            assert written[name].to_pylist() == expected[name], name
+
+    out = str(tmp_path / "out.parquet")
+    merged = terrio.concat(sources, out, mode="single")
+    assert list(merged[0].columns()["n"]) == list(range(30))
+    check(out)
+    # The command, over the file that is there.
+    command = [sys.executable, "-m", "terrio", "concat", *sources, out, "--mode", "single"]
+    subprocess.run([*command, "--overwrite"], check=True)
+    check(out)
 
 
 def test_converting_geoparquet_with_sort_by_bbox_keeps_the_column_types(tmp_path):

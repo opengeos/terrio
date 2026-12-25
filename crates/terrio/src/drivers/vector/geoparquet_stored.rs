@@ -104,6 +104,25 @@ impl StoredColumns {
         Ok(true)
     }
 
+    /// Whether another file's columns have the names and types of these.
+    pub(crate) fn same_fields(&self, other: &Self) -> bool {
+        self.fields().eq(other.fields())
+    }
+
+    /// The same columns, no row in them yet.
+    pub(crate) fn without_rows(&self) -> Self {
+        Self { rows: Arc::default(), ..self.clone() }
+    }
+
+    /// Takes the rows read from another file with the [same fields](Self::same_fields), whose features
+    /// are numbered `shift` further here than there.
+    pub(crate) fn take_rows(&self, other: &Self, shift: u64) {
+        let taken = std::mem::take(&mut *other.queue());
+        let mut q = self.queue();
+        q.bytes = q.bytes.saturating_add(taken.bytes);
+        q.rows.extend(taken.rows.into_iter().map(|r| Rows { fids: r.fids.iter().map(|fid| fid + shift).collect(), ..r }));
+    }
+
     /// The bytes of the rows held.
     pub(crate) fn bytes(&self) -> usize {
         self.queue().bytes
@@ -672,6 +691,99 @@ mod tests {
                         assert_eq!(written.column_by_name(field.name()).unwrap(), &expected, "{what}: {}", field.name());
                     }
                 }
+            }
+        }
+    }
+
+    /// Files with the same columns are joined with the types and values they store, whatever the number
+    /// of files and their CRS, over an existing output too; those whose columns differ, or with a field
+    /// naming the source, are joined from their features, as before.
+    #[test]
+    fn joined_files_keep_the_types_and_values_of_their_columns() {
+        use crate::ops::concat::{ConcatMode, ConcatOptions, FieldStrategy, concat_to_file};
+        use arrow_array::cast::AsArray;
+        use arrow_schema::Schema;
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        let batch = source();
+        // A dictionary of its own in each file, with 8-bit keys.
+        let with_class = |batch: &RecordBatch, file: usize| {
+            let names = StringArray::from_iter_values((0..90).map(|k| format!("file {file}, class {k}")));
+            let keys = Int8Array::from_iter((0..batch.num_rows()).map(|i| (i % 8 != 1).then_some((i * 7 % 90) as i8)));
+            let mut fields = batch.schema().fields().to_vec();
+            fields.push(Arc::new(Field::new("class", DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)), true)));
+            let mut columns = batch.columns().to_vec();
+            columns.push(Arc::new(DictionaryArray::new(keys, Arc::new(names))));
+            RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+        };
+        let parts: Vec<RecordBatch> =
+            [(0, 35), (35, 0), (35, 1), (36, 64)].iter().enumerate().map(|(k, &(from, n))| with_class(&batch.slice(from, n), k)).collect();
+        let names: Vec<String> = (0..parts.len()).map(|k| path(&format!("part{k}.parquet"))).collect();
+        parts.iter().zip(&names).for_each(|(part, name)| write_source(name, part));
+        // As read back: the source files are written with the names Parquet gives the members of a list.
+        let parts: Vec<RecordBatch> = names.iter().map(|name| read(name)).collect();
+        let single = ConcatOptions { mode: ConcatMode::Single, ..Default::default() };
+        // More files than are kept open.
+        let many: Vec<usize> = (0..70).map(|k| [3, 0, 1, 2][k % 4]).collect();
+        let web_mercator = crate::crs::SpatialRef::from_epsg(3857).unwrap();
+        for (files, options) in [
+            (vec![0, 1, 2, 3], single.clone()),
+            (vec![3, 0], ConcatOptions { field_strategy: FieldStrategy::Intersection, ..single.clone() }),
+            (vec![1, 1], single.clone()),
+            (vec![3], single.clone()),
+            (many, single.clone()),
+            (vec![0, 3], ConcatOptions { dst_crs: Some(web_mercator), ..single.clone() }),
+        ] {
+            let what = format!("{} files, {:?}, {}", files.len(), options.field_strategy, options.dst_crs.is_some());
+            let inputs: Vec<String> = files.iter().map(|&k| names[k].clone()).collect();
+            let expected = arrow_select::concat::concat_batches(&parts[0].schema(), files.iter().map(|&k| &parts[k]));
+            // The file of the turn before is replaced.
+            concat_to_file(&inputs, &[], &path("out.parquet"), &options, &Default::default()).unwrap();
+            let (types, source_types) = (stored_types(&path("out.parquet")), stored_types(&names[0]));
+            let written = read(&path("out.parquet"));
+            for field in batch.schema().fields().iter().filter(|f| f.name() != "geometry") {
+                let column = written.column_by_name(field.name()).unwrap();
+                assert_eq!(column, expected.as_ref().unwrap().column_by_name(field.name()).unwrap(), "{what}: {}", field.name());
+            }
+            for (c, t) in types.iter().filter(|(c, _)| !c.starts_with("geometry")) {
+                assert_eq!(Some(t), source_types.get(c), "{what}: {c}");
+            }
+            let layer = crate::open_vector(&path("out.parquet"), &Default::default()).unwrap().layers.remove(0);
+            let sources = inputs.iter().map(|i| crate::open_vector(i, &Default::default()).unwrap().layers.remove(0));
+            let rows: Vec<crate::Feature> = sources.flat_map(|l| l.features).collect();
+            assert_eq!(layer.len(), rows.len(), "{what}");
+            let class = layer.schema.fields().iter().position(|f| f.name == "class").unwrap();
+            for (row, (f, source)) in layer.features.iter().zip(&rows).enumerate() {
+                assert_eq!(f.attributes[class], source.attributes[class], "{what}: row {row}");
+                // The first point is at (0, 0), which every CRS here keeps.
+                assert_eq!(options.dst_crs.is_none() || row == 0, f.geometry == source.geometry, "{what}: row {row}");
+            }
+        }
+        // A column of another type, one missing, the same in another order, and a field with the source.
+        let part = with_class(&batch, 9);
+        let (small, last) = (part.schema().index_of("small").unwrap(), part.num_columns() - 1);
+        let wider = {
+            let (mut fields, mut columns) = (part.schema().fields().to_vec(), part.columns().to_vec());
+            fields[small] = Arc::new(Field::new("small", DataType::Int16, true));
+            columns[small] =
+                Arc::new(part.column(small).as_primitive::<arrow_array::types::Int8Type>().unary::<_, types::Int16Type>(i16::from));
+            RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+        };
+        let without = part.project(&(0..=last).filter(|&i| i != small).collect::<Vec<_>>()).unwrap();
+        let reversed = part.project(&(0..=last).rev().collect::<Vec<_>>()).unwrap();
+        let labelled = ConcatOptions { source_layer_field_name: Some("from".into()), ..single.clone() };
+        for (what, other, options) in
+            [("type", wider, &single), ("missing", without, &single), ("order", reversed, &single), ("label", part.clone(), &labelled)]
+        {
+            write_source(&path("other.parquet"), &other);
+            for inputs in [[names[3].clone(), path("other.parquet")], [path("other.parquet"), names[3].clone()]] {
+                concat_to_file(&inputs, &[], &path("out.parquet"), options, &Default::default()).unwrap();
+                let written = read(&path("out.parquet"));
+                assert_eq!(written.num_rows(), 164, "{what}");
+                assert_eq!(written.column_by_name("small").unwrap().data_type(), &DataType::Int32, "{what}");
+                let ids = written.column_by_name("id").unwrap().as_primitive::<arrow_array::types::Int64Type>().values().to_vec();
+                let (a, b): (Vec<i64>, Vec<i64>) = ((36..100).collect(), (0..100).collect());
+                assert_eq!(ids, if inputs[0] == names[3] { [a, b].concat() } else { [b, a].concat() }, "{what}");
             }
         }
     }
