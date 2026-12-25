@@ -2877,9 +2877,7 @@ fn store_columns(reader: &mut FeatureReader, translator: &Translator, options: &
     let used: Vec<usize> =
         expression.iter().flat_map(|e| e.fields()).filter_map(|name| crate::ops::sql::field_index(schema, name)).collect();
     // The members of a struct that were selected with `--select` keep the names they were selected by.
-    let stored =
-        reader.source.store_columns(&used, &translator.source_fields(), options.translate.select.is_none(), &options.write.parquet);
-    Ok(if options.sort.is_some() { stored.map(StoredColumns::in_any_order) } else { stored })
+    Ok(reader.source.store_columns(&used, &translator.source_fields(), options.translate.select.is_none(), &options.write.parquet))
 }
 
 /// Whether the writer of a driver needs a [`LayerProfile`] of the features of `layer` (its
@@ -4330,7 +4328,7 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     };
     let schema = translator.schema().clone();
     #[cfg(feature = "parquet")]
-    let profile = match &stored {
+    let mut profile = match &stored {
         Some(stored) => {
             let mut p = profile.unwrap_or_else(|| LayerProfile::new(&schema));
             p.stored = Some(stored.clone());
@@ -4355,6 +4353,12 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
         let mut features = Vec::new();
         while let Some(c) = next()? {
             features.extend(c.features);
+        }
+        #[cfg(feature = "parquet")]
+        if let Some(stored) = profile.as_mut().and_then(|p| p.stored.as_mut())
+            && !stored.write_in_any_order()?
+        {
+            return convert_whole(src, dst, options);
         }
         let mut sorted = crate::ops::vector_geom::sorted(features, method).peekable();
         let next = || {
