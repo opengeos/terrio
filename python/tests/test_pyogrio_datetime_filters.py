@@ -478,3 +478,17 @@ def test_submicrosecond_precision_keeps_the_conversion_diagnostic(as_utc):
         assert precision[0].filename == __file__
     assert not [warning for warning in caught if issubclass(warning.category, FutureWarning)]
     assert result.iloc[0].microsecond == (123000 if as_utc else 123456)
+
+
+def test_date_times_left_as_they_are_are_those_gdal_writes_so(monkeypatch):
+    """The short way of `_iso_datetime` gives what parsing the text and writing it again does."""
+    read = sys.modules["terrio.pyogrio._read"]
+    seconds = [f"{s:02d}{f}" for s in (0, 7, 59) for f in ("", ".0", ".5", ".0004", ".123456")]
+    seconds += [f"{s:02d}.{ms:03d}" for s in (0, 7, 59) for ms in range(1000)]
+    values = [f"2026-01-02T03:04:{s}{z}" for s in seconds for z in ("", "Z", "+00:00", "+05:30")]
+    values += ["2026-1-2T03:04:05", "2026/01/02 03:04", "2026-01-02", "2026-01-02T03:04:05\n", "x"]
+    short = [read._iso_datetime(v) for v in values]
+    monkeypatch.setattr(read, "_ISO_DATETIME", read.re.compile("(?!)"))
+    assert short == [read._iso_datetime(v) for v in values]
+    assert "2026-01-02T03:04:07.123Z" in short
+    assert "2026-01-02T03:04:07.000Z" not in short

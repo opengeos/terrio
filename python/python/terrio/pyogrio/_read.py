@@ -361,6 +361,10 @@ _DATETIME = re.compile(
     r"(?:[T ](\d{1,2}):(\d{1,2})(?::(\d{1,2}(?:\.\d*)?))?)?"
     r"\s*(Z|[+-]\d{2}(?::?\d{2})?)?$"
 )
+# Date-times GDAL writes as they are, as terrio's readers give most of them.
+_ISO_DATETIME = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.(?!000)[0-9]{3})?Z?"
+)
 _TIME = re.compile(r"^(\d{1,2}):(\d{1,2})(?::(\d{1,2}(?:\.\d*)?))?\s*(Z|[+-]\d{2}(?::?\d{2})?)?$")
 
 
@@ -373,6 +377,8 @@ def _seconds(text: str | None) -> tuple[int, int, np.float32]:
 
 def _iso_datetime(text: str) -> str:
     """GDAL's `OGR_F_GetFieldAsISO8601DateTime` of a date-time read from `text`."""
+    if _ISO_DATETIME.fullmatch(text):
+        return text
     m = _DATETIME.match(text.strip())
     if not m:
         return text
