@@ -1215,6 +1215,10 @@ pub(crate) type FileDecoder = tiff::decoder::Decoder<PatchedReader<crate::vfs::N
 /// Read buffer capacity for local GeoTIFF `NearSeek` file decoders (charged to spare-decoder budgets).
 pub(crate) const LOCAL_READ_BUFFER_BYTES: usize = 64 * 1024;
 
+/// That of the further decoders of a tiled image. Each reads a few tiles from here and there: a larger buffer
+/// takes more from the file, for tiles that other threads read too.
+pub(crate) const LOCAL_TILE_BUFFER_BYTES: usize = 32 * 1024;
+
 fn file_decoder(
     mut file: FileCursor,
     tags: &GeoTags,

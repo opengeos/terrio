@@ -5601,7 +5601,9 @@ impl TiffRaster {
             #[cfg(remote)]
             Source::Http(_) => None,
         };
-        let extra_overhead = if matches!(source, Some(Reopened::File(_))) { crate::geotiff::LOCAL_READ_BUFFER_BYTES as u64 } else { 0 };
+        let tiled = dec.get_chunk_type() == tiff::decoder::ChunkType::Tile;
+        let buffer = if tiled { crate::geotiff::LOCAL_TILE_BUFFER_BYTES } else { crate::geotiff::LOCAL_READ_BUFFER_BYTES };
+        let extra_overhead = if matches!(source, Some(Reopened::File(_))) { buffer as u64 } else { 0 };
         let reopen: Option<crate::geotiff::Reopen<PatchedReader<Source>>> = source.map(|source| {
             let tags = tags.clone();
             Arc::new(move || -> Result<Decoder<PatchedReader<Source>>> {
@@ -5611,7 +5613,7 @@ impl TiffRaster {
                         let mut file = file.clone();
                         file.seek(SeekFrom::Start(0))?;
                         let len = file.len()?;
-                        (Source::File(crate::vfs::NearSeek::with_capacity(crate::geotiff::LOCAL_READ_BUFFER_BYTES, file)), len)
+                        (Source::File(crate::vfs::NearSeek::with_capacity(buffer, file)), len)
                     }
                     Reopened::Memory(bytes) => (Source::Memory(std::io::Cursor::new(bytes.clone())), bytes.as_ref().len() as u64),
                     Reopened::Zip(member) => {
@@ -5658,7 +5660,6 @@ impl TiffRaster {
                 (plane, ty / stripes, tx, ty % stripes)
             });
         }
-        let tiled = dec.get_chunk_type() == tiff::decoder::ChunkType::Tile;
         let mut decode = |on_workers: Option<crate::geotiff::PlaceBatch>, place: &mut PlaceChunk| {
             crate::geotiff::decode_chunks(
                 dec,
@@ -7982,9 +7983,9 @@ mod tests {
             };
             readers.iter().map(of).collect()
         };
-        // What one spare decoder counts for: the fixed part, its 64 KiB local NearSeek read
+        // What one spare decoder counts for: the fixed part, its 32 KiB local NearSeek read
         // buffer, and the tables of 6 x 6 tiles.
-        let each = crate::geotiff::SPARE_DECODER_OVERHEAD + crate::geotiff::LOCAL_READ_BUFFER_BYTES as u64 + 16 * 36;
+        let each = crate::geotiff::SPARE_DECODER_OVERHEAD + crate::geotiff::LOCAL_TILE_BUFFER_BYTES as u64 + 16 * 36;
         let w = Window::new(1, 2, 90, 90);
         let fresh = read_f64(&mut LazyRaster::open(path).unwrap(), w, &[1], None);
         for _ in 0..3 {

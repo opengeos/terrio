@@ -223,6 +223,36 @@ fn spare_bytes(size: usize) -> Option<Vec<u8>> {
     }
 }
 
+/// Reads the next `count` bytes of `r` into the empty `stored`, or those there are, and gives their number.
+/// They are asked for at once: `Read::read_to_end` starts with a few, which the file's reader takes through
+/// its buffer, with more of the file than asked for.
+///
+/// The buffer takes `room` bytes at first, and grows past them as bytes arrive: a corrupt byte count
+/// allocates no more than about that, or what the file holds. Its size is a power of two, which the memory of
+/// an earlier chunk's fits: buffers of the exact sizes left the allocator 5 MB of holes.
+fn read_stored<R: Read>(r: &mut R, stored: &mut Vec<u8>, count: u64, room: usize) -> TiffResult<u64> {
+    let count = usize::try_from(count).map_err(|_| TiffError::LimitsExceeded)?;
+    let (mut got, mut size) = (0, count.min(room.max(1)));
+    while got < count {
+        if got == size {
+            size = count.min(size.saturating_mul(2));
+        }
+        if size > stored.capacity() {
+            let capacity = size.checked_next_power_of_two().unwrap_or(size);
+            fallible::reserve(stored, capacity - stored.len(), "a TIFF chunk")?;
+        }
+        stored.resize(size, 0);
+        match r.read(&mut stored[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    stored.truncate(got);
+    Ok(got as u64)
+}
+
 /// How many of the `count` stored bytes of a Deflate chunk are read at a time: all of them below twice the
 /// file reader's buffer, else equal parts of one to two times it. A smaller part would be read through that
 /// buffer, which takes more from the file than the chunk's bytes.
@@ -707,15 +737,10 @@ impl ChunkCodec {
         if self.codec == Codec::Deflate {
             return self.deflate(r, idx, count, (w, h), (dw, dh));
         }
-        // Room for the stored bytes, at most about the chunk's own: past it the buffer grows as bytes arrive, so
-        // that a corrupt byte count allocates no more. A power of two, which the memory of an earlier chunk
-        // fits: buffers of the exact sizes left the allocator 5 MB of holes.
         let mut raw = Vec::new();
-        let room = usize::try_from(count).unwrap_or(usize::MAX).min(self.decoded_size(w, h)?);
-        fallible::reserve(&mut raw, room.checked_next_power_of_two().unwrap_or(room), "a TIFF chunk")?;
-        r.take(count).read_to_end(&mut raw)?;
-        if raw.len() as u64 != count {
-            return Err(cut_chunk(idx, raw.len() as u64, count));
+        let got = read_stored(r, &mut raw, count, self.decoded_size(w, h)?)?;
+        if got != count {
+            return Err(cut_chunk(idx, got, count));
         }
         let bytes = match self.codec {
             Codec::Zstd => {
@@ -797,13 +822,12 @@ impl ChunkCodec {
             let (mut left, mut written, mut full) = (count, 0, false);
             // Inflated as it is read: the threads hold no chunk's stored bytes beside its samples.
             let (mut stored, part) = (Vec::new(), stored_piece(count));
-            fallible::reserve(&mut stored, (part as usize).next_power_of_two(), "a TIFF chunk")?;
             loop {
                 stored.clear();
                 let piece = left.min(part);
-                r.by_ref().take(piece).read_to_end(&mut stored)?;
-                left -= stored.len() as u64;
-                if (stored.len() as u64) < piece {
+                let got = read_stored(r, &mut stored, piece, part as usize)?;
+                left -= got;
+                if got < piece {
                     return Err(cut_chunk(idx, count - left, count));
                 }
                 let mut used = 0;
@@ -2040,6 +2064,32 @@ mod tests {
         // Predictor 2 on a chunk of no width: nothing to undo, no panic.
         let p = ChunkCodec { predictor: 2, ..c };
         assert!(inflate(&p, &zlib(&[]), 0, 4).is_ok());
+    }
+
+    /// The bytes asked for or those there are, whatever the reader gives at a time, without room for more.
+    #[test]
+    fn stored_bytes_are_read_as_the_file_holds_them() {
+        struct Slow<'a>(&'a [u8], usize);
+        impl Read for Slow<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.1 += 1;
+                if self.1 % 3 == 0 {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                let n = buf.len().min(700);
+                self.0.read(&mut buf[..n])
+            }
+        }
+        let bytes: Vec<u8> = (0..5000).map(|i| (i % 251) as u8).collect();
+        for (count, room) in [(0, 0), (1, 0), (5000, 5000), (4999, 10_000), (5000, 1), (3000, 1024), (1 << 40, 4096)] {
+            let mut stored = Vec::new();
+            let there = (count as usize).min(5000);
+            assert_eq!(read_stored(&mut Slow(&bytes, 0), &mut stored, count, room).unwrap(), there as u64);
+            assert!(stored == bytes[..there], "{count} bytes, room for {room}");
+            assert!(stored.capacity() <= 16 << 10, "{} bytes for {there}", stored.capacity());
+            stored.clear();
+            assert_eq!(read_stored(&mut &bytes[..], &mut stored, count, room).unwrap(), there as u64);
+        }
     }
 
     /// The bytes `stored` inflated as chunk 0, whole.
