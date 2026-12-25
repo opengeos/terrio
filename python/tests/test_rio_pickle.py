@@ -63,7 +63,9 @@ def test_the_path_can_have_a_scheme(tmp_path, path, name):
     with zipfile.ZipFile(tmp_path / "plain.zip", "w") as archive:
         archive.write(tmp_path / "plain.tif", "plain.tif")
     with rio.open(name.format(tmp_path)) as src, pickle.loads(pickle.dumps(src)) as again:
-        assert again.name == src.name
+        # The absolute path is normalised: on Windows its separators are backslashes.
+        scheme, _, rest = src.name.partition("://")
+        assert again.name == scheme + "://" + rest.replace("/", os.sep)
         np.testing.assert_array_equal(again.read(), DATA)
 
 

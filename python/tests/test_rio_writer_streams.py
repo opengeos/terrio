@@ -312,7 +312,9 @@ def test_a_writer_never_closed_leaves_no_file(tmp_path):
     run = subprocess.run(
         [sys.executable, "-c", script, str(out)], capture_output=True, text=True, env=env
     )
-    assert run.stdout.split() == ["1"], run.stderr
+    # The file being written, and on Windows also the spill file: `tempfile.TemporaryFile` keeps
+    # a named file there, which is deleted when the process exits, while POSIX unlinks it at once.
+    assert run.stdout.split() == ["2" if os.name == "nt" else "1"], run.stderr
     assert list(tmp_path.iterdir()) == []
 
 

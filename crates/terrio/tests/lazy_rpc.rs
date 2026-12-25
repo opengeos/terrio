@@ -544,6 +544,13 @@ mod remote_tests {
             zw.write_all(&tiff_bytes).unwrap();
             zw.finish().unwrap();
         }
+        // The zip crate records the host system of the writer: MS-DOS on Windows, where the Unix mode
+        // is not a symbolic link. Mark the entry as made on Unix (the high byte of "version made by"
+        // in the central directory header), as it is on other platforms.
+        let mut archive = std::fs::read(&zip_path).unwrap();
+        let central = archive.windows(4).rposition(|w| w == b"PK\x01\x02").unwrap();
+        archive[central + 5] = 3;
+        std::fs::write(&zip_path, archive).unwrap();
         let (base, _requests, _sent) = serve::serve(dir.path().to_path_buf());
         let url = format!("/vsizip/{{{base}/symlink.zip}}/link.tif");
         let err_gcp = terrio::read_gcps(&url).unwrap_err();
