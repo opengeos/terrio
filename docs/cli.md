@@ -3624,8 +3624,10 @@ features at a time when the input and output formats allow it, as `convert` does
 
 `sort` from a GeoParquet file to another keeps the type of each attribute column, such as the lists of
 an embedding, `Float32` or small integers; a dictionary (a pandas `category`) stays one, with 32-bit
-keys instead of 8 or 16 bits. With `--append`, or when the output is the input, lists stay
-lists, but small integers become `Int32` and `Float32` becomes `Float64`.
+keys instead of 8 or 16 bits. With `--append`, when the output is the input, or when the file has an
+Arrow `Date64` column or an 8- or 16-bit dictionary inside a list or struct, the layer is written
+from the features instead: lists stay lists, but small integers become `Int32` and `Float32` becomes
+`Float64`.
 
 `simplify --tolerance` ports JTS 1.20.0's `TopologyPreservingSimplifier`, with adaptations
 checked against GDAL's GEOS-backed `OGRGeometry::SimplifyPreserveTopology`:

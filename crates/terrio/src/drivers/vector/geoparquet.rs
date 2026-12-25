@@ -2227,7 +2227,7 @@ impl ParquetEncoder {
             geometry_name: self.options.geometry_name.clone(),
             covering_name: self.options.covering_name(),
             crs: self.crs.clone(),
-            geo: GeoStats::default(),
+            geo: GeoStats { type_names: self.stored.as_ref().map(|s| s.type_names.clone()).unwrap_or_default(), bbox: None },
             geo_types: self.options.use_parquet_geo_types,
             geometry_leaf,
             group_geo: GroupGeoStats::default(),

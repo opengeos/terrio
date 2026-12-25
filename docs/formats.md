@@ -1909,11 +1909,14 @@ geometry-column options to distinguish it from coordinate-like attributes.
   are written from the features instead, with the types terrio's vector model
   has (a `Float32` is a `Float64`, a fixed-size list a list, a struct a column per member, and a list
   is JSON text after `--sql` and the commands named below), with a range of
-  features, with `--sql` or `SORT_BY_BBOX=YES`, with `--append` or an output that is the input
+  features, with `--sql`, with `--append` or an output that is the input
   (including `vector-clip`), by the operations that split features or add fields
   (`singlepart`, `vertices`, `is-valid`), by the commands that combine features
   (`dissolve`, `concat`), where the layer is not [converted as a
-  stream](cli.md#convert), and for a file with an Arrow `Date64` column.
+  stream](cli.md#convert), for a file with an Arrow `Date64` column, and when
+  sorting (`SORT_BY_BBOX=YES` or `sort`) a file with an 8- or 16-bit dictionary
+  inside a list or struct. When sorting a GeoParquet source, top-level dictionary
+  columns with 8- or 16-bit keys keep their values with 32-bit (`Int32`) keys.
   `GEOMETRY_ENCODING=GEOARROW` (also `GEOARROW_STRUCT`) writes the geometries in GeoArrow's
   native encoding of GeoParquet 1.1 instead of WKB: the coordinates are in a struct (with Z
   and M when the features have them), and the `geo` metadata names the type (`point`,

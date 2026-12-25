@@ -13,7 +13,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{ArrowDictionaryKeyType, Int8Type, Int16Type, Int32Type, UInt8Type, UInt16Type};
 use arrow_array::{Array, ArrayRef, BooleanArray, DictionaryArray, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// The columns of some features read, one row each.
@@ -21,6 +21,14 @@ struct Rows {
     /// In increasing order.
     fids: Vec<u64>,
     columns: Vec<ArrayRef>,
+    bytes: usize,
+}
+
+/// The retained row batches and their running byte total.
+#[derive(Default)]
+struct RowQueue {
+    rows: VecDeque<Rows>,
+    bytes: usize,
 }
 
 /// The attribute columns written as the source file stores them: their types, and the rows read
@@ -29,10 +37,13 @@ struct Rows {
 pub(crate) struct StoredColumns {
     /// Each column written: its path in the source file, through struct members, and its field.
     columns: Vec<(Vec<usize>, Field)>,
-    rows: Arc<Mutex<VecDeque<Rows>>>,
+    rows: Arc<Mutex<RowQueue>>,
     /// Whether the features are written in another order than the file's, so that those written
     /// together come from any of the batches read.
     any_order: bool,
+    /// The geometry types the `geo` metadata lists first, for features sorted by bounding box: it lists
+    /// them in the order of the file.
+    pub(crate) type_names: Vec<String>,
 }
 
 impl std::fmt::Debug for StoredColumns {
@@ -57,10 +68,10 @@ impl StoredColumns {
         if columns.iter().any(|(_, f)| contains(f.data_type(), &|dt| *dt == DataType::Date64)) {
             return None;
         }
-        Some(Self { columns, rows: Arc::default(), any_order: false })
+        Some(Self { columns, rows: Arc::default(), any_order: false, type_names: Vec::new() })
     }
 
-    fn rows(&self) -> MutexGuard<'_, VecDeque<Rows>> {
+    fn queue(&self) -> MutexGuard<'_, RowQueue> {
         self.rows.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -79,12 +90,23 @@ impl StoredColumns {
         for (i, (_, field)) in self.columns.iter_mut().enumerate().filter(|(_, (_, f))| has_small_keys(f.data_type())) {
             let DataType::Dictionary(_, value) = field.data_type() else { continue };
             *field = field.clone().with_data_type(DataType::Dictionary(Box::new(DataType::Int32), value.clone()));
-            for r in self.rows.lock().unwrap_or_else(PoisonError::into_inner).iter_mut() {
-                r.columns[i] = with_wide_keys(&r.columns[i])?;
+            let q = &mut *self.rows.lock().unwrap_or_else(PoisonError::into_inner);
+            for r in q.rows.iter_mut() {
+                let old = r.columns[i].to_data().get_slice_memory_size().unwrap_or(0);
+                let widened = with_wide_keys(&r.columns[i])?;
+                let new = widened.to_data().get_slice_memory_size().unwrap_or(0);
+                r.columns[i] = widened;
+                r.bytes = r.bytes.saturating_sub(old).saturating_add(new);
+                q.bytes = q.bytes.saturating_sub(old).saturating_add(new);
             }
         }
         self.any_order = true;
         Ok(true)
+    }
+
+    /// The bytes of the rows held.
+    pub(crate) fn bytes(&self) -> usize {
+        self.queue().bytes
     }
 
     /// The columns' fields.
@@ -116,15 +138,19 @@ impl StoredColumns {
         let columns = columns.into_iter().collect::<Result<Vec<_>>>()?;
         let bytes: usize = columns.iter().map(|c| c.to_data().get_slice_memory_size().unwrap_or(0)).sum();
         let each = bytes / fids.len();
-        self.rows().push_back(Rows { fids, columns });
+        let mut q = self.queue();
+        q.bytes = q.bytes.saturating_add(bytes);
+        q.rows.push_back(Rows { fids, columns, bytes });
         Ok(each)
     }
 
     /// Drops the rows before that of the feature `fid`: they are written, or were filtered out.
     pub(crate) fn drop_before(&self, fid: u64) {
-        let mut rows = self.rows();
-        while rows.front().is_some_and(|r| r.fids.last().is_none_or(|&last| last < fid)) {
-            rows.pop_front();
+        let mut q = self.queue();
+        while q.rows.front().is_some_and(|r| r.fids.last().is_none_or(|&last| last < fid)) {
+            if let Some(r) = q.rows.pop_front() {
+                q.bytes = q.bytes.saturating_sub(r.bytes);
+            }
         }
     }
 
@@ -134,7 +160,7 @@ impl StoredColumns {
         if self.any_order {
             return vec![features];
         }
-        let ends: Vec<u64> = self.rows().iter().filter_map(|r| r.fids.last().copied()).collect();
+        let ends: Vec<u64> = self.queue().rows.iter().filter_map(|r| r.fids.last().copied()).collect();
         let batch = |f: &Feature| ends.partition_point(|&end| end < f.fid);
         features.chunk_by(|a, b| batch(a) == batch(b)).collect()
     }
@@ -144,14 +170,27 @@ impl StoredColumns {
     pub(super) fn columns(&self, features: &[Feature]) -> Result<Vec<ArrayRef>> {
         let lost = || Error::InvalidData("Parquet: the columns of a feature were not kept".into());
         if self.any_order {
-            let rows = self.rows();
+            if features.is_empty() {
+                return Ok(self.columns.iter().map(|(_, f)| arrow_array::new_empty_array(f.data_type())).collect());
+            }
+            let q = self.queue();
             let place = |f: &Feature| {
-                let batch = rows.partition_point(|r| r.fids.last().is_some_and(|&last| last < f.fid));
-                Some((batch, rows.get(batch)?.fids.binary_search(&f.fid).ok()?))
+                let batch = q.rows.partition_point(|r| r.fids.last().is_some_and(|&last| last < f.fid));
+                Some((batch, q.rows.get(batch)?.fids.binary_search(&f.fid).ok()?))
             };
-            let at = features.iter().map(place).collect::<Option<Vec<_>>>().ok_or_else(lost)?;
-            let batches: Vec<Vec<ArrayRef>> = rows.iter().map(|r| r.columns.clone()).collect();
-            drop(rows);
+            let mut at = features.iter().map(place).collect::<Option<Vec<_>>>().ok_or_else(lost)?;
+            let cap = features.len().min(q.rows.len());
+            let mut remap = HashMap::with_capacity(cap);
+            let mut batches: Vec<Vec<ArrayRef>> = Vec::with_capacity(cap);
+            for (batch, _) in &mut at {
+                let local = *remap.entry(*batch).or_insert_with(|| {
+                    let next = batches.len();
+                    batches.push(q.rows[*batch].columns.clone());
+                    next
+                });
+                *batch = local;
+            }
+            drop(q);
             let columns = crate::par::map_range(self.columns.len(), |i| {
                 let arrays: Vec<&dyn Array> = batches.iter().map(|b| b[i].as_ref()).collect();
                 arrow_select::interleave::interleave(&arrays, &at).map_err(|e| perr(&e))
@@ -160,8 +199,8 @@ impl StoredColumns {
         }
         let first = features.first().ok_or_else(lost)?.fid;
         let (at, batch_len, columns) = {
-            let rows = self.rows();
-            let r = rows.get(rows.partition_point(|r| r.fids.last().is_some_and(|&last| last < first))).ok_or_else(lost)?;
+            let q = self.queue();
+            let r = q.rows.get(q.rows.partition_point(|r| r.fids.last().is_some_and(|&last| last < first))).ok_or_else(lost)?;
             let at = features.iter().map(|f| r.fids.binary_search(&f.fid).ok()).collect::<Option<Vec<_>>>().ok_or_else(lost)?;
             (at, r.fids.len(), r.columns.clone())
         };
@@ -597,16 +636,30 @@ mod tests {
         write_source(&path("in.parquet"), &RecordBatch::try_new(schema, columns).unwrap());
         let (source, source_types) = (read(&path("in.parquet")), stored_types(&path("in.parquet")));
         let layer = crate::open_vector(&path("in.parquet"), &Default::default()).unwrap().layers.remove(0);
-        for method in [SortMethod::Hilbert, SortMethod::StrTree] {
-            for where_clause in [None, Some("small > 10 AND id < 90".to_string()), Some("id < 0".into())] {
-                let translate = Translate { where_clause, ..Default::default() };
-                let kept = crate::ops::vector_filter::translate(std::slice::from_ref(&layer), &translate).unwrap();
+        let t = Translate::default;
+        let cases: Vec<(&str, Translate)> = vec![
+            ("plain", t()),
+            ("where", Translate { where_clause: Some("small > 10 AND id < 90".into()), ..t() }),
+            ("nothing kept", Translate { where_clause: Some("id < 0".into()), ..t() }),
+            #[cfg(feature = "vector-ops")]
+            ("clip", Translate { clip: Some(region([10.5, 2.5, 40.5, 15.5])), ..t() }),
+        ];
+        // With `SORT_BY_BBOX=YES` too, whose order is Hilbert's.
+        for (method, by_bbox) in [(SortMethod::Hilbert, false), (SortMethod::StrTree, false), (SortMethod::Hilbert, true)] {
+            for (name, translate) in &cases {
+                let kept = crate::ops::vector_filter::translate(std::slice::from_ref(&layer), translate).unwrap();
                 let ids = sort(&kept[0], method).features.iter().map(|f| f.attributes[0].as_i64().unwrap() as u32).collect::<Vec<_>>();
                 assert!(ids.is_empty() || !ids.is_sorted());
                 let indices = UInt32Array::from(ids);
                 for (chunk_size, group) in [(7, "65536"), (30, "8"), (crate::stream::DEFAULT_CHUNK, "65536")] {
-                    let what = format!("{method:?}, {:?}, chunks of {chunk_size}, groups of {group}", translate.where_clause);
-                    let mut options = ConvertOptions { translate: translate.clone(), chunk_size, sort: Some(method), ..Default::default() };
+                    let what = format!("{method:?}, {by_bbox}, {name}, chunks of {chunk_size}, groups of {group}");
+                    let mut options = ConvertOptions {
+                        translate: translate.clone(),
+                        chunk_size,
+                        sort: (!by_bbox).then_some(method),
+                        ..Default::default()
+                    };
+                    options.write.parquet.sort_by_bbox = by_bbox;
                     options.write.parquet.set("ROW_GROUP_SIZE", group).unwrap();
                     convert(&path("in.parquet"), &path("out.parquet"), &options).unwrap();
                     let written = read(&path("out.parquet"));
@@ -681,22 +734,61 @@ mod tests {
         }
     }
 
-    /// Operations that renumber the features or add fields to them, and rows sorted by bounding
-    /// box, are written from the features, as before.
+    /// Rows sorted by bounding box leave the `geo` metadata as it is unsorted, in WKB and in GeoArrow, and
+    /// are refused when they, with their columns, would take more than half the memory.
+    #[test]
+    fn rows_sorted_by_bbox_keep_the_metadata_and_the_memory_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        // Multipoints far away come before points near the origin, as the types are listed.
+        let geometry = BinaryArray::from_iter_values((0..ROWS).map(|i| {
+            let c = Coord::xy((ROWS - i) as f64, (i * 61 % 20) as f64);
+            if i < 50 { Geometry::MultiPoint(vec![c]).to_wkb() } else { Geometry::Point(c).to_wkb() }
+        }));
+        let batch = source();
+        let (schema, mut columns) = (batch.schema(), batch.columns().to_vec());
+        columns[schema.index_of("geometry").unwrap()] = Arc::new(geometry);
+        write_source(&path("in.parquet"), &RecordBatch::try_new(schema, columns).unwrap());
+        let convert_with = |encoding: &str, sorted: bool| {
+            let mut options = ConvertOptions { chunk_size: 30, ..Default::default() };
+            options.write.parquet.set("GEOMETRY_ENCODING", encoding).unwrap();
+            options.write.parquet.sort_by_bbox = sorted;
+            convert(&path("in.parquet"), &path("out.parquet"), &options)
+        };
+        let geo = || {
+            let meta = ArrowReaderMetadata::load(&std::fs::File::open(path("out.parquet")).unwrap(), Default::default()).unwrap();
+            let pairs = meta.metadata().file_metadata().key_value_metadata().unwrap().clone();
+            let text = pairs.into_iter().find(|kv| kv.key == "geo").unwrap().value.unwrap();
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()
+        };
+        for encoding in ["WKB", "GEOARROW"] {
+            convert_with(encoding, false).unwrap();
+            let (plain, first) = (geo(), read(&path("out.parquet")).column(0).clone());
+            convert_with(encoding, true).unwrap();
+            assert_eq!(geo(), plain, "{encoding}");
+            let sorted = read(&path("out.parquet"));
+            assert_ne!(sorted.column(0), &first, "{encoding}");
+            assert_eq!(sorted.column_by_name("small").unwrap().data_type(), &DataType::Int8, "{encoding}");
+        }
+        std::fs::remove_file(path("out.parquet")).unwrap();
+        let limited = |bytes| crate::dataset::fallible::with_usable_memory(Some(bytes), || convert_with("WKB", true));
+        // A row takes about 900 bytes: its feature, and its columns counted twice.
+        let refused = limited(100_000).unwrap_err();
+        assert!(matches!(&refused, crate::Error::ResourceLimit(m) if m.contains("SORT_BY_BBOX")), "{refused}");
+        assert!(!std::path::Path::new(&path("out.parquet")).exists());
+        limited(400_000).unwrap();
+    }
+
+    /// Operations that renumber the features or add fields to them are written from the features, as
+    /// before.
     #[test]
     fn conversions_that_do_not_keep_the_rows_write_the_values_of_the_features() {
         let dir = tempfile::tempdir().unwrap();
         let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
         write_source(&path("in.parquet"), &source());
-        for (op, sorted, rows) in [
-            (Some(GeometryOp::Singlepart), false, 150),
-            (Some(GeometryOp::Vertices), false, 150),
-            (Some(GeometryOp::Validity), false, 100),
-            (None, true, 100),
-        ] {
-            let mut options =
-                ConvertOptions { translate: Translate { geometry_op: op.clone(), ..Default::default() }, ..Default::default() };
-            options.write.parquet.sort_by_bbox = sorted;
+        for (op, rows) in [(GeometryOp::Singlepart, 150), (GeometryOp::Vertices, 150), (GeometryOp::Validity, 100)] {
+            let options =
+                ConvertOptions { translate: Translate { geometry_op: Some(op.clone()), ..Default::default() }, ..Default::default() };
             convert(&path("in.parquet"), &path("out.parquet"), &options).unwrap();
             let written = read(&path("out.parquet"));
             assert_eq!(written.num_rows(), rows, "{op:?}");
@@ -720,8 +812,10 @@ mod tests {
         push(10..20, 0);
         assert_eq!(push(20..40, 30), 4, "the bytes of a row kept");
         assert_eq!(push(40..50, 50), 0);
+        assert_eq!(stored.bytes(), 120);
         stored.drop_before(12);
-        assert_eq!(stored.rows().len(), 2);
+        assert_eq!(stored.queue().rows.len(), 2);
+        assert_eq!(stored.bytes(), 80);
         let features = [17, 19, 19, 30, 31].map(|fid| feature(fid).unwrap());
         let parts = stored.split(&features);
         assert_eq!(parts.iter().map(|p| p.len()).collect::<Vec<_>>(), [3, 2]);
@@ -729,7 +823,8 @@ mod tests {
         assert_eq!(stored.columns(parts[1]).unwrap()[0].as_ref(), &Int32Array::from(vec![30, 31]) as &dyn Array);
         assert!(stored.columns(&[feature(25).unwrap()]).is_err());
         stored.drop_before(30);
-        assert_eq!(stored.rows().len(), 1);
+        assert_eq!(stored.queue().rows.len(), 1);
+        assert_eq!(stored.bytes(), 40);
     }
 
     /// A sparse contiguous subset of a large batch is compacted instead of pinning the full

@@ -3985,7 +3985,9 @@ pub struct ConvertOptions {
     /// How to treat an existing output.
     pub mode: WriteMode,
     /// Write the features of each layer in this order (see [`crate::ops::vector_geom::sort`]): they
-    /// are held in memory to be sorted, with all their attributes.
+    /// are held in memory to be sorted, with all their attributes. For a GeoParquet output with
+    /// `SORT_BY_BBOX=YES` (`ParquetOptions::sort_by_bbox`), `SORT_BY_BBOX` (Hilbert order) takes
+    /// precedence.
     pub sort: Option<crate::ops::vector_geom::SortMethod>,
 }
 
@@ -4294,7 +4296,7 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     // Between GeoParquet files, neither: the columns are written as the source stores them. Only a
     // GeoArrow geometry column takes its type from the features.
     #[cfg(feature = "parquet")]
-    let stores = driver == VectorDriver::Parquet && !options.write.parquet.sort_by_bbox && options.translate.keeps_rows();
+    let stores = driver == VectorDriver::Parquet && options.translate.keeps_rows();
     #[cfg(not(feature = "parquet"))]
     let stores = false;
     let unprofiled = stores && options.write.parquet.geometry_encoding == Default::default();
@@ -4336,7 +4338,14 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
         }
         None => profile,
     };
-    let sort = options.sort;
+    // Sorted here, with the stored columns: the writer would sort the features alone.
+    #[cfg(feature = "parquet")]
+    let mut write = write;
+    #[cfg(feature = "parquet")]
+    let by_bbox = stored.is_some() && std::mem::take(&mut write.parquet.sort_by_bbox);
+    #[cfg(not(feature = "parquet"))]
+    let by_bbox = false;
+    let sort = if by_bbox { Some(crate::ops::vector_geom::SortMethod::Hilbert) } else { options.sort };
     let mut next = move || {
         if translator.is_done() {
             return Ok(None);
@@ -4351,14 +4360,38 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     };
     let written = if let Some(method) = sort {
         let mut features = Vec::new();
+        #[cfg(feature = "parquet")]
+        let mut stored = profile.as_mut().and_then(|p| p.stored.as_mut()).filter(|_| by_bbox);
+        #[cfg(feature = "parquet")]
+        let mut held = 0usize;
         while let Some(c) = next()? {
+            #[cfg(feature = "parquet")]
+            if let Some(stored) = &mut stored {
+                // As `WholeSink::hold`, the columns counted twice as the text of a feature is.
+                held = c.features.iter().map(held_bytes).fold(held, usize::saturating_add);
+                let count = features.len() + c.features.len();
+                check_held(held.saturating_add(stored.bytes().saturating_mul(2)), count, crate::usable_memory())?;
+                if options.write.parquet.geometry_encoding == Default::default() {
+                    for g in c.features.iter().filter_map(|f| f.geometry.as_ref()) {
+                        let (z, m) = crate::vector::geometry_dims(g);
+                        crate::drivers::vector::profile::add_type_name(&mut stored.type_names, g.geom_type(), z, m);
+                    }
+                }
+            }
             features.extend(c.features);
         }
+        drop(next);
         #[cfg(feature = "parquet")]
-        if let Some(stored) = profile.as_mut().and_then(|p| p.stored.as_mut())
-            && !stored.write_in_any_order()?
-        {
-            return convert_whole(src, dst, options);
+        if let Some(stored) = profile.as_mut().and_then(|p| p.stored.as_mut()) {
+            let can_sort = stored.write_in_any_order()?;
+            if can_sort && by_bbox {
+                check_held(held.saturating_add(stored.bytes().saturating_mul(2)), features.len(), crate::usable_memory())?;
+            }
+            if !can_sort {
+                drop(features);
+                drop(profile);
+                return convert_whole(src, dst, options);
+            }
         }
         let mut sorted = crate::ops::vector_geom::sorted(features, method).peekable();
         let next = || {
