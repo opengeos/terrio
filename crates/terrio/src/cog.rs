@@ -5497,6 +5497,8 @@ impl TiffRaster {
         if misses.is_empty() {
             return Ok(out);
         }
+        // Several, which this thread alone decodes: it writes all of their buffers.
+        let _populating = (misses.len() > 1 && crate::par::threads() == 1).then(crate::hugepage_alloc::Populating::new);
         // A strip that takes more than the chunk limit (an image stored as one strip, as TIFF 6.0
         // allows) is read by the rows the window needs, a few at a time, when those rows fit the
         // limit: the limit then bounds what the read holds, not what the strip declares.
