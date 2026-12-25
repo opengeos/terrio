@@ -102,6 +102,11 @@ pub struct VectorTranslateOptions {
     pub geometry_type: Option<GeometryConversion>,
     /// `-explodecollections`: write each part of multi-part geometries as its own feature.
     pub explode_collections: bool,
+    /// Clip the features to this region, after exploding collections and before the geometry
+    /// operation: those outside are left out, and the parts of one keep its `fid` and attributes
+    /// (see [`crate::ops::vector_clip::clip`]).
+    #[cfg(feature = "vector-ops")]
+    pub clip: Option<Box<crate::ops::vector_clip::ClipRegion>>,
     /// A per-feature geometry operation, applied after exploding collections and before the
     /// geometry type conversion and reprojection: `-simplify` and `-segmentize`, or any
     /// [`crate::ops::vector_geom::GeometryOp`]. A simplification that fails leaves the geometry
@@ -122,12 +127,16 @@ pub struct VectorTranslateOptions {
 
 impl VectorTranslateOptions {
     /// Whether translating needs the geometries the reader decodes: `false` when `-nlt NONE`
-    /// drops them and no option uses them first (a spatial filter, exploding collections, a
-    /// geometry operation, a `-sql` statement). A GeoParquet reader then fetches no geometry
+    /// drops them and no option uses them first (a spatial filter, exploding collections, a clip,
+    /// a geometry operation, a `-sql` statement). A GeoParquet reader then fetches no geometry
     /// column chunk. A standalone `-where` clause cannot test the geometry (it refuses
     /// `geometry` unless a field has that name), so one that names `geometry` or does not parse
     /// keeps the geometry read only as a conservative guard.
     pub fn reads_geometry(&self) -> bool {
+        #[cfg(feature = "vector-ops")]
+        if self.clip.is_some() {
+            return true;
+        }
         self.geometry_type != Some(GeometryConversion::NoGeometry)
             || self.spatial_filter.is_some()
             || self.explode_collections
@@ -253,6 +262,8 @@ pub struct Translator {
     taken: usize,
     next_fid: u64,
     mapping: Option<Vec<usize>>,
+    #[cfg(feature = "vector-ops")]
+    clip: Option<crate::ops::vector_clip::Mask>,
     schema: Layer,
 }
 
@@ -318,8 +329,28 @@ impl Translator {
         if let Some(op) = &o.geometry_op {
             op.validate()?;
         }
-        let mut t =
-            Self { src, options: o.clone(), filter, spatial, limit, taken: 0, next_fid: 1, mapping, schema: Layer::new(String::new()) };
+        #[cfg(feature = "vector-ops")]
+        let clip = match &o.clip {
+            Some(region) => {
+                let mut layer = crate::ops::geometry::header(&src, src.geom_type);
+                src_srs.apply_to_layer(&mut layer);
+                Some(crate::ops::vector_clip::region_mask(&layer, region)?)
+            }
+            None => None,
+        };
+        let mut t = Self {
+            src,
+            options: o.clone(),
+            filter,
+            spatial,
+            limit,
+            taken: 0,
+            next_fid: 1,
+            mapping,
+            #[cfg(feature = "vector-ops")]
+            clip,
+            schema: Layer::new(String::new()),
+        };
         t.schema = t.finish(t.empty())?;
         Ok(t)
     }
@@ -393,6 +424,15 @@ impl Translator {
     /// The geometry conversion, reprojection, CRS assignment and renaming of a chunk.
     fn finish(&mut self, mut out: Layer) -> Result<Layer> {
         let o = &self.options;
+        #[cfg(feature = "vector-ops")]
+        if let Some(mask) = &self.clip {
+            if o.explode_collections {
+                out.geom_type = out.geom_type.map(GeometryType::to_single);
+            }
+            out.features = crate::ops::vector_clip::clip_features(&out.features, out.geom_type, mask)?;
+            // The mask strokes curves, so the parts are straight.
+            out.geom_type = out.geom_type.map(GeometryType::to_linear);
+        }
         if let Some(op) = &o.geometry_op {
             let base_fields = out.schema.len();
             op.extend_schema(&mut out)?;
@@ -975,6 +1015,57 @@ fn is_empty_json_array(s: &str) -> bool {
 mod tests {
     use super::*;
     use crate::vector::{FieldDef, FieldType};
+
+    /// A clip beside other options gives the clip of what they make of the layer, before the
+    /// reprojection, each part with the id of its feature.
+    #[cfg(feature = "vector-ops")]
+    #[test]
+    fn a_clip_applies_after_the_other_options() {
+        use crate::ops::vector_clip::{ClipRegion, clip};
+        let region = ClipRegion::bbox([0., 0., 2., 2.], None).unwrap();
+        for ty in [None, Some(GeometryType::MultiPolygon)] {
+            let mut layer = Layer::new("in").with_epsg(4326);
+            layer.geom_type = ty;
+            for name in ["a", "b", "c"] {
+                layer.add_field(FieldDef::new(name, FieldType::Integer));
+            }
+            let wkts = [
+                "MULTIPOLYGON (((0 0,1 0,1 1,0 0)),((1 1,3 1,3 3,1 1)))",
+                "MULTIPOLYGON (((5 5,6 5,6 6,5 5)))",
+                "MULTIPOLYGON (((0.2 -1,1.8 -1,1.8 1,1.2 1,1.2 -0.5,0.8 -0.5,0.8 1,0.2 1,0.2 -1)))",
+            ];
+            for (i, wkt) in wkts.iter().enumerate() {
+                let attributes = (0..3).map(|k| FieldValue::Integer(10 * i as i64 + k)).collect();
+                layer.features.push(Feature { fid: i as u64 + 7, geometry: Some(Geometry::from_wkt(wkt).unwrap()), attributes });
+            }
+            for explode_collections in [false, true] {
+                for select in [None, Some(vec!["c".to_string()])] {
+                    for where_clause in [None, Some("a >= 10".to_string())] {
+                        for dst_srs in [None, Some(SpatialRef::from_epsg(3857).unwrap())] {
+                            let o = VectorTranslateOptions {
+                                explode_collections,
+                                select: select.clone(),
+                                where_clause: where_clause.clone(),
+                                ..Default::default()
+                            };
+                            let others = translate(std::slice::from_ref(&layer), &o).unwrap();
+                            let clipped = clip(&others[0], &region).unwrap();
+                            let to = VectorTranslateOptions { dst_srs: dst_srs.clone(), ..Default::default() };
+                            let expected = translate(&[clipped], &to).unwrap().remove(0);
+                            let with_clip = VectorTranslateOptions { clip: Some(Box::new(region.clone())), dst_srs, ..o.clone() };
+                            let got = translate(std::slice::from_ref(&layer), &with_clip).unwrap().remove(0);
+                            let header = |l: &Layer| format!("{:?} {:?} {:?}", l.geom_type, l.crs, l.schema.fields());
+                            assert_eq!(header(&got), header(&expected), "{o:?}");
+                            let rows =
+                                |l: &Layer| l.features.iter().map(|f| (f.geometry.clone(), f.attributes.clone())).collect::<Vec<_>>();
+                            assert_eq!(rows(&got), rows(&expected), "{o:?}");
+                            assert!(!got.features.is_empty() && got.features.iter().all(|f| [7, 9].contains(&f.fid)), "{o:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[cfg(feature = "xlsx")]
     #[test]

@@ -589,6 +589,10 @@ pub(crate) struct TiffOptions {
     /// `MEMRasterBand::CreateMaskBand` creates (rasterio's buffered COG writes, private option
     /// `@MASK_WITHOUT_DATASET`): see [`mask_levels`].
     pub mask_without_dataset: bool,
+    /// A GeoTIFF of the same pixels and layout, whose full-resolution blocks are copied rather than
+    /// encoded again (private option `@ENCODED_BLOCKS`): the one `terrio.rio` wrote row by row
+    /// before overviews were asked for.
+    pub encoded_blocks: Option<String>,
     /// The 92 values of the `RPCCoefficientTag`, or none.
     pub rpc: Vec<f64>,
     /// The parameters of LERC and JPEG.
@@ -680,7 +684,7 @@ fn is_known_creation_option(key: &str, cog: bool) -> bool {
         "@COPY_SRC_OVERVIEW_LEVEL",
         "@MASK_WITHOUT_DATASET",
     ];
-    const GTIFF_ONLY: &[&str] = &["TILED", "BLOCKXSIZE", "BLOCKYSIZE"];
+    const GTIFF_ONLY: &[&str] = &["TILED", "BLOCKXSIZE", "BLOCKYSIZE", "@ENCODED_BLOCKS"];
     let matches = |list: &[&str]| list.iter().any(|k| key.eq_ignore_ascii_case(k));
     matches(COMMON) || if cog { matches(COG_ONLY) } else { matches(GTIFF_ONLY) }
 }
@@ -782,6 +786,7 @@ impl Default for TiffOptions {
             gcps: Vec::new(),
             mask: None,
             mask_without_dataset: false,
+            encoded_blocks: None,
             rpc: Vec::new(),
             codec: CodecParams::default(),
             complex: false,
@@ -1058,6 +1063,7 @@ impl TiffOptions {
             gcps: options.gcps.clone(),
             mask: options.mask.clone(),
             rpc: options.rpc.clone(),
+            encoded_blocks: co("@ENCODED_BLOCKS").map(str::to_string),
             ..Default::default()
         };
         o.nbits = parse_nbits(options)?;
@@ -1970,7 +1976,12 @@ fn prepare(raster: &Raster, opts: &TiffOptions) -> Result<Prepared> {
     for (i, level) in levels.iter().enumerate() {
         // `SPARSE_OK` leaves out blocks of the full-resolution image only.
         let empty = (opts.sparse && i == 0).then(|| opts.nodata_as_read(raster.data_type).unwrap_or(0.0));
-        let mut img = level.sparse_image(raster.data_type, opts.compression, &opts.codec, &layout, empty)?;
+        // Blocks that cannot be reused are encoded, as without the option.
+        let reused = opts.encoded_blocks.as_ref().filter(|_| i == 0);
+        let mut img = match reused.map(|path| encoded_image(path, level, raster.data_type, opts.compression, &layout)) {
+            Some(Ok(img)) => img,
+            _ => level.sparse_image(raster.data_type, opts.compression, &opts.codec, &layout, empty)?,
+        };
         img.report_clipping();
         if i > 0 {
             img.tags.push((254, Value::Longs(vec![1])));
@@ -2018,6 +2029,54 @@ fn prepare(raster: &Raster, opts: &TiffOptions) -> Result<Prepared> {
     let data_len: u64 = images.iter().flat_map(|i| i.chunks.iter()).map(|c| c.len() as u64 + 8).sum();
     let big = opts.bigtiff.bigtiff(image, opts.compression != Compression::None, FileSize::Known(data_len))?;
     Ok(Prepared { images, big, cog: opts.cog })
+}
+
+/// The full-resolution image `level`, its blocks read from `path` ([`TiffOptions::encoded_blocks`]).
+///
+/// # Errors
+/// When the file cannot be read, or is not laid out as this one.
+fn encoded_image(path: &str, level: &Level, t: DataType, compression: Compression, layout: &Layout) -> Result<Image> {
+    use crate::drivers::gtiff_update::{Entry, parse};
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
+    let tiff = parse(&mut file)?;
+    let samples = if layout.planar { layout.parts } else { level.bands };
+    let (w, h) = match layout.tile {
+        Some((w, h)) => (w as usize, h as usize),
+        None => (level.cols, strip_rows(layout.rows_per_strip, level.rows, level.cols * samples * t.size_bytes(), compression)),
+    };
+    let tags = structural_tags(level.cols, level.rows, level.bands, t, compression, layout, w, h);
+    let differs = || Error::InvalidData(format!("the blocks of '{path}' are not those of this GeoTIFF"));
+    let dir = tiff.dirs.first().ok_or_else(differs)?;
+    // But for the colors and the alpha band, which do not shape the blocks of lossless codecs. The
+    // tags given have no predictor (317) when there is none.
+    if matches!(compression, Compression::Jpeg | Compression::Jxl | Compression::WebP)
+        || dir.get(317).map_or(vec![1], Entry::uints) != [u64::from(layout.predictor)]
+        || tags
+            .iter()
+            .any(|(tag, v)| !matches!(tag, 262 | 338) && dir.get(*tag).map(Entry::uints) != Some(Entry::new(*tag, v, tiff.big).uints()))
+    {
+        return Err(differs());
+    }
+    let (offsets, counts) = dir.chunks();
+    let planes = if layout.planar { level.bands / layout.parts } else { 1 };
+    if offsets.len() != planes * level.cols.div_ceil(w) * level.rows.div_ceil(h)
+        || offsets.len() != counts.len()
+        || counts.iter().fold(0, |sum: u64, n| sum.saturating_add(*n)) > std::fs::metadata(path)?.len()
+    {
+        return Err(differs());
+    }
+    let mut chunks = Vec::with_capacity(offsets.len());
+    for (at, n) in offsets.into_iter().zip(counts) {
+        if at == 0 {
+            return Err(differs());
+        }
+        let mut chunk = vec![0; n as usize];
+        file.seek(SeekFrom::Start(at))?;
+        file.read_exact(&mut chunk)?;
+        chunks.push(chunk);
+    }
+    Ok(Image { tags, chunks, tiled: layout.tile.is_some(), clipped_bits: None })
 }
 
 /// Adds the area-matched overviews of `sizes` (with nominal decimation `factors`) to `levels`, each
@@ -3396,6 +3455,51 @@ impl GeoTiffWriter {
         }
         self.remote.map_or(Ok(()), crate::vsi::RemoteFile::send)
     }
+
+    /// Replaces the header the file is finished with: the georeferencing, nodata, metadata, color
+    /// table and the like, which a caller may learn once it has written pixels. The rows written
+    /// stay as they are, so what shapes them (size, data type, blocks, compression) must not change.
+    /// When `options` ask for the internal mask the writer was created without, the mask of the rows
+    /// written comes next ([`Self::write_late_mask`]).
+    ///
+    /// # Errors
+    /// For a COG, or when the new header does not fit the rows written: the writer is then as it was.
+    #[doc(hidden)]
+    pub fn replace_header(&mut self, header: &crate::RasterDataset, options: &crate::RasterWriteOptions) -> Result<()> {
+        match &mut self.inner {
+            RowWriter::Tiff(t) => t.replace_header(header, options),
+            RowWriter::Cog(_) => Err(Error::Unsupported("the header of a COG is not replaced".into())),
+        }
+    }
+
+    /// Appends the mask (0 for invalid) of rows written before [`Self::replace_header`] asked for
+    /// one, from the top: whole block rows at a time, all of them before any other row.
+    ///
+    /// # Errors
+    /// When the rows are not whole block rows already written, or the file cannot be written.
+    #[doc(hidden)]
+    pub fn write_late_mask(&mut self, mask: &[u8]) -> Result<()> {
+        match &mut self.inner {
+            RowWriter::Tiff(t) => t.write_late_mask(mask),
+            RowWriter::Cog(_) => Err(Error::Unsupported("the mask of a COG comes with its rows".into())),
+        }
+    }
+
+    /// Closes a new local GeoTIFF before all its rows are given, so that those written can be read
+    /// back; the others read as nodata, or 0.
+    ///
+    /// # Errors
+    /// For a COG, an object, a file written over another or one with a mask, which are only finished
+    /// whole, after part of a row of blocks, and when the file cannot be written.
+    #[doc(hidden)]
+    pub fn finish_incomplete(self) -> Result<()> {
+        match self.inner {
+            RowWriter::Tiff(t) if self.remote.is_none() && self.staged.is_none() && t.mask.is_none() && t.pending_rows == 0 => {
+                t.finish_rows(false)
+            }
+            _ => Err(Error::Unsupported("only a new local GeoTIFF is closed with rows missing".into())),
+        }
+    }
 }
 
 /// The COG `create` writes in rows: as `crate::write_raster_dataset` writes it, without explicit
@@ -3429,6 +3533,23 @@ impl std::fmt::Debug for TiffRows {
     }
 }
 
+/// What a [`TiffRows`] decides from its header and options before it writes anything.
+struct RowPlan {
+    tags: Vec<(u16, Value)>,
+    layout: Layout,
+    block_rows: usize,
+    chunk_w: usize,
+    across: usize,
+    /// The number of chunks, of every plane.
+    chunks: usize,
+    compression: Compression,
+    codec: CodecParams,
+    big: bool,
+    with_mask: bool,
+    empty: Option<f64>,
+    fill: f64,
+}
+
 impl TiffRows {
     /// Creates the file. `header` describes the raster (its size, bands, data type,
     /// georeferencing, CRS, nodata and metadata); its pixels are not read. `options` are those of
@@ -3445,6 +3566,57 @@ impl TiffRows {
         options: &crate::RasterWriteOptions,
         sidecar: Option<&[Option<f64>]>,
     ) -> Result<Self> {
+        let RowPlan { tags, layout, block_rows, chunk_w, across, chunks: n, compression, codec, big, with_mask, empty, fill } =
+            Self::plan(path, header, options, sidecar)?;
+        let r = &header.raster;
+        let (cols, rows, bands) = (r.cols, r.rows, r.bands);
+        let offsets = crate::dataset::fallible::filled(n, 0u64, "GeoTIFF chunk offsets")?;
+        let counts = crate::dataset::fallible::filled(n, 0u64, "GeoTIFF chunk sizes")?;
+        let mut file = std::io::BufWriter::with_capacity(1 << 20, create_replacing(path)?);
+        let head: Vec<u8> = if big {
+            [b"II".as_slice(), &43u16.to_le_bytes(), &8u16.to_le_bytes(), &0u16.to_le_bytes(), &0u64.to_le_bytes()].concat()
+        } else {
+            [b"II".as_slice(), &42u16.to_le_bytes(), &0u32.to_le_bytes()].concat()
+        };
+        file.write_all(&head)?;
+        Ok(Self {
+            file,
+            pos: head.len() as u64,
+            big,
+            cols,
+            rows,
+            bands,
+            data_type: r.data_type,
+            compression,
+            codec,
+            layout,
+            block_rows,
+            chunk_w,
+            across,
+            offsets,
+            counts,
+            pending: RasterData::new_filled(r.data_type, 0, 0.0),
+            pending_mask: Vec::new(),
+            pending_rows: 0,
+            rows_done: 0,
+            failed: false,
+            tags,
+            mask: with_mask.then(|| (Vec::new(), Vec::new())),
+            empty,
+            fill,
+            // Every eighth of the limit.
+            write_back: crate::dataset::fallible::resident_limit().map(|limit| limit / 8),
+            synced: 0,
+        })
+    }
+
+    /// Checks the header and the options, and plans the file ([`TiffRows::create`]).
+    fn plan(
+        path: &str,
+        header: &crate::RasterDataset,
+        options: &crate::RasterWriteOptions,
+        sidecar: Option<&[Option<f64>]>,
+    ) -> Result<RowPlan> {
         if matches!(options.driver, Some(d) if d != crate::formats::RasterDriver::GTiff) {
             return Err(Error::Unsupported("rasters are written in rows as GeoTIFFs only".into()));
         }
@@ -3525,44 +3697,65 @@ impl TiffRows {
             .and_then(|n| n.checked_add(1 << 20));
         crate::dataset::fallible::check_usable(index_bytes, || "a GeoTIFF chunk index and directory are too large to allocate".into())
             .map_err(Error::ResourceLimit)?;
-        let offsets = crate::dataset::fallible::filled(n, 0u64, "GeoTIFF chunk offsets")?;
-        let counts = crate::dataset::fallible::filled(n, 0u64, "GeoTIFF chunk sizes")?;
-        let mut file = std::io::BufWriter::with_capacity(1 << 20, create_replacing(path)?);
-        let head: Vec<u8> = if big {
-            [b"II".as_slice(), &43u16.to_le_bytes(), &8u16.to_le_bytes(), &0u16.to_le_bytes(), &0u64.to_le_bytes()].concat()
-        } else {
-            [b"II".as_slice(), &42u16.to_le_bytes(), &0u32.to_le_bytes()].concat()
-        };
-        file.write_all(&head)?;
-        Ok(Self {
-            file,
-            pos: head.len() as u64,
-            big,
-            cols,
-            rows,
-            bands,
-            data_type: r.data_type,
-            compression: opts.compression,
-            codec: opts.codec,
+        Ok(RowPlan {
+            tags,
             layout,
             block_rows,
             chunk_w,
             across,
-            offsets,
-            counts,
-            pending: RasterData::new_filled(r.data_type, 0, 0.0),
-            pending_mask: Vec::new(),
-            pending_rows: 0,
-            rows_done: 0,
-            failed: false,
-            tags,
-            mask: with_mask.then(|| (Vec::new(), Vec::new())),
+            chunks: n,
+            compression: opts.compression,
+            codec: opts.codec,
+            big,
+            with_mask,
             empty: opts.sparse.then(|| opts.nodata_as_read(r.data_type).unwrap_or(0.0)),
             fill: opts.nodata.unwrap_or(0.0),
-            // Every eighth of the limit.
-            write_back: crate::dataset::fallible::resident_limit().map(|limit| limit / 8),
-            synced: 0,
         })
+    }
+
+    /// Replaces the header the file is finished with ([`GeoTiffWriter::replace_header`]).
+    fn replace_header(&mut self, header: &crate::RasterDataset, options: &crate::RasterWriteOptions) -> Result<()> {
+        if self.failed {
+            return Err(Error::InvalidData("a block row of the GeoTIFF failed to be written".into()));
+        }
+        let new = Self::plan("", header, options, None)?;
+        let r = &header.raster;
+        let blocks = |l: &Layout| (l.tile, l.planar, l.predictor, l.parts, l.nbits);
+        let same = (r.cols, r.rows, r.bands, r.data_type) == (self.cols, self.rows, self.bands, self.data_type)
+            && (new.compression, new.codec) == (self.compression, self.codec)
+            // The colors and the alpha band shape the blocks of these codecs only.
+            && (!matches!(self.compression, Compression::Jpeg | Compression::Jxl | Compression::WebP)
+                || effective_codec(&new.layout, &new.codec) == effective_codec(&self.layout, &self.codec))
+            && blocks(&new.layout) == blocks(&self.layout)
+            && (new.block_rows, new.chunk_w) == (self.block_rows, self.chunk_w)
+            && new.empty.map(f64::to_bits) == self.empty.map(f64::to_bits)
+            && (new.with_mask || self.mask.is_none());
+        if !same || self.pending_rows > 0 {
+            return Err(Error::InvalidArgument("the header does not fit the rows already written".into()));
+        }
+        (self.tags, self.fill) = (new.tags, new.fill);
+        self.layout = new.layout;
+        if new.with_mask {
+            self.mask.get_or_insert_default();
+        }
+        Ok(())
+    }
+
+    /// The rows written whose mask is still to come ([`GeoTiffWriter::write_late_mask`]).
+    fn unmasked_rows(&self) -> std::ops::Range<usize> {
+        let masked = self.mask.as_ref().map_or(self.rows_done, |(offsets, _)| offsets.len() / self.across * self.block_rows);
+        masked.min(self.rows_done)..self.rows_done
+    }
+
+    /// Appends the mask of rows already written ([`GeoTiffWriter::write_late_mask`]).
+    fn write_late_mask(&mut self, mask: &[u8]) -> Result<()> {
+        let (rows, left) = (mask.len() / self.cols, self.unmasked_rows());
+        if self.failed || mask.len() != rows * self.cols || rows > left.len() || (rows % self.block_rows != 0 && rows != left.len()) {
+            return Err(Error::InvalidArgument("the mask is not that of whole block rows already written".into()));
+        }
+        let written = if rows == 0 { Ok(()) } else { self.write_mask_rows(mask, rows) };
+        self.failed |= written.is_err();
+        written
     }
 
     /// The number of rows given so far.
@@ -3591,6 +3784,9 @@ impl TiffRows {
 
     fn validate_mask<'a>(&self, rows: usize, mask: Option<&'a [u8]>) -> Result<Option<&'a [u8]>> {
         let n = self.cols.checked_mul(rows).ok_or_else(|| Error::InvalidArgument("mask row size overflows".into()))?;
+        if !self.unmasked_rows().is_empty() {
+            return Err(Error::InvalidArgument("the mask of rows already written is missing".into()));
+        }
         match (&self.mask, mask) {
             (None, None) => Ok(None),
             (None, Some(_)) => Err(Error::InvalidArgument("the file has no mask: give its rows without one".into())),
@@ -4429,11 +4625,19 @@ impl TiffRows {
     ///
     /// # Errors
     /// When rows are missing, a block row failed to be written, or the file cannot be written.
-    pub fn finish(mut self) -> Result<()> {
+    pub fn finish(self) -> Result<()> {
+        self.finish_rows(true)
+    }
+
+    /// [`Self::finish`], and without `complete` with rows missing: their chunks are left out.
+    fn finish_rows(mut self, complete: bool) -> Result<()> {
         if self.failed {
             return Err(Error::InvalidData("a block row of the GeoTIFF failed to be written".into()));
         }
-        if self.rows_written() != self.rows {
+        if !self.unmasked_rows().is_empty() {
+            return Err(Error::InvalidArgument("the mask of rows already written is missing".into()));
+        }
+        if complete && self.rows_written() != self.rows {
             return Err(Error::InvalidArgument(format!("{} rows written of {}", self.rows_written(), self.rows)));
         }
         let tiled = self.layout.tile.is_some();
@@ -11472,6 +11676,123 @@ following conditions:
             assert_eq!(opts.sparse, !lossy, "{extra:?}");
             let warned: &[&str] = if lossy { &["SPARSE_OK is ignored with a lossy compression: every block is written"] } else { &[] };
             assert_eq!(crate::warnings::take(), warned, "{extra:?}");
+        }
+    }
+
+    /// A header, and a mask, given after rows make the file they make when given first (but for the
+    /// place of the mask's blocks); one that does not fit the rows is refused, and changes nothing.
+    #[test]
+    fn a_header_replaced_after_rows_is_the_one_in_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        let (cols, rows) = (50, 70);
+        let options = |interleave: &str, mask: bool| crate::RasterWriteOptions {
+            compression: Some("DEFLATE".into()),
+            creation_options: [("TILED", "YES"), ("BLOCKXSIZE", "16"), ("BLOCKYSIZE", "16"), ("INTERLEAVE", interleave)]
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .to_vec(),
+            mask: mask.then(Vec::new),
+            ..Default::default()
+        };
+        let header = |nodata: Option<f64>, metadata: Vec<(String, String)>| {
+            let cfg = crate::raster::RasterConfig {
+                cols,
+                rows,
+                bands: 2,
+                data_type: DataType::U16,
+                nodata: nodata.unwrap_or(0.0),
+                metadata,
+                ..Default::default()
+            };
+            crate::RasterDataset::new(Raster::new(cfg), nodata.is_some())
+        };
+        let data = RasterData::U16((0..2 * cols * rows).map(|i| (i % 251) as u16).collect());
+        let mask: Vec<u8> = (0..cols * rows).map(|i| if i % 7 == 0 { 0 } else { 255 }).collect();
+        let full = header(Some(7.0), vec![("model".into(), "a".repeat(5000))]);
+        for (interleave, masked) in [("PIXEL", false), ("BAND", false), ("PIXEL", true), ("BAND", true)] {
+            let given = masked.then_some(mask.as_slice());
+            let (first, late) = (path("first.tif"), path("late.tif"));
+            let mut w = GeoTiffWriter::create(&first, &full, &options(interleave, masked)).unwrap();
+            w.write_rows(&data, rows, given).unwrap();
+            w.finish().unwrap();
+            let mut w = GeoTiffWriter::create(&late, &header(None, Vec::new()), &options(interleave, false)).unwrap();
+            w.write_rows(&data.band_rows(rows, 0..48, cols, 2), 48, None).unwrap();
+            // Blocks, or a size, that are not those of the rows written.
+            let other = if interleave == "BAND" { "PIXEL" } else { "BAND" };
+            assert!(w.replace_header(&full, &options(other, masked)).is_err());
+            w.replace_header(&full, &options(interleave, masked)).unwrap();
+            let rest = data.band_rows(rows, 48..rows, cols, 2);
+            if let Some(m) = given {
+                // The mask of the rows written comes first, whole block rows at a time.
+                assert!(w.write_rows(&rest, rows - 48, Some(&m[48 * cols..])).is_err());
+                assert!(w.write_late_mask(&m[..10 * cols]).is_err());
+                w.write_late_mask(&m[..16 * cols]).unwrap();
+                w.write_late_mask(&m[16 * cols..48 * cols]).unwrap();
+                assert!(w.write_late_mask(&m[..16 * cols]).is_err());
+            }
+            w.write_rows(&rest, rows - 48, given.map(|m| &m[48 * cols..])).unwrap();
+            w.finish().unwrap();
+            let (a, b) = (crate::open_raster(&first).unwrap(), crate::open_raster(&late).unwrap());
+            assert_eq!(a.raster.data.to_f64_vec(), b.raster.data.to_f64_vec(), "{interleave}, mask {masked}");
+            assert_eq!((a.raster.metadata, a.has_nodata), (b.raster.metadata, b.has_nodata));
+            let read_mask = |p: &str| crate::LazyRaster::open(p).unwrap().read_mask(crate::Window::full(cols, rows), None).unwrap();
+            assert_eq!(read_mask(&late), read_mask(&first));
+            assert_eq!(read_mask(&late).is_some_and(|m| m[7] == 0), masked);
+            if !masked {
+                assert_eq!(std::fs::read(&first).unwrap(), std::fs::read(&late).unwrap());
+            }
+        }
+    }
+
+    /// The rows of a file closed early are read back, the others as 0; the blocks of a complete one
+    /// are used as they are by a GeoTIFF of the same pixels with overviews, and refused by another.
+    #[test]
+    fn blocks_already_encoded_are_read_back_and_reused() {
+        let (cols, rows) = (50, 70);
+        let data = RasterData::U16((0..2 * cols * rows).map(|i| (i % 251) as u16).collect());
+        for blocks in
+            [vec![("TILED", "YES"), ("BLOCKXSIZE", "16"), ("BLOCKYSIZE", "16")], vec![("BLOCKYSIZE", "5"), ("INTERLEAVE", "BAND")]]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+            let options = |more: &[(&str, &str)], overviews: Vec<usize>| crate::RasterWriteOptions {
+                compression: Some("DEFLATE".into()),
+                creation_options: blocks.iter().chain(more).map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+                overviews,
+                ..Default::default()
+            };
+            let cfg = crate::raster::RasterConfig { cols, rows, bands: 2, data_type: DataType::U16, ..Default::default() };
+            let mut dataset = crate::RasterDataset::new(Raster::new(cfg), false);
+            let part = path("part.tif");
+            let mut w = GeoTiffWriter::create(&part, &dataset, &options(&[], vec![])).unwrap();
+            let done = 2 * w.block_shape().0;
+            w.write_rows(&data.band_rows(rows, 0..done, cols, 2), done, None).unwrap();
+            w.finish_incomplete().unwrap();
+            let mut w = GeoTiffWriter::create(&path("pending.tif"), &dataset, &options(&[], vec![])).unwrap();
+            w.write_rows(&data.band_rows(rows, 0..1, cols, 2), 1, None).unwrap();
+            assert!(w.finish_incomplete().is_err());
+            let back = crate::open_raster(&part).unwrap().raster.data;
+            assert_eq!(back.band_rows(rows, 0..done, cols, 2).to_f64_vec(), data.band_rows(rows, 0..done, cols, 2).to_f64_vec());
+            assert!(back.band_rows(rows, done..rows, cols, 2).to_f64_vec().iter().all(|v| *v == 0.0));
+
+            let encoded = path("encoded.tif");
+            let mut w = GeoTiffWriter::create(&encoded, &dataset, &options(&[], vec![])).unwrap();
+            w.write_rows(&data, rows, None).unwrap();
+            w.finish().unwrap();
+            dataset.raster.data = data.clone();
+            let (whole, reused) = (path("whole.tif"), path("reused.tif"));
+            crate::write_raster_dataset(&dataset, &whole, &options(&[], vec![2, 4])).unwrap();
+            crate::write_raster_dataset(&dataset, &reused, &options(&[("@ENCODED_BLOCKS", &encoded)], vec![2, 4])).unwrap();
+            assert_eq!(std::fs::read(&whole).unwrap(), std::fs::read(&reused).unwrap());
+            // Encoded again from a file with blocks missing, or of another predictor.
+            let predicted = path("predicted.tif");
+            crate::write_raster_dataset(&dataset, &predicted, &options(&[("PREDICTOR", "2")], vec![])).unwrap();
+            for (file, predictor) in [(&part, "1"), (&encoded, "2"), (&predicted, "1")] {
+                crate::write_raster_dataset(&dataset, &whole, &options(&[("PREDICTOR", predictor)], vec![2])).unwrap();
+                let other = [("PREDICTOR", predictor), ("@ENCODED_BLOCKS", file.as_str())];
+                crate::write_raster_dataset(&dataset, &reused, &options(&other, vec![2])).unwrap();
+                assert_eq!(std::fs::read(&whole).unwrap(), std::fs::read(&reused).unwrap(), "{file}");
+            }
         }
     }
 

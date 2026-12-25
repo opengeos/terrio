@@ -3622,6 +3622,11 @@ features at a time when the input and output formats allow it, as `convert` does
 `sort` read whole layers, as GDAL does. The `vector-geom` conformance suite
 (`scripts/compare_vector_geom_with_gdal.py`) compares them with GDAL and GEOS on real data.
 
+`sort` from a GeoParquet file to another keeps the type of each attribute column, such as the lists of
+an embedding, `Float32` or small integers; a dictionary (a pandas `category`) stays one, with 32-bit
+keys instead of 8 or 16 bits. With `--append`, or when the output is the input, lists stay
+lists, but small integers become `Int32` and `Float32` becomes `Float64`.
+
 `simplify --tolerance` ports JTS 1.20.0's `TopologyPreservingSimplifier`, with adaptations
 checked against GDAL's GEOS-backed `OGRGeometry::SimplifyPreserveTopology`:
 Douglas-Peucker simplification of every line and
@@ -3806,6 +3811,11 @@ crossing itself comes out as one line per loop and tail, in the order along the
 source, and a piece that lines retrace is emitted once. A crossing takes the mean
 Z/M of its two segments; a vertex lying on another segment gives its own Z/M to
 the meeting.
+
+Between GeoParquet files, each attribute column keeps its type, such as the lists of an
+embedding, `Float32` or small integers (see [GeoParquet](formats.md#vectors)), and the features are
+clipped a chunk at a time. With `--append`, or when the output is the input, the layer is read
+whole: lists stay lists, but small integers become `Int32` and `Float32` becomes `Float64`.
 
 Invalid geometries are refused; repair them first with
 `make-valid`. From a local FlatGeobuf, GeoPackage or GeoParquet file, only the

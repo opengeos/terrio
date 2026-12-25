@@ -424,6 +424,60 @@ pub(crate) fn write_rows(
     with_warnings(py, || writer.write_rows(&data, rows, mask.as_deref()))
 }
 
+/// A raster in memory of the shape `(bands, rows, cols)`, of the samples `data` gives and whether
+/// they are complex.
+#[allow(clippy::too_many_arguments)]
+fn raster_of(
+    py: Python<'_>,
+    (bands, rows, cols): (usize, usize, usize),
+    data: impl FnOnce() -> PyResult<(RasterData, bool)>,
+    transform: [f64; 6],
+    crs: Option<&str>,
+    nodata: Option<NodataArg>,
+    metadata: Option<&Bound<'_, PyAny>>,
+    keep_nodata: bool,
+) -> PyResult<PyRaster> {
+    let metadata = metadata.map(string_pairs).transpose()?.unwrap_or_default();
+    let crs = crs.map(SpatialRef::parse_literal).transpose().py()?.unwrap_or_default();
+    let (data, complex) = data()?;
+    let bands = bands * if complex { 2 } else { 1 };
+    let dt = data.data_type();
+    let float = matches!(dt, DataType::F32 | DataType::F64);
+    let (mut declared, mut kept, mut lost) = (None, None, None);
+    match nodata {
+        Some(NodataArg { value, .. }) if keep_nodata => kept = Some(value),
+        // Exact integer checks on integer dtypes: reject out-of-range integers (including
+        // `2**64` on `uint64` and `2**63` on `int64`, which are exact in `f64`), and reject
+        // in-range integers that `f64` rounds except `u64::MAX` and `i64::MAX`, which core
+        // matches via the cast back.
+        Some(NodataArg { integer: Some((digits, exact)), value }) if !float => {
+            if !integer_fits_dtype(&digits, dt) {
+                lost = Some(format!("nodata value {digits} cannot be held by {} pixels; the raster has no nodata value", dt.as_str()));
+            } else if !exact
+                && !(dt == DataType::U64 && digits == u64::MAX.to_string())
+                && !(dt == DataType::I64 && digits == i64::MAX.to_string())
+            {
+                lost = Some(format!(
+                    "nodata value {digits} cannot be held exactly by a 64-bit float, as nodata is stored; the raster has no nodata value"
+                ));
+            } else {
+                declared = Some(value);
+            }
+        }
+        Some(NodataArg { value, .. }) => declared = Some(value),
+        None => {}
+    }
+    let mut ds = with_warnings(py, || terrio::dataset_from_array(data, bands, rows, cols, transform, &crs, declared))?;
+    issue_warnings(py, lost.into_iter().collect())?;
+    ds.raster.metadata = metadata;
+    ds.complex = complex;
+    if let Some(value) = kept {
+        ds.raster.nodata = value;
+        ds.has_nodata = true;
+    }
+    Ok(PyRaster::from_dataset(ds))
+}
+
 /// Complex band-major arrays become adjacent real/imaginary component planes.
 pub(crate) fn raster_array_data(array: &Bound<'_, PyUntypedArray>, target: Option<DataType>) -> PyResult<(RasterData, bool)> {
     let py = array.py();
@@ -1491,54 +1545,34 @@ impl PyRaster {
         // without dropping unrepresentable values or rounding float32.
         _keep_nodata: bool,
     ) -> PyResult<Self> {
-        let metadata = metadata.map(string_pairs).transpose()?.unwrap_or_default();
         let shape = array.shape().to_vec();
-        let (bands, rows, cols) = match shape[..] {
+        let shape = match shape[..] {
             [r, c] => (1, r, c),
             [b, r, c] => (b, r, c),
             _ => return Err(invalid(format!("expected a 2-D or 3-D array, got {} dimensions", shape.len()))),
         };
-        let crs = crs.map(SpatialRef::parse_literal).transpose().py()?.unwrap_or_default();
-        let target = complex_dtype
-            .map(|name| self::complex_dtype(name).ok_or_else(|| invalid(format!("unsupported complex sample type {name}"))))
-            .transpose()?;
-        let (data, complex) = raster_array_data(array, target)?;
-        let bands = bands * if complex { 2 } else { 1 };
-        let dt = data.data_type();
-        let float = matches!(dt, DataType::F32 | DataType::F64);
-        let (mut declared, mut kept, mut lost) = (None, None, None);
-        match nodata {
-            Some(NodataArg { value, .. }) if _keep_nodata => kept = Some(value),
-            // Exact integer checks on integer dtypes: reject out-of-range integers (including
-            // `2**64` on `uint64` and `2**63` on `int64`, which are exact in `f64`), and reject
-            // in-range integers that `f64` rounds except `u64::MAX` and `i64::MAX`, which core
-            // matches via the cast back.
-            Some(NodataArg { integer: Some((digits, exact)), value }) if !float => {
-                if !integer_fits_dtype(&digits, dt) {
-                    lost = Some(format!("nodata value {digits} cannot be held by {} pixels; the raster has no nodata value", dt.as_str()));
-                } else if !exact
-                    && !(dt == DataType::U64 && digits == u64::MAX.to_string())
-                    && !(dt == DataType::I64 && digits == i64::MAX.to_string())
-                {
-                    lost = Some(format!(
-                        "nodata value {digits} cannot be held exactly by a 64-bit float, as nodata is stored; the raster has no nodata value"
-                    ));
-                } else {
-                    declared = Some(value);
-                }
-            }
-            Some(NodataArg { value, .. }) => declared = Some(value),
-            None => {}
-        }
-        let mut ds = with_warnings(array.py(), || terrio::dataset_from_array(data, bands, rows, cols, transform, &crs, declared))?;
-        issue_warnings(array.py(), lost.into_iter().collect())?;
-        ds.raster.metadata = metadata;
-        ds.complex = complex;
-        if let Some(value) = kept {
-            ds.raster.nodata = value;
-            ds.has_nodata = true;
-        }
-        Ok(Self::from_dataset(ds))
+        let data = || {
+            let target = complex_dtype
+                .map(|name| self::complex_dtype(name).ok_or_else(|| invalid(format!("unsupported complex sample type {name}"))))
+                .transpose()?;
+            raster_array_data(array, target)
+        };
+        raster_of(array.py(), shape, data, transform, crs, nodata, metadata, _keep_nodata)
+    }
+
+    /// Creates a raster from the pixels of a file of real samples, read whole, with the header
+    /// given: `from_array` of them, without the array.
+    #[staticmethod]
+    fn _from_pixels_of(
+        py: Python<'_>,
+        path: &str,
+        transform: [f64; 6],
+        crs: Option<&str>,
+        nodata: Option<NodataArg>,
+        metadata: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let raster = py.detach_result(|| terrio::open_raster(path)).py()?.raster;
+        raster_of(py, (raster.bands, raster.rows, raster.cols), || Ok((raster.data, false)), transform, crs, nodata, metadata, true)
     }
 
     /// Writes the raster to a file.
@@ -2001,6 +2035,57 @@ pub struct PyGeoTiffWriter {
     complex: bool,
 }
 
+/// The header and options of a [`PyGeoTiffWriter`], from the arguments of its constructor.
+#[allow(clippy::too_many_arguments)]
+fn writer_header(
+    (width, height, count): (usize, usize, usize),
+    (data_type, complex): (DataType, bool),
+    transform: [f64; 6],
+    crs: Option<&str>,
+    nodata: Option<f64>,
+    metadata: Option<&Bound<'_, PyAny>>,
+    compress: Option<String>,
+    tile_size: Option<u32>,
+    bigtiff: bool,
+    options: Option<std::collections::BTreeMap<String, String>>,
+    band_metadata: Option<Vec<Bound<'_, PyDict>>>,
+    colormap: Option<Vec<[u8; 4]>>,
+    gcps: Option<Vec<GcpTuple>>,
+    rpc: Option<Vec<f64>>,
+    mask: bool,
+) -> PyResult<(RasterDataset, terrio::RasterWriteOptions)> {
+    let crs = crs.map(SpatialRef::parse_literal).transpose().py()?.unwrap_or_default();
+    let cfg = terrio::RasterConfig {
+        cols: 1,
+        rows: 1,
+        bands: 1,
+        nodata: nodata.unwrap_or(-9999.0),
+        data_type,
+        crs: crs.to_crs_info(),
+        metadata: metadata.map(string_pairs).transpose()?.unwrap_or_default(),
+        ..Default::default()
+    };
+    let mut raster = terrio::Raster::new(cfg);
+    raster.cols = width;
+    raster.rows = height;
+    raster.bands =
+        count.checked_mul(if complex { 2 } else { 1 }).ok_or_else(|| pyo3::exceptions::PyValueError::new_err("band count overflows"))?;
+    raster.data = RasterData::new_filled(data_type, 0, 0.0);
+    let mut header = RasterDataset::new(raster, nodata.is_some());
+    header.complex = complex;
+    header.set_geo_transform(transform);
+    let mut o = write_options(Some("GTiff"), compress, tile_size, bigtiff)?;
+    o.creation_options = validated_creation_options(options)?;
+    o.band_metadata = band_metadata.unwrap_or_default().iter().map(parse_band_metadata).collect::<PyResult<_>>()?;
+    o.color_table = promote_band1_color_table(&mut o.band_metadata, colormap.unwrap_or_default())?;
+    o.gcps = parse_gcps(gcps);
+    o.rpc = rpc.unwrap_or_default();
+    if mask {
+        o.mask = Some(Vec::new());
+    }
+    Ok((header, o))
+}
+
 #[pymethods]
 impl PyGeoTiffWriter {
     #[new]
@@ -2035,36 +2120,23 @@ impl PyGeoTiffWriter {
             return Err(invalid("the raster is empty"));
         }
         let (data_type, complex) = storage_type(dtype)?;
-        let crs = crs.map(SpatialRef::parse_literal).transpose().py()?.unwrap_or_default();
-        let cfg = terrio::RasterConfig {
-            cols: 1,
-            rows: 1,
-            bands: 1,
-            nodata: nodata.unwrap_or(-9999.0),
-            data_type,
-            crs: crs.to_crs_info(),
-            metadata: metadata.map(string_pairs).transpose()?.unwrap_or_default(),
-            ..Default::default()
-        };
-        let mut raster = terrio::Raster::new(cfg);
-        raster.cols = width;
-        raster.rows = height;
-        raster.bands = count
-            .checked_mul(if complex { 2 } else { 1 })
-            .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("band count overflows"))?;
-        raster.data = RasterData::new_filled(data_type, 0, 0.0);
-        let mut header = RasterDataset::new(raster, nodata.is_some());
-        header.complex = complex;
-        header.set_geo_transform(transform);
-        let mut o = write_options(Some("GTiff"), compress, tile_size, bigtiff)?;
-        o.creation_options = validated_creation_options(options)?;
-        o.band_metadata = band_metadata.unwrap_or_default().iter().map(parse_band_metadata).collect::<PyResult<_>>()?;
-        o.color_table = promote_band1_color_table(&mut o.band_metadata, colormap.unwrap_or_default())?;
-        o.gcps = parse_gcps(gcps);
-        o.rpc = rpc.unwrap_or_default();
-        if mask {
-            o.mask = Some(Vec::new());
-        }
+        let (header, o) = writer_header(
+            (width, height, count),
+            (data_type, complex),
+            transform,
+            crs,
+            nodata,
+            metadata,
+            compress,
+            tile_size,
+            bigtiff,
+            options,
+            band_metadata,
+            colormap,
+            gcps,
+            rpc,
+            mask,
+        )?;
         let inner = crate::with_warnings(py, || terrio::GeoTiffWriter::create(path, &header, &o))?;
         Ok(Self { inner: Some(inner), width, height, count, data_type, complex })
     }
@@ -2204,5 +2276,63 @@ impl PyGeoTiffWriter {
     /// Closes the file without completing it: one for an object store is removed, and not sent.
     fn _discard(&mut self) {
         self.inner = None;
+    }
+
+    /// Replaces what the constructor was given but the size, data type and path, for a header
+    /// known once pixels are written. With `mask`, the mask of the rows written follows, given to
+    /// `_write_late_mask`, when the writer was created without one.
+    #[pyo3(signature = (
+        transform, crs=None, nodata=None, metadata=None, *, compress=None, options=None, band_metadata=None,
+        colormap=None, gcps=None, rpc=None, mask=false
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn _replace_header(
+        &mut self,
+        py: Python<'_>,
+        transform: [f64; 6],
+        crs: Option<&str>,
+        nodata: Option<f64>,
+        metadata: Option<&Bound<'_, PyAny>>,
+        compress: Option<String>,
+        options: Option<std::collections::BTreeMap<String, String>>,
+        band_metadata: Option<Vec<Bound<'_, PyDict>>>,
+        colormap: Option<Vec<[u8; 4]>>,
+        gcps: Option<Vec<GcpTuple>>,
+        rpc: Option<Vec<f64>>,
+        mask: bool,
+    ) -> PyResult<()> {
+        let w = self.inner.as_mut().ok_or_else(|| invalid("the writer is closed"))?;
+        let (header, o) = writer_header(
+            (self.width, self.height, self.count),
+            (self.data_type, self.complex),
+            transform,
+            crs,
+            nodata,
+            metadata,
+            compress,
+            None,
+            false,
+            options,
+            band_metadata,
+            colormap,
+            gcps,
+            rpc,
+            mask,
+        )?;
+        with_warnings(py, || w.replace_header(&header, &o))
+    }
+
+    /// Appends the mask of rows written before `_replace_header` asked for one, from the top, whole
+    /// rows of blocks at a time.
+    fn _write_late_mask(&mut self, py: Python<'_>, mask: numpy::PyReadonlyArray2<'_, u8>) -> PyResult<()> {
+        let w = self.inner.as_mut().ok_or_else(|| invalid("the writer is closed"))?;
+        let rows = mask.shape()[0];
+        let mask = mask_rows(Some(mask), rows, self.width)?.unwrap_or_default();
+        with_warnings(py, || w.write_late_mask(&mask))
+    }
+
+    /// Closes the file with the rows written so far, to read them back.
+    fn _finish_incomplete(&mut self, py: Python<'_>) -> PyResult<()> {
+        self.inner.take().map_or(Ok(()), |w| with_warnings(py, || w.finish_incomplete()))
     }
 }

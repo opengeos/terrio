@@ -66,12 +66,26 @@ else
   if [ -f tools/sync-lock.sh ]; then sh tools/sync-lock.sh src/rust || exit 1; fi
 fi
 
+escape_sed_repl() {
+  printf '%s\n' "$1" | sed -e 's/[\\&|]/\\&/g'
+}
+
+# Escape a path for use inside double quotes in a Make recipe (then a variable assignment).
+escape_make_recipe_dq() {
+  printf '%s\n' "$1" | sed -e 's/[\\"`]/\\&/g' -e 's/\$/\\$$/g'
+}
+
+escape_make_var_dq() {
+  escape_make_recipe_dq "$1" | sed -e 's/#/\\#/g'
+}
+
+LLD_FLAGS=""
 CC="$("${R_HOME}/bin/R" CMD config CC)"
 case "$($CC -dumpmachine)" in
   aarch64*|arm64*)
     TARGET="aarch64-pc-windows-gnullvm"
     USE_LIBGCC_MOCK="no"
-    CARGO_LINKER_ENV='export CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_LINKER="$(CC)" \&\&'
+    CARGO_LINKER_ENV='export CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_LINKER="$(CC)" &&'
     ;;
   *)
     TARGET="x86_64-pc-windows-gnu"
@@ -79,16 +93,44 @@ case "$($CC -dumpmachine)" in
     # libgcc_eh.a, appended to LIBRARY_PATH (so it never shadows a real one), satisfies the
     # linker. This is the workaround savvy's and extendr's templates use.
     USE_LIBGCC_MOCK="yes"
-    CARGO_LINKER_ENV='export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="x86_64-w64-mingw32.static.posix-gcc.exe" \&\& export LIBRARY_PATH="$${LIBRARY_PATH};$${LIBGCC_MOCK_DIR}" \&\&'
+    CARGO_GNU_LINKER="x86_64-w64-mingw32.static.posix-gcc.exe"
+    # From 1.101 Rust keeps thread-local data in the native TLS of Windows, which GNU ld before
+    # 2.44 breaks (https://sourceware.org/bugzilla/show_bug.cgi?id=31092): R crashes at the first
+    # access. Rtools45 has ld 2.43.1, so link with the LLD that comes with rustc.
+    if [ "${MAJOR:-0}" -gt 1 ] 2>/dev/null || { [ "${MAJOR:-0}" -eq 1 ] 2>/dev/null && [ "${MINOR:-0}" -ge 101 ] 2>/dev/null; }; then
+      LD_VERSION="$($CC -Wl,--version 2>/dev/null | sed -n '1s/^GNU ld .* \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')"
+      if [ -z "${LD_VERSION}" ]; then
+        echo "NOTE: the version of GNU ld is unknown; linking with the default linker (Rust ${RUSTC_VER_NUM} needs GNU ld 2.44 or later, or LLD)."
+      elif [ "${LD_VERSION%%.*}" -lt 2 ] || { [ "${LD_VERSION%%.*}" -eq 2 ] && [ "${LD_VERSION#*.}" -lt 44 ]; }; then
+        # Under the platform rustc runs on, often windows-msvc, not under TARGET.
+        RUST_HOST="$(rustc -vV | tr -d '\r' | sed -n 's/^host: //p')"
+        RUST_BIN="$(rustc --print sysroot | tr -d '\r' | tr '\\' '/')/lib/rustlib/${RUST_HOST}/bin"
+        RUST_LLD="${RUST_BIN}/gcc-ld/ld.lld.exe"
+        RUST_GCC="${RUST_BIN}/self-contained/x86_64-w64-mingw32-gcc.exe"
+        if [ ! -f "${RUST_LLD}" ] ||
+          { [ "${RUST_HOST}" = "${TARGET}" ] && [ ! -f "${RUST_GCC}" ]; }; then
+          echo "ERROR: Rust ${RUSTC_VER_NUM} needs GNU ld >= 2.44 (found ${LD_VERSION}) or the linkers of rustc,"
+          echo "which are missing from '${RUST_BIN}' (need gcc-ld/ld.lld.exe and, for ${TARGET} hosts, self-contained/x86_64-w64-mingw32-gcc.exe)."
+          echo "Install Rust with rustup (https://rustup.rs), which includes them, or an Rtools with a newer ld."
+          exit 1
+        fi
+        LLD_FLAGS="-fuse-ld=lld -B\"$(escape_make_var_dq "${RUST_BIN}/gcc-ld/")\""
+        # A rustc that runs on windows-gnu loads procedural macros linked by the same ld, and
+        # crashes too, so Cargo uses the gcc that comes with it, which has a newer ld.
+        if [ "${RUST_HOST}" = "${TARGET}" ]; then
+          CARGO_GNU_LINKER="$(escape_make_recipe_dq "${RUST_GCC}")"
+        fi
+        echo "using linker: LLD of rustc, as GNU ld ${LD_VERSION} is older than 2.44"
+      fi
+    fi
+    CARGO_LINKER_ENV="export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=\"${CARGO_GNU_LINKER}\" && export LIBRARY_PATH=\"\$\${LIBRARY_PATH};\$\${LIBGCC_MOCK_DIR}\" &&"
     ;;
 esac
 echo "using Rust target: '${TARGET}'"
 
-escape_sed_repl() {
-  printf '%s\n' "$1" | sed -e 's/[\\&|]/\\&/g'
-}
-
 FEATURE_FLAGS_ESC="$(escape_sed_repl "${FEATURE_FLAGS}")"
+LLD_FLAGS_ESC="$(escape_sed_repl "${LLD_FLAGS}")"
+CARGO_LINKER_ENV_ESC="$(escape_sed_repl "${CARGO_LINKER_ENV}")"
 
 sed \
   -e "s|@TARGET@|${TARGET}|g" \
@@ -99,5 +141,6 @@ sed \
   -e "s|@VENDORING@|${VENDORING}|g" \
   -e "s|@OFFLINE_OPTION@|${OFFLINE_OPTION}|g" \
   -e "s|@USE_LIBGCC_MOCK@|${USE_LIBGCC_MOCK}|g" \
-  -e "s|@CARGO_LINKER_ENV@|${CARGO_LINKER_ENV}|g" \
+  -e "s|@LLD_FLAGS@|${LLD_FLAGS_ESC}|g" \
+  -e "s|@CARGO_LINKER_ENV@|${CARGO_LINKER_ENV_ESC}|g" \
   src/Makevars.win.in > src/Makevars.win
