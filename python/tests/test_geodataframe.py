@@ -108,6 +108,18 @@ def test_a_column_named_as_the_index_is_kept():
     assert terrio.Layer.from_geojson(two).columns() == columns
 
 
+def test_an_index_pandas_has_no_name_for_is_the_id_as_before():
+    data = frame({"index": [1, 2, 3], "level_0": [4, 5, 6]}, index=["p", "q", "r"])
+    expected = {"id": ["p", "q", "r"], "index": [1, 2, 3], "level_0": [4, 5, 6]}
+    assert terrio.Layer.from_geojson(data).columns() == expected
+
+
+def test_an_index_and_a_column_of_one_name_and_other_values_are_refused():
+    data = frame({"id": [1, 2, None]}, index=pd.Index([1, 2, 3], name="id"))
+    with pytest.raises(errors.InvalidArgumentError, match="both named 'id'"):
+        terrio.Layer.from_geojson(data)
+
+
 @pytest.mark.parametrize(
     "values",
     [
@@ -117,8 +129,9 @@ def test_a_column_named_as_the_index_is_kept():
     ],
 )
 def test_values_no_field_holds_are_refused(values):
-    with pytest.raises(errors.UnsupportedError, match="column 'a' holds .*convert it to text"):
-        terrio.Layer.from_geojson(frame({"a": values}))
+    for others in ({}, {"properties": [{"k": 1}] * 3}):
+        with pytest.raises(errors.UnsupportedError, match="column 'a' holds .*convert it to text"):
+            terrio.Layer.from_geojson(frame({**others, "a": values}))
 
 
 def test_several_geometry_columns_are_refused():
