@@ -62,7 +62,7 @@ impl StoredColumns {
     /// The columns `columns` of a file (their paths and fields), no row read yet. `None`
     /// when the writer has no Parquet type for one of them, or stores it as another: it writes a
     /// Date64, a Parquet date in the source, as an integer.
-    pub(super) fn new(columns: Vec<(Vec<usize>, Field)>) -> Option<Self> {
+    pub(crate) fn new(columns: Vec<(Vec<usize>, Field)>) -> Option<Self> {
         let schema = Schema::new(columns.iter().map(|(_, field)| field.clone()).collect::<Vec<_>>());
         parquet::arrow::ArrowSchemaConverter::new().convert(&schema).ok()?;
         if columns.iter().any(|(_, f)| contains(f.data_type(), &|dt| *dt == DataType::Date64)) {
@@ -163,6 +163,17 @@ impl StoredColumns {
         Ok(each)
     }
 
+    /// Adds rows, the first of them that of the feature `fid`, the others of those that follow.
+    pub(crate) fn push_rows(&self, fid: u64, rows: usize, columns: Vec<ArrayRef>) {
+        if rows == 0 {
+            return;
+        }
+        let bytes = columns.iter().map(|c| c.to_data().get_slice_memory_size().unwrap_or(0)).sum();
+        let mut q = self.queue();
+        q.bytes = q.bytes.saturating_add(bytes);
+        q.rows.push_back(Rows { fids: (fid..fid + rows as u64).collect(), columns, bytes });
+    }
+
     /// Drops the rows before that of the feature `fid`: they are written, or were filtered out.
     pub(crate) fn drop_before(&self, fid: u64) {
         let mut q = self.queue();
@@ -179,8 +190,8 @@ impl StoredColumns {
         if self.any_order {
             return vec![features];
         }
-        let ends: Vec<u64> = self.queue().rows.iter().filter_map(|r| r.fids.last().copied()).collect();
-        let batch = |f: &Feature| ends.partition_point(|&end| end < f.fid);
+        let q = self.queue();
+        let batch = |f: &Feature| q.rows.partition_point(|r| r.fids.last().is_some_and(|&end| end < f.fid));
         features.chunk_by(|a, b| batch(a) == batch(b)).collect()
     }
 
@@ -543,6 +554,114 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Record batches in memory are written with the values and types they have, in any row group size,
+    /// order and encoding of the geometries, to a new file or in place of one.
+    #[test]
+    fn written_batches_keep_their_types_and_values() {
+        use crate::arrow::write_geoparquet;
+        use crate::ops::vector_filter::WriteMode;
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        write_source(&path("in.parquet"), &source());
+        let (source, source_types) = (read(&path("in.parquet")), stored_types(&path("in.parquet")));
+        let batches: Vec<_> = (0..ROWS).step_by(37).map(|i| source.slice(i, 37.min(ROWS - i))).collect();
+        let lcos: [&[(&str, &str)]; 6] = [
+            &[],
+            &[("COMPRESSION", "ZSTD"), ("ROW_GROUP_SIZE", "7")],
+            &[("SORT_BY_BBOX", "YES"), ("ROW_GROUP_SIZE", "30")],
+            &[("GEOMETRY_ENCODING", "GEOARROW"), ("ROW_GROUP_SIZE", "50")],
+            &[("GEOMETRY_ENCODING", "GEOARROW"), ("SORT_BY_BBOX", "YES")],
+            &[("USE_PARQUET_GEO_TYPES", "ONLY")],
+        ];
+        let crs = SpatialRef::from_epsg(3857).unwrap();
+        let out = path("out.parquet");
+        for (lco, mode) in lcos.iter().flat_map(|lco| [(lco, WriteMode::Create), (lco, WriteMode::Overwrite)]) {
+            let what = format!("{lco:?}, {mode:?}");
+            let mut options = crate::VectorWriteOptions::default();
+            lco.iter().for_each(|(k, v)| assert!(options.parquet.set(k, v).unwrap()));
+            assert!(write_geoparquet(&source.schema(), &batches, &out, Some(&crs), &options, mode).unwrap(), "{what}");
+            let written = read(&out);
+            let ids = written.column_by_name("id").unwrap().as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec();
+            // Where each row of the source is.
+            let mut at: Vec<u32> = (0..ROWS as u32).collect();
+            at.sort_by_key(|&i| ids[i as usize]);
+            assert_eq!(options.parquet.sort_by_bbox, !ids.is_sorted(), "{what}");
+            for f in source.schema().fields().iter().filter(|f| f.name() != "geometry") {
+                let got =
+                    arrow_select::take::take(written.column_by_name(f.name()).unwrap(), &UInt32Array::from(at.clone()), None).unwrap();
+                assert_eq!(&got, source.column_by_name(f.name()).unwrap(), "{what}: {}", f.name());
+            }
+            for (c, stored) in stored_types(&out).iter().filter(|(c, _)| !c.starts_with("geometry")) {
+                assert_eq!(Some(stored), source_types.get(c), "{what}: {c}");
+            }
+            let layer = crate::open_vector(&out, &Default::default()).unwrap().layers.remove(0);
+            assert_eq!(layer.crs_epsg(), Some(3857), "{what}");
+            for (f, id) in layer.features.iter().zip(ids) {
+                let points = (0..=id % 2).map(|k| Coord::xy(id as f64, k as f64)).collect();
+                assert_eq!(f.geometry, Some(Geometry::MultiPoint(points)), "{what}");
+            }
+        }
+    }
+
+    /// What a GeoParquet file cannot hold as it is is left to the caller, and nothing is written.
+    #[test]
+    fn batches_whose_types_cannot_be_kept_are_not_written() {
+        use crate::arrow::write_geoparquet;
+        use crate::ops::vector_filter::WriteMode;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.parquet").to_str().unwrap().to_string();
+        let geometry: ArrayRef = Arc::new(BinaryArray::from_iter_values([Geometry::point(1.0, 2.0).to_wkb()]));
+        let numbers: ArrayRef = Arc::new(Int64Array::from(vec![1]));
+        let write = |columns: Vec<(&str, ArrayRef)>, mode| {
+            let fields: Vec<_> = columns.iter().map(|(n, a)| Field::new(*n, a.data_type().clone(), true)).collect();
+            let schema = Arc::new(arrow_schema::Schema::new(fields));
+            let batch = RecordBatch::try_new(schema.clone(), columns.into_iter().map(|(_, a)| a).collect()).unwrap();
+            write_geoparquet(&schema, &[batch], &out, None, &Default::default(), mode).unwrap()
+        };
+        let days: ArrayRef = Arc::new(Date64Array::from(vec![86_400_000]));
+        for columns in [
+            vec![("a", days), ("geometry", geometry.clone())],
+            vec![("a", numbers.clone()), ("a", numbers.clone()), ("geometry", geometry.clone())],
+            vec![("", numbers.clone()), ("geometry", geometry.clone())],
+            vec![("geometry", numbers.clone()), ("geom", geometry.clone())],
+            vec![("geometry_bbox", numbers.clone()), ("geometry", geometry.clone())],
+        ] {
+            assert!(!write(columns, WriteMode::Create));
+            assert!(!std::path::Path::new(&out).exists());
+        }
+        assert!(!write(vec![("a", numbers.clone()), ("geometry", geometry.clone())], WriteMode::Append));
+        assert!(!std::path::Path::new(&out).exists());
+        assert!(write(vec![("a", numbers), ("geometry", geometry)], WriteMode::Create));
+    }
+
+    /// Empty batches are still checked against `schema`, and matching empty batches write a valid
+    /// 0-row GeoParquet file preserving the attribute column types.
+    #[test]
+    fn empty_batches_validate_schema_before_writing() {
+        use crate::arrow::write_geoparquet;
+        use crate::ops::vector_filter::WriteMode;
+        let dir = tempfile::tempdir().unwrap();
+        let expected = Arc::new(arrow_schema::Schema::new(vec![
+            Field::new("a", DataType::Float32, true),
+            Field::new("geometry", DataType::Binary, true),
+        ]));
+        let wrong = Arc::new(arrow_schema::Schema::new(vec![
+            Field::new("b", DataType::Utf8, true),
+            Field::new("geometry", DataType::Binary, true),
+        ]));
+        let bad_out = dir.path().join("bad.parquet").to_str().unwrap().to_string();
+        let empty_wrong = RecordBatch::new_empty(wrong);
+        assert!(write_geoparquet(&expected, &[empty_wrong], &bad_out, None, &Default::default(), WriteMode::Create).is_err());
+        assert!(!std::path::Path::new(&bad_out).exists());
+
+        let ok_out = dir.path().join("ok.parquet").to_str().unwrap().to_string();
+        let empty_ok = RecordBatch::new_empty(expected.clone());
+        assert!(write_geoparquet(&expected, &[empty_ok], &ok_out, None, &Default::default(), WriteMode::Create).unwrap());
+        let written = read(&ok_out);
+        assert_eq!(written.num_rows(), 0);
+        assert_eq!(written.schema().field_with_name("a").unwrap().data_type(), &DataType::Float32);
     }
 
     /// A struct named as a column terrio writes is written as its members: a file with two columns of

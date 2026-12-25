@@ -218,24 +218,43 @@ fn geo_interface<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     }
 }
 
-/// Converts geometries given as data into a layer: a GeoJSON mapping or text, an object with
-/// `__geo_interface__` (a Shapely geometry, a GeoDataFrame or GeoSeries), WKT, a sequence of
-/// geometries or Features, or `(xmin, ymin, xmax, ymax)` bounds.
-pub(crate) fn layer_from_object(obj: &Bound<'_, PyAny>, name: Option<&str>, crs: Option<&str>) -> PyResult<Layer> {
-    let py = obj.py();
-    // A GeoDataFrame knows its CRS.
-    let crs = match crs {
+/// The CRS given, else that of a GeoDataFrame or GeoSeries, which knows its own.
+fn object_crs(obj: &Bound<'_, PyAny>, crs: Option<&str>) -> Option<String> {
+    match crs {
         Some(c) => Some(c.to_string()),
         None => match obj.getattr("crs") {
             Ok(c) if !c.is_none() => c.call_method0("to_wkt").ok().and_then(|w| w.extract::<String>().ok()),
             _ => None,
         },
-    };
-    // Through Arrow, a GeoDataFrame keeps its dates, arrays and bytes, which JSON has not.
-    let table = py.import("terrio._frames")?.call_method1("arrow_table", (obj,))?;
-    if !table.is_none() {
-        return crate::arrow::layer_from_object(&table, name, Some(crs.as_deref().unwrap_or("EPSG:4326")));
     }
+}
+
+/// A GeoDataFrame as an Arrow table, which keeps its dates, arrays and bytes, as JSON does not, and its
+/// CRS (see `terrio._frames.arrow_table`). `None` for another object.
+fn frame_table<'py>(obj: &Bound<'py, PyAny>, crs: Option<&str>, any_type: bool) -> PyResult<Option<(Bound<'py, PyAny>, String)>> {
+    let table = obj.py().import("terrio._frames")?.call_method1("arrow_table", (obj, any_type))?;
+    Ok((!table.is_none()).then(|| (table, object_crs(obj, crs).unwrap_or_else(|| "EPSG:4326".into()))))
+}
+
+/// Arrow data, or a GeoDataFrame as such, for an output that keeps its types, and the CRS to give it
+/// in place of its own. `None` for another object.
+pub(crate) fn arrow_data<'py>(obj: &Bound<'py, PyAny>, crs: Option<&str>) -> PyResult<Option<(Bound<'py, PyAny>, Option<String>)>> {
+    if let Some((table, crs)) = frame_table(obj, crs, true)? {
+        return Ok(Some((table, Some(crs))));
+    }
+    let arrow = !obj.hasattr("__geo_interface__")? && crate::arrow::is_arrow(obj)?;
+    Ok(arrow.then(|| (obj.clone(), crs.map(str::to_string))))
+}
+
+/// Converts geometries given as data into a layer: a GeoJSON mapping or text, an object with
+/// `__geo_interface__` (a Shapely geometry, a GeoDataFrame or GeoSeries), WKT, a sequence of
+/// geometries or Features, or `(xmin, ymin, xmax, ymax)` bounds.
+pub(crate) fn layer_from_object(obj: &Bound<'_, PyAny>, name: Option<&str>, crs: Option<&str>) -> PyResult<Layer> {
+    let py = obj.py();
+    if let Some((table, crs)) = frame_table(obj, crs, false)? {
+        return crate::arrow::layer_from_object(&table, name, Some(&crs));
+    }
+    let crs = object_crs(obj, crs);
     let given = obj.extract::<String>().ok();
     let text: String = if let Some(s) = given.clone() {
         s

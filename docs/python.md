@@ -353,9 +353,19 @@ named `geometry` or `wkb_geometry`; struct columns are flattened and lists becom
 
 A GeoDataFrame given to `write_vector`, or to another function that takes vector data, goes through
 Arrow too, with GeoPandas 1.0 or later and pyarrow. Its index becomes a column when GeoPandas'
-`to_file` writes it: when it has a name or does not hold integers. A frame with a column of dicts or
-of mixed types goes through its `__geo_interface__`; several geometry columns, and columns of times,
-durations or periods, are refused.
+`to_file` writes it: when it has a name or does not hold integers; a named index whose name matches
+a column with different values is refused. A frame with a column of dicts or of mixed types goes
+through its `__geo_interface__`; several geometry columns, and columns of times, durations or
+periods, are refused. GeoParquet output takes dicts, times, durations and periods too:
+`write_vector` writes the columns of a GeoDataFrame or of Arrow data to a GeoParquet file with the
+types they have: lists such as embeddings, single-precision reals, small integers, categories,
+decimals, structs, times and time zones, which a `Layer`'s fields do not hold. With `SORT_BY_BBOX`,
+top-level categories (dictionaries) with 8- or 16-bit keys are written with `Int32` keys, keeping
+their values while widening the key type. The columns go through a `Layer`, as for the other
+formats (losing their Arrow types), when the file is appended to, when overwriting an existing file
+that cannot be replaced safely (such as a nonempty hard-linked file), when `SORT_BY_BBOX` meets an
+8- or 16-bit dictionary nested inside a list or struct, or when a column is a `date64`, has a type
+Parquet does not store, has no name, or shares the name of another column.
 
 `scripts/compare_arrow_with_gdal.py` checks both directions on real files against GDAL's Arrow
 streams (`ogr.Layer.GetArrowStreamAsPyArrow`, `ogr.Layer.WriteArrow`), pyarrow and GeoPandas:
