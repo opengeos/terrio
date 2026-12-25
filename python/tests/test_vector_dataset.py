@@ -492,6 +492,59 @@ def test_concat_of_geoparquet_files_keeps_the_column_types(tmp_path):
     check(out)
 
 
+@pytest.mark.parametrize("extension", ["parquet", "gpkg", "fgb", "geojson"])
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"mode": "single"},
+        {"mode": "single", "output_layer": "all", "source_layer_field_name": "source"},
+        {"mode": "single", "field_strategy": "intersection", "dst_crs": "EPSG:3857"},
+        {"mode": "single", "layers": ["b"]},
+        {"mode": "stack"},
+        {},
+    ],
+)
+def test_concat_without_loading_writes_the_same_file(tmp_path, extension, options):
+    a = points("a", [("x", 1), ("y", 2)])
+    b = points("b", [("z", 3)])
+    paths = [tmp_path / "a.gpkg", tmp_path / "b.gpkg"]
+    files = [str(path) for path in paths]
+    for layer, path in zip((a, b), files, strict=True):
+        terrio.write_vector(layer, path)
+    sources = {"files": files, "paths": paths, "layers": [a, b]}
+    for name, srcs in sources.items():
+        loaded, written = (str(tmp_path / f"{name}{k}.{extension}") for k in range(2))
+        try:
+            terrio.concat(srcs, loaded, **options)
+        except terrio.TerrioError as e:  # Several layers in a format that holds one.
+            with pytest.raises(type(e)):
+                terrio.concat(srcs, written, load=False, **options)
+            continue
+        assert terrio.concat(srcs, written, load=False, **options) is None
+        for one, two in zip(
+            terrio.open_vector(loaded).layers, terrio.open_vector(written).layers, strict=True
+        ):
+            assert one.fields == two.fields
+            assert one.columns() == two.columns()
+            assert one.to_wkb() == two.to_wkb()
+            assert one.crs == two.crs
+
+
+def test_concat_without_loading_checks_the_output_and_its_format(tmp_path):
+    a = str(tmp_path / "a.gpkg")
+    terrio.write_vector(points("a", [("x", 1)]), a)
+    with pytest.raises(terrio.InvalidArgumentError, match="load=False needs dst"):
+        terrio.concat([a], load=False)
+    out = tmp_path / "out.gpkg"
+    out.write_text("mine")
+    with pytest.raises(terrio.InvalidArgumentError, match="already exists"):
+        terrio.concat([a], str(out), load=False)
+    assert out.read_text() == "mine"
+    other = tmp_path / "other"
+    terrio.concat([a], str(other), format="GPKG", load=False)
+    assert other.read_bytes().startswith(b"SQLite format 3")
+
+
 def test_converting_geoparquet_with_sort_by_bbox_keeps_the_column_types(tmp_path):
     pa = pytest.importorskip("pyarrow")
     parquet = pytest.importorskip("pyarrow.parquet")
