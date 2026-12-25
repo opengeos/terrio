@@ -106,6 +106,16 @@ def test_a_column_named_as_the_index_is_kept():
     # The other level of the index is a column.
     two = frame(columns).set_index(["id", "n"], drop=False).drop(columns="n")
     assert terrio.Layer.from_geojson(two).columns() == columns
+    # Nullable storage dtypes with matching values and null positions are kept once too.
+    nullable = frame(
+        {"key": pd.array([1, 2, 3], dtype="Int64")}, index=pd.Index([1, 2, 3], name="key")
+    )
+    assert terrio.Layer.from_geojson(nullable).columns() == {"key": [1, 2, 3]}
+    with_null = frame(
+        {"key": pd.array([1, None, 3], dtype="Int64")},
+        index=pd.Index([1.0, np.nan, 3.0], name="key"),
+    )
+    assert terrio.Layer.from_geojson(with_null).columns() == {"key": [1, None, 3]}
 
 
 def test_an_index_pandas_has_no_name_for_is_the_id_as_before():
@@ -140,6 +150,9 @@ def test_uint64_within_signed_range_works_and_overflow_is_refused():
     i64_max = (1 << 63) - 1
     ok = frame({"id": np.array([0, 1, i64_max], dtype="uint64")})
     assert terrio.Layer.from_geojson(ok).columns() == {"id": [0, 1, i64_max]}
+
+    nullable_ok = frame({"id": pd.array([1, None, i64_max], dtype="UInt64")})
+    assert terrio.Layer.from_geojson(nullable_ok).columns() == {"id": [1, None, i64_max]}
 
     unused_overflow = frame(
         {

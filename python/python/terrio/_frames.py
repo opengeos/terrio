@@ -15,11 +15,31 @@ def _has_struct(t: Any, pa: Any) -> bool:
     """Whether an Arrow type is a struct or nests one inside lists, maps or dictionaries."""
     if pa.types.is_struct(t):
         return True
-    if pa.types.is_dictionary(t) or hasattr(t, "value_type"):
-        return _has_struct(t.value_type, pa)
     if pa.types.is_map(t):
         return _has_struct(t.key_type, pa) or _has_struct(t.item_type, pa)
+    if pa.types.is_dictionary(t) or hasattr(t, "value_type"):
+        return _has_struct(t.value_type, pa)
     return False
+
+
+def _same_index_values(col: Any, level: Any, pd: Any) -> bool:
+    """Whether a column and an index level hold the same values and null positions."""
+    left = pd.Index(col)
+    if left.dtype == level.dtype and left.equals(level):
+        return True
+    if len(left) != len(level):
+        return False
+    left_na = pd.isna(left)
+    right_na = pd.isna(level)
+    if not (left_na == right_na).all():
+        return False
+    for a, b in zip(left[~left_na].tolist(), level[~right_na].tolist(), strict=True):
+        if isinstance(a, bool) != isinstance(b, bool):
+            return False
+        eq = a == b
+        if not (isinstance(eq, bool) and eq):
+            return False
+    return True
 
 
 def _has_uint64_overflow(col: Any, pa: Any) -> bool:
@@ -59,6 +79,12 @@ def arrow_table(data: Any) -> Any:
     if len(geometries) > 1:
         names = ", ".join(geometries)
         raise errors.InvalidArgumentError(f"several geometry columns ({names}): keep one")
+    if not hasattr(data, "to_arrow"):
+        return None
+    try:
+        import pyarrow as pa  # type: ignore[import-untyped, import-not-found, unused-ignore]
+    except ImportError:
+        return None
     import pandas as pd  # type: ignore[import-untyped, import-not-found, unused-ignore]
 
     index = data.index
@@ -68,13 +94,11 @@ def arrow_table(data: Any) -> Any:
             if name is None or name not in data:
                 levels.append(i)
             # The same values are there once, as `set_index(name, drop=False)` leaves them.
-            elif not pd.Index(data[name]).equals(index.get_level_values(i)):
+            elif not _same_index_values(data[name], index.get_level_values(i), pd):
                 raise errors.InvalidArgumentError(
                     f"the index and a column are both named '{name}', with other values: rename one"
                 )
     try:
-        import pyarrow as pa  # type: ignore[import-untyped, import-not-found, unused-ignore]
-
         data = data.reset_index(level=levels) if levels else data
         if not all(isinstance(name, str) for name in data.columns):
             data = data.rename(columns=str)  # Arrow warns of the others.
