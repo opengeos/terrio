@@ -3622,6 +3622,10 @@ features at a time when the input and output formats allow it, as `convert` does
 `sort` read whole layers, as GDAL does. The `vector-geom` conformance suite
 (`scripts/compare_vector_geom_with_gdal.py`) compares them with GDAL and GEOS on real data.
 
+`sort` from a GeoParquet file to another keeps the type of each attribute column, such as the lists of
+an embedding, `Float32` or small integers. With `--append`, or when the output is the input, lists stay
+lists, but small integers become `Int32` and `Float32` becomes `Float64`.
+
 `simplify --tolerance` ports JTS 1.20.0's `TopologyPreservingSimplifier`, with adaptations
 checked against GDAL's GEOS-backed `OGRGeometry::SimplifyPreserveTopology`:
 Douglas-Peucker simplification of every line and

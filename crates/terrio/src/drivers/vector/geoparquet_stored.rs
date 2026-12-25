@@ -28,6 +28,9 @@ pub(crate) struct StoredColumns {
     /// Each column written: its path in the source file, through struct members, and its field.
     columns: Vec<(Vec<usize>, Field)>,
     rows: Arc<Mutex<VecDeque<Rows>>>,
+    /// Whether the features are written in another order than the file's, so that those written
+    /// together come from any of the batches read.
+    any_order: bool,
 }
 
 impl std::fmt::Debug for StoredColumns {
@@ -52,11 +55,17 @@ impl StoredColumns {
         if columns.iter().any(|(_, f)| contains_date64(f.data_type())) {
             return None;
         }
-        Some(Self { columns, rows: Arc::default() })
+        Some(Self { columns, rows: Arc::default(), any_order: false })
     }
 
     fn rows(&self) -> MutexGuard<'_, VecDeque<Rows>> {
         self.rows.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The same columns, for features written in another order than the file's: all the rows must be
+    /// read by then, and none dropped.
+    pub(crate) fn in_any_order(self) -> Self {
+        Self { any_order: true, ..self }
     }
 
     /// The columns' fields.
@@ -103,6 +112,9 @@ impl StoredColumns {
     /// Splits `features`, in the order of the file, where they pass from one batch read to the next:
     /// the columns of each part are then mostly a slice of its batch, not a copy.
     pub(super) fn split<'a>(&self, features: &'a [Feature]) -> Vec<&'a [Feature]> {
+        if self.any_order {
+            return vec![features];
+        }
         let ends: Vec<u64> = self.rows().iter().filter_map(|r| r.fids.last().copied()).collect();
         let batch = |f: &Feature| ends.partition_point(|&end| end < f.fid);
         features.chunk_by(|a, b| batch(a) == batch(b)).collect()
@@ -112,6 +124,21 @@ impl StoredColumns {
     /// row (the parts of its geometry).
     pub(super) fn columns(&self, features: &[Feature]) -> Result<Vec<ArrayRef>> {
         let lost = || Error::InvalidData("Parquet: the columns of a feature were not kept".into());
+        if self.any_order {
+            let rows = self.rows();
+            let place = |f: &Feature| {
+                let batch = rows.partition_point(|r| r.fids.last().is_some_and(|&last| last < f.fid));
+                Some((batch, rows.get(batch)?.fids.binary_search(&f.fid).ok()?))
+            };
+            let at = features.iter().map(place).collect::<Option<Vec<_>>>().ok_or_else(lost)?;
+            let batches: Vec<Vec<ArrayRef>> = rows.iter().map(|r| r.columns.clone()).collect();
+            drop(rows);
+            let columns = crate::par::map_range(self.columns.len(), |i| {
+                let arrays: Vec<&dyn Array> = batches.iter().map(|b| b[i].as_ref()).collect();
+                arrow_select::interleave::interleave(&arrays, &at).map_err(|e| perr(&e))
+            });
+            return columns.into_iter().collect();
+        }
         let first = features.first().ok_or_else(lost)?.fid;
         let (at, batch_len, columns) = {
             let rows = self.rows();
@@ -479,6 +506,51 @@ mod tests {
             write_source(&path("in.parquet"), &source);
             convert(&path("in.parquet"), &path("out.parquet"), &ConvertOptions::default()).unwrap();
             assert_eq!(read(&path("out.parquet")).column(0).as_ref(), &expected as &dyn Array);
+        }
+    }
+
+    /// Rows written in the order of their geometries keep their types and values, whatever the chunk
+    /// size, the row group size and the filter.
+    #[test]
+    fn sorted_rows_keep_their_types_and_values() {
+        use crate::ops::vector_geom::{SortMethod, sort};
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        // Points in no order, some at the same place, and rows without a geometry or with an empty one.
+        let geometry = BinaryArray::from_iter((0..ROWS).map(|i| match i % 25 {
+            3 => None,
+            4 => Some(Geometry::MultiPoint(vec![]).to_wkb()),
+            _ => Some(Geometry::MultiPoint(vec![Coord::xy((i * 37 % 50) as f64, (i * 61 % 20) as f64)]).to_wkb()),
+        }));
+        let batch = source();
+        let (schema, mut columns) = (batch.schema(), batch.columns().to_vec());
+        columns[schema.index_of("geometry").unwrap()] = Arc::new(geometry);
+        write_source(&path("in.parquet"), &RecordBatch::try_new(schema, columns).unwrap());
+        let (source, source_types) = (read(&path("in.parquet")), stored_types(&path("in.parquet")));
+        let layer = crate::open_vector(&path("in.parquet"), &Default::default()).unwrap().layers.remove(0);
+        for method in [SortMethod::Hilbert, SortMethod::StrTree] {
+            for where_clause in [None, Some("small > 10 AND id < 90".to_string()), Some("id < 0".into())] {
+                let translate = Translate { where_clause, ..Default::default() };
+                let kept = crate::ops::vector_filter::translate(std::slice::from_ref(&layer), &translate).unwrap();
+                let ids = sort(&kept[0], method).features.iter().map(|f| f.attributes[0].as_i64().unwrap() as u32).collect::<Vec<_>>();
+                assert!(ids.is_empty() || !ids.is_sorted());
+                let indices = UInt32Array::from(ids);
+                for (chunk_size, group) in [(7, "65536"), (30, "8"), (crate::stream::DEFAULT_CHUNK, "65536")] {
+                    let what = format!("{method:?}, {:?}, chunks of {chunk_size}, groups of {group}", translate.where_clause);
+                    let mut options = ConvertOptions { translate: translate.clone(), chunk_size, sort: Some(method), ..Default::default() };
+                    options.write.parquet.set("ROW_GROUP_SIZE", group).unwrap();
+                    convert(&path("in.parquet"), &path("out.parquet"), &options).unwrap();
+                    let written = read(&path("out.parquet"));
+                    for (c, stored) in stored_types(&path("out.parquet")).iter().filter(|(c, _)| !c.starts_with("geometry")) {
+                        assert_eq!(Some(stored), source_types.get(c), "{what}: {c}");
+                    }
+                    assert_eq!(written.num_columns(), source.num_columns() + 1, "{what}");
+                    for field in source.schema().fields().iter().filter(|f| f.name() != "geometry") {
+                        let expected = arrow_select::take::take(source.column_by_name(field.name()).unwrap(), &indices, None).unwrap();
+                        assert_eq!(written.column_by_name(field.name()).unwrap(), &expected, "{what}: {}", field.name());
+                    }
+                }
+            }
         }
     }
 

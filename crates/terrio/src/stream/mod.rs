@@ -2877,7 +2877,9 @@ fn store_columns(reader: &mut FeatureReader, translator: &Translator, options: &
     let used: Vec<usize> =
         expression.iter().flat_map(|e| e.fields()).filter_map(|name| crate::ops::sql::field_index(schema, name)).collect();
     // The members of a struct that were selected with `--select` keep the names they were selected by.
-    Ok(reader.source.store_columns(&used, &translator.source_fields(), options.translate.select.is_none(), &options.write.parquet))
+    let stored =
+        reader.source.store_columns(&used, &translator.source_fields(), options.translate.select.is_none(), &options.write.parquet);
+    Ok(if options.sort.is_some() { stored.map(StoredColumns::in_any_order) } else { stored })
 }
 
 /// Whether the writer of a driver needs a [`LayerProfile`] of the features of `layer` (its
@@ -3984,6 +3986,9 @@ pub struct ConvertOptions {
     pub chunk_size: usize,
     /// How to treat an existing output.
     pub mode: WriteMode,
+    /// Write the features of each layer in this order (see [`crate::ops::vector_geom::sort`]): they
+    /// are held in memory to be sorted, with all their attributes.
+    pub sort: Option<crate::ops::vector_geom::SortMethod>,
 }
 
 impl Default for ConvertOptions {
@@ -3994,6 +3999,7 @@ impl Default for ConvertOptions {
             write: VectorWriteOptions::default(),
             chunk_size: DEFAULT_CHUNK,
             mode: WriteMode::Create,
+            sort: None,
         }
     }
 }
@@ -4168,6 +4174,10 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     if options.write.preserve_fid || options.mode != WriteMode::Create {
         return convert_whole(src, dst, options);
     }
+    // Between GeoParquet files, only the features and the stored columns are held.
+    if options.sort.is_some() && [VectorDriver::for_extension(src), dst_driver] != [Some(VectorDriver::Parquet); 2] {
+        return convert_whole(src, dst, options);
+    }
     if let Some(done) = convert_osm(src, dst, options) {
         return done;
     }
@@ -4328,19 +4338,37 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
         }
         None => profile,
     };
-    let next = move || {
+    let sort = options.sort;
+    let mut next = move || {
         if translator.is_done() {
             return Ok(None);
         }
         let Some(c) = reader.read_chunk(chunk)? else { return Ok(None) };
         // The chunks before this one are written.
         #[cfg(feature = "parquet")]
-        if let (Some(stored), Some(f)) = (&stored, c.features.first()) {
+        if let (Some(stored), Some(f), None) = (&stored, c.features.first(), sort) {
             stored.drop_before(f.fid);
         }
         translator.apply(c).map(Some)
     };
-    if write_layer(dst, driver, &schema, profile.as_ref(), &write, next)? {
+    let written = if let Some(method) = sort {
+        let mut features = Vec::new();
+        while let Some(c) = next()? {
+            features.extend(c.features);
+        }
+        let mut sorted = crate::ops::vector_geom::sorted(features, method).peekable();
+        let next = || {
+            Ok(sorted.peek().is_some().then(|| {
+                let mut c = schema.clone();
+                c.features = sorted.by_ref().take(chunk).collect();
+                c
+            }))
+        };
+        write_layer(dst, driver, &schema, profile.as_ref(), &write, next)?
+    } else {
+        write_layer(dst, driver, &schema, profile.as_ref(), &write, next)?
+    };
+    if written {
         return Ok(());
     }
     convert_whole(src, dst, options)
@@ -4449,12 +4477,23 @@ fn convert_whole(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     let output = options.write.driver.or_else(|| crate::formats::VectorDriver::for_extension(dst));
     if output.is_some_and(|d| d.holds_style_table()) {
         let write = crate::VectorWriteOptions { style_table: ds.style_table, ..options.write.clone() };
-        let layers = crate::ops::vector_filter::translate_owned(ds.layers, &options.translate)?;
+        let layers = sorted_layers(crate::ops::vector_filter::translate_owned(ds.layers, &options.translate)?, options);
         return write_vector_with_mode(&layers, dst, &write, options.mode);
     }
     let (layers, lists) = translate_dataset(ds, &options.translate)?;
+    let layers = sorted_layers(layers, options);
     let write = with_list_types(&options.write, Some(&lists));
     write_vector_with_mode(&layers, dst, &write, options.mode)
+}
+
+/// `layers`, their features in the order of [`ConvertOptions::sort`].
+fn sorted_layers(mut layers: Vec<crate::Layer>, options: &ConvertOptions) -> Vec<crate::Layer> {
+    if let Some(method) = options.sort {
+        for l in &mut layers {
+            l.features = crate::ops::vector_geom::sorted(std::mem::take(&mut l.features), method).collect();
+        }
+    }
+    layers
 }
 
 /// The layers `options` make of a dataset read whole, their style references resolved, and the

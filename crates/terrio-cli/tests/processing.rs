@@ -1170,3 +1170,45 @@ fn rasterize_cli_streams_and_matches_like_and_background() {
     assert_eq!(like.geo_transform(), base.geo_transform());
     assert_eq!(bg.raster.band_to_vec_f64(0)[9], base.raster.band_to_vec_f64(0)[9] + 10.0);
 }
+
+/// Between GeoParquet files, `sort` writes the features in the order of the sort of the whole layer, and
+/// the columns keep their types; also in place and with `--append`.
+#[test]
+fn a_sort_between_geoparquet_files_keeps_the_types_of_the_columns() {
+    use terrio::ops::vector_geom::{SortMethod, sort};
+    use terrio::ops::vector_schema::{OgrFieldType, OgrType};
+    use terrio::{Feature, FieldDef, FieldType, FieldValue, Geometry};
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path();
+    let file = |name: &str| d.join(name).to_str().unwrap().to_string();
+    let read = |name: &str| terrio::open_vector(&file(name), &Default::default()).unwrap();
+    let mut layer = terrio::Layer::new("in").with_epsg(4326);
+    layer.schema.add_field(FieldDef::new("n", FieldType::Integer));
+    layer.schema.add_field(FieldDef::new("values", FieldType::Json));
+    for i in 0..500u64 {
+        let point = format!("POINT ({} {})", i * 37 % 50, i * 61 % 20);
+        let geometry = (i % 25 != 3).then(|| Geometry::from_wkt(&point).unwrap());
+        let values = if i % 7 == 1 { FieldValue::Null } else { FieldValue::Text(format!("[{i}.5,{i}.25]")) };
+        layer.push(Feature { fid: i + 1, geometry, attributes: vec![FieldValue::Integer(i as i64), values] });
+    }
+    let mut options = terrio::VectorWriteOptions::default();
+    options.parquet.list_types.insert("values".into(), OgrType::new(OgrFieldType::RealList));
+    terrio::write_vector(&[layer], &file("in.parquet"), &options).unwrap();
+    let source = read("in.parquet");
+    let rows = |l: &terrio::Layer| l.features.iter().map(|f| (f.geometry.clone(), f.attributes.clone())).collect::<Vec<_>>();
+    for (name, method) in [("hilbert", SortMethod::Hilbert), ("strtree", SortMethod::StrTree)] {
+        let sorted = rows(&sort(&source.layers[0], method));
+        assert_ne!(sorted, rows(&source.layers[0]));
+        std::fs::copy(d.join("in.parquet"), d.join("same.parquet")).unwrap();
+        for args in [["in.parquet", "out.parquet", "--overwrite"], ["same.parquet", "same.parquet", "--overwrite"]] {
+            ok(&[&["sort"], &args[..], &["--method", name]].concat(), d);
+            let got = read(args[1]);
+            assert_eq!(rows(&got.layers[0]), sorted, "{name} {args:?}");
+            assert_eq!(got.list_types.values().next(), source.list_types.values().next(), "{name} {args:?}");
+        }
+        ok(&["sort", "in.parquet", "out.parquet", "--append", "--method", name], d);
+        let got = read("out.parquet");
+        assert_eq!(rows(&got.layers[0]), [&sorted[..], &sorted[..]].concat(), "{name}");
+        assert_eq!(got.list_types.len(), 1, "{name}");
+    }
+}
