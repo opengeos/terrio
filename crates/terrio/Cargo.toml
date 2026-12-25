@@ -55,9 +55,8 @@ memchr.workspace = true
 encoding_rs.workspace = true
 half.workspace = true
 flate2.workspace = true
-# Adler-32 for the zlib streams of `deflate_compress`.
+# Adler-32 for the zlib streams of `deflate_compress` and `deflate_decompress`.
 zlib-rs.workspace = true
-fdeflate.workspace = true
 weezl.workspace = true
 png.workspace = true
 lz4_flex = { workspace = true, optional = true }
@@ -240,6 +239,8 @@ windows-sys = { workspace = true, features = [
 same-file.workspace = true
 
 [dev-dependencies]
+# Another decoder to compare `deflate_decompress` with.
+fdeflate.workspace = true
 jpeg-encoder.workspace = true
 tempfile.workspace = true
 webpki-root-certs.workspace = true

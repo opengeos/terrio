@@ -151,3 +151,8 @@ reason = "copy_earlier, the TIFF LZW decoder's 16-byte string copy by raw pointe
 count = 7
 origin = "added"
 reason = "The threads that decode a window's compressed tiles write them straight into its buffer: tiles of an image share no pixel, each is listed once and checked to be no larger than its place, and every range is bounds-checked"
+
+[files."crates/terrio/src/deflate_decompress.rs"]
+count = 1
+origin = "added"
+reason = "The call of the Deflate decoder's main loop compiled for BMI1, BMI2 and LZCNT, after is_x86_feature_detected! finds them; the loop itself is safe code"

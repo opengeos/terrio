@@ -1973,8 +1973,11 @@ libdeflate (https://github.com/ebiggers/libdeflate)
 
 Terrio files derived from libdeflate source files (each file's header names them):
   crates/terrio/src/deflate_compress.rs
+  crates/terrio/src/deflate_decompress.rs
 
 Copyright 2016 Eric Biggers
+Copyright 2024 Google LLC
+Copyright 2026 Google LLC
 
 Permission is hereby granted, free of charge, to any person
 obtaining a copy of this software and associated documentation

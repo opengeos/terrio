@@ -76,7 +76,7 @@ enum Codec {
     /// sample per pixel) or refuses (the others): read as stored, as libtiff gives them to GDAL.
     WhiteIsZero(u16),
     /// Deflate of little-endian integer and floating-point samples, inflated straight into the
-    /// result with `fdeflate` (pure Rust), then its predictor undone: faster than the `tiff`
+    /// result with [`crate::deflate_decompress`], then its predictor undone: faster than the `tiff`
     /// crate's streaming reader and its predictor.
     Deflate,
 }
@@ -827,12 +827,11 @@ impl ChunkCodec {
         (dw, dh): (usize, usize),
     ) -> TiffResult<DecodingResult> {
         let mut res = self.samples(w, h)?;
-        // fdeflate: 15% faster than zlib-rs on Sentinel-2 tiles (1024 x 1024 uint16), pure Rust.
         // Read on after the output is full, so an Adler-32 right after the samples is checked; a
         // stream cut in its trailer then reads no more and is accepted, as libtiff's zlib decoder
         // accepts it.
         {
-            let mut z = fdeflate::Decompressor::new();
+            let mut z = crate::deflate_decompress::Inflater::zlib();
             let mut buf = res.as_buffer(0);
             let out = buf.as_bytes_mut();
             let (mut left, mut written, mut full) = (count, 0, false);
@@ -849,7 +848,7 @@ impl ChunkCodec {
                 let mut used = 0;
                 // Past the samples the rest is read only, so that a file cut there is still an error.
                 while !full && !z.is_done() {
-                    let (i, o) = z.read(&stored[used..], out, written, left == 0).map_err(|e| invalid(format!("Deflate: {e:?}")))?;
+                    let (i, o) = z.read(&stored[used..], out, written).map_err(|e| invalid(format!("Deflate: {e}")))?;
                     (used, written) = (used + i, written + o);
                     if i == 0 && o == 0 {
                         // The output is full and the stream goes on: the extra data is left. Or these
