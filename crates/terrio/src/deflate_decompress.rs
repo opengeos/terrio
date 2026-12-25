@@ -46,7 +46,7 @@ const SECOND_SHIFT: u32 = 23;
 const LITLEN_BITS: usize = 12;
 const LITLEN_SMALL_BITS: usize = 11;
 /// The most entries of a literal/length table and its subtables, for 288 codewords of up to 15
-/// bits.
+/// bits: libdeflate's figure (`enough.py 288 12 15`), as the one for the offsets below.
 const LITLEN_ENOUGH: usize = 4382;
 const OFFSET_BITS: usize = 8;
 /// The same for 32 offset codewords.
@@ -491,9 +491,9 @@ impl Inflater {
                 if self.left < 16 {
                     return Ok(false);
                 }
-                let (method, flags) = (self.take(8), self.take(8));
+                let (cmf, flg) = (self.take(8), self.take(8));
                 // Deflate, a window of 32 KiB at most, no dictionary.
-                if method & 15 != 8 || method >> 4 > 7 || flags & 32 != 0 || !(method << 8 | flags).is_multiple_of(31) {
+                if cmf & 15 != 8 || cmf >> 4 > 7 || flg & 32 != 0 || !(cmf << 8 | flg).is_multiple_of(31) {
                     return Err(Error::Header);
                 }
                 self.next = Next::Block;
@@ -506,7 +506,7 @@ impl Inflater {
                     self.have += 1;
                 }
                 if self.have < self.precodes {
-                    // 19 lengths take 57 bits, one more than there may be after a refill.
+                    // Again if there is more input: 19 lengths take 57 bits, and a refill may give only 56.
                     return Ok(*at < input.len());
                 }
                 build(&mut self.precode, &self.lens[..19], &PRECODE_SYMBOLS, PRECODE_BITS).ok_or(Error::Data)?;
@@ -676,6 +676,7 @@ impl Inflater {
                     return Ok(false);
                 }
                 self.take(3);
+                // Up to 288 and 32, as libdeflate: the last two symbols of each code are in no valid stream.
                 (self.litlens, self.offsets, self.precodes) = (257 + self.take(5), 1 + self.take(5), 4 + self.take(4));
                 self.lens[..19].fill(0);
                 (self.have, self.fixed, self.next) = (0, false, Next::Precode);
@@ -753,7 +754,7 @@ impl Inflater {
     }
 
     /// Inflates symbols to the end of the block, or while there are [`FAST_IN`] bytes to read and room
-    /// for [`FAST_OUT`]. There are at the start, and 56 bits.
+    /// for [`FAST_OUT`]. The caller has checked both for the first pass, with 56 bits held.
     fn fast(&mut self, input: &[u8], at: &mut usize, out: &mut [u8], to: &mut usize) -> Result<(), Error> {
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("bmi1")
@@ -1059,25 +1060,32 @@ mod tests {
     }
 
     /// The start of a block with codes of its own: codewords of 2 bits for `A` (00), `B` (01), the end (10)
-    /// and length 3 (11), of 1 (0) for offset 1.
-    fn own_codes(z: &mut Bits, last: bool) {
+    /// and length 3 (11), of 1 (0) for offset 1. `most`: with the lengths of all 288 and 32 symbols given.
+    fn own_codes(z: &mut Bits, last: bool, most: bool) {
         z.number(u32::from(last) | 2 << 1, 3);
         // 258 literals and lengths, an offset, 18 lengths of a precode of 18 (0), 1 (10) and 2 (11).
-        z.number(1, 5);
-        z.number(0, 5);
+        z.number(if most { 31 } else { 1 }, 5);
+        z.number(if most { 31 } else { 0 }, 5);
         z.number(14, 4);
         for symbol in [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1] {
             z.number([0, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1][symbol], 3);
         }
-        for zeros in [65, 0, 138, 51, 0] {
-            if zeros == 0 {
-                z.codeword(0b1111, 4);
-            } else {
-                z.codeword(0, 1);
-                z.number(zeros - 11, 7);
-            }
+        let run = |z: &mut Bits, zeros: u32| {
+            z.codeword(0, 1);
+            z.number(zeros - 11, 7);
+        };
+        run(z, 65);
+        z.codeword(0b1111, 4);
+        run(z, 138);
+        run(z, 51);
+        z.codeword(0b1111, 4);
+        if most {
+            run(z, 30);
         }
         z.codeword(0b10, 2);
+        if most {
+            run(z, 31);
+        }
     }
 
     /// A pass of the fast loop writes up to five literals before a match, however near the end of the
@@ -1087,7 +1095,7 @@ mod tests {
         for before in 8190..8202 {
             for after in 285..320 {
                 let mut z = Bits(vec![0x78, 1], 0);
-                own_codes(&mut z, true);
+                own_codes(&mut z, true, false);
                 for _ in 0..before {
                     z.codeword(0b00, 2);
                 }
@@ -1110,7 +1118,7 @@ mod tests {
         let mut z = Bits(vec![], 0);
         for (last, own, byte) in [(0, false, b'a'), (0, false, b'b'), (0, true, b'B'), (0, false, b'c'), (1, false, b'd')] {
             if own {
-                own_codes(&mut z, last == 1);
+                own_codes(&mut z, last == 1, false);
                 z.codeword(0b01, 2);
                 z.codeword(0b10, 2);
             } else {
@@ -1123,6 +1131,26 @@ mod tests {
         assert_eq!(i.read(&z.0, &mut out, 0), Ok((z.0.len(), 5)));
         assert!(i.is_done());
         assert_eq!(&out, b"abBcd");
+    }
+
+    /// A block may give lengths for all 288 and 32 symbols, two more of each than RFC 1951 has, as
+    /// libdeflate allows and zlib does not.
+    #[test]
+    fn blocks_may_give_the_lengths_of_unused_symbols() {
+        for most in [false, true] {
+            let mut z = Bits(vec![], 0);
+            own_codes(&mut z, true, most);
+            z.codeword(0b01, 2);
+            z.codeword(0b110, 3);
+            z.codeword(0b10, 2);
+            let (mut out, mut i) = ([0; 4], Inflater::raw());
+            assert_eq!(i.read(&z.0, &mut out, 0), Ok((z.0.len(), 4)));
+            assert!(i.is_done());
+            assert_eq!(&out, b"BBBB");
+            let mut other = Vec::new();
+            let zlib = std::io::Read::read_to_end(&mut flate2::read::DeflateDecoder::new(&z.0[..]), &mut other).is_ok();
+            assert_eq!(zlib, !most);
+        }
     }
 
     /// Damaged streams are refused or read as another decoder reads them, never a panic, and the same in
