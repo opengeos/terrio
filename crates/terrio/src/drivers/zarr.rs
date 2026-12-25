@@ -877,47 +877,31 @@ fn lz4_into(block: &[u8], size: usize, what: &str) -> Result<Vec<u8>> {
 }
 
 /// Inflates a zlib stream, or (`gzip`) the Deflate data of a gzip member, into `out`: the bytes
-/// it decoded and the bytes of `stream` it read (up to 3 more than the stream's own, read ahead),
-/// decoding to more than `out.len()` bytes being an error. A zlib stream's Adler-32 is
-/// checked; a gzip member's CRC-32 is its caller's to check. fdeflate, pure Rust, as for GeoTIFF:
-/// 1.45x zlib-rs's speed on 512 x 512 float32 chunks.
+/// it decoded and the bytes of `stream` it took, decoding to more than `out.len()` bytes being an
+/// error. A zlib stream's Adler-32 is checked; a gzip member's CRC-32 is its caller's to check.
 fn inflate_into(stream: &[u8], out: &mut [u8], gzip: bool, what: &str) -> Result<(usize, usize)> {
-    use fdeflate::DecompressionError as E;
-    let mut z = fdeflate::Decompressor::new();
-    let error = |e: E| {
+    use crate::deflate_decompress::{Error as E, Inflater};
+    let mut z = if gzip { Inflater::raw() } else { Inflater::zlib() };
+    let (used, written) = z.read(stream, out, 0).map_err(|e| {
         let why = match e {
-            E::InsufficientInput => "a truncated stream",
-            E::WrongChecksum => "an Adler-32 that does not match its data",
-            E::BadZlibHeader => "not a zlib stream",
-            E::DistanceTooFarBack | E::InputStartsWithRun => "a back-reference before the start of the data",
-            _ => "invalid Deflate data",
+            E::Checksum => "an Adler-32 that does not match its data",
+            E::Header => "not a zlib stream",
+            E::TooFarBack => "a back-reference before the start of the data",
+            E::Data => "invalid Deflate data",
         };
         bad(format!("{what}: {why}"))
-    };
-    if gzip {
-        // A zlib header (32 KiB window, no dictionary) given first, so that the raw Deflate data
-        // decodes as a zlib stream; the gzip trailer's first 4 bytes are then read in place of an
-        // Adler-32 and not checked.
-        z.ignore_adler32();
-        z.read(&[0x78, 0x01], out, 0, false).map_err(error)?;
-    }
-    let (mut used, mut written) = (0, 0);
-    while !z.is_done() {
-        let (i, o) = z.read(&stream[used..], out, written, true).map_err(error)?;
-        (used, written) = (used + i, written + o);
-        if i == 0 && o == 0 {
-            // No progress. With room left in the output, the stream was cut short; with the output
-            // full, it goes on, or, all of it read (the decoder reads up to 8 bytes ahead, so a
-            // stream decoding a few bytes too many reads all of it too), was cut short.
-            let more = format!("{what} decompressing to more than {} bytes", out.len());
-            return Err(if written < out.len() {
-                error(E::InsufficientInput)
-            } else if used < stream.len() {
-                bad(more)
-            } else {
-                bad(format!("{more}, or a stream cut short"))
-            });
-        }
+    })?;
+    if !z.is_done() {
+        // With room left in the output, the stream was cut short; with the output full, it goes on,
+        // or, all of it read, was cut short.
+        let more = format!("{what} decompressing to more than {} bytes", out.len());
+        return Err(bad(if written < out.len() {
+            format!("{what}: a truncated stream")
+        } else if used < stream.len() {
+            more
+        } else {
+            format!("{more}, or a stream cut short")
+        }));
     }
     Ok((written, used))
 }
@@ -971,13 +955,10 @@ fn gunzip(b: &[u8], most: usize) -> Result<Vec<u8>> {
         return by_flate2();
     }
     let tail = b.len().checked_sub(8).filter(|&t| t >= at).ok_or_else(truncated)?;
-    // With the trailer, which the decoder reads in place of an Adler-32.
     let (out, used) = inflated(&b[at..], most, true, "gzip: a chunk")?;
     let crc = zlib_rs::crc32::crc32(0, &out) as usize;
-    // The last 8 bytes are the member's own trailer only if the decoder read up to them: a member
-    // ending 4 or more bytes before them, its trailer then not checked, reads at most 3 bytes past
-    // its CRC-32.
-    let own = at + used >= tail + 4;
+    // The last 8 bytes are the member's own trailer only if its data ends right before them.
+    let own = at + used == tail;
     if own && le_u32_at(b, tail) == Some(crc) && le_u32_at(b, tail + 4) == Some(out.len() as u32 as usize) {
         return Ok(out);
     }

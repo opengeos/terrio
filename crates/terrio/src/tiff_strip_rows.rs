@@ -28,6 +28,7 @@ use tiff::decoder::{Decoder, DecodingResult};
 use tiff::tags::Tag;
 
 use crate::dataset::fallible;
+use crate::deflate_decompress::Inflater;
 use crate::{Error, Result};
 
 /// The stored bytes of a compressed strip read first, then twice as many each time, up to
@@ -352,11 +353,6 @@ impl Parts {
     fn consume(&mut self, n: usize) {
         self.pos += n;
     }
-
-    /// Whether the bytes held are the strip's last.
-    fn last(&self) -> bool {
-        self.next >= self.end
-    }
 }
 
 /// A compressed strip's stream, decoded in order.
@@ -441,14 +437,14 @@ fn drop_into(spare: &mut [u8], n: u64, mut decode: impl FnMut(&mut [u8]) -> Resu
 }
 
 /// The error of a Deflate stream, as a whole decode reports it.
-fn deflate_error(e: fdeflate::DecompressionError) -> Error {
-    Error::InvalidData(format!("TIFF: Deflate: {e:?}"))
+fn deflate_error(e: crate::deflate_decompress::Error) -> Error {
+    Error::InvalidData(format!("TIFF: Deflate: {e}"))
 }
 
-/// A Deflate (zlib) stream inflated with `fdeflate`, as whole strips are, into a window that keeps
+/// A Deflate (zlib) stream inflated as whole strips are, into a window that keeps
 /// the last 32 KiB the stream may refer back to.
 struct Inflate {
-    z: fdeflate::Decompressor,
+    z: Inflater,
     window: Vec<u8>,
     /// `window[..end]` is inflated; `window[given..end]` is not handed out yet.
     end: usize,
@@ -461,7 +457,7 @@ struct Inflate {
 impl Inflate {
     fn new(strip: u64) -> Result<Self> {
         let window = fallible::filled_now(DEFLATE_WINDOW + INFLATE_SPAN, 0u8, "a TIFF strip's Deflate window")?;
-        Ok(Self { z: fdeflate::Decompressor::new(), window, end: 0, given: 0, left: strip })
+        Ok(Self { z: Inflater::zlib(), window, end: 0, given: 0, left: strip })
     }
 
     /// Inflates more bytes past `given`, at most `want`: `false` when the stream ends first.
@@ -482,10 +478,7 @@ impl Inflate {
         let stop = self.window.len().min(self.end.saturating_add(usize::try_from(self.left.min(want)).unwrap_or(usize::MAX)));
         loop {
             parts.load(read_at)?;
-            // At the end of the stored bytes, a stream that has not ended is cut short: fdeflate
-            // reports it (`InsufficientInput`), as for a whole strip.
-            let last = parts.last();
-            let (used, made) = self.z.read(parts.held(), &mut self.window[..stop], self.end, last).map_err(deflate_error)?;
+            let (used, made) = self.z.read(parts.held(), &mut self.window[..stop], self.end).map_err(deflate_error)?;
             parts.consume(used);
             self.end += made;
             self.left -= made as u64;
@@ -528,8 +521,7 @@ impl Inflate {
     {
         while !self.z.is_done() {
             parts.load(read_at)?;
-            let last = parts.last();
-            let (used, made) = self.z.read(parts.held(), &mut self.window[..self.end], self.end, last).map_err(deflate_error)?;
+            let (used, made) = self.z.read(parts.held(), &mut self.window[..self.end], self.end).map_err(deflate_error)?;
             parts.consume(used);
             if used == 0 && made == 0 {
                 break;

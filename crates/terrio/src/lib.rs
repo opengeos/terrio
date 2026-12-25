@@ -271,6 +271,7 @@ mod dataset;
 pub mod dataset_files;
 mod declared;
 mod deflate_compress;
+mod deflate_decompress;
 mod drivers;
 #[cfg(test)]
 mod entry_allow_list_tests;
