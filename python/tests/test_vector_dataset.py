@@ -440,6 +440,48 @@ def test_geoparquet_sort_by_bbox_orders_rows_by_position(tmp_path):
         layer.write(str(tmp_path / "bad.csv"), options={"SORT_BY_BBOX": "YES"})
 
 
+def test_converting_geoparquet_with_sort_by_bbox_keeps_the_column_types(tmp_path):
+    pa = pytest.importorskip("pyarrow")
+    parquet = pytest.importorskip("pyarrow.parquet")
+    points, source, out = (
+        str(tmp_path / f"{name}.parquet") for name in ("points", "source", "out")
+    )
+    order = [(k * 37) % 64 for k in range(64)]
+    features = [
+        {
+            "type": "Feature",
+            "properties": {"n": i},
+            "geometry": {"type": "Point", "coordinates": [float(i % 8), float(i // 8)]},
+        }
+        for i in order
+    ]
+    collection = {"type": "FeatureCollection", "features": features}
+    terrio.Layer.from_geojson(collection, name="grid", crs="EPSG:4326").write(points)
+    columns = {
+        "small": pa.array(order, pa.int8()),
+        "score": pa.array([i / 2 for i in order], pa.float32()),
+        "embedding": pa.array([[i, i / 4] for i in order], pa.list_(pa.float32(), 2)),
+        "tags": pa.array([[("k", i)] for i in order], pa.map_(pa.string(), pa.int32())),
+        "kind": pa.array([f"kind {i % 5}" for i in order]).dictionary_encode(),
+    }
+    table = parquet.read_table(points)
+    for name, column in columns.items():
+        table = table.append_column(name, column)
+    geo = parquet.read_metadata(points).metadata[b"geo"]
+    parquet.write_table(table.replace_schema_metadata({"geo": geo}), source, row_group_size=10)
+
+    terrio.convert(source, out, options={"SORT_BY_BBOX": "YES"})
+    written = parquet.read_table(out)
+    ids = written["n"].to_pylist()
+    assert sorted(ids) == sorted(order) and ids != order
+    rows = [order.index(i) for i in ids]
+    stored = parquet.read_table(source)
+    for name in columns:
+        assert written[name].type == stored[name].type, name
+        values = stored[name].to_pylist()
+        assert written[name].to_pylist() == [values[row] for row in rows], name
+
+
 @pytest.mark.parametrize("level", [None, "1", "9", "-10"])
 def test_geoparquet_zstd_is_written_and_read_back(tmp_path, level):
     # ZSTD is written in every build: with the zstd C library under `libzstd`, else with zrip,

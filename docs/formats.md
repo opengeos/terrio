@@ -1909,7 +1909,7 @@ geometry-column options to distinguish it from coordinate-like attributes.
   are written from the features instead, with the types terrio's vector model
   has (a `Float32` is a `Float64`, a fixed-size list a list, a struct a column per member, and a list
   is JSON text after `--sql` and the commands named below), with a range of
-  features, with `--sql` or `SORT_BY_BBOX=YES`, with `--append` or an output that is the input
+  features, with `--sql`, with `--append` or an output that is the input
   (including `vector-clip`), by the operations that split features or add fields
   (`singlepart`, `vertices`, `is-valid`), by the commands that combine features
   (`dissolve`, `concat`), where the layer is not [converted as a
