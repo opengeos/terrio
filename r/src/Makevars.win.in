@@ -15,7 +15,7 @@ RUSTFLAGS =
 TARGET_DIR = ./rust/target
 LIBDIR = $(TARGET_DIR)/$(TARGET)/@LIBDIR_PROFILE@
 STATLIB = $(LIBDIR)/libterrio_r.a
-PKG_LIBS = -L$(LIBDIR) -lterrio_r -lws2_32 -ladvapi32 -luserenv -lbcrypt -lntdll -lsynchronization
+PKG_LIBS = @LLD_FLAGS@ -L$(LIBDIR) -lterrio_r -lws2_32 -ladvapi32 -luserenv -lbcrypt -lntdll -lsynchronization
 
 all: $(SHLIB) clean_intermediate
 
