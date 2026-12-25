@@ -180,29 +180,7 @@ fn decompress(compression: u16, raw: Vec<u8>, limit: usize) -> TiffResult<Vec<u8
             }
             out.truncate(written);
         }
-        8 | 32946 => {
-            let mut z = crate::deflate_decompress::Inflater::zlib();
-            let (mut read, mut written) = (0, 0);
-            loop {
-                let (i, o) = z.read(&raw[read..], &mut out, written).map_err(|e| invalid(format!("Deflate: {e}")))?;
-                (read, written) = (read + i, written + o);
-                if z.is_done() || written == limit {
-                    break;
-                }
-                if written < out.len() {
-                    if i == 0 && o == 0 {
-                        break;
-                    }
-                    continue;
-                }
-                // The output grows as it is inflated, from four times the stream: a chunk size from the
-                // header is not allocated before the stream backs it.
-                let grown = limit.min(raw.len().saturating_mul(4).max(1 << 16).max(written.saturating_mul(2)));
-                fallible::reserve(&mut out, grown - written, "a TIFF chunk")?;
-                out.resize(grown, 0);
-            }
-            out.truncate(written);
-        }
+        8 | 32946 => out = zlib_bytes(&raw, limit)?,
         #[cfg(feature = "lzma")]
         LZMA => bounded(&mut lzma_rust2::XzReader::new(&raw[..], true), &mut out).map_err(|e| invalid(format!("LZMA: {e}")))?,
         #[cfg(not(feature = "lzma"))]
@@ -234,6 +212,35 @@ fn decompress(compression: u16, raw: Vec<u8>, limit: usize) -> TiffResult<Vec<u8
         return Err(short_chunk(out.len(), limit));
     }
     out.truncate(limit);
+    Ok(out)
+}
+
+/// The first `limit` bytes of a zlib stream, or fewer when it ends short. A function of its own, as
+/// [`lzw_bytes`] is: compiled as parts of one, the one slowed the other by 5%.
+#[inline(never)]
+fn zlib_bytes(raw: &[u8], limit: usize) -> TiffResult<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut z = crate::deflate_decompress::Inflater::zlib();
+    let (mut read, mut written) = (0, 0);
+    loop {
+        let (i, o) = z.read(&raw[read..], &mut out, written).map_err(|e| invalid(format!("Deflate: {e}")))?;
+        (read, written) = (read + i, written + o);
+        if z.is_done() || written == limit {
+            break;
+        }
+        if written < out.len() {
+            if i == 0 && o == 0 {
+                break;
+            }
+            continue;
+        }
+        // The output grows as it is inflated, from four times the stream: a chunk size from the
+        // header is not allocated before the stream backs it.
+        let grown = limit.min(raw.len().saturating_mul(4).max(1 << 16).max(written.saturating_mul(2)));
+        fallible::reserve(&mut out, grown - written, "a TIFF chunk")?;
+        out.resize(grown, 0);
+    }
+    out.truncate(written);
     Ok(out)
 }
 
@@ -318,6 +325,7 @@ fn short_chunk(bytes: usize, expected: usize) -> TiffError {
 /// floating-point predictor). A code with no string (a clear, the end, one not added yet) is told
 /// by the length loaded with the entry: no test of the code against a clear, the end and the next
 /// code added.
+#[inline(never)]
 fn lzw_bytes(raw: &[u8], limit: usize) -> Option<Vec<u8>> {
     const CLEAR: usize = 256;
     const EOI: usize = 257;
