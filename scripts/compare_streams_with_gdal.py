@@ -25,6 +25,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import json
 import random
 import re
 import shutil
@@ -101,11 +102,47 @@ def measured(cmd: list) -> tuple[float, float]:
     return float(dt), float(rss)
 
 
-def rows(path: Path) -> list[tuple]:
+LIST_FIELD_TYPES = frozenset(
+    {
+        ogr.OFTIntegerList,
+        ogr.OFTInteger64List,
+        ogr.OFTRealList,
+        ogr.OFTStringList,
+    }
+)
+
+
+def _layer_schema(path: Path) -> list[tuple[str, int]]:
+    """Returns `(field_name, ogr_field_type)` for each field of `path`'s first layer."""
+    ds = gdal.OpenEx(str(path), gdal.OF_VECTOR)
+    defn = ds.GetLayer(0).GetLayerDefn()
+    return [(defn.GetFieldDefn(i).GetName(), defn.GetFieldDefn(i).GetType()) for i in range(defn.GetFieldCount())]
+
+
+def _decode_sql_list(value: object, target_type: int) -> object:
+    """Decodes a JSON-text list written by `--sql` into the Python list type GDAL returns."""
+    if not isinstance(value, str):
+        return value
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError:
+        return value
+    if not isinstance(parsed, list):
+        return value
+    if target_type == ogr.OFTRealList:
+        return [float(x) if isinstance(x, (int, float)) and not isinstance(x, bool) else x for x in parsed]
+    if target_type in (ogr.OFTIntegerList, ogr.OFTInteger64List):
+        return [int(x) if isinstance(x, bool) else x for x in parsed]
+    return parsed
+
+
+def rows(path: Path, decode_json_lists: dict[str, int] | None = None) -> list[tuple]:
     """Reads a vector file with GDAL.
 
     Args:
         path: The file.
+        decode_json_lists: Optional map of field name to target OGR list type for
+            JSON-text list columns emitted by `--sql` whole-layer conversions.
 
     Returns:
         Each feature as a tuple of its attribute values and geometry WKT (coordinates rounded
@@ -113,12 +150,23 @@ def rows(path: Path) -> list[tuple]:
     """
     ds = gdal.OpenEx(str(path), gdal.OF_VECTOR)
     lyr = ds.GetLayer(0)
-    n = lyr.GetLayerDefn().GetFieldCount()
+    defn = lyr.GetLayerDefn()
+    n = defn.GetFieldCount()
+    decoders = {
+        i: decode_json_lists[defn.GetFieldDefn(i).GetName()]
+        for i in range(n)
+        if decode_json_lists and defn.GetFieldDefn(i).GetName() in decode_json_lists
+    }
     out = []
     for f in lyr:
         g = f.GetGeometryRef()
         wkt = NUMBER.sub(lambda m: f"{float(m.group()):.7f}", g.ExportToIsoWkt()) if g is not None else ""
-        values = tuple(f.GetField(i) if f.IsFieldSetAndNotNull(i) else None for i in range(n))
+        values = tuple(
+            _decode_sql_list(f.GetField(i), decoders[i])
+            if i in decoders and f.IsFieldSetAndNotNull(i)
+            else (f.GetField(i) if f.IsFieldSetAndNotNull(i) else None)
+            for i in range(n)
+        )
         out.append((repr(values), wkt))
     out.sort()
     return out
@@ -137,19 +185,35 @@ def count(path: Path) -> int:
     return ds.GetLayer(0).GetFeatureCount()
 
 
-def same_files(a: Path, b: Path, ext: str) -> list[str]:
+def same_files(a: Path, b: Path, ext: str, list_fields: frozenset[str] = frozenset()) -> list[str]:
     """Compares two outputs of the same conversion, byte for byte.
 
     Args:
-        a: The first output.
-        b: The second output.
+        a: The first output (streamed conversion).
+        b: The second output (whole-layer `--sql` conversion).
         ext: Their extension; a shapefile's sidecar files are compared too.
+        list_fields: Source field names whose OGR type is a list; streamed GeoParquet
+            preserves these as Parquet list columns whereas `--sql` writes them as JSON text.
 
     Returns:
         What differs.
     """
     if ext == "parquet":
-        return [] if rows(a) == rows(b) else ["content differs"]
+        schema_a = _layer_schema(a)
+        schema_b = _layer_schema(b)
+        if [n for n, _ in schema_a] != [n for n, _ in schema_b]:
+            return ["field names differ"]
+        types_a = dict(schema_a)
+        types_b = dict(schema_b)
+        decode_b: dict[str, int] = {}
+        for name in list_fields:
+            if name not in types_a:
+                continue
+            if types_a[name] not in LIST_FIELD_TYPES:
+                return [f"streamed parquet lost list type for '{name}'"]
+            if types_b.get(name) == ogr.OFTString:
+                decode_b[name] = types_a[name]
+        return [] if rows(a) == rows(b, decode_json_lists=decode_b) else ["content differs"]
     exts = ["shp", "shx", "dbf", "prj", "cpg"] if ext == "shp" else [ext]
     diffs = []
     for e in exts:
@@ -176,8 +240,15 @@ def real_cases(data: Path, terrio: str, work: Path) -> int:
         if not src.exists():
             continue
         ds = gdal.OpenEx(str(src), gdal.OF_VECTOR)
-        layer = ds.GetLayer(0).GetName()
-        expected = ds.GetLayer(0).GetFeatureCount()
+        lyr = ds.GetLayer(0)
+        layer = lyr.GetName()
+        expected = lyr.GetFeatureCount()
+        defn = lyr.GetLayerDefn()
+        src_list_fields = frozenset(
+            defn.GetFieldDefn(i).GetName()
+            for i in range(defn.GetFieldCount())
+            if defn.GetFieldDefn(i).GetType() in LIST_FIELD_TYPES
+        )
         ds = None
         for ext in OUTPUTS:
             stem = Path(name).stem
@@ -189,7 +260,7 @@ def real_cases(data: Path, terrio: str, work: Path) -> int:
             try:
                 run([terrio, "convert", src, ours])
                 run([terrio, "convert", src, whole, "--sql", f'SELECT * FROM "{layer}"'])
-                diffs = same_files(ours, whole, ext)
+                diffs = same_files(ours, whole, ext, list_fields=src_list_fields)
                 n = count(ours)
             except RuntimeError as e:
                 diffs, n = [str(e).splitlines()[-1]], -1

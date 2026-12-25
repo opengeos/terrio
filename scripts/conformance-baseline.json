@@ -148,8 +148,7 @@
       "warp::warp DEM NAD83->UTM mode": "Known boundary validity difference on NAD83->UTM warp.",
       "warp::warp DEM NAD83->UTM q1": "Known boundary validity difference on NAD83->UTM warp.",
       "warp::warp DEM NAD83->UTM q3": "Known boundary validity difference on NAD83->UTM warp.",
-      "warp::warp DEM NAD83->UTM rms": "Known area-overlap edge-weight / boundary validity difference (#703).",
-      "warp::warp multiband cutline bilinear UNIFIED_SRC_NODATA=NO": "Known cutline UNIFIED_SRC_NODATA=NO boundary validity difference."
+      "warp::warp DEM NAD83->UTM rms": "Known area-overlap edge-weight / boundary validity difference (#703)."
     },
     "pam-metadata": {
       "JP2OpenJPEG copy to::JP2OpenJPEG copy to GTiff: AREA_OR_POINT (known difference)": "Documented AREA_OR_POINT metadata difference on JP2OpenJPEG copy to GTiff.",
