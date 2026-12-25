@@ -206,11 +206,23 @@ pub(crate) fn decode(data: &[u8], color: Color) -> Result<Image> {
     decode_into(data, color, |_| None)
 }
 
-/// [`decode`] into the buffer that `spare` has for an image of a number of bytes, if any.
+/// [`decode`] into the buffer that `spare` has for an image of a number of bytes, if any. A large image of one
+/// scan, as most are, is made a few rows at a time.
 pub(crate) fn decode_into(data: &[u8], color: Color, spare: impl FnOnce(usize) -> Option<Vec<u8>>) -> Result<Image> {
-    let (width, height, comps, color) = decode_frame(data, color)?;
-    let len = width.saturating_mul(height).saturating_mul(comps.len());
-    output(width, height, &comps, color, spare(len).unwrap_or_default())
+    decode_with(data, color, spare, BY_ROWS_BYTES)
+}
+
+/// [`decode_into`], by rows when the image's planes take `least` bytes or more.
+fn decode_with(data: &[u8], color: Color, spare: impl FnOnce(usize) -> Option<Vec<u8>>, least: usize) -> Result<Image> {
+    let mut spare = Some(spare);
+    let mut take = |len| spare.take().and_then(|spare| spare(len));
+    match decode_frame(data, color, Some((least, &mut take)))? {
+        Decoded::Image(image) => Ok(image),
+        Decoded::Planes(width, height, comps, color) => {
+            let len = width.saturating_mul(height).saturating_mul(comps.len());
+            output(width, height, &comps, color, take(len).unwrap_or_default())
+        }
+    }
 }
 
 /// Decodes a JPEG file as libjpeg does by default, into `(width, height, components, samples)`:

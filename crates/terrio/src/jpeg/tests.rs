@@ -528,7 +528,18 @@ fn simd_kernels_give_the_scalar_samples() {
     }
     // Beyond the bound, as a coefficient or dequantized, or with a 16-bit table's quantizer above
     // 255 (even one it does not dequantize past): refused.
-    for (k, qk) in [(LANES_MAX + 1, 1), (-LANES_MAX - 1, 1), (i32::MIN, 1), (i32::MAX, 0), (LANES_MAX, 2), (600, 2), (1, 256), (0, 65535)] {
+    let refused = [
+        (LANES_MAX + 1, 1),
+        (-LANES_MAX - 1, 1),
+        (i32::MIN, 1),
+        (i32::MIN, 255),
+        (i32::MAX, 1),
+        (LANES_MAX, 2),
+        (600, 2),
+        (1, 256),
+        (0, 65535),
+    ];
+    for (k, qk) in refused {
         for at in [0, 9, 63] {
             let (mut coef, mut q) = ([0i32; 64], [1u16; 64]);
             (coef[at], q[at]) = (k, qk);
@@ -536,6 +547,20 @@ fn simd_kernels_give_the_scalar_samples() {
             assert!(!decode_simd::try_idct_islow(&coef, &q, &mut out, 8), "{k} x {qk} at {at}");
             assert_eq!(out, [7; 64]);
         }
+    }
+    // Any coefficient of a quantizer of 0 is 0.
+    let (mut coef, mut q, mut out) = ([0i32; 64], [1u16; 64], [7u8; 64]);
+    (coef[0], coef[9], q[9], coef[63], q[63]) = (80, i32::MAX, 0, i32::MIN, 0);
+    assert_eq!(decode_simd::try_idct_islow(&coef, &q, &mut out, 8), simd);
+    assert_eq!(out, if simd { [138; 64] } else { [7; 64] });
+    // A block of one coefficient is a DC term alone only when it is the first.
+    for at in 0..64 {
+        let mut coef = [0i32; 64];
+        coef[at] = 700;
+        let (mut ours, mut theirs) = ([0u8; 64], [0u8; 64]);
+        idct_islow(&coef, &[1; 64], &mut ours, 8);
+        reference::idct_islow(&coef, &[1; 64], &mut theirs, 8);
+        assert_eq!(ours, theirs, "coefficient {at}");
     }
     for w in (3..300).chain([1000, 1027]) {
         for (i0, i1) in [(noise(w, w as u64), noise(w, w as u64 + 1)), (vec![255; w], vec![255; w]), (vec![255; w], vec![0; w])] {
@@ -592,7 +617,7 @@ fn output_rows_match_the_whole_planes() {
                             seed += 1;
                             let (bw, bh) = (mcux * h, mcuy * v);
                             let (w, hgt) = ((width * h).div_ceil(hmax), (height * v).div_ceil(vmax));
-                            Component { h, v, tq: 0, bw, bh, w, hgt, plane: noise(bw * 8 * bh * 8, seed) }
+                            Component { h, v, tq: 0, bw, bh, w, hgt, plane: noise(bw * 8 * bh * 8, seed), first: 0 }
                         })
                         .collect();
                     for color in [Color::Raw, Color::Rgb] {
@@ -604,21 +629,165 @@ fn output_rows_match_the_whole_planes() {
             }
         }
     }
-    // Streams of another encoder, every subsampling it writes, decoded whole.
-    let (w, h) = (45usize, 31usize);
-    let rgb = noise(w * h * 3, 7);
+}
+
+/// The components of a stream, each in its whole plane.
+fn planes(bytes: &[u8], color: Color) -> (usize, usize, Vec<Component>, Color) {
+    match decode_frame(bytes, color, None::<(usize, fn(usize) -> Option<Vec<u8>>)>).unwrap() {
+        Decoded::Planes(width, height, comps, color) => (width, height, comps, color),
+        Decoded::Image(_) => panic!("decoded by rows"),
+    }
+}
+
+/// A stream decoded by rows however small, in a buffer of `held` if any.
+fn by_rows(bytes: &[u8], color: Color, held: Option<u8>) -> Image {
+    decode_with(bytes, color, |len| held.map(|v| vec![v; len]), 0).unwrap()
+}
+
+/// Whether a stream is decoded to its image by rows, without its whole planes.
+fn is_by_rows(bytes: &[u8]) -> bool {
+    matches!(decode_frame(bytes, Color::Raw, Some((0, |_| None))).unwrap(), Decoded::Image(_))
+}
+
+/// A stream of one scan, decoded a few rows of its planes at a time, gives the image of its whole planes:
+/// every subsampling the encoder writes, images of a part of a row of MCUs and of several, with restart
+/// markers and without, cut short, and in the buffer of another image.
+#[test]
+fn a_scan_decoded_by_rows_gives_the_image_of_whole_planes() {
     use jpeg_encoder::SamplingFactor as F;
-    for sampling in [F::F_1_1, F::F_2_1, F::F_1_2, F::F_2_2, F::F_4_1, F::F_4_2, F::F_1_4, F::F_2_4] {
+    for (w, h) in [(45usize, 31usize), (3, 3), (16, 16), (17, 33), (70, 129), (131, 96), (1, 65)] {
+        let rgb = noise(w * h * 3, (w * h) as u64);
+        for sampling in [F::F_1_1, F::F_2_1, F::F_1_2, F::F_2_2, F::F_4_1, F::F_4_2, F::F_1_4, F::F_2_4] {
+            for restarts in [0, 3] {
+                let mut bytes = Vec::new();
+                let mut enc = jpeg_encoder::Encoder::new(&mut bytes, 85);
+                enc.set_sampling_factor(sampling);
+                if restarts > 0 {
+                    enc.set_restart_interval(restarts);
+                }
+                enc.encode(&rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb).unwrap();
+                // The encoder gives the components of the larger factors a scan each.
+                let scans = bytes.windows(2).filter(|b| b == &[0xff, 0xda]).count();
+                assert_eq!(is_by_rows(&bytes), scans == 1, "{sampling:?}");
+                // Cut short within the last scan's data, past its header.
+                let coded = bytes.windows(2).rposition(|b| b == [0xff, 0xda]).unwrap() + 14;
+                let cut = coded + (bytes.len() - coded) * 4 / 5;
+                for bytes in [&bytes[..], &bytes[..cut]] {
+                    for color in [Color::Raw, Color::Rgb, Color::Auto] {
+                        let what = format!("{w} x {h}, {sampling:?}, {restarts}, {color:?}");
+                        let (width, height, comps, made) = planes(bytes, color);
+                        let theirs = reference::output(width, height, &comps, made).unwrap();
+                        assert_eq!(by_rows(bytes, color, None).data, theirs.data, "{what}");
+                        let ours = by_rows(bytes, color, Some(9));
+                        assert_eq!(ours.data, theirs.data, "{what}");
+                        let ours = decode_into(bytes, color, |len| Some(vec![9; len])).unwrap();
+                        assert_eq!(ours.data, theirs.data, "whole planes, {what}");
+                    }
+                }
+            }
+        }
+        let mut bytes = Vec::new();
+        jpeg_encoder::Encoder::new(&mut bytes, 85).encode(&rgb[..w * h], w as u16, h as u16, jpeg_encoder::ColorType::Luma).unwrap();
+        assert!(is_by_rows(&bytes));
+        let (width, height, comps, made) = planes(&bytes, Color::Raw);
+        assert_eq!(by_rows(&bytes, Color::Raw, None).data, reference::output(width, height, &comps, made).unwrap().data);
+    }
+}
+
+/// Images whose planes take [`BY_ROWS_BYTES`] or more are decoded by rows, and smaller ones from whole planes,
+/// to the same samples.
+#[test]
+fn only_large_planes_are_decoded_by_rows() {
+    use jpeg_encoder::{ColorType, SamplingFactor as F};
+    // Gray planes of 128 KiB and of a column of blocks less; 4:2:0 ones, of half as much again as the image's pixels.
+    for (w, h, color, large) in [
+        (512usize, 256usize, ColorType::Luma, true),
+        (504, 256, ColorType::Luma, false),
+        (512, 176, ColorType::Rgb, true),
+        (256, 256, ColorType::Rgb, false),
+    ] {
+        let samples = noise(w * h * if color == ColorType::Rgb { 3 } else { 1 }, 5);
         let mut bytes = Vec::new();
         let mut enc = jpeg_encoder::Encoder::new(&mut bytes, 85);
-        enc.set_sampling_factor(sampling);
-        enc.encode(&rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb).unwrap();
-        for color in [Color::Raw, Color::Rgb] {
-            let (width, height, comps, color) = decode_frame(&bytes, color).unwrap();
-            let theirs = reference::output(width, height, &comps, color).unwrap();
-            assert_eq!(decode(&bytes, color).unwrap().data, theirs.data, "{sampling:?}, {color:?}");
+        enc.set_sampling_factor(F::F_2_2);
+        enc.encode(&samples, w as u16, h as u16, color).unwrap();
+        let decoded = decode_frame(&bytes, Color::Auto, Some((BY_ROWS_BYTES, |_| None))).unwrap();
+        assert_eq!(matches!(decoded, Decoded::Image(_)), large, "{w} x {h}");
+        let (width, height, comps, made) = planes(&bytes, Color::Auto);
+        let theirs = reference::output(width, height, &comps, made).unwrap();
+        assert_eq!(decode_into(&bytes, Color::Auto, |_| None).unwrap().data, theirs.data, "{w} x {h}");
+    }
+}
+
+/// The planes that hold a few rows at a time give the image that the whole ones give, for all the sampling
+/// factors that divide, up to four components.
+#[test]
+fn rows_of_planes_give_the_image_of_whole_ones() {
+    let mut seen = 0;
+    for (width, height) in [(5usize, 3usize), (37, 70), (64, 97), (19, 200)] {
+        for factors in 0..256usize {
+            let (n, code) = (2 + factors % 3, factors / 3);
+            // The first at up to 4 x 4, the others at 1, 2 or 4 either way.
+            let of = |k: usize| [1, 2, 4][k % 3];
+            let fs = [(of(code), of(code / 3)), (of(code / 9), 1), (1, of(code / 27)), (2, 1)];
+            let (hmax, vmax) = (fs[..n].iter().map(|f| f.0).max().unwrap(), fs[..n].iter().map(|f| f.1).max().unwrap());
+            let (mcux, mcuy) = (width.div_ceil(8 * hmax), height.div_ceil(8 * vmax));
+            let whole: Vec<Component> = fs[..n]
+                .iter()
+                .enumerate()
+                .map(|(k, &(h, v))| {
+                    let (bw, bh) = (mcux * h, mcuy * v);
+                    let (w, hgt) = ((width * h).div_ceil(hmax), (height * v).div_ceil(vmax));
+                    Component { h, v, tq: 0, bw, bh, w, hgt, plane: noise(bw * 8 * bh * 8, (factors * 4 + k) as u64), first: 0 }
+                })
+                .collect();
+            let scan: Vec<_> = (0..n).map(|k| (k, 0, 0)).collect();
+            assert!(ByRows::fits(&whole, &scan));
+            let mut comps: Vec<Component> = whole.iter().map(|c| Component { plane: Vec::new(), ..c.clone() }).collect();
+            let output = Output::new((width, height), &comps, Color::Rgb, Vec::new()).unwrap();
+            let mut rows = ByRows::new(&mut comps, output).unwrap();
+            for my in 0..mcuy {
+                for (c, from) in comps.iter_mut().zip(&whole) {
+                    let (stride, at) = (c.bw * 8, my * 8 * c.v);
+                    let to = (at - c.first) * stride;
+                    c.plane[to..to + 8 * c.v * stride].copy_from_slice(&from.plane[at * stride..(at + 8 * c.v) * stride]);
+                }
+                rows.decoded(&mut comps, my + 1);
+            }
+            let theirs = reference::output(width, height, &whole, Color::Rgb).unwrap();
+            assert_eq!(rows.output.finish().data, theirs.data, "{width} x {height}, {:?}", &fs[..n]);
+            seen += 1;
         }
     }
+    assert_eq!(seen, 1024);
+}
+
+/// What follows the scan that an image was made from by rows still counts: another scan decodes over it, and a
+/// marker says which colours it has.
+#[test]
+fn what_follows_a_scan_decoded_by_rows_counts() {
+    let (w, h) = (40usize, 40usize);
+    let encoded = |seed| {
+        let mut bytes = Vec::new();
+        jpeg_encoder::Encoder::new(&mut bytes, 85)
+            .encode(&noise(w * h * 3, seed), w as u16, h as u16, jpeg_encoder::ColorType::Rgb)
+            .unwrap();
+        bytes
+    };
+    let find = |bytes: &[u8], marker: u8| bytes.windows(2).position(|b| b == [0xff, marker]).unwrap();
+    let (one, two) = (encoded(1), encoded(2));
+    // The second stream's scan after the first's: the same tables, so its image.
+    let end = one.len() - 2;
+    let both = [&one[..end], &two[find(&two, 0xda)..]].concat();
+    assert_ne!(by_rows(&one, Color::Rgb, None).data, by_rows(&two, Color::Rgb, None).data);
+    assert_eq!(by_rows(&both, Color::Rgb, None).data, by_rows(&two, Color::Rgb, None).data);
+    // An Adobe marker of no transform after the scan, and no JFIF marker before it: RGB as coded.
+    let jfif = find(&one, 0xe0);
+    let after = jfif + 2 + u16::from_be_bytes([one[jfif + 2], one[jfif + 3]]) as usize;
+    let bare = [&one[..jfif], &one[after..end]].concat();
+    let adobe = [&bare[..], b"\xff\xee\x00\x0eAdobe\x00\x64\x00\x00\x00\x00\x00", &[0xff, 0xd9]].concat();
+    assert_eq!(by_rows(&bare, Color::Auto, None).data, by_rows(&one, Color::Rgb, None).data);
+    assert_eq!(by_rows(&adobe, Color::Auto, None).data, by_rows(&one, Color::Raw, None).data);
 }
 
 #[test]
