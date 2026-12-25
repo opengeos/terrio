@@ -19,52 +19,84 @@
 
 use super::*;
 
+/// The image of whole component planes, in the buffer `data`, whose contents are dropped.
+pub(super) fn output(width: usize, height: usize, comps: &[Component], color: Color, data: Vec<u8>) -> Result<Image> {
+    let mut output = Output::new((width, height), comps, color, data)?;
+    output.rows(comps, height);
+    Ok(output.finish())
+}
+
 /// Upsamples the components to the image size (libjpeg's fancy upsampling) and converts colours,
-/// row by row, into the interleaved image, in the buffer `data`, whose contents are dropped.
-pub(super) fn output(width: usize, height: usize, comps: &[Component], color: Color, mut data: Vec<u8>) -> Result<Image> {
-    use crate::dataset::fallible;
-    let hmax = comps.iter().map(|c| c.h).max().unwrap_or(1);
-    let vmax = comps.iter().map(|c| c.v).max().unwrap_or(1);
-    let n = comps.len();
-    let resource = |e: std::io::Error| DecodeError::Resource(e.to_string());
-    let len = fallible::len(&[width, height, n], "a JPEG image").map_err(resource)?;
-    data.clear();
-    if data.capacity() < len {
-        fallible::reserve(&mut data, len, "a JPEG image").map_err(resource)?;
-        crate::hugepage_alloc::populate(&mut data);
+/// row by row, into the interleaved image.
+pub(super) struct Output {
+    width: usize,
+    pub(super) height: usize,
+    color: Color,
+    /// The image, up to row `done`; what an earlier one left after it.
+    data: Vec<u8>,
+    done: usize,
+    /// A row of each component at the image's width, when it is not one of its plane's rows.
+    bufs: Vec<Vec<u8>>,
+    scratch: Vec<u8>,
+}
+
+impl Output {
+    /// For an image of `(width, height)`, in the buffer `data`, whose contents are dropped.
+    pub(super) fn new((width, height): (usize, usize), comps: &[Component], color: Color, mut data: Vec<u8>) -> Result<Self> {
+        use crate::dataset::fallible;
+        let resource = |e: std::io::Error| DecodeError::Resource(e.to_string());
+        let len = fallible::len(&[width, height, comps.len()], "a JPEG image").map_err(resource)?;
+        if data.capacity() < len {
+            data.clear();
+            fallible::reserve(&mut data, len, "a JPEG image").map_err(resource)?;
+            crate::hugepage_alloc::populate(&mut data);
+        }
+        data.truncate(len);
+        let bufs = comps.iter().map(|_| zeroed(&[width], "a JPEG component")).collect::<Result<_>>()?;
+        Ok(Self { width, height, color, data, done: 0, bufs, scratch: Vec::new() })
     }
-    // A row of each component at the image's width, when it is not one of its plane's rows.
-    let mut bufs: Vec<Vec<u8>> = comps.iter().map(|_| zeroed(&[width], "a JPEG component")).collect::<Result<_>>()?;
-    let mut scratch = Vec::new();
-    for y in 0..height {
-        let rows: Vec<&[u8]> = comps
-            .iter()
-            .zip(&mut bufs)
-            .map(|(c, buf)| upsample_row(c, hmax / c.h.max(1), vmax / c.v.max(1), y, buf, &mut scratch))
-            .collect();
-        let start = data.len();
-        data.resize(start + width * n, 0);
-        let out = &mut data[start..];
-        match rows[..] {
-            [grey] => out.copy_from_slice(grey),
-            [a, b, c] if color == Color::Rgb => ycc_row(a, b, c, out),
-            [y_row, cb_row, cr_row, k_row] if color == Color::Cmyk => {
-                for (px, (((&y, &cb), &cr), &k)) in
-                    out.as_chunks_mut::<4>().0.iter_mut().zip(y_row.iter().zip(cb_row).zip(cr_row).zip(k_row))
-                {
-                    *px = ycck_cmyk(y, cb, cr, k);
-                }
+
+    /// Makes the image's rows up to `to`, from planes that hold the rows they take.
+    pub(super) fn rows(&mut self, comps: &[Component], to: usize) {
+        let (hmax, vmax) = sampling(comps);
+        let (n, color) = (comps.len(), self.color);
+        for y in self.done..to {
+            let rows: Vec<&[u8]> = comps
+                .iter()
+                .zip(&mut self.bufs)
+                .map(|(c, buf)| upsample_row(c, hmax / c.h.max(1), vmax / c.v.max(1), y, buf, &mut self.scratch))
+                .collect();
+            let (start, end) = (y * self.width * n, (y + 1) * self.width * n);
+            if self.data.len() < end {
+                self.data.resize(end, 0);
             }
-            _ => {
-                for (k, row) in rows.iter().enumerate() {
-                    for (o, v) in out[k..].iter_mut().step_by(n).zip(row.iter()) {
-                        *o = *v;
+            let out = &mut self.data[start..end];
+            match rows[..] {
+                [grey] => out.copy_from_slice(grey),
+                [a, b, c] if color == Color::Rgb => ycc_row(a, b, c, out),
+                [y_row, cb_row, cr_row, k_row] if color == Color::Cmyk => {
+                    for (px, (((&y, &cb), &cr), &k)) in
+                        out.as_chunks_mut::<4>().0.iter_mut().zip(y_row.iter().zip(cb_row).zip(cr_row).zip(k_row))
+                    {
+                        *px = ycck_cmyk(y, cb, cr, k);
+                    }
+                }
+                _ => {
+                    for (k, row) in rows.iter().enumerate() {
+                        for (o, v) in out[k..].iter_mut().step_by(n).zip(row.iter()) {
+                            *o = *v;
+                        }
                     }
                 }
             }
         }
+        self.done = self.done.max(to);
     }
-    Ok(Image { width, height, components: n, data })
+
+    /// The image, once its rows are made.
+    pub(super) fn finish(self) -> Image {
+        Image { width: self.width, height: self.height, components: self.bufs.len(), data: self.data }
+    }
 }
 
 /// Row `y` of a component at the image's width, `buf.len()` samples: one of its plane's rows, or
@@ -84,7 +116,8 @@ pub(super) fn upsample_row<'a>(c: &'a Component, hs: usize, vs: usize, y: usize,
     // A row of the component, its index clamped to the rows it holds.
     let row = |r: isize| -> &[u8] {
         let r = r.clamp(0, h as isize - 1) as usize;
-        &c.plane[r * stride..r * stride + w]
+        let at = (r - c.first) * stride;
+        &c.plane[at..at + w]
     };
     if (hs, vs) == (1, 1) && w >= width {
         return &row(r as isize)[..width];

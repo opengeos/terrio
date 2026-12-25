@@ -133,7 +133,7 @@ origin = "added"
 reason = "SSE2 for the lossy WebP decoder, on x86-64 alone, where every CPU has it: the macro that gives the value-only intrinsics as safe functions, and the unaligned loads and store of fixed-size arrays; and one value-only SSSE3 shuffle, in a method of the value made only after SSSE3 is detected"
 
 [files."crates/terrio/src/jpeg/decode_simd.rs"]
-count = 11
+count = 10
 origin = "added"
 reason = "Runtime-dispatched AVX2 baseline JPEG decoder kernels (islow IDCT, fancy 2x1 and 2x2 upsampling, YCbCr to RGB): the 4 calls of target_feature functions after AVX2 detection, and unaligned loads and stores of fixed-size slices or arrays"
 
