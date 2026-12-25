@@ -138,6 +138,32 @@ fn files_read_in_turn_hold_their_own_samples() {
     }
 }
 
+/// Float32 tiles whose predictor differences the samples as integers (2) or their bytes (3).
+#[test]
+fn predicted_floats_are_read_as_written() {
+    let dir = tempfile::tempdir().unwrap();
+    for compression in ["ZSTD", "DEFLATE", "LZW"] {
+        for (interleave, predictor) in [("PIXEL", "2"), ("BAND", "2"), ("PIXEL", "3"), ("BAND", "3")] {
+            let path = dir.path().join(format!("{compression}_{interleave}_{predictor}.tif"));
+            let whole = samples("f32", 5);
+            let cfg = RasterConfig { cols: W, rows: H, bands: BANDS, data_type: whole.data_type(), ..Default::default() };
+            let options = RasterWriteOptions {
+                compression: Some(compression.into()),
+                tile_size: Some(64),
+                creation_options: vec![("INTERLEAVE".into(), interleave.into()), ("PREDICTOR".into(), predictor.into())],
+                ..Default::default()
+            };
+            write_dataset(&path, Raster::from_data_native(cfg, whole).unwrap(), &options);
+            let mut d = tiff::decoder::Decoder::new(std::fs::File::open(&path).unwrap()).unwrap();
+            assert_eq!(d.get_tag_u32(tiff::tags::Tag::Predictor).unwrap().to_string(), predictor);
+            for window in WINDOWS {
+                let got = read(path.to_str().unwrap(), window, &[1, 2, 3]);
+                assert!(same(&got, &crop(&samples("f32", 5), window, &[1, 2, 3])), "{} {window:?}", path.display());
+            }
+        }
+    }
+}
+
 /// The same from several threads at once, which share the buffers.
 #[test]
 fn files_read_at_once_hold_their_own_samples() {
