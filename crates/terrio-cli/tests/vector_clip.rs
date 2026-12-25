@@ -103,3 +103,91 @@ fn vector_clip_reads_only_the_features_near_the_region() {
         }
     }
 }
+
+/// Between GeoParquet files, the features written are those of the clip of the whole layer, for each
+/// geometry type (declared or not) and each way to give the region, and the columns keep their types.
+#[test]
+fn a_clip_between_geoparquet_files_keeps_the_types_of_the_columns() {
+    use terrio::ops::vector_clip::{ClipRegion, clip};
+    use terrio::{FieldDef, FieldType, FieldValue};
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path();
+    let file = |name: &str| path.join(name).to_str().unwrap().to_string();
+    let read = |name: &str| terrio::open_vector(&file(name), &Default::default()).unwrap();
+    let points = ["POINT (1 1)", "POINT (2 2)", "POINT (5 5)", "POINT (0.5 1)"];
+    let lines = ["LINESTRING Z (-1 1 0,3 1 40)", "LINESTRING Z (5 5 1,6 6 2)", "LINESTRING Z (-1 0.5 1,1 0.5 2,1 -1 3,1.5 -1 4,1.5 1 5)"];
+    let polygons = [
+        "POLYGON ((0.5 0.5,1.5 0.5,1.5 1.5,0.5 1.5,0.5 0.5))",
+        // Two parts inside the region.
+        "POLYGON ((0.2 -1,1.8 -1,1.8 1,1.2 1,1.2 -0.5,0.8 -0.5,0.8 1,0.2 1,0.2 -1))",
+        "POLYGON ((2 0,4 0,4 2,2 2,2 0))",
+        "POLYGON ((5 5,6 5,6 6,5 5))",
+    ];
+    let multi = ["MULTIPOLYGON (((0 0,1 0,1 1,0 0)),((8 8,9 8,9 9,8 8)))", "MULTIPOLYGON (((5 5,6 5,6 6,5 5)))"];
+    let mixed: Vec<&str> = points.iter().chain(&polygons).chain(&multi).copied().collect();
+    let square = "POLYGON ((0 0,2 0,2 2,0 2,0 0))";
+    let regions: [(&[&str], ClipRegion); 4] = [
+        (&["--bbox", "0,0,2,2"], ClipRegion::bbox([0., 0., 2., 2.], None).unwrap()),
+        (&["--geometry", square], ClipRegion::parse(square, None).unwrap()),
+        (
+            &["--bbox", "0,0,222639,222684", "--bbox-crs", "EPSG:3857"],
+            ClipRegion::bbox([0., 0., 222639., 222684.], Some(terrio::crs::SpatialRef::from_epsg(3857).unwrap())).unwrap(),
+        ),
+        (&["--bbox", "50,50,51,51"], ClipRegion::bbox([50., 50., 51., 51.], None).unwrap()),
+    ];
+    for (kind, wkts) in [("points", &points[..]), ("lines", &lines), ("polygons", &polygons), ("multi", &multi), ("mixed", &mixed)] {
+        let mut layer = terrio::Layer::new("in");
+        layer = layer.with_epsg(4326);
+        for (name, ty) in [("name", FieldType::Text), ("n", FieldType::Integer), ("values", FieldType::Json)] {
+            layer.schema.add_field(FieldDef::new(name, ty));
+        }
+        let geometries = wkts.iter().map(|w| Some(terrio::Geometry::from_wkt(w).unwrap())).chain([None]);
+        for (i, geometry) in geometries.enumerate() {
+            let values = if i == 1 { FieldValue::Null } else { FieldValue::Text(format!("[{i}.5,{i}.25]")) };
+            let attributes = vec![FieldValue::Text(format!("{kind} {i}")), FieldValue::Integer(i as i64), values];
+            layer.push(terrio::Feature { fid: i as u64 + 1, geometry, attributes });
+        }
+        let mut options = terrio::VectorWriteOptions::default();
+        options
+            .parquet
+            .list_types
+            .insert("values".into(), terrio::ops::vector_schema::OgrType::new(terrio::ops::vector_schema::OgrFieldType::RealList));
+        terrio::write_vector(&[layer], &file("in.parquet"), &options).unwrap();
+        let source = read("in.parquet");
+        for (args, region) in &regions {
+            let what = format!("{kind} {args:?}");
+            let out = run(&[&["vector-clip", "in.parquet", "out.parquet", "--overwrite"], *args].concat(), path);
+            assert!(out.status.success(), "{what}: {}", String::from_utf8_lossy(&out.stderr));
+            terrio::write_vector(&[clip(&source.layers[0], region).unwrap()], &file("whole.parquet"), &options).unwrap();
+            let (got, whole) = (read("out.parquet"), read("whole.parquet"));
+            assert_eq!(got.list_types.values().next(), source.list_types.values().next(), "{what}");
+            let (got, whole) = (&got.layers[0], &whole.layers[0]);
+            let header = |l: &terrio::Layer| format!("{:?} {:?} {:?}", l.geom_type, l.crs, l.schema.fields());
+            assert_eq!(header(got), header(whole), "{what}");
+            let rows = |l: &terrio::Layer| l.features.iter().map(|f| (f.geometry.clone(), f.attributes.clone())).collect::<Vec<_>>();
+            assert_eq!(rows(got), rows(whole), "{what}");
+        }
+    }
+    // An invalid feature near the region: the clip fails, and an output that exists stays as it was.
+    let bow = terrio::Geometry::from_wkt("POLYGON ((0 0,2 2,2 0,0 2,0 0))").unwrap();
+    let mut layer = read("in.parquet").layers.remove(0);
+    layer.features.push(terrio::Feature { fid: 100, geometry: Some(bow), attributes: vec![FieldValue::Null; 3] });
+    terrio::write_vector(&[layer], &file("bad.parquet"), &Default::default()).unwrap();
+    let before = std::fs::read(file("out.parquet")).unwrap();
+    for output in ["out.parquet", "new.parquet"] {
+        let out = run(&["vector-clip", "bad.parquet", output, "--overwrite", "--bbox", "0,0,2,2"], path);
+        assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("run make-valid first"), "{output}");
+    }
+    assert_eq!(std::fs::read(file("out.parquet")).unwrap(), before);
+    assert!(!std::fs::exists(file("new.parquet")).unwrap());
+    // Features added to a file, and an output that is the input.
+    let clipped = clip(&read("in.parquet").layers[0], &regions[0].1).unwrap().features.len();
+    let out = run(&["vector-clip", "in.parquet", "added.parquet", "--bbox", "0,0,2,2"], path);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    for (output, mode, features) in [("added.parquet", "--append", 2 * clipped), ("in.parquet", "--overwrite", clipped)] {
+        let out = run(&["vector-clip", "in.parquet", output, mode, "--bbox", "0,0,2,2"], path);
+        assert!(out.status.success(), "{output}: {}", String::from_utf8_lossy(&out.stderr));
+        let got = read(output);
+        assert_eq!((got.list_types.len(), got.layers[0].len()), (1, features), "{output}");
+    }
+}

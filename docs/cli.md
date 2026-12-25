@@ -3807,6 +3807,11 @@ source, and a piece that lines retrace is emitted once. A crossing takes the mea
 Z/M of its two segments; a vertex lying on another segment gives its own Z/M to
 the meeting.
 
+Between GeoParquet files, each attribute column keeps its type, such as the lists of an
+embedding, `Float32` or small integers (see [GeoParquet](formats.md#vectors)), and the features are
+clipped a chunk at a time. With `--append`, or when the output is the input, the layer is read
+whole: lists stay lists, but small integers become `Int32` and `Float32` becomes `Float64`.
+
 Invalid geometries are refused; repair them first with
 `make-valid`. From a local FlatGeobuf, GeoPackage or GeoParquet file, only the
 features near a `--bbox` or WKT region given in the input's CRS are read, so an

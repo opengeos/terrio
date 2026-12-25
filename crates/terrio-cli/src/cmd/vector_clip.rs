@@ -6,6 +6,7 @@
 //! Polygon clipping of vector features.
 use super::processing::{VectorInput, VectorOutput};
 use terrio::crs::SpatialRef;
+use terrio::formats::VectorDriver;
 use terrio::ops::vector_clip::{ClipRegion, ClipTemplateOptions};
 use terrio::{Error, Result};
 
@@ -62,7 +63,25 @@ pub fn run(a: Args) -> Result<()> {
         ClipRegion::from_path(path, &ClipTemplateOptions { layer: a.like_layer, where_clause: a.like_where, sql: a.like_sql })?
     };
     // Of the formats `input_filter` names, only the features near the region are held.
-    let input = a.input.open_dataset_near(region.input_filter(&a.input.input))?.into_resolved_layers();
+    let spatial_filter = region.input_filter(&a.input.input);
+    // Between GeoParquet files, the columns are written as the source stores them: a layer read whole
+    // has no lists, Float32 or small integers.
+    let driver = a.output.driver()?;
+    if driver == Some(VectorDriver::Parquet) && VectorDriver::for_extension(&a.input.input) == driver {
+        let options = terrio::stream::ConvertOptions {
+            open: terrio::VectorOpenOptions { layers: a.input.layers.clone(), spatial_filter, ..Default::default() },
+            translate: terrio::ops::vector_filter::VectorTranslateOptions {
+                layer_name: a.output.nln.clone(),
+                clip: Some(Box::new(region)),
+                ..Default::default()
+            },
+            write: terrio::VectorWriteOptions { driver, ..Default::default() },
+            mode: a.output.mode(),
+            ..Default::default()
+        };
+        return terrio::stream::convert(&a.input.input, &a.output.output, &options);
+    }
+    let input = a.input.open_dataset_near(spatial_filter)?.into_resolved_layers();
     let layers = input.iter().map(|l| terrio::ops::vector_clip::clip(l, &region)).collect::<Result<Vec<_>>>()?;
     a.output.write(layers)
 }

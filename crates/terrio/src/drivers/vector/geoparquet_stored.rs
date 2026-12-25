@@ -265,6 +265,11 @@ mod tests {
         columns.iter().map(|c| (c.path().string(), format!("{:?} {:?}", c.physical_type(), c.logical_type_ref()))).collect()
     }
 
+    #[cfg(feature = "vector-ops")]
+    fn region(bounds: [f64; 4]) -> Box<crate::ops::vector_clip::ClipRegion> {
+        Box::new(crate::ops::vector_clip::ClipRegion::bbox(bounds, None).unwrap())
+    }
+
     /// Each way to filter, select and change the features, at each chunk size and compression,
     /// writes the values and types of the rows kept as the source has them.
     #[test]
@@ -355,6 +360,22 @@ mod tests {
             ("no geometry", Translate { geometry_type: Some(GeometryConversion::NoGeometry), ..t() }, every(), all.to_vec()),
             ("centroid", Translate { geometry_op: Some(GeometryOp::Centroid), ..t() }, every(), all.to_vec()),
             #[cfg(feature = "vector-ops")]
+            ("clip", Translate { clip: Some(region([15.5, -1.0, 45.5, 2.0])), ..t() }, (16..46).collect(), all.to_vec()),
+            #[cfg(feature = "vector-ops")]
+            (
+                "clip, select and where",
+                Translate {
+                    clip: Some(region([15.5, -1.0, 45.5, 2.0])),
+                    select: Some(vec!["embedding".into(), "single".into()]),
+                    where_clause: Some("id < 40".into()),
+                    ..t()
+                },
+                (16..40).collect(),
+                vec!["embedding", "single"],
+            ),
+            #[cfg(feature = "vector-ops")]
+            ("clip far away", Translate { clip: Some(region([200.0, 0.0, 201.0, 1.0])), ..t() }, vec![], all.to_vec()),
+            #[cfg(feature = "vector-ops")]
             ("clean", Translate { geometry_op: Some(GeometryOp::Clean { snap_grid: 0.0 }), ..t() }, every(), all.to_vec()),
         ];
         for (name, translate, rows, columns) in cases {
@@ -370,7 +391,7 @@ mod tests {
                 let out = path("out.parquet");
                 if let Err(e) = convert(&path("in.parquet"), &out, &options) {
                     // Without geometries there is no type for a GeoArrow column.
-                    assert!(lco == "GEOARROW" && ["nothing kept", "no geometry"].contains(&name), "{what}: {e}");
+                    assert!(lco == "GEOARROW" && name == "no geometry" && e.to_string().contains("no geometry type"), "{what}: {e}");
                     continue;
                 }
                 let written = read(&out);
