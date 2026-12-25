@@ -391,7 +391,7 @@ mod tests {
                 let out = path("out.parquet");
                 if let Err(e) = convert(&path("in.parquet"), &out, &options) {
                     // Without geometries there is no type for a GeoArrow column.
-                    assert!(lco == "GEOARROW" && ["nothing kept", "no geometry", "clip far away"].contains(&name), "{what}: {e}");
+                    assert!(lco == "GEOARROW" && name == "no geometry" && e.to_string().contains("no geometry type"), "{what}: {e}");
                     continue;
                 }
                 let written = read(&out);
