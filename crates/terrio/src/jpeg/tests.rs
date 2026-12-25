@@ -694,6 +694,31 @@ fn a_scan_decoded_by_rows_gives_the_image_of_whole_planes() {
     }
 }
 
+/// Images whose planes take [`BY_ROWS_BYTES`] or more are decoded by rows, and smaller ones from whole planes,
+/// to the same samples.
+#[test]
+fn only_large_planes_are_decoded_by_rows() {
+    use jpeg_encoder::{ColorType, SamplingFactor as F};
+    // Gray planes of 128 KiB and of a column of blocks less; 4:2:0 ones, of half as much again as the image's pixels.
+    for (w, h, color, large) in [
+        (512usize, 256usize, ColorType::Luma, true),
+        (504, 256, ColorType::Luma, false),
+        (512, 176, ColorType::Rgb, true),
+        (256, 256, ColorType::Rgb, false),
+    ] {
+        let samples = noise(w * h * if color == ColorType::Rgb { 3 } else { 1 }, 5);
+        let mut bytes = Vec::new();
+        let mut enc = jpeg_encoder::Encoder::new(&mut bytes, 85);
+        enc.set_sampling_factor(F::F_2_2);
+        enc.encode(&samples, w as u16, h as u16, color).unwrap();
+        let decoded = decode_frame(&bytes, Color::Auto, Some((BY_ROWS_BYTES, |_| None))).unwrap();
+        assert_eq!(matches!(decoded, Decoded::Image(_)), large, "{w} x {h}");
+        let (width, height, comps, made) = planes(&bytes, Color::Auto);
+        let theirs = reference::output(width, height, &comps, made).unwrap();
+        assert_eq!(decode_into(&bytes, Color::Auto, |_| None).unwrap().data, theirs.data, "{w} x {h}");
+    }
+}
+
 /// The planes that hold a few rows at a time give the image that the whole ones give, for all the sampling
 /// factors that divide, up to four components.
 #[test]
@@ -744,7 +769,9 @@ fn what_follows_a_scan_decoded_by_rows_counts() {
     let (w, h) = (40usize, 40usize);
     let encoded = |seed| {
         let mut bytes = Vec::new();
-        jpeg_encoder::Encoder::new(&mut bytes, 85).encode(&noise(w * h * 3, seed), 40, 40, jpeg_encoder::ColorType::Rgb).unwrap();
+        jpeg_encoder::Encoder::new(&mut bytes, 85)
+            .encode(&noise(w * h * 3, seed), w as u16, h as u16, jpeg_encoder::ColorType::Rgb)
+            .unwrap();
         bytes
     };
     let find = |bytes: &[u8], marker: u8| bytes.windows(2).position(|b| b == [0xff, marker]).unwrap();
