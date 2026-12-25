@@ -1215,6 +1215,10 @@ pub(crate) type FileDecoder = tiff::decoder::Decoder<PatchedReader<crate::vfs::N
 /// Read buffer capacity for local GeoTIFF `NearSeek` file decoders (charged to spare-decoder budgets).
 pub(crate) const LOCAL_READ_BUFFER_BYTES: usize = 64 * 1024;
 
+/// That of the further decoders of a tiled image. Each reads a few tiles from here and there: a larger buffer
+/// takes more from the file, for tiles that other threads read too.
+pub(crate) const LOCAL_TILE_BUFFER_BYTES: usize = 32 * 1024;
+
 fn file_decoder(
     mut file: FileCursor,
     tags: &GeoTags,
@@ -1559,6 +1563,9 @@ impl<D: Read + Seek + Send + 'static> DecoderPool<D> {
 /// holds.
 pub(crate) type DecodedChunk = (u32, tiff::decoder::DecodingResult, (usize, usize));
 
+/// Places decoded chunks on the thread that decoded them; it may take them out of the vector.
+pub(crate) type PlaceBatch = std::sync::Arc<dyn Fn(&mut Vec<DecodedChunk>) -> crate::Result<()> + Send + Sync>;
+
 /// The bytes a chunk takes decoded.
 fn chunk_bytes<R: Read + Seek>(
     dec: &mut tiff::decoder::Decoder<R>,
@@ -1691,6 +1698,10 @@ fn chunk_buffer(t: Option<tiff::decoder::DecodingSampleType>, bytes: usize) -> t
 /// thread places the chunks, and decodes some while other reads run; `dec`, positioned on the image,
 /// decodes those and the chunks no thread did (all of them without `reopen`). A chunk taking more than `limit` bytes
 /// ([`crate::TiffReadLimits::chunk_bytes`]) is refused, whichever decodes it.
+///
+/// With `on_workers`, the other threads place the chunks they decode with it, each chunk once, and hand
+/// none to the calling thread; `place` is then given those the calling thread decodes. No other thread uses
+/// it, nor will, once this returns or unwinds.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_chunks<R: Read + Seek, D: Read + Seek + Send + 'static>(
     dec: &mut tiff::decoder::Decoder<R>,
@@ -1703,6 +1714,7 @@ pub(crate) fn decode_chunks<R: Read + Seek, D: Read + Seek + Send + 'static>(
     limit: usize,
     err: std::sync::Arc<dyn Fn(tiff::TiffError) -> crate::Error + Send + Sync>,
     cancel: Option<&crate::cancel::Cancellation>,
+    on_workers: Option<PlaceBatch>,
     mut place: impl FnMut(DecodedChunk) -> crate::Result<()>,
 ) -> crate::Result<()> {
     if let Some(c) = cancel {
@@ -1724,6 +1736,7 @@ pub(crate) fn decode_chunks<R: Read + Seek, D: Read + Seek + Send + 'static>(
             limit,
             err.clone(),
             cancel,
+            on_workers,
             &mut |idx| decode_chunk(dec, codec.map(std::sync::Arc::as_ref), idx, limit, &*err),
             &mut place,
         ) {
@@ -1738,7 +1751,7 @@ pub(crate) fn decode_chunks<R: Read + Seek, D: Read + Seek + Send + 'static>(
     };
     #[cfg(not(threads))]
     let first = {
-        let _ = (reopen, pool, extra_overhead, ifd);
+        let _ = (reopen, pool, extra_overhead, ifd, on_workers);
         0
     };
     #[cfg(all(threads, not(target_family = "wasm")))]
@@ -1823,6 +1836,8 @@ struct DecodeThreadPoolState {
     /// What wakes each parked worker, the last one to park at the end. Tasks go to those: their caches
     /// are warm, and the workers that a wider read left expire.
     idle: Vec<std::sync::Arc<std::sync::Condvar>>,
+    /// The buffers of the tiles that a read has placed, for its next ones.
+    spares: crate::spare_tiles::SpareTiles,
     fork_gen: u64,
     next_id: u64,
     spawning: usize,
@@ -1855,6 +1870,7 @@ impl DecodeThreadPoolState {
         std::mem::forget(std::mem::take(&mut self.queue));
         std::mem::forget(std::mem::take(&mut self.waiting));
         std::mem::forget(std::mem::take(&mut self.idle));
+        self.spares = crate::spare_tiles::SpareTiles::new();
         self.spawning = 0;
         self.exited_early.clear();
         #[cfg(test)]
@@ -2037,6 +2053,7 @@ impl DecodeThreadPool {
                 queue: std::collections::VecDeque::new(),
                 waiting: std::collections::VecDeque::new(),
                 idle: Vec::new(),
+                spares: crate::spare_tiles::SpareTiles::new(),
                 fork_gen: 0,
                 next_id: 1,
                 spawning: 0,
@@ -2254,6 +2271,82 @@ impl DecodeThreadPool {
 #[cfg(not(target_family = "wasm"))]
 static DECODE_POOL: DecodeThreadPool = DecodeThreadPool::new();
 
+/// The least tiles of a file closed beside other reads whose memory goes back to the system at once.
+#[cfg(not(target_family = "wasm"))]
+const GIVE_BACK_BYTES: usize = 8 << 20;
+
+/// Drops the decoded chunks of a file that is closed.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn release_tiles(chunks: Vec<std::sync::Arc<crate::block_cache::CachedChunk>>) {
+    let bytes: usize = chunks.iter().map(|chunk| crate::block_cache::samples_bytes(&chunk.samples)).sum();
+    drop(chunks);
+    // Beside other reads, in whose threads' arenas that memory is of no use. A program that reads files one
+    // after another uses it again: to give it back takes a twentieth of the time of reading one by windows.
+    if bytes >= GIVE_BACK_BYTES && ACTIVE_DECODE_READERS.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+        crate::spare_tiles::give_back_freed_memory();
+    }
+}
+
+/// The buffer of a tile that the read has placed, with that tile's samples, for a chunk of `bytes` bytes of
+/// samples of the type of `like`, if there is one.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn spare_tile(like: &tiff::decoder::DecodingResult, bytes: usize) -> Option<tiff::decoder::DecodingResult> {
+    let kind = crate::spare_tiles::Kind::new(like, bytes)?;
+    let mut state = DECODE_POOL.lock();
+    state.renew(crate::par::fork_generation());
+    state.spares.take(kind)
+}
+
+/// Gives the buffers of `chunks`, whose samples were copied, to the next ones that a read decodes, one for
+/// each thread at most. The read is to hold a [`ReusedTiles`].
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn reuse_tiles(chunks: &mut Vec<DecodedChunk>) {
+    let most = crate::par::threads();
+    for (_, tile, _) in chunks.drain(..) {
+        let dropped = {
+            let mut state = DECODE_POOL.lock();
+            state.renew(crate::par::fork_generation());
+            state.spares.reuse(tile, most)
+        };
+        drop(dropped);
+    }
+}
+
+/// Of a read that keeps none of its tiles: the spare buffers are dropped at its end.
+pub(crate) struct ReusedTiles(());
+
+impl ReusedTiles {
+    pub(crate) fn new() -> Self {
+        Self(())
+    }
+}
+
+impl Drop for ReusedTiles {
+    fn drop(&mut self) {
+        drop_spare_tiles();
+    }
+}
+
+/// Drops the buffers that [`reuse_tiles`] held.
+#[cfg(not(target_family = "wasm"))]
+fn drop_spare_tiles() {
+    let dropped = DECODE_POOL.lock().spares.clear();
+    drop(dropped);
+}
+
+#[cfg(target_family = "wasm")]
+pub(crate) fn release_tiles(chunks: Vec<std::sync::Arc<crate::block_cache::CachedChunk>>) {
+    drop(chunks);
+}
+
+#[cfg(target_family = "wasm")]
+pub(crate) fn spare_tile(_like: &tiff::decoder::DecodingResult, _bytes: usize) -> Option<tiff::decoder::DecodingResult> {
+    None
+}
+
+#[cfg(target_family = "wasm")]
+fn drop_spare_tiles() {}
+
 /// Join barrier for a batch of tasks submitted to [`DECODE_POOL`].
 #[cfg(not(target_family = "wasm"))]
 struct TaskBarrier {
@@ -2435,6 +2528,8 @@ struct SharedRead<D: Read + Seek> {
     limit: usize,
     err: std::sync::Arc<dyn Fn(tiff::TiffError) -> crate::Error + Send + Sync>,
     cancel: Option<crate::cancel::Cancellation>,
+    /// What places the chunks on the threads that decode them, rather than hand them over.
+    place: Option<PlaceBatch>,
     /// The workers' range requests (over HTTP, a block evicted since the prefetch) stop with the
     /// caller's.
     #[cfg(remote)]
@@ -2457,6 +2552,23 @@ impl<D: Read + Seek + Send + 'static> SharedRead<D> {
     ) -> DecodeJob {
         let running = self.running.clone();
         DecodeJob { read: self.id, running, run: Box::new(move |running| self.run(running, tx, guard, decoder)) }
+    }
+
+    /// Places the chunks decoded, or sends them to the caller. False when the read stops: the caller did,
+    /// or they could not be placed.
+    fn hand_over(&self, chunks: &mut Vec<DecodedChunk>, tx: &std::sync::mpsc::SyncSender<Decoded>) -> bool {
+        let Some(place) = &self.place else {
+            return tx.send(Ok(std::mem::replace(chunks, Vec::with_capacity(self.batch)))).is_ok();
+        };
+        let placed = place(chunks);
+        chunks.clear();
+        match placed {
+            Ok(()) => true,
+            Err(e) => {
+                let _ = tx.send(Err(e));
+                false
+            }
+        }
     }
 
     fn stopped(&self) -> bool {
@@ -2547,8 +2659,7 @@ impl<D: Read + Seek + Send + 'static> SharedRead<D> {
                         out_batch.push(decoded);
                         if out_batch.len() >= batch || batch_bytes >= CHANNEL_BATCH_BYTES {
                             batch_bytes = 0;
-                            // An error: the caller stopped.
-                            if tx.send(Ok(std::mem::replace(&mut out_batch, Vec::with_capacity(batch)))).is_err() {
+                            if !read.hand_over(&mut out_batch, &tx) {
                                 break 'outer;
                             }
                         }
@@ -2562,7 +2673,7 @@ impl<D: Read + Seek + Send + 'static> SharedRead<D> {
             }
             if !out_batch.is_empty() {
                 batch_bytes = 0;
-                if tx.send(Ok(std::mem::replace(&mut out_batch, Vec::with_capacity(batch)))).is_err() {
+                if !read.hand_over(&mut out_batch, &tx) {
                     break;
                 }
             }
@@ -2634,6 +2745,7 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
     limit: usize,
     err: std::sync::Arc<dyn Fn(tiff::TiffError) -> crate::Error + Send + Sync>,
     cancel: Option<&crate::cancel::Cancellation>,
+    on_workers: Option<PlaceBatch>,
     decode_here: &mut dyn FnMut(u32) -> crate::Result<DecodedChunk>,
     place: &mut impl FnMut(DecodedChunk) -> crate::Result<()>,
 ) -> crate::Result<usize> {
@@ -2705,11 +2817,16 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
         limit,
         err,
         cancel: cancel.cloned(),
+        place: on_workers,
         #[cfg(remote)]
         cancellation: crate::http::ReadCancellation::current(),
         context: crate::stac::AssetReadContext::capture(crate::stac::AssetReadPolicy::current()),
     });
-    let guards = (0..workers).map(|_| (tx.clone(), TaskBarrierGuard(barrier.clone())));
+    let guards: Vec<_> = (0..workers).map(|_| (tx.clone(), TaskBarrierGuard(barrier.clone()))).collect();
+    // Declared after `_running` and `reserved` so unwind drops workers first, and before any worker starts,
+    // so that none still places chunks once this function is left, however it is.
+    let cleanup = DecodeCleanup { read: read.clone(), rx: Some(rx), barrier, finished: false };
+    let guards = guards.into_iter();
     if waits {
         DECODE_POOL.submit_shared(guards.map(|(tx, guard)| read.clone().job(tx, guard, None)).collect(), worker_limit);
     } else {
@@ -2725,8 +2842,6 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
     }
     drop(tx);
     let next = &read.next;
-    // Declared after `_running` and `reserved` so unwind drops workers first.
-    let cleanup = DecodeCleanup { read: read.clone(), rx: Some(rx), barrier, finished: false };
     let mut result = Ok(());
     let rx = cleanup.rx.as_ref().expect("receiver live");
     // Whether this thread decodes too: beside its workers when they are reserved or no other read runs,
@@ -3094,6 +3209,7 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
     limit: usize,
     err: std::sync::Arc<dyn Fn(tiff::TiffError) -> crate::Error + Send + Sync>,
     cancel: Option<&crate::cancel::Cancellation>,
+    _on_workers: Option<PlaceBatch>,
     _decode_here: &mut dyn FnMut(u32) -> crate::Result<DecodedChunk>,
     place: &mut impl FnMut(DecodedChunk) -> crate::Result<()>,
 ) -> crate::Result<usize> {
@@ -3261,6 +3377,7 @@ pub(crate) fn read_geotiff_with_limits(path: &std::path::Path, limits: crate::co
         codec.as_ref(),
         limits.chunk_bytes,
         err_arc.clone(),
+        None,
         None,
         |(idx, chunk, (dw, dh))| {
             let idx = idx as usize;
@@ -4601,8 +4718,9 @@ mod tests {
             Ok(())
         };
         let chunks: Vec<u32> = (0..chunks).collect();
-        let done = decode_in_threads(waits, reopen, None, 0, 0, &chunks, None, usize::MAX, err.clone(), None, &mut decode_here, &mut place)
-            .unwrap();
+        let done =
+            decode_in_threads(waits, reopen, None, 0, 0, &chunks, None, usize::MAX, err.clone(), None, None, &mut decode_here, &mut place)
+                .unwrap();
         assert!(done == 0 || done == chunks.len(), "partial decode: {done} of {}", chunks.len());
         // Mirror `decode_chunks` when `decode_in_threads` falls back serially (e.g. 2 active readers on 2-3 cores),
         // without counting that fallback in `here`.
@@ -4740,8 +4858,9 @@ mod tests {
             Ok(())
         };
         let (chunks, reopen): (Vec<u32>, Reopen<Source>) = ((0..8).collect(), std::sync::Arc::new(open.clone()));
-        let done = decode_in_threads(true, reopen, pool, 0, 0, &chunks, None, usize::MAX, err.clone(), None, &mut decode_here, &mut place)
-            .unwrap();
+        let done =
+            decode_in_threads(true, reopen, pool, 0, 0, &chunks, None, usize::MAX, err.clone(), None, None, &mut decode_here, &mut place)
+                .unwrap();
         if done > 0 {
             placed.sort_unstable();
             assert_eq!((done, placed), (8, chunks));
@@ -4956,6 +5075,7 @@ mod tests {
             limit: usize::MAX,
             err: Arc::new(|e| crate::Error::InvalidData(e.to_string())),
             cancel: Some(crate::cancel::Cancellation::from_token(cancel.clone())),
+            place: None,
             #[cfg(remote)]
             cancellation: None,
             context: crate::stac::AssetReadContext::capture(crate::stac::AssetReadPolicy::current()),
@@ -5040,6 +5160,7 @@ mod tests {
                         usize::MAX,
                         err.clone(),
                         None,
+                        None,
                         &mut here,
                         &mut |_| Ok(()),
                     )
@@ -5094,12 +5215,24 @@ mod tests {
         let token = CancelToken::new();
         let cancel = Cancellation::from_token(token.clone());
         let mut placed = 0usize;
-        let res =
-            decode_chunks::<_, std::fs::File>(&mut dec, None, None, 0, 0, &chunks, None, usize::MAX, err.clone(), Some(&cancel), |_| {
+        let res = decode_chunks::<_, std::fs::File>(
+            &mut dec,
+            None,
+            None,
+            0,
+            0,
+            &chunks,
+            None,
+            usize::MAX,
+            err.clone(),
+            Some(&cancel),
+            None,
+            |_| {
                 placed += 1;
                 token.cancel();
                 Ok(())
-            });
+            },
+        );
         assert!(matches!(res, Err(crate::Error::Cancelled)), "expected Cancelled, got: {res:?}");
         assert_eq!(placed, 1, "serial decode_chunks must stop after the cancelled tile");
 
@@ -5114,7 +5247,7 @@ mod tests {
         let token = CancelToken::new();
         let cancel = Cancellation::from_token(token.clone());
         let mut placed = 0usize;
-        let res = decode_chunks(&mut dec, Some(reopen), None, 0, 0, &chunks, None, usize::MAX, err, Some(&cancel), |_| {
+        let res = decode_chunks(&mut dec, Some(reopen), None, 0, 0, &chunks, None, usize::MAX, err, Some(&cancel), None, |_| {
             placed += 1;
             token.cancel();
             Ok(())

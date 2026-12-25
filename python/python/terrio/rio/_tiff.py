@@ -16,7 +16,9 @@ import contextlib
 import os
 import re
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 
 from terrio import _terrio
@@ -389,6 +391,32 @@ def tiff_structure(path: str, raster: Any) -> Structure | None:
     Returns:
         Structure | None: The structure, or None when the file is not a TIFF.
     """
+    opened = open_structure(path, raster, getattr(raster, "crs_wkt", None))
+    if opened is None:
+        return None
+    structure, describe = opened
+    describe()
+    return structure
+
+
+def open_structure(
+    path: str, raster: Any, crs_wkt: str | None
+) -> tuple[Structure, Callable[[], None]] | None:
+    """The structure of a TIFF, from its tags, which are read here, to be completed later.
+
+    What a read of pixels does not need is left to the function returned: the layout, colors and
+    metadata take longer to work out than the file takes to open. That function reads no file, and
+    keeps none open.
+
+    Args:
+        path: The path or URL.
+        raster: The `terrio.Raster` opened from it.
+        crs_wkt: The WKT of its CRS, or None.
+
+    Returns:
+        tuple | None: The structure, with its ground control points, RPCs, mask and color table,
+        and what fills in the rest; or None when the file is not a TIFF.
+    """
     try:
         ifds = _terrio.tiff_tags(path)
     except Exception:
@@ -434,6 +462,125 @@ def tiff_structure(path: str, raster: Any) -> Structure | None:
         }
         t = {key: value for key, value in t.items() if key not in image_tags}
         t.update({key: value for key, value in image.items() if key in image_tags})
+    # Ground control points: tie points without a pixel scale or a transformation matrix, as GDAL
+    # reads them (PixelIsPoint ones shifted by half a pixel).
+    ties = t.get(TIEPOINTS)
+    if (
+        isinstance(ties, list)
+        and len(ties) >= 6
+        and MODEL_TRANSFORMATION not in t
+        and (len(ties) > 6 or PIXEL_SCALE not in t)
+    ):
+        shift = 0.5 if _geokey(t, 1025) == 2 else 0.0
+        s.gcps = [
+            (
+                float(ties[i]) + shift,
+                float(ties[i + 1]) + shift,
+                float(ties[i + 3]),
+                float(ties[i + 4]),
+                float(ties[i + 5]),
+            )
+            for i in range(0, len(ties) - 5, 6)
+        ]
+    rpc = t.get(RPC_COEFFICIENTS)
+    if isinstance(rpc, list) and len(rpc) == 92:
+        s.rpc_tag = [float(v) for v in rpc]
+
+    # A per-dataset mask of the selected image: type 4 at full resolution, type 5 for an overview.
+    mask_type = 5 if getattr(raster, "_level", None) is not None else 4
+    for ifd in mask_ifds[1:]:
+        if (_first(ifd.get(NEW_SUBFILE_TYPE)) & 5) == mask_type and _first(
+            ifd.get(PHOTOMETRIC)
+        ) == 4:
+            if _first(ifd.get(WIDTH)) == s.width and _first(ifd.get(HEIGHT)) == s.height:
+                s.has_mask = True
+    bits = native._sample_bits(getattr(raster, "_level", None))
+    dtype = str(getattr(raster, "dtype", ""))
+    # As the options are now: those of an `Env` end with it. GDAL 3.13
+    # (`GTiffDataset::CheckCOGLayout()`) also reports a COG's layout without the structural metadata
+    # saying so, checked when IMAGE_STRUCTURE is first read.
+    layout_path = path if _terrio.gdal_compat() != "3.12" else None
+    # Reads ask whether there is one.
+    paletted = _read_color_table(s, t, bits, raster.nodata)
+    return s, partial(_describe, s, t, layout_path, bits, dtype, paletted, crs_wkt)
+
+
+def _read_color_table(
+    s: Structure, t: dict[int, Any], sample_bits: int | None, nodata: float | None
+) -> bool:
+    """Sets the color table of a TIFF's structure, when it has one.
+
+    Args:
+        s: The structure to update.
+        t: The tags of the image.
+        sample_bits: The bits of its samples, when the reader knows them.
+        nodata: Its nodata value.
+
+    Returns:
+        bool: Whether band 1 is a palette by it.
+    """
+    n = s.count
+    photometric = _first(t.get(PHOTOMETRIC), 1)
+    bits = sample_bits or _first(t.get(BITS), 1)
+    paletted = False
+    cmap = t.get(COLOR_MAP)
+    if isinstance(cmap, list) and len(cmap) >= 3 and bits <= 16 and photometric not in (2, 6):
+        paletted = True
+        m = len(cmap) // 3
+        hi = max(cmap) if cmap else 0
+        if hi <= 255:
+            mult = 1
+        elif all(v % 257 == 0 for v in cmap):
+            mult = 257
+        elif all(v % 256 == 0 for v in cmap):
+            mult = 256
+        else:
+            mult = 257
+        table: dict[int, tuple[int, int, int, int]] = {}
+        for i in range(m):
+            alpha = 0 if nodata is not None and nodata == i else 255
+            table[i] = (
+                int(cmap[i]) // mult,
+                int(cmap[m + i]) // mult,
+                int(cmap[2 * m + i]) // mult,
+                alpha,
+            )
+        s.colormap = table
+
+    # Samples read as stored (GDAL 3.12.1 `GTiffDataset::OpenOffset`): a WhiteIsZero image of at
+    # most 16 bits gets an inverted gray color table, and a one-band bilevel image without a color
+    # table GDAL's black and white one (`GTiffBitmapBand`); band 1 is then a palette.
+    white_is_zero = photometric == 0 and bits <= 16
+    if s.colormap is None and (bits < 8 or white_is_zero) and photometric not in (2, 5, 6):
+        if photometric == 0:
+            top = (1 << bits) - 1
+            s.colormap = {i: ((255 * (top - i)) // top,) * 3 + (255,) for i in range(top + 1)}
+        elif bits == 1 and n == 1:
+            s.colormap = {0: (0, 0, 0, 255), 1: (255, 255, 255, 255)}
+        return s.colormap is not None
+    return paletted
+
+
+def _describe(
+    s: Structure,
+    t: dict[int, Any],
+    layout_path: str | None,
+    sample_bits: int | None,
+    dtype: str,
+    paletted: bool,
+    crs_wkt: str | None,
+) -> None:
+    """Fills in the layout, colors and metadata of a TIFF's structure.
+
+    Args:
+        s: The structure to fill in.
+        t: The tags of the image.
+        layout_path: The file to check for a COG's layout, when its tags do not tell it.
+        sample_bits: The bits of its samples, when the reader knows them.
+        dtype: Its data type.
+        paletted: Whether band 1 is a palette by its color table.
+        crs_wkt: The WKT of its CRS, or None.
+    """
     n = s.count
     if TILE_WIDTH in t and TILE_LENGTH in t:
         s.block_shape = (_first(t[TILE_LENGTH]), _first(t[TILE_WIDTH]))
@@ -484,13 +631,11 @@ def tiff_structure(path: str, raster: Any) -> Structure | None:
     if isinstance(ghost, str) and "LAYOUT=IFDS_BEFORE_DATA" in ghost:
         if "KNOWN_INCOMPATIBLE_EDITION=YES" not in ghost:
             image_structure["LAYOUT"] = "COG"
-    # GDAL 3.13 (`GTiffDataset::CheckCOGLayout()`) also reports a COG's layout without the
-    # structural metadata saying so, checked when IMAGE_STRUCTURE is first read.
-    if "LAYOUT" not in image_structure and _terrio.gdal_compat() != "3.12":
-        s.layout_path = path
+    if "LAYOUT" not in image_structure:
+        s.layout_path = layout_path
     # libtiff's default BitsPerSample is 1, as the reader's.
     bits = _first(t.get(BITS), 1)
-    bits = native._sample_bits(getattr(raster, "_level", None)) or bits
+    bits = sample_bits or bits
     tables = t.get(JPEG_TABLES)
     if code == 7 and isinstance(tables, (bytes, list)):
         # The JPEG quality and tables mode GDAL guesses from the JPEGTables tag.
@@ -530,47 +675,10 @@ def tiff_structure(path: str, raster: Any) -> Structure | None:
             ci[i] = ColorInterp.alpha
     s.colorinterp = ci
 
-    # The color table.
-    cmap = t.get(COLOR_MAP)
-    if isinstance(cmap, list) and len(cmap) >= 3 and bits <= 16 and photometric not in (2, 6):
+    if paletted:
         s.colorinterp[0] = ColorInterp.palette
-        m = len(cmap) // 3
-        hi = max(cmap) if cmap else 0
-        if hi <= 255:
-            mult = 1
-        elif all(v % 257 == 0 for v in cmap):
-            mult = 257
-        elif all(v % 256 == 0 for v in cmap):
-            mult = 256
-        else:
-            mult = 257
-        nodata = raster.nodata
-        table: dict[int, tuple[int, int, int, int]] = {}
-        for i in range(m):
-            alpha = 0 if nodata is not None and nodata == i else 255
-            table[i] = (
-                int(cmap[i]) // mult,
-                int(cmap[m + i]) // mult,
-                int(cmap[2 * m + i]) // mult,
-                alpha,
-            )
-        s.colormap = table
-
-    # Samples read as stored (GDAL 3.12.1 `GTiffDataset::OpenOffset`): a WhiteIsZero image of at
-    # most 16 bits gets an inverted gray color table, and a one-band bilevel image without a color
-    # table GDAL's black and white one (`GTiffBitmapBand`); band 1 is then a palette.
-    white_is_zero = photometric == 0 and bits <= 16
-    if s.colormap is None and (bits < 8 or white_is_zero) and photometric not in (2, 5, 6):
-        if photometric == 0:
-            top = (1 << bits) - 1
-            s.colormap = {i: ((255 * (top - i)) // top,) * 3 + (255,) for i in range(top + 1)}
-        elif bits == 1 and n == 1:
-            s.colormap = {0: (0, 0, 0, 255), 1: (255, 255, 255, 255)}
-        if s.colormap is not None:
-            s.colorinterp[0] = ColorInterp.palette
     # GDAL's band `NBITS` item, for samples narrower than their type (GDAL 3.12.1
     # `GTiffDataset::OpenOffset`).
-    dtype = str(getattr(raster, "dtype", ""))
     if (
         (dtype == "uint8" and bits != 8)
         or (dtype == "uint16" and bits != 16)
@@ -595,7 +703,7 @@ def tiff_structure(path: str, raster: Any) -> Structure | None:
         _apply_gdal_metadata(s, xml, tags)
     # The unit of a compound CRS's heights is the unit of the bands without one of their own
     # (GDAL 3.12.1 `GTiffRasterBand::GetUnitType`).
-    vertical_unit = _vertical_unit(getattr(raster, "crs_wkt", None))
+    vertical_unit = _vertical_unit(crs_wkt)
     if vertical_unit:
         s.units = [u or vertical_unit for u in s.units]
     if bits == 1 and n == 1:
@@ -608,40 +716,6 @@ def tiff_structure(path: str, raster: Any) -> Structure | None:
     if "AREA_OR_POINT" not in tags and GEO_KEYS in t:
         tags["AREA_OR_POINT"] = "Point" if _geokey(t, 1025) == 2 else "Area"
     s.tags = tags
-
-    # Ground control points: tie points without a pixel scale or a transformation matrix, as GDAL
-    # reads them (PixelIsPoint ones shifted by half a pixel).
-    ties = t.get(TIEPOINTS)
-    if (
-        isinstance(ties, list)
-        and len(ties) >= 6
-        and MODEL_TRANSFORMATION not in t
-        and (len(ties) > 6 or PIXEL_SCALE not in t)
-    ):
-        shift = 0.5 if _geokey(t, 1025) == 2 else 0.0
-        s.gcps = [
-            (
-                float(ties[i]) + shift,
-                float(ties[i + 1]) + shift,
-                float(ties[i + 3]),
-                float(ties[i + 4]),
-                float(ties[i + 5]),
-            )
-            for i in range(0, len(ties) - 5, 6)
-        ]
-    rpc = t.get(RPC_COEFFICIENTS)
-    if isinstance(rpc, list) and len(rpc) == 92:
-        s.rpc_tag = [float(v) for v in rpc]
-
-    # A per-dataset mask of the selected image: type 4 at full resolution, type 5 for an overview.
-    mask_type = 5 if getattr(raster, "_level", None) is not None else 4
-    for ifd in mask_ifds[1:]:
-        if (_first(ifd.get(NEW_SUBFILE_TYPE)) & 5) == mask_type and _first(
-            ifd.get(PHOTOMETRIC)
-        ) == 4:
-            if _first(ifd.get(WIDTH)) == s.width and _first(ifd.get(HEIGHT)) == s.height:
-                s.has_mask = True
-    return s
 
 
 def infer_layout(s: Structure) -> None:

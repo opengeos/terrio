@@ -305,7 +305,9 @@ pub(crate) fn open_lazy(path: &str) -> Option<Result<crate::LazyRaster>> {
     if let Some(result) = open_raw(path) {
         return Some(result.map(common::RawRaster::into_lazy));
     }
-    if let Some(result) = hfa::open_lazy(path) {
+    // Not a TIFF's: these drivers each open the file for its first bytes, which are of one format.
+    let tiff = shows_tiff(path);
+    if !tiff && let Some(result) = hfa::open_lazy(path) {
         return Some(result);
     }
     #[cfg(feature = "zarr")]
@@ -313,12 +315,15 @@ pub(crate) fn open_lazy(path: &str) -> Option<Result<crate::LazyRaster>> {
         return Some(result);
     }
     #[cfg(feature = "jp2")]
-    if let Some(result) = jp2::open_lazy(path) {
+    if !tiff && let Some(result) = jp2::open_lazy(path) {
         return Some(result);
     }
     #[cfg(feature = "grib")]
     if let Some(result) = grib::open_lazy(path) {
         return Some(result);
+    }
+    if tiff {
+        return None;
     }
     if let Some(result) = png::open_lazy_png(path) {
         return Some(result);
@@ -327,6 +332,14 @@ pub(crate) fn open_lazy(path: &str) -> Option<Result<crate::LazyRaster>> {
         return Some(result);
     }
     None
+}
+
+/// Whether the first bytes of a local file are a TIFF's.
+fn shows_tiff(path: &str) -> bool {
+    use std::io::Read;
+    let crate::vfs::Location::Local(p) = crate::vfs::Location::parse(path) else { return false };
+    let mut head = [0u8; 4];
+    std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut head)).is_ok() && crate::formats::sniff(&head) == Some("GTIFF")
 }
 
 /// Whether a name starts with a prefix (a GDAL driver's, `NETCDF:`), case-insensitively, as GDAL's
@@ -788,6 +801,27 @@ pub(crate) fn write(
 #[cfg(all(test, remote))]
 mod tests {
     use super::*;
+
+    /// The files that [`open_lazy`] does not offer to the drivers of other formats: TIFFs by their first
+    /// bytes, whatever their names.
+    #[test]
+    fn a_tiff_is_told_by_its_first_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let shows = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            shows_tiff(path.to_str().unwrap())
+        };
+        for (name, head) in [("a.tif", b"II*\0"), ("b.img", b"MM\0*"), ("c.jp2", b"II+\0"), ("d.png", b"MM\0+")] {
+            assert!(shows(name, head), "{name}");
+            assert!(shows(name, &[&head[..], &[0; 60]].concat()), "{name}");
+            assert!(open_lazy(dir.path().join(name).to_str().unwrap()).is_none(), "{name}");
+        }
+        for head in [&b"\x89PNG\r\n\x1a\n"[..], b"\xff\xd8\xff\xe0", b"\0\0\0\x0cjP  \r\n\x87\n", b"EHFA_HEADER_TAG\0", b"II*", b""] {
+            assert!(!shows("e.tif", head), "{head:?}");
+        }
+        assert!(!shows_tiff(dir.path().join("missing.tif").to_str().unwrap()));
+    }
 
     /// [`takes_lone_file`] says of a lone file, from its first bytes, what `read_own` does with the
     /// whole of it: it claims exactly the files the predicate takes (reading them, or failing to

@@ -6,15 +6,15 @@ use std::io::{Error, ErrorKind, Read, Result};
 
 // `decompress` reads EPT tiles (the `pointcloud` feature), `frames` ZSTD GeoTIFF chunks.
 #[cfg(all(feature = "libzstd", not(target_family = "wasm")))]
-pub(crate) use libzstd::frames;
-#[cfg(all(feature = "libzstd", not(target_family = "wasm")))]
 #[cfg_attr(not(feature = "pointcloud"), allow(unused_imports))]
 pub(crate) use libzstd::{compress, decompress};
-#[cfg(not(all(feature = "libzstd", not(target_family = "wasm"))))]
-pub(crate) use pure::frames;
+#[cfg(all(feature = "libzstd", not(target_family = "wasm")))]
+pub(crate) use libzstd::{frames, frames_into};
 #[cfg(not(all(feature = "libzstd", not(target_family = "wasm"))))]
 #[cfg_attr(not(feature = "pointcloud"), allow(unused_imports))]
 pub(crate) use pure::{compress, decompress};
+#[cfg(not(all(feature = "libzstd", not(target_family = "wasm"))))]
+pub(crate) use pure::{frames, frames_into};
 
 /// The output limit of a `zrip` streaming decoder read for its first `max` bytes at most: one
 /// block more, since the block holding the last byte read is decoded whole. The decoder reserves
@@ -27,6 +27,20 @@ pub(crate) fn read_limit(max: usize) -> usize {
 /// The error of a stream decompressing to more than `limit` bytes.
 fn too_long(limit: usize) -> Error {
     Error::new(ErrorKind::InvalidData, format!("Zstandard: decompresses to more than {limit} bytes"))
+}
+
+/// Reads `r` into `out`, up to the end of either: the bytes read.
+fn fill(r: &mut impl Read, out: &mut [u8]) -> Result<usize> {
+    let mut n = 0;
+    while n < out.len() {
+        match r.read(&mut out[n..]) {
+            Ok(0) => break,
+            Ok(read) => n += read,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(n)
 }
 
 #[cfg(all(feature = "libzstd", not(target_family = "wasm")))]
@@ -56,6 +70,11 @@ mod libzstd {
         let mut out = Vec::new();
         zstd::stream::read::Decoder::with_buffer(data)?.take(max as u64).read_to_end(&mut out)?;
         Ok(out)
+    }
+
+    /// [`frames`] into `out`, up to its end: the bytes written.
+    pub(crate) fn frames_into(data: &[u8], out: &mut [u8]) -> Result<usize> {
+        fill(&mut zstd::stream::read::Decoder::with_buffer(data)?, out)
     }
 }
 
@@ -91,6 +110,14 @@ pub(crate) mod pure {
                 zrip::FrameDecoder::with_limit(data, read_limit(max)).take(max as u64).read_to_end(&mut out)?;
                 Ok(out)
             }
+            r => r.map_err(invalid),
+        }
+    }
+
+    /// [`frames`] into `out`, up to its end: the bytes written.
+    pub(crate) fn frames_into(data: &[u8], out: &mut [u8]) -> Result<usize> {
+        match zrip::decompress_to_slice(data, out) {
+            Err(DecompressError::OutputTooSmall) => fill(&mut zrip::FrameDecoder::with_limit(data, read_limit(out.len())), out),
             r => r.map_err(invalid),
         }
     }
@@ -139,6 +166,15 @@ mod tests {
         assert_eq!(decompress(&stream, both.len()).unwrap(), both);
         // At most `max` bytes, the rest not decoded.
         assert_eq!(pure::frames(&stream, 120_000).unwrap(), both[..120_000]);
+        // In place: the bytes written, up to the end of the buffer.
+        for into in [pure::frames_into, frames_into] {
+            for n in [both.len() + 5, both.len(), 120_000, 0] {
+                let mut out = vec![1; n];
+                let written = into(&stream, &mut out).unwrap();
+                assert_eq!(written, n.min(both.len()));
+                assert_eq!(out[..written], both[..written]);
+            }
+        }
         // A truncated skippable frame is an error.
         let cut = [pure::compress(&a, 3).unwrap(), skippable(9)[..12].to_vec()].concat();
         assert!(pure::decompress(&cut, usize::MAX).is_err());

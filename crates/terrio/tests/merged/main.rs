@@ -181,6 +181,8 @@ mod stac_geozarr;
 mod stacta;
 #[path = "../tiff_limits.rs"]
 mod tiff_limits;
+#[path = "../tiff_tile_reuse.rs"]
+mod tiff_tile_reuse;
 #[cfg(feature = "vector-ops")]
 #[path = "../topology.rs"]
 mod topology;

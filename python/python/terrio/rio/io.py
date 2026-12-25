@@ -34,7 +34,7 @@ import threading
 import uuid
 import warnings
 import weakref
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack
 from functools import partial
 from typing import Any
@@ -109,6 +109,19 @@ _EXTENSIONS = {
 # pixels in a temporary file next to the output, mapped in memory, and are written to GeoTIFF in
 # rows of blocks, without holding the raster in RAM.
 _IN_MEMORY_LIMIT = 512 * 1024 * 1024
+
+# Held while a dataset's structure is filled in, at its first use.
+_DESCRIBING = threading.Lock()
+
+
+def _renew_describing() -> None:
+    """Replaces the lock in a forked child, where no thread may be left to release it."""
+    global _DESCRIBING
+    _DESCRIBING = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_renew_describing)
 
 # The drivers of files that can hold subdatasets (several variables or arrays).
 _SUBDATASET_DRIVERS = frozenset({"netCDF", "HDF5", "HDF4", "Zarr", "STACIT", "STACTA", "GPKG"})
@@ -651,6 +664,8 @@ class DatasetBase(WindowMethodsMixin, TransformMethodsMixin):
         self._crs_or_lookup: CRS | _FileCrs | None = None
         self._transform: Affine = Affine.identity()
         self._structure: _tiff.Structure | None = None
+        # What fills in the rest of the structure at its first use (see `_tiff.open_structure`).
+        self._describe: Callable[[], None] | None = None
         self._subdatasets: list[str] | None = None
         self._overview_sizes: list[tuple[int, int]] = []
         self._closed = False
@@ -762,6 +777,12 @@ class DatasetBase(WindowMethodsMixin, TransformMethodsMixin):
         Returns:
             Structure: The structure.
         """
+        if self._describe is not None:
+            with _DESCRIBING:
+                # Another thread may have been filling it in.
+                if self._describe is not None:
+                    self._describe()
+                    self._describe = None
         if self._structure is None:
             self._structure = _tiff.Structure(
                 count=self._count,
@@ -776,6 +797,14 @@ class DatasetBase(WindowMethodsMixin, TransformMethodsMixin):
                 units=[None] * self._count,
             )
         return self._structure
+
+    @property
+    def _read_structure(self) -> _tiff.Structure:
+        """The structure, as far as reads of pixels need it: its color table and its mask.
+
+        The rest may not be there yet: it is left to those who ask for `structure`.
+        """
+        return self.structure if self._structure is None else self._structure
 
     @property
     def block_shapes(self) -> list[tuple[int, int]]:
@@ -1690,15 +1719,23 @@ class DatasetReader(DatasetBase):
         )
         self._complex_int = sample_type == "CInt16"
         self._nodata = raster.nodata
-        self._crs_or_lookup = _FileCrs(raster.crs, raster.crs_wkt, self.driver)
+        crs_wkt = raster.crs_wkt
+        self._crs_or_lookup = _FileCrs(raster.crs, crs_wkt, self.driver)
         self._transform = Affine.from_gdal(*raster.transform)
         self._overview_sizes = list(raster.overviews)
-        structure = None
+        self._describe = None
+        tiff = None
         if self.driver == "GTiff":
-            structure = _tiff.tiff_structure(self._path, raster)
-        if structure is None:
+            tiff = _tiff.open_structure(self._path, raster, crs_wkt)
+        if tiff is None:
             structure = _tiff.default_structure(raster)
-        if _sidecars_allowed(self._path):
+        else:
+            structure, self._describe = tiff
+        if _sidecars_allowed(self._path) and os.path.isfile(self._path + ".aux.xml"):
+            # Over what the file says.
+            if self._describe is not None:
+                self._describe()
+                self._describe = None
             _tiff.apply_pam(structure, self._path)
         # A per-dataset mask, internal or in a `.msk` sidecar (read by the raster, when the file
         # has no internal one).
@@ -1729,10 +1766,9 @@ class DatasetReader(DatasetBase):
         Args:
             structure: The dataset's structure.
         """
-        from terrio.rio.control import GroundControlPoint
-        from terrio.rio.rpc import RPC, read_rpc_file
-
         if structure.gcps:
+            from terrio.rio.control import GroundControlPoint
+
             self._gcps = [
                 GroundControlPoint(row=line, col=pixel, x=x, y=y, z=z, id=str(i + 1), info="")
                 for i, (pixel, line, x, y, z) in enumerate(structure.gcps)
@@ -1741,15 +1777,17 @@ class DatasetReader(DatasetBase):
             self._gcp_crs_or_lookup = self._crs_or_lookup
             self._crs_or_lookup = None
         if structure.rpc_tag is not None:
+            from terrio.rio.rpc import RPC
+
             self._rpcs = RPC.from_tiff_tag(structure.rpc_tag)
-        elif not _is_remote(self._path) and os.path.isfile(self._path):
+        elif _sidecars_allowed(self._path) and os.path.isfile(self._path):
             stem = os.path.splitext(self._path)[0]
             for side in (stem + "_rpc.txt", stem + "_RPC.TXT", stem + ".RPB", stem + ".rpb"):
-                items = (
-                    read_rpc_file(side)
-                    if _sidecars_allowed(self._path) and os.path.isfile(side)
-                    else None
-                )
+                if not os.path.isfile(side):
+                    continue
+                from terrio.rio.rpc import RPC, read_rpc_file
+
+                items = read_rpc_file(side)
                 if items:
                     self._rpcs = RPC.from_gdal(items)
                     break
@@ -1907,7 +1945,7 @@ class DatasetReader(DatasetBase):
             Resampling.cubic_spline,
             Resampling.lanczos,
         )
-        if resampling in kernels and self.structure.colormap is not None:
+        if resampling in kernels and self._read_structure.colormap is not None:
             # GDAL falls back to nearest neighbour on paletted bands.
             resampling = Resampling.nearest
         if window is None:
@@ -1953,7 +1991,7 @@ class DatasetReader(DatasetBase):
         shared = 0
         for i, b in enumerate(indexes):
             f = flags[b - 1]
-            if f == MaskFlags.nodata.value or self.structure.colormap is not None:
+            if f == MaskFlags.nodata.value or self._read_structure.colormap is not None:
                 break
             first = flags[indexes[0] - 1]
             if i and not (
@@ -2018,7 +2056,7 @@ class DatasetReader(DatasetBase):
             or type(self)._mask_reader is not DatasetReader._mask_reader
             or type(self)._mask_flags is not DatasetReader._mask_flags
             or (
-                self.structure.colormap is not None
+                self._read_structure.colormap is not None
                 and resampling not in (Resampling.average, Resampling.rms)
             )
             or np.dtype(self._dtype).kind == "c"
@@ -2098,7 +2136,7 @@ class DatasetReader(DatasetBase):
                 _mask_nodata(out[k], vals, nd)
             elif f & MaskFlags.alpha.value and alpha is not None:
                 out[k] = _alpha_mask(self._io([alpha], window, buf, resampling)[0])
-            elif f & MaskFlags.per_dataset.value and self.structure.has_mask:
+            elif f & MaskFlags.per_dataset.value and self._read_structure.has_mask:
                 out[k] = self._internal_mask(window, buf, resampling)
         return out
 
@@ -3609,10 +3647,11 @@ class DatasetWriter(DatasetReader):
         self.mode = "r+"
         # GDAL infers a COG's layout for read-only datasets only.
         if self._structure is not None:
-            self._structure.layout_path = None
-            if self._structure.layout_inferred:
-                self._structure.namespaces.get("IMAGE_STRUCTURE", {}).pop("LAYOUT", None)
-                self._structure.layout_inferred = False
+            structure = self.structure
+            structure.layout_path = None
+            if structure.layout_inferred:
+                structure.namespaces.get("IMAGE_STRUCTURE", {}).pop("LAYOUT", None)
+                structure.layout_inferred = False
         raster = self._raster
         assert raster is not None
         try:

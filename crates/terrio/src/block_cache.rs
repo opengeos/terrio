@@ -910,11 +910,14 @@ pub(crate) fn insert_part(handle: u64, ifd: usize, chunk: u32, samples: Decoding
 
 /// Drops the chunks of a reader that is closed.
 pub(crate) fn remove_handle(handle: u64) {
+    drop(take_handle(handle));
+}
+
+/// Takes the chunks of a reader that is closed out of the cache, for the caller to drop.
+pub(crate) fn take_handle(handle: u64) -> Vec<Arc<CachedChunk>> {
     let mut evicted = Vec::new();
-    {
-        cache().remove_handle_evicting(handle, &mut evicted);
-    }
-    drop(evicted);
+    cache().remove_handle_evicting(handle, &mut evicted);
+    evicted
 }
 
 /// How long a reader waits at most for the chunks another reader is decoding ([`wait_decoded`])
