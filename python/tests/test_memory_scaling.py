@@ -91,8 +91,11 @@ import terrio
 d, o, w = sys.argv[1], sys.argv[2], sys.argv[3]
 {setup}
 # A first run on the small input loads the EPSG table and the codecs.
+# Run inside thread_limit(1) so tiled GeoTIFF/COG writes compress on the calling thread instead of
+# racing with a rayon worker thread (RAYON_NUM_THREADS=1 alone still allows async pool dispatch).
 def run(d, o):
-    {op}
+    with terrio.thread_limit(1):
+        {op}
 run(w, o + "_warm")
 import gc
 gc.collect()
