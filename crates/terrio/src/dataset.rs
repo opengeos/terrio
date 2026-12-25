@@ -2140,14 +2140,16 @@ fn option_enabled(key: &str) -> bool {
     crate::config::get(key).is_some_and(|v| crate::config::is_yes(v.trim()))
 }
 
-fn read_legacy_raster(path: &str, driver: RasterDriver, fallback_ascii: bool) -> Result<Raster> {
+fn read_legacy_raster(path: &str, driver: RasterDriver, fallback_ascii: bool) -> Result<(Raster, Option<bool>)> {
     match driver {
-        RasterDriver::AIG => crate::drivers::aig::read(path).map_err(Into::into),
-        RasterDriver::GRASSASCIIGrid => crate::drivers::grass_ascii::read(path).map_err(Into::into),
-        RasterDriver::PCRaster => crate::drivers::pcraster::read(path).map_err(Into::into),
-        RasterDriver::DTED => crate::drivers::dted::read(path).map_err(Into::into),
-        RasterDriver::GSBG => crate::drivers::surfer_legacy::read(path),
-        RasterDriver::AAIGrid if fallback_ascii => crate::drivers::esri_ascii_legacy::read(path).map_err(Into::into),
+        RasterDriver::AIG => crate::drivers::aig::read_with_nodata(path).map(|(r, h)| (r, Some(h))).map_err(Into::into),
+        RasterDriver::GRASSASCIIGrid => crate::drivers::grass_ascii::read_with_nodata(path).map(|(r, h)| (r, Some(h))).map_err(Into::into),
+        RasterDriver::PCRaster => crate::drivers::pcraster::read(path).map(|r| (r, None)).map_err(Into::into),
+        RasterDriver::DTED => crate::drivers::dted::read(path).map(|r| (r, None)).map_err(Into::into),
+        RasterDriver::GSBG => crate::drivers::surfer_legacy::read(path).map(|r| (r, None)),
+        RasterDriver::AAIGrid if fallback_ascii => {
+            crate::drivers::esri_ascii_legacy::read_with_nodata(path).map(|(r, h)| (r, Some(h))).map_err(Into::into)
+        }
         _ => {
             let shown = vfs::shown_local_path(path);
             Err(Error::Unsupported(format!("'{shown}': no {} reader in this build", driver.name())))
@@ -2165,7 +2167,7 @@ fn read_raster_local(path: &str) -> Result<RasterDataset> {
     if RasterDriver::for_extension(path) == Some(RasterDriver::GTiff) {
         return crate::geotiff::read_geotiff(Path::new(path));
     }
-    let (raster, driver) = match RasterDriver::for_extension(path) {
+    let ((raster, declared), driver) = match RasterDriver::for_extension(path) {
         Some(driver)
             if matches!(
                 driver,
@@ -2193,7 +2195,7 @@ fn read_raster_local(path: &str) -> Result<RasterDataset> {
             return Err(Error::Unsupported(format!("'{shown}': format not recognized by terrio's drivers")));
         }
     };
-    let mut ds = crate::drivers::nodata::finish(path, driver, raster);
+    let mut ds = crate::drivers::nodata::finish(path, driver, raster, declared);
     crate::drivers::nodata::apply_pam(path, &mut ds);
     Ok(ds)
 }

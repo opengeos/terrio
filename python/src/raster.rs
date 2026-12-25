@@ -1,7 +1,7 @@
 //! The `Raster` class: a raster in memory, or a GeoTIFF read by window.
 
 use crate::Detach;
-use crate::{PyResultExt, crs_string, invalid, with_warnings};
+use crate::{PyResultExt, crs_string, invalid, issue_warnings, with_warnings};
 use numpy::{PyArray1, PyArrayDescrMethods, PyArrayDyn, PyArrayMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyInt, PyList, PyTuple};
@@ -15,6 +15,43 @@ use terrio::{DataType, LazyRaster, RasterDataset, RasterWriteOptions, ResampledR
 
 /// A metadata domain as Python gets it: the band (from 1, 0 for the dataset), the domain, its items.
 type BandDomain = (usize, String, Vec<(String, String)>);
+
+/// The `nodata` of `Raster.from_array`.
+struct NodataArg {
+    value: f64,
+    /// Exact decimal digits of a Python or NumPy integer, and whether `value` equals it.
+    integer: Option<(String, bool)>,
+}
+
+impl<'a, 'py> FromPyObject<'a, 'py> for NodataArg {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        let py = obj.py();
+        // A Python integer first: NumPy rounds one to compare it with a float.
+        let int = py.import("operator")?.call_method1("index", (&*obj,)).ok();
+        let value = obj.extract::<f64>()?;
+        let integer = match int {
+            Some(int) => Some((int.str()?.to_string(), int.eq(value)?)),
+            None => None,
+        };
+        Ok(Self { value, integer })
+    }
+}
+
+fn integer_fits_dtype(digits: &str, dt: DataType) -> bool {
+    match dt {
+        DataType::U8 => digits.parse::<u8>().is_ok(),
+        DataType::I8 => digits.parse::<i8>().is_ok(),
+        DataType::U16 => digits.parse::<u16>().is_ok(),
+        DataType::I16 => digits.parse::<i16>().is_ok(),
+        DataType::U32 => digits.parse::<u32>().is_ok(),
+        DataType::I32 => digits.parse::<i32>().is_ok(),
+        DataType::U64 => digits.parse::<u64>().is_ok(),
+        DataType::I64 => digits.parse::<i64>().is_ok(),
+        DataType::F32 | DataType::F64 => true,
+    }
+}
 
 /// A raster dataset: a grid of pixels in one or more bands, with georeferencing.
 ///
@@ -389,38 +426,55 @@ pub(crate) fn write_rows(
 
 /// A raster in memory of the shape `(bands, rows, cols)`, of the samples `data` gives and whether
 /// they are complex.
+#[allow(clippy::too_many_arguments)]
 fn raster_of(
+    py: Python<'_>,
     (bands, rows, cols): (usize, usize, usize),
     data: impl FnOnce() -> PyResult<(RasterData, bool)>,
     transform: [f64; 6],
     crs: Option<&str>,
-    nodata: Option<f64>,
+    nodata: Option<NodataArg>,
     metadata: Option<&Bound<'_, PyAny>>,
+    keep_nodata: bool,
 ) -> PyResult<PyRaster> {
     let metadata = metadata.map(string_pairs).transpose()?.unwrap_or_default();
-    if bands == 0 || rows == 0 || cols == 0 {
-        return Err(invalid("the array is empty"));
-    }
-    let g = transform;
-    if g[1] * g[5] - g[2] * g[4] == 0.0 || g.iter().any(|v| !v.is_finite()) {
-        return Err(invalid("the transform is not invertible"));
-    }
     let crs = crs.map(SpatialRef::parse_literal).transpose().py()?.unwrap_or_default();
     let (data, complex) = data()?;
-    let cfg = terrio::RasterConfig {
-        cols,
-        rows,
-        bands: bands * if complex { 2 } else { 1 },
-        nodata: nodata.unwrap_or(-9999.0),
-        data_type: data.data_type(),
-        crs: crs.to_crs_info(),
-        metadata,
-        ..Default::default()
-    };
-    let raster = terrio::raster_from_data(cfg, data).py()?;
-    let mut ds = RasterDataset::new(raster, nodata.is_some());
+    let bands = bands * if complex { 2 } else { 1 };
+    let dt = data.data_type();
+    let float = matches!(dt, DataType::F32 | DataType::F64);
+    let (mut declared, mut kept, mut lost) = (None, None, None);
+    match nodata {
+        Some(NodataArg { value, .. }) if keep_nodata => kept = Some(value),
+        // Exact integer checks on integer dtypes: reject out-of-range integers (including
+        // `2**64` on `uint64` and `2**63` on `int64`, which are exact in `f64`), and reject
+        // in-range integers that `f64` rounds except `u64::MAX` and `i64::MAX`, which core
+        // matches via the cast back.
+        Some(NodataArg { integer: Some((digits, exact)), value }) if !float => {
+            if !integer_fits_dtype(&digits, dt) {
+                lost = Some(format!("nodata value {digits} cannot be held by {} pixels; the raster has no nodata value", dt.as_str()));
+            } else if !exact
+                && !(dt == DataType::U64 && digits == u64::MAX.to_string())
+                && !(dt == DataType::I64 && digits == i64::MAX.to_string())
+            {
+                lost = Some(format!(
+                    "nodata value {digits} cannot be held exactly by a 64-bit float, as nodata is stored; the raster has no nodata value"
+                ));
+            } else {
+                declared = Some(value);
+            }
+        }
+        Some(NodataArg { value, .. }) => declared = Some(value),
+        None => {}
+    }
+    let mut ds = with_warnings(py, || terrio::dataset_from_array(data, bands, rows, cols, transform, &crs, declared))?;
+    issue_warnings(py, lost.into_iter().collect())?;
+    ds.raster.metadata = metadata;
     ds.complex = complex;
-    ds.set_geo_transform(g);
+    if let Some(value) = kept {
+        ds.raster.nodata = value;
+        ds.has_nodata = true;
+    }
     Ok(PyRaster::from_dataset(ds))
 }
 
@@ -1461,7 +1515,13 @@ impl PyRaster {
     ///     transform: The GDAL-style geotransform `(x_origin, pixel_width, row_rotation,
     ///         y_origin, column_rotation, pixel_height)`: north-up, rotated or south-up.
     ///     crs: The CRS: `"EPSG:4326"`, WKT or a PROJ string. `None` leaves it unknown.
-    ///     nodata: The nodata value, or `None`.
+    ///     nodata: The nodata value. `None` declares none. NaN in float data is a pixel value,
+    ///         nodata only when `nodata` is NaN. A value the dtype cannot hold (for complex
+    ///         input, the dtype of its parts) is left out with a `UserWarning`, and the raster
+    ///         has no nodata value: integers are not clamped or rounded. So is, for an integer
+    ///         dtype, an integer that a 64-bit float, as nodata is stored, cannot hold exactly
+    ///         (the largest int64 and uint64 work).
+    ///         On float32 the nearest float32 is declared: 0.1 becomes 0.10000000149011612.
     ///     metadata: Dataset metadata items: a mapping, or `(key, value)` pairs. GeoTIFFs store
     ///         them in the `GDAL_METADATA` tag.
     ///
@@ -1472,14 +1532,18 @@ impl PyRaster {
     ///     InvalidArgumentError: If the array is not supported or the transform not invertible.
     ///     CRSError: If the CRS cannot be parsed.
     #[staticmethod]
-    #[pyo3(signature = (array, transform, crs=None, nodata=None, metadata=None, *, complex_dtype=None))]
+    #[pyo3(signature = (array, transform, crs=None, nodata=None, metadata=None, *, complex_dtype=None, _keep_nodata=false))]
+    #[allow(clippy::too_many_arguments)]
     fn from_array(
         array: &Bound<'_, PyUntypedArray>,
         transform: [f64; 6],
         crs: Option<&str>,
-        nodata: Option<f64>,
+        nodata: Option<NodataArg>,
         metadata: Option<&Bound<'_, PyAny>>,
         complex_dtype: Option<&str>,
+        // Private: `terrio.rio` and `terrio.xarray` preserve their dataset's nodata value as given,
+        // without dropping unrepresentable values or rounding float32.
+        _keep_nodata: bool,
     ) -> PyResult<Self> {
         let shape = array.shape().to_vec();
         let shape = match shape[..] {
@@ -1493,7 +1557,7 @@ impl PyRaster {
                 .transpose()?;
             raster_array_data(array, target)
         };
-        raster_of(shape, data, transform, crs, nodata, metadata)
+        raster_of(array.py(), shape, data, transform, crs, nodata, metadata, _keep_nodata)
     }
 
     /// Creates a raster from the pixels of a file of real samples, read whole, with the header
@@ -1504,11 +1568,11 @@ impl PyRaster {
         path: &str,
         transform: [f64; 6],
         crs: Option<&str>,
-        nodata: Option<f64>,
+        nodata: Option<NodataArg>,
         metadata: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let raster = py.detach_result(|| terrio::open_raster(path)).py()?.raster;
-        raster_of((raster.bands, raster.rows, raster.cols), || Ok((raster.data, false)), transform, crs, nodata, metadata)
+        raster_of(py, (raster.bands, raster.rows, raster.cols), || Ok((raster.data, false)), transform, crs, nodata, metadata, true)
     }
 
     /// Writes the raster to a file.

@@ -384,7 +384,9 @@ def _resampled(
     _check_cancelled()
     name = RESAMPLING_NAMES.get(resampling, "nearest")
     srcwin = (fx - x0, fy - y0, fxs, fys)
-    src = _terrio.Raster.from_array(block, (0.0, 1.0, 0.0, 0.0, 0.0, -1.0), None, nodata)
+    src = _terrio.Raster.from_array(
+        block, (0.0, 1.0, 0.0, 0.0, 0.0, -1.0), None, nodata, _keep_nodata=True
+    )
     out = _terrio.translate(src, srcwin=srcwin, outsize=(bw, bh), resampling=name)
     _check_cancelled()
     res: np.ndarray = np.asarray(out.read()).astype(block.dtype, copy=False)

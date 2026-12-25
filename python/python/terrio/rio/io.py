@@ -4247,6 +4247,7 @@ class DatasetWriter(DatasetReader):
                         self._nodata,
                         tags,
                         complex_dtype=getattr(self, "_complex_sample", None),
+                        _keep_nodata=True,
                     )
             except (ResourceLimitError, CancelledError):
                 raise

@@ -5892,7 +5892,7 @@ const STRIP_ROWS_BYTES: usize = 8 << 20;
 /// rounds it (a nonzero value below half the smallest subnormal becomes zero), and `None` for a finite
 /// value beyond the Float32 range (which would round to an infinity, a real pixel value); for
 /// Float64, unchanged; for an integer type, only an integer the type holds.
-fn nodata_for_data_type(value: f64, dt: DataType) -> Option<f64> {
+pub(crate) fn nodata_for_data_type(value: f64, dt: DataType) -> Option<f64> {
     match dt {
         DataType::F32 => {
             let held = value as f32;

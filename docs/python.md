@@ -69,6 +69,8 @@ red = terrio.open_raster('STACIT:"https://earth-search.aws.element84.com/v1/sear
 terrio.open_raster("landsat.tif").write("landsat.pmtiles")  # Byte rasters as tiles (or .mbtiles)
 ```
 
+`Raster.from_array` declares a nodata value only when you pass `nodata`. NaN in float data is a pixel value; it is nodata only with `nodata=float("nan")`. A value the dtype cannot hold (-9999 or 1.5 on `uint8`), or, on an integer dtype, an integer that a 64-bit float cannot hold exactly (other than the largest `int64` and `uint64`, which work), gives a `UserWarning`, and the raster has no nodata value: integers are not clamped or rounded. On `float32` the nearest float32 is declared, as that is what the pixels hold: 0.1 becomes 0.10000000149011612. `terrio.rio` and `terrio.xarray` preserve their dataset's declared nodata value as given, without dropping out-of-range values or rounding float32.
+
 Complex GeoTIFF/COG writes accept NumPy `complex64` and `complex128` through
 `terrio.rio.open`, `Raster.from_array`, and the row writers. Each complex band remains
 one TIFF band, with paired real and imaginary components. `terrio.rio.shutil.copy`

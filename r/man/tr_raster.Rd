@@ -10,7 +10,7 @@ tr_raster(
   lazy = TRUE,
   ext = NULL,
   crs = "",
-  nodata = NA_real_,
+  nodata = NULL,
   names = NULL,
   datatype = "float64",
   name = "memory.tif"
@@ -37,7 +37,14 @@ Defaults to \code{c(xmin = 0, ymin = 0, xmax = ncol, ymax = nrow)}.}
 PROJJSON) when constructing from a \code{matrix} or \code{array}. \code{ext}, \code{crs},
 \code{nodata}, \code{names} and \code{datatype} are an error for a file, URL or bytes.}
 
-\item{nodata}{Optional numeric nodata sentinel value.}
+\item{nodata}{Nodata value of a \code{matrix} or \code{array} raster: a single number,
+which may be \code{NaN}. By default (\code{NULL}, or \code{NA}), a raster has one only when
+cells are missing (\code{NA} or \code{NaN}): \code{NaN} in a float type, the largest value
+of an unsigned integer type and the lowest of a signed one (2^53 and -2^53
+for 64 bits), or an error if a cell has that value. A value that \code{datatype}
+cannot hold (\code{-9999} for \code{"uint8"}) gives a warning and is not used, which is
+an error when cells are missing. For \code{"float32"} the nearest float32 is used,
+as that is what the cells hold: \code{0.1} becomes \code{0.10000000149011612}.}
 
 \item{names}{Optional character vector of band names.}
 

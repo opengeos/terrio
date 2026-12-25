@@ -367,6 +367,8 @@ camelCase options. So do `zonalStats`, `makeValid`, `checkGeometry`, `clipVector
 `pipeline`, `retile`, `planRetile`, `rasterIndex`, `vectorIndex`, `rpftocCreate` and `vsiStat`.
 `takeWarnings` returns the warnings collected so far.
 
+`rasterFromArray` declares a nodata value only when you pass `nodata`; without it, or with `null`, the raster has none. NaN in float data is a pixel value; it is nodata only when `nodata` is `NaN`. A value the data type cannot hold (-9999 for a `Uint8Array`) is left out with a warning, which `takeWarnings()` returns: integers are not clamped or rounded. For a `Float32Array` the nearest Float32 is declared, as that is what the pixels hold: 0.1 becomes 0.10000000149011612.
+
 `Geometry` parses, formats, converts, and reprojects single geometries without a layer wrapper
 (`fromGml`, `fromGeojson`, `fromWkb`, `ewkbSrid`, `fromWkt`, `toGml`, `toGeojson`, `toJsonfg`,
 `toWkb`, `toEwkb`, `toWkt`, `toLinear`, `toCurve`, `toMulti`, `toSingle`, `forceTo`, `reproject`).

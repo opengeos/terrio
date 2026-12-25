@@ -592,6 +592,8 @@ pub(crate) fn write(
     let georeferenced = common::georeferenced(&options.creation_options);
     let pam_color_table = if r.bands == 1 && common::pam_supports_color_table(driver, 1) { options.color_table.as_slice() } else { &[] };
     let png_color_table = if r.bands == 1 { options.color_table.as_slice() } else { &[] };
+    // As the pixels hold it, for the writers that compare the two or print both.
+    let held_nodata = nodata.map(|v| crate::cog::nodata_for_data_type(v, r.data_type).unwrap_or(v));
     let result = match driver {
         RasterDriver::ENVI => {
             co.warn_unknown(driver.name());
@@ -755,26 +757,26 @@ pub(crate) fn write(
             let ds = RasterDataset::with_driver(r.clone(), driver, nodata.is_some());
             crate::tiles::write_raster(&ds, path, driver, options)
         }
-        // Legacy writers ported from wbraster read the nodata sentinel directly from `r.nodata`.
+        // Legacy writers ported from wbraster. `r.nodata` is only a placeholder when `nodata` is `None`.
         RasterDriver::AIG => {
             co.warn_unknown(driver.name());
-            aig::write(r, path).map_err(Into::into)
+            aig::write(r, held_nodata, path).map_err(Into::into)
         }
         RasterDriver::DTED => {
             co.warn_unknown(driver.name());
-            dted::write(r, path).map_err(Into::into)
+            dted::write(r, held_nodata, path).map_err(Into::into)
         }
         // Formats without a CRS of their own: GDAL's sidecar holds it.
         RasterDriver::PCRaster => {
             co.warn_unknown(driver.name());
-            pcraster::write(r, path).map_err(Into::into).and_then(|()| {
+            pcraster::write(r, held_nodata, path).map_err(Into::into).and_then(|()| {
                 let items = pcraster::sidecar_items(&r.metadata);
                 common::write_pam_with_bands(p, Some(&r.crs), None, r.bands, &items, &options.band_metadata, pam_color_table)
             })
         }
         RasterDriver::GRASSASCIIGrid => {
             co.warn_unknown(driver.name());
-            grass_ascii::write(r, path).map_err(Into::into).and_then(|()| {
+            grass_ascii::write(r, held_nodata, path).map_err(Into::into).and_then(|()| {
                 common::write_pam_with_bands(p, Some(&r.crs), None, r.bands, &r.metadata, &options.band_metadata, pam_color_table)
             })
         }
@@ -1239,5 +1241,214 @@ mod remote_range_tests {
             assert!(requests.len() <= 1, "{url}: {requests:?}");
             assert!(requests.iter().flatten().all(|r| r == "bytes=0-16383"), "{url}: {requests:?}");
         }
+    }
+}
+
+/// The writers ported from wbraster declare a nodata value only when the dataset has one.
+#[cfg(test)]
+mod legacy_writer_nodata_tests {
+    use crate::formats::RasterDriver;
+    use crate::raster::{DataType, Raster, RasterConfig};
+    use crate::{RasterDataset, RasterWriteOptions};
+
+    /// Writes `values` as `name`, one row (a column for DTED, its cells an arc-second), with
+    /// no nodata value, only the placeholder -9999.
+    fn write(dir: &tempfile::TempDir, name: &str, driver: RasterDriver, data_type: DataType, values: [f64; 2]) {
+        write_nodata(dir, name, driver, data_type, values, -9999.0, false);
+    }
+
+    fn write_nodata(
+        dir: &tempfile::TempDir,
+        name: &str,
+        driver: RasterDriver,
+        data_type: DataType,
+        values: [f64; 2],
+        nodata: f64,
+        declared: bool,
+    ) {
+        let (cols, rows) = if driver == RasterDriver::DTED { (1, 2) } else { (2, 1) };
+        let cell_size = if driver == RasterDriver::DTED { 1.0 / 3600.0 } else { 1.0 };
+        let cfg = RasterConfig { cols, rows, cell_size, nodata, data_type, ..Default::default() };
+        let ds = RasterDataset::with_driver(Raster::from_data(cfg, values.to_vec()).unwrap(), driver, declared);
+        let options = RasterWriteOptions { driver: Some(driver), ..Default::default() };
+        crate::write_raster_dataset(&ds, dir.path().join(name).to_str().unwrap(), &options).unwrap();
+    }
+
+    fn bytes(dir: &tempfile::TempDir, name: &str) -> Vec<u8> {
+        std::fs::read(dir.path().join(name)).unwrap()
+    }
+
+    /// The nodata value and its flag in `hdr.adf`, the two cells, and the minimum in `sta.adf`.
+    fn aig() -> (Vec<u8>, Vec<u8>, f64) {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir, "hdr.adf", RasterDriver::AIG, DataType::F32, [-9999.0, 1.5]);
+        let min = f64::from_be_bytes(bytes(&dir, "sta.adf")[..8].try_into().unwrap());
+        (bytes(&dir, "hdr.adf")[40..50].to_vec(), bytes(&dir, "w001001.adf")[8..].to_vec(), min)
+    }
+
+    /// The two elevations of the column, south first.
+    fn dted() -> Vec<u8> {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir, "a.dt1", RasterDriver::DTED, DataType::F32, [-9999.0, 5.0]);
+        bytes(&dir, "a.dt1")[3436..3440].to_vec()
+    }
+
+    /// The header's minimum and the two cells.
+    fn pcraster(data_type: DataType, values: [f64; 2]) -> (Vec<u8>, Vec<u8>) {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir, "a.map", RasterDriver::PCRaster, data_type, values);
+        let map = bytes(&dir, "a.map");
+        (map[68..76].to_vec(), map[256..].to_vec())
+    }
+
+    fn grass() -> String {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir, "a.txt", RasterDriver::GRASSASCIIGrid, DataType::F32, [-9999.0, 1.5]);
+        String::from_utf8(bytes(&dir, "a.txt")).unwrap()
+    }
+
+    const CELLS_BE: [u8; 8] = [0xC6, 0x1C, 0x3C, 0x00, 0x3F, 0xC0, 0x00, 0x00];
+
+    #[test]
+    fn aig_keeps_an_undeclared_placeholder_as_a_value() {
+        let (header, cells, min) = aig();
+        assert_eq!(header[8..], [0, 0]);
+        assert_eq!((cells.as_slice(), min), (&CELLS_BE[..], -9999.0));
+    }
+
+    /// The placeholder is 0 for unsigned results of operations such as `translate`.
+    #[test]
+    fn a_zero_is_kept_when_it_is_only_the_placeholder() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, driver) in [
+            ("hdr.adf", RasterDriver::AIG),
+            ("a.dt1", RasterDriver::DTED),
+            ("a.map", RasterDriver::PCRaster),
+            ("a.txt", RasterDriver::GRASSASCIIGrid),
+        ] {
+            write_nodata(&dir, name, driver, DataType::F32, [0.0, 5.0], 0.0, false);
+        }
+        assert_eq!(bytes(&dir, "hdr.adf")[48..50], [0, 0]);
+        assert_eq!(bytes(&dir, "sta.adf")[..8], 0f64.to_be_bytes());
+        assert_eq!(bytes(&dir, "a.dt1")[3436..3440], [0x00, 0x05, 0x00, 0x00]);
+        assert_eq!(bytes(&dir, "a.map")[256..260], [0; 4]);
+        assert!(!String::from_utf8(bytes(&dir, "a.txt")).unwrap().contains("null"));
+    }
+
+    /// Float32 holds -9999.9 as -9999.900390625: the cells and the nodata value still match.
+    #[test]
+    fn a_declared_nodata_value_that_float32_rounds_is_matched() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, driver) in [
+            ("hdr.adf", RasterDriver::AIG),
+            ("a.dt1", RasterDriver::DTED),
+            ("a.map", RasterDriver::PCRaster),
+            ("a.txt", RasterDriver::GRASSASCIIGrid),
+        ] {
+            write_nodata(&dir, name, driver, DataType::F32, [-9999.9, 5.0], -9999.9, true);
+        }
+        assert_eq!(bytes(&dir, "hdr.adf")[40..48], (-9999.900390625f64).to_be_bytes());
+        assert_eq!(bytes(&dir, "hdr.adf")[48..50], [1, 0]);
+        assert_eq!(bytes(&dir, "sta.adf")[..8], 5f64.to_be_bytes());
+        assert_eq!(bytes(&dir, "a.dt1")[3436..3440], [0x00, 0x05, 0xFF, 0xFF]);
+        let map = bytes(&dir, "a.map");
+        assert_eq!((&map[68..72], &map[256..260]), (&5f32.to_le_bytes()[..], &[0xFF; 4][..]));
+        assert!(String::from_utf8(bytes(&dir, "a.txt")).unwrap().ends_with("null: -9999.9\ntype: float\n-9999.9 5\n"));
+    }
+
+    /// Esri Binary Grids hold Float32 cells whatever the raster's type.
+    #[test]
+    fn a_declared_nodata_value_reads_back_as_its_cells() {
+        let fallback = [("TERRIO_WBRASTER_FALLBACK", "YES")];
+        for (name, driver) in [("hdr.adf", RasterDriver::AIG), ("a.map", RasterDriver::PCRaster), ("a.txt", RasterDriver::GRASSASCIIGrid)] {
+            for data_type in [DataType::F32, DataType::F64] {
+                for nodata in [0.1, -9999.0, -9999.9, -3.4028235e38, f64::from(f32::MIN)] {
+                    let dir = tempfile::tempdir().unwrap();
+                    write_nodata(&dir, name, driver, data_type, [nodata, 5.0], nodata, true);
+                    let path = dir.path().join(name);
+                    let ds = crate::config::with_options(&fallback, || crate::open_raster(path.to_str().unwrap()).unwrap());
+                    let label = format!("{} {data_type:?} {nodata}", driver.name());
+                    let (declared, cell) = (ds.nodata().unwrap(), ds.raster.data.get_f64(0));
+                    assert!(declared == cell || declared.is_nan() && cell.is_nan(), "{label}: {declared} and {cell}");
+                    assert_eq!(ds.raster.data.get_f64(1), 5.0, "{label}");
+                }
+            }
+        }
+    }
+
+    /// As GDAL 3.13.3 reads them: a void is -32767, the nodata value.
+    #[test]
+    fn dted_voids_read_back_as_the_nodata_value() {
+        let dir = tempfile::tempdir().unwrap();
+        for void in [-9999.0, f64::NAN] {
+            write_nodata(&dir, "a.dt1", RasterDriver::DTED, DataType::F32, [void, 5.0], -9999.0, true);
+            let ds = crate::open_raster(dir.path().join("a.dt1").to_str().unwrap()).unwrap();
+            assert_eq!(ds.nodata(), Some(-32767.0));
+            assert_eq!([ds.raster.data.get_f64(0), ds.raster.data.get_f64(1)], [-32767.0, 5.0], "{void}");
+            let read = ds.read_window_f64(crate::Window::full(1, 2), &Default::default()).unwrap();
+            assert!(read[0].is_nan() && read[1] == 5.0, "{void}: {read:?}");
+        }
+    }
+
+    #[test]
+    fn a_nodata_value_beyond_float32_is_not_written_as_infinity() {
+        let dir = tempfile::tempdir().unwrap();
+        write_nodata(&dir, "a.txt", RasterDriver::GRASSASCIIGrid, DataType::F32, [f64::INFINITY, 5.0], 1e39, true);
+        let text = String::from_utf8(bytes(&dir, "a.txt")).unwrap();
+        let null = text.lines().find_map(|line| line.strip_prefix("null: ")).unwrap();
+        assert_eq!(null.parse(), Ok(1e39));
+    }
+
+    #[test]
+    fn dted_keeps_an_undeclared_placeholder_as_an_elevation() {
+        assert_eq!(dted(), [0x00, 0x05, 0xA7, 0x0F]);
+    }
+
+    #[test]
+    fn pcraster_keeps_an_undeclared_placeholder_as_a_value() {
+        let (min, cells) = pcraster(DataType::F32, [-9999.0, 1.5]);
+        assert_eq!(cells, [0x00, 0x3C, 0x1C, 0xC6, 0x00, 0x00, 0xC0, 0x3F]);
+        assert_eq!(min[..4], (-9999.0f32).to_le_bytes());
+    }
+
+    #[test]
+    fn pcraster_writes_an_undeclared_nan_as_its_missing_value() {
+        for (data_type, size) in [(DataType::F32, 4), (DataType::F64, 8)] {
+            let (_, cells) = pcraster(data_type, [f64::NAN, 1.5]);
+            assert_eq!(cells[..size], vec![0xFF; size], "{data_type:?}");
+        }
+    }
+
+    const GRASS_HEADER: &str = "north: 1\nsouth: 0\neast: 2\nwest: 0\nrows: 1\ncols: 2\n";
+
+    #[test]
+    fn grass_ascii_has_no_null_line_for_an_undeclared_placeholder() {
+        assert_eq!(grass(), format!("{GRASS_HEADER}type: float\n-9999 1.5\n"));
+    }
+
+    #[test]
+    fn aig_and_grass_ascii_preserve_absent_nodata_on_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let fallback = [("TERRIO_WBRASTER_FALLBACK", "YES")];
+        for (name, driver) in [("hdr.adf", RasterDriver::AIG), ("a.txt", RasterDriver::GRASSASCIIGrid)] {
+            write_nodata(&dir, name, driver, DataType::F32, [-9999.0, 5.0], 0.0, false);
+            let path = dir.path().join(name);
+            let ds = crate::config::with_options(&fallback, || crate::open_raster(path.to_str().unwrap()).unwrap());
+            assert_eq!(ds.nodata(), None, "{}", driver.name());
+            let read = ds.read_window_f64(crate::Window::full(2, 1), &Default::default()).unwrap();
+            assert_eq!(read, [-9999.0, 5.0], "{}", driver.name());
+        }
+    }
+
+    #[test]
+    fn legacy_aaigrid_fallback_preserves_absent_nodata() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plain.txt");
+        std::fs::write(&path, "ncols 2\nnrows 1\nxllcorner 0\nyllcorner 0\ncellsize 1\n-9999 5\n").unwrap();
+        let fallback = [("TERRIO_WBRASTER_FALLBACK", "YES")];
+        let ds = crate::config::with_options(&fallback, || crate::open_raster(path.to_str().unwrap()).unwrap());
+        assert_eq!(ds.nodata(), None);
+        let read = ds.read_window_f64(crate::Window::full(2, 1), &Default::default()).unwrap();
+        assert_eq!(read, [-9999.0, 5.0]);
     }
 }

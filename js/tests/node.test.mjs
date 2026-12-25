@@ -176,6 +176,55 @@ test("raster info includes the interior pole in geographic bounds", () => {
   }
 });
 
+test("rasterFromArray declares nodata only when given", () => {
+  const data = new Float32Array([NaN, -9999]);
+  const args = [data, 2, 1, [0, 1, 0, 1, 0, -1], "EPSG:4326"];
+  for (const ds of [terrio.rasterFromArray(...args), terrio.rasterFromArray(...args, undefined), terrio.rasterFromArray(...args, null)]) {
+    for (const raster of [ds, terrio.open(ds.toBytes("x.tif"), "x.tif")]) {
+      assert.equal(raster.nodata, undefined);
+      assert.deepEqual([...raster.readBand(1)], [NaN, -9999]);
+    }
+  }
+});
+
+test("an Esri ASCII grid has a NODATA_value only when the raster declares one", () => {
+  const args = [new Float32Array([-9999, 1]), 2, 1, [0, 1, 0, 1, 0, -1], undefined];
+  for (const [nodata, line] of [[undefined, false], [-9999, true], [NaN, true]]) {
+    const bytes = terrio.rasterFromArray(...args, nodata).toBytes("x.asc");
+    assert.equal(new TextDecoder().decode(bytes).includes("NODATA_value"), line, String(nodata));
+    assert.equal(terrio.open(bytes, "x.asc").nodata, nodata);
+  }
+});
+
+test("Float32 nodata is the nearest Float32, in memory and in an Esri ASCII grid", () => {
+  const valid = (raster) => raster.info(true).bands[0].statistics.valid_count;
+  for (const nodata of [0.1, -9999.9, -3.4028235e38, NaN]) {
+    const raster = terrio.rasterFromArray(new Float32Array([nodata, 1]), 2, 1, [0, 1, 0, 1, 0, -1], undefined, nodata);
+    assert.equal(raster.nodata, Math.fround(nodata));
+    assert.equal(valid(raster), 1, String(nodata));
+    assert.equal(valid(terrio.open(raster.toBytes("x.asc"), "x.asc")), 1, `${nodata} in x.asc`);
+  }
+});
+
+test("rasterFromArray drops nodata the data type cannot hold, with a warning", () => {
+  const gt = [0, 1, 0, 1, 0, -1];
+  const cases = [[Uint8Array, -9999], [Uint8Array, 256], [Uint8Array, 1.5], [Uint8Array, NaN], [Float32Array, 1e40]];
+  for (const [Type, nodata] of cases) {
+    const label = `${Type.name} nodata=${nodata}`;
+    terrio.takeWarnings();
+    const ds = terrio.rasterFromArray(new Type([1, 2]), 2, 1, gt, "EPSG:4326", nodata);
+    const warnings = Array.from(terrio.takeWarnings());
+    assert.equal(warnings.length, 1, label);
+    assert.match(warnings[0], /cannot be held by \S+ pixels/, label);
+    assert.equal(ds.nodata, undefined, label);
+    assert.equal(terrio.open(ds.toBytes("x.tif"), "x.tif").nodata, undefined, label);
+  }
+  terrio.takeWarnings();
+  const kept = terrio.rasterFromArray(new Uint8Array([1, 255]), 2, 1, gt, "EPSG:4326", 255);
+  assert.deepEqual(Array.from(terrio.takeWarnings()), []);
+  assert.equal(kept.nodata, 255);
+});
+
 test("raster from array, to GeoTIFF bytes and back", () => {
   const data = new Int16Array(2 * 3 * 4).map((_, i) => i - 5);
   const ds = terrio.rasterFromArray(data, 4, 3, [500000, 30, 0, 4100000, 0, -30], "EPSG:32610", -9999);

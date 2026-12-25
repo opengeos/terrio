@@ -326,8 +326,14 @@ impl TrRast {
         }
         let name_vec: Vec<String> = names.iter().map(std::string::ToString::to_string).collect();
         let nd_opt = if has_nodata { Some(nodata) } else { None };
-        let ds = dataset_from_values(&vec_vals, rows as usize, cols as usize, bands as usize, gt_arr, crs, nd_opt, &name_vec, data_type)?;
-        Ok(Self::from_dataset(ds))
+        // R does not take core's warnings elsewhere: drop those of earlier calls.
+        let _ = terrio::warnings::take();
+        let built = dataset_from_values(&vec_vals, rows as usize, cols as usize, bands as usize, gt_arr, crs, nd_opt, &name_vec, data_type);
+        // Taken before the first `r_warn`, which fails under `options(warn = 2)`, so none stays queued.
+        for warning in terrio::warnings::take() {
+            savvy::io::r_warn(&warning)?;
+        }
+        Ok(Self::from_dataset(built?))
     }
 
     pub fn dims(&self) -> savvy::Result<Sexp> {
