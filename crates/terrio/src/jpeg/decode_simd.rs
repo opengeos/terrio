@@ -36,8 +36,8 @@ fn avx2() -> bool {
 /// of the inputs' range): from coefficients up to 1,096 the first pass's outputs are at most
 /// 61,214 x 1,096 / 2^11 + 1 = 32,760, which 16 bits hold, and the values of the second pass at most
 /// 61,214 x 32,760 + 2^17 < 2^31. The transform of 8-bit samples has coefficients of at most 1,024 in
-/// magnitude, which quantizers of 8 bits take past the bound only at the lowest qualities, a DC term's with 183
-/// or more. Blocks of a 16-bit quantization table with an entry above 255 are refused whatever their
+/// magnitude, which quantizers of 8 bits take past the bound only at the lowest qualities: 157 is the smallest
+/// that can. Blocks of a 16-bit quantization table with an entry above 255 are refused whatever their
 /// coefficients, before any other work: such tables can dequantize past the bound, and the scalar transform is
 /// then the faster one.
 #[cfg(any(target_arch = "x86_64", test))]

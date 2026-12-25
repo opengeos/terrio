@@ -176,7 +176,8 @@ impl ByRows {
     pub(super) fn fits(comps: &[Component], scan: &[(usize, usize, usize)]) -> bool {
         let (hmax, vmax) = sampling(comps);
         let whole = comps.iter().all(|c| hmax.is_multiple_of(c.h) && vmax.is_multiple_of(c.v));
-        // A scan of a component alone has its blocks row by row, whatever its sampling.
+        // A scan of one component has a block an MCU, whatever its sampling: only at 1 x 1 are its rows of MCUs
+        // the image's.
         whole && scan.len() == comps.len() && (comps.len() > 1 || (hmax, vmax) == (1, 1))
     }
 
