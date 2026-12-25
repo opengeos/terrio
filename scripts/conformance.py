@@ -3915,7 +3915,7 @@ def _arrow_empty_polygon_case():
                 tbl = pa.table(base.to_arrow(geometry_encoding="geoarrow", coordinates=coords))
                 if coords == "separated":
                     separated_tbl = tbl
-                # GDAL's OGRLayer.WriteArrow only accepts WKB Arrow columns; its Arrow IPC
+                # GDAL 3.13.3 OGRLayer.WriteArrow only accepts WKB Arrow columns; its Arrow IPC
                 # reader decodes native geoarrow.polygon directly in both coordinate layouts.
                 arrow_path = Path(tmp) / f"empty_poly_{coords}.arrow"
                 with pa_ipc.new_file(arrow_path, tbl.schema) as writer:

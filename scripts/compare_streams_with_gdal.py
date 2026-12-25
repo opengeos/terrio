@@ -206,9 +206,9 @@ def same_files(a: Path, b: Path, ext: str, list_fields: frozenset[str] = frozens
         types_a = dict(schema_a)
         types_b = dict(schema_b)
         decode_b: dict[str, int] = {}
-        for name in list_fields:
+        for name in sorted(list_fields):
             if name not in types_a:
-                continue
+                return [f"streamed parquet lost field '{name}'"]
             if types_a[name] not in LIST_FIELD_TYPES:
                 return [f"streamed parquet lost list type for '{name}'"]
             if types_b.get(name) == ogr.OFTString:
