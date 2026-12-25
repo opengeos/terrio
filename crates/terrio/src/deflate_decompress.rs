@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: Copyright 2016 Eric Biggers
-// SPDX-FileCopyrightText: Copyright 2024 Google LLC
+// SPDX-FileCopyrightText: Copyright 2026 Google LLC
 // SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
 // SPDX-License-Identifier: MIT
 //
@@ -390,8 +390,9 @@ enum Next {
 
 /// The state of a stream being inflated.
 ///
-/// Aligned for its tables, each half of which is copied to the other as they are built: with the halves a
-/// multiple of 4 KiB apart and off a cache line, those copies alone made Float64 tiles 1.6 times slower.
+/// Aligned to a cache line for its tables. Building one doubles it again and again by copying its first
+/// half to its second; with the halves a multiple of 4 KiB apart and off a cache line, those copies alone
+/// made Float64 tiles 1.6 times slower.
 #[repr(align(64))]
 pub(crate) struct Inflater {
     /// The next bits of the stream, `left` of them; those above are zero between calls.
@@ -1082,7 +1083,7 @@ mod tests {
         assert_eq!(whole(&z[..z.len() - 3], v.len()), Ok(None));
     }
 
-    /// Codewords longer than the table's index, and codes with a single codeword.
+    /// Codewords longer than the table's index, and codes with a single codeword or none.
     #[test]
     fn long_and_lone_codewords_are_decoded() {
         // Literals each twice as frequent as the next: codewords of up to 15 bits.
@@ -1102,6 +1103,10 @@ mod tests {
         let mut table = [0; LITLEN_ENOUGH];
         assert_eq!(build(&mut table, &[0, 1, 0], &OFFSET_SYMBOLS, 8), Some(()));
         assert!(table[..256].iter().all(|&e| e == entry(OFFSET_SYMBOLS[1], 1)));
+        // No codeword, which RFC 1951 allows for the offsets of a block without matches: libdeflate gives
+        // its first symbol, with a bit, to a stream that uses it all the same.
+        assert_eq!(build(&mut table, &[0, 0, 0], &OFFSET_SYMBOLS, 8), Some(()));
+        assert!(table[..256].iter().all(|&e| e == entry(OFFSET_SYMBOLS[0], 1)));
         for lens in [&[1, 1, 1][..], &[2, 0, 0], &[1, 2, 0], &[15; 32]] {
             assert_eq!(build(&mut table, lens, &OFFSET_SYMBOLS, 8), None, "{lens:?}");
         }
