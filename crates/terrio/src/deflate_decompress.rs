@@ -62,8 +62,10 @@ const COMPOUND_MIN_OUT: usize = 8192;
 const MAX_MATCH: usize = 258;
 /// What a copied match may write past its end.
 const OVERRUN: usize = 47;
-/// The most a pass of the fast loop writes: four literals, a match and what its copy writes past it.
-const FAST_OUT: usize = 4 + MAX_MATCH + OVERRUN;
+/// The most a pass of the fast loop writes: two entries of two literals, one of a literal and a length, the
+/// match and what its copy writes past it. libdeflate counts four literals, the length with a literal being
+/// a short one; here a copy asks for the room of the longest match.
+const FAST_OUT: usize = 5 + MAX_MATCH + OVERRUN;
 /// The most a pass of the fast loop reads: three refills of up to 7 bytes each, the last of which
 /// reads 8.
 const FAST_IN: usize = 32;
@@ -402,6 +404,8 @@ pub(crate) struct Inflater {
     /// A zlib stream: with a header and an Adler-32.
     zlib: bool,
     last_block: bool,
+    /// The tables are those of the fixed codes, which the next block may use too.
+    fixed: bool,
     /// The lengths of a block's codewords, or first of its precode's: `have` so far, of `precodes`, or
     /// of `litlens + offsets`; the last run may go over by 137.
     lens: [u8; 288 + 32 + 137],
@@ -437,6 +441,7 @@ impl Inflater {
             next: if zlib { Next::Header } else { Next::Block },
             zlib,
             last_block: false,
+            fixed: false,
             lens: [0; 288 + 32 + 137],
             have: 0,
             precodes: 0,
@@ -461,6 +466,7 @@ impl Inflater {
     /// the data before (at least the 32 KiB before, if there is more): the bytes read and the bytes written. It
     /// stops at the end of the stream, of `input` or of `out`; what it has not read is to be given
     /// again. Reading and writing nothing before the end means that it needs more of one or the other.
+    /// Up to 7 bytes after the end may count as read, by a call before the one that reaches it.
     pub(crate) fn read(&mut self, input: &[u8], out: &mut [u8], start: usize) -> Result<(usize, usize), Error> {
         let (mut at, mut to) = (0, start);
         while self.next != Next::Trailer && self.step(input, &mut at, out, &mut to)? {}
@@ -651,13 +657,18 @@ impl Inflater {
             }
             1 => {
                 self.take(3);
-                self.lens[..144].fill(8);
-                self.lens[144..256].fill(9);
-                self.lens[256..280].fill(7);
-                self.lens[280..288].fill(8);
-                self.lens[288..320].fill(5);
-                (self.litlens, self.offsets) = (288, 32);
-                self.tables(input, out)?;
+                if self.fixed {
+                    self.next = Next::Symbol;
+                } else {
+                    self.lens[..144].fill(8);
+                    self.lens[144..256].fill(9);
+                    self.lens[256..280].fill(7);
+                    self.lens[280..288].fill(8);
+                    self.lens[288..320].fill(5);
+                    (self.litlens, self.offsets) = (288, 32);
+                    self.tables(input, out)?;
+                    self.fixed = true;
+                }
             }
             2 => {
                 if self.left < 17 {
@@ -666,7 +677,7 @@ impl Inflater {
                 self.take(3);
                 (self.litlens, self.offsets, self.precodes) = (257 + self.take(5), 1 + self.take(5), 4 + self.take(4));
                 self.lens[..19].fill(0);
-                (self.have, self.next) = (0, Next::Precode);
+                (self.have, self.fixed, self.next) = (0, false, Next::Precode);
             }
             _ => return Err(Error::Data),
         }
@@ -1025,6 +1036,92 @@ mod tests {
             assert_eq!(i.read(&z[used..], &mut out, n).unwrap().1, v.len() - n);
             assert!(i.is_done() && out == v, "{n}");
         }
+    }
+
+    /// Bits of a Deflate stream, codewords with their first bit first.
+    struct Bits(Vec<u8>, u32);
+
+    impl Bits {
+        fn number(&mut self, v: u32, n: u32) {
+            for i in 0..n {
+                if self.1.is_multiple_of(8) {
+                    self.0.push(0);
+                }
+                *self.0.last_mut().unwrap() |= ((v >> i & 1) as u8) << (self.1 % 8);
+                self.1 += 1;
+            }
+        }
+
+        fn codeword(&mut self, v: u32, n: u32) {
+            self.number(v.reverse_bits() >> (32 - n), n);
+        }
+    }
+
+    /// The start of a block with codes of its own: codewords of 2 bits for `A` (00), `B` (01), the end (10)
+    /// and length 3 (11), of 1 (0) for offset 1.
+    fn own_codes(z: &mut Bits, last: bool) {
+        z.number(u32::from(last) | 2 << 1, 3);
+        // 258 literals and lengths, an offset, 18 lengths of a precode of 18 (0), 1 (10) and 2 (11).
+        z.number(1, 5);
+        z.number(0, 5);
+        z.number(14, 4);
+        for symbol in [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1] {
+            z.number([0, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1][symbol], 3);
+        }
+        for zeros in [65, 0, 138, 51, 0] {
+            if zeros == 0 {
+                z.codeword(0b1111, 4);
+            } else {
+                z.codeword(0, 1);
+                z.number(zeros - 11, 7);
+            }
+        }
+        z.codeword(0b10, 2);
+    }
+
+    /// A pass of the fast loop writes up to five literals before a match, however near the end of the
+    /// output: two entries of two, then one of a literal and the length.
+    #[test]
+    fn matches_after_five_literals_are_copied_near_the_end_of_the_output() {
+        for before in 8190..8202 {
+            for after in 285..320 {
+                let mut z = Bits(vec![0x78, 1], 0);
+                own_codes(&mut z, true);
+                for _ in 0..before {
+                    z.codeword(0b00, 2);
+                }
+                z.codeword(0b110, 3);
+                for _ in 0..after {
+                    z.codeword(0b00, 2);
+                }
+                z.codeword(0b10, 2);
+                let v = vec![b'A'; before + 3 + after];
+                let mut z = z.0;
+                z.extend(adler32(1, &v).to_be_bytes());
+                assert!(whole(&z, v.len()).unwrap().unwrap() == v, "{before} literals, a match, {after} literals");
+            }
+        }
+    }
+
+    /// Blocks of the fixed codes one after another, and after one with codes of its own.
+    #[test]
+    fn fixed_codes_follow_any_block() {
+        let mut z = Bits(vec![], 0);
+        for (last, own, byte) in [(0, false, b'a'), (0, false, b'b'), (0, true, b'B'), (0, false, b'c'), (1, false, b'd')] {
+            if own {
+                own_codes(&mut z, last == 1);
+                z.codeword(0b01, 2);
+                z.codeword(0b10, 2);
+            } else {
+                z.number(last | 1 << 1, 3);
+                z.codeword(0x30 + u32::from(byte), 8);
+                z.codeword(0, 7);
+            }
+        }
+        let (mut out, mut i) = ([0; 5], Inflater::raw());
+        assert_eq!(i.read(&z.0, &mut out, 0), Ok((z.0.len(), 5)));
+        assert!(i.is_done());
+        assert_eq!(&out, b"abBcd");
     }
 
     /// Damaged streams are refused or read as another decoder reads them, never a panic, and the same in
