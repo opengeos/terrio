@@ -2261,6 +2261,10 @@ separated or interleaved coordinates), the CRS as PROJJSON in the column's metad
 take the Arrow PyCapsule interface (`Layer.to_arrow()`, `terrio.from_arrow()`); JavaScript and
 Rust read and write Arrow IPC streams.
 
+`terrio::arrow::write_geoparquet`, and Python's `write_vector` of Arrow data or a GeoDataFrame, write
+record batches as GeoParquet with the column types they have, some of which a layer's fields do not
+hold (lists, Float32, dictionaries...).
+
 ## Point clouds
 
 | Name | Format | Read | Write | Extensions |

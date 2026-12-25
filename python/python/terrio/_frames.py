@@ -9,22 +9,24 @@ from typing import Any
 from terrio import errors
 
 
-def arrow_table(data: Any) -> Any:
+def arrow_table(data: Any, any_type: bool = False) -> Any:
     """A GeoDataFrame as an Arrow table, its index a column when `GeoDataFrame.to_file` writes it.
 
     Args:
         data: Any object.
+        any_type: Take columns no terrio field type holds too, for an output that keeps Arrow types.
 
     Returns:
         pyarrow.Table | None: The attributes and the geometries, as WKB. None when `data` has to go
             through its `__geo_interface__`: it is not a GeoDataFrame, GeoPandas is older than 1.0,
-            pyarrow is not installed, or a column holds dicts or values Arrow has no one type for.
+            pyarrow is not installed, or a column holds values Arrow has no one type for, or
+            dicts without `any_type`.
 
     Raises:
         InvalidArgumentError: If there are several geometry columns, or the index and a column have
             one name and other values.
-        UnsupportedError: If a column holds times, durations or periods, for which terrio has no
-            field type.
+        UnsupportedError: Without `any_type`, if a column holds times, durations or periods, for
+            which terrio has no field type.
     """
     geopandas = sys.modules.get("geopandas")
     if geopandas is None or not isinstance(data, geopandas.GeoDataFrame):
@@ -55,6 +57,8 @@ def arrow_table(data: Any) -> Any:
         table = pa.table(data.to_arrow(index=False))
     except (AttributeError, ImportError, NotImplementedError, TypeError, ValueError):
         return None
+    if any_type:
+        return table
     for field in table.schema:
         t = field.type
         period = getattr(t, "extension_name", "") == "pandas.period"

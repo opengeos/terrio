@@ -163,6 +163,18 @@ pub(crate) fn is_arrow(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
     Ok(obj.hasattr("__arrow_c_stream__")? || obj.hasattr("__arrow_c_array__")?)
 }
 
+/// The schema and record batches of an object exporting Arrow data.
+pub(crate) fn batches_from_object(obj: &Bound<'_, PyAny>) -> PyResult<(Arc<Schema>, Vec<RecordBatch>)> {
+    Ok(match read_capsules(obj)? {
+        Some(x) => x,
+        // A GeoDataFrame, which exports itself with `to_arrow()`.
+        None if obj.hasattr("to_arrow")? => {
+            read_capsules(&obj.call_method0("to_arrow")?)?.ok_or_else(|| invalid("to_arrow() did not return Arrow data"))?
+        }
+        None => return Err(invalid("expected an object with __arrow_c_stream__ or __arrow_c_array__ (a pyarrow Table, ...)")),
+    })
+}
+
 /// Converts an object exporting Arrow data into a layer.
 pub(crate) fn layer_from_object(obj: &Bound<'_, PyAny>, name: Option<&str>, crs: Option<&str>) -> PyResult<terrio::Layer> {
     // A GeoDataFrame exports itself with `to_arrow()` (pandas' own `__arrow_c_stream__` cannot
@@ -170,17 +182,22 @@ pub(crate) fn layer_from_object(obj: &Bound<'_, PyAny>, name: Option<&str>, crs:
     if obj.hasattr("__geo_interface__")? && obj.hasattr("to_arrow")? {
         return layer_from_object(&obj.call_method0("to_arrow")?, name, crs);
     }
-    let (schema, batches) = match read_capsules(obj)? {
-        Some(x) => x,
-        // A GeoDataFrame, which exports itself with `to_arrow()`.
-        None if obj.hasattr("to_arrow")? => {
-            read_capsules(&obj.call_method0("to_arrow")?)?.ok_or_else(|| invalid("to_arrow() did not return Arrow data"))?
-        }
-        None => return Err(invalid("expected an object with __arrow_c_stream__ or __arrow_c_array__ (a pyarrow Table, ...)")),
-    };
-    let mut layer = obj.py().detach_result(|| layer_from_arrow(&schema, &batches, name.unwrap_or("layer"))).py()?;
-    if let Some(c) = crs {
-        SpatialRef::parse_literal(c).py()?.apply_to_layer(&mut layer);
+    let (schema, batches) = batches_from_object(obj)?;
+    let crs = crs.map(SpatialRef::parse_literal).transpose().py()?;
+    layer_from_batches(obj.py(), &schema, &batches, name, crs.as_ref())
+}
+
+/// The layer of record batches, in the CRS given or that of its geometry column.
+pub(crate) fn layer_from_batches(
+    py: Python<'_>,
+    schema: &Schema,
+    batches: &[RecordBatch],
+    name: Option<&str>,
+    crs: Option<&SpatialRef>,
+) -> PyResult<terrio::Layer> {
+    let mut layer = py.detach_result(|| layer_from_arrow(schema, batches, name.unwrap_or("layer"))).py()?;
+    if let Some(crs) = crs {
+        crs.apply_to_layer(&mut layer);
     }
     Ok(layer)
 }

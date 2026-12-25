@@ -70,9 +70,6 @@ def test_a_written_frame_reads_back(extension, tmp_path):
     # FlatGeobuf orders the features by their place.
     order = sorted(range(3), key=back["integer"].__getitem__)
     expected = {k: v for k, (*_, v) in kept.items()}
-    if extension == "parquet":
-        # The GeoParquet writer leaves the time zone out.
-        expected["utc"] = ["2026-01-02T03:04:05"] * 3
     assert {k: [v[i] for i in order] for k, v in back.items()} == expected
 
 

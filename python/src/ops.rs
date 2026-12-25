@@ -4,7 +4,7 @@
 use crate::Detach;
 use crate::raster::GcpTuple;
 use crate::raster::{PyRaster, write_options};
-use crate::vector::{PyLayer, PyVectorDataset, layers_from_object};
+use crate::vector::{PyLayer, PyVectorDataset, arrow_data, layers_from_object};
 use crate::{PyResultExt, invalid};
 use numpy::{PyArray1, PyArrayMethods, PyUntypedArray};
 use pyo3::prelude::*;
@@ -438,7 +438,9 @@ fn write_netcdf_groups(
 ///
 /// Args:
 ///     data: A `Layer`, a `VectorDataset`, a list of layers, or GeoJSON: a dict, a JSON string,
-///         or any object with `__geo_interface__` (such as a GeoDataFrame).
+///         or any object with `__geo_interface__` (such as a GeoDataFrame), or Arrow data (such as
+///         a pyarrow Table). GeoParquet output keeps the column types of a GeoDataFrame and of
+///         Arrow data; the others, and an append, hold the types of a `Layer`'s fields.
 ///     path: The output path. Its extension tells the format unless `driver` is given.
 ///     driver: The format's short name, such as `"GPKG"`, `"FlatGeobuf"` or `"ESRI Shapefile"`.
 ///     layer_name: The layer name for GeoJSON and Arrow input. By default, the output file's stem.
@@ -487,10 +489,6 @@ fn write_vector(
     };
     let layer = held.as_ref().map(|l| l.borrow(py));
     let resolved = layer.as_ref().map(|l| l.resolved());
-    let layers = match &resolved {
-        Some(_) => Vec::new(),
-        None => layers_from_object(data, Some(layer_name.unwrap_or(&stem)), crs)?,
-    };
     let mut options = layer_write_options(driver, path, options)?;
     options.preserve_declared_geometry_type = preserve_declared_geometry_type;
     options.preserve_fid = preserve_fid;
@@ -498,6 +496,29 @@ fn write_vector(
     options.citygml_version = parse_citygml_version(citygml_version)?;
     options.citygml_lod0_surface = parse_citygml_lod0_surface(citygml_lod0_surface)?;
     let mode = write_mode(append, overwrite)?;
+    let name = Some(layer_name.unwrap_or(&stem));
+    let mut layers = Vec::new();
+    if resolved.is_none() {
+        // GeoParquet holds Arrow data with its types, of which a layer has not all.
+        let parquet = options.driver.or_else(|| VectorDriver::for_extension(path)) == Some(VectorDriver::Parquet);
+        layers = match if parquet { arrow_data(data, crs)? } else { None } {
+            None => layers_from_object(data, name, crs)?,
+            Some((table, own)) => {
+                let (schema, batches) = crate::arrow::batches_from_object(&table)?;
+                let own = own.as_deref().map(SpatialRef::parse_literal).transpose().py()?;
+                let write = || terrio::arrow::write_geoparquet(&schema, &batches, path, own.as_ref(), &options, mode);
+                if crate::with_warnings(py, write)? {
+                    return Ok(());
+                }
+                // Arrow data may be a stream, read once.
+                if table.is(data) {
+                    vec![crate::arrow::layer_from_batches(py, &schema, &batches, name, own.as_ref())?]
+                } else {
+                    layers_from_object(data, name, crs)?
+                }
+            }
+        };
+    }
     let to_write = match &resolved {
         Some(layer) => std::slice::from_ref(&**layer),
         None => &layers,

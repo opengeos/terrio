@@ -1273,6 +1273,108 @@ where
     Ok(decoder.finish())
 }
 
+/// Writes Arrow record batches as the GeoParquet file `path`, each attribute column with the type it
+/// has in `schema`: through a [`Layer`], which has fewer types, a list becomes JSON text and a Float32
+/// a Float64. The geometry column is found as [`layer_from_arrow`] finds it, and written as
+/// `options.parquet` says. `crs` replaces the one of its metadata.
+///
+/// `false`, with nothing written, when a [`Layer`] ([`layer_from_arrow`]) is to be written instead: a
+/// column has a type Parquet does not store as it is, or a name that is empty, repeated or that of the
+/// geometry or its covering; `SORT_BY_BBOX` meets a dictionary with small keys inside a list or a
+/// struct; `mode` adds to the file that is there, or that file cannot be replaced safely.
+///
+/// # Errors
+///
+/// If the output is not GeoParquet, a batch does not match `schema`, a geometry cannot be read, or the
+/// file cannot be written.
+pub fn write_geoparquet(
+    schema: &Schema,
+    batches: &[RecordBatch],
+    path: &str,
+    crs: Option<&SpatialRef>,
+    options: &crate::VectorWriteOptions,
+    mode: crate::ops::vector_filter::WriteMode,
+) -> Result<bool> {
+    use crate::drivers::vector::{geoparquet_stored::StoredColumns, parquet_options::ParquetGeometryEncoding, profile};
+    use crate::formats::VectorDriver;
+    use crate::ops::vector_filter::{WriteMode, check_write_mode, overwrite_replaces_file};
+    use crate::ops::vector_geom::{SortMethod, sorted};
+
+    let driver = options.driver.or_else(|| VectorDriver::for_extension(path));
+    if driver != Some(VectorDriver::Parquet) {
+        return Err(Error::InvalidArgument("the output is not GeoParquet".into()));
+    }
+    crate::dataset::ensure_vector_options_apply(options, driver)?;
+    check_write_mode(path, options, mode)?;
+    match mode {
+        WriteMode::Create => {}
+        WriteMode::Overwrite if overwrite_replaces_file(path, driver) => {}
+        _ => return Ok(false),
+    }
+
+    let stem = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
+    let mut decoder = LayerDecoder::new(schema, stem)?;
+    let hidden: &[usize] = decoder.geometry.as_ref().map_or(&[], |g| &g.hidden);
+    let kept: Vec<usize> = (0..schema.fields().len()).filter(|i| !hidden.contains(i)).collect();
+    let mut names = std::collections::HashSet::from([options.parquet.geometry_name.clone(), String::new()]);
+    names.extend(options.parquet.covering_name());
+    if !kept.iter().all(|&i| names.insert(schema.field(i).name().clone())) {
+        return Ok(false);
+    }
+    let columns = kept.iter().map(|&i| (vec![i], schema.field(i).clone().with_nullable(true))).collect();
+    let Some(mut stored) = StoredColumns::new(columns) else { return Ok(false) };
+
+    // The features have their geometry alone: the writer finds their columns by their number.
+    decoder.columns = Vec::new();
+    decoder.layer.schema = crate::vector::Schema::new();
+    let rows = options.parquet.row_group_size.max(1);
+    for batch in batches {
+        for start in (0..batch.num_rows()).step_by(rows) {
+            let part = batch.slice(start, rows.min(batch.num_rows() - start));
+            let first = decoder.fid;
+            // First, as it refuses a batch that does not match the schema.
+            decoder.push_batch(&part)?;
+            stored.push_rows(first, part.num_rows(), kept.iter().map(|&i| part.column(i).clone()).collect());
+        }
+    }
+    let mut layer = decoder.finish();
+    if let Some(crs) = crs {
+        crs.apply_to_layer(&mut layer);
+    }
+    let mut features = std::mem::take(&mut layer.features);
+
+    let mut write = options.clone();
+    let mut profile = LayerProfile::new(&layer);
+    if write.parquet.geometry_encoding != ParquetGeometryEncoding::Wkb {
+        profile.add(&features);
+    }
+    if std::mem::take(&mut write.parquet.sort_by_bbox) {
+        // The `geo` metadata lists the types in the order of the input.
+        if write.parquet.geometry_encoding == ParquetGeometryEncoding::Wkb {
+            for g in features.iter().filter_map(|f| f.geometry.as_ref()) {
+                let (z, m) = crate::vector::geometry_dims(g);
+                profile::add_type_name(&mut stored.type_names, g.geom_type(), z, m);
+            }
+        }
+        if !stored.write_in_any_order()? {
+            return Ok(false);
+        }
+        features = sorted(features, SortMethod::Hilbert).collect();
+    }
+    profile.stored = Some(stored);
+    let mut features = features.into_iter().peekable();
+    let next = || {
+        Ok(features.peek().is_some().then(|| {
+            let mut chunk = layer.clone();
+            chunk.features = features.by_ref().take(rows).collect();
+            chunk
+        }))
+    };
+    #[cfg(fs)]
+    let _lock = if mode == WriteMode::Create { None } else { crate::update_lock::UpdateLock::beside(path)? };
+    crate::stream::write_layer(path, VectorDriver::Parquet, &layer, Some(&profile), &write, next)
+}
+
 /// Converts Arrow record batches to a layer named `name`. The features get the row numbers as
 /// ids.
 ///

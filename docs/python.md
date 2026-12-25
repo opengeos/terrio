@@ -355,7 +355,12 @@ A GeoDataFrame given to `write_vector`, or to another function that takes vector
 Arrow too, with GeoPandas 1.0 or later and pyarrow. Its index becomes a column when GeoPandas'
 `to_file` writes it: when it has a name or does not hold integers. A frame with a column of dicts or
 of mixed types goes through its `__geo_interface__`; several geometry columns, and columns of times,
-durations or periods, are refused.
+durations or periods, are refused. GeoParquet output takes dicts, times, durations and periods too:
+`write_vector` writes the columns of a GeoDataFrame or of Arrow data to a GeoParquet file with the
+types they have: lists such as embeddings, single-precision reals, small integers, categories,
+decimals, structs, times and time zones, which a `Layer`'s fields do not hold. The columns go
+through a `Layer`, as for the other formats, when the file is appended to, or when one of them is a
+`date64`, has a type Parquet does not store, no name, or the name of another column.
 
 `scripts/compare_arrow_with_gdal.py` checks both directions on real files against GDAL's Arrow
 streams (`ogr.Layer.GetArrowStreamAsPyArrow`, `ogr.Layer.WriteArrow`), pyarrow and GeoPandas:
