@@ -1,5 +1,5 @@
 # case peak_small_MiB peak_large_MiB: written by tests/test_memory_scaling.py
-convert_cog 12.4 150.5
+convert_cog 9.9 147.2
 warp 8.7 127.1
 mosaic 9.2 128.0
 polygonize 8.4 122.3

@@ -1251,7 +1251,24 @@ fn layer_from(layer: &mut gdal::vector::Layer, name: &str, budget: &mut VectorBu
             }
         }
     }
-    for (i, feature) in layer.features().enumerate() {
+    let mut features = layer.features();
+    let mut i = 0usize;
+    loop {
+        // `OGR_L_GetNextFeature` returns NULL both at end of layer and on a fatal read error;
+        // reset before each fetch so a failure surfaced at iteration end is reported rather than
+        // returning a truncated layer.
+        // SAFETY: resets the calling thread's last error.
+        unsafe { gdal_sys::CPLErrorReset() };
+        let Some(feature) = features.next() else {
+            if let Some(e) = last_failure() {
+                return Err(Error::InvalidData(format!(
+                    "GDAL: reading layer '{}': {}",
+                    out.name,
+                    crate::vsi::redact_diagnostic_location(&e)
+                )));
+            }
+            break;
+        };
         // Null/missing values still occupy a full FieldValue each. Charge before allocation.
         budget.charge(std::mem::size_of::<Feature>())?;
         budget.charge(kinds.len().saturating_mul(std::mem::size_of::<FieldValue>()))?;
@@ -1280,6 +1297,7 @@ fn layer_from(layer: &mut gdal::vector::Layer, name: &str, budget: &mut VectorBu
         }
         out.features.try_reserve(1).map_err(|_| Error::ResourceLimit("GDAL: cannot allocate features".into()))?;
         out.push(Feature { fid: feature.fid().unwrap_or(i as u64), geometry, attributes });
+        i += 1;
     }
     Ok((out, lists))
 }
@@ -1790,5 +1808,39 @@ mod tests {
             }
             other => panic!("expected LineString M, got {other:?}"),
         }
+    }
+
+    #[cfg(feature = "flatgeobuf")]
+    #[test]
+    fn open_vector_reports_truncated_flatgeobuf_read_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("good.fgb");
+        let damaged = dir.path().join("damaged.fgb");
+        let mut layer = crate::Layer::new("zones");
+        layer.add_field(crate::FieldDef::new("name", crate::FieldType::Text));
+        for k in 0..300usize {
+            let x = k as f64 / 10.0;
+            layer.push(crate::Feature {
+                fid: k as u64,
+                geometry: Some(crate::Geometry::polygon(
+                    vec![
+                        crate::vector::Coord::xy(x, 0.0),
+                        crate::vector::Coord::xy(x + 0.1, 0.0),
+                        crate::vector::Coord::xy(x + 0.1, 1.0),
+                        crate::vector::Coord::xy(x, 1.0),
+                        crate::vector::Coord::xy(x, 0.0),
+                    ],
+                    Vec::new(),
+                )),
+                attributes: vec![crate::FieldValue::Text(format!("zone {k}"))],
+            });
+        }
+        crate::write_vector(&[layer], good.to_str().unwrap(), &crate::VectorWriteOptions::default()).unwrap();
+        let bytes = std::fs::read(&good).unwrap();
+        std::fs::write(&damaged, &bytes[..bytes.len() * 6 / 10]).unwrap();
+
+        let err = super::open_vector(damaged.to_str().unwrap(), &crate::VectorOpenOptions::default())
+            .expect_err("truncated FlatGeobuf must fail instead of returning a partial layer");
+        assert!(matches!(err, crate::Error::InvalidData(_)), "unexpected error: {err:?}");
     }
 }

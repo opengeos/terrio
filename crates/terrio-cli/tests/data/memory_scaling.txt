@@ -5,8 +5,8 @@ calc 9.1 103.2
 contour 9.5 61.3
 polygonize 7.7 122.3
 geojson_to_fgb 4.4 40.2
-concat 5.3 45.5
+concat 5.6 45.5
 set_field_type 4.6 41.2
 clean 5.0 46.5
 partition 3.9 37.3
-zarr_to_cog 15.4 149.2
+zarr_to_cog 15.6 149.2
