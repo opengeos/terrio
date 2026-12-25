@@ -5709,7 +5709,7 @@ impl TiffRaster {
         // Compressed tiles: each thread copies those it decodes, while they are in its core's cache. One
         // thread that copies them all is one more than there are cores, and leaves the others idle at
         // the end, while it copies the last ones. Not small ones to be cached, which the threads would wait
-        // for one another to add: 4 to 8% slower with tiles of 128 or 192 KiB, up to 20% faster with larger ones.
+        // for one another to add: 3 to 12% slower with tiles of 256 KiB, up to 16% faster from 512 KiB on.
         #[cfg(not(target_family = "wasm"))]
         if tiled
             && compression != 1
@@ -6423,7 +6423,7 @@ struct ChunkPlaces {
 
 /// The smallest tiles, decoded, that the threads which decode them place when they are to be cached.
 #[cfg(not(target_family = "wasm"))]
-const PLACED_BY_WORKERS: usize = 256 << 10;
+const PLACED_BY_WORKERS: usize = 512 << 10;
 
 /// The smallest whole image before whose read the memory freed by earlier ones is given back.
 #[cfg(not(target_family = "wasm"))]
