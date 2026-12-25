@@ -84,8 +84,14 @@ pub fn concat(a: ConcatArgs) -> Result<()> {
         dst_crs: srs(&a.dst_crs)?,
         ..Default::default()
     };
-    if !a.append && !a.overwrite {
-        let write = terrio::VectorWriteOptions { driver: driver(a.format.as_deref())?, ..Default::default() };
+    let write = terrio::VectorWriteOptions { driver: driver(a.format.as_deref())?, ..Default::default() };
+    // An overwrite of a format of one layer writes a new file.
+    let replaces = |input: &String| {
+        let mode = terrio::ops::vector_filter::WriteMode::Overwrite;
+        let options = terrio::stream::ConvertOptions { write: write.clone(), mode, ..Default::default() };
+        terrio::stream::can_convert_stream(input, output, &options)
+    };
+    if !a.append && (!a.overwrite || inputs.iter().all(replaces)) {
         // Not `quiet`, which would discard an output written to `/dev/stdout`.
         return terrio::ops::concat::concat_to_file(inputs, &a.layers, output, &o, &write);
     }

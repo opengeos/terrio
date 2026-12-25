@@ -12,6 +12,8 @@
 //! and optional reprojection to a common CRS.
 
 use crate::crs::{SpatialRef, TransformOptions};
+#[cfg(feature = "parquet")]
+use crate::drivers::vector::geoparquet_stored::StoredColumns;
 use crate::ops::vector_schema::{self as vs, OgrType};
 use crate::vector::{Feature, FieldDef, FieldType, FieldValue, Layer};
 use crate::{Error, Result};
@@ -321,6 +323,20 @@ impl<'a> Merge<'a> {
         Ok(Self { schema, types: fields.iter().map(|f| f.t).collect(), maps, labels, target, members, o })
     }
 
+    /// The columns of the output, no row in them yet, when they are those each member keeps (`kept`), in
+    /// the same order and with the same types.
+    #[cfg(feature = "parquet")]
+    fn stored_columns(&self, kept: &[Option<StoredColumns>]) -> Option<StoredColumns> {
+        let first = kept.first()?.as_ref()?;
+        let same = |(map, m): (&Vec<Option<usize>>, &Member)| {
+            map.len() == m.layer.schema.len() && map.iter().enumerate().all(|(i, source)| *source == Some(i))
+        };
+        (self.labels.is_none()
+            && self.maps.iter().zip(&self.members).all(same)
+            && kept.iter().all(|own| own.as_ref().is_some_and(|own| own.same_fields(first))))
+        .then(|| first.without_rows())
+    }
+
     /// The CRS the features of member `k` are reprojected to, if they are.
     fn reprojection(&self, k: usize) -> Option<&SpatialRef> {
         self.target.as_ref().filter(|_| !SpatialRef::from_layer(&self.members[k].layer).is_unknown())
@@ -421,6 +437,14 @@ fn concat_stream(inputs: &[String], layers: &[String], dst: &str, o: &ConcatOpti
     };
     let mut readers: Vec<Vec<Option<FeatureReader>>> = Vec::with_capacity(inputs.len());
     let mut members = Vec::new();
+    // Between GeoParquet files with the same columns, these are written as the files store them.
+    #[cfg(feature = "parquet")]
+    let stores = driver == VectorDriver::Parquet
+        && !write.preserve_fid
+        && !write.parquet.sort_by_bbox
+        && write.parquet.geometry_encoding == Default::default();
+    #[cfg(feature = "parquet")]
+    let mut kept = Vec::new();
     let mut retained = 0usize;
     for (ds, name) in inputs.iter().enumerate() {
         let mut opened = open(name)?;
@@ -428,6 +452,8 @@ fn concat_stream(inputs: &[String], layers: &[String], dst: &str, o: &ConcatOpti
             let types = vs::reader_types(r);
             members.push(Member { ds, ds_name: name, index, layer: r.layer().clone(), types });
         }
+        #[cfg(feature = "parquet")]
+        kept.extend(opened.iter_mut().flatten().map(|r| stores.then(|| stream::store_all_columns(r, &write.parquet)).flatten()));
         if retained + opened.len() <= OPEN_READERS {
             retained += opened.len();
         } else {
@@ -438,6 +464,13 @@ fn concat_stream(inputs: &[String], layers: &[String], dst: &str, o: &ConcatOpti
     let mut groups = groups(members.into_iter(), o)?;
     let Some((name, members)) = groups.pop_first().filter(|_| groups.is_empty()) else { return Ok(false) };
     let merge = &Merge::new(&name, members, o)?;
+    #[cfg(feature = "parquet")]
+    let stored = &merge.stored_columns(&kept);
+    #[cfg(feature = "parquet")]
+    if stored.is_none() && kept.iter().any(Option::is_some) {
+        // These readers give features without values: they are opened again.
+        readers.iter_mut().for_each(Vec::clear);
+    }
 
     // The type of an integer field depends on its values, which are only known once read: one past
     // 32 bits in a field taken as a 32-bit one makes other fields, or values, than those merged.
@@ -455,16 +488,25 @@ fn concat_stream(inputs: &[String], layers: &[String], dst: &str, o: &ConcatOpti
     let features = |mut readers: Vec<Vec<Option<FeatureReader>>>| {
         let (mut k, mut last) = (0, 0);
         let mut reader: Option<FeatureReader> = None;
+        #[cfg(feature = "parquet")]
+        let mut kept = kept.clone();
         move || -> Result<Option<Layer>> {
             while let Some(m) = merge.members.get(k) {
                 let changed = || Error::InvalidData(format!("'{}' changed while it was read", m.ds_name));
                 if reader.is_none() {
-                    if readers[m.ds].is_empty() {
+                    let again = readers[m.ds].is_empty();
+                    if again {
                         readers[m.ds] = open(m.ds_name)?;
                     }
-                    let taken = readers[m.ds].get_mut(m.index).and_then(Option::take).ok_or_else(changed)?;
+                    #[cfg_attr(not(feature = "parquet"), allow(unused_mut))]
+                    let mut taken = readers[m.ds].get_mut(m.index).and_then(Option::take).ok_or_else(changed)?;
                     if !same_reader(&taken, m, o.src_crs.is_none()) {
                         return Err(changed());
+                    }
+                    #[cfg(feature = "parquet")]
+                    if let (Some(stored), true) = (stored, again) {
+                        let own = stream::store_all_columns(&mut taken, &write.parquet).filter(|own| own.same_fields(stored));
+                        kept[k] = Some(own.ok_or_else(changed)?);
                     }
                     reader = Some(taken);
                 }
@@ -482,6 +524,13 @@ fn concat_stream(inputs: &[String], layers: &[String], dst: &str, o: &ConcatOpti
                     past_int32.store(true, std::sync::atomic::Ordering::Relaxed);
                     return Err(Error::InvalidData("an integer past 32 bits".into()));
                 }
+                #[cfg(feature = "parquet")]
+                if let (Some(stored), Some(own), Some(f)) = (stored, &kept[k], chunk.features.first()) {
+                    // The chunks before this one are written. A file's rows are numbered one after the
+                    // other, without a gap: the shift is the same for all of them.
+                    stored.drop_before(last + 1);
+                    stored.take_rows(own, last + 1 - f.fid);
+                }
                 let mut out = merge.schema.clone();
                 out.features = merge.features(k, chunk, last)?;
                 last += out.features.len() as u64;
@@ -491,7 +540,12 @@ fn concat_stream(inputs: &[String], layers: &[String], dst: &str, o: &ConcatOpti
         }
     };
     let mut written = || {
-        let profile = if stream::profile_first(driver, &merge.schema, write) {
+        #[cfg(feature = "parquet")]
+        let unprofiled = stored.is_some();
+        #[cfg(not(feature = "parquet"))]
+        let unprofiled = false;
+        #[cfg_attr(not(feature = "parquet"), allow(unused_mut))]
+        let mut profile = if !unprofiled && stream::profile_first(driver, &merge.schema, write) {
             let again = |r: &Option<FeatureReader>| r.as_ref().and_then(FeatureReader::reopen).transpose();
             let again = readers.iter().map(|ds| ds.iter().map(again).collect::<Result<Vec<_>>>()).collect::<Result<Vec<_>>>()?;
             // A reader that cannot start over is opened again.
@@ -505,6 +559,10 @@ fn concat_stream(inputs: &[String], layers: &[String], dst: &str, o: &ConcatOpti
         } else {
             None
         };
+        #[cfg(feature = "parquet")]
+        if stored.is_some() {
+            profile.get_or_insert_with(|| crate::drivers::vector::profile::LayerProfile::new(&merge.schema)).stored = stored.clone();
+        }
         stream::write_layer(dst, driver, &merge.schema, profile.as_ref(), write, features(std::mem::take(&mut readers)))
     };
     match written() {
