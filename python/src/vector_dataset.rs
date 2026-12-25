@@ -127,12 +127,20 @@ fn concat(
     let out = with_warnings(py, || terrio::ops::concat::concat(&sources, &o))?;
     if let Some(path) = dst {
         let options = terrio::VectorWriteOptions { driver: driver(format)?, ..Default::default() };
-        // Between GeoParquet files, the columns are written as the files store them: the layers read have
-        // no lists, Float32 or small integers.
+        // Between local GeoParquet files merged into one layer without a source-layer label, the
+        // columns are written as the files store them: the layers read have no lists, Float32 or
+        // small integers.
         let parquet = |p: &str| VectorDriver::for_extension(p) == Some(VectorDriver::Parquet);
         let convert = terrio::stream::ConvertOptions { write: options.clone(), ..Default::default() };
-        let stored = |p: &String| parquet(p) && terrio::stream::can_convert_stream(p, path, &convert);
-        let files = paths.filter(|p| options.driver.map_or(parquet(path), |d| d == VectorDriver::Parquet) && p.iter().all(stored));
+        let stored =
+            |p: &String| parquet(p) && terrio::vfs::Location::parse(p).is_local() && terrio::stream::can_convert_stream(p, path, &convert);
+        let files = paths.filter(|p| {
+            out.len() == 1
+                && o.source_layer_field_name.is_none()
+                && o.source_layer_field_content.is_none()
+                && options.driver.map_or(parquet(path), |d| d == VectorDriver::Parquet)
+                && p.iter().all(stored)
+        });
         py.detach_result(|| match files {
             Some(files) => terrio::ops::concat::concat_to_file(&files, layers.as_deref().unwrap_or_default(), path, &o, &options),
             None => terrio::write_vector(&out, path, &options),

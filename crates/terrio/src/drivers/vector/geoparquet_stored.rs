@@ -788,6 +788,51 @@ mod tests {
         }
     }
 
+    /// Joining files larger than one stream chunk keeps stored column types and row alignment
+    /// across chunk and batch boundaries.
+    #[test]
+    fn joined_multi_chunk_files_keep_types_and_alignment() {
+        use crate::ops::concat::{ConcatMode, ConcatOptions, concat_to_file};
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        let make = |rows: std::ops::Range<usize>| {
+            let point = Geometry::Point(Coord::xy(1.0, 2.0)).to_wkb();
+            let columns: [(&str, ArrayRef); 3] = [
+                ("small", Arc::new(Int8Array::from_iter_values(rows.clone().map(|i| (i % 120) as i8)))),
+                ("score", Arc::new(Float32Array::from_iter_values(rows.clone().map(|i| i as f32 * 0.25)))),
+                ("geometry", Arc::new(BinaryArray::from_iter_values(rows.map(|_| point.as_slice())))),
+            ];
+            RecordBatch::try_from_iter_with_nullable(columns.map(|(n, a)| (n, a, true))).unwrap()
+        };
+        let write_large = |name: &str, batch: &RecordBatch, group: usize| {
+            let geo = serde_json::json!({"version": "1.1.0", "primary_column": "geometry",
+                "columns": {"geometry": {"encoding": "WKB", "geometry_types": ["Point"]}}});
+            let props = parquet::file::properties::WriterProperties::builder()
+                .set_max_row_group_row_count(Some(group))
+                .set_key_value_metadata(Some(vec![parquet::file::metadata::KeyValue::new("geo".into(), geo.to_string())]));
+            let mut w =
+                parquet::arrow::ArrowWriter::try_new(std::fs::File::create(name).unwrap(), batch.schema(), Some(props.build())).unwrap();
+            w.write(batch).unwrap();
+            w.close().unwrap();
+        };
+        // Two row groups of 35,000 rows so the second spans DEFAULT_CHUNK (65,536).
+        let first_n = crate::stream::DEFAULT_CHUNK + 4_464;
+        let second_n = 500;
+        let (a, b) = (make(0..first_n), make(first_n..first_n + second_n));
+        let (p0, p1, out) = (path("a.parquet"), path("b.parquet"), path("out.parquet"));
+        write_large(&p0, &a, 35_000);
+        write_large(&p1, &b, 500);
+        let options = ConcatOptions { mode: ConcatMode::Single, ..Default::default() };
+        concat_to_file(&[p0, p1], &[], &out, &options, &Default::default()).unwrap();
+        let written = read(&out);
+        assert_eq!(written.num_rows(), first_n + second_n);
+        assert_eq!(written.column_by_name("small").unwrap().data_type(), &DataType::Int8);
+        assert_eq!(written.column_by_name("score").unwrap().data_type(), &DataType::Float32);
+        let expected = arrow_select::concat::concat_batches(&a.schema(), [&a, &b]).unwrap();
+        assert_eq!(written.column_by_name("small").unwrap(), expected.column_by_name("small").unwrap());
+        assert_eq!(written.column_by_name("score").unwrap(), expected.column_by_name("score").unwrap());
+    }
+
     /// A dictionary column (a pandas `category`) whose keys are too small for the values of several
     /// batches put together is sorted too: it stays a dictionary, with 32-bit keys, and in a list it is
     /// written from the features.
