@@ -2267,7 +2267,7 @@ impl DecodeThreadPool {
 #[cfg(not(target_family = "wasm"))]
 static DECODE_POOL: DecodeThreadPool = DecodeThreadPool::new();
 
-/// The least tiles of a closed file whose memory goes back to the system at once.
+/// The least tiles of a file closed beside other reads whose memory goes back to the system at once.
 #[cfg(not(target_family = "wasm"))]
 const GIVE_BACK_BYTES: usize = 8 << 20;
 
@@ -2276,7 +2276,9 @@ const GIVE_BACK_BYTES: usize = 8 << 20;
 pub(crate) fn release_tiles(chunks: Vec<std::sync::Arc<crate::block_cache::CachedChunk>>) {
     let bytes: usize = chunks.iter().map(|chunk| crate::block_cache::samples_bytes(&chunk.samples)).sum();
     drop(chunks);
-    if bytes >= GIVE_BACK_BYTES {
+    // Beside other reads, in whose threads' arenas that memory is of no use. A program that reads files one
+    // after another uses it again: to give it back takes a twentieth of the time of reading one by windows.
+    if bytes >= GIVE_BACK_BYTES && ACTIVE_DECODE_READERS.load(std::sync::atomic::Ordering::Relaxed) > 0 {
         crate::spare_tiles::give_back_freed_memory();
     }
 }
