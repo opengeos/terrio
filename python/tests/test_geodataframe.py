@@ -124,7 +124,9 @@ def test_an_index_and_a_column_of_one_name_and_other_values_are_refused():
     "values",
     [
         [dt.time(1, 2)] * 3,
+        pd.Categorical([dt.time(1, 2)] * 3),
         pd.to_timedelta([1, 2, 3], unit="D"),
+        pd.Categorical(pd.to_timedelta([1, 2, 3], unit="D")),
         pd.period_range("2026-01", periods=3, freq="M"),
     ],
 )
@@ -134,12 +136,42 @@ def test_values_no_field_holds_are_refused(values):
             terrio.Layer.from_geojson(frame({**others, "a": values}))
 
 
+def test_uint64_within_signed_range_works_and_overflow_is_refused():
+    i64_max = (1 << 63) - 1
+    ok = frame({"id": np.array([0, 1, i64_max], dtype="uint64")})
+    assert terrio.Layer.from_geojson(ok).columns() == {"id": [0, 1, i64_max]}
+
+    unused_overflow = frame(
+        {
+            "id": pd.Categorical(
+                np.array([1, 2, 1], dtype="uint64"),
+                categories=np.array([1, 2, i64_max + 1], dtype="uint64"),
+            )
+        }
+    )
+    assert terrio.Layer.from_geojson(unused_overflow).columns() == {"id": [1, 2, 1]}
+
+    for values in (
+        np.array([1, i64_max + 1, 2], dtype="uint64"),
+        pd.Categorical(np.array([1, i64_max + 1, 1], dtype="uint64")),
+    ):
+        with pytest.raises(errors.UnsupportedError, match="column 'id' holds uint64 values above"):
+            terrio.Layer.from_geojson(frame({"id": values}))
+
+
 def test_several_geometry_columns_are_refused():
     with pytest.raises(errors.InvalidArgumentError, match=r"\(b, geometry\): keep one"):
         terrio.Layer.from_geojson(frame({"b": gpd.GeoSeries(POINTS)}))
 
 
-@pytest.mark.parametrize("values", [[{"k": 1}, {"j": "x"}, None], [1, "b", None]])
+@pytest.mark.parametrize(
+    "values",
+    [
+        [{"k": 1}, {"j": "x"}, None],
+        [[{"k": 1}], [{"j": "x"}], None],
+        [1, "b", None],
+    ],
+)
 def test_dicts_and_mixed_values_keep_going_through_json(values):
     features = terrio.Layer.from_geojson(frame({"a": values})).to_geojson()["features"]
     assert [f["properties"]["a"] for f in features] == values
@@ -148,7 +180,7 @@ def test_dicts_and_mixed_values_keep_going_through_json(values):
 def test_a_frame_without_arrow_goes_through_json(monkeypatch):
     data = frame({"a": [1, 2, 3]})
     monkeypatch.delattr(gpd.GeoDataFrame, "to_arrow")
-    assert terrio.Layer.from_geojson(data).columns()["a"] == [1, 2, 3]
+    assert terrio.Layer.from_geojson(data).columns() == {"id": ["0", "1", "2"], "a": [1, 2, 3]}
 
 
 def test_the_crs_is_the_one_given_else_the_frames_else_wgs84():
