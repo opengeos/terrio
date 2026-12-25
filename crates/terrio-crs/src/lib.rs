@@ -1211,8 +1211,9 @@ impl SpatialRef {
         self.wkt.as_deref().filter(|w| self.proj4.is_none() && keywords::is(keywords::root_key(w), keywords::VERTICAL_CRS))
     }
 
-    /// Whether the enabled engines recognize a geographic (longitude/latitude) CRS.
-    /// Unrecognized definitions return `false`, as do projected and geocentric CRSs.
+    /// Whether this is a geographic (longitude/latitude) CRS: by the PROJ string of its registry
+    /// entry for most EPSG codes, without an engine, and by the enabled engines otherwise.
+    /// Definitions that they do not recognize return `false`, as do projected and geocentric CRSs.
     pub fn is_geographic(&self) -> bool {
         self.registered_geographic().unwrap_or_else(|| self.defined_geographic())
     }
