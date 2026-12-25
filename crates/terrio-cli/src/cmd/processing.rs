@@ -826,7 +826,6 @@ pub fn simplify_coverage(a: SimplifyCoverageArgs) -> Result<()> {
     a.output.write_with_geometry_types(layers, true)
 }
 
-/// Attribute-preserving polygon, line and point layer algebra.
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 enum LayerAlgebraOperation {
     Intersection,
@@ -853,6 +852,7 @@ impl From<LayerAlgebraOperation> for terrio::ops::layer_algebra::LayerAlgebraOpe
     }
 }
 
+/// Attribute-preserving polygon, line and point layer algebra.
 #[derive(clap::Args)]
 pub struct LayerAlgebraArgs {
     /// intersection, union, sym-difference, identity, update, clip or erase.
@@ -899,7 +899,6 @@ pub fn layer_algebra(a: LayerAlgebraArgs) -> Result<()> {
     a.output.write(layers)
 }
 
-/// Polygon coverage cleaning, with inactive-layer copying.
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 enum CoverageMergeStrategy {
     LongestBorder,
@@ -919,6 +918,7 @@ impl From<CoverageMergeStrategy> for terrio::ops::coverage_clean::CoverageMergeS
     }
 }
 
+/// Polygon coverage cleaning, with inactive-layer copying.
 #[derive(clap::Args)]
 pub struct CleanCoverageArgs {
     #[command(flatten)]
