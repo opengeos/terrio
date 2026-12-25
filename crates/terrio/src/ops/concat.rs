@@ -377,6 +377,9 @@ pub fn read_sources(inputs: &[String], layers: &[String]) -> Result<Vec<ConcatSo
 /// other a chunk at a time, when the output is one layer and the formats allow it (as
 /// [`crate::stream::convert`] streams local files); otherwise the layers are read whole.
 pub fn concat_to_file(inputs: &[String], layers: &[String], dst: &str, o: &ConcatOptions, write: &crate::VectorWriteOptions) -> Result<()> {
+    // The file may be there: an append or overwrite of it under way would lose what it writes.
+    #[cfg(fs)]
+    let _lock = crate::update_lock::UpdateLock::beside(dst)?;
     if concat_stream(inputs, layers, dst, o, write)? {
         return Ok(());
     }
@@ -760,6 +763,16 @@ pub(crate) mod tests {
         assert!(!concat_stream(&inputs, &[], &inputs[0], &single, &Default::default()).unwrap(), "an input is the output");
         concat_to_file(&inputs, &[], &inputs[0], &single, &Default::default()).unwrap();
         assert_eq!(read(&inputs[0])[0].len(), 68);
+        // Not while another update of the file runs, streamed or not.
+        #[cfg(fs)]
+        for dst in [&out, &inputs[0]] {
+            let before = std::fs::read(dst).unwrap();
+            let held = crate::update_lock::UpdateLock::beside(dst).unwrap();
+            let refused = concat_to_file(&inputs, &[], dst, &single, &Default::default()).unwrap_err().to_string();
+            assert!(refused.contains("is being updated by another"), "{refused}");
+            assert!(std::fs::read(dst).unwrap() == before);
+            drop(held);
+        }
         let none = concat_to_file(&inputs[1..], &["missing".into()], &out, &single, &Default::default());
         assert!(none.unwrap_err().to_string().contains("no input layer"));
     }
