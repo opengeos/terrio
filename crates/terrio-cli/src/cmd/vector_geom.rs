@@ -238,6 +238,20 @@ pub fn sort(a: SortArgs) -> Result<()> {
         Method::Hilbert => SortMethod::Hilbert,
         Method::Strtree => SortMethod::StrTree,
     };
+    // Between GeoParquet files, the columns are written as the source stores them: a layer read whole
+    // has no lists, Float32 or small integers.
+    let driver = a.output.driver()?;
+    if driver == Some(VectorDriver::Parquet) && VectorDriver::for_extension(&a.input.input) == driver {
+        let options = terrio::stream::ConvertOptions {
+            open: terrio::VectorOpenOptions { layers: a.input.layers.clone(), ..Default::default() },
+            translate: terrio::ops::vector_filter::VectorTranslateOptions { layer_name: a.output.nln.clone(), ..Default::default() },
+            write: terrio::VectorWriteOptions { driver, ..Default::default() },
+            mode: a.output.mode(),
+            sort: Some(method),
+            ..Default::default()
+        };
+        return terrio::stream::convert(&a.input.input, &a.output.output, &options);
+    }
     let layers = a.input.open()?.iter().map(|l| vector_geom::sort(l, method)).collect();
     a.output.write(layers)
 }
