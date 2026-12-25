@@ -3861,6 +3861,7 @@ def _arrow_empty_polygon_case():
     """Verify non-null 0-ring native GeoArrow polygon decoding vs NULL."""
     try:
         import pyarrow as pa
+        import pyarrow.ipc as pa_ipc
         import pyarrow.parquet as pq
         import shapely
         from osgeo import ogr
@@ -3888,29 +3889,41 @@ def _arrow_empty_polygon_case():
                     out.append((True, g.geom_type, bool(g.is_empty)))
             return out
 
-        mismatches = []
-        separated_tbl = None
-        for coords in ("separated", "interleaved"):
-            nat_tbl = base.to_arrow(geometry_encoding="geoarrow", coordinates=coords)
-            if coords == "separated":
-                separated_tbl = pa.table(nat_tbl)
-            got = shapes_of(terrio.from_arrow(nat_tbl).to_wkb())
-            if got != expected:
-                mismatches.append(f"terrio({coords})={got}")
-            mem_ds = ogr.GetDriverByName("Memory").CreateDataSource("")
-            mem_lyr = mem_ds.CreateLayer("empty_poly", None, ogr.wkbPolygon)
-            mem_lyr.WriteArrow(nat_tbl)
-            gdal_got = [
-                (True, "Polygon" if g.GetGeometryName().upper() == "POLYGON" else g.GetGeometryName(), bool(g.IsEmpty()))
-                if g is not None
-                else (False, None, False)
-                for f in mem_lyr
-                for g in (f.GetGeometryRef(),)
-            ]
-            if gdal_got != expected:
-                mismatches.append(f"gdal({coords})={gdal_got}")
+        def gdal_shapes(path):
+            ds = ogr.Open(str(path))
+            if ds is None:
+                raise RuntimeError(f"GDAL could not open {path}")
+            try:
+                lyr = ds.GetLayer(0)
+                return [
+                    (True, "Polygon" if g.GetGeometryName().upper() == "POLYGON" else g.GetGeometryName(), bool(g.IsEmpty()))
+                    if g is not None
+                    else (False, None, False)
+                    for f in lyr
+                    for g in (f.GetGeometryRef(),)
+                ]
+            finally:
+                ds = None
 
+        mismatches = []
         with tempfile.TemporaryDirectory() as tmp:
+            separated_tbl = None
+            for coords in ("separated", "interleaved"):
+                got = shapes_of(terrio.from_arrow(base.to_arrow(geometry_encoding="geoarrow", coordinates=coords)).to_wkb())
+                if got != expected:
+                    mismatches.append(f"terrio({coords})={got}")
+                tbl = pa.table(base.to_arrow(geometry_encoding="geoarrow", coordinates=coords))
+                if coords == "separated":
+                    separated_tbl = tbl
+                # GDAL 3.13.3 OGRLayer.WriteArrow only accepts WKB Arrow columns; its Arrow IPC
+                # reader decodes native geoarrow.polygon directly in both coordinate layouts.
+                arrow_path = Path(tmp) / f"empty_poly_{coords}.arrow"
+                with pa_ipc.new_file(arrow_path, tbl.schema) as writer:
+                    writer.write_table(tbl)
+                gdal_got = gdal_shapes(arrow_path)
+                if gdal_got != expected:
+                    mismatches.append(f"gdal({coords})={gdal_got}")
+
             pq_path = Path(tmp) / "empty_poly.parquet"
             geo_meta = json.dumps(
                 {
@@ -3923,6 +3936,9 @@ def _arrow_empty_polygon_case():
             pq_got = shapes_of(terrio.open_vector(str(pq_path))[0].to_wkb())
             if pq_got != expected:
                 mismatches.append(f"parquet={pq_got}")
+            gdal_pq_got = gdal_shapes(pq_path)
+            if gdal_pq_got != expected:
+                mismatches.append(f"gdal_parquet={gdal_pq_got}")
 
         ok = not mismatches
         return Case("empty native GeoArrow polygon", "geoarrow.polygon 0-ring empty vs null", IDENTICAL if ok else DIFFERS, "; ".join(mismatches))
