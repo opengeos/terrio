@@ -107,6 +107,7 @@ terrio crs EPSG:4326 --to EPSG:32613 -105.5 39.5
 
 ## Next
 
+- [Video Tutorials](https://tutorials.terrio.dev) for short videos, each on one task
 - [Command Line](cli.md) for every option
 - [Coming from GDAL](gdal.md) for the commands and options that replace GDAL's
 - [Benchmarks](benchmarks.md) for timings against GDAL
