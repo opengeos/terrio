@@ -143,9 +143,9 @@ origin = "added"
 reason = "Runtime-dispatched SSE2, AVX2 and NEON baseline JPEG encoder kernels (RGB-to-YCbCr conversion, 4:2:0 downsampling, forward DCT and quantization); all raw-pointer loads and stores are guarded by slice length assertions at the safe dispatch boundaries"
 
 [files."crates/terrio/src/tiff_codecs.rs"]
-count = 4
+count = 5
 origin = "added"
-reason = "copy_earlier, the TIFF LZW decoder's 16-byte string copy by raw pointer without per-code bounds checks, and its two calls: ROOM bytes of output are kept past the write position (more than the longest string, 4096 bytes, and a 16-byte copy past it), and each table entry's string ends at or before the write position (an entry is at most the previous string plus one byte); debug assertions check both and tests compare every stream with weezl"
+reason = "copy_earlier, the TIFF LZW decoder's 16-byte string copy by raw pointer without per-code bounds checks, and its two calls: ROOM bytes of output are kept past the write position (more than the longest string, 4096 bytes, and a 16-byte copy past it), and each table entry's string ends at or before the write position (an entry is at most the previous string plus one byte); debug assertions check both and tests compare every stream with weezl. And the call of the SSE2 sums of the floating-point predictor, safe code, on x86-64, of which SSE2 is part"
 
 [files."crates/terrio/src/cog.rs"]
 count = 7

@@ -1542,6 +1542,71 @@ fn float_planes<const N: usize>(planes: &[u8], out: &mut [u8], wc: usize) {
     }
 }
 
+/// [`float_planes`] of samples of 4 bytes, with SSE2 where there is: twice as fast.
+fn float32_planes(planes: &[u8], out: &mut [u8], wc: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is part of x86-64.
+        unsafe { float32_planes_sse2(planes, out, wc) }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    float_planes::<4>(planes, out, wc);
+}
+
+/// [`float_planes`] of samples of 4 bytes, 16 samples at a time: the sums of 16 bytes in four steps, each
+/// adding those of the 1, 2, 4 and 8 bytes before, then the planes interleaved.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+fn float32_planes_sse2(planes: &[u8], out: &mut [u8], wc: usize) {
+    use std::arch::x86_64::*;
+    let planes: [&[u8]; 4] = std::array::from_fn(|b| &planes[b * wc..(b + 1) * wc]);
+    let (mut sums, mut before) = ([0u8; 4], 0u8);
+    for (sum, plane) in sums.iter_mut().zip(planes) {
+        *sum = before;
+        before = plane.iter().fold(before, |a, &x| a.wrapping_add(x));
+    }
+    let whole = wc / 16 * 16;
+    let (blocks, rest) = out[..4 * wc].split_at_mut(4 * whole);
+    // The last sum of each plane, in every byte.
+    let mut carry = [_mm_setzero_si128(); 4];
+    for (carry, sum) in carry.iter_mut().zip(sums) {
+        *carry = _mm_set1_epi8(sum as i8);
+    }
+    for (block, at) in blocks.as_chunks_mut::<64>().0.iter_mut().zip((0..).step_by(16)) {
+        let mut v = [_mm_setzero_si128(); 4];
+        for ((v, carry), plane) in v.iter_mut().zip(&mut carry).zip(planes) {
+            let (lo, hi) = plane[at..at + 16].split_at(8);
+            let [lo, hi] = [lo, hi].map(|half| i64::from_le_bytes(half.try_into().unwrap()));
+            let x = _mm_set_epi64x(hi, lo);
+            let x = _mm_add_epi8(x, _mm_slli_si128::<1>(x));
+            let x = _mm_add_epi8(x, _mm_slli_si128::<2>(x));
+            let x = _mm_add_epi8(x, _mm_slli_si128::<4>(x));
+            let x = _mm_add_epi8(x, _mm_slli_si128::<8>(x));
+            *v = _mm_add_epi8(x, *carry);
+            let last = _mm_shufflehi_epi16::<0xff>(_mm_unpackhi_epi8(*v, *v));
+            *carry = _mm_unpackhi_epi64(last, last);
+        }
+        // Least significant byte first.
+        let [d, c, b, a] = v;
+        let (ab, ab16) = (_mm_unpacklo_epi8(a, b), _mm_unpackhi_epi8(a, b));
+        let (cd, cd16) = (_mm_unpacklo_epi8(c, d), _mm_unpackhi_epi8(c, d));
+        let samples =
+            [_mm_unpacklo_epi16(ab, cd), _mm_unpackhi_epi16(ab, cd), _mm_unpacklo_epi16(ab16, cd16), _mm_unpackhi_epi16(ab16, cd16)];
+        for (out, x) in block.as_chunks_mut::<16>().0.iter_mut().zip(samples) {
+            out[..8].copy_from_slice(&_mm_cvtsi128_si64(x).to_le_bytes());
+            out[8..].copy_from_slice(&_mm_cvtsi128_si64(_mm_unpackhi_epi64(x, x)).to_le_bytes());
+        }
+    }
+    let mut sums = carry.map(|carry| _mm_cvtsi128_si32(carry) as u8);
+    for (v, out) in (whole..wc).zip(rest.as_chunks_mut::<4>().0) {
+        for (sum, plane) in sums.iter_mut().zip(planes) {
+            *sum = sum.wrapping_add(plane[v]);
+        }
+        *out = sums;
+        out.reverse();
+    }
+}
+
 /// Undoes a predictor on rows of `w` pixels of `spp` samples of `size` bytes, native-endian:
 /// horizontal differencing (2) or the floating-point predictor (3), whose byte planes give
 /// native-endian samples whatever the file's byte order, through a row of its own, allocated
@@ -1582,7 +1647,7 @@ pub(crate) fn unpredict(data: &mut [u8], w: usize, spp: usize, size: usize, pred
                     tmp.copy_from_slice(r);
                     match size {
                         2 => float_planes::<2>(&tmp, r, wc),
-                        4 => float_planes::<4>(&tmp, r, wc),
+                        4 => float32_planes(&tmp, r, wc),
                         _ => float_planes::<8>(&tmp, r, wc),
                     }
                     continue;
@@ -2018,6 +2083,24 @@ mod tests {
         assert!(c.lossless(lzw_encode(&[1, 2, 3]), 4, 4).is_err());
         assert!(c.lossless(lzw_encode(&[1; 16]), 4, 4).is_ok());
         assert!(c.lossless(lzw_encode(&[1]), usize::MAX, 2).is_err());
+    }
+
+    /// Float32 rows of any width under the floating-point predictor are those of the plain loop.
+    #[test]
+    fn float32_rows_of_any_width_are_summed_alike() {
+        let mut seed = 1u32;
+        let coded: Vec<u8> = (0..4 * 200)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        for wc in (0..70).chain([127, 128, 200]) {
+            let (mut plain, mut fast) = (vec![0; 4 * wc], vec![0; 4 * wc]);
+            float_planes::<4>(&coded[..4 * wc], &mut plain, wc);
+            float32_planes(&coded[..4 * wc], &mut fast, wc);
+            assert!(plain == fast, "{wc} samples");
+        }
     }
 
     /// Deflate is inflated here for little-endian, non-YCbCr images of integer samples (with or
