@@ -238,7 +238,6 @@ const FIRST_BYTES: usize = 4 << 20;
 fn read_stored<R: Read>(r: &mut R, stored: &mut Vec<u8>, count: u64, room: usize) -> TiffResult<u64> {
     let count = usize::try_from(count).map_err(|_| TiffError::LimitsExceeded)?;
     let (mut got, mut size) = (0, count.min(room.max(1)));
-    let mut capacity = size;
     // Not a few bytes less than all, which would then be read through the file's buffer.
     if size >= 2 * FIRST_BYTES {
         size = FIRST_BYTES;
@@ -249,10 +248,9 @@ fn read_stored<R: Read>(r: &mut R, stored: &mut Vec<u8>, count: u64, room: usize
             if count.saturating_sub(size) < crate::geotiff::LOCAL_READ_BUFFER_BYTES {
                 size = count;
             }
-            capacity = capacity.max(size);
         }
-        if capacity > stored.capacity() {
-            let capacity = capacity.checked_next_power_of_two().unwrap_or(capacity);
+        if size > stored.capacity() {
+            let capacity = size.checked_next_power_of_two().unwrap_or(size);
             fallible::reserve(stored, capacity - stored.len(), "a TIFF chunk")?;
         }
         stored.resize(size, 0);
@@ -2127,12 +2125,12 @@ mod tests {
             let (mut r, mut stored) = (Asked(&bytes[..there], Vec::new()), Vec::new());
             assert_eq!(read_stored(&mut r, &mut stored, count as u64, count).unwrap(), there.min(count) as u64);
             assert!(stored == bytes[..there.min(count)]);
-            r.1
+            (r.1, stored.capacity())
         };
-        assert_eq!(read(10, 64 << 20), [FIRST_BYTES, FIRST_BYTES - 10]);
-        assert_eq!(read(bytes.len(), 2 * FIRST_BYTES - 1), [2 * FIRST_BYTES - 1]);
-        assert_eq!(read(bytes.len(), 2 * FIRST_BYTES + 5), [FIRST_BYTES, FIRST_BYTES + 5]);
-        assert_eq!(read(bytes.len(), bytes.len()), [FIRST_BYTES, FIRST_BYTES, FIRST_BYTES + 5]);
+        assert_eq!(read(10, 64 << 20), (vec![FIRST_BYTES, FIRST_BYTES - 10], FIRST_BYTES));
+        assert_eq!(read(bytes.len(), 2 * FIRST_BYTES - 1).0, [2 * FIRST_BYTES - 1]);
+        assert_eq!(read(bytes.len(), 2 * FIRST_BYTES + 5).0, [FIRST_BYTES, FIRST_BYTES + 5]);
+        assert_eq!(read(bytes.len(), bytes.len()).0, [FIRST_BYTES, FIRST_BYTES, FIRST_BYTES + 5]);
     }
 
     /// The bytes `stored` inflated as chunk 0, whole.
