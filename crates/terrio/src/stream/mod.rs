@@ -3985,7 +3985,9 @@ pub struct ConvertOptions {
     /// How to treat an existing output.
     pub mode: WriteMode,
     /// Write the features of each layer in this order (see [`crate::ops::vector_geom::sort`]): they
-    /// are held in memory to be sorted, with all their attributes.
+    /// are held in memory to be sorted, with all their attributes. For a GeoParquet output with
+    /// `SORT_BY_BBOX=YES` (`ParquetOptions::sort_by_bbox`), `SORT_BY_BBOX` (Hilbert order) takes
+    /// precedence.
     pub sort: Option<crate::ops::vector_geom::SortMethod>,
 }
 

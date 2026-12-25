@@ -1913,7 +1913,10 @@ geometry-column options to distinguish it from coordinate-like attributes.
   (including `vector-clip`), by the operations that split features or add fields
   (`singlepart`, `vertices`, `is-valid`), by the commands that combine features
   (`dissolve`, `concat`), where the layer is not [converted as a
-  stream](cli.md#convert), and for a file with an Arrow `Date64` column.
+  stream](cli.md#convert), for a file with an Arrow `Date64` column, and when
+  sorting (`SORT_BY_BBOX=YES` or `sort`) a file with an 8- or 16-bit dictionary
+  inside a list or struct. When sorting a GeoParquet source, top-level dictionary
+  columns with 8- or 16-bit keys keep their values with 32-bit (`Int32`) keys.
   `GEOMETRY_ENCODING=GEOARROW` (also `GEOARROW_STRUCT`) writes the geometries in GeoArrow's
   native encoding of GeoParquet 1.1 instead of WKB: the coordinates are in a struct (with Z
   and M when the features have them), and the `geo` metadata names the type (`point`,
