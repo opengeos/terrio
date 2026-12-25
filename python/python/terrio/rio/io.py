@@ -131,6 +131,8 @@ _BLOCK_OPTIONS = frozenset(
         "PREDICTOR",
         "ZLEVEL",
         "ZSTD_LEVEL",
+        # Read, and compared with the header's, whatever the compression.
+        "MAX_Z_ERROR",
         "BIGTIFF",
     }
 )
@@ -3343,9 +3345,11 @@ class DatasetWriter(DatasetReader):
             self._options.get("COMPRESS", "NONE").upper() == "NONE"
             and self._options.get("BIGTIFF", "IF_NEEDED").upper() == "IF_NEEDED"
         ):
-            # Near 4 GiB, a mask or the metadata, known at the end only, decide whether the file
-            # is a BigTIFF.
-            if 3 << 30 < spill.array.nbytes <= 4 << 30:
+            # Near 4 GiB, with its blocks whole, a mask or the metadata, known at the end only,
+            # decide whether the file is a BigTIFF.
+            bh, bw = spill.block
+            pixels = -(-self.height // bh) * bh * -(-self.width // bw) * bw
+            if 3 << 30 < self._count * pixels * spill.array.itemsize <= 4 << 30:
                 return
         block = spill.block[0]
         row = self._count * self.width * spill.array.itemsize

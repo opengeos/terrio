@@ -193,6 +193,33 @@ def test_what_is_set_after_the_pixels_is_in_the_file(
     assert "sent" in routes
 
 
+@pytest.mark.parametrize("compress", ["deflate", "zstd", "none"])
+@pytest.mark.parametrize(
+    "option", [{"max_z_error": 2}, {"quality": 50}, {"webp_level": 40}, {"zlevel": 9}], ids=str
+)
+def test_an_option_of_another_compression_is_taken(tmp_path, monkeypatch, routes, compress, option):
+    """As in a profile copied from a file of another compression."""
+    profile = dict(count=1, dtype="uint8", compress=compress, **option, **TILES)
+    check(tmp_path, monkeypatch, profile, "blocks", "metadata")
+    assert set(routes) == {"sent"}
+
+
+@pytest.mark.parametrize("after", ["", "overviews"])
+@pytest.mark.parametrize(
+    "options",
+    [
+        dict(compress="jpeg", quality=50),
+        dict(compress="webp"),
+        dict(compress="lerc", max_z_error=2),
+    ],
+    ids=["jpeg", "webp", "lerc"],
+)
+def test_lossy_compressions_hold_the_pixels(tmp_path, monkeypatch, routes, options, after):
+    profile = dict(count=3, dtype="uint8", interleave="pixel", **options, **TILES)
+    check(tmp_path, monkeypatch, profile, "blocks", after)
+    assert routes == []
+
+
 def test_a_color_table_set_after_the_pixels_is_in_the_file(tmp_path, monkeypatch, routes):
     profile = dict(count=1, dtype="uint8", compress="deflate", **TILES)
     check(tmp_path, monkeypatch, profile, "blocks", "colormap")
@@ -397,10 +424,17 @@ def test_going_back_to_rows_sent_reads_them_a_slab_at_a_time(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("bigtiff", [None, "IF_NEEDED", "if_needed", "IF_SAFER", "YES", "NO"])
-def test_an_uncompressed_file_near_4_gib_waits_for_its_mask(tmp_path, bigtiff):
+@pytest.mark.parametrize(
+    "size", [(60000, 60000, 256, 256), (32769, 64000, 32768, 16)], ids=["pixels", "whole-tiles"]
+)
+def test_an_uncompressed_file_near_4_gib_waits_for_its_mask(tmp_path, bigtiff, size):
     """Whether it is a BigTIFF is known at the end, unless the option says."""
     options = {} if bigtiff is None else {"BIGTIFF": bigtiff}
-    size = dict(width=60000, height=60000, count=1, dtype="uint8")
+    size = dict(
+        zip(("width", "height", "blockxsize", "blockysize"), size, strict=True),
+        count=1,
+        dtype="uint8",
+    )
     dst = rio.open(tmp_path / "out.tif", "w", driver="GTiff", tiled=True, **size, **options)
     waits = (bigtiff or "IF_NEEDED").upper() == "IF_NEEDED"
     assert (dst._stream is None) == waits

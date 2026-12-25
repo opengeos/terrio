@@ -1976,8 +1976,10 @@ fn prepare(raster: &Raster, opts: &TiffOptions) -> Result<Prepared> {
     for (i, level) in levels.iter().enumerate() {
         // `SPARSE_OK` leaves out blocks of the full-resolution image only.
         let empty = (opts.sparse && i == 0).then(|| opts.nodata_as_read(raster.data_type).unwrap_or(0.0));
-        let mut img = match &opts.encoded_blocks {
-            Some(path) if i == 0 => encoded_image(path, level, raster.data_type, opts.compression, &layout)?,
+        // Blocks that cannot be reused are encoded, as without the option.
+        let reused = opts.encoded_blocks.as_ref().filter(|_| i == 0);
+        let mut img = match reused.map(|path| encoded_image(path, level, raster.data_type, opts.compression, &layout)) {
+            Some(Ok(img)) => img,
             _ => level.sparse_image(raster.data_type, opts.compression, &opts.codec, &layout, empty)?,
         };
         img.report_clipping();
@@ -11782,13 +11784,15 @@ following conditions:
             crate::write_raster_dataset(&dataset, &whole, &options(&[], vec![2, 4])).unwrap();
             crate::write_raster_dataset(&dataset, &reused, &options(&[("@ENCODED_BLOCKS", &encoded)], vec![2, 4])).unwrap();
             assert_eq!(std::fs::read(&whole).unwrap(), std::fs::read(&reused).unwrap());
-            // A file with blocks missing, or of another predictor.
-            assert!(crate::write_raster_dataset(&dataset, &reused, &options(&[("@ENCODED_BLOCKS", &part)], vec![2])).is_err());
-            let other = [("@ENCODED_BLOCKS", encoded.as_str()), ("PREDICTOR", "2")];
-            assert!(crate::write_raster_dataset(&dataset, &reused, &options(&other, vec![2])).is_err());
+            // Encoded again from a file with blocks missing, or of another predictor.
             let predicted = path("predicted.tif");
             crate::write_raster_dataset(&dataset, &predicted, &options(&[("PREDICTOR", "2")], vec![])).unwrap();
-            assert!(crate::write_raster_dataset(&dataset, &reused, &options(&[("@ENCODED_BLOCKS", &predicted)], vec![2])).is_err());
+            for (file, predictor) in [(&part, "1"), (&encoded, "2"), (&predicted, "1")] {
+                crate::write_raster_dataset(&dataset, &whole, &options(&[("PREDICTOR", predictor)], vec![2])).unwrap();
+                let other = [("PREDICTOR", predictor), ("@ENCODED_BLOCKS", file.as_str())];
+                crate::write_raster_dataset(&dataset, &reused, &options(&other, vec![2])).unwrap();
+                assert_eq!(std::fs::read(&whole).unwrap(), std::fs::read(&reused).unwrap(), "{file}");
+            }
         }
     }
 
