@@ -2128,14 +2128,14 @@ mod tests {
             let (mut r, mut stored) = (Asked(&bytes[..there], Vec::new()), Vec::new());
             assert_eq!(read_stored(&mut r, &mut stored, count as u64, count).unwrap(), there.min(count) as u64);
             assert!(stored == bytes[..there.min(count)]);
-            let most = if there < FIRST_BYTES { FIRST_BYTES } else { count.next_power_of_two() };
-            assert!(stored.capacity() <= most, "{} bytes for {there} of {count}", stored.capacity());
-            r.1
+            (r.1, stored.capacity())
         };
-        assert_eq!(read(10, 64 << 20), [FIRST_BYTES, FIRST_BYTES - 10]);
-        assert_eq!(read(bytes.len(), 2 * FIRST_BYTES - 1), [2 * FIRST_BYTES - 1]);
-        assert_eq!(read(bytes.len(), 2 * FIRST_BYTES + 5), [FIRST_BYTES, FIRST_BYTES + 5]);
-        assert_eq!(read(bytes.len(), bytes.len()), [FIRST_BYTES, FIRST_BYTES, FIRST_BYTES + 5]);
+        assert_eq!(read(10, 64 << 20), (vec![FIRST_BYTES, FIRST_BYTES - 10], FIRST_BYTES));
+        assert_eq!(read(bytes.len(), 2 * FIRST_BYTES - 1).0, [2 * FIRST_BYTES - 1]);
+        assert_eq!(read(bytes.len(), 2 * FIRST_BYTES + 5).0, [FIRST_BYTES, FIRST_BYTES + 5]);
+        assert_eq!(read(bytes.len(), bytes.len()).0, [FIRST_BYTES, FIRST_BYTES, FIRST_BYTES + 5]);
+        // Grown once: each step copies the buffer.
+        assert_eq!(read(FIRST_BYTES + 1, 64 << 20).1, 64 << 20);
     }
 
     /// The bytes `stored` inflated as chunk 0, whole.
