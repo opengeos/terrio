@@ -46,7 +46,7 @@ const SECOND_SHIFT: u32 = 23;
 const LITLEN_BITS: usize = 12;
 const LITLEN_SMALL_BITS: usize = 11;
 /// The most entries of a literal/length table and its subtables, for 288 codewords of up to 15
-/// bits.
+/// bits: libdeflate's figure (`enough.py 288 12 15`), as the one for the offsets below.
 const LITLEN_ENOUGH: usize = 4382;
 const OFFSET_BITS: usize = 8;
 /// The same for 32 offset codewords.
@@ -491,9 +491,9 @@ impl Inflater {
                 if self.left < 16 {
                     return Ok(false);
                 }
-                let (method, flags) = (self.take(8), self.take(8));
+                let (cmf, flg) = (self.take(8), self.take(8));
                 // Deflate, a window of 32 KiB at most, no dictionary.
-                if method & 15 != 8 || method >> 4 > 7 || flags & 32 != 0 || !(method << 8 | flags).is_multiple_of(31) {
+                if cmf & 15 != 8 || cmf >> 4 > 7 || flg & 32 != 0 || !(cmf << 8 | flg).is_multiple_of(31) {
                     return Err(Error::Header);
                 }
                 self.next = Next::Block;
@@ -506,7 +506,7 @@ impl Inflater {
                     self.have += 1;
                 }
                 if self.have < self.precodes {
-                    // 19 lengths take 57 bits, one more than there may be after a refill.
+                    // Again if there is more input: 19 lengths take 57 bits, and a refill may give only 56.
                     return Ok(*at < input.len());
                 }
                 build(&mut self.precode, &self.lens[..19], &PRECODE_SYMBOLS, PRECODE_BITS).ok_or(Error::Data)?;
@@ -754,7 +754,7 @@ impl Inflater {
     }
 
     /// Inflates symbols to the end of the block, or while there are [`FAST_IN`] bytes to read and room
-    /// for [`FAST_OUT`]. There are at the start, and 56 bits.
+    /// for [`FAST_OUT`]. The caller has checked both for the first pass, with 56 bits held.
     fn fast(&mut self, input: &[u8], at: &mut usize, out: &mut [u8], to: &mut usize) -> Result<(), Error> {
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("bmi1")
