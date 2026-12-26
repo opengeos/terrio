@@ -10,9 +10,10 @@ use terrio::crs::{SpatialRef, Transformer};
 use wkt2_cases::CASES;
 
 /// CRSs whose PROJ string or EPSG code terrio itself transforms differently from PROJ, whatever
-/// the WKT: NAD83 to WGS 84 for EPSG:2263. Their WKT 2 is still compared with terrio's PROJ
-/// string or code.
-const PROJ_DIFFERS: [&str; 1] = ["epsg_2263"];
+/// the WKT: NAD83 to WGS 84 for EPSG:2263, and Van der Grinten near its centre (where PROJ 9.9.0
+/// loses 6.9 mm on point 0, 0.48° off `+lon_0=10`). Their WKT 2 is still compared with terrio's
+/// PROJ string or code.
+const PROJ_DIFFERS: [&str; 2] = ["epsg_2263", "vandg"];
 
 /// The coordinates of WGS 84 points in a CRS.
 fn forward(crs: &str, points: &[(f64, f64)]) -> terrio::Result<Vec<(f64, f64)>> {

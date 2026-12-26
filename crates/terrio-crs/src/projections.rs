@@ -2032,6 +2032,9 @@ impl Proj for Vandg {
             let q = a * a + g;
             let s = ((a * a + 1.0) * d + (a * g_1).powi(2)).sqrt();
             // The two circles' intersection: the quadratics' roots, in the form that adds.
+            // (P*Q)² - (A*s)² = k * (A²(2G - 1) + G²) > 0 for all 0 < p2 < 1 and real A
+            // (including +over), so the intersection always exists; the old t < -VANDG_TOL
+            // refusal was only reached through cancellation.
             let (x, y) =
                 if a >= 0.0 { (d / (r + b), (a * a * (g + g_1) + g * g) / (p * q + a * s)) } else { ((r - b) / k, (p * q - a * s) / k) };
             ((PI * x).copysign(lam), (PI * y).copysign(phi))
