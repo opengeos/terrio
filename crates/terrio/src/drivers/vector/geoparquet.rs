@@ -2130,12 +2130,12 @@ impl ParquetEncoder {
         }
         let mut fields: Vec<Field> = self.schema.fields().iter().map(|f| f.as_ref().clone()).collect();
         let geometry = fields.len() - 2;
-        if self.stored.is_none() {
-            for (i, f) in layer.schema.fields().iter().enumerate().filter(|(_, f)| f.field_type == FieldType::Json) {
-                if let Some(element) = options.list_types.get(&f.name).and_then(|t| list_element(*t)) {
-                    self.kinds[i] = Kind::List(element);
-                    fields[i] = Field::new(&f.name, self.kinds[i].data_type(), true);
-                }
+        // The fields written from the features are the last columns before the geometry.
+        let written = layer.schema.fields().iter().enumerate().skip(self.first);
+        for (i, f) in written.filter(|(_, f)| f.field_type == FieldType::Json) {
+            if let Some(element) = options.list_types.get(&f.name).and_then(|t| list_element(*t)) {
+                self.kinds[i] = Kind::List(element);
+                fields[geometry + i - layer.schema.len()] = Field::new(&f.name, self.kinds[i].data_type(), true);
             }
         }
         fields[geometry] = Field::new(&options.geometry_name, DataType::Binary, true);

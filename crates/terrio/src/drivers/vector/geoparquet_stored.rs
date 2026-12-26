@@ -416,6 +416,16 @@ mod tests {
         Box::new(crate::ops::vector_clip::ClipRegion::bbox(bounds, None).unwrap())
     }
 
+    /// A column of the source, or a member of its struct `props` written on its own, null where that is.
+    fn written_column(source: &RecordBatch, name: &str) -> ArrayRef {
+        match name {
+            "props.a" => Arc::new((0..ROWS).map(|i| (i % 3 != 0 && i % 5 != 0).then_some(i as i8)).collect::<Int8Array>()),
+            "props.b" => Arc::new((0..ROWS).map(|i| (i % 4 != 0 && i % 5 != 0).then(|| i.to_string())).collect::<StringArray>()),
+            "props.none" => Arc::new(NullArray::new(ROWS)),
+            name => source.column_by_name(name).unwrap().clone(),
+        }
+    }
+
     /// Each way to filter, select and change the features, at each chunk size and compression,
     /// writes the values and types of the rows kept as the source has them.
     #[test]
@@ -425,19 +435,8 @@ mod tests {
         write_source(&path("in.parquet"), &source());
         let source = read(&path("in.parquet"));
         let source_types = stored_types(&path("in.parquet"));
-        // The members of a struct written on their own are null where it is.
-        let props = source.column_by_name("props").unwrap().as_any().downcast_ref::<StructArray>().unwrap().clone();
-        let a = (0..ROWS).map(|i| (i % 3 != 0 && i % 5 != 0).then_some(i as i8)).collect::<Int8Array>();
-        let b = (0..ROWS).map(|i| (i % 4 != 0 && i % 5 != 0).then(|| i.to_string())).collect::<StringArray>();
-        assert_eq!(props.null_count(), 20);
-        let column = |name: &str| -> ArrayRef {
-            match name {
-                "props.a" => Arc::new(a.clone()),
-                "props.b" => Arc::new(b.clone()),
-                "props.none" => Arc::new(NullArray::new(ROWS)),
-                name => source.column_by_name(name).unwrap().clone(),
-            }
-        };
+        assert_eq!(source.column_by_name("props").unwrap().null_count(), 20);
+        let column = |name: &str| written_column(&source, name);
         let all = ["id", "embedding", "tags", "small", "unsigned", "single", "at", "price", "kind", "raw", "props"];
         let every = || (0..ROWS).collect::<Vec<_>>();
         let filtered = |keep: fn(&usize) -> bool| (0..ROWS).filter(keep).collect::<Vec<_>>();
@@ -653,8 +652,8 @@ mod tests {
                     assert_eq!(days.is_valid(r).then(|| days.value(r)), k.map(|k| 19_723 + k as i32), "{what}");
                 }
                 let rows = UInt32Array::from_iter_values(got.iter().map(|&(i, _)| i as u32));
-                for c in columns.iter().filter(|c| !c.starts_with("props.")) {
-                    let expected = arrow_select::take::take(source.column_by_name(c).unwrap(), &rows, None).unwrap();
+                for c in columns {
+                    let expected = arrow_select::take::take(&written_column(&source, c), &rows, None).unwrap();
                     assert_eq!(of(c).data_type(), expected.data_type(), "{what}: {c}");
                     assert_eq!(of(c), &expected, "{what}: {c}");
                 }
