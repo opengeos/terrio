@@ -200,6 +200,38 @@ impl Default for DemOptions {
     }
 }
 
+/// Refuses the options set for a terrain product that does not use them: `product` is `None` for
+/// color relief, and `set` tells for each option whether the caller set it (`kernel_version`: to
+/// other than 3.12). Options go by the names the bindings give them, in snake or camel case; the
+/// error shows the name as given.
+///
+/// ```
+/// use terrio::ops::dem::{DemProduct, check_options_apply};
+///
+/// assert!(check_options_apply(Some(DemProduct::Slope), &[("percent", true), ("azimuth", false)]).is_ok());
+/// assert!(check_options_apply(Some(DemProduct::Slope), &[("slope_percent", true)]).is_ok());
+/// assert!(check_options_apply(Some(DemProduct::Aspect), &[("percent", true)]).is_err());
+/// ```
+pub fn check_options_apply(product: Option<DemProduct>, set: &[(&str, bool)]) -> Result<()> {
+    use DemProduct::{Aspect, Hillshade, Slope};
+    for (name, _) in set.iter().filter(|(_, set)| *set) {
+        let (applies, to) = match name.replace('_', "").to_ascii_lowercase().as_str() {
+            "z" | "azimuth" | "altitude" | "combined" | "multidirectional" | "igor" => (product == Some(Hillshade), "hillshade only"),
+            "scale" | "xscale" | "yscale" => (matches!(product, Some(Hillshade | Slope)), "hillshade and slope only"),
+            "percent" | "slopepercent" => (product == Some(Slope), "slope only"),
+            "trigonometric" | "zeroforflat" => (product == Some(Aspect), "aspect only"),
+            "alpha" | "exactcolorentry" | "nearestcolorentry" => (product.is_none(), "color-relief only"),
+            // A terrain product without 3.13 arithmetic yet is refused as unsupported when computed.
+            "computeedges" | "kernelversion" => (product.is_some(), "the terrain products, not to color-relief"),
+            _ => return Err(Error::InvalidArgument(format!("unknown terrain option '{name}'"))),
+        };
+        if !applies {
+            return Err(Error::InvalidArgument(format!("{name} applies to {to}")));
+        }
+    }
+    Ok(())
+}
+
 impl DemOptions {
     fn validate(&self) -> Result<()> {
         let bad = |what: &str| Err(Error::InvalidArgument(format!("invalid value for {what}")));
@@ -3008,5 +3040,14 @@ nv 10 20 30 0
         assert_eq!(cr_lazy.crs().authority_code(), cr_whole.crs().authority_code());
         assert_eq!(cr_lazy.band_nodata(1), cr_whole.band_nodata(1));
         assert_eq!(cr_lazy.band_metadata, cr_whole.band_metadata);
+    }
+
+    #[test]
+    fn check_options_apply_accepts_slope_percent_aliases() {
+        for name in ["percent", "slope_percent", "slopePercent"] {
+            assert!(check_options_apply(Some(DemProduct::Slope), &[(name, true)]).is_ok());
+            let err = check_options_apply(Some(DemProduct::Aspect), &[(name, true)]).unwrap_err();
+            assert!(err.to_string().contains(&format!("{name} applies to slope only")), "{err}");
+        }
     }
 }

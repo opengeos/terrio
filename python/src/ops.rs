@@ -1792,8 +1792,9 @@ impl WarpCallbackError {
 ///     geoloc: Require geolocation-array metadata on each source.
 ///     geolocation: First source coordinate rasters: `x`, `y`, optional `srs`,
 ///         `pixel_offset`, `line_offset`, `pixel_step`, `line_step`, `pixel_center`.
-///     wo: Warp options, as `gdalwarp -wo`: `SOURCE_EXTRA` and `SAMPLE_STEPS` (`ALL`); others
-///         are ignored.
+///     wo: Warp options, as `gdalwarp -wo`: `SOURCE_EXTRA`, `SAMPLE_STEPS` (`ALL`) and
+///         `CUTLINE_ALL_TOUCHED` (`YES` or `NO`; `YES` sets `cutline_all_touched` even where
+///         that is left `False`); others raise `InvalidArgumentError`.
 ///     kernel_version: The GDAL release whose bilinear/cubic resampling to reproduce, "3.12" or
 ///         "3.13". By default the `TERRIO_GDAL_COMPAT` option's, else "3.13".
 ///     grid_invariant: Keep values independent of tiles/windows (default). False selects
@@ -1942,11 +1943,32 @@ fn warp(
     if let Some(value) = periodic_longitude {
         o.periodic_longitude = value;
     }
+    let mut normalized_wo = std::collections::BTreeMap::new();
     for (k, v) in wo.unwrap_or_default() {
-        match k.to_ascii_uppercase().as_str() {
+        let key = k.to_ascii_uppercase();
+        if normalized_wo.insert(key.clone(), (k, v)).is_some() {
+            return Err(invalid(format!("duplicate warp option '{key}'")));
+        }
+    }
+    for (key, (k, v)) in normalized_wo {
+        match key.as_str() {
             "SOURCE_EXTRA" => o.source_extra = Some(v.trim().parse().map_err(|_| invalid("SOURCE_EXTRA must be an integer"))?),
-            "SAMPLE_STEPS" => o.sample_steps_all = v.eq_ignore_ascii_case("ALL"),
-            _ => {}
+            "SAMPLE_STEPS" if v.trim().eq_ignore_ascii_case("ALL") => o.sample_steps_all = true,
+            "SAMPLE_STEPS" => return Err(invalid("SAMPLE_STEPS must be ALL")),
+            "CUTLINE_ALL_TOUCHED" => {
+                let all_touched = match v.trim().to_ascii_uppercase().as_str() {
+                    "YES" | "TRUE" | "ON" | "1" => true,
+                    "NO" | "FALSE" | "OFF" | "0" => false,
+                    _ => return Err(invalid("CUTLINE_ALL_TOUCHED must be YES or NO")),
+                };
+                if cutline_all_touched && !all_touched {
+                    return Err(invalid("cutline_all_touched=True and the warp option CUTLINE_ALL_TOUCHED=NO contradict each other"));
+                }
+                o.cutline_all_touched = all_touched;
+            }
+            _ => {
+                return Err(invalid(format!("unsupported warp option '{k}' (supported: SOURCE_EXTRA, SAMPLE_STEPS, CUTLINE_ALL_TOUCHED)")));
+            }
         }
     }
     // With initial values (rasterio's `reproject(init_dest_nodata=False)`), the sources are warped

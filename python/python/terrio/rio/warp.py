@@ -439,7 +439,9 @@ def _rpc_args(rpcs: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
 
 
 def _warp_extras(kwargs: dict[str, Any]) -> dict[str, str]:
-    """The GDAL warp options terrio's warp takes (`SOURCE_EXTRA`, `SAMPLE_STEPS`).
+    """The GDAL warp options terrio's warp takes (`SOURCE_EXTRA`, `SAMPLE_STEPS=ALL`).
+
+    The others are ignored, as rasterio passes on any option without checking it.
 
     Args:
         kwargs: GDAL transformer and warp options.
@@ -451,7 +453,9 @@ def _warp_extras(kwargs: dict[str, Any]) -> dict[str, str]:
     for k, v in kwargs.items():
         key = str(k).upper()
         if key in ("SOURCE_EXTRA", "SAMPLE_STEPS"):
-            out[key] = str(v).upper()
+            value = str(v).strip().upper()
+            if key == "SOURCE_EXTRA" or value == "ALL":
+                out[key] = value
     return out
 
 
