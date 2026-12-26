@@ -44,6 +44,7 @@ mod pixel;
 #[cfg(feature = "pointcloud")]
 mod pointcloud;
 mod query;
+mod raster_clip;
 mod raster_tile;
 mod remote;
 mod render;
