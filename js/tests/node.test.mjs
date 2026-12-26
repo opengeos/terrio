@@ -5044,6 +5044,86 @@ test("clipVector preserves attributes, boundary points and interpolated line Z",
   assert.throws(() => terrio.clipVector(src, {bbox:[0,0,2,2], layers:["missing"]}), /no layer/);
 });
 
+test("clipRaster clips by bbox, geometry, template, alpha and preserves masks", () => {
+  const data = new Float32Array(100);
+  for (let i = 0; i < 100; i++) data[i] = i + 1;
+  const raster = terrio.rasterFromArray(data, 10, 10, [0, 10, 0, 100, 0, -10], "EPSG:3857", -9999);
+  // Bbox clip on both a Dataset and raw GeoTIFF bytes.
+  const tiffBytes = raster.toBytes("src.tif");
+  for (const src of [raster, tiffBytes, { bytes: tiffBytes, filename: "src.tif" }]) {
+    const out = terrio.clipRaster(src, { bbox: [10, 50, 40, 80] });
+    assert.deepEqual([out.width, out.height, out.bands], [3, 3, 1]);
+    assert.deepEqual(out.geoTransform, [10, 10, 0, 80, 0, -10]);
+    assert.deepEqual(Array.from(out.readBand(1)), [22, 23, 24, 32, 33, 34, 42, 43, 44]);
+    out.free();
+  }
+  // Triangle polygon masks pixels outside to nodata, while onlyBbox keeps the whole rectangle.
+  const triangle = { type: "Polygon", coordinates: [[[10, 80], [40, 80], [10, 50], [10, 80]]] };
+  const polyClip = terrio.clipRaster(raster, { geometry: triangle, geometryCrs: "EPSG:3857" });
+  assert.deepEqual([polyClip.width, polyClip.height], [3, 3]);
+  const polyVals = Array.from(polyClip.readBand(1));
+  assert.equal(polyVals[0], 22);
+  assert.equal(polyVals[8], -9999);
+  polyClip.free();
+  const bboxOnly = terrio.clipRaster(raster, { geometry: triangle, geometryCrs: "EPSG:3857", onlyBbox: true });
+  assert.deepEqual(Array.from(bboxOnly.readBand(1)), [22, 23, 24, 32, 33, 34, 42, 43, 44]);
+  bboxOnly.free();
+  // addAlpha appends an alpha band that is 0 outside the polygon.
+  const withAlpha = terrio.clipRaster(raster, { geometry: triangle, geometryCrs: "EPSG:3857", addAlpha: true });
+  assert.equal(withAlpha.bands, 2);
+  const alpha = Array.from(withAlpha.readBand(2));
+  assert.equal(alpha[0], 255);
+  assert.equal(alpha[8], 0);
+  withAlpha.free();
+  // Vector template with likeWhere, and raster template.
+  const template = {
+    type: "FeatureCollection",
+    features: [
+      { type: "Feature", properties: { keep: 1 }, geometry: { type: "Polygon", coordinates: [[[10, 50], [40, 50], [40, 80], [10, 80], [10, 50]]] } },
+      { type: "Feature", properties: { keep: 0 }, geometry: { type: "Polygon", coordinates: [[[60, 10], [90, 10], [90, 40], [60, 40], [60, 10]]] } },
+    ],
+  };
+  const tmpl = terrio.fromGeoJSON(template, "EPSG:3857");
+  const byVec = terrio.clipRaster(raster, { like: tmpl, likeWhere: "keep=1" });
+  assert.deepEqual(Array.from(byVec.readBand(1)), [22, 23, 24, 32, 33, 34, 42, 43, 44]);
+  byVec.free();
+  tmpl.free();
+  const subRaster = terrio.rasterFromArray(new Uint8Array(9), 3, 3, [10, 10, 0, 80, 0, -10], "EPSG:3857");
+  const byRas = terrio.clipRaster(raster, { like: subRaster });
+  assert.deepEqual(Array.from(byRas.readBand(1)), [22, 23, 24, 32, 33, 34, 42, 43, 44]);
+  byRas.free();
+  subRaster.free();
+  // allowBboxOutsideSource pads outside pixels with nodata; default rejects overhang.
+  assert.throws(() => terrio.clipRaster(raster, { bbox: [-10, 80, 20, 100] }), /within the source/);
+  const padded = terrio.clipRaster(raster, { bbox: [-10, 80, 20, 100], allowBboxOutsideSource: true });
+  assert.deepEqual([padded.width, padded.height], [3, 2]);
+  assert.equal(padded.readBand(1)[0], -9999);
+  assert.equal(padded.readBand(1)[1], 1);
+  padded.free();
+  // Dataset mask is preserved by bbox clip (kept in GeoTIFF, refused by PNG).
+  const masked = terrio.open(
+    readFileSync(new URL("../../crates/terrio/tests/data/cog_copy/mask_after_overviews.tif", import.meta.url)),
+    "m.tif",
+  );
+  const [x0, dx, , y0, , dy] = masked.geoTransform;
+  const subBbox = [x0, y0 + 2 * dy, x0 + 2 * dx, y0];
+  const maskedClip = terrio.clipRaster(masked, { bbox: subBbox });
+  assert.deepEqual([maskedClip.width, maskedClip.height], [2, 2]);
+  assert.equal(maskedClip.readResampledMasks({}).length, 4);
+  assert.ok(maskedClip.toBytes("clipped.tif").length > 0);
+  assert.throws(() => maskedClip.toBytes("clipped.png"), /mask/i);
+  maskedClip.free();
+  masked.free();
+  // Option validation.
+  assert.throws(() => terrio.clipRaster(raster, {}), /exactly one/);
+  assert.throws(() => terrio.clipRaster(raster, { bbox: [0, 0, 10, 10], geometry: triangle }), /exactly one/);
+  assert.throws(() => terrio.clipRaster(raster, { geometry: triangle, bboxCrs: "EPSG:3857" }), /bboxCrs/);
+  assert.throws(() => terrio.clipRaster(raster, { bbox: [0, 0, 10, 10], geometryCrs: "EPSG:3857" }), /geometryCrs/);
+  assert.throws(() => terrio.clipRaster(raster, { bbox: [0, 0, 10, 10], likeWhere: "keep=1" }), /like/);
+  assert.throws(() => terrio.clipRaster(raster, { bbox: [0, 0, 10, 10], unknownOpt: true }), /unknown/);
+  raster.free();
+});
+
 test("checkCoverage uses GDAL schema and flags overlaps and narrow gaps", () => {
   const coverage = (shift) => ({type: "FeatureCollection", features: [
     {type: "Feature", properties: {name: "west"}, geometry: {type: "Polygon", coordinates: [[[0,0],[1,0],[1,2],[0,2],[0,0]]]}},
