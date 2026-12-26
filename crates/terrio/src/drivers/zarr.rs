@@ -3112,7 +3112,8 @@ impl Level {
         // One budget for the whole read, shared by the groups read at once ([`split`]).
         let requests = request_budget(&self.array);
         let Some(&last) = self.bds.last() else { return self.read_group(w, bands, requests, allow_big, cancel) };
-        let step = self.array.chunks[last].max(1);
+        // A chunk shape short of the array's rank is refused by the read of each group.
+        let step = self.array.chunks.get(last).map_or(1, |&c| c.max(1));
         let mut unique: Vec<usize> = bands.to_vec();
         unique.sort_unstable();
         unique.dedup();
@@ -4453,8 +4454,8 @@ impl ZarrArray {
         if attrs.is_object() { attrs.to_string() } else { "{}".into() }
     }
 
-    /// The name and size of each dimension of the array, in its order: x, y, those of the bands and those
-    /// read at one position. The name is empty when the store gives none.
+    /// The name and size of each dimension of the array, in the array's own order, those read at one
+    /// position included. The name is empty when the store gives none.
     pub fn dimensions(&self) -> Vec<(&str, usize)> {
         let a = &self.source.levels[0].array;
         a.shape.iter().enumerate().map(|(d, &size)| (a.dims.get(d).map_or("", String::as_str), size)).collect()
@@ -4487,11 +4488,35 @@ impl ZarrArray {
     /// outside the array, a band it does not have, or an output larger than the process can hold
     /// is an error, as for [`crate::LazyRaster::read_window`].
     pub fn read(&mut self, window: crate::Window, bands: &[usize]) -> Result<RasterData> {
+        self.read_level(None, window, bands)
+    }
+
+    /// The size (width, height) of the lower-resolution levels of the array's multiscales layout,
+    /// largest first, as [`crate::LazyRaster::overviews`] gives them.
+    pub fn overviews(&self) -> Vec<(usize, usize)> {
+        crate::cog::WindowSource::overviews(&self.source)
+    }
+
+    /// [`ZarrArray::read`] of the overview `overview` (from 0, in the order of
+    /// [`ZarrArray::overviews`]), the window in its pixels.
+    pub fn read_overview(&mut self, overview: usize, window: crate::Window, bands: &[usize]) -> Result<RasterData> {
+        self.read_level(Some(overview), window, bands)
+    }
+
+    fn read_level(&mut self, overview: Option<usize>, window: crate::Window, bands: &[usize]) -> Result<RasterData> {
+        let level = match overview {
+            None => 0,
+            Some(i) => i
+                .checked_add(1)
+                .filter(|&l| l < self.source.levels.len())
+                .ok_or_else(|| Error::InvalidArgument(format!("Zarr: the array has no overview {i}")))?,
+        };
+        let (cols, rows) = self.source.levels[level].size();
         let r = &self.header.raster;
-        window.check(r.cols, r.rows)?;
+        window.check(cols, rows)?;
         let bands = crate::cog::read_bands(bands, r.bands)?;
         crate::dataset::fallible::check_raster_buffer("a window", window.width, window.height, bands.len(), r.data_type)?;
-        crate::cog::WindowSource::read(&mut self.source, 0, window, &bands)
+        crate::cog::WindowSource::read(&mut self.source, level, window, &bands)
     }
 }
 
@@ -7058,6 +7083,32 @@ mod tests {
         }
     }
 
+    /// A read of an array of bands whose chunks do not have its dimensions is an error, as that of an array
+    /// of rows and columns: the array itself, or a level of a multiscales layout.
+    #[test]
+    fn chunks_without_the_dimensions_of_the_array_are_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("s.zarr");
+        for (name, n) in [("0", 8), ("1", 4), ("2", 2)] {
+            write_numbered(&store, false, name, &["t", "y", "x"], &[2, n, n], &[1, 2, 2]);
+        }
+        let metadata = std::fs::read_to_string(store.join("1/zarr.json")).unwrap();
+        std::fs::write(store.join("1/zarr.json"), metadata.replace("\"chunk_shape\":[1,2,2]", "\"chunk_shape\":[]")).unwrap();
+        let attributes = json!({"multiscales": {"layout": [{"asset": "0"}, {"asset": "1"}, {"asset": "2"}]}});
+        let group = json!({"zarr_format": 3, "node_type": "group", "attributes": attributes});
+        std::fs::write(store.join("zarr.json"), group.to_string()).unwrap();
+        let mut lazy = crate::open_raster_lazy(&format!("ZARR:\"{}\":/0", store.display())).unwrap();
+        assert!(metadata.contains("\"chunk_shape\":[1,2,2]"));
+        assert_eq!(lazy.overviews(), [(4, 4), (2, 2)]);
+        let level = |i| crate::WindowOptions { bands: vec![1], overview: Some(i) };
+        let refused = "chunk shape and array shape differ in rank";
+        assert!(lazy.read_window(crate::Window::full(4, 4), &level(0)).err().unwrap().to_string().contains(refused));
+        assert!(lazy.read_window(crate::Window::full(2, 2), &level(1)).is_ok());
+        let mut array = crate::open_raster_lazy(&format!("ZARR:\"{}\":/1", store.display())).unwrap();
+        let read = array.read_window(crate::Window::full(4, 4), &Default::default());
+        assert!(read.err().unwrap().to_string().contains(refused));
+    }
+
     /// The levels of a multiscales layout are read at the positions of the array.
     #[test]
     fn overviews_are_read_at_the_positions_of_the_array() {
@@ -7074,6 +7125,20 @@ mod tests {
             let options = crate::WindowOptions { bands: vec![band], overview: Some(0) };
             let read = lazy.read_window(crate::Window::full(2, 2), &options).unwrap().raster.data;
             assert_eq!(read.to_f64_vec(), (first..first + 4).map(f64::from).collect::<Vec<_>>(), "{positions}");
+            // And from objects the caller fetches.
+            let objects = std::sync::Arc::new(crate::sparse::SparseObjects::new());
+            let key = format!("0{positions}");
+            let open = || ZarrArray::open_objects_epsg_only(objects.clone(), "s.zarr", &key);
+            let mut array = fetching(&objects, &store, open).unwrap();
+            assert_eq!(array.overviews(), [(2, 2)], "{positions}");
+            let window = crate::Window::new(1, 0, 1, 2);
+            let read = fetching(&objects, &store, || array.read_overview(0, window, &[band])).unwrap();
+            assert_eq!(read.to_f64_vec(), [f64::from(first + 1), f64::from(first + 3)], "{positions}");
+            assert!(array.read_overview(0, crate::Window::full(4, 4), &[band]).is_err());
+            let absent = array.read_overview(1, window, &[band]).unwrap_err().to_string();
+            assert_eq!(absent, "Zarr: the array has no overview 1");
+            let overflow = array.read_overview(usize::MAX, window, &[band]).unwrap_err().to_string();
+            assert_eq!(overflow, format!("Zarr: the array has no overview {}", usize::MAX));
         }
     }
 
