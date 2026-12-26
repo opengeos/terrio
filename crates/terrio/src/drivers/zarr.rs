@@ -3662,7 +3662,7 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
         crs = g.get("pam.aux.xml", Range::Whole).ok().flatten().and_then(|b| common::parse_pam(&String::from_utf8_lossy(&b)).crs);
     }
     let dim = |d: usize| array.dims.get(d).map(String::as_str);
-    if crs.is_none() && (dim(yd), dim(xd)) == (Some("y"), Some("x")) {
+    if crs.is_none() && array.node.knows_root() && (dim(yd), dim(xd)) == (Some("y"), Some("x")) {
         // A Sentinel-2 product of the EOPF names the CRS of its projected grids on its root group (with
         // capitals in its version 2.6). GDAL 3.13.3 gives it to the product's grids of latitudes and
         // longitudes too.
@@ -6728,6 +6728,41 @@ mod tests {
                 assert_eq!((full.epsg, full.wkt.is_some()), (expected, expected.is_some()), "{what}");
                 assert_eq!((lean.epsg, lean.wkt), (expected, None), "{what}");
             }
+        }
+    }
+
+    /// The root group's attributes are not asked from a server for its CRS: a request more, which fails the
+    /// opening where the server refuses what it does not have. With consolidated metadata they are known.
+    #[test]
+    fn the_crs_a_root_group_names_costs_no_request() {
+        use crate::sparse::SparseObjects;
+        let array = json!({"zarr_format": 2, "shape": [2, 2], "chunks": [2, 2], "dtype": "<u2", "compressor": null,
+            "fill_value": 0, "order": "C", "filters": null});
+        let documents = json!({
+            ".zgroup": {"zarr_format": 2},
+            ".zattrs": {"other_metadata": {"horizontal_crs_code": "EPSG:32637"}},
+            "g/h/i/a/.zarray": array,
+            "g/h/i/a/.zattrs": {"_ARRAY_DIMENSIONS": ["y", "x"]},
+        });
+        for consolidated in [false, true] {
+            let objects = std::sync::Arc::new(SparseObjects::new());
+            let mut asked = Vec::new();
+            let opened = loop {
+                let opened = ZarrArray::open_objects_epsg_only(objects.clone(), "s.zarr", "g/h/i/a");
+                if !objects.has_missing() {
+                    break opened.unwrap();
+                }
+                for (key, range) in objects.missing() {
+                    let document = match key.as_str() {
+                        ".zmetadata" if consolidated => json!({"zarr_consolidated_format": 1, "metadata": documents}),
+                        _ => documents[&key].clone(),
+                    };
+                    objects.insert(&key, range, (!document.is_null()).then(|| document.to_string().into_bytes()));
+                    asked.push(key);
+                }
+            };
+            assert!(!asked.iter().any(|key| key == ".zattrs"), "{asked:?}");
+            assert_eq!(opened.header().raster.crs.epsg, consolidated.then_some(32637));
         }
     }
 
