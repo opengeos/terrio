@@ -453,7 +453,7 @@ options struct mirroring the command-line options.
 Other modules follow the matching sections of the [CLI reference](cli.md): `ops::{blend,
 compare, contour, coverage, coverage_clean, coverage_simplify, edit, fill_nodata, interpolate_na,
 layer_algebra, lineref, overview, palette, pansharpen, pipeline, pixel_info, raster_clip,
-raster_retile, raster_tile, render, rpftoc, tile_index, topology, update, vector_clip, vector_geom,
+raster_retile, raster_tile, render, rpftoc, spatial_join, tile_index, topology, update, vector_clip, vector_geom,
 vector_grid, viewshed, xyz, zonal}`
 and the top-level `dataset_files`, `gpkg_maintenance`, `parquet_metadata`, `inspection`, `catalog`
 and `check`. `ops::render::{render_raster, render_vector}` draws a `LazyRaster` or vector
@@ -548,8 +548,8 @@ let cleaned = topology::clean(&repaired, &CleanOptions { snap_grid: 0.01 })?;
 ```
 
 The commands are also available through the CLI and MCP. Python has `buffer`, `dissolve`,
-`make_valid`, `check_geometry` and `layer_algebra`; JavaScript has `buffer`, `dissolve`,
-`makeValid`, `checkGeometry` and `layerAlgebra`. `overlay` and `clean` have no dedicated binding.
+`make_valid`, `check_geometry`, `layer_algebra` and `spatial_join`; JavaScript has `buffer`, `dissolve`,
+`makeValid`, `checkGeometry`, `layerAlgebra` and `spatialJoin`. `overlay` and `clean` have no dedicated binding.
 
 `ops::vector_geom` holds the equivalents of GDAL 3.13's `gdal vector simplify`, `segmentize`,
 `convex-hull`, `concave-hull`, `swap-xy`, `set-geom-type`, `combine` and `sort` (see
@@ -864,7 +864,7 @@ features:
 | `jxl` | on | JPEG XL-compressed GeoTIFFs, read (writing needs no feature). |
 | `webp` | on | WebP: the WebP raster driver, WebP tiles of GeoPackage, MBTiles, PMTiles and tile folders, and WebP-compressed GeoTIFFs, read and written (image-webp, webp-rust). |
 | `crs-fallback` | on | The CRS fallback (wbprojection): projection methods terrio-crs does not implement, GDAL-style WKT and netCDF CF grid mappings built from a CRS's parameters, and loose EPSG identification of WKT and PROJ strings. Without it, those use terrio-crs's EPSG registry alone: the stored WKT is written, and netCDF files carry CRSs other than rotated poles as WKT (`crs_wkt`, `spatial_ref`, beside `long_name`), without CF grid-mapping parameters. Strict EPSG identification (`CrsInfo::from_wkt_strict`) then takes only the code a WKT declares. `raster::CrsInfo::from_wkt_with_policy`, which takes wbprojection's `EpsgIdentifyPolicy`, exists only with it. |
-| `vector-ops` | on | Planar vector geometry operations (`geo`, `rstar`, `spade`): `ops::topology` (buffer, overlay, dissolve, validity, repair, clean), `ops::vector_clip`, `ops::layer_algebra`, `ops::coverage`, `ops::coverage_clean`, `ops::coverage_simplify`, `ops::hull`, `ops::vector_grid`, `ops::simplify::simplify_preserve_topology`, spatial SQL functions (`ST_Area`, `ST_Centroid`, `ST_Intersects`, `ST_Buffer`), fractional zonal statistics, and smoothed point-cloud hexbin boundaries (`HexbinOptions::default()` sets `smooth: true`). Without it, those modules are omitted and calling them through `ops::vector_geom`, `ops::vector_filter`, `ops::pipeline`, `ops::sql`, `ops::zonal`, or `pointcloud::filters::hexbin` (with `smooth: true`) fails with "built without the `vector-ops` feature". |
+| `vector-ops` | on | Planar vector geometry operations (`geo`, `rstar`, `spade`): `ops::topology` (buffer, overlay, dissolve, validity, repair, clean), `ops::vector_clip`, `ops::layer_algebra`, `ops::spatial_join`, `ops::coverage`, `ops::coverage_clean`, `ops::coverage_simplify`, `ops::hull`, `ops::vector_grid`, `ops::simplify::simplify_preserve_topology`, spatial SQL functions (`ST_Area`, `ST_Centroid`, `ST_Intersects`, `ST_Buffer`), fractional zonal statistics, and smoothed point-cloud hexbin boundaries (`HexbinOptions::default()` sets `smooth: true`). Without it, those modules are omitted and calling them through `ops::vector_geom`, `ops::vector_filter`, `ops::pipeline`, `ops::sql`, `ops::zonal`, or `pointcloud::filters::hexbin` (with `smooth: true`) fails with "built without the `vector-ops` feature". |
 | `lzma` | on | LZMA-compressed GeoTIFFs. |
 | `hecras` | on | HEC-RAS geometry and plan HDF files as vector layers, read only (the `HECRAS` driver and the `hecras` module, through the `ras-commander-fast-hdf` engine; needs `netcdf-hdf5`). See [HEC-RAS](hecras.md). |
 | `gdal` | off | The optional GDAL backend: formats terrio has no driver for, through GDAL (needs GDAL installed). See [the GDAL backend](gdal.md#the-optional-gdal-backend). |

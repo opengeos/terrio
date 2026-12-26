@@ -1046,8 +1046,8 @@ all-touched rule.
 ## Analysis and topology
 
 `contour`, `footprint`, `zonal_stats`, `buffer`, `dissolve`, `make_valid`, `check_geometry`,
-`singlepart`, `clip_vector`, `clip_raster`, `layer_algebra`, `check_coverage`, `simplify_coverage`,
-`clean_coverage`, `blend`, `identify`, `check_dataset`, `pipeline`, `raster_tiles`, `retile`,
+`singlepart`, `clip_vector`, `clip_raster`, `layer_algebra`, `spatial_join`, `check_coverage`,
+`simplify_coverage`, `clean_coverage`, `blend`, `identify`, `check_dataset`, `pipeline`, `raster_tiles`, `retile`,
 `raster_index`, `vector_index` and `rpftoc_create` follow the matching
 [commands](cli.md); see `help(terrio.contour)` for each one's arguments. `list_layers(path)` and
 `write_raster(raster, path, ...)` are the plain I/O helpers.

@@ -1936,6 +1936,18 @@ impl Default for LayerAlgebraArgs {
         Self { layer: None, method_layer: None, keep_lower_dimension_geometries: true, input_prefix: None, method_prefix: None }
     }
 }
+/// The layer of a source named `name`, or its only one (`several` is the error for any other number).
+#[cfg(feature = "vector-ops")]
+fn one_layer(value: &JsValue, name: Option<String>, several: &str) -> Result<Layer, JsError> {
+    let mut layers = input_layers(value)?;
+    if let Some(name) = name {
+        return layers.into_iter().find(|l| l.name == name).ok_or_else(|| invalid(format!("layer {name:?} not found")));
+    }
+    if layers.len() != 1 {
+        return Err(invalid(several));
+    }
+    Ok(layers.remove(0))
+}
 /// Attribute-preserving planar XY layer algebra. Operations: intersection, union,
 /// sym-difference, identity, update, clip, erase. CRS must match. Options: layer,
 /// methodLayer, keepLowerDimensionGeometries (true), inputPrefix, methodPrefix.
@@ -1946,18 +1958,8 @@ pub fn layer_algebra(src: JsValue, method: JsValue, operation: &str, options: Js
     #[cfg(feature = "vector-ops")]
     {
         let args: LayerAlgebraArgs = parse_options(&options)?;
-        let select = |value: &JsValue, name: Option<String>| -> Result<Layer, JsError> {
-            let mut layers = input_layers(value)?;
-            if let Some(name) = name {
-                return layers.into_iter().find(|l| l.name == name).ok_or_else(|| invalid(format!("layer {name:?} not found")));
-            }
-            if layers.len() != 1 {
-                return Err(invalid("layer algebra requires one layer per source; choose layer or methodLayer"));
-            }
-            Ok(layers.remove(0))
-        };
-        let a = select(&src, args.layer)?;
-        let b = select(&method, args.method_layer)?;
+        let a = one_layer(&src, args.layer, "layer algebra requires one layer per source; choose layer or methodLayer")?;
+        let b = one_layer(&method, args.method_layer, "layer algebra requires one layer per source; choose layer or methodLayer")?;
         let op = operation.parse().map_err(js_err)?;
         let options = terrio::ops::layer_algebra::LayerAlgebraOptions {
             keep_lower_dimension_geometries: args.keep_lower_dimension_geometries,
@@ -1970,6 +1972,38 @@ pub fn layer_algebra(src: JsValue, method: JsValue, operation: &str, options: Js
     #[cfg(not(feature = "vector-ops"))]
     {
         let _ = (src, method, operation, options);
+        Err(js_err(crate::not_built("vector-ops")))
+    }
+}
+
+#[cfg(feature = "vector-ops")]
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+struct SpatialJoinArgs {
+    predicate: Option<String>,
+    how: Option<String>,
+    layer: Option<String>,
+    right_layer: Option<String>,
+}
+/// Joins the fields of the features of `right` to the features of `left` they meet, one output
+/// feature per pair, with the geometry of `left`. CRS must match. Options: predicate (intersects,
+/// within or contains), how (inner, or left to keep the features without a match), layer,
+/// rightLayer. A field of `right` whose name is taken gets the suffix `_right`.
+#[wasm_bindgen(js_name=spatialJoin)]
+pub fn spatial_join(left: JsValue, right: JsValue, options: JsValue) -> Result<Dataset, JsError> {
+    #[cfg(feature = "vector-ops")]
+    {
+        let args: SpatialJoinArgs = parse_options(&options)?;
+        let a = one_layer(&left, args.layer, "a spatial join requires one layer per source; choose layer or rightLayer")?;
+        let b = one_layer(&right, args.right_layer, "a spatial join requires one layer per source; choose layer or rightLayer")?;
+        let predicate = args.predicate.as_deref().unwrap_or("intersects").parse().map_err(js_err)?;
+        let how = args.how.as_deref().unwrap_or("inner").parse().map_err(js_err)?;
+        let output = terrio::ops::spatial_join::spatial_join(&a, &b, predicate, how).map_err(js_err)?;
+        Ok(Dataset::from_layers(vec![output], VectorDriver::GeoJSON))
+    }
+    #[cfg(not(feature = "vector-ops"))]
+    {
+        let _ = (left, right, options);
         Err(js_err(crate::not_built("vector-ops")))
     }
 }

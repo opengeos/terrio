@@ -1267,6 +1267,11 @@ pub(crate) fn leading_number(s: &str) -> f64 {
 #[cfg_attr(docsrs, doc(cfg(feature = "vector-ops")))]
 pub mod layer_algebra;
 
+/// Joining the fields of two layers by the location of their features.
+#[cfg(feature = "vector-ops")]
+#[cfg_attr(docsrs, doc(cfg(feature = "vector-ops")))]
+pub mod spatial_join;
+
 /// In-memory raster/vector pipelines and GDALG saved definitions.
 pub mod pipeline;
 

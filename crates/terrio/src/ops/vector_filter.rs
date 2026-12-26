@@ -107,6 +107,11 @@ pub struct VectorTranslateOptions {
     /// (see [`crate::ops::vector_clip::clip`]).
     #[cfg(feature = "vector-ops")]
     pub clip: Option<Box<crate::ops::vector_clip::ClipRegion>>,
+    /// Join the features to those of another layer by location, after the clip and before the geometry
+    /// operation: a feature is written for each match, with the fields of both (see
+    /// [`crate::ops::spatial_join::spatial_join`]).
+    #[cfg(feature = "vector-ops")]
+    pub join: Option<crate::ops::spatial_join::SpatialJoin>,
     /// A per-feature geometry operation, applied after exploding collections and before the
     /// geometry type conversion and reprojection: `-simplify` and `-segmentize`, or any
     /// [`crate::ops::vector_geom::GeometryOp`]. A simplification that fails leaves the geometry
@@ -126,6 +131,18 @@ pub struct VectorTranslateOptions {
 }
 
 impl VectorTranslateOptions {
+    /// Refuses an input of several `layers` for what takes one.
+    pub(crate) fn check_layers(&self, layers: usize) -> Result<()> {
+        #[cfg(feature = "vector-ops")]
+        if self.join.is_some() && layers > 1 {
+            return Err(Error::InvalidArgument(format!("a spatial join takes one input layer, not {layers} layers: choose one")));
+        }
+        if self.layer_name.is_some() && layers > 1 {
+            return Err(Error::InvalidArgument("a new layer name needs a single input layer: choose one".into()));
+        }
+        Ok(())
+    }
+
     /// Whether translating needs the geometries the reader decodes: `false` when `-nlt NONE`
     /// drops them and no option uses them first (a spatial filter, exploding collections, a clip,
     /// a geometry operation, a `-sql` statement). A GeoParquet reader then fetches no geometry
@@ -134,7 +151,7 @@ impl VectorTranslateOptions {
     /// keeps the geometry read only as a conservative guard.
     pub fn reads_geometry(&self) -> bool {
         #[cfg(feature = "vector-ops")]
-        if self.clip.is_some() {
+        if self.clip.is_some() || self.join.is_some() {
             return true;
         }
         self.geometry_type != Some(GeometryConversion::NoGeometry)
@@ -153,6 +170,10 @@ impl VectorTranslateOptions {
     #[cfg(feature = "parquet")]
     pub(crate) fn keeps_rows(&self) -> bool {
         use crate::ops::vector_geom::GeometryOp as O;
+        #[cfg(feature = "vector-ops")]
+        if self.join.is_some() {
+            return false;
+        }
         self.sql.is_none()
             && match self.geometry_op {
                 Some(O::Singlepart | O::Vertices | O::Validity) => false,
@@ -177,7 +198,8 @@ impl VectorTranslateOptions {
     /// R-tree, GeoParquet's bounding boxes, a remote shapefile's `.qix`, the BBOX of OAPIF and
     /// WFS requests): when it is in
     /// the layer's CRS (no `-spat_srs` or `-s_srs`) and applies to the layers as read (no
-    /// `-sql`). [`translate`] still filters the features by their geometries.
+    /// `-sql`). [`translate`] still filters the features by their geometries. For a join that leaves
+    /// out the features without a match, the box of the features joined.
     pub fn read_filter(&self, input: &str) -> Option<(f64, f64, f64, f64)> {
         use crate::formats::VectorDriver;
         // A shapefile at a URL is read by range requests, with its `.qix` (see
@@ -186,12 +208,17 @@ impl VectorTranslateOptions {
         let remote_shapefile = crate::drivers::vector::shapefile_remote::is_remote_shapefile(input);
         #[cfg(not(remote))]
         let remote_shapefile = false;
-        let indexed = matches!(VectorDriver::for_extension(input), Some(VectorDriver::Parquet | VectorDriver::GPKG))
+        let boxes = matches!(VectorDriver::for_extension(input), Some(VectorDriver::Parquet | VectorDriver::GPKG));
+        let indexed = boxes
             || remote_shapefile
             || crate::drivers::vector::oapif::service_target(input).is_some()
             || crate::drivers::vector::wfs::is_service(input);
         let plain = self.spatial_filter_srs.is_none() && self.src_srs.is_none() && self.sql.is_none();
-        self.spatial_filter.filter(|_| indexed && plain)
+        #[cfg(feature = "vector-ops")]
+        let near = self.join.as_ref().filter(|j| boxes && j.is_inner()).and_then(|j| j.bounds());
+        #[cfg(not(feature = "vector-ops"))]
+        let near = None;
+        self.spatial_filter.or(near).filter(|_| indexed && plain)
     }
 }
 
@@ -207,9 +234,7 @@ pub fn translate(layers: &[Layer], options: &VectorTranslateOptions) -> Result<V
         }
         None => (layers, None),
     };
-    if options.layer_name.is_some() && inputs.len() > 1 {
-        return Err(Error::InvalidArgument("a new layer name needs a single input layer: choose one".into()));
-    }
+    options.check_layers(inputs.len())?;
     inputs.iter().map(|l| translate_layer(l, l.features.iter().map(Cow::Borrowed), options, sql_limit)).collect()
 }
 
@@ -218,9 +243,7 @@ pub fn translate_owned(layers: Vec<Layer>, options: &VectorTranslateOptions) -> 
     if options.sql.is_some() {
         return translate(&layers, options);
     }
-    if options.layer_name.is_some() && layers.len() > 1 {
-        return Err(Error::InvalidArgument("a new layer name needs a single input layer: choose one".into()));
-    }
+    options.check_layers(layers.len())?;
     layers
         .into_iter()
         .map(|mut l| {
@@ -261,6 +284,9 @@ pub struct Translator {
     limit: Option<usize>,
     taken: usize,
     next_fid: u64,
+    /// The number of the next feature joined, which the geometry operation may number again.
+    #[cfg(feature = "vector-ops")]
+    next_joined: u64,
     mapping: Option<Vec<usize>>,
     #[cfg(feature = "vector-ops")]
     clip: Option<crate::ops::vector_clip::Mask>,
@@ -338,6 +364,10 @@ impl Translator {
             }
             None => None,
         };
+        #[cfg(feature = "vector-ops")]
+        if let Some(join) = &o.join {
+            join.check_crs(&src_srs)?;
+        }
         let mut t = Self {
             src,
             options: o.clone(),
@@ -346,6 +376,8 @@ impl Translator {
             limit,
             taken: 0,
             next_fid: 1,
+            #[cfg(feature = "vector-ops")]
+            next_joined: 1,
             mapping,
             #[cfg(feature = "vector-ops")]
             clip,
@@ -432,6 +464,12 @@ impl Translator {
             out.features = crate::ops::vector_clip::clip_features(&out.features, out.geom_type, mask)?;
             // The mask strokes curves, so the parts are straight.
             out.geom_type = out.geom_type.map(GeometryType::to_linear);
+        }
+        #[cfg(feature = "vector-ops")]
+        if let Some(join) = &o.join {
+            let width = out.schema.len();
+            join.extend_schema(&mut out);
+            out.features = join.apply(&out.features, width, &mut self.next_joined);
         }
         if let Some(op) = &o.geometry_op {
             let base_fields = out.schema.len();

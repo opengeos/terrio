@@ -72,6 +72,14 @@ impl VectorOutput {
         self.write_with_geometry_types(layers, false)
     }
 
+    /// Refuses an output that is there, without `--append` or `--overwrite`.
+    pub(crate) fn check_new(&self) -> Result<()> {
+        if !self.append && !self.overwrite && terrio::vsi::file_output_exists(&self.output)? {
+            return Err(Error::InvalidArgument("output exists; use --append or --overwrite explicitly".into()));
+        }
+        Ok(())
+    }
+
     /// How to treat an existing output.
     pub(crate) fn mode(&self) -> WriteMode {
         if self.append {
@@ -843,12 +851,7 @@ pub struct LayerAlgebraArgs {
     method_prefix: Option<String>,
 }
 pub fn layer_algebra(a: LayerAlgebraArgs) -> Result<()> {
-    if !a.output.append
-        && !a.output.overwrite
-        && (std::fs::symlink_metadata(&a.output.output).is_ok() || terrio::vsi::stat(&a.output.output)?.is_some())
-    {
-        return Err(Error::InvalidArgument("output exists; use --append or --overwrite explicitly".into()));
-    }
+    a.output.check_new()?;
     let right = super::quiet(|| {
         terrio::open_vector(&a.method, &terrio::VectorOpenOptions { layers: a.method_layer.into_iter().collect(), ..Default::default() })
     })?;

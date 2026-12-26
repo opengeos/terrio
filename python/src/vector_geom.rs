@@ -4,7 +4,7 @@
 
 use crate::ops::input_layers;
 use crate::vector::{PyLayer, PyVectorDataset};
-use crate::{Detach, PyResultExt, invalid};
+use crate::{Detach, PyResultExt, invalid, with_warnings};
 use pyo3::prelude::*;
 use terrio::Layer;
 use terrio::ops::vector_geom::{
@@ -16,6 +16,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(simplify, m)?)?;
     m.add_function(wrap_pyfunction!(clip_vector, m)?)?;
     m.add_function(wrap_pyfunction!(layer_algebra, m)?)?;
+    m.add_function(wrap_pyfunction!(spatial_join, m)?)?;
 
     m.add_function(wrap_pyfunction!(check_coverage, m)?)?;
     m.add_function(wrap_pyfunction!(simplify_coverage, m)?)?;
@@ -32,14 +33,19 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 /// The single layer an operation works on: `src`'s only layer, or the one named `layer`.
 pub(crate) fn one_layer(py: Python<'_>, src: &Bound<'_, PyAny>, layer: Option<String>) -> PyResult<Layer> {
+    layer_of(py, src, layer, "layer")
+}
+
+/// [`one_layer`], chosen by the argument `option`.
+fn layer_of(py: Python<'_>, src: &Bound<'_, PyAny>, layer: Option<String>, option: &str) -> PyResult<Layer> {
     let mut layers = input_layers(py, src, layer.clone().map(|l| vec![l]))?;
+    if let (0, Some(l)) = (layers.len(), layer) {
+        return Err(invalid(format!("no layer named '{l}'")));
+    }
     match layers.len() {
         1 => Ok(layers.remove(0)),
-        0 => Err(invalid(match layer {
-            Some(l) => format!("no layer named '{l}'"),
-            None => "no input layer".to_string(),
-        })),
-        n => Err(invalid(format!("the input has {n} layers: choose one with layer="))),
+        0 => Err(invalid("no input layer")),
+        n => Err(invalid(format!("the input has {n} layers: choose one with {option}="))),
     }
 }
 
@@ -499,6 +505,65 @@ fn layer_algebra(
     let options = terrio::ops::layer_algebra::LayerAlgebraOptions { keep_lower_dimension_geometries, input_prefix, method_prefix };
     let inner = py.detach_result(|| terrio::ops::layer_algebra::layer_algebra(&a, &b, op, &options)).py()?;
     Ok(PyLayer::from(inner))
+}
+
+/// Joins the fields of a layer to the features of another by their location, as GeoPandas' `sjoin`.
+///
+/// Args:
+///     left: Vector data: a path, a `Layer`, a GeoDataFrame, GeoJSON... Its geometries are kept.
+///     right: The vector data whose fields are joined, in the CRS of `left`. A field whose name
+///         `left` has already is named `<name>_right`.
+///     dst: Write the result to this new file and return `None`: a file is then read and written a
+///         part at a time when the formats allow it.
+///     predicate: What a feature of `left` must be to one of `right`: `"intersects"`, `"within"` or
+///         `"contains"`.
+///     how: The features written: `"inner"` (those with a match, once for each) or `"left"` (all,
+///         the fields joined null in those without a match).
+///     layer: The layer of `left` to use, when it has several.
+///     right_layer: The layer of `right` to use, when it has several.
+///
+/// Returns:
+///     Layer | None: The joined layer, in the order of `left`, or `None` with `dst`.
+#[pyfunction]
+#[pyo3(signature=(left, right, dst=None, *, predicate="intersects", how="inner", layer=None, right_layer=None))]
+#[allow(clippy::too_many_arguments)]
+fn spatial_join(
+    py: Python<'_>,
+    left: &Bound<'_, PyAny>,
+    right: &Bound<'_, PyAny>,
+    dst: Option<&str>,
+    predicate: &str,
+    how: &str,
+    layer: Option<String>,
+    right_layer: Option<String>,
+) -> PyResult<Option<PyLayer>> {
+    use terrio::ops::spatial_join::SpatialJoin;
+    use terrio::ops::vector_filter::{VectorTranslateOptions, translate_owned};
+    let (predicate, how) = (predicate.parse().py()?, how.parse().py()?);
+    crate::vector_dataset::require_new_output(py, dst)?;
+    let right = layer_of(py, right, right_layer, "right_layer")?;
+    let join = py.detach_result(|| Ok(SpatialJoin::new(&right, predicate, how))).py()?;
+    let translate = VectorTranslateOptions { join: Some(join), ..Default::default() };
+    if let (Some(dst), Some(path)) = (dst, crate::vector::vector_path(left)?) {
+        let options = terrio::stream::ConvertOptions {
+            open: terrio::VectorOpenOptions {
+                layers: layer.iter().cloned().collect(),
+                spatial_filter: translate.read_filter(&path),
+                ..Default::default()
+            },
+            translate: translate.clone(),
+            ..Default::default()
+        };
+        if terrio::stream::can_convert_stream(&path, dst, &options) {
+            with_warnings(py, || terrio::stream::convert(&path, dst, &options))?;
+            return Ok(None);
+        }
+    }
+    let left = one_layer(py, left, layer)?;
+    let joined = py.detach_result(|| Ok(translate_owned(vec![left], &translate)?.remove(0))).py()?;
+    let Some(dst) = dst else { return Ok(Some(PyLayer::from(joined))) };
+    with_warnings(py, || terrio::write_vector(&[joined], dst, &Default::default()))?;
+    Ok(None)
 }
 
 /// Snap and node polygon coverage boundaries, assigning overlaps and filling enclosed narrow gaps.
