@@ -80,8 +80,15 @@ fn range_source_stops_decoding_batches_at_its_limit() {
         let calls = Arc::new(AtomicUsize::new(0));
         let rows = sample(10).features.into_iter().map(|feature| vec![feature]).collect();
         let inner = CountedSource { batches: rows, calls: calls.clone() };
-        let mut source =
-            RangedSource { inner: Box::new(inner), initial_skip: skip, initial_remaining: Some(limit), skip, remaining: Some(limit) };
+        let mut source = RangedSource {
+            inner: Box::new(inner),
+            initial_skip: skip,
+            initial_remaining: Some(limit),
+            skip,
+            remaining: Some(limit),
+            #[cfg(feature = "parquet")]
+            stored: None,
+        };
         let mut actual = Vec::new();
         while let Some(batch) = source.next_batch().unwrap() {
             actual.extend(batch);

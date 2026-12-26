@@ -4,11 +4,17 @@
 
 use crate::vector::value_to_py;
 use crate::{Detach, PyResultExt};
+use numpy::PyArray1;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 use serde::de::DeserializeOwned;
+use terrio::arrow::arrow_array::cast::AsArray;
+use terrio::arrow::arrow_array::types::{ArrowPrimitiveType, Float32Type, Float64Type};
+use terrio::arrow::arrow_array::{Array, PrimitiveArray};
+use terrio::arrow::arrow_schema::DataType;
 use terrio::formats::VectorDriver;
 use terrio::ops::vector_schema::{OgrFieldSubType, OgrFieldType, OgrType, list_values};
+use terrio::stream::RealLists;
 use terrio::vector::FieldType;
 use terrio::{Feature, FieldValue, Geometry, VectorDataset, VectorOpenOptions};
 
@@ -84,15 +90,15 @@ fn pyogrio_read<'py>(
     let ((ds, declared), encodings) = terrio::vector::with_declared_encodings(|| {
         terrio::vector::with_declared_geometry_types(|| {
             crate::with_warnings(py, || {
-                if by_name == Some(VectorDriver::Parquet) && (columns.is_some() || skip_geometry) {
+                if by_name == Some(VectorDriver::Parquet) {
                     open_parquet_fields(path, &options, columns.as_deref(), r#where.as_deref(), skip_geometry)
                 } else {
-                    terrio::open_vector(path, &options)
+                    Ok((terrio::open_vector(path, &options)?, None))
                 }
             })
         })
     });
-    let mut ds = ds?;
+    let (mut ds, lists) = ds?;
     ds.resolve_styles();
     // One layer read by a GeoJSON driver: the type it declares; else the reader infers one.
     let geometry_type = match (ds.driver, declared.as_slice()) {
@@ -155,12 +161,24 @@ fn pyogrio_read<'py>(
     }
     let mut fields: Vec<(&str, &str, usize, usize)> = Vec::new();
     let values_of = PyList::empty(py);
+    let arrays = match &lists {
+        Some(lists) => py.detach_result(|| lists.arrays(&layer.features)).py()?,
+        None => Vec::new(),
+    };
     for (i, f) in layer.schema.fields().iter().enumerate() {
         if columns.as_ref().is_some_and(|c| !c.contains(&f.name)) {
             continue;
         }
         let list = if f.field_type == FieldType::Json { list_name(ds.ogr_type(&layer, i)) } else { None };
         fields.push((&f.name, list.unwrap_or(f.field_type.as_str()), f.width, f.precision));
+        if let Some(at) = lists.as_ref().and_then(|l| l.fields().iter().position(|&field| field == i)) {
+            let values = PyList::empty(py);
+            for run in &arrays {
+                append_lists(&values, run[at].as_ref())?;
+            }
+            values_of.append(values)?;
+            continue;
+        }
         if let Some(list) = list {
             values_of.append(list_column(py, &layer.features, i, list)?)?;
             continue;
@@ -195,40 +213,40 @@ fn pyogrio_read<'py>(
 
 /// The GeoParquet layer at `path` with the fields `names` (all without it) and those the filter
 /// `where` tests, and without its geometries with `skip_geometry`: the other columns are neither
-/// read (nor fetched, from a URL) nor decoded.
+/// read (nor fetched, from a URL) nor decoded. Its lists of reals are beside it, as Arrow arrays.
 fn open_parquet_fields(
     path: &str,
     options: &VectorOpenOptions,
     names: Option<&[String]>,
     r#where: Option<&str>,
     skip_geometry: bool,
-) -> terrio::Result<VectorDataset> {
+) -> terrio::Result<(VectorDataset, Option<RealLists>)> {
     match open_parquet_fields_native(path, options, names, r#where, skip_geometry) {
         Ok(Some(ds)) => Ok(ds),
-        Ok(None) => terrio::open_vector(path, options),
+        Ok(None) => Ok((terrio::open_vector(path, options)?, None)),
         // A file the native reader refuses goes through `open_vector`, which may hand it to GDAL.
         #[cfg(feature = "gdal")]
-        Err(_) => terrio::open_vector(path, options),
+        Err(_) => Ok((terrio::open_vector(path, options)?, None)),
         #[cfg(not(feature = "gdal"))]
         Err(e) => Err(e),
     }
 }
 
+/// `None` when [`terrio::open_vector`] is to read the file: it does not have one layer.
 fn open_parquet_fields_native(
     path: &str,
     options: &VectorOpenOptions,
     names: Option<&[String]>,
     r#where: Option<&str>,
     skip_geometry: bool,
-) -> terrio::Result<Option<VectorDataset>> {
+) -> terrio::Result<Option<(VectorDataset, Option<RealLists>)>> {
     const BATCH: usize = 65536;
-    let Some(mut reader) = terrio::stream::open_layers(path, options, BATCH)?.into_iter().next() else {
-        return Ok(None);
-    };
+    let mut readers = terrio::stream::open_layers(path, options, BATCH)?;
+    let (Some(mut reader), true) = (readers.pop(), readers.is_empty()) else { return Ok(None) };
+    // A filter that does not parse is refused by the caller, which names the layer.
+    let filter = r#where.and_then(|text| terrio::ops::sql::Expression::parse(text).ok());
+    let tested: Vec<String> = filter.iter().flat_map(|f| f.fields()).map(|f| f.to_string()).collect();
     if let Some(names) = names {
-        // A filter that does not parse is refused by the caller, which names the layer.
-        let filter = r#where.and_then(|text| terrio::ops::sql::Expression::parse(text).ok());
-        let tested = filter.as_ref().map(|f| f.fields()).unwrap_or_default();
         let fields = reader.layer().schema.fields().iter().map(|f| f.name.clone());
         let read: Vec<String> = fields.filter(|n| names.contains(n) || tested.iter().any(|t| t.eq_ignore_ascii_case(n))).collect();
         reader = reader.select_fields(&read, BATCH)?;
@@ -236,10 +254,44 @@ fn open_parquet_fields_native(
     if skip_geometry {
         reader.skip_geometry()?;
     }
+    let real_lists = reader.take_real_lists(&tested);
     let lists = reader.list_types().clone();
     let layer = reader.read_all()?;
     let list_types = [(layer.name.clone(), lists)].into();
-    Ok(Some(VectorDataset { list_types, ..VectorDataset::new(vec![layer], VectorDriver::Parquet) }))
+    let ds = VectorDataset { list_types, ..VectorDataset::new(vec![layer], VectorDriver::Parquet) };
+    Ok(Some((ds, real_lists)))
+}
+
+/// Appends the lists of an array [`RealLists::arrays`] gives to `out`, each as a NumPy array.
+fn append_lists(out: &Bound<'_, PyList>, lists: &dyn Array) -> PyResult<()> {
+    for row in 0..lists.len() {
+        if lists.is_null(row) {
+            out.append(out.py().None())?;
+            continue;
+        }
+        let items = match lists.data_type() {
+            DataType::LargeList(_) => lists.as_list::<i64>().value(row),
+            DataType::FixedSizeList(..) => lists.as_fixed_size_list().value(row),
+            _ => lists.as_list::<i32>().value(row),
+        };
+        match items.data_type() {
+            DataType::Float32 => out.append(reals::<Float32Type>(out.py(), items.as_primitive(), f32::NAN))?,
+            _ => out.append(reals::<Float64Type>(out.py(), items.as_primitive(), f64::NAN))?,
+        }
+    }
+    Ok(())
+}
+
+/// The items of a list, `missing` for the null ones.
+fn reals<'py, T: ArrowPrimitiveType<Native: numpy::Element>>(
+    py: Python<'py>,
+    items: &PrimitiveArray<T>,
+    missing: T::Native,
+) -> Bound<'py, PyArray1<T::Native>> {
+    match items.null_count() {
+        0 => PyArray1::from_slice(py, items.values()),
+        _ => PyArray1::from_iter(py, items.iter().map(|v| v.unwrap_or(missing))),
+    }
 }
 
 /// How `pyogrio_read` names the type of a field that holds lists; `None` for other fields.
@@ -276,7 +328,7 @@ fn arrays<'py, T: DeserializeOwned, U: numpy::Element + Send>(
     item: impl Fn(T) -> U + Send + Sync,
 ) -> PyResult<Bound<'py, PyList>> {
     let values = py.detach_result(|| list_values(features, i, item)).py()?;
-    PyList::new(py, values.into_iter().map(|v| v.map(|v| numpy::PyArray1::from_vec(py, v))))
+    PyList::new(py, values.into_iter().map(|v| v.map(|v| PyArray1::from_vec(py, v))))
 }
 
 /// `(min_x, min_y, max_x, max_y)`.

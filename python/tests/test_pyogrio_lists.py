@@ -97,9 +97,14 @@ def test_missing_reals_are_nan(tmp_path):
 
     path = tmp_path / "missing.parquet"
     gpd.GeoDataFrame(geometry=gpd.GeoSeries.from_xy([0], [0], crs=4326)).to_parquet(path)
-    column = pa.array([[None, 2.5]], pa.list_(pa.float32()))
-    parquet.write_table(parquet.read_table(path).append_column("v", column), path)
-    _same(tpg.read_dataframe(path)["v"], [[NAN, 2.5]], "float32")
+    reals = pa.list_(pa.float32())
+    table = parquet.read_table(path).append_column("v", pa.array([[None, 2.5]], reals))
+    struct = pa.array([{"w": [None, 3.5], "none": None}], pa.struct({"w": reals, "none": reals}))
+    parquet.write_table(table.append_column("s", struct), path)
+    frame = tpg.read_dataframe(path)
+    _same(frame["v"], [[NAN, 2.5]], "float32")
+    _same(frame["s.w"], [[NAN, 3.5]], "float32")
+    _same(frame["s.none"], [None], "float32")
 
 
 def test_an_embedding_column_becomes_one_matrix(tmp_path):
@@ -116,6 +121,63 @@ def test_an_embedding_column_becomes_one_matrix(tmp_path):
     matrix = np.stack(tpg.read_dataframe(path)["embedding"])
     assert matrix.dtype == np.float32
     np.testing.assert_array_equal(matrix, embeddings)
+
+
+FILTERS = {
+    "all": ({}, range(100)),
+    "range": ({"skip_features": 25, "max_features": 40}, range(25, 65)),
+    "where": ({"where": "n >= 28 AND n < 95"}, range(28, 95)),
+    "where on a list": ({"where": "single IS NULL"}, range(5, 100, 9)),
+    "where on a list with values": (
+        {"where": "single IS NOT NULL AND price IS NOT NULL AND n < 9"},
+        [0, 1, 2, 3, 4, 6, 7, 8],
+    ),
+    "where and range": ({"where": "n > 50", "skip_features": 5, "max_features": 9}, range(56, 65)),
+    "nothing": ({"where": "n < 0"}, []),
+    "bbox": ({"bbox": (28.5, -1, 71.5, 1)}, range(29, 72)),
+    "columns": ({"columns": ["large", "n"], "where": "n > 90"}, range(91, 100)),
+    "no geometry": ({"read_geometry": False}, range(100)),
+}
+
+
+@pytest.mark.parametrize("name", FILTERS)
+def test_the_lists_of_the_features_kept_are_read(tmp_path, name):
+    """With every way to leave features out, over several row groups: each feature has its lists."""
+    pa = pytest.importorskip("pyarrow")
+    from pyarrow import parquet
+
+    def lists(item):
+        return [None if i % 9 == 5 else [item(i)] * (i % 4) + [None] for i in range(100)]
+
+    reals = lists(lambda i: i / 3)
+    pairs = [None if i % 9 == 5 else [i / 3, float("-inf")] for i in range(100)]
+    whole = [[i, -i] for i in range(100)]
+    values = {
+        "single": (reals, pa.list_(pa.float32()), "float32"),
+        "large": (reals, pa.large_list(pa.float64()), "float64"),
+        "pairs": (pairs, pa.list_(pa.float32(), 2), "float32"),
+        "price": (whole, pa.list_(pa.decimal128(9, 2)), "float64"),
+        "whole": (whole, pa.list_(pa.int32()), "int32"),
+    }
+    path = tmp_path / "lists.parquet"
+    points = gpd.GeoSeries.from_xy(range(100), [0] * 100, crs=4326)
+    gpd.GeoDataFrame({"n": range(100)}, geometry=points).to_parquet(path, write_covering_bbox=True)
+    table = parquet.read_table(path)
+    for column, (rows, kind, _) in values.items():
+        table = table.append_column(column, pa.array(rows, kind))
+    parquet.write_table(table, path, row_group_size=30)
+
+    kwargs, kept = FILTERS[name]
+    fields = _fields(path, **kwargs)
+    asked = kwargs.get("columns", ["n", *values])
+    assert sorted(fields) == sorted(asked)
+    assert fields["n"][3].tolist() == list(kept)
+    for column in set(asked) - {"n"}:
+        rows, _, dtype = values[column]
+        # A missing real is a NaN.
+        rows = [rows[i] and [NAN if v is None else v for v in rows[i]] for i in kept]
+        assert fields[column][2] == f"list({dtype})"
+        _same(fields[column][3], rows, dtype)
 
 
 PROPERTIES = {

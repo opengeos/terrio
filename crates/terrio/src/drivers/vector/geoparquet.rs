@@ -882,6 +882,15 @@ impl ParquetStream {
         Ok(true)
     }
 
+    /// The column of the file, or member of a struct, that holds the layer's field `field`.
+    pub(crate) fn column(&self, field: usize) -> Option<&Field> {
+        let (root, members) = self.columns.get(field)?.path.split_first()?;
+        members.iter().try_fold(self.file_schema.fields().get(*root)?.as_ref(), |field, &member| match field.data_type() {
+            DataType::Struct(members) => members.get(member).map(AsRef::as_ref),
+            _ => None,
+        })
+    }
+
     /// Keeps the columns of the fields `written` (indices into the layer's fields, with the names
     /// they are written under) as the file stores them, for a GeoParquet writer with `options` to
     /// write them so. With `whole_structs`, for a layer whose fields are all written, a struct is one
@@ -950,11 +959,7 @@ impl ParquetStream {
                 continue;
             }
             for spec in fields {
-                let mut field = root;
-                for &member in &path(spec)[1..] {
-                    let DataType::Struct(members) = field.data_type() else { return None };
-                    field = members.get(member)?.as_ref();
-                }
+                let field = self.column(spec.0)?;
                 stored.push((path(spec).clone(), field.clone().with_name(&spec.1).with_nullable(true)));
             }
         }
