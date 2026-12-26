@@ -1963,7 +1963,7 @@ impl Default for LayerAlgebraArgs {
 }
 /// The layer of a source named `name`, or its only one (`several` is the error for any other number).
 #[cfg(feature = "vector-ops")]
-pub(crate) fn one_layer(value: &JsValue, name: Option<String>, several: &str) -> Result<Layer, JsError> {
+fn one_layer(value: &JsValue, name: Option<String>, several: &str) -> Result<Layer, JsError> {
     let mut layers = input_layers(value)?;
     if let Some(name) = name {
         return layers.into_iter().find(|l| l.name == name).ok_or_else(|| invalid(format!("layer {name:?} not found")));

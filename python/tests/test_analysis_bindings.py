@@ -287,3 +287,31 @@ def test_sample_points_across_bands_and_options():
         terrio.sample(pts, raster, prefixes=["a", "b"])
     with pytest.raises(ValueError):
         terrio.sample(pts, raster, prefixes=[" "])
+    with pytest.raises(ValueError):
+        terrio.sample(pts, raster, decimal_places=-1)
+    with pytest.raises(ValueError):
+        terrio.sample(pts, raster, decimal_places=16)
+    with pytest.raises(ValueError):
+        terrio.sample(pts, raster, bands=[0])
+    with pytest.raises(ValueError):
+        terrio.sample(pts, raster, bands=[-1])
+
+
+def test_list_types_preserved_across_new_vector_ops(tmp_path):
+    geojson_path = tmp_path / "lists.geojson"
+    geojson_path.write_text(
+        '{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"ints":[1,2]},'
+        '"geometry":{"type":"Polygon","coordinates":[[[0,0],[2,0],[2,2],[0,2],[0,0]]]}}]}'
+    )
+    src = terrio.open_vector(str(geojson_path)).layers[0]
+    assert src.list_types == {"ints": "IntegerList"}
+    assert terrio.centroid(src).list_types == {"ints": "IntegerList"}
+    assert terrio.vertices(src).list_types == {"ints": "IntegerList"}
+    assert terrio.clean(src).list_types == {"ints": "IntegerList"}
+    assert terrio.overlay(src, src).list_types == {
+        "a_ints": "IntegerList",
+        "b_ints": "IntegerList",
+    }
+    arr = np.array([[10.0, 20.0], [30.0, 40.0]], dtype=np.float32)
+    raster = terrio.Raster.from_array(arr, (0.0, 1.0, 0.0, 2.0, 0.0, -1.0), crs="EPSG:4326")
+    assert terrio.sample(terrio.centroid(src), raster).list_types == {"ints": "IntegerList"}

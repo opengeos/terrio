@@ -563,6 +563,18 @@ pub fn clean(src: &JsValue, options: JsValue) -> Result<Dataset, JsError> {
 }
 
 #[cfg(feature = "vector-ops")]
+fn overlay_layer(value: &JsValue, name: Option<String>) -> Result<terrio::Layer, JsError> {
+    let mut layers = match &name {
+        Some(name) => crate::ops::selected_input_layers(value, std::slice::from_ref(name))?,
+        None => input_layers(value)?,
+    };
+    if layers.len() != 1 {
+        return Err(crate::ops::invalid("overlay requires one layer per source; choose layer or overlayLayer"));
+    }
+    Ok(layers.remove(0))
+}
+
+#[cfg(feature = "vector-ops")]
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 struct OverlayOptions {
@@ -580,8 +592,8 @@ pub fn overlay(a: &JsValue, b: &JsValue, options: JsValue) -> Result<Dataset, Js
     {
         let args: OverlayOptions = parse_options(&options)?;
         let op: topology::OverlayOperation = args.operation.as_deref().unwrap_or("intersection").parse().map_err(js_err)?;
-        let left = crate::ops::one_layer(a, args.layer, "overlay requires one layer per source; choose layer or overlayLayer")?;
-        let right = crate::ops::one_layer(b, args.overlay_layer, "overlay requires one layer per source; choose layer or overlayLayer")?;
+        let left = overlay_layer(a, args.layer)?;
+        let right = overlay_layer(b, args.overlay_layer)?;
         let out = topology::overlay(&left, &right, op).map_err(js_err)?;
         Ok(Dataset::from_layers(vec![out], VectorDriver::GeoJSON))
     }

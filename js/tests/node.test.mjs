@@ -5903,6 +5903,11 @@ test("centroid, vertices, clean, overlay and sample work across JS bindings", ()
   const uni = terrio.overlay(a, b, { operation: "union" });
   assert.equal(uni.toGeoJSON().features.length, 3);
   uni.free();
+  // Filename-stem alias works when selecting overlay layers from file bytes.
+  const aBytes = { bytes: new TextEncoder().encode(JSON.stringify({ ...a, name: "roads" })), filename: "map.geojson" };
+  const byStem = terrio.overlay(aBytes, b, { layer: "map" });
+  assert.equal(byStem.toGeoJSON().features.length, 1);
+  byStem.free();
   assert.throws(() => terrio.overlay(a, b, { operation: "bogus" }), /unknown overlay operation/);
 
   const arr = new Float32Array([10.125, 20.5, 30.75, 40.0, 100.0, 200.0, 300.0, 400.0]);

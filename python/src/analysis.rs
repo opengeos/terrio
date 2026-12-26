@@ -123,9 +123,9 @@ fn vector_op(
     layer: Option<String>,
     apply: impl FnOnce(&terrio::Layer) -> terrio::Result<terrio::Layer> + Send,
 ) -> PyResult<PyLayer> {
-    let input = crate::vector_geom::one_layer(py, src, layer)?;
+    let (input, list_types) = crate::vector_geom::layer_with_list_types(py, src, layer, "layer")?;
     let inner = py.detach_result(|| apply(&input)).py()?;
-    Ok(PyLayer::from(inner))
+    Ok(PyLayer { inner, style_table: Default::default(), list_types })
 }
 
 /// Planar buffer in CRS units, preserving attributes and feature IDs.
@@ -566,10 +566,21 @@ fn overlay(
     overlay_layer: Option<String>,
 ) -> PyResult<PyLayer> {
     let op: topology::OverlayOperation = operation.parse().py()?;
-    let left = crate::vector_geom::one_layer(py, a, layer)?;
-    let right = crate::vector_geom::layer_of(py, b, overlay_layer, "overlay_layer")?;
+    let (left, left_lists) = crate::vector_geom::layer_with_list_types(py, a, layer, "layer")?;
+    let (right, right_lists) = crate::vector_geom::layer_with_list_types(py, b, overlay_layer, "overlay_layer")?;
     let inner = py.detach_result(|| topology::overlay(&left, &right, op)).py()?;
-    Ok(PyLayer::from(inner))
+    let mut merged_lists = BTreeMap::new();
+    for (src_field, dst_field) in left.schema.fields().iter().zip(inner.schema.fields()) {
+        if let Some(&t) = left_lists.get(&src_field.name) {
+            merged_lists.insert(dst_field.name.clone(), t);
+        }
+    }
+    for (src_field, dst_field) in right.schema.fields().iter().zip(inner.schema.fields().iter().skip(left.schema.len())) {
+        if let Some(&t) = right_lists.get(&src_field.name) {
+            merged_lists.insert(dst_field.name.clone(), t);
+        }
+    }
+    Ok(PyLayer { inner, style_table: Default::default(), list_types: std::sync::Arc::new(merged_lists) })
 }
 
 /// Sample one or more raster bands at vector points (nearest-neighbour).
@@ -583,16 +594,36 @@ fn sample(
     py: Python<'_>,
     points: &Bound<'_, PyAny>,
     rasters: &Bound<'_, PyAny>,
-    bands: Option<Vec<usize>>,
+    bands: Option<Vec<i64>>,
     prefixes: Option<Vec<String>>,
     dst_srs: Option<String>,
-    decimal_places: Option<u8>,
+    decimal_places: Option<i64>,
     layer: Option<String>,
 ) -> PyResult<PyLayer> {
     use terrio::ops::sample::{SampleInput, SampleOptions};
     if prefixes.as_ref().is_some_and(|p| p.iter().any(|p| p.trim().is_empty())) {
         return Err(pyo3::exceptions::PyValueError::new_err("raster field prefixes cannot be empty"));
     }
+    let decimal_places = decimal_places
+        .map(|d| {
+            u8::try_from(d)
+                .ok()
+                .filter(|&v| v <= 15)
+                .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("decimal_places must be between 0 and 15"))
+        })
+        .transpose()?;
+    let bands = match bands {
+        Some(raw) => raw
+            .into_iter()
+            .map(|b| {
+                usize::try_from(b)
+                    .ok()
+                    .filter(|&v| v >= 1)
+                    .ok_or_else(|| pyo3::exceptions::PyValueError::new_err(format!("band numbers start at 1, got {b}")))
+            })
+            .collect::<PyResult<Vec<usize>>>()?,
+        None => vec![1],
+    };
     let items = crate::ops::raster_items(rasters)?;
     if items.is_empty() {
         return Err(pyo3::exceptions::PyValueError::new_err("sampling needs at least one raster"));
@@ -602,10 +633,9 @@ fn sample(
         return Err(pyo3::exceptions::PyValueError::new_err("give one prefix per raster, or omit prefixes"));
     }
     let opened = items.iter().map(|item| input_raster(py, item)).collect::<PyResult<Vec<_>>>()?;
-    let bands = bands.unwrap_or_else(|| vec![1]);
     let options =
         SampleOptions { dst_srs: dst_srs.as_deref().map(terrio::crs::SpatialRef::parse_literal).transpose().py()?, decimal_places };
-    let points = crate::vector_geom::one_layer(py, points, layer)?;
+    let (points, list_types) = crate::vector_geom::layer_with_list_types(py, points, layer, "layer")?;
     let inner = crate::with_warnings(py, || {
         let mut inputs = Vec::with_capacity(opened.len() * bands.len());
         for (i, raster) in opened.iter().enumerate() {
@@ -615,5 +645,5 @@ fn sample(
         }
         terrio::ops::sample::sample_with_options(&points, &inputs, &options)
     })?;
-    Ok(PyLayer::from(inner))
+    Ok(PyLayer { inner, style_table: Default::default(), list_types })
 }

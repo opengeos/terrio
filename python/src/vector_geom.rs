@@ -38,15 +38,84 @@ pub(crate) fn one_layer(py: Python<'_>, src: &Bound<'_, PyAny>, layer: Option<St
 
 /// [`one_layer`], chosen by the argument `option`.
 pub(crate) fn layer_of(py: Python<'_>, src: &Bound<'_, PyAny>, layer: Option<String>, option: &str) -> PyResult<Layer> {
-    let mut layers = input_layers(py, src, layer.clone().map(|l| vec![l]))?;
-    if let (0, Some(l)) = (layers.len(), layer) {
-        return Err(invalid(format!("no layer named '{l}'")));
+    Ok(layer_with_list_types(py, src, layer, option)?.0)
+}
+
+/// [`layer_of`], retaining the selected layer's typed list-field metadata when `src` carries it
+/// (a `Layer`, `VectorDataset`, list of `Layer`s, or vector path).
+pub(crate) fn layer_with_list_types(
+    py: Python<'_>,
+    src: &Bound<'_, PyAny>,
+    layer: Option<String>,
+    option: &str,
+) -> PyResult<(Layer, crate::vector::ListTypes)> {
+    let pick = |mut items: Vec<(Layer, crate::vector::ListTypes)>| -> PyResult<(Layer, crate::vector::ListTypes)> {
+        if let (0, Some(l)) = (items.len(), &layer) {
+            return Err(invalid(format!("no layer named '{l}'")));
+        }
+        match items.len() {
+            1 => Ok(items.remove(0)),
+            0 => Err(invalid("no input layer")),
+            n => Err(invalid(format!("the input has {n} layers: choose one with {option}="))),
+        }
+    };
+    if let Some(path) = crate::vector::vector_path(src)? {
+        let options = terrio::VectorOpenOptions { layers: layer.clone().into_iter().collect(), ..Default::default() };
+        let mut ds = py.detach_result(|| terrio::open_vector(&path, &options)).py()?;
+        let mut lists = std::mem::take(&mut ds.list_types);
+        let items = ds
+            .into_resolved_layers()
+            .into_iter()
+            .map(|l| {
+                let lt = crate::vector::ListTypes::new(lists.remove(&l.name).unwrap_or_default());
+                (l, lt)
+            })
+            .collect();
+        return pick(items);
     }
-    match layers.len() {
-        1 => Ok(layers.remove(0)),
-        0 => Err(invalid("no input layer")),
-        n => Err(invalid(format!("the input has {n} layers: choose one with {option}="))),
-    }
+    let mut source_lists: Vec<Option<crate::vector::ListTypes>> = Vec::new();
+    let all = if let Ok(l) = src.cast::<PyLayer>() {
+        let b = l.borrow();
+        source_lists.push(Some(b.list_types.clone()));
+        vec![b.resolved().into_owned()]
+    } else if let Ok(ds) = src.cast::<PyVectorDataset>() {
+        let pairs = ds.borrow().layer_copies_with_list_types(py);
+        let mut out = Vec::with_capacity(pairs.len());
+        for (layer, lt) in pairs {
+            source_lists.push(Some(lt));
+            out.push(layer);
+        }
+        out
+    } else if src.cast::<pyo3::types::PyList>().is_ok() || src.cast::<pyo3::types::PyTuple>().is_ok() {
+        let items: Vec<Bound<'_, PyAny>> = src.extract()?;
+        if !items.is_empty() && items.iter().all(|i| i.cast::<PyLayer>().is_ok()) {
+            let mut out = Vec::with_capacity(items.len());
+            for item in &items {
+                let lb = item.cast::<PyLayer>()?.borrow();
+                source_lists.push(Some(lb.list_types.clone()));
+                out.push(lb.resolved().into_owned());
+            }
+            out
+        } else {
+            crate::vector::layers_from_object(src, None, None)?
+        }
+    } else {
+        crate::vector::layers_from_object(src, None, None)?
+    };
+    let mut list_by_name: std::collections::HashMap<String, crate::vector::ListTypes> =
+        all.iter().zip(source_lists.into_iter().flatten()).map(|(l, lt)| (l.name.clone(), lt)).collect();
+    let selected = match &layer {
+        Some(name) => terrio::ops::vector_filter::select_layers(all, std::slice::from_ref(name)).py()?,
+        None => all,
+    };
+    let items = selected
+        .into_iter()
+        .map(|l| {
+            let lt = list_by_name.remove(&l.name).unwrap_or_default();
+            (l, lt)
+        })
+        .collect();
+    pick(items)
 }
 
 fn run(py: Python<'_>, src: &Bound<'_, PyAny>, layer: Option<String>, op: GeometryOp) -> PyResult<PyLayer> {
