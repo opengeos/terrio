@@ -530,6 +530,9 @@ terrio.set_grid_search_paths(["/data/proj-grids"])  # grids are then read only f
 terrio.confine_grid_search_paths()  # preserve effective directories; refuse path-named grids
 terrio.register_grid("tiny.gtx", grid_bytes)  # encoded GeoTIFF, NTv2 or GTX bytes
 albers = terrio.list_crs("albers", authority="EPSG", kind="projected")  # registry CRSs, for a CRS picker
+meta = terrio.crs_info("EPSG:4326")  # epsg, authority, name, wkt, proj4, projjson, axes
+same = terrio.crs_equals("EPSG:4326", "OGC:CRS84", ignore_axis_order=True)
+proj4 = terrio.crs_to_proj4("EPSG:32610")  # also crs_to_proj4_gdal, crs_to_projjson, crs_to_wkt1_strict
 
 data = open("dem.tif", "rb").read()
 raster = terrio.open_bytes(data, "dem.tif")  # from bytes; to bytes with raster.to_bytes("x.tif")

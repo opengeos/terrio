@@ -84,7 +84,7 @@ fn raster_options(options: &ClipTemplateOptions) -> Result<(), JsError> {
     }
 }
 #[cfg(feature = "vector-ops")]
-fn template_region(like: &JsValue, options: &ClipTemplateOptions) -> Result<ClipRegion, JsError> {
+pub(crate) fn template_region(like: &JsValue, options: &ClipTemplateOptions) -> Result<ClipRegion, JsError> {
     if let Some(inner) = Dataset::lookup(like) {
         return match &*inner.borrow() {
             Inner::Raster(r) => {

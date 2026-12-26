@@ -121,7 +121,24 @@ def rasters(tmp: Path) -> terrio.Raster:
     albers = terrio.list_crs("albers", authority="EPSG", kind=["projected"])
     picked: str = f"{albers[0]['authority']}:{albers[0]['code']}"
     bounds = albers[0]["bounds"]
-    print(picked, albers[0]["name"], albers[0]["deprecated"], bounds[0] if bounds else None)
+    crs_meta: dict[str, Any] = terrio.crs_info("EPSG:4326")
+    same_crs: bool = terrio.crs_equals("EPSG:4326", "OGC:CRS84", ignore_axis_order=True)
+    proj4: str | None = terrio.crs_to_proj4("EPSG:32610")
+    proj4_gdal: str | None = terrio.crs_to_proj4_gdal("EPSG:32610")
+    projjson: str = terrio.crs_to_projjson("EPSG:4326")
+    wkt1: str | None = terrio.crs_to_wkt1_strict("EPSG:4326")
+    print(
+        picked,
+        albers[0]["name"],
+        albers[0]["deprecated"],
+        bounds[0] if bounds else None,
+        crs_meta["name"],
+        same_crs,
+        proj4,
+        proj4_gdal,
+        len(projjson),
+        wkt1,
+    )
     xs, ys = terrio.transform_points(
         [500000.0],
         [4100000.0],

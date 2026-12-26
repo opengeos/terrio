@@ -122,3 +122,27 @@ def test_crs_info_name_and_wkt_end_at_a_nul_in_the_crs_name() -> None:
     assert info["name"] == "Moll"
     assert "\0" not in info["wkt"]
     assert info["wkt"].startswith('PROJCRS["Moll",')
+
+
+def test_crs_helpers_are_exported_at_top_level() -> None:
+    import terrio
+
+    expected = [
+        "crs_info",
+        "crs_equals",
+        "crs_to_proj4",
+        "crs_to_proj4_gdal",
+        "crs_to_projjson",
+        "crs_to_wkt1_strict",
+    ]
+    for name in expected:
+        assert name in terrio.__all__
+        assert getattr(terrio, name) is getattr(_terrio, name)
+
+    assert terrio.crs_info("EPSG:4326")["epsg"] == 4326
+    assert terrio.crs_equals("EPSG:4326", "OGC:CRS84", ignore_axis_order=True) is True
+    assert terrio.crs_equals("EPSG:4326", "OGC:CRS84") is False
+    assert terrio.crs_to_proj4("EPSG:32632") is not None
+    assert terrio.crs_to_proj4_gdal("EPSG:32632") is not None
+    assert json.loads(terrio.crs_to_projjson("EPSG:4326"))["type"] == "GeographicCRS"
+    assert terrio.crs_to_wkt1_strict("EPSG:4326") is not None
