@@ -696,6 +696,20 @@ mod tests {
             }
             assert_eq!(at, skip + rows);
         }
+        // Read in chunks, a layer keeps the lists of the chunks not asked for yet only.
+        let mut reader = crate::stream::open_layers(&path, &Default::default(), 7).unwrap().remove(0);
+        let lists = reader.take_real_lists(&[]).unwrap();
+        assert!(reader.take_real_lists(&[]).is_none());
+        let (mut first, mut at) = (None, 0);
+        while let Some(chunk) = reader.read_chunk(14).unwrap() {
+            for run in lists.arrays(&chunk.features).unwrap() {
+                assert_eq!(&run[0], &embedding.slice(at, run[0].len()));
+                at += run[0].len();
+            }
+            first.get_or_insert(chunk);
+        }
+        assert_eq!(at, ROWS);
+        assert!(lists.arrays(&first.unwrap().features).is_err());
         // The lists are those of the fields selected before: no others can be selected after.
         let mut reader = crate::stream::open_layers(&path, &Default::default(), 7).unwrap().remove(0);
         reader = reader.select_fields(&["embedding".into(), "tags".into()], 7).unwrap();

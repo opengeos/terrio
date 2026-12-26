@@ -483,7 +483,7 @@ impl FeatureReader {
     }
 
     /// The driver that opened this stream, when known.
-    pub fn driver(&self) -> Option<VectorDriver> {
+    pub(crate) fn driver(&self) -> Option<VectorDriver> {
         self.driver
     }
 
@@ -768,11 +768,11 @@ impl FeatureReader {
     /// Called before reading, once the fields are selected. The fields `except` names are left as text.
     ///
     /// `None`, changing nothing, when there are no such fields, for another source, or after a feature
-    /// was read.
+    /// or the lists were taken.
     #[cfg(feature = "parquet")]
     #[cfg_attr(docsrs, doc(cfg(feature = "parquet")))]
     pub fn take_real_lists(&mut self, except: &[String]) -> Option<RealLists> {
-        if self.started || !self.buffer.is_empty() || self.done {
+        if self.started || self.batched || !self.buffer.is_empty() || self.done {
             return None;
         }
         let fields = self.layer.schema.fields();
@@ -3968,13 +3968,18 @@ impl RealLists {
 
     /// The lists of `features`, read by that reader and in its order, though some may have been left
     /// out. For each run of features read together, an array for each of [`Self::fields`], with a list
-    /// (`List`, `LargeList` or `FixedSizeList`) of `Float32` or `Float64` a feature.
+    /// (`List`, `LargeList` or `FixedSizeList`) of `Float32` or `Float64` a feature. The lists are handed
+    /// out once: a layer read in chunks does not keep those of the chunks before.
     ///
     /// # Errors
     ///
-    /// If a feature is not one of that reader.
+    /// If a feature is not one of that reader, or its lists were handed out.
     pub fn arrays(&self, features: &[Feature]) -> Result<Vec<Vec<arrow_array::ArrayRef>>> {
-        self.stored.split(features).into_iter().map(|run| self.stored.columns(run)).collect()
+        let arrays = self.stored.split(features).into_iter().map(|run| self.stored.columns(run)).collect::<Result<_>>()?;
+        if let Some(last) = features.last() {
+            self.stored.drop_before(last.fid + 1);
+        }
+        Ok(arrays)
     }
 }
 

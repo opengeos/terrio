@@ -256,11 +256,9 @@ fn open_parquet_fields_native(
     }
     let real_lists = reader.take_real_lists(&tested);
     let lists = reader.list_types().clone();
-    // Read whole, by another driver, when the file is not what its name says.
-    let driver = reader.driver().unwrap_or(VectorDriver::Parquet);
     let layer = reader.read_all()?;
     let list_types = [(layer.name.clone(), lists)].into();
-    let ds = VectorDataset { list_types, ..VectorDataset::new(vec![layer], driver) };
+    let ds = VectorDataset { list_types, ..VectorDataset::new(vec![layer], VectorDriver::Parquet) };
     Ok(Some((ds, real_lists)))
 }
 
