@@ -169,7 +169,7 @@ test("terrio-js/zarr reads an Icechunk repository", async () => {
       assert.ok(server.stats.requests - opened <= 2, `${store}: ${opened - before} and ${server.stats.requests - opened} requests`);
       await assert.rejects(zarr.openZarr(server.url + store, { array: "absent" }));
     }
-    for (const revision of ["branch=old", "tag=v1", "snapshot=1CECHNKREP0F1RSTCMT0", "token=a&tag=v1"]) {
+    for (const revision of ["branch=old", "tag=v1", "snapshot=1CECHNKREP0F1RSTCMT0", "token=a&tag=v1", "%74ag=v1", "token=a&%62ranch=old"]) {
       await assert.rejects(zarr.openZarr(`${server.url}v2.icechunk?${revision}`, { array: "dem" }), /last commit of its branch 'main'/);
     }
     await assert.rejects(zarr.openZarr(server.url + "none.icechunk", { array: "dem" }), /no Zarr metadata/);

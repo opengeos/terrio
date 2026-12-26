@@ -6887,6 +6887,16 @@ mod tests {
             let error = open("absent", name, "dem").2.err().unwrap().to_string();
             assert_eq!(error, format!("Zarr: no Zarr metadata at {name}/dem"));
         }
+        // Virtual chunks outside the repository are refused without opening an external client.
+        let (objects, store, web) = open("virtual", "virtual.icechunk", "web");
+        let mut web = web.unwrap();
+        let all = crate::Window::full(web.header().raster.cols, web.header().raster.rows);
+        let err = fetching(&objects, &store, || web.read(all, &[])).unwrap_err().to_string();
+        assert!(
+            err.contains("outside the repository")
+                && (err.contains("caller-fetched stores do not read") || err.contains("this build does not read")),
+            "{err}"
+        );
     }
 
     /// Positions after the name of an array fix its first dimensions other than x and y, and the others

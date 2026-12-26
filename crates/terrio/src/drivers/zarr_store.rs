@@ -321,7 +321,7 @@ impl Store {
 
     /// Whether the caller fetches the objects (terrio-js): a read missing some fails, and runs
     /// again once they are fetched (see [`crate::sparse::SparseObjects`]).
-    fn is_sparse(&self) -> bool {
+    pub(super) fn is_sparse(&self) -> bool {
         matches!(self.backend, Backend::Sparse(_))
     }
 
