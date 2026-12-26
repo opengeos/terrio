@@ -83,11 +83,15 @@ fn dataset(py: Python<'_>, layers: Vec<terrio::Layer>, driver: Option<VectorDriv
 ///     src_crs: The CRS of the sources, overriding what they declare.
 ///     dst_crs: Reproject every source to this CRS (otherwise to the first layer's).
 ///     format: The output format's short name, for `dst`.
+///     load: Return the concatenated layers. With `False`, `dst` is needed and `None` is returned:
+///         when the output is one layer, the sources are local files (other than OSM) and the
+///         formats allow it, features are read and written a part at a time; otherwise the
+///         sources are read whole, as `terrio concat` does.
 ///
 /// Returns:
-///     VectorDataset: The concatenated layers, in name order.
+///     VectorDataset | None: The concatenated layers, in name order, or `None` with `load=False`.
 #[pyfunction]
-#[pyo3(signature = (srcs, dst=None, *, layers=None, mode="merge-per-layer-name", output_layer=None, source_layer_field_name=None, source_layer_field_content=None, field_strategy="union", src_crs=None, dst_crs=None, format=None))]
+#[pyo3(signature = (srcs, dst=None, *, layers=None, mode="merge-per-layer-name", output_layer=None, source_layer_field_name=None, source_layer_field_content=None, field_strategy="union", src_crs=None, dst_crs=None, format=None, load=true))]
 #[allow(clippy::too_many_arguments)]
 fn concat(
     py: Python<'_>,
@@ -102,18 +106,9 @@ fn concat(
     src_crs: Option<&str>,
     dst_crs: Option<&str>,
     format: Option<&str>,
-) -> PyResult<PyVectorDataset> {
+    load: bool,
+) -> PyResult<Option<PyVectorDataset>> {
     require_new_output(py, dst)?;
-    let mut sources = Vec::with_capacity(srcs.len());
-    let paths: Option<Vec<String>> = srcs.iter().map(path_of).collect();
-    for (i, s) in srcs.iter().enumerate() {
-        let name = path_of(s).unwrap_or_else(|| format!("dataset{i}"));
-        let (mut ls, _) = source(py, s, None)?;
-        if let Some(names) = &layers {
-            ls.retain(|l| names.contains(&l.name));
-        }
-        sources.push(ConcatSource { name, layers: ls });
-    }
     let o = ConcatOptions {
         mode: ConcatMode::parse(mode).py()?,
         output_layer,
@@ -124,6 +119,27 @@ fn concat(
         dst_crs: srs(dst_crs)?,
         ..Default::default()
     };
+    if !load {
+        let Some(path) = dst else { return Err(invalid("load=False needs dst, the path to write to")) };
+        let files: Option<Vec<String>> = srcs.iter().map(crate::vector::vector_path).collect::<PyResult<_>>()?;
+        // No name of a layer means every layer there.
+        if let Some(files) = files.filter(|_| layers.as_ref().is_none_or(|l| !l.is_empty())) {
+            let options = terrio::VectorWriteOptions { driver: driver(format)?, ..Default::default() };
+            let layers = layers.unwrap_or_default();
+            with_warnings(py, || terrio::ops::concat::concat_to_file(&files, &layers, path, &o, &options))?;
+            return Ok(None);
+        }
+    }
+    let mut sources = Vec::with_capacity(srcs.len());
+    let paths: Option<Vec<String>> = srcs.iter().map(path_of).collect();
+    for (i, s) in srcs.iter().enumerate() {
+        let name = path_of(s).unwrap_or_else(|| format!("dataset{i}"));
+        let (mut ls, _) = source(py, s, None)?;
+        if let Some(names) = &layers {
+            ls.retain(|l| names.contains(&l.name));
+        }
+        sources.push(ConcatSource { name, layers: ls });
+    }
     let out = with_warnings(py, || terrio::ops::concat::concat(&sources, &o))?;
     if let Some(path) = dst {
         let options = terrio::VectorWriteOptions { driver: driver(format)?, ..Default::default() };
@@ -147,7 +163,7 @@ fn concat(
         })
         .py()?;
     }
-    dataset(py, out, None)
+    load.then(|| dataset(py, out, None)).transpose()
 }
 
 /// Partitions a vector dataset into files by field values, like `terrio partition`

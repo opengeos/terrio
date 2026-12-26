@@ -387,8 +387,12 @@ terrio.create_vector("sites.gpkg", output_layer="sites", geometry_type="POINT", 
 
 These are `terrio concat`, `partition`, `set-field-type`, `make-point`, `export-schema` and
 `create` (GDAL's `gdal vector` commands of the same names); sources are paths or vector data in
-memory (`VectorDataset`, `Layer`, lists of layers, GeoJSON). Conversion warnings are issued as
-`UserWarning`s. See [Vector datasets](cli.md#vector-datasets) for the options, GDAL's rules
+memory (`VectorDataset`, `Layer`, lists of layers, GeoJSON). `concat` returns the layers it joins,
+so it holds them in memory; to join large files, `terrio.concat(files, "all.parquet", mode="single",
+load=False)` returns `None` and writes them a part at a time, as the command does when the output is
+one layer, every source is a local non-OSM file (not `/vsi*` or in-memory data), and the formats
+can be read and written as a stream (otherwise the sources are read whole). Conversion
+warnings are issued as `UserWarning`s. See [Vector datasets](cli.md#vector-datasets) for the options, GDAL's rules
 and the differences. Filesystem `partition` is unavailable in Pyodide;
 the remaining imported APIs remain available.
 
