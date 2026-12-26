@@ -298,7 +298,14 @@ fn expand_folders(inputs: &[String]) -> Result<Vec<String>> {
 /// Local tiles are canonicalized through the filesystem so symbolic links are resolved before any
 /// `..` components, and the same resolved path is used for both reading and `href`.
 fn resolve_tile(tile: &str, folder: &Path, shown: &str) -> Result<(String, String, String)> {
-    if tile.starts_with("ept://") {
+    if let Some(dataset) = tile.strip_prefix("ept://") {
+        // A local dataset is linked by its `ept.json`, relative to the VPC as other local tiles are:
+        // as given, a relative path would be read against the working directory.
+        if let Location::Local(path) = Location::parse(dataset) {
+            let path = if dataset.ends_with("ept.json") { path } else { path.join("ept.json") };
+            let resolved = std::fs::canonicalize(&path).map_err(|e| Error::InvalidData(format!("{shown}: {e}")))?;
+            return Ok((resolved.to_string_lossy().into_owned(), relative(&resolved, folder), tile.to_string()));
+        }
         return Ok((tile.to_string(), tile.to_string(), tile.to_string()));
     }
     match Location::parse(tile) {

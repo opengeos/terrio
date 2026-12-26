@@ -34,7 +34,8 @@ pub struct PyPointCloud {
 ///
 /// Remote COPC files and EPT datasets are read in place: `read` fetches only the octree nodes
 /// that intersect the bounds asked for, down to the level asked for. The tiles of a virtual point
-/// cloud (`.vpc`) are opened only as their points are read, and only those that meet the bounds.
+/// cloud (`.vpc`) are opened only as their points are read, and only those that meet the bounds;
+/// `template` opens the first tile, for its dimensions, when none has been opened.
 #[pyclass(module = "terrio", name = "PointCloudFile")]
 pub struct PyPointCloudFile {
     inner: PointCloudReader,
@@ -119,7 +120,7 @@ fn read_options(
 ///         member. Remote COPC files and EPT datasets are read in place; other remote files are
 ///         downloaded. Or a virtual point cloud (`.vpc`, not in an archive), whose tiles are read
 ///         as one point cloud: they must share a CRS and dimensions. Its `dimensions` are those
-///         the VPC lists until points are read, then the first opened tile's.
+///         the VPC lists until a tile is opened (by a read or `template()`), then that tile's.
 ///
 /// Returns:
 ///     PointCloudFile: The open file.
@@ -1951,7 +1952,8 @@ pub(crate) fn merge_points(py: Python<'_>, clouds: Vec<PyRef<'_, PyPointCloud>>)
 /// Args:
 ///     inputs: The tiles: LAS, LAZ or COPC files, EPT datasets (paths or URLs), or local folders,
 ///         which stand for the LAS and LAZ files in them (not those of their subfolders). They
-///         must share a CRS.
+///         must share a CRS, and dimensions too to be read as one point cloud (which is not
+///         checked here).
 ///     dst: The local `.vpc` file to write.
 ///
 /// Returns:

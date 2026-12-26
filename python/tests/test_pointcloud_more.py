@@ -349,6 +349,17 @@ def test_vpc_opens_only_the_tiles_that_meet_the_bounds(vpc_tiles):
         f.read()
 
 
+def test_vpc_of_a_relative_ept_path_reads_from_any_directory(tmp_path, monkeypatch):
+    pc = make_points(500)
+    pc.write(str(tmp_path / "work" / "tiles" / "ept.json"))
+    (tmp_path / "catalog").mkdir()
+    vpc = tmp_path / "catalog" / "index.vpc"
+    monkeypatch.chdir(tmp_path / "work")
+    assert terrio.build_vpc(["ept://tiles"], str(vpc)) == 1
+    monkeypatch.chdir(tmp_path)
+    assert len(terrio.read_points(str(vpc))) == len(pc)
+
+
 def test_build_vpc_refuses_what_a_vpc_cannot_index(tmp_path):
     pc = make_points(100)
     pc.write(str(tmp_path / "a.las"))
