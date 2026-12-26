@@ -567,7 +567,7 @@ fn overlay(
 ) -> PyResult<PyLayer> {
     let op: topology::OverlayOperation = operation.parse().py()?;
     let left = crate::vector_geom::one_layer(py, a, layer)?;
-    let right = crate::vector_geom::one_layer(py, b, overlay_layer)?;
+    let right = crate::vector_geom::layer_of(py, b, overlay_layer, "overlay_layer")?;
     let inner = py.detach_result(|| topology::overlay(&left, &right, op)).py()?;
     Ok(PyLayer::from(inner))
 }

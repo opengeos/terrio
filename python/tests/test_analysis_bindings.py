@@ -218,6 +218,28 @@ def test_overlay_operations():
         terrio.overlay(a, b, "unknown")
 
 
+def test_overlay_multilayer_right_error_names_overlay_layer(tmp_path):
+    a = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "properties": {"name": "left"},
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[0, 0], [2, 0], [2, 2], [0, 2], [0, 0]]],
+                },
+            }
+        ],
+    }
+    gpkg = str(tmp_path / "two.gpkg")
+    l1 = terrio.Layer.from_geojson(a, name="first", crs="EPSG:4326")
+    l2 = terrio.Layer.from_geojson(a, name="second", crs="EPSG:4326")
+    terrio.write_vector([l1, l2], gpkg)
+    with pytest.raises(ValueError, match="overlay_layer="):
+        terrio.overlay(a, gpkg)
+
+
 def test_sample_points_across_bands_and_options():
     arr = np.array(
         [[[10.125, 20.5], [30.75, 40.0]], [[100.0, 200.0], [300.0, 400.0]]],

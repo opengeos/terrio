@@ -37,7 +37,7 @@ pub(crate) fn one_layer(py: Python<'_>, src: &Bound<'_, PyAny>, layer: Option<St
 }
 
 /// [`one_layer`], chosen by the argument `option`.
-fn layer_of(py: Python<'_>, src: &Bound<'_, PyAny>, layer: Option<String>, option: &str) -> PyResult<Layer> {
+pub(crate) fn layer_of(py: Python<'_>, src: &Bound<'_, PyAny>, layer: Option<String>, option: &str) -> PyResult<Layer> {
     let mut layers = input_layers(py, src, layer.clone().map(|l| vec![l]))?;
     if let (0, Some(l)) = (layers.len(), layer) {
         return Err(invalid(format!("no layer named '{l}'")));

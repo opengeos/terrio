@@ -108,6 +108,8 @@ pub enum OverlayOperation {
 impl std::str::FromStr for OverlayOperation {
     type Err = Error;
 
+    /// Parses `"intersection"`, `"union"`, `"difference"`, `"symmetric-difference"`,
+    /// `"symmetric_difference"` or `"xor"` (case-insensitive).
     fn from_str(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "intersection" => Ok(Self::Intersection),
