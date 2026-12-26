@@ -751,8 +751,8 @@ WebAssembly (the `terrio-js` npm package):
       makes small parallel allocations slower.
 - [x] A smaller download: optional formats split out or loaded on demand, and size-optimized builds.
       Done: the package holds a second module, `terrio-js/core`, without GeoParquet and Arrow,
-      netCDF/HDF5, point clouds, JPEG 2000, GRIB, Zarr, AVIF, OSM, CAD and HEC-RAS: 9.67 MB (3.36 MB gzipped, 2.56 MB
-      with Brotli), against 22.10 MB (7.71 MB, 5.67 MB) for the full one, which a page can import when
+      netCDF/HDF5, point clouds, JPEG 2000, GRIB, Zarr, AVIF, OSM, CAD and HEC-RAS: 21.76 MB in 0.15.0 (7.94 MB gzipped, 5.87 MB
+      with Brotli), against 38.96 MB (13.55 MB, 9.83 MB) for the full one, which a page can import when
       it needs those formats; formats left out say which module has them. Both are built with
       whole-program LTO, the codecs optimized for speed and the rest for size, and wasm-opt -Oz:
       both decode GeoTIFFs and write COGs as fast in Node.js, and the full module decodes JPEG 2000.

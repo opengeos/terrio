@@ -95,18 +95,18 @@ The package holds two WebAssembly modules with the same API. `terrio-js` has eve
 clouds, JPEG 2000, GRIB, Zarr, AVIF tiles, OpenStreetMap, CAD and HEC-RAS) and keeps GeoTIFF/COG with all its
 compressions, GeoJSON and the other text formats, FlatGeobuf, GeoPackage, Shapefile, PMTiles and
 MBTiles, the CRS transformations and the operations, at about half the size (measured from the
-[CI package at `b371d79`](https://github.com/opengeos/terrio/actions/runs/40144408237), decimal MB):
+[npm package 0.15.0](https://www.npmjs.com/package/terrio-js/v/0.15.0), decimal MB; gzip 9, Brotli 11):
 
 | Module | `.wasm` | gzip | Brotli |
 |---|---|---|---|
-| `terrio-js` | 22.10 MB | 7.71 MB | 5.67 MB |
-| `terrio-js/core` | 9.67 MB | 3.36 MB | 2.56 MB |
+| `terrio-js` | 38.96 MB | 13.55 MB | 9.83 MB |
+| `terrio-js/core` | 21.76 MB | 7.94 MB | 5.87 MB |
 
 The modules that carry the CRS engine (`terrio-js`, `terrio-js/core`, the `terrio-crs` package) hold the EPSG table in
 chunks of 128 KiB that compress on their own, with an index of the CRSs, so that reading one CRS (opening a GeoTIFF, `describeCrs`)
 decompresses a few of them, not the whole table: the first lookup of a process takes about 7 ms and 6 MB instead of 22 ms and 40 MB.
 The chunks are 0.45 MB larger than the table compressed whole (a local `wasm-release` build: `terrio-js` 34.33 to 34.78 MB, gzip
-12.13 to 12.51 MB), which the table above, from CI at that commit, does not include.
+12.13 to 12.51 MB).
 
 ```js
 import init, { open, features } from "terrio-js/core";
@@ -199,12 +199,12 @@ a user-defined or vertical CRS is not read (`epsg` is then `undefined`, or the h
 code). Reads return the samples `openUrl` reads (CMYK as RGBA) without applying masks; `nodata` is
 the first band's.
 
-Measured from a local `wasm-release` build (wasm-opt `-Oz`; gzip 9, Brotli 11), not a recorded CI
-snapshot:
+Measured from the [npm package 0.15.0](https://www.npmjs.com/package/terrio-js/v/0.15.0)
+(gzip 9, Brotli 11):
 
 | Module | `.wasm` | gzip | Brotli |
 |---|---|---|---|
-| `terrio-js/cog` | 1.00 MB | 0.38 MB | 0.30 MB |
+| `terrio-js/cog` | 1.13 MB | 0.43 MB | 0.34 MB |
 
 ## GeoParquet alone: `terrio-js/geoparquet`
 
@@ -241,12 +241,12 @@ when the file has no `crs`. It is `undefined` for `null` and for definitions it 
 code (WKT, PROJ strings, compound references such as `EPSG:4326+5773`), and codes are not checked
 against the EPSG registry. Coordinates are in the file's CRS, not reprojected, and `bbox` is in that CRS too.
 
-Measured from a local `wasm-release` build (wasm-opt `-Oz`; gzip 9, Brotli 11), not a recorded CI
-snapshot:
+Measured from the [npm package 0.15.0](https://www.npmjs.com/package/terrio-js/v/0.15.0)
+(gzip 9, Brotli 11):
 
 | Module | `.wasm` | gzip | Brotli |
 |---|---|---|---|
-| `terrio-js/geoparquet` | 3.27 MB | 1.17 MB | 0.91 MB |
+| `terrio-js/geoparquet` | 3.78 MB | 1.31 MB | 0.99 MB |
 
 ## Coordinate reference systems alone: `terrio-crs`
 
@@ -356,7 +356,7 @@ terrio.features().memory;                        // 8 GB of memory: beyond a 32-
 
 That FlatGeobuf, 290 thousand US county polygons, opens in 4 seconds in Node.js with 7.5 GB of
 module memory, where the 32-bit modules run out of memory. It is 7 to 17% slower than the 32-bit
-module (64-bit addresses and bounds checks), and larger: 25.4 MB, 6.4 MB gzipped (4.4 MB Brotli).
+module (64-bit addresses and bounds checks), and larger: 65.0 MB, 15.7 MB gzipped (10.3 MB Brotli).
 Use it for the datasets that need it. It is single-threaded, and `readBand` windows are numbers of
 pixels below 2^32, as in the other modules.
 
