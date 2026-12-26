@@ -764,7 +764,8 @@ xarray writes them (a CF `grid_mapping` variable with `crs_wkt` and `GeoTransfor
 conventions are read too: [`spatial:`](https://github.com/zarr-conventions/spatial)
 (`spatial:dimensions`, `spatial:transform` with pixel or node registration, `spatial:bbox`),
 [`proj:`](https://github.com/zarr-conventions/proj) (`proj:code`, `proj:wkt2`, `proj:projjson`, and
-the EOPF samples' `proj:epsg`) on the array, its group or the multiscales group, and
+the EOPF samples' `proj:epsg`) on the array, its group or the multiscales group (for the `y`, `x`
+grids of an EOPF Sentinel-2 product, also the CRS its root group names), and
 [`multiscales`](https://github.com/zarr-conventions/multiscales) layouts, whose lower-resolution
 levels are the raster's overviews (`terrio info` lists them, `--overview N` reads one). A CF
 `grid_mapping` variable without `crs_wkt` gives its CRS by its CF parameters, as GDAL reads them,
