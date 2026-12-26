@@ -143,6 +143,51 @@ test("terrio-js/zarr gives the dimensions and their coordinates", async () => {
   }
 });
 
+test("terrio-js/zarr reads the levels of a multiscales layout", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "terrio-zarr-"));
+  writeStore(dir);
+  const store = join(dir, "s.zarr");
+  const metadata = JSON.parse(readFileSync(join(store, "a", "zarr.json")));
+  // Two levels, the values of the first pixel of each block of 2 x 2 and 4 x 4.
+  for (const [name, n] of [["half", 32], ["quarter", 16]]) {
+    const step = 64 / n;
+    const level = { ...metadata, shape: [2, n, n], chunk_grid: { name: "regular", configuration: { chunk_shape: [1, n, n] } } };
+    level.attributes = { "spatial:transform": [10 * step, 0, 500000, 0, -10 * step, 4600000] };
+    for (let b = 0; b < 2; b++) {
+      mkdirSync(join(store, name, "c", `${b}`, "0"), { recursive: true });
+      const pixels = Uint16Array.from({ length: n * n }, (_, i) => value(b, Math.floor(i / n) * step, (i % n) * step));
+      writeFileSync(join(store, name, "c", `${b}`, "0", "0"), new Uint8Array(pixels.buffer));
+    }
+    writeFileSync(join(store, name, "zarr.json"), JSON.stringify(level));
+  }
+  const layout = ["a", "quarter", "half"].map((asset) => ({ asset }));
+  writeFileSync(join(store, "zarr.json"), JSON.stringify({ zarr_format: 3, node_type: "group", attributes: { multiscales: { layout } } }));
+  const server = await serve(dir);
+  try {
+    for (const array of ["a", "a:1", undefined]) {
+      const a = await zarr.openZarr(server.url + "s.zarr", { array });
+      const first = array === "a:1" ? 1 : 0;
+      assert.deepEqual([a.width, a.height, a.overviews], [64, 64, [[32, 32], [16, 16]]]);
+      const before = server.stats.requests;
+      const all = await a.read({ overview: 1 });
+      assert.equal(all.length, a.count);
+      assert.ok(all.every((band) => band.length === 16 * 16));
+      all.forEach((band, b) => assert.ok(band.every((v, i) => v === value(first + b, Math.floor(i / 16) * 4, (i % 16) * 4))));
+      assert.equal(server.stats.requests - before, a.count); // a chunk per band
+      const [w] = await a.read({ window: [30, 3, 2, 1], bands: [1], overview: 0 });
+      assert.deepEqual(Array.from(w), [value(first, 6, 60), value(first, 6, 62)]);
+      const [full] = await a.read({ window: [63, 63, 1, 1], bands: [1] });
+      assert.deepEqual(Array.from(full), [value(first, 63, 63)]);
+      await assert.rejects(a.read({ overview: 2 }), /no overview 2/);
+      await assert.rejects(a.read({ overview: -1 }), /`overview` must be a non-negative integer/);
+      await assert.rejects(a.read({ window: [0, 0, 17, 1], overview: 1 }));
+    }
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true });
+  }
+});
+
 /// One shard of 768 x 768 uint16 in inner chunks of 256 x 256 (128 KiB), value `row * 7 + col`:
 /// the chunks, then the shard's index (16 bytes an inner chunk, without a checksum).
 function writeShard(dir) {

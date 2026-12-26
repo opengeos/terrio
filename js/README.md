@@ -159,7 +159,9 @@ await init();
 const a = await openZarr("https://example.com/cube.zarr", { array: "b04" });
 a.width, a.height, a.count, a.dtype, a.nodata, a.transform, a.epsg;
 a.attributes();                                   // the array's attributes
+a.overviews;                                      // [[width, height], ...], largest first
 const [red, nir] = await a.read({ window: [0, 0, 512, 512], bands: [3, 4] }); // typed arrays
+const [preview] = await a.read({ overview: 2, bands: [1] }); // an overview, whole
 a.stats();                                        // { requests, bytes }
 ```
 
@@ -167,8 +169,8 @@ Its options are those of `openUrl` for Zarr: `array`, `cacheSize`, `fetch`, `hea
 `allowMissingMetadata403`. Without the CRS engine, `epsg` is the EPSG code the store names
 (`proj:code`, `proj:epsg`, a PROJJSON identifier, GDAL's `_CRS`); CF grid-mapping CRS parameters
 and GDAL's `pam.aux.xml` are not read. A grid mapping's `GeoTransform` can still supply the
-geotransform, and `attributes()` has the rest. It reads the full-resolution array:
-multiscale levels are other arrays of the store, opened by their `array` path.
+geotransform, and `attributes()` has the rest. The overviews are the other levels of the
+`multiscales` layout the array is in.
 
 Positions after the name of the array, from 0, fix the first of its dimensions other than x and y,
 in `openZarr` and `openUrl`: with `array: "temperature_2m:3990"`, a forecast by run and lead time
@@ -177,7 +179,7 @@ more than 65,536 bands opens only so.
 
 In `openZarr`, `dimensions` has the name and size of each dimension, and `coordinates(name)` reads the
 values of one, such as the dates of the bands, with their attributes (`undefined` when the store has
-no array of that name for it). They are as stored: dates are numbers, to read with their `units`.
+no array of that name and size for it). They are as stored: dates are numbers, to read with their `units`.
 
 ```js
 a.dimensions;                                     // [{ name: "time", size: 365 }, { name: "y", ...
