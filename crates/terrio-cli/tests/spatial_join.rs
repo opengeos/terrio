@@ -67,6 +67,20 @@ fn fields_are_joined_by_location_in_every_kind_of_output() {
         let text = String::from_utf8_lossy(&out.stderr).into_owned();
         assert!(!out.status.success() && text.contains(message), "{args:?}: {text}");
     };
+    // A Shapefile named without its extension, or of which a companion is there.
+    ok(&["convert", "points.gpkg", "shape.shp"]);
+    let before = std::fs::read(path("shape.dbf")).unwrap();
+    for gone in [None, Some("shape.shp")] {
+        if let Some(file) = gone {
+            std::fs::remove_file(path(file)).unwrap();
+        }
+        for name in ["shape", "shape.shp"] {
+            error(&["spatial-join", "points.gpkg", "zones.geojson", name, "--format", "Shapefile"], "output exists");
+            assert_eq!(std::fs::read(path("shape.dbf")).unwrap(), before);
+        }
+    }
+    ok(&["spatial-join", "points.gpkg", "zones.geojson", "shape", "--format", "Shapefile", "--overwrite"]);
+    assert_eq!(rows("shape.shp").len(), 4);
     error(&["spatial-join", "points.gpkg", "out_gpkg.gpkg", "x.gpkg"], "choose one with --right-layer");
     error(&["spatial-join", "out_gpkg.gpkg", "zones.geojson", "x.gpkg"], "2 layers: choose one");
     error(&["spatial-join", "out_gpkg.gpkg", "zones.geojson", "x.shp"], "2 layers: choose one");

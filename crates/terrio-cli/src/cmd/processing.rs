@@ -74,7 +74,7 @@ impl VectorOutput {
 
     /// Refuses an output that is there, without `--append` or `--overwrite`.
     pub(crate) fn check_new(&self) -> Result<()> {
-        if !self.append && !self.overwrite && terrio::vsi::file_output_exists(&self.output)? {
+        if !self.append && !self.overwrite && terrio::vsi::vector_output_exists(&self.output, self.driver()?)? {
             return Err(Error::InvalidArgument("output exists; use --append or --overwrite explicitly".into()));
         }
         Ok(())

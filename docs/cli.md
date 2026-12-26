@@ -101,7 +101,7 @@ Every command, in alphabetical order. `terrio --help` prints this list, and
 | [`simplify-coverage`](#simplify-polygon-coverages) | Simplify shared polygon coverage boundaries |
 | [`singlepart`](#geometry-operations) | Split multipart geometries and collections |
 | [`sort`](#vector-geometry-commands) | Sort features spatially |
-| [`spatial-join`](#spatial-join) | Join the fields of one layer to the features of another by location |
+| [`spatial-join`](#spatial-join) | Join the fields of another layer by location |
 | [`sql`](#sql) | Query vector layers with read-only SQL |
 | [`swap-xy`](#vector-geometry-commands) | Swap the X and Y coordinates of every geometry |
 | [`tile`](#separate-file-raster-tiles) | Generate separate XYZ/TMS raster tiles in a directory |
@@ -3800,7 +3800,7 @@ the suffix `_right`. Null and empty geometries, and those with a coordinate that
 no match. The relations are planar, in XY, and those of an invalid polygon are not defined: repair it
 with `make-valid`. Both layers need the same CRS: reproject one with `convert --t-srs` otherwise.
 
-`RIGHT` is held in memory. The input is read a chunk at a time where `convert` does; from a local
+`RIGHT` is held in memory. The input is read a chunk at a time where `convert` does; from a
 GeoPackage or GeoParquet file, an inner join reads only the features near `RIGHT`. A GeoParquet output is
 written from the features: a `Float32` column becomes `Float64` and a fixed-size list a list, while
 the values of an embedding stay `Float32` (see [GeoParquet](formats.md#vectors)). With `--append`, a
