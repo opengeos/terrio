@@ -3,7 +3,7 @@
 // then run `node --test js/tests/zarr.test.mjs` (TERRIO_JS_ZARR_PKG names another build).
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -189,6 +189,45 @@ test("terrio-js/zarr reads the levels of a multiscales layout", async () => {
       await assert.rejects(a.read({ overview: -1 }), /`overview` must be a non-negative integer/);
       await assert.rejects(a.read({ window: [0, 0, 17, 1], overview: 1 }));
     }
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test("terrio-js/zarr reads an Icechunk repository", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "terrio-zarr-"));
+  const data = new URL("../../crates/terrio/tests/data/icechunk/", import.meta.url);
+  for (const version of ["v1", "v2"]) {
+    cpSync(new URL(version, data), join(dir, `${version}.icechunk`), { recursive: true });
+    cpSync(new URL(version, data), join(dir, version), { recursive: true });
+  }
+  cpSync(new URL("virtual", data), join(dir, "virtual.icechunk"), { recursive: true });
+  const server = await serve(dir);
+  try {
+    // The pixels of the last commit: the chunk (1, 1) is missing, and has the fill value.
+    const pixel = (r, c) => (r >> 5 === 1 && c >> 5 === 1 ? 7 : (r * 7919 + c * c * 31) % 65521);
+    for (const store of ["v1.icechunk", "v2.icechunk", "v1", "v2"]) {
+      const a = await zarr.openZarr(server.url + store, { array: "dem" });
+      assert.deepEqual([a.width, a.height, a.count], [70, 80, 1], store);
+      const [all] = await a.read();
+      assert.ok(all.every((v, i) => v === pixel(Math.floor(i / 70), i % 70)), store);
+      const before = server.stats.requests;
+      const b = await zarr.openZarr(server.url + store, { array: "dem" });
+      const opened = server.stats.requests;
+      const [w] = await b.read({ window: [2, 3, 4, 2] });
+      assert.deepEqual(Array.from(w), [3, 4].flatMap((r) => [2, 3, 4, 5].map((c) => pixel(r, c))));
+      // The chunk and the manifest that lists it.
+      assert.ok(server.stats.requests - opened <= 2, `${store}: ${opened - before} and ${server.stats.requests - opened} requests`);
+      await assert.rejects(zarr.openZarr(server.url + store, { array: "absent" }));
+    }
+    for (const revision of ["branch=old", "tag=v1", "snapshot=1CECHNKREP0F1RSTCMT0", "token=a&tag=v1", "%74ag=v1", "token=a&%62ranch=old"]) {
+      await assert.rejects(zarr.openZarr(`${server.url}v2.icechunk?${revision}`, { array: "dem" }), /last commit of its branch 'main'/);
+    }
+    await assert.rejects(zarr.openZarr(server.url + "none.icechunk", { array: "dem" }), /no Zarr metadata/);
+    // Chunks that are parts of files outside the repository.
+    const web = await zarr.openZarr(server.url + "virtual.icechunk", { array: "web" });
+    await assert.rejects(web.read(), /a chunk is in '[^']+', outside the repository, which this build does not read/);
   } finally {
     server.close();
     rmSync(dir, { recursive: true });

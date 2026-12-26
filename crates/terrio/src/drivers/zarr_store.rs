@@ -321,8 +321,17 @@ impl Store {
 
     /// Whether the caller fetches the objects (terrio-js): a read missing some fails, and runs
     /// again once they are fetched (see [`crate::sparse::SparseObjects`]).
-    fn is_sparse(&self) -> bool {
+    pub(super) fn is_sparse(&self) -> bool {
         matches!(self.backend, Backend::Sparse(_))
+    }
+
+    /// Whether the caller fetches the objects and some that a read needed are not fetched yet.
+    fn awaits_objects(&self) -> bool {
+        match &self.backend {
+            Backend::Sparse(objects) => objects.has_missing(),
+            Backend::Icechunk(repository) => repository.files().awaits_objects(),
+            _ => false,
+        }
     }
 
     /// Whether objects are requested from a server (not a local directory, nor objects the
@@ -734,6 +743,12 @@ impl Node {
         }
     }
 
+    /// The root of the Icechunk repository `name` whose files the caller fetches, at the last commit of
+    /// its `main` branch: `None` when they are not a repository's. Fails until those it reads are fetched.
+    pub(crate) fn sparse_repository(objects: Arc<crate::sparse::SparseObjects>, name: &str) -> Result<Option<Node>> {
+        Self::icechunk(Store::new(Backend::Sparse(objects), name.to_string()), name.to_string(), String::new(), MAIN)
+    }
+
     /// The node at a path relative to this one (`..` going up; a leading `/` from the root).
     pub(crate) fn join(&self, rel: &str) -> Node {
         Node { store: self.store.clone(), key: join_key(&self.key, rel) }
@@ -923,7 +938,7 @@ impl Node {
     /// Whether the store's objects are fetched by the caller and some that a read needed are not
     /// fetched yet: the open runs again once they are (see [`crate::sparse::SparseObjects`]).
     pub(crate) fn awaits_objects(&self) -> bool {
-        matches!(&self.store.backend, Backend::Sparse(objects) if objects.has_missing())
+        self.store.awaits_objects()
     }
 }
 

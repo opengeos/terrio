@@ -2602,6 +2602,21 @@ test("remote real files read with range requests, as GDAL reads them", { skip: n
   }
 });
 
+test("an Icechunk repository is opened by its link", { skip: needs("zarr"), timeout: 60000 }, async () => {
+  const server = await serve((await import("node:url")).fileURLToPath(new URL("../../crates/terrio/tests/data/icechunk/", import.meta.url)));
+  try {
+    for (const [url, options] of [["v2", { format: "Zarr" }], ["v2/", { format: "Zarr" }], ["v1", { format: "Zarr" }]]) {
+      const z = await terrio.openUrl(server.url + url, { array: "dem", ...options });
+      assert.deepEqual([z.kind, z.format, z.width, z.height, z.count], ["raster", "Zarr", 70, 80, 1], url);
+      assert.deepEqual(Array.from(await z.readBand(1, [2, 3, 2, 1])), [3 * 7919 + 4 * 31, 3 * 7919 + 9 * 31]);
+    }
+    // Known by its name too: there is no store of this one.
+    await assert.rejects(terrio.openUrl(server.url + "none.icechunk", { array: "dem" }), /no Zarr metadata/);
+  } finally {
+    server.close();
+  }
+});
+
 test("remote Zarr stores are read by window", { skip: needs("zarr"), timeout: 60000 }, async () => {
   const { mkdtempSync, mkdirSync, writeFileSync, rmSync, cpSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");

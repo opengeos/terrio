@@ -166,7 +166,8 @@ fn check_built(format: &str) -> Result<(), JsError> {
 /// as a raster as well, the array `array` of the store or group at the URL (its path within it;
 /// `"t2m:3:0"` is the array `t2m` at these positions of its first dimensions other than x and y),
 /// by window: opening fetches its metadata documents, and a window the shard indexes and chunks
-/// it needs, nearby inner chunks of a shard in one request.
+/// it needs, nearby inner chunks of a shard in one request. An Icechunk repository (a URL ending in
+/// `.icechunk`, or `format: "Zarr"`) is read in the same way, at the last commit of its `main` branch.
 ///
 /// Options: `headers` (sent with every request, for authorization), `fetch` (the function to
 /// call instead of `globalThis.fetch`), `blockSize` (64 KiB: reads fetch whole blocks),
@@ -188,7 +189,7 @@ pub async fn open_url(url: String, options: JsValue) -> Result<RemoteDataset, Js
         check_built(format)?;
     }
     if o.format.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("zarr"))
-        || (o.format.is_none() && path.trim_end_matches('/').to_ascii_lowercase().ends_with(".zarr"))
+        || (o.format.is_none() && [".zarr", ".icechunk"].iter().any(|e| path.trim_end_matches('/').to_ascii_lowercase().ends_with(e)))
     {
         check_built("Zarr")?;
         #[cfg(feature = "zarr")]

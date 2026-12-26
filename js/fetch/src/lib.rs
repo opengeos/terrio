@@ -371,11 +371,16 @@ impl Fetcher {
     /// a time ([`in_window`]): `key` at `url/key`. Missing objects (404) are handed over as missing.
     /// With explicit opt-in, metadata probes also accept 403, as anonymous S3 stores can
     /// answer for absent keys. Denied chunks/shards remain errors rather than fill-valued data.
+    /// `repo` and `refs/branch.main/ref.json` are the files an Icechunk repository is known by.
     pub async fn fetch_objects(&self, objects: &SparseObjects, parts: &[(String, ObjectRange)]) -> Result<(), JsError> {
         let url = self.url.split('#').next().unwrap_or(&self.url);
         let (base, query) = url.split_once('?').map_or((url, String::new()), |(b, q)| (b, format!("?{q}")));
         let base = base.trim_end_matches('/');
         let query = query.as_str();
+        // A server ignores what it does not know of a query: `main` would be read.
+        if parts.iter().any(|(key, _)| key == "repo") && has_revision_query(query) {
+            return Err(JsError::new("an Icechunk repository is read at the last commit of its branch 'main': no other can be chosen"));
+        }
         // Once a request fails, the bodies of the others are cancelled, not read: those being
         // read (their readers held here), and those whose responses come after.
         let failed = Cell::new(false);
@@ -410,7 +415,8 @@ impl Fetcher {
                     if status == 404
                         || (status == 403
                             && self.allow_missing_metadata403
-                            && matches!(key.rsplit('/').next(), Some(".zmetadata" | ".zarray" | ".zgroup" | "zarr.json")))
+                            && (matches!(key.rsplit('/').next(), Some(".zmetadata" | ".zarray" | ".zgroup" | "zarr.json"))
+                                || matches!(key.as_str(), "repo" | "refs/branch.main/ref.json")))
                     {
                         objects.insert(key, *range, None);
                         return Ok(());
@@ -1013,6 +1019,36 @@ impl Remote {
     }
 }
 
+/// Whether a URL query string selects an Icechunk revision (`branch=`, `tag=` or `snapshot=`),
+/// decoding percent-encoded parameter names so forms such as `%74ag=v1` are caught too.
+fn has_revision_query(query: &str) -> bool {
+    let hex = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
+    query.split(['?', '&']).any(|param| {
+        let Some((raw, _)) = param.split_once('=') else { return false };
+        let mut decoded = Vec::with_capacity(raw.len());
+        let bytes = raw.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+            {
+                decoded.push((hi << 4) | lo);
+                i += 3;
+            } else {
+                decoded.push(bytes[i]);
+                i += 1;
+            }
+        }
+        matches!(decoded.as_slice(), b"branch" | b"tag" | b"snapshot")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1053,5 +1089,25 @@ mod tests {
         assert_eq!(content_range_total("bytes 5-4/1000"), None);
         assert_eq!(content_range_total("bytes 0-1000/1000"), None);
         assert_eq!(content_range_total("items 0-5/10"), None);
+    }
+
+    /// Plain and percent-encoded Icechunk revision selectors are detected without altering the query.
+    #[test]
+    fn revision_query_detects_plain_and_percent_encoded_selectors() {
+        for q in [
+            "?branch=old",
+            "?tag=v1",
+            "?snapshot=1CECHNKREP0F1RSTCMT0",
+            "?token=a&tag=v1",
+            "?%74ag=v1",
+            "?token=a&%62ranch=old",
+            "?%73napshot=1CECHNKREP0F1RSTCMT0",
+            "?b%72anch=old",
+        ] {
+            assert!(has_revision_query(q), "{q}");
+        }
+        for q in ["", "?token=a", "?mytag=v1", "?tag", "?%ZZ=1"] {
+            assert!(!has_revision_query(q), "{q}");
+        }
     }
 }

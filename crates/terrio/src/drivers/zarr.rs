@@ -4185,8 +4185,26 @@ fn named_node<'a>(base: &Node, name: &'a str) -> (Node, &'a str, Vec<usize>) {
     (base.join(name), name, Vec::new())
 }
 
-/// [`named_node`] in a store whose objects the caller fetches.
+/// [`named_node`] in a store whose objects the caller fetches: a Zarr store, or else an Icechunk
+/// repository, looked for first when its name says so (as in [`Node::remote_named`]).
 fn sparse_node(objects: &std::sync::Arc<crate::sparse::SparseObjects>, name: &str, key: &str) -> Result<(Node, Vec<usize>)> {
+    let repository = || -> Result<Option<(Node, Vec<usize>)>> {
+        Ok(Node::sparse_repository(objects.clone(), name)?.map(|root| {
+            let (node, _, at) = named_node(&root, key.trim_matches('/'));
+            (node, at)
+        }))
+    };
+    let named = name.trim_end_matches('/').to_ascii_lowercase().ends_with(".icechunk");
+    if named && let Some(found) = repository()? {
+        return Ok(found);
+    }
+    match sparse_zarr_node(objects, name, key) {
+        Err(e) if !named && !objects.has_missing() => repository()?.ok_or(e),
+        found => found,
+    }
+}
+
+fn sparse_zarr_node(objects: &std::sync::Arc<crate::sparse::SparseObjects>, name: &str, key: &str) -> Result<(Node, Vec<usize>)> {
     let key = key.trim_matches('/');
     let array = split_positions(key).0;
     let node = if array == key {
@@ -6851,10 +6869,64 @@ mod tests {
                 return result;
             }
             for (key, range) in objects.missing() {
-                objects.insert(&key, range, std::fs::read(store.join(&key)).ok());
+                let part = |file: Vec<u8>| match range {
+                    Range::Whole => file,
+                    Range::At(offset, n) => file.into_iter().skip(offset as usize).take(n as usize).collect(),
+                    Range::Suffix(n) => file[file.len().saturating_sub(n as usize)..].to_vec(),
+                };
+                objects.insert(&key, range, std::fs::read(store.join(&key)).ok().map(part));
             }
         }
         panic!("the fetches do not converge");
+    }
+
+    /// An Icechunk repository is read from the files the caller fetches as it is from its directory, in
+    /// either version of the format, whether its name says what it is or not, its arrays in chunks and in
+    /// shards. An array it does not have is an error, and so are files that are no store.
+    #[test]
+    fn a_repository_is_read_from_the_files_the_caller_fetches() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/icechunk");
+        let open = |files: &str, name: &str, key: &str| {
+            let objects = std::sync::Arc::new(crate::sparse::SparseObjects::new());
+            let store = data.join(files);
+            let array = fetching(&objects, &store, || ZarrArray::open_objects_epsg_only(objects.clone(), name, key));
+            (objects, store, array)
+        };
+        for version in ["v1", "v2"] {
+            for name in ["dem.icechunk", "dem"] {
+                for key in ["dem", "more/sharded", "/dem"] {
+                    let whole = crate::open_raster(&format!("ZARR:\"{}\":/{key}", data.join(version).display())).unwrap().raster;
+                    let (objects, store, array) = open(version, name, key);
+                    let mut array = array.unwrap();
+                    let r = &array.header().raster;
+                    assert_eq!((r.cols, r.rows, r.bands, &r.data_type), (whole.cols, whole.rows, whole.bands, &whole.data_type));
+                    let (all, corner) = (crate::Window::full(whole.cols, whole.rows), crate::Window::new(30, 30, 5, 4));
+                    let read = fetching(&objects, &store, || array.read(all, &[])).unwrap().to_f64_vec();
+                    assert_eq!(read, whole.data.to_f64_vec(), "{version} {name} {key}");
+                    let lazy = || crate::LazyRaster::from_zarr_objects(objects.clone(), name, key);
+                    let mut lazy = fetching(&objects, &store, lazy).unwrap();
+                    let part = fetching(&objects, &store, || lazy.read_window(corner, &Default::default())).unwrap();
+                    let expected: Vec<f64> = (30..34).flat_map(|y| (30..35).map(move |x| y * whole.cols + x)).map(|i| read[i]).collect();
+                    assert_eq!(part.raster.data.to_f64_vec(), expected);
+                }
+            }
+            let (_, _, absent) = open(version, "dem.icechunk", "absent");
+            assert!(absent.is_err(), "{version}");
+        }
+        for name in ["none", "none.icechunk"] {
+            let error = open("absent", name, "dem").2.err().unwrap().to_string();
+            assert_eq!(error, format!("Zarr: no Zarr metadata at {name}/dem"));
+        }
+        // Virtual chunks outside the repository are refused without opening an external client.
+        let (objects, store, web) = open("virtual", "virtual.icechunk", "web");
+        let mut web = web.unwrap();
+        let all = crate::Window::full(web.header().raster.cols, web.header().raster.rows);
+        let err = fetching(&objects, &store, || web.read(all, &[])).unwrap_err().to_string();
+        assert!(
+            err.contains("outside the repository")
+                && (err.contains("caller-fetched stores do not read") || err.contains("this build does not read")),
+            "{err}"
+        );
     }
 
     /// Positions after the name of an array fix its first dimensions other than x and y, and the others

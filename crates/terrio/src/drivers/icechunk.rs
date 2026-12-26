@@ -566,6 +566,14 @@ impl Repository {
     /// changed since the chunk was listed, if the manifest has what tells.
     #[cfg(remote)]
     fn outside(&self, chunk: &Table, location: &str, offset: u64, len: u64) -> Result<Option<Vec<u8>>> {
+        // Caller-fetched stores (`SparseObjects`) stay on the caller's transport and never fall
+        // back to terrio's own network client or derive asset-consent provenance from a display name.
+        if self.files.is_sparse() {
+            let shown = crate::vsi::redact_diagnostic_location(location);
+            return Err(Error::Unsupported(format!(
+                "Icechunk: a chunk is in '{shown}', outside the repository, which caller-fetched stores do not read"
+            )));
+        }
         // A weak `ETag` never matches in `If-Match`.
         let etag = chunk.bytes(slot::CHUNK_ETAG).filter(|etag| !etag.is_empty() && !etag.starts_with(b"W/"));
         let unchanged = if let Some(etag) = etag {
