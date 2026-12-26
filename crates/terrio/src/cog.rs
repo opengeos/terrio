@@ -5497,8 +5497,6 @@ impl TiffRaster {
         if misses.is_empty() {
             return Ok(out);
         }
-        // Several, which this thread alone decodes: it writes all of their buffers.
-        let _populating = (misses.len() > 1 && crate::par::threads_hint() == 1).then(crate::hugepage_alloc::Populating::new);
         // A strip that takes more than the chunk limit (an image stored as one strip, as TIFF 6.0
         // allows) is read by the rows the window needs, a few at a time, when those rows fit the
         // limit: the limit then bounds what the read holds, not what the strip declares.
@@ -5650,6 +5648,10 @@ impl TiffRaster {
         let pool = Some(&self.workers);
         let err_arc: Arc<dyn Fn(tiff::TiffError) -> Error + Send + Sync> = Arc::new(tiff_err);
         let can_reopen = reopen.is_some();
+        // Several chunks, which this thread alone unpacks: it writes all of their buffers. Not other chunks, whose
+        // buffers mostly have their pages already: asking again took uncompressed Float32 tiles 3% more time.
+        let _populating = (misses.len() > 1 && codec.is_some_and(|c| c.unpacks()) && crate::par::threads_hint() == 1)
+            .then(crate::hugepage_alloc::Populating::new);
         // A read of one band (or of planes) whose chunks cost little to decode: the calling thread
         // would copy them all, more slowly than the others decode them. Not for a codec that keeps
         // the cores decoding.

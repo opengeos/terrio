@@ -749,6 +749,11 @@ impl ChunkCodec {
         matches!(self.codec, Codec::Jxl)
     }
 
+    /// Whether chunks hold samples of fewer bits than their type, unpacked into a buffer of their own.
+    pub(crate) fn unpacks(&self) -> bool {
+        matches!(self.codec, Codec::Packed(_) | Codec::CratePacked)
+    }
+
     /// The codec for the image the decoder is positioned on, `None` when the `tiff` crate decodes
     /// its chunks itself. A chunk decoding to more than `limit` bytes is refused. `tables` are the
     /// image's chunk tables when the caller has them; without them, they are read here.
