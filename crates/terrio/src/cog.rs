@@ -5498,7 +5498,7 @@ impl TiffRaster {
             return Ok(out);
         }
         // Several, which this thread alone decodes: it writes all of their buffers.
-        let _populating = (misses.len() > 1 && crate::par::threads() == 1).then(crate::hugepage_alloc::Populating::new);
+        let _populating = (misses.len() > 1 && crate::par::threads_hint() == 1).then(crate::hugepage_alloc::Populating::new);
         // A strip that takes more than the chunk limit (an image stored as one strip, as TIFF 6.0
         // allows) is read by the rows the window needs, a few at a time, when those rows fit the
         // limit: the limit then bounds what the read holds, not what the strip declares.
@@ -8499,6 +8499,27 @@ mod tests {
             assert_eq!(crate::geotiff::LIVE_CPU_WORKERS.load(Relaxed), 0);
         }
         true
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn strip_rows_read_leaves_max_threads_configurable() {
+        crate::par::alone(30, || {
+            let mut buf = std::io::Cursor::new(Vec::new());
+            {
+                let mut enc = tiff::encoder::TiffEncoder::new(&mut buf).unwrap();
+                let mut img = enc.new_image::<tiff::encoder::colortype::Gray8>(1, 4096).unwrap();
+                img.rows_per_strip(2048).unwrap();
+                let data: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+                img.write_data(&data).unwrap();
+            }
+            let mut reader =
+                LazyRaster::from_tiff_bytes_with_limits(buf.into_inner(), TiffReadLimits { chunk_bytes: 1024 }).unwrap().unwrap();
+            let win = reader.read_window(Window::new(0, 2047, 1, 2), &Default::default()).unwrap();
+            assert_eq!(win.raster.data.to_f64_vec(), vec![(2047 % 251) as f64, (2048 % 251) as f64]);
+            crate::set_max_threads(2).unwrap();
+            crate::max_threads() == Some(2)
+        });
     }
 
     #[cfg(not(target_family = "wasm"))]
