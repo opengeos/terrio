@@ -1943,8 +1943,15 @@ fn warp(
     if let Some(value) = periodic_longitude {
         o.periodic_longitude = value;
     }
+    let mut normalized_wo = std::collections::BTreeMap::new();
     for (k, v) in wo.unwrap_or_default() {
-        match k.to_ascii_uppercase().as_str() {
+        let key = k.to_ascii_uppercase();
+        if normalized_wo.insert(key.clone(), (k, v)).is_some() {
+            return Err(invalid(format!("duplicate warp option '{key}'")));
+        }
+    }
+    for (key, (k, v)) in normalized_wo {
+        match key.as_str() {
             "SOURCE_EXTRA" => o.source_extra = Some(v.trim().parse().map_err(|_| invalid("SOURCE_EXTRA must be an integer"))?),
             "SAMPLE_STEPS" if v.trim().eq_ignore_ascii_case("ALL") => o.sample_steps_all = true,
             "SAMPLE_STEPS" => return Err(invalid("SAMPLE_STEPS must be ALL")),

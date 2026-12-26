@@ -216,7 +216,7 @@ pub fn check_options_apply(product: Option<DemProduct>, set: &[(&str, bool)]) ->
         let (applies, to) = match name.replace('_', "").to_ascii_lowercase().as_str() {
             "z" | "azimuth" | "altitude" | "combined" | "multidirectional" | "igor" => (product == Some(Hillshade), "hillshade only"),
             "scale" | "xscale" | "yscale" => (matches!(product, Some(Hillshade | Slope)), "hillshade and slope only"),
-            "percent" => (product == Some(Slope), "slope only"),
+            "percent" | "slopepercent" => (product == Some(Slope), "slope only"),
             "trigonometric" | "zeroforflat" => (product == Some(Aspect), "aspect only"),
             "alpha" | "exactcolorentry" | "nearestcolorentry" => (product.is_none(), "color-relief only"),
             "computeedges" | "kernelversion" => (product.is_some(), "the terrain products, not to color-relief"),
@@ -3037,5 +3037,14 @@ nv 10 20 30 0
         assert_eq!(cr_lazy.crs().authority_code(), cr_whole.crs().authority_code());
         assert_eq!(cr_lazy.band_nodata(1), cr_whole.band_nodata(1));
         assert_eq!(cr_lazy.band_metadata, cr_whole.band_metadata);
+    }
+
+    #[test]
+    fn check_options_apply_accepts_slope_percent_aliases() {
+        for name in ["percent", "slope_percent", "slopePercent"] {
+            assert!(check_options_apply(Some(DemProduct::Slope), &[(name, true)]).is_ok());
+            let err = check_options_apply(Some(DemProduct::Aspect), &[(name, true)]).unwrap_err();
+            assert!(err.to_string().contains(&format!("{name} applies to slope only")), "{err}");
+        }
     }
 }

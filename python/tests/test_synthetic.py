@@ -571,6 +571,11 @@ def test_warp_refuses_unsupported_warp_options():
         ({"NUM_THREADS": "2"}, "unsupported warp option 'NUM_THREADS'"),
         ({"SAMPLE_STEPS": "21"}, "SAMPLE_STEPS must be ALL"),
         ({"CUTLINE_ALL_TOUCHED": "maybe"}, "CUTLINE_ALL_TOUCHED must be YES or NO"),
+        (
+            {"CUTLINE_ALL_TOUCHED": "YES", "cutline_all_touched": "NO"},
+            "duplicate warp option 'CUTLINE_ALL_TOUCHED'",
+        ),
+        ({"SOURCE_EXTRA": "3", "source_extra": "7"}, "duplicate warp option 'SOURCE_EXTRA'"),
     ]:
         with pytest.raises(terrio.InvalidArgumentError, match=message):
             terrio.warp(r, wo=wo)
