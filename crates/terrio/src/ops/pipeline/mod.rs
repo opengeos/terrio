@@ -498,7 +498,7 @@ impl PipelineResult {
                 if raster {
                     crate::vsi::output_exists(&s.path, s.format.as_deref().and_then(RasterDriver::from_name))
                 } else {
-                    crate::vsi::file_output_exists(&s.path)
+                    crate::vsi::vector_output_exists(&s.path, s.format.as_deref().and_then(VectorDriver::from_name))
                 }
             };
             if !s.overwrite && !s.append && exists()? {

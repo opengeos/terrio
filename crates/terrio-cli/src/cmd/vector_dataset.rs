@@ -303,7 +303,7 @@ pub fn export_schema(a: ExportSchemaArgs) -> Result<()> {
             if path == a.input || terrio::ops::same_file(&path, &a.input) {
                 return Err(Error::InvalidArgument("the output would overwrite the input".into()));
             }
-            existing_output(&path, a.overwrite)?;
+            existing_output(&path, None, a.overwrite)?;
             std::fs::write(path, json + "\n")?;
         }
         None => println!("{json}"),
@@ -447,17 +447,17 @@ pub fn rename_layer(a: RenameLayerArgs) -> Result<()> {
         Some(out) => {
             let mut layers = super::quiet(|| terrio::open_vector(&a.input, &Default::default()))?.into_resolved_layers();
             terrio::ops::vector_edit::rename_layers(&mut layers, &o)?;
-            existing_output(out, a.overwrite)?;
             let options = terrio::VectorWriteOptions { driver: driver(a.format.as_deref())?, ..Default::default() };
+            existing_output(out, options.driver, a.overwrite)?;
             terrio::write_vector(&layers, out, &options)
         }
     }
 }
 
 /// Refuses an existing output unless it is to be replaced.
-fn existing_output(path: &str, overwrite: bool) -> Result<()> {
+fn existing_output(path: &str, driver: Option<VectorDriver>, overwrite: bool) -> Result<()> {
     // An object is looked for in its store, also when the credentials cannot read it; not when it is replaced.
-    if !overwrite && terrio::vsi::file_output_exists(path)? {
+    if !overwrite && terrio::vsi::vector_output_exists(path, driver)? {
         let shown = terrio::vfs::shown_local_path(path);
         return Err(Error::InvalidArgument(format!("'{shown}' already exists: give --overwrite to replace it")));
     }
@@ -520,8 +520,8 @@ pub fn edit(a: EditArgs) -> Result<()> {
     match &a.output {
         None => ve::edit_in_place(&a.input, &o),
         Some(out) => {
-            existing_output(out, a.overwrite)?;
             let options = terrio::VectorWriteOptions { driver: driver(a.format.as_deref())?, ..Default::default() };
+            existing_output(out, options.driver, a.overwrite)?;
             super::quiet_write(out, || ve::edit_to(&a.input, out, &o, &options))
         }
     }

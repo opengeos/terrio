@@ -1402,7 +1402,7 @@ fn create_dataset(layers: &[CreatedLayer], path: &str, o: &CreateOptions) -> Res
     let exists = if crate::vsi::Node::writable_prefix(path).is_some() {
         !(o.overwrite && !o.update) && crate::vsi::file_output_exists(path)?
     } else {
-        std::path::Path::new(path).exists()
+        crate::vsi::vector_output_exists(path, o.write.driver)?
     };
     if exists && !o.update && !o.overwrite {
         let shown = crate::vfs::shown_local_path(path);
