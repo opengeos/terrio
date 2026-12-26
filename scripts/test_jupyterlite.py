@@ -13,11 +13,17 @@ import json
 import re
 import sys
 import threading
+import urllib.request
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
 TIMEOUT_MS = 480_000
+
+# Where the notebooks download their data, and the same files as release assets: the first limits the
+# requests of an address, which the machines that run this share.
+SAMPLES = "https://raw.githubusercontent.com/opengeos/data/main"
+SAMPLE_COPIES = "https://github.com/opengeos/datasets/releases/download"
 
 STDERR = ".jp-OutputArea-output[data-mime-type='application/vnd.jupyter.stderr']"
 # Error output contains this, case-insensitively, in Python and in the browser.
@@ -58,6 +64,38 @@ def code_cells(path):
     return sum(cell["cell_type"] == "code" for cell in cells)
 
 
+@functools.cache
+def sample(url):
+    """Downloads a file of the notebooks once for all of them, or its copy when that fails.
+
+    Args:
+        url: The file's URL, below SAMPLES.
+
+    Returns:
+        The file's bytes; None when neither can be downloaded.
+    """
+    for source in (url, url.replace(SAMPLES, SAMPLE_COPIES)):
+        try:
+            with urllib.request.urlopen(source, timeout=60) as response:
+                return response.read()
+        except OSError as error:
+            print(f"{source}: {error}")
+    return None
+
+
+def serve_sample(route):
+    """Answers a notebook's request for a file of SAMPLES.
+
+    Args:
+        route: The Playwright route of the request.
+    """
+    body = sample(route.request.url)
+    if body is None:
+        route.continue_()  # the notebook reports the server's error
+    else:
+        route.fulfill(body=body, headers={"Access-Control-Allow-Origin": "*"})
+
+
 def run_notebook(browser, base_url, name, cells):
     """Runs all the cells of a notebook of the site.
 
@@ -71,6 +109,7 @@ def run_notebook(browser, base_url, name, cells):
         The text of the errors shown by the notebook; empty when there are none.
     """
     page = browser.new_page(viewport={"width": 1400, "height": 1000})
+    page.context.route(f"{SAMPLES}/**", serve_sample)
     page.goto(f"{base_url}/notebooks/index.html?path={name}")
     page.wait_for_selector(".jp-Notebook .jp-CodeCell", timeout=TIMEOUT_MS)
     page.get_by_role("menuitem", name="Run", exact=True).click()
