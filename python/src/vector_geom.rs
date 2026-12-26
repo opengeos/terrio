@@ -73,48 +73,47 @@ pub(crate) fn layer_with_list_types(
             .collect();
         return pick(items);
     }
-    let mut source_lists: Vec<Option<crate::vector::ListTypes>> = Vec::new();
-    let all = if let Ok(l) = src.cast::<PyLayer>() {
+    let all: Vec<(Layer, crate::vector::ListTypes)> = if let Ok(l) = src.cast::<PyLayer>() {
         let b = l.borrow();
-        source_lists.push(Some(b.list_types.clone()));
-        vec![b.resolved().into_owned()]
+        vec![(b.resolved().into_owned(), b.list_types.clone())]
     } else if let Ok(ds) = src.cast::<PyVectorDataset>() {
-        let pairs = ds.borrow().layer_copies_with_list_types(py);
-        let mut out = Vec::with_capacity(pairs.len());
-        for (layer, lt) in pairs {
-            source_lists.push(Some(lt));
-            out.push(layer);
-        }
-        out
+        ds.borrow().layer_copies_with_list_types(py)
     } else if src.cast::<pyo3::types::PyList>().is_ok() || src.cast::<pyo3::types::PyTuple>().is_ok() {
         let items: Vec<Bound<'_, PyAny>> = src.extract()?;
         if !items.is_empty() && items.iter().all(|i| i.cast::<PyLayer>().is_ok()) {
-            let mut out = Vec::with_capacity(items.len());
-            for item in &items {
-                let lb = item.cast::<PyLayer>()?.borrow();
-                source_lists.push(Some(lb.list_types.clone()));
-                out.push(lb.resolved().into_owned());
-            }
-            out
+            items
+                .iter()
+                .map(|item| {
+                    let lb = item.cast::<PyLayer>()?.borrow();
+                    Ok((lb.resolved().into_owned(), lb.list_types.clone()))
+                })
+                .collect::<PyResult<_>>()?
         } else {
-            crate::vector::layers_from_object(src, None, None)?
+            crate::vector::layers_from_object(src, None, None)?.into_iter().map(|l| (l, Default::default())).collect()
         }
     } else {
-        crate::vector::layers_from_object(src, None, None)?
+        crate::vector::layers_from_object(src, None, None)?.into_iter().map(|l| (l, Default::default())).collect()
     };
-    let mut list_by_name: std::collections::HashMap<String, crate::vector::ListTypes> =
-        all.iter().zip(source_lists.into_iter().flatten()).map(|(l, lt)| (l.name.clone(), lt)).collect();
-    let selected = match &layer {
-        Some(name) => terrio::ops::vector_filter::select_layers(all, std::slice::from_ref(name)).py()?,
+    let items = match &layer {
         None => all,
+        Some(name) => {
+            let mut by_name: std::collections::HashMap<String, std::collections::VecDeque<crate::vector::ListTypes>> =
+                std::collections::HashMap::new();
+            let mut layers = Vec::with_capacity(all.len());
+            for (l, lt) in all {
+                by_name.entry(l.name.clone()).or_default().push_back(lt);
+                layers.push(l);
+            }
+            terrio::ops::vector_filter::select_layers(layers, std::slice::from_ref(name))
+                .py()?
+                .into_iter()
+                .map(|l| {
+                    let lt = by_name.get_mut(&l.name).and_then(std::collections::VecDeque::pop_front).unwrap_or_default();
+                    (l, lt)
+                })
+                .collect()
+        }
     };
-    let items = selected
-        .into_iter()
-        .map(|l| {
-            let lt = list_by_name.remove(&l.name).unwrap_or_default();
-            (l, lt)
-        })
-        .collect();
     pick(items)
 }
 

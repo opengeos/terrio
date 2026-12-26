@@ -308,6 +308,8 @@ def test_list_types_preserved_across_new_vector_ops(tmp_path):
     assert terrio.centroid(src).list_types == {"ints": "IntegerList"}
     assert terrio.vertices(src).list_types == {"ints": "IntegerList"}
     assert terrio.clean(src).list_types == {"ints": "IntegerList"}
+    assert terrio.buffer(src, 0.1, quadrant_segments=4).list_types == {"ints": "IntegerList"}
+    assert terrio.dissolve(src).list_types == {}
     assert terrio.overlay(src, src).list_types == {
         "a_ints": "IntegerList",
         "b_ints": "IntegerList",
