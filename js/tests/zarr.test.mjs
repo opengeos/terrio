@@ -9,7 +9,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-const zarr = createRequire(import.meta.url)(process.env.TERRIO_JS_ZARR_PKG ?? "../pkg-node/zarr/terrio.js");
+const require = createRequire(import.meta.url);
+const pkg = require.resolve(process.env.TERRIO_JS_ZARR_PKG ?? "../pkg-node/zarr/terrio.js");
+const zarr = require(pkg);
+
+test("terrio-js/zarr leaves the CRS engine out", () => {
+  // A name of the EPSG database, 5 MB that one call of the engine links into the module.
+  assert.ok(!readFileSync(pkg.replace(/\.js$/, "_bg.wasm")).includes("Kertau"));
+});
 
 /// A Zarr v3 store of one array `a`, 2 x 64 x 64 uint16 in chunks of 1 x 32 x 32, value
 /// `b * 10000 + row * 100 + col`, with a CRS code and a transform.

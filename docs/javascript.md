@@ -172,7 +172,7 @@ snapshot:
 
 | Module | `.wasm` | gzip | Brotli |
 |---|---|---|---|
-| `terrio-js/zarr` | 0.53 MB | 0.23 MB | 0.19 MB |
+| `terrio-js/zarr` | 0.83 MB | 0.35 MB | 0.28 MB |
 
 ## GeoTIFF alone: `terrio-js/cog`
 

@@ -2973,6 +2973,11 @@ fn proj_crs_of<const ENGINE: bool>(sets: &[&Value]) -> Option<CrsInfo> {
         let quoted = quote_text(&e.to_string());
         crate::warnings::warn(format!("Zarr: proj:wkt2 {what} ({})", truncated(&quoted, 200)));
     }
+    // Nothing is unread without the engine, but the compiler has to see it: this call alone would link
+    // the engine and its EPSG database, 5 MB, into terrio-js/zarr.
+    if !ENGINE {
+        return crs;
+    }
     crs.or_else(|| kept.map(|i| crate::crs::SpatialRef::from_wkt(unread[i].0.trim()).to_crs_info()))
 }
 
