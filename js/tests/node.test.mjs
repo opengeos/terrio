@@ -5052,8 +5052,8 @@ test("clipRaster clips by bbox, geometry, template, alpha and preserves masks", 
   const tiffBytes = raster.toBytes("src.tif");
   for (const src of [raster, tiffBytes, { bytes: tiffBytes, filename: "src.tif" }]) {
     const out = terrio.clipRaster(src, { bbox: [10, 50, 40, 80] });
-    assert.deepEqual([out.width, out.height, out.bands], [3, 3, 1]);
-    assert.deepEqual(out.geoTransform, [10, 10, 0, 80, 0, -10]);
+    assert.deepEqual([out.width, out.height, out.count], [3, 3, 1]);
+    assert.deepEqual(Array.from(out.transform), [10, 10, 0, 80, 0, -10]);
     assert.deepEqual(Array.from(out.readBand(1)), [22, 23, 24, 32, 33, 34, 42, 43, 44]);
     out.free();
   }
@@ -5070,7 +5070,7 @@ test("clipRaster clips by bbox, geometry, template, alpha and preserves masks", 
   bboxOnly.free();
   // addAlpha appends an alpha band that is 0 outside the polygon.
   const withAlpha = terrio.clipRaster(raster, { geometry: triangle, geometryCrs: "EPSG:3857", addAlpha: true });
-  assert.equal(withAlpha.bands, 2);
+  assert.equal(withAlpha.count, 2);
   const alpha = Array.from(withAlpha.readBand(2));
   assert.equal(alpha[0], 255);
   assert.equal(alpha[8], 0);
@@ -5083,7 +5083,7 @@ test("clipRaster clips by bbox, geometry, template, alpha and preserves masks", 
       { type: "Feature", properties: { keep: 0 }, geometry: { type: "Polygon", coordinates: [[[60, 10], [90, 10], [90, 40], [60, 40], [60, 10]]] } },
     ],
   };
-  const tmpl = terrio.fromGeoJSON(template, "EPSG:3857");
+  const tmpl = terrio.fromGeoJSON(template, undefined, "EPSG:3857");
   const byVec = terrio.clipRaster(raster, { like: tmpl, likeWhere: "keep=1" });
   assert.deepEqual(Array.from(byVec.readBand(1)), [22, 23, 24, 32, 33, 34, 42, 43, 44]);
   byVec.free();
@@ -5105,11 +5105,11 @@ test("clipRaster clips by bbox, geometry, template, alpha and preserves masks", 
     readFileSync(new URL("../../crates/terrio/tests/data/cog_copy/mask_after_overviews.tif", import.meta.url)),
     "m.tif",
   );
-  const [x0, dx, , y0, , dy] = masked.geoTransform;
+  const [x0, dx, , y0, , dy] = masked.transform;
   const subBbox = [x0, y0 + 2 * dy, x0 + 2 * dx, y0];
   const maskedClip = terrio.clipRaster(masked, { bbox: subBbox });
   assert.deepEqual([maskedClip.width, maskedClip.height], [2, 2]);
-  assert.equal(maskedClip.readResampledMasks({}).length, 4);
+  assert.equal(maskedClip.readResampledMasks({ size: [2, 2], bands: [1] }).length, 4);
   assert.ok(maskedClip.toBytes("clipped.tif").length > 0);
   assert.throws(() => maskedClip.toBytes("clipped.png"), /mask/i);
   maskedClip.free();

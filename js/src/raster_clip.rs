@@ -39,7 +39,7 @@ struct Args {
 /// `likeLayer`, `likeWhere` and `likeSql` select/filter a vector template.
 ///
 /// A bounding box, any region with `onlyBbox: true`, or an axis-aligned rectangular polygon keeps
-/// the window it covers and preserves any source dataset mask. Any other polygon, or
+/// the window it covers and, without `addAlpha`, preserves any source dataset mask. Any other polygon, or
 /// `addAlpha: true`, keeps pixels touched by the polygon and sets the rest to nodata (or 0 without
 /// one; alpha 0 with `addAlpha: true`). Pass `allowBboxOutsideSource: true` to allow the region to
 /// extend beyond the raster.
