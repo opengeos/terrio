@@ -599,9 +599,10 @@ mod tests {
         let split: Vec<&str> = [&all[..10], &["props.a", "props.b", "props.none", "other"]].concat();
         // The rows kept, the columns of the source written, and the name of the second field joined.
         type Case<'a> = (&'a str, Translate, fn(usize) -> bool, &'a [&'a str], &'a str);
-        let cases: [Case; 4] = [
+        let cases: [Case; 5] = [
             ("all", t(), |_| true, &all, "zone"),
             ("a field with the name of a struct", t(), |_| true, &split, "props"),
+            ("a field with the name of a struct in another case", t(), |_| true, &split, "Props"),
             ("select and where", few(), |i| i > 5 && i % 9 != 0, &["embedding", "id"], "zone"),
             ("clip", clip(), |i| (16..46).contains(&i), &all, "zone"),
         ];

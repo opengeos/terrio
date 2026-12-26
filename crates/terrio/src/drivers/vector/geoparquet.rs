@@ -932,7 +932,7 @@ impl ParquetStream {
             .iter()
             .zip(&roots)
             .map(|(c, r)| {
-                whole_structs.is_some_and(|beside| !beside.iter().any(|f| f.name == *r.name()))
+                whole_structs.is_some_and(|beside| !beside.iter().any(|f| f.name.eq_ignore_ascii_case(r.name())))
                     && path(&c[0]).len() > 1
                     && c.len() == struct_leaves(r.data_type())
                     && !taken(r.name())
