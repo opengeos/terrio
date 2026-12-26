@@ -7,6 +7,113 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
+/// Whether a command writes output files or datasets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WritesOutput {
+    Never,
+    Optional,
+    Always,
+}
+
+impl WritesOutput {
+    /// Returns the catalog string representation for this classification.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Never => "never",
+            Self::Optional => "optional",
+            Self::Always => "always",
+        }
+    }
+}
+
+/// Leaf commands (relative to root `terrio`) that never write output files or datasets.
+const NEVER_WRITES_OUTPUT: &[&[&str]] = &[
+    &["check"],
+    &["compare"],
+    &["crs"],
+    &["dataset-files"],
+    &["formats"],
+    &["gpkg-tables"],
+    &["gpkg-validate"],
+    &["hsextract"],
+    &["hsinfo"],
+    &["identify"],
+    &["info"],
+    &["list-crs"],
+    &["mdinfo"],
+    &["mdread"],
+    &["validate-cog"],
+    &["vsi", "list"],
+    &["vsi", "sozip", "list"],
+    &["vsi", "sozip", "validate"],
+    &["lineref", "get-coord"],
+    &["lineref", "get-pos"],
+];
+
+/// Leaf commands (relative to root `terrio`) that optionally write output files or datasets.
+const OPTIONAL_WRITES_OUTPUT: &[&[&str]] = &[&["enhance"], &["export-schema"], &["pipeline"], &["pixel-info"], &["preview"], &["xyz"]];
+
+/// Returns the exposed child subcommands of `command` in sorted order by name.
+fn exposed_children(command: &Command) -> Vec<Command> {
+    let mut children: Vec<_> = command.get_subcommands().filter(|c| exposed(c)).cloned().collect();
+    children.sort_by(|a, b| a.get_name().cmp(b.get_name()));
+    children
+}
+
+/// Classifies a leaf command at `path`.
+fn leaf_writes_output(path: &[String]) -> WritesOutput {
+    let leaf: Vec<&str> = path.get(1..).unwrap_or_default().iter().map(String::as_str).collect();
+    if NEVER_WRITES_OUTPUT.contains(&leaf.as_slice()) {
+        WritesOutput::Never
+    } else if OPTIONAL_WRITES_OUTPUT.contains(&leaf.as_slice()) {
+        WritesOutput::Optional
+    } else {
+        WritesOutput::Always
+    }
+}
+
+/// Aggregates child `WritesOutput` classifications for a non-empty parent command.
+fn aggregate_writes_output(children: impl IntoIterator<Item = WritesOutput>) -> WritesOutput {
+    let mut all_never = true;
+    let mut all_always = true;
+    for writes in children {
+        match writes {
+            WritesOutput::Never => all_always = false,
+            WritesOutput::Always => all_never = false,
+            WritesOutput::Optional => {
+                all_never = false;
+                all_always = false;
+            }
+        }
+    }
+    if all_never {
+        WritesOutput::Never
+    } else if all_always {
+        WritesOutput::Always
+    } else {
+        WritesOutput::Optional
+    }
+}
+
+/// Classifies whether `command` at `path` writes output files or datasets.
+fn writes_output(command: &Command, path: &[String]) -> WritesOutput {
+    let children = exposed_children(command);
+    if children.is_empty() {
+        leaf_writes_output(path)
+    } else {
+        aggregate_writes_output(children.iter().map(|child| {
+            let mut child_path = path.to_vec();
+            child_path.push(child.get_name().to_string());
+            writes_output(child, &child_path)
+        }))
+    }
+}
+
+/// Classifies whether a top-level `command` writes output files or datasets.
+pub(crate) fn command_writes_output(command: &Command) -> WritesOutput {
+    writes_output(command, &["terrio".into(), command.get_name().into()])
+}
+
 /// Builds the root clap command with parser tables ready for inspection.
 fn root() -> Command {
     let mut command = crate::Cli::command();
@@ -71,37 +178,39 @@ pub(crate) fn requested(args: &[OsString]) -> Option<Value> {
         return None;
     }
     Some(json!({
-        "schema_version": "0.1.62",
+        "schema_version": "0.1.63",
         "unstable": true,
         "program": "terrio",
         "version": env!("CARGO_PKG_VERSION"),
-        "command": describe(command, &path),
+        "command": describe(command, &path).0,
     }))
 }
 
-/// Recursively describes `command` and its subcommands as a JSON catalog object.
-fn describe(command: &Command, path: &[String]) -> Value {
-    let mut children: Vec<_> =
-        if path.len() == 1 { commands().collect() } else { command.get_subcommands().filter(|c| exposed(c)).cloned().collect() };
-    children.sort_by(|a, b| a.get_name().cmp(b.get_name()));
-    let children: Vec<_> = children
-        .into_iter()
-        .map(|child| {
-            let mut path = path.to_vec();
-            path.push(child.get_name().to_string());
-            describe(&child, &path)
-        })
-        .collect();
+/// Recursively describes `command` and its subcommands as a JSON catalog object,
+/// returning both the JSON node and its aggregated `WritesOutput` classification.
+fn describe(command: &Command, path: &[String]) -> (Value, WritesOutput) {
+    let mut children = Vec::new();
+    let mut child_writes = Vec::new();
+    for child in exposed_children(command) {
+        let mut child_path = path.to_vec();
+        child_path.push(child.get_name().to_string());
+        let (child_json, writes) = describe(&child, &child_path);
+        children.push(child_json);
+        child_writes.push(writes);
+    }
+    let writes = if child_writes.is_empty() { leaf_writes_output(path) } else { aggregate_writes_output(child_writes) };
     let arg_conflicts = conflicts(command);
     let arguments: Vec<_> = command.get_arguments().map(|arg| argument(arg, path, &arg_conflicts)).collect();
-    json!({
+    let node = json!({
         "name": command.get_name(),
         "path": path,
         "description": command.get_long_about().or_else(|| command.get_about()).map(ToString::to_string).unwrap_or_default(),
         "aliases": command.get_all_aliases().collect::<Vec<_>>(),
+        "writes_output": writes.as_str(),
         "arguments": arguments,
         "subcommands": children,
-    })
+    });
+    (node, writes)
 }
 
 /// Determines the schema type string for `arg` within the given command `path`.
@@ -166,6 +275,10 @@ fn value_type(arg: &Arg, path: &[String]) -> &'static str {
         "integer"
     } else if any_type!(f32, f64) {
         "number"
+    } else if any_type!(char, (String, String), [f64; 2], [f64; 4])
+        || (arg.get_action().takes_values() && arg.get_value_parser().possible_values().is_some_and(|mut v| v.next().is_some()))
+    {
+        "string"
     } else {
         "unknown"
     }
@@ -526,5 +639,80 @@ mod tests {
         }
         let result = usage(&["terrio", "--json-usage"]).unwrap();
         check(&result["command"]);
+    }
+
+    /// The catalog entry for the command at `path` relative to `command`.
+    fn find_command<'a>(command: &'a Value, path: &[&str]) -> &'a Value {
+        let mut current = command;
+        for segment in path {
+            current = current["subcommands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|child| child["name"] == *segment)
+                .unwrap_or_else(|| panic!("missing subcommand {segment} in {path:?}"));
+        }
+        current
+    }
+
+    #[test]
+    fn no_argument_has_unknown_type() {
+        fn collect_unknown(command: &Value, offenders: &mut Vec<String>) {
+            for arg in command["arguments"].as_array().unwrap() {
+                if arg["type"] == "unknown" {
+                    offenders.push(format!("{} {}", command["path"], arg["name"]));
+                }
+            }
+            for child in command["subcommands"].as_array().unwrap() {
+                collect_unknown(child, offenders);
+            }
+        }
+
+        let catalog = usage(&["terrio", "--json-usage"]).unwrap();
+        let mut offenders = Vec::new();
+        collect_unknown(&catalog["command"], &mut offenders);
+        assert!(offenders.is_empty(), "arguments with type == \"unknown\": {offenders:?}");
+
+        for (cmd_path, arg_name) in
+            [(&["layer-algebra"][..], "operation"), (&["clean-coverage"][..], "merge_strategy"), (&["pipeline"][..], "input_kind")]
+        {
+            let cmd = find_command(&catalog["command"], cmd_path);
+            let arg = catalog_argument(cmd["arguments"].as_array().unwrap(), arg_name);
+            assert!(!arg["choices"].as_array().unwrap().is_empty(), "{cmd_path:?} {arg_name} has empty choices");
+        }
+    }
+
+    #[test]
+    fn writes_output_matches_leaf_classification_and_aggregates_parents() {
+        let catalog = usage(&["terrio", "--json-usage"]).unwrap();
+        let root_cmd = &catalog["command"];
+
+        for (cmd_path, expected) in [
+            (&["info"][..], "never"),
+            (&["vsi", "list"][..], "never"),
+            (&["lineref", "get-pos"][..], "never"),
+            (&["enhance"][..], "optional"),
+            (&["export-schema"][..], "optional"),
+            (&["pixel-info"][..], "optional"),
+            (&["warp"][..], "always"),
+            (&["vsi", "copy"][..], "always"),
+            (&[][..], "optional"),
+            (&["vsi"][..], "optional"),
+            (&["vsi", "sozip"][..], "optional"),
+            (&["lineref"][..], "optional"),
+            (&["filter"][..], "always"),
+            (&["vpc"][..], "always"),
+        ] {
+            let cmd = find_command(root_cmd, cmd_path);
+            assert_eq!(cmd["writes_output"], expected, "unexpected writes_output for {cmd_path:?}");
+        }
+
+        for (table, expected) in [(NEVER_WRITES_OUTPUT, "never"), (OPTIONAL_WRITES_OUTPUT, "optional")] {
+            for path in table {
+                let cmd = find_command(root_cmd, path);
+                assert!(cmd["subcommands"].as_array().unwrap().is_empty(), "{path:?} is not a leaf command");
+                assert_eq!(cmd["writes_output"], expected, "unexpected writes_output for {path:?}");
+            }
+        }
     }
 }

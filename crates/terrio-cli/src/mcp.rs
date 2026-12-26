@@ -36,25 +36,6 @@ const INSTRUCTIONS: &str = "terrio reads, writes and converts geospatial rasters
 - Inputs can be local paths, URLs, cloud objects (s3://, gs://, az://) or zip members; most commands write local output files, while `vsi`, and commands writing a raster to a GeoTIFF, a COG or a Zarr store (.zarr), or a vector layer to a GeoParquet file, can also write S3 and Azure objects. Use absolute paths for local files.\n\
 - Start with info (--json) to see what a dataset holds; formats lists the formats terrio reads and writes.";
 
-/// Commands that only read: they write no file.
-const READ_ONLY: &[&str] = &[
-    "info",
-    "formats",
-    "crs",
-    "list-crs",
-    "mdinfo",
-    "mdread",
-    "hsinfo",
-    "hsextract",
-    "compare",
-    "validate-cog",
-    "gpkg-validate",
-    "gpkg-tables",
-    "identify",
-    "dataset-files",
-    "check",
-];
-
 type RpcError = (i64, String);
 
 const PARSE_ERROR: i64 = -32700;
@@ -668,7 +649,7 @@ fn tool_list() -> Vec<Value> {
     commands()
         .map(|mut c| {
             let name = c.get_name().to_string();
-            let ro = READ_ONLY.contains(&name.as_str());
+            let ro = crate::usage::command_writes_output(&c) == crate::usage::WritesOutput::Never;
             let mut description = c.render_long_help().to_string().trim_end().to_string();
             // A group of subcommands (`vsi list`, `vsi sozip create`...): each one's help too.
             push_subcommand_help(&mut description, &name, &mut c);
@@ -786,6 +767,34 @@ mod tests {
         let convert = tools.iter().find(|t| t["name"] == "convert").unwrap();
         assert_eq!(convert["annotations"]["readOnlyHint"], false);
         assert_eq!(convert["annotations"]["idempotentHint"], false);
+        let mut read_only: Vec<&str> =
+            tools.iter().filter(|t| t["annotations"]["readOnlyHint"] == true).map(|t| t["name"].as_str().unwrap()).collect();
+        read_only.sort();
+        assert_eq!(
+            read_only,
+            [
+                "check",
+                "compare",
+                "crs",
+                "dataset-files",
+                "formats",
+                "gpkg-tables",
+                "gpkg-validate",
+                "hsextract",
+                "hsinfo",
+                "identify",
+                "info",
+                "list-crs",
+                "mdinfo",
+                "mdread",
+                "validate-cog",
+            ]
+        );
+        for grouped in ["vsi", "lineref"] {
+            let tool = tools.iter().find(|t| t["name"] == grouped).unwrap();
+            assert_eq!(tool["annotations"]["readOnlyHint"], false);
+            assert_eq!(tool["annotations"]["idempotentHint"], false);
+        }
     }
 
     #[test]
