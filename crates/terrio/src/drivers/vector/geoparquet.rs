@@ -1842,6 +1842,8 @@ pub(crate) struct ParquetEncoder {
     kinds: Vec<Kind>,
     /// The attribute columns, when the source's are written as they are rather than from the features.
     stored: Option<StoredColumns>,
+    /// The first field written from the features: those before it are stored.
+    first: usize,
     bbox_fields: Fields,
     schema: Arc<Schema>,
     crs: Option<Value>,
@@ -2081,15 +2083,15 @@ impl ParquetEncoder {
         let kinds: Vec<Kind> = fields.iter().enumerate().map(|(i, f)| column_kind(profile, i, f)).collect();
         let bbox_fields: Fields = ["xmin", "ymin", "xmax", "ymax"].iter().map(|n| Field::new(*n, DataType::Float32, false)).collect();
         let stored = profile.stored.clone();
-        let mut schema_fields: Vec<Field> = match &stored {
-            Some(stored) => stored.fields().cloned().collect(),
-            None => fields.iter().zip(&kinds).map(|(f, k)| Field::new(&f.name, k.data_type(), true)).collect(),
-        };
+        let first = stored.as_ref().map_or(0, |s| fields.len() - s.joined);
+        let mut schema_fields: Vec<Field> = stored.iter().flat_map(|s| s.fields().cloned()).collect();
+        schema_fields.extend(fields.iter().zip(&kinds).skip(first).map(|(f, k)| Field::new(&f.name, k.data_type(), true)));
         schema_fields.push(Field::new("geometry", DataType::Binary, true));
         schema_fields.push(Field::new("geometry_bbox", DataType::Struct(bbox_fields.clone()), true));
         Self {
             kinds,
             stored,
+            first,
             bbox_fields,
             schema: Arc::new(Schema::new(schema_fields)),
             crs: geo_crs(layer),
@@ -2108,10 +2110,8 @@ impl ParquetEncoder {
         self.options = options.clone();
         let covering = options.covering_name();
         // A repeated column name would write a file that readers cannot use (GDAL writes it).
-        let mut names: Vec<&str> = match &self.stored {
-            Some(stored) => stored.fields().map(|f| f.name().as_str()).collect(),
-            None => layer.schema.fields().iter().map(|f| f.name.as_str()).collect(),
-        };
+        let attributes = self.schema.fields().len() - 2;
+        let mut names: Vec<&str> = self.schema.fields().iter().take(attributes).map(|f| f.name().as_str()).collect();
         for (option, name) in [("GEOMETRY_NAME", Some(options.geometry_name.as_str())), ("COVERING_BBOX_NAME", covering.as_deref())] {
             let Some(name) = name else { continue };
             if names.contains(&name) {
@@ -2254,10 +2254,10 @@ impl ParquetEncoder {
 
     fn batch(&self, chunk: &[Feature]) -> Result<EncodedBatch> {
         // The columns, built in parallel.
-        let mut columns: Vec<ArrayRef> = match &self.stored {
-            Some(stored) => stored.columns(chunk)?,
-            None => crate::par::map_range(self.kinds.len(), |i| self.kinds[i].build(chunk, i)).into_iter().collect::<Result<_>>()?,
-        };
+        let mut columns = self.stored.as_ref().map(|s| s.columns(chunk)).transpose()?.unwrap_or_default();
+        for column in crate::par::map_range(self.kinds.len() - self.first, |i| self.kinds[self.first + i].build(chunk, self.first + i)) {
+            columns.push(column?);
+        }
         let mut wkb = BinaryBuilder::new();
         let mut bounds = [Float32Builder::new(), Float32Builder::new(), Float32Builder::new(), Float32Builder::new()];
         let mut valid = Vec::with_capacity(chunk.len());

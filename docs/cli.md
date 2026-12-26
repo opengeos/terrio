@@ -3806,10 +3806,10 @@ no match. The relations are planar, in XY, and those of an invalid polygon are n
 with `make-valid`. Both layers need the same CRS: reproject one with `convert --t-srs` otherwise.
 
 `RIGHT` is held in memory. The input is read a chunk at a time where `convert` does; from a
-GeoPackage or GeoParquet file, an inner join reads only the features near `RIGHT`. A GeoParquet output is
-written from the features: a `Float32` column becomes `Float64` and a fixed-size list a list, while
-the values of an embedding stay `Float32` (see [GeoParquet](formats.md#vectors)). With `--append`, a
-list is JSON text.
+GeoPackage or GeoParquet file, an inner join reads only the features near `RIGHT`. Between GeoParquet
+files, each column of the input keeps its type, such as the lists of an embedding (see
+[GeoParquet](formats.md#vectors)); those of `RIGHT` are written from its features, where a `Float32`
+is a `Float64`. With `--append`, a list is JSON text.
 
 In Python, `terrio.spatial_join(left, right, dst=None, *, predicate="intersects", how="inner",
 layer=None, right_layer=None)` returns a `Layer`, or writes the file `dst`, a new one, without
