@@ -1,5 +1,5 @@
 //! The `PointCloud`, `PointCloudFile` and `PointCloudWriter` classes: LAS, LAZ, COPC, EPT, PLY
-//! and E57 point clouds.
+//! and E57 point clouds, and VPC indexes of their tiles.
 
 use crate::Detach;
 use crate::{PyResultExt, crs_string, invalid};
@@ -29,11 +29,13 @@ pub struct PyPointCloud {
     pub(crate) inner: PointCloud,
 }
 
-/// An open point cloud (LAS, LAZ, COPC, EPT, PLY or E57): its header is read, its points on
+/// An open point cloud (LAS, LAZ, COPC, EPT, VPC, PLY or E57): its header is read, its points on
 /// demand, whole (`read`) or in chunks (`chunks`).
 ///
 /// Remote COPC files and EPT datasets are read in place: `read` fetches only the octree nodes
-/// that intersect the bounds asked for, down to the level asked for.
+/// that intersect the bounds asked for, down to the level asked for. The tiles of a virtual point
+/// cloud (`.vpc`) are opened only as their points are read, and only those that meet the bounds;
+/// `template` opens the first tile, for its dimensions, when none has been opened.
 #[pyclass(module = "terrio", name = "PointCloudFile")]
 pub struct PyPointCloudFile {
     inner: PointCloudReader,
@@ -116,7 +118,9 @@ fn read_options(
 ///     path: A LAS, LAZ, COPC, PLY or E57 file, or an EPT dataset's `ept.json` (or an `ept://`
 ///         path): a path or URL (`https://`, `s3://`, `gs://`, `az://`), or a zip archive
 ///         member. Remote COPC files and EPT datasets are read in place; other remote files are
-///         downloaded.
+///         downloaded. Or a virtual point cloud (`.vpc`, not in an archive), whose tiles are read
+///         as one point cloud: they must share a CRS and dimensions. Its `dimensions` are those
+///         the VPC lists until a tile is opened (by a read or `template()`), then that tile's.
 ///
 /// Returns:
 ///     PointCloudFile: The open file.
@@ -126,7 +130,7 @@ pub(crate) fn open_points(py: Python<'_>, path: &str) -> PyResult<PyPointCloudFi
     Ok(PyPointCloudFile { inner })
 }
 
-/// Reads the points of a point cloud (LAS, LAZ, COPC, EPT, PLY or E57).
+/// Reads the points of a point cloud (LAS, LAZ, COPC, EPT, VPC, PLY or E57).
 ///
 /// Args:
 ///     path: The file's path or URL, as for `open_points`.
@@ -333,7 +337,7 @@ pub(crate) fn append_points(
 
 #[pymethods]
 impl PyPointCloudFile {
-    /// `"LAS"`, `"LAZ"`, `"COPC"`, `"EPT"`, `"PLY"` or `"E57"`.
+    /// `"LAS"`, `"LAZ"`, `"COPC"`, `"EPT"`, `"VPC"`, `"PLY"` or `"E57"`.
     #[getter]
     fn format(&self) -> &'static str {
         self.inner.format_name()
@@ -1937,6 +1941,28 @@ pub(crate) fn merge_points(py: Python<'_>, clouds: Vec<PyRef<'_, PyPointCloud>>)
     Ok(PyPointCloud { inner: py.detach_result(|| filters::merge(&clouds)).py()? })
 }
 
+/// Indexes point cloud tiles in a virtual point cloud (`.vpc`), as `pdal_wrench build_vpc` does: a
+/// STAC ItemCollection with each tile's footprint, point count, dimensions, CRS and link.
+/// `open_points` reads it as one point cloud, and so do PDAL (`readers.stac`) and QGIS.
+///
+/// Only the tiles' headers are read, except that a remote LAS or LAZ file that is not COPC is
+/// downloaded whole. Local tiles are linked relative to the folder of `dst`, remote ones by the
+/// location given. An existing `dst` is replaced.
+///
+/// Args:
+///     inputs: The tiles: LAS, LAZ or COPC files, EPT datasets (paths or URLs), or local folders,
+///         which stand for the LAS and LAZ files in them (not those of their subfolders). They
+///         must share a CRS, and dimensions too to be read as one point cloud (which is not
+///         checked here).
+///     dst: The local `.vpc` file to write.
+///
+/// Returns:
+///     int: The number of tiles indexed.
+#[pyfunction]
+pub(crate) fn build_vpc(py: Python<'_>, inputs: Vec<String>, dst: &str) -> PyResult<usize> {
+    crate::with_warnings(py, || pointcloud::build_vpc(&inputs, dst))
+}
+
 /// Registers the point cloud functions and classes.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyPointCloud>()?;
@@ -1950,5 +1976,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(convert_points, m)?)?;
     m.add_function(wrap_pyfunction!(merge_points, m)?)?;
     m.add_function(wrap_pyfunction!(append_points, m)?)?;
+    m.add_function(wrap_pyfunction!(build_vpc, m)?)?;
     Ok(())
 }

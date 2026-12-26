@@ -530,3 +530,19 @@ fn vpc_resolves_symlinks_before_parent_components() {
     assert_eq!(vpc["features"][0]["properties"]["pc:count"], 10);
     assert_eq!(vpc["features"][0]["assets"]["data"]["href"], "./tile.las");
 }
+
+#[test]
+fn vpc_links_a_local_ept_path_relative_to_its_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("index")).unwrap();
+    let ept = write(&common::cloud(100, 1), &dir.path().join("tiles/ept.json"));
+    let folder = ept.strip_suffix("/ept.json").or_else(|| ept.strip_suffix("\\ept.json")).unwrap();
+    let output = dir.path().join("index/a.vpc").to_str().unwrap().to_string();
+
+    // By its folder or its `ept.json`.
+    for input in [format!("ept://{folder}"), format!("ept://{ept}")] {
+        pointcloud::build_vpc(&[input], &output).unwrap();
+        assert_eq!(read(&output)["features"][0]["assets"]["data"]["href"], "./../tiles/ept.json");
+        assert_eq!(pointcloud::read_points(&output, &Default::default()).unwrap().len(), 100);
+    }
+}

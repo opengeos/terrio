@@ -140,6 +140,7 @@ __all__ = [
     "convert_points",
     "merge_points",
     "append_points",
+    "build_vpc",
     "tiff_tags",
     "tiff_infers_cog_layout",
     "gdal_compat",
@@ -2007,6 +2008,7 @@ def convert_points(
     append: bool = False,
 ) -> None: ...
 def merge_points(clouds: Sequence[PointCloud]) -> PointCloud: ...
+def build_vpc(inputs: Sequence[str], dst: str) -> int: ...
 def append_points(
     dataset: str,
     inputs: Sequence[str],

@@ -2820,11 +2820,16 @@ that case; all other viewshed cases compare every pixel.
 count, dimensions, CRS and link. PDAL (`readers.stac`) and QGIS read it. Inputs are LAS, LAZ or COPC
 files, EPT datasets, folders of LAS and LAZ files (not their subfolders) or `@FILE` lists. Only headers
 are read, but a remote LAS or LAZ file that is not COPC is downloaded whole. Every tile must have the
-same CRS. Statistics and overviews are not written, and terrio does not yet read points from a VPC.
+same CRS. Statistics and overviews are not written.
+
+`info`, `convert` and `filter` read a `.vpc` as one point cloud. A tile is opened only as its points are
+read, and only if it meets `--bounds`; when none does, `convert` and `filter` may open the first one for
+its dimensions. The tiles must share a CRS and dimensions; `vpc build` checks only the CRS.
 
 ```sh
 terrio vpc build tiles/ -o tiles.vpc
 terrio vpc build a.copc.laz https://host/b.copc.laz -o two.vpc
+terrio convert tiles.vpc area.laz --bounds 500000 4000000 500100 4000100
 ```
 
 ## contour
