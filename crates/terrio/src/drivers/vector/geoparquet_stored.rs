@@ -416,6 +416,16 @@ mod tests {
         Box::new(crate::ops::vector_clip::ClipRegion::bbox(bounds, None).unwrap())
     }
 
+    /// A column of the source, or a member of its struct `props` written on its own, null where that is.
+    fn written_column(source: &RecordBatch, name: &str) -> ArrayRef {
+        match name {
+            "props.a" => Arc::new((0..ROWS).map(|i| (i % 3 != 0 && i % 5 != 0).then_some(i as i8)).collect::<Int8Array>()),
+            "props.b" => Arc::new((0..ROWS).map(|i| (i % 4 != 0 && i % 5 != 0).then(|| i.to_string())).collect::<StringArray>()),
+            "props.none" => Arc::new(NullArray::new(ROWS)),
+            name => source.column_by_name(name).unwrap().clone(),
+        }
+    }
+
     /// Each way to filter, select and change the features, at each chunk size and compression,
     /// writes the values and types of the rows kept as the source has them.
     #[test]
@@ -425,19 +435,8 @@ mod tests {
         write_source(&path("in.parquet"), &source());
         let source = read(&path("in.parquet"));
         let source_types = stored_types(&path("in.parquet"));
-        // The members of a struct written on their own are null where it is.
-        let props = source.column_by_name("props").unwrap().as_any().downcast_ref::<StructArray>().unwrap().clone();
-        let a = (0..ROWS).map(|i| (i % 3 != 0 && i % 5 != 0).then_some(i as i8)).collect::<Int8Array>();
-        let b = (0..ROWS).map(|i| (i % 4 != 0 && i % 5 != 0).then(|| i.to_string())).collect::<StringArray>();
-        assert_eq!(props.null_count(), 20);
-        let column = |name: &str| -> ArrayRef {
-            match name {
-                "props.a" => Arc::new(a.clone()),
-                "props.b" => Arc::new(b.clone()),
-                "props.none" => Arc::new(NullArray::new(ROWS)),
-                name => source.column_by_name(name).unwrap().clone(),
-            }
-        };
+        assert_eq!(source.column_by_name("props").unwrap().null_count(), 20);
+        let column = |name: &str| written_column(&source, name);
         let all = ["id", "embedding", "tags", "small", "unsigned", "single", "at", "price", "kind", "raw", "props"];
         let every = || (0..ROWS).collect::<Vec<_>>();
         let filtered = |keep: fn(&usize) -> bool| (0..ROWS).filter(keep).collect::<Vec<_>>();
@@ -567,7 +566,13 @@ mod tests {
         use crate::vector::{Feature, FieldDef, FieldType, FieldValue, Layer};
         let dir = tempfile::tempdir().unwrap();
         let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
-        write_source(&path("in.parquet"), &source());
+        // A second struct, which keeps its type whatever the names of the fields joined.
+        let (fields, mut arrays, _) = source().into_parts();
+        let props = arrays[fields.index_of("props").unwrap()].clone();
+        let other = Field::new("other", props.data_type().clone(), true);
+        arrays.push(props);
+        let fields: Vec<_> = fields.fields().iter().cloned().chain([Arc::new(other)]).collect();
+        write_source(&path("in.parquet"), &RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), arrays).unwrap());
         let source = read(&path("in.parquet"));
         // Zones that overlap, the last far away: only it has a number that needs 64 bits.
         let zones = [(-0.5, 20.5), (10.5, 45.5), (19.5, 20.5), (60.5, 61.5), (500.0, 501.0)];
@@ -586,16 +591,17 @@ mod tests {
             }
             layer
         };
-        let all = ["id", "embedding", "tags", "small", "unsigned", "single", "at", "price", "kind", "raw", "props"];
+        let all = ["id", "embedding", "tags", "small", "unsigned", "single", "at", "price", "kind", "raw", "props", "other"];
         let t = Translate::default;
         let few = || Translate { select: Some(vec!["embedding".into(), "id".into()]), where_clause: Some("small > -45".into()), ..t() };
         let clip = || Translate { clip: Some(region([15.5, -1.0, 45.5, 2.0])), ..t() };
-        let split: Vec<&str> = [&all[..10], &["props.a", "props.b", "props.none"]].concat();
+        let split: Vec<&str> = [&all[..10], &["props.a", "props.b", "props.none", "other"]].concat();
         // The rows kept, the columns of the source written, and the name of the second field joined.
         type Case<'a> = (&'a str, Translate, fn(usize) -> bool, &'a [&'a str], &'a str);
-        let cases: [Case; 4] = [
+        let cases: [Case; 5] = [
             ("all", t(), |_| true, &all, "zone"),
             ("a field with the name of a struct", t(), |_| true, &split, "props"),
+            ("a field with the name of a struct in another case", t(), |_| true, &split, "Props"),
             ("select and where", few(), |i| i > 5 && i % 9 != 0, &["embedding", "id"], "zone"),
             ("clip", clip(), |i| (16..46).contains(&i), &all, "zone"),
         ];
@@ -646,8 +652,8 @@ mod tests {
                     assert_eq!(days.is_valid(r).then(|| days.value(r)), k.map(|k| 19_723 + k as i32), "{what}");
                 }
                 let rows = UInt32Array::from_iter_values(got.iter().map(|&(i, _)| i as u32));
-                for c in columns.iter().filter(|c| !c.starts_with("props.")) {
-                    let expected = arrow_select::take::take(source.column_by_name(c).unwrap(), &rows, None).unwrap();
+                for c in columns {
+                    let expected = arrow_select::take::take(&written_column(&source, c), &rows, None).unwrap();
                     assert_eq!(of(c).data_type(), expected.data_type(), "{what}: {c}");
                     assert_eq!(of(c), &expected, "{what}: {c}");
                 }
