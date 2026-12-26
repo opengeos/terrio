@@ -170,10 +170,6 @@ impl VectorTranslateOptions {
     #[cfg(feature = "parquet")]
     pub(crate) fn keeps_rows(&self) -> bool {
         use crate::ops::vector_geom::GeometryOp as O;
-        #[cfg(feature = "vector-ops")]
-        if self.join.is_some() {
-            return false;
-        }
         self.sql.is_none()
             && match self.geometry_op {
                 Some(O::Singlepart | O::Vertices | O::Validity) => false,
@@ -285,9 +281,10 @@ pub struct Translator {
     limit: Option<usize>,
     taken: usize,
     next_fid: u64,
-    /// The number of the next feature joined, which the geometry operation may number again.
+    /// The number of the next feature joined, which the geometry operation may number again. `None` when
+    /// they have that of the row they come from (see [`Self::keep_rows`]).
     #[cfg(feature = "vector-ops")]
-    next_joined: u64,
+    next_joined: Option<u64>,
     mapping: Option<Vec<usize>>,
     #[cfg(feature = "vector-ops")]
     clip: Option<crate::ops::vector_clip::Mask>,
@@ -378,7 +375,7 @@ impl Translator {
             taken: 0,
             next_fid: 1,
             #[cfg(feature = "vector-ops")]
-            next_joined: 1,
+            next_joined: Some(1),
             mapping,
             #[cfg(feature = "vector-ops")]
             clip,
@@ -401,11 +398,33 @@ impl Translator {
         &self.schema
     }
 
-    /// The input's field that gives each of the output's, in order, and the output's name. Not for
-    /// the operations that add fields (see [`VectorTranslateOptions::keeps_rows`]).
+    /// The fields joined, the last of the output.
+    #[cfg(feature = "parquet")]
+    pub(crate) fn joined_fields(&self) -> &[crate::vector::FieldDef] {
+        let fields = self.schema.schema.fields();
+        #[cfg(feature = "vector-ops")]
+        if let Some(join) = &self.options.join {
+            return &fields[fields.len() - join.profile().len()..];
+        }
+        &fields[fields.len()..]
+    }
+
+    /// Leaves the features joined the number of the row they come from, by which the writer finds the
+    /// columns kept.
+    #[cfg(feature = "parquet")]
+    pub(crate) fn keep_rows(&mut self) {
+        #[cfg(feature = "vector-ops")]
+        {
+            self.next_joined = None;
+        }
+    }
+
+    /// The input's field that gives each of the output's but those joined, in order, and the output's
+    /// name. Not for the operations that add fields (see [`VectorTranslateOptions::keeps_rows`]).
     #[cfg(feature = "parquet")]
     pub(crate) fn source_fields(&self) -> Vec<(usize, String)> {
-        let fields = self.schema.schema.fields().iter().enumerate();
+        let fields = self.schema.schema.fields();
+        let fields = fields[..fields.len() - self.joined_fields().len()].iter().enumerate();
         fields.map(|(i, f)| (self.mapping.as_ref().map_or(i, |m| m[i]), f.name.clone())).collect()
     }
 
@@ -470,7 +489,7 @@ impl Translator {
         if let Some(join) = &o.join {
             let width = out.schema.len();
             join.extend_schema(&mut out);
-            out.features = join.apply(&out.features, width, &mut self.next_joined);
+            out.features = join.apply(&out.features, width, self.next_joined.as_mut());
         }
         if let Some(op) = &o.geometry_op {
             let base_fields = out.schema.len();

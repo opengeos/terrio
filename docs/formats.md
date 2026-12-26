@@ -1899,8 +1899,8 @@ geometry-column options to distinguish it from coordinate-like attributes.
   input, or `VectorOpenOptions::spatial_filter`) skips the row groups and rows whose covering
   bounding box is outside it.
   A GeoParquet file converted to GeoParquet (`terrio convert`, `terrio.convert`, and the commands
-  that change the geometries one by one, such as `simplify` and `vector-clip`, when streamed) keeps
-  the Arrow type and the values
+  that change the geometries one by one, such as `simplify` and `vector-clip`, or join the fields of
+  another layer to them, `spatial-join`, when streamed) keeps the Arrow type and the values
   of each attribute column, as GDAL does: lists (such as embeddings, `fixed_size_list<float>[768]`)
   and maps, `Float32` and small integers, decimals, dictionaries, and timestamps with their unit
   and time zone. A struct column (`names` of Overture Maps, say) stays one column. Its members are
@@ -1911,7 +1911,7 @@ geometry-column options to distinguish it from coordinate-like attributes.
   is JSON text after `--sql` and the commands named below), with a range of
   features, with `--sql`, with `--append` or an output that is the input
   (including `vector-clip`), by the operations that split features or add fields
-  (`singlepart`, `vertices`, `is-valid`, `spatial-join`), by the commands that combine features
+  (`singlepart`, `vertices`, `is-valid`), by the commands that combine features
   (`dissolve`, and [`concat`](cli.md#concat) of files whose columns differ), where the layer is not [converted as a
   stream](cli.md#convert), for a file with an Arrow `Date64` column, and when
   sorting (`SORT_BY_BBOX=YES` or `sort`) a file with an 8- or 16-bit dictionary

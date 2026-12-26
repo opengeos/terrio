@@ -44,6 +44,8 @@ pub(crate) struct StoredColumns {
     /// The geometry types the `geo` metadata lists first, for features sorted by bounding box: it lists
     /// them in the order of the file.
     pub(crate) type_names: Vec<String>,
+    /// How many fields follow these columns, the last of the layer, written from the features.
+    pub(crate) joined: usize,
 }
 
 impl std::fmt::Debug for StoredColumns {
@@ -68,7 +70,7 @@ impl StoredColumns {
         if columns.iter().any(|(_, f)| contains(f.data_type(), &|dt| *dt == DataType::Date64)) {
             return None;
         }
-        Some(Self { columns, rows: Arc::default(), any_order: false, type_names: Vec::new() })
+        Some(Self { columns, rows: Arc::default(), any_order: false, type_names: Vec::new(), joined: 0 })
     }
 
     fn queue(&self) -> MutexGuard<'_, RowQueue> {
@@ -551,6 +553,103 @@ mod tests {
                     let got = written.column_by_name(c).unwrap();
                     assert_eq!(got.data_type(), expected.data_type(), "{what}: {c}");
                     assert_eq!(got, &expected, "{what}: {c}");
+                }
+            }
+        }
+    }
+
+    /// The columns of the first layer of a join keep their types and values, repeated for each match,
+    /// beside those of the second, at each chunk size, order and encoding of the geometries.
+    #[cfg(feature = "vector-ops")]
+    #[test]
+    fn joined_columns_keep_their_types_and_values() {
+        use crate::ops::spatial_join::{JoinType, SpatialJoin, SpatialPredicate};
+        use crate::vector::{Feature, FieldDef, FieldType, FieldValue, Layer};
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        write_source(&path("in.parquet"), &source());
+        let source = read(&path("in.parquet"));
+        // Zones that overlap, the last far away: only it has a number that needs 64 bits.
+        let zones = [(-0.5, 20.5), (10.5, 45.5), (19.5, 20.5), (60.5, 61.5), (500.0, 501.0)];
+        let right = |second: &str| {
+            let mut layer = Layer::new("zones").with_epsg(4326);
+            let fields = [("small", FieldType::Integer), (second, FieldType::Text), ("day", FieldType::Date)];
+            fields.into_iter().for_each(|(name, t)| layer.schema.add_field(FieldDef::new(name, t)));
+            for (k, (x0, x1)) in zones.into_iter().enumerate() {
+                let number = if k == 4 { 1 << 40 } else { k as i64 };
+                let day = FieldValue::Date(format!("2024-01-0{}", k + 1));
+                layer.features.push(Feature {
+                    fid: 7,
+                    geometry: Some(Geometry::from_wkt(&format!("POLYGON (({x0} -1,{x1} -1,{x1} 2,{x0} 2,{x0} -1))")).unwrap()),
+                    attributes: vec![FieldValue::Integer(number), FieldValue::Text(format!("zone {k}")), day],
+                });
+            }
+            layer
+        };
+        let all = ["id", "embedding", "tags", "small", "unsigned", "single", "at", "price", "kind", "raw", "props"];
+        let t = Translate::default;
+        let few = || Translate { select: Some(vec!["embedding".into(), "id".into()]), where_clause: Some("small > -45".into()), ..t() };
+        let clip = || Translate { clip: Some(region([15.5, -1.0, 45.5, 2.0])), ..t() };
+        let split: Vec<&str> = [&all[..10], &["props.a", "props.b", "props.none"]].concat();
+        // The rows kept, the columns of the source written, and the name of the second field joined.
+        type Case<'a> = (&'a str, Translate, fn(usize) -> bool, &'a [&'a str], &'a str);
+        let cases: [Case; 4] = [
+            ("all", t(), |_| true, &all, "zone"),
+            ("a field with the name of a struct", t(), |_| true, &split, "props"),
+            ("select and where", few(), |i| i > 5 && i % 9 != 0, &["embedding", "id"], "zone"),
+            ("clip", clip(), |i| (16..46).contains(&i), &all, "zone"),
+        ];
+        for (name, translate, kept, columns, second) in cases {
+            for (how, chunk_size, lco) in [
+                (JoinType::Inner, 7, ("COMPRESSION", "ZSTD")),
+                (JoinType::Left, 30, ("COMPRESSION", "SNAPPY")),
+                (JoinType::Inner, crate::stream::DEFAULT_CHUNK, ("GEOMETRY_ENCODING", "GEOARROW")),
+                (JoinType::Left, 7, ("SORT_BY_BBOX", "YES")),
+            ] {
+                let what = format!("{name}, {how:?}, chunks of {chunk_size}, {lco:?}");
+                let join = SpatialJoin::new(&right(second), SpatialPredicate::Intersects, how);
+                let mut options =
+                    ConvertOptions { translate: Translate { join: Some(join), ..translate.clone() }, chunk_size, ..Default::default() };
+                options.open.spatial_filter = options.translate.read_filter("in.parquet");
+                options.write.parquet.set(lco.0, lco.1).unwrap();
+                convert(&path("in.parquet"), &path("out.parquet"), &options).unwrap_or_else(|e| panic!("{what}: {e}"));
+                let mut pairs: Vec<(usize, Option<usize>)> = Vec::new();
+                for i in (0..ROWS).filter(|&i| kept(i)) {
+                    let found: Vec<_> = (0..zones.len()).filter(|&k| zones[k].0 < i as f64 && (i as f64) < zones[k].1).collect();
+                    pairs.extend(found.iter().map(|&k| (i, Some(k))));
+                    if found.is_empty() && how == JoinType::Left {
+                        pairs.push((i, None));
+                    }
+                }
+                let written = read(&path("out.parquet"));
+                let small = if columns.contains(&"small") { "small_right" } else { "small" };
+                let names: Vec<String> = written.schema().fields().iter().map(|f| f.name().clone()).collect();
+                assert_eq!(names, [columns, &[small, second, "day", "geometry", "geometry_bbox"]].concat(), "{what}");
+                let of = |name: &str| written.column_by_name(name).unwrap();
+                let numbers = of(small).as_any().downcast_ref::<Int64Array>().unwrap();
+                let texts = of(second).as_any().downcast_ref::<StringArray>().unwrap();
+                let days = of("day").as_any().downcast_ref::<Date32Array>().unwrap();
+                let ids = of("id").as_any().downcast_ref::<Int64Array>().unwrap();
+                // Sorted by their boxes, the rows are in another order.
+                let got: Vec<_> = (0..written.num_rows())
+                    .map(|r| (ids.value(r) as usize, numbers.is_valid(r).then(|| numbers.value(r) as usize)))
+                    .collect();
+                if lco.0 == "SORT_BY_BBOX" {
+                    let mut sorted = got.clone();
+                    sorted.sort_unstable();
+                    assert_eq!(sorted, pairs, "{what}");
+                } else {
+                    assert_eq!(got, pairs, "{what}");
+                }
+                for (r, (_, k)) in got.iter().enumerate() {
+                    assert_eq!(texts.is_valid(r).then(|| texts.value(r).to_string()), k.map(|k| format!("zone {k}")), "{what}");
+                    assert_eq!(days.is_valid(r).then(|| days.value(r)), k.map(|k| 19_723 + k as i32), "{what}");
+                }
+                let rows = UInt32Array::from_iter_values(got.iter().map(|&(i, _)| i as u32));
+                for c in columns.iter().filter(|c| !c.starts_with("props.")) {
+                    let expected = arrow_select::take::take(source.column_by_name(c).unwrap(), &rows, None).unwrap();
+                    assert_eq!(of(c).data_type(), expected.data_type(), "{what}: {c}");
+                    assert_eq!(of(c), &expected, "{what}: {c}");
                 }
             }
         }

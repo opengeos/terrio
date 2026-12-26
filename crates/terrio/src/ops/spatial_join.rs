@@ -11,6 +11,8 @@ use rstar::{AABB, Envelope as _, RTree};
 
 use super::topology::to_geo;
 use crate::crs::SpatialRef;
+#[cfg(feature = "parquet")]
+use crate::drivers::vector::profile::{FieldProfile, LayerProfile};
 use crate::vector::FieldDef;
 use crate::{Error, Feature, FieldValue, Geometry, Layer, Result};
 
@@ -69,6 +71,9 @@ pub struct SpatialJoin(Arc<Joined>);
 struct Joined {
     crs: SpatialRef,
     fields: Vec<FieldDef>,
+    /// What the values of each field are, which decides the type of its GeoParquet column.
+    #[cfg(feature = "parquet")]
+    profile: Vec<FieldProfile>,
     /// The values of the features that have a geometry, with it.
     rows: Vec<(Shape, Vec<FieldValue>)>,
     index: RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>,
@@ -101,6 +106,8 @@ impl SpatialJoin {
         Self(Arc::new(Joined {
             crs: SpatialRef::from_layer(right),
             fields: right.schema.fields().to_vec(),
+            #[cfg(feature = "parquet")]
+            profile: LayerProfile::of(right).fields,
             rows,
             index: RTree::bulk_load(boxes),
             predicate,
@@ -129,6 +136,12 @@ impl SpatialJoin {
         Ok(())
     }
 
+    /// What the values of each field joined are.
+    #[cfg(feature = "parquet")]
+    pub(crate) fn profile(&self) -> &[FieldProfile] {
+        &self.0.profile
+    }
+
     /// Adds the fields joined to those of `layer`. One whose name `layer` has already, whatever its
     /// case, is named `<name>_right`.
     pub(crate) fn extend_schema(&self, layer: &mut Layer) {
@@ -144,8 +157,8 @@ impl SpatialJoin {
     }
 
     /// Joins `features`, which have `width` fields: one is written for each match, in the order of the
-    /// features and of their matches, numbered from `next_fid`.
-    pub(crate) fn apply(&self, features: &[Feature], width: usize, next_fid: &mut u64) -> Vec<Feature> {
+    /// features and of their matches, numbered from `next_fid`, or as the features without it.
+    pub(crate) fn apply(&self, features: &[Feature], width: usize, next_fid: Option<&mut u64>) -> Vec<Feature> {
         let j = &*self.0;
         let unmatched = vec![FieldValue::Null; j.fields.len()];
         let joined = crate::par::map_range(features.len(), |i| {
@@ -155,7 +168,7 @@ impl SpatialJoin {
                 attributes.extend_from_slice(&f.attributes);
                 attributes.resize(width, FieldValue::Null);
                 attributes.extend_from_slice(values);
-                Feature { fid: 0, geometry: f.geometry.clone(), attributes }
+                Feature { fid: f.fid, geometry: f.geometry.clone(), attributes }
             };
             let matches = f.geometry.as_ref().and_then(Shape::new).map(|s| self.matches(&s)).unwrap_or_default();
             if matches.is_empty() && j.how == JoinType::Left {
@@ -164,9 +177,11 @@ impl SpatialJoin {
             matches.iter().map(|&k| with(&j.rows[k].1)).collect::<Vec<_>>()
         });
         let mut out: Vec<_> = joined.into_iter().flatten().collect();
-        for f in &mut out {
-            f.fid = *next_fid;
-            *next_fid += 1;
+        if let Some(next_fid) = next_fid {
+            for f in &mut out {
+                f.fid = *next_fid;
+                *next_fid += 1;
+            }
         }
         out
     }
@@ -198,7 +213,7 @@ pub fn spatial_join(left: &Layer, right: &Layer, predicate: SpatialPredicate, ho
     let mut out = super::geometry::header(left, left.geom_type);
     join.check_crs(&SpatialRef::from_layer(left))?;
     join.extend_schema(&mut out);
-    out.features = join.apply(&left.features, left.schema.len(), &mut 1);
+    out.features = join.apply(&left.features, left.schema.len(), Some(&mut 1));
     Ok(out)
 }
 

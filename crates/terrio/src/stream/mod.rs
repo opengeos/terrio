@@ -2950,8 +2950,16 @@ fn store_columns(reader: &mut FeatureReader, translator: &Translator, options: &
     let schema = &reader.layer.schema;
     let used: Vec<usize> =
         expression.iter().flat_map(|e| e.fields()).filter_map(|name| crate::ops::sql::field_index(schema, name)).collect();
-    // The members of a struct that were selected with `--select` keep the names they were selected by.
-    Ok(reader.source.store_columns(&used, &translator.source_fields(), options.translate.select.is_none(), &options.write.parquet))
+    let written = translator.source_fields();
+    // The members of a struct that were selected with `--select` keep the names they were selected by,
+    // and a field joined that has the name of a struct keeps it.
+    let named = |name: &str| written.iter().any(|(_, w)| w.strip_prefix(name).is_some_and(|rest| rest.starts_with('.')));
+    let whole_structs = options.translate.select.is_none() && !translator.joined_fields().iter().any(|f| named(&f.name));
+    let mut stored = reader.source.store_columns(&used, &written, whole_structs, &options.write.parquet);
+    if let Some(stored) = &mut stored {
+        stored.joined = translator.joined_fields().len();
+    }
+    Ok(stored)
 }
 
 /// Has `reader` keep all its columns for a GeoParquet writer, as [`store_columns`]: its features have no
@@ -4430,6 +4438,10 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     #[cfg(feature = "parquet")]
     let stored = if stores { store_columns(&mut reader, &translator, options)? } else { None };
     #[cfg(feature = "parquet")]
+    if stored.is_some() {
+        translator.keep_rows();
+    }
+    #[cfg(feature = "parquet")]
     let unprofiled = unprofiled && stored.is_some();
     let profile = if !unprofiled && profile_first(driver, translator.schema(), &options.write) {
         let mut first = match again {
@@ -4454,6 +4466,11 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     let mut profile = match &stored {
         Some(stored) => {
             let mut p = profile.unwrap_or_else(|| LayerProfile::new(&schema));
+            #[cfg(feature = "vector-ops")]
+            if let Some(join) = &options.translate.join {
+                let first = p.fields.len() - stored.joined;
+                p.fields.splice(first.., join.profile().iter().cloned());
+            }
             p.stored = Some(stored.clone());
             Some(p)
         }
