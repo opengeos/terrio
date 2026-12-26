@@ -221,8 +221,8 @@ pub fn check_options_apply(product: Option<DemProduct>, set: &[(&str, bool)]) ->
             "percent" | "slopepercent" => (product == Some(Slope), "slope only"),
             "trigonometric" | "zeroforflat" => (product == Some(Aspect), "aspect only"),
             "alpha" | "exactcolorentry" | "nearestcolorentry" => (product.is_none(), "color-relief only"),
-            "computeedges" => (product.is_some(), "the terrain products, not to color-relief"),
-            "kernelversion" => (matches!(product, Some(Hillshade | Slope)), "hillshade and slope only"),
+            // A terrain product without 3.13 arithmetic yet is refused as unsupported when computed.
+            "computeedges" | "kernelversion" => (product.is_some(), "the terrain products, not to color-relief"),
             _ => return Err(Error::InvalidArgument(format!("unknown terrain option '{name}'"))),
         };
         if !applies {

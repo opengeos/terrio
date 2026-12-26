@@ -562,7 +562,7 @@ def test_dem_accepts_default_values_for_every_product(tmp_path):
     with pytest.raises(terrio.InvalidArgumentError, match="kernel_version applies to"):
         terrio.dem(r, "color-relief", color_file=str(colors), kernel_version="3.13")
     for product in ["aspect", "TRI", "TPI", "roughness"]:
-        with pytest.raises(terrio.InvalidArgumentError, match="kernel_version applies to"):
+        with pytest.raises(terrio.UnsupportedError, match="supports slope and standard hillshade"):
             terrio.dem(r, product, kernel_version="3.13")
     for product in ["hillshade", "slope"]:
         terrio.dem(r, product, kernel_version="3.13")
