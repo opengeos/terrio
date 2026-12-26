@@ -8,6 +8,7 @@ Needs Playwright with Chromium.
 """
 
 import functools
+import http.client
 import http.server
 import json
 import re
@@ -20,8 +21,8 @@ from playwright.sync_api import sync_playwright
 
 TIMEOUT_MS = 480_000
 
-# Where the notebooks download their data, and the same files as release assets: the first limits the
-# requests of an address, which the machines that run this share.
+# Where the notebooks download their data. It limits the requests per IP address, and CI runners share
+# theirs, so a refused file is taken from SAMPLE_COPIES, which has the same files at the same paths.
 SAMPLES = "https://raw.githubusercontent.com/opengeos/data/main"
 SAMPLE_COPIES = "https://github.com/opengeos/datasets/releases/download"
 
@@ -77,9 +78,13 @@ def sample(url):
     for source in (url, url.replace(SAMPLES, SAMPLE_COPIES)):
         try:
             with urllib.request.urlopen(source, timeout=60) as response:
-                return response.read()
-        except OSError as error:
+                body = response.read()
+        except (OSError, http.client.HTTPException) as error:
             print(f"{source}: {error}")
+            continue
+        if body:
+            return body
+        print(f"{source}: empty response")
     return None
 
 
