@@ -492,14 +492,14 @@ impl PipelineResult {
         let paths = self.output_names();
         for (i, a) in self.artifacts.iter().enumerate() {
             let s = a.spec();
-            // A raster output may be a Zarr store; a vector dataset or a definition is one file.
-            let raster = matches!(a, Artifact::Data { data: PipelineData::Raster(_), .. });
-            let exists = || {
-                if raster {
-                    crate::vsi::output_exists(&s.path, s.format.as_deref().and_then(RasterDriver::from_name))
-                } else {
-                    crate::vsi::file_output_exists(&s.path)
+            // A raster output may be a Zarr store, a vector one a Shapefile; a definition is one file.
+            let format = s.format.as_deref();
+            let exists = || match a {
+                Artifact::Data { data: PipelineData::Raster(_), .. } => {
+                    crate::vsi::output_exists(&s.path, format.and_then(RasterDriver::from_name))
                 }
+                Artifact::Data { .. } => crate::vsi::vector_output_exists(&s.path, format.and_then(VectorDriver::from_name)),
+                Artifact::Definition { .. } => crate::vsi::file_output_exists(&s.path),
             };
             if !s.overwrite && !s.append && exists()? {
                 return Err(invalid(&format!("output {:?} exists; use --overwrite or --append", crate::vfs::shown_local_path(&s.path))));
