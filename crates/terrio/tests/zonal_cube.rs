@@ -23,7 +23,6 @@ fn zones() -> Layer {
     zones
 }
 
-/// A 4 x 4 single-band raster of `scale * (1..=16)` over the zones.
 /// A complex band, held as its real and imaginary parts, is one band.
 #[test]
 fn a_complex_band_counts_once() {
@@ -64,6 +63,7 @@ fn kept_headers_refuse_a_raster_whose_nodata_changed() {
     assert!(error.contains("changed nodata"), "{error}");
 }
 
+/// A 4 x 4 two-band raster of `scale * (1..=32)` over the zones.
 fn raster(scale: f64) -> ZonalRaster {
     let cfg = RasterConfig { cols: 4, rows: 4, bands: 2, data_type: DataType::F64, ..Default::default() };
     let values: Vec<f64> = (1..=32).map(|v| scale * v as f64).collect();
