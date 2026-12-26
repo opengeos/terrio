@@ -894,14 +894,15 @@ impl ParquetStream {
     /// Keeps the columns of the fields `written` (indices into the layer's fields, with the names
     /// they are written under) as the file stores them, for a GeoParquet writer with `options` to
     /// write them so. With `whole_structs`, for a layer whose fields are all written, a struct is one
-    /// column, as GDAL 3.13.3 writes it; otherwise each member is a column. The features read from
+    /// column, as GDAL 3.13.3 writes it, unless one of the fields given, written beside those of the
+    /// layer, has its name; otherwise each member is a column. The features read from
     /// now on have the values of the fields `used` only, the others null. `None`, changing nothing,
     /// when Parquet cannot store one of the columns or a feature was read.
     pub(crate) fn store_columns(
         &mut self,
         used: &[usize],
         written: &[(usize, String)],
-        whole_structs: bool,
+        whole_structs: Option<&[FieldDef]>,
         options: &ParquetOptions,
     ) -> Option<StoredColumns> {
         if self.fid != 0 {
@@ -924,13 +925,18 @@ impl ParquetStream {
             }
         }
         let path = |field: &(usize, String)| &self.columns[field.0].path;
-        let chunks: Vec<&[(usize, String)]> = written.chunk_by(|a, b| whole_structs && path(a)[0] == path(b)[0]).collect();
+        let chunks: Vec<&[(usize, String)]> = written.chunk_by(|a, b| whole_structs.is_some() && path(a)[0] == path(b)[0]).collect();
         let roots: Vec<&Field> =
             chunks.iter().map(|c| self.file_schema.fields().get(path(&c[0])[0]).map(AsRef::as_ref)).collect::<Option<_>>()?;
         let mut whole: Vec<bool> = chunks
             .iter()
             .zip(&roots)
-            .map(|(c, r)| whole_structs && path(&c[0]).len() > 1 && c.len() == struct_leaves(r.data_type()) && !taken(r.name()))
+            .map(|(c, r)| {
+                whole_structs.is_some_and(|beside| !beside.iter().any(|f| f.name.eq_ignore_ascii_case(r.name())))
+                    && path(&c[0]).len() > 1
+                    && c.len() == struct_leaves(r.data_type())
+                    && !taken(r.name())
+            })
             .collect();
         // If a struct falls back to flattened members (or another column emits its root name), any
         // struct whose root name collides with those emitted names also stays split into members.
@@ -1842,6 +1848,8 @@ pub(crate) struct ParquetEncoder {
     kinds: Vec<Kind>,
     /// The attribute columns, when the source's are written as they are rather than from the features.
     stored: Option<StoredColumns>,
+    /// The first field written from the features: those before it are stored.
+    first: usize,
     bbox_fields: Fields,
     schema: Arc<Schema>,
     crs: Option<Value>,
@@ -2081,15 +2089,15 @@ impl ParquetEncoder {
         let kinds: Vec<Kind> = fields.iter().enumerate().map(|(i, f)| column_kind(profile, i, f)).collect();
         let bbox_fields: Fields = ["xmin", "ymin", "xmax", "ymax"].iter().map(|n| Field::new(*n, DataType::Float32, false)).collect();
         let stored = profile.stored.clone();
-        let mut schema_fields: Vec<Field> = match &stored {
-            Some(stored) => stored.fields().cloned().collect(),
-            None => fields.iter().zip(&kinds).map(|(f, k)| Field::new(&f.name, k.data_type(), true)).collect(),
-        };
+        let first = stored.as_ref().map_or(0, |s| fields.len() - s.joined);
+        let mut schema_fields: Vec<Field> = stored.iter().flat_map(|s| s.fields().cloned()).collect();
+        schema_fields.extend(fields.iter().zip(&kinds).skip(first).map(|(f, k)| Field::new(&f.name, k.data_type(), true)));
         schema_fields.push(Field::new("geometry", DataType::Binary, true));
         schema_fields.push(Field::new("geometry_bbox", DataType::Struct(bbox_fields.clone()), true));
         Self {
             kinds,
             stored,
+            first,
             bbox_fields,
             schema: Arc::new(Schema::new(schema_fields)),
             crs: geo_crs(layer),
@@ -2108,10 +2116,8 @@ impl ParquetEncoder {
         self.options = options.clone();
         let covering = options.covering_name();
         // A repeated column name would write a file that readers cannot use (GDAL writes it).
-        let mut names: Vec<&str> = match &self.stored {
-            Some(stored) => stored.fields().map(|f| f.name().as_str()).collect(),
-            None => layer.schema.fields().iter().map(|f| f.name.as_str()).collect(),
-        };
+        let attributes = self.schema.fields().len() - 2;
+        let mut names: Vec<&str> = self.schema.fields().iter().take(attributes).map(|f| f.name().as_str()).collect();
         for (option, name) in [("GEOMETRY_NAME", Some(options.geometry_name.as_str())), ("COVERING_BBOX_NAME", covering.as_deref())] {
             let Some(name) = name else { continue };
             if names.contains(&name) {
@@ -2124,12 +2130,12 @@ impl ParquetEncoder {
         }
         let mut fields: Vec<Field> = self.schema.fields().iter().map(|f| f.as_ref().clone()).collect();
         let geometry = fields.len() - 2;
-        if self.stored.is_none() {
-            for (i, f) in layer.schema.fields().iter().enumerate().filter(|(_, f)| f.field_type == FieldType::Json) {
-                if let Some(element) = options.list_types.get(&f.name).and_then(|t| list_element(*t)) {
-                    self.kinds[i] = Kind::List(element);
-                    fields[i] = Field::new(&f.name, self.kinds[i].data_type(), true);
-                }
+        // The fields written from the features are the last columns before the geometry.
+        let written = layer.schema.fields().iter().enumerate().skip(self.first);
+        for (i, f) in written.filter(|(_, f)| f.field_type == FieldType::Json) {
+            if let Some(element) = options.list_types.get(&f.name).and_then(|t| list_element(*t)) {
+                self.kinds[i] = Kind::List(element);
+                fields[geometry + i - layer.schema.len()] = Field::new(&f.name, self.kinds[i].data_type(), true);
             }
         }
         fields[geometry] = Field::new(&options.geometry_name, DataType::Binary, true);
@@ -2254,10 +2260,10 @@ impl ParquetEncoder {
 
     fn batch(&self, chunk: &[Feature]) -> Result<EncodedBatch> {
         // The columns, built in parallel.
-        let mut columns: Vec<ArrayRef> = match &self.stored {
-            Some(stored) => stored.columns(chunk)?,
-            None => crate::par::map_range(self.kinds.len(), |i| self.kinds[i].build(chunk, i)).into_iter().collect::<Result<_>>()?,
-        };
+        let mut columns = self.stored.as_ref().map(|s| s.columns(chunk)).transpose()?.unwrap_or_default();
+        for column in crate::par::map_range(self.kinds.len() - self.first, |i| self.kinds[self.first + i].build(chunk, self.first + i)) {
+            columns.push(column?);
+        }
         let mut wkb = BinaryBuilder::new();
         let mut bounds = [Float32Builder::new(), Float32Builder::new(), Float32Builder::new(), Float32Builder::new()];
         let mut valid = Vec::with_capacity(chunk.len());

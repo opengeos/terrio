@@ -540,7 +540,7 @@ fn spatial_join(
     use terrio::ops::spatial_join::SpatialJoin;
     use terrio::ops::vector_filter::{VectorTranslateOptions, translate_owned};
     let (predicate, how) = (predicate.parse().py()?, how.parse().py()?);
-    crate::vector_dataset::require_new_output(py, dst)?;
+    crate::vector_dataset::require_new_output(py, dst, None)?;
     let right = layer_of(py, right, right_layer, "right_layer")?;
     let join = py.detach_result(|| Ok(SpatialJoin::new(&right, predicate, how))).py()?;
     let translate = VectorTranslateOptions { join: Some(join), ..Default::default() };

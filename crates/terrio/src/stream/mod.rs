@@ -149,7 +149,7 @@ trait FeatureSource: Send {
         &mut self,
         _used: &[usize],
         _written: &[(usize, String)],
-        _whole_structs: bool,
+        _whole_structs: Option<&[crate::vector::FieldDef]>,
         _options: &ParquetOptions,
     ) -> Option<StoredColumns> {
         None
@@ -251,7 +251,7 @@ impl FeatureSource for UrlSource {
         &mut self,
         used: &[usize],
         written: &[(usize, String)],
-        whole_structs: bool,
+        whole_structs: Option<&[crate::vector::FieldDef]>,
         options: &ParquetOptions,
     ) -> Option<StoredColumns> {
         self.inner.store_columns(used, written, whole_structs, options)
@@ -347,7 +347,7 @@ impl FeatureSource for RangedSource {
         &mut self,
         used: &[usize],
         written: &[(usize, String)],
-        whole_structs: bool,
+        whole_structs: Option<&[crate::vector::FieldDef]>,
         options: &ParquetOptions,
     ) -> Option<StoredColumns> {
         self.stored = self.inner.store_columns(used, written, whole_structs, options);
@@ -783,7 +783,7 @@ impl FeatureReader {
             return None;
         }
         let kept: Vec<(usize, String)> = lists.iter().map(|&i| (i, fields[i].name.clone())).collect();
-        let stored = self.source.store_columns(&others, &kept, false, &ParquetOptions::default())?;
+        let stored = self.source.store_columns(&others, &kept, None, &ParquetOptions::default())?;
         self.batched = true;
         Some(RealLists { stored, fields: lists })
     }
@@ -2545,7 +2545,7 @@ impl FeatureSource for ParquetSource {
         &mut self,
         used: &[usize],
         written: &[(usize, String)],
-        whole_structs: bool,
+        whole_structs: Option<&[crate::vector::FieldDef]>,
         options: &ParquetOptions,
     ) -> Option<StoredColumns> {
         self.stream.store_columns(used, written, whole_structs, options)
@@ -2950,8 +2950,14 @@ fn store_columns(reader: &mut FeatureReader, translator: &Translator, options: &
     let schema = &reader.layer.schema;
     let used: Vec<usize> =
         expression.iter().flat_map(|e| e.fields()).filter_map(|name| crate::ops::sql::field_index(schema, name)).collect();
+    let written = translator.source_fields();
     // The members of a struct that were selected with `--select` keep the names they were selected by.
-    Ok(reader.source.store_columns(&used, &translator.source_fields(), options.translate.select.is_none(), &options.write.parquet))
+    let whole_structs = options.translate.select.is_none().then(|| translator.joined_fields());
+    let mut stored = reader.source.store_columns(&used, &written, whole_structs, &options.write.parquet);
+    if let Some(stored) = &mut stored {
+        stored.joined = translator.joined_fields().len();
+    }
+    Ok(stored)
 }
 
 /// Has `reader` keep all its columns for a GeoParquet writer, as [`store_columns`]: its features have no
@@ -2959,7 +2965,7 @@ fn store_columns(reader: &mut FeatureReader, translator: &Translator, options: &
 #[cfg(feature = "parquet")]
 pub(crate) fn store_all_columns(reader: &mut FeatureReader, options: &ParquetOptions) -> Option<StoredColumns> {
     let fields: Vec<(usize, String)> = reader.layer.schema.fields().iter().map(|f| f.name.clone()).enumerate().collect();
-    reader.source.store_columns(&[], &fields, true, options)
+    reader.source.store_columns(&[], &fields, Some(&[]), options)
 }
 
 /// Whether the writer of a driver needs a [`LayerProfile`] of the features of `layer` (its
@@ -4409,7 +4415,7 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     }
     let chunk_bytes = (if writes_ahead(driver) { AHEAD_CHUNK_BYTES } else { CHUNK_BYTES }) / vertices_scale;
     let mut reader = readers.remove(0);
-    let write = with_list_types(&options.write, Some(reader.list_types()));
+    let write = with_list_types(options, reader.list_types());
     // A layer that needs a profile is read again from the source it was opened from (a GML layer
     // without the first pass that found its fields, a remote FlatGeobuf file from its one download),
     // before the selection below narrows it; one that cannot is opened again. A layer that needs no
@@ -4429,6 +4435,10 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     let mut translator = Translator::new(reader.layer(), &options.translate)?;
     #[cfg(feature = "parquet")]
     let stored = if stores { store_columns(&mut reader, &translator, options)? } else { None };
+    #[cfg(feature = "parquet")]
+    if stored.is_some() {
+        translator.keep_rows();
+    }
     #[cfg(feature = "parquet")]
     let unprofiled = unprofiled && stored.is_some();
     let profile = if !unprofiled && profile_first(driver, translator.schema(), &options.write) {
@@ -4454,6 +4464,11 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     let mut profile = match &stored {
         Some(stored) => {
             let mut p = profile.unwrap_or_else(|| LayerProfile::new(&schema));
+            #[cfg(feature = "vector-ops")]
+            if let Some(join) = &options.translate.join {
+                let first = p.fields.len() - stored.joined;
+                p.fields.splice(first.., join.profile().iter().cloned());
+            }
             p.stored = Some(stored.clone());
             Some(p)
         }
@@ -4533,13 +4548,16 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
 }
 
 /// The write options with the list types of the source's layer, which the GeoParquet writer cannot
-/// tell from other JSON text.
-fn with_list_types(options: &VectorWriteOptions, lists: Option<&BTreeMap<String, OgrType>>) -> VectorWriteOptions {
-    let mut options = options.clone();
-    if options.parquet.list_types.is_empty() {
-        options.parquet.list_types = lists.cloned().unwrap_or_default();
+/// tell from other JSON text: not those of the fields left out, whose names others can take.
+fn with_list_types(options: &ConvertOptions, lists: &BTreeMap<String, OgrType>) -> VectorWriteOptions {
+    let mut write = options.write.clone();
+    if write.parquet.list_types.is_empty() {
+        write.parquet.list_types = lists.clone();
+        if let Some(select) = &options.translate.select {
+            write.parquet.list_types.retain(|name, _| select.iter().any(|s| s.trim().eq_ignore_ascii_case(name)));
+        }
     }
-    options
+    write
 }
 
 /// Whether the writer takes its chunks from a thread that reads the next one meanwhile.
@@ -4640,7 +4658,7 @@ fn convert_whole(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     }
     let (layers, lists) = translate_dataset(ds, &options.translate)?;
     let layers = sorted_layers(layers, options);
-    let write = with_list_types(&options.write, Some(&lists));
+    let write = with_list_types(options, &lists);
     write_vector_with_mode(&layers, dst, &write, options.mode)
 }
 

@@ -1899,8 +1899,8 @@ geometry-column options to distinguish it from coordinate-like attributes.
   input, or `VectorOpenOptions::spatial_filter`) skips the row groups and rows whose covering
   bounding box is outside it.
   A GeoParquet file converted to GeoParquet (`terrio convert`, `terrio.convert`, and the commands
-  that change the geometries one by one, such as `simplify` and `vector-clip`, when streamed) keeps
-  the Arrow type and the values
+  that change the geometries one by one, such as `simplify` and `vector-clip`, or join the fields of
+  another layer to them, `spatial-join`, when streamed) keeps the Arrow type and the values
   of each attribute column, as GDAL does: lists (such as embeddings, `fixed_size_list<float>[768]`)
   and maps, `Float32` and small integers, decimals, dictionaries, and timestamps with their unit
   and time zone. A struct column (`names` of Overture Maps, say) stays one column. Its members are
