@@ -14,6 +14,9 @@ np = pytest.importorskip("numpy")
 pd = pytest.importorskip("pandas")
 shapely = pytest.importorskip("shapely")
 
+# Parquet files with nulls in a column of fixed-size lists are read by pyarrow from 26.
+READS_NULL_FIXED_LISTS = int(pa.__version__.split(".")[0]) >= 26
+
 N = 100
 POINTS = [shapely.Point(i, i % 7) for i in range(N)]
 
@@ -24,15 +27,18 @@ def nulls(values):
 
 def table():
     """A column of each of the types a layer's fields have not, with nulls."""
+    fixed = [[i, i] for i in range(N)]
     columns = {
         "id": pa.array(range(N), pa.int64()),
         "small": pa.array(nulls(range(N)), pa.int8()),
         "unsigned": pa.array(nulls(range(N)), pa.uint16()),
         "single": pa.array(nulls(i / 3 for i in range(N)), pa.float32()),
-        "half": pa.array(nulls(i / 2 for i in range(N)), pa.float16()),
+        "half": pa.array(nulls(np.float16(i / 2) for i in range(N)), pa.float16()),
         "price": pa.array(nulls(range(N)), pa.decimal128(9, 2)),
         "embedding": pa.array(nulls([i, 0.1, -i] for i in range(N)), pa.list_(pa.float32())),
-        "fixed": pa.array(nulls([i, i] for i in range(N)), pa.list_(pa.uint8(), 2)),
+        "fixed": pa.array(
+            nulls(fixed) if READS_NULL_FIXED_LISTS else fixed, pa.list_(pa.uint8(), 2)
+        ),
         "tags": pa.array(nulls([f"t{i}"] * (i % 3) for i in range(N)), pa.large_list(pa.string())),
         "class": pa.array(nulls("abc"[i % 3] for i in range(N))).dictionary_encode(),
         "utc": pa.array(nulls(range(N)), pa.timestamp("us", "UTC")),

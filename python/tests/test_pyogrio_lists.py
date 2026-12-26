@@ -165,7 +165,12 @@ def test_the_lists_of_the_features_kept_are_read(tmp_path, name):
     table = parquet.read_table(path)
     for column, (rows, kind, _) in values.items():
         table = table.append_column(column, pa.array(rows, kind))
-    parquet.write_table(table, path, row_group_size=30)
+    if int(pa.__version__.split(".")[0]) >= 26:
+        parquet.write_table(table, path, row_group_size=30)
+    else:
+        # Before 26, pyarrow writes no nulls among fixed-size lists: terrio does, and its own bbox.
+        terrio.write_vector(table.drop(["bbox"]), str(path), options={"ROW_GROUP_SIZE": "30"})
+        assert parquet.ParquetFile(path).num_row_groups == 4
 
     kwargs, kept = FILTERS[name]
     fields = _fields(path, **kwargs)

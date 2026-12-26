@@ -1371,7 +1371,6 @@ version = "0.15.0"
 dependencies = [
  "bytemuck",
  "encoding_rs",
- "fdeflate",
  "flate2",
  "half",
  "hdf5-reader 0.13.0",

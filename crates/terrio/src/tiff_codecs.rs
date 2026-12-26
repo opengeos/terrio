@@ -154,8 +154,6 @@ fn decompress(compression: u16, raw: Vec<u8>, limit: usize) -> TiffResult<Vec<u8
         return Ok(out);
     }
     let mut out = Vec::new();
-    // Reads at most `limit` bytes of a decompressing reader.
-    let bounded = |r: &mut dyn Read, out: &mut Vec<u8>| r.take(limit as u64).read_to_end(out).map(|_| ());
     match compression {
         1 => out = raw,
         5 => {
@@ -182,7 +180,10 @@ fn decompress(compression: u16, raw: Vec<u8>, limit: usize) -> TiffResult<Vec<u8
         }
         8 | 32946 => out = zlib_bytes(&raw, limit)?,
         #[cfg(feature = "lzma")]
-        LZMA => bounded(&mut lzma_rust2::XzReader::new(&raw[..], true), &mut out).map_err(|e| invalid(format!("LZMA: {e}")))?,
+        LZMA => {
+            let xz = lzma_rust2::XzReader::new(&raw[..], true);
+            xz.take(limit as u64).read_to_end(&mut out).map_err(|e| invalid(format!("LZMA: {e}")))?;
+        }
         #[cfg(not(feature = "lzma"))]
         LZMA => return Err(disabled("lzma")),
         ZSTD => out = crate::zstandard::frames(&raw, limit)?,
