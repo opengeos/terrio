@@ -527,3 +527,122 @@ impl JsZonalStream {
 pub fn singlepart(src: &JsValue) -> Result<Dataset, JsError> {
     vector_op(src, |layer| Ok(terrio::ops::geometry::singleparts(layer)))
 }
+
+/// Planar XY centroids for every layer, preserving attributes, feature IDs and CRS.
+#[wasm_bindgen]
+pub fn centroid(src: &JsValue) -> Result<Dataset, JsError> {
+    vector_op(src, terrio::ops::geometry::centroids)
+}
+
+/// Extract every vertex as a Point feature with `source_fid` and `vertex_index` fields.
+#[wasm_bindgen]
+pub fn vertices(src: &JsValue) -> Result<Dataset, JsError> {
+    vector_op(src, |layer| Ok(terrio::ops::geometry::vertices(layer)))
+}
+
+#[cfg(feature = "vector-ops")]
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+struct CleanOptions {
+    snap_grid: f64,
+}
+/// Clean geometries in every layer, removing consecutive XY duplicates, closing rings, dropping
+/// collapsed parts and repairing invalid polygons. Options: `snapGrid` (default 0).
+#[wasm_bindgen]
+pub fn clean(src: &JsValue, options: JsValue) -> Result<Dataset, JsError> {
+    #[cfg(feature = "vector-ops")]
+    {
+        let a: CleanOptions = parse_options(&options)?;
+        vector_op(src, |layer| topology::clean(layer, &topology::CleanOptions { snap_grid: a.snap_grid }))
+    }
+    #[cfg(not(feature = "vector-ops"))]
+    {
+        let _ = (src, options);
+        Err(js_err(crate::not_built("vector-ops")))
+    }
+}
+
+#[cfg(feature = "vector-ops")]
+fn overlay_layer(value: &JsValue, name: Option<String>) -> Result<terrio::Layer, JsError> {
+    let mut layers = match &name {
+        Some(name) => crate::ops::selected_input_layers(value, std::slice::from_ref(name))?,
+        None => input_layers(value)?,
+    };
+    if layers.len() != 1 {
+        return Err(crate::ops::invalid("overlay requires one layer per source; choose layer or overlayLayer"));
+    }
+    Ok(layers.remove(0))
+}
+
+#[cfg(feature = "vector-ops")]
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+struct OverlayOptions {
+    operation: Option<String>,
+    layer: Option<String>,
+    overlay_layer: Option<String>,
+}
+/// Polygon overlay (`intersection`, `union`, `difference` or `symmetric-difference`/`xor`).
+/// Both layers must share the same CRS; output fields are prefixed `a_`/`b_` with
+/// `a_source_fid` and `b_source_fid`. Options: `operation` (default `"intersection"`),
+/// `layer`, `overlayLayer`.
+#[wasm_bindgen]
+pub fn overlay(a: &JsValue, b: &JsValue, options: JsValue) -> Result<Dataset, JsError> {
+    #[cfg(feature = "vector-ops")]
+    {
+        let args: OverlayOptions = parse_options(&options)?;
+        let op: topology::OverlayOperation = args.operation.as_deref().unwrap_or("intersection").parse().map_err(js_err)?;
+        let left = overlay_layer(a, args.layer)?;
+        let right = overlay_layer(b, args.overlay_layer)?;
+        let out = topology::overlay(&left, &right, op).map_err(js_err)?;
+        Ok(Dataset::from_layers(vec![out], VectorDriver::GeoJSON))
+    }
+    #[cfg(not(feature = "vector-ops"))]
+    {
+        let _ = (a, b, options);
+        Err(js_err(crate::not_built("vector-ops")))
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+struct SampleArgs {
+    bands: Option<Vec<usize>>,
+    prefixes: Option<Vec<String>>,
+    dst_srs: Option<String>,
+    decimal_places: Option<u8>,
+}
+/// Sample one or more raster bands at vector points (nearest-neighbour).
+/// Options: `bands` (default `[1]`), `prefixes` (default `raster1`, `raster2`, ... producing
+/// `PREFIX_bN`), `dstSrs`, `decimalPlaces` (0-15).
+#[wasm_bindgen]
+pub fn sample(points: &JsValue, rasters: &JsValue, options: JsValue) -> Result<Dataset, JsError> {
+    use terrio::ops::sample::{SampleInput, SampleOptions};
+    if options.is_object() {
+        let raw = js_sys::Reflect::get(&options, &JsValue::from_str("decimalPlaces")).map_err(|_| JsError::new("invalid decimalPlaces"))?;
+        if raw.as_f64().is_some_and(|x| !x.is_finite()) {
+            return Err(JsError::new("decimalPlaces must be a finite integer"));
+        }
+    }
+    let a: SampleArgs = parse_options(&options)?;
+    if a.prefixes.as_ref().is_some_and(|p| p.iter().any(|p| p.trim().is_empty())) {
+        return Err(JsError::new("raster field prefixes cannot be empty"));
+    }
+    let opened = crate::ops::input_rasters(rasters)?;
+    let prefixes = a.prefixes.unwrap_or_else(|| (1..=opened.len()).map(|i| format!("raster{i}")).collect());
+    if prefixes.len() != opened.len() {
+        return Err(JsError::new("give one prefix per raster, or omit prefixes"));
+    }
+    let bands = a.bands.unwrap_or_else(|| vec![1]);
+    let opts = SampleOptions {
+        dst_srs: a.dst_srs.as_deref().map(terrio::crs::SpatialRef::parse_literal).transpose().map_err(js_err)?,
+        decimal_places: a.decimal_places,
+    };
+    let mut inputs = Vec::with_capacity(opened.len() * bands.len());
+    for (i, raster) in opened.iter().enumerate() {
+        for &band in &bands {
+            inputs.push(SampleInput { field_name: format!("{}_b{band}", prefixes[i]), raster, band });
+        }
+    }
+    vector_op(points, |layer| terrio::ops::sample::sample_with_options(layer, &inputs, &opts))
+}

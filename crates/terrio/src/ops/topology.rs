@@ -105,6 +105,24 @@ pub enum OverlayOperation {
     SymmetricDifference,
 }
 
+impl std::str::FromStr for OverlayOperation {
+    type Err = Error;
+
+    /// Parses `"intersection"`, `"union"`, `"difference"`, `"symmetric-difference"`,
+    /// `"symmetric_difference"` or `"xor"` (case-insensitive).
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "intersection" => Ok(Self::Intersection),
+            "union" => Ok(Self::Union),
+            "difference" => Ok(Self::Difference),
+            "symmetric-difference" | "symmetric_difference" | "xor" => Ok(Self::SymmetricDifference),
+            other => Err(Error::InvalidArgument(format!(
+                "unknown overlay operation '{other}': expected intersection, union, difference or symmetric-difference"
+            ))),
+        }
+    }
+}
+
 /// Overlays valid polygon layers in the same CRS (or both with no CRS). Output fields are
 /// prefixed `a_`/`b_`, followed by text `a_source_fid`/`b_source_fid` fields. Collisions receive
 /// numeric suffixes; fields of an absent side are null. Feature IDs are sequential from 1.
@@ -674,5 +692,16 @@ mod tests {
         let data = map_layer(&layer, |_| Err(Error::InvalidData("polygon repair failed".into()))).unwrap_err();
         assert!(matches!(data, Error::InvalidData(_)));
         assert_eq!(data.to_string(), "feature 42: polygon repair failed");
+    }
+
+    #[test]
+    fn overlay_operation_parses_names_and_aliases() {
+        assert_eq!("intersection".parse::<OverlayOperation>().unwrap(), OverlayOperation::Intersection);
+        assert_eq!("UNION".parse::<OverlayOperation>().unwrap(), OverlayOperation::Union);
+        assert_eq!("difference".parse::<OverlayOperation>().unwrap(), OverlayOperation::Difference);
+        assert_eq!("symmetric-difference".parse::<OverlayOperation>().unwrap(), OverlayOperation::SymmetricDifference);
+        assert_eq!("symmetric_difference".parse::<OverlayOperation>().unwrap(), OverlayOperation::SymmetricDifference);
+        assert_eq!("xor".parse::<OverlayOperation>().unwrap(), OverlayOperation::SymmetricDifference);
+        assert!("bogus".parse::<OverlayOperation>().is_err());
     }
 }

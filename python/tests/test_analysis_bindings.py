@@ -125,3 +125,195 @@ def test_buffer_and_grouped_dissolve():
     assert all(f["properties"]["is_valid"] for f in features(terrio.check_geometry(buffered)))
     with pytest.raises(ValueError):
         terrio.buffer(points, 1, quadrant_segments=0)
+
+
+def test_centroid_vertices_and_clean():
+    square = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "properties": {"name": "box"},
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[0, 0], [4, 0], [4, 2], [0, 2], [0, 0]]],
+                },
+            }
+        ],
+    }
+    c = features(terrio.centroid(square))
+    assert len(c) == 1
+    assert c[0]["properties"]["name"] == "box"
+    assert c[0]["geometry"] == {"type": "Point", "coordinates": [2.0, 1.0]}
+
+    verts = features(terrio.vertices(square))
+    assert len(verts) == 5
+    assert verts[0]["properties"]["vertex_index"] == 0
+    assert verts[0]["geometry"]["type"] == "Point"
+
+    dirty = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "properties": {"id": 1},
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [[0.01, 0.0], [0.02, 0.0], [1.0, 0.0]],
+                },
+            }
+        ],
+    }
+    cleaned = features(terrio.clean(dirty, snap_grid=0.1))
+    assert len(cleaned) == 1
+    assert cleaned[0]["geometry"]["coordinates"] == [[0.0, 0.0], [1.0, 0.0]]
+    with pytest.raises(ValueError):
+        terrio.clean(dirty, snap_grid=-1.0)
+
+
+def test_overlay_operations():
+    a = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "properties": {"name": "left"},
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[0, 0], [2, 0], [2, 2], [0, 2], [0, 0]]],
+                },
+            }
+        ],
+    }
+    b = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "properties": {"zone": "right"},
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[1, 0], [3, 0], [3, 2], [1, 2], [1, 0]]],
+                },
+            }
+        ],
+    }
+    inter = features(terrio.overlay(a, b))
+    assert len(inter) == 1
+    assert inter[0]["properties"]["a_name"] == "left"
+    assert inter[0]["properties"]["b_zone"] == "right"
+
+    diff = features(terrio.overlay(a, b, "difference"))
+    assert len(diff) == 1
+    assert diff[0]["properties"]["a_name"] == "left"
+    assert diff[0]["properties"]["b_zone"] is None
+
+    sym = features(terrio.overlay(a, b, "symmetric_difference"))
+    assert len(sym) == 2
+
+    union = features(terrio.overlay(a, b, "union"))
+    assert len(union) == 3
+
+    with pytest.raises(ValueError):
+        terrio.overlay(a, b, "unknown")
+
+
+def test_overlay_multilayer_right_error_names_overlay_layer(tmp_path):
+    a = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "properties": {"name": "left"},
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[0, 0], [2, 0], [2, 2], [0, 2], [0, 0]]],
+                },
+            }
+        ],
+    }
+    gpkg = str(tmp_path / "two.gpkg")
+    l1 = terrio.Layer.from_geojson(a, name="first", crs="EPSG:4326")
+    l2 = terrio.Layer.from_geojson(a, name="second", crs="EPSG:4326")
+    terrio.write_vector([l1, l2], gpkg)
+    with pytest.raises(ValueError, match="overlay_layer="):
+        terrio.overlay(a, gpkg)
+
+
+def test_sample_points_across_bands_and_options():
+    arr = np.array(
+        [[[10.125, 20.5], [30.75, 40.0]], [[100.0, 200.0], [300.0, 400.0]]],
+        dtype=np.float32,
+    )
+    raster = terrio.Raster.from_array(arr, (0.0, 1.0, 0.0, 2.0, 0.0, -1.0), crs="EPSG:4326")
+    pts = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "properties": {"site": "nw"},
+                "geometry": {"type": "Point", "coordinates": [0.5, 1.5]},
+            },
+            {
+                "type": "Feature",
+                "properties": {"site": "se"},
+                "geometry": {"type": "Point", "coordinates": [1.5, 0.5]},
+            },
+        ],
+    }
+    default_out = features(terrio.sample(pts, raster))
+    assert default_out[0]["properties"]["raster1_b1"] == pytest.approx(10.125)
+    assert "raster1_b2" not in default_out[0]["properties"]
+
+    multi_out = terrio.sample(
+        pts,
+        [raster],
+        bands=[1, 2],
+        prefixes=["dem"],
+        dst_srs="EPSG:3857",
+        decimal_places=1,
+    )
+    assert multi_out.crs is not None
+    assert "3857" in multi_out.crs
+    rows = features(multi_out)
+    assert rows[0]["properties"]["dem_b1"] == pytest.approx(10.1)
+    assert rows[0]["properties"]["dem_b2"] == pytest.approx(100.0)
+    assert rows[1]["properties"]["dem_b1"] == pytest.approx(40.0)
+    assert rows[1]["properties"]["dem_b2"] == pytest.approx(400.0)
+
+    with pytest.raises(ValueError):
+        terrio.sample(pts, [])
+    with pytest.raises(ValueError):
+        terrio.sample(pts, raster, prefixes=["a", "b"])
+    with pytest.raises(ValueError):
+        terrio.sample(pts, raster, prefixes=[" "])
+    with pytest.raises(ValueError):
+        terrio.sample(pts, raster, decimal_places=-1)
+    with pytest.raises(ValueError):
+        terrio.sample(pts, raster, decimal_places=16)
+    with pytest.raises(ValueError):
+        terrio.sample(pts, raster, bands=[0])
+    with pytest.raises(ValueError):
+        terrio.sample(pts, raster, bands=[-1])
+
+
+def test_list_types_preserved_across_new_vector_ops(tmp_path):
+    geojson_path = tmp_path / "lists.geojson"
+    geojson_path.write_text(
+        '{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"ints":[1,2]},'
+        '"geometry":{"type":"Polygon","coordinates":[[[0,0],[2,0],[2,2],[0,2],[0,0]]]}}]}'
+    )
+    src = terrio.open_vector(str(geojson_path)).layers[0]
+    assert src.list_types == {"ints": "IntegerList"}
+    assert terrio.centroid(src).list_types == {"ints": "IntegerList"}
+    assert terrio.vertices(src).list_types == {"ints": "IntegerList"}
+    assert terrio.clean(src).list_types == {"ints": "IntegerList"}
+    assert terrio.buffer(src, 0.1, quadrant_segments=4).list_types == {"ints": "IntegerList"}
+    assert terrio.dissolve(src).list_types == {}
+    assert terrio.overlay(src, src).list_types == {
+        "a_ints": "IntegerList",
+        "b_ints": "IntegerList",
+    }
+    arr = np.array([[10.0, 20.0], [30.0, 40.0]], dtype=np.float32)
+    raster = terrio.Raster.from_array(arr, (0.0, 1.0, 0.0, 2.0, 0.0, -1.0), crs="EPSG:4326")
+    assert terrio.sample(terrio.centroid(src), raster).list_types == {"ints": "IntegerList"}

@@ -113,12 +113,17 @@ __all__ = [
     "unscale",
     "blend",
     "buffer",
+    "centroid",
     "check_geometry",
+    "clean",
     "contour",
     "dissolve",
     "footprint",
     "make_valid",
+    "overlay",
+    "sample",
     "singlepart",
+    "vertices",
     "zonal_stats",
     "ZonalReducer",
     "ZonalStream",
@@ -3531,6 +3536,42 @@ class ZonalStream:
 
 def singlepart(src: Any, *, layer: str | None = None) -> Layer:
     """Split multipart/collection geometry recursively; output IDs start at one."""
+    ...
+
+def centroid(src: Any, *, layer: str | None = None) -> Layer:
+    """Planar XY centroids, preserving attributes, feature IDs and CRS."""
+    ...
+
+def vertices(src: Any, *, layer: str | None = None) -> Layer:
+    """Extract every vertex as a Point feature with `source_fid` and `vertex_index`."""
+    ...
+
+def clean(src: Any, *, snap_grid: float = 0.0, layer: str | None = None) -> Layer:
+    """Clean geometries and repair invalid polygons, optionally snapping to `snap_grid`."""
+    ...
+
+def overlay(
+    a: Any,
+    b: Any,
+    operation: str = "intersection",
+    *,
+    layer: str | None = None,
+    overlay_layer: str | None = None,
+) -> Layer:
+    """Polygon overlay (`intersection`, `union`, `difference`, `symmetric-difference`/`xor`)."""
+    ...
+
+def sample(
+    points: _VectorSource,
+    rasters: str | os.PathLike[str] | Raster | Sequence[str | os.PathLike[str] | Raster],
+    *,
+    bands: Sequence[int] | None = None,
+    prefixes: Sequence[str] | None = None,
+    dst_srs: str | None = None,
+    decimal_places: int | None = None,
+    layer: str | None = None,
+) -> Layer:
+    """Sample one or more raster bands at vector points (nearest-neighbour)."""
     ...
 @final
 class SpectralCube:

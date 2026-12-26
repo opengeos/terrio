@@ -5844,6 +5844,96 @@ test("singlepart recursively splits collections, retaining XYZ, attributes and n
  assert.deepEqual(result[2].properties,{name:"parts"});assert.equal(result[3].geometry,null);
 });
 
+test("centroid, vertices, clean, overlay and sample work across JS bindings", () => {
+  const square = {
+    type: "FeatureCollection",
+    features: [
+      {
+        type: "Feature",
+        properties: { name: "box" },
+        geometry: { type: "Polygon", coordinates: [[[0, 0], [4, 0], [4, 2], [0, 2], [0, 0]]] },
+      },
+    ],
+  };
+  const c = terrio.centroid(square);
+  assert.deepEqual(c.toGeoJSON().features[0].geometry, { type: "Point", coordinates: [2, 1] });
+  assert.equal(c.toGeoJSON().features[0].properties.name, "box");
+  c.free();
+
+  const v = terrio.vertices(square);
+  assert.equal(v.toGeoJSON().features.length, 5);
+  assert.equal(v.toGeoJSON().features[0].properties.vertex_index, 0);
+  v.free();
+
+  const dirty = {
+    type: "FeatureCollection",
+    features: [
+      { type: "Feature", properties: { id: 1 }, geometry: { type: "LineString", coordinates: [[0.01, 0], [0.02, 0], [1, 0]] } },
+    ],
+  };
+  const cl = terrio.clean(dirty, { snapGrid: 0.1 });
+  assert.deepEqual(cl.toGeoJSON().features[0].geometry.coordinates, [[0, 0], [1, 0]]);
+  cl.free();
+  assert.throws(() => terrio.clean(dirty, { snapGrid: -1 }), /nonnegative/);
+
+  const a = {
+    type: "FeatureCollection",
+    features: [
+      { type: "Feature", properties: { name: "left" }, geometry: { type: "Polygon", coordinates: [[[0, 0], [2, 0], [2, 2], [0, 2], [0, 0]]] } },
+    ],
+  };
+  const b = {
+    type: "FeatureCollection",
+    features: [
+      { type: "Feature", properties: { zone: "right" }, geometry: { type: "Polygon", coordinates: [[[1, 0], [3, 0], [3, 2], [1, 2], [1, 0]]] } },
+    ],
+  };
+  const inter = terrio.overlay(a, b);
+  assert.equal(inter.toGeoJSON().features.length, 1);
+  assert.equal(inter.toGeoJSON().features[0].properties.a_name, "left");
+  assert.equal(inter.toGeoJSON().features[0].properties.b_zone, "right");
+  inter.free();
+  const sym = terrio.overlay(a, b, { operation: "xor" });
+  assert.equal(sym.toGeoJSON().features.length, 2);
+  sym.free();
+  const diff = terrio.overlay(a, b, { operation: "difference" });
+  assert.equal(diff.toGeoJSON().features.length, 1);
+  assert.equal(diff.toGeoJSON().features[0].properties.b_zone, null);
+  diff.free();
+  const uni = terrio.overlay(a, b, { operation: "union" });
+  assert.equal(uni.toGeoJSON().features.length, 3);
+  uni.free();
+  // Filename-stem alias works when selecting overlay layers from file bytes.
+  const aBytes = { bytes: new TextEncoder().encode(JSON.stringify({ ...a, name: "roads" })), filename: "map.geojson" };
+  const byStem = terrio.overlay(aBytes, b, { layer: "map" });
+  assert.equal(byStem.toGeoJSON().features.length, 1);
+  byStem.free();
+  assert.throws(() => terrio.overlay(a, b, { operation: "bogus" }), /unknown overlay operation/);
+
+  const arr = new Float32Array([10.125, 20.5, 30.75, 40.0, 100.0, 200.0, 300.0, 400.0]);
+  const raster = terrio.rasterFromArray(arr, 2, 2, [0, 1, 0, 2, 0, -1], "EPSG:4326");
+  const pts = {
+    type: "FeatureCollection",
+    features: [
+      { type: "Feature", properties: { site: "nw" }, geometry: { type: "Point", coordinates: [0.5, 1.5] } },
+      { type: "Feature", properties: { site: "se" }, geometry: { type: "Point", coordinates: [1.5, 0.5] } },
+    ],
+  };
+  const sampledDefault = terrio.sample(pts, raster);
+  assert.equal(sampledDefault.toGeoJSON().features[0].properties.raster1_b1, 10.125);
+  assert.equal(sampledDefault.toGeoJSON().features[0].properties.raster1_b2, undefined);
+  sampledDefault.free();
+  const sampled = terrio.sample(pts, [raster], { bands: [1, 2], prefixes: ["dem"], dstSrs: "EPSG:3857", decimalPlaces: 1 });
+  assert.ok(sampled.crs.includes("3857"));
+  assert.equal(sampled.toGeoJSON().features[0].properties.dem_b1, 10.1);
+  assert.equal(sampled.toGeoJSON().features[0].properties.dem_b2, 100);
+  assert.equal(sampled.toGeoJSON().features[1].properties.dem_b1, 40);
+  sampled.free();
+  assert.throws(() => terrio.sample(pts, []), /no input rasters/);
+  assert.throws(() => terrio.sample(pts, raster, { prefixes: ["a", "b"] }), /one prefix/);
+  raster.free();
+});
+
 
 test("singlepart preserves measured ZM coordinates through GeoPackage", async (context) => {
   let DatabaseSync;

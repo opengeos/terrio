@@ -172,6 +172,17 @@ impl PyVectorDataset {
         self.layers.iter().map(|l| l.borrow(py).inner.clone()).collect()
     }
 
+    /// Resolved layer copies paired with each layer's typed list-field metadata.
+    pub(crate) fn layer_copies_with_list_types(&self, py: Python<'_>) -> Vec<(Layer, ListTypes)> {
+        self.layers
+            .iter()
+            .map(|l| {
+                let b = l.borrow(py);
+                (b.resolved().into_owned(), b.list_types.clone())
+            })
+            .collect()
+    }
+
     /// Copies of the layers, each style reference replaced by the style table's definition, since
     /// the table does not travel with bare layers.
     pub(crate) fn layer_copies(&self, py: Python<'_>) -> Vec<Layer> {

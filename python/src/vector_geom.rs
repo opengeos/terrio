@@ -37,16 +37,84 @@ pub(crate) fn one_layer(py: Python<'_>, src: &Bound<'_, PyAny>, layer: Option<St
 }
 
 /// [`one_layer`], chosen by the argument `option`.
-fn layer_of(py: Python<'_>, src: &Bound<'_, PyAny>, layer: Option<String>, option: &str) -> PyResult<Layer> {
-    let mut layers = input_layers(py, src, layer.clone().map(|l| vec![l]))?;
-    if let (0, Some(l)) = (layers.len(), layer) {
-        return Err(invalid(format!("no layer named '{l}'")));
+pub(crate) fn layer_of(py: Python<'_>, src: &Bound<'_, PyAny>, layer: Option<String>, option: &str) -> PyResult<Layer> {
+    Ok(layer_with_list_types(py, src, layer, option)?.0)
+}
+
+/// [`layer_of`], retaining the selected layer's typed list-field metadata when `src` carries it
+/// (a `Layer`, `VectorDataset`, list of `Layer`s, or vector path).
+pub(crate) fn layer_with_list_types(
+    py: Python<'_>,
+    src: &Bound<'_, PyAny>,
+    layer: Option<String>,
+    option: &str,
+) -> PyResult<(Layer, crate::vector::ListTypes)> {
+    let pick = |mut items: Vec<(Layer, crate::vector::ListTypes)>| -> PyResult<(Layer, crate::vector::ListTypes)> {
+        if let (0, Some(l)) = (items.len(), &layer) {
+            return Err(invalid(format!("no layer named '{l}'")));
+        }
+        match items.len() {
+            1 => Ok(items.remove(0)),
+            0 => Err(invalid("no input layer")),
+            n => Err(invalid(format!("the input has {n} layers: choose one with {option}="))),
+        }
+    };
+    if let Some(path) = crate::vector::vector_path(src)? {
+        let options = terrio::VectorOpenOptions { layers: layer.clone().into_iter().collect(), ..Default::default() };
+        let mut ds = py.detach_result(|| terrio::open_vector(&path, &options)).py()?;
+        let mut lists = std::mem::take(&mut ds.list_types);
+        let items = ds
+            .into_resolved_layers()
+            .into_iter()
+            .map(|l| {
+                let lt = crate::vector::ListTypes::new(lists.remove(&l.name).unwrap_or_default());
+                (l, lt)
+            })
+            .collect();
+        return pick(items);
     }
-    match layers.len() {
-        1 => Ok(layers.remove(0)),
-        0 => Err(invalid("no input layer")),
-        n => Err(invalid(format!("the input has {n} layers: choose one with {option}="))),
-    }
+    let all: Vec<(Layer, crate::vector::ListTypes)> = if let Ok(l) = src.cast::<PyLayer>() {
+        let b = l.borrow();
+        vec![(b.resolved().into_owned(), b.list_types.clone())]
+    } else if let Ok(ds) = src.cast::<PyVectorDataset>() {
+        ds.borrow().layer_copies_with_list_types(py)
+    } else if src.cast::<pyo3::types::PyList>().is_ok() || src.cast::<pyo3::types::PyTuple>().is_ok() {
+        let items: Vec<Bound<'_, PyAny>> = src.extract()?;
+        if !items.is_empty() && items.iter().all(|i| i.cast::<PyLayer>().is_ok()) {
+            items
+                .iter()
+                .map(|item| {
+                    let lb = item.cast::<PyLayer>()?.borrow();
+                    Ok((lb.resolved().into_owned(), lb.list_types.clone()))
+                })
+                .collect::<PyResult<_>>()?
+        } else {
+            crate::vector::layers_from_object(src, None, None)?.into_iter().map(|l| (l, Default::default())).collect()
+        }
+    } else {
+        crate::vector::layers_from_object(src, None, None)?.into_iter().map(|l| (l, Default::default())).collect()
+    };
+    let items = match &layer {
+        None => all,
+        Some(name) => {
+            let mut by_name: std::collections::HashMap<String, std::collections::VecDeque<crate::vector::ListTypes>> =
+                std::collections::HashMap::new();
+            let mut layers = Vec::with_capacity(all.len());
+            for (l, lt) in all {
+                by_name.entry(l.name.clone()).or_default().push_back(lt);
+                layers.push(l);
+            }
+            terrio::ops::vector_filter::select_layers(layers, std::slice::from_ref(name))
+                .py()?
+                .into_iter()
+                .map(|l| {
+                    let lt = by_name.get_mut(&l.name).and_then(std::collections::VecDeque::pop_front).unwrap_or_default();
+                    (l, lt)
+                })
+                .collect()
+        }
+    };
+    pick(items)
 }
 
 fn run(py: Python<'_>, src: &Bound<'_, PyAny>, layer: Option<String>, op: GeometryOp) -> PyResult<PyLayer> {
