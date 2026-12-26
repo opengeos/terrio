@@ -567,7 +567,13 @@ mod tests {
         use crate::vector::{Feature, FieldDef, FieldType, FieldValue, Layer};
         let dir = tempfile::tempdir().unwrap();
         let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
-        write_source(&path("in.parquet"), &source());
+        // A second struct, which keeps its type whatever the names of the fields joined.
+        let (fields, mut arrays, _) = source().into_parts();
+        let props = arrays[fields.index_of("props").unwrap()].clone();
+        let other = Field::new("other", props.data_type().clone(), true);
+        arrays.push(props);
+        let fields: Vec<_> = fields.fields().iter().cloned().chain([Arc::new(other)]).collect();
+        write_source(&path("in.parquet"), &RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), arrays).unwrap());
         let source = read(&path("in.parquet"));
         // Zones that overlap, the last far away: only it has a number that needs 64 bits.
         let zones = [(-0.5, 20.5), (10.5, 45.5), (19.5, 20.5), (60.5, 61.5), (500.0, 501.0)];
@@ -586,11 +592,11 @@ mod tests {
             }
             layer
         };
-        let all = ["id", "embedding", "tags", "small", "unsigned", "single", "at", "price", "kind", "raw", "props"];
+        let all = ["id", "embedding", "tags", "small", "unsigned", "single", "at", "price", "kind", "raw", "props", "other"];
         let t = Translate::default;
         let few = || Translate { select: Some(vec!["embedding".into(), "id".into()]), where_clause: Some("small > -45".into()), ..t() };
         let clip = || Translate { clip: Some(region([15.5, -1.0, 45.5, 2.0])), ..t() };
-        let split: Vec<&str> = [&all[..10], &["props.a", "props.b", "props.none"]].concat();
+        let split: Vec<&str> = [&all[..10], &["props.a", "props.b", "props.none", "other"]].concat();
         // The rows kept, the columns of the source written, and the name of the second field joined.
         type Case<'a> = (&'a str, Translate, fn(usize) -> bool, &'a [&'a str], &'a str);
         let cases: [Case; 4] = [

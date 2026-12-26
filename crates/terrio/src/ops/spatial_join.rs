@@ -467,6 +467,36 @@ mod tests {
         }
     }
 
+    /// A field joined that takes the name of a list left out by the selection is not written as that list.
+    #[cfg(feature = "parquet")]
+    #[test]
+    fn a_field_joined_has_not_the_list_type_of_a_field_left_out() {
+        use crate::stream::{ConvertOptions, convert};
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        let point = r#"{"type":"Point","coordinates":[1,1]}"#;
+        let features = format!(r#"{{"type":"Feature","properties":{{"id":1,"tags":[1,2]}},"geometry":{point}}}"#);
+        std::fs::write(path("in.geojson"), format!(r#"{{"type":"FeatureCollection","features":[{features}]}}"#)).unwrap();
+        let mut right = layer("right", &[], &["POLYGON ((0 0,9 0,9 9,0 9,0 0))"]);
+        right.crs = Layer::new("").with_epsg(4326).crs;
+        right.schema.add_field(FieldDef::new("tags", FieldType::Json));
+        right.features[0].attributes = vec![FieldValue::Text("[3,4]".into())];
+        for sort in [None, Some(Default::default())] {
+            let mut options = ConvertOptions { sort, ..Default::default() };
+            options.translate.join = Some(SpatialJoin::new(&right, Default::default(), Default::default()));
+            for (select, lists) in [(None, vec!["tags"]), (Some(vec!["id".to_string()]), vec![])] {
+                options.translate.select = select;
+                let out = path("out.parquet");
+                convert(&path("in.geojson"), &out, &options).unwrap();
+                let file = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(&out).unwrap());
+                let schema = file.unwrap().schema().clone();
+                let found = schema.fields().iter().filter(|f| matches!(f.data_type(), arrow_schema::DataType::List(_)));
+                assert_eq!(found.map(|f| f.name().as_str()).collect::<Vec<_>>(), lists, "{sort:?}");
+                std::fs::remove_file(out).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn fields_have_names_of_their_own_and_the_layers_one_crs() {
         let left = layer("left", &["id", "Name", "name_right"], &["POINT (1 1)"]);
