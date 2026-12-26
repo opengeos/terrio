@@ -222,11 +222,11 @@ impl ZonalRaster {
             .collect()
     }
 
-    /// The number of bands: `None` for a [`ZonalRaster::Path`], whose header is not read yet.
+    /// The number of bands, complex ones counted once: `None` for a [`ZonalRaster::Path`], whose header is not read yet.
     pub fn band_count(&self) -> Option<usize> {
         match self {
-            Self::Open(raster) => Some(raster.header().raster.bands),
-            Self::Described(raster) => Some(raster.header.0.raster.bands),
+            Self::Open(raster) => Some(raster.header().band_count()),
+            Self::Described(raster) => Some(raster.header.0.band_count()),
             Self::Path(_) => None,
         }
     }

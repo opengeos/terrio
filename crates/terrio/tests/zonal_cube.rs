@@ -24,6 +24,15 @@ fn zones() -> Layer {
 }
 
 /// A 4 x 4 single-band raster of `scale * (1..=16)` over the zones.
+/// A complex band, held as its real and imaginary parts, is one band.
+#[test]
+fn a_complex_band_counts_once() {
+    let cfg = terrio::RasterConfig { cols: 2, rows: 1, bands: 2, cell_size: 1., data_type: terrio::DataType::F32, ..Default::default() };
+    let mut ds = terrio::RasterDataset::new(terrio::Raster::from_data(cfg, vec![1., 2., 3., 4.]).unwrap(), false);
+    ds.complex = true;
+    assert_eq!(ZonalRaster::from(LazyRaster::from(ds)).band_count(), Some(1));
+}
+
 /// A file rewritten on the same grid with another nodata, after its header was read, is refused:
 /// its missing pixels would be counted.
 #[test]
