@@ -3661,6 +3661,15 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
         // GDAL's Zarr v3 writer keeps the CRS in a sidecar inside the store.
         crs = g.get("pam.aux.xml", Range::Whole).ok().flatten().and_then(|b| common::parse_pam(&String::from_utf8_lossy(&b)).crs);
     }
+    let dim = |d: usize| array.dims.get(d).map(String::as_str);
+    if crs.is_none() && array.node.knows_root() && (dim(yd), dim(xd)) == (Some("y"), Some("x")) {
+        // A Sentinel-2 product of the EOPF names the CRS of its projected grids on its root group (with
+        // capitals in its version 2.6). GDAL 3.13.3 gives it to the product's grids of latitudes and
+        // longitudes too.
+        let root = group_attrs(&array.node.join("/"));
+        let code = ["horizontal_crs_code", "horizontal_CRS_code"].map(|name| &root["other_metadata"][name]);
+        crs = proj_crs_of::<ENGINE>(&code.map(|code| json!({ "proj:code": code })).each_ref());
+    }
     let has_gt = gt.is_some();
     let south_up = gt.is_some_and(|g| g[5] > 0.0);
     let gt = gt.unwrap_or(common::NO_GEOTRANSFORM);
@@ -6651,6 +6660,110 @@ mod tests {
             "{:?}",
             warnings.iter().map(|w| w.len()).collect::<Vec<_>>()
         );
+    }
+
+    /// The projected grids of a product that names its CRS on its root group have it, at any depth, in
+    /// either version of the format and spelling of the name, with the CRS engine or without. Not a grid
+    /// of latitudes and longitudes, nor one that has its own CRS, and a code that names none gives none.
+    #[test]
+    fn projected_grids_have_the_crs_the_root_group_of_their_product_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let write = |file: &str, v: Value| {
+            let file = root.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, v.to_string()).unwrap();
+        };
+        let arrays = [
+            ("b04", json!(["y", "x"]), json!({}), true),
+            ("a/r10m/b04", json!(["y", "x"]), json!({}), true),
+            ("a/angles", json!(["angle", "y", "x"]), json!({}), true),
+            ("a/aod", json!(["latitude", "longitude"]), json!({}), false),
+            ("a/rows", json!(["rows", "columns"]), json!({}), false),
+            ("own", json!(["y", "x"]), json!({"proj:code": "EPSG:32631"}), false),
+        ];
+        for (v2, name, code) in [
+            (true, "horizontal_crs_code", "EPSG:32637"),
+            (true, "horizontal_CRS_code", "EPSG:32637"),
+            (false, "horizontal_crs_code", "EPSG:32637"),
+            (false, "horizontal_crs_code", "unknown"),
+        ] {
+            let attrs = json!({"other_metadata": {name: code}});
+            if v2 {
+                write(".zgroup", json!({"zarr_format": 2}));
+                write(".zattrs", attrs);
+            } else {
+                for file in [".zattrs", ".zgroup"] {
+                    std::fs::remove_file(root.join(file)).ok();
+                }
+                write("zarr.json", json!({"zarr_format": 3, "node_type": "group", "attributes": attrs}));
+            }
+            for (key, dims, own, named) in &arrays {
+                let shape = vec![2; dims.as_array().unwrap().len()];
+                if v2 {
+                    let mut attrs = own.clone();
+                    attrs["_ARRAY_DIMENSIONS"] = dims.clone();
+                    write(&format!("{key}/.zattrs"), attrs);
+                    write(
+                        &format!("{key}/.zarray"),
+                        json!({"zarr_format": 2, "shape": shape, "chunks": shape, "dtype": "<u2", "compressor": null,
+                            "fill_value": 0, "order": "C", "filters": null}),
+                    );
+                } else {
+                    std::fs::remove_dir_all(root.join(key)).ok();
+                    write(
+                        &format!("{key}/zarr.json"),
+                        json!({"zarr_format": 3, "node_type": "array", "shape": shape, "data_type": "uint16", "fill_value": 0,
+                            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": shape}},
+                            "chunk_key_encoding": {"name": "default"}, "dimension_names": dims, "attributes": own,
+                            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}]}),
+                    );
+                }
+                let expected = if *key == "own" { Some(32631) } else { (*named && code != "unknown").then_some(32637) };
+                let what = format!("{key}, {name} {code}, v2 {v2}");
+                let node = Node::local(root).join(key);
+                let crs = |header: RasterDataset| header.raster.crs;
+                let (full, lean) =
+                    (crs(open_node_with::<true>(&node, false).unwrap().0), crs(open_node_with::<false>(&node, false).unwrap().0));
+                assert_eq!((full.epsg, full.wkt.is_some()), (expected, expected.is_some()), "{what}");
+                assert_eq!((lean.epsg, lean.wkt), (expected, None), "{what}");
+            }
+        }
+    }
+
+    /// The root group's attributes are not asked from a server for its CRS: a request more, which fails the
+    /// opening where the server refuses what it does not have. With consolidated metadata they are known.
+    #[test]
+    fn the_crs_a_root_group_names_costs_no_request() {
+        use crate::sparse::SparseObjects;
+        let array = json!({"zarr_format": 2, "shape": [2, 2], "chunks": [2, 2], "dtype": "<u2", "compressor": null,
+            "fill_value": 0, "order": "C", "filters": null});
+        let documents = json!({
+            ".zgroup": {"zarr_format": 2},
+            ".zattrs": {"other_metadata": {"horizontal_crs_code": "EPSG:32637"}},
+            "g/h/i/a/.zarray": array,
+            "g/h/i/a/.zattrs": {"_ARRAY_DIMENSIONS": ["y", "x"]},
+        });
+        for consolidated in [false, true] {
+            let objects = std::sync::Arc::new(SparseObjects::new());
+            let mut asked = Vec::new();
+            let opened = loop {
+                let opened = ZarrArray::open_objects_epsg_only(objects.clone(), "s.zarr", "g/h/i/a");
+                if !objects.has_missing() {
+                    break opened.unwrap();
+                }
+                for (key, range) in objects.missing() {
+                    let document = match key.as_str() {
+                        ".zmetadata" if consolidated => json!({"zarr_consolidated_format": 1, "metadata": documents}),
+                        _ => documents[&key].clone(),
+                    };
+                    objects.insert(&key, range, (!document.is_null()).then(|| document.to_string().into_bytes()));
+                    asked.push(key);
+                }
+            };
+            assert!(!asked.iter().any(|key| key == ".zattrs"), "{asked:?}");
+            assert_eq!(opened.header().raster.crs.epsg, consolidated.then_some(32637));
+        }
     }
 
     /// Authority codes name their EPSG code in either form; other authorities name none.

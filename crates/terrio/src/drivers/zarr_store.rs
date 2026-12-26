@@ -881,6 +881,11 @@ impl Node {
         self.source_directory().is_none()
     }
 
+    /// Whether the metadata of the store's root is read without asking a server for it.
+    pub(crate) fn knows_root(&self) -> bool {
+        self.store.consolidated.is_some() || self.store.v3 || self.store.is_local()
+    }
+
     /// Whether the store's objects are requested from a server, each request waiting on it.
     pub(crate) fn is_served(&self) -> bool {
         self.store.is_served()
