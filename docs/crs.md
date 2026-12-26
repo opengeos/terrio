@@ -162,7 +162,9 @@ as PROJ strings with typical parameters and as pyproj's WKT1 and WKT2 of them:
 `crates/terrio-crs/tests/proj_strings.rs`) and refuses the 28 others (`airy`, `bacon`, `goode`,
 `vandg2` and others) rather than computing something else. The known differences are
 Krovak off Bessel's ellipsoid and Hammer with `+M`, where PROJ's inverse is not the inverse of its
-forward, and Aitoff outside its map, where terrio refuses the points PROJ wraps.
+forward, Aitoff outside its map, where terrio refuses the points PROJ wraps, and Van der Grinten
+near its centre. PROJ 9.9.1's forward loses digits there (up to about 1 m at 200 km, kilometres
+within 10 km) and its inverse about 1 cm; terrio computes the same formulas without the loss.
 
 Polar Stereographic (variant C), EPSG method 9830, puts its false origin on the standard parallel
 φF rather than at the pole, and no `+proj=` string names it. terrio reads it, from EPSG:2985 and
