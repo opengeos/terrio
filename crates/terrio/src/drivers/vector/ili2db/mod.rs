@@ -930,13 +930,13 @@ mod tests {
         let sql_of = |name: &str| schema.iter().find(|(_, t, ..)| t == name).map(|r| r.4.clone()).unwrap();
         assert!(sql_of("t_est").contains(",t_c_a INTEGER NULL") && !sql_of("t_est").contains(",t_c_b "));
         assert!(sql_of("est").contains(",t_c_b INTEGER NULL") && !sql_of("est").contains(",t_c_a "));
-        // A domain of the topic with the same name is the type, not the structure: no column is written for the structure, while `M.Est` still names it.
+        // A structure of the model wins over a domain of the topic with the same name, as in `ili2gpkg`: both attributes are columns of its table.
         let hidden =
             "STRUCTURE Est = x : TEXT; END Est; TOPIC T = DOMAIN Est = (a, b); CLASS C = value : Est; other : M.Est; END C; END T;";
         let schema = Db::new(import_model("", hidden).unwrap()).unwrap().schema().unwrap();
         let sql_of = |name: &str| schema.iter().find(|(_, t, ..)| t == name).map(|r| r.4.clone()).unwrap();
-        assert!(sql_of("t_c").contains(",avalue TEXT(255) NULL") && !sql_of("t_c").contains(",other "));
-        assert!(sql_of("est").contains(",t_c_other INTEGER NULL") && !sql_of("est").contains("t_c_value"));
+        assert!(!sql_of("t_c").contains(",avalue ") && !sql_of("t_c").contains(",other "));
+        assert!(sql_of("est").contains(",t_c_other INTEGER NULL") && sql_of("est").contains(",t_c_value INTEGER NULL"));
         // A structure outside a topic holding another structure outside a topic.
         let nested = "STRUCTURE Leaf = x : TEXT*5; END Leaf; STRUCTURE Holder = leaf : Leaf; END Holder; TOPIC T = CLASS C = h : Holder; END C; END T;";
         let schema = Db::new(import_model("", nested).unwrap()).unwrap().schema().unwrap();

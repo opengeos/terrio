@@ -47,8 +47,9 @@ pub(super) fn outside_of(model: &Model, topic: &Topic, attribute: &Attribute) ->
     }
     let name = named(attribute)?;
     let local = name.strip_prefix(&format!("{}.", model.name)).unwrap_or(name);
-    // A domain or a class of the topic with the same name, written plain, is the one the name stands for.
-    if local == name && (topic.domains.iter().any(|d| d.name == local) || topic.classes.iter().any(|c| c.name == local)) {
+    // A class of the topic with the same name, written plain, is the one the name stands for. A domain is not: `ili2gpkg` types
+    // the attribute by the structure of the model.
+    if local == name && topic.classes.iter().any(|c| c.name == local) {
         return None;
     }
     model.classes.iter().position(|c| c.is_structure && c.name == local)
