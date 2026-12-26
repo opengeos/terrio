@@ -10,7 +10,7 @@
 mod serve;
 use serve::serve;
 use std::sync::atomic::Ordering;
-use terrio::ops::zonal::{Statistic, ZonalBand, ZonalOptions, ZonalSource, zonal_stats};
+use terrio::ops::zonal::{Statistic, ZonalBand, ZonalOptions, ZonalRaster, ZonalSource, zonal_stats};
 use terrio::vector::Coord;
 use terrio::{DataType, Feature, FieldValue, Geometry, Layer, Raster, RasterConfig, RasterDataset, Window, WindowOptions};
 
@@ -71,6 +71,29 @@ fn zonal_reads_each_strip_once_per_source() {
     let (zonal_requests, zonal_bytes) = (requests.swap(0, Ordering::SeqCst), sent.swap(0, Ordering::SeqCst));
     assert!(zonal_bytes <= direct_bytes * 11 / 10, "zonal {zonal_bytes} bytes, direct read {direct_bytes}");
     assert!(zonal_requests <= direct_requests + 1, "zonal {zonal_requests} requests, direct read {direct_requests}");
+}
+
+/// Every band of a path, whose number its header tells, takes no more requests than bands given.
+#[test]
+fn zonal_every_band_of_a_path_opens_it_no_more_than_given_bands() {
+    let dir = tempfile::tempdir().unwrap();
+    cog(dir.path());
+    let (url, requests, sent) = serve(dir.path().to_path_buf());
+    let l = zones(vec![rectangle(0., 1792., 256., 2048.)]);
+    let o = ZonalOptions { stats: vec![Statistic::Mean], ..Default::default() };
+    let path = || ZonalRaster::Path(format!("{url}/cog.tif"));
+    let bands = |count: usize| (1..=count).map(|b| ZonalBand::new(b, format!("b{b}"))).collect::<Vec<_>>();
+    assert_eq!(path().band_count(), None);
+    let given = zonal_stats(&l, &mut [ZonalSource { raster: path(), bands: bands(4) }], &o).unwrap();
+    let (given_requests, given_bytes) = (requests.swap(0, Ordering::SeqCst), sent.swap(0, Ordering::SeqCst));
+    let raster = ZonalRaster::with_headers(vec![path()]).unwrap().remove(0);
+    let count = raster.band_count().unwrap();
+    assert_eq!(count, 4);
+    let every = zonal_stats(&l, &mut [ZonalSource { raster, bands: bands(count) }], &o).unwrap();
+    assert_eq!(every.features[0].attributes, given.features[0].attributes);
+    let (every_requests, every_bytes) = (requests.load(Ordering::SeqCst), sent.load(Ordering::SeqCst));
+    assert!(every_requests <= given_requests, "every band {every_requests} requests, given bands {given_requests}");
+    assert!(every_bytes <= given_bytes, "every band {every_bytes} bytes, given bands {given_bytes}");
 }
 
 #[test]

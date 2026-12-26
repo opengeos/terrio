@@ -327,8 +327,9 @@ pub struct SampleArgs {
     /// `zonal-stats` reads them lazily, by block.
     #[arg(long = "raster", value_name = "PATH")]
     rasters: Vec<String>,
-    /// Bands from every raster, from 1, comma-separated. By default, band 1.
-    #[arg(short = 'b', long = "band", value_delimiter = ',', default_value = "1")]
+    /// Bands from every raster, from 1, comma-separated. By default, band 1 for `sample` and every
+    /// band for `zonal-stats`.
+    #[arg(short = 'b', long = "band", value_delimiter = ',')]
     bands: Vec<usize>,
     /// Output field prefix, one per --raster in the same order. By default, its file stem.
     /// Base field names are PREFIX_bN; zonal statistics append the statistic name.
@@ -349,9 +350,10 @@ pub fn sample(a: SampleArgs) -> Result<()> {
     let options =
         SampleOptions { dst_srs: a.t_srs.as_deref().map(terrio::crs::SpatialRef::parse).transpose()?, decimal_places: a.decimal_places };
     let (rasters, prefixes) = sample_sources(&a)?;
+    let bands = if a.bands.is_empty() { &[1][..] } else { &a.bands };
     let mut inputs = Vec::new();
     for (i, raster) in rasters.iter().enumerate() {
-        for &band in &a.bands {
+        for &band in bands {
             inputs.push(SampleInput { field_name: format!("{}_b{band}", prefixes[i]), raster, band });
         }
     }
@@ -412,9 +414,9 @@ pub struct ZonalArgs {
     weight_band: usize,
     /// A CSV table of labelled inputs, with a header: `path` (required), and optional `time`
     /// (such as 2024-07-01), `label` (such as B04) and `band` (a band number; by default each
-    /// --band). Table rows naming the same path, or a --raster path, share its read. Labelled rows name
+    /// --band, or every band without --band). Table rows naming the same path, or a --raster path, share its read. Labelled rows name
     /// fields TIME_LABEL_STATISTIC (TIME_LABEL_bN_STATISTIC when a row without `band` takes
-    /// several --band); others FILE_STEM_bN_STATISTIC. Quote fields containing commas.
+    /// several bands); others FILE_STEM_bN_STATISTIC. Quote fields containing commas.
     #[arg(long, value_name = "FILE")]
     inputs: Option<String>,
 }
@@ -575,53 +577,70 @@ pub fn zonal(a: ZonalArgs) -> Result<()> {
     if rasters.is_empty() && rows.is_empty() {
         return Err(Error::InvalidArgument("give at least one --raster or an --inputs table".into()));
     }
-    // (path, bands) in first-appearance order: --raster paths, then table rows by path.
-    let mut plan: Vec<(String, Vec<ZonalBand>)> = rasters
-        .iter()
-        .zip(&prefixes)
-        .map(|(path, prefix)| {
-            (path.clone(), a.sources.bands.iter().map(|&band| ZonalBand::new(band, format!("{prefix}_b{band}"))).collect())
-        })
-        .collect();
-    let mut by_path: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for (i, (path, _)) in plan.iter().enumerate() {
-        by_path.entry(path.clone()).or_insert(i);
-    }
-    for row in rows {
-        let bands = row.band.map_or_else(|| a.sources.bands.clone(), |b| vec![b]);
-        let stem = std::path::Path::new(&row.path).file_stem().and_then(|s| s.to_str()).unwrap_or("raster").to_string();
-        let labelled =
-            terrio::ops::zonal::labelled_bands(&bands, row.time.as_deref(), row.label.as_deref(), |band| format!("{stem}_b{band}"));
-        match by_path.get(&row.path) {
-            Some(&i) => plan[i].1.extend(labelled),
-            None => {
-                by_path.insert(row.path.clone(), plan.len());
-                plan.push((row.path, labelled));
-            }
-        }
-    }
-    if cube {
+    // A cube's checks come before any raster is opened: the store is written once every statistic
+    // is done.
+    let cube_zones = if cube {
         let layers = a.sources.input.open()?;
         let [layer] = layers.as_slice() else {
             return Err(Error::InvalidArgument(format!("a Zarr cube output takes one zone layer; the input has {}", layers.len())));
         };
         let output = &a.sources.output.output;
-        // Checked before any raster is read: the store is written once every statistic is done.
         if std::path::Path::new(output).exists() {
             return Err(Error::InvalidArgument(format!("{output} already exists")));
         }
         terrio::ops::zonal_cube::check_zones(layer)?;
+        Some(layers)
+    } else {
+        None
+    };
+    // Paths in first-appearance order: --raster paths, then table rows by path.
+    let mut by_path: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (i, path) in rasters.iter().enumerate() {
+        by_path.entry(path).or_insert(i);
+    }
+    let mut paths: Vec<&str> = rasters.iter().map(String::as_str).collect();
+    let row_sources: Vec<usize> = rows
+        .iter()
+        .map(|row| {
+            *by_path.entry(&row.path).or_insert_with(|| {
+                paths.push(&row.path);
+                paths.len() - 1
+            })
+        })
+        .collect();
+    // Paths: each raster is open only while it is read, so lists of thousands of files stay
+    // within the open-file limit. Their headers tell the bands that no --band selects.
+    let mut inputs: Vec<ZonalRaster> = paths.into_iter().map(|path| ZonalRaster::Path(path.into())).collect();
+    if a.sources.bands.is_empty() {
+        inputs = super::quiet(|| ZonalRaster::with_headers(inputs))?;
+    }
+    let mut sources: Vec<ZonalSource> = inputs.into_iter().map(|raster| ZonalSource { raster, bands: Vec::new() }).collect();
+    let selected = |source: &ZonalSource| match source.raster.band_count() {
+        Some(count) => (1..=count).collect(),
+        None => a.sources.bands.clone(),
+    };
+    for (source, prefix) in sources.iter_mut().zip(&prefixes) {
+        source.bands = selected(source).into_iter().map(|band| ZonalBand::new(band, format!("{prefix}_b{band}"))).collect();
+    }
+    for (row, source) in rows.iter().zip(row_sources) {
+        let source = &mut sources[source];
+        let bands = row.band.map_or_else(|| selected(source), |b| vec![b]);
+        let stem = std::path::Path::new(&row.path).file_stem().and_then(|s| s.to_str()).unwrap_or("raster");
+        let labelled =
+            terrio::ops::zonal::labelled_bands(&bands, row.time.as_deref(), row.label.as_deref(), |band| format!("{stem}_b{band}"));
+        source.bands.extend(labelled);
+    }
+    if let Some([layer]) = cube_zones.as_deref() {
+        let output = &a.sources.output.output;
         let name = std::path::Path::new(output.trim_end_matches(['/', '\\'])).file_stem().and_then(|s| s.to_str()).unwrap_or("statistics");
-        let mut sources: Vec<ZonalSource> =
-            plan.into_iter().map(|(path, bands)| ZonalSource { raster: ZonalRaster::Path(path), bands }).collect();
         let cube = super::quiet(|| terrio::ops::zonal_cube::zonal_cube(layer, &mut sources, &options, name))?;
         return cube.write_zarr(output);
     }
-    let columns: usize = plan.iter().map(|(_, b)| b.len()).sum::<usize>() * options.stats.len();
+    let columns: usize = sources.iter().map(|s| s.bands.len()).sum::<usize>() * options.stats.len();
     // Every feature holds a value per column: a bound for every format (FlatGeobuf's own).
     if columns > MAX_COLUMNS {
         return Err(Error::InvalidArgument(format!(
-            "zonal statistics would add {columns} columns; at most {MAX_COLUMNS} are written: request fewer statistics or inputs"
+            "zonal statistics would add {columns} columns; at most {MAX_COLUMNS} are written: request fewer statistics, bands or inputs"
         )));
     }
     let layers = a.sources.input.open()?;
@@ -629,14 +648,10 @@ pub fn zonal(a: ZonalArgs) -> Result<()> {
         && let Some(l) = layers.iter().find(|l| l.schema.len() + columns + 2 > GPKG_MAX_COLUMNS)
     {
         return Err(Error::InvalidArgument(format!(
-            "zonal statistics would add {columns} columns to {} (layer '{}'); GeoPackage allows {GPKG_MAX_COLUMNS}: request fewer statistics or inputs, or write FlatGeobuf or Parquet",
+            "zonal statistics would add {columns} columns to {} (layer '{}'); GeoPackage allows {GPKG_MAX_COLUMNS}: request fewer statistics, bands or inputs, or write FlatGeobuf or Parquet",
             a.sources.output.output, l.name
         )));
     }
-    // Paths: each raster is open only while it is read, so lists of thousands of files stay
-    // within the open-file limit.
-    let mut sources: Vec<ZonalSource> =
-        plan.into_iter().map(|(path, bands)| ZonalSource { raster: ZonalRaster::Path(path), bands }).collect();
     let layers = super::quiet(|| layers.iter().map(|l| zonal_stats(l, &mut sources, &options)).collect::<Result<Vec<_>>>())?;
     a.sources.output.write(layers)
 }

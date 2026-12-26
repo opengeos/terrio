@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use super::zonal::{BandStats, Statistic, ZonalBand, ZonalOptions, ZonalRaster, ZonalSource, zonal_stats_with};
+use super::zonal::{BandStats, Statistic, ZonalBand, ZonalOptions, ZonalSource, zonal_stats_with};
 use crate::{Error, FieldValue, Geometry, Layer, Result};
 
 /// Zonal statistics of the features of `zones`, as variables of dims
@@ -216,10 +216,10 @@ pub fn zonal_cube(zones: &Layer, sources: &mut [ZonalSource], options: &ZonalOpt
 
 /// An input as an error names it: its path (and band, among several), else its prefix.
 fn input_name(source: &ZonalSource, band: &ZonalBand) -> String {
-    match &source.raster {
-        ZonalRaster::Path(path) if source.bands.len() > 1 => format!("'{path}' (band {})", band.band),
-        ZonalRaster::Path(path) => format!("'{path}'"),
-        ZonalRaster::Open(_) => format!("'{}'", band.prefix),
+    match source.raster.path() {
+        Some(path) if source.bands.len() > 1 => format!("'{path}' (band {})", band.band),
+        Some(path) => format!("'{path}'"),
+        None => format!("'{}'", band.prefix),
     }
 }
 

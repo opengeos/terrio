@@ -5700,18 +5700,32 @@ test("zonalStats labels inputs with time and band, and adds quantiles and mode",
   const raster=terrio.rasterFromArray(new Float32Array([1,2,3,-99,10,20,20,-99]),2,2,[0,1,0,2,0,-1],"EPSG:4326",-99);
   const zones={type:"Polygon",coordinates:[[[0,0],[2,0],[2,2],[0,2],[0,0]]]};
   const rows=[{raster,time:"2024-07-01",label:"B04"},{raster,time:"2024-07-11",label:"B04",band:2}];
-  const p=terrio.zonalStats(zones,rows,{stats:["mean","quantile_50","mode","variety"]}).toGeoJSON().features[0].properties;
+  const p=terrio.zonalStats(zones,rows,{bands:[1],stats:["mean","quantile_50","mode","variety"]}).toGeoJSON().features[0].properties;
   assert.equal(p["2024_07_01_B04_mean"],2);assert.equal(p["2024_07_01_B04_quantile_50"],2);
   assert.equal(p["2024_07_11_B04_mode"],20);assert.equal(p["2024_07_11_B04_variety"],2);
   assert.throws(()=>terrio.zonalStats(zones,rows,{prefixes:["a","b"]}),/prefixes/);
   assert.throws(()=>terrio.zonalStats(zones,[{time:"2024-07-01"}],{}),/raster/);
 });
 
+test("zonalStats summarizes every band by default, as GDAL does", () => {
+  const raster=terrio.rasterFromArray(new Float32Array([1,2,3,-99,10,20,30,-99]),2,2,[0,1,0,2,0,-1],"EPSG:4326",-99);
+  const one=terrio.rasterFromArray(new Float32Array([1,2,3,-99]),2,2,[0,1,0,2,0,-1],"EPSG:4326",-99);
+  const zones={type:"Polygon",coordinates:[[[0,0],[2,0],[2,2],[0,2],[0,0]]]};
+  const stats=(rasters,options={})=>terrio.zonalStats(zones,rasters,{stats:["mean"],...options}).toGeoJSON().features[0].properties;
+  const every={raster1_b1_mean:2,raster1_b2_mean:20,raster2_b1_mean:2};
+  assert.deepEqual(stats([raster,one]),every);
+  assert.deepEqual(stats([raster.toBytes("two.tif"),one.toBytes("one.tif")]),every);
+  assert.deepEqual(stats([raster,one],{bands:null}),every);
+  assert.deepEqual(stats([raster,one],{bands:[1]}),{raster1_b1_mean:2,raster2_b1_mean:2});
+  const rows=[{raster,label:"all"},{raster,label:"second",band:2},{raster:one,label:"single"}];
+  assert.deepEqual(stats(rows),{all_b1_mean:2,all_b2_mean:20,second_mean:20,single_mean:2});
+});
+
 test("zonalStats names numeric and Date times, and each band of a label", () => {
   const raster=terrio.rasterFromArray(new Float32Array([1,2,3,-99,10,20,20,-99]),2,2,[0,1,0,2,0,-1],"EPSG:4326",-99);
   const zones={type:"Polygon",coordinates:[[[0,0],[2,0],[2,2],[0,2],[0,0]]]};
   const rows=[{raster,time:2024,label:"B04"},{raster,time:new Date(Date.UTC(2024,6,1)),label:"B08",band:2}];
-  const p=terrio.zonalStats(zones,rows,{stats:["count"]}).toGeoJSON().features[0].properties;
+  const p=terrio.zonalStats(zones,rows,{bands:[1],stats:["count"]}).toGeoJSON().features[0].properties;
   assert.equal(p["2024_B04_count"],3);assert.equal(p["2024_07_01_B08_count"],3);
   const q=terrio.zonalStats(zones,[{raster,label:"B04"}],{bands:[1,2],stats:["mean"]}).toGeoJSON().features[0].properties;
   assert.equal(q.B04_b1_mean,2);assert.ok(Math.abs(q.B04_b2_mean-50/3)<1e-9);

@@ -152,7 +152,8 @@ fn make_valid(py: Python<'_>, src: &Bound<'_, PyAny>, layer: Option<String>) -> 
 }
 
 /// Summarize raster bands for polygon zones; rasters are read lazily, by block.
-/// Prefix defaults are raster1, raster2, etc.; fields are PREFIX_bN_STATISTIC.
+/// `bands` defaults to every band of each raster. Prefix defaults are raster1, raster2, etc.;
+/// fields are PREFIX_bN_STATISTIC.
 #[pyfunction]
 #[pyo3(signature=(zones, rasters, *, bands=None, prefixes=None, stats=None, all_touched=false, t_srs=None, decimal_places=None, layer=None, fractional=false, weights=None, weight_band=1))]
 #[allow(clippy::too_many_arguments)]
@@ -171,7 +172,7 @@ fn zonal_stats(
     weights: Option<&Bound<'_, PyAny>>,
     weight_band: usize,
 ) -> PyResult<PyLayer> {
-    use terrio::ops::zonal::{Statistic, ZonalBand, ZonalOptions, ZonalSource, ZonalWeight};
+    use terrio::ops::zonal::{Statistic, ZonalOptions, ZonalRaster, ZonalSource, ZonalWeight};
     if prefixes.as_ref().is_some_and(|p| p.iter().any(|p| p.trim().is_empty())) {
         return Err(pyo3::exceptions::PyValueError::new_err("raster field prefixes cannot be empty"));
     }
@@ -191,7 +192,6 @@ fn zonal_stats(
         decimal_places,
     };
     let zones = crate::vector_geom::one_layer(py, zones, layer)?;
-    let bands = bands.unwrap_or_else(|| vec![1]);
     // A DataFrame of labelled rows becomes its records; a dict is one labelled row.
     let items = if rasters.hasattr("to_dict")? && !rasters.is_instance_of::<pyo3::types::PyDict>() {
         rasters.call_method1("to_dict", ("records",))?.extract::<Vec<Bound<'_, PyAny>>>()?
@@ -220,27 +220,23 @@ fn zonal_stats(
     let key = |raster: &Bound<'_, PyAny>| -> PyResult<Key> {
         Ok(crate::ops::raster_path(raster)?.map_or(Key::Object(raster.as_ptr() as usize), Key::Path))
     };
-    let mut sources: Vec<ZonalSource> = Vec::new();
-    let mut source_slots: Vec<Vec<usize>> = Vec::new();
-    let mut next_slot = 0usize;
+    // The source of each input, and its own band, time and label.
+    type Input = (usize, Option<usize>, Option<String>, Option<String>);
+    let mut inputs: Vec<Input> = Vec::new();
+    let mut opened: Vec<ZonalRaster> = Vec::new();
     let mut seen: std::collections::HashMap<Key, usize> = std::collections::HashMap::new();
-    for (item, prefix) in items.iter().zip(&prefixes) {
+    let mut source_of = |raster: &Bound<'_, PyAny>| -> PyResult<usize> {
+        let k = key(raster)?;
+        if let Some(&i) = seen.get(&k) {
+            return Ok(i);
+        }
+        opened.push(zonal_raster(py, raster)?);
+        seen.insert(k, opened.len() - 1);
+        Ok(opened.len() - 1)
+    };
+    for item in &items {
         let Ok(row) = item.cast::<pyo3::types::PyDict>() else {
-            let item_bands: Vec<ZonalBand> = bands.iter().map(|&band| ZonalBand::new(band, format!("{prefix}_b{band}"))).collect();
-            let slots: Vec<usize> = (next_slot..next_slot + item_bands.len()).collect();
-            next_slot += item_bands.len();
-            let k = key(item)?;
-            match seen.get(&k) {
-                Some(&i) => {
-                    sources[i].bands.extend(item_bands);
-                    source_slots[i].extend(slots);
-                }
-                None => {
-                    seen.insert(k, sources.len());
-                    sources.push(ZonalSource { raster: zonal_raster(py, item)?, bands: item_bands });
-                    source_slots.push(slots);
-                }
-            }
+            inputs.push((source_of(item)?, None, None, None));
             continue;
         };
         // None, NaN, NaT (which differ from themselves) and pandas' NA, a DataFrame's missing
@@ -268,30 +264,33 @@ fn zonal_stats(
         };
         let time = get("time")?.map(text).transpose()?;
         let label = get("label")?.map(text).transpose()?;
-        let row_bands = match get("band")? {
-            // A DataFrame's band column is float when some row has none: 2.0 is band 2.
-            Some(b) => vec![
+        // A DataFrame's band column is float when some row has none: 2.0 is band 2.
+        let band = get("band")?
+            .map(|b| {
                 b.extract::<usize>()
-                    .or_else(|e| b.extract::<f64>().ok().filter(|f| f.fract() == 0.0 && *f >= 1.0).map(|f| f as usize).ok_or(e))?,
-            ],
-            None => bands.clone(),
+                    .or_else(|e| b.extract::<f64>().ok().filter(|f| f.fract() == 0.0 && *f >= 1.0).map(|f| f as usize).ok_or(e))
+            })
+            .transpose()?;
+        inputs.push((source_of(&raster)?, band, time, label));
+    }
+    // Without `bands`, the header of each raster tells its bands, and is kept for the statistics.
+    if bands.is_none() {
+        opened = crate::with_warnings(py, || ZonalRaster::with_headers(opened))?;
+    }
+    let mut sources: Vec<ZonalSource> = opened.into_iter().map(|raster| ZonalSource { raster, bands: Vec::new() }).collect();
+    let mut source_slots: Vec<Vec<usize>> = vec![Vec::new(); sources.len()];
+    let mut next_slot = 0usize;
+    for ((source, band, time, label), prefix) in inputs.into_iter().zip(&prefixes) {
+        let selected = match (band, &bands) {
+            (Some(band), _) => vec![band],
+            (None, Some(bands)) => bands.clone(),
+            (None, None) => (1..=sources[source].raster.band_count().unwrap_or(1)).collect(),
         };
-        let row_bands =
-            terrio::ops::zonal::labelled_bands(&row_bands, time.as_deref(), label.as_deref(), |band| format!("{prefix}_b{band}"));
-        let slots: Vec<usize> = (next_slot..next_slot + row_bands.len()).collect();
-        next_slot += row_bands.len();
-        let k = key(&raster)?;
-        match seen.get(&k) {
-            Some(&i) => {
-                sources[i].bands.extend(row_bands);
-                source_slots[i].extend(slots);
-            }
-            None => {
-                seen.insert(k, sources.len());
-                sources.push(ZonalSource { raster: zonal_raster(py, &raster)?, bands: row_bands });
-                source_slots.push(slots);
-            }
-        }
+        // An input without a time or a label is named by its prefix.
+        let named = terrio::ops::zonal::labelled_bands(&selected, time.as_deref(), label.as_deref(), |band| format!("{prefix}_b{band}"));
+        source_slots[source].extend(next_slot..next_slot + named.len());
+        next_slot += named.len();
+        sources[source].bands.extend(named);
     }
     let positions: Vec<usize> = source_slots.into_iter().flatten().collect();
     let inner = crate::with_warnings(py, || terrio::ops::zonal::zonal_stats_with_band_order(&zones, &mut sources, &options, &positions))?;
