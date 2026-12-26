@@ -2,6 +2,23 @@
 use terrio::ops::pipeline::{InputKind, Pipeline, PipelineData, SavedOutputPolicy};
 use terrio::{Error, Result};
 
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum InputKindArg {
+    Auto,
+    Raster,
+    Vector,
+}
+
+impl From<InputKindArg> for InputKind {
+    fn from(kind: InputKindArg) -> Self {
+        match kind {
+            InputKindArg::Auto => Self::Auto,
+            InputKindArg::Raster => Self::Raster,
+            InputKindArg::Vector => Self::Vector,
+        }
+    }
+}
+
 #[derive(clap::Args)]
 pub struct Args {
     /// Load a .gdalg.json definition instead of supplying steps.
@@ -18,8 +35,8 @@ pub struct Args {
     #[arg(long)]
     output: Option<String>,
     /// Explicit input family: auto, raster or vector.
-    #[arg(long)]
-    input_kind: Option<InputKind>,
+    #[arg(long, value_enum)]
+    input_kind: Option<InputKindArg>,
     /// Replace the final output if it exists. Also available on each write step.
     #[arg(long)]
     overwrite: bool,
@@ -42,7 +59,7 @@ pub fn run(args: Args) -> Result<()> {
         Pipeline::from_tokens(&args.arguments)?
     };
     if let Some(kind) = args.input_kind {
-        plan = plan.with_kind(kind);
+        plan = plan.with_kind(kind.into());
     }
     if let Some(save) = args.save {
         plan = plan.with_output(&save, Some("GDALG"), args.overwrite);
@@ -63,4 +80,44 @@ pub fn run(args: Args) -> Result<()> {
     };
     println!("{}", serde_json::to_string_pretty(&value).map_err(|e| Error::InvalidData(e.to_string()))?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::{Args, Parser};
+    use terrio::ops::pipeline::InputKind as CoreInputKind;
+
+    #[derive(Parser)]
+    struct Wrap {
+        #[command(flatten)]
+        args: super::Args,
+    }
+
+    #[test]
+    fn input_kind_exposes_possible_values_and_parses_all() {
+        let cmd = super::Args::augment_args(clap::Command::new("pipeline"));
+        let values: Vec<_> = cmd
+            .get_arguments()
+            .find(|a| a.get_id().as_str() == "input_kind")
+            .expect("missing input_kind arg")
+            .get_value_parser()
+            .possible_values()
+            .into_iter()
+            .flatten()
+            .map(|v| v.get_name().to_string())
+            .collect();
+        assert_eq!(values, ["auto", "raster", "vector"]);
+
+        let omitted = Wrap::try_parse_from(["pipeline"]).unwrap();
+        assert_eq!(omitted.args.input_kind.map(CoreInputKind::from), None);
+
+        for (raw, expected) in [("auto", CoreInputKind::Auto), ("raster", CoreInputKind::Raster), ("vector", CoreInputKind::Vector)] {
+            let parsed = Wrap::try_parse_from(["pipeline", "--input-kind", raw]).unwrap_or_else(|e| panic!("failed to parse {raw}: {e}"));
+            assert_eq!(parsed.args.input_kind.map(CoreInputKind::from), Some(expected));
+        }
+
+        for bad in ["bad", "Raster", "AUTO"] {
+            assert!(Wrap::try_parse_from(["pipeline", "--input-kind", bad]).is_err(), "expected {bad} to fail");
+        }
+    }
 }

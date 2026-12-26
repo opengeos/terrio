@@ -4940,9 +4940,12 @@ for one command and its descendants. Required dataset arguments may be omitted;
 metadata requests open no datasets or output files. The Python package supports
 identical requests with `python -m terrio`.
 
-The payload has `schema_version: "0.1.20"`, `unstable: true`, the program/version,
+The payload has `schema_version: "0.1.62"`, `unstable: true`, the program/version,
 and a recursive `command` object. Each command records its canonical name/path,
-aliases, description, arguments and subcommands. Arguments include flags and
+aliases, description, `writes_output` (`never`, `optional`, or `always`; explicit on
+leaf commands and derived bottom-up for parent commands—`never` when every leaf is
+`never`, `always` when every leaf is `always`, and `optional` otherwise), arguments
+and subcommands. Arguments include flags and
 aliases, positional index, type, raw default tokens, choices, required status,
 per-occurrence `num_args` bounds, action, hidden status, delimiter and value names. An unbounded
 maximum is `null`. `num_args` counts the values of one occurrence, not the total

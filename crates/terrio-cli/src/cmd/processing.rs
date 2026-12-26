@@ -826,11 +826,38 @@ pub fn simplify_coverage(a: SimplifyCoverageArgs) -> Result<()> {
     a.output.write_with_geometry_types(layers, true)
 }
 
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum LayerAlgebraOperation {
+    Intersection,
+    Union,
+    #[value(name = "sym-difference", alias = "symmetric-difference")]
+    SymmetricDifference,
+    Identity,
+    Update,
+    Clip,
+    Erase,
+}
+
+impl From<LayerAlgebraOperation> for terrio::ops::layer_algebra::LayerAlgebraOperation {
+    fn from(op: LayerAlgebraOperation) -> Self {
+        match op {
+            LayerAlgebraOperation::Intersection => Self::Intersection,
+            LayerAlgebraOperation::Union => Self::Union,
+            LayerAlgebraOperation::SymmetricDifference => Self::SymmetricDifference,
+            LayerAlgebraOperation::Identity => Self::Identity,
+            LayerAlgebraOperation::Update => Self::Update,
+            LayerAlgebraOperation::Clip => Self::Clip,
+            LayerAlgebraOperation::Erase => Self::Erase,
+        }
+    }
+}
+
 /// Attribute-preserving polygon, line and point layer algebra.
 #[derive(clap::Args)]
 pub struct LayerAlgebraArgs {
     /// intersection, union, sym-difference, identity, update, clip or erase.
-    operation: terrio::ops::layer_algebra::LayerAlgebraOperation,
+    #[arg(value_enum)]
+    operation: LayerAlgebraOperation,
     #[command(flatten)]
     input: VectorInput,
     /// Method vector dataset, in the input CRS.
@@ -867,9 +894,28 @@ pub fn layer_algebra(a: LayerAlgebraArgs) -> Result<()> {
         .input
         .open()?
         .iter()
-        .map(|l| terrio::ops::layer_algebra::layer_algebra(l, &right.layers[0], a.operation, &options))
+        .map(|l| terrio::ops::layer_algebra::layer_algebra(l, &right.layers[0], a.operation.into(), &options))
         .collect::<Result<Vec<_>>>()?;
     a.output.write(layers)
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum CoverageMergeStrategy {
+    LongestBorder,
+    MaxArea,
+    MinArea,
+    MinIndex,
+}
+
+impl From<CoverageMergeStrategy> for terrio::ops::coverage_clean::CoverageMergeStrategy {
+    fn from(strategy: CoverageMergeStrategy) -> Self {
+        match strategy {
+            CoverageMergeStrategy::LongestBorder => Self::LongestBorder,
+            CoverageMergeStrategy::MaxArea => Self::MaxArea,
+            CoverageMergeStrategy::MinArea => Self::MinArea,
+            CoverageMergeStrategy::MinIndex => Self::MinIndex,
+        }
+    }
 }
 
 /// Polygon coverage cleaning, with inactive-layer copying.
@@ -886,8 +932,8 @@ pub struct CleanCoverageArgs {
     #[arg(long, default_value_t = -1.0, allow_hyphen_values = true)]
     snapping_distance: f64,
     /// Assign overlaps by longest-border, max-area, min-area or min-index.
-    #[arg(long, default_value = "longest-border")]
-    merge_strategy: terrio::ops::coverage_clean::CoverageMergeStrategy,
+    #[arg(long, value_enum, default_value_t = CoverageMergeStrategy::LongestBorder)]
+    merge_strategy: CoverageMergeStrategy,
     /// Fill enclosed gaps with inscribed diameter at most this width; zero disables filling.
     #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
     maximum_gap_width: f64,
@@ -896,7 +942,7 @@ pub fn clean_coverage(a: CleanCoverageArgs) -> Result<()> {
     let input = a.input.open()?;
     let options = terrio::ops::coverage_clean::CoverageCleanOptions {
         snapping_distance: a.snapping_distance,
-        merge_strategy: a.merge_strategy,
+        merge_strategy: a.merge_strategy.into(),
         maximum_gap_width: a.maximum_gap_width,
     };
     let layers = terrio::ops::coverage_clean::clean_coverage_layers(&input, a.active_layer.as_deref(), &options)?;
@@ -925,5 +971,91 @@ mod inputs_tests {
         assert!(!vsicurl.contains("s3cr3t"), "must not retain VSI userpwd: {vsicurl}");
         let url_with_vsicurl_path = footprint_location("https://alice:s3cr3t@example.org/vsicurl?url=https://example.net/a.tif");
         assert_eq!(url_with_vsicurl_path, "https://example.org/vsicurl");
+    }
+}
+
+#[cfg(test)]
+mod enum_args_tests {
+    use clap::{Args, Parser};
+    use terrio::ops::coverage_clean::CoverageMergeStrategy as CoreMergeStrategy;
+    use terrio::ops::layer_algebra::LayerAlgebraOperation as CoreLayerAlgebraOp;
+
+    #[derive(Parser)]
+    struct WrapLayerAlgebra {
+        #[command(flatten)]
+        args: super::LayerAlgebraArgs,
+    }
+
+    #[derive(Parser)]
+    struct WrapCleanCoverage {
+        #[command(flatten)]
+        args: super::CleanCoverageArgs,
+    }
+
+    fn possible_values(cmd: &clap::Command, id: &str) -> Vec<String> {
+        cmd.get_arguments()
+            .find(|a| a.get_id().as_str() == id)
+            .unwrap_or_else(|| panic!("missing arg {id}"))
+            .get_value_parser()
+            .possible_values()
+            .into_iter()
+            .flatten()
+            .map(|v| v.get_name().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn layer_algebra_operation_exposes_possible_values_and_parses_aliases() {
+        let cmd = super::LayerAlgebraArgs::augment_args(clap::Command::new("layer-algebra"));
+        assert_eq!(possible_values(&cmd, "operation"), ["intersection", "union", "sym-difference", "identity", "update", "clip", "erase"]);
+
+        for (raw, expected) in [
+            ("intersection", CoreLayerAlgebraOp::Intersection),
+            ("union", CoreLayerAlgebraOp::Union),
+            ("sym-difference", CoreLayerAlgebraOp::SymmetricDifference),
+            ("symmetric-difference", CoreLayerAlgebraOp::SymmetricDifference),
+            ("identity", CoreLayerAlgebraOp::Identity),
+            ("update", CoreLayerAlgebraOp::Update),
+            ("clip", CoreLayerAlgebraOp::Clip),
+            ("erase", CoreLayerAlgebraOp::Erase),
+        ] {
+            let parsed = WrapLayerAlgebra::try_parse_from(["layer-algebra", raw, "in.geojson", "method.geojson", "out.geojson"])
+                .unwrap_or_else(|e| panic!("failed to parse {raw}: {e}"));
+            assert_eq!(CoreLayerAlgebraOp::from(parsed.args.operation), expected);
+        }
+
+        for bad in ["invalid", "Intersection", "SYM-DIFFERENCE"] {
+            assert!(
+                WrapLayerAlgebra::try_parse_from(["layer-algebra", bad, "in.geojson", "method.geojson", "out.geojson"]).is_err(),
+                "expected {bad} to fail"
+            );
+        }
+    }
+
+    #[test]
+    fn clean_coverage_merge_strategy_exposes_possible_values_and_parses_all() {
+        let cmd = super::CleanCoverageArgs::augment_args(clap::Command::new("clean-coverage"));
+        assert_eq!(possible_values(&cmd, "merge_strategy"), ["longest-border", "max-area", "min-area", "min-index"]);
+
+        let default_parsed = WrapCleanCoverage::try_parse_from(["clean-coverage", "in.geojson", "out.geojson"]).unwrap();
+        assert_eq!(CoreMergeStrategy::from(default_parsed.args.merge_strategy), CoreMergeStrategy::LongestBorder);
+
+        for (raw, expected) in [
+            ("longest-border", CoreMergeStrategy::LongestBorder),
+            ("max-area", CoreMergeStrategy::MaxArea),
+            ("min-area", CoreMergeStrategy::MinArea),
+            ("min-index", CoreMergeStrategy::MinIndex),
+        ] {
+            let parsed = WrapCleanCoverage::try_parse_from(["clean-coverage", "in.geojson", "out.geojson", "--merge-strategy", raw])
+                .unwrap_or_else(|e| panic!("failed to parse {raw}: {e}"));
+            assert_eq!(CoreMergeStrategy::from(parsed.args.merge_strategy), expected);
+        }
+
+        for bad in ["bad", "MaxArea", "MAX-AREA"] {
+            assert!(
+                WrapCleanCoverage::try_parse_from(["clean-coverage", "in.geojson", "out.geojson", "--merge-strategy", bad]).is_err(),
+                "expected {bad} to fail"
+            );
+        }
     }
 }
