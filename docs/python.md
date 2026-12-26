@@ -562,6 +562,9 @@ supplies the tile dimensions. These GeoTIFF/COG precedence rules also apply to `
 Other formats use their own writer rules; for example, netCDF's `options["COMPRESS"]`
 takes precedence over `compress`.
 In `calc`, `options` is an output keyword rather than a raster variable name.
+`dem` refuses an option that the product does not use, such as `percent` with `"aspect"`, and `warp` a
+`wo` key it does not support (it has `SOURCE_EXTRA`, `SAMPLE_STEPS=ALL` and `CUTLINE_ALL_TOUCHED`).
+
 VRT outputs from `pansharpen`, `mosaic`, `warp` and color-relief reject `options` because they
 describe a virtual operation rather than a driver's pixel storage. Treat creation options as trusted writer
 configuration: internal `@`-prefixed keys can name local source files, as with `Raster.write`

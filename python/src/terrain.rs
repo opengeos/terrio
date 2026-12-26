@@ -29,6 +29,9 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 /// Computes a terrain product of a DEM, like `terrio dem` (GDAL's `gdaldem`).
 ///
+/// An option set for a product that does not use it raises `InvalidArgumentError`; its default
+/// value is accepted for every product.
+///
 /// Args:
 ///     src: The DEM: a path or a `Raster`.
 ///     processing: `"hillshade"`, `"slope"`, `"aspect"`, `"color-relief"`, `"TRI"`, `"TPI"` or
@@ -54,7 +57,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 ///     percent: Slope as a percentage rather than in degrees.
 ///     trigonometric: Aspect as a trigonometric angle rather than an azimuth.
 ///     zero_for_flat: Aspect of 0 rather than nodata on flat areas.
-///     compute_edges: Compute values at the edges and next to nodata too.
+///     compute_edges: Compute values at the edges and next to nodata too (not for color relief).
 ///     alpha: Add an alpha band (color relief).
 ///     exact_color_entry: Only color values with an entry in the color file (color relief).
 ///     nearest_color_entry: Use the nearest entry's color rather than interpolating (color
@@ -133,8 +136,32 @@ fn dem(
     if color != color_file.is_some() {
         return Err(invalid("color_file is needed by color-relief, and only by it"));
     }
+    let kernel_version = terrio::ops::warp::KernelVersion::parse(kernel_version).py()?;
+    terrio::ops::dem::check_options_apply(
+        product,
+        &[
+            ("z", z != 1.0),
+            ("scale", scale.is_some()),
+            ("xscale", xscale.is_some()),
+            ("yscale", yscale.is_some()),
+            ("azimuth", azimuth.is_some()),
+            ("altitude", altitude.is_some()),
+            ("combined", combined),
+            ("multidirectional", multidirectional),
+            ("igor", igor),
+            ("percent", percent),
+            ("trigonometric", trigonometric),
+            ("zero_for_flat", zero_for_flat),
+            ("compute_edges", compute_edges),
+            ("alpha", alpha),
+            ("exact_color_entry", exact_color_entry),
+            ("nearest_color_entry", nearest_color_entry),
+            ("kernel_version", kernel_version != terrio::ops::warp::KernelVersion::Gdal312),
+        ],
+    )
+    .py()?;
     let mut o = DemOptions {
-        kernel_version: terrio::ops::warp::KernelVersion::parse(kernel_version).py()?,
+        kernel_version,
         band,
         z,
         scale,
