@@ -11,13 +11,18 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(contour, m)?)?;
     m.add_function(wrap_pyfunction!(footprint, m)?)?;
     m.add_function(wrap_pyfunction!(buffer, m)?)?;
+    m.add_function(wrap_pyfunction!(centroid, m)?)?;
+    m.add_function(wrap_pyfunction!(clean, m)?)?;
     m.add_function(wrap_pyfunction!(dissolve, m)?)?;
     m.add_function(wrap_pyfunction!(check_geometry, m)?)?;
     m.add_function(wrap_pyfunction!(make_valid, m)?)?;
+    m.add_function(wrap_pyfunction!(overlay, m)?)?;
+    m.add_function(wrap_pyfunction!(sample, m)?)?;
     m.add_function(wrap_pyfunction!(zonal_stats, m)?)?;
     m.add_class::<PyZonalReducer>()?;
     m.add_class::<PyZonalStream>()?;
     m.add_function(wrap_pyfunction!(singlepart, m)?)?;
+    m.add_function(wrap_pyfunction!(vertices, m)?)?;
     Ok(())
 }
 
@@ -523,4 +528,92 @@ fn zonal_raster(py: Python<'_>, src: &Bound<'_, PyAny>) -> PyResult<terrio::ops:
 #[pyo3(signature=(src, *, layer=None))]
 fn singlepart(py: Python<'_>, src: &Bound<'_, PyAny>, layer: Option<String>) -> PyResult<PyLayer> {
     vector_op(py, src, layer, |layer| Ok(terrio::ops::geometry::singleparts(layer)))
+}
+
+/// Planar XY centroids, preserving attributes, feature IDs and CRS.
+#[pyfunction]
+#[pyo3(signature=(src, *, layer=None))]
+fn centroid(py: Python<'_>, src: &Bound<'_, PyAny>, layer: Option<String>) -> PyResult<PyLayer> {
+    vector_op(py, src, layer, terrio::ops::geometry::centroids)
+}
+
+/// Extract every vertex as a Point feature with `source_fid` and `vertex_index` fields.
+#[pyfunction]
+#[pyo3(signature=(src, *, layer=None))]
+fn vertices(py: Python<'_>, src: &Bound<'_, PyAny>, layer: Option<String>) -> PyResult<PyLayer> {
+    vector_op(py, src, layer, |layer| Ok(terrio::ops::geometry::vertices(layer)))
+}
+
+/// Clean geometries by removing duplicate consecutive vertices, closing rings, dropping
+/// collapsed parts and repairing invalid polygons, with optional XY grid snapping (`snap_grid`).
+#[pyfunction]
+#[pyo3(signature=(src, *, snap_grid=0.0, layer=None))]
+fn clean(py: Python<'_>, src: &Bound<'_, PyAny>, snap_grid: f64, layer: Option<String>) -> PyResult<PyLayer> {
+    vector_op(py, src, layer, |input| topology::clean(input, &topology::CleanOptions { snap_grid }))
+}
+
+/// Polygon overlay (`intersection`, `union`, `difference` or `symmetric-difference`/`xor`).
+/// Both layers must share the same CRS; output fields are prefixed `a_`/`b_` with
+/// `a_source_fid` and `b_source_fid`.
+#[pyfunction]
+#[pyo3(signature=(a, b, operation="intersection", *, layer=None, overlay_layer=None))]
+fn overlay(
+    py: Python<'_>,
+    a: &Bound<'_, PyAny>,
+    b: &Bound<'_, PyAny>,
+    operation: &str,
+    layer: Option<String>,
+    overlay_layer: Option<String>,
+) -> PyResult<PyLayer> {
+    let op: topology::OverlayOperation = operation.parse().py()?;
+    let left = crate::vector_geom::one_layer(py, a, layer)?;
+    let right = crate::vector_geom::one_layer(py, b, overlay_layer)?;
+    let inner = py.detach_result(|| topology::overlay(&left, &right, op)).py()?;
+    Ok(PyLayer::from(inner))
+}
+
+/// Sample one or more raster bands at vector points (nearest-neighbour).
+/// `bands` defaults to `[1]`; `prefixes` defaults to `raster1`, `raster2`, ... (`PREFIX_bN`).
+/// Optional `dst_srs` reprojects the output points after sampling; `decimal_places` (0-15)
+/// rounds newly sampled values.
+#[pyfunction]
+#[pyo3(signature=(points, rasters, *, bands=None, prefixes=None, dst_srs=None, decimal_places=None, layer=None))]
+#[allow(clippy::too_many_arguments)]
+fn sample(
+    py: Python<'_>,
+    points: &Bound<'_, PyAny>,
+    rasters: &Bound<'_, PyAny>,
+    bands: Option<Vec<usize>>,
+    prefixes: Option<Vec<String>>,
+    dst_srs: Option<String>,
+    decimal_places: Option<u8>,
+    layer: Option<String>,
+) -> PyResult<PyLayer> {
+    use terrio::ops::sample::{SampleInput, SampleOptions};
+    if prefixes.as_ref().is_some_and(|p| p.iter().any(|p| p.trim().is_empty())) {
+        return Err(pyo3::exceptions::PyValueError::new_err("raster field prefixes cannot be empty"));
+    }
+    let items = crate::ops::raster_items(rasters)?;
+    if items.is_empty() {
+        return Err(pyo3::exceptions::PyValueError::new_err("sampling needs at least one raster"));
+    }
+    let prefixes = prefixes.unwrap_or_else(|| (1..=items.len()).map(|i| format!("raster{i}")).collect());
+    if prefixes.len() != items.len() {
+        return Err(pyo3::exceptions::PyValueError::new_err("give one prefix per raster, or omit prefixes"));
+    }
+    let opened = items.iter().map(|item| input_raster(py, item)).collect::<PyResult<Vec<_>>>()?;
+    let bands = bands.unwrap_or_else(|| vec![1]);
+    let options =
+        SampleOptions { dst_srs: dst_srs.as_deref().map(terrio::crs::SpatialRef::parse_literal).transpose().py()?, decimal_places };
+    let points = crate::vector_geom::one_layer(py, points, layer)?;
+    let inner = crate::with_warnings(py, || {
+        let mut inputs = Vec::with_capacity(opened.len() * bands.len());
+        for (i, raster) in opened.iter().enumerate() {
+            for &band in &bands {
+                inputs.push(SampleInput { field_name: format!("{}_b{band}", prefixes[i]), raster: raster.as_ref(), band });
+            }
+        }
+        terrio::ops::sample::sample_with_options(&points, &inputs, &options)
+    })?;
+    Ok(PyLayer::from(inner))
 }

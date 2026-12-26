@@ -262,7 +262,26 @@ def vectors(tmp: Path, raster: terrio.Raster) -> None:
     dissolved: terrio.Layer = terrio.dissolve(layer)
     checked: terrio.Layer = terrio.check_geometry(layer)
     repaired: terrio.Layer = terrio.make_valid(layer)
-    print(len(contours), len(footprint), len(buffered), len(dissolved), len(checked), len(repaired))
+    centroids: terrio.Layer = terrio.centroid(layer)
+    verts: terrio.Layer = terrio.vertices(layer)
+    cleaned_layer: terrio.Layer = terrio.clean(layer, snap_grid=0.01)
+    overlaid: terrio.Layer = terrio.overlay(layer, layer, "intersection")
+    sampled: terrio.Layer = terrio.sample(
+        centroids, [raster], bands=[1], prefixes=["dem"], dst_srs="EPSG:32610", decimal_places=2
+    )
+    print(
+        len(contours),
+        len(footprint),
+        len(buffered),
+        len(dissolved),
+        len(checked),
+        len(repaired),
+        len(centroids),
+        len(verts),
+        len(cleaned_layer),
+        len(overlaid),
+        len(sampled),
+    )
 
     gpkg = str(tmp / "parcels.gpkg")
     layer.write(gpkg)
