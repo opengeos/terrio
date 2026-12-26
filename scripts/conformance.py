@@ -3251,6 +3251,10 @@ PROJ_CASES = {
         "bonne_matches_proj": "Bonne: `+proj=bonne +lat_1=45` and `+lat_1=-30`, WGS 84 and sphere",
         "mill_matches_proj": "Miller Cylindrical: `+proj=mill +lon_0=-90`, WGS 84 and sphere",
         "vandg_matches_proj": "Van der Grinten: `+proj=vandg`, WGS 84 and sphere",
+        "vandg_keeps_its_digits_near_the_centre": (
+            "Van der Grinten near the centre, where PROJ 9.9.1 loses digits", NOT_COMPARED,
+            "Snyder's formulas (29-1) to (29-6) in 80 digits, not PROJ 9.9.1: forward within 1 micrometre, inverse within 1e-11 degrees",
+        ),
         "gnom_matches_proj": "Gnomonic: `+proj=gnom` oblique, polar and equatorial, WGS 84 and sphere",
         "gnom_refuses_points_beyond_the_horizon": "Gnomonic near and beyond the horizon: `+proj=gnom +lat_0=40 +lon_0=-100`",
         "cass_matches_proj": "Cassini-Soldner: `+proj=cass +lat_0=48 +lon_0=10` (WGS 84 and sphere) and `+hyperbolic`",

@@ -4,6 +4,7 @@
 //! ellipsoid's area); and Cassini-Soldner far from its central meridian (#134). Each is checked
 //! on WGS 84 and on a sphere, forward and inverse, against pyproj (PROJ 9.9.0), from the
 //! geographic CRS on the same ellipsoid, so that no datum transformation is involved.
+//! Near the centre of Van der Grinten, where PROJ loses digits, the values are Snyder's formulas'.
 
 use terrio_crs::{SpatialRef, Transformer};
 
@@ -107,6 +108,22 @@ fn mill_matches_proj() {
 fn vandg_matches_proj() {
     check(VANDG_WGS84_PROJ, WGS84_GEOG, VANDG_WGS84);
     check(VANDG_SPHERE_PROJ, SPHERE_GEOG, VANDG_SPHERE);
+}
+
+#[test]
+fn vandg_keeps_its_digits_near_the_centre() {
+    // PROJ 9.9.1's formula subtracts nearly equal numbers there: it places (0.01°, -0.01°) at
+    // y = -2109.523 on this sphere, 998 m off. Values: Snyder's (29-1) to (29-6), in 80 digits.
+    let geog = SpatialRef::from_proj4(SPHERE_GEOG).unwrap();
+    let vandg = SpatialRef::from_proj4(VANDG_SPHERE_PROJ).unwrap();
+    let fwd = Transformer::new(&geog, &vandg).unwrap();
+    let inv = Transformer::new(&vandg, &geog).unwrap();
+    for &(lon, lat, x, y) in VANDG_SPHERE_EXACT {
+        let (tx, ty) = fwd.transform(lon, lat).unwrap();
+        assert!((tx - x).abs() < 1e-6 && (ty - y).abs() < 1e-6, "forward ({lon}, {lat}): ({tx}, {ty}), exact ({x}, {y})");
+        let (tlon, tlat) = inv.transform(x, y).unwrap();
+        assert!((tlon - lon).abs() < 1e-11 && (tlat - lat).abs() < 1e-11, "inverse ({x}, {y}): ({tlon}, {tlat}), exact ({lon}, {lat})");
+    }
 }
 
 #[test]
@@ -337,6 +354,22 @@ const VANDG_SPHERE: &[(f64, f64, f64, f64)] = &[
     (80.0, 45.0, 8304391.9852632545, 5615491.027319377),
     (-179.0, 85.0, -8901286.630488679, 17871365.65740652),
     (5.0, -89.0, 143886.91257192404, -17233289.526387144),
+];
+
+/// Snyder's formulas in 80 digits, not PROJ's.
+const VANDG_SPHERE_EXACT: &[(f64, f64, f64, f64)] = &[
+    (0.00001, 0.00001, 1.111949266445584, 1.1119492664455908),
+    (0.00001, 0.05, 1.1119491806470196, 5559.746761220776),
+    (0.05, 0.00001, 5559.74633222792, 1.1119492664455957),
+    (-0.001, 0.001, -111.1949266411268, 111.1949266479907),
+    (0.01, -0.01, 1111.9492630136451, -1111.9492698777203),
+    (0.03, 0.08, 3335.8471404036213, 8895.595888829612),
+    (-0.1, -0.1, -11119.489232512633, -11119.496098306807),
+    (0.4, 0.2, 44477.91574688359, 22239.012906541593),
+    (0.05, 0.9, 5559.607331630132, 100077.93602966383),
+    (1.0, 1.0, 111191.49459526093, 111198.37786495248),
+    (3.0, 0.0001, 333584.77993357327, 11.119492666175276),
+    (0.0001, 89.0, 2.8781192657548798, 17231170.796210323),
 ];
 
 const GNOM_WGS84_PROJ: &str = "+proj=gnom +lat_0=40 +lon_0=-100 +ellps=WGS84 +units=m +no_defs";

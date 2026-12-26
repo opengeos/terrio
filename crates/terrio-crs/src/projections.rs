@@ -1981,6 +1981,17 @@ impl Vandg {
     fn new(s: &mut Setup<'_>) -> Self {
         Self { r: authalic_radius(s.ell), over: s.p.has("over") }
     }
+
+    /// The longitude at `x`, `r` = x² + y²: Snyder's (29-19), `(r - π² + √t) / 2x`. `t` is
+    /// (π² - r)² + (2πx)², so inside the circle, where PROJ subtracts, the root is taken in the
+    /// form that adds.
+    fn inv_lam(x: f64, r: f64) -> f64 {
+        if x.abs() <= VANDG_TOL {
+            return 0.0;
+        }
+        let root = (PISQ - r).hypot(2.0 * std::f64::consts::PI * x);
+        if r < PISQ { TPISQ * x / (root + PISQ - r) } else { 0.5 * (r - PISQ + root) / x }
+    }
 }
 
 const VANDG_TOL: f64 = 1e-10;
@@ -1989,7 +2000,6 @@ const C2_27: f64 = 0.07407407407407407407;
 const PI4_3: f64 = 4.18879020478639098458;
 const PISQ: f64 = 9.86960440108935861869;
 const TPISQ: f64 = 19.73920880217871723738;
-const HPISQ: f64 = 4.93480220054467930934;
 
 impl Proj for Vandg {
     fn fwd(&self, lam: f64, phi: f64) -> Option<(f64, f64)> {
@@ -2004,23 +2014,30 @@ impl Proj for Vandg {
         } else if lam.abs() <= VANDG_TOL || (p2 - 1.0).abs() < VANDG_TOL {
             (0.0, (PI * (0.5 * p2.asin()).tan()).copysign(phi))
         } else {
-            let sign = if self.over && lam.abs() > PI { -1.0 } else { 1.0 };
-            let al = 0.5 * sign * (PI / lam - lam / PI).abs();
-            let al2 = al * al;
-            let g = (1.0 - p2 * p2).sqrt();
-            let g = g / (p2 + g - 1.0);
-            let g2 = g * g;
-            let p = g * (2.0 / p2 - 1.0);
-            let p2 = p * p;
-            let x = g - p2;
-            let g = p2 + al2;
-            let x = (PI * (al * x + (al2 * x * x - g * (g2 - p2)).sqrt()).abs() / g).copysign(lam);
-            let t = (x / PI).abs();
-            let t = 1.0 - t * (t + 2.0 * al);
-            if t < -VANDG_TOL {
-                return None;
-            }
-            (x, if t < 0.0 { 0.0 } else { t.sqrt() * PI.copysign(phi) })
+            // Snyder's (29-1) to (29-6) with every difference of nearly equal numbers factored out:
+            // PROJ 9.9.1 subtracts them, and is kilometres off within 10 km of the centre.
+            let l = lam.abs();
+            let sign = if self.over && l > PI { -1.0 } else { 1.0 };
+            let a = sign * ((PI - l) * (PI + l)).abs() / (2.0 * PI * l);
+            let v = 1.0 - p2;
+            let c = (v * (1.0 + p2)).sqrt();
+            let w = p2 * (1.0 + c - p2);
+            let g = c * (1.0 + c) / w;
+            let g_1 = v * (1.0 + c) / w; // G - 1
+            let p = g * (2.0 - p2) / p2;
+            let d = 4.0 * g * g * v / (p2 * p2); // P² - G²
+            let k = p * p + a * a;
+            let b = a * (d + g * g_1); // A (P² - G)
+            let r = (b * b + k * d).sqrt();
+            let q = a * a + g;
+            let s = ((a * a + 1.0) * d + (a * g_1).powi(2)).sqrt();
+            // The two circles' intersection: the quadratics' roots, in the form that adds.
+            // (P*Q)² - (A*s)² = k * (A²(2G - 1) + G²) > 0 for all 0 < p2 < 1 and real A
+            // (including +over), so the intersection always exists; the old t < -VANDG_TOL
+            // refusal was only reached through cancellation.
+            let (x, y) =
+                if a >= 0.0 { (d / (r + b), (a * a * (g + g_1) + g * g) / (p * q + a * s)) } else { ((r - b) / k, (p * q - a * s) / k) };
+            ((PI * x).copysign(lam), (PI * y).copysign(phi))
         };
         Some((self.r * x, self.r * y))
     }
@@ -2031,9 +2048,7 @@ impl Proj for Vandg {
         let x2 = x * x;
         let ay = y.abs();
         if ay < VANDG_TOL {
-            let t = x2 * x2 + TPISQ * (x2 + HPISQ);
-            let lam = if x.abs() <= VANDG_TOL { 0.0 } else { 0.5 * (x2 - PISQ + t.sqrt()) / x };
-            return Some((lam, 0.0));
+            return Some((Self::inv_lam(x, x2), 0.0));
         }
         let y2 = y * y;
         let r = x2 + y2;
@@ -2059,9 +2074,7 @@ impl Proj for Vandg {
             d = 2.0 * PI - d;
         }
         let phi = (PI * (m * (d * THIRD + PI4_3).cos() - THIRD * c2)).copysign(y);
-        let t = r2 + TPISQ * (x2 - y2 + HPISQ);
-        let lam = if x.abs() <= VANDG_TOL { 0.0 } else { 0.5 * (r - PISQ + if t <= 0.0 { 0.0 } else { t.sqrt() }) / x };
-        Some((lam, phi))
+        Some((Self::inv_lam(x, r), phi))
     }
 }
 
