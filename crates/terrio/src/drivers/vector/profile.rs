@@ -332,6 +332,10 @@ pub struct LayerProfile {
     /// The columns a GeoParquet writer takes from the GeoParquet source instead of the features.
     #[cfg(feature = "parquet")]
     pub(crate) stored: Option<super::geoparquet_stored::StoredColumns>,
+    /// Those of the last fields, joined from another GeoParquet file: the features have the number of
+    /// their row there in the first of these fields.
+    #[cfg(feature = "parquet")]
+    pub(crate) joined: Option<super::geoparquet_stored::StoredColumns>,
 }
 
 impl LayerProfile {
@@ -348,6 +352,8 @@ impl LayerProfile {
             types,
             #[cfg(feature = "parquet")]
             stored: None,
+            #[cfg(feature = "parquet")]
+            joined: None,
         }
     }
 

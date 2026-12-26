@@ -3807,16 +3807,20 @@ no match. The relations are planar, in XY, and those of an invalid polygon are n
 with `make-valid`. Both layers need the same CRS: reproject one with `convert --t-srs` otherwise.
 
 `RIGHT` is held in memory. The input is read a chunk at a time where `convert` does; from a
-GeoPackage or GeoParquet file, an inner join reads only the features near `RIGHT`. Between GeoParquet
-files, each column of the input keeps its type, such as the lists of an embedding (see
-[GeoParquet](formats.md#vectors)); those of `RIGHT` are written from its features, where a `Float32`
-is a `Float64`. With `--append`, a list is JSON text.
+GeoPackage or GeoParquet file, an inner join reads only the features near `RIGHT`. In a GeoParquet
+output, the columns of `RIGHT`, and those of the input, keep their types where they come from a
+GeoParquet file, such as the lists of an embedding (see [GeoParquet](formats.md#vectors)). A struct
+of `RIGHT` becomes a column per member, and the keys of 8 or 16 bits of a dictionary become keys of
+32 bits. An input that `convert` reads whole, `--append`, and `--lco SORT_BY_BBOX=YES` from a non-GeoParquet
+input give the types of terrio's vector model: a list is JSON text there, and a `Float32` a
+`Float64`.
 
 In Python, `terrio.spatial_join(left, right, dst=None, *, predicate="intersects", how="inner",
 layer=None, right_layer=None)` returns a `Layer`, or writes the file `dst`, a new one, without
-holding `left` in memory where it can be read a chunk at a time. JavaScript has
+holding `left` in memory where it can be read a chunk at a time. The columns keep their types when
+`left` and `right` are paths and `dst` is given, not in a `Layer` or from a GeoDataFrame. JavaScript has
 `spatialJoin(left, right, {predicate, how, layer, rightLayer})`, Rust
-`ops::spatial_join::spatial_join`.
+`ops::spatial_join::spatial_join` and, for a GeoParquet file as `RIGHT`, `SpatialJoin::from_parquet`.
 
 ## Vector clipping
 

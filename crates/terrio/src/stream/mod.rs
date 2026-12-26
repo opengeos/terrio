@@ -2961,11 +2961,16 @@ fn store_columns(reader: &mut FeatureReader, translator: &Translator, options: &
 }
 
 /// Has `reader` keep all its columns for a GeoParquet writer, as [`store_columns`]: its features have no
-/// values.
+/// values. With `whole_structs`, structs stay single columns unless one of the given beside fields has
+/// the same name; with `None`, each struct member is kept as its own column.
 #[cfg(feature = "parquet")]
-pub(crate) fn store_all_columns(reader: &mut FeatureReader, options: &ParquetOptions) -> Option<StoredColumns> {
+pub(crate) fn store_all_columns(
+    reader: &mut FeatureReader,
+    whole_structs: Option<&[crate::vector::FieldDef]>,
+    options: &ParquetOptions,
+) -> Option<StoredColumns> {
     let fields: Vec<(usize, String)> = reader.layer.schema.fields().iter().map(|f| f.name.clone()).enumerate().collect();
-    reader.source.store_columns(&[], &fields, Some(&[]), options)
+    reader.source.store_columns(&[], &fields, whole_structs, options)
 }
 
 /// Whether the writer of a driver needs a [`LayerProfile`] of the features of `layer` (its
@@ -4439,6 +4444,11 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     if stored.is_some() {
         translator.keep_rows();
     }
+    // Features sorted alone, by the writer, are written from their values.
+    #[cfg(feature = "parquet")]
+    let joins = stores && (stored.is_some() || !options.write.parquet.sort_by_bbox);
+    #[cfg(feature = "parquet")]
+    let joined = if joins { translator.take_joined_columns() } else { None };
     #[cfg(feature = "parquet")]
     let unprofiled = unprofiled && stored.is_some();
     let profile = if !unprofiled && profile_first(driver, translator.schema(), &options.write) {
@@ -4449,6 +4459,10 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
         first.set_chunk_bytes(chunk_bytes);
         select_early(&mut first, &options.translate)?;
         let mut t = Translator::new(first.layer(), &options.translate)?;
+        #[cfg(feature = "parquet")]
+        if joined.is_some() {
+            t.take_joined_columns();
+        }
         let mut p = LayerProfile::new(t.schema());
         while !t.is_done()
             && let Some(c) = first.read_chunk(chunk)?
@@ -4474,6 +4488,10 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
         }
         None => profile,
     };
+    #[cfg(feature = "parquet")]
+    if joined.is_some() {
+        profile.get_or_insert_with(|| LayerProfile::new(&schema)).joined = joined;
+    }
     // Sorted here, with the stored columns: the writer would sort the features alone.
     #[cfg(feature = "parquet")]
     let mut write = write;

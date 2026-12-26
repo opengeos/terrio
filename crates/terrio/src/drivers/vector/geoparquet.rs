@@ -1867,8 +1867,10 @@ pub(crate) struct ParquetEncoder {
     kinds: Vec<Kind>,
     /// The attribute columns, when the source's are written as they are rather than from the features.
     stored: Option<StoredColumns>,
-    /// The first field written from the features: those before it are stored.
-    first: usize,
+    /// The columns of the last fields, when they are joined from another file's.
+    joined: Option<StoredColumns>,
+    /// The fields written from the features: those before are stored, those after joined.
+    built: std::ops::Range<usize>,
     bbox_fields: Fields,
     schema: Arc<Schema>,
     crs: Option<Value>,
@@ -2108,15 +2110,21 @@ impl ParquetEncoder {
         let kinds: Vec<Kind> = fields.iter().enumerate().map(|(i, f)| column_kind(profile, i, f)).collect();
         let bbox_fields: Fields = ["xmin", "ymin", "xmax", "ymax"].iter().map(|n| Field::new(*n, DataType::Float32, false)).collect();
         let stored = profile.stored.clone();
+        let joined = profile.joined.clone();
         let first = stored.as_ref().map_or(0, |s| fields.len() - s.joined);
+        let built = first..fields.len() - joined.as_ref().map_or(0, |j| j.fields().count());
         let mut schema_fields: Vec<Field> = stored.iter().flat_map(|s| s.fields().cloned()).collect();
-        schema_fields.extend(fields.iter().zip(&kinds).skip(first).map(|(f, k)| Field::new(&f.name, k.data_type(), true)));
+        schema_fields.extend(built.clone().map(|i| Field::new(&fields[i].name, kinds[i].data_type(), true)));
+        // The names of the fields joined may have changed.
+        let names = fields[built.end..].iter().map(|f| &f.name);
+        schema_fields.extend(joined.iter().flat_map(|j| j.fields()).zip(names).map(|(f, n)| f.clone().with_name(n)));
         schema_fields.push(Field::new("geometry", DataType::Binary, true));
         schema_fields.push(Field::new("geometry_bbox", DataType::Struct(bbox_fields.clone()), true));
         Self {
             kinds,
             stored,
-            first,
+            joined,
+            built,
             bbox_fields,
             schema: Arc::new(Schema::new(schema_fields)),
             crs: geo_crs(layer),
@@ -2149,8 +2157,8 @@ impl ParquetEncoder {
         }
         let mut fields: Vec<Field> = self.schema.fields().iter().map(|f| f.as_ref().clone()).collect();
         let geometry = fields.len() - 2;
-        // The fields written from the features are the last columns before the geometry.
-        let written = layer.schema.fields().iter().enumerate().skip(self.first);
+        // The fields written from the features, and those joined, are the last columns before the geometry.
+        let written = self.built.clone().map(|i| (i, &layer.schema.fields()[i]));
         for (i, f) in written.filter(|(_, f)| f.field_type == FieldType::Json) {
             if let Some(element) = options.list_types.get(&f.name).and_then(|t| list_element(*t)) {
                 self.kinds[i] = Kind::List(element);
@@ -2280,8 +2288,13 @@ impl ParquetEncoder {
     fn batch(&self, chunk: &[Feature]) -> Result<EncodedBatch> {
         // The columns, built in parallel.
         let mut columns = self.stored.as_ref().map(|s| s.columns(chunk)).transpose()?.unwrap_or_default();
-        for column in crate::par::map_range(self.kinds.len() - self.first, |i| self.kinds[self.first + i].build(chunk, self.first + i)) {
+        let first = self.built.start;
+        for column in crate::par::map_range(self.built.len(), |i| self.kinds[first + i].build(chunk, first + i)) {
             columns.push(column?);
+        }
+        if let Some(joined) = &self.joined {
+            let row = |f: &Feature| f.attributes.get(self.built.end).and_then(FieldValue::as_i64).map(|row| row as u64);
+            columns.extend(joined.gather(chunk.iter().map(row))?);
         }
         let mut wkb = BinaryBuilder::new();
         let mut bounds = [Float32Builder::new(), Float32Builder::new(), Float32Builder::new(), Float32Builder::new()];

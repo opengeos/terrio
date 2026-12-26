@@ -12,7 +12,11 @@ use rstar::{AABB, Envelope as _, RTree};
 use super::topology::to_geo;
 use crate::crs::SpatialRef;
 #[cfg(feature = "parquet")]
-use crate::drivers::vector::profile::{FieldProfile, LayerProfile};
+use crate::drivers::vector::{
+    geoparquet::{Column, column_value, field_type, list_type},
+    geoparquet_stored::StoredColumns,
+    profile::{FieldProfile, LayerProfile},
+};
 use crate::vector::FieldDef;
 use crate::{Error, Feature, FieldValue, Geometry, Layer, Result};
 
@@ -74,17 +78,32 @@ struct Joined {
     /// What the values of each field are, which decides the type of its GeoParquet column.
     #[cfg(feature = "parquet")]
     profile: Vec<FieldProfile>,
-    /// The values of the features that have a geometry, with it.
-    rows: Vec<(Shape, Vec<FieldValue>)>,
+    /// The geometries of the features that have one, and their values in the same order.
+    shapes: Vec<Shape>,
+    values: Values,
     index: RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>,
     predicate: SpatialPredicate,
     how: JoinType,
 }
 
+/// The values of the features joined.
+enum Values {
+    Features(Vec<Vec<FieldValue>>),
+    /// The columns of a GeoParquet file as it stores them, and the row of each feature.
+    #[cfg(feature = "parquet")]
+    Columns(StoredColumns, Vec<u64>),
+}
+
+/// A feature and its match, if any, by their places in their layers.
+type Pair = (usize, Option<usize>);
+
+/// Adds the values joined to the attributes of a feature, from the place of its pair and its match.
+type AddValues<'a> = dyn Fn(usize, Option<usize>, &mut Vec<FieldValue>) + Sync + 'a;
+
 impl std::fmt::Debug for SpatialJoin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let j = &self.0;
-        f.debug_struct("SpatialJoin").field("features", &j.rows.len()).field("predicate", &j.predicate).field("how", &j.how).finish()
+        f.debug_struct("SpatialJoin").field("features", &j.shapes.len()).field("predicate", &j.predicate).field("how", &j.how).finish()
     }
 }
 
@@ -93,22 +112,56 @@ impl SpatialJoin {
     pub fn new(right: &Layer, predicate: SpatialPredicate, how: JoinType) -> Self {
         let shapes = crate::par::map_range(right.features.len(), |i| right.features[i].geometry.as_ref().and_then(Shape::new));
         let width = right.schema.len();
-        let rows: Vec<_> = shapes
-            .into_iter()
-            .zip(&right.features)
-            .filter_map(|(shape, f)| {
-                let mut values = f.attributes.clone();
-                values.resize(width, FieldValue::Null);
-                Some((shape?, values))
-            })
-            .collect();
-        let boxes = rows.iter().enumerate().map(|(i, (s, _))| GeomWithData::new(Rectangle::from_aabb(s.envelope), i)).collect();
+        let rows = shapes.into_iter().zip(&right.features).filter_map(|(shape, f)| {
+            let mut values = f.attributes.clone();
+            values.resize(width, FieldValue::Null);
+            Some((shape?, values))
+        });
+        let (shapes, values) = rows.unzip();
+        Self::index(right, shapes, Values::Features(values), predicate, how)
+    }
+
+    /// Indexes the features of a GeoParquet file as [`Self::new`] does those of its layer, but keeps
+    /// their values in the columns the file stores: a GeoParquet file that
+    /// [`crate::stream::convert`] writes has them with their types, such as the lists of an embedding,
+    /// which are text in a layer. `None` for another format, or a file that cannot be read so: open its
+    /// layer for [`Self::new`].
+    #[cfg(feature = "parquet")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "parquet")))]
+    pub fn from_parquet(path: &str, options: &crate::VectorOpenOptions, predicate: SpatialPredicate, how: JoinType) -> Option<Self> {
+        let name = crate::vfs::Location::parse(path).file_name();
+        if crate::formats::VectorDriver::for_extension(&name) != Some(crate::formats::VectorDriver::Parquet) {
+            return None;
+        }
+        // An error here is found again, and given, by the opening of the layer.
+        let mut readers = crate::stream::open_layers(path, options, crate::stream::DEFAULT_CHUNK).ok()?;
+        let mut reader = readers.pop()?;
+        let mut columns = crate::stream::store_all_columns(&mut reader, None, &Default::default())?;
+        let right = reader.layer().clone();
+        let (mut shapes, mut rows) = (Vec::new(), Vec::new());
+        while let Some(chunk) = reader.read_chunk(crate::stream::DEFAULT_CHUNK).ok()? {
+            let read = crate::par::map_range(chunk.features.len(), |i| chunk.features[i].geometry.as_ref().and_then(Shape::new));
+            for (shape, f) in read.into_iter().zip(&chunk.features) {
+                if let Some(shape) = shape {
+                    shapes.push(shape);
+                    rows.push(f.fid);
+                }
+            }
+        }
+        columns.write_in_any_order().ok().filter(|&can| can)?;
+        Some(Self::index(&right, shapes, Values::Columns(columns, rows), predicate, how))
+    }
+
+    /// `right` has the fields and the CRS, and the features `new` takes its profile from.
+    fn index(right: &Layer, shapes: Vec<Shape>, values: Values, predicate: SpatialPredicate, how: JoinType) -> Self {
+        let boxes = shapes.iter().enumerate().map(|(i, s)| GeomWithData::new(Rectangle::from_aabb(s.envelope), i)).collect();
         Self(Arc::new(Joined {
             crs: SpatialRef::from_layer(right),
             fields: right.schema.fields().to_vec(),
             #[cfg(feature = "parquet")]
             profile: LayerProfile::of(right).fields,
-            rows,
+            shapes,
+            values,
             index: RTree::bulk_load(boxes),
             predicate,
             how,
@@ -119,7 +172,7 @@ impl SpatialJoin {
     pub(crate) fn bounds(&self) -> Option<(f64, f64, f64, f64)> {
         let root = self.0.index.root().envelope();
         let ([x0, y0], [x1, y1]) = (root.lower(), root.upper());
-        (!self.0.rows.is_empty()).then_some((x0, y0, x1, y1))
+        (!self.0.shapes.is_empty()).then_some((x0, y0, x1, y1))
     }
 
     /// Whether features without a match are left out.
@@ -136,10 +189,25 @@ impl SpatialJoin {
         Ok(())
     }
 
-    /// What the values of each field joined are.
+    /// The number of fields joined.
+    #[cfg(feature = "parquet")]
+    pub(crate) fn width(&self) -> usize {
+        self.0.fields.len()
+    }
+
+    /// What the values of each field joined are, for those that are not in [`Self::columns`].
     #[cfg(feature = "parquet")]
     pub(crate) fn profile(&self) -> &[FieldProfile] {
         &self.0.profile
+    }
+
+    /// The columns of the fields joined, when they are kept as a GeoParquet file stores them.
+    #[cfg(feature = "parquet")]
+    pub(crate) fn columns(&self) -> Option<&StoredColumns> {
+        match &self.0.values {
+            Values::Columns(columns, _) if !self.0.fields.is_empty() => Some(columns),
+            _ => None,
+        }
     }
 
     /// Adds the fields joined to those of `layer`. One whose name `layer` has already, whatever its
@@ -157,33 +225,60 @@ impl SpatialJoin {
     }
 
     /// Joins `features`, which have `width` fields: one is written for each match, in the order of the
-    /// features and of their matches, numbered from `next_fid`, or as the features without it.
-    pub(crate) fn apply(&self, features: &[Feature], width: usize, next_fid: Option<&mut u64>) -> Vec<Feature> {
+    /// features and of their matches, numbered from `next_fid`, or as the features without it. With
+    /// `by_row`, for a writer that takes the values from [`Self::columns`], the first of the fields
+    /// joined has the number of their row, and the others are null.
+    pub(crate) fn apply(&self, features: &[Feature], width: usize, next_fid: Option<&mut u64>, by_row: bool) -> Result<Vec<Feature>> {
         let j = &*self.0;
-        let unmatched = vec![FieldValue::Null; j.fields.len()];
-        let joined = crate::par::map_range(features.len(), |i| {
-            let f = &features[i];
-            let with = |values: &[FieldValue]| {
-                let mut attributes = Vec::with_capacity(width + values.len());
+        let found = crate::par::map_range(features.len(), |i| {
+            let matches = features[i].geometry.as_ref().and_then(Shape::new).map(|s| self.matches(&s)).unwrap_or_default();
+            if matches.is_empty() && j.how == JoinType::Left {
+                return vec![(i, None)];
+            }
+            matches.into_iter().map(|k| (i, Some(k))).collect::<Vec<_>>()
+        });
+        let pairs: Vec<Pair> = found.into_iter().flatten().collect();
+        #[cfg(not(feature = "parquet"))]
+        let _ = by_row;
+        let join = |pairs: &[Pair], values: &AddValues| {
+            crate::par::map_range(pairs.len(), |at| {
+                let (i, k) = pairs[at];
+                let f = &features[i];
+                let mut attributes = Vec::with_capacity(width + j.fields.len());
                 attributes.extend_from_slice(&f.attributes);
                 attributes.resize(width, FieldValue::Null);
-                attributes.extend_from_slice(values);
+                values(at, k, &mut attributes);
+                attributes.resize(width + j.fields.len(), FieldValue::Null);
                 Feature { fid: f.fid, geometry: f.geometry.clone(), attributes }
-            };
-            let matches = f.geometry.as_ref().and_then(Shape::new).map(|s| self.matches(&s)).unwrap_or_default();
-            if matches.is_empty() && j.how == JoinType::Left {
-                return vec![with(&unmatched)];
+            })
+        };
+        let mut out = match &j.values {
+            Values::Features(values) => join(&pairs, &|_, k, to| to.extend_from_slice(k.map_or(&[], |k| &values[k]))),
+            #[cfg(feature = "parquet")]
+            Values::Columns(_, rows) if by_row => {
+                join(&pairs, &|_, k, to| to.push(k.map_or(FieldValue::Null, |k| FieldValue::Integer(rows[k] as i64))))
             }
-            matches.iter().map(|&k| with(&j.rows[k].1)).collect::<Vec<_>>()
-        });
-        let mut out: Vec<_> = joined.into_iter().flatten().collect();
+            #[cfg(feature = "parquet")]
+            Values::Columns(columns, rows) => {
+                let cells: Vec<Column> = columns
+                    .fields()
+                    .map(|f| Column { path: Vec::new(), field_type: field_type(f.data_type()), list: list_type(f.data_type()) })
+                    .collect();
+                let located = columns.locate(pairs.iter().map(|(_, k)| k.map(|k| rows[k])))?;
+                join(&pairs, &|i, _, to| {
+                    if let Some((batch, row)) = located.positions[i] {
+                        to.extend(cells.iter().zip(&located.batches[batch]).map(|(c, a)| column_value(c, a.as_ref(), row)));
+                    }
+                })
+            }
+        };
         if let Some(next_fid) = next_fid {
             for f in &mut out {
                 f.fid = *next_fid;
                 *next_fid += 1;
             }
         }
-        out
+        Ok(out)
     }
 
     /// The rows the predicate holds for, in their order.
@@ -191,9 +286,9 @@ impl SpatialJoin {
         let j = &*self.0;
         let mut near: Vec<usize> = j.index.locate_in_envelope_intersecting(shape.envelope).map(|e| e.data).collect();
         near.retain(|&k| match j.predicate {
-            SpatialPredicate::Intersects => shape.intersects(&j.rows[k].0),
-            SpatialPredicate::Within => j.rows[k].0.contains(shape),
-            SpatialPredicate::Contains => shape.contains(&j.rows[k].0),
+            SpatialPredicate::Intersects => shape.intersects(&j.shapes[k]),
+            SpatialPredicate::Within => j.shapes[k].contains(shape),
+            SpatialPredicate::Contains => shape.contains(&j.shapes[k]),
         });
         near.sort_unstable();
         near
@@ -213,7 +308,7 @@ pub fn spatial_join(left: &Layer, right: &Layer, predicate: SpatialPredicate, ho
     let mut out = super::geometry::header(left, left.geom_type);
     join.check_crs(&SpatialRef::from_layer(left))?;
     join.extend_schema(&mut out);
-    out.features = join.apply(&left.features, left.schema.len(), Some(&mut 1));
+    out.features = join.apply(&left.features, left.schema.len(), Some(&mut 1), false)?;
     Ok(out)
 }
 

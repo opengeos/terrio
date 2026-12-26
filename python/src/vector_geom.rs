@@ -582,7 +582,8 @@ fn layer_algebra(
 ///     right: The vector data whose fields are joined, in the CRS of `left`. A field whose name
 ///         `left` has already is named `<name>_right`.
 ///     dst: Write the result to this new file and return `None`: a file is then read and written a
-///         part at a time when the formats allow it.
+///         part at a time when the formats allow it, and the columns of GeoParquet files given by
+///         their paths, such as the lists of an embedding, keep their types in a GeoParquet file.
 ///     predicate: What a feature of `left` must be to one of `right`: `"intersects"`, `"within"` or
 ///         `"contains"`.
 ///     how: The features written: `"inner"` (those with a match, once for each) or `"left"` (all,
@@ -609,8 +610,20 @@ fn spatial_join(
     use terrio::ops::vector_filter::{VectorTranslateOptions, translate_owned};
     let (predicate, how) = (predicate.parse().py()?, how.parse().py()?);
     crate::vector_dataset::require_new_output(py, dst, None)?;
-    let right = layer_of(py, right, right_layer, "right_layer")?;
-    let join = py.detach_result(|| Ok(SpatialJoin::new(&right, predicate, how))).py()?;
+    let columns = match crate::vector::vector_path(right)? {
+        Some(path) => {
+            let open = terrio::VectorOpenOptions { layers: right_layer.iter().cloned().collect(), ..Default::default() };
+            py.detach_result(|| Ok(SpatialJoin::from_parquet(&path, &open, predicate, how))).py()?
+        }
+        None => None,
+    };
+    let join = match columns {
+        Some(join) => join,
+        None => {
+            let right = layer_of(py, right, right_layer, "right_layer")?;
+            py.detach_result(|| Ok(SpatialJoin::new(&right, predicate, how))).py()?
+        }
+    };
     let translate = VectorTranslateOptions { join: Some(join), ..Default::default() };
     if let (Some(dst), Some(path)) = (dst, crate::vector::vector_path(left)?) {
         let options = terrio::stream::ConvertOptions {

@@ -285,6 +285,9 @@ pub struct Translator {
     /// they have that of the row they come from (see [`Self::keep_rows`]).
     #[cfg(feature = "vector-ops")]
     next_joined: Option<u64>,
+    /// Whether the features joined have the row of their values (see [`Self::take_joined_columns`]).
+    #[cfg(feature = "vector-ops")]
+    joined_by_row: bool,
     mapping: Option<Vec<usize>>,
     #[cfg(feature = "vector-ops")]
     clip: Option<crate::ops::vector_clip::Mask>,
@@ -376,6 +379,8 @@ impl Translator {
             next_fid: 1,
             #[cfg(feature = "vector-ops")]
             next_joined: Some(1),
+            #[cfg(feature = "vector-ops")]
+            joined_by_row: false,
             mapping,
             #[cfg(feature = "vector-ops")]
             clip,
@@ -404,7 +409,7 @@ impl Translator {
         let fields = self.schema.schema.fields();
         #[cfg(feature = "vector-ops")]
         if let Some(join) = &self.options.join {
-            return &fields[fields.len() - join.profile().len()..];
+            return &fields[fields.len() - join.width()..];
         }
         &fields[fields.len()..]
     }
@@ -417,6 +422,18 @@ impl Translator {
         {
             self.next_joined = None;
         }
+    }
+
+    /// The columns of the fields joined, for a writer to take them instead of the features' values, when
+    /// the join has them: the features then have only the number of their row there.
+    #[cfg(feature = "parquet")]
+    pub(crate) fn take_joined_columns(&mut self) -> Option<crate::drivers::vector::geoparquet_stored::StoredColumns> {
+        #[cfg(feature = "vector-ops")]
+        if let Some(columns) = self.options.join.as_ref().and_then(|j| j.columns()) {
+            self.joined_by_row = true;
+            return Some(columns.clone());
+        }
+        None
     }
 
     /// The input's field that gives each of the output's but those joined, in order, and the output's
@@ -489,7 +506,7 @@ impl Translator {
         if let Some(join) = &o.join {
             let width = out.schema.len();
             join.extend_schema(&mut out);
-            out.features = join.apply(&out.features, width, self.next_joined.as_mut());
+            out.features = join.apply(&out.features, width, self.next_joined.as_mut(), self.joined_by_row)?;
         }
         if let Some(op) = &o.geometry_op {
             let base_fields = out.schema.len();

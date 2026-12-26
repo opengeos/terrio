@@ -72,6 +72,27 @@ def test_joins_as_geopandas_does(tmp_path, kinds, predicate, how):
         terrio.spatial_join(src, right, dst, **options)
 
 
+@pytest.mark.parametrize("extension", ["parquet", "gpkg", "geojson"])
+def test_embeddings_joined_from_a_file_stay_lists(tmp_path, extension):
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    points = gpd.GeoDataFrame({"label": ["a", "b", "c"]}, geometry=shapely.points([0, 1, 9], 0))
+    src, right, dst = (str(tmp_path / f) for f in (f"points.{extension}", "r.parquet", "o.parquet"))
+    terrio.write_vector(points.set_crs(4326), src)
+    embedding = pa.array([[0.1, None, 0.3], None], pa.list_(pa.float32(), 3))
+    geometry = shapely.to_wkb(shapely.box([-0.5, 0.5], -1, [1.5, 1.5], 1)).tolist()
+    geo = b'{"version":"1.1.0","primary_column":"geometry","columns":{"geometry":'
+    geo += b'{"encoding":"WKB","geometry_types":["Polygon"]}}}'
+    table = pa.table({"embedding": embedding, "geometry": pa.array(geometry, pa.binary())})
+    pq.write_table(table.replace_schema_metadata({b"geo": geo}), right)
+    assert terrio.spatial_join(src, right, dst, how="left") is None
+    joined = pq.read_table(dst)
+    assert joined["label"].to_pylist() == ["a", "b", "b", "c"]
+    assert joined.schema.field("embedding").type == pa.list_(pa.float32(), 3)
+    expected = pa.chunked_array([embedding.take(pa.array([0, 0, 1, None]))])
+    assert joined["embedding"].to_pylist() == expected.to_pylist()
+
+
 def test_refuses_what_it_cannot_join(tmp_path):
     left = gpd.GeoDataFrame({"a": [1]}, geometry=gpd.GeoSeries.from_xy([0], [0]), crs=4326)
     two, dst = str(tmp_path / "two.gpkg"), str(tmp_path / "out.gpkg")
