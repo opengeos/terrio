@@ -54,47 +54,58 @@ const NEVER_WRITES_OUTPUT: &[&[&str]] = &[
 const OPTIONAL_WRITES_OUTPUT: &[&[&str]] = &[&["enhance"], &["export-schema"], &["pipeline"], &["pixel-info"], &["preview"], &["xyz"]];
 
 /// Returns the exposed child subcommands of `command` in sorted order by name.
-fn exposed_children(command: &Command, path: &[String]) -> Vec<Command> {
-    let mut children: Vec<_> =
-        if path.len() == 1 { commands().collect() } else { command.get_subcommands().filter(|c| exposed(c)).cloned().collect() };
+fn exposed_children(command: &Command) -> Vec<Command> {
+    let mut children: Vec<_> = command.get_subcommands().filter(|c| exposed(c)).cloned().collect();
     children.sort_by(|a, b| a.get_name().cmp(b.get_name()));
     children
 }
 
-/// Classifies whether `command` at `path` writes output files or datasets.
-fn writes_output(command: &Command, path: &[String]) -> WritesOutput {
-    let children = exposed_children(command, path);
-    if children.is_empty() {
-        let leaf: Vec<&str> = path.get(1..).unwrap_or_default().iter().map(String::as_str).collect();
-        if NEVER_WRITES_OUTPUT.contains(&leaf.as_slice()) {
-            WritesOutput::Never
-        } else if OPTIONAL_WRITES_OUTPUT.contains(&leaf.as_slice()) {
-            WritesOutput::Optional
-        } else {
-            WritesOutput::Always
-        }
+/// Classifies a leaf command at `path`.
+fn leaf_writes_output(path: &[String]) -> WritesOutput {
+    let leaf: Vec<&str> = path.get(1..).unwrap_or_default().iter().map(String::as_str).collect();
+    if NEVER_WRITES_OUTPUT.contains(&leaf.as_slice()) {
+        WritesOutput::Never
+    } else if OPTIONAL_WRITES_OUTPUT.contains(&leaf.as_slice()) {
+        WritesOutput::Optional
     } else {
-        let mut all_never = true;
-        let mut all_always = true;
-        for child in &children {
-            let mut child_path = path.to_vec();
-            child_path.push(child.get_name().to_string());
-            match writes_output(child, &child_path) {
-                WritesOutput::Never => all_always = false,
-                WritesOutput::Always => all_never = false,
-                WritesOutput::Optional => {
-                    all_never = false;
-                    all_always = false;
-                }
+        WritesOutput::Always
+    }
+}
+
+/// Aggregates child `WritesOutput` classifications for a non-empty parent command.
+fn aggregate_writes_output(children: impl IntoIterator<Item = WritesOutput>) -> WritesOutput {
+    let mut all_never = true;
+    let mut all_always = true;
+    for writes in children {
+        match writes {
+            WritesOutput::Never => all_always = false,
+            WritesOutput::Always => all_never = false,
+            WritesOutput::Optional => {
+                all_never = false;
+                all_always = false;
             }
         }
-        if all_never {
-            WritesOutput::Never
-        } else if all_always {
-            WritesOutput::Always
-        } else {
-            WritesOutput::Optional
-        }
+    }
+    if all_never {
+        WritesOutput::Never
+    } else if all_always {
+        WritesOutput::Always
+    } else {
+        WritesOutput::Optional
+    }
+}
+
+/// Classifies whether `command` at `path` writes output files or datasets.
+fn writes_output(command: &Command, path: &[String]) -> WritesOutput {
+    let children = exposed_children(command);
+    if children.is_empty() {
+        leaf_writes_output(path)
+    } else {
+        aggregate_writes_output(children.iter().map(|child| {
+            let mut child_path = path.to_vec();
+            child_path.push(child.get_name().to_string());
+            writes_output(child, &child_path)
+        }))
     }
 }
 
@@ -171,24 +182,26 @@ pub(crate) fn requested(args: &[OsString]) -> Option<Value> {
         "unstable": true,
         "program": "terrio",
         "version": env!("CARGO_PKG_VERSION"),
-        "command": describe(command, &path),
+        "command": describe(command, &path).0,
     }))
 }
 
-/// Recursively describes `command` and its subcommands as a JSON catalog object.
-fn describe(command: &Command, path: &[String]) -> Value {
-    let children: Vec<_> = exposed_children(command, path)
-        .into_iter()
-        .map(|child| {
-            let mut path = path.to_vec();
-            path.push(child.get_name().to_string());
-            describe(&child, &path)
-        })
-        .collect();
+/// Recursively describes `command` and its subcommands as a JSON catalog object,
+/// returning both the JSON node and its aggregated `WritesOutput` classification.
+fn describe(command: &Command, path: &[String]) -> (Value, WritesOutput) {
+    let mut children = Vec::new();
+    let mut child_writes = Vec::new();
+    for child in exposed_children(command) {
+        let mut child_path = path.to_vec();
+        child_path.push(child.get_name().to_string());
+        let (child_json, writes) = describe(&child, &child_path);
+        children.push(child_json);
+        child_writes.push(writes);
+    }
+    let writes = if child_writes.is_empty() { leaf_writes_output(path) } else { aggregate_writes_output(child_writes) };
     let arg_conflicts = conflicts(command);
     let arguments: Vec<_> = command.get_arguments().map(|arg| argument(arg, path, &arg_conflicts)).collect();
-    let writes = writes_output(command, path);
-    json!({
+    let node = json!({
         "name": command.get_name(),
         "path": path,
         "description": command.get_long_about().or_else(|| command.get_about()).map(ToString::to_string).unwrap_or_default(),
@@ -196,7 +209,8 @@ fn describe(command: &Command, path: &[String]) -> Value {
         "writes_output": writes.as_str(),
         "arguments": arguments,
         "subcommands": children,
-    })
+    });
+    (node, writes)
 }
 
 /// Determines the schema type string for `arg` within the given command `path`.
