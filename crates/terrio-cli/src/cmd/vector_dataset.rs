@@ -303,7 +303,8 @@ pub fn export_schema(a: ExportSchemaArgs) -> Result<()> {
             if path == a.input || terrio::ops::same_file(&path, &a.input) {
                 return Err(Error::InvalidArgument("the output would overwrite the input".into()));
             }
-            existing_output(&path, None, a.overwrite)?;
+            // Named `.shp`, it is still one JSON file.
+            existing_output(&path, Some(VectorDriver::GeoJSON), a.overwrite)?;
             std::fs::write(path, json + "\n")?;
         }
         None => println!("{json}"),

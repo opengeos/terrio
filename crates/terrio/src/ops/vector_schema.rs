@@ -1402,7 +1402,8 @@ fn create_dataset(layers: &[CreatedLayer], path: &str, o: &CreateOptions) -> Res
     let exists = if crate::vsi::Node::writable_prefix(path).is_some() {
         !(o.overwrite && !o.update) && crate::vsi::file_output_exists(path)?
     } else {
-        crate::vsi::vector_output_exists(path, o.write.driver)?
+        // First by its literal name, also where that reads as a member of an archive (`a.zip!b.gpkg`).
+        std::path::Path::new(path).exists() || crate::vsi::vector_output_exists(path, o.write.driver)?
     };
     if exists && !o.update && !o.overwrite {
         let shown = crate::vfs::shown_local_path(path);

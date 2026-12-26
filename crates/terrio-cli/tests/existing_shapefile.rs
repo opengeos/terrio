@@ -45,3 +45,24 @@ fn an_existing_shapefile_is_refused_by_any_of_its_files() {
         }
     }
 }
+
+#[test]
+fn only_what_is_written_is_looked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_terrio")).current_dir(&dir).args(args).output().unwrap().status.success();
+    std::fs::write(dir.path().join("in.csv"), "n,WKT\n1,POINT (1 2)\n").unwrap();
+    // JSON is written to the one path given, whatever its extension.
+    let commands: [&[&str]; 2] =
+        [&["export-schema", "in.csv", "-o", "out.shp"], &["pipeline", "read", "in.csv", "!", "write", "out.shp", "--format", "GDALG"]];
+    for command in commands {
+        std::fs::write(dir.path().join("out.dbf"), "mine").unwrap();
+        assert!(run(command), "{command:?}");
+        assert!(!run(command), "{command:?}");
+        assert_eq!(std::fs::read(dir.path().join("out.dbf")).unwrap(), b"mine");
+        std::fs::remove_file(dir.path().join("out.shp")).unwrap();
+    }
+    // A file whose name reads as a member of an archive.
+    std::fs::write(dir.path().join("a.zip!b.gpkg"), "mine").unwrap();
+    assert!(!run(&["create", "a.zip!b.gpkg", "--output-layer", "a", "--geometry-type", "Point", "--fid", "id"]));
+    assert_eq!(std::fs::read(dir.path().join("a.zip!b.gpkg")).unwrap(), b"mine");
+}
