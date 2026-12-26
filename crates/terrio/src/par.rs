@@ -201,13 +201,32 @@ mod native {
         }
     }
 
+    /// The number of threads of this process's pool without starting it or settling the default
+    /// thread policy against [`set_max_threads`].
+    pub(super) fn pool_threads_hint() -> usize {
+        match started() {
+            Some(pool) => pool.current_num_threads(),
+            None => {
+                #[cfg(unix)]
+                register();
+                configured_or_default_threads(FORKS.load(Ordering::Acquire))
+            }
+        }
+    }
+
     /// The number of threads the pool of a process of `forks` forks starts with: the limit set, else
     /// rayon's default, computed once a process (it reads files on Linux) and kept.
     fn settled_threads(forks: u64) -> usize {
+        let _ = THREAD_LIMIT.compare_exchange(0, DEFAULT_THREADS, Ordering::Relaxed, Ordering::Relaxed);
+        configured_or_default_threads(forks)
+    }
+
+    /// The explicit limit if set, else rayon's default cached per process generation, without
+    /// modifying [`THREAD_LIMIT`].
+    fn configured_or_default_threads(forks: u64) -> usize {
         // The forks, and the threads in the low 32 bits: 0 before the first process asks. No lock,
         // which a fork could leave held in the child.
         static DEFAULT: AtomicU64 = AtomicU64::new(0);
-        let _ = THREAD_LIMIT.compare_exchange(0, DEFAULT_THREADS, Ordering::Relaxed, Ordering::Relaxed);
         if let Some(limit) = explicit_thread_limit() {
             return limit;
         }
@@ -1025,6 +1044,21 @@ pub(crate) fn threads() -> usize {
         None => pool_threads(),
         Some(1) => 1,
         Some(limit) => pool_threads().min(limit),
+    }
+}
+
+/// The number of threads parallel work would currently run on, respecting any active
+/// [`with_thread_limit`], without settling the default thread policy against `set_max_threads`.
+/// Use only for non-binding hints such as memory allocation advice.
+pub(crate) fn threads_hint() -> usize {
+    #[cfg(not(target_family = "wasm"))]
+    let pool = native::pool_threads_hint;
+    #[cfg(target_family = "wasm")]
+    let pool = pool_threads;
+    match scoped_thread_limit() {
+        None => pool(),
+        Some(1) => 1,
+        Some(limit) => pool().min(limit),
     }
 }
 

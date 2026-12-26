@@ -2297,19 +2297,22 @@ def test_several_reads_share_the_thread_limit(
     items, monkeypatch, limit, reads, native, whole_process
 ):
     at_once, most, limits = 0, 0, set()
-    lock, real = threading.Lock(), _stac._AssetReader._read
+    started, real = threading.Condition(), _stac._AssetReader._read
 
     def read(self, *args):
         nonlocal at_once, most
-        with lock:
+        with started:
             at_once += 1
             most = max(most, at_once)
             limits.add(_terrio._scoped_thread_limit())
+            started.notify_all()
+            # Until the others have started, however long a busy machine takes to start them.
+            started.wait_for(lambda: most >= reads, timeout=30)
         try:
-            time.sleep(0.05)
+            time.sleep(0.05)  # for one read too many to start
             return real(self, *args)
         finally:
-            with lock:
+            with started:
                 at_once -= 1
 
     assert len(items) == 3
