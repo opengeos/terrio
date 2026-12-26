@@ -1577,6 +1577,15 @@ test("operations on in-memory rasters and layers", () => {
   assert.deepEqual([cut.width, cut.height], [5, 5]);
   assert.throws(() => terrio.warp(dem, { unknown: 1 }), /unknown field/);
   assert.throws(() => terrio.dem(dem, "color-relief"), /colorTable/);
+  // An option the product does not use is refused by its name; its default is not.
+  assert.throws(() => terrio.dem(dem, "aspect", { percent: true }), /percent applies to slope only/);
+  assert.throws(() => terrio.dem(dem, "slope", { azimuth: 315 }), /azimuth applies to hillshade only/);
+  assert.throws(() => terrio.dem(dem, "slope", { zeroForFlat: true }), /zeroForFlat applies to aspect only/);
+  assert.throws(
+    () => terrio.dem(dem, "color-relief", { colorTable: "0 0 0 255\n300 255 0 0\n", computeEdges: true }),
+    /computeEdges applies to the terrain products/,
+  );
+  assert.equal(terrio.dem(dem, "TPI", { percent: false, z: 1, kernelVersion: "3.12" }).count, 1);
   assert.throws(() => terrio.translate(squares, {}), /vector dataset/);
 });
 

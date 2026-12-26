@@ -412,6 +412,8 @@ def points(tmp: Path) -> None:
     )
     tiles: list[terrio.PointCloud] = pc.splitter(100.0) + pc.chipper(5000)
     merged = terrio.merge_points([pc, more, *tiles])
+    indexed: int = terrio.build_vpc([path], str(tmp / "tiles.vpc"))
+    print(indexed, terrio.open_points(str(tmp / "tiles.vpc")).point_count)
     pc.write(str(tmp / "ept" / "ept.json"), ept_data_type="binary")
     terrio.convert_points(path, str(tmp / "ept2" / "ept.json"), ept_data_type="zstandard")
     tin = pc.grid(1.0, method="linear", radius=0.0)

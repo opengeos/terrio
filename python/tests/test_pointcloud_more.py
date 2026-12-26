@@ -287,6 +287,96 @@ def test_ept_append(tmp_path):
         terrio.convert_points(str(tmp_path / "second.laz"), str(tmp_path / "x.laz"), append=True)
 
 
+@pytest.fixture
+def vpc_tiles(tmp_path):
+    """Writes the west and east halves of the points as two tiles, and their VPC.
+
+    Args:
+        tmp_path: The test's directory.
+
+    Returns:
+        tuple: The VPC's path, and the points of the west and east tiles.
+    """
+    pc = make_points()
+    west, east = pc.range("X[:500050)"), pc.range("X[500050:]")
+    (tmp_path / "tiles").mkdir()
+    west.write(str(tmp_path / "tiles" / "a.laz"))
+    east.write(str(tmp_path / "tiles" / "b.copc.laz"))
+    vpc = tmp_path / "index.vpc"
+    assert terrio.build_vpc([str(tmp_path / "tiles")], str(vpc)) == 2
+    return vpc, west, east
+
+
+def test_build_vpc_links_the_tiles(vpc_tiles):
+    vpc, west, east = vpc_tiles
+    items = json.loads(vpc.read_text())["features"]
+    hrefs = [i["assets"]["data"]["href"] for i in items]
+    assert hrefs == ["./tiles/a.laz", "./tiles/b.copc.laz"]
+    assert [i["properties"]["pc:count"] for i in items] == [len(west), len(east)]
+
+
+def test_vpc_is_read_as_one_point_cloud(vpc_tiles, tmp_path):
+    vpc, west, east = vpc_tiles
+    f = terrio.open_points(str(vpc))
+    assert (f.format, f.point_count, f.crs) == ("VPC", len(west) + len(east), "EPSG:32617")
+    both = {k: np.concatenate([west[k], east[k]]) for k in ["x", "y", "z", "intensity"]}
+    expected_bounds = [np.min(both[k]) for k in "xyz"] + [np.max(both[k]) for k in "xyz"]
+    np.testing.assert_allclose(f.bounds, expected_bounds, rtol=0, atol=1e-6)
+
+    def assert_same_points(points):
+        # A COPC tile's points are in the order of its octree.
+        assert len(points) == len(both["x"])
+        ours = np.lexsort([points[k] for k in both])
+        theirs = np.lexsort(list(both.values()))
+        for name, values in both.items():
+            np.testing.assert_allclose(points[name][ours], values[theirs], rtol=0, atol=1e-6)
+
+    assert_same_points(f.read())
+    assert_same_points(terrio.read_points(str(vpc)))
+    assert_same_points(terrio.merge_points(list(f.chunks(3000))))
+    terrio.convert_points(str(vpc), str(tmp_path / "merged.laz"))
+    assert_same_points(terrio.read_points(str(tmp_path / "merged.laz")))
+
+
+def test_vpc_opens_only_the_tiles_that_meet_the_bounds(vpc_tiles):
+    vpc, west, _ = vpc_tiles
+    # A read that opened the east tile would fail.
+    (vpc.parent / "tiles" / "b.copc.laz").unlink()
+    f = terrio.open_points(str(vpc))
+    bounds = (500000.0, 4000000.0, 500040.0, 4000100.0)
+    assert len(f.read(bounds=bounds)) == int(np.sum(west["x"] <= 500040.0))
+    with pytest.raises(terrio.TerrioError, match="b.copc.laz"):
+        f.read()
+
+
+def test_vpc_of_a_relative_ept_path_reads_from_any_directory(tmp_path, monkeypatch):
+    pc = make_points(500)
+    pc.write(str(tmp_path / "work" / "tiles" / "ept.json"))
+    (tmp_path / "catalog").mkdir()
+    vpc = tmp_path / "catalog" / "index.vpc"
+    monkeypatch.chdir(tmp_path / "work")
+    assert terrio.build_vpc(["ept://tiles"], str(vpc)) == 1
+    monkeypatch.chdir(tmp_path)
+    assert len(terrio.read_points(str(vpc))) == len(pc)
+
+
+def test_build_vpc_refuses_what_a_vpc_cannot_index(tmp_path):
+    pc = make_points(100)
+    pc.write(str(tmp_path / "a.las"))
+    pc.reproject("EPSG:32616").write(str(tmp_path / "b.las"))
+    tiles = [str(tmp_path / "a.las"), str(tmp_path / "b.las")]
+    out = tmp_path / "index.vpc"
+    with pytest.raises(terrio.CRSError, match="different CRSs"):
+        terrio.build_vpc(tiles, str(out))
+    with pytest.raises(terrio.InvalidArgumentError, match="no point clouds"):
+        terrio.build_vpc([], str(out))
+    with pytest.raises(terrio.InvalidArgumentError, match=r"\.vpc"):
+        terrio.build_vpc(tiles[:1], str(tmp_path / "index.json"))
+    with pytest.raises(TypeError):
+        terrio.build_vpc(tiles[0], str(out))
+    assert not out.exists()
+
+
 EPT_READ_CHILD = r"""
 import json, sys
 import terrio, terrio.rio as rio

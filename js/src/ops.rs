@@ -815,7 +815,8 @@ impl Default for DemArgs {
 /// `multidirectional`, `igor`, `alg` (`Horn` or `ZevenbergenThorne`; `Riley` or `Wilson` for
 /// TRI), `percent`, `trigonometric`, `zeroForFlat`, `computeEdges`, and for color relief
 /// `colorTable` (the text of a color file: lines of `value R G B [A]`), `alpha`,
-/// `exactColorEntry`, `nearestColorEntry`.
+/// `exactColorEntry`, `nearestColorEntry`. An option set for a product that does not use it is an
+/// error; its default value is accepted for every product.
 #[wasm_bindgen]
 pub fn dem(src: JsValue, processing: &str, options: JsValue) -> Result<Dataset, JsError> {
     let a: DemArgs = parse_options(&options)?;
@@ -836,8 +837,32 @@ pub fn dem(src: JsValue, processing: &str, options: JsValue) -> Result<Dataset, 
     if color != a.color_table.is_some() {
         return Err(invalid("colorTable is needed by color-relief, and only by it"));
     }
+    let kernel_version = terrio::ops::warp::KernelVersion::parse(&a.kernel_version).map_err(js_err)?;
+    terrio::ops::dem::check_options_apply(
+        product,
+        &[
+            ("z", a.z != 1.0),
+            ("scale", a.scale.is_some()),
+            ("xscale", a.xscale.is_some()),
+            ("yscale", a.yscale.is_some()),
+            ("azimuth", a.azimuth.is_some()),
+            ("altitude", a.altitude.is_some()),
+            ("combined", a.combined),
+            ("multidirectional", a.multidirectional),
+            ("igor", a.igor),
+            ("percent", a.percent),
+            ("trigonometric", a.trigonometric),
+            ("zeroForFlat", a.zero_for_flat),
+            ("computeEdges", a.compute_edges),
+            ("alpha", a.alpha),
+            ("exactColorEntry", a.exact_color_entry),
+            ("nearestColorEntry", a.nearest_color_entry),
+            ("kernelVersion", kernel_version != terrio::ops::warp::KernelVersion::Gdal312),
+        ],
+    )
+    .map_err(js_err)?;
     let mut o = DemOptions {
-        kernel_version: terrio::ops::warp::KernelVersion::parse(&a.kernel_version).map_err(js_err)?,
+        kernel_version,
         band: a.band,
         z: a.z,
         scale: a.scale,
