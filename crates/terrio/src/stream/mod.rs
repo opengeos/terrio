@@ -2961,7 +2961,8 @@ fn store_columns(reader: &mut FeatureReader, translator: &Translator, options: &
 }
 
 /// Has `reader` keep all its columns for a GeoParquet writer, as [`store_columns`]: its features have no
-/// values.
+/// values. With `whole_structs`, structs stay single columns unless one of the given beside fields has
+/// the same name; with `None`, each struct member is kept as its own column.
 #[cfg(feature = "parquet")]
 pub(crate) fn store_all_columns(
     reader: &mut FeatureReader,

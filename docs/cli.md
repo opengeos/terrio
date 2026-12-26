@@ -3811,8 +3811,9 @@ GeoPackage or GeoParquet file, an inner join reads only the features near `RIGHT
 output, the columns of `RIGHT`, and those of the input, keep their types where they come from a
 GeoParquet file, such as the lists of an embedding (see [GeoParquet](formats.md#vectors)). A struct
 of `RIGHT` becomes a column per member, and the keys of 8 or 16 bits of a dictionary become keys of
-32 bits. An input that `convert` reads whole, and `--append`, give the types of terrio's vector
-model: a list is JSON text there, and a `Float32` a `Float64`.
+32 bits. An input that `convert` reads whole, `--append`, and `--lco SORT_BY_BBOX=YES` from a non-GeoParquet
+input give the types of terrio's vector model: a list is JSON text there, and a `Float32` a
+`Float64`.
 
 In Python, `terrio.spatial_join(left, right, dst=None, *, predicate="intersects", how="inner",
 layer=None, right_layer=None)` returns a `Layer`, or writes the file `dst`, a new one, without

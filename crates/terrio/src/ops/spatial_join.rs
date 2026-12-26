@@ -100,10 +100,6 @@ type Pair = (usize, Option<usize>);
 /// Adds the values joined to the attributes of a feature, from the place of its pair and its match.
 type AddValues<'a> = dyn Fn(usize, Option<usize>, &mut Vec<FieldValue>) + Sync + 'a;
 
-/// The most features joined at once to values taken from columns: an Arrow array of text holds 2 GB.
-#[cfg(feature = "parquet")]
-const JOINED_AT_ONCE: usize = 8192;
-
 impl std::fmt::Debug for SpatialJoin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let j = &self.0;
@@ -268,14 +264,12 @@ impl SpatialJoin {
                     .fields()
                     .map(|f| Column { path: Vec::new(), field_type: field_type(f.data_type()), list: list_type(f.data_type()) })
                     .collect();
-                let mut out = Vec::with_capacity(pairs.len());
-                for pairs in pairs.chunks(JOINED_AT_ONCE) {
-                    let arrays = columns.gather(pairs.iter().map(|(_, k)| k.map(|k| rows[k])))?;
-                    out.extend(join(pairs, &|at, _, to| {
-                        to.extend(cells.iter().zip(&arrays).map(|(c, a)| column_value(c, a.as_ref(), at)))
-                    }));
-                }
-                out
+                let located = columns.locate(pairs.iter().map(|(_, k)| k.map(|k| rows[k])))?;
+                join(&pairs, &|i, _, to| {
+                    if let Some((batch, row)) = located.positions[i] {
+                        to.extend(cells.iter().zip(&located.batches[batch]).map(|(c, a)| column_value(c, a.as_ref(), row)));
+                    }
+                })
             }
         };
         if let Some(next_fid) = next_fid {

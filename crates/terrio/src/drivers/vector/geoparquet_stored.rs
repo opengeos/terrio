@@ -18,6 +18,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 const LOST: &str = "Parquet: the columns of a feature were not kept";
 
+/// The batches holding a set of rows and each row's `(batch, index)` in them, `None` where absent.
+pub(crate) struct LocatedRows {
+    pub(crate) batches: Vec<Vec<ArrayRef>>,
+    pub(crate) positions: Vec<Option<(usize, usize)>>,
+}
+
 /// The columns of some features read, one row each.
 struct Rows {
     /// In increasing order.
@@ -199,35 +205,54 @@ impl StoredColumns {
         features.chunk_by(|a, b| batch(a) == batch(b)).collect()
     }
 
-    /// The columns with the values of the rows `fids`, in this order, and null where there is none.
-    pub(crate) fn gather(&self, fids: impl ExactSizeIterator<Item = Option<u64>>) -> Result<Vec<ArrayRef>> {
+    /// The batches that hold the rows `fids` and each row's `(batch, index)` in them, `None` where
+    /// `fid` is `None`.
+    pub(crate) fn locate(&self, fids: impl ExactSizeIterator<Item = Option<u64>>) -> Result<LocatedRows> {
         let count = fids.len();
         if count == 0 {
-            return Ok(self.columns.iter().map(|(_, f)| arrow_array::new_empty_array(f.data_type())).collect());
+            return Ok(LocatedRows { batches: Vec::new(), positions: Vec::new() });
         }
         let q = self.queue();
-        // Past the batches, one of a null row.
         let place = |fid: Option<u64>| {
-            let Some(fid) = fid else { return Some((q.rows.len(), 0)) };
+            let Some(fid) = fid else { return Some(None) };
             let batch = q.rows.partition_point(|r| r.fids.last().is_some_and(|&last| last < fid));
-            Some((batch, q.rows.get(batch)?.fids.binary_search(&fid).ok()?))
+            Some(Some((batch, q.rows.get(batch)?.fids.binary_search(&fid).ok()?)))
         };
-        let mut at = fids.map(place).collect::<Option<Vec<_>>>().ok_or_else(|| Error::InvalidData(LOST.into()))?;
-        let cap = count.min(q.rows.len() + 1);
+        let mut positions = fids.map(place).collect::<Option<Vec<_>>>().ok_or_else(|| Error::InvalidData(LOST.into()))?;
+        let cap = count.min(q.rows.len());
         let mut remap = HashMap::with_capacity(cap);
         let mut batches: Vec<Vec<ArrayRef>> = Vec::with_capacity(cap);
-        for (batch, _) in &mut at {
+        for (batch, _) in positions.iter_mut().flatten() {
             let local = *remap.entry(*batch).or_insert_with(|| {
                 let next = batches.len();
-                batches.push(match q.rows.get(*batch) {
-                    Some(r) => r.columns.clone(),
-                    None => self.fields().map(|f| arrow_array::new_null_array(f.data_type(), 1)).collect(),
-                });
+                batches.push(q.rows[*batch].columns.clone());
                 next
             });
             *batch = local;
         }
-        drop(q);
+        Ok(LocatedRows { batches, positions })
+    }
+
+    /// The columns with the values of the rows `fids`, in this order, and null where there is none.
+    pub(crate) fn gather(&self, fids: impl ExactSizeIterator<Item = Option<u64>>) -> Result<Vec<ArrayRef>> {
+        if fids.len() == 0 {
+            return Ok(self.columns.iter().map(|(_, f)| arrow_array::new_empty_array(f.data_type())).collect());
+        }
+        let LocatedRows { mut batches, positions } = self.locate(fids)?;
+        let mut null_batch = None;
+        let at: Vec<(usize, usize)> = positions
+            .into_iter()
+            .map(|p| {
+                p.unwrap_or_else(|| {
+                    let b = *null_batch.get_or_insert_with(|| {
+                        let next = batches.len();
+                        batches.push(self.fields().map(|f| arrow_array::new_null_array(f.data_type(), 1)).collect());
+                        next
+                    });
+                    (b, 0)
+                })
+            })
+            .collect();
         let columns = crate::par::map_range(self.columns.len(), |i| {
             let arrays: Vec<&dyn Array> = batches.iter().map(|b| b[i].as_ref()).collect();
             arrow_select::interleave::interleave(&arrays, &at).map_err(|e| perr(&e))
@@ -807,6 +832,29 @@ mod tests {
         // Another format has no columns to keep, nor has a file that is not there.
         let keep = |name: &str| SpatialJoin::from_parquet(&path(name), &Default::default(), SpatialPredicate::Intersects, JoinType::Inner);
         assert!(keep("left.geojson").is_none() && keep("missing.parquet").is_none());
+    }
+
+    /// Locating rows directly avoids building an interleaved Arrow array, so repeated large text or
+    /// binary values whose combined bytes exceed Arrow's 2 GB `i32` offset limit still succeed.
+    #[test]
+    fn locate_handles_repeated_large_strings_beyond_i32_offsets() {
+        let payload = "x".repeat(300_000);
+        let text: ArrayRef = Arc::new(StringArray::from(vec![payload.as_str()]));
+        let bytes: ArrayRef = Arc::new(BinaryArray::from(vec![payload.as_bytes()]));
+        let stored = super::StoredColumns::new(vec![
+            (vec![0], Field::new("text", DataType::Utf8, true)),
+            (vec![1], Field::new("bytes", DataType::Binary, true)),
+        ])
+        .unwrap();
+        stored.push_rows(0, 1, vec![text, bytes]);
+        // 8,000 * 300,000 = 2.4 GB > i32::MAX, which overflows `gather` (`interleave_bytes`).
+        let located = stored.locate((0..8_000).map(|i| (i % 10 != 0).then_some(0))).unwrap();
+        assert_eq!(located.batches.len(), 1);
+        assert_eq!(located.positions.len(), 8_000);
+        assert_eq!(located.positions[0], None);
+        assert_eq!(located.positions[1], Some((0, 0)));
+        assert_eq!(located.batches[0][0].as_any().downcast_ref::<StringArray>().unwrap().value(0).len(), 300_000);
+        assert_eq!(located.batches[0][1].as_any().downcast_ref::<BinaryArray>().unwrap().value(0).len(), 300_000);
     }
 
     /// Record batches in memory are written with the values and types they have, in any row group size,
