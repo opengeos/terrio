@@ -5100,18 +5100,21 @@ test("clipRaster clips by bbox, geometry, template, alpha and preserves masks", 
   assert.equal(padded.readBand(1)[0], -9999);
   assert.equal(padded.readBand(1)[1], 1);
   padded.free();
-  // Dataset mask is preserved by bbox clip (kept in GeoTIFF, refused by PNG).
+  // Dataset mask is preserved by bbox clip (kept in GeoTIFF, refused by reprojected toBytes).
   const masked = terrio.open(
     readFileSync(new URL("../../crates/terrio/tests/data/cog_copy/mask_after_overviews.tif", import.meta.url)),
     "m.tif",
   );
   const [x0, dx, , y0, , dy] = masked.transform;
   const subBbox = [x0, y0 + 2 * dy, x0 + 2 * dx, y0];
+  const expectedMask = Array.from(masked.readResampledMasks({ window: [0, 0, 2, 2], size: [2, 2], bands: [1] }));
   const maskedClip = terrio.clipRaster(masked, { bbox: subBbox });
   assert.deepEqual([maskedClip.width, maskedClip.height], [2, 2]);
-  assert.equal(maskedClip.readResampledMasks({ size: [2, 2], bands: [1] }).length, 4);
-  assert.ok(maskedClip.toBytes("clipped.tif").length > 0);
-  assert.throws(() => maskedClip.toBytes("clipped.png"), /mask/i);
+  assert.deepEqual(Array.from(maskedClip.readResampledMasks({ size: [2, 2], bands: [1] })), expectedMask);
+  const clippedTif = terrio.open(maskedClip.toBytes("clipped.tif"), "clipped.tif");
+  assert.deepEqual(Array.from(clippedTif.readResampledMasks({ size: [2, 2], bands: [1] })), expectedMask);
+  clippedTif.free();
+  assert.throws(() => maskedClip.toBytes("reproj.tif", { tSrs: "EPSG:4326" }), /mask/i);
   maskedClip.free();
   masked.free();
   // Option validation.
