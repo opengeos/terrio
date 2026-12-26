@@ -2702,6 +2702,22 @@ def concat(
     format: str | None = None,
     load: Literal[False],
 ) -> None: ...
+@overload
+def concat(
+    srcs: Sequence[Any],
+    dst: str,
+    *,
+    layers: list[str] | None = None,
+    mode: Literal["merge-per-layer-name", "stack", "single"] = "merge-per-layer-name",
+    output_layer: str | None = None,
+    source_layer_field_name: str | None = None,
+    source_layer_field_content: str | None = None,
+    field_strategy: Literal["union", "intersection"] = "union",
+    src_crs: str | None = None,
+    dst_crs: str | None = None,
+    format: str | None = None,
+    load: bool,
+) -> VectorDataset | None: ...
 def partition(
     src: Any,
     dst: str,

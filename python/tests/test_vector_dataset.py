@@ -517,8 +517,9 @@ def test_concat_without_loading_writes_the_same_file(tmp_path, extension, option
         try:
             terrio.concat(srcs, loaded, **options)
         except terrio.TerrioError as e:  # Several layers in a format that holds one.
-            with pytest.raises(type(e)):
+            with pytest.raises(type(e)) as err:
                 terrio.concat(srcs, written, load=False, **options)
+            assert str(err.value) == str(e).replace(loaded, written)
             continue
         assert terrio.concat(srcs, written, load=False, **options) is None
         for one, two in zip(

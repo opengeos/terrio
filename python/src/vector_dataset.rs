@@ -84,8 +84,9 @@ fn dataset(py: Python<'_>, layers: Vec<terrio::Layer>, driver: Option<VectorDriv
 ///     dst_crs: Reproject every source to this CRS (otherwise to the first layer's).
 ///     format: The output format's short name, for `dst`.
 ///     load: Return the concatenated layers. With `False`, `dst` is needed and `None` is returned:
-///         files are then read and written a part at a time, when the output is one layer and the
-///         formats allow it, and never held in memory whole.
+///         when the output is one layer, the sources are local files (other than OSM) and the
+///         formats allow it, features are read and written a part at a time; otherwise the
+///         sources are read whole, as `terrio concat` does.
 ///
 /// Returns:
 ///     VectorDataset | None: The concatenated layers, in name order, or `None` with `load=False`.
