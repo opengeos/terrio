@@ -561,6 +561,11 @@ def test_dem_accepts_default_values_for_every_product(tmp_path):
     terrio.dem(r, "color-relief", color_file=str(colors), **defaults)
     with pytest.raises(terrio.InvalidArgumentError, match="kernel_version applies to"):
         terrio.dem(r, "color-relief", color_file=str(colors), kernel_version="3.13")
+    for product in ["aspect", "TRI", "TPI", "roughness"]:
+        with pytest.raises(terrio.InvalidArgumentError, match="kernel_version applies to"):
+            terrio.dem(r, product, kernel_version="3.13")
+    for product in ["hillshade", "slope"]:
+        terrio.dem(r, product, kernel_version="3.13")
 
 
 def test_warp_refuses_unsupported_warp_options():
@@ -571,6 +576,7 @@ def test_warp_refuses_unsupported_warp_options():
         ({"NUM_THREADS": "2"}, "unsupported warp option 'NUM_THREADS'"),
         ({"SAMPLE_STEPS": "21"}, "SAMPLE_STEPS must be ALL"),
         ({"CUTLINE_ALL_TOUCHED": "maybe"}, "CUTLINE_ALL_TOUCHED must be YES or NO"),
+        ({"SOURCE_EXTRA": "3", "source_extra": "7"}, "SOURCE_EXTRA is given more than once"),
     ]:
         with pytest.raises(terrio.InvalidArgumentError, match=message):
             terrio.warp(r, wo=wo)

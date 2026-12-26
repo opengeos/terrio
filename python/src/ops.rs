@@ -1793,8 +1793,8 @@ impl WarpCallbackError {
 ///     geolocation: First source coordinate rasters: `x`, `y`, optional `srs`,
 ///         `pixel_offset`, `line_offset`, `pixel_step`, `line_step`, `pixel_center`.
 ///     wo: Warp options, as `gdalwarp -wo`: `SOURCE_EXTRA`, `SAMPLE_STEPS` (`ALL`) and
-///         `CUTLINE_ALL_TOUCHED` (`YES` or `NO`, as `cutline_all_touched`); others raise
-///         `InvalidArgumentError`.
+///         `CUTLINE_ALL_TOUCHED` (`YES` or `NO`; `YES` sets `cutline_all_touched` even where
+///         that is left `False`); others raise `InvalidArgumentError`.
 ///     kernel_version: The GDAL release whose bilinear/cubic resampling to reproduce, "3.12" or
 ///         "3.13". By default the `TERRIO_GDAL_COMPAT` option's, else "3.13".
 ///     grid_invariant: Keep values independent of tiles/windows (default). False selects
@@ -1943,8 +1943,14 @@ fn warp(
     if let Some(value) = periodic_longitude {
         o.periodic_longitude = value;
     }
+    let mut warp_options = std::collections::HashSet::new();
     for (k, v) in wo.unwrap_or_default() {
-        match k.to_ascii_uppercase().as_str() {
+        let key = k.to_ascii_uppercase();
+        // The map has no order: of two spellings of a key, either could win.
+        if !warp_options.insert(key.clone()) {
+            return Err(invalid(format!("the warp option {key} is given more than once")));
+        }
+        match key.as_str() {
             "SOURCE_EXTRA" => o.source_extra = Some(v.trim().parse().map_err(|_| invalid("SOURCE_EXTRA must be an integer"))?),
             "SAMPLE_STEPS" if v.trim().eq_ignore_ascii_case("ALL") => o.sample_steps_all = true,
             "SAMPLE_STEPS" => return Err(invalid("SAMPLE_STEPS must be ALL")),
