@@ -453,7 +453,7 @@ fn concat_stream(inputs: &[String], layers: &[String], dst: &str, o: &ConcatOpti
             members.push(Member { ds, ds_name: name, index, layer: r.layer().clone(), types });
         }
         #[cfg(feature = "parquet")]
-        kept.extend(opened.iter_mut().flatten().map(|r| stores.then(|| stream::store_all_columns(r, &write.parquet)).flatten()));
+        kept.extend(opened.iter_mut().flatten().map(|r| stores.then(|| stream::store_all_columns(r, Some(&[]), &write.parquet)).flatten()));
         if retained + opened.len() <= OPEN_READERS {
             retained += opened.len();
         } else {
@@ -505,7 +505,7 @@ fn concat_stream(inputs: &[String], layers: &[String], dst: &str, o: &ConcatOpti
                     }
                     #[cfg(feature = "parquet")]
                     if let (Some(stored), true) = (stored, again) {
-                        let own = stream::store_all_columns(&mut taken, &write.parquet).filter(|own| own.same_fields(stored));
+                        let own = stream::store_all_columns(&mut taken, Some(&[]), &write.parquet).filter(|own| own.same_fields(stored));
                         kept[k] = Some(own.ok_or_else(changed)?);
                     }
                     reader = Some(taken);

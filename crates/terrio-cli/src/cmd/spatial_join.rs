@@ -27,14 +27,18 @@ pub struct Args {
 
 pub fn run(a: Args) -> Result<()> {
     a.output.check_new()?;
-    let right = super::quiet(|| {
-        terrio::open_vector(&a.right, &terrio::VectorOpenOptions { layers: a.right_layer.into_iter().collect(), ..Default::default() })
-    })?;
-    let [right] = right
-        .into_resolved_layers()
-        .try_into()
-        .map_err(|layers: Vec<_>| Error::InvalidArgument(format!("RIGHT has {} layers: choose one with --right-layer", layers.len())))?;
-    let join = SpatialJoin::new(&right, a.predicate.parse()?, a.how.parse()?);
+    let (predicate, how) = (a.predicate.parse()?, a.how.parse()?);
+    let open = terrio::VectorOpenOptions { layers: a.right_layer.into_iter().collect(), ..Default::default() };
+    let join = match super::quiet(|| SpatialJoin::from_parquet(&a.right, &open, predicate, how)) {
+        Some(join) => join,
+        None => {
+            let layers = super::quiet(|| terrio::open_vector(&a.right, &open))?.into_resolved_layers();
+            let [right] = layers.try_into().map_err(|layers: Vec<_>| {
+                Error::InvalidArgument(format!("RIGHT has {} layers: choose one with --right-layer", layers.len()))
+            })?;
+            SpatialJoin::new(&right, predicate, how)
+        }
+    };
     let translate = VectorTranslateOptions { join: Some(join), ..Default::default() };
     if super::vector_geom::stream(&a.input, &a.output, translate.clone(), false)? {
         return Ok(());

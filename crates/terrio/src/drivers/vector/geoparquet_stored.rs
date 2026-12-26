@@ -16,6 +16,8 @@ use arrow_schema::{DataType, Field, Schema};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+const LOST: &str = "Parquet: the columns of a feature were not kept";
+
 /// The columns of some features read, one row each.
 struct Rows {
     /// In increasing order.
@@ -197,38 +199,49 @@ impl StoredColumns {
         features.chunk_by(|a, b| batch(a) == batch(b)).collect()
     }
 
+    /// The columns with the values of the rows `fids`, in this order, and null where there is none.
+    pub(crate) fn gather(&self, fids: impl ExactSizeIterator<Item = Option<u64>>) -> Result<Vec<ArrayRef>> {
+        let count = fids.len();
+        if count == 0 {
+            return Ok(self.columns.iter().map(|(_, f)| arrow_array::new_empty_array(f.data_type())).collect());
+        }
+        let q = self.queue();
+        // Past the batches, one of a null row.
+        let place = |fid: Option<u64>| {
+            let Some(fid) = fid else { return Some((q.rows.len(), 0)) };
+            let batch = q.rows.partition_point(|r| r.fids.last().is_some_and(|&last| last < fid));
+            Some((batch, q.rows.get(batch)?.fids.binary_search(&fid).ok()?))
+        };
+        let mut at = fids.map(place).collect::<Option<Vec<_>>>().ok_or_else(|| Error::InvalidData(LOST.into()))?;
+        let cap = count.min(q.rows.len() + 1);
+        let mut remap = HashMap::with_capacity(cap);
+        let mut batches: Vec<Vec<ArrayRef>> = Vec::with_capacity(cap);
+        for (batch, _) in &mut at {
+            let local = *remap.entry(*batch).or_insert_with(|| {
+                let next = batches.len();
+                batches.push(match q.rows.get(*batch) {
+                    Some(r) => r.columns.clone(),
+                    None => self.fields().map(|f| arrow_array::new_null_array(f.data_type(), 1)).collect(),
+                });
+                next
+            });
+            *batch = local;
+        }
+        drop(q);
+        let columns = crate::par::map_range(self.columns.len(), |i| {
+            let arrays: Vec<&dyn Array> = batches.iter().map(|b| b[i].as_ref()).collect();
+            arrow_select::interleave::interleave(&arrays, &at).map_err(|e| perr(&e))
+        });
+        columns.into_iter().collect()
+    }
+
     /// The columns written for `features`, a part [`Self::split`] gives; several may come from one
     /// row (the parts of its geometry).
     pub(crate) fn columns(&self, features: &[Feature]) -> Result<Vec<ArrayRef>> {
-        let lost = || Error::InvalidData("Parquet: the columns of a feature were not kept".into());
         if self.any_order {
-            if features.is_empty() {
-                return Ok(self.columns.iter().map(|(_, f)| arrow_array::new_empty_array(f.data_type())).collect());
-            }
-            let q = self.queue();
-            let place = |f: &Feature| {
-                let batch = q.rows.partition_point(|r| r.fids.last().is_some_and(|&last| last < f.fid));
-                Some((batch, q.rows.get(batch)?.fids.binary_search(&f.fid).ok()?))
-            };
-            let mut at = features.iter().map(place).collect::<Option<Vec<_>>>().ok_or_else(lost)?;
-            let cap = features.len().min(q.rows.len());
-            let mut remap = HashMap::with_capacity(cap);
-            let mut batches: Vec<Vec<ArrayRef>> = Vec::with_capacity(cap);
-            for (batch, _) in &mut at {
-                let local = *remap.entry(*batch).or_insert_with(|| {
-                    let next = batches.len();
-                    batches.push(q.rows[*batch].columns.clone());
-                    next
-                });
-                *batch = local;
-            }
-            drop(q);
-            let columns = crate::par::map_range(self.columns.len(), |i| {
-                let arrays: Vec<&dyn Array> = batches.iter().map(|b| b[i].as_ref()).collect();
-                arrow_select::interleave::interleave(&arrays, &at).map_err(|e| perr(&e))
-            });
-            return columns.into_iter().collect();
+            return self.gather(features.iter().map(|f| Some(f.fid)));
         }
+        let lost = || Error::InvalidData(LOST.into());
         let first = features.first().ok_or_else(lost)?.fid;
         let (at, batch_len, columns) = {
             let q = self.queue();
@@ -659,6 +672,141 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The columns of the second layer of a join keep their types and values too, null in a feature without
+    /// a match, whatever the format of the first; in other outputs its values are those of its layer.
+    #[cfg(feature = "vector-ops")]
+    #[test]
+    fn columns_joined_from_a_file_keep_their_types_and_values() {
+        use crate::ops::spatial_join::{JoinType, SpatialJoin, SpatialPredicate};
+        use crate::vector::{Feature, FieldDef, FieldType, FieldValue, Layer};
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        // Some rows without a geometry, and a dictionary with small keys, which become larger.
+        let (fields, mut arrays, _) = source().into_parts();
+        let geometries = arrays.pop().unwrap();
+        let has_geometry = |i: usize| i % 10 != 4;
+        let geometries = (0..ROWS).map(|i| has_geometry(i).then(|| geometries.as_any().downcast_ref::<BinaryArray>().unwrap().value(i)));
+        let codes: DictionaryArray<arrow_array::types::Int8Type> = (0..ROWS).map(|i| (i % 7 != 0).then_some(["u", "v"][i % 2])).collect();
+        arrays.extend([Arc::new(geometries.collect::<BinaryArray>()) as ArrayRef, Arc::new(codes)]);
+        let mut fields: Vec<_> = fields.fields().iter().cloned().collect();
+        fields.push(Arc::new(Field::new("code", arrays.last().unwrap().data_type().clone(), true)));
+        write_source(&path("right.parquet"), &RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), arrays).unwrap());
+        let source = read(&path("right.parquet"));
+        let codes: DictionaryArray<Int32Type> = (0..ROWS).map(|i| (i % 7 != 0).then_some(["u", "v"][i % 2])).collect();
+        // Zones that overlap, the last far away: only it has a number that needs 64 bits.
+        let zones = [(-0.5, 20.5), (10.5, 45.5), (19.5, 20.5), (60.5, 61.5), (500.0, 501.0)];
+        let mut left = Layer::new("zones").with_epsg(4326);
+        for (name, t) in [("small", FieldType::Integer), ("zone", FieldType::Text)] {
+            left.schema.add_field(FieldDef::new(name, t));
+        }
+        for (k, (x0, x1)) in zones.into_iter().enumerate() {
+            let number = if k == 4 { 1 << 40 } else { k as i64 };
+            left.features.push(Feature {
+                fid: k as u64 + 1,
+                geometry: Some(Geometry::from_wkt(&format!("POLYGON (({x0} -1,{x1} -1,{x1} 2,{x0} 2,{x0} -1))")).unwrap()),
+                attributes: vec![FieldValue::Integer(number), FieldValue::Text(format!("zone {k}"))],
+            });
+        }
+        let inputs = [
+            "left.parquet",
+            "left.geojson",
+            #[cfg(feature = "sqlite")]
+            "left.gpkg",
+        ];
+        inputs.iter().for_each(|name| crate::write_vector(std::slice::from_ref(&left), &path(name), &Default::default()).unwrap());
+        let right = crate::open_vector(&path("right.parquet"), &Default::default()).unwrap().into_resolved_layers().remove(0);
+        let columns: Vec<&str> = [
+            "id",
+            "embedding",
+            "tags",
+            "small",
+            "unsigned",
+            "single",
+            "at",
+            "price",
+            "kind",
+            "raw",
+            "props.a",
+            "props.b",
+            "props.none",
+            "code",
+        ]
+        .to_vec();
+        let few = Translate { select: Some(vec!["zone".into()]), where_clause: Some("small < 3".into()), ..Translate::default() };
+        for (input, how) in inputs.iter().flat_map(|i| [(i, JoinType::Inner), (i, JoinType::Left)]) {
+            let join = SpatialJoin::from_parquet(&path("right.parquet"), &Default::default(), SpatialPredicate::Intersects, how).unwrap();
+            let mut pairs: Vec<(usize, Option<usize>)> = Vec::new();
+            for (k, (x0, x1)) in zones.into_iter().enumerate() {
+                let found: Vec<_> = (0..ROWS).filter(|&i| has_geometry(i) && x0 < i as f64 && (i as f64) < x1).collect();
+                pairs.extend(found.iter().map(|&i| (k, Some(i))));
+                if found.is_empty() && how == JoinType::Left {
+                    pairs.push((k, None));
+                }
+            }
+            for (translate, chunk_size, lco) in [
+                (Translate::default(), 2, ("COMPRESSION", "ZSTD")),
+                (Translate::default(), crate::stream::DEFAULT_CHUNK, ("GEOMETRY_ENCODING", "GEOARROW")),
+                (Translate::default(), 2, ("ROW_GROUP_SIZE", "7")),
+                (few.clone(), 30, ("COMPRESSION", "SNAPPY")),
+                (Translate::default(), 2, ("SORT_BY_BBOX", "YES")),
+            ] {
+                let what = format!("{input}, {how:?}, chunks of {chunk_size}, {lco:?}");
+                let selected = translate.select.is_some();
+                // Sorted alone, the features of another format have the types of a layer.
+                let keeps = lco.0 != "SORT_BY_BBOX" || *input == "left.parquet";
+                let mut options =
+                    ConvertOptions { translate: Translate { join: Some(join.clone()), ..translate }, chunk_size, ..Default::default() };
+                options.open.spatial_filter = options.translate.read_filter(input);
+                options.write.parquet.set(lco.0, lco.1).unwrap();
+                convert(&path(input), &path("out.parquet"), &options).unwrap_or_else(|e| panic!("{what}: {e}"));
+                let written = read(&path("out.parquet"));
+                let of = |name: &str| written.column_by_name(name).unwrap_or_else(|| panic!("{what}: {name}"));
+                let name = |c: &str| if c == "small" && !selected { "small_right".to_string() } else { c.to_string() };
+                let mut names: Vec<String> = if selected { vec!["zone".into()] } else { vec!["small".into(), "zone".into()] };
+                names.extend(columns.iter().map(|c| name(c)).chain(["geometry", "geometry_bbox"].map(String::from)));
+                assert_eq!(written.schema().fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>(), names, "{what}");
+                let (zone, id) = (of("zone").as_any().downcast_ref::<StringArray>().unwrap(), of("id"));
+                let id = id.as_any().downcast_ref::<Int64Array>().unwrap();
+                let got: Vec<(usize, Option<usize>)> = (0..written.num_rows())
+                    .map(|r| (zone.value(r)[5..].parse().unwrap(), id.is_valid(r).then(|| id.value(r) as usize)))
+                    .collect();
+                let mut expected = pairs.clone();
+                expected.retain(|(k, _)| !selected || *k < 3);
+                let mut sorted = got.clone();
+                if lco.0 == "SORT_BY_BBOX" {
+                    sorted.sort_unstable();
+                }
+                assert_eq!(sorted, expected, "{what}");
+                let rows = UInt32Array::from_iter(got.iter().map(|(_, i)| i.map(|i| i as u32)));
+                for c in columns.iter().filter(|_| keeps) {
+                    let column = if *c == "code" { Arc::new(codes.clone()) } else { written_column(&source, c) };
+                    let expected = arrow_select::take::take(&column, &rows, None).unwrap();
+                    let got = of(&name(c));
+                    assert_eq!(got.data_type(), expected.data_type(), "{what}: {c}");
+                    assert_eq!(got, &expected, "{what}: {c}");
+                }
+            }
+            for out in [
+                "out.geojson",
+                "out.csv",
+                #[cfg(feature = "sqlite")]
+                "out.gpkg",
+            ] {
+                let read = [join.clone(), SpatialJoin::new(&right, SpatialPredicate::Intersects, how)].map(|join| {
+                    let options = ConvertOptions { translate: Translate { join: Some(join), ..Default::default() }, ..Default::default() };
+                    convert(&path(input), &path(out), &options).unwrap();
+                    crate::open_vector(&path(out), &Default::default()).unwrap().into_resolved_layers()
+                });
+                assert_eq!(read[0][0].features.len(), pairs.len(), "{input}, {how:?}, {out}");
+                let [a, b] = read.each_ref().map(|l| format!("{:?} {:?}", l[0].schema.fields(), l[0].features));
+                assert_eq!(a, b, "{input}, {how:?}, {out}");
+            }
+        }
+        // Another format has no columns to keep, nor has a file that is not there.
+        let keep = |name: &str| SpatialJoin::from_parquet(&path(name), &Default::default(), SpatialPredicate::Intersects, JoinType::Inner);
+        assert!(keep("left.geojson").is_none() && keep("missing.parquet").is_none());
     }
 
     /// Record batches in memory are written with the values and types they have, in any row group size,
