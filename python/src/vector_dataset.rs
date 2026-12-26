@@ -50,10 +50,10 @@ fn source(py: Python<'_>, src: &Bound<'_, PyAny>, layers: Option<Vec<String>>) -
     Ok((input_layers(py, src, layers)?, d))
 }
 
-pub(crate) fn require_new_output(py: Python<'_>, dst: Option<&str>) -> PyResult<()> {
+pub(crate) fn require_new_output(py: Python<'_>, dst: Option<&str>, driver: Option<VectorDriver>) -> PyResult<()> {
     // An object is looked for in its store, also when the credentials cannot read it; without the GIL, as a read is.
     if let Some(path) = dst
-        && py.detach_result(|| terrio::vsi::file_output_exists(path)).py()?
+        && py.detach_result(|| terrio::vsi::vector_output_exists(path, driver)).py()?
     {
         let shown = terrio::vfs::shown_local_path(path);
         return Err(invalid(format!("'{shown}' already exists: choose a new output path")));
@@ -108,7 +108,7 @@ fn concat(
     format: Option<&str>,
     load: bool,
 ) -> PyResult<Option<PyVectorDataset>> {
-    require_new_output(py, dst)?;
+    require_new_output(py, dst, driver(format)?)?;
     let o = ConcatOptions {
         mode: ConcatMode::parse(mode).py()?,
         output_layer,
@@ -428,7 +428,7 @@ fn rename_layer(
     format: Option<&str>,
 ) -> PyResult<PyVectorDataset> {
     if !in_place {
-        require_new_output(py, dst)?;
+        require_new_output(py, dst, driver(format)?)?;
     }
     use terrio::ops::vector_edit as ve;
     let o = ve::RenameOptions {
@@ -480,7 +480,7 @@ fn edit_vector(
     format: Option<&str>,
 ) -> PyResult<PyVectorDataset> {
     if !in_place {
-        require_new_output(py, dst)?;
+        require_new_output(py, dst, driver(format)?)?;
     }
     use terrio::ops::vector_edit as ve;
     let o = ve::EditOptions {

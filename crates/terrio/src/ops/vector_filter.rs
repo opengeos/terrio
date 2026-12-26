@@ -107,9 +107,9 @@ pub struct VectorTranslateOptions {
     /// (see [`crate::ops::vector_clip::clip`]).
     #[cfg(feature = "vector-ops")]
     pub clip: Option<Box<crate::ops::vector_clip::ClipRegion>>,
-    /// Join the features to those of another layer by location, after the clip and before the geometry
-    /// operation: a feature is written for each match, with the fields of both (see
-    /// [`crate::ops::spatial_join::spatial_join`]).
+    /// Join the features to those of another layer by location, after exploding collections and
+    /// clipping, and before the geometry operation: a feature is written for each match, with the
+    /// fields of both (see [`crate::ops::spatial_join::spatial_join`]).
     #[cfg(feature = "vector-ops")]
     pub join: Option<crate::ops::spatial_join::SpatialJoin>,
     /// A per-feature geometry operation, applied after exploding collections and before the

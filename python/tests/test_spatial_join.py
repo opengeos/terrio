@@ -88,3 +88,8 @@ def test_refuses_what_it_cannot_join(tmp_path):
         with pytest.raises(terrio.TerrioError, match=match):
             terrio.spatial_join(**{"left": left, "right": left, **options})
     assert not (tmp_path / "out.gpkg").exists()
+    dbf = tmp_path / "existing.dbf"
+    dbf.write_bytes(b"keep")
+    with pytest.raises(terrio.InvalidArgumentError, match="already exists"):
+        terrio.spatial_join(left, left, str(tmp_path / "existing.shp"))
+    assert dbf.read_bytes() == b"keep"
