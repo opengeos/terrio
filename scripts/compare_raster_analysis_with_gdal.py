@@ -273,15 +273,13 @@ def expected_statistics(source, polygons, band_number, all_touched):
 
 
 def compare_zonal(
-    terrio, polygons, rasters, work, label, bands=(1,), all_touched=False
+    terrio, polygons, rasters, work, label, bands=(1,), all_touched=False, default=False
 ):
+    """`default` leaves `--band` out: `bands` must then be every band of the rasters."""
     output = work / f"zonal-{label}.gpkg"
-    args = [
-        "--band",
-        ",".join(map(str, bands)),
-        "--stats",
-        ",".join(ZONAL_STATS),
-    ]
+    args = ["--stats", ",".join(ZONAL_STATS)]
+    if not default:
+        args += ["--band", ",".join(map(str, bands))]
     for i, raster in enumerate(rasters):
         args += ["--raster", raster, "--prefix", f"r{i}"]
     if all_touched:
@@ -289,6 +287,8 @@ def compare_zonal(
     run(terrio, "zonal-stats", polygons, output, *args)
     actual, original = rows(output), rows(polygons)
     assert len(actual) == len(original)
+    added = len(actual[0].keys()) - len(original[0].keys())
+    assert added == len(rasters) * len(bands) * len(ZONAL_STATS), (label, added)
     for a, b in zip(actual, original):
         assert all(a[k] == v for k, v in b.items().items())
         if b.GetGeometryRef() is not None:
@@ -451,6 +451,7 @@ def main():
             write_raster(source, np.stack([values, values * 2]), gt, -9999)
             write_zones(polygons, gt)
             compare_zonal(terrio, polygons, [source], work, label, bands=(1, 2))
+            compare_zonal(terrio, polygons, [source], work, label + "-every-band", bands=(1, 2), default=True)
             compare_zonal(
                 terrio,
                 polygons,

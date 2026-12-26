@@ -1063,7 +1063,8 @@ options you trust. `write=True` remains the separate choice to write those outpu
 explicit command strings retain their requested outputs.
 
 `zonal_stats` reads rasters lazily (paths, URLs, STAC assets or `Raster` objects) and accepts
-labelled inputs: dicts, or a pandas DataFrame, with `raster`, `time`, `label` and `band`:
+labelled inputs: dicts, or a pandas DataFrame, with `raster`, `time`, `label` and `band`. It
+summarizes every band of each raster unless `bands` (or a labelled input's `band`) selects some:
 
 ```python
 # items: pystac Items, e.g. from pystac_client's search(...).items()

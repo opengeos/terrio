@@ -286,6 +286,47 @@ fn zonal_inputs_csv_labels_dates_and_bands() {
     assert!(String::from_utf8_lossy(&r.stderr).contains("give it with --raster"), "{}", String::from_utf8_lossy(&r.stderr));
 }
 
+/// Without `--band`, `zonal-stats` summarizes every band, as `gdal raster zonal-stats` does, and
+/// `sample` takes band 1.
+#[test]
+fn zonal_summarizes_every_band_by_default() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    dated_rasters(d);
+    let cfg = terrio::RasterConfig { cols: 4, rows: 4, bands: 3, data_type: terrio::DataType::F64, cell_size: 1., ..Default::default() };
+    let values = (0..48).map(|v| (v / 16 + 1) as f64).collect();
+    let mut r = terrio::RasterDataset::new(terrio::Raster::from_data(cfg, values).unwrap(), false);
+    r.raster.crs.epsg = Some(4326);
+    terrio::write_raster_dataset(&r, d.join("image.tif").to_str().unwrap(), &Default::default()).unwrap();
+    let fields = |file: &str| -> Vec<(String, terrio::FieldValue)> {
+        let l = layer(&d.join(file));
+        l.schema.fields().iter().map(|f| f.name.clone()).zip(l.features[0].attributes.clone()).skip(1).collect()
+    };
+    let float = |name: &str, v: f64| (name.to_string(), terrio::FieldValue::Float(v));
+    let one = "2024-07-01/B04.tif";
+    ok(&["zonal-stats", "zones.geojson", "every.gpkg", "--raster", "image.tif", "--raster", one, "--stats", "mean"], d);
+    let every = [float("image_b1_mean", 1.), float("image_b2_mean", 2.), float("image_b3_mean", 3.), float("B04_b1_mean", 8.5)];
+    assert_eq!(fields("every.gpkg"), every);
+    ok(&["zonal-stats", "zones.geojson", "second.gpkg", "--raster", "image.tif", "--band", "2", "--stats", "mean"], d);
+    assert_eq!(fields("second.gpkg"), [float("image_b2_mean", 2.)]);
+    // A labelled row without a band takes every band of its raster; `band` still selects one.
+    std::fs::write(d.join("rows.csv"), format!("path,label,band\nimage.tif,all,\nimage.tif,one,3\n{one},single,\n")).unwrap();
+    ok(&["zonal-stats", "zones.geojson", "rows.gpkg", "--inputs", "rows.csv", "--stats", "mean"], d);
+    assert_eq!(
+        fields("rows.gpkg"),
+        [float("all_b1_mean", 1.), float("all_b2_mean", 2.), float("all_b3_mean", 3.), float("one_mean", 3.), float("single_mean", 8.5)]
+    );
+    // The same bands along a cube's `band` dimension.
+    ok(&["zonal-stats", "zones.geojson", "cube.zarr", "--raster", "image.tif", "--stats", "mean"], d);
+    let ds = terrio::multidim::open(d.join("cube.zarr").to_str().unwrap()).unwrap();
+    let terrio::raster::RasterData::F64(v) = ds.array("cube").unwrap().read().unwrap().data().unwrap() else { panic!("not f64") };
+    assert_eq!(v, [1., 2., 3.]);
+    let point = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"n":1},"geometry":{"type":"Point","coordinates":[0.5,0.5]}}]}"#;
+    std::fs::write(d.join("points.geojson"), point).unwrap();
+    ok(&["sample", "points.geojson", "sampled.gpkg", "--raster", "image.tif"], d);
+    assert_eq!(fields("sampled.gpkg"), [float("image_b1", 1.)]);
+}
+
 #[test]
 fn zonal_raster_file_list() {
     let tmp = tempfile::tempdir().unwrap();

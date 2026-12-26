@@ -23,7 +23,47 @@ fn zones() -> Layer {
     zones
 }
 
-/// A 4 x 4 single-band raster of `scale * (1..=16)` over the zones.
+/// A complex band, held as its real and imaginary parts, is one band.
+#[test]
+fn a_complex_band_counts_once() {
+    let cfg = terrio::RasterConfig { cols: 2, rows: 1, bands: 2, cell_size: 1., data_type: terrio::DataType::F32, ..Default::default() };
+    let mut ds = terrio::RasterDataset::new(terrio::Raster::from_data(cfg, vec![1., 2., 3., 4.]).unwrap(), false);
+    ds.complex = true;
+    assert_eq!(ZonalRaster::from(LazyRaster::from(ds)).band_count(), Some(1));
+}
+
+/// A file rewritten on the same grid with another nodata, after its header was read, is refused:
+/// its missing pixels would be counted.
+#[test]
+fn kept_headers_refuse_a_raster_whose_nodata_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r.tif").to_str().unwrap().to_string();
+    let write = |values: Vec<f64>, nodata: f64| {
+        let cfg = terrio::RasterConfig { cols: 2, rows: 1, cell_size: 1., nodata, data_type: terrio::DataType::F64, ..Default::default() };
+        let mut ds = terrio::RasterDataset::new(terrio::Raster::from_data(cfg, values).unwrap(), true);
+        ds.raster.crs.epsg = Some(4326);
+        terrio::write_raster_dataset(&ds, &path, &Default::default()).unwrap();
+    };
+    let zones = {
+        let square = r#"{"type":"Polygon","coordinates":[[[0,0],[2,0],[2,1],[0,1],[0,0]]]}"#;
+        std::fs::write(dir.path().join("z.geojson"), square).unwrap();
+        terrio::open_vector(dir.path().join("z.geojson").to_str().unwrap(), &Default::default()).unwrap().layers.remove(0)
+    };
+    write(vec![1., -99.], -99.);
+    let raster = ZonalRaster::with_headers(vec![ZonalRaster::Path(path.clone())]).unwrap().remove(0);
+    let mut sources = [ZonalSource { raster, bands: vec![ZonalBand::new(1, "r")] }];
+    let options = ZonalOptions { stats: vec![Statistic::Mean], ..Default::default() };
+    // Kept headers serve several calls.
+    for _ in 0..2 {
+        let out = zonal_stats(&zones, &mut sources, &options).unwrap();
+        assert_eq!(out.features[0].attributes.last(), Some(&terrio::FieldValue::Float(1.)));
+    }
+    write(vec![1., -9999.], -9999.);
+    let error = zonal_stats(&zones, &mut sources, &options).unwrap_err().to_string();
+    assert!(error.contains("changed nodata"), "{error}");
+}
+
+/// A 4 x 4 two-band raster of `scale * (1..=32)` over the zones.
 fn raster(scale: f64) -> ZonalRaster {
     let cfg = RasterConfig { cols: 4, rows: 4, bands: 2, data_type: DataType::F64, ..Default::default() };
     let values: Vec<f64> = (1..=32).map(|v| scale * v as f64).collect();

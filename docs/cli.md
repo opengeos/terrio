@@ -3064,9 +3064,10 @@ terrio zonal-stats zones.gpkg ndvi.zarr --inputs s2.csv --stats mean,median
 
 `zonal-stats` (alias `zonal`) adds statistics independently for each polygon or multipolygon.
 Repeat `--raster` for multiple rasters (or give `--raster @FILE`, a list of paths one per line)
-and use `--band` for comma-separated bands from each. `--inputs FILE` reads a CSV table with a
+and use `--band` for comma-separated bands from each: every band by default, as `gdal raster
+zonal-stats` takes them. `--inputs FILE` reads a CSV table with a
 header: `path` (required), and optional `time`, `label` and `band` (a band number; by default
-each `--band`); quote fields that contain commas (RFC 4180 quoting; a row with more fields than
+each `--band`, or every band without `--band`); quote fields that contain commas (RFC 4180 quoting; a row with more fields than
 the header is an error). Table rows naming the same path (as written) share one source, which a
 `--raster` of that path also joins; a `--raster` given twice is two sources. A source is read
 again for each band group (see the memory notes below). Over MCP, `--inputs` tables and `@FILE`
@@ -3085,11 +3086,11 @@ closest ranks, as numpy's default, so `quantile_50` equals `median`. Standard de
 variance use the population definition. Fields are `FILE_STEM_bN_STATISTIC`,
 `PREFIX_bN_STATISTIC` when one `--prefix` is supplied per raster, or `TIME_LABEL_STATISTIC`
 for labelled `--inputs` rows (characters other than letters, digits and `_` become `_`:
-`2024_07_01_B04_mean`); a labelled row without `band` that takes several `--band` names each
+`2024_07_01_B04_mean`); a labelled row without `band` that takes several bands names each
 `TIME_LABEL_bN_STATISTIC`. Name collisions get `_2`, `_3`, etc. `count` and `variety` are
 integers; the other statistics use 64-bit floats. GeoPackage tables hold at most 2000 columns:
-a request that would exceed it fails before reading rasters; write FlatGeobuf or Parquet for
-more.
+a request that would exceed it fails before any pixel is read (without `--band`, the rasters'
+headers are, for their numbers of bands); write FlatGeobuf or Parquet for more.
 
 By default, a pixel contributes when its centre lies in the zone, following GDAL's rasterization
 boundary rules. `--all-touched` includes every touched pixel. Holes are excluded. Overlapping
@@ -4940,7 +4941,7 @@ for one command and its descendants. Required dataset arguments may be omitted;
 metadata requests open no datasets or output files. The Python package supports
 identical requests with `python -m terrio`.
 
-The payload has `schema_version: "0.1.62"`, `unstable: true`, the program/version,
+The payload has `schema_version: "0.1.63"`, `unstable: true`, the program/version,
 and a recursive `command` object. Each command records its canonical name/path,
 aliases, description, `writes_output` (`never`, `optional`, or `always`; explicit on
 leaf commands and derived bottom-up for parent commands—`never` when every leaf is

@@ -3432,11 +3432,14 @@ def zonal_stats(
 ) -> Layer:
     """Summarize bands for polygon zones; rasters are read lazily, by block.
 
+    ``bands`` are the bands of each raster, numbered from 1: every band by default, as ``gdal
+    raster zonal-stats`` takes them.
     ``rasters`` items are paths or ``Raster`` objects, or labelled dicts with keys
     ``raster`` (required), ``time``, ``label`` and ``band`` (or a pandas DataFrame with
     those columns; None and NaN are missing values). Labelled fields are named
     ``TIME_LABEL_STATISTIC``, or ``TIME_LABEL_bN_STATISTIC`` for a label over several
-    ``bands``; dicts naming the path or Raster of an earlier item or dict share its read.
+    bands (a dict without ``band`` takes ``bands``, or every band when ``bands`` is ``None``);
+    dicts naming the path or Raster of an earlier item or dict share its read.
     Statistics: count, min, max, mean, sum, stddev, variance, cv, median, quantile_P (P from 0
     to 100), mode (majority), minority, variety, valid_fraction (the share of the zone covered
     by valid pixels), frac_V (the share of the zone equal to the value V, such as frac_41), and

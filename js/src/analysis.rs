@@ -216,7 +216,7 @@ pub fn make_valid(src: &JsValue) -> Result<Dataset, JsError> {
 #[derive(Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 struct ZonalOptions {
-    bands: Vec<usize>,
+    bands: Option<Vec<usize>>,
     prefixes: Option<Vec<String>>,
     stats: Option<Vec<String>>,
     all_touched: bool,
@@ -228,7 +228,7 @@ struct ZonalOptions {
 impl Default for ZonalOptions {
     fn default() -> Self {
         Self {
-            bands: vec![1],
+            bands: None,
             prefixes: None,
             stats: None,
             all_touched: false,
@@ -240,13 +240,13 @@ impl Default for ZonalOptions {
     }
 }
 /// Statistics for each polygon and raster band. Rasters are read lazily, by block.
-/// Options: bands, prefixes, stats, allTouched, fractional, weights, weightBand, tSrs, decimalPlaces.
-/// Rasters may also be labelled objects `{raster, time, label, band}`, whose fields are named
+/// Options: bands (every band by default), prefixes, stats, allTouched, fractional, weights,
+/// weightBand, tSrs, decimalPlaces. Rasters may also be labelled objects `{raster, time, label, band}`, whose fields are named
 /// TIME_LABEL_STATISTIC.
 /// Default prefixes raster1, raster2, etc. produce PREFIX_bN_STATISTIC fields.
 #[wasm_bindgen(js_name=zonalStats)]
 pub fn zonal_stats(zones: &JsValue, rasters: &JsValue, options: JsValue) -> Result<Dataset, JsError> {
-    use terrio::ops::zonal::{Statistic, ZonalBand, ZonalSource, ZonalWeight};
+    use terrio::ops::zonal::{Statistic, ZonalBand, ZonalRaster, ZonalSource, ZonalWeight};
     if options.is_object() {
         let raw = js_sys::Reflect::get(&options, &JsValue::from_str("decimalPlaces")).map_err(|_| JsError::new("invalid decimalPlaces"))?;
         if raw.as_f64().is_some_and(|x| !x.is_finite()) {
@@ -300,13 +300,16 @@ pub fn zonal_stats(zones: &JsValue, rasters: &JsValue, options: JsValue) -> Resu
     // raster. Each plain item adds its own source, so a repeated plain item is read again, as in
     // Python: raster -> source index.
     let row_sources = js_sys::Map::new();
+    // The bands of an input that names none: `bands`, else every band of its raster.
+    let selected = |raster: &ZonalRaster| a.bands.clone().unwrap_or_else(|| (1..=raster.band_count().unwrap_or(1)).collect::<Vec<usize>>());
     for (item, prefix) in items.iter().zip(&prefixes) {
         if !is_row(item) {
-            let bands = a.bands.iter().map(|&band| ZonalBand::new(band, format!("{prefix}_b{band}"))).collect();
+            let raster: ZonalRaster = crate::ops::input_lazy_raster(item)?.into();
+            let bands = selected(&raster).into_iter().map(|band| ZonalBand::new(band, format!("{prefix}_b{band}"))).collect();
             if !row_sources.has(item) {
                 row_sources.set(item, &JsValue::from(sources.len() as u32));
             }
-            sources.push(ZonalSource { raster: crate::ops::input_lazy_raster(item)?.into(), bands });
+            sources.push(ZonalSource { raster, bands });
             continue;
         }
         let raster = get(item, "raster").ok_or_else(|| JsError::new("each input object needs a 'raster' (a Dataset or a file's bytes)"))?;
@@ -334,21 +337,27 @@ pub fn zonal_stats(zones: &JsValue, rasters: &JsValue, options: JsValue) -> Resu
                 .ok_or_else(|| JsError::new(&format!("'{key}' must be a string, a number or a Date")))
         };
         let (time, label) = (text("time")?, text("label")?);
-        let row_bands = match get(item, "band") {
-            Some(b) => {
-                vec![b.as_f64().filter(|b| b.fract() == 0.0 && *b >= 1.0).ok_or_else(|| JsError::new("band must be an integer from 1"))?
-                    as usize]
-            }
-            None => a.bands.clone(),
-        };
-        let bands = terrio::ops::zonal::labelled_bands(&row_bands, time.as_deref(), label.as_deref(), |band| format!("{prefix}_b{band}"));
-        match row_sources.get(&raster).as_f64() {
-            Some(i) => sources[i as usize].bands.extend(bands),
+        let band = get(item, "band")
+            .map(|b| {
+                b.as_f64()
+                    .filter(|b| b.fract() == 0.0 && *b >= 1.0)
+                    .map(|b| b as usize)
+                    .ok_or_else(|| JsError::new("band must be an integer from 1"))
+            })
+            .transpose()?;
+        let source = match row_sources.get(&raster).as_f64() {
+            Some(i) => i as usize,
             None => {
                 row_sources.set(&raster, &JsValue::from(sources.len() as u32));
-                sources.push(ZonalSource { raster: crate::ops::input_lazy_raster(&raster)?.into(), bands });
+                sources.push(ZonalSource { raster: crate::ops::input_lazy_raster(&raster)?.into(), bands: Vec::new() });
+                sources.len() - 1
             }
-        }
+        };
+        let source = &mut sources[source];
+        let row_bands = band.map_or_else(|| selected(&source.raster), |b| vec![b]);
+        source
+            .bands
+            .extend(terrio::ops::zonal::labelled_bands(&row_bands, time.as_deref(), label.as_deref(), |band| format!("{prefix}_b{band}")));
     }
     vector_op(zones, |layer| terrio::ops::zonal::zonal_stats(layer, &mut sources, &options))
 }

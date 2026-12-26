@@ -178,7 +178,7 @@ pub(crate) fn requested(args: &[OsString]) -> Option<Value> {
         return None;
     }
     Some(json!({
-        "schema_version": "0.1.62",
+        "schema_version": "0.1.63",
         "unstable": true,
         "program": "terrio",
         "version": env!("CARGO_PKG_VERSION"),

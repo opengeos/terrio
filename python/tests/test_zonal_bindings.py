@@ -292,6 +292,44 @@ def test_zonal_stats_opens_raster_paths_under_an_env_driver_allow_list(tmp_path,
             terrio.zonal_stats(zone, paths, stats=["sum"])
 
 
+@pytest.mark.parametrize("kind", ["memory", "lazy", "path"])
+def test_zonal_summarizes_every_band_by_default(tmp_path, kind):
+    """As GDAL does; each raster has its own number of bands, and `band` or `bands` selects some."""
+    zones, raster = inputs()
+    one = terrio.Raster.from_array(raster.read(1), raster.transform, crs="EPSG:4326", nodata=-99)
+    if kind != "memory":
+        paths = [str(tmp_path / "two.tif"), str(tmp_path / "one.tif")]
+        for r, path in zip((raster, one), paths, strict=True):
+            r.write(path)
+        raster, one = paths if kind == "path" else [terrio.open_raster(p, lazy=True) for p in paths]
+
+    def new(rasters, **options):
+        out = terrio.zonal_stats(zones, rasters, stats=["mean"], **options)
+        properties = out.to_geojson()["features"][0]["properties"]
+        return {name: properties[name] for name in list(out.fields)[1:]}
+
+    every = new([raster, one, raster])
+    assert list(every.items()) == [
+        ("raster1_b1_mean", 2.0),
+        ("raster1_b2_mean", 20.0),
+        ("raster2_b1_mean", 2.0),
+        ("raster3_b1_mean", 2.0),
+        ("raster3_b2_mean", 20.0),
+    ]
+    assert new([raster, one], bands=[1]) == {"raster1_b1_mean": 2.0, "raster2_b1_mean": 2.0}
+    rows = [
+        {"raster": raster, "label": "all"},
+        {"raster": raster, "label": "second", "band": 2},
+        {"raster": one, "label": "single"},
+    ]
+    assert list(new(rows).items()) == [
+        ("all_b1_mean", 2.0),
+        ("all_b2_mean", 20.0),
+        ("second_mean", 20.0),
+        ("single_mean", 2.0),
+    ]
+
+
 def test_zonal_labelled_inputs_dicts_and_dataframe(tmp_path):
     zones, raster = inputs()
     path = tmp_path / "B04.tif"
@@ -300,7 +338,7 @@ def test_zonal_labelled_inputs_dicts_and_dataframe(tmp_path):
         {"raster": str(path), "time": "2024-07-01", "label": "B04"},
         {"raster": raster, "time": "2024-07-11", "label": "B04", "band": 2},
     ]
-    out = terrio.zonal_stats(zones, rows, stats=["mean", "quantile_50", "variety"])
+    out = terrio.zonal_stats(zones, rows, bands=[1], stats=["mean", "quantile_50", "variety"])
     # Rows naming the same Raster object share its source, as rows of the same path do.
     shared = terrio.zonal_stats(zones, [raster, {"raster": raster, "label": "B04", "band": 2}])
     assert shared.to_geojson()["features"][0]["properties"]["B04_mean"] == 20.0
@@ -310,7 +348,7 @@ def test_zonal_labelled_inputs_dicts_and_dataframe(tmp_path):
         crs="EPSG:4326",
         nodata=-99,
     )
-    ordered = terrio.zonal_stats(zones, [str(path), distinct, str(path)], stats=["mean"])
+    ordered = terrio.zonal_stats(zones, [str(path), distinct, str(path)], bands=[1], stats=["mean"])
     names = ["raster1_b1_mean", "raster2_b1_mean", "raster3_b1_mean"]
     assert list(ordered.fields)[-3:] == names
     ordered_values = ordered.to_geojson()["features"][0]["properties"]
@@ -332,9 +370,8 @@ def test_zonal_labelled_inputs_dicts_and_dataframe(tmp_path):
             "label": ["B04", "B04"],
         }
     )
-    props = terrio.zonal_stats(zones, frame, stats=["mean"]).to_geojson()["features"][0][
-        "properties"
-    ]
+    out = terrio.zonal_stats(zones, frame, bands=[1], stats=["mean"])
+    props = out.to_geojson()["features"][0]["properties"]
     assert props["2024_07_01_B04_mean"] == props["2024_07_11_B04_mean"] == 2.0
 
 
@@ -362,7 +399,7 @@ def test_zonal_labelled_inputs_missing_values_and_several_bands(tmp_path):
         }
     )
     assert frame["band"].dtype == "float64"
-    got = props(frame)
+    got = props(frame, bands=[1])
     assert (got["2024_07_01_B04_mean"], got["B08_mean"]) == (20.0, 2.0)
     assert not any(key.startswith("nan") for key in got)
     # Timestamps name fields by their date; pandas' NA is missing.
@@ -373,11 +410,11 @@ def test_zonal_labelled_inputs_missing_values_and_several_bands(tmp_path):
             "label": pd.array(["B04", pd.NA], dtype="string"),
         }
     )
-    got = props(frame)
+    got = props(frame, bands=[1])
     assert (got["2024_07_01_B04_mean"], got["2024_07_11T06_30_00_b1_mean"]) == (2.0, 2.0)
     # UTC midnight is named by its date too, as in JavaScript.
     frame["time"] = frame["time"].dt.tz_localize("UTC")
-    got = props(frame)
+    got = props(frame, bands=[1])
     assert (got["2024_07_01_B04_mean"], got["2024_07_11T06_30_00Z_b1_mean"]) == (2.0, 2.0)
 
 

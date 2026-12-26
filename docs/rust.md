@@ -508,7 +508,8 @@ CLI does: lazily, or whole when the lazy reader refuses it or the path is a `GDA
 `ops::zonal::zonal_stats` accepts a polygon layer, `ZonalSource`s (a `ZonalRaster` and its
 `ZonalBand`s) and `ZonalOptions`. A `ZonalRaster` is an open `LazyRaster` or a path
 (`ZonalRaster::Path`) opened only while it is read, so thousands of files stay within the
-open-file limit. A path is opened and read under the options set for the calling thread
+open-file limit. `ZonalRaster::with_headers` reads the headers of paths, whose `band_count` then
+tells the bands to summarize; `zonal_stats` does not read them again. A path is opened and read under the options set for the calling thread
 (`config::push_scope`), a driver allow-list among them, on whatever thread reads it.
 `ZonalOptions` holds the statistics, pixel inclusion, and optional `dst_srs`
 and `decimal_places`. The result retains the
