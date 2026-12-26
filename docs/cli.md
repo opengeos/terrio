@@ -101,6 +101,7 @@ Every command, in alphabetical order. `terrio --help` prints this list, and
 | [`simplify-coverage`](#simplify-polygon-coverages) | Simplify shared polygon coverage boundaries |
 | [`singlepart`](#geometry-operations) | Split multipart geometries and collections |
 | [`sort`](#vector-geometry-commands) | Sort features spatially |
+| [`spatial-join`](#spatial-join) | Join the fields of another layer by location |
 | [`sql`](#sql) | Query vector layers with read-only SQL |
 | [`swap-xy`](#vector-geometry-commands) | Swap the X and Y coordinates of every geometry |
 | [`tile`](#separate-file-raster-tiles) | Generate separate XYZ/TMS raster tiles in a directory |
@@ -3777,6 +3778,44 @@ GeoTIFF, which GDAL keeps. As in GDAL, a clip smaller than the raster also leave
 band `STATISTICS_*` and, for a bounding box, `NITF_BLOCKA_*` items. A polygon clip is a warp, and
 leaves out what `terrio warp` does. A bounding box smaller than the raster keeps the band's unit,
 which GDAL loses. With `--add-alpha`, no band items, descriptions or units are kept, as in GDAL.
+
+## Spatial join
+
+`terrio spatial-join` gives each feature of a dataset the fields of the features of another
+(`RIGHT`) that it meets:
+
+```sh
+terrio spatial-join samples.parquet zones.gpkg labelled.parquet
+terrio spatial-join buildings.gpkg districts.gpkg labelled.gpkg --predicate within --how left
+```
+
+There is one output feature per pair, in the order of the input then of `RIGHT`, with the geometry
+of the input: a point in two overlapping zones is written twice. Identifiers are sequential from 1.
+A FlatGeobuf output with an index has them in the order of the index.
+
+- `--predicate` is what a feature of the input must be to one of `RIGHT`: `intersects` (default, they
+  have at least a point in common, so touching is enough), `within` or `contains`. As in GeoPandas
+  and PostGIS, a point on the edge of a polygon intersects it and is not within it.
+- `--how inner` (default) writes the features with a match, `--how left` all of them, with null for
+  the fields joined to those without a match.
+- `--layer` and `--right-layer` choose the layer of a dataset with several.
+
+The fields of `RIGHT` follow those of the input. One whose name is taken, whatever its case, gets
+the suffix `_right`. Null and empty geometries, and those with a coordinate that is not finite, have
+no match. The relations are planar, in XY, and those of an invalid polygon are not defined: repair it
+with `make-valid`. Both layers need the same CRS: reproject one with `convert --t-srs` otherwise.
+
+`RIGHT` is held in memory. The input is read a chunk at a time where `convert` does; from a
+GeoPackage or GeoParquet file, an inner join reads only the features near `RIGHT`. A GeoParquet output is
+written from the features: a `Float32` column becomes `Float64` and a fixed-size list a list, while
+the values of an embedding stay `Float32` (see [GeoParquet](formats.md#vectors)). With `--append`, a
+list is JSON text.
+
+In Python, `terrio.spatial_join(left, right, dst=None, *, predicate="intersects", how="inner",
+layer=None, right_layer=None)` returns a `Layer`, or writes the file `dst`, a new one, without
+holding `left` in memory where it can be read a chunk at a time. JavaScript has
+`spatialJoin(left, right, {predicate, how, layer, rightLayer})`, Rust
+`ops::spatial_join::spatial_join`.
 
 ## Vector clipping
 

@@ -12,6 +12,7 @@
 
 use super::processing::{VectorInput, VectorOutput};
 use terrio::formats::VectorDriver;
+use terrio::ops::vector_filter::VectorTranslateOptions;
 use terrio::ops::vector_geom::{
     self, CombineOptions, ConcaveHullOptions, Dimension, ExtraFields, GeometryOp, GeometryTypeSpec, SetGeomTypeOptions, SortMethod,
 };
@@ -25,35 +26,46 @@ pub(crate) fn run_op(input: &VectorInput, output: &VectorOutput, op: GeometryOp)
     // from the features. `--multi` and the like start from the input's type, which may be unknown.
     let declare = matches!(&op, GeometryOp::SetGeomType(o)
         if !o.feature_only && o.geometry_type.is_some_and(|t| o.layer_only || t.base.is_none()));
+    let translate = VectorTranslateOptions { geometry_op: Some(op.clone()), strict_geometry_op: true, ..Default::default() };
+    if stream(input, output, translate, declare)? {
+        return Ok(());
+    }
+    let layers = input.open()?.iter().map(|l| vector_geom::apply(l, &op)).collect::<Result<Vec<_>>>()?;
+    output.write_with_geometry_types(layers, declare)
+}
+
+/// Writes `output` from `input` as a stream; `false`, with nothing written, when the formats or
+/// `--append` need the layers whole. With `declare`, a GeoPackage declares the layer's geometry type.
+pub(crate) fn stream(input: &VectorInput, output: &VectorOutput, translate: VectorTranslateOptions, declare: bool) -> Result<bool> {
     let driver = output
         .format
         .as_deref()
         .map(|f| VectorDriver::from_name(f).ok_or_else(|| Error::InvalidArgument(format!("unknown vector format '{f}'"))))
         .transpose()?;
-    if !output.append {
-        let options = terrio::stream::ConvertOptions {
-            open: terrio::VectorOpenOptions { layers: input.layers.clone(), ..Default::default() },
-            translate: terrio::ops::vector_filter::VectorTranslateOptions {
-                layer_name: output.nln.clone(),
-                geometry_op: Some(op.clone()),
-                strict_geometry_op: true,
-                ..Default::default()
-            },
-            write: terrio::VectorWriteOptions {
-                driver,
-                preserve_declared_geometry_type: declare && output.driver()? == Some(VectorDriver::GPKG),
-                ..Default::default()
-            },
-            mode: output.mode(),
-            ..Default::default()
-        };
-        if terrio::stream::can_convert_stream(&input.input, &output.output, &options) {
-            // Not `quiet`, which would discard an output written to `/dev/stdout`.
-            return terrio::stream::convert(&input.input, &output.output, &options);
-        }
+    if output.append {
+        return Ok(false);
     }
-    let layers = input.open()?.iter().map(|l| vector_geom::apply(l, &op)).collect::<Result<Vec<_>>>()?;
-    output.write_with_geometry_types(layers, declare)
+    let options = terrio::stream::ConvertOptions {
+        open: terrio::VectorOpenOptions {
+            layers: input.layers.clone(),
+            spatial_filter: translate.read_filter(&input.input),
+            ..Default::default()
+        },
+        translate: VectorTranslateOptions { layer_name: output.nln.clone(), ..translate },
+        write: terrio::VectorWriteOptions {
+            driver,
+            preserve_declared_geometry_type: declare && output.driver()? == Some(VectorDriver::GPKG),
+            ..Default::default()
+        },
+        mode: output.mode(),
+        ..Default::default()
+    };
+    if !terrio::stream::can_convert_stream(&input.input, &output.output, &options) {
+        return Ok(false);
+    }
+    // Not `quiet`, which would discard an output written to `/dev/stdout`.
+    terrio::stream::convert(&input.input, &output.output, &options)?;
+    Ok(true)
 }
 
 #[derive(clap::Args)]

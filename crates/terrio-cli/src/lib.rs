@@ -205,6 +205,10 @@ enum Command {
     Overlay(cmd::processing::OverlayArgs),
     /// Polygon, line and point layer algebra (seven operations).
     LayerAlgebra(cmd::processing::LayerAlgebraArgs),
+    /// Join the fields of another layer by location.
+    ///
+    /// Writes a feature for each match, as GeoPandas' sjoin; the input is read a part at a time.
+    SpatialJoin(cmd::spatial_join::Args),
     /// Chain raster and vector operations.
     ///
     /// Runs without serialized intermediate files; loads and saves GDALG.
@@ -632,6 +636,7 @@ fn run_on_this_thread(args: Vec<OsString>, terrio: Option<Vec<OsString>>, on_thr
         Command::RasterClip(a) => cmd::raster_clip::run(a),
         Command::Overlay(a) => cmd::processing::overlay(a),
         Command::LayerAlgebra(a) => cmd::processing::layer_algebra(a),
+        Command::SpatialJoin(a) => cmd::spatial_join::run(a),
         Command::Pipeline(a) => cmd::pipeline::run(a),
         Command::Dissolve(a) => cmd::processing::dissolve(a),
         Command::IsValid(a) => cmd::processing::validity(a),

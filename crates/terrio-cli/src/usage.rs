@@ -71,7 +71,7 @@ pub(crate) fn requested(args: &[OsString]) -> Option<Value> {
         return None;
     }
     Some(json!({
-        "schema_version": "0.1.60",
+        "schema_version": "0.1.61",
         "unstable": true,
         "program": "terrio",
         "version": env!("CARGO_PKG_VERSION"),
@@ -154,6 +154,7 @@ fn value_type(arg: &Arg, path: &[String]) -> &'static str {
                 | "spectral"
         ) || (arg.get_id() == "inputs" && !path.get(1).is_some_and(|p| p == "calc"))
             || (path.get(1).is_some_and(|p| p == "layer-algebra") && arg.get_id() == "method")
+            || (path.get(1).is_some_and(|p| p == "spatial-join") && arg.get_id() == "right")
             || (path.get(1).is_some_and(|p| p == "attach-palette") && arg.get_id() == "palette")
             || (path.get(1).is_some_and(|p| p == "lineref") && matches!(arg.get_id().as_str(), "lines" | "points" | "parts"));
         return if location { "path" } else { "string" };

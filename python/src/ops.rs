@@ -668,6 +668,7 @@ fn convert(
         geometry_type: nlt.map(GeometryConversion::parse).transpose().py()?,
         explode_collections: explodecollections,
         clip: None,
+        join: None,
         geometry_op,
         strict_geometry_op: false,
         src_srs: srs(s_srs)?,

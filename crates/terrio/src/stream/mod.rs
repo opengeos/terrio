@@ -4335,9 +4335,7 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     let driver = output_driver(dst, options);
     let chunk = options.chunk_size.max(1);
     let mut readers = open_layers(src, &options.open, chunk)?;
-    if options.translate.layer_name.is_some() && readers.len() > 1 {
-        return Err(Error::InvalidArgument("a new layer name needs a single input layer: choose one".into()));
-    }
+    options.translate.check_layers(readers.len())?;
     // Whole-layer fallback so MultiCurve uniform single-part type inference matches
     // `ops::geometry::singleparts` and `vector_filter::translate_layer`.
     if options.translate.geometry_op == Some(crate::ops::vector_geom::GeometryOp::Singlepart)
@@ -4972,6 +4970,7 @@ fn convert_sorted_osm(data: &mut File, src: &str, dst: &str, options: &ConvertOp
         .enumerate()
         .filter_map(|(index, keep)| keep.then_some(index))
         .collect();
+    options.translate.check_layers(selected.len())?;
     let mut wanted = [false; 5];
     for &i in &selected {
         wanted[i] = true;

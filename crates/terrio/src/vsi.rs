@@ -2216,6 +2216,15 @@ pub fn file_output_exists(path: &str) -> Result<bool> {
     exists_at(path, false, true)
 }
 
+/// [`file_output_exists`] for a vector dataset in the format of `driver`, or else of its extension. A
+/// Shapefile exists when one of the files that writing it replaces does: `roads.shp` for `roads`.
+pub fn vector_output_exists(path: &str, driver: Option<crate::formats::VectorDriver>) -> Result<bool> {
+    use crate::formats::VectorDriver;
+    let shapefile = driver.or_else(|| VectorDriver::for_extension(path)) == Some(VectorDriver::Shapefile);
+    let parts = shapefile && crate::vfs::Location::parse(path).is_local();
+    Ok(parts && crate::drivers::vector::shapefile::any_component_exists(path) || file_output_exists(path)?)
+}
+
 /// `exact`: an object is only the exact key; otherwise a prefix with objects below it exists too.
 #[cfg_attr(not(remote), allow(unused_variables))]
 fn exists_at(path: &str, store: bool, exact: bool) -> Result<bool> {

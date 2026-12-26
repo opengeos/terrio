@@ -59,6 +59,7 @@ __all__ = [
     "clip_raster",
     "clip_vector",
     "layer_algebra",
+    "spatial_join",
     "rasterize",
     "raster_index",
     "raster_tiles",
@@ -3270,6 +3271,29 @@ def layer_algebra(
 ) -> Layer:
     """Attribute-preserving planar XY layer algebra, with matching input CRS."""
     ...
+
+@overload
+def spatial_join(
+    left: Any,
+    right: Any,
+    dst: None = None,
+    *,
+    predicate: Literal["intersects", "within", "contains"] = "intersects",
+    how: Literal["inner", "left"] = "inner",
+    layer: str | None = None,
+    right_layer: str | None = None,
+) -> Layer: ...
+@overload
+def spatial_join(
+    left: Any,
+    right: Any,
+    dst: str,
+    *,
+    predicate: Literal["intersects", "within", "contains"] = "intersects",
+    how: Literal["inner", "left"] = "inner",
+    layer: str | None = None,
+    right_layer: str | None = None,
+) -> None: ...
 @final
 class PipelineResult:
     @property

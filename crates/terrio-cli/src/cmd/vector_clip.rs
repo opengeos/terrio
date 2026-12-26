@@ -45,12 +45,7 @@ pub struct Args {
 }
 
 pub fn run(a: Args) -> Result<()> {
-    if !a.output.append
-        && !a.output.overwrite
-        && (std::fs::symlink_metadata(&a.output.output).is_ok() || terrio::vsi::stat(&a.output.output)?.is_some())
-    {
-        return Err(Error::InvalidArgument("output exists; use --append or --overwrite explicitly".into()));
-    }
+    a.output.check_new()?;
     let region = if let Some(bbox) = a.bbox {
         ClipRegion::bbox(
             bbox.try_into().map_err(|_| Error::InvalidArgument("bbox needs four coordinates".into()))?,

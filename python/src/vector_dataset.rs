@@ -50,7 +50,7 @@ fn source(py: Python<'_>, src: &Bound<'_, PyAny>, layers: Option<Vec<String>>) -
     Ok((input_layers(py, src, layers)?, d))
 }
 
-fn require_new_output(py: Python<'_>, dst: Option<&str>) -> PyResult<()> {
+pub(crate) fn require_new_output(py: Python<'_>, dst: Option<&str>) -> PyResult<()> {
     // An object is looked for in its store, also when the credentials cannot read it; without the GIL, as a read is.
     if let Some(path) = dst
         && py.detach_result(|| terrio::vsi::file_output_exists(path)).py()?

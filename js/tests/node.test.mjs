@@ -5278,6 +5278,23 @@ test("layerAlgebra selects one layer from each source", () => {
   assert.throws(()=>terrio.layerAlgebra(a,b,"clip",{methodLayer:"missing"}),/not found/);
 });
 
+test("spatialJoin joins the fields of the features met", () => {
+  const point=x=>({type:"Point",coordinates:[x,0]}),square=(x0,x1)=>({type:"Polygon",coordinates:[[[x0,-1],[x1,-1],[x1,1],[x0,1],[x0,-1]]]});
+  const data=rows=>({type:"FeatureCollection",features:rows.map(([properties,geometry])=>({type:"Feature",properties,geometry}))});
+  const points=data([0,1,2,3].map(n=>[{n,name:`p${n}`},point(n)])),zones=data([[{name:"a"},square(0.5,3)],[{name:"b"},square(1.5,2.5)]]);
+  const pairs=(left,right,options)=>terrio.spatialJoin(left,right,options).toGeoJSON().features.map(f=>[f.properties.n,f.properties.name_right]);
+  assert.deepEqual(pairs(points,zones),[[1,"a"],[2,"a"],[2,"b"],[3,"a"]]);
+  assert.deepEqual(pairs(points,zones,{predicate:"within"}),[[1,"a"],[2,"a"],[2,"b"]]);
+  assert.deepEqual(pairs(points,zones,{how:"left"}),[[0,null],[1,"a"],[2,"a"],[2,"b"],[3,"a"]]);
+  assert.equal(terrio.spatialJoin(zones,points,{predicate:"contains"}).toGeoJSON().features.length,3);
+  const both=terrio.concat([terrio.fromGeoJSON(points,"points"),terrio.fromGeoJSON(zones,"zones")],{mode:"stack"}),[layer,rightLayer]=both.layerNames();
+  assert.equal(terrio.spatialJoin(both,both,{layer,rightLayer}).toGeoJSON().features.length,4);
+  assert.throws(()=>terrio.spatialJoin(points,both),/one layer/);
+  assert.throws(()=>terrio.spatialJoin(points,zones,{predicate:"near"}),/intersects, within or contains/);
+  assert.throws(()=>terrio.spatialJoin(points,zones,{how:"right"}),/inner or left/);
+  assert.throws(()=>terrio.spatialJoin(points,zones,{unknown:true}),/unknown field/);
+});
+
 test("pipeline composes vector aliases and exports deferred files", () => {
   const input = terrio.fromGeoJSON({type:"FeatureCollection",features:[0,3].map(score=>({type:"Feature",properties:{score,name:`point-${score}`},geometry:{type:"Point",coordinates:[score,1]}}))});
   const before = input.toGeoJSON();

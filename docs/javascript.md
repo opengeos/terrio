@@ -363,7 +363,7 @@ and is given one (`crypto.getRandomValues`).
 `interpolateNa(src, options)`, `contour(src, options)`, `footprint(src, options)`, `buffer(src, distance, options)`,
 `dissolve(src, options)` and `singlepart(src)` follow the matching [commands](cli.md), with
 camelCase options. So do `zonalStats`, `makeValid`, `checkGeometry`, `clipVector`, `layerAlgebra`,
-`checkCoverage`, `simplifyCoverage`, `cleanCoverage`, `blend`, `identify`, `checkDataset`,
+`spatialJoin`, `checkCoverage`, `simplifyCoverage`, `cleanCoverage`, `blend`, `identify`, `checkDataset`,
 `pipeline`, `retile`, `planRetile`, `rasterIndex`, `vectorIndex`, `rpftocCreate` and `vsiStat`.
 `takeWarnings` returns the warnings collected so far. `dem` refuses a non-default value for an option that the product does not use, such as `percent: true` with `aspect`.
 
