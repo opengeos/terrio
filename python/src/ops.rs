@@ -1943,13 +1943,14 @@ fn warp(
     if let Some(value) = periodic_longitude {
         o.periodic_longitude = value;
     }
-    let mut warp_options = std::collections::HashSet::new();
+    let mut normalized_wo = std::collections::BTreeMap::new();
     for (k, v) in wo.unwrap_or_default() {
         let key = k.to_ascii_uppercase();
-        // The map has no order: of two spellings of a key, either could win.
-        if !warp_options.insert(key.clone()) {
-            return Err(invalid(format!("the warp option {key} is given more than once")));
+        if normalized_wo.insert(key.clone(), (k, v)).is_some() {
+            return Err(invalid(format!("duplicate warp option '{key}'")));
         }
+    }
+    for (key, (k, v)) in normalized_wo {
         match key.as_str() {
             "SOURCE_EXTRA" => o.source_extra = Some(v.trim().parse().map_err(|_| invalid("SOURCE_EXTRA must be an integer"))?),
             "SAMPLE_STEPS" if v.trim().eq_ignore_ascii_case("ALL") => o.sample_steps_all = true,

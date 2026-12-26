@@ -3041,4 +3041,13 @@ nv 10 20 30 0
         assert_eq!(cr_lazy.band_nodata(1), cr_whole.band_nodata(1));
         assert_eq!(cr_lazy.band_metadata, cr_whole.band_metadata);
     }
+
+    #[test]
+    fn check_options_apply_accepts_slope_percent_aliases() {
+        for name in ["percent", "slope_percent", "slopePercent"] {
+            assert!(check_options_apply(Some(DemProduct::Slope), &[(name, true)]).is_ok());
+            let err = check_options_apply(Some(DemProduct::Aspect), &[(name, true)]).unwrap_err();
+            assert!(err.to_string().contains(&format!("{name} applies to slope only")), "{err}");
+        }
+    }
 }
