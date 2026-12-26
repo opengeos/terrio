@@ -134,6 +134,8 @@ impl SpatialJoin {
     pub(crate) fn extend_schema(&self, layer: &mut Layer) {
         for field in &self.0.fields {
             let mut field = field.clone();
+            // Null in the features without a match.
+            field.nullable |= !self.is_inner();
             if layer.schema.fields().iter().any(|f| f.name.eq_ignore_ascii_case(&field.name)) {
                 field.name = super::geometry::unique_field(layer, &format!("{}_right", field.name));
             }
@@ -435,6 +437,8 @@ mod tests {
             // Only an inner join needs no more than the features near the other layer.
             let near = (how == JoinType::Inner).then_some((0.0, 0.0, 9.0, 9.0));
             assert_eq!((options.read_filter("in.gpkg"), options.read_filter("in.fgb")), (near, None));
+            // A limit counts the features read, those without a match too.
+            assert_eq!(VectorTranslateOptions { limit: Some(1), ..options.clone() }.read_filter("in.gpkg"), None);
             let mut translator = Translator::new(&left, &options).unwrap();
             let mut fids = Vec::new();
             for f in &left.features {
@@ -464,10 +468,13 @@ mod tests {
         for features in [vec![], vec![nowhere.clone()]] {
             let mut none = right.clone();
             none.features = features;
+            none.schema = Default::default();
+            right.schema.fields().iter().for_each(|f| none.schema.add_field(f.clone().not_null()));
             for (how, count) in [(JoinType::Inner, 0), (JoinType::Left, 1)] {
                 let joined = spatial_join(&left, &none, Default::default(), how).unwrap();
                 assert_eq!((joined.features.len(), joined.schema.len()), (count, 6));
                 assert!(joined.features.iter().all(|f| f.attributes[3..].iter().all(|v| *v == FieldValue::Null)));
+                assert!(joined.schema.fields()[3..].iter().all(|f| f.nullable == (how == JoinType::Left)));
             }
         }
         let mut lost = left.clone();

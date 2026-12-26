@@ -4970,6 +4970,7 @@ fn convert_sorted_osm(data: &mut File, src: &str, dst: &str, options: &ConvertOp
         .enumerate()
         .filter_map(|(index, keep)| keep.then_some(index))
         .collect();
+    options.translate.check_layers(selected.len())?;
     let mut wanted = [false; 5];
     for &i in &selected {
         wanted[i] = true;

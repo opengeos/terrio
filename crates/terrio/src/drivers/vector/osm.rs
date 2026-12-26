@@ -2206,6 +2206,30 @@ mod tests {
         assert!(!is_sorted_pbf(&mut std::io::Cursor::new(b"<?xml version='1.0'?><osm/>".as_slice())));
     }
 
+    /// A join takes one layer of a sorted file, as of any other dataset.
+    #[test]
+    #[cfg(all(feature = "vector-ops", feature = "sqlite", not(target_family = "wasm")))]
+    fn a_sorted_file_is_joined_one_layer_at_a_time() {
+        use crate::ops::spatial_join::SpatialJoin;
+        let (n, w, r) = objects_of_every_layer();
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        std::fs::write(path("map.osm.pbf"), pbf(&[vec![n], vec![w], vec![r]])).unwrap();
+        let points = crate::VectorOpenOptions { layers: vec!["points".into()], ..Default::default() };
+        let right = crate::open_vector(&path("map.osm.pbf"), &points).unwrap().layers.remove(0);
+        let translate = crate::ops::vector_filter::VectorTranslateOptions {
+            join: Some(SpatialJoin::new(&right, Default::default(), Default::default())),
+            ..Default::default()
+        };
+        let mut options = crate::stream::ConvertOptions { translate, ..Default::default() };
+        let convert = |options: &_| crate::stream::convert(&path("map.osm.pbf"), &path("out.gpkg"), options);
+        assert!(convert(&options).unwrap_err().to_string().contains("one input layer"));
+        assert!(!dir.path().join("out.gpkg").exists());
+        options.open = points;
+        convert(&options).unwrap();
+        assert_eq!(crate::open_vector(&path("out.gpkg"), &Default::default()).unwrap().layers[0].len(), 1);
+    }
+
     #[test]
     #[cfg(not(target_family = "wasm"))]
     fn sorted_conversion_rejects_a_missing_name_beside_a_valid_one() {

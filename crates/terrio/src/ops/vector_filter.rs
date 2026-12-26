@@ -199,7 +199,8 @@ impl VectorTranslateOptions {
     /// WFS requests): when it is in
     /// the layer's CRS (no `-spat_srs` or `-s_srs`) and applies to the layers as read (no
     /// `-sql`). [`translate`] still filters the features by their geometries. For a join that leaves
-    /// out the features without a match, the box of the features joined.
+    /// out the features without a match, the box of the features joined (not with a limit, which counts
+    /// the features without a match).
     pub fn read_filter(&self, input: &str) -> Option<(f64, f64, f64, f64)> {
         use crate::formats::VectorDriver;
         // A shapefile at a URL is read by range requests, with its `.qix` (see
@@ -215,7 +216,7 @@ impl VectorTranslateOptions {
             || crate::drivers::vector::wfs::is_service(input);
         let plain = self.spatial_filter_srs.is_none() && self.src_srs.is_none() && self.sql.is_none();
         #[cfg(feature = "vector-ops")]
-        let near = self.join.as_ref().filter(|j| boxes && j.is_inner()).and_then(|j| j.bounds());
+        let near = self.join.as_ref().filter(|j| boxes && self.limit.is_none() && j.is_inner()).and_then(|j| j.bounds());
         #[cfg(not(feature = "vector-ops"))]
         let near = None;
         self.spatial_filter.or(near).filter(|_| indexed && plain)

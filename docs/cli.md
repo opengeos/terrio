@@ -3786,6 +3786,7 @@ terrio spatial-join buildings.gpkg districts.gpkg labelled.gpkg --predicate with
 
 There is one output feature per pair, in the order of the input then of `RIGHT`, with the geometry
 of the input: a point in two overlapping zones is written twice. Identifiers are sequential from 1.
+A FlatGeobuf output with an index has them in the order of the index.
 
 - `--predicate` is what a feature of the input must be to one of `RIGHT`: `intersects` (default, they
   have at least a point in common, so touching is enough), `within` or `contains`. As in GeoPandas
@@ -3801,8 +3802,9 @@ with `make-valid`. Both layers need the same CRS: reproject one with `convert --
 
 `RIGHT` is held in memory. The input is read a chunk at a time where `convert` does; from a local
 GeoPackage or GeoParquet file, an inner join reads only the features near `RIGHT`. A GeoParquet output is
-written from the features, so an embedding of `Float32` becomes a list of `Float64` (see
-[GeoParquet](formats.md#vectors)).
+written from the features: a `Float32` column becomes `Float64` and a fixed-size list a list, while
+the values of an embedding stay `Float32` (see [GeoParquet](formats.md#vectors)). With `--append`, a
+list is JSON text.
 
 In Python, `terrio.spatial_join(left, right, dst=None, *, predicate="intersects", how="inner",
 layer=None, right_layer=None)` returns a `Layer`, or writes the file `dst`, a new one, without

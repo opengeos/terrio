@@ -246,7 +246,9 @@ def vectors(tmp: Path, raster: terrio.Raster) -> None:
     _ = algebra.to_geojson()
     joined: terrio.Layer = terrio.spatial_join(layer, layer, predicate="within", how="left")
     _ = joined.to_geojson()
-    terrio.spatial_join("points.parquet", "zones.gpkg", "joined.parquet")
+    parcels = str(tmp / "parcels.parquet")
+    layer.write(parcels)
+    terrio.spatial_join(parcels, layer, str(tmp / "joined.parquet"))
 
     contours: terrio.Layer = terrio.contour(raster, interval=10, with_z=True)
     bands: terrio.Layer = terrio.contour(
