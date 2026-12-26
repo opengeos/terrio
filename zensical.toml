@@ -15,6 +15,7 @@ nav = [
     { "Why terrio?" = "why-terrio.md" },
     { "Installation" = "installation.md" },
     { "Getting Started" = "getting-started.md" },
+    { "Video Tutorials" = "https://tutorials.terrio.dev" },
     { "Playground" = "playground.md" },
     { "Web App" = "web-app.md" },
     { "Notebooks" = "notebooks.md" },
