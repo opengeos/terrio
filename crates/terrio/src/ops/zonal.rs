@@ -733,6 +733,12 @@ pub fn zonal_stats_with(
                 if !index::GridKey::of(&opened).same(&grids[grid].0) {
                     return Err(Error::InvalidArgument(format!("{path} changed grid while zonal statistics were computed")));
                 }
+                // So is one whose nodata differs from its header's: its missing pixels would count.
+                let header = opened.header();
+                let same = |b: &ZonalBand, planned: &Option<f64>| header.band_nodata(b.band).map(f64::to_bits) == planned.map(f64::to_bits);
+                if !source.bands.iter().zip(&nodata[s]).all(|(b, planned)| same(b, planned)) {
+                    return Err(Error::InvalidArgument(format!("{path} changed nodata since its header was read for zonal statistics")));
+                }
                 &mut opened
             }
         };

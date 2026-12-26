@@ -15,7 +15,7 @@ from pathlib import Path
 
 from compare_processing_with_gdal import compare_sample
 from compare_raster_analysis_with_gdal import ZONAL_STATS, compare_zonal, run, traditional
-from osgeo import ogr, osr
+from osgeo import gdal, ogr, osr
 from shapely import from_wkb, hausdorff_distance
 
 
@@ -93,6 +93,11 @@ def main():
             rasters,
             work,
         )
+        # Without --band, every band, as gdal raster zonal-stats takes them.
+        landsat = data / "landsat.tif"
+        count = gdal.Open(str(landsat)).RasterCount
+        assert count > 1
+        compare_zonal(terrio, source, [landsat], work, "every-band", bands=tuple(range(1, count + 1)), default=True)
         rasters = [data / "dem.tif", data / "landsat.tif", data / "nlcd_knoxville.tif"]
         compare_sample(terrio, rasters, work)
         check_output(

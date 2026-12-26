@@ -4332,7 +4332,7 @@ def suite_analysis_output(ctx):
         "analysis-output", "Zonal and point-sampling output", "GDAL, NumPy and OGR",
         "Real Tennessee zones, DEM, Landsat and NLCD rasters. Baseline values are checked "
         "against GDAL/NumPy; output-only reprojection agrees within 1e-5 m in EPSG:3857. "
-        "Rounded statistics/samples, nulls, counts and source attributes must agree exactly.",
+        "Without --band, every Landsat band is summarized. Rounded statistics/samples, nulls, counts and source attributes must agree exactly.",
     )
     if missing_modules("osgeo", "numpy", "shapely"):
         suite.skipped = "needs osgeo, numpy and shapely"
@@ -4345,7 +4345,7 @@ def suite_analysis_output(ctx):
         if line.startswith("PASS "):
             name, _, detail = line[5:].partition(": ")
             suite.cases.append(Case("analysis-output", name, TOLERANCE, detail))
-    if code != 0 or len(suite.cases) != 6:
+    if code != 0 or len(suite.cases) != 7:
         suite.error = tail(err or out)
     return suite
 

@@ -3089,8 +3089,8 @@ for labelled `--inputs` rows (characters other than letters, digits and `_` beco
 `2024_07_01_B04_mean`); a labelled row without `band` that takes several bands names each
 `TIME_LABEL_bN_STATISTIC`. Name collisions get `_2`, `_3`, etc. `count` and `variety` are
 integers; the other statistics use 64-bit floats. GeoPackage tables hold at most 2000 columns:
-a request that would exceed it fails before reading rasters; write FlatGeobuf or Parquet for
-more.
+a request that would exceed it fails before any pixel is read (without `--band`, the rasters'
+headers are, for their numbers of bands); write FlatGeobuf or Parquet for more.
 
 By default, a pixel contributes when its centre lies in the zone, following GDAL's rasterization
 boundary rules. `--all-touched` includes every touched pixel. Holes are excluded. Overlapping
