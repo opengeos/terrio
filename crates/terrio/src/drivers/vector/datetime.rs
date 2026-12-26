@@ -30,6 +30,31 @@ pub(crate) fn format_datetime(ms: i64, utc: bool) -> String {
     out
 }
 
+/// `HH:MM:SS` from a time of day in units of which a second has `per_second`, with its fraction if any.
+#[cfg(feature = "parquet")]
+pub(crate) fn format_time(time: i64, per_second: u64) -> String {
+    let (s, frac) = (time.unsigned_abs() / per_second, fraction(time, per_second));
+    format!("{:02}:{:02}:{:02}{frac}", s / 3600, s / 60 % 60, s % 60)
+}
+
+/// An ISO 8601 duration in seconds (`PT90S`, `-PT1.500S`) from units of which a second has `per_second`.
+#[cfg(feature = "parquet")]
+pub(crate) fn format_duration(duration: i64, per_second: u64) -> String {
+    let sign = if duration < 0 { "-" } else { "" };
+    format!("{sign}PT{}{}S", duration.unsigned_abs() / per_second, fraction(duration, per_second))
+}
+
+/// The part of a second in `n`, in 3, 6 or 9 decimals, the fewest that hold it; nothing for a whole second.
+#[cfg(feature = "parquet")]
+fn fraction(n: i64, per_second: u64) -> String {
+    match n.unsigned_abs() % per_second * (1_000_000_000 / per_second) {
+        0 => String::new(),
+        ns if ns % 1_000_000 == 0 => format!(".{:03}", ns / 1_000_000),
+        ns if ns % 1000 == 0 => format!(".{:06}", ns / 1000),
+        ns => format!(".{ns:09}"),
+    }
+}
+
 /// Days since 1970-01-01 of a `YYYY-MM-DD` date.
 pub(crate) fn parse_date(s: &str) -> Option<i32> {
     let b = s.as_bytes();

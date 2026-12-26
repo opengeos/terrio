@@ -20,7 +20,7 @@
 //! (GDAL 3.13.3's `GEOARROW`) instead of WKB, with the same covering column and `geo` metadata;
 //! `GEOARROW_INTERLEAVED` keeps the coordinates of a vertex together in a fixed-size list.
 
-use super::datetime::{format_date, format_datetime, parse_date, parse_datetime};
+use super::datetime::{format_date, format_datetime, format_duration, format_time, parse_date, parse_datetime};
 use super::geoparquet_arrow::{DecodeGroup, GroupWindows, Prefetcher, SelectRows};
 use super::geoparquet_column_order::ColumnOrderWriter;
 use super::geoparquet_stored::StoredColumns;
@@ -38,9 +38,10 @@ use arrow_array::builder::{
 };
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
-    Date32Type, Date64Type, Decimal128Type, Decimal256Type, Float16Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
-    Int64Type, TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type,
-    UInt32Type, UInt64Type,
+    Date32Type, Date64Type, Decimal128Type, Decimal256Type, DurationMicrosecondType, DurationMillisecondType, DurationNanosecondType,
+    DurationSecondType, Float16Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, Time32MillisecondType,
+    Time32SecondType, Time64MicrosecondType, Time64NanosecondType, TimestampMicrosecondType, TimestampMillisecondType,
+    TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use arrow_array::{
     Array, ArrayRef, BooleanArray, Date32Array, Float64Array, Int32Array, Int64Array, RecordBatch, StructArray, TimestampMillisecondArray,
@@ -1524,7 +1525,7 @@ pub(crate) fn value(a: &dyn Array, row: usize, t: FieldType) -> FieldValue {
     }
 }
 
-/// A value as JSON: numbers, strings (dates and times in ISO 8601), lists, structs and maps.
+/// A value as JSON: numbers, strings (dates, times and durations in ISO 8601), lists, structs and maps.
 fn json_value(a: &dyn Array, row: usize) -> Value {
     use DataType as D;
     if a.is_null(row) {
@@ -1561,6 +1562,24 @@ fn json_value(a: &dyn Array, row: usize) -> Value {
                 TimeUnit::Nanosecond => a.as_primitive::<TimestampNanosecondType>().value(row).div_euclid(1_000_000),
             };
             json!(format_datetime(ms, tz.is_some()))
+        }
+        D::Time32(unit) | D::Time64(unit) => {
+            let (time, per_second) = match unit {
+                TimeUnit::Second => (a.as_primitive::<Time32SecondType>().value(row).into(), 1),
+                TimeUnit::Millisecond => (a.as_primitive::<Time32MillisecondType>().value(row).into(), 1000),
+                TimeUnit::Microsecond => (a.as_primitive::<Time64MicrosecondType>().value(row), 1_000_000),
+                TimeUnit::Nanosecond => (a.as_primitive::<Time64NanosecondType>().value(row), 1_000_000_000),
+            };
+            json!(format_time(time, per_second))
+        }
+        D::Duration(unit) => {
+            let (duration, per_second) = match unit {
+                TimeUnit::Second => (a.as_primitive::<DurationSecondType>().value(row), 1),
+                TimeUnit::Millisecond => (a.as_primitive::<DurationMillisecondType>().value(row), 1000),
+                TimeUnit::Microsecond => (a.as_primitive::<DurationMicrosecondType>().value(row), 1_000_000),
+                TimeUnit::Nanosecond => (a.as_primitive::<DurationNanosecondType>().value(row), 1_000_000_000),
+            };
+            json!(format_duration(duration, per_second))
         }
         D::Binary | D::LargeBinary | D::BinaryView | D::FixedSizeBinary(_) => {
             let FieldValue::Blob(b) = value(a, row, FieldType::Blob) else { return Value::Null };
@@ -2724,6 +2743,81 @@ mod tests {
         check::<UInt16Type>(300);
         check::<UInt32Type>(300);
         check::<UInt64Type>(300);
+    }
+
+    /// Times of day and durations of each unit are read as ISO 8601 text, on their own and in a
+    /// dictionary, a list or a struct, as they are and by a WHERE clause.
+    #[test]
+    fn times_and_durations_are_read_as_text() {
+        use arrow_array::{DictionaryArray, ListArray, PrimitiveArray};
+        use arrow_array::{DurationMicrosecondArray, DurationMillisecondArray, DurationNanosecondArray, DurationSecondArray};
+        use arrow_array::{Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray};
+        use std::collections::HashMap;
+        let day = 86_400;
+        let columns: Vec<(&str, ArrayRef, [&str; 2])> = vec![
+            ("t_s", Arc::new(Time32SecondArray::from(vec![Some(0), None, Some(day - 1)])), ["00:00:00", "23:59:59"]),
+            ("t_ms", Arc::new(Time32MillisecondArray::from(vec![Some(37_230_500), None, Some(7)])), ["10:20:30.500", "00:00:00.007"]),
+            ("t_us", Arc::new(Time64MicrosecondArray::from(vec![Some(37_230_000_000), None, Some(1)])), ["10:20:30", "00:00:00.000001"]),
+            (
+                "t_ns",
+                Arc::new(Time64NanosecondArray::from(vec![Some(1_500_000_000), None, Some(1)])),
+                ["00:00:01.500", "00:00:00.000000001"],
+            ),
+            ("d_s", Arc::new(DurationSecondArray::from(vec![Some(90), None, Some(-90)])), ["PT90S", "-PT90S"]),
+            ("d_ms", Arc::new(DurationMillisecondArray::from(vec![Some(0), None, Some(-1_500)])), ["PT0S", "-PT1.500S"]),
+            (
+                "d_us",
+                Arc::new(DurationMicrosecondArray::from(vec![Some(5), None, Some(i64::MIN)])),
+                ["PT0.000005S", "-PT9223372036854.775808S"],
+            ),
+            (
+                "d_ns",
+                Arc::new(DurationNanosecondArray::from(vec![Some(1), None, Some(day as i64 * 1_000_000_000)])),
+                ["PT0.000000001S", "PT86400S"],
+            ),
+        ];
+        let text = |s: &str| FieldValue::Text(s.into());
+        let mut fields = vec![Field::new("geometry", DataType::Binary, true)];
+        let points = (0..3).map(|i| Geometry::point(i as f64, 0.0).to_wkb());
+        let mut arrays: Vec<ArrayRef> = vec![Arc::new(arrow_array::BinaryArray::from_iter_values(points))];
+        for (name, array, _) in &columns {
+            let keys = PrimitiveArray::<Int32Type>::from(vec![2, 1, 0]);
+            let dictionary = DictionaryArray::new(keys, array.clone());
+            assert_eq!(field_type(dictionary.data_type()), FieldType::Text, "{name}");
+            let item = Arc::new(Field::new("item", array.data_type().clone(), true));
+            let list = ListArray::new(item, arrow_buffer::OffsetBuffer::from_lengths([1, 1, 1]), array.clone(), None);
+            let member = StructArray::from(vec![(Arc::new(Field::new("m", array.data_type().clone(), true)), array.clone())]);
+            let nested: [(&str, ArrayRef); 4] =
+                [("", array.clone()), ("_dictionary", Arc::new(dictionary)), ("_list", Arc::new(list)), ("_struct", Arc::new(member))];
+            for (suffix, array) in nested {
+                fields.push(Field::new(format!("{name}{suffix}"), array.data_type().clone(), true));
+                arrays.push(array);
+            }
+        }
+        let geo = r#"{"version":"1.1.0","primary_column":"geometry","columns":{"geometry":{"encoding":"WKB","geometry_types":[]}}}"#;
+        let schema = Arc::new(Schema::new(fields).with_metadata(HashMap::from([("geo".to_string(), geo.to_string())])));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("times.parquet").to_str().unwrap().to_string();
+        let mut writer = ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), schema.clone(), None).unwrap();
+        writer.write(&RecordBatch::try_new(schema, arrays).unwrap()).unwrap();
+        writer.close().unwrap();
+        let layer = read_filtered(&path, None).unwrap();
+        for (name, _, [first, last]) in columns {
+            let of = |field: String| {
+                let i = layer.schema.field_index(&field).unwrap_or_else(|| panic!("{field}"));
+                layer.features.iter().map(|f| f.attributes[i].clone()).collect::<Vec<_>>()
+            };
+            assert_eq!(of(name.into()), [text(first), FieldValue::Null, text(last)], "{name}");
+            assert_eq!(of(format!("{name}_dictionary")), [text(last), FieldValue::Null, text(first)], "{name}");
+            assert_eq!(of(format!("{name}_struct.m")), [text(first), FieldValue::Null, text(last)], "{name}");
+            let lists = [format!("[\"{first}\"]"), "[null]".into(), format!("[\"{last}\"]")];
+            assert_eq!(of(format!("{name}_list")), lists.map(|l| text(&l)), "{name}");
+            let mut options = crate::stream::ConvertOptions::default();
+            options.translate.where_clause = Some(format!("{name} = '{last}'"));
+            let out = dir.path().join(format!("{name}.csv")).to_str().unwrap().to_string();
+            crate::stream::convert(&path, &out, &options).unwrap();
+            assert_eq!(std::fs::read_to_string(&out).unwrap().lines().count(), 2, "{name}");
+        }
     }
 
     /// Each row of a GeoArrow point column decodes to its own point, from that row alone: decoding
