@@ -615,7 +615,8 @@ pub(crate) fn netcdf_groups_to_bytes(rasters: &[(&str, &RasterDataset)], options
         chunking: co("CHUNKING"),
         group: None,
     };
-    let entries: Vec<(&str, &Raster, Option<f64>)> = rasters.iter().map(|(g, ds)| (*g, &ds.raster, ds.nodata())).collect();
+    let entries: Vec<(&str, &Raster, Option<f64>, Option<i128>)> =
+        rasters.iter().map(|(g, ds)| (*g, &ds.raster, ds.nodata(), ds.integer_nodata())).collect();
     netcdf_write::groups_to_bytes(&entries, &o)
 }
 
@@ -639,15 +640,18 @@ fn netcdf_rasters_of(path: &str) -> Result<Vec<(String, RasterDataset)>> {
     Ok(out)
 }
 
-/// Writes a raster with one of terrio's own drivers, declaring `nodata`, with the format's
-/// compression and creation options when it has a choice. `None` when none of them handles the format.
+/// Writes a raster with one of terrio's own drivers, declaring `nodata` (and optional exact
+/// 64-bit integer nodata when `r` holds 64-bit integers), with the format's compression and
+/// creation options when it has a choice. `None` when none of them handles the format.
 pub(crate) fn write(
     r: &Raster,
     nodata: Option<f64>,
+    integer_nodata: Option<i128>,
     path: &str,
     driver: RasterDriver,
     options: &crate::RasterWriteOptions,
 ) -> Option<Result<()>> {
+    let _ = integer_nodata;
     if let Err(e) = driver.ensure_built() {
         return Some(Err(e));
     }
@@ -784,7 +788,7 @@ pub(crate) fn write(
                 "DIMENSION_NAMES",
             ]);
             co.warn_unknown(driver.name());
-            zarr::write_with(r, nodata, p, compression, &options.creation_options, &options.band_metadata)
+            zarr::write_with_integer_nodata(r, nodata, integer_nodata, p, compression, &options.creation_options, &options.band_metadata)
         }
         #[cfg(feature = "netcdf-hdf5")]
         RasterDriver::NetCDF => {
@@ -801,7 +805,10 @@ pub(crate) fn write(
                 // The file's rasters, then this one in its group: the file written again.
                 (|| {
                     let existing = netcdf_rasters_of(path)?;
-                    let new = RasterDataset::with_driver(r.clone(), RasterDriver::NetCDF, nodata.is_some());
+                    let mut new = RasterDataset::with_driver(r.clone(), RasterDriver::NetCDF, nodata.is_some());
+                    if let Some(int_nd) = crate::dataset::exact_nodata(integer_nodata, nodata) {
+                        new.set_integer_nodata(Some(int_nd));
+                    }
                     let mut all: Vec<(&str, &RasterDataset)> = existing.iter().map(|(g, ds)| (g.as_str(), ds)).collect();
                     all.push((o.group.unwrap_or(""), &new));
                     let bytes = netcdf_groups_to_bytes(&all, options)?;
@@ -811,7 +818,7 @@ pub(crate) fn write(
                     Ok(())
                 })()
             } else {
-                netcdf_write::write(r, nodata, p, &o)
+                netcdf_write::write(r, nodata, integer_nodata, p, &o)
             }
         }
         #[cfg(feature = "sqlite")]

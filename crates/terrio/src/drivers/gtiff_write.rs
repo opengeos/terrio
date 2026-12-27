@@ -519,6 +519,9 @@ pub(crate) struct TiffOptions {
     pub cog: bool,
     /// The nodata value to declare.
     pub nodata: Option<f64>,
+    /// Exact 64-bit integer nodata when declared for `Int64`/`UInt64` samples, overriding the
+    /// rounded `f64` [`Self::nodata`] when `(v as f64) == nodata`.
+    pub integer_nodata: Option<i128>,
     /// Per-band nodata values when bands do not share [`Self::nodata`] (used for band statistics).
     pub band_nodata: Vec<Option<f64>>,
     /// The resampling of a COG's overviews (`OVERVIEW_RESAMPLING`, `RESAMPLING`); by default
@@ -758,6 +761,7 @@ impl Default for TiffOptions {
             bigtiff: BigTiffPolicy::IfNeeded,
             cog: false,
             nodata: None,
+            integer_nodata: None,
             band_nodata: Vec::new(),
             cog_resampling: None,
             cog_resampling_name: None,
@@ -1034,6 +1038,16 @@ impl OverviewsMode {
 }
 
 impl TiffOptions {
+    /// [`Self::from_write_options`] populated with a dataset's shared TIFF nodata (and exact
+    /// 64-bit integer nodata when present).
+    pub(crate) fn from_dataset(options: &crate::RasterWriteOptions, cog: bool, header: &crate::RasterDataset) -> Result<Option<Self>> {
+        let Some(mut opts) = Self::from_write_options(options, cog, crate::dataset::tiff_nodata(header))? else {
+            return Ok(None);
+        };
+        opts.integer_nodata = crate::dataset::tiff_integer_nodata(header);
+        Ok(Some(opts))
+    }
+
     /// The options for writing a GeoTIFF (or a COG) with `options`, its creation options read as
     /// GDAL's. `None` when the compression is one this writer does not handle (a lossy one).
     pub(crate) fn from_write_options(options: &crate::RasterWriteOptions, cog: bool, nodata: Option<f64>) -> Result<Option<Self>> {
@@ -1280,11 +1294,21 @@ impl TiffOptions {
         self.band_nodata.get(band).copied().unwrap_or(self.nodata)
     }
 
-    /// The nodata tag written for samples of type `t` as readers parse it, which the blocks left
-    /// out (`SPARSE_OK`) read as: a NaN of any sign or payload is written `nan`, read as
-    /// `f64::NAN`; any other value reads back as written.
-    pub(crate) fn nodata_as_read(&self, t: DataType) -> Option<f64> {
-        self.nodata.and_then(|nd| crate::geotiff::parse_nodata(&format_nodata_for(nd, t)))
+    /// [`Self::nodata_as_read_exact`] returns the exact sentinel a left-out `SPARSE_OK` block
+    /// reads back as, retaining exact 64-bit integer sentinels for `Int64`/`UInt64`.
+    fn nodata_as_read_exact(&self, t: DataType) -> Option<FillValue> {
+        let nd = self.nodata?;
+        if let Some(exact) = exact_int64_nodata(nd, self.integer_nodata, t) {
+            return Some(exact);
+        }
+        crate::geotiff::parse_nodata(&format_nodata_for(nd, t)).map(FillValue::Float)
+    }
+
+    fn fill_value(&self, t: DataType) -> FillValue {
+        match self.nodata {
+            Some(nd) => exact_int64_nodata(nd, self.integer_nodata, t).unwrap_or(FillValue::Float(nd)),
+            None => FillValue::Float(0.0),
+        }
     }
 
     /// Turns `SPARSE_OK` off, with a warning, when a block left out of the GeoTIFF at `path`
@@ -1294,14 +1318,35 @@ impl TiffOptions {
     /// the band nodata the writer puts in the sidecar, taken as readers read it back (a NaN of
     /// any payload is written `nan`); `None` for the sidecar already there, which the writer
     /// keeps. `bands`: the file's bands, of samples of type `t`.
-    pub(crate) fn sparse_unless_sidecar_differs(&mut self, path: &str, written: Option<&[Option<f64>]>, bands: usize, t: DataType) {
+    pub(crate) fn sparse_unless_sidecar_differs(
+        &mut self,
+        path: &str,
+        written: Option<&[Option<f64>]>,
+        written_integer: Option<&[Option<i128>]>,
+        bands: usize,
+        t: DataType,
+    ) {
         if !self.sparse {
             return;
         }
-        let (band_nodata, dataset_nodata) = match written {
+        let (band_nodata, band_integer_nodata, dataset_nodata, dataset_integer_nodata) = match written {
             Some(values) => {
                 let as_read = |v: f64| super::common::parse_f64(&format_nodata(v));
-                (values.iter().enumerate().filter_map(|(i, v)| v.and_then(as_read).map(|v| (i + 1, v))).collect(), None)
+                let floats: Vec<(usize, f64)> =
+                    values.iter().enumerate().filter_map(|(i, v)| v.and_then(as_read).map(|v| (i + 1, v))).collect();
+                let ints: Vec<(usize, i128)> = written_integer
+                    .map(|ints| {
+                        values
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, v)| {
+                                let exact = crate::dataset::exact_nodata_for_type(ints.get(i).copied().flatten(), *v, t)?;
+                                Some((i + 1, exact))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (floats, ints, None, None)
             }
             None => {
                 let mut aux = std::ffi::OsString::from(path);
@@ -1310,14 +1355,20 @@ impl TiffOptions {
                     return;
                 };
                 let pam = super::common::parse_pam(&xml);
-                (pam.band_nodata, pam.dataset_nodata)
+                (pam.band_nodata, pam.band_integer_nodata, pam.dataset_nodata, pam.dataset_integer_nodata)
             }
         };
-        let tag = self.nodata_as_read(t);
-        let fill = tag.unwrap_or(0.0);
+        let tag = self.nodata_as_read_exact(t);
+        let fill = tag.unwrap_or(FillValue::Float(0.0));
         let same = (1..=bands).all(|band| {
-            let with = band_nodata.iter().find(|(b, _)| *b == band).map(|(_, v)| *v).or(tag).or(dataset_nodata);
-            with.unwrap_or(0.0).to_bits() == fill.to_bits()
+            if let Some((_, pam_val)) = band_nodata.iter().find(|(b, _)| *b == band) {
+                let pam_int = band_integer_nodata.iter().find(|(b, _)| *b == band).map(|(_, v)| *v);
+                return fill.matches_pam(*pam_val, pam_int, t);
+            }
+            match tag {
+                Some(_) => true,
+                None => fill.matches_pam(dataset_nodata.unwrap_or(0.0), dataset_integer_nodata, t),
+            }
         });
         if !same {
             crate::warnings::warn(
@@ -1975,12 +2026,12 @@ fn prepare(raster: &Raster, opts: &TiffOptions) -> Result<Prepared> {
     let mut images = Vec::with_capacity(levels.len());
     for (i, level) in levels.iter().enumerate() {
         // `SPARSE_OK` leaves out blocks of the full-resolution image only.
-        let empty = (opts.sparse && i == 0).then(|| opts.nodata_as_read(raster.data_type).unwrap_or(0.0));
+        let empty = (opts.sparse && i == 0).then(|| opts.nodata_as_read_exact(raster.data_type).unwrap_or(FillValue::Float(0.0)));
         // Blocks that cannot be reused are encoded, as without the option.
         let reused = opts.encoded_blocks.as_ref().filter(|_| i == 0);
         let mut img = match reused.map(|path| encoded_image(path, level, raster.data_type, opts.compression, &layout)) {
             Some(Ok(img)) => img,
-            _ => level.sparse_image(raster.data_type, opts.compression, &opts.codec, &layout, empty)?,
+            _ => level.sparse_image_exact(raster.data_type, opts.compression, &opts.codec, &layout, empty)?,
         };
         img.report_clipping();
         if i > 0 {
@@ -2407,20 +2458,20 @@ impl<'a> Level<'a> {
 
     /// Splits the level into compressed strips or tiles, with its structural tags.
     pub(crate) fn image(&self, t: DataType, compression: Compression, codec: &CodecParams, layout: &Layout) -> Result<Image> {
-        self.sparse_image(t, compression, codec, layout, None)
+        self.sparse_image_exact(t, compression, codec, layout, None)
     }
 
     /// As [`Level::image`], leaving out the chunks whose samples within the level are all
     /// `empty` (nodata, or 0), bit for bit, as empty chunks: a chunk left out of a file reads as
     /// that value. `empty` is ignored when the samples cannot hold it exactly (an integer type
     /// and a fraction or a value out of its range).
-    pub(crate) fn sparse_image(
+    pub(crate) fn sparse_image_exact(
         &self,
         t: DataType,
         compression: Compression,
         codec: &CodecParams,
         layout: &Layout,
-        empty: Option<f64>,
+        empty: Option<FillValue>,
     ) -> Result<Image> {
         check_jxl_alpha(compression, layout)?;
         let codec = &effective_codec(layout, codec);
@@ -2445,7 +2496,7 @@ impl<'a> Level<'a> {
         let band_len = self.cols * self.rows;
         let clipped = std::sync::atomic::AtomicBool::new(false);
         let packed_bits = layout.nbits.filter(|&bits| bits != (size * 8) as u16);
-        let empty = empty.filter(|&v| representable(t, v));
+        let empty = empty.filter(|&v| v.representable(t));
         let chunks = crate::par::map_range_init_coarse(
             planes * per_plane,
             || None,
@@ -2459,8 +2510,7 @@ impl<'a> Level<'a> {
                 if let Some(v) = empty {
                     let (first, samples) = if layout.planar { (plane * parts * band_len, parts) } else { (0, spp * parts) };
                     let data = self.data.as_ref();
-                    if with_data!(data, d => all_samples_equal(&d[first..][..samples * band_len], self.cols, self.rows, x0, y0, chunk_w, h, v))
-                    {
+                    if all_data_samples_equal(data, first..first + samples * band_len, self.cols, self.rows, x0, y0, chunk_w, h, v) {
                         return Ok(Vec::new());
                     }
                 }
@@ -2717,6 +2767,123 @@ impl Drop for LiveCompression {
     }
 }
 
+/// Typed sample fill/empty sentinel preserving exact 64-bit integer values alongside `f64`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FillValue {
+    Float(f64),
+    I64(i64),
+    U64(u64),
+}
+
+impl FillValue {
+    fn representable(self, t: DataType) -> bool {
+        match self {
+            Self::Float(v) => representable(t, v),
+            Self::I64(_) => t == DataType::I64,
+            Self::U64(_) => t == DataType::U64,
+        }
+    }
+
+    fn same_bits_for_type(self, other: Self, t: DataType) -> bool {
+        let f64_eq_i64 = |a: f64, b: i64| {
+            a.is_finite()
+                && a.fract() == 0.0
+                && (i64::MIN as f64..9_223_372_036_854_775_808.0).contains(&a)
+                && (a as i64) == b
+                && (b as f64).to_bits() == a.to_bits()
+        };
+        let f64_eq_u64 = |a: f64, b: u64| {
+            a.is_finite()
+                && a.fract() == 0.0
+                && (0.0..18_446_744_073_709_551_616.0).contains(&a)
+                && (a as u64) == b
+                && (b as f64).to_bits() == a.to_bits()
+        };
+        match (self, other, t) {
+            (Self::I64(a), Self::I64(b), DataType::I64) => a == b,
+            (Self::U64(a), Self::U64(b), DataType::U64) => a == b,
+            (Self::Float(a), Self::I64(b), DataType::I64) | (Self::I64(b), Self::Float(a), DataType::I64) => f64_eq_i64(a, b),
+            (Self::Float(a), Self::U64(b), DataType::U64) | (Self::U64(b), Self::Float(a), DataType::U64) => f64_eq_u64(a, b),
+            (Self::Float(a), Self::Float(b), _) => samples_equal_bits(t, a, b),
+            _ => false,
+        }
+    }
+
+    fn same_empty_key(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Float(a), Self::Float(b)) => a.to_bits() == b.to_bits(),
+            (Self::I64(a), Self::I64(b)) => a == b,
+            (Self::U64(a), Self::U64(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    fn roundtrips_via_f64(self) -> bool {
+        match self {
+            Self::Float(_) => true,
+            Self::I64(v) => (v as f64) as i128 == i128::from(v),
+            Self::U64(v) => (v as f64) as i128 == i128::from(v),
+        }
+    }
+
+    /// Conservative comparison against a PAM sidecar's `<NoDataValue>`, avoiding lossy rounding
+    /// of floating sentinels (readers truncate PAM floats with `as` rather than rounding).
+    fn matches_pam(self, pam_f64: f64, pam_int: Option<i128>, t: DataType) -> bool {
+        let pam_exact = crate::dataset::exact_nodata_for_type(pam_int, Some(pam_f64), t);
+        match (self, pam_exact) {
+            (Self::I64(v), Some(p)) => i128::from(v) == p,
+            (Self::U64(v), Some(p)) => i128::from(v) == p,
+            (Self::I64(v), None) => self.roundtrips_via_f64() && pam_f64.to_bits() == (v as f64).to_bits(),
+            (Self::U64(v), None) => self.roundtrips_via_f64() && pam_f64.to_bits() == (v as f64).to_bits(),
+            (Self::Float(f), Some(p)) => {
+                pam_f64.to_bits() == f.to_bits()
+                    && match t {
+                        DataType::I64 => i64::try_from(p).ok().is_some_and(|v| (v as f64) as i128 == p),
+                        DataType::U64 => u64::try_from(p).ok().is_some_and(|v| (v as f64) as i128 == p),
+                        _ => true,
+                    }
+            }
+            (Self::Float(f), None) => pam_f64.to_bits() == f.to_bits(),
+        }
+    }
+
+    fn put_le(self, t: DataType, out: &mut [u8]) {
+        match (self, t) {
+            (Self::I64(v), DataType::I64) => v.put_le(&mut out[..8]),
+            (Self::U64(v), DataType::U64) => v.put_le(&mut out[..8]),
+            (Self::Float(v), DataType::U8) => u8::from_f64(v).put_le(&mut out[..1]),
+            (Self::Float(v), DataType::I8) => i8::from_f64(v).put_le(&mut out[..1]),
+            (Self::Float(v), DataType::U16) => u16::from_f64(v).put_le(&mut out[..2]),
+            (Self::Float(v), DataType::I16) => i16::from_f64(v).put_le(&mut out[..2]),
+            (Self::Float(v), DataType::U32) => u32::from_f64(v).put_le(&mut out[..4]),
+            (Self::Float(v), DataType::I32) => i32::from_f64(v).put_le(&mut out[..4]),
+            (Self::Float(v), DataType::U64) => u64::from_f64(v).put_le(&mut out[..8]),
+            (Self::Float(v), DataType::I64) => i64::from_f64(v).put_le(&mut out[..8]),
+            (Self::Float(v), DataType::F32) => f32::from_f64(v).put_le(&mut out[..4]),
+            (Self::Float(v), DataType::F64) => f64::from_f64(v).put_le(&mut out[..8]),
+            _ => unreachable!("fill value matches raster data type"),
+        }
+    }
+
+    fn into_raster_data(self, t: DataType, len: usize) -> RasterData {
+        match (self, t) {
+            (Self::I64(v), DataType::I64) => RasterData::I64(vec![v; len]),
+            (Self::U64(v), DataType::U64) => RasterData::U64(vec![v; len]),
+            (Self::Float(v), _) => filled_raster_data(t, len, v),
+            _ => unreachable!("fill value matches raster data type"),
+        }
+    }
+}
+
+fn exact_int64_nodata(nd: f64, integer_nodata: Option<i128>, t: DataType) -> Option<FillValue> {
+    let exact = crate::dataset::exact_nodata(integer_nodata, Some(nd))?;
+    match t {
+        DataType::I64 => i64::try_from(exact).ok().map(FillValue::I64),
+        DataType::U64 => u64::try_from(exact).ok().map(FillValue::U64),
+        _ => None,
+    }
+}
+
 /// Whether samples of type `t` hold `v` exactly: any value for floating-point samples (`F32`
 /// rounds it to single precision), an integer within the type's range otherwise.
 fn representable(t: DataType, v: f64) -> bool {
@@ -2741,6 +2908,31 @@ fn all_samples_equal<T: Pixel>(data: &[T], cols: usize, rows: usize, x0: usize, 
     let want = T::from_f64(v);
     let n = chunk_w.min(cols - x0);
     data.chunks_exact(cols * rows).all(|band| (y0..rows.min(y0 + h)).all(|y| band[y * cols + x0..][..n].iter().all(|&s| s.same_bits(want))))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn all_data_samples_equal(
+    data: &RasterData,
+    slice: std::ops::Range<usize>,
+    cols: usize,
+    rows: usize,
+    x0: usize,
+    y0: usize,
+    chunk_w: usize,
+    h: usize,
+    v: FillValue,
+) -> bool {
+    let n = chunk_w.min(cols - x0);
+    match (data, v) {
+        (RasterData::I64(d), FillValue::I64(want)) => d[slice]
+            .chunks_exact(cols * rows)
+            .all(|band| (y0..rows.min(y0 + h)).all(|y| band[y * cols + x0..][..n].iter().all(|&s| s == want))),
+        (RasterData::U64(d), FillValue::U64(want)) => d[slice]
+            .chunks_exact(cols * rows)
+            .all(|band| (y0..rows.min(y0 + h)).all(|y| band[y * cols + x0..][..n].iter().all(|&s| s == want))),
+        (_, FillValue::Float(f)) => with_data!(data, d => all_samples_equal(&d[slice], cols, rows, x0, y0, chunk_w, h, f)),
+        _ => false,
+    }
 }
 
 /// Whether `a` and `b` convert to identical sample bits in data type `t` via [`Pixel::from_f64`].
@@ -2986,7 +3178,7 @@ fn geo_tags(
         tags.push((42112, Value::Ascii(xml)));
     }
     if let Some(nd) = opts.nodata {
-        tags.push((42113, Value::Ascii(format_nodata_for(nd, r.data_type))));
+        tags.push((42113, Value::Ascii(format_nodata_with_integer(nd, opts.integer_nodata, r.data_type))));
     }
     Ok((tags, meta))
 }
@@ -3123,6 +3315,16 @@ pub(crate) fn format_nodata_for(nd: f64, t: DataType) -> String {
     }
 }
 
+/// Formats `GDAL_NODATA` using `integer_nodata` when it is an exact `i64`/`u64` value matching
+/// `nd` as `f64`, falling back to [`format_nodata_for`].
+pub(crate) fn format_nodata_with_integer(nd: f64, integer_nodata: Option<i128>, t: DataType) -> String {
+    match exact_int64_nodata(nd, integer_nodata, t) {
+        Some(FillValue::I64(v)) => v.to_string(),
+        Some(FillValue::U64(v)) => v.to_string(),
+        _ => format_nodata_for(nd, t),
+    }
+}
+
 /// Shared XML parsing for dataset metadata, band metadata and descriptive roles.
 pub(crate) fn gdal_metadata_items(xml: &str) -> Vec<crate::drivers::vector::xml::Element> {
     crate::drivers::vector::xml::parse(xml)
@@ -3239,9 +3441,9 @@ struct TiffRows {
     /// Offsets and lengths of mask chunks streamed alongside the image's block rows.
     mask: Option<(Vec<u64>, Vec<u64>)>,
     /// The samples of the blocks to leave out (`SPARSE_OK`): nodata, or 0.
-    empty: Option<f64>,
+    empty: Option<FillValue>,
     /// The fill value for unwritten rows/blocks: the raster's nodata, or 0.
-    fill: f64,
+    fill: FillValue,
     /// Under a resident limit (a cgroup's, or `RLIMIT_RSS`), the bytes of output written to its
     /// device at a time (see `flush_block_rows`).
     write_back: Option<u64>,
@@ -3512,7 +3714,7 @@ fn cog_rows(path: &str, header: &crate::RasterDataset, options: &crate::RasterWr
     if !options.overview_data.is_empty() {
         return Err(Error::Unsupported("COGs with supplied overviews are written whole, not in rows".into()));
     }
-    let mut opts = TiffOptions::from_write_options(options, true, crate::dataset::tiff_nodata(header))?.ok_or_else(|| {
+    let mut opts = TiffOptions::from_dataset(options, true, header)?.ok_or_else(|| {
         let name = options.compression.as_deref().unwrap_or_default();
         Error::Unsupported(format!("{name} compression needs the whole raster"))
     })?;
@@ -3546,8 +3748,8 @@ struct RowPlan {
     codec: CodecParams,
     big: bool,
     with_mask: bool,
-    empty: Option<f64>,
-    fill: f64,
+    empty: Option<FillValue>,
+    fill: FillValue,
 }
 
 impl TiffRows {
@@ -3625,7 +3827,7 @@ impl TiffRows {
         }
         let mut options = options.inherited_from(header, Some(crate::formats::RasterDriver::GTiff));
         let with_mask = options.mask.take().is_some();
-        let mut opts = TiffOptions::from_write_options(&options, false, crate::dataset::tiff_nodata(header))?.ok_or_else(|| {
+        let mut opts = TiffOptions::from_dataset(&options, false, header)?.ok_or_else(|| {
             let name = options.compression.as_deref().unwrap_or_default();
             Error::Unsupported(format!("{name} compression needs the whole raster"))
         })?;
@@ -3633,9 +3835,12 @@ impl TiffRows {
         // `terrio.rio` writes beside a temporary name, then moves the file to `@FINAL_PATH`.
         let final_path =
             options.creation_options.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("@FINAL_PATH")).map_or(path, |(_, v)| v.as_str());
+        let sidecar_integer: Option<Vec<Option<i128>>> =
+            sidecar.map(|_| (1..=header.raster.bands).map(|b| header.band_integer_nodata(b)).collect());
         opts.sparse_unless_sidecar_differs(
             final_path,
             sidecar,
+            sidecar_integer.as_deref(),
             header.raster.bands / if header.complex { 2 } else { 1 },
             header.raster.data_type,
         );
@@ -3708,8 +3913,8 @@ impl TiffRows {
             codec: opts.codec,
             big,
             with_mask,
-            empty: opts.sparse.then(|| opts.nodata_as_read(r.data_type).unwrap_or(0.0)),
-            fill: opts.nodata.unwrap_or(0.0),
+            empty: opts.sparse.then(|| opts.nodata_as_read_exact(r.data_type).unwrap_or(FillValue::Float(0.0))),
+            fill: opts.fill_value(r.data_type),
         })
     }
 
@@ -3728,7 +3933,7 @@ impl TiffRows {
                 || effective_codec(&new.layout, &new.codec) == effective_codec(&self.layout, &self.codec))
             && blocks(&new.layout) == blocks(&self.layout)
             && (new.block_rows, new.chunk_w) == (self.block_rows, self.chunk_w)
-            && new.empty.map(f64::to_bits) == self.empty.map(f64::to_bits)
+            && new.empty.zip(self.empty).map_or(new.empty.is_none() && self.empty.is_none(), |(a, b)| a.same_empty_key(b))
             && (new.with_mask || self.mask.is_none());
         if !same || self.pending_rows > 0 {
             return Err(Error::InvalidArgument("the header does not fit the rows already written".into()));
@@ -3779,7 +3984,7 @@ impl TiffRows {
         let Some(empty) = self.empty else {
             return false;
         };
-        representable(self.data_type, empty) && samples_equal_bits(self.data_type, self.fill, empty)
+        empty.representable(self.data_type) && self.fill.same_bits_for_type(empty, self.data_type)
     }
 
     fn validate_mask<'a>(&self, rows: usize, mask: Option<&'a [u8]>) -> Result<Option<&'a [u8]>> {
@@ -3892,7 +4097,7 @@ impl TiffRows {
 
         let mut offset = 0usize;
         if head > 0 {
-            let fill = filled_raster_data(self.data_type, head * self.cols * self.bands, self.fill);
+            let fill = self.fill.into_raster_data(self.data_type, head * self.cols * self.bands);
             let head_mask = mask.map(|m| &m[..head * self.cols]);
             self.append_block_rows(&fill, head, head_mask)?;
             offset = head;
@@ -3906,7 +4111,7 @@ impl TiffRows {
             offset += flush;
         }
         if tail > 0 {
-            let fill = filled_raster_data(self.data_type, tail * self.cols * self.bands, self.fill);
+            let fill = self.fill.into_raster_data(self.data_type, tail * self.cols * self.bands);
             let tail_mask = mask.map(|m| &m[offset * self.cols..rows * self.cols]);
             self.append_block_rows(&fill, tail, tail_mask)?;
         }
@@ -4090,7 +4295,7 @@ impl TiffRows {
         let chunk_h = if tiled { self.block_rows } else { h };
         let size = self.data_type.size_bytes();
         let packed_bits = self.packed_bits();
-        let empty = self.empty.filter(|&v| representable(self.data_type, v));
+        let empty = self.empty.filter(|&v| v.representable(self.data_type));
         let codec = effective_codec(&self.layout, &self.codec);
         let clipped = std::sync::atomic::AtomicBool::new(false);
         let encoded = crate::par::map_range_init_coarse(
@@ -4100,7 +4305,7 @@ impl TiffRows {
                 let (_, col, data) = &blocks[i];
                 let valid_w = self.chunk_w.min(self.cols - col * self.chunk_w);
                 if let Some(v) = empty
-                    && with_data!(data, d => all_samples_equal(d, valid_w, h, 0, 0, valid_w, h, v))
+                    && all_data_samples_equal(data, 0..data.len(), valid_w, h, 0, 0, valid_w, h, v)
                 {
                     return Ok(Vec::new());
                 }
@@ -4246,18 +4451,7 @@ impl TiffRows {
         let row_len = self.chunk_w * chunk_bands * size;
         let mut buf = vec![0u8; row_len * chunk_h];
         let mut sample = [0u8; 8];
-        match self.data_type {
-            DataType::U8 => u8::from_f64(self.fill).put_le(&mut sample[..1]),
-            DataType::I8 => i8::from_f64(self.fill).put_le(&mut sample[..1]),
-            DataType::U16 => u16::from_f64(self.fill).put_le(&mut sample[..2]),
-            DataType::I16 => i16::from_f64(self.fill).put_le(&mut sample[..2]),
-            DataType::U32 => u32::from_f64(self.fill).put_le(&mut sample[..4]),
-            DataType::I32 => i32::from_f64(self.fill).put_le(&mut sample[..4]),
-            DataType::U64 => u64::from_f64(self.fill).put_le(&mut sample[..8]),
-            DataType::I64 => i64::from_f64(self.fill).put_le(&mut sample[..8]),
-            DataType::F32 => f32::from_f64(self.fill).put_le(&mut sample[..4]),
-            DataType::F64 => f64::from_f64(self.fill).put_le(&mut sample[..8]),
-        }
+        self.fill.put_le(self.data_type, &mut sample);
         let sample_bytes = &sample[..size];
         if valid_h > 0 && valid_w > 0 && sample_bytes.iter().any(|&b| b != 0) {
             let valid_row = valid_w * chunk_bands * size;
@@ -4576,7 +4770,7 @@ impl TiffRows {
         let level = Level { cols, rows: h, bands, data: std::borrow::Cow::Borrowed(data) };
         // Tiles are padded to full height.
         let layout = Layout { rows_per_strip: Some(self.block_rows as u32), extra: self.layout.extra.clone(), ..self.layout };
-        let img = level.sparse_image(self.data_type, self.compression, &self.codec, &layout, self.empty)?;
+        let img = level.sparse_image_exact(self.data_type, self.compression, &self.codec, &layout, self.empty)?;
         img.report_clipping();
         #[cfg(test)]
         MOST_CHUNKS_FLUSHED.fetch_max(img.chunks.len(), std::sync::atomic::Ordering::Relaxed);
@@ -4905,6 +5099,7 @@ pub(crate) struct CogWriter {
     encoding: std::sync::Arc<(Compression, CodecParams, Layout)>,
     tile: usize,
     nodata: Option<f64>,
+    fill: FillValue,
     /// The alpha band, and whether it masks the other bands ([`alpha_weights`]).
     alpha: (Option<usize>, bool),
     mask_without_dataset: bool,
@@ -5109,6 +5304,7 @@ impl CogWriter {
             encoding: std::sync::Arc::new((opts.compression, opts.codec, layout)),
             tile,
             nodata: opts.nodata,
+            fill: opts.fill_value(raster.data_type),
             alpha: alpha_weights(opts, raster.bands, raster.data_type),
             mask_without_dataset: opts.mask_without_dataset,
             builds,
@@ -5196,11 +5392,11 @@ impl CogWriter {
         if rows == 0 {
             return Ok(());
         }
-        let fill = self.nodata.unwrap_or(0.0);
+        let fill = self.fill;
         let mut y = 0;
         while y < rows {
             let step = self.tile.min(rows - y);
-            let data = filled_raster_data(self.data_type, step * cols * self.bands, fill);
+            let data = fill.into_raster_data(self.data_type, step * cols * self.bands);
             let m = mask.map(|m| m[y * cols..(y + step) * cols].to_vec());
             match self.admit(&data, step, m.as_deref(), false) {
                 Ok(()) => {}
@@ -11511,6 +11707,100 @@ following conditions:
         let options = crate::RasterWriteOptions { creation_options: vec![("SPARSE_OK".into(), "YES".into())], ..Default::default() };
         assert!(!TiffOptions::from_write_options(&options, true, None).unwrap().unwrap().sparse);
         assert_eq!(crate::warnings::take(), ["SPARSE_OK is not supported for COGs: every tile is written"]);
+    }
+
+    #[test]
+    fn sparse_ok_exact_integer_nodata_omits_exact_blocks_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = [("SPARSE_OK", "YES"), ("TILED", "YES"), ("BLOCKXSIZE", "16"), ("BLOCKYSIZE", "16")];
+        let options = crate::RasterWriteOptions {
+            creation_options: co.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            ..Default::default()
+        };
+
+        // 2^53 + 1 exact UInt64 nodata: block with 2^53 + 1 is omitted, block with 2^53 is kept,
+        // and emitted GDAL_NODATA tag is exact "9007199254740993".
+        let exact_u64 = 9_007_199_254_740_993u64;
+        let adjacent_u64 = 9_007_199_254_740_992u64;
+        let mut values = vec![exact_u64; 32 * 32];
+        // Put adjacent_u64 (which has the same f64!) in top-left tile only.
+        values[0] = adjacent_u64;
+        let cfg = crate::raster::RasterConfig {
+            cols: 32,
+            rows: 32,
+            bands: 1,
+            data_type: DataType::U64,
+            nodata: exact_u64 as f64,
+            ..Default::default()
+        };
+        let mut ds = crate::RasterDataset::new(Raster::from_data_native(cfg, RasterData::U64(values.clone())).unwrap(), true);
+        ds.set_integer_nodata(Some(i128::from(exact_u64)));
+        let path = dir.path().join("exact_sparse_u64.tif");
+        crate::write_raster_dataset(&ds, path.to_str().unwrap(), &options).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.windows(17).any(|w| w == b"9007199254740993\0"));
+        let tables = crate::geotiff::ChunkTables::read(&mut tiff::decoder::Decoder::new(std::io::Cursor::new(&bytes)).unwrap()).unwrap();
+        assert_eq!(tables.counts.iter().map(|n| *n > 0).collect::<Vec<_>>(), [true, false, false, false]);
+        let mut reopened = crate::LazyRaster::open(path.to_str().unwrap()).unwrap();
+        assert_eq!(reopened.band_integer_nodata(1, None), Some(i128::from(exact_u64)));
+        assert_eq!(
+            reopened.read_band_mask(1, crate::Window::new(0, 0, 2, 1), None).unwrap(),
+            [255, 0],
+            "top-left pixel 2^53 is valid, neighbor 2^53+1 is nodata"
+        );
+        assert_eq!(
+            reopened.read_band_mask(1, crate::Window::new(16, 0, 2, 1), None).unwrap(),
+            [0, 0],
+            "omitted sparse tile reads back as exact nodata"
+        );
+
+        // If the entire tile holds adjacent_u64 (2^53), it must NOT be omitted when nodata is 2^53 + 1.
+        let mut adj_tile = vec![exact_u64; 32 * 32];
+        for r in 0..16 {
+            for c in 0..16 {
+                adj_tile[r * 32 + c] = adjacent_u64;
+            }
+        }
+        let mut ds_adj = crate::RasterDataset::new(
+            Raster::from_data_native(
+                crate::raster::RasterConfig {
+                    cols: 32,
+                    rows: 32,
+                    bands: 1,
+                    data_type: DataType::U64,
+                    nodata: exact_u64 as f64,
+                    ..Default::default()
+                },
+                RasterData::U64(adj_tile),
+            )
+            .unwrap(),
+            true,
+        );
+        ds_adj.set_integer_nodata(Some(i128::from(exact_u64)));
+        let adj_path = dir.path().join("adj_sparse_u64.tif");
+        crate::write_raster_dataset(&ds_adj, adj_path.to_str().unwrap(), &options).unwrap();
+        let adj_bytes = std::fs::read(&adj_path).unwrap();
+        let adj_tables =
+            crate::geotiff::ChunkTables::read(&mut tiff::decoder::Decoder::new(std::io::Cursor::new(&adj_bytes)).unwrap()).unwrap();
+        assert_eq!(adj_tables.counts.iter().map(|n| *n > 0).collect::<Vec<_>>(), [true, false, false, false]);
+        let mut reopened_adj = crate::LazyRaster::open(adj_path.to_str().unwrap()).unwrap();
+        assert_eq!(reopened_adj.read_band_mask(1, crate::Window::new(0, 0, 2, 1), None).unwrap(), [255, 255]);
+
+        // Fractional PAM nodata (6.9) on UInt16 must NOT match tag 7.0 for SPARSE_OK omission,
+        // because sparse readers truncate PAM floats (6.9 as u16 == 6 != 7).
+        let frac_cfg =
+            crate::raster::RasterConfig { cols: 16, rows: 16, bands: 2, data_type: DataType::U16, nodata: 7.0, ..Default::default() };
+        let mut frac_ds =
+            crate::RasterDataset::new(Raster::from_data_native(frac_cfg, RasterData::U16(vec![7u16; 16 * 16 * 2])).unwrap(), true);
+        frac_ds.band_nodata = vec![Some(7.0), Some(6.9)];
+        let frac_path = dir.path().join("frac_pam_sparse_u16.tif");
+        crate::write_raster_dataset(&frac_ds, frac_path.to_str().unwrap(), &options).unwrap();
+        let frac_bytes = std::fs::read(&frac_path).unwrap();
+        let frac_tables =
+            crate::geotiff::ChunkTables::read(&mut tiff::decoder::Decoder::new(std::io::Cursor::new(&frac_bytes)).unwrap()).unwrap();
+        assert!(frac_tables.counts.iter().all(|&n| n > 0), "fractional PAM nodata must disable SPARSE_OK omission");
+        let reopened_frac = crate::open_raster(frac_path.to_str().unwrap()).unwrap();
+        assert!(matches!(&reopened_frac.raster.data, RasterData::U16(v) if v.iter().all(|&x| x == 7)));
     }
 
     /// Catches blocks left out that the file's `.aux.xml` would read as another nodata, where the

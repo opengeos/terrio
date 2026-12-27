@@ -3412,6 +3412,32 @@ precision in full, cropped, overview, and nearest reads, plus nodata weights in
 an Average read. The real-data case uses a window of `landsat7.tif` and a UInt64
 derivative of its samples. Local reference validation uses GDAL 3.10.3 and 3.12.1.
 
+The `exact-integer-nodata` conformance suite (`scripts/compare_exact_integer_nodata_with_gdal.py`)
+checks exact 64-bit integer nodata round trips (`-9223372036854775806i64`,
+`18446744073709551614u64`, and `±(2^53 + 1)` beside `f64`-colliding valid
+neighbors) through `terrio convert` against GDAL 3.13.3 and independent raw
+metadata inspection (TIFF `GDAL_NODATA` tag `42113` ASCII; Zarr v2 `.zarray` and
+v3 `zarr.json` integer `fill_value`, plus GDAL `GetNoDataValueAsInt64` /
+`GetNoDataValueAsUInt64`, `ReadAsArray()`, and `GetMaskBand().ReadAsArray()`):
+
+- **GeoTIFF & COG:** All 5 signed/unsigned 64-bit cases compare against GDAL
+  3.13 and raw TIFF tag inspection.
+- **Zarr v2 & v3:** `Int64` cases and `UInt64 <= i64::MAX` (`2^53 + 1`) compare
+  against GDAL 3.13 and raw JSON `fill_value`. GDAL 3.13's Zarr driver
+  saturates `UInt64 > i64::MAX` (`18446744073709551614`) to `i64::MAX`
+  (`9223372036854775807`) on write and read (due to signed 64-bit JSON integer
+  handling), reporting all-valid masks; Terrio preserves the exact
+  `18446744073709551614` `fill_value` and mask per the Zarr v2/v3 `uint64`
+  specifications. Those 4 cases are reported as `not compared` against GDAL
+  (while raw Terrio-written JSON `fill_value` is still checked as exact) and
+  verified natively in Rust.
+- **netCDF:** All 5 signed/unsigned 64-bit cases (`GTiff -> netCDF` and
+  `netCDF -> GTiff`, 10 cases total) compare against GDAL 3.13 (`libgdal-netcdf`,
+  verified locally with GDAL 3.13.4) when the GDAL `netCDF` driver is available;
+  when absent, netCDF is reported as `not compared` and verified natively via
+  `cargo test -p terrio --test exact_integer_nodata` and
+  `cargo test -p terrio --lib drivers::netcdf`.
+
 The Node.js regression `native 64-bit TIFF nodata masks preserve exact integer tags`
 checks signed/unsigned BigInt pixels, native ASCII nodata tags, cropped masks and
 combined reads through the WebAssembly bindings. Its four synthetic TIFF fixtures

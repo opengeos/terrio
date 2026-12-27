@@ -106,6 +106,22 @@ fn attr_f64(v: &NcVariable, name: &str) -> Option<f64> {
     attr(v, name).and_then(NcAttrValue::as_f64)
 }
 
+fn attr_fill(v: &NcVariable, name: &str) -> Option<(f64, Option<i128>)> {
+    match attr(v, name)? {
+        NcAttrValue::Bytes(x) => x.first().map(|&n| (n as f64, Some(i128::from(n)))),
+        NcAttrValue::Shorts(x) => x.first().map(|&n| (n as f64, Some(i128::from(n)))),
+        NcAttrValue::Ints(x) => x.first().map(|&n| (n as f64, Some(i128::from(n)))),
+        NcAttrValue::Int64s(x) => x.first().map(|&n| (n as f64, Some(i128::from(n)))),
+        NcAttrValue::UBytes(x) => x.first().map(|&n| (n as f64, Some(i128::from(n)))),
+        NcAttrValue::UShorts(x) => x.first().map(|&n| (n as f64, Some(i128::from(n)))),
+        NcAttrValue::UInts(x) => x.first().map(|&n| (n as f64, Some(i128::from(n)))),
+        NcAttrValue::UInt64s(x) => x.first().map(|&n| (n as f64, Some(i128::from(n)))),
+        NcAttrValue::Floats(x) => x.first().map(|&n| (f64::from(n), None)),
+        NcAttrValue::Doubles(x) => x.first().map(|&n| (n, None)),
+        NcAttrValue::Chars(_) | NcAttrValue::Strings(_) | NcAttrValue::UserDefined { .. } => None,
+    }
+}
+
 /// An attribute's value as GDAL's netCDF driver writes it in metadata: text as it is, numbers
 /// as C formats them (`%.8g` for floats, `%.16g` for doubles), several in braces (`{0,255}`).
 /// A compound, opaque or non-string vlen attribute is empty, as GDAL 3.13 leaves it.
@@ -195,7 +211,32 @@ fn as_unsigned(v: f64, t: &NcType) -> f64 {
 
 /// Replaces the values outside `[lo, hi]` with the nodata value, as GDAL's netCDF driver applies
 /// a variable's `valid_range` (or `valid_min` and `valid_max`).
-fn mask_outside(data: &mut RasterData, lo: f64, hi: f64, nodata: f64) {
+fn mask_outside(data: &mut RasterData, lo: f64, hi: f64, nodata: f64, integer_nodata: Option<i128>) {
+    match (&mut *data, integer_nodata) {
+        (RasterData::I64(values), Some(nd)) => {
+            if let Ok(fill) = i64::try_from(nd) {
+                for x in values.iter_mut() {
+                    let f = *x as f64;
+                    if f < lo || f > hi {
+                        *x = fill;
+                    }
+                }
+                return;
+            }
+        }
+        (RasterData::U64(values), Some(nd)) => {
+            if let Ok(fill) = u64::try_from(nd) {
+                for x in values.iter_mut() {
+                    let f = *x as f64;
+                    if f < lo || f > hi {
+                        *x = fill;
+                    }
+                }
+                return;
+            }
+        }
+        _ => {}
+    }
     macro_rules! mask {
         ($($variant:ident),*) => {
             match data {
@@ -833,8 +874,10 @@ struct Plan {
     hdf5_char: bool,
     /// Whether the file's rows are south-up, read bottom row first.
     south_up: bool,
-    /// The values outside `[lo, hi]` become the third value.
-    valid: Option<(f64, f64, f64)>,
+    /// Exact 64-bit integer nodata when declared by an integer attribute or implicit 64-bit default.
+    integer_nodata: Option<i128>,
+    /// The values outside `[lo, hi]` become the third/fourth value.
+    valid: Option<(f64, f64, f64, Option<i128>)>,
     /// Maximum classic 4-byte record-alignment padding (`0..=3` bytes) between consecutive full
     /// records when this variable is the sole classic record variable; zero otherwise.
     record_pad: u64,
@@ -921,7 +964,7 @@ fn with_parsed<T>(
             crate::declared::check_bytes(cols, rows, bands, size, false)?;
         }
     }
-    let fill_attribute = attr_f64(var, "_FillValue").or_else(|| attr_f64(var, "missing_value"));
+    let fill_attribute = attr_fill(var, "_FillValue").or_else(|| attr_fill(var, "missing_value"));
     // netCDF-4 variables written without fill values (`_NoFill`): HDF5 datasets whose fill value
     // is undefined, as the netCDF library reads them. Looked for only without a fill value
     // attribute, as netCDF-4 files are opened again for it, and before the values are read: the
@@ -1065,28 +1108,36 @@ fn with_parsed<T>(
             None => {}
         }
     }
-    let mut nodata = fill_attribute;
+    let (mut nodata, mut integer_nodata) = match fill_attribute {
+        Some((f, int)) => (Some(f), int),
+        None => (None, None),
+    };
     // Without one, netCDF's default fill value of the type (not for bytes), as GDAL reports it,
     // unless the variable is written without fill values (`default_fill`, above).
     if default_fill {
-        nodata = match var.dtype() {
-            NcType::Short => Some(-32767.0),
-            NcType::Int => Some(-2147483647.0),
-            NcType::Float => Some(9.969_209_968_386_869e36),
-            NcType::Double => Some(9.969_209_968_386_869e36),
-            NcType::UShort => Some(65535.0),
-            NcType::UInt => Some(4294967295.0),
-            NcType::Int64 => Some(-9223372036854775806.0),
-            NcType::UInt64 => Some(18446744073709551614.0),
-            _ => None,
+        (nodata, integer_nodata) = match var.dtype() {
+            NcType::Short => (Some(-32767.0), None),
+            NcType::Int => (Some(-2147483647.0), None),
+            NcType::Float => (Some(9.969_209_968_386_869e36), None),
+            NcType::Double => (Some(9.969_209_968_386_869e36), None),
+            NcType::UShort => (Some(65535.0), None),
+            NcType::UInt => (Some(4294967295.0), None),
+            NcType::Int64 => (Some(-9223372036854775806.0), Some(-9_223_372_036_854_775_806i128)),
+            NcType::UInt64 => (Some(18446744073709551614.0), Some(18_446_744_073_709_551_614i128)),
+            _ => (None, None),
         };
     }
     // A signed type read as unsigned keeps its fill value's bits.
     if unsigned {
         nodata = nodata.map(|nd| as_unsigned(nd, var.dtype()));
+        integer_nodata = None;
     }
     if complex.is_some() {
         nodata = None;
+        integer_nodata = None;
+    }
+    if !matches!(data_type, crate::raster::DataType::I64 | crate::raster::DataType::U64) {
+        integer_nodata = None;
     }
     // Values outside the variable's valid range are nodata, as GDAL reads them.
     let mut valid = None;
@@ -1103,7 +1154,7 @@ fn with_parsed<T>(
             let (lo, hi) = if unsigned { (as_unsigned(lo, var.dtype()), as_unsigned(hi, var.dtype())) } else { (lo, hi) };
             // GDAL ignores an inverted range.
             if lo <= hi {
-                valid = Some((lo, hi, nd));
+                valid = Some((lo, hi, nd, integer_nodata));
             }
         }
     }
@@ -1123,6 +1174,9 @@ fn with_parsed<T>(
         }
     }
     let mut out = RasterDataset::with_driver(raster, RasterDriver::NetCDF, nodata.is_some());
+    if let Some(int_nd) = integer_nodata {
+        out.set_integer_nodata(Some(int_nd));
+    }
     out.geotransform_present = Some(has_gt);
     out.complex = complex.is_some();
     // The arrays' CRS: the geographic CRS of the raster's (WGS 84 without one), as GDAL.
@@ -1166,6 +1220,7 @@ fn with_parsed<T>(
         leading,
         hdf5_char: matches!(var.dtype(), NcType::Char) && !is_classic,
         south_up,
+        integer_nodata,
         valid,
         record_pad,
     };
@@ -1225,8 +1280,8 @@ impl Plan {
             None => (self.read_whole(f, path)?, self.cols, self.rows),
             Some((w, bands)) => (self.read_window(f, path, w, bands, cancel)?, w.width, w.height),
         };
-        if let Some((lo, hi, nodata)) = self.valid {
-            mask_outside(&mut data, lo, hi, nodata);
+        if let Some((lo, hi, nodata, integer_nodata)) = self.valid {
+            mask_outside(&mut data, lo, hi, nodata, integer_nodata);
         }
         if self.south_up {
             flip_rows(&mut data, width, height);
@@ -1648,6 +1703,10 @@ impl crate::cog::WindowSource for NcWindow {
         Vec::new()
     }
 
+    fn band_integer_nodata(&self, band: usize, overview: Option<usize>) -> Option<i128> {
+        (overview.is_none() && (1..=self.plan.bands).contains(&band)).then_some(self.plan.integer_nodata).flatten()
+    }
+
     fn input_paths(&self) -> Result<Vec<String>> {
         Ok(self.inputs.clone())
     }
@@ -1992,6 +2051,7 @@ mod tests {
         super::super::netcdf_write::write(
             &r,
             None,
+            None,
             &path,
             &super::super::netcdf_write::Options { format: Some("NC4"), ..Default::default() },
         )
@@ -2019,6 +2079,7 @@ mod tests {
             common::make_raster(cols, rows, bands, data, [10.0, 0.5, 0.0, 50.0, 0.0, -0.25], CrsInfo::from_epsg(4326), Some(-1.0)).unwrap();
         super::super::netcdf_write::write(
             &r,
+            None,
             None,
             &path,
             &super::super::netcdf_write::Options { format: Some("NC4"), ..Default::default() },
@@ -2088,7 +2149,7 @@ mod tests {
     #[test]
     fn masks_values_outside_the_valid_range() {
         let mut d = RasterData::I16(vec![-9997, 0, 255, 300, -9999]);
-        mask_outside(&mut d, 0.0, 255.0, -9999.0);
+        mask_outside(&mut d, 0.0, 255.0, -9999.0, None);
         assert_eq!(d.to_f64_vec(), vec![-9999.0, 0.0, 255.0, -9999.0, -9999.0]);
     }
 
@@ -2105,7 +2166,7 @@ mod tests {
         assert_eq!(as_unsigned(-1.0, &NcType::Float), -1.0);
         assert_eq!(as_unsigned(f64::NEG_INFINITY, &NcType::Short), f64::NEG_INFINITY);
         let mut d = RasterData::U16(vec![9199, 9200, 32197, 56000, 56001, 65535]);
-        mask_outside(&mut d, as_unsigned(9200.0, &NcType::Short), as_unsigned(-9536.0, &NcType::Short), 65535.0);
+        mask_outside(&mut d, as_unsigned(9200.0, &NcType::Short), as_unsigned(-9536.0, &NcType::Short), 65535.0, None);
         assert_eq!(d.to_f64_vec(), vec![65535.0, 9200.0, 32197.0, 56000.0, 65535.0, 65535.0]);
     }
 
@@ -2303,5 +2364,298 @@ mod tests {
         }
         assert_eq!(sparse_storage.read_count(), wide_rows);
         assert_eq!(sparse_storage.bytes_read_count(), wide_rows as u64);
+    }
+
+    #[test]
+    fn preserves_exact_64_bit_integer_fill_values_and_masks() {
+        use crate::multidim::{Array, ArrayInfo, Buffer, Dataset as MdDataset, Dimension, Group, NetcdfWriter};
+        use crate::{DataType, FloatReadOptions, LazyRaster, Raster, RasterConfig, RasterWriteOptions, ResampledReadOptions, Window};
+        use serde_json::json;
+
+        #[derive(Clone, Copy)]
+        enum Case {
+            Signed { label: &'static str, fill: i64, adj: i64 },
+            Unsigned { label: &'static str, fill: u64, adj: u64 },
+        }
+        impl Case {
+            fn label(self) -> &'static str {
+                match self {
+                    Self::Signed { label, .. } | Self::Unsigned { label, .. } => label,
+                }
+            }
+            fn dt(self) -> DataType {
+                match self {
+                    Self::Signed { .. } => DataType::I64,
+                    Self::Unsigned { .. } => DataType::U64,
+                }
+            }
+            fn i128_val(self) -> i128 {
+                match self {
+                    Self::Signed { fill, .. } => i128::from(fill),
+                    Self::Unsigned { fill, .. } => i128::from(fill),
+                }
+            }
+            fn adj_f64(self) -> f64 {
+                match self {
+                    Self::Signed { adj, .. } => adj as f64,
+                    Self::Unsigned { adj, .. } => adj as f64,
+                }
+            }
+            fn data(self) -> RasterData {
+                match self {
+                    Self::Signed { fill, adj, .. } => RasterData::I64(vec![fill, adj, fill, 10]),
+                    Self::Unsigned { fill, adj, .. } => RasterData::U64(vec![fill, adj, fill, 10]),
+                }
+            }
+            fn bytes_le(self) -> Vec<u8> {
+                match self.data() {
+                    RasterData::I64(v) => v.into_iter().flat_map(i64::to_le_bytes).collect(),
+                    RasterData::U64(v) => v.into_iter().flat_map(u64::to_le_bytes).collect(),
+                    _ => unreachable!(),
+                }
+            }
+        }
+
+        let cases = [
+            Case::Signed { label: "nc_fill_i64", fill: -9_223_372_036_854_775_806, adj: i64::MIN },
+            Case::Unsigned { label: "nc_fill_u64", fill: 18_446_744_073_709_551_614, adj: u64::MAX },
+            Case::Signed { label: "pos_2p53_plus_1_i64", fill: 9_007_199_254_740_993, adj: 9_007_199_254_740_992 },
+            Case::Signed { label: "neg_2p53_plus_1_i64", fill: -9_007_199_254_740_993, adj: -9_007_199_254_740_992 },
+            Case::Unsigned { label: "pos_2p53_plus_1_u64", fill: (1 << 53) + 1, adj: 1 << 53 },
+        ];
+
+        let write_nc = |path: &Path, case: Case, attrs: serde_json::Value, attr_type: Option<&str>| {
+            let dim = |name: &str, size: usize| Dimension {
+                name: name.into(),
+                path: format!("/{name}"),
+                size,
+                unlimited: false,
+                indexing_variable: None,
+            };
+            let dims = vec![dim("y", 1), dim("x", 4)];
+            let mut arr = Array::declare(ArrayInfo {
+                name: "band1".into(),
+                path: "/band1".into(),
+                data_type: case.dt(),
+                dimensions: dims.clone(),
+                chunks: Some(vec![1, 4]),
+                attributes: attrs,
+                coordinates: vec![],
+            })
+            .unwrap();
+            if let Some(name) = attr_type {
+                arr.set_attribute_type(name, case.dt()).unwrap();
+            }
+            let mut root = Group::new("/");
+            root.dimensions = dims;
+            root.arrays = vec![arr];
+            let buf = Buffer { data_type: case.dt(), shape: vec![1, 4], bytes: case.bytes_le() };
+            let mut writer = NetcdfWriter::create(path, &MdDataset { driver: "Memory".into(), root }).unwrap();
+            writer.write_window("/band1", &[0, 0], &buf).unwrap();
+            writer.close().unwrap();
+        };
+
+        let assert_reopened = |path: &Path, case: Case, var: Option<&str>, ctx: &str| {
+            let open_spec = match var {
+                Some(v) => format!("NETCDF:\"{}\":{v}", path.display()),
+                None => path.to_string_lossy().into_owned(),
+            };
+            let ds = crate::open_raster(&open_spec).unwrap();
+            assert_eq!(ds.integer_nodata(), Some(case.i128_val()), "{ctx}: ds.integer_nodata");
+            let f64_ds = ds.read_window_f64(Window::full(4, 1), &FloatReadOptions::default()).unwrap();
+            assert!(f64_ds[0].is_nan() && f64_ds[1] == case.adj_f64() && f64_ds[2].is_nan() && f64_ds[3] == 10.0, "{ctx}: ds f64");
+
+            let mut lazy = LazyRaster::open(&open_spec).unwrap();
+            assert_eq!(lazy.band_integer_nodata(1, None), Some(case.i128_val()), "{ctx}: lazy.band_integer_nodata");
+            assert_eq!(lazy.read_band_mask(1, Window::full(4, 1), None).unwrap(), [0, 255, 0, 255], "{ctx}: band mask");
+            let res_opts = ResampledReadOptions { size: (4, 1), ..Default::default() };
+            assert_eq!(lazy.read_resampled_masks(&res_opts).unwrap(), [0, 255, 0, 255], "{ctx}: resampled mask");
+            let f64_lazy = lazy.read_window_f64(Window::full(4, 1), &FloatReadOptions::default()).unwrap();
+            assert!(
+                f64_lazy[0].is_nan() && f64_lazy[1] == case.adj_f64() && f64_lazy[2].is_nan() && f64_lazy[3] == 10.0,
+                "{ctx}: lazy f64"
+            );
+        };
+
+        let assert_serialized_fill = |path: &Path, var_path: &str, case: Case, check_hdf5_fill: bool, ctx: &str| {
+            let f = NcFile::open(path).unwrap();
+            let v = f.variable(var_path.trim_start_matches('/')).unwrap();
+            let fill = attr(v, "_FillValue").expect("_FillValue attribute must exist");
+            match case {
+                Case::Signed { fill: expected, .. } => assert_eq!(fill, &NcAttrValue::Int64s(vec![expected]), "{ctx}"),
+                Case::Unsigned { fill: expected, .. } => assert_eq!(fill, &NcAttrValue::UInt64s(vec![expected]), "{ctx}"),
+            }
+            if check_hdf5_fill {
+                let h5 = super::super::hdf5::open_file(path).unwrap();
+                let h5_ds = h5.dataset(var_path).unwrap();
+                let fv = h5_ds.fill_value().unwrap();
+                assert!(fv.defined, "{ctx}: hdf5 fill_value must be defined");
+                let raw = fv.value.as_deref().unwrap();
+                match case {
+                    Case::Signed { fill: expected, .. } => assert_eq!(raw, expected.to_le_bytes(), "{ctx}: hdf5 fill bytes"),
+                    Case::Unsigned { fill: expected, .. } => assert_eq!(raw, expected.to_le_bytes(), "{ctx}: hdf5 fill bytes"),
+                }
+            }
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        for (idx, case) in cases.iter().copied().enumerate() {
+            // 1. Explicit `_FillValue` and `missing_value` read + mask + NC4/NC5 write round trips.
+            for (kind, attr_name) in [("fill", "_FillValue"), ("missing", "missing_value")] {
+                let attrs = match case {
+                    Case::Signed { fill, .. } => json!({ attr_name: fill }),
+                    Case::Unsigned { fill, .. } => json!({ attr_name: fill }),
+                };
+                let src = dir.path().join(format!("src_{idx}_{kind}.nc"));
+                write_nc(&src, case, attrs, Some(attr_name));
+                assert_reopened(&src, case, None, &format!("read {kind} {}", case.label()));
+
+                for (fmt, is_nc4) in [("NC4", true), ("NC5", false)] {
+                    let opts = RasterWriteOptions {
+                        driver: Some(RasterDriver::NetCDF),
+                        creation_options: vec![("FORMAT".into(), fmt.into())],
+                        ..Default::default()
+                    };
+                    // `write_raster_dataset`
+                    let ds = crate::open_raster(src.to_str().unwrap()).unwrap();
+                    let dst_ds = dir.path().join(format!("ds_{idx}_{kind}_{fmt}.nc"));
+                    crate::write_raster_dataset(&ds, dst_ds.to_str().unwrap(), &opts).unwrap();
+                    assert_serialized_fill(&dst_ds, "/Band1", case, is_nc4, &format!("write_raster_dataset {kind} {fmt}"));
+                    assert_reopened(&dst_ds, case, None, &format!("reopen write_raster_dataset {kind} {fmt}"));
+
+                    // `LazyRaster::write`
+                    let mut lazy = LazyRaster::open(src.to_str().unwrap()).unwrap();
+                    let dst_lazy = dir.path().join(format!("lazy_{idx}_{kind}_{fmt}.nc"));
+                    lazy.write(dst_lazy.to_str().unwrap(), &opts).unwrap();
+                    assert_serialized_fill(&dst_lazy, "/Band1", case, is_nc4, &format!("LazyRaster::write {kind} {fmt}"));
+                    assert_reopened(&dst_lazy, case, None, &format!("reopen LazyRaster::write {kind} {fmt}"));
+
+                    // `memory::write_raster_bytes`
+                    let mem_bytes = crate::memory::write_raster_bytes(&ds, "out.nc", &opts).unwrap();
+                    let mem_path = dir.path().join(format!("mem_{idx}_{kind}_{fmt}.nc"));
+                    std::fs::write(&mem_path, &mem_bytes).unwrap();
+                    assert_serialized_fill(&mem_path, "/Band1", case, is_nc4, &format!("write_raster_bytes {kind} {fmt}"));
+                    assert_reopened(&mem_path, case, None, &format!("reopen write_raster_bytes {kind} {fmt}"));
+                }
+
+                // `write_netcdf_groups` and `APPEND_SUBDATASET=YES`
+                let ds = crate::open_raster(src.to_str().unwrap()).unwrap();
+                let grp_path = dir.path().join(format!("grp_{idx}_{kind}.nc"));
+                let opts_nc4 = RasterWriteOptions {
+                    driver: Some(RasterDriver::NetCDF),
+                    creation_options: vec![("FORMAT".into(), "NC4".into())],
+                    ..Default::default()
+                };
+                crate::write_netcdf_groups(&[("/g1", &ds)], grp_path.to_str().unwrap(), &opts_nc4).unwrap();
+                assert_serialized_fill(&grp_path, "/g1/Band1", case, true, &format!("write_netcdf_groups {kind}"));
+                assert_reopened(&grp_path, case, Some("/g1/Band1"), &format!("reopen write_netcdf_groups {kind}"));
+
+                let append_opts = RasterWriteOptions {
+                    driver: Some(RasterDriver::NetCDF),
+                    creation_options: vec![
+                        ("FORMAT".into(), "NC4".into()),
+                        ("APPEND_SUBDATASET".into(), "YES".into()),
+                        ("GROUP".into(), "/g2".into()),
+                    ],
+                    ..Default::default()
+                };
+                crate::write_raster_dataset(&ds, grp_path.to_str().unwrap(), &append_opts).unwrap();
+                assert_serialized_fill(&grp_path, "/g1/Band1", case, true, "append keeps g1");
+                assert_serialized_fill(&grp_path, "/g2/Band1", case, true, "append writes g2");
+                assert_reopened(&grp_path, case, Some("/g2/Band1"), "reopen appended g2");
+            }
+
+            // 2. Implicit NC_FILL defaults (for NC_FILL_INT64 / NC_FILL_UINT64).
+            if idx < 2 {
+                let imp = dir.path().join(format!("implicit_{idx}.nc"));
+                write_nc(&imp, case, json!({}), None);
+                assert_reopened(&imp, case, None, "implicit default");
+            }
+        }
+
+        // 3. Precedence and non-integer float attributes:
+        //    `_FillValue` as f64 `2^53` must win over `missing_value` integer `2^53 + 1` and
+        //    NOT set `integer_nodata` (so pixel `2^53` is masked, not `2^53 + 1`).
+        let prec_path = dir.path().join("prec_float_fill.nc");
+        let case_pos = cases[2];
+        // Write raw HDF5 with an F64 `_FillValue` to test float attribute non-integer behavior directly.
+        {
+            use super::super::hdf5_write::{self, Attr, H5Type, Values};
+            let f64_fill_bytes = 9_007_199_254_740_992.0_f64.to_le_bytes().to_vec();
+            let i64_missing_bytes = 9_007_199_254_740_993_i64.to_le_bytes().to_vec();
+            let file = hdf5_write::File {
+                datasets: vec![hdf5_write::Dataset {
+                    name: "band1".into(),
+                    dtype: H5Type::Int { size: 8, signed: true },
+                    shape: Some(vec![1, 4]),
+                    max_shape: None,
+                    data: case_pos.bytes_le(),
+                    fill: vec![0; 8],
+                    storage: Default::default(),
+                    attrs: vec![
+                        Attr {
+                            name: "_FillValue".into(),
+                            dtype: H5Type::Float { size: 8 },
+                            shape: None,
+                            values: Values::Bytes(f64_fill_bytes),
+                        },
+                        Attr {
+                            name: "missing_value".into(),
+                            dtype: H5Type::Int { size: 8, signed: true },
+                            shape: None,
+                            values: Values::Bytes(i64_missing_bytes),
+                        },
+                    ],
+                }],
+                ..Default::default()
+            };
+            std::fs::write(&prec_path, hdf5_write::encode(&file)).unwrap();
+        }
+        let ds_prec = crate::open_raster(prec_path.to_str().unwrap()).unwrap();
+        assert_eq!(ds_prec.integer_nodata(), None, "float _FillValue must not produce integer_nodata");
+        assert_eq!(ds_prec.nodata(), Some(9_007_199_254_740_992.0));
+        let mut lazy_prec = LazyRaster::open(prec_path.to_str().unwrap()).unwrap();
+        assert_eq!(lazy_prec.band_integer_nodata(1, None), None);
+        // Under float comparison (`2^53` as `i64`), only pixel 1 (`2^53`) matches, NOT `2^53 + 1`.
+        assert_eq!(lazy_prec.read_band_mask(1, Window::full(4, 1), None).unwrap(), [255, 0, 255, 255]);
+
+        // 4. `_NoFill` leaves nodata and `integer_nodata` unset.
+        let nofill_path = dir.path().join("nofill.nc");
+        {
+            use super::super::hdf5_write::{self, Attr, H5Type};
+            let file = hdf5_write::File {
+                datasets: vec![hdf5_write::Dataset {
+                    name: "band1".into(),
+                    dtype: H5Type::Int { size: 8, signed: true },
+                    shape: Some(vec![1, 4]),
+                    max_shape: None,
+                    data: cases[0].bytes_le(),
+                    fill: vec![],
+                    storage: Default::default(),
+                    attrs: vec![Attr::text("_NoFill", "true")],
+                }],
+                ..Default::default()
+            };
+            std::fs::write(&nofill_path, hdf5_write::encode(&file)).unwrap();
+        }
+        let ds_nf = crate::open_raster(nofill_path.to_str().unwrap()).unwrap();
+        assert_eq!(ds_nf.nodata(), None);
+        assert_eq!(ds_nf.integer_nodata(), None);
+
+        // 5. `mask_outside` preserves exact 64-bit integer nodata on out-of-range values.
+        let mut out_of_range = RasterData::I64(vec![9_007_199_254_740_992, 0, 10]);
+        mask_outside(&mut out_of_range, 0.0, 10.0, 9_007_199_254_740_993.0, Some(9_007_199_254_740_993));
+        assert!(matches!(out_of_range, RasterData::I64(ref v) if v == &[9_007_199_254_740_993, 0, 10]));
+
+        // 6. Non-extended netCDF-3 classic format still converts I64 to F64 cleanly without failing.
+        let cfg = RasterConfig { cols: 4, rows: 1, bands: 1, data_type: DataType::I64, nodata: 0.0, ..Default::default() };
+        let mut ds_classic =
+            RasterDataset::with_driver(Raster::from_data_native(cfg, cases[2].data()).unwrap(), RasterDriver::NetCDF, true);
+        ds_classic.set_integer_nodata(Some(cases[2].i128_val()));
+        let classic_path = dir.path().join("classic.nc");
+        crate::write_raster_dataset(&ds_classic, classic_path.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+        let ds_classic_reopened = crate::open_raster(classic_path.to_str().unwrap()).unwrap();
+        assert_eq!(ds_classic_reopened.raster.data_type, DataType::F64);
+        assert_eq!(ds_classic_reopened.integer_nodata(), None);
     }
 }

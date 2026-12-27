@@ -630,12 +630,11 @@ fn translate_pixels(
         }
     };
     let retained = crate::dataset::fallible::len(&[n, bands.len().saturating_sub(1), out_type.size_bytes()], "translated bands")?;
-    let small_integer = matches!(out_type, DataType::U8 | DataType::I8 | DataType::U16 | DataType::I16 | DataType::U32 | DataType::I32);
+    let exact_integer = !matches!(out_type, DataType::F32 | DataType::F64);
     for (k, &b) in bands.iter().enumerate() {
         if in_place {
-            // Converted as the copy below converts them. That changes no integer of 32 bits or less, which the
-            // compiler does not see.
-            if small_integer {
+            // Converted as the copy below converts them: integers keep their native values.
+            if exact_integer {
                 continue;
             }
             crate::pixel::with_data!(&mut out, v => {
@@ -718,7 +717,29 @@ fn translate_pixels(
         // profile does); rescaled values (`-scale`) are not saturated. The fill and the nodata
         // value stay as GDAL keeps them: the fill converted as a cast, the nodata as given.
         let saturate = modern && !complex && r.data_type == DataType::F64 && out_type == DataType::F32;
-        // Written in the output's type, converted as they are stored.
+        // Written in the output's type, converted as they are stored. Nearest same-type copies of
+        // 64-bit integers bypass `f64` so values above `2^53` (and exact nodata fills) stay exact.
+        let src_band_len = r.cols * r.rows;
+        let src_band_start = (b - 1) * src_band_len;
+        if !complex && nearest && out_type == r.data_type && matches!(out_type, DataType::I64 | DataType::U64) {
+            let exact_nd = o.assign_nodata.is_none().then(|| ds.band_integer_nodata(b)).flatten();
+            match (&r.data, &mut out) {
+                (RasterData::I64(src_vals), RasterData::I64(dst_vals)) => {
+                    let fill_i64 = exact_nd.and_then(|v| i64::try_from(v).ok()).unwrap_or(fill as i64);
+                    let band = &mut dst_vals[k * n..(k + 1) * n];
+                    band.fill(fill_i64);
+                    read.read_native_nearest(&src_vals[src_band_start..src_band_start + src_band_len], ow, oh, band)?;
+                }
+                (RasterData::U64(src_vals), RasterData::U64(dst_vals)) => {
+                    let fill_u64 = exact_nd.and_then(|v| u64::try_from(v).ok()).unwrap_or(fill as u64);
+                    let band = &mut dst_vals[k * n..(k + 1) * n];
+                    band.fill(fill_u64);
+                    read.read_native_nearest(&src_vals[src_band_start..src_band_start + src_band_len], ow, oh, band)?;
+                }
+                _ => unreachable!("output type matches source 64-bit integer type"),
+            }
+            continue;
+        }
         crate::pixel::with_data!(&mut out, v => {
             let band = &mut v[k * n..(k + 1) * n];
             band.iter_mut().for_each(|x| *x = fill as _);
@@ -795,6 +816,13 @@ fn translate_pixels(
         Vec::new()
     };
     profile.band_nodata = out_nodata;
+    if o.assign_nodata.is_some() || out_type != r.data_type || o.scale.is_some() || o.exponent.is_some() || !nearest {
+        profile.integer_nodata = None;
+        profile.band_integer_nodata.clear();
+    } else {
+        profile.band_integer_nodata = bands.iter().map(|&b| ds.band_integer_nodata(b)).collect();
+        profile.integer_nodata = profile.band_integer_nodata.first().copied().flatten();
+    }
     // `plan_lazy` sets the items of outputs read from a `LazyRaster` itself, with the overview
     // selected.
     res.raster.metadata = translated_items(ds, o, win, (full_cols, full_rows), &bands, overview);

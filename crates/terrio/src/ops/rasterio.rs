@@ -109,6 +109,14 @@ impl ResampledWindow {
                 *m = gdal_overview::nodata_mask(&band, nd);
             }
         }
-        r.read_rows_cancellable(src, region, bands, &masks, gdal_overview::BandResampling { nodata, palette: &[] }, 0..self.buf.1, cancel)
+        r.read_rows_cancellable(
+            src,
+            region,
+            bands,
+            &masks,
+            gdal_overview::BandResampling { nodata, integer_nodata: None, palette: &[] },
+            0..self.buf.1,
+            cancel,
+        )
     }
 }

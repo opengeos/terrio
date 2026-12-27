@@ -1090,9 +1090,10 @@ pub(crate) mod codec {
     fn write_zarr(ds: &RasterDataset, options: &RasterWriteOptions, name: &str) -> Result<Vec<u8>> {
         let mount = crate::memfs::Mount::new(std::iter::empty())?;
         let dir = mount.join(&format!("{name}.zarr"))?;
-        crate::drivers::zarr::write_with(
+        crate::drivers::zarr::write_with_integer_nodata(
             &ds.raster,
             ds.nodata(),
+            ds.integer_nodata(),
             &dir,
             options.compression.as_deref(),
             &options.creation_options,
@@ -1141,6 +1142,7 @@ pub(crate) mod codec {
                     ))
                 })?;
                 // Complex bands as complex samples, as the file writer stores them.
+                opts.integer_nodata = crate::dataset::exact_nodata(ds.integer_nodata(), opts.nodata);
                 opts.complex = ds.complex;
                 opts.band_nodata = ds.resolved_band_nodata();
                 encode(&ds.raster, &opts)
@@ -1194,7 +1196,7 @@ pub(crate) mod codec {
                     chunking: co("CHUNKING"),
                     group: co("GROUP"),
                 };
-                crate::drivers::netcdf_write::to_bytes(&ds.raster, ds.nodata(), &o)
+                crate::drivers::netcdf_write::to_bytes(&ds.raster, ds.nodata(), ds.integer_nodata(), &o)
             }
             #[cfg(feature = "zarr")]
             RasterDriver::Zarr => write_zarr(ds, options, table),

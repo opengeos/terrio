@@ -4,6 +4,7 @@ Each case writes a store, then a region of it, and reads the result back with te
 zarr-python: it must be the array of the store with the region replaced.
 """
 
+import json
 import os
 import tempfile
 
@@ -563,7 +564,7 @@ def test_a_zarr_v3_store_with_dotted_chunk_keys_takes_a_region_of_an_array_witho
     np.testing.assert_array_equal(_read_terrio(str(path))[0], expected)
 
 
-def test_an_integer_fill_value_that_a_float_cannot_hold_is_refused(tmp_path):
+def test_an_exact_64bit_integer_fill_value_is_preserved_and_out_of_range_is_refused(tmp_path):
     path = str(tmp_path / "u.zarr")
     zarr.create_array(
         path,
@@ -573,8 +574,17 @@ def test_an_integer_fill_value_that_a_float_cannot_hold_is_refused(tmp_path):
         fill_value=9007199254740993,
         zarr_format=2,
     )
-    with pytest.raises(terrio.errors.UnsupportedError, match="fill value"):
-        _terrio.ZarrWriter.open(path)
+    writer = _terrio.ZarrWriter.open(path)
+    # All-fill chunk (2^53 + 1) is omitted; adjacent valid chunk (2^53) is written.
+    writer.write_block(np.full((1, 8, 8), 9007199254740993, dtype=np.uint64), 0, 0, 0)
+    writer.write_block(np.full((1, 8, 8), 9007199254740992, dtype=np.uint64), 0, 0, 8)
+    writer.finish()
+    assert not (tmp_path / "u.zarr" / "0.0").exists()
+    assert (tmp_path / "u.zarr" / "0.1").exists()
+    arr = zarr.open_array(path, mode="r")[:]
+    assert np.all(arr[:8, :8] == 9007199254740993)
+    assert np.all(arr[:8, 8:16] == 9007199254740992)
+
     ok = str(tmp_path / "ok.zarr")
     zarr.create_array(
         ok,
@@ -585,6 +595,27 @@ def test_an_integer_fill_value_that_a_float_cannot_hold_is_refused(tmp_path):
         zarr_format=2,
     )
     _terrio.ZarrWriter.open(ok)
+
+    # An out-of-range integer fill value that the array's 64-bit integer type cannot represent
+    # is still refused.
+    bad = tmp_path / "bad.zarr"
+    bad.mkdir()
+    (bad / ".zarray").write_text(
+        json.dumps(
+            {
+                "zarr_format": 2,
+                "shape": [16, 16],
+                "chunks": [8, 8],
+                "dtype": "<i8",
+                "compressor": None,
+                "fill_value": 18446744073709551614,
+                "order": "C",
+                "filters": None,
+            }
+        )
+    )
+    with pytest.raises(terrio.errors.UnsupportedError, match="fill value"):
+        _terrio.ZarrWriter.open(str(bad))
 
 
 def test_an_array_without_nodata_is_refused_by_a_zarr_v2_store_that_has_one(tmp_path):

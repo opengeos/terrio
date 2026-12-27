@@ -192,6 +192,7 @@ pub(crate) struct StripWriter {
     bands: usize,
     width: usize,
     nodata_pam: Option<Vec<Option<f64>>>,
+    integer_nodata_pam: Option<Vec<Option<i128>>>,
     band_metadata_pam: Option<Vec<crate::BandMetadata>>,
     band1_color_table_pam: Option<Vec<[u8; 4]>>,
     source_mask: bool,
@@ -302,6 +303,7 @@ impl StripWriter {
         // would hold, never against the old file's.
         let pam = needs_pam || (aux_exists && !existed);
         let nodata_pam: Option<Vec<Option<f64>>> = pam.then(|| (1..=bands).map(|b| header.band_nodata(b)).collect());
+        let integer_nodata_pam: Option<Vec<Option<i128>>> = pam.then(|| (1..=bands).map(|b| header.band_integer_nodata(b)).collect());
         let sparse_check: Option<Vec<Option<f64>>> =
             (needs_pam || aux_exists).then(|| (1..=bands).map(|b| header.band_nodata(b)).collect());
         let has_categories = options.band_metadata.iter().any(|b| !b.categories.is_empty());
@@ -373,6 +375,7 @@ impl StripWriter {
                 bands,
                 width,
                 nodata_pam,
+                integer_nodata_pam,
                 band_metadata_pam,
                 band1_color_table_pam,
                 source_mask,
@@ -394,6 +397,7 @@ impl StripWriter {
             bands,
             width,
             nodata_pam: None,
+            integer_nodata_pam: None,
             band_metadata_pam: None,
             band1_color_table_pam: None,
             source_mask,
@@ -419,6 +423,7 @@ impl StripWriter {
             bands,
             width,
             nodata_pam: None,
+            integer_nodata_pam: None,
             band_metadata_pam: None,
             band1_color_table_pam: None,
             source_mask: false,
@@ -542,12 +547,23 @@ impl StripWriter {
             if let Some(remote) = self.remote.take() {
                 return remote.send();
             }
-            let (nodata, metadata, table) =
-                (self.nodata_pam.as_deref(), self.band_metadata_pam.as_deref(), self.band1_color_table_pam.as_deref());
+            let (nodata, integer_nodata, metadata, table) = (
+                self.nodata_pam.as_deref(),
+                self.integer_nodata_pam.as_deref(),
+                self.band_metadata_pam.as_deref(),
+                self.band1_color_table_pam.as_deref(),
+            );
             let pam = nodata.is_some() || metadata.is_some();
             let Some(staged) = self.staged.take() else {
                 if pam {
-                    crate::drivers::common::write_band_pam(std::path::Path::new(&self.path), nodata, metadata, table, self.existed)?;
+                    crate::drivers::common::write_band_pam(
+                        std::path::Path::new(&self.path),
+                        nodata,
+                        integer_nodata,
+                        metadata,
+                        table,
+                        self.existed,
+                    )?;
                 }
                 return Ok(());
             };
@@ -556,7 +572,7 @@ impl StripWriter {
             let xml = if pam {
                 let aux = format!("{}.aux.xml", self.path);
                 let old = crate::drivers::common::read_pam_bytes(std::path::Path::new(&aux), self.existed)?;
-                Some(crate::drivers::common::band_pam_xml(&old, nodata, metadata, table)?)
+                Some(crate::drivers::common::band_pam_xml(&old, nodata, integer_nodata, metadata, table)?)
             } else {
                 None
             };
@@ -642,7 +658,7 @@ impl Tiff {
             return Ok(None);
         }
         // Compressions only wbraster encodes are written whole.
-        let Some(mut opts) = TiffOptions::from_write_options(options, cog, crate::dataset::tiff_nodata(header))? else { return Ok(None) };
+        let Some(mut opts) = TiffOptions::from_dataset(options, cog, header)? else { return Ok(None) };
         // Copying a source's overviews, or area-matched overviews, need the whole raster, as
         // `cog_rows` requires.
         if cog && (opts.source_overviews.is_some() || opts.cog_area_matched.is_some()) {

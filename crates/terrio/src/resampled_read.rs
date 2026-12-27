@@ -28,7 +28,7 @@
 
 use crate::cancel::Cancellation;
 use crate::cog::{MAX_PREFETCH_CHUNKS, read_bands};
-use crate::dataset::fallible;
+use crate::dataset::{exact_nodata, fallible};
 use crate::drivers::gdal_overview::{BandResampling, Method, ResampledRead, Sample, nbits_max};
 use crate::ops::Resampling;
 use crate::ops::overview::OverviewSelection;
@@ -794,6 +794,7 @@ impl LazyRaster {
             None
         };
         let mut dataset = self.window_dataset(&read.bands, nodata, data, read.buf, geo_transform, gcp, whole)?;
+        self.apply_integer_nodata(&mut dataset, &read.bands, read.fixed.flatten());
         if let Some(colors) = colors {
             dataset.color_table = colors;
         }
@@ -1068,6 +1069,8 @@ impl LazyRaster {
                     resampled.max = maxima.last().copied().flatten();
                 }
                 let nodata = self.level_band_nodata(&bands, request.level);
+                let integer_nodata: Vec<Option<i128>> =
+                    bands.iter().zip(&nodata).map(|(&b, &nd)| exact_nodata(self.band_integer_nodata(b, request.level), nd)).collect();
                 if bands.iter().zip(&nodata).zip(&palettes).any(|((&band, &value), palette)| {
                     !palette.is_empty()
                         && value.is_some_and(|value| match self.band_data_type(band) {
@@ -1084,7 +1087,7 @@ impl LazyRaster {
                 let working_type = read.working_type;
                 let source_bytes = self.band_data_type(bands[0]).size_bytes();
                 let sample_bytes = working_type.map_or(source_bytes, |dtype| source_bytes + dtype.size_bytes());
-                resample(&resampled, &nodata, maxima.as_deref(), &palettes, sample_bytes, read.cancel.as_ref(), &mut |w| {
+                resample(&resampled, &nodata, &integer_nodata, maxima.as_deref(), &palettes, sample_bytes, read.cancel.as_ref(), &mut |w| {
                     let mut data = self.read_window_for_resampling_with_cancel(w, &options, read.cancel.as_ref())?;
                     let masks = self.weights(w, request.level, &bands, kinds, &nodata, &data)?;
                     if let Some(dtype) = working_type.filter(|&dtype| dtype != data.data_type()) {
@@ -1353,7 +1356,7 @@ impl LazyRaster {
             self.prefetch_mask_band_window(Window::new(x, y, w, h), request.level)?;
             let max = self.mask_band_bits().and_then(|bits| nbits_max(u32::from(bits), DataType::U8));
             let resampled = resampled_read(read, request, false, block.0, max);
-            resample(&resampled, &[None], None, &[], 1, read.cancel.as_ref(), &mut |w| {
+            resample(&resampled, &[None], &[None], None, &[], 1, read.cancel.as_ref(), &mut |w| {
                 Ok((RasterData::U8(self.read_mask_band(w, request.level, sampling)?), vec![None]))
             })?
         };
@@ -1402,7 +1405,7 @@ impl LazyRaster {
             self.prefetch_window(Window::new(x, y, w, h), &options)?;
             let block_width = self.level_block_size(request.level).map_or(request.size.0, |b| b.0);
             let resampled = resampled_read(read, request, false, block_width, None);
-            resample(&resampled, &[None], None, &[], 1, read.cancel.as_ref(), &mut |w| Ok((rescaled(self, w)?, vec![None])))?
+            resample(&resampled, &[None], &[None], None, &[], 1, read.cancel.as_ref(), &mut |w| Ok((rescaled(self, w)?, vec![None])))?
         };
         Ok(alpha_mask(&data))
     }
@@ -1792,9 +1795,11 @@ type Weighted = (RasterData, Vec<Option<Vec<u8>>>);
 /// time: `(bands, rows, cols)`. Bands read band by band take their own nodata value from
 /// `nodata` and their palette from `palettes` (empty when not paletted); materialized sources
 /// also supply each band's declared sample maximum.
+#[allow(clippy::too_many_arguments)]
 fn resample(
     resampled: &ResampledRead,
     nodata: &[Option<f64>],
+    integer_nodata: &[Option<i128>],
     maxima: Option<&[Option<f64>]>,
     palettes: &[Arc<[[u8; 4]]>],
     sample_bytes: usize,
@@ -1843,7 +1848,7 @@ fn resample(
                     request.max = maxima[b];
                 }
                 let palette = palettes.get(b).map_or(&[][..], |colors| &colors[..]);
-                let band = BandResampling { nodata: nodata[b], palette };
+                let band = BandResampling { nodata: nodata[b], integer_nodata: integer_nodata[b], palette };
                 parts.push(request.read_rows_cancellable(&band_of(&src, b, n), region, 1, &masks[b..b + 1], band, rows.clone(), cancel)?);
             }
             concat(parts)
@@ -1997,14 +2002,6 @@ fn concat(parts: Vec<RasterData>) -> RasterData {
         at += part.len();
     }
     out
-}
-
-/// The exact Int64/UInt64 nodata `native` when it is the value the float `nodata` was rounded
-/// from, else `None`. A GeoTIFF's float nodata is its integer tag as `f64`, so they agree when
-/// both come from one tag; a float value inherited from elsewhere (a `.ovr` level of a non-TIFF
-/// base takes the base's per-band nodata) keeps the float comparison.
-fn exact_nodata(native: Option<i128>, nodata: Option<f64>) -> Option<i128> {
-    native.filter(|&v| nodata == Some(v as f64))
 }
 
 /// The mask GDAL's `GDALNoDataMaskBand` gives band `band` (of `n` values) of a buffer: 0 where

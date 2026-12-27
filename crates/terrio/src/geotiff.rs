@@ -53,6 +53,8 @@ pub(crate) struct GeoTags {
     pub integer_nodata: Option<i128>,
     /// One-based nodata overrides from PAM.
     pub band_nodata: Vec<(usize, f64)>,
+    /// One-based exact 64-bit integer nodata overrides from PAM.
+    pub band_integer_nodata: Vec<(usize, i128)>,
     /// For palette images, the file offsets of the `PhotometricInterpretation` values, in every
     /// image (overviews included).
     pub palette_photometric_offsets: Vec<u64>,
@@ -933,8 +935,12 @@ impl GeoTags {
         let Some(pam) = crate::drivers::common::read_pam(path) else {
             return false;
         };
-        self.nodata = self.nodata.or(pam.dataset_nodata);
+        if self.nodata.is_none() {
+            self.nodata = pam.dataset_nodata;
+            self.integer_nodata = pam.dataset_integer_nodata;
+        }
         self.band_nodata = pam.band_nodata;
+        self.band_integer_nodata = pam.band_integer_nodata;
         // The sidecar's color table, color interpretations, categories and RAT override the file's,
         // as GDAL reads them.
         for (band, table) in pam.band_color_table {
@@ -3445,6 +3451,7 @@ pub(crate) fn read_geotiff_with_limits(path: &std::path::Path, limits: crate::co
     let raster = crate::pixel::raster_from_data(cfg, data)?;
     let has_nodata = tags.nodata.is_some();
     let mut ds = crate::RasterDataset::with_driver(raster, crate::formats::RasterDriver::GTiff, has_nodata);
+    ds.integer_nodata = tags.integer_nodata;
     ds.complex = complex;
     ds.set_sample_bits(stored_bits);
     ds.band_metadata = tags.band_properties.clone();
@@ -3458,6 +3465,16 @@ pub(crate) fn read_geotiff_with_limits(path: &std::path::Path, limits: crate::co
             .map(|r| {
                 let b = r / parts + 1;
                 tags.band_nodata.iter().find(|(i, _)| *i == b).map(|(_, v)| *v).or(tags.nodata)
+            })
+            .collect();
+        ds.band_integer_nodata = (0..samples)
+            .map(|r| {
+                let b = r / parts + 1;
+                if tags.band_nodata.iter().any(|(i, _)| *i == b) {
+                    tags.band_integer_nodata.iter().find(|(i, _)| *i == b).map(|(_, v)| *v)
+                } else {
+                    tags.integer_nodata
+                }
             })
             .collect();
         ds.has_nodata = ds.band_nodata[0].is_some();
