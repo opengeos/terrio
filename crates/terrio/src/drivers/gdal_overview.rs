@@ -474,6 +474,10 @@ pub(crate) trait Sample: Pixel {
     /// The mode kernel's value for empty windows (its type is unsigned for signed integers of 16
     /// bits and more, as `GDALResampleChunk_Mode` dispatches them).
     fn mode_nodata(nd: Option<f64>) -> Self;
+    /// Exact 64-bit integer nodata value when `Self` is `i64` or `u64` and `nd` fits.
+    fn exact_nodata(_nd: Option<i128>) -> Option<Self> {
+        None
+    }
     /// `IsSame` of the mode kernel.
     fn same(self, other: Self) -> bool {
         self == other
@@ -505,6 +509,9 @@ macro_rules! unsigned_sample {
             }
             fn mode_nodata(nd: Option<f64>) -> Self {
                 nd.filter(|n| Self::nodata_in_range(*n)).map_or(0, |n| n as $t)
+            }
+            fn exact_nodata(nd: Option<i128>) -> Option<Self> {
+                (Self::DT == DataType::U64).then(|| nd.and_then(|v| <$t>::try_from(v).ok())).flatten()
             }
         }
     };
@@ -545,6 +552,9 @@ macro_rules! signed_sample {
                     Some(n) if n >= <$ut>::MIN as f64 && n <= <$ut>::MAX as f64 => (n as $ut) as $t,
                     _ => 0,
                 }
+            }
+            fn exact_nodata(nd: Option<i128>) -> Option<Self> {
+                (Self::DT == DataType::I64).then(|| nd.and_then(|v| <$t>::try_from(v).ok())).flatten()
             }
         }
     };
@@ -655,6 +665,9 @@ struct Args<'a> {
     /// The source's validity, 0 or 255 per pixel (`pabyChunkNodataMask`).
     mask: Option<&'a [u8]>,
     nodata: Option<f64>,
+    /// Exact 64-bit integer nodata for `Int64`/`UInt64` bands when invalid output pixels should
+    /// retain the exact integer sentinel rather than its `f64`-rounded projection.
+    integer_nodata: Option<i128>,
     /// The overview's data type (`eOvrDataType`).
     dt: DataType,
     /// The largest value of the overview's `NBITS`-bit samples, which cubic, cubic spline and
@@ -1290,11 +1303,12 @@ fn convolution<T: ConvSrc>(method: Method, a: &Args, chunk: &[T]) -> Vec<f64> {
                     ws += dw;
                     j += dst_w;
                 }
+                let invalid_fill = if a.integer_nodata.is_some() { f64::NAN } else { twork(nodata, T::SINGLE) };
                 if neg && best.max(run) < n as i64 / 2 {
-                    *o = twork(nodata, T::SINGLE);
+                    *o = invalid_fill;
                     continue;
                 }
-                *o = if ws > 0.0 { replace.apply(twork(v / ws, T::SINGLE)) } else { twork(nodata, T::SINGLE) };
+                *o = if ws > 0.0 { replace.apply(twork(v / ws, T::SINGLE)) } else { invalid_fill };
             }
         }
     });
@@ -1663,7 +1677,7 @@ fn average<T: AvgSrc>(rms: bool, a: &Args, chunk: &[T]) -> Vec<f64> {
                         total_w += line_w * wy;
                     }
                     if count == 0 {
-                        *o = nd_t.d();
+                        *o = if a.integer_nodata.is_some() { f64::NAN } else { nd_t.d() };
                         continue;
                     }
                     (total, total_w, 1.0)
@@ -1689,7 +1703,7 @@ fn average<T: AvgSrc>(rms: bool, a: &Args, chunk: &[T]) -> Vec<f64> {
 /// `GDALResampleChunk_ModeT`.
 fn mode<T: Sample>(a: &Args, chunk: &[T]) -> Vec<T> {
     let has_nd = a.nodata.is_some();
-    let nd_t = T::mode_nodata(a.nodata);
+    let nd_t = T::exact_nodata(a.integer_nodata).unwrap_or_else(|| T::mode_nodata(a.nodata));
     let xn = a.cxn as usize;
     let (right, bottom) = (a.cx0 + a.cxn, a.cy0 + a.cyn);
     let window = |d: i64, ratio: f64, delta: f64, c0: i64, end: i64| {
@@ -1828,7 +1842,7 @@ fn gauss(a: &Args, chunk: &[f64]) -> Vec<f64> {
                     }
                 }
             }
-            *o = if count == 0 { nodata } else { total / count as f64 };
+            *o = if count == 0 { if a.integer_nodata.is_some() { f64::NAN } else { nodata } } else { total / count as f64 };
         }
     });
     out
@@ -1872,9 +1886,19 @@ fn resample_block<T: Sample>(method: Method, a: &Args, win: &Vec<T>, palette: &[
     let Some(wt) = work(method, T::DT) else {
         return if method == Method::Mode { mode(a, win) } else { near(a, win) };
     };
+    let exact_nd = T::exact_nodata(a.integer_nodata);
+    let to_sample = |v: f64, single: bool| {
+        if v.is_nan()
+            && let Some(exact) = exact_nd
+        {
+            exact
+        } else {
+            T::from_work(v, single)
+        }
+    };
     if method == Method::Gauss {
         // A `double` buffer, converted to the overview's type by `GDALCopyWords`.
-        return gauss(a, &as_work(win, |v| v.to_f64())).into_iter().map(|v| T::from_work(v, false)).collect();
+        return gauss(a, &as_work(win, |v| v.to_f64())).into_iter().map(|v| to_sample(v, false)).collect();
     }
     let mut vals = match wt {
         Work::U8 => run(method, a, &as_work(win, |v| v.to_f64() as u8), palette),
@@ -1889,7 +1913,7 @@ fn resample_block<T: Sample>(method: Method, a: &Args, win: &Vec<T>, palette: &[
         vals.iter_mut().filter(|v| **v > max).for_each(|v| *v = max);
     }
     let single = wt != Work::F64;
-    vals.into_iter().map(|v| T::from_work(v, single)).collect()
+    vals.into_iter().map(|v| to_sample(v, single)).collect()
 }
 
 /// What `GDALRegenerateOverviewsMultiBand` weights each band of a level by when it resamples
@@ -2076,6 +2100,7 @@ fn block_row_t<T: Sample>(
             dy1: (ys.dst0 + ys.dst_n) as i64,
             mask: mask.as_deref(),
             nodata,
+            integer_nodata: None,
             dt: T::DT,
             max: None,
             nan_aware: plan.nan_aware,
@@ -2162,6 +2187,7 @@ pub(crate) struct ResampledRead {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct BandResampling<'a> {
     pub(crate) nodata: Option<f64>,
+    pub(crate) integer_nodata: Option<i128>,
     pub(crate) palette: &'a [[u8; 4]],
 }
 
@@ -2330,8 +2356,11 @@ impl ResampledRead {
         let (bw, bh) = self.buf;
         let (rx0, ry0, rw, rh) = region;
         let nodata = if self.dataset { None } else { inputs.nodata };
-        // A fully masked block: the nodata value (0 without), as `GDALCopyWords` converts it.
-        let fill = if self.dataset { T::default() } else { T::from_work(nodata.unwrap_or(0.0), false) };
+        let exact_nd = if self.dataset { None } else { T::exact_nodata(inputs.integer_nodata) };
+        let integer_nodata = exact_nd.and(inputs.integer_nodata);
+        // A fully masked block: the nodata value (0 without), preserving exact 64-bit integer
+        // sentinels when provided.
+        let fill = if self.dataset { T::default() } else { exact_nd.unwrap_or_else(|| T::from_work(nodata.unwrap_or(0.0), false)) };
         let blocks: Vec<ReadBlock> = g.blocks.iter().filter(|k| rows.contains(&k.dy0)).copied().collect();
         let jobs: Vec<(usize, ReadBlock)> = (0..bands).flat_map(|b| blocks.iter().map(move |k| (b, *k))).collect();
         let parts = crate::par::map_range(jobs.len(), |j| {
@@ -2377,6 +2406,7 @@ impl ResampledRead {
                 dy1: (k.dy0 + k.dyn_) as i64 + g.vy.unwrap_or(0),
                 mask: mask.as_deref(),
                 nodata,
+                integer_nodata,
                 dt: T::DT,
                 max: self.max,
                 nan_aware: self.nan_aware,

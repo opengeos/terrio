@@ -658,11 +658,7 @@ fn external_overview_template(src: &mut LazyRaster) -> Directory {
         dir.set(Entry::new(338, &Value::Shorts(extra), false));
     }
     if let Some(nodata) = src.nodata() {
-        dir.set(Entry::new(
-            42113,
-            &Value::Ascii(gw::format_nodata_with_integer(nodata, src.band_integer_nodata(1, None), data_type)),
-            false,
-        ));
+        dir.set(Entry::new(42113, &Value::Ascii(gw::format_nodata_for(nodata, data_type)), false));
     }
     dir
 }

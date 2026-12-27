@@ -143,7 +143,8 @@ def run_terrio_convert(terrio: str, src: Path, dst: Path, fmt: str | None = None
         cmd += ["--co", opt]
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
-        return (proc.stderr or proc.stdout).strip().splitlines()[-1]
+        lines = (proc.stderr or proc.stdout).strip().splitlines()
+        return lines[-1] if lines else f"exit status {proc.returncode}"
     return None
 
 

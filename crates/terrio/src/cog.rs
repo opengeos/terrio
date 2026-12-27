@@ -1858,7 +1858,7 @@ impl LazyRaster {
         }
     }
 
-    /// Exact integer nodata from native TIFF tags. PAM overrides remain f64 metadata.
+    /// Exact 64-bit integer nodata from native TIFF tags or PAM `<NoDataValue>` overrides.
     pub(crate) fn band_integer_nodata(&self, band: usize, overview: Option<usize>) -> Option<i128> {
         if let (Some(ovr), Some(i)) = (&self.sidecar_ovr, overview)
             && let Some(&(_, idx)) = ovr.levels.get(i)
@@ -1873,10 +1873,15 @@ impl LazyRaster {
                     .band_integer_nodata(band, overview)
                     .or_else(|| overview.is_none().then(|| ds.band_integer_nodata(band)).flatten());
             }
-            Inner::Memory(ds) => return ds.band_integer_nodata(band),
+            Inner::Memory(ds) => return overview.is_none().then(|| ds.band_integer_nodata(band)).flatten(),
         };
         let tags = tiff.tags_at_level(overview.map_or(0, |i| i + 1));
-        if tags.band_nodata.iter().any(|(b, _)| *b == band) { None } else { tags.integer_nodata }
+        let raw = if tags.band_nodata.iter().any(|(b, _)| *b == band) {
+            tags.band_integer_nodata.iter().find(|(b, _)| *b == band).map(|(_, v)| *v)
+        } else {
+            tags.integer_nodata
+        };
+        crate::dataset::exact_nodata_for_type(raw, self.level_band_nodata(&[band], overview)[0], self.band_data_type(band))
     }
 
     /// The declared type of one band (numbered from 1), when the source declares per-band types
@@ -6025,8 +6030,16 @@ pub(crate) fn nodata_filled(
         }
     }
     for (output_band, band) in bands.iter().enumerate() {
-        if let Some((_, nodata)) = tags.band_nodata.iter().find(|(b, _)| *b == (band - 1) / parts + 1) {
-            crate::pixel::with_data!(&mut out, values => values[output_band * plane..(output_band + 1) * plane].fill(*nodata as _));
+        let b = (band - 1) / parts + 1;
+        if let Some((_, nodata)) = tags.band_nodata.iter().find(|(i, _)| *i == b) {
+            let exact = tags.band_integer_nodata.iter().find(|(i, _)| *i == b).map(|(_, v)| *v);
+            match (&mut out, crate::dataset::exact_nodata_for_type(exact, Some(*nodata), data_type)) {
+                (RasterData::I64(values), Some(v)) => values[output_band * plane..(output_band + 1) * plane].fill(v as i64),
+                (RasterData::U64(values), Some(v)) => values[output_band * plane..(output_band + 1) * plane].fill(v as u64),
+                _ => {
+                    crate::pixel::with_data!(&mut out, values => values[output_band * plane..(output_band + 1) * plane].fill(*nodata as _));
+                }
+            }
         }
     }
     Ok(out)

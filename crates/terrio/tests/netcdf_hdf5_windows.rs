@@ -168,6 +168,9 @@ fn repository_files() -> Vec<String> {
 fn description(ds: &RasterDataset) -> String {
     let mut d = ds.clone();
     d.raster.data = RasterData::new_filled(d.raster.data_type, 0, 0.0);
+    if let Some(int_nd) = ds.integer_nodata() {
+        d.set_integer_nodata(Some(int_nd));
+    }
     d.band_nodata = (1..=d.raster.bands).map(|b| ds.band_nodata(b)).collect();
     d.band_metadata.clear();
     format!("{d:?}")
@@ -267,6 +270,9 @@ fn a_variable_opened_by_window_reads_as_it_reads_whole() {
         // windows carry no dataset metadata, as before.
         if lazy.is_lazy() {
             assert_eq!(description(&whole), description(&eager), "{name}");
+            let whole_int: Vec<Option<i128>> = (1..=eager.raster.bands).map(|b| whole.band_integer_nodata(b)).collect();
+            let eager_int: Vec<Option<i128>> = (1..=eager.raster.bands).map(|b| eager.band_integer_nodata(b)).collect();
+            assert_eq!(whole_int, eager_int, "{name}: band_integer_nodata");
         }
         assert_eq!(whole.raster.data.data_type(), eager.raster.data.data_type(), "{name}");
         assert!(same_data(&whole.raster.data, &eager.raster.data), "{name}: the whole variable");

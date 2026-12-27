@@ -14,7 +14,6 @@ use terrio::formats::RasterDriver;
 use terrio::ops::Resampling;
 use terrio::ops::overview::OverviewSelection;
 use terrio::raster::RasterData;
-#[cfg(any(feature = "netcdf-hdf5", feature = "zarr"))]
 use terrio::{DataType, Raster, RasterConfig, RasterDataset};
 use terrio::{
     Dataset, FloatReadOptions, GeoTiffWriter, LazyRaster, RasterWriteOptions, ResampledReadOptions, WholeDataset, Window, WindowOptions,
@@ -1024,21 +1023,153 @@ fn translate_assign_nodata_clears_stale_integer_nodata_and_default_preserves_it(
     let ds = terrio::open_raster(src_path.to_str().unwrap()).unwrap();
     assert_eq!(ds.integer_nodata(), Some(9_007_199_254_740_993));
 
-    // Default materialized translate preserves exact integer nodata.
+    // Default materialized translate preserves exact integer nodata, pixels, and synthesized masks.
     let kept = terrio::ops::translate::translate(&ds, &terrio::ops::translate::TranslateOptions::default()).unwrap();
     assert_eq!(kept.integer_nodata(), Some(9_007_199_254_740_993));
+    case.assert_four_pixels(&kept.raster.data, "translate default pixels");
+    let kept_f64 = kept.read_window_f64(Window::full(4, 1), &FloatReadOptions::default()).unwrap();
+    assert!(kept_f64[0].is_nan() && kept_f64[1] == case.adjacent_f64() && kept_f64[2].is_nan() && kept_f64[3] == 10.0);
     let kept_path = dir.path().join("kept.tif");
     terrio::write_raster_dataset(&kept, kept_path.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
     assert_eq!(read_tiff_gdal_nodata_tag(&std::fs::read(&kept_path).unwrap()).as_deref(), Some("9007199254740993"));
+    assert_lazy_read_and_masks(&mut terrio::open_raster_lazy(kept_path.to_str().unwrap()).unwrap(), case, "translate default reopened");
 
-    // Assigning an adjacent f64-colliding nodata (2^53) must clear stale integer_nodata.
+    // Owned-path translate (via LazyRaster::from(ds) / translate_lazy) also preserves native pixels.
+    let mut mem_lazy = LazyRaster::from(ds.clone());
+    let kept_owned = terrio::ops::translate::translate_lazy(
+        &mut mem_lazy,
+        &terrio::ops::translate::TranslateOptions::default(),
+        OverviewSelection::Auto,
+    )
+    .unwrap();
+    assert_eq!(kept_owned.integer_nodata(), Some(9_007_199_254_740_993));
+    case.assert_four_pixels(&kept_owned.raster.data, "translate_lazy memory pixels");
+
+    // Assigning an adjacent f64-colliding nodata (2^53) must clear stale integer_nodata while
+    // keeping native pixel values intact so 2^53 becomes masked and 2^53 + 1 becomes valid.
     let assigned = terrio::ops::translate::translate(
         &ds,
         &terrio::ops::translate::TranslateOptions { assign_nodata: Some(Some(9_007_199_254_740_992.0)), ..Default::default() },
     )
     .unwrap();
     assert_eq!(assigned.integer_nodata(), None);
+    case.assert_four_pixels(&assigned.raster.data, "translate assign_nodata pixels");
+    let assigned_f64 = assigned.read_window_f64(Window::full(4, 1), &FloatReadOptions::default()).unwrap();
+    assert!(!assigned_f64[0].is_nan() && assigned_f64[1].is_nan() && !assigned_f64[2].is_nan() && assigned_f64[3] == 10.0);
     let assigned_path = dir.path().join("assigned.tif");
     terrio::write_raster_dataset(&assigned, assigned_path.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
     assert_eq!(read_tiff_gdal_nodata_tag(&std::fs::read(&assigned_path).unwrap()).as_deref(), Some("9007199254740992"));
+    let mut reopened_assigned = terrio::open_raster_lazy(assigned_path.to_str().unwrap()).unwrap();
+    case.assert_four_pixels(&reopened_assigned.read().unwrap().raster.data, "translate assign_nodata reopened pixels");
+    assert_eq!(reopened_assigned.read_band_mask(1, Window::full(4, 1), None).unwrap(), [255, 0, 255, 255]);
+}
+
+#[test]
+fn resampled_kernels_preserve_exact_integer_nodata_on_invalid_pixels() {
+    let dir = tempfile::tempdir().unwrap();
+    let nd = TWO_53_PLUS_1_I64;
+
+    // 1. All-nodata 4x4 Int64 TIFF: every resampling kernel must emit exact `nd` (not rounded 2^53).
+    let all_cfg = RasterConfig { cols: 4, rows: 4, bands: 1, data_type: DataType::I64, nodata: nd as f64, ..Default::default() };
+    let mut all_ds = RasterDataset::new(Raster::from_data_native(all_cfg, RasterData::I64(vec![nd; 16])).unwrap(), true);
+    all_ds.set_integer_nodata(Some(i128::from(nd)));
+    let all_path = dir.path().join("kernel_all_nodata.tif");
+    terrio::write_raster_dataset(&all_ds, all_path.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+    let mut all_lazy = terrio::open_raster_lazy(all_path.to_str().unwrap()).unwrap();
+
+    // 2. Mixed 24x2 Int64 TIFF: left 12 columns are exact `nd`, right 12 columns are valid 10
+    //    (wide enough for Average, Bilinear, Cubic, and Mode to keep pixel 0 invalid and pixel 5 valid).
+    let mut mix_pixels = Vec::with_capacity(48);
+    for _ in 0..2 {
+        mix_pixels.extend(std::iter::repeat_n(nd, 12));
+        mix_pixels.extend(std::iter::repeat_n(10, 12));
+    }
+    let mix_cfg = RasterConfig { cols: 24, rows: 2, bands: 1, data_type: DataType::I64, nodata: nd as f64, ..Default::default() };
+    let mut mix_ds = RasterDataset::new(Raster::from_data_native(mix_cfg, RasterData::I64(mix_pixels)).unwrap(), true);
+    mix_ds.set_integer_nodata(Some(i128::from(nd)));
+    let mix_path = dir.path().join("kernel_mixed_nodata.tif");
+    terrio::write_raster_dataset(&mix_ds, mix_path.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+    let mut mix_lazy = terrio::open_raster_lazy(mix_path.to_str().unwrap()).unwrap();
+
+    for resampling in [Resampling::Average, Resampling::Bilinear, Resampling::Cubic, Resampling::Mode] {
+        let full_masked = ResampledReadOptions {
+            window: Some((0.0, 0.0, 4.0, 4.0)),
+            size: (2, 2),
+            resampling,
+            overview: OverviewSelection::None,
+            ..Default::default()
+        };
+        let (out_all, mask_all) = all_lazy.read_resampled_with_masks(&full_masked).unwrap();
+        assert_eq!(out_all.integer_nodata(), Some(i128::from(nd)), "{resampling:?}: all-nodata integer_nodata");
+        assert!(
+            matches!(&out_all.raster.data, RasterData::I64(v) if v == &[nd, nd, nd, nd]),
+            "{resampling:?}: all-nodata pixels {:?}",
+            out_all.raster.data
+        );
+        assert_eq!(mask_all, [0, 0, 0, 0], "{resampling:?}: all-nodata mask");
+        let f64_all = out_all.read_window_f64(Window::full(2, 2), &FloatReadOptions::default()).unwrap();
+        assert!(f64_all.iter().all(|v| v.is_nan()), "{resampling:?}: all-nodata read_window_f64 must be NaN");
+
+        let mixed = ResampledReadOptions {
+            window: Some((0.0, 0.0, 24.0, 2.0)),
+            size: (6, 1),
+            resampling,
+            overview: OverviewSelection::None,
+            ..Default::default()
+        };
+        let (out_mix, mask_mix) = mix_lazy.read_resampled_with_masks(&mixed).unwrap();
+        assert!(
+            matches!(&out_mix.raster.data, RasterData::I64(v) if v[0] == nd && v[5] == 10),
+            "{resampling:?}: mixed pixels {:?}",
+            out_mix.raster.data
+        );
+        assert_eq!((mask_mix[0], mask_mix[5]), (0, 255), "{resampling:?}: mixed mask {mask_mix:?}");
+        let f64_mix = out_mix.read_window_f64(Window::full(6, 1), &FloatReadOptions::default()).unwrap();
+        assert!(f64_mix[0].is_nan() && f64_mix[5] == 10.0, "{resampling:?}: mixed read_window_f64 {f64_mix:?}");
+    }
+}
+
+#[test]
+fn geotiff_pam_preserves_distinct_colliding_per_band_integer_nodata_and_orphan_sidecar() {
+    let dir = tempfile::tempdir().unwrap();
+    // 2-band UInt64 dataset where band 1 nodata = 2^53 + 1 and band 2 nodata = 2^53 (same f64!).
+    let nd1 = TWO_53_PLUS_1_U64;
+    let nd2 = TWO_53_U64;
+    let src_path = dir.path().join("two_band_src.tif");
+    {
+        let cfg = RasterConfig { cols: 2, rows: 1, bands: 2, data_type: DataType::U64, nodata: nd1 as f64, ..Default::default() };
+        let data = RasterData::U64(vec![nd1, nd2, nd1, nd2]);
+        let mut ds = RasterDataset::new(Raster::from_data_native(cfg, data).unwrap(), true);
+        ds.set_integer_nodata(Some(i128::from(nd1)));
+        terrio::write_raster_dataset(&ds, src_path.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+    }
+    let pam = format!(
+        "<PAMDataset><PAMRasterBand band=\"1\"><NoDataValue>{nd1}</NoDataValue></PAMRasterBand>\
+         <PAMRasterBand band=\"2\"><NoDataValue>{nd2}</NoDataValue></PAMRasterBand></PAMDataset>"
+    );
+    std::fs::write(format!("{}.aux.xml", src_path.display()), pam).unwrap();
+
+    let opened = terrio::open_raster(src_path.to_str().unwrap()).unwrap();
+    assert_eq!(opened.band_integer_nodata(1), Some(i128::from(nd1)));
+    assert_eq!(opened.band_integer_nodata(2), Some(i128::from(nd2)));
+
+    // Round-trip through write_raster_dataset: PAM must preserve both exact 64-bit integer nodata values.
+    let dst_path = dir.path().join("two_band_rt.tif");
+    terrio::write_raster_dataset(&opened, dst_path.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+    let rt_ds = terrio::open_raster(dst_path.to_str().unwrap()).unwrap();
+    assert_eq!(rt_ds.band_integer_nodata(1), Some(i128::from(nd1)));
+    assert_eq!(rt_ds.band_integer_nodata(2), Some(i128::from(nd2)));
+    let mut rt_lazy = terrio::open_raster_lazy(dst_path.to_str().unwrap()).unwrap();
+    assert_eq!(rt_lazy.read_band_mask(1, Window::full(2, 1), None).unwrap(), [0, 255]);
+    assert_eq!(rt_lazy.read_band_mask(2, Window::full(2, 1), None).unwrap(), [255, 0]);
+
+    // Writing a new GeoTIFF beside an orphan `.aux.xml` must also write exact integer nodata into the sidecar.
+    let orphan_tif = dir.path().join("orphan_exact.tif");
+    std::fs::write(format!("{}.aux.xml", orphan_tif.display()), "<PAMDataset/>").unwrap();
+    let cfg1 = RasterConfig { cols: 2, rows: 1, bands: 1, data_type: DataType::U64, nodata: nd1 as f64, ..Default::default() };
+    let mut ds1 = RasterDataset::new(Raster::from_data_native(cfg1, RasterData::U64(vec![nd1, nd2])).unwrap(), true);
+    ds1.set_integer_nodata(Some(i128::from(nd1)));
+    terrio::write_raster_dataset(&ds1, orphan_tif.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+    let mut orphan_lazy = terrio::open_raster_lazy(orphan_tif.to_str().unwrap()).unwrap();
+    assert_eq!(orphan_lazy.read_band_mask(1, Window::full(2, 1), None).unwrap(), [0, 255]);
 }

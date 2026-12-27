@@ -1318,14 +1318,35 @@ impl TiffOptions {
     /// the band nodata the writer puts in the sidecar, taken as readers read it back (a NaN of
     /// any payload is written `nan`); `None` for the sidecar already there, which the writer
     /// keeps. `bands`: the file's bands, of samples of type `t`.
-    pub(crate) fn sparse_unless_sidecar_differs(&mut self, path: &str, written: Option<&[Option<f64>]>, bands: usize, t: DataType) {
+    pub(crate) fn sparse_unless_sidecar_differs(
+        &mut self,
+        path: &str,
+        written: Option<&[Option<f64>]>,
+        written_integer: Option<&[Option<i128>]>,
+        bands: usize,
+        t: DataType,
+    ) {
         if !self.sparse {
             return;
         }
-        let (band_nodata, dataset_nodata) = match written {
+        let (band_nodata, band_integer_nodata, dataset_nodata, dataset_integer_nodata) = match written {
             Some(values) => {
                 let as_read = |v: f64| super::common::parse_f64(&format_nodata(v));
-                (values.iter().enumerate().filter_map(|(i, v)| v.and_then(as_read).map(|v| (i + 1, v))).collect(), None)
+                let floats: Vec<(usize, f64)> =
+                    values.iter().enumerate().filter_map(|(i, v)| v.and_then(as_read).map(|v| (i + 1, v))).collect();
+                let ints: Vec<(usize, i128)> = written_integer
+                    .map(|ints| {
+                        values
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, v)| {
+                                let exact = crate::dataset::exact_nodata_for_type(ints.get(i).copied().flatten(), *v, t)?;
+                                Some((i + 1, exact))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (floats, ints, None, None)
             }
             None => {
                 let mut aux = std::ffi::OsString::from(path);
@@ -1334,19 +1355,19 @@ impl TiffOptions {
                     return;
                 };
                 let pam = super::common::parse_pam(&xml);
-                (pam.band_nodata, pam.dataset_nodata)
+                (pam.band_nodata, pam.band_integer_nodata, pam.dataset_nodata, pam.dataset_integer_nodata)
             }
         };
         let tag = self.nodata_as_read_exact(t);
         let fill = tag.unwrap_or(FillValue::Float(0.0));
         let same = (1..=bands).all(|band| {
             if let Some((_, pam_val)) = band_nodata.iter().find(|(b, _)| *b == band) {
-                // PAM only carries f64: if the tag is an unrepresentable 64-bit integer, PAM overrides it.
-                return FillValue::Float(*pam_val).same_bits_for_type(fill, t) && fill.roundtrips_via_f64();
+                let pam_int = band_integer_nodata.iter().find(|(b, _)| *b == band).map(|(_, v)| *v);
+                return fill.matches_pam(*pam_val, pam_int, t);
             }
             match tag {
                 Some(_) => true,
-                None => FillValue::Float(dataset_nodata.unwrap_or(0.0)).same_bits_for_type(fill, t),
+                None => fill.matches_pam(dataset_nodata.unwrap_or(0.0), dataset_integer_nodata, t),
             }
         });
         if !same {
@@ -2805,6 +2826,27 @@ impl FillValue {
         }
     }
 
+    /// Conservative comparison against a PAM sidecar's `<NoDataValue>`, avoiding lossy rounding
+    /// of floating sentinels (readers truncate PAM floats with `as` rather than rounding).
+    fn matches_pam(self, pam_f64: f64, pam_int: Option<i128>, t: DataType) -> bool {
+        let pam_exact = crate::dataset::exact_nodata_for_type(pam_int, Some(pam_f64), t);
+        match (self, pam_exact) {
+            (Self::I64(v), Some(p)) => i128::from(v) == p,
+            (Self::U64(v), Some(p)) => i128::from(v) == p,
+            (Self::I64(v), None) => self.roundtrips_via_f64() && pam_f64.to_bits() == (v as f64).to_bits(),
+            (Self::U64(v), None) => self.roundtrips_via_f64() && pam_f64.to_bits() == (v as f64).to_bits(),
+            (Self::Float(f), Some(p)) => {
+                pam_f64.to_bits() == f.to_bits()
+                    && match t {
+                        DataType::I64 => i64::try_from(p).ok().is_some_and(|v| (v as f64) as i128 == p),
+                        DataType::U64 => u64::try_from(p).ok().is_some_and(|v| (v as f64) as i128 == p),
+                        _ => true,
+                    }
+            }
+            (Self::Float(f), None) => pam_f64.to_bits() == f.to_bits(),
+        }
+    }
+
     fn put_le(self, t: DataType, out: &mut [u8]) {
         match (self, t) {
             (Self::I64(v), DataType::I64) => v.put_le(&mut out[..8]),
@@ -3793,9 +3835,12 @@ impl TiffRows {
         // `terrio.rio` writes beside a temporary name, then moves the file to `@FINAL_PATH`.
         let final_path =
             options.creation_options.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("@FINAL_PATH")).map_or(path, |(_, v)| v.as_str());
+        let sidecar_integer: Option<Vec<Option<i128>>> =
+            sidecar.map(|_| (1..=header.raster.bands).map(|b| header.band_integer_nodata(b)).collect());
         opts.sparse_unless_sidecar_differs(
             final_path,
             sidecar,
+            sidecar_integer.as_deref(),
             header.raster.bands / if header.complex { 2 } else { 1 },
             header.raster.data_type,
         );
@@ -11740,6 +11785,22 @@ following conditions:
         assert_eq!(adj_tables.counts.iter().map(|n| *n > 0).collect::<Vec<_>>(), [true, false, false, false]);
         let mut reopened_adj = crate::LazyRaster::open(adj_path.to_str().unwrap()).unwrap();
         assert_eq!(reopened_adj.read_band_mask(1, crate::Window::new(0, 0, 2, 1), None).unwrap(), [255, 255]);
+
+        // Fractional PAM nodata (6.9) on UInt16 must NOT match tag 7.0 for SPARSE_OK omission,
+        // because sparse readers truncate PAM floats (6.9 as u16 == 6 != 7).
+        let frac_cfg =
+            crate::raster::RasterConfig { cols: 16, rows: 16, bands: 2, data_type: DataType::U16, nodata: 7.0, ..Default::default() };
+        let mut frac_ds =
+            crate::RasterDataset::new(Raster::from_data_native(frac_cfg, RasterData::U16(vec![7u16; 16 * 16 * 2])).unwrap(), true);
+        frac_ds.band_nodata = vec![Some(7.0), Some(6.9)];
+        let frac_path = dir.path().join("frac_pam_sparse_u16.tif");
+        crate::write_raster_dataset(&frac_ds, frac_path.to_str().unwrap(), &options).unwrap();
+        let frac_bytes = std::fs::read(&frac_path).unwrap();
+        let frac_tables =
+            crate::geotiff::ChunkTables::read(&mut tiff::decoder::Decoder::new(std::io::Cursor::new(&frac_bytes)).unwrap()).unwrap();
+        assert!(frac_tables.counts.iter().all(|&n| n > 0), "fractional PAM nodata must disable SPARSE_OK omission");
+        let reopened_frac = crate::open_raster(frac_path.to_str().unwrap()).unwrap();
+        assert!(matches!(&reopened_frac.raster.data, RasterData::U16(v) if v.iter().all(|&x| x == 7)));
     }
 
     /// Catches blocks left out that the file's `.aux.xml` would read as another nodata, where the
