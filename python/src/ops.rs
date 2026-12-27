@@ -2258,7 +2258,7 @@ fn mosaic(
             let Some(src_path) = raster_path(&item)? else {
                 return Err(invalid("a virtual mosaic references its sources: give them as paths"));
             };
-            if src_path == path || terrio::ops::same_file(&src_path, path) {
+            if src_path == path || terrio::ops::overwrites(path, std::slice::from_ref(&src_path)) {
                 return Err(invalid("a virtual mosaic cannot overwrite one of its sources"));
             }
             let source = crate::with_warnings(py, || terrio::open_raster_lazy_or_whole(&src_path))?;

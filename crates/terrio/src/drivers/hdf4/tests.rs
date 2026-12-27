@@ -520,9 +520,9 @@ fn repeated_special_metadata_and_chunk_part_lists_are_bounded() {
     use super::array::Array;
     use super::element::{Directory, Meta};
 
-    // Reading a sparse chunked array with [1, 1] chunks succeeds up to MAX_CHUNKS (1 << 20)
+    // Reading a sparse chunked array with [1, 1] chunks succeeds up to MAX_CHUNKS
     // grid positions and fails with TooLarge past that boundary before allocating its Part list.
-    const LIMIT: usize = 1 << 20;
+    const LIMIT: usize = super::array::MAX_CHUNKS;
     let total_len = (LIMIT + 1) as u32;
     let mut special = vec![0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     special.extend(total_len.to_be_bytes());

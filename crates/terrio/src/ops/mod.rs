@@ -303,8 +303,8 @@ pub fn same_file(a: impl AsRef<std::path::Path>, b: impl AsRef<std::path::Path>)
 }
 
 /// Whether writing `output` would overwrite any of `inputs` (the same file, a symlink or hard
-/// link to it, or a path inside a directory input). HDF4 subdataset names are resolved to their
-/// containing file.
+/// link to it, or a path inside a directory input). Subdataset names (`HDF4_*`, `NETCDF`, `HDF5`,
+/// `ZARR`, `GPKG`) are resolved to their containing file.
 pub fn overwrites(output: &str, inputs: &[String]) -> bool {
     strips::overwrites(output, inputs)
 }

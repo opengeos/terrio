@@ -15,7 +15,7 @@ use tiff::decoder::DecodingResult;
 /// The most chunk grid positions one read may span, written or not. An HDF4 file holds at most
 /// 65,535 written chunks and each spanned position takes roughly 100 bytes to track, so this
 /// bounds allocation at the cost of rejecting sparse windows over more than 1,048,576 positions.
-const MAX_CHUNKS: usize = 1 << 20;
+pub(super) const MAX_CHUNKS: usize = 1 << 20;
 /// The most bytes of per-axis chunk-part lists one read may allocate.
 const MAX_PART_LIST_BYTES: usize = 64 << 20;
 /// About the bytes read at a time of values that aren't in chunks.

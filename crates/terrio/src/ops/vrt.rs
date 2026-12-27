@@ -3118,4 +3118,24 @@ mod tests {
         }
         assert!(wrong.is_empty(), "{} reads differ:\n{}", wrong.len(), wrong.join("\n"));
     }
+
+    #[test]
+    fn resolve_materialize_path_handles_subdatasets_and_non_local_sources() {
+        let base = std::env::temp_dir();
+        let abs = base.join("grids.hdf");
+        let joined = base.join("sub/data.nc");
+        assert_eq!(
+            resolve_materialize_path(&base, r#"NETCDF:"sub/data.nc":band"#, true),
+            PathBuf::from(format!(r#"NETCDF:"{}":band"#, joined.to_string_lossy())),
+        );
+        assert_eq!(
+            resolve_materialize_path(&base, &format!(r#"HDF4_EOS:EOS_GRID:"{}":grid:field"#, abs.to_string_lossy()), false),
+            PathBuf::from(format!(r#"HDF4_EOS:EOS_GRID:"{}":grid:field"#, abs.to_string_lossy())),
+        );
+        assert_eq!(resolve_materialize_path(&base, "https://example.com/a.tif", true), PathBuf::from("https://example.com/a.tif"),);
+        assert_eq!(
+            resolve_materialize_path(&base, "/vsicurl/https://example.com/a.tif", false),
+            PathBuf::from("/vsicurl/https://example.com/a.tif"),
+        );
+    }
 }
