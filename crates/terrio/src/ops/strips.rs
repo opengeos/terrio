@@ -266,7 +266,8 @@ impl StripWriter {
     }
 
     /// [`StripWriter::create_copying`], also reporting `reader_extra_elem` extra bytes per output
-    /// sample held by the caller's reader while converting or scaling the next strip.
+    /// sample held by the caller's reader while converting or scaling the next strip. No strip is `queued`
+    /// when the memory limit asks for strips in turn.
     pub(crate) fn create_copying_with_reader_extra(
         header: &RasterDataset,
         path: &str,
@@ -339,7 +340,10 @@ impl StripWriter {
                     let handle = std::thread::spawn(move || {
                         let write = || {
                             for (level, data, n, mask) in rx {
-                                w.write_rows(level, data, n, mask)?;
+                                // [`StripWriter::settle`] gives none.
+                                if n > 0 {
+                                    w.write_rows(level, data, n, mask)?;
+                                }
                             }
                             w.finish()
                         };
@@ -456,6 +460,17 @@ impl StripWriter {
             return Err(Error::InvalidArgument("give the rows of a copied overview and, with a source mask, their mask".into()));
         }
         self.send(level, data, rows, mask)
+    }
+
+    /// Waits until the writer's thread is done with the strips given (a COG's may still have rows of tiles being
+    /// compressed): for a writer that queues none, whose caller would else read the next strip beside the last.
+    pub(crate) fn settle(&mut self) -> Result<()> {
+        match self.inner {
+            // The thread takes this one, of no rows, once it is done with the last.
+            #[cfg(not(target_family = "wasm"))]
+            Some(Inner::Thread { .. }) => self.send(0, RasterData::U8(Vec::new()), 0, None),
+            _ => Ok(()),
+        }
     }
 
     fn send(&mut self, level: usize, data: RasterData, rows: usize, mask: Option<Vec<u8>>) -> Result<()> {
@@ -680,11 +695,23 @@ impl Tiff {
 /// memory limit holds a strip less).
 pub(crate) fn pipelined<R: Send>(
     n: usize,
+    read: impl FnMut(usize) -> Result<R> + Send,
+    work: impl FnMut(usize, R) -> Result<()>,
+) -> Result<()> {
+    pipelined_queueing(n, 1, read, work)
+}
+
+/// [`pipelined`], with `queued` strips read that wait between the one worked on and the one being read: 0 for
+/// a copy, which is read faster than it is written, and would only hold one more.
+pub(crate) fn pipelined_queueing<R: Send>(
+    n: usize,
+    queued: usize,
     mut read: impl FnMut(usize) -> Result<R> + Send,
     mut work: impl FnMut(usize, R) -> Result<()>,
 ) -> Result<()> {
     #[cfg(target_family = "wasm")]
     {
+        let _ = queued;
         for i in 0..n {
             work(i, read(i)?)?;
         }
@@ -697,18 +724,19 @@ pub(crate) fn pipelined<R: Send>(
         }
         Ok(())
     } else {
-        pipelined_ahead(n, read, work)
+        pipelined_ahead(n, queued, read, work)
     }
 }
 
 #[cfg(not(target_family = "wasm"))]
 fn pipelined_ahead<R: Send>(
     n: usize,
+    queued: usize,
     mut read: impl FnMut(usize) -> Result<R> + Send,
     mut work: impl FnMut(usize, R) -> Result<()>,
 ) -> Result<()> {
     std::thread::scope(|s| {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let (tx, rx) = std::sync::mpsc::sync_channel(queued);
         // A VRT opens its sources as they are read: with the caller's HTTP headers, for one.
         let settings = crate::par::CallerSettings::capture();
         s.spawn(move || {
