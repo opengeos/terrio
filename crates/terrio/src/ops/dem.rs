@@ -2162,7 +2162,15 @@ pub fn color_relief_vrt(
                 properties: Some((r.cols, r.rows, r.data_type)),
             };
             let interp = ["Red", "Green", "Blue", "Alpha"][band];
-            VrtBand { data_type: DataType::U8, nodata: None, description: None, color_interp: Some(interp.into()), sources: vec![source] }
+            VrtBand {
+                data_type: DataType::U8,
+                nodata: None,
+                description: None,
+                color_interp: Some(interp.into()),
+                scale: None,
+                offset: None,
+                sources: vec![source],
+            }
         })
         .collect();
     let crs = ds.crs();

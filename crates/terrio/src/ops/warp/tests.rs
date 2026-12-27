@@ -160,6 +160,7 @@ fn band_selection_copies_descriptions_and_units_by_index_only_when_counts_are_eq
     let mut source = RasterDataset::new(Raster::from_data(cfg, vec![1.0; 128]).unwrap(), false);
     source.band_metadata =
         ["red", "nir"].map(|d| crate::BandMetadata { description: Some(d.into()), unit: Some("m".into()), ..Default::default() }).to_vec();
+    source.band_metadata[1].scale = Some(0.5);
     let mut lazy = crate::LazyRaster::from(source);
     let options = WarpOptions { dst_srs: Some(SpatialRef::parse("EPSG:3857").unwrap()), ..Default::default() };
     let mut info = |bands: &[usize]| {
@@ -177,6 +178,14 @@ fn band_selection_copies_descriptions_and_units_by_index_only_when_counts_are_eq
     // `gdalwarp -srcband 2 -srcband 1` and `-srcband 1 -srcband 1` label their outputs.
     assert_eq!(info(&[2, 1]), vec![named("red"), named("nir")]);
     assert_eq!(info(&[1, 1]), vec![named("red"), named("nir")]);
+    // The scale is of the selected band (GDAL 3.13.4).
+    let mut scales = |bands: &[usize]| {
+        let out = warp_lazy_bands_working(&mut lazy, bands, &options, None, false, None, None).unwrap();
+        (0..out.band_count()).map(|b| out.band_metadata.get(b).and_then(|m| m.scale)).collect::<Vec<_>>()
+    };
+    assert_eq!(scales(&[1, 2]), [None, Some(0.5)]);
+    assert_eq!(scales(&[2]), [Some(0.5)]);
+    assert_eq!(scales(&[2, 1]), [Some(0.5), None]);
 }
 
 /// An 8 x 8 raster `x0` degrees east with dataset items, and a band `elev` in `m` with `band_items`.
@@ -6536,9 +6545,20 @@ fn warp_lazy_bands_working_handles_complex_band_selection() {
     data_1.extend(plane(20.0));
     let mut ds_1 = output_dataset(grid, RasterData::F32(data_1), 2, None, &SpatialRef::from_epsg(3857).unwrap()).unwrap();
     ds_1.complex = true;
-    ds_1.band_metadata = vec![crate::BandMetadata { description: Some("phase_a".into()), unit: Some("rad".into()), ..Default::default() }];
+    ds_1.band_metadata = vec![crate::BandMetadata {
+        description: Some("phase_a".into()),
+        unit: Some("rad".into()),
+        scale: Some(2.0),
+        offset: Some(3.0),
+        ..Default::default()
+    }];
     let p1 = dir.path().join("complex1.tif");
     crate::write_raster_dataset(&ds_1, p1.to_str().unwrap(), &Default::default()).unwrap();
+
+    let scales = |ds: &RasterDataset| -> Vec<(Option<f64>, Option<f64>)> {
+        assert!(ds.band_metadata.iter().skip(ds.band_count()).all(|m| m.scale.is_none() && m.offset.is_none()));
+        (0..ds.band_count()).map(|b| ds.band_metadata.get(b).map_or((None, None), |m| (m.scale, m.offset))).collect()
+    };
 
     let opts = WarpOptions { size: Some((4, 4)), ..Default::default() };
     let mut l1 = crate::open_raster_lazy(p1.to_str().unwrap()).unwrap();
@@ -6547,28 +6567,33 @@ fn warp_lazy_bands_working_handles_complex_band_selection() {
     assert_eq!(full.band_count(), 1);
     assert_eq!(full.raster.bands, 2);
     assert_eq!(full.band_metadata[0].description.as_deref(), Some("phase_a"));
+    assert_eq!(scales(&full), vec![(Some(2.0), Some(3.0))]);
 
     let single = warp_lazy_bands_working(&mut l1, &[1], &opts, None, false, None, None).unwrap();
     assert!(!single.complex);
     assert_eq!(single.band_count(), 1);
     assert_eq!(single.raster.bands, 1);
     assert!(single.band_metadata.is_empty() || single.band_metadata[0].description.is_none());
+    assert_eq!(scales(&single), vec![(None, None)]);
 
     let retyped = warp_lazy_bands_working(&mut l1, &[1, 2], &opts, Some(DataType::U8), false, None, None).unwrap();
     assert!(!retyped.complex);
     assert_eq!(retyped.band_count(), 2);
     assert!(retyped.band_metadata.is_empty() || retyped.band_metadata[0].description.is_none());
+    assert_eq!(scales(&retyped), vec![(None, None); 2]);
 
     let out_u8_opts = WarpOptions { size: Some((4, 4)), output_type: Some(DataType::U8), ..Default::default() };
     let out_retyped = warp_lazy_bands_working(&mut l1, &[1, 2], &out_u8_opts, Some(DataType::F32), false, None, None).unwrap();
     assert!(!out_retyped.complex);
     assert_eq!(out_retyped.band_count(), 2);
     assert!(out_retyped.band_metadata.is_empty() || out_retyped.band_metadata[0].description.is_none());
+    assert_eq!(scales(&out_retyped), vec![(None, None); 2]);
 
     let whole_retyped = warp_lazy(&mut l1, &out_u8_opts).unwrap();
     assert!(!whole_retyped.complex);
     assert_eq!(whole_retyped.band_count(), 2);
     assert!(whole_retyped.band_metadata.is_empty() || whole_retyped.band_metadata[0].description.is_none());
+    assert_eq!(scales(&whole_retyped), vec![(None, None); 2]);
 
     let mut data_2 = plane(10.0);
     data_2.extend(plane(20.0));
@@ -6577,21 +6602,53 @@ fn warp_lazy_bands_working_handles_complex_band_selection() {
     let mut ds_2 = output_dataset(grid, RasterData::F32(data_2), 4, None, &SpatialRef::from_epsg(3857).unwrap()).unwrap();
     ds_2.complex = true;
     ds_2.band_metadata = vec![
-        crate::BandMetadata { description: Some("phase_a".into()), unit: Some("rad".into()), ..Default::default() },
-        crate::BandMetadata { description: Some("phase_b".into()), unit: Some("rad".into()), ..Default::default() },
+        crate::BandMetadata {
+            description: Some("phase_a".into()),
+            unit: Some("rad".into()),
+            scale: Some(2.0),
+            offset: Some(3.0),
+            ..Default::default()
+        },
+        crate::BandMetadata {
+            description: Some("phase_b".into()),
+            unit: Some("rad".into()),
+            scale: Some(4.0),
+            offset: Some(5.0),
+            ..Default::default()
+        },
     ];
     let p2 = dir.path().join("complex2.tif");
     crate::write_raster_dataset(&ds_2, p2.to_str().unwrap(), &Default::default()).unwrap();
 
     let mut l2 = crate::open_raster_lazy(p2.to_str().unwrap()).unwrap();
+    let whole_2 = warp_lazy(&mut l2, &opts).unwrap();
+    assert!(whole_2.complex);
+    assert_eq!(whole_2.band_count(), 2);
+    assert_eq!(scales(&whole_2), vec![(Some(2.0), Some(3.0)), (Some(4.0), Some(5.0))]);
+
+    let second = warp_lazy_bands_working(&mut l2, &[3, 4], &opts, None, false, None, None).unwrap();
+    assert!(second.complex);
+    assert_eq!(second.band_count(), 1);
+    assert_eq!(second.band_metadata.len(), 1);
+    assert_eq!(scales(&second), vec![(Some(4.0), Some(5.0))]);
+
+    let duplicated = warp_lazy_bands_working(&mut l2, &[1, 2, 1, 2], &opts, None, false, None, None).unwrap();
+    assert!(duplicated.complex);
+    assert_eq!(duplicated.band_count(), 2);
+    assert_eq!(scales(&duplicated), vec![(Some(2.0), Some(3.0)), (Some(2.0), Some(3.0))]);
+
     let swapped = warp_lazy_bands_working(&mut l2, &[3, 4, 1, 2], &opts, None, false, None, None).unwrap();
     assert!(swapped.complex);
     assert_eq!(swapped.band_count(), 2);
-    // Equal-count selections inherit band descriptions by output index (GDAL 3.13.3 `-srcband`).
+    assert_eq!(swapped.band_metadata.len(), 2);
+    // Equal-count selections inherit band descriptions by output index (GDAL 3.13.3 `-srcband`),
+    // while scale and offset follow the selected complex band.
     assert_eq!(swapped.band_metadata[0].description.as_deref(), Some("phase_a"));
     assert_eq!(swapped.band_metadata[1].description.as_deref(), Some("phase_b"));
+    assert_eq!(scales(&swapped), vec![(Some(4.0), Some(5.0)), (Some(2.0), Some(3.0))]);
     let split = warp_lazy_bands_working(&mut l2, &[1, 3], &opts, None, false, None, None).unwrap();
     assert!(!split.complex);
     assert_eq!(split.band_count(), 2);
     assert!(split.band_metadata.is_empty() || split.band_metadata[0].description.is_none());
+    assert_eq!(scales(&split), vec![(None, None); 2]);
 }

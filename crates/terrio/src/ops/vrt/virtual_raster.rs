@@ -297,6 +297,12 @@ impl VirtualRaster {
                 if let Some(description) = &meta.description {
                     info += &format!("<Description>{}</Description>", xml::escape_filename(&legal(description)));
                 }
+                if let Some(offset) = meta.offset {
+                    info += &format!("<Offset>{}</Offset>", super::fmt_number(offset));
+                }
+                if let Some(scale) = meta.scale {
+                    info += &format!("<Scale>{}</Scale>", super::fmt_number(scale));
+                }
                 if let Some(unit) = &meta.unit {
                     info += &format!("<UnitType>{}</UnitType>", xml::escape(&legal(unit)));
                 }
