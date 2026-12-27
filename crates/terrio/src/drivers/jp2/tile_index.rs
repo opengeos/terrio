@@ -20,7 +20,9 @@
 //! Some writers declare fewer tile-parts in `TNsot` than they write, so the count alone does not
 //! end a tile: a tile-part belongs to the tile its `Isot` names. The `SOT` after the last scanned
 //! tile-part is read too, and the scan goes on to `EOC` once a file's tiles have their parts apart
-//! from each other or one part more than declared was met. `openjp2` gets the true count.
+//! from each other or one part more than declared was met. A file on disk or in memory, whose
+//! headers cost next to nothing, is walked to `EOC` at its first window. `openjp2` gets the true
+//! count.
 
 use super::codec;
 use crate::Result;
@@ -120,7 +122,8 @@ pub(super) struct TileIndex {
     eof: bool,
     /// Whether a tile ends with the tile-parts it declares. `false` once a tile was found to have
     /// more, or to have its parts apart from each other, where one more can come after any other
-    /// tile's: the scan then goes on to the end of the codestream.
+    /// tile's, and from the start for a file walked whole: the scan then goes on to the end of the
+    /// codestream.
     counts_hold: bool,
     /// The position whose `SOT` was last looked at by [`TileIndex::look_past`].
     looked_at: Option<u64>,
@@ -140,14 +143,15 @@ pub(super) struct ResolvedTiles {
 
 impl TileIndex {
     /// Builds the initial tile-part index from any `TLM` markers parsed from the main header,
-    /// or an empty on-demand `SOT` scanner starting at `layout.first_sot`.
-    pub(super) fn new(layout: &CodestreamLayout, tlm_segments: &[Vec<u8>]) -> Self {
+    /// or an empty on-demand `SOT` scanner starting at `layout.first_sot`. With `walk`, a scan goes
+    /// through all of the codestream's tile-parts rather than to the last one declared.
+    pub(super) fn new(layout: &CodestreamLayout, tlm_segments: &[Vec<u8>], walk: bool) -> Self {
         if let Some(tiles) = parse_tlm_segments(tlm_segments, layout.first_sot, layout.codestream_end, layout.num_tiles) {
             let scan_pos = layout.codestream_end;
-            Self { tiles, scan_pos, from_tlm: true, eof: true, counts_hold: true, looked_at: None, disabled: false }
+            Self { tiles, scan_pos, from_tlm: true, eof: true, counts_hold: !walk, looked_at: None, disabled: false }
         } else {
             let scan_pos = layout.first_sot;
-            Self { tiles: HashMap::new(), scan_pos, from_tlm: false, eof: false, counts_hold: true, looked_at: None, disabled: false }
+            Self { tiles: HashMap::new(), scan_pos, from_tlm: false, eof: false, counts_hold: !walk, looked_at: None, disabled: false }
         }
     }
 

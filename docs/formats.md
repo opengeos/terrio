@@ -426,9 +426,10 @@ driver, so pixels are GDAL's (Sentinel-2 L1C and L2A bands included). A window o
 disk keeps the bytes of a tile it covers in part in the block cache (`TERRIO_CACHEMAX`) for the
 reader's next windows, when they take at most a quarter of the cache and at most 16 MiB, so a
 later window of the reader that shares such a tile does not read it again. A tile written in more
-tile-parts than its headers declare (`TNsot`) is read whole. In a file without `TLM` markers, a
-window can lack such a tile-part, without an error, when it lies apart from the tile's others and
-the tile's declared ones do not (as when each tile declares one), until a later read meets one.
+tile-parts than its headers declare (`TNsot`) is read whole. In a remote file without `TLM` markers,
+where looking for them costs requests, a window can lack such a tile-part, without an error, when it
+lies apart from the tile's others and the tile's declared ones do not (as when each tile declares
+one), until a later read meets one; a local copy of the file reads right.
 Georeferencing comes from
 the GeoJP2 box or the GMLJP2 box (Sentinel-2's), a 1-bit alpha channel is promoted to 0 and 255 as
 GDAL does. Files default to lossless output with a GeoJP2 box, and nodata in a `.aux.xml`
