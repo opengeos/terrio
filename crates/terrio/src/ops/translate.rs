@@ -795,6 +795,13 @@ fn translate_pixels(
         Vec::new()
     };
     profile.band_nodata = out_nodata;
+    if o.assign_nodata.is_some() || out_type != r.data_type || o.scale.is_some() || o.exponent.is_some() {
+        profile.integer_nodata = None;
+        profile.band_integer_nodata.clear();
+    } else {
+        profile.band_integer_nodata = bands.iter().map(|&b| ds.band_integer_nodata(b)).collect();
+        profile.integer_nodata = profile.band_integer_nodata.first().copied().flatten();
+    }
     // `plan_lazy` sets the items of outputs read from a `LazyRaster` itself, with the overview
     // selected.
     res.raster.metadata = translated_items(ds, o, win, (full_cols, full_rows), &bands, overview);

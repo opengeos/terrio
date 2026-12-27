@@ -244,7 +244,7 @@ fn geotiff_reader_and_synthesized_masks_preserve_exact_values_and_distinguish_ad
 
         // Materialized-in-LazyRaster routes (`open_whole`, `LazyRaster::open_whole`, `open_raster_whole_bytes`)
         // materialize into `Inner::Memory(RasterDataset)` (`reads_by_window() == false`): they read pixels
-        // accurately, while synthesized masks lose exact integer precision (tested separately below).
+        // `open_whole` materializes the raster while preserving exact integer nodata and masks.
         let mut lazy_whole = match terrio::open_whole(path_str).unwrap() {
             WholeDataset::Raster(r) => *r,
             _ => panic!("expected raster"),
@@ -275,7 +275,7 @@ fn geotiff_reader_and_synthesized_masks_preserve_exact_values_and_distinguish_ad
 }
 
 #[test]
-fn geotiff_materialized_exact_masks_target() {
+fn geotiff_materialized_paths_preserve_exact_masks() {
     let dir = tempfile::tempdir().unwrap();
     for case in ALL_CASES {
         let bytes = build_tiff_with_exact_nodata(case, false);
@@ -306,7 +306,7 @@ fn geotiff_materialized_exact_masks_target() {
 }
 
 #[test]
-fn geotiff_exact_roundtrip_target() {
+fn geotiff_writers_preserve_exact_integer_nodata_round_trip() {
     let dir = tempfile::tempdir().unwrap();
     for case in ALL_CASES {
         let src_bytes = build_tiff_with_exact_nodata(case, false);
@@ -626,7 +626,7 @@ mod netcdf_tests {
     }
 
     #[test]
-    fn netcdf_exact_roundtrip_target() {
+    fn netcdf_writers_preserve_exact_integer_fill_values_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         for case in ALL_CASES {
             for (fill_attr, fill_name) in
@@ -870,7 +870,7 @@ mod zarr_tests {
     }
 
     #[test]
-    fn zarr_exact_roundtrip_target() {
+    fn zarr_writers_preserve_exact_integer_fill_values_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         for v3 in [false, true] {
             let (ver, fmt_opt) = if v3 { ("v3", "ZARR_V3") } else { ("v2", "ZARR_V2") };
@@ -1013,4 +1013,32 @@ fn cross_format_exact_integer_nodata_round_trips() {
             "cross-format materialized tif",
         );
     }
+}
+
+#[test]
+fn translate_assign_nodata_clears_stale_integer_nodata_and_default_preserves_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let case = ALL_CASES[2]; // 2^53 + 1 (9007199254740993i64) beside 2^53 (9007199254740992i64)
+    let src_path = dir.path().join("src.tif");
+    std::fs::write(&src_path, build_tiff_with_exact_nodata(case, false)).unwrap();
+    let ds = terrio::open_raster(src_path.to_str().unwrap()).unwrap();
+    assert_eq!(ds.integer_nodata(), Some(9_007_199_254_740_993));
+
+    // Default materialized translate preserves exact integer nodata.
+    let kept = terrio::ops::translate::translate(&ds, &terrio::ops::translate::TranslateOptions::default()).unwrap();
+    assert_eq!(kept.integer_nodata(), Some(9_007_199_254_740_993));
+    let kept_path = dir.path().join("kept.tif");
+    terrio::write_raster_dataset(&kept, kept_path.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+    assert_eq!(read_tiff_gdal_nodata_tag(&std::fs::read(&kept_path).unwrap()).as_deref(), Some("9007199254740993"));
+
+    // Assigning an adjacent f64-colliding nodata (2^53) must clear stale integer_nodata.
+    let assigned = terrio::ops::translate::translate(
+        &ds,
+        &terrio::ops::translate::TranslateOptions { assign_nodata: Some(Some(9_007_199_254_740_992.0)), ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(assigned.integer_nodata(), None);
+    let assigned_path = dir.path().join("assigned.tif");
+    terrio::write_raster_dataset(&assigned, assigned_path.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+    assert_eq!(read_tiff_gdal_nodata_tag(&std::fs::read(&assigned_path).unwrap()).as_deref(), Some("9007199254740992"));
 }

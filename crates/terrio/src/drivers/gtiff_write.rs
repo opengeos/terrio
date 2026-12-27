@@ -2437,24 +2437,13 @@ impl<'a> Level<'a> {
 
     /// Splits the level into compressed strips or tiles, with its structural tags.
     pub(crate) fn image(&self, t: DataType, compression: Compression, codec: &CodecParams, layout: &Layout) -> Result<Image> {
-        self.sparse_image(t, compression, codec, layout, None)
+        self.sparse_image_exact(t, compression, codec, layout, None)
     }
 
     /// As [`Level::image`], leaving out the chunks whose samples within the level are all
     /// `empty` (nodata, or 0), bit for bit, as empty chunks: a chunk left out of a file reads as
     /// that value. `empty` is ignored when the samples cannot hold it exactly (an integer type
     /// and a fraction or a value out of its range).
-    pub(crate) fn sparse_image(
-        &self,
-        t: DataType,
-        compression: Compression,
-        codec: &CodecParams,
-        layout: &Layout,
-        empty: Option<f64>,
-    ) -> Result<Image> {
-        self.sparse_image_exact(t, compression, codec, layout, empty.map(FillValue::Float))
-    }
-
     pub(crate) fn sparse_image_exact(
         &self,
         t: DataType,
@@ -2775,13 +2764,25 @@ impl FillValue {
     }
 
     fn same_bits_for_type(self, other: Self, t: DataType) -> bool {
+        let f64_eq_i64 = |a: f64, b: i64| {
+            a.is_finite()
+                && a.fract() == 0.0
+                && (i64::MIN as f64..9_223_372_036_854_775_808.0).contains(&a)
+                && (a as i64) == b
+                && (b as f64).to_bits() == a.to_bits()
+        };
+        let f64_eq_u64 = |a: f64, b: u64| {
+            a.is_finite()
+                && a.fract() == 0.0
+                && (0.0..18_446_744_073_709_551_616.0).contains(&a)
+                && (a as u64) == b
+                && (b as f64).to_bits() == a.to_bits()
+        };
         match (self, other, t) {
             (Self::I64(a), Self::I64(b), DataType::I64) => a == b,
             (Self::U64(a), Self::U64(b), DataType::U64) => a == b,
-            (Self::Float(a), Self::I64(b), DataType::I64) => (b as f64).to_bits() == a.to_bits() && (a as i64) == b,
-            (Self::I64(a), Self::Float(b), DataType::I64) => (a as f64).to_bits() == b.to_bits() && (b as i64) == a,
-            (Self::Float(a), Self::U64(b), DataType::U64) => (b as f64).to_bits() == a.to_bits() && (a as u64) == b,
-            (Self::U64(a), Self::Float(b), DataType::U64) => (a as f64).to_bits() == b.to_bits() && (b as u64) == a,
+            (Self::Float(a), Self::I64(b), DataType::I64) | (Self::I64(b), Self::Float(a), DataType::I64) => f64_eq_i64(a, b),
+            (Self::Float(a), Self::U64(b), DataType::U64) | (Self::U64(b), Self::Float(a), DataType::U64) => f64_eq_u64(a, b),
             (Self::Float(a), Self::Float(b), _) => samples_equal_bits(t, a, b),
             _ => false,
         }

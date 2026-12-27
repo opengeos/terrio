@@ -2929,11 +2929,13 @@ pub(crate) fn needs_nodata_pam(ds: &RasterDataset) -> bool {
             (None, None) => false,
             _ => true,
         });
+    let distinct_integer =
+        !ds.band_integer_nodata.is_empty() && (1..=ds.raster.bands).any(|band| ds.band_integer_nodata(band) != ds.integer_nodata());
     // GDAL's TIFF reader rounds its Float32 nodata tag to that type. As GDAL
     // Translate does, keep a raw double that cannot be represented there in PAM.
     let raw_float32_nodata = ds.raster.data_type == crate::raster::DataType::F32
         && (1..=ds.raster.bands).any(|band| ds.band_nodata(band).is_some_and(|value| value.is_finite() && value as f32 as f64 != value));
-    distinct || raw_float32_nodata
+    distinct || distinct_integer || raw_float32_nodata
 }
 
 /// The options a GeoTIFF or COG is written with from its source dataset, as GDAL 3.12.2's `CreateCopy`

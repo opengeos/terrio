@@ -262,8 +262,8 @@ fn nc_type(t: DataType, version: Version) -> (NcType, bool) {
 }
 
 /// A nodata value of a raster type, big-endian, preferring exact 64-bit integers when
-/// `integer_nodata` matches `v` as `f64`.
-fn encode_nodata_value(t: DataType, v: f64, integer_nodata: Option<i128>) -> Option<Vec<u8>> {
+/// `integer_nodata` matches `v` as `f64`. `None` when the type cannot hold it.
+fn encode_value(t: DataType, v: f64, integer_nodata: Option<i128>) -> Option<Vec<u8>> {
     if let Some(exact) = crate::dataset::exact_nodata(integer_nodata, Some(v)) {
         match t {
             DataType::I64 => return i64::try_from(exact).ok().map(|n| n.to_be_bytes().to_vec()),
@@ -271,11 +271,6 @@ fn encode_nodata_value(t: DataType, v: f64, integer_nodata: Option<i128>) -> Opt
             _ => {}
         }
     }
-    encode_value(t, v)
-}
-
-/// A value of a raster type, big-endian. `None` when the type cannot hold it.
-fn encode_value(t: DataType, v: f64) -> Option<Vec<u8>> {
     let int = |lo: f64, hi: f64| v.fract() == 0.0 && v >= lo && v <= hi;
     Some(match t {
         DataType::U8 if int(0.0, 255.0) => vec![v as u8],
@@ -644,7 +639,7 @@ fn raster_vars(r: &Raster, nodata: Option<f64>, integer_nodata: Option<i128>, ve
         attrs.push(("_Unsigned".into(), Attr::Text("false".into())));
         attrs.push(("valid_range".into(), Attr::Shorts(vec![-128, 127])));
     }
-    if let Some(bytes) = nodata.and_then(|nd| encode_nodata_value(r.data_type, nd, integer_nodata)) {
+    if let Some(bytes) = nodata.and_then(|nd| encode_value(r.data_type, nd, integer_nodata)) {
         attrs.push(("_FillValue".into(), Attr::Raw(t, 1, bytes)));
     } else if nodata.is_none() && !unsigned && !matches!(t, NcType::Byte | NcType::UByte) {
         // Without nodata, GDAL declares the type's default fill value (except for bytes).

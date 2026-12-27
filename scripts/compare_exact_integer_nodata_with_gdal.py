@@ -294,7 +294,7 @@ def check_zarr(terrio: str, work: Path) -> list[dict]:
     return results
 
 
-def check_netcdf() -> list[dict]:
+def check_netcdf(terrio: str, work: Path) -> list[dict]:
     drv = gdal.GetDriverByName("netCDF")
     if drv is None:
         return [
@@ -308,17 +308,61 @@ def check_netcdf() -> list[dict]:
                 ),
             }
         ]
-    return [
-        {
-            "group": "netCDF",
-            "name": "netCDF Int64/UInt64 round trips",
-            "status": "not compared",
-            "detail": (
-                f"GDAL {gdal.__version__} netCDF exact 64-bit integer nodata comparison is not registered; "
-                "verified natively via `cargo test -p terrio --test exact_integer_nodata`"
-            ),
-        }
-    ]
+
+    results = []
+    for label, dtype_name, nodata, adjacent in CASES:
+        src_tif = work / f"src_nc_{label}.tif"
+        write_gdal_dataset("GTiff", src_tif, dtype_name, nodata, adjacent, [])
+
+        # 1. GDAL GTiff -> terrio convert -> netCDF (NC4) -> GDAL verify
+        out_nc = work / f"terrio_{label}.nc"
+        err = run_terrio_convert(terrio, src_tif, out_nc, fmt="netCDF", co=["FORMAT=NC4"])
+        if err:
+            results.append({"group": "netCDF", "name": f"GTiff -> netCDF {label}", "status": "differs", "detail": err})
+            continue
+        diffs = verify_gdal_dataset(out_nc, dtype_name, nodata, adjacent)
+        results.append(
+            {
+                "group": "netCDF",
+                "name": f"GTiff -> netCDF {label}",
+                "status": "differs" if diffs else "identical",
+                "detail": "; ".join(diffs) if diffs else "GDAL typed nodata, pixels, and mask match",
+            }
+        )
+
+        # 2. GDAL netCDF (NC4) -> terrio convert -> GTiff -> raw tag + GDAL verify
+        gdal_nc = work / f"gdal_{label}.nc"
+        try:
+            write_gdal_dataset("netCDF", gdal_nc, dtype_name, nodata, adjacent, ["FORMAT=NC4"])
+        except Exception as exc:
+            results.append(
+                {
+                    "group": "netCDF",
+                    "name": f"netCDF -> GTiff {label}",
+                    "status": "not compared",
+                    "detail": f"GDAL {gdal.__version__} netCDF driver failed to author {dtype_name}: {exc}",
+                }
+            )
+            continue
+        rt_tif = work / f"from_gdal_nc_{label}.tif"
+        err = run_terrio_convert(terrio, gdal_nc, rt_tif, fmt="GTiff")
+        if err:
+            results.append({"group": "netCDF", "name": f"netCDF -> GTiff {label}", "status": "differs", "detail": err})
+            continue
+        rt_diffs = []
+        raw_tag = read_tiff_gdal_nodata_tag(rt_tif)
+        if raw_tag != str(nodata):
+            rt_diffs.append(f"raw TIFF GDAL_NODATA tag {raw_tag!r} != {str(nodata)!r}")
+        rt_diffs.extend(verify_gdal_dataset(rt_tif, dtype_name, nodata, adjacent))
+        results.append(
+            {
+                "group": "netCDF",
+                "name": f"netCDF -> GTiff {label}",
+                "status": "differs" if rt_diffs else "identical",
+                "detail": "; ".join(rt_diffs) if rt_diffs else "raw tag, GDAL typed nodata, pixels, and mask match",
+            }
+        )
+    return results
 
 
 def main() -> int:
@@ -333,7 +377,7 @@ def main() -> int:
         results = []
         results.extend(check_geotiff_and_cog(args.terrio, work))
         results.extend(check_zarr(args.terrio, work))
-        results.extend(check_netcdf())
+        results.extend(check_netcdf(args.terrio, work))
 
     if args.json:
         print(json.dumps(results, indent=2))

@@ -3421,21 +3421,22 @@ v3 `zarr.json` integer `fill_value`, plus GDAL `GetNoDataValueAsInt64` /
 `GetNoDataValueAsUInt64`, `ReadAsArray()`, and `GetMaskBand().ReadAsArray()`):
 
 - **GeoTIFF & COG:** All 5 signed/unsigned 64-bit cases compare against GDAL
-  3.13.3 and raw TIFF tag inspection.
+  3.13 and raw TIFF tag inspection.
 - **Zarr v2 & v3:** `Int64` cases and `UInt64 <= i64::MAX` (`2^53 + 1`) compare
-  against GDAL 3.13.3 and raw JSON `fill_value`. GDAL 3.13.3's Zarr driver
+  against GDAL 3.13 and raw JSON `fill_value`. GDAL 3.13's Zarr driver
   saturates `UInt64 > i64::MAX` (`18446744073709551614`) to `i64::MAX`
-  (`9223372036854775807`) on write and read, reporting all-valid masks; those
-  comparisons are reported as `not compared` (while raw Terrio-written JSON
-  `fill_value` is still checked as exact) and verified natively in Rust.
-- **netCDF:** The reference GDAL 3.13.3 conda environment omits the `netCDF`
-  driver (`gdal.GetDriverByName("netCDF")` is `None`), so netCDF is reported as
-  `not compared` against GDAL and verified natively via
-  `cargo test -p terrio --test exact_integer_nodata` (covering explicit
-  `_FillValue`, `missing_value`, implicit `NC_FILL_INT64`/`NC_FILL_UINT64`,
-  `LazyRaster::write`, `write_raster_dataset`, `write_netcdf_groups`,
-  `memory::write_raster_bytes`, and cross-format `GeoTIFF <-> netCDF <-> Zarr <-> COG`
-  round trips) and `cargo test -p terrio --lib drivers::netcdf`.
+  (`9223372036854775807`) on write and read (due to signed 64-bit JSON integer
+  handling), reporting all-valid masks; Terrio preserves the exact
+  `18446744073709551614` `fill_value` and mask per the Zarr v2/v3 `uint64`
+  specifications. Those 4 cases are reported as `not compared` against GDAL
+  (while raw Terrio-written JSON `fill_value` is still checked as exact) and
+  verified natively in Rust.
+- **netCDF:** All 5 signed/unsigned 64-bit cases (`GTiff -> netCDF` and
+  `netCDF -> GTiff`, 10 cases total) compare against GDAL 3.13 (`libgdal-netcdf`,
+  verified locally with GDAL 3.13.4) when the GDAL `netCDF` driver is available;
+  when absent, netCDF is reported as `not compared` and verified natively via
+  `cargo test -p terrio --test exact_integer_nodata` and
+  `cargo test -p terrio --lib drivers::netcdf`.
 
 The Node.js regression `native 64-bit TIFF nodata masks preserve exact integer tags`
 checks signed/unsigned BigInt pixels, native ASCII nodata tags, cropped masks and

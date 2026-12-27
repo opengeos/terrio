@@ -4850,11 +4850,6 @@ fn chunks_in_flight(peak_bytes: usize, block_bytes: usize, usable: Option<u64>) 
 
 /// Writes the chunks of `a` (the whole array, or a block of it that starts at the chunk `origin` of
 /// the grid of the array it belongs to, and ends on a chunk boundary or at the array's edge).
-#[allow(dead_code)]
-fn write_chunks(dir: &Destination, a: &NewArray, compressor: &Compressor, version: Version, origin: &[usize]) -> Result<()> {
-    write_chunks_with_fill(dir, a, None, compressor, version, origin)
-}
-
 fn write_chunks_with_fill(
     dir: &Destination,
     a: &NewArray,
