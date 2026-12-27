@@ -3265,6 +3265,8 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
     let t = p.transformer(0)?;
     let src_bytes = header.raster.data_type.size_bytes() * header.raster.bands;
     let (mut ctx, chunks, mut storage) = p.context(0, &t, o, Some(src_bytes));
+    // As in `warp_reader_selected`: the values are those of a chunk warped as `f64`.
+    ctx.seq_accum = true;
     check_sum_chunks(&ctx, &chunks, src_bytes)?;
     if src.has_mask() {
         ctx.global_validity = true;

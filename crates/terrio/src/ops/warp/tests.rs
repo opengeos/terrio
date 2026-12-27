@@ -5858,6 +5858,28 @@ fn a_file_of_64_bit_integers_has_the_same_values() {
     assert_eq!(got, expected);
 }
 
+/// Regression test: a cubic sample whose sum is on the edge between two integers keeps the order its
+/// taps are added in, whichever type the chunk is warped in: in another order it rounds to 89.
+#[test]
+fn a_file_warped_in_its_own_type_adds_cubic_taps_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    let cfg = RasterConfig { cols: 4, rows: 4, bands: 1, data_type: DataType::U8, ..Default::default() };
+    let values = (0..16).map(|i| f64::from(85 - 2 * (i % 4) + 3 * (i / 4))).collect();
+    let mut source = RasterDataset::new(Raster::from_data(cfg, values).unwrap(), false);
+    source.set_geo_transform([0.0, 1.0, 0.0, 4.0, 0.0, -1.0]);
+    crate::write_raster_dataset(&source, &path("in.tif"), &Default::default()).unwrap();
+    let options = WarpOptions {
+        dst_transform: Some([1.1, 1.0, 0.0, 2.1, 0.0, -1.0]),
+        size: Some((1, 1)),
+        resampling: Resampling::Cubic,
+        ..Default::default()
+    };
+    warp_to_path(&[path("in.tif")], &options, &path("out.tif"), &Default::default()).unwrap();
+    let RasterData::U8(got) = crate::open_raster(&path("out.tif")).unwrap().raster.data else { panic!("U8") };
+    assert_eq!(got, [88]);
+}
+
 /// The kernel scales of a row are, bit for bit, those of each of its pixels: footprints that are
 /// upright, slanted, empty, near two source pixels, across a turn of longitude and not transformed.
 #[test]
