@@ -622,6 +622,61 @@
        149.2
       ]
      }
+    },
+    {
+     "sha": "de61080c8db4eea12a8150eca970f13b6554a838",
+     "date": "2026-12-27",
+     "subject": "perf(warp): resample rasters with nodata in less time (#2404)",
+     "columns": [
+      "peak_small_MiB",
+      "peak_large_MiB"
+     ],
+     "rows": {
+      "warp": [
+       12.9,
+       163.6
+      ],
+      "zarr": [
+       4.8,
+       70.4
+      ],
+      "calc": [
+       9.1,
+       103.2
+      ],
+      "contour": [
+       9.5,
+       61.3
+      ],
+      "polygonize": [
+       7.7,
+       122.3
+      ],
+      "geojson_to_fgb": [
+       4.4,
+       40.2
+      ],
+      "concat": [
+       5.6,
+       45.5
+      ],
+      "set_field_type": [
+       4.6,
+       41.2
+      ],
+      "clean": [
+       5.0,
+       46.5
+      ],
+      "partition": [
+       3.9,
+       37.3
+      ],
+      "zarr_to_cog": [
+       15.6,
+       149.2
+      ]
+     }
     }
    ]
   },
