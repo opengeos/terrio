@@ -1138,7 +1138,10 @@ impl ParquetStream {
             self.stored_bytes = stored.push(&features, &kept)?;
         }
         self.fid += batch.num_rows() as u64;
-        Ok(Some(features.into_iter().flatten().collect()))
+        // Where they are: `flatten` would copy them to a second list.
+        #[allow(clippy::filter_map_identity)]
+        let features = features.into_iter().filter_map(|f| f).collect();
+        Ok(Some(features))
     }
 }
 
