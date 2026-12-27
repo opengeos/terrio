@@ -1665,6 +1665,7 @@ mod tests {
         super::super::netcdf_write::write(
             &r,
             None,
+            None,
             &path,
             &super::super::netcdf_write::Options { format: Some("NC4"), ..Default::default() },
         )

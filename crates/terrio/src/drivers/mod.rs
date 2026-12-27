@@ -615,7 +615,8 @@ pub(crate) fn netcdf_groups_to_bytes(rasters: &[(&str, &RasterDataset)], options
         chunking: co("CHUNKING"),
         group: None,
     };
-    let entries: Vec<(&str, &Raster, Option<f64>)> = rasters.iter().map(|(g, ds)| (*g, &ds.raster, ds.nodata())).collect();
+    let entries: Vec<(&str, &Raster, Option<f64>, Option<i128>)> =
+        rasters.iter().map(|(g, ds)| (*g, &ds.raster, ds.nodata(), ds.integer_nodata())).collect();
     netcdf_write::groups_to_bytes(&entries, &o)
 }
 
@@ -804,7 +805,10 @@ pub(crate) fn write(
                 // The file's rasters, then this one in its group: the file written again.
                 (|| {
                     let existing = netcdf_rasters_of(path)?;
-                    let new = RasterDataset::with_driver(r.clone(), RasterDriver::NetCDF, nodata.is_some());
+                    let mut new = RasterDataset::with_driver(r.clone(), RasterDriver::NetCDF, nodata.is_some());
+                    if let Some(int_nd) = crate::dataset::exact_nodata(integer_nodata, nodata) {
+                        new.set_integer_nodata(Some(int_nd));
+                    }
                     let mut all: Vec<(&str, &RasterDataset)> = existing.iter().map(|(g, ds)| (g.as_str(), ds)).collect();
                     all.push((o.group.unwrap_or(""), &new));
                     let bytes = netcdf_groups_to_bytes(&all, options)?;
@@ -814,7 +818,7 @@ pub(crate) fn write(
                     Ok(())
                 })()
             } else {
-                netcdf_write::write(r, nodata, p, &o)
+                netcdf_write::write(r, nodata, integer_nodata, p, &o)
             }
         }
         #[cfg(feature = "sqlite")]

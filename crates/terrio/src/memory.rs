@@ -1195,7 +1195,7 @@ pub(crate) mod codec {
                     chunking: co("CHUNKING"),
                     group: co("GROUP"),
                 };
-                crate::drivers::netcdf_write::to_bytes(&ds.raster, ds.nodata(), &o)
+                crate::drivers::netcdf_write::to_bytes(&ds.raster, ds.nodata(), ds.integer_nodata(), &o)
             }
             #[cfg(feature = "zarr")]
             RasterDriver::Zarr => write_zarr(ds, options, table),

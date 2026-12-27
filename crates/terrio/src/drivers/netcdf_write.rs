@@ -261,6 +261,19 @@ fn nc_type(t: DataType, version: Version) -> (NcType, bool) {
     }
 }
 
+/// A nodata value of a raster type, big-endian, preferring exact 64-bit integers when
+/// `integer_nodata` matches `v` as `f64`.
+fn encode_nodata_value(t: DataType, v: f64, integer_nodata: Option<i128>) -> Option<Vec<u8>> {
+    if let Some(exact) = crate::dataset::exact_nodata(integer_nodata, Some(v)) {
+        match t {
+            DataType::I64 => return i64::try_from(exact).ok().map(|n| n.to_be_bytes().to_vec()),
+            DataType::U64 => return u64::try_from(exact).ok().map(|n| n.to_be_bytes().to_vec()),
+            _ => {}
+        }
+    }
+    encode_value(t, v)
+}
+
 /// A value of a raster type, big-endian. `None` when the type cannot hold it.
 fn encode_value(t: DataType, v: f64) -> Option<Vec<u8>> {
     let int = |lo: f64, hi: f64| v.fract() == 0.0 && v >= lo && v <= hi;
@@ -417,14 +430,14 @@ fn grid_mapping(s: &crate::crs::SpatialRef) -> (String, Vec<(String, Attr)>) {
 /// and deflate filters with `COMPRESS=DEFLATE`. CDF-2 is used when the data is too large for CDF-1.
 /// Outside CDF-5 and netCDF-4, UInt32 and 64-bit integers are written as doubles, as GDAL writes
 /// them. With `GROUP`, the variables go in that netCDF-4 group.
-pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path, options: &Options) -> Result<()> {
-    common::write_replacing(path, to_bytes(r, nodata, options)?)?;
+pub(crate) fn write(r: &Raster, nodata: Option<f64>, integer_nodata: Option<i128>, path: &Path, options: &Options) -> Result<()> {
+    common::write_replacing(path, to_bytes(r, nodata, integer_nodata, options)?)?;
     Ok(())
 }
 
 /// Encodes a raster as a NetCDF file: see [`write`].
-pub(crate) fn to_bytes(r: &Raster, nodata: Option<f64>, options: &Options) -> Result<Vec<u8>> {
-    groups_to_bytes(&[(options.group.unwrap_or(""), r, nodata)], options)
+pub(crate) fn to_bytes(r: &Raster, nodata: Option<f64>, integer_nodata: Option<i128>, options: &Options) -> Result<Vec<u8>> {
+    groups_to_bytes(&[(options.group.unwrap_or(""), r, nodata, integer_nodata)], options)
 }
 
 /// The format a file is written in, and the deflate level when compressed.
@@ -471,7 +484,7 @@ fn version_of(options: &Options, groups: bool) -> Result<(Version, Option<u32>)>
 /// `/science/grid` creates the groups as needed), with its own dimensions, coordinate variables
 /// and grid mapping there, as the netCDF library writes groups. Groups need netCDF-4: `FORMAT`
 /// defaults to `NC4` when any raster is below the root.
-pub(crate) fn groups_to_bytes(rasters: &[(&str, &Raster, Option<f64>)], options: &Options) -> Result<Vec<u8>> {
+pub(crate) fn groups_to_bytes(rasters: &[(&str, &Raster, Option<f64>, Option<i128>)], options: &Options) -> Result<Vec<u8>> {
     let group_of = |g: &str| g.trim_matches('/').to_string();
     let any_group = rasters.iter().any(|(g, ..)| !group_of(g).is_empty());
     for (i, (g, ..)) in rasters.iter().enumerate() {
@@ -487,9 +500,9 @@ pub(crate) fn groups_to_bytes(rasters: &[(&str, &Raster, Option<f64>)], options:
     // a north-up `GeoTransform`): GDAL 3.13 reads the rows of a file without it top-down.
     let mut globals: Vec<(String, Attr)> =
         vec![("Conventions".into(), Attr::Text("CF-1.5".into())), ("GDAL".into(), Attr::Text(GDAL_CONVENTIONS.into()))];
-    for (g, r, nodata) in rasters {
+    for (g, r, nodata, integer_nodata) in rasters {
         let group = group_of(g);
-        let (rdims, rvars) = raster_vars(r, *nodata, version)?;
+        let (rdims, rvars) = raster_vars(r, *nodata, *integer_nodata, version)?;
         let prefix = |name: &str| if group.is_empty() { name.to_string() } else { format!("{group}/{name}") };
         let base = dims.len();
         dims.extend(rdims.into_iter().map(|(n, size)| (prefix(&n), size)));
@@ -512,7 +525,7 @@ pub(crate) fn groups_to_bytes(rasters: &[(&str, &Raster, Option<f64>)], options:
         Some((_, Attr::Text(h))) => *h = format!("Created by terrio\n{h}"),
         _ => globals.push(("history".into(), Attr::Text("Created by terrio".into()))),
     }
-    let size: usize = rasters.iter().map(|(_, r, _)| r.data_type.size_bytes() * r.cols * r.rows * r.bands).sum();
+    let size: usize = rasters.iter().map(|(_, r, _, _)| r.data_type.size_bytes() * r.cols * r.rows * r.bands).sum();
     let version = if version == Version::Classic && size > (1 << 31) - (1 << 20) { Version::Offset64 } else { version };
     let bytes = match version {
         Version::Nc4 | Version::Nc4Classic => {
@@ -535,7 +548,7 @@ pub(crate) fn groups_to_bytes(rasters: &[(&str, &Raster, Option<f64>)], options:
 /// The dimensions `(name, length)` and the variables of a raster.
 type RasterVars = (Vec<(String, usize)>, Vec<Var>);
 
-fn raster_vars(r: &Raster, nodata: Option<f64>, version: Version) -> Result<RasterVars> {
+fn raster_vars(r: &Raster, nodata: Option<f64>, integer_nodata: Option<i128>, version: Version) -> Result<RasterVars> {
     // The classic formats have no unsigned 32-bit or 64-bit integers: GDAL reads them as signed,
     // and does not read CDF-5. They are stored as doubles, as GDAL stores them.
     let converted;
@@ -631,7 +644,7 @@ fn raster_vars(r: &Raster, nodata: Option<f64>, version: Version) -> Result<Rast
         attrs.push(("_Unsigned".into(), Attr::Text("false".into())));
         attrs.push(("valid_range".into(), Attr::Shorts(vec![-128, 127])));
     }
-    if let Some(bytes) = nodata.and_then(|nd| encode_value(r.data_type, nd)) {
+    if let Some(bytes) = nodata.and_then(|nd| encode_nodata_value(r.data_type, nd, integer_nodata)) {
         attrs.push(("_FillValue".into(), Attr::Raw(t, 1, bytes)));
     } else if nodata.is_none() && !unsigned && !matches!(t, NcType::Byte | NcType::UByte) {
         // Without nodata, GDAL declares the type's default fill value (except for bytes).
@@ -867,7 +880,7 @@ mod tests {
             for (bands, crs) in [(1, 4326), (3, 32633)] {
                 let r = raster(t, bands, crs);
                 let p = dir.path().join(format!("t_{t:?}_{bands}.nc"));
-                write(&r, Some(3.0), &p, &Options::default()).unwrap();
+                write(&r, Some(3.0), None, &p, &Options::default()).unwrap();
                 let ds = super::super::netcdf::read(&p, None).unwrap();
                 let stored = if matches!(t, DataType::U32 | DataType::I64) { DataType::F64 } else { t };
                 assert_eq!(ds.raster.data_type, stored, "{t:?}");
@@ -888,7 +901,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.nc");
         let r = raster(DataType::F32, 1, 4326);
-        write(&r, None, &path, &Options::default()).unwrap();
+        write(&r, None, None, &path, &Options::default()).unwrap();
         crate::config::push_scope([("TERRIO_GDAL_COMPAT".to_string(), Some("3.13".to_string()))].into());
         let read = super::super::netcdf::read(&path, None);
         crate::config::pop_scope();
@@ -901,9 +914,9 @@ mod tests {
     fn history_goes_on_when_written_again() {
         let dir = tempfile::tempdir().unwrap();
         let (a, b) = (dir.path().join("a.nc"), dir.path().join("b.nc"));
-        write(&raster(DataType::F32, 1, 4326), None, &a, &Options::default()).unwrap();
+        write(&raster(DataType::F32, 1, 4326), None, None, &a, &Options::default()).unwrap();
         let first = super::super::netcdf::read(&a, None).unwrap();
-        write(&first.raster, None, &b, &Options::default()).unwrap();
+        write(&first.raster, None, None, &b, &Options::default()).unwrap();
         let second = super::super::netcdf::read(&b, None).unwrap();
         let history: Vec<&String> = second.raster.metadata.iter().filter(|(k, _)| k == "NC_GLOBAL#history").map(|(_, v)| v).collect();
         assert_eq!(history, ["Created by terrio\nCreated by terrio"]);
@@ -915,10 +928,10 @@ mod tests {
         let title = "x".repeat(70_000);
         r.metadata.push(("NC_GLOBAL#title".into(), title.clone()));
         for format in ["NC4", "NC4C"] {
-            let error = to_bytes(&r, None, &Options { format: Some(format), ..Default::default() }).unwrap_err().to_string();
+            let error = to_bytes(&r, None, None, &Options { format: Some(format), ..Default::default() }).unwrap_err().to_string();
             assert!(error.contains("attribute title is too large"), "{format}: {error}");
         }
-        let classic = super::super::netcdf::read_bytes(&to_bytes(&r, None, &Options::default()).unwrap(), "a.nc", None).unwrap();
+        let classic = super::super::netcdf::read_bytes(&to_bytes(&r, None, None, &Options::default()).unwrap(), "a.nc", None).unwrap();
         assert!(classic.raster.metadata.contains(&("NC_GLOBAL#title".into(), title)));
     }
 
@@ -927,7 +940,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("t.nc");
         let r = raster(DataType::U32, 2, 4326);
-        write(&r, Some(3.0), &p, &Options { format: Some("NC5"), ..Default::default() }).unwrap();
+        write(&r, Some(3.0), None, &p, &Options { format: Some("NC5"), ..Default::default() }).unwrap();
         assert_eq!(&std::fs::read(&p).unwrap()[..4], b"CDF\x05");
         let ds = super::super::netcdf::read(&p, None).unwrap();
         assert_eq!(ds.raster.data_type, DataType::U32);
@@ -953,7 +966,7 @@ mod tests {
     fn writes_64_bit_offsets() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("t.nc");
-        write(&raster(DataType::F32, 1, 4326), None, &p, &Options { format: Some("NC2"), ..Default::default() }).unwrap();
+        write(&raster(DataType::F32, 1, 4326), None, None, &p, &Options { format: Some("NC2"), ..Default::default() }).unwrap();
         assert_eq!(&std::fs::read(&p).unwrap()[..4], b"CDF\x02");
         let ds = super::super::netcdf::read(&p, None).unwrap();
         // GDAL's default fill value, declared as it declares it.
@@ -972,7 +985,7 @@ mod tests {
                     let r = raster(t, bands, crs);
                     let p = dir.path().join(format!("t_{format}_{t:?}_{bands}.nc"));
                     let o = Options { format: Some(format), compress, zlevel: Some("6"), chunking, group: None };
-                    write(&r, Some(3.0), &p, &o).unwrap();
+                    write(&r, Some(3.0), None, &p, &o).unwrap();
                     assert_eq!(&std::fs::read(&p).unwrap()[..8], b"\x89HDF\r\n\x1a\n");
                     let ds = super::super::netcdf::read(&p, None).unwrap();
                     let classic_types = format == "NC4C" && matches!(t, DataType::U32 | DataType::I64 | DataType::U64);
@@ -998,7 +1011,7 @@ mod tests {
         let bytes = |chunking: Option<&str>| {
             let p = dir.path().join("t.nc");
             let o = Options { format: Some("NC4"), compress: Some("DEFLATE"), zlevel: Some("6"), chunking, group: None };
-            write(&r, None, &p, &o).unwrap();
+            write(&r, None, None, &p, &o).unwrap();
             std::fs::read(&p).unwrap()
         };
         let by_row = bytes(None);
@@ -1016,9 +1029,9 @@ mod tests {
     fn compression_switches_to_netcdf4() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("t.nc");
-        write(&raster(DataType::I16, 1, 4326), None, &p, &Options { compress: Some("DEFLATE"), ..Default::default() }).unwrap();
+        write(&raster(DataType::I16, 1, 4326), None, None, &p, &Options { compress: Some("DEFLATE"), ..Default::default() }).unwrap();
         assert_eq!(&std::fs::read(&p).unwrap()[..4], b"\x89HDF");
-        assert!(write(&raster(DataType::I16, 1, 4326), None, &p, &Options { format: Some("NC9"), ..Default::default() }).is_err());
+        assert!(write(&raster(DataType::I16, 1, 4326), None, None, &p, &Options { format: Some("NC9"), ..Default::default() }).is_err());
     }
 
     /// Without the `crs-fallback` feature, a CRS is written as its WKT alone, without CF
