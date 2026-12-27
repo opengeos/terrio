@@ -3308,6 +3308,8 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
     let t = p.transformer(0)?;
     let src_bytes = header.raster.data_type.size_bytes() * header.raster.bands;
     let (mut ctx, chunks, mut storage) = p.context(0, &t, o, Some(src_bytes));
+    // As in `warp_reader_selected`: the values are those of a chunk warped as `f64`.
+    ctx.seq_accum = true;
     check_sum_chunks(&ctx, &chunks, src_bytes)?;
     if src.has_mask() {
         ctx.global_validity = true;
@@ -3365,10 +3367,22 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
         }
         grow(rows, *base, upto);
         let (n, total) = ((upto - *base) * w, rows.len() / out_bands);
-        let data = crate::pixel::map_data!(&*rows, v => (0..out_bands).flat_map(|b| v[b * total..b * total + n].iter().copied()).collect());
-        crate::pixel::with_data!(rows, v => {
-            *v = (0..out_bands).flat_map(|b| v[b * total + n..(b + 1) * total].iter().copied()).collect();
-        });
+        // The rows `from..to` of each band, one band after another.
+        fn taken<T: Copy>(v: &[T], (bands, total): (usize, usize), from: usize, to: usize) -> Vec<T> {
+            let mut out = Vec::with_capacity(bands * (to - from));
+            for b in 0..bands {
+                out.extend_from_slice(&v[b * total + from..b * total + to]);
+            }
+            out
+        }
+        let data = if n == total {
+            // All of them, as most chunks have it: without a copy.
+            std::mem::replace(rows, RasterData::new_filled(out_type, 0, 0.0))
+        } else {
+            let data = crate::pixel::map_data!(&*rows, v => taken(v, (out_bands, total), 0, n));
+            crate::pixel::with_data!(rows, v => *v = taken(v, (out_bands, total), n, total));
+            data
+        };
         *base = upto;
         out.write(data, n / w)
     };
@@ -3455,35 +3469,18 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
                 base: done_before as f64 / total_pixels,
                 span: (c.dw * c.dh) as f64 / total_pixels,
             });
-            // The chunk's part of the output, as `f64`: the output's initial value (the chunks of
-            // a source don't overlap), warped.
-            let mut staged: Vec<Vec<f64>> = fill_data.iter().map(|fill| vec![*fill; c.dw * c.dh]).collect();
-            let mut staged_density: Option<Vec<f32>> = alpha_layout.dst_alpha.map(|_| vec![0.0f32; c.dw * c.dh]);
-            let sink = storage.sink(storage.first_nodata().is_some_and(|nd| is_nodata(warp_round(nd, storage.work_type), nd)));
-            match read {
-                ChunkRead::Summed(sums) => ctx.store_sum_strips(
-                    &c,
-                    &sums,
-                    &sink,
-                    chunk_rows(&mut staged, staged_density.as_deref_mut(), None, c.dw, &Chunk { dx: 0, dy: 0, ..c }),
-                ),
-                ChunkRead::SumByStrips(strip) => {
-                    let sums = ctx.sum_in_strips(&c, strip, &alpha_layout.data_src, cancel, chunk_progress, &read_strip)?;
-                    ctx.store_sum_strips(
-                        &c,
-                        &sums,
-                        &sink,
-                        chunk_rows(&mut staged, staged_density.as_deref_mut(), None, c.dw, &Chunk { dx: 0, dy: 0, ..c }),
-                    );
-                }
-                ChunkRead::Window(window, mask) => {
-                    let (mut window, mut mask) = (*window, mask);
+            use crate::pixel::with_data;
+            // Warps the window of a chunk into `$staged`, again from its exact window when it turns
+            // out to read pixels outside the guessed one.
+            macro_rules! warp_window {
+                ($window:ident, $mask:ident, $sink:ident, $staged:ident, $density:ident, $fill:expr, $with:ident) => {{
+                    let (mut window, mut mask) = (*$window, $mask);
                     loop {
                         if let Some(c) = cancel {
                             c.check()?;
                         }
                         ctx.missed.store(false, std::sync::atomic::Ordering::Relaxed);
-                        let part = chunk_rows(&mut staged, staged_density.as_deref_mut(), None, c.dw, &Chunk { dx: 0, dy: 0, ..c });
+                        let part = chunk_rows(&mut $staged, $density.as_deref_mut(), None, c.dw, &Chunk { dx: 0, dy: 0, ..c });
                         let sn = c.sw * c.sh;
                         let (src_density, alpha_valid) = match alpha_layout.src_alpha {
                             Some(sa) => {
@@ -3497,7 +3494,7 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
                             alpha_layout.data_src.iter().map(|&sb| super::BandView::of(&window.raster, sb)).collect();
                         let combined = combine_masks(mask, alpha_valid.clone());
                         let valid = validity(&src_bands, &nodata, unified, combined.as_deref());
-                        crate::pixel::with_data!(&window.raster.data, v => {
+                        $with!(&window.raster.data, v => {
                             let typed: Vec<&[_]> = alpha_layout.data_src.iter().map(|&sb| &v[sb * sn..(sb + 1) * sn]).collect();
                             let data = SrcData {
                                 bands: &typed,
@@ -3508,43 +3505,109 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
                                 width: c.sw,
                                 origin: (c.sx, c.sy),
                             };
-                            ctx.warp_chunk(&c, &data, &sink, part, cancel, chunk_progress)
+                            ctx.warp_chunk(&c, &data, &$sink, part, cancel, chunk_progress)
                         })?;
                         let Some(exact) = ctx.exact_chunk(&c) else { break };
                         // Warped again from the initial value, without the first attempt's warnings.
                         c = exact;
-                        staged.iter_mut().zip(&fill_data).for_each(|(band, fill)| band.fill(*fill));
-                        if let Some(dd) = &mut staged_density {
+                        $staged.iter_mut().zip($fill).for_each(|(band, fill)| band.fill(*fill as _));
+                        if let Some(dd) = &mut $density {
                             dd.fill(0.0);
                         }
-                        sink.nudged.store(false, Ordering::Relaxed);
-                        sink.moved_all.store(false, Ordering::Relaxed);
+                        $sink.nudged.store(false, Ordering::Relaxed);
+                        $sink.moved_all.store(false, Ordering::Relaxed);
                         (window, mask) = read_window(&c)?;
                     }
-                }
+                }};
             }
-            sink.finish();
-            // Stored in the pending rows, rounded to the output type.
-            grow(&mut rows, base, c.dy + c.dh);
-            let total = rows.len() / out_bands;
-            crate::pixel::with_data!(&mut rows, v => {
-                for (&db, part) in alpha_layout.data_dst.iter().zip(&staged) {
-                    for (r, line) in part.chunks(c.dw).enumerate() {
-                        let at = db * total + (c.dy + r - base) * w + c.dx;
-                        for (o, x) in v[at..at + c.dw].iter_mut().zip(line) {
-                            *o = warp_round(*x, out_type) as _;
-                        }
+            let holds_nodata = storage.first_nodata().is_some_and(|nd| is_nodata(warp_round(nd, storage.work_type), nd));
+            let sink = storage.sink(holds_nodata);
+            let read = match read {
+                // Without another type to compute in, each value is stored once, as it is written.
+                ChunkRead::Window(window, mask)
+                    if alpha_layout.dst_alpha.is_none() && storage.work_type == out_type && window.raster.data.data_type() == out_type =>
+                {
+                    grow(&mut rows, base, c.dy + c.dh);
+                    let total = rows.len() / out_bands;
+                    macro_rules! warp_same_type {
+                        ($($variant:ident),*) => {
+                            match &mut rows {
+                                $(RasterData::$variant(rows) => {
+                                    macro_rules! of_type {
+                                        ($data:expr, $v:ident => $body:block) => {
+                                            match $data {
+                                                RasterData::$variant($v) => $body,
+                                                _ => return Err(Error::InvalidData("the source's windows have different types".into())),
+                                            }
+                                        };
+                                    }
+                                    let mut staged: Vec<Vec<_>> = fill_data.iter().map(|fill| vec![*fill as _; c.dw * c.dh]).collect();
+                                    let mut density: Option<Vec<f32>> = None;
+                                    warp_window!(window, mask, sink, staged, density, &fill_data, of_type);
+                                    for (&db, part) in alpha_layout.data_dst.iter().zip(&staged) {
+                                        for (r, line) in part.chunks(c.dw).enumerate() {
+                                            let at = db * total + (c.dy + r - base) * w + c.dx;
+                                            rows[at..at + c.dw].copy_from_slice(line);
+                                        }
+                                    }
+                                })*
+                            }
+                        };
+                    }
+                    warp_same_type!(U8, I8, U16, I16, U32, I32, U64, I64, F32, F64);
+                    sink.finish();
+                    None
+                }
+                read => Some(read),
+            };
+            if let Some(read) = read {
+                // The chunk's part of the output, as `f64`: the output's initial value (the chunks of
+                // a source don't overlap), warped.
+                let mut staged: Vec<Vec<f64>> = fill_data.iter().map(|fill| vec![*fill; c.dw * c.dh]).collect();
+                let mut staged_density: Option<Vec<f32>> = alpha_layout.dst_alpha.map(|_| vec![0.0f32; c.dw * c.dh]);
+                match read {
+                    ChunkRead::Summed(sums) => ctx.store_sum_strips(
+                        &c,
+                        &sums,
+                        &sink,
+                        chunk_rows(&mut staged, staged_density.as_deref_mut(), None, c.dw, &Chunk { dx: 0, dy: 0, ..c }),
+                    ),
+                    ChunkRead::SumByStrips(strip) => {
+                        let sums = ctx.sum_in_strips(&c, strip, &alpha_layout.data_src, cancel, chunk_progress, &read_strip)?;
+                        ctx.store_sum_strips(
+                            &c,
+                            &sums,
+                            &sink,
+                            chunk_rows(&mut staged, staged_density.as_deref_mut(), None, c.dw, &Chunk { dx: 0, dy: 0, ..c }),
+                        );
+                    }
+                    ChunkRead::Window(window, mask) => {
+                        warp_window!(window, mask, sink, staged, staged_density, &fill_data, with_data);
                     }
                 }
-                if let (Some(da), Some(dd)) = (alpha_layout.dst_alpha, &staged_density) {
-                    for (r, line) in dd.chunks(c.dw).enumerate() {
-                        let at = da * total + (c.dy + r - base) * w + c.dx;
-                        for (o, &d) in v[at..at + c.dw].iter_mut().zip(line) {
-                            *o = dst_density_to_alpha(d, out_type, dst_alpha_bits) as _;
+                sink.finish();
+                // Stored in the pending rows, rounded to the output type.
+                grow(&mut rows, base, c.dy + c.dh);
+                let total = rows.len() / out_bands;
+                crate::pixel::with_data!(&mut rows, v => {
+                    for (&db, part) in alpha_layout.data_dst.iter().zip(&staged) {
+                        for (r, line) in part.chunks(c.dw).enumerate() {
+                            let at = db * total + (c.dy + r - base) * w + c.dx;
+                            for (o, x) in v[at..at + c.dw].iter_mut().zip(line) {
+                                *o = warp_round(*x, out_type) as _;
+                            }
                         }
                     }
-                }
-            });
+                    if let (Some(da), Some(dd)) = (alpha_layout.dst_alpha, &staged_density) {
+                        for (r, line) in dd.chunks(c.dw).enumerate() {
+                            let at = da * total + (c.dy + r - base) * w + c.dx;
+                            for (o, &d) in v[at..at + c.dw].iter_mut().zip(line) {
+                                *o = dst_density_to_alpha(d, out_type, dst_alpha_bits) as _;
+                            }
+                        }
+                    }
+                });
+            }
             let pixels = c.dw as u64 * c.dh as u64;
             let done = done_pixels.fetch_add(pixels, std::sync::atomic::Ordering::Relaxed) + pixels;
             if let Some(p) = &progress {
@@ -3668,7 +3731,7 @@ fn validity(bands: &[super::BandView], nodata: &[Option<f64>], unified: bool, cu
         let m = combine(Some(m));
         return vec![m; bands.len()];
     }
-    bands.iter().zip(nodata).map(|(b, nd)| combine(nd.map(|nd| crate::par::map_range(b.len(), |i| !is_nodata(b.get(i), nd))))).collect()
+    bands.iter().zip(nodata).map(|(b, nd)| combine(nd.map(|nd| b.valid(nd)))).collect()
 }
 
 /// Maximum subdivisions per cutline edge during cross-CRS densification.
@@ -3964,24 +4027,38 @@ struct Chunk {
     raw_h: f64,
 }
 
-/// Scales from four transformed unit-square corners in GDAL's 00, 10, 01, 11 order.
-fn square_scales(p: [(f64, f64); 4]) -> Option<(f64, f64)> {
+/// For four transformed unit-square corners in GDAL's 00, 10, 01, 11 order that make a nearly
+/// upright rectangle, by GDAL 3.13.3's thresholds: the products of the squared lengths of its
+/// opposite edges, along x and y.
+#[inline(always)]
+fn square_products(p: [(f64, f64); 4]) -> Option<(f64, f64)> {
     let edge = |a: usize, b: usize| (p[b].0 - p[a].0, p[b].1 - p[a].1);
     let length2 = |v: (f64, f64)| v.0 * v.0 + v.1 * v.1;
     let (v01, v23) = (edge(0, 1), edge(2, 3));
     let (a, b, c, d) = (length2(v01), length2(v23), length2(edge(0, 2)), length2(edge(1, 3)));
-    let (x, y) =
-        if v01.1.abs() < 0.35 * v01.0 && v23.1.abs() < 0.35 * v23.0 && (a - b).abs() < 0.1 * a.abs() && (c - d).abs() < 0.1 * c.abs() {
-            ((a * b).sqrt().sqrt(), (c * d).sqrt().sqrt())
-        } else {
-            let poly = [p[0], p[1], p[3], p[2]];
-            let mut area = 0.0;
-            for i in 0..4 {
-                area += poly[i].0 * (poly[(i + 1) % 4].1 - poly[(i + 3) % 4].1);
-            }
-            let side = (0.5 * area.abs()).sqrt();
-            (side, side)
-        };
+    (v01.1.abs() < 0.35 * v01.0 && v23.1.abs() < 0.35 * v23.0 && (a - b).abs() < 0.1 * a.abs() && (c - d).abs() < 0.1 * c.abs())
+        .then_some((a * b, c * d))
+}
+
+/// Twice the area, signed, of the quadrilateral of four corners in GDAL's 00, 10, 01, 11 order.
+#[inline(always)]
+fn square_area2(p: [(f64, f64); 4]) -> f64 {
+    let poly = [p[0], p[1], p[3], p[2]];
+    let mut area = 0.0;
+    for i in 0..4 {
+        area += poly[i].0 * (poly[(i + 1) % 4].1 - poly[(i + 3) % 4].1);
+    }
+    area
+}
+
+/// Scales from four transformed unit-square corners in GDAL's 00, 10, 01, 11 order.
+fn square_scales(p: [(f64, f64); 4]) -> Option<(f64, f64)> {
+    let (x, y) = if let Some((x, y)) = square_products(p) {
+        (x.sqrt().sqrt(), y.sqrt().sqrt())
+    } else {
+        let side = (0.5 * square_area2(p).abs()).sqrt();
+        (side, side)
+    };
     (x > 1e-10 && y > 1e-10).then_some((1.0 / x, 1.0 / y))
 }
 
@@ -4027,25 +4104,13 @@ fn short_edges(top: &CornerRow, bottom: &CornerRow) -> bool {
 
 /// Whether both of [`square_scales`]'s scales of `p` are surely above 0.5 (or it has none),
 /// without its square roots: a margin below the threshold leaves rounding out of the question.
-/// `false` means "compute them". It repeats `square_scales`' choice between GDAL 3.13.3's
-/// transformed-square formulas (the edge tests and their 0.35 and 0.1 thresholds): the two must
-/// change together, and [`short_edges`]' bound with them.
+/// `false` means "compute them". [`short_edges`]' bound must change with it.
 fn square_scales_above_half(p: [(f64, f64); 4]) -> bool {
-    let edge = |a: usize, b: usize| (p[b].0 - p[a].0, p[b].1 - p[a].1);
-    let length2 = |v: (f64, f64)| v.0 * v.0 + v.1 * v.1;
-    let (v01, v23) = (edge(0, 1), edge(2, 3));
-    let (a, b, c, d) = (length2(v01), length2(v23), length2(edge(0, 2)), length2(edge(1, 3)));
-    if v01.1.abs() < 0.35 * v01.0 && v23.1.abs() < 0.35 * v23.0 && (a - b).abs() < 0.1 * a.abs() && (c - d).abs() < 0.1 * c.abs() {
+    match square_products(p) {
         // sqrt(sqrt(15.9)) < 1.9969: each scale, its inverse, is above 0.5008.
-        a * b < 15.9 && c * d < 15.9
-    } else {
-        let poly = [p[0], p[1], p[3], p[2]];
-        let mut area = 0.0;
-        for i in 0..4 {
-            area += poly[i].0 * (poly[(i + 1) % 4].1 - poly[(i + 3) % 4].1);
-        }
+        Some((x, y)) => x < 15.9 && y < 15.9,
         // sqrt(0.5 * 7.9) < 1.988: the scale is above 0.503.
-        area.abs() < 7.9
+        None => square_area2(p).abs() < 7.9,
     }
 }
 
@@ -4686,7 +4751,17 @@ impl Sink {
     /// directly to the output type without nodata avoidance.
     #[inline(always)]
     fn store<O: WarpOut>(&self, v: f64, band: usize) -> O {
-        if self.direct_out::<O>() { O::warp_round_from(v) } else { O::from_sink(self.value(v, band)) }
+        if self.direct_out::<O>() {
+            return O::warp_round_from(v);
+        }
+        // The same without a nodata value to move off: only a value equal to it takes the rest.
+        if self.keeps_source_values && self.out_type == O::DATA_TYPE {
+            let rounded = O::warp_round_from(v);
+            if self.nodata(band) != Some(rounded.to_f64()) {
+                return rounded;
+            }
+        }
+        O::from_sink(self.value(v, band))
     }
 
     /// The value to store for a warped value `v` of band `band` (from 0): as GDAL's kernel stores
@@ -6017,6 +6092,30 @@ impl WarpContext<'_> {
         row
     }
 
+    /// The centres of `width` pixels of output row `dy`, from column `dx`, on the source grid.
+    fn centre_row(&self, dx: usize, dy: usize, width: usize) -> CornerRow {
+        let mut row = CornerRow {
+            x: (0..width).map(|i| i as f64 + 0.5 + dx as f64).collect(),
+            y: vec![dy as f64 + 0.5; width],
+            ok: vec![false; width],
+        };
+        self.transform_row(&mut row.x, &mut row.y, &mut row.ok);
+        row
+    }
+
+    /// [`Self::scales_between`] for a warp of the whole row, which samples no pixel whose centre
+    /// is well outside the source ([`Self::source_point`]): those more than two pixels out, half of
+    /// a slanted tile's output, are given scales of 1.
+    fn sampled_scales_between(&self, dx: usize, dy: usize, width: usize, top: &CornerRow, bottom: &CornerRow) -> RowScales {
+        if self.kernel_version == KernelVersion::Gdal312 || self.longitude_turn().is_some() {
+            return RowScales { of: self.scales_between(dx, dy, width, top, bottom), centres: None };
+        }
+        let centres = self.centre_row(dx, dy, width);
+        let (w, h) = (self.src_w as f64 + 2.0, self.src_h as f64 + 2.0);
+        let sampled: Vec<bool> = centres.x.iter().zip(&centres.y).map(|(&x, &y)| x > -2.0 && x < w && y > -2.0 && y < h).collect();
+        RowScales { of: self.square_scales_between(None, dx, dy, width, top, bottom, Some(&sampled)), centres: Some(centres) }
+    }
+
     /// The kernel scales of output row `dy`'s pixels from column `dx`, from its `top` and `bottom`
     /// [`Self::corner_row`]s.
     fn scales_between(&self, dx: usize, dy: usize, width: usize, top: &CornerRow, bottom: &CornerRow) -> Vec<(f64, f64)> {
@@ -6024,18 +6123,61 @@ impl WarpContext<'_> {
         if self.kernel_version == KernelVersion::Gdal312 {
             return self.axis_range_scales_between(turn, dx, dy, width, top, bottom);
         }
-        (0..width)
-            .map(|i| {
-                if !(top.ok[i] && top.ok[i + 1] && bottom.ok[i] && bottom.ok[i + 1]) {
-                    return (1.0, 1.0);
+        self.square_scales_between(turn, dx, dy, width, top, bottom, None)
+    }
+
+    /// [`Self::scales_between`] with GDAL 3.13.3's transformed squares: [`Self::footprint_scales`]'s
+    /// arithmetic on each pixel's corners, but the roots and divisions of near-rectangular
+    /// footprints, most of its time, are taken for the row together, which the compiler vectorizes.
+    /// Pixels that aren't `sampled` have scales of 1.
+    #[allow(clippy::too_many_arguments)]
+    fn square_scales_between(
+        &self,
+        turn: Option<f64>,
+        dx: usize,
+        dy: usize,
+        width: usize,
+        top: &CornerRow,
+        bottom: &CornerRow,
+        sampled: Option<&[bool]>,
+    ) -> Vec<(f64, f64)> {
+        let half_turn = turn.map_or(f64::INFINITY, |turn| turn / 2.0);
+        // Their four-tap kernels never read a scale above 0.5: see `footprint_scales`.
+        let four_tap = matches!(self.resampling, Resampling::Bilinear | Resampling::Cubic);
+        let (tx, ty, bx, by) = (&top.x[..width + 1], &top.y[..width + 1], &bottom.x[..width + 1], &bottom.y[..width + 1]);
+        let (tok, bok) = (&top.ok[..width + 1], &bottom.ok[..width + 1]);
+        let mut scales = vec![(1.0, 1.0); width];
+        // The products of squared opposite edges that become scales, and their pixels.
+        let (mut at, mut xs, mut ys) = (Vec::new(), Vec::new(), Vec::new());
+        for (i, scale) in scales.iter_mut().enumerate() {
+            if sampled.is_some_and(|s| !s[i]) || !(tok[i] && tok[i + 1] && bok[i] && bok[i + 1]) {
+                continue;
+            }
+            let p = [(tx[i], ty[i]), (tx[i + 1], ty[i + 1]), (bx[i], by[i]), (bx[i + 1], by[i + 1])];
+            let spans_turn = half_turn.is_finite() && {
+                let (lo, hi) = p.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), q| (lo.min(q.0), hi.max(q.0)));
+                hi - lo > half_turn
+            };
+            match square_products(p).filter(|_| !spans_turn) {
+                // As `square_scales_above_half`.
+                Some((x, y)) if four_tap && x < 15.9 && y < 15.9 => {}
+                Some((x, y)) => {
+                    at.push(i);
+                    xs.push(x);
+                    ys.push(y);
                 }
-                self.footprint_scales(
-                    turn,
-                    [(top.x[i], top.y[i]), (top.x[i + 1], top.y[i + 1]), (bottom.x[i], bottom.y[i]), (bottom.x[i + 1], bottom.y[i + 1])],
-                    Some(((dx + i) as f64 + 0.5, dy as f64 + 0.5)),
-                )
-            })
-            .collect()
+                None => *scale = self.footprint_scales(turn, p, Some(((dx + i) as f64 + 0.5, dy as f64 + 0.5))),
+            }
+        }
+        for v in [&mut xs, &mut ys] {
+            v.iter_mut().for_each(|v| *v = v.sqrt().sqrt());
+        }
+        for ((i, x), y) in at.into_iter().zip(xs).zip(ys) {
+            if x > 1e-10 && y > 1e-10 {
+                scales[i] = (1.0 / x, 1.0 / y);
+            }
+        }
+        scales
     }
 
     /// [`Self::scales_between`] with GDAL 3.12.1's axis ranges: [`Self::footprint_scales`]'s
@@ -6247,9 +6389,9 @@ impl WarpContext<'_> {
                     #[cfg(not(test))]
                     let unit_rows = true;
                     let scales = (!(unit_rows && short_edges_suffice && short_edges(&top, &bottom)))
-                        .then(|| self.scales_between(c.dx, c.dy + row, c.dw, &top, &bottom))
+                        .then(|| self.sampled_scales_between(c.dx, c.dy + row, c.dw, &top, &bottom))
                         .filter(|scales| {
-                            !(unit_rows && scales.iter().all(|&(x, y)| (x, y) == (1.0, 1.0) || (four_tap && self.is_four_tap(x, y))))
+                            !(unit_rows && scales.of.iter().all(|&(x, y)| (x, y) == (1.0, 1.0) || (four_tap && self.is_four_tap(x, y))))
                         });
                     #[cfg(test)]
                     if scales.is_none() {
@@ -6266,7 +6408,7 @@ impl WarpContext<'_> {
                 return;
             }
             let row = row_offset + local_row;
-            let scales = per_pixel_scales.then(|| self.pixel_scales_row(c.dx, c.dy + row, c.dw));
+            let scales = per_pixel_scales.then(|| RowScales { of: self.pixel_scales_row(c.dx, c.dy + row, c.dw), centres: None });
             self.warp_row(c, &k, sink, row, scales, &mut out)
         });
     }
@@ -6278,7 +6420,7 @@ impl WarpContext<'_> {
         k: &Kernel<T>,
         sink: &Sink,
         row: usize,
-        scales: Option<Vec<(f64, f64)>>,
+        scales: Option<RowScales>,
         out: &mut RowOut<'_, O>,
     ) {
         // Source dimensions, rather than a cropped window's dimensions, choose the degenerate case.
@@ -6313,15 +6455,15 @@ impl WarpContext<'_> {
             match self.resampling {
                 Resampling::Bilinear => {
                     if scales.is_none() && self.is_four_tap(k.xscale, k.yscale) {
-                        self.warp_row_with(c, k, sink, row, None, out, false, |k, _, _, fx, fy, bands, i| {
+                        self.warp_row_with(c, k, sink, row, None, out, |k, _, _, fx, fy, bands, i| {
                             k.bilinear_unmasked(fx, fy, sink, bands, i)
                         });
                     } else if scales.is_none() {
-                        self.warp_row_with(c, k, sink, row, None, out, false, |k, _, _, fx, fy, bands, i| {
+                        self.warp_row_with(c, k, sink, row, None, out, |k, _, _, fx, fy, bands, i| {
                             k.general_unmasked_with(fx, fy, sink, bands, i, |x| Resampling::Bilinear.weight(x))
                         });
                     } else {
-                        self.warp_row_with(c, k, sink, row, scales, out, false, |k, _, _, fx, fy, bands, i| {
+                        self.warp_row_with(c, k, sink, row, scales, out, |k, _, _, fx, fy, bands, i| {
                             if self.is_four_tap(k.xscale, k.yscale) {
                                 k.bilinear_unmasked(fx, fy, sink, bands, i)
                             } else {
@@ -6331,7 +6473,7 @@ impl WarpContext<'_> {
                     }
                 }
                 Resampling::Cubic => {
-                    self.warp_row_with(c, k, sink, row, scales, out, false, |k, _, _, fx, fy, bands, i| {
+                    self.warp_row_with(c, k, sink, row, scales, out, |k, _, _, fx, fy, bands, i| {
                         if self.is_four_tap(k.xscale, k.yscale) {
                             k.cubic_unmasked(fx, fy, sink, bands, i)
                         } else {
@@ -6340,13 +6482,15 @@ impl WarpContext<'_> {
                     });
                 }
                 method => {
-                    self.warp_row_with(c, k, sink, row, scales, out, false, |k, _, _, fx, fy, bands, i| {
+                    self.warp_row_with(c, k, sink, row, scales, out, |k, _, _, fx, fy, bands, i| {
                         k.general_unmasked_with(fx, fy, sink, bands, i, move |x| method.weight(x))
                     });
                 }
             }
+        } else if self.resampling == Resampling::Bilinear && scales.is_none() && self.is_four_tap(k.xscale, k.yscale) {
+            self.warp_row_with(c, k, sink, row, None, out, |k, _, _, fx, fy, bands, i| k.bilinear_masked(fx, fy, sink, bands, i));
         } else {
-            self.warp_row_with(c, k, sink, row, scales, out, false, |k, _, _, fx, fy, bands, i| {
+            self.warp_row_with(c, k, sink, row, scales, out, |k, _, _, fx, fy, bands, i| {
                 let four = self.is_four_tap(k.xscale, k.yscale);
                 let mut found = false;
                 for (b, o) in bands.iter_mut().enumerate() {
@@ -6387,7 +6531,6 @@ impl WarpContext<'_> {
             row,
             None,
             out,
-            true,
             #[inline(always)]
             |k, ix, iy, _, _, bands, i| {
                 let mut found = false;
@@ -6415,9 +6558,8 @@ impl WarpContext<'_> {
         k: &Kernel<T>,
         sink: &Sink,
         row: usize,
-        scales: Option<Vec<(f64, f64)>>,
+        scales: Option<RowScales>,
         out: &mut RowOut<'_, O>,
-        nearest: bool,
         sample_pixel: impl Fn(&Kernel<T>, usize, usize, f64, f64, &mut [&mut [O]], usize) -> bool,
     ) {
         // Include stored masks/cutlines as well as nodata, but skip the all-band
@@ -6425,19 +6567,13 @@ impl WarpContext<'_> {
         let global_validity = self.global_validity && k.src.valid.iter().any(Option::is_some);
         // With one band, the unified check below already tests the band's own validity.
         let all_bands = global_validity && !(self.unified_center && self.bands == 1);
-        let mut xs = vec![0.0; c.dw];
-        let mut ys = vec![0.0; c.dw];
-        let mut ok = vec![false; c.dw];
+        let (scales, centres) = scales.map_or((None, None), |s| (Some(s.of), s.centres));
+        let CornerRow { x: mut xs, y: mut ys, ok } = centres.unwrap_or_else(|| self.centre_row(c.dx, c.dy + row, c.dw));
         let (sxo, syo, sw, sh) = (c.sx as f64, c.sy as f64, c.sw as f64, c.sh as f64);
         let wrap = self.source_wrap();
         let bounds = if self.grid_invariant { (0, 0, self.src_w, self.src_h) } else { (c.sx, c.sy, c.sw, c.sh) };
         {
             let y = row as f64 + 0.5 + c.dy as f64;
-            for (i, x) in xs.iter_mut().enumerate() {
-                *x = i as f64 + 0.5 + c.dx as f64;
-            }
-            ys.iter_mut().for_each(|v| *v = y);
-            self.transform_row(&mut xs, &mut ys, &mut ok);
             // Within a guessed window, a point this far from its sides reads nothing outside it
             // ([`Self::tap_box`]): only the others are checked.
             let margin = if self.guessed {
@@ -6446,24 +6582,23 @@ impl WarpContext<'_> {
             } else {
                 0.0
             };
-            // Without masks or per-pixel outputs besides the bands, a point inside the window on
-            // the first try needs none of the general loop's checks: `source_point` would return
-            // it unchanged (no retry, no longitude shift) and no validity test applies, so it is
-            // sampled here as the general loop samples it, with its own scales where it has them.
+            // Without shared masks, alpha, density or tests over all bands, a point inside the window
+            // on the first try needs few of the general loop's checks: `source_point` would return
+            // it unchanged (no retry, no longitude shift), so it is sampled here as the general loop
+            // samples it, with its own scales where it has them. The centre's validity is tested,
+            // and the written pixels are recorded, here too.
             // `warp_chunk` takes the validity planes from most windows without invalid pixels (not
             // from those of area-based methods, nor those with a negative zero): without planes,
-            // `unified_center` tests nothing. Nearest, whose loop is short, also tests the centre's
-            // validity and records the written pixels here.
+            // `unified_center` tests nothing.
             let lean = !all_bands
-                && (nearest || !self.unified_center || k.src.valid.iter().all(Option::is_none))
                 && k.src.shared_valid.is_none()
                 && k.src.alpha_valid.is_none()
-                && (nearest || out.written.is_none())
                 && !sink.avoid_all_nodata
                 && out.dst_density.is_none()
                 && !wrap.global;
             #[cfg(test)]
             let lean = lean && !GENERAL_ROWS.load(Ordering::Relaxed);
+            let test_center = self.unified_center && k.src.valid.first().is_some_and(Option::is_some);
             let (bx, by, bw, bh) = (bounds.0 as f64, bounds.1 as f64, bounds.2 as f64, bounds.3 as f64);
             // The two limits on each side, merged: `a >= lo1 && a >= lo2` is `a >= lo1.max(lo2)`.
             let (x_lo, y_lo) = (bx.max(sxo + margin), by.max(syo + margin));
@@ -6490,7 +6625,7 @@ impl WarpContext<'_> {
                         // `px >= x_lo >= 0` and `px < src_w`: `as i64` equals `as usize` here, in fewer instructions.
                         let ix = ((px + 1e-10) as i64 as usize - c.sx).min(c.sw - 1);
                         let iy = ((py + 1e-10) as i64 as usize - c.sy).min(c.sh - 1);
-                        if nearest && self.unified_center && !k.valid(0, ix, iy) {
+                        if test_center && !k.valid(0, ix, iy) {
                             continue;
                         }
                         let k = if let (Some(scales), Some(local)) = (&scales, &mut local) {
@@ -6500,10 +6635,7 @@ impl WarpContext<'_> {
                             k
                         };
                         let found = sample_pixel(k, ix, iy, px - sxo, py - syo, &mut out.bands, i);
-                        if nearest
-                            && found
-                            && let Some(w) = &mut out.written
-                        {
+                        if found && let Some(w) = &mut out.written {
                             w[i] = true;
                         }
                         #[cfg(test)]
@@ -6578,11 +6710,12 @@ impl WarpContext<'_> {
         k: &Kernel<T>,
         sink: &Sink,
         row: usize,
-        scales: Option<Vec<(f64, f64)>>,
+        scales: Option<RowScales>,
         out: &mut RowOut<'_, O>,
         nearest: bool,
         sample: impl Fn(&Kernel<T>, usize, usize, usize, f64, f64) -> Option<(f64, f64)>,
     ) {
+        let scales = scales.map(|s| s.of);
         let global_validity = self.global_validity && k.src.valid.iter().any(Option::is_some);
         let keep = nearest && sink.keeps_source_values;
         let all_bands = global_validity && !(self.unified_center && self.bands == 1);
@@ -7887,7 +8020,15 @@ impl SumFootprint {
     }
 }
 
-/// A row of output pixel corners on the source grid, and whether each could be transformed.
+/// The kernel scales of an output row's pixels, and their centres on the source grid when those
+/// have been transformed already.
+struct RowScales {
+    of: Vec<(f64, f64)>,
+    centres: Option<CornerRow>,
+}
+
+/// A row of output pixel corners (or centres) on the source grid, and whether each could be
+/// transformed.
 struct CornerRow {
     x: Vec<f64>,
     y: Vec<f64>,
@@ -8713,6 +8854,40 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
         if !(0.99999..=1.00001).contains(&wsum) { Some(acc / wsum) } else { Some(acc) }
     }
 
+    /// [`Self::bilinear`] of every band: the weights are computed once per output pixel, and a
+    /// band whose four taps are inside the window and valid needs no more checks.
+    #[inline(always)]
+    fn bilinear_masked<O: WarpOut>(&self, sx: f64, sy: f64, sink: &Sink, bands: &mut [&mut [O]], out_i: usize) -> bool {
+        let (xa, ya) = (sx - 0.5, sy - 0.5);
+        let inside = xa >= 0.0 && ya >= 0.0 && xa < (self.win.sw as i64 - 1) as f64 && ya < (self.win.sh as i64 - 1) as f64;
+        let (ix, iy) = (xa as i64, ya as i64);
+        let (rx, ry) = (1.5 - (sx - ix as f64), 1.5 - (sy - iy as f64));
+        let (w00, w10, w01, w11) = (rx * ry, (1.0 - rx) * ry, rx * (1.0 - ry), (1.0 - rx) * (1.0 - ry));
+        let div = ((w00 + w10) + w01) + w11;
+        let mut found = false;
+        for (b, o) in bands.iter_mut().enumerate() {
+            if inside && div >= 0.00001 {
+                let i00 = self.index(ix as usize, iy as usize);
+                let i01 = i00 + self.src.width;
+                let all = |valid: &[bool]| valid[i00..i00 + 2] == [true; 2] && valid[i01..i01 + 2] == [true; 2];
+                if self.src.valid[b].as_ref().is_none_or(|valid| all(valid)) {
+                    let band = self.src.bands[b];
+                    let (r0, r1) = (&band[i00..i00 + 2], &band[i01..i01 + 2]);
+                    // From 0.0, as `bilinear` adds them: four negative zeros give a positive one.
+                    let acc = (((0.0 + T::to_f64(r0[0]) * w00) + T::to_f64(r0[1]) * w10) + T::to_f64(r1[0]) * w01) + T::to_f64(r1[1]) * w11;
+                    o[out_i] = sink.store(if div == 1.0 { acc } else { acc / div }, b);
+                    found = true;
+                    continue;
+                }
+            }
+            if let Some(v) = self.bilinear(b, sx, sy) {
+                o[out_i] = sink.store(v, b);
+                found = true;
+            }
+        }
+        found
+    }
+
     /// Unmasked multi-band [`Self::bilinear`]: computes tap coordinates and weights once per
     /// output pixel, then samples every band.
     #[inline(always)]
@@ -8740,7 +8915,7 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
                 // and cancelling large terms stay bit-for-bit identical.
                 let acc = ((T::to_f64(r0[0]) * w00 + T::to_f64(r0[1]) * w10) + T::to_f64(r1[0]) * w01) + T::to_f64(r1[1]) * w11;
                 let v = if div != 1.0 { acc / div } else { acc };
-                o[out_i] = if direct { O::warp_round_from(v) } else { O::from_sink(sink.value(v, b)) };
+                o[out_i] = if direct { O::warp_round_from(v) } else { sink.store(v, b) };
             }
             return true;
         }
@@ -8773,7 +8948,7 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
                 acc += T::to_f64(band[idx]) * m;
             }
             let v = if normalize { acc / div } else { acc };
-            o[out_i] = if direct { O::warp_round_from(v) } else { O::from_sink(sink.value(v, b)) };
+            o[out_i] = if direct { O::warp_round_from(v) } else { sink.store(v, b) };
         }
         true
     }
@@ -8798,7 +8973,7 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
             for (b, o) in bands.iter_mut().enumerate() {
                 let win = &self.src.bands[b][base..base + span];
                 let v = if split { convolve_4x4(win, stride, cx, cy) } else { convolve_2d_seq(win, stride, &cx, &cy) };
-                o[out_i] = if direct { O::warp_round_from(v) } else { O::from_sink(sink.value(v, b)) };
+                o[out_i] = if direct { O::warp_round_from(v) } else { sink.store(v, b) };
             }
             return true;
         }
@@ -8823,7 +8998,7 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
             } else {
                 ((cy[0] * r[0] + cy[1] * r[1]) + cy[2] * r[2]) + cy[3] * r[3]
             };
-            o[out_i] = if direct { O::warp_round_from(v) } else { O::from_sink(sink.value(v, b)) };
+            o[out_i] = if direct { O::warp_round_from(v) } else { sink.store(v, b) };
         }
         true
     }
@@ -8927,7 +9102,7 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
         for (b, o) in bands.iter_mut().enumerate() {
             let acc = convolve_2d_seq_fixed(&self.src.bands[b][base..base + span], stride, wxs, wys);
             let v = if normalize { acc / wsum } else { acc };
-            o[out_i] = if direct { O::warp_round_from(v) } else { O::from_sink(sink.value(v, b)) };
+            o[out_i] = if direct { O::warp_round_from(v) } else { sink.store(v, b) };
         }
         true
     }
@@ -8997,7 +9172,7 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
                 let win = &self.src.bands[b][base..base + span];
                 let acc = convolve_2d_seq(win, stride, ws_x, ws_y);
                 let v = if normalize { acc / wsum } else { acc };
-                o[out_i] = if direct { O::warp_round_from(v) } else { O::from_sink(sink.value(v, b)) };
+                o[out_i] = if direct { O::warp_round_from(v) } else { sink.store(v, b) };
             }
             return true;
         }
@@ -9017,7 +9192,7 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
                     for (b, o) in bands.iter_mut().enumerate() {
                         let acc = $conv(&self.src.bands[b][base..base + span], stride, wx, wy);
                         let v = if normalize { acc / wsum } else { acc };
-                        o[out_i] = O::from_sink(sink.value(v, b));
+                        o[out_i] = sink.store(v, b);
                     }
                 }
                 return true;
@@ -9033,7 +9208,7 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
                     let win = &self.src.bands[b][base..base + span];
                     let acc = convolve_2d(win, stride, ws_x, ws_y);
                     let v = if normalize { acc / wsum } else { acc };
-                    o[out_i] = if direct { O::warp_round_from(v) } else { O::from_sink(sink.value(v, b)) };
+                    o[out_i] = if direct { O::warp_round_from(v) } else { sink.store(v, b) };
                 }
                 true
             }

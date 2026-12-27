@@ -5746,6 +5746,8 @@ fn values_hash(path: &str) -> u64 {
     let bytes: Vec<u8> = match &ds.raster.data {
         RasterData::I16(v) => v.iter().flat_map(|v| v.to_le_bytes()).collect(),
         RasterData::F32(v) => v.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        RasterData::I64(v) => v.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        RasterData::U64(v) => v.iter().flat_map(|v| v.to_le_bytes()).collect(),
         other => panic!("values of type {:?}", other.data_type()),
     };
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &b| (hash ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
@@ -5806,6 +5808,211 @@ fn chunks_have_gdals_kernels_at_any_memory_limit() {
         warp_to_path(&[path("in.tif")], &options, &path("out.tif"), &Default::default()).unwrap();
         assert_eq!(values_hash(&path("out.tif")), expected, "memory limit {memory_limit}");
     }
+}
+
+/// Warping a file to one of the same type, without a detour through `f64`, writes the values
+/// terrio did when it took that detour, with and without nodata, at two resolutions: with four-tap
+/// kernels and with wider ones, on slanted grids without a projection, whose sines and cosines end in
+/// other bits on other processors. The hashes are of the output then.
+#[test]
+fn a_file_warped_in_its_own_type_has_the_same_values() {
+    use DataType::{F32, I16};
+    use Resampling::{Bilinear, Cubic, Nearest};
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    for (data_type, holes, resampling, coarse, expected) in [
+        (I16, false, Nearest, false, 0xb43422ddfd2f5cfc),
+        (I16, false, Nearest, true, 0xe093517cf90c3322),
+        (I16, false, Bilinear, false, 0xc6d3debfe183ded5),
+        (I16, false, Bilinear, true, 0xc382ce56ff882977),
+        (I16, false, Cubic, false, 0x1e9d6f5a0307bc94),
+        (I16, false, Cubic, true, 0xefef3baef6a603de),
+        (I16, true, Nearest, false, 0xdae2a65d28254b81),
+        (I16, true, Nearest, true, 0x0399bbad528cd86a),
+        (I16, true, Bilinear, false, 0x10c19d4fe8859c4f),
+        (I16, true, Bilinear, true, 0xf2b366f7c8960474),
+        (I16, true, Cubic, false, 0x10c19d4fe8859c4f),
+        (I16, true, Cubic, true, 0xc0ac2b1f47c7ae34),
+        (F32, false, Nearest, false, 0x6d3e49730269c3df),
+        (F32, false, Nearest, true, 0x43d34463c41cdb6d),
+        (F32, false, Bilinear, false, 0x19103d94102f5f09),
+        (F32, false, Bilinear, true, 0x8cb092cac3d93cc0),
+        (F32, false, Cubic, false, 0x4d677365228145e5),
+        (F32, false, Cubic, true, 0xec571009b577bdb9),
+        (F32, true, Nearest, false, 0x86f72f1fd7d10134),
+        (F32, true, Nearest, true, 0x4bc8a14005994d32),
+        (F32, true, Bilinear, false, 0x1593bf540ca5077f),
+        (F32, true, Bilinear, true, 0xb0d7c701a80acc0e),
+        (F32, true, Cubic, false, 0x1593bf540ca5077f),
+        (F32, true, Cubic, true, 0x553f57350afc9339),
+    ] {
+        let (cols, rows) = (240, 200);
+        let values = (0..rows * cols).map(|i| {
+            let (c, r) = (i % cols, i / cols);
+            if holes && (c * 5 + r * 3) % 7 == 0 { -32000.0 } else { ((c * 37 + r * 91) % 251) as f64 * 100.0 - 4000.0 }
+        });
+        let cfg = RasterConfig {
+            cols,
+            rows,
+            bands: 1,
+            nodata: -32000.0,
+            data_type,
+            crs: crate::raster::CrsInfo::from_epsg(32631),
+            ..Default::default()
+        };
+        let mut source = RasterDataset::new(Raster::from_data(cfg, values.collect()).unwrap(), holes);
+        source.set_geo_transform([500_000.0, 30.0, 0.0, 4_650_000.0, 0.0, -30.0]);
+        crate::write_raster_dataset(&source, &path("in.tif"), &Default::default()).unwrap();
+        let (dst_transform, size) = if coarse {
+            ([500_100.5, 88.5, 9.25, 4_649_700.25, 7.5, -91.0], (76, 62))
+        } else {
+            ([500_100.5, 28.5, 3.25, 4_649_300.25, 2.75, -29.5], (230, 180))
+        };
+        let options = WarpOptions {
+            dst_transform: Some(dst_transform),
+            size: Some(size),
+            resampling,
+            kernel_version: KernelVersion::Gdal313,
+            ..Default::default()
+        };
+        warp_to_path(&[path("in.tif")], &options, &path("out.tif"), &Default::default()).unwrap();
+        assert_eq!(values_hash(&path("out.tif")), expected, "{data_type:?} holes: {holes} {resampling:?} coarse: {coarse}");
+    }
+}
+
+/// The same for 64-bit integers, some past the ones `f64` holds exactly, on a slanted affine grid
+/// without a projection so hashes do not depend on platform trig rounding. Their values still pass
+/// through `f64` (see `Sink::keeps_source_values`): the hashes hold what it rounds them to.
+#[test]
+fn a_file_of_64_bit_integers_has_the_same_values() {
+    use DataType::{I64, U64};
+    use Resampling::{Bilinear, Nearest};
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    let mut got = Vec::new();
+    for data_type in [I64, U64] {
+        for holes in [false, true] {
+            let (cols, rows) = (240i64, 200);
+            let value = |i: i64| {
+                let (c, r) = (i % cols, i / cols);
+                let below = if data_type == I64 { 125 } else { 0 };
+                if holes && (c * 5 + r * 3) % 7 == 0 { 99 } else { ((c * 37 + r * 91) % 251 - below) * (1 << 47) + c * 1001 + r }
+            };
+            let cells = 0..cols * rows;
+            let data = match data_type {
+                I64 => RasterData::I64(cells.map(value).collect()),
+                _ => RasterData::U64(cells.map(|i| value(i) as u64).collect()),
+            };
+            let cfg = RasterConfig {
+                cols: cols as usize,
+                rows: rows as usize,
+                bands: 1,
+                nodata: 99.0,
+                data_type,
+                crs: crate::raster::CrsInfo::from_epsg(32631),
+                ..Default::default()
+            };
+            let mut raster = Raster::from_data(cfg, vec![0.0; (cols * rows) as usize]).unwrap();
+            raster.data = data;
+            let mut source = RasterDataset::new(raster, holes);
+            source.set_geo_transform([500_000.0, 30.0, 0.0, 4_650_000.0, 0.0, -30.0]);
+            crate::write_raster_dataset(&source, &path("in.tif"), &Default::default()).unwrap();
+            for resampling in [Nearest, Bilinear] {
+                let options = WarpOptions {
+                    dst_transform: Some([500_007.5, 37.5, 3.75, 4_649_992.5, -3.75, -37.5]),
+                    size: Some((192, 160)),
+                    resampling,
+                    kernel_version: KernelVersion::Gdal313,
+                    ..Default::default()
+                };
+                warp_to_path(&[path("in.tif")], &options, &path("out.tif"), &Default::default()).unwrap();
+                got.push((data_type, holes, resampling, values_hash(&path("out.tif"))));
+            }
+        }
+    }
+    let expected = [
+        (I64, false, Nearest, 0x589082de7fd23576),
+        (I64, false, Bilinear, 0xe60a281480e3facb),
+        (I64, true, Nearest, 0xb296118ed978f03b),
+        (I64, true, Bilinear, 0x237309809f75fd52),
+        (U64, false, Nearest, 0xe1c2af79fb4c2a3d),
+        (U64, false, Bilinear, 0xcf803b774892cd8b),
+        (U64, true, Nearest, 0xdcab49fc7693207d),
+        (U64, true, Bilinear, 0xeb883eef4e987ef6),
+    ];
+    assert_eq!(got, expected);
+}
+
+/// Regression test: a cubic sample whose sum is on the edge between two integers keeps the order its
+/// taps are added in, whichever type the chunk is warped in: in another order it rounds to 89.
+#[test]
+fn a_file_warped_in_its_own_type_adds_cubic_taps_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    let cfg = RasterConfig { cols: 4, rows: 4, bands: 1, data_type: DataType::U8, ..Default::default() };
+    let values = (0..16).map(|i| f64::from(85 - 2 * (i % 4) + 3 * (i / 4))).collect();
+    let mut source = RasterDataset::new(Raster::from_data(cfg, values).unwrap(), false);
+    source.set_geo_transform([0.0, 1.0, 0.0, 4.0, 0.0, -1.0]);
+    crate::write_raster_dataset(&source, &path("in.tif"), &Default::default()).unwrap();
+    let options = WarpOptions {
+        dst_transform: Some([1.1, 1.0, 0.0, 2.1, 0.0, -1.0]),
+        size: Some((1, 1)),
+        resampling: Resampling::Cubic,
+        ..Default::default()
+    };
+    warp_to_path(&[path("in.tif")], &options, &path("out.tif"), &Default::default()).unwrap();
+    let RasterData::U8(got) = crate::open_raster(&path("out.tif")).unwrap().raster.data else { panic!("U8") };
+    assert_eq!(got, [88]);
+}
+
+/// The kernel scales of a row are, bit for bit, those of each of its pixels: footprints that are
+/// upright, slanted, empty, near two source pixels, across a turn of longitude and not transformed.
+#[test]
+fn scales_of_a_row_are_those_of_its_pixels() {
+    let srs = SpatialRef::from_epsg(32633).unwrap();
+    let gt = [600000.0, 20.0, 0.0, 5000000.0, 0.0, -20.0];
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut random = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let (mut read, mut unit) = (0, 0);
+    for resampling in [Resampling::Bilinear, Resampling::Cubic, Resampling::Lanczos, Resampling::Average] {
+        let rw = RegionWarp::new((500, 400), gt, &srs, &srs, gt, resampling, 0.125, DataType::U16, vec![Some(0.0)], Some(0.0)).unwrap();
+        let mut ctx = rw.context();
+        ctx.kernel_version = KernelVersion::Gdal313;
+        for row in 0..400 {
+            let width = 1 + (random() * 60.0) as usize;
+            // The step from a corner to the next, and to the one below, with some noise.
+            let (step, slant, down, noise) = (random() * 3.0, random() - 0.3, random() * 3.0, [0.0, 0.02, 1.0][row % 3]);
+            let mut corners = |below: f64| {
+                let x = (0..=width).map(|i| i as f64 * step + below * 0.2 + random() * noise).collect();
+                let y = (0..=width).map(|i| i as f64 * step * slant * 0.6 + below * down + random() * noise).collect();
+                (x, y, (0..=width).map(|_| random() > 0.02).collect())
+            };
+            let ((x, y, ok), (bx, by, bok)) = (corners(0.0), corners(1.0));
+            let (mut top, bottom) = (CornerRow { x, y, ok }, CornerRow { x: bx, y: by, ok: bok });
+            if row % 5 == 0 {
+                top.x[width / 2] += 360.0;
+            }
+            for turn in [None, Some(360.0)] {
+                let found = ctx.square_scales_between(turn, 3, 5, width, &top, &bottom, None);
+                for (i, &scale) in found.iter().enumerate() {
+                    let expected = if top.ok[i] && top.ok[i + 1] && bottom.ok[i] && bottom.ok[i + 1] {
+                        let p = [(&top, i), (&top, i + 1), (&bottom, i), (&bottom, i + 1)].map(|(row, i)| (row.x[i], row.y[i]));
+                        ctx.footprint_scales(turn, p, Some((3.0 + i as f64 + 0.5, 5.5)))
+                    } else {
+                        (1.0, 1.0)
+                    };
+                    assert_eq!(scale, expected, "{resampling:?} row {row} pixel {i} {turn:?}");
+                    if scale == (1.0, 1.0) { unit += 1 } else { read += 1 }
+                }
+            }
+        }
+    }
+    assert!(read > 20_000 && unit > 5_000, "{read} scales, {unit} of 1");
 }
 
 /// A grid-invariant row whose pixels all take scales (1, 1), or all take the four-tap kernel,
