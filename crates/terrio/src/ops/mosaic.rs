@@ -841,8 +841,18 @@ mod tests {
             let named = source_path(&format!("HDF5:{file}://group/ds:1"), None);
             assert_eq!(named, (format!(r#"HDF5:"{file}"://group/ds:1"#), false));
         }
-        let relative = crate::ops::vrt::subdataset_parts("HDF5:a.h5://group/ds:1").unwrap();
-        assert_eq!(relative, Some(("HDF5:", "a.h5", "://group/ds:1")));
+        for (name, parts) in [
+            ("HDF5:a.h5://group/ds:1", ("HDF5:", "a.h5", "://group/ds:1")),
+            ("HDF5:a.h5://group/ds:/v", ("HDF5:", "a.h5", "://group/ds:/v")),
+            // A store in a folder whose name ends with a colon, by its name alone.
+            ("ZARR:run:/a.zarr", ("ZARR:", "run:/a.zarr", "")),
+            ("ZARR:a.zarr:/v", ("ZARR:", "a.zarr", ":/v")),
+        ] {
+            assert_eq!(crate::ops::vrt::subdataset_parts(name).unwrap(), Some(parts), "{name}");
+        }
+        // A table with a colon keeps its file in quotes.
+        let table = r#"GPKG:"/data/a.gpkg":tiles:2026"#;
+        assert!(source_path(table, None).0.ends_with(r#"a.gpkg":tiles:2026"#));
         let hdf5_double_slash = format!("HDF5:{}://group/ds:1", at("a.h5"));
         assert_eq!(source_path(&hdf5_double_slash, None), (format!(r#"HDF5:"{}"://group/ds:1"#, at("a.h5")), false));
     }

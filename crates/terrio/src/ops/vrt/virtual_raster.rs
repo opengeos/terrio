@@ -827,15 +827,11 @@ pub(crate) fn subdataset_parts(name: &str) -> Result<Option<(&str, &str, &str)>>
             let (file, suffix) = if let Some(quoted) = rest.strip_prefix('"') {
                 quoted.split_once('"').ok_or_else(|| invalid("unterminated source filename"))?
             } else if prefix == "ZARR:" {
-                if matches!(
-                    crate::vfs::Location::parse(rest),
-                    crate::vfs::Location::Local(p) if crate::vfs::is_existing_zarr_store(&p)
-                ) {
-                    (rest, "")
-                } else {
-                    let (store, _) = crate::vfs::split_unquoted_zarr(rest);
-                    (store, &rest[store.len()..])
-                }
+                // By the name alone: a remote document must not make this look for local files.
+                let (store, _) = crate::vfs::split_unquoted_zarr(rest);
+                let named = crate::formats::names_zarr_store;
+                let store = if !named(store) && named(rest) { rest } else { store };
+                (store, &rest[store.len()..])
             } else if prefix == "HDF5:"
                 && let Some(at) = unquoted_hdf5_end(rest)
             {
@@ -860,19 +856,25 @@ pub(crate) fn subdataset_parts(name: &str) -> Result<Option<(&str, &str, &str)>>
     Ok(None)
 }
 
-/// Where the file ends in an unquoted `file://group/dataset`: at the first `:/` past a URL's scheme or
-/// a Windows drive, since the dataset can have colons. A file's own `a.h5://` can look like a scheme:
-/// it is one only when another `:/` follows.
+/// Where the file ends in an unquoted `file://group/dataset`: at the first `:/`, as its driver reads it
+/// (the dataset can have colons), past a URL's scheme or a Windows drive. In `a.h5://`, `a.h5` is the
+/// file: no scheme has a dot.
 fn unquoted_hdf5_end(rest: &str) -> Option<usize> {
     let drive = rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && rest.get(1..3) == Some(":/");
-    let start = crate::vfs::url_scheme_end(rest).unwrap_or(if drive { 2 } else { 0 });
+    let address = crate::vfs::url_scheme_end(rest).filter(|&at| {
+        let scheme = rest[..at].trim_end_matches("://");
+        !scheme.rsplit('/').next().unwrap_or(scheme).contains('.')
+    });
+    let start = address.unwrap_or(if drive { 2 } else { 0 });
     rest[start..].find(":/").map(|at| start + at).or_else(|| rest.find(":/"))
 }
 
 /// Reconstructs a subdataset name from [`subdataset_parts`] after rewriting its file path.
-/// GeoPackage subdataset names use unquoted `GPKG:<path>:<table>`; the others quote the file.
+/// GeoPackage subdataset names use unquoted `GPKG:<path>:<table>`, unless the table has a colon; the
+/// others quote the file.
 pub(crate) fn format_subdataset(prefix: &str, file: &str, suffix: &str) -> String {
-    if prefix == "GPKG:" { format!("{prefix}{file}{suffix}") } else { format!("{prefix}\"{file}\"{suffix}") }
+    let table_has_colon = suffix.get(1..).is_some_and(|table| table.contains(':'));
+    if prefix == "GPKG:" && !table_has_colon { format!("{prefix}{file}{suffix}") } else { format!("{prefix}\"{file}\"{suffix}") }
 }
 
 // GDALDataTypeUnionWithValue-style inference for nodata metadata.
@@ -3112,15 +3114,6 @@ impl Drop for ReadDepth {
 }
 
 pub(crate) fn resolve_reference(base: &str, name: &str, relative: bool) -> String {
-    if relative
-        && let Some(rest) = name.get(..5).filter(|p| p.eq_ignore_ascii_case("ZARR:")).map(|_| &name[5..])
-        && !rest.starts_with('"')
-    {
-        let whole = crate::stac::resolve_href(base, rest);
-        if matches!(crate::vfs::Location::parse(&whole), crate::vfs::Location::Local(p) if crate::vfs::is_existing_zarr_store(&p)) {
-            return format_subdataset("ZARR:", &whole, "");
-        }
-    }
     if let Ok(Some((prefix, file, suffix))) = subdataset_parts(name) {
         let file = resolve_reference(base, file, relative);
         return format_subdataset(prefix, &file, suffix);

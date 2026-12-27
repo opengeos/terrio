@@ -2269,6 +2269,9 @@ pub fn absolutize_reader_path(path: &str) -> (String, bool) {
             && !table.is_empty()
         {
             if let Some(abs) = absolutize_local(file) {
+                if table.contains(':') {
+                    return if abs.contains('"') { (path.to_owned(), false) } else { (format!("{}\"{abs}\":{table}", &path[..5]), true) };
+                }
                 return (format!("{}{abs}:{table}", &path[..5]), true);
             }
             return (path.to_owned(), !is_relative_local(file));
