@@ -55,6 +55,7 @@ use parquet::file::properties::WriterProperties;
 use parquet::file::writer::SerializedFileWriter;
 use parquet::geospatial::{bounding_box::BoundingBox, statistics::GeospatialStatistics};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::sync::Arc;
 
 #[path = "geoparquet_predicate.rs"]
@@ -1678,14 +1679,13 @@ fn polygon(rings: &dyn Array) -> Option<Option<(Ring, Vec<Ring>)>> {
     if rings.is_empty() {
         return Some(None);
     }
-    let mut decoded = Vec::with_capacity(rings.len());
-    for i in 0..rings.len() {
-        let r = list_item(rings, i)?;
-        decoded.push(crate::vector::open_ring(coords(r.as_ref())));
+    let ring = |i| Some(crate::vector::open_ring(coords(list_item(rings, i)?.as_ref())));
+    let exterior = ring(0)?;
+    // Of their number, which `collect` would not know: a layer may have many polygons of one hole.
+    let mut interiors = Vec::with_capacity(rings.len() - 1);
+    for i in 1..rings.len() {
+        interiors.push(ring(i)?);
     }
-    let mut iter = decoded.into_iter();
-    let exterior = iter.next()?;
-    let interiors: Vec<Ring> = iter.collect();
     if crate::arrow::is_empty_polygon(&exterior, &interiors) { Some(None) } else { Some(Some((exterior, interiors))) }
 }
 
@@ -1703,7 +1703,13 @@ pub(super) fn f64_values(a: &dyn Array) -> Vec<f64> {
 
 /// GeoArrow coordinates: a struct of `x`, `y` (and `z`) arrays, or interleaved fixed-size lists.
 fn coords(a: &dyn Array) -> Vec<Coord> {
-    let f64s = |a: &ArrayRef| f64_values(a.as_ref());
+    // Those of a Float64 array without nulls are read in place: a layer has many short rings.
+    fn f64s(a: &ArrayRef) -> Cow<'_, [f64]> {
+        match a.as_primitive_opt::<Float64Type>() {
+            Some(p) if p.null_count() == 0 => Cow::Borrowed(p.values()),
+            _ => Cow::Owned(f64_values(a.as_ref())),
+        }
+    }
     match a.data_type() {
         DataType::Struct(fields) => {
             let s = a.as_struct();
@@ -5275,6 +5281,22 @@ mod tests {
         let reference = read_filtered(src.to_str().unwrap(), Some((-0.1, -0.1, 1.1, 1.1))).unwrap();
         assert_eq!(inside.features.len(), reference.features.len());
         assert!(inside.features.len() < l.features.len());
+    }
+
+    /// A layer of many polygons with one hole each would otherwise hold room for others.
+    #[test]
+    fn geoarrow_polygons_take_no_more_room_than_their_rings() {
+        let square = |side: f64| vec![Coord::xy(0.0, 0.0), Coord::xy(side, 0.0), Coord::xy(side, side), Coord::xy(0.0, side)];
+        for holes in 0..4 {
+            let polygon = Geometry::polygon(square(9.0), (0..holes).map(|i| square(f64::from(i) + 1.0)).collect());
+            for layout in [CoordinateLayout::Separated, CoordinateLayout::Interleaved] {
+                let column = native_column_of(std::iter::once(Some(&polygon)), Native::Polygon, false, false, layout).unwrap();
+                let read = geometry(column.as_ref(), 0, "polygon");
+                assert_eq!(read.as_ref(), Some(&polygon), "{holes} holes");
+                let Some(Geometry::Polygon { interiors, .. }) = read else { unreachable!() };
+                assert_eq!(interiors.capacity(), interiors.len(), "{holes} holes");
+            }
+        }
     }
 
     #[test]
