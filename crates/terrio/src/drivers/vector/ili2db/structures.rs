@@ -109,25 +109,33 @@ pub(super) fn used_foreign(catalog: &Catalog, mains: &[usize]) -> Result<BTreeSe
     Ok(used)
 }
 
+/// Output sinks for structure keys pointing to structures outside the current topic.
+pub(super) struct ExternalKeys<'a> {
+    pub outside: &'a mut [Vec<Key>],
+    pub foreign: &'a mut HashMap<(String, usize), Vec<Key>>,
+}
+
 /// For each structure table of the topic: the columns that refer to the tables of the classes that use it, in the order the
 /// classes and their attributes are declared. `named` has the table of each class.
-/// The columns of the structures outside a topic go to `outside`, by their place among the classes of the model; those of a
-/// structure of another model go to `foreign_keys`, by the model and the place.
+/// The columns of the structures outside a topic go to `external.outside`, by their place among the classes of the model; those of a
+/// structure of another model go to `external.foreign`, by the model and the place.
 pub(super) fn keys(
     catalog: &Catalog,
     scope: Scope<'_>,
     model: &Model,
     plan: &Plan,
     named: &[String],
-    outside: &mut [Vec<Key>],
-    foreign_keys: &mut HashMap<(String, usize), Vec<Key>>,
+    own_classes: usize,
+    external: &mut ExternalKeys<'_>,
 ) -> Result<Vec<Vec<Key>>> {
     let topic = scope.topic.expect("a topic");
     let n = topic.classes.len();
     let model_name = model.name.as_str();
     let mut keys: Vec<Vec<Key>> = (0..n).map(|_| Vec::new()).collect();
     check_cycles(topic, model_name, plan)?;
-    for (i, class) in topic.classes.iter().enumerate() {
+    // Appended subclasses from other topics/models cannot hold structure attributes (refused in `foreign::find`)
+    // and belong to another topic's scope, so skip them here.
+    for (i, class) in topic.classes.iter().enumerate().take(own_classes) {
         // A transient attribute is no column, and `ili2gpkg` writes no reference for it either.
         for attribute in class.attributes.iter().filter(|a| !a.transient) {
             let local = target(topic, model_name, attribute);
@@ -150,8 +158,8 @@ pub(super) fn keys(
                     };
                     match &other {
                         _ if local.is_some() => keys[k].push(key),
-                        Some(f) => foreign_keys.entry(f.clone()).or_default().push(key),
-                        None => outside[k].push(key),
+                        Some(f) => external.foreign.entry(f.clone()).or_default().push(key),
+                        None => external.outside[k].push(key),
                     }
                 }
             }

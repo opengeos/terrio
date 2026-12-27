@@ -17,7 +17,7 @@ pub(super) struct Sub {
     pub class: Class,
     /// Its model and topic, as places in the catalog.
     pub at: (usize, usize),
-    /// The name its own table would have.
+    /// The table name its declaring topic gives it (used in metadata, though it shares the base table).
     pub table: String,
 }
 
@@ -27,8 +27,6 @@ pub(super) struct Base {
     pub ili: String,
     /// The table of the base.
     pub table: String,
-    /// The table the extending class would have.
-    pub own: String,
 }
 
 #[derive(Default)]
@@ -47,7 +45,7 @@ impl Foreign {
         self.bases.iter().filter(|((m, t, _), _)| *m == model && t == topic).map(|((_, _, c), b)| (c.clone(), b)).collect()
     }
 
-    /// The models, other than `mains`, that have a base class that is used.
+    /// The models that have a base class that is used.
     pub(super) fn models(&self) -> BTreeSet<usize> {
         self.used.keys().map(|(m, _)| *m).collect()
     }
@@ -55,6 +53,11 @@ impl Foreign {
     /// The table that the real name of a class that is a base has to match.
     pub(super) fn base_table(&self, ili: &str) -> Option<&str> {
         self.bases.values().find(|b| b.ili == ili).map(|b| b.table.as_str())
+    }
+
+    /// The table that the real name of a class that extends a foreign base (directly or through another) has to match.
+    pub(super) fn sub_table(&self, ili: &str) -> Option<&str> {
+        self.subs.values().flatten().find(|s| s.class.name == ili).map(|s| s.table.as_str())
     }
 }
 
@@ -79,15 +82,22 @@ pub(super) fn find(catalog: &Catalog, mains: &[usize]) -> Result<Foreign> {
                     return Err(unsupported(format_args!("a base class of another topic or model that itself extends another ({base})")));
                 }
                 let bm = catalog.models.iter().position(|x| x.name == found.model.name).expect("a model of the catalog");
+                if !mains.contains(&bm) {
+                    let base_scope = Scope { model: found.model, topic: Some(base_topic) };
+                    for a in found.class.attributes.iter().filter(|a| !a.transient) {
+                        if !matches!(catalog.kind(base_scope, &a.ty), Ok(k) if k != Kind::Json) {
+                            return Err(unsupported(format_args!(
+                                "a base class of an imported model that has a structure, a list or a type that is not known ({}.{})",
+                                found.class.name, a.name
+                            )));
+                        }
+                    }
+                }
                 let bt = (bm, base_topic.name.clone());
                 let base_ili = names::ili(&found.model.name, &base_topic.name, &found.class.name);
                 out.bases.insert(
                     (m, topic.name.clone(), class.name.clone()),
-                    Base {
-                        ili: base_ili,
-                        table: names::table(&base_topic.name, &found.class.name)?,
-                        own: names::table(&topic.name, &class.name)?,
-                    },
+                    Base { ili: base_ili, table: names::table(&base_topic.name, &found.class.name)? },
                 );
                 out.used.entry(bt.clone()).or_default().insert(found.class.name.clone());
                 // The class and those of its topic under it, each extending the one above it.
@@ -121,6 +131,8 @@ pub(super) fn find(catalog: &Catalog, mains: &[usize]) -> Result<Foreign> {
                         }
                     }
                     let mut sub = d.clone();
+                    // Direct subclasses extend the bare base name in the base topic; chained local descendants extend
+                    // their parent's qualified `Model.Topic.Class` name assigned here.
                     sub.name = names::ili(&model.name, &topic.name, &d.name);
                     sub.extends = Some(above);
                     let table = names::table(&topic.name, &d.name)?;
