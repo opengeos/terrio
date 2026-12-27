@@ -1075,7 +1075,8 @@ fn write_lazy_keeping(
     }
     // Each strip is read on this thread while the writer's thread writes the one before, and none waits
     // between them: two strips in flight. A thread that reads ahead of both, or a queue, would only hold
-    // more of them (up to five) wherever the strips are read faster than they are written.
+    // more of them (up to five) wherever the strips are read faster than they are written. One for a COG,
+    // whose rows of tiles are compressed on the pool while the next strip is read.
     let mut out = super::strips::StripWriter::create_copying_with_reader_extra(
         &header,
         path,
@@ -1087,7 +1088,11 @@ fn write_lazy_keeping(
     )?;
     out.write_masked(data, rows, first_mask)?;
     let rest = (oh - rows).div_ceil(rows);
+    let cog = driver == Some(crate::formats::RasterDriver::Cog);
     for i in 0..rest {
+        if cog {
+            out.settle()?;
+        }
         let y = (i + 1) * rows;
         let h = rows.min(oh - y);
         let data = read.rows(src, y, h)?.raster.data;
@@ -1165,8 +1170,9 @@ fn write_zarr_by_strips(
         })
         .map_or((rows, ow), |(w, h)| (h, super::strips::strip_rows(h, bands, 8, Some(w))));
     let across = ow.div_ceil(cols);
-    let written = super::strips::pipelined(
+    let written = super::strips::pipelined_queueing(
         oh.div_ceil(rows) * across,
+        0,
         |i| {
             let (y, x) = (i / across * rows, i % across * cols);
             let (n, w) = (rows.min(oh - y), cols.min(ow - x));
