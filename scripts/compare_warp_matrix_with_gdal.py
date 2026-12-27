@@ -14,8 +14,9 @@ Every case compares the size, type, geotransform, nodata, which pixels are valid
 GDAL's area resamplers misweigh or invent some pixels, where terrio differs by design (#703): an
 output pixel that overhangs the source's edge, one that only touches it on a flipped source, and
 the mode of floating-point values. Where the two differ for one of them, the source's exact
-overlap with the output pixel is computed here, and terrio must agree with it. Such pixels are
-counted as GDAL's in the report, and any other difference fails.
+overlap with the output pixel's footprint is computed here (the quadrilateral of its corners for
+``sum``, the box between two opposite corners for the others, as in GDAL), and terrio must agree.
+Such pixels are counted as GDAL's in the report, and any other difference fails.
 
 Checked against GDAL 3.13.3 and 3.12.1. No data is downloaded.
 """
@@ -298,12 +299,12 @@ def unexplained(source, reference, actual, wrong, resampler, limit):
         source: The source dataset.
         reference: GDAL's output, for its grid.
         actual: terrio's output.
-        wrong: Which pixels of band 1 differ.
+        wrong: Which pixels differ, in the values of band 1 or in being valid.
         resampler: The resampler.
         limit: The tolerance for floating-point values.
 
     Returns:
-        How many of the differing pixels, all of which are checked, are unexplained.
+        How many pixels are unexplained. Every differing pixel is checked.
     """
     band, out = source.GetRasterBand(1), actual.GetRasterBand(1)
     levels = [(band, band.GetMaskBand())]
@@ -312,19 +313,14 @@ def unexplained(source, reference, actual, wrong, resampler, limit):
     integer = np.issubdtype(result.dtype, np.integer)
     nodata = out.GetNoDataValue()
     transformer = gdal.Transformer(source, reference, [])
-    pixels = np.argwhere(wrong)
-    points = [(float(x + dx), float(y + dy)) for y, x in pixels for dx, dy in ((0, 0), (1, 0), (1, 1), (0, 1))]
-    points = [point[:2] for point in transformer.TransformPoints(1, points)[0]]
-    corners = [points[i : i + 4] for i in range(0, len(points), 4)]
-    best = len(pixels)
-    # The level read is GDAL's choice, which the pixels that agree confirm: one must explain all.
-    for level, level_mask in levels:
-        values = level.ReadAsArray().astype("float64").tolist()
-        ok = (level_mask.ReadAsArray() != 0).tolist()
-        fx, fy = level.XSize / band.XSize, level.YSize / band.YSize
+
+    def count_bad(pixels, values, ok, scale):
+        """How many of the pixels are not what one level of the source gives."""
+        points = [(float(x + dx), float(y + dy)) for y, x in pixels for dx, dy in ((0, 0), (1, 0), (1, 1), (0, 1))]
+        points = [(p[0] * scale[0], p[1] * scale[1]) for p in transformer.TransformPoints(1, points)[0]]
         bad = 0
-        for (y, x), quad in zip(pixels, corners):
-            expected = exact_value(values, ok, [(px * fx, py * fy) for px, py in quad], resampler)
+        for i, (y, x) in enumerate(pixels):
+            expected = exact_value(values, ok, points[4 * i : 4 * i + 4], resampler)
             got = float(result[y, x])
             if expected is None:
                 # Left as the output began: invalid, or 0 where nothing marks invalid pixels.
@@ -339,8 +335,23 @@ def unexplained(source, reference, actual, wrong, resampler, limit):
             else:
                 good = any(abs(got - e) <= limit for e in expected)
             bad += not good
-        best = min(best, bad)
-    return best
+        return bad
+
+    # GDAL chooses the level read. One level must give every differing pixel, and, where there are
+    # several, every other pixel as well.
+    best = None
+    for level, level_mask in levels:
+        grid = (
+            level.ReadAsArray().astype("float64").tolist(),
+            (level_mask.ReadAsArray() != 0).tolist(),
+            (level.XSize / band.XSize, level.YSize / band.YSize),
+        )
+        bad = count_bad(np.argwhere(wrong), *grid)
+        if best is None or bad < best[0]:
+            best = (bad, grid)
+    if not best[0] and len(levels) > 1:
+        return count_bad(np.argwhere(~wrong), *best[1])
+    return best[0]
 
 
 def compare(source, reference, actual, resampler, limit, exact_reference=None):
@@ -368,9 +379,9 @@ def compare(source, reference, actual, resampler, limit, exact_reference=None):
     ga, ta = reference.GetGeoTransform(), actual.GetGeoTransform()
     # The displacement of the farthest corner, in pixels.
     record["gt_diff_px"] = max(
-        abs((ga[i] - ta[i]) + (ga[i + 1] - ta[i + 1]) * c + (ga[i + 2] - ta[i + 2]) * r)
+        abs((ga[i] - ta[i]) + (ga[i + 1] - ta[i + 1]) * c + (ga[i + 2] - ta[i + 2]) * r) / math.hypot(ga[i + 1], ga[i + 2])
         for i in (0, 3) for c in (0, reference.RasterXSize) for r in (0, reference.RasterYSize)
-    ) / max(abs(ga[1]), abs(ga[2]))
+    )
     record["same_georeferencing"] = record["gt_diff_px"] <= 1e-6
     record["same_crs"] = bool(reference.GetSpatialRef().IsSame(actual.GetSpatialRef()))
     bands = range(1, reference.RasterCount + 1)
@@ -383,22 +394,25 @@ def compare(source, reference, actual, resampler, limit, exact_reference=None):
     for g, t in pairs:
         difference = np.abs(g.ReadAsArray().astype("float64") - t.ReadAsArray().astype("float64"))
         differences.append(np.where(both, difference, 0))
-    # The bands share their footprints. An alpha band is compared where both outputs are valid.
     difference = np.max(differences, axis=0)
-    wrong = (gv != tv) | (difference > limit)
+    wrong = (gv != tv) | (differences[0] > limit)
     record["gdal_only"] = 0
     if wrong.any() and resampler in AREA:
         bad = unexplained(source, reference, actual, wrong, resampler, limit)
         if not bad:
             record["gdal_only"] = int(wrong.sum())
-            gv, both, difference = np.where(wrong, tv, gv), both & ~wrong, np.where(wrong, 0, difference)
+            # An alpha band is not part of what was checked: it must agree where both are valid.
+            alpha = np.max(differences[1:], axis=0, initial=0)
+            gv, difference = np.where(wrong, tv, gv), np.where(wrong, alpha, difference)
+            both &= ~wrong | (alpha > 0)
         else:
             record["unexplained"] = bad
     elif wrong.any() and exact_reference is not None and np.array_equal(gv, tv):
         # A value halfway between two integers rounds either way, by the last bit of a weight.
         unrounded = exact_reference()
         halves = unrounded.GetRasterBand(1).ReadAsArray()
-        ties = wrong & (difference == 1) & (np.abs(halves - np.floor(halves) - 0.5) < 1e-9)
+        got = pairs[0][1].ReadAsArray().astype("float64")
+        ties = wrong & (difference == 1) & (np.abs(np.abs(got - halves) - 0.5) < 1e-9)
         record["rounding_ties"] = int(ties.sum())
         difference = np.where(ties, 0, difference)
     total = int(both.sum())
@@ -494,6 +508,8 @@ def main():
                         cases.append((f"read {label} {affine_name} {kind} {r}", "translate", source,
                                       ["-outsize", *size], kind, r))
         cases = [c for c in cases if args.only in c[0]]
+        if not cases:
+            parser.error(f"no case's name contains {args.only!r}")
 
         def run(item):
             """Runs one case with both tools and compares the outputs."""

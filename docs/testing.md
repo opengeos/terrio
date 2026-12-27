@@ -2106,7 +2106,8 @@ Integers, and resamplers that pick a source value, must agree exactly (a value h
 integers may round either way), and other floating-point values within 1e-3. GDAL's area resamplers
 misweigh or invent some pixels (see [Intentional divergences](gdal.md#intentional-divergences-from-gdal)).
 Wherever one of them differs from terrio, the script computes the source's exact overlap with the
-output pixel, and terrio must agree with it at every such pixel. The report counts them. Two combinations are left out: `sum` from overviews, which
+output pixel's footprint (for resamplers other than `sum`, the box between two opposite corners, as
+in GDAL), and terrio must agree with it at every such pixel. The report counts them. Two combinations are left out: `sum` from overviews, which
 `sum-overviews` covers, and `translate` of rasters that are not north-up, which terrio refuses.
 
 ## Benchmark mismatch regressions

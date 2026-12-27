@@ -134,6 +134,10 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
         ("ops",),
     ),
     (
+        ("scripts/compare_warp_matrix_with_gdal.py",),
+        ("warp-matrix",),
+    ),
+    (
         ("scripts/compare_with_gdal.py",),
         ("summaries", "subdatasets", "vector-roundtrip"),
     ),
