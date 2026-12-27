@@ -312,6 +312,8 @@ def unexplained(source, reference, actual, wrong, resampler, limit):
     result, mask = out.ReadAsArray(), valid(actual, 1)
     integer = np.issubdtype(result.dtype, np.integer)
     nodata = out.GetNoDataValue()
+    # Neither nodata, a mask nor an alpha band marks this output's invalid pixels.
+    unmarked = out.GetMaskFlags() == gdal.GMF_ALL_VALID
     transformer = gdal.Transformer(source, reference, [])
 
     def count_bad(pixels, values, ok, scale):
@@ -324,7 +326,7 @@ def unexplained(source, reference, actual, wrong, resampler, limit):
             got = float(result[y, x])
             if expected is None:
                 # Left as the output began: invalid, or 0 where nothing marks invalid pixels.
-                good = not mask[y, x] or (nodata is None and got == 0)
+                good = not mask[y, x] or (unmarked and got == 0)
             elif not mask[y, x]:
                 good = False
             elif integer:
