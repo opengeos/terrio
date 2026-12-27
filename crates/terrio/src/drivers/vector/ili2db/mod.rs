@@ -11,6 +11,7 @@
 //! their meaning is not.
 
 mod associations;
+mod foreign;
 mod inheritance;
 mod names;
 mod structures;
@@ -214,10 +215,20 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
     // The structures of the imported models that the main ones use are written after them, as the last topic of their model.
     let used_foreign = structures::used_foreign(&catalog, &mains)?;
     let mut foreign_keys: HashMap<(String, usize), Vec<associations::Key>> = HashMap::new();
+    let foreign = foreign::find(&catalog, &mains)?;
     let rounds: Vec<(usize, bool)> = mains
         .iter()
         .map(|&at| (at, false))
-        .chain(used_foreign.iter().map(|&(m, _)| m).filter(|m| !mains.contains(m)).collect::<BTreeSet<_>>().into_iter().map(|m| (m, true)))
+        .chain(
+            used_foreign
+                .iter()
+                .map(|&(m, _)| m)
+                .chain(foreign.models())
+                .filter(|m| !mains.contains(m))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .map(|m| (m, true)),
+        )
         .collect();
     for (at, imported) in rounds {
         // The structures outside a topic are handled as those of a topic with no name, the last: the classes of the other
@@ -244,19 +255,43 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
         if has_inheritance {
             return Err(unsupported("a structure outside a topic in an inheritance"));
         }
-        let owned;
-        let model = if orig.classes.is_empty() {
-            orig
-        } else {
-            let mut with = orig.clone();
-            if imported {
-                with.classes = kept.iter().map(|&i| orig.classes[i].clone()).collect();
-                with.topics.clear();
+        // The topics that hold a class that others extend keep only the classes used, and take those that extend them.
+        let mut with = orig.clone();
+        if imported {
+            with.classes = kept.iter().map(|&i| orig.classes[i].clone()).collect();
+            let used = &foreign.used;
+            for topic in &with.topics {
+                let Some(names) = used.get(&(at, topic.name.clone())) else { continue };
+                if let Some(a) = topic.associations.iter().find(|a| {
+                    a.roles.iter().flat_map(|r| &r.targets).any(|target| {
+                        let local = [format!("{}.{}.", orig.name, topic.name), format!("{}.", topic.name)]
+                            .iter()
+                            .find_map(|p| target.strip_prefix(p.as_str()))
+                            .unwrap_or(target);
+                        names.contains(local)
+                    })
+                }) {
+                    return Err(unsupported(format_args!("an association on a base class of an imported model ({})", a.name)));
+                }
             }
+            with.topics.retain_mut(|topic| {
+                let Some(names) = used.get(&(at, topic.name.clone())) else { return false };
+                topic.classes.retain(|c| names.contains(&c.name));
+                topic.associations.clear();
+                true
+            });
+        }
+        let mut appended: Vec<usize> = Vec::new();
+        for topic in &mut with.topics {
+            let subs = foreign.subs.get(&(at, topic.name.clone())).map_or(&[][..], Vec::as_slice);
+            topic.classes.extend(subs.iter().map(|s| s.class.clone()));
+            appended.push(subs.len());
+        }
+        if !with.classes.is_empty() {
             with.topics.push(Topic { name: String::new(), classes: with.classes.clone(), ..Topic::default() });
-            owned = with;
-            &owned
-        };
+            appended.push(0);
+        }
+        let model = &with;
         // The domains of an imported model that the tables use get a table below.
         if !imported {
             for domain in &model.domains {
@@ -277,21 +312,38 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
             check_topic(topic)?;
             // Lookups use `orig` so two-part topic-qualified names (`LT.D`) still resolve in imported rounds.
             let scope = Scope { model: orig, topic: Some(topic) };
-            for domain in &topic.domains {
+            // The domains of an imported model that the tables use get a table below.
+            for domain in topic.domains.iter().filter(|_| !imported) {
                 let name = names::table(&topic.name, &domain.name)?;
                 if let Some(table) = domain_table(&catalog, scope, domain, name, Some(&topic.name), &model.name)? {
                     enums.push(table);
                     deferred.push(enums.len() - 1);
                 }
             }
-            let plan = Plan::of(topic, &model.name, &referenced[t])?;
+            let own_classes = topic.classes.len() - appended[t];
+            let subs = foreign.subs.get(&(at, topic.name.clone())).map_or(&[][..], Vec::as_slice);
+            let bases = foreign.of_topic(at, &topic.name);
+            let plan = Plan::of(topic, &model.name, &referenced[t], &bases)?;
             // Every class and association has a name for its table, also those that have none: it is not free for another.
             let steps = associations::declared(topic);
             let mut named = vec![String::new(); topic.classes.len()];
             let mut association_names = vec![String::new(); topic.associations.len()];
             for step in &steps {
                 match *step {
-                    Step::Class(i) => named[i] = table_name(&model.name, &topic.name, &topic.classes[i].name, &mut used)?,
+                    Step::Class(i) if i >= own_classes => named[i] = subs[i - own_classes].table.clone(),
+                    Step::Class(i) => {
+                        named[i] = table_name(&model.name, &topic.name, &topic.classes[i].name, &mut used)?;
+                        // The table of a base, and of every class that extends one (directly or locally), was named before the topics were walked.
+                        let class_ili = names::ili(&model.name, &topic.name, &topic.classes[i].name);
+                        let base = foreign.base_table(&class_ili);
+                        let own = foreign.sub_table(&class_ili);
+                        if base.is_some_and(|b| b != named[i]) || own.is_some_and(|o| o != named[i]) {
+                            return Err(unsupported(format_args!(
+                                "a class that extends one of another topic or model whose table name repeats ({})",
+                                topic.classes[i].name
+                            )));
+                        }
+                    }
                     Step::Association(j) => {
                         association_names[j] = table_name(&model.name, &topic.name, &topic.associations[j].name, &mut used)?
                     }
@@ -299,9 +351,8 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
             }
             roots.push((0..named.len()).map(|i| (plan.kinds[i] != Kind::Sub).then(|| plan.table_of(i, &named))).collect());
             let mut layout = associations::layout(model, t, &plan, &roots)?;
-            for (k, own) in
-                structures::keys(&catalog, scope, model, &plan, &named, &mut outside, &mut foreign_keys)?.into_iter().enumerate()
-            {
+            let mut external = structures::ExternalKeys { outside: &mut outside, foreign: &mut foreign_keys };
+            for (k, own) in structures::keys(&catalog, scope, model, &plan, &named, own_classes, &mut external)?.into_iter().enumerate() {
                 layout.keys[k].extend(own);
             }
             if topic.name.is_empty() {
@@ -310,12 +361,12 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
                 }
             }
             let ili = |i: usize| names::ili(&model.name, &topic.name, &topic.classes[i].name);
-            for (i, name) in named.iter().enumerate() {
+            for (i, name) in named.iter().enumerate().take(own_classes) {
                 let qualified = ili(i);
                 if !ili_names.insert(qualified.clone()) {
                     return Err(Error::InvalidData(format!("INTERLIS model: {qualified} is defined twice")));
                 }
-                let parent = plan.parents[i].map(ili);
+                let parent = plan.parents[i].map(ili).or_else(|| plan.foreign[i].as_ref().map(|f| f.0.clone()));
                 members.push(Member { ili: qualified, name: name.clone(), parent, kind: plan.kinds[i].setting() });
             }
             for (j, association) in topic.associations.iter().enumerate() {
@@ -331,7 +382,7 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
                 members.push(Member { ili: qualified, name: association_names[j].clone(), parent, kind });
             }
             // The names of the classes and associations that have no table are taken too: `ili2gpkg` renames an enumeration table that repeats one.
-            for (name, _) in named.iter().zip(&plan.kinds).filter(|(_, k)| **k != Kind::New) {
+            for (name, _) in named.iter().zip(&plan.kinds).take(own_classes).filter(|(_, k)| **k != Kind::New) {
                 take(name)?;
             }
             for (name, _) in association_names.iter().zip(&layout.places).filter(|(_, p)| !matches!(p, associations::Place::Own { .. })) {
@@ -341,8 +392,24 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
             for step in steps {
                 let table = match step {
                     Step::Class(i) if plan.kinds[i] == Kind::New => {
-                        let group = Hierarchy { plan: &plan, root: i, classes: &topic.classes, tables: &named, keys: &layout.keys[i] };
-                        let (table, sides, own) = class_table(&catalog, scope, &topic.classes[i], group, unqualified, epsg, &mut used)?;
+                        let owners: Vec<Scope<'_>> = (0..topic.classes.len())
+                            .map(|c| match c.checked_sub(own_classes) {
+                                Some(k) => {
+                                    let (m, tt) = subs[k].at;
+                                    Scope { model: &catalog.models[m], topic: Some(&catalog.models[m].topics[tt]) }
+                                }
+                                None => scope,
+                            })
+                            .collect();
+                        let group = Hierarchy {
+                            plan: &plan,
+                            root: i,
+                            classes: &topic.classes,
+                            tables: &named,
+                            keys: &layout.keys[i],
+                            owners: &owners,
+                        };
+                        let (table, sides, own) = class_table(&catalog, scope, &topic.classes[i], group, epsg, &mut used)?;
                         for side in sides {
                             take(&side.name)?;
                             take(&side.index)?;
@@ -527,6 +594,9 @@ struct Hierarchy<'a> {
     tables: &'a [String],
     /// The columns of the associations embedded in the table.
     keys: &'a [associations::Key],
+    /// The place the names in the attributes of each class are read from: the class that extends one of another topic or model
+    /// is read where it is declared.
+    owners: &'a [Scope<'a>],
 }
 
 /// What follows in the columns of a table: an attribute, or the column of an association embedded in the class.
@@ -541,12 +611,11 @@ fn class_table(
     at: Scope<'_>,
     class: &Class,
     hierarchy: Hierarchy<'_>,
-    interlis_unqualified: bool,
     epsg: Option<u32>,
     used: &mut TakenNames,
 ) -> Result<(ClassTable, Vec<ClassTable>, Vec<EnumTable>)> {
     let (model, topic) = (at.model.name.as_str(), at.topic.expect("a class of a topic"));
-    let Hierarchy { plan, root, classes, tables, keys } = hierarchy;
+    let Hierarchy { plan, root, classes, tables, keys, owners } = hierarchy;
     let table = tables[root].clone();
     let group = plan.group(root);
     // Its own attributes, those of the abstract classes above it and those of the classes below it that have no table.
@@ -603,6 +672,12 @@ fn class_table(
             }
         };
         let of = &classes[owner_at].name;
+        let bare = of.rsplit('.').next().unwrap_or(of);
+        // Where the class is declared: that is where its types are read, and the topic and model its names are written with.
+        let at = owners[owner_at];
+        let (omodel, otopic) = (at.model.name.as_str(), at.topic.expect("a class of a topic"));
+        let owner = names::ili(omodel, &otopic.name, bare);
+        let owner_unqualified = at.model.imports.iter().any(|i| i.unqualified && i.model == "INTERLIS");
         let path = format!("{of}.{}", attribute.name);
         if attribute.extended || attribute.only_mandatory {
             return Err(unsupported(format_args!("an attribute that extends another ({path})")));
@@ -611,19 +686,19 @@ fn class_table(
             if topic.name.is_empty() {
                 return Err(unsupported(format_args!("an enumeration in a structure outside a topic ({path})")));
             }
-            let name = names::enumeration_table(&topic.name, of, &attribute.name)?;
+            let name = names::enumeration_table(&otopic.name, bare, &attribute.name)?;
             check_table(&name)?;
             ili::check_elements(&e.elements).map_err(|m| Error::InvalidData(format!("INTERLIS model: the attribute {path}: {m}")))?;
             let values = ili::EnumValues::of(&e.elements, false, e.ordered);
-            enums.push(EnumTable { ili: format!("{model}.{}.{path}", topic.name), name, values });
+            enums.push(EnumTable { ili: format!("{owner}.{}", attribute.name), name, values });
         }
         // `ili2gpkg` writes no column for it, but the table of its enumeration.
         if attribute.transient {
             continue;
         }
         // An attribute typed by a structure is a column of the structure's table, not of this one.
-        if structures::target(topic, model, attribute).is_some()
-            || structures::outside_of(at.model, topic, attribute).is_some()
+        if structures::target(otopic, omodel, attribute).is_some()
+            || structures::outside_of(at.model, otopic, attribute).is_some()
             || structures::foreign(catalog, at, attribute).is_some()
         {
             continue;
@@ -634,7 +709,6 @@ fn class_table(
         let geometry = geometry_column(catalog, at, attribute, &path, epsg)?;
         let mut mandatory = attribute.mandatory || (geometry.is_some() && catalog.mandatory_domain(at, &attribute.ty));
         let subtype = group.merged.contains(&owner_at).then(|| tables[owner_at].clone());
-        let owner = names::ili(model, &topic.name, of);
         if let Some(geometry) = geometry.clone().filter(|_| has_geometry) {
             let name = names::side_table(&table, &attribute.name)?;
             check_table(&name)?;
@@ -684,7 +758,7 @@ fn class_table(
                 has_geometry = true;
                 (g.geom_type.to_string(), ColumnKind::Geometry(g))
             }
-            None => column_type(catalog, at, attribute, &path, interlis_unqualified, &mut mandatory)?,
+            None => column_type(catalog, at, attribute, &path, owner_unqualified, &mut mandatory)?,
         };
         if topic.name.is_empty() && matches!(kind, ColumnKind::Enumeration { .. }) {
             return Err(unsupported(format_args!("an enumeration in a structure outside a topic ({path})")));
@@ -1160,7 +1234,7 @@ mod tests {
         let xtf = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION VERSION="2.3" SENDER="s"><MODELS><MODEL NAME="M" VERSION="1" URI="u"/></MODELS></HEADERSECTION><DATASECTION><M.T BID="b"/></DATASECTION></TRANSFER>"#;
 
         // Unused classes/structures in an imported model produce no tables (matching ili2gpkg),
-        // while extending a class, associating with a class, or using a structure of an imported model is refused.
+        // while associating with a class, or using a structure of an imported model is refused.
         let lib = model(
             "Lib",
             "",
@@ -1172,7 +1246,6 @@ mod tests {
         assert!(Db::new(bytes.clone()).unwrap().table("lt_unused").is_err());
         assert!(Db::new(bytes).unwrap().table("lt_s").is_err());
         for body in [
-            "IMPORTS Lib; TOPIC T = CLASS C EXTENDS Lib.LT.Unused = END C; END T;",
             "IMPORTS Lib; TOPIC T = CLASS C = END C; ASSOCIATION A = a -- {0..*} C; b (EXTERNAL) -- {0..1} Lib.LT.Unused; END A; END T;",
             "IMPORTS Lib; TOPIC T = CLASS C = s : Lib.LT.S; END C; END T;",
         ] {
@@ -1244,6 +1317,144 @@ mod tests {
         let m_dup = model("M", "", "IMPORTS Lib; TOPIC T = CLASS C = c : Lib.Color; END C; END T;");
         let e = import_interlis_ili2db_bytes(xtf.as_bytes(), None, &[m_dup, lib, lib_comment]).unwrap_err();
         assert!(e.to_string().contains("two model files that differ"), "{e}");
+    }
+
+    #[test]
+    fn ili2db_merges_a_class_that_extends_one_of_another_model_into_its_table_as_ili2gpkg() {
+        let lib = (
+            "Lib.ili".to_string(),
+            b"INTERLIS 2.3; MODEL Lib (en) AT \"u\" VERSION \"1\" = DOMAIN Color = (red, green); TOPIC LT = \
+              CLASS Base = a : TEXT*5; shade : Lib.Color; END Base; CLASS Unused = u : TEXT*5; END Unused; END LT; END Lib."
+                .to_vec(),
+        );
+        let main = |body: &str| {
+            let ili = format!("INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = IMPORTS Lib; TOPIC T = {body} END T; END M.");
+            let xtf = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION VERSION="2.3" SENDER="s"><MODELS><MODEL NAME="M" VERSION="1" URI="u"/></MODELS></HEADERSECTION><DATASECTION><M.T BID="b"/></DATASECTION></TRANSFER>"#;
+            import_interlis_ili2db_bytes(xtf.as_bytes(), None, &[("M.ili".into(), ili.into_bytes()), lib.clone()]).map(|r| r.0)
+        };
+        let bytes =
+            main("CLASS Sub EXTENDS Lib.LT.Base = b : TEXT*5; END Sub; CLASS Deeper EXTENDS Sub = d : TEXT*5; END Deeper;").unwrap();
+        let schema = Db::new(bytes.clone()).unwrap().schema().unwrap();
+        let sql_of = |name: &str| schema.iter().find(|(_, t, ..)| t == name).map(|r| r.4.clone());
+        let sql = sql_of("lt_base").unwrap();
+        assert!(
+            sql.contains(",T_Type TEXT(60) NOT NULL")
+                && sql.ends_with(",a TEXT(5) NULL\n  ,shade TEXT(255) NULL\n  ,b TEXT(5) NULL\n  ,d TEXT(5) NULL\n)"),
+            "{sql}"
+        );
+        assert!(sql_of("t_sub").is_none() && sql_of("t_deeper").is_none() && sql_of("lt_unused").is_none() && sql_of("color").is_some());
+        let inheritance = rows(&bytes, "T_ILI2DB_INHERITANCE");
+        for (class, base) in [("M.T.Sub", "Lib.LT.Base"), ("M.T.Deeper", "M.T.Sub")] {
+            assert!(inheritance.iter().any(|r| r[0] == Value::Text(class.into()) && r[1] == Value::Text(base.into())), "{class}");
+        }
+        // A list (or a structure) in a class that extends one of another model is refused.
+        let e = main("CLASS Sub EXTENDS Lib.LT.Base = b : TEXT*5; q : BAG {0..*} OF Lib.LT.Base; END Sub;").unwrap_err().to_string();
+        assert!(e.contains("not supported yet"), "{e}");
+
+        // Inline enumerations on a foreign-extending subclass and its local descendant use their bare class names and single-qualified ILI names.
+        let bytes = main(
+            "CLASS Sub EXTENDS Lib.LT.Base = kind : (alpha, beta); END Sub; \
+             CLASS Deeper EXTENDS Sub = state : (open, closed); END Deeper;",
+        )
+        .unwrap();
+        let schema = Db::new(bytes.clone()).unwrap().schema().unwrap();
+        let has_table = |name: &str| schema.iter().any(|(_, t, ..)| t == name);
+        assert!(has_table("t_sub_kind") && has_table("t_deeper_state"));
+        let classnames = rows(&bytes, "T_ILI2DB_CLASSNAME");
+        for (ili, sql) in [("M.T.Sub.kind", "t_sub_kind"), ("M.T.Deeper.state", "t_deeper_state")] {
+            assert!(
+                classnames.iter().any(|r| r[0] == Value::Text(ili.into()) && r[1] == Value::Text(sql.into())),
+                "missing {ili} -> {sql}"
+            );
+        }
+
+        // Predefined-type visibility follows the attribute owner's `IMPORTS UNQUALIFIED INTERLIS`, not the base model's.
+        let xtf = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION VERSION="2.3" SENDER="s"><MODELS><MODEL NAME="M" VERSION="1" URI="u"/></MODELS></HEADERSECTION><DATASECTION><M.T BID="b"/></DATASECTION></TRANSFER>"#;
+        let m_unqual = (
+            "M.ili".into(),
+            b"INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = IMPORTS Lib; IMPORTS UNQUALIFIED INTERLIS; \
+              TOPIC T = CLASS Sub EXTENDS Lib.LT.Base = d : XMLDate; END Sub; END T; END M."
+                .to_vec(),
+        );
+        let bytes = import_interlis_ili2db_bytes(xtf.as_bytes(), None, &[m_unqual, lib.clone()]).unwrap().0;
+        let schema = Db::new(bytes).unwrap().schema().unwrap();
+        let sql = schema.iter().find(|(_, t, ..)| t == "lt_base").unwrap().4.clone();
+        assert!(sql.contains(",d DATE NULL"), "{sql}");
+        let lib_unqual = (
+            "Lib.ili".into(),
+            b"INTERLIS 2.3; MODEL Lib (en) AT \"u\" VERSION \"1\" = IMPORTS UNQUALIFIED INTERLIS; \
+              TOPIC LT = CLASS Base = a : TEXT*5; END Base; END LT; END Lib."
+                .to_vec(),
+        );
+        let m_qual = (
+            "M.ili".into(),
+            b"INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = IMPORTS Lib; \
+              TOPIC T = CLASS Sub EXTENDS Lib.LT.Base = d : XMLDate; END Sub; END T; END M."
+                .to_vec(),
+        );
+        assert!(import_interlis_ili2db_bytes(xtf.as_bytes(), None, &[m_qual, lib_unqual]).is_err());
+
+        // Structure dispatch and structure-key generation use the subclass's declaration scope, not the base topic's.
+        let cross_topic = (
+            "M.ili".into(),
+            b"INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = \
+              TOPIC BT = STRUCTURE S = x : TEXT*5; END S; CLASS Base = a : TEXT*5; END Base; END BT; \
+              TOPIC ST = DOMAIN S = (red, green); CLASS Sub EXTENDS BT.Base = v : S; END Sub; END ST; END M."
+                .to_vec(),
+        );
+        let xtf_st = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION VERSION="2.3" SENDER="s"><MODELS><MODEL NAME="M" VERSION="1" URI="u"/></MODELS></HEADERSECTION><DATASECTION><M.ST BID="b"/></DATASECTION></TRANSFER>"#;
+        let bytes = import_interlis_ili2db_bytes(xtf_st.as_bytes(), None, &[cross_topic]).unwrap().0;
+        let schema = Db::new(bytes).unwrap().schema().unwrap();
+        let base_sql = schema.iter().find(|(_, t, ..)| t == "bt_base").unwrap().4.clone();
+        let struct_sql = schema.iter().find(|(_, t, ..)| t == "bt_s").unwrap().4.clone();
+        assert!(base_sql.contains(",v TEXT(255) NULL"), "{base_sql}");
+        assert!(!struct_sql.contains("REFERENCES bt_base"), "{struct_sql}");
+
+        // A repeated table name on a local descendant of a foreign-extending class is refused.
+        let repeated_desc = (
+            "M.ili".into(),
+            b"INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = IMPORTS Lib; \
+              TOPIC T_D = CLASS Leaf = x : TEXT*5; END Leaf; END T_D; \
+              TOPIC T = CLASS Sub EXTENDS Lib.LT.Base = b : TEXT*5; END Sub; CLASS D_Leaf EXTENDS Sub = d : TEXT*5; END D_Leaf; END T; END M."
+                .to_vec(),
+        );
+        let e = import_interlis_ili2db_bytes(xtf.as_bytes(), None, &[repeated_desc, lib.clone()]).unwrap_err().to_string();
+        assert!(e.contains("not supported yet"), "{e}");
+
+        // An imported base class with a structure attribute or an association on it is refused (an association on unused classes is still ignored).
+        let m_sub = (
+            "M.ili".into(),
+            b"INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = IMPORTS Lib; \
+              TOPIC T = CLASS Sub EXTENDS Lib.LT.Base = b : TEXT*5; END Sub; END T; END M."
+                .to_vec(),
+        );
+        let lib_with_struct = (
+            "Lib.ili".into(),
+            b"INTERLIS 2.3; MODEL Lib (en) AT \"u\" VERSION \"1\" = STRUCTURE Est = x : TEXT*5; END Est; \
+              TOPIC LT = CLASS Base = s : Est; END Base; END LT; END Lib."
+                .to_vec(),
+        );
+        let e = import_interlis_ili2db_bytes(xtf.as_bytes(), None, &[m_sub.clone(), lib_with_struct]).unwrap_err().to_string();
+        assert!(e.contains("not supported yet"), "{e}");
+
+        let lib_with_assoc = (
+            "Lib.ili".into(),
+            b"INTERLIS 2.3; MODEL Lib (en) AT \"u\" VERSION \"1\" = TOPIC LT = \
+              CLASS Base = a : TEXT*5; END Base; \
+              ASSOCIATION SelfRef = parent -- {0..1} Base; children -- {0..*} Base; END SelfRef; END LT; END Lib."
+                .to_vec(),
+        );
+        let e = import_interlis_ili2db_bytes(xtf.as_bytes(), None, &[m_sub.clone(), lib_with_assoc]).unwrap_err().to_string();
+        assert!(e.contains("not supported yet"), "{e}");
+
+        let lib_with_unused_assoc = (
+            "Lib.ili".into(),
+            b"INTERLIS 2.3; MODEL Lib (en) AT \"u\" VERSION \"1\" = TOPIC LT = \
+              CLASS Base = a : TEXT*5; END Base; CLASS U1 = x : TEXT*5; END U1; CLASS U2 = y : TEXT*5; END U2; \
+              ASSOCIATION Unrelated = u1 -- {0..1} U1; u2 -- {0..*} U2; END Unrelated; END LT; END Lib."
+                .to_vec(),
+        );
+        assert!(import_interlis_ili2db_bytes(xtf.as_bytes(), None, &[m_sub, lib_with_unused_assoc]).is_ok());
     }
 
     #[test]

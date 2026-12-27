@@ -1,0 +1,145 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+// SPDX-License-Identifier: MIT
+
+//! A class that extends a class of another topic or model. As in a topic (`smart1`), it has no table: its attributes are
+//! columns of the table of the concrete class it extends, which is written because the class uses it. The table of the
+//! base is written in the pass of the topic of the base, which takes the classes that extend it as if they were its own.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use super::{Result, names, unsupported};
+use crate::drivers::vector::ili::{Catalog, Class, Kind, Scope};
+
+/// A class that has the table of the class it extends.
+pub(super) struct Sub {
+    /// The class, named `Model.Topic.Class` so it cannot be mistaken for one of the topic of the base, and extending that
+    /// base (or the class above it, named the same way).
+    pub class: Class,
+    /// Its model and topic, as places in the catalog.
+    pub at: (usize, usize),
+    /// The table name its declaring topic gives it (used in metadata, though it shares the base table).
+    pub table: String,
+}
+
+/// The base of a class that extends one of another topic or model.
+pub(super) struct Base {
+    /// `Model.Topic.Class`.
+    pub ili: String,
+    /// The table of the base.
+    pub table: String,
+}
+
+#[derive(Default)]
+pub(super) struct Foreign {
+    /// By model, topic and name of the class that extends: its base.
+    pub bases: HashMap<(usize, String, String), Base>,
+    /// By model and topic of the base: the classes that extend it, directly or through another.
+    pub subs: BTreeMap<(usize, String), Vec<Sub>>,
+    /// By model and topic of the base: the base classes that are used.
+    pub used: BTreeMap<(usize, String), BTreeSet<String>>,
+}
+
+impl Foreign {
+    /// The bases of the classes of a topic, by the name of the class that extends.
+    pub(super) fn of_topic(&self, model: usize, topic: &str) -> HashMap<String, &Base> {
+        self.bases.iter().filter(|((m, t, _), _)| *m == model && t == topic).map(|((_, _, c), b)| (c.clone(), b)).collect()
+    }
+
+    /// The models that have a base class that is used.
+    pub(super) fn models(&self) -> BTreeSet<usize> {
+        self.used.keys().map(|(m, _)| *m).collect()
+    }
+
+    /// The table that the real name of a class that is a base has to match.
+    pub(super) fn base_table(&self, ili: &str) -> Option<&str> {
+        self.bases.values().find(|b| b.ili == ili).map(|b| b.table.as_str())
+    }
+
+    /// The table that the real name of a class that extends a foreign base (directly or through another) has to match.
+    pub(super) fn sub_table(&self, ili: &str) -> Option<&str> {
+        self.subs.values().flatten().find(|s| s.class.name == ili).map(|s| s.table.as_str())
+    }
+}
+
+/// The classes of the main models that extend a class of another topic or model.
+pub(super) fn find(catalog: &Catalog, mains: &[usize]) -> Result<Foreign> {
+    let mut out = Foreign::default();
+    for &m in mains {
+        let model = &catalog.models[m];
+        for (t, topic) in model.topics.iter().enumerate() {
+            let scope = Scope { model, topic: Some(topic) };
+            for class in &topic.classes {
+                let Some(base) = class.extends.as_deref() else { continue };
+                let Some(found) = catalog.topic_class(scope, base) else { continue };
+                let base_topic = found.topic.expect("a class of a topic");
+                if class.is_structure || found.class.is_structure || class.is_abstract || found.class.is_abstract {
+                    return Err(unsupported(format_args!(
+                        "an abstract class or a structure that extends one of another topic or model ({})",
+                        class.name
+                    )));
+                }
+                if found.class.extends.is_some() || found.class.extended || found.class.has_oid {
+                    return Err(unsupported(format_args!("a base class of another topic or model that itself extends another ({base})")));
+                }
+                let bm = catalog.models.iter().position(|x| x.name == found.model.name).expect("a model of the catalog");
+                if !mains.contains(&bm) {
+                    let base_scope = Scope { model: found.model, topic: Some(base_topic) };
+                    for a in found.class.attributes.iter().filter(|a| !a.transient) {
+                        if !matches!(catalog.kind(base_scope, &a.ty), Ok(k) if k != Kind::Json) {
+                            return Err(unsupported(format_args!(
+                                "a base class of an imported model that has a structure, a list or a type that is not known ({}.{})",
+                                found.class.name, a.name
+                            )));
+                        }
+                    }
+                }
+                let bt = (bm, base_topic.name.clone());
+                let base_ili = names::ili(&found.model.name, &base_topic.name, &found.class.name);
+                out.bases.insert(
+                    (m, topic.name.clone(), class.name.clone()),
+                    Base { ili: base_ili, table: names::table(&base_topic.name, &found.class.name)? },
+                );
+                out.used.entry(bt.clone()).or_default().insert(found.class.name.clone());
+                // The class and those of its topic under it, each extending the one above it.
+                let mut below: Vec<(&Class, String)> = vec![(class, found.class.name.clone())];
+                let local = |c: &Class| -> Option<String> {
+                    let e = c.extends.as_deref()?;
+                    [format!("{}.{}.", model.name, topic.name), format!("{}.", topic.name)]
+                        .iter()
+                        .find_map(|p| e.strip_prefix(p.as_str()))
+                        .or(Some(e))
+                        .map(str::to_owned)
+                };
+                let mut next = 0;
+                while next < below.len() {
+                    let parent = below[next].0.name.clone();
+                    let more: Vec<&Class> = topic
+                        .classes
+                        .iter()
+                        .filter(|d| local(d).as_deref() == Some(parent.as_str()) && !below.iter().any(|(b, _)| b.name == d.name))
+                        .collect();
+                    below.extend(more.into_iter().map(|d| (d, names::ili(&model.name, &topic.name, &parent))));
+                    next += 1;
+                }
+                for (d, above) in below {
+                    for a in &d.attributes {
+                        if !matches!(catalog.kind(scope, &a.ty), Ok(k) if k != Kind::Json) {
+                            return Err(unsupported(format_args!(
+                                "a class that extends one of another topic or model and has a structure, a list or a type that is not known ({}.{})",
+                                d.name, a.name
+                            )));
+                        }
+                    }
+                    let mut sub = d.clone();
+                    // Direct subclasses extend the bare base name in the base topic; chained local descendants extend
+                    // their parent's qualified `Model.Topic.Class` name assigned here.
+                    sub.name = names::ili(&model.name, &topic.name, &d.name);
+                    sub.extends = Some(above);
+                    let table = names::table(&topic.name, &d.name)?;
+                    out.subs.entry(bt.clone()).or_default().push(Sub { class: sub, at: (m, t), table });
+                }
+            }
+        }
+    }
+    Ok(out)
+}

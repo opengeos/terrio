@@ -2567,6 +2567,21 @@ impl Catalog {
         }
     }
 
+    /// The class of a topic that `name` stands for in `scope`, when it is in another topic or in another model that the
+    /// model of `scope` imports.
+    pub(crate) fn topic_class<'a>(&'a self, scope: Scope<'a>, name: &str) -> Option<ClassRef<'a>> {
+        match self.lookup(scope, name) {
+            Ok(Defined::Structure(c))
+                if c.topic.is_some()
+                    && imports_model(scope.model, c.model)
+                    && (c.model.name != scope.model.name || c.topic.map(|t| &t.name) != scope.topic.map(|t| &t.name)) =>
+            {
+                Some(c)
+            }
+            _ => None,
+        }
+    }
+
     /// Whether the model of `scope` itself, not one it imports, defines `name`.
     pub(crate) fn defines(&self, scope: Scope<'_>, name: &str) -> bool {
         match self.lookup(scope, name) {
