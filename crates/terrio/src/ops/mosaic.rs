@@ -320,6 +320,10 @@ fn src_dst_window(ds: &RasterDataset, we: f64, ns: f64, ext: (f64, f64, f64, f64
 /// The path to write in a VRT, relative to the VRT's directory when inside it.
 pub(crate) fn source_path(path: &str, vrt_dir: Option<&Path>) -> (String, bool) {
     let Some(dir) = vrt_dir else { return (absolute(path), false) };
+    if let Some((prefix, file, suffix)) = crate::drivers::hdf4_name_parts(path) {
+        let (file, relative) = source_path(file, vrt_dir);
+        return (format!("{prefix}\"{file}\"{suffix}"), relative);
+    }
     let abs = absolute(path);
     let dir_abs = absolute(&dir.to_string_lossy());
     match Path::new(&abs).strip_prefix(&dir_abs) {
@@ -329,6 +333,10 @@ pub(crate) fn source_path(path: &str, vrt_dir: Option<&Path>) -> (String, bool) 
 }
 
 fn absolute(path: &str) -> String {
+    // The file is what is somewhere, not the name of a subdataset of it.
+    if let Some((prefix, file, suffix)) = crate::drivers::hdf4_name_parts(path) {
+        return format!("{prefix}\"{}\"{suffix}", absolute(file));
+    }
     // A URL or a `/vsi` path is no path of the working directory, and would lose a slash of its `//`.
     #[cfg(not(target_family = "wasm"))]
     if !super::vrt::is_non_local_reference(path)

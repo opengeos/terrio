@@ -12,8 +12,9 @@ use crate::cancel::Cancellation;
 use crate::raster::RasterData;
 use tiff::decoder::DecodingResult;
 
-/// The most chunks one read may touch.
-const MAX_CHUNKS: usize = 1 << 24;
+/// The most chunks one read may touch. A file holds at most 65,535 of them, so that most of a grid
+/// with more was never written, and each takes some 100 bytes to keep track of.
+const MAX_CHUNKS: usize = 1 << 20;
 /// The most bytes of per-axis chunk-part lists one read may allocate.
 const MAX_PART_LIST_BYTES: usize = 64 << 20;
 /// About the bytes read at a time of values that aren't in chunks.

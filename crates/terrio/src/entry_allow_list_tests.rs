@@ -761,3 +761,15 @@ fn geopackages_are_validated_only_with_gpkg_allowed() {
     assert_eq!(under(Some("GPKG"), validate), Ok(()));
     assert_eq!(under(Some("GPKG"), validate_bytes), Ok(()));
 }
+
+/// Bytes named as a subdataset of an HDF4 file are read only with HDF4 allowed.
+#[cfg(feature = "hdf4")]
+#[test]
+fn hdf4_subdatasets_in_memory_are_read_only_with_hdf4_allowed() {
+    let bytes = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/hdf4/grids.hdf")).unwrap();
+    let name = r#"HDF4_EOS:EOS_GRID:"upload.hdf":"MOD Grid":yx"#;
+    let open = |list: Option<&str>| under(list, || outcome(crate::memory::open_raster_bytes(bytes.clone(), name)));
+    assert_eq!(open(None), Ok(()));
+    assert_eq!(open(Some("HDF4")), Ok(()));
+    assert_eq!(open(Some("GTiff")), named(name, "HDF4", "GTIFF"));
+}

@@ -161,3 +161,24 @@ fn files_gdal_wrote_have_their_georeferencing_and_bands() {
     assert_eq!((band.raster.nodata, band.band_metadata[0].description.as_deref()), (7.0, Some("d2")));
     assert_eq!(band.raster.data.to_f64_vec()[..], whole.raster.data.to_f64_vec()[1200..]);
 }
+
+/// A mosaic names the file of a subdataset from where the VRT is, or in full when it is elsewhere.
+#[test]
+fn a_mosaic_of_fields_opens_from_its_vrt() {
+    use terrio::ops::mosaic::{MosaicOptions, MosaicSource, build_vrt};
+    let dir = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let file = dir.path().join("grids.hdf");
+    std::fs::copy(fixture("hdf4/grids.hdf"), &file).unwrap();
+    let path = grid(file.to_str().unwrap(), "MOD Grid", "yx");
+    let ds = terrio::open_raster(&path).unwrap();
+    for (vrt_dir, relative) in [(dir.path(), true), (elsewhere.path(), false)] {
+        let sources = [MosaicSource { path: path.clone(), ds: &ds }];
+        let vrt = build_vrt(&sources, &MosaicOptions::default(), Some(vrt_dir)).unwrap();
+        let out = vrt_dir.join("mosaic.vrt");
+        vrt.write(out.to_str().unwrap()).unwrap();
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(text.contains("relativeToVRT=\"1\""), relative, "{text}");
+        assert_eq!(values(out.to_str().unwrap()), ds.raster.data.to_f64_vec());
+    }
+}
